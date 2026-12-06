@@ -1,0 +1,71 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; -O2 loop BCE + writable versioning trap parity: a fill or read loop that runs out of bounds on its first, a
+;; middle or its last iteration, an i32/u8 lane value out of range mid-loop, and negative starting indices (which
+;; wrap from the end) must raise exactly the -O1/eval error after exactly the same in-place stores.
+
+;; Writes lane i = i + 0.5 over [i, n) of a unique vector.
+(def- fill ((out !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) out (fill (f64-vec-set out i (f64+ (f64 i) 0.5)) (fx+ i 1) n)))
+
+;; Unique i32 and u8 fills of lane value i * k and i + k.
+(def- fill-i32 ((out !i32-vec) (i i64) (n i64) (k i64)) -> !i32-vec
+  (if (fx>= i n) out (fill-i32 (i32-vec-set out i (fx* i k)) (fx+ i 1) n k)))
+(def- fill-u8 ((out !u8-vec) (i i64) (n i64) (k i64)) -> !u8-vec
+  (if (fx>= i n) out (fill-u8 (u8-vec-set out i (fx+ i k)) (fx+ i 1) n k)))
+
+;; Copies a[i] into out[i] while counting the lanes written so far in a separate i64 vector.
+(def- copy ((out !f64-vec) (a f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) out (copy (f64-vec-set out i (f64-vec-ref a i)) a (fx+ i 1) n)))
+
+;; Sum of a[i] for i in [i, n) (negative i reads from the end).
+(def- rsum ((a f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (rsum a (fx+ i 1) n (f64+ acc (f64-vec-ref a i)))))
+
+;; Sum of a[i + 2] for i in [i, n).
+(def- rsum2 ((a f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (rsum2 a (fx+ i 1) n (f64+ acc (f64-vec-ref a (fx+ i 2))))))
+
+;; Sum of all lanes.
+(def- vsum ((v f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx>= i (len v)) acc (vsum v (fx+ i 1) (f64+ acc (f64-vec-ref v i)))))
+
+;; Fill a fresh vector of `m` lanes over [0, n), then report its lane sum.
+(def- fill-sum ((m i64) (n i64)) -> f64
+  (vsum (fill (f64-vec-make m 0.0) 0 n) 0 0.0))
+
+;; Fill over [i0, n) of a vector of `m` lanes (negative i0 wraps from the end), then report the lanes.
+(def- fill-from ((m i64) (i0 i64) (n i64)) -> f64-vec
+  (fill (f64-vec-make m 0.0) i0 n))
+
+;; Copy from a source of `m` lanes into a destination of `d` lanes over [0, n).
+(def- copy-sum ((m i64) (d i64) (n i64)) -> f64
+  (vsum (copy (f64-vec-make d 0.0) (fill (f64-vec-make m 0.0) 0 m) 0 n) 0 0.0))
+
+;; One guarded run as `#(ok v)` / `#(err msg)`.
+(defmacro tried (e)
+  `(xa-try (lambda () ,e)))
+
+;; Entry point: out-of-bounds stores and reads at iteration 0, a middle one and the last (trips of eight or more
+;; reach the full dispatch, shorter ones its trip test), lane range errors, and negative-start wrap-around.
+(def main () !try
+  (list (tried (fill-sum 0 3))
+        (tried (fill-sum 0 12))
+        (tried (fill-sum 7 12))
+        (tried (fill-sum 19 20))
+        (tried (fill-sum 20 21))
+        (tried (fill-sum 20 20))
+        (tried (fill-sum 8 8))
+        (tried (copy-sum 14 20 20))
+        (tried (copy-sum 20 14 20))
+        (tried (copy-sum 20 20 20))
+        (tried (rsum (fill (f64-vec-make 16 0.0) 0 16) 0 17 0.0))
+        (tried (rsum (fill (f64-vec-make 16 0.0) 0 16) -3 12 0.0))
+        (tried (rsum (fill (f64-vec-make 16 0.0) 0 16) -17 0 0.0))
+        (tried (rsum2 (fill (f64-vec-make 16 0.0) 0 16) 0 14 0.0))
+        (tried (rsum2 (fill (f64-vec-make 16 0.0) 0 16) 0 15 0.0))
+        (tried (rsum2 (fill (f64-vec-make 16 0.0) 0 16) -2 14 0.0))
+        (tried (vsum (fill-from 16 -2 10) 0 0.0))
+        (tried (i32-vec-ref (fill-i32 (i32-vec-make 40 0) 0 40 100000000) 20))
+        (tried (i32-vec-ref (fill-i32 (i32-vec-make 40 0) 0 40 1000) 39))
+        (tried (u8-vec-ref (fill-u8 (u8-vec-make 60 0) 0 60 200) 50))
+        (tried (u8-vec-ref (fill-u8 (u8-vec-make 60 0) 0 50 200) 49))))

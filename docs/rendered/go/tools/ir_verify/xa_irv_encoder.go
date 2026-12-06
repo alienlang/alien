@@ -543,7 +543,7 @@ func xavGenR5Ops(ccs XaiStrList, a0 []any) []any {
 		__th_19,
 	)
 	__th_21 := xavGenRrOps(
-		[]any{152, 153, 154, 156, 158, 159, 160, 179, 181},
+		[]any{152, 153, 154, 156, 158, 159, 160, 179, 181, 184, 185, 192, 193, 194, 195},
 		[]any{alCons(0, 1), alCons(0, 7), alCons(7, 8), alCons(8, 12), alCons(12, 15), alCons(15, 0)},
 		__th_20,
 	)
@@ -1093,12 +1093,14 @@ func xavDisasmElf(objdump string, elfPath string) any {
 			} else {
 				raw := readFile(elfPath)
 				rlen := alLen(raw)
-				if (rlen < 176) {
-					return alValues(nil, nil, "ELF binary smaller than 176 bytes")
+				if (rlen < 192) {
+					return alValues(nil, nil, "ELF binary smaller than 192 bytes")
 				} else {
+					entry := bytesU64At(raw, 24)
+					codeOff := (entry - 4194304)
 					codeEnd := bytesU64At(raw, 96)
-					if ((codeEnd < 176) || (codeEnd > rlen)) {
-						return alValues(nil, nil, alCat("invalid ELF PT_LOAD[0] filesz=", alStr(codeEnd)))
+					if ((codeOff < 176) || (!((codeOff & 31) == 0)) || (codeEnd < codeOff) || (codeEnd > rlen)) {
+						return alValues(nil, nil, alCat("invalid ELF entry/PT_LOAD[0] code-off=", alStr(codeOff), " filesz=", alStr(codeEnd)))
 					} else {
 						return xavBindOk(
 							xavFail3,
@@ -1114,7 +1116,7 @@ func xavDisasmElf(objdump string, elfPath string) any {
 										"-M",
 										"intel",
 										"--no-show-raw-insn",
-										"--start-address=176",
+										alCat("--start-address=", alStr(codeOff)),
 										alCat("--stop-address=", alStr(codeEnd)),
 										elfPath,
 									},
@@ -1184,17 +1186,19 @@ func xavCheckCompactEncoding(comp string, td string) (bool, string) {
 		return nil, msg
 	} else {
 		raw := readFile(path)
-		if ((alLen(raw) >= 738) &&
-			(bytesU64At(raw, 96) == 738) &&
+		if ((alLen(raw) >= 754) &&
+			(bytesU64At(raw, 24) == 4194496) &&
+			(bytesU64At(raw, 96) == 754) &&
+			alTruthy(xavEncHexAtP(raw, 176, "00000000000000000000000000000000", 0)) &&
 			alTruthy(xavEncHexAtP(
 				raw,
-				176,
+				192,
 				alCat("4883f87f483d8000000049d1e531c0", "6548890425e0000000", "6548c70425e000000000000000eb7f"),
 				0,
 			)) &&
-			alTruthy(xavEncHexAtP(raw, 342, "0f8480000000", 0)) &&
-			alTruthy(xavEncHexAtP(raw, 602, "eb80", 0)) &&
-			alTruthy(xavEncHexAtP(raw, 731, "0f857bffffffc3", 0))) {
+			alTruthy(xavEncHexAtP(raw, 358, "0f8480000000", 0)) &&
+			alTruthy(xavEncHexAtP(raw, 618, "eb80", 0)) &&
+			alTruthy(xavEncHexAtP(raw, 747, "0f857bffffffc3", 0))) {
 			return true, "compact_bytes=OK"
 		} else {
 			return nil, "compact x86 encoding fixture: text bytes or rel8 cutoffs differ"

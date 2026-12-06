@@ -5,7 +5,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -1413,6 +1413,8 @@ pub fn xav_air_op_rows() -> Vec<Val> {
         vec!["l.fsqrt", 1, 1, None],
         vec!["l.fma", 3, 3, None],
         vec!["l.fmsub", 3, 3, None],
+        vec!["l.fmin", 2, 2, None],
+        vec!["l.fmax", 2, 2, None],
         vec!["l.fcmp", 2, 3, None],
         vec!["l.fence", 0, 1, None],
         vec!["l.fp.get", 0, 0, true],
@@ -1485,8 +1487,11 @@ pub fn xav_air_op_rows() -> Vec<Val> {
         vec!["v.load", 3, 3, None],
         vec!["v.store", 4, 4, None],
         vec!["v.add", 2, 2, None],
+        vec!["v.sub", 2, 2, None],
         vec!["v.mul", 2, 2, None],
         vec!["v.or", 2, 2, None],
+        vec!["v.and", 2, 2, None],
+        vec!["v.xor", 2, 2, None],
         vec!["v.fma", 3, 3, None],
         vec!["v.broadcast", 1, 2, None],
         vec!["v.cmpeq", 2, 2, None],
@@ -1832,6 +1837,7 @@ pub fn xav_air_builtin_clo_names() -> XaiStrList {
         "make-pid",
         "map",
         "map-del",
+        "map-fold",
         "map-from-pairs",
         "map-get",
         "map-has",
@@ -2813,6 +2819,8 @@ pub fn xav_air_l_misc_typing_err(dsts: XaiStrPairList, op: String, args: Val, va
         (op == "l.fma") ||
         (op == "l.fmsub")) {
         al_or(xav_air_dst1_err(dsts, "float", op), || xav_air_opnds_in_err(args, d0, val_ty, op, 0))
+    } else if ((op == "l.fmin") || (op == "l.fmax")) {
+        al_or(xav_air_dst1_err(dsts, "f64", op), || xav_air_opnds_in_err(args, "f64", val_ty, op, 0))
     } else if (op == "l.cvt.i64.f64") {
         al_or(xav_air_dst1_err(dsts, "i64", op), || xav_air_opnds_in_err(args, "f64", val_ty, op, 0))
     } else if (op == "l.cvt.f64.i64") {
@@ -3072,11 +3080,14 @@ pub fn xav_air_v_typing_err(dsts: XaiStrPairList, op: String, args: Val, val_ty:
     let rem = xav_air_after_ty(args);
     let d0 = (if pairp(dsts) { tail(head(dsts)) } else { None });
     if ((op == "v.add") ||
+        (op == "v.sub") ||
         (op == "v.mul") ||
         (op == "v.fma") ||
         (op == "v.cmpeq") ||
         (op == "v.cmpgt") ||
-        (op == "v.or")) {
+        (op == "v.or") ||
+        (op == "v.and") ||
+        (op == "v.xor")) {
         al_or(xav_air_dst1_err(dsts, "vec", op), || xav_air_opnds_in_err(args, "vec", val_ty, op, 0))
     } else if (op == "v.broadcast") {
         al_or(

@@ -5,7 +5,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -758,8 +758,8 @@ fn xav_amir_rt_data_lbl_p(lbl: Val) -> bool {
 
 /// Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 /// Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
-/// I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191; rejects Win64
-/// probe 182 and reserved 184..185); label ops route to `xav-amir-check-inst-labels`.
+/// minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191; rejects Win64
+/// probe 182); label ops route to `xav-amir-check-inst-labels`.
 pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls: HashMap<String, V>, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool) -> Val {
     if (!pairp(ins)) {
         concat(fn_name, "@", idx.to_string(), ": MIR instruction is not a list")
@@ -768,14 +768,12 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
         let alen = xav_list_len(ins);
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 191) ||
+            (op > 195) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
-            (op == 182) ||
-            (op == 184) ||
-            (op == 185)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..191: ", op.to_string())
+            (op == 182)) {
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..195: ", op.to_string())
         } else {
             match op {
                 0 | 5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 47 | 180 => {
@@ -937,7 +935,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         concat(fn_name, "@", idx.to_string(), ": invalid movdqu-mx operand in op 151")
                     }
                 }
-                152 | 153 | 154 | 156 | 158 | 159 | 160 | 179 | 181 => {
+                152 | 153 | 154 | 156 | 158 | 159 | 160 | 179 | 181 | 184 | 185 | 192 | 193 | 194 | 195 => {
                     if ((alen == 3) &&
                         al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
                         al_truthy(&(xav_reg_ok_p(xav_i2(ins))))) {

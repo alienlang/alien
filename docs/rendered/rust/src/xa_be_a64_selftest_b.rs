@@ -3,7 +3,7 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -1758,6 +1758,7 @@ fn xa_be_a64_selftest_encoder_bit_pattern_spot() -> Val {
         panic!("{}", "a64 mixed GPR/FP parcopy selftest failed")
     };
     let _cmp0_tst_check = xa_be_a64_cmp0_tst_selftest();
+    let _p9_peep_check = xa_be_a64_p9_peep_selftest();
     let _rotate_check = xa_be_a64_rotate_selftest();
     let _mmio_check = xa_be_a64_mmio_selftest();
     let _r11_peep_fail = xa_be_a64_r11_peep_edge_selftest();
@@ -3159,19 +3160,27 @@ fn xa_be_a64_selftest_r4_perf_codegen_checks(lmod: Val, cmod0: Val, fmap: Val, i
                                                                                                                             if al_truthy(&(xa_be_a64_rt_nogc_p("rt_big_cmp_abs"))) {
                                                                                                                                 if al_truthy(&(xa_be_a64_rt_nogc_p("rt_el_core"))) {
                                                                                                                                     if al_truthy(&(xa_be_a64_rt_nogc_p("rt_ryu_ent_mv"))) {
-                                                                                                                                        (
-                                                                                                                                            (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_int")))) &&
-                                                                                                                                            (
-                                                                                                                                                (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_f64_to_int")))) &&
+                                                                                                                                        if al_truthy(&(xa_be_a64_rt_nogc_p("rt_ffi_read_i64_fx"))) {
+                                                                                                                                            if al_truthy(&(xa_be_a64_rt_nogc_p("rt_ffi_read_leb128_to"))) {
                                                                                                                                                 (
-                                                                                                                                                    (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_string_to_number")))) &&
+                                                                                                                                                    (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_int")))) &&
                                                                                                                                                     (
-                                                                                                                                                        (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_string_ref")))) &&
-                                                                                                                                                        (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_elt"))))
+                                                                                                                                                        (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_f64_to_int")))) &&
+                                                                                                                                                        (
+                                                                                                                                                            (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_string_to_number")))) &&
+                                                                                                                                                            (
+                                                                                                                                                                (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_string_ref")))) &&
+                                                                                                                                                                (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_elt"))))
+                                                                                                                                                            )
+                                                                                                                                                        )
                                                                                                                                                     )
                                                                                                                                                 )
-                                                                                                                                            )
-                                                                                                                                        )
+                                                                                                                                            } else {
+                                                                                                                                                None
+                                                                                                                                            }
+                                                                                                                                        } else {
+                                                                                                                                            None
+                                                                                                                                        }
                                                                                                                                     } else {
                                                                                                                                         None
                                                                                                                                     }

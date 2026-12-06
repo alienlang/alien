@@ -1,10 +1,10 @@
-// [Alien pure view (rust) | 145 fns, 19 structs | 84 effectful]
+// [Alien pure view (rust) | 142 fns, 18 structs | 84 effectful]
 // effects: spawn=11
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -18,7 +18,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_h2 {
-    // export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-max-conn-buffer, acr-h2-max-pending-ctl, acr-h2-max-ctl-frames, acr-h2-reader-window, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-request-async-within, acr-h2-await, acr-h2-reset-stream, acr-h2-cancel-stream, acr-h2-ping, acr-h2-close
+    // export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-max-conn-buffer, acr-h2-max-pending-ctl, acr-h2-max-ctl-frames, acr-h2-reader-window, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-request-async-within, acr-h2-await, acr-h2-reset-stream, acr-h2-cancel-stream, acr-h2-ping, acr-h2-close
 
     use acr_net as net;
 
@@ -117,19 +117,11 @@ pub mod acr_h2 {
         HpackErr(String),
     }
 
-    /// Tagged union of values stored in HTTP/2 request and response maps.
-    #[derive(Debug, Clone, PartialEq)]
-    pub enum H2Val {
-        H2VInt(i64),
-        H2VStr(String),
-        H2VHdrs(HashMap<String, String>),
-    }
+    /// HTTP/2 request record containing :method, :path, :scheme, :authority, :headers, :trailers, :body.
+    pub type H2ReqMap = HashMap<Val, Val> /* record {:authority: String, :body: String, :headers: HashMap<String, String>, :method: String, :path: String, :scheme: String, :trailers: HashMap<String, String>} */;
 
-    /// HTTP/2 request map containing :method, :path, :scheme, :authority, :headers, :trailers, :body.
-    pub type H2ReqMap = HashMap<Symbol, H2Val>;
-
-    /// HTTP/2 response map containing :status, :headers, :body.
-    pub type H2RespMap = HashMap<Symbol, H2Val>;
+    /// HTTP/2 response record containing :status, :headers, :body.
+    pub type H2RespMap = HashMap<Val, Val> /* record {:body: String, :headers: HashMap<String, String>, :status: i64} */;
 
     /// Outcome of an HTTP/2 client request; trailers are kept apart from the initial response headers.
     #[derive(Debug, Clone, PartialEq)]
@@ -696,99 +688,73 @@ pub mod acr_h2 {
         }
     }
 
-    /// Build a typed HTTP/2 response map with :status, :headers, and :body.
+    /// Build a typed HTTP/2 response record with :status, :headers, and :body.
     pub fn acr_h2_response(status: i64, headers: HashMap<String, String>, body: String) -> H2RespMap {
-        let m0 = HashMap::from([(sym(":status"), acr_h2::H2Val::H2VInt(status))]);
-        let m1 = map_put(m0, sym(":headers"), acr_h2::H2Val::H2VHdrs(headers));
-        let m2 = map_put(m1, sym(":body"), acr_h2::H2Val::H2VStr(body));
-        m2
+        HashMap::from([(sym(":status"), status), (sym(":headers"), headers), (sym(":body"), body)])
     }
 
-    /// Preserve the typed H2Val patterns while sharing absent-key and wrong-tag handling.
-    // macro
-    pub fn h2_map_field(m: Val, k: Val, tag: Val, fallback: Val) -> Val {
-        vec![sym("if"), vec![sym("has"), m, k], vec![sym("match"), vec![sym("get"), m, k], vec![vec![tag, sym("v")], sym("v")], vec![sym("_"), fallback]], fallback]
-    }
-
-    /// Extract a string field from an H2Val map, returning fallback if missing or wrong tag.
-    // local
-    fn h2_map_str(m: HashMap<Symbol, H2Val>, k: Symbol, fallback: String) -> String {
-        h2_map_field(m, k, h2vstr, fallback)
-    }
-
-    /// Extract an integer field from an H2Val map, returning fallback if missing or wrong tag.
-    // local
-    fn h2_map_i64(m: HashMap<Symbol, H2Val>, k: Symbol, fallback: i64) -> i64 {
-        h2_map_field(m, k, h2vint, fallback)
-    }
-
-    /// Extract a string-to-string header map from an H2Val map, returning empty map if missing.
-    // local
-    fn h2_map_hdrs(m: HashMap<Symbol, H2Val>, k: Symbol) -> HashMap<String, String> {
-        h2_map_field(m, k, h2vhdrs, HashMap::new())
-    }
-
-    /// Return the :method string from an HTTP/2 request map.
+    /// Return the :method string from an HTTP/2 request record.
     pub fn acr_h2_req_method(req: H2ReqMap) -> String {
-        h2_map_str(req, sym(":method"), "")
+        req.get(sym(":method"))
     }
 
-    /// Return the :path string from an HTTP/2 request map.
+    /// Return the :path string from an HTTP/2 request record.
     pub fn acr_h2_req_path(req: H2ReqMap) -> String {
-        h2_map_str(req, sym(":path"), "/")
+        req.get(sym(":path"))
     }
 
-    /// Return the :scheme string from an HTTP/2 request map.
+    /// Return the :scheme string from an HTTP/2 request record.
     pub fn acr_h2_req_scheme(req: H2ReqMap) -> String {
-        h2_map_str(req, sym(":scheme"), "http")
+        req.get(sym(":scheme"))
     }
 
-    /// Return the :authority string from an HTTP/2 request map.
+    /// Return the :authority string from an HTTP/2 request record.
     pub fn acr_h2_req_authority(req: H2ReqMap) -> String {
-        h2_map_str(req, sym(":authority"), "")
+        req.get(sym(":authority"))
     }
 
-    /// Return the :headers map from an HTTP/2 request map.
+    /// Return the :headers map from an HTTP/2 request record.
     pub fn acr_h2_req_headers(req: H2ReqMap) -> HashMap<String, String> {
-        h2_map_hdrs(req, sym(":headers"))
+        req.get(sym(":headers"))
     }
 
-    /// Return the :body string from an HTTP/2 request map.
+    /// Return the :body string from an HTTP/2 request record.
     pub fn acr_h2_req_body(req: H2ReqMap) -> String {
-        h2_map_str(req, sym(":body"), "")
+        req.get(sym(":body"))
     }
 
-    /// Return the :status code from an HTTP/2 response map.
+    /// Return the :status code from an HTTP/2 response record.
     pub fn acr_h2_resp_status(resp: H2RespMap) -> i64 {
-        h2_map_i64(resp, sym(":status"), 200)
+        resp.get(sym(":status"))
     }
 
-    /// Return the :headers map from an HTTP/2 response map.
+    /// Return the :headers map from an HTTP/2 response record.
     pub fn acr_h2_resp_headers(resp: H2RespMap) -> HashMap<String, String> {
-        h2_map_hdrs(resp, sym(":headers"))
+        resp.get(sym(":headers"))
     }
 
-    /// Return the :body string from an HTTP/2 response map.
+    /// Return the :body string from an HTTP/2 response record.
     pub fn acr_h2_resp_body(resp: H2RespMap) -> String {
-        h2_map_str(resp, sym(":body"), "")
+        resp.get(sym(":body"))
     }
 
     /// Return the request trailer fields (kept apart from :headers so trailers never override them).
     pub fn acr_h2_req_trailers(req: H2ReqMap) -> HashMap<String, String> {
-        h2_map_hdrs(req, sym(":trailers"))
+        req.get(sym(":trailers"))
     }
 
-    /// Build an HTTP/2 request map from decoded pseudo-headers, regular headers, trailers, and body.
+    /// Build an HTTP/2 request record from decoded pseudo-headers, regular headers, trailers, and body.
     // local
     fn make_req_map(method: String, path: String, scheme: String, authority: String, headers: HashMap<String, String>, trailers: HashMap<String, String>, body: String) -> H2ReqMap {
-        let m0 = HashMap::from([(sym(":method"), acr_h2::H2Val::H2VStr(method))]);
-        let m1 = map_put(m0, sym(":path"), acr_h2::H2Val::H2VStr(path));
-        let m2 = map_put(m1, sym(":scheme"), acr_h2::H2Val::H2VStr(scheme));
-        let m3 = map_put(m2, sym(":authority"), acr_h2::H2Val::H2VStr(authority));
-        let m4 = map_put(m3, sym(":headers"), acr_h2::H2Val::H2VHdrs(headers));
-        let m5 = map_put(m4, sym(":trailers"), acr_h2::H2Val::H2VHdrs(trailers));
-        let m6 = map_put(m5, sym(":body"), acr_h2::H2Val::H2VStr(body));
-        m6
+        HashMap::from([
+            (sym(":method"), method),
+            (sym(":path"), path),
+            (sym(":scheme"), scheme),
+            (sym(":authority"), authority),
+            (sym(":headers"), headers),
+            (sym(":trailers"), trailers),
+            (sym(":body"), body)
+        ])
     }
 
     /// Return the default receive body bound (16 MiB) applied by servers and clients.
@@ -1299,9 +1265,9 @@ pub mod acr_h2 {
     // !caps: (!io !actors !e)
     fn srv_worker_run(handler: impl Fn(H2ReqMap) -> H2RespMap, writer: Pid<H2writercmd>, coord: Pid<H2srvcoordmsg>, sid: i64, req: H2ReqMap) -> bool {
         let resp = handler(req);
-        let body = acr_h2_resp_body(resp);
-        send(writer, h2wsendresp(sid, acr_h2_resp_status(resp), acr_h2_resp_headers(resp), body));
-        send(coord, h2srvworkerdone(sid, self_(), srv_small_job_p(acr_h2_req_body(req), body)));
+        let body = resp.get(sym(":body"));
+        send(writer, h2wsendresp(sid, resp.get(sym(":status")), resp.get(sym(":headers")), body));
+        send(coord, h2srvworkerdone(sid, self_(), srv_small_job_p(req.get(sym(":body")), body)));
         true
     }
 

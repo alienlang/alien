@@ -376,7 +376,8 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_b_i64_vec_set") or
         al_equal(rtn, "rt_b_bytes_to_i64_vec") or
         al_equal(rtn, "rt_fbip_i64_vec_set") or
-        al_equal(rtn, "rt_b_i32_vec_hist")):
+        al_equal(rtn, "rt_b_i32_vec_hist") or
+        al_truthy(xa_word_ntt_rt_p(rtn))):
         return ["kind", "i64-vec"]
     elif (al_equal(rtn, "rt_b_i32_vec_make") or
         al_equal(rtn, "rt_b_i32_vec_from_list") or

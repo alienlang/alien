@@ -550,7 +550,7 @@ Because `exp.db.store` enforces fixed schema arity per table ID and supports `Tx
     **`(status == running) ∧ (lease-epoch == expected-epoch) ∧ (now-unix-ms <= lease-until-unix-ms)`**,
     fencing expired workers **immediately at lease expiry**, even before another worker reclaims!
 - **Supervisor & Cron live API alignment**:
-  - Uses exact `acr_supervisor/start-supervisor-typed 'one-for-one child-specs max-restarts` with `xa-try` isolation.
+  - Uses linked, one-for-one workers with the `acr_supervisor` control protocol and `xa-try` isolation. The supervisor retains one typed dispatcher; child records contain only IDs and PIDs.
   - Cron scheduler calls `exp.cron/cron-parse` & `exp.cron/cron-next` (handling `Result` fail-closed), atomically updating `_mvc_cron_state.last-enqueued-unix` in the same `MvcRepo` transaction as job enqueue, with bounded catch-up (`max-catchup = 1`, skipping missed intervals during long outages unless configured otherwise).
 - **Honest delivery & durability contract**: **at-least-once** delivery (handlers MUST be idempotent for irreversible side effects); `DurableTier2Sync` provides `fdatasync` power-loss durability, `DurableWalBuffered` survives process crashes without power-loss sync, and `DurableMemory` is volatile/test-only.
 
@@ -561,18 +561,22 @@ Because `exp.db.store` enforces fixed schema arity per table ID and supports `Tx
 ### 7.1 Single-Call App Boot (`exp.mvc.app`)
 
 ```lisp
-(defapp BoardApp
-  (:db-dir "./data/board" :durability 'tier2-sync :readers 2)
-  (:migrations (list m-20261206-01-create-posts))
-  (:secret-env "ALIEN_MVC_SECRET")       ;; fails closed if < 32 bytes unless :dev-ephemeral-secret t
-  (:origin "http://127.0.0.1:8080")
-  (:trusted-proxies (list "127.0.0.1/32")) ;; Wave 5 exp.web.proxy/TrustedProxyCfg
-  (:routes app-routes)
-  (:streams :authz board-stream-authz :max-clients 256 :max-per-principal 8)
-  (:jobs :workers 4 :handlers (list SendWelcomeEmail))
-  (:static "/static" (list (asset "/app.css" "text/css" (app-css))))
-  (:security :csp-mode 'mvc-strict :gzip t :rate-limit (list 120 60 10000)))
+(app/defapp BoardApp
+  (:db-dir "./data/board") (:durability (mig/DurableTier2Sync)) (:key-id "board-v1")
+  (:readers 2) (:acceptors 2) (:port 8080) (:origin "http://127.0.0.1:8080")
+  (:migrations (list (m-create-posts))) (:tables (list (post-table-meta)))
+  (:secret-env "ALIEN_MVC_SECRET")
+  (:routes app-routes app-routes-dispatch)
+  (:streams (app/make-mvcstreamcfg 8 256 board-stream-authz snapshot-ops snapshot-html))
+  (:jobs (app/make-mvcjobscfg "mail" 4 5000 20) start-mail-workers)
+  (:static (list (app/make-mvcasset "/static/app.css" (app-css) nil)))
+  (:security (:gzip t) (:rate-limit (auth/make-ratelimitcfg 120 60 10000))))
 ```
+
+`defapp` defines a boot function (`BoardApp` above) returning a `Result` with the app handle.
+Use `(:params ((name Type) ...))` to pass runtime inputs to clause expressions. `:secret-env` reads
+an exact name from the Linux startup environment; it is mutually exclusive with `:secret`. An absent
+or short secret fails closed unless `:dev-ephemeral-secret` is explicitly enabled.
 
 `mvc-serve` startup & runtime wiring:
 1. Validates `>= 32 B` master secret -> HKDF-derives `cookie-aead-key` and `csrf-hmac-key` (unwrapping `Result` fail-closed!); validates `web-wall-clock-offset-s > 0` (fail closed!).
@@ -580,10 +584,12 @@ Because `exp.db.store` enforces fixed schema arity per table ID and supports `Tx
 3. Compiles `Router` + `BearerScopeTable`, builds in-memory `StaticBundle` configured explicitly with **`(static-bundle-with-csp b (mw/default-csp-cfg))`** (overriding `static-bundle-empty`'s Wasm Profile A default so `form-action 'self'` holds!), and registers trusted `ScriptManifest` entries directly from the validated static bundle (proving asset provenance and non-redirecting local URLs!).
 4. Spawns shared `RateLimitActor` (wrapping `exp.web.auth/RateLimiter`) + integrates Wave 5 `exp.web.proxy/TrustedProxyCfg` & `proxy-extract-client`:
    - **Honest Phase 2 vs Phase 4 peer-IP staging**: current `lib/acr_net.aln` returns only TCP `fd` (leaving `peer-addr = ""` in `server.aln`/`tls_split.aln`). In **Phase 2**, whenever `peer-addr == ""`, `proxy-extract-client` **ignores ALL `X-Forwarded-*` headers fail-closed** (anti-spoofing!) and `RateLimitActor` keys by authenticated `uid`/`sid` (or connection/global bucket for anonymous traffic). In **Phase 4** (coordinated with the acr owner on `src/xa_acr_reactor_net.aln` + `lib/acr_net.aln`), adding `acr-tcp-peer-addr` (`getpeername(2)`) populates real socket `peer-addr` and activates full CIDR-allowlisted per-IP proxy extraction!
-5. Spawns `StreamBroker` + `LiveAdmissionController` (if `:streams`), supervised job workers (if `:jobs`), and `exp.web.dev_host/DevReloadHub` (if `--dev` SSR reload mode).
-6. Starts `exp.mvc.app` HTTP/1.1 connection dispatcher (with Wave 5 `exp.web.proxy/DrainCoord` graceful drain + per-request `MvcEntropy` CSPRNG written into `ReqEnv.nonce` + `/mvc/stream` SSE + `/mvc/ws` WS + optional finite TLS/H2 via `exp.web.tls_split`).
+5. Spawns `StreamBroker` (if `:streams`) and supervised job workers via the supplied factory (if `:jobs`).
+6. Starts the `exp.mvc.app` HTTP/1.1 dispatcher with `exp.web.proxy/DrainCoord`, per-request CSPRNG `MvcEntropy` in `ReqEnv.nonce`, and `/mvc/stream` SSE.
+   - `/mvc/ws`, `exp.web.dev_host/DevReloadHub`, and native TLS/H2 on `mvc-serve` are staged for Phase 4 alongside `exp.web.unified`.
+     Phase 2 HTTPS deployments terminate TLS at a same-origin reverse proxy and forward HTTP/1.1.
    - `:gzip t` uses `exp.web.mw/mw-gzip` (compresses non-cookie `RespBytes` JSON/static; intentionally skips cookie-bearing responses / `RespHtml` for BREACH safety).
-   - Graceful shutdown: `mvc-drain-stop` triggers `DrainCoord` (new requests -> `503` + `Connection: close`), waits boundedly for in-flight requests, stops streams/workers, checkpoints `DiskDb`, and closes FDs. (OS `SIGTERM`/`SIGINT` signal bindings hook into `mvc-drain-stop` in Phase 4.)
+   - Graceful shutdown: `mvc-drain-stop` triggers `DrainCoord` (new requests -> `503` + `Connection: close`), waits boundedly for in-flight HTTP requests, cancels remaining connections, stops streams/workers, and closes `DiskDb` and its FDs. A cancelled job becomes reclaimable after its lease expires. OS `SIGTERM`/`SIGINT` bindings are staged for Phase 4.
 
 ### 7.2 Two Distinct Test Harnesses (`exp.mvc.test_pure` vs `exp.mvc.test_acr`)
 
@@ -683,7 +689,7 @@ Matched feature-parity **Multi-User Board MVC App** (`User`, `Post`, `Comment`; 
 | `lib/exp/mvc/model.aln` | ~700 / 2,000 | `!fs !io !actors !try` | `defmodel` macro + data-only `MvcRepo` Writer + `O(|ops|)` delta-replicated Reader actors (`AmortizedLease`, both-branch `diskdb-fenced-p`, `row-ver` CAS, writer-owned uniqueness, `RevokeBarrier`, `RepoCompoundRead`, batch preloaders) |
 | `lib/exp/mvc/stream.aln` | ~540 / 2,000 | `!io !actors` | Typed per-channel `StreamBroker` (`SafeHtmlFragment`, `AttachGrant`, `POST /mvc/stream/grant`, `_mvc_stream_watermarks`, sync `StreamRevoke`) + SSE/WS framing + hardened inert `<template>` `/mvc/stream.js` (`aw-csrf` JSON script) |
 | `lib/exp/mvc/job.aln` | ~480 / 2,000 | `!fs !io !actors !try` | `defjob`, durable `_mvc_jobs`/`_mvc_job_dlq`/`_mvc_cron_state`, expiry-checked `lease-epoch` fencing, claim-time `attempts < max-attempts`, `acr_supervisor` workers, `exp.cron` |
-| `lib/exp/mvc/app.aln` | ~540 / 2,000 | `!fs !io !actors !try` | `defapp`, `mvc-serve` (H1 connection dispatcher with SSE/WS + `MvcEntropy` -> `ReqEnv.nonce` + `RateLimitActor` + Wave 5 `exp.web.proxy` + `StaticBundle` `'mvc-strict` CSP + `DevReloadHub` + optional finite TLS/H2) |
+| `lib/exp/mvc/app.aln` | ~1,100 / 2,000 | `!fs !io !actors !try` | `defapp`, `mvc-serve` (H1 and SSE, `ReqEnv.nonce`, rate limiting, `DrainCoord`, and an in-memory `StaticBundle` with MVC CSP) |
 | `lib/exp/mvc/test_acr.aln` | ~260 / 2,000 | `!fs !io !actors !try` | Full-stack ACR + `DurableMemory` `DiskDb` integration & crash/fence/stale-lease injection harness |
 | `tools/mvc/alien_mvc.aln` | ~750 / 3,000 | `!fs !io !try` | `alien-mvc` CLI (`new`, `gen scaffold/model/migration/mobile-schema`, `routes`, `db:migrate/status`, `dev`) |
 | `examples/mvc/alienmvc_board.aln` | ~150 | `--acr --strict-types` | Full-stack real-time board showcase replacing 1,036-LOC manual plumbing |
@@ -694,7 +700,7 @@ Matched feature-parity **Multi-User Board MVC App** (`User`, `Post`, `Comment`; 
 
 ### 11.2 Phased Delivery Plan
 
-- **Phase 0 (Design Convergence)**: Tripartite cross-model review (**Claude Opus 5.5 + OpenAI GPT-6.2-Sol + Gemini-4-Neon**) of `docs/ALIEN-MVC-DESIGN.md` iterated to unanimous 3/3 `APPROVE (0C/0H/0M)`, landed cleanly on `origin/main`.
+- **Phase 0 (Design Convergence)**: Tripartite cross-model review of `docs/ALIEN-MVC-DESIGN.md` iterated to unanimous 3/3 `APPROVE (0C/0H/0M)`, landed cleanly on `origin/main`.
 - **Phase 1 (Core Pure MVC, Pure Schema & Zero-Tax Views)**: Additive `SafeHtmlBuilder` / `SafeHtmlFragment` extensions in `lib/exp/web/html.aln` + `lib/exp/mvc/{core,changeset,schema,types,params,view,form,session,router,controller,test_pure}.aln` + comprehensive unit/adversarial/multi-module/`.xao`/`wasm32` test suite (`tests/mvc/mvc_core_test.aln`) + cross-model review + merge.
 - **Phase 2 (AmortizedLease, Delta-Replicated `MvcRepo`, Forward-Only Migrations, Typed Live Streams, Expiry-Fenced Jobs, App Boot & Showcase)**: Prereq Wave 5 `lib/exp/web/proxy.aln` + additive `AmortizedLease` in `lib/exp/web/data.aln` + `lib/exp/mvc/{migrate,model,stream,job,app,test_acr}.aln` + `examples/mvc/alienmvc_board.aln` (~150 LOC full-stack real-time app) + integration/crash/fence/stale-lease tests (`tests/mvc/mvc_fullstack_test.aln`) + cross-model review + merge.
 - **Phase 3 (CLI Scaffolder, Lean 4.36.0 Proofs, User Guide & MVC Benchmarks)**: `tools/mvc/alien_mvc.aln`, `bench/verify/mvc/AlienMvcSafety.lean` (verified live with Lean 4.36.0, 0 `sorry`), `docs/ALIEN-MVC-GUIDE.md`, and `bench/web/mvc/` matched feature-parity benchmarks (`AlienMVC >= 0.95× Raw AlienWeb`, vs Go, Node, Python, Ruby).

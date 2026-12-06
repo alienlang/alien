@@ -6,7 +6,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -2525,7 +2525,7 @@ pub fn xa_lean_inst_checks(ins: Val, va: Val, tbl: Val, acc: Val) -> Val {
                 acc
             }
         }
-        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 78 | 189 | 139 | 79 | 80 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 99 | 100 | 101 | 102 | 116 | 117 | 118 | 119 | 132 | 133 | 152 | 153 | 154 | 156 | 158 | 159 | 160 | 163 | 168 => {
+        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 78 | 189 | 139 | 79 | 80 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 99 | 100 | 101 | 102 | 116 | 117 | 118 | 119 | 132 | 133 | 152 | 153 | 154 | 156 | 158 | 159 | 160 | 163 | 168 | 184 | 185 => {
             xa_lean_push_regreg(op, nth(1, ins), nth(2, ins), acc)
         }
         2 | 14 | 38 | 81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 135 | 143 => {
@@ -2909,10 +2909,11 @@ pub fn xa_check_enc_sizes_loop(insts: Val, pos: Val, codeend: Val, tbl: Val, idx
 /// Self-check that relaxation size predictions match exact emitted machine-code sizes for an IR sequence.
 pub fn xa_check_enc_sizes(codeinsts: Val) -> Val {
     let ninsts = xa_norm_insts(codeinsts);
-    let rel = xa_relax_code_chunk(ninsts, 176, 4194304, None);
+    let codeoff = xa_elf_code_off();
+    let rel = xa_relax_code_chunk(ninsts, codeoff, 4194304, None);
     let codeend = head(rel);
     let tbl1 = nth(1, rel);
     let rcode = nth(2, rel);
-    xa_check_enc_sizes_loop(rcode, 176, codeend, tbl1, 0)
+    xa_check_enc_sizes_loop(rcode, codeoff, codeend, tbl1, 0)
 }
 

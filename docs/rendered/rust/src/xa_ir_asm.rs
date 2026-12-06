@@ -5,7 +5,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -236,6 +236,10 @@ pub fn xa_op_id_m2(op: String) -> i64 {
         81
     } else if (op == "mulsd-xx") {
         88
+    } else if (op == "minsd-xx") {
+        184
+    } else if (op == "maxsd-xx") {
+        185
     } else if (op == "mulpd-xx") {
         100
     } else if (op == "movsd-xx") {
@@ -313,6 +317,12 @@ pub fn xa_op_id_p(op: String) -> i64 {
         179
     } else if (op == "pcmpgtb-xx") {
         181
+    } else if (op == "paddq-xx") {
+        192
+    } else if (op == "psubq-xx") {
+        193
+    } else if (op == "pand-xx") {
+        195
     } else if (op == "pshufd-xxi") {
         155
     } else if (op == "pshufb-xx") {
@@ -350,6 +360,8 @@ pub fn xa_op_id_s(op: String) -> i64 {
         67
     } else if (op == "subsd-xx") {
         87
+    } else if (op == "subpd-xx") {
+        194
     } else if (op == "sqrtsd-xx") {
         90
     } else if (op == "setcc") {
@@ -2241,7 +2253,7 @@ pub fn xa_peep_o2_fold_lea(prev: Val, ins: Val, op2: Val, acc: Val, rem: Val) ->
 pub fn xa_peep_op_modifies_reg_p(ins: Val, reg: Val) -> Val {
     let op = head(ins);
     match op {
-        3 | 10 | 13 | 17 | 22 | 28 | 39 | 41 | 43 | 45 | 188 | 190 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 => {
+        3 | 10 | 13 | 17 | 22 | 28 | 39 | 41 | 43 | 45 | 188 | 190 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 => {
             None
         }
         1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 139 | 141 | 143 | 148 | 163 | 177 => {
@@ -3187,7 +3199,7 @@ pub fn xa_gcd_regpos(op: Val) -> Val {
         76 | 145 => {
             vec![2, 3]
         }
-        81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 => {
+        81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 => {
             None
         }
         _ => {
@@ -4602,6 +4614,24 @@ fn xa_gas_inst_high(op: Val, ins: Val) -> Val {
         }
         181 => {
             xa_gas_xx("  pcmpgtb ", nth(1, ins), nth(2, ins))
+        }
+        184 => {
+            xa_gas_xx("  minsd ", nth(1, ins), nth(2, ins))
+        }
+        185 => {
+            xa_gas_xx("  maxsd ", nth(1, ins), nth(2, ins))
+        }
+        192 => {
+            xa_gas_xx("  paddq ", nth(1, ins), nth(2, ins))
+        }
+        193 => {
+            xa_gas_xx("  psubq ", nth(1, ins), nth(2, ins))
+        }
+        194 => {
+            xa_gas_xx("  subpd ", nth(1, ins), nth(2, ins))
+        }
+        195 => {
+            xa_gas_xx("  pand ", nth(1, ins), nth(2, ins))
         }
         186 => {
             match nth(1, ins) {

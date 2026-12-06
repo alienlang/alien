@@ -1329,18 +1329,18 @@ inductive ResultResult (ok : Type) (err : Type) where
   deriving Repr, DecidableEq
 
 structure ExpCryptoSha3Xof where
-  st : List Int
+  st : List UInt8
   rate : Int
   fresh : Bool
   out : List UInt8
   deriving Repr, DecidableEq
 
-@[simp] def exp_crypto_sha3_make_xof (__xal_var_st : AVal) (__xal_var_rate : AVal) (__xal_var_fresh : AVal) (__xal_var_out : AVal) : AVal := (aGuardTy (aIsI64Vec __xal_var_st) __xal_var_st (aGuard (aIn61 __xal_var_rate) (aGuardTy (aIsStr __xal_var_out) __xal_var_out (AVal.vec [AVal.sym "__struct_exp.crypto_sha3/xof", __xal_var_st, __xal_var_rate, __xal_var_fresh, __xal_var_out]))))
+@[simp] def exp_crypto_sha3_make_xof (__xal_var_st : AVal) (__xal_var_rate : AVal) (__xal_var_fresh : AVal) (__xal_var_out : AVal) : AVal := (aGuardTy (aIsStr __xal_var_st) __xal_var_st (aGuard (aIn61 __xal_var_rate) (aGuardTy (aIsStr __xal_var_out) __xal_var_out (AVal.vec [AVal.sym "__struct_exp.crypto_sha3/xof", __xal_var_st, __xal_var_rate, __xal_var_fresh, __xal_var_out]))))
 @[simp] def exp_crypto_sha3_xof_p : AVal -> AVal
   | AVal.vec [AVal.sym "__struct_exp.crypto_sha3/xof", _, _, _, _] => aTrue
   | _ => AVal.nil
-@[simp] def exp_crypto_sha3_xof_st (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsBoxedStruct "__struct_exp.crypto_sha3/xof" 4) v) v (let __xal_ret := (aVecRef v (AVal.int 1)); (aGuardTy (aIsI64Vec __xal_ret) __xal_ret __xal_ret))
-@[simp] def exp_crypto_sha3_xof_with_st (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_exp.crypto_sha3/xof" 4) v) v (aGuardTy (aIsI64Vec nv) nv (aVecSet v (AVal.int 1) nv))
+@[simp] def exp_crypto_sha3_xof_st (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsBoxedStruct "__struct_exp.crypto_sha3/xof" 4) v) v (let __xal_ret := (aVecRef v (AVal.int 1)); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret))
+@[simp] def exp_crypto_sha3_xof_with_st (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_exp.crypto_sha3/xof" 4) v) v (aGuardTy (aIsStr nv) nv (aVecSet v (AVal.int 1) nv))
 @[simp] def exp_crypto_sha3_xof_rate (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 2) | _ => aGuardTy ((aIsBoxedStruct "__struct_exp.crypto_sha3/xof" 4) v) v (aRet61 (aVecRef v (AVal.int 2)))
 @[simp] def exp_crypto_sha3_xof_with_rate (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_exp.crypto_sha3/xof" 4) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 2) nv))
 @[simp] def exp_crypto_sha3_xof_fresh (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 3) | _ => aGuardTy ((aIsBoxedStruct "__struct_exp.crypto_sha3/xof" 4) v) v (aVecRef v (AVal.int 3))

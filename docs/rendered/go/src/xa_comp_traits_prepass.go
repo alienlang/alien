@@ -446,7 +446,8 @@ func xaScanPreHoLoop(stk any, best any) any {
 				} else if (alEqual(hn, "funcall") ||
 					alEqual(hn, "pfold") ||
 					alEqual(hn, "pmap") ||
-					alEqual(hn, "pmap-vec")) {
+					alEqual(hn, "pmap-vec") ||
+					alEqual(hn, "map-fold")) {
 					return xaScanPreHoLoop(
 						xaScanPrePushLex(args, lex, rem),
 						func() any { if (best < 2) { return 2 }; return best }(),
@@ -790,17 +791,48 @@ func xaScanPreMetas(forms any, mod00 any) any {
 	return xaScanPreMetasLoop(forms, mod0, nil, 0, strictP)
 }
 
-// Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 (`no-tc` and `pend` included).
+// Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..10 (`mt-opts`, `acr-preempt`).
 func xaCflagsDropStrict(cf any) any {
-	return []any{
-		xaNthSafe(0, cf),
-		xaNthSafe(1, cf),
-		xaNthSafe(2, cf),
-		xaNthSafe(3, cf),
-		xaNthSafe(4, cf),
-		xaNthSafe(5, cf),
-		xaNthSafe(6, cf),
-		xaNthSafe(7, cf),
+	mt := xaNthSafe(9, cf)
+	acr := xaNthSafe(10, cf)
+	if (!(acr == nil)) {
+		return []any{
+			xaNthSafe(0, cf),
+			xaNthSafe(1, cf),
+			xaNthSafe(2, cf),
+			xaNthSafe(3, cf),
+			xaNthSafe(4, cf),
+			xaNthSafe(5, cf),
+			xaNthSafe(6, cf),
+			xaNthSafe(7, cf),
+			nil,
+			mt,
+			acr,
+		}
+	} else if (!(mt == nil)) {
+		return []any{
+			xaNthSafe(0, cf),
+			xaNthSafe(1, cf),
+			xaNthSafe(2, cf),
+			xaNthSafe(3, cf),
+			xaNthSafe(4, cf),
+			xaNthSafe(5, cf),
+			xaNthSafe(6, cf),
+			xaNthSafe(7, cf),
+			nil,
+			mt,
+		}
+	} else {
+		return []any{
+			xaNthSafe(0, cf),
+			xaNthSafe(1, cf),
+			xaNthSafe(2, cf),
+			xaNthSafe(3, cf),
+			xaNthSafe(4, cf),
+			xaNthSafe(5, cf),
+			xaNthSafe(6, cf),
+			xaNthSafe(7, cf),
+		}
 	}
 }
 

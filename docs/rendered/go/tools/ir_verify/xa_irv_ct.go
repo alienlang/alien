@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 105 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 113 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -241,6 +241,55 @@ func xcbSetFlagsX(st any, s any, src any, x any) any {
 	return []any{alAt(st, 0), []any{s, src, x}, alAt(st, 2), alAt(st, 3)}
 }
 
+// Replace the flags, recording compare operand facts x and the right operand's known value k (see `xcb-small-k`).
+func xcbSetFlagsXk(st any, s any, src any, x any, k any) any {
+	return []any{alAt(st, 0), []any{s, src, x, k}, alAt(st, 2), alAt(st, 3)}
+}
+
+// Known right operand value recorded by the last compare, or nil.
+func xcbFlagsK(fl any) any {
+	if (alLen(fl) > 3) {
+		return alAt(fl, 3)
+	} else {
+		return nil
+	}
+}
+
+// Value of b when it is a known public scalar constant below 2^16, else nil.
+func xcbSmallK(b any) any {
+	if (alTruthy(xctKnownP(b)) && (!alTruthy(xctS(b))) && (xctRs(b) == nil)) {
+		return xctKo(b)
+	} else {
+		return nil
+	}
+}
+
+// Signed upper-bound refinement for an edge on which the last compare x < K or x <= K holds (K below 2^16): every
+// register holding x's value number with a non-negative scalar value lies in [0, 2^16), so bits 16..63 are zero.
+func xcbUbRefine(st any, fl any, holds bool) any {
+	x := alAt(fl, 2)
+	if ((!alTruthy(holds)) || (!pairp(x)) || (xcbFlagsK(fl) == nil)) {
+		return st
+	} else {
+		return xavListFold(
+			func(acc any, r any) any {
+				if (numberp(r) && alEqual(alGet(alAt(acc, 3), r), alHead(x))) {
+					v := xcbReg(acc, r)
+					if (alTruthy(xctNn(v)) && (xctRs(v) == nil) && (xctSo(v) == nil)) {
+						return xcbSetVn(acc, r, xctWithNn(xctMk(xctS(v), xctKz(v), xctKo(v), true, true, nil, nil)), alHead(x))
+					} else {
+						return acc
+					}
+				} else {
+					return acc
+				}
+			},
+			st,
+			mapKeys(alAt(st, 3)),
+		)
+	}
+}
+
 // Current rsp offset relative to the entry rsp, or nil when untracked.
 func xcbSp(st any) any {
 	return xctSo(xcbReg(st, 4))
@@ -391,6 +440,14 @@ func xcbDecide(cc0 string, src any) int64 {
 			return nth(1, src)
 		} else if alEqual(cc, "ne") {
 			return alWrap((1 - nth(1, src)))
+		} else {
+			return -1
+		}
+	} else if alEqual(k, "no-ovf") {
+		if alEqual(cc, "o") {
+			return 0
+		} else if alEqual(cc, "no") {
+			return 1
 		} else {
 			return -1
 		}
@@ -799,11 +856,12 @@ func xcbStepCmp(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 	same := (((!alTruthy(ri)) && (nth(1, ins) == nth(2, ins))) || ((!(va == nil)) && alEqual(va, vb)))
 	s := alOr(xctS(a), func() any { return xctS(b) })
 	if ((op == 10) || (op == 22)) {
-		return c, xcbSetFlagsX(
+		return c, xcbSetFlagsXk(
 			st,
 			s,
 			xcbCmpSrc(a, b, same),
 			func() any { if (va == nil) { return nil }; return alCons(va, xctNn(b)) }(),
+			xcbSmallK(b),
 		), 0, nil
 	} else {
 		return c, xcbSetFlags(
@@ -854,7 +912,8 @@ func xcbStepFlagUse(c XaiCfgMap, st any, ins any, idx int64) any {
 		dec := xcbDecide(nth(1, ins), alAt(fl, 1))
 		old := xcbReg(st, d)
 		bit := func() any { if (dec < 0) { return xctMk(fs, 0, 0, nil, nil, nil, nil) }; return xctConst(dec) }()
-		return alValues(c, xcbSet(
+		vn := xcbFresh(idx)
+		st1 := xcbSetVn(
 			st,
 			d,
 			xctMk(
@@ -866,7 +925,14 @@ func xcbStepFlagUse(c XaiCfgMap, st any, ins any, idx int64) any {
 				nil,
 				nil,
 			),
-		), 0, nil)
+			vn,
+		)
+		return alValues(c, []any{
+			alAt(st1, 0),
+			alAt(st1, 1),
+			alAt(st1, 2),
+			alPut(alAt(st1, 3), alCat("lb", alStr(d)), alCons(vn, bit)),
+		}, 0, nil)
 	}
 }
 
@@ -912,7 +978,7 @@ func xcbStepMov(c XaiCfgMap, st any, ins any, idx int64) any {
 			xctWithRs(sum, xctRsUnion(xctRs(xcbReg(st, nth(2, ins))), xctRs(sum)), xctSo(sum)),
 		), 0, nil)
 	} else if (op == 141) {
-		return alValues(c, xcbSet(st, nth(1, ins), xctZext(xcbReg(st, nth(1, ins)), 8)), 0, nil)
+		return alValues(c, xcbSet(st, nth(1, ins), xcbMovzx8(st, nth(1, ins))), 0, nil)
 	} else if (op == 145) {
 		return alValues(c, xcbSet(
 			st,
@@ -921,6 +987,17 @@ func xcbStepMov(c XaiCfgMap, st any, ins any, idx int64) any {
 		), 0, nil)
 	} else {
 		return alValues(c, xcbSet(st, nth(1, ins), xctData([]any{xcbReg(st, nth(2, ins))})), 0, nil)
+	}
+}
+
+// movzx r32, r8 of register d: when the low byte is still the setcc result recorded for d's current value number,
+// the result is exactly that 0/1 bit (the stale upper bits and their taint are discarded), else a zero extension.
+func xcbMovzx8(st any, d int64) any {
+	e := alGet(alAt(st, 3), alCat("lb", alStr(d)))
+	if (pairp(e) && (!(xcbVn(st, d) == nil)) && alEqual(alHead(e), xcbVn(st, d))) {
+		return xctZext(alTail(e), 1)
+	} else {
+		return xctZext(xcbReg(st, d), 8)
 	}
 }
 
@@ -967,10 +1044,14 @@ func xcbStepUnary(c XaiCfgMap, st any, ins any, idx int64) any {
 	} else if (op == 52) {
 		return alValues(c, xcbSet(st, 2, xctMk(xctS(xcbReg(st, 0)), 0, 0, nil, true, nil, nil)), 0, nil)
 	} else if (op == 77) {
+		a := xcbReg(st, nth(2, ins))
+		imm := nth(3, ins)
+		noOvf := alAnd(xctFx(a), func() any { return ((imm >= 0) && (imm <= 8)) })
+		res := func() any { if (imm == 8) { return xctShlK(a, 3) }; return xctMul(a, xctConst(imm)) }()
 		return alValues(c, xcbSetFlags(
-			xcbSet(st, nth(1, ins), xctMul(xcbReg(st, nth(2, ins)), xctConst(nth(3, ins)))),
-			alOr(alAt(xcbFlags(st), 0), func() any { return xctS(xcbReg(st, nth(2, ins))) }),
-			nil,
+			xcbSet(st, nth(1, ins), res),
+			alOr(alAt(xcbFlags(st), 0), func() any { return xctS(a) }),
+			func() any { if alTruthy(noOvf) { return []any{"no-ovf"} }; return nil }(),
 		), 0, nil)
 	} else if (op == 69) {
 		a := xcbReg(st, nth(2, ins))
@@ -1289,6 +1370,8 @@ func xcbSimdFloatP(op int64) bool {
 			170,
 			175,
 			176,
+			184,
+			185,
 		},
 	)
 }
@@ -1350,6 +1433,10 @@ func xcbSimdOpP(op int64) bool {
 				173,
 				179,
 				181,
+				192,
+				193,
+				194,
+				195,
 			},
 		)))
 }
@@ -1408,12 +1495,14 @@ func xcbRebase(m XctAmap, delta int64, floor any) XctAmap {
 	)
 }
 
-// Call a module MIR function (direct call or tail jump) from state st with the callee entry rsp at caller offset
-// entry-off: (values c caller-state-after-or-nil).
+// Call a module MIR function (direct call or tail jump) from state st with the callee entry stack pointer at caller
+// offset entry-off: (values c caller-state-after-or-nil). The stack pointer register key is the context's "spreg"
+// (rsp = 4 on x86-64, sp = 31 on AArch64).
 func xcbUserCall(c XaiCfgMap, st any, lbl string, entryOff int64, tailP bool, idx int64) (any, any) {
+	spk := alMapGetOr(c, "spreg", 4)
 	cregs := xcbRebase(alAt(st, 0), alWrap((0 - entryOff)), nil)
 	cst := []any{
-		alPut(cregs, 4, xctMk(nil, 0, 0, nil, nil, nil, 0)),
+		alPut(cregs, spk, xctMk(nil, 0, 0, nil, nil, nil, 0)),
 		[]any{true, nil, nil},
 		map[any]any{},
 		map[any]any{},
@@ -1425,9 +1514,9 @@ func xcbUserCall(c XaiCfgMap, st any, lbl string, entryOff int64, tailP bool, id
 		back := xcbRebase(
 			alAt(ex, 0),
 			entryOff,
-			func() any { if alTruthy(tailP) { return nil }; return xcbSp(st) }(),
+			func() any { if alTruthy(tailP) { return nil }; return xctSo(xcbReg(st, spk)) }(),
 		)
-		regs := func() any { if alTruthy(tailP) { return back }; return alPut(back, 4, xcbReg(st, 4)) }()
+		regs := func() any { if alTruthy(tailP) { return back }; return alPut(back, spk, xcbReg(st, spk)) }()
 		return c2, xcbAfterCall(c2, []any{regs, []any{true, nil, nil}, alAt(st, 2), map[any]any{}})
 	}
 }
@@ -1550,7 +1639,13 @@ func xcbStepJcc(c XaiCfgMap, st any, ins any, idx int64) any {
 			return c
 		}
 	}()
-	return xcbJccOut(c, c1, xcbFallFacts(st, xcbCc(nth(1, ins)), fl), ins, idx, dec, tgt, local)
+	return xcbJccOut(c, c1, xcbEdgeStates(st, xcbCc(nth(1, ins)), fl), ins, idx, dec, tgt, local)
+}
+
+// (fallthrough-state . taken-state) of a conditional branch on canonical cc: unsigned non-negativity facts on the
+// fallthrough edge plus signed upper bounds (`xcb-ub-refine`) on the edge where x < K or x <= K holds.
+func xcbEdgeStates(st any, cc string, fl any) any {
+	return alCons(xcbUbRefine(xcbFallFacts(st, cc, fl), fl, (alEqual(cc, "ge") || alEqual(cc, "g"))), xcbUbRefine(st, fl, (alEqual(cc, "l") || alEqual(cc, "le"))))
 }
 
 // Fallthrough refinement of jae/jnb (x >=u n not taken: x <u n) and ja (x <=u n): x is non-negative when n is.
@@ -1563,13 +1658,16 @@ func xcbFallFacts(st any, cc string, fl any) any {
 	}
 }
 
-// Control result of a conditional jump given its decision.
-func xcbJccOut(c0 XaiCfgMap, c1 XaiCfgMap, st any, ins any, idx int64, dec int64, tgt any, local any) any {
+// Control result of a conditional jump given its decision and its (fallthrough . taken) edge states.
+func xcbJccOut(c0 XaiCfgMap, c1 XaiCfgMap, sts any, ins any, idx int64, dec int64, tgt any, local any) any {
 	c := c0
+	st := alHead(sts)
 	if (dec == 0) {
 		return alValues(c1, st, 0, nil)
+	} else if (alTruthy(local) && (dec == 1)) {
+		return alValues(c1, alTail(sts), 2, alGet(alGet(c, "lmap"), tgt))
 	} else if alTruthy(local) {
-		return alValues(c1, st, func() any { if (dec == 1) { return 2 }; return 1 }(), alGet(alGet(c, "lmap"), tgt))
+		return alValues(xcbPropagate(c1, alGet(alGet(c, "lmap"), tgt), alTail(sts)), st, 0, nil)
 	} else if (stringp(tgt) && alEqual(xctRtKind(tgt), "abort")) {
 		return alValues(c1, st, func() any { if (dec == 1) { return 3 }; return 0 }(), nil)
 	} else if stringp(tgt) {
@@ -1580,7 +1678,8 @@ func xcbJccOut(c0 XaiCfgMap, c1 XaiCfgMap, st any, ins any, idx int64, dec int64
 	}
 }
 
-// Jump-table targets of the current function as instruction indices (nil when any is unresolved).
+// Jump-table targets (local label names, numeric labels or digit strings) of the current function as instruction
+// indices ('bad when any is unresolved).
 func xcbJtblIdxs(c XaiCfgMap) any {
 	tgts := xavListFold(
 		func(acc []any, jt any) []any {
@@ -1593,6 +1692,8 @@ func xcbJtblIdxs(c XaiCfgMap) any {
 		func(acc any, tg any) any {
 			k := func() any {
 				if numberp(tg) {
+					return tg
+				} else if (stringp(tg) && alHas(alGet(c, "lmap"), tg)) {
 					return tg
 				} else if (stringp(tg) && (alLen(tg) > 0) && alTruthy(xavAllDigitsP(tg, 0, alLen(tg)))) {
 					return xcbDigits(tg, 0, 0)
@@ -1801,17 +1902,22 @@ func xcbWalk(c XaiCfgMap, st any, i int64, start int64) XaiCfgMap {
 	iv := alGet(c, "iv")
 	if (i >= alLen(iv)) {
 		return xctViol(c, alCat("[B] ", alGet(c, "fnname"), ": control falls off the end of the function"))
-	} else if ((i > start) && numberp(nth(0, alAt(iv, i))) && (nth(0, alAt(iv, i)) == 0)) {
+	} else if ((i > start) && alTruthy(xcbLblP(alAt(iv, i)))) {
 		return xcbPropagate(c, i, st)
 	} else if ((i == start) && (xavListLen(mapKeys(alAt(st, 3))) == 0)) {
 		return xcbWalk(
 			c,
-			[]any{alAt(st, 0), alAt(st, 1), alAt(st, 2), xcbEntryVns(start, 0, map[any]any{})},
+			[]any{
+				alAt(st, 0),
+				alAt(st, 1),
+				alAt(st, 2),
+				xcbEntryVns(start, 0, alMapGetOr(c, "nregs", 32), map[any]any{}),
+			},
 			i,
 			start,
 		)
 	} else {
-		c2, st2, ctl, tgt := xcbStep(c, st, alAt(iv, i), i)
+		c2, st2, ctl, tgt := func() any { if alEqual(alGet(c, "arch"), "a64") { return xcaStep(c, st, alAt(iv, i), i) }; return xcbStep(c, st, alAt(iv, i), i) }()
 		if (ctl == 0) {
 			return xcbWalk(c2, st2, alWrap((i + 1)), start)
 		} else if (ctl == 1) {
@@ -1824,13 +1930,19 @@ func xcbWalk(c XaiCfgMap, st any, i int64, start int64) XaiCfgMap {
 	}
 }
 
-// Block-entry value numbers: every register gets a value number unique to this block execution.
-func xcbEntryVns(start int64, r int64, m XctAmap) XctAmap {
-	if (r >= 32) {
+// Block-entry value numbers: every register key below n gets a value number unique to this block execution.
+func xcbEntryVns(start int64, r int64, n int64, m XctAmap) XctAmap {
+	if (r >= n) {
 		return m
 	} else {
-		return xcbEntryVns(start, alWrap((r + 1)), alPut(m, r, alCat("e", alStr(start), "r", alStr(r))))
+		return xcbEntryVns(start, alWrap((r + 1)), n, alPut(m, r, alCat("e", alStr(start), "r", alStr(r))))
 	}
+}
+
+// True for a local label instruction: (0 lbl) in x86-64 MIR, (lbl x) in AArch64 MIR.
+func xcbLblP(ins any) bool {
+	return (pairp(ins) &&
+		((numberp(alHead(ins)) && (alHead(ins) == 0)) || alEq(alHead(ins), alSym("lbl"))))
 }
 
 // Drain the worklist (bounded; failing to converge is a violation).
@@ -1866,7 +1978,7 @@ func xcbCheckPass(c XaiCfgMap) XaiCfgMap {
 func xcbIndexLabels(iv any, i int64, m XctAmap) XctAmap {
 	if (i >= alLen(iv)) {
 		return m
-	} else if (pairp(alAt(iv, i)) && numberp(nth(0, alAt(iv, i))) && (nth(0, alAt(iv, i)) == 0)) {
+	} else if alTruthy(xcbLblP(alAt(iv, i))) {
 		return xcbIndexLabels(iv, alWrap((i + 1)), alPut(m, nth(1, alAt(iv, i)), i))
 	} else {
 		return xcbIndexLabels(iv, alWrap((i + 1)), m)
@@ -2027,8 +2139,9 @@ func xcbIndexMir(mir []any, lnames []any, m XaiCfgMap, nm XaiCfgMap, labels []an
 }
 
 // Level B entry point over a dump's MIR list: (values ok-p message violations). lmod (may be nil) supplies the
-// AIR-L function names and parameter facts; without it want names a MIR label and parameters are scalars.
-func xcbCheckMir(lmod any, mir []any, want string, idxs []any, ovr XctAmap, declass []any, rtTbls []any) any {
+// AIR-L function names and parameter facts; without it want names a MIR label and parameters are scalars. arch is
+// "x64" (six register arguments) or "a64" (AArch64 MIR, eight register arguments x0..x7).
+func xcbCheckMir(lmod any, mir []any, want string, idxs []any, ovr XctAmap, declass []any, rtTbls []any, arch string) any {
 	okf, fns, lnames, _ := xctIndexFuncs(
 	func() any { if pairp(lmod) { return alTail(lmod) }; return nil }(),
 	map[any]any{},
@@ -2083,11 +2196,11 @@ func xcbCheckMir(lmod any, mir []any, want string, idxs []any, ovr XctAmap, decl
 		return alValues(nil, alCat("AIR-L/MIR function count mismatch (", alStr(xavListLen(lnames)), " vs ", alStr(xavListLen(labels)), "): cannot map ", want, " to its MIR label"), nil)
 	} else if alTruthy(xavListAnyP(
 		func(i any) bool {
-			return (i >= 6)
+			return (i >= func() any { if alEqual(arch, "a64") { return 8 }; return 6 }())
 		},
 		idxs,
 	)) {
-		return alValues(nil, alCat(want, ": secret parameter index >= 6 (stack-passed arguments are not modeled at Level B)"), nil)
+		return alValues(nil, alCat(want, ": secret parameter index >= ", func() any { if alEqual(arch, "a64") { return "8" }; return "6" }(), " (stack-passed arguments are not modeled at Level B)"), nil)
 	} else if alTruthy(xavListAnyP(
 		func(i any) bool {
 			return (i >= xavListLen(kinds))
@@ -2096,10 +2209,29 @@ func xcbCheckMir(lmod any, mir []any, want string, idxs []any, ovr XctAmap, decl
 	)) {
 		return alValues(nil, alCat(want, ": secret parameter index out of range"), nil)
 	} else {
-		c0 := alPut(alPut(alPut(alPut(xctNewCtx(declass), "mfns", mfns), "mnames", mnames), "rt", rtTbls), "gs", map[any]any{})
+		c0 := xcbArchCtx(
+			alPut(alPut(alPut(alPut(xctNewCtx(declass), "mfns", mfns), "mnames", mnames), "rt", rtTbls), "gs", map[any]any{}),
+			arch,
+		)
 		c1, avs := xctEntryArgsLoop(c0, kinds, 0, idxs, ovr, nil)
-		viols := reverse(alGet(xcbRounds(c1, lbl, xcbEntryState(avs), 0), "viol"))
+		viols := reverse(
+			alGet(xcbRounds(
+				c1,
+				lbl,
+				func() any { if alEqual(arch, "a64") { return xcaEntryState(avs) }; return xcbEntryState(avs) }(),
+				0,
+			), "viol"),
+		)
 		return alValues((viols == nil), func() any { if (viols == nil) { return "OK" }; return alHead(viols) }(), viols)
+	}
+}
+
+// Record the target architecture in a Level B context: AArch64 keys sp as register 31 and V0..V31 as 32..63.
+func xcbArchCtx(c XaiCfgMap, arch string) XaiCfgMap {
+	if alEqual(arch, "a64") {
+		return alNarrow[XaiCfgMap](alPut(alPut(alPut(c, "arch", "a64"), "spreg", 31), "nregs", 64))
+	} else {
+		return alNarrow[XaiCfgMap](alPut(c, "arch", "x64"))
 	}
 }
 
@@ -2167,23 +2299,26 @@ func xcbReadDump(path string) (any, any, any) {
 	}
 }
 
-// Split a dump form into (values ok lmod mir err): an (xa-air-mir-dump ...) or a bare (air-module ...).
+// Split a dump form into (values ok lmod mir err arch): an x86-64 (xa-air-mir-dump ...), an AArch64
+// (xa-air-a64-mir-dump ...) or a bare (air-module ...); arch is "x64" or "a64" and selects the Level B MIR model.
 func xcbSplitDump(form any) any {
 	if (!pairp(form)) {
-		return alValues(nil, nil, nil, "dump root must be a list")
+		return alValues(nil, nil, nil, "dump root must be a list", "x64")
 	} else if alEqual(xavAirId(alHead(form)), "air-module") {
-		return alValues(true, form, nil, nil)
+		return alValues(true, form, nil, nil, "x64")
 	} else if (alEqual(xavAirId(alHead(form)), "xa-air-mir-dump") && (xavListLen(form) == 5)) {
-		return alValues(true, nth(3, form), nth(4, form), nil)
+		return alValues(true, nth(3, form), nth(4, form), nil, "x64")
+	} else if (alEqual(xavAirId(alHead(form)), "xa-air-a64-mir-dump") && (xavListLen(form) == 5)) {
+		return alValues(true, nth(3, form), nth(4, form), nil, "a64")
 	} else {
-		return alValues(nil, nil, nil, "unknown dump head (expected xa-air-mir-dump or air-module)")
+		return alValues(nil, nil, nil, "unknown dump head (expected xa-air-mir-dump, xa-air-a64-mir-dump or air-module)", "x64")
 	}
 }
 
 // Check one spec against one parsed dump at the requested levels: (values ok-p report-lines).
 func xcbCheckForm(form any, spec string, tag string, level string, declass []any, rtTbls []any) any {
 	oks, fname, idxs, ovr, serr := xctParseSpec(spec)
-	okd, lmod, mir, derr := xcbSplitDump(form)
+	okd, lmod, mir, derr, arch := xcbSplitDump(form)
 	if (oks == nil) {
 		return alValues(nil, []any{serr})
 	} else if (okd == nil) {
@@ -2192,7 +2327,7 @@ func xcbCheckForm(form any, spec string, tag string, level string, declass []any
 		return alValues(nil, []any{alCat("CT-CHECK FAIL [", tag, "] ", spec, " ", xcbLevelMissing(level, lmod, mir))})
 	} else {
 		oka, msga, va, _ := func() any { if ((!(alEqual(level, "b"))) && (!(lmod == nil))) { return xctCheckAir(lmod, fname, idxs, ovr, declass) }; return alValues(true, "skipped", nil, fname) }()
-		okb, msgb, vb := func() any { if ((!(alEqual(level, "a"))) && (!(mir == nil))) { return xcbCheckMir(lmod, mir, fname, idxs, ovr, declass, rtTbls) }; return alValues(true, "skipped", nil) }()
+		okb, msgb, vb := func() any { if ((!(alEqual(level, "a"))) && (!(mir == nil))) { return xcbCheckMir(lmod, mir, fname, idxs, ovr, declass, rtTbls, arch) }; return alValues(true, "skipped", nil) }()
 		ok := alAnd(oka, func() any { return okb })
 		head := alCat("CT-CHECK ", func() any { if alTruthy(ok) { return "PASS" }; return "FAIL" }(), " [", tag, "] ", spec, " levelA=", func() any {
 			if (!(alEqual(msga, "skipped"))) {
@@ -2276,29 +2411,49 @@ func xcbRunDump(path string, specs []any, tag string, level string, declass []an
 }
 
 // CT mode over a source file: dump -O1 and -O2 AIR-L/MIR with the compiler, then check both. Returns t on pass.
+// With a64-p the dumps carry post-RA AArch64 MIR and the report tags are a64-O1 / a64-O2.
 // !caps: (!io !fs-ro !exec !try)
-func xcbRunFile(comp string, src string, td string, specs []any, level string, declass []any) any {
+func xcbRunFile(comp string, src string, td string, specs []any, level string, declass []any, a64P bool) any {
 	rtTbls := xavMakeRtTables()
-	p1 := xavPathJoin(td, "ct_o1.airdump")
-	p2 := xavPathJoin(td, "ct_o2.airdump")
+	pre := func() any { if alTruthy(a64P) { return "a64-" }; return "" }()
+	t1 := alCat(pre, "O1")
+	t2 := alCat(pre, "O2")
+	p1 := xavPathJoin(td, alCat(pre, "ct_o1.airdump"))
+	p2 := xavPathJoin(td, alCat(pre, "ct_o2.airdump"))
 	ok1, m1 := xavRunCmd(
-	[]any{comp, "--call", "xa-dump-air-mir-to", "--aln-file-arg", src, "--arg", p1},
-	"dump-air -O1",
+	[]any{
+		comp,
+		"--call",
+		func() any { if alTruthy(a64P) { return "xa-dump-air-a64-mir-to" }; return "xa-dump-air-mir-to" }(),
+		"--aln-file-arg",
+		src,
+		"--arg",
+		p1,
+	},
+	alCat("dump-air ", t1),
 )
 	if (ok1 == nil) {
-		print(alCat("CT-CHECK FAIL [O1] ", m1))
+		print(alCat("CT-CHECK FAIL [", t1, "] ", m1))
 		return nil
 	} else {
 		ok2, m2 := xavRunCmd(
-	[]any{comp, "--call", "xa-dump-air-mir-o2-to", "--aln-file-arg", src, "--arg", p2},
-	"dump-air -O2",
+	[]any{
+		comp,
+		"--call",
+		func() any { if alTruthy(a64P) { return "xa-dump-air-a64-mir-o2-to" }; return "xa-dump-air-mir-o2-to" }(),
+		"--aln-file-arg",
+		src,
+		"--arg",
+		p2,
+	},
+	alCat("dump-air ", t2),
 )
 		if (ok2 == nil) {
-			print(alCat("CT-CHECK FAIL [O2] ", m2))
+			print(alCat("CT-CHECK FAIL [", t2, "] ", m2))
 			return nil
 		} else {
-			r1 := xcbRunDump(p1, specs, "O1", level, declass, rtTbls)
-			r2 := xcbRunDump(p2, specs, "O2", level, declass, rtTbls)
+			r1 := xcbRunDump(p1, specs, t1, level, declass, rtTbls)
+			r2 := xcbRunDump(p2, specs, t2, level, declass, rtTbls)
 			return alAnd(r1, func() any { return r2 })
 		}
 	}

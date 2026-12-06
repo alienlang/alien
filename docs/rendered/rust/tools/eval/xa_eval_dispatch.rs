@@ -8,7 +8,7 @@ pub type AlienInt = i128;
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -630,6 +630,8 @@ pub fn xae_dispatch_builtin(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_pmap_vec(arg_vals, genv)
     } else if __xar_case_k == sym("pfold") {
         xae_b_pfold(arg_vals, genv)
+    } else if __xar_case_k == sym("map-fold") {
+        xae_b_map_fold(arg_vals, genv)
     } else if __xar_case_k == sym("force") {
         xae_b_force(arg_vals, genv)
     } else if __xar_case_k == sym("strbuf-new") || __xar_case_k == sym("strbuf-len") || __xar_case_k == sym("strbuf-push-byte!") || __xar_case_k == sym("strbuf-push-str!") || __xar_case_k == sym("strbuf-push-slice!") || __xar_case_k == sym("strbuf-push-i64!") || __xar_case_k == sym("strbuf-push-backref!") || __xar_case_k == sym("strbuf-to-str") || __xar_case_k == sym("strbuf-clear!") || __xar_case_k == sym("strbuf-push-u16!") || __xar_case_k == sym("strbuf-push-u32!") || __xar_case_k == sym("strbuf-push-u56!") || __xar_case_k == sym("strbuf-push-u64!") || __xar_case_k == sym("strbuf-push-f64!") || __xar_case_k == sym("strbuf-push-f32!") {
@@ -830,6 +832,7 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("slice-eq"),
         sym("map-from-pairs"),
         sym("map-merge"),
+        sym("map-fold"),
         sym("f64-vec-from-list"),
         sym("f64-vec-len"),
         sym("f64-vec-ref"),

@@ -137,7 +137,7 @@
 
 ;; Run 200 live HTAP CDC transactions + immediate live queries measuring OLTP-to-OLAP freshness latency (us).
 (def- bench-htap-loop ((apid (pid exp.dw.db_cdc_actor/DwHtapCmd)) (cur-tx i64) (i i64) (n i64)
-                       (acc (list f64))) -> (list f64) (!io !actors)
+                       (acc (list f64))) -> (list f64) (!io !fs-ro !actors)
   (if (fx>= i n)
     acc
     (let* ((t0 (sys-time-ns))

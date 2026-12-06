@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 235 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 237 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -250,7 +250,7 @@ def xa_inst_size(ins, pos):
             return al_wrap((4 + tl))
         else:
             return al_wrap((3 + tl))
-    elif al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 179) or al_equal(__xar_case_k, 181):
+    elif al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 179) or al_equal(__xar_case_k, 181) or al_equal(__xar_case_k, 184) or al_equal(__xar_case_k, 185) or al_equal(__xar_case_k, 192) or al_equal(__xar_case_k, 193) or al_equal(__xar_case_k, 194) or al_equal(__xar_case_k, 195):
         if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
             return 5
         else:
@@ -805,9 +805,17 @@ def xa_enc_inst_raw_high(ins, vaddr, lbls, acc):
     elif al_equal(__xar_case_k, 181):
         return xa_enc_xx_raw(102, 100, nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 184):
-        raise RuntimeError("xa-enc-inst-raw: op 184 is reserved/unsupported")
+        return xa_enc_xx_raw(242, 93, nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 185):
-        raise RuntimeError("xa-enc-inst-raw: op 185 is reserved/unsupported")
+        return xa_enc_xx_raw(242, 95, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 192):
+        return xa_enc_xx_raw(102, 212, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 193):
+        return xa_enc_xx_raw(102, 251, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 194):
+        return xa_enc_xx_raw(102, 92, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 195):
+        return xa_enc_xx_raw(102, 219, nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 186):
         return xa_enc_fence_raw(nth(1, ins), acc)
     elif al_equal(__xar_case_k, 187):
@@ -1697,9 +1705,22 @@ def xa_push_elf_ehdr_phnum_raw(entry, phnum, acc):
 def xa_push_elf_ehdr_raw(entry, acc):
     return xa_push_elf_ehdr_phnum_raw(entry, 2, acc)
 
-# First code byte offset of a 3-PHDR AIR ELF image: 64-byte header + 3 x 56-byte PHDRs + the 40-byte JIT note.
+# First code byte offset of a standard 2-PHDR ELF64 image: 64B header + 2x56B PHDRs (176B) padded to 32B (192B = 0xc0).
+def xa_elf_code_off():
+    return 192
+
+# First code byte offset of a 3-PHDR AIR ELF image: 64-byte header + 3 x 56-byte PHDRs + 40-byte JIT note (272B)
+# padded to a 32-byte boundary (288B = 0x120).
 def xa_elf_air_jit_code_off():
-    return 272
+    return 288
+
+# Validate that `code-off` is 32-byte aligned and >= `hdr-bytes`, returning the zero-pad byte count.
+def xa_elf_hdr_pad(code_off, hdr_bytes):
+    pad = (code_off - hdr_bytes)
+    if ((not al_num_eq((code_off & 31), 0)) or (pad < 0)):
+        raise RuntimeError(("ELF code-off not 32-byte aligned or < headers: " + str(code_off)))
+    else:
+        return pad
 
 # Emit the PT_NOTE PHDR (file offset 232, inside the first PT_LOAD) followed by the 40-byte `ALIEN_AIR_1` note
 # (type 0x41495201) whose NUL-terminated 15-char `desc` (`M4B_X64_JIT_V01`, `A64_AIR_JIT_V01`) tags JIT-capable
@@ -1870,7 +1891,7 @@ def xa_relax_code_chunk(insts, startpos, vbase, seedtbl):
 # Assemble code/data/bss into a 2-segment (RX text + RW data/bss) static ELF64 image at vbase 0x400000.
 def xa_emit_elf_core(codeinsts, datainsts, bsssize):
     vbase = 4194304
-    codeoff = 176
+    codeoff = xa_elf_code_off()
     rel = xa_relax_code_chunk(codeinsts, codeoff, vbase, None)
     codeend = head(rel)
     tbl1 = nth(1, rel)
@@ -1889,7 +1910,8 @@ def xa_emit_elf_core(codeinsts, datainsts, bsssize):
     r0 = xa_push_elf_ehdr_raw(entry, None)
     r1 = xa_push_elf_phdr_raw(5, 0, vbase, codeend, codeend, r0)
     r2 = xa_push_elf_phdr_raw(6, dataoff, datavaddr, datasz, dmemsz, r1)
-    r3 = xa_pass2_raw_loop(rcode, codeoff, vbase, tbl3, r2)
+    r2p = xa_push_zeros_raw(xa_elf_hdr_pad(codeoff, 176), r2)
+    r3 = xa_pass2_raw_loop(rcode, codeoff, vbase, tbl3, r2p)
     padlen = (dataoff - codeend)
     r4 = xa_push_zeros_raw(padlen, r3)
     r5 = xa_pass2_raw_loop(dnorm, 0, datavaddr, tbl3, r4)
@@ -2742,7 +2764,7 @@ def xa_stream_finish_elf_parts(sst, rtdata, udata, bsssize, note_desc):
     h0 = xa_push_elf_ehdr_phnum_raw(entry, (3 if al_truthy(note_p) else 2), None)
     h1 = xa_push_elf_phdr_raw(5, 0, vbase, codeend, codeend, h0)
     h2 = xa_push_elf_phdr_raw(6, dataoff, datavaddr, datasz, dmemsz, h1)
-    h3 = (xa_push_air_jit_note_raw(vbase, note_desc, h2) if al_truthy(note_p) else h2)
+    h3 = xa_push_zeros_raw(xa_elf_hdr_pad((xa_elf_air_jit_code_off() if al_truthy(note_p) else xa_elf_code_off()), (272 if al_truthy(note_p) else 176)), (xa_push_air_jit_note_raw(vbase, note_desc, h2) if al_truthy(note_p) else h2))
     chunks = xa_rev_prepend(h3, bodychunks)
     totbytes = (dataoff + datasz)
     return [cons(totbytes, chunks), tbl3, codeend, dataoff, datasz, dmemsz, note_p]

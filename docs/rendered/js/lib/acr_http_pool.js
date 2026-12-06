@@ -1,0 +1,2347 @@
+// [Alien pure view (js) | 76 fns, 13 structs | 47 effectful]
+// effects: spawn=3
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
+const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a, b) { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_map_get_or(m, k, d) { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
+function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+// module acr_http_pool
+
+// export: httppoolopts, make-httppoolopts, httppoolopts-max-conns-per-origin, httppoolopts-max-idle-ms, httppoolopts-request-timeout-ms, httppoolopts-max-concurrent-streams, httppoolopts-tls-opts, httppoolresp, make-httppoolresp, httppoolresp-status, httppoolresp-headers, httppoolresp-body, httppoolresp-reused, httppoolresp-resumed, httppoolresp-protocol, httppoolstats, make-httppoolstats, httppoolstats-requests, httppoolstats-connects, httppoolstats-reuses, httppoolstats-stale-retries, httppoolstats-idle-evictions, httppoolstats-psk-resumptions, httppoolstats-psk-tickets-cached, httppoolstats-h2-conns-opened, httppoolstats-h2-streams-muxed, httppoolstats-idle-conns, httppoolstats-active-conns, httppool, http-pool-default-opts, http-pool-new, http-pool-request, http-pool-request-opts, http-pool-stats, http-pool-close
+
+// import acr_net as net
+
+// import acr_tls as tls
+
+// import acr_tls_asn1 as asn1
+
+// import acr_tls_psk as psk
+
+// import acr_http_parse as hp
+
+// import acr_http_client as hc
+
+// import acr_h2 as h2
+
+// import acr_grpc_tls as gt
+
+/** Heterogeneous response map value type returned by acr_http_client readers. */
+/** @typedef {(bigint | string | ReadonlyMap<string, string>)} AcrHttpPool__RespVal */
+
+/** Pool configuration bounds and default TLS client options. */
+class AcrHttpPool__HttpPoolOpts {
+  constructor(maxConnsPerOrigin, maxIdleMs, requestTimeoutMs, maxConcurrentStreams, tlsOpts) {
+    this.maxConnsPerOrigin = maxConnsPerOrigin;
+    this.maxIdleMs = maxIdleMs;
+    this.requestTimeoutMs = requestTimeoutMs;
+    this.maxConcurrentStreams = maxConcurrentStreams;
+    this.tlsOpts = tlsOpts;
+    Object.freeze(this);
+  }
+}
+
+/** Strongly-typed pooled HTTP/HTTPS/H2 response with reuse, PSK resumption, and protocol telemetry. */
+class AcrHttpPool__HttpPoolResp {
+  constructor(status, headers, body, reused, resumed, protocol) {
+    this.status = status;
+    this.headers = headers;
+    this.body = body;
+    this.reused = reused;
+    this.resumed = resumed;
+    this.protocol = protocol;
+    Object.freeze(this);
+  }
+}
+
+/** Aggregate runtime statistics snapshot returned by http-pool-stats. */
+class AcrHttpPool__HttpPoolStats {
+  constructor(requests, connects, reuses, staleRetries, idleEvictions, pskResumptions, pskTicketsCached, h2ConnsOpened, h2StreamsMuxed, idleConns, activeConns) {
+    this.requests = requests;
+    this.connects = connects;
+    this.reuses = reuses;
+    this.staleRetries = staleRetries;
+    this.idleEvictions = idleEvictions;
+    this.pskResumptions = pskResumptions;
+    this.pskTicketsCached = pskTicketsCached;
+    this.h2ConnsOpened = h2ConnsOpened;
+    this.h2StreamsMuxed = h2StreamsMuxed;
+    this.idleConns = idleConns;
+    this.activeConns = activeConns;
+    Object.freeze(this);
+  }
+}
+
+/** Monotonic checkout token allocator messages. */
+/** @typedef {{ tag: "AcrHttpPool__TokVal", tok: bigint }} AcrHttpPool__TokReply */
+/** @param {bigint} tok @returns {AcrHttpPool__TokReply} */
+function AcrHttpPool__TokVal(tok) { return { tag: "AcrHttpPool__TokVal", tok }; }
+
+/** @typedef {{ tag: "AcrHttpPool__TokNext", replyTo: Pid<AcrHttpPool__TokReply> } | { tag: "AcrHttpPool__TokStop" }} AcrHttpPool__TokCmd */
+/** @param {Pid<AcrHttpPool__TokReply>} replyTo @returns {AcrHttpPool__TokCmd} */
+function AcrHttpPool__TokNext(replyTo) { return { tag: "AcrHttpPool__TokNext", replyTo }; }
+/** @returns {AcrHttpPool__TokCmd} */
+function AcrHttpPool__TokStop() { return { tag: "AcrHttpPool__TokStop" }; }
+
+/** Opaque handle to an actor-supervised connection pool. */
+class AcrHttpPool__HttpPool {
+  constructor(coord, tokGen, opts) {
+    this.coord = coord;
+    this.tokGen = tokGen;
+    this.opts = opts;
+    Object.freeze(this);
+  }
+}
+
+/** Default pool configuration: 8 conns/origin, 30 s idle TTL, 10 s request timeout, 100 H2 streams/conn. */
+/** @returns {AcrHttpPool__HttpPoolOpts} */
+function acr_http_pool__httpPoolDefaultOpts() {
+  return acr_http_pool__makeHttppoolopts(8n, 30000n, 10000n, 100n, new Map());
+}
+
+/** Clamp positive option value into [lo, hi], substituting dflt when non-positive. */
+// local
+/** @param {bigint} v @param {bigint} dflt @param {bigint} lo @param {bigint} hi @returns {bigint} */
+function acr_http_pool__clampPos(v, dflt, lo, hi) {
+  const x = ((v > 0n) ? v : dflt);
+  if ((x < lo)) {
+    return lo;
+  } else if ((x > hi)) {
+    return hi;
+  } else {
+    return x;
+  }
+}
+
+/** Normalize user pool options into safe operational bounds. */
+// local
+/** @param {AcrHttpPool__HttpPoolOpts} o @returns {AcrHttpPool__HttpPoolOpts} */
+function acr_http_pool__normOpts(o) {
+  return acr_http_pool__makeHttppoolopts(
+    acr_http_pool__clampPos(acr_http_pool__httppooloptsMaxConnsPerOrigin(o), 8n, 1n, 256n),
+    acr_http_pool__clampPos(acr_http_pool__httppooloptsMaxIdleMs(o), 30000n, 10n, 86400000n),
+    acr_http_pool__clampPos(acr_http_pool__httppooloptsRequestTimeoutMs(o), 10000n, 50n, 86400000n),
+    acr_http_pool__clampPos(acr_http_pool__httppooloptsMaxConcurrentStreams(o), 100n, 1n, 1024n),
+    acr_http_pool__httppooloptsTlsOpts(o)
+  );
+}
+
+/** Actor loop handing out strictly monotonic 64-bit sequence tokens; exits when coord stops or TokStop arrives. */
+// local
+/** @param {bigint} seq @param {Pid<AcrHttpPool__PoolCmd>} coord @caps !actors @returns {string} */
+function acr_http_pool__tokGenLoop(seq, coord) {
+  const __xar_msg = recv(); // recv-match
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrHttpPool__TokNext")) {
+    const replyTo = __xar_msg.replyTo;
+    send(replyTo, AcrHttpPool__TokVal(seq));
+    return acr_http_pool__tokGenLoop(al_wrap((seq + 1n)), coord);
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrHttpPool__TokStop")) {
+    return sym("stopped");
+  }
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    const p = head(tail(__xar_msg));
+    if (al_equal(p, coord)) {
+      return sym("stopped");
+    }
+  }
+  return null;
+}
+
+/** Allocate the next globally unique monotonic token for pool, or -1 if the pool is already stopped. */
+// local
+/** @param {AcrHttpPool__HttpPool} pool @caps !actors @returns {bigint} */
+function acr_http_pool__nextTok(pool) {
+  const me = self();
+  send(acr_http_pool__httppoolTokGen(pool), AcrHttpPool__TokNext(me));
+  const __xar_msg = recvTimeout(2000n); // recv-match
+  if (__xar_msg === null) {
+    return -1n;
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__TokVal")) {
+      const t0 = __xar_m.tok;
+      return t0;
+    }
+    return null;
+  }
+}
+
+/** Compare two ASCII/UTF-8 strings lexicographically by byte value. */
+// local
+/** @param {string} a @param {string} b @param {bigint} i @param {bigint} na @param {bigint} nb @returns {boolean} */
+function acr_http_pool__strLtLoop(a, b, i, na, nb) {
+  if (((i >= na) && (i >= nb))) {
+    return null;
+  } else if ((i >= na)) {
+    return true;
+  } else if ((i >= nb)) {
+    return null;
+  } else if ((al_at(a, i) < al_at(b, i))) {
+    return true;
+  } else if ((al_at(a, i) > al_at(b, i))) {
+    return null;
+  } else {
+    return acr_http_pool__strLtLoop(a, b, al_wrap((i + 1n)), na, nb);
+  }
+}
+
+/** Insert (cons key-str sym) into a sorted list ascending by key-str. */
+// local
+/** @param {[string, string]} item @param {readonly [string, string][]} xs @returns {readonly [string, string][]} */
+function acr_http_pool__insertSymKey(item, xs) {
+  if ((xs === null)) {
+    return [item];
+  } else if (al_truthy(acr_http_pool__strLtLoop(item[0], head(xs)[0], 0n, al_len(item[0]), al_len(head(xs)[0])))) {
+    return cons(item, xs);
+  } else {
+    return cons(head(xs), acr_http_pool__insertSymKey(item, tail(xs)));
+  }
+}
+
+/** Sort symbol keys deterministically by their string names. */
+// local
+/** @param {readonly string[]} ks @param {readonly [string, string][]} acc @returns {readonly [string, string][]} */
+function acr_http_pool__sortSymKeys(ks, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    return acr_http_pool__sortSymKeys(tail(ks), acr_http_pool__insertSymKey(cons(al_str(k), k), acc));
+  }
+}
+
+/** Hash every sorted TLS security option key/value pair into acc. */
+// local
+/** @param {ReadonlyMap<string, string>} m @param {readonly [string, string][]} ks @param {readonly string[]} acc @returns {readonly string[]} */
+function acr_http_pool__hashTlsOptsLoop(m, ks, acc) {
+  if ((ks === null)) {
+    return reverse(acc);
+  } else {
+    const k = tail(head(ks));
+    const ks0 = head(head(ks));
+    const v = (m.get(k) ?? null);
+    return acr_http_pool__hashTlsOptsLoop(m, tail(ks), cons((sha256(ks0) + sha256(v)), acc));
+  }
+}
+
+/**
+ * Compute a canonical 32-byte SHA-256 digest binding scheme, host, port, SNI, ALPN, and ALL TLS security
+ * options (excluding transient 'session-ticket and 'timeout-ms) so distinct trust scopes never share conns.
+ */
+// local
+/** @param {string} scheme @param {string} host @param {bigint} port @param {ReadonlyMap<string, string>} topts @param {string} alpn @returns {string} */
+function acr_http_pool__tlsScopeDigest(scheme, host, port, topts, alpn) {
+  const sni = al_map_get_or(topts, sym("sni"), host);
+  const insec = (
+    al_equal(al_map_get_or(topts, sym("insecure-skip-verify"), "false"), "true")
+      ? "true"
+      : "false"
+  );
+  const m0 = mapDel(mapDel(topts, sym("session-ticket")), sym("timeout-ms"));
+  const m1 = mapPut(mapPut(mapPut(m0, sym("sni"), sni), sym("alpn"), alpn), sym("insecure-skip-verify"), insec);
+  const sorted = acr_http_pool__sortSymKeys(mapKeys(m1), null);
+  const hdr = ("alien-http-pool-tls-scope-v1" + sha256(scheme) + sha256(host) + sha256(al_str(port)));
+  const parts = acr_http_pool__hashTlsOptsLoop(m1, sorted, [hdr]);
+  return sha256(bytesConcat(parts));
+}
+
+/** Canonical origin + security scope key; TLS schemes ("https", "h2") include full TLS scope digest. */
+// local
+/** @param {string} scheme @param {string} host @param {bigint} port @param {ReadonlyMap<string, string>} topts @returns {string} */
+function acr_http_pool__originKeyFor(scheme, host, port, topts) {
+  if (al_equal(scheme, "https")) {
+    return ("https://" + host + ":" + al_str(port) + "#" + acr_http_pool__tlsScopeDigest("https", host, port, topts, "http/1.1"));
+  } else if (al_equal(scheme, "h2")) {
+    return ("h2://" + host + ":" + al_str(port) + "#" + acr_http_pool__tlsScopeDigest("h2", host, port, topts, "h2"));
+  } else {
+    return (scheme + "://" + host + ":" + al_str(port));
+  }
+}
+
+/** One idle HTTP/1.1 or HTTPS connection awaiting reuse before its expiry deadline. */
+/** @typedef {{ tag: "AcrHttpPool__IdleTcp", fd: bigint, expiresNs: bigint } | { tag: "AcrHttpPool__IdleTls", conn: tls.Tlsconnection, expiresNs: bigint }} AcrHttpPool__IdleConn */
+/** @param {bigint} fd @param {bigint} expiresNs @returns {AcrHttpPool__IdleConn} */
+function AcrHttpPool__IdleTcp(fd, expiresNs) { return { tag: "AcrHttpPool__IdleTcp", fd, expiresNs }; }
+/** @param {tls.Tlsconnection} conn @param {bigint} expiresNs @returns {AcrHttpPool__IdleConn} */
+function AcrHttpPool__IdleTls(conn, expiresNs) { return { tag: "AcrHttpPool__IdleTls", conn, expiresNs }; }
+
+/** One active multiplexed HTTP/2 client connection for an h2c/h2 origin (draining stops new checkouts). */
+class AcrHttpPool__H2Slot {
+  constructor(id, client, inFlight, lastUsedNs, draining) {
+    this.id = id;
+    this.client = client;
+    this.inFlight = inFlight;
+    this.lastUsedNs = lastUsedNs;
+    this.draining = draining;
+    Object.freeze(this);
+  }
+}
+
+/** One active lease held by a caller actor, used to reclaim slots automatically if the holder exits. */
+/** @typedef {{ tag: "AcrHttpPool__LeaseH1", origin: string } | { tag: "AcrHttpPool__LeaseH2Conn", origin: string } | { tag: "AcrHttpPool__LeaseH2Stream", origin: string, slotId: bigint }} AcrHttpPool__PoolLease */
+/** @param {string} origin @returns {AcrHttpPool__PoolLease} */
+function AcrHttpPool__LeaseH1(origin) { return { tag: "AcrHttpPool__LeaseH1", origin }; }
+/** @param {string} origin @returns {AcrHttpPool__PoolLease} */
+function AcrHttpPool__LeaseH2Conn(origin) { return { tag: "AcrHttpPool__LeaseH2Conn", origin }; }
+/** @param {string} origin @param {bigint} slotId @returns {AcrHttpPool__PoolLease} */
+function AcrHttpPool__LeaseH2Stream(origin, slotId) { return { tag: "AcrHttpPool__LeaseH2Stream", origin, slotId }; }
+
+/** Replies sent from the pool coordinator to caller actors. */
+/** @typedef {{ tag: "AcrHttpPool__CheckoutTcp", tok: bigint, fd: bigint } | { tag: "AcrHttpPool__CheckoutTls", tok: bigint, conn: tls.Tlsconnection, ticket: string } | { tag: "AcrHttpPool__CheckoutFresh", tok: bigint, ticket: string } | { tag: "AcrHttpPool__CheckoutH2Use", tok: bigint, slotId: bigint, client: h2.H2client, reused: boolean } | { tag: "AcrHttpPool__CheckoutH2Connect", tok: bigint, ticket: string } | { tag: "AcrHttpPool__CheckoutDenied", tok: bigint, reason: string } | { tag: "AcrHttpPool__PoolCancelAck", tok: bigint } | { tag: "AcrHttpPool__PoolStatsRes", tok: bigint, stats: AcrHttpPool__HttpPoolStats } | { tag: "AcrHttpPool__PoolAck", tok: bigint, ok: boolean }} AcrHttpPool__PoolReply */
+/** @param {bigint} tok @param {bigint} fd @returns {AcrHttpPool__PoolReply} */
+function AcrHttpPool__CheckoutTcp(tok, fd) { return { tag: "AcrHttpPool__CheckoutTcp", tok, fd }; }
+/** @param {bigint} tok @param {tls.Tlsconnection} conn @param {string} ticket @returns {AcrHttpPool__PoolReply} */
+function AcrHttpPool__CheckoutTls(tok, conn, ticket) { return { tag: "AcrHttpPool__CheckoutTls", tok, conn, ticket }; }
+/** @param {bigint} tok @param {string} ticket @returns {AcrHttpPool__PoolReply} */
+function AcrHttpPool__CheckoutFresh(tok, ticket) { return { tag: "AcrHttpPool__CheckoutFresh", tok, ticket }; }
+/** @param {bigint} tok @param {bigint} slotId @param {h2.H2client} client @param {boolean} reused @returns {AcrHttpPool__PoolReply} */
+function AcrHttpPool__CheckoutH2Use(tok, slotId, client, reused) { return { tag: "AcrHttpPool__CheckoutH2Use", tok, slotId, client, reused }; }
+/** @param {bigint} tok @param {string} ticket @returns {AcrHttpPool__PoolReply} */
+function AcrHttpPool__CheckoutH2Connect(tok, ticket) { return { tag: "AcrHttpPool__CheckoutH2Connect", tok, ticket }; }
+/** @param {bigint} tok @param {string} reason @returns {AcrHttpPool__PoolReply} */
+function AcrHttpPool__CheckoutDenied(tok, reason) { return { tag: "AcrHttpPool__CheckoutDenied", tok, reason }; }
+/** @param {bigint} tok @returns {AcrHttpPool__PoolReply} */
+function AcrHttpPool__PoolCancelAck(tok) { return { tag: "AcrHttpPool__PoolCancelAck", tok }; }
+/** @param {bigint} tok @param {AcrHttpPool__HttpPoolStats} stats @returns {AcrHttpPool__PoolReply} */
+function AcrHttpPool__PoolStatsRes(tok, stats) { return { tag: "AcrHttpPool__PoolStatsRes", tok, stats }; }
+/** @param {bigint} tok @param {boolean} ok @returns {AcrHttpPool__PoolReply} */
+function AcrHttpPool__PoolAck(tok, ok) { return { tag: "AcrHttpPool__PoolAck", tok, ok }; }
+
+/** Commands accepted by the pool coordinator actor. */
+/** @typedef {{ tag: "AcrHttpPool__PoolCheckout", origin: string, h2P: boolean, replyTo: Pid<AcrHttpPool__PoolReply>, tok: bigint } | { tag: "AcrHttpPool__PoolWaitCancel", origin: string, h2P: boolean, replyTo: Pid<AcrHttpPool__PoolReply>, tok: bigint } | { tag: "AcrHttpPool__PoolReleaseH1", origin: string, conn: (AcrHttpPool__IdleConn | null), connected: boolean, resumed: boolean, staleRetry: boolean, ticket: string, holder: Pid<AcrHttpPool__PoolReply>, tok: bigint } | { tag: "AcrHttpPool__PoolH2Register", origin: string, client: (h2.H2client | null), resumed: boolean, ticket: string, replyTo: Pid<AcrHttpPool__PoolReply>, connTok: bigint, regTok: bigint } | { tag: "AcrHttpPool__PoolH2Done", origin: string, slotId: bigint, health: string, staleRetry: boolean, holder: Pid<AcrHttpPool__PoolReply>, tok: bigint } | { tag: "AcrHttpPool__PoolStatsReq", replyTo: Pid<AcrHttpPool__PoolReply>, tok: bigint } | { tag: "AcrHttpPool__PoolClose", replyTo: Pid<AcrHttpPool__PoolReply>, tok: bigint }} AcrHttpPool__PoolCmd */
+/** @param {string} origin @param {boolean} h2P @param {Pid<AcrHttpPool__PoolReply>} replyTo @param {bigint} tok @returns {AcrHttpPool__PoolCmd} */
+function AcrHttpPool__PoolCheckout(origin, h2P, replyTo, tok) { return { tag: "AcrHttpPool__PoolCheckout", origin, h2P, replyTo, tok }; }
+/** @param {string} origin @param {boolean} h2P @param {Pid<AcrHttpPool__PoolReply>} replyTo @param {bigint} tok @returns {AcrHttpPool__PoolCmd} */
+function AcrHttpPool__PoolWaitCancel(origin, h2P, replyTo, tok) { return { tag: "AcrHttpPool__PoolWaitCancel", origin, h2P, replyTo, tok }; }
+/** @param {string} origin @param {(AcrHttpPool__IdleConn | null)} conn @param {boolean} connected @param {boolean} resumed @param {boolean} staleRetry @param {string} ticket @param {Pid<AcrHttpPool__PoolReply>} holder @param {bigint} tok @returns {AcrHttpPool__PoolCmd} */
+function AcrHttpPool__PoolReleaseH1(origin, conn, connected, resumed, staleRetry, ticket, holder, tok) { return { tag: "AcrHttpPool__PoolReleaseH1", origin, conn, connected, resumed, staleRetry, ticket, holder, tok }; }
+/** @param {string} origin @param {(h2.H2client | null)} client @param {boolean} resumed @param {string} ticket @param {Pid<AcrHttpPool__PoolReply>} replyTo @param {bigint} connTok @param {bigint} regTok @returns {AcrHttpPool__PoolCmd} */
+function AcrHttpPool__PoolH2Register(origin, client, resumed, ticket, replyTo, connTok, regTok) { return { tag: "AcrHttpPool__PoolH2Register", origin, client, resumed, ticket, replyTo, connTok, regTok }; }
+/** @param {string} origin @param {bigint} slotId @param {string} health @param {boolean} staleRetry @param {Pid<AcrHttpPool__PoolReply>} holder @param {bigint} tok @returns {AcrHttpPool__PoolCmd} */
+function AcrHttpPool__PoolH2Done(origin, slotId, health, staleRetry, holder, tok) { return { tag: "AcrHttpPool__PoolH2Done", origin, slotId, health, staleRetry, holder, tok }; }
+/** @param {Pid<AcrHttpPool__PoolReply>} replyTo @param {bigint} tok @returns {AcrHttpPool__PoolCmd} */
+function AcrHttpPool__PoolStatsReq(replyTo, tok) { return { tag: "AcrHttpPool__PoolStatsReq", replyTo, tok }; }
+/** @param {Pid<AcrHttpPool__PoolReply>} replyTo @param {bigint} tok @returns {AcrHttpPool__PoolCmd} */
+function AcrHttpPool__PoolClose(replyTo, tok) { return { tag: "AcrHttpPool__PoolClose", replyTo, tok }; }
+
+/** Per-origin state: HTTP/1.1+HTTPS idle queue, active count, H2 slots, PSK ticket, and waiters. */
+class AcrHttpPool__OriginSt {
+  constructor(idle, active, waiters, h2Slots, h2Connecting, h2Waiters, ticket) {
+    this.idle = idle;
+    this.active = active;
+    this.waiters = waiters;
+    this.h2Slots = h2Slots;
+    this.h2Connecting = h2Connecting;
+    this.h2Waiters = h2Waiters;
+    this.ticket = ticket;
+    Object.freeze(this);
+  }
+}
+
+/** Complete pool coordinator state including active holder leases, monitored PIDs, and graceful-close drain state. */
+class AcrHttpPool__PoolSt {
+  constructor(opts, origins, leases, monitored, closing, closeWaiters, nextH2Id, requests, connects, reuses, staleRetries, idleEvictions, pskResumptions, h2ConnsOpened, h2StreamsMuxed) {
+    this.opts = opts;
+    this.origins = origins;
+    this.leases = leases;
+    this.monitored = monitored;
+    this.closing = closing;
+    this.closeWaiters = closeWaiters;
+    this.nextH2Id = nextH2Id;
+    this.requests = requests;
+    this.connects = connects;
+    this.reuses = reuses;
+    this.staleRetries = staleRetries;
+    this.idleEvictions = idleEvictions;
+    this.pskResumptions = pskResumptions;
+    this.h2ConnsOpened = h2ConnsOpened;
+    this.h2StreamsMuxed = h2StreamsMuxed;
+    Object.freeze(this);
+  }
+}
+
+/** Empty per-origin state record. */
+// local
+/** @returns {AcrHttpPool__OriginSt} */
+function acr_http_pool__emptyOrigin() {
+  return acr_http_pool__makeOriginst(null, 0n, null, null, 0n, null, "");
+}
+
+/** True when method is safe for one transparent retry after a 0-byte stale keep-alive EOF/reset. */
+// local
+/** @param {string} method @returns {boolean} */
+function acr_http_pool__idempotentMethodP(method) {
+  return (
+    al_equal(method, "GET") ||
+    (al_equal(method, "HEAD") || (al_equal(method, "PUT") || al_equal(method, "DELETE")))
+  );
+}
+
+/** Remaining milliseconds until deadline-ns (0 when expired). */
+// local
+/** @param {bigint} deadlineNs @caps !io @returns {bigint} */
+function acr_http_pool__msLeft(deadlineNs) {
+  const rem = al_wrap((deadlineNs - net.acrMonotonicNs()));
+  if ((rem <= 0n)) {
+    return 0n;
+  } else {
+    return al_wrap(al_div(al_wrap((rem + 999999n)), 1000000n));
+  }
+}
+
+/** Safe send ignoring full/dead mailboxes on cleanup or cancel paths. */
+// local
+/** @template M @param {Pid<M>} to_2 @param {M} msg @caps (!actors !try) @returns {boolean} */
+function acr_http_pool__safeSend(to_2, msg) {
+  const r = xaTry(
+    (() => {
+      send(to_2, msg);
+      return true;
+    })
+  );
+  return (vecp(r) && al_eq(al_at(r, 0n), sym("ok")));
+}
+
+/** Close one IdleConn (plain TCP fd or TLSConnection) cleanly. */
+// local
+/** @param {AcrHttpPool__IdleConn} c @caps (!io !try) @returns {boolean} */
+function acr_http_pool__closeIdleConn(c) {
+  const __xar_m = c;
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__IdleTcp")) {
+    const fd = __xar_m.fd;
+    return net.acrTcpClose(fd);
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__IdleTls")) {
+    const conn = __xar_m.conn;
+    const _ = xaTry(
+      (() => {
+        return tls.acrTlsClose(conn);
+      })
+    );
+    return true;
+  }
+  return null;
+}
+
+/** Close one H2Client asynchronously so the coordinator never blocks on transport teardown. */
+// local
+/** @param {h2.H2client} cli @caps (!io !actors !try) @returns {boolean} */
+function acr_http_pool__closeH2Async(cli) {
+  spawn(
+    (() => {
+      xaTry(
+        (() => {
+          return h2.acrH2Close(cli);
+        })
+      );
+      return sym("closed");
+    }),
+    null
+  );
+  return true;
+}
+
+/** Expiry timestamp in ns of an IdleConn. */
+// local
+/** @param {AcrHttpPool__IdleConn} c @returns {bigint} */
+function acr_http_pool__idleExpires(c) {
+  const __xar_m = c;
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__IdleTcp")) {
+    const exp = __xar_m.expiresNs;
+    return exp;
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__IdleTls")) {
+    const exp = __xar_m.expiresNs;
+    return exp;
+  }
+  return null;
+}
+
+/** Close every IdleConn in xs and return the count closed. */
+// local
+/** @param {readonly AcrHttpPool__IdleConn[]} xs @param {bigint} acc @caps (!io !try) @returns {bigint} */
+function acr_http_pool__closeIdleList(xs, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    acr_http_pool__closeIdleConn(head(xs));
+    return acr_http_pool__closeIdleList(tail(xs), al_wrap((acc + 1n)));
+  }
+}
+
+/** Partition idle entries into unexpired (kept in order) and expired (closed immediately). */
+// local
+/** @param {readonly AcrHttpPool__IdleConn[]} xs @param {bigint} now @param {readonly AcrHttpPool__IdleConn[]} keep @param {bigint} evicted @caps (!io !try) @returns {[readonly AcrHttpPool__IdleConn[], bigint]} */
+function acr_http_pool__pruneIdleList(xs, now, keep, evicted) {
+  if ((xs === null)) {
+    return cons(reverse(keep), evicted);
+  } else {
+    const c = head(xs);
+    if ((acr_http_pool__idleExpires(c) <= now)) {
+      acr_http_pool__closeIdleConn(c);
+      return acr_http_pool__pruneIdleList(tail(xs), now, keep, al_wrap((evicted + 1n)));
+    } else {
+      return acr_http_pool__pruneIdleList(tail(xs), now, cons(c, keep), evicted);
+    }
+  }
+}
+
+/** Evict idle H2 slots (in-flight == 0) that are past idle-ns or draining; returns (cons kept evicted). */
+// local
+/** @param {readonly AcrHttpPool__H2Slot[]} slots @param {bigint} now @param {bigint} idleNs @param {readonly AcrHttpPool__H2Slot[]} keep @param {bigint} evicted @caps (!io !actors !try) @returns {[readonly AcrHttpPool__H2Slot[], bigint]} */
+function acr_http_pool__pruneH2Slots(slots, now, idleNs, keep, evicted) {
+  if ((slots === null)) {
+    return cons(reverse(keep), evicted);
+  } else {
+    const s = head(slots);
+    if (((acr_http_pool__h2slotInFlight(s) === 0n) &&
+      (al_truthy(acr_http_pool__h2slotDraining(s)) ||
+        (al_wrap((acr_http_pool__h2slotLastUsedNs(s) + idleNs)) <= now)))) {
+      acr_http_pool__closeH2Async(acr_http_pool__h2slotClient(s));
+      return acr_http_pool__pruneH2Slots(tail(slots), now, idleNs, keep, al_wrap((evicted + 1n)));
+    } else {
+      return acr_http_pool__pruneH2Slots(tail(slots), now, idleNs, cons(s, keep), evicted);
+    }
+  }
+}
+
+/** Evict expired idle H1/HTTPS connections and idle H2 slots across all origins. */
+// local
+/** @param {AcrHttpPool__PoolSt} st @param {readonly string[]} ks @param {bigint} now @caps (!io !actors !try) @returns {AcrHttpPool__PoolSt} */
+function acr_http_pool__pruneAllOrigins(st, ks, now) {
+  if ((ks === null)) {
+    return st;
+  } else {
+    const k = head(ks);
+    const o = (acr_http_pool__poolstOrigins(st).get(k) ?? null);
+    const idleNs = al_wrap((acr_http_pool__httppooloptsMaxIdleMs(acr_http_pool__poolstOpts(st)) * 1000000n));
+    const pr1 = acr_http_pool__pruneIdleList(acr_http_pool__originstIdle(o), now, null, 0n);
+    const pr2 = acr_http_pool__pruneH2Slots(acr_http_pool__originstH2Slots(o), now, idleNs, null, 0n);
+    const o1 = acr_http_pool__originstWithH2Slots(acr_http_pool__originstWithIdle(o, head(pr1)), head(pr2));
+    const ev = al_wrap((tail(pr1) + tail(pr2)));
+    const st1 = acr_http_pool__poolstWithIdleEvictions(
+      acr_http_pool__poolstWithOrigins(st, mapPut(acr_http_pool__poolstOrigins(st), k, o1)),
+      al_wrap((acr_http_pool__poolstIdleEvictions(st) + ev))
+    );
+    return acr_http_pool__pruneAllOrigins(st1, tail(ks), now);
+  }
+}
+
+/** Earliest idle expiry timestamp across a single H1 idle list. */
+// local
+/** @param {readonly AcrHttpPool__IdleConn[]} xs @param {bigint} best @returns {bigint} */
+function acr_http_pool__minIdleExp(xs, best) {
+  if ((xs === null)) {
+    return best;
+  } else {
+    const e = acr_http_pool__idleExpires(head(xs));
+    return acr_http_pool__minIdleExp(tail(xs), (((best === 0n) || (e < best)) ? e : best));
+  }
+}
+
+/** Earliest idle expiry timestamp across idle (in-flight == 0) H2 slots. */
+// local
+/** @param {readonly AcrHttpPool__H2Slot[]} slots @param {bigint} idleNs @param {bigint} best @returns {bigint} */
+function acr_http_pool__minH2Exp(slots, idleNs, best) {
+  if ((slots === null)) {
+    return best;
+  } else {
+    const s = head(slots);
+    if ((acr_http_pool__h2slotInFlight(s) === 0n)) {
+      const e = al_wrap((acr_http_pool__h2slotLastUsedNs(s) + idleNs));
+      return acr_http_pool__minH2Exp(tail(slots), idleNs, (((best === 0n) || (e < best)) ? e : best));
+    } else {
+      return acr_http_pool__minH2Exp(tail(slots), idleNs, best);
+    }
+  }
+}
+
+/** Earliest idle expiry timestamp across all origins (0 when no idle connections exist). */
+// local
+/** @param {ReadonlyMap<string, AcrHttpPool__OriginSt>} origins @param {readonly string[]} ks @param {bigint} idleNs @param {bigint} best @returns {bigint} */
+function acr_http_pool__nextEvictNs(origins, ks, idleNs, best) {
+  if ((ks === null)) {
+    return best;
+  } else {
+    const o = (origins.get(head(ks)) ?? null);
+    const b1 = acr_http_pool__minIdleExp(acr_http_pool__originstIdle(o), best);
+    const b2 = acr_http_pool__minH2Exp(acr_http_pool__originstH2Slots(o), idleNs, b1);
+    return acr_http_pool__nextEvictNs(origins, tail(ks), idleNs, b2);
+  }
+}
+
+/** Remove a waiter matching both reply-to pid and tok from a waiter queue. */
+// local
+/** @param {readonly [Pid<AcrHttpPool__PoolReply>, bigint][]} ws @param {Pid<AcrHttpPool__PoolReply>} who @param {bigint} tok @param {readonly [Pid<AcrHttpPool__PoolReply>, bigint][]} acc @returns {readonly [Pid<AcrHttpPool__PoolReply>, bigint][]} */
+function acr_http_pool__dropWaiter(ws, who, tok, acc) {
+  if ((ws === null)) {
+    return reverse(acc);
+  } else if ((al_equal(head(head(ws)), who) && (tail(head(ws)) === tok))) {
+    return acr_http_pool__dropWaiter(tail(ws), who, tok, acc);
+  } else {
+    return acr_http_pool__dropWaiter(tail(ws), who, tok, cons(head(ws), acc));
+  }
+}
+
+/** Remove every waiter belonging to exited actor who from a waiter queue. */
+// local
+/** @param {readonly [Pid<AcrHttpPool__PoolReply>, bigint][]} ws @param {Pid<AcrHttpPool__PoolReply>} who @param {readonly [Pid<AcrHttpPool__PoolReply>, bigint][]} acc @returns {readonly [Pid<AcrHttpPool__PoolReply>, bigint][]} */
+function acr_http_pool__dropWaitersOf(ws, who, acc) {
+  if ((ws === null)) {
+    return reverse(acc);
+  } else if (al_equal(head(head(ws)), who)) {
+    return acr_http_pool__dropWaitersOf(tail(ws), who, acc);
+  } else {
+    return acr_http_pool__dropWaitersOf(tail(ws), who, cons(head(ws), acc));
+  }
+}
+
+/** Reply CheckoutDenied to every waiting actor in ws. */
+// local
+/** @param {readonly [Pid<AcrHttpPool__PoolReply>, bigint][]} ws @param {string} reason @caps (!actors !try) @returns {boolean} */
+function acr_http_pool__failWaiters(ws, reason) {
+  if ((ws === null)) {
+    return true;
+  } else {
+    acr_http_pool__safeSend(head(head(ws)), AcrHttpPool__CheckoutDenied(tail(head(ws)), reason));
+    return acr_http_pool__failWaiters(tail(ws), reason);
+  }
+}
+
+/** Reply PoolAck to every pending PoolClose caller. */
+// local
+/** @param {readonly [Pid<AcrHttpPool__PoolReply>, bigint][]} ws @param {boolean} ok @caps (!actors !try) @returns {boolean} */
+function acr_http_pool__ackCloseWaiters(ws, ok) {
+  if ((ws === null)) {
+    return true;
+  } else {
+    acr_http_pool__safeSend(head(head(ws)), AcrHttpPool__PoolAck(tail(head(ws)), ok));
+    return acr_http_pool__ackCloseWaiters(tail(ws), ok);
+  }
+}
+
+/** Close idle H2 slots immediately and mark busy H2 slots as draining during PoolClose. */
+// local
+/** @param {readonly AcrHttpPool__H2Slot[]} slots @param {readonly AcrHttpPool__H2Slot[]} keep @caps (!io !actors !try) @returns {readonly AcrHttpPool__H2Slot[]} */
+function acr_http_pool__drainH2SlotsOnClose(slots, keep) {
+  if ((slots === null)) {
+    return reverse(keep);
+  } else {
+    const s = head(slots);
+    if ((acr_http_pool__h2slotInFlight(s) === 0n)) {
+      acr_http_pool__closeH2Async(acr_http_pool__h2slotClient(s));
+      return acr_http_pool__drainH2SlotsOnClose(tail(slots), keep);
+    } else {
+      return acr_http_pool__drainH2SlotsOnClose(tail(slots), cons(acr_http_pool__h2slotWithDraining(s, true), keep));
+    }
+  }
+}
+
+/** Begin graceful close across all origins: close idle conns/H2 slots, mark busy H2 draining, fail waiters. */
+// local
+/** @param {ReadonlyMap<string, AcrHttpPool__OriginSt>} origins @param {readonly string[]} ks @caps (!io !actors !try) @returns {ReadonlyMap<string, AcrHttpPool__OriginSt>} */
+function acr_http_pool__beginCloseOrigins(origins, ks) {
+  if ((ks === null)) {
+    return origins;
+  } else {
+    const k = head(ks);
+    const o = (origins.get(k) ?? null);
+    acr_http_pool__closeIdleList(acr_http_pool__originstIdle(o), 0n);
+    acr_http_pool__failWaiters(acr_http_pool__originstWaiters(o), "pool closed");
+    acr_http_pool__failWaiters(acr_http_pool__originstH2Waiters(o), "pool closed");
+    const remH2 = acr_http_pool__drainH2SlotsOnClose(acr_http_pool__originstH2Slots(o), null);
+    const o1 = acr_http_pool__originstWithH2Waiters(
+      acr_http_pool__originstWithH2Slots(
+        acr_http_pool__originstWithWaiters(acr_http_pool__originstWithIdle(o, null), null),
+        remH2
+      ),
+      null
+    );
+    return acr_http_pool__beginCloseOrigins(mapPut(origins, k, o1), tail(ks));
+  }
+}
+
+/** True when zero in-flight H1 requests, zero H2 connects, and zero busy H2 slots remain across all origins. */
+// local
+/** @param {ReadonlyMap<string, AcrHttpPool__OriginSt>} origins @param {readonly string[]} ks @returns {boolean} */
+function acr_http_pool__originsDrainedP(origins, ks) {
+  if ((ks === null)) {
+    return true;
+  } else {
+    const o = (origins.get(head(ks)) ?? null);
+    if (((acr_http_pool__originstActive(o) > 0n) ||
+      (acr_http_pool__originstH2Connecting(o) > 0n) ||
+      (!(acr_http_pool__originstH2Slots(o) === null)))) {
+      return null;
+    } else {
+      return acr_http_pool__originsDrainedP(origins, tail(ks));
+    }
+  }
+}
+
+/** Record a holder's active lease, monitoring each caller PID at most once until its 'down arrives. */
+// local
+/** @param {AcrHttpPool__PoolSt} st @param {Pid<AcrHttpPool__PoolReply>} holder @param {bigint} tok @param {AcrHttpPool__PoolLease} lease @caps !actors @returns {AcrHttpPool__PoolSt} */
+function acr_http_pool__trackLease(st, holder, tok, lease) {
+  const ls = acr_http_pool__poolstLeases(st);
+  const hm = al_map_get_or(ls, holder, null);
+  const mon = acr_http_pool__poolstMonitored(st);
+  const st0 = (
+    mon.has(holder)
+      ? st
+      : (() => {
+        monitor(holder);
+        return acr_http_pool__poolstWithMonitored(st, mapPut(mon, holder, true));
+      })()
+  );
+  return acr_http_pool__poolstWithLeases(
+    st0,
+    mapPut(ls, holder, mapPut(((hm === null) ? new Map() : hm), tok, lease))
+  );
+}
+
+/** Remove a holder's lease for tok; returns (cons updated-st found-bool). */
+// local
+/** @param {AcrHttpPool__PoolSt} st @param {Pid<AcrHttpPool__PoolReply>} holder @param {bigint} tok @returns {[AcrHttpPool__PoolSt, boolean]} */
+function acr_http_pool__untrackLease(st, holder, tok) {
+  const ls = acr_http_pool__poolstLeases(st);
+  const hm = al_map_get_or(ls, holder, null);
+  if (((hm === null) || (!hm.has(tok)))) {
+    return cons(st, null);
+  } else {
+    const hm1 = mapDel(hm, tok);
+    const ls1 = ((al_len(hm1) === 0n) ? mapDel(ls, holder) : mapPut(ls, holder, hm1));
+    return cons(acr_http_pool__poolstWithLeases(st, ls1), true);
+  }
+}
+
+/** Aggregate idle/active/ticket counts across origins for http-pool-stats. */
+// local
+/** @param {ReadonlyMap<string, AcrHttpPool__OriginSt>} origins @param {readonly string[]} ks @param {bigint} idleC @param {bigint} actC @param {bigint} tktC @returns {[bigint, bigint, bigint]} */
+function acr_http_pool__sumOriginCounts(origins, ks, idleC, actC, tktC) {
+  if ((ks === null)) {
+    return [idleC, actC, tktC];
+  } else {
+    const o = (origins.get(head(ks)) ?? null);
+    const ic = al_wrap((idleC + al_len(acr_http_pool__originstIdle(o))));
+    const ac = al_wrap((actC + al_wrap((acr_http_pool__originstActive(o) + al_len(acr_http_pool__originstH2Slots(o))))));
+    const tc = ((al_len(acr_http_pool__originstTicket(o)) > 0n) ? al_wrap((tktC + 1n)) : tktC);
+    return acr_http_pool__sumOriginCounts(origins, tail(ks), ic, ac, tc);
+  }
+}
+
+/** Build an HttpPoolStats snapshot from current coordinator state. */
+// local
+/** @param {AcrHttpPool__PoolSt} st @returns {AcrHttpPool__HttpPoolStats} */
+function acr_http_pool__buildStats(st) {
+  const c = acr_http_pool__sumOriginCounts(acr_http_pool__poolstOrigins(st), mapKeys(acr_http_pool__poolstOrigins(st)), 0n, 0n, 0n);
+  return acr_http_pool__makeHttppoolstats(
+    acr_http_pool__poolstRequests(st),
+    acr_http_pool__poolstConnects(st),
+    acr_http_pool__poolstReuses(st),
+    acr_http_pool__poolstStaleRetries(st),
+    acr_http_pool__poolstIdleEvictions(st),
+    acr_http_pool__poolstPskResumptions(st),
+    al_at(c, 2n),
+    acr_http_pool__poolstH2ConnsOpened(st),
+    acr_http_pool__poolstH2StreamsMuxed(st),
+    al_at(c, 0n),
+    al_at(c, 1n)
+  );
+}
+
+/** Count non-draining H2 slots for an origin. */
+// local
+/** @param {readonly AcrHttpPool__H2Slot[]} slots @param {bigint} acc @returns {bigint} */
+function acr_http_pool__h2LiveSlotCount(slots, acc) {
+  if ((slots === null)) {
+    return acc;
+  } else {
+    return acr_http_pool__h2LiveSlotCount(tail(slots), (al_truthy(acr_http_pool__h2slotDraining(head(slots))) ? acc : al_wrap((acc + 1n))));
+  }
+}
+
+/** Find the first non-draining H2Slot with in-flight < max-streams, returning (cons matched updated-slots). */
+// local
+/** @param {readonly AcrHttpPool__H2Slot[]} slots @param {bigint} maxS @param {bigint} now @param {readonly AcrHttpPool__H2Slot[]} acc @returns {[(AcrHttpPool__H2Slot | null), readonly AcrHttpPool__H2Slot[]]} */
+function acr_http_pool__h2AcquireSlot(slots, maxS, now, acc) {
+  if ((slots === null)) {
+    return cons(null, reverse(acc));
+  } else {
+    const s = head(slots);
+    if (((!al_truthy(acr_http_pool__h2slotDraining(s))) && (acr_http_pool__h2slotInFlight(s) < maxS))) {
+      const s1 = acr_http_pool__h2slotWithLastUsedNs(
+        acr_http_pool__h2slotWithInFlight(s, al_wrap((acr_http_pool__h2slotInFlight(s) + 1n))),
+        now
+      );
+      return cons(s1, append(reverse(acc), cons(s1, tail(slots))));
+    } else {
+      return acr_http_pool__h2AcquireSlot(tail(slots), maxS, now, cons(s, acc));
+    }
+  }
+}
+
+/** Handle an HTTP/1.1 or HTTPS checkout request for origin. */
+// local
+/** @param {AcrHttpPool__PoolSt} st @param {string} origin @param {Pid<AcrHttpPool__PoolReply>} replyTo @param {bigint} tok @param {bigint} now @caps (!io !actors !try) @returns {AcrHttpPool__PoolSt} */
+function acr_http_pool__coordCheckoutH1(st, origin, replyTo, tok, now) {
+  if (al_truthy(acr_http_pool__poolstClosing(st))) {
+    acr_http_pool__safeSend(replyTo, AcrHttpPool__CheckoutDenied(tok, "pool closed"));
+    return st;
+  } else {
+    const o0 = al_map_get_or(acr_http_pool__poolstOrigins(st), origin, acr_http_pool__emptyOrigin());
+    const pr = acr_http_pool__pruneIdleList(acr_http_pool__originstIdle(o0), now, null, 0n);
+    const o = acr_http_pool__originstWithIdle(o0, head(pr));
+    const st0 = acr_http_pool__poolstWithIdleEvictions(
+      acr_http_pool__poolstWithRequests(st, al_wrap((acr_http_pool__poolstRequests(st) + 1n))),
+      al_wrap((acr_http_pool__poolstIdleEvictions(st) + tail(pr)))
+    );
+    const idle = acr_http_pool__originstIdle(o);
+    const maxC = acr_http_pool__httppooloptsMaxConnsPerOrigin(acr_http_pool__poolstOpts(st0));
+    if ((!(idle === null))) {
+      const c = head(idle);
+      const o1 = acr_http_pool__originstWithActive(
+        acr_http_pool__originstWithIdle(o, tail(idle)),
+        al_wrap((acr_http_pool__originstActive(o) + 1n))
+      );
+      const st1 = acr_http_pool__trackLease(acr_http_pool__poolstWithReuses(
+        acr_http_pool__poolstWithOrigins(st0, mapPut(acr_http_pool__poolstOrigins(st0), origin, o1)),
+        al_wrap((acr_http_pool__poolstReuses(st0) + 1n))
+      ), replyTo, tok, AcrHttpPool__LeaseH1(origin));
+      {
+        const __xar_m = c;
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__IdleTcp")) {
+          const fd = __xar_m.fd;
+          acr_http_pool__safeSend(replyTo, AcrHttpPool__CheckoutTcp(tok, fd));
+        } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__IdleTls")) {
+          const conn = __xar_m.conn;
+          acr_http_pool__safeSend(replyTo, AcrHttpPool__CheckoutTls(tok, conn, acr_http_pool__originstTicket(o)));
+        }
+      }
+      return st1;
+    } else if ((acr_http_pool__originstActive(o) < maxC)) {
+      const o1 = acr_http_pool__originstWithActive(o, al_wrap((acr_http_pool__originstActive(o) + 1n)));
+      const st1 = acr_http_pool__trackLease(acr_http_pool__poolstWithOrigins(st0, mapPut(acr_http_pool__poolstOrigins(st0), origin, o1)), replyTo, tok, AcrHttpPool__LeaseH1(origin));
+      acr_http_pool__safeSend(replyTo, AcrHttpPool__CheckoutFresh(tok, acr_http_pool__originstTicket(o)));
+      return st1;
+    } else {
+      const o1 = acr_http_pool__originstWithWaiters(
+        o,
+        append(acr_http_pool__originstWaiters(o), [cons(replyTo, tok)])
+      );
+      return acr_http_pool__poolstWithOrigins(st0, mapPut(acr_http_pool__poolstOrigins(st0), origin, o1));
+    }
+  }
+}
+
+/** Handle an H2 (h2c or h2 over TLS) checkout request for origin, sharing non-draining slots up to max-streams. */
+// local
+/** @param {AcrHttpPool__PoolSt} st @param {string} origin @param {Pid<AcrHttpPool__PoolReply>} replyTo @param {bigint} tok @param {bigint} now @caps (!actors !try) @returns {AcrHttpPool__PoolSt} */
+function acr_http_pool__coordCheckoutH2(st, origin, replyTo, tok, now) {
+  if (al_truthy(acr_http_pool__poolstClosing(st))) {
+    acr_http_pool__safeSend(replyTo, AcrHttpPool__CheckoutDenied(tok, "pool closed"));
+    return st;
+  } else {
+    const o = al_map_get_or(acr_http_pool__poolstOrigins(st), origin, acr_http_pool__emptyOrigin());
+    const st0 = acr_http_pool__poolstWithRequests(st, al_wrap((acr_http_pool__poolstRequests(st) + 1n)));
+    const maxC = acr_http_pool__httppooloptsMaxConnsPerOrigin(acr_http_pool__poolstOpts(st0));
+    const maxS = acr_http_pool__httppooloptsMaxConcurrentStreams(acr_http_pool__poolstOpts(st0));
+    const liveCnt = acr_http_pool__h2LiveSlotCount(acr_http_pool__originstH2Slots(o), 0n);
+    const acq = acr_http_pool__h2AcquireSlot(acr_http_pool__originstH2Slots(o), maxS, now, null);
+    const slot = head(acq);
+    if ((!(slot === null))) {
+      const st1 = acr_http_pool__trackLease(acr_http_pool__poolstWithH2StreamsMuxed(
+        acr_http_pool__poolstWithReuses(
+          acr_http_pool__poolstWithOrigins(
+            st0,
+            mapPut(acr_http_pool__poolstOrigins(st0), origin, acr_http_pool__originstWithH2Slots(o, tail(acq)))
+          ),
+          al_wrap((acr_http_pool__poolstReuses(st0) + 1n))
+        ),
+        al_wrap((acr_http_pool__poolstH2StreamsMuxed(st0) + 1n))
+      ), replyTo, tok, AcrHttpPool__LeaseH2Stream(origin, acr_http_pool__h2slotId(slot)));
+      acr_http_pool__safeSend(replyTo, AcrHttpPool__CheckoutH2Use(
+        tok,
+        acr_http_pool__h2slotId(slot),
+        acr_http_pool__h2slotClient(slot),
+        true
+      ));
+      return st1;
+    } else if (((liveCnt === 0n) && (acr_http_pool__originstH2Connecting(o) > 0n))) {
+      const o1 = acr_http_pool__originstWithH2Waiters(
+        o,
+        append(acr_http_pool__originstH2Waiters(o), [cons(replyTo, tok)])
+      );
+      return acr_http_pool__poolstWithOrigins(st0, mapPut(acr_http_pool__poolstOrigins(st0), origin, o1));
+    } else if ((al_wrap((liveCnt + acr_http_pool__originstH2Connecting(o))) < maxC)) {
+      const o1 = acr_http_pool__originstWithH2Connecting(o, al_wrap((acr_http_pool__originstH2Connecting(o) + 1n)));
+      const st1 = acr_http_pool__trackLease(acr_http_pool__poolstWithOrigins(st0, mapPut(acr_http_pool__poolstOrigins(st0), origin, o1)), replyTo, tok, AcrHttpPool__LeaseH2Conn(origin));
+      acr_http_pool__safeSend(replyTo, AcrHttpPool__CheckoutH2Connect(tok, acr_http_pool__originstTicket(o)));
+      return st1;
+    } else {
+      const o1 = acr_http_pool__originstWithH2Waiters(
+        o,
+        append(acr_http_pool__originstH2Waiters(o), [cons(replyTo, tok)])
+      );
+      return acr_http_pool__poolstWithOrigins(st0, mapPut(acr_http_pool__poolstOrigins(st0), origin, o1));
+    }
+  }
+}
+
+/** Dispatch waiting H2 actors onto available non-draining slots or allow one to open a fresh H2 connection. */
+// local
+/** @param {AcrHttpPool__PoolSt} st @param {string} origin @param {AcrHttpPool__OriginSt} o @param {bigint} now @caps (!actors !try) @returns {AcrHttpPool__PoolSt} */
+function acr_http_pool__h2WakeWaiters(st, origin, o, now) {
+  const ws = acr_http_pool__originstH2Waiters(o);
+  if (((ws === null) || al_truthy(acr_http_pool__poolstClosing(st)))) {
+    return acr_http_pool__poolstWithOrigins(st, mapPut(acr_http_pool__poolstOrigins(st), origin, o));
+  } else {
+    const w = head(ws);
+    const maxS = acr_http_pool__httppooloptsMaxConcurrentStreams(acr_http_pool__poolstOpts(st));
+    const maxC = acr_http_pool__httppooloptsMaxConnsPerOrigin(acr_http_pool__poolstOpts(st));
+    const liveCnt = acr_http_pool__h2LiveSlotCount(acr_http_pool__originstH2Slots(o), 0n);
+    const acq = acr_http_pool__h2AcquireSlot(acr_http_pool__originstH2Slots(o), maxS, now, null);
+    const slot = head(acq);
+    if ((!(slot === null))) {
+      const o1 = acr_http_pool__originstWithH2Waiters(acr_http_pool__originstWithH2Slots(o, tail(acq)), tail(ws));
+      const st1 = acr_http_pool__trackLease(acr_http_pool__poolstWithH2StreamsMuxed(
+        acr_http_pool__poolstWithReuses(st, al_wrap((acr_http_pool__poolstReuses(st) + 1n))),
+        al_wrap((acr_http_pool__poolstH2StreamsMuxed(st) + 1n))
+      ), head(w), tail(w), AcrHttpPool__LeaseH2Stream(origin, acr_http_pool__h2slotId(slot)));
+      acr_http_pool__safeSend(head(w), AcrHttpPool__CheckoutH2Use(
+        tail(w),
+        acr_http_pool__h2slotId(slot),
+        acr_http_pool__h2slotClient(slot),
+        true
+      ));
+      return acr_http_pool__h2WakeWaiters(st1, origin, o1, now);
+    } else if (((acr_http_pool__originstH2Connecting(o) === 0n) && (liveCnt < maxC))) {
+      const o1 = acr_http_pool__originstWithH2Connecting(acr_http_pool__originstWithH2Waiters(o, tail(ws)), 1n);
+      const st1 = acr_http_pool__trackLease(acr_http_pool__poolstWithOrigins(st, mapPut(acr_http_pool__poolstOrigins(st), origin, o1)), head(w), tail(w), AcrHttpPool__LeaseH2Conn(origin));
+      acr_http_pool__safeSend(head(w), AcrHttpPool__CheckoutH2Connect(tail(w), acr_http_pool__originstTicket(o)));
+      return st1;
+    } else {
+      return acr_http_pool__poolstWithOrigins(st, mapPut(acr_http_pool__poolstOrigins(st), origin, o));
+    }
+  }
+}
+
+/** Release one H1 slot on origin (handing conn directly to next waiter, pooling, or closing if pool closing). */
+// local
+/** @param {AcrHttpPool__PoolSt} st @param {string} origin @param {(AcrHttpPool__IdleConn | null)} conn @caps (!io !actors !try) @returns {AcrHttpPool__PoolSt} */
+function acr_http_pool__releaseH1Core(st, origin, conn) {
+  const o1 = al_map_get_or(acr_http_pool__poolstOrigins(st), origin, acr_http_pool__emptyOrigin());
+  const ws = acr_http_pool__originstWaiters(o1);
+  if (al_truthy(acr_http_pool__poolstClosing(st))) {
+    if ((!(conn === null))) {
+      acr_http_pool__closeIdleConn(conn);
+    }
+    const act = (
+      (acr_http_pool__originstActive(o1) > 0n)
+        ? al_wrap((acr_http_pool__originstActive(o1) - 1n))
+        : 0n
+    );
+    const o2 = acr_http_pool__originstWithActive(o1, act);
+    return acr_http_pool__poolstWithOrigins(st, mapPut(acr_http_pool__poolstOrigins(st), origin, o2));
+  } else if (((!(conn === null)) && (!(ws === null)))) {
+    const w = head(ws);
+    const o2 = acr_http_pool__originstWithWaiters(o1, tail(ws));
+    const st2 = acr_http_pool__trackLease(acr_http_pool__poolstWithReuses(
+      acr_http_pool__poolstWithOrigins(st, mapPut(acr_http_pool__poolstOrigins(st), origin, o2)),
+      al_wrap((acr_http_pool__poolstReuses(st) + 1n))
+    ), head(w), tail(w), AcrHttpPool__LeaseH1(origin));
+    {
+      const __xar_m = conn;
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__IdleTcp")) {
+        const fd = __xar_m.fd;
+        acr_http_pool__safeSend(head(w), AcrHttpPool__CheckoutTcp(tail(w), fd));
+      } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__IdleTls")) {
+        const tc = __xar_m.conn;
+        acr_http_pool__safeSend(head(w), AcrHttpPool__CheckoutTls(tail(w), tc, acr_http_pool__originstTicket(o2)));
+      }
+    }
+    return st2;
+  } else if (((conn === null) && (!(ws === null)))) {
+    const w = head(ws);
+    const o2 = acr_http_pool__originstWithWaiters(o1, tail(ws));
+    const st2 = acr_http_pool__trackLease(acr_http_pool__poolstWithOrigins(st, mapPut(acr_http_pool__poolstOrigins(st), origin, o2)), head(w), tail(w), AcrHttpPool__LeaseH1(origin));
+    acr_http_pool__safeSend(head(w), AcrHttpPool__CheckoutFresh(tail(w), acr_http_pool__originstTicket(o2)));
+    return st2;
+  } else {
+    const act = (
+      (acr_http_pool__originstActive(o1) > 0n)
+        ? al_wrap((acr_http_pool__originstActive(o1) - 1n))
+        : 0n
+    );
+    const idle1 = (
+      (conn === null)
+        ? acr_http_pool__originstIdle(o1)
+        : cons(conn, acr_http_pool__originstIdle(o1))
+    );
+    const o2 = acr_http_pool__originstWithActive(acr_http_pool__originstWithIdle(o1, idle1), act);
+    return acr_http_pool__poolstWithOrigins(st, mapPut(acr_http_pool__poolstOrigins(st), origin, o2));
+  }
+}
+
+/** Handle PoolReleaseH1: untrack holder lease, update stats/ticket, and return/close conn. */
+// local
+/** @param {AcrHttpPool__PoolSt} st @param {string} origin @param {(AcrHttpPool__IdleConn | null)} conn @param {boolean} connected @param {boolean} resumed @param {boolean} staleRetry @param {string} ticket @param {Pid<AcrHttpPool__PoolReply>} holder @param {bigint} tok @caps (!io !actors !try) @returns {AcrHttpPool__PoolSt} */
+function acr_http_pool__coordReleaseH1(st, origin, conn, connected, resumed, staleRetry, ticket, holder, tok) {
+  const ur = acr_http_pool__untrackLease(st, holder, tok);
+  const st0 = head(ur);
+  const hadLease = tail(ur);
+  if ((!al_truthy(hadLease))) {
+    if ((!(conn === null))) {
+      acr_http_pool__closeIdleConn(conn);
+    }
+    return st0;
+  } else {
+    const o0 = al_map_get_or(acr_http_pool__poolstOrigins(st0), origin, acr_http_pool__emptyOrigin());
+    const o1 = ((al_len(ticket) > 0n) ? acr_http_pool__originstWithTicket(o0, ticket) : o0);
+    const st1 = acr_http_pool__poolstWithPskResumptions(
+      acr_http_pool__poolstWithStaleRetries(
+        acr_http_pool__poolstWithConnects(
+          acr_http_pool__poolstWithOrigins(st0, mapPut(acr_http_pool__poolstOrigins(st0), origin, o1)),
+          (
+            al_truthy(connected)
+              ? al_wrap((acr_http_pool__poolstConnects(st0) + 1n))
+              : acr_http_pool__poolstConnects(st0)
+          )
+        ),
+        (
+          al_truthy(staleRetry)
+            ? al_wrap((acr_http_pool__poolstStaleRetries(st0) + 1n))
+            : acr_http_pool__poolstStaleRetries(st0)
+        )
+      ),
+      (
+        al_truthy(resumed)
+          ? al_wrap((acr_http_pool__poolstPskResumptions(st0) + 1n))
+          : acr_http_pool__poolstPskResumptions(st0)
+      )
+    );
+    return acr_http_pool__releaseH1Core(st1, origin, conn);
+  }
+}
+
+/** Register a newly connected H2Client (or nil on failure) and wake queued H2 waiters. */
+// local
+/** @param {AcrHttpPool__PoolSt} st @param {string} origin @param {(h2.H2client | null)} client @param {boolean} resumed @param {string} ticket @param {Pid<AcrHttpPool__PoolReply>} replyTo @param {bigint} connTok @param {bigint} regTok @param {bigint} now @caps (!io !actors !try) @returns {AcrHttpPool__PoolSt} */
+function acr_http_pool__coordH2Register(st, origin, client, resumed, ticket, replyTo, connTok, regTok, now) {
+  const ur = acr_http_pool__untrackLease(st, replyTo, connTok);
+  const st0 = head(ur);
+  const hadLease = tail(ur);
+  if (((!al_truthy(hadLease)) || al_truthy(acr_http_pool__poolstClosing(st0)))) {
+    const o0 = al_map_get_or(acr_http_pool__poolstOrigins(st0), origin, acr_http_pool__emptyOrigin());
+    const o1 = (
+      al_truthy(hadLease)
+        ? acr_http_pool__originstWithH2Connecting(
+          o0,
+          (
+            (acr_http_pool__originstH2Connecting(o0) > 0n)
+              ? al_wrap((acr_http_pool__originstH2Connecting(o0) - 1n))
+              : 0n
+          )
+        )
+        : o0
+    );
+    if ((!(client === null))) {
+      acr_http_pool__closeH2Async(client);
+    }
+    acr_http_pool__safeSend(replyTo, AcrHttpPool__CheckoutDenied(regTok, "pool closed"));
+    return acr_http_pool__poolstWithOrigins(st0, mapPut(acr_http_pool__poolstOrigins(st0), origin, o1));
+  } else {
+    const o0 = al_map_get_or(acr_http_pool__poolstOrigins(st0), origin, acr_http_pool__emptyOrigin());
+    const o1 = acr_http_pool__originstWithH2Connecting(
+      ((al_len(ticket) > 0n) ? acr_http_pool__originstWithTicket(o0, ticket) : o0),
+      (
+        (acr_http_pool__originstH2Connecting(o0) > 0n)
+          ? al_wrap((acr_http_pool__originstH2Connecting(o0) - 1n))
+          : 0n
+      )
+    );
+    if ((client === null)) {
+      acr_http_pool__safeSend(replyTo, AcrHttpPool__CheckoutDenied(regTok, "h2 connect failed"));
+      return acr_http_pool__h2WakeWaiters(st0, origin, o1, now);
+    } else {
+      const sid = acr_http_pool__poolstNextH2Id(st0);
+      const slot = acr_http_pool__makeH2slot(sid, client, 1n, now, null);
+      const o2 = acr_http_pool__originstWithH2Slots(o1, cons(slot, acr_http_pool__originstH2Slots(o1)));
+      const st1 = acr_http_pool__trackLease(acr_http_pool__poolstWithH2StreamsMuxed(
+        acr_http_pool__poolstWithH2ConnsOpened(
+          acr_http_pool__poolstWithPskResumptions(
+            acr_http_pool__poolstWithConnects(
+              acr_http_pool__poolstWithNextH2Id(st0, al_wrap((sid + 1n))),
+              al_wrap((acr_http_pool__poolstConnects(st0) + 1n))
+            ),
+            (
+              al_truthy(resumed)
+                ? al_wrap((acr_http_pool__poolstPskResumptions(st0) + 1n))
+                : acr_http_pool__poolstPskResumptions(st0)
+            )
+          ),
+          al_wrap((acr_http_pool__poolstH2ConnsOpened(st0) + 1n))
+        ),
+        al_wrap((acr_http_pool__poolstH2StreamsMuxed(st0) + 1n))
+      ), replyTo, regTok, AcrHttpPool__LeaseH2Stream(origin, sid));
+      acr_http_pool__safeSend(replyTo, AcrHttpPool__CheckoutH2Use(regTok, sid, client, null));
+      return acr_http_pool__h2WakeWaiters(st1, origin, o2, now);
+    }
+  }
+}
+
+/**
+ * Update, drain, or evict an H2Slot when one multiplexed stream finishes.
+ * health is 'ok (healthy), 'drain (GOAWAY: no new checkouts, close once in-flight == 0), or 'dead (close now).
+ */
+// local
+/** @param {readonly AcrHttpPool__H2Slot[]} slots @param {bigint} slotId @param {string} health @param {boolean} closing @param {bigint} now @param {readonly AcrHttpPool__H2Slot[]} acc @returns {[(h2.H2client | null), readonly AcrHttpPool__H2Slot[]]} */
+function acr_http_pool__h2ReleaseSlot(slots, slotId, health, closing, now, acc) {
+  if ((slots === null)) {
+    return cons(null, reverse(acc));
+  } else {
+    const s = head(slots);
+    if ((!(acr_http_pool__h2slotId(s) === slotId))) {
+      return acr_http_pool__h2ReleaseSlot(tail(slots), slotId, health, closing, now, cons(s, acc));
+    } else if (al_eq(health, sym("dead"))) {
+      return cons(acr_http_pool__h2slotClient(s), append(reverse(acc), tail(slots)));
+    } else {
+      const inf = (
+        (acr_http_pool__h2slotInFlight(s) > 0n)
+          ? al_wrap((acr_http_pool__h2slotInFlight(s) - 1n))
+          : 0n
+      );
+      const dr = (
+        al_truthy(closing)
+          ? closing
+          : (al_eq(health, sym("drain")) ? true : acr_http_pool__h2slotDraining(s))
+      );
+      if ((al_truthy(dr) && (inf === 0n))) {
+        return cons(acr_http_pool__h2slotClient(s), append(reverse(acc), tail(slots)));
+      } else {
+        const s1 = acr_http_pool__h2slotWithDraining(
+          acr_http_pool__h2slotWithLastUsedNs(acr_http_pool__h2slotWithInFlight(s, inf), now),
+          dr
+        );
+        return cons(null, append(reverse(acc), cons(s1, tail(slots))));
+      }
+    }
+  }
+}
+
+/** Release one H2 slot stream lease without untrack (shared by PoolH2Done and holder crash reclamation). */
+// local
+/** @param {AcrHttpPool__PoolSt} st @param {string} origin @param {bigint} slotId @param {string} health @param {bigint} now @caps (!io !actors !try) @returns {AcrHttpPool__PoolSt} */
+function acr_http_pool__releaseH2Core(st, origin, slotId, health, now) {
+  const o = al_map_get_or(acr_http_pool__poolstOrigins(st), origin, acr_http_pool__emptyOrigin());
+  const res = acr_http_pool__h2ReleaseSlot(acr_http_pool__originstH2Slots(o), slotId, health, acr_http_pool__poolstClosing(st), now, null);
+  const deadCli = head(res);
+  const o1 = acr_http_pool__originstWithH2Slots(o, tail(res));
+  if ((!(deadCli === null))) {
+    acr_http_pool__closeH2Async(deadCli);
+  }
+  return acr_http_pool__h2WakeWaiters(st, origin, o1, now);
+}
+
+/** Handle completion of one H2 multiplexed stream, supporting graceful GOAWAY drain and fatal eviction. */
+// local
+/** @param {AcrHttpPool__PoolSt} st @param {string} origin @param {bigint} slotId @param {string} health @param {boolean} staleRetry @param {Pid<AcrHttpPool__PoolReply>} holder @param {bigint} tok @param {bigint} now @caps (!io !actors !try) @returns {AcrHttpPool__PoolSt} */
+function acr_http_pool__coordH2Done(st, origin, slotId, health, staleRetry, holder, tok, now) {
+  const ur = acr_http_pool__untrackLease(st, holder, tok);
+  const st0 = head(ur);
+  if ((!al_truthy(tail(ur)))) {
+    return st0;
+  } else {
+    const st1 = (
+      al_truthy(staleRetry)
+        ? acr_http_pool__poolstWithStaleRetries(st0, al_wrap((acr_http_pool__poolstStaleRetries(st0) + 1n)))
+        : st0
+    );
+    return acr_http_pool__releaseH2Core(st1, origin, slotId, health, now);
+  }
+}
+
+/** Cancel a timed-out checkout waiter from origin's queue and send PoolCancelAck so the caller can drain races. */
+// local
+/** @param {AcrHttpPool__PoolSt} st @param {string} origin @param {boolean} h2P @param {Pid<AcrHttpPool__PoolReply>} who @param {bigint} tok @caps (!actors !try) @returns {AcrHttpPool__PoolSt} */
+function acr_http_pool__coordCancelWait(st, origin, h2P, who, tok) {
+  const st1 = (
+    (!acr_http_pool__poolstOrigins(st).has(origin))
+      ? st
+      : (() => {
+        const o = (acr_http_pool__poolstOrigins(st).get(origin) ?? null);
+        const o1 = (
+          al_truthy(h2P)
+            ? acr_http_pool__originstWithH2Waiters(
+              o,
+              acr_http_pool__dropWaiter(acr_http_pool__originstH2Waiters(o), who, tok, null)
+            )
+            : acr_http_pool__originstWithWaiters(
+              o,
+              acr_http_pool__dropWaiter(acr_http_pool__originstWaiters(o), who, tok, null)
+            )
+        );
+        return acr_http_pool__poolstWithOrigins(st, mapPut(acr_http_pool__poolstOrigins(st), origin, o1));
+      })()
+  );
+  acr_http_pool__safeSend(who, AcrHttpPool__PoolCancelAck(tok));
+  return st1;
+}
+
+/** Remove exited actor who from all origin waiter queues. */
+// local
+/** @param {ReadonlyMap<string, AcrHttpPool__OriginSt>} origins @param {readonly string[]} ks @param {Pid<AcrHttpPool__PoolReply>} who @returns {ReadonlyMap<string, AcrHttpPool__OriginSt>} */
+function acr_http_pool__purgeWaitersAll(origins, ks, who) {
+  if ((ks === null)) {
+    return origins;
+  } else {
+    const k = head(ks);
+    const o = (origins.get(k) ?? null);
+    const o1 = acr_http_pool__originstWithH2Waiters(
+      acr_http_pool__originstWithWaiters(
+        o,
+        acr_http_pool__dropWaitersOf(acr_http_pool__originstWaiters(o), who, null)
+      ),
+      acr_http_pool__dropWaitersOf(acr_http_pool__originstH2Waiters(o), who, null)
+    );
+    return acr_http_pool__purgeWaitersAll(mapPut(origins, k, o1), tail(ks), who);
+  }
+}
+
+/** Reclaim every active lease held by a crashed/killed caller actor. */
+// local
+/** @param {AcrHttpPool__PoolSt} st @param {ReadonlyMap<bigint, AcrHttpPool__PoolLease>} hm @param {readonly bigint[]} ks @param {bigint} now @caps (!io !actors !try) @returns {AcrHttpPool__PoolSt} */
+function acr_http_pool__reclaimLeasesLoop(st, hm, ks, now) {
+  if ((ks === null)) {
+    return st;
+  } else {
+    const st1 = (() => {
+      const __xar_m = (hm.get(head(ks)) ?? null);
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__LeaseH1")) {
+        const origin = __xar_m.origin;
+        return acr_http_pool__releaseH1Core(st, origin, null);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__LeaseH2Conn")) {
+        const origin = __xar_m.origin;
+        const o0 = al_map_get_or(acr_http_pool__poolstOrigins(st), origin, acr_http_pool__emptyOrigin());
+        const o1 = acr_http_pool__originstWithH2Connecting(
+          o0,
+          (
+            (acr_http_pool__originstH2Connecting(o0) > 0n)
+              ? al_wrap((acr_http_pool__originstH2Connecting(o0) - 1n))
+              : 0n
+          )
+        );
+        return acr_http_pool__h2WakeWaiters(st, origin, o1, now);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__LeaseH2Stream")) {
+        const origin = __xar_m.origin;
+        const sid = __xar_m.slotId;
+        return acr_http_pool__releaseH2Core(st, origin, sid, sym("ok"), now);
+      }
+      return null;
+    })();
+    return acr_http_pool__reclaimLeasesLoop(st1, hm, tail(ks), now);
+  }
+}
+
+/** Handle 'down for a monitored checkout holder, clearing its monitor entry, reclaiming slots, and purging waiters. */
+// local
+/** @param {AcrHttpPool__PoolSt} st @param {Pid<AcrHttpPool__PoolReply>} who @param {bigint} now @caps (!io !actors !try) @returns {AcrHttpPool__PoolSt} */
+function acr_http_pool__coordHolderDown(st, who, now) {
+  const ls = acr_http_pool__poolstLeases(st);
+  const hm = al_map_get_or(ls, who, null);
+  const mon = acr_http_pool__poolstMonitored(st);
+  const mon1 = (mon.has(who) ? mapDel(mon, who) : mon);
+  const origins1 = acr_http_pool__purgeWaitersAll(acr_http_pool__poolstOrigins(st), mapKeys(acr_http_pool__poolstOrigins(st)), who);
+  const st0 = acr_http_pool__poolstWithMonitored(
+    acr_http_pool__poolstWithOrigins(
+      acr_http_pool__poolstWithLeases(st, ((hm === null) ? ls : mapDel(ls, who))),
+      origins1
+    ),
+    mon1
+  );
+  if ((hm === null)) {
+    return st0;
+  } else {
+    return acr_http_pool__reclaimLeasesLoop(st0, hm, mapKeys(hm), now);
+  }
+}
+
+/** Handle PoolClose: close idle connections immediately, drain in-flight requests, and record close waiter. */
+// local
+/** @param {AcrHttpPool__PoolSt} st @param {Pid<AcrHttpPool__PoolReply>} replyTo @param {bigint} tok @caps (!io !actors !try) @returns {AcrHttpPool__PoolSt} */
+function acr_http_pool__coordBeginClose(st, replyTo, tok) {
+  const origins1 = acr_http_pool__beginCloseOrigins(acr_http_pool__poolstOrigins(st), mapKeys(acr_http_pool__poolstOrigins(st)));
+  const st1 = acr_http_pool__poolstWithCloseWaiters(
+    acr_http_pool__poolstWithClosing(acr_http_pool__poolstWithOrigins(st, origins1), true),
+    cons(cons(replyTo, tok), acr_http_pool__poolstCloseWaiters(st))
+  );
+  return st1;
+}
+
+/** Pool coordinator actor loop with automatic idle TTL eviction, holder crash reclamation, and drain-on-close. */
+// local
+/** @param {AcrHttpPool__PoolSt} st @caps (!io !actors !try) @returns {string} */
+function acr_http_pool__poolCoordLoop(st) {
+  if ((al_truthy(acr_http_pool__poolstClosing(st)) &&
+    al_truthy(acr_http_pool__originsDrainedP(acr_http_pool__poolstOrigins(st), mapKeys(acr_http_pool__poolstOrigins(st)))))) {
+    acr_http_pool__ackCloseWaiters(acr_http_pool__poolstCloseWaiters(st), true);
+    return sym("closed");
+  } else {
+    const now = net.acrMonotonicNs();
+    const idleNs = al_wrap((acr_http_pool__httppooloptsMaxIdleMs(acr_http_pool__poolstOpts(st)) * 1000000n));
+    const st0 = (
+      al_truthy(acr_http_pool__poolstClosing(st))
+        ? st
+        : acr_http_pool__pruneAllOrigins(st, mapKeys(acr_http_pool__poolstOrigins(st)), now)
+    );
+    const nxt = (
+      al_truthy(acr_http_pool__poolstClosing(st0))
+        ? 0n
+        : acr_http_pool__nextEvictNs(acr_http_pool__poolstOrigins(st0), mapKeys(acr_http_pool__poolstOrigins(st0)), idleNs, 0n)
+    );
+    const waitMs = (
+      (nxt === 0n)
+        ? 60000n
+        : (() => {
+          const diff = al_wrap((nxt - now));
+          if ((diff <= 0n)) {
+            return 1n;
+          } else {
+            return al_wrap((al_wrap(al_div(diff, 1000000n)) + 1n));
+          }
+        })()
+    );
+    const __xar_msg = recvTimeout(waitMs); // recv-match
+    if (__xar_msg === null) {
+      return acr_http_pool__poolCoordLoop(st0);
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__PoolCheckout")) {
+        const origin = __xar_m.origin;
+        const h2P = __xar_m.h2P;
+        const replyTo = __xar_m.replyTo;
+        const tok = __xar_m.tok;
+        const tnow = net.acrMonotonicNs();
+        return acr_http_pool__poolCoordLoop((
+          al_truthy(h2P)
+            ? acr_http_pool__coordCheckoutH2(st0, origin, replyTo, tok, tnow)
+            : acr_http_pool__coordCheckoutH1(st0, origin, replyTo, tok, tnow)
+        ));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__PoolWaitCancel")) {
+        const origin = __xar_m.origin;
+        const h2P = __xar_m.h2P;
+        const who = __xar_m.replyTo;
+        const tok = __xar_m.tok;
+        return acr_http_pool__poolCoordLoop(acr_http_pool__coordCancelWait(st0, origin, h2P, who, tok));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__PoolReleaseH1")) {
+        const origin = __xar_m.origin;
+        const conn = __xar_m.conn;
+        const connected = __xar_m.connected;
+        const resumed = __xar_m.resumed;
+        const staleRetry = __xar_m.staleRetry;
+        const ticket = __xar_m.ticket;
+        const holder = __xar_m.holder;
+        const tok = __xar_m.tok;
+        return acr_http_pool__poolCoordLoop(acr_http_pool__coordReleaseH1(st0, origin, conn, connected, resumed, staleRetry, ticket, holder, tok));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__PoolH2Register")) {
+        const origin = __xar_m.origin;
+        const client = __xar_m.client;
+        const resumed = __xar_m.resumed;
+        const ticket = __xar_m.ticket;
+        const replyTo = __xar_m.replyTo;
+        const connTok = __xar_m.connTok;
+        const regTok = __xar_m.regTok;
+        return acr_http_pool__poolCoordLoop(acr_http_pool__coordH2Register(st0, origin, client, resumed, ticket, replyTo, connTok, regTok, net.acrMonotonicNs()));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__PoolH2Done")) {
+        const origin = __xar_m.origin;
+        const slotId = __xar_m.slotId;
+        const health = __xar_m.health;
+        const staleRetry = __xar_m.staleRetry;
+        const holder = __xar_m.holder;
+        const tok = __xar_m.tok;
+        return acr_http_pool__poolCoordLoop(acr_http_pool__coordH2Done(st0, origin, slotId, health, staleRetry, holder, tok, net.acrMonotonicNs()));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__PoolStatsReq")) {
+        const replyTo = __xar_m.replyTo;
+        const tok = __xar_m.tok;
+        const st1 = (
+          al_truthy(acr_http_pool__poolstClosing(st0))
+            ? st0
+            : acr_http_pool__pruneAllOrigins(st0, mapKeys(acr_http_pool__poolstOrigins(st0)), net.acrMonotonicNs())
+        );
+        acr_http_pool__safeSend(replyTo, AcrHttpPool__PoolStatsRes(tok, acr_http_pool__buildStats(st1)));
+        return acr_http_pool__poolCoordLoop(st1);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__PoolClose")) {
+        const replyTo = __xar_m.replyTo;
+        const tok = __xar_m.tok;
+        return acr_http_pool__poolCoordLoop(acr_http_pool__coordBeginClose(st0, replyTo, tok));
+      }
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const p = head(tail(__xar_m));
+        return acr_http_pool__poolCoordLoop(acr_http_pool__coordHolderDown(st0, p, net.acrMonotonicNs()));
+      }
+      return null;
+    }
+  }
+}
+
+/** Flatten HttpHeaders values (joining multi-value headers like set-cookie with ", ") into (map str str). */
+// local
+/** @param {hp.Httpheaders} hdrs @param {readonly string[]} ks @param {ReadonlyMap<string, string>} acc @returns {ReadonlyMap<string, string>} */
+function acr_http_pool__flattenRespHeaders(hdrs, ks, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    const v = (hdrs.get(k) ?? null);
+    const sv = (stringp(v) ? v : (pairp(v) ? stringJoin(v, ", ") : ""));
+    return acr_http_pool__flattenRespHeaders(hdrs, tail(ks), mapPut(acc, k, sv));
+  }
+}
+
+/** Extract strongly-typed HttpPoolResp fields from an acr_http_client response record. */
+// local
+/** @param {hc.Httpclientresp} m @param {boolean} reused @param {boolean} resumed @returns {AcrHttpPool__HttpPoolResp} */
+function acr_http_pool__respMapToStruct(m, reused, resumed) {
+  const status = (m.get(sym(":status")) ?? null);
+  const hdrs0 = (m.get(sym(":headers")) ?? null);
+  const hdrs = acr_http_pool__flattenRespHeaders(hdrs0, mapKeys(hdrs0), new Map());
+  const body = (m.get(sym(":body")) ?? null);
+  return acr_http_pool__makeHttppoolresp(status, hdrs, body, reused, resumed, "http/1.1");
+}
+
+/** True when an HTTPS HTTP/1.1 response is clean for keep-alive pooling per RFC 9112. */
+// local
+/** @param {hc.Httpclientresp} m @param {string} restBuf @param {string} method @returns {boolean} */
+function acr_http_pool__tlsRespKeepAliveP(m, restBuf, method) {
+  const status = (m.get(sym(":status")) ?? null);
+  const ver = (m.get(sym(":version")) ?? null);
+  const hdrs = (m.get(sym(":headers")) ?? null);
+  const hasCl = al_bool(hdrs.has("content-length"));
+  const hasTe = al_bool(hdrs.has("transfer-encoding"));
+  const noBody = (
+    al_bool((status === 101n)) ||
+    (
+      al_bool((status === 204n)) ||
+      (al_bool((status === 304n)) || (al_equal(method, "HEAD") || al_equal(method, "CONNECT")))
+    )
+  );
+  return (
+    (!al_truthy(noBody))
+      ? (
+        al_truthy((al_truthy(hasCl) ? hasCl : hasTe))
+          ? (
+            (al_len(restBuf) === 0n)
+              ? ((!(al_truthy(hasTe) && al_equal(ver, "HTTP/1.0"))) ? hp.httpShouldKeepAliveP(ver, hdrs) : null)
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "". */
+// local
+/** @param {string} ticket @caps !fs-ro @returns {string} */
+function acr_http_pool__freshTicketOrEmpty(ticket) {
+  if ((al_len(ticket) <= 36n)) {
+    return "";
+  } else {
+    const now0 = asn1.x509NowSeconds();
+    const body = al_sub(ticket, 32n, al_len(ticket));
+    const d0 = ((now0 < 0n) ? null : psk.tlsPskDecodeClientTicket(body, now0));
+    const d1 = (
+      ((d0 === null) && (now0 >= 0n))
+        ? psk.tlsPskDecodeClientTicket(body, al_wrap((now0 + 1n)))
+        : d0
+    );
+    if (((!(d1 === null)) &&
+      al_truthy(psk.tlsPskClientFreshP(d1, ((d0 === null) ? al_wrap((now0 + 1n)) : now0))))) {
+      return ticket;
+    } else {
+      return "";
+    }
+  }
+}
+
+/** Overlay keys from src onto dst. */
+// local
+/** @param {ReadonlyMap<string, string>} dst @param {ReadonlyMap<string, string>} src @param {readonly string[]} ks @returns {ReadonlyMap<string, string>} */
+function acr_http_pool__mergeSymMap(dst, src, ks) {
+  if ((ks === null)) {
+    return dst;
+  } else {
+    return acr_http_pool__mergeSymMap(mapPut(dst, head(ks), (src.get(head(ks)) ?? null)), src, tail(ks));
+  }
+}
+
+/** Merge caller TLS options with optional validated PSK ticket and ALPN override. */
+// local
+/** @param {ReadonlyMap<string, string>} base @param {(ReadonlyMap<string, string> | null)} override @param {string} ticket @param {string} alpn @caps !fs-ro @returns {ReadonlyMap<string, string>} */
+function acr_http_pool__buildTlsOpts(base, override, ticket, alpn) {
+  const m0 = ((override === null) ? base : acr_http_pool__mergeSymMap(base, override, mapKeys(override)));
+  const m1 = ((al_len(alpn) > 0n) ? mapPut(m0, sym("alpn"), alpn) : m0);
+  const tkt = acr_http_pool__freshTicketOrEmpty(ticket);
+  if ((al_len(tkt) > 0n)) {
+    return mapPut(m1, sym("session-ticket"), tkt);
+  } else {
+    return m1;
+  }
+}
+
+/** Release an H1 connection back to coord, closing it locally if coord is unreachable. */
+// local
+/** @param {Pid<AcrHttpPool__PoolCmd>} coord @param {string} origin @param {(AcrHttpPool__IdleConn | null)} conn @param {boolean} connected @param {boolean} resumed @param {boolean} staleRetry @param {string} ticket @param {Pid<AcrHttpPool__PoolReply>} me @param {bigint} tok @caps (!io !actors !try) @returns {boolean} */
+function acr_http_pool__sendReleaseH1(coord, origin, conn, connected, resumed, staleRetry, ticket, me, tok) {
+  if (al_truthy(acr_http_pool__safeSend(coord, AcrHttpPool__PoolReleaseH1(origin, conn, connected, resumed, staleRetry, ticket, me, tok)))) {
+    return true;
+  } else {
+    if ((!(conn === null))) {
+      acr_http_pool__closeIdleConn(conn);
+    }
+    return null;
+  }
+}
+
+/**
+ * Execute one HTTP/1.1 exchange under deadline-ns; returns #(resp keep-alive stale-0byte-eof).
+ * Only marks stale when 0 response bytes arrived and EOF/reset happened strictly before deadline-ns.
+ */
+// local
+/** @param {bigint} fd @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {boolean} reused @caps !io @returns {[(AcrHttpPool__HttpPoolResp | null), boolean, boolean]} */
+function acr_http_pool__exchangeHttp(fd, host, port, method, path, headers, body, deadlineNs, reused) {
+  const wMs = acr_http_pool__msLeft(deadlineNs);
+  if ((wMs <= 0n)) {
+    return [null, null, null];
+  } else {
+    const wire = hc.formatHttpRequestWire(host, port, method, path, headers, body, true);
+    const nw = net.acrTcpWriteOpt(fd, wire, wMs);
+    if (((nw === null) || (!(nw === al_len(wire))))) {
+      return [null, null, (al_truthy(reused) ? al_bool((acr_http_pool__msLeft(deadlineNs) > 5n)) : null)];
+    } else {
+      const rMs = acr_http_pool__msLeft(deadlineNs);
+      if ((rMs <= 0n)) {
+        return [null, null, null];
+      } else {
+        const first = net.acrTcpReadOpt(fd, 4096n, rMs);
+        if (((!(first === null)) && (al_len(first) === 0n))) {
+          return [null, null, reused];
+        } else if ((first === null)) {
+          return [null, null, (al_truthy(reused) ? al_bool((acr_http_pool__msLeft(deadlineNs) > 5n)) : null)];
+        } else {
+          const rem2 = acr_http_pool__msLeft(deadlineNs);
+          const res = hc.readHttpResponseLoop(fd, first, method, ((rem2 > 0n) ? rem2 : 1n), 16n);
+          const rm = head(res);
+          if ((rm === null)) {
+            return [null, null, null];
+          } else {
+            return [acr_http_pool__respMapToStruct(rm, reused, null), tail(res), null];
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Execute one HTTPS exchange under deadline-ns; returns #(resp keep-alive next-conn ticket stale-0byte-eof). */
+// local
+/** @param {tls.Tlsconnection} conn @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {boolean} reused @param {boolean} resumed @caps !io @returns {[(AcrHttpPool__HttpPoolResp | null), boolean, tls.Tlsconnection, string, boolean]} */
+function acr_http_pool__exchangeHttps(conn, host, port, method, path, headers, body, deadlineNs, reused, resumed) {
+  if ((acr_http_pool__msLeft(deadlineNs) <= 0n)) {
+    return [null, null, conn, "", null];
+  } else {
+    const wire = hc.formatHttpRequestWire(host, port, method, path, headers, body, true);
+    const c2 = tls.acrTlsWrite(conn, wire);
+    if ((c2 === null)) {
+      return [
+        null,
+        null,
+        conn,
+        "",
+        (al_truthy(reused) ? al_bool((acr_http_pool__msLeft(deadlineNs) > 5n)) : null)
+      ];
+    } else {
+      const rMs = acr_http_pool__msLeft(deadlineNs);
+      if ((rMs <= 0n)) {
+        return [null, null, c2, "", null];
+      } else {
+        const rd = tls.acrTlsRead(c2, rMs);
+        if ((rd === null)) {
+          return [null, null, c2, "", (al_truthy(reused) ? al_bool((acr_http_pool__msLeft(deadlineNs) > 5n)) : null)];
+        } else if ((al_eq(tail(rd), sym("eof")) || (stringp(tail(rd)) && (al_len(tail(rd)) === 0n)))) {
+          return [null, null, head(rd), tls.acrTlsTakeTicket(head(rd)), reused];
+        } else if ((!stringp(tail(rd)))) {
+          return [null, null, head(rd), tls.acrTlsTakeTicket(head(rd)), null];
+        } else {
+          const rem2 = acr_http_pool__msLeft(deadlineNs);
+          const rr = hc.tlsReadHttpResponseLoop(head(rd), tail(rd), method, ((rem2 > 0n) ? rem2 : 1n), 16n);
+          const c3 = al_at(rr, 3n);
+          const rm = al_at(rr, 1n);
+          const tkt = tls.acrTlsTakeTicket(c3);
+          if (((!(al_eq(al_at(rr, 0n), sym("ok")))) || (rm === null))) {
+            return [null, null, c3, tkt, null];
+          } else {
+            const ka = acr_http_pool__tlsRespKeepAliveP(rm, al_at(rr, 2n), method);
+            return [acr_http_pool__respMapToStruct(rm, reused, resumed), ka, c3, tkt, null];
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Perform one fresh HTTP/1.1 connect + exchange under deadline-ns and release back to pool. */
+// local
+/** @param {Pid<AcrHttpPool__PoolCmd>} coord @param {string} origin @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {bigint} idleNs @param {boolean} staleRetry @param {Pid<AcrHttpPool__PoolReply>} me @param {bigint} tok @caps (!io !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
+function acr_http_pool__runFreshHttp(coord, origin, host, port, method, path, headers, body, deadlineNs, idleNs, staleRetry, me, tok) {
+  const cMs = acr_http_pool__msLeft(deadlineNs);
+  const fd = ((cMs > 0n) ? net.acrTcpConnectOpt(host, port, cMs) : null);
+  if ((fd === null)) {
+    acr_http_pool__sendReleaseH1(coord, origin, null, null, null, staleRetry, "", me, tok);
+    return null;
+  } else {
+    const ex = acr_http_pool__exchangeHttp(fd, host, port, method, path, headers, body, deadlineNs, null);
+    const resp = al_at(ex, 0n);
+    const ka = al_at(ex, 1n);
+    const retConn = (
+      ((!(resp === null)) && al_truthy(ka))
+        ? AcrHttpPool__IdleTcp(fd, al_wrap((net.acrMonotonicNs() + idleNs)))
+        : null
+    );
+    if ((retConn === null)) {
+      net.acrTcpClose(fd);
+    }
+    acr_http_pool__sendReleaseH1(coord, origin, retConn, true, null, staleRetry, "", me, tok);
+    return resp;
+  }
+}
+
+/** Perform one fresh HTTPS (TLS 1.3 + optional PSK ticket) connect + exchange under deadline-ns and release. */
+// local
+/** @param {Pid<AcrHttpPool__PoolCmd>} coord @param {string} origin @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {bigint} idleNs @param {ReadonlyMap<string, string>} topts @param {string} ticket @param {boolean} staleRetry @param {Pid<AcrHttpPool__PoolReply>} me @param {bigint} tok @caps (!io !fs-ro !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
+function acr_http_pool__runFreshHttps(coord, origin, host, port, method, path, headers, body, deadlineNs, idleNs, topts, ticket, staleRetry, me, tok) {
+  const cMs = acr_http_pool__msLeft(deadlineNs);
+  const sni = al_map_get_or(topts, sym("sni"), host);
+  const copts0 = acr_http_pool__buildTlsOpts(topts, null, ticket, "http/1.1");
+  const copts = mapPut(copts0, sym("timeout-ms"), al_str(((cMs > 0n) ? cMs : 1n)));
+  const conn = ((cMs > 0n) ? tls.acrTlsConnectOpts(host, port, sni, copts) : null);
+  if ((conn === null)) {
+    acr_http_pool__sendReleaseH1(coord, origin, null, null, null, staleRetry, "", me, tok);
+    return null;
+  } else {
+    const resumed = tls.acrTlsResumed(conn);
+    const ex = acr_http_pool__exchangeHttps(conn, host, port, method, path, headers, body, deadlineNs, null, resumed);
+    const resp = al_at(ex, 0n);
+    const ka = al_at(ex, 1n);
+    const c3 = al_at(ex, 2n);
+    const tkt = al_at(ex, 3n);
+    const retConn = (
+      ((!(resp === null)) && al_truthy(ka))
+        ? AcrHttpPool__IdleTls(c3, al_wrap((net.acrMonotonicNs() + idleNs)))
+        : null
+    );
+    if ((retConn === null)) {
+      xaTry(
+        (() => {
+          return tls.acrTlsClose(c3);
+        })
+      );
+    }
+    acr_http_pool__sendReleaseH1(coord, origin, retConn, true, resumed, staleRetry, tkt, me, tok);
+    return resp;
+  }
+}
+
+/** Drain any racing H1 checkout reply delivered before PoolCancelAck, returning resources cleanly. */
+// local
+/** @param {Pid<AcrHttpPool__PoolCmd>} coord @param {string} origin @param {bigint} idleNs @param {Pid<AcrHttpPool__PoolReply>} me @param {bigint} tok @caps (!io !actors !try) @returns {boolean} */
+function acr_http_pool__drainCancelH1(coord, origin, idleNs, me, tok) {
+  const __xar_msg = recvTimeout(2000n); // recv-match
+  if (__xar_msg === null) {
+    return null;
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__PoolCancelAck")) {
+      const t0 = __xar_m.tok;
+      if ((t0 === tok)) {
+        return true;
+      }
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutTcp")) {
+      const t0 = __xar_m.tok;
+      const fd = __xar_m.fd;
+      if ((t0 === tok)) {
+        acr_http_pool__sendReleaseH1(coord, origin, AcrHttpPool__IdleTcp(fd, al_wrap((net.acrMonotonicNs() + idleNs))), null, null, null, "", me, tok);
+        return acr_http_pool__drainCancelH1(coord, origin, idleNs, me, tok);
+      }
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutTls")) {
+      const t0 = __xar_m.tok;
+      const c = __xar_m.conn;
+      const tkt = __xar_m.ticket;
+      if ((t0 === tok)) {
+        acr_http_pool__sendReleaseH1(coord, origin, AcrHttpPool__IdleTls(c, al_wrap((net.acrMonotonicNs() + idleNs))), null, null, null, tkt, me, tok);
+        return acr_http_pool__drainCancelH1(coord, origin, idleNs, me, tok);
+      }
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutFresh")) {
+      const t0 = __xar_m.tok;
+      if ((t0 === tok)) {
+        acr_http_pool__sendReleaseH1(coord, origin, null, null, null, null, "", me, tok);
+        return acr_http_pool__drainCancelH1(coord, origin, idleNs, me, tok);
+      }
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutDenied")) {
+      const t0 = __xar_m.tok;
+      if ((t0 === tok)) {
+        return acr_http_pool__drainCancelH1(coord, origin, idleNs, me, tok);
+      }
+    }
+    return null;
+  }
+}
+
+/** Execute an HTTP/1.1 or HTTPS request under deadline-ns, retrying strictly on 0-byte stale keep-alive EOF/reset. */
+// local
+/** @param {AcrHttpPool__HttpPool} pool @param {string} origin @param {boolean} httpsP @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {ReadonlyMap<string, string>} topts @caps (!io !fs-ro !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
+function acr_http_pool__execH1(pool, origin, httpsP, host, port, method, path, headers, body, deadlineNs, topts) {
+  const coord = acr_http_pool__httppoolCoord(pool);
+  const idleNs = al_wrap((acr_http_pool__httppooloptsMaxIdleMs(acr_http_pool__httppoolOpts(pool)) * 1000000n));
+  const tok = acr_http_pool__nextTok(pool);
+  const wMs = acr_http_pool__msLeft(deadlineNs);
+  const me = self();
+  if (((tok < 0n) ||
+    (wMs <= 0n) ||
+    (!(al_truthy(acr_http_pool__safeSend(coord, AcrHttpPool__PoolCheckout(origin, null, me, tok))))))) {
+    return null;
+  } else {
+    const co = (() => {
+      const __xar_msg = recvTimeout(wMs); // recv-match
+      if (__xar_msg === null) {
+        acr_http_pool__safeSend(coord, AcrHttpPool__PoolWaitCancel(origin, null, me, tok));
+        acr_http_pool__drainCancelH1(coord, origin, idleNs, me, tok);
+        return AcrHttpPool__CheckoutDenied(tok, "checkout timeout");
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutTcp")) {
+          const t0 = __xar_m.tok;
+          const fd = __xar_m.fd;
+          if ((t0 === tok)) {
+            return AcrHttpPool__CheckoutTcp(t0, fd);
+          }
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutTls")) {
+          const t0 = __xar_m.tok;
+          const c = __xar_m.conn;
+          const tkt = __xar_m.ticket;
+          if ((t0 === tok)) {
+            return AcrHttpPool__CheckoutTls(t0, c, tkt);
+          }
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutFresh")) {
+          const t0 = __xar_m.tok;
+          const tkt = __xar_m.ticket;
+          if ((t0 === tok)) {
+            return AcrHttpPool__CheckoutFresh(t0, tkt);
+          }
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutDenied")) {
+          const t0 = __xar_m.tok;
+          const r = __xar_m.reason;
+          if ((t0 === tok)) {
+            return AcrHttpPool__CheckoutDenied(t0, r);
+          }
+        }
+        return null;
+      }
+    })();
+    const __xar_m = co;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutFresh")) {
+      const tkt = __xar_m.ticket;
+      if (al_truthy(httpsP)) {
+        return acr_http_pool__runFreshHttps(coord, origin, host, port, method, path, headers, body, deadlineNs, idleNs, topts, tkt, null, me, tok);
+      } else {
+        return acr_http_pool__runFreshHttp(coord, origin, host, port, method, path, headers, body, deadlineNs, idleNs, null, me, tok);
+      }
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutTcp")) {
+      const fd = __xar_m.fd;
+      const ex = acr_http_pool__exchangeHttp(fd, host, port, method, path, headers, body, deadlineNs, true);
+      const resp = al_at(ex, 0n);
+      const ka = al_at(ex, 1n);
+      const stale = al_at(ex, 2n);
+      if ((!(resp === null))) {
+        const ret = (al_truthy(ka) ? AcrHttpPool__IdleTcp(fd, al_wrap((net.acrMonotonicNs() + idleNs))) : null);
+        if ((ret === null)) {
+          net.acrTcpClose(fd);
+        }
+        acr_http_pool__sendReleaseH1(coord, origin, ret, null, null, null, "", me, tok);
+        return resp;
+      } else if ((al_truthy(stale) &&
+        al_truthy(acr_http_pool__idempotentMethodP(method)) &&
+        (acr_http_pool__msLeft(deadlineNs) > 0n))) {
+        net.acrTcpClose(fd);
+        return acr_http_pool__runFreshHttp(coord, origin, host, port, method, path, headers, body, deadlineNs, idleNs, true, me, tok);
+      } else {
+        net.acrTcpClose(fd);
+        acr_http_pool__sendReleaseH1(coord, origin, null, null, null, null, "", me, tok);
+        return null;
+      }
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutTls")) {
+      const conn = __xar_m.conn;
+      const cachedTkt = __xar_m.ticket;
+      const ex = acr_http_pool__exchangeHttps(conn, host, port, method, path, headers, body, deadlineNs, true, null);
+      const resp = al_at(ex, 0n);
+      const ka = al_at(ex, 1n);
+      const c3 = al_at(ex, 2n);
+      const tkt = al_at(ex, 3n);
+      const stale = al_at(ex, 4n);
+      const bestTkt = ((al_len(tkt) > 0n) ? tkt : cachedTkt);
+      if ((!(resp === null))) {
+        const ret = (al_truthy(ka) ? AcrHttpPool__IdleTls(c3, al_wrap((net.acrMonotonicNs() + idleNs))) : null);
+        if ((ret === null)) {
+          xaTry(
+            (() => {
+              return tls.acrTlsClose(c3);
+            })
+          );
+        }
+        acr_http_pool__sendReleaseH1(coord, origin, ret, null, null, null, bestTkt, me, tok);
+        return resp;
+      } else if ((al_truthy(stale) &&
+        al_truthy(acr_http_pool__idempotentMethodP(method)) &&
+        (acr_http_pool__msLeft(deadlineNs) > 0n))) {
+        xaTry(
+          (() => {
+            return tls.acrTlsClose(c3);
+          })
+        );
+        return acr_http_pool__runFreshHttps(coord, origin, host, port, method, path, headers, body, deadlineNs, idleNs, topts, bestTkt, true, me, tok);
+      } else {
+        xaTry(
+          (() => {
+            return tls.acrTlsClose(c3);
+          })
+        );
+        acr_http_pool__sendReleaseH1(coord, origin, null, null, null, null, bestTkt, me, tok);
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+/** Open one fresh HTTP/2 client connection (h2c or TLS 1.3 ALPN h2) under deadline-ns. */
+// local
+/** @param {boolean} tlsP @param {string} host @param {bigint} port @param {ReadonlyMap<string, string>} topts @param {string} ticket @param {bigint} deadlineNs @caps (!io !fs-ro !actors !try) @returns {[(h2.H2client | null), boolean, string]} */
+function acr_http_pool__connectH2One(tlsP, host, port, topts, ticket, deadlineNs) {
+  const cMs = acr_http_pool__msLeft(deadlineNs);
+  if ((cMs <= 0n)) {
+    return [null, null, ""];
+  } else if ((!al_truthy(tlsP))) {
+    const fd = net.acrTcpConnectOpt(host, port, cMs);
+    if ((fd === null)) {
+      return [null, null, ""];
+    } else {
+      return [
+        h2.acrH2ConnectTransportOpts(
+          h2.acrH2TcpTransport(fd),
+          (host + ":" + al_str(port)),
+          "http",
+          16777216n
+        ),
+        null,
+        ""
+      ];
+    }
+  } else {
+    const sni = al_map_get_or(topts, sym("sni"), host);
+    const copts0 = acr_http_pool__buildTlsOpts(topts, null, ticket, "h2");
+    const copts = mapPut(copts0, sym("timeout-ms"), al_str(cMs));
+    const conn = tls.acrTlsConnectOpts(host, port, sni, copts);
+    if ((conn === null)) {
+      return [null, null, ""];
+    } else if ((!(al_equal(tls.acrTlsAlpn(conn), "h2")))) {
+      tls.acrTlsClose(conn);
+      return [null, null, ""];
+    } else {
+      const resumed = tls.acrTlsResumed(conn);
+      const tkt = tls.acrTlsTakeTicket(conn);
+      const sp = gt.tlsSplit(conn);
+      if ((sp === null)) {
+        return [null, resumed, tkt];
+      } else {
+        const auth = (((al_len(sni) > 0n) ? sni : host) + ":" + al_str(port));
+        const cli = h2.acrH2ConnectTransportOpts(head(sp), auth, "https", 16777216n);
+        return [cli, resumed, tkt];
+      }
+    }
+  }
+}
+
+/** Drain any racing H2 checkout reply delivered before PoolCancelAck, returning slots cleanly. */
+// local
+/** @param {Pid<AcrHttpPool__PoolCmd>} coord @param {string} origin @param {Pid<AcrHttpPool__PoolReply>} me @param {bigint} tok @caps (!io !actors !try) @returns {boolean} */
+function acr_http_pool__drainCancelH2(coord, origin, me, tok) {
+  const __xar_msg = recvTimeout(2000n); // recv-match
+  if (__xar_msg === null) {
+    return null;
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__PoolCancelAck")) {
+      const t0 = __xar_m.tok;
+      if ((t0 === tok)) {
+        return true;
+      }
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutH2Use")) {
+      const t0 = __xar_m.tok;
+      const sid = __xar_m.slotId;
+      if ((t0 === tok)) {
+        acr_http_pool__safeSend(coord, AcrHttpPool__PoolH2Done(origin, sid, sym("ok"), null, me, tok));
+        return acr_http_pool__drainCancelH2(coord, origin, me, tok);
+      }
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutH2Connect")) {
+      const t0 = __xar_m.tok;
+      if ((t0 === tok)) {
+        acr_http_pool__safeSend(coord, AcrHttpPool__PoolH2Register(origin, null, null, "", me, tok, tok));
+        return acr_http_pool__drainCancelH2(coord, origin, me, tok);
+      }
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutDenied")) {
+      const t0 = __xar_m.tok;
+      if ((t0 === tok)) {
+        return acr_http_pool__drainCancelH2(coord, origin, me, tok);
+      }
+    }
+    return null;
+  }
+}
+
+/** Execute an HTTP/2 request under one overall deadline-ns, with stream-isolated timeouts and GOAWAY drain. */
+// local
+/** @param {AcrHttpPool__HttpPool} pool @param {string} origin @param {boolean} tlsP @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {ReadonlyMap<string, string>} topts @param {boolean} canRetry @caps (!io !fs-ro !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
+function acr_http_pool__execH2(pool, origin, tlsP, host, port, method, path, headers, body, deadlineNs, topts, canRetry) {
+  const coord = acr_http_pool__httppoolCoord(pool);
+  const tok = acr_http_pool__nextTok(pool);
+  const wMs = acr_http_pool__msLeft(deadlineNs);
+  const me = self();
+  if (((tok < 0n) ||
+    (wMs <= 0n) ||
+    (!(al_truthy(acr_http_pool__safeSend(coord, AcrHttpPool__PoolCheckout(origin, true, me, tok))))))) {
+    return null;
+  } else {
+    const co = (() => {
+      const __xar_msg = recvTimeout(wMs); // recv-match
+      if (__xar_msg === null) {
+        acr_http_pool__safeSend(coord, AcrHttpPool__PoolWaitCancel(origin, true, me, tok));
+        acr_http_pool__drainCancelH2(coord, origin, me, tok);
+        return AcrHttpPool__CheckoutDenied(tok, "checkout timeout");
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutH2Use")) {
+          const t0 = __xar_m.tok;
+          const sid = __xar_m.slotId;
+          const cli = __xar_m.client;
+          const reused = __xar_m.reused;
+          if ((t0 === tok)) {
+            return AcrHttpPool__CheckoutH2Use(t0, sid, cli, reused);
+          }
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutH2Connect")) {
+          const t0 = __xar_m.tok;
+          const tkt = __xar_m.ticket;
+          if ((t0 === tok)) {
+            return AcrHttpPool__CheckoutH2Connect(t0, tkt);
+          }
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutDenied")) {
+          const t0 = __xar_m.tok;
+          const r = __xar_m.reason;
+          if ((t0 === tok)) {
+            return AcrHttpPool__CheckoutDenied(t0, r);
+          }
+        }
+        return null;
+      }
+    })();
+    const __xar_m = co;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutH2Connect")) {
+      const tkt = __xar_m.ticket;
+      const cr = acr_http_pool__connectH2One(tlsP, host, port, topts, tkt, deadlineNs);
+      const cli = al_at(cr, 0n);
+      const resumed = al_at(cr, 1n);
+      const tkt1 = al_at(cr, 2n);
+      const tok2 = acr_http_pool__nextTok(pool);
+      const rMs = acr_http_pool__msLeft(deadlineNs);
+      if (((tok2 < 0n) ||
+        (!(al_truthy(acr_http_pool__safeSend(coord, AcrHttpPool__PoolH2Register(origin, cli, resumed, tkt1, me, tok, tok2))))))) {
+        if ((!(cli === null))) {
+          acr_http_pool__closeH2Async(cli);
+        }
+        return null;
+      } else {
+        const reg = (() => {
+          const __xar_msg = recvTimeout(((rMs > 0n) ? rMs : 500n)); // recv-match
+          if (__xar_msg === null) {
+            return AcrHttpPool__CheckoutDenied(tok2, "register timeout");
+          } else {
+            const __xar_m_2 = __xar_msg[1];
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrHttpPool__CheckoutH2Use")) {
+              const t0 = __xar_m_2.tok;
+              const sid = __xar_m_2.slotId;
+              const c0 = __xar_m_2.client;
+              const reused = __xar_m_2.reused;
+              if ((t0 === tok2)) {
+                return AcrHttpPool__CheckoutH2Use(t0, sid, c0, reused);
+              }
+            }
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrHttpPool__CheckoutDenied")) {
+              const t0 = __xar_m_2.tok;
+              const r = __xar_m_2.reason;
+              if ((t0 === tok2)) {
+                return AcrHttpPool__CheckoutDenied(t0, r);
+              }
+            }
+            return null;
+          }
+        })();
+        const __xar_m_2 = reg;
+        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrHttpPool__CheckoutH2Use")) {
+          const sid = __xar_m_2.slotId;
+          const c0 = __xar_m_2.client;
+          const reused = __xar_m_2.reused;
+          return acr_http_pool__runH2OnSlot(pool, origin, tlsP, host, port, method, path, headers, body, deadlineNs, topts, sid, c0, reused, resumed, canRetry, me, tok2);
+        }
+        return null;
+      }
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutH2Use")) {
+      const sid = __xar_m.slotId;
+      const cli = __xar_m.client;
+      const reused = __xar_m.reused;
+      return acr_http_pool__runH2OnSlot(pool, origin, tlsP, host, port, method, path, headers, body, deadlineNs, topts, sid, cli, reused, null, canRetry, me, tok);
+    }
+    return null;
+  }
+}
+
+/** Run one H2 request strictly within deadline-ns, cancelling the stream via RST_STREAM on timeout. */
+// local
+/** @param {h2.H2client} cli @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @caps (!io !actors) @returns {h2.H2result} */
+function acr_http_pool__h2RequestUntil(cli, method, path, headers, body, deadlineNs) {
+  const aMs = acr_http_pool__msLeft(deadlineNs);
+  if ((aMs <= 0n)) {
+    return h2.h2err("request timeout");
+  } else {
+    const h = h2.acrH2RequestAsyncWithin(cli, method, path, headers, body, aMs);
+    const sid = h2.h2streamhandleStreamId(h);
+    if ((sid < 0n)) {
+      return h2.h2err("stream failed to start");
+    } else {
+      const rMs = acr_http_pool__msLeft(deadlineNs);
+      const r = ((rMs <= 0n) ? h2.h2err("request timeout") : h2.acrH2Await(h, rMs));
+      const __xar_m = r;
+      if (false) {
+        if (al_equal(d, "request timeout")) {
+          h2.acrH2CancelStream(cli, sid);
+        }
+        return r;
+      }
+      return r;
+    }
+  }
+}
+
+/**
+ * Execute one HTTP/2 stream on a checked-out H2Slot:
+ *   - per-stream timeout / RST_STREAM keeps the shared H2 connection healthy ('ok), never killing siblings
+ *   - GOAWAY marks the slot draining ('drain) so sibling streams <= last-stream-id finish cleanly
+ *   - fatal transport/protocol errors evict & close immediately ('dead)
+ */
+// local
+/** @param {AcrHttpPool__HttpPool} pool @param {string} origin @param {boolean} tlsP @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {ReadonlyMap<string, string>} topts @param {bigint} slotId @param {h2.H2client} cli @param {boolean} reused @param {boolean} resumed @param {boolean} canRetry @param {Pid<AcrHttpPool__PoolReply>} me @param {bigint} tok @caps (!io !fs-ro !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
+function acr_http_pool__runH2OnSlot(pool, origin, tlsP, host, port, method, path, headers, body, deadlineNs, topts, slotId, cli, reused, resumed, canRetry, me, tok) {
+  const coord = acr_http_pool__httppoolCoord(pool);
+  const res = acr_http_pool__h2RequestUntil(cli, method, path, headers, body, deadlineNs);
+  const __xar_m = res;
+  if (false) {
+    acr_http_pool__safeSend(coord, AcrHttpPool__PoolH2Done(origin, slotId, sym("ok"), null, me, tok));
+    return acr_http_pool__makeHttppoolresp(status, hdrs, rbody, reused, resumed, "h2");
+  }
+  if (false) {
+    acr_http_pool__safeSend(coord, AcrHttpPool__PoolH2Done(origin, slotId, sym("ok"), null, me, tok));
+    return null;
+  }
+  if (false) {
+    const retry = (
+      al_truthy(canRetry)
+        ? (
+          al_truthy(reused)
+            ? (
+              al_truthy(acr_http_pool__idempotentMethodP(method))
+                ? al_bool((acr_http_pool__msLeft(deadlineNs) > 0n))
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    acr_http_pool__safeSend(coord, AcrHttpPool__PoolH2Done(origin, slotId, sym("drain"), retry, me, tok));
+    if (al_truthy(retry)) {
+      return acr_http_pool__execH2(pool, origin, tlsP, host, port, method, path, headers, body, deadlineNs, topts, null);
+    } else {
+      return null;
+    }
+  }
+  if (false) {
+    if (al_equal(detail, "request timeout")) {
+      acr_http_pool__safeSend(coord, AcrHttpPool__PoolH2Done(origin, slotId, sym("ok"), null, me, tok));
+      return null;
+    } else if (al_equal(detail, "stream failed to start")) {
+      const retry = (al_truthy(canRetry) ? al_bool((acr_http_pool__msLeft(deadlineNs) > 0n)) : null);
+      acr_http_pool__safeSend(coord, AcrHttpPool__PoolH2Done(origin, slotId, sym("drain"), retry, me, tok));
+      if (al_truthy(retry)) {
+        return acr_http_pool__execH2(pool, origin, tlsP, host, port, method, path, headers, body, deadlineNs, topts, null);
+      } else {
+        return null;
+      }
+    } else {
+      const retry = (
+        al_truthy(canRetry)
+          ? (
+            al_truthy(reused)
+              ? (
+                al_truthy(acr_http_pool__idempotentMethodP(method))
+                  ? al_bool((acr_http_pool__msLeft(deadlineNs) > 0n))
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+      acr_http_pool__safeSend(coord, AcrHttpPool__PoolH2Done(origin, slotId, sym("dead"), retry, me, tok));
+      if (al_truthy(retry)) {
+        return acr_http_pool__execH2(pool, origin, tlsP, host, port, method, path, headers, body, deadlineNs, topts, null);
+      } else {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+/** Create a new actor-supervised persistent HTTP/1.1 + HTTPS/TLS-PSK + HTTP/2 connection pool. */
+/** @param {AcrHttpPool__HttpPoolOpts} opts @caps (!io !actors !try) @returns {AcrHttpPool__HttpPool} */
+function acr_http_pool__httpPoolNew(opts) {
+  const o = acr_http_pool__normOpts(opts);
+  const st = acr_http_pool__makePoolst(
+    o,
+    new Map(),
+    new Map(),
+    new Map(),
+    null,
+    null,
+    1n,
+    0n,
+    0n,
+    0n,
+    0n,
+    0n,
+    0n,
+    0n,
+    0n
+  );
+  const coord = spawn(acr_http_pool__poolCoordLoop, [st]);
+  const tgen = spawn(
+    (() => {
+      monitor(coord);
+      return acr_http_pool__tokGenLoop(1n, coord);
+    }),
+    null
+  );
+  return acr_http_pool__makeHttppool(coord, tgen, o);
+}
+
+/**
+ * Perform a pooled HTTP/HTTPS/H2 request with explicit timeout-ms (<= 0 uses pool default) and optional TLS overrides.
+ * Supported schemes: "http" (HTTP/1.1), "https" (TLS 1.3 + PSK), "h2c" (cleartext HTTP/2), "h2" (TLS 1.3 ALPN h2).
+ */
+/** @param {AcrHttpPool__HttpPool} pool @param {string} scheme @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} timeoutMs @param {(ReadonlyMap<string, string> | null)} tlsOverride @caps (!io !fs-ro !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
+function acr_http_pool__httpPoolRequestOpts(pool, scheme, host, port, method, path, headers, body, timeoutMs, tlsOverride) {
+  const reqPath = ((al_len(path) > 0n) ? path : "/");
+  const o = acr_http_pool__httppoolOpts(pool);
+  const tmo = ((timeoutMs > 0n) ? timeoutMs : acr_http_pool__httppooloptsRequestTimeoutMs(o));
+  const deadlineNs = al_wrap((net.acrMonotonicNs() + al_wrap((tmo * 1000000n))));
+  const topts = acr_http_pool__buildTlsOpts(acr_http_pool__httppooloptsTlsOpts(o), tlsOverride, "", "");
+  const origin = acr_http_pool__originKeyFor(scheme, host, port, topts);
+  if ((!(al_truthy(hp.httpTokenRangeP(method, 0n, al_len(method))) &&
+    al_truthy(hp.wireAtomP(reqPath)) &&
+    al_truthy(hp.wireAtomP(host)) &&
+    (port > 0n)))) {
+    return null;
+  } else if (al_equal(scheme, "http")) {
+    return acr_http_pool__execH1(pool, origin, null, host, port, method, reqPath, headers, body, deadlineNs, topts);
+  } else if (al_equal(scheme, "https")) {
+    return acr_http_pool__execH1(pool, origin, true, host, port, method, reqPath, headers, body, deadlineNs, topts);
+  } else if (al_equal(scheme, "h2c")) {
+    return acr_http_pool__execH2(pool, origin, null, host, port, method, reqPath, headers, body, deadlineNs, topts, true);
+  } else if (al_equal(scheme, "h2")) {
+    return acr_http_pool__execH2(pool, origin, true, host, port, method, reqPath, headers, body, deadlineNs, topts, true);
+  } else {
+    return null;
+  }
+}
+
+/** Perform a pooled HTTP/HTTPS/H2 request using the pool's default timeout and TLS options. */
+/** @param {AcrHttpPool__HttpPool} pool @param {string} scheme @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @caps (!io !fs-ro !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
+function acr_http_pool__httpPoolRequest(pool, scheme, host, port, method, path, headers, body) {
+  return acr_http_pool__httpPoolRequestOpts(pool, scheme, host, port, method, path, headers, body, 0n, null);
+}
+
+/** Return a point-in-time HttpPoolStats snapshot (evicting expired idle sockets first). */
+/** @param {AcrHttpPool__HttpPool} pool @caps (!io !actors) @returns {AcrHttpPool__HttpPoolStats} */
+function acr_http_pool__httpPoolStats(pool) {
+  const coord = acr_http_pool__httppoolCoord(pool);
+  const tok = acr_http_pool__nextTok(pool);
+  const me = self();
+  if ((tok < 0n)) {
+    return acr_http_pool__makeHttppoolstats(0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n);
+  } else {
+    send(coord, AcrHttpPool__PoolStatsReq(me, tok));
+    const __xar_msg = recvTimeout(5000n); // recv-match
+    if (__xar_msg === null) {
+      return acr_http_pool__makeHttppoolstats(0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n);
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__PoolStatsRes")) {
+        const t0 = __xar_m.tok;
+        const st = __xar_m.stats;
+        if ((t0 === tok)) {
+          return st;
+        }
+      }
+      return null;
+    }
+  }
+}
+
+/**
+ * Gracefully close all idle HTTP/1.1, HTTPS, and H2 connections, drain in-flight requests without leaking fds,
+ * and stop the pool coordinator.
+ */
+/** @param {AcrHttpPool__HttpPool} pool @caps (!io !actors) @returns {boolean} */
+function acr_http_pool__httpPoolClose(pool) {
+  const coord = acr_http_pool__httppoolCoord(pool);
+  const tok = acr_http_pool__nextTok(pool);
+  const me = self();
+  monitor(coord);
+  if ((tok < 0n)) {
+    return true;
+  } else {
+    send(coord, AcrHttpPool__PoolClose(me, tok));
+    const ok = (() => {
+      const __xar_msg = recvTimeout(10000n); // recv-match
+      if (__xar_msg === null) {
+        return null;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__PoolAck")) {
+          const t0 = __xar_m.tok;
+          const ok0 = __xar_m.ok;
+          if ((t0 === tok)) {
+            {
+              const __xar_msg_2 = recvTimeout(5000n); // recv-match
+              if (__xar_msg_2 === null) {
+                null;
+              } else {
+                const __xar_m_2 = __xar_msg_2[1];
+                if (((isPair(__xar_m_2) && (head(__xar_m_2) === sym("down")) && (isPair(tail(__xar_m_2)) && true && (isPair(tail(tail(__xar_m_2))) && true && (tail(tail(tail(__xar_m_2))) === null)))) &&
+                  ((p) => al_equal(p, coord))(head(tail(__xar_m_2))))) {
+                  const p = head(tail(__xar_m_2));
+                  true;
+                }
+              }
+            }
+            return ok0;
+          }
+        }
+        if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+          const p = head(tail(__xar_m));
+          if (al_equal(p, coord)) {
+            return true;
+          }
+        }
+        return null;
+      }
+    })();
+    send(acr_http_pool__httppoolTokGen(pool), AcrHttpPool__TokStop());
+    return ok;
+  }
+}
+

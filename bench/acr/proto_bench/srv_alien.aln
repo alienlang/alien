@@ -16,9 +16,9 @@
   (if (null value) (error (cat "srv_alien: " label)) value))
 
 ;; Echo POST /echo bodies unchanged, as the Go and Node handlers do.
-(def- (echo v w) ((req (map sym v))) -> (map sym w)
+(def- echo ((req http/HttpReq)) -> http/HttpHandlerOut
   (if (and (equal (get req ':method) "POST") (equal (get req ':path) "/echo"))
-    (http/acr-http-text 200 (str (get req ':body)))
+    (http/acr-http-text 200 (get req ':body))
     (http/acr-http-text 404 "not found")))
 
 ;; Encode an ID as Protobuf varint field 1.

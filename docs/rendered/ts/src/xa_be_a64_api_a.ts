@@ -864,6 +864,7 @@ export function xaBeA64RcsKnownOpP(op: unknown): unknown {
     case sym("fmadd-d"):
     case sym("fmsub-d"):
     case sym("fcmp-d"):
+    case sym("fcsel-d"):
     case sym("fmov-dd"):
     case sym("fmov-dx"):
     case sym("fmov-xd"):
@@ -893,17 +894,22 @@ export function xaBeA64RcsKnownOpP(op: unknown): unknown {
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
+    case sym("fmov-di"):
     case sym("v-add"):
+    case sym("v-sub"):
     case sym("v-mul"):
     case sym("v-mla"):
     case sym("v-cmeq"):
     case sym("v-cmgt"):
     case sym("v-fadd"):
+    case sym("v-fsub"):
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
+    case sym("v-and"):
+    case sym("v-eor"):
     case sym("v-rev32"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
@@ -1278,7 +1284,8 @@ export function xaBeA64RcsBlkLiveOut(succLbls: unknown, exitLive: unknown, ftP: 
     } else if (al_truthy(xaBeA64PeepNoreturnTrapP(l))) {
       return (m0 | 469762049n);
     } else if (((!(callUseM === null)) && callUseM.has(l))) {
-      return (m0 | ((536346624n | (callUseM.get(l) ?? null)) & (536870911n ^ csMask)));
+      const v = (callUseM.get(l) ?? null);
+      return (m0 | ((536346624n | (pairp(v) ? head(v) : v)) & (536870911n ^ csMask)));
     } else {
       return (m0 | (536870911n & (536870911n ^ csMask)));
     }
@@ -1457,6 +1464,7 @@ export function xaBeA64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case sym("fmadd-d"):
     case sym("fmsub-d"):
     case sym("fcmp-d"):
+    case sym("fcsel-d"):
     case sym("fmov-dd"):
     case sym("fadd-s"):
     case sym("fsub-s"):
@@ -1480,17 +1488,22 @@ export function xaBeA64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
+    case sym("fmov-di"):
     case sym("v-add"):
+    case sym("v-sub"):
     case sym("v-mul"):
     case sym("v-mla"):
     case sym("v-cmeq"):
     case sym("v-cmgt"):
     case sym("v-fadd"):
+    case sym("v-fsub"):
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
+    case sym("v-and"):
+    case sym("v-eor"):
     case sym("v-rev32"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
@@ -1880,6 +1893,7 @@ export function xaBeA64RcsUsesFpSpLrP(ins: unknown): unknown {
     case sym("fmadd-d"):
     case sym("fmsub-d"):
     case sym("fcmp-d"):
+    case sym("fcsel-d"):
     case sym("fmov-dd"):
     case sym("fadd-s"):
     case sym("fsub-s"):
@@ -1903,17 +1917,22 @@ export function xaBeA64RcsUsesFpSpLrP(ins: unknown): unknown {
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
+    case sym("fmov-di"):
     case sym("v-add"):
+    case sym("v-sub"):
     case sym("v-mul"):
     case sym("v-mla"):
     case sym("v-cmeq"):
     case sym("v-cmgt"):
     case sym("v-fadd"):
+    case sym("v-fsub"):
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
+    case sym("v-and"):
+    case sym("v-eor"):
     case sym("v-rev32"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):

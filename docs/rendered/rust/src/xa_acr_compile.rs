@@ -3,7 +3,7 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -604,7 +604,8 @@ pub fn xa_acr_front_opts(forms: Val, o2_p: Val, preempt_p: Val, jit_msg: Val, ca
         xa_acr_front(forms, o2_p, preempt_p, jit_msg)
     } else {
         let cmod00 = xa_air_prep_cmod_opts(forms, caps_str, true, None, true, o2_p, contracts, None, true);
-        let cmod0 = (if dbg.is_none() { cmod00 } else { xa_cmod_upd(cmod00, _dbg, dbg) });
+        let cmod01 = (if dbg.is_none() { cmod00 } else { xa_cmod_upd(cmod00, _dbg, dbg) });
+        let cmod0 = (if al_truthy(&(preempt_p)) { xa_cmod_with_acr_preempt(cmod01) } else { cmod01 });
         let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
         let n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))));
         let par_p = (xa_cmod_sandbox_p(cmod0).is_none() && (xa_cmod_caps(cmod0).is_none() && (n_f0 >= 160)));
@@ -698,7 +699,7 @@ fn xa_acr_c_stage2_rt(u_refs: Val, cmod0b: Val, bclo_refs0: Val) -> Val {
     let rt_fn_lbl_map = nth(3, raw);
     let cli_main_p = xa_air_m4b_main_export_p(cmod0b);
     let tramp = xa_acr_c_gc_run_gate_x64(xa_air_m4b_trampoline_ir_opts(cli_main_p), None, None);
-    let sst1a = xa_stream_add_ir(tramp, 4194304, xa_stream_new(176, None));
+    let sst1a = xa_stream_add_ir(tramp, 4194304, xa_stream_new(xa_elf_code_off(), None));
     let stubs = xa_air_m4b_nonjit_stubs_ir(nth(4, raw));
     let sst1 = (if stubs.is_none() { sst1a } else { xa_stream_add_ir(stubs, 4194304, sst1a) });
     let rpr = xa_air_par_lower_compile_rt(
@@ -2832,13 +2833,14 @@ pub fn xa_acr_compile_x64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
         panic!("{}", concat("acr-compile-x64-obj: not an x86-64 Android target: ", td.to_string()))
     };
     let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
-    let s1 = xa_air_m4b_stage1_user_mt(
+    let s1 = xa_air_m4b_stage1_user_mt_opts(
         forms,
         "all",
         true,
         true,
         o2_p,
-        xa_mt_opts_mk(td1, true, lib_p, pfx, None, None)
+        xa_mt_opts_mk(td1, true, lib_p, pfx, None, None),
+        preempt_p
     );
     let top_fn = nth(0, s1);
     let fn_lbl_map0 = nth(1, s1);

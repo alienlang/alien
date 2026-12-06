@@ -2267,6 +2267,8 @@ func xaAirVTypingCmpOpP(opstr any) bool {
 		alEqual(opstr, "l.fsqrt") ||
 		alEqual(opstr, "l.fma") ||
 		alEqual(opstr, "l.fmsub") ||
+		alEqual(opstr, "l.fmin") ||
+		alEqual(opstr, "l.fmax") ||
 		alEqual(opstr, "l.cvt.i64.f64") ||
 		alEqual(opstr, "l.cvt.f64.i64") ||
 		alEqual(opstr, "l.cvt.f32.f64") ||
@@ -2332,6 +2334,9 @@ func xaAirVCheckInstTypingCmp(inst any, valtbl any, blocks any, dataMap any, fnM
 		alEqual(opstr, "l.fmsub")) {
 		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVFloatTypeP(d0ty))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " must produce 1 float dst")) }()
 		return xaAirVCheckAllArgsType(args, d0ty, valtbl, fnName, blkName, src, opstr, e1)
+	} else if (alEqual(opstr, "l.fmin") || alEqual(opstr, "l.fmax")) {
+		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVTypeIsP(d0ty, "f64"))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " must produce 1 f64 dst")) }()
+		return xaAirVCheckAllArgsType(args, "f64", valtbl, fnName, blkName, src, opstr, e1)
 	} else if alEqual(opstr, "l.cvt.i64.f64") {
 		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVTypeIsP(d0ty, "i64"))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, "l.cvt.i64.f64 must produce i64") }()
 		return xaAirVCheckAllArgsType(args, "f64", valtbl, fnName, blkName, src, opstr, e1)
@@ -2589,11 +2594,14 @@ func xaAirVTypingVecAOpP(opstr any) bool {
 	return (alEqual(opstr, "v.load") ||
 		alEqual(opstr, "v.store") ||
 		alEqual(opstr, "v.add") ||
+		alEqual(opstr, "v.sub") ||
 		alEqual(opstr, "v.mul") ||
 		alEqual(opstr, "v.fma") ||
 		alEqual(opstr, "v.cmpeq") ||
 		alEqual(opstr, "v.cmpgt") ||
 		alEqual(opstr, "v.or") ||
+		alEqual(opstr, "v.and") ||
+		alEqual(opstr, "v.xor") ||
 		alEqual(opstr, "v.broadcast") ||
 		alEqual(opstr, "v.widen"))
 }
@@ -2650,11 +2658,14 @@ func xaAirVCheckInstTypingVecA(inst any, valtbl any, blocks any, dataMap any, fn
 			return xaAirVPushErr(e3, fnName, blkName, src, "v.store value must be vec matching imm-type")
 		}
 	} else if (alEqual(opstr, "v.add") ||
+		alEqual(opstr, "v.sub") ||
 		alEqual(opstr, "v.mul") ||
 		alEqual(opstr, "v.fma") ||
 		alEqual(opstr, "v.cmpeq") ||
 		alEqual(opstr, "v.cmpgt") ||
-		alEqual(opstr, "v.or")) {
+		alEqual(opstr, "v.or") ||
+		alEqual(opstr, "v.and") ||
+		alEqual(opstr, "v.xor")) {
 		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVVecTypeP(d0ty))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " must produce vec dst")) }()
 		return xaAirVCheckAllArgsType(args, d0ty, valtbl, fnName, blkName, src, opstr, e1)
 	} else if alEqual(opstr, "v.broadcast") {

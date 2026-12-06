@@ -180,9 +180,11 @@
            (y (f64+ (f64 (fx* k 7)) (f64* (f64 (fx- z 18)) (if (fx= (fxmod k 2) 0) 0.015625 0.03125)))))
       (regime seed (fx+ i 1) (f64-vec-set out i y)))))
 
-;; Computes exact segment loss from directly accumulated dyadic measurements (no prefix subtraction).
-(def- direct-cost ((n f64) (s f64) (q f64) (g bool) (mbic bool)) -> f64
-  (let* ((sse (num/max-f 0.0 (f64- q (f64* (f64/ s n) s))))
+;; Computes PELT's exact segment loss from directly accumulated dyadic measurements (no prefix subtraction): the
+;; uncentered SSE when it agrees with the forward Welford M2 m2 within 1e-14 relative, else m2.
+(def- segment-cost ((n f64) (s f64) (q f64) (m2 f64) (g bool) (mbic bool)) -> f64
+  (let* ((d (f64- q (f64* (f64/ s n) s))) (e (f64- d m2)) (tol (f64* 1e-14 m2))
+         (sse (cond ((f64= n 1.0) 0.0) ((or (f64> e tol) (f64< e (f64- 0.0 tol))) m2) (t d)))
          (var (num/max-f 0.125 (f64/ sse n)))
          (loss (if g (f64+ (f64* n (math/log var)) (f64/ sse var)) sse)))
     (if mbic (f64+ loss (math/log n)) loss)))
@@ -193,20 +195,25 @@
     (if (fx= a 0) (fx= i -1)
       (and (fx>= i 0) (fx= a (i64-vec-ref cuts i)) (exact-path prev a cuts (fx- i 1))))))
 
-;; Performs O(N^2) unpruned DP. For each end, extending the segment leftward updates its moments in O(1).
+;; Performs O(N^2) unpruned DP. For each end, extending the segment leftward updates its moments in O(1), and the
+;; forward Welford moments of every start (w) take the newest sample exactly as PELT's candidates do.
 (def- optimal ((x f64-vec) (beta f64) (g bool) (mbic bool) (p ts/PeltResult) (end i64) (a i64) (best f64)
-                (win i64) (s f64) (q f64) (dp !f64-vec) (prev !i64-vec)) -> bool
+                (win i64) (s f64) (q f64) (w !f64-vec) (dp !f64-vec) (prev !i64-vec)) -> bool
   (cond
     ((fx> end (f64-vec-len x))
      (and (f64= (f64-vec-ref dp (fx- end 1)) (ts/peltresult-cost p))
           (exact-path prev (fx- end 1) (ts/peltresult-changepoints p) (fx- (i64-vec-len (ts/peltresult-changepoints p)) 1))))
     ((fx< a 0)
-     (optimal x beta g mbic p (fx+ end 1) end 0.0 -1 0.0 0.0 (f64-vec-set dp end best) (i64-vec-set prev end win)))
+     (optimal x beta g mbic p (fx+ end 1) end 0.0 -1 0.0 0.0 w (f64-vec-set dp end best) (i64-vec-set prev end win)))
     (t (let* ((z (f64- (f64-vec-ref x a) (f64-vec-ref x 0))) (ss (f64+ s z)) (qq (f64+ q (num/square z)))
-              (loss (direct-cost (f64 (fx- end a)) ss qq g mbic))
+              (n (f64 (fx- end a))) (mu (f64-vec-ref w (fx* a 2)))
+              (delta (f64- (f64- (f64-vec-ref x (fx- end 1)) (f64-vec-ref x a)) mu))
+              (m2 (f64+ (f64-vec-ref w (fx+ (fx* a 2) 1)) (f64* delta (f64* delta (f64/ (f64- n 1.0) n)))))
+              (loss (segment-cost n ss qq m2 g mbic))
               (v (if (fx= a 0) loss (f64+ (f64+ (f64-vec-ref dp a) loss) beta)))
-              (improves (or (fx< win 0) (not (f64> v best)))))
-         (optimal x beta g mbic p end (fx- a 1) (if improves v best) (if improves a win) ss qq dp prev)))))
+              (improves (or (fx< win 0) (not (f64> v best))))
+              ((w2 !f64-vec) (f64-vec-set (f64-vec-set w (fx* a 2) (f64+ mu (f64/ delta n))) (fx+ (fx* a 2) 1) m2)))
+         (optimal x beta g mbic p end (fx- a 1) (if improves v best) (if improves a win) ss qq w2 dp prev)))))
 
 ;; Checks 168 independent multi-regime fixtures across both costs and all three penalties.
 (def- partitions ((i i64) (lim ts/TsLimits) (work i64)) -> i64
@@ -216,7 +223,8 @@
            (mode (cond ((fx= k 0) 'bic) (mbic 'mbic) (t 'custom)))
            (penalty (if (fx= k 2) 2.25 (f64* (math/log (f64 n)) (f64+ (if g 2.0 1.0) (if mbic 1.0 0.0)))))
            (p (ok (ts/ts-pelt-changepoints x (ts/make-peltconfig (if g 'gaussian 'mean) mode penalty 0.125) lim))))
-      (if (optimal x penalty g mbic p 1 0 0.0 -1 0.0 0.0 (f64-vec-make (fx+ n 1) 0.0) (i64-vec-make (fx+ n 1) 0))
+      (if (optimal x penalty g mbic p 1 0 0.0 -1 0.0 0.0 (f64-vec-make (fx* (fx+ n 1) 2) 0.0) (f64-vec-make (fx+ n 1) 0.0)
+            (i64-vec-make (fx+ n 1) 0))
         (partitions (fx+ i 1) lim (fx+ work (ts/peltresult-evaluations p)))
         (error (cat "nonoptimal PELT partition " (str i)))))))
 

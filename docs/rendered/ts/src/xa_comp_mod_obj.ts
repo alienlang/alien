@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 120 fns, 0 structs | 11 effectful]
+// [Alien pure view (ts) | 121 fns, 0 structs | 11 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -557,17 +557,22 @@ export function xaObjX64CollectExts(insts: unknown, defM: unknown, seen: unknown
 
 /** Compile a list of AIR-L functions to AArch64 IR lists for tgt-desc, threading cmod. */
 export function xaObjA64CompileFns(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, acc: unknown): unknown {
+  return xaObjA64CompileFnsNhr(funcs, fnLblMap, dataMap, cmod, raTgt, null, acc);
+}
+
+/** `xa-obj-a64-compile-fns` with AArch64 no-heap-regs facts `nhr` (a module map from `xa-be-a64-user-nhr-fns`, or nil). */
+export function xaObjA64CompileFnsNhr(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, nhr: unknown, acc: unknown): unknown {
   if ((funcs === null)) {
     return cons(cmod, reverse(acc));
   } else {
-    const res = xaBeA64CompileFnWithTgt(head(funcs), fnLblMap, dataMap, cmod, null, null, raTgt);
+    const res = xaBeA64CompileFnWithTgtSvNhr(head(funcs), fnLblMap, dataMap, cmod, null, null, raTgt, null, nhr);
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {
       const pl = tail(res);
       const ir = nth(0n, pl);
       const ncmod = xaBeA64CmodResetCode(nth(1n, pl));
-      return xaObjA64CompileFns(tail(funcs), fnLblMap, dataMap, ncmod, raTgt, cons(ir, acc));
+      return xaObjA64CompileFnsNhr(tail(funcs), fnLblMap, dataMap, ncmod, raTgt, nhr, cons(ir, acc));
     }
   }
 }
@@ -935,7 +940,7 @@ export function xaObjA64BuildIr(cmod0: unknown, lmod: unknown, topFn: unknown, f
   const usesJitP = xaAirM4bModUsesJitP(lmod, bcloRefs0);
   const cmod1 = cmod0;
   const raTgt = xaAirRaTargetA64();
-  const ur = xaObjA64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, null);
+  const ur = xaObjA64CompileFnsNhr(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, xaBeA64UserNhrFns(xaAirModFuncs(lmod), cmod1), null);
   const cmod2 = head(ur);
   const uIrs = tail(ur);
   const extraRoots = xaObjA64JitRoots(usesJitP, xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsFor(cmod2, libP, hasFfi, bcloFlbls)));

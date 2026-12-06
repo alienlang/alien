@@ -1,0 +1,1014 @@
+;;; xa_air_opt_loop_vec.aln -- AIR-L counted-loop 128-bit SIMD auto-vectorization (Stage-0)
+;;; Pure vanilla Stage-0 ALIEN dialect: def, let, let*, cond, if, ->>
+;;; Zero defvar, setq, while, macros, lambda, or non-tail self-recursion.
+;;; Namespace: xa-air-opt-lv-* (helpers), xa-air-opt-loop-vec-phase (driver entry).
+;;;
+;;; Runs in `xa-air-opt-loop-phases` right after affine BCE versioning and core cleanup, before LSR/unrolling.
+;;; Recognizes unit-stride counted innermost loops (closed, single latch, no early exits) in three families:
+;;;   1. Byte-equal-count reduction (`u8-vec` / `string`, 16-wide `v16i8`: `v.load` + `v.cmpeq` + `v.movemask` + `l.popcnt`).
+;;;   2. `i64-vec` integer reductions (`+`, `xor`, `and`, `or`, 2-wide `v2i64`), supporting both direct unboxed `i64`
+;;;      loops and user-level `i64-vec-ref` loops with branchless 61-bit fixnum range tracking (`v_ovf`) for exact trap parity.
+;;;   3. Elementwise contiguous maps (`f64-vec` add/sub/mul/axpy 2-wide `v2f64`, `u8-vec` xor/and/or 16-wide `v16i8`,
+;;;      `i64-vec` add/sub/xor/and/or 2-wide `v2i64`), guarded in the preheader by runtime writability (`sandbox != 2`
+;;;      and `rt_w1d_vec_writable`), bounds checks on `dst` and all sources, and pointer-disjointness (`dst != src`).
+;;; Every vectorized main loop jumps to the untouched original scalar loop as its remainder epilogue so every trip
+;;; count produces bit-identical results, and every rewrite is gated by `xa-air-opt-loop-fn-ok-p`.
+
+;;; ============================================================================
+;;; 0. Small Helpers
+;;; ============================================================================
+
+;; True when indexed memory op scale `isc` and index `idx` access unit-strided lane `u` of stride `sc`:
+;; either untagged IV `u` with scale `sc`, or (for 8-byte lanes on a tagged IV) raw tagged bits `X` with scale 1.
+(def xa-air-opt-lv-idx-ok-p (idx isc (sc i64) iv fx)
+  (or (and (equal isc sc) (xa-air-opt-loop-u-p idx (vec-ref iv 1) (vec-ref iv 2) fx))
+      (and (fx= sc 8) (vec-ref iv 2) (equal isc 1)
+           (xa-air-opt-loop-x-p idx (vec-ref iv 1) t fx))))
+
+;; True when `op` is a `l.loadx` reading a contiguous unit-indexed element of type `ety`, scale `sc`, offset `off`
+;; from an invariant vector/string with kind `kind`, using the loop's IV. Returns the base operand or nil.
+(def xa-air-opt-lv-loadx-base (ins ety (sc i64) (off i64) kind lp iv fx)
+  (let ((op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
+        (args (xa-air-inst-args ins)))
+    (if (and (equal op "l.loadx") (fx= (xa-list-len args) 5)
+             (pairp (nth 0 args)) (eq (car (nth 0 args)) 'imm-type) (equal (str (nth 1 (nth 0 args))) ety)
+             (equal (xa-air-opt-loop-imm (nth 4 args)) off)
+             (xa-air-opt-lv-idx-ok-p (nth 2 args) (xa-air-opt-loop-imm (nth 3 args)) sc iv fx)
+             (xa-air-opt-licm-var-p (nth 1 args))
+             (xa-air-opt-loop-kind-p (xa-air-opt-licm-facts-of (nth 1 (nth 1 args)) (vec-ref fx 2)) kind)
+             (xa-air-opt-loop-inv-p (nth 1 args) lp fx))
+      (nth 1 args)
+      nil)))
+
+;; True when operand `a` is `(l.loadx ...)` matching `xa-air-opt-lv-loadx-base`; returns base operand or nil.
+(def xa-air-opt-lv-loadx-op (a ety (sc i64) (off i64) kind lp iv fx)
+  (let ((ins (if (xa-air-opt-licm-var-p a) (xa-air-opt-loop-def (nth 1 a) fx) nil)))
+    (if (null ins) nil (xa-air-opt-lv-loadx-base ins ety sc off kind lp iv fx))))
+
+;; True when `a` is an `i64` zero-extension of a contiguous `i8` load from `kind` at offset `off`: returns (base . nil)
+;; for untagged `(l.zext i64 b)` or (base . t) for tagged `(l.shl (l.zext i64 b) 3)`, else nil.
+(def xa-air-opt-lv-byte-op (a kind (off i64) lp iv fx)
+  (let ((op (xa-air-opt-loop-def-op a fx))
+        (args (xa-air-opt-loop-def-args a fx)))
+    (cond
+      ((and (equal op "l.zext") (fx= (xa-list-len args) 2))
+       (let ((b (xa-air-opt-lv-loadx-op (nth 1 args) "i8" 1 off kind lp iv fx)))
+         (if (null b) nil (cons b nil))))
+      ((and (equal op "l.shl") (fx= (xa-list-len args) 2) (equal (xa-air-opt-loop-imm (nth 1 args)) 3))
+       (let* ((z (nth 0 args))
+              (za (if (equal (xa-air-opt-loop-def-op z fx) "l.zext") (xa-air-opt-loop-def-args z fx) nil))
+              (b (if (and (pairp za) (fx= (xa-list-len za) 2))
+                   (xa-air-opt-lv-loadx-op (nth 1 za) "i8" 1 off kind lp iv fx)
+                   nil)))
+         (if (null b) nil (cons b t))))
+      (t nil))))
+
+;; Checks that every header parameter of `lp` other than `pidx` and the allowed varying indices `ok-idxs` is loop
+;; invariant (passed back unchanged by the latch).
+(def xa-air-opt-lv-other-inv-p (hps (k i64) pidx ok-idxs lp fx)
+  (cond
+    ((null hps) t)
+    ((or (fx= k pidx) (xa-air-opt-lv-mem-i64-p k ok-idxs)
+         (equal (nth k (vec-ref lp 6)) (list 'var (nth 0 (car hps)))))
+     (xa-air-opt-lv-other-inv-p (cdr hps) (fx+ k 1) pidx ok-idxs lp fx))
+    (t nil)))
+
+;; True when integer `x` appears in list `xs`.
+(def xa-air-opt-lv-mem-i64-p ((x i64) xs)
+  (cond
+    ((null xs) nil)
+    ((fx= x (car xs)) t)
+    (t (xa-air-opt-lv-mem-i64-p x (cdr xs)))))
+
+;; Replaces element at index `idx` of list `xs` with `val`.
+(def xa-air-opt-lv-set-nth (xs (idx i64) val (k i64) acc)
+  (if (null xs)
+    (reverse acc)
+    (xa-air-opt-lv-set-nth (cdr xs) idx val (fx+ k 1) (cons (if (fx= k idx) val (car xs)) acc))))
+
+;; True when `op` is a pure integer/unsigned comparison producing `b1`.
+(def xa-air-opt-lv-cmp-op-p (op)
+  (or (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le")
+      (equal op "l.gt") (equal op "l.ge") (equal op "l.ult") (equal op "l.ule")
+      (equal op "l.ugt") (equal op "l.uge")))
+
+;; True when a block contains no calls, allocs, stores, or region/sync ops (pure reads/ALU/comparisons only).
+(def xa-air-opt-lv-pure-blk-p (blk)
+  (xa-air-opt-lv-pure-insts-p (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk))))
+
+;; Tail-recursive instruction scan for xa-air-opt-lv-pure-blk-p.
+(def xa-air-opt-lv-pure-insts-p (insts (i i64) (n i64))
+  (if (fx>= i n)
+    t
+    (let ((op (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref insts i)))))
+      (if (or (eq (xa-air-opt-licm-op-class op) 'pure) (xa-air-opt-lv-cmp-op-p op)
+              (equal op "l.load") (equal op "l.loadx") (equal op "l.mul.ovf"))
+        (xa-air-opt-lv-pure-insts-p insts (fx+ i 1) n)
+        nil))))
+
+;; True when every non-cold block in `bids` is pure (no calls, allocs, stores, or region/sync ops).
+(def xa-air-opt-lv-noncold-pure-p (bids blocks)
+  (if (null bids)
+    t
+    (let ((blk (vec-ref blocks (car bids))))
+      (if (or (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "cold")
+              (xa-air-opt-lv-pure-blk-p blk))
+        (xa-air-opt-lv-noncold-pure-p (cdr bids) blocks)
+        nil))))
+
+;; Counts `l.loadx` and `l.storex` instructions in `blk`: returns `(nloads . nstores)`.
+(def xa-air-opt-lv-mem-counts (insts (i i64) (n i64) (nl i64) (ns i64))
+  (if (fx>= i n)
+    (cons nl ns)
+    (let ((op (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref insts i)))))
+      (xa-air-opt-lv-mem-counts insts (fx+ i 1) n
+        (if (equal op "l.loadx") (fx+ nl 1) nl)
+        (if (equal op "l.storex") (fx+ ns 1) ns)))))
+
+;; Builds the common vector loop header block `vhdr`: params copied from `H` (plus `extra-ps`), tests `X <= lim_v`,
+;; branches to `vbody` or `exit-ref`. Returns `(vhdr-blk vhdr-name h-vars extra-vars xv taken)`.
+(def xa-air-opt-lv-mk-vhdr (lp iv fx lim-v extra-ps vbody-name exit-ref-fn taken)
+  (let* ((hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
+         (vn (xa-air-opt-loop-fresh-blk (vec-ref lp 5) "_vec" 0 (vec-ref fx 1) taken))
+         (r (xa-air-opt-loop-name-vals hps fx (map) (put taken vn t)))
+         (vps (xa-air-opt-loop-ren-params hps (car r) nil))
+         (hvars (xa-air-opt-loop-param-vars vps nil))
+         (evars (xa-air-opt-loop-param-vars extra-ps nil))
+         (ms0 (xa-air-opt-loop-ms (cdr r)))
+         (ivop (nth (vec-ref iv 0) hvars))
+         (xv (if (vec-ref iv 2)
+               (xa-air-opt-loop-emit ms0 "lv_vx" "i64" "l.val.bits" (list ivop) fx)
+               (cons ivop ms0)))
+         (cv (xa-air-opt-loop-emit (cdr xv) "lv_vc" "b1" "l.le" (list (car xv) lim-v) fx))
+         (eref (if (stringp exit-ref-fn)
+                 (list 'blk-ref exit-ref-fn (append hvars evars))
+                 (list 'blk-ref (vec-ref lp 5) hvars)))
+         (term (xa-air-mk-term "br" (list (car cv) (list 'blk-ref vbody-name nil) eref) nil nil))
+         (blk (xa-air-mk-blk -1 vn (append vps extra-ps) (xa-air-list-to-vec (reverse (vec-ref (cdr cv) 0)))
+                term (list "loop-header"))))
+    (list blk vn hvars evars (car xv) (vec-ref (cdr cv) 1))))
+
+;; Emits the common vector preheader range checks (`b0 >= 0`, `lim_v = L - W*step`, `lim_v < L`, `b0 <= lim_v`,
+;; `L + step > L`, and `u_hi = untag(L - 1)`): returns `#(conds lim_v ml uhi ms)` or nil.
+(def xa-air-opt-lv-pre-range (lp iv fx dk (w i64))
+  (let* ((am (vec-ref dk 2))
+         (pval (vec-ref iv 2))
+         (step (vec-ref iv 5))
+         (wstep (fx* w step))
+         (b0 (xa-air-opt-loop-b0 iv dk (xa-air-opt-loop-ms (vec-ref dk 3)) fx))
+         (ml (xa-air-opt-loop-mat (vec-ref iv 4) lp fx am (cdr b0) 0)))
+    (if (null ml)
+      nil
+      (let* ((c1 (xa-air-opt-loop-emit (cdr ml) "lv_nn" "b1" "l.ge" (list (car b0) (list 'imm-i 0)) fx))
+             (limv (xa-air-opt-loop-emit (cdr c1) "lv_vl" "i64" "l.sub" (list (car ml) (list 'imm-i wstep)) fx))
+             (c2 (xa-air-opt-loop-emit (cdr limv) "lv_vw" "b1" "l.lt" (list (car limv) (car ml)) fx))
+             (c3 (xa-air-opt-loop-emit (cdr c2) "lv_vt" "b1" "l.le" (list (car b0) (car limv)) fx))
+             (lc (xa-air-opt-loop-emit (cdr c3) "lv_lc" "i64" "l.add" (list (car ml) (list 'imm-i step)) fx))
+             (c4 (xa-air-opt-loop-emit (cdr lc) "lv_nw" "b1" "l.gt" (list (car lc) (car ml)) fx))
+             (lm1 (xa-air-opt-loop-emit (cdr c4) "lv_m1" "i64" "l.sub" (list (car ml) (list 'imm-i 1)) fx))
+             (uhi (if pval
+                    (xa-air-opt-loop-emit (cdr lm1) "lv_uh" "i64" "l.sar" (list (car lm1) (list 'imm-i 3)) fx)
+                    lm1)))
+        (vec (list (car c1) (car c2) (car c3) (car c4)) (car limv) (car ml) (car uhi) (cdr uhi))))))
+
+;; Emits a bounds check `uhi < len(v)` for vector/string `v` (length offset `loff`: 3 for pvec, 6 for string):
+;; returns `(cond . state)`.
+(def xa-air-opt-lv-chk-len (v (loff i64) uhi ms fx)
+  (let* ((ln (xa-air-opt-loop-emit ms "lv_ln" "i64" "l.load" (list (list 'imm-type "i64") v (list 'imm-i loff)) fx)))
+    (xa-air-opt-loop-emit (cdr ln) "lv_bl" "b1" "l.lt" (list uhi (car ln)) fx)))
+
+;; Emits the vector IV advance `i_v + w*step` (re-tagged if `pval`): returns `(iv-next . state)`.
+(def xa-air-opt-lv-step-iv (xv iv (w i64) ms fx)
+  (let* ((xn (xa-air-opt-loop-emit ms "lv_vn" "i64" "l.add" (list xv (list 'imm-i (fx* w (vec-ref iv 5)))) fx)))
+    (if (vec-ref iv 2)
+      (xa-air-opt-loop-emit (cdr xn) "lv_vf" "val" "l.fix.word" (list (car xn)) fx)
+      xn)))
+
+;;; ============================================================================
+;;; 1. Family 1: Byte-Equal-Count Reduction (16-wide v16i8)
+;;; ============================================================================
+
+;; Matches an accumulator increment block `iblk`: computes `acc + step` (8 for tagged `val`, 1 for `i64`) and jumps
+;; to `jname` with that single result. Returns `acc-val-p` (t or nil) or 'no.
+(def xa-air-opt-lv-beq-inc-p (iblk jname acc-nm acc-val fx)
+  (let* ((term (xa-air-blk-term iblk))
+         (args (if (null term) nil (xa-air-term-args term))))
+    (if (not (and (xa-air-opt-lv-pure-blk-p iblk)
+                  (not (null term)) (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "jump")
+                  (fx= (xa-list-len args) 1) (equal (nth 1 (car args)) jname)
+                  (fx= (xa-list-len (nth 2 (car args))) 1)))
+      nil
+      (let* ((v (car (nth 2 (car args))))
+             (st (xa-air-opt-loop-plain-step v acc-nm acc-val fx)))
+        (equal st (if acc-val 8 1))))))
+
+;; Recognizes a 16-wide byte-equal-count loop: returns `#(src tgt tagged-cmp off loff acc-idx acc-val)` or nil.
+(def xa-air-opt-lv-match-beq (lp iv fx)
+  (let* ((blocks (vec-ref fx 0))
+         (blkidx (vec-ref fx 1))
+         (bids (vec-ref lp 2))
+         (tbid (get blkidx (nth 1 (vec-ref iv 6))))
+         (tblk (if (numberp tbid) (vec-ref blocks tbid) nil))
+         (tterm (if (null tblk) nil (xa-air-blk-term tblk)))
+         (targs (if (null tterm) nil (xa-air-term-args tterm))))
+    (if (not (and (fx= (xa-list-len bids) 4) (not (null tblk)) (xa-air-opt-lv-pure-blk-p tblk)
+                  (equal (xa-air-opt-lv-mem-counts (xa-air-blk-insts tblk) 0 (vec-len (xa-air-blk-insts tblk)) 0 0)
+                         (cons 1 0))
+                  (not (null tterm)) (equal (xa-air-opt-licm-opstr (xa-air-term-op tterm)) "br")
+                  (fx= (xa-list-len targs) 3) (equal (xa-air-opt-loop-def-op (nth 0 targs) fx) "l.eq")))
+      nil
+      (let* ((eqa (xa-air-opt-loop-def-args (nth 0 targs) fx))
+             (b0 (xa-air-opt-lv-byte-op (nth 0 eqa) "u8-vec" 11 lp iv fx))
+             (b1 (if (null b0) (xa-air-opt-lv-byte-op (nth 0 eqa) "string" 14 lp iv fx) nil))
+             (b2 (if (and (null b0) (null b1)) (xa-air-opt-lv-byte-op (nth 1 eqa) "u8-vec" 11 lp iv fx) nil))
+             (b3 (if (and (null b0) (null b1) (null b2)) (xa-air-opt-lv-byte-op (nth 1 eqa) "string" 14 lp iv fx) nil))
+             (bt (cond ((not (null b0)) b0) ((not (null b1)) b1) ((not (null b2)) b2) (t b3)))
+             (str-p (or (not (null b1)) (not (null b3))))
+             (tgt (if (or (not (null b0)) (not (null b1))) (nth 1 eqa) (nth 0 eqa)))
+             (inm (nth 1 (nth 1 targs)))
+             (jnm (nth 1 (nth 2 targs)))
+             (jargs (nth 2 (nth 2 targs)))
+             (ibid (get blkidx inm))
+             (jbid (get blkidx jnm))
+             (jblk (if (numberp jbid) (vec-ref blocks jbid) nil))
+             (jps (if (null jblk) nil (xa-air-blk-params jblk)))
+             (hps (xa-air-blk-params (vec-ref blocks (vec-ref lp 0)))))
+        (if (not (and (not (null bt)) (xa-air-opt-loop-inv-i64-p tgt lp fx)
+                      (numberp ibid) (numberp jbid) (fx= jbid (vec-ref lp 3))
+                      (fx= (xa-list-len jps) 1) (fx= (vec-len (xa-air-blk-insts jblk)) 0)
+                      (fx= (xa-list-len jargs) 1) (xa-air-opt-licm-var-p (car jargs))))
+          nil
+          (let* ((anm (nth 1 (car jargs)))
+                 (aidx (xa-air-opt-loop-param-idx hps anm 0))
+                 (aty (if (fx>= aidx 0) (nth 1 (nth aidx hps)) nil))
+                 (aval (equal aty "val")))
+            (if (and (fx>= aidx 0) (not (fx= aidx (vec-ref iv 0)))
+                     (or (equal aty "i64") (and aval (xa-air-opt-loop-fix-param-p anm lp fx)))
+                     (equal (nth aidx (vec-ref lp 6)) (list 'var (nth 0 (car jps))))
+                     (xa-air-opt-lv-other-inv-p hps 0 (vec-ref iv 0) (list aidx) lp fx)
+                     (xa-air-opt-lv-beq-inc-p (vec-ref blocks ibid) jnm anm aval fx))
+              (vec (car bt) tgt (cdr bt) (if str-p 14 11) (if str-p 6 3) aidx aval)
+              nil)))))))
+
+;; Emits the 16-wide `v16i8` byte-equal-count loop in front of `lp`: returns `(new-fn . vhdr-name)` or nil.
+(def xa-air-opt-lv-emit-beq (fn fx lp iv spec)
+  (let* ((dk (xa-air-opt-loop-disp lp fx (map)))
+         (am (vec-ref dk 2))
+         (pr (xa-air-opt-lv-pre-range lp iv fx dk 16))
+         (msrc (if (null pr) nil (xa-air-opt-loop-mat (vec-ref spec 0) lp fx am (vec-ref pr 4) 0)))
+         (mtgt (if (null msrc) nil (xa-air-opt-loop-mat (vec-ref spec 1) lp fx am (cdr msrc) 0))))
+    (if (null mtgt)
+      nil
+      (let* ((tlow (if (vec-ref spec 2)
+                     (xa-air-opt-loop-emit (cdr mtgt) "lv_tl" "i64" "l.and" (list (car mtgt) (list 'imm-i 7)) fx)
+                     (cons nil (cdr mtgt))))
+             (ctag (if (vec-ref spec 2)
+                     (xa-air-opt-loop-emit (cdr tlow) "lv_tf" "b1" "l.eq" (list (car tlow) (list 'imm-i 0)) fx)
+                     (cons nil (cdr tlow))))
+             (tgu (if (vec-ref spec 2)
+                    (xa-air-opt-loop-emit (cdr ctag) "lv_tu" "i64" "l.sar" (list (car mtgt) (list 'imm-i 3)) fx)
+                    mtgt))
+             (ct (xa-air-opt-loop-emit (cdr tgu) "lv_tb" "b1" "l.ult" (list (car tgu) (list 'imm-i 256)) fx))
+             (cl (xa-air-opt-lv-chk-len (car msrc) (vec-ref spec 4) (vec-ref pr 3) (cdr ct) fx))
+             (vt (xa-air-opt-loop-emit (cdr cl) "lv_vt" (list 'vec "i8" 16) "v.broadcast"
+                   (list (list 'imm-type (list 'vec "i8" 16)) (car tgu)) fx))
+             (cs0 (cons (car ct) (cons (car cl) (vec-ref pr 0))))
+             (cs (if (vec-ref spec 2) (cons (car ctag) cs0) cs0))
+             (all (xa-air-opt-loop-all cs (cdr vt) fx))
+             (vb-nm (xa-air-opt-loop-fresh-blk (vec-ref lp 5) "_vb" 0 (vec-ref fx 1) (vec-ref (cdr all) 1)))
+             (vh (xa-air-opt-lv-mk-vhdr lp iv fx (vec-ref pr 1) nil vb-nm nil (put (vec-ref (cdr all) 1) vb-nm t)))
+             (vbody (xa-air-opt-lv-beq-body vb-nm (nth 1 vh) (nth 2 vh) (nth 4 vh) (car msrc) (car vt) iv spec fx
+                      (nth 5 vh)))
+             (dps (xa-air-opt-loop-param-vars (vec-ref dk 1) nil))
+             (dterm (xa-air-mk-term "br" (list (car all) (list 'blk-ref (nth 1 vh) dps) (list 'blk-ref (vec-ref lp 5) dps))
+                      nil nil))
+             (dblk (xa-air-opt-loop-disp-blk dk (cdr all) dterm)))
+        (cons (xa-air-opt-loop-assemble fn fx lp (map) (list dblk (nth 0 vh) vbody) (vec-ref dk 0))
+              (nth 1 vh))))))
+
+;; Builds the 16-wide `v16i8` loop body block for byte-equal-count.
+(def xa-air-opt-lv-beq-body (vb-nm vh-nm hvars xv msrc vt iv spec fx taken)
+  (let* ((ms0 (xa-air-opt-loop-ms taken))
+         (u (if (vec-ref iv 2)
+              (xa-air-opt-loop-emit ms0 "lv_vu" "i64" "l.sar" (list xv (list 'imm-i 3)) fx)
+              (cons xv ms0)))
+         (off (xa-air-opt-loop-emit (cdr u) "lv_vo" "i64" "l.add" (list (car u) (list 'imm-i (vec-ref spec 3))) fx))
+         (ld (xa-air-opt-loop-emit (cdr off) "lv_vl" (list 'vec "i8" 16) "v.load"
+               (list (list 'imm-type (list 'vec "i8" 16)) msrc (car off)) fx))
+         (eq (xa-air-opt-loop-emit (cdr ld) "lv_ve" (list 'vec "i8" 16) "v.cmpeq" (list (car ld) vt) fx))
+         (mk (xa-air-opt-loop-emit (cdr eq) "lv_vm" "i64" "v.movemask"
+               (list (list 'imm-type (list 'vec "i8" 16)) (car eq)) fx))
+         (pc (xa-air-opt-loop-emit (cdr mk) "lv_vp" "i64" "l.popcnt" (list (car mk)) fx))
+         (aidx (vec-ref spec 5))
+         (av (nth aidx hvars))
+         (an (if (vec-ref spec 6)
+               (let* ((p8 (xa-air-opt-loop-emit (cdr pc) "lv_p8" "i64" "l.shl" (list (car pc) (list 'imm-i 3)) fx))
+                      (ab (xa-air-opt-loop-emit (cdr p8) "lv_ab" "i64" "l.val.bits" (list av) fx))
+                      (as (xa-air-opt-loop-emit (cdr ab) "lv_as" "i64" "l.add" (list (car ab) (car p8)) fx)))
+                 (xa-air-opt-loop-emit (cdr as) "lv_af" "val" "l.fix.word" (list (car as)) fx))
+               (xa-air-opt-loop-emit (cdr pc) "lv_as" "i64" "l.add" (list av (car pc)) fx)))
+         (in (xa-air-opt-lv-step-iv xv iv 16 (cdr an) fx))
+         (args1 (xa-air-opt-lv-set-nth hvars (vec-ref iv 0) (car in) 0 nil))
+         (args2 (xa-air-opt-lv-set-nth args1 aidx (car an) 0 nil)))
+    (xa-air-mk-blk -1 vb-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr in) 0)))
+      (xa-air-opt-loop-jump (list 'blk-ref vh-nm args2)) nil)))
+
+;;; ============================================================================
+;;; 2. Family 2: `i64-vec` Integer Reductions (2-wide v2i64: +, xor, and, or)
+;;; ============================================================================
+
+;; Maps scalar `i64` reduction op to its SIMD vector op, or nil.
+(def xa-air-opt-lv-red-vop (op)
+  (cond
+    ((equal op "l.add") "v.add")
+    ((equal op "l.xor") "v.xor")
+    ((equal op "l.and") "v.and")
+    ((equal op "l.or") "v.or")
+    (t nil)))
+
+;; Matches `acc OP elem` (or `elem OP acc`) for a direct reduction where `elem` is either `ld` (`i64`) or
+;; `(l.shl ld 3)` (tagged `val`): returns `(rop src acc-idx acc-val)` or nil.
+(def xa-air-opt-lv-match-red-direct (lp iv fx)
+  (let* ((blocks (vec-ref fx 0))
+         (bids (vec-ref lp 2))
+         (tbid (get (vec-ref fx 1) (nth 1 (vec-ref iv 6))))
+         (tblk (if (numberp tbid) (vec-ref blocks tbid) nil))
+         (hps (xa-air-blk-params (vec-ref blocks (vec-ref lp 0)))))
+    (if (not (and (fx= (xa-list-len bids) 2) (numberp tbid) (fx= tbid (vec-ref lp 3))
+                  (xa-air-opt-lv-pure-blk-p tblk)
+                  (equal (xa-air-opt-lv-mem-counts (xa-air-blk-insts tblk) 0 (vec-len (xa-air-blk-insts tblk)) 0 0)
+                         (cons 1 0))))
+      nil
+      (xa-air-opt-lv-find-red-param hps 0 lp iv fx nil))))
+
+;; Finds the unique non-IV varying header parameter that reduces an `i64-vec` load via `add`/`xor`/`and`/`or`.
+(def xa-air-opt-lv-find-red-param (hps (k i64) lp iv fx chk61-src)
+  (if (null hps)
+    nil
+    (let* ((p (car hps))
+           (pn (nth 0 p))
+           (pty (nth 1 p))
+           (la (nth k (vec-ref lp 6))))
+      (if (or (fx= k (vec-ref iv 0)) (equal la (list 'var pn)))
+        (xa-air-opt-lv-find-red-param (cdr hps) (fx+ k 1) lp iv fx chk61-src)
+        (let* ((aval (equal pty "val"))
+               (w
+                 (cond
+                   ((and aval (equal (xa-air-opt-loop-def-op la fx) "l.fix.word"))
+                    (car (xa-air-opt-loop-def-args la fx)))
+                   ((equal pty "i64") la)
+                   (t nil)))
+               (rop (if (null w) nil (xa-air-opt-loop-def-op w fx)))
+               (wa (if (null rop) nil (xa-air-opt-loop-def-args w fx)))
+               (hps0 (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0)))))
+          (if (not (and (not (null (xa-air-opt-lv-red-vop rop))) (fx= (xa-list-len wa) 2)
+                        (or (not aval) (xa-air-opt-loop-fix-param-p pn lp fx))
+                        (xa-air-opt-lv-other-inv-p hps0 0 (vec-ref iv 0) (list k) lp fx)))
+            nil
+            (let* ((a0 (nth 0 wa))
+                   (a1 (nth 1 wa))
+                   (o0 (xa-air-opt-loop-x-p a0 pn aval fx))
+                   (o1 (xa-air-opt-loop-x-p a1 pn aval fx))
+                   (eop (cond (o0 a1) (o1 a0) (t nil))))
+              (cond
+                ((null eop) nil)
+                ((not (null chk61-src))
+                 (if (and aval (equal eop (nth 1 chk61-src)))
+                   (vec (nth 0 chk61-src) rop k aval t)
+                   nil))
+                (t
+                 (let* ((el (if aval
+                              (if (and (equal (xa-air-opt-loop-def-op eop fx) "l.shl")
+                                       (equal (nth 1 (xa-air-opt-loop-def-args eop fx)) (list 'imm-i 3)))
+                                (nth 0 (xa-air-opt-loop-def-args eop fx))
+                                nil)
+                              eop))
+                        (src (if (null el) nil (xa-air-opt-lv-loadx-op el "i64" 8 11 "i64-vec" lp iv fx))))
+                   (if (null src) nil (vec src rop k aval nil))))))))))))
+
+;; True when `cond-op` is `(l.eq (l.and rvar 7) 0)` (fixnum low-tag check).
+(def xa-air-opt-lv-fix-tag-cond-p (cond-op rvar fx)
+  (if (not (equal (xa-air-opt-loop-def-op cond-op fx) "l.eq"))
+    nil
+    (let* ((ea (xa-air-opt-loop-def-args cond-op fx))
+           (m (cond
+                ((equal (nth 1 ea) (list 'imm-i 0)) (nth 0 ea))
+                ((equal (nth 0 ea) (list 'imm-i 0)) (nth 1 ea))
+                (t nil)))
+           (ma (if (and (not (null m)) (equal (xa-air-opt-loop-def-op m fx) "l.and"))
+                 (xa-air-opt-loop-def-args m fx)
+                 nil)))
+      (and (not (null ma))
+           (or (and (equal (nth 0 ma) rvar) (equal (nth 1 ma) (list 'imm-i 7)))
+               (and (equal (nth 1 ma) rvar) (equal (nth 0 ma) (list 'imm-i 7))))))))
+
+;; Parses the 61-bit fixnum range branch `targs` of an `i64-vec-ref` load block: either the `l.mul.ovf ld 8` form
+;; (`(br ov cold ok)`) or the `l.eq (l.sar (l.shl ld 3) 3) ld` form (`(br ok ok cold)`). Returns `(src sh-op okb slb)`
+;; or nil.
+(def xa-air-opt-lv-chk61-branch (targs lp iv fx)
+  (let* ((blkidx (vec-ref fx 1))
+         (c (nth 0 targs))
+         (cop (xa-air-opt-loop-def-op c fx)))
+    (cond
+      ((equal cop "l.mul.ovf")
+       (let* ((cins (xa-air-opt-loop-def (nth 1 c) fx))
+              (ca (if (null cins) nil (xa-air-inst-args cins)))
+              (ds (if (null cins) nil (xa-air-inst-dsts cins)))
+              (ld-op (if (and (fx= (xa-list-len ca) 2) (fx= (xa-list-len ds) 2)
+                              (equal (nth 0 (nth 1 ds)) (nth 1 c))
+                              (equal (xa-air-opt-loop-imm (nth 1 ca)) 8))
+                       (nth 0 ca)
+                       nil))
+              (src (if (null ld-op) nil (xa-air-opt-lv-loadx-op ld-op "i64" 8 11 "i64-vec" lp iv fx))))
+         (if (null src)
+           nil
+           (list src (list 'var (nth 0 (nth 0 ds))) (get blkidx (nth 1 (nth 2 targs)))
+             (get blkidx (nth 1 (nth 1 targs)))))))
+      ((equal cop "l.eq")
+       (let* ((eqa (xa-air-opt-loop-def-args c fx))
+              (sar-op (nth 0 eqa))
+              (ld-op (nth 1 eqa))
+              (sh-op (if (and (equal (xa-air-opt-loop-def-op sar-op fx) "l.sar")
+                              (equal (nth 1 (xa-air-opt-loop-def-args sar-op fx)) (list 'imm-i 3)))
+                       (nth 0 (xa-air-opt-loop-def-args sar-op fx))
+                       nil))
+              (src (if (and (not (null sh-op)) (equal (xa-air-opt-loop-def-op sh-op fx) "l.shl")
+                            (equal (nth 1 (xa-air-opt-loop-def-args sh-op fx)) (list 'imm-i 3))
+                            (equal (nth 0 (xa-air-opt-loop-def-args sh-op fx)) ld-op))
+                     (xa-air-opt-lv-loadx-op ld-op "i64" 8 11 "i64-vec" lp iv fx)
+                     nil)))
+         (if (null src)
+           nil
+           (list src sh-op (get blkidx (nth 1 (nth 1 targs))) (get blkidx (nth 1 (nth 2 targs)))))))
+      (t nil))))
+
+;; Recognizes a user-level `i64-vec-ref` reduction with the 61-bit fixnum check (`lb_3`/`lb_0`/`lb_1`/`lb_4`/`lb_5`):
+;; returns `#(src rop acc-idx t t)` or nil.
+(def xa-air-opt-lv-match-red-chk61 (lp iv fx)
+  (let* ((blocks (vec-ref fx 0))
+         (blkidx (vec-ref fx 1))
+         (tbid (get blkidx (nth 1 (vec-ref iv 6))))
+         (tblk (if (numberp tbid) (vec-ref blocks tbid) nil))
+         (tterm (if (null tblk) nil (xa-air-blk-term tblk)))
+         (targs (if (null tterm) nil (xa-air-term-args tterm)))
+         (br61 (if (and (fx= (xa-list-len (vec-ref lp 2)) 6) (not (null tblk))
+                        (xa-air-opt-lv-noncold-pure-p (vec-ref lp 2) blocks)
+                        (equal (xa-air-opt-lv-mem-counts (xa-air-blk-insts tblk) 0 (vec-len (xa-air-blk-insts tblk)) 0 0)
+                               (cons 1 0))
+                        (not (null tterm)) (equal (xa-air-opt-licm-opstr (xa-air-term-op tterm)) "br"))
+                 (xa-air-opt-lv-chk61-branch targs lp iv fx)
+                 nil)))
+    (if (null br61)
+      nil
+      (let* ((src (nth 0 br61))
+             (sh-op (nth 1 br61))
+             (okb (nth 2 br61))
+             (slb (nth 3 br61))
+             (lbid (vec-ref lp 3))
+             (lblk (vec-ref blocks lbid)))
+        (if (not (and (not (null src)) (numberp okb) (numberp slb)
+                      (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks slb)) "cold")))
+          nil
+          (let* ((okt (xa-air-blk-term (vec-ref blocks okb)))
+                 (ok-ref (if (and (not (null okt)) (equal (xa-air-opt-licm-opstr (xa-air-term-op okt)) "jump")
+                                  (fx= (xa-list-len (xa-air-term-args okt)) 1))
+                           (car (xa-air-term-args okt))
+                           nil))
+                 (ok-arg (if (and (not (null ok-ref)) (fx= (xa-list-len (nth 2 ok-ref)) 1))
+                           (car (nth 2 ok-ref))
+                           nil))
+                 (ok-box-p (and (not (null ok-arg)) (equal (xa-air-opt-loop-def-op ok-arg fx) "l.fix.word")
+                                (equal (xa-air-opt-loop-def-args ok-arg fx) (list sh-op))))
+                 (jbid (if ok-box-p (get blkidx (nth 1 ok-ref)) nil))
+                 (jblk (if (numberp jbid) (vec-ref blocks jbid) nil))
+                 (jps (if (null jblk) nil (xa-air-blk-params jblk)))
+                 (jterm (if (null jblk) nil (xa-air-blk-term jblk)))
+                 (jargs (if (null jterm) nil (xa-air-term-args jterm))))
+            (if (not (and (not (null jblk)) (fx= (xa-list-len jps) 1)
+                          (not (null jterm)) (equal (xa-air-opt-licm-opstr (xa-air-term-op jterm)) "br")
+                          (equal (nth 1 (nth 1 jargs)) (xa-air-blk-name lblk))
+                          (xa-air-opt-lv-trap-blk-p (get blkidx (nth 1 (nth 2 jargs))) blocks)))
+              nil
+              (let ((rvar (xa-air-opt-lv-find-val-bits (xa-air-blk-insts jblk) 0 (vec-len (xa-air-blk-insts jblk))
+                            (nth 0 (car jps)))))
+                (if (or (null rvar) (not (xa-air-opt-lv-fix-tag-cond-p (nth 0 jargs) rvar fx)))
+                  nil
+                  (xa-air-opt-lv-find-red-param (xa-air-blk-params (vec-ref blocks (vec-ref lp 0))) 0 lp iv fx
+                    (list src rvar)))))))))))
+
+;; True when block id `bid` is a cold trap block (single `trap` terminator, no instructions).
+(def xa-air-opt-lv-trap-blk-p (bid blocks)
+  (if (not (numberp bid))
+    nil
+    (let* ((blk (vec-ref blocks bid))
+           (term (xa-air-blk-term blk)))
+      (and (fx= (vec-len (xa-air-blk-insts blk)) 0)
+           (not (null term)) (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "trap")))))
+
+;; Finds `(l.val.bits vn)` in `insts[i..n)` and returns its `(var dst)` operand, or nil.
+(def xa-air-opt-lv-find-val-bits (insts (i i64) (n i64) vn)
+  (if (fx>= i n)
+    nil
+    (let ((ins (vec-ref insts i)))
+      (if (and (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.val.bits")
+               (equal (car (xa-air-inst-args ins)) (list 'var vn)))
+        (list 'var (nth 0 (car (xa-air-inst-dsts ins))))
+        (xa-air-opt-lv-find-val-bits insts (fx+ i 1) n vn)))))
+
+;; Emits the 2-wide `v2i64` integer reduction loop in front of `lp`: returns `(new-fn . vhdr-name)` or nil.
+(def xa-air-opt-lv-emit-i64-red (fn fx lp iv spec)
+  (let* ((dk (xa-air-opt-loop-disp lp fx (map)))
+         (am (vec-ref dk 2))
+         (pr (xa-air-opt-lv-pre-range lp iv fx dk 2))
+         (msrc (if (null pr) nil (xa-air-opt-loop-mat (vec-ref spec 0) lp fx am (vec-ref pr 4) 0))))
+    (if (null msrc)
+      nil
+      (let* ((cl (xa-air-opt-lv-chk-len (car msrc) 3 (vec-ref pr 3) (cdr msrc) fx))
+             (rop (vec-ref spec 1))
+             (chk61 (vec-ref spec 4))
+             (idv (if (equal rop "l.and") -1 0))
+             (vid (xa-air-opt-loop-emit (cdr cl) "lv_vi" (list 'vec "i64" 2) "v.broadcast"
+                    (list (list 'imm-type (list 'vec "i64" 2)) (list 'imm-i idv)) fx))
+             (vb (if chk61
+                   (xa-air-opt-loop-emit (cdr vid) "lv_vb" (list 'vec "i64" 2) "v.broadcast"
+                     (list (list 'imm-type (list 'vec "i64" 2)) (list 'imm-i 1152921504606846976)) fx)
+                   (cons nil (cdr vid))))
+             (vz (if chk61
+                   (xa-air-opt-loop-emit (cdr vb) "lv_vz" (list 'vec "i64" 2) "v.broadcast"
+                     (list (list 'imm-type (list 'vec "i64" 2)) (list 'imm-i 0)) fx)
+                   (cons nil (cdr vb))))
+             (all (xa-air-opt-loop-all (cons (car cl) (vec-ref pr 0)) (cdr vz) fx))
+             (tk0 (vec-ref (cdr all) 1))
+             (vb-nm (xa-air-opt-loop-fresh-blk (vec-ref lp 5) "_vb" 0 (vec-ref fx 1) tk0))
+             (ve-nm (xa-air-opt-loop-fresh-blk (vec-ref lp 5) "_ve" 0 (vec-ref fx 1) (put tk0 vb-nm t)))
+             (va-nm (xa-air-opt-licm-fresh "lv_va" "_" 0 (vec-ref fx 2) (put (put tk0 vb-nm t) ve-nm t)))
+             (vo-nm (if chk61 (xa-air-opt-licm-fresh "lv_vo" "_" 0 (vec-ref fx 2) (put (put (put tk0 vb-nm t) ve-nm t) va-nm t)) nil))
+             (eps (if chk61 (list (list va-nm (list 'vec "i64" 2)) (list vo-nm (list 'vec "i64" 2)))
+                    (list (list va-nm (list 'vec "i64" 2)))))
+             (tk1 (if chk61 (put (put (put (put tk0 vb-nm t) ve-nm t) va-nm t) vo-nm t)
+                    (put (put (put tk0 vb-nm t) ve-nm t) va-nm t)))
+             (vh (xa-air-opt-lv-mk-vhdr lp iv fx (vec-ref pr 1) eps vb-nm ve-nm tk1))
+             (vbody (xa-air-opt-lv-i64-red-body vb-nm (nth 1 vh) (nth 2 vh) (nth 3 vh) (nth 4 vh) (car msrc) (car vb)
+                      iv spec fx (nth 5 vh)))
+             (dps (xa-air-opt-loop-param-vars (vec-ref dk 1) nil))
+             (vexit (xa-air-opt-lv-i64-red-exit ve-nm lp (nth 2 vh) (nth 3 vh) dps iv spec fx (cdr vbody)))
+             (init-e (if chk61 (list (car vid) (car vz)) (list (car vid))))
+             (dterm (xa-air-mk-term "br"
+                      (list (car all) (list 'blk-ref (nth 1 vh) (append dps init-e)) (list 'blk-ref (vec-ref lp 5) dps))
+                      nil nil))
+             (dblk (xa-air-opt-loop-disp-blk dk (cdr all) dterm)))
+        (cons (xa-air-opt-loop-assemble fn fx lp (map) (list dblk (nth 0 vh) (car vbody) vexit) (vec-ref dk 0))
+              (nth 1 vh))))))
+
+;; Builds the 2-wide `v2i64` loop body block for `i64-vec` reduction: returns `(blk . taken)`.
+(def xa-air-opt-lv-i64-red-body (vb-nm vh-nm hvars evars xv msrc vbias iv spec fx taken)
+  (let* ((ms0 (xa-air-opt-loop-ms taken))
+         (boff (if (vec-ref iv 2)
+                 (xa-air-opt-loop-emit ms0 "lv_of" "i64" "l.add" (list xv (list 'imm-i 11)) fx)
+                 (let ((sh (xa-air-opt-loop-emit ms0 "lv_sh" "i64" "l.shl" (list xv (list 'imm-i 3)) fx)))
+                   (xa-air-opt-loop-emit (cdr sh) "lv_of" "i64" "l.add" (list (car sh) (list 'imm-i 11)) fx))))
+         (ld (xa-air-opt-loop-emit (cdr boff) "lv_ld" (list 'vec "i64" 2) "v.load"
+               (list (list 'imm-type (list 'vec "i64" 2)) msrc (car boff)) fx))
+         (vop (xa-air-opt-lv-red-vop (vec-ref spec 1)))
+         (va2 (xa-air-opt-loop-emit (cdr ld) "lv_va" (list 'vec "i64" 2) vop (list (nth 0 evars) (car ld)) fx))
+         (vo2 (if (vec-ref spec 4)
+                (let ((bt (xa-air-opt-loop-emit (cdr va2) "lv_bt" (list 'vec "i64" 2) "v.add" (list (car ld) vbias) fx)))
+                  (xa-air-opt-loop-emit (cdr bt) "lv_vo" (list 'vec "i64" 2) "v.or" (list (nth 1 evars) (car bt)) fx))
+                (cons nil (cdr va2))))
+         (in (xa-air-opt-lv-step-iv xv iv 2 (cdr vo2) fx))
+         (args1 (xa-air-opt-lv-set-nth hvars (vec-ref iv 0) (car in) 0 nil))
+         (eargs (if (vec-ref spec 4) (list (car va2) (car vo2)) (list (car va2))))
+         (blk (xa-air-mk-blk -1 vb-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr in) 0)))
+                (xa-air-opt-loop-jump (list 'blk-ref vh-nm (append args1 eargs))) nil)))
+    (cons blk (vec-ref (cdr in) 1))))
+
+;; Builds the `v2i64` horizontal reduction + optional 61-bit trap-check exit block jumping to scalar `H`.
+(def xa-air-opt-lv-i64-red-exit (ve-nm lp hvars evars dps iv spec fx taken)
+  (let* ((hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
+         (r (xa-air-opt-loop-name-vals hps fx (map) taken))
+         (eps0 (xa-air-opt-loop-ren-params hps (car r) nil))
+         (hvs (xa-air-opt-loop-param-vars eps0 nil))
+         (va-n (xa-air-opt-licm-fresh "lv_ea" "_" 0 (vec-ref fx 2) (cdr r)))
+         (tk1 (put (cdr r) va-n t))
+         (vo-n (if (vec-ref spec 4) (xa-air-opt-licm-fresh "lv_eo" "_" 0 (vec-ref fx 2) tk1) nil))
+         (tk2 (if (vec-ref spec 4) (put tk1 vo-n t) tk1))
+         (epx (if (vec-ref spec 4) (list (list va-n (list 'vec "i64" 2)) (list vo-n (list 'vec "i64" 2)))
+                (list (list va-n (list 'vec "i64" 2)))))
+         (ms0 (xa-air-opt-loop-ms tk2))
+         (rop (vec-ref spec 1))
+         (e0 (xa-air-opt-loop-emit ms0 "lv_e0" "i64" "v.extract" (list (list 'imm-type "i64") (list 'var va-n) (list 'imm-i 0)) fx))
+         (e1 (xa-air-opt-loop-emit (cdr e0) "lv_e1" "i64" "v.extract" (list (list 'imm-type "i64") (list 'var va-n) (list 'imm-i 1)) fx))
+         (rd (xa-air-opt-loop-emit (cdr e1) "lv_rd" "i64" rop (list (car e0) (car e1)) fx))
+         (aidx (vec-ref spec 2))
+         (av (nth aidx hvs))
+         (comb (if (vec-ref spec 3)
+                 (let* ((r8 (xa-air-opt-loop-emit (cdr rd) "lv_r8" "i64" "l.shl" (list (car rd) (list 'imm-i 3)) fx))
+                        (ab (xa-air-opt-loop-emit (cdr r8) "lv_ab" "i64" "l.val.bits" (list av) fx))
+                        (ac (xa-air-opt-loop-emit (cdr ab) "lv_ac" "i64" rop (list (car ab) (car r8)) fx)))
+                   (xa-air-opt-loop-emit (cdr ac) "lv_af" "val" "l.fix.word" (list (car ac)) fx))
+                 (xa-air-opt-loop-emit (cdr rd) "lv_ac" "i64" rop (list av (car rd)) fx)))
+         (rem-args (xa-air-opt-lv-set-nth hvs aidx (car comb) 0 nil)))
+    (if (not (vec-ref spec 4))
+      (xa-air-mk-blk -1 ve-nm (append eps0 epx) (xa-air-list-to-vec (reverse (vec-ref (cdr comb) 0)))
+        (xa-air-opt-loop-jump (list 'blk-ref (vec-ref lp 5) rem-args)) nil)
+      (let* ((o0 (xa-air-opt-loop-emit (cdr comb) "lv_o0" "i64" "v.extract"
+                   (list (list 'imm-type "i64") (list 'var vo-n) (list 'imm-i 0)) fx))
+             (o1 (xa-air-opt-loop-emit (cdr o0) "lv_o1" "i64" "v.extract"
+                   (list (list 'imm-type "i64") (list 'var vo-n) (list 'imm-i 1)) fx))
+             (oo (xa-air-opt-loop-emit (cdr o1) "lv_oo" "i64" "l.or" (list (car o0) (car o1)) fx))
+             (om (xa-air-opt-loop-emit (cdr oo) "lv_om" "i64" "l.and" (list (car oo) (list 'imm-i -2305843009213693952)) fx))
+             (ok (xa-air-opt-loop-emit (cdr om) "lv_ok" "b1" "l.eq" (list (car om) (list 'imm-i 0)) fx)))
+        (xa-air-mk-blk -1 ve-nm (append eps0 epx) (xa-air-list-to-vec (reverse (vec-ref (cdr ok) 0)))
+          (xa-air-mk-term "br" (list (car ok) (list 'blk-ref (vec-ref lp 5) rem-args) (list 'blk-ref (vec-ref lp 5) dps))
+            nil nil)
+          nil)))))
+
+;;; ============================================================================
+;;; 3. Family 3: Elementwise Maps (`f64-vec`, `i64-vec`, `u8-vec`)
+;;; ============================================================================
+
+;; Maps scalar elementwise op to SIMD op for element type `ety`, or nil.
+(def xa-air-opt-lv-map-vop (op ety)
+  (cond
+    ((equal ety "f64")
+     (cond ((equal op "l.fadd") "v.add") ((equal op "l.fsub") "v.sub") ((equal op "l.fmul") "v.mul") (t nil)))
+    ((equal ety "i64")
+     (cond ((equal op "l.add") "v.add") ((equal op "l.sub") "v.sub")
+           ((equal op "l.xor") "v.xor") ((equal op "l.and") "v.and") ((equal op "l.or") "v.or") (t nil)))
+    ((equal ety "i8")
+     (cond ((equal op "l.xor") "v.xor") ((equal op "l.and") "v.and") ((equal op "l.or") "v.or") (t nil)))
+    (t nil)))
+
+;; Matches one leaf of an elementwise map expression: `('vec base-op)` for a contiguous load or `('sc inv-op)` for a
+;; loop-invariant scalar of type `ety`, else nil. For `i8`, requires leaf tagging to match `tag-p`.
+(def xa-air-opt-lv-map-leaf (a ety kind (sc i64) tag-p lp iv fx)
+  (cond
+    ((equal ety "i8")
+     (let ((bo (xa-air-opt-lv-byte-op a kind 11 lp iv fx)))
+       (if (and (not (null bo)) (equal (cdr bo) tag-p)) (list 'vec (car bo)) nil)))
+    (t
+     (let ((b (xa-air-opt-lv-loadx-op a ety sc 11 kind lp iv fx)))
+       (cond
+         ((not (null b)) (list 'vec b))
+         ((and (or (not (xa-air-opt-licm-var-p a))
+                   (equal (xa-air-opt-licm-type-of (nth 1 a) (vec-ref fx 2)) ety))
+               (xa-air-opt-loop-inv-p a lp fx))
+          (list 'sc a))
+         (t nil))))))
+
+;; Matches an elementwise map expression tree (depth <= 2, e.g. `a[i] op b[i]` or `alpha * a[i] + b[i]`): returns
+;; `('bin vop lhs rhs)` or `('axpy a-vec b-vec alpha-sc mul-swap add-swap)`, or nil.
+(def xa-air-opt-lv-map-expr (val ety kind (sc i64) lp iv fx)
+  (let* ((tr-p (and (equal ety "i8") (equal (xa-air-opt-loop-def-op val fx) "l.trunc")))
+         (ta (if tr-p (nth 1 (xa-air-opt-loop-def-args val fx)) val))
+         (tag-p (and tr-p (equal (xa-air-opt-loop-def-op ta fx) "l.sar")
+                     (equal (nth 1 (xa-air-opt-loop-def-args ta fx)) (list 'imm-i 3))))
+         (v0 (if tag-p (nth 0 (xa-air-opt-loop-def-args ta fx)) ta))
+         (op (xa-air-opt-loop-def-op v0 fx))
+         (vop (xa-air-opt-lv-map-vop op ety))
+         (args (xa-air-opt-loop-def-args v0 fx)))
+    (if (or (null vop) (not (fx= (xa-list-len args) 2)))
+      nil
+      (let ((l0 (xa-air-opt-lv-map-leaf (nth 0 args) ety kind sc tag-p lp iv fx))
+            (l1 (xa-air-opt-lv-map-leaf (nth 1 args) ety kind sc tag-p lp iv fx)))
+        (cond
+          ((and (not (null l0)) (not (null l1)) (or (eq (car l0) 'vec) (eq (car l1) 'vec)))
+           (list 'bin vop l0 l1))
+          ((and (equal ety "f64") (equal op "l.fadd") (not (null l1)) (eq (car l1) 'vec))
+           (xa-air-opt-lv-match-axpy (nth 0 args) (nth 1 l1) nil lp iv fx))
+          ((and (equal ety "f64") (equal op "l.fadd") (not (null l0)) (eq (car l0) 'vec))
+           (xa-air-opt-lv-match-axpy (nth 1 args) (nth 1 l0) t lp iv fx))
+          (t nil))))))
+
+;; Matches `fmul(alpha, a[i])` or `fmul(a[i], alpha)` inside `fadd(..., b[i])`, preserving scalar operand order for
+;; IEEE-754 NaN payload parity: returns `('axpy a b alpha mul-swap add-swap)` or nil.
+(def xa-air-opt-lv-match-axpy (mul-op b-vec add-swap lp iv fx)
+  (if (not (equal (xa-air-opt-loop-def-op mul-op fx) "l.fmul"))
+    nil
+    (let* ((ma (xa-air-opt-loop-def-args mul-op fx))
+           (m0 (xa-air-opt-lv-map-leaf (nth 0 ma) "f64" "f64-vec" 8 nil lp iv fx))
+           (m1 (xa-air-opt-lv-map-leaf (nth 1 ma) "f64" "f64-vec" 8 nil lp iv fx)))
+      (cond
+        ((and (not (null m0)) (not (null m1)) (eq (car m0) 'vec) (eq (car m1) 'sc))
+         (list 'axpy (nth 1 m0) b-vec (nth 1 m1) nil add-swap))
+        ((and (not (null m0)) (not (null m1)) (eq (car m1) 'vec) (eq (car m0) 'sc))
+         (list 'axpy (nth 1 m1) b-vec (nth 1 m0) t add-swap))
+        (t nil)))))
+
+;; Finds the unique `l.storex` instruction inside blocks `bids`: returns `(blk-id . inst)` or nil if != 1 storex.
+(def xa-air-opt-lv-find-storex (bids blocks found)
+  (if (null bids)
+    found
+    (let* ((blk (vec-ref blocks (car bids)))
+           (r (xa-air-opt-lv-find-storex-insts (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk))
+                (car bids) found)))
+      (if (eq r 'many) nil (xa-air-opt-lv-find-storex (cdr bids) blocks r)))))
+
+;; Scans insts[i..n) for `l.storex`, returning 'many if more than one is found.
+(def xa-air-opt-lv-find-storex-insts (insts (i i64) (n i64) bid found)
+  (if (fx>= i n)
+    found
+    (let ((ins (vec-ref insts i)))
+      (if (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.storex")
+        (if (null found)
+          (xa-air-opt-lv-find-storex-insts insts (fx+ i 1) n bid (cons bid ins))
+          'many)
+        (xa-air-opt-lv-find-storex-insts insts (fx+ i 1) n bid found)))))
+
+;; Recognizes an elementwise map loop (`f64-vec`, `u8-vec`, or direct `i64-vec`, either 1-block pure store or
+;; `pwf`-guarded FBIP loop): returns `#(ety kind sc lanes dst-op dst-idx pwf-idx expr)` or nil.
+(def xa-air-opt-lv-match-map (lp iv fx)
+  (let* ((blocks (vec-ref fx 0))
+         (bids (vec-ref lp 2))
+         (st (xa-air-opt-lv-find-storex bids blocks nil)))
+    (if (null st)
+      nil
+      (let* ((sins (cdr st))
+             (sargs (xa-air-inst-args sins))
+             (ety (if (and (fx= (xa-list-len sargs) 6) (pairp (nth 0 sargs)) (eq (car (nth 0 sargs)) 'imm-type))
+                    (str (nth 1 (nth 0 sargs)))
+                    nil))
+             (sc (cond ((equal ety "f64") 8) ((equal ety "i64") 8) ((equal ety "i8") 1) (t 0)))
+             (kind (cond ((equal ety "f64") "f64-vec") ((equal ety "i64") "i64-vec") ((equal ety "i8") "u8-vec") (t nil)))
+             (lanes (if (equal ety "i8") 16 2))
+             (dstop (if (fx> sc 0) (nth 1 sargs) nil))
+             (hps (xa-air-blk-params (vec-ref blocks (vec-ref lp 0)))))
+        (if (not (and (fx> sc 0)
+                      (equal (xa-air-opt-loop-imm (nth 4 sargs)) 11)
+                      (xa-air-opt-lv-idx-ok-p (nth 2 sargs) (xa-air-opt-loop-imm (nth 3 sargs)) sc iv fx)
+                      (xa-air-opt-licm-var-p dstop)
+                      (xa-air-opt-loop-kind-p (xa-air-opt-licm-facts-of (nth 1 dstop) (vec-ref fx 2)) kind)))
+          nil
+          (let* ((didx (xa-air-opt-loop-param-idx hps (nth 1 dstop) 0))
+                 (pwf-idx (xa-air-opt-lv-find-pwf-idx hps 0 (xa-air-blk-attrs (vec-ref blocks (vec-ref lp 0)))))
+                 (ok-idxs (cond
+                            ((and (fx>= didx 0) (fx>= pwf-idx 0)) (list didx pwf-idx))
+                            ((fx>= didx 0) (list didx))
+                            (t nil)))
+                 (dst-ok (or (and (xa-air-opt-loop-inv-p dstop lp fx) (fx= (xa-list-len bids) 2)
+                                  (xa-air-opt-lv-body-safe-map-p bids blocks))
+                             (and (fx>= didx 0)
+                                  (xa-air-opt-lv-pwf-store-ok-p (car st) (nth 1 dstop) lp fx))))
+                 (expr (if (and dst-ok (xa-air-opt-lv-other-inv-p hps 0 (vec-ref iv 0) ok-idxs lp fx))
+                         (xa-air-opt-lv-map-expr (nth 5 sargs) ety kind sc lp iv fx)
+                         nil)))
+            (if (null expr)
+              nil
+              (vec ety kind sc lanes dstop didx pwf-idx expr))))))))
+
+;; Index of the `pwf` header parameter named by `(pwfc-<name>)` attribute, or -1.
+(def xa-air-opt-lv-find-pwf-idx (hps (k i64) attrs)
+  (cond
+    ((null hps) -1)
+    ((xa-air-opt-licm-tag-p attrs (cat "pwfc-" (nth 0 (car hps)))) k)
+    (t (xa-air-opt-lv-find-pwf-idx (cdr hps) (fx+ k 1) attrs))))
+
+;; Verifies that a `pwf`-guarded store block `sbid` jumps to the latch passing `(dst, 1)`, and that the non-cold
+;; body has no calls other than `rt_w1d_vec_writable`.
+(def xa-air-opt-lv-pwf-store-ok-p (sbid dnm lp fx)
+  (let* ((blocks (vec-ref fx 0))
+         (sblk (vec-ref blocks sbid))
+         (sterm (xa-air-blk-term sblk))
+         (sargs (if (null sterm) nil (xa-air-term-args sterm)))
+         (lbid (vec-ref lp 3))
+         (lblk (vec-ref blocks lbid)))
+    (and (not (null sterm)) (equal (xa-air-opt-licm-opstr (xa-air-term-op sterm)) "jump")
+         (fx= (xa-list-len sargs) 1) (equal (nth 1 (car sargs)) (xa-air-blk-name lblk))
+         (or (equal (nth 2 (car sargs)) (list (list 'var dnm)))
+             (equal (nth 2 (car sargs)) (list (list 'var dnm) (list 'imm-i 1))))
+         (xa-air-opt-lv-body-safe-map-p (vec-ref lp 2) blocks))))
+
+;; True when every non-cold block in `bids` has no calls other than `rt_w1d_vec_writable` and no allocations.
+(def xa-air-opt-lv-body-safe-map-p (bids blocks)
+  (if (null bids)
+    t
+    (let ((blk (vec-ref blocks (car bids))))
+      (if (or (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "cold")
+              (xa-air-opt-lv-safe-map-insts-p (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk))))
+        (xa-air-opt-lv-body-safe-map-p (cdr bids) blocks)
+        nil))))
+
+;; Tail-recursive instruction check for xa-air-opt-lv-body-safe-map-p.
+(def xa-air-opt-lv-safe-map-insts-p (insts (i i64) (n i64))
+  (if (fx>= i n)
+    t
+    (let* ((ins (vec-ref insts i))
+           (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
+      (if (or (eq (xa-air-opt-licm-op-class op) 'pure) (xa-air-opt-lv-cmp-op-p op)
+              (equal op "l.load") (equal op "l.loadx") (equal op "l.storex") (equal op "l.tc.load")
+              (and (equal op "call.rt") (equal (xa-air-v-callee-name (xa-air-inst-args ins)) "rt_w1d_vec_writable")))
+        (xa-air-opt-lv-safe-map-insts-p insts (fx+ i 1) n)
+        nil))))
+
+;; Collects all source vector operands referenced by a map expression `expr`.
+(def xa-air-opt-lv-expr-vecs (expr)
+  (if (eq (car expr) 'axpy)
+    (list (nth 1 expr) (nth 2 expr))
+    (let ((l0 (nth 2 expr)) (l1 (nth 3 expr)))
+      (append (if (eq (car l0) 'vec) (list (nth 1 l0)) nil)
+              (if (eq (car l1) 'vec) (list (nth 1 l1)) nil)))))
+
+;; Materializes all source vectors and emits bounds + pointer-disjointness (`dst != src`) checks: returns
+;; `(list mat-vecs conds state)` or nil.
+(def xa-air-opt-lv-mat-srcs (srcs dst-bits uhi lp fx am ms mvs conds)
+  (if (null srcs)
+    (list (reverse mvs) conds ms)
+    (let ((r (xa-air-opt-loop-mat (car srcs) lp fx am ms 0)))
+      (if (null r)
+        nil
+        (let* ((cl (xa-air-opt-lv-chk-len (car r) 3 uhi (cdr r) fx))
+               (sb (xa-air-opt-loop-emit (cdr cl) "lv_sb" "i64" "l.val.bits" (list (car r)) fx))
+               (cd (xa-air-opt-loop-emit (cdr sb) "lv_dj" "b1" "l.ne" (list dst-bits (car sb)) fx)))
+          (xa-air-opt-lv-mat-srcs (cdr srcs) dst-bits uhi lp fx am (cdr cd)
+            (cons (car r) mvs) (cons (car cl) (cons (car cd) conds))))))))
+
+;; Emits FBIP writability checks (`sandbox != 2` and `rt_w1d_vec_writable`) when `didx >= 0`: returns `(conds . state)`.
+(def xa-air-opt-lv-map-wr-chks ((didx i64) mdst ms fx conds)
+  (if (fx< didx 0)
+    (cons conds ms)
+    (let* ((sb (xa-air-opt-loop-emit ms "lv_sb" "i64" "l.tc.load"
+                 (list (list 'imm-type "i64") (list 'imm-sym "sandbox")) fx))
+           (csb (xa-air-opt-loop-emit (cdr sb) "lv_ns" "b1" "l.ne" (list (car sb) (list 'imm-i 2)) fx))
+           (db0 (xa-air-opt-loop-emit (cdr csb) "lv_d0" "i64" "l.val.bits" (list mdst) fx))
+           (dp (xa-air-opt-loop-emit (cdr db0) "lv_dp" "i64" "l.sub" (list (car db0) (list 'imm-i 5)) fx))
+           (wr (xa-air-opt-loop-emit (cdr dp) "lv_wr" "i64" "call.rt"
+                 (list (list 'imm-sym "rt_w1d_vec_writable") (car dp)) fx))
+           (cwr (xa-air-opt-loop-emit (cdr wr) "lv_cw" "b1" "l.ne" (list (car wr) (list 'imm-i 0)) fx)))
+      (cons (cons (car csb) (cons (car cwr) conds)) (cdr cwr)))))
+
+;; Emits the 128-bit SIMD elementwise map loop in front of `lp`: returns `(new-fn . vhdr-name)` or nil.
+(def xa-air-opt-lv-emit-map (fn fx lp iv spec)
+  (let* ((dk (xa-air-opt-loop-disp lp fx (map)))
+         (am (vec-ref dk 2))
+         (lanes (vec-ref spec 3))
+         (pr (xa-air-opt-lv-pre-range lp iv fx dk lanes))
+         (didx (vec-ref spec 5))
+         (mdst (cond
+                 ((null pr) nil)
+                 ((fx>= didx 0) (cons (get am (nth 1 (vec-ref spec 4))) (vec-ref pr 4)))
+                 (t (xa-air-opt-loop-mat (vec-ref spec 4) lp fx am (vec-ref pr 4) 0)))))
+    (if (null mdst)
+      nil
+      (let* ((wc (xa-air-opt-lv-map-wr-chks didx (car mdst) (cdr mdst) fx (vec-ref pr 0)))
+             (cdl (xa-air-opt-lv-chk-len (car mdst) 3 (vec-ref pr 3) (cdr wc) fx))
+             (db (xa-air-opt-loop-emit (cdr cdl) "lv_db" "i64" "l.val.bits" (list (car mdst)) fx))
+             (sr (xa-air-opt-lv-mat-srcs (xa-air-opt-lv-expr-vecs (vec-ref spec 7)) (car db) (vec-ref pr 3)
+                   lp fx am (cdr db) nil (cons (car cdl) (car wc)))))
+        (if (null sr)
+          nil
+          (xa-air-opt-lv-emit-map-build fn fx lp iv spec dk pr (car mdst) (nth 0 sr) (nth 1 sr) (nth 2 sr)))))))
+
+;; Second half of xa-air-opt-lv-emit-map: broadcasts any scalar operand, builds `vhdr`, `vbody`, and dispatch `dblk`.
+(def xa-air-opt-lv-emit-map-build (fn fx lp iv spec dk pr mdst msrcs conds ms)
+  (let* ((ety (vec-ref spec 0))
+         (lanes (vec-ref spec 3))
+         (vty (list 'vec ety lanes))
+         (expr (vec-ref spec 7))
+         (sc-op (cond
+                  ((eq (car expr) 'axpy) (nth 3 expr))
+                  ((eq (car (nth 2 expr)) 'sc) (nth 1 (nth 2 expr)))
+                  ((eq (car (nth 3 expr)) 'sc) (nth 1 (nth 3 expr)))
+                  (t nil)))
+         (msc (if (null sc-op) (cons nil ms) (xa-air-opt-loop-mat sc-op lp fx (vec-ref dk 2) ms 0))))
+    (if (null msc)
+      nil
+      (let* ((vsc (if (null sc-op)
+                    (cons nil (cdr msc))
+                    (xa-air-opt-loop-emit (cdr msc) "lv_vs" vty "v.broadcast"
+                      (list (list 'imm-type vty) (car msc)) fx)))
+             (all (xa-air-opt-loop-all conds (cdr vsc) fx))
+             (tk0 (vec-ref (cdr all) 1))
+             (vb-nm (xa-air-opt-loop-fresh-blk (vec-ref lp 5) "_vb" 0 (vec-ref fx 1) tk0))
+             (vh (xa-air-opt-lv-mk-vhdr lp iv fx (vec-ref pr 1) nil vb-nm nil (put tk0 vb-nm t)))
+             (vbody (xa-air-opt-lv-map-body vb-nm (nth 1 vh) (nth 2 vh) (nth 4 vh) mdst msrcs (car vsc)
+                      iv spec vty fx (nth 5 vh)))
+             (dps (xa-air-opt-loop-param-vars (vec-ref dk 1) nil))
+             (pwf-idx (vec-ref spec 6))
+             (vh-args (if (fx>= pwf-idx 0) (xa-air-opt-lv-set-nth dps pwf-idx (list 'imm-i 1) 0 nil) dps))
+             (dterm (xa-air-mk-term "br"
+                      (list (car all) (list 'blk-ref (nth 1 vh) vh-args) (list 'blk-ref (vec-ref lp 5) dps))
+                      nil nil))
+             (dblk (xa-air-opt-loop-disp-blk dk (cdr all) dterm)))
+        (cons (xa-air-opt-loop-assemble fn fx lp (map) (list dblk (nth 0 vh) vbody) (vec-ref dk 0))
+              (nth 1 vh))))))
+
+;; Builds the 128-bit SIMD elementwise map body block.
+(def xa-air-opt-lv-map-body (vb-nm vh-nm hvars xv mdst msrcs vsc iv spec vty fx taken)
+  (let* ((ms0 (xa-air-opt-loop-ms taken))
+         (sc (vec-ref spec 2))
+         (lanes (vec-ref spec 3))
+         (off (cond
+                ((fx= sc 8)
+                 (if (vec-ref iv 2)
+                   (xa-air-opt-loop-emit ms0 "lv_of" "i64" "l.add" (list xv (list 'imm-i 11)) fx)
+                   (let ((sh (xa-air-opt-loop-emit ms0 "lv_sh" "i64" "l.shl" (list xv (list 'imm-i 3)) fx)))
+                     (xa-air-opt-loop-emit (cdr sh) "lv_of" "i64" "l.add" (list (car sh) (list 'imm-i 11)) fx))))
+                (t
+                 (let ((u (if (vec-ref iv 2)
+                            (xa-air-opt-loop-emit ms0 "lv_vu" "i64" "l.sar" (list xv (list 'imm-i 3)) fx)
+                            (cons xv ms0))))
+                   (xa-air-opt-loop-emit (cdr u) "lv_of" "i64" "l.add" (list (car u) (list 'imm-i 11)) fx)))))
+         (expr (vec-ref spec 7))
+         (res (if (eq (car expr) 'axpy)
+                (let* ((la (xa-air-opt-loop-emit (cdr off) "lv_la" vty "v.load" (list (list 'imm-type vty) (nth 0 msrcs) (car off)) fx))
+                       (lb (xa-air-opt-loop-emit (cdr la) "lv_lb" vty "v.load" (list (list 'imm-type vty) (nth 1 msrcs) (car off)) fx))
+                       (margs (if (nth 4 expr) (list vsc (car la)) (list (car la) vsc)))
+                       (mp (xa-air-opt-loop-emit (cdr lb) "lv_mp" vty "v.mul" margs fx))
+                       (aargs (if (nth 5 expr) (list (car lb) (car mp)) (list (car mp) (car lb)))))
+                  (xa-air-opt-loop-emit (cdr mp) "lv_ad" vty "v.add" aargs fx))
+                (let* ((l0 (nth 2 expr))
+                       (l1 (nth 3 expr))
+                       (o0 (if (eq (car l0) 'vec)
+                             (xa-air-opt-loop-emit (cdr off) "lv_la" vty "v.load" (list (list 'imm-type vty) (nth 0 msrcs) (car off)) fx)
+                             (cons vsc (cdr off))))
+                       (s1 (if (eq (car l0) 'vec) (nth 1 msrcs) (nth 0 msrcs)))
+                       (o1 (if (eq (car l1) 'vec)
+                             (xa-air-opt-loop-emit (cdr o0) "lv_lb" vty "v.load" (list (list 'imm-type vty) s1 (car off)) fx)
+                             (cons vsc (cdr o0)))))
+                  (xa-air-opt-loop-emit (cdr o1) "lv_vr" vty (nth 1 expr) (list (car o0) (car o1)) fx))))
+         (st-ins (xa-air-mk-inst nil "v.store" (list (list 'imm-type vty) mdst (car off) (car res)) nil nil nil))
+         (ms1 (vec (cons st-ins (vec-ref (cdr res) 0)) (vec-ref (cdr res) 1) (vec-ref (cdr res) 2)))
+         (in (xa-air-opt-lv-step-iv xv iv lanes ms1 fx))
+         (args1 (xa-air-opt-lv-set-nth hvars (vec-ref iv 0) (car in) 0 nil)))
+    (xa-air-mk-blk -1 vb-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr in) 0)))
+      (xa-air-opt-loop-jump (list 'blk-ref vh-nm args1)) nil)))
+
+;;; ============================================================================
+;;; 4. Driver
+;;; ============================================================================
+
+;; True when every non-header successor of body blocks `bids` is either in `body` or a terminal `trap` block.
+(def xa-air-opt-lv-closed-or-trap-p (bids h body blocks blkidx)
+  (cond
+    ((null bids) t)
+    ((fx= (car bids) h) (xa-air-opt-lv-closed-or-trap-p (cdr bids) h body blocks blkidx))
+    ((xa-air-opt-lv-refs-in-or-trap-p (xa-air-opt-loop-blk-refs (vec-ref blocks (car bids))) body blocks blkidx)
+     (xa-air-opt-lv-closed-or-trap-p (cdr bids) h body blocks blkidx))
+    (t nil)))
+
+;; True when every block reference targets either a body block or a terminal `trap` block.
+(def xa-air-opt-lv-refs-in-or-trap-p (refs body blocks blkidx)
+  (if (null refs)
+    t
+    (let ((tid (get blkidx (nth 1 (car refs)))))
+      (if (and (numberp tid) (or (has body tid) (xa-air-opt-lv-trap-blk-p tid blocks)))
+        (xa-air-opt-lv-refs-in-or-trap-p (cdr refs) body blocks blkidx)
+        nil))))
+
+;; Attempts 128-bit SIMD auto-vectorization on one canonical unit-stride loop `lp`: returns `(new-fn . vhdr-name)` or nil.
+(def xa-air-opt-lv-try-loop (fn fx lp iv)
+  (let* ((step (if (vec-ref iv 2) 8 1))
+         (hblk (vec-ref (vec-ref fx 0) (vec-ref lp 0)))
+         (closed (xa-air-opt-loop-closed-p (vec-ref lp 2) (vec-ref lp 0) (vec-ref lp 1)
+                   (vec-ref fx 0) (vec-ref fx 1)))
+         (no-map (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "acr-preempt")))
+    (if (not (and (eq (vec-ref iv 8) 'add) (fx= (vec-ref iv 5) step) (xa-air-opt-lv-pure-blk-p hblk)))
+      nil
+      (let ((s1 (if closed (xa-air-opt-lv-match-beq lp iv fx) nil)))
+        (if (not (null s1))
+          (xa-air-opt-lv-emit-beq fn fx lp iv s1)
+          (let ((s2 (if closed (xa-air-opt-lv-match-red-direct lp iv fx) nil)))
+            (if (not (null s2))
+              (xa-air-opt-lv-emit-i64-red fn fx lp iv s2)
+              (let ((s3 (if (or closed (xa-air-opt-lv-closed-or-trap-p (vec-ref lp 2) (vec-ref lp 0) (vec-ref lp 1)
+                                         (vec-ref fx 0) (vec-ref fx 1)))
+                          (xa-air-opt-lv-match-red-chk61 lp iv fx)
+                          nil)))
+                (if (not (null s3))
+                  (xa-air-opt-lv-emit-i64-red fn fx lp iv s3)
+                  (let ((s4 (if (and closed (not no-map)) (xa-air-opt-lv-match-map lp iv fx) nil)))
+                    (if (not (null s4))
+                      (xa-air-opt-lv-emit-map fn fx lp iv s4)
+                      nil)))))))))))
+
+;; Tries vectorization on the headers `hdrs` (inner loops first): returns `(fn done real-p)` or nil.
+(def xa-air-opt-lv-try-hdrs (hdrs fn fx done)
+  (if (null hdrs)
+    nil
+    (let* ((h (car hdrs))
+           (hn (xa-air-blk-name (vec-ref (vec-ref fx 0) h)))
+           (key (cat "vec:" hn))
+           (lp (if (has done key) nil (xa-air-opt-loop-rec h fx)))
+           (iv (if (null lp) nil (xa-air-opt-loop-iv lp fx))))
+      (cond
+        ((has done key) (xa-air-opt-lv-try-hdrs (cdr hdrs) fn fx done))
+        ((null iv) (xa-air-opt-lv-try-hdrs (cdr hdrs) fn fx (put done key t)))
+        ((eq (vec-ref lp 4) 'entry) (list (xa-air-opt-loop-canon-entry fn fx) done nil))
+        (t
+         (let ((r (xa-air-opt-lv-try-loop fn fx lp iv)))
+           (if (or (null r) (not (xa-air-opt-loop-fn-ok-p (car r))))
+             (xa-air-opt-lv-try-hdrs (cdr hdrs) fn fx (put done key t))
+             (let* ((vh (cdr r))
+                    (d1 (put (put (put (put done key t) (cat "vec:" vh) t) (cat "lsr:" vh) t) (cat "unroll:" vh) t)))
+               (list (car r) d1 t)))))))))
+
+;; Runs the 128-bit SIMD auto-vectorization phase until no candidate loop remains or budget `left` is spent:
+;; returns `(fn done count)`.
+(def xa-air-opt-loop-vec-phase (fn done (cnt i64) (left i64))
+  (let ((fx (if (or (fx<= left 0) (fx> (vec-len (xa-air-fn-blocks fn)) 600)) nil (xa-air-opt-loop-fcx fn))))
+    (if (null fx)
+      (list fn done cnt)
+      (let ((r (xa-air-opt-lv-try-hdrs (xa-air-opt-licm-headers (vec-ref fx 4) (vec-ref fx 6) nil) fn fx done)))
+        (if (null r)
+          (list fn done cnt)
+          (xa-air-opt-loop-vec-phase (nth 0 r) (nth 1 r) (if (nth 2 r) (fx+ cnt 1) cnt) (fx- left 1)))))))

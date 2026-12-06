@@ -43,34 +43,34 @@ All six implementations build and run with **zero external packages** (language 
 | `http_ka` | `64` clients x `200` keep-alive reqs = `12,800` reqs | `39129600` | `req/sec`, `p50_us`, `p99_us` |
 | `http_ka_varied` | as `http_ka`, each request with a unique `X-Request-Id` | `39129600` | `req/sec`, `p50_us`, `p99_us` |
 
-## Wave 10 results (median of 5, `W=4`, `9a9203902`)
+## Wave 11 results (median of 5, `W=4`, `9247f4b86`)
 
-Linux x86-64, AMD EPYC Genoa, 166 logical CPUs. The standard runner used normal system scheduling, with four Alien server workers and `GOMAXPROCS=8` for the shared HTTP client. A scratch copy added server and client timeouts without changing the timed code. Node.js ran directly. All **180 samples** across **36 cells** matched their expected checksums with zero failures or skips. See [results.json](results.json) for the measured medians.
+Linux x86-64, AMD EPYC Genoa, 192 logical CPUs (quiet window, load `< 25%` of host capacity). The standard runner used normal system scheduling, with four Alien server workers and `GOMAXPROCS=8` for the shared HTTP client. Node.js ran directly via its resolved `process.execPath` binary. All **180 samples** across **36 cells** matched their expected checksums with zero failures or skips. See [results.json](results.json) for the measured medians.
 
 | Workload | Metric | Alien ACR | Go (`go1.27.3`) | Erlang (`OTP-26`) | Node.js (`v24.19.0`) | C (`pthreads`/`epoll`) | Rust (`std`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pingpong` | ns/hop (wall ms) | **62.01 (12.40)** | 152.25 (30.45) | 212.70 (42.54) | 198.94 (39.79) | 8,555.40 (1,711.08) | 9,410.16 (1,882.03) |
-| `ring` | ns/hop (wall ms) | **129.66 (12.96)** | 191.32 (19.13) | 383.65 (38.36) | 377.57 (37.76) | 19,393.75 (1,939.37) | 20,308.47 (2,030.85) |
-| `fanout` | wall ms / VmHWM KiB (KiB/actor) | **88.64 / 78,352 (1.57)** | 105.84 / 140,916 (2.82) | 274.57 / 196,720 (3.93) | 120.84 / 181,248 (3.62) | 38.18 / 5,316 (5.32), N=1k | 55.77 / 5,372 (5.37), N=1k |
-| `churn` | µs/actor (wall ms) | **0.47 (4.71)** | 0.97 (9.74) | 3.45 (34.55) | 0.67 (6.70) | 24.43 (244.31) | 34.27 (342.69) |
-| `http_ka` | req/s (p50 / p99 µs) | 399,065.9 (113.4 / 317.1) | 180,231.1 (263.5 / 1,403.6) | 191,859.0 (181.9 / 569.6) | 100,592.1 (383.2 / 2,299.6) | 425,332.4 (108.9 / 284.9) | **425,553.9 (87.3 / 263.5)** |
-| `http_ka_varied` | req/s (p50 / p99 µs) | 340,390.9 (123.2 / 413.8) | 177,047.9 (276.8 / 1,386.7) | 180,681.4 (254.3 / 975.2) | 98,555.3 (397.0 / 2,299.3) | 419,162.1 (111.5 / 298.6) | **525,643.5 (85.6 / 269.5)** |
+| `pingpong` | ns/hop (wall ms) | **70.89 (14.17)** | 163.72 (32.74) | 372.46 (74.49) | 157.17 (31.43) | 6,763.33 (1,352.67) | 6,506.57 (1,301.31) |
+| `ring` | ns/hop (wall ms) | **132.72 (13.27)** | 192.46 (19.25) | 523.87 (52.39) | 241.99 (24.20) | 13,690.26 (1,369.03) | 14,173.18 (1,417.32) |
+| `fanout` | wall ms / VmHWM KiB (KiB/actor) | **81.37 / 78,336 (1.57)** | 102.05 / 138,316 (2.77) | 252.91 / 205,968 (4.12) | 95.64 / 180,332 (3.61) | 39.50 / 3,072 (3.07), N=1k | 52.17 / 6,160 (6.16), N=1k |
+| `churn` | µs/actor (wall ms) | **0.46 (4.65)** | 0.96 (9.62) | 3.80 (38.00) | 0.86 (8.63) | 21.13 (211.27) | 22.50 (225.04) |
+| `http_ka` | req/s (p50 / p99 µs) | 472,136.7 (92.8 / 340.0) | 209,357.2 (227.5 / 1,159.4) | 235,666.5 (243.3 / 446.3) | 123,984.2 (346.2 / 2,092.2) | **577,273.0 (75.6 / 222.0)** | 391,190.9 (61.5 / 228.3) |
+| `http_ka_varied` | req/s (p50 / p99 µs) | 420,885.2 (100.1 / 331.9) | 192,608.4 (247.5 / 1,253.7) | 207,886.6 (215.3 / 611.4) | 128,638.1 (313.2 / 2,063.7) | **593,122.6 (75.7 / 252.6)** | 450,494.8 (63.5 / 236.7) |
 
-Alien led the four actor workloads at equal actor counts. Rust had the highest median throughput on both HTTP workloads, with C within 0.06% of Rust on `http_ka`. C and Rust's fan-out timings are not directly comparable with the 50,000-actor arms.
+Alien led all four actor workloads at equal actor counts (and held the lowest memory per actor at `1.57 KiB/actor`), beat Rust (`1.21x`), Erlang (`2.00x`), Go (`2.26x`), and Node.js (`3.81x`) on `http_ka`, and beat Erlang (`2.02x`), Go (`2.19x`), and Node.js (`3.27x`) on `http_ka_varied`, trailing only C `epoll` (and Rust on `http_ka_varied`). C and Rust's fan-out timings are not directly comparable with the 50,000-actor arms.
 
 ### Before and after: Alien medians
 
-| Metric | Before `2c26103e` | After `9a9203902` | Change vs before |
+| Metric | Wave 10 (`9a9203902`) | Wave 11 (`9247f4b86`) | Change vs Wave 10 |
 | --- | ---: | ---: | ---: |
-| `pingpong` ns/hop | 70.97 | 62.01 | -12.63% |
-| `ring` ns/hop | 121.66 | 129.66 | +6.58% |
-| `fanout` ms (50k live) | 76.22 | 88.64 | +16.29% |
-| `fanout` KiB/actor | 1.54 | 1.57 | +1.95% |
-| `churn` µs/actor | 0.46 | 0.47 | +2.17% |
-| `http_ka` req/s | 633,015.4 | 399,065.9 | -36.96% |
-| `http_ka_varied` req/s | n/a | 340,390.9 | n/a |
+| `pingpong` ns/hop | 62.01 | 70.89 | +14.32% |
+| `ring` ns/hop | 129.66 | 132.72 | +2.36% |
+| `fanout` ms (50k live) | 88.64 | 81.37 | -8.20% |
+| `fanout` KiB/actor | 1.57 | 1.57 | 0.00% |
+| `churn` µs/actor | 0.47 | 0.46 | -2.13% |
+| `http_ka` req/s | 399,065.9 | 472,136.7 | +18.31% |
+| `http_ka_varied` req/s | 340,390.9 | 420,885.2 | +23.65% |
 
-These are cross-run comparisons against the previously committed scorecard (`2c26103e`), measured under different host conditions. In a separate affinity check with the same server and client binaries, sharing four cores roughly halved `http_ka` throughput compared with either disjoint core sets or normal scheduling, so this scorecard uses normal scheduling across disjoint server/client cores.
+These are cross-run comparisons against the previously committed Wave 10 scorecard (`9a9203902`). In a separate affinity check with the same server and client binaries, sharing four cores roughly halved `http_ka` throughput compared with either disjoint core sets or normal scheduling, so this scorecard uses normal scheduling across disjoint server/client cores.
 
 ## How to Reproduce
 

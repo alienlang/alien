@@ -76,7 +76,8 @@ def xa_be_a64_peep_blk_live_out(succ_lbls, exit_live, ft_p, next_bid, lbl_m, lin
         elif al_truthy(xa_be_a64_peep_noreturn_trap_p(l)):
             return (m0 | trap_live)
         elif ((not (call_use_m is None)) and (l in call_use_m)):
-            return (m0 | (536346624 | call_use_m.get(l)))
+            v = call_use_m.get(l)
+            return (m0 | (536346624 | (head(v) if pairp(v) else v)))
         else:
             return 536870911
 
@@ -120,7 +121,7 @@ def xa_be_a64_peep_live_prep(rev_blks, lbl_m, trap_live, call_use_m, acc):
         sl = (None if (succ_lbls is None) else head(succ_lbls))
         tbid0 = (None if (sl is None) else lbl_m.get(sl))
         tgt_bid = (-1 if (tbid0 is None) else tbid0)
-        const_out = (exit_live if ((sl is None) or (not (tbid0 is None))) else ((exit_live | trap_live) if al_truthy(xa_be_a64_peep_noreturn_trap_p(sl)) else ((exit_live | (536346624 | call_use_m.get(sl))) if ((not (call_use_m is None)) and (sl in call_use_m)) else 536870911)))
+        const_out = (exit_live if ((sl is None) or (not (tbid0 is None))) else ((exit_live | trap_live) if al_truthy(xa_be_a64_peep_noreturn_trap_p(sl)) else ((lambda v: (exit_live | (536346624 | (head(v) if pairp(v) else v))))(call_use_m.get(sl)) if ((not (call_use_m is None)) and (sl in call_use_m)) else 536870911)))
         return xa_be_a64_peep_live_prep(tail(rev_blks), lbl_m, trap_live, call_use_m, cons([bid, bu, nkill, ft_bid, tgt_bid, const_out], acc))
 
 # Perform one backward sweep over pre-resolved block summaries `lsums` without re-querying `lbl-m`/`call-use-m`.
@@ -2303,6 +2304,7 @@ def xa_be_a64_peep_loop_latch(xs, hdr, exit_lbl, fuel, rev_body):
             return cons(rev_body, rest)
         elif (al_eq(op, sym("align8")) or
             al_eq(op, sym("align16")) or
+            al_eq(op, sym("align32")) or
             al_eq(op, sym("zeros")) or
             al_eq(op, sym("u64-lbl")) or
             al_eq(op, sym("addr")) or
@@ -2652,8 +2654,11 @@ def xa_be_a64_fn_layout_loop_ext(forms, pos, vbase, pending, ltbl, fn_gtbl, sdef
         op = head(form)
         if al_eq(op, sym("lbl")):
             return xa_be_a64_fn_layout_loop_ext(tail(forms), pos, vbase, cons(head(tail(form)), pending), ltbl, fn_gtbl, sdefs, fn_str_lbls)
-        elif (al_eq(op, sym("align8")) or al_eq(op, sym("align16"))):
-            pad = xa_be_a64_align_pad(pos, (16 if al_eq(op, sym("align16")) else 8))
+        elif (al_eq(op, sym("align8")) or al_eq(op, sym("align16")) or al_eq(op, sym("align32"))):
+            pad = xa_be_a64_align_pad(
+                pos,
+                (32 if al_eq(op, sym("align32")) else (16 if al_eq(op, sym("align16")) else 8))
+            )
             return xa_be_a64_fn_layout_loop_ext(tail(forms), al_wrap((pos + pad)), vbase, pending, ltbl, fn_gtbl, sdefs, fn_str_lbls)
         elif al_eq(op, sym("zeros")):
             cnt = head(tail(form))
@@ -2683,8 +2688,11 @@ def xa_be_a64_fn_layout_loop(forms, pos, vbase, pending, ltbl, fn_gtbl, sdefs):
         op = head(form)
         if al_eq(op, sym("lbl")):
             return xa_be_a64_fn_layout_loop(tail(forms), pos, vbase, cons(nth(1, form), pending), ltbl, fn_gtbl, sdefs)
-        elif (al_eq(op, sym("align8")) or al_eq(op, sym("align16"))):
-            pad = xa_be_a64_align_pad(pos, (16 if al_eq(op, sym("align16")) else 8))
+        elif (al_eq(op, sym("align8")) or al_eq(op, sym("align16")) or al_eq(op, sym("align32"))):
+            pad = xa_be_a64_align_pad(
+                pos,
+                (32 if al_eq(op, sym("align32")) else (16 if al_eq(op, sym("align16")) else 8))
+            )
             return xa_be_a64_fn_layout_loop(tail(forms), al_wrap((pos + pad)), vbase, pending, ltbl, fn_gtbl, sdefs)
         elif al_eq(op, sym("zeros")):
             cnt = nth(1, form)
@@ -2796,8 +2804,11 @@ def xa_be_a64_fn_encode_loop_env(forms, pos, fenv, acc, rels, widx):
         __xar_case_k = op
         if al_equal(__xar_case_k, sym("lbl")):
             return xa_be_a64_fn_encode_loop_env(tail(forms), pos, fenv, acc, rels, widx)
-        elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")):
-            pad = xa_be_a64_align_pad(pos, (16 if al_eq(op, sym("align16")) else 8))
+        elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")) or al_equal(__xar_case_k, sym("align32")):
+            pad = xa_be_a64_align_pad(
+                pos,
+                (32 if al_eq(op, sym("align32")) else (16 if al_eq(op, sym("align16")) else 8))
+            )
             nw = (pad >> 2)
             return xa_be_a64_fn_encode_loop_env(tail(forms), al_wrap((pos + pad)), fenv, xa_be_a64_push_nop_words(nw, acc), rels, al_wrap((widx + nw)))
         elif al_equal(__xar_case_k, sym("zeros")):
@@ -2957,11 +2968,11 @@ def xa_be_a64_stream_add_fn_ir(forms, vbase, sst):
         enc = xa_be_a64_fn_encode_loop(wforms, pos, vbase, ltbl, gtbl1, acc, rels, widx)
         return [end_pos, gtbl1, nth(0, enc), nth(1, enc), nth(2, enc), sdefs1]
 
-# Pad a streaming code chunk to 16-byte alignment with NOPs and pack its words into an `i64-vec`.
+# Pad a streaming code chunk to 32-byte alignment with NOPs and pack its words into an `i64-vec`.
 def xa_be_a64_stream_finish_chunk(sst):
     cpos0 = nth(0, sst)
     acc0 = nth(2, sst)
-    cpad = xa_be_a64_align_pad(cpos0, 16)
+    cpad = xa_be_a64_align_pad(cpos0, 32)
     nw = al_div(cpad, 4)
     cpos = (cpos0 + cpad)
     acc1 = xa_be_a64_push_nop_words(nw, acc0)
@@ -3072,7 +3083,7 @@ def xa_be_a64_par_merge_packed_bss(code_chunks, data_forms, bss_size, jit_note_p
 # jit-note-p data-vaddr)`, elf being the packed `(total-bytes . chunks)` image; `-g` builds read the layout from it.
 def xa_be_a64_par_merge_packed_parts(code_chunks, data_forms, bss_size, jit_note_p, rt_bss_size, rt_bss_labels):
     vbase = 4194304
-    code_off = (xa_elf_air_jit_code_off() if al_truthy(jit_note_p) else 176)
+    code_off = (xa_elf_air_jit_code_off() if al_truthy(jit_note_p) else xa_elf_code_off())
     sh = xa_be_a64_shift_chunks_loop(code_chunks, code_off, vbase, {}, None)
     code_end = nth(0, sh)
     tbl1 = nth(1, sh)
@@ -3093,11 +3104,14 @@ def xa_be_a64_par_merge_packed_parts(code_chunks, data_forms, bss_size, jit_note
     r0 = xa_be_a64_push_ehdr(entry, (3 if al_truthy(jit_note_p) else 2), None)
     r1 = xa_be_a64_push_phdr(5, 0, vbase, code_end, code_end, 65536, r0)
     r2 = xa_be_a64_push_phdr(6, data_off, data_vaddr, data_sz, dmemsz, 65536, r1)
-    r2b = (xa_push_air_jit_note_raw(vbase, ("A64_AIR_" + "JIT_V01"), r2) if al_truthy(jit_note_p) else r2)
+    r2b = xa_push_zeros_raw(
+        xa_elf_hdr_pad(code_off, (272 if al_truthy(jit_note_p) else 176)),
+        (xa_push_air_jit_note_raw(vbase, ("A64_AIR_" + "JIT_V01"), r2) if al_truthy(jit_note_p) else r2)
+    )
     r3 = xa_be_a64_push_resolved_chunks(placed, tbl3, r2b)
     gap = (data_off - code_end)
     r4 = xa_push_zeros_raw(gap, r3)
-    r5 = xa_be_a64_encode_loop(data_forms, 0, data_vaddr, tbl3, r4)
+    r5 = xa_be_a64_encode_loop_ex(data_forms, 0, data_vaddr, tbl3, None, r4)
     tot_bytes = (data_off + data_sz)
     return [cons(tot_bytes, reverse(r5)), tbl3, code_end, data_off, data_sz, dmemsz, jit_note_p, data_vaddr]
 
@@ -3195,7 +3209,8 @@ def xa_be_a64_emit_raw_elf_nfs(nfs):
 # Test support for tests/run_air_m5a_selftest.aln: compile the privileged `(air-module ...)` form that heads `forms`
 # (full RA, or the fast RA after a leading `(fast-ra)` form) and emit a raw ELF of the remaining raw driver forms
 # (which define `_start`) followed by the compiled code, which skips the raw-form normalization (its
-# `movz`/`movk` operands are already internal). Raises on a parse or compile error.
+# `movz`/`movk` operands are already internal) and the module data records (f64 constant pools). Raises on a parse or
+# compile error.
 def xa_be_a64_emit_air_raw_elf(forms):
     fast_p = al_equal(head(forms), [sym("fast-ra")])
     fs = (tail(forms) if al_truthy(fast_p) else forms)
@@ -3210,6 +3225,9 @@ def xa_be_a64_emit_air_raw_elf(forms):
     else:
         return xa_be_a64_emit_raw_elf_nfs(xa_append_fast(
             xa_be_a64_norm_raw_forms(tail(fs), None),
-            xa_be_a64_neon_cat_irs(nth(0, tail(cr)), None)
+            xa_append_fast(
+                xa_be_a64_neon_cat_irs(nth(0, tail(cr)), None),
+                xa_be_a64_x86data_to_a64_loop(reverse(xa_cmod_xcmdata(nth(1, tail(cr)))), None)
+            )
         ))
 

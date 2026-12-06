@@ -115,7 +115,7 @@
          (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
     (vec (at res 0) (at res 1) (at res 2) ms)))
 
-;; Stage 1: Verify build/alien --help + end-to-end --acr compile & run on t01, and xa-acr-selftest-all.
+;; Stage 1: Verify the CLI, runtime/verifier self-tests, and the module-importing jump-table regression.
 (def- run-stage-selftests ((tly Tally) (acr-comp str) (alien-cli str) (work-dir str) (verbose bool)) -> Tally (!io !fs-ro !exec)
   (let* ((tly1 (cond
                  ((or (null alien-cli) (not (sh/exec-p alien-cli)))
@@ -150,13 +150,14 @@
          (t0 (sys-time-ns))
          (sr (sh/exec-timeout 90 nil (list acr-comp "--call" "xa-acr-selftest-all") ""))
          (t1 (sys-time-ns))
-         (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
-    (if (fx= (at sr 0) 0)
-      (progn
-        (if verbose (print (cat "       selftest stdout: " (s/rstrip-nl (at sr 1)))) nil)
-        (record-pass tly1 (cat "ACR selftest (xa-acr-selftest-all) [" (str ms) " ms]")))
-      (record-fail tly1 "ACR selftest (xa-acr-selftest-all)"
-        (cat "rc=" (str (at sr 0)) " " (short-diag (at sr 1) (at sr 2)))))))
+         (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
+         (tly2 (if (fx= (at sr 0) 0)
+                 (progn
+                   (if verbose (print (cat "       selftest stdout: " (s/rstrip-nl (at sr 1)))) nil)
+                   (record-pass tly1 (cat "ACR selftest (xa-acr-selftest-all) [" (str ms) " ms]")))
+                 (record-fail tly1 "ACR selftest (xa-acr-selftest-all)"
+                   (cat "rc=" (str (at sr 0)) " " (short-diag (at sr 1) (at sr 2)))))))
+    (run-one-lib-fixture-matrix tly2 acr-comp alien-cli work-dir "t_w11a_cfg_http_tls" verbose t)))
 
 ;; Run scheduler-model-test.aln under alien-run for one optimization tier (O1 or O2).
 (def- run-one-model-tier ((tly Tally) (alien-run str) (stock-comp str) (stock-cli str) (o2-p bool)) -> Tally (!io !fs-ro !exec)
@@ -855,6 +856,7 @@
                                  "t_r28_acr_idle_reclaim"
                                  "t_r16_acr_madvise_inward"
                                  "t_w9d_cblk_msg_leak"
+                                 "t_w11b_scale_wake_n4"
                                  "t_w9b_runtime_perf"
                                  "t_w9a_sched_chain"
                                  "t_r48_acr_pfold_tree_spawn_args"
@@ -891,6 +893,7 @@
                                     "t_w8h_obs_engine_restart"
                                     "t38_acr_quic_h3"
                                     "t63_acr_quic_rfc9001"
+                                    "t64_acr_quic_pq_hw_aead"
                                     "t_r79_quic_reasm_dos"
                                     "t_r82_quic_ack_dos"
                                     "t_r76_h3_conn_budget"
@@ -906,6 +909,7 @@
                                     "t48_acr_http_fastpath"
                                     "t53_acr_tls_crypto_perf"
                                     "t62_acr_hw_aead_tls_psk"
+                                    "t63_acr_tls_aes256_mldsa_pq"
                                     "t55_acr_proto_hotpath"
                                     "t57_acr_wire_raft_perf"
                                     "t_hunt_acr_w3"
@@ -930,7 +934,10 @@
                                     "t_r66_h2_pool_big_body"
                                     "t_r23_pubsub_monitor_churn"
                                     "t_r12_acr_perf_ws"
-                                    "t_r12_acr_net_sup_cluster"))
+                                    "t_r12_acr_net_sup_cluster"
+                                    "t_w11e_grpc_bidi_health"
+                                    "t_w11e_http_pool_psk"
+                                    "t_w11e_raft_wal_membership"))
              (strict-p (get opts "strict"))
              (t0 (mk-tally))
              (t1 (run-stage-selftests t0 acr-comp stock-cli work-dir verbose))

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 134 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 135 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1547,10 +1547,28 @@ def xa_air_opt_kb_tag_test_p(insts: list[Any], i: int, v):
         )
     )
 
+# Single-step abstract value of SSA operand v from its global defining instruction in valtbl/blocks (used when the
+# local near-def window misses a cross-block definition such as a masked slice index checked in a later block).
+def xa_air_opt_kb_def_av(v, valtbl, blocks):
+    d = xa_air_opt_kb_def_of(v, valtbl, blocks)
+    if (d is None):
+        return None
+    else:
+        op = head(d)
+        args = xa_air_inst_args(tail(d))
+        if (al_equal(op, "l.and") or
+            al_equal(op, "l.shr") or
+            al_equal(op, "l.sar") or
+            al_equal(op, "l.zext") or
+            al_equal(op, "l.sext")):
+            return xa_air_opt_kb_xfer(op, args, {}, {}, {}, valtbl)
+        else:
+            return None
+
 # True for an integer comparison insts[i] against an immediate that the near abstract value of its other operand
-# (a mask, shift, extension or arithmetic result computed just before it, possibly through a re-tag pair) already
-# decides, so the walk will fold it.
-def xa_air_opt_kb_cmp_decided_p(opstr, insts: list[Any], i: int, valtbl):
+# (a mask, shift, extension or arithmetic result computed just before it, or its cross-block defining instruction)
+# already decides, so the walk will fold it.
+def xa_air_opt_kb_cmp_decided_p(opstr, insts: list[Any], i: int, valtbl, blocks):
     args = xa_air_inst_args(al_vec_ref(insts, i))
     return (
         (
@@ -1563,14 +1581,17 @@ def xa_air_opt_kb_cmp_decided_p(opstr, insts: list[Any], i: int, valtbl):
                                     (
                                         lambda v:
                                             (
-                                                lambda av:
+                                                lambda av0:
                                                     (
-                                                        lambda k:
+                                                        lambda av:
                                                             (
-                                                                al_bool((not (av is None))) and
-                                                                al_bool((not ((xa_air_opt_kb_cmp(opstr, av, k) if al_truthy(imm_b) else xa_air_opt_kb_cmp(opstr, k, av)) is None)))
-                                                            )
-                                                    )((None if (av is None) else xa_air_opt_kb_opnd((b if al_truthy(imm_b) else a), {})))
+                                                                lambda k:
+                                                                    (
+                                                                        al_bool((not (av is None))) and
+                                                                        al_bool((not ((xa_air_opt_kb_cmp(opstr, av, k) if al_truthy(imm_b) else xa_air_opt_kb_cmp(opstr, k, av)) is None)))
+                                                                    )
+                                                            )((None if (av is None) else xa_air_opt_kb_opnd((b if al_truthy(imm_b) else a), {})))
+                                                    )((av0 if ((not (av0 is None)) or (v is None)) else xa_air_opt_kb_def_av(v, valtbl, blocks)))
                                             )((
                                                     None
                                                     if ((v is None) or al_truthy(xa_air_opt_kb_tag_test_p(insts, i, v)))
@@ -1650,7 +1671,7 @@ def xa_air_opt_kb_scan_insts(insts: list[Any], i: int, n: int, valtbl, blocks, f
                     al_truthy(xa_air_opt_kb_link_shape_p(opstr, xa_air_inst_args(ins))) and
                     al_truthy(xa_air_opt_kb_chain_p(insts, i, xa_air_inst_args(ins)))) or
                 (al_truthy(xa_air_opt_kb_cmp_op_p(opstr, c2)) and
-                    al_truthy(xa_air_opt_kb_cmp_decided_p(opstr, insts, i, valtbl))))):
+                    al_truthy(xa_air_opt_kb_cmp_decided_p(opstr, insts, i, valtbl, blocks))))):
             return xa_air_opt_kb_scan_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, (flags | 1))
         else:
             return xa_air_opt_kb_scan_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, flags)
