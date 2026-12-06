@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 172 fns, 0 structs | 90 effectful]
+// [Alien pure view (js) | 174 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2796,8 +2796,8 @@ function xrtFmtCheckBenchFiles() {
     "bench/ddg/run.aln",
     "bench/slam/alien_arm.aln",
     "bench/slam/run.aln",
-    "bench/ann/alien_arm.aln",
-    "bench/ann/run.aln"
+    "bench/control/alien_arm.aln",
+    "bench/control/run.aln"
   ];
 }
 
@@ -3066,7 +3066,9 @@ function xrtFmtCheckTestFiles() {
     "tests/exp_jsonschema_hostile_test.aln",
     "tests/exp_jsonschema_regress_test.aln",
     "tests/exp_datalog_test.aln",
-    "tests/exp_datalog_hostile_test.aln"
+    "tests/exp_datalog_hostile_test.aln",
+    "tests/exp_control_test.aln",
+    "tests/exp_control_edge_test.aln"
   ];
 }
 
@@ -3150,9 +3152,9 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
   ];
 }
 
-/** Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order. */
+/** Build Wave 1 exp-* jobs (first half) to stay under the 150-LOC function cap. */
 // local
-function xrtWave1ExpJobs(repo, envS, wd) {
+function xrtWave1ExpJobsA(repo, envS, wd) {
   return [
     xrtCmdJob("exp-pkg-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pkg"]), envS, wd, null),
     xrtCmdJob("exp-fs-safe-test", "", xrtAlnScript(repo, "tests/run_exp_fs_safe_test.aln", null), envS, wd, null),
@@ -3202,7 +3204,14 @@ function xrtWave1ExpJobs(repo, envS, wd) {
     xrtCmdJob("exp-sqlite-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sqlite"]), envS, wd, null),
     xrtCmdJob("exp-git-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["git"]), envS, wd, null),
     xrtCmdJob("exp-flatbuffers-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["flatbuffers"]), envS, wd, null),
-    xrtCmdJob("exp-cheb-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cheb"]), envS, wd, null),
+    xrtCmdJob("exp-cheb-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cheb"]), envS, wd, null)
+  ];
+}
+
+/** Build Wave 1 exp-* jobs (second half) to stay under the 150-LOC function cap. */
+// local
+function xrtWave1ExpJobsB(repo, envS, wd) {
+  return [
     xrtCmdJob("exp-stats-trees-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["stats", "trees"]), envS, wd, null),
     xrtCmdJob("exp-cfd-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cfd"]), envS, wd, null),
     xrtCmdJob("exp-combopt-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["combopt"]), envS, wd, null),
@@ -3249,12 +3258,17 @@ function xrtWave1ExpJobs(repo, envS, wd) {
     xrtCmdJob("exp-prob-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["prob"]), envS, wd, null),
     xrtCmdJob("exp-quant-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["quant"]), envS, wd, null),
     xrtCmdJob("exp-html5-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["html5"]), envS, wd, null),
-    xrtCmdJob("exp-prob-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["prob"]), envS, wd, null),
-    xrtCmdJob("exp-quant-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["quant"]), envS, wd, null),
     xrtCmdJob("exp-jsonschema-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["jsonschema"]), envS, wd, null),
     xrtCmdJob("exp-datalog-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["datalog"]), envS, wd, null),
-    xrtCmdJob("exp-slam-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["slam"]), envS, wd, null)
+    xrtCmdJob("exp-slam-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["slam"]), envS, wd, null),
+    xrtCmdJob("exp-control-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["control"]), envS, wd, null)
   ];
+}
+
+/** Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order. */
+// local
+function xrtWave1ExpJobs(repo, envS, wd) {
+  return append(xrtWave1ExpJobsA(repo, envS, wd), xrtWave1ExpJobsB(repo, envS, wd));
 }
 
 /** Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order. */
