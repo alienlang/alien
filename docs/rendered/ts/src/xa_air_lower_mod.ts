@@ -4150,7 +4150,7 @@ export function xaAirLSaccRgOkP(rgs: unknown): unknown {
 
 /**
  * Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
- * `p` (the builtin, unshadowed by a definition of that name), else nil.
+ * `p` (the builtin, unshadowed by a definition or the parameter of that name) with a fixnum literal `k`, else nil.
  */
 export function xaAirLSaccBodySlot(params: unknown, body: unknown, fnSigs: unknown): unknown {
   if (((!pairp(params)) || (!(tail(params) === null)) || (!pairp(body)) || (!(tail(body) === null)))) {
@@ -4162,8 +4162,10 @@ export function xaAirLSaccBodySlot(params: unknown, body: unknown, fnSigs: unkno
       symbolp(head(e)) &&
       symbolp(nth(1n, e)) &&
       al_eq(nth(1n, e), head(params)) &&
+      (!(al_eq(head(e), head(params)))) &&
       numberp(nth(2n, e)) &&
-      (!(f64p(nth(2n, e)))))) {
+      (!(f64p(nth(2n, e)))) &&
+      al_truthy(xaAirLFixnumFits(nth(2n, e))))) {
       const hn = symbolToString(head(e));
       if (((al_equal(hn, "vec-ref") && (!(al_truthy(xaSbHasP(hn, fnSigs))))) ||
         (al_truthy(xaBiAliasP(hn)) && al_equal(xaBiName(hn), "vec-ref")))) {
