@@ -1143,7 +1143,7 @@ def xa_air_rt_w2p_lock_part_04():
                     [sym("store"), sym("i64"), sym("pp"), 24, sym("head")],
                     [sym("call-void"), "rt_rem_slot", [sym("+"), sym("p"), 8], [sym("val->i64"), sym("nm")]],
                     [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("slot_a")], 0, sym("p")],
-                    [sym("tc-store"), sym("weak-sym-dirty"), [sym("or"), [sym("tc-load"), sym("weak-sym-dirty")], 1]],
+                    [sym("call-void"), "rt_w2p_sym_young", sym("bkt")],
                     [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 3]]]
                 ]
             ]
@@ -1408,7 +1408,7 @@ def xa_air_rt_w2p_lock_part_05():
                             ]
                         ],
                         [sym("tc-store"), sym("weak-sym-head"), 0],
-                        [sym("tc-store"), sym("weak-sym-dirty"), 0]
+                        [sym("call-void"), "rt_w2p_sym_young_clear"]
                     ],
                     [
                         sym("let"),

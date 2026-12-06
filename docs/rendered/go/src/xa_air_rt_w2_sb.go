@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 32 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 34 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -6772,6 +6772,282 @@ func xaAirRtW2sPoolRoutines() any {
 	return xaAirRtW2sConcat([]any{xaAirRtW2sPoolPart01(), xaAirRtW2sPoolPart02()})
 }
 
+// Returns the soft main-nursery huge-page routines: the soft young space of a program that stays small keeps 4 KiB
+// pages instead of faulting a partly used 2 MiB page past the hinted boundary of the main nursery reservation.
+func xaAirRtW2sNurseryThpRoutines() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_w2s_nursery_soft_init",
+			[]any{
+				[]any{alSym("base"), alSym("i64")},
+				[]any{alSym("nb"), alSym("i64")},
+				[]any{alSym("nsz"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{
+						alSym("e"),
+						alSym("i64"),
+						[]any{alSym("+"), alSym("nb"), []any{alSym("call"), "rt_w1s_nursery_soft0", alSym("nsz")}},
+					},
+					[]any{
+						alSym("thp"),
+						alSym("i64"),
+						[]any{alSym("and"), []any{alSym("+"), alSym("base"), 4194303}, -2097152},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{alSym("u<="), alSym("e"), alSym("thp")},
+						[]any{alSym("u>="), alSym("e"), []any{alSym("+"), alSym("nb"), alSym("nsz")}},
+					},
+					[]any{alSym("ret"), alSym("e")},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("u>="), alSym("thp"), []any{alSym("+"), alSym("nb"), 65536}},
+					[]any{alSym("ret"), alSym("thp")},
+				},
+				[]any{
+					alSym("call-void"),
+					"rt_w2s_thp_advise",
+					[]any{alSym("and"), []any{alSym("+"), alSym("nb"), 2097151}, -2097152},
+					[]any{alSym("and"), []any{alSym("+"), alSym("e"), 2097151}, -2097152},
+					15,
+				},
+				[]any{alSym("ret"), alSym("e")},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_w2s_thp_advise",
+			[]any{
+				[]any{alSym("lo"), alSym("i64")},
+				[]any{alSym("hi"), alSym("i64")},
+				[]any{alSym("advice"), alSym("i64")},
+			},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("impl"),
+				[]any{
+					alSym("linux-kernel"),
+					[]any{
+						alSym("let"),
+						[]any{[]any{alSym("tcb"), alSym("i64"), []any{alSym("tc-load"), alSym("base")}}},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym("u<"), alSym("lo"), alSym("hi")},
+								[]any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+								[]any{
+									alSym("=="),
+									[]any{
+										alSym("load"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tcb"), 122888}},
+										0,
+									},
+									0,
+								},
+								[]any{
+									alSym("=="),
+									[]any{
+										alSym("load"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tcb"), 123000}},
+										0,
+									},
+									0,
+								},
+								[]any{
+									alSym("=="),
+									[]any{
+										alSym("load"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_opt_sbworker"}},
+										0,
+									},
+									0,
+								},
+							},
+							[]any{
+								alSym("sys-void"),
+								alSym("madvise"),
+								alSym("lo"),
+								[]any{alSym("-"), alSym("hi"), alSym("lo")},
+								alSym("advice"),
+							},
+						},
+					},
+				},
+				[]any{alSym("portable"), []any{alSym("ret")}},
+			},
+		},
+	}
+}
+
+// Returns the static quote image prefault routines that a program's `xa-qs-prefault-ir` / `xa_qs_chk` stubs call.
+func xaAirRtW2sQsPrefaultRoutines() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_w2s_qs_prefault",
+			[]any{
+				[]any{alSym("pf"), alSym("i64")},
+				[]any{alSym("lo"), alSym("i64")},
+				[]any{alSym("hi"), alSym("i64")},
+			},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("or"),
+					[]any{
+						alSym("!="),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_opt_sbworker"}},
+							0,
+						},
+						0,
+					},
+					[]any{
+						alSym("!="),
+						[]any{alSym("call"), "rt_w1s_env_flag1", []any{alSym("data"), "rt_d_w1s_env_noprefault"}, 18},
+						0,
+					},
+				},
+				[]any{alSym("ret")},
+			},
+			[]any{
+				alSym("store"),
+				alSym("i64"),
+				[]any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("tc-load"), alSym("base")}, 176}},
+				0,
+				1,
+			},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{
+						alSym("rb"),
+						alSym("i64"),
+						[]any{
+							alSym("load-acq"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_nur_rsv_base"}},
+							0,
+						},
+					},
+					[]any{
+						alSym("re"),
+						alSym("i64"),
+						[]any{
+							alSym("load-acq"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_nur_rsv_end"}},
+							0,
+						},
+					},
+					[]any{alSym("start"), alSym("i64"), []any{alSym("+"), alSym("rb"), 524288}},
+					[]any{
+						alSym("e0"),
+						alSym("i64"),
+						[]any{
+							alSym("+"),
+							[]any{
+								alSym("+"),
+								alSym("rb"),
+								[]any{alSym("call"), "rt_w1s_nursery_soft0", []any{alSym("tc-load"), alSym("nursery-size")}},
+							},
+							1048576,
+						},
+					},
+					[]any{
+						alSym("e1"),
+						alSym("i64"),
+						[]any{alSym("if"), []any{alSym("u<"), alSym("e0"), alSym("re")}, alSym("e0"), alSym("re")},
+					},
+					[]any{
+						alSym("end"),
+						alSym("i64"),
+						[]any{
+							alSym("if"),
+							[]any{alSym("u<"), []any{alSym("+"), alSym("start"), 67108864}, alSym("e1")},
+							[]any{alSym("+"), alSym("start"), 67108864},
+							alSym("e1"),
+						},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("and"),
+						[]any{alSym("!="), alSym("rb"), 0},
+						[]any{alSym("u<"), alSym("start"), alSym("end")},
+						[]any{alSym("=="), []any{alSym("call"), "rt_w1s_init_code_span"}, 0},
+					},
+					[]any{alSym("call-void"), "rt_w1s_helper_spawn", 1, alSym("start"), alSym("end")},
+				},
+			},
+			[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("pf")}, 0, 1},
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("call"), "rt_w1s_compile_run_p"}, 0},
+				[]any{alSym("call-void"), "rt_w2s_qs_pf_kick", alSym("pf"), alSym("lo"), alSym("hi")},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_w2s_qs_pf_kick",
+			[]any{
+				[]any{alSym("pf"), alSym("i64")},
+				[]any{alSym("lo"), alSym("i64")},
+				[]any{alSym("hi"), alSym("i64")},
+			},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("and"),
+					[]any{
+						alSym("=="),
+						[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("pf")}, 0},
+						1,
+					},
+					[]any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				},
+				[]any{
+					alSym("let-mv"),
+					[]any{[]any{alSym("old"), alSym("i64")}, []any{alSym("ok"), alSym("b1")}},
+					[]any{alSym("cas"), alSym("i64"), []any{alSym("i64->ptr"), alSym("pf")}, 0, 1, 2},
+					[]any{
+						alSym("if"),
+						[]any{alSym("=="), alSym("old"), 1},
+						[]any{alSym("call-void"), "rt_w1s_helper_spawn", 1, alSym("lo"), alSym("hi")},
+					},
+				},
+			},
+			[]any{alSym("ret")},
+		},
+	}
+}
+
 // Public export concatenating all Wave 2 Sandbox Alien-S v2 routine groups for AIR runtime assembly.
 // Groups guard, jev, and sb live in xa_air_rt_w2_sb_iso.aln; the rest live here.
 func xaAirRtW2sRoutines() any {
@@ -6785,6 +7061,8 @@ func xaAirRtW2sRoutines() any {
 				xaAirRtW2sIsoCodecRoutines(),
 				xaAirRtW2sIsoRoutines(),
 				xaAirRtW2sPoolRoutines(),
+				xaAirRtW2sNurseryThpRoutines(),
+				xaAirRtW2sQsPrefaultRoutines(),
 			},
 		),
 		nil,

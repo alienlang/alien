@@ -612,7 +612,7 @@ xa_air_rt_w1s_rt_gc_run_path_b_form() ->
                         ['tc-store', 'old-alt-end', 0]
                     ]
                 ],
-                ['set!', ne, [call, "rt_w1s_nursery_soft_end", ns, ne]],
+                ['set!', ne, [call, "rt_w1s_nursery_next_end", ns, ne, ['-', new_ob, scan_s]]],
                 ['tc-store', 'nursery-end', ne],
                 ['hp-set', ns],
                 ['hl-set', ne],
@@ -2536,9 +2536,9 @@ xa_air_rt_w1s_gc_arena_routines_b_part_06() ->
                                 'let*',
                                 [
                                     [bkts, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0]],
-                                    [bend, i64, ['+', bkts, 131072]],
+                                    [bend, i64, ['if', ['!=', is_maj, 0], ['+', bkts, 131072], bkts]],
                                     [bp, i64, bkts],
-                                    [any_surv, i64, 0]
+                                    [any_surv, i64, [call, "rt_w2p_sym_sweep_table", ns, nsz, os, osz, is_maj]]
                                 ],
                                 [
                                     while,
@@ -3967,10 +3967,10 @@ xa_air_rt_w1s_gc_arena_routines_b_part_14() ->
                 ['tc-store', 'gc-bytes-alloc', ['+', ['tc-load', 'gc-bytes-alloc'], ['-', cur, ns]]],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0, nb],
                 ['tc-store', 'nursery-start', nb],
-                ['tc-store', 'nursery-end', ['+', nb, nsz]],
+                ['tc-store', 'nursery-end', [call, "rt_w2s_nursery_soft_init", ns, nb, nsz]],
                 ['hp-set', nb],
-                ['hl-set', ['+', nb, nsz]],
-                ['tc-store', 'weak-sym-dirty', 0],
+                ['hl-set', ['tc-load', 'nursery-end']],
+                ['call-void', "rt_w2p_sym_young_clear"],
                 [ret, 1]
             ]
         ]
@@ -4223,7 +4223,7 @@ xa_air_rt_w1s_gc_arena_routines_b_part_15() ->
                                 ],
                                 ['set!', bp, ['+', bp, 8]]
                             ],
-                            ['if', ['==', has_heap_sym, 0], ['tc-store', 'weak-sym-dirty', 0]]
+                            ['if', ['==', has_heap_sym, 0], ['call-void', "rt_w2p_sym_young_clear"]]
                         ]
                     ]
                 ],

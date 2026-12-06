@@ -1159,7 +1159,7 @@ func xaAirRtPalLibThreadContexts() any {
 				},
 				[]any{
 					alSym("let"),
-					[]any{[]any{alSym("tab"), alSym("i64"), []any{alSym("call"), "rt_pal_mmap_anon_raw", 131072}}},
+					[]any{[]any{alSym("tab"), alSym("i64"), []any{alSym("call"), "rt_pal_mmap_anon_raw", 135168}}},
 					[]any{
 						alSym("if"),
 						[]any{alSym("or"), []any{alSym("<="), alSym("tab"), 0}, []any{alSym("u>"), alSym("tab"), -4096}},
@@ -1234,7 +1234,7 @@ func xaAirRtPalLibInitAndRollback() any {
 			},
 			[]any{
 				alSym("let"),
-				[]any{[]any{alSym("tab"), alSym("i64"), []any{alSym("call"), "rt_pal_mmap_anon_raw", 131072}}},
+				[]any{[]any{alSym("tab"), alSym("i64"), []any{alSym("call"), "rt_pal_mmap_anon_raw", 135168}}},
 				[]any{
 					alSym("if"),
 					[]any{alSym("or"), []any{alSym("<="), alSym("tab"), 0}, []any{alSym("u>"), alSym("tab"), -4096}},
@@ -1322,7 +1322,7 @@ func xaAirRtPalLibInitAndRollback() any {
 									0,
 									0,
 								},
-								[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("sb"), 131072},
+								[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("sb"), 135168},
 							},
 						},
 					},
