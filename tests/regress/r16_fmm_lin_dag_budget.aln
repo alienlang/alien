@@ -1,0 +1,91 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; The memory-recurrence gate of l.fmin/l.fmax fusion (xa-air-opt-l-fmm-mem-carried-p) reads affine store and load
+;; offsets. Unmemoized, the shared 24-deep index DAG of dag-stores (a_k = a_{k-1} + b_{k-1}, b_k = a_{k-1} - b_{k-1})
+;; cost about 2^24 operand visits per store, seconds per function; one memo per query makes it linear. Terms are
+;; also kept below 2^28: with 2^40, wrap-fmm's `(fx* i 2^30)` shifted left by 28 wrapped to 0 mod 2^61, its store
+;; looked like v[i] written after v[i-1] was read, and the max kept its branch. `--emit-air-l -O2` of this file must
+;; finish well within 1.5 s (about 25 ms when linear) and fuse wrap-fmm's max into l.fmax.
+
+;; Stores max(v[i], v[i+1]) at 12 indices of a shared 24-deep fx+/fx- DAG over i (compiled, never run).
+(def dag-stores ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n)
+    v
+    (let* ((p (f64-vec-ref v i)) (q (f64-vec-ref v (fx+ i 1)))
+           (m (if (f64> p q) p q)) (a0 i)
+           (b0 (fx+ i 1)) (a1 (fx+ a0 b0))
+           (b1 (fx- a0 b0)) (a2 (fx+ a1 b1))
+           (b2 (fx- a1 b1)) (a3 (fx+ a2 b2))
+           (b3 (fx- a2 b2)) (a4 (fx+ a3 b3))
+           (b4 (fx- a3 b3)) (a5 (fx+ a4 b4))
+           (b5 (fx- a4 b4)) (a6 (fx+ a5 b5))
+           (b6 (fx- a5 b5)) (a7 (fx+ a6 b6))
+           (b7 (fx- a6 b6)) (a8 (fx+ a7 b7))
+           (b8 (fx- a7 b7)) (a9 (fx+ a8 b8))
+           (b9 (fx- a8 b8)) (a10 (fx+ a9 b9))
+           (b10 (fx- a9 b9)) (a11 (fx+ a10 b10))
+           (b11 (fx- a10 b10)) (a12 (fx+ a11 b11))
+           (b12 (fx- a11 b11)) (a13 (fx+ a12 b12))
+           (b13 (fx- a12 b12)) (a14 (fx+ a13 b13))
+           (b14 (fx- a13 b13)) (a15 (fx+ a14 b14))
+           (b15 (fx- a14 b14)) (a16 (fx+ a15 b15))
+           (b16 (fx- a15 b15)) (a17 (fx+ a16 b16))
+           (b17 (fx- a16 b16)) (a18 (fx+ a17 b17))
+           (b18 (fx- a17 b17)) (a19 (fx+ a18 b18))
+           (b19 (fx- a18 b18)) (a20 (fx+ a19 b19))
+           (b20 (fx- a19 b19)) (a21 (fx+ a20 b20))
+           (b21 (fx- a20 b20)) (a22 (fx+ a21 b21))
+           (b22 (fx- a21 b21)) (a23 (fx+ a22 b22))
+           (b23 (fx- a22 b22)) (a24 (fx+ a23 b23)))
+      (dag-stores
+        (f64-vec-set
+          (f64-vec-set
+            (f64-vec-set
+              (f64-vec-set
+                (f64-vec-set
+                  (f64-vec-set
+                    (f64-vec-set
+                      (f64-vec-set
+                        (f64-vec-set
+                          (f64-vec-set
+                            (f64-vec-set
+                              (f64-vec-set v
+                                (fx+ a24 0) m)
+                              (fx+ a24 1) m)
+                            (fx+ a24 2) m)
+                          (fx+ a24 3) m)
+                        (fx+ a24 4) m)
+                      (fx+ a24 5) m)
+                    (fx+ a24 6) m)
+                  (fx+ a24 7) m)
+                (fx+ a24 8) m)
+              (fx+ a24 9) m)
+            (fx+ a24 10) m)
+          (fx+ a24 11) m)
+        (fx+ i 1) n))))
+
+;; Stores max(v[i], v[i-1]) at i + ((i * 2^30) << 28), an index no affine form below 2^28 describes (never run).
+(def wrap-fmm ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n)
+    v
+    (let* ((a (f64-vec-ref v i)) (b (f64-vec-ref v (fx- i 1)))
+           (m (if (f64> a b) a b))
+           (idx (fx+ i (fxshl (fx* i 1073741824) 28))))
+      (wrap-fmm (f64-vec-set v idx m) (fx+ i 1) n))))
+
+;; The text of function `name` in AIR module text `txt`: from its `(func name` header to the next `(func`, or "".
+(def- func-text ((txt str) (name str)) -> str
+  (let ((s (string-find txt (cat "(func " name " ") 0)))
+    (if (fx< s 0)
+      ""
+      (let ((e (string-find txt "(func " (fx+ s 6))))
+        (sub txt s (if (fx< e 0) (len txt) e))))))
+
+;; Entry point: `(emitted fast fused)` for `alien --emit-air-l -O2` of this file.
+(def main () (!io !exec)
+  (let* ((t0 (sys-time-ns))
+         (src "tests/regress/r16_fmm_lin_dag_budget.aln")
+         (r (sys-exec (list "./build/alien" "--file" src "--emit-air-l" "-O2") ""))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (txt (nth 1 r)))
+    (list (and (= (nth 0 r) 0) (fx< (string-find (nth 2 r) "LispError" 0) 0)) (fx< ms 1500)
+          (fx>= (string-find (func-text txt "wrap-fmm") "l.fmax" 0) 0))))

@@ -618,7 +618,7 @@ function xavAmirStepCs(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx, 
         })()
     );
     const aux1 = xavAmirFxSlotLoad(
-      xavAmirStepAux(ins, prevIns, prevAux, aux, vk, amask, wmask),
+      xavAmirStepAux(ins, prevIns, prevAux, aux, vk, amask, wmask, al_at(st, 9n)),
       ins,
       rsp,
       framed,

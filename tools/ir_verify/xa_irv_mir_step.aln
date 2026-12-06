@@ -330,7 +330,7 @@
                                  (not (fx= (fxand r12b (xav-bitm (xav-i1 ins))) 0))))
                         (fxor b0 (xav-bitm (xav-i1 ins))))
                        (t b0)))))
-             (aux1 (xav-amir-fx-slot-load (xav-amir-step-aux ins prev-ins prev-aux aux vk amask wmask)
+             (aux1 (xav-amir-fx-slot-load (xav-amir-step-aux ins prev-ins prev-aux aux vk amask wmask (at st 9))
                      ins rsp framed rslots fpm))
              (fpm1 (xav-amir-step-fpm-fast ins prev-ins rsp framed fpm l2b rmask wmask code-lbls nhr-cs3))
              (cd1 (xav-amir-clob-dead-step ins prev-ins rsp framed rslots fpm (at st 13) (at st 11) (at st 12) rmask wmask)))

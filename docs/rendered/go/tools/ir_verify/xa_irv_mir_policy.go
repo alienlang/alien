@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 57 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 58 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1185,7 +1185,7 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_u32") ||
 			alEqual(nm, "rt_b_bytes_u64") ||
 			alEqual(nm, "rt_b_bytes_concat") ||
-			alEqual(nm, "rt_b_bytes_crc32c") ||
+			alEqual(nm, "rt_b_bits_to_f64") ||
 			alEqual(nm, "rt_b_bytes_ascii_upcase") ||
 			alEqual(nm, "rt_b_bytes_ascii_downcase") ||
 			alEqual(nm, "rt_b_bytes_keccak_f1600")) {
@@ -1215,6 +1215,7 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_to_f64_vec") ||
 			alEqual(nm, "rt_b_bytes_to_i32_vec") ||
 			alEqual(nm, "rt_b_bytes_to_f32_vec") ||
+			alEqual(nm, "rt_b_bytes_crc32c") ||
 			alEqual(nm, "rt_b_bytes_keccak_absorb")) {
 			return 3
 		} else if (alEqual(nm, "rt_b_bytes_find_byte_in") ||
@@ -1279,12 +1280,33 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_f64_vec_sum_u") ||
 			alEqual(nm, "rt_b_f32_vec_from_list") ||
 			alEqual(nm, "rt_b_f32_vec_len") ||
-			alEqual(nm, "rt_b_f32_vec_sum")) {
+			alEqual(nm, "rt_b_f32_vec_sum") ||
+			alEqual(nm, "rt_b_f64_to_bits")) {
 			return 1
 		} else if (alEqual(nm, "rt_b_f64_vec_axpy") ||
 			alEqual(nm, "rt_b_f64_vec_set") ||
-			alEqual(nm, "rt_b_f32_vec_set")) {
+			alEqual(nm, "rt_b_f32_vec_set") ||
+			alEqual(nm, "rt_b_f64_beam_sort") ||
+			alEqual(nm, "rt_b_f64_vec_dot_sel") ||
+			alEqual(nm, "rt_b_f64_vec_mul_add1")) {
 			return 3
+		} else if alTruthy(xavStrStartsWithP(nm, "rt_b_fd_")) {
+			return xavAmirRtArityFd(nm)
+		} else if (alEqual(nm, "rt_b_f64_beam_reset") || alEqual(nm, "rt_b_f64_vec_mask_dot")) {
+			return 4
+		} else if (alEqual(nm, "rt_b_f64_vec_filter_sel") ||
+			alEqual(nm, "rt_b_f64_vec_scatter_add") ||
+			alEqual(nm, "rt_b_f32_vec_dot_at")) {
+			return 5
+		} else if (alEqual(nm, "rt_b_f64_beam_merge") ||
+			alEqual(nm, "rt_b_f64_vec_mask_filter") ||
+			alEqual(nm, "rt_b_f64_vec_scatter_add2") ||
+			alEqual(nm, "rt_b_f32_beam_search") ||
+			alEqual(nm, "rt_b_f32_beam_step") ||
+			alEqual(nm, "rt_b_f32_vec_dot_batch") ||
+			alEqual(nm, "rt_b_f32_vec_dot_rows") ||
+			alEqual(nm, "rt_b_f32_vec_rng_select")) {
+			return 6
 		} else if (alTruthy(xavStrStartsWithP(nm, "rt_b_fx")) ||
 			alTruthy(xavStrStartsWithP(nm, "rt_b_f64_")) ||
 			alTruthy(xavStrStartsWithP(nm, "rt_b_f32_"))) {
@@ -1317,8 +1339,16 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			return 1
 		} else if (alEqual(nm, "rt_b_i64_vec_set") || alEqual(nm, "rt_b_i32_vec_set")) {
 			return 3
-		} else if alEqual(nm, "rt_b_i64_vec_ntt") {
+		} else if (alEqual(nm, "rt_b_i32_vec_filter_sel") ||
+			alEqual(nm, "rt_b_i32_vec_hist") ||
+			alEqual(nm, "rt_b_i64_vec_radix_part8") ||
+			alEqual(nm, "rt_b_i64_vec_hash_sum") ||
+			alEqual(nm, "rt_b_i64_vec_ntt")) {
 			return 4
+		} else if (alEqual(nm, "rt_b_i32_vec_mask_range") || alEqual(nm, "rt_b_i32_vec_filter_range")) {
+			return 5
+		} else if alEqual(nm, "rt_b_i32_vec_pack_cond") {
+			return 6
 		} else if (alTruthy(xavStrStartsWithP(nm, "rt_b_i64_vec_")) ||
 			alTruthy(xavStrStartsWithP(nm, "rt_b_i32_vec_"))) {
 			return 2
@@ -1326,6 +1356,42 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			return -1
 		}
 	default:
+		return -1
+	}
+}
+
+// Exact SysV GPR arity (or -1) of the `rt_b_fd_*` file-descriptor and mmap helpers (`src/xa_air_rt_w1_fd.aln`,
+// `src/xa_air_rt_w1_uring.aln`), so a call reads exactly its argument registers rather than all six.
+// local
+func xavAmirRtArityFd(nm string) int64 {
+	if (alEqual(nm, "rt_b_fd_close") ||
+		alEqual(nm, "rt_b_fd_size") ||
+		alEqual(nm, "rt_b_fd_fdatasync") ||
+		alEqual(nm, "rt_b_fd_fsync_dir") ||
+		alEqual(nm, "rt_b_fd_munmap") ||
+		alEqual(nm, "rt_b_fd_mmap_len")) {
+		return 1
+	} else if (alEqual(nm, "rt_b_fd_write_append") ||
+		alEqual(nm, "rt_b_fd_ftruncate") ||
+		alEqual(nm, "rt_b_fd_flock") ||
+		alEqual(nm, "rt_b_fd_mmap_read_i64")) {
+		return 2
+	} else if (alEqual(nm, "rt_b_fd_open") ||
+		alEqual(nm, "rt_b_fd_pread") ||
+		alEqual(nm, "rt_b_fd_pwrite") ||
+		alEqual(nm, "rt_b_fd_pread_u8") ||
+		alEqual(nm, "rt_b_fd_fallocate") ||
+		alEqual(nm, "rt_b_fd_fallocate_keep_size") ||
+		alEqual(nm, "rt_b_fd_mmap_ro") ||
+		alEqual(nm, "rt_b_fd_mmap_read_u8") ||
+		alEqual(nm, "rt_b_fd_mmap_read_i64_vec") ||
+		alEqual(nm, "rt_b_fd_mmap_read_f64_vec") ||
+		alEqual(nm, "rt_b_fd_mmap_read_i32_vec") ||
+		alEqual(nm, "rt_b_fd_mmap_read_f32_vec")) {
+		return 3
+	} else if alEqual(nm, "rt_b_fd_pwrite_u8") {
+		return 5
+	} else {
 		return -1
 	}
 }
@@ -1419,7 +1485,6 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			return 0
 		} else if (alEqual(nm, "rt_b_reverse") ||
 			alEqual(nm, "rt_b_read_file") ||
-			alEqual(nm, "rt_b_sys_random_bytes") ||
 			alEqual(nm, "rt_b_recv_timeout") ||
 			alEqual(nm, "rt_b_recv_deadline") ||
 			alEqual(nm, "rt_b_recv_mbox_raw") ||
@@ -1432,10 +1497,11 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 		if (alEqual(nm, "rt_b_sys_argv") ||
 			alEqual(nm, "rt_b_sys_time_ns") ||
 			alEqual(nm, "rt_b_sys_getcwd") ||
-			alEqual(nm, "rt_b_self") ||
-			alEqual(nm, "rt_b_strbuf_new")) {
+			alEqual(nm, "rt_b_self")) {
 			return 0
 		} else if alEqual(nm, "rt_b_sys_fd_write_bytes") {
+			return 4
+		} else if alEqual(nm, "rt_b_strbuf_push_slice") {
 			return 4
 		} else if (alEqual(nm, "rt_b_substring") ||
 			alEqual(nm, "rt_b_string_eq_at") ||
@@ -1481,6 +1547,8 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_slice_to_symbol") ||
 			alEqual(nm, "rt_b_shm_ring_attach") ||
 			alEqual(nm, "rt_b_shm_ring_close") ||
+			alEqual(nm, "rt_b_strbuf_new") ||
+			alEqual(nm, "rt_b_sys_random_bytes") ||
 			alEqual(nm, "rt_b_strbuf_len") ||
 			alEqual(nm, "rt_b_strbuf_to_str") ||
 			alEqual(nm, "rt_b_strbuf_clear")) {
@@ -1489,11 +1557,20 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			return -1
 		}
 	case 117:
-		if (alEqual(nm, "rt_b_unix_read_line_bounded") ||
+		if alEqual(nm, "rt_b_uring_probe") {
+			return 0
+		} else if (alEqual(nm, "rt_b_uring_open") || alEqual(nm, "rt_b_uring_close")) {
+			return 1
+		} else if (alEqual(nm, "rt_b_uring_batch_pwrite_sync") || alEqual(nm, "rt_b_uring_ring_pread_u8")) {
+			return 4
+		} else if alEqual(nm, "rt_b_uring_ring_pwrite_sync") {
+			return 5
+		} else if (alEqual(nm, "rt_b_unix_read_line_bounded") ||
 			alEqual(nm, "rt_b_unix_write_bounded") ||
 			alEqual(nm, "rt_b_u8_vec_set") ||
 			alEqual(nm, "rt_b_u8_vec_find") ||
-			alEqual(nm, "rt_b_u8_vec_copy_str")) {
+			alEqual(nm, "rt_b_u8_vec_copy_str") ||
+			alEqual(nm, "rt_b_uring_batch_pread_u8")) {
 			return 3
 		} else if (alEqual(nm, "rt_b_unix_write") ||
 			alEqual(nm, "rt_b_u8_vec_make") ||

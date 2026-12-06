@@ -4,7 +4,8 @@
 ;;;   1. x86-64 Linux -O1 / -O2: the three regression sources (tests/regress/f64minmax_ieee_bits.aln,
 ;;;      f64cc_many_params.aln, f64cvt_int_edges.aln) print their expected lines, and the fused min/max shapes are one
 ;;;      minsd / maxsd each (objdump of a -g build; [SKIP] when objdump is absent). In bench/f64_branchy_bench.aln the
-;;;      clamp and point-in-polygon selects fuse while the loop-carried running min/max reduction stays a branch.
+;;;      clamp and point-in-polygon selects fuse while the loop-carried running min/max reduction and the PSOR sweep's
+;;;      max (stored, then read back by the next row) stay branches.
 ;;;   2. Zero per-iteration allocation: bench/f64_cc_bench.aln (8-parameter calls, an 8-tap FIR, f64->int) allocates
 ;;;      the same bytes (its input signal) for 1 and 3 repetitions (--gc-stats).
 ;;;   3. AArch64 under qemu-aarch64: the same expected lines at -O1 / -O2, and fcmp + fcsel for the fused shapes
@@ -92,7 +93,8 @@
     (fx+ (fmt-count b "minsd" 0 0) (fmt-count b "maxsd" 0 0))))
 
 ;; Lane 1b: in a -g -O2 build of bench/f64_branchy_bench.aln, clamp-loop and pip-edges select with minsd / maxsd
-;; while the loop-carried running min/max reduction (minmax-loop) keeps its predictable branches.
+;; while the loop-carried running min/max reduction (minmax-loop) and the max that psor-sweep stores and reads back on
+;; the next row (a recurrence through memory) keep their predictable branches.
 (def- fmt-lane-shapes ((tmp str) (od (? str))) -> bool (!io !exec)
   (if (null od)
     (fmt-skip "f64 min/max: branchy-bench select shapes" "objdump")
@@ -101,11 +103,14 @@
                                  "--bin" bin) ""))
            (dis (if (= (at c 0) 0) (at (sh/exec-cmd (list od "-d" "--no-show-raw-insn" bin) "") 1) ""))
            (k-mm (fmt-fn-mm dis "minmax-loop"))
+           (k-ps (fmt-fn-mm dis "psor-sweep"))
            (k-cl (fmt-fn-mm dis "clamp-loop"))
            (k-pip (fmt-fn-mm dis "pip-edges")))
       (fmt-check (cat "f64 min/max: clamp-loop " (str k-cl) " and pip-edges " (str k-pip)
-                      " minsd/maxsd, the minmax-loop reduction keeps its branches (" (str k-mm) ")")
-        (and (fx> (len (fmt-fn-body dis "minmax-loop")) 0) (fx= k-mm 0) (fx>= k-cl 1) (fx>= k-pip 2))))))
+                      " minsd/maxsd, the minmax-loop reduction and the psor-sweep memory recurrence keep their branches ("
+                      (str k-mm) ", " (str k-ps) ")")
+        (and (fx> (len (fmt-fn-body dis "minmax-loop")) 0) (fx> (len (fmt-fn-body dis "psor-sweep")) 0) (fx= k-mm 0)
+             (fx= k-ps 0) (fx>= k-cl 1) (fx>= k-pip 2))))))
 
 ;; ALLOC_BYTES from a --gc-stats run's stderr, or -1.
 (def- fmt-alloc-bytes ((txt str)) -> i64

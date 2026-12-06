@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 57 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 58 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1370,7 +1370,7 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_u32") ||
         al_equal(nm, "rt_b_bytes_u64") ||
         al_equal(nm, "rt_b_bytes_concat") ||
-        al_equal(nm, "rt_b_bytes_crc32c") ||
+        al_equal(nm, "rt_b_bits_to_f64") ||
         al_equal(nm, "rt_b_bytes_ascii_upcase") ||
         al_equal(nm, "rt_b_bytes_ascii_downcase") ||
         al_equal(nm, "rt_b_bytes_keccak_f1600"))) {
@@ -1400,6 +1400,7 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_to_f64_vec") ||
         al_equal(nm, "rt_b_bytes_to_i32_vec") ||
         al_equal(nm, "rt_b_bytes_to_f32_vec") ||
+        al_equal(nm, "rt_b_bytes_crc32c") ||
         al_equal(nm, "rt_b_bytes_keccak_absorb"))) {
         return 3n;
       } else if ((al_equal(nm, "rt_b_bytes_find_byte_in") ||
@@ -1470,12 +1471,33 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_f64_vec_sum_u") ||
         al_equal(nm, "rt_b_f32_vec_from_list") ||
         al_equal(nm, "rt_b_f32_vec_len") ||
-        al_equal(nm, "rt_b_f32_vec_sum"))) {
+        al_equal(nm, "rt_b_f32_vec_sum") ||
+        al_equal(nm, "rt_b_f64_to_bits"))) {
         return 1n;
       } else if ((al_equal(nm, "rt_b_f64_vec_axpy") ||
         al_equal(nm, "rt_b_f64_vec_set") ||
-        al_equal(nm, "rt_b_f32_vec_set"))) {
+        al_equal(nm, "rt_b_f32_vec_set") ||
+        al_equal(nm, "rt_b_f64_beam_sort") ||
+        al_equal(nm, "rt_b_f64_vec_dot_sel") ||
+        al_equal(nm, "rt_b_f64_vec_mul_add1"))) {
         return 3n;
+      } else if (al_truthy(xavStrStartsWithP(nm, "rt_b_fd_"))) {
+        return xavAmirRtArityFd(nm);
+      } else if ((al_equal(nm, "rt_b_f64_beam_reset") || al_equal(nm, "rt_b_f64_vec_mask_dot"))) {
+        return 4n;
+      } else if ((al_equal(nm, "rt_b_f64_vec_filter_sel") ||
+        al_equal(nm, "rt_b_f64_vec_scatter_add") ||
+        al_equal(nm, "rt_b_f32_vec_dot_at"))) {
+        return 5n;
+      } else if ((al_equal(nm, "rt_b_f64_beam_merge") ||
+        al_equal(nm, "rt_b_f64_vec_mask_filter") ||
+        al_equal(nm, "rt_b_f64_vec_scatter_add2") ||
+        al_equal(nm, "rt_b_f32_beam_search") ||
+        al_equal(nm, "rt_b_f32_beam_step") ||
+        al_equal(nm, "rt_b_f32_vec_dot_batch") ||
+        al_equal(nm, "rt_b_f32_vec_dot_rows") ||
+        al_equal(nm, "rt_b_f32_vec_rng_select"))) {
+        return 6n;
       } else if ((al_truthy(xavStrStartsWithP(nm, "rt_b_fx")) ||
         al_truthy(xavStrStartsWithP(nm, "rt_b_f64_")) ||
         al_truthy(xavStrStartsWithP(nm, "rt_b_f32_")))) {
@@ -1514,8 +1536,16 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         return 1n;
       } else if ((al_equal(nm, "rt_b_i64_vec_set") || al_equal(nm, "rt_b_i32_vec_set"))) {
         return 3n;
-      } else if (al_equal(nm, "rt_b_i64_vec_ntt")) {
+      } else if ((al_equal(nm, "rt_b_i32_vec_filter_sel") ||
+        al_equal(nm, "rt_b_i32_vec_hist") ||
+        al_equal(nm, "rt_b_i64_vec_radix_part8") ||
+        al_equal(nm, "rt_b_i64_vec_hash_sum") ||
+        al_equal(nm, "rt_b_i64_vec_ntt"))) {
         return 4n;
+      } else if ((al_equal(nm, "rt_b_i32_vec_mask_range") || al_equal(nm, "rt_b_i32_vec_filter_range"))) {
+        return 5n;
+      } else if (al_equal(nm, "rt_b_i32_vec_pack_cond")) {
+        return 6n;
       } else if ((al_truthy(xavStrStartsWithP(nm, "rt_b_i64_vec_")) ||
         al_truthy(xavStrStartsWithP(nm, "rt_b_i32_vec_")))) {
         return 2n;
@@ -1527,6 +1557,44 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
     {
       return -1n;
     }
+  }
+}
+
+/**
+ * Exact SysV GPR arity (or -1) of the `rt_b_fd_*` file-descriptor and mmap helpers (`src/xa_air_rt_w1_fd.aln`,
+ * `src/xa_air_rt_w1_uring.aln`), so a call reads exactly its argument registers rather than all six.
+ */
+// local
+function xavAmirRtArityFd(nm: string): bigint {
+  if ((al_equal(nm, "rt_b_fd_close") ||
+    al_equal(nm, "rt_b_fd_size") ||
+    al_equal(nm, "rt_b_fd_fdatasync") ||
+    al_equal(nm, "rt_b_fd_fsync_dir") ||
+    al_equal(nm, "rt_b_fd_munmap") ||
+    al_equal(nm, "rt_b_fd_mmap_len"))) {
+    return 1n;
+  } else if ((al_equal(nm, "rt_b_fd_write_append") ||
+    al_equal(nm, "rt_b_fd_ftruncate") ||
+    al_equal(nm, "rt_b_fd_flock") ||
+    al_equal(nm, "rt_b_fd_mmap_read_i64"))) {
+    return 2n;
+  } else if ((al_equal(nm, "rt_b_fd_open") ||
+    al_equal(nm, "rt_b_fd_pread") ||
+    al_equal(nm, "rt_b_fd_pwrite") ||
+    al_equal(nm, "rt_b_fd_pread_u8") ||
+    al_equal(nm, "rt_b_fd_fallocate") ||
+    al_equal(nm, "rt_b_fd_fallocate_keep_size") ||
+    al_equal(nm, "rt_b_fd_mmap_ro") ||
+    al_equal(nm, "rt_b_fd_mmap_read_u8") ||
+    al_equal(nm, "rt_b_fd_mmap_read_i64_vec") ||
+    al_equal(nm, "rt_b_fd_mmap_read_f64_vec") ||
+    al_equal(nm, "rt_b_fd_mmap_read_i32_vec") ||
+    al_equal(nm, "rt_b_fd_mmap_read_f32_vec"))) {
+    return 3n;
+  } else if (al_equal(nm, "rt_b_fd_pwrite_u8")) {
+    return 5n;
+  } else {
+    return -1n;
   }
 }
 
@@ -1627,7 +1695,6 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
         return 0n;
       } else if ((al_equal(nm, "rt_b_reverse") ||
         al_equal(nm, "rt_b_read_file") ||
-        al_equal(nm, "rt_b_sys_random_bytes") ||
         al_equal(nm, "rt_b_recv_timeout") ||
         al_equal(nm, "rt_b_recv_deadline") ||
         al_equal(nm, "rt_b_recv_mbox_raw") ||
@@ -1642,10 +1709,11 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
       if ((al_equal(nm, "rt_b_sys_argv") ||
         al_equal(nm, "rt_b_sys_time_ns") ||
         al_equal(nm, "rt_b_sys_getcwd") ||
-        al_equal(nm, "rt_b_self") ||
-        al_equal(nm, "rt_b_strbuf_new"))) {
+        al_equal(nm, "rt_b_self"))) {
         return 0n;
       } else if (al_equal(nm, "rt_b_sys_fd_write_bytes")) {
+        return 4n;
+      } else if (al_equal(nm, "rt_b_strbuf_push_slice")) {
         return 4n;
       } else if ((al_equal(nm, "rt_b_substring") ||
         al_equal(nm, "rt_b_string_eq_at") ||
@@ -1691,6 +1759,8 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_slice_to_symbol") ||
         al_equal(nm, "rt_b_shm_ring_attach") ||
         al_equal(nm, "rt_b_shm_ring_close") ||
+        al_equal(nm, "rt_b_strbuf_new") ||
+        al_equal(nm, "rt_b_sys_random_bytes") ||
         al_equal(nm, "rt_b_strbuf_len") ||
         al_equal(nm, "rt_b_strbuf_to_str") ||
         al_equal(nm, "rt_b_strbuf_clear"))) {
@@ -1701,11 +1771,20 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
     }
     case 117n:
     {
-      if ((al_equal(nm, "rt_b_unix_read_line_bounded") ||
+      if (al_equal(nm, "rt_b_uring_probe")) {
+        return 0n;
+      } else if ((al_equal(nm, "rt_b_uring_open") || al_equal(nm, "rt_b_uring_close"))) {
+        return 1n;
+      } else if ((al_equal(nm, "rt_b_uring_batch_pwrite_sync") || al_equal(nm, "rt_b_uring_ring_pread_u8"))) {
+        return 4n;
+      } else if (al_equal(nm, "rt_b_uring_ring_pwrite_sync")) {
+        return 5n;
+      } else if ((al_equal(nm, "rt_b_unix_read_line_bounded") ||
         al_equal(nm, "rt_b_unix_write_bounded") ||
         al_equal(nm, "rt_b_u8_vec_set") ||
         al_equal(nm, "rt_b_u8_vec_find") ||
-        al_equal(nm, "rt_b_u8_vec_copy_str"))) {
+        al_equal(nm, "rt_b_u8_vec_copy_str") ||
+        al_equal(nm, "rt_b_uring_batch_pread_u8"))) {
         return 3n;
       } else if ((al_equal(nm, "rt_b_unix_write") ||
         al_equal(nm, "rt_b_u8_vec_make") ||

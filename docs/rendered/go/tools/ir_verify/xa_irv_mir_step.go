@@ -812,7 +812,7 @@ func xavAmirStepCs(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx 
 			}
 		}()
 		aux1 := xavAmirFxSlotLoad(
-			xavAmirStepAux(ins, prevIns, prevAux, aux, vk, amask, wmask),
+			xavAmirStepAux(ins, prevIns, prevAux, aux, vk, amask, wmask, alAt(st, 9)),
 			ins,
 			rsp,
 			framed,

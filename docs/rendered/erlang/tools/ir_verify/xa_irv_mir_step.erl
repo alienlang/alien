@@ -712,7 +712,7 @@ end)),
                     end
             end,
             Aux1 = xav_amir_fx_slot_load(
-                xav_amir_step_aux(Ins, PrevIns, PrevAux, Aux, Vk, Amask, Wmask),
+                xav_amir_step_aux(Ins, PrevIns, PrevAux, Aux, Vk, Amask, Wmask, al_at(St, 9)),
                 Ins,
                 Rsp,
                 Framed,

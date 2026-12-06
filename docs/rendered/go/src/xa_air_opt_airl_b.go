@@ -1101,7 +1101,17 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 		key := func() any { if (alTruthy(cold) && alTruthy(xaAirOptGvnArithKeyP(key0))) { return nil }; return key0 }()
 		subChg := alOr(chg, func() any { return (!(alEq(orig, ins))) })
 		if (key == nil) {
-			next := func() any { if (alTruthy(avNonempty) && alTruthy(xaAirOptGvnBarrierP(op, attrs))) { return xaAirOptGvnFilterPure(av) }; return av }()
+			next := func() any {
+				if (!alTruthy(avNonempty)) {
+					return av
+				} else if alEqual(op, "h.arena.exit") {
+					return xaAirOptGvnAvEmpty()
+				} else if alTruthy(xaAirOptGvnBarrierP(op, attrs)) {
+					return xaAirOptGvnFilterPure(av)
+				} else {
+					return av
+				}
+			}()
 			nacc := func() any {
 				if alTruthy(chg) {
 					return alCons(ins, acc)

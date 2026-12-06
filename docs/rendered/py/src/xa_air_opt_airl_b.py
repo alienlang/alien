@@ -855,11 +855,7 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, cold, subst, test
         key = (None if (al_truthy(cold) and al_truthy(xa_air_opt_gvn_arith_key_p(key0))) else key0)
         sub_chg = (chg if al_truthy(chg) else al_bool((not al_eq(orig, ins))))
         if (key is None):
-            next = (
-                xa_air_opt_gvn_filter_pure(av)
-                if (al_truthy(av_nonempty) and al_truthy(xa_air_opt_gvn_barrier_p(op, attrs)))
-                else av
-            )
+            next = (av if (not al_truthy(av_nonempty)) else (xa_air_opt_gvn_av_empty() if al_equal(op, "h.arena.exit") else (xa_air_opt_gvn_filter_pure(av) if al_truthy(xa_air_opt_gvn_barrier_p(op, attrs)) else av)))
             nacc = (cons(ins, acc) if al_truthy(chg) else (cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) if al_truthy(sub_chg) else None))
             return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, next, cold, subst, tests, nacc, sub_chg, hi, valtbl)
         else:
