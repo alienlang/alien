@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 169 fns, 0 structs | 89 effectful]
+# [Alien pure view (python) | 170 fns, 0 structs | 90 effectful]
 # effects: sys-exec=1, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -420,13 +420,15 @@ def xrt_cli_specs():
     return [
         ["jobs", sym("str"), "-j", None, "Max parallel jobs (1..9999; default auto 1..8)"],
         ["gc-size", sym("str"), None, None, "Runtime GC nursery size in bytes (ELF _start flag)"],
-        ["gc-thresh", sym("str"), None, None, "Runtime GC threshold in bytes (ELF _start flag)"]
+        ["gc-thresh", sym("str"), None, None, "Runtime GC threshold in bytes (ELF _start flag)"],
+        ["fast", sym("flag"), None, None, "Run the default AlienWeb suite (web only)"],
+        ["full", sym("flag"), None, None, "Include long fuzz and DST suites (web only)"]
     ]
 
 # Format the concise usage string plus exp.cli option details.
 def xrt_usage_text(prog):
     p = (prog if (stringp(prog) and (al_len(prog) > 0)) else "alien-runner")
-    return ("usage: " + p + " [-j N|--jobs N] [deps|test|examples|verify|all|fuzz|summary-selftest]\n\n" + cli.format_usage(p, "Native Alien test, examples, and verification runner.", xrt_cli_specs()))
+    return ("usage: " + p + " [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]\n\n" + cli.format_usage(p, "Native Alien test, examples, and verification runner.", xrt_cli_specs()))
 
 # Scan past leading '0' bytes in an all-digit string, returning the index of the first non-zero digit.
 def xrt_skip_zeros(raw, i, n):
@@ -635,17 +637,20 @@ def xrt_cap16(n):
     else:
         return n
 
-# Test whether cmd is one of the seven supported subcommands.
+# Recognize a supported subcommand before probing the toolchain.
 def xrt_valid_cmd_p(cmd):
     return (
         al_equal(cmd, "deps") or
         (
             al_equal(cmd, "test") or
             (
-                al_equal(cmd, "examples") or
+                al_equal(cmd, "web") or
                 (
-                    al_equal(cmd, "verify") or
-                    (al_equal(cmd, "all") or (al_equal(cmd, "fuzz") or al_equal(cmd, "summary-selftest")))
+                    al_equal(cmd, "examples") or
+                    (
+                        al_equal(cmd, "verify") or
+                        (al_equal(cmd, "all") or (al_equal(cmd, "fuzz") or al_equal(cmd, "summary-selftest")))
+                    )
                 )
             )
         )
@@ -2989,6 +2994,27 @@ def xrt_cmd_test(cfg, jobs):
         st = xrt_do_test_body(xrt_new_state(None), cfg, jobs, "", "")
         return head(xrt_summary(st))
 
+# Delegate the opt-in web gate without requiring the compiler self-test or proof tools.
+# local
+# !caps: (!io !fs-ro !exec)
+def xrt_cmd_web(cfg, jobs, opts):
+    repo = cfg.get("repo")
+    runner = sh.path_join(repo, "build/alien-run")
+    script = "tests/web/run_web_tests.aln"
+    args = append(
+        ["--lib-dir", "lib", script, "--jobs", str(xrt_cap16(jobs))],
+        (["--fast"] if al_truthy(opts.get("fast")) else None),
+        (["--full"] if al_truthy(opts.get("full")) else None)
+    )
+    if (not (al_truthy(sh.file_p(runner)) and al_truthy(sh.exec_p(runner)))):
+        print_err("[FAIL] web: build/alien-run not found or not executable")
+        return 1
+    else:
+        r = xrt_exec_in_repo(repo, cfg.get("need-cd"), [cons("PATH", cfg.get("script-path"))], cons(runner, args))
+        xrt_write_stdout(al_at(r, 1))
+        xrt_write_stderr(al_at(r, 2))
+        return al_at(r, 0)
+
 # Run the `examples` command: deps preflight, all examples (parallel when jobs > 1), and summary.
 # !caps: (!io !fs !exec !actors !try)
 def xrt_cmd_examples(cfg, jobs):
@@ -3441,7 +3467,12 @@ def xa_cli_main():
                                 return 2
                             else:
                                 jobs = tail(jobs_res)
-                                if al_equal(cmd, "deps"):
+                                if al_equal(cmd, "web"):
+                                    return xrt_cmd_web(cfg, jobs, opts)
+                                elif (al_truthy(opts.get("fast")) or al_truthy(opts.get("full"))):
+                                    print_err("ERROR: --fast and --full are only supported by web")
+                                    return 2
+                                elif al_equal(cmd, "deps"):
                                     return xrt_run_deps(cfg.get("repo"), cfg.get("aug-path"))
                                 elif al_equal(cmd, "summary-selftest"):
                                     return xrt_cmd_summary_selftest(cfg)

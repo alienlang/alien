@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 132 fns, 0 structs | 12 effectful]
+% [Alien pure view (erlang) | 144 fns, 0 structs | 14 effectful]
 -module(alien_mod).
--export([xa_acr_pg_min_fns/0, xa_acr_pg_ntasks/0, xa_acr_pg_weigh_fns/3, xa_acr_pg_group_loop/5, xa_acr_pg_cap/2, xa_acr_pg_fn_groups/2, xa_acr_pg_p/1, xa_acr_verify_mod_par/2, xa_acr_audit_and_rewrite_mod/4, xa_acr_front/4, xa_acr_extract_jtbls/4, xa_acr_cfg_all_paths/8, xa_acr_verify_post_ra_cfg_norm/3, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2, xa_acr_selftest_pass/0]).
+-export([xa_acr_pg_min_fns/0, xa_acr_pg_ntasks/0, xa_acr_pg_weigh_fns/3, xa_acr_pg_group_loop/5, xa_acr_pg_cap/2, xa_acr_pg_fn_groups/2, xa_acr_pg_p/1, xa_acr_verify_mod_par/2, xa_acr_audit_and_rewrite_mod/4, xa_acr_front/4, xa_acr_inline_dec_bytes_gs/0, xa_acr_inline_dec_bytes_r15/0, xa_acr_inline_poll_x64/3, xa_acr_inline_poll_a64/2, xa_acr_extract_jtbls/4, xa_acr_cfg_all_paths/8, xa_acr_verify_post_ra_cfg_norm/4, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2, xa_acr_selftest_pass/0]).
 
 %% Compare internal label prefixes without allocating slices for every audit or branch.
 % local
@@ -2049,6 +2049,175 @@ xa_acr_cfg_step_jtbl(Op, Ins, Jst) ->
         end
     end.
 
+%% Exact 10-byte x86-64 GS-mode reduction decrement: sub qword ptr gs:[122880], 1.
+xa_acr_inline_dec_bytes_gs() ->
+    bytes_concat([bytes_u32(746801253), bytes_byte(37), bytes_u32(122880), bytes_byte(1)]).
+
+%% Exact 8-byte x86-64 tc-r15 reduction decrement: sub qword ptr [r15 + 122880], 1.
+xa_acr_inline_dec_bytes_r15() ->
+    bytes_concat([bytes_byte(73), bytes_byte(131), bytes_byte(175), bytes_u32(122880), bytes_byte(1)]).
+
+%% Extract the function's entry label string for globally unique inline-poll local labels, falling back to fname.
+% local
+xa_acr_fn_poll_tag(Ir, Fname) ->
+    case ((is_list(Ir) andalso Ir =/= []) andalso
+        al_pairp(al_car(Ir)) andalso
+        ((al_car(al_car(Ir)) =:= 0) orelse (al_car(al_car(Ir)) =:= lbl)) andalso
+        al_pairp(al_cdr(al_car(Ir))) andalso
+        is_list(al_nth(1, al_car(Ir)))) of
+        true -> al_nth(1, al_car(Ir));
+        false -> Fname
+    end.
+
+%% Rewrite every (9 "rt_acr_poll") in normalized x86-64 IR into an inline 2-instruction decrement+jcc
+%% fast path with a cold (call "rt_acr_poll_slow") stub appended at the function tail.
+% local
+xa_acr_inline_poll_x64_loop(Xs, Tag, DecB, Idx, Acc, Stubs, Orig) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true ->
+            case (Stubs =:= nil orelse Stubs =:= []) of
+                true -> Orig;
+                false -> xa_append_fast(lists:reverse(Acc), lists:reverse(Stubs))
+            end;
+        false ->
+            Ins = al_car(Xs),
+            case ((is_list(Ins) andalso Ins =/= []) andalso
+                (al_car(Ins) =:= 9) andalso
+                al_pairp(al_cdr(Ins)) andalso
+                (al_nth(1, Ins) =:= "rt_acr_poll")) of
+                true ->
+                    Sfx = (Tag ++ ("_" ++ al_str(Idx))),
+                    ColdLbl = (".Lacr_p_" ++ Sfx),
+                    ResLbl = (".Lacr_pr_" ++ Sfx),
+                    Acc1 = [[0, ResLbl] | [[5, "le", ColdLbl] | al_cons([48, DecB], Acc)]],
+                    St1 = [[7, ResLbl] | [[9, "rt_acr_poll_slow"] | al_cons([0, ColdLbl], Stubs)]],
+                    xa_acr_inline_poll_x64_loop(al_cdr(Xs), Tag, DecB, al_wrap((Idx + 1)), Acc1, St1, Orig);
+                false -> xa_acr_inline_poll_x64_loop(al_cdr(Xs), Tag, DecB, Idx, al_cons(Ins, Acc), Stubs, Orig)
+            end
+    end.
+
+%% Inline preemption fast paths in compiled x86-64 user function IR (GS mode when r15-p is nil, tc-r15 when truthy).
+xa_acr_inline_poll_x64(Ir, Fname, R15P) ->
+    xa_acr_inline_poll_x64_loop(
+        Ir,
+        xa_acr_fn_poll_tag(Ir, Fname),
+        case al_truthy(R15P) of
+            true -> xa_acr_inline_dec_bytes_r15();
+            false -> xa_acr_inline_dec_bytes_gs()
+        end,
+        0,
+        nil,
+        nil,
+        Ir
+    ).
+
+%% Rewrite every (bl "rt_acr_poll") in AArch64 user IR into an inline TC+122880 decrement+bcond fast path
+%% using IP0/IP1 scratch regs (x16/x17) with a cold (bl "rt_acr_poll_slow") stub appended at the function tail.
+% local
+xa_acr_inline_poll_a64_loop(Xs, Tag, Idx, Acc, Stubs, Orig) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true ->
+            case (Stubs =:= nil orelse Stubs =:= []) of
+                true -> Orig;
+                false -> xa_append_fast(lists:reverse(Acc), lists:reverse(Stubs))
+            end;
+        false ->
+            Ins = al_car(Xs),
+            case ((is_list(Ins) andalso Ins =/= []) andalso
+                (al_car(Ins) =:= bl) andalso
+                al_pairp(al_cdr(Ins)) andalso
+                (al_nth(1, Ins) =:= "rt_acr_poll")) of
+                true ->
+                    Sfx = (Tag ++ ("_" ++ al_str(Idx))),
+                    ColdLbl = (".Lacr_p_" ++ Sfx),
+                    ResLbl = (".Lacr_pr_" ++ Sfx),
+                    Acc1 = [[lbl, ResLbl] | [[bcond, "le", ColdLbl] | [['str-x', 17, 16, 0] | [['subs-i', 17, 17, 1] | [['ldr-x', 17, 16, 0] | al_cons(['add-i12', 16, 28, 30], Acc)]]]]],
+                    St1 = [[b, ResLbl] | [[bl, "rt_acr_poll_slow"] | al_cons([lbl, ColdLbl], Stubs)]],
+                    xa_acr_inline_poll_a64_loop(al_cdr(Xs), Tag, al_wrap((Idx + 1)), Acc1, St1, Orig);
+                false -> xa_acr_inline_poll_a64_loop(al_cdr(Xs), Tag, Idx, al_cons(Ins, Acc), Stubs, Orig)
+            end
+    end.
+
+%% Inline preemption fast paths in compiled AArch64 user function IR.
+xa_acr_inline_poll_a64(Ir, Fname) ->
+    xa_acr_inline_poll_a64_loop(Ir, xa_acr_fn_poll_tag(Ir, Fname), 0, nil, nil, Ir).
+
+%% True iff normalized x86-64 instruction ins is the exact active-mode reduction decrement byte sequence.
+% local
+xa_acr_cfg_inline_dec_p(Ins, DecB) ->
+    ((is_list(Ins) andalso Ins =/= []) andalso
+        (al_car(Ins) =:= 48) andalso
+        al_pairp(al_cdr(Ins)) andalso
+        is_list(al_nth(1, Ins)) andalso
+        (al_nth(1, Ins) =:= DecB)).
+
+%% Pre-scan normalized x86-64 IR for exact cold poll stubs: (0 .L...) (9 "rt_acr_poll_slow") (7|8 resume-lbl).
+%% Duplicate or malformed label definitions are marked 'bad so no spoofed stub can ever validate a poll site.
+% local
+xa_acr_cfg_scan_cold_stubs(Xs, AddrRefs, Cm) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Cm;
+        false ->
+            Ins = al_car(Xs),
+            Rest = al_cdr(Xs),
+            case ((is_list(Ins) andalso Ins =/= []) andalso (al_car(Ins) =:= 0) andalso al_pairp(al_cdr(Ins))) of
+                true ->
+                    Lbl = al_nth(1, Ins),
+                    case al_truthy(xa_sb_has_p(Lbl, Cm)) of
+                        true -> xa_acr_cfg_scan_cold_stubs(Rest, AddrRefs, xa_sb_put(Lbl, bad, Cm));
+                        false -> case (is_list(Lbl) andalso
+                            al_truthy(xa_acr_p_starts_with_p(Lbl, ".L")) andalso
+                            (not al_truthy(xa_sb_has_p(Lbl, AddrRefs))) andalso
+                            (is_list(Rest) andalso Rest =/= []) andalso
+                            al_pairp(al_cdr(Rest)) andalso
+                            (al_car(Rest) =:= [9, "rt_acr_poll_slow"]) andalso
+                            al_pairp(al_car(al_cdr(Rest))) andalso
+                            ((al_car(al_car(al_cdr(Rest))) =:= 7) orelse (al_car(al_car(al_cdr(Rest))) =:= 8)) andalso
+                            al_pairp(al_cdr(al_car(al_cdr(Rest)))) andalso
+                            al_truthy(xa_acr_cfg_local_lbl_p(al_nth(1, al_car(al_cdr(Rest)))))) of
+                            true -> xa_acr_cfg_scan_cold_stubs(
+                                Rest,
+                                AddrRefs,
+                                xa_sb_put(Lbl, al_cons(ok, al_nth(1, al_car(al_cdr(Rest)))), Cm)
+                            );
+                            false -> xa_acr_cfg_scan_cold_stubs(Rest, AddrRefs, xa_sb_put(Lbl, bad, Cm))
+                        end
+                    end;
+                false -> xa_acr_cfg_scan_cold_stubs(Rest, AddrRefs, Cm)
+            end
+    end.
+
+%% Match a verified x86-64 inline poll fast path: exact dec + (5|6 "le" cold) + (0 resume) with matching cold stub.
+%% Returns resume-lbl on exact match, or nil.
+% local
+xa_acr_cfg_match_inline_poll(Ins, Rest, ColdMap, DecB) ->
+    case (al_truthy(xa_acr_cfg_inline_dec_p(Ins, DecB)) andalso
+        (is_list(Rest) andalso Rest =/= []) andalso
+        al_pairp(al_cdr(Rest))) of
+        true ->
+            Jins = al_car(Rest),
+            Lins = al_car(al_cdr(Rest)),
+            case ((is_list(Jins) andalso Jins =/= []) andalso
+                ((al_car(Jins) =:= 5) orelse (al_car(Jins) =:= 6)) andalso
+                al_pairp(al_cdr(Jins)) andalso
+                (al_nth(1, Jins) =:= "le") andalso
+                al_pairp(al_cdr(al_cdr(Jins))) andalso
+                (is_list(Lins) andalso Lins =/= []) andalso
+                (al_car(Lins) =:= 0) andalso
+                al_pairp(al_cdr(Lins))) of
+                true ->
+                    ColdLbl = al_nth(2, Jins),
+                    ResLbl = al_nth(1, Lins),
+                    St = xa_sb_get_val(ColdLbl, ColdMap),
+                    case ((is_list(St) andalso St =/= []) andalso (al_car(St) =:= ok) andalso (al_cdr(St) =:= ResLbl)) of
+                        true -> ResLbl;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Construct a raw machine basic block record before local-label resolution:
 %% (list bid icnt poll-p term-kind term-arg fall-p lbls-rev).
 % local
@@ -2056,9 +2225,9 @@ xa_acr_cfg_mk_raw(Bid, Icnt, PollP, Tkind, Targ, FallP, LblsRev) ->
     [Bid, Icnt, PollP, Tkind, Targ, FallP, LblsRev].
 
 %% Partition normalized x86-64 IR into machine basic blocks, splitting immediately after every
-%% (call "rt_acr_poll") so every intra-procedural poll-free path is exact.
+%% (call "rt_acr_poll") or verified inline decrement+jcc+cold-stub poll so every poll-free path is exact.
 % local
-xa_acr_cfg_split(Xs, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc) ->
+xa_acr_cfg_split(Xs, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc, ColdMap, DecB) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true ->
             case ((Icnt > 0) orelse (not (LblsRev =:= nil orelse LblsRev =:= []))) of
@@ -2072,79 +2241,181 @@ xa_acr_cfg_split(Xs, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc) ->
                 true -> al_car(Ins);
                 false -> -1
             end,
-            case (Op =:= 0) of
-                true -> Lbl = al_nth(1, Ins),
-                case (Icnt > 0) of
-                    true ->
-                        Blk = xa_acr_cfg_mk_raw(Bid, Icnt, nil, fall, nil, true, LblsRev),
-                        Nbid = al_wrap((Bid + 1)),
-                        xa_acr_cfg_split(Rest, Nbid, 0, nil, [Lbl], xa_sb_put(Lbl, Nbid, LblMap), al_cons(Blk, RawAcc));
-                    false -> xa_acr_cfg_split(Rest, Bid, 0, nil, al_cons(Lbl, LblsRev), xa_sb_put(Lbl, Bid, LblMap), RawAcc)
-                end;
-                false -> case ((Op =:= 50) orelse (Op =:= 51)) of
-                    true -> xa_acr_cfg_split(Rest, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc);
-                    false -> case (Op =:= 9) of
-                        true -> Tgt = al_nth(1, Ins),
-                        Nic = al_wrap((Icnt + 1)),
-                        case (Tgt =:= "rt_acr_poll") of
-                            true -> Blk_1 = xa_acr_cfg_mk_raw(Bid, Nic, true, poll, nil, nil, LblsRev),
-                            xa_acr_cfg_split(Rest, al_wrap((Bid + 1)), 0, nil, nil, LblMap, al_cons(Blk_1, RawAcc));
-                            false -> case al_truthy(xa_acr_cfg_known_trap_p(Tgt)) of
-                                true -> HasUd2 = ((is_list(Rest) andalso Rest =/= []) andalso
-                                    al_pairp(al_car(Rest)) andalso
-                                    (al_car(al_car(Rest)) =:= 75)),
-                                Rest1 = case al_truthy(HasUd2) of
-                                    true -> al_cdr(Rest);
-                                    false -> Rest
-                                end,
-                                Nic1 = case al_truthy(HasUd2) of
-                                    true -> al_wrap((Nic + 1));
-                                    false -> Nic
-                                end,
-                                Blk_2 = xa_acr_cfg_mk_raw(Bid, Nic1, nil, trap, Tgt, nil, LblsRev),
-                                xa_acr_cfg_split(Rest1, al_wrap((Bid + 1)), 0, nil, nil, LblMap, al_cons(Blk_2, RawAcc));
-                                false -> xa_acr_cfg_split(Rest, Bid, Nic, nil, LblsRev, LblMap, RawAcc)
-                            end
-                        end;
-                        false -> case ((Op =:= 5) orelse (Op =:= 6)) of
-                            true -> Blk_3 = xa_acr_cfg_mk_raw(Bid, al_wrap((Icnt + 1)), nil, jcc, al_nth(2, Ins), true, LblsRev),
-                            xa_acr_cfg_split(Rest, al_wrap((Bid + 1)), 0, nil, nil, LblMap, al_cons(Blk_3, RawAcc));
-                            false -> case ((Op =:= 7) orelse (Op =:= 8)) of
-                                true -> Blk_4 = xa_acr_cfg_mk_raw(Bid, al_wrap((Icnt + 1)), nil, jmp, al_nth(1, Ins), nil, LblsRev),
-                                xa_acr_cfg_split(Rest, al_wrap((Bid + 1)), 0, nil, nil, LblMap, al_cons(Blk_4, RawAcc));
-                                false -> case (Op =:= 21) of
-                                    true -> Blk_5 = xa_acr_cfg_mk_raw(Bid, al_wrap((Icnt + 1)), nil, ret, nil, nil, LblsRev),
-                                    xa_acr_cfg_split(Rest, al_wrap((Bid + 1)), 0, nil, nil, LblMap, al_cons(Blk_5, RawAcc));
-                                    false -> case (Op =:= 60) of
-                                        true -> R = al_nth(1, Ins),
-                                        IsJtbl = ((is_list(Jst) andalso Jst =/= []) andalso
-                                            (al_car(Jst) =:= loaded) andalso
-                                            (al_nth(1, Jst) =:= R)),
-                                        Blk_6 = xa_acr_cfg_mk_raw(
-                                            Bid,
-                                            al_wrap((Icnt + 1)),
-                                            nil,
-                                            case al_truthy(IsJtbl) of
-                                                true -> jtbl;
-                                                false -> 'jmp-r'
-                                            end,
-                                            case al_truthy(IsJtbl) of
-                                                true -> al_nth(2, Jst);
-                                                false -> R
-                                            end,
-                                            nil,
-                                            LblsRev
-                                        ),
-                                        xa_acr_cfg_split(Rest, al_wrap((Bid + 1)), 0, nil, nil, LblMap, al_cons(Blk_6, RawAcc));
-                                        false -> xa_acr_cfg_split(
+            InRes = case (Op =:= 48) of
+                true -> xa_acr_cfg_match_inline_poll(Ins, Rest, ColdMap, DecB);
+                false -> nil
+            end,
+            case (not (InRes =:= nil orelse InRes =:= [])) of
+                true -> Blk = xa_acr_cfg_mk_raw(Bid, al_wrap((Icnt + 2)), true, poll, nil, nil, LblsRev),
+                Nbid = al_wrap((Bid + 1)),
+                xa_acr_cfg_split(
+                    al_cdr(al_cdr(Rest)),
+                    Nbid,
+                    0,
+                    nil,
+                    [InRes],
+                    xa_sb_put(InRes, Nbid, LblMap),
+                    al_cons(Blk, RawAcc),
+                    ColdMap,
+                    DecB
+                );
+                false -> case (Op =:= 0) of
+                    true -> Lbl = al_nth(1, Ins),
+                    case (Icnt > 0) of
+                        true ->
+                            Blk_1 = xa_acr_cfg_mk_raw(Bid, Icnt, nil, fall, nil, true, LblsRev),
+                            Nbid_1 = al_wrap((Bid + 1)),
+                            xa_acr_cfg_split(
+                                Rest,
+                                Nbid_1,
+                                0,
+                                nil,
+                                [Lbl],
+                                xa_sb_put(Lbl, Nbid_1, LblMap),
+                                al_cons(Blk_1, RawAcc),
+                                ColdMap,
+                                DecB
+                            );
+                        false ->
+                            xa_acr_cfg_split(
+                                Rest,
+                                Bid,
+                                0,
+                                nil,
+                                al_cons(Lbl, LblsRev),
+                                xa_sb_put(Lbl, Bid, LblMap),
+                                RawAcc,
+                                ColdMap,
+                                DecB
+                            )
+                    end;
+                    false -> case ((Op =:= 50) orelse (Op =:= 51)) of
+                        true -> xa_acr_cfg_split(Rest, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc, ColdMap, DecB);
+                        false -> case (Op =:= 9) of
+                            true -> Tgt = al_nth(1, Ins),
+                            Nic = al_wrap((Icnt + 1)),
+                            case (Tgt =:= "rt_acr_poll") of
+                                true -> Blk_2 = xa_acr_cfg_mk_raw(Bid, Nic, true, poll, nil, nil, LblsRev),
+                                xa_acr_cfg_split(
+                                    Rest,
+                                    al_wrap((Bid + 1)),
+                                    0,
+                                    nil,
+                                    nil,
+                                    LblMap,
+                                    al_cons(Blk_2, RawAcc),
+                                    ColdMap,
+                                    DecB
+                                );
+                                false -> case al_truthy(xa_acr_cfg_known_trap_p(Tgt)) of
+                                    true -> HasUd2 = ((is_list(Rest) andalso Rest =/= []) andalso
+                                        al_pairp(al_car(Rest)) andalso
+                                        (al_car(al_car(Rest)) =:= 75)),
+                                    Rest1 = case al_truthy(HasUd2) of
+                                        true -> al_cdr(Rest);
+                                        false -> Rest
+                                    end,
+                                    Nic1 = case al_truthy(HasUd2) of
+                                        true -> al_wrap((Nic + 1));
+                                        false -> Nic
+                                    end,
+                                    Blk_3 = xa_acr_cfg_mk_raw(Bid, Nic1, nil, trap, Tgt, nil, LblsRev),
+                                    xa_acr_cfg_split(
+                                        Rest1,
+                                        al_wrap((Bid + 1)),
+                                        0,
+                                        nil,
+                                        nil,
+                                        LblMap,
+                                        al_cons(Blk_3, RawAcc),
+                                        ColdMap,
+                                        DecB
+                                    );
+                                    false -> xa_acr_cfg_split(Rest, Bid, Nic, nil, LblsRev, LblMap, RawAcc, ColdMap, DecB)
+                                end
+                            end;
+                            false -> case ((Op =:= 5) orelse (Op =:= 6)) of
+                                true -> Blk_4 = xa_acr_cfg_mk_raw(Bid, al_wrap((Icnt + 1)), nil, jcc, al_nth(2, Ins), true, LblsRev),
+                                xa_acr_cfg_split(
+                                    Rest,
+                                    al_wrap((Bid + 1)),
+                                    0,
+                                    nil,
+                                    nil,
+                                    LblMap,
+                                    al_cons(Blk_4, RawAcc),
+                                    ColdMap,
+                                    DecB
+                                );
+                                false -> case ((Op =:= 7) orelse (Op =:= 8)) of
+                                    true -> Blk_5 = xa_acr_cfg_mk_raw(Bid, al_wrap((Icnt + 1)), nil, jmp, al_nth(1, Ins), nil, LblsRev),
+                                    xa_acr_cfg_split(
+                                        Rest,
+                                        al_wrap((Bid + 1)),
+                                        0,
+                                        nil,
+                                        nil,
+                                        LblMap,
+                                        al_cons(Blk_5, RawAcc),
+                                        ColdMap,
+                                        DecB
+                                    );
+                                    false -> case (Op =:= 21) of
+                                        true -> Blk_6 = xa_acr_cfg_mk_raw(Bid, al_wrap((Icnt + 1)), nil, ret, nil, nil, LblsRev),
+                                        xa_acr_cfg_split(
                                             Rest,
-                                            Bid,
-                                            al_wrap((Icnt + 1)),
-                                            xa_acr_cfg_step_jtbl(Op, Ins, Jst),
-                                            LblsRev,
+                                            al_wrap((Bid + 1)),
+                                            0,
+                                            nil,
+                                            nil,
                                             LblMap,
-                                            RawAcc
-                                        )
+                                            al_cons(Blk_6, RawAcc),
+                                            ColdMap,
+                                            DecB
+                                        );
+                                        false -> case (Op =:= 60) of
+                                            true -> R = al_nth(1, Ins),
+                                            IsJtbl = ((is_list(Jst) andalso Jst =/= []) andalso
+                                                (al_car(Jst) =:= loaded) andalso
+                                                (al_nth(1, Jst) =:= R)),
+                                            Blk_7 = xa_acr_cfg_mk_raw(
+                                                Bid,
+                                                al_wrap((Icnt + 1)),
+                                                nil,
+                                                case al_truthy(IsJtbl) of
+                                                    true -> jtbl;
+                                                    false -> 'jmp-r'
+                                                end,
+                                                case al_truthy(IsJtbl) of
+                                                    true -> al_nth(2, Jst);
+                                                    false -> R
+                                                end,
+                                                nil,
+                                                LblsRev
+                                            ),
+                                            xa_acr_cfg_split(
+                                                Rest,
+                                                al_wrap((Bid + 1)),
+                                                0,
+                                                nil,
+                                                nil,
+                                                LblMap,
+                                                al_cons(Blk_7, RawAcc),
+                                                ColdMap,
+                                                DecB
+                                            );
+                                            false -> xa_acr_cfg_split(
+                                                Rest,
+                                                Bid,
+                                                al_wrap((Icnt + 1)),
+                                                xa_acr_cfg_step_jtbl(Op, Ins, Jst),
+                                                LblsRev,
+                                                LblMap,
+                                                RawAcc,
+                                                ColdMap,
+                                                DecB
+                                            )
+                                        end
                                     end
                                 end
                             end
@@ -2573,13 +2844,20 @@ xa_acr_cfg_all_paths(B, Nb, State, Mx, IcntV, SuccsV, FnName, Prefix) ->
     end.
 
 %% Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
+%% r15-p selects the sole accepted inline decrement encoding (nil = GS-mode ELF, truthy = tc-r15 Android obj).
 %% An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
-xa_acr_verify_post_ra_cfg_norm(FnName, Insts, JtblMap) ->
+xa_acr_verify_post_ra_cfg_norm(FnName, Insts, JtblMap, R15P) ->
     Insts_1 = Insts,
     case (Insts_1 =:= nil orelse Insts_1 =:= []) of
         true -> error(("acr-cfg: empty IR for " ++ FnName));
         false ->
-            Sr = xa_acr_cfg_split(Insts_1, 0, 0, nil, nil, #{}, nil),
+            AddrRefs = xa_acr_cfg_addr_refs(Insts_1, #{}),
+            ColdMap = xa_acr_cfg_scan_cold_stubs(Insts_1, AddrRefs, #{}),
+            DecB = case al_truthy(R15P) of
+                true -> xa_acr_inline_dec_bytes_r15();
+                false -> xa_acr_inline_dec_bytes_gs()
+            end,
+            Sr = xa_acr_cfg_split(Insts_1, 0, 0, nil, nil, #{}, nil, ColdMap, DecB),
             RawBlks = al_car(Sr),
             LblMap = al_cdr(Sr),
             RawVec = xa_air_list_to_vec(RawBlks),
@@ -2593,7 +2871,7 @@ xa_acr_verify_post_ra_cfg_norm(FnName, Insts, JtblMap) ->
                     ExtV = al_nth(2, Rr),
                     HasIn = xa_acr_cfg_collect_indeg(RawVec, SuccsV, 0, Nb, #{}),
                     _Jcov = xa_acr_cfg_check_jtbl_covered(RawVec, 0, Nb, HasIn, FnName),
-                    Roots = xa_acr_cfg_collect_roots(RawVec, 0, Nb, xa_acr_cfg_addr_refs(Insts_1, #{}), nil),
+                    Roots = xa_acr_cfg_collect_roots(RawVec, 0, Nb, AddrRefs, nil),
                     _E = xa_acr_cfg_check_entry_tail(Roots, #{}, SuccsV, ExtV, FnName),
                     Mx = xa_acr_cfg_all_paths(0, Nb, nil, 0, IcntV, SuccsV, FnName, "acr-cfg: poll-free cycle detected in "),
                     case (Mx > 100000) of
@@ -2603,9 +2881,9 @@ xa_acr_verify_post_ra_cfg_norm(FnName, Insts, JtblMap) ->
             end
     end.
 
-%% Normalize symbolic and mixed-opcode fixtures before using the numeric verifier.
+%% Normalize symbolic and mixed-opcode fixtures before using the numeric verifier (defaults to GS mode).
 xa_acr_verify_post_ra_cfg_opts(FnName, IrList, JtblMap) ->
-    xa_acr_verify_post_ra_cfg_norm(FnName, xa_norm_insts(IrList), JtblMap).
+    xa_acr_verify_post_ra_cfg_norm(FnName, xa_norm_insts(IrList), JtblMap, nil).
 
 %% Verify post-RA x86-64 machine CFG of one user function using fallback jump-table target discovery.
 xa_acr_verify_post_ra_cfg(FnName, IrList) ->
@@ -2763,6 +3041,16 @@ xa_acr_st_assert_hook_cap(Fns, RtName, C, Acc) ->
                 C,
                 xa_acr_st_cap_blks(Blks, 0, xa_air_v_nblks(Blks), RtName, C, Acc)
             )
+    end.
+
+%% Run xa-acr-verify-post-ra-cfg-norm with explicit TC-addressing mode r15-p and assert acr-cfg fails closed.
+% local
+% !caps: !try
+xa_acr_st_expect_cfg_err_mode(Label, FnName, Ir, R15P) ->
+    R = al_try(fun() -> xa_acr_verify_post_ra_cfg_norm(FnName, xa_norm_insts(Ir), nil, R15P) end),
+    case ((al_at(R, 0) =:= err) andalso al_truthy(xa_acr_p_starts_with_p(al_at(R, 1), "acr-cfg:"))) of
+        true -> true;
+        false -> error(("acr-pass-selftest FAILED (expected acr-cfg reject for " ++ (Label ++ ("): " ++ format_sexp(R)))))
     end.
 
 %% Run xa-acr-verify-post-ra-cfg on a mutant IR list and assert that acr-cfg fails closed.
@@ -3654,6 +3942,196 @@ xa_acr_st_cfg_cases() ->
     ),
     xa_acr_st_assert((al_car(JtOk) =:= true), "exact jump-table wiring rejected a valid dispatch").
 
+%% Verify inline 2-instruction x86-64 preemption fast-path acceptance (GS + tc-r15) and fail-closed mutation rejection.
+% local
+% !caps: !try
+xa_acr_st_inline_poll_cases() ->
+    GsB = xa_acr_inline_dec_bytes_gs(),
+    R15B = xa_acr_inline_dec_bytes_r15(),
+    BadOffB = bytes_concat([bytes_u32(746801253), bytes_byte(37), bytes_u32(122888), bytes_byte(1)]),
+    BadImmB = bytes_concat([bytes_u32(746801253), bytes_byte(37), bytes_u32(122880), bytes_byte(0)]),
+    LoopSrc = [
+        [0, "xfn_ip_ok"],
+        [9, "rt_acr_poll"],
+        [0, ".Lhdr"],
+        [9, "rt_acr_poll"],
+        [12, 7, 8],
+        [10, 7, 0],
+        [5, "ne", ".Lhdr"],
+        [21]
+    ],
+    GsIr = xa_acr_inline_poll_x64(LoopSrc, "ip_ok", nil),
+    R15Ir = xa_acr_inline_poll_x64(LoopSrc, "ip_ok_r15", true),
+    GsV = xa_acr_verify_post_ra_cfg_norm("ip_ok", GsIr, nil, nil),
+    R15V = xa_acr_verify_post_ra_cfg_norm("ip_ok_r15", R15Ir, nil, true),
+    xa_acr_st_assert((al_car(GsV) =:= true), "valid GS inline poll loop rejected"),
+    xa_acr_st_assert((al_car(R15V) =:= true), "valid tc-r15 inline poll loop rejected"),
+    xa_acr_st_expect_cfg_err_mode("inline-r15-loop-in-gs-mode", "ip_r15_gs", R15Ir, nil),
+    xa_acr_st_expect_cfg_err_mode("inline-gs-loop-in-r15-mode", "ip_gs_r15", GsIr, true),
+    xa_acr_st_expect_cfg_err_mode(
+        "inline-r15-tail-in-gs-mode",
+        "ip_r15_t_gs",
+        [
+            [0, "xfn_ip_rg"],
+            [48, R15B],
+            [5, "le", ".Lacr_p_0"],
+            [0, ".Lacr_pr_0"],
+            [7, "xfn_other"],
+            [0, ".Lacr_p_0"],
+            [9, "rt_acr_poll_slow"],
+            [7, ".Lacr_pr_0"]
+        ],
+        nil
+    ),
+    xa_acr_st_expect_cfg_err_mode(
+        "inline-gs-tail-in-r15-mode",
+        "ip_gs_t_r15",
+        [
+            [0, "xfn_ip_gr"],
+            [48, GsB],
+            [5, "le", ".Lacr_p_0"],
+            [0, ".Lacr_pr_0"],
+            [7, "xfn_other"],
+            [0, ".Lacr_p_0"],
+            [9, "rt_acr_poll_slow"],
+            [7, ".Lacr_pr_0"]
+        ],
+        true
+    ),
+    xa_acr_st_expect_cfg_err(
+        "inline-missing-dec",
+        "ip_no_dec",
+        [
+            [0, "xfn_ip_nd"],
+            [5, "le", ".Lacr_p_0"],
+            [0, ".Lacr_pr_0"],
+            [7, "xfn_other"],
+            [0, ".Lacr_p_0"],
+            [9, "rt_acr_poll_slow"],
+            [7, ".Lacr_pr_0"]
+        ]
+    ),
+    xa_acr_st_expect_cfg_err(
+        "inline-wrong-off",
+        "ip_bad_off",
+        [
+            [0, "xfn_ip_bo"],
+            [48, BadOffB],
+            [5, "le", ".Lacr_p_0"],
+            [0, ".Lacr_pr_0"],
+            [7, "xfn_other"],
+            [0, ".Lacr_p_0"],
+            [9, "rt_acr_poll_slow"],
+            [7, ".Lacr_pr_0"]
+        ]
+    ),
+    xa_acr_st_expect_cfg_err(
+        "inline-wrong-imm",
+        "ip_bad_imm",
+        [
+            [0, "xfn_ip_bi"],
+            [48, BadImmB],
+            [5, "le", ".Lacr_p_0"],
+            [0, ".Lacr_pr_0"],
+            [7, "xfn_other"],
+            [0, ".Lacr_p_0"],
+            [9, "rt_acr_poll_slow"],
+            [7, ".Lacr_pr_0"]
+        ]
+    ),
+    xa_acr_st_expect_cfg_err(
+        "inline-wrong-cc",
+        "ip_bad_cc",
+        [
+            [0, "xfn_ip_cc"],
+            [48, GsB],
+            [5, "l", ".Lacr_p_0"],
+            [0, ".Lacr_pr_0"],
+            [7, "xfn_other"],
+            [0, ".Lacr_p_0"],
+            [9, "rt_acr_poll_slow"],
+            [7, ".Lacr_pr_0"]
+        ]
+    ),
+    xa_acr_st_expect_cfg_err(
+        "inline-wrong-callee",
+        "ip_bad_callee",
+        [
+            [0, "xfn_ip_cal"],
+            [48, GsB],
+            [5, "le", ".Lacr_p_0"],
+            [0, ".Lacr_pr_0"],
+            [7, "xfn_other"],
+            [0, ".Lacr_p_0"],
+            [9, "rt_acr_self"],
+            [7, ".Lacr_pr_0"]
+        ]
+    ),
+    xa_acr_st_expect_cfg_err(
+        "inline-missing-resume-jmp",
+        "ip_no_jmp",
+        [
+            [0, "xfn_ip_nj"],
+            [48, GsB],
+            [5, "le", ".Lacr_p_0"],
+            [0, ".Lacr_pr_0"],
+            [7, "xfn_other"],
+            [0, ".Lacr_p_0"],
+            [9, "rt_acr_poll_slow"],
+            [21]
+        ]
+    ),
+    xa_acr_st_expect_cfg_err(
+        "inline-wrong-resume-target",
+        "ip_bad_res",
+        [
+            [0, "xfn_ip_br"],
+            [48, GsB],
+            [5, "le", ".Lacr_p_0"],
+            [0, ".Lacr_pr_0"],
+            [7, "xfn_other"],
+            [0, ".Lacr_p_0"],
+            [9, "rt_acr_poll_slow"],
+            [7, ".Lacr_other"],
+            [0, ".Lacr_other"],
+            [21]
+        ]
+    ),
+    xa_acr_st_expect_cfg_err(
+        "inline-dup-cold-lbl",
+        "ip_dup_cold",
+        [
+            [0, "xfn_ip_dc"],
+            [48, GsB],
+            [5, "le", ".Lacr_p_0"],
+            [0, ".Lacr_pr_0"],
+            [7, "xfn_other"],
+            [0, ".Lacr_p_0"],
+            [9, "rt_acr_poll_slow"],
+            [7, ".Lacr_pr_0"],
+            [0, ".Lacr_p_0"],
+            [21]
+        ]
+    ),
+    xa_acr_st_expect_cfg_err(
+        "inline-loop-bad-cc",
+        "ip_loop_cc",
+        [
+            [0, "xfn_ip_lc"],
+            [9, "rt_acr_poll"],
+            [0, ".Lhdr"],
+            [48, GsB],
+            [5, "l", ".Lacr_p_1"],
+            [0, ".Lacr_pr_1"],
+            [12, 7, 8],
+            [5, "ne", ".Lhdr"],
+            [21],
+            [0, ".Lacr_p_1"],
+            [9, "rt_acr_poll_slow"],
+            [7, ".Lacr_pr_1"]
+        ]
+    ).
+
 %% Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order.
 % !caps: (!jit !io !try)
 xa_acr_selftest_pass() ->
@@ -3662,6 +4140,7 @@ xa_acr_selftest_pass() ->
     Cv = al_car(R),
     Stats = al_cdr(R),
     xa_acr_st_cfg_cases(),
+    xa_acr_st_inline_poll_cases(),
     xa_acr_st_front_fast_path(),
     ("acr-pass-selftest ok: funcs=" ++ al_str(al_car(Cv)) ++ " rewrites=" ++ al_str(al_nth(1, Stats)) ++ " polls=" ++ al_str(al_nth(2, Stats)) ++ " max_nonpoll=" ++ al_str(al_cdr(Cv))).
 

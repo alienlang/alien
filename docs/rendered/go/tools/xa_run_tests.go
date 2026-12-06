@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 169 fns, 0 structs | 89 effectful]
+// [Alien pure view (go) | 170 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 package alien
 
@@ -556,13 +556,15 @@ func xrtCliSpecs() any {
 		[]any{"jobs", alSym("str"), "-j", nil, "Max parallel jobs (1..9999; default auto 1..8)"},
 		[]any{"gc-size", alSym("str"), nil, nil, "Runtime GC nursery size in bytes (ELF _start flag)"},
 		[]any{"gc-thresh", alSym("str"), nil, nil, "Runtime GC threshold in bytes (ELF _start flag)"},
+		[]any{"fast", alSym("flag"), nil, nil, "Run the default AlienWeb suite (web only)"},
+		[]any{"full", alSym("flag"), nil, nil, "Include long fuzz and DST suites (web only)"},
 	}
 }
 
 // Format the concise usage string plus exp.cli option details.
 func xrtUsageText(prog any) any {
 	p := func() any { if (stringp(prog) && (alLen(prog) > 0)) { return prog }; return "alien-runner" }()
-	return alCat("usage: ", p, " [-j N|--jobs N] [deps|test|examples|verify|all|fuzz|summary-selftest]\n\n", cli.formatUsage(p, "Native Alien test, examples, and verification runner.", xrtCliSpecs()))
+	return alCat("usage: ", p, " [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]\n\n", cli.formatUsage(p, "Native Alien test, examples, and verification runner.", xrtCliSpecs()))
 }
 
 // Scan past leading '0' bytes in an all-digit string, returning the index of the first non-zero digit.
@@ -826,10 +828,11 @@ func xrtCap16(n any) any {
 	}
 }
 
-// Test whether cmd is one of the seven supported subcommands.
+// Recognize a supported subcommand before probing the toolchain.
 func xrtValidCmdP(cmd any) any {
 	return (alEqual(cmd, "deps") ||
 		alEqual(cmd, "test") ||
+		alEqual(cmd, "web") ||
 		alEqual(cmd, "examples") ||
 		alEqual(cmd, "verify") ||
 		alEqual(cmd, "all") ||
@@ -4301,6 +4304,34 @@ func xrtCmdTest(cfg any, jobs any) any {
 	}
 }
 
+// Delegate the opt-in web gate without requiring the compiler self-test or proof tools.
+// local
+// !caps: (!io !fs-ro !exec)
+func xrtCmdWeb(cfg any, jobs any, opts any) any {
+	repo := alGet(cfg, "repo")
+	runner := sh.pathJoin(repo, "build/alien-run")
+	script := "tests/web/run_web_tests.aln"
+	args := append(
+		[]any{"--lib-dir", "lib", script, "--jobs", alStr(xrtCap16(jobs))},
+		func() any { if alTruthy(alGet(opts, "fast")) { return []any{"--fast"} }; return nil }(),
+		func() any { if alTruthy(alGet(opts, "full")) { return []any{"--full"} }; return nil }(),
+	)
+	if (!(alTruthy(sh.fileP(runner)) && alTruthy(sh.execP(runner)))) {
+		printErr("[FAIL] web: build/alien-run not found or not executable")
+		return 1
+	} else {
+		r := xrtExecInRepo(
+			repo,
+			alGet(cfg, "need-cd"),
+			[]any{alCons("PATH", alGet(cfg, "script-path"))},
+			alCons(runner, args),
+		)
+		xrtWriteStdout(alAt(r, 1))
+		xrtWriteStderr(alAt(r, 2))
+		return alAt(r, 0)
+	}
+}
+
 // Run the `examples` command: deps preflight, all examples (parallel when jobs > 1), and summary.
 // !caps: (!io !fs !exec !actors !try)
 func xrtCmdExamples(cfg any, jobs any) any {
@@ -4988,7 +5019,12 @@ func xaCliMain() any {
 								return 2
 							} else {
 								jobs := alTail(jobsRes)
-								if alEqual(cmd, "deps") {
+								if alEqual(cmd, "web") {
+									return xrtCmdWeb(cfg, jobs, opts)
+								} else if (alTruthy(alGet(opts, "fast")) || alTruthy(alGet(opts, "full"))) {
+									printErr("ERROR: --fast and --full are only supported by web")
+									return 2
+								} else if alEqual(cmd, "deps") {
 									return xrtRunDeps(alGet(cfg, "repo"), alGet(cfg, "aug-path"))
 								} else if alEqual(cmd, "summary-selftest") {
 									return xrtCmdSummarySelftest(cfg)

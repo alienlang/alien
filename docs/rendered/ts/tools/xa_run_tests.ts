@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 169 fns, 0 structs | 89 effectful]
+// [Alien pure view (ts) | 170 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -472,14 +472,16 @@ export function xrtCliSpecs(): unknown {
   return [
     ["jobs", sym("str"), "-j", null, "Max parallel jobs (1..9999; default auto 1..8)"],
     ["gc-size", sym("str"), null, null, "Runtime GC nursery size in bytes (ELF _start flag)"],
-    ["gc-thresh", sym("str"), null, null, "Runtime GC threshold in bytes (ELF _start flag)"]
+    ["gc-thresh", sym("str"), null, null, "Runtime GC threshold in bytes (ELF _start flag)"],
+    ["fast", sym("flag"), null, null, "Run the default AlienWeb suite (web only)"],
+    ["full", sym("flag"), null, null, "Include long fuzz and DST suites (web only)"]
   ];
 }
 
 /** Format the concise usage string plus exp.cli option details. */
 export function xrtUsageText(prog: unknown): unknown {
   const p = ((stringp(prog) && (al_len(prog) > 0n)) ? prog : "alien-runner");
-  return ("usage: " + p + " [-j N|--jobs N] [deps|test|examples|verify|all|fuzz|summary-selftest]\n\n" + cli.formatUsage(p, "Native Alien test, examples, and verification runner.", xrtCliSpecs()));
+  return ("usage: " + p + " [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]\n\n" + cli.formatUsage(p, "Native Alien test, examples, and verification runner.", xrtCliSpecs()));
 }
 
 /** Scan past leading '0' bytes in an all-digit string, returning the index of the first non-zero digit. */
@@ -746,17 +748,20 @@ export function xrtCap16(n: unknown): unknown {
   }
 }
 
-/** Test whether cmd is one of the seven supported subcommands. */
+/** Recognize a supported subcommand before probing the toolchain. */
 export function xrtValidCmdP(cmd: unknown): unknown {
   return (
     al_equal(cmd, "deps") ||
     (
       al_equal(cmd, "test") ||
       (
-        al_equal(cmd, "examples") ||
+        al_equal(cmd, "web") ||
         (
-          al_equal(cmd, "verify") ||
-          (al_equal(cmd, "all") || (al_equal(cmd, "fuzz") || al_equal(cmd, "summary-selftest")))
+          al_equal(cmd, "examples") ||
+          (
+            al_equal(cmd, "verify") ||
+            (al_equal(cmd, "all") || (al_equal(cmd, "fuzz") || al_equal(cmd, "summary-selftest")))
+          )
         )
       )
     )
@@ -3355,6 +3360,29 @@ export function xrtCmdTest(cfg: unknown, jobs: unknown): unknown {
   }
 }
 
+/** Delegate the opt-in web gate without requiring the compiler self-test or proof tools. */
+// local
+/** @caps (!io !fs-ro !exec) */
+function xrtCmdWeb(cfg: unknown, jobs: unknown, opts: unknown): unknown {
+  const repo = cfg.get("repo");
+  const runner = sh.pathJoin(repo, "build/alien-run");
+  const script = "tests/web/run_web_tests.aln";
+  const args = append(
+    ["--lib-dir", "lib", script, "--jobs", al_str(xrtCap16(jobs))],
+    (al_truthy(opts.get("fast")) ? ["--fast"] : null),
+    (al_truthy(opts.get("full")) ? ["--full"] : null)
+  );
+  if ((!(al_truthy(sh.fileP(runner)) && al_truthy(sh.execP(runner))))) {
+    printErr("[FAIL] web: build/alien-run not found or not executable");
+    return 1n;
+  } else {
+    const r = xrtExecInRepo(repo, cfg.get("need-cd"), [cons("PATH", cfg.get("script-path"))], cons(runner, args));
+    xrtWriteStdout(al_at(r, 1n));
+    xrtWriteStderr(al_at(r, 2n));
+    return al_at(r, 0n);
+  }
+}
+
 /** Run the `examples` command: deps preflight, all examples (parallel when jobs > 1), and summary. */
 /** @caps (!io !fs !exec !actors !try) */
 export function xrtCmdExamples(cfg: unknown, jobs: unknown): unknown {
@@ -3842,7 +3870,12 @@ export function xaCliMain(): unknown {
                 return 2n;
               } else {
                 const jobs = tail(jobsRes);
-                if (al_equal(cmd, "deps")) {
+                if (al_equal(cmd, "web")) {
+                  return xrtCmdWeb(cfg, jobs, opts);
+                } else if ((al_truthy(opts.get("fast")) || al_truthy(opts.get("full")))) {
+                  printErr("ERROR: --fast and --full are only supported by web");
+                  return 2n;
+                } else if (al_equal(cmd, "deps")) {
                   return xrtRunDeps(cfg.get("repo"), cfg.get("aug-path"));
                 } else if (al_equal(cmd, "summary-selftest")) {
                   return xrtCmdSummarySelftest(cfg);
