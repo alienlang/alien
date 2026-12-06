@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 105 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 103 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -189,23 +189,6 @@ pub fn xa_be_x64_load_op_xmm_typed(op: Val, ety: Val, xreg: Val, loc_map: Val, v
     }
 }
 
-/// Encode SSE2 `pcmpgtb xmm_dst, xmm_src` (`66 [REX] 0F 64 ModRM`) padded to 8 bytes with a recommended
-/// 3- or 4-byte NOP (`0F 1F 00` / `0F 1F 40 00`) as a positive 56-bit fixnum for opcode 46 (`quad-data`).
-/// Using opcode 46 pushes packed integers onto `cacc` (compatible with parallel chunk packing) and keeps ELF == GAS.
-// local
-fn xa_be_x64_pcmpgtb_q64(dst: Val, src: Val) -> Val {
-    let modrm = (192 | (al_wrap(((dst & 7) << 3)) | (src & 7)));
-    if ((dst >= 8) || (src >= 8)) {
-        let rex = (64 | ((if (dst >= 8) { 4 } else { 0 }) | (if (src >= 8) { 1 } else { 0 })));
-        let lo = (102 | (al_wrap((rex << 8)) | (al_wrap((15 << 16)) | al_wrap((100 << 24)))));
-        let hi = (modrm | 2035456);
-        (lo | al_wrap((hi << 32)))
-    } else {
-        let lo = (6557542 | al_wrap((modrm << 24)));
-        (lo | al_wrap((4202255 << 32)))
-    }
-}
-
 /// Encode AVX2 `vpcmpgtb ymm_dst, ymm_src1, ymm_src2` (3-byte VEX `C4 b1 b2 64 ModRM`) padded with a 3-byte NOP
 /// (`0F 1F 00`) as a positive 56-bit fixnum for opcode 46 (`quad-data`).
 // local
@@ -218,16 +201,6 @@ fn xa_be_x64_vpcmpgtb_q64(dst: Val, src1: Val, src2: Val) -> Val {
     let lo = (196 | (al_wrap((b1 << 8)) | (al_wrap((b2 << 16)) | al_wrap((100 << 24)))));
     let hi = (modrm | 2035456);
     (lo | al_wrap((hi << 32)))
-}
-
-/// Emit a 2-address SSE XMM binop, routing `'pcmpgtb` through opcode 46 so parallel workers and ELF == GAS work.
-// local
-fn xa_be_x64_emit_xx_op(xx_op: Val, r_d: Val, r_s: Val, st: Val) -> Val {
-    if al_eq(xx_op, sym("pcmpgtb")) {
-        xa_be_x64_emit(vec![46, xa_be_x64_pcmpgtb_q64(r_d, r_s)], st)
-    } else {
-        xa_be_x64_emit(vec![xx_op, r_d, r_s], st)
-    }
 }
 
 /// Float/SIMD binary op helper on XMM (dst = a op b; `f32-cvt-p` promotes f32->f64->op->f32; `simd16-p` uses 128b save/restore)
@@ -272,11 +245,11 @@ pub fn xa_be_x64_emit_xmm_binop_ex(xx_op: Val, dst_xloc: Val, op_a: Val, op_b: V
                 let __th_1 = s1;
                 let __th_2 = xa_be_x64_emit(vec![116, r_d, r_d], __th_1);
                 let __th_3 = xa_be_x64_emit(vec![116, t1, t1], __th_2);
-                let __th_4 = xa_be_x64_emit_xx_op(xx_op, r_d, t1, __th_3);
+                let __th_4 = xa_be_x64_emit(vec![xx_op, r_d, t1], __th_3);
                 xa_be_x64_emit(vec![117, r_d, r_d], __th_4)
             }
         } else {
-            xa_be_x64_emit_xx_op(xx_op, r_d, t1, s1)
+            xa_be_x64_emit(vec![xx_op, r_d, t1], s1)
         };
         let s3 = {
             let __th_1 = s2;
@@ -291,14 +264,14 @@ pub fn xa_be_x64_emit_xmm_binop_ex(xx_op: Val, dst_xloc: Val, op_a: Val, op_b: V
     } else {
         let st1 = xa_be_x64_load_op_xmm_typed(op_a, ety, r_d, loc_map, vmap, fr, data_map, st0);
         let st2 = if (bx >= 0) {
-            xa_be_x64_emit_xx_op(xx_op, r_d, bx, st1)
+            xa_be_x64_emit(vec![xx_op, r_d, bx], st1)
         } else {
             {
                 let t1 = xa_be_x64_pick_xmm_temp(vec![r_d]);
                 let __th_1 = st1;
                 let __th_2 = xa_be_x64_emit(vec![st_op, 5, tmp1, t1], __th_1);
                 let __th_3 = xa_be_x64_load_op_xmm_typed(op_b, ety, t1, loc_map, vmap, fr, data_map, __th_2);
-                let __th_4 = xa_be_x64_emit_xx_op(xx_op, r_d, t1, __th_3);
+                let __th_4 = xa_be_x64_emit(vec![xx_op, r_d, t1], __th_3);
                 xa_be_x64_emit(vec![ld_op, t1, 5, tmp1], __th_4)
             }
         };
@@ -953,8 +926,8 @@ pub fn xa_be_x64_const_bcast_rep64(ety: Val, imm: Val) -> Val {
     }
 }
 
-/// Emit a 16-byte static data constant and load it into `tx` via RIP-relative `lea r11` + `movdqu`,
-/// avoiding 10-byte `movabsq`, GPR->XMM crossing, and `punpcklqdq` on constant integer `v.broadcast`.
+/// Emit a 16-byte static data constant and load it into `tx` via single-instruction RIP-relative `movdqu`,
+/// avoiding `lea r11`, `r11` clobber, 10-byte `movabsq`, GPR->XMM crossing, and `punpcklqdq`.
 // local
 fn xa_be_x64_emit_const_v16_load(rep64: Val, tx: Val, st: Val) -> Val {
     let lp = xa_be_x64_new_data_lbl("xbx_vb16_", st);
@@ -967,9 +940,7 @@ fn xa_be_x64_emit_const_v16_load(rep64: Val, tx: Val, st: Val) -> Val {
         let __th_4 = xa_cmod_emit_data(vec![46, rep64], __th_3);
         xa_cmod_emit_data(vec![46, rep64], __th_4)
     };
-    let __th_1 = vec![nth(0, st1), nth(1, st1), cm1];
-    let __th_2 = xa_be_x64_emit(vec![15, 11, lbl], __th_1);
-    xa_be_x64_emit(vec![81, tx, 11, 0], __th_2)
+    xa_be_x64_emit(vec![180, tx, lbl], vec![nth(0, st1), nth(1, st1), cm1])
 }
 
 /// Lower v.broadcast by replicating a scalar across all 128-bit XMM lanes (movddup, shifts+punpcklqdq, or byte-splat multiply).
@@ -1312,7 +1283,7 @@ pub fn xa_be_x64_emit_v_binop(opstr: Val, d0_xloc: Val, args: Val, valtbl: Val, 
     } else if ((opstr == "v.cmpeq") && (ety == "i8") && (lanes == 16)) {
         xa_be_x64_emit_xmm_binop_ex(82, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, "i64", None, true)
     } else if ((opstr == "v.cmpgt") && (ety == "i8") && (lanes == 16)) {
-        xa_be_x64_emit_xmm_binop_ex(sym("pcmpgtb"), d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, "i64", None, true)
+        xa_be_x64_emit_xmm_binop_ex(181, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, "i64", None, true)
     } else {
         xa_be_x64_emit_v_lane_op(opstr, d0_xloc, vty, op_a, op_b, None, loc_map, vmap, fr, data_map, st)
     }
@@ -2098,7 +2069,7 @@ pub fn xa_be_x64_v_binop_opc(opstr: Val, ety: Val, tb: Val) -> Val {
             }
         } else if (opstr == "v.cmpgt") {
             if (ety == "i8") {
-                sym("pcmpgtb")
+                181
             } else {
                 None
             }
@@ -2136,15 +2107,15 @@ pub fn xa_be_x64_v_fast_binop(opstr: Val, args: Val, d0_xloc: Val, d0_ty: Val, v
             xa_be_x64_emit(vec![opc, dx, ax, bx], st)
         }
     } else if (dx == ax) {
-        xa_be_x64_emit_xx_op(opc, dx, bx, st)
+        xa_be_x64_emit(vec![opc, dx, bx], st)
     } else if (!(dx == bx)) {
         let __th_1 = st;
         let __th_2 = xa_be_x64_emit(vec![152, dx, ax], __th_1);
-        xa_be_x64_emit_xx_op(opc, dx, bx, __th_2)
+        xa_be_x64_emit(vec![opc, dx, bx], __th_2)
     } else if ((opstr == "v.cmpgt") || (al_truthy(&(xa_be_x64_v_float_p(ety))) && (!(opstr == "v.or")))) {
         None
     } else {
-        xa_be_x64_emit_xx_op(opc, dx, ax, st)
+        xa_be_x64_emit(vec![opc, dx, ax], st)
     }
 }
 

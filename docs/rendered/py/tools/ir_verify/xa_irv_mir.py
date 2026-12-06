@@ -709,11 +709,11 @@ def xav_amir_check_inst_bounds(ins, fn_name: str, idx: int, local_lbls: XaiStrSe
         alen = xav_list_len(ins)
         if ((not numberp(op)) or
             (op < 0) or
-            (op > 179) or
+            (op > 181) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149)):
-            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..179: " + str(op))
+            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..181: " + str(op))
         elif (al_num_eq(op, 177) or al_num_eq(op, 178)):
             if (not (al_num_eq(alen, 2) and al_truthy(xav_reg_ok_p(nth(1, ins))))):
                 return (fn_name + "@" + str(idx) + ": invalid FSGSBASE reg operand in op " + str(op))
@@ -847,7 +847,8 @@ def xav_amir_check_inst_bounds(ins, fn_name: str, idx: int, local_lbls: XaiStrSe
             al_num_eq(op, 158) or
             al_num_eq(op, 159) or
             al_num_eq(op, 160) or
-            al_num_eq(op, 179)):
+            al_num_eq(op, 179) or
+            al_num_eq(op, 181)):
             if (al_num_eq(alen, 3) and
                 al_truthy(xav_reg_ok_p(nth(1, ins))) and
                 al_truthy(xav_reg_ok_p(nth(2, ins)))):
@@ -911,6 +912,15 @@ def xav_amir_check_inst_labels(ins: list[Any], fn_name: str, idx: int, local_lbl
             return (fn_name + "@" + str(idx) + ": rip-relative reference to another function's internal code label: " + str(nth(2, ins)))
         elif (not al_truthy(xav_amir_lrip_lbl_ok_p(nth(2, ins), local_lbls, fn_entries, code_lbls))):
             return (fn_name + "@" + str(idx) + ": forbidden lea-rip of a label outside the user code and static data namespaces: " + str(nth(2, ins)))
+        else:
+            return None
+    elif al_num_eq(op, 180):
+        if (not (al_num_eq(alen, 3) and
+            al_truthy(xav_reg_ok_p(nth(1, ins))) and
+            al_truthy(xav_lbl_operand_ok_p(nth(2, ins))))):
+            return (fn_name + "@" + str(idx) + ": invalid movdqu-xrip operand in op 180")
+        elif (not al_truthy(xav_amir_static_obj_lbl_p(nth(2, ins), code_lbls))):
+            return (fn_name + "@" + str(idx) + ": forbidden movdqu-xrip of a non-static-data label: " + str(nth(2, ins)))
         else:
             return None
     elif (al_num_eq(op, 16) and

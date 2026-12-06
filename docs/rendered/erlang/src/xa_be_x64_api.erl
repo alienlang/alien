@@ -3027,7 +3027,7 @@ xa_be_x64_jit_need_lbls(Insts, LocalLbls, Need) ->
             Ins = al_car(Insts),
             Lbl = case al_car(Ins) of
                 AlCase_1 when AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 17; AlCase_1 =:= 47 -> al_nth(1, Ins);
-                AlCase_2 when AlCase_2 =:= 5; AlCase_2 =:= 6; AlCase_2 =:= 15; AlCase_2 =:= 16 -> al_nth(2, Ins);
+                AlCase_2 when AlCase_2 =:= 5; AlCase_2 =:= 6; AlCase_2 =:= 15; AlCase_2 =:= 16; AlCase_2 =:= 180 -> al_nth(2, Ins);
                 _ -> nil
             end,
             xa_be_x64_jit_need_lbls(
@@ -3212,13 +3212,26 @@ xa_be_x64_jit_rw_ins(Ins, Jc, NextId, VenMap, VenRev, Acc) ->
                                 end
                             end
                     end;
-                    false -> case (Op =:= 47) of
-                        true -> Ext_4 = xa_be_x64_jit_ext_target(al_nth(1, Ins), LocalLbls),
+                    false -> case (Op =:= 180) of
+                        true -> Ext_4 = xa_be_x64_jit_ext_target(al_nth(2, Ins), LocalLbls),
                         case (Ext_4 =:= nil orelse Ext_4 =:= []) of
                             true -> [al_cons(Ins, Acc), NextId, VenMap, VenRev];
-                            false -> [al_cons([46, xa_be_x64_jit_lookup_ext(Ext_4, ExtTbl)], Acc), NextId, VenMap, VenRev]
+                            false ->
+                                Addr_2 = xa_be_x64_jit_lookup_ext(Ext_4, ExtTbl),
+                                Reg_2 = al_nth(1, Ins),
+                                case al_truthy(xa_be_x64_jit_rel32_safe_p(Addr_2, Jitvbase)) of
+                                    true -> [al_cons(Ins, Acc), NextId, VenMap, VenRev];
+                                    false -> [[[81, Reg_2, 11, 0] | al_cons([4, 11, Addr_2], Acc)], NextId, VenMap, VenRev]
+                                end
                         end;
-                        false -> [al_cons(Ins, Acc), NextId, VenMap, VenRev]
+                        false -> case (Op =:= 47) of
+                            true -> Ext_5 = xa_be_x64_jit_ext_target(al_nth(1, Ins), LocalLbls),
+                            case (Ext_5 =:= nil orelse Ext_5 =:= []) of
+                                true -> [al_cons(Ins, Acc), NextId, VenMap, VenRev];
+                                false -> [al_cons([46, xa_be_x64_jit_lookup_ext(Ext_5, ExtTbl)], Acc), NextId, VenMap, VenRev]
+                            end;
+                            false -> [al_cons(Ins, Acc), NextId, VenMap, VenRev]
+                        end
                     end
                 end
             end
@@ -3232,7 +3245,7 @@ xa_be_x64_jit_rw_loop(Insts, Jc, NextId, VenMap, VenRev, Acc) ->
         false ->
             Ins = al_car(Insts),
             case al_car(Ins) of
-                AlCase_1 when AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 47 -> R = xa_be_x64_jit_rw_ins(Ins, Jc, NextId, VenMap, VenRev, Acc),
+                AlCase_1 when AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 47; AlCase_1 =:= 180 -> R = xa_be_x64_jit_rw_ins(Ins, Jc, NextId, VenMap, VenRev, Acc),
                 xa_be_x64_jit_rw_loop(al_cdr(Insts), Jc, al_nth(1, R), al_nth(2, R), al_nth(3, R), al_nth(0, R));
                 _ -> xa_be_x64_jit_rw_loop(al_cdr(Insts), Jc, NextId, VenMap, VenRev, al_cons(Ins, Acc))
             end

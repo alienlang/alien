@@ -3241,8 +3241,8 @@ export function xaBeX64ChkOneInst(ins: unknown, idx: unknown, errs: unknown): un
     const op = head(ins);
     if ((!numberp(op))) {
       return cons(("non-integer opcode at #" + al_str(idx)), errs);
-    } else if (((op < 0n) || (op > 179n) || (op === 146n) || (op === 147n) || (op === 149n))) {
-      return cons(("opcode out of range 0..179 at #" + al_str(idx)), errs);
+    } else if (((op < 0n) || (op > 181n) || (op === 146n) || (op === 147n) || (op === 149n))) {
+      return cons(("opcode out of range 0..181 at #" + al_str(idx)), errs);
     } else if (((op === 177n) || (op === 178n))) {
       if (al_truthy(xaBeX64ChkRegP(nth(1n, ins)))) {
         return errs;
@@ -3296,7 +3296,7 @@ export function xaBeX64ChkOneInst(ins: unknown, idx: unknown, errs: unknown): un
       } else {
         return cons(("invalid shift/rot imm operand at #" + al_str(idx)), errs);
       }
-    } else if (((op === 15n) || (op === 16n))) {
+    } else if (((op === 15n) || (op === 16n) || (op === 180n))) {
       if ((al_truthy(xaBeX64ChkRegP(nth(1n, ins))) && (!(nth(2n, ins) === null)))) {
         return errs;
       } else {
@@ -3422,7 +3422,8 @@ export function xaBeX64ChkOneInstExt(ins: unknown, op: unknown, idx: unknown, er
     (op === 169n) ||
     (op === 170n) ||
     (op === 173n) ||
-    (op === 179n))) {
+    (op === 179n) ||
+    (op === 181n))) {
     if ((al_truthy(xaBeX64ChkRegP(nth(1n, ins))) && al_truthy(xaBeX64ChkRegP(nth(2n, ins))))) {
       return errs;
     } else {

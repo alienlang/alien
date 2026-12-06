@@ -157,6 +157,7 @@
     ((equal op "mov-gsi64") 150)
     ((equal op "movdqu-mx") 151)
     ((equal op "movdqa-xx") 152)
+    ((equal op "movdqu-xrip") 180)
     (t (xa-op-id-bad op))))
 
 ;; Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE/SSSE3 packed ops) to dense opcode IDs.
@@ -174,6 +175,7 @@
     ((equal op "punpckhqdq-xx") 153)
     ((equal op "paddd-xx") 154)
     ((equal op "paddb-xx") 179)
+    ((equal op "pcmpgtb-xx") 181)
     ((equal op "pshufd-xxi") 155)
     ((equal op "pshufb-xx") 156)
     ((equal op "palignr-xxi") 157)
@@ -1283,7 +1285,7 @@
         79 81 82 83 85 86 87 88 89 90 91 92 94 95 96 97 98 99 100 101 102
         105 106 107 108 109 110 111 112 113 114 115 116 117 118 119
         121 122 123 124 125 126 127 128 129 130 131 133 134 161 162
-        164 165 166 167 168 169 170 171 172 173 174 175 176 178 179)
+        164 165 166 167 168 169 170 171 172 173 174 175 176 178 179 180 181)
        nil)
       ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44
         56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 138 139 141 143 148 163 177)
@@ -1793,7 +1795,7 @@
     ((76 145) '(2 3))
     ((81 82 83 85 86 87 88 89 90 91 94 95 96 97 98 99 100 101 102 106 107 108 109 110 111 112 113 114 115 116 117 118
       119 121 122 123 124 125 126 127 128 129 130 131 133 134 151 152 153 154 155 156 157 158 159 160 161 162
-      164 165 166 167 168 169 170 171 172 173 174 175 176 179)
+      164 165 166 167 168 169 170 171 172 173 174 175 176 179 180 181)
      nil)
     (else 'unk)))
 
@@ -2511,6 +2513,8 @@
     (176 (xa-gas-yyy "  vfmadd213ps " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
     (177 (xa-cat3 "  rdgsbase " (xa-reg-name (nth 1 ins)) "\n"))
     (178 (xa-cat3 "  wrgsbase " (xa-reg-name (nth 1 ins)) "\n"))
+    (180 (xa-cat5 "  movdqu " (xa-xmm-name (nth 1 ins)) ", xmmword ptr [rip + " (xa-gas-lbl (nth 2 ins)) "]\n"))
+    (181 (xa-gas-xx "  pcmpgtb " (nth 1 ins) (nth 2 ins)))
     (else (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins))))))
 
 ;; Render one normalized x86-64 IR instruction as an Intel-syntax GAS assembly line.

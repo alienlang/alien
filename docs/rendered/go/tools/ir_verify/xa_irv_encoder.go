@@ -485,7 +485,7 @@ func xavGenR5Ops(ccs XaiStrList, a0 []any) []any {
 		__th_16,
 	)
 	__th_18 := xavGenRrOps(
-		[]any{152, 153, 154, 156, 158, 159, 160, 179},
+		[]any{152, 153, 154, 156, 158, 159, 160, 179, 181},
 		[]any{alCons(0, 1), alCons(0, 7), alCons(7, 8), alCons(8, 12), alCons(12, 15), alCons(15, 0)},
 		__th_17,
 	)
@@ -572,21 +572,22 @@ func xavBuildEncCodeIr() []any {
 	a_16 := xavPushInsts(a_15, 15(0, ".Lfar"), 15(12, ".Lfar"), 15(15, ".Lstart"))
 	a_17 := xavPushInsts(a_16, 16(0, ".Lfar"), 16(13, ".Lfar"), 16(15, ".Lstart"))
 	a_18 := xavPushInsts(a_17, 17(".Lfar", 0), 17(".Lfar", 12), 17(".Lstart", 15))
-	a_19 := xavPushInsts(a_18, 18(0), 18(5), 18(8), 18(15))
-	a_20 := xavPushInsts(a_19, 19(15), 19(8), 19(5), 19(0))
-	a_21 := xavPushInsts(a_20, 20(0), 20(7), 20(-128), 20(127), 20(128), 20(100000), 20(-100000))
-	a_22 := xavGenRrOps([]any{22, 23, 24, 25, 26, 27, 28, 29, 30, 37}, rrPairs, a_21)
-	a_23 := xavGenAluriOps([]any{34, 35, 36}, []any{0, 1, 8, 12, 15}, []any{1, 3, 7, 31, 63}, a_22)
-	a_24 := xavPushInsts(a_23, 57(0), 57(12), 58(1), 58(15), 67(8), 67(13))
-	a_25 := xavPushInsts(a_24, 38(0, 0, 0), 38(15, 4, 0), 38(8, 5, 0), 38(12, 12, 16), 38(13, 13, 128))
-	a_26 := xavPushInsts(a_25, 39(0, 0, 0), 39(4, 0, 4), 39(5, 0, 7), 39(12, 16, 12), 39(13, 128, 15))
-	a_27 := xavGenSibAll([]any{0, 4, 5, 12, 13}, trickyIdxs, a_26)
-	a_28 := xavGenAlign16Shifts(a_27)
-	a_29 := xavPushInsts(a_28, 52(), 53(), 54(), 55())
-	a_30 := xavGenRrPairs(56, rrPairs, a_29)
-	a_31 := xavPushInsts(a_30, 59(0), 59(11), 59(15), 60(2), 60(11), 60(12))
-	a_32 := xavPushInsts(
-		a_31,
+	a_19 := xavPushInsts(a_18, 180(0, ".Lfar"), 180(7, ".Lfar"), 180(8, ".Lfar"), 180(15, ".Lstart"))
+	a_20 := xavPushInsts(a_19, 18(0), 18(5), 18(8), 18(15))
+	a_21 := xavPushInsts(a_20, 19(15), 19(8), 19(5), 19(0))
+	a_22 := xavPushInsts(a_21, 20(0), 20(7), 20(-128), 20(127), 20(128), 20(100000), 20(-100000))
+	a_23 := xavGenRrOps([]any{22, 23, 24, 25, 26, 27, 28, 29, 30, 37}, rrPairs, a_22)
+	a_24 := xavGenAluriOps([]any{34, 35, 36}, []any{0, 1, 8, 12, 15}, []any{1, 3, 7, 31, 63}, a_23)
+	a_25 := xavPushInsts(a_24, 57(0), 57(12), 58(1), 58(15), 67(8), 67(13))
+	a_26 := xavPushInsts(a_25, 38(0, 0, 0), 38(15, 4, 0), 38(8, 5, 0), 38(12, 12, 16), 38(13, 13, 128))
+	a_27 := xavPushInsts(a_26, 39(0, 0, 0), 39(4, 0, 4), 39(5, 0, 7), 39(12, 16, 12), 39(13, 128, 15))
+	a_28 := xavGenSibAll([]any{0, 4, 5, 12, 13}, trickyIdxs, a_27)
+	a_29 := xavGenAlign16Shifts(a_28)
+	a_30 := xavPushInsts(a_29, 52(), 53(), 54(), 55())
+	a_31 := xavGenRrPairs(56, rrPairs, a_30)
+	a_32 := xavPushInsts(a_31, 59(0), 59(11), 59(15), 60(2), 60(11), 60(12))
+	a_33 := xavPushInsts(
+		a_32,
 		61(0),
 		61(12),
 		62(3),
@@ -600,11 +601,11 @@ func xavBuildEncCodeIr() []any {
 		66(7),
 		66(15),
 	)
-	a_33 := xavPushInsts(a_32, 68(), 75())
-	a_34 := xavGenRrOps([]any{69, 78, 139}, rrPairs, a_33)
-	a_35 := xavPushInsts(a_34, 70(0, 0), 70(9, 224), 70(15, 65496), 71(0, 0), 71(216, 9), 71(65496, 15))
-	a_36 := xavPushInsts(
-		a_35,
+	a_34 := xavPushInsts(a_33, 68(), 75())
+	a_35 := xavGenRrOps([]any{69, 78, 139}, rrPairs, a_34)
+	a_36 := xavPushInsts(a_35, 70(0, 0), 70(9, 224), 70(15, 65496), 71(0, 0), 71(216, 9), 71(65496, 15))
+	a_37 := xavPushInsts(
+		a_36,
 		72(3, 0, 0),
 		72(4, 8, 12),
 		72(13, 0, 15),
@@ -615,48 +616,48 @@ func xavBuildEncCodeIr() []any {
 		74(12, 128, 15),
 		74(13, 0, 8),
 	)
-	a_37 := xavGenCmovAll(ccs, a_36)
-	a_38 := xavPushInsts(a_37, 77(0, 3, 8), 77(8, 15, -128), 77(12, 13, 100000))
-	a_39 := xavGenRrOps([]any{79, 80, 84, 92, 93}, xPairs, a_38)
-	a_40 := xavGenSseMem(81, xregs, mBases, mDisps, a_39)
-	a_41 := xavGenRrOps([]any{82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 99, 100, 101, 102}, xPairs, a_40)
-	a_42 := xavGenSseMem(95, xregs, mBases, mDisps, a_41)
-	a_43 := xavGenSseMem(96, xregs, mBases, mDisps, a_42)
-	a_44 := xavGenSseMem(97, xregs, mBases, mDisps, a_43)
-	a_45 := xavGenSseMem(98, xregs, mBases, mDisps, a_44)
-	a_46 := xavPushInsts(a_45, 103(), 104(), 105())
-	a_47 := xavGenSseMem(106, xregs, mBases, mDisps, a_46)
-	a_48 := xavGenSseMem(107, xregs, mBases, mDisps, a_47)
-	a_49 := xavPushInsts(a_48, 108(0, 7, 8), 108(8, 12, 15), 108(15, 0, 12))
-	a_50 := xavPushInsts(a_49, 109(0, 7, 8), 109(12, 15, 0), 109(8, 8, 15))
-	a_51 := xavPushInsts(a_50, 110(0, 7, 8), 110(8, 12, 15), 110(15, 8, 0))
-	a_52 := xavGenSseMem(111, xregs, mBases, mDisps, a_51)
-	a_53 := xavPushInsts(a_52, 112(0, 7, 0), 112(0, 7, 1), 112(8, 15, 0), 112(15, 12, 1))
-	a_54 := xavPushInsts(a_53, 113(0, 0, 0), 113(8, 12, 15), 113(15, 15, 15))
-	a_55 := xavGenSseMem(114, xregs, mBases, mDisps, a_54)
-	a_56 := xavGenSseMem(115, xregs, mBases, mDisps, a_55)
-	a_57 := xavGenRrOps([]any{116, 117, 118, 119, 132, 133}, xPairs, a_56)
-	a_58 := xavPushInsts(a_57, 132(4, 0), 132(5, 8), 132(13, 15))
-	a_59 := xavPushInsts(a_58, 120(0, 0, 1), 120(15, 4, 5), 120(8, 5, 12), 120(12, 12, 13), 120(14, 13, 15))
-	a_60 := xavGenSseMem(121, xregs, mBases, mDisps, a_59)
-	a_61 := xavGenSseMem(134, xregs, mBases, mDisps, a_60)
-	a_62 := xavGenSseMem(135, xregs, mBases, mDisps, a_61)
-	a_63 := xavGenSseMem(136, xregs, mBases, mDisps, a_62)
-	a_64 := xavGenAluriOps([]any{137}, []any{0, 1, 3, 8, 12, 15}, []any{0, 1, 7, 13, 16, 31}, a_63)
-	a_65 := xavPushInsts(a_64, 138(0), 138(1), 138(3), 138(7), 138(8), 138(12), 138(15))
-	a_66 := xavGenSseMem(122, xregs, mBases, mDisps, a_65)
-	a_67 := xavPushInsts(a_66, 123(0, 7, 8), 123(8, 12, 15), 123(15, 0, 12))
-	a_68 := xavPushInsts(a_67, 124(0, 7, 8), 124(12, 15, 0), 124(8, 8, 15))
-	a_69 := xavPushInsts(a_68, 125(0, 7, 8), 125(8, 12, 15), 125(15, 8, 0))
-	a_70 := xavGenSseMem(126, xregs, mBases, mDisps, a_69)
-	a_71 := xavGenSseMem(127, xregs, mBases, mDisps, a_70)
-	a_72 := xavGenSseMem(128, xregs, mBases, mDisps, a_71)
-	a_73 := xavPushInsts(a_72, 129(0, 7, 8), 129(8, 12, 15), 129(15, 0, 12))
-	a_74 := xavPushInsts(a_73, 130(0, 7, 8), 130(12, 15, 0), 130(8, 8, 15))
-	a_75 := xavPushInsts(a_74, 131(0, 7, 8), 131(8, 12, 15), 131(15, 8, 0))
-	a_76 := xavGenR5Ops(ccs, a_75)
-	a_77 := xavPushInsts(a_76, 21(), 0(".Lfar"))
-	return reverse(a_77)
+	a_38 := xavGenCmovAll(ccs, a_37)
+	a_39 := xavPushInsts(a_38, 77(0, 3, 8), 77(8, 15, -128), 77(12, 13, 100000))
+	a_40 := xavGenRrOps([]any{79, 80, 84, 92, 93}, xPairs, a_39)
+	a_41 := xavGenSseMem(81, xregs, mBases, mDisps, a_40)
+	a_42 := xavGenRrOps([]any{82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 99, 100, 101, 102}, xPairs, a_41)
+	a_43 := xavGenSseMem(95, xregs, mBases, mDisps, a_42)
+	a_44 := xavGenSseMem(96, xregs, mBases, mDisps, a_43)
+	a_45 := xavGenSseMem(97, xregs, mBases, mDisps, a_44)
+	a_46 := xavGenSseMem(98, xregs, mBases, mDisps, a_45)
+	a_47 := xavPushInsts(a_46, 103(), 104(), 105())
+	a_48 := xavGenSseMem(106, xregs, mBases, mDisps, a_47)
+	a_49 := xavGenSseMem(107, xregs, mBases, mDisps, a_48)
+	a_50 := xavPushInsts(a_49, 108(0, 7, 8), 108(8, 12, 15), 108(15, 0, 12))
+	a_51 := xavPushInsts(a_50, 109(0, 7, 8), 109(12, 15, 0), 109(8, 8, 15))
+	a_52 := xavPushInsts(a_51, 110(0, 7, 8), 110(8, 12, 15), 110(15, 8, 0))
+	a_53 := xavGenSseMem(111, xregs, mBases, mDisps, a_52)
+	a_54 := xavPushInsts(a_53, 112(0, 7, 0), 112(0, 7, 1), 112(8, 15, 0), 112(15, 12, 1))
+	a_55 := xavPushInsts(a_54, 113(0, 0, 0), 113(8, 12, 15), 113(15, 15, 15))
+	a_56 := xavGenSseMem(114, xregs, mBases, mDisps, a_55)
+	a_57 := xavGenSseMem(115, xregs, mBases, mDisps, a_56)
+	a_58 := xavGenRrOps([]any{116, 117, 118, 119, 132, 133}, xPairs, a_57)
+	a_59 := xavPushInsts(a_58, 132(4, 0), 132(5, 8), 132(13, 15))
+	a_60 := xavPushInsts(a_59, 120(0, 0, 1), 120(15, 4, 5), 120(8, 5, 12), 120(12, 12, 13), 120(14, 13, 15))
+	a_61 := xavGenSseMem(121, xregs, mBases, mDisps, a_60)
+	a_62 := xavGenSseMem(134, xregs, mBases, mDisps, a_61)
+	a_63 := xavGenSseMem(135, xregs, mBases, mDisps, a_62)
+	a_64 := xavGenSseMem(136, xregs, mBases, mDisps, a_63)
+	a_65 := xavGenAluriOps([]any{137}, []any{0, 1, 3, 8, 12, 15}, []any{0, 1, 7, 13, 16, 31}, a_64)
+	a_66 := xavPushInsts(a_65, 138(0), 138(1), 138(3), 138(7), 138(8), 138(12), 138(15))
+	a_67 := xavGenSseMem(122, xregs, mBases, mDisps, a_66)
+	a_68 := xavPushInsts(a_67, 123(0, 7, 8), 123(8, 12, 15), 123(15, 0, 12))
+	a_69 := xavPushInsts(a_68, 124(0, 7, 8), 124(12, 15, 0), 124(8, 8, 15))
+	a_70 := xavPushInsts(a_69, 125(0, 7, 8), 125(8, 12, 15), 125(15, 8, 0))
+	a_71 := xavGenSseMem(126, xregs, mBases, mDisps, a_70)
+	a_72 := xavGenSseMem(127, xregs, mBases, mDisps, a_71)
+	a_73 := xavGenSseMem(128, xregs, mBases, mDisps, a_72)
+	a_74 := xavPushInsts(a_73, 129(0, 7, 8), 129(8, 12, 15), 129(15, 0, 12))
+	a_75 := xavPushInsts(a_74, 130(0, 7, 8), 130(12, 15, 0), 130(8, 8, 15))
+	a_76 := xavPushInsts(a_75, 131(0, 7, 8), 131(8, 12, 15), 131(15, 8, 0))
+	a_77 := xavGenR5Ops(ccs, a_76)
+	a_78 := xavPushInsts(a_77, 21(), 0(".Lfar"))
+	return reverse(a_78)
 }
 
 // Build IR for xa-check-enc-sizes covering all 177 active opcodes in 0..179 (adds data pseudos 46..50).

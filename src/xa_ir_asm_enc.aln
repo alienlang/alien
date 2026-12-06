@@ -100,8 +100,9 @@
     (151
       (let ((tl (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
         (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 3 ins) 8)) (fx+ 4 tl) (fx+ 3 tl))))
-    ((152 153 154 158 159 160 179)
+    ((152 153 154 158 159 160 179 181)
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
+    (180 (if (fx>= (nth 1 ins) 8) 9 8))
     ((164 165 166 167 172 173 174 175 176 177 178) 5)
     (168 (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
     ((169 170) (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 4 3))
@@ -391,6 +392,8 @@
     (176 (xa-enc-vex-yyy-pp-raw 2 1 0 168 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (177 (xa-enc-gsbase-raw 1 (nth 1 ins) acc))
     (178 (xa-enc-gsbase-raw 3 (nth 1 ins) acc))
+    (180 (xa-enc-movdqu-xrip-raw (nth 1 ins) (nth 2 ins) vaddr lbls acc))
+    (181 (xa-enc-xx-raw 102 100 (nth 1 ins) (nth 2 ins) acc))
     (else (xa-enc-unary-raw op (nth 1 ins) acc)))))
 
 ;; Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks.
@@ -736,6 +739,20 @@
 ;; Encode a 7-byte RIP-relative 64-bit lea/load/store (REX.W opc ModRM(0,r,5) rel32).
 (def xa-enc-ripop-raw (opc r lbl vaddr lbls acc)
   (xa-enc-ripop-dst opc r lbl (xa-lookup-label lbl lbls) vaddr acc))
+
+;; Encodes an 8/9-byte RIP-relative 128-bit XMM load (`F3 [44] 0F 6F ModRM(0,xmm&7,5) rel32`) using a resolved target.
+(def xa-enc-movdqu-xrip-dst (xmm lbl dst vaddr acc)
+  (let* ((x (xa-chk-reg16 xmm "movdqu-xrip"))
+         (hi (xa-reg-hi x))
+         (mrm (xa-modrm 0 (xa-reg-lo x) 5))
+         (sz (if (fx= hi 1) 9 8))
+         (rel (xa-chk-i32-lbl (fx- dst (fx+ vaddr sz)) lbl))
+         (pfx (if (fx= hi 1) (xa-pk5 243 68 15 111 mrm) (xa-pk4 243 15 111 mrm))))
+    (cons (xa-pk-u32 rel) (cons pfx acc))))
+
+;; Encode an 8/9-byte RIP-relative 128-bit XMM load (`movdqu xmm, [rip + lbl]`).
+(def xa-enc-movdqu-xrip-raw (xmm lbl vaddr lbls acc)
+  (xa-enc-movdqu-xrip-dst xmm lbl (xa-lookup-label lbl lbls) vaddr acc))
 
 ;; Encode 64-bit immediate load using shortest form: 32-bit zero-ext, sign-ext i32, or 10-byte movabs.
 (def xa-enc-movri-raw (dst imm acc)
@@ -1333,6 +1350,18 @@
       (xa-stream-push-ripop opc r lbl vaddr acc)
       (xa-enc-ripop-dst opc r lbl dst vaddr acc))))
 
+;; Emit a resolved RIP-relative movdqu load if target is known, else emit prefix + streaming rel32 patch ref.
+(def xa-stream-enc-movdqu-xrip (xmm lbl vaddr lbls acc)
+  (let ((dst (xa-lbl-get-val lbl lbls)))
+    (if (null dst)
+      (let* ((x (xa-chk-reg16 xmm "movdqu-xrip"))
+             (hi (xa-reg-hi x))
+             (mrm (xa-modrm 0 (xa-reg-lo x) 5))
+             (sz (if (fx= hi 1) 9 8))
+             (pfx (if (fx= hi 1) (xa-pk5 243 68 15 111 mrm) (xa-pk4 243 15 111 mrm))))
+        (cons (cons lbl (fx+ vaddr sz)) (cons pfx acc)))
+      (xa-enc-movdqu-xrip-dst xmm lbl dst vaddr acc))))
+
 ;; Packs a pass-1 byte offset and alignment count into one fixnum `(pos << 20) | acnt` (falling back to a
 ;; cons pair) for allocation-free short-branch checks.
 (def xa-pack-pos-acnt (pos acnt)
@@ -1513,6 +1542,7 @@
       (15 (let ((lbl (nth 2 ins))) (xa-stream-enc-ripop 141 (nth 1 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
       (16 (let ((lbl (nth 2 ins))) (xa-stream-enc-ripop 139 (nth 1 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
       (17 (let ((lbl (nth 1 ins))) (xa-stream-enc-ripop 137 (nth 2 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
+      (180 (let ((lbl (nth 2 ins))) (xa-stream-enc-movdqu-xrip (nth 1 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
       (6 (let ((lbl (nth 2 ins))) (xa-enc-jccs-raw (nth 1 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
       (8 (let ((lbl (nth 1 ins))) (xa-enc-jmps-raw-to lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
       (47 (let ((lbl (nth 1 ins))) (xa-enc-inst-raw ins vaddr (if (numberp lbl) ltbl gtbl) acc)))
@@ -2108,6 +2138,21 @@
     ((has ext-m lbl) 'ext)
     (t (error (cat "xa-emit-x64-obj-bundle: undefined symbol reference: " lbl)))))
 
+;; Encode a relocatable `movdqu-xrip` (op 180) and its PC32 relocation, returning `(bytes-acc . rels-acc)`.
+(def- xa-obj-x64-enc-movdqu-xrip (ins pos sz text-m data-m bss-m ext-m bytes-acc rels-acc)
+  (let* ((x (xa-chk-reg16 (nth 1 ins) "movdqu-xrip"))
+         (lbl (nth 2 ins))
+         (hi (xa-reg-hi x))
+         (mrm (xa-modrm 0 (xa-reg-lo x) 5))
+         (skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m))
+         (local-p (and (eq skind 'text) (not (stringp lbl))))
+         (disp (if local-p (fx- (get text-m lbl) (fx+ pos sz)) 0))
+         (pfx (if (fx= hi 1) (xa-pk5 243 68 15 111 mrm) (xa-pk4 243 15 111 mrm)))
+         (nb (cons (xa-pk-u32 disp) (cons pfx bytes-acc)))
+         (nr (if local-p rels-acc
+               (cons (list (fx+ pos (if (fx= hi 1) 5 4)) 'x64-pc32 skind lbl 0 (fx+ pos sz)) rels-acc))))
+    (cons nb nr)))
+
 ;; Pass 2 for relocatable .text: resolve intra-.text branches and RIP refs to gensym labels directly, record cross-section
 ;; RIP and external PLT32 relocs.
 (def xa-obj-x64-pass2-code (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc)
@@ -2151,6 +2196,9 @@
                 (nb (cons (xa-pk3-u32 (xa-rex-w1 (xa-reg-hi r) 0) opc (xa-modrm 0 (xa-reg-lo r) 5) disp) bytes-acc))
                 (nr (if local-p rels-acc (cons (list (fx+ pos 3) 'x64-pc32 skind lbl 0 (fx+ pos 7)) rels-acc))))
            (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m nb nr)))
+        (180 ;; movdqu-xrip -> x64-pc32
+         (let ((res (xa-obj-x64-enc-movdqu-xrip ins pos sz text-m data-m bss-m ext-m bytes-acc rels-acc)))
+           (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m (car res) (cdr res))))
         (47 (error (cat "xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: " (str (nth 1 ins)))))
         (else
          (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m
@@ -2391,6 +2439,9 @@
                 (nb (cons (xa-pk3-u32 (xa-rex-w1 (xa-reg-hi r) 0) opc (xa-modrm 0 (xa-reg-lo r) 5) disp) bytes-acc))
                 (nr (if local-p rels-acc (cons (list (fx+ pos 3) 'x64-pc32 skind lbl 0 (fx+ pos 7)) rels-acc))))
            (xa-obj-x64-pass2-code-opts (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m nb nr tc-r15-p win64-p)))
+        (180 ;; movdqu-xrip -> x64-pc32
+         (let ((res (xa-obj-x64-enc-movdqu-xrip ins pos sz text-m data-m bss-m ext-m bytes-acc rels-acc)))
+           (xa-obj-x64-pass2-code-opts (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m (car res) (cdr res) tc-r15-p win64-p)))
         (47 (error (cat "xa-emit-x64-obj-bundle-opts: quad-label (op 47) is not permitted in .text: " (str (nth 1 ins)))))
         (else
          (xa-obj-x64-pass2-code-opts (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 223 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 227 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -232,11 +232,16 @@ def xa_inst_size(ins, pos):
             return al_wrap((4 + tl))
         else:
             return al_wrap((3 + tl))
-    elif al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 179):
+    elif al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 179) or al_equal(__xar_case_k, 181):
         if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
             return 5
         else:
             return 4
+    elif al_equal(__xar_case_k, 180):
+        if (nth(1, ins) >= 8):
+            return 9
+        else:
+            return 8
     elif al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 173) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176) or al_equal(__xar_case_k, 177) or al_equal(__xar_case_k, 178):
         return 5
     elif al_equal(__xar_case_k, 168):
@@ -773,6 +778,10 @@ def xa_enc_inst_raw_high(ins, vaddr, lbls, acc):
         return xa_enc_gsbase_raw(1, nth(1, ins), acc)
     elif al_equal(__xar_case_k, 178):
         return xa_enc_gsbase_raw(3, nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 180):
+        return xa_enc_movdqu_xrip_raw(nth(1, ins), nth(2, ins), vaddr, lbls, acc)
+    elif al_equal(__xar_case_k, 181):
+        return xa_enc_xx_raw(102, 100, nth(1, ins), nth(2, ins), acc)
     else:
         return xa_enc_unary_raw(op, nth(1, ins), acc)
 
@@ -1166,6 +1175,20 @@ def xa_enc_ripop_dst(opc, r, lbl, dst, vaddr, acc):
 # Encode a 7-byte RIP-relative 64-bit lea/load/store (REX.W opc ModRM(0,r,5) rel32).
 def xa_enc_ripop_raw(opc, r, lbl, vaddr, lbls, acc):
     return xa_enc_ripop_dst(opc, r, lbl, xa_lookup_label(lbl, lbls), vaddr, acc)
+
+# Encodes an 8/9-byte RIP-relative 128-bit XMM load (`F3 [44] 0F 6F ModRM(0,xmm&7,5) rel32`) using a resolved target.
+def xa_enc_movdqu_xrip_dst(xmm, lbl, dst, vaddr, acc):
+    x = xa_chk_reg16(xmm, "movdqu-xrip")
+    hi = xa_reg_hi(x)
+    mrm = xa_modrm(0, xa_reg_lo(x), 5)
+    sz = (9 if al_num_eq(hi, 1) else 8)
+    rel = xa_chk_i32_lbl(al_wrap((dst - al_wrap((vaddr + sz)))), lbl)
+    pfx = (xa_pk5(243, 68, 15, 111, mrm) if al_num_eq(hi, 1) else xa_pk4(243, 15, 111, mrm))
+    return cons(xa_pk_u32(rel), cons(pfx, acc))
+
+# Encode an 8/9-byte RIP-relative 128-bit XMM load (`movdqu xmm, [rip + lbl]`).
+def xa_enc_movdqu_xrip_raw(xmm, lbl, vaddr, lbls, acc):
+    return xa_enc_movdqu_xrip_dst(xmm, lbl, xa_lookup_label(lbl, lbls), vaddr, acc)
 
 # Encode 64-bit immediate load using shortest form: 32-bit zero-ext, sign-ext i32, or 10-byte movabs.
 def xa_enc_movri_raw(dst, imm, acc):
@@ -1856,6 +1879,19 @@ def xa_stream_enc_ripop(opc, r, lbl, vaddr, lbls, acc):
     else:
         return xa_enc_ripop_dst(opc, r, lbl, dst, vaddr, acc)
 
+# Emit a resolved RIP-relative movdqu load if target is known, else emit prefix + streaming rel32 patch ref.
+def xa_stream_enc_movdqu_xrip(xmm, lbl, vaddr, lbls, acc):
+    dst = xa_lbl_get_val(lbl, lbls)
+    if (dst is None):
+        x = xa_chk_reg16(xmm, "movdqu-xrip")
+        hi = xa_reg_hi(x)
+        mrm = xa_modrm(0, xa_reg_lo(x), 5)
+        sz = (9 if al_num_eq(hi, 1) else 8)
+        pfx = (xa_pk5(243, 68, 15, 111, mrm) if al_num_eq(hi, 1) else xa_pk4(243, 15, 111, mrm))
+        return cons(cons(lbl, al_wrap((vaddr + sz))), cons(pfx, acc))
+    else:
+        return xa_enc_movdqu_xrip_dst(xmm, lbl, dst, vaddr, acc)
+
 # Packs a pass-1 byte offset and alignment count into one fixnum `(pos << 20) | acnt` (falling back to a
 # cons pair) for allocation-free short-branch checks.
 def xa_pack_pos_acnt(pos, acnt):
@@ -2070,6 +2106,9 @@ def xa_stream_fn_enc_inst(ins, vaddr, gtbl, ltbl, acc):
     elif al_equal(__xar_case_k, 17):
         lbl = nth(1, ins)
         return xa_stream_enc_ripop(137, nth(2, ins), lbl, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
+    elif al_equal(__xar_case_k, 180):
+        lbl = nth(2, ins)
+        return xa_stream_enc_movdqu_xrip(nth(1, ins), lbl, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
     elif al_equal(__xar_case_k, 6):
         lbl = nth(2, ins)
         return xa_enc_jccs_raw(nth(1, ins), lbl, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
@@ -2798,6 +2837,35 @@ def xa_obj_x64_classify_lbl(lbl, text_m, data_m, bss_m, ext_m):
     else:
         raise RuntimeError(("xa-emit-x64-obj-bundle: undefined symbol reference: " + lbl))
 
+# Encode a relocatable `movdqu-xrip` (op 180) and its PC32 relocation, returning `(bytes-acc . rels-acc)`.
+# local
+def xa_obj_x64_enc_movdqu_xrip(ins, pos, sz, text_m, data_m, bss_m, ext_m, bytes_acc, rels_acc):
+    x = xa_chk_reg16(nth(1, ins), "movdqu-xrip")
+    lbl = nth(2, ins)
+    hi = xa_reg_hi(x)
+    mrm = xa_modrm(0, xa_reg_lo(x), 5)
+    skind = xa_obj_x64_classify_lbl(lbl, text_m, data_m, bss_m, ext_m)
+    local_p = (al_eq(skind, sym("text")) and al_bool((not stringp(lbl))))
+    disp = (al_wrap((text_m.get(lbl) - al_wrap((pos + sz)))) if al_truthy(local_p) else 0)
+    pfx = (xa_pk5(243, 68, 15, 111, mrm) if al_num_eq(hi, 1) else xa_pk4(243, 15, 111, mrm))
+    nb = cons(xa_pk_u32(disp), cons(pfx, bytes_acc))
+    nr = (
+        rels_acc
+        if al_truthy(local_p)
+        else cons(
+            [
+                al_wrap((pos + (5 if al_num_eq(hi, 1) else 4))),
+                sym("x64-pc32"),
+                skind,
+                lbl,
+                0,
+                al_wrap((pos + sz))
+            ],
+            rels_acc
+        )
+    )
+    return cons(nb, nr)
+
 # Pass 2 for relocatable .text: resolve intra-.text branches and RIP refs to gensym labels directly, record cross-section
 # RIP and external PLT32 relocs.
 def xa_obj_x64_pass2_code(insts, pos, text_m, data_m, bss_m, ext_m, bytes_acc, rels_acc):
@@ -2840,6 +2908,9 @@ def xa_obj_x64_pass2_code(insts, pos, text_m, data_m, bss_m, ext_m, bytes_acc, r
                 else cons([al_wrap((pos + 3)), sym("x64-pc32"), skind, lbl, 0, al_wrap((pos + 7))], rels_acc)
             )
             return xa_obj_x64_pass2_code(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, nb, nr)
+        elif al_equal(__xar_case_k, 180):
+            res = xa_obj_x64_enc_movdqu_xrip(ins, pos, sz, text_m, data_m, bss_m, ext_m, bytes_acc, rels_acc)
+            return xa_obj_x64_pass2_code(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, head(res), tail(res))
         elif al_equal(__xar_case_k, 47):
             raise RuntimeError(("xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: " + str(nth(1, ins))))
         else:
@@ -3116,6 +3187,9 @@ def xa_obj_x64_pass2_code_opts(insts, pos, text_m, data_m, bss_m, ext_m, bytes_a
                 else cons([al_wrap((pos + 3)), sym("x64-pc32"), skind, lbl, 0, al_wrap((pos + 7))], rels_acc)
             )
             return xa_obj_x64_pass2_code_opts(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, nb, nr, tc_r15_p, win64_p)
+        elif al_equal(__xar_case_k, 180):
+            res = xa_obj_x64_enc_movdqu_xrip(ins, pos, sz, text_m, data_m, bss_m, ext_m, bytes_acc, rels_acc)
+            return xa_obj_x64_pass2_code_opts(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, head(res), tail(res), tc_r15_p, win64_p)
         elif al_equal(__xar_case_k, 47):
             raise RuntimeError(("xa-emit-x64-obj-bundle-opts: quad-label (op 47) is not permitted in .text: " + str(nth(1, ins))))
         else:

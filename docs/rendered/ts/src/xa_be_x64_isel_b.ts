@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 105 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 103 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -222,25 +222,6 @@ export function xaBeX64LoadOpXmmTyped(op: unknown, ety: unknown, xreg: unknown, 
 }
 
 /**
- * Encode SSE2 `pcmpgtb xmm_dst, xmm_src` (`66 [REX] 0F 64 ModRM`) padded to 8 bytes with a recommended
- * 3- or 4-byte NOP (`0F 1F 00` / `0F 1F 40 00`) as a positive 56-bit fixnum for opcode 46 (`quad-data`).
- * Using opcode 46 pushes packed integers onto `cacc` (compatible with parallel chunk packing) and keeps ELF == GAS.
- */
-// local
-function xaBeX64PcmpgtbQ64(dst: unknown, src: unknown): unknown {
-  const modrm = (192n | (al_wrap(((dst & 7n) << 3n)) | (src & 7n)));
-  if (((dst >= 8n) || (src >= 8n))) {
-    const rex = (64n | (((dst >= 8n) ? 4n : 0n) | ((src >= 8n) ? 1n : 0n)));
-    const lo = (102n | (al_wrap((rex << 8n)) | (al_wrap((15n << 16n)) | al_wrap((100n << 24n)))));
-    const hi = (modrm | 2035456n);
-    return (lo | al_wrap((hi << 32n)));
-  } else {
-    const lo = (6557542n | al_wrap((modrm << 24n)));
-    return (lo | al_wrap((4202255n << 32n)));
-  }
-}
-
-/**
  * Encode AVX2 `vpcmpgtb ymm_dst, ymm_src1, ymm_src2` (3-byte VEX `C4 b1 b2 64 ModRM`) padded with a 3-byte NOP
  * (`0F 1F 00`) as a positive 56-bit fixnum for opcode 46 (`quad-data`).
  */
@@ -254,16 +235,6 @@ function xaBeX64VpcmpgtbQ64(dst: unknown, src1: unknown, src2: unknown): unknown
   const lo = (196n | (al_wrap((b1 << 8n)) | (al_wrap((b2 << 16n)) | al_wrap((100n << 24n)))));
   const hi = (modrm | 2035456n);
   return (lo | al_wrap((hi << 32n)));
-}
-
-/** Emit a 2-address SSE XMM binop, routing `'pcmpgtb` through opcode 46 so parallel workers and ELF == GAS work. */
-// local
-function xaBeX64EmitXxOp(xxOp: unknown, rD: unknown, rS: unknown, st: unknown): unknown {
-  if (al_eq(xxOp, sym("pcmpgtb"))) {
-    return xaBeX64Emit([46n, xaBeX64PcmpgtbQ64(rD, rS)], st);
-  } else {
-    return xaBeX64Emit([xxOp, rD, rS], st);
-  }
 }
 
 /** Float/SIMD binary op helper on XMM (dst = a op b; `f32-cvt-p` promotes f32->f64->op->f32; `simd16-p` uses 128b save/restore) */
@@ -301,10 +272,10 @@ export function xaBeX64EmitXmmBinopEx(xxOp: unknown, dstXloc: unknown, opA: unkn
           const __th_1 = s1;
           const __th_2 = xaBeX64Emit([116n, rD, rD], __th_1);
           const __th_3 = xaBeX64Emit([116n, t1, t1], __th_2);
-          const __th_4 = xaBeX64EmitXxOp(xxOp, rD, t1, __th_3);
+          const __th_4 = xaBeX64Emit([xxOp, rD, t1], __th_3);
           return xaBeX64Emit([117n, rD, rD], __th_4);
         })()
-        : xaBeX64EmitXxOp(xxOp, rD, t1, s1)
+        : xaBeX64Emit([xxOp, rD, t1], s1)
     );
     const s3 = (() => {
       const __th_1 = s2;
@@ -320,13 +291,13 @@ export function xaBeX64EmitXmmBinopEx(xxOp: unknown, dstXloc: unknown, opA: unkn
     const st1 = xaBeX64LoadOpXmmTyped(opA, ety, rD, locMap, vmap, fr, dataMap, st0);
     const st2 = (
       (bx >= 0n)
-        ? xaBeX64EmitXxOp(xxOp, rD, bx, st1)
+        ? xaBeX64Emit([xxOp, rD, bx], st1)
         : (() => {
           const t1 = xaBeX64PickXmmTemp([rD]);
           const __th_1 = st1;
           const __th_2 = xaBeX64Emit([stOp, 5n, tmp1, t1], __th_1);
           const __th_3 = xaBeX64LoadOpXmmTyped(opB, ety, t1, locMap, vmap, fr, dataMap, __th_2);
-          const __th_4 = xaBeX64EmitXxOp(xxOp, rD, t1, __th_3);
+          const __th_4 = xaBeX64Emit([xxOp, rD, t1], __th_3);
           return xaBeX64Emit([ldOp, t1, 5n, tmp1], __th_4);
         })()
     );
@@ -963,8 +934,8 @@ export function xaBeX64ConstBcastRep64(ety: unknown, imm: unknown): unknown {
 }
 
 /**
- * Emit a 16-byte static data constant and load it into `tx` via RIP-relative `lea r11` + `movdqu`,
- * avoiding 10-byte `movabsq`, GPR->XMM crossing, and `punpcklqdq` on constant integer `v.broadcast`.
+ * Emit a 16-byte static data constant and load it into `tx` via single-instruction RIP-relative `movdqu`,
+ * avoiding `lea r11`, `r11` clobber, 10-byte `movabsq`, GPR->XMM crossing, and `punpcklqdq`.
  */
 // local
 function xaBeX64EmitConstV16Load(rep64: unknown, tx: unknown, st: unknown): unknown {
@@ -978,9 +949,7 @@ function xaBeX64EmitConstV16Load(rep64: unknown, tx: unknown, st: unknown): unkn
     const __th_4 = xaCmodEmitData([46n, rep64], __th_3);
     return xaCmodEmitData([46n, rep64], __th_4);
   })();
-  const __th_1 = [nth(0n, st1), nth(1n, st1), cm1];
-  const __th_2 = xaBeX64Emit([15n, 11n, lbl], __th_1);
-  return xaBeX64Emit([81n, tx, 11n, 0n], __th_2);
+  return xaBeX64Emit([180n, tx, lbl], [nth(0n, st1), nth(1n, st1), cm1]);
 }
 
 /** Lower v.broadcast by replicating a scalar across all 128-bit XMM lanes (movddup, shifts+punpcklqdq, or byte-splat multiply). */
@@ -1323,7 +1292,7 @@ export function xaBeX64EmitVBinop(opstr: unknown, d0Xloc: unknown, args: unknown
   } else if ((al_equal(opstr, "v.cmpeq") && al_equal(ety, "i8") && (lanes === 16n))) {
     return xaBeX64EmitXmmBinopEx(82n, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "i64", null, true);
   } else if ((al_equal(opstr, "v.cmpgt") && al_equal(ety, "i8") && (lanes === 16n))) {
-    return xaBeX64EmitXmmBinopEx(sym("pcmpgtb"), d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "i64", null, true);
+    return xaBeX64EmitXmmBinopEx(181n, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "i64", null, true);
   } else {
     return xaBeX64EmitVLaneOp(opstr, d0Xloc, vty, opA, opB, null, locMap, vmap, fr, dataMap, st);
   }
@@ -2108,7 +2077,7 @@ export function xaBeX64VBinopOpc(opstr: unknown, ety: unknown, tb: unknown): unk
       }
     } else if (al_equal(opstr, "v.cmpgt")) {
       if (al_equal(ety, "i8")) {
-        return sym("pcmpgtb");
+        return 181n;
       } else {
         return null;
       }
@@ -2148,15 +2117,15 @@ export function xaBeX64VFastBinop(opstr: unknown, args: unknown, d0Xloc: unknown
       return xaBeX64Emit([opc, dx, ax, bx], st);
     }
   } else if ((dx === ax)) {
-    return xaBeX64EmitXxOp(opc, dx, bx, st);
+    return xaBeX64Emit([opc, dx, bx], st);
   } else if ((!(dx === bx))) {
     const __th_1 = st;
     const __th_2 = xaBeX64Emit([152n, dx, ax], __th_1);
-    return xaBeX64EmitXxOp(opc, dx, bx, __th_2);
+    return xaBeX64Emit([opc, dx, bx], __th_2);
   } else if ((al_equal(opstr, "v.cmpgt") || (al_truthy(xaBeX64VFloatP(ety)) && (!(al_equal(opstr, "v.or")))))) {
     return null;
   } else {
-    return xaBeX64EmitXxOp(opc, dx, ax, st);
+    return xaBeX64Emit([opc, dx, ax], st);
   }
 }
 

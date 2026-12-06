@@ -144,19 +144,6 @@
       (xa-be-x64-emit (list 117 xreg xreg) st1)
       st1)))
 
-;; Encode SSE2 `pcmpgtb xmm_dst, xmm_src` (`66 [REX] 0F 64 ModRM`) padded to 8 bytes with a recommended
-;; 3- or 4-byte NOP (`0F 1F 00` / `0F 1F 40 00`) as a positive 56-bit fixnum for opcode 46 (`quad-data`).
-;; Using opcode 46 pushes packed integers onto `cacc` (compatible with parallel chunk packing) and keeps ELF == GAS.
-(def- xa-be-x64-pcmpgtb-q64 (dst src)
-  (let ((modrm (fxor 192 (fxor (fxshl (fxand dst 7) 3) (fxand src 7)))))
-    (if (or (fx>= dst 8) (fx>= src 8))
-      (let* ((rex (fxor 64 (fxor (if (fx>= dst 8) 4 0) (if (fx>= src 8) 1 0))))
-             (lo (fxor 102 (fxor (fxshl rex 8) (fxor (fxshl 15 16) (fxshl 100 24)))))
-             (hi (fxor modrm 2035456)))
-        (fxor lo (fxshl hi 32)))
-      (let ((lo (fxor 6557542 (fxshl modrm 24))))
-        (fxor lo (fxshl 4202255 32))))))
-
 ;; Encode AVX2 `vpcmpgtb ymm_dst, ymm_src1, ymm_src2` (3-byte VEX `C4 b1 b2 64 ModRM`) padded with a 3-byte NOP
 ;; (`0F 1F 00`) as a positive 56-bit fixnum for opcode 46 (`quad-data`).
 (def- xa-be-x64-vpcmpgtb-q64 (dst src1 src2)
@@ -168,12 +155,6 @@
          (lo (fxor 196 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl 100 24)))))
          (hi (fxor modrm 2035456)))
     (fxor lo (fxshl hi 32))))
-
-;; Emit a 2-address SSE XMM binop, routing `'pcmpgtb` through opcode 46 so parallel workers and ELF == GAS work.
-(def- xa-be-x64-emit-xx-op (xx-op r-d r-s st)
-  (if (eq xx-op 'pcmpgtb)
-    (xa-be-x64-emit (list 46 (xa-be-x64-pcmpgtb-q64 r-d r-s)) st)
-    (xa-be-x64-emit (list xx-op r-d r-s) st)))
 
 ;; Float/SIMD binary op helper on XMM (dst = a op b; `f32-cvt-p` promotes f32->f64->op->f32; `simd16-p` uses 128b save/restore)
 (def xa-be-x64-emit-xmm-binop-ex (xx-op dst-xloc op-a op-b loc-map vmap fr data-map st ety f32-cvt-p simd16-p)
@@ -202,21 +183,21 @@
                    (->> s1
                      (xa-be-x64-emit (list 116 r-d r-d))
                      (xa-be-x64-emit (list 116 t1 t1))
-                     (xa-be-x64-emit-xx-op xx-op r-d t1)
+                     (xa-be-x64-emit (list xx-op r-d t1))
                      (xa-be-x64-emit (list 117 r-d r-d)))
-                   (xa-be-x64-emit-xx-op xx-op r-d t1 s1)))
+                   (xa-be-x64-emit (list xx-op r-d t1) s1)))
              (s3 (->> s2
                    (xa-be-x64-emit (list ld-op t1 5 tmp1))
                    (xa-be-x64-store-xmm dst-xloc r-d fr))))
         (if (fx< dx 0) (xa-be-x64-emit (list ld-op r-d 5 tmp0) s3) s3))
       (let* ((st1 (xa-be-x64-load-op-xmm-typed op-a ety r-d loc-map vmap fr data-map st0))
              (st2 (if (fx>= bx 0)
-                    (xa-be-x64-emit-xx-op xx-op r-d bx st1)
+                    (xa-be-x64-emit (list xx-op r-d bx) st1)
                     (let ((t1 (xa-be-x64-pick-xmm-temp (list r-d))))
                       (->> st1
                         (xa-be-x64-emit (list st-op 5 tmp1 t1))
                         (xa-be-x64-load-op-xmm-typed op-b ety t1 loc-map vmap fr data-map)
-                        (xa-be-x64-emit-xx-op xx-op r-d t1)
+                        (xa-be-x64-emit (list xx-op r-d t1))
                         (xa-be-x64-emit (list ld-op t1 5 tmp1))))))
              (st3 (xa-be-x64-store-xmm dst-xloc r-d fr st2)))
         (if (fx< dx 0) (xa-be-x64-emit (list ld-op r-d 5 tmp0) st3) st3)))))
@@ -704,8 +685,8 @@
        (if (= c 0) 0 (xa-be-x64-u64-to-i64 c))))
     (t nil)))
 
-;; Emit a 16-byte static data constant and load it into `tx` via RIP-relative `lea r11` + `movdqu`,
-;; avoiding 10-byte `movabsq`, GPR->XMM crossing, and `punpcklqdq` on constant integer `v.broadcast`.
+;; Emit a 16-byte static data constant and load it into `tx` via single-instruction RIP-relative `movdqu`,
+;; avoiding `lea r11`, `r11` clobber, 10-byte `movabsq`, GPR->XMM crossing, and `punpcklqdq`.
 (def- xa-be-x64-emit-const-v16-load (rep64 tx st)
   (let* ((lp (xa-be-x64-new-data-lbl "xbx_vb16_" st))
          (lbl (car lp))
@@ -715,9 +696,7 @@
                 (xa-cmod-emit-data (list 0 lbl))
                 (xa-cmod-emit-data (list 46 rep64))
                 (xa-cmod-emit-data (list 46 rep64)))))
-    (->> (list (nth 0 st1) (nth 1 st1) cm1)
-      (xa-be-x64-emit (list 15 11 lbl))
-      (xa-be-x64-emit (list 81 tx 11 0)))))
+    (xa-be-x64-emit (list 180 tx lbl) (list (nth 0 st1) (nth 1 st1) cm1))))
 
 ;; Lower v.broadcast by replicating a scalar across all 128-bit XMM lanes (movddup, shifts+punpcklqdq, or byte-splat multiply).
 (def xa-be-x64-emit-v-broadcast (d0-xloc d0-ty src-op loc-map vmap fr data-map st)
@@ -1000,7 +979,7 @@
       ((and (equal opstr "v.cmpeq") (equal ety "i8") (fx= lanes 16))
        (xa-be-x64-emit-xmm-binop-ex 82 d0-xloc op-a op-b loc-map vmap fr data-map st "i64" nil t))
       ((and (equal opstr "v.cmpgt") (equal ety "i8") (fx= lanes 16))
-       (xa-be-x64-emit-xmm-binop-ex 'pcmpgtb d0-xloc op-a op-b loc-map vmap fr data-map st "i64" nil t))
+       (xa-be-x64-emit-xmm-binop-ex 181 d0-xloc op-a op-b loc-map vmap fr data-map st "i64" nil t))
       (t
        (xa-be-x64-emit-v-lane-op opstr d0-xloc vty op-a op-b nil loc-map vmap fr data-map st)))))
 
@@ -1520,7 +1499,7 @@
        ((equal opstr "v.mul")
         (cond ((equal ety "f64") 100) ((equal ety "f32") 170) (t nil)))
        ((equal opstr "v.cmpeq") (if (equal ety "i8") 82 nil))
-       ((equal opstr "v.cmpgt") (if (equal ety "i8") 'pcmpgtb nil))
+       ((equal opstr "v.cmpgt") (if (equal ety "i8") 181 nil))
        ((equal opstr "v.or") 83)
        (t nil)))
     (t nil)))
@@ -1546,10 +1525,10 @@
        (if (eq opc 'vpcmpgtb)
          (xa-be-x64-emit (list 46 (xa-be-x64-vpcmpgtb-q64 dx ax bx)) st)
          (xa-be-x64-emit (list opc dx ax bx) st)))
-      ((fx= dx ax) (xa-be-x64-emit-xx-op opc dx bx st))
-      ((not (fx= dx bx)) (->> st (xa-be-x64-emit (list 152 dx ax)) (xa-be-x64-emit-xx-op opc dx bx)))
+      ((fx= dx ax) (xa-be-x64-emit (list opc dx bx) st))
+      ((not (fx= dx bx)) (->> st (xa-be-x64-emit (list 152 dx ax)) (xa-be-x64-emit (list opc dx bx))))
       ((or (equal opstr "v.cmpgt") (and (xa-be-x64-v-float-p ety) (not (equal opstr "v.or")))) nil)
-      (t (xa-be-x64-emit-xx-op opc dx ax st)))))
+      (t (xa-be-x64-emit (list opc dx ax) st)))))
 
 ;; Whether a vector lane element type is floating point.
 (def xa-be-x64-v-float-p (ety) (or (equal ety "f64") (equal ety "f32")))
