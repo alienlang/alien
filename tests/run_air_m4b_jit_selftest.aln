@@ -357,6 +357,44 @@
     (run-checks (list (list "JIT shared strbuf append fuel" argv 'eq
                        "(err \"Sandbox fuel limit exceeded\" ok 1)")) pass)))
 
+;; f32-beam-search in xa-jit-sandbox: the pool walk (empty skip) and the heap walk (skip mask) charge 1 + cnt*(rs+1)
+;; fuel per hop (here 6 hops of 772) across their only safepoint (AIR Rule P1), return the unsandboxed result with
+;; exactly enough fuel, and fail closed when the budget runs out mid-walk; at -O1, -O2 and with a 64 KiB nursery.
+(def- sec-beam-search-fuel (ctx pass) (!fs !exec)
+  (let* ((src (write-src ctx "beam_search_fuel.aln"
+"(def guest ()
+  '((def zeros (n) (f64-vec-scale (bytes-to-f64-vec (bytes-from-tvec (i64-vec-make n 0) 0 n) 0 n) 1.0))
+    (def rows (fl x) (if (>= x 8) fl (rows (f32-vec-set fl (* x 256) (f64 x)) (+ x 1))))
+    (def pays (s j acc) (if (>= j 4) (reverse acc) (pays s (+ j 1) (cons (f64->int (f64-vec-ref s (+ 13 (* 2 j)))) acc))))
+    (def walk (heap u)
+      (let* ((g (i32-vec-from-list (list 3 1 2 3 3 0 2 4 3 0 1 5 3 0 6 7 3 1 5 6 3 2 4 7 3 3 4 7 3 3 5 6)))
+             (s (f64-vec-set (f64-vec-set (f64-beam-reset (zeros 128) 8 4 16) 59 1.0) 7 u))
+             (r (f32-beam-search s 8 (f32-vec-set (f32-vec-make 256 0.0) 0 -1.0) (rows (f32-vec-make 2048 0.0) 0) 256 g
+                  0 4 (u8-vec-make (if heap 8 0) 0) 60)))
+        (pays (f64-beam-sort r 8 4) 0 nil)))))
+(def run (heap u steps) !jit
+  (xa-jit-sandbox-stats (guest) \"walk\" (list heap u) \"none\" 1048576 steps))
+(def walk-check (heap) !jit
+  (let* ((r0 (run heap -1.0 100000))
+         (r1 (run heap 0.0 100000))
+         (low (run heap 0.0 (+ (at r0 2) 2000))))
+    (list (xa-jit-call (guest) \"walk\" (list heap 0.0)) (at r1 0) (at r1 1) (- (at r1 2) (at r0 2))
+          (at (run heap 0.0 (at r1 2)) 0) (at low 0) (at low 1))))
+(def main () !jit
+  (list (walk-check nil) (walk-check t)))
+"))
+         (a (ctx-alien ctx))
+         (c (ctx-comp ctx))
+         (args (list "--jit-aln" src "--run" "main"))
+         (one "((7 6 5 4) ok (7 6 5 4) 4632 ok err \"Sandbox fuel limit exceeded\")")
+         (want (cat "(" one " " one ")")))
+    (run-checks
+      (list
+        (list "JIT f32-beam-search sandbox fuel" (append (list a "--compiler" c) args) 'eq want)
+        (list "-O2 JIT f32-beam-search sandbox fuel" (append (list a "--compiler" c "-O2") args) 'eq want)
+        (list "JIT f32-beam-search sandbox fuel (GC64K)" (append (list a "--compiler" c "--gc-size" "65536") args) 'eq want))
+      pass)))
+
 ;; Verify a Tier-1 sys-fd-read-bytes over the sandbox memory budget fails with the memory-limit error and leaks no mmap.
 (def- sec-sys-fd-read-oom-no-leak (ctx pass) (!fs !exec)
   (let* ((src (write-src ctx "sys_fd_oom_noleak.aln"
@@ -743,6 +781,7 @@
          (st (if (car st) (sec-2d-closure-names ctx (cdr st)) st))
          (st (if (car st) (sec-2e-skip-ws-fuel ctx (cdr st)) st))
          (st (if (car st) (sec-strbuf-fuel ctx (cdr st)) st))
+         (st (if (car st) (sec-beam-search-fuel ctx (cdr st)) st))
          (st (if (car st) (sec-sys-fd-read-oom-no-leak ctx (cdr st)) st))
          (st (if (car st) (sec-2f-jit-lifetime ctx (cdr st)) st))
          (st (if (car st) (sec-3-cli ctx (cdr st)) st))
