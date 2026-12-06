@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 69 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 72 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_sym_lit_p/1, xa_sym_lit_name/1, xa_sym_mk/1, xa_sym_disp/1, xa_sym_widen_ok_p/2, xa_sym_union_widen_ok_p/2, xa_sym_widen_elem/1, xa_sym_wd_lim/0, xa_sym_wd_ctor_p/1, xa_sym_wd_cont_node_p/1, xa_sym_wd_opt_node_p/1, xa_sym_wd_values_node_p/1, xa_sym_wd_has_p/2, xa_sym_wd_ev/3, xa_sym_wd_cont/3, xa_sym_widen_deep/1, xa_sym_mono_compat_p/2, xa_sym_kind/1, xa_sym_str_member_p/2, xa_sym_all_lit_p/1, xa_sym_name_member_p/2, xa_sym_drop_name/3, xa_sym_members_gen/1, xa_sym_members_mono/1, xa_sym_join_lim/0, xa_sym_union_add/2, xa_sym_union2/2, xa_sym_symish_p/1, xa_sym_join_gen/2, xa_sym_join_or/2, xa_sym_type_quote_p/1, xa_sym_type_quote_name/1, xa_sym_type_quote_norm/1, xa_sym_union_lit_names/2, xa_sym_first_dup/2, xa_sym_chk_union_dups/1, xa_sym_guard_ast/2, xa_sym_guard_for/2, xa_sym_quote_expr_name/1, xa_sym_narrow_wide/3, xa_sym_narrow_in/3, xa_sym_narrow_eq/3, xa_sym_eq_test_pair/2, xa_sym_mono_eq_fact/5, xa_sym_narrow_eq_env/5, xa_sym_desc_disp/1, xa_sym_disp_join/2, xa_sym_case_keys/1, xa_sym_key_disp/1, xa_sym_case_def_p/1, xa_sym_quoted_key_err/1, xa_sym_case_keys_scan/3, xa_sym_case_keys_safe/3, xa_sym_case_scan/5, xa_sym_case_missing/2, xa_sym_case_scrut_ok_p/1, xa_sym_case_verify/2, xa_sym_case_exh_p/2, xa_sym_case_chk_gen/4, xa_sym_case_exh_gen/4, xa_sym_case_chk_eval/5, xa_sym_case_exh_mono/4, xa_typ_vecn_compat_p/2, xa_typ_nil_ok_some_p/1, xa_typ_compat_into_some_p/2, xa_typ_compat_some_p/2, xa_gtyp_num_widen_ok_p/2, xa_gtyp_num_base_p/1, xa_gtyp_num_join_base/2]).
+-export([xa_sym_lit_p/1, xa_sym_lit_name/1, xa_sym_mk/1, xa_sym_disp/1, xa_sym_widen_ok_p/2, xa_sym_target_accepts_sym_p/1, xa_sym_union_widen_ok_p/2, xa_sym_widen_elem/1, xa_sym_wd_lim/0, xa_sym_wd_ctor_p/1, xa_sym_wd_cont_node_p/1, xa_sym_wd_opt_node_p/1, xa_sym_wd_values_node_p/1, xa_sym_wd_has_p/2, xa_sym_wd_ev/3, xa_sym_wd_cont/3, xa_sym_widen_deep/1, xa_sym_mono_compat_p/2, xa_sym_kind/1, xa_sym_str_member_p/2, xa_sym_all_lit_p/1, xa_sym_name_member_p/2, xa_sym_drop_name/3, xa_sym_members_gen/1, xa_sym_members_mono/1, xa_sym_join_lim/0, xa_sym_union_add/2, xa_sym_union2/2, xa_sym_symish_p/1, xa_sym_join_gen/2, xa_sym_join_or/2, xa_sym_type_quote_p/1, xa_sym_type_quote_name/1, xa_sym_type_quote_norm/1, xa_sym_union_lit_names/2, xa_sym_first_dup/2, xa_sym_chk_union_dups/1, xa_sym_guard_ast/2, xa_sym_guard_for/2, xa_sym_quote_expr_name/1, xa_sym_narrow_wide/3, xa_sym_narrow_in/3, xa_sym_narrow_eq/3, xa_sym_eq_test_pair/2, xa_sym_mono_eq_fact/5, xa_sym_narrow_eq_env/5, xa_sym_desc_disp/1, xa_sym_disp_join/2, xa_sym_case_keys/1, xa_sym_key_disp/1, xa_sym_case_def_p/1, xa_sym_quoted_key_err/1, xa_sym_case_keys_scan/3, xa_sym_case_keys_safe/3, xa_sym_case_keys_open/3, xa_sym_case_scan/5, xa_sym_case_any_def_p/1, xa_sym_case_missing/2, xa_sym_case_scrut_ok_p/1, xa_sym_case_verify/3, xa_sym_case_exh_p/2, xa_sym_case_chk_gen/4, xa_sym_case_exh_gen/4, xa_sym_case_chk_eval/5, xa_sym_case_exh_mono/4, xa_typ_vecn_compat_p/2, xa_typ_nil_ok_some_p/1, xa_typ_compat_into_some_p/2, xa_typ_compat_some_p/2, xa_gtyp_num_widen_ok_p/2, xa_gtyp_num_base_p/1, xa_gtyp_num_join_base/2]).
 
 %% Tests whether a normalized type code is the canonical singleton symbol descriptor `"sym:<name>"`, the one
 %% representation both the mono pass and the generic unifier carry for a quoted symbol literal type.
@@ -24,11 +24,39 @@ xa_sym_disp(Tp) ->
 xa_sym_widen_ok_p(T1, T2) ->
     case al_truthy(xa_sym_lit_p(T1)) of true -> (T2 =:= "sym"); false -> nil end.
 
-%% One-way widening of a closed singleton symbol union (`(or 'ok 'err)`) to plain `sym` inside immutable and
-%% covariant containers (`pair`, `tuple`, `list`, `vec`, `pvec`, `future`, `map`). Strict invariant positions
-%% (`pid`, user invariant/contravariant generics) use `xa-gtyp-inv-eq-loop` and never widen through this helper.
+%% Tests whether a generic-pass target type accepts every plain `sym`: `sym` itself, a nullable `(? T)` whose
+%% inner type does, or a closed union listing `sym` (`(or sym str)`), so a singleton union widens into each.
+xa_sym_target_accepts_sym_p(Db) ->
+    case (Db =:= "sym") of
+        true -> true;
+        false -> case ((is_list(Db) andalso Db =/= []) andalso (al_car(Db) =:= "?") andalso al_pairp(al_cdr(Db))) of
+            true -> xa_sym_target_accepts_sym_p(al_nth(1, Db));
+            false -> case ((is_list(Db) andalso Db =/= []) andalso
+                (al_car(Db) =:= "or") andalso
+                al_pairp(al_cdr(Db)) andalso
+                al_pairp(al_nth(1, Db))) of
+                true -> xa_sym_str_member_p("sym", al_nth(1, Db));
+                false -> nil
+            end
+        end
+    end.
+
+%% One-way widening of a closed singleton symbol union (`(or 'ok 'err)`) to a `sym`-accepting target (`sym`,
+%% `(? sym)`, `(or sym str)`) inside immutable and covariant containers (`pair`, `tuple`, `list`, `vec`, `pvec`,
+%% `future`, `map`); a nullable `(? (or 'ok 'err))` widens only into a nullable target, so it never reaches a
+%% non-nullable `sym`. Strict invariant positions (`pid`, user invariant/contravariant generics) use
+%% `xa-gtyp-inv-eq-loop` and never widen through this helper.
 xa_sym_union_widen_ok_p(Da, Db) ->
-    ((Db =:= "sym") andalso (not al_null(xa_sym_members_gen(Da)))).
+    case ((is_list(Da) andalso Da =/= []) andalso (al_car(Da) =:= "?") andalso al_pairp(al_cdr(Da))) of
+        true -> case ((is_list(Db) andalso Db =/= []) andalso (al_car(Db) =:= "?") andalso al_pairp(al_cdr(Db))) of
+            true -> xa_sym_union_widen_ok_p(al_nth(1, Da), al_nth(1, Db));
+            false -> nil
+        end;
+        false -> case al_null(xa_sym_members_gen(Da)) of
+            true -> nil;
+            false -> xa_sym_target_accepts_sym_p(Db)
+        end
+    end.
 
 %% Container element, key and value types, and every type a fresh unification variable absorbs, infer the
 %% widened `sym`: a literal's exact symbol type survives only where an annotation asks for it, so
@@ -648,28 +676,77 @@ xa_sym_case_keys_safe(Ks, Ms, Covered) ->
             )
     end.
 
+%% Open-dispatch key scan of a `case` that HAS a catch-all over an inferred closed type: a key outside the
+%% type is dead but legal (a macro-generated dispatch table, or a scrutinee narrowed by `(eq x 'get)`), so only
+%% an always-wrong quoted key (`'get`, and the never-symbol `'nil`, `'t`, `'3`) and a repeated symbol key are
+%% rejected. Returns the extended seen-name list.
+xa_sym_case_keys_open(Ks, Ms, Covered) ->
+    case al_null((is_list(Ks) andalso Ks =/= [])) of
+        true -> Covered;
+        false ->
+            K = al_car(Ks),
+            Nm = case (is_atom(K) andalso (not (K =:= nil orelse K =:= [])) andalso (not (K =:= true))) of
+                true -> al_str(K);
+                false -> nil
+            end,
+            case ((Nm =:= nil orelse Nm =:= []) andalso (not al_null(xa_sym_quote_expr_name(K)))) of
+                true -> xa_sym_quoted_key_err(K);
+                false -> case ((Nm =:= nil orelse Nm =:= []) andalso al_truthy(xa_sym_type_quote_p(K))) of
+                    true -> error(("Type error: unreachable case arm " ++ (xa_sym_key_disp(K) ++ (" not in " ++ xa_sym_desc_disp(Ms)))));
+                    false -> case (Nm =:= nil orelse Nm =:= []) of
+                        true -> xa_sym_case_keys_open(al_cdr(Ks), Ms, Covered);
+                        false -> case al_truthy(xa_sym_str_member_p(Nm, Covered)) of
+                            true -> error(("Type error: duplicate case arm '" ++ Nm));
+                            false -> xa_sym_case_keys_open(al_cdr(Ks), Ms, al_cons(Nm, Covered))
+                        end
+                    end
+                end
+            end
+    end.
+
 %% Scans every clause of a `case` over a closed singleton symbol scrutinee, returning
-%% `(covered-names . has-catch-all)`; `safe` suppresses the diagnostics for the non-raising probe.
-xa_sym_case_scan(Cls, Ms, Covered, Hasdef, Safe) ->
+%% `(covered-names . has-catch-all)`. `mode` 0 raises every diagnostic, 1 is the non-raising inference probe
+%% and 2 the open-dispatch scan (`xa-sym-case-keys-open`, whose seen names are not a coverage set).
+xa_sym_case_scan(Cls, Ms, Covered, Hasdef, Mode) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> al_cons(Covered, Hasdef);
         false -> case al_null(al_pairp(al_car(Cls))) of
             true -> al_cons(Covered, Hasdef);
             false -> case al_truthy(xa_sym_case_def_p(al_car(Cls))) of
-                true -> xa_sym_case_scan(al_cdr(Cls), Ms, Covered, true, Safe);
+                true -> xa_sym_case_scan(al_cdr(Cls), Ms, Covered, true, Mode);
                 false -> case al_null(al_pairp(al_cdr(al_car(Cls)))) of
                     true -> al_cons(Covered, Hasdef);
                     false -> Ks = xa_sym_case_keys(al_car(al_car(Cls))),
                     xa_sym_case_scan(
                         al_cdr(Cls),
                         Ms,
-                        case al_truthy(Safe) of
+                        case (Mode =:= 1) of
                             true -> xa_sym_case_keys_safe(Ks, Ms, Covered);
-                            false -> xa_sym_case_keys_scan(Ks, Ms, Covered)
+                            false -> case (Mode =:= 2) of
+                                true -> xa_sym_case_keys_open(Ks, Ms, Covered);
+                                false -> xa_sym_case_keys_scan(Ks, Ms, Covered)
+                            end
                         end,
                         Hasdef,
-                        Safe
+                        Mode
                     )
+                end
+            end
+        end
+    end.
+
+%% Tests whether a `case` reaches a `t`/`else` catch-all arm, stopping at the first malformed clause exactly as
+%% `xa-sym-case-scan` (and `xa-gtyp-case-has-def-p`) do.
+xa_sym_case_any_def_p(Cls) ->
+    case al_null((is_list(Cls) andalso Cls =/= [])) of
+        true -> nil;
+        false -> case al_null(al_pairp(al_car(Cls))) of
+            true -> nil;
+            false -> case al_truthy(xa_sym_case_def_p(al_car(Cls))) of
+                true -> true;
+                false -> case al_null(al_pairp(al_cdr(al_car(Cls)))) of
+                    true -> nil;
+                    false -> xa_sym_case_any_def_p(al_cdr(Cls))
                 end
             end
         end
@@ -691,10 +768,29 @@ xa_sym_case_scrut_ok_p(Scrut) ->
     al_null(xa_sym_type_quote_p(Scrut)).
 
 %% Full Wave-T12 `case` check: raises `duplicate case arm`, `unreachable case arm` and `non-exhaustive case`,
-%% and returns `t` when the form leaves no implicit `nil` fallthrough (statically total, or a catch-all).
-xa_sym_case_verify(Ms, Cls) ->
-    Sc = xa_sym_case_scan(Cls, Ms, nil, nil, nil),
-    Miss = xa_sym_case_missing(Ms, al_car(Sc)),
+%% and returns `t` when the form leaves no implicit `nil` fallthrough (statically total, or a catch-all). A
+%% `case` with a catch-all is an open dispatch: unless `strictdef` says the closed type was declared, its keys
+%% get only the open scan, so an inferred type never turns a legal legacy arm into a compile error.
+xa_sym_case_verify(Ms, Cls, Strictdef) ->
+    Isopen = case (Strictdef =:= nil orelse Strictdef =:= []) of
+        true ->
+            xa_sym_case_any_def_p(Cls);
+        false -> nil
+    end,
+    Sc = xa_sym_case_scan(
+        Cls,
+        Ms,
+        nil,
+        nil,
+        case al_truthy(Isopen) of
+            true -> 2;
+            false -> 0
+        end
+    ),
+    Miss = case al_truthy(Isopen) of
+        true -> nil;
+        false -> xa_sym_case_missing(Ms, al_car(Sc))
+    end,
     case (Miss =:= nil orelse Miss =:= []) of
         true -> true;
         false -> case (not al_null(al_cdr(Sc))) of
@@ -706,19 +802,27 @@ xa_sym_case_verify(Ms, Cls) ->
 %% Non-raising exhaustiveness probe so type INFERENCE keeps the exact join of a statically total `case`
 %% (returning `t`) without turning a speculative inference round into a compile error.
 xa_sym_case_exh_p(Ms, Cls) ->
-    Sc = xa_sym_case_scan(Cls, Ms, nil, nil, true),
+    Sc = xa_sym_case_scan(Cls, Ms, nil, nil, 1),
     ((not al_null(al_cdr(Sc))) orelse al_null(xa_sym_case_missing(Ms, al_car(Sc)))).
 
 %% Generic-pass entry: verifies a `case` whose scrutinee has a closed singleton symbol type and reports
-%% whether the form is total; every other scrutinee keeps the caller's `hasdef`.
+%% whether the form is total; every other scrutinee keeps the caller's `hasdef`. The generic pass also INFERS
+%% closed types (branch joins, `(eq x 'a)` narrowing) and its type terms carry no provenance (every resolve
+%% rebuilds a union canonically), so it cannot tell an annotation from an inference and gives a `case` with a
+%% catch-all only the open scan; the mono pass owns the declared-union check there (`xa-sym-case-exh-mono`).
 xa_sym_case_chk_gen(Scrut, Vt, Cls, Hasdef) ->
-    case ((not (Hasdef =:= nil orelse Hasdef =:= [])) orelse al_null(xa_sym_case_scrut_ok_p(Scrut))) of
+    case al_null(xa_sym_case_scrut_ok_p(Scrut)) of
         true -> Hasdef;
         false ->
             Ms = xa_sym_members_gen(Vt),
             case (Ms =:= nil orelse Ms =:= []) of
                 true -> Hasdef;
-                false -> xa_sym_case_verify(Ms, Cls)
+                false ->
+                    case xa_sym_case_verify(Ms, Cls, nil) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            Hasdef
+                    end
             end
     end.
 
@@ -746,7 +850,10 @@ xa_sym_case_chk_eval(Scrut, Vt, Cls, Hasdef, Isinf) ->
     end.
 
 %% Mono-pass entry: raises the Wave-T12 `case` diagnostics (the legacy pass runs first, so it owns the
-%% message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check.
+%% message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check. The mono
+%% pass joins branches to plain `sym`, so a closed union of two or more members reaches it only through an
+%% annotation and keeps the unreachable-arm check under a catch-all; a lone singleton may be a literal
+%% (`(let ((m 'get)) ...)`, `(def g () 'get)`) or an `(eq x 'get)` narrowing, so it gets the open scan.
 xa_sym_case_exh_mono(Scrut, Cls, Env, State) ->
     case al_null(xa_sym_case_scrut_ok_p(Scrut)) of
         true -> nil;
@@ -754,7 +861,7 @@ xa_sym_case_exh_mono(Scrut, Cls, Env, State) ->
             Ms = xa_sym_members_mono(xa_typ_infer_val(Scrut, Env, State)),
             case (Ms =:= nil orelse Ms =:= []) of
                 true -> nil;
-                false -> xa_sym_case_verify(Ms, Cls)
+                false -> xa_sym_case_verify(Ms, Cls, al_pairp(al_cdr(Ms)))
             end
     end.
 

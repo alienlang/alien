@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Regression for Wave-T12: widening a closed singleton symbol union never drops nullability, so a
+;; `(? (or 'a 'b))` slot cannot flow into a non-nullable `(pair sym i64)` (with or without `--strict-types`).
+(def bad ((x (? (or 'a 'b)))) -> (pair sym i64) (cons x 1))
+(def main () -> i64 (cdr (bad 'a)))

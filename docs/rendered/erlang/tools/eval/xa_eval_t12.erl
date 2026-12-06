@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 83 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xae_t12_quote_type_p/1, xae_t12_singleton_name/1, xae_t12_chk_singleton/1, xae_t12_singleton_pt/1, xae_t12_singleton_ok_p/2, xae_t12_lenvar_pt_p/1, xae_t12_lenvar_head/1, xae_t12_lenvar_var/1, xae_t12_lenvar_name/1, xae_t12_len_pfx/1, xae_t12_lenvar_pt/2, xae_t12_len_sym_p/1, xae_t12_chk_lenvar_scope/3, xae_t12_val_len/1, xae_t12_any_lenvar_p/1, xae_t12_lookup_lenvar/3, xae_t12_lenvar_loop/4, xae_t12_check_lenvars/3, xae_t12_rt_lenvar/3, xae_t12_refine_bad_head_p/1, xae_t12_all_pairs_p/1, xae_t12_binder_p/1, xae_t12_refine_shape_p/1, xae_t12_refine_base_p/3, xae_t12_refine_p/3, xae_t12_subst_sym/3, xae_t12_subst_preds/4, xae_t12_refine_merge/5, xae_t12_validate_refine/4, xae_t12_mod_refine_base_arity_p/5, xae_t12_mod_refine_base_p/3, xae_t12_maybe_refined_p/3, xae_t12_refine_of/3, xae_t12_preds_for/4, xae_t12_conj/1, xae_t12_ret_refine/3, xae_t12_field_reqs/4, xae_t12_field_upd_reqs/3, xae_t12_mem_p/2, xae_t12_missing/3, xae_t12_mems_name/2, xae_t12_singleton_members/2, xae_t12_static_ty/4, xae_t12_union_nom/2, xae_t12_case_keys/3, xae_t12_reject_quoted_key/1, xae_t12_chk_case_keys/3, xae_t12_key_names/2, xae_t12_chk_case_arms/2, xae_t12_env_ty/2, xae_t12_walk_list/4, xae_t12_bind_one/5, xae_t12_bind_params/5, xae_t12_walk_def/4, xae_t12_walk_lambda/4, xae_t12_walk_let/4, xae_t12_walk_bnd_inits/4, xae_t12_bind_bnds/4, xae_t12_walk_bind/4, xae_t12_walk_cl_bodies/5, xae_t12_walk_case/4, xae_t12_walk_store/5, xae_t12_walk/4, xae_t12_field_refined_p/2, xae_t12_any_refined_field_p/2, xae_t12_collect_noms/3, xae_t12_add_nom/2, xae_t12_fv_lim/0, xae_t12_fv_binder_head_p/1, xae_t12_fv_opaque_head_p/1, xae_t12_fv_literal_sym_p/1, xae_t12_fv_bnd_name/1, xae_t12_fv_add_names/2, xae_t12_fv_push_inits/3, xae_t12_fv_push_body/3, xae_t12_fv_lam_body/1, xae_t12_fv_scan/4, xae_t12_fv_chk_preds/3, xae_t12_chk_alias_fv/3, xae_t12_names_alias/3, xae_t12_collect_ref_aliases/3, xae_t12_chk_aliases/3, xae_t12_static_program/2]).
+-export([xae_t12_quote_type_p/1, xae_t12_singleton_name/1, xae_t12_chk_singleton/1, xae_t12_singleton_pt/1, xae_t12_singleton_ok_p/2, xae_t12_lenvar_pt_p/1, xae_t12_lenvar_head/1, xae_t12_lenvar_var/1, xae_t12_lenvar_name/1, xae_t12_len_pfx/1, xae_t12_lenvar_pt/2, xae_t12_len_sym_p/1, xae_t12_chk_lenvar_scope/3, xae_t12_val_len/1, xae_t12_any_lenvar_p/1, xae_t12_lookup_lenvar/3, xae_t12_lenvar_loop/4, xae_t12_check_lenvars/3, xae_t12_rt_lenvar/3, xae_t12_refine_bad_head_p/1, xae_t12_all_pairs_p/1, xae_t12_binder_p/1, xae_t12_refine_shape_p/1, xae_t12_refine_base_p/3, xae_t12_refine_p/3, xae_t12_subst_sym/3, xae_t12_subst_preds/4, xae_t12_refine_merge/5, xae_t12_validate_refine/4, xae_t12_mod_refine_base_arity_p/5, xae_t12_mod_refine_base_p/3, xae_t12_maybe_refined_p/3, xae_t12_refine_of/3, xae_t12_preds_for/4, xae_t12_conj/1, xae_t12_ret_refine/3, xae_t12_field_reqs/4, xae_t12_field_upd_reqs/3, xae_t12_mem_p/2, xae_t12_missing/3, xae_t12_mems_name/2, xae_t12_singleton_members/2, xae_t12_static_ty/4, xae_t12_union_nom/2, xae_t12_case_keys/3, xae_t12_reject_quoted_key/1, xae_t12_chk_case_keys/4, xae_t12_key_names/2, xae_t12_chk_case_arms/2, xae_t12_env_ty/2, xae_t12_walk_list/4, xae_t12_bind_one/5, xae_t12_bind_params/5, xae_t12_walk_def/4, xae_t12_walk_lambda/4, xae_t12_walk_let/4, xae_t12_walk_bnd_inits/4, xae_t12_bind_bnds/4, xae_t12_walk_bind/4, xae_t12_walk_cl_bodies/5, xae_t12_walk_case/4, xae_t12_walk_store/5, xae_t12_walk/4, xae_t12_field_refined_p/2, xae_t12_any_refined_field_p/2, xae_t12_collect_noms/3, xae_t12_add_nom/2, xae_t12_fv_lim/0, xae_t12_fv_binder_head_p/1, xae_t12_fv_opaque_head_p/1, xae_t12_fv_literal_sym_p/1, xae_t12_fv_bnd_name/1, xae_t12_fv_add_names/2, xae_t12_fv_push_inits/3, xae_t12_fv_push_body/3, xae_t12_fv_lam_body/1, xae_t12_fv_scan/4, xae_t12_fv_chk_preds/3, xae_t12_chk_alias_fv/3, xae_t12_names_alias/3, xae_t12_collect_ref_aliases/3, xae_t12_chk_aliases/3, xae_t12_static_program/2]).
 
 %% Recognizes the reader's spelling of a singleton symbol literal type: `'ok` arrives as `(quote ok)`.
 % -spec xae_t12_quote_type_p(any()) -> boolean().
@@ -593,21 +593,27 @@ xae_t12_reject_quoted_key(K) ->
     ).
 
 %% Checks each `case` key of a closed singleton-union scrutinee: non-members are unreachable and repeats are
-%% duplicates, whether they repeat across arms or inside one arm's key list.
-xae_t12_chk_case_keys(Keys, Mems, Seen) ->
+%% duplicates, whether they repeat across arms or inside one arm's key list. `open` (a catch-all over a lone
+%% singleton, matching the compiler's open dispatch) skips the reachability test but still rejects quoted
+%% and repeated keys.
+xae_t12_chk_case_keys(Keys, Mems, Seen, Open) ->
     case (not (is_list(Keys) andalso Keys =/= [])) of
         true -> true;
         false ->
             K = al_car(Keys),
             case al_truthy(xae_t12_quote_type_p(K)) of
                 true -> xae_t12_reject_quoted_key(K);
-                false -> case (not (is_atom(K) andalso (not (K =:= nil orelse K =:= [])))) of
-                    true -> xae_raise(("Type error: unreachable case arm key " ++ xae_format_sexp(K) ++ ": not a member of " ++ xae_t12_mems_name(Mems, "")));
-                    false -> case (not al_truthy(xae_t12_mem_p(string:lowercase(al_str(K)), Mems))) of
-                        true -> xae_raise(("Type error: unreachable case arm key '" ++ string:lowercase(al_str(K)) ++ ": not a member of " ++ xae_t12_mems_name(Mems, "")));
+                false -> case (al_truthy(Open) andalso (not (is_atom(K) andalso (not (K =:= nil orelse K =:= []))))) of
+                    true -> xae_t12_chk_case_keys(al_cdr(Keys), Mems, Seen, Open);
+                    false -> case (not (is_atom(K) andalso (not (K =:= nil orelse K =:= [])))) of
+                        true -> xae_raise(("Type error: unreachable case arm key " ++ xae_format_sexp(K) ++ ": not a member of " ++ xae_t12_mems_name(Mems, "")));
                         false -> case maps:is_key(string:lowercase(al_str(K)), Seen) of
                             true -> xae_raise(("Type error: duplicate case arm key '" ++ string:lowercase(al_str(K))));
-                            false -> xae_t12_chk_case_keys(al_cdr(Keys), Mems, al_put(Seen, string:lowercase(al_str(K)), true))
+                            false -> case ((not al_truthy(Open)) andalso
+                                (not al_truthy(xae_t12_mem_p(string:lowercase(al_str(K)), Mems)))) of
+                                true -> xae_raise(("Type error: unreachable case arm key '" ++ string:lowercase(al_str(K)) ++ ": not a member of " ++ xae_t12_mems_name(Mems, "")));
+                                false -> xae_t12_chk_case_keys(al_cdr(Keys), Mems, al_put(Seen, string:lowercase(al_str(K)), true), Open)
+                            end
                         end
                     end
                 end
@@ -622,10 +628,16 @@ xae_t12_key_names(Keys, Acc) ->
     end.
 
 %% Full static audit of one `case` over a closed singleton union: key legality, then coverage when no default arm
-%% absorbs the remaining members.
+%% absorbs the remaining members. Like the compiler, a catch-all over a lone singleton is an open dispatch
+%% (that singleton may be a literal or an `(eq x 'a)` narrowing), so only a 2+ member union keeps reachability.
 xae_t12_chk_case_arms(Mems, Cls) ->
     {values, Keys, Dflt} = xae_t12_case_keys(Cls, nil, nil),
-    xae_t12_chk_case_keys(Keys, Mems, #{}),
+    xae_t12_chk_case_keys(
+        Keys,
+        Mems,
+        #{},
+        case al_truthy(Dflt) of true -> (not al_pairp(al_cdr(Mems))); false -> nil end
+    ),
     case al_truthy(Dflt) of
         true -> true;
         false ->

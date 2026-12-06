@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 69 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 72 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -147,11 +147,37 @@ func xaSymWidenOkP(t1 any, t2 any) any {
 	return alAnd(xaSymLitP(t1), func() any { return alEqual(t2, "sym") })
 }
 
-// One-way widening of a closed singleton symbol union (`(or 'ok 'err)`) to plain `sym` inside immutable and
-// covariant containers (`pair`, `tuple`, `list`, `vec`, `pvec`, `future`, `map`). Strict invariant positions
-// (`pid`, user invariant/contravariant generics) use `xa-gtyp-inv-eq-loop` and never widen through this helper.
+// Tests whether a generic-pass target type accepts every plain `sym`: `sym` itself, a nullable `(? T)` whose
+// inner type does, or a closed union listing `sym` (`(or sym str)`), so a singleton union widens into each.
+func xaSymTargetAcceptsSymP(db any) any {
+	if alEqual(db, "sym") {
+		return true
+	} else if (pairp(db) && alEqual(alHead(db), "?") && pairp(alTail(db))) {
+		return xaSymTargetAcceptsSymP(nth(1, db))
+	} else if (pairp(db) && alEqual(alHead(db), "or") && pairp(alTail(db)) && pairp(nth(1, db))) {
+		return xaSymStrMemberP("sym", nth(1, db))
+	} else {
+		return nil
+	}
+}
+
+// One-way widening of a closed singleton symbol union (`(or 'ok 'err)`) to a `sym`-accepting target (`sym`,
+// `(? sym)`, `(or sym str)`) inside immutable and covariant containers (`pair`, `tuple`, `list`, `vec`, `pvec`,
+// `future`, `map`); a nullable `(? (or 'ok 'err))` widens only into a nullable target, so it never reaches a
+// non-nullable `sym`. Strict invariant positions (`pid`, user invariant/contravariant generics) use
+// `xa-gtyp-inv-eq-loop` and never widen through this helper.
 func xaSymUnionWidenOkP(da any, db any) any {
-	return (alEqual(db, "sym") && (!(xaSymMembersGen(da) == nil)))
+	if (pairp(da) && alEqual(alHead(da), "?") && pairp(alTail(da))) {
+		if (pairp(db) && alEqual(alHead(db), "?") && pairp(alTail(db))) {
+			return xaSymUnionWidenOkP(nth(1, da), nth(1, db))
+		} else {
+			return nil
+		}
+	} else if (xaSymMembersGen(da) == nil) {
+		return nil
+	} else {
+		return xaSymTargetAcceptsSymP(db)
+	}
 }
 
 // Container element, key and value types, and every type a fresh unification variable absorbs, infer the
@@ -803,15 +829,40 @@ func xaSymCaseKeysSafe(ks any, ms any, covered any) any {
 	}
 }
 
+// Open-dispatch key scan of a `case` that HAS a catch-all over an inferred closed type: a key outside the
+// type is dead but legal (a macro-generated dispatch table, or a scrutinee narrowed by `(eq x 'get)`), so only
+// an always-wrong quoted key (`'get`, and the never-symbol `'nil`, `'t`, `'3`) and a repeated symbol key are
+// rejected. Returns the extended seen-name list.
+func xaSymCaseKeysOpen(ks any, ms any, covered any) any {
+	if (pairp(ks) == nil) {
+		return covered
+	} else {
+		k := alHead(ks)
+		nm := func() any { if (symbolp(k) && (!(k == nil)) && (!(alEq(k, true)))) { return alStr(k) }; return nil }()
+		if ((nm == nil) && (!(xaSymQuoteExprName(k) == nil))) {
+			return xaSymQuotedKeyErr(k)
+		} else if ((nm == nil) && alTruthy(xaSymTypeQuoteP(k))) {
+			panic(alCat("Type error: unreachable case arm ", alCat(xaSymKeyDisp(k), alCat(" not in ", xaSymDescDisp(ms)))))
+		} else if (nm == nil) {
+			return xaSymCaseKeysOpen(alTail(ks), ms, covered)
+		} else if alTruthy(xaSymStrMemberP(nm, covered)) {
+			panic(alCat("Type error: duplicate case arm '", nm))
+		} else {
+			return xaSymCaseKeysOpen(alTail(ks), ms, alCons(nm, covered))
+		}
+	}
+}
+
 // Scans every clause of a `case` over a closed singleton symbol scrutinee, returning
-// `(covered-names . has-catch-all)`; `safe` suppresses the diagnostics for the non-raising probe.
-func xaSymCaseScan(cls any, ms any, covered any, hasdef any, safe any) any {
+// `(covered-names . has-catch-all)`. `mode` 0 raises every diagnostic, 1 is the non-raising inference probe
+// and 2 the open-dispatch scan (`xa-sym-case-keys-open`, whose seen names are not a coverage set).
+func xaSymCaseScan(cls any, ms any, covered any, hasdef any, mode any) any {
 	if (cls == nil) {
 		return alCons(covered, hasdef)
 	} else if (pairp(alHead(cls)) == nil) {
 		return alCons(covered, hasdef)
 	} else if alTruthy(xaSymCaseDefP(alHead(cls))) {
-		return xaSymCaseScan(alTail(cls), ms, covered, true, safe)
+		return xaSymCaseScan(alTail(cls), ms, covered, true, mode)
 	} else if (pairp(alTail(alHead(cls))) == nil) {
 		return alCons(covered, hasdef)
 	} else {
@@ -819,10 +870,34 @@ func xaSymCaseScan(cls any, ms any, covered any, hasdef any, safe any) any {
 		return xaSymCaseScan(
 			alTail(cls),
 			ms,
-			func() any { if alTruthy(safe) { return xaSymCaseKeysSafe(ks, ms, covered) }; return xaSymCaseKeysScan(ks, ms, covered) }(),
+			func() any {
+				if alEqual(mode, 1) {
+					return xaSymCaseKeysSafe(ks, ms, covered)
+				} else if alEqual(mode, 2) {
+					return xaSymCaseKeysOpen(ks, ms, covered)
+				} else {
+					return xaSymCaseKeysScan(ks, ms, covered)
+				}
+			}(),
 			hasdef,
-			safe,
+			mode,
 		)
+	}
+}
+
+// Tests whether a `case` reaches a `t`/`else` catch-all arm, stopping at the first malformed clause exactly as
+// `xa-sym-case-scan` (and `xa-gtyp-case-has-def-p`) do.
+func xaSymCaseAnyDefP(cls any) any {
+	if (pairp(cls) == nil) {
+		return nil
+	} else if (pairp(alHead(cls)) == nil) {
+		return nil
+	} else if alTruthy(xaSymCaseDefP(alHead(cls))) {
+		return true
+	} else if (pairp(alTail(alHead(cls))) == nil) {
+		return nil
+	} else {
+		return xaSymCaseAnyDefP(alTail(cls))
 	}
 }
 
@@ -844,10 +919,13 @@ func xaSymCaseScrutOkP(scrut any) any {
 }
 
 // Full Wave-T12 `case` check: raises `duplicate case arm`, `unreachable case arm` and `non-exhaustive case`,
-// and returns `t` when the form leaves no implicit `nil` fallthrough (statically total, or a catch-all).
-func xaSymCaseVerify(ms any, cls any) any {
-	sc := xaSymCaseScan(cls, ms, nil, nil, nil)
-	miss := xaSymCaseMissing(ms, alHead(sc))
+// and returns `t` when the form leaves no implicit `nil` fallthrough (statically total, or a catch-all). A
+// `case` with a catch-all is an open dispatch: unless `strictdef` says the closed type was declared, its keys
+// get only the open scan, so an inferred type never turns a legal legacy arm into a compile error.
+func xaSymCaseVerify(ms any, cls any, strictdef any) any {
+	isopen := alAnd((strictdef == nil), func() any { return xaSymCaseAnyDefP(cls) })
+	sc := xaSymCaseScan(cls, ms, nil, nil, func() any { if alTruthy(isopen) { return 2 }; return 0 }())
+	miss := func() any { if alTruthy(isopen) { return nil }; return xaSymCaseMissing(ms, alHead(sc)) }()
 	if (miss == nil) {
 		return true
 	} else if (!(alTail(sc) == nil)) {
@@ -860,21 +938,24 @@ func xaSymCaseVerify(ms any, cls any) any {
 // Non-raising exhaustiveness probe so type INFERENCE keeps the exact join of a statically total `case`
 // (returning `t`) without turning a speculative inference round into a compile error.
 func xaSymCaseExhP(ms any, cls any) any {
-	sc := xaSymCaseScan(cls, ms, nil, nil, true)
+	sc := xaSymCaseScan(cls, ms, nil, nil, 1)
 	return ((!(alTail(sc) == nil)) || (xaSymCaseMissing(ms, alHead(sc)) == nil))
 }
 
 // Generic-pass entry: verifies a `case` whose scrutinee has a closed singleton symbol type and reports
-// whether the form is total; every other scrutinee keeps the caller's `hasdef`.
+// whether the form is total; every other scrutinee keeps the caller's `hasdef`. The generic pass also INFERS
+// closed types (branch joins, `(eq x 'a)` narrowing) and its type terms carry no provenance (every resolve
+// rebuilds a union canonically), so it cannot tell an annotation from an inference and gives a `case` with a
+// catch-all only the open scan; the mono pass owns the declared-union check there (`xa-sym-case-exh-mono`).
 func xaSymCaseChkGen(scrut any, vt any, cls any, hasdef any) any {
-	if ((!(hasdef == nil)) || (xaSymCaseScrutOkP(scrut) == nil)) {
+	if (xaSymCaseScrutOkP(scrut) == nil) {
 		return hasdef
 	} else {
 		ms := xaSymMembersGen(vt)
 		if (ms == nil) {
 			return hasdef
 		} else {
-			return xaSymCaseVerify(ms, cls)
+			return alOr(xaSymCaseVerify(ms, cls, nil), func() any { return hasdef })
 		}
 	}
 }
@@ -907,7 +988,10 @@ func xaSymCaseChkEval(scrut any, vt any, cls any, hasdef any, isinf any) any {
 }
 
 // Mono-pass entry: raises the Wave-T12 `case` diagnostics (the legacy pass runs first, so it owns the
-// message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check.
+// message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check. The mono
+// pass joins branches to plain `sym`, so a closed union of two or more members reaches it only through an
+// annotation and keeps the unreachable-arm check under a catch-all; a lone singleton may be a literal
+// (`(let ((m 'get)) ...)`, `(def g () 'get)`) or an `(eq x 'get)` narrowing, so it gets the open scan.
 func xaSymCaseExhMono(scrut any, cls any, env any, state any) any {
 	if (xaSymCaseScrutOkP(scrut) == nil) {
 		return nil
@@ -916,7 +1000,7 @@ func xaSymCaseExhMono(scrut any, cls any, env any, state any) any {
 		if (ms == nil) {
 			return nil
 		} else {
-			return xaSymCaseVerify(ms, cls)
+			return xaSymCaseVerify(ms, cls, pairp(alTail(ms)))
 		}
 	}
 }
