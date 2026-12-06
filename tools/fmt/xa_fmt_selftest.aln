@@ -2728,7 +2728,8 @@
            (xaf-run-wave-t9b-self-tests)
            (xaf-run-wave-t9c-self-tests)
            (xaf-run-wave-t11-self-tests)
-           (xaf-run-wave-t12-self-tests))))
+           (xaf-run-wave-t12-self-tests)
+           (xaf-run-wave-t15-self-tests))))
     (if ok
-      (progn (print "[PASS] alien-fmt self-test: 259/259 cases passed") 0)
+      (progn (print "[PASS] alien-fmt self-test: 271/271 cases passed") 0)
       (progn (print "[FAIL] alien-fmt self-test failed") (error "alien-fmt self-test failed")))))
