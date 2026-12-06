@@ -1,5 +1,6 @@
 ;;; W6: AlienWeb HTTP/1.1 over transactional AlienDB with fenced snapshot reads.
 (import result :as res)
+(import acr_net :as net)
 (import exp.db.store :as db)
 (import exp.db.types :as dt)
 (import exp.web.data :as lease)
@@ -9,8 +10,8 @@
 
 ;; Operations routed from HTTP to the actor owning the authoritative commit root.
 (data DbRequest
-  (ReadRows (now-ms i64) (id i64) (range-p bool) (reply (pid DbReply)))
-  (WriteRow (now-ms i64) (id i64) (val i64) (reply (pid DbReply))))
+  (ReadRows (ref i64) (now-ms i64) (id i64) (range-p bool) (reply (pid DbReply)))
+  (WriteRow (ref i64) (now-ms i64) (id i64) (val i64) (reply (pid DbReply))))
 
 ;; Correlate replies so a timed-out operation cannot satisfy a later HTTP request.
 (data DbReply
@@ -103,36 +104,57 @@
     ((res/Err _) nil)
     ((res/Ok result) (at result 0))))
 
-;; Own the database root in one actor with an active LeaseAuthority fence, reusable strbuf, and periodic watermark advance.
+;; Renew the owner lease on writes when within 10s of expiry; otherwise advance watermark every 64 commits.
+(def- maybe-advance-write-cap ((auth (pid lease/LeaseCmd)) (cap lease/DbReadCap)
+                               (tx i64) (now-ms i64) (writes i64))
+  -> lease/DbReadCap (!io !actors)
+  (cond
+    ((not (lease/lease-cap-valid-local-p cap tx now-ms 10000))
+     (match (refresh-lease auth cap tx)
+       ((res/Ok cap1) cap1)
+       ((res/Err _) cap)))
+    ((fx= (fxand writes 63) 0)
+     (lease/lease-advance-async auth cap tx))
+    (t cap)))
+
+;; Own the database root in one actor with an active LeaseAuthority fence, reusable strbuf, and idle/write renewal.
 (def- db-loop ((eng db/DbEngine) (auth (pid lease/LeaseCmd)) (cap lease/DbReadCap) (writes i64) (sb !strbuf))
   -> bool (!io !actors)
   (recv-match
-    ((ReadRows now-ms id range-p reply)
+    ((ReadRows ref now-ms id range-p reply)
      (let* ((snap (db/dbengine-snap eng))
             (tx (db/dbsnap-tx-id snap)))
        (if (lease/lease-cap-valid-local-p cap tx now-ms 5000)
-         (let (((sb1 !strbuf) (reply-query! snap id range-p now-ms reply sb)))
+         (let (((sb1 !strbuf) (reply-query! snap id range-p ref reply sb)))
            (db-loop eng auth cap writes sb1))
          (match (refresh-lease auth cap tx)
            ((res/Err _)
-            (send reply (DbReplyErr now-ms 503 "Read fence failed"))
+            (send reply (DbReplyErr ref 503 "Read fence failed"))
             (db-loop eng auth cap writes sb))
            ((res/Ok cap1)
-            (let (((sb1 !strbuf) (reply-query! snap id range-p now-ms reply sb)))
+            (let (((sb1 !strbuf) (reply-query! snap id range-p ref reply sb)))
               (db-loop eng auth cap1 writes sb1)))))))
-    ((WriteRow now-ms id val reply)
+    ((WriteRow ref now-ms id val reply)
      (let ((eng2 (commit-row eng id val)))
        (if (null eng2)
          (progn
-           (send reply (DbReplyErr now-ms 500 "Commit failed"))
+           (send reply (DbReplyErr ref 500 "Commit failed"))
            (db-loop eng auth cap writes sb))
          (let* ((snap2 (db/dbengine-snap eng2))
+                (tx2 (db/dbsnap-tx-id snap2))
                 (w2 (fx+ writes 1))
-                ((sb1 !strbuf) (reply-query! snap2 id nil now-ms reply sb))
-                (cap1 (if (fx= (fxand w2 63) 0)
-                        (lease/lease-advance-async auth cap (db/dbsnap-tx-id snap2))
-                        cap)))
-           (db-loop eng2 auth cap1 w2 sb1)))))))
+                ((sb1 !strbuf) (reply-query! snap2 id nil ref reply sb))
+                (cap1 (maybe-advance-write-cap auth cap tx2 now-ms w2)))
+           (db-loop eng2 auth cap1 w2 sb1)))))
+    ((:after 5000)
+     (let* ((now-ms (fx/ (net/acr-monotonic-ns) 1000000))
+            (tx (db/dbsnap-tx-id (db/dbengine-snap eng)))
+            (cap1 (if (lease/lease-cap-valid-local-p cap tx now-ms 15000)
+                    cap
+                    (match (refresh-lease auth cap tx)
+                      ((res/Ok c) c)
+                      ((res/Err _) cap)))))
+       (db-loop eng auth cap1 writes sb)))))
 
 ;; Compile the point, update, and range routes to the same typed ID grammar.
 (def- routes () -> wr/Router
@@ -143,18 +165,20 @@
     ((res/Ok router) router)
     ((res/Err e) (error e))))
 
-;; Wait for the matching owner reply without arming a per-request timer syscall.
+;; Wait for the matching owner reply with a bounded timeout so handlers never hang indefinitely.
 (def- await-db ((ref i64) (hdrs (list (pair str str)))) -> wt/WebResp !actors
   (recv-match
     ((DbReplyOk r body) :when (fx= r ref) (wt/make-webresp 200 hdrs nil (wt/RespBytes body) nil))
-    ((DbReplyErr r st msg) :when (fx= r ref) (wt/resp-text st msg))))
+    ((DbReplyErr r st msg) :when (fx= r ref) (wt/resp-text st msg))
+    ((:after 15000) (wt/resp-text 503 "db timeout"))))
 
-;; Send exactly one operation to the owner and await its correlated reply.
+;; Send exactly one operation to the owner with a monotonic correlation ref and await its reply.
 (def- request-db ((owner (pid DbRequest)) (hdrs (list (pair str str)))
-                  (req wt/WebReq) (env wt/ReqEnv) (id i64) (route i64))
+                  (req wt/WebReq) (id i64) (route i64))
   -> wt/WebResp (!io !actors)
-  (let ((now-ms (wt/reqenv-now-ms env))
-        ((reply (pid DbReply)) (self)))
+  (let* ((ref (net/acr-monotonic-ns))
+         (now-ms (fx/ ref 1000000))
+         ((reply (pid DbReply)) (self)))
     (if (fx= route 2)
       (let ((v (match (wt/webreq-body req)
                  ((wt/ReqBytes body) (wt/parse-nonneg-i64-strict body))
@@ -162,15 +186,15 @@
         (if (null v)
           (wt/resp-text 400 "Invalid value")
           (progn
-            (send owner (WriteRow now-ms id v reply))
-            (await-db now-ms hdrs))))
+            (send owner (WriteRow ref now-ms id v reply))
+            (await-db ref hdrs))))
       (progn
-        (send owner (ReadRows now-ms id (fx= route 3) reply))
-        (await-db now-ms hdrs)))))
+        (send owner (ReadRows ref now-ms id (fx= route 3) reply))
+        (await-db ref hdrs)))))
 
 ;; Reject out-of-range IDs before scheduling an ordered table operation.
 (def- handle ((router wr/Router) (owner (pid DbRequest)) (hdrs (list (pair str str)))
-              (req wt/WebReq) (env wt/ReqEnv))
+              (req wt/WebReq))
   -> wt/WebResp (!io !actors)
   (match (wr/router-match-with-head router (wt/webreq-method req) (wt/webreq-path req))
     ((wr/RouteHit m)
@@ -178,7 +202,7 @@
            (route (wr/routematch-id m)))
        (if (or (null id) (fx> id (if (fx= route 3) 9992 9999)))
          (wt/resp-text 404 "Not Found")
-         (request-db owner hdrs req env id route))))
+         (request-db owner hdrs req id route))))
     ((wr/RouteNotFound) (wt/resp-text 404 "Not Found"))
     ((wr/RouteMethodNotAllowed a)
      (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" a))))
@@ -189,7 +213,7 @@
         (hdrs (w6-json-hdrs))
         (opts (srv/make-webserveropts 4 100000 5000 30000 30000 1048576 (wt/default-socket-budget) (map))))
     (match (srv/web-server-start-opts 0
-             (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (handle router owner hdrs req env)) opts)
+             (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (handle router owner hdrs req)) opts)
       ((res/Err e) (print e) 1)
       ((res/Ok server)
        (print (cat "READY " (str (srv/web-server-port server))))
