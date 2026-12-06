@@ -1338,23 +1338,43 @@ xa_air_h2l_emit_fx(Op, AOp, BOp, Dst, Attrs, AFix, BFix, AConst, BConst, St) ->
         false -> case (not (Cmpop =:= nil orelse Cmpop =:= [])) of
             true -> xa_air_h2l_emit_dst(Dst, "b1", Cmpop, [WaOp, WbOp], Attrs, St1);
             false -> case (Op =:= "h.fx.mul") of
-                true -> Rr_1 = case (not (AConst =:= nil orelse AConst =:= [])) of
-                    true -> xa_air_h2l_emit_fresh("i64", "l.mul", [['imm-i', al_cdr(AConst)], WbOp], St1);
-                    false -> case (not (BConst =:= nil orelse BConst =:= [])) of
-                        true -> xa_air_h2l_emit_fresh("i64", "l.mul", [WaOp, ['imm-i', al_cdr(BConst)]], St1);
-                        false -> Aur = xa_air_h2l_emit_fresh("i64", "l.sar", [WaOp, ['imm-i', 3]], St1),
-                        xa_air_h2l_emit_fresh("i64", "l.mul", [[var, al_car(Aur)], WbOp], al_cdr(Aur))
+                true -> Rr_1 = case ((not (AConst =:= nil orelse AConst =:= [])) andalso
+                    al_truthy(xa_air_h2l_mul_untag_p(WbOp, al_cdr(AConst), BFix))) of
+                    true -> Sr = xa_air_h2l_emit_fresh("i64", "l.sar", [WbOp, ['imm-i', 3]], St1),
+                    xa_air_h2l_emit_fresh(
+                        "i64",
+                        "l.mul",
+                        [['imm-i', (al_cdr(AConst) * 8)], [var, al_car(Sr)]],
+                        al_cdr(Sr)
+                    );
+                    false -> case (not (AConst =:= nil orelse AConst =:= [])) of
+                        true -> xa_air_h2l_emit_fresh("i64", "l.mul", [['imm-i', al_cdr(AConst)], WbOp], St1);
+                        false -> case ((not (BConst =:= nil orelse BConst =:= [])) andalso
+                            al_truthy(xa_air_h2l_mul_untag_p(WaOp, al_cdr(BConst), AFix))) of
+                            true -> Sr_1 = xa_air_h2l_emit_fresh("i64", "l.sar", [WaOp, ['imm-i', 3]], St1),
+                            xa_air_h2l_emit_fresh(
+                                "i64",
+                                "l.mul",
+                                [[var, al_car(Sr_1)], ['imm-i', (al_cdr(BConst) * 8)]],
+                                al_cdr(Sr_1)
+                            );
+                            false -> case (not (BConst =:= nil orelse BConst =:= [])) of
+                                true -> xa_air_h2l_emit_fresh("i64", "l.mul", [WaOp, ['imm-i', al_cdr(BConst)]], St1);
+                                false -> Aur = xa_air_h2l_emit_fresh("i64", "l.sar", [WaOp, ['imm-i', 3]], St1),
+                                xa_air_h2l_emit_fresh("i64", "l.mul", [[var, al_car(Aur)], WbOp], al_cdr(Aur))
+                            end
+                        end
                     end
                 end,
                 xa_air_h2l_emit_dst(Dst, "val", "l.fix.word", [[var, al_car(Rr_1)]], T0Attrs, al_cdr(Rr_1));
                 false -> case (Op =:= "h.fx.shl") of
-                    true -> Sr = case (not (BConst =:= nil orelse BConst =:= [])) of
+                    true -> Sr_2 = case (not (BConst =:= nil orelse BConst =:= [])) of
                         true -> al_cons(['imm-i', al_cdr(BConst)], St1);
                         false ->
                             R = xa_air_h2l_emit_fresh("i64", "l.sar", [WbOp, ['imm-i', 3]], St1),
                             al_cons([var, al_car(R)], al_cdr(R))
                     end,
-                    Rr_2 = xa_air_h2l_emit_fresh("i64", "l.shl", [WaOp, al_car(Sr)], al_cdr(Sr)),
+                    Rr_2 = xa_air_h2l_emit_fresh("i64", "l.shl", [WaOp, al_car(Sr_2)], al_cdr(Sr_2)),
                     xa_air_h2l_emit_dst(Dst, "val", "l.fix.word", [[var, al_car(Rr_2)]], T0Attrs, al_cdr(Rr_2));
                     false -> case (Op =:= "h.fx.shr") of
                         true -> Aur_1 = case (not (AConst =:= nil orelse AConst =:= [])) of
@@ -1363,13 +1383,13 @@ xa_air_h2l_emit_fx(Op, AOp, BOp, Dst, Attrs, AFix, BFix, AConst, BConst, St) ->
                                 R_1 = xa_air_h2l_emit_fresh("i64", "l.sar", [WaOp, ['imm-i', 3]], St1),
                                 al_cons([var, al_car(R_1)], al_cdr(R_1))
                         end,
-                        Sr_1 = case (not (BConst =:= nil orelse BConst =:= [])) of
+                        Sr_3 = case (not (BConst =:= nil orelse BConst =:= [])) of
                             true -> al_cons(['imm-i', al_cdr(BConst)], al_cdr(Aur_1));
                             false ->
                                 R_2 = xa_air_h2l_emit_fresh("i64", "l.sar", [WbOp, ['imm-i', 3]], al_cdr(Aur_1)),
                                 al_cons([var, al_car(R_2)], al_cdr(R_2))
                         end,
-                        Rur = xa_air_h2l_emit_fresh("i64", "l.sar", [al_car(Aur_1), al_car(Sr_1)], al_cdr(Sr_1)),
+                        Rur = xa_air_h2l_emit_fresh("i64", "l.sar", [al_car(Aur_1), al_car(Sr_3)], al_cdr(Sr_3)),
                         Rr_3 = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Rur)], ['imm-i', 3]], al_cdr(Rur)),
                         xa_air_h2l_emit_dst(Dst, "val", "l.fix.word", [[var, al_car(Rr_3)]], T0Attrs, al_cdr(Rr_3));
                         false -> xa_air_h2l_emit_fx_divmod((Op =:= "h.fx.div"), WaOp, WbOp, AConst, BConst, Dst, Attrs, St1)

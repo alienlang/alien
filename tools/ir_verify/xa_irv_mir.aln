@@ -946,6 +946,13 @@
                   (xav-amir-hdr-has-p prev-aux dst))
            (values (xav-vk-set vk dst 1) rslots (xav-nfx-clr nfx dst))
            (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
+      ;; and-rr (26 d s): masking any integer by a proven fixnum (fx-mask, low 3 bits == 0) clears tag bits -> valid tagged fixnum (1)!
+      ((26)
+       (let* ((d (nth 1 ins)) (s (nth 2 ins))
+              (is-fx-and (or (xav-amir-fx-has-p aux d) (xav-amir-fx-has-p aux s))))
+         (if is-fx-and
+           (values (xav-vk-set vk d 1) rslots (xav-nfx-clr nfx d))
+           (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
       ;; imul-rr (37 d s): multiplying any integer by a proven fixnum (fx-mask, low 3 bits == 0) yields a valid tagged fixnum (mod 8 == 0)!
       ((37)
        (let* ((d (nth 1 ins)) (s (nth 2 ins))
