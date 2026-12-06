@@ -14,15 +14,21 @@
      (car forms))
     (t (find-pins-form (cdr forms)))))
 
-;; `(file . sha256)` pairs of the `(tuple FILE SHA256)` items after the `list` head.
+;; True for a well-formed pin item: exactly `(tuple FILE SHA256)` with two string literals. A dotted or longer list,
+;; another head or a computed value is malformed.
+(def- pin-item-p ((it any)) -> bool
+  (and (pairp it) (symbolp (car it)) (equal (str (car it)) "tuple")
+       (pairp (cdr it)) (stringp (car (cdr it)))
+       (pairp (cdr (cdr it))) (stringp (car (cdr (cdr it)))) (null (cdr (cdr (cdr it))))))
+
+;; `(file . sha256)` pairs of the `(tuple FILE SHA256)` items after the `list` head, in order. A malformed item (or a
+;; dotted tail) becomes `(nil . item)`, which `check-pins` counts as a failure instead of dropping it.
 (def- pin-pairs ((items any) (acc any)) -> any
-  (if (null items)
-    (reverse acc)
-    (let ((it (car items)))
-      (pin-pairs (cdr items)
-        (if (and (pairp it) (fx= (length it) 3) (stringp (nth 1 it)) (stringp (nth 2 it)))
-          (cons (cons (nth 1 it) (nth 2 it)) acc)
-          acc)))))
+  (cond
+    ((null items) (reverse acc))
+    ((not (pairp items)) (reverse (cons (cons nil items) acc)))
+    (t (let ((it (car items)))
+         (pin-pairs (cdr items) (cons (if (pin-item-p it) (cons (nth 1 it) (nth 2 it)) (cons nil it)) acc))))))
 
 ;; Lowercase hex of the bytes of `b`.
 (def- hex ((b str) (i i64) (acc any)) -> str
@@ -32,17 +38,22 @@
       (hex b (fx+ i 1) (cons (sub "0123456789abcdef" (fxand v 15) (fx+ (fxand v 15) 1))
                              (cons (sub "0123456789abcdef" (fxshr v 4) (fx+ (fxshr v 4) 1)) acc))))))
 
-;; Count the pins whose source hashes differ, printing a PASS or FAIL line for each.
+;; Count the pins whose source hashes differ and the malformed items, printing a PASS or FAIL line for each.
 (def- check-pins ((pins any) (fails i64)) -> i64 (!io !fs-ro)
-  (if (null pins)
-    fails
-    (let* ((p (car pins))
-           (path (cat "ext/mobile/core/" (car p)))
-           (got (hex (sha256 (read-file path)) 0 nil))
-           (ok (equal got (cdr p))))
-      (print (cat (if ok "  [PASS] " "  [FAIL] ") path " matches its bound-sources pin"
-                  (if ok "" (cat " (pinned " (cdr p) ", now " got "): re-audit its recursion, then update the pin"))))
-      (check-pins (cdr pins) (if ok fails (fx+ fails 1))))))
+  (cond
+    ((null pins) fails)
+    ((null (car (car pins)))
+     (progn
+       (print (cat "  [FAIL] malformed bound-sources entry " (str (cdr (car pins))) ": expected (tuple FILE SHA256)"))
+       (check-pins (cdr pins) (fx+ fails 1))))
+    (t
+     (let* ((p (car pins))
+            (path (cat "ext/mobile/core/" (car p)))
+            (got (hex (sha256 (read-file path)) 0 nil))
+            (ok (equal got (cdr p))))
+       (print (cat (if ok "  [PASS] " "  [FAIL] ") path " matches its bound-sources pin"
+                   (if ok "" (cat " (pinned " (cdr p) ", now " got "): re-audit its recursion, then update the pin"))))
+       (check-pins (cdr pins) (if ok fails (fx+ fails 1)))))))
 
 ;; Entry point: parse the build script, require at least one pin, and check every pinned source.
 (def xa-cli-main () -> i64 (!io !fs-ro)
