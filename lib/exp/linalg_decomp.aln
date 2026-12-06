@@ -561,7 +561,8 @@
   ;; Computes overflow- and underflow-safe Householder reflector (v, tau, rjj) for tail vj0[j..m-1] (dlarfg style).
   (def- householder-reflector ((vj0 !f64-vec) (j i64) (m i64)) -> (tuple f64-vec f64 f64)
     (let ((ss (f64-vec-dot vj0 vj0)))
-      (if (and (lc/f64-finite-p ss) (f64> ss 1.0e-200))
+      ;; The reflector's squared norm can be up to four times ss.
+      (if (and (f64< ss 1.0e+200) (f64> ss 1.0e-200))
         (let* ((norm (f64sqrt ss))
                (x0 (f64-vec-ref vj0 j))
                (rjj (if (f64< x0 0.0) norm (f64- 0.0 norm)))
@@ -644,8 +645,8 @@
              (qj (qr-accum-q-col ej v-cols taus j m)))
         (qr-build-q-cols v-cols taus zm (fx+ j 1) k (cons qj acc)))))
 
-  ;; Computes thin Householder QR factorization A = Q*R for any finite m x n matrix (m >= n or m < n).
-  (def qr ((a lc/Matrix)) -> (res/Result QrFactor str)
+  ;; Builds thin Q and R from the Householder reflectors of a validated working panel.
+  (def- qr-unscaled ((a lc/Matrix)) -> (res/Result QrFactor str)
     (match (qr-raw a)
       ((res/Err msg) (res/Err msg))
       ((res/Ok raw)
@@ -663,6 +664,28 @@
                       (lc/f64-vec-all-finite-p (lc/matrix-data rmat)))
                (res/Ok (make-qrfactor qmat rmat))
                (res/Err "linalg: numerical overflow in qr"))))))))
+
+  ;; Scales only R back to the input unit; Q is unchanged by uniform positive scaling.
+  (def- qr-rescale ((q QrFactor) (s1 f64) (s2 f64)) -> (res/Result QrFactor str)
+    (let* ((r (qrfactor-r q)) (rd (lc/scale-f64-vec-2step (lc/matrix-data r) s1 s2)))
+      (match (lc/mat-new (lc/matrix-rows r) (lc/matrix-cols r) rd)
+        ((res/Err _) (res/Err "linalg: numerical overflow in qr"))
+        ((res/Ok out) (res/Ok (make-qrfactor (qrfactor-q q) out))))))
+
+  ;; Computes thin Householder QR on a power-of-two scaled panel when values are extreme.
+  (def qr ((a lc/Matrix)) -> (res/Result QrFactor str)
+    (match (lc/mat-validate a)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok count)
+       (let* ((data (lc/matrix-data a)) (peak (lc/vec-max-abs data 0 count 0.0))
+              (sf (lc/pow2-scale-factors peak)))
+         (if (and (f64= (at sf 0) 1.0) (f64= (at sf 1) 1.0))
+           (qr-unscaled a)
+           (let ((scaled (lc/make-matrix (lc/matrix-rows a) (lc/matrix-cols a)
+                           (lc/scale-f64-vec-2step data (at sf 0) (at sf 1)))))
+             (match (qr-unscaled scaled)
+               ((res/Err msg) (res/Err msg))
+               ((res/Ok q) (qr-rescale q (at sf 2) (at sf 3))))))))))
 
   ;; Overflow-safe Euclidean norm ||col||_2 of one column vector (used for per-column rank checks in qr-solve).
   (def- col-norm-safe ((col f64-vec) (m i64)) -> f64
@@ -1060,7 +1083,7 @@
     (let ((m (lc/matrix-rows a))
           (n (lc/matrix-cols a)))
       (if (fx> m (fxshl n 1))
-        (match (qr a)
+        (match (qr-unscaled a)
           ((res/Err msg) (res/Err msg))
           ((res/Ok qrf)
            (let ((rsvd (svd-tall-core (qrfactor-r qrf))))
