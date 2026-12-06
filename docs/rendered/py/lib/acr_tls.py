@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 159 fns, 3 structs | 57 effectful]
+# [Alien pure view (python) | 149 fns, 3 structs | 57 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -32,19 +32,6 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
-def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
-    if type(x) is int: return x
-    if type(x) is float:
-        if x != x or x == float("inf") or x == float("-inf"): raise ValueError("int of a non-finite float")
-        return int(x)
-    if type(x) is str:
-        i, n = 0, len(x)
-        while i < n and x[i] in " \t\n\r": i += 1
-        j = i + 1 if i < n and x[i] in "+-" else i
-        k = j
-        while k < n and "0" <= x[k] <= "9": k += 1
-        return int(x[i:k]) if k > j else 0
-    raise TypeError("int: unsupported operand")
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -68,6 +55,10 @@ import acr_net
 import acr_tls_crypto
 
 import exp.crypto_field25519
+
+import exp.crypto_scalar25519
+
+import exp.crypto_aes_ct
 
 import acr_tls_asn1
 
@@ -379,183 +370,6 @@ def acr_tls__aead_decrypt(key: str, nonce: str, aad: str, ciphertext_tag: str) -
         else:
             return None
 
-# Concatenate 16 byte values into one S-box row.
-# local
-def acr_tls__bytes16(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int, j: int, k: int, l: int, m: int, n: int, o: int, p: int) -> str:
-    return (bytes_byte(a) + bytes_byte(b) + bytes_byte(c) + bytes_byte(d) + bytes_byte(e) + bytes_byte(f) + bytes_byte(g) + bytes_byte(h) + bytes_byte(i) + bytes_byte(j) + bytes_byte(k) + bytes_byte(l) + bytes_byte(m) + bytes_byte(n) + bytes_byte(o) + bytes_byte(p))
-
-# FIPS 197 forward S-box (SubBytes lookup table), indexed by the input byte.
-# local
-def acr_tls__aes_sbox() -> str:
-    return bytes_concat(
-        [
-            acr_tls__bytes16(99, 124, 119, 123, 242, 107, 111, 197, 48, 1, 103, 43, 254, 215, 171, 118),
-            acr_tls__bytes16(202, 130, 201, 125, 250, 89, 71, 240, 173, 212, 162, 175, 156, 164, 114, 192),
-            acr_tls__bytes16(183, 253, 147, 38, 54, 63, 247, 204, 52, 165, 229, 241, 113, 216, 49, 21),
-            acr_tls__bytes16(4, 199, 35, 195, 24, 150, 5, 154, 7, 18, 128, 226, 235, 39, 178, 117),
-            acr_tls__bytes16(9, 131, 44, 26, 27, 110, 90, 160, 82, 59, 214, 179, 41, 227, 47, 132),
-            acr_tls__bytes16(83, 209, 0, 237, 32, 252, 177, 91, 106, 203, 190, 57, 74, 76, 88, 207),
-            acr_tls__bytes16(208, 239, 170, 251, 67, 77, 51, 133, 69, 249, 2, 127, 80, 60, 159, 168),
-            acr_tls__bytes16(81, 163, 64, 143, 146, 157, 56, 245, 188, 182, 218, 33, 16, 255, 243, 210),
-            acr_tls__bytes16(205, 12, 19, 236, 95, 151, 68, 23, 196, 167, 126, 61, 100, 93, 25, 115),
-            acr_tls__bytes16(96, 129, 79, 220, 34, 42, 144, 136, 70, 238, 184, 20, 222, 94, 11, 219),
-            acr_tls__bytes16(224, 50, 58, 10, 73, 6, 36, 92, 194, 211, 172, 98, 145, 149, 228, 121),
-            acr_tls__bytes16(231, 200, 55, 109, 141, 213, 78, 169, 108, 86, 244, 234, 101, 122, 174, 8),
-            acr_tls__bytes16(186, 120, 37, 46, 28, 166, 180, 198, 232, 221, 116, 31, 75, 189, 139, 138),
-            acr_tls__bytes16(112, 62, 181, 102, 72, 3, 246, 14, 97, 53, 87, 185, 134, 193, 29, 158),
-            acr_tls__bytes16(225, 248, 152, 17, 105, 217, 142, 148, 155, 30, 135, 233, 206, 85, 40, 223),
-            acr_tls__bytes16(140, 161, 137, 13, 191, 230, 66, 104, 65, 153, 45, 15, 176, 84, 187, 22)
-        ]
-    )
-
-# GF(2^8) doubling modulo the AES polynomial x^8+x^4+x^3+x+1, branch-free in the input byte.
-# local
-def acr_tls__aes_xtime(a: int) -> int:
-    return ((al_wrap((a << 1)) & 255) ^ (27 & al_wrap((0 - (a >> 7)))))
-
-# Eleven AES-128 round keys as 44 little-endian 32-bit words.
-type AcrTls__AesKeys = list[int]
-
-# S-box lookup of byte (w >> sh), placed back at bit sh. Bounds-checked byte indexing into the table.
-# local
-def acr_tls__aes_sub_shift(sbox: str, a: int, b: int, c: int, d: int) -> int:
-    return ((al_at(sbox, (a & 255)) | al_wrap((al_at(sbox, ((b >> 8) & 255)) << 8))) | (al_wrap((al_at(sbox, ((c >> 16) & 255)) << 16)) | al_wrap((al_at(sbox, (d >> 24)) << 24))))
-
-# MixColumns of one little-endian packed column u, then AddRoundKey rk.
-# local
-def acr_tls__aes_mix_column(u: int, rk: int) -> int:
-    r1 = (((u >> 8) | al_wrap((u << 24))) & 4294967295)
-    t0 = (u ^ r1)
-    xt = (al_wrap(((t0 & 2139062143) << 1)) ^ al_wrap((((t0 >> 7) & 16843009) * 27)))
-    r2 = (((t0 >> 16) | al_wrap((t0 << 16))) & 4294967295)
-    return ((xt ^ r1) ^ (r2 ^ rk))
-
-# FIPS 197 5.2 key expansion in little-endian words, carrying the previous four words: RotWord is a
-# one-byte right rotation and Rcon lands in the low byte. Branches depend only on the public index.
-# local
-def acr_tls__aes128_expand(sbox: str, i: int, rcon: int, w0: int, w1: int, w2: int, w3: int, acc: list[int]) -> list[int]:
-    if al_num_eq(i, 44):
-        return reverse(acc)
-    else:
-        word0 = al_bool(al_num_eq((i & 3), 0))
-        rot = ((w3 >> 8) | al_wrap(((w3 & 255) << 24)))
-        w = (
-            ((w0 ^ rcon) ^ acr_tls__aes_sub_shift(sbox, rot, rot, rot, rot))
-            if al_truthy(word0)
-            else (w0 ^ w3)
-        )
-        return acr_tls__aes128_expand(sbox, al_wrap((i + 1)), (acr_tls__aes_xtime(rcon) if al_truthy(word0) else rcon), w1, w2, w3, w, cons(w, acc))
-
-# Load the 16-byte key as round key 0 and expand the remaining ten round keys into one packed vector.
-# local
-def acr_tls__aes128_key_schedule(sbox: str, key: str) -> AcrTls__AesKeys:
-    k0 = bytes_u32_at(key, 0)
-    k1 = bytes_u32_at(key, 4)
-    k2 = bytes_u32_at(key, 8)
-    k3 = bytes_u32_at(key, 12)
-    ks = list(acr_tls__aes128_expand(sbox, 4, 1, k0, k1, k2, k3, [k3, k2, k1, k0]))
-    return ks
-
-# Emit 10-round unrolled AES-128 encryption and XOR with data[off..off+16) in flat let* locals.
-# macro
-def acr_tls__aes128_unrolled_xor(sbox, ks, w0, w1, w2, w3, data, off):
-    add_round = (lambda r, acc: (
-        lambda base:
-            cons(
-                [sym("s3"), sym("t3")],
-                cons(
-                    [sym("s2"), sym("t2")],
-                    cons(
-                        [sym("s1"), sym("t1")],
-                        cons(
-                            [sym("s0"), sym("t0")],
-                            cons(
-                                [
-                                    sym("t3"),
-                                    [
-                                        sym("aes-mix-column"),
-                                        [sym("aes-sub-shift"), sbox, sym("s3"), sym("s0"), sym("s1"), sym("s2")],
-                                        [sym("i64-vec-ref"), ks, (base + 3)]
-                                    ]
-                                ],
-                                cons(
-                                    [
-                                        sym("t2"),
-                                        [
-                                            sym("aes-mix-column"),
-                                            [sym("aes-sub-shift"), sbox, sym("s2"), sym("s3"), sym("s0"), sym("s1")],
-                                            [sym("i64-vec-ref"), ks, (base + 2)]
-                                        ]
-                                    ],
-                                    cons(
-                                        [
-                                            sym("t1"),
-                                            [
-                                                sym("aes-mix-column"),
-                                                [sym("aes-sub-shift"), sbox, sym("s1"), sym("s2"), sym("s3"), sym("s0")],
-                                                [sym("i64-vec-ref"), ks, (base + 1)]
-                                            ]
-                                        ],
-                                        cons(
-                                            [
-                                                sym("t0"),
-                                                [
-                                                    sym("aes-mix-column"),
-                                                    [sym("aes-sub-shift"), sbox, sym("s0"), sym("s1"), sym("s2"), sym("s3")],
-                                                    [sym("i64-vec-ref"), ks, base]
-                                                ]
-                                            ],
-                                            acc
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-    )((r * 4)))
-    rounds = (lambda self, r, acc: (acc if (r >= 10) else self(self, (r + 1), add_round(r, acc))))
-    init = [
-        [sym("s3"), [sym("fxxor"), w3, [sym("i64-vec-ref"), ks, 3]]],
-        [sym("s2"), [sym("fxxor"), w2, [sym("i64-vec-ref"), ks, 2]]],
-        [sym("s1"), [sym("fxxor"), w1, [sym("i64-vec-ref"), ks, 1]]],
-        [sym("s0"), [sym("fxxor"), w0, [sym("i64-vec-ref"), ks, 0]]]
-    ]
-    final_word = (lambda a, b, c, d, ki, byte_off: (
-        lambda pos:
-            [
-                sym("bytes-u32"),
-                [
-                    sym("fxxor"),
-                    [sym("fxxor"), [sym("aes-sub-shift"), sbox, a, b, c, d], [sym("i64-vec-ref"), ks, ki]],
-                    [sym("bytes-u32-at"), data, pos]
-                ]
-            ]
-    )((off if al_num_eq(byte_off, 0) else [sym("fx+"), off, byte_off])))
-    return [
-        sym("let*"),
-        reverse(rounds(rounds, 1, init)),
-        [
-            sym("cat"),
-            final_word(sym("s0"), sym("s1"), sym("s2"), sym("s3"), 40, 0),
-            final_word(sym("s1"), sym("s2"), sym("s3"), sym("s0"), 41, 4),
-            final_word(sym("s2"), sym("s3"), sym("s0"), sym("s1"), 42, 8),
-            final_word(sym("s3"), sym("s0"), sym("s1"), sym("s2"), 43, 12)
-        ]
-    ]
-
-# Encrypt the little-endian input words w0..w3 under ks and XOR the result with data[off..off+16).
-# All ten rounds are unrolled at compile time into flat locals so state stays in registers.
-# local
-def acr_tls__aes_xor_block(sbox: str, ks: AcrTls__AesKeys, w0: int, w1: int, w2: int, w3: int, data: str, off: int) -> str:
-    return acr_tls__aes128_unrolled_xor(sbox, ks, w0, w1, w2, w3, data, off)
-
-# Encrypt one 16-byte block.
-# local
-def acr_tls__aes128_block(sbox: str, ks: AcrTls__AesKeys, input: str) -> str:
-    return acr_tls__aes_xor_block(sbox, ks, bytes_u32_at(input, 0), bytes_u32_at(input, 4), bytes_u32_at(input, 8), bytes_u32_at(input, 12), zero_bytes(16), 0)
-
 # Reverse the byte order of a 32-bit word, converting between little-endian loads and GHASH lanes.
 # local
 def acr_tls__bswap32(v: int) -> int:
@@ -821,32 +635,12 @@ def acr_tls__ghash(h: str, aad: str, ct: str, ct_len: int) -> str:
         cons((acr_tls__ghash_bit_length(al_len(aad)) + acr_tls__ghash_bit_length(ct_len)), 16)
     ], acr_tls__bswap32(bytes_u32_at(h, 0)), acr_tls__bswap32(bytes_u32_at(h, 4)), acr_tls__bswap32(bytes_u32_at(h, 8)), acr_tls__bswap32(bytes_u32_at(h, 12)), 0, 0, 0, 0)
 
-# CTR keystream XOR over data[off..end) from counter block nonce||ctr (n0..n2 are the nonce words),
-# incrementing only the low 32 bits (inc32). Only a final partial block slices its input.
+# Tag for ciphertext ct[0..ct-len): GHASH_H xor E(K, J0) with H = E(K, 0^128) and J0 = nonce||1 for
+# 96-bit nonces. Both blocks come from the table-free bitsliced cipher (exp.crypto_aes_ct).
 # local
-def acr_tls__aes_gcm_ctr(sbox: str, ks: AcrTls__AesKeys, n0: int, n1: int, n2: int, data: str, off: int, end: int, ctr: int, acc: list[str]) -> str:
-    rem = al_wrap((end - off))
-    if (rem <= 0):
-        return bytes_concat(reverse(acc))
-    elif (rem >= 16):
-        return acr_tls__aes_gcm_ctr(sbox, ks, n0, n1, n2, data, al_wrap((off + 16)), end, (al_wrap((ctr + 1)) & 4294967295), cons(acr_tls__aes_xor_block(sbox, ks, n0, n1, n2, acr_tls__bswap32(ctr), data, off), acc))
-    else:
-        return bytes_concat(
-            reverse(
-                cons(
-                    bytes_xor(
-                        al_sub(data, off, end),
-                        al_sub((acr_tls__aes_xor_block(sbox, ks, n0, n1, n2, acr_tls__bswap32(ctr), zero_bytes(16), 0)), 0, rem)
-                    ),
-                    acc
-                )
-            )
-        )
-
-# Tag for ciphertext ct[0..ct-len): GHASH xor E(K, J0) with J0 = nonce||1 for 96-bit nonces.
-# local
-def acr_tls__aes_gcm_tag(sbox: str, ks: AcrTls__AesKeys, nonce: str, aad: str, ct: str, ct_len: int) -> str:
-    return acr_tls__block16_xor(acr_tls__ghash(acr_tls__aes128_block(sbox, ks, zero_bytes(16)), aad, ct, ct_len), acr_tls__aes128_block(sbox, ks, (al_sub(nonce, 0, 12) + bytes_u32_be(1))))
+def acr_tls__aes_gcm_tag(ks: list[int], nonce: str, aad: str, ct: str, ct_len: int) -> str:
+    z = zero_bytes(16)
+    return acr_tls__block16_xor(acr_tls__ghash(aes_ct_encrypt_block(ks, z), aad, ct, ct_len), aes_ct_gcm_ctr(ks, nonce, 1, z, 0, 16))
 
 # Inputs inside SP 800-38D limits: 16-byte key, 12-byte nonce, plaintext under 2^32-2 blocks.
 # local
@@ -861,10 +655,9 @@ def acr_tls__aes128_gcm_encrypt(key: str, nonce: str, aad: str, plaintext: str) 
     if (not al_truthy(acr_tls__aes_gcm_inputs_ok(key, nonce, al_len(plaintext)))):
         raise RuntimeError("AES-128-GCM requires a 16-byte key and a 12-byte nonce")
     else:
-        sbox = acr_tls__aes_sbox()
-        ks = acr_tls__aes128_key_schedule(sbox, key)
-        ct = acr_tls__aes_gcm_ctr(sbox, ks, bytes_u32_at(nonce, 0), bytes_u32_at(nonce, 4), bytes_u32_at(nonce, 8), plaintext, 0, al_len(plaintext), 2, None)
-        return (ct + acr_tls__aes_gcm_tag(sbox, ks, nonce, aad, ct, al_len(ct)))
+        ks = aes_ct_key_schedule(key)
+        ct = aes_ct_gcm_ctr(ks, nonce, 2, plaintext, 0, al_len(plaintext))
+        return (ct + acr_tls__aes_gcm_tag(ks, nonce, aad, ct, al_len(ct)))
 
 # AES-128-GCM decrypt: returns plaintext, or nil on malformed input or a tag mismatch (checked in
 # constant time over the ciphertext prefix in place, before any plaintext is produced).
@@ -874,13 +667,12 @@ def acr_tls__aes128_gcm_decrypt(key: str, nonce: str, aad: str, ciphertext_tag: 
         return None
     else:
         ct_len = al_wrap((total - 16))
-        sbox = acr_tls__aes_sbox()
-        ks = acr_tls__aes128_key_schedule(sbox, key)
+        ks = aes_ct_key_schedule(key)
         if al_truthy(bytes_ct_eq(
             al_sub(ciphertext_tag, ct_len, total),
-            acr_tls__aes_gcm_tag(sbox, ks, nonce, aad, ciphertext_tag, ct_len)
+            acr_tls__aes_gcm_tag(ks, nonce, aad, ciphertext_tag, ct_len)
         )):
-            return acr_tls__aes_gcm_ctr(sbox, ks, bytes_u32_at(nonce, 0), bytes_u32_at(nonce, 4), bytes_u32_at(nonce, 8), ciphertext_tag, 0, ct_len, 2, None)
+            return aes_ct_gcm_ctr(ks, nonce, 2, ciphertext_tag, 0, ct_len)
         else:
             return None
 
@@ -1140,7 +932,8 @@ def acr_tls__ed25519_sign(seed: str, msg: str) -> str:
 
 # Ed25519 signature with the public key derived from seed here (pub nil) or once per server configuration
 # (pub given), which saves one of the two secret scalar multiplications per signature. Both use one base-point
-# table and the masked fixed-window lookup, so no table read depends on a key bit.
+# table and the masked fixed-window lookup, so no table read depends on a key bit; S = r + k*a mod L uses the
+# constant-time fixed-limb exp.crypto_scalar25519 arithmetic (no BigInt, no secret branches).
 # local
 def acr_tls__ed_sign_core(seed: str, pub: str | None, msg: str) -> str:
     expanded = ed_expand_secret(seed)
@@ -1152,7 +945,7 @@ def acr_tls__ed_sign_core(seed: str, pub: str | None, msg: str) -> str:
     r_enc = acr_tls__ed_encode_point(acr_tls__ed_scalarmult_base(r_sc))
     k_hash = acr_tls__sha512((r_enc + pub_2 + msg))
     k = ed_hash_to_scalar(k_hash)
-    sv = decimal_to_le32(str(((al_int(le32_decimal(r_sc)) + (al_int(le32_decimal(k)) * al_int(le32_decimal(a)))) % 7237005577332262213973186563042994240857116359379907606001950938285454250989)))
+    sv = ed_scalar_muladd_ct(r_sc, k, a)
     return (r_enc + sv)
 
 # Three dedicated doublings detect pure torsion without a 256-step multiplication or affine encoding.
@@ -1184,7 +977,7 @@ def acr_tls__ed25519_verify(pub: str, msg: str, sig: str) -> bool:
         return None
     else:
         sv = al_sub(sig, 32, 64)
-        if (al_int(le32_decimal(sv)) >= 7237005577332262213973186563042994240857116359379907606001950938285454250989):
+        if (not al_truthy(ed_scalar_lt_l_ct(sv))):
             return None
         else:
             r_bytes = al_sub(sig, 0, 32)
