@@ -1,6 +1,6 @@
 ;;; lib/acr_tls_crypto.aln -- TLS 1.3 crypto primitives shared by lib/acr_tls.aln
-;;; Byte helpers, HKDF-SHA256 and the
-;;; TLS 1.3 key schedule, SHA-512, Ed25519 table helpers, NIST P-256 ECDSA, RSA-PSS/PKCS1-SHA256 and DER builders.
+;;; Byte helpers, hash-agile HKDF (SHA-256 / SHA-384) and the
+;;; TLS 1.3 key schedule, SHA-512/SHA-384, HMAC-SHA384, Ed25519 table helpers, NIST P-256 ECDSA, RSA-PSS/PKCS1-SHA256 and DER builders.
 ;;; Its few macros only emit constants and lane expressions: the SHA-512 constant tables and the SHA-512 32-bit lane
 ;;; rotations (the Ed25519 base-point comb table lives with the shared field arithmetic in exp.crypto_field25519).
 ;;; Internal sub-module: import lib/acr_tls.aln (whose forwarding wrappers keep the public API) rather than this file.
@@ -9,7 +9,9 @@
   (export
     bytes-ct-eq ascii-lower-byte bytes-xor bytes-u16-be bytes-u24-be bytes-u32-be Word64 make-word64
     word64-hi word64-lo word64-be u16-be-at u24-be-at decimal-to-le32 le32-decimal u32 zero-bytes tls-cipher-key-len
+    tls-cipher-hash-len tls-hash tls-th tls-hmac tls-traffic-key tls-traffic-iv tls-key-cipher
     hkdf-extract-impl hkdf-expand-impl hkdf-expand-label-impl derive-secret-impl zero-key
+    hkdf-extract-h hkdf-expand-label-h derive-secret-h sha384-impl hmac-sha384-impl
     tls13-derive-hs-secrets tls13-derive-app-secrets tls13-finished-verify word64-add sha512-impl
     ed-identity ed-table-store ed-table-entry ed-expand-secret
     ed-hash-to-scalar p256-decode-public ecdsa-p256-verify-impl p256-scalar-ok ecdsa-p256-public-key-impl
@@ -116,40 +118,88 @@
   ;; 3. TLS 1.3 AEAD suite parameters
   ;; ============================================================
 
-  ;; AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32.
+  ;; AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32
+  ;; (TLS_AES_256_GCM_SHA384 0x1302 and TLS_CHACHA20_POLY1305_SHA256 0x1303).
   (def tls-cipher-key-len ((cipher i64)) -> i64
     (if (fx= cipher 4865) 16 32))
 
+  ;; Hash.length of a suite's transcript hash and HKDF: 48 for TLS_AES_256_GCM_SHA384 (0x1302), else 32.
+  (def tls-cipher-hash-len ((cipher i64)) -> i64
+    (if (fx= cipher 4866) 48 32))
+
+  ;; Hash msg with SHA-384 when hl is 48 and SHA-256 otherwise.
+  (def tls-hash ((hl i64) (msg str)) -> str
+    (if (fx= hl 48) (sha384-impl msg) (sha256 msg)))
+
+  ;; Transcript-Hash(msgs) under the negotiated suite's hash.
+  (def tls-th ((cipher i64) (msgs str)) -> str
+    (tls-hash (tls-cipher-hash-len cipher) msgs))
+
+  ;; HMAC with SHA-384 when hl is 48 and SHA-256 otherwise.
+  (def tls-hmac ((hl i64) (key str) (msg str)) -> str
+    (if (fx= hl 48) (hmac-sha384-impl key msg) (hmac-sha256 key msg)))
+
+  ;; Record protection key from a traffic secret. An AES-256-GCM key carries one trailing 0x02 suite byte
+  ;; (33 bytes), so record sealing and the RFC 8446 5.5 budget dispatch on key length alone:
+  ;; 16 AES-128-GCM, 32 ChaCha20-Poly1305, 33 AES-256-GCM.
+  (def tls-traffic-key ((cipher i64) (secret str)) -> str
+    (let ((k (hkdf-expand-label-h (tls-cipher-hash-len cipher) secret "key" "" (tls-cipher-key-len cipher))))
+      (if (fx= cipher 4866) (cat k (bytes-byte 2)) k)))
+
+  ;; Record protection IV (12 bytes) from a traffic secret under the suite's hash.
+  (def tls-traffic-iv ((cipher i64) (secret str)) -> str
+    (hkdf-expand-label-h (tls-cipher-hash-len cipher) secret "iv" "" 12))
+
+  ;; Suite of a record key as tls-traffic-key builds it: 16 bytes 0x1301, 33 bytes 0x1302, else 0x1303.
+  (def tls-key-cipher ((key str)) -> i64
+    (cond ((fx= (len key) 16) 4865) ((fx= (len key) 33) 4866) (t 4867)))
+
   ;; ============================================================
-  ;; 4. RFC 5869 HKDF-SHA256 & TLS 1.3 Key Schedule
+  ;; 4. RFC 5869 HKDF (SHA-256 / SHA-384) & TLS 1.3 Key Schedule
   ;; ============================================================
+
+  ;; HKDF-Extract(salt, ikm) = HMAC-Hash(salt, ikm) with the hl-byte hash.
+  (def hkdf-extract-h ((hl i64) (salt str) (ikm str)) -> str
+    (tls-hmac hl salt ikm))
 
   ;; HKDF-Extract(salt, ikm) = HMAC-SHA256(salt, ikm).
   (def hkdf-extract-impl ((salt str) (ikm str)) -> str
     (hmac-sha256 salt ikm))
 
   ;; Derive HKDF blocks with a one-byte counter that terminates before it can wrap.
-  (def- hkdf-expand-loop ((prk str) (info str) (n i64) (i i64) (prev str) (acc str)) -> str
+  (def- hkdf-expand-loop ((hl i64) (prk str) (info str) (n i64) (i i64) (prev str) (acc str)) -> str
     (if (fx>= (len acc) n) (sub acc 0 n)
-      (let ((block (hmac-sha256 prk (cat prev info (bytes-byte i)))))
-        (hkdf-expand-loop prk info n (fx+ i 1) block (cat acc block)))))
+      (let ((block (tls-hmac hl prk (cat prev info (bytes-byte i)))))
+        (hkdf-expand-loop hl prk info n (fx+ i 1) block (cat acc block)))))
+
+  ;; Expand up to 255 hash blocks as required by RFC 5869.
+  (def- hkdf-expand-h ((hl i64) (prk str) (info str) (length i64)) -> str
+    (if (or (< length 0) (> length (fx* 255 hl))) (error "Invalid HKDF output length")
+      (hkdf-expand-loop hl prk info length 1 "" "")))
 
   ;; Expand up to 255 SHA-256 blocks as required by RFC 5869.
   (def hkdf-expand-impl ((prk str) (info str) (length i64)) -> str
-    (if (or (< length 0) (> length 8160)) (error "Invalid HKDF output length")
-      (hkdf-expand-loop prk info length 1 "" "")))
+    (hkdf-expand-h 32 prk info length))
 
-  ;; Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding.
-  (def hkdf-expand-label-impl ((secret str) (label str) (context str) (length i64)) -> str
+  ;; Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash.
+  (def hkdf-expand-label-h ((hl i64) (secret str) (label str) (context str) (length i64)) -> str
     (let ((tls-label (cat "tls13 " label)))
       (if (or (equal label "") (fx> (len tls-label) 255) (fx> (len context) 255)
-              (< length 0) (> length 8160)) (error "Invalid TLS HKDF label or length")
-        (hkdf-expand-impl secret (cat (bytes-u16-be length) (bytes-byte (len tls-label))
-                                 tls-label (bytes-byte (len context)) context) length))))
+              (< length 0) (> length (fx* 255 hl))) (error "Invalid TLS HKDF label or length")
+        (hkdf-expand-h hl secret (cat (bytes-u16-be length) (bytes-byte (len tls-label))
+                                   tls-label (bytes-byte (len context)) context) length))))
+
+  ;; Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256).
+  (def hkdf-expand-label-impl ((secret str) (label str) (context str) (length i64)) -> str
+    (hkdf-expand-label-h 32 secret label context length))
+
+  ;; Derive-Secret(secret, label, messages) for the hl-byte hash.
+  (def derive-secret-h ((hl i64) (secret str) (label str) (messages str)) -> str
+    (hkdf-expand-label-h hl secret label (tls-hash hl messages) hl))
 
   ;; Derive-Secret for TLS 1.3 key schedule.
   (def derive-secret-impl ((secret str) (label str) (messages str)) -> str
-    (hkdf-expand-label-impl secret label (sha256 messages) 32))
+    (derive-secret-h 32 secret label messages))
 
   ;; 32 zero bytes for HKDF inputs.
   (def zero-key () -> str (zero-bytes 32))
@@ -170,23 +220,22 @@
            'c-key c-key 'c-iv c-iv
            's-key s-key 's-iv s-iv)))
 
-  ;; Derive TLS 1.3 application secrets from the hash through server Finished, with suite key-len.
-  (def tls13-derive-app-secrets ((hs-secret str) (full-hash str) (key-len i64)) -> (map sym str)
-    (let* ((derived (derive-secret-impl hs-secret "derived" ""))
-           (master (hkdf-extract-impl derived (zero-key)))
-           (c-ap (hkdf-expand-label-impl master "c ap traffic" full-hash 32))
-           (s-ap (hkdf-expand-label-impl master "s ap traffic" full-hash 32))
-           (c-key (hkdf-expand-label-impl c-ap "key" "" key-len))
-           (c-iv (hkdf-expand-label-impl c-ap "iv" "" 12))
-           (s-key (hkdf-expand-label-impl s-ap "key" "" key-len))
-           (s-iv (hkdf-expand-label-impl s-ap "iv" "" 12)))
-      (map 'c-key c-key 'c-iv c-iv 's-key s-key 's-iv s-iv
+  ;; Derive TLS 1.3 application secrets and record keys of cipher from the hash through server Finished.
+  (def tls13-derive-app-secrets ((hs-secret str) (full-hash str) (cipher i64)) -> (map sym str)
+    (let* ((hl (tls-cipher-hash-len cipher))
+           (derived (derive-secret-h hl hs-secret "derived" ""))
+           (master (hkdf-extract-h hl derived (zero-bytes hl)))
+           (c-ap (hkdf-expand-label-h hl master "c ap traffic" full-hash hl))
+           (s-ap (hkdf-expand-label-h hl master "s ap traffic" full-hash hl)))
+      (map 'c-key (tls-traffic-key cipher c-ap) 'c-iv (tls-traffic-iv cipher c-ap)
+           's-key (tls-traffic-key cipher s-ap) 's-iv (tls-traffic-iv cipher s-ap)
            'c-ap c-ap 's-ap s-ap)))
 
-  ;; Compute finished verify data.
+  ;; Compute Finished verify_data; a 48-byte base key is a SHA-384 traffic secret, any other a SHA-256 one.
   (def tls13-finished-verify ((base-key str) (th str)) -> str
-    (let ((fk (hkdf-expand-label-impl base-key "finished" "" 32)))
-      (hmac-sha256 fk th)))
+    (let* ((hl (if (fx= (len base-key) 48) 48 32))
+           (fk (hkdf-expand-label-h hl base-key "finished" "" hl)))
+      (tls-hmac hl fk th)))
 
   ;; ============================================================
   ;; 5. Pure-Alien SHA-512 & Ed25519 helpers
@@ -344,6 +393,28 @@
   ;; Compute the raw, 64-byte SHA-512 digest.
   (def sha512-impl ((msg str)) -> str
     (sha512-loop (sha512-pad msg) 0 (sha512-k) (sha512-init (sha512-h0) 0 (i64-vec-make 16 0))))
+
+  ;; SHA-384 initial hash values (FIPS 180-4 5.3.4) as (high, low) 32-bit word pairs.
+  (def- sha384-h0 () -> str
+    (u32-table-lit
+      3418070365 3238371032 1654270250 914150663 2438529370 812702999 355462360 4144912697
+      1731405415 4290775857 2394180231 1750603025 3675008525 1694076839 1203062813 3204075428))
+
+  ;; Compute the raw, 48-byte SHA-384 digest: SHA-512 compression from the SHA-384 IV, truncated.
+  (def sha384-impl ((msg str)) -> str
+    (sub (sha512-loop (sha512-pad msg) 0 (sha512-k) (sha512-init (sha384-h0) 0 (i64-vec-make 16 0))) 0 48))
+
+  ;; XOR every byte of s with the constant c.
+  (def- xor-const-bytes ((s str) (c i64) (i i64) (acc (list str))) -> str
+    (if (fx< i 0) (bytes-concat acc)
+      (xor-const-bytes s c (fx- i 1) (cons (bytes-byte (fxxor (byte s i) c)) acc))))
+
+  ;; RFC 2104 / RFC 4231 HMAC-SHA384 (128-byte block; longer keys are hashed first).
+  (def hmac-sha384-impl ((key str) (msg str)) -> str
+    (let* ((k (if (fx> (len key) 128) (sha384-impl key) key))
+           (kb (cat k (zero-bytes (fx- 128 (len k))))))
+      (sha384-impl (cat (xor-const-bytes kb 92 127 nil)
+                        (sha384-impl (cat (xor-const-bytes kb 54 127 nil) msg))))))
 
   ;; Ed25519 identity point.
   (def ed-identity () -> (list Field) (list (fp-small 0) (fp-small 1) (fp-small 1) (fp-small 0)))
