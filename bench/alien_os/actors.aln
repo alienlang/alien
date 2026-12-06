@@ -106,14 +106,18 @@
     ((list 'sup-max-restarts 'worker _ _) (error "supervisor exceeded restart limit"))
     ((:after 10000) (error "supervisor did not restart child"))))
 
-;; Each request must crash the previous child and wake a new incarnation.
-(def- restart-loop ((child pid) (left i64)) -> pid !actors
-  (if (fx= left 0) child
-    (progn
-      (send child 'crash)
-      (let* ((next (await-restart child)) (ready (await-child)))
-        (check (and (equal next ready) (not (equal next child))) "wrong replacement identity")
-        (restart-loop next (fx- left 1))))))
+;; A confirmed recovery pairs the old child's restart notice with a fresh, ready PID.
+(def- restart-one ((child pid)) -> pid !actors
+  (send child 'crash)
+  (let* ((next (await-restart child)) (ready (await-child)))
+    (check (and (equal next ready) (not (equal next child))) "wrong replacement identity")
+    next))
+
+;; Count only confirmed notice-and-readiness pairs; this digest excludes warm-up.
+(def- restart-count ((child pid) (left i64) (completed i64)) -> i64 !actors
+  (if (fx= left 0) completed
+    (let ((next (restart-one child)))
+      (restart-count next (fx- left 1) (fx+ completed 1)))))
 
 ;; Time the actual one-for-one library policy over an initially warm child.
 (def- recover ((parent pid) (n i64)) (!io !actors)
@@ -123,15 +127,15 @@
          (_supervisor-ready (recv-match
                               ((list 'sup-ready handle _) (check (equal handle supervisor) "wrong supervisor"))
                               ((:after 10000) (error "supervisor did not start"))))
-         (first (restart-loop (await-child) 1))
+         (first (restart-one (await-child)))
          (start (sys-time-ns))
-         (_last (restart-loop first n))
+         (completed (restart-count first n 0))
          (ns (fx- (sys-time-ns) start)))
     (send supervisor 'stop)
     (recv-match
       ((list 'sup-stopped _) nil)
       ((:after 10000) (error "supervisor did not stop")))
-    (send parent (cons ns n))))
+    (send parent (cons ns completed))))
 
 ;; Dispatch a single measured workload; the harness enforces an outer deadline.
 (def xa-cli-main () -> i64 (!io !actors)
