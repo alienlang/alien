@@ -37,6 +37,8 @@
  *
  * RPC verbs (rt_cuda_paged_attn_try_dispatch):
  *   PAGED_KV_WRITE k_new v_new k_cache v_cache slot_mapping H_kv D block_size
+ *   ROPE_PAGED_KV_WRITE qkv q_out k_cache v_cache cos sin pos slot_mapping T H_q H_kv D ld block_size interleaved
+ *       Rotate Q/K from packed Q|K|V rows and scatter K/V using device positions and slots.
  *   PAGED_ATTN_DECODE out q k_cache v_cache block_tables context_lens
  *                     B H_q H_kv D block_size max_blocks_per_seq scale [part_blocks]
  *   PAGED_ATTN_PLAN f32|bf16 B H_q H_kv D max_blocks_per_seq [part_blocks]
@@ -98,7 +100,71 @@ static const char RT_CUDA_PAGED_ATTN_PTX[] =
     "  add.u32 %r9, %r9, %r10; bra L_KVW_LOOP;\n"
     "L_KVW_END: ret;\n"
     "}\n"
-    /* 2. Split-KV partition merge: grid (H_q, B), 256 threads. Partitions are processed in
+    /* One CTA per (token, Q-or-KV head). One lane owns both elements of a
+     * rotation pair, including the corresponding raw V bytes for KV heads. */
+    ".visible .entry alien_rope_paged_kv_write(\n"
+    "  .param .u64 p_qkv, .param .u64 p_qo, .param .u64 p_kc, .param .u64 p_vc,\n"
+    "  .param .u64 p_cos, .param .u64 p_sin, .param .u64 p_pos, .param .u64 p_slot,\n"
+    "  .param .u32 p_hq, .param .u32 p_hkv, .param .u32 p_d, .param .u32 p_ld,\n"
+    "  .param .u32 p_bs, .param .u32 p_nslots, .param .u32 p_npos, .param .u32 p_flags\n"
+    ") {\n"
+    "  .reg .pred %p, %bf, %kv, %inter, %ok; .reg .b16 %h0, %h1; .reg .b32 %x0, %x1;\n"
+    "  .reg .u32 %hq, %hkv, %d, %ld, %s, %half, %nt, %i, %row, %head, %tmp, %flags, %shift;\n"
+    "  .reg .u32 %j0, %j1, %bs, %slot, %max, %blk; .reg .f32 %c, %sn, %tmpf;\n"
+    "  .reg .u64 %in, %out, %qkv, %v, %so, %co, %idx, %ptr0, %ptr1, %ip0, %ip1, %delta, %off;\n"
+    "  ld.param.u32 %d, [p_d]; shr.u32 %half, %d, 1; mov.u32 %i, %tid.x;\n"
+    "  setp.ge.u32 %p, %i, %half; @%p ret;\n"
+    "  ld.param.u32 %hq, [p_hq]; ld.param.u32 %hkv, [p_hkv]; ld.param.u32 %ld, [p_ld];\n"
+    "  ld.param.u32 %flags, [p_flags]; and.b32 %shift, %flags, 1; setp.ne.u32 %bf, %shift, 0;\n"
+    "  sub.u32 %shift, 2, %shift; and.b32 %tmp, %flags, 2; setp.ne.u32 %inter, %tmp, 0;\n"
+    "  add.u32 %nt, %hq, %hkv; mov.u32 %s, %ctaid.x; div.u32 %row, %s, %nt;\n"
+    "  mul.lo.u32 %tmp, %row, %nt; sub.u32 %head, %s, %tmp; setp.ge.u32 %kv, %head, %hq;\n"
+    "  mul.wide.u32 %off, %row, %ld; mul.wide.u32 %idx, %head, %d; add.u64 %idx, %idx, %off;\n"
+    "  shl.b64 %idx, %idx, %shift; ld.param.u64 %qkv, [p_qkv]; add.u64 %in, %qkv, %idx;\n"
+    "  shl.b32 %j0, %i, 1; add.u32 %j1, %j0, 1; @!%inter mov.u32 %j0, %i; @!%inter add.u32 %j1, %i, %half;\n"
+    "  mul.wide.u32 %ip0, %j0, 1; mul.wide.u32 %ip1, %j1, 1; shl.b64 %ip0, %ip0, %shift;\n"
+    "  shl.b64 %ip1, %ip1, %shift; add.u64 %ptr0, %in, %ip0; add.u64 %ptr1, %in, %ip1;\n"
+    "  @%kv bra.uni L_RPKV_CACHE;\n"
+    "  ld.param.u64 %out, [p_qo];\n"
+    "  mul.wide.u32 %off, %row, %hq; cvt.u64.u32 %idx, %head; add.u64 %off, %off, %idx;\n"
+    "  cvt.u64.u32 %idx, %d; mul.lo.u64 %off, %off, %idx; shl.b64 %off, %off, %shift;\n"
+    "  add.u64 %out, %out, %off; bra.uni L_RPKV_ROT;\n"
+    "L_RPKV_CACHE:\n"
+    "  ld.param.u64 %so, [p_slot]; mul.wide.u32 %off, %row, 4; add.u64 %so, %so, %off;\n"
+    "  ld.global.u32 %slot, [%so]; ld.param.u32 %max, [p_nslots]; setp.ge.u32 %p, %slot, %max; @%p ret;\n"
+    "  ld.param.u32 %bs, [p_bs]; div.u32 %blk, %slot, %bs; mul.lo.u32 %tmp, %blk, %bs;\n"
+    "  sub.u32 %slot, %slot, %tmp; sub.u32 %head, %head, %hq; mul.wide.u32 %off, %blk, %hkv;\n"
+    "  cvt.u64.u32 %idx, %head; add.u64 %off, %off, %idx; cvt.u64.u32 %idx, %bs; mul.lo.u64 %off, %off, %idx;\n"
+    "  cvt.u64.u32 %idx, %slot; add.u64 %off, %off, %idx;\n"
+    "  cvt.u64.u32 %idx, %d; mul.lo.u64 %off, %off, %idx; shl.b64 %off, %off, %shift;\n"
+    "  ld.param.u64 %out, [p_kc]; ld.param.u64 %v, [p_vc]; add.u64 %out, %out, %off; add.u64 %v, %v, %off;\n"
+    "  mul.wide.u32 %delta, %hkv, %d; shl.b64 %delta, %delta, %shift;\n"
+    "  add.u64 %so, %ptr0, %delta; add.u64 %co, %ptr1, %delta;\n"
+    "  add.u64 %off, %v, %ip0; add.u64 %idx, %v, %ip1;\n"
+    "  @%bf ld.global.b16 %h0, [%so]; @%bf ld.global.b16 %h1, [%co];\n"
+    "  @!%bf ld.global.b32 %x0, [%so]; @!%bf ld.global.b32 %x1, [%co];\n"
+    "  @%bf st.global.b16 [%off], %h0; @%bf st.global.b16 [%idx], %h1;\n"
+    "  @!%bf st.global.b32 [%off], %x0; @!%bf st.global.b32 [%idx], %x1;\n"
+    "L_RPKV_ROT:\n"
+    "  ld.param.u32 %max, [p_npos]; ld.param.u64 %so, [p_pos]; and.b32 %tmp, %flags, 4;\n"
+    "  setp.eq.u32 %p, %tmp, 0; @%p mul.wide.u32 %off, %row, 4; @%p add.u64 %so, %so, %off;\n"
+    "  ld.global.u32 %tmp, [%so]; setp.lt.u32 %ok, %tmp, %max;\n"
+    "  mov.b32 %x0, 0x7fffffff; mov.b32 %x1, 0x7fffffff; @!%ok bra.uni L_RPKV_STORE;\n"
+    "  @%bf ld.global.b16 %h0, [%ptr0]; @%bf ld.global.b16 %h1, [%ptr1];\n"
+    "  @%bf mov.b32 %x0, {0,%h0}; @%bf mov.b32 %x1, {0,%h1};\n"
+    "  @!%bf ld.global.b32 %x0, [%ptr0]; @!%bf ld.global.b32 %x1, [%ptr1];\n"
+    "  mul.wide.u32 %off, %tmp, %half; cvt.u64.u32 %idx, %i; add.u64 %off, %off, %idx; shl.b64 %off, %off, 2;\n"
+    "  ld.param.u64 %co, [p_cos]; ld.param.u64 %so, [p_sin]; add.u64 %co, %co, %off; add.u64 %so, %so, %off;\n"
+    "  ld.global.f32 %c, [%co]; ld.global.f32 %sn, [%so];\n"
+    "  mul.f32 %tmpf, %x0, %sn; mul.f32 %x0, %x0, %c; mul.f32 %sn, %x1, %sn;\n"
+    "  sub.f32 %x0, %x0, %sn; fma.rn.f32 %x1, %x1, %c, %tmpf;\n"
+    "L_RPKV_STORE:\n"
+    "  add.u64 %ptr0, %out, %ip0; add.u64 %ptr1, %out, %ip1;\n"
+    "  @%bf cvt.rn.bf16.f32 %h0, %x0; @%bf cvt.rn.bf16.f32 %h1, %x1;\n"
+    "  @%bf st.global.b16 [%ptr0], %h0; @%bf st.global.b16 [%ptr1], %h1;\n"
+    "  @!%bf st.global.b32 [%ptr0], %x0; @!%bf st.global.b32 [%ptr1], %x1; ret;\n"
+    "}\n"
+    /* Split-KV partition merge: grid (H_q, B), 256 threads. Partitions are processed in
      *    parallel: block-wide max / exp-sum over the per-partition (m, l), weights staged in
      *    shared memory, then S = 256/D thread groups each sum a strided subset of partitions
      *    (4-way unrolled, independent loads) before a final shared-memory combine. NP <= 1024. */
@@ -911,6 +977,7 @@ static bool rt_pa_gen_decode_mma_ptx(RtPaBuf *b, int D, bool with_header) {
 typedef struct {
     CUmodule base_mod;
     CUfunction fn_kv_write;
+    CUfunction fn_rope_write;
     CUfunction fn_reduce_f32;
     CUfunction fn_reduce_bf16;
     CUmodule dec_mod[RT_PA_NVAR];
@@ -988,6 +1055,7 @@ static RtPagedAttnState *rt_pa_ensure(RtState *st, char *errcode, char *errbuf, 
     }
     bool ok = true;
     ok = ok && st->cu.cuModuleGetFunction(&pa->fn_kv_write, mod, "alien_paged_kv_write") == CUDA_SUCCESS;
+    ok = ok && st->cu.cuModuleGetFunction(&pa->fn_rope_write, mod, "alien_rope_paged_kv_write") == CUDA_SUCCESS;
     ok = ok && st->cu.cuModuleGetFunction(&pa->fn_reduce_f32, mod, "alien_paged_attn_reduce_f32") == CUDA_SUCCESS;
     ok = ok && st->cu.cuModuleGetFunction(&pa->fn_reduce_bf16, mod, "alien_paged_attn_reduce_bf16") == CUDA_SUCCESS;
     if (!ok) {
@@ -1308,11 +1376,80 @@ static RtSlot *rt_pa_slot(RtState *st, const char *tok) {
     return rt_lookup_handle(st, h);
 }
 
+/* ROPE_PAGED_KV_WRITE qkv q_out k_cache v_cache cos sin pos slot_mapping T Hq Hkv D ld block_size interleaved
+ * Row-major qkv packs [Q|K|V] per token with stride ld; paged pools are [page,Hkv,block_size,D].
+ * pos is device i32, a singleton or one value per token. Invalid positions produce NaN in Q/K;
+ * invalid slots skip K/V but still write Q. Valid destinations must be unique across tokens. */
+static bool rt_pa_rope_write(RtState *st, char **toks, int ntoks,
+                             char *errcode, char *errbuf, size_t errsz) {
+    int t, hq, hkv, d, ld, bs, inter;
+    if (ntoks != 18 || !rt_parse_int(toks[11], &t) || !rt_parse_int(toks[12], &hq) ||
+        !rt_parse_int(toks[13], &hkv) || !rt_parse_int(toks[14], &d) || !rt_parse_int(toks[15], &ld) ||
+        !rt_parse_int(toks[16], &bs) || !rt_parse_int(toks[17], &inter)) {
+        rt_pa_set_err(errcode, "ERR_PARSE", errbuf, errsz, "ROPE_PAGED_KV_WRITE expects eight tensors and T Hq Hkv D ld block_size interleaved");
+        return false;
+    }
+    if (t < 1 || hq < 1 || hq > 65536 || hkv < 1 || hkv > 65536 || hq % hkv != 0 ||
+        d < 2 || d > 512 || d % 2 != 0 || ld < (hq + 2 * hkv) * d || bs < 1 || bs > 65536 ||
+        (inter != 0 && inter != 1) || (int64_t)t * (hq + hkv) > INT_MAX) {
+        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "ROPE_PAGED_KV_WRITE: bad shape/layout");
+        return false;
+    }
+    RtSlot *a[8];
+    for (int i = 0; i < 8; ++i) {
+        a[i] = rt_pa_slot(st, toks[3 + i]);
+        if (!a[i] || !a[i]->is_cuda || !a[i]->dev_ptr) {
+            rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "ROPE_PAGED_KV_WRITE: bad CUDA handle");
+            return false;
+        }
+    }
+    for (int i = 1; i <= 3; ++i) {
+        for (int j = 0; j < 8; ++j) {
+            if (i != j && a[i]->dev_ptr == a[j]->dev_ptr) {
+                rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "ROPE_PAGED_KV_WRITE: output aliases another tensor");
+                return false;
+            }
+        }
+    }
+    RtDtype dt = a[0]->dtype;
+    int64_t pool_row = (int64_t)hkv * d, page = pool_row * bs;
+    int64_t nslots = a[2]->numel / pool_row, np = a[4]->numel / (d / 2);
+    if ((dt != DT_F32 && dt != DT_BF16) || a[1]->dtype != dt || a[2]->dtype != dt || a[3]->dtype != dt ||
+        a[4]->dtype != DT_F32 || a[5]->dtype != DT_F32 || a[6]->dtype != DT_I32 || a[7]->dtype != DT_I32 ||
+        a[0]->numel < (int64_t)(t - 1) * ld + (hq + 2 * hkv) * d || a[1]->numel < (int64_t)t * hq * d ||
+        a[2]->numel % page != 0 || a[3]->numel != a[2]->numel || nslots < 1 || nslots > INT_MAX ||
+        np < 1 || np > INT_MAX || a[4]->numel % (d / 2) != 0 || a[5]->numel != a[4]->numel ||
+        (a[6]->numel != 1 && a[6]->numel < t) || a[7]->numel < t) {
+        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "ROPE_PAGED_KV_WRITE: bad dtype or tensor size");
+        return false;
+    }
+    RtPagedAttnState *pa = rt_pa_ensure(st, errcode, errbuf, errsz);
+    if (!pa) return false;
+    unsigned flags = (dt == DT_BF16 ? 1u : 0u) | (inter ? 2u : 0u) | (a[6]->numel == 1 ? 4u : 0u);
+    unsigned uslots = (unsigned)nslots, upos = (unsigned)np;
+    void *params[] = {&a[0]->dev_ptr, &a[1]->dev_ptr, &a[2]->dev_ptr, &a[3]->dev_ptr,
+                      &a[4]->dev_ptr, &a[5]->dev_ptr, &a[6]->dev_ptr, &a[7]->dev_ptr,
+                      &hq, &hkv, &d, &ld, &bs, &uslots, &upos, &flags};
+    unsigned threads = ((unsigned)(d / 2) + 31u) & ~31u;
+    CUresult r = st->cu.cuLaunchKernel(pa->fn_rope_write, (unsigned)(t * (hq + hkv)), 1u, 1u,
+                                       threads, 1u, 1u, 0u, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        rt_cgraph_mark_failed(st);
+        if (errcode) strcpy(errcode, "ERR_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "ROPE_PAGED_KV_WRITE launch failed: %d", r);
+        return false;
+    }
+    st->cuda_launches++;
+    return true;
+}
+
 static int rt_cuda_paged_attn_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                            char *payload, size_t payload_sz,
                                            char *errcode, char *errbuf, size_t errsz) {
-    if (strncmp(verb, "PAGED_", 6) != 0) return 0;
+    bool rope_write = strcmp(verb, "ROPE_PAGED_KV_WRITE") == 0;
+    if (!rope_write && strncmp(verb, "PAGED_", 6) != 0) return 0;
     payload[0] = '\0';
+    if (rope_write) return rt_pa_rope_write(st, toks, ntoks, errcode, errbuf, errsz) ? 1 : -1;
     if (strcmp(verb, "PAGED_KV_WRITE") == 0) {
         int Hkv = 0, D = 0, bs = 0;
         if (ntoks != 11 || !rt_parse_int(toks[8], &Hkv) || !rt_parse_int(toks[9], &D) || !rt_parse_int(toks[10], &bs)) {
