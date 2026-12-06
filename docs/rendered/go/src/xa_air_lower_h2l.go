@@ -301,7 +301,7 @@ func xaAirH2lStSetKinds(st any, kindMap any, dataMap any) any {
 	)
 }
 
-// Replace the intra-block boxed-to-unboxed `f64` tracking map (reset at block boundaries).
+// Replace the function-wide boxed-to-unboxed `f64` tracking map (entries valid wherever `def-blk[dst]` dominates under SSA).
 func xaAirH2lStSetF64map(st any, f64map any) any {
 	c := alVecRef(st, 5)
 	if alEq(alVecRef(c, 6), f64map) {
@@ -730,26 +730,44 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 		} else if (alEqual(rtn, "rt_b_i64_vec_make") ||
 			alEqual(rtn, "rt_b_i64_vec_from_list") ||
 			alEqual(rtn, "rt_b_i64_vec_set") ||
-			alEqual(rtn, "rt_fbip_i64_vec_set")) {
+			alEqual(rtn, "rt_fbip_i64_vec_set") ||
+			alEqual(rtn, "rt_b_fd_mmap_read_i64_vec") ||
+			alEqual(rtn, "rt_b_bytes_to_i64_vec") ||
+			alEqual(rtn, "rt_b_i32_vec_hist")) {
 			return "i64-vec"
 		} else if (alEqual(rtn, "rt_b_f64_vec_from_list") ||
 			alEqual(rtn, "rt_b_f64_vec_set") ||
-			alEqual(rtn, "rt_fbip_f64_vec_set")) {
+			alEqual(rtn, "rt_fbip_f64_vec_set") ||
+			alEqual(rtn, "rt_b_fd_mmap_read_f64_vec") ||
+			alEqual(rtn, "rt_b_bytes_to_f64_vec") ||
+			alEqual(rtn, "rt_b_f64_vec_scatter_add") ||
+			alEqual(rtn, "rt_b_f64_vec_mul_add1")) {
 			return "f64-vec"
 		} else if (alEqual(rtn, "rt_b_i32_vec_make") ||
 			alEqual(rtn, "rt_b_i32_vec_from_list") ||
 			alEqual(rtn, "rt_b_i32_vec_set") ||
-			alEqual(rtn, "rt_fbip_i32_vec_set")) {
+			alEqual(rtn, "rt_fbip_i32_vec_set") ||
+			alEqual(rtn, "rt_b_fd_mmap_read_i32_vec") ||
+			alEqual(rtn, "rt_b_bytes_to_i32_vec") ||
+			alEqual(rtn, "rt_b_i32_vec_filter_range") ||
+			alEqual(rtn, "rt_b_f64_vec_filter_sel") ||
+			alEqual(rtn, "rt_b_i32_vec_pack_cond") ||
+			alEqual(rtn, "rt_b_i32_vec_filter_sel")) {
 			return "i32-vec"
 		} else if (alEqual(rtn, "rt_b_f32_vec_make") ||
 			alEqual(rtn, "rt_b_f32_vec_from_list") ||
 			alEqual(rtn, "rt_b_f32_vec_set") ||
-			alEqual(rtn, "rt_fbip_f32_vec_set")) {
+			alEqual(rtn, "rt_fbip_f32_vec_set") ||
+			alEqual(rtn, "rt_b_fd_mmap_read_f32_vec") ||
+			alEqual(rtn, "rt_b_bytes_to_f32_vec")) {
 			return "f32-vec"
 		} else if (alEqual(rtn, "rt_b_u8_vec_make") ||
 			alEqual(rtn, "rt_b_u8_vec_from_list") ||
 			alEqual(rtn, "rt_b_u8_vec_set") ||
-			alEqual(rtn, "rt_fbip_u8_vec_set")) {
+			alEqual(rtn, "rt_fbip_u8_vec_set") ||
+			alEqual(rtn, "rt_b_fd_mmap_read_u8") ||
+			alEqual(rtn, "rt_b_i32_vec_mask_range") ||
+			alEqual(rtn, "rt_b_f64_vec_mask_filter")) {
 			return "u8-vec"
 		} else if alEqual(rtn, "rt_b_future") {
 			return "future"
@@ -768,6 +786,8 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 			alEqual(rtn, "rt_b_bytes_scan_atom") ||
 			alEqual(rtn, "rt_b_bytes_find_byte") ||
 			alTruthy(xaWordRtFixP(rtn)) ||
+			alEqual(rtn, "rt_b_bytes_crc32c") ||
+			alEqual(rtn, "rt_b_i64_vec_count_distinct_sel") ||
 			alEqual(rtn, "rt_b_bytes_find_byte_in") ||
 			alEqual(rtn, "rt_b_bytes_find_json_special") ||
 			alEqual(rtn, "rt_b_bytes_skip_json_ws") ||

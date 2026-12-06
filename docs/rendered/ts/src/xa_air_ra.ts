@@ -1846,11 +1846,16 @@ export function xaAirRaBridgeInst(ins: unknown, vmap: unknown, vrepM: unknown, t
   const inNursP = (
     al_truthy(x64P)
       ? (
-        al_equal(opstr, "call.rt") &&
-        (
-          al_equal(xaAirVCalleeName(rawArgs), "rt_w1d_in_nursery") &&
-          (al_bool((xaListLen(rawArgs) === 2n)) && al_bool((xaListLen(defVids) === 1n)))
-        )
+        al_equal(opstr, "call.rt")
+          ? (
+            al_truthy((() => {
+              const cn = xaAirVCalleeName(rawArgs);
+              return (al_equal(cn, "rt_w1d_in_nursery") || al_equal(cn, "rt_w1d_vec_writable"));
+            })())
+              ? (al_bool((xaListLen(rawArgs) === 2n)) && al_bool((xaListLen(defVids) === 1n)))
+              : null
+          )
+          : null
       )
       : null
   );

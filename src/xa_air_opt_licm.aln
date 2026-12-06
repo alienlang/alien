@@ -43,12 +43,38 @@
     "l.cvt.f32.f64" "l.cvt.f64.f32" "l.bitcast" "l.popcnt" "l.clz" "l.ctz" "l.bswap" "l.rotr32"
     "l.ptr.add" "l.sym.addr" "h.const"))
 
-;; Classifies an opcode as 'pure, 'div (traps only on a zero divisor), 'load (may fault) or nil (never hoisted).
+;; True when an AIR fact list proves a packed typed vector kind (whose +8 length word is immutable forever).
+(def xa-air-opt-licm-pvec-kind-p (facts)
+  (cond
+    ((null facts) nil)
+    ((and (pairp (car facts)) (equal (car (car facts)) "kind") (pairp (cdr (car facts))))
+     (let ((k (nth 1 (car facts))))
+       (if (or (equal k "i64-vec") (equal k "f64-vec") (equal k "i32-vec")
+               (equal k "f32-vec") (equal k "u8-vec"))
+         t
+         (xa-air-opt-licm-pvec-kind-p (cdr facts)))))
+    (t (xa-air-opt-licm-pvec-kind-p (cdr facts)))))
+
+;; True when `l.tc.load` reads the immutable process-wide `sandbox` slot.
+(def xa-air-opt-licm-sandbox-tc-p (op args)
+  (and (equal op "l.tc.load") (pairp args) (pairp (cdr args))
+       (eq (car (nth 1 args)) 'imm-sym) (equal (str (nth 1 (nth 1 args))) "sandbox")))
+
+;; True when `l.load` reads offset 3 (+8 untagged length word) of a `val` with proven packed-vector kind.
+(def xa-air-opt-licm-vec-len-args-p (args valtbl)
+  (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))
+       (eq (car (nth 0 args)) 'imm-type) (equal (str (nth 1 (nth 0 args))) "i64")
+       (xa-air-opt-licm-var-p (nth 1 args))
+       (eq (car (nth 2 args)) 'imm-i) (fx= (nth 1 (nth 2 args)) 3)
+       (xa-air-opt-licm-pvec-kind-p (xa-air-opt-licm-facts-of (nth 1 (nth 1 args)) valtbl))))
+
+;; Classifies an opcode as 'pure, 'div (traps only on a zero divisor), 'load (may fault), 'tc-load or nil.
 (def xa-air-opt-licm-op-class (op)
   (cond
     ((xa-air-opt-licm-str-in-p op (xa-air-opt-licm-pure-ops)) 'pure)
     ((or (equal op "l.sdiv") (equal op "l.udiv") (equal op "l.srem") (equal op "l.urem")) 'div)
     ((or (equal op "l.load") (equal op "l.load.imm")) 'load)
+    ((equal op "l.tc.load") 'tc-load)
     (t nil)))
 
 ;; Free re-tags that cost no machine work; like constants they move only to feed another hoisted instruction.
@@ -437,17 +463,25 @@
       (xa-air-opt-licm-cand-op ins dsts dty (xa-air-opt-licm-opstr (xa-air-inst-op ins)) cx sel prefix-ok))))
 
 ;; Second half of xa-air-opt-licm-cand for a single-result, non-`b1` instruction with opcode string `op`.
+;; Also hoists `(l.tc.load i64 sandbox)` when the loop has no non-nogc calls (so sandbox mode cannot toggle),
+;; and immutable packed-vector lengths `(l.load i64 v 3)` when `prefix-ok` and `v` has a proven packed-vector kind.
 (def xa-air-opt-licm-cand-op (ins dsts dty op cx sel prefix-ok)
-  (let ((cls (xa-air-opt-licm-op-class op))
-        (args (xa-air-inst-args ins)))
+  (let* ((cls (xa-air-opt-licm-op-class op))
+         (args (xa-air-inst-args ins))
+         (sb-p (and (not (vec-ref cx 5)) (eq cls 'tc-load) (xa-air-opt-licm-sandbox-tc-p op args)))
+         (vl-p (and prefix-ok (equal op "l.load") (equal dty "i64")
+                    (xa-air-opt-licm-vec-len-args-p args (vec-ref cx 3)))))
     (if (or (null cls)
-            (not (xa-air-opt-licm-class-ok-p cls args dty cx prefix-ok))
+            (and (not sb-p) (not vl-p) (not (xa-air-opt-licm-class-ok-p cls args dty cx prefix-ok)))
             (not (xa-air-opt-licm-facts-ok-p (xa-air-inst-facts ins) cx sel)))
       nil
       (let ((nargs (xa-air-opt-licm-map-args args cx sel nil)))
         (cond
           ((eq nargs 'no) nil)
-          ((and (vec-ref cx 5) (not (equal dty "val")) (not (xa-air-opt-licm-all-stable-p args nargs cx))) nil)
+          ((and vl-p (not (xa-air-opt-licm-vec-len-args-p nargs (vec-ref cx 3)))) nil)
+          ((and (not sb-p) (not vl-p) (vec-ref cx 5) (not (equal dty "val"))
+                (not (xa-air-opt-licm-all-stable-p args nargs cx)))
+           nil)
           (t (xa-air-mk-inst dsts (xa-air-inst-op ins) nargs (xa-air-inst-facts ins)
                (xa-air-inst-src ins) (xa-air-inst-attrs ins))))))))
 
@@ -509,6 +543,7 @@
            (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
            (dn (nth 0 (car (xa-air-inst-dsts ins))))
            (free (and (not (eq (xa-air-opt-licm-op-class op) 'load))
+                      (not (eq (xa-air-opt-licm-op-class op) 'tc-load))
                       (or (xa-air-opt-licm-no-vars-p args) (xa-air-opt-licm-free-op-p op)))))
       (if (and free (not (has need dn)))
         (xa-air-opt-licm-keep (cdr sel-rev) need acc)

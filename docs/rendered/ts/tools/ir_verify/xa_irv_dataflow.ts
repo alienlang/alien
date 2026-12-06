@@ -294,20 +294,26 @@ export function xavTcCleanP(off: bigint, w: bigint): boolean {
     (
       (al_bool((off >= 32n)) && al_bool((end <= 40n))) ||
       (
-        (al_bool((off >= 200n)) && al_bool((end <= 208n))) ||
+        (al_bool((off >= 40n)) && al_bool((end <= 48n))) ||
         (
-          (al_bool((off >= 216n)) && al_bool((end <= 224n))) ||
+          (al_bool((off >= 56n)) && al_bool((end <= 64n))) ||
           (
-            (al_bool((off >= 232n)) && al_bool((end <= 264n))) ||
+            (al_bool((off >= 200n)) && al_bool((end <= 208n))) ||
             (
-              (al_bool((off >= 320n)) && al_bool((end <= 336n))) ||
+              (al_bool((off >= 216n)) && al_bool((end <= 224n))) ||
               (
-                (al_bool((off >= 512n)) && al_bool((end <= 8704n))) ||
+                (al_bool((off >= 232n)) && al_bool((end <= 264n))) ||
                 (
-                  (al_bool((off >= 65480n)) && al_bool((end <= 65504n))) ||
+                  (al_bool((off >= 320n)) && al_bool((end <= 336n))) ||
                   (
-                    (al_bool((off >= 69744n)) && al_bool((end <= 69800n))) ||
-                    (al_bool((off >= 70016n)) && al_bool((end <= 70032n)))
+                    (al_bool((off >= 512n)) && al_bool((end <= 8704n))) ||
+                    (
+                      (al_bool((off >= 65480n)) && al_bool((end <= 65504n))) ||
+                      (
+                        (al_bool((off >= 69744n)) && al_bool((end <= 69800n))) ||
+                        (al_bool((off >= 70016n)) && al_bool((end <= 70032n)))
+                      )
+                    )
                   )
                 )
               )

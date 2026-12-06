@@ -230,6 +230,8 @@ xav_tc_clean_p(Off, W) ->
     End = al_wrap((Off + W)),
     (((Off >= 16) andalso (End =< 24)) orelse
         ((Off >= 32) andalso (End =< 40)) orelse
+        ((Off >= 40) andalso (End =< 48)) orelse
+        ((Off >= 56) andalso (End =< 64)) orelse
         ((Off >= 200) andalso (End =< 208)) orelse
         ((Off >= 216) andalso (End =< 224)) orelse
         ((Off >= 232) andalso (End =< 264)) orelse

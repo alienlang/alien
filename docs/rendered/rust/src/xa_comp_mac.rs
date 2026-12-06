@@ -910,6 +910,18 @@ pub fn xa_builtin_info_b(name: Val) -> Val {
         vec![3, "rt_b_bytes_skip_json_ws", "rt_clo_bytes_skip_json_ws"]
     } else if (name == "bytes-span-eq") {
         vec![3, "rt_b_string_eq_at", "rt_clo_string_eq_at"]
+    } else if (name == "bytes-crc32c") {
+        vec![3, "rt_b_bytes_crc32c", "rt_clo_bytes_crc32c"]
+    } else if (name == "bytes-to-i64-vec") {
+        vec![3, "rt_b_bytes_to_i64_vec", "rt_clo_bytes_to_i64_vec"]
+    } else if (name == "bytes-to-f64-vec") {
+        vec![3, "rt_b_bytes_to_f64_vec", "rt_clo_bytes_to_f64_vec"]
+    } else if (name == "bytes-to-i32-vec") {
+        vec![3, "rt_b_bytes_to_i32_vec", "rt_clo_bytes_to_i32_vec"]
+    } else if (name == "bytes-to-f32-vec") {
+        vec![3, "rt_b_bytes_to_f32_vec", "rt_clo_bytes_to_f32_vec"]
+    } else if (name == "bytes-from-tvec") {
+        vec![3, "rt_b_bytes_from_tvec", "rt_clo_bytes_from_tvec"]
     } else if (name == "bytes-i64-at") {
         vec![2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"]
     } else {
@@ -1046,6 +1058,20 @@ pub fn xa_builtin_info_f64(name: Val) -> Val {
         vec![3, "rt_b_f64_vec_set", "rt_clo_f64_vec_set"]
     } else if (name == "f64-vecp") {
         vec![1, "rt_b_f64_vecp", "rt_clo_f64_vecp"]
+    } else if (name == "f64-vec-filter-sel") {
+        vec![5, "rt_b_f64_vec_filter_sel", "rt_clo_f64_vec_filter_sel"]
+    } else if (name == "f64-vec-scatter-add") {
+        vec![5, "rt_b_f64_vec_scatter_add", "rt_clo_f64_vec_scatter_add"]
+    } else if (name == "f64-vec-mul-add1") {
+        vec![3, "rt_b_f64_vec_mul_add1", "rt_clo_f64_vec_mul_add1"]
+    } else if (name == "f64-vec-scatter-add2") {
+        vec![6, "rt_b_f64_vec_scatter_add2", "rt_clo_f64_vec_scatter_add2"]
+    } else if (name == "f64-vec-dot-sel") {
+        vec![3, "rt_b_f64_vec_dot_sel", "rt_clo_f64_vec_dot_sel"]
+    } else if (name == "f64-vec-mask-filter") {
+        vec![6, "rt_b_f64_vec_mask_filter", "rt_clo_f64_vec_mask_filter"]
+    } else if (name == "f64-vec-mask-dot") {
+        vec![4, "rt_b_f64_vec_mask_dot", "rt_clo_f64_vec_mask_dot"]
     } else {
         None
     }
@@ -1244,6 +1270,10 @@ pub fn xa_builtin_info_fd(name: Val) -> Val {
         vec![3, "rt_b_fd_mmap_read_i64_vec", "rt_clo_fd_mmap_read_i64_vec"]
     } else if (name == "fd-mmap-read-f64-vec") {
         vec![3, "rt_b_fd_mmap_read_f64_vec", "rt_clo_fd_mmap_read_f64_vec"]
+    } else if (name == "fd-mmap-read-i32-vec") {
+        vec![3, "rt_b_fd_mmap_read_i32_vec", "rt_clo_fd_mmap_read_i32_vec"]
+    } else if (name == "fd-mmap-read-f32-vec") {
+        vec![3, "rt_b_fd_mmap_read_f32_vec", "rt_clo_fd_mmap_read_f32_vec"]
     } else {
         None
     }
@@ -1571,6 +1601,16 @@ pub fn xa_builtin_info_i32(name: Val) -> Val {
         vec![2, "rt_b_i32_vec_dot", "rt_clo_i32_vec_dot"]
     } else if (name == "i32-vec-sum") {
         vec![1, "rt_b_i32_vec_sum", "rt_clo_i32_vec_sum"]
+    } else if (name == "i32-vec-filter-range") {
+        vec![5, "rt_b_i32_vec_filter_range", "rt_clo_i32_vec_filter_range"]
+    } else if (name == "i32-vec-hist") {
+        vec![4, "rt_b_i32_vec_hist", "rt_clo_i32_vec_hist"]
+    } else if (name == "i32-vec-pack-cond") {
+        vec![7, "rt_b_i32_vec_pack_cond", "rt_clo_i32_vec_pack_cond"]
+    } else if (name == "i32-vec-filter-sel") {
+        vec![4, "rt_b_i32_vec_filter_sel", "rt_clo_i32_vec_filter_sel"]
+    } else if (name == "i32-vec-mask-range") {
+        vec![5, "rt_b_i32_vec_mask_range", "rt_clo_i32_vec_mask_range"]
     } else {
         None
     }
@@ -1596,6 +1636,12 @@ pub fn xa_builtin_info_i(name: Val) -> Val {
         vec![1, "rt_b_i64_vec_sum", "rt_clo_i64_vec_sum"]
     } else if (name == "i64-vecp") {
         vec![1, "rt_b_i64_vecp", "rt_clo_i64_vecp"]
+    } else if (name == "i64-vec-radix-part8") {
+        vec![4, "rt_b_i64_vec_radix_part8", "rt_clo_i64_vec_radix_part8"]
+    } else if (name == "i64-vec-count-distinct-sel") {
+        vec![2, "rt_b_i64_vec_count_distinct_sel", "rt_clo_i64_vec_count_distinct_sel"]
+    } else if (name == "i64-vec-hash-sum") {
+        vec![4, "rt_b_i64_vec_hash_sum", "rt_clo_i64_vec_hash_sum"]
     } else {
         xa_builtin_info_i32(name)
     }
@@ -3499,13 +3545,13 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
         }
     } else if (argc == 2) {
         if (al_truthy(&(xa_word_pure2_p(hname))) ||
-            al_truthy(&(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8")))) {
+            al_truthy(&(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8")))) {
             1
         } else {
             0
         }
     } else if (argc == 3) {
-        if al_truthy(&(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
+        if al_truthy(&(xa_str_in(hname, "string-find", "bytes-find-byte", "bytes-crc32c", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
             1
         } else {
             0
@@ -3564,7 +3610,7 @@ pub fn xa_typ_builtin_ret_str(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 3) {
-        if al_truthy(&(xa_str_in(hname, "substring", "sub"))) {
+        if al_truthy(&(xa_str_in(hname, "substring", "sub", "bytes-from-tvec"))) {
             "str"
         } else {
             0
@@ -3593,31 +3639,42 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
             } else if (((argc == 1) && al_truthy(&(xa_str_in(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum")))) ||
                 ((argc == 2) &&
                     al_truthy(&(xa_str_in(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64")))) ||
-                ((argc == 3) && (hname == "ffi-f64-dot-ptr"))) {
+                ((argc == 3) && al_truthy(&(xa_str_in(hname, "ffi-f64-dot-ptr", "f64-vec-dot-sel")))) ||
+                ((argc == 4) && (hname == "f64-vec-mask-dot"))) {
                 "f64"
             } else if (((argc == 1) && (hname == "f64-vec-from-list")) ||
                 ((argc == 2) && al_truthy(&(xa_str_in(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale")))) ||
                 ((argc == 2) && (hname == "ffi-read-f64-vec")) ||
                 ((argc == 3) &&
-                    al_truthy(&(xa_str_in(hname, "f64-vec-axpy", "f64-vec-set", "ffi-read-f64-vec-into!"))))) {
+                    al_truthy(&(xa_str_in(hname, "f64-vec-axpy", "f64-vec-set", "f64-vec-mul-add1", "ffi-read-f64-vec-into!", "fd-mmap-read-f64-vec", "bytes-to-f64-vec")))) ||
+                ((argc == 5) && (hname == "f64-vec-scatter-add"))) {
                 "f64-vec"
             } else if (((argc == 1) && (hname == "f32-vec-from-list")) ||
                 ((argc == 2) && al_truthy(&(xa_str_in(hname, "f32-vec-make", "f32-vec-add", "f32-vec-scale")))) ||
-                ((argc == 3) && (hname == "f32-vec-set"))) {
+                ((argc == 3) &&
+                    al_truthy(&(xa_str_in(hname, "f32-vec-set", "fd-mmap-read-f32-vec", "bytes-to-f32-vec"))))) {
                 "f32-vec"
             } else if (((argc == 2) && (hname == "i64-vec-make")) ||
                 ((argc == 1) && (hname == "i64-vec-from-list")) ||
                 ((argc == 2) && (hname == "ffi-read-i64-vec")) ||
-                ((argc == 3) && (hname == "i64-vec-set"))) {
+                ((argc == 3) &&
+                    al_truthy(&(xa_str_in(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec")))) ||
+                ((argc == 4) && (hname == "i32-vec-hist"))) {
                 "i64-vec"
             } else if (((argc == 1) && (hname == "i32-vec-from-list")) ||
                 ((argc == 2) && al_truthy(&(xa_str_in(hname, "i32-vec-make", "i32-vec-add")))) ||
-                ((argc == 3) && (hname == "i32-vec-set"))) {
+                ((argc == 3) &&
+                    al_truthy(&(xa_str_in(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec")))) ||
+                ((argc == 4) && (hname == "i32-vec-filter-sel")) ||
+                ((argc == 5) && al_truthy(&(xa_str_in(hname, "i32-vec-filter-range", "f64-vec-filter-sel")))) ||
+                ((argc == 7) && (hname == "i32-vec-pack-cond"))) {
                 "i32-vec"
             } else if (((argc == 1) && (hname == "u8-vec-from-list")) ||
                 ((argc == 2) &&
                     al_truthy(&(xa_str_in(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes")))) ||
-                ((argc == 3) && (hname == "u8-vec-set"))) {
+                ((argc == 3) && al_truthy(&(xa_str_in(hname, "u8-vec-set", "fd-mmap-read-u8")))) ||
+                ((argc == 5) && (hname == "i32-vec-mask-range")) ||
+                ((argc == 6) && (hname == "f64-vec-mask-filter"))) {
                 "u8-vec"
             } else if ((argc == 2) && (hname == "ffi-read-cstr")) {
                 "opt:str"

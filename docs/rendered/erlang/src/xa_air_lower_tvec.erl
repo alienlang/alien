@@ -390,7 +390,7 @@ xa_air_h2l_emit_packed_set(Ek, Args, KnownV, KnownI, KnownX, Dst, St) ->
     Owner = xa_air_h2l_emit_fresh(
         "i64",
         "call.rt",
-        [['imm-sym', "rt_w1d_in_nursery"], [var, al_car(Obj)]],
+        [['imm-sym', "rt_w1d_vec_writable"], [var, al_car(Obj)]],
         al_cdr(Obj)
     ),
     S3 = xa_air_h2l_guard("l.ne", [[var, al_car(Owner)], ['imm-i', 0]], Fail, Src, al_cdr(Owner)),

@@ -496,7 +496,7 @@ pub fn xa_air_h2l_emit_packed_set(ek: Val, args: Val, known_v: Val, known_i: Val
     let owner = xa_air_h2l_emit_fresh(
         "i64",
         "call.rt",
-        vec![vec![sym("imm-sym"), "rt_w1d_in_nursery"], vec![sym("var"), head(obj)]],
+        vec![vec![sym("imm-sym"), "rt_w1d_vec_writable"], vec![sym("var"), head(obj)]],
         tail(obj)
     );
     let s3 = xa_air_h2l_guard(
