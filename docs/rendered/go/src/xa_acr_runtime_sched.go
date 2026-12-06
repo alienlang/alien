@@ -347,6 +347,13 @@ func xaAcrRtSchedInitTc() any {
 					0,
 				},
 				[]any{
+					alSym("store"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 184}},
+					0,
+					0,
+				},
+				[]any{
 					alSym("ret"),
 					[]any{
 						alSym("call"),
@@ -2545,23 +2552,70 @@ func xaAcrRtSchedSlotOom() any {
 								alSym("i64"),
 								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tc")}, 48},
 							},
+							[]any{
+								alSym("ob"),
+								alSym("i64"),
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tc")}, 56},
+							},
 						},
 						[]any{alSym("call-void"), "rt_w2p_sbin_release_all_tc", alSym("tc"), 1},
 						[]any{alSym("call-void"), "rt_w1s_fut_weak_release_all", alSym("tc"), 0},
 						[]any{alSym("call-void"), "rt_w2p_fut_drain_dead", alSym("tc")},
 						[]any{alSym("call-void"), "rt_w1s_fut_weak_unmap_tab", alSym("tc")},
 						[]any{
-							alSym("if"),
+							alSym("let"),
 							[]any{
-								alSym("and"),
-								[]any{alSym("!="), alSym("os"), 0},
-								[]any{alSym("u>"), alSym("oe"), alSym("os")},
+								[]any{
+									alSym("os_split"),
+									alSym("i64"),
+									[]any{
+										alSym("load"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 184}},
+										0,
+									},
+								},
 							},
 							[]any{
-								alSym("call-void"),
-								"rt_acr_cap_release",
-								alSym("os"),
-								[]any{alSym("-"), alSym("oe"), alSym("os")},
+								alSym("if"),
+								[]any{alSym("!="), alSym("os_split"), 0},
+								[]any{
+									alSym("store"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 184}},
+									0,
+									0,
+								},
+							},
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("and"),
+									[]any{alSym("!="), alSym("os"), 0},
+									[]any{alSym("u>"), alSym("oe"), alSym("os")},
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("!="), alSym("os_split"), 0},
+									[]any{
+										alSym("sys-void"),
+										alSym("munmap"),
+										alSym("os"),
+										[]any{alSym("-"), alSym("oe"), alSym("os")},
+									},
+									[]any{
+										alSym("call-void"),
+										"rt_acr_old_free",
+										alSym("os"),
+										[]any{alSym("-"), alSym("oe"), alSym("os")},
+										[]any{
+											alSym("if"),
+											[]any{alSym("u>="), alSym("ob"), alSym("os")},
+											[]any{alSym("-"), alSym("ob"), alSym("os")},
+											[]any{alSym("-"), alSym("oe"), alSym("os")},
+										},
+									},
+								},
 							},
 						},
 						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tc")}, 40, 0},
@@ -5225,7 +5279,7 @@ func xaAcrRtSchedStartupWorkers() any {
 // Assemble scheduler initialization, including joinable library workers.
 // local
 func xaAcrRtSchedStartup() any {
-	return alQuasiquote(alList(alList(alSym("routine"), "rt_acr_ensure_sched", nil, alSym("->"), nil, alList(alSym("if"), alList(alSym("!="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_inited")), 0), 0), alList(alSym("ret"))), alList(alSym("call-void"), "rt_w2p_enter_multicore"), alList(alSym("call"), "rt_b_string_to_symbol", alList(alSym("data"), "acr_d_sym_ok")), alList(alSym("call"), "rt_b_string_to_symbol", alList(alSym("data"), "acr_d_sym_err")), alList(alSym("call"), "rt_b_string_to_symbol", alList(alSym("data"), "acr_d_sym_down")), alList(alSym("call"), "rt_b_string_to_symbol", alList(alSym("data"), "acr_d_sym_normal")), alList(alSym("call"), "rt_b_string_to_symbol", alList(alSym("data"), "acr_d_sym_error")), alList(alSym("call"), "rt_b_string_to_symbol", alList(alSym("data"), "acr_d_sym_noproc")), alList(alSym("call"), "rt_b_string_to_symbol", alList(alSym("data"), "acr_d_sym_exit")), alList(alSym("call"), "rt_b_string_to_symbol", alList(alSym("data"), "acr_d_sym_kill")), alList(alSym("call"), "rt_acr_tbl_ensure"), alList(alSym("call"), "rt_acr_ensure_main"), alList(alSym("let"), alList(alList(alSym("slk"), alSym("i64"), alList(alSym("sym-addr"), "acr_sched_lock"))), alList(alSym("call-void"), "rt_spin_lock", alSym("slk")), alList(alSym("if"), alList(alSym("!="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_inited")), 0), 0), alList(alSym("progn"), alList(alSym("call-void"), "rt_spin_unlock", alSym("slk")), alList(alSym("ret")))), alList(alSym("let"), alList(alList(alSym("tfd"), alSym("i64"), alList(alSym("sys"), alSym("fcntl"), 0, 1030, 512))), alList(alSym("if"), alList(alSym(">="), alSym("tfd"), 0), alList(alSym("sys-void"), alSym("close"), alSym("tfd")))), alList(alSym("let*"), alList(alList(alSym("ncpu"), alSym("i64"), alList(alSym("call"), "rt_w2p_count_online_cpus")), alList(alSym("def_w"), alSym("i64"), alList(alSym("if"), alList(alSym("<="), alSym("ncpu"), 0), 1, alList(alSym("if"), alList(alSym(">"), alSym("ncpu"), 4), 4, alSym("ncpu")))), alList(alSym("sim_seed"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_sim_seed")), alList(alSym("nw_env"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_workers")), 18, alSym("def_w"), 1, 64)), alList(alSym("nw"), alSym("i64"), alList(alSym("if"), alList(alSym("!="), alSym("sim_seed"), 0), 1, alSym("nw_env"))), alList(alSym("budget"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_budget")), 17, 2000, 1, 100000000)), alList(alSym("stk_kb"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_stack_kb")), 19, 256, 64, 2048)), alList(alSym("mframe"), alSym("i64"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_max_frame")), 0)), alList(alSym("guard_bytes"), alSym("i64"), alList(alSym("if"), alList(alSym("=="), alList(alSym("arch-id")), 1), alList(alSym("+"), 278528, alList(alSym("and"), alList(alSym("+"), alSym("mframe"), 16383), -16384)), alList(alSym("+"), 266240, alList(alSym("and"), alList(alSym("+"), alSym("mframe"), 4095), -4096)))), alList(alSym("stk_bytes"), alSym("i64"), alList(alSym("+"), alList(alSym("if"), alList(alSym("=="), alList(alSym("arch-id")), 1), alList(alSym("and"), alList(alSym("+"), alList(alSym("*"), alSym("stk_kb"), 1024), 16383), -16384), alList(alSym("and"), alList(alSym("+"), alList(alSym("*"), alSym("stk_kb"), 1024), 4095), -4096)), alSym("guard_bytes"))), alList(alSym("max_live"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_max_live")), 19, 100000, 1, 1000000)), alList(alSym("max_mbox"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_max_mbox")), 19, 1000000, 1, 100000000)), alList(alSym("pool_cap"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_pool_cap")), 19, 256, 0, 256)), alList(alSym("steal_env"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_work_steal")), 21, 1, 0, 1)), alList(alSym("steal_en"), alSym("i64"), alList(alSym("if"), alList(alSym("!="), alSym("sim_seed"), 0), 0, alSym("steal_env"))), alList(alSym("guard_pg"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_guard_pages")), 22, 0, 0, 1)), alList(alSym("slab_en"), alSym("i64"), alList(alSym("if"), alList(alSym("!="), alSym("guard_pg"), 0), 0, alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_slab")), 15, 1, 0, 1))), alList(alSym("nur_kb"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_nursery_kb")), 21, 16, 16, 256)), alList(alSym("nur_bytes"), alSym("i64"), alList(alSym("if"), alList(alSym("=="), alList(alSym("arch-id")), 1), alList(alSym("and"), alList(alSym("+"), alList(alSym("*"), alSym("nur_kb"), 1024), 16383), -16384), alList(alSym("and"), alList(alSym("+"), alList(alSym("*"), alSym("nur_kb"), 1024), 4095), -4096))), alList(alSym("tc_cache"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_tc_cache")), 19, 1024, 0, 1000000)), alList(alSym("msg_cap_def"), alSym("i64"), alList(alSym("if"), alList(alSym("=="), alList(alSym("arch-id")), 1), 1024, 4096)), alList(alSym("msg_cap"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_msg_pool_cap")), 23, alSym("msg_cap_def"), 0, 65536)), alList(alSym("fsgs_env"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_fsgsbase")), 19, 1, 0, 1)), alList(alSym("use_fsgs"), alSym("i64"), alList(alSym("if"), alList(alSym("!="), alSym("fsgs_env"), 0), alList(alSym("call"), "rt_acr_probe_fsgsbase"), 0))), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_use_fsgsbase")), 0, alSym("use_fsgs")), alList(alSym("call"), "rt_acr_pagesz"), alList(alSym("call-void"), "rt_acr_vdso_init"), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_sim_seed")), 0, alSym("sim_seed")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_sim_rng")), 0, alSym("sim_seed")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_sim_started")), 0, 0), alList(alSym("if"), alList(alSym("!="), alSym("sim_seed"), 0), alList(alSym("let"), alList(alList(alSym("fail_reattach"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_sim_tc_oom")), 21, 0, 0, 1))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_sim_tc_oom")), 0, alSym("fail_reattach")))), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_slab_enabled")), 0, alSym("slab_en")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_nursery_bytes")), 0, alSym("nur_bytes")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_tc_cache")), 0, alSym("tc_cache")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_msg_cap")), 0, alList(alSym("+"), alSym("msg_cap"), 1)), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_pool_cap")), 0, alSym("pool_cap")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_steal_enabled")), 0, alSym("steal_en")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_nworkers")), 0, alSym("nw")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_slice_budget")), 0, alSym("budget")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_stack_bytes")), 0, alSym("stk_bytes")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_guard_bytes")), 0, alSym("guard_bytes")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_max_live")), 0, alSym("max_live")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_max_mbox")), 0, alSym("max_mbox")), alUnquote(xaAcrRtSchedStartupWorkers()))))))
+	return alQuasiquote(alList(alList(alSym("routine"), "rt_acr_ensure_sched", nil, alSym("->"), nil, alList(alSym("if"), alList(alSym("!="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_inited")), 0), 0), alList(alSym("ret"))), alList(alSym("call-void"), "rt_w2p_enter_multicore"), alList(alSym("call"), "rt_b_string_to_symbol", alList(alSym("data"), "acr_d_sym_ok")), alList(alSym("call"), "rt_b_string_to_symbol", alList(alSym("data"), "acr_d_sym_err")), alList(alSym("call"), "rt_b_string_to_symbol", alList(alSym("data"), "acr_d_sym_down")), alList(alSym("call"), "rt_b_string_to_symbol", alList(alSym("data"), "acr_d_sym_normal")), alList(alSym("call"), "rt_b_string_to_symbol", alList(alSym("data"), "acr_d_sym_error")), alList(alSym("call"), "rt_b_string_to_symbol", alList(alSym("data"), "acr_d_sym_noproc")), alList(alSym("call"), "rt_b_string_to_symbol", alList(alSym("data"), "acr_d_sym_exit")), alList(alSym("call"), "rt_b_string_to_symbol", alList(alSym("data"), "acr_d_sym_kill")), alList(alSym("call"), "rt_acr_tbl_ensure"), alList(alSym("call"), "rt_acr_ensure_main"), alList(alSym("let"), alList(alList(alSym("slk"), alSym("i64"), alList(alSym("sym-addr"), "acr_sched_lock"))), alList(alSym("call-void"), "rt_spin_lock", alSym("slk")), alList(alSym("if"), alList(alSym("!="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_inited")), 0), 0), alList(alSym("progn"), alList(alSym("call-void"), "rt_spin_unlock", alSym("slk")), alList(alSym("ret")))), alList(alSym("let"), alList(alList(alSym("tfd"), alSym("i64"), alList(alSym("sys"), alSym("fcntl"), 0, 1030, 512))), alList(alSym("if"), alList(alSym(">="), alSym("tfd"), 0), alList(alSym("sys-void"), alSym("close"), alSym("tfd")))), alList(alSym("let*"), alList(alList(alSym("ncpu"), alSym("i64"), alList(alSym("call"), "rt_w2p_count_online_cpus")), alList(alSym("def_w"), alSym("i64"), alList(alSym("if"), alList(alSym("<="), alSym("ncpu"), 0), 1, alList(alSym("if"), alList(alSym(">"), alSym("ncpu"), 4), 4, alSym("ncpu")))), alList(alSym("sim_seed"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_sim_seed")), alList(alSym("nw_env"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_workers")), 18, alSym("def_w"), 1, 64)), alList(alSym("nw"), alSym("i64"), alList(alSym("if"), alList(alSym("!="), alSym("sim_seed"), 0), 1, alSym("nw_env"))), alList(alSym("budget"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_budget")), 17, 2000, 1, 100000000)), alList(alSym("stk_kb"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_stack_kb")), 19, 256, 64, 2048)), alList(alSym("mframe"), alSym("i64"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_max_frame")), 0)), alList(alSym("guard_bytes"), alSym("i64"), alList(alSym("if"), alList(alSym("=="), alList(alSym("arch-id")), 1), alList(alSym("+"), 278528, alList(alSym("and"), alList(alSym("+"), alSym("mframe"), 16383), -16384)), alList(alSym("+"), 266240, alList(alSym("and"), alList(alSym("+"), alSym("mframe"), 4095), -4096)))), alList(alSym("stk_bytes"), alSym("i64"), alList(alSym("+"), alList(alSym("if"), alList(alSym("=="), alList(alSym("arch-id")), 1), alList(alSym("and"), alList(alSym("+"), alList(alSym("*"), alSym("stk_kb"), 1024), 16383), -16384), alList(alSym("and"), alList(alSym("+"), alList(alSym("*"), alSym("stk_kb"), 1024), 4095), -4096)), alSym("guard_bytes"))), alList(alSym("max_live"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_max_live")), 19, 100000, 1, 1000000)), alList(alSym("max_mbox"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_max_mbox")), 19, 1000000, 1, 100000000)), alList(alSym("pool_cap"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_pool_cap")), 19, 256, 0, 256)), alList(alSym("steal_env"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_work_steal")), 21, 1, 0, 1)), alList(alSym("steal_en"), alSym("i64"), alList(alSym("if"), alList(alSym("!="), alSym("sim_seed"), 0), 0, alSym("steal_env"))), alList(alSym("guard_pg"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_guard_pages")), 22, 0, 0, 1)), alList(alSym("slab_en"), alSym("i64"), alList(alSym("if"), alList(alSym("!="), alSym("guard_pg"), 0), 0, alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_slab")), 15, 1, 0, 1))), alList(alSym("nur_kb"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_nursery_kb")), 21, 16, 16, 256)), alList(alSym("nur_bytes"), alSym("i64"), alList(alSym("if"), alList(alSym("=="), alList(alSym("arch-id")), 1), alList(alSym("and"), alList(alSym("+"), alList(alSym("*"), alSym("nur_kb"), 1024), 16383), -16384), alList(alSym("and"), alList(alSym("+"), alList(alSym("*"), alSym("nur_kb"), 1024), 4095), -4096))), alList(alSym("tc_cache"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_tc_cache")), 19, 1024, 0, 1000000)), alList(alSym("msg_cap_def"), alSym("i64"), alList(alSym("if"), alList(alSym("=="), alList(alSym("arch-id")), 1), 1024, 4096)), alList(alSym("msg_cap"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_msg_pool_cap")), 23, alSym("msg_cap_def"), 0, 65536)), alList(alSym("old_cap"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_old_pool_cap")), 23, 67108864, 0, 1073741824)), alList(alSym("fsgs_env"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_fsgsbase")), 19, 1, 0, 1)), alList(alSym("use_fsgs"), alSym("i64"), alList(alSym("if"), alList(alSym("!="), alSym("fsgs_env"), 0), alList(alSym("call"), "rt_acr_probe_fsgsbase"), 0))), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_use_fsgsbase")), 0, alSym("use_fsgs")), alList(alSym("call"), "rt_acr_pagesz"), alList(alSym("call-void"), "rt_acr_vdso_init"), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_sim_seed")), 0, alSym("sim_seed")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_sim_rng")), 0, alSym("sim_seed")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_sim_started")), 0, 0), alList(alSym("if"), alList(alSym("!="), alSym("sim_seed"), 0), alList(alSym("let"), alList(alList(alSym("fail_reattach"), alSym("i64"), alList(alSym("call"), "rt_acr_parse_env_u64", alList(alSym("val->i64"), alList(alSym("data"), "acr_d_env_sim_tc_oom")), 21, 0, 0, 1))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_sim_tc_oom")), 0, alSym("fail_reattach")))), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_slab_enabled")), 0, alSym("slab_en")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_nursery_bytes")), 0, alSym("nur_bytes")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_tc_cache")), 0, alSym("tc_cache")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_msg_cap")), 0, alList(alSym("+"), alSym("msg_cap"), 1)), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_old_pool_cap")), 0, alList(alSym("+"), alSym("old_cap"), 1)), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_pool_cap")), 0, alSym("pool_cap")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_steal_enabled")), 0, alSym("steal_en")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_nworkers")), 0, alSym("nw")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_slice_budget")), 0, alSym("budget")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_stack_bytes")), 0, alSym("stk_bytes")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_guard_bytes")), 0, alSym("guard_bytes")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_max_live")), 0, alSym("max_live")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_max_mbox")), 0, alSym("max_mbox")), alUnquote(xaAcrRtSchedStartupWorkers()))))))
 }
 
 // Emit heap reclamation and actor exception handling.
@@ -5265,17 +5319,54 @@ func xaAcrRtSchedActorCatch() any {
 						[]any{alSym("ns"), alSym("i64"), []any{alSym("tc-load"), alSym("nursery-start")}},
 					},
 					[]any{
-						alSym("if"),
+						alSym("let"),
 						[]any{
-							alSym("and"),
-							[]any{alSym("!="), alSym("os"), 0},
-							[]any{alSym("u>"), alSym("oe"), alSym("os")},
+							[]any{
+								alSym("os_split"),
+								alSym("i64"),
+								[]any{
+									alSym("load"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 184}},
+									0,
+								},
+							},
 						},
 						[]any{
-							alSym("call-void"),
-							"rt_acr_cap_release",
-							alSym("os"),
-							[]any{alSym("-"), alSym("oe"), alSym("os")},
+							alSym("if"),
+							[]any{alSym("!="), alSym("os_split"), 0},
+							[]any{
+								alSym("store"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 184}},
+								0,
+								0,
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym("!="), alSym("os"), 0},
+								[]any{alSym("u>"), alSym("oe"), alSym("os")},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("!="), alSym("os_split"), 0},
+								[]any{
+									alSym("sys-void"),
+									alSym("munmap"),
+									alSym("os"),
+									[]any{alSym("-"), alSym("oe"), alSym("os")},
+								},
+								[]any{
+									alSym("call-void"),
+									"rt_acr_old_free",
+									alSym("os"),
+									[]any{alSym("-"), alSym("oe"), alSym("os")},
+									-1,
+								},
+							},
 						},
 					},
 					[]any{alSym("tc-store"), alSym("old-start"), 0},
@@ -6083,6 +6174,7 @@ func xaAcrRtSchedActorExit() any {
 							[]any{alSym("nsz"), alSym("i64"), []any{alSym("tc-load"), alSym("nursery-size")}},
 							[]any{alSym("os"), alSym("i64"), []any{alSym("tc-load"), alSym("old-start")}},
 							[]any{alSym("oe"), alSym("i64"), []any{alSym("tc-load"), alSym("old-end")}},
+							[]any{alSym("ob"), alSym("i64"), []any{alSym("tc-load"), alSym("old-bump")}},
 							[]any{alSym("alt_s"), alSym("i64"), []any{alSym("tc-load"), alSym("old-alt-start")}},
 							[]any{alSym("alt_e"), alSym("i64"), []any{alSym("tc-load"), alSym("old-alt-end")}},
 							[]any{alSym("rb"), alSym("i64"), []any{alSym("tc-load"), alSym("remset-buf")}},
@@ -6227,17 +6319,59 @@ func xaAcrRtSchedActorExit() any {
 							},
 						},
 						[]any{
-							alSym("if"),
+							alSym("let"),
 							[]any{
-								alSym("and"),
-								[]any{alSym("!="), alSym("os"), 0},
-								[]any{alSym("u>"), alSym("oe"), alSym("os")},
+								[]any{
+									alSym("os_split"),
+									alSym("i64"),
+									[]any{
+										alSym("load"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc1"), 184}},
+										0,
+									},
+								},
 							},
 							[]any{
-								alSym("call-void"),
-								"rt_acr_cap_release",
-								alSym("os"),
-								[]any{alSym("-"), alSym("oe"), alSym("os")},
+								alSym("if"),
+								[]any{alSym("!="), alSym("os_split"), 0},
+								[]any{
+									alSym("store"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc1"), 184}},
+									0,
+									0,
+								},
+							},
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("and"),
+									[]any{alSym("!="), alSym("os"), 0},
+									[]any{alSym("u>"), alSym("oe"), alSym("os")},
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("!="), alSym("os_split"), 0},
+									[]any{
+										alSym("sys-void"),
+										alSym("munmap"),
+										alSym("os"),
+										[]any{alSym("-"), alSym("oe"), alSym("os")},
+									},
+									[]any{
+										alSym("call-void"),
+										"rt_acr_old_free",
+										alSym("os"),
+										[]any{alSym("-"), alSym("oe"), alSym("os")},
+										[]any{
+											alSym("if"),
+											[]any{alSym("u>="), alSym("ob"), alSym("os")},
+											[]any{alSym("-"), alSym("ob"), alSym("os")},
+											[]any{alSym("-"), alSym("oe"), alSym("os")},
+										},
+									},
+								},
 							},
 						},
 						[]any{

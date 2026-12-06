@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 34 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -105,6 +105,7 @@ func alLen(v any) int64 {
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m map[any]any, k any) any { return m[k] }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -527,9 +528,34 @@ func xaDwlClose(ps any, e any, acc any) any {
 	}
 }
 
-// Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tm` = internal targets).
-func xaDwlWalk(s any, off any, fnlen any, i any, tm any, ps any) any {
-	if ((i >= fnlen) || ((i > 0) && alHas(tm, i))) {
+// True when conditional branch `pk` at `[i, nxt)` targets an out-of-line single-call stub `(call; jmp nxt)`
+// that is the sole internal branch to `nxt` (tcnt[nxt] == 1, tcnt[ctgt] == 1), as emitted by ACR inline polls.
+func xaDwlCallStubP(s any, off any, fnlen any, nxt any, pk any, tcnt any) any {
+	if ((xaDwcPkKind(pk) == 10) && alEqual(alGet(tcnt, nxt), 1)) {
+		ctgt := alWrap((nxt + xaDwcPkArg(pk)))
+		if ((ctgt >= 0) && (ctgt < fnlen) && alEqual(alGet(tcnt, ctgt), 1)) {
+			pk1 := xaDwcDecode(s, alWrap((off + ctgt)), alWrap((off + fnlen)))
+			if ((!(pk1 == 0)) && (xaDwcPkKind(pk1) == 18)) {
+				c2 := alWrap((ctgt + xaDwcPkLen(pk1)))
+				pk2 := xaDwcDecode(s, alWrap((off + c2)), alWrap((off + fnlen)))
+				return ((!(pk2 == 0)) &&
+					(xaDwcPkKind(pk2) == 9) &&
+					(alWrap((alWrap((c2 + xaDwcPkLen(pk2))) + xaDwcPkArg(pk2))) == nxt))
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tcnt` = internal target counts).
+// `skip-p` permits stepping into the single-predecessor resume offset of a verified out-of-line call stub.
+func xaDwlWalk(s any, off any, fnlen any, i any, tcnt any, skipP any, ps any) any {
+	if ((i >= fnlen) || ((!alTruthy(skipP)) && (i > 0) && alHas(tcnt, i))) {
 		return xaDwlClose(ps, i, nil)
 	} else {
 		pk := xaDwcDecode(s, alWrap((off + i)), alWrap((off + fnlen)))
@@ -537,23 +563,29 @@ func xaDwlWalk(s any, off any, fnlen any, i any, tm any, ps any) any {
 			return xaDwlClose(ps, i, nil)
 		} else {
 			nxt := alWrap((i + xaDwcPkLen(pk)))
-			eff := xaDwlEffect(s, alWrap((off + i)), alWrap((off + nxt)))
+			stubP := xaDwlCallStubP(s, off, fnlen, nxt, pk, tcnt)
+			eff := func() any { if alTruthy(stubP) { return []any{3} }; return xaDwlEffect(s, alWrap((off + i)), alWrap((off + nxt))) }()
 			ps2 := xaDwlStepAll(ps, eff, i, nxt, nil)
 			if (alHead(eff) == 0) {
 				return xaDwlClose(ps2, nxt, nil)
 			} else {
-				return xaDwlWalk(s, off, fnlen, nxt, tm, ps2)
+				return xaDwlWalk(s, off, fnlen, nxt, tcnt, stubP, ps2)
 			}
 		}
 	}
 }
 
-// Set (map) of the integers `xs`.
-func xaDwlSet(xs any, m any) any {
+// Count occurrences of each internal branch target offset in `xs`.
+func xaDwlTargetCounts(xs any, m any) any {
 	if (xs == nil) {
 		return m
 	} else {
-		return xaDwlSet(alTail(xs), alPut(m, alHead(xs), true))
+		k := alHead(xs)
+		c := alGet(m, k)
+		return xaDwlTargetCounts(
+			alTail(xs),
+			alPut(m, k, func() any { if (c == nil) { return 1 }; return alWrap((c + 1)) }()),
+		)
 	}
 }
 
@@ -569,7 +601,8 @@ func xaDwlFnLocs(s any, off any, fnlen any, n any) any {
 			off,
 			fnlen,
 			0,
-			xaDwlSet(xaDwcFnTargets(reverse(alTail(dec)), fnlen, nil), map[any]any{}),
+			xaDwlTargetCounts(xaDwcFnTargets(reverse(alTail(dec)), fnlen, nil), map[any]any{}),
+			nil,
 			xaDwlInit(0, n, nil),
 		)
 	}
