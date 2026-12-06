@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 112 fns, 2 structs | 2 effectful]
+// [Alien pure view (js) | 114 fns, 2 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -73,7 +73,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_tls_crypto
 
-// export: bytes-ct-eq, ascii-lower-byte, random32, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, field, fp-small, fp-load, fp-to-bytes, fp-eq, fp-select-limb, scalar-bit, x25519-clamp-scalar, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-d2, ed-d, ed-by, ed-sqrt-minus-one, ed-bx, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+// export: bytes-ct-eq, ascii-lower-byte, random32, random32-pair, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, field, fp-small, fp-load, fp-to-bytes, fp-eq, fp-select-limb, scalar-bit, x25519-clamp-scalar, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-d2, ed-d, ed-by, ed-sqrt-minus-one, ed-bx, ed-identity, ed-table-store, ed-table-entry, ed-comb-digits, ed-comb-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
 // import acr_net
 
@@ -128,6 +128,19 @@ function acr_tls_crypto__randomUuid() {
 /** @caps !fs-ro @returns {string} */
 function acr_tls_crypto__random32() {
   return sha256((acr_tls_crypto__randomUuid() + acr_tls_crypto__randomUuid() + acr_tls_crypto__randomUuid()));
+}
+
+/**
+ * Two independent 32-byte secrets (an ephemeral X25519 key and a hello random) expanded with HKDF from one
+ * random32 seed, so a handshake reads the kernel UUID source three times instead of six.
+ */
+/** @caps !fs-ro @returns {[string, string]} */
+function acr_tls_crypto__random32Pair() {
+  const seed = acr_tls_crypto__random32();
+  return cons(
+    acr_tls_crypto__hkdfExpandLabelImpl(seed, "alien key share", "", 32n),
+    acr_tls_crypto__hkdfExpandLabelImpl(seed, "alien hello random", "", 32n)
+  );
 }
 
 /** XOR equal-length byte strings from end to front to produce a forward byte list. */
@@ -507,56 +520,11 @@ function acr_tls_crypto__word64Add(a, b) {
   );
 }
 
-/** Rotate right across the two lanes; SHA-512 never requests a multiple of 32. */
-// local
-/** @param {AcrTlsCrypto__Word64} v @param {bigint} n @returns {AcrTlsCrypto__Word64} */
-function acr_tls_crypto__word64Rotr(v, n) {
-  const lo = acr_tls_crypto__word64Lo(v);
-  const hi = acr_tls_crypto__word64Hi(v);
-  const a = ((n < 32n) ? hi : lo);
-  const b = ((n < 32n) ? lo : hi);
-  const k = (n & 31n);
-  return acr_tls_crypto__makeWord64(
-    acr_tls_crypto__u32(((a >> (k & 63n)) | al_wrap((b << (al_wrap((32n - k)) & 63n))))),
-    acr_tls_crypto__u32(((b >> (k & 63n)) | al_wrap((a << (al_wrap((32n - k)) & 63n)))))
-  );
-}
-
-/** Shift by the public schedule count, which is always strictly between zero and 32. */
-// local
-/** @param {AcrTlsCrypto__Word64} v @param {bigint} n @returns {AcrTlsCrypto__Word64} */
-function acr_tls_crypto__word64Shr(v, n) {
-  return acr_tls_crypto__makeWord64(
-    (acr_tls_crypto__word64Hi(v) >> (n & 63n)),
-    acr_tls_crypto__u32(((acr_tls_crypto__word64Lo(v) >> (n & 63n)) | al_wrap((acr_tls_crypto__word64Hi(v) << (al_wrap((32n - n)) & 63n)))))
-  );
-}
-
-/** XOR the three outputs of a SHA-512 sigma function without extra intermediate words. */
-// local
-/** @param {AcrTlsCrypto__Word64} a @param {AcrTlsCrypto__Word64} b @param {AcrTlsCrypto__Word64} c @returns {AcrTlsCrypto__Word64} */
-function acr_tls_crypto__word64Xor3(a, b, c) {
-  return acr_tls_crypto__makeWord64(
-    ((acr_tls_crypto__word64Hi(a) ^ acr_tls_crypto__word64Hi(b)) ^ acr_tls_crypto__word64Hi(c)),
-    ((acr_tls_crypto__word64Lo(a) ^ acr_tls_crypto__word64Lo(b)) ^ acr_tls_crypto__word64Lo(c))
-  );
-}
-
 /** Select y or z bitwise with x as the per-lane mask. */
 // local
 /** @param {bigint} x @param {bigint} y @param {bigint} z @returns {bigint} */
 function acr_tls_crypto__choose32(x, y, z) {
   return (z ^ (x & (y ^ z)));
-}
-
-/** Apply SHA-512's choose operation independently to the two lanes. */
-// local
-/** @param {AcrTlsCrypto__Word64} x @param {AcrTlsCrypto__Word64} y @param {AcrTlsCrypto__Word64} z @returns {AcrTlsCrypto__Word64} */
-function acr_tls_crypto__sha512Ch(x, y, z) {
-  return acr_tls_crypto__makeWord64(
-    acr_tls_crypto__choose32(acr_tls_crypto__word64Hi(x), acr_tls_crypto__word64Hi(y), acr_tls_crypto__word64Hi(z)),
-    acr_tls_crypto__choose32(acr_tls_crypto__word64Lo(x), acr_tls_crypto__word64Lo(y), acr_tls_crypto__word64Lo(z))
-  );
 }
 
 /** Take the majority of three bits in parallel across a lane. */
@@ -566,44 +534,6 @@ function acr_tls_crypto__majority32(x, y, z) {
   return ((x & y) | ((x | y) & z));
 }
 
-/** Apply SHA-512's majority operation independently to the two lanes. */
-// local
-/** @param {AcrTlsCrypto__Word64} x @param {AcrTlsCrypto__Word64} y @param {AcrTlsCrypto__Word64} z @returns {AcrTlsCrypto__Word64} */
-function acr_tls_crypto__sha512Maj(x, y, z) {
-  return acr_tls_crypto__makeWord64(
-    acr_tls_crypto__majority32(acr_tls_crypto__word64Hi(x), acr_tls_crypto__word64Hi(y), acr_tls_crypto__word64Hi(z)),
-    acr_tls_crypto__majority32(acr_tls_crypto__word64Lo(x), acr_tls_crypto__word64Lo(y), acr_tls_crypto__word64Lo(z))
-  );
-}
-
-/** SHA-512 lowercase sigma0 combines shifts used by the message schedule. */
-// local
-/** @param {AcrTlsCrypto__Word64} x @returns {AcrTlsCrypto__Word64} */
-function acr_tls_crypto__sha512S0(x) {
-  return acr_tls_crypto__word64Xor3(acr_tls_crypto__word64Rotr(x, 1n), acr_tls_crypto__word64Rotr(x, 8n), acr_tls_crypto__word64Shr(x, 7n));
-}
-
-/** SHA-512 lowercase sigma1 combines shifts used by the message schedule. */
-// local
-/** @param {AcrTlsCrypto__Word64} x @returns {AcrTlsCrypto__Word64} */
-function acr_tls_crypto__sha512S1(x) {
-  return acr_tls_crypto__word64Xor3(acr_tls_crypto__word64Rotr(x, 19n), acr_tls_crypto__word64Rotr(x, 61n), acr_tls_crypto__word64Shr(x, 6n));
-}
-
-/** SHA-512 uppercase Sigma0 mixes the a lane of the compressor. */
-// local
-/** @param {AcrTlsCrypto__Word64} x @returns {AcrTlsCrypto__Word64} */
-function acr_tls_crypto__sha512CapS0(x) {
-  return acr_tls_crypto__word64Xor3(acr_tls_crypto__word64Rotr(x, 28n), acr_tls_crypto__word64Rotr(x, 34n), acr_tls_crypto__word64Rotr(x, 39n));
-}
-
-/** SHA-512 uppercase Sigma1 mixes the e lane of the compressor. */
-// local
-/** @param {AcrTlsCrypto__Word64} x @returns {AcrTlsCrypto__Word64} */
-function acr_tls_crypto__sha512CapS1(x) {
-  return acr_tls_crypto__word64Xor3(acr_tls_crypto__word64Rotr(x, 14n), acr_tls_crypto__word64Rotr(x, 18n), acr_tls_crypto__word64Rotr(x, 41n));
-}
-
 /** Read a 32-bit word in SHA-512's big-endian wire order. */
 // local
 /** @param {string} s @param {bigint} i @returns {bigint} */
@@ -611,118 +541,69 @@ function acr_tls_crypto__u32BeAt(s, i) {
   return (al_wrap((acr_tls_crypto__u16BeAt(s, i) << 16n)) | acr_tls_crypto__u16BeAt(s, al_wrap((i + 2n))));
 }
 
-/** Read a full packed word without needing an unsigned integer type. */
-// local
-/** @param {string} s @param {bigint} i @returns {AcrTlsCrypto__Word64} */
-function acr_tls_crypto__getU64Be(s, i) {
-  return acr_tls_crypto__makeWord64(
-    acr_tls_crypto__u32BeAt(s, i),
-    acr_tls_crypto__u32BeAt(s, al_wrap((i + 4n)))
-  );
+/**
+ * Emit one 32-bit lane (half 0 high, 1 low) of the 64-bit word hi:lo rotated right by n (shift when shr is true).
+ * Bits shifted past bit 31 are masked off, so the fixnum's own upper bits never matter.
+ */
+// macro
+function acr_tls_crypto__w64Rot(hi, lo, n, half, shr) {
+  const swap = al_bool((n >= 32n));
+  const k = (al_truthy(swap) ? (n - 32n) : n);
+  const a = (al_truthy(swap) ? lo : hi);
+  const b = (al_truthy(swap) ? hi : lo);
+  if ((al_truthy(shr) && (half === 0n))) {
+    return [sym("fxshr"), hi, n];
+  } else if (al_truthy(shr)) {
+    return [sym("fxand"), [sym("fxor"), [sym("fxshr"), lo, n], [sym("fxshl"), hi, (32n - n)]], 4294967295n];
+  } else if ((half === 0n)) {
+    return [sym("fxand"), [sym("fxor"), [sym("fxshr"), a, k], [sym("fxshl"), b, (32n - k)]], 4294967295n];
+  } else {
+    return [sym("fxand"), [sym("fxor"), [sym("fxshr"), b, k], [sym("fxshl"), a, (32n - k)]], 4294967295n];
+  }
 }
 
-/** SHA-512 round constants. */
+/**
+ * Emit one lane of a SHA-512 sigma: the XOR of rotations r1 and r2 and a rotation (or, for the message schedule's
+ * lowercase sigmas, a shift) r3.
+ */
+// macro
+function acr_tls_crypto__w64Sigma(hi, lo, r1, r2, r3, half, shr) {
+  return [
+    sym("fxxor"),
+    [sym("fxxor"), [sym("w64-rot"), hi, lo, r1, half, null], [sym("w64-rot"), hi, lo, r2, half, null]],
+    [sym("w64-rot"), hi, lo, r3, half, shr]
+  ];
+}
+
+/** Emit a static byte string of 32-bit words, four little-endian bytes each, for indexed bytes-u32-at reads. */
+// macro
+function acr_tls_crypto__u32TableLit(...words) {
+  const go = ((self, ws, acc) => {
+    if ((ws === null)) {
+      return bytesConcat(reverse(acc));
+    } else {
+      const w = head(ws);
+      return self(self, tail(ws), cons(
+        (bytesByte(al_mod(w, 256n)) + bytesByte(al_mod(al_div(w, 256n), 256n)) + bytesByte(al_mod(al_div(w, 65536n), 256n)) + bytesByte(al_div(w, 16777216n))),
+        acc
+      ));
+    }
+  });
+  return go(go, words, null);
+}
+
+/** SHA-512 round constants as (high, low) 32-bit word pairs. */
 // local
-/** @returns {Array<AcrTlsCrypto__Word64>} */
+/** @returns {string} */
 function acr_tls_crypto__sha512K() {
-  return [
-    acr_tls_crypto__makeWord64(1116352408n, 3609767458n),
-    acr_tls_crypto__makeWord64(1899447441n, 602891725n),
-    acr_tls_crypto__makeWord64(3049323471n, 3964484399n),
-    acr_tls_crypto__makeWord64(3921009573n, 2173295548n),
-    acr_tls_crypto__makeWord64(961987163n, 4081628472n),
-    acr_tls_crypto__makeWord64(1508970993n, 3053834265n),
-    acr_tls_crypto__makeWord64(2453635748n, 2937671579n),
-    acr_tls_crypto__makeWord64(2870763221n, 3664609560n),
-    acr_tls_crypto__makeWord64(3624381080n, 2734883394n),
-    acr_tls_crypto__makeWord64(310598401n, 1164996542n),
-    acr_tls_crypto__makeWord64(607225278n, 1323610764n),
-    acr_tls_crypto__makeWord64(1426881987n, 3590304994n),
-    acr_tls_crypto__makeWord64(1925078388n, 4068182383n),
-    acr_tls_crypto__makeWord64(2162078206n, 991336113n),
-    acr_tls_crypto__makeWord64(2614888103n, 633803317n),
-    acr_tls_crypto__makeWord64(3248222580n, 3479774868n),
-    acr_tls_crypto__makeWord64(3835390401n, 2666613458n),
-    acr_tls_crypto__makeWord64(4022224774n, 944711139n),
-    acr_tls_crypto__makeWord64(264347078n, 2341262773n),
-    acr_tls_crypto__makeWord64(604807628n, 2007800933n),
-    acr_tls_crypto__makeWord64(770255983n, 1495990901n),
-    acr_tls_crypto__makeWord64(1249150122n, 1856431235n),
-    acr_tls_crypto__makeWord64(1555081692n, 3175218132n),
-    acr_tls_crypto__makeWord64(1996064986n, 2198950837n),
-    acr_tls_crypto__makeWord64(2554220882n, 3999719339n),
-    acr_tls_crypto__makeWord64(2821834349n, 766784016n),
-    acr_tls_crypto__makeWord64(2952996808n, 2566594879n),
-    acr_tls_crypto__makeWord64(3210313671n, 3203337956n),
-    acr_tls_crypto__makeWord64(3336571891n, 1034457026n),
-    acr_tls_crypto__makeWord64(3584528711n, 2466948901n),
-    acr_tls_crypto__makeWord64(113926993n, 3758326383n),
-    acr_tls_crypto__makeWord64(338241895n, 168717936n),
-    acr_tls_crypto__makeWord64(666307205n, 1188179964n),
-    acr_tls_crypto__makeWord64(773529912n, 1546045734n),
-    acr_tls_crypto__makeWord64(1294757372n, 1522805485n),
-    acr_tls_crypto__makeWord64(1396182291n, 2643833823n),
-    acr_tls_crypto__makeWord64(1695183700n, 2343527390n),
-    acr_tls_crypto__makeWord64(1986661051n, 1014477480n),
-    acr_tls_crypto__makeWord64(2177026350n, 1206759142n),
-    acr_tls_crypto__makeWord64(2456956037n, 344077627n),
-    acr_tls_crypto__makeWord64(2730485921n, 1290863460n),
-    acr_tls_crypto__makeWord64(2820302411n, 3158454273n),
-    acr_tls_crypto__makeWord64(3259730800n, 3505952657n),
-    acr_tls_crypto__makeWord64(3345764771n, 106217008n),
-    acr_tls_crypto__makeWord64(3516065817n, 3606008344n),
-    acr_tls_crypto__makeWord64(3600352804n, 1432725776n),
-    acr_tls_crypto__makeWord64(4094571909n, 1467031594n),
-    acr_tls_crypto__makeWord64(275423344n, 851169720n),
-    acr_tls_crypto__makeWord64(430227734n, 3100823752n),
-    acr_tls_crypto__makeWord64(506948616n, 1363258195n),
-    acr_tls_crypto__makeWord64(659060556n, 3750685593n),
-    acr_tls_crypto__makeWord64(883997877n, 3785050280n),
-    acr_tls_crypto__makeWord64(958139571n, 3318307427n),
-    acr_tls_crypto__makeWord64(1322822218n, 3812723403n),
-    acr_tls_crypto__makeWord64(1537002063n, 2003034995n),
-    acr_tls_crypto__makeWord64(1747873779n, 3602036899n),
-    acr_tls_crypto__makeWord64(1955562222n, 1575990012n),
-    acr_tls_crypto__makeWord64(2024104815n, 1125592928n),
-    acr_tls_crypto__makeWord64(2227730452n, 2716904306n),
-    acr_tls_crypto__makeWord64(2361852424n, 442776044n),
-    acr_tls_crypto__makeWord64(2428436474n, 593698344n),
-    acr_tls_crypto__makeWord64(2756734187n, 3733110249n),
-    acr_tls_crypto__makeWord64(3204031479n, 2999351573n),
-    acr_tls_crypto__makeWord64(3329325298n, 3815920427n),
-    acr_tls_crypto__makeWord64(3391569614n, 3928383900n),
-    acr_tls_crypto__makeWord64(3515267271n, 566280711n),
-    acr_tls_crypto__makeWord64(3940187606n, 3454069534n),
-    acr_tls_crypto__makeWord64(4118630271n, 4000239992n),
-    acr_tls_crypto__makeWord64(116418474n, 1914138554n),
-    acr_tls_crypto__makeWord64(174292421n, 2731055270n),
-    acr_tls_crypto__makeWord64(289380356n, 3203993006n),
-    acr_tls_crypto__makeWord64(460393269n, 320620315n),
-    acr_tls_crypto__makeWord64(685471733n, 587496836n),
-    acr_tls_crypto__makeWord64(852142971n, 1086792851n),
-    acr_tls_crypto__makeWord64(1017036298n, 365543100n),
-    acr_tls_crypto__makeWord64(1126000580n, 2618297676n),
-    acr_tls_crypto__makeWord64(1288033470n, 3409855158n),
-    acr_tls_crypto__makeWord64(1501505948n, 4234509866n),
-    acr_tls_crypto__makeWord64(1607167915n, 987167468n),
-    acr_tls_crypto__makeWord64(1816402316n, 1246189591n)
-  ];
+  return acr_tls_crypto__u32TableLit(1116352408n, 3609767458n, 1899447441n, 602891725n, 3049323471n, 3964484399n, 3921009573n, 2173295548n, 961987163n, 4081628472n, 1508970993n, 3053834265n, 2453635748n, 2937671579n, 2870763221n, 3664609560n, 3624381080n, 2734883394n, 310598401n, 1164996542n, 607225278n, 1323610764n, 1426881987n, 3590304994n, 1925078388n, 4068182383n, 2162078206n, 991336113n, 2614888103n, 633803317n, 3248222580n, 3479774868n, 3835390401n, 2666613458n, 4022224774n, 944711139n, 264347078n, 2341262773n, 604807628n, 2007800933n, 770255983n, 1495990901n, 1249150122n, 1856431235n, 1555081692n, 3175218132n, 1996064986n, 2198950837n, 2554220882n, 3999719339n, 2821834349n, 766784016n, 2952996808n, 2566594879n, 3210313671n, 3203337956n, 3336571891n, 1034457026n, 3584528711n, 2466948901n, 113926993n, 3758326383n, 338241895n, 168717936n, 666307205n, 1188179964n, 773529912n, 1546045734n, 1294757372n, 1522805485n, 1396182291n, 2643833823n, 1695183700n, 2343527390n, 1986661051n, 1014477480n, 2177026350n, 1206759142n, 2456956037n, 344077627n, 2730485921n, 1290863460n, 2820302411n, 3158454273n, 3259730800n, 3505952657n, 3345764771n, 106217008n, 3516065817n, 3606008344n, 3600352804n, 1432725776n, 4094571909n, 1467031594n, 275423344n, 851169720n, 430227734n, 3100823752n, 506948616n, 1363258195n, 659060556n, 3750685593n, 883997877n, 3785050280n, 958139571n, 3318307427n, 1322822218n, 3812723403n, 1537002063n, 2003034995n, 1747873779n, 3602036899n, 1955562222n, 1575990012n, 2024104815n, 1125592928n, 2227730452n, 2716904306n, 2361852424n, 442776044n, 2428436474n, 593698344n, 2756734187n, 3733110249n, 3204031479n, 2999351573n, 3329325298n, 3815920427n, 3391569614n, 3928383900n, 3515267271n, 566280711n, 3940187606n, 3454069534n, 4118630271n, 4000239992n, 116418474n, 1914138554n, 174292421n, 2731055270n, 289380356n, 3203993006n, 460393269n, 320620315n, 685471733n, 587496836n, 852142971n, 1086792851n, 1017036298n, 365543100n, 1126000580n, 2618297676n, 1288033470n, 3409855158n, 1501505948n, 4234509866n, 1607167915n, 987167468n, 1816402316n, 1246189591n);
 }
 
-/** SHA-512 initial hash values. */
+/** SHA-512 initial hash values as (high, low) 32-bit word pairs. */
 // local
-/** @returns {Array<AcrTlsCrypto__Word64>} */
+/** @returns {string} */
 function acr_tls_crypto__sha512H0() {
-  return [
-    acr_tls_crypto__makeWord64(1779033703n, 4089235720n),
-    acr_tls_crypto__makeWord64(3144134277n, 2227873595n),
-    acr_tls_crypto__makeWord64(1013904242n, 4271175723n),
-    acr_tls_crypto__makeWord64(2773480762n, 1595750129n),
-    acr_tls_crypto__makeWord64(1359893119n, 2917565137n),
-    acr_tls_crypto__makeWord64(2600822924n, 725511199n),
-    acr_tls_crypto__makeWord64(528734635n, 4215389547n),
-    acr_tls_crypto__makeWord64(1541459225n, 327033209n)
-  ];
+  return acr_tls_crypto__u32TableLit(1779033703n, 4089235720n, 3144134277n, 2227873595n, 1013904242n, 4271175723n, 2773480762n, 1595750129n, 1359893119n, 2917565137n, 2600822924n, 725511199n, 528734635n, 4215389547n, 1541459225n, 327033209n);
 }
 
 /** Pad message for SHA-512. */
@@ -740,142 +621,104 @@ function acr_tls_crypto__sha512Pad(msg) {
   return padded_3;
 }
 
-/** Fill the 80-word message schedule, with the first 16 words loaded from the block. */
+/** Fill the 80-word schedule in place as (high, low) lanes, the first 16 words loaded big-endian from the block. */
 // local
-/** @param {string} msg @param {bigint} off @param {bigint} i @param {Array<AcrTlsCrypto__Word64>} w @returns {Array<AcrTlsCrypto__Word64>} */
+/** @param {string} msg @param {bigint} off @param {bigint} i @param {bigint[]} w @returns {bigint[]} */
 function acr_tls_crypto__sha512Schedule(msg, off, i, w) {
   if ((i === 80n)) {
     return w;
+  } else if ((i < 16n)) {
+    const p = al_wrap((off + al_wrap((i * 8n))));
+    const w_2 = mapPut(w, al_wrap((i * 2n)), acr_tls_crypto__u32BeAt(msg, p));
+    const w_3 = mapPut(w_2, al_wrap((al_wrap((i * 2n)) + 1n)), acr_tls_crypto__u32BeAt(msg, al_wrap((p + 4n))));
+    return acr_tls_crypto__sha512Schedule(msg, off, al_wrap((i + 1n)), w_3);
   } else {
-    const x = (
-      (i < 16n)
-        ? acr_tls_crypto__getU64Be(msg, al_wrap((off + al_wrap((i * 8n)))))
-        : acr_tls_crypto__word64Add(acr_tls_crypto__word64Add(acr_tls_crypto__sha512S1(al_at(w, al_wrap((i - 2n)))), al_at(w, al_wrap((i - 7n)))), acr_tls_crypto__word64Add(acr_tls_crypto__sha512S0(al_at(w, al_wrap((i - 15n)))), al_at(w, al_wrap((i - 16n)))))
-    );
-    return acr_tls_crypto__sha512Schedule(msg, off, al_wrap((i + 1n)), mapPut(w, i, x));
+    const j = al_wrap((i * 2n));
+    const ah = al_vec_ref(w, al_wrap((j - 4n)));
+    const al = al_vec_ref(w, al_wrap((j - 3n)));
+    const bh = al_vec_ref(w, al_wrap((j - 30n)));
+    const bl = al_vec_ref(w, al_wrap((j - 29n)));
+    const lo = al_wrap((al_wrap((acr_tls_crypto__w64Sigma(ah, al, 19n, 61n, 6n, 1n, true) + al_vec_ref(w, al_wrap((j - 13n))))) + al_wrap((acr_tls_crypto__w64Sigma(bh, bl, 1n, 8n, 7n, 1n, true) + al_vec_ref(w, al_wrap((j - 31n)))))));
+    const hi = al_wrap((al_wrap((acr_tls_crypto__w64Sigma(ah, al, 19n, 61n, 6n, 0n, true) + al_vec_ref(w, al_wrap((j - 14n))))) + al_wrap((al_wrap((acr_tls_crypto__w64Sigma(bh, bl, 1n, 8n, 7n, 0n, true) + al_vec_ref(w, al_wrap((j - 32n))))) + (lo >> 32n)))));
+    const w_2 = mapPut(w, j, acr_tls_crypto__u32(hi));
+    const w_3 = mapPut(w_2, al_wrap((j + 1n)), acr_tls_crypto__u32(lo));
+    return acr_tls_crypto__sha512Schedule(msg, off, al_wrap((i + 1n)), w_3);
   }
 }
 
-/** Compress 80 rounds, then add the chaining state modulo 2^64. */
+/**
+ * Run rounds i..79 on the working variables a..h held as (high, low) 32-bit lanes in locals, so a round allocates
+ * nothing; returns the final working variables.
+ */
 // local
-/** @param {Array<AcrTlsCrypto__Word64>} k @param {Array<AcrTlsCrypto__Word64>} w @param {Array<AcrTlsCrypto__Word64>} h @param {bigint} i @param {AcrTlsCrypto__Word64} a @param {AcrTlsCrypto__Word64} b @param {AcrTlsCrypto__Word64} c @param {AcrTlsCrypto__Word64} d @param {AcrTlsCrypto__Word64} e @param {AcrTlsCrypto__Word64} f @param {AcrTlsCrypto__Word64} g @param {AcrTlsCrypto__Word64} hh @returns {Array<AcrTlsCrypto__Word64>} */
-function acr_tls_crypto__sha512Rounds(k, w, h, i, a, b, c, d, e, f, g, hh) {
+/** @param {string} k @param {bigint[]} w @param {bigint} i @param {bigint} ah @param {bigint} al @param {bigint} bh @param {bigint} bl @param {bigint} ch @param {bigint} cl @param {bigint} dh @param {bigint} dl @param {bigint} eh @param {bigint} el @param {bigint} fh @param {bigint} fl @param {bigint} gh @param {bigint} gl @param {bigint} hh @param {bigint} hl @returns {bigint[]} */
+function acr_tls_crypto__sha512Rounds(k, w, i, ah, al, bh, bl, ch, cl, dh, dl, eh, el, fh, fl, gh, gl, hh, hl) {
   if ((i === 80n)) {
-    return [
-      acr_tls_crypto__word64Add(al_at(h, 0n), a),
-      acr_tls_crypto__word64Add(al_at(h, 1n), b),
-      acr_tls_crypto__word64Add(al_at(h, 2n), c),
-      acr_tls_crypto__word64Add(al_at(h, 3n), d),
-      acr_tls_crypto__word64Add(al_at(h, 4n), e),
-      acr_tls_crypto__word64Add(al_at(h, 5n), f),
-      acr_tls_crypto__word64Add(al_at(h, 6n), g),
-      acr_tls_crypto__word64Add(al_at(h, 7n), hh)
-    ];
+    return [...[ah, al, bh, bl, ch, cl, dh, dl, eh, el, fh, fl, gh, gl, hh, hl]];
   } else {
-    const t1 = acr_tls_crypto__word64Add(acr_tls_crypto__word64Add(acr_tls_crypto__word64Add(hh, acr_tls_crypto__sha512CapS1(e)), acr_tls_crypto__sha512Ch(e, f, g)), acr_tls_crypto__word64Add(al_at(k, i), al_at(w, i)));
-    const t2 = acr_tls_crypto__word64Add(acr_tls_crypto__sha512CapS0(a), acr_tls_crypto__sha512Maj(a, b, c));
-    return acr_tls_crypto__sha512Rounds(k, w, h, al_wrap((i + 1n)), acr_tls_crypto__word64Add(t1, t2), a, b, c, acr_tls_crypto__word64Add(d, t1), e, f, g);
+    const t1l = al_wrap((al_wrap((al_wrap((hl + acr_tls_crypto__w64Sigma(eh, el, 14n, 18n, 41n, 1n, null))) + acr_tls_crypto__choose32(el, fl, gl))) + al_wrap((bytesU32At(k, al_wrap((al_wrap((i * 8n)) + 4n))) + al_vec_ref(w, al_wrap((al_wrap((i * 2n)) + 1n)))))));
+    const t1h = al_wrap((al_wrap((al_wrap((hh + acr_tls_crypto__w64Sigma(eh, el, 14n, 18n, 41n, 0n, null))) + acr_tls_crypto__choose32(eh, fh, gh))) + al_wrap((al_wrap((bytesU32At(k, al_wrap((i * 8n))) + al_vec_ref(w, al_wrap((i * 2n))))) + (t1l >> 32n)))));
+    const t2l = al_wrap((acr_tls_crypto__w64Sigma(ah, al, 28n, 34n, 39n, 1n, null) + acr_tls_crypto__majority32(al, bl, cl)));
+    const t2h = al_wrap((al_wrap((acr_tls_crypto__w64Sigma(ah, al, 28n, 34n, 39n, 0n, null) + acr_tls_crypto__majority32(ah, bh, ch))) + (t2l >> 32n)));
+    const nel = al_wrap((dl + acr_tls_crypto__u32(t1l)));
+    const nal = al_wrap((acr_tls_crypto__u32(t1l) + acr_tls_crypto__u32(t2l)));
+    return acr_tls_crypto__sha512Rounds(k, w, al_wrap((i + 1n)), acr_tls_crypto__u32(al_wrap((al_wrap((t1h + t2h)) + (nal >> 32n)))), acr_tls_crypto__u32(nal), ah, al, bh, bl, ch, cl, acr_tls_crypto__u32(al_wrap((al_wrap((dh + t1h)) + (nel >> 32n)))), acr_tls_crypto__u32(nel), eh, el, fh, fl, gh, gl);
   }
 }
 
-/** Walk SHA-512 blocks without copying a block or rebuilding round constants. */
+/** Add the working variables to the chaining state lane pair by lane pair, modulo 2^64. */
 // local
-/** @param {string} msg @param {bigint} off @param {Array<AcrTlsCrypto__Word64>} k @param {Array<AcrTlsCrypto__Word64>} h @returns {string} */
+/** @param {bigint[]} h @param {bigint[]} v @param {bigint} i @param {bigint[]} out @returns {bigint[]} */
+function acr_tls_crypto__sha512Add(h, v, i, out) {
+  if ((i === 16n)) {
+    return out;
+  } else {
+    const lo = al_wrap((al_vec_ref(h, al_wrap((i + 1n))) + al_vec_ref(v, al_wrap((i + 1n)))));
+    const out_2 = mapPut(out, i, acr_tls_crypto__u32(al_wrap((al_wrap((al_vec_ref(h, i) + al_vec_ref(v, i))) + (lo >> 32n)))));
+    const out_3 = mapPut(out_2, al_wrap((i + 1n)), acr_tls_crypto__u32(lo));
+    return acr_tls_crypto__sha512Add(h, v, al_wrap((i + 2n)), out_3);
+  }
+}
+
+/** Serialize the sixteen state lanes big-endian. */
+// local
+/** @param {bigint[]} h @param {bigint} i @param {readonly string[]} acc @returns {string} */
+function acr_tls_crypto__sha512Out(h, i, acc) {
+  if ((i < 0n)) {
+    return bytesConcat(acc);
+  } else {
+    return acr_tls_crypto__sha512Out(h, al_wrap((i - 1n)), cons(acr_tls_crypto__bytesU32Be(al_vec_ref(h, i)), acc));
+  }
+}
+
+/** Compress each 128-byte block of the padded message into the state h. */
+// local
+/** @param {string} msg @param {bigint} off @param {string} k @param {bigint[]} h @returns {string} */
 function acr_tls_crypto__sha512Loop(msg, off, k, h) {
   if ((off >= al_len(msg))) {
-    return (acr_tls_crypto__word64Be(al_at(h, 0n)) + acr_tls_crypto__word64Be(al_at(h, 1n)) + acr_tls_crypto__word64Be(al_at(h, 2n)) + acr_tls_crypto__word64Be(al_at(h, 3n)) + acr_tls_crypto__word64Be(al_at(h, 4n)) + acr_tls_crypto__word64Be(al_at(h, 5n)) + acr_tls_crypto__word64Be(al_at(h, 6n)) + acr_tls_crypto__word64Be(al_at(h, 7n)));
+    return acr_tls_crypto__sha512Out(h, 15n, null);
   } else {
-    const z = acr_tls_crypto__makeWord64(0n, 0n);
-    const w = acr_tls_crypto__sha512Schedule(msg, off, 0n, [
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z,
-      z
-    ]);
-    return acr_tls_crypto__sha512Loop(msg, al_wrap((off + 128n)), k, acr_tls_crypto__sha512Rounds(k, w, h, 0n, al_at(h, 0n), al_at(h, 1n), al_at(h, 2n), al_at(h, 3n), al_at(h, 4n), al_at(h, 5n), al_at(h, 6n), al_at(h, 7n)));
+    const w = acr_tls_crypto__sha512Schedule(msg, off, 0n, new Array(al_idx(160n)).fill(0n));
+    return acr_tls_crypto__sha512Loop(msg, al_wrap((off + 128n)), k, acr_tls_crypto__sha512Add(h, acr_tls_crypto__sha512Rounds(k, w, 0n, al_vec_ref(h, 0n), al_vec_ref(h, 1n), al_vec_ref(h, 2n), al_vec_ref(h, 3n), al_vec_ref(h, 4n), al_vec_ref(h, 5n), al_vec_ref(h, 6n), al_vec_ref(h, 7n), al_vec_ref(h, 8n), al_vec_ref(h, 9n), al_vec_ref(h, 10n), al_vec_ref(h, 11n), al_vec_ref(h, 12n), al_vec_ref(h, 13n), al_vec_ref(h, 14n), al_vec_ref(h, 15n)), 0n, new Array(al_idx(16n)).fill(0n)));
+  }
+}
+
+/** Initial state lanes read from the static table. */
+// local
+/** @param {string} t0 @param {bigint} i @param {bigint[]} v @returns {bigint[]} */
+function acr_tls_crypto__sha512Init(t0, i, v) {
+  if ((i === 16n)) {
+    return v;
+  } else {
+    const v_2 = mapPut(v, i, bytesU32At(t0, al_wrap((i * 4n))));
+    return acr_tls_crypto__sha512Init(t0, al_wrap((i + 1n)), v_2);
   }
 }
 
 /** Compute the raw, 64-byte SHA-512 digest. */
 /** @param {string} msg @returns {string} */
 function acr_tls_crypto__sha512Impl(msg) {
-  return acr_tls_crypto__sha512Loop(acr_tls_crypto__sha512Pad(msg), 0n, acr_tls_crypto__sha512K(), acr_tls_crypto__sha512H0());
+  return acr_tls_crypto__sha512Loop(acr_tls_crypto__sha512Pad(msg), 0n, acr_tls_crypto__sha512K(), acr_tls_crypto__sha512Init(acr_tls_crypto__sha512H0(), 0n, new Array(al_idx(16n)).fill(0n)));
 }
 
 /** Twice the Edwards constant, used in the extended-coordinate addition formula. */
@@ -1040,6 +883,183 @@ function acr_tls_crypto__edTableEntry(tbl, digit, secret) {
     acr_tls_crypto__edTableCoord(tbl, masks, digit, 2n, new Array(al_idx(10n)).fill(0n), 0n),
     acr_tls_crypto__edTableCoord(tbl, masks, digit, 3n, new Array(al_idx(10n)).fill(0n), 0n)
   ];
+}
+
+/**
+ * Emit, at compile time with exact integers, the radix-16 comb table for the Ed25519 base point B as one byte
+ * string: for j = 0..31 and k = 1..8 the affine Niels form (y+x, y-x, 2dxy) of [k * 256^j]B, each coordinate as
+ * ten radix-2^25.5 limbs of four little-endian bytes (120 bytes per entry, 30,720 bytes in all).
+ */
+// macro
+function acr_tls_crypto__edCombTableLit() {
+  const p = 57896044618658097711785492504343953926634992332820282019728792003956564819949n;
+  const pow = ((self, b, e, acc) => {
+    if ((e === 0n)) {
+      return acc;
+    } else {
+      return self(self, al_mod((b * b), p), al_div(e, 2n), ((al_mod(e, 2n) === 1n) ? al_mod((acc * b), p) : acc));
+    }
+  });
+  const inv = ((x) => {
+    return pow(pow, al_mod(x, p), (p - 2n), 1n);
+  });
+  const d = al_mod((-121665n * inv(121666n)), p);
+  const add = ((a, b) => {
+    const x1 = head(a);
+    const y1 = tail(a);
+    const x2 = head(b);
+    const y2 = tail(b);
+    const k = al_mod((d * x1 * x2 * y1 * y2), p);
+    const q = inv(((1n + k) * (1n - k)));
+    return cons(
+      al_mod((((x1 * y2) + (y1 * x2)) * (1n - k) * q), p),
+      al_mod((((y1 * y2) + (x1 * x2)) * (1n + k) * q), p)
+    );
+  });
+  const limbs = ((self, v, i, acc) => {
+    if ((i === 10n)) {
+      return acc;
+    } else {
+      const w = ((al_mod(i, 2n) === 0n) ? 67108864n : 33554432n);
+      const l = al_mod(v, w);
+      return self(self, al_div(v, w), (i + 1n), cons(
+        bytesByte(al_div(l, 16777216n)),
+        cons(
+          bytesByte(al_mod(al_div(l, 65536n), 256n)),
+          cons(bytesByte(al_mod(al_div(l, 256n), 256n)), cons(bytesByte(al_mod(l, 256n)), acc))
+        )
+      ));
+    }
+  });
+  const niels = ((pt, acc) => {
+    const x = head(pt);
+    const y = tail(pt);
+    return limbs(limbs, al_mod((2n * d * x * y), p), 0n, limbs(limbs, al_mod((y - x), p), 0n, limbs(limbs, al_mod((y + x), p), 0n, acc)));
+  });
+  const dbl = ((self, pt, n) => {
+    if ((n === 0n)) {
+      return pt;
+    } else {
+      return self(self, add(pt, pt), (n - 1n));
+    }
+  });
+  const entries = ((self, base, cur, k, acc) => {
+    const acc_2 = niels(cur, acc);
+    if ((k === 8n)) {
+      return cons(dbl(dbl, cur, 5n), acc_2);
+    } else {
+      return self(self, base, add(cur, base), (k + 1n), acc_2);
+    }
+  });
+  const tables = ((self, base, j, acc) => {
+    if ((j === 32n)) {
+      return acc;
+    } else {
+      const r = entries(entries, base, base, 1n, acc);
+      return self(self, head(r), (j + 1n), tail(r));
+    }
+  });
+  const b = cons(
+    15112221349535400772501151409588531511454012693041857206046113283949847762202n,
+    46316835694926478169428394003475163141307993866256225615783033603165251855960n
+  );
+  return bytesConcat(reverse(tables(tables, b, 0n, null)));
+}
+
+/** The comb table above as a static constant string. */
+// local
+/** @returns {string} */
+function acr_tls_crypto__edCombTable() {
+  return acr_tls_crypto__edCombTableLit();
+}
+
+/**
+ * Recode a scalar below 2^255 into 64 signed radix-16 digits in [-8, 8) (the top digit in [0, 8]) with
+ * arithmetic carries only, so no step branches on a secret nibble.
+ */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} carry @param {bigint[]} e @returns {bigint[]} */
+function acr_tls_crypto__edCombRecode(s, i, carry, e) {
+  if ((i === 64n)) {
+    return e;
+  } else {
+    const v = al_wrap((((al_at(s, (i >> 1n)) >> (al_wrap(((i & 1n) << 2n)) & 63n)) & 15n) + carry));
+    const c = ((i === 63n) ? 0n : (al_wrap((v + 8n)) >> 4n));
+    const e_2 = mapPut(e, i, al_wrap((v - al_wrap((c << 4n)))));
+    return acr_tls_crypto__edCombRecode(s, al_wrap((i + 1n)), c, e_2);
+  }
+}
+
+/**
+ * Signed radix-16 digits of a 32-byte little-endian scalar below 2^255; every caller passes a clamped or reduced
+ * scalar, so the range check never depends on secret data.
+ */
+/** @param {string} s @returns {bigint[]} */
+function acr_tls_crypto__edCombDigits(s) {
+  if (((!(al_len(s) === 32n)) || (al_at(s, 31n) >= 128n))) {
+    throw new Error("Ed25519 comb scalar must be below 2^255");
+  } else {
+    return acr_tls_crypto__edCombRecode(s, 0n, 0n, new Array(al_idx(64n)).fill(0n));
+  }
+}
+
+/** All-ones when a equals b (both in 0..15), else zero, without a branch. */
+// local
+/** @param {bigint} a @param {bigint} b @returns {bigint} */
+function acr_tls_crypto__ctEqMask(a, b) {
+  return al_wrap((0n - ((al_wrap(((a ^ b) - 1n)) >> 8n) & 1n)));
+}
+
+/** One limb at byte offset off of every entry of a comb row, each under its mask; all eight are always read. */
+// local
+/** @param {string} tbl @param {bigint} off @param {bigint[]} m @returns {bigint} */
+function acr_tls_crypto__edCombLimb(tbl, off, m) {
+  return ((((al_vec_ref(m, 1n) & bytesU32At(tbl, off)) | (al_vec_ref(m, 2n) & bytesU32At(tbl, al_wrap((off + 120n))))) | ((al_vec_ref(m, 3n) & bytesU32At(tbl, al_wrap((off + 240n)))) | (al_vec_ref(m, 4n) & bytesU32At(tbl, al_wrap((off + 360n)))))) | (((al_vec_ref(m, 5n) & bytesU32At(tbl, al_wrap((off + 480n)))) | (al_vec_ref(m, 6n) & bytesU32At(tbl, al_wrap((off + 600n))))) | ((al_vec_ref(m, 7n) & bytesU32At(tbl, al_wrap((off + 720n)))) | (al_vec_ref(m, 8n) & bytesU32At(tbl, al_wrap((off + 840n)))))));
+}
+
+/** Coordinate limbs i.. read from byte offset off; the identity's (1, 1, 0) is or-ed in under mask m[0]. */
+// local
+/** @param {string} tbl @param {bigint} off @param {bigint[]} m @param {bigint} one @param {bigint[]} v @param {bigint} i @returns {AcrTlsCrypto__Field} */
+function acr_tls_crypto__edCombCoord(tbl, off, m, one, v, i) {
+  if ((i === 10n)) {
+    return v;
+  } else {
+    const v_2 = mapPut(v, i, (acr_tls_crypto__edCombLimb(tbl, al_wrap((off + al_wrap((i * 4n)))), m) | ((i === 0n) ? (one & al_vec_ref(m, 0n)) : 0n)));
+    return acr_tls_crypto__edCombCoord(tbl, off, m, one, v_2, al_wrap((i + 1n)));
+  }
+}
+
+/** Masks selecting entry |digit| (0 meaning the identity) of a comb row. */
+// local
+/** @param {bigint} a @param {bigint[]} m @param {bigint} j @returns {bigint[]} */
+function acr_tls_crypto__edCombMasks(a, m, j) {
+  if ((j === 9n)) {
+    return m;
+  } else {
+    const m_2 = mapPut(m, j, acr_tls_crypto__ctEqMask(a, j));
+    return acr_tls_crypto__edCombMasks(a, m_2, al_wrap((j + 1n)));
+  }
+}
+
+/**
+ * Niels coordinates (y+x, y-x, 2dxy) of [|digit| * 256^row]B and the digit's sign bit (1 when negative), read
+ * with a full masked scan of the row; the caller applies the sign with masked selection.
+ */
+/** @param {bigint} row @param {bigint} digit @returns {[readonly AcrTlsCrypto__Field[], bigint]} */
+function acr_tls_crypto__edCombEntry(row, digit) {
+  const neg = ((al_wrap((digit + 16n)) >> 4n) ^ 1n);
+  const a = al_wrap((digit - al_wrap((al_wrap((2n * neg)) * digit))));
+  const m = acr_tls_crypto__edCombMasks(a, new Array(al_idx(9n)).fill(0n), 0n);
+  const tbl = acr_tls_crypto__edCombTable();
+  const base = al_wrap((row * 960n));
+  return cons(
+    [
+      acr_tls_crypto__edCombCoord(tbl, base, m, 1n, new Array(al_idx(10n)).fill(0n), 0n),
+      acr_tls_crypto__edCombCoord(tbl, al_wrap((base + 40n)), m, 1n, new Array(al_idx(10n)).fill(0n), 0n),
+      acr_tls_crypto__edCombCoord(tbl, al_wrap((base + 80n)), m, 0n, new Array(al_idx(10n)).fill(0n), 0n)
+    ],
+    neg
+  );
 }
 
 /** Expand Ed25519 secret: returns (cons scalar prefix). */

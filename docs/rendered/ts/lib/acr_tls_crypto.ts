@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 112 fns, 2 structs | 2 effectful]
+// [Alien pure view (ts) | 114 fns, 2 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -74,7 +74,7 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 import * as acr_net from "./acr_net";
 
 export namespace acr_tls_crypto {
-  // export: bytes-ct-eq, ascii-lower-byte, random32, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, field, fp-small, fp-load, fp-to-bytes, fp-eq, fp-select-limb, scalar-bit, x25519-clamp-scalar, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-d2, ed-d, ed-by, ed-sqrt-minus-one, ed-bx, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+  // export: bytes-ct-eq, ascii-lower-byte, random32, random32-pair, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, field, fp-small, fp-load, fp-to-bytes, fp-eq, fp-select-limb, scalar-bit, x25519-clamp-scalar, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-d2, ed-d, ed-by, ed-sqrt-minus-one, ed-bx, ed-identity, ed-table-store, ed-table-entry, ed-comb-digits, ed-comb-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
   /** Accumulate differences in four lanes where possible; the trip count depends only on length. */
   // local
@@ -124,6 +124,19 @@ export namespace acr_tls_crypto {
   /** @caps !fs-ro */
   export function random32(): string {
     return sha256((randomUuid() + randomUuid() + randomUuid()));
+  }
+
+  /**
+   * Two independent 32-byte secrets (an ephemeral X25519 key and a hello random) expanded with HKDF from one
+   * random32 seed, so a handshake reads the kernel UUID source three times instead of six.
+   */
+  /** @caps !fs-ro */
+  export function random32Pair(): [string, string] {
+    const seed = random32();
+    return cons(
+      hkdfExpandLabelImpl(seed, "alien key share", "", 32n),
+      hkdfExpandLabelImpl(seed, "alien hello random", "", 32n)
+    );
   }
 
   /** XOR equal-length byte strings from end to front to produce a forward byte list. */
@@ -459,48 +472,10 @@ export namespace acr_tls_crypto {
     return makeWord64(u32(al_wrap((al_wrap((word64Hi(a) + word64Hi(b))) + (lo >> 32n)))), u32(lo));
   }
 
-  /** Rotate right across the two lanes; SHA-512 never requests a multiple of 32. */
-  // local
-  function word64Rotr(v: Word64, n: bigint): Word64 {
-    const lo = word64Lo(v);
-    const hi = word64Hi(v);
-    const a = ((n < 32n) ? hi : lo);
-    const b = ((n < 32n) ? lo : hi);
-    const k = (n & 31n);
-    return makeWord64(
-      u32(((a >> (k & 63n)) | al_wrap((b << (al_wrap((32n - k)) & 63n))))),
-      u32(((b >> (k & 63n)) | al_wrap((a << (al_wrap((32n - k)) & 63n)))))
-    );
-  }
-
-  /** Shift by the public schedule count, which is always strictly between zero and 32. */
-  // local
-  function word64Shr(v: Word64, n: bigint): Word64 {
-    return makeWord64(
-      (word64Hi(v) >> (n & 63n)),
-      u32(((word64Lo(v) >> (n & 63n)) | al_wrap((word64Hi(v) << (al_wrap((32n - n)) & 63n)))))
-    );
-  }
-
-  /** XOR the three outputs of a SHA-512 sigma function without extra intermediate words. */
-  // local
-  function word64Xor3(a: Word64, b: Word64, c: Word64): Word64 {
-    return makeWord64(((word64Hi(a) ^ word64Hi(b)) ^ word64Hi(c)), ((word64Lo(a) ^ word64Lo(b)) ^ word64Lo(c)));
-  }
-
   /** Select y or z bitwise with x as the per-lane mask. */
   // local
   function choose32(x: bigint, y: bigint, z: bigint): bigint {
     return (z ^ (x & (y ^ z)));
-  }
-
-  /** Apply SHA-512's choose operation independently to the two lanes. */
-  // local
-  function sha512Ch(x: Word64, y: Word64, z: Word64): Word64 {
-    return makeWord64(
-      choose32(word64Hi(x), word64Hi(y), word64Hi(z)),
-      choose32(word64Lo(x), word64Lo(y), word64Lo(z))
-    );
   }
 
   /** Take the majority of three bits in parallel across a lane. */
@@ -509,151 +484,73 @@ export namespace acr_tls_crypto {
     return ((x & y) | ((x | y) & z));
   }
 
-  /** Apply SHA-512's majority operation independently to the two lanes. */
-  // local
-  function sha512Maj(x: Word64, y: Word64, z: Word64): Word64 {
-    return makeWord64(
-      majority32(word64Hi(x), word64Hi(y), word64Hi(z)),
-      majority32(word64Lo(x), word64Lo(y), word64Lo(z))
-    );
-  }
-
-  /** SHA-512 lowercase sigma0 combines shifts used by the message schedule. */
-  // local
-  function sha512S0(x: Word64): Word64 {
-    return word64Xor3(word64Rotr(x, 1n), word64Rotr(x, 8n), word64Shr(x, 7n));
-  }
-
-  /** SHA-512 lowercase sigma1 combines shifts used by the message schedule. */
-  // local
-  function sha512S1(x: Word64): Word64 {
-    return word64Xor3(word64Rotr(x, 19n), word64Rotr(x, 61n), word64Shr(x, 6n));
-  }
-
-  /** SHA-512 uppercase Sigma0 mixes the a lane of the compressor. */
-  // local
-  function sha512CapS0(x: Word64): Word64 {
-    return word64Xor3(word64Rotr(x, 28n), word64Rotr(x, 34n), word64Rotr(x, 39n));
-  }
-
-  /** SHA-512 uppercase Sigma1 mixes the e lane of the compressor. */
-  // local
-  function sha512CapS1(x: Word64): Word64 {
-    return word64Xor3(word64Rotr(x, 14n), word64Rotr(x, 18n), word64Rotr(x, 41n));
-  }
-
   /** Read a 32-bit word in SHA-512's big-endian wire order. */
   // local
   function u32BeAt(s: string, i: bigint): bigint {
     return (al_wrap((u16BeAt(s, i) << 16n)) | u16BeAt(s, al_wrap((i + 2n))));
   }
 
-  /** Read a full packed word without needing an unsigned integer type. */
-  // local
-  function getU64Be(s: string, i: bigint): Word64 {
-    return makeWord64(u32BeAt(s, i), u32BeAt(s, al_wrap((i + 4n))));
+  /**
+   * Emit one 32-bit lane (half 0 high, 1 low) of the 64-bit word hi:lo rotated right by n (shift when shr is true).
+   * Bits shifted past bit 31 are masked off, so the fixnum's own upper bits never matter.
+   */
+  // macro
+  export function w64Rot(hi: unknown, lo: unknown, n: unknown, half: unknown, shr: unknown): unknown {
+    const swap = al_bool((n >= 32n));
+    const k = (al_truthy(swap) ? (n - 32n) : n);
+    const a = (al_truthy(swap) ? lo : hi);
+    const b = (al_truthy(swap) ? hi : lo);
+    if ((al_truthy(shr) && (half === 0n))) {
+      return [sym("fxshr"), hi, n];
+    } else if (al_truthy(shr)) {
+      return [sym("fxand"), [sym("fxor"), [sym("fxshr"), lo, n], [sym("fxshl"), hi, (32n - n)]], 4294967295n];
+    } else if ((half === 0n)) {
+      return [sym("fxand"), [sym("fxor"), [sym("fxshr"), a, k], [sym("fxshl"), b, (32n - k)]], 4294967295n];
+    } else {
+      return [sym("fxand"), [sym("fxor"), [sym("fxshr"), b, k], [sym("fxshl"), a, (32n - k)]], 4294967295n];
+    }
   }
 
-  /** SHA-512 round constants. */
-  // local
-  function sha512K(): readonly Word64[] /* len=80 */ {
+  /**
+   * Emit one lane of a SHA-512 sigma: the XOR of rotations r1 and r2 and a rotation (or, for the message schedule's
+   * lowercase sigmas, a shift) r3.
+   */
+  // macro
+  export function w64Sigma(hi: unknown, lo: unknown, r1: unknown, r2: unknown, r3: unknown, half: unknown, shr: unknown): unknown {
     return [
-      makeWord64(1116352408n, 3609767458n),
-      makeWord64(1899447441n, 602891725n),
-      makeWord64(3049323471n, 3964484399n),
-      makeWord64(3921009573n, 2173295548n),
-      makeWord64(961987163n, 4081628472n),
-      makeWord64(1508970993n, 3053834265n),
-      makeWord64(2453635748n, 2937671579n),
-      makeWord64(2870763221n, 3664609560n),
-      makeWord64(3624381080n, 2734883394n),
-      makeWord64(310598401n, 1164996542n),
-      makeWord64(607225278n, 1323610764n),
-      makeWord64(1426881987n, 3590304994n),
-      makeWord64(1925078388n, 4068182383n),
-      makeWord64(2162078206n, 991336113n),
-      makeWord64(2614888103n, 633803317n),
-      makeWord64(3248222580n, 3479774868n),
-      makeWord64(3835390401n, 2666613458n),
-      makeWord64(4022224774n, 944711139n),
-      makeWord64(264347078n, 2341262773n),
-      makeWord64(604807628n, 2007800933n),
-      makeWord64(770255983n, 1495990901n),
-      makeWord64(1249150122n, 1856431235n),
-      makeWord64(1555081692n, 3175218132n),
-      makeWord64(1996064986n, 2198950837n),
-      makeWord64(2554220882n, 3999719339n),
-      makeWord64(2821834349n, 766784016n),
-      makeWord64(2952996808n, 2566594879n),
-      makeWord64(3210313671n, 3203337956n),
-      makeWord64(3336571891n, 1034457026n),
-      makeWord64(3584528711n, 2466948901n),
-      makeWord64(113926993n, 3758326383n),
-      makeWord64(338241895n, 168717936n),
-      makeWord64(666307205n, 1188179964n),
-      makeWord64(773529912n, 1546045734n),
-      makeWord64(1294757372n, 1522805485n),
-      makeWord64(1396182291n, 2643833823n),
-      makeWord64(1695183700n, 2343527390n),
-      makeWord64(1986661051n, 1014477480n),
-      makeWord64(2177026350n, 1206759142n),
-      makeWord64(2456956037n, 344077627n),
-      makeWord64(2730485921n, 1290863460n),
-      makeWord64(2820302411n, 3158454273n),
-      makeWord64(3259730800n, 3505952657n),
-      makeWord64(3345764771n, 106217008n),
-      makeWord64(3516065817n, 3606008344n),
-      makeWord64(3600352804n, 1432725776n),
-      makeWord64(4094571909n, 1467031594n),
-      makeWord64(275423344n, 851169720n),
-      makeWord64(430227734n, 3100823752n),
-      makeWord64(506948616n, 1363258195n),
-      makeWord64(659060556n, 3750685593n),
-      makeWord64(883997877n, 3785050280n),
-      makeWord64(958139571n, 3318307427n),
-      makeWord64(1322822218n, 3812723403n),
-      makeWord64(1537002063n, 2003034995n),
-      makeWord64(1747873779n, 3602036899n),
-      makeWord64(1955562222n, 1575990012n),
-      makeWord64(2024104815n, 1125592928n),
-      makeWord64(2227730452n, 2716904306n),
-      makeWord64(2361852424n, 442776044n),
-      makeWord64(2428436474n, 593698344n),
-      makeWord64(2756734187n, 3733110249n),
-      makeWord64(3204031479n, 2999351573n),
-      makeWord64(3329325298n, 3815920427n),
-      makeWord64(3391569614n, 3928383900n),
-      makeWord64(3515267271n, 566280711n),
-      makeWord64(3940187606n, 3454069534n),
-      makeWord64(4118630271n, 4000239992n),
-      makeWord64(116418474n, 1914138554n),
-      makeWord64(174292421n, 2731055270n),
-      makeWord64(289380356n, 3203993006n),
-      makeWord64(460393269n, 320620315n),
-      makeWord64(685471733n, 587496836n),
-      makeWord64(852142971n, 1086792851n),
-      makeWord64(1017036298n, 365543100n),
-      makeWord64(1126000580n, 2618297676n),
-      makeWord64(1288033470n, 3409855158n),
-      makeWord64(1501505948n, 4234509866n),
-      makeWord64(1607167915n, 987167468n),
-      makeWord64(1816402316n, 1246189591n)
+      sym("fxxor"),
+      [sym("fxxor"), [sym("w64-rot"), hi, lo, r1, half, null], [sym("w64-rot"), hi, lo, r2, half, null]],
+      [sym("w64-rot"), hi, lo, r3, half, shr]
     ];
   }
 
-  /** SHA-512 initial hash values. */
+  /** Emit a static byte string of 32-bit words, four little-endian bytes each, for indexed bytes-u32-at reads. */
+  // macro
+  export function u32TableLit(...words: readonly unknown[]): unknown {
+    const go = ((self, ws, acc) => {
+      if ((ws === null)) {
+        return bytesConcat(reverse(acc));
+      } else {
+        const w = head(ws);
+        return self(self, tail(ws), cons(
+          (bytesByte(al_mod(w, 256n)) + bytesByte(al_mod(al_div(w, 256n), 256n)) + bytesByte(al_mod(al_div(w, 65536n), 256n)) + bytesByte(al_div(w, 16777216n))),
+          acc
+        ));
+      }
+    });
+    return go(go, words, null);
+  }
+
+  /** SHA-512 round constants as (high, low) 32-bit word pairs. */
   // local
-  function sha512H0(): readonly Word64[] /* len=8 */ {
-    return [
-      makeWord64(1779033703n, 4089235720n),
-      makeWord64(3144134277n, 2227873595n),
-      makeWord64(1013904242n, 4271175723n),
-      makeWord64(2773480762n, 1595750129n),
-      makeWord64(1359893119n, 2917565137n),
-      makeWord64(2600822924n, 725511199n),
-      makeWord64(528734635n, 4215389547n),
-      makeWord64(1541459225n, 327033209n)
-    ];
+  function sha512K(): string {
+    return u32TableLit(1116352408n, 3609767458n, 1899447441n, 602891725n, 3049323471n, 3964484399n, 3921009573n, 2173295548n, 961987163n, 4081628472n, 1508970993n, 3053834265n, 2453635748n, 2937671579n, 2870763221n, 3664609560n, 3624381080n, 2734883394n, 310598401n, 1164996542n, 607225278n, 1323610764n, 1426881987n, 3590304994n, 1925078388n, 4068182383n, 2162078206n, 991336113n, 2614888103n, 633803317n, 3248222580n, 3479774868n, 3835390401n, 2666613458n, 4022224774n, 944711139n, 264347078n, 2341262773n, 604807628n, 2007800933n, 770255983n, 1495990901n, 1249150122n, 1856431235n, 1555081692n, 3175218132n, 1996064986n, 2198950837n, 2554220882n, 3999719339n, 2821834349n, 766784016n, 2952996808n, 2566594879n, 3210313671n, 3203337956n, 3336571891n, 1034457026n, 3584528711n, 2466948901n, 113926993n, 3758326383n, 338241895n, 168717936n, 666307205n, 1188179964n, 773529912n, 1546045734n, 1294757372n, 1522805485n, 1396182291n, 2643833823n, 1695183700n, 2343527390n, 1986661051n, 1014477480n, 2177026350n, 1206759142n, 2456956037n, 344077627n, 2730485921n, 1290863460n, 2820302411n, 3158454273n, 3259730800n, 3505952657n, 3345764771n, 106217008n, 3516065817n, 3606008344n, 3600352804n, 1432725776n, 4094571909n, 1467031594n, 275423344n, 851169720n, 430227734n, 3100823752n, 506948616n, 1363258195n, 659060556n, 3750685593n, 883997877n, 3785050280n, 958139571n, 3318307427n, 1322822218n, 3812723403n, 1537002063n, 2003034995n, 1747873779n, 3602036899n, 1955562222n, 1575990012n, 2024104815n, 1125592928n, 2227730452n, 2716904306n, 2361852424n, 442776044n, 2428436474n, 593698344n, 2756734187n, 3733110249n, 3204031479n, 2999351573n, 3329325298n, 3815920427n, 3391569614n, 3928383900n, 3515267271n, 566280711n, 3940187606n, 3454069534n, 4118630271n, 4000239992n, 116418474n, 1914138554n, 174292421n, 2731055270n, 289380356n, 3203993006n, 460393269n, 320620315n, 685471733n, 587496836n, 852142971n, 1086792851n, 1017036298n, 365543100n, 1126000580n, 2618297676n, 1288033470n, 3409855158n, 1501505948n, 4234509866n, 1607167915n, 987167468n, 1816402316n, 1246189591n);
+  }
+
+  /** SHA-512 initial hash values as (high, low) 32-bit word pairs. */
+  // local
+  function sha512H0(): string {
+    return u32TableLit(1779033703n, 4089235720n, 3144134277n, 2227873595n, 1013904242n, 4271175723n, 2773480762n, 1595750129n, 1359893119n, 2917565137n, 2600822924n, 725511199n, 528734635n, 4215389547n, 1541459225n, 327033209n);
   }
 
   /** Pad message for SHA-512. */
@@ -670,138 +567,97 @@ export namespace acr_tls_crypto {
     return padded_3;
   }
 
-  /** Fill the 80-word message schedule, with the first 16 words loaded from the block. */
+  /** Fill the 80-word schedule in place as (high, low) lanes, the first 16 words loaded big-endian from the block. */
   // local
-  function sha512Schedule(msg: string, off: bigint, i: bigint, w: readonly Word64[] /* len=80 */): readonly Word64[] /* len=80 */ {
+  function sha512Schedule(msg: string, off: bigint, i: bigint, w: bigint[] /* len=160 */): bigint[] /* len=160 */ {
     if ((i === 80n)) {
       return w;
+    } else if ((i < 16n)) {
+      const p = al_wrap((off + al_wrap((i * 8n))));
+      const w_2: bigint[] /* len=160 */ = mapPut(w, al_wrap((i * 2n)), u32BeAt(msg, p));
+      const w_3: bigint[] /* len=160 */ = mapPut(w_2, al_wrap((al_wrap((i * 2n)) + 1n)), u32BeAt(msg, al_wrap((p + 4n))));
+      return sha512Schedule(msg, off, al_wrap((i + 1n)), w_3);
     } else {
-      const x = (
-        (i < 16n)
-          ? getU64Be(msg, al_wrap((off + al_wrap((i * 8n)))))
-          : word64Add(word64Add(sha512S1(al_at(w, al_wrap((i - 2n)))), al_at(w, al_wrap((i - 7n)))), word64Add(sha512S0(al_at(w, al_wrap((i - 15n)))), al_at(w, al_wrap((i - 16n)))))
-      );
-      return sha512Schedule(msg, off, al_wrap((i + 1n)), mapPut(w, i, x));
+      const j = al_wrap((i * 2n));
+      const ah = al_vec_ref(w, al_wrap((j - 4n)));
+      const al = al_vec_ref(w, al_wrap((j - 3n)));
+      const bh = al_vec_ref(w, al_wrap((j - 30n)));
+      const bl = al_vec_ref(w, al_wrap((j - 29n)));
+      const lo = al_wrap((al_wrap((w64Sigma(ah, al, 19n, 61n, 6n, 1n, true) + al_vec_ref(w, al_wrap((j - 13n))))) + al_wrap((w64Sigma(bh, bl, 1n, 8n, 7n, 1n, true) + al_vec_ref(w, al_wrap((j - 31n)))))));
+      const hi = al_wrap((al_wrap((w64Sigma(ah, al, 19n, 61n, 6n, 0n, true) + al_vec_ref(w, al_wrap((j - 14n))))) + al_wrap((al_wrap((w64Sigma(bh, bl, 1n, 8n, 7n, 0n, true) + al_vec_ref(w, al_wrap((j - 32n))))) + (lo >> 32n)))));
+      const w_2: bigint[] /* len=160 */ = mapPut(w, j, u32(hi));
+      const w_3: bigint[] /* len=160 */ = mapPut(w_2, al_wrap((j + 1n)), u32(lo));
+      return sha512Schedule(msg, off, al_wrap((i + 1n)), w_3);
     }
   }
 
-  /** Compress 80 rounds, then add the chaining state modulo 2^64. */
+  /**
+   * Run rounds i..79 on the working variables a..h held as (high, low) 32-bit lanes in locals, so a round allocates
+   * nothing; returns the final working variables.
+   */
   // local
-  function sha512Rounds(k: readonly Word64[] /* len=80 */, w: readonly Word64[] /* len=80 */, h: readonly Word64[] /* len=8 */, i: bigint, a: Word64, b: Word64, c: Word64, d: Word64, e: Word64, f: Word64, g: Word64, hh: Word64): readonly Word64[] /* len=8 */ {
+  function sha512Rounds(k: string, w: bigint[] /* len=160 */, i: bigint, ah: bigint, al: bigint, bh: bigint, bl: bigint, ch: bigint, cl: bigint, dh: bigint, dl: bigint, eh: bigint, el: bigint, fh: bigint, fl: bigint, gh: bigint, gl: bigint, hh: bigint, hl: bigint): bigint[] /* len=16 */ {
     if ((i === 80n)) {
-      return [
-        word64Add(al_at(h, 0n), a),
-        word64Add(al_at(h, 1n), b),
-        word64Add(al_at(h, 2n), c),
-        word64Add(al_at(h, 3n), d),
-        word64Add(al_at(h, 4n), e),
-        word64Add(al_at(h, 5n), f),
-        word64Add(al_at(h, 6n), g),
-        word64Add(al_at(h, 7n), hh)
-      ];
+      return [...[ah, al, bh, bl, ch, cl, dh, dl, eh, el, fh, fl, gh, gl, hh, hl]];
     } else {
-      const t1 = word64Add(word64Add(word64Add(hh, sha512CapS1(e)), sha512Ch(e, f, g)), word64Add(al_at(k, i), al_at(w, i)));
-      const t2 = word64Add(sha512CapS0(a), sha512Maj(a, b, c));
-      return sha512Rounds(k, w, h, al_wrap((i + 1n)), word64Add(t1, t2), a, b, c, word64Add(d, t1), e, f, g);
+      const t1l = al_wrap((al_wrap((al_wrap((hl + w64Sigma(eh, el, 14n, 18n, 41n, 1n, null))) + choose32(el, fl, gl))) + al_wrap((bytesU32At(k, al_wrap((al_wrap((i * 8n)) + 4n))) + al_vec_ref(w, al_wrap((al_wrap((i * 2n)) + 1n)))))));
+      const t1h = al_wrap((al_wrap((al_wrap((hh + w64Sigma(eh, el, 14n, 18n, 41n, 0n, null))) + choose32(eh, fh, gh))) + al_wrap((al_wrap((bytesU32At(k, al_wrap((i * 8n))) + al_vec_ref(w, al_wrap((i * 2n))))) + (t1l >> 32n)))));
+      const t2l = al_wrap((w64Sigma(ah, al, 28n, 34n, 39n, 1n, null) + majority32(al, bl, cl)));
+      const t2h = al_wrap((al_wrap((w64Sigma(ah, al, 28n, 34n, 39n, 0n, null) + majority32(ah, bh, ch))) + (t2l >> 32n)));
+      const nel = al_wrap((dl + u32(t1l)));
+      const nal = al_wrap((u32(t1l) + u32(t2l)));
+      return sha512Rounds(k, w, al_wrap((i + 1n)), u32(al_wrap((al_wrap((t1h + t2h)) + (nal >> 32n)))), u32(nal), ah, al, bh, bl, ch, cl, u32(al_wrap((al_wrap((dh + t1h)) + (nel >> 32n)))), u32(nel), eh, el, fh, fl, gh, gl);
     }
   }
 
-  /** Walk SHA-512 blocks without copying a block or rebuilding round constants. */
+  /** Add the working variables to the chaining state lane pair by lane pair, modulo 2^64. */
   // local
-  function sha512Loop(msg: string, off: bigint, k: readonly Word64[] /* len=80 */, h: readonly Word64[] /* len=8 */): string {
-    if ((off >= al_len(msg))) {
-      return (word64Be(al_at(h, 0n)) + word64Be(al_at(h, 1n)) + word64Be(al_at(h, 2n)) + word64Be(al_at(h, 3n)) + word64Be(al_at(h, 4n)) + word64Be(al_at(h, 5n)) + word64Be(al_at(h, 6n)) + word64Be(al_at(h, 7n)));
+  function sha512Add(h: bigint[] /* len=16 */, v: bigint[] /* len=16 */, i: bigint, out: bigint[] /* len=16 */): bigint[] /* len=16 */ {
+    if ((i === 16n)) {
+      return out;
     } else {
-      const z = makeWord64(0n, 0n);
-      const w = sha512Schedule(msg, off, 0n, [
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z
-      ]);
-      return sha512Loop(msg, al_wrap((off + 128n)), k, sha512Rounds(k, w, h, 0n, al_at(h, 0n), al_at(h, 1n), al_at(h, 2n), al_at(h, 3n), al_at(h, 4n), al_at(h, 5n), al_at(h, 6n), al_at(h, 7n)));
+      const lo = al_wrap((al_vec_ref(h, al_wrap((i + 1n))) + al_vec_ref(v, al_wrap((i + 1n)))));
+      const out_2: bigint[] /* len=16 */ = mapPut(out, i, u32(al_wrap((al_wrap((al_vec_ref(h, i) + al_vec_ref(v, i))) + (lo >> 32n)))));
+      const out_3: bigint[] /* len=16 */ = mapPut(out_2, al_wrap((i + 1n)), u32(lo));
+      return sha512Add(h, v, al_wrap((i + 2n)), out_3);
+    }
+  }
+
+  /** Serialize the sixteen state lanes big-endian. */
+  // local
+  function sha512Out(h: bigint[] /* len=16 */, i: bigint, acc: readonly string[]): string {
+    if ((i < 0n)) {
+      return bytesConcat(acc);
+    } else {
+      return sha512Out(h, al_wrap((i - 1n)), cons(bytesU32Be(al_vec_ref(h, i)), acc));
+    }
+  }
+
+  /** Compress each 128-byte block of the padded message into the state h. */
+  // local
+  function sha512Loop(msg: string, off: bigint, k: string, h: bigint[] /* len=16 */): string {
+    if ((off >= al_len(msg))) {
+      return sha512Out(h, 15n, null);
+    } else {
+      const w = sha512Schedule(msg, off, 0n, new Array(al_idx(160n)).fill(0n));
+      return sha512Loop(msg, al_wrap((off + 128n)), k, sha512Add(h, sha512Rounds(k, w, 0n, al_vec_ref(h, 0n), al_vec_ref(h, 1n), al_vec_ref(h, 2n), al_vec_ref(h, 3n), al_vec_ref(h, 4n), al_vec_ref(h, 5n), al_vec_ref(h, 6n), al_vec_ref(h, 7n), al_vec_ref(h, 8n), al_vec_ref(h, 9n), al_vec_ref(h, 10n), al_vec_ref(h, 11n), al_vec_ref(h, 12n), al_vec_ref(h, 13n), al_vec_ref(h, 14n), al_vec_ref(h, 15n)), 0n, new Array(al_idx(16n)).fill(0n)));
+    }
+  }
+
+  /** Initial state lanes read from the static table. */
+  // local
+  function sha512Init(t0: string, i: bigint, v: bigint[] /* len=16 */): bigint[] /* len=16 */ {
+    if ((i === 16n)) {
+      return v;
+    } else {
+      const v_2: bigint[] /* len=16 */ = mapPut(v, i, bytesU32At(t0, al_wrap((i * 4n))));
+      return sha512Init(t0, al_wrap((i + 1n)), v_2);
     }
   }
 
   /** Compute the raw, 64-byte SHA-512 digest. */
   export function sha512Impl(msg: string): string {
-    return sha512Loop(sha512Pad(msg), 0n, sha512K(), sha512H0());
+    return sha512Loop(sha512Pad(msg), 0n, sha512K(), sha512Init(sha512H0(), 0n, new Array(al_idx(16n)).fill(0n)));
   }
 
   /** Twice the Edwards constant, used in the extended-coordinate addition formula. */
@@ -946,6 +802,175 @@ export namespace acr_tls_crypto {
       edTableCoord(tbl, masks, digit, 2n, new Array(al_idx(10n)).fill(0n), 0n),
       edTableCoord(tbl, masks, digit, 3n, new Array(al_idx(10n)).fill(0n), 0n)
     ];
+  }
+
+  /**
+   * Emit, at compile time with exact integers, the radix-16 comb table for the Ed25519 base point B as one byte
+   * string: for j = 0..31 and k = 1..8 the affine Niels form (y+x, y-x, 2dxy) of [k * 256^j]B, each coordinate as
+   * ten radix-2^25.5 limbs of four little-endian bytes (120 bytes per entry, 30,720 bytes in all).
+   */
+  // macro
+  export function edCombTableLit(): unknown {
+    const p = 57896044618658097711785492504343953926634992332820282019728792003956564819949n;
+    const pow = ((self, b, e, acc) => {
+      if ((e === 0n)) {
+        return acc;
+      } else {
+        return self(self, al_mod((b * b), p), al_div(e, 2n), ((al_mod(e, 2n) === 1n) ? al_mod((acc * b), p) : acc));
+      }
+    });
+    const inv = ((x) => {
+      return pow(pow, al_mod(x, p), (p - 2n), 1n);
+    });
+    const d = al_mod((-121665n * inv(121666n)), p);
+    const add = ((a, b) => {
+      const x1 = head(a);
+      const y1 = tail(a);
+      const x2 = head(b);
+      const y2 = tail(b);
+      const k = al_mod((d * x1 * x2 * y1 * y2), p);
+      const q = inv(((1n + k) * (1n - k)));
+      return cons(
+        al_mod((((x1 * y2) + (y1 * x2)) * (1n - k) * q), p),
+        al_mod((((y1 * y2) + (x1 * x2)) * (1n + k) * q), p)
+      );
+    });
+    const limbs = ((self, v, i, acc) => {
+      if ((i === 10n)) {
+        return acc;
+      } else {
+        const w = ((al_mod(i, 2n) === 0n) ? 67108864n : 33554432n);
+        const l = al_mod(v, w);
+        return self(self, al_div(v, w), (i + 1n), cons(
+          bytesByte(al_div(l, 16777216n)),
+          cons(
+            bytesByte(al_mod(al_div(l, 65536n), 256n)),
+            cons(bytesByte(al_mod(al_div(l, 256n), 256n)), cons(bytesByte(al_mod(l, 256n)), acc))
+          )
+        ));
+      }
+    });
+    const niels = ((pt, acc) => {
+      const x = head(pt);
+      const y = tail(pt);
+      return limbs(limbs, al_mod((2n * d * x * y), p), 0n, limbs(limbs, al_mod((y - x), p), 0n, limbs(limbs, al_mod((y + x), p), 0n, acc)));
+    });
+    const dbl = ((self, pt, n) => {
+      if ((n === 0n)) {
+        return pt;
+      } else {
+        return self(self, add(pt, pt), (n - 1n));
+      }
+    });
+    const entries = ((self, base, cur, k, acc) => {
+      const acc_2 = niels(cur, acc);
+      if ((k === 8n)) {
+        return cons(dbl(dbl, cur, 5n), acc_2);
+      } else {
+        return self(self, base, add(cur, base), (k + 1n), acc_2);
+      }
+    });
+    const tables = ((self, base, j, acc) => {
+      if ((j === 32n)) {
+        return acc;
+      } else {
+        const r = entries(entries, base, base, 1n, acc);
+        return self(self, head(r), (j + 1n), tail(r));
+      }
+    });
+    const b = cons(
+      15112221349535400772501151409588531511454012693041857206046113283949847762202n,
+      46316835694926478169428394003475163141307993866256225615783033603165251855960n
+    );
+    return bytesConcat(reverse(tables(tables, b, 0n, null)));
+  }
+
+  /** The comb table above as a static constant string. */
+  // local
+  function edCombTable(): string {
+    return edCombTableLit();
+  }
+
+  /**
+   * Recode a scalar below 2^255 into 64 signed radix-16 digits in [-8, 8) (the top digit in [0, 8]) with
+   * arithmetic carries only, so no step branches on a secret nibble.
+   */
+  // local
+  function edCombRecode(s: string, i: bigint, carry: bigint, e: bigint[] /* len=64 */): bigint[] /* len=64 */ {
+    if ((i === 64n)) {
+      return e;
+    } else {
+      const v = al_wrap((((al_at(s, (i >> 1n)) >> (al_wrap(((i & 1n) << 2n)) & 63n)) & 15n) + carry));
+      const c = ((i === 63n) ? 0n : (al_wrap((v + 8n)) >> 4n));
+      const e_2: bigint[] /* len=64 */ = mapPut(e, i, al_wrap((v - al_wrap((c << 4n)))));
+      return edCombRecode(s, al_wrap((i + 1n)), c, e_2);
+    }
+  }
+
+  /**
+   * Signed radix-16 digits of a 32-byte little-endian scalar below 2^255; every caller passes a clamped or reduced
+   * scalar, so the range check never depends on secret data.
+   */
+  export function edCombDigits(s: string): bigint[] /* len=64 */ {
+    if (((!(al_len(s) === 32n)) || (al_at(s, 31n) >= 128n))) {
+      throw new Error("Ed25519 comb scalar must be below 2^255");
+    } else {
+      return edCombRecode(s, 0n, 0n, new Array(al_idx(64n)).fill(0n));
+    }
+  }
+
+  /** All-ones when a equals b (both in 0..15), else zero, without a branch. */
+  // local
+  function ctEqMask(a: bigint, b: bigint): bigint {
+    return al_wrap((0n - ((al_wrap(((a ^ b) - 1n)) >> 8n) & 1n)));
+  }
+
+  /** One limb at byte offset off of every entry of a comb row, each under its mask; all eight are always read. */
+  // local
+  function edCombLimb(tbl: string, off: bigint, m: bigint[] /* len=9 */): bigint {
+    return ((((al_vec_ref(m, 1n) & bytesU32At(tbl, off)) | (al_vec_ref(m, 2n) & bytesU32At(tbl, al_wrap((off + 120n))))) | ((al_vec_ref(m, 3n) & bytesU32At(tbl, al_wrap((off + 240n)))) | (al_vec_ref(m, 4n) & bytesU32At(tbl, al_wrap((off + 360n)))))) | (((al_vec_ref(m, 5n) & bytesU32At(tbl, al_wrap((off + 480n)))) | (al_vec_ref(m, 6n) & bytesU32At(tbl, al_wrap((off + 600n))))) | ((al_vec_ref(m, 7n) & bytesU32At(tbl, al_wrap((off + 720n)))) | (al_vec_ref(m, 8n) & bytesU32At(tbl, al_wrap((off + 840n)))))));
+  }
+
+  /** Coordinate limbs i.. read from byte offset off; the identity's (1, 1, 0) is or-ed in under mask m[0]. */
+  // local
+  function edCombCoord(tbl: string, off: bigint, m: bigint[] /* len=9 */, one: bigint, v: bigint[] /* len=10 */, i: bigint): Field {
+    if ((i === 10n)) {
+      return v;
+    } else {
+      const v_2: bigint[] /* len=10 */ = mapPut(v, i, (edCombLimb(tbl, al_wrap((off + al_wrap((i * 4n)))), m) | ((i === 0n) ? (one & al_vec_ref(m, 0n)) : 0n)));
+      return edCombCoord(tbl, off, m, one, v_2, al_wrap((i + 1n)));
+    }
+  }
+
+  /** Masks selecting entry |digit| (0 meaning the identity) of a comb row. */
+  // local
+  function edCombMasks(a: bigint, m: bigint[] /* len=9 */, j: bigint): bigint[] /* len=9 */ {
+    if ((j === 9n)) {
+      return m;
+    } else {
+      const m_2: bigint[] /* len=9 */ = mapPut(m, j, ctEqMask(a, j));
+      return edCombMasks(a, m_2, al_wrap((j + 1n)));
+    }
+  }
+
+  /**
+   * Niels coordinates (y+x, y-x, 2dxy) of [|digit| * 256^row]B and the digit's sign bit (1 when negative), read
+   * with a full masked scan of the row; the caller applies the sign with masked selection.
+   */
+  export function edCombEntry(row: bigint, digit: bigint): [readonly Field[], bigint] {
+    const neg = ((al_wrap((digit + 16n)) >> 4n) ^ 1n);
+    const a = al_wrap((digit - al_wrap((al_wrap((2n * neg)) * digit))));
+    const m = edCombMasks(a, new Array(al_idx(9n)).fill(0n), 0n);
+    const tbl = edCombTable();
+    const base = al_wrap((row * 960n));
+    return cons(
+      [
+        edCombCoord(tbl, base, m, 1n, new Array(al_idx(10n)).fill(0n), 0n),
+        edCombCoord(tbl, al_wrap((base + 40n)), m, 1n, new Array(al_idx(10n)).fill(0n), 0n),
+        edCombCoord(tbl, al_wrap((base + 80n)), m, 0n, new Array(al_idx(10n)).fill(0n), 0n)
+      ],
+      neg
+    );
   }
 
   /** Expand Ed25519 secret: returns (cons scalar prefix). */
