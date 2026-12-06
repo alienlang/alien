@@ -172,7 +172,7 @@ AlienDB distinguishes three explicit durability tiers so applications never mist
 | Mode | Mechanism | Writer Lock | Recovery |
 |---|---|---|---|
 | `DurableMemory` (Tier 0) | In-memory `DbEngine` only | None | Volatile |
-| `DurableWalBuffered` (Tier 1) | Persistent open `O_APPEND` WAL fd (`fd-write-append`) | `<dir>/LOCK` (`LOCK_EX \| LOCK_NB`) | Survives process crash; no per-txn `fdatasync` |
+| `DurableWalBuffered` (Tier 1) | Persistent open `O_APPEND` WAL fd (`fd-write-append`) | `<dir>/LOCK` (`LOCK_EX \| LOCK_NB`; kept unlocked where `flock` is `ENOSYS`, as on the Apple and Windows PAL) | Survives process crash; no per-txn `fdatasync` |
 | `DurableTier2Sync` (Tier 2) | Persistent open WAL fd + `fd-fdatasync` + `fd-fsync-dir` on epoch roll | `<dir>/LOCK` (`LOCK_EX \| LOCK_NB`) | Crash & power-loss durable |
 
 ### Opening, Transacting, Group Commit & Fencing
@@ -189,7 +189,7 @@ AlienDB distinguishes three explicit durability tiers so applications never mist
    (match (stor/disk-db-exec-txn-checked ddb0
             (lambda ((tx st/DbTxn)) ...))
      ((stor/DiskTxnOk ddb1 ret)
-      ;; Group-commit N transactions into ONE write + ONE fdatasync
+      ;; Group-commit N transactions into ONE fdatasync (one write per 64 MiB chunk)
       (match (stor/disk-db-exec-batch-checked ddb1 txn-bodies)
         ((stor/DiskTxnOk ddb2 rets) (stor/disk-db-close ddb2))
         ((stor/DiskTxnErr ddb-fenced e) (stor/disk-db-close ddb-fenced))))
@@ -207,7 +207,7 @@ AlienDB distinguishes three explicit durability tiers so applications never mist
 ### Shared Low-Level `fd-*`, Read-Only `mmap`, and `io_uring` Builtins (Linux x86-64 & AArch64)
 
 Alien provides 22 portable storage I/O builtins shared across AlienDB and AlienDW:
-- **12 fd syscalls (`src/xa_air_rt_w1_fd.aln`)**: `fd-open` (`0=RDONLY, 1=WRONLY, 2=RDWR, 4=CREAT, 8=EXCL, 16=TRUNC, 32=APPEND, 64=NOFOLLOW`, always forcing `O_CLOEXEC`), `fd-close`, `fd-size`, `fd-pread`, `fd-pwrite`, `fd-write-append`, `fd-pread-u8`, `fd-pwrite-u8`, `fd-fdatasync`, `fd-ftruncate`, `fd-fsync-dir`, and `fd-flock`.
+- **12 fd syscalls (`src/xa_air_rt_w1_fd.aln`)**: `fd-open` (`0=RDONLY, 1=WRONLY, 2=RDWR, 4=CREAT, 8=EXCL, 16=TRUNC, 32=APPEND, 64=NOFOLLOW`, always forcing `O_CLOEXEC`), `fd-close`, `fd-size`, `fd-pread`, `fd-pwrite`, `fd-write-append`, `fd-pread-u8`, `fd-pwrite-u8`, `fd-fdatasync`, `fd-ftruncate`, `fd-fsync-dir`, and `fd-flock` (a descriptor outside `0..2^31-1` fails with `-9` (`-EBADF`) before reaching the kernel, or raises in `fd-pread`/`fd-pread-u8`, preventing 32-bit truncation aliasing).
 - **7 read-only `mmap` handle builtins (`src/xa_air_rt_w1_uring.aln`)**: `fd-mmap-ro` (fstat-guarded `offset + len <= st_size` against `SIGBUS`, returning an opaque spinlock-protected generation-checked handle `(gen << 8) | slot_idx`), `fd-munmap`, `fd-mmap-len`, `fd-mmap-read-u8`, `fd-mmap-read-i64`, and zero-decode bulk typed readers `fd-mmap-read-i64-vec` & `fd-mmap-read-f64-vec` (allocating genuine `i64-vec`/`f64-vec` slices for checkpoints and columnar stripes).
 - **3 `io_uring` batch I/O builtins (`src/xa_air_rt_w1_uring.aln`)**: `uring-probe`, `uring-batch-pwrite-sync`, and `uring-batch-pread-u8` submitting real Linux `io_uring` `IORING_OP_WRITE`/`IORING_OP_READ` SQEs (with transparent `pwrite64`/`pread64` fallback whenever `io_uring_setup` is unavailable). In `exp.db.storage`, `disk-db-read-ckpt-mmap` and `disk-db-exec-batch-uring` (returning `DiskTxnOut`) build directly on these primitives.
 

@@ -1,5 +1,7 @@
 ;;; xa_air_rt_w1_fd.aln -- Wave 1 fd-based storage I/O primitives for durable embedded databases
 ;;; Pure vanilla Stage-0 English32 ALIEN (xa-air-rt-w1f-* prefix, zero non-tail self-recursion)
+;;; Every fd outside 0..2^31-1 fails with -EBADF (fd-pread and fd-pread-u8 raise) before reaching the kernel, which
+;;; would truncate it to 32 bits and act on (or close) whichever live descriptor shares the low word.
 ;;; Exports:
 ;;;   (xa-air-rt-w1f-data)     -> list of Alien-S v2 (data ...) forms
 ;;;   (xa-air-rt-w1f-routines) -> list of Alien-S v2 (routine ...) forms
@@ -52,9 +54,10 @@
      (call-void "rt_w1s_chk_cap" 4)
      (if (!= (and (val->i64 fd_v) 7) 0)
        (progn (call-void "rt_err_not_num") (ret (nil))))
-     (let* ((fd i64 (sar (val->i64 fd_v) 3))
-            (rc i64 (sys close fd)))
-       (ret (fix-word (shl rc 3))))))
+     (let ((fd i64 (sar (val->i64 fd_v) 3)))
+       (if (u> fd 2147483647) (ret (fix-word (shl -9 3))))
+       (let ((rc i64 (sys close fd)))
+         (ret (fix-word (shl rc 3)))))))
 
 ;; Returns fd-size routine: fstat on open fd to get st_size, returns size or -errno.
 (def xa-air-rt-w1f-fd-size-routine ()
@@ -62,13 +65,14 @@
      (call-void "rt_w1s_chk_cap" 2)
      (if (!= (and (val->i64 fd_v) 7) 0)
        (progn (call-void "rt_err_not_num") (ret (nil))))
-     (let* ((fd i64 (sar (val->i64 fd_v) 3))
-            (st ptr (alloca 48))
-            (rc i64 (call "rt_w1s_stat_fd" fd st)))
-       (if (< rc 0)
-         (ret (fix-word (shl rc 3))))
-       (let ((fsize i64 (load i64 st 8)))
-         (ret (fix-word (shl fsize 3)))))))
+     (let ((fd i64 (sar (val->i64 fd_v) 3)))
+       (if (u> fd 2147483647) (ret (fix-word (shl -9 3))))
+       (let* ((st ptr (alloca 48))
+              (rc i64 (call "rt_w1s_stat_fd" fd st)))
+         (if (< rc 0)
+           (ret (fix-word (shl rc 3))))
+         (let ((fsize i64 (load i64 st 8)))
+           (ret (fix-word (shl fsize 3))))))))
 
 ;; Returns fd-pread routine: positional read of up to len bytes, returns string.
 (def xa-air-rt-w1f-fd-pread-routine ()
@@ -80,7 +84,7 @@
      (let* ((fd i64 (sar (val->i64 fd_v) 3))
             (rlen i64 (sar (val->i64 len_v) 3))
             (off i64 (sar (val->i64 off_v) 3)))
-       (if (< off 0)
+       (if (or (< off 0) (u> fd 2147483647))
          (progn (call-void "rt_w1s_io_err") (ret (nil))))
        (if (< rlen 0)
          (progn (call-void "rt_w1s_io_err") (ret (nil))))
@@ -115,6 +119,7 @@
             (slen i64 (load i64 (i64->ptr co) 8))
             (buf i64 (+ co 16))
             (done i64 0))
+       (if (u> fd 2147483647) (ret (fix-word (shl -9 3))))
        (while (< done slen)
          (let ((rc i64 (sys pwrite64 fd (+ buf done) (- slen done) (+ off done))))
            (if (== rc -4) (continue))
@@ -136,6 +141,7 @@
             (slen i64 (load i64 (i64->ptr co) 8))
             (buf i64 (+ co 16))
             (done i64 0))
+       (if (u> fd 2147483647) (ret (fix-word (shl -9 3))))
        (while (< done slen)
          (let ((rc i64 (sys write fd (+ buf done) (- slen done))))
            (if (== rc -4) (continue))
@@ -154,7 +160,7 @@
      (let* ((fd i64 (sar (val->i64 fd_v) 3))
             (rlen i64 (sar (val->i64 len_v) 3))
             (off i64 (sar (val->i64 off_v) 3)))
-       (if (or (< off 0) (< rlen 0))
+       (if (or (< off 0) (< rlen 0) (u> fd 2147483647))
          (progn (call-void "rt_w1s_io_err") (ret (nil))))
        (if (== rlen 0) (ret (call "rt_b_u8_vec_make" (fix-word 0) (fix-word 0))))
        (if (u> rlen 67108864)
@@ -191,6 +197,7 @@
                 (foff i64 (sar (val->i64 foff_v) 3)))
            (if (or (< boff 0) (< blen 0) (u> (+ boff blen) vlen))
              (progn (call-void "rt_prim_oob") (ret (nil))))
+           (if (u> fd 2147483647) (ret (fix-word (shl -9 3))))
            (let* ((base i64 (+ (- bw 5) 16 boff))
                   (done i64 0))
              (while (< done blen)
@@ -209,6 +216,7 @@
        (progn (call-void "rt_err_not_num") (ret (nil))))
      (let* ((fd i64 (sar (val->i64 fd_v) 3))
             (rc i64 -4))
+       (if (u> fd 2147483647) (ret (fix-word (shl -9 3))))
        (while (== rc -4)
          (set! rc (sys fdatasync fd)))
        (ret (fix-word (shl rc 3))))))
@@ -222,6 +230,7 @@
      (let* ((fd i64 (sar (val->i64 fd_v) 3))
             (sz i64 (sar (val->i64 sz_v) 3))
             (rc i64 -4))
+       (if (u> fd 2147483647) (ret (fix-word (shl -9 3))))
        (while (== rc -4)
          (set! rc (sys ftruncate fd sz)))
        (ret (fix-word (shl rc 3))))))
@@ -256,6 +265,7 @@
        (progn (call-void "rt_err_not_num") (ret (nil))))
      (let* ((fd i64 (sar (val->i64 fd_v) 3))
             (op i64 (sar (val->i64 op_v) 3)))
+       (if (u> fd 2147483647) (ret (fix-word (shl -9 3))))
        ;; Reject op==0 or any bits outside 0..15.
        (if (or (== op 0) (!= (and op -16) 0))
          (ret (fix-word (shl -22 3))))
