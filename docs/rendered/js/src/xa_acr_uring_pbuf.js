@@ -792,7 +792,7 @@ function xaAcrUpbAcceptTableRoutines() {
       [[sym("r"), sym("i64")], [sym("a"), sym("i64")]],
       sym("->"),
       [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [
         sym("let"),
         [
@@ -914,7 +914,7 @@ function xaAcrUpbAcceptTableRoutines() {
       [[sym("r"), sym("i64")], [sym("a"), sym("i64")]],
       sym("->"),
       null,
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [
         sym("while"),
         [sym("=="), 1n, 1n],
@@ -5127,7 +5127,7 @@ function xaAcrUpbSpillRoutines() {
       [[sym("ep"), sym("i64")]],
       sym("->"),
       null,
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [
         sym("let"),
         [[sym("p"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32n]]],

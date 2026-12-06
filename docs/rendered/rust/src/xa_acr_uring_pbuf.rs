@@ -881,7 +881,7 @@ fn xa_acr_upb_accept_table_routines() -> Val {
             vec![vec![sym("r"), sym("i64")], vec![sym("a"), sym("i64")]],
             sym("->"),
             vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
             vec![
                 sym("let"),
                 vec![
@@ -1009,7 +1009,7 @@ fn xa_acr_upb_accept_table_routines() -> Val {
             vec![vec![sym("r"), sym("i64")], vec![sym("a"), sym("i64")]],
             sym("->"),
             None,
-            vec![sym("attrs"), sym("noguard")],
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
             vec![
                 sym("while"),
                 vec![sym("=="), 1, 1],
@@ -5519,7 +5519,7 @@ fn xa_acr_upb_spill_routines() -> Val {
             vec![vec![sym("ep"), sym("i64")]],
             sym("->"),
             None,
-            vec![sym("attrs"), sym("noguard")],
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
             vec![
                 sym("let"),
                 vec![vec![sym("p"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 32]]],
