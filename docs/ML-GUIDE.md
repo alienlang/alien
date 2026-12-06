@@ -834,6 +834,10 @@ Notice `active_handles=0`: no handles existed before the example entered the epo
 
 The mock driver in `ext/ml/mock_libcuda.c` models these rules (recorded nodes, replay, capture modes, and capture invalidation on forbidden calls), and `tests/ml/m9_cgraph_ptx_audit_test.aln` exercises them.
 
+### Compiled sparse updates (`ml-compile-fast-tbe!`)
+
+On CUDA, [`exp.ml.fuse_rt`](../lib/exp/ml/fuse_rt.aln) exposes `ml-compile-fast-tbe!` to compile a graph and append one in-place, round-to-nearest `TBE_BWD_ADAGRAD` update. A `TbeUpdate` from [`exp.ml.cuda_fuse_recsys`](../lib/exp/ml/cuda_fuse_recsys.aln) identifies the pooled-gradient output and sparse metadata inputs by zero-based position, and sets the optimizer scalars and pooling mode. Pass the resident table and f32 accumulator handles at compile time. On each `ml-exec-compiled!` call, supply resident inputs, including the original table tensor in its input position; neither state handle may be aliased, replaced, or donated. Each successful run returns the graph outputs computed before the update. Free the compiled plan before releasing its persistent state handles.
+
 ### Weight-only FP8 for RecSys (`exp.ml.fp8`)
 
 [`exp.ml.fp8`](../lib/exp/ml/fp8.aln) packs an FP32 table or projection into E4M3FN bytes `[rows, cols]` and one FP32 scale per row. Use `fp8/rt-pack` once, then `fp8/rt-tbe-fwd` for sum or mean pooling, or `fp8/rt-qgemm` for `A[M,K] @ W[N,K]^T`. QGEMM accepts FP32 and BF16 activations and returns FP32. `fp8/qgemm-plan-line` and `fp8/tbe-plan-line` emit the same operations for `PLAN_CREATE`. The wire token is `fp8`; `e4m3` and `e4m3fn` are aliases. Scales bring the packed footprint to `rows * (cols + 4)` bytes, approaching 4× smaller than FP32 and 2× smaller than BF16 as rows widen.

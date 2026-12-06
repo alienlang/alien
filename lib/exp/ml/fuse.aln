@@ -14,6 +14,7 @@
   (import exp.ml.gpu_ir :as ir)
   (import exp.ml.gpu_fe :as fe)
   (import exp.ml.gpu_verify :as gv)
+  (import exp.ml.cuda_fuse_recsys :as cr)
   (export FusedStep
           make-fusedstep
           fusedstep-p
@@ -36,7 +37,7 @@
           fusedplan-unfused-ops
           fusedplan-fused-launches
           fusedplan-fused-kernels
-          fuse-graph
+          fuse-graph fuse-graph-cuda
           fuse-cpu-program
           synth-fused-adamw-kernel)
 
@@ -1300,6 +1301,7 @@
   (def- emit-verified-kernel-step ((ast any) (grid (list i64)) (blk (list i64))
                                    (in-idxs (list i64)) (out-idxs (list i64)) (sargs (list any))
                                    (rest-nodes (list gr/MlNode)) (nmap vec) (claimed any) (pmap any) (pw-map any)
+                                   (cuda-p bool)
                                    (step-idx i64) (k-idx i64) (steps-acc (list FusedStep))
                                    (kernels-acc (list any)) (launches i64)) -> (pair sym any)
     (let ((vr (parse-and-verify ast)))
@@ -1308,7 +1310,7 @@
         (let* ((gir (cdr vr))
                (st (make-fusedstep step-idx 'fused-kernel ast gir grid blk
                                    in-idxs out-idxs sargs nil nil)))
-          (emit-steps-loop rest-nodes nmap claimed pmap pw-map
+          (emit-steps-loop rest-nodes nmap claimed pmap pw-map cuda-p
                            (fx+ step-idx 1) (fx+ k-idx 1)
                            (cons st steps-acc)
                            (cons (list (ir/girkernel-name gir) gir grid) kernels-acc)
@@ -1320,6 +1322,7 @@
                          (claimed any)
                          (pmap any)
                          (pw-map any)
+                         (cuda-p bool)
                          (step-idx i64)
                          (k-idx i64)
                          (steps-acc (list FusedStep))
@@ -1329,8 +1332,23 @@
       (ok (list (rev-any steps-acc nil) (rev-any kernels-acc nil) launches))
       (let* ((n (car nodes))
              (idx (gr/mlnode-idx n))
-             (kind (gr/mlnode-kind n)))
+             (kind (gr/mlnode-kind n))
+             (ln (if cuda-p (cr/layernorm-launch-spec n nmap) nil))
+             (widths (if cuda-p (cr/concat-launch-spec n nmap) nil)))
         (cond
+          ((pairp ln)
+           (let ((ins (gr/mlnode-input-idxs n)))
+             (emit-verified-kernel-step (cr/layernorm-ast (fx= (length ins) 3))
+                                        (list (car ln) 1 1) (list 32 1 1) ins (list idx) (cdr ln)
+                                        (cdr nodes) nmap claimed pmap pw-map cuda-p
+                                        step-idx k-idx steps-acc kernels-acc launches)))
+          ((pairp widths)
+           (let ((size (sh/shape-numel (gr/mlnode-shape n))))
+             (emit-verified-kernel-step (cr/concat-ast (length widths))
+                                        (list (div-ceil-i64 size 128) 1 1) (list 128 1 1)
+                                        (gr/mlnode-input-idxs n) (list idx) (cons size (cons (cr/concat-width widths 0) widths))
+                                        (cdr nodes) nmap claimed pmap pw-map cuda-p
+                                        step-idx k-idx steps-acc kernels-acc launches)))
           ((has pmap idx)
            (let* ((pat (get pmap idx))
                   (x-idx (nth 2 pat))
@@ -1344,11 +1362,11 @@
                  (emit-verified-kernel-step ast (list rows 1 1) (list 32 1 1)
                                             (if has-w (list x-idx w-idx) (list x-idx)) (list idx)
                                             (list rows cols (nth 5 pat))
-                                            (cdr nodes) nmap claimed pmap pw-map
+                                            (cdr nodes) nmap claimed pmap pw-map cuda-p
                                             step-idx k-idx steps-acc kernels-acc launches))
                (emit-verified-kernel-step (make-softmax-ast (sym-idx "fused_softmax_" k-idx))
                                           (list rows 1 1) (list 32 1 1) (list x-idx) (list idx) (list rows cols)
-                                          (cdr nodes) nmap claimed pmap pw-map
+                                          (cdr nodes) nmap claimed pmap pw-map cuda-p
                                           step-idx k-idx steps-acc kernels-acc launches))))
           ((has pw-map idx)
            (let* ((info (get pw-map idx))
@@ -1360,19 +1378,19 @@
                                               (nth 0 info) (nth 1 info) (nth 2 info) target-sh pw-bx)))
              (emit-verified-kernel-step (nth 0 pw-res) (list (div-ceil-i64 numel pw-bx) 1 1) (list pw-bx 1 1)
                                         (nth 1 pw-res) (nth 2 info) (list numel)
-                                        (cdr nodes) nmap claimed pmap pw-map
+                                        (cdr nodes) nmap claimed pmap pw-map cuda-p
                                         step-idx k-idx steps-acc kernels-acc launches)))
           ((has claimed idx)
-           (emit-steps-loop (cdr nodes) nmap claimed pmap pw-map
+           (emit-steps-loop (cdr nodes) nmap claimed pmap pw-map cuda-p
                             step-idx k-idx steps-acc kernels-acc launches))
           ((or (eq kind 'input) (eq kind 'const))
            (let ((st (make-fusedstep step-idx kind nil nil nil nil nil (list idx) nil nil n)))
-             (emit-steps-loop (cdr nodes) nmap claimed pmap pw-map
+             (emit-steps-loop (cdr nodes) nmap claimed pmap pw-map cuda-p
                               (fx+ step-idx 1) k-idx (cons st steps-acc) kernels-acc launches)))
           (t
            (let ((st (make-fusedstep step-idx 'rt-op nil nil nil nil
                                      (gr/mlnode-input-idxs n) (list idx) nil nil n)))
-             (emit-steps-loop (cdr nodes) nmap claimed pmap pw-map
+             (emit-steps-loop (cdr nodes) nmap claimed pmap pw-map cuda-p
                               (fx+ step-idx 1) k-idx (cons st steps-acc) kernels-acc
                               (fx+ launches 1))))))))
 
@@ -1595,10 +1613,9 @@
                        (plan (make-fusedplan g (list st) (gr/graph-op-count g) 1 nil)))
                   (cons plan (cat "CPU_FUSED " (str rows) " " (str cols) " " (string-join code " ")))))))))))
 
-  ;; Optimizes an MlGraph, fuses RMSNorm/Softmax/pointwise patterns into verified Alien-S-GPU kernels.
-  (def fuse-graph ((g gr/MlGraph)) -> (pair sym any)
-    (let* ((opt-g (gr/graph-optimize g))
-           (nodes (gr/mlgraph-nodes opt-g))
+  ;; Fuses the optimized graph and retains the op count from before backend-specific rewrites.
+  (def- fuse-optimized-graph ((opt-g gr/MlGraph) (cuda-p bool) (unfused i64)) -> (pair sym any)
+    (let* ((nodes (gr/mlgraph-nodes opt-g))
            (n-total (length nodes))
            (nmap (build-node-vec nodes))
            (counts (build-consumer-counts nodes n-total))
@@ -1612,7 +1629,7 @@
            (pw-res (find-pw-clusters-loop nodes users nmap counts out-set claimed1 (map) (car q1) (cdr q1)))
            (claimed2 (nth 0 pw-res))
            (pw-map (nth 1 pw-res))
-           (er (emit-steps-loop nodes nmap claimed2 pmap pw-map 0 0 nil nil 0)))
+           (er (emit-steps-loop nodes nmap claimed2 pmap pw-map cuda-p 0 0 nil nil 0)))
       (if (not (ok-p er))
         er
         (let* ((res (cdr er))
@@ -1621,6 +1638,16 @@
             sr
             (let* ((steps (cdr sr))
                    (kernels (nth 1 res))
-                   (launches (nth 2 res))
-                   (unfused (gr/graph-op-count opt-g)))
-              (ok (make-fusedplan opt-g steps unfused launches kernels)))))))))
+                   (launches (nth 2 res)))
+              (ok (make-fusedplan opt-g steps unfused launches kernels))))))))
+
+  ;; Optimizes and fuses portable RMSNorm, Softmax and pointwise regions of a captured graph.
+  (def fuse-graph ((g gr/MlGraph)) -> (pair sym any)
+    (let ((opt-g (gr/graph-optimize g)))
+      (fuse-optimized-graph opt-g nil (gr/graph-op-count opt-g))))
+
+  ;; CUDA adds native GEMM epilogues when cuBLAS is available and emits fused LayerNorm kernels.
+  (def fuse-graph-cuda ((g gr/MlGraph) (has-cublas bool)) -> (pair sym any)
+    (let* ((opt-g (gr/graph-optimize g))
+           (fused-g (if has-cublas (cr/fuse-cuda-gemm-epilogues opt-g) opt-g)))
+      (fuse-optimized-graph fused-g t (gr/graph-op-count opt-g)))))
