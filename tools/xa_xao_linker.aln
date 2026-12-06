@@ -7571,7 +7571,7 @@
 
 ;; Compute the content-addressed cache path ('xme_<sha256>.xme') for one macro-expanded unit.
 (def xal-xme-path ((cache-dir str) (comp-key str) (idx i64) (src-sha str) (pre-sha str)) -> str
-  (xal-path-join cache-dir (cat "xme_" (xal-sha256-multi-hex (list comp-key "xme3" (str idx) src-sha pre-sha)) ".xme")))
+  (xal-path-join cache-dir (cat "xme_" (xal-sha256-multi-hex (list comp-key "xme4" (str idx) src-sha pre-sha)) ".xme")))
 
 ;; Probe HMAC-authenticated .xme expanded units (skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses.
 (def xal-xme-collect-loop ((fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) pmset (pre-path str) (pre-sha str) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (queued xal-StrSet) (jobs-rev xal-VecList) (entries-rev list)) (!fs-ro !try)
