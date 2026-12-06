@@ -611,6 +611,35 @@ static bool rt_wpack_register(RtState *st, uint64_t src_h, const void *src_ptr, 
     return at >= 0;
 }
 
+/* Retires every live entry of st (of every state when st is NULL) and clears an all-dead table. Session
+ * teardown (rt_cleanup_all) and a fork child's abandoned runtime (alien_ml_rt_lib.c) release theirs here:
+ * the retirement in rt_wpack_register only reaches entries of the registering state, so a destroyed
+ * session's entries otherwise stayed live until a later session reused its RtState address, and in-process
+ * session churn filled the table until every CPU_WPACK failed with ERR_OOM.
+ * An empty registry returns before the lock, like rt_wpack_lookup: every transition of rt_wpack_live to 0
+ * zeroes the table under rt_wpack_mu (here, in rt_wpack_register and in rt_wpack_lookup), so a zero count
+ * means there is nothing to retire and nothing to clear, and a session that never packed weights (every
+ * CUDA session, and every teardown and fork of a process that never called CPU_WPACK) no longer reads and
+ * dirties the 576 KiB of .bss the scan and the memset touch (288 minor faults per call, measured).
+ * The relaxed load cannot miss entries of st: an entry is only created under rt_wpack_mu by a thread of its
+ * own session, which synchronizes with this teardown (the session's pool is shut down and g_ffi_mu is
+ * released and retaken before destroy runs), and the st == NULL caller runs in a fork child whose prepare
+ * handler held g_ffi_mu, alone on the forking thread. Entries of other live sessions are not ours to
+ * retire. */
+static void rt_wpack_release_state(const RtState *st) {
+    if (atomic_load_explicit(&rt_wpack_live, memory_order_relaxed) == 0) return;
+    pthread_mutex_lock(&rt_wpack_mu);
+    for (int i = 0; i < RT_WPACK_CAP; ++i) {
+        RtWPackEnt *e = &rt_wpack_tab[i];
+        if (e->state == 1 && (st == NULL || e->st == st)) {
+            e->state = 2;
+            atomic_fetch_sub_explicit(&rt_wpack_live, 1, memory_order_relaxed);
+        }
+    }
+    if (atomic_load_explicit(&rt_wpack_live, memory_order_relaxed) == 0) memset(rt_wpack_tab, 0, sizeof(rt_wpack_tab));
+    pthread_mutex_unlock(&rt_wpack_mu);
+}
+
 /* Returns the packed bytes registered for source slot src (validated against its pointer, shape,
  * format and auxiliary scale buffer), or NULL. A dead pack handle drops its entry. */
 static const uint8_t *rt_wpack_lookup(RtState *st, const RtSlot *src, int fmt, int64_t n, int64_t k,
