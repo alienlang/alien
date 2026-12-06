@@ -605,8 +605,26 @@
       ((not (fx= (byte bs i) 0)) nil)
       (t (check-zero-loop bs (fx+ i 1) end))))
 
+  ;; Verify declared page uncomp_len matches column type and chunk row count before any decompression.
+  (def- page-ulen-ok-p ((ty s/DwType) (rows i64) (ulen i64)) -> bool
+    (match ty
+      (s/DwI64 (fx= ulen (fxshl rows 3)))
+      (s/DwTsUs (fx= ulen (fxshl rows 3)))
+      ((s/DwDec64 _) (fx= ulen (fxshl rows 3)))
+      (s/DwF64 (fx= ulen (fxshl rows 3)))
+      (s/DwI32 (fx= ulen (fxshl rows 2)))
+      (s/DwDate32 (fx= ulen (fxshl rows 2)))
+      (s/DwF32 (fx= ulen (fxshl rows 2)))
+      (s/DwStrDict (fx= ulen (fxshl rows 2)))
+      (s/DwBool (fx= ulen rows))
+      ((s/DwFixedF32 dim) (fx= ulen (fxshl (fx* rows dim) 2)))
+      (s/DwStrView (fx>= ulen (fxshl (fx+ rows 1) 2)))
+      (s/DwBytes (fx>= ulen (fxshl (fx+ rows 1) 2)))
+      (s/DwListI64 (let ((ob (fxshl (fx+ rows 1) 2))) (and (fx>= ulen ob) (fx= (fxand (fx- ulen ob) 7) 0))))))
+
   ;; Parse npage consecutive 41-byte DwChunkPageMeta records with zero intermediate Result allocations.
   (def- parse-pages-loop ((bs str) (off i64) (rem i64) (data-end i64) (min-off i64)
+                          (col-ty s/DwType) (nullable bool)
                           (row-acc i64) (u-acc i64) (acc (pvec DwChunkPageMeta)))
                           -> (res/Result (tuple (pvec DwChunkPageMeta) i64 i64 i64 i64) s/DwErr)
     (cond
@@ -631,26 +649,36 @@
            ((and (not (fx= pcodec (CODEC-NONE))) (not (fx= pcodec (CODEC-DEFLATE)))
                  (not (fx= pcodec (CODEC-LZ4))))
             (res/Err (s/DwErrCorrupt "unknown per-page codec tag")))
-           ((and (fx> nlen 0) (or (fx< noff 64) (not (dw-bounds-ok-p noff nlen data-end))))
-            (res/Err (s/DwErrCorrupt "null bitmap page out of bounds")))
+           ((and (fx= nlen 0) (or (not (fx= noff 0)) (not (fx= ncrc 0))))
+            (res/Err (s/DwErrCorrupt "non-zero null bitmap metadata with null_len == 0")))
+           ((and (fx> nlen 0) (or (not nullable) (fx< noff 64) (not (dw-bounds-ok-p noff nlen data-end))))
+            (res/Err (s/DwErrCorrupt "null bitmap page invalid or out of bounds")))
            ((or (fx< doff 64) (not (dw-bounds-ok-p doff dlen data-end)))
             (res/Err (s/DwErrCorrupt "data page out of bounds")))
            ((or (fx<= rows 0) (fx> rows (s/DW-VEC-LEN)))
             (res/Err (s/DwErrCorrupt "page chunk rows outside 1..2048")))
            ((and (not is-last) (not (fx= rows (s/DW-VEC-LEN))))
             (res/Err (s/DwErrCorrupt "non-final chunk rows != 2048")))
+           ((and (fx> nlen 0) (not (fx= nlen (fxshl (c/dw-valid-words rows) 3))))
+            (res/Err (s/DwErrCorrupt "null bitmap byte length != valid-words * 8")))
+           ((and (fx= pcodec (CODEC-NONE)) (not (fx= dlen ulen)))
+            (res/Err (s/DwErrCorrupt "CODEC-NONE page data_len != uncomp_len")))
+           ((not (page-ulen-ok-p col-ty rows ulen))
+            (res/Err (s/DwErrCorrupt "page uncomp_len inconsistent with column type and rows")))
            ((and (fx> nlen 0) (fx< noff min-off))
             (res/Err (s/DwErrCorrupt "overlapping null bitmap page range")))
            ((fx< doff after-null)
             (res/Err (s/DwErrCorrupt "overlapping data page range")))
            (t
             (parse-pages-loop bs (fx+ off 41) (fx- rem 1) data-end (fx+ doff dlen)
+                              col-ty nullable
                               (fx+ row-acc rows) (fx+ u-acc (fx+ nlen ulen))
                               (pvec-push acc (make-dwchunkpagemeta noff nlen ncrc doff dlen ulen dcrc rows pcodec)))))))))
 
   ;; Parse one DwColMeta from footer starting at off, enforcing valid enc/codec, non-overlapping ranges & page-sum == uncomp_len.
   (def- parse-col-meta ((bs str) (off i64) (data-end i64) (min-off i64) (expected-rows i64)
-                        (col-ty s/DwType) (trust DwTrustTier)) -> (res/Result (tuple DwColMeta i64 i64) s/DwErr)
+                        (col-ty s/DwType) (nullable bool) (trust DwTrustTier))
+                        -> (res/Result (tuple DwColMeta i64 i64) s/DwErr)
     (if (not (dw-bounds-ok-p off 7 (len bs)))
       (res/Err (s/DwErrCorrupt "truncated col meta"))
       (let* ((enc (byte bs off))
@@ -702,7 +730,7 @@
                        (res/Err (s/DwErrCorrupt "local dict_count exceeds row_count")))
                       (t
                        (let ((min-after-dict (if (fx> dlen 0) (fx+ doff dlen) min-off)))
-                         (match (parse-pages-loop bs (fx+ p2 24) npages data-end min-after-dict 0 dlen (pvec-empty))
+                         (match (parse-pages-loop bs (fx+ p2 24) npages data-end min-after-dict col-ty nullable 0 dlen (pvec-empty))
                            ((res/Err e) (res/Err e))
                            ((res/Ok pres)
                             (cond
@@ -729,8 +757,9 @@
       (if (fx> agg-u (s/DW-MAX-STRIPE-UNCOMP))
         (res/Err (s/DwErrCorrupt "aggregate stripe uncomp_len exceeds 32 MiB"))
         (res/Ok (cons acc off)))
-      (let ((col-ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci))))
-        (match (parse-col-meta bs off data-end min-off nrows col-ty trust)
+      (let* ((cd (pvec-ref (s/dwschema-cols sc) ci))
+             (col-ty (s/dwcoldef-type cd)))
+        (match (parse-col-meta bs off data-end min-off nrows col-ty (s/dwcoldef-nullable cd) trust)
           ((res/Err e) (res/Err e))
           ((res/Ok res3)
            (let* ((cm (vec-ref res3 0))
@@ -805,14 +834,70 @@
                                             (fx+ q 11))))))))))))))))
           (t (res/Err (s/DwErrCorrupt "unknown zone map tag")))))))
 
-  ;; Parse ncols DwZoneMap entries.
-  (def- parse-zones-loop ((bs str) (off i64) (rem i64) (acc (pvec c/DwZoneMap)))
-                         -> (res/Result (pair (pvec c/DwZoneMap) i64) s/DwErr)
-    (if (fx<= rem 0)
+  ;; Validate decoded zone map matches column type, row counts, finite/sorted bounds, and flag domain.
+  (def- zone-valid-for-col-p ((ty s/DwType) (zm c/DwZoneMap) (nrows i64)) -> bool
+    (match ty
+      (s/DwF64
+       (match zm
+         ((c/FltZone mn mx fc nc nanc fl)
+          (let ((tot (fx+ fc (fx+ nc nanc)))
+                (has-inf (not (fx= (fxand fl 48) 0))))
+            (and (fx>= fc 0) (fx>= nc 0) (fx>= nanc 0) (fx>= fl 0) (fx<= fl 127)
+                 (fx<= tot nrows) (or has-inf (fx= tot nrows))
+                 (equal (fx> nanc 0) (not (fx= (fxand fl 64) 0)))
+                 (or (fx= fc 0) (and (s/dw-f64-finite-p mn) (s/dw-f64-finite-p mx) (or (f64< mn mx) (f64= mn mx)))))))
+         (_ nil)))
+      (s/DwF32
+       (match zm
+         ((c/FltZone mn mx fc nc nanc fl)
+          (let ((tot (fx+ fc (fx+ nc nanc)))
+                (has-inf (not (fx= (fxand fl 48) 0))))
+            (and (fx>= fc 0) (fx>= nc 0) (fx>= nanc 0) (fx>= fl 0) (fx<= fl 127)
+                 (fx<= tot nrows) (or has-inf (fx= tot nrows))
+                 (equal (fx> nanc 0) (not (fx= (fxand fl 64) 0)))
+                 (or (fx= fc 0) (and (s/dw-f64-finite-p mn) (s/dw-f64-finite-p mx) (or (f64< mn mx) (f64= mn mx)))))))
+         (_ nil)))
+      (s/DwStrDict
+       (match zm
+         ((c/StrZone _ _ mn mx hm nn nc fl)
+          (and (fx>= nn 0) (fx>= nc 0) (fx= (fx+ nn nc) nrows) (fx>= fl 0) (fx<= fl 7)
+               (or (fx= nn 0) (not hm) (fx<= (s/dw-str-cmp mn mx) 0))))
+         (_ nil)))
+      (s/DwStrView
+       (match zm
+         ((c/StrZone _ _ mn mx hm nn nc fl)
+          (and (fx>= nn 0) (fx>= nc 0) (fx= (fx+ nn nc) nrows) (fx>= fl 0) (fx<= fl 7)
+               (or (fx= nn 0) (not hm) (fx<= (s/dw-str-cmp mn mx) 0))))
+         (_ nil)))
+      (s/DwBytes
+       (match zm
+         ((c/StrZone _ _ mn mx hm nn nc fl)
+          (and (fx>= nn 0) (fx>= nc 0) (fx= (fx+ nn nc) nrows) (fx>= fl 0) (fx<= fl 7)
+               (or (fx= nn 0) (not hm) (fx<= (s/dw-str-cmp mn mx) 0))))
+         (_ nil)))
+      ((s/DwFixedF32 _)
+       (match zm ((c/IntZone mn mx nn nc fl) (and (fx= mn 0) (fx= mx 0) (fx= nn 0) (fx= nc 0) (fx= fl 0))) (_ nil)))
+      (s/DwListI64
+       (match zm ((c/IntZone mn mx nn nc fl) (and (fx= mn 0) (fx= mx 0) (fx= nn 0) (fx= nc 0) (fx= fl 0))) (_ nil)))
+      (_
+       (match zm
+         ((c/IntZone mn mx nn nc fl)
+          (and (fx>= nn 0) (fx>= nc 0) (fx= (fx+ nn nc) nrows) (fx>= fl 0) (fx<= fl 7)
+               (or (fx= nn 0) (<= mn mx))))
+         (_ nil)))))
+
+  ;; Parse ncols DwZoneMap entries validating each zone map against schema column type and stripe row count.
+  (def- parse-zones-loop ((sc s/DwSchema) (bs str) (off i64) (ci i64) (ncols i64) (nrows i64)
+                          (acc (pvec c/DwZoneMap))) -> (res/Result (pair (pvec c/DwZoneMap) i64) s/DwErr)
+    (if (fx>= ci ncols)
       (res/Ok (cons acc off))
       (match (parse-zone-map bs off)
         ((res/Err e) (res/Err e))
-        ((res/Ok pr) (parse-zones-loop bs (cdr pr) (fx- rem 1) (pvec-push acc (car pr)))))))
+        ((res/Ok pr)
+         (let ((col-ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci))))
+           (if (not (zone-valid-for-col-p col-ty (car pr) nrows))
+             (res/Err (s/DwErrCorrupt "invalid or mismatched column zone map in ALNDW1 footer"))
+             (parse-zones-loop sc bs (cdr pr) (fx+ ci 1) ncols nrows (pvec-push acc (car pr)))))))))
 
   ;; Parse ncols optional SBBF blocks enforcing 8 MiB total SBBF stripe cap.
   (def- parse-blooms-loop ((bs str) (off i64) (rem i64) (sbbf-tot i64) (acc (pvec (? c/DwSbbf))))
@@ -891,7 +976,7 @@
                               (match (parse-cmetas-loop sc fstr 8 0 ncols foff 64 nrows trust 0 (pvec-empty))
                                 ((res/Err e) (res/Err e))
                                 ((res/Ok cmpr)
-                                 (match (parse-zones-loop fstr (cdr cmpr) ncols (pvec-empty))
+                                 (match (parse-zones-loop sc fstr (cdr cmpr) 0 ncols nrows (pvec-empty))
                                    ((res/Err e) (res/Err e))
                                    ((res/Ok zmpr)
                                     (match (parse-blooms-loop fstr (cdr zmpr) ncols 0 (pvec-empty))
@@ -946,7 +1031,9 @@
                   (cond
                     ((or (fx<= nrows 0) (fx> nrows (s/DW-STRIPE-ROWS)))
                      (res/Err (s/DwErrCorrupt "row_count outside 1..65536")))
-                    ((or (fx< foff 64) (not (fx= (fx+ foff flen-hdr) (fx- flen 16))))
+                    ((or (fx< foff 64)
+                         (not (dw-bounds-ok-p foff flen-hdr (fx- flen 16)))
+                         (not (fx= (fx+ foff flen-hdr) (fx- flen 16))))
                      (res/Err (s/DwErrCorrupt "footer range mismatch")))
                     ((not (fx= (bytes-crc32c fstr 0 flen-hdr) fcrc-trl))
                      (res/Err (s/DwErrCorrupt "footer CRC32C mismatch")))
@@ -959,7 +1046,7 @@
                           (match (parse-cmetas-loop sc fstr 8 0 ncols foff 64 nrows trust 0 (pvec-empty))
                             ((res/Err e) (res/Err e))
                             ((res/Ok cmpr)
-                             (match (parse-zones-loop fstr (cdr cmpr) ncols (pvec-empty))
+                             (match (parse-zones-loop sc fstr (cdr cmpr) 0 ncols nrows (pvec-empty))
                                ((res/Err e) (res/Err e))
                                ((res/Ok zmpr)
                                 (match (parse-blooms-loop fstr (cdr zmpr) ncols 0 (pvec-empty))
@@ -976,15 +1063,19 @@
   (def- decode-local-dict ((tb i64-vec) (bs str) (cm DwColMeta)) -> (res/Result (pvec str) s/DwErr)
     (let ((doff (dwcolmeta-dict-off cm))
           (dlen (dwcolmeta-dict-len cm)))
-      (if (not (fx= (dw-crc32c-slice tb bs doff (fx+ doff dlen)) (dwcolmeta-dict-crc cm)))
-        (res/Err (s/DwErrCorrupt "dict CRC32C mismatch"))
-        (let ((dbs (sub bs doff (fx+ doff dlen))))
-          (match (dw-read-u32 dbs 0)
-            ((res/Err e) (res/Err e))
-            ((res/Ok cnt)
-             (if (not (fx= cnt (dwcolmeta-dict-count cm)))
-               (res/Err (s/DwErrCorrupt "dict entry count mismatch"))
-               (decode-dict-entries dbs 4 cnt (pvec-empty) (make-map)))))))))
+      (cond
+        ((not (dw-bounds-ok-p doff dlen (len bs)))
+         (res/Err (s/DwErrInvalidArg "stripe handle missing dictionary payload bytes")))
+        ((not (fx= (dw-crc32c-slice tb bs doff (fx+ doff dlen)) (dwcolmeta-dict-crc cm)))
+         (res/Err (s/DwErrCorrupt "dict CRC32C mismatch")))
+        (t
+         (let ((dbs (sub bs doff (fx+ doff dlen))))
+           (match (dw-read-u32 dbs 0)
+             ((res/Err e) (res/Err e))
+             ((res/Ok cnt)
+              (if (not (fx= cnt (dwcolmeta-dict-count cm)))
+                (res/Err (s/DwErrCorrupt "dict entry count mismatch"))
+                (decode-dict-entries dbs 4 cnt (pvec-empty) (make-map))))))))))
 
   ;; Read cnt length-prefixed unique strings from dict payload dbs.
   (def- decode-dict-entries ((dbs str) (off i64) (rem i64) (acc (pvec str)) (seen (map str bool)))
@@ -1205,6 +1296,10 @@
                     (dlen (dwchunkpagemeta-data-len pm))
                     (ulen (dwchunkpagemeta-uncomp-len pm)))
                (cond
+                 ((or (fx= (len bs) 0)
+                      (not (dw-bounds-ok-p doff dlen (len bs)))
+                      (and (fx> nlen 0) (not (dw-bounds-ok-p noff nlen (len bs)))))
+                  (res/Err (s/DwErrInvalidArg "stripe handle has no attached payload bytes for page decode")))
                  ((and (fx> nlen 0) (not (s/dwcoldef-nullable cd)))
                   (res/Err (s/DwErrCorrupt "null bitmap present on NotNull column")))
                  ((and (fx> nlen 0) (not (fx= nlen (fxshl (c/dw-valid-words rows) 3))))
@@ -1621,6 +1716,7 @@
     (cond
       ((not (fx= (len bs) 32)) (res/Err (s/DwErrCorrupt "TABLE_META != 32 bytes")))
       ((not (equal (sub bs 0 8) "ALNDWTM1")) (res/Err (s/DwErrCorrupt "bad TABLE_META magic")))
+      ((not (check-zero-loop bs 20 28)) (res/Err (s/DwErrCorrupt "non-zero reserved TABLE_META bytes")))
       ((not (fx= (dw-crc32c (sub bs 0 28)) (bytes-u32-at bs 28)))
        (res/Err (s/DwErrCorrupt "TABLE_META CRC32C mismatch")))
       (t
@@ -1643,6 +1739,7 @@
     (cond
       ((not (fx= (len bs) 64)) (res/Err (s/DwErrCorrupt "CURRENT != 64 bytes")))
       ((not (equal (sub bs 0 8) "ALNDWCR1")) (res/Err (s/DwErrCorrupt "bad CURRENT magic")))
+      ((not (check-zero-loop bs 16 60)) (res/Err (s/DwErrCorrupt "non-zero reserved CURRENT bytes")))
       ((not (fx= (dw-crc32c (sub bs 0 60)) (bytes-u32-at bs 60)))
        (res/Err (s/DwErrCorrupt "CURRENT CRC32C mismatch")))
       (t (dw-read-u56 bs 8))))

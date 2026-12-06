@@ -134,37 +134,43 @@
   (def- htap-durable-loop ((dst HtapDurableSt)) -> i64 (!fs !fs-ro !io !actors !try)
     (match (recv)
       ((HtapPushTx tx rp)
-       (let ((t0 (sys-time-ns)))
+       (let* ((t0 (sys-time-ns))
+              (prev-tx (dbdw/htapview-last-tx-id (htapdurablest-view dst))))
          (match (dbdw/htap-apply-cdc-tx (htapdurablest-view dst) tx)
            ((res/Err e)
             (let ((_s (send rp (HtapErrMsg (err-str e)))))
               (htap-durable-loop dst)))
            ((res/Ok v1)
-            (let* ((dt (fx- (sys-time-ns) t0))
-                   (pt (fx+ (htapdurablest-pending-txs dst) 1))
-                   (dst1 (make-htapdurablest
-                           (htapdurablest-warehouse-dir dst)
-                           (htapdurablest-tdir dst)
-                           v1
-                           (htapdurablest-source-id dst)
-                           (htapdurablest-incarnation dst)
-                           (htapdurablest-manifest-ver dst)
-                           pt
-                           (htapdurablest-flush-every dst)
-                           (htapdurablest-total-flushes dst)
-                           dt))
-                   (fe (htapdurablest-flush-every dst1)))
-              (if (and (fx> fe 0) (fx>= pt fe))
-                (match (flush-durable-m2 dst1)
-                  ((res/Err msg)
-                   ;; Roll back to dst on auto-flush failure so caller retries never double-apply tx!
-                   (let ((_s (send rp (HtapErrMsg msg))))
-                     (htap-durable-loop dst)))
-                  ((res/Ok dst2)
-                   (let ((_s (send rp (HtapOkTx (dbdw/htapview-last-tx-id (htapdurablest-view dst2))))))
-                     (htap-durable-loop dst2))))
-                (let ((_s (send rp (HtapOkTx (dbdw/htapview-last-tx-id v1)))))
-                  (htap-durable-loop dst1))))))))
+            (let ((new-tx (dbdw/htapview-last-tx-id v1)))
+              (if (fx= new-tx prev-tx)
+                ;; Idempotent duplicate/already-applied tx: do NOT bump pending-txs or trigger spurious flush!
+                (let ((_s (send rp (HtapOkTx new-tx))))
+                  (htap-durable-loop dst))
+                (let* ((dt (fx- (sys-time-ns) t0))
+                       (pt (fx+ (htapdurablest-pending-txs dst) 1))
+                       (dst1 (make-htapdurablest
+                               (htapdurablest-warehouse-dir dst)
+                               (htapdurablest-tdir dst)
+                               v1
+                               (htapdurablest-source-id dst)
+                               (htapdurablest-incarnation dst)
+                               (htapdurablest-manifest-ver dst)
+                               pt
+                               (htapdurablest-flush-every dst)
+                               (htapdurablest-total-flushes dst)
+                               dt))
+                       (fe (htapdurablest-flush-every dst1)))
+                  (if (and (fx> fe 0) (fx>= pt fe))
+                    (match (flush-durable-m2 dst1)
+                      ((res/Err msg)
+                       ;; Roll back to dst on auto-flush failure so caller retries never double-apply tx!
+                       (let ((_s (send rp (HtapErrMsg msg))))
+                         (htap-durable-loop dst)))
+                      ((res/Ok dst2)
+                       (let ((_s (send rp (HtapOkTx (dbdw/htapview-last-tx-id (htapdurablest-view dst2))))))
+                         (htap-durable-loop dst2))))
+                    (let ((_s (send rp (HtapOkTx new-tx))))
+                      (htap-durable-loop dst1))))))))))
       ((HtapFlushNow rp)
        (match (flush-durable-m2 dst)
          ((res/Err msg)
@@ -203,76 +209,120 @@
          0))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 4. Public Start & Typed RPC Client API
+  ;; 4. Public Start & Mailbox-Isolated Typed RPC Client API
   ;; ---------------------------------------------------------------------------
 
+  ;; Private tagged envelope pairing an ephemeral proxy PID with its single DwHtapReply.
+  (struct DurableHtapBox
+    (wp (pid DwHtapReply))
+    (rep DwHtapReply))
+
+  ;; Ephemeral one-shot proxy actor isolating each durable HTAP RPC mailbox with a bounded timeout.
+  (def- durable-rpc-worker ((caller (pid DurableHtapBox)) (timeout-ms i64)) -> bool (!actors)
+    (let* ((me (self))
+           (rep (recv-match
+                  ((HtapOkTx txid) (HtapOkTx txid))
+                  ((HtapOkVer ver) (HtapOkVer ver))
+                  ((HtapOkAgg rows) (HtapOkAgg rows))
+                  ((HtapOkCnt cnt) (HtapOkCnt cnt))
+                  ((HtapOkStats st) (HtapOkStats st))
+                  ((HtapErrMsg msg) (HtapErrMsg msg))
+                  ((:after timeout-ms) (HtapErrMsg "htap durable actor request timeout"))))
+           (_s (send caller (make-durablehtapbox me rep))))
+      t))
+
+  ;; Await the single DwHtapReply forwarded by ephemeral proxy wp without disturbing unrelated mailbox messages.
+  (def- durable-rpc-await ((wp (pid DwHtapReply))) -> DwHtapReply (!actors)
+    (recv-match
+      ((DurableHtapBox p rep) :when (equal p wp) rep)))
+
+  ;; Guarded existence probe on tdir so EACCES/ELOOP returns DwErrIo instead of raising.
+  (def- safe-tdir-exists ((tdir str)) -> (res/Result bool s/DwErr) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> bool (not (null (sys-stat tdir))))))
+      ((res/Ok ex) (res/Ok ex))
+      ((res/Err msg) (res/Err (s/DwErrIo (cat "stat failed on HTAP table dir: " msg))))))
+
   ;; Bootstrap a durable Zero-ETL AlienDB HTAP CDC actor backed by an ALNDWC1 LOCK-MODE-M2 table.
-  ;; Creates the table + commits the baseline snapshot if absent, or attaches to existing head manifest!
+  ;; Validates table-name, lineage (source-id/incarnation >= 1), and flush-every >= 0 before touching disk!
   (def dw-htap-durable-start ((warehouse-dir str) (table-name str) (snap dbst/DbSnap) (table-id i64)
                               (source-id i64) (incarnation i64) (flush-every i64))
                               -> (res/Result (pid DwHtapCmd) s/DwErr) (!fs !fs-ro !io !actors !try)
-    (match (dbdw/htap-open snap table-id)
-      ((res/Err e) (res/Err e))
-      ((res/Ok view0)
-       (let* ((tdir (pjoin warehouse-dir table-name))
-              (tbl0 (dbdw/htapview-dw-table view0))
-              (sc (c/dwtable-schema tbl0))
-              (init-res
-                (if (null (sys-stat tdir))
-                  (match (st/dw-create-table! warehouse-dir table-name sc (f/LOCK-MODE-M2))
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok _)
-                     (st/dw-commit-cdc-delta!
-                       warehouse-dir tdir (f/LOCK-MODE-M2) 0 (c/dwtable-stripes tbl0) (pvec-empty)
-                       (f/CODEC-LZ4) t source-id incarnation (dbdw/htapview-last-tx-id view0))))
-                  (match (st/dw-open-head-manifest tdir (f/LOCK-MODE-M2))
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok m)
-                     (let ((hv (f/dwmanifest-version m))
-                           (vtx (dbdw/htapview-last-tx-id view0)))
-                       (cond
-                         ;; H-R1: ALWAYS check schema equality FIRST (even when hv == 0)!
-                         ((not (s/dw-schema-eq sc (f/dwmanifest-schema m)))
-                          (res/Err (s/DwErrSchemaMismatch "persisted HTAP table schema differs from AlienDB snapshot")))
-                         ;; Recover empty v_0 (crash between create and baseline) by committing baseline now!
-                         ((fx= hv 0)
-                          (st/dw-commit-cdc-compact!
-                            warehouse-dir tdir (f/LOCK-MODE-M2) 0 (c/dwtable-stripes tbl0)
-                            (f/CODEC-LZ4) t source-id incarnation vtx))
-                         ((or (not (fx= (f/dwmanifest-source-id m) source-id))
-                              (not (fx= (f/dwmanifest-incarnation m) incarnation)))
-                          (res/Err (s/DwErrConflict "persisted HTAP table (source_id, incarnation) lineage mismatch")))
-                         ((fx< vtx (f/dwmanifest-last-tx-id m))
-                          (res/Err (s/DwErrConflict "AlienDB snapshot tx_id is behind persisted HTAP manifest last_tx_id")))
-                         ((fx> vtx (f/dwmanifest-last-tx-id m))
-                          (st/dw-commit-cdc-compact!
-                            warehouse-dir tdir (f/LOCK-MODE-M2) hv (c/dwtable-stripes tbl0)
-                            (f/CODEC-LZ4) t source-id incarnation vtx))
-                         (t (res/Ok hv)))))))))
-         (match init-res
-           ((res/Err e) (res/Err e))
-           ((res/Ok ver0)
-            (let* ((st0 (make-htapdurablest warehouse-dir tdir view0 source-id incarnation ver0
-                                            0 flush-every 0 0))
-                   (apid (spawn (lambda ((init HtapDurableSt)) -> i64
-                                  (htap-durable-loop init))
-                                (list st0))))
-              (res/Ok apid))))))))
+    (cond
+      ((not (st/dw-valid-table-name-p table-name))
+       (res/Err (s/DwErrInvalidArg (cat "invalid HTAP table name: " table-name))))
+      ((or (fx< source-id 1) (fx> source-id (s/DW-U56-MAX)))
+       (res/Err (s/DwErrInvalidArg "HTAP source-id must be in 1..2^56-1")))
+      ((or (fx< incarnation 1) (fx> incarnation (s/DW-U56-MAX)))
+       (res/Err (s/DwErrInvalidArg "HTAP incarnation must be in 1..2^56-1")))
+      ((fx< flush-every 0)
+       (res/Err (s/DwErrInvalidArg "HTAP flush-every must be >= 0")))
+      (t
+       (match (dbdw/htap-open snap table-id)
+         ((res/Err e) (res/Err e))
+         ((res/Ok view0)
+          (let* ((tdir (pjoin warehouse-dir table-name))
+                 (tbl0 (dbdw/htapview-dw-table view0))
+                 (sc (c/dwtable-schema tbl0))
+                 (init-res
+                   (match (safe-tdir-exists tdir)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok exists-p)
+                      (if (not exists-p)
+                        (match (st/dw-create-table! warehouse-dir table-name sc (f/LOCK-MODE-M2))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok _)
+                           (st/dw-commit-cdc-delta!
+                             warehouse-dir tdir (f/LOCK-MODE-M2) 0 (c/dwtable-stripes tbl0) (pvec-empty)
+                             (f/CODEC-LZ4) t source-id incarnation (dbdw/htapview-last-tx-id view0))))
+                        (match (st/dw-open-head-manifest tdir (f/LOCK-MODE-M2))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok m)
+                           (let ((hv (f/dwmanifest-version m))
+                                 (vtx (dbdw/htapview-last-tx-id view0)))
+                             (cond
+                               ;; H-R1: ALWAYS check schema equality FIRST (even when hv == 0)!
+                               ((not (s/dw-schema-eq sc (f/dwmanifest-schema m)))
+                                (res/Err (s/DwErrSchemaMismatch "persisted HTAP table schema differs from AlienDB snapshot")))
+                               ;; Recover empty v_0 (crash between create and baseline) by committing baseline now!
+                               ((fx= hv 0)
+                                (st/dw-commit-cdc-compact!
+                                  warehouse-dir tdir (f/LOCK-MODE-M2) 0 (c/dwtable-stripes tbl0)
+                                  (f/CODEC-LZ4) t source-id incarnation vtx))
+                               ((or (not (fx= (f/dwmanifest-source-id m) source-id))
+                                    (not (fx= (f/dwmanifest-incarnation m) incarnation)))
+                                (res/Err (s/DwErrConflict "persisted HTAP table (source_id, incarnation) lineage mismatch")))
+                               ((fx< vtx (f/dwmanifest-last-tx-id m))
+                                (res/Err (s/DwErrConflict "AlienDB snapshot tx_id is behind persisted HTAP manifest last_tx_id")))
+                               ((or (fx> vtx (f/dwmanifest-last-tx-id m))
+                                    (fx> (pvec-len (f/dwmanifest-deletes m)) 0))
+                                (st/dw-commit-cdc-compact!
+                                  warehouse-dir tdir (f/LOCK-MODE-M2) hv (c/dwtable-stripes tbl0)
+                                  (f/CODEC-LZ4) t source-id incarnation vtx))
+                               (t (res/Ok hv)))))))))))
+            (match init-res
+              ((res/Err e) (res/Err e))
+              ((res/Ok ver0)
+               (let* ((st0 (make-htapdurablest warehouse-dir tdir view0 source-id incarnation ver0
+                                               0 flush-every 0 0))
+                      (apid (spawn (lambda ((init HtapDurableSt)) -> i64
+                                     (htap-durable-loop init))
+                                   (list st0))))
+                 (res/Ok apid))))))))))
 
   ;; Push a committed AlienDB DwCdcTx into the live HTAP actor (returning new visible tx_id).
   (def dw-htap-durable-push-tx ((apid (pid DwHtapCmd)) (tx dwb/DwCdcTx)) -> (res/Result i64 str) (!actors)
-    (let* ((me (self))
-           (_s (send apid (HtapPushTx tx me))))
-      (match (recv)
+    (let* ((wp (spawn durable-rpc-worker (list (self) 10000)))
+           (_s (send apid (HtapPushTx tx wp))))
+      (match (durable-rpc-await wp)
         ((HtapOkTx txid) (res/Ok txid))
         ((HtapErrMsg msg) (res/Err msg))
         (_ (res/Err "unexpected reply from HTAP actor")))))
 
   ;; Force an immediate crash-safe ALNDWC1 M2 checkpoint & compaction, returning new manifest version.
   (def dw-htap-durable-flush ((apid (pid DwHtapCmd))) -> (res/Result i64 str) (!actors)
-    (let* ((me (self))
-           (_s (send apid (HtapFlushNow me))))
-      (match (recv)
+    (let* ((wp (spawn durable-rpc-worker (list (self) 15000)))
+           (_s (send apid (HtapFlushNow wp))))
+      (match (durable-rpc-await wp)
         ((HtapOkVer ver) (res/Ok ver))
         ((HtapErrMsg msg) (res/Err msg))
         (_ (res/Err "unexpected reply from HTAP actor")))))
@@ -280,9 +330,9 @@
   ;; Execute a live merge-on-read vectorized GROUP BY SUM query against the HTAP actor.
   (def dw-htap-durable-query-agg ((apid (pid DwHtapCmd)) (group-col i64) (val-col i64))
                                  -> (res/Result (list (pair s/DwVal s/DwVal)) str) (!actors)
-    (let* ((me (self))
-           (_s (send apid (HtapQueryAgg group-col val-col me))))
-      (match (recv)
+    (let* ((wp (spawn durable-rpc-worker (list (self) 15000)))
+           (_s (send apid (HtapQueryAgg group-col val-col wp))))
+      (match (durable-rpc-await wp)
         ((HtapOkAgg rows) (res/Ok rows))
         ((HtapErrMsg msg) (res/Err msg))
         (_ (res/Err "unexpected reply from HTAP actor")))))
@@ -290,27 +340,27 @@
   ;; Execute a live merge-on-read vectorized filtered COUNT query against the HTAP actor.
   (def dw-htap-durable-query-count ((apid (pid DwHtapCmd)) (filter-col i64) (lo i64) (hi i64))
                                    -> (res/Result i64 str) (!actors)
-    (let* ((me (self))
-           (_s (send apid (HtapQueryCount filter-col lo hi me))))
-      (match (recv)
+    (let* ((wp (spawn durable-rpc-worker (list (self) 15000)))
+           (_s (send apid (HtapQueryCount filter-col lo hi wp))))
+      (match (durable-rpc-await wp)
         ((HtapOkCnt cnt) (res/Ok cnt))
         ((HtapErrMsg msg) (res/Err msg))
         (_ (res/Err "unexpected reply from HTAP actor")))))
 
   ;; Query live telemetry & durability watermarks of the HTAP actor.
   (def dw-htap-durable-stats ((apid (pid DwHtapCmd))) -> (res/Result DwHtapStats str) (!actors)
-    (let* ((me (self))
-           (_s (send apid (HtapGetStats me))))
-      (match (recv)
+    (let* ((wp (spawn durable-rpc-worker (list (self) 5000)))
+           (_s (send apid (HtapGetStats wp))))
+      (match (durable-rpc-await wp)
         ((HtapOkStats st) (res/Ok st))
         ((HtapErrMsg msg) (res/Err msg))
         (_ (res/Err "unexpected reply from HTAP actor")))))
 
   ;; Gracefully stop the durable HTAP CDC actor, returning its last durable manifest version.
   (def dw-htap-durable-stop ((apid (pid DwHtapCmd))) -> (res/Result i64 str) (!actors)
-    (let* ((me (self))
-           (_s (send apid (HtapStop me))))
-      (match (recv)
+    (let* ((wp (spawn durable-rpc-worker (list (self) 5000)))
+           (_s (send apid (HtapStop wp))))
+      (match (durable-rpc-await wp)
         ((HtapOkVer ver) (res/Ok ver))
         ((HtapErrMsg msg) (res/Err msg))
         (_ (res/Err "unexpected reply from HTAP actor"))))))
