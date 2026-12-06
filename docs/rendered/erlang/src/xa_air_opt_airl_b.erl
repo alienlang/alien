@@ -62,6 +62,7 @@ xa_air_opt_gvn_nonbarrier_fast_p(Op) ->
                                     (Op =:= "l.fdiv") orelse
                                     (Op =:= "l.fsqrt") orelse
                                     (Op =:= "l.fma") orelse
+                                    (Op =:= "l.fmsub") orelse
                                     (Op =:= "l.fcmp"));
                                 false -> case (C2 =:= 103) of
                                     true -> ((Op =:= "l.gt") orelse (Op =:= "l.ge"));

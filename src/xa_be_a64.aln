@@ -942,6 +942,26 @@
     ;; (ldr-rq qt xn xm s) / (str-rq qt xn xm s): 128-bit register-offset load/store, LSL #4 when s = 1.
     (ldr-rq (xa-be-a64-ldst-reg-word 1021339648 a1 a2 a3 a4))
     (str-rq (xa-be-a64-ldst-reg-word 1017145344 a1 a2 a3 a4))
+    ;; ARMv8.1-A LSE atomics: (op rs rt rn), encoding rm=rs, rn=rn, rd=rt.
+    (casal-x (xa-be-a64-dproc2-word 3370187776 a2 a3 a1))
+    (casal-w (xa-be-a64-dproc2-word 2296445952 a2 a3 a1))
+    (casal-h (xa-be-a64-dproc2-word 1222704128 a2 a3 a1))
+    (casal-b (xa-be-a64-dproc2-word 148962304 a2 a3 a1))
+    (ldaddal-x (xa-be-a64-dproc2-word 4175429632 a2 a3 a1))
+    (ldaddal-w (xa-be-a64-dproc2-word 3101687808 a2 a3 a1))
+    (ldaddal-h (xa-be-a64-dproc2-word 2027945984 a2 a3 a1))
+    (ldaddal-b (xa-be-a64-dproc2-word 954204160 a2 a3 a1))
+    (swpal-x (xa-be-a64-dproc2-word 4175462400 a2 a3 a1))
+    (swpal-w (xa-be-a64-dproc2-word 3101720576 a2 a3 a1))
+    (swpal-h (xa-be-a64-dproc2-word 2027978752 a2 a3 a1))
+    (swpal-b (xa-be-a64-dproc2-word 954236928 a2 a3 a1))
+    (ldsetal-x (xa-be-a64-dproc2-word 4175441920 a2 a3 a1))
+    (ldsetal-w (xa-be-a64-dproc2-word 3101700096 a2 a3 a1))
+    (ldclral-x (xa-be-a64-dproc2-word 4175433728 a2 a3 a1))
+    (ldclral-w (xa-be-a64-dproc2-word 3101691904 a2 a3 a1))
+    ;; Scalar FP fused multiply-subtract: (fmsub-{d,s} rd rn rm ra) computes ra - rn * rm.
+    (fmsub-d (xa-be-a64-dproc3-word 524320768 a1 a2 a3 a4))
+    (fmsub-s (xa-be-a64-dproc3-word 520126464 a1 a2 a3 a4))
     (else (error (cat "Unknown AArch64 opcode: " (str op))))))
 
 ;;; Smart AArch64 instruction emitter helpers (imm64, bitmask, add/sub-off, load/store-off)

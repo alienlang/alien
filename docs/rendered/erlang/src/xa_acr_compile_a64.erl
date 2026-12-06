@@ -1115,7 +1115,10 @@ xa_acr_compile_user_forms_a64(Forms, O2P, PreemptP) ->
             case al_null(al_nth(0, Ver)) of
                 true -> error(("acr-compile-a64: optional AIR verification failed: " ++ xa_be_a64_join_errs(al_nth(1, Ver))));
                 false ->
-                    Cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(Lmod1), Cmod0b),
+                    Cmod0p = xa_be_a64_cmod_with_lse(
+                        xa_air_preintern_data_loop(xa_air_mod_data(Lmod1), Cmod0b),
+                        xa_be_a64_cli_lse_p()
+                    ),
                     FSp = xa_air_split_top_fn(UserLfuncs, TopFn, xa_cmod_xcmfuns(Cmod0p), nil, nil),
                     RaTgt = xa_air_ra_target_a64(),
                     SvM = xa_be_a64_compute_sv_lbls(UserLfuncs, FnLblMap),
@@ -1344,7 +1347,7 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
         true,
         true,
         O2P,
-        xa_mt_opts_mk(Td1, true, LibP1, Pfx, nil, nil)
+        xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(Td1, true, LibP1, Pfx, nil, nil), xa_be_a64_cli_lse_p())
     ),
     TopFn = al_nth(0, S1),
     FnLblMap0 = al_nth(1, S1),

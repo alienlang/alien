@@ -1033,7 +1033,7 @@ export function xaAcrCompileUserFormsA64(forms: unknown, o2P: unknown, preemptP:
     if ((nth(0n, ver) === null)) {
       throw new Error(("acr-compile-a64: optional AIR verification failed: " + xaBeA64JoinErrs(nth(1n, ver))));
     } else {
-      const cmod0p = xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b);
+      const cmod0p = xaBeA64CmodWithLse(xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b), xaBeA64CliLseP());
       const fSp = xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmod0p), null, null);
       const raTgt = xaAirRaTargetA64();
       const svM = xaBeA64ComputeSvLbls(userLfuncs, fnLblMap);
@@ -1245,7 +1245,14 @@ export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
   const pthreadP = (al_truthy(appleP) ? appleP : androidP);
   const libP1 = (al_truthy(libP) ? libP : xaTgtIosP(td1));
   const pfx = (stringp(libPfx) ? libPfx : "");
-  const s1 = xaAirM4bStage1UserMt(forms, "all", true, true, o2P, xaMtOptsMk(td1, true, libP1, pfx, null, null));
+  const s1 = xaAirM4bStage1UserMt(
+    forms,
+    "all",
+    true,
+    true,
+    o2P,
+    xaBeA64MtOptsWithLse(xaMtOptsMk(td1, true, libP1, pfx, null, null), xaBeA64CliLseP())
+  );
   const topFn = nth(0n, s1);
   const fnLblMap0 = nth(1n, s1);
   const cmod0b = nth(2n, s1);

@@ -2038,6 +2038,78 @@ function xaBeA64InstWordG3(op, a1, a2, a3, a4) {
     {
       return xaBeA64LdstRegWord(1017145344n, a1, a2, a3, a4);
     }
+    case sym("casal-x"):
+    {
+      return xaBeA64Dproc2Word(3370187776n, a2, a3, a1);
+    }
+    case sym("casal-w"):
+    {
+      return xaBeA64Dproc2Word(2296445952n, a2, a3, a1);
+    }
+    case sym("casal-h"):
+    {
+      return xaBeA64Dproc2Word(1222704128n, a2, a3, a1);
+    }
+    case sym("casal-b"):
+    {
+      return xaBeA64Dproc2Word(148962304n, a2, a3, a1);
+    }
+    case sym("ldaddal-x"):
+    {
+      return xaBeA64Dproc2Word(4175429632n, a2, a3, a1);
+    }
+    case sym("ldaddal-w"):
+    {
+      return xaBeA64Dproc2Word(3101687808n, a2, a3, a1);
+    }
+    case sym("ldaddal-h"):
+    {
+      return xaBeA64Dproc2Word(2027945984n, a2, a3, a1);
+    }
+    case sym("ldaddal-b"):
+    {
+      return xaBeA64Dproc2Word(954204160n, a2, a3, a1);
+    }
+    case sym("swpal-x"):
+    {
+      return xaBeA64Dproc2Word(4175462400n, a2, a3, a1);
+    }
+    case sym("swpal-w"):
+    {
+      return xaBeA64Dproc2Word(3101720576n, a2, a3, a1);
+    }
+    case sym("swpal-h"):
+    {
+      return xaBeA64Dproc2Word(2027978752n, a2, a3, a1);
+    }
+    case sym("swpal-b"):
+    {
+      return xaBeA64Dproc2Word(954236928n, a2, a3, a1);
+    }
+    case sym("ldsetal-x"):
+    {
+      return xaBeA64Dproc2Word(4175441920n, a2, a3, a1);
+    }
+    case sym("ldsetal-w"):
+    {
+      return xaBeA64Dproc2Word(3101700096n, a2, a3, a1);
+    }
+    case sym("ldclral-x"):
+    {
+      return xaBeA64Dproc2Word(4175433728n, a2, a3, a1);
+    }
+    case sym("ldclral-w"):
+    {
+      return xaBeA64Dproc2Word(3101691904n, a2, a3, a1);
+    }
+    case sym("fmsub-d"):
+    {
+      return xaBeA64Dproc3Word(524320768n, a1, a2, a3, a4);
+    }
+    case sym("fmsub-s"):
+    {
+      return xaBeA64Dproc3Word(520126464n, a1, a2, a3, a4);
+    }
     default:
     {
       throw new Error(("Unknown AArch64 opcode: " + al_str(op)));
