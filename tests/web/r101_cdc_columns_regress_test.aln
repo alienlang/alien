@@ -81,12 +81,6 @@
     ((ObsBatch s _ _) :when (fx= s sid) nil)
     ((:after 20000) nil)))
 
-;; Consume sid's CdcGap(shard, last, target) if one arrives within 500 ms (t either way).
-(def- maybe-gap ((sid i64) (shard i64) (last i64) (target i64)) -> bool !actors
-  (recv-match
-    ((ObsGap s sh ls tgt) :when (and (fx= s sid) (fx= sh shard) (fx= ls last) (fx= tgt target)) t)
-    ((:after 500) t)))
-
 ;; True when no observation for sid arrives within ms.
 (def- quiet ((sid i64) (ms i64)) -> bool !actors
   (recv-match
@@ -141,11 +135,11 @@
          ;; X resumes at tx 6 (prev 5) for both from the saved baselines: a batch, not a spurious gap.
          (_px2 (pub brk (shard-x) 6))
          (x-resume (and (want-batch 1 (shard-x) 6) (want-batch 2 (shard-x) 6)))
-         ;; Y: subscriber 1 resumes at 11 from its acked baseline. Subscriber 2 (still behind) may be gapped again at
-         ;; once, and its stale resync ack at 10 must re-advertise target 11: it never silently skips tx 11.
+         ;; Y: subscriber 1 resumes at 11 from its acked baseline. Subscriber 2 (still behind) keeps its pending gap
+         ;; across the eviction, so tx 11 only raises its target, and its stale resync ack at 10 re-advertises target
+         ;; 11: it never silently skips tx 11.
          (_py2 (pub brk (shard-y) 11))
          (y-resume (want-batch 1 (shard-y) 11))
-         (_g2 (maybe-gap 2 (shard-y) 0 11))
          (_r2 (send (car b) (CtlResync (shard-y) 10)))
          (y-regap (want-gap 2 (shard-y) 10 11))
          ;; 511 more subscribers grow the table to its 1,024-slot capacity with every column still allocated.
