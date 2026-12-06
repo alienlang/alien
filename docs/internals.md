@@ -244,7 +244,7 @@ Alien has no mutable variables and no mutable globals. Because user values are s
 
 - Lowered user code emits **zero heap write barriers**; the few runtime routines that store into possibly-old objects use the `l.store.wb` barrier (`rt_rem_slot`).
 - Post-initialization constant globals are moved into **immortal read-only memory** (`0` static const roots scanned during GC). When deep-copying into the perm heap (e.g. AOT `--gc-size 65536` fallback or JIT constant freezing), [`rt_w1s_freeze_val_nolock`](../src/xa_air_rt_w1_sys.aln#L3054) walks graphs iteratively with an explicit worklist and tail-continuation in O(1) native stack (no recursion depth cap).
-- A top-level `--jit-aln` unit builds its quote and bigint constants in the main heap at init; if the process is already multicore (parallel compile), [`rt_w2s_jit_init_freeze`](../src/xa_air_rt_w2_sb.aln#L3512) freezes them into the perm heap before top-level forms run, and otherwise the first `rt_w2p_enter_multicore` freezes them followed by one forced major GC (with `xa-try`'s `sandbox == 3` temporarily cleared across freeze and GC) so no actor, pool worker, or future can hold a constant that a main-thread GC moves.
+- A top-level `--jit-aln` unit builds its quote and bigint constants in the main heap at init; if the process is already multicore (parallel compile), [`rt_w2s_jit_init_freeze`](../src/xa_air_rt_w2_sb.aln#L1891) freezes them into the perm heap before top-level forms run, and otherwise the first `rt_w2p_enter_multicore` freezes them followed by one forced major GC (with `xa-try`'s `sandbox == 3` temporarily cleared across freeze and GC) so no actor, pool worker, or future can hold a constant that a main-thread GC moves.
 
 ### Adaptive 2-Generation Cheney GC & Per-Thread Nurseries
 
