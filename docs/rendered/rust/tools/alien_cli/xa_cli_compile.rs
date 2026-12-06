@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 111 fns, 0 structs | 57 effectful]
+// [Alien pure view (rust) | 130 fns, 0 structs | 61 effectful]
 // effects: sys-exec=14
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -276,6 +276,253 @@ fn xac_a64_lse_flag(opts: XacOpts) -> Val {
     }
 }
 
+/// Argument S-expression of `xa-compile-air-m4b-elf-dbg` (`-g`): the `*-full-prof` arguments followed by the
+/// `xac-debug-spec` source description.
+pub fn xac_air_dbg_args(opts: XacOpts, spec: String) -> String {
+    let full = xac_air_full_prof_args(opts);
+    concat((&full[0..al_wrap((full.len() - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */), " ", spec, ")")
+}
+
+/// Why `-g` cannot serve these build options (M0 covers x86-64 Linux static ELF and objects), or nil when it can or
+/// was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
+pub fn xac_debug_info_err(opts: XacOpts) -> Val {
+    let bad_map = xac_debug_bad_map(opts.get("debug-prefix-map-rev"));
+    if ((!opts.get("debug-prefix-map-rev").is_none()) && opts.get("debug-info").is_none()) {
+        "--debug-prefix-map requires -g"
+    } else if (!bad_map.is_none()) {
+        concat("--debug-prefix-map expects OLD=NEW with a non-empty OLD, got: ", bad_map)
+    } else if opts.get("debug-info").is_none() {
+        None
+    } else if al_truthy(&(xac_non_x64_target_p(opts))) {
+        concat("-g is not supported for --target ", opts.get("target"), " yet (x86-64 Linux only, see docs/DEBUG-INFO.md)")
+    } else if al_truthy(&(opts.get("acr"))) {
+        "-g is not supported with --acr yet"
+    } else if (al_truthy(&(opts.get("xao-cache"))) || al_truthy(&(opts.get("auto-xao")))) {
+        "-g is not supported with --xao-cache or --auto-xao yet"
+    } else {
+        None
+    }
+}
+
+/// The first `--debug-prefix-map` value without an `=` after a non-empty OLD, or nil.
+pub fn xac_debug_bad_map(vals: Val) -> Val {
+    if vals.is_none() {
+        None
+    } else if (string_find(head(vals), "=", 0) <= 0) {
+        head(vals)
+    } else {
+        xac_debug_bad_map(tail(vals))
+    }
+}
+
+/// `(mode . message)` when `-g` or `--debug-prefix-map` reaches a mode that builds no binary or object (render, lean,
+/// verify, the JIT, the daemons, fmt, emit-air ...), which would otherwise drop it silently; nil when none applies.
+pub fn xac_debug_info_mode_err(opts: XacOpts) -> Val {
+    let nc = xac_active_non_compile_flag(opts);
+    if ((!nc.is_none()) &&
+        (al_truthy(&(opts.get("debug-info"))) || (!opts.get("debug-prefix-map-rev").is_none()))) {
+        cons(
+            "cli",
+            concat((if al_truthy(&(opts.get("debug-info"))) { "-g" } else { "--debug-prefix-map" }), " cannot be combined with ", nc, " (debug info is only produced by builds)")
+        )
+    } else {
+        None
+    }
+}
+
+/// `(old . new)` pairs of the `--debug-prefix-map OLD=NEW` values, in command-line order, a relative OLD made
+/// absolute against the working directory `cwd` (the debug info only holds absolute paths; the compiler normalizes
+/// `.` and `..` segments when it matches).
+pub fn xac_debug_maps(cwd: String, rev: Val, acc: Val) -> Val {
+    if rev.is_none() {
+        acc
+    } else {
+        let v = head(rev);
+        let e = string_find(v, "=", 0);
+        xac_debug_maps(cwd, tail(rev), cons(
+            cons(
+                xac_caller_path(cwd, (&v[0..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+                (&v[al_wrap((e + 1))..v.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            ),
+            acc
+        ))
+    }
+}
+
+/// Absolute forms of `paths` against `cwd`.
+pub fn xac_abs_paths(cwd: String, paths: XacStrlist, acc: XacStrlist) -> XacStrlist {
+    if paths.is_none() {
+        reverse(acc)
+    } else {
+        xac_abs_paths(cwd, tail(paths), cons(xac_caller_path(cwd, head(paths)), acc))
+    }
+}
+
+/// Paths of the modules an entry file imports (after the entry itself, without duplicates), or nil when it has none.
+// !caps: (!fs-ro !exec !try)
+pub fn xac_debug_import_paths(opts: XacOpts, cwd: String, entry: String) -> XacStrlist {
+    let r = xa_try(
+        (|| {
+            xac_resolve_entry_deps_ex(opts, entry, true)
+        })
+    );
+    if (al_eq(al_at(r, 0), sym("ok")) && pairp(al_at(r, 1)) && al_eq(head(al_at(r, 1)), sym("mods"))) {
+        xac_debug_pair_paths(cwd, tail(al_at(r, 1)), entry, None)
+    } else {
+        None
+    }
+}
+
+/// Absolute paths of `(path . source)` pairs, skipping `entry`.
+pub fn xac_debug_pair_paths(cwd: String, pairs: Val, entry: String, acc: XacStrlist) -> XacStrlist {
+    if pairs.is_none() {
+        reverse(acc)
+    } else {
+        let p = xac_caller_path(cwd, head(head(pairs)));
+        xac_debug_pair_paths(cwd, tail(pairs), entry, (if (p == entry) { acc } else { cons(p, acc) }))
+    }
+}
+
+/// Insert string `s` into the ascending list `xs`.
+pub fn xac_str_insert(s: String, xs: XacStrlist) -> XacStrlist {
+    if xs.is_none() {
+        vec![s]
+    } else if al_truthy(&(xac_str_lt_p(s, head(xs), 0))) {
+        cons(s, xs)
+    } else {
+        cons(head(xs), xac_str_insert(s, tail(xs)))
+    }
+}
+
+/// Byte-wise lexicographic `a < b` from index `i`.
+pub fn xac_str_lt_p(a: String, b: String, i: i64) -> bool {
+    if (i >= b.len()) {
+        None
+    } else if (i >= a.len()) {
+        true
+    } else if (al_at(a, i) < al_at(b, i)) {
+        true
+    } else if (al_at(a, i) > al_at(b, i)) {
+        None
+    } else {
+        xac_str_lt_p(a, b, al_wrap((i + 1)))
+    }
+}
+
+/// Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
+/// shards, plus `xa_comp_mod.aln` (trampolines).
+pub fn xac_debug_rt_names(names: Val, acc: XacStrlist) -> XacStrlist {
+    if names.is_none() {
+        acc
+    } else {
+        let n = head(names);
+        xac_debug_rt_names(tail(names), if (stringp(n) &&
+                al_truthy(&(xac_str_ends_with_p(n, ".aln"))) &&
+                ((n == "xa_comp_mod.aln") ||
+                    (al_truthy(&(xac_starts_with_p(n, "xa_air_rt"))) && (string_find(n, "_tmpl", 0) < 0)))) {
+            xac_str_insert(n, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Runtime sources for `-g` line info as `(checkout-root . paths)`: those of `<checkout>/src` when the compiler is
+/// `<checkout>/build/...`, else `(nil)` (runtime routines are then lined to a pseudo file).
+// !caps: (!fs-ro !try)
+pub fn xac_debug_rt_sources(cwd: String, compiler: String) -> Val {
+    let root = xac_dirname(xac_dirname(xac_caller_path(cwd, compiler)));
+    let src = xac_path_join(root, "src");
+    let r = xa_try(
+        (|| {
+            sys_readdir(src)
+        })
+    );
+    if (al_eq(al_at(r, 0), sym("ok")) && pairp(al_at(r, 1))) {
+        cons(root, xac_abs_paths(src, xac_debug_rt_names(al_at(r, 1), None), None))
+    } else {
+        vec![None]
+    }
+}
+
+/// Alien list literal of strings.
+pub fn xac_lisp_str_list(xs: XacStrlist, acc: XacStrlist) -> String {
+    if xs.is_none() {
+        concat("(", bytes_concat(reverse(acc)), ")")
+    } else {
+        xac_lisp_str_list(tail(xs), cons(concat((if acc.is_none() { "" } else { " " }), xac_lisp_str(head(xs))), acc))
+    }
+}
+
+/// `-g` source description `(comp-dir program-sources runtime-sources prefix-maps runtime-root)`: the original entry
+/// file (not its bundle or macro-expanded copy) and its imports, or the manifest's files, then the runtime sources,
+/// the `--debug-prefix-map` pairs and the checkout root the runtime sources are named relative to.
+// !caps: (!fs-ro !exec !try)
+pub fn xac_debug_parts(opts: XacOpts, compiler: String) -> Vec<Val> {
+    let cwd = al_or(xac_current_dir(), || "/");
+    let man = opts.get("manifest");
+    let entry = xac_caller_path(cwd, al_or(xac_orig_label(opts, "file"), || (if al_truthy(&(man)) { man } else { "" })));
+    let prog = if al_truthy(&(man)) {
+        xac_abs_paths(cwd, xac_manifest_dup_paths(read_file(man), 0, xac_dirname(man), None), None)
+    } else {
+        cons(entry, xac_debug_import_paths(opts, cwd, entry))
+    };
+    let rt = xac_debug_rt_sources(cwd, compiler);
+    vec![cwd, prog, tail(rt), xac_debug_maps(cwd, opts.get("debug-prefix-map-rev"), None), head(rt)]
+}
+
+/// Alien list literal of `(old . new)` string pairs.
+pub fn xac_lisp_pair_list(ps: Val, acc: XacStrlist) -> String {
+    if ps.is_none() {
+        concat("(", bytes_concat(reverse(acc)), ")")
+    } else {
+        xac_lisp_pair_list(tail(ps), cons(
+            concat((if acc.is_none() { "" } else { " " }), "(", xac_lisp_str(head(head(ps))), " . ", xac_lisp_str(tail(head(ps))), ")"),
+            acc
+        ))
+    }
+}
+
+/// The `-g` source description as the Alien source text `xa-compile-air-m4b-elf-dbg` takes.
+// !caps: (!fs-ro !exec !try)
+pub fn xac_debug_spec(opts: XacOpts, compiler: String) -> String {
+    let p = xac_debug_parts(opts, compiler);
+    concat("(", xac_lisp_str(nth(0, p)), " ", xac_lisp_str_list(nth(1, p), None), " ", xac_lisp_str_list(nth(2, p), None), " ", xac_lisp_pair_list(nth(3, p), None), " ", (if (nth(4, p)).is_none() { "nil" } else { xac_lisp_str(nth(4, p)) }), ")")
+}
+
+/// Push the `-g` source description as `xa-compile-air-obj-cli` flags onto the reversed argv `acc` (unchanged for
+/// nil): `--debug-comp-dir`, `--debug-src`, `--debug-rt` and `--debug-map` per entry, and `--debug-rt-root`.
+pub fn xac_debug_obj_flags(parts: Val, acc: XacStrlist) -> XacStrlist {
+    if parts.is_none() {
+        acc
+    } else {
+        let a1 = xac_debug_push_each("--debug-rt", nth(2, parts), xac_debug_push_each("--debug-src", nth(1, parts), cons(nth(0, parts), cons("--debug-comp-dir", acc))));
+        xac_push_opt_kv(
+            xac_debug_push_each("--debug-map", xac_debug_map_strs(nth(3, parts), None), a1),
+            "--debug-rt-root",
+            nth(4, parts)
+        )
+    }
+}
+
+/// `OLD=NEW` strings of `(old . new)` pairs, in order.
+pub fn xac_debug_map_strs(ps: Val, acc: XacStrlist) -> XacStrlist {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        xac_debug_map_strs(tail(ps), cons(concat(head(head(ps)), "=", tail(head(ps))), acc))
+    }
+}
+
+/// Push `flag path` for every path onto the reversed argv `acc`.
+pub fn xac_debug_push_each(flag: String, paths: XacStrlist, acc: XacStrlist) -> XacStrlist {
+    if paths.is_none() {
+        acc
+    } else {
+        xac_debug_push_each(flag, tail(paths), cons(head(paths), cons(flag, acc)))
+    }
+}
+
 /// Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
 /// the `*-full-prof` entry with the flag argument list.
 // !caps: !exec
@@ -313,7 +560,12 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
             let base = (if (al_truthy(&(is_a64)) && al_truthy(&(coop))) { "xa-acr-compile-a64-elf-coop-packed" } else { (if (al_truthy(&(is_a64)) && al_truthy(&(o2))) { "xa-acr-compile-a64-elf-o2-packed" } else { (if al_truthy(&(is_a64)) { "xa-acr-compile-a64-elf-packed" } else { (if al_truthy(&(coop)) { "xa-acr-compile-elf-coop-packed" } else { (if al_truthy(&(o2)) { "xa-acr-compile-elf-o2-packed" } else { "xa-acr-compile-elf-packed" }) }) }) }) });
             let entry = (if al_truthy(&(opts.get("acr-rt-qos"))) { xac_acr_rt_qos_entry(base) } else { base });
             append(vec![compiler, "--call", entry], in_flags, tail_2)
-        } } else { (if al_truthy(&(use_full)) { append(
+        } } else { (if al_truthy(&(opts.get("debug-spec"))) { append(
+            vec![compiler, "--call", "xa-compile-air-m4b-elf-dbg"],
+            in_flags,
+            vec!["--args", xac_air_dbg_args(opts, opts.get("debug-spec"))],
+            tail_2
+        ) } else { (if al_truthy(&(use_full)) { append(
             vec![
                 compiler,
                 "--call",
@@ -350,7 +602,7 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
             ],
             in_flags,
             tail_2
-        ) }) }) });
+        ) }) }) }) });
         sys_exec(cmd, "")
     }
 }
@@ -358,7 +610,11 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
 /// Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size.
 // !caps: (!io !fs !exec !try)
 pub fn xac_build_elf_as(opts: XacOpts, compiler: String, bin_path: String, bname: String, t0: i64, emit_ok: bool) -> i64 {
-    let ex = xac_run_elf_compile(opts, compiler, bin_path);
+    let ex = xac_run_elf_compile(if al_truthy(&(opts.get("debug-info"))) {
+        map_put(opts, "debug-spec", xac_debug_spec(opts, compiler))
+    } else {
+        opts
+    }, compiler, bin_path);
     let rc = nth(0, ex);
     let out = nth(1, ex);
     let err = nth(2, ex);
@@ -403,7 +659,10 @@ pub fn xac_fast_eligible_p(opts: XacOpts) -> bool {
                         opts.get("emit-air-l").is_none() &&
                         (
                             opts.get("xao-cache").is_none() &&
-                            (opts.get("gc-size").is_none() && opts.get("profile").is_none())
+                            (
+                                opts.get("gc-size").is_none() &&
+                                (opts.get("profile").is_none() && opts.get("debug-info").is_none())
+                            )
                         )
                     )
                 )
@@ -704,7 +963,7 @@ pub fn xac_stock_obj_compile_argv(opts: XacOpts, compiler: String, obj_path: Str
     } else {
         xac_push_opt_kv(r10a, "--file", opts.get("file"))
     };
-    reverse(r11)
+    reverse(xac_debug_obj_flags(opts.get("debug-parts"), r11))
 }
 
 /// Prefix each item in a reversed list with pfx in original CLI order (e.g. "-L" or "-l").
@@ -1052,7 +1311,11 @@ fn xac_do_compile_obj_at(opts: XacOpts, compiler: String, t0: i64) -> i64 {
                 tmp_dir(xac_build_staging_dir(dest))(),
                 {
                     let staged_obj = xac_path_join(tmp_dir, xac_staged_obj_name(opts));
-                    let cmd = xac_obj_compile_argv(opts, compiler, staged_obj);
+                    let cmd = xac_obj_compile_argv(if al_truthy(&(opts.get("debug-info"))) {
+                        map_put(opts, "debug-parts", xac_debug_parts(opts, compiler))
+                    } else {
+                        opts
+                    }, compiler, staged_obj);
                     let ex = sys_exec(cmd, "");
                     let rc = nth(0, ex);
                     let out = nth(1, ex);
@@ -2253,6 +2516,8 @@ fn xac_do_compile_st(opts: XacOpts, self_dir: String, t0: i64, cached_file_st: V
     };
     if (al_truthy(&(opts.get("sandbox"))) || al_truthy(&(opts.get("safe-jit")))) {
         xac_err_opts(opts, "cli", "--sandbox and --safe-jit require --jit-aln <path>", 1, t0)
+    } else if (!xac_debug_info_err(opts).is_none()) {
+        xac_err_opts(opts, "cli", xac_debug_info_err(opts), 1, t0)
     } else if (file_p.is_none() && man_p.is_none()) {
         xac_err_opts(
             opts,

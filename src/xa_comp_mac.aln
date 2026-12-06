@@ -10,8 +10,8 @@
 ;; Generic list of `(a . b)` pairs for compiler-analysis association tables.
 (type (xa-comp-ana-pair-list a b) (list (pair a b)))
 
-;; Constructs the 26-field compiler module state (hot/cold code streams, label counter, and 23-slot metadata vector).
-(def make-xa-cmod (xcmcode xcmcold xcmid xcmfuns xcmfunord xcmglobs xcmglobord xcmtops xcmlams xcmsyms xcmsymord xcmstrs xcmstrord xcmbigs xcmbigord xcmquos xcmdata xcminline xcmlocals xcmexports xcmfixparams xcmprof xcmobjpfx xcmpure xcmo2 xcmqlbls)
+;; Constructs the 27-field compiler module state (hot/cold code streams, label counter, and 24-slot metadata vector).
+(def make-xa-cmod (xcmcode xcmcold xcmid xcmfuns xcmfunord xcmglobs xcmglobord xcmtops xcmlams xcmsyms xcmsymord xcmstrs xcmstrord xcmbigs xcmbigord xcmquos xcmdata xcminline xcmlocals xcmexports xcmfixparams xcmprof xcmobjpfx xcmpure xcmo2 xcmqlbls xcmdbg)
   (cons
     xcmcode
     (cons
@@ -40,9 +40,9 @@
           xcmprof
           xcmobjpfx
           xcmpure
-          xcmo2 xcmqlbls)))))
+          xcmo2 xcmqlbls xcmdbg)))))
 
-;; Functionally replaces the 23-slot metadata vector of an xa-cmod while keeping its hot/cold code lists and id counter.
+;; Functionally replaces the 24-slot metadata vector of an xa-cmod while keeping its hot/cold code lists and id counter.
 (def xa-cmod-with-v (mod nv)
   (let* ((r1 (cdr mod))
          (r2 (cdr r1)))
@@ -359,7 +359,7 @@
            (expr (if (null hit) (list (cdr f) mvar) (cdr hit))))
       (xa-upd-build-args (cdr fields) mvar kvmap (cons expr acc)))))
 
-;; Canonical ordered keyword-to-accessor table for all 26 `xa-cmod` fields, driving `xa-cmod-upd`.
+;; Canonical ordered keyword-to-accessor table for all 27 `xa-cmod` fields, driving `xa-cmod-upd`.
 (def xa-cmod-fields-alist ()
   (list
     (cons ":code" 'xa-cmod-xcmcode) (cons ":cold" 'xa-cmod-xcmcold)
@@ -374,7 +374,7 @@
     (cons ":locals" 'xa-cmod-xcmlocals) (cons ":exports" 'xa-cmod-xcmexports)
     (cons ":fixparams" 'xa-cmod-xcmfixparams) (cons ":prof" 'xa-cmod-xcmprof)
     (cons ":objpfx" 'xa-cmod-xcmobjpfx) (cons ":pure" 'xa-cmod-xcmpure)
-    (cons ":o2" 'xa-cmod-xcmo2) (cons ":qlbls" 'xa-cmod-xcmqlbls)))
+    (cons ":o2" 'xa-cmod-xcmo2) (cons ":qlbls" 'xa-cmod-xcmqlbls) (cons ":dbg" 'xa-cmod-xcmdbg)))
 
 ;; Canonical ordered keyword-to-accessor table for all 14 `xa-fnctx` fields, driving `xa-fnctx-upd`.
 (def xa-fnctx-fields-alist ()
@@ -463,7 +463,7 @@
 
 ;; Initializes a fresh empty `xa-cmod` with label counter 1, `--pure` enabled by default, and empty tables.
 (def xa-cmod-new ()
-  (make-xa-cmod nil nil 1 nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil "" t nil nil))
+  (make-xa-cmod nil nil 1 nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil "" t nil nil nil))
 
 ;; Allocates the next monotonic integer id from `xa-cmod` in O(1) without copying the 23-slot metadata vector.
 (def xa-cmod-next-id (mod)
@@ -12421,6 +12421,9 @@
 
 ;; Returns the module's AIR quote-label table (metadata slot 22): `vec` data label -> list of `(payload . quote-id)`.
 (def xa-cmod-xcmqlbls (item) (at (cdr (cdr (cdr item))) 22))
+
+;; Returns the `-g` debug-info request (nil, or t when the ELF finisher must hand back its layout for DWARF).
+(def xa-cmod-xcmdbg (item) (at (cdr (cdr (cdr item))) 23))
 
 ;; Finds the quote id recorded for the data entry whose payload object is `payload` (identity, not contents).
 (def xa-cmod-qlbl-find (ents payload)
