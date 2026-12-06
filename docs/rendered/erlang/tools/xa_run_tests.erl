@@ -2772,6 +2772,8 @@ xrt_fmt_check_bench_files() ->
         "bench/peg/run.aln",
         "bench/scicomp/run.aln",
         "bench/scicomp/bench_scicomp.aln",
+        "bench/sparse_direct/run.aln",
+        "bench/sparse_direct/alien_arm.aln",
         "bench/fem/run.aln",
         "bench/fem/alien.aln",
         "bench/cfd/run.aln",
@@ -2862,6 +2864,8 @@ xrt_fmt_check_test_files() ->
         "tests/exp_cfd_test.aln",
         "tests/exp_cfd_edge_test.aln",
         "tests/exp_cfd_ns_regress_test.aln",
+        "tests/exp_sparse_direct_test.aln",
+        "tests/exp_sparse_direct_edge_test.aln",
         "tests/exp_bzip2_xz_test.aln",
         "tests/exp_bzip2_xz_edge_test.aln",
         "tests/run_exp_bzip2_xz_oracle.aln",
@@ -4037,6 +4041,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-scicomp-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["scicomp"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-sparse-direct-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["sparse_direct"]),
             EnvS,
             Wd,
             nil
