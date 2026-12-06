@@ -210,7 +210,29 @@
               (cons (st/st-frame (cat "{\"__metadata__\":{\"k\\u00e9\":\"\\ud83d\\ude00\\n\"}," (tj "w" "U8" "[2]" "[0,2]") "}")
                                  "ab")
                     "w:U8:2:0:2"))
-        (cons "metadata_only" (cons (st/st-frame "{\"__metadata__\":{}}" "") ""))))
+        (cons "metadata_only" (cons (st/st-frame "{\"__metadata__\":{}}" "") ""))
+        (cons "encoded_edges"
+              (cons (str (cdr (st/st-encode-raw (list (list "r8" "U8" (list 1 1 1 1 1 1 1 1) "a")
+                                                      (list (s/repeat "n" 4096) "U8" (list 2) "bc")))))
+                    (cat "r8:U8:1x1x1x1x1x1x1x1:0:1 " (s/repeat "n" 4096) ":U8:2:1:3")))))
+
+;; Entry sets the native loader refuses: st-encode-raw must return Err, never a malformed image (R87).
+(def- bad-encodes () -> (list any)
+  (list (list (list "w" "F32" (list 2147483648 1073741824) ""))
+        (list (list "w" "U8" (list 4294967296 4294967296 16) ""))
+        (list (list "w" "F32" (list -1 -4) (s/repeat "a" 16)))
+        (list (list "w" "U8" (list 1 1 1 1 1 1 1 1 1) "a"))
+        (list (list "w" "U8" (list 1) "a") (list "w" "U8" (list 1) "b"))
+        (list (list "__metadata__" "U8" (list 1) "a"))
+        (list (list (cat "a" (bytes-byte 0) "b") "U8" (list 1) "a"))
+        (list (list (cat "w" (bytes-byte 255)) "U8" (list 1) "a"))
+        (list (list (s/repeat "n" 4097) "U8" (list 1) "a"))
+        (list (list "w" "U8" (list "1") "a"))
+        (list (list "w" "U8" (list 1.0) "a"))))
+
+;; True when st-encode-raw returns Err for every entry set.
+(def- all-err ((sets (list any))) -> bool
+  (or (null sets) (and (eq (car (st/st-encode-raw (car sets))) 'err) (all-err (cdr sets)))))
 
 ;; Pure checks of the Alien writer: dtype sizes, shape specs, token encoding, framing and alignment.
 (def- pure-checks () -> i64 !io
@@ -226,6 +248,8 @@
                           "st-shape-spec")
                  (verdict (equal (st/st-pct-encode "a b/%:") "a%20b/%25%3A") "st-pct-encode escapes non-token bytes")
                  (verdict (eq (car bad) 'err) "st-encode-raw rejects a payload that does not match dtype x shape")
+                 (verdict (all-err (bad-encodes))
+                          "st-encode-raw rejects wrapped/negative shapes, rank 9, non-integer dims and loader-refused names")
                  (verdict (and (eq (car enc) 'ok) (fx= (fxmod (fx+ 8 hlen) 8) 0) (fx= (len img) (fx+ 8 (fx+ hlen 43)))
                                (s/starts-with (sub img 8 (len img)) "{\"__metadata__\":{\"format\":\"pt\"}"))
                           "st-encode-raw frames an 8-byte aligned image"))
