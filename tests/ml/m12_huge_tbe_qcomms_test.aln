@@ -1220,7 +1220,8 @@
              (rank (s/parse-int-strict (cli-flag-or argv "--rank" "0")))
              (world (s/parse-int-strict (cli-flag-or argv "--world" "2")))
              (port (s/parse-int-strict (cli-flag-or argv "--port" "19800")))
-             (rt-bin (cli-flag-or argv "--rt-bin" "ext/ml/build/alien-ml-rt"))
+             (rt-flag (cli-flag-or argv "--rt-bin" ""))
+             (rt-bin (if (fx> (len rt-flag) 0) rt-flag (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil))))
              (out-path (cli-flag-or argv "--out" "")))
         (cond
           ((equal scenario "qcomms-a2a") (run-worker-qcomms-a2a! rank world port rt-bin out-path))
