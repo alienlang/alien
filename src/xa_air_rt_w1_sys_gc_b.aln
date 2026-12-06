@@ -824,19 +824,10 @@
                               (store i64 op 0 (or (ptr->i64 to_p) 1))
                               (store i64 (i64->ptr sb) 0 (or (ptr->i64 to_p) tg))
                               (set! to_p (ptr+ to_p ctot))))))
-                      (if (and (== tg 2) (!= sbin_tab 0))
-                        (if (== (and (load i64 (i64->ptr obj) 0) 248) 144)
-                          (let ((m i64 (- obj 16))
-                                (slen i64 (load i64 (i64->ptr sbin_tab) 8))
-                                (sep i64 (+ sbin_tab 16))
-                                (si i64 0))
-                            (while (< si slen)
-                              (let ((soff i64 (shl si 4)))
-                                (if (== (load i64 (i64->ptr sep) soff) m)
-                                  (progn
-                                    (store i64 (i64->ptr sep) (+ soff 8) 1)
-                                    (break))))
-                              (set! si (+ si 1))))))))))
+                      (if (and (!= sbin_tab 0) (or (== tg 2) (== tg 5)))
+                        (let ((hdr i64 (load i64 (i64->ptr obj) 0)))
+                          (if (or (!= (and hdr 4) 0) (== (and hdr 248) 144))
+                            (call-void "rt_w1s_sbin_mark_in" sbin_tab (- obj 16)))))))))
               (set! sb (+ sb 8)))))
         (ret (ptr->i64 to_p))))
     (routine "rt_w1s_gc_scan_obj_2gen" ((p i64) (ns i64) (ne i64) (os i64) (oe i64) (to_slot i64) (is_maj i64)) -> (i64)
@@ -1464,6 +1455,21 @@
 ;; Part 11 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: 2 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-b-part-11 ()
   '(
+    ;; Permanent roots cannot depend on a TC's slab hold. Memoize the copy under rt_perm_lock,
+    ;; without writing a forwarding header into a leaf that other threads may still read.
+    (routine "rt_w1s_freeze_xf_leaf" ((v i64) (obj i64) (hdr i64)) -> (i64 i64)
+      (attrs noguard)
+      (let* ((sz i64 (shr hdr 8))
+             (saved i64 (+ obj sz))
+             (existing i64 (load i64 (i64->ptr saved) 0)))
+        (if (!= existing 0) (ret existing 0))
+        (let-mv ((dst i64) (err i64)) (call "rt_w1s_perm_alloc_grow_try_nolock" sz)
+          (if (!= err 0) (ret v err))
+          (memcpy (i64->ptr dst) (i64->ptr obj) sz)
+          (store i64 (i64->ptr dst) 0 (and hdr -5))
+          (let ((out i64 (or dst (and v 7))))
+            (store i64 (i64->ptr saved) 0 out)
+            (ret out 0)))))
     ;; Shallow-copy one nursery/old-gen value into perm heap without recursing (caller holds rt_perm_lock and tc+432 bit 0).
     ;; Returns (frozen_v, status_or_dst): 0 = no child scan needed (immediate/perm/forwarded/leaf), 1 = perm OOB,
     ;; 2 = perm OOM, otherwise the 8-byte-aligned perm-heap address `dst` whose pointer slots still need scanning.
@@ -1475,8 +1481,10 @@
         (let ((obj i64 (- v tg)))
           (if (not (or (u< (- obj ns) nsz) (u< (- obj os) osz)))
             (progn
-              (if (and (== tg 2) (== (and (load i64 (i64->ptr obj) 0) 248) 144))
-                (xadd i64 (i64->ptr (- obj 16)) 8 1))
+              (if (or (== tg 2) (== tg 5))
+                (let ((hdr i64 (load i64 (i64->ptr obj) 0)))
+                  (if (!= (and hdr 4) 0) (tailcall "rt_w1s_freeze_xf_leaf" v obj hdr))
+                  (if (== (and hdr 248) 144) (xadd i64 (i64->ptr (- obj 16)) 8 1))))
               (ret v 0)))
           (let ((hdr i64 (load i64 (i64->ptr obj) 0)))
             (if (!= (and hdr 1) 0)
@@ -1668,10 +1676,12 @@
                (oe i64 (tc-load old-end))
                (osz i64 (if (and (!= os 0) (u> oe os)) (- oe os) 0)))
           (if (not (or (u< (- obj ns) nsz) (u< (- obj os) osz)))
-            (progn
-              (if (and (== tg 2) (== (and (load i64 (i64->ptr obj) 0) 248) 144))
-                (xadd i64 (i64->ptr (- obj 16)) 8 1))
-              (ret v)))
+            (let ((hdr i64 (load i64 (i64->ptr obj) 0)))
+              (if (not (and (or (== tg 2) (== tg 5)) (!= (and hdr 4) 0)))
+                (progn
+                  (if (and (== tg 2) (== (and hdr 248) 144))
+                    (xadd i64 (i64->ptr (- obj 16)) 8 1))
+                  (ret v)))))
           (let ((hdr i64 (load i64 (i64->ptr obj) 0)))
             (if (!= (and hdr 1) 0)
               (ret (or (- hdr 1) tg))))
