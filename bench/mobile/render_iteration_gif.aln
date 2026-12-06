@@ -5,6 +5,8 @@
 ;;;
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib bench/mobile/render_iteration_gif.aln --check
+;;;   build/alien-run --lib-dir lib bench/mobile/render_iteration_gif.aln --combine \
+;;;       [--top <ios.gif>] [--bottom <android.gif>] [--out <combined.gif>] [--step <N>]
 ;;;   build/alien-run --lib-dir lib bench/mobile/render_iteration_gif.aln \
 ;;;       [--frames-ios <dir>] [--timings-ios <json>] \
 ;;;       [--frames-android <dir>] [--timings-android <json>]
@@ -49,7 +51,7 @@
         (progn
           (print "[FAIL] render_iteration_gif: no C compiler (clang/cc/gcc) found")
           nil)
-        (let* ((argv (list cc "-std=c11" "-O2" "-Wall" "-Wextra"
+        (let* ((argv (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                            "bench/mobile/render_iteration_gif.c" "-lz" "-lm" "-o" bin))
                (res (sh/exec-cmd argv "")))
           (if (= (at res 0) 0)
@@ -88,13 +90,15 @@
 (def- run-check () -> i64 (!io !fs-ro !try)
   (let* ((ok-ios-g (valid-gif-p "docs/assets/mobile-iteration-ios.gif"))
          (ok-and-g (valid-gif-p "docs/assets/mobile-iteration-android.gif"))
+         (ok-cmb-g (valid-gif-p "docs/assets/mobile-iteration-combined.gif"))
          (ok-ios-j (valid-timings-p "bench/mobile/iteration_timings_ios.json" "\"swiftui\""))
          (ok-and-j (valid-timings-p "bench/mobile/iteration_timings_android.json" "\"native\"")))
     (print (cat "ios gif:      " (if ok-ios-g "OK" "FAIL")))
     (print (cat "android gif:  " (if ok-and-g "OK" "FAIL")))
+    (print (cat "combined gif: " (if ok-cmb-g "OK" "FAIL")))
     (print (cat "ios json:     " (if ok-ios-j "OK" "FAIL")))
     (print (cat "android json: " (if ok-and-j "OK" "FAIL")))
-    (if (and ok-ios-g ok-and-g ok-ios-j ok-and-j) 0 1)))
+    (if (and ok-ios-g ok-and-g ok-cmb-g ok-ios-j ok-and-j) 0 1)))
 
 ;; Parse CLI flag value following flag name, or return fallback when absent.
 (def- arg-val ((args (list str)) (flag str) (fallback str)) -> str
@@ -186,10 +190,38 @@
                               (sync-timings t-and "bench/mobile/iteration_timings_android.json")))))
           (if (and ok-i ok-a (= (run-check) 0)) 0 1)))))
 
-;; CLI entry point: verifies GIFs under --check or re-renders requested platforms.
+;; Combine top (iOS) and bottom (Android) GIFs into one vertically stacked GIF.
+(def- run-combine ((top-gif str) (bot-gif str) (out-gif str) (step str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (if (or (not (sh/file-p top-gif)) (not (sh/file-p bot-gif)))
+      (progn
+        (print (cat "[FAIL] missing source GIF(s): " top-gif " / " bot-gif))
+        1)
+      (sh/with-temp-dir "alien-gif-"
+        (lambda (tmp)
+          (let* ((bin (sh/path-join tmp "render_iteration_gif"))
+                 (built (build-renderer bin)))
+            (if (not built)
+                1
+                (let* ((argv (list bin "--combine" top-gif bot-gif
+                                   "--out" out-gif "--step" step))
+                       (res (sh/exec-cmd argv "")))
+                  (if (= (at res 0) 0)
+                      (progn
+                        (print (s/trim (at res 1)))
+                        (if (valid-gif-p out-gif) 0 1))
+                      (progn
+                        (print (cat "[FAIL] combine gifs: " (at res 2)))
+                        1)))))))))
+
+;; CLI entry point: verifies GIFs under --check, combines, or re-renders platforms.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((args (cdr (sys-argv)))
          (check-only (has-flag-p args "--check"))
+         (do-combine (has-flag-p args "--combine"))
+         (top-gif (arg-val args "--top" "docs/assets/mobile-iteration-ios.gif"))
+         (bot-gif (arg-val args "--bottom" "docs/assets/mobile-iteration-android.gif"))
+         (out-gif (arg-val args "--out" "docs/assets/mobile-iteration-combined.gif"))
+         (step (arg-val args "--step" "2"))
          (frames-ios (arg-val args "--frames-ios" ""))
          (frames-and (arg-val args "--frames-android" ""))
          (mp4-ios (arg-val args "--mp4-ios" ""))
@@ -199,10 +231,11 @@
          (t-and (arg-val args "--timings-android" "bench/mobile/iteration_timings_android.json")))
     (cond
       (check-only (run-check))
+      (do-combine (run-combine top-gif bot-gif out-gif step))
       ((or (> (len mp4-ios) 0) (> (len mp4-and) 0))
        (render-mp4-all ff-bin mp4-ios t-ios mp4-and t-and))
       ((and (= (len frames-ios) 0) (= (len frames-and) 0))
        (progn
-         (print "usage: render_iteration_gif.aln --check | [--frames-ios DIR] [--frames-android DIR] | [--mp4-ios FILE] [--mp4-android FILE]")
+         (print "usage: render_iteration_gif.aln --check | --combine | [--frames-ios DIR] [--frames-android DIR] | [--mp4-ios FILE] [--mp4-android FILE]")
          2))
       (t (render-all frames-ios t-ios frames-and t-and)))))
