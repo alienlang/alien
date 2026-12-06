@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 21 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 20 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_reactor_unix_routines/0, xa_acr_reactor_tcp_routines/0, xa_acr_reactor_v6_udp_routines/0]).
 
@@ -893,8 +893,6 @@ xa_acr_reactor_tcp_table_routines() ->
                                         [store, i64, ['i64->ptr', ep], 0, gen],
                                         [store, i64, ['i64->ptr', ep], 16, 0],
                                         [store, i64, ['i64->ptr', ep], 24, kind],
-                                        [store, i64, ['i64->ptr', ep], 48, 0],
-                                        [store, i64, ['i64->ptr', ep], 56, 0],
                                         ['call-void', "rt_acr_upb_spill_drop", ep],
                                         ['store-rel', i64, ['i64->ptr', ep], 8, ['+', fd, 1]],
                                         ['set!', h, ['or', i, [shl, gen, 12]]]
@@ -1217,86 +1215,6 @@ xa_acr_reactor_tcp_ref_routines() ->
         ]
     ].
 
-%% Emit the owner-epoch CAS that lib/acr_tls.aln uses to reject stale or handed-off TLS connection states.
-% local
-xa_acr_reactor_tcp_owner_routines() ->
-    [
-        [
-            routine,
-            "rt_acr_tcp_owner_cas",
-            [[fd_val, val], [lane_val, val], [expect_val, val], [new_val, val]],
-            '->',
-            [val],
-            ['call-void', "rt_w1s_chk_cap", 8],
-            [
-                'let',
-                [
-                    [fw, i64, ['val->i64', fd_val]],
-                    [lw, i64, ['val->i64', lane_val]],
-                    [ew, i64, ['val->i64', expect_val]],
-                    [nw, i64, ['val->i64', new_val]]
-                ],
-                ['if', ['!=', ['and', ['or', ['or', fw, ew], nw], 7], 0], [ret, [nil]]],
-                [
-                    'if',
-                    ['==', lw, 8],
-                    [
-                        'if',
-                        ['or', ['>', ew, -16], ['and', ['!=', nw, -8], ['or', ['>', nw, -16], ['!=', nw, ['-', ew, 8]]]]],
-                        [ret, [nil]]
-                    ],
-                    [
-                        'if',
-                        [
-                            'or',
-                            ['and', ['!=', lw, 0], ['!=', lw, 16]],
-                            ['<', ew, 0],
-                            [
-                                'and',
-                                ['!=', nw, -8],
-                                ['not', ['and', ['==', lw, 0], ['==', nw, -16]]],
-                                ['or', ['<', nw, 0], ['!=', nw, ['+', ew, 8]]]
-                            ]
-                        ],
-                        [ret, [nil]]
-                    ]
-                ],
-                [
-                    'let*',
-                    [[th, i64, [sar, fw, 3]], [fd, i64, [call, "rt_acr_tcp_fd_get", th]]],
-                    ['if', ['<', fd, 0], [ret, [nil]]],
-                    [
-                        'let*',
-                        [
-                            [
-                                ep,
-                                i64,
-                                [
-                                    '+',
-                                    ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0],
-                                    [shl, ['and', th, 4095], 6]
-                                ]
-                            ],
-                            [at, i64, ['+', ep, ['if', ['==', lw, 16], 56, 48]]]
-                        ],
-                        [
-                            'if',
-                            ['and', ['==', lw, 16], ['>', ['load-acq', i64, ['i64->ptr', ep], 48], -16]],
-                            [progn, ['call-void', "rt_acr_tcp_fd_put", th], [ret, [nil]]]
-                        ],
-                        [
-                            'let-mv',
-                            [[seen, i64], [ok, b1]],
-                            [cas, i64, ['i64->ptr', at], 0, ew, nw],
-                            ['call-void', "rt_acr_tcp_fd_put", th],
-                            [ret, ['if', ok, [true], [nil]]]
-                        ]
-                    ]
-                ]
-            ]
-        ]
-    ].
-
 %% Emit the connect wait and IPv4 listen variants.
 % local
 xa_acr_reactor_tcp_listen_routines() ->
@@ -1409,6 +1327,7 @@ xa_acr_reactor_tcp_listen_routines() ->
                         [pub, val, [call, "rt_acr_tcp_fd_publish", lfd]]
                     ],
                     ['if', ['==', ['val->i64', pub], 7], [ret, [nil]]],
+                    ['call-void', "rt_acr_upb_accept_register", [sar, ['val->i64', pub], 3], lfd],
                     [tailcall, "rt_b_cons", pub, ['fix-word', [shl, bport, 3]]]
                 ]
             ]
@@ -1569,50 +1488,79 @@ xa_acr_reactor_tcp_accept_routines() ->
                 ],
                 [
                     'let*',
-                    [
-                        [lh, i64, [sar, lw, 3]],
-                        [lfd, i64, [call, "rt_acr_tcp_fd_get", lh]],
-                        [tmo_ms, i64, [sar, tw, 3]],
-                        [deadline, i64, -1],
-                        [cfd, i64, -1]
-                    ],
+                    [[lh, i64, [sar, lw, 3]], [lfd, i64, [call, "rt_acr_tcp_fd_get", lh]], [tmo_ms, i64, [sar, tw, 3]]],
                     ['if', ['<', lfd, 0], [ret, [nil]]],
                     [
-                        while,
-                        ['==', 1, 1],
-                        ['set!', cfd, [sys, accept4, lfd, 0, 0, 526336]],
-                        ['if', ['==', cfd, -4], [continue]],
-                        ['if', ['>=', cfd, 0], [break]],
-                        ['if', ['!=', cfd, -11], [break]],
-                        ['if', ['==', tmo_ms, 0], [break]],
-                        [
-                            'let',
-                            [[wdl, i64, -1]],
-                            [
-                                'if',
-                                ['>', tmo_ms, 0],
-                                [
-                                    'let-mv',
-                                    [[d2, i64], [w2, i64]],
-                                    [call, "rt_acr_net_wait_dl", deadline, tmo_ms],
-                                    ['set!', deadline, d2],
-                                    ['set!', wdl, w2]
-                                ]
-                            ],
-                            ['if', ['and', ['>', tmo_ms, 0], ['<', wdl, 0]], [break]],
-                            ['if', ['<=', [call, "rt_acr_reactor_wait_fd_dl", lfd, 1, wdl, ['+', lh, 1]], 0], [break]]
-                        ]
-                    ],
-                    ['call-void', "rt_acr_tcp_fd_put", lh],
-                    ['if', ['<', cfd, 0], [ret, [nil]]],
-                    [
                         'let',
-                        [[one_i, i64, ['ptr->i64', [alloca, 8]]]],
-                        [store, i32, ['i64->ptr', one_i], 0, [trunc, i32, 1]],
-                        ['sys-void', setsockopt, cfd, 6, 1, one_i, 4],
-                        [tailcall, "rt_acr_tcp_fd_publish_stream", cfd]
+                        [[cfd, i64, [call, "rt_acr_upb_accept", lh, lfd, tmo_ms]]],
+                        ['if', ['==', cfd, -1000], ['set!', cfd, [call, "rt_acr_tcp_accept_poll", lh, lfd, tmo_ms]]],
+                        ['call-void', "rt_acr_tcp_fd_put", lh],
+                        ['if', ['<', cfd, 0], [ret, [nil]]],
+                        [tailcall, "rt_acr_tcp_accept_publish", cfd]
                     ]
                 ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_tcp_accept_poll",
+            [[lh, i64], [lfd, i64], [tmo_ms, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[deadline, i64, -1]],
+                [
+                    while,
+                    ['==', 1, 1],
+                    [
+                        'let',
+                        [[rc, i64, [sys, accept4, lfd, 0, 0, 526336]]],
+                        ['if', ['==', rc, -4], [continue]],
+                        ['if', ['or', ['!=', rc, -11], ['==', tmo_ms, 0]], [ret, rc]]
+                    ],
+                    [
+                        'let',
+                        [[wdl, i64, -1]],
+                        [
+                            'if',
+                            ['>', tmo_ms, 0],
+                            [
+                                'let-mv',
+                                [[d2, i64], [w2, i64]],
+                                [call, "rt_acr_net_wait_dl", deadline, tmo_ms],
+                                ['set!', deadline, d2],
+                                ['set!', wdl, w2]
+                            ]
+                        ],
+                        [
+                            'if',
+                            [
+                                'or',
+                                ['and', ['>', tmo_ms, 0], ['<', wdl, 0]],
+                                ['<=', [call, "rt_acr_reactor_wait_fd_dl", lfd, 1, wdl, ['+', lh, 1]], 0]
+                            ],
+                            [ret, -11]
+                        ]
+                    ]
+                ],
+                [ret, -11]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_tcp_accept_publish",
+            [[cfd, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[one_i, i64, ['ptr->i64', [alloca, 8]]]],
+                [store, i32, ['i64->ptr', one_i], 0, [trunc, i32, 1]],
+                ['sys-void', setsockopt, cfd, 6, 1, one_i, 4],
+                [tailcall, "rt_acr_tcp_fd_publish_stream", cfd]
             ]
         ],
         [
@@ -2240,6 +2188,7 @@ xa_acr_reactor_tcp_sendfile_routines() ->
                     [[th, i64, [sar, fw, 3]], [fd, i64, [call, "rt_acr_tcp_fd_take", th]]],
                     ['if', ['<', fd, 0], [ret, [nil]]],
                     ['call-void', "rt_acr_reactor_cancel_key_fd", ['+', th, 1], fd],
+                    ['if', ['!=', [call, "rt_acr_upb_accept_close", th, fd], 0], [ret, [true]]],
                     ['sys-void', shutdown, fd, 2],
                     ['call-void', "rt_acr_tcp_fd_put", th],
                     [ret, [true]]
@@ -2254,7 +2203,6 @@ xa_acr_reactor_tcp_routines() ->
         [
             xa_acr_reactor_tcp_table_routines(),
             xa_acr_reactor_tcp_ref_routines(),
-            xa_acr_reactor_tcp_owner_routines(),
             xa_acr_reactor_tcp_listen_routines(),
             xa_acr_reactor_tcp_accept_routines(),
             xa_acr_reactor_tcp_write_routines(),

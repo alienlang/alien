@@ -266,7 +266,7 @@ func xaAcrUringDataIr() any {
 
 // Declare the trailing uring-only data for manifest validation.
 func xaAcrUringDataLabels() any {
-	return []any{"acr_uring_eexist", "acr_uring_pbuf_on"}
+	return []any{"acr_uring_eexist", "acr_uring_pbuf_on", "acr_uring_batch_on", "acr_uring_accept_ok"}
 }
 
 // Drop the reversed tail rtail (instruction by instruction) from rev, or return nil on a mismatch.
@@ -1466,7 +1466,9 @@ func xaAcrReactorCoreSigs() any {
 		[]any{"rt_acr_uring_enter", []any{"i64", "i64", "i64", "i64", "i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_uring_clear_queue", []any{"i64"}, nil},
 		[]any{"rt_acr_uring_enqueue_locked", []any{"i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_uring_stage_batch_locked", []any{"i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_uring_submit_locked", []any{"i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_uring_poll_submit_locked", []any{"i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_uring_drain_locked", []any{"i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_uring_close_sync", []any{"i64", "i64", "i64"}, nil},
 		[]any{"rt_acr_uring_await_ack", []any{"i64", "i64", "i64"}, nil},
@@ -1475,6 +1477,7 @@ func xaAcrReactorCoreSigs() any {
 		[]any{"rt_acr_reactor_evfd_drain", []any{"i64"}, nil},
 		[]any{"rt_acr_uring_put_locked", []any{"i64", "i64", "i64", "i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_uring_pending", []any{"i64"}, []any{"i64"}},
+		[]any{"rt_acr_uring_batch_limit", []any{"i64"}, []any{"i64"}},
 		[]any{"rt_acr_uring_flush_locked", []any{"i64"}, []any{"i64"}},
 		[]any{"rt_acr_uring_unwatch_locked", []any{"i64", "i64"}, nil},
 		[]any{"rt_acr_uring_forget_locked", []any{"i64", "i64"}, []any{"i64"}},
@@ -1489,6 +1492,9 @@ func xaAcrReactorCoreSigs() any {
 		[]any{"rt_acr_uring_cq_ready", []any{"i64"}, []any{"i64"}},
 		[]any{"rt_acr_uring_needs_enter", []any{"i64"}, []any{"i64"}},
 		[]any{"rt_acr_uring_wait", []any{"i64", "i64"}, nil},
+		[]any{"rt_acr_uring_submit_wait", []any{"i64", "i64", "i64"}, nil},
+		[]any{"rt_acr_uring_handoff_locked", []any{"i64"}, []any{"i64"}},
+		[]any{"rt_acr_uring_batch_wait_locked", []any{"i64", "i64", "i64", "i64"}, nil},
 		[]any{"rt_acr_uring_spin", []any{"i64", "i64"}, nil},
 		[]any{"rt_acr_uring_peer_locked", []any{"i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_uring_inline_poll", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
@@ -1540,6 +1546,7 @@ func xaAcrReactorCoreSigs() any {
 		[]any{"rt_acr_reactor_fdst_ptr", []any{"i64"}, []any{"i64"}},
 		[]any{"rt_acr_reactor_fd_et_locked", []any{"i64"}, []any{"i64"}},
 		[]any{"rt_acr_reactor_wake_list", []any{"i64"}, nil},
+		[]any{"rt_acr_reactor_lock_delete", []any{"i64"}, []any{"i64"}},
 		[]any{"rt_acr_reactor_del_fd", []any{"i64", "i64"}, nil},
 		[]any{"rt_acr_reactor_cancel_where", []any{"i64", "i64", "i64"}, nil},
 		[]any{"rt_acr_reactor_cancel_key", []any{"i64"}, nil},
@@ -1598,13 +1605,14 @@ func xaAcrReactorNetSigs() any {
 		[]any{"rt_acr_tcp_listen", []any{"val"}, []any{"val"}},
 		[]any{"rt_acr_tcp_listen_reuseport", []any{"val"}, []any{"val"}},
 		[]any{"rt_acr_tcp_accept", []any{"val", "val"}, []any{"val"}},
+		[]any{"rt_acr_tcp_accept_poll", []any{"i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_tcp_accept_publish", []any{"i64"}, []any{"val"}},
 		[]any{"rt_acr_tcp_connect", []any{"val", "val", "val"}, []any{"val"}},
 		[]any{"rt_acr_tcp_read", []any{"val", "val", "val"}, []any{"val"}},
 		[]any{"rt_acr_tcp_read_stk", []any{"val", "val", "val"}, []any{"val"}},
 		[]any{"rt_acr_tcp_read_core", []any{"val", "val", "val", "i64"}, []any{"val"}},
 		[]any{"rt_acr_tcp_rbuf", nil, []any{"i64"}},
 		[]any{"rt_acr_tcp_write", []any{"val", "val", "val"}, []any{"val"}},
-		[]any{"rt_acr_tcp_owner_cas", []any{"val", "val", "val", "val"}, []any{"val"}},
 		[]any{"rt_acr_tcp_sendfile", []any{"val", "val", "val"}, []any{"val"}},
 		[]any{"rt_acr_xfer_live", []any{"i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_xfer_deadline", []any{"i64"}, []any{"i64"}},

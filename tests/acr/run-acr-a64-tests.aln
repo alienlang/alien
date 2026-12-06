@@ -757,10 +757,18 @@
                       (run-a64-lib-case-flags-env t119 acr-comp alien-cli qemu "t60_acr_uring_pbuf" "4" 240
                         verbose nil (list (cons "ALIEN_ACR_IO_URING" "1")) " io_uring=1")
                       (record-skip t119 "t60_acr_uring_pbuf [aarch64]: build/alien CLI not found")))
+              ;; io_uring Phase 2 multishot ACCEPT + coalesced submit: fallback mode under qemu
+              ;; (T66_REQUIRE_ACCEPT=0, so a missing ring falls back to epoll inside the
+              ;; fixture instead of failing); the strict required run is covered on x86-64.
+              (t120b (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                       (run-a64-lib-case-flags-env t120 acr-comp alien-cli qemu "t66_acr_uring_p2" "4" 240
+                         verbose nil (list (cons "ALIEN_ACR_IO_URING" "1")
+                                           (cons "T66_REQUIRE_ACCEPT" "0")) " io_uring=1")
+                       (record-skip t120 "t66_acr_uring_p2 [aarch64]: build/alien CLI not found")))
               ;; pfold's reduction tree must not depend on the worker count; spawn rejects improper argument lists.
               (t121 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t120 acr-comp alien-cli qemu "t_r48_acr_pfold_tree_spawn_args" "4" 180 verbose)
-                      (record-skip t120 "t_r48_acr_pfold_tree_spawn_args [aarch64]: build/alien CLI not found")))
+                      (run-a64-lib-case t120b acr-comp alien-cli qemu "t_r48_acr_pfold_tree_spawn_args" "4" 180 verbose)
+                      (record-skip t120b "t_r48_acr_pfold_tree_spawn_args [aarch64]: build/alien CLI not found")))
               (t122 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case t121 acr-comp alien-cli qemu "t_r48_acr_pfold_tree_spawn_args" "1" 180 verbose)
                       (record-skip t121 "t_r48_acr_pfold_tree_spawn_args W=1 [aarch64]: build/alien CLI not found")))
