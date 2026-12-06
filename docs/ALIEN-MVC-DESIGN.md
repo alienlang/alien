@@ -700,7 +700,7 @@ Matched feature-parity **Multi-User Board MVC App** (`User`, `Post`, `Comment`; 
 
 ### 11.2 Phased Delivery Plan
 
-- **Phase 0 (Design Convergence)**: Tripartite cross-model review (**Claude Opus 5.5 + OpenAI GPT-6.2-Sol + Gemini-4-Neon**) of `docs/ALIEN-MVC-DESIGN.md` iterated to unanimous 3/3 `APPROVE (0C/0H/0M)`, landed cleanly on `origin/main`.
+- **Phase 0 (Design Convergence)**: Tripartite cross-model review of `docs/ALIEN-MVC-DESIGN.md` iterated to unanimous 3/3 `APPROVE (0C/0H/0M)`, landed cleanly on `origin/main`.
 - **Phase 1 (Core Pure MVC, Pure Schema & Zero-Tax Views)**: Additive `SafeHtmlBuilder` / `SafeHtmlFragment` extensions in `lib/exp/web/html.aln` + `lib/exp/mvc/{core,changeset,schema,types,params,view,form,session,router,controller,test_pure}.aln` + comprehensive unit/adversarial/multi-module/`.xao`/`wasm32` test suite (`tests/mvc/mvc_core_test.aln`) + cross-model review + merge.
 - **Phase 2 (AmortizedLease, Delta-Replicated `MvcRepo`, Forward-Only Migrations, Typed Live Streams, Expiry-Fenced Jobs, App Boot & Showcase)**: Prereq Wave 5 `lib/exp/web/proxy.aln` + additive `AmortizedLease` in `lib/exp/web/data.aln` + `lib/exp/mvc/{migrate,model,stream,job,app,test_acr}.aln` + `examples/mvc/alienmvc_board.aln` (~150 LOC full-stack real-time app) + integration/crash/fence/stale-lease tests (`tests/mvc/mvc_fullstack_test.aln`) + cross-model review + merge.
 - **Phase 3 (CLI Scaffolder, Lean 4.36.0 Proofs, User Guide & MVC Benchmarks)**: `tools/mvc/alien_mvc.aln`, `bench/verify/mvc/AlienMvcSafety.lean` (verified live with Lean 4.36.0, 0 `sorry`), `docs/ALIEN-MVC-GUIDE.md`, and `bench/web/mvc/` matched feature-parity benchmarks (`AlienMVC >= 0.95× Raw AlienWeb`, vs Go, Node, Python, Ruby).
