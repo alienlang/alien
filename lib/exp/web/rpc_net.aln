@@ -267,36 +267,27 @@
                   ;; This endpoint is unary only: STREAM_DATA and CANCEL are unsupported as before.
                   (t (fail-alnr fd sb last-sid (wt/RPC-UNIMPLEMENTED) "unsupported frame kind" max-frame)))))))))))
 
-  ;; Drain pending connection DOWN notices, closing cfd as fallback if the connection actor crashed.
+  ;; Only the acceptor closes accepted sockets, after their workers have exited.
+  (def- alnr-reap-conn ((am (map (pid sym) i64)) (from (pid sym))) -> (map (pid sym) i64) !io
+    (let ((cfd (get am from)))
+      (if (null cfd) am (progn (net/acr-tcp-close cfd) (del am from)))))
+
+  ;; Reclaim sockets for completed workers without blocking acceptance.
   (def- alnr-drain-downs ((am (map (pid sym) i64))) -> (map (pid sym) i64) (!io !actors)
     (recv-match
-      ((list 'down from reason)
-       (let ((cfd (get am from)))
-         (if (and (not (null cfd)) (not (eq reason 'normal))) (net/acr-tcp-close cfd) nil)
-         (alnr-drain-downs (del am from))))
+      ((list 'down from _reason) (alnr-drain-downs (alnr-reap-conn am from)))
       ((:after 0) am)))
 
-  ;; Kill active connection actors on stop and drain their DOWN notices.
+  ;; Request termination before waiting for every worker's DOWN.
   (def- alnr-kill-all ((ks (list (pid sym)))) -> bool !actors
     (if (null ks) t (progn (sup/exit-actor (car ks) 'kill) (alnr-kill-all (cdr ks)))))
-  (def- alnr-close-rem ((ks (list (pid sym))) (am (map (pid sym) i64))) -> bool !io
-    (if (null ks)
+
+  ;; Do not recycle a socket while a worker may still be using it, even on shutdown.
+  (def- alnr-shutdown-drain ((am (map (pid sym) i64))) -> bool (!io !actors)
+    (if (null (map-keys am))
       t
-      (let ((cfd (get am (car ks))))
-        (if (not (null cfd)) (net/acr-tcp-close cfd) nil)
-        (alnr-close-rem (cdr ks) am))))
-  (def- alnr-shutdown-drain ((am (map (pid sym) i64)) (dl-ns i64)) -> bool (!io !actors)
-    (if (fx= (len (map-keys am)) 0)
-      t
-      (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
-        (if (fx<= rem-ms 0)
-          (alnr-close-rem (map-keys am) am)
-          (recv-match
-            ((list 'down from reason)
-             (let ((cfd (get am from)))
-               (if (and (not (null cfd)) (not (eq reason 'normal))) (net/acr-tcp-close cfd) nil)
-               (alnr-shutdown-drain (del am from) dl-ns)))
-            ((:after rem-ms) (alnr-close-rem (map-keys am) am)))))))
+      (recv-match
+        ((list 'down from _reason) (alnr-shutdown-drain (alnr-reap-conn am from))))))
 
   ;; Check non-blockingly whether a stop signal arrived at an acceptor.
   (def- stop-sig-p () -> bool !actors
@@ -312,7 +303,7 @@
         (progn
           (net/acr-tcp-close lfd)
           (alnr-kill-all (map-keys am1))
-          (alnr-shutdown-drain am1 (fx+ (net/acr-monotonic-ns) 1000000000)))
+          (alnr-shutdown-drain am1))
         (let ((cfd (net/acr-tcp-accept-opt lfd 250)))
           (cond
             ((null cfd) (alnr-acc-loop lfd am1 cap wall-off-s svc max-frame))
@@ -322,8 +313,7 @@
             (t
              (let (((p (pid sym))
                     (spawn (lambda ()
-                             (alnr-conn-loop cfd "" 0 0 0 wall-off-s svc max-frame (strbuf-new 512))
-                             (net/acr-tcp-close cfd))
+                             (alnr-conn-loop cfd "" 0 0 0 wall-off-s svc max-frame (strbuf-new 512)))
                            nil)))
                (monitor p)
                (alnr-acc-loop lfd (put am1 p cfd) cap wall-off-s svc max-frame))))))))
