@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 38 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 39 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -233,7 +233,9 @@ function xaAcrUringDataLabels() {
     "acr_uring_accept_ok",
     "acr_upb_stg_cap",
     "acr_upb_stg_miss",
-    "acr_upb_stg_slots"
+    "acr_upb_stg_slots",
+    "acr_uring_p3_ok",
+    "acr_uring_p3_stats"
   ];
 }
 
@@ -1249,6 +1251,12 @@ function xaAcrReactorForms() {
   return xaAcrReactorConcat([
     xaAcrReactorDataForms(),
     xaAcrReactorUringRoutines(),
+    xaAcrP3ProbeRoutines(),
+    xaAcrUdpRingRoutines(),
+    xaAcrUdpProbeRoutines(),
+    xaAcrP3RetireRoutines(),
+    xaAcrReactorUdpFifoRoutines(),
+    xaAcrReactorUdpMshotRoutines(),
     xaAcrReactorCloseRoutines(),
     xaAcrReactorCoreRoutines(),
     xaAcrReactorWaitRoutines(),
@@ -1464,9 +1472,39 @@ function xaAcrReactorNetSigs() {
   ];
 }
 
+/** Return the Phase 3 helpers' signatures for both native emitters. */
+// local
+function xaAcrReactorP3Sigs() {
+  return [
+    ["rt_acr_p3_stat", ["i64", "i64", "i64"], null],
+    ["rt_acr_p3_stat_retire", ["i64"], null],
+    ["rt_acr_p3_stat_read", ["i64"], ["i64"]],
+    ["rt_acr_p3_probe", null, ["i64"]],
+    ["rt_acr_p3_probe_requested", ["i64", "i64"], ["i64"]],
+    ["rt_acr_udp_ring_setup", ["i64"], ["i64"]],
+    ["rt_acr_udp_recycle", ["i64", "i64"], null],
+    ["rt_acr_udp_sqe", ["i64", "i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_udp_ring_dispose", ["i64"], null],
+    ["rt_acr_udp_probe", ["i64"], ["i64"]],
+    ["rt_acr_udp_probe_fd", ["i64", "i64"], ["i64"]],
+    ["rt_acr_udp_probe_cq", ["i64", "i64"], ["i64"]],
+    ["rt_acr_p3_discard_sq", ["i64"], null],
+    ["rt_acr_p3_cancel", ["i64", "i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_p3_cancel_writes", ["i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_p3_retire", ["i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_udp_copy_msg", ["ptr", "ptr", "i64"], null],
+    ["rt_acr_udp_reclaim", ["i64"], null],
+    ["rt_acr_udp_pop", ["i64", "i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_udp_mshot_recv", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64", "i64"]],
+    ["rt_acr_udp_spill_take", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_udp_arm", ["i64", "i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_udp_mshot_one", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64", "i64"]]
+  ];
+}
+
 /** Return the exact signature allowlist matching every (routine ...) in xa-acr-reactor-forms. */
 function xaAcrReactorExpectedSigs() {
-  return xaAppendFast(xaAcrUpbExpectedSigs(), xaAppendFast(xaAcrReactorCoreSigs(), xaAcrReactorNetSigs()));
+  return xaAcrReactorConcat([xaAcrUpbExpectedSigs(), xaAcrReactorCoreSigs(), xaAcrReactorNetSigs(), xaAcrReactorP3Sigs()]);
 }
 
 /** Extend fn-lbl-map with first-class ACR non-blocking unix-*, and node-* builtin closure mappings. */

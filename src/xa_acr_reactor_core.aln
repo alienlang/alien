@@ -756,6 +756,8 @@
                               (if (and (== off 40) (== (load i64 (i64->ptr sp) 8) 0) (== (call "rt_acr_upb_pinned" sh fd) 0))
                                 (set! retire (or retire (call "rt_acr_uring_forget_locked" sh fd)))
                                 (call-void "rt_acr_uring_writer_left_locked" sh cur))))
+                          (if (== (load i64 (i64->ptr cur) 112) 8)
+                            (call-void "rt_acr_udp_wait_cancelled" sh (load i64 (i64->ptr cur) 16)))
                           (if (== (load i64 (i64->ptr cur) 112) 3) (call-void "rt_acr_upb_cancel_locked" sh cur res)
                             (progn (store i64 (i64->ptr cur) 48 res) (store i64 (i64->ptr cur) 0 wh2) (set! wh2 cur)))))
                       (set! cur nxt))))

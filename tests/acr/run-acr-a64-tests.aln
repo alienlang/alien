@@ -248,6 +248,35 @@
                               (flags StrList)) -> Tally (!io !fs-ro !exec)
   (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name workers tsecs verbose flags nil ""))
 
+;; Run Wave 11C live/fallback/independent kill switches under QEMU, retaining capability sub-skips.
+(def- run-a64-w11c ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool) (cells (list any))) -> Tally (!io !fs-ro !exec)
+  (cond
+    ((null cells) tly)
+    ((or (null alien-cli) (not (sh/exec-p alien-cli)))
+     (record-skip tly "t_w11c_uring_p3_udp_sendzc [aarch64]: build/alien CLI not found"))
+    (t
+     (let* ((cell (car cells)) (mode (nth 0 cell)) (workers (nth 1 cell)) (opt (nth 2 cell))
+            (env (list (cons "ALIEN_ACR_IO_URING" (if (equal mode "epoll") "0" "1"))
+                       (cons "ALIEN_ACR_URING_UDP_MSHOT" (cond ((equal mode "default") "")
+                         ((or (equal mode "UDP off") (equal mode "both off")) "0") (t "1")))
+                       (cons "ALIEN_ACR_URING_SEND_ZC" (cond ((equal mode "default") "")
+                         ((or (equal mode "ZC off") (equal mode "both off")) "0") (t "1")))
+                       (cons "ALIEN_ACR_URING_PBUF" "1") (cons "ALIEN_ACR_URING_SEND_ALL" "1")
+                       (cons "ALIEN_ACR_REACTORS" "") (cons "ALIEN_ACR_TEST_URING_FAIL_AFTER" "0")))
+            (next (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu "t_w11c_uring_p3_udp_sendzc" workers 180
+                    verbose (list opt "--gc-size" "65536") env (cat " " mode " W=" workers " GC64K"))))
+       (run-a64-w11c next acr-comp alien-cli qemu verbose (cdr cells))))))
+
+;; Include both optimization tiers and worker counts, plus each independent disable switch.
+(def- a64-w11c-cells () -> (list any)
+  (list (list "live" "1" "-O1") (list "live" "4" "-O1")
+        (list "live" "1" "-O2") (list "live" "4" "-O2")
+        (list "epoll" "1" "-O2") (list "epoll" "4" "-O2")
+        (list "default" "1" "-O2") (list "default" "4" "-O2")
+        (list "UDP off" "1" "-O2") (list "UDP off" "4" "-O2")
+        (list "ZC off" "1" "-O2") (list "ZC off" "4" "-O2")
+        (list "both off" "1" "-O2") (list "both off" "4" "-O2")))
+
 ;; Shell step for unshare -Urm: mount a private, empty binfmt_misc instance (namespaced since Linux 6.7), confirm it has
 ;; no qemu-aarch64 entry, then exec the remaining arguments.
 (def- nobinfmt-sh () -> str
@@ -855,10 +884,12 @@
                       (record-skip t138 "t_w11b_scale_wake_n4 [aarch64]: build/alien CLI not found")))
               (t140 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case t139 acr-comp alien-cli qemu "t_w11b_scale_wake_n4" "1" 240 verbose)
-                      (record-skip t139 "t_w11b_scale_wake_n4 W=1 [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t140 0))
-                     " FAIL=" (str (at t140 1)) " SKIP=" (str (at t140 2)) " ==="))
-         (if (fx= (at t140 1) 0) 0 1))))))
+                      (record-skip t139 "t_w11b_scale_wake_n4 W=1 [aarch64]: build/alien CLI not found")))
+              ;; Wave 11C: io_uring Phase 3 opt-in multishot UDP & SEND_ZC cells.
+              (t141 (run-a64-w11c t140 acr-comp alien-cli qemu verbose (a64-w11c-cells))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t141 0))
+                     " FAIL=" (str (at t141 1)) " SKIP=" (str (at t141 2)) " ==="))
+         (if (fx= (at t141 1) 0) 0 1))))))
 
 ;; Run the mixed cron and dense-switch fixture at both tiers before the rest of the suite.
 (def- run-a64-cfg-regression ((opts (map str any))) -> i64 (!io !fs-ro !exec)
