@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 3 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 16 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,8 +11,9 @@ func xaAirRtPalWinData() any {
 	return nil
 }
 
-// Return Win32 PAL (routine ...) overrides for x86-64-pc-windows-msvc.
-func xaAirRtPalWinRoutines() any {
+// Normalize Win32 errors and provide virtual memory wrappers.
+// local
+func xaAirRtPalWinCore() any {
 	return []any{
 		[]any{
 			alSym("routine"),
@@ -358,6 +359,13 @@ func xaAirRtPalWinRoutines() any {
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{alSym("ret")},
 		},
+	}
+}
+
+// Store native handles and sockets behind PAL descriptors.
+// local
+func xaAirRtPalWinFdTable() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_win_fdt",
@@ -626,6 +634,13 @@ func xaAirRtPalWinRoutines() any {
 				[]any{alSym("ret")},
 			},
 		},
+	}
+}
+
+// Open, close, read, write, and stat Win32 files and console handles.
+// local
+func xaAirRtPalWinFdIo() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_pal_open",
@@ -1243,6 +1258,13 @@ func xaAirRtPalWinRoutines() any {
 				},
 			},
 		},
+	}
+}
+
+// Wrap Windows path operations and descriptor flags; stub unsupported calls.
+// local
+func xaAirRtPalWinPathsAndFlags() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_pal_mkdir",
@@ -1516,6 +1538,13 @@ func xaAirRtPalWinRoutines() any {
 				},
 			},
 		},
+	}
+}
+
+// Provide clocks, RNG, process operations, and thread stack bounds.
+// local
+func xaAirRtPalWinProcessAndThreads() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_pal_clock_ns",
@@ -1806,6 +1835,13 @@ func xaAirRtPalWinRoutines() any {
 				},
 			},
 		},
+	}
+}
+
+// Provide Win32 futex waits and wakes using SRW locks and condition variables.
+// local
+func xaAirRtPalWinFutex() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_pal_futex_table_init",
@@ -2061,6 +2097,13 @@ func xaAirRtPalWinRoutines() any {
 				},
 			},
 		},
+	}
+}
+
+// Initialize Winsock and translate PAL socket handles, addresses, and flags.
+// local
+func xaAirRtPalWinSocketHelpers() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_win_wsa_ensure",
@@ -2318,6 +2361,13 @@ func xaAirRtPalWinRoutines() any {
 			},
 			[]any{alSym("ret")},
 		},
+	}
+}
+
+// Provide Winsock connection setup and datagram I/O.
+// local
+func xaAirRtPalWinSocketIo() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_pal_socket",
@@ -2717,6 +2767,13 @@ func xaAirRtPalWinRoutines() any {
 				},
 			},
 		},
+	}
+}
+
+// Translate socket options and provide option access and shutdown.
+// local
+func xaAirRtPalWinSocketOptions() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_win_sol_opt",
@@ -3070,6 +3127,13 @@ func xaAirRtPalWinRoutines() any {
 				},
 			},
 		},
+	}
+}
+
+// Translate poll event masks and poll Win32 sockets.
+// local
+func xaAirRtPalWinPoll() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_win_poll_rev",
@@ -3350,6 +3414,13 @@ func xaAirRtPalWinRoutines() any {
 				},
 			},
 		},
+	}
+}
+
+// Bridge the legacy Linux syscall surface or report unsupported calls.
+// local
+func xaAirRtPalWinCompat() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_mmap",
@@ -3960,6 +4031,13 @@ func xaAirRtPalWinRoutines() any {
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{alSym("ret"), -38},
 		},
+	}
+}
+
+// Initialize library TLS and attach caller threads under the lifecycle lock.
+// local
+func xaAirRtPalWinInitAndAttach() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_lib_ensure_init_locked",
@@ -4435,6 +4513,13 @@ func xaAirRtPalWinRoutines() any {
 				},
 			},
 		},
+	}
+}
+
+// Detach threads, tear down library TLS, and report the last error.
+// local
+func xaAirRtPalWinShutdownAndError() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_lib_thread_detach",
@@ -4778,6 +4863,23 @@ func xaAirRtPalWinRoutines() any {
 			},
 		},
 	}
+}
+
+// Return Win32 PAL (routine ...) overrides for x86-64-pc-windows-msvc.
+func xaAirRtPalWinRoutines() any {
+	__th_1 := xaAirRtPalWinShutdownAndError()
+	__th_2 := xaAppendFast(xaAirRtPalWinInitAndAttach(), __th_1)
+	__th_3 := xaAppendFast(xaAirRtPalWinCompat(), __th_2)
+	__th_4 := xaAppendFast(xaAirRtPalWinPoll(), __th_3)
+	__th_5 := xaAppendFast(xaAirRtPalWinSocketOptions(), __th_4)
+	__th_6 := xaAppendFast(xaAirRtPalWinSocketIo(), __th_5)
+	__th_7 := xaAppendFast(xaAirRtPalWinSocketHelpers(), __th_6)
+	__th_8 := xaAppendFast(xaAirRtPalWinFutex(), __th_7)
+	__th_9 := xaAppendFast(xaAirRtPalWinProcessAndThreads(), __th_8)
+	__th_10 := xaAppendFast(xaAirRtPalWinPathsAndFlags(), __th_9)
+	__th_11 := xaAppendFast(xaAirRtPalWinFdIo(), __th_10)
+	__th_12 := xaAppendFast(xaAirRtPalWinFdTable(), __th_11)
+	return xaAppendFast(xaAirRtPalWinCore(), __th_12)
 }
 
 // Return the deduplicated Win32 symbols the Windows PAL overrides import (every call-ext target): the extra legitimate

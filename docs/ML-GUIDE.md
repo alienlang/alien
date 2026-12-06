@@ -832,6 +832,17 @@ Notice `active_handles=0`: no handles existed before the example entered the epo
 
 The mock driver in `ext/ml/mock_libcuda.c` models these rules (recorded nodes, replay, capture modes, and capture invalidation on forbidden calls), and `tests/ml/m9_cgraph_ptx_audit_test.aln` exercises them.
 
+### 2.6 Apple Silicon Metal GPU Sessions (`exp.ml.metal_rt`)
+
+`alien_ml_rt --device metal` (also `metal:0` or `--backend metal`) opens the Metal backend in [`ext/ml/rt_metal_ops.m`](../ext/ml/rt_metal_ops.m), wired into the daemon by [`ext/ml/rt_metal_dispatch.h`](../ext/ml/rt_metal_dispatch.h):
+
+- Every tensor of a Metal session is a shared-storage `MTLBuffer` whose CPU view backs the slot, so uploads, downloads, `FILL` and all host verbs work in place, and the generic `GEMM` / `CAST` (f32, f16) verbs run on the GPU.
+- The destination-passing `MTL_*` verbs (`GEMM`, `GEMV`, `Q8_0_GEMV`, `Q4_G32_GEMV`, `RMSNORM`, `ROPE` with a position offset, `SOFTMAX`, `SWIGLU`, `SDPA` over a strided `[Hkv, Skcap, D]` KV cache, `ADD`, `EMBED`, `CAST`, `COPY`, `SIMDGROUP`, `INFO`) run on Metal, and on `--device cpu` sessions through an FP32 host reference, so one client can compare both backends.
+- FP32 and FP16 GEMM use 64x64 `simdgroup_matrix` tiles (FP32 accumulators) when `M`, `N` and `K` are at least 16 on Apple7+ or Mac2 GPUs, and the 16x16 kernels otherwise (`ALIEN_METAL_NO_SIMDGROUP=1` or `MTL_SIMDGROUP 0` forces the fallback).
+- Without Metal, the daemon prints `ERR_NO_METAL <reason>` and exits with status 3 before creating a session; `mtl-open` returns `(err . "ERR_NO_METAL: ...")`.
+
+[`lib/exp/ml/metal_rt.aln`](../lib/exp/ml/metal_rt.aln) wraps the verbs and runs a Llama-style decoder (`llama-load!`, `llama-forward!`, `llama-generate!`) with FP32, FP16, Q8_0 or Q4_G32 weights. Only token ids are uploaded and only the final logits are downloaded per step. [`tests/ml/m13_metal_ml_rt_test.aln`](../tests/ml/m13_metal_ml_rt_test.aln) checks a 2-layer model (16-token prefill plus 8 decode steps) against a pure-Alien reference, and on macOS it also compares the Metal session with the CPU session. The daemon builds on Linux and macOS: [`ext/ml/rt_common.h`](../ext/ml/rt_common.h) keeps the Linux-only interfaces (`futex`, `prctl(PR_SET_PDEATHSIG)`, `accept4`/`SOCK_CLOEXEC`, `posix_fallocate`) behind `__linux__` and gives Darwin POSIX equivalents (a mutex/condvar parking lot for the thread pool, a polling wait for the SHM ring, a `getppid()` watchdog thread, `fcntl(FD_CLOEXEC)` plus `SO_NOSIGPIPE`). On Linux the test also compiles the daemon in a simulated Darwin environment (`__APPLE__` defined, `__linux__` undefined, Linux-only headers rejected) so a new Linux-only dependency fails the gate. `exp.ml.runtime` compiles `rt_metal_ops.m` with the daemon's sanitizer flags on Darwin and reports an error if that compile fails.
+
 ---
 
 ## Track 3: For Distributed Systems Engineers

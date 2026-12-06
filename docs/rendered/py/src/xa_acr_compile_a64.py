@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 58 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 62 fns, 0 structs | 10 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1298,11 +1298,9 @@ def xa_acr_a64_ir_bad_android_p(ir, nums, prev):
     else:
         return xa_acr_a64_ir_bad_android_p(tail(ir), nums, head(ir))
 
-# Verify AArch64 ACR manifest, ASM IR legality, "aarch64", "aarch64-apple-darwin" and "aarch64-linux-android" Alien-S
-# live-lowering + AIR verification (Android: zero TPIDR_EL0 writes, zero clone / io_uring / epoll_pwait2 svc), and
-# positive/negative post-RA AArch64 preemption CFG checks.
-# !caps: (!jit !io !try)
-def xa_acr_selftest_a64():
+# Check that Android uses permitted instructions and passes manifest and AIR verification.
+# local
+def xa_acr_a64_st_android():
     and_td = xa_tgt_lookup("aarch64-linux-android")
     and_asm_ir = xa_acr_a64_full_asm_ir_for(and_td)
     _and_ir = (
@@ -1329,6 +1327,11 @@ def xa_acr_selftest_a64():
                 )(xa_air_rt_full_raw_and_lbl_map())
         )(tail(and_vr))
     )
+    return _and_ok
+
+# Check that Darwin uses no svc instructions and passes manifest and AIR verification.
+# local
+def xa_acr_a64_st_darwin():
     darwin_td = xa_tgt_lookup("aarch64-apple-darwin")
     darwin_asm_ir = xa_acr_a64_full_asm_ir_for(darwin_td)
     _no_svc = (
@@ -1355,6 +1358,168 @@ def xa_acr_selftest_a64():
                 )(xa_air_rt_full_raw_and_lbl_map())
         )(tail(darwin_vr))
     )
+    return _d_ok
+
+# Check that polled CFGs verify and that poll bypasses fail closed.
+# local
+# !caps: !try
+def xa_acr_a64_st_cfg_cases():
+    pos_ir = [
+        [sym("lbl"), "f_pos"],
+        [sym("bl"), "rt_acr_poll"],
+        [sym("lbl"), ".Lloop"],
+        [sym("bl"), "rt_acr_poll"],
+        [sym("subs-i"), 0, 0, 1],
+        [sym("bcond"), "gt", ".Lloop"],
+        [sym("ret")]
+    ]
+    p_ok = xa_acr_verify_post_ra_cfg_a64("f_pos", pos_ir)
+    _m1 = xa_acr_a64_st_expect_cfg_err("poll-free-loop", "f_bad_loop", [
+        [sym("lbl"), "f_bad_loop"],
+        [sym("bl"), "rt_acr_poll"],
+        [sym("lbl"), ".Lloop"],
+        [sym("subs-i"), 0, 0, 1],
+        [sym("bcond"), "gt", ".Lloop"],
+        [sym("ret")]
+    ])
+    _m2 = xa_acr_a64_st_expect_cfg_err("unpolled-tail", "f_bad_tail", [[sym("lbl"), "f_bad_tail"], [sym("b"), "other_fn"]])
+    _m3 = xa_acr_a64_st_expect_cfg_err("shield-bypass-dead-edge-into-pad", "f_shield", [
+        [sym("lbl"), "f_shield"],
+        [sym("adr-lbl"), 0, 90000002],
+        [sym("bl"), "rt_acr_poll"],
+        [sym("ret")],
+        [sym("lbl"), 90000001],
+        [sym("b"), 90000002],
+        [sym("lbl"), 90000002],
+        [sym("b"), "other_fn"]
+    ])
+    _m4 = xa_acr_a64_st_expect_cfg_err("polled-edge-into-pad", "f_polled_pad", [
+        [sym("lbl"), "f_polled_pad"],
+        [sym("adr-lbl"), 0, 90000002],
+        [sym("bl"), "rt_acr_poll"],
+        [sym("b"), 90000002],
+        [sym("lbl"), 90000002],
+        [sym("b"), "other_fn"]
+    ])
+    dt_ok = xa_acr_verify_post_ra_cfg_a64("f_dead_tramp", [
+        [sym("lbl"), "f_dead_tramp"],
+        [sym("bl"), "rt_acr_poll"],
+        [sym("subs-i"), 0, 0, 7],
+        [sym("bcond"), "ne", 90000040],
+        [sym("b"), 90000042],
+        [sym("lbl"), 90000039],
+        [sym("b"), 90000040],
+        [sym("lbl"), 90000042],
+        [sym("b"), "other_fn"],
+        [sym("lbl"), 90000040],
+        [sym("bl"), "rt_b_map_get_raw"],
+        [sym("b"), 90000042]
+    ])
+    jt_ok = xa_acr_verify_post_ra_cfg_a64_opts("f_jt", [
+        [sym("lbl"), "f_jt"],
+        [sym("bl"), "rt_acr_poll"],
+        [sym("adr-lbl"), 16, "xjtbl_1"],
+        [sym("ldr-rx"), 16, 16, 0, 1],
+        [sym("br"), 16],
+        [sym("lbl"), "xjtb_2"],
+        [sym("b"), "other_fn"],
+        [sym("lbl"), "xjtb_3"],
+        [sym("ret")]
+    ], xa_sb_put("xjtbl_1", ["xjtb_2", "xjtb_3"], {}))
+    if (not (pairp(p_ok) and
+        al_truthy(head(p_ok)) and
+        pairp(dt_ok) and
+        al_truthy(head(dt_ok)) and
+        pairp(jt_ok) and
+        al_truthy(head(jt_ok)))):
+        raise RuntimeError("acr-a64-selftest: positive CFG check failed")
+    else:
+        return True
+
+# Check frame-byte accounting, max-frame patching, and object target acceptance.
+# local
+# !caps: !try
+def xa_acr_a64_st_frame_guard():
+    fg_ir = [
+        [sym("lbl"), "xfn_fg"],
+        [sym("ldr-x"), 16, 28, 504],
+        [sym("cmp-sp"), 31, 16],
+        [sym("bcond"), "ls", "rt_sb_stack_err"],
+        [sym("stp-pre"), 29, 30, 31, -2],
+        [sym("mov-rr"), 29, 31],
+        [sym("sub-i"), 31, 31, 4095],
+        [sym("sub-i12"), 31, 31, 2],
+        [sym("bl"), "rt_acr_poll"],
+        [sym("ret")]
+    ]
+    fb = xa_acr_a64_user_frame_bytes(fg_ir, 16)
+    expected_fb = (16 + (16 + (4095 + 8192)))
+    mf = xa_acr_a64_max_frame(xa_acr_a64_max_frame(0, fg_ir), [[sym("ret")]])
+    dn = xa_norm_insts(xa_acr_rt_data_ir())
+    pd = xa_acr_a64_patch_max_frame(dn, 54321, None)
+    miss = xa_try((lambda : xa_acr_a64_patch_max_frame([[0, "acr_other"], [46, 0]], 1, None)))
+    miss_nil = xa_try((lambda : xa_acr_a64_patch_max_frame(None, 1, None)))
+    bad_q = xa_try((lambda : xa_acr_a64_patch_max_frame([[0, "acr_max_frame"], [0, "other"]], 1, None)))
+    bad_ext = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-ext"), 31, 31, 16]], 16)))
+    bad_aext = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("add-ext"), 31, 31, 16]], 16)))
+    bad_subr = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-r"), 31, 31, 16]], 16)))
+    bad_subsi = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("subs-i"), 31, 31, 16]], 16)))
+    bad_subsi12 = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("subs-i12"), 31, 31, 1]], 16)))
+    bad_flt = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-i"), 31, 31, 0.5]], 16)))
+    bad_neg = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-i"), 31, 31, -16]], 16)))
+    bad_ovf = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-i12"), 31, 31, 1]], 1073741824)))
+    ok_and = xa_try((lambda : xa_acr_a64_check_obj_target("aarch64-linux-android")))
+    ok_and2 = xa_try((lambda : xa_acr_a64_check_obj_target("arm64-android")))
+    bad_x64 = xa_try((lambda : xa_acr_a64_check_obj_target("x86-64-linux")))
+    bad_wasm = xa_try((lambda : xa_acr_a64_check_obj_target("wasm32-wasi")))
+    if (not (vecp(ok_and) and
+        al_eq(al_at(ok_and, 0), sym("ok")) and
+        al_truthy(xa_tgt_android_p(al_at(ok_and, 1))))):
+        raise RuntimeError("acr-a64-selftest: aarch64-linux-android rejected by xa-acr-a64-check-obj-target")
+    elif (not (vecp(ok_and2) and
+        al_eq(al_at(ok_and2, 0), sym("ok")) and
+        al_truthy(xa_tgt_android_p(al_at(ok_and2, 1))))):
+        raise RuntimeError("acr-a64-selftest: arm64-android alias rejected by xa-acr-a64-check-obj-target")
+    elif (vecp(bad_x64) and al_eq(al_at(bad_x64, 0), sym("ok"))):
+        raise RuntimeError("acr-a64-selftest: x86-64-linux accepted by xa-acr-a64-check-obj-target")
+    elif (vecp(bad_wasm) and al_eq(al_at(bad_wasm, 0), sym("ok"))):
+        raise RuntimeError("acr-a64-selftest: wasm32-wasi accepted by xa-acr-a64-check-obj-target")
+    elif (not al_equal(fb, expected_fb)):
+        raise RuntimeError(("acr-a64-selftest: frame bytes " + (str(fb) + (" != " + str(expected_fb)))))
+    elif (not al_equal(mf, expected_fb)):
+        raise RuntimeError(("acr-a64-selftest: max frame " + (str(mf) + (" != " + str(expected_fb)))))
+    elif (not al_truthy(xa_acr_c_quad_after_p(pd, "acr_max_frame", 54321))):
+        raise RuntimeError("acr-a64-selftest: acr_max_frame was not patched")
+    elif (vecp(miss) and al_eq(al_at(miss, 0), sym("ok"))):
+        raise RuntimeError("acr-a64-selftest: missing acr_max_frame label accepted")
+    elif (vecp(miss_nil) and al_eq(al_at(miss_nil, 0), sym("ok"))):
+        raise RuntimeError("acr-a64-selftest: nil .data accepted")
+    elif (vecp(bad_q) and al_eq(al_at(bad_q, 0), sym("ok"))):
+        raise RuntimeError("acr-a64-selftest: non-quad successor accepted")
+    elif (vecp(bad_ext) and al_eq(al_at(bad_ext, 0), sym("ok"))):
+        raise RuntimeError("acr-a64-selftest: dynamic sub-ext sp update accepted")
+    elif (vecp(bad_aext) and al_eq(al_at(bad_aext, 0), sym("ok"))):
+        raise RuntimeError("acr-a64-selftest: dynamic add-ext sp update accepted")
+    elif (vecp(bad_subr) and al_eq(al_at(bad_subr, 0), sym("ok"))):
+        raise RuntimeError("acr-a64-selftest: dynamic sub-r sp update accepted")
+    elif (vecp(bad_subsi) and al_eq(al_at(bad_subsi, 0), sym("ok"))):
+        raise RuntimeError("acr-a64-selftest: dynamic subs-i sp update accepted")
+    elif (vecp(bad_subsi12) and al_eq(al_at(bad_subsi12, 0), sym("ok"))):
+        raise RuntimeError("acr-a64-selftest: dynamic subs-i12 sp update accepted")
+    elif (vecp(bad_flt) and al_eq(al_at(bad_flt, 0), sym("ok"))):
+        raise RuntimeError("acr-a64-selftest: fractional f64 immediate accepted")
+    elif (vecp(bad_neg) and al_eq(al_at(bad_neg, 0), sym("ok"))):
+        raise RuntimeError("acr-a64-selftest: negative sub-i immediate accepted")
+    elif (vecp(bad_ovf) and al_eq(al_at(bad_ovf, 0), sym("ok"))):
+        raise RuntimeError("acr-a64-selftest: >1GiB frame overflow accepted")
+    else:
+        return True
+
+# Verify AArch64 ACR manifests and runtime lowering, then check CFG and frame guards.
+# !caps: (!jit !io !try)
+def xa_acr_selftest_a64():
+    xa_acr_a64_st_android()
+    xa_acr_a64_st_darwin()
     a64_asm_ir = xa_acr_a64_full_asm_ir()
     man = xa_acr_a64_manifest(a64_asm_ir)
     vr = xa_acr_validate_manifest(man)
@@ -1375,148 +1540,7 @@ def xa_acr_selftest_a64():
         if (nth(0, ver) is None):
             raise RuntimeError(("acr-a64-selftest: AIR verify failed: " + xa_be_a64_join_errs(nth(1, ver))))
         else:
-            pos_ir = [
-                [sym("lbl"), "f_pos"],
-                [sym("bl"), "rt_acr_poll"],
-                [sym("lbl"), ".Lloop"],
-                [sym("bl"), "rt_acr_poll"],
-                [sym("subs-i"), 0, 0, 1],
-                [sym("bcond"), "gt", ".Lloop"],
-                [sym("ret")]
-            ]
-            p_ok = xa_acr_verify_post_ra_cfg_a64("f_pos", pos_ir)
-            _m1 = xa_acr_a64_st_expect_cfg_err("poll-free-loop", "f_bad_loop", [
-                [sym("lbl"), "f_bad_loop"],
-                [sym("bl"), "rt_acr_poll"],
-                [sym("lbl"), ".Lloop"],
-                [sym("subs-i"), 0, 0, 1],
-                [sym("bcond"), "gt", ".Lloop"],
-                [sym("ret")]
-            ])
-            _m2 = xa_acr_a64_st_expect_cfg_err("unpolled-tail", "f_bad_tail", [[sym("lbl"), "f_bad_tail"], [sym("b"), "other_fn"]])
-            _m3 = xa_acr_a64_st_expect_cfg_err("shield-bypass-dead-edge-into-pad", "f_shield", [
-                [sym("lbl"), "f_shield"],
-                [sym("adr-lbl"), 0, 90000002],
-                [sym("bl"), "rt_acr_poll"],
-                [sym("ret")],
-                [sym("lbl"), 90000001],
-                [sym("b"), 90000002],
-                [sym("lbl"), 90000002],
-                [sym("b"), "other_fn"]
-            ])
-            _m4 = xa_acr_a64_st_expect_cfg_err("polled-edge-into-pad", "f_polled_pad", [
-                [sym("lbl"), "f_polled_pad"],
-                [sym("adr-lbl"), 0, 90000002],
-                [sym("bl"), "rt_acr_poll"],
-                [sym("b"), 90000002],
-                [sym("lbl"), 90000002],
-                [sym("b"), "other_fn"]
-            ])
-            dt_ok = xa_acr_verify_post_ra_cfg_a64("f_dead_tramp", [
-                [sym("lbl"), "f_dead_tramp"],
-                [sym("bl"), "rt_acr_poll"],
-                [sym("subs-i"), 0, 0, 7],
-                [sym("bcond"), "ne", 90000040],
-                [sym("b"), 90000042],
-                [sym("lbl"), 90000039],
-                [sym("b"), 90000040],
-                [sym("lbl"), 90000042],
-                [sym("b"), "other_fn"],
-                [sym("lbl"), 90000040],
-                [sym("bl"), "rt_b_map_get_raw"],
-                [sym("b"), 90000042]
-            ])
-            jt_ok = xa_acr_verify_post_ra_cfg_a64_opts("f_jt", [
-                [sym("lbl"), "f_jt"],
-                [sym("bl"), "rt_acr_poll"],
-                [sym("adr-lbl"), 16, "xjtbl_1"],
-                [sym("ldr-rx"), 16, 16, 0, 1],
-                [sym("br"), 16],
-                [sym("lbl"), "xjtb_2"],
-                [sym("b"), "other_fn"],
-                [sym("lbl"), "xjtb_3"],
-                [sym("ret")]
-            ], xa_sb_put("xjtbl_1", ["xjtb_2", "xjtb_3"], {}))
-            if (not (pairp(p_ok) and
-                al_truthy(head(p_ok)) and
-                pairp(dt_ok) and
-                al_truthy(head(dt_ok)) and
-                pairp(jt_ok) and
-                al_truthy(head(jt_ok)))):
-                raise RuntimeError("acr-a64-selftest: positive CFG check failed")
-            else:
-                fg_ir = [
-                    [sym("lbl"), "xfn_fg"],
-                    [sym("ldr-x"), 16, 28, 504],
-                    [sym("cmp-sp"), 31, 16],
-                    [sym("bcond"), "ls", "rt_sb_stack_err"],
-                    [sym("stp-pre"), 29, 30, 31, -2],
-                    [sym("mov-rr"), 29, 31],
-                    [sym("sub-i"), 31, 31, 4095],
-                    [sym("sub-i12"), 31, 31, 2],
-                    [sym("bl"), "rt_acr_poll"],
-                    [sym("ret")]
-                ]
-                fb = xa_acr_a64_user_frame_bytes(fg_ir, 16)
-                expected_fb = (16 + (16 + (4095 + 8192)))
-                mf = xa_acr_a64_max_frame(xa_acr_a64_max_frame(0, fg_ir), [[sym("ret")]])
-                dn = xa_norm_insts(xa_acr_rt_data_ir())
-                pd = xa_acr_a64_patch_max_frame(dn, 54321, None)
-                miss = xa_try((lambda : xa_acr_a64_patch_max_frame([[0, "acr_other"], [46, 0]], 1, None)))
-                miss_nil = xa_try((lambda : xa_acr_a64_patch_max_frame(None, 1, None)))
-                bad_q = xa_try((lambda : xa_acr_a64_patch_max_frame([[0, "acr_max_frame"], [0, "other"]], 1, None)))
-                bad_ext = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-ext"), 31, 31, 16]], 16)))
-                bad_aext = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("add-ext"), 31, 31, 16]], 16)))
-                bad_subr = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-r"), 31, 31, 16]], 16)))
-                bad_subsi = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("subs-i"), 31, 31, 16]], 16)))
-                bad_subsi12 = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("subs-i12"), 31, 31, 1]], 16)))
-                bad_flt = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-i"), 31, 31, 0.5]], 16)))
-                bad_neg = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-i"), 31, 31, -16]], 16)))
-                bad_ovf = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-i12"), 31, 31, 1]], 1073741824)))
-                ok_and = xa_try((lambda : xa_acr_a64_check_obj_target("aarch64-linux-android")))
-                ok_and2 = xa_try((lambda : xa_acr_a64_check_obj_target("arm64-android")))
-                bad_x64 = xa_try((lambda : xa_acr_a64_check_obj_target("x86-64-linux")))
-                bad_wasm = xa_try((lambda : xa_acr_a64_check_obj_target("wasm32-wasi")))
-                if (not (vecp(ok_and) and
-                    al_eq(al_at(ok_and, 0), sym("ok")) and
-                    al_truthy(xa_tgt_android_p(al_at(ok_and, 1))))):
-                    raise RuntimeError("acr-a64-selftest: aarch64-linux-android rejected by xa-acr-a64-check-obj-target")
-                elif (not (vecp(ok_and2) and
-                    al_eq(al_at(ok_and2, 0), sym("ok")) and
-                    al_truthy(xa_tgt_android_p(al_at(ok_and2, 1))))):
-                    raise RuntimeError("acr-a64-selftest: arm64-android alias rejected by xa-acr-a64-check-obj-target")
-                elif (vecp(bad_x64) and al_eq(al_at(bad_x64, 0), sym("ok"))):
-                    raise RuntimeError("acr-a64-selftest: x86-64-linux accepted by xa-acr-a64-check-obj-target")
-                elif (vecp(bad_wasm) and al_eq(al_at(bad_wasm, 0), sym("ok"))):
-                    raise RuntimeError("acr-a64-selftest: wasm32-wasi accepted by xa-acr-a64-check-obj-target")
-                elif (not al_equal(fb, expected_fb)):
-                    raise RuntimeError(("acr-a64-selftest: frame bytes " + (str(fb) + (" != " + str(expected_fb)))))
-                elif (not al_equal(mf, expected_fb)):
-                    raise RuntimeError(("acr-a64-selftest: max frame " + (str(mf) + (" != " + str(expected_fb)))))
-                elif (not al_truthy(xa_acr_c_quad_after_p(pd, "acr_max_frame", 54321))):
-                    raise RuntimeError("acr-a64-selftest: acr_max_frame was not patched")
-                elif (vecp(miss) and al_eq(al_at(miss, 0), sym("ok"))):
-                    raise RuntimeError("acr-a64-selftest: missing acr_max_frame label accepted")
-                elif (vecp(miss_nil) and al_eq(al_at(miss_nil, 0), sym("ok"))):
-                    raise RuntimeError("acr-a64-selftest: nil .data accepted")
-                elif (vecp(bad_q) and al_eq(al_at(bad_q, 0), sym("ok"))):
-                    raise RuntimeError("acr-a64-selftest: non-quad successor accepted")
-                elif (vecp(bad_ext) and al_eq(al_at(bad_ext, 0), sym("ok"))):
-                    raise RuntimeError("acr-a64-selftest: dynamic sub-ext sp update accepted")
-                elif (vecp(bad_aext) and al_eq(al_at(bad_aext, 0), sym("ok"))):
-                    raise RuntimeError("acr-a64-selftest: dynamic add-ext sp update accepted")
-                elif (vecp(bad_subr) and al_eq(al_at(bad_subr, 0), sym("ok"))):
-                    raise RuntimeError("acr-a64-selftest: dynamic sub-r sp update accepted")
-                elif (vecp(bad_subsi) and al_eq(al_at(bad_subsi, 0), sym("ok"))):
-                    raise RuntimeError("acr-a64-selftest: dynamic subs-i sp update accepted")
-                elif (vecp(bad_subsi12) and al_eq(al_at(bad_subsi12, 0), sym("ok"))):
-                    raise RuntimeError("acr-a64-selftest: dynamic subs-i12 sp update accepted")
-                elif (vecp(bad_flt) and al_eq(al_at(bad_flt, 0), sym("ok"))):
-                    raise RuntimeError("acr-a64-selftest: fractional f64 immediate accepted")
-                elif (vecp(bad_neg) and al_eq(al_at(bad_neg, 0), sym("ok"))):
-                    raise RuntimeError("acr-a64-selftest: negative sub-i immediate accepted")
-                elif (vecp(bad_ovf) and al_eq(al_at(bad_ovf, 0), sym("ok"))):
-                    raise RuntimeError("acr-a64-selftest: >1GiB frame overflow accepted")
-                else:
-                    return ("acr-a64-selftest ok (" + str(xa_list_len(opt_fns)) + " aarch64 routines, " + str(xa_list_len(xa_acr_man_asm_roots(man))) + " asm roots, CFG + frame-guard verified)")
+            _cfg = xa_acr_a64_st_cfg_cases()
+            _frame = xa_acr_a64_st_frame_guard()
+            return ("acr-a64-selftest ok (" + str(xa_list_len(opt_fns)) + " aarch64 routines, " + str(xa_list_len(xa_acr_man_asm_roots(man))) + " asm roots, CFG + frame-guard verified)")
 

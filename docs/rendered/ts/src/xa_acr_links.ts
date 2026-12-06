@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 3 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 12 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -14,11 +14,9 @@ export function xaAcrLinksDataForms(): unknown {
   ];
 }
 
-/**
- * Return Alien-S v2 runtime routines implementing actor links, trap-exit, exit signals,
- * and reap-time link propagation.
- */
-export function xaAcrLinksRoutines(): unknown {
+/** Collect the locked link-list operations that manage peer pins and in-flight nodes. */
+// local
+function xaAcrLinksLinkNodes(): unknown {
   return [
     [
       sym("routine"),
@@ -209,7 +207,14 @@ export function xaAcrLinksRoutines(): unknown {
         ],
         [sym("ret"), 0n]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Collect helpers to force a local exit or deliver a detached exit message. */
+// local
+function xaAcrLinksExitDelivery(): unknown {
+  return [
     [
       sym("routine"),
       "rt_acr_otp_force_exit",
@@ -428,7 +433,14 @@ export function xaAcrLinksRoutines(): unknown {
           ]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Collect local link, unlink, liveness and trap-exit entry points. */
+// local
+function xaAcrLinksLinkApi(): unknown {
+  return [
     [
       sym("routine"),
       "rt_acr_link",
@@ -809,7 +821,14 @@ export function xaAcrLinksRoutines(): unknown {
         [sym("call-void"), "rt_spin_unlock", sym("mlk")],
         [sym("ret"), [sym("if"), [sym("!="), sym("prev"), 0n], [sym("true")], [null]]]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Collect the explicit exit-signal entry point and the reaper propagation hook. */
+// local
+function xaAcrLinksExitPropagation(): unknown {
+  return [
     [
       sym("routine"),
       "rt_acr_exit_signal",
@@ -1141,7 +1160,14 @@ export function xaAcrLinksRoutines(): unknown {
           ]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Collect connection lifecycle and outgoing remote-monitor bookkeeping routines. */
+// local
+function xaAcrLinksRemoteMonitorNodes(): unknown {
+  return [
     [
       sym("routine"),
       "rt_acr_conn_alloc",
@@ -1409,7 +1435,14 @@ export function xaAcrLinksRoutines(): unknown {
         [sym("call-void"), "rt_spin_unlock", sym("lk")],
         [sym("ret"), sym("node")]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Collect the encoding and authenticated delivery routines for remote DOWN messages. */
+// local
+function xaAcrLinksRemoteMonitorDelivery(): unknown {
+  return [
     [
       sym("routine"),
       "rt_acr_deliver_rmon_down",
@@ -1627,7 +1660,14 @@ export function xaAcrLinksRoutines(): unknown {
           ]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Collect generation-scoped remote-monitor cleanup and incoming watcher allocation. */
+// local
+function xaAcrLinksRemoteMonitorCleanup(): unknown {
+  return [
     [
       sym("routine"),
       "rt_acr_rmon_flush_node_gen",
@@ -1866,7 +1906,14 @@ export function xaAcrLinksRoutines(): unknown {
         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("fl")], 0n, sym("n")],
         [sym("call-void"), "rt_spin_unlock", sym("lk")]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Collect the operations that attach, remove and purge incoming watchers. */
+// local
+function xaAcrLinksRemoteWatcherRegistry(): unknown {
+  return [
     [
       sym("routine"),
       "rt_acr_rwatch_attach",
@@ -2182,7 +2229,14 @@ export function xaAcrLinksRoutines(): unknown {
           ]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Collect the reaper notification and outgoing demonitor routines. */
+// local
+function xaAcrLinksRemoteWatchExit(): unknown {
+  return [
     [
       sym("routine"),
       "rt_acr_rwatch_on_exit",
@@ -2348,6 +2402,32 @@ export function xaAcrLinksRoutines(): unknown {
       ]
     ]
   ];
+}
+
+/** Return the ACR supervision and remote-monitor runtime routines in manifest order. */
+export function xaAcrLinksRoutines(): unknown {
+  return xaAppendFast(
+    xaAcrLinksLinkNodes(),
+    xaAppendFast(
+      xaAcrLinksExitDelivery(),
+      xaAppendFast(
+        xaAcrLinksLinkApi(),
+        xaAppendFast(
+          xaAcrLinksExitPropagation(),
+          xaAppendFast(
+            xaAcrLinksRemoteMonitorNodes(),
+            xaAppendFast(
+              xaAcrLinksRemoteMonitorDelivery(),
+              xaAppendFast(
+                xaAcrLinksRemoteMonitorCleanup(),
+                xaAppendFast(xaAcrLinksRemoteWatcherRegistry(), xaAcrLinksRemoteWatchExit())
+              )
+            )
+          )
+        )
+      )
+    )
+  );
 }
 
 /** Return the exact signature allowlist matching every (routine ...) in xa-acr-links-routines. */
