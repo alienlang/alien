@@ -50,7 +50,8 @@
     "(def pub-sum ((p pt)) -> i64 (fx+ (pt-a p) (if (pt-d p) 1 0)))\n"
     "(def- mk ((x i64)) -> pt (make-pt x \"m\" 0.5 nil))\n"
     "(def- via-ret ((x i64)) -> i64 (pt-a (mk x)))\n"
-    "(def- strs ((p pt) (r g/rec)) -> str (cat (pt-b p) (g/rec-name r)))\n"))
+    "(def- strs ((p pt) (r g/rec)) -> str (cat (pt-b p) (g/rec-name r)))\n"
+    "(def big-k ((p pt)) -> i64 (vec-ref p 2000000000000000000))\n"))
 
 ;; Corpus untyped callers: the accessor argument is unproven, so the shape test runs inline.
 (def- corpus-dyn () -> str
@@ -93,14 +94,15 @@
     "(print (try-run (lambda () (dyn-f9 (make-pt 1 \"s\" 0.0 nil)))))\n"
     "(print (try-run (lambda () (dyn-nested (vec (quote __struct_seg) 42 (make-pt 1 \"s\" 0.0 nil))))))\n"
     "(print (try-run (lambda () (dyn-xmod (make-pt 1 \"s\" 0.0 nil)))))\n"
-    "(print (try-run (lambda () (dyn-a (vec (quote __struct_pt) 1 \"s\" 1.0)))))\n"))
+    "(print (try-run (lambda () (dyn-a (vec (quote __struct_pt) 1 \"s\" 1.0)))))\n"
+    "(print (try-run (lambda () (big-k (make-pt 1 \"s\" 0.0 nil)))))\n"))
 
 ;; Expected output lines of the corpus (the pre-inlining compiler's output, identical at -O1 and -O2).
 (def- expected-lines () -> (list str)
   (let ((rte "#(err \"Runtime type error\\n\")")
         (i64e "#(err \"Type error: expected i64, got string\\n\")"))
     (list "3000000" "18000000" "9000000" "250.0" "700000" "5" "41" "abcd" "2.5" "t" "9" "11"
-          rte rte i64e i64e rte rte rte rte rte rte)))
+          rte rte i64e i64e rte rte rte rte rte rte "#(err \"Index out of bounds\\n\")")))
 
 ;; Prints one result line and returns 1 on failure, 0 otherwise.
 (def- report ((ok bool) (label str) (detail str)) -> i64 !io
@@ -141,6 +143,34 @@
                (fx+ (check-mode "aarch64 -O1" (run-mode alien (cons "-O1" a64) nil qemu work "a1"))
                     (check-mode "aarch64 -O2" (run-mode alien (cons "-O2" a64) nil qemu work "a2"))))))
     (fx+ f1 (fx+ f2 (fx+ f3 fa)))))
+
+;; Source whose accessor-shaped `big-k` indexes with a BigInt literal (beyond i64, so the typechecker rejects it).
+(def- bigint-src () -> str
+  (cat
+    "(struct pt (a i64) (b str) (c f64) (d bool))\n"
+    "(def big-k ((p pt)) -> i64 (vec-ref p 100000000000000000000))\n"
+    "(def- try-run (th) !try (xa-try th))\n"
+    "(print (try-run (lambda () (big-k (make-pt 1 \"s\" 0.0 nil)))))\n"))
+
+;; Outcome of compiling (and, on success, running) the BigInt index source at one tier: the run's stdout, or the
+;; first compile diagnostic line tagged `cerr:` (backtraces differ between tiers).
+(def- bigint-outcome ((alien str) (opt str) (work str)) -> str (!fs !exec)
+  (let* ((src (join-path work "bigint.aln"))
+         (bin (join-path work (cat "bigint" opt)))
+         (c (sh/exec-cmd (list alien opt "--file" src "--bin" bin) "")))
+    (if (fx= (at c 0) 0)
+      (at (sh/exec-cmd (list bin) "") 1)
+      (cat "cerr:" (list-head-or (s/split-lines (cat (at c 1) (at c 2))) "")))))
+
+;; A BigInt literal accessor index never crashes the -O2 accessor scan: -O1 and -O2 agree, and the result is either
+;; the typechecker's clean rejection or the runtime `Index out of bounds` error.
+(def- check-bigint-index ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((_w (write-file (join-path work "bigint.aln") (bigint-src)))
+         (o1 (bigint-outcome alien "-O1" work))
+         (o2 (bigint-outcome alien "-O2" work))
+         (clean (or (s/contains o2 "Index out of bounds") (s/contains o2 "argument to vec-ref expected i64"))))
+    (report (and clean (equal o1 o2) (not (s/contains o2 "Expected integer")) (not (s/contains o2 "xa-air-l-sacc")))
+            "BigInt literal accessor index: -O1 == -O2, clean error" (s/trunc (cat o1 (cat " | " o2)) 600 "..."))))
 
 ;; Text of the AIR-L function `name` (from its header to the next function header), or "".
 (def- func-text ((air str) (name str)) -> str
@@ -246,7 +276,7 @@
          (_m (sh/mkdir-p work))
          (_g (write-file (join-path work "geo.aln") (geo-src)))
          (_w (write-file (join-path work "corpus.aln") (cat (corpus-defs) (cat (corpus-dyn) (cat (corpus-pos) (corpus-neg))))))
-         (fails (fx+ (check-runs alien (sh/find-qemu-aarch64) work) (fx+ (check-ir alien work) (check-asm alien work)))))
+         (fails (fx+ (check-runs alien (sh/find-qemu-aarch64) work) (fx+ (check-ir alien work) (fx+ (check-asm alien work) (check-bigint-index alien work))))))
     (if (fx= fails 0)
       (progn (print "p8_struct_inline_test: PASS") 0)
       (progn (print (cat "p8_struct_inline_test: FAIL (" (cat (str fails) " check(s))"))) 1))))
