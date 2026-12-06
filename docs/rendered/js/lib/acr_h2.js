@@ -1483,7 +1483,7 @@ function acr_h2__h2SrvWorkerLoop(handler, writer, coord, retiring) {
     const __xar_m = __xar_msg[1];
     if (false) {
       acr_h2__srvWorkerRun(handler, writer, coord, sid, acr_h2__makeReqMap(method, path, scheme, authority, headers, trailers, body));
-      if (al_truthy(srvWorkerVerdict(coord, -10000n))) {
+      if (al_truthy(srvWorkerVerdict(coord, al_wrap((sysTimeNs() + 10000000000n)), 10000n))) {
         return acr_h2__h2SrvWorkerLoop(handler, writer, coord, null);
       } else {
         return sym("stopped");

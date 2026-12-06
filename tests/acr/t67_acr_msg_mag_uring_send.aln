@@ -6,10 +6,11 @@
 ;;;      after keeps it warm, and sustained idle trims it to the 256-node warm floor within 3 s.
 ;;;   c) 14 KiB responses: 8 clients x 40 rounds over loopback TCP, verified byte for byte. With a ring, staged SENDs
 ;;;      (ALIEN_ACR_URING_SEND_ALL=1 in the runner's uring tier) map at most a few slabs in total (selector 41) and the
-;;;      pool keeps at most its cap (selector 40); T67_POOL0=1 (both pool caps 0) requires zero cached slabs and nodes.
+;;;      pool keeps at most its cap (selector 40); T67_POOL0=1 (both pool caps 0) requires zero cached slabs and nodes;
+;;;      T67_REQUIRE_RING=1 (the x86-64 uring tiers) fails instead of skipping when no ring runs.
 ;;;   d) Clock: sys-time-ns (rewritten to the vDSO reader) agrees with acr-monotonic-ns and never runs backwards, on
-;;;      main and on 4 actors; recv-match :after waits out its deadline; the H2 worker verdict wait (negative budget,
-;;;      no clock read) returns its verdict, times out, and survives a stray message.
+;;;      main and on 4 actors; recv-match :after waits out its deadline; the H2 worker verdict wait returns its
+;;;      verdict, times out, survives a stray message, and keeps its original deadline across a late stray.
 ;;; Pool selectors 40..42 are read through the existing xfer op 5 hook. Without a ring the staging checks report
 ;;; [SKIP] (epoll tier and qemu-aarch64) while every correctness check still runs.
 
@@ -256,8 +257,8 @@
       (spawn client (list port i rounds parent))
       (spawn-clients port (fx+ i 1) n rounds parent))))
 
-;; Run 8 x 40 verified 14 KiB responses twice and check the staging pool counters.
-(def- run-send ((pool0 bool)) -> str (!io !actors)
+;; Run 8 x 40 verified 14 KiB responses twice and check the staging pool counters (require-ring fails without a ring).
+(def- run-send ((pool0 bool) (require-ring bool)) -> str (!io !actors)
   (let* ((me (self))
          (lp (net/acr-tcp-listen 0))
          (_l (assert-ok "listen" (pairp lp)))
@@ -272,8 +273,12 @@
          (cached (uring-stat 40)))
     (net/acr-tcp-close (car lp))
     (assert-ok "every 14 KiB response verified" (fx= (fx+ n1 n2) 640))
+    (assert-ok "a ring is required in this tier" (or ring-p (not require-ring)))
     (cond
-      (pool0 (assert-ok (cat "SEND_POOL_CAP=0 caches no slab (cached=" (str cached) ")") (fx= cached 0)))
+      (pool0
+       (assert-ok (cat "SEND_POOL_CAP=0 caches no slab (cached=" (str cached) ")") (fx= cached 0))
+       (assert-ok (cat "SEND_POOL_CAP=0 maps one slab per staged write (maps=" (str maps2) ")")
+         (or (not require-ring) (fx>= maps2 320))))
       ((not (or ring-p (fx> maps2 0)))
        (print "[SKIP] t67 staging pool checks: no io_uring ring with staged SENDs"))
       (t
@@ -295,13 +300,20 @@
       (assert-ok "sys-time-ns never runs backwards" (fx>= now prev))
       (clock-steady now (fx- n 1)))))
 
+;; Run k short recv-match :after 5 waits, each checked against its own deadline.
+(def- short-deadlines ((k i64)) -> bool (!io !actors)
+  (if (fx<= k 0)
+    t
+    (let ((t0 (sys-time-ns)))
+      (recv-match ((:after 5) t))
+      (assert-ok "actor recv-match :after waits its deadline" (fx>= (fx- (sys-time-ns) t0) 5000000))
+      (short-deadlines (fx- k 1)))))
+
 ;; Clock actor: 5,000 steady readings and 5 short recv-match deadlines, then report.
 (def- clock-actor ((parent pid)) (!io !actors)
   (clock-steady (sys-time-ns) 5000)
-  (let ((t0 (sys-time-ns)))
-    (recv-match ((:after 5) t))
-    (assert-ok "actor recv-match :after waits its deadline" (fx>= (fx- (sys-time-ns) t0) 5000000))
-    (send parent 'clock-ok)))
+  (short-deadlines 5)
+  (send parent 'clock-ok))
 
 ;; Await n 'clock-ok reports.
 (def- await-clock ((n i64)) -> bool !actors
@@ -310,6 +322,16 @@
     (let ((r (recv-timeout 10000)))
       (assert-ok "clock actor report" (and (pairp r) (eq (cdr r) 'clock-ok)))
       (await-clock (fx- n 1)))))
+
+;; H2 worker verdict wait with a fresh budget of ms milliseconds, as the H2 worker loop calls it.
+(def- verdict-in ((me pid) (ms i64)) -> bool (!io !actors)
+  (h2c/srv-worker-verdict me (fx+ (sys-time-ns) (fx* ms 1000000)) ms))
+
+;; Send a stray symbol to w after ms milliseconds.
+(def- stray-after ((w pid) (ms i64)) -> bool !actors
+  (recv-match ((:after ms) t))
+  (send w 't67-stray)
+  t)
 
 ;; Send a stray symbol, then the pooled verdict 20 ms later, to w.
 (def- stray-then-pooled ((w pid)) -> bool !actors
@@ -336,25 +358,33 @@
       (recv-match ((:after 30) t))
       (assert-ok "recv-match :after 30 waits its deadline" (fx>= (fx- (sys-time-ns) t1) 30000000)))
     (send me (h2c/H2WkPooled))
-    (assert-ok "H2 verdict: pooled" (h2c/srv-worker-verdict me -10000))
+    (assert-ok "H2 verdict: pooled" (verdict-in me 10000))
     (send me (h2c/H2WkStop))
-    (assert-ok "H2 verdict: stop" (not (h2c/srv-worker-verdict me -10000)))
+    (assert-ok "H2 verdict: stop" (not (verdict-in me 10000)))
     (let ((t2 (sys-time-ns)))
-      (assert-ok "H2 verdict: budget timeout" (not (h2c/srv-worker-verdict me -40)))
+      (assert-ok "H2 verdict: budget timeout" (not (verdict-in me 40)))
       (assert-ok "H2 verdict waits its budget" (fx>= (fx- (sys-time-ns) t2) 40000000)))
     (spawn stray-then-pooled (list me))
-    (assert-ok "H2 verdict: stray then pooled" (h2c/srv-worker-verdict me -5000))
+    (assert-ok "H2 verdict: stray then pooled" (verdict-in me 5000))
+    ;; A stray near the end must not extend the original deadline.
+    (spawn stray-after (list me 200))
+    (let ((t3 (sys-time-ns)))
+      (assert-ok "H2 verdict: late stray then timeout" (not (verdict-in me 300)))
+      (let ((w3 (elapsed-ms t3)))
+        (assert-ok (cat "H2 verdict keeps its deadline across a stray (waited_ms=" (str w3) ")")
+          (and (fx>= w3 290) (fx< w3 1500)))))
     (cat "clock_ns_per_call=" (str per-call))))
 
 ;; Run every phase and print the PASS line.
 (def- run-all () -> i64 (!io !actors !fs-ro)
   (let* ((pool0 (equal (env-get "T67_POOL0") "1"))
+         (require-ring (equal (env-get "T67_REQUIRE_RING") "1"))
          (_p0 (print "t67 phase flood"))
          (flood (run-flood))
          (_p1 (print "t67 phase hysteresis"))
          (hyst (run-hysteresis pool0))
          (_p2 (print "t67 phase send"))
-         (send-stats (run-send pool0))
+         (send-stats (run-send pool0 require-ring))
          (_p3 (print "t67 phase clock"))
          (clock (run-clock)))
     (print (cat "PASS t67_acr_msg_mag_uring_send flood=" (str flood) " " hyst " " send-stats " " clock

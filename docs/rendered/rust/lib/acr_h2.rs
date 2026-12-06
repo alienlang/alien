@@ -1324,7 +1324,7 @@ pub mod acr_h2 {
             Some(__xar_m) => {
                 if false {
                     srv_worker_run(handler, writer, coord, sid, make_req_map(method, path, scheme, authority, headers, trailers, body));
-                    if al_truthy(&(srv_worker_verdict(coord, -10000))) {
+                    if al_truthy(&(srv_worker_verdict(coord, al_wrap((sys_time_ns() + 10000000000)), 10000))) {
                         h2_srv_worker_loop(handler, writer, coord, None)
                     } else {
                         sym("stopped")

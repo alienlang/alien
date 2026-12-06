@@ -1369,6 +1369,8 @@ xa_acr_lib_free_routines() ->
                     ]
                 ],
                 ['call-void', "rt_acr_upb_stg_drain"],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_upb_stg_cap"]], 0, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_upb_stg_miss"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_shard_base"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_nshards"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_wshards"]], 0, 0],

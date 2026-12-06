@@ -24,7 +24,7 @@
 ;;; chunk, +125440 reactor peer-stall snapshots (64 x 16 B), +126464 last clock reading, +126472 unarmed relative recv
 ;;; deadline queue (count, +126480 oldest tick, 32 x 32 B entries at +126488..+127511), +127520 capture-block magazine
 ;;; (head, count), +127536 old-gen slab magazines (4 x 16 B: 64K/128K/256K/512K), +127600 message-node magazine
-;;; (head, count; at most 64 nodes); actor TC+184 (inside the live
+;;; (head, count; at most 64 x 4 KiB / 16 x 16 KiB nodes); actor TC+184 (inside the live
 ;;; snapshot range [8..512)) marks a VMA-split old-gen (mremap DONTUNMAP/FIXED, never recycled); the rest is free.
 ;;; ============================================================================
 

@@ -3493,11 +3493,11 @@ xa_acr_upb_stg_routines() ->
                     ],
                     ['set!', i, ['+', i, 1]]
                 ],
-                [xadd, i64, ['i64->ptr', ['sym-addr', "acr_upb_stg_miss"]], 0, 1],
                 [
                     'let',
                     [[m, i64, [sys, mmap, 0, 65536, 3, 34, -1, 0]]],
                     ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [ret, 0]],
+                    [xadd, i64, ['i64->ptr', ['sym-addr', "acr_upb_stg_miss"]], 0, 1],
                     [ret, m]
                 ]
             ]
@@ -3815,7 +3815,16 @@ xa_acr_upb_send_routines() ->
                         [[off, i64], [status, i64]],
                         [call, "rt_acr_upb_send_loop", ['and', sbl, -2], th, fd, data, tmo_ms, stg, off0],
                         [xadd, i64, ['i64->ptr', tslot], 40, -1],
-                        ['if', ['!=', big, 0], ['call-void', "rt_acr_upb_stg_put", stg]],
+                        [
+                            'if',
+                            ['!=', big, 0],
+                            [
+                                'if',
+                                ['==', status, 0],
+                                ['call-void', "rt_acr_upb_stg_put", stg],
+                                ['sys-void', munmap, stg, 65536]
+                            ]
+                        ],
                         [
                             'let',
                             [

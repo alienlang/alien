@@ -5818,11 +5818,11 @@ function xaAcrUpbStgRoutines(): unknown {
           ],
           [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
         ],
-        [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_upb_stg_miss"]], 0n, 1n],
         [
           sym("let"),
           [[sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0n, 65536n, 3n, 34n, -1n, 0n]]],
           [sym("if"), [sym("or"), [sym("<="), sym("m"), 0n], [sym("u>"), sym("m"), -4096n]], [sym("ret"), 0n]],
+          [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_upb_stg_miss"]], 0n, 1n],
           [sym("ret"), sym("m")]
         ]
       ]
@@ -6338,7 +6338,16 @@ function xaAcrUpbSendRoutines(): unknown {
               sym("off0")
             ],
             [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 40n, -1n],
-            [sym("if"), [sym("!="), sym("big"), 0n], [sym("call-void"), "rt_acr_upb_stg_put", sym("stg")]],
+            [
+              sym("if"),
+              [sym("!="), sym("big"), 0n],
+              [
+                sym("if"),
+                [sym("=="), sym("status"), 0n],
+                [sym("call-void"), "rt_acr_upb_stg_put", sym("stg")],
+                [sym("sys-void"), sym("munmap"), sym("stg"), 65536n]
+              ]
+            ],
             [
               sym("let"),
               [

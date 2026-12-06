@@ -757,7 +757,9 @@
         (call-void "rt_spin_unlock" lk)))))
 
 ;; Emit the per-worker message-node magazine: a lock-free [head, count] list at sched TC+127600 that refills from
-;; and spills to acr_msg_batches in 32-node batches, so steady fanout takes acr_msg_lock once per 32 nodes.
+;; and spills to acr_msg_batches in B-node batches (B = 32 x 4 KiB on x86-64, 8 x 16 KiB on AArch64), so steady fanout
+;; takes acr_msg_lock once per B nodes. A magazine keeps at most 2B nodes (256 KiB) warm per worker and is never trimmed;
+;; the global pool counts only nodes on acr_msg_head and acr_msg_batches (acr_msg_cnt = |head| + B * |batches|).
 (def- xa-acr-rt-core-msg-mag ()
   '(
     ;; This worker's message magazine slot, or 0 for native main, non-worker threads and pools whose node cap
@@ -775,8 +777,8 @@
       (store i64 (i64->ptr n) 16 0)
       (ret n))
 
-    ;; Refill the empty magazine ms with one 32-node batch off acr_msg_batches (O(1) under acr_msg_lock), else with
-    ;; up to 32 single nodes off acr_msg_head. Returns one stamped node (the rest stay in ms), or 0 when both are empty.
+    ;; Refill the empty magazine ms with one B-node batch off acr_msg_batches (O(1) under acr_msg_lock), else with
+    ;; up to B single nodes off acr_msg_head. Returns one stamped node (the rest stay in ms), or 0 when both are empty.
     (routine "rt_acr_msg_refill" ((ms i64) (nsz i64)) -> (i64)
       (attrs noguard)
       (let ((lk i64 (sym-addr "acr_msg_lock"))
@@ -784,6 +786,7 @@
             (gb i64 (sym-addr "acr_msg_batches"))
             (ca i64 (sym-addr "acr_msg_cnt"))
             (ga i64 (sym-addr "acr_msg_gact"))
+            (bsz i64 (if (== (arch-id) 1) 8 32))
             (fst i64 0)
             (n i64 0))
         (if (and (== (load-acq i64 (i64->ptr gb) 0) 0) (== (load-acq i64 (i64->ptr hd) 0) 0)) (ret 0))
@@ -793,11 +796,11 @@
         (if (!= fst 0)
           (progn
             (store i64 (i64->ptr gb) 0 (load i64 (i64->ptr fst) 8))
-            (set! n 32))
+            (set! n bsz))
           (let ((cur i64 (load i64 (i64->ptr hd) 0))
                 (lst i64 0))
             (set! fst cur)
-            (while (and (!= cur 0) (< n 32))
+            (while (and (!= cur 0) (< n bsz))
               (set! lst cur)
               (set! cur (load i64 (i64->ptr cur) 0))
               (set! n (+ n 1)))
@@ -813,30 +816,32 @@
         (store i64 (i64->ptr ms) 8 (- n 1))
         (tailcall "rt_acr_msg_node_init" fst nsz)))
 
-    ;; Spill the newest 32 of the 64 nodes in magazine ms as one batch onto acr_msg_batches (one locked splice; the
-    ;; batch head's +8 links the next batch), or unmap them when the global pool cannot take 32 more within cap nodes.
+    ;; Spill the newest B of the 2B nodes in magazine ms as one batch onto acr_msg_batches (one locked splice; the
+    ;; batch head's +8 links the next batch), or unmap them when the global pool cannot take B more within cap nodes.
+    ;; Spills are the only batch producer, so every batch holds exactly B nodes.
     (routine "rt_acr_msg_spill" ((ms i64) (cap i64) (nsz i64)) -> ()
       (attrs noguard)
       (let ((b i64 (load i64 (i64->ptr ms) 0))
             (lst i64 (load i64 (i64->ptr ms) 0))
+            (bsz i64 (if (== (arch-id) 1) 8 32))
             (i i64 1)
             (lk i64 (sym-addr "acr_msg_lock"))
             (ca i64 (sym-addr "acr_msg_cnt")))
-        (while (< i 32)
+        (while (< i bsz)
           (set! lst (load i64 (i64->ptr lst) 0))
           (set! i (+ i 1)))
         (store i64 (i64->ptr ms) 0 (load i64 (i64->ptr lst) 0))
-        (store i64 (i64->ptr ms) 8 (- (load i64 (i64->ptr ms) 8) 32))
+        (store i64 (i64->ptr ms) 8 (- (load i64 (i64->ptr ms) 8) bsz))
         (store i64 (i64->ptr lst) 0 0)
         (if (!= (xchg i64 (i64->ptr lk) 0 1) 0)
           (call-void "rt_spin_lock" lk))
         (let ((cnt i64 (load i64 (i64->ptr ca) 0)))
-          (if (<= (+ cnt 32) cap)
+          (if (<= (+ cnt bsz) cap)
             (let ((gb i64 (sym-addr "acr_msg_batches"))
                   (ga i64 (sym-addr "acr_msg_gact")))
               (store i64 (i64->ptr b) 8 (load i64 (i64->ptr gb) 0))
               (store i64 (i64->ptr gb) 0 b)
-              (store i64 (i64->ptr ca) 0 (+ cnt 32))
+              (store i64 (i64->ptr ca) 0 (+ cnt bsz))
               (store i64 (i64->ptr ga) 0 (+ (load i64 (i64->ptr ga) 0) 1))
               (store-rel i64 (i64->ptr lk) 0 0)
               (ret))))
@@ -852,7 +857,7 @@
 (def- xa-acr-rt-core-msg-pool ()
   '(
     ;; Allocate a 4 KiB (x86-64) or 16 KiB (AArch64) message node: lock-free from this worker's magazine, else a
-    ;; 32-node refill or (native main and non-workers) one locked pop from ACR's byte-capped global pool, else a fresh
+    ;; B-node refill or (native main and non-workers) one locked pop from ACR's byte-capped global pool, else a fresh
     ;; 64 KiB block. Layout [+0 next=0, +8 alloc_bytes=nsz, +16 flags=0] matches rt_w2p_msg_alloc, so nodes are 100%
     ;; interchangeable with rt_w2p_msg_free.
     (routine "rt_acr_msg_alloc" () -> (i64)
@@ -922,7 +927,7 @@
                 (sys-void munmap (+ bm nsz) (- 65536 nsz))))))
         (tailcall "rt_acr_msg_node_init" bm nsz)))
 
-    ;; Recycle a plain single-page ACR message node into this worker's magazine (spilling 32 at 64), else into
+    ;; Recycle a plain single-page ACR message node into this worker's magazine (spilling B at 2B), else into
     ;; ACR's byte-capped global slab; delegate slow-flag nodes (xfer/sbin/remote), oversized frames, or overflow
     ;; past cap to rt_w2p_msg_free.
     (routine "rt_acr_msg_free" ((msg i64)) -> ()
@@ -940,7 +945,7 @@
                 (store i64 (i64->ptr msg) 0 (load i64 (i64->ptr ms) 0))
                 (store i64 (i64->ptr ms) 0 msg)
                 (store i64 (i64->ptr ms) 8 c)
-                (if (< c 64) (ret))
+                (if (< c (if (== (arch-id) 1) 16 64)) (ret))
                 (tailcall "rt_acr_msg_spill" ms cap nsz)))
             (let* ((lk i64 (sym-addr "acr_msg_lock"))
                    (hd i64 (sym-addr "acr_msg_head"))
@@ -1014,6 +1019,8 @@
         (store i64 (i64->ptr hd) 0 0)
         (store i64 (i64->ptr gb) 0 0)
         (store i64 (i64->ptr (sym-addr "acr_msg_cnt")) 0 0)
+        (store i64 (i64->ptr (sym-addr "acr_msg_gact")) 0 0)
+        (store i64 (i64->ptr (sym-addr "acr_msg_trim_act")) 0 0)
         (store i64 (i64->ptr (sym-addr "acr_msg_trim_ns")) 0 0)
         (store-rel i64 lp 0 0)
         (while (!= bat 0)
@@ -1052,10 +1059,14 @@
       (let ((keep i64 (if (== (arch-id) 1) 64 256))
             (ts i64 (load-acq i64 (i64->ptr (sym-addr "acr_msg_trim_ns")) 0)))
         (if (or (== ts 0) (<= (load-acq i64 (i64->ptr (sym-addr "acr_msg_cnt")) 0) keep)) (ret 0))
-        (ret (+ ts 251000000))))
+        ;; A trim that yielded to work leaves a past due time: retry at most every 10 ms, never as a busy wake.
+        (let ((now i64 (call "rt_acr_now_ns"))
+              (due i64 (+ ts 251000000)))
+          (if (<= now 0) (ret 0))
+          (ret (if (> due now) due (+ now 10000000))))))
 
-    ;; Under acr_msg_lock detach one whole 32-node batch, else up to 64 single nodes beyond keep, and return them
-    ;; chained through +0 (0 when the pool is within keep). acr_msg_cnt always equals the nodes on both lists.
+    ;; Under acr_msg_lock detach up to 64 single nodes beyond keep, else (head exhausted) one whole B-node batch,
+    ;; and return them chained through +0 (0 when the pool is within keep). acr_msg_cnt equals |head| + B * |batches|.
     (routine "rt_acr_msg_trim_detach" ((keep i64)) -> (i64)
       (attrs noguard)
       (let ((lk i64 (sym-addr "acr_msg_lock"))
@@ -1067,10 +1078,10 @@
           (call-void "rt_spin_lock" lk))
         (let ((cnt i64 (load i64 (i64->ptr ca) 0))
               (b i64 (load i64 (i64->ptr gb) 0)))
-          (if (and (> cnt keep) (!= b 0))
+          (if (and (> cnt keep) (!= b 0) (== (load i64 (i64->ptr hd) 0) 0))
             (progn
               (store i64 (i64->ptr gb) 0 (load i64 (i64->ptr b) 8))
-              (store i64 (i64->ptr ca) 0 (- cnt 32))
+              (store i64 (i64->ptr ca) 0 (- cnt (if (== (arch-id) 1) 8 32)))
               (store-rel i64 (i64->ptr lk) 0 0)
               (ret b)))
           (let ((cur i64 (load i64 (i64->ptr hd) 0))
@@ -1088,9 +1099,9 @@
         (ret batch)))
 
     ;; Trim excess idle nodes from the global pool down to a 1 MiB warm floor (256 nodes on 4 KiB x64, 64 nodes on
-    ;; 16 KiB AArch64) once rt_acr_msg_trim_ready reports 250 ms without pool activity, unmapping one batch (or up to
-    ;; 64 nodes) per step while yielding to worker wakes/timers/I/O. Native main (w == 0) trims at most 256 nodes per
-    ;; idle wait so a high ALIEN_ACR_MSG_POOL_CAP never stalls it. Worker magazines stay warm (64 nodes at most).
+    ;; 16 KiB AArch64) once rt_acr_msg_trim_ready reports 250 ms without pool activity, unmapping up to 64 nodes (or one
+    ;; batch) per step while yielding to worker wakes/timers/I/O. Native main (w == 0) trims at most 256 nodes per
+    ;; idle wait so a high ALIEN_ACR_MSG_POOL_CAP never stalls it. Worker magazines stay warm (at most 256 KiB each).
     (routine "rt_acr_msg_pool_trim_idle" ((w i64) (wseq_s i64) (dl i64) (epfd i64)) -> ()
       (attrs noguard)
       (let* ((nsz i64 (if (== (arch-id) 1) 16384 4096))

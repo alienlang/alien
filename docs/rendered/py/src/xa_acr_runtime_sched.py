@@ -4916,13 +4916,17 @@ def xa_acr_rt_sched_vdso_clock():
             None,
             sym("->"),
             [sym("val")],
+            [sym("call-void"), "rt_w1s_chk_cap", 1],
             [
                 sym("let"),
                 [[sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]],
+                [sym("if"), [sym("<"), sym("now"), 0], [sym("ret"), [sym("fix-word"), 0]]],
                 [
-                    sym("ret"),
-                    [sym("fix-word"), [sym("shl"), [sym("if"), [sym("<"), sym("now"), 0], 0, sym("now")], 3]]
-                ]
+                    sym("if"),
+                    [sym("=="), [sym("sar"), [sym("shl"), sym("now"), 3], 3], sym("now")],
+                    [sym("ret"), [sym("fix-word"), [sym("shl"), sym("now"), 3]]]
+                ],
+                [sym("ret"), [sym("call-rt"), "rt_u64_to_val", sym("now")]]
             ]
         ]
     ]

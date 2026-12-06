@@ -2471,7 +2471,9 @@ fn xa_acr_rt_core_compact_blocks() -> Val {
 }
 
 /// Emit the per-worker message-node magazine: a lock-free [head, count] list at sched TC+127600 that refills from
-/// and spills to acr_msg_batches in 32-node batches, so steady fanout takes acr_msg_lock once per 32 nodes.
+/// and spills to acr_msg_batches in B-node batches (B = 32 x 4 KiB on x86-64, 8 x 16 KiB on AArch64), so steady fanout
+/// takes acr_msg_lock once per B nodes. A magazine keeps at most 2B nodes (256 KiB) warm per worker and is never trimmed;
+/// the global pool counts only nodes on acr_msg_head and acr_msg_batches (acr_msg_cnt = |head| + B * |batches|).
 // local
 fn xa_acr_rt_core_msg_mag() -> Val {
     vec![
@@ -2512,6 +2514,7 @@ fn xa_acr_rt_core_msg_mag() -> Val {
                     vec![sym("gb"), sym("i64"), vec![sym("sym-addr"), "acr_msg_batches"]],
                     vec![sym("ca"), sym("i64"), vec![sym("sym-addr"), "acr_msg_cnt"]],
                     vec![sym("ga"), sym("i64"), vec![sym("sym-addr"), "acr_msg_gact"]],
+                    vec![sym("bsz"), sym("i64"), vec![sym("if"), vec![sym("=="), vec![sym("arch-id")], 1], 8, 32]],
                     vec![sym("fst"), sym("i64"), 0],
                     vec![sym("n"), sym("i64"), 0]
                 ],
@@ -2542,7 +2545,7 @@ fn xa_acr_rt_core_msg_mag() -> Val {
                             0,
                             vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("fst")], 8]
                         ],
-                        vec![sym("set!"), sym("n"), 32]
+                        vec![sym("set!"), sym("n"), sym("bsz")]
                     ],
                     vec![
                         sym("let"),
@@ -2553,7 +2556,7 @@ fn xa_acr_rt_core_msg_mag() -> Val {
                         vec![sym("set!"), sym("fst"), sym("cur")],
                         vec![
                             sym("while"),
-                            vec![sym("and"), vec![sym("!="), sym("cur"), 0], vec![sym("<"), sym("n"), 32]],
+                            vec![sym("and"), vec![sym("!="), sym("cur"), 0], vec![sym("<"), sym("n"), sym("bsz")]],
                             vec![sym("set!"), sym("lst"), sym("cur")],
                             vec![sym("set!"), sym("cur"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 0]],
                             vec![sym("set!"), sym("n"), vec![sym("+"), sym("n"), 1]]
@@ -2612,13 +2615,14 @@ fn xa_acr_rt_core_msg_mag() -> Val {
                 vec![
                     vec![sym("b"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ms")], 0]],
                     vec![sym("lst"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ms")], 0]],
+                    vec![sym("bsz"), sym("i64"), vec![sym("if"), vec![sym("=="), vec![sym("arch-id")], 1], 8, 32]],
                     vec![sym("i"), sym("i64"), 1],
                     vec![sym("lk"), sym("i64"), vec![sym("sym-addr"), "acr_msg_lock"]],
                     vec![sym("ca"), sym("i64"), vec![sym("sym-addr"), "acr_msg_cnt"]]
                 ],
                 vec![
                     sym("while"),
-                    vec![sym("<"), sym("i"), 32],
+                    vec![sym("<"), sym("i"), sym("bsz")],
                     vec![sym("set!"), sym("lst"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("lst")], 0]],
                     vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
                 ],
@@ -2634,7 +2638,7 @@ fn xa_acr_rt_core_msg_mag() -> Val {
                     sym("i64"),
                     vec![sym("i64->ptr"), sym("ms")],
                     8,
-                    vec![sym("-"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ms")], 8], 32]
+                    vec![sym("-"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ms")], 8], sym("bsz")]
                 ],
                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("lst")], 0, 0],
                 vec![
@@ -2647,7 +2651,7 @@ fn xa_acr_rt_core_msg_mag() -> Val {
                     vec![vec![sym("cnt"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ca")], 0]]],
                     vec![
                         sym("if"),
-                        vec![sym("<="), vec![sym("+"), sym("cnt"), 32], sym("cap")],
+                        vec![sym("<="), vec![sym("+"), sym("cnt"), sym("bsz")], sym("cap")],
                         vec![
                             sym("let"),
                             vec![
@@ -2662,7 +2666,13 @@ fn xa_acr_rt_core_msg_mag() -> Val {
                                 vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("gb")], 0]
                             ],
                             vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("gb")], 0, sym("b")],
-                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("ca")], 0, vec![sym("+"), sym("cnt"), 32]],
+                            vec![
+                                sym("store"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), sym("ca")],
+                                0,
+                                vec![sym("+"), sym("cnt"), sym("bsz")]
+                            ],
                             vec![
                                 sym("store"),
                                 sym("i64"),
@@ -3018,7 +3028,11 @@ fn xa_acr_rt_core_msg_pool() -> Val {
                                 ],
                                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("ms")], 0, sym("msg")],
                                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("ms")], 8, sym("c")],
-                                vec![sym("if"), vec![sym("<"), sym("c"), 64], vec![sym("ret")]],
+                                vec![
+                                    sym("if"),
+                                    vec![sym("<"), sym("c"), vec![sym("if"), vec![sym("=="), vec![sym("arch-id")], 1], 16, 64]],
+                                    vec![sym("ret")]
+                                ],
                                 vec![sym("tailcall"), "rt_acr_msg_spill", sym("ms"), sym("cap"), sym("nsz")]
                             ]
                         ],
@@ -3200,6 +3214,14 @@ fn xa_acr_rt_core_msg_pool_maint() -> Val {
                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("hd")], 0, 0],
                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("gb")], 0, 0],
                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_msg_cnt"]], 0, 0],
+                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_msg_gact"]], 0, 0],
+                vec![
+                    sym("store"),
+                    sym("i64"),
+                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_msg_trim_act"]],
+                    0,
+                    0
+                ],
                 vec![
                     sym("store"),
                     sym("i64"),
@@ -3344,7 +3366,23 @@ fn xa_acr_rt_core_msg_pool_maint() -> Val {
                     ],
                     vec![sym("ret"), 0]
                 ],
-                vec![sym("ret"), vec![sym("+"), sym("ts"), 251000000]]
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![sym("now"), sym("i64"), vec![sym("call"), "rt_acr_now_ns"]],
+                        vec![sym("due"), sym("i64"), vec![sym("+"), sym("ts"), 251000000]]
+                    ],
+                    vec![sym("if"), vec![sym("<="), sym("now"), 0], vec![sym("ret"), 0]],
+                    vec![
+                        sym("ret"),
+                        vec![
+                            sym("if"),
+                            vec![sym(">"), sym("due"), sym("now")],
+                            sym("due"),
+                            vec![sym("+"), sym("now"), 10000000]
+                        ]
+                    ]
+                ]
             ]
         ],
         vec![
@@ -3376,7 +3414,12 @@ fn xa_acr_rt_core_msg_pool_maint() -> Val {
                     ],
                     vec![
                         sym("if"),
-                        vec![sym("and"), vec![sym(">"), sym("cnt"), sym("keep")], vec![sym("!="), sym("b"), 0]],
+                        vec![
+                            sym("and"),
+                            vec![sym(">"), sym("cnt"), sym("keep")],
+                            vec![sym("!="), sym("b"), 0],
+                            vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("hd")], 0], 0]
+                        ],
                         vec![
                             sym("progn"),
                             vec![
@@ -3386,7 +3429,13 @@ fn xa_acr_rt_core_msg_pool_maint() -> Val {
                                 0,
                                 vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("b")], 8]
                             ],
-                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("ca")], 0, vec![sym("-"), sym("cnt"), 32]],
+                            vec![
+                                sym("store"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), sym("ca")],
+                                0,
+                                vec![sym("-"), sym("cnt"), vec![sym("if"), vec![sym("=="), vec![sym("arch-id")], 1], 8, 32]]
+                            ],
                             vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("lk")], 0, 0],
                             vec![sym("ret"), sym("b")]
                         ]
