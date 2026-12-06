@@ -633,36 +633,68 @@ static __attribute__((noinline)) float rt_cfo_rowmax_f32_sse2(const float *x, in
 /* Out-of-line portable row max for long rows so short rows stay compact and inline cleanly in callers. */
 static __attribute__((noinline)) float rt_cfo_rowmax_f32_port_long(const float *x, int64_t n, bool *has_nan) {
 #if defined(__GNUC__) || defined(__clang__)
-    float m = -INFINITY;
-    for (int64_t j0 = 0; j0 < n; ) {
-        int64_t chunk = (n - j0 > 256) ? 256 : (n - j0);
-        uint32_t bad = 0;
-        for (int64_t k = 0; k < chunk; ++k) {
+    if (n <= 256) {
+        uint32_t nan_acc = 0;
+        const float * __restrict__ px = x;
+        for (int64_t k = 0; k < n; ++k) {
             uint32_t u;
-            memcpy(&u, x + j0 + k, sizeof u);
-            bad |= (uint32_t)((u & 0x7fffffffu) > 0x7f800000u);
+            memcpy(&u, px + k, sizeof u);
+            nan_acc |= (u & 0x7fffffffu) + 0x007fffffu;
         }
-        if (__builtin_expect(bad != 0, 0)) {
+        if (__builtin_expect((nan_acc >> 31) != 0, 0)) {
             *has_nan = true;
             return (float)NAN;
         }
+        __asm__("" : "+r"(px));
+        float m0 = px[0], m1 = px[1], m2 = px[2], m3 = px[3];
+        int64_t k = 4;
+        for (; k + 4 <= n; k += 4) {
+            float v0 = px[k], v1 = px[k + 1], v2 = px[k + 2], v3 = px[k + 3];
+            m0 = v0 > m0 ? v0 : m0;
+            m1 = v1 > m1 ? v1 : m1;
+            m2 = v2 > m2 ? v2 : m2;
+            m3 = v3 > m3 ? v3 : m3;
+        }
+        m0 = m1 > m0 ? m1 : m0;
+        m2 = m3 > m2 ? m3 : m2;
+        m0 = m2 > m0 ? m2 : m0;
+        for (; k < n; ++k) {
+            float v = px[k];
+            m0 = v > m0 ? v : m0;
+        }
+        *has_nan = false;
+        return m0;
+    }
+    float m = -INFINITY;
+    for (int64_t j0 = 0; j0 < n; ) {
+        int64_t chunk = (n - j0 > 256) ? 256 : (n - j0);
+        uint32_t nan_acc = 0;
         const float * __restrict__ px = x + j0;
+        for (int64_t k = 0; k < chunk; ++k) {
+            uint32_t u;
+            memcpy(&u, px + k, sizeof u);
+            nan_acc |= (u & 0x7fffffffu) + 0x007fffffu;
+        }
+        if (__builtin_expect((nan_acc >> 31) != 0, 0)) {
+            *has_nan = true;
+            return (float)NAN;
+        }
         __asm__("" : "+r"(px));
         float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
         int64_t k = 0;
         for (; k + 4 <= chunk; k += 4) {
             float v0 = px[k], v1 = px[k + 1], v2 = px[k + 2], v3 = px[k + 3];
-            if (v0 > m0) m0 = v0;
-            if (v1 > m1) m1 = v1;
-            if (v2 > m2) m2 = v2;
-            if (v3 > m3) m3 = v3;
+            m0 = v0 > m0 ? v0 : m0;
+            m1 = v1 > m1 ? v1 : m1;
+            m2 = v2 > m2 ? v2 : m2;
+            m3 = v3 > m3 ? v3 : m3;
         }
-        if (m1 > m0) m0 = m1;
-        if (m3 > m2) m2 = m3;
-        if (m2 > m0) m0 = m2;
+        m0 = m1 > m0 ? m1 : m0;
+        m2 = m3 > m2 ? m3 : m2;
+        m0 = m2 > m0 ? m2 : m0;
         for (; k < chunk; ++k) {
             float v = px[k];
-            if (v > m0) m0 = v;
+            m0 = v > m0 ? v : m0;
         }
         if (j0 == 0 || m0 > m) m = m0;
         j0 += chunk;
@@ -805,11 +837,51 @@ static inline float rt_cfo_rowmax_f32(const float *x, int64_t n, bool *has_nan) 
     return rt_cfo_rowmax_f32_sse2(x, n, has_nan);
 #endif
 #else
-#if defined(__clang__)
-    if (n < 8) {
+#if defined(__GNUC__) && !defined(__clang__)
+    if (n <= 16) {
+        uint32_t nan_acc = 0;
+        const float * __restrict__ px = x;
+        for (int64_t k = 0; k < n; ++k) {
+            uint32_t u;
+            memcpy(&u, px + k, sizeof u);
+            nan_acc |= (u & 0x7fffffffu) + 0x007fffffu;
+        }
+        if (__builtin_expect((nan_acc >> 31) != 0, 0)) {
+            *has_nan = true;
+            return (float)NAN;
+        }
+        __asm__("" : "+r"(px));
+        if (n < 8) {
+            float m = px[0];
+            for (int64_t k = 1; k < n; ++k) {
+                float v = px[k];
+                m = v > m ? v : m;
+            }
+            *has_nan = false;
+            return m;
+        }
+        float m0 = px[0], m1 = px[1], m2 = px[2], m3 = px[3];
+        int64_t k = 4;
+        for (; k + 4 <= n; k += 4) {
+            float v0 = px[k], v1 = px[k + 1], v2 = px[k + 2], v3 = px[k + 3];
+            m0 = v0 > m0 ? v0 : m0;
+            m1 = v1 > m1 ? v1 : m1;
+            m2 = v2 > m2 ? v2 : m2;
+            m3 = v3 > m3 ? v3 : m3;
+        }
+        m0 = m1 > m0 ? m1 : m0;
+        m2 = m3 > m2 ? m3 : m2;
+        m0 = m2 > m0 ? m2 : m0;
+        for (; k < n; ++k) {
+            float v = px[k];
+            m0 = v > m0 ? v : m0;
+        }
+        *has_nan = false;
+        return m0;
+    }
+    return rt_cfo_rowmax_f32_port_long(x, n, has_nan);
 #else
-    if (n < 24) {
-#endif
+    if (n < 8) {
         uint32_t u0;
         memcpy(&u0, x, sizeof u0);
         if (__builtin_expect((u0 & 0x7fffffffu) > 0x7f800000u, 0)) {
@@ -838,6 +910,7 @@ static inline float rt_cfo_rowmax_f32(const float *x, int64_t n, bool *has_nan) 
         return m;
     }
     return rt_cfo_rowmax_f32_port_long(x, n, has_nan);
+#endif
 #endif
 #endif
 }
