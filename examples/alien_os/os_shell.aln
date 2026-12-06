@@ -1,0 +1,247 @@
+;;; examples/alien_os/os_shell.aln -- Pure --caps none AlienOS interactive shell & V1 MIR policy demo
+;;; Parses commands over `OsState`, dispatches pure kernel transitions, and returns `(vec new-state output)`.
+
+(module os_shell
+  (export os-exec-cmd)
+
+  (import exp.str :as s)
+  (import exp.json :as json)
+  (import os_kernel :as k)
+
+  ;; Parse non-negative base-10 integer string `sv`, clamping safely to <= 10^12 to prevent fixnum overflow.
+  (def- parse-uint-loop ((sv str) (i i64) (n i64) (acc i64) (defv i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((c (at sv i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (if (fx> acc 100000000000)
+            1000000000000
+            (parse-uint-loop sv (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) defv))
+          defv))))
+
+  ;; Parse non-negative decimal integer string with fallback `defv`.
+  (def- parse-uint ((sv str) (defv i64)) -> i64
+    (if (fx= (len sv) 0) defv (parse-uint-loop sv 0 (len sv) 0 defv)))
+
+  ;; Split whitespace-separated tokens, ignoring extra spaces.
+  (def- split-ws-loop ((raw str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n)
+       (reverse (if (fx>= start 0) (cons (sub raw start n) acc) acc)))
+      ((or (fx= (at raw i) 32) (fx= (at raw i) 9))
+       (split-ws-loop raw (fx+ i 1) n -1 (if (fx>= start 0) (cons (sub raw start i) acc) acc)))
+      (t
+       (split-ws-loop raw (fx+ i 1) n (if (fx< start 0) i start) acc))))
+
+  ;; Join list of strings `xs` with separator `sep`.
+  (def- join-str ((xs (list str)) (sep str) (acc str)) -> str
+    (cond
+      ((null xs) acc)
+      ((equal acc "") (join-str (cdr xs) sep (car xs)))
+      (t (join-str (cdr xs) sep (cat acc sep (car xs))))))
+
+  ;; Format one domain row for `ps`.
+  (def- fmt-doms ((ks (list str)) (doms (map str any)) (acc (list str))) -> str
+    (if (null ks)
+      (join-str (reverse acc) "\n" "")
+      (let* ((nm (car ks))
+             (d (get doms nm))
+             (line (cat "  " nm "  role=" (k/os-as-str (get-or d "role" "") "")
+                        "  sup=" (k/os-as-str (get-or d "supervisor" "") "")
+                        "  status=" (k/os-as-str (get-or d "status" "") "")
+                        "  restarts=" (str (k/os-as-i64 (get-or d "restarts" 0) 0))
+                        "  heap=" (str (k/os-as-i64 (get-or d "heap_kb" 0) 0)) "KiB")))
+        (fmt-doms (cdr ks) doms (cons line acc)))))
+
+  ;; Format capability table rows with live validity check against authoritative ObjectTable epochs.
+  (def- fmt-caps ((ks (list str)) (st (map str any)) (caps (map str any)) (acc (list str))) -> str
+    (if (null ks)
+      (join-str (reverse acc) "\n" "")
+      (let* ((cid (car ks))
+             (c (get caps cid))
+             (chk (k/os-cap-check st cid 0))
+             (status (if (at chk 0) "VALID" "STALE/REVOKED"))
+             (line (cat "  " cid "  owner=" (k/os-as-str (get-or c "owner" "") "")
+                        "  obj=" (k/os-as-str (get-or c "obj_id" "") "")
+                        "  ep=" (str (k/os-as-i64 (get-or c "obj_epoch" 0) 0))
+                        "  rights=" (k/os-format-rights (k/os-as-i64 (get-or c "rights" 0) 0))
+                        "  [" status "]")))
+        (fmt-caps (cdr ks) st caps (cons line acc)))))
+
+  ;; Format authoritative ObjectTable entries.
+  (def- fmt-objs ((ks (list str)) (objs (map str any)) (acc (list str))) -> str
+    (if (null ks)
+      (join-str (reverse acc) "\n" "")
+      (let* ((oid (car ks))
+             (o (get objs oid))
+             (line (cat "  " oid "  kind=" (k/os-as-str (get-or o "kind" "") "")
+                        "  name=" (k/os-as-str (get-or o "name" "") "")
+                        "  owner=" (k/os-as-str (get-or o "owner" "") "")
+                        "  epoch=" (str (k/os-as-i64 (get-or o "epoch" 0) 0)))))
+        (fmt-objs (cdr ks) objs (cons line acc)))))
+
+  ;; Format physical frame ownership table.
+  (def- fmt-frames ((ks (list str)) (frames (map str any)) (acc (list str))) -> str
+    (if (null ks)
+      (join-str (reverse acc) "\n" "")
+      (let* ((fid (car ks))
+             (fr (get frames fid))
+             (prev (k/os-as-str (get-or fr "prev_owner" "") ""))
+             (line (cat "  " fid "  owner=" (k/os-as-str (get-or fr "owner" "") "")
+                        "  state=" (k/os-as-str (get-or fr "state" "") "")
+                        "  moves=" (str (k/os-as-i64 (get-or fr "moves" 0) 0))
+                        (if (equal prev "") "" (cat "  tombstone=" prev))
+                        "  label=" (k/os-as-str (get-or fr "label" "") ""))))
+        (fmt-frames (cdr ks) frames (cons line acc)))))
+
+  ;; Format a vector of audit strings or IPC records.
+  (def- fmt-vec-lines ((xs (vec any)) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (join-str (reverse acc) "\n" "")
+      (let ((x (at xs i)))
+        (fmt-vec-lines xs (fx+ i 1) n
+          (cons (if (stringp x)
+                  (cat "  " x)
+                  (cat "  #" (str (k/os-as-i64 (get-or x "seq" 0) 0)) " "
+                       (k/os-as-str (get-or x "src" "") "") " -> "
+                       (k/os-as-str (get-or x "dst" "") "") " frame="
+                       (k/os-as-str (get-or x "frame" "") "") " ("
+                       (str (k/os-as-i64 (get-or x "bytes" 0) 0)) "B 0-copy)"))
+                acc)))))
+
+  ;; Educational simulation of Phase V1 `alien-ir-verify` MIR policy rules (native verifier runs in CI).
+  (def- run-mir-demo ((case-nm str)) -> str
+    (cond
+      ((equal case-nm "jtbl-ok")
+       (cat "[V1 MIR Policy Simulation: jtbl-ok]\n"
+            "  MIR: (10 0 2) (5 \"ae\" \"xjtd_1\") (15 11 \"xjtbl_1\") (44 11 11 0) (60 11)\n"
+            "  Table manifest: (\"xjtbl_1\" \"xjta_1\" \"xjtd_1\") -> span=2\n"
+            "  Result: PASS (adjacent cmp-ri + unsigned jae proves 0 <= unsigned(rax) < 2 <= span)"))
+      ((equal case-nm "jtbl-test-ri")
+       (cat "[V1 MIR Policy Simulation: jtbl-test-ri]\n"
+            "  MIR: (13 0 1) (15 11 \"xjtbl_1\") (44 11 11 0) (60 11)\n"
+            "  Result: REJECT [jump-table dispatch xjtbl_1 index rax not proven in [0, 2)]\n"
+            "  Why: op 13 is test-ri (flag-only), never and-ri (op 31); rax remains unbounded"))
+      ((equal case-nm "jtbl-signed-jge")
+       (cat "[V1 MIR Policy Simulation: jtbl-signed-jge]\n"
+            "  MIR: (10 0 2) (5 \"ge\" \"xjtd_1\") (15 11 \"xjtbl_1\") (44 11 11 0) (60 11)\n"
+            "  Result: REJECT [jump-table dispatch xjtbl_1 index rax not proven in [0, 2)]\n"
+            "  Why: signed jge admits negative indices (>= 2^63 unsigned), reading past xjtbl_1"))
+      ((equal case-nm "rt-pal-mprotect")
+       (cat "[V1 MIR Policy Simulation: rt-pal-mprotect]\n"
+            "  MIR: (4 7 0) (4 6 4096) (4 2 7) (9 \"rt_pal_mprotect\")\n"
+            "  Result: REJECT [forbidden branch/call to non-user-callable runtime routine: rt_pal_mprotect]\n"
+            "  Why: Tier A allowlist blocks all raw rt_pal_* / rt_gc_run / rt_acr_reactor_* internals"))
+      ((equal case-nm "strict-ffi")
+       (cat "[V1 MIR Policy Simulation: strict-ffi]\n"
+            "  MIR (--strict-unpriv): (9 \"rt_ffi_read_u8\") or (15 0 \"rt_clo_write_file\")\n"
+            "  Result: REJECT [forbidden effectful runtime routine / closure under --strict-unpriv]\n"
+            "  Why: Tier B enforces capability-free pure MIR for future Layer-2 SIPs"))
+      ((equal case-nm "staged-overrun")
+       (cat "[V1 MIR Policy Simulation: staged-overrun]\n"
+            "  MIR (nslots=1): (4 7 2) (14 6 5 -16) (9 \"rt_b_vec\")\n"
+            "  Result: REJECT [staged-array footprint [rbp-16 + 16) overlaps protected frame header for rt_b_vec]\n"
+            "  Why: 2 qwords starting at rbp-16 read across rbp-8 header word"))
+      (t
+       (cat "V1 MIR Policy Simulation cases (real verifier: build/alien-ir-verify):\n"
+            "  mir-demo jtbl-ok | jtbl-test-ri | jtbl-signed-jge | rt-pal-mprotect | strict-ffi | staged-overrun"))))
+
+  ;; One-shot linear IPC + use-after-move demonstration: allocate frame, transfer shell->ramfs, trigger ERR_MOVED.
+  (def- run-uam-demo ((st (map str any))) -> (vec any)
+    (let* ((r1 (k/os-frame-alloc st "shell" "linear-demo-msg" "zero-copy-secret-packet"))
+           (st1 (at r1 0))
+           (fid (cat "f" (str (fx- (k/os-as-i64 (get-or st1 "next_frame" 9) 9) 1))))
+           (r2 (k/os-ipc-send-move st1 "shell" "ramfs" fid))
+           (st2 (at r2 0))
+           (r3 (k/os-frame-read st2 "ramfs" fid))
+           (st3 (at r3 0))
+           (r4 (k/os-frame-read st3 "shell" fid))
+           (st4 (at r4 0)))
+      (vec st4 (cat "1. " (at r1 1) "\n2. " (at r2 1) "\n3. " (at r3 1) "\n4. " (at r4 1)))))
+
+  ;; Help text summarizing available interactive AlienOS shell commands.
+  (def- help-text () -> str
+    (cat "AlienOS Interactive Microkernel Shell (pure --caps none core)\n"
+         "  status | ps | objects | caps | frames | ipc | audit\n"
+         "  grant <cap> <dom> <mask>      Monotonically attenuate capability (requires GRANT=32)\n"
+         "  check-cap <cap> <req-mask>    Validate cap against authoritative ObjectTable epoch\n"
+         "  revoke-obj <obj>              O(1) revoke-all via 64-bit object epoch bump\n"
+         "  revoke-slot <cap>             O(1) single-slot revocation\n"
+         "  alloc <dom> <label> <data>    Allocate 4 KiB physical frame\n"
+         "  ipc-send <src> <dst> <frame>  Zero-copy linear frame transfer + sender tombstone\n"
+         "  read-frame <dom> <frame>      Read frame (traps ERR_MOVED on use-after-move)\n"
+         "  uam-demo                      Run end-to-end linear transfer + ERR_MOVED trap demo\n"
+         "  ls | cat <path> [dom] | write <path> <dom> <text>\n"
+         "  crash <dom>                   Inject fault + Layer-0 reclaim + init supervisor restart\n"
+         "  mir-demo [case]               Simulate Phase V1 alien-ir-verify MIR policy checks\n"
+         "  tick [n] | reset | help"))
+
+  ;; Dispatch parsed command tokens `toks` against `st` and return `(vec new-state output)`.
+  (def- dispatch-cmd ((st (map str any)) (toks (list str))) -> (vec any)
+    (let ((cmd (car toks))
+          (args (cdr toks))
+          (na (len (cdr toks))))
+      (cond
+        ((equal cmd "help") (vec st (help-text)))
+        ((equal cmd "reset") (let ((st0 (k/os-boot))) (vec st0 "AlienOS rebooted to clean initial state.")))
+        ((equal cmd "status")
+         (vec st (cat "AlienOS tick=" (str (k/os-as-i64 (get-or st "tick" 0) 0))
+                      " domains=" (str (len (map-keys (get-or st "domains" (map)))))
+                      " objects=" (str (len (map-keys (get-or st "objects" (map)))))
+                      " caps=" (str (len (map-keys (get-or st "caps" (map)))))
+                      " frames=" (str (len (map-keys (get-or st "frames" (map)))))
+                      " ipc_moves=" (str (len (get-or st "ipc" (vec)))))))
+        ((equal cmd "ps")
+         (let ((doms (get-or st "domains" (map))))
+           (vec st (cat "DOMAINS (Hardware MMU+IOMMU isolation, supervised by init):\n"
+                        (fmt-doms (s/sort-strings (map-keys doms)) doms nil)))))
+        ((equal cmd "objects")
+         (let ((objs (get-or st "objects" (map))))
+           (vec st (cat "AUTHORITATIVE OBJECT TABLE (64-bit monotonic epochs):\n"
+                        (fmt-objs (s/sort-strings (map-keys objs)) objs nil)))))
+        ((equal cmd "caps")
+         (let ((caps (get-or st "caps" (map))))
+           (vec st (cat "CAPABILITY TABLE (rights: R W X S V G K I):\n"
+                        (fmt-caps (s/sort-strings (map-keys caps)) st caps nil)))))
+        ((equal cmd "frames")
+         (let ((frs (get-or st "frames" (map))))
+           (vec st (cat "PHYSICAL 4KiB FRAMES (linear ownership + tombstones):\n"
+                        (fmt-frames (s/sort-strings (map-keys frs)) frs nil)))))
+        ((equal cmd "ipc")
+         (let ((iv (get-or st "ipc" (vec))))
+           (vec st (if (fx= (len iv) 0) "IPC RING LOG: (empty)"
+                     (cat "IPC RING LOG:\n" (fmt-vec-lines iv 0 (len iv) nil))))))
+        ((equal cmd "audit")
+         (let ((av (get-or st "audit" (vec))))
+           (vec st (cat "KERNEL AUDIT LOG:\n" (fmt-vec-lines av 0 (len av) nil)))))
+        ((equal cmd "ls")
+         (let ((fs (get-or st "fs" (map))))
+           (vec st (cat "RAMFS (/):\n  " (join-str (s/sort-strings (map-keys fs)) "\n  " "")))))
+        ((equal cmd "uam-demo") (run-uam-demo st))
+        ((equal cmd "mir-demo") (vec st (run-mir-demo (if (fx>= na 1) (car args) ""))))
+        ((equal cmd "tick") (k/os-tick st (if (fx>= na 1) (parse-uint (car args) 1) 1)))
+        ((and (equal cmd "grant") (fx>= na 3))
+         (k/os-cap-derive st (nth 0 args) (nth 1 args) (parse-uint (nth 2 args) 0)))
+        ((and (equal cmd "check-cap") (fx>= na 2))
+         (let ((r (k/os-cap-check st (nth 0 args) (parse-uint (nth 1 args) 0))))
+           (vec st (cat "CAP CHECK " (nth 0 args) ": " (if (at r 0) "VALID" (at r 1))))))
+        ((and (equal cmd "revoke-obj") (fx>= na 1)) (k/os-cap-revoke-obj st (nth 0 args)))
+        ((and (equal cmd "revoke-slot") (fx>= na 1)) (k/os-cap-revoke-slot st (nth 0 args)))
+        ((and (equal cmd "alloc") (fx>= na 3))
+         (k/os-frame-alloc st (nth 0 args) (nth 1 args) (join-str (cdr (cdr args)) " " "")))
+        ((and (equal cmd "ipc-send") (fx>= na 3))
+         (k/os-ipc-send-move st (nth 0 args) (nth 1 args) (nth 2 args)))
+        ((and (equal cmd "read-frame") (fx>= na 2))
+         (k/os-frame-read st (nth 0 args) (nth 1 args)))
+        ((and (equal cmd "crash") (fx>= na 1)) (k/os-crash-domain st (nth 0 args)))
+        ((and (equal cmd "cat") (fx>= na 1))
+         (k/os-fs-read st (if (fx>= na 2) (nth 1 args) "shell") (nth 0 args)))
+        ((and (equal cmd "write") (fx>= na 3))
+         (k/os-fs-write st (nth 1 args) (nth 0 args) (join-str (cdr (cdr args)) " " "")))
+        (t (vec st (cat "Unknown or incomplete command: " cmd " (type 'help')"))))))
+
+  ;; Execute one interactive command line against `st`, returning `(vec new-state output)`.
+  (def os-exec-cmd ((st (map str any)) (line str)) -> (vec any)
+    (let* ((trimmed (s/trim line))
+           (toks (split-ws-loop trimmed 0 (len trimmed) -1 nil)))
+      (if (null toks) (vec st "") (dispatch-cmd st toks)))))

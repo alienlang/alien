@@ -679,7 +679,20 @@ xa_xao_run_base_waves(Forms, BaseMset, StartId, PassNum, AllowPre, Left) ->
                         true -> xa_xao_before_sep_macs(Forms, nil);
                         false -> nil
                     end,
-                    CrMacs = xa_umac_compile_ready(Ready, 0, nil, nil, nil, nil, Privmap, Hasauth, Authcounts, PreMset, nil),
+                    CrMacs = xa_umac_compile_ready(
+                        Ready,
+                        0,
+                        nil,
+                        nil,
+                        nil,
+                        nil,
+                        Privmap,
+                        Hasauth,
+                        Authcounts,
+                        PreMset,
+                        nil,
+                        xa_umac_mres_table(Forms, Ready, PreMset)
+                    ),
                     MacFns = al_car(CrMacs),
                     Forms2 = case al_truthy(Hasauth) of
                         true -> xa_mod_update_privmeta(Forms, al_cdr(CrMacs), nil);
@@ -3019,7 +3032,8 @@ xa_air_lower_src_l_text(Src) ->
     end.
 
 %% Walk newly prepended cmod .data entries (from cur down to stop-tail) and extract each emitted `xjtbl_*`
-%% jump table as `(jtbl-lbl tgt1 tgt2 ...)` with deduplicated target labels in emission order.
+%% jump table as `(jtbl-lbl slot0 slot1 ...)` preserving every slot in `.data` emission order (including duplicates)
+%% so `alien-ir-verify` derives exact table span from the slot manifest length.
 xa_dump_air_mir_extract_jtbls(Cur, StopTail, Tgts, Tseen, Acc) ->
     case ((Cur =:= nil orelse Cur =:= []) orelse (Cur =:= StopTail)) of
         true -> Acc;
@@ -3031,17 +3045,7 @@ xa_dump_air_mir_extract_jtbls(Cur, StopTail, Tgts, Tseen, Acc) ->
             end,
             case ((Op =:= 47) andalso al_pairp(al_cdr(It)) andalso is_list(al_nth(1, It))) of
                 true -> Tgt = al_nth(1, It),
-                case maps:is_key(Tgt, Tseen) of
-                    true -> xa_dump_air_mir_extract_jtbls(al_cdr(Cur), StopTail, Tgts, Tseen, Acc);
-                    false ->
-                        xa_dump_air_mir_extract_jtbls(
-                            al_cdr(Cur),
-                            StopTail,
-                            al_cons(Tgt, Tgts),
-                            al_put(Tseen, Tgt, true),
-                            Acc
-                        )
-                end;
+                xa_dump_air_mir_extract_jtbls(al_cdr(Cur), StopTail, al_cons(Tgt, Tgts), Tseen, Acc);
                 false -> case ((Op =:= 0) andalso
                     al_pairp(al_cdr(It)) andalso
                     is_list(al_nth(1, It)) andalso

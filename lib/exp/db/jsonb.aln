@@ -191,7 +191,10 @@
            ((fx= tag 3)
             (if (fx> (fx+ off 9) lim)
               (res/Err (dbt/DbErrCorruptCkpt "ajnb: truncated i64"))
-              (res/Ok (fx+ off 9))))
+              (let ((hi (bytes-u32-at s (fx+ off 5))))
+                (if (and (fx> hi 268435455) (fx< hi 4026531840))
+                  (res/Err (dbt/DbErrCorruptCkpt "ajnb: i64 out of 61-bit range"))
+                  (res/Ok (fx+ off 9))))))
            ((fx= tag 4)
             (cond
               ((fx> (fx+ off 9) lim)
@@ -654,16 +657,18 @@
                (parse-json-num s p n))
               (t (res/Err (dbt/DbErrSql "jsonb: unexpected token")))))))))
 
-  ;; Parse a JSON string into a compact binary Jsonb value.
+  ;; Parse a JSON string into a compact binary Jsonb value (validating RFC 3629 UTF-8).
   (def jsonb-parse ((text str)) -> (res/Result Jsonb dbt/DbErr)
     (let ((n (len text)))
-      (match (parse-json-val text 0 n 0)
-        ((res/Err e) (res/Err e))
-        ((res/Ok pr)
-         (let ((end (skip-ws text (cdr pr) n)))
-           (if (fx= end n)
-             (res/Ok (wrap-node (car pr)))
-             (res/Err (dbt/DbErrSql "jsonb: trailing characters"))))))))
+      (if (not (valid-utf8? text 0 n))
+        (res/Err (dbt/DbErrSql "jsonb: invalid utf8 input"))
+        (match (parse-json-val text 0 n 0)
+          ((res/Err e) (res/Err e))
+          ((res/Ok pr)
+           (let ((end (skip-ws text (cdr pr) n)))
+             (if (fx= end n)
+               (res/Ok (wrap-node (car pr)))
+               (res/Err (dbt/DbErrSql "jsonb: trailing characters")))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Canonical JSON Renderer
@@ -791,16 +796,31 @@
           -1
           (fx+ off (bytes-u32-at s (fx+ (fx+ off 9) (fxshl i 2))))))))
 
-  ;; Parse non-negative decimal integer string (returns -1 if not a valid integer).
+  ;; Advance past leading ASCII '0' bytes in s[i..n).
+  (def- skip-leading-zeros ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 48))
+      (skip-leading-zeros s (fx+ i 1) n)
+      i))
+
+  ;; Accumulate decimal digits in s[i..n), rejecting non-digits or values > 2147483647.
+  (def- parse-idx-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (let ((nxt (fx+ (fx* acc 10) (fx- b 48))))
+            (if (fx> nxt 2147483647) -1 (parse-idx-digits s (fx+ i 1) n nxt)))
+          -1))))
+
+  ;; Parse non-negative 31-bit decimal integer string (returns -1 if invalid or > 2147483647).
   (def- parse-idx-str ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (cond
-      ((fx= n 0) -1)
-      ((fx>= i n) acc)
-      (t
-       (let ((b (byte s i)))
-         (if (and (fx>= b 48) (fx<= b 57))
-           (parse-idx-str s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
-           -1)))))
+    (if (fx= n 0)
+      -1
+      (let ((j (skip-leading-zeros s i n)))
+        (cond
+          ((fx>= j n) acc)
+          ((fx> (fx- n j) 10) -1)
+          (t (parse-idx-digits s j n acc))))))
 
   ;; Walk a path list of keys/indices from node offset off; returns target offset or -1.
   (def- walk-path ((s str) (off i64) (path (list str))) -> i64

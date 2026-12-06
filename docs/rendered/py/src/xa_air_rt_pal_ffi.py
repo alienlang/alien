@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 23 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 24 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -1448,6 +1448,140 @@ def xa_air_rt_pal_ffi_wide_scalars():
                     [sym("store"), sym("f64"), [sym("i64->ptr"), sym("addr")], 0, sym("x")],
                     [sym("ret"), [None]]
                 ]
+            ]
+        ]
+    ]
+
+# Secret key storage outside the moving GC heap: a page-aligned anonymous mapping excluded from core dumps and
+# dropped from fork children, plus a wipe that the optimizer can never merge, sink or delete.
+# local
+def xa_air_rt_pal_ffi_secret_memory():
+    return [
+        [
+            sym("routine"),
+            "rt_ffi_secret_alloc",
+            [[sym("nv"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            [
+                sym("let"),
+                [[sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]]],
+                [
+                    sym("if"),
+                    [sym("or"), [sym("<="), sym("n"), 0], [sym("u>"), sym("n"), 268435456]],
+                    [
+                        sym("progn"),
+                        [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_oob"]],
+                        [sym("ret"), [None]]
+                    ]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("sz"), sym("i64"), [sym("and"), [sym("+"), sym("n"), 4095], -4096]],
+                        [sym("m"), sym("i64"), [sym("call"), "rt_pal_mmap_anon", sym("sz")]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]],
+                        [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret"), [None]]]
+                    ],
+                    [sym("call"), "rt_pal_madvise", sym("m"), sym("sz"), 16],
+                    [sym("call"), "rt_pal_madvise", sym("m"), sym("sz"), 18],
+                    [sym("tailcall"), "rt_ffi_u64_to_val", sym("m")]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_ffi_zeroize",
+            [[sym("pv"), sym("val")], [sym("nv"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            [
+                sym("let*"),
+                [
+                    [sym("d"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
+                    [sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("d"), 0],
+                    [
+                        sym("progn"),
+                        [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_null_ptr"]],
+                        [sym("ret"), [None]]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("or"), [sym("<"), sym("n"), 0], [sym("u>"), sym("n"), 268435456]],
+                    [
+                        sym("progn"),
+                        [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_oob"]],
+                        [sym("ret"), [None]]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym(">"), sym("n"), 0],
+                    [
+                        sym("progn"),
+                        [sym("call"), "rt_ffi_ptr_add_raw", sym("d"), sym("n")],
+                        [
+                            sym("let"),
+                            [[sym("i"), sym("i64"), 0]],
+                            [
+                                sym("while"),
+                                [
+                                    sym("and"),
+                                    [sym("<"), sym("i"), sym("n")],
+                                    [sym("!="), [sym("and"), [sym("+"), sym("d"), sym("i")], 7], 0]
+                                ],
+                                [
+                                    sym("store-rel"),
+                                    sym("i8"),
+                                    [sym("i64->ptr"), [sym("+"), sym("d"), sym("i")]],
+                                    0,
+                                    [sym("trunc"), sym("i8"), 0]
+                                ],
+                                [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                            ],
+                            [
+                                sym("while"),
+                                [sym("<="), [sym("+"), sym("i"), 8], sym("n")],
+                                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("d"), sym("i")]], 0, 0],
+                                [sym("set!"), sym("i"), [sym("+"), sym("i"), 8]]
+                            ],
+                            [
+                                sym("while"),
+                                [sym("<"), sym("i"), sym("n")],
+                                [
+                                    sym("store-rel"),
+                                    sym("i8"),
+                                    [sym("i64->ptr"), [sym("+"), sym("d"), sym("i")]],
+                                    0,
+                                    [sym("trunc"), sym("i8"), 0]
+                                ],
+                                [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                            ]
+                        ],
+                        [sym("fence")]
+                    ]
+                ],
+                [sym("tailcall"), "rt_ffi_i64_to_val", sym("n")]
             ]
         ]
     ]
@@ -4375,11 +4509,12 @@ def xa_air_rt_pal_ffi_routines():
     __th_7 = xa_append_fast(xa_air_rt_pal_ffi_i64_vectors(), __th_6)
     __th_8 = xa_append_fast(xa_air_rt_pal_ffi_f64_vectors(), __th_7)
     __th_9 = xa_append_fast(xa_air_rt_pal_ffi_byte_memory(), __th_8)
-    __th_10 = xa_append_fast(xa_air_rt_pal_ffi_wide_scalars(), __th_9)
-    __th_11 = xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), __th_10)
-    __th_12 = xa_append_fast(xa_air_rt_pal_ffi_errors_and_pointers(), __th_11)
-    __th_13 = xa_append_fast(xa_air_rt_pal_ffi_strings_and_cleanup(), __th_12)
-    return xa_append_fast(xa_air_rt_pal_ffi_scalars(), __th_13)
+    __th_10 = xa_append_fast(xa_air_rt_pal_ffi_secret_memory(), __th_9)
+    __th_11 = xa_append_fast(xa_air_rt_pal_ffi_wide_scalars(), __th_10)
+    __th_12 = xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), __th_11)
+    __th_13 = xa_append_fast(xa_air_rt_pal_ffi_errors_and_pointers(), __th_12)
+    __th_14 = xa_append_fast(xa_air_rt_pal_ffi_strings_and_cleanup(), __th_13)
+    return xa_append_fast(xa_air_rt_pal_ffi_scalars(), __th_14)
 
 # Scan the remaining JSON string with bounded word loads, then copy only after validation.
 # local

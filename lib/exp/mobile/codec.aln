@@ -26,6 +26,7 @@
           amevpacket-events
           encode-amev decode-amev encode-amev-profile decode-amev-profile
           ascii-id-valid? bytes-have-nul? validate-eff-native-payload
+          deep-link-route-valid?
           AmefRecord make-amefrecord amefrecord-p
           amefrecord-effect-id amefrecord-kind amefrecord-payload
           AmefPacket make-amefpacket amefpacket-p
@@ -809,6 +810,38 @@
   (def bytes-have-nul? ((s str)) -> bool
     (has-nul-loop s 0 (len s)))
 
+  ;; True iff c is a canonical DEEP_LINK route-segment byte ([A-Za-z0-9_-]).
+  (def- route-segment-byte? ((c i64)) -> bool
+    (or (and (>= c 65) (<= c 90))
+      (and (>= c 97) (<= c 122))
+      (and (>= c 48) (<= c 57))
+      (= c 95)
+      (= c 45)))
+
+  ;; Walk s[i..n). Returns true iff every byte extends a nonempty segment,
+  ;; separates two segments with `/`, and the final byte is not a trailing
+  ;; `/` (empty segment). seg-start tracks the current segment's start.
+  (def- route-loop ((s str) (i i64) (n i64) (seg-start i64)) -> bool
+    (cond
+      ((>= i n) (not (= seg-start n)))
+      ((= (byte s i) 47)
+       (if (= i seg-start) nil (route-loop s (+ i 1) n (+ i 1))))
+      ((route-segment-byte? (byte s i)) (route-loop s (+ i 1) n seg-start))
+      (t nil)))
+
+  ;; Validate a Wave 3 DEEP_LINK canonical route path (docs/EXP-MOBILE-WAVE3.md
+  ;; §A.5.4). Exactly `/` or `/` followed by slash-separated nonempty
+  ;; `[A-Za-z0-9_-]+` segments; case-sensitive; no dots, escapes, query,
+  ;; fragment, ports, credentials or implicit canonicalization; bounded to
+  ;; 2048 bytes. Mirrors the C am_deep_link_route_valid rule byte for byte.
+  (def deep-link-route-valid? ((s str)) -> bool
+    (let ((n (len s)))
+      (cond
+        ((or (= n 0) (> n 2048)) nil)
+        ((not (= (byte s 0) 47)) nil)
+        ((= n 1) t)
+        (t (route-loop s 1 n 1)))))
+
   ;; Find the index of the first 0x0A (LF) byte in s, or -1 if absent.
   (def- find-lf-loop ((s str) (i i64) (n i64)) -> i64
     (cond
@@ -890,6 +923,77 @@
                  (< a0 -2147483648) (> a0 2147483647)
                  (> (len txt) (p/AM-NATIVE-EVENT-STR-MAX))
                  (bytes-have-nul? txt))
+           (res/Err (p/AM-ERR-INVALID))
+           (res/Ok 0)))
+        ;; Wave 3 LONG_PRESS tightening: force a bound target and zero every
+        ;; unused slot (§A.4). Legacy keeps live permissive behavior.
+        ((and (= k (p/AM-EV-LONG-PRESS)) (not (= profile (p/AM-PROFILE-LEGACY-V1))))
+         (if (or (= tid 0) (= hid 0)
+                 (not (= a0 0)) (not (= a1u 0)) (not (= a2 0)) (not (= a4u 0)))
+           (res/Err (p/AM-ERR-INVALID))
+           (res/Ok 0)))
+        ;; Wave 3 NAV_POP: force target==handler==0 and depth in valid range.
+        ((and (= k (p/AM-EV-NAV-POP)) (not (= profile (p/AM-PROFILE-LEGACY-V1))))
+         (if (or (not (= tid 0)) (not (= hid 0))
+                 (not (= a0 0)) (not (= a2 0)) (not (= a4u 0))
+                 (< a1 0) (>= a1 (p/AM-MAX-PRESENT-DEPTH)))
+           (res/Err (p/AM-ERR-INVALID))
+           (res/Ok 0)))
+        ;; Wave 3 TIMER / EFFECT_RESULT globals: target==handler==0 tightening.
+        ((and (or (= k (p/AM-EV-TIMER)) (= k (p/AM-EV-EFFECT-RESULT)))
+              (not (= profile (p/AM-PROFILE-LEGACY-V1))))
+         (if (or (not (= tid 0)) (not (= hid 0)))
+           (res/Err (p/AM-ERR-INVALID))
+           (res/Ok 0)))
+        ;; Wave 3 SWIPE: dominance, direction/axis/sign agreement, elapsed
+        ;; and coordinate bounds (§A.4). aux_seq==0 is enforced above.
+        ((= k (p/AM-EV-SWIPE))
+         (let* ((adx (if (< a0 0) (- a0) a0))
+                (ady (if (< a2 0) (- a2) a2))
+                (amax (if (> adx ady) adx ady))
+                (amin (if (< adx ady) adx ady))
+                (bad-base (or (= tid 0) (= hid 0)
+                              (< a1 1) (> a1 4)
+                              (< a0 qmin) (> a0 qmax)
+                              (< a2 qmin) (> a2 qmax)
+                              (< a4u 1) (> a4u 500)))
+                (bad-dom (or (< amax 768) (< amax (* 2 amin))))
+                (bad-axis (cond
+                            ((= a1 1) (or (< adx ady) (>= a0 0)))
+                            ((= a1 2) (or (< adx ady) (<= a0 0)))
+                            ((= a1 3) (or (< ady adx) (>= a2 0)))
+                            ((= a1 4) (or (< ady adx) (<= a2 0)))
+                            (t t))))
+           (if (or bad-base bad-dom bad-axis)
+             (res/Err (p/AM-ERR-INVALID))
+             (res/Ok 0))))
+        ;; Wave 3 REFRESH: nonzero target+handler, pull_q4 in [1024, qmax],
+        ;; every other slot zero (aux already forced 0 above).
+        ((= k (p/AM-EV-REFRESH))
+         (if (or (= tid 0) (= hid 0)
+                 (< a0 1024) (> a0 qmax)
+                 (not (= a1u 0)) (not (= a2 0)) (not (= a4u 0)))
+           (res/Err (p/AM-ERR-INVALID))
+           (res/Ok 0)))
+        ;; Wave 3 INSETS: global, arg0==0, inset slots in [0, qmax], a4==0,
+        ;; aux_seq nonzero below rollover limit.
+        ((= k (p/AM-EV-INSETS))
+         (if (or (not (= tid 0)) (not (= hid 0))
+                 (not (= a0 0))
+                 (< a1 0) (> a1 qmax)
+                 (< a2 0) (> a2 qmax)
+                 (< a3 0) (> a3 qmax)
+                 (not (= a4u 0))
+                 (< ax 1) (>= ax (p/AM-ROLLOVER-LIMIT)))
+           (res/Err (p/AM-ERR-INVALID))
+           (res/Ok 0)))
+        ;; Wave 3 DEEP_LINK: global, all numeric slots zero, str_len in 1..2048
+        ;; matching canonical route grammar. UTF-8 already validated above.
+        ((= k (p/AM-EV-DEEP-LINK))
+         (if (or (not (= tid 0)) (not (= hid 0))
+                 (not (= a0 0)) (not (= a1u 0)) (not (= a2 0)) (not (= a4u 0))
+                 (< (len txt) 1) (> (len txt) 2048)
+                 (not (deep-link-route-valid? txt)))
            (res/Err (p/AM-ERR-INVALID))
            (res/Ok 0)))
         (t (res/Ok 0)))))

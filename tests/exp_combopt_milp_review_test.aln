@@ -1,0 +1,74 @@
+;;; Exact before/after reproducers for the six MILP numerical review findings.
+(import exp.combopt_limits :as lim)
+(import exp.milp :as m)
+
+;; Asserts the returned status and objective without suppressing runtime errors.
+(def- optimum? ((r m/MilpResult) (expected f64) (tol f64)) -> bool
+  (match r
+    ((m/MilpOptimal value _) (and (not (f64> (f64- value expected) tol)) (not (f64> (f64- expected value) tol))))
+    (_ nil)))
+
+;; Calls the dense solver with the standard budgets, retaining each fixture's exact data.
+(def- solve ((a (list f64)) (b (list f64)) (c (list f64)) (lo (vec (? f64))) (hi (vec (? f64)))
+             (integer (list i64))) -> m/MilpResult
+  (m/milp-solve (f64-vec-from-list a) (f64-vec-from-list b) (f64-vec-from-list c) lo hi
+    (u8-vec-from-list integer) (lim/opt-limits)))
+
+;; C1a: the smaller improving coefficient still defines a ray.
+(def c1a () -> bool
+  (match (solve (list 1.0 0.0) (list 1.0) (list -1e10 -5.0) (vec 0.0 0.0) (vec 1.0 nil) (list 1 1))
+    ((m/MilpUnbounded) t) (_ nil)))
+
+;; C1b: a million units of the cheaper coordinate contribute five million to the optimum.
+(def c1b () -> bool
+  (optimum? (solve (list 1.0 0.0 0.0 1.0) (list 1.0 1000000.0) (list -1e10 -5.0)
+              (vec 0.0 0.0) (vec 1.0 1000000.0) (list 1 1)) -10005000000.0 0.0))
+
+;; C1c: the error also occurs below ordinary binary64 large-objective rounding thresholds.
+(def c1c () -> bool
+  (optimum? (solve (list 1.0 0.0 0.0 1.0) (list 1.0 100000000.0) (list -1e5 -5e-5)
+              (vec 0.0 0.0) (vec 1.0 100000000.0) (list 0 0)) -105000.0 1e-9))
+
+;; C2: a bound rounded upward by several ulps must not discard an improving integer objective.
+(def c2 () -> bool
+  (let* ((a (list -3.0 1.0 0.0 0.0 200.0 100.0 -707.0 0.0 198.0 -99.0 700.0 0.0
+             -1.0 0.0 0.0 1.0 2.0 1.0 0.0 0.0))
+         (b (list 1000.0 100099.0 -98702.0 0.0 1003.0)) (c (list 0.0 -10000.0 0.0 -1.0))
+         (hi (vec 1.0 2000.0 10.0 1.0)) (flags (list 1 1 0 1)))
+    (and (optimum? (solve a b c (vec 0.0 0.0 0.0 0.0) hi flags) -10000001.0 0.0)
+      (optimum? (solve a b c (vec 1.0 0.0 0.0 0.0) hi flags) -10000001.0 0.0))))
+
+;; H1: snapping to 1 violates the exact integer row even though the LP gap is small.
+(def h1 () -> bool
+  (optimum? (solve (list 2000000000.0) (list 1999999999.0) (list -1.0) (vec 0.0) (vec 10.0) (list 1)) 0.0 0.0))
+
+;; H2: a non-dyadic vertex of a well-conditioned continuous LP is admissible at its row scale.
+(def h2 () -> bool
+  (optimum? (solve (list 7e7 11e7 11e7 7e7) (list 13e7 17e7) (list -1.0 -1.0)
+              (vec 0.0 0.0) (vec nil nil) (list 0 0)) -1.6666666666666667 1e-10))
+
+;; M1a: scaling a small coefficient must not overflow its finite, redundant RHS.
+(def m1a () -> bool
+  (optimum? (solve (list 1e-200) (list 1e200) (list -1.0) (vec 0.0) (vec 1.0) (list 0)) -1.0 0.0))
+
+;; M1b: finite bounds can have a span that binary64 cannot represent.
+(def m1b () -> bool
+  (optimum? (solve (list -1.0) (list 0.0) (list 1.0) (vec -1e308) (vec 1e308) (list 0)) 0.0 0.0))
+
+;; M2a: an unbounded continuous direction does not repair infeasible integer equalities.
+(def m2a () -> bool
+  (match (solve (list 1.0 0.0 -1.0 0.0) (list 0.9999999995 -0.9999999995) (list 0.0 -1.0)
+           (vec 0.0 0.0) (vec 1.0 nil) (list 1 0)) ((m/MilpInfeasible) t) (_ nil)))
+
+;; M2b: a positive but small pivot bounds x even when its column has no large coefficient.
+(def m2b () -> bool
+  (optimum? (solve (list 5e-10 1.0) (list 1.0) (list -1.0 0.0) (vec 0.0 0.0) (vec nil nil) (list 1 0)) -2000000000.0 0.0))
+
+;; M2c: an integer objective may not use an infeasible near-bound coordinate either.
+(def m2c () -> bool
+  (optimum? (solve (list 1.0) (list 0.9999999995) (list -1.0) (vec 0.0) (vec 10.0) (list 1)) 0.0 0.0))
+
+;; Every named reproducer must pass, including both alternatives in findings C1, M1 and M2.
+(def main () -> str
+  (if (and (c1a) (c1b) (c1c) (c2) (h1) (h2) (m1a) (m1b) (m2a) (m2b) (m2c))
+    "COMBOPT_MILP_REVIEW_OK cases=11 ALL_TESTS_PASSED" (error "MILP numerical review regression")))

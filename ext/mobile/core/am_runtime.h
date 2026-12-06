@@ -184,6 +184,9 @@ int am_amev_write_record(uint8_t *buf, size_t cap, const AmEvRec *rec);
 bool am_ascii_id_valid(const uint8_t *s, uint32_t len, uint32_t max_len);
 bool am_bytes_have_nul(const uint8_t *s, uint32_t len);
 int  am_eff_native_validate_payload(const uint8_t *s, uint32_t len);
+/* Wave 3 DEEP_LINK canonical route grammar (`/` or `/` + `[A-Za-z0-9_-]+`
+ * segments, no dots, escapes, query, fragment, ports; §A.5.4). */
+bool am_deep_link_route_valid(const uint8_t *s, uint32_t len);
 
 typedef struct {
     uint8_t *buf;
@@ -282,6 +285,15 @@ int  am_amst_decode_amstval(AmExecCtx *ctx, const uint8_t *buf, uint32_t len, Am
 #define AM_TREE_MAGIC   0x53544D41U /* "AMTS" */
 
 typedef struct {
+    int32_t  safe_left;
+    int32_t  safe_right;
+    int32_t  keyboard_bot;
+    uint32_t reserved;
+} AmWave3EnvBlock;
+
+_Static_assert(sizeof(AmWave3EnvBlock) == 16, "AmWave3EnvBlock must be 16 bytes");
+
+typedef struct {
     uint32_t magic;
     uint32_t node_count;
     uint32_t next_node_id;
@@ -292,7 +304,8 @@ typedef struct {
     uint32_t cap;             /* buffer capacity (app->cfg.tree_snapshot_bytes) */
     uint32_t measure_env_gen;
     int32_t  vp_w, vp_h, vp_safe_top, vp_safe_bot, display_scale;
-    uint32_t _pad[2];
+    uint32_t env_off;         /* Wave 3/UI: 8-aligned offset to AmWave3EnvBlock (0 in legacy) */
+    uint32_t _pad;
 } AmTreeHdr;
 
 _Static_assert(sizeof(AmTreeHdr) == 64, "AmTreeHdr must be 64 bytes");
@@ -530,6 +543,7 @@ typedef struct {
 
 typedef struct {
     int32_t w, h, safe_top, safe_bot, scale;
+    int32_t safe_left, safe_right, keyboard_bot;
 } AmViewport;
 
 typedef struct {
@@ -748,6 +762,7 @@ int  am_app_guard_turn(AmApp *app);
 int  am_app_enter(AmApp *app);
 void am_app_leave(AmApp *app);
 int  am_viewport_admit(AmApp *app, const AmEvRec *r);
+int  am_insets_admit(AmApp *app, const AmEvRec *vp_rec, const AmEvRec *in_rec);
 
 #ifndef ALIEN_MOBILE_RELEASE
 /* Mutual HMAC-SHA256 reload handshake (EXP-MOBILE 5.3). */

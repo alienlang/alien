@@ -1738,8 +1738,9 @@ pub fn xal_st_native_prim_reject() -> Val {
         "strbuf-push-f32!"
     ];
     let ops4 = vec!["bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low"];
-    let calls = xal_st_native_prim_srcs(ops, true, "a b", xal_st_native_prim_srcs(ops4, true, "s a b k", None));
-    let values = xal_st_native_prim_srcs(ops, None, "", xal_st_native_prim_srcs(ops4, None, "", None));
+    let ops1 = vec!["f64->bits", "bits->f64"];
+    let calls = xal_st_native_prim_srcs(ops, true, "a b", xal_st_native_prim_srcs(ops4, true, "s a b k", xal_st_native_prim_srcs(ops1, true, "a", None)));
+    let values = xal_st_native_prim_srcs(ops, None, "", xal_st_native_prim_srcs(ops4, None, "", xal_st_native_prim_srcs(ops1, None, "", None)));
     let alias = vec![
         "(def bytes_ascii_upcase () 42) (def h () bytes-ascii-upcase)",
         "(def h ((xs (list i64))) -> (list i64) (cons bytes-f64-at xs))"
@@ -1762,7 +1763,7 @@ pub fn xal_st_native_prim_reject() -> Val {
         "native-primitive-fail-closed",
         pass,
         if al_truthy(&(pass)) {
-            "13 unmodeled native primitives rejected in call and value position; bound locals with their names accepted"
+            "15 unmodeled native primitives rejected in call and value position; bound locals with their names accepted"
         } else {
             concat("calls=", (if al_truthy(&(call_rej)) { "t" } else { "nil" }), " values=", (if al_truthy(&(val_rej)) { "t" } else { "nil" }), " good=", (if al_truthy(&(good_ok)) { "t" } else { "nil" }))
         }

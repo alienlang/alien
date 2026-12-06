@@ -1350,6 +1350,7 @@ func xavAirMirPosGroup03() []any {
 						[]any{19, 5},
 						[]any{21},
 					},
+					[]any{[]any{"xjtbl_14", "xjta_14", "xjtd_14"}},
 				},
 			},
 		}),
@@ -1802,8 +1803,8 @@ func xavAirNegExpectedGroup01() XaiStrPairList {
 		alCons("air-mir-neg-r203-pop-uninit", "R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-shape-bigint-opcode", "xfn_aneg84"),
 		alCons("air-mir-neg-shape-bigint-meta-ngc", "xfn_aneg85"),
-		alCons("air-mir-neg-jtbl-nometa-unnumbered-arm", "R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-jtbl-nometa-cross-table", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-jtbl-nometa-unnumbered-arm", "xfn_aneg86@10: jump-table dispatch xjtbl_3 missing jump-table metadata"),
+		alCons("air-mir-neg-jtbl-nometa-cross-table", "xfn_aneg87@10: jump-table dispatch xjtbl_3 missing jump-table metadata"),
 		alCons("air-mir-neg-jtbl-meta-unaccounted-arm", "xfn_aneg88"),
 		alCons("air-mir-neg-jtbl-meta-missing-table", "xfn_aneg89"),
 		alCons("air-mir-neg-jtbl-meta-unreached-table", "xfn_aneg90"),
@@ -2091,8 +2092,8 @@ func xavAirNegExpectedGroup03() XaiStrPairList {
 		alCons("air-mir-neg-r48-h3-handler-rbx-rbp", "xfn_r48_349@24: store through frame-derived address of unknown offset"),
 		alCons("air-mir-neg-r48-h3-handler-rbx-root", "xfn_r48_350@36: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"),
 		alCons("air-mir-neg-r48-h3-handler-ret-dirty", "xfn_r48_351@38: R3 violation: ret with unrestored callee-saved reg"),
-		alCons("air-mir-neg-r48-h4-tcb-mv-count", "xfn_r48_352@18: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"),
-		alCons("air-mir-neg-r48-h4-tcb-mv-xchg", "xfn_r48_353@19: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"),
+		alCons("air-mir-neg-r48-h4-tcb-mv-count", "xfn_r48_352@19: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"),
+		alCons("air-mir-neg-r48-h4-tcb-mv-xchg", "xfn_r48_353@20: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"),
 		alCons("air-mir-neg-r48-h5-load-sb-rbp", "xfn_r48_354@5: store through frame-derived address of unknown offset"),
 		alCons("air-mir-neg-r48-h5-load-sb-rsp-tcb", "xfn_r48_355@6: store through frame-derived address of unknown offset"),
 		alCons("air-mir-neg-r48-h5-tcb-sb-record", "xfn_r48_356@5: forbidden write to private thread-context slot gs:[344] through gs:[0]"),
@@ -2241,9 +2242,9 @@ func xavAirNegExpectedGroup05() XaiStrPairList {
 		alCons("air-mir-neg-r28-h3-syscall-label-arg", "xfn_r28_485@8: local code label passed to syscall"),
 		alCons("air-mir-neg-r28-h4-call-tailguard", "xfn_r28_486@6: forbidden indirect transfer through rt_tail_guard to local code label in r11"),
 		alCons("air-mir-neg-r28-h4-jmps-tailguard", "xfn_r28_487@8: forbidden indirect transfer through rt_tail_guard to local code label in r11"),
-		alCons("air-mir-neg-r28-h4-clone-thread-local", "xfn_r28_488@8: forbidden indirect transfer through rt_clone_thread to local code label in rdi"),
+		alCons("air-mir-neg-r28-h4-clone-thread-local", "xfn_r28_488@8: forbidden branch/call to non-user-callable runtime routine: rt_clone_thread"),
 		alCons("air-mir-neg-r28-h4-lrip-clone-thread", "xfn_r28_489@4: forbidden lea-rip of trap/unwind/non-local label: rt_clone_thread"),
-		alCons("air-mir-neg-r28-h4-jit-tramp-local", "xfn_r28_490@7: forbidden indirect transfer through rt_jit_invoke_tramp to local code label in rdi"),
+		alCons("air-mir-neg-r28-h4-jit-tramp-local", "xfn_r28_490@7: forbidden branch/call to non-user-callable runtime routine: rt_jit_invoke_tramp"),
 		alCons("air-mir-neg-r28-entry-label-mismatch", "xfn_r28_491: AIR MIR function must start with (0 fn-lbl)"),
 		alCons("air-mir-neg-r30-h1-cslot-m8-retaddr", "xfn_r30_492@29: forbidden indirect call-r to local code label"),
 		alCons("air-mir-neg-r30-h1-cprev-p56-retaddr", "xfn_r30_493@27: forbidden indirect call-r to local code label"),
@@ -2266,9 +2267,9 @@ func xavAirNegExpectedGroup05() XaiStrPairList {
 		alCons("air-mir-neg-r30-h4-lctbl-callr", "xfn_r30_510@5: forbidden lea-rip of a label outside the user code and static data namespaces: foo.Lctbl_1"),
 		alCons("air-mir-neg-r30-h5-alloc-clo-call-clo", "xfn_r30_511@8: forbidden indirect transfer through rt_alloc_clo to local code label in rdi"),
 		alCons("air-mir-neg-r30-h5-alloc-clo-reload", "xfn_r30_512@8: forbidden indirect transfer through rt_alloc_clo to local code label in rdi"),
-		alCons("air-mir-neg-r30-h5-pal-spawn-thread", "xfn_r30_513@10: forbidden indirect transfer through rt_pal_spawn_thread to local code label in rdi"),
-		alCons("air-mir-neg-r30-h5-pal-thread-spawn", "xfn_r30_514@8: forbidden indirect transfer through rt_pal_thread_spawn to local code label in rdi"),
-		alCons("air-mir-neg-r30-h5-pal-thread-spawn-tc", "xfn_r30_515@9: forbidden indirect transfer through rt_pal_thread_spawn_tc to local code label in rdi"),
+		alCons("air-mir-neg-r30-h5-pal-spawn-thread", "xfn_r30_513@10: forbidden branch/call to non-user-callable runtime routine: rt_pal_spawn_thread"),
+		alCons("air-mir-neg-r30-h5-pal-thread-spawn", "xfn_r30_514@8: forbidden branch/call to non-user-callable runtime routine: rt_pal_thread_spawn"),
+		alCons("air-mir-neg-r30-h5-pal-thread-spawn-tc", "xfn_r30_515@9: forbidden branch/call to non-user-callable runtime routine: rt_pal_thread_spawn_tc"),
 		alCons("air-mir-neg-r30-h5-lrip-pal-spawn-thread", "xfn_r30_516@4: forbidden lea-rip of trap/unwind/non-local label: rt_pal_spawn_thread"),
 		alCons("air-mir-neg-r30-h6-dup-fn-lbl", "xfn_r30_517: duplicate label definition xfn_r30_517 (already defined by xfn_r30_517)"),
 		alCons("air-mir-neg-r30-h6-cross-fn-dup-entry", "xfn_r30_518a: duplicate label definition xfn_r30_518b (already defined by xfn_r30_518b)"),
@@ -2382,10 +2383,10 @@ func xavAirNegExpectedGroup06() XaiStrPairList {
 		alCons("air-mir-neg-o2r35-h1-lrip-value-slot", "xfn_o2r35_619@4: forbidden lea-rip of a label outside the user code and static data namespaces: xsym_0"),
 		alCons("air-mir-neg-o2r35-h1-store-fn-entry", "xfn_o2r35_620@5: store through a rip-relative label address"),
 		alCons("air-mir-neg-o2r35-h1-xclo-copy-callr", "xfn_o2r35_621@6: forbidden indirect call-r to local code label"),
-		alCons("air-mir-neg-o2r35-h2-spawn-tc-opts-local", "xfn_o2r35_622@5: forbidden indirect transfer through rt_pal_thread_spawn_tc_opts to local code label in rdi"),
-		alCons("air-mir-neg-o2r35-h2-spawn-tc-lib-local", "xfn_o2r35_623@5: forbidden indirect transfer through rt_pal_thread_spawn_tc_lib to local code label in rdi"),
+		alCons("air-mir-neg-o2r35-h2-spawn-tc-opts-local", "xfn_o2r35_622@5: forbidden branch/call to non-user-callable runtime routine: rt_pal_thread_spawn_tc_opts"),
+		alCons("air-mir-neg-o2r35-h2-spawn-tc-lib-local", "xfn_o2r35_623@5: forbidden branch/call to non-user-callable runtime routine: rt_pal_thread_spawn_tc_lib"),
 		alCons("air-mir-neg-o2r35-h2-lrip-spawn-tc-opts", "xfn_o2r35_624@4: forbidden lea-rip of trap/unwind/non-local label: rt_pal_thread_spawn_tc_opts"),
-		alCons("air-mir-neg-o2r35-h2-jmp-spawn-tc-lib-local", "xfn_o2r35_625@7: forbidden indirect transfer through rt_pal_thread_spawn_tc_lib to local code label in rdi"),
+		alCons("air-mir-neg-o2r35-h2-jmp-spawn-tc-lib-local", "xfn_o2r35_625@7: forbidden branch/call to non-user-callable runtime routine: rt_pal_thread_spawn_tc_lib"),
 		alCons("air-mir-neg-o2r35-h2-call-acr-node-conn-loop", "xfn_o2r35_626@4: forbidden branch/call to internal runtime unwind trampoline: rt_acr_node_conn_loop"),
 		alCons("air-mir-neg-o2r35-h2-call-acr-node-accept-loop", "xfn_o2r35_627@4: forbidden branch/call to internal runtime unwind trampoline: rt_acr_node_accept_loop"),
 		alCons("air-mir-neg-o2r35-h2-call-acr-peer-watch-loop", "xfn_o2r35_628@4: forbidden branch/call to internal runtime unwind trampoline: rt_acr_peer_watch_loop"),
@@ -2416,7 +2417,7 @@ func xavAirNegExpectedGroup06() XaiStrPairList {
 		alCons("air-mir-neg-o2r37-h1-std-xjtbl-callr", "xfn_o2r37_653@5: forbidden indirect call-r to local code label"),
 		alCons("air-mir-neg-o2r37-h1-std-xjtbl-jmpr", "xfn_o2r37_654@7: forbidden indirect jmp-r to local code label"),
 		alCons("air-mir-neg-o2r37-h1-std-xjtbl-alloc-clo", "xfn_o2r37_655@8: forbidden indirect transfer through rt_alloc_clo to local code label in rdi"),
-		alCons("air-mir-neg-o2r37-h1-std-xjtbl-spawn-tc-opts", "xfn_o2r37_656@5: forbidden indirect transfer through rt_pal_thread_spawn_tc_opts to local code label in rdi"),
+		alCons("air-mir-neg-o2r37-h1-std-xjtbl-spawn-tc-opts", "xfn_o2r37_656@5: forbidden branch/call to non-user-callable runtime routine: rt_pal_thread_spawn_tc_opts"),
 		alCons("air-mir-neg-o2r37-h1-std-xjtbl-heap-store", "xfn_o2r37_657@8: local code label escapes register file outside h.catch.enter handler slot"),
 		alCons("air-mir-neg-o2r37-h1-unit-xjtbl-callr", "xfn_o2r37_658@5: forbidden indirect call-r to local code label"),
 		alCons("air-mir-neg-o2r37-l2-std-xjtbl-dispatch", "xfn_o2r37_659@7: jump-table dispatch through another unit's table std_xjtbl_1"),
@@ -2598,7 +2599,7 @@ func xavStCrashRes(kind any, msg string) any {
 	}
 }
 
-// Check malformed module boundaries without changing the numbered negative corpus or its manifest.
+// Check malformed module boundaries and Phase V1 MIR soundness policy suites without altering the numbered negative manifest.
 // local
 func xavStShapeErrors(rtTbls []any) *string {
 	ok1, err1, _a1, _f1, _i1 := xavVerifyAirFormRt(
@@ -2625,10 +2626,13 @@ func xavStShapeErrors(rtTbls []any) *string {
 	rtTbls,
 )
 	ok2, err2, _a2, _f2, _i2 := xavVerifyAirFormRt([]any{alSym("xa-air-mir-dump"), alSym("air"), nil, nil, nil}, rtTbls)
+	okv, _vp, _vn, errv := xavRunV1PolicyTests(rtTbls)
 	if (alTruthy(ok1) || (!(alEqual(err1, "duplicate AIR function name: same")))) {
 		return "duplicate AIR function was not rejected"
 	} else if (alTruthy(ok2) || (!(alEqual(err2, "empty xa-air-mir-dump (no AIR or MIR input)")))) {
 		return "empty AIR/MIR dump was not rejected"
+	} else if (okv == nil) {
+		return errv
 	} else {
 		return nil
 	}

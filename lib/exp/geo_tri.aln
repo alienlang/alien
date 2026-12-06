@@ -57,22 +57,29 @@
                          (f64-vec-ref c (fx+ (fx* 2 b) 1)) (f64-vec-ref c (fx* 2 cc)) (f64-vec-ref c (fx+ (fx* 2 cc) 1))
                          (f64-vec-ref c (fx* 2 d)) (f64-vec-ref c (fx+ (fx* 2 d) 1))))
 
-  ;; True when x is zero or 1e-72 < |x| < 1e72 (no filter product can then overflow or underflow).
-  (def- safe-diff? ((x f64)) -> bool
-    (let ((a (f64* x (f64 (if (f64< x 0.0) -1 1))))) (or (f64= x 0.0) (and (f64> a 1.0e-72) (f64< a 1.0e72)))))
+  ;; Lower half of the filter's safe band for difference x with square sq: x is zero or x^2 > 1e-140 (|x| > 1e-70).
+  (defmacro safe-lo? (x sq)
+    `(or (f64= ,x 0.0) (f64> ,sq 1.0e-140)))
 
   ;; Incircle sign of point d against counter-clockwise a, b, cc: 1 strictly inside, 0 on, -1 outside. The filter
-  ;; runs only when every difference is in the safe band; anything else is decided exactly.
+  ;; runs only when every difference is zero or has 1e-70 < |x| < 1e70 (each square above 1e-140, the six squares
+  ;; summing below 1e140; NaN and infinities fail), inside Shewchuk's 1e-72 .. 1e72 band where no filter product
+  ;; can overflow or underflow; anything else is decided exactly, so every answer is the exact sign.
   (def- incircle ((c f64-vec) (a i64) (b i64) (cc i64) (d i64)) -> i64
-    (let* ((dx (f64-vec-ref c (fx* 2 d))) (dy (f64-vec-ref c (fx+ (fx* 2 d) 1)))
-           (adx (f64- (f64-vec-ref c (fx* 2 a)) dx)) (ady (f64- (f64-vec-ref c (fx+ (fx* 2 a) 1)) dy))
-           (bdx (f64- (f64-vec-ref c (fx* 2 b)) dx)) (bdy (f64- (f64-vec-ref c (fx+ (fx* 2 b) 1)) dy))
-           (cdx (f64- (f64-vec-ref c (fx* 2 cc)) dx)) (cdy (f64- (f64-vec-ref c (fx+ (fx* 2 cc) 1)) dy)))
-      (if (not (and (safe-diff? adx) (safe-diff? ady) (safe-diff? bdx) (safe-diff? bdy) (safe-diff? cdx) (safe-diff? cdy)))
+    (let* ((ia (fx* 2 a)) (ib (fx* 2 b)) (ic (fx* 2 cc)) (id (fx* 2 d))
+           (dx (f64-vec-ref c id)) (dy (f64-vec-ref c (fx+ id 1)))
+           (adx (f64- (f64-vec-ref c ia) dx)) (ady (f64- (f64-vec-ref c (fx+ ia 1)) dy))
+           (bdx (f64- (f64-vec-ref c ib) dx)) (bdy (f64- (f64-vec-ref c (fx+ ib 1)) dy))
+           (cdx (f64- (f64-vec-ref c ic) dx)) (cdy (f64- (f64-vec-ref c (fx+ ic 1)) dy))
+           (adx2 (f64* adx adx)) (ady2 (f64* ady ady)) (bdx2 (f64* bdx bdx)) (bdy2 (f64* bdy bdy))
+           (cdx2 (f64* cdx cdx)) (cdy2 (f64* cdy cdy))
+           (al (f64+ adx2 ady2)) (bl (f64+ bdx2 bdy2)) (cl (f64+ cdx2 cdy2)))
+      (if (not (and (f64< (f64+ (f64+ al bl) cl) 1.0e140) (safe-lo? adx adx2) (safe-lo? ady ady2) (safe-lo? bdx bdx2)
+                    (safe-lo? bdy bdy2) (safe-lo? cdx cdx2) (safe-lo? cdy cdy2)))
         (incircle-exact c a b cc d)
-        (let* ((bc1 (f64* bdx cdy)) (bc2 (f64* cdx bdy)) (al (f64+ (f64* adx adx) (f64* ady ady)))
-               (ca1 (f64* cdx ady)) (ca2 (f64* adx cdy)) (bl (f64+ (f64* bdx bdx) (f64* bdy bdy)))
-               (ab1 (f64* adx bdy)) (ab2 (f64* bdx ady)) (cl (f64+ (f64* cdx cdx) (f64* cdy cdy)))
+        (let* ((bc1 (f64* bdx cdy)) (bc2 (f64* cdx bdy))
+               (ca1 (f64* cdx ady)) (ca2 (f64* adx cdy))
+               (ab1 (f64* adx bdy)) (ab2 (f64* bdx ady))
                (det (f64+ (f64+ (f64* al (f64- bc1 bc2)) (f64* bl (f64- ca1 ca2))) (f64* cl (f64- ab1 ab2))))
                (perm (f64+ (f64+ (f64* (f64+ (f64* bc1 (f64 (if (f64< bc1 0.0) -1 1))) (f64* bc2 (f64 (if (f64< bc2 0.0) -1 1)))) al) (f64* (f64+ (f64* ca1 (f64 (if (f64< ca1 0.0) -1 1))) (f64* ca2 (f64 (if (f64< ca2 0.0) -1 1)))) bl))
                            (f64* (f64+ (f64* ab1 (f64 (if (f64< ab1 0.0) -1 1))) (f64* ab2 (f64 (if (f64< ab2 0.0) -1 1)))) cl)))

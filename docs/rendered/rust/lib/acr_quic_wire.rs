@@ -673,10 +673,16 @@ pub mod acr_quic_wire {
         hmac_sha256(seed, label)
     }
 
-    /// 32-byte seed from three kernel CSPRNG UUIDs.
+    /// Fresh 32-byte connection seed straight from the OS CSPRNG (runtime PAL getrandom / arc4random_buf /
+    /// BCryptGenRandom); sys-random-bytes raises instead of returning short or predictable output.
     // !caps: !fs-ro
     pub fn random_seed() -> String {
-        sha256(concat(read_file("/proc/sys/kernel/random/uuid"), read_file("/proc/sys/kernel/random/uuid"), read_file("/proc/sys/kernel/random/uuid")))
+        let r = sys_random_bytes(32);
+        if (r.len() == 32) {
+            r
+        } else {
+            panic!("{}", "acr_quic: OS CSPRNG returned short output");
+        }
     }
 
     /// Sum the in-flight bytes of sent packets.

@@ -891,9 +891,10 @@ xa_be_x64_rt_fixed_arity_2(RtName) ->
             (RtName =:= "rt_f64_box_slow") orelse
             (RtName =:= "rt_f64_to_str_raw") orelse
             (RtName =:= "rt_fbip_reverse") orelse
-            (RtName =:= "rt_ffi_alloc_buf")) of
+            (RtName =:= "rt_ffi_alloc_buf") orelse
+            (RtName =:= "rt_ffi_secret_alloc")) of
             true -> 1;
-            false -> case (RtName =:= "rt_ffi_free_buf") of
+            false -> case ((RtName =:= "rt_ffi_free_buf") orelse (RtName =:= "rt_ffi_zeroize")) of
                 true -> 2;
                 false -> case ((RtName =:= "rt_fbip_vec_set") orelse
                     (RtName =:= "rt_fbip_map_put") orelse

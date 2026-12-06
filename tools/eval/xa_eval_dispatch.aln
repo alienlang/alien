@@ -59,7 +59,7 @@
       ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
       ffi-read-i64-vec ffi-write-i64-vec
       ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
-      ffi-alloc-buf ffi-free-buf)
+      ffi-alloc-buf ffi-free-buf ffi-secret-alloc ffi-zeroize!)
      (xae-raise (cat "FFI error: cannot execute foreign memory builtin '" (str bname)
                      "' in alien-eval interpreter (compile with --out-obj)")))
     ((sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
@@ -340,7 +340,7 @@
       i32-vec-make i32-vec-from-list i32-vec-sum
       u8-vec-make u8-vec-from-list u8-vec-sum
       bytes-byte bytes-u32 bytes-u64 bytes-concat bytes-patch-u32 bytes-u32-at bytes-u64-at bytes-i64-at
-      bytes-xxh32 bytes-xxh64 bytes-xxh64-low f64-vec-make vec-make
+      bytes-xxh32 bytes-xxh64 bytes-xxh64-low f64-vec-make vec-make f64->bits bits->f64
       sha256 hmac-sha256)
      (if (fx> (xae-genv-try-depth genv) 0)
        (xae-dispatch-leaf bname arg-vals genv)
@@ -411,7 +411,7 @@
                  ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
                  ffi-read-i64-vec ffi-write-i64-vec
                  ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
-                 ffi-alloc-buf ffi-free-buf
+                 ffi-alloc-buf ffi-free-buf ffi-secret-alloc ffi-zeroize!
                  sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
                  sys-fd-read-bytes sys-fd-write-bytes))))
     (vec (xae-word-reg-builtins m2) 0 (map) (map) is-child (map) nil (cons 'env-id is-child) 0 nil nil (cons 0 (map)) nil 0 0 0 0 nil)))
@@ -438,7 +438,7 @@
                  ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
                  ffi-read-i64-vec ffi-write-i64-vec
                  ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
-                 ffi-alloc-buf ffi-free-buf
+                 ffi-alloc-buf ffi-free-buf ffi-secret-alloc ffi-zeroize!
                  sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
                  sys-fd-read-bytes sys-fd-write-bytes))))
     (put (xae-genv-with-bindings env bm) 7 (cons 'pure-env nil))))

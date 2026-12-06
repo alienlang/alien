@@ -136,6 +136,7 @@ static AmVal schema_hex(AmExecCtx *ctx, uint64_t h, int *err) {
 
 static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len,
                         const uint8_t *opt_vp, size_t opt_vp_len,
+                        bool allow_wave3_insets,
                         AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
     int rc = am_app_guard_turn(app);
     if (rc != AM_OK) return rc;
@@ -148,14 +149,43 @@ static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len,
     if (app->committed_code_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
     AmEvHdr vh;
     am_memset(&vh, 0, sizeof(vh));
+    bool reload_insets_pair = false;
     if (opt_vp != NULL && opt_vp_len != 0U) {
         rc = am_amev_decode_profile((uint32_t)app->profile, opt_vp, opt_vp_len, &vh,
                                     app->ev_recs, AM_MAX_EVENTS_PER_BATCH);
         if (rc != AM_OK) return rc;
         if (vh.flags != 0U && vh.flags != AM_EV_FLAG_REQUEST_RESET) return AM_ERR_INVALID;
-        for (uint32_t i = 0; i < vh.event_count; ++i) {
-            if (app->ev_recs[i].kind != AM_EV_VIEWPORT) return AM_ERR_INVALID;
+        if (allow_wave3_insets && app->profile == AM_PROFILE_WAVE3_V1) {
+            /* §A.5.3: Wave 3 opt_viewport_amev must be an exact [VIEWPORT, INSETS] pair. */
+            if (vh.event_count != 2U ||
+                app->ev_recs[0].kind != AM_EV_VIEWPORT ||
+                app->ev_recs[1].kind != AM_EV_INSETS ||
+                app->ev_recs[0].aux_seq != app->ev_recs[1].aux_seq ||
+                app->ev_recs[0].timestamp_ms != app->ev_recs[1].timestamp_ms) {
+                return AM_ERR_INVALID;
+            }
+            reload_insets_pair = true;
+        } else {
+            bool has_insets = false;
+            for (uint32_t i = 0; i < vh.event_count; ++i) {
+                if (app->ev_recs[i].kind == AM_EV_INSETS) has_insets = true;
+                else if (app->ev_recs[i].kind != AM_EV_VIEWPORT) return AM_ERR_INVALID;
+            }
+            if (has_insets) {
+                if (!allow_wave3_insets || app->profile != AM_PROFILE_UI_V1 ||
+                    vh.event_count != 2U ||
+                    app->ev_recs[0].kind != AM_EV_VIEWPORT ||
+                    app->ev_recs[1].kind != AM_EV_INSETS ||
+                    app->ev_recs[0].aux_seq != app->ev_recs[1].aux_seq ||
+                    app->ev_recs[0].timestamp_ms != app->ev_recs[1].timestamp_ms) {
+                    return AM_ERR_INVALID;
+                }
+                reload_insets_pair = true;
+            }
         }
+    } else if (allow_wave3_insets && app->profile == AM_PROFILE_WAVE3_V1 && !app->has_tree) {
+        /* §A.5.3: pre-first-mount Wave 3 reload requires a nonempty VIEWPORT+INSETS pair. */
+        return AM_ERR_INVALID;
     }
     ns->loaded = false;
     rc = am_vm_load_slot(app, ns, ambc, len);
@@ -171,8 +201,13 @@ static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len,
     t->is_reload = true;
     t->pending_async_count = 0;
     t->staged_next_effect_id = 1;
-    for (uint32_t i = 0; i < vh.event_count && rc == AM_OK; ++i) {
-        rc = am_viewport_admit(app, &app->ev_recs[i]);
+    if (reload_insets_pair) {
+        /* Environment-only staging during reload: does NOT call update() (§A.5.3). */
+        rc = am_insets_admit(app, &app->ev_recs[0], &app->ev_recs[1]);
+    } else {
+        for (uint32_t i = 0; i < vh.event_count && rc == AM_OK; ++i) {
+            rc = am_viewport_admit(app, &app->ev_recs[i]);
+        }
     }
     /* 1. serialize committed State under the old schema (old spaces) */
     uint32_t amst_len = 0;
@@ -212,16 +247,25 @@ static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len,
     return rc;
 }
 
-int am_app_hot_reload(AmApp *app, const uint8_t *ambc, size_t len,
-                      const uint8_t *opt_viewport_amev, size_t opt_vp_len,
-                      AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
+static int hot_reload_dispatch(AmApp *app, const uint8_t *ambc, size_t len,
+                               const uint8_t *opt_viewport_amev, size_t opt_vp_len,
+                               bool allow_wave3_insets,
+                               AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
     int rc = am_app_enter(app);
     if (rc != AM_OK) return rc;
     if (out_patch != NULL) am_memset(out_patch, 0, sizeof(*out_patch));
     if (out_measure != NULL) am_memset(out_measure, 0, sizeof(*out_measure));
-    rc = reload_inner(app, ambc, len, opt_viewport_amev, opt_vp_len, out_patch, out_measure);
+    rc = reload_inner(app, ambc, len, opt_viewport_amev, opt_vp_len, allow_wave3_insets,
+                      out_patch, out_measure);
     am_app_leave(app);
     return rc;
+}
+
+int am_app_hot_reload(AmApp *app, const uint8_t *ambc, size_t len,
+                      const uint8_t *opt_viewport_amev, size_t opt_vp_len,
+                      AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
+    return hot_reload_dispatch(app, ambc, len, opt_viewport_amev, opt_vp_len, true,
+                               out_patch, out_measure);
 }
 
 int am_app_hot_reload_authenticated(AmApp *app, AmReloadAuth *auth,
@@ -237,7 +281,8 @@ int am_app_hot_reload_authenticated(AmApp *app, AmReloadAuth *auth,
     uint8_t nonce_c[16];
     int rc = am_reload_verify_request(auth, req, req_len, &ambc, &n, &seq, nonce_c);
     if (rc != AM_OK) return rc;
-    rc = am_app_hot_reload(app, ambc, n, opt_viewport_amev, opt_vp_len, out_patch, out_measure);
+    rc = hot_reload_dispatch(app, ambc, n, opt_viewport_amev, opt_vp_len, false,
+                             out_patch, out_measure);
     if (out_host_mac != NULL) am_reload_host_mac(auth->key, auth->nonce_h, nonce_c, seq, (int32_t)rc, out_host_mac);
     return rc;
 }

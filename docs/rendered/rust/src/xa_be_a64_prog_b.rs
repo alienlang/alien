@@ -1005,7 +1005,7 @@ pub fn xa_be_a64_merge_top_fused(top_res: Val, mpl: Val, new_id: Val) -> Val {
 // local
 fn xa_be_a64_elf_rt_plan(uses_jit_p: Val, refs: Val, roots: Val, bclo_refs: Val) -> Val {
     if al_truthy(&(uses_jit_p)) {
-        xa_air_rt_full_raw_and_lbl_map()
+        xa_air_rt_full_raw_and_lbl_map_for("aarch64")
     } else {
         let extra_roots = xa_air_m4b_unbacked_jit_roots(refs, bclo_refs, roots, true);
         let raw = xa_air_rt_shaken_raw_from_refs_opts("aarch64", refs, extra_roots, sym("compact"), None);

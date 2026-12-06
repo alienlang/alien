@@ -1,0 +1,556 @@
+;; tests/alien_s_os_selftest.aln -- Phase S1 Typed Alien-S & Layer-0 Microkernel Primitives self-test
+;; Appended to src/xa_compiler_all.aln by tests/run_alien_s_os_selftest.aln.
+;; Verifies S1.1 ALU ops, S1.2 multi-width checked slice loads/stores & BCE/shaker,
+;; S1.3 struct-layout (natural + :packed, negative base-off trap, sizeof/offsetof BCE),
+;; S1.4 call-leaf (DAG rejection, mutability lint, AArch64 + x86-64 safepoint-p = nil),
+;; and native x86-64 + AArch64 execution of Layer-0 AlienOS kernel primitives.
+
+;; Returns true if any SSA value in `names` has boxed type `"val"`.
+(def xa-os-s-has-val-p (names tbl)
+  (cond
+    ((null names) nil)
+    ((equal (xa-air-v-val-type (car names) tbl) "val") t)
+    (t (xa-os-s-has-val-p (cdr names) tbl))))
+
+;; Counts `trap bounds` terminators across all basic blocks of lowered AIR-L function `fn`.
+(def xa-os-s-count-traps (blks i n acc)
+  (if (fx>= i n)
+    acc
+    (let* ((blk (xa-air-v-blk-at blks i))
+           (term (xa-air-blk-term blk))
+           (hit (and (equal (str (xa-air-term-op term)) "trap")
+                     (pairp (xa-air-term-args term))
+                     (equal (str (xa-air-v-op-arg1 (car (xa-air-term-args term)))) "bounds"))))
+      (xa-os-s-count-traps blks (fx+ i 1) n (if hit (fx+ acc 1) acc)))))
+
+;; Checks that no lowered MIR instruction in vector `minsts` carries the safepoint bit (bit 0).
+(def xa-os-s-mir-no-safepoints-insts (minsts i n)
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (fxand (xa-air-ra-minst-flags (vec-ref minsts i)) 1) 0)) nil)
+    (t (xa-os-s-mir-no-safepoints-insts minsts (fx+ i 1) n))))
+
+;; Checks every MIR block in vector `mblks` for zero safepoint flags.
+(def xa-os-s-mir-no-safepoints-blks (mblks i n)
+  (if (fx>= i n)
+    t
+    (let ((minsts (xa-air-ra-mblk-minsts (vec-ref mblks i))))
+      (if (xa-os-s-mir-no-safepoints-insts minsts 0 (vec-len minsts))
+        (xa-os-s-mir-no-safepoints-blks mblks (fx+ i 1) n)
+        nil))))
+
+;; Checks x86-64 or AArch64 MIR builder safepoint-p == nil for an AIR-L function.
+(def xa-os-s-check-mir-nosafepoint (fn target)
+  (let* ((mfn (car (if (equal target "x86-64")
+                     (xa-be-x64-build-mir fn (xa-air-ra-target-x64))
+                     (xa-be-a64-build-mir fn (xa-air-ra-target-a64)))))
+         (mblks (xa-air-ra-mfn-blks mfn)))
+    (if (xa-os-s-mir-no-safepoints-blks mblks 0 (vec-len mblks))
+      t
+      (error (cat "Alien-S S1: safepoint found in MIR of " (xa-air-fn-name fn) " on " target)))))
+
+;; Verifies every function in lowered AIR-L module `m`: AIR-valid, noguard, 0 GC/caps/val, 0 MIR safepoints.
+(def xa-os-s-verify-fns (fns target)
+  (if (null fns)
+    t
+    (let ((fn (car fns)))
+      (cond
+        ((not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "noguard"))
+         (error (cat "Alien-S S1: missing noguard on " (xa-air-fn-name fn))))
+        ((not (fx= (fxand (xa-air-fn-effects fn) 28) 0))
+         (error (cat "Alien-S S1: GC/alloc/io effect bits on " (xa-air-fn-name fn))))
+        ((not (fx= (xa-air-fn-caps fn) 0))
+         (error (cat "Alien-S S1: non-zero caps on " (xa-air-fn-name fn))))
+        ((xa-os-s-has-val-p (xa-air-fn-valord fn) (xa-air-fn-valtbl fn))
+         (error (cat "Alien-S S1: boxed val SSA value in " (xa-air-fn-name fn))))
+        (t
+         (xa-os-s-check-mir-nosafepoint fn target)
+         (xa-os-s-verify-fns (cdr fns) target))))))
+
+;; Lowers routines to AIR-L on `target`, runs AIR verifier (pre and post AIR-L opt), and checks zero safepoints.
+(def xa-os-s-lower-and-verify (routines target)
+  (let* ((m (xa-air-rt-lower-mod "alien_s_os_test" routines target))
+         (v0 (xa-air-verify-mod-opts m t))
+         (opt (xa-air-opt-l-mod m))
+         (v1 (if (xa-air-err-p opt) (cons nil (cdr opt)) (xa-air-verify-mod-opts (cdr opt) t))))
+    (cond
+      ((null (car v0)) (error (cat "AIR verify failed: " (str (cdr v0)))))
+      ((null (car v1)) (error (cat "AIR opt verify failed: " (str (cdr v1)))))
+      (t
+       (xa-os-s-verify-fns (xa-air-mod-funcs m) target)
+       (xa-os-s-verify-fns (xa-air-mod-funcs (cdr opt)) target)
+       m))))
+
+;; Builds the label map `(name -> (name nil arity))` for every routine in `routines`.
+(def xa-os-s-build-labels (routines m)
+  (if (null routines)
+    m
+    (let* ((hdr (xa-air-rt-parse-routine-hdr (car routines)))
+           (nm (nth 0 hdr))
+           (arity (xa-list-len (nth 1 hdr))))
+      (xa-os-s-build-labels (cdr routines) (xa-sb-put nm (list nm nil arity) m)))))
+
+;; Flattens per-function backend IR lists into one linear instruction sequence.
+(def xa-os-s-flatten (fn-irs acc)
+  (if (null fn-irs) acc (xa-os-s-flatten (cdr fn-irs) (xa-append-fast acc (car fn-irs)))))
+
+;; Emits a standalone native ELF for `target` running `entry-x64`/`entry-a64` with `rt_prim_oob` exit 99.
+(def xa-os-s-emit-elf (target m labels entry-x64 entry-a64 data out) !fs-rw
+  (let ((packed
+          (if (equal target "x86-64")
+            (let* ((res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
+                   (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-s-flatten (nth 0 (cdr res)) nil)))
+                   (trap (reverse (xa-asm nil (label "rt_prim_oob") (mov-ri 7 99) (mov-ri 0 60) (syscall)))))
+              (xa-emit-elf-packed (append entry-x64 ir trap) data 0))
+            (let* ((res (xa-be-a64-compile-mod-opts m labels (xa-cmod-new) nil t))
+                   (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-s-flatten (nth 0 (cdr res)) nil)))
+                   (trap '((lbl "rt_prim_oob") (movz 0 99 0) (movz 8 93 0) (svc 0))))
+              (xa-be-a64-emit-elf (append entry-a64 ir trap) (xa-be-a64-x86data-to-a64-loop data nil) 0)))))
+    (xa-write-elf-raw out packed)
+    "ok"))
+
+;; Layer-0 AlienOS kernel primitives module in Typed Alien-S: bitmap frame allocator, 64-bit PTE codec,
+;; 16B ObjEntry + 32B CapSlot capability table, and bounded power-of-two IPC ring with call-leaf + BCE.
+(def xa-os-s-kernel-mod-src ()
+  '(
+    (struct-layout ObjEntry
+      (obj-epoch u64)
+      (owner-dom u32)
+      (kind u16)
+      (state u16))
+    (struct-layout CapSlot
+      (obj-id u64)
+      (obj-epoch u64)
+      (rights u32)
+      (slot-epoch u32)
+      (kind u16)
+      (flags u16))
+    (struct-layout :packed RawHdr
+      (tag u8)
+      (len u32))
+    (struct-layout IpcRingHdr
+      (head u32)
+      (tail u32)
+      (mask u32)
+      (dropped u32))
+    (struct-layout IpcDesc
+      (frame-id u64)
+      (src-dom u32)
+      (dst-dom u32)
+      (cap-slot u32)
+      (byte-len u32))
+
+    ;; S1.1 ALU unit leaf: clz, ctz, popcnt, bswap64, neg, bit-not, umulh, mulh.
+    (def os_alu_check ((a i64) (b i64)) -> i64
+      (if (!= (clz 0) 64) (return 1))
+      (if (!= (clz 1) 63) (return 2))
+      (if (!= (clz -9223372036854775808) 0) (return 3))
+      (if (!= (ctz 0) 64) (return 4))
+      (if (!= (ctz 8) 3) (return 5))
+      (if (!= (popcnt 0) 0) (return 6))
+      (if (!= (popcnt -1) 64) (return 7))
+      (if (!= (popcnt 6148914691236517205) 32) (return 8))
+      (if (!= (bswap64 72623859790382856) 578437695752307201) (return 9))
+      (if (!= (bit-not 0) -1) (return 10))
+      (if (!= (bit-not -1) 0) (return 11))
+      (if (!= (neg 42) -42) (return 12))
+      (if (!= (umulh -1 2) 1) (return 13))
+      (if (!= (mulh -2 3) -1) (return 14))
+      (if (!= (umulh a b) 0) (return 15))
+      (return 0))
+
+    ;; 64-bit PTE encoder: packs 52-bit physical frame addr, R/W/U flags, and bit-63 NX.
+    (def pte_encode ((phys i64) (flags i64) (nx i64)) -> i64
+      (let* ((addr i64 (bit-and phys 4503599627366400))
+             (lo i64 (bit-or addr (bit-and flags 4095)))
+             (hi i64 (if (!= nx 0) (shl 1 63) 0)))
+        (return (bit-or lo hi))))
+
+    ;; Extracts 52-bit physical address from a 64-bit PTE.
+    (def pte_phys ((pte i64)) -> i64
+      (return (bit-and pte 4503599627366400)))
+
+    ;; Returns 1 if PTE has present (bit 0) and writable (bit 1) set and NX (bit 63) clear when need_exec=1.
+    (def pte_check ((pte i64) (need_exec i64)) -> i64
+      (if (!= (bit-and pte 3) 3) (return 0))
+      (if (and (!= need_exec 0) (< pte 0)) (return 0))
+      (return 1))
+
+    ;; Physical frame bitmap allocator: finds first zero bit across 8-byte words, marks it 1, returns frame idx or -1.
+    (def phys_alloc_frame ((bm (slice u8 mut))) -> i64
+      (let* ((off i64 0)
+             (n i64 (len bm)))
+        (while (and (>= off 0) (<= off (- n 8)))
+          (let ((w i64 (load-u64 bm off)))
+            (if (!= w -1)
+              (let* ((bit i64 (ctz (bit-not w)))
+                     (nw i64 (bit-or w (shl 1 bit))))
+                (put-u64! bm off nw)
+                (return (+ (* off 8) bit)))))
+          (set! off (+ off 8)))
+        (return -1)))
+
+    ;; Frees frame `fid` in bitmap `bm`; returns 0 on success or -1 if out of range.
+    (def phys_free_frame ((bm (slice u8 mut)) (fid i64)) -> i64
+      (if (< fid 0) (return -1))
+      (let* ((widx i64 (shr fid 6))
+             (off i64 (* widx 8))
+             (bit i64 (bit-and fid 63)))
+        (if (or (< (len bm) 8) (> off (- (len bm) 8))) (return -1))
+        (let ((w i64 (load-u64 bm off)))
+          (put-u64! bm off (bit-and w (bit-not (shl 1 bit))))
+          (return 0))))
+
+    ;; Reads current authoritative 64-bit epoch from ObjectTable[obj_id].
+    (def obj_get_epoch ((objs (slice u8)) (obj_id i64)) -> i64
+      (let ((off i64 (* obj_id (sizeof ObjEntry))))
+        (if (or (< obj_id 0) (< (len objs) (sizeof ObjEntry)) (> off (- (len objs) (sizeof ObjEntry))))
+          (return -1))
+        (return (field-get ObjEntry obj-epoch objs off))))
+
+    ;; Initializes ObjectTable[obj_id] with epoch=1, owner_dom, kind, active state=1.
+    (def obj_init ((objs (slice u8 mut)) (obj_id i64) (owner i64) (kind i64)) -> i64
+      (let ((off i64 (* obj_id (sizeof ObjEntry))))
+        (if (or (< obj_id 0) (< (len objs) (sizeof ObjEntry)) (> off (- (len objs) (sizeof ObjEntry))))
+          (return -1))
+        (field-put! ObjEntry obj-epoch objs off 1)
+        (field-put! ObjEntry owner-dom objs off owner)
+        (field-put! ObjEntry kind objs off kind)
+        (field-put! ObjEntry state objs off 1)
+        (return 0)))
+
+    ;; O(1) per-object revoke-all: bumps 64-bit epoch, retiring object permanently on saturation (-1 unsigned).
+    (def obj_revoke_all ((objs (slice u8 mut)) (obj_id i64)) -> i64
+      (let ((off i64 (* obj_id (sizeof ObjEntry))))
+        (if (or (< obj_id 0) (< (len objs) (sizeof ObjEntry)) (> off (- (len objs) (sizeof ObjEntry))))
+          (return -1))
+        (let ((ep i64 (field-get ObjEntry obj-epoch objs off)))
+          (if (= ep -1)
+            (progn
+              (field-put! ObjEntry state objs off 0)
+              (return -2))
+            (progn
+              (field-put! ObjEntry obj-epoch objs off (+ ep 1))
+              (return (+ ep 1)))))))
+
+    ;; Writes a capability slot (`slot_obj` packs slot in low 32b, obj_id in high 32b) via call-leaf mut->ro narrowing.
+    (def cap_mint ((caps (slice u8 mut)) (objs (slice u8)) (slot_obj i64) (rights i64)) -> i64
+      (let* ((slot i64 (bit-and slot_obj 4294967295))
+             (obj_id i64 (shr slot_obj 32))
+             (off i64 (* slot (sizeof CapSlot)))
+             (ep i64 (call-leaf obj_get_epoch objs obj_id)))
+        (if (or (< ep 0) (< slot 0) (< (len caps) (sizeof CapSlot)) (> off (- (len caps) (sizeof CapSlot))))
+          (return -1))
+        (field-put! CapSlot obj-id caps off obj_id)
+        (field-put! CapSlot obj-epoch caps off ep)
+        (field-put! CapSlot rights caps off rights)
+        (field-put! CapSlot slot-epoch caps off 1)
+        (field-put! CapSlot kind caps off 1)
+        (field-put! CapSlot flags caps off 1)
+        (return 0)))
+
+    ;; Validates a capability slot against authoritative ObjectTable epoch and required rights bitmask.
+    (def cap_check ((caps (slice u8)) (objs (slice u8)) (slot i64) (req_rights i64)) -> i64
+      (let ((off i64 (* slot (sizeof CapSlot))))
+        (if (or (< slot 0) (< (len caps) (sizeof CapSlot)) (> off (- (len caps) (sizeof CapSlot))))
+          (return 0))
+        (if (= (field-get CapSlot flags caps off) 0) (return 0))
+        (let* ((oid i64 (field-get CapSlot obj-id caps off))
+               (cep i64 (field-get CapSlot obj-epoch caps off))
+               (cur i64 (call-leaf obj_get_epoch objs oid))
+               (r i64 (field-get CapSlot rights caps off)))
+          (if (!= cep cur) (return 0))
+          (if (!= (bit-and r req_rights) req_rights) (return 0))
+          (return 1))))
+
+    ;; Derives a child capability (`slots` packs src in low 32b, dst in high 32b) with monotonically attenuated rights.
+    (def cap_derive ((caps (slice u8 mut)) (objs (slice u8)) (slots i64) (mask i64)) -> i64
+      (let* ((src_slot i64 (bit-and slots 4294967295))
+             (dst_slot i64 (shr slots 32)))
+        (if (= (call-leaf cap_check caps objs src_slot 32) 0) (return -1))
+        (let ((soff i64 (* src_slot (sizeof CapSlot)))
+              (doff i64 (* dst_slot (sizeof CapSlot))))
+          (if (or (< dst_slot 0) (< (len caps) (sizeof CapSlot)) (> doff (- (len caps) (sizeof CapSlot))))
+            (return -1))
+          (let* ((oid i64 (field-get CapSlot obj-id caps soff))
+                 (ep i64 (field-get CapSlot obj-epoch caps soff))
+                 (pr i64 (field-get CapSlot rights caps soff))
+                 (cr i64 (bit-and pr mask)))
+            (field-put! CapSlot obj-id caps doff oid)
+            (field-put! CapSlot obj-epoch caps doff ep)
+            (field-put! CapSlot rights caps doff cr)
+            (field-put! CapSlot slot-epoch caps doff 1)
+            (field-put! CapSlot kind caps doff 1)
+            (field-put! CapSlot flags caps doff 1)
+            (return cr)))))
+
+    ;; O(1) single-slot revocation clearing flags and bumping slot-epoch.
+    (def cap_revoke_slot ((caps (slice u8 mut)) (slot i64)) -> i64
+      (let ((off i64 (* slot (sizeof CapSlot))))
+        (if (or (< slot 0) (< (len caps) (sizeof CapSlot)) (> off (- (len caps) (sizeof CapSlot))))
+          (return -1))
+        (let ((se i64 (field-get CapSlot slot-epoch caps off)))
+          (field-put! CapSlot flags caps off 0)
+          (if (u< se 4294967295) (field-put! CapSlot slot-epoch caps off (+ se 1)))
+          (return 0))))
+
+    ;; Bounded power-of-two IPC ring enqueue (`ring` holds 16B IpcRingHdr followed by (mask+1) 24B IpcDesc slots).
+    (def ipc_ring_push ((ring (slice u8 mut)) (fid i64) (src i64) (dst i64) (blen i64)) -> i64
+      (if (< (len ring) (sizeof IpcRingHdr)) (return -1))
+      (let* ((head i64 (field-get IpcRingHdr head ring 0))
+             (tail i64 (field-get IpcRingHdr tail ring 0))
+             (mask i64 (field-get IpcRingHdr mask ring 0))
+             (used i64 (- tail head)))
+        (if (>= used (+ mask 1)) (return -2))
+        (let* ((idx i64 (bit-and tail mask))
+               (off i64 (+ (sizeof IpcRingHdr) (* idx (sizeof IpcDesc)))))
+          (if (or (< (len ring) (sizeof IpcDesc)) (> off (- (len ring) (sizeof IpcDesc)))) (return -3))
+          (field-put! IpcDesc frame-id ring off fid)
+          (field-put! IpcDesc src-dom ring off src)
+          (field-put! IpcDesc dst-dom ring off dst)
+          (field-put! IpcDesc cap-slot ring off 0)
+          (field-put! IpcDesc byte-len ring off blen)
+          (field-put! IpcRingHdr tail ring 0 (+ tail 1))
+          (return 0))))
+
+    ;; Bounded power-of-two IPC ring dequeue: returns frame-id or -1 if empty.
+    (def ipc_ring_pop ((ring (slice u8 mut))) -> i64
+      (if (< (len ring) (sizeof IpcRingHdr)) (return -1))
+      (let* ((head i64 (field-get IpcRingHdr head ring 0))
+             (tail i64 (field-get IpcRingHdr tail ring 0))
+             (mask i64 (field-get IpcRingHdr mask ring 0)))
+        (if (= head tail) (return -1))
+        (let* ((idx i64 (bit-and head mask))
+               (off i64 (+ (sizeof IpcRingHdr) (* idx (sizeof IpcDesc)))))
+          (if (or (< (len ring) (sizeof IpcDesc)) (> off (- (len ring) (sizeof IpcDesc)))) (return -3))
+          (let ((fid i64 (field-get IpcDesc frame-id ring off)))
+            (field-put! IpcRingHdr head ring 0 (+ head 1))
+            (return fid)))))
+
+    ;; Master end-to-end kernel primitives driver returning 42 on full pass (unique error code on failure).
+    (def os_kernel_e2e ((buf (slice u8 mut)) (objs (slice u8 mut)) (caps (slice u8 mut))) -> i64
+      ;; 1. Verify ALU ops
+      (let ((ar i64 (call-leaf os_alu_check 7 9)))
+        (if (!= ar 0) (return ar)))
+      ;; 2. Verify struct sizes and packed layout
+      (if (!= (sizeof ObjEntry) 16) (return 20))
+      (if (!= (sizeof CapSlot) 32) (return 21))
+      (if (!= (sizeof RawHdr) 5) (return 22))
+      (if (!= (offsetof RawHdr len) 1) (return 23))
+      (if (!= (sizeof IpcRingHdr) 16) (return 24))
+      (if (!= (sizeof IpcDesc) 24) (return 25))
+      ;; 3. Verify load-u16 / load-u32 zero extension on MSB-set values (0x8000, 0xFFFF, 0x80000000)
+      (put-u16! buf 0 32768)
+      (put-u16! buf 2 65535)
+      (put-u32! buf 4 2147483648)
+      (put-u32! buf 8 4294967295)
+      (if (!= (load-u16 buf 0) 32768) (return 26))
+      (if (!= (load-u16 buf 2) 65535) (return 27))
+      (if (!= (load-u32 buf 4) 2147483648) (return 28))
+      (if (!= (load-u32 buf 8) 4294967295) (return 29))
+      ;; Packed struct field round-trip
+      (field-put! RawHdr tag buf 0 171)
+      (field-put! RawHdr len buf 0 305419896)
+      (if (!= (field-get RawHdr tag buf 0) 171) (return 30))
+      (if (!= (field-get RawHdr len buf 0) 305419896) (return 31))
+      ;; 4. Verify 64-bit PTE codec (including bit-63 NX)
+      (let* ((p_rw i64 (call-leaf pte_encode 1048576 3 1))
+             (p_rwx i64 (call-leaf pte_encode 1048576 3 0)))
+        (if (!= (call-leaf pte_phys p_rw) 1048576) (return 32))
+        (if (!= (call-leaf pte_check p_rw 0) 1) (return 33))
+        (if (!= (call-leaf pte_check p_rw 1) 0) (return 34))
+        (if (!= (call-leaf pte_check p_rwx 1) 1) (return 35)))
+      ;; 5. Verify bitmap frame allocator (use buf[0..16] cleared to 0)
+      (put-u64! buf 0 0)
+      (put-u64! buf 8 0)
+      (let* ((f0 i64 (call-leaf phys_alloc_frame buf))
+             (f1 i64 (call-leaf phys_alloc_frame buf)))
+        (if (!= f0 0) (return 36))
+        (if (!= f1 1) (return 37))
+        (if (!= (call-leaf phys_free_frame buf 0) 0) (return 38))
+        (if (!= (call-leaf phys_alloc_frame buf) 0) (return 39)))
+      ;; 6. Verify ObjectTable + CapSlot attenuation, per-slot revoke, and per-object revoke-all
+      (if (!= (call-leaf obj_init objs 1 10 2) 0) (return 40))
+      (if (!= (call-leaf cap_mint caps objs (shl 1 32) 39) 0) (return 41))
+      (if (!= (call-leaf cap_derive caps objs (shl 1 32) 3) 3) (return 43))
+      (if (!= (call-leaf cap_derive caps objs (shl 2 32) 1) 1) (return 44))
+      (if (!= (call-leaf cap_check caps objs 1 3) 1) (return 45))
+      (if (!= (call-leaf cap_check caps objs 1 4) 0) (return 46))
+      (if (!= (call-leaf cap_revoke_slot caps 2) 0) (return 47))
+      (if (!= (call-leaf cap_check caps objs 2 1) 0) (return 48))
+      (if (!= (call-leaf cap_check caps objs 1 1) 1) (return 49))
+      ;; Per-object revoke-all invalidates both root (slot 0) and derived child (slot 1) in O(1)
+      (if (!= (call-leaf obj_revoke_all objs 1) 2) (return 50))
+      (if (!= (call-leaf cap_check caps objs 0 1) 0) (return 51))
+      (if (!= (call-leaf cap_check caps objs 1 1) 0) (return 52))
+      ;; 7. Verify bounded IPC ring push/pop (4-slot ring in buf: 16B hdr + 4*24B = 112B)
+      (field-put! IpcRingHdr head buf 0 0)
+      (field-put! IpcRingHdr tail buf 0 0)
+      (field-put! IpcRingHdr mask buf 0 3)
+      (field-put! IpcRingHdr dropped buf 0 0)
+      (if (!= (call-leaf ipc_ring_push buf 9001 1 2 4096) 0) (return 53))
+      (if (!= (call-leaf ipc_ring_push buf 9002 1 3 4096) 0) (return 54))
+      (if (!= (call-leaf ipc_ring_pop buf) 9001) (return 55))
+      (if (!= (call-leaf ipc_ring_pop buf) 9002) (return 56))
+      (if (!= (call-leaf ipc_ring_pop buf) -1) (return 57))
+      (return 42))))
+
+;; Compiles and emits the full Layer-0 AlienOS Typed Alien-S kernel primitives ELF for `target`.
+(def xa-os-s-emit-kernel-e2e (target out) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-os-s-kernel-mod-src)))
+         (m (xa-os-s-lower-and-verify routines target))
+         (labels (xa-os-s-build-labels routines (map)))
+         (data (list (list 0 "os_buf") (list 49 256)
+                     (list 0 "os_objs") (list 49 128)
+                     (list 0 "os_caps") (list 49 256)
+                     (list 50) (list 0 "test_tc") (list 49 512)))
+         (entry-x64 (reverse (xa-asm nil
+                               (label "_start")
+                               (mov-ri 0 158) (mov-ri 7 4097) (lea-rip 6 "test_tc") (syscall)
+                               (test-rr 0 0) (jcc "ne" "fail_tc")
+                               (lea-rip 7 "os_buf") (mov-ri 6 256)
+                               (lea-rip 2 "os_objs") (mov-ri 1 128)
+                               (lea-rip 8 "os_caps") (mov-ri 9 256)
+                               (call "os_kernel_e2e")
+                               (mov-rr 7 0) (mov-ri 0 60) (syscall)
+                               (label "fail_tc") (mov-ri 7 98) (mov-ri 0 60) (syscall))))
+         (entry-a64 '((lbl "_start")
+                      (adr-lbl 28 "test_tc")
+                      (adr-lbl 0 "os_buf") (movz 1 256 0)
+                      (adr-lbl 2 "os_objs") (movz 3 128 0)
+                      (adr-lbl 4 "os_caps") (movz 5 256 0)
+                      (bl "os_kernel_e2e")
+                      (movz 8 93 0) (svc 0))))
+    (xa-os-s-emit-elf target m labels entry-x64 entry-a64 data out)))
+
+;; Emits a probe ELF testing negative `base-off` (-4) on a struct field at offset 8 (must trap exit 99!).
+(def xa-os-s-emit-neg-base-probe (target base-val out) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod
+                     '((struct-layout Pair64 (a u64) (b u64))
+                       (def read_b ((buf (slice u8)) (base i64)) -> i64
+                         (return (field-get Pair64 b buf base))))))
+         (m (xa-os-s-lower-and-verify routines target))
+         (labels (xa-os-s-build-labels routines (map)))
+         (data (list (list 0 "probe_buf") (list 49 64) (list 50) (list 0 "test_tc") (list 49 512)))
+         (entry-x64 (reverse (xa-asm nil
+                               (label "_start")
+                               (mov-ri 0 158) (mov-ri 7 4097) (lea-rip 6 "test_tc") (syscall)
+                               (lea-rip 7 "probe_buf") (mov-ri 6 64) (mov-ri 2 base-val)
+                               (call "read_b")
+                               (mov-ri 7 42) (mov-ri 0 60) (syscall))))
+         (entry-a64 (xa-append-fast '((lbl "_start") (adr-lbl 28 "test_tc") (adr-lbl 0 "probe_buf") (movz 1 64 0))
+                      (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 2 base-val nil))
+                        '((bl "read_b") (movz 0 42 0) (movz 8 93 0) (svc 0))))))
+    (xa-os-s-emit-elf target m labels entry-x64 entry-a64 data out)))
+
+;; Emits a probe ELF testing sub-64-bit value-range trap on `put-u16!` (val=65536 or -1 must trap exit 99).
+(def xa-os-s-emit-put16-probe (target val out) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod
+                     '((def write16 ((buf (slice u8 mut)) (v i64)) -> i64
+                         (put-u16! buf 0 v)
+                         (return 42)))))
+         (m (xa-os-s-lower-and-verify routines target))
+         (labels (xa-os-s-build-labels routines (map)))
+         (data (list (list 0 "probe_buf") (list 49 16) (list 50) (list 0 "test_tc") (list 49 512)))
+         (entry-x64 (reverse (xa-asm nil
+                               (label "_start")
+                               (mov-ri 0 158) (mov-ri 7 4097) (lea-rip 6 "test_tc") (syscall)
+                               (lea-rip 7 "probe_buf") (mov-ri 6 16) (mov-ri 2 val)
+                               (call "write16")
+                               (mov-rr 7 0) (mov-ri 0 60) (syscall))))
+         (entry-a64 (xa-append-fast '((lbl "_start") (adr-lbl 28 "test_tc") (adr-lbl 0 "probe_buf") (movz 1 16 0))
+                      (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 2 val nil))
+                        '((bl "write16") (movz 8 93 0) (svc 0))))))
+    (xa-os-s-emit-elf target m labels entry-x64 entry-a64 data out)))
+
+;; Emits a probe ELF testing `put-u32!` value-range guard (2^32 and -1 must trap exit 99 on x86-64 and AArch64)
+;; and verifying a slice slot read before and after a mutating `call-leaf` is never hoisted into a stale value.
+(def xa-os-s-emit-put32-probe (target val out) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod
+                     '((def mutate_u32 ((buf (slice u8 mut)) (v i64)) -> i64
+                         (put-u32! buf 0 v)
+                         (return 0))
+                       (def write32_and_read ((buf (slice u8 mut)) (v i64)) -> i64
+                         (put-u32! buf 0 111)
+                         (let* ((before i64 (load-u32 buf 0))
+                                (_r i64 (call-leaf mutate_u32 buf v))
+                                (after i64 (load-u32 buf 0)))
+                           (if (and (= before 111) (= after v)) (return 42) (return 7)))))))
+         (m (xa-os-s-lower-and-verify routines target))
+         (labels (xa-os-s-build-labels routines (map)))
+         (data (list (list 0 "probe_buf") (list 49 16) (list 50) (list 0 "test_tc") (list 49 512)))
+         (entry-x64 (reverse (xa-asm nil
+                               (label "_start")
+                               (mov-ri 0 158) (mov-ri 7 4097) (lea-rip 6 "test_tc") (syscall)
+                               (lea-rip 7 "probe_buf") (mov-ri 6 16) (mov-ri 2 val)
+                               (call "write32_and_read")
+                               (mov-rr 7 0) (mov-ri 0 60) (syscall))))
+         (entry-a64 (xa-append-fast '((lbl "_start") (adr-lbl 28 "test_tc") (adr-lbl 0 "probe_buf") (movz 1 16 0))
+                      (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 2 val nil))
+                        '((bl "write32_and_read") (movz 8 93 0) (svc 0))))))
+    (xa-os-s-emit-elf target m labels entry-x64 entry-a64 data out)))
+
+;; Verifies one negative expansion case raises an error containing substring `want-sub`.
+(def xa-os-s-assert-reject (label forms want-sub) !try
+  (let ((r (xa-try (lambda () (xa-air-rt-s-expand-mod forms)))))
+    (cond
+      ((eq (at r 0) 'ok) (error (cat "Alien-S S1 negative case unexpectedly passed: " label)))
+      ((>= (string-find (str (at r 1)) want-sub 0) 0) t)
+      (t (error (cat "Alien-S S1 wrong rejection for " label ": got " (str (at r 1))))))))
+
+;; Verifies BCE elision (0 bounds traps on proven struct-field & multi-width reads) and shaker refs.
+(def xa-os-s-check-bce-and-shaker ()
+  (let* ((rs-elided (xa-air-rt-s-expand-mod
+                      '((struct-layout Slot32 (a u64) (b u64) (c u32) (d u32) (e u16) (f u16))
+                        (def sum_slot ((buf (slice u8)) (base i64)) -> i64
+                          (if (and (>= (len buf) (sizeof Slot32)) (>= base 0)
+                                   (<= base (- (len buf) (sizeof Slot32))))
+                            (return (+ (field-get Slot32 a buf base)
+                                       (+ (field-get Slot32 c buf base) (field-get Slot32 e buf base)))))
+                          (return 0)))))
+         (m-el (xa-os-s-lower-and-verify rs-elided "x86-64"))
+         (fn-el (car (xa-air-mod-funcs m-el)))
+         (traps-el (xa-os-s-count-traps (xa-air-fn-blocks fn-el) 0 (xa-air-v-nblks (xa-air-fn-blocks fn-el)) 0))
+         (hdr-el (xa-air-rt-parse-routine-hdr (car rs-elided)))
+         (refs-el (xa-air-rt-raw-scan-body (nth 4 hdr-el) "x86-64" (map) nil))
+         (rs-chk (xa-air-rt-s-expand-mod
+                   '((def unchecked_idx ((buf (slice u8)) (i i64)) -> i64
+                       (return (load-u16 buf i))))))
+         (hdr-chk (xa-air-rt-parse-routine-hdr (car rs-chk)))
+         (refs-chk (xa-air-rt-raw-scan-body (nth 4 hdr-chk) "x86-64" (map) nil)))
+    (cond
+      ((not (fx= traps-el 0)) (error (cat "Alien-S S1 BCE failed: expected 0 traps, got " (str traps-el))))
+      ((not (null refs-el)) (error (cat "Alien-S S1 shaker kept oob for elided load: " (str refs-el))))
+      ((not (equal refs-chk '("rt_prim_oob")))
+       (error (cat "Alien-S S1 shaker missed rt_prim_oob for checked load-u16: " (str refs-chk))))
+      (t t))))
+
+;; Runs all S1 static negative tests, BCE checks, shaker checks, and AArch64 + x86-64 AIR/MIR checks.
+(def xa-os-s-check-static () !try
+  (xa-os-s-check-bce-and-shaker)
+  (xa-os-s-assert-reject "direct-cycle"
+    '((def rec ((x i64)) -> i64 (return (call-leaf rec x)))) "recursive call-leaf cycle")
+  (xa-os-s-assert-reject "mutual-cycle"
+    '((def fa ((x i64)) -> i64 (return (call-leaf fb x)))
+      (def fb ((x i64)) -> i64 (return (call-leaf fa x)))) "recursive call-leaf cycle")
+  (xa-os-s-assert-reject "ro-to-mut"
+    '((def mutf ((s (slice u8 mut))) -> i64 (return (len s)))
+      (def caller ((s (slice u8))) -> i64 (return (call-leaf mutf s)))) "requires a (slice u8 mut)")
+  (xa-os-s-assert-reject "double-mut-same-var"
+    '((def two ((a (slice u8 mut)) (b (slice u8))) -> i64 (return (+ (len a) (len b))))
+      (def caller ((s (slice u8 mut))) -> i64 (return (call-leaf two s s)))) "same slice twice")
+  (xa-os-s-assert-reject "reserved-rt-name"
+    '((def rt_evil ((x i64)) -> i64 (return x))) "reserved leaf name")
+  (xa-os-s-assert-reject "too-many-abi-words"
+    '((def big ((a (slice u8)) (b (slice u8)) (c (slice u8)) (d i64)) -> i64 (return d))) "exceeds 6")
+  (xa-os-s-assert-reject "unknown-callee"
+    '((def f ((x i64)) -> i64 (return (call-leaf nope x)))) "unknown call-leaf")
+  (xa-os-s-assert-reject "dup-struct"
+    '((struct-layout S (a u64)) (struct-layout S (b u64))) "duplicate struct-layout")
+  (xa-os-s-assert-reject "dup-field"
+    '((struct-layout S (a u64) (a u32))) "duplicate struct field")
+  (xa-os-s-assert-reject "bad-field-ty"
+    '((struct-layout S (a f64))) "field type must be")
+  (xa-os-s-assert-reject "put-u64-on-ro"
+    '((def f ((s (slice u8))) -> i64 (put-u64! s 0 1) (return 0))) "requires a (slice u8 mut)")
+  "ok")

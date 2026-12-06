@@ -89,6 +89,8 @@ fn xa_acr_p_hook_info(nm: Val) -> Val {
             vec!["rt_acr_tcp_sendfile", vec!["io", "fs-ro"], 3]
         } else if (b == "__acr_rt_tcp_close") {
             vec!["rt_acr_tcp_close", "io", 1]
+        } else if (b == "__acr_rt_tcp_owner_cas") {
+            vec!["rt_acr_tcp_owner_cas", "io", 4]
         } else if (b == "__acr_rt_tcp6_listen") {
             vec!["rt_acr_tcp6_listen", "io", 1]
         } else if (b == "__acr_rt_tcp6_listen_reuseport") {

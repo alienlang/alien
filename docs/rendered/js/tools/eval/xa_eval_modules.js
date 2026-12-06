@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 130 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 169 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -49,6 +49,12 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
 function al_map_get_or(m, k, d) { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
+}
+function al_vec_get_or(v, i, d) { // negative i counts from the end; out of range returns default
+  if (!Array.isArray(v)) throw new TypeError("vec-get-or: expected vec");
+  const idx = al_idx(i);
+  const k = idx < 0 ? v.length + idx : idx;
+  return (k >= 0 && k < v.length) ? v[k] : d;
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -2852,6 +2858,706 @@ function xaeModEnforcePrivsLoop(forms, privmap, hasauth, authcounts, acc) {
     } else {
       const _ok = xaeModChkPrivStk([f], privmap, null);
       return xaeModEnforcePrivsLoop(tail(forms), privmap, hasauth, authcounts, cons(f, acc));
+    }
+  }
+}
+
+/** True for an XAO prelude-mangled name `__xam_p<digit>...` (xa-mod-xam-mangled-p). */
+function xaeMresXamMangledP(nm) {
+  return (
+    (al_len(nm) >= 8n)
+      ? (
+        al_equal(al_sub(nm, 0n, 7n), "__xam_p")
+          ? (() => {
+            const c = al_at(nm, 7n);
+            return (al_bool((c >= 48n)) && al_bool((c <= 57n)));
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * `(module . member)` of a lowercase `<mod>/<name>` definition name; nil for an unqualified name, a name with an empty
+ * part or an XAO prelude mangling.
+ */
+function xaeMresSplit(nm) {
+  const sl = xaeModLastSlash(nm, 0n, -1n);
+  if (((sl < 1n) || (al_wrap((sl + 1n)) === al_len(nm)) || al_truthy(xaeMresXamMangledP(nm)))) {
+    return null;
+  } else {
+    return cons(al_sub(nm, 0n, sl), al_sub(nm, al_wrap((sl + 1n)), al_len(nm)));
+  }
+}
+
+/** Member part of a lowercase, possibly `<mod>/`-qualified, name. */
+function xaeMresMember(nm) {
+  const sl = xaeModLastSlash(nm, 0n, -1n);
+  if ((sl < 0n)) {
+    return nm;
+  } else {
+    return al_sub(nm, al_wrap((sl + 1n)), al_len(nm));
+  }
+}
+
+/** Name symbol of a struct or variant field spec (a bare symbol or `(name type ...)`). */
+function xaeMresFieldSym(spec) {
+  if (pairp(spec)) {
+    return head(spec);
+  } else {
+    return spec;
+  }
+}
+
+/** The accessor and updater names `<s>-<field>` and `<s>-with-<field>` of a struct's fields, onto `acc`. */
+function xaeMresFieldNames(s, fields, acc) {
+  if ((!pairp(fields))) {
+    return acc;
+  } else {
+    const fs = xaeMresFieldSym(head(fields));
+    return xaeMresFieldNames(s, tail(fields), (
+      (symbolp(fs) && (!(fs === null)))
+        ? (() => {
+          const fnm = stringDowncase(al_str(fs));
+          return cons((s + "-" + fnm), cons((s + "-with-" + fnm), acc));
+        })()
+        : acc
+    ));
+  }
+}
+
+/** The accessor names `<v>-<field>` of a data variant's fields, onto `acc`. */
+function xaeMresVfieldNames(v, fields, acc) {
+  if ((!pairp(fields))) {
+    return acc;
+  } else {
+    const fs = xaeMresFieldSym(head(fields));
+    return xaeMresVfieldNames(v, tail(fields), ((symbolp(fs) && (!(fs === null))) ? cons((v + "-" + stringDowncase(al_str(fs))), acc) : acc));
+  }
+}
+
+/** The constructor, predicate and accessor names of data variants, onto `acc`. */
+function xaeMresVariantNames(vars, acc) {
+  if ((!pairp(vars))) {
+    return acc;
+  } else {
+    const v = head(vars);
+    const vs = (pairp(v) ? head(v) : v);
+    const vn = ((symbolp(vs) && (!(vs === null))) ? xaeMresMember(stringDowncase(al_str(vs))) : null);
+    return xaeMresVariantNames(tail(vars), ((vn === null) ? acc : (pairp(v) ? xaeMresVfieldNames(vn, tail(v), cons(vn, cons((vn + "-p"), acc))) : cons(vn, cons((vn + "-p"), acc)))));
+  }
+}
+
+/**
+ * The function names a module definition form with head `hn` and member name `nm` binds: the name of a definition,
+ * or the helpers a struct/defstruct or data declaration generates.
+ */
+function xaeMresFormNames(hn, f, nm) {
+  if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
+    return xaeMresFieldNames(nm, tail(tail(f)), [("make-" + nm), (nm + "-p")]);
+  } else if (al_equal(hn, "data")) {
+    return xaeMresVariantNames(tail(tail(f)), [(nm + "-p")]);
+  } else {
+    return [nm];
+  }
+}
+
+/** Add each of `names` to the set `acc`, skipping macro-time helper copies (`__xa_mh_*`) and names holding a newline. */
+function xaeMresPutAll(names, acc) {
+  if ((names === null)) {
+    return acc;
+  } else if ((((al_len(head(names)) >= 8n) && al_equal(al_sub(head(names), 0n, 8n), "__xa_mh_")) ||
+    (stringFind(head(names), "\n", 0n) >= 0n))) {
+    return xaeMresPutAll(tail(names), acc);
+  } else {
+    return xaeMresPutAll(tail(names), mapPut(acc, head(names), true));
+  }
+}
+
+/**
+ * Index the module function names of the top-level forms: each module maps to the names its own `<mod>/<name>`
+ * definitions and struct/data declarations bind. Macro output in a `__xa_mod_top` wrapper defines global names and
+ * belongs to no module (xa-mres-index).
+ */
+function xaeMresIndex(stk, mods) {
+  if ((stk === null)) {
+    return mods;
+  } else {
+    const f = head(stk);
+    const rem = tail(stk);
+    const hn = (
+      (pairp(f) && symbolp(head(f)) && (!(head(f) === null)) && pairp(tail(f)))
+        ? stringDowncase(al_str(head(f)))
+        : ""
+    );
+    const decl = (
+      al_equal(hn, "def") ||
+      (
+        al_equal(hn, "defun") ||
+        (
+          al_equal(hn, "def-") ||
+          (
+            al_equal(hn, "defun-local") ||
+            (al_equal(hn, "struct") || (al_equal(hn, "defstruct") || al_equal(hn, "data")))
+          )
+        )
+      )
+    );
+    const hd = (al_truthy(decl) ? xaeDefHdrName(head(tail(f))) : null);
+    const sp = ((symbolp(hd) && (!(hd === null))) ? xaeMresSplit(stringDowncase(al_str(hd))) : null);
+    if ((al_equal(hn, "progn") && al_truthy(xaeProperListP(f)))) {
+      return xaeMresIndex(xaeMacPushAny(tail(f), rem), mods);
+    } else if ((sp === null)) {
+      return xaeMresIndex(rem, mods);
+    } else {
+      const m = head(sp);
+      return xaeMresIndex(rem, mapPut(mods, m, xaeMresPutAll(xaeMresFormNames(hn, f, tail(sp)), al_map_get_or(mods, m, new Map()))));
+    }
+  }
+}
+
+/**
+ * The candidate map of the program `forms` one macro wave expands: each module with at least one function name -> that
+ * name set (xae-mres-index).
+ */
+function xaeMresCands(forms) {
+  return xaeMresIndex(forms, new Map());
+}
+
+/**
+ * Module context of a definition the top-level expander walks: `own` inside a module's top-level form, else the module
+ * prefix of the definition's name; nil for a macro-time helper copy or an expander-internal name (__xam_def_ctx).
+ */
+function xaeMresDefMod(own, hdr) {
+  if ((!(own === null))) {
+    return own;
+  } else {
+    const s = (pairp(hdr) ? head(hdr) : hdr);
+    if (((s === null) || (!symbolp(s)))) {
+      return null;
+    } else {
+      const nm = stringDowncase(al_str(s));
+      const n = al_len(nm);
+      const i = xaeModLastSlash(nm, 0n, -1n);
+      const mb = ((i > 0n) ? al_sub(nm, al_wrap((i + 1n)), n) : "");
+      if (((i <= 0n) ||
+        (al_wrap((i + 1n)) >= n) ||
+        ((n >= 6n) && al_equal(al_sub(nm, 0n, 6n), "__xam_")) ||
+        ((al_len(mb) >= 8n) && al_equal(al_sub(mb, 0n, 8n), "__xa_mh_")))) {
+        return null;
+      } else {
+        return al_sub(nm, 0n, i);
+      }
+    }
+  }
+}
+
+/**
+ * Lexical seed of a top-level form expanded in module `m`: a map whose key 0 carries `(m . candidates)` when `m` has
+ * resolvable names in `cmap` (the shadowing checks only read string keys), else an empty map.
+ */
+function xaeMresCtx(m, cmap) {
+  if ((stringp(m) && cmap.has(m))) {
+    return mapPut(new Map(), 0n, cons(m, cmap.get(m)));
+  } else {
+    return new Map();
+  }
+}
+
+/**
+ * Output `ex` of the macro `mrec` expanded in lexical scope `lex`, resolved when the macro belongs to the module the
+ * expansion site is in (__xam_mres_out).
+ */
+function xaeMresOut(ex, mrec, lex) {
+  const ctx = al_map_get_or(lex, 0n, null);
+  if ((pairp(ctx) && al_equal(head(ctx), al_vec_get_or(mrec, 6n, null)))) {
+    return xaeMresRun([[0n, ex, lex]], null, head(ctx), tail(ctx));
+  } else {
+    return ex;
+  }
+}
+
+/** A free name naming a candidate of module `m` that scope `sc` does not bind becomes `m/<name>`. */
+function xaeMresSym(s, sc, m, cands) {
+  if ((s === null)) {
+    return s;
+  } else {
+    const nm = stringDowncase(al_str(s));
+    if (((!sc.has(nm)) && cands.has(nm))) {
+      return stringToSymbol((m + "/" + nm));
+    } else {
+      return s;
+    }
+  }
+}
+
+/** Heads of quoted data, declarations and metadata records, kept as written with all their subforms. */
+function xaeMresOpqP(hn) {
+  return (
+    al_equal(hn, "quote") ||
+    (
+      al_equal(hn, "__xa_vec_lit") ||
+      (
+        al_equal(hn, "unquote") ||
+        (
+          al_equal(hn, "unquote-splicing") ||
+          (
+            al_equal(hn, "struct") ||
+            (
+              al_equal(hn, "defstruct") ||
+              (
+                al_equal(hn, "data") ||
+                (
+                  al_equal(hn, "type") ||
+                  (
+                    al_equal(hn, "trait") ||
+                    (
+                      al_equal(hn, "impl") ||
+                      (
+                        al_equal(hn, "defmacro") ||
+                        (
+                          al_equal(hn, "module") ||
+                          (
+                            al_equal(hn, "import") ||
+                            (
+                              al_equal(hn, "export") ||
+                              (
+                                al_equal(hn, "export-c") ||
+                                (
+                                  al_equal(hn, "extern-c") ||
+                                  (
+                                    al_equal(hn, "law") ||
+                                    (
+                                      al_equal(hn, "bidi-law") ||
+                                      (
+                                        al_equal(hn, "verify-theorem") ||
+                                        (
+                                          al_bool((al_len(hn) > 5n)) &&
+                                          (al_equal(al_sub(hn, 0n, 5n), "__xa_") && al_bool((stringFind(hn, "meta", 0n) >= 0n)))
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Special forms whose head stays as written (a module function may share the name) while every argument resolves. */
+function xaeMresSpfP(hn) {
+  return (
+    al_equal(hn, "if") ||
+    (
+      al_equal(hn, "and") ||
+      (
+        al_equal(hn, "or") ||
+        (
+          al_equal(hn, "progn") ||
+          (
+            al_equal(hn, "values") ||
+            (
+              al_equal(hn, "with-arena") ||
+              (
+                al_equal(hn, "catch-return") ||
+                (
+                  al_equal(hn, "return-val") ||
+                  (
+                    al_equal(hn, "future") ||
+                    (al_equal(hn, "->>") || (al_equal(hn, "__xa_while") || al_equal(hn, "__xa_setq")))
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Contract clause heads recognized at the start of a definition body. */
+function xaeMresCtrP(hn) {
+  return (al_equal(hn, "requires") || (al_equal(hn, "ensures") || al_equal(hn, "decreases")));
+}
+
+/** Capability annotation: a `!name` symbol or a list headed by one (__xam_cap_p). */
+function xaeMresCapP(x) {
+  const s = (pairp(x) ? head(x) : x);
+  return (
+    symbolp(s) &&
+    (
+      al_bool((!(s === null))) &&
+      (al_bool((al_len(al_str(s)) > 1n)) && al_bool((al_at(al_str(s), 0n) === 33n)))
+    )
+  );
+}
+
+/** Proper-list length, or -1 for an improper list. */
+function xaeMresLen(x) {
+  return xaeProperListLenLoop(x, 0n);
+}
+
+/** Reverse the work items of `racc` onto `tl`. */
+function xaeMresRevon(racc, tl) {
+  if ((racc === null)) {
+    return tl;
+  } else {
+    return xaeMresRevon(tail(racc), cons(head(racc), tl));
+  }
+}
+
+/** Push a resolve item for each of the reversed expressions `rxs` onto the work list. */
+function xaeMresXr(rxs, sc, wk) {
+  if ((rxs === null)) {
+    return wk;
+  } else {
+    return xaeMresXr(tail(rxs), sc, cons([0n, head(rxs), sc], wk));
+  }
+}
+
+/** Work items resolving each expression of the proper list `xs` in order, on top of `wk`. */
+function xaeMresXs(xs, sc, wk) {
+  return xaeMresXr(reverse(xs), sc, wk);
+}
+
+/** Pop `n` values into a list ending in `acc`, keeping their push order; returns the new value stack (list . rest). */
+function xaeMresPop(n, vs, acc) {
+  if ((n <= 0n)) {
+    return cons(acc, vs);
+  } else {
+    return xaeMresPop(al_wrap((n - 1n)), tail(vs), cons(head(vs), acc));
+  }
+}
+
+/**
+ * Work items building a parameter list (reversed in `rps`) whose refinement predicates `(x T pred ...)` resolve in the
+ * parameter scope `psc`; every other parameter stays as written.
+ */
+function xaeMresPr(rps, psc, wk) {
+  if ((rps === null)) {
+    return wk;
+  } else {
+    const p = head(rps);
+    return xaeMresPr(tail(rps), psc, (
+      (pairp(p) && pairp(tail(p)) && pairp(tail(tail(p))))
+        ? cons(
+          [1n, head(p)],
+          cons(
+            [1n, head(tail(p))],
+            cons([0n, nth(2n, p), psc], cons([1n, tail(tail(tail(p)))], cons([4n], cons([4n], cons([4n], wk)))))
+          )
+        )
+        : cons([1n, p], wk)
+    ));
+  }
+}
+
+/** Work items building one parameter list value (an improper list stays as written). */
+function xaeMresPs(ps, psc, wk) {
+  if ((xaeMresLen(ps) < 0n)) {
+    return cons([1n, ps], wk);
+  } else {
+    return xaeMresPr(reverse(ps), psc, cons([2n, xaeMresLen(ps), null], wk));
+  }
+}
+
+/** Work items for a return type: a refinement `(T pred)` resolves `pred` with `result` in scope. */
+function xaeMresRt(rt, psc, wk) {
+  if (al_truthy(xaeMacRetRefinementP(rt))) {
+    return cons(
+      [1n, head(rt)],
+      cons([0n, head(tail(rt)), mapPut(psc, "result", true)], cons([2n, 2n, null], wk))
+    );
+  } else {
+    return cons([1n, rt], wk);
+  }
+}
+
+/**
+ * Work items for a definition body: leading `requires`/`ensures`/`decreases` clauses followed by more forms keep their
+ * head (`result` in scope for `ensures` only), then every remaining form resolves in the parameter scope.
+ */
+function xaeMresCb(xs, psc, racc, wk) {
+  if ((pairp(xs) &&
+    pairp(tail(xs)) &&
+    pairp(head(xs)) &&
+    symbolp(caar(xs)) &&
+    (xaeMresLen(head(xs)) >= 1n) &&
+    al_truthy(xaeMresCtrP(stringDowncase(al_str(caar(xs))))))) {
+    return xaeMresCb(tail(xs), psc, cons(
+      [
+        6n,
+        head(xs),
+        (al_equal(stringDowncase(al_str(caar(xs))), "ensures") ? mapPut(psc, "result", true) : psc)
+      ],
+      racc
+    ), wk);
+  } else {
+    return xaeMresRevon(racc, xaeMresXs(xs, psc, wk));
+  }
+}
+
+/**
+ * Work items for a def-family form: its name, a `-> T` return type and capability annotations stay; parameter
+ * refinements, a return refinement, contract clauses and the body resolve with the parameters in scope.
+ */
+function xaeMresDef(x, sc, wk) {
+  if ((xaeMresLen(x) < 3n)) {
+    return cons([1n, x], wk);
+  } else {
+    const ps = nth(2n, x);
+    const psc = xaeMacBindPs(ps, sc);
+    const rest = tail(tail(tail(x)));
+    const hasr = (
+      pairp(rest) &&
+      (
+        symbolp(head(rest)) &&
+        (al_equal(al_str(head(rest)), "->") && (pairp(tail(rest)) && pairp(tail(tail(rest)))))
+      )
+    );
+    const aft = (al_truthy(hasr) ? tail(tail(rest)) : rest);
+    const hasc = (pairp(aft) ? (al_truthy(xaeMresCapP(head(aft))) ? pairp(tail(aft)) : null) : null);
+    const tl = xaeMresCb((al_truthy(hasc) ? tail(aft) : aft), psc, null, cons([2n, xaeMresLen(x), null], wk));
+    const tl2 = (al_truthy(hasc) ? cons([1n, head(aft)], tl) : tl);
+    const tl3 = (al_truthy(hasr) ? cons([1n, head(rest)], xaeMresRt(head(tail(rest)), psc, tl2)) : tl2);
+    return cons([1n, head(x)], cons([1n, head(tail(x))], xaeMresPs(ps, psc, tl3)));
+  }
+}
+
+/** Work items for `(lambda params [-> T] body...)`: the parameters scope the refinements and the body. */
+function xaeMresLam(x, sc, wk) {
+  if ((xaeMresLen(x) < 2n)) {
+    return cons([1n, x], wk);
+  } else {
+    const ps = head(tail(x));
+    const psc = xaeMacBindPs(ps, sc);
+    const aft = tail(tail(x));
+    const hasr = (pairp(aft) && (symbolp(head(aft)) && (al_equal(al_str(head(aft)), "->") && pairp(tail(aft)))));
+    const tl = xaeMresXs((al_truthy(hasr) ? tail(tail(aft)) : aft), psc, cons([2n, xaeMresLen(x), null], wk));
+    const tl2 = (al_truthy(hasr) ? cons([1n, head(aft)], cons([1n, head(tail(aft))], tl)) : tl);
+    return cons([1n, head(x)], xaeMresPs(ps, psc, tl2));
+  }
+}
+
+/**
+ * Let-binding loop: a `(name init)` binding resolves `init` in the outer scope `osc` (the growing scope `nsc` for
+ * `let*`) and binds `name`; any other shape stays and binds its name. Then the body resolves in the scope of every binder.
+ */
+function xaeMresBn(bs, osc, isstar, nsc, racc, nb, x, wk) {
+  if ((bs === null)) {
+    return xaeMresRevon(racc, cons([2n, nb, null], xaeMresXs(tail(tail(x)), nsc, cons([2n, xaeMresLen(x), null], wk))));
+  } else {
+    const b = head(bs);
+    if ((pairp(b) && (xaeMresLen(b) === 2n))) {
+      return xaeMresBn(tail(bs), osc, isstar, xaeMacBindOne(head(b), nsc), cons(
+        [2n, 2n, null],
+        cons([0n, head(tail(b)), (al_truthy(isstar) ? nsc : osc)], cons([1n, head(b)], racc))
+      ), al_wrap((nb + 1n)), x, wk);
+    } else {
+      return xaeMresBn(tail(bs), osc, isstar, xaeMacBindOne(b, nsc), cons([1n, b], racc), al_wrap((nb + 1n)), x, wk);
+    }
+  }
+}
+
+/** Work items for `let`/`let*`/`par-let` (a malformed form stays as written). */
+function xaeMresLet(x, isstar, sc, wk) {
+  if (((xaeMresLen(x) < 2n) || (xaeMresLen(head(tail(x))) < 0n))) {
+    return cons([1n, x], wk);
+  } else {
+    return xaeMresBn(head(tail(x)), sc, isstar, sc, [[1n, head(x)]], 0n, x, wk);
+  }
+}
+
+/** True for a `recv-match` timeout pattern `(:after ms ...)`. */
+function xaeMresAftP(pat) {
+  return (
+    pairp(pat) &&
+    (
+      symbolp(head(pat)) &&
+      (
+        al_bool((!(head(pat) === null))) &&
+        (al_equal(stringDowncase(al_str(head(pat))), ":after") && pairp(tail(pat)))
+      )
+    )
+  );
+}
+
+/**
+ * Work items for one clause (mode 0 `cond`: every element; 1 `case`: keys stay; 2 `match` and 3 `recv-match`: the
+ * pattern stays and its names scope the arm, a `(:after ms)` timeout resolves in the outer scope).
+ */
+function xaeMresCl(cl, sc, mode, wk) {
+  if ((xaeMresLen(cl) < 1n)) {
+    return cons([1n, cl], wk);
+  } else if ((mode === 0n)) {
+    return cons([5n, cl, sc], wk);
+  } else if ((mode === 1n)) {
+    return cons([1n, head(cl)], xaeMresXs(tail(cl), sc, cons([2n, xaeMresLen(cl), null], wk)));
+  } else if (((mode === 3n) && al_truthy(xaeMresAftP(head(cl))))) {
+    return cons(
+      [1n, caar(cl)],
+      cons(
+        [0n, head(tail(head(cl))), sc],
+        cons(
+          [1n, tail(tail(head(cl)))],
+          cons([4n], cons([4n], xaeMresXs(tail(cl), sc, cons([2n, xaeMresLen(cl), null], wk))))
+        )
+      )
+    );
+  } else {
+    return cons(
+      [1n, head(cl)],
+      xaeMresXs(tail(cl), xaeMacClausePatLex(head(cl), sc), cons([2n, xaeMresLen(cl), null], wk))
+    );
+  }
+}
+
+/** Work items for the clauses (reversed in `rcls`), one value each, on top of `wk`. */
+function xaeMresClr(rcls, sc, mode, wk) {
+  if ((rcls === null)) {
+    return wk;
+  } else {
+    return xaeMresClr(tail(rcls), sc, mode, xaeMresCl(head(rcls), sc, mode, wk));
+  }
+}
+
+/** Work items resolving a proper list headed by the symbol named `hn`. */
+function xaeMresForm(x, hn, sc, wk) {
+  if (al_truthy(xaeMresOpqP(hn))) {
+    return cons([1n, x], wk);
+  } else if (al_equal(hn, "quasiquote")) {
+    if ((xaeMresLen(x) === 2n)) {
+      return cons([1n, head(x)], cons([3n, head(tail(x)), 0n, sc], cons([2n, 2n, null], wk)));
+    } else {
+      return cons([1n, x], wk);
+    }
+  } else if ((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let"))) {
+    return xaeMresLet(x, al_equal(hn, "let*"), sc, wk);
+  } else if (al_equal(hn, "lambda")) {
+    return xaeMresLam(x, sc, wk);
+  } else if ((al_equal(hn, "bind") || al_equal(hn, "mv-let"))) {
+    if ((xaeMresLen(x) >= 3n)) {
+      return cons(
+        [1n, head(x)],
+        cons(
+          [1n, head(tail(x))],
+          cons(
+            [0n, nth(2n, x), sc],
+            xaeMresXs(tail(tail(tail(x))), xaeMacBindPs(head(tail(x)), sc), cons([2n, xaeMresLen(x), null], wk))
+          )
+        )
+      );
+    } else {
+      return cons([1n, x], wk);
+    }
+  } else if ((al_equal(hn, "def") ||
+    al_equal(hn, "defun") ||
+    al_equal(hn, "def-") ||
+    al_equal(hn, "defun-local"))) {
+    return xaeMresDef(x, sc, wk);
+  } else if (al_equal(hn, "cond")) {
+    return cons([1n, head(x)], xaeMresClr(reverse(tail(x)), sc, 0n, cons([2n, xaeMresLen(x), null], wk)));
+  } else if ((al_equal(hn, "case") || al_equal(hn, "match"))) {
+    if ((xaeMresLen(x) >= 2n)) {
+      return cons(
+        [1n, head(x)],
+        cons(
+          [0n, head(tail(x)), sc],
+          xaeMresClr(reverse(tail(tail(x))), sc, (al_equal(hn, "case") ? 1n : 2n), cons([2n, xaeMresLen(x), null], wk))
+        )
+      );
+    } else {
+      return cons([1n, x], wk);
+    }
+  } else if (al_equal(hn, "recv-match")) {
+    return cons([1n, head(x)], xaeMresClr(reverse(tail(x)), sc, 3n, cons([2n, xaeMresLen(x), null], wk)));
+  } else if (al_truthy(xaeMresSpfP(hn))) {
+    return cons([6n, x, sc], wk);
+  } else {
+    return cons([5n, x, sc], wk);
+  }
+}
+
+/** Work items resolving one expression `x` in scope `sc`. */
+function xaeMresEx(x, sc, m, cands, wk) {
+  if (symbolp(x)) {
+    return cons([1n, xaeMresSym(x, sc, m, cands)], wk);
+  } else if (((!pairp(x)) || (xaeMresLen(x) < 0n))) {
+    return cons([1n, x], wk);
+  } else if (((head(x) === null) || (!symbolp(head(x))))) {
+    return cons([5n, x, sc], wk);
+  } else {
+    return xaeMresForm(x, stringDowncase(al_str(head(x))), sc, wk);
+  }
+}
+
+/** Work items walking quasiquote template `q` at nesting depth `d`: only the expressions of depth-0 unquote holes resolve. */
+function xaeMresQq(q, d, sc, wk) {
+  if ((!pairp(q))) {
+    return cons([1n, q], wk);
+  } else {
+    const hd = head(q);
+    const hn = ((symbolp(hd) && (!(hd === null))) ? stringDowncase(al_str(hd)) : "");
+    const one = (pairp(tail(q)) && al_bool((tail(tail(q)) === null)));
+    if ((al_truthy(one) && (al_equal(hn, "unquote") || al_equal(hn, "unquote-splicing")))) {
+      return cons(
+        [1n, hd],
+        cons(
+          ((d === 0n) ? [0n, head(tail(q)), sc] : [3n, head(tail(q)), al_wrap((d - 1n)), sc]),
+          cons([2n, 2n, null], wk)
+        )
+      );
+    } else if ((al_truthy(one) && al_equal(hn, "quasiquote"))) {
+      return cons([1n, hd], cons([3n, head(tail(q)), al_wrap((d + 1n)), sc], cons([2n, 2n, null], wk)));
+    } else {
+      return cons([3n, hd, d, sc], cons([3n, tail(q), d, sc], cons([4n], wk)));
+    }
+  }
+}
+
+/**
+ * Work-stack resolver (no native recursion over the output): item kinds 0 resolve an expression, 1 push a value,
+ * 2 build a list from the top n values, 3 walk a quasiquote template, 4 cons the top two values, 5 resolve every
+ * element of a list, 6 keep a list's head and resolve the rest. Returns the last value left.
+ */
+function xaeMresRun(wk, vs, m, cands) {
+  if ((wk === null)) {
+    return head(vs);
+  } else {
+    const it = head(wk);
+    const rem = tail(wk);
+    const k = head(it);
+    if ((k === 0n)) {
+      return xaeMresRun(xaeMresEx(head(tail(it)), nth(2n, it), m, cands, rem), vs, m, cands);
+    } else if ((k === 1n)) {
+      return xaeMresRun(rem, cons(head(tail(it)), vs), m, cands);
+    } else if ((k === 2n)) {
+      return xaeMresRun(rem, xaeMresPop(head(tail(it)), vs, nth(2n, it)), m, cands);
+    } else if ((k === 3n)) {
+      return xaeMresRun(xaeMresQq(head(tail(it)), nth(2n, it), nth(3n, it), rem), vs, m, cands);
+    } else if ((k === 4n)) {
+      return xaeMresRun(rem, cons(cons(head(tail(vs)), head(vs)), tail(tail(vs))), m, cands);
+    } else if ((k === 5n)) {
+      return xaeMresRun(xaeMresXs(head(tail(it)), nth(2n, it), cons([2n, xaeMresLen(head(tail(it))), null], rem)), vs, m, cands);
+    } else {
+      return xaeMresRun(cons(
+        [1n, head(head(tail(it)))],
+        xaeMresXs(tail(head(tail(it))), nth(2n, it), cons([2n, xaeMresLen(head(tail(it))), null], rem))
+      ), vs, m, cands);
     }
   }
 }

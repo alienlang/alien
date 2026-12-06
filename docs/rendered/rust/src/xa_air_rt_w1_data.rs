@@ -1009,7 +1009,13 @@ pub fn xa_air_rt_w1d_data() -> Val {
                                         simd_hmask,
                                         cons(
                                             simd_delim,
-                                            cons(simd_atom_k, cons(bit32, cons(hmac_consts, cons(crc32c_s8, cons(mask8_idx, strs)))))
+                                            cons(
+                                                simd_atom_k,
+                                                cons(
+                                                    bit32,
+                                                    cons(hmac_consts, cons(crc32c_s8, cons(mask8_idx, xa_append_fast(strs, xa_air_rt_w1d_aead_data()))))
+                                                )
+                                            )
                                         )
                                     )
                                 )
@@ -10550,6 +10556,7 @@ pub fn xa_air_rt_w1d_routines() -> Val {
     let __th_8 = xa_append_fast(xa_air_rt_w1d_beam(), __th_7);
     let __th_9 = xa_append_fast(xa_air_rt_w1d_rng(), __th_8);
     let __th_10 = xa_append_fast(xa_air_rt_w1d_crypto_routines(), __th_9);
-    xa_append_fast(xa_air_rt_w1d_poly_routines(), __th_10)
+    let __th_11 = xa_append_fast(xa_air_rt_w1d_poly_routines(), __th_10);
+    xa_append_fast(xa_air_rt_w1d_aead_routines(), __th_11)
 }
 

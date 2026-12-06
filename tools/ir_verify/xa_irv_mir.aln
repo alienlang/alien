@@ -245,9 +245,9 @@
 
 ;; Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176,
 ;; FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183; never the Win64 page probe 182);
-;; `code-lbls` holds every code label of the dump (xav-amir-collect-code-lbls).
+;; `code-lbls` holds every code label of the dump (xav-amir-collect-code-lbls); `strict-p` enables Tier B policy.
 (def xav-amir-check-inst-bounds (ins (fn-name str) (idx i64) (local-lbls xai-str-set) (fn-entries xai-str-set)
-                                 (code-lbls xai-str-set))
+                                 (code-lbls xai-str-set) (strict-p bool))
   (if (not (pairp ins))
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
@@ -350,10 +350,10 @@
         ((fx= op 183)
          (if (and (fx= alen 3) (xav-reg-ok-p (nth 1 ins)) (numberp (nth 2 ins)) (>= (nth 2 ins) 0) (<= (nth 2 ins) 63))
            nil (cat fn-name "@" (str idx) ": rotate immediate out of 0..63 in op 183")))
-        (t (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls op alen))))))
+        (t (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen))))))
 
 ;; Label, branch-target and rip-relative checks of xav-amir-check-inst-bounds; other shapes fall to xav-check-inst-bounds.
-(def- xav-amir-check-inst-labels ((ins list) (fn-name str) (idx i64) (local-lbls xai-str-set) (fn-entries xai-str-set) (code-lbls xai-str-set) op (alen i64))
+(def- xav-amir-check-inst-labels ((ins list) (fn-name str) (idx i64) (local-lbls xai-str-set) (fn-entries xai-str-set) (code-lbls xai-str-set) (strict-p bool) op (alen i64))
   (cond
     ;; No label of a runtime-reserved namespace may be defined (xav-amir-rt-reserved-lbl-p), and a string label only
     ;; in a namespace the AIR backend gives user code (xav-amir-text-lbl-ok-p): `main`, the C-ABI and JIT veneer
@@ -386,6 +386,13 @@
        ((not (xav-amir-lrip-lbl-ok-p (nth 2 ins) local-lbls fn-entries code-lbls))
         (cat fn-name "@" (str idx) ": forbidden lea-rip of a label outside the user code and static data namespaces: "
              (str (nth 2 ins))))
+       ((and strict-p (not (xav-amir-clo-strict-unpriv-p (nth 2 ins))))
+        (cat fn-name "@" (str idx) ": forbidden lea-rip of effectful builtin closure under --strict-unpriv: "
+             (str (nth 2 ins))))
+       ((and strict-p (stringp (nth 2 ins))
+             (or (xav-amir-user-ns-p (nth 2 ins) "xfn_") (xav-amir-user-ns-p (nth 2 ins) "xfn:"))
+             (not (has fn-entries (xav-lbl-key (nth 2 ins)))))
+        (cat fn-name "@" (str idx) ": forbidden cross-unit lea-rip under --strict-unpriv: " (str (nth 2 ins))))
        (t nil)))
     ((fx= op 180)
      (cond
@@ -416,7 +423,11 @@
     ((and (fx= op 47) (fx= alen 2) (xav-lbl-operand-ok-p (nth 1 ins))
           (or (let ((k (xav-lbl-key (nth 1 ins)))) (and (has code-lbls k) (not (has fn-entries k))))
               (xav-amir-forbid-lrip-p (nth 1 ins) local-lbls)
-              (not (xav-amir-lrip-lbl-ok-p (nth 1 ins) local-lbls fn-entries code-lbls))))
+              (not (xav-amir-lrip-lbl-ok-p (nth 1 ins) local-lbls fn-entries code-lbls))
+              (and strict-p (not (xav-amir-clo-strict-unpriv-p (nth 1 ins))))
+              (and strict-p (stringp (nth 1 ins))
+                   (or (xav-amir-user-ns-p (nth 1 ins) "xfn_") (xav-amir-user-ns-p (nth 1 ins) "xfn:"))
+                   (not (has fn-entries (xav-lbl-key (nth 1 ins)))))))
      (cat fn-name "@" (str idx) ": quad-label data word names a non-entry code label or forbidden runtime label: "
           (str (nth 1 ins))))
     ;; Forbid direct branches or calls to internal runtime unwind/barrier trampolines ...
@@ -425,18 +436,41 @@
     ;; ... and to runtime data words or static objects, whose bytes are no code (xav-amir-rt-data-lbl-p).
     ((and (or (fx= op 7) (fx= op 8) (fx= op 9)) (fx= alen 2) (xav-amir-rt-data-lbl-p (nth 1 ins)))
      (cat fn-name "@" (str idx) ": forbidden branch/call to a runtime data label: " (str (nth 1 ins))))
+    ;; Enforce the explicit Tier A user-callable rt_* allowlist (and Tier B --strict-unpriv when enabled).
+    ((and (or (fx= op 7) (fx= op 8) (fx= op 9)) (fx= alen 2) (stringp (nth 1 ins))
+          (xav-str-starts-with-p (nth 1 ins) "rt_")
+          (not (xav-amir-rt-callable-p (nth 1 ins))))
+     (cat fn-name "@" (str idx) ": forbidden branch/call to non-user-callable runtime routine: " (str (nth 1 ins))))
+    ((and strict-p (or (fx= op 7) (fx= op 8) (fx= op 9)) (fx= alen 2) (stringp (nth 1 ins))
+          (xav-str-starts-with-p (nth 1 ins) "rt_")
+          (not (xav-amir-rt-strict-unpriv-p (nth 1 ins))))
+     (cat fn-name "@" (str idx) ": forbidden effectful runtime routine under --strict-unpriv: " (str (nth 1 ins))))
+    ((and strict-p (or (fx= op 7) (fx= op 8) (fx= op 9)) (fx= alen 2) (stringp (nth 1 ins))
+          (or (xav-amir-user-ns-p (nth 1 ins) "xfn_") (xav-amir-user-ns-p (nth 1 ins) "xfn:"))
+          (not (has fn-entries (xav-lbl-key (nth 1 ins)))))
+     (cat fn-name "@" (str idx) ": forbidden cross-unit call/jump under --strict-unpriv: " (str (nth 1 ins))))
+    ((and (or (fx= op 5) (fx= op 6)) (fx= alen 3) (stringp (nth 2 ins))
+          (xav-str-starts-with-p (nth 2 ins) "rt_")
+          (not (if strict-p (xav-amir-rt-strict-unpriv-p (nth 2 ins)) (xav-amir-rt-callable-p (nth 2 ins)))))
+     (cat fn-name "@" (str idx) ": forbidden conditional branch to non-user-callable runtime routine: "
+          (str (nth 2 ins))))
+    ((and strict-p (or (fx= op 5) (fx= op 6)) (fx= alen 3) (stringp (nth 2 ins))
+          (or (xav-amir-user-ns-p (nth 2 ins) "xfn_") (xav-amir-user-ns-p (nth 2 ins) "xfn:"))
+          (not (has fn-entries (xav-lbl-key (nth 2 ins)))))
+     (cat fn-name "@" (str idx) ": forbidden cross-unit conditional branch under --strict-unpriv: "
+          (str (nth 2 ins))))
     (t
      (xav-check-inst-bounds ins fn-name idx local-lbls fn-entries))))
 
 ;; Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function.
 (def xav-amir-check-bounds-loop ((insts list) (idx i64) (fn-name str) (local-lbls xai-str-set) (fn-entries xai-str-set)
-                                 (code-lbls xai-str-set))
+                                 (code-lbls xai-str-set) (strict-p bool))
   (if (null insts)
     nil
-    (let ((e (xav-amir-check-inst-bounds (car insts) fn-name idx local-lbls fn-entries code-lbls)))
+    (let ((e (xav-amir-check-inst-bounds (car insts) fn-name idx local-lbls fn-entries code-lbls strict-p)))
       (if (not (null e))
         e
-        (xav-amir-check-bounds-loop (cdr insts) (fx+ idx 1) fn-name local-lbls fn-entries code-lbls)))))
+        (xav-amir-check-bounds-loop (cdr insts) (fx+ idx 1) fn-name local-lbls fn-entries code-lbls strict-p)))))
 
 ;; RW masks extending xav-inst-rw-masks for R5 opcodes 140..150: setcc (140) writes only the low byte of its register
 ;; and keeps bits 8..63, so it reads that register as well (like movzx-rb 141).
@@ -1868,7 +1902,7 @@
          (f0 (put fc 36 (fxor (get-or fc 36 0) 2048)))
          (f1 (xav-fpm-tc-taint-mask (xav-fpm-del-mask f0 3585) 1536 0))
          (f2 (xav-fpm-tc-taint-mask (xav-fpm-taint-mask f1 49160 0) 49160 0))
-         (f3 (cond ((pairp rest) (put f2 35 rest)) ((has f2 35) (del f2 35)) (t f2))))
+         (f3 (xav-ubnd-clear-all (cond ((pairp rest) (put f2 35 rest)) ((has f2 35) (del f2 35)) (t f2)))))
     (xav-amir-mk-st rsp-h (nth 1 s)
       (xav-flag-set (xav-flag-set (xav-flag-clr (nth 2 s) 14848) 16384) 448)
       4096 0 (xav-vk-set (xav-vk-clobber-mask-loop (nth 5 s) 53198 0) 0 1)

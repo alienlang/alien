@@ -339,13 +339,13 @@
            (state-with-phase (state-with-split s next) 'DualWriteCatchup)))
         (t s))))
 
-  ;; Hand cleanup a fixed pre-cutover snapshot and remove moved cleanup debt from active ownership.
+  ;; Hand cleanup a fixed pre-cutover snapshot once and remove moved cleanup debt from active ownership.
   (def- start-prune ((s State)) -> State !actors
     (let ((sp (state-split s)) (ds (state-debris s)))
       (if (and (eq (state-phase s) 'AtomicCutover) (not (null sp)))
         (let* ((d (partition-debris sp ds (map-keys ds) nil))
                (_ (spawn prune-worker (list (self) sp (state-rows s) (cdr d)))))
-          (state-with-debris s (car d))) s)))
+          (state-with-phase (state-with-debris s (car d)) 'Pruning)) s)))
 
   ;; Validate the epoch at execution, not when the request is enqueued.
   (def- dispatch ((s State) (req Request)) -> (pair State Reply) (!actors !io)
