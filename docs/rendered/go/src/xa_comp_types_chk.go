@@ -2901,7 +2901,9 @@ func xaStripLaClauses(cls any, kstk any, st0 any, tpset any) any {
 }
 
 // Strips 3-arg `(__xa_uniq ...)` wrappers, typed `mv-let` binders, and typed `lambda` headers after type checking,
-// injecting shadow-proof `__xa_b_*` runtime parameter/return guards on typed lambdas.
+// injecting shadow-proof `__xa_b_*` runtime parameter/return guards on typed lambdas. A contract's non-copying `!T`
+// rebind of a `cc-borrow` read (xa-cc-borrow-read-p) loses its cast too, so AIR lowering grants the rebound name no
+// in-place ownership of the parameter an `ensures` reads after the body.
 func xaStripLaEval(expr any, kstk any, st0 any, tpset any) any {
 	if (pairp(expr) == nil) {
 		return xaStripLaCont(expr, kstk, st0, tpset)
@@ -2917,7 +2919,7 @@ func xaStripLaEval(expr any, kstk any, st0 any, tpset any) any {
 			} else if alEqual(hn, "__xa_uniq") {
 				if (pairp(alTail(args)) == nil) {
 					return xaStripLaCont(expr, kstk, st0, tpset)
-				} else if (alHead(args) == nil) {
+				} else if ((alHead(args) == nil) || alTruthy(xaCcBorrowReadP(nth(1, args)))) {
 					return xaStripLaEval(nth(1, args), kstk, st0, tpset)
 				} else {
 					return xaStripLaEval(nth(1, args), alCons([]any{5, hd, alHead(args)}, kstk), st0, tpset)

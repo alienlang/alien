@@ -2973,7 +2973,9 @@ xa_strip_la_clauses(Cls, Kstk, St0, Tpset) ->
     end.
 
 %% Strips 3-arg `(__xa_uniq ...)` wrappers, typed `mv-let` binders, and typed `lambda` headers after type checking,
-%% injecting shadow-proof `__xa_b_*` runtime parameter/return guards on typed lambdas.
+%% injecting shadow-proof `__xa_b_*` runtime parameter/return guards on typed lambdas. A contract's non-copying `!T`
+%% rebind of a `cc-borrow` read (xa-cc-borrow-read-p) loses its cast too, so AIR lowering grants the rebound name no
+%% in-place ownership of the parameter an `ensures` reads after the body.
 xa_strip_la_eval(Expr, Kstk, St0, Tpset) ->
     case al_null((is_list(Expr) andalso Expr =/= [])) of
         true -> xa_strip_la_cont(Expr, Kstk, St0, Tpset);
@@ -2989,7 +2991,7 @@ xa_strip_la_eval(Expr, Kstk, St0, Tpset) ->
                         false -> case (Hn =:= "__xa_uniq") of
                             true -> case al_null(al_pairp(al_cdr(Args))) of
                                 true -> xa_strip_la_cont(Expr, Kstk, St0, Tpset);
-                                false -> case al_null(al_car(Args)) of
+                                false -> case (al_null(al_car(Args)) orelse al_truthy(xa_cc_borrow_read_p(al_nth(1, Args)))) of
                                     true -> xa_strip_la_eval(al_nth(1, Args), Kstk, St0, Tpset);
                                     false -> xa_strip_la_eval(al_nth(1, Args), al_cons([5, Hd, al_car(Args)], Kstk), St0, Tpset)
                                 end

@@ -1608,7 +1608,9 @@
       (xa-strip-la-list (cdr cl0) (cons (list 4 nil (cdr cls) (car cl0)) kstk) st0 tpset))))
 
 ;; Strips 3-arg `(__xa_uniq ...)` wrappers, typed `mv-let` binders, and typed `lambda` headers after type checking,
-;; injecting shadow-proof `__xa_b_*` runtime parameter/return guards on typed lambdas.
+;; injecting shadow-proof `__xa_b_*` runtime parameter/return guards on typed lambdas. A contract's non-copying `!T`
+;; rebind of a `cc-borrow` read (xa-cc-borrow-read-p) loses its cast too, so AIR lowering grants the rebound name no
+;; in-place ownership of the parameter an `ensures` reads after the body.
 (def xa-strip-la-eval (expr kstk st0 tpset)
   (if (null (pairp expr))
     (xa-strip-la-cont expr kstk st0 tpset)
@@ -1623,7 +1625,7 @@
             ((equal hn "__xa_uniq")
              (cond
                ((null (pairp (cdr args))) (xa-strip-la-cont expr kstk st0 tpset))
-               ((null (car args)) (xa-strip-la-eval (nth 1 args) kstk st0 tpset))
+               ((or (null (car args)) (xa-cc-borrow-read-p (nth 1 args))) (xa-strip-la-eval (nth 1 args) kstk st0 tpset))
                (t (xa-strip-la-eval (nth 1 args) (cons (list 5 hd (car args)) kstk) st0 tpset))))
             ((or (equal hn "let") (equal hn "let*"))
              (let* ((bnds (car args))

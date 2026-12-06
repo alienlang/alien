@@ -1490,7 +1490,7 @@ func xaAirRtW1sHofRoutinesPart03() any {
 	}
 }
 
-// Part 4 of the xa-air-rt-w1s-hof-routines Alien-S routine bundle: 2 routines.
+// Part 4 of the xa-air-rt-w1s-hof-routines Alien-S routine bundle: 3 routines.
 // local
 func xaAirRtW1sHofRoutinesPart04() any {
 	return []any{
@@ -1741,7 +1741,26 @@ func xaAirRtW1sHofRoutinesPart04() any {
 									[]any{alSym("-"), alSym("ne"), alSym("lo")},
 								},
 							},
-							[]any{alSym("tailcall"), "rt_b_vec_set", alSym("v"), alSym("idx"), alSym("val_v")},
+							[]any{
+								alSym("progn"),
+								[]any{
+									alSym("if"),
+									[]any{
+										alSym("and"),
+										[]any{alSym("=="), alSym("ab"), 0},
+										[]any{alSym("=="), []any{alSym("tc-load"), alSym("arena-depth")}, 0},
+										[]any{
+											alSym("or"),
+											[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 0},
+											[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 3},
+										},
+										[]any{alSym("u>="), alSym("obj"), []any{alSym("tc-load"), alSym("old-start")}},
+										[]any{alSym("u<"), alSym("obj"), []any{alSym("tc-load"), alSym("old-bump")}},
+									},
+									[]any{alSym("tailcall"), "rt_w1s_fbip_vec_set_old", alSym("v"), alSym("idx"), alSym("val_v")},
+								},
+								[]any{alSym("tailcall"), "rt_b_vec_set", alSym("v"), alSym("idx"), alSym("val_v")},
+							},
 						},
 						[]any{
 							alSym("if"),
@@ -1779,6 +1798,90 @@ func xaAirRtW1sHofRoutinesPart04() any {
 							},
 							[]any{alSym("ret"), alSym("v")},
 						},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_w1s_fbip_vec_set_old",
+			[]any{
+				[]any{alSym("v"), alSym("val")},
+				[]any{alSym("idx"), alSym("val")},
+				[]any{alSym("val_v"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("wi"), alSym("i64"), []any{alSym("val->i64"), alSym("idx")}}},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), []any{alSym("and"), alSym("wi"), 7}, 0},
+					[]any{alSym("tailcall"), "rt_prim_oob_val"},
+				},
+				[]any{
+					alSym("let*"),
+					[]any{
+						[]any{alSym("obj"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("v")}, 5}},
+						[]any{
+							alSym("n"),
+							alSym("i64"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("obj")}, 8},
+						},
+						[]any{alSym("i"), alSym("i64"), []any{alSym("sar"), alSym("wi"), 3}},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("<"), alSym("i"), 0},
+						[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), alSym("n")}},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("or"), []any{alSym("<"), alSym("i"), 0}, []any{alSym(">="), alSym("i"), alSym("n")}},
+						[]any{alSym("tailcall"), "rt_prim_oob_val"},
+					},
+					[]any{
+						alSym("let*"),
+						[]any{
+							[]any{
+								alSym("slot"),
+								alSym("i64"),
+								[]any{alSym("+"), []any{alSym("+"), alSym("obj"), 16}, []any{alSym("shl"), alSym("i"), 3}},
+							},
+							[]any{
+								alSym("ow"),
+								alSym("i64"),
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("slot")}, 0},
+							},
+							[]any{alSym("otg"), alSym("i64"), []any{alSym("and"), alSym("ow"), 7}},
+							[]any{alSym("ns"), alSym("i64"), []any{alSym("tc-load"), alSym("nursery-start")}},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym("u<"), []any{alSym("-"), alSym("otg"), 1}, 6},
+								[]any{
+									alSym("u<"),
+									[]any{alSym("-"), []any{alSym("-"), alSym("ow"), alSym("otg")}, alSym("ns")},
+									[]any{alSym("-"), []any{alSym("tc-load"), alSym("nursery-end")}, alSym("ns")},
+								},
+							},
+							[]any{
+								alSym("progn"),
+								[]any{alSym("store"), alSym("val"), []any{alSym("i64->ptr"), alSym("slot")}, 0, alSym("val_v")},
+								[]any{alSym("ret"), alSym("v")},
+							},
+						},
+						[]any{
+							alSym("call-void"),
+							"rt_rem_slot",
+							alSym("slot"),
+							[]any{alSym("val->i64"), alSym("val_v")},
+						},
+						[]any{alSym("ret"), alSym("v")},
 					},
 				},
 			},
