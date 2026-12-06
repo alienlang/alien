@@ -214,11 +214,21 @@
                          (payload str) (key str) (iv str) (hp str)) -> str
     (protect-long-cipher (cipher-for-key key) ptype dcid scid token pn largest-acked payload key iv hp))
 
+  ;; True when cipher is a supported QUIC suite, key/hp/iv lengths match it, the header form bit of pkt
+  ;; matches long, and pnoff/end bound a sample-sized protected region inside pkt (fail closed otherwise).
+  (def- unprotect-args-ok ((cipher i64) (pkt str) (pnoff i64) (end i64) (long bool) (key str) (iv str) (hp str))
+    -> bool
+    (let ((klen (quic-key-len cipher)))
+      (and (or (fx= cipher (cipher-aes-128-gcm)) (fx= cipher (cipher-aes-256-gcm))
+               (fx= cipher (cipher-chacha20-poly1305)))
+           (fx= (len key) klen) (fx= (len hp) klen) (fx= (len iv) 12) (fx>= pnoff 1) (fx<= (fx+ pnoff 20) end)
+           (fx<= end (len pkt)) (eq long (not (fx= (fxand (byte pkt 0) 128) 0))))))
+
   ;; Remove header protection and authenticate pkt for an explicit suite as (pn . (plaintext . first-byte)), or
   ;; nil; a short header Key Phase of 1 is accepted only when kp-ok, reserved bits are left to the caller.
   (def- unprotect-core ((cipher i64) (pkt str) (pnoff i64) (end i64) (long bool) (key str) (iv str) (hp str)
                         (largest i64) (kp-ok bool)) -> (? (pair i64 (pair str i64)))
-    (if (or (not (fx= (len key) (quic-key-len cipher))) (fx> (fx+ pnoff 20) end) (fx> end (len pkt))) nil
+    (if (not (unprotect-args-ok cipher pkt pnoff end long key iv hp)) nil
       (let* ((mask (quic-hp-mask-for cipher hp (sub pkt (fx+ pnoff 4) (fx+ pnoff 20))))
              (b0 (fxxor (byte pkt 0) (fxand (byte mask 0) (if long 15 31))))
              (pnlen (fx+ (fxand b0 3) 1))
@@ -231,8 +241,8 @@
 
   ;; True when the unmasked first byte has zero RFC 9001 Section 5.4.1 reserved bits (long 0x0c, short 0x18);
   ;; strict additionally rejects a short header Key Phase of 1.
-  (def- reserved-ok ((b0 i64) (strict bool)) -> bool
-    (if (not (fx= (fxand b0 128) 0)) (fx= (fxand b0 12) 0) (fx= (fxand b0 (if strict 28 24)) 0)))
+  (def- reserved-ok ((b0 i64) (long bool) (strict bool)) -> bool
+    (if long (fx= (fxand b0 12) 0) (fx= (fxand b0 (if strict 28 24)) 0)))
 
   ;; Remove header protection and authenticate pkt without rejecting reserved header bits (for
   ;; RFC 9000 Section 17.2 callers that raise PROTOCOL_VIOLATION only after AEAD authentication).
@@ -244,14 +254,14 @@
   ;; Remove header protection, reject non-zero RFC 9001 Section 5.4.1 reserved bits, and authenticate pkt.
   (def unprotect-raw ((pkt str) (pnoff i64) (end i64) (long bool) (key str) (iv str) (hp str) (largest i64)) -> (? (pair i64 (pair str i64)))
     (let ((r (unprotect-raw-any pkt pnoff end long key iv hp largest)))
-      (if (or (null r) (not (reserved-ok (cdr (cdr r)) t))) nil r)))
+      (if (or (null r) (not (reserved-ok (cdr (cdr r)) long t))) nil r)))
 
   ;; Explicit-suite unprotect that accepts either Key Phase (bit 0x04 of the returned first byte, RFC 9001
   ;; Section 6) and rejects non-zero reserved bits; nil on any failure.
   (def unprotect-cipher ((cipher i64) (pkt str) (pnoff i64) (end i64) (long bool) (key str) (iv str) (hp str)
                          (largest i64)) -> (? (pair i64 (pair str i64)))
     (let ((r (unprotect-core cipher pkt pnoff end long key iv hp largest t)))
-      (if (or (null r) (not (reserved-ok (cdr (cdr r)) nil))) nil r)))
+      (if (or (null r) (not (reserved-ok (cdr (cdr r)) long nil))) nil r)))
 
   ;; ==========================================================================
   ;; 4. Deterministic self-signed X.509 v3 Ed25519 DER certificate builder

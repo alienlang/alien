@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 77 fns, 1 structs | 0 effectful]
+% [Alien pure view (erlang) | 78 fns, 1 structs | 0 effectful]
 -module(acr_quic_crypto).
 -export([cipher_aes_128_gcm/0, cipher_aes_256_gcm/0, cipher_chacha20_poly1305/0, group_x25519/0, group_x25519_mlkem768/0, kex_pq_flag/0, kex_pq_only_flag/0, kex_classic_flag/0, aes128_ecb_block/2, aes256_ecb_block/2, aes128_hp_mask/2, aes256_hp_mask/2, quic_key_len/1, quic_hp_mask_for/3, quic_aead_seal/5, quic_aead_open/5, quic_hp_mask/2, quic_aead_encrypt/4, quic_aead_decrypt/4, quic_packet_keys/2, quic_ku_secret/1, protect_short_cipher/9, protect_short_raw/7, protect_long_cipher/11, protect_long_raw/10, unprotect_raw_any/8, unprotect_raw/8, unprotect_cipher/9, quic_ed25519_cert/2, tls_build_ch/5, tls_parse_ch/3, tls_build_sh/4, tls_parse_sh/2, tls_build_ee/2, tls_parse_ee/1, tls_build_cert/1, tls_parse_cert/1, tls_build_cv/1, tls_parse_cv/1, quic_hybrid_client_share/1, quic_srv_kex/2, quic_cli_kex/2, quic_build_ch/5]).
 
@@ -313,14 +313,29 @@ protect_long_raw(Ptype, Dcid, Scid, Token, Pn, LargestAcked, Payload, Key, Iv, H
         Hp
     ).
 
+%% True when cipher is a supported QUIC suite, key/hp/iv lengths match it, the header form bit of pkt
+%% matches long, and pnoff/end bound a sample-sized protected region inside pkt (fail closed otherwise).
+% local
+% -spec unprotect_args_ok(integer(), string(), integer(), integer(), boolean(), string(), string(), string()) -> boolean().
+unprotect_args_ok(Cipher, Pkt, Pnoff, End, Long, Key, Iv, Hp) ->
+    Klen = quic_key_len(Cipher),
+    (((Cipher =:= cipher_aes_128_gcm()) orelse
+            (Cipher =:= cipher_aes_256_gcm()) orelse
+            (Cipher =:= cipher_chacha20_poly1305())) andalso
+        (al_len(Key) =:= Klen) andalso
+        (al_len(Hp) =:= Klen) andalso
+        (al_len(Iv) =:= 12) andalso
+        (Pnoff >= 1) andalso
+        (al_wrap((Pnoff + 20)) =< End) andalso
+        (End =< al_len(Pkt)) andalso
+        (Long =:= (not ((al_at(Pkt, 0) band 128) =:= 0)))).
+
 %% Remove header protection and authenticate pkt for an explicit suite as (pn . (plaintext . first-byte)), or
 %% nil; a short header Key Phase of 1 is accepted only when kp-ok, reserved bits are left to the caller.
 % local
 % -spec unprotect_core(integer(), string(), integer(), integer(), boolean(), string(), string(), string(), integer(), boolean()) -> {integer(), {string(), integer()}} | nil.
 unprotect_core(Cipher, Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest, KpOk) ->
-    case ((not (al_len(Key) =:= quic_key_len(Cipher))) orelse
-        (al_wrap((Pnoff + 20)) > End) orelse
-        (End > al_len(Pkt))) of
+    case (not al_truthy(unprotect_args_ok(Cipher, Pkt, Pnoff, End, Long, Key, Iv, Hp))) of
         true -> nil;
         false ->
             Mask = quic_hp_mask_for(Cipher, Hp, al_sub(Pkt, al_wrap((Pnoff + 4)), al_wrap((Pnoff + 20)))),
@@ -359,9 +374,9 @@ end)),
 %% True when the unmasked first byte has zero RFC 9001 Section 5.4.1 reserved bits (long 0x0c, short 0x18);
 %% strict additionally rejects a short header Key Phase of 1.
 % local
-% -spec reserved_ok(integer(), boolean()) -> boolean().
-reserved_ok(B0, Strict) ->
-    case (not ((B0 band 128) =:= 0)) of
+% -spec reserved_ok(integer(), boolean(), boolean()) -> boolean().
+reserved_ok(B0, Long, Strict) ->
+    case al_truthy(Long) of
         true -> ((B0 band 12) =:= 0);
         false ->
             ((B0 band case al_truthy(Strict) of
@@ -383,7 +398,7 @@ unprotect_raw_any(Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest) ->
 % -spec unprotect_raw(string(), integer(), integer(), boolean(), string(), string(), string(), integer()) -> {integer(), {string(), integer()}} | nil.
 unprotect_raw(Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest) ->
     R = unprotect_raw_any(Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest),
-    case ((R =:= nil orelse R =:= []) orelse (not al_truthy(reserved_ok(al_cdr(al_cdr(R)), true)))) of
+    case ((R =:= nil orelse R =:= []) orelse (not al_truthy(reserved_ok(al_cdr(al_cdr(R)), Long, true)))) of
         true -> nil;
         false -> R
     end.
@@ -393,7 +408,7 @@ unprotect_raw(Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest) ->
 % -spec unprotect_cipher(integer(), string(), integer(), integer(), boolean(), string(), string(), string(), integer()) -> {integer(), {string(), integer()}} | nil.
 unprotect_cipher(Cipher, Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest) ->
     R = unprotect_core(Cipher, Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest, true),
-    case ((R =:= nil orelse R =:= []) orelse (not al_truthy(reserved_ok(al_cdr(al_cdr(R)), nil)))) of
+    case ((R =:= nil orelse R =:= []) orelse (not al_truthy(reserved_ok(al_cdr(al_cdr(R)), Long, nil)))) of
         true -> nil;
         false -> R
     end.

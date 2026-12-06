@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 77 fns, 1 structs | 0 effectful]
+# [Alien pure view (python) | 78 fns, 1 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -6,6 +6,10 @@ def al_truthy(x): return x is not None and x is not False  # only nil is false (
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
 def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -275,13 +279,45 @@ def acr_quic_crypto__protect_long_cipher(cipher: int, ptype: int, dcid: str, sci
 def acr_quic_crypto__protect_long_raw(ptype: int, dcid: str, scid: str, token: str, pn: int, largest_acked: int, payload: str, key: str, iv: str, hp: str) -> str:
     return acr_quic_crypto__protect_long_cipher(acr_quic_crypto__cipher_for_key(key), ptype, dcid, scid, token, pn, largest_acked, payload, key, iv, hp)
 
+# True when cipher is a supported QUIC suite, key/hp/iv lengths match it, the header form bit of pkt
+# matches long, and pnoff/end bound a sample-sized protected region inside pkt (fail closed otherwise).
+# local
+def acr_quic_crypto__unprotect_args_ok(cipher: int, pkt: str, pnoff: int, end: int, long: bool, key: str, iv: str, hp: str) -> bool:
+    klen = acr_quic_crypto__quic_key_len(cipher)
+    return (
+        (
+            al_bool(al_num_eq(cipher, acr_quic_crypto__cipher_aes_128_gcm())) or
+            (
+                al_bool(al_num_eq(cipher, acr_quic_crypto__cipher_aes_256_gcm())) or
+                al_bool(al_num_eq(cipher, acr_quic_crypto__cipher_chacha20_poly1305()))
+            )
+        ) and
+        (
+            al_bool(al_num_eq(al_len(key), klen)) and
+            (
+                al_bool(al_num_eq(al_len(hp), klen)) and
+                (
+                    al_bool(al_num_eq(al_len(iv), 12)) and
+                    (
+                        al_bool((pnoff >= 1)) and
+                        (
+                            al_bool((al_wrap((pnoff + 20)) <= end)) and
+                            (
+                                al_bool((end <= al_len(pkt))) and
+                                al_eq(long, al_bool((not al_num_eq((al_at(pkt, 0) & 128), 0))))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
 # Remove header protection and authenticate pkt for an explicit suite as (pn . (plaintext . first-byte)), or
 # nil; a short header Key Phase of 1 is accepted only when kp-ok, reserved bits are left to the caller.
 # local
 def acr_quic_crypto__unprotect_core(cipher: int, pkt: str, pnoff: int, end: int, long: bool, key: str, iv: str, hp: str, largest: int, kp_ok: bool) -> tuple[int, tuple[str, int]] | None:
-    if ((not al_num_eq(al_len(key), acr_quic_crypto__quic_key_len(cipher))) or
-        (al_wrap((pnoff + 20)) > end) or
-        (end > al_len(pkt))):
+    if (not al_truthy(acr_quic_crypto__unprotect_args_ok(cipher, pkt, pnoff, end, long, key, iv, hp))):
         return None
     else:
         mask = acr_quic_crypto__quic_hp_mask_for(cipher, hp, al_sub(pkt, al_wrap((pnoff + 4)), al_wrap((pnoff + 20))))
@@ -302,8 +338,8 @@ def acr_quic_crypto__unprotect_core(cipher: int, pkt: str, pnoff: int, end: int,
 # True when the unmasked first byte has zero RFC 9001 Section 5.4.1 reserved bits (long 0x0c, short 0x18);
 # strict additionally rejects a short header Key Phase of 1.
 # local
-def acr_quic_crypto__reserved_ok(b0: int, strict: bool) -> bool:
-    if (not al_num_eq((b0 & 128), 0)):
+def acr_quic_crypto__reserved_ok(b0: int, long: bool, strict: bool) -> bool:
+    if al_truthy(long):
         return al_bool(al_num_eq((b0 & 12), 0))
     else:
         return al_bool(al_num_eq((b0 & (28 if al_truthy(strict) else 24)), 0))
@@ -319,7 +355,7 @@ def acr_quic_crypto__unprotect_raw_any(pkt: str, pnoff: int, end: int, long: boo
 # Remove header protection, reject non-zero RFC 9001 Section 5.4.1 reserved bits, and authenticate pkt.
 def acr_quic_crypto__unprotect_raw(pkt: str, pnoff: int, end: int, long: bool, key: str, iv: str, hp: str, largest: int) -> tuple[int, tuple[str, int]] | None:
     r = acr_quic_crypto__unprotect_raw_any(pkt, pnoff, end, long, key, iv, hp, largest)
-    if ((r is None) or (not al_truthy(acr_quic_crypto__reserved_ok(tail(tail(r)), True)))):
+    if ((r is None) or (not al_truthy(acr_quic_crypto__reserved_ok(tail(tail(r)), long, True)))):
         return None
     else:
         return r
@@ -328,7 +364,7 @@ def acr_quic_crypto__unprotect_raw(pkt: str, pnoff: int, end: int, long: bool, k
 # Section 6) and rejects non-zero reserved bits; nil on any failure.
 def acr_quic_crypto__unprotect_cipher(cipher: int, pkt: str, pnoff: int, end: int, long: bool, key: str, iv: str, hp: str, largest: int) -> tuple[int, tuple[str, int]] | None:
     r = acr_quic_crypto__unprotect_core(cipher, pkt, pnoff, end, long, key, iv, hp, largest, True)
-    if ((r is None) or (not al_truthy(acr_quic_crypto__reserved_ok(tail(tail(r)), None)))):
+    if ((r is None) or (not al_truthy(acr_quic_crypto__reserved_ok(tail(tail(r)), long, None)))):
         return None
     else:
         return r
