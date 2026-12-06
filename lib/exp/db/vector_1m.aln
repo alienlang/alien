@@ -1,22 +1,28 @@
-;;; lib/exp/db/vector_1m.aln -- 1M-scale compact quantized vector index (BQ1 & SQ8) with disk/mmap f32 reranking
-;;; Core index structures, quantized search, tombstones, and AV1M v1 binary codec are 100% pure (--caps none
-;;; --strict-types). Streaming 2-pass disk build and exact f32 reranking over fd-pread-u8 / fd-mmap-ro live in
-;;; cleanly annotated !fs-ro / !fs wrappers so 1,000,000 x 128-d vectors stay well under 250 MiB RAM while
-;;; achieving >= 95% Recall@10 at sub-millisecond latency.
+;;; lib/exp/db/vector_1m.aln -- Pure 1M-scale compact quantized vector index (BQ1, SQ2, SQ8)
+;;; 100% pure (--caps none --strict-types): zero filesystem, exec, or exception effects.
+;;; Supports CompactSq8 (128 B/vec), CompactSq2 (32 B/vec residual 2-bit with L1-MAD bounds), and CompactBq1
+;;; (16 B/vec residual 1-bit) over IVF coarse partitions (up to 4096 lists), all 3 distance metrics (L2, Cosine,
+;;; Inner Product), tombstones, and CRC32C-sealed AV1M v1 fail-closed binary serialization.
+;;; File-streaming build, disk/mmap f32 reranking, and atomic save/load live in lib/exp/db/vector_1m_io.aln.
 
 (module exp.db.vector_1m
   (export
     CompactMode CompactBq1 CompactSq8 CompactSq2
-    CompactVecIndex make-compactvecindex compactvecindex-p compactvecindex-dim compactvecindex-n
-    compactvecindex-nlist compactvecindex-nprobe compactvecindex-rerank-k compactvecindex-ids
-    compactvecindex-disk-rows compactvecindex-codes
+    CompactVecIndex make-compactvecindex compactvecindex-p
+    compactvecindex-metric compactvecindex-mc compactvecindex-mode compactvecindex-mode-code
+    compactvecindex-dim compactvecindex-cb compactvecindex-n compactvecindex-nlist
+    compactvecindex-nprobe compactvecindex-rerank-k compactvecindex-rw
+    compactvecindex-cents compactvecindex-offs compactvecindex-ids compactvecindex-disk-rows
+    compactvecindex-codes compactvecindex-sq-lo compactvecindex-sq-step
+    compactvecindex-ndel compactvecindex-deleted
     compact-build compact-count compact-slot-count compact-deleted-count compact-deleted-p compact-delete
-    compact-mem-bytes compact-search compact-search-batch compact-coarse-batch
+    compact-mem-bytes compact-search compact-search-batch compact-coarse-one compact-coarse-batch
     compact-encode compact-decode
-    compact-f32-write-chunk compact-build-from-f32-file
-    compact-search-disk compact-search-disk-batch compact-rerank-disk-batch
-    compact-search-mmap compact-search-mmap-batch
-    compact-save compact-load)
+    compact-metric-code compact-mode-code compact-code-bytes compact-row-width
+    compact-prep compact-metric-qc compact-exact-dist compact-query-ok compact-qform-vec
+    compact-train-cents compact-train-sq8 compact-train-sq2
+    compact-bq1-encode-at compact-sq8-encode-at compact-sq8-encode-slab compact-sq2-encode-at
+    compact-cent-vec compact-vec-sub compact-prefix-offs compact-copy-i64 compact-f64-zeros)
 
   (import result :as res)
   (import exp.db.types :as dbt)
@@ -30,8 +36,9 @@
   (data CompactMode (CompactBq1) (CompactSq8) (CompactSq2))
 
   ;; Compact 1M-scale IVF quantized index. Vectors are partitioned into nlist coarse lists (positions offs[c]..offs[c+1]-1).
-  ;; codes holds n*cb bytes in list order; ids holds external doc IDs; disk-rows maps position p to original f32 row
-  ;; index for disk/mmap reranking; deleted is empty when ndel=0 else a length-n byte tombstone mask in position order.
+  ;; codes holds n*cb bytes in list order; ids holds external doc IDs (unique IDs expected; compact-delete tombstones
+  ;; the first matching slot); disk-rows maps position p to original f32 row index for disk/mmap reranking; deleted is
+  ;; empty when ndel=0 else a length-n byte tombstone mask in position order.
   (struct CompactVecIndex
     (metric vec/VecDist) (mc i64) (mode CompactMode) (mode-code i64)
     (dim i64) (cb i64) (n i64) (nlist i64) (nprobe i64) (rerank-k i64) (rw i64)
@@ -47,11 +54,18 @@
   ;; Rows scored per native kernel call (2048 lanes = 16 KiB, fits in L1d).
   (def- block-rows () -> i64 2048)
 
-  ;; Start lane of the coarse candidate beam in scratch f64-vec (after 2048 score lanes).
-  (def- beam-off () -> i64 2056)
+  ;; Dynamic start lane of the coarse candidate beam in scratch f64-vec (supports every valid nlist up to 4096).
+  (def- beam-off-for ((nl i64)) -> i64 (fx+ (imax (block-rows) nl) 8))
+
+  ;; Probe beam offset after coarse beam of width r for nlist nl.
+  (def- probe-off-for ((nl i64) (r i64)) -> i64 (fx+ (fx+ (beam-off-for nl) 4) (fx* 2 r)))
+
+  ;; Total scratch f64-vec length for coarse scan of r candidates with nlist nl and nprobe np.
+  (def- scratch-len-for ((nl i64) (r i64) (np i64)) -> i64
+    (fx+ (fx+ (beam-off-for nl) 16) (fx* 2 (fx+ r np))))
 
   ;; Metric code: 0 = L2, 1 = cosine, 2 = inner product.
-  (def- metric-code ((m vec/VecDist)) -> i64
+  (def compact-metric-code ((m vec/VecDist)) -> i64
     (match m ((vec/VecDistL2) 0) ((vec/VecDistCosine) 1) ((vec/VecDistIP) 2)))
 
   ;; Decode metric from code.
@@ -59,7 +73,7 @@
     (cond ((fx= mc 0) (vec/VecDistL2)) ((fx= mc 1) (vec/VecDistCosine)) (t (vec/VecDistIP))))
 
   ;; Quantization mode code: 0 = BQ1, 1 = SQ8, 2 = SQ2 (residual 2-bit).
-  (def- mode-code-of ((m CompactMode)) -> i64
+  (def compact-mode-code ((m CompactMode)) -> i64
     (match m ((CompactBq1) 0) ((CompactSq8) 1) ((CompactSq2) 2)))
 
   ;; Decode mode from code.
@@ -67,7 +81,7 @@
     (cond ((fx= mc 0) (CompactBq1)) ((fx= mc 1) (CompactSq8)) (t (CompactSq2))))
 
   ;; Code bytes per vector for mode and dim (BQ1: ceil(dim/8), SQ8: dim, SQ2: ceil(dim/4)).
-  (def- code-bytes-of ((mode-c i64) (dim i64)) -> i64
+  (def compact-code-bytes ((mode-c i64) (dim i64)) -> i64
     (cond ((fx= mode-c 0) (fxshr (fx+ dim 7) 3)) ((fx= mode-c 1) dim) (t (fxshr (fx+ dim 3) 2))))
 
   ;; Norm weight in fused distance (only L2 uses ||x||^2).
@@ -77,16 +91,16 @@
   (def- metric-ds ((mc i64)) -> f64 (if (fx= mc 0) 2.0 1.0))
 
   ;; Query constant for reported distance.
-  (def- metric-qc ((mc i64) (q f32-vec)) -> f64
+  (def compact-metric-qc ((mc i64) (q f32-vec)) -> f64
     (cond ((fx= mc 0) (f32-vec-dot q q)) ((fx= mc 1) 1.0) (t 0.0)))
 
   ;; Prepared vector for metric mc (cosine normalizes to unit length).
-  (def- prep ((mc i64) (v f32-vec)) -> f32-vec
+  (def compact-prep ((mc i64) (v f32-vec)) -> f32-vec
     (let* ((n2 (f32-vec-dot v v)))
       (if (or (not (fx= mc 1)) (f64< n2 1.0e-30)) v (f32-vec-scale v (f64/ 1.0 (f64sqrt n2))))))
 
   ;; Exact distance between prepared query q (with qc) and prepared candidate vector v under metric mc.
-  (def- exact-dist ((mc i64) (q f32-vec) (qc f64) (v f32-vec)) -> f64
+  (def compact-exact-dist ((mc i64) (q f32-vec) (qc f64) (v f32-vec)) -> f64
     (let* ((dot (f32-vec-dot q v)))
       (cond
         ((fx= mc 0)
@@ -96,7 +110,7 @@
         (t (f64- 0.0 dot)))))
 
   ;; Augmented row width padded to 8-lane SIMD blocks.
-  (def- row-width ((dim i64)) -> i64 (fxand (fx+ dim 8) -8))
+  (def compact-row-width ((dim i64)) -> i64 (fxand (fx+ dim 8) -8))
 
   ;; Zero bytes for n f32 lanes.
   (def- pad-bytes ((n i64)) -> str (bytes-from-tvec (f32-vec-make (imax n 0) 0.0) 0 (imax n 0)))
@@ -107,8 +121,8 @@
                         (bytes-from-tvec (f32-vec-make 1 (f64* (metric-ns mc) (f32-vec-dot v v))) 0 1)
                         (pad-bytes (fx- rw (fx+ dim 1))))))
 
-  ;; Fresh zeroed n-lane f64-vec.
-  (def- f64-zeros ((n i64)) -> !f64-vec
+  ;; Fresh zeroed n-lane affine f64-vec.
+  (def compact-f64-zeros ((n i64)) -> !f64-vec
     (f64-vec-scale (bytes-to-f64-vec (bytes-from-tvec (i64-vec-make n 0) 0 n) 0 n) 1.0))
 
   ;; Fill reusable augmented query form dst in-place for vector q under metric mc.
@@ -120,7 +134,7 @@
       (t (qform-loop q dim rw ns mds (fx+ i 1) (f32-vec-set dst i 0.0)))))
 
   ;; Augmented query form of prepared vector q under metric mc.
-  (def- qform-vec ((mc i64) (q f32-vec) (dim i64) (rw i64)) -> f32-vec
+  (def compact-qform-vec ((mc i64) (q f32-vec) (dim i64) (rw i64)) -> f32-vec
     (qform-loop q dim rw (metric-ns mc) (f64- 0.0 (metric-ds mc)) 0 (f32-vec-make rw 0.0)))
 
   ;; True when every lane of v is finite.
@@ -128,23 +142,24 @@
     (let* ((d (f32-vec-dot v v))) (f64= (f64- d d) 0.0)))
 
   ;; True when query has dim finite lanes.
-  (def- query-ok ((q f32-vec) (dim i64)) -> bool
+  (def compact-query-ok ((q f32-vec) (dim i64)) -> bool
     (and (fx= (f32-vec-len q) dim) (finite-vec-p q)))
 
   ;; Copy i64-vec src into fresh affine dst.
-  (def- copy-i64 ((src i64-vec) (i i64) (dst !i64-vec)) -> !i64-vec
-    (if (fx>= i (i64-vec-len src)) dst (copy-i64 src (fx+ i 1) (i64-vec-set dst i (i64-vec-ref src i)))))
-
-  ;; Ids 0..n-1 when ids is empty, else ids.
-  (def- ids-or-range ((ids i64-vec) (n i64)) -> i64-vec
-    (if (fx= (i64-vec-len ids) n) ids (i64-range n 0 (i64-vec-make n 0))))
+  (def compact-copy-i64 ((src i64-vec) (i i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i (i64-vec-len src)) dst (compact-copy-i64 src (fx+ i 1) (i64-vec-set dst i (i64-vec-ref src i)))))
 
   ;; Fill d[i..n-1] with lane index.
   (def- i64-range ((n i64) (i i64) (d !i64-vec)) -> i64-vec
     (if (fx>= i n) d (i64-range n (fx+ i 1) (i64-vec-set d i i))))
 
+  ;; True when every vector in data[i..n-1] has length dim.
+  (def- data-dims-ok ((data (vec f32-vec)) (dim i64) (i i64)) -> bool
+    (or (fx>= i (len data))
+        (and (fx= (f32-vec-len (vec-ref data i)) dim) (data-dims-ok data dim (fx+ i 1)))))
+
   ;; ---------------------------------------------------------------------------
-  ;; 1. Coarse k-means training (up to 4096 centroids) and SQ8 bounds
+  ;; 1. Coarse k-means training (up to 4096 centroids) and SQ8 / SQ2 bounds
   ;; ---------------------------------------------------------------------------
 
   ;; Initial coarse centroid rows c..0 spread across training sample tr.
@@ -157,7 +172,7 @@
   (def- assign-vec-loop ((s !f64-vec) (cents f32-vec) (nl i64) (dim i64) (rw i64) (vs (vec f32-vec))
                          (i i64) (m i64) (ei i32-vec) (eu u8-vec) (out !i32-vec)) -> i32-vec
     (if (fx>= i m) out
-      (let* ((qf (qform-vec 0 (vec-ref vs i) dim rw))
+      (let* ((qf (compact-qform-vec 0 (vec-ref vs i) dim rw))
              (bo (fx+ nl 4))
              ((s1 !f64-vec) (f32-vec-dot-rows qf cents rw rw 0 nl s))
              ((s2 !f64-vec) (f64-beam-merge (f64-beam-reset s1 bo 1 0) 0 ei 0 nl bo eu))
@@ -198,14 +213,14 @@
   ;; Lloyd iterations over training sample tr for nl coarse centroids.
   (def- km-lloyd ((cents f32-vec) (tr (vec f32-vec)) (nl i64) (dim i64) (rw i64) (iters i64)) -> f32-vec
     (if (fx<= iters 0) cents
-      (let* ((asg (assign-vec-loop (f64-zeros (fx+ nl 16)) cents nl dim rw tr 0 (len tr)
+      (let* ((asg (assign-vec-loop (compact-f64-zeros (fx+ nl 16)) cents nl dim rw tr 0 (len tr)
                     (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make (len tr) 0)))
-             (sc (km-acc (f64-zeros (fx* nl dim)) (i64-vec-make nl 0) tr asg dim 0))
+             (sc (km-acc (compact-f64-zeros (fx* nl dim)) (i64-vec-make nl 0) tr asg dim 0))
              (rows (mean-rows cents (car sc) (cdr sc) dim rw (fx- nl 1) nil)))
         (km-lloyd (bytes-to-f32-vec (bytes-concat rows) 0 (fx* nl rw)) tr nl dim rw (fx- iters 1)))))
 
-  ;; Train nl coarse centroids on sample tr (at most 12000 vectors, 10 Lloyd rounds).
-  (def- train-cents ((tr (vec f32-vec)) (nl i64) (dim i64) (rw i64)) -> f32-vec
+  ;; Train nl coarse centroids on sample tr (up to 10 Lloyd rounds).
+  (def compact-train-cents ((tr (vec f32-vec)) (nl i64) (dim i64) (rw i64)) -> f32-vec
     (if (fx= (len tr) 0) (f32-vec-make (fx* nl rw) 0.0)
       (let* ((init (bytes-to-f32-vec (bytes-concat (init-crows tr dim rw (fx- nl 1) nil)) 0 (fx* nl rw))))
         (if (fx<= nl 1) (km-lloyd init tr 1 dim rw 1) (km-lloyd init tr nl dim rw 10)))))
@@ -220,7 +235,7 @@
           (if (f64< x l) (f32-vec-set lo d x) lo)
           (if (f64> x h) (f32-vec-set hi d x) hi)))))
 
-  ;; Compute per-dimension (lo . step) for SQ8 quantization from sample tr.
+  ;; Compute per-dimension (lo . hi) for SQ8 quantization from sample tr.
   (def- sq-bounds-loop ((tr (vec f32-vec)) (dim i64) (i i64) (lo f32-vec) (hi f32-vec)) -> (pair f32-vec f32-vec)
     (if (fx>= i (len tr)) (cons lo hi)
       (let* ((pr (sq-minmax-vec (vec-ref tr i) dim 0 (f32-vec-scale lo 1.0) (f32-vec-scale hi 1.0))))
@@ -234,14 +249,14 @@
         (sq-steps lo hi dim (fx+ d 1) (f32-vec-set dst d st)))))
 
   ;; Train per-dim SQ8 bounds (lo . step) from sample tr.
-  (def- train-sq8 ((tr (vec f32-vec)) (dim i64)) -> (pair f32-vec f32-vec)
+  (def compact-train-sq8 ((tr (vec f32-vec)) (dim i64)) -> (pair f32-vec f32-vec)
     (if (fx= (len tr) 0) (cons (f32-vec-make dim 0.0) (f32-vec-make dim 1.0))
       (let* ((v0 (vec-ref tr 0))
              (lh (sq-bounds-loop tr dim 1 v0 v0)))
         (cons (car lh) (sq-steps (car lh) (cdr lh) dim 0 (f32-vec-make dim 1.0))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 2. BQ1 & SQ8 encoding into affine code slabs
+  ;; 2. BQ1, SQ2, and SQ8 encoding into affine code slabs
   ;; ---------------------------------------------------------------------------
 
   ;; Byte j of BQ1 residual code of v against centroid at coff in cents.
@@ -252,18 +267,18 @@
           (if (f64> (f32-vec-ref v d) (f32-vec-ref cents (fx+ coff d))) (fxor acc (fxshl 1 b)) acc)))))
 
   ;; Write nb BQ1 code bytes of v against centroid at coff into out at byte offset off.
-  (def- bq1-encode-at ((v f32-vec) (cents f32-vec) (coff i64) (dim i64) (nb i64) (j i64) (off i64) (out !u8-vec))
-      -> !u8-vec
+  (def compact-bq1-encode-at ((v f32-vec) (cents f32-vec) (coff i64) (dim i64) (nb i64) (j i64) (off i64)
+                              (out !u8-vec)) -> !u8-vec
     (if (fx>= j nb) out
-      (bq1-encode-at v cents coff dim nb (fx+ j 1) off
+      (compact-bq1-encode-at v cents coff dim nb (fx+ j 1) off
         (u8-vec-set out (fx+ off j) (bq1-byte-at v cents coff dim j 0 0)))))
 
   ;; Element-wise vector subtraction a - b.
-  (def- vec-sub ((a f32-vec) (b f32-vec)) -> f32-vec
+  (def compact-vec-sub ((a f32-vec) (b f32-vec)) -> f32-vec
     (f32-vec-add a (f32-vec-scale b -1.0)))
 
   ;; Extract centroid c (dim lanes) from augmented centroid slab cents (stride rw).
-  (def- cent-vec ((cents f32-vec) (c i64) (dim i64) (rw i64)) -> f32-vec
+  (def compact-cent-vec ((cents f32-vec) (c i64) (dim i64) (rw i64)) -> f32-vec
     (bytes-to-f32-vec (bytes-from-tvec cents (fx* c rw) dim) 0 dim))
 
   ;; Residual vectors tr[i] - cents[asg[i]] in order.
@@ -271,7 +286,7 @@
                   (acc (list f32-vec))) -> (vec f32-vec)
     (if (fx< i 0) (apply vec acc)
       (res-vecs tr asg cents dim rw (fx- i 1)
-        (cons (vec-sub (vec-ref tr i) (cent-vec cents (i32-vec-ref asg i) dim rw)) acc))))
+        (cons (compact-vec-sub (vec-ref tr i) (compact-cent-vec cents (i32-vec-ref asg i) dim rw)) acc))))
 
   ;; Accumulate per-dim sum of |r[d]| into acc[0..dim).
   (def- acc-abs ((v f32-vec) (dim i64) (d i64) (acc !f64-vec)) -> !f64-vec
@@ -285,7 +300,7 @@
   (def- sum-abs-loop ((rtr (vec f32-vec)) (dim i64) (i i64) (acc !f64-vec)) -> f64-vec
     (if (fx>= i (len rtr)) acc (sum-abs-loop rtr dim (fx+ i 1) (acc-abs (vec-ref rtr i) dim 0 acc))))
 
-  ;; Fill robust L1-MAD SQ2 lo[d] = -1.5 * mad[d] and step3[d] = mad[d] (4 optimal levels: -1.5, -0.5, +0.5, +1.5 * mad).
+  ;; Fill robust L1-MAD SQ2 lo[d] = -1.5 * mad[d] and step[d] = mad[d] (4 optimal levels: -1.5, -0.5, +0.5, +1.5 * mad).
   (def- sq2-mad-bounds ((sabs f64-vec) (inv f64) (dim i64) (d i64) (lo !f32-vec) (st !f32-vec))
       -> (pair f32-vec f32-vec)
     (if (fx>= d dim) (cons lo st)
@@ -295,23 +310,23 @@
           (f32-vec-set lo d (f64* -1.5 m))
           (f32-vec-set st d m)))))
 
-  ;; Train robust per-dim residual SQ2 bounds (lo . step3) via L1 mean-absolute-deviation (immune to outliers).
-  (def- train-sq2 ((tr (vec f32-vec)) (cents f32-vec) (nl i64) (dim i64) (rw i64)) -> (pair f32-vec f32-vec)
+  ;; Train robust per-dim residual SQ2 bounds (lo . step) via L1 mean-absolute-deviation (immune to outliers).
+  (def compact-train-sq2 ((tr (vec f32-vec)) (cents f32-vec) (nl i64) (dim i64) (rw i64)) -> (pair f32-vec f32-vec)
     (if (fx= (len tr) 0) (cons (f32-vec-make dim 0.0) (f32-vec-make dim 1.0))
       (let* ((asg (if (fx<= nl 1) (i32-vec-make (len tr) 0)
-                    (assign-vec-loop (f64-zeros (fx+ nl 16)) cents nl dim rw tr 0 (len tr)
+                    (assign-vec-loop (compact-f64-zeros (fx+ nl 16)) cents nl dim rw tr 0 (len tr)
                       (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make (len tr) 0))))
              (rtr (res-vecs tr asg cents dim rw (fx- (len tr) 1) nil))
-             (sabs (sum-abs-loop rtr dim 0 (f64-zeros dim))))
+             (sabs (sum-abs-loop rtr dim 0 (compact-f64-zeros dim))))
         (sq2-mad-bounds sabs (f64/ 1.0 (f64 (len rtr))) dim 0 (f32-vec-make dim 0.0) (f32-vec-make dim 1.0)))))
 
-  ;; Quantize scalar residual x into 2-bit level 0..3 given lo and step3.
+  ;; Quantize scalar residual x into 2-bit level 0..3 given lo and step.
   (def- sq2-lvl ((x f64) (lo f64) (st f64)) -> i64
     (imax 0 (imin 3 (f64->int (f64+ (f64/ (f64- x lo) st) 0.5)))))
 
   ;; Write ceil(dim/4) packed 2-bit residual SQ2 bytes (4 dims/byte) of residual r into out at off.
-  (def- sq2-encode-at ((r f32-vec) (lo f32-vec) (st f32-vec) (dim i64) (nb i64) (j i64) (off i64) (out !u8-vec))
-      -> !u8-vec
+  (def compact-sq2-encode-at ((r f32-vec) (lo f32-vec) (st f32-vec) (dim i64) (nb i64) (j i64) (off i64)
+                              (out !u8-vec)) -> !u8-vec
     (if (fx>= j nb) out
       (let* ((d0 (fxshl j 2))
              (d1 (fx+ d0 1)) (d2 (fx+ d0 2)) (d3 (fx+ d0 3))
@@ -320,21 +335,22 @@
              (q2 (if (fx< d2 dim) (sq2-lvl (f32-vec-ref r d2) (f32-vec-ref lo d2) (f32-vec-ref st d2)) 0))
              (q3 (if (fx< d3 dim) (sq2-lvl (f32-vec-ref r d3) (f32-vec-ref lo d3) (f32-vec-ref st d3)) 0))
              (b (fxor (fxshl q0 6) (fxor (fxshl q1 4) (fxor (fxshl q2 2) q3)))))
-        (sq2-encode-at r lo st dim nb (fx+ j 1) off (u8-vec-set out (fx+ off j) b)))))
+        (compact-sq2-encode-at r lo st dim nb (fx+ j 1) off (u8-vec-set out (fx+ off j) b)))))
 
   ;; Write dim SQ8 bytes of slab[voff..voff+dim) directly into out at byte offset off (zero allocations).
-  (def- sq8-encode-slab ((slab f32-vec) (voff i64) (lo f32-vec) (step f32-vec) (dim i64) (d i64) (off i64)
-                         (out !u8-vec)) -> !u8-vec
+  (def compact-sq8-encode-slab ((slab f32-vec) (voff i64) (lo f32-vec) (step f32-vec) (dim i64) (d i64) (off i64)
+                                (out !u8-vec)) -> !u8-vec
     (if (fx>= d dim) out
       (let* ((q0 (f64->int (f64+ (f64/ (f64- (f32-vec-ref slab (fx+ voff d)) (f32-vec-ref lo d))
                                    (f32-vec-ref step d))
                              0.5)))
              (q (imax 0 (imin 255 q0))))
-        (sq8-encode-slab slab voff lo step dim (fx+ d 1) off (u8-vec-set out (fx+ off d) q)))))
+        (compact-sq8-encode-slab slab voff lo step dim (fx+ d 1) off (u8-vec-set out (fx+ off d) q)))))
 
   ;; Write dim SQ8 bytes of v into out at byte offset off.
-  (def- sq8-encode-at ((v f32-vec) (lo f32-vec) (step f32-vec) (dim i64) (d i64) (off i64) (out !u8-vec)) -> !u8-vec
-    (sq8-encode-slab v 0 lo step dim d off out))
+  (def compact-sq8-encode-at ((v f32-vec) (lo f32-vec) (step f32-vec) (dim i64) (d i64) (off i64)
+                              (out !u8-vec)) -> !u8-vec
+    (compact-sq8-encode-slab v 0 lo step dim d off out))
 
   ;; Count list sizes from i32-vec assignments.
   (def- count-lists ((asg i32-vec) (i i64) (n i64) (cnt !i64-vec)) -> i64-vec
@@ -344,9 +360,9 @@
         (count-lists asg (fx+ i 1) n (i64-vec-set cnt c (fx+ old 1))))))
 
   ;; Exclusive prefix sums of list counts plus total n.
-  (def- prefix-offs ((cnt i64-vec) (c i64) (acc i64) (offs !i64-vec)) -> i64-vec
+  (def compact-prefix-offs ((cnt i64-vec) (c i64) (acc i64) (offs !i64-vec)) -> i64-vec
     (if (fx>= c (i64-vec-len cnt)) (i64-vec-set offs c acc)
-      (prefix-offs cnt (fx+ c 1) (fx+ acc (i64-vec-ref cnt c)) (i64-vec-set offs c acc))))
+      (compact-prefix-offs cnt (fx+ c 1) (fx+ acc (i64-vec-ref cnt c)) (i64-vec-set offs c acc))))
 
   ;; Every step-th vector of vs (at most cap) for training.
   (def- sample-vecs ((vs (vec f32-vec)) (cap i64)) -> (vec f32-vec)
@@ -359,7 +375,7 @@
 
   ;; Prepare all vectors of vs for metric mc.
   (def- prep-all ((mc i64) (vs (vec f32-vec)) (i i64) (acc (list f32-vec))) -> (vec f32-vec)
-    (if (fx< i 0) (apply vec acc) (prep-all mc vs (fx- i 1) (cons (prep mc (vec-ref vs i)) acc))))
+    (if (fx< i 0) (apply vec acc) (prep-all mc vs (fx- i 1) (cons (compact-prep mc (vec-ref vs i)) acc))))
 
   ;; Result of pass-2 placement: IVF-ordered external ids, disk row indices, and quantized codes.
   (struct Placed (ids i64-vec) (rows i32-vec) (codes u8-vec))
@@ -372,43 +388,56 @@
       (let* ((c (i32-vec-ref asg i))
              (p (i64-vec-ref cur c))
              (v (vec-ref vs i))
-             ((codes1 !u8-vec) (cond
-                                 ((fx= mode-c 0) (bq1-encode-at v cents (fx* c rw) dim cb 0 (fx* p cb) codes))
-                                 ((fx= mode-c 1) (sq8-encode-at v sq-lo sq-step dim 0 (fx* p cb) codes))
-                                 (t (sq2-encode-at (vec-sub v (cent-vec cents c dim rw)) sq-lo sq-step dim cb 0
-                                      (fx* p cb) codes)))))
+             ((codes1 !u8-vec)
+              (cond
+                ((fx= mode-c 0) (compact-bq1-encode-at v cents (fx* c rw) dim cb 0 (fx* p cb) codes))
+                ((fx= mode-c 1) (compact-sq8-encode-at v sq-lo sq-step dim 0 (fx* p cb) codes))
+                (t (compact-sq2-encode-at (compact-vec-sub v (compact-cent-vec cents c dim rw))
+                     sq-lo sq-step dim cb 0 (fx* p cb) codes)))))
         (build-place-loop vs asg in-ids mode-c cents sq-lo sq-step dim cb rw (fx+ i 1) n
           (i64-vec-set cur c (fx+ p 1))
           (i64-vec-set out-ids p (i64-vec-ref in-ids i))
           (i32-vec-set out-rows p i)
           codes1))))
 
-  ;; Build a CompactVecIndex in memory (100% pure): mode = CompactBq1 or CompactSq8, nlist in 1..4096.
+  ;; Build a CompactVecIndex in memory (100% pure): fails closed with DbErrRange on invalid dim, params, vector
+  ;; lengths, or non-empty ids with (len ids) != (len data). Empty ids defaults to 0..n-1; external IDs should be unique.
   (def compact-build ((metric vec/VecDist) (mode CompactMode) (dim i64) (ids i64-vec) (data (vec f32-vec))
-                      (nlist i64) (nprobe i64) (rerank-k i64)) -> CompactVecIndex
-    (let* ((mc (metric-code metric))
-           (mode-c (mode-code-of mode))
-           (vs (prep-all mc data (fx- (len data) 1) nil))
-           (n (len vs))
-           (cb (code-bytes-of mode-c dim))
-           (rw (row-width dim))
-           (nl (imax 1 (imin 4096 (imin nlist (imax 1 n)))))
-           (tr (sample-vecs vs 8192))
-           (cents (train-cents tr nl dim rw))
-           (sqp (cond
-                  ((fx= mode-c 1) (train-sq8 tr dim))
-                  ((fx= mode-c 2) (train-sq2 tr cents nl dim rw))
-                  (t (cons (f32-vec-make 0 0.0) (f32-vec-make 0 0.0)))))
-           (asg (if (fx= nl 1) (i32-vec-make n 0)
-                  (assign-vec-loop (f64-zeros (fx+ nl 16)) cents nl dim rw vs 0 n
-                    (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make n 0))))
-           (offs (prefix-offs (count-lists asg 0 n (i64-vec-make nl 0)) 0 0 (i64-vec-make (fx+ nl 1) 0)))
-           (in-ids (ids-or-range ids n))
-           (placed (build-place-loop vs asg in-ids mode-c cents (car sqp) (cdr sqp) dim cb rw 0 n
-                     (copy-i64 offs 0 (i64-vec-make (fx+ nl 1) 0))
-                     (i64-vec-make n 0) (i32-vec-make n 0) (u8-vec-make (fx* n cb) 0))))
-      (make-compactvecindex metric mc mode mode-c dim cb n nl (imax 1 (imin nprobe nl)) (imax 1 rerank-k) rw
-        cents offs (placed-ids placed) (placed-rows placed) (placed-codes placed) (car sqp) (cdr sqp) 0 (u8-vec-make 0 0))))
+                      (nlist i64) (nprobe i64) (rerank-k i64)) -> (res/Result CompactVecIndex dbt/DbErr)
+    (let* ((n (len data))
+           (id-len (i64-vec-len ids)))
+      (cond
+        ((or (fx< dim 1) (fx> dim 65536)) (res/Err (dbt/DbErrRange "compact-build: dim out of range (1..65536)")))
+        ((or (fx< nlist 1) (fx< nprobe 1) (fx< rerank-k 1))
+         (res/Err (dbt/DbErrRange "compact-build: nlist, nprobe, and rerank-k must be >= 1")))
+        ((and (fx> id-len 0) (not (fx= id-len n)))
+         (res/Err (dbt/DbErrRange "compact-build: non-empty ids length does not match data length")))
+        ((not (data-dims-ok data dim 0))
+         (res/Err (dbt/DbErrRange "compact-build: vector dimension mismatch")))
+        (t
+         (let* ((mc (compact-metric-code metric))
+                (mode-c (compact-mode-code mode))
+                (vs (prep-all mc data (fx- n 1) nil))
+                (cb (compact-code-bytes mode-c dim))
+                (rw (compact-row-width dim))
+                (nl (imax 1 (imin 4096 (imin nlist (imax 1 n)))))
+                (tr (sample-vecs vs 8192))
+                (cents (compact-train-cents tr nl dim rw))
+                (sqp (cond
+                       ((fx= mode-c 1) (compact-train-sq8 tr dim))
+                       ((fx= mode-c 2) (compact-train-sq2 tr cents nl dim rw))
+                       (t (cons (f32-vec-make 0 0.0) (f32-vec-make 0 0.0)))))
+                (asg (if (fx= nl 1) (i32-vec-make n 0)
+                       (assign-vec-loop (compact-f64-zeros (fx+ nl 16)) cents nl dim rw vs 0 n
+                         (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make n 0))))
+                (offs (compact-prefix-offs (count-lists asg 0 n (i64-vec-make nl 0)) 0 0 (i64-vec-make (fx+ nl 1) 0)))
+                (in-ids (if (fx= id-len n) ids (i64-range n 0 (i64-vec-make n 0))))
+                (placed (build-place-loop vs asg in-ids mode-c cents (car sqp) (cdr sqp) dim cb rw 0 n
+                          (compact-copy-i64 offs 0 (i64-vec-make (fx+ nl 1) 0))
+                          (i64-vec-make n 0) (i32-vec-make n 0) (u8-vec-make (fx* n cb) 0))))
+           (res/Ok (make-compactvecindex metric mc mode mode-c dim cb n nl (imax 1 (imin nprobe nl))
+                     (imax 1 rerank-k) rw cents offs (placed-ids placed) (placed-rows placed) (placed-codes placed)
+                     (car sqp) (cdr sqp) 0 (u8-vec-make 0 0))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Inspection and tombstones (pure)
@@ -458,16 +487,18 @@
               (compactvecindex-sq-step ix) (fx+ nd 1) (u8-vec-set del0 p 1)))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 4. Pure quantized search (BQ1 Hamming & SQ8 ADC lookup table)
+  ;; 4. Pure quantized search (BQ1 Hamming, SQ2 & SQ8 ADC lookup tables; all 3 metrics)
   ;; ---------------------------------------------------------------------------
 
-  ;; Build 256-entry SQ8 ADC LUT for dimension d into lut[d*256 .. (d+1)*256).
+  ;; Build 256-entry SQ8 ADC LUT for dimension d into lut[d*256 .. (d+1)*256) honoring L2, Cosine, and IP.
+  ;; For Cosine (unit-normalized q, x), 1 - <q,x> = 0.5*||q-x||^2 avoids radial norm quantization bias.
   (def- sq8-lut-dim ((mc i64) (qd f64) (lo f64) (st f64) (base i64) (b i64) (lut !f64-vec)) -> !f64-vec
     (if (fx>= b 256) lut
       (let* ((x (f64+ lo (f64* (f64 b) st)))
-             (val (if (fx= mc 0)
-                    (let* ((df (f64- qd x))) (f64* df df))
-                    (f64- 0.0 (f64* qd x)))))
+             (val (cond
+                    ((fx= mc 0) (let* ((df (f64- qd x))) (f64* df df)))
+                    ((fx= mc 1) (let* ((df (f64- qd x))) (f64* 0.5 (f64* df df))))
+                    (t (f64- 0.0 (f64* qd x))))))
         (sq8-lut-dim mc qd lo st base (fx+ b 1) (f64-vec-set lut (fx+ base b) val)))))
 
   ;; Build full dim*256 SQ8 ADC LUT for prepared query q.
@@ -478,9 +509,14 @@
           (f32-vec-ref (compactvecindex-sq-lo ix) d) (f32-vec-ref (compactvecindex-sq-step ix) d)
           (fx* d 256) 0 lut))))
 
-  ;; Scalar residual L2 term for 2-bit level l (0..3) against query residual lane qd.
-  (def- sq2-term ((qd f64) (lo f64) (st f64) (l i64)) -> f64
-    (let* ((df (f64- qd (f64+ lo (f64* (f64 l) st))))) (f64* df df)))
+  ;; Scalar SQ2 term for 2-bit level l (0..3) at dim d: L2 uses (q[d]-c[d]-rhat)^2; Cosine (unit vectors) uses
+  ;; 0.5*(q[d]-c[d]-rhat)^2 (immune to radial quantization overshoot); IP uses -q[d]*(c[d]+rhat).
+  (def- sq2-term ((mc i64) (qd f64) (cd f64) (lo f64) (st f64) (l i64)) -> f64
+    (let* ((rhat (f64+ lo (f64* (f64 l) st))))
+      (cond
+        ((fx= mc 0) (let* ((df (f64- (f64- qd cd) rhat))) (f64* df df)))
+        ((fx= mc 1) (let* ((df (f64- (f64- qd cd) rhat))) (f64* 0.5 (f64* df df))))
+        (t (f64- 0.0 (f64* qd (f64+ cd rhat)))))))
 
   ;; Fill 256-entry SQ2 LUT for packed byte j (4 dims d0..d3) from precomputed 4x4 term table t16.
   (def- sq2-fill-256 ((t16 f64-vec) (base i64) (b i64) (lut !f64-vec)) -> !f64-vec
@@ -489,51 +525,66 @@
                       (f64+ (f64-vec-ref t16 (fx+ 8 (fxand (fxshr b 2) 3))) (f64-vec-ref t16 (fx+ 12 (fxand b 3)))))))
         (sq2-fill-256 t16 base (fx+ b 1) (f64-vec-set lut (fx+ base b) v)))))
 
-  ;; Fill 4 levels of dim d into t16[slot*4 .. slot*4+3].
-  (def- sq2-t4 ((qr f32-vec) (lo f32-vec) (st f32-vec) (dim i64) (d i64) (slot i64) (l i64) (t16 !f64-vec)) -> !f64-vec
+  ;; Fill 4 levels of dim d into t16[slot*4 .. slot*4+3] for centroid offset coff in cents under metric mc.
+  (def- sq2-t4 ((mc i64) (q f32-vec) (cents f32-vec) (coff i64) (lo f32-vec) (st f32-vec)
+                (dim i64) (d i64) (slot i64) (l i64) (t16 !f64-vec)) -> !f64-vec
     (if (fx>= l 4) t16
-      (let* ((v (if (fx< d dim) (sq2-term (f32-vec-ref qr d) (f32-vec-ref lo d) (f32-vec-ref st d) l) 0.0)))
-        (sq2-t4 qr lo st dim d slot (fx+ l 1) (f64-vec-set t16 (fx+ (fxshl slot 2) l) v)))))
+      (let* ((v (if (fx< d dim)
+                  (sq2-term mc (f32-vec-ref q d) (f32-vec-ref cents (fx+ coff d))
+                    (f32-vec-ref lo d) (f32-vec-ref st d) l)
+                  0.0)))
+        (sq2-t4 mc q cents coff lo st dim d slot (fx+ l 1) (f64-vec-set t16 (fx+ (fxshl slot 2) l) v)))))
 
-  ;; Build ceil(dim/4)*256 residual SQ2 ADC LUT for query residual qr.
-  (def- sq2-build-lut ((ix CompactVecIndex) (qr f32-vec) (j i64) (lut !f64-vec)) -> !f64-vec
+  ;; Build ceil(dim/4)*256 residual SQ2 ADC LUT for prepared query q against centroid c (honors L2, Cosine, IP).
+  (def- sq2-build-lut ((ix CompactVecIndex) (q f32-vec) (coff i64) (j i64) (lut !f64-vec)) -> !f64-vec
     (let* ((nb (compactvecindex-cb ix))
            (dim (compactvecindex-dim ix)))
       (if (fx>= j nb) lut
-        (let* ((d0 (fxshl j 2))
+        (let* ((mc (compactvecindex-mc ix))
+               (d0 (fxshl j 2))
+               (cents (compactvecindex-cents ix))
                (lo (compactvecindex-sq-lo ix))
                (st (compactvecindex-sq-step ix))
-               ((t0 !f64-vec) (sq2-t4 qr lo st dim d0 0 0 (f64-zeros 16)))
-               ((t1 !f64-vec) (sq2-t4 qr lo st dim (fx+ d0 1) 1 0 t0))
-               ((t2 !f64-vec) (sq2-t4 qr lo st dim (fx+ d0 2) 2 0 t1))
-               (t3 (sq2-t4 qr lo st dim (fx+ d0 3) 3 0 t2)))
-          (sq2-build-lut ix qr (fx+ j 1) (sq2-fill-256 t3 (fx* j 256) 0 lut))))))
+               ((t0 !f64-vec) (sq2-t4 mc q cents coff lo st dim d0 0 0 (compact-f64-zeros 16)))
+               ((t1 !f64-vec) (sq2-t4 mc q cents coff lo st dim (fx+ d0 1) 1 0 t0))
+               ((t2 !f64-vec) (sq2-t4 mc q cents coff lo st dim (fx+ d0 2) 2 0 t1))
+               (t3 (sq2-t4 mc q cents coff lo st dim (fx+ d0 3) 3 0 t2)))
+          (sq2-build-lut ix q coff (fx+ j 1) (sq2-fill-256 t3 (fx* j 256) 0 lut))))))
 
   ;; Build ADC LUT for SQ8 (empty for BQ1 and SQ2, since SQ2 builds a per-list residual LUT).
   (def- build-lut ((ix CompactVecIndex) (q f32-vec)) -> f64-vec
     (if (fx= (compactvecindex-mode-code ix) 1)
-      (sq8-build-lut ix q 0 (f64-zeros (fx* (compactvecindex-dim ix) 256)))
-      (f64-zeros 0)))
+      (sq8-build-lut ix q 0 (compact-f64-zeros (fx* (compactvecindex-dim ix) 256)))
+      (compact-f64-zeros 0)))
 
-  ;; Hamming scan of code rows start..end-1 (2048 at a time) merged into beam at beam-off, skipping tombstones.
-  (def- scan-ham ((s !f64-vec) (qc u8-vec) (codes u8-vec) (nb i64) (start i64) (end i64) (ei i32-vec) (del u8-vec))
-      -> !f64-vec
+  ;; Hamming scan of code rows start..end-1 (2048 at a time) merged into beam at bo, skipping tombstones.
+  (def- scan-ham ((s !f64-vec) (qc u8-vec) (codes u8-vec) (nb i64) (start i64) (end i64)
+                  (bo i64) (ei i32-vec) (del u8-vec)) -> !f64-vec
     (if (fx>= start end) s
       (let* ((cnt (imin (block-rows) (fx- end start)))
              ((s1 !f64-vec) (u8-vec-hamming-rows qc codes nb start cnt s)))
-        (scan-ham (f64-beam-merge s1 0 ei start cnt (beam-off) del) qc codes nb (fx+ start cnt) end ei del))))
+        (scan-ham (f64-beam-merge s1 0 ei start cnt bo del) qc codes nb (fx+ start cnt) end bo ei del))))
 
-  ;; SQ8 ADC scan of code rows start..end-1 (2048 at a time) merged into beam at beam-off, skipping tombstones.
-  (def- scan-sq8 ((s !f64-vec) (codes u8-vec) (dim i64) (lut f64-vec) (start i64) (end i64) (ei i32-vec) (del u8-vec))
-      -> !f64-vec
+  ;; SQ8/SQ2 ADC scan of code rows start..end-1 (2048 at a time) merged into beam at bo, skipping tombstones.
+  (def- scan-adc ((s !f64-vec) (codes u8-vec) (cb i64) (lut f64-vec) (start i64) (end i64)
+                  (bo i64) (ei i32-vec) (del u8-vec)) -> !f64-vec
     (if (fx>= start end) s
       (let* ((cnt (imin (block-rows) (fx- end start)))
-             ((s1 !f64-vec) (u8-vec-adc-rows codes dim lut start cnt s)))
-        (scan-sq8 (f64-beam-merge s1 0 ei start cnt (beam-off) del) codes dim lut (fx+ start cnt) end ei del))))
+             ((s1 !f64-vec) (u8-vec-adc-rows codes cb lut start cnt s)))
+        (scan-adc (f64-beam-merge s1 0 ei start cnt bo del) codes cb lut (fx+ start cnt) end bo ei del))))
 
-  ;; Scan probed lists j..np-1 (probe beam at pb) for BQ1 or SQ8 into coarse beam at beam-off.
-  (def- probe-lists ((s !f64-vec) (ix CompactVecIndex) (q f32-vec) (lut f64-vec) (pb i64) (j i64) (np i64)
-                     (ei i32-vec)) -> !f64-vec
+  ;; Encode BQ1 query bits for centroid offset coff: L2/Cosine compare q against centroid c (sign(q-c));
+  ;; Inner Product compares q against zero (sign(q)), since maximizing <q, x-c> aligns sign(x-c) with sign(q).
+  (def- bq1-query-code ((ix CompactVecIndex) (q f32-vec) (coff i64)) -> u8-vec
+    (let* ((nb (compactvecindex-cb ix))
+           (dim (compactvecindex-dim ix)))
+      (if (fx= (compactvecindex-mc ix) 2)
+        (compact-bq1-encode-at q (f32-vec-make dim 0.0) 0 dim nb 0 0 (u8-vec-make nb 0))
+        (compact-bq1-encode-at q (compactvecindex-cents ix) coff dim nb 0 0 (u8-vec-make nb 0)))))
+
+  ;; Scan probed lists j..np-1 (probe beam at pb) for BQ1, SQ8, or SQ2 into coarse beam at bo.
+  (def- probe-lists ((s !f64-vec) (ix CompactVecIndex) (q f32-vec) (lut f64-vec) (bo i64) (pb i64) (j i64)
+                     (np i64) (ei i32-vec)) -> !f64-vec
     (let* ((o (fx+ pb (fx+ 4 (fx* 2 j)))))
       (if (or (fx>= j np) (not (f64< (f64-vec-ref s o) 1.0e299))) s
         (let* ((c (f64->int (f64-vec-ref s (fx+ o 1))))
@@ -544,101 +595,115 @@
           (cond
             ((fx= (compactvecindex-mode-code ix) 0)
              (let* ((nb (compactvecindex-cb ix))
-                    (qc (bq1-encode-at q (compactvecindex-cents ix) (fx* c (compactvecindex-rw ix))
-                          (compactvecindex-dim ix) nb 0 0 (u8-vec-make nb 0)))
-                    ((s1 !f64-vec) (scan-ham s qc (compactvecindex-codes ix) nb lo hi ei del)))
-               (probe-lists s1 ix q lut pb (fx+ j 1) np ei)))
+                    (qc (bq1-query-code ix q (fx* c (compactvecindex-rw ix))))
+                    ((s1 !f64-vec) (scan-ham s qc (compactvecindex-codes ix) nb lo hi bo ei del)))
+               (probe-lists s1 ix q lut bo pb (fx+ j 1) np ei)))
             ((fx= (compactvecindex-mode-code ix) 1)
-             (let* (((s1 !f64-vec) (scan-sq8 s (compactvecindex-codes ix) (compactvecindex-cb ix) lut lo hi ei del)))
-               (probe-lists s1 ix q lut pb (fx+ j 1) np ei)))
+             (let* (((s1 !f64-vec) (scan-adc s (compactvecindex-codes ix) (compactvecindex-cb ix) lut lo hi bo ei del)))
+               (probe-lists s1 ix q lut bo pb (fx+ j 1) np ei)))
             (t
-             (let* ((qres (vec-sub q (cent-vec (compactvecindex-cents ix) c (compactvecindex-dim ix)
-                                       (compactvecindex-rw ix))))
-                    (plut (sq2-build-lut ix qres 0 (f64-zeros (fx* (compactvecindex-cb ix) 256))))
-                    ((s1 !f64-vec) (scan-sq8 s (compactvecindex-codes ix) (compactvecindex-cb ix) plut lo hi ei del)))
-               (probe-lists s1 ix q lut pb (fx+ j 1) np ei))))))))
+             (let* ((plut (sq2-build-lut ix q (fx* c (compactvecindex-rw ix)) 0
+                            (compact-f64-zeros (fx* (compactvecindex-cb ix) 256))))
+                    ((s1 !f64-vec) (scan-adc s (compactvecindex-codes ix) (compactvecindex-cb ix) plut lo hi bo ei del)))
+               (probe-lists s1 ix q lut bo pb (fx+ j 1) np ei))))))))
 
-  ;; Run coarse scan for one prepared query q into sorted beam at beam-off (top r live positions).
-  (def- coarse-run ((s !f64-vec) (ix CompactVecIndex) (q f32-vec) (lut f64-vec) (r i64) (pb i64)
+  ;; Run coarse scan for one prepared query q into sorted beam at dynamic offset bo (top r live positions).
+  (def- coarse-run ((s !f64-vec) (ix CompactVecIndex) (q f32-vec) (lut f64-vec) (r i64) (bo i64) (pb i64)
                     (ei i32-vec) (eu u8-vec)) -> !f64-vec
     (let* ((nl (compactvecindex-nlist ix))
            (np (compactvecindex-nprobe ix))
-           (bo (beam-off))
            ((s0 !f64-vec) (f64-beam-reset (f64-beam-reset s bo r 0) pb np 0)))
       (if (fx= nl 1)
         (let* ((del (compactvecindex-deleted ix))
-               ((s1 !f64-vec) (cond
-                                ((fx= (compactvecindex-mode-code ix) 0)
-                                 (let* ((nb (compactvecindex-cb ix))
-                                        (qc (bq1-encode-at q (compactvecindex-cents ix) 0 (compactvecindex-dim ix)
-                                              nb 0 0 (u8-vec-make nb 0))))
-                                   (scan-ham s0 qc (compactvecindex-codes ix) nb 0 (compactvecindex-n ix) ei del)))
-                                ((fx= (compactvecindex-mode-code ix) 1)
-                                 (scan-sq8 s0 (compactvecindex-codes ix) (compactvecindex-cb ix) lut 0
-                                   (compactvecindex-n ix) ei del))
-                                (t
-                                 (let* ((qres (vec-sub q (cent-vec (compactvecindex-cents ix) 0
-                                                           (compactvecindex-dim ix) (compactvecindex-rw ix))))
-                                        (plut (sq2-build-lut ix qres 0 (f64-zeros (fx* (compactvecindex-cb ix) 256)))))
-                                   (scan-sq8 s0 (compactvecindex-codes ix) (compactvecindex-cb ix) plut 0
-                                     (compactvecindex-n ix) ei del))))))
+               ((s1 !f64-vec)
+                (cond
+                  ((fx= (compactvecindex-mode-code ix) 0)
+                   (let* ((nb (compactvecindex-cb ix))
+                          (qc (bq1-query-code ix q 0)))
+                     (scan-ham s0 qc (compactvecindex-codes ix) nb 0 (compactvecindex-n ix) bo ei del)))
+                  ((fx= (compactvecindex-mode-code ix) 1)
+                   (scan-adc s0 (compactvecindex-codes ix) (compactvecindex-cb ix) lut 0
+                     (compactvecindex-n ix) bo ei del))
+                  (t
+                   (let* ((plut (sq2-build-lut ix q 0 0 (compact-f64-zeros (fx* (compactvecindex-cb ix) 256)))))
+                     (scan-adc s0 (compactvecindex-codes ix) (compactvecindex-cb ix) plut 0
+                       (compactvecindex-n ix) bo ei del))))))
           (f64-beam-sort s1 bo r))
         (let* ((rw (compactvecindex-rw ix))
-               (qf (qform-vec 0 q (compactvecindex-dim ix) rw))
+               (probe-mc (if (fx= (compactvecindex-mc ix) 2) 2 0))
+               (qf (compact-qform-vec probe-mc q (compactvecindex-dim ix) rw))
                ((s1 !f64-vec) (f32-vec-dot-rows qf (compactvecindex-cents ix) rw rw 0 nl s0))
                ((s2 !f64-vec) (f64-beam-sort (f64-beam-merge s1 0 ei 0 nl pb eu) pb np)))
-          (f64-beam-sort (probe-lists s2 ix q lut pb 0 np ei) bo r)))))
+          (f64-beam-sort (probe-lists s2 ix q lut bo pb 0 np ei) bo r)))))
 
-  ;; Scratch size required for coarse scan of r candidates with nlist centroids and nprobe lists.
-  (def- scratch-len ((r i64) (np i64)) -> i64 (fx+ (fx+ (beam-off) 8) (fx* 2 (fx+ r np))))
-
-  ;; Probe beam offset after coarse beam of width r.
-  (def- probe-off ((r i64)) -> i64 (fx+ (fx+ (beam-off) 4) (fx* 2 r)))
-
-  ;; Extract top-k (external id . quantized score) from sorted coarse beam.
-  (def- coarse-pairs ((ix CompactVecIndex) (s f64-vec) (j i64) (k i64) (acc (list (pair i64 f64))))
+  ;; Extract top-k (external id . quantized score) from sorted coarse beam at offset bo.
+  (def- coarse-pairs ((ix CompactVecIndex) (s f64-vec) (bo i64) (j i64) (k i64) (acc (list (pair i64 f64))))
       -> (list (pair i64 f64))
-    (let* ((o (fx+ (beam-off) (fx+ 4 (fx* 2 j)))))
+    (let* ((o (fx+ bo (fx+ 4 (fx* 2 j)))))
       (if (or (fx>= j k) (not (f64< (f64-vec-ref s o) 1.0e299))) (reverse acc)
         (let* ((p (f64->int (f64-vec-ref s (fx+ o 1))))
-               (d0 (f64-vec-ref s o))
-               (d (if (and (fx= (compactvecindex-mode-code ix) 1) (fx= (compactvecindex-mc ix) 1)) (f64+ 1.0 d0) d0)))
-          (coarse-pairs ix s (fx+ j 1) k (cons (cons (i64-vec-ref (compactvecindex-ids ix) p) d) acc))))))
+               (d (f64-vec-ref s o)))
+          (coarse-pairs ix s bo (fx+ j 1) k (cons (cons (i64-vec-ref (compactvecindex-ids ix) p) d) acc))))))
 
   ;; Pure quantized search (--caps none): top-k (external id . quantized distance) ascending, skipping tombstones.
   (def compact-search ((ix CompactVecIndex) (query f32-vec) (k i64)) -> (list (pair i64 f64))
-    (if (or (fx<= k 0) (fx= (compact-count ix) 0) (not (query-ok query (compactvecindex-dim ix)))) nil
-      (let* ((q (prep (compactvecindex-mc ix) query))
+    (if (or (fx<= k 0) (fx= (compact-count ix) 0) (not (compact-query-ok query (compactvecindex-dim ix)))) nil
+      (let* ((q (compact-prep (compactvecindex-mc ix) query))
              (kk (imin k (compact-count ix)))
+             (nl (compactvecindex-nlist ix))
              (np (compactvecindex-nprobe ix))
-             (pb (probe-off kk))
+             (bo (beam-off-for nl))
+             (pb (probe-off-for nl kk))
              (lut (build-lut ix q))
-             (s1 (coarse-run (f64-zeros (scratch-len kk np)) ix q lut kk pb
+             (s1 (coarse-run (compact-f64-zeros (scratch-len-for nl kk np)) ix q lut kk bo pb
                    (i32-vec-make 0 0) (u8-vec-make 0 0))))
-        (coarse-pairs ix s1 0 kk nil))))
+        (coarse-pairs ix s1 bo 0 kk nil))))
 
-  ;; Emit top-k external ids from sorted coarse beam into out[i*k..], then continue batch search.
-  (def- emit-ids-next ((ix CompactVecIndex) (qs (vec f32-vec)) (k i64) (kk i64) (pb i64) (i i64) (j i64)
-                       (s !f64-vec) (lut-sz i64) (ei i32-vec) (eu u8-vec) (out !i64-vec)) -> i64-vec
-    (let* ((o (fx+ (beam-off) (fx+ 4 (fx* 2 j)))))
+  ;; Copy top-r candidate positions from sorted coarse beam at bo into i32-vec out.
+  (def- emit-one-pos ((s f64-vec) (bo i64) (j i64) (rr i64) (out !i32-vec)) -> i32-vec
+    (let* ((o (fx+ bo (fx+ 4 (fx* 2 j)))))
+      (if (or (fx>= j rr) (not (f64< (f64-vec-ref s o) 1.0e299))) out
+        (emit-one-pos s bo (fx+ j 1) rr (i32-vec-set out j (f64->int (f64-vec-ref s (fx+ o 1))))))))
+
+  ;; Pure single-query coarse candidate scan (--caps none): returns r list positions (-1 padded).
+  (def compact-coarse-one ((ix CompactVecIndex) (query f32-vec) (r i64)) -> i32-vec
+    (let* ((r0 (imax 0 r))
+           (live-n (compact-count ix)))
+      (if (or (fx= r0 0) (fx= live-n 0) (not (compact-query-ok query (compactvecindex-dim ix))))
+        (i32-vec-make r0 -1)
+        (let* ((rr (imin r0 live-n))
+               (nl (compactvecindex-nlist ix))
+               (np (compactvecindex-nprobe ix))
+               (bo (beam-off-for nl))
+               (pb (probe-off-for nl rr))
+               (q (compact-prep (compactvecindex-mc ix) query))
+               (lut (build-lut ix q))
+               (s1 (coarse-run (compact-f64-zeros (scratch-len-for nl rr np)) ix q lut rr bo pb
+                     (i32-vec-make 0 0) (u8-vec-make 0 0))))
+          (emit-one-pos s1 bo 0 rr (i32-vec-make r0 -1))))))
+
+  ;; Emit top-k external ids from sorted coarse beam at bo into out[i*k..], then continue batch search.
+  (def- emit-ids-next ((ix CompactVecIndex) (qs (vec f32-vec)) (k i64) (kk i64) (bo i64) (pb i64) (i i64) (j i64)
+                       (s !f64-vec) (ei i32-vec) (eu u8-vec) (out !i64-vec)) -> i64-vec
+    (let* ((o (fx+ bo (fx+ 4 (fx* 2 j)))))
       (if (or (fx>= j kk) (not (f64< (f64-vec-ref s o) 1.0e299)))
-        (batch-search-loop ix qs k kk pb (fx+ i 1) s lut-sz ei eu out)
+        (batch-search-loop ix qs k kk bo pb (fx+ i 1) s ei eu out)
         (let* ((p (f64->int (f64-vec-ref s (fx+ o 1))))
                (ext (i64-vec-ref (compactvecindex-ids ix) p)))
-          (emit-ids-next ix qs k kk pb i (fx+ j 1) s lut-sz ei eu (i64-vec-set out (fx+ (fx* i k) j) ext))))))
+          (emit-ids-next ix qs k kk bo pb i (fx+ j 1) s ei eu (i64-vec-set out (fx+ (fx* i k) j) ext))))))
 
   ;; Pure batch quantized search loop reusing one scratch across queries.
-  (def- batch-search-loop ((ix CompactVecIndex) (qs (vec f32-vec)) (k i64) (kk i64) (pb i64) (i i64)
-                           (s !f64-vec) (lut-sz i64) (ei i32-vec) (eu u8-vec) (out !i64-vec)) -> i64-vec
+  (def- batch-search-loop ((ix CompactVecIndex) (qs (vec f32-vec)) (k i64) (kk i64) (bo i64) (pb i64) (i i64)
+                           (s !f64-vec) (ei i32-vec) (eu u8-vec) (out !i64-vec)) -> i64-vec
     (cond
       ((fx>= i (len qs)) out)
-      ((not (query-ok (vec-ref qs i) (compactvecindex-dim ix)))
-       (batch-search-loop ix qs k kk pb (fx+ i 1) s lut-sz ei eu out))
+      ((not (compact-query-ok (vec-ref qs i) (compactvecindex-dim ix)))
+       (batch-search-loop ix qs k kk bo pb (fx+ i 1) s ei eu out))
       (t
-       (let* ((q (prep (compactvecindex-mc ix) (vec-ref qs i)))
+       (let* ((q (compact-prep (compactvecindex-mc ix) (vec-ref qs i)))
               (lut (build-lut ix q))
-              ((s1 !f64-vec) (coarse-run s ix q lut kk pb ei eu)))
-         (emit-ids-next ix qs k kk pb i 0 s1 lut-sz ei eu out)))))
+              ((s1 !f64-vec) (coarse-run s ix q lut kk bo pb ei eu)))
+         (emit-ids-next ix qs k kk bo pb i 0 s1 ei eu out)))))
 
   ;; Pure batch quantized search (--caps none): nq*k external ids, row-major and -1 padded.
   (def compact-search-batch ((ix CompactVecIndex) (qs (vec f32-vec)) (k i64)) -> i64-vec
@@ -647,33 +712,34 @@
            (live-n (compact-count ix)))
       (if (or (fx= kk0 0) (fx= nq 0) (fx= live-n 0)) (i64-vec-make (fx* nq kk0) -1)
         (let* ((kk (imin kk0 live-n))
+               (nl (compactvecindex-nlist ix))
                (np (compactvecindex-nprobe ix))
-               (lut-sz (if (fx= (compactvecindex-mode-code ix) 1) (fx* (compactvecindex-dim ix) 256) 0)))
-          (batch-search-loop ix qs kk0 kk (probe-off kk) 0
-            (f64-zeros (scratch-len kk np)) lut-sz
+               (bo (beam-off-for nl)))
+          (batch-search-loop ix qs kk0 kk bo (probe-off-for nl kk) 0
+            (compact-f64-zeros (scratch-len-for nl kk np))
             (i32-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make (fx* nq kk0) -1))))))
 
-  ;; Emit top-r candidate positions from sorted coarse beam into out[i*r..], then continue coarse batch loop.
-  (def- emit-pos-next ((ix CompactVecIndex) (qs (vec f32-vec)) (r i64) (rr i64) (pb i64) (i i64) (j i64)
-                       (s !f64-vec) (lut-sz i64) (ei i32-vec) (eu u8-vec) (out !i32-vec)) -> i32-vec
-    (let* ((o (fx+ (beam-off) (fx+ 4 (fx* 2 j)))))
+  ;; Emit top-r candidate positions from sorted coarse beam at bo into out[i*r..], then continue coarse batch loop.
+  (def- emit-pos-next ((ix CompactVecIndex) (qs (vec f32-vec)) (r i64) (rr i64) (bo i64) (pb i64) (i i64) (j i64)
+                       (s !f64-vec) (ei i32-vec) (eu u8-vec) (out !i32-vec)) -> i32-vec
+    (let* ((o (fx+ bo (fx+ 4 (fx* 2 j)))))
       (if (or (fx>= j rr) (not (f64< (f64-vec-ref s o) 1.0e299)))
-        (coarse-batch-loop ix qs r rr pb (fx+ i 1) s lut-sz ei eu out)
+        (coarse-batch-loop ix qs r rr bo pb (fx+ i 1) s ei eu out)
         (let* ((p (f64->int (f64-vec-ref s (fx+ o 1)))))
-          (emit-pos-next ix qs r rr pb i (fx+ j 1) s lut-sz ei eu (i32-vec-set out (fx+ (fx* i r) j) p))))))
+          (emit-pos-next ix qs r rr bo pb i (fx+ j 1) s ei eu (i32-vec-set out (fx+ (fx* i r) j) p))))))
 
   ;; Pure coarse candidate batch loop (returns list positions for external or parallel reranking).
-  (def- coarse-batch-loop ((ix CompactVecIndex) (qs (vec f32-vec)) (r i64) (rr i64) (pb i64) (i i64)
-                          (s !f64-vec) (lut-sz i64) (ei i32-vec) (eu u8-vec) (out !i32-vec)) -> i32-vec
+  (def- coarse-batch-loop ((ix CompactVecIndex) (qs (vec f32-vec)) (r i64) (rr i64) (bo i64) (pb i64) (i i64)
+                          (s !f64-vec) (ei i32-vec) (eu u8-vec) (out !i32-vec)) -> i32-vec
     (cond
       ((fx>= i (len qs)) out)
-      ((not (query-ok (vec-ref qs i) (compactvecindex-dim ix)))
-       (coarse-batch-loop ix qs r rr pb (fx+ i 1) s lut-sz ei eu out))
+      ((not (compact-query-ok (vec-ref qs i) (compactvecindex-dim ix)))
+       (coarse-batch-loop ix qs r rr bo pb (fx+ i 1) s ei eu out))
       (t
-       (let* ((q (prep (compactvecindex-mc ix) (vec-ref qs i)))
+       (let* ((q (compact-prep (compactvecindex-mc ix) (vec-ref qs i)))
               (lut (build-lut ix q))
-              ((s1 !f64-vec) (coarse-run s ix q lut rr pb ei eu)))
-         (emit-pos-next ix qs r rr pb i 0 s1 lut-sz ei eu out)))))
+              ((s1 !f64-vec) (coarse-run s ix q lut rr bo pb ei eu)))
+         (emit-pos-next ix qs r rr bo pb i 0 s1 ei eu out)))))
 
   ;; Pure batch coarse candidate scan (--caps none, pmap-safe): nq*r list positions, row-major and -1 padded.
   (def compact-coarse-batch ((ix CompactVecIndex) (qs (vec f32-vec)) (r i64)) -> i32-vec
@@ -682,10 +748,11 @@
            (live-n (compact-count ix)))
       (if (or (fx= r0 0) (fx= nq 0) (fx= live-n 0)) (i32-vec-make (fx* nq r0) -1)
         (let* ((rr (imin r0 live-n))
+               (nl (compactvecindex-nlist ix))
                (np (compactvecindex-nprobe ix))
-               (lut-sz (if (fx= (compactvecindex-mode-code ix) 1) (fx* (compactvecindex-dim ix) 256) 0)))
-          (coarse-batch-loop ix qs r0 rr (probe-off rr) 0
-            (f64-zeros (scratch-len rr np)) lut-sz
+               (bo (beam-off-for nl)))
+          (coarse-batch-loop ix qs r0 rr bo (probe-off-for nl rr) 0
+            (compact-f64-zeros (scratch-len-for nl rr np))
             (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make (fx* nq r0) -1))))))
 
   ;; ---------------------------------------------------------------------------
@@ -774,8 +841,8 @@
   ;; Decode and validate AV1M v1 payload sections after header checks.
   (def- decode-body ((b str) (mc i64) (mode-c i64) (dim i64) (n i64) (nl i64) (np i64) (rr i64) (nd i64))
       -> (res/Result CompactVecIndex dbt/DbErr)
-    (let* ((cb (code-bytes-of mode-c dim))
-           (rw (row-width dim))
+    (let* ((cb (compact-code-bytes mode-c dim))
+           (rw (compact-row-width dim))
            (sq-lo-n (if (fx> mode-c 0) dim 0))
            (sq-st-n (if (fx> mode-c 0) dim 0))
            (del-n (if (fx> nd 0) n 0))
@@ -800,299 +867,4 @@
             ((and (fx> nd 0) (not (fx= (del-count-ok del 0 n 0) nd))) (res/Err (corrupt "bad tombstone count")))
             (t (res/Ok (make-compactvecindex (metric-of mc) mc (mode-of mode-c) mode-c dim cb n nl np rr rw
                          (bytes-to-f32-vec b o1 (fx* nl rw)) offs ids drows (u8-slice b o5 o6)
-                         (bytes-to-f32-vec b o6 sq-lo-n) (bytes-to-f32-vec b o7 sq-st-n) nd del))))))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; 6. Streaming 2-pass disk build (!fs / !fs-ro) for 1M+ vectors in < 250 MiB RAM
-  ;; ---------------------------------------------------------------------------
-
-  ;; Write all bytes of str data at offset off of fd, retrying short writes; returns 0 or negative errno.
-  (def- pwrite-all ((fd i64) (data str) (off i64) (pos i64) (rem i64)) -> i64 !fs
-    (if (fx<= rem 0) 0
-      (let* ((w (fd-pwrite fd (if (fx= pos 0) data (sub data pos (fx+ pos rem))) (fx+ off pos))))
-        (if (fx<= w 0) (if (fx< w 0) w -5) (pwrite-all fd data off (fx+ pos w) (fx- rem w))))))
-
-  ;; Write a chunk of f32-vecs sequentially to a raw .f32 file starting at row row-start.
-  (def compact-f32-write-chunk ((fd i64) (row-start i64) (dim i64) (chunk (vec f32-vec))) -> i64 !fs
-    (let* ((bs (bytes-concat (chunk-bytes chunk dim (fx- (len chunk) 1) nil))))
-      (pwrite-all fd bs (fx* row-start (fx* dim 4)) 0 (len bs))))
-
-  ;; Collect raw f32 byte strings of chunk[i..0] in order.
-  (def- chunk-bytes ((chunk (vec f32-vec)) (dim i64) (i i64) (acc (list str))) -> (list str)
-    (if (fx< i 0) acc (chunk-bytes chunk dim (fx- i 1) (cons (bytes-from-tvec (vec-ref chunk i) 0 dim) acc))))
-
-  ;; Read cnt raw f32 vectors of length dim from fd starting at row r0 into a single f32-vec slab.
-  (def- read-f32-chunk ((fd i64) (r0 i64) (cnt i64) (dim i64)) -> f32-vec !fs-ro
-    (let* ((nbytes (fx* cnt (fx* dim 4)))
-           (buf (fd-pread-u8 fd nbytes (fx* r0 (fx* dim 4)))))
-      (if (fx< (u8-vec-len buf) nbytes) (f32-vec-make 0 0.0)
-        (bytes-to-f32-vec buf 0 (fx* cnt dim)))))
-
-  ;; Read one vector at row r from raw .f32 fd via fd-pread-u8 (zero RSS mapping overhead).
-  (def- read-f32-one ((fd i64) (r i64) (dim i64)) -> f32-vec !fs-ro
-    (let* ((nb (fx* dim 4))
-           (buf (fd-pread-u8 fd nb (fx* r nb))))
-      (if (fx< (u8-vec-len buf) nb) (f32-vec-make 0 0.0) (bytes-to-f32-vec buf 0 dim))))
-
-  ;; Read up to cap strided sample vectors from raw .f32 fd for coarse centroid + SQ8 training.
-  (def- sample-from-fd ((fd i64) (mc i64) (dim i64) (n i64) (step i64) (i i64) (acc (list f32-vec)))
-      -> (vec f32-vec) !fs-ro
-    (if (fx>= i n) (apply vec (reverse acc))
-      (sample-from-fd fd mc dim n step (fx+ i step) (cons (prep mc (read-f32-one fd i dim)) acc))))
-
-  ;; Assign chunk vectors slab[j*dim..] into asg[r0+j] and cnts[c], then tail-call stream-pass1 for the next chunk.
-  (def- assign-slab-loop ((fd i64) (slab f32-vec) (mc i64) (cents f32-vec) (nl i64) (dim i64) (rw i64)
-                          (r0 i64) (j i64) (cnt i64) (n i64) (s !f64-vec) (ei i32-vec) (eu u8-vec)
-                          (asg !i32-vec) (cnts !i64-vec)) -> (pair i32-vec i64-vec) !fs-ro
-    (if (fx>= j cnt)
-      (stream-pass1 fd mc cents nl dim rw (fx+ r0 cnt) n s ei eu asg cnts)
-      (let* ((v (prep mc (bytes-to-f32-vec (bytes-from-tvec slab (fx* j dim) dim) 0 dim)))
-             (qf (qform-vec 0 v dim rw))
-             (bo (fx+ nl 4))
-             ((s1 !f64-vec) (f32-vec-dot-rows qf cents rw rw 0 nl s))
-             ((s2 !f64-vec) (f64-beam-merge (f64-beam-reset s1 bo 1 0) 0 ei 0 nl bo eu))
-             (cid (imax 0 (imin (fx- nl 1) (f64->int (f64-vec-ref s2 (fx+ bo 5))))))
-             (oldc (i64-vec-ref cnts cid)))
-        (assign-slab-loop fd slab mc cents nl dim rw r0 (fx+ j 1) cnt n s2 ei eu
-          (i32-vec-set asg (fx+ r0 j) cid) (i64-vec-set cnts cid (fx+ oldc 1))))))
-
-  ;; Pass 1 over raw .f32 fd in 512-vector chunks (stays inside nursery, avoiding major GC oldgen doubling).
-  (def- stream-pass1 ((fd i64) (mc i64) (cents f32-vec) (nl i64) (dim i64) (rw i64) (r0 i64) (n i64)
-                      (s !f64-vec) (ei i32-vec) (eu u8-vec) (asg !i32-vec) (cnts !i64-vec))
-      -> (pair i32-vec i64-vec) !fs-ro
-    (if (fx>= r0 n) (cons asg cnts)
-      (let* ((cnt (imin 512 (fx- n r0)))
-             (slab (read-f32-chunk fd r0 cnt dim)))
-        (assign-slab-loop fd slab mc cents nl dim rw r0 0 cnt n s ei eu asg cnts))))
-
-  ;; Encode chunk slab[j*dim..] in-place into final IVF-ordered codes/ids/disk-rows, then tail-call stream-pass2.
-  (def- encode-slab-loop ((fd i64) (slab f32-vec) (mc i64) (mode-c i64) (asg i32-vec) (cents f32-vec)
-                          (sq-lo f32-vec) (sq-step f32-vec) (dim i64) (cb i64) (rw i64)
-                          (r0 i64) (j i64) (cnt i64) (n i64)
-                          (cur !i64-vec) (out-ids !i64-vec) (out-rows !i32-vec) (codes !u8-vec))
-      -> Placed !fs-ro
-    (if (fx>= j cnt)
-      (stream-pass2 fd mc mode-c asg cents sq-lo sq-step dim cb rw (fx+ r0 cnt) n cur out-ids out-rows codes)
-      (let* ((row (fx+ r0 j))
-             (c (i32-vec-ref asg row))
-             (p (i64-vec-ref cur c))
-             ((codes1 !u8-vec)
-              (if (and (fx= mode-c 1) (not (fx= mc 1)))
-                (sq8-encode-slab slab (fx* j dim) sq-lo sq-step dim 0 (fx* p cb) codes)
-                (let* ((v (prep mc (bytes-to-f32-vec (bytes-from-tvec slab (fx* j dim) dim) 0 dim))))
-                  (cond
-                    ((fx= mode-c 0) (bq1-encode-at v cents (fx* c rw) dim cb 0 (fx* p cb) codes))
-                    ((fx= mode-c 1) (sq8-encode-at v sq-lo sq-step dim 0 (fx* p cb) codes))
-                    (t (sq2-encode-at (vec-sub v (cent-vec cents c dim rw)) sq-lo sq-step dim cb 0
-                         (fx* p cb) codes)))))))
-        (encode-slab-loop fd slab mc mode-c asg cents sq-lo sq-step dim cb rw r0 (fx+ j 1) cnt n
-          (i64-vec-set cur c (fx+ p 1))
-          (i64-vec-set out-ids p row)
-          (i32-vec-set out-rows p row)
-          codes1))))
-
-  ;; Pass 2 over raw .f32 fd in 512-vector chunks (stays inside nursery, keeping Peak VmHWM < 250 MiB at 1M x 128-d).
-  (def- stream-pass2 ((fd i64) (mc i64) (mode-c i64) (asg i32-vec) (cents f32-vec)
-                      (sq-lo f32-vec) (sq-step f32-vec) (dim i64) (cb i64) (rw i64) (r0 i64) (n i64)
-                      (cur !i64-vec) (out-ids !i64-vec) (out-rows !i32-vec) (codes !u8-vec))
-      -> Placed !fs-ro
-    (if (fx>= r0 n) (make-placed out-ids out-rows codes)
-      (let* ((cnt (imin 512 (fx- n r0)))
-             (slab (read-f32-chunk fd r0 cnt dim)))
-        (encode-slab-loop fd slab mc mode-c asg cents sq-lo sq-step dim cb rw r0 0 cnt n
-          cur out-ids out-rows codes))))
-
-  ;; Build a CompactVecIndex directly from a raw .f32 file using 2-pass streaming (peak RAM < 200 MiB at 1M x 128-d).
-  (def compact-build-from-f32-file ((path str) (metric vec/VecDist) (mode CompactMode) (dim i64) (n i64)
-                                    (nlist i64) (nprobe i64) (rerank-k i64))
-      -> (res/Result CompactVecIndex dbt/DbErr) (!fs !fs-ro)
-    (let* ((fd (fd-open path 0 0)))
-      (if (fx< fd 0) (res/Err (corrupt (cat "cannot open f32 file: " path)))
-        (let* ((sz (fd-size fd))
-               (need (fx* n (fx* dim 4))))
-          (if (or (fx< dim 1) (fx< n 0) (fx< sz need))
-            (let* ((_ (fd-close fd))) (res/Err (corrupt "f32 file shorter than n*dim*4")))
-            (let* ((mc (metric-code metric))
-                   (mode-c (mode-code-of mode))
-                   (cb (code-bytes-of mode-c dim))
-                   (rw (row-width dim))
-                   (nl (imax 1 (imin 4096 (imin nlist (imax 1 n)))))
-                   (step (imax 1 (fx/ n 8192)))
-                   (tr (sample-from-fd fd mc dim n step 0 nil))
-                   (cents (train-cents tr nl dim rw))
-                   (sqp (cond
-                          ((fx= mode-c 1) (train-sq8 tr dim))
-                          ((fx= mode-c 2) (train-sq2 tr cents nl dim rw))
-                          (t (cons (f32-vec-make 0 0.0) (f32-vec-make 0 0.0)))))
-                   (p1 (if (fx= nl 1) (cons (i32-vec-make n 0) (i64-vec-make 1 n))
-                         (stream-pass1 fd mc cents nl dim rw 0 n (f64-zeros (fx+ nl 16))
-                           (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make n 0) (i64-vec-make nl 0))))
-                   (offs (prefix-offs (cdr p1) 0 0 (i64-vec-make (fx+ nl 1) 0)))
-                   (p2 (stream-pass2 fd mc mode-c (car p1) cents (car sqp) (cdr sqp) dim cb rw 0 n
-                         (copy-i64 offs 0 (i64-vec-make (fx+ nl 1) 0))
-                         (i64-vec-make n 0) (i32-vec-make n 0) (u8-vec-make (fx* n cb) 0)))
-                   (_ (fd-close fd)))
-              (res/Ok (make-compactvecindex metric mc mode mode-c dim cb n nl (imax 1 (imin nprobe nl))
-                        (imax 1 rerank-k) rw cents offs (placed-ids p2) (placed-rows p2) (placed-codes p2)
-                        (car sqp) (cdr sqp) 0 (u8-vec-make 0 0)))))))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; 7. Disk (fd-pread-u8) and Mmap (fd-mmap-read-f32-vec) exact f32 reranking
-  ;; ---------------------------------------------------------------------------
-
-  ;; Insert (ext-id . exact-dist) into ascending list xs, keeping at most k items.
-  (def- ins-topk ((item (pair i64 f64)) (xs (list (pair i64 f64))) (k i64)) -> (list (pair i64 f64))
-    (cond
-      ((fx<= k 0) nil)
-      ((null xs) (list item))
-      ((f64< (cdr item) (cdr (car xs))) (cons item (take-pairs xs (fx- k 1))))
-      (t (cons (car xs) (ins-topk item (cdr xs) (fx- k 1))))))
-
-  ;; First k pairs of xs.
-  (def- take-pairs ((xs (list (pair i64 f64))) (k i64)) -> (list (pair i64 f64))
-    (if (or (null xs) (fx<= k 0)) nil (cons (car xs) (take-pairs (cdr xs) (fx- k 1)))))
-
-  ;; Rerank candidates from sorted coarse beam via fd-pread-u8 (zero RSS bloat).
-  (def- rerank-disk-beam ((ix CompactVecIndex) (fd i64) (q f32-vec) (qc f64) (s f64-vec)
-                          (j i64) (r i64) (k i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64)) !fs-ro
-    (let* ((o (fx+ (beam-off) (fx+ 4 (fx* 2 j)))))
-      (if (or (fx>= j r) (not (f64< (f64-vec-ref s o) 1.0e299))) acc
-        (let* ((p (f64->int (f64-vec-ref s (fx+ o 1))))
-               (row (i32-vec-ref (compactvecindex-disk-rows ix) p))
-               (v (prep (compactvecindex-mc ix) (read-f32-one fd row (compactvecindex-dim ix))))
-               (d (if (fx= (f32-vec-len v) (compactvecindex-dim ix)) (exact-dist (compactvecindex-mc ix) q qc v) 1.0e300))
-               (ext (i64-vec-ref (compactvecindex-ids ix) p)))
-          (rerank-disk-beam ix fd q qc s (fx+ j 1) r k (ins-topk (cons ext d) acc k))))))
-
-  ;; Exact f32 rerank via fd-pread-u8 over the top rerank-k quantized candidates (zero RSS bloat).
-  (def compact-search-disk ((ix CompactVecIndex) (fd i64) (query f32-vec) (k i64)) -> (list (pair i64 f64)) !fs-ro
-    (if (or (fx<= k 0) (fx= (compact-count ix) 0) (not (query-ok query (compactvecindex-dim ix)))) nil
-      (let* ((mc (compactvecindex-mc ix))
-             (q (prep mc query))
-             (kk (imin k (compact-count ix)))
-             (r (imin (compact-count ix) (imax kk (compactvecindex-rerank-k ix))))
-             (np (compactvecindex-nprobe ix))
-             (lut (build-lut ix q))
-             (s1 (coarse-run (f64-zeros (scratch-len r np)) ix q lut r (probe-off r)
-                   (i32-vec-make 0 0) (u8-vec-make 0 0))))
-        (rerank-disk-beam ix fd q (metric-qc mc q) s1 0 r kk nil))))
-
-  ;; Rerank candidates from sorted coarse beam via fd-mmap-read-f32-vec.
-  (def- rerank-mmap-beam ((ix CompactVecIndex) (mh i64) (q f32-vec) (qc f64) (s f64-vec)
-                          (j i64) (r i64) (k i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64)) !fs-ro
-    (let* ((o (fx+ (beam-off) (fx+ 4 (fx* 2 j)))))
-      (if (or (fx>= j r) (not (f64< (f64-vec-ref s o) 1.0e299))) acc
-        (let* ((p (f64->int (f64-vec-ref s (fx+ o 1))))
-               (row (i32-vec-ref (compactvecindex-disk-rows ix) p))
-               (dim (compactvecindex-dim ix))
-               (v (prep (compactvecindex-mc ix) (fd-mmap-read-f32-vec mh (fx* row (fx* dim 4)) dim)))
-               (d (if (fx= (f32-vec-len v) dim) (exact-dist (compactvecindex-mc ix) q qc v) 1.0e300))
-               (ext (i64-vec-ref (compactvecindex-ids ix) p)))
-          (rerank-mmap-beam ix mh q qc s (fx+ j 1) r k (ins-topk (cons ext d) acc k))))))
-
-  ;; Exact f32 rerank via read-only mmap handle mh over the top rerank-k quantized candidates.
-  (def compact-search-mmap ((ix CompactVecIndex) (mh i64) (query f32-vec) (k i64)) -> (list (pair i64 f64)) !fs-ro
-    (if (or (fx<= k 0) (fx= (compact-count ix) 0) (not (query-ok query (compactvecindex-dim ix)))) nil
-      (let* ((mc (compactvecindex-mc ix))
-             (q (prep mc query))
-             (kk (imin k (compact-count ix)))
-             (r (imin (compact-count ix) (imax kk (compactvecindex-rerank-k ix))))
-             (np (compactvecindex-nprobe ix))
-             (lut (build-lut ix q))
-             (s1 (coarse-run (f64-zeros (scratch-len r np)) ix q lut r (probe-off r)
-                   (i32-vec-make 0 0) (u8-vec-make 0 0))))
-        (rerank-mmap-beam ix mh q (metric-qc mc q) s1 0 r kk nil))))
-
-  ;; Write pair list ids into out[i*k..].
-  (def- write-pair-ids ((xs (list (pair i64 f64))) (base i64) (j i64) (out !i64-vec)) -> !i64-vec
-    (if (null xs) out (write-pair-ids (cdr xs) base (fx+ j 1) (i64-vec-set out (fx+ base j) (car (car xs))))))
-
-  ;; Rerank precomputed candidate positions cands[base..base+r) for one query via fd-pread-u8.
-  (def- rerank-cands-one ((ix CompactVecIndex) (fd i64) (q f32-vec) (qc f64) (cands i32-vec) (base i64)
-                          (j i64) (r i64) (k i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64)) !fs-ro
-    (if (fx>= j r) acc
-      (let* ((p (i32-vec-ref cands (fx+ base j))))
-        (if (fx< p 0) acc
-          (let* ((row (i32-vec-ref (compactvecindex-disk-rows ix) p))
-                 (dim (compactvecindex-dim ix))
-                 (v (prep (compactvecindex-mc ix) (read-f32-one fd row dim)))
-                 (d (if (fx= (f32-vec-len v) dim) (exact-dist (compactvecindex-mc ix) q qc v) 1.0e300))
-                 (ext (i64-vec-ref (compactvecindex-ids ix) p)))
-            (rerank-cands-one ix fd q qc cands base (fx+ j 1) r k (ins-topk (cons ext d) acc k)))))))
-
-  ;; Batch rerank loop over precomputed nq*r coarse candidates via fd-pread-u8.
-  (def- rerank-disk-loop ((ix CompactVecIndex) (fd i64) (qs (vec f32-vec)) (cands i32-vec) (r i64) (k i64)
-                          (i i64) (out !i64-vec)) -> i64-vec !fs-ro
-    (if (fx>= i (len qs)) out
-      (let* ((mc (compactvecindex-mc ix))
-             (q (prep mc (vec-ref qs i)))
-             (top (rerank-cands-one ix fd q (metric-qc mc q) cands (fx* i r) 0 r k nil)))
-        (rerank-disk-loop ix fd qs cands r k (fx+ i 1) (write-pair-ids top (fx* i k) 0 out)))))
-
-  ;; Batch rerank precomputed nq*r coarse candidate positions via fd-pread-u8; returns nq*k external ids.
-  (def compact-rerank-disk-batch ((ix CompactVecIndex) (fd i64) (qs (vec f32-vec)) (cands i32-vec) (r i64) (k i64))
-      -> i64-vec !fs-ro
-    (let* ((kk0 (imax 0 k))
-           (nq (len qs)))
-      (if (or (fx= kk0 0) (fx= nq 0)) (i64-vec-make (fx* nq kk0) -1)
-        (rerank-disk-loop ix fd qs cands r kk0 0 (i64-vec-make (fx* nq kk0) -1)))))
-
-  ;; Batch disk search: coarse scan + fd-pread-u8 exact f32 rerank; returns nq*k external ids (-1 padded).
-  (def compact-search-disk-batch ((ix CompactVecIndex) (fd i64) (qs (vec f32-vec)) (k i64)) -> i64-vec !fs-ro
-    (let* ((r (imin (compact-count ix) (imax (imax 1 k) (compactvecindex-rerank-k ix))))
-           (cands (compact-coarse-batch ix qs r)))
-      (compact-rerank-disk-batch ix fd qs cands r k)))
-
-  ;; Rerank precomputed candidate positions cands[base..base+r) for one query via fd-mmap-read-f32-vec.
-  (def- rerank-mmap-one ((ix CompactVecIndex) (mh i64) (q f32-vec) (qc f64) (cands i32-vec) (base i64)
-                         (j i64) (r i64) (k i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64)) !fs-ro
-    (if (fx>= j r) acc
-      (let* ((p (i32-vec-ref cands (fx+ base j))))
-        (if (fx< p 0) acc
-          (let* ((row (i32-vec-ref (compactvecindex-disk-rows ix) p))
-                 (dim (compactvecindex-dim ix))
-                 (v (prep (compactvecindex-mc ix) (fd-mmap-read-f32-vec mh (fx* row (fx* dim 4)) dim)))
-                 (d (if (fx= (f32-vec-len v) dim) (exact-dist (compactvecindex-mc ix) q qc v) 1.0e300))
-                 (ext (i64-vec-ref (compactvecindex-ids ix) p)))
-            (rerank-mmap-one ix mh q qc cands base (fx+ j 1) r k (ins-topk (cons ext d) acc k)))))))
-
-  ;; Batch mmap rerank loop over precomputed nq*r coarse candidates.
-  (def- rerank-mmap-loop ((ix CompactVecIndex) (mh i64) (qs (vec f32-vec)) (cands i32-vec) (r i64) (k i64)
-                          (i i64) (out !i64-vec)) -> i64-vec !fs-ro
-    (if (fx>= i (len qs)) out
-      (let* ((mc (compactvecindex-mc ix))
-             (q (prep mc (vec-ref qs i)))
-             (top (rerank-mmap-one ix mh q (metric-qc mc q) cands (fx* i r) 0 r k nil)))
-        (rerank-mmap-loop ix mh qs cands r k (fx+ i 1) (write-pair-ids top (fx* i k) 0 out)))))
-
-  ;; Batch mmap search: coarse scan + fd-mmap-read-f32-vec exact f32 rerank; returns nq*k external ids (-1 padded).
-  (def compact-search-mmap-batch ((ix CompactVecIndex) (mh i64) (qs (vec f32-vec)) (k i64)) -> i64-vec !fs-ro
-    (let* ((kk0 (imax 0 k))
-           (nq (len qs)))
-      (if (or (fx= kk0 0) (fx= nq 0) (fx= (compact-count ix) 0)) (i64-vec-make (fx* nq kk0) -1)
-        (let* ((r (imin (compact-count ix) (imax kk0 (compactvecindex-rerank-k ix))))
-               (cands (compact-coarse-batch ix qs r)))
-          (rerank-mmap-loop ix mh qs cands r kk0 0 (i64-vec-make (fx* nq kk0) -1))))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; 8. File persistence (save/load AV1M v1)
-  ;; ---------------------------------------------------------------------------
-
-  ;; Save a CompactVecIndex to path in AV1M v1 format with CRC32C and fdatasync.
-  (def compact-save ((ix CompactVecIndex) (path str)) -> (res/Result i64 dbt/DbErr) !fs
-    (let* ((blob (compact-encode ix))
-           (fd (fd-open path 22 420)))
-      (if (fx< fd 0) (res/Err (corrupt (cat "cannot create file: " path)))
-        (let* ((w (pwrite-all fd blob 0 0 (len blob)))
-               (_s (fd-fdatasync fd))
-               (_c (fd-close fd)))
-          (if (fx< w 0) (res/Err (corrupt "write failed")) (res/Ok (len blob)))))))
-
-  ;; Load a CompactVecIndex from an AV1M v1 file on disk, fail-closed on corruption or truncation.
-  (def compact-load ((path str)) -> (res/Result CompactVecIndex dbt/DbErr) (!fs !fs-ro)
-    (let* ((fd (fd-open path 0 0)))
-      (if (fx< fd 0) (res/Err (corrupt (cat "cannot open file: " path)))
-        (let* ((sz (fd-size fd))
-               (data (if (fx> sz 0) (fd-pread fd sz 0) ""))
-               (_c (fd-close fd)))
-          (if (not (fx= (len data) sz)) (res/Err (corrupt "short read")) (compact-decode data)))))))
+                         (bytes-to-f32-vec b o6 sq-lo-n) (bytes-to-f32-vec b o7 sq-st-n) nd del)))))))))
