@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 23 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 24 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_core_data/0, xa_air_rt_core_io_err_routines/0, xa_air_rt_core_gc_routines/0, xa_air_rt_core_num_routines/0, xa_air_rt_core_list_routines/0, xa_air_rt_core_routines/0, xa_air_rt_core_mod/1]).
 
@@ -351,6 +351,106 @@ xa_air_rt_core_io_err_part_1() ->
                 ],
                 ['call-void', "rt_write_cstr", 2, [data, "rt_d_nl"]]
             ]
+        ]
+    ].
+
+%% Core I/O and error-trap routines rt_restore_heap_regs and rt_fatal_str (part 1b of xa-air-rt-core-io-err-routines).
+% local
+xa_air_rt_core_io_err_part_1b() ->
+    [
+        [
+            routine,
+            "rt_restore_heap_regs",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                impl,
+                [aarch64, [ret]],
+                [
+                    portable,
+                    [
+                        'let*',
+                        [
+                            [tc, i64, ['tc-load', base]],
+                            [
+                                sb_fp,
+                                i64,
+                                [
+                                    'if',
+                                    ['and', ['!=', tc, 0], ['!=', [load, i64, ['i64->ptr', ['+', tc, 320]], 0], 0]],
+                                    [load, i64, ['i64->ptr', ['+', tc, 344]], 0],
+                                    0
+                                ]
+                            ],
+                            [ct, i64, ['if', ['!=', tc, 0], [load, i64, ['i64->ptr', ['+', tc, 208]], 0], 0]],
+                            [
+                                ct_fp,
+                                i64,
+                                ['if', ['and', ['u>=', ct, 4096], ['==', ['and', ct, 7], 0]], [load, i64, ['i64->ptr', ct], 8], 0]
+                            ],
+                            [cur_fp, i64, ['fp-get']],
+                            [stop0, i64, ['if', ['u>', sb_fp, cur_fp], sb_fp, 0]],
+                            [
+                                stop_fp,
+                                i64,
+                                ['if', ['and', ['u>', ct_fp, cur_fp], ['or', ['==', stop0, 0], ['u<', ct_fp, stop0]]], ct_fp, stop0]
+                            ],
+                            [steps, i64, 0]
+                        ],
+                        [
+                            while,
+                            [
+                                'and',
+                                ['u>=', cur_fp, 4096],
+                                ['==', ['and', cur_fp, 7], 0],
+                                ['<', steps, 65536],
+                                ['or', ['==', stop_fp, 0], ['u<', cur_fp, stop_fp]]
+                            ],
+                            [
+                                'let',
+                                [[hdr, i64, [load, i64, ['i64->ptr', ['-', cur_fp, 8]], 0]]],
+                                [
+                                    'if',
+                                    ['==', [shr, hdr, 8], 5921370],
+                                    [
+                                        'let',
+                                        [[q12, i64, ['and', [shr, hdr, 4], 15]], [q13, i64, ['and', hdr, 15]]],
+                                        [store, i64, ['i64->ptr', ['-', cur_fp, 8]], 0, 0],
+                                        [
+                                            'if',
+                                            ['and', ['>=', q12, 2], ['<=', q12, 6]],
+                                            ['hp-set', [load, i64, ['i64->ptr', ['-', cur_fp, [shl, q12, 3]]], 0]]
+                                        ],
+                                        [
+                                            'if',
+                                            ['and', ['>=', q13, 2], ['<=', q13, 6]],
+                                            ['hl-set', [load, i64, ['i64->ptr', ['-', cur_fp, [shl, q13, 3]]], 0]]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [
+                                'let',
+                                [[prev_fp, i64, [load, i64, ['i64->ptr', cur_fp], 0]]],
+                                [
+                                    'if',
+                                    [
+                                        'or',
+                                        ['u<=', prev_fp, cur_fp],
+                                        ['u>', ['-', prev_fp, cur_fp], 16777216],
+                                        ['!=', ['and', prev_fp, 7], 0]
+                                    ],
+                                    [break]
+                                ],
+                                ['set!', cur_fp, prev_fp],
+                                ['set!', steps, ['+', steps, 1]]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
         ],
         [
             routine,
@@ -359,6 +459,7 @@ xa_air_rt_core_io_err_part_1() ->
             '->',
             nil,
             [attrs, noguard, noreturn],
+            ['call-void', "rt_restore_heap_regs"],
             ['call-void', "rt_write_cstr", 2, [data, "rt_d_err_pfx"]],
             ['call-void', "rt_write_cstr", 2, msg],
             ['call-void', "rt_fatal_nl", msg],
@@ -755,6 +856,7 @@ xa_air_rt_core_io_err_part_3() ->
             '->',
             nil,
             [attrs, noreturn],
+            ['call-void', "rt_restore_heap_regs"],
             [
                 'let*',
                 [
@@ -862,6 +964,7 @@ xa_air_rt_core_io_err_part_4() ->
             '->',
             nil,
             [attrs, noreturn],
+            ['call-void', "rt_restore_heap_regs"],
             [
                 'let*',
                 [[w, i64, ['val->i64', clo]], [ar, i64, [load, i64, ['i64->ptr', ['+', w, 12]], 0]]],
@@ -905,7 +1008,8 @@ xa_air_rt_core_io_err_routines() ->
     _Th1 = xa_air_rt_core_io_err_part_4(),
     _Th2 = xa_append_fast(xa_air_rt_core_io_err_part_3(), _Th1),
     _Th3 = xa_append_fast(xa_air_rt_core_io_err_part_2(), _Th2),
-    xa_append_fast(xa_air_rt_core_io_err_part_1(), _Th3).
+    _Th4 = xa_append_fast(xa_air_rt_core_io_err_part_1b(), _Th3),
+    xa_append_fast(xa_air_rt_core_io_err_part_1(), _Th4).
 
 %% Core allocator and copying-GC routines rt_alloc through rt_gc_sweep_syms (part 1 of 2 of xa-air-rt-core-gc-routines).
 % local

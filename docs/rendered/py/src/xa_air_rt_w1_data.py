@@ -944,6 +944,7 @@ def xa_air_rt_w1d_helper_part_01():
             sym("->"),
             None,
             [sym("attrs"), sym("noreturn")],
+            [sym("call-void"), "rt_restore_heap_regs"],
             [
                 sym("let*"),
                 [

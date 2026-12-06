@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 179 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 183 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -911,6 +911,66 @@ def xa_air_ra_target_x64_r15():
 # Defines the Windows x64 descriptor (root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, volatile FP `xmm0..xmm5` only).
 def xa_air_ra_target_win64():
     return xa_air_ra_mk_target_x64(["rbx", "r14"], ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"], ["r12", "r13", "r15", "rbp", "rsp"])
+
+# Defines the x86-64 no-heap-regs descriptor unlocking `r12`/`r13` as callee-saved GPRs (`rbx/r14/r15/r12/r13`).
+def xa_air_ra_target_x64_nhr():
+    return xa_air_ra_mk_target_x64(["rbx", "r14", "r15", "r12", "r13"], [
+        "xmm0",
+        "xmm1",
+        "xmm2",
+        "xmm3",
+        "xmm4",
+        "xmm5",
+        "xmm6",
+        "xmm7",
+        "xmm8",
+        "xmm9",
+        "xmm10",
+        "xmm11",
+        "xmm12",
+        "xmm13",
+        "xmm14",
+        "xmm15"
+    ], ["rbp", "rsp"])
+
+# Defines the x86-64 r15-pinned-TC no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`).
+def xa_air_ra_target_x64_r15_nhr():
+    return xa_air_ra_mk_target_x64(["rbx", "r14", "r12", "r13"], [
+        "xmm0",
+        "xmm1",
+        "xmm2",
+        "xmm3",
+        "xmm4",
+        "xmm5",
+        "xmm6",
+        "xmm7",
+        "xmm8",
+        "xmm9",
+        "xmm10",
+        "xmm11",
+        "xmm12",
+        "xmm13",
+        "xmm14",
+        "xmm15"
+    ], ["r15", "rbp", "rsp"])
+
+# Defines the Windows x64 no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`, volatile FP `xmm0..xmm5`).
+def xa_air_ra_target_win64_nhr():
+    return xa_air_ra_mk_target_x64(["rbx", "r14", "r12", "r13"], ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"], ["r15", "rbp", "rsp"])
+
+# Map an x86-64 RA target descriptor to its matching no-heap-regs twin (unlocking `r12`/`r13`), or unchanged if already unlocked/non-x64.
+def xa_air_ra_target_x64_for_nhr(tgt):
+    if ((tgt is None) or (not al_equal(xa_air_ra_tgt_name(tgt), "x86-64"))):
+        return tgt
+    elif ((not al_truthy(xa_air_ra_tgt_is_pinned_p(tgt, "r12"))) and
+        (not al_truthy(xa_air_ra_tgt_is_pinned_p(tgt, "r13")))):
+        return tgt
+    elif (xa_list_len(xa_air_ra_tgt_fp(tgt)) <= 6):
+        return xa_air_ra_target_win64_nhr()
+    elif al_truthy(xa_air_ra_tgt_is_pinned_p(tgt, "r15")):
+        return xa_air_ra_target_x64_r15_nhr()
+    else:
+        return xa_air_ra_target_x64_nhr()
 
 # Select the appropriate x86-64 RA target descriptor for a canonical target descriptor (or nil for default Linux).
 def xa_air_ra_target_for_x64_td(td):

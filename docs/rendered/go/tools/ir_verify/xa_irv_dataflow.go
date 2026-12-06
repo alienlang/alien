@@ -737,7 +737,7 @@ func xavFpmMergeKeys(ks XaiIntList, a XaiFpMap, b XaiFpMap, acc XaiFpMap) XaiFpM
 			a,
 			b,
 			func() any {
-				if ((k == 36) || (k == 37)) {
+				if ((k == 36) || (k == 37) || (k == 39)) {
 					m := (alMapGetOr(a, k, 0) | alMapGetOr(b, k, 0))
 					if (m == 0) {
 						return acc

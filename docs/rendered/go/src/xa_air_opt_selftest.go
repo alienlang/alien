@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 89 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 93 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1921,6 +1921,89 @@ func xaAirOptStW9aUnknownNoFoldP() any {
 	)
 }
 
+// W10B positive: diamond join where one arm refines an unknown `val` via a fixnum branch guard and the other
+// passes a fixnum constant folds the join param's redundant fixnum tag check to true.
+// local
+func xaAirOptStW10bJoinDiamondP() any {
+	src := alCat("(air-module w10b_dia (func f ((x val)) -> (i64) (attrs (effects read trap)) ", "(block entry ((x val)) (= (xb i64) (l.val.bits x)) (= (xa i64) (l.and xb (i 7))) ", "(= (isx b1) (l.eq xa (i 0))) (br isx (join x) armf)) ", "(block armf () (= (c0 val) (h.const (i 42))) (jump (join c0))) ", "(block join ((p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) ", "(= (tg b1) (l.eq pa (i 0))) (br tg ok cold)) ", "(block ok () (ret (i 1))) (block cold () (ret (i 0)))))")
+	p := xaAirParseStr(src)
+	r := func() any { if alTruthy(xaAirErrP(p)) { return p }; return xaAirOptLMod(alTail(p)) }()
+	fn := func() any { if alTruthy(xaAirErrP(r)) { return nil }; return xaAirOptStFindFn(alTail(r), "f") }()
+	return alAnd(
+		fn,
+		func() any {
+			return alAnd(
+				(xaAirOptStCountOp(fn, "l.eq") == 1),
+				func() any {
+					return alHead(xaAirVerifyModOpts(alTail(r), true))
+				},
+			)
+		},
+	)
+}
+
+// W10B positive: loop header whose preheader passes a fixnum and whose backedges pass self-param or l.fix.word
+// folds the loop param's fixnum tag test to true.
+// local
+func xaAirOptStW10bJoinLoopP() any {
+	src := alCat("(air-module w10b_lp (func f ((n i64)) -> (i64) (attrs (effects read trap)) ", "(block entry ((n i64)) (= (z val) (l.fix.word (i 0))) (jump (hdr n z))) ", "(block hdr ((k i64) (p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) ", "(= (tg b1) (l.eq pa (i 0))) (br tg body cold)) ", "(block body () (= (d b1) (l.le k (i 0))) (br d done step)) ", "(block step () (= (k1 i64) (l.sub k (i 1))) (= (e b1) (l.eq k1 (i 1))) ", "(= (p1 val) (l.fix.word (i 8))) (br e (hdr k1 p) (hdr k1 p1))) ", "(block done () (ret (i 1))) (block cold () (ret (i 0)))))")
+	p := xaAirParseStr(src)
+	r := func() any { if alTruthy(xaAirErrP(p)) { return p }; return xaAirOptLMod(alTail(p)) }()
+	fn := func() any { if alTruthy(xaAirErrP(r)) { return nil }; return xaAirOptStFindFn(alTail(r), "f") }()
+	return alAnd(
+		fn,
+		func() any {
+			return alAnd(
+				(xaAirOptStCountOp(fn, "l.and") == 0),
+				func() any {
+					return alHead(xaAirVerifyModOpts(alTail(r), true))
+				},
+			)
+		},
+	)
+}
+
+// W10B negative: a loop header with a fixnum preheader but an unproven backedge MUST keep its fixnum tag check
+// (verifying stale loop-header facts from sweep 1 are cleared on non-fix backedges).
+// local
+func xaAirOptStW10bBadBackedgeP() any {
+	src := alCat("(air-module w10b_neg1 (func f ((n i64) (u val)) -> (i64) (attrs (effects read trap)) ", "(block entry ((n i64) (u val)) (= (z val) (l.fix.word (i 0))) (jump (hdr n z))) ", "(block hdr ((k i64) (p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) ", "(= (tg b1) (l.eq pa (i 0))) (br tg body cold)) ", "(block body () (= (d b1) (l.le k (i 0))) (br d done step)) ", "(block step () (= (k1 i64) (l.sub k (i 1))) (jump (hdr k1 u))) ", "(block done () (ret (i 1))) (block cold () (ret (i 0)))))")
+	p := xaAirParseStr(src)
+	r := func() any { if alTruthy(xaAirErrP(p)) { return p }; return xaAirOptLMod(alTail(p)) }()
+	fn := func() any { if alTruthy(xaAirErrP(r)) { return nil }; return xaAirOptStFindFn(alTail(r), "f") }()
+	return alAnd(
+		fn,
+		func() any {
+			return alAnd(
+				(xaAirOptStCountOp(fn, "l.eq") == 1),
+				func() any {
+					return alHead(xaAirVerifyModOpts(alTail(r), true))
+				},
+			)
+		},
+	)
+}
+
+// W10B negative: a loop header with swapped params (p1, p0) from (fix, unknown) MUST keep its fixnum tag check.
+// local
+func xaAirOptStW10bSwapParamsP() any {
+	src := alCat("(air-module w10b_neg2 (func f ((n i64) (u val)) -> (i64) (attrs (effects read trap)) ", "(block entry ((n i64) (u val)) (= (z val) (l.fix.word (i 0))) (jump (hdr n z u))) ", "(block hdr ((k i64) (p0 val) (p1 val)) (= (pb i64) (l.val.bits p0)) (= (pa i64) (l.and pb (i 7))) ", "(= (tg b1) (l.eq pa (i 0))) (br tg body cold)) ", "(block body () (= (d b1) (l.le k (i 0))) (br d done step)) ", "(block step () (= (k1 i64) (l.sub k (i 1))) (jump (hdr k1 p1 p0))) ", "(block done () (ret (i 1))) (block cold () (ret (i 0)))))")
+	p := xaAirParseStr(src)
+	r := func() any { if alTruthy(xaAirErrP(p)) { return p }; return xaAirOptLMod(alTail(p)) }()
+	fn := func() any { if alTruthy(xaAirErrP(r)) { return nil }; return xaAirOptStFindFn(alTail(r), "f") }()
+	return alAnd(
+		fn,
+		func() any {
+			return alAnd(
+				(xaAirOptStCountOp(fn, "l.eq") == 1),
+				func() any {
+					return alHead(xaAirVerifyModOpts(alTail(r), true))
+				},
+			)
+		},
+	)
+}
+
 // Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
 // local
 func xaAirOptStFfiMvChecks() any {
@@ -1989,6 +2072,10 @@ func xaAirOptStFfiMvChecks() any {
 		xaAirOptStCheck(xaAirOptStW9aFixTagFoldP(), "w9a-fix-tag-fold"),
 		xaAirOptStCheck(xaAirOptStW9aNfixTagFoldP(), "w9a-nfix-tag-fold"),
 		xaAirOptStCheck(xaAirOptStW9aUnknownNoFoldP(), "w9a-unknown-no-fold"),
+		xaAirOptStCheck(xaAirOptStW10bJoinDiamondP(), "w10b-join-diamond-fix"),
+		xaAirOptStCheck(xaAirOptStW10bJoinLoopP(), "w10b-join-loop-fix"),
+		xaAirOptStCheck(xaAirOptStW10bBadBackedgeP(), "w10b-bad-backedge-kept"),
+		xaAirOptStCheck(xaAirOptStW10bSwapParamsP(), "w10b-swap-params-kept"),
 	}
 }
 

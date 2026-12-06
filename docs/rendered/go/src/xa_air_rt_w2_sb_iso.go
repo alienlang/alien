@@ -1129,6 +1129,7 @@ func xaAirRtW2sGuardPart02() any {
 			alSym("->"),
 			nil,
 			[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
+			[]any{alSym("call-void"), "rt_restore_heap_regs"},
 			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("sb"), alSym("i64"), []any{alSym("tc-load"), alSym("sandbox")}}},
@@ -1259,6 +1260,7 @@ func xaAirRtW2sGuardPart03() any {
 			alSym("->"),
 			nil,
 			[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
+			[]any{alSym("call-void"), "rt_restore_heap_regs"},
 			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("sb"), alSym("i64"), []any{alSym("tc-load"), alSym("sandbox")}}},

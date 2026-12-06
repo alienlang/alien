@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 171 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 182 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1015,13 +1015,13 @@ pub fn xa_be_x64_rtc_mv_clear_p(ins: Val) -> Val {
 pub fn xa_be_x64_rtc_epi(xs: Val, k: Val, acc: Val) -> Val {
     if xs.is_none() {
         None
-    } else if ((k < 3) &&
+    } else if ((k < 5) &&
         (head(head(xs)) == 2) &&
         (nth(2, head(xs)) == 5) &&
         (nth(3, head(xs)) < 0) &&
         al_truthy(&({
             let r = nth(1, head(xs));
-            ((r == 3) || ((r == 14) || (r == 15)))
+            ((r == 3) || ((r == 12) || ((r == 13) || ((r == 14) || (r == 15)))))
         }))) {
         xa_be_x64_rtc_epi(tail(xs), al_wrap((k + 1)), cons(head(xs), acc))
     } else if (al_truthy(&(xa_be_x64_rtc_ins3_p(head(xs), 1, 4, 5))) &&
@@ -2332,15 +2332,176 @@ pub fn xa_be_x64_compute_nogc_fns(funcs: Val) -> Val {
     xa_be_x64_map_or_nil(xa_be_x64_sv_fixpoint(tail(init), head(init)))
 }
 
-/// Compile one AIR-L function with optional module-wide single-value and GC facts.
+/// Whitelist non-allocating runtime entries that never read/write `r12`/`r13` (neither inline nor out-of-line)
+/// and never require GC-rooted argv staging.
+pub fn xa_be_x64_rt_nhr_p(callee: Val) -> Val {
+    if al_truthy(&(xa_be_x64_rt_nogc_p(callee))) {
+        (
+            (!(al_truthy(&(string_eq_at(callee, 0, "rt_arena_"))))) &&
+            (
+                (!al_truthy(&(xa_be_x64_rt_variadic_p(callee)))) &&
+                (
+                    (!(callee == "rt_rem_slot")) &&
+                    (
+                        (!(callee == "rt_b_recv_stash_put")) &&
+                        (
+                            (!(callee == "rt_ffi_memset")) &&
+                            (
+                                (!(callee == "rt_fatal_str")) &&
+                                (
+                                    (!(callee == "rt_w1d_in_nursery")) &&
+                                    (
+                                        (!(callee == "rt_w1d_vec_writable")) &&
+                                        (
+                                            (!(callee == "rt_b_fx_add")) &&
+                                            (
+                                                (!(callee == "rt_b_fx_sub")) &&
+                                                ((!(callee == "rt_b_fx_mul")) && ((!(callee == "rt_b_fx_div")) && (!(callee == "rt_b_fx_mod"))))
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    } else {
+        None
+    }
+}
+
+/// Classify a call for transitive no-heap-regs analysis (strictly stronger than `nogc`: rejects heap-reg RT helpers
+/// and variadic staging calls so `r12`/`r13` can be unlocked as callee-saved GPRs in uncounted frames).
 // local
-fn xa_be_x64_compile_fn_with_facts(air_l_fn: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nogc_fns: Val) -> Val {
+fn xa_be_x64_nhr_call_deps(op: Val, args: Val, attrs: Val, deps: Val) -> Val {
+    let callee = xa_air_v_callee_name(args);
+    if (callee.is_none() || al_truthy(&(xa_air_v_has_attr_p(attrs, "safepoint")))) {
+        None
+    } else if al_truthy(&(xa_air_v_call_op_p(op))) {
+        cons(callee, (if al_eq(deps, true) { None } else { deps }))
+    } else if al_truthy(&(xa_be_x64_rt_nhr_p(callee))) {
+        deps
+    } else {
+        None
+    }
+}
+
+/// Scan one block's instructions for no-heap-regs eligibility (excluding alloc, GC, WB, syscall, hp/hl, and fp.get).
+// local
+fn xa_be_x64_nhr_inst_deps(insts: Val, i: Val, n: Val, deps: Val) -> Val {
+    if (deps.is_none() || (i >= n)) {
+        deps
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let d1 = (if (al_truthy(&(xa_air_v_call_op_p(op))) || (op == "call.rt")) { xa_be_x64_nhr_call_deps(op, xa_air_inst_args(ins), xa_air_inst_attrs(ins), deps) } else { (if ((op == "h.const") || (op == "h.refine")) { deps } else { (if al_truthy(&(string_eq_at(op, 0, "v."))) { deps } else { (if (al_truthy(&(string_eq_at(op, 0, "l."))) &&
+            (!((op == "l.alloc") ||
+                (op == "l.alloc.fill") ||
+                (op == "l.gc.poll") ||
+                (op == "l.sys") ||
+                (op == "l.store.wb") ||
+                (op == "l.fp.get") ||
+                (op == "l.hp.get") ||
+                (op == "l.hp.set") ||
+                (op == "l.hl.get") ||
+                (op == "l.hl.set")))) { deps } else { None }) }) }) });
+        xa_be_x64_nhr_inst_deps(insts, al_wrap((i + 1)), n, d1)
+    }
+}
+
+/// Scan all blocks of one function for no-heap-regs eligibility (rejecting handlers, user traps, and non-nhr calls).
+// local
+fn xa_be_x64_nhr_blk_deps(blocks: Val, i: Val, n: Val, deps: Val) -> Val {
+    if (deps.is_none() || (i >= n)) {
+        deps
+    } else {
+        let blk = xa_air_v_blk_at(blocks, i);
+        let ins = xa_air_blk_insts(blk);
+        let tm = xa_air_blk_term(blk);
+        let op = xa_air_term_op(tm).to_string();
+        let args = xa_air_term_args(tm);
+        let d1 = (if al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))) { None } else { (if (al_truthy(&(xa_air_v_call_op_p(op))) || (op == "tailcall.rt")) { xa_be_x64_nhr_call_deps(op, args, xa_air_term_attrs(tm), deps) } else { (if ((op == "ret") || (op == "jump") || (op == "br") || (op == "switch") || (op == "unreachable")) { deps } else { (if ((op == "trap") && (!(xa_air_v_op_arg1(head(args)).to_string() == "user"))) { deps } else { None }) }) }) });
+        xa_be_x64_nhr_blk_deps(blocks, al_wrap((i + 1)), n, xa_be_x64_nhr_inst_deps(ins, 0, xa_air_v_ninsts(ins), d1))
+    }
+}
+
+/// Collect optimistic no-heap-regs candidates and call-graph edges across `funcs` for GFP pruning.
+// local
+fn xa_be_x64_nhr_init(funcs: Val, candidates: Val, edges: Val) -> Val {
+    if funcs.is_none() {
+        cons(candidates, edges)
+    } else {
+        let fn_ = head(funcs);
+        let nm = xa_air_fn_name(fn_);
+        let blocks = xa_air_fn_blocks(fn_);
+        let deps = xa_be_x64_nhr_blk_deps(blocks, 0, xa_air_v_nblks(blocks), true);
+        xa_be_x64_nhr_init(tail(funcs), (if al_truthy(&(deps)) { map_put(candidates, nm, true) } else { candidates }), (if pairp(deps) { cons(cons(nm, deps), edges) } else { edges }))
+    }
+}
+
+/// Prove transitive no-heap-regs over `funcs`: functions in the returned map never read/write `r12`/`r13`
+/// directly or transitively (even across mutual recursion) and can unlock `r12`/`r13` as callee-saved GPRs.
+pub fn xa_be_x64_compute_nhr_fns(funcs: Val) -> Val {
+    let init = xa_be_x64_nhr_init(funcs, HashMap::new(), None);
+    xa_be_x64_map_or_nil(xa_be_x64_sv_fixpoint(tail(init), head(init)))
+}
+
+/// Build a hoisted `(nhr-fns . nhr-target)` context once per module/chunk (or nil when no function qualifies).
+pub fn xa_be_x64_mk_nhr_ctx(funcs: Val, target: Val) -> Val {
+    if (target.is_none() || (!(xa_air_ra_tgt_name(target) == "x86-64"))) {
+        None
+    } else {
+        let nhr = xa_be_x64_compute_nhr_fns(funcs);
+        if nhr.is_none() {
+            None
+        } else {
+            cons(nhr, xa_air_ra_target_x64_for_nhr(target))
+        }
+    }
+}
+
+/// True when every callee name in `deps` equals `self-nm` (for single-function self-only no-heap-regs checks).
+// local
+fn xa_be_x64_nhr_all_self_p(deps: Val, self_nm: Val) -> Val {
+    if deps.is_none() {
+        true
+    } else if (head(deps) == self_nm) {
+        xa_be_x64_nhr_all_self_p(tail(deps), self_nm)
+    } else {
+        None
+    }
+}
+
+/// Single-function no-heap-regs check for callers without module-wide facts: succeeds on leaf, RT-nhr-only,
+/// or purely self-recursive functions.
+pub fn xa_be_x64_fn_local_nhr_p(air_fn: Val) -> Val {
+    let blocks = xa_air_fn_blocks(air_fn);
+    let deps = xa_be_x64_nhr_blk_deps(blocks, 0, xa_air_v_nblks(blocks), true);
+    if deps.is_none() {
+        None
+    } else if al_eq(deps, true) {
+        true
+    } else {
+        xa_be_x64_nhr_all_self_p(deps, xa_air_fn_name(air_fn))
+    }
+}
+
+/// Compile one AIR-L function with optional module-wide single-value, GC, and no-heap-regs facts.
+pub fn xa_be_x64_compile_fn_with_facts_nhr(air_l_fn: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nogc_fns: Val, nhr_ctx: Val) -> Val {
     let wide_site = xa_be_x64_wide_abi_site(air_l_fn);
     if wide_site.is_none() {
-        xa_be_x64_compile_fn_ra_sv_td(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, None, nogc_fns)
+        xa_be_x64_compile_fn_ra_sv_td_nhr(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, None, nogc_fns, nhr_ctx)
     } else {
         xa_air_err(concat("x64 SIMD: 256-bit vector crosses a function boundary as ", concat(wide_site, concat(" in ", xa_air_fn_name(air_l_fn).to_string()))))
     }
+}
+
+/// Compile one AIR-L function with optional module-wide single-value and GC facts (using local no-heap-regs check).
+// local
+fn xa_be_x64_compile_fn_with_facts(air_l_fn: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nogc_fns: Val) -> Val {
+    xa_be_x64_compile_fn_with_facts_nhr(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nogc_fns, sym("local"))
 }
 
 /// Compile one AIR-L function to x86-64 IR, returning an error value (fail closed) when a 256-bit vector would cross
@@ -2388,9 +2549,32 @@ pub fn xa_be_x64_ra_remat(air_fn0: Val, fast_ra_p: Val, check_p: Val, target: Va
     }
 }
 
-/// Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`.
-pub fn xa_be_x64_compile_fn_ra_sv_td(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, td: Val, nogc_fns: Val) -> Val {
-    let rm = xa_be_x64_ra_remat(air_l_fn0, fast_ra_p, check_p, target, nogc_fns);
+/// Lower one ABI-checked AIR-L function with optional module-wide `sv-m`, target descriptor `td`, `nogc-fns`, and
+/// `nhr-ctx` (`(nhr-fns . nhr-target)`, `('local . nhr-target)` / `'local` for self-only check, or `nil`).
+pub fn xa_be_x64_compile_fn_ra_sv_td_nhr(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target0: Val, sv_m: Val, td: Val, nogc_fns: Val, nhr_ctx: Val) -> Val {
+    let fn0_name = xa_air_fn_name(air_l_fn0);
+    let nhr_tag = (if pairp(nhr_ctx) { head(nhr_ctx) } else { nhr_ctx });
+    let nhr_tgt = (if pairp(nhr_ctx) { tail(nhr_ctx) } else { None });
+    let is_nhr = if (!al_truthy(&(fast_ra_p))) {
+        if (!al_truthy(&(xa_cmod_sandbox_p(cmod)))) {
+            if (xa_air_ra_tgt_name(target0) == "x86-64") {
+                (if al_eq(nhr_tag, sym("local")) { xa_be_x64_fn_local_nhr_p(air_l_fn0) } else { (if nhr_tag.is_none() { None } else { nhr_tag.contains_key(fn0_name) }) })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let target = if al_truthy(&(is_nhr)) {
+        (if nhr_tgt.is_none() { xa_air_ra_target_x64_for_nhr(target0) } else { nhr_tgt })
+    } else {
+        target0
+    };
+    let eff_nogc = (if (!al_truthy(&(is_nhr))) { nogc_fns } else { (if nogc_fns.is_none() { map_put(HashMap::new(), fn0_name, true) } else { (if nogc_fns.contains_key(fn0_name) { nogc_fns } else { map_put(nogc_fns, fn0_name, true) }) }) });
+    let rm = xa_be_x64_ra_remat(air_l_fn0, fast_ra_p, check_p, target, eff_nogc);
     let air_l_fn = nth(0, rm);
     let mir_res = nth(1, rm);
     let mfn = nth(0, mir_res);
@@ -2463,6 +2647,11 @@ pub fn xa_be_x64_compile_fn_ra_sv_td(air_l_fn0: Val, fn_lbl_map: Val, data_map: 
     }
 }
 
+/// Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`.
+pub fn xa_be_x64_compile_fn_ra_sv_td(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, td: Val, nogc_fns: Val) -> Val {
+    xa_be_x64_compile_fn_ra_sv_td_nhr(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, td, nogc_fns, sym("local"))
+}
+
 /// Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m`.
 pub fn xa_be_x64_compile_fn_ra_sv(air_l_fn: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val) -> Val {
     xa_be_x64_compile_fn_ra_sv_td(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, None, None)
@@ -2511,25 +2700,25 @@ pub fn xa_be_x64_data_quote(kind: Val, lbl: Val, payload: Val, cm: Val) -> Val {
 
 /// Compile each function with the same module facts, while threading updated intern tables.
 // local
-fn xa_be_x64_compile_mod_loop_facts(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nogc_fns: Val, acc: Val) -> Val {
+fn xa_be_x64_compile_mod_loop_facts(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nogc_fns: Val, nhr_ctx: Val, acc: Val) -> Val {
     if funcs.is_none() {
         xa_air_ok(vec![reverse(acc), cmod])
     } else {
-        let res = xa_be_x64_compile_fn_with_facts(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nogc_fns);
+        let res = xa_be_x64_compile_fn_with_facts_nhr(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx);
         if al_truthy(&(xa_air_err_p(res))) {
             res
         } else {
             let payload = tail(res);
             let fn_ir = nth(0, payload);
             let cmod1 = nth(1, payload);
-            xa_be_x64_compile_mod_loop_facts(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sv_m, nogc_fns, cons(fn_ir, acc))
+            xa_be_x64_compile_mod_loop_facts(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx, cons(fn_ir, acc))
         }
     }
 }
 
-/// Compute the GC facts once for all functions supplied to the module backend.
+/// Compute the GC and no-heap-regs facts once for all functions supplied to the module backend.
 pub fn xa_be_x64_compile_mod_loop_tgt_sv(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, acc: Val) -> Val {
-    xa_be_x64_compile_mod_loop_facts(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, xa_be_x64_compute_nogc_fns(funcs), acc)
+    xa_be_x64_compile_mod_loop_facts(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, target), acc)
 }
 
 /// Compile every function in an AIR-L module sequentially using a hoisted target descriptor.
@@ -3011,11 +3200,11 @@ pub fn xa_be_x64_jit_init_program_ir(cmod: Val, top_fn: Val, fn_lbl_map: Val) ->
 
 /// Compile AIR-L functions to peepholed x86-64 IR lists one after another (`o2-peep-p`: the AOT O2 peephole used for
 /// non-sandbox user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
-pub fn xa_be_x64_jit_compile_irs_seq(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val, target: Val, nogc_fns: Val, acc: Val) -> Val {
+pub fn xa_be_x64_jit_compile_irs_seq(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val, target: Val, nogc_fns: Val, nhr_ctx: Val, acc: Val) -> Val {
     if funcs.is_none() {
         cons(reverse(acc), cmod)
     } else {
-        let res = xa_be_x64_compile_fn_with_facts(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, None, nogc_fns);
+        let res = xa_be_x64_compile_fn_with_facts_nhr(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, None, nogc_fns, nhr_ctx);
         if al_truthy(&(xa_air_err_p(res))) {
             panic!("{}", tail(res));
         } else {
@@ -3023,7 +3212,7 @@ pub fn xa_be_x64_jit_compile_irs_seq(funcs: Val, fn_lbl_map: Val, data_map: Val,
             let cmod1 = xa_be_x64_cmod_reset_hot(nth(1, payload));
             let ir = nth(0, payload);
             let opt = (if al_truthy(&(o2_peep_p)) { xa_peephole_o2(ir) } else { xa_peephole_for_mod(ir, cmod1) });
-            xa_be_x64_jit_compile_irs_seq(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, o2_peep_p, target, nogc_fns, cons(opt, acc))
+            xa_be_x64_jit_compile_irs_seq(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, o2_peep_p, target, nogc_fns, nhr_ctx, cons(opt, acc))
         }
     }
 }
@@ -3054,7 +3243,7 @@ pub fn xa_be_x64_jit_par_cmod(mod_: Val, base_id: Val) -> Val {
 /// fork-time module; returns #(irs symord strord bigord quos data cold base-id final-id), the lists holding only
 /// what the chunk added (newest first).
 pub fn xa_be_x64_jit_par_chunk(task: Val) -> Val {
-    let r = xa_be_x64_jit_compile_irs_seq(al_at(task, 1), al_at(task, 3), al_at(task, 4), al_at(task, 2), al_at(task, 5), al_at(task, 6), al_at(task, 7), xa_air_ra_target_x64(), al_at(task, 8), None);
+    let r = xa_be_x64_jit_compile_irs_seq(al_at(task, 1), al_at(task, 3), al_at(task, 4), al_at(task, 2), al_at(task, 5), al_at(task, 6), al_at(task, 7), xa_air_ra_target_x64(), al_at(task, 8), al_at(task, 9), None);
     let cm = tail(r);
     vec![
         head(r),
@@ -3070,12 +3259,12 @@ pub fn xa_be_x64_jit_par_chunk(task: Val) -> Val {
 }
 
 /// Build the contiguous, order-preserving chunk tasks from the chunk lists of `xa-be-x64-jit-par-split`.
-pub fn xa_be_x64_jit_par_tasks(chunks: Val, k: Val, id0: Val, cmod: Val, fn_lbl_map: Val, data_map: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val, nogc_fns: Val, acc: Val) -> Val {
+pub fn xa_be_x64_jit_par_tasks(chunks: Val, k: Val, id0: Val, cmod: Val, fn_lbl_map: Val, data_map: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val, nogc_fns: Val, nhr_ctx: Val, acc: Val) -> Val {
     if chunks.is_none() {
         xa_air_list_to_vec(reverse(acc))
     } else {
         let base = al_wrap((id0 + al_wrap((al_wrap((k + 1)) * xa_be_x64_jit_par_span()))));
-        xa_be_x64_jit_par_tasks(tail(chunks), al_wrap((k + 1)), id0, cmod, fn_lbl_map, data_map, fast_ra_p, check_p, o2_peep_p, nogc_fns, cons(
+        xa_be_x64_jit_par_tasks(tail(chunks), al_wrap((k + 1)), id0, cmod, fn_lbl_map, data_map, fast_ra_p, check_p, o2_peep_p, nogc_fns, nhr_ctx, cons(
             vec![
                 base,
                 head(chunks),
@@ -3085,7 +3274,8 @@ pub fn xa_be_x64_jit_par_tasks(chunks: Val, k: Val, id0: Val, cmod: Val, fn_lbl_
                 fast_ra_p,
                 check_p,
                 o2_peep_p,
-                nogc_fns
+                nogc_fns,
+                nhr_ctx
             ],
             acc
         ))
@@ -3283,7 +3473,7 @@ pub fn xa_be_x64_jit_par_compile_irs(funcs: Val, n: Val, fn_lbl_map: Val, data_m
     let ws = xa_be_x64_jit_fn_weights(funcs, None);
     let k = xa_be_x64_jit_par_nchunks(n);
     let chunks = xa_be_x64_jit_par_split(funcs, ws, k, xa_be_x64_jit_sum(ws, 0), 0, 1, None, None);
-    let tasks = xa_be_x64_jit_par_tasks(chunks, 0, xa_cmod_xcmid(cmod), cmod, fn_lbl_map, data_map, fast_ra_p, check_p, o2_peep_p, xa_be_x64_compute_nogc_fns(funcs), None);
+    let tasks = xa_be_x64_jit_par_tasks(chunks, 0, xa_cmod_xcmid(cmod), cmod, fn_lbl_map, data_map, fast_ra_p, check_p, o2_peep_p, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, xa_air_ra_target_x64()), None);
     let res_vec = pmap_vec(xa_be_x64_jit_par_chunk, tasks);
     xa_be_x64_jit_par_merge(res_vec, 0, cmod, xa_cmod_xcmsyms(cmod), xa_cmod_xcmsymord(cmod), xa_cmod_xcmstrs(cmod), xa_cmod_xcmstrord(cmod), xa_cmod_xcmbigs(cmod), xa_cmod_xcmbigord(cmod), xa_cmod_xcmquos(cmod), xa_cmod_xcmdata(cmod), xa_cmod_xcmcold(cmod), None)
 }
@@ -3308,7 +3498,7 @@ pub fn xa_be_x64_jit_compile_irs(funcs: Val, fn_lbl_map: Val, data_map: Val, cmo
     if (n >= 24) {
         xa_be_x64_jit_par_compile_irs(funcs, n, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, o2_peep_p)
     } else {
-        xa_be_x64_jit_compile_irs_seq(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, o2_peep_p, target, xa_be_x64_compute_nogc_fns(funcs), acc)
+        xa_be_x64_jit_compile_irs_seq(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, o2_peep_p, target, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, target), acc)
     }
 }
 

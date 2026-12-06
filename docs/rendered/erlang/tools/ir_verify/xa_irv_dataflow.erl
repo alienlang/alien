@@ -604,7 +604,7 @@ xav_fpm_merge_keys(Ks, A, B, Acc) ->
                 al_cdr(Ks),
                 A,
                 B,
-                case ((K =:= 36) orelse (K =:= 37)) of
+                case ((K =:= 36) orelse (K =:= 37) orelse (K =:= 39)) of
                     true -> M = (al_map_get_or(A, K, 0) bor al_map_get_or(B, K, 0)),
                     case (M =:= 0) of
                         true -> Acc;

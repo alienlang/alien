@@ -1,7 +1,8 @@
-// [Alien pure view (js) | 71 fns, 0 structs | 8 effectful]
+// [Alien pure view (js) | 72 fns, 0 structs | 8 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
@@ -175,20 +176,24 @@ function xaDumpAirLeanO2To(forms, outPath) {
   return "OK";
 }
 
-/** Sequentially compile AIR-L functions through the x86-64 AIR backend, peephole-optimize, and stream into `sst`. */
-function xaAirCompileFnsTgtLoop(funcs, fnLblMap, dataMap, cmod, fastRaP, sst, target) {
+/** Sequentially compile AIR-L functions with hoisted GC and no-heap-regs facts, peephole-optimize, and stream into `sst`. */
+// local
+function xaAirCompileFnsTgtFactsLoop(funcs, fnLblMap, dataMap, cmod, fastRaP, sst, target, nogcFns, nhrCtx) {
   if ((funcs === null)) {
     return cons(cmod, sst);
   } else {
     const afn = head(funcs);
-    const res = xaBeX64CompileFnWithTgt(
+    const res = xaBeX64CompileFnWithFactsNhr(
       afn,
       fnLblMap,
       dataMap,
       cmod,
       fastRaP,
       al_bool((!(xaCmodSandboxP(cmod) === null))),
-      target
+      target,
+      null,
+      nogcFns,
+      nhrCtx
     );
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
@@ -198,9 +203,14 @@ function xaAirCompileFnsTgtLoop(funcs, fnLblMap, dataMap, cmod, fastRaP, sst, ta
       const newCmod = nth(1n, payload);
       const opt = xaPeepholeForMod(irList, newCmod);
       const nsst = xaStreamAddFnIr(opt, 4194304n, sst);
-      return xaAirCompileFnsTgtLoop(tail(funcs), fnLblMap, dataMap, newCmod, fastRaP, nsst, target);
+      return xaAirCompileFnsTgtFactsLoop(tail(funcs), fnLblMap, dataMap, newCmod, fastRaP, nsst, target, nogcFns, nhrCtx);
     }
   }
+}
+
+/** Sequentially compile AIR-L functions through the x86-64 AIR backend, peephole-optimize, and stream into `sst`. */
+function xaAirCompileFnsTgtLoop(funcs, fnLblMap, dataMap, cmod, fastRaP, sst, target) {
+  return xaAirCompileFnsTgtFactsLoop(funcs, fnLblMap, dataMap, cmod, fastRaP, sst, target, xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, target));
 }
 
 /** Sequentially compile AIR-L functions using the default x86-64 RA target. */
@@ -209,19 +219,22 @@ function xaAirCompileFnsLoop(funcs, fnLblMap, dataMap, cmod, fastRaP, sst) {
 }
 
 /** Worker inner loop compiling one slice of AIR-L functions into a chunk-relative x86-64 byte stream and label list. */
-function xaAirParCompileChunkLoop(funcs, fnLblMap, dataMap, mod, fastRaP, sst, sdefs, target) {
+function xaAirParCompileChunkLoop(funcs, fnLblMap, dataMap, mod, fastRaP, sst, sdefs, target, nogcFns, nhrCtx) {
   if ((funcs === null)) {
     return [mod, sst, sdefs];
   } else {
     const afn = head(funcs);
-    const res = xaBeX64CompileFnWithTgt(
+    const res = xaBeX64CompileFnWithFactsNhr(
       afn,
       fnLblMap,
       dataMap,
       mod,
       fastRaP,
       al_bool((!(xaCmodSandboxP(mod) === null))),
-      target
+      target,
+      null,
+      nogcFns,
+      nhrCtx
     );
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
@@ -233,7 +246,7 @@ function xaAirParCompileChunkLoop(funcs, fnLblMap, dataMap, mod, fastRaP, sst, s
       const streamed = xaParStreamFn(opt, sst, sdefs);
       const nsst = head(streamed);
       const nsdefs = tail(streamed);
-      return xaAirParCompileChunkLoop(tail(funcs), fnLblMap, dataMap, xaParResetCode(newMod), fastRaP, nsst, nsdefs, target);
+      return xaAirParCompileChunkLoop(tail(funcs), fnLblMap, dataMap, xaParResetCode(newMod), fastRaP, nsst, nsdefs, target, nogcFns, nhrCtx);
     }
   }
 }
@@ -246,6 +259,9 @@ function xaAirParCompileChunk(task) {
   const fnLblMap = nth(3n, task);
   const dataMap = nth(4n, task);
   const fastRaP = nth(5n, task);
+  const facts = nth(6n, task);
+  const nogcFns = (pairp(facts) ? head(facts) : null);
+  const nhrCtx = (pairp(facts) ? tail(facts) : sym("local"));
   const m0 = xaCmodUpd(
     mod1b,
     _code,
@@ -268,7 +284,7 @@ function xaAirParCompileChunk(task) {
     null
   );
   const target = xaAirRaTargetX64();
-  const res = xaAirParCompileChunkLoop(chunkFuncs, fnLblMap, dataMap, m0, fastRaP, xaStreamNew(0n, null), null, target);
+  const res = xaAirParCompileChunkLoop(chunkFuncs, fnLblMap, dataMap, m0, fastRaP, xaStreamNew(0n, null), null, target, nogcFns, nhrCtx);
   const mf = head(res);
   const csst = nth(1n, res);
   const sdefs = nth(2n, res);
@@ -343,7 +359,9 @@ function xaAirParCompileFns(funcs, modData, fnLblMap, dataMap, cmod, fastRaP, ss
     const cmodw = xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp));
     const nworkers = 8n;
     const id0 = xaCmodXcmid(cmodp);
-    const tasks = xaAirSplitChunksRr(funcs, nworkers, id0, 10000000n, cmodw, fnLblMap, dataMap, fastRaP, null);
+    const tgt0 = xaAirRaTargetX64();
+    const facts = cons(xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, tgt0));
+    const tasks = xaAirSplitChunksRr(funcs, nworkers, id0, 10000000n, cmodw, fnLblMap, dataMap, fastRaP, facts);
     const resVec = pmapVec(xaAirParCompileChunk, tasks);
     const pos0 = head(sst0);
     const pad0 = xaAlign16Pad(pos0);

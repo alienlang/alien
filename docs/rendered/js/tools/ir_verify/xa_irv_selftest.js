@@ -3109,7 +3109,29 @@ function xavAirNegExpectedGroup06() {
       "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
     ),
     cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-    cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..183: 182")
+    cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..183: 182"),
+    cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
+    cons("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@6: unauthorized write to nursery pointer r12"),
+    cons(
+      "air-mir-neg-w10-nhr-dirty-r12-ret",
+      "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"
+    ),
+    cons(
+      "air-mir-neg-w10-nhr-dirty-r13-ret",
+      "xfn_w10_680@9: R3 violation: ret with unrestored callee-saved reg"
+    ),
+    cons(
+      "air-mir-neg-w10-nhr-alloc-call",
+      "xfn_w10_681@8: R4 violation: heap-register-clobbering call rt_alloc while r12/r13 borrowed"
+    ),
+    cons(
+      "air-mir-neg-w10-nhr-user-call",
+      "xfn_w10_682@8: R4 violation: heap-register-clobbering call xfn_w10_alloc while r12/r13 borrowed"
+    ),
+    cons(
+      "air-mir-neg-w10-nhr-trap-before-save",
+      "xfn_w10_683@5: R4 violation: call/trap rt_err_type before declared r12/r13 save"
+    )
   ];
 }
 

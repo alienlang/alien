@@ -4007,6 +4007,7 @@ def xa_air_rt_core_vec_io_part_4():
             sym("->"),
             None,
             [sym("attrs"), sym("noguard"), sym("noreturn")],
+            [sym("call-void"), "rt_restore_heap_regs"],
             [
                 sym("let"),
                 [[sym("av"), sym("i64"), [sym("ptr->i64"), sym("argv")]], [sym("i"), sym("i64"), 0]],
