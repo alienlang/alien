@@ -3962,15 +3962,14 @@ fn xa_be_x64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
         );
         let f0 = (if al_truthy(&(safepoint_p)) { 1 } else { 0 });
         let f1 = (if al_truthy(&(call_p)) { (f0 | 2) } else { f0 });
-        let f2 = (if al_truthy(&(in_nurs_p)) { (f1 | 4) } else { f1 });
-        let f4 = (if al_truthy(&(arena_enter_p)) { (f2 | 16) } else { f2 });
+        let f4 = (if al_truthy(&(arena_enter_p)) { (f1 | 16) } else { f1 });
         let f5 = (if al_truthy(&(arena_exit_p)) { (f4 | 32) } else { f4 });
         let f6 = (if al_truthy(&(catch_enter_p)) { (f5 | 64) } else { f5 });
         let flags = (if al_truthy(&(catch_exit_p)) { (f6 | 128) } else { f6 });
         let clobbers = (if al_truthy(&(ext_call_p)) { append(all_caller_clobs, xa_air_ra_tgt_root(target)) } else { (if (al_truthy(&(call_p)) ||
             al_truthy(&(arena_exit_p)) ||
             al_truthy(&(safepoint_p)) ||
-            al_truthy(&(arena_enter_p))) { all_caller_clobs } else { (if al_truthy(&(in_nurs_p)) { vec!["r10"] } else { None }) }) });
+            al_truthy(&(arena_enter_p))) { all_caller_clobs } else { (if al_truthy(&(in_nurs_p)) { vec!["r10", "flags"] } else { None }) }) });
         let var_rt_p = if al_truthy(&(rt_call_p)) {
             (if (!rt_callee.is_none()) { xa_be_x64_rt_variadic_p(rt_callee) } else { None })
         } else {

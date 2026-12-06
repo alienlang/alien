@@ -3858,13 +3858,9 @@ xa_be_x64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs, NogcF
                 true -> (F0 bor 2);
                 false -> F0
             end,
-            F2 = case al_truthy(InNursP) of
-                true -> (F1 bor 4);
-                false -> F1
-            end,
             F4 = case al_truthy(ArenaEnterP) of
-                true -> (F2 bor 16);
-                false -> F2
+                true -> (F1 bor 16);
+                false -> F1
             end,
             F5 = case al_truthy(ArenaExitP) of
                 true -> (F4 bor 32);
@@ -3886,7 +3882,7 @@ xa_be_x64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs, NogcF
                     al_truthy(ArenaEnterP)) of
                     true -> AllCallerClobs;
                     false -> case al_truthy(InNursP) of
-                        true -> ["r10"];
+                        true -> ["r10", "flags"];
                         false -> nil
                     end
                 end
