@@ -3921,24 +3921,16 @@ function xaBeX64MirInstOp(ins: unknown, opstr: unknown, c0: unknown, vmap: unkno
         )
         : null
     );
-    const callP = (
-      al_truthy(inNursP)
-        ? null
-        : (
-          (c0 === 99n)
-            ? (
-              al_equal(opstr, "call") ||
-              (
-                al_equal(opstr, "call.u") ||
-                (
-                  al_equal(opstr, "call.clo") ||
-                  (al_equal(opstr, "call.rt") || (al_equal(opstr, "call.ext") || al_equal(opstr, "call.ext.raw")))
-                )
-              )
-            )
-            : al_equal(opstr, "h.mv.call")
+    const callP = (al_truthy(inNursP) ? null : ((c0 === 99n) ? (
+      al_equal(opstr, "call") ||
+      (
+        al_equal(opstr, "call.u") ||
+        (
+          al_equal(opstr, "call.clo") ||
+          (al_equal(opstr, "call.rt") || (al_equal(opstr, "call.ext") || al_equal(opstr, "call.ext.raw")))
         )
-    );
+      )
+    ) : al_equal(opstr, "h.mv.call")));
     const cloCallP = (al_equal(opstr, "call.clo") || al_equal(opstr, "h.mv.call"));
     const rtGcP = ((rtCallee === null) ? true : al_bool((!al_truthy(xaBeX64RtNogcP(rtCallee)))));
     const nogcCallP = (

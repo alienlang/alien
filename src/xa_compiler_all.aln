@@ -118295,12 +118295,13 @@ zE U2 ^ !zE0 #AA
               (rt-callee (if (and rt-call-p (pairp raw-args)) (xa-air-v-callee-name raw-args) nil))
               (in-nurs-p (and rt-call-p (equal rt-callee "rt_w1d_in_nursery")
                               (fx= (xa-list-len raw-args) 2) (fx= (xa-list-len def-vids) 1)))
-              (call-p (if in-nurs-p
-                        nil
-                        (if (fx= c0 99)
-                          (or (equal opstr "call") (equal opstr "call.u") (equal opstr "call.clo")
-                              (equal opstr "call.rt") (equal opstr "call.ext") (equal opstr "call.ext.raw"))
-                          (equal opstr "h.mv.call"))))
+              (call-p
+                (cond
+                  (in-nurs-p nil)
+                  ((fx= c0 99)
+                   (or (equal opstr "call") (equal opstr "call.u") (equal opstr "call.clo")
+                       (equal opstr "call.rt") (equal opstr "call.ext") (equal opstr "call.ext.raw")))
+                  (t (equal opstr "h.mv.call"))))
               (clo-call-p (or (equal opstr "call.clo") (equal opstr "h.mv.call")))
               (rt-gc-p (if (null rt-callee) t (not (xa-be-x64-rt-nogc-p rt-callee))))
               (nogc-call-p
@@ -135712,10 +135713,11 @@ zE U2 ^ !zE0 #AA
                   (= (w i64) (l.shl v (i 2)))
                   (ret w)))
               (func r3_bswap_fallback ((x i64)) -> (i64)
-                (attrs (effects) (caps))
+                (attrs (effects trap) (caps))
                 (block entry ((x i64))
                   (= (y i64) (l.bswap x))
-                  (ret y)))
+                  (= (z i64) (call r3_clz_leaf y))
+                  (ret z)))
               (func r3_mem_ops ((d ptr) (s ptr) (n i64)) -> (i64)
                 (attrs (effects read write) (caps))
                 (block entry ((d ptr) (s ptr) (n i64))
@@ -135787,7 +135789,7 @@ zE U2 ^ !zE0 #AA
                 (xa-be-x64-ir-has-exact-op-p sel-t-alias (list 76 "e" 1 11))
                 (xa-be-x64-ir-has-exact-op-p sel-f-alias (list 76 "ne" 2 11))
                 (xa-be-x64-ir-has-op-p sel-str-c 5)
-                ;; 4. 2-pass frameless leaf: load+shl leaf is frameless (no push rbp=18), bswap i64 falls back to frame (has 18)
+                ;; 4. 2-pass frameless leaf: load+shl leaf is frameless (no push rbp=18), non-leaf bswap+call keeps frame (has 18)
                 (not (xa-be-x64-ir-has-op-p r3-load-ir 18))
                 (xa-be-x64-ir-has-op-p r3-bsw-ir 18)))
          ;; R4e tests: fast small imm l.memcpy (unrolled 8/4/1, no rep), dyn l.memcpy (<64 loop + >=64 rep), non-tail call.clo fast path
