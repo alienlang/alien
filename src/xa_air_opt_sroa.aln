@@ -23,9 +23,12 @@
 (def xa-air-sroa-vname (op)
   (if (and (pairp op) (eq (car op) 'var)) (nth 1 op) nil))
 
-;; Integer payload of an `(imm-i k)` operand, or nil.
+;; Fixnum payload of an `(imm-i k)` operand, or nil (also for a 64-bit literal outside the fixnum range, so constant
+;; folding never feeds a BigInt to the `fx*` ops).
 (def xa-air-sroa-imm-int (op)
-  (if (and (pairp op) (eq (car op) 'imm-i) (numberp (nth 1 op)) (not (f64p (nth 1 op)))) (nth 1 op) nil))
+  (if (and (pairp op) (eq (car op) 'imm-i) (numberp (nth 1 op)) (not (f64p (nth 1 op))) (xa-air-l-fixnum-fits (nth 1 op)))
+    (nth 1 op)
+    nil))
 
 ;; Type string of an `(imm-type T)` operand, or nil.
 (def xa-air-sroa-imm-type (op)
@@ -405,7 +408,7 @@
   (let ((tag (if (pairp op) (car op) nil)))
     (cond
       ((eq tag 'imm-i)
-       (if (and (not (null (xa-air-sroa-imm-int op))) (xa-air-l-fixnum-fits (nth 1 op))) (cons 'i (nth 1 op)) nil))
+       (if (null (xa-air-sroa-imm-int op)) nil (cons 'i (nth 1 op))))
       ((eq tag 'imm-sym) (cons 's (str (nth 1 op))))
       ((eq tag 'var) (get cv (nth 1 op)))
       (t nil))))
@@ -470,7 +473,7 @@
      (let* ((kc (xa-air-sroa-cv-of (nth 1 args) cv))
             (k (if (and (pairp kc) (eq (car kc) 'i)) (cdr kc) nil))
             (s (if (or (null k) (fx< k 0)) nil (get (xa-air-sroa-r-slots r) (fx+ 11 (fx* k 8))))))
-       (if (pairp s) (cdr s) nil)))
+       (if (and (pairp s) (equal (car s) "val")) (cdr s) nil)))
     (t nil)))
 
 ;; True when an `l.load` of root `r` reads its header word.
@@ -482,7 +485,7 @@
 ;; Vector length of an active vector root, from its length slot, or nil.
 (def xa-air-sroa-vec-len (r)
   (let ((s (get (xa-air-sroa-r-slots r) 3)))
-    (if (and (equal (xa-air-sroa-r-kind r) "vec") (pairp s)) (xa-air-sroa-imm-int (cdr s)) nil)))
+    (if (and (equal (xa-air-sroa-r-kind r) "vec") (pairp s) (equal (car s) "i64")) (xa-air-sroa-imm-int (cdr s)) nil)))
 
 ;; Records the constant facts one instruction defines given the active roots: header and field reads, kind tests,
 ;; vector lengths and the comparisons over them. Returns `(ci cv cb)`.
@@ -581,14 +584,34 @@
 ;;; Use classification
 ;;; ---------------------------------------------------------------------------
 
-;; Positions of the operands of `args` that alias an active root, as a list of `(pos . root-name)`.
+;; Positions of the operands of `args` that alias an active root, as a list of `(pos . root-name)`. An alias nested in
+;; a `blk-ref` or `sw-arm` operand (an `h.case` target argument) gets position -1, which no use action accepts.
 (def xa-air-sroa-alias-args (args j ctx good acc)
   (if (null args)
     acc
-    (let* ((nm (xa-air-sroa-vname (car args)))
+    (let* ((op (car args))
+           (tag (if (pairp op) (car op) nil))
+           (nm (xa-air-sroa-vname op))
            (rn (if (null nm) nil (get (nth 1 ctx) nm))))
       (xa-air-sroa-alias-args (cdr args) (fx+ j 1) ctx good
-        (if (and (not (null rn)) (has good rn)) (cons (cons j rn) acc) acc)))))
+        (cond
+          ((or (eq tag 'blk-ref) (eq tag 'sw-arm)) (xa-air-sroa-alias-nested (list op) ctx good acc))
+          ((and (not (null rn)) (has good rn)) (cons (cons j rn) acc))
+          (t acc))))))
+
+;; Worklist walk of nested `blk-ref` / `sw-arm` operands: every active alias found is recorded at position -1.
+(def xa-air-sroa-alias-nested (ops ctx good acc)
+  (if (null ops)
+    acc
+    (let* ((op (car ops))
+           (tag (if (pairp op) (car op) nil))
+           (nm (xa-air-sroa-vname op))
+           (rn (if (null nm) nil (get (nth 1 ctx) nm))))
+      (cond
+        ((eq tag 'blk-ref) (xa-air-sroa-alias-nested (xa-append-fast (nth 2 op) (cdr ops)) ctx good acc))
+        ((eq tag 'sw-arm) (xa-air-sroa-alias-nested (cons (nth 2 op) (cdr ops)) ctx good acc))
+        ((and (not (null rn)) (has good rn)) (xa-air-sroa-alias-nested (cdr ops) ctx good (cons (cons -1 rn) acc)))
+        (t (xa-air-sroa-alias-nested (cdr ops) ctx good acc))))))
 
 ;; Marks every root of a `(pos . root)` list bad.
 (def xa-air-sroa-mark-bad (hits bad)
@@ -605,6 +628,7 @@
          (ci (nth 0 cs))
          (cv (nth 1 cs)))
     (cond
+      ((fx< pos 0) nil)
       ((not (and (pairp dsts) (null (cdr dsts)))) nil)
       ((and (or (equal op "h.refine") (equal op "h.check")) (not (equal (get alias (xa-air-v-dst-name (car dsts))) rn))) nil)
       ((and (equal op "h.refine") (fx= pos 0) (eq (xa-air-v-op-tag (nth 1 args)) 'imm-fact))
@@ -1021,7 +1045,24 @@
     "      (= (v val) (h.vec.new s a b))\n      (= (n val) (h.vec.len v))\n      (= (k val) (h.const (i 3)))\n"
     "      (= (ok b1) (h.fx.eq n k))\n      (br ok rd bad))\n"
     "    (block rd ()\n      (= (i2 val) (h.const (i 2)))\n      (= (x val) (h.vec.ref v i2))\n      (ret x))\n"
-    "    (block bad ()\n      (ret v))))\n"))
+    "    (block bad ()\n      (ret v)))\n"))
+
+;; Self-test fixture functions, part 3: a pair passed as an `h.case` target argument (kept: the nested block reference
+;; is an escape) and a raw struct holding a non-fixnum 64-bit literal compared by `l.eq` (replaced, never folded).
+(def xa-air-sroa-st-src-c ()
+  (cat
+    "  (func sroa_case ((a val) (b val) (x val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n"
+    "    (block entry ((a val) (b val) (x val))\n      (= (c val) (h.cons a b))\n"
+    "      (h.case x (((i 1) (t1 c))) (default (t1 c)))\n      (jump (t1 c)))\n"
+    "    (block t1 ((p val))\n      (= (y val) (h.car p))\n      (ret y)))\n"
+    "  (func sroa_big ((a i64) (b i64)) -> (val)\n    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+    "    (block entry ((a i64) (b i64))\n      (= (s val) (h.const (sym __struct_pt)))\n"
+    "      (= (p ptr) (l.alloc (i 32) (i 8344)))\n      (l.store (type val) p (i 8) s)\n"
+    "      (l.store (type i64) p (i 16) (i 4611686018427387904))\n      (l.store (type i64) p (i 24) b)\n"
+    "      (= (r val) (l.tag p (i 5)))\n      (= (x i64) (l.load (type i64) r (i 11)))\n"
+    "      (= (e b1) (l.eq x (i 4611686018427387904)))\n      (br e y n))\n"
+    "    (block y ()\n      (= (av val) (l.fix.word a))\n      (ret av))\n"
+    "    (block n ()\n      (= (bv val) (l.fix.word b))\n      (ret bv))))\n"))
 
 ;; Number of instructions with opcode `op` over all blocks of a function.
 (def xa-air-sroa-st-count (blocks b nb op acc)
@@ -1054,7 +1095,7 @@
 ;; function without `loop-opt` is untouched, and the rewritten module passes the AIR verifier. Returns nil on success or
 ;; the failing check names.
 (def xa-air-sroa-selftest ()
-  (let ((pr (xa-air-parse-str (cat "(air-module st_sroa\n" (cat (xa-air-sroa-st-src-a) (xa-air-sroa-st-src-b))))))
+  (let ((pr (xa-air-parse-str (cat "(air-module st_sroa\n" (cat (xa-air-sroa-st-src-a) (cat (xa-air-sroa-st-src-b) (xa-air-sroa-st-src-c)))))))
     (if (xa-air-err-p pr)
       (list (cat "sroa-parse: " (str (cdr pr))))
       (let* ((m0 (cdr pr))
@@ -1079,5 +1120,9 @@
             (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "sroa_pair" "h.cons") 0) "sroa-pair-param-replaced")
             (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "sroa_merge" "h.cons") 2) "sroa-merged-pairs-kept")
             (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "sroa_eq" "h.cons") 1) "sroa-identity-kept")
-            (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "sroa_vec" "h.vec.new") 0) "sroa-tuple-replaced"))
+            (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "sroa_vec" "h.vec.new") 0) "sroa-tuple-replaced")
+            (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "sroa_case" "h.cons") 1) "sroa-hcase-arg-kept")
+            (xa-air-opt-licm-st-check (and (fx= (xa-air-sroa-st-n m "sroa_big" "l.alloc") 0) (fx= (xa-air-sroa-st-n m "sroa_big" "l.eq") 1)
+                                           (xa-air-sroa-st-blk-p m "sroa_big" "y") (xa-air-sroa-st-blk-p m "sroa_big" "n"))
+              "sroa-big-imm-not-folded"))
           nil)))))
