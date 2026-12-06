@@ -423,7 +423,7 @@
 (def xae-pv-trait-form (hn args)
   (if (equal hn "trait")
     (xae-pv-impl-clauses (xae-pv-def-items (xae-trait-body-items (if (pairp args) (cdr args) nil)) nil))
-    (xae-pv-impl-clauses (if (pairp args) (cdr args) nil))))
+    (xae-pv-impl-clauses (xae-pv-def-items (if (pairp args) (cdr args) nil) nil))))
 
 ;; The `(def ...)` default-method items of a trait body.
 (def xae-pv-def-items (xs acc)

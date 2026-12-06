@@ -28,7 +28,7 @@
     (bind (tparams-all evars) (xar-partition-tparams tparams0)
       (let* ((lenvs (xar-t12-len-tparams form tparams-all))
              (tparams (xar-t12-strip-len-tps tparams-all lenvs nil))
-             (params (car (cddr form)))
+             (params (xar-append-fast (xar-t15-erl-where-params (cadr form)) (car (cddr form))))
              (rest (cdr (cddr form)))
              (kw (xar-erl-env-kw env0))
              (cm (xar-erl-env-curmod env0))
@@ -59,12 +59,13 @@
                                    ""))
                        (bounds (xar-tparam-bounds tparams (xar-hdr-constraints (cadr form)) nil))
                        (benv (vec (map) (map) kw cm (xar-erl-env-aliases env0) (xar-erl-env-unqual env0)))
-                       (req-cmt (if (xar-any-bounds-p bounds)
-                                  (cat "% requires: "
-                                    (xar-sanitize-comment
-                                      (xar-bounds-note-in (xar-pascal-tparams tparams kw nil) bounds benv stbl kw "py" nil) nil)
-                                    "\n")
-                                  ""))
+                       (req-cmt (cat (if (xar-any-bounds-p bounds)
+                                       (cat "% requires: "
+                                         (xar-sanitize-comment
+                                           (xar-bounds-note-in (xar-pascal-tparams tparams kw nil) bounds benv stbl kw "py" nil) nil)
+                                         "\n")
+                                       "")
+                                  (xar-t15-erl-where-comment (cadr form) env1 stbl-tp)))
                        (loc-cmt (cond
                                   (is-macro "% @macro\n")
                                   (is-local "% local\n")
@@ -284,6 +285,7 @@
 ;; Check whether a lowercased type parameter is actually emitted by `xar-erl-render-type` for `ty`, matching its exact arity rules so unused Erlang `-type` params get `_`-prefixed.
 (def xar-erl-tvar-used-p (tp ty)
   (cond
+    ((xar-t15-record-p ty) (xar-t15-erl-record-tvar-used-p tp ty))
     ((symbolp ty)
      (bind (_isb nm) (xar-strip-bang (string-downcase (str ty)))
        (equal nm tp)))
@@ -338,6 +340,8 @@
 ;; Check whether an Alien type expression references only built-in Erlang types, scoped type vars, and declared safe `-type` aliases.
 (def xar-erl-type-safe-p (ty env stbl tpset safe-set)
   (cond
+    ((xar-t15-record-p ty) (xar-t15-erl-record-safe-p ty env stbl tpset safe-set))
+    ((xar-t15-projection-trait ty stbl) t)
     ((symbolp ty)
      (bind (isb nm) (xar-strip-bang (string-downcase (str ty)))
        (let ((raw-sym (if isb (sub (str ty) 1 (len (str ty))) (str ty))))
@@ -770,7 +774,9 @@
 ;; Render a Wave-T9C trait in Erlang: a commented callback block with supertrait and default notes,
 ;; since the dispatch itself is resolved before any Erlang code exists.
 (def xar-erl-render-trait (f env stbl doc annotate)
-  (bind (traw tyvar) (xar-trait-hdr f)
+  (if (xar-t15-trait-p f)
+    (xar-t15-erl-render-trait f env stbl doc annotate)
+    (bind (traw tyvar) (xar-trait-hdr f)
     (let* ((kw (xar-erl-env-kw env))
            (cm (xar-erl-env-curmod env))
            (tkey (xar-resolve-trait-key-raw traw cm (xar-erl-env-aliases env) (xar-erl-env-unqual env) stbl))
@@ -784,7 +790,7 @@
       (cat doc ann "% " (xar-sanitize-comment (xar-trait-note tname) nil) "\n"
         (xar-erl-trait-supers-note f tname stbl)
         (xar-erl-trait-callbacks (xar-trait-methods f) env stbl-tp kw tpset nil)
-        (xar-erl-trait-defaults-note f kw stbl) "\n"))))
+        (xar-erl-trait-defaults-note f kw stbl) "\n")))))
 
 ;; Comment recording a trait's supertraits: every impl of the trait also implements each of them.
 (def xar-erl-trait-supers-note (f (tname str) stbl) -> str
@@ -998,7 +1004,9 @@
 ;; Render a Wave-T9C impl in Erlang: the per-impl functions in their own module plus, at the trait's
 ;; last impl, the monomorphic forwarders under the trait's declaring module.
 (def xar-erl-render-impl (f env stbl doc annotate)
-  (bind (traw ty) (xar-impl-hdr f)
+  (if (xar-t15-impl-p f env stbl)
+    (xar-t15-erl-render-impl f env stbl doc annotate)
+    (bind (traw ty) (xar-impl-hdr f)
     (let* ((cm (xar-erl-env-curmod env))
            (kw (xar-erl-env-kw env))
            (tkey (xar-resolve-trait-key-raw traw cm (xar-erl-env-aliases env) (xar-erl-env-unqual env) stbl))
@@ -1021,7 +1029,7 @@
       (cat doc ann "% " (xar-sanitize-comment (cat "Alien impl (" tname " " (xar-ty-expr-label ty) ")") nil) "\n"
         (xar-erl-render-impl-defs mems env stbl annotate nil)
         (xar-erl-render-impl-defs fwds fwd-env stbl annotate nil)
-        disp))))
+        disp)))))
 
 ;; Full Erlang rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling,
 ;; single-module naming, records, functions, `al_toplevel/0`, and selective (and checked `num`) helpers.

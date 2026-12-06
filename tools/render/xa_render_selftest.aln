@@ -330,46 +330,66 @@
     (ok "t")
     (t "nil")))
 
-;; Run dependency preflight for optional `python3`/`node`/`gofmt`/`erlc`/`rustc`/`g++`/`go` tools, print availability, and cache resolved paths in `td` for parallel workers.
+;; Run dependency preflight for optional external validator tools, print availability, and cache resolved paths in `td` for parallel workers.
 (def xar-preflight-td (td) (!io !fs !exec)
-  (print "--- dependency preflight (python3/node/gofmt/erlc/rustc/g++/go are optional; checks needing them [SKIP] when missing) ---")
+  (print "--- dependency preflight (python3/node/tsc/gofmt/erlc/erl/rustc/g++/go/swiftc/kotlinc are optional; checks needing them [SKIP] when missing) ---")
   (let ((py (xar-which "python3"))
         (nd (xar-which "node"))
+        (tsc (xar-which "tsc"))
         (gf (xar-which "gofmt"))
         (el (xar-which "erlc"))
+        (erl (xar-which "erl"))
         (rs (xar-which "rustc"))
         (gp (xar-which "g++"))
-        (go (xar-which "go")))
+        (go (xar-which "go"))
+        (sw (xar-which "swiftc"))
+        (kt (xar-which "kotlinc")))
     (xar-write-tool-cache td "go" go)
     (xar-write-tool-cache td "python3" py)
     (xar-write-tool-cache td "node" nd)
+    (xar-write-tool-cache td "tsc" tsc)
     (xar-write-tool-cache td "gofmt" gf)
     (xar-write-tool-cache td "erlc" el)
+    (xar-write-tool-cache td "erl" erl)
     (xar-write-tool-cache td "rustc" rs)
     (xar-write-tool-cache td "g++" gp)
+    (xar-write-tool-cache td "swiftc" sw)
+    (xar-write-tool-cache td "kotlinc" kt)
     (print (cat "  python3: " (if (equal py "") "MISSING" py)))
     (print (cat "  node: " (if (equal nd "") "MISSING" nd)))
+    (print (cat "  tsc: " (if (equal tsc "") "MISSING" tsc)))
     (print (cat "  gofmt: " (if (equal gf "") "MISSING" gf)))
     (print (cat "  erlc: " (if (equal el "") "MISSING" el)))
+    (print (cat "  erl: " (if (equal erl "") "MISSING" erl)))
     (print (cat "  rustc: " (if (equal rs "") "MISSING" rs)))
     (print (cat "  g++: " (if (equal gp "") "MISSING" gp)))
-    (print (cat "  go: " (if (equal go "") "MISSING" go))))
+    (print (cat "  go: " (if (equal go "") "MISSING" go)))
+    (print (cat "  swiftc: " (if (equal sw "") "MISSING" sw)))
+    (print (cat "  kotlinc: " (if (equal kt "") "MISSING" kt))))
   (print "--- end preflight ---"))
 
 ;; Print the startup dependency preflight banner reporting whether optional host validator tools
 ;; were found.
 (def xar-preflight () (!io !fs-ro !exec)
-  (print "--- dependency preflight (python3/node/gofmt/erlc/g++ are optional; checks needing them [SKIP] when missing) ---")
+  (print "--- dependency preflight (python3/node/tsc/gofmt/erlc/erl/g++/swiftc/kotlinc are optional; checks needing them [SKIP] when missing) ---")
   (let ((py (xar-which "python3"))
         (nd (xar-which "node"))
+        (tsc (xar-which "tsc"))
         (gf (xar-which "gofmt"))
         (el (xar-which "erlc"))
-        (gp (xar-which "g++")))
+        (erl (xar-which "erl"))
+        (gp (xar-which "g++"))
+        (sw (xar-which "swiftc"))
+        (kt (xar-which "kotlinc")))
     (print (cat "  python3: " (if (equal py "") "MISSING" py)))
     (print (cat "  node: " (if (equal nd "") "MISSING" nd)))
+    (print (cat "  tsc: " (if (equal tsc "") "MISSING" tsc)))
     (print (cat "  gofmt: " (if (equal gf "") "MISSING" gf)))
     (print (cat "  erlc: " (if (equal el "") "MISSING" el)))
-    (print (cat "  g++: " (if (equal gp "") "MISSING" gp))))
+    (print (cat "  erl: " (if (equal erl "") "MISSING" erl)))
+    (print (cat "  g++: " (if (equal gp "") "MISSING" gp)))
+    (print (cat "  swiftc: " (if (equal sw "") "MISSING" sw)))
+    (print (cat "  kotlinc: " (if (equal kt "") "MISSING" kt))))
   (print "--- end preflight ---"))
 
 ;; Syntax-check a rendered Python file via `python3 -c 'import ast...'`, returning `(values t
@@ -1685,8 +1705,8 @@
 
 ;; Self-test verifying parameterized containers (`pvec`/`!vec`/`!map`/`pair`), `@unique` annotations,
 ;; container/index guards for `map-get-or`/`get-or`/`vec-get-or`/`pvec-get-or`/`list-head-or`/`try-parse-lisp`,
-;; and compact shadow protection across all 7 targets (py, js, ts, rust, go, erl, compact).
-(def xar-st-containers-and-helpers (td) (!io !fs !exec)
+;; compact shadow protection across 7 targets, and the Wave-T15 renderer self-test suite.
+(def xar-st-containers-and-helpers (td) (!io !fs !exec !try)
   (let* ((src (cat
                 "(struct Bag (pv (pvec i64)) (uv (!vec str)) (um (!map str i64)) (pr (pair str i64)) (nested (pvec (vec i64))))\n"
                 "(def lookup ((m (!map str i64)) (v (!vec i64)) (p (pvec i64)) (xs (list i64))) -> (pair str i64)\n"
@@ -1769,16 +1789,18 @@
                                                 (xar-has-all cmp "(pvec i64)" "(!vec i64)" "(!map str i64)" "(get-or m" "(vec-get-or u" "(pvec-get-or p"
                                                   "(list-head-or xs" "(try-parse-lisp s)")
                                                 sh-ok))
-                                   (ok (and py-ok js-ok ts-ok rs-ok go-ok erl-ok cmp-ok)))
-                              (xar-st-report "containers-and-helpers" ok
-                                (if ok
-                                  "pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok"
-                                  (cat "py=" (str py-ok) ":" (xar-trim (cadr pr)) " " (xar-trim (nth 2 pr))
-                                       " js=" (str js-ok) ":" (xar-trim (cadr jr)) " " (xar-trim (nth 2 jr))
-                                       " ts=" (str ts-ok) " rs=" (str rs-ok)
-                                       " go=" (str go-ok) ":" go-fmt-err
-                                       " erl=" (str erl-ok) ":" erlc-err
-                                       " cmp=" (str cmp-ok) " sh=" (str sh-ok))))))))))))
+                                   (ok (and py-ok js-ok ts-ok rs-ok go-ok erl-ok cmp-ok))
+                                   (ok-orig (xar-st-report "containers-and-helpers" ok
+                                              (if ok
+                                                "pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok"
+                                                (cat "py=" (str py-ok) ":" (xar-trim (cadr pr)) " " (xar-trim (nth 2 pr))
+                                                     " js=" (str js-ok) ":" (xar-trim (cadr jr)) " " (xar-trim (nth 2 jr))
+                                                     " ts=" (str ts-ok) " rs=" (str rs-ok)
+                                                     " go=" (str go-ok) ":" go-fmt-err
+                                                     " erl=" (str erl-ok) ":" erlc-err
+                                                     " cmp=" (str cmp-ok) " sh=" (str sh-ok)))))
+                                   (ok-t15 (xar-t15-test-run td)))
+                              (and ok-orig ok-t15)))))))))
 
 ;; R4-10: match or-patterns with bindings (py/js/ts/rust + expr + guarded), nested cons-patterns, Rust non-ADT fallback.
 (def xar-st-r4-10-match (td) (!io !fs !exec)

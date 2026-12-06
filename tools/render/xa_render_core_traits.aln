@@ -8,7 +8,7 @@
        (and (fx> (len s) 1) (fx= (at s 0) 33))))
     ((and (pairp ty) (symbolp (car ty)))
      (bind (isb hn) (xar-strip-bang (string-downcase (str (car ty))))
-       (and isb (xar-str-eq2 hn "vec" "map"))))
+       (and isb (or (xar-str-eq2 hn "vec" "map") (equal hn "record")))))
     (t nil)))
 
 ;; Lowercased parameter name of one generic header element: a bare type parameter, or the head of a
@@ -68,7 +68,7 @@
   (or (symbolp hdr)
       (and (pairp hdr) (xar-proper-list-p hdr)
            (symbolp (car hdr)) (not (null (car hdr))) (not (eq (car hdr) t))
-           (xar-all-p (cdr hdr) (lambda (x) (or (symbolp x) (xar-tparam-constrained-p x)))))))
+           (xar-t15-fn-hdr-tail-p (cdr hdr)))))
 
 ;; Build the `lowercased parameter -> constraint names` map of a generic header tail, the single
 ;; source every target renderer reads Wave-T9C bounds from.
@@ -84,7 +84,7 @@
 ;; Constraint map of a `def` header (empty when the declaration constrains nothing).
 (def xar-hdr-constraints (hdr)
   (if (and (pairp hdr) (symbolp (car hdr)))
-    (xar-hdr-constraints-loop (cdr hdr) (map))
+    (xar-hdr-constraints-loop (xar-t15-header-params hdr) (map))
     (map)))
 
 ;; Constraint-name lists aligned with a declaration's value type parameters, so bound rendering
@@ -104,7 +104,7 @@
 ;; Split a function header (symbol or `(name tp1 ...)`) into `(values fn-sym raw-name tparams)`.
 (def xar-split-fn-hdr (hdr)
   (if (and (pairp hdr) (symbolp (car hdr)))
-    (values (car hdr) (str (car hdr)) (xar-tparam-strs (cdr hdr) nil))
+    (values (car hdr) (str (car hdr)) (xar-tparam-strs (xar-t15-header-params hdr) nil))
     (values hdr (if (symbolp hdr) (str hdr) "") nil)))
 
 ;; Attach the active generic type-parameter set to an immutable symbol table copy for scoped type rendering.
@@ -236,6 +236,8 @@
      (let ((hn (string-downcase (str (car arg))))
            (args (cdr arg)))
        (cond
+         ((equal hn "__xar_t15_call") (nth 5 (cadr arg)))
+         ((and (equal hn "cdr") (pairp args)) (xar-t15-pair-item-type (car args) 1 stbl))
          ((and (or (equal hn "at") (equal hn "vec-ref") (equal hn "pvec-ref")
                    (equal hn "vec-get-or") (equal hn "pvec-get-or")
                    (equal hn "car") (equal hn "list-head-or"))
@@ -243,7 +245,8 @@
           (let ((cty (xar-infer-arg-ty (car args) stbl)))
             (if (and (pairp cty) (symbolp (car cty)) (pairp (cdr cty)))
               (bind (_isb chn) (xar-strip-bang (string-downcase (str (car cty))))
-                (if (or (equal chn "vec") (equal chn "pvec") (equal chn "list"))
+                (if (or (and (equal hn "car") (equal chn "pair"))
+                        (equal chn "vec") (equal chn "pvec") (equal chn "list"))
                   (cadr cty)
                   nil))
               nil)))
@@ -663,7 +666,8 @@
     ((not (pairp xs)) (reverse acc))
     ((xar-super-kw-p (car xs)) (xar-trait-items-loop (if (pairp (cdr xs)) (cddr xs) nil) acc))
     ((xar-trait-default-def-p (car xs)) (xar-trait-items-loop (cdr xs) (cons (xar-default-as-decl (car xs)) acc)))
-    ((xar-t11-marker-p (car xs)) (xar-trait-items-loop (cdr xs) acc))
+    ((or (xar-t11-marker-p (car xs)) (xar-t15-assoc-p (car xs)))
+     (xar-trait-items-loop (cdr xs) acc))
     ((xar-trait-bodyless-def-p (car xs)) (xar-trait-items-loop (cdr xs) (cons (xar-default-as-decl (car xs)) acc)))
     (t
      (let ((d (car xs)))
@@ -751,21 +755,19 @@
   (and (pairp f) (symbolp (car f)) (equal (str (car f)) "impl")
        (fx>= (xar-proper-list-len f) 2)
        (pairp (cadr f)) (xar-proper-list-p (cadr f))
-       (if (symbolp (car (cadr f)))
-         (pairp (cdr (cadr f)))
-         (and (xar-impl-cons-shape-p (cadr f))
-              (pairp (cddr f)) (pairp (car (cddr f))) (xar-proper-list-p (car (cddr f)))
-              (symbolp (car (car (cddr f)))) (pairp (cdr (car (cddr f))))))))
+       (if (xar-t15-param-impl-p f)
+         (and (xar-impl-cons-shape-p (cadr f)) (pairp (cdr (nth 2 f))))
+         (and (symbolp (car (cadr f))) (pairp (cdr (cadr f)))))))
 
 ;; Recognize the Wave-T11 constraint list `((a Ord) (b))` that opens a parameterized impl.
 (def xar-impl-cons-shape-p (x) -> bool
   (and (pairp x) (xar-proper-list-p x)
-       (xar-all-p x (lambda (c) (and (pairp c) (symbolp (car c)) (xar-proper-list-p c)
-                                     (xar-all-p (cdr c) (lambda (s) (symbolp s))))))))
+       (xar-all-p x (lambda (c) (or (and (symbolp c) (not (xar-t15-keyword-p c)))
+                                    (and (pairp c) (symbolp (car c)) (xar-all-syms-p (cdr c))))))))
 
 ;; True for a parameterized impl `(impl ((a Ord)) (Ord (list a)) ...)`.
 (def xar-impl-param-p (f) -> bool
-  (pairp (car (cadr f))))
+  (xar-t15-param-impl-p f))
 
 ;; Header `(Trait Type)` of an impl, skipping the constraint list of a parameterized impl.
 (def- xar-impl-hdr-form (f)
@@ -773,7 +775,7 @@
 
 ;; Constraint list `((a Ord) ...)` of a parameterized impl, or `nil` for a concrete one.
 (def xar-impl-cons (f)
-  (if (xar-impl-param-p f) (cadr f) nil))
+  (xar-t15-impl-params f))
 
 ;; Split an impl header into `(values trait-raw type-expr)`.
 (def xar-impl-hdr (f)
@@ -984,7 +986,7 @@
 (def xar-impl-expansion-parts-in (f (tkey str) impl-mod stbl)
   (let* ((mems (xar-impl-renamed-members-in f tkey impl-mod))
          (recs (xar-trait-impl-recs tkey stbl))
-         (fwds (if (xar-impl-is-last-rec-p f impl-mod recs)
+         (fwds (if (and (not (xar-t15-impl-p f nil stbl)) (xar-impl-is-last-rec-p f impl-mod recs))
                  (xar-append-fast (xar-trait-forwarder-defs tkey stbl) (xar-trait-dispatch-defs tkey stbl))
                  nil)))
     (values mems fwds)))
@@ -1318,7 +1320,7 @@
     (values (reverse acc) tbl claims)
     (let ((f (car forms)))
       (cond
-        ((and (xar-trait-form-p f) (not (null (xar-trait-defaults f))))
+        ((and (xar-trait-form-p f) (not (xar-t15-trait-p f)) (not (null (xar-trait-defaults f))))
          (bind (traw _tv) (xar-trait-hdr f)
            (let ((tkey (xar-t11-decl-key traw scope)))
              (bind (nf claims2) (xar-t11-name-defaults f taken claims scope tkey homes)
@@ -1332,7 +1334,8 @@
 (def- xar-t11-dflt-keys (forms (scope str) acc)
   (cond
     ((not (pairp forms)) acc)
-    ((and (xar-trait-form-p (car forms)) (not (null (xar-trait-defaults (car forms)))))
+    ((and (xar-trait-form-p (car forms)) (not (xar-t15-trait-p (car forms)))
+          (not (null (xar-trait-defaults (car forms)))))
      (xar-t11-dflt-keys (cdr forms) scope (bind (traw _tv) (xar-trait-hdr (car forms)) (put acc (xar-t11-decl-key traw scope) t))))
     ((and (pairp (car forms)) (symbolp (car (car forms))) (equal (str (car (car forms))) "module") (pairp (cdr (car forms))))
      (xar-t11-dflt-keys (cdr forms) scope
