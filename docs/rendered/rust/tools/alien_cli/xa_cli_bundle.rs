@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 160 fns, 0 structs | 57 effectful]
+// [Alien pure view (rust) | 159 fns, 0 structs | 57 effectful]
 // effects: sys-exec=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -590,7 +590,7 @@ fn xac_macro_context(opts: XacOpts, compiler: String) -> Val {
 /// Invalidate pre-fix cache entries while keeping whole-program and private-module namespaces distinct.
 // local
 fn xac_macro_key(ctx: Val, kind: String, src: String) -> String {
-    xac_macro_digest(concat((if (kind == "prog") { "alien-macro-cache-v4\n" } else { "alien-macro-cache-v5\n" }), kind, "\n", tail(ctx), "\n", src))
+    xac_macro_digest(concat((if (kind == "prog") { "alien-macro-cache-v7\n" } else { "alien-macro-cache-v5\n" }), kind, "\n", tail(ctx), "\n", src))
 }
 
 /// Give an entry's payload and sidecar the same basename.
@@ -827,12 +827,10 @@ fn xac_macro_run_snapshot(runner: Val, entry: String, src: String) -> Val {
     }
 }
 
-/// Return the cached whole-program expansion or expand/publish an exact snapshot on a miss. An expansion the
-/// compiler marked non-cacheable (a module program whose flattened text drops module privacy) is never published,
-/// so a later build compiles the original source instead of reusing privacy-losing text.
+/// Cache reusable expansions and negative skips (privacy or shared literals); required tooling can still print either.
 // local
 // !caps: (!fs !exec !try)
-fn xac_macro_program(runner: Val, ctx: Val, path: String, src: String) -> Val {
+fn xac_macro_program(runner: Val, ctx: Val, path: String, src: String, required: bool) -> Val {
     if ctx.is_none() {
         xac_macro_run(runner, "xa-expand-program-source", path)
     } else {
@@ -841,19 +839,27 @@ fn xac_macro_program(runner: Val, ctx: Val, path: String, src: String) -> Val {
         if stringp(hit) {
             vec![0, hit, ""]
         } else {
-            let r = xac_macro_run_snapshot(runner, "xa-expand-program-source", src);
-            if ((nth(0, r) == 0) && (!(al_truthy(&(xac_macro_nocache_p(nth(1, r))))))) {
+            let skip = xac_macro_entry(ctx, "skip", xac_macro_key(ctx, "prog-skip", src));
+            let r = if (xac_macro_read(skip) == "skip") {
+                vec![1, "", ""]
+            } else {
+                xac_macro_run_snapshot(runner, "xa-expand-program-source-cacheable", src)
+            };
+            if ((nth(0, r) == 0) && (!(al_truthy(&(string_eq_at(nth(1, r), 0, ";; xa-nocache:")))))) {
                 xac_macro_publish(ctx, entry, nth(1, r));
+                r
+            } else {
+                if (nth(0, r) == 0) {
+                    xac_macro_publish(ctx, skip, "skip");
+                }
+                if al_truthy(&(required)) {
+                    xac_macro_run_snapshot(runner, "xa-expand-program-source", src)
+                } else {
+                    vec![1, "", ""]
+                }
             }
-            r
         }
     }
-}
-
-/// Whether an expansion carries the compiler's non-cacheable marker line.
-// local
-fn xac_macro_nocache_p(txt: String) -> bool {
-    string_eq_at(txt, 0, ";; xa-mod-flat:")
 }
 
 /// Release the staging snapshot of an expansion. It never points at a cache entry.
@@ -904,11 +910,9 @@ fn xac_expand_macro_input(opts: XacOpts, runner: Val, src_path: String, src: Str
         xac_macro_context(opts, tail(runner))
     };
     if (al_truthy(&(ctx)) || al_truthy(&(required))) {
-        let r = xac_macro_program(runner, ctx, src_path, src);
+        let r = xac_macro_program(runner, ctx, src_path, src, required);
         if (nth(0, r) == 0) {
-            if ((!al_truthy(&(required))) &&
-                (al_truthy(&(xac_expanded_has_defmacro_p(nth(1, r)))) ||
-                    al_truthy(&(xac_macro_nocache_p(nth(1, r)))))) {
+            if ((!al_truthy(&(required))) && al_truthy(&(xac_expanded_has_defmacro_p(nth(1, r))))) {
                 cons(sym("direct"), src_path)
             } else {
                 xac_let_ok_with(
@@ -1115,7 +1119,7 @@ pub fn xac_do_expand_macros(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
                             (|| {
                                 let src = read_file(work_path);
                                 let ctx = (if al_truthy(&(bpair)) { al_at(head(bpair), 1) } else { (if al_truthy(&(xac_may_have_defmacro_p(src))) { xac_macro_context(opts, compiler) } else { None }) });
-                                xac_macro_program(cons(None, compiler), ctx, work_path, src)
+                                xac_macro_program(cons(None, compiler), ctx, work_path, src, true)
                             })
                         );
                         let ex = if al_eq(al_at(probe, 0), sym("ok")) {

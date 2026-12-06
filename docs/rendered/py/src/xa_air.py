@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 229 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 232 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3052,4 +3052,46 @@ def xa_air_v_check_unique_blks_uses(blocks, b, nb, in_edges_m, valtbl, uses_m, f
 # Convenience wrapper invoking xa-air-v-check-unique-blks-uses with an empty use-count map.
 def xa_air_v_check_unique_blks(blocks, b, nb, in_edges_m, valtbl, fn_name, errs):
     return xa_air_v_check_unique_blks_uses(blocks, b, nb, in_edges_m, valtbl, {}, fn_name, errs)
+
+# Find the data label recorded for the identical source datum object `src` in bucket `ents`, scanning at most `lim`
+# recent entries to stay linear on pathological identical-content tables, or nil.
+def xa_air_l_ident_find(ents, src, lim):
+    if ((ents is None) or (lim <= 0)):
+        return None
+    elif al_eq(head(head(ents)), src):
+        return tail(head(ents))
+    else:
+        return xa_air_l_ident_find(tail(ents), src, al_wrap((lim - 1)))
+
+# Compute a cheap deterministic `datatbl` bucket key for source-identity lookup so distinct literals do not trigger
+# O(n^2) linear scans and large (>128-node) literals avoid megabyte formatting.
+def xa_air_l_ident_bkey(kind, payload):
+    if al_equal(kind, "vec"):
+        if al_truthy(xa_air_l_small_sexp_p(payload, None, 128)):
+            return ("QV:" + xa_std_format_sexp(payload))
+        else:
+            return ("QVL:" + number_to_string(al_len(payload)))
+    elif al_truthy(xa_air_l_small_sexp_p(payload, None, 128)):
+        return ("QP:" + xa_std_format_sexp(payload))
+    elif symbolp(head(payload)):
+        return ("QPL:S:" + symbol_to_string(head(payload)))
+    else:
+        return "QPL:"
+
+# Reuse the module data label recorded for the identical source datum object `src` (bucketed by `kind` and compact
+# content or coarse shape, checking the newest 256 entries), or allocate a fresh label preserving per-occurrence identity.
+def xa_air_l_ident_data(pfx, kind, src, payload, st):
+    tbl = xa_air_l_st_datatbl(st)
+    bkey = xa_air_l_ident_bkey(kind, payload)
+    ents = tbl.get(bkey)
+    hit = xa_air_l_ident_find(ents, src, 256)
+    if (not (hit is None)):
+        return cons(hit, st)
+    else:
+        did = xa_air_l_st_dataid(st)
+        lbl = (pfx + number_to_string(did))
+        ntbl = map_put(tbl, bkey, cons(cons(src, lbl), ents))
+        ndata = cons([lbl, kind, payload], xa_air_l_st_datarev(st))
+        st1 = xa_air_l_st_set_data(st, ntbl, ndata, al_wrap((did + 1)))
+        return cons(lbl, st1)
 

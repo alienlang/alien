@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 137 fns, 19 structs | 81 effectful]
+// [Alien pure view (js) | 138 fns, 19 structs | 81 effectful]
 // effects: spawn=12
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2551,16 +2551,41 @@ function acr_h2__cliCancelStream(cs, sid, errCode) {
   }
 }
 
+/** Find the payload key of the oldest stale (timed-out, reply-to=nil) PING entry, or nil if none. */
+// local
+/** @param {ReadonlyMap<string, AcrH2__H2PingWait>} pings @param {readonly string[]} ks @param {(string | null)} bestK @param {bigint} bestTok @returns {(string | null)} */
+function acr_h2__cliOldestStalePing(pings, ks, bestK, bestTok) {
+  if ((ks === null)) {
+    return bestK;
+  } else {
+    const k = head(ks);
+    const w = pings.get(k);
+    const tok = acr_h2__h2pingwaitToken(w);
+    if (((acr_h2__h2pingwaitReplyTo(w) === null) && ((bestK === null) || (tok < bestTok)))) {
+      return acr_h2__cliOldestStalePing(pings, tail(ks), k, tok);
+    } else {
+      return acr_h2__cliOldestStalePing(pings, tail(ks), bestK, bestTok);
+    }
+  }
+}
+
 /**
- * Register a PING waiter; a payload already outstanding (live or stale) or more than 64
- * outstanding pings are refused so ACKs always correlate with exactly one waiter.
+ * Register a PING waiter; refuses any payload already in the 64-slot table (live or stale) to
+ * prevent ACK aliasing, and refuses when all 64 slots hold live waiters. When full for a distinct
+ * fresh payload, evicts the oldest stale timed-out entry so transient timeouts cannot wedge PINGs.
  */
 // local
 /** @param {AcrH2__H2CliState} cs @param {Pid<AcrH2__H2ClientReply>} replyTo @param {string} opaque8 @caps !actors @returns {AcrH2__H2CliState} */
 function acr_h2__cliOnPingReq(cs, replyTo, opaque8) {
-  const pings = acr_h2__h2clistatePings(cs);
+  const pings0 = acr_h2__h2clistatePings(cs);
   const cself = self();
   const tok = acr_h2__h2clistatePingSeq(cs);
+  const evict = (
+    ((!pings0.has(opaque8)) && (al_len(pings0) >= 64n))
+      ? acr_h2__cliOldestStalePing(pings0, mapKeys(pings0), null, 0n)
+      : null
+  );
+  const pings = ((evict === null) ? pings0 : mapDel(pings0, evict));
   if ((pings.has(opaque8) || (al_len(pings) >= 64n))) {
     send(replyTo, AcrH2__H2PingStarted(cself, -1n));
     return cs;
@@ -2916,8 +2941,9 @@ function acr_h2__acrH2CancelStream(client, streamId) {
 
 /**
  * Send an HTTP/2 PING with an 8-byte opaque payload and wait up to timeout-ms for its ACK; returns
- * nil on timeout (the waiter is then marked stale), when the same payload is still outstanding, or
- * when 64 pings are already outstanding.
+ * nil on timeout (the waiter is marked stale), when the same payload is still present in the 64-slot
+ * table (live or stale), or when 64 live pings are already outstanding. Callers should use distinct
+ * payloads when keepalives may time out.
  */
 /** @param {AcrH2__H2Client} client @param {string} opaque8 @param {bigint} timeoutMs @caps !actors @returns {(string | null)} */
 function acr_h2__acrH2Ping(client, opaque8, timeoutMs) {

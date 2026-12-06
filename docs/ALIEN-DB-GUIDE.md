@@ -294,9 +294,9 @@ Subscribe to real-time change streams via `sh/db-shard-subscribe` (emits `DbChan
 
 ### Live PostgreSQL v3.0 Wire Server (`exp.db.acr_pg_srv`)
 Bind a loopback `127.0.0.1` PostgreSQL v3.0 wire endpoint directly onto any `DbShard`:
-- **Auth & bounds**: constant-time password check, Slowloris monotonic read deadlines, quote-aware multi-statement `;` rejection, 10,000-row cap, 16 MiB response cap.
+- **Auth & bounds**: constant-time password check, Slowloris monotonic read deadlines, quote-aware multi-statement `;` rejection, 10,000-row cap, 16 MiB response cap (a larger result is an error with SQLSTATE `54000`).
 - **Simple & Extended Query**: `Query ('Q')`, `Parse ('P')`, `Bind ('B')` (full multi-digit `$1`..`$9999` + NULL parameters), `Describe ('D')`, `Execute ('E')`, `Close ('C')` (invalidates dependent portals), `Flush ('H')`, `Sync ('S')`.
-- **DML & SI Transactions**: `INSERT`, `UPDATE`, `DELETE`, and `BEGIN` / `COMMIT` / `ROLLBACK` backed by `db-begin-si` / `db-commit-si`, returning PostgreSQL SQLSTATE `40001` on concurrent write-write conflict and entering failed-transaction (`'E'`) state until `ROLLBACK`.
+- **DML & SI Transactions**: `INSERT`, `UPDATE`, `DELETE`, and `BEGIN` / `COMMIT` / `ROLLBACK` backed by `db-begin-si` / `db-commit-si`. Autocommit DML runs as a one-statement SI transaction that re-evaluates on a fresh snapshot after a write-write conflict (SQLSTATE `40001` once its retries run out). As in PostgreSQL, an error inside `BEGIN` leaves the block in the failed-transaction (`'E'`) state until `ROLLBACK` (a `COMMIT` there also rolls back), while a `COMMIT` that loses a write-write conflict returns `40001` and ends the block; every session exit releases the block's snapshot lease.
 
 ---
 

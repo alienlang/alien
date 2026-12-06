@@ -1705,7 +1705,8 @@ static bool rt_wpq_gemm(RtState *st, const float *a, const uint8_t *wp, const fl
     if (!g.bad) {
         int64_t units = q4 ? rt_wp_ceil(rt_wp_ceil(n, 16), 2) : rt_wp_ceil(n, 16);
         double work = (double)m * (double)n * (double)k;
-        int gt = work < 524288.0 ? 1 : (units < nt ? (int)units : nt);
+        double wbytes = q4 ? 0.5 * (double)n * (double)k : (double)n * (double)k;
+        int gt = work < 524288.0 ? 1 : rt_wp_decode_cap(units < nt ? (int)units : nt, m, wbytes);
         RtPoolTaskFn fn = q4 ? rt_wpq4_task : rt_wpq8_task;
         if (gt > 1) rt_pool_run(&st->pool, gt, fn, &g);
         else fn(&g, 0, 1);
@@ -1866,7 +1867,7 @@ static bool rt_wpq0_gemm(RtState *st, const float *a, const uint8_t *wp, const u
     rt_pool_init(&st->pool);
     int nt = st->pool.nthreads > 1 ? st->pool.nthreads : 1;
     int64_t np = rt_wp_ceil(n, 32);
-    int gt = (double)m * (double)n * (double)k < 524288.0 ? 1 : (np < nt ? (int)np : nt);
+    int gt = (double)m * (double)n * (double)k < 524288.0 ? 1 : rt_wp_decode_cap(np < nt ? (int)np : nt, m, (double)n * (double)k);
     if (gt > 1) rt_pool_run(&st->pool, gt, rt_wpq0_task, &g);
     else rt_wpq0_task(&g, 0, 1);
     return !g.bad;

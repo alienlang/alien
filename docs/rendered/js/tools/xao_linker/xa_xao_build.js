@@ -442,7 +442,7 @@ function xalUnitNeedsMexpP(src, pmset) {
 function xalXmePath(cacheDir, compKey, idx, srcSha, preSha) {
   return xalPathJoin(
     cacheDir,
-    ("xme_" + xalSha256MultiHex([compKey, "xme3", al_str(idx), srcSha, preSha]) + ".xme")
+    ("xme_" + xalSha256MultiHex([compKey, "xme4", al_str(idx), srcSha, preSha]) + ".xme")
   );
 }
 
