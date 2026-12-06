@@ -133,13 +133,15 @@ int main(int argc, char **argv) {
     drain_effects(host, NULL, NULL, 0);
     need(find_by_text(&mock, "Xen") != NULL, "Xen · Mars row rendered");
 
-    /* 3. Feed photo Double-Tap + transient Pinch (pid = 1) */
-    const AmMockView *photo = find_by_handler(&mock, AM_EV_DOUBLE_TAP, 200001);
-    need(photo != NULL && photo->handlers[AM_EV_TAP] == 400001 &&
+    /* 3. Feed photo instant TAP + transient Pinch, plus Like pill heart burst (pid = 1) */
+    const AmMockView *photo = find_by_handler(&mock, AM_EV_TAP, 400001);
+    need(photo != NULL && photo->handlers[AM_EV_DOUBLE_TAP] == 0 &&
          photo->handlers[AM_EV_PINCH] == 300001 && photo->handlers[AM_EV_PAN] == 0,
-         "feed photo binds TAP + DOUBLE_TAP + PINCH without PAN");
-    need(am_ios_host_send_double_tap(host, photo->node_id, 200001, am_ios_host_view_epoch(host),
-                                     1600, 960, 40) == AM_OK, "double tap");
+         "feed photo binds TAP + PINCH without DOUBLE_TAP or PAN (0 ms tap latency)");
+    const AmMockView *like_btn = find_by_handler(&mock, AM_EV_TAP, 100001);
+    need(like_btn != NULL, "feed like button found");
+    need(am_ios_host_send_tap(host, like_btn->node_id, 100001, am_ios_host_view_epoch(host), 40) == AM_OK,
+         "like tap");
     drain_effects(host, NULL, NULL, 0);
     need(find_by_text(&mock, "LIKED! +1") != NULL, "heart burst badge active");
 
