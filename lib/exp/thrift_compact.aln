@@ -186,7 +186,7 @@
   ;; Encodes each admitted wire shape, rejecting width violations rather than truncating.
   (def- emit-payload ((v Compact) (d i64) (o Emit)) -> Emit
     (match v
-      ((Flag b) (push-bytes o (bytes-byte (if b 1 2))))
+      ((Flag b) (push-bytes o (bytes-byte (if b 1 0))))
       ((Number k n) (cond ((not (width-ok? k n)) (bad-width))
                           ((fx= k 3) (push-bytes o (bytes-byte (if (< n 0) (+ n 256) n))))
                           (t (push-bytes o (w/zz-uvar n)))))

@@ -298,9 +298,9 @@
   (def- columns-ok? ((cs (list WColumn)) (n i64) (names (map str bool))) -> bool
     (or (null cs)
         (let* ((c (car cs)) (d (wcolumn-data c)) (v (wcolumn-valid c)))
-          (and (fx> (len (wcolumn-name c)) 0) (not (has names (wcolumn-name c))) (fx= (rows-of d) n)
+          (and (fx> (len (wcolumn-name c)) 0) (fx<= (len (wcolumn-name c)) 65536) (not (has names (wcolumn-name c))) (fx= (rows-of d) n)
                (or (null v) (fx= (len v) n))
-               (match d ((Fixed wd xs) (and (fx> wd 0) (widths-ok? xs v wd 0))) ((Int32s xs) (int32s-ok? xs v 0)) (_ t))
+               (match d ((Fixed wd xs) (and (fx> wd 0) (fx<= wd (w/string-limit)) (widths-ok? xs v wd 0))) ((Int32s xs) (int32s-ok? xs v 0)) (_ t))
                (columns-ok? (cdr cs) n (put names (wcolumn-name c) t))))))
 
   ;; Every present fixed-width value has the declared width (placeholders at null rows are ignored).

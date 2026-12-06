@@ -43,11 +43,14 @@
       ((r/Ok wire) (match (c/decode wire) ((r/Ok got) (equal v got)) (_ nil)))
       (_ nil))))
 
-;; Accepts 0 (current spec) and 2 (older writers) as false for bool collection elements.
+;; Accepts 0 (current spec) and 2 (older writers) as false for bool collection elements, and emits 0.
 (def- bool-elements? () -> bool
-  (match (c/decode (bs (list 25 49 1 0 2 0)))
-    ((r/Ok v) (equal (c/field v 1) (c/Seq 9 1 (list (c/Flag t) (c/Flag nil) (c/Flag nil)))))
-    (_ nil)))
+  (and (match (c/decode (bs (list 25 49 1 0 2 0)))
+         ((r/Ok v) (equal (c/field v 1) (c/Seq 9 1 (list (c/Flag t) (c/Flag nil) (c/Flag nil)))))
+         (_ nil))
+       (match (c/encode (c/Fields (put (map) 1 (c/Seq 9 1 (list (c/Flag t) (c/Flag nil))))))
+         ((r/Ok wire) (and (fx= (len wire) 5) (fx= (byte wire 2) 1) (fx= (byte wire 3) 0)))
+         (_ nil))))
 
 ;; Repeats a byte string n times.
 (def- repeat-byte ((b str) (n i64) (out str)) -> str

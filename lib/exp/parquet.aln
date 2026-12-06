@@ -512,13 +512,14 @@
                                 (+ (* e 4503599627370496) (- (f64->int (f64/ a (f64-vec-ref tab e))) 4503599627370496)))))))
            (if neg (- mag 9223372036854775808) mag)))))
 
-  ;; The IEEE single bit pattern of an f64 that holds a widened single (canonical NaN for any NaN).
+  ;; The IEEE single bit pattern of an f64 that holds a widened single (canonical NaN for any NaN; out-of-range
+  ;; magnitudes saturate to +-infinity or +-0.0 so the return value always fits 32 bits).
   (def single-bits ((x f64) (tab f64-vec)) -> int
     (let* ((b (double-bits x tab)) (u (if (< b 0) (+ b 18446744073709551616) b)) (sign (if (< b 0) 2147483648 0))
            (e (mod (/ u 4503599627370496) 2048)) (mfrac (mod u 4503599627370496)))
       (cond ((not (f64= x x)) 2143289344)
-            ((= e 2047) (+ sign 2139095040))
-            ((= e 0) sign)
+            ((>= e 1151) (+ sign 2139095040))
+            ((< e 873) sign)
             ((> e 896) (+ sign (+ (* (- e 896) 8388608) (/ mfrac 536870912))))
             (t (+ sign (f64->int (f64/ (if (f64< x 0.0) (f64* x -1.0) x) (f64-vec-ref tab 926))))))))
 
@@ -626,18 +627,49 @@
   ;; The null count statistic of a chunk, when recorded.
   (def stats-null-count ((c m/Chunk)) -> (? int) (m/stats-null-count (m/chunk-stats c)))
 
-  ;; Interprets big-endian two's-complement bytes as an exact integer (DECIMAL in FLBA or BYTE_ARRAY).
-  (def- be-signed ((s str) (i i64) (acc int)) -> int
-    (if (fx= i (len s))
-      (if (and (fx> (len s) 0) (fx>= (byte s 0) 128)) (- acc (be-pow (len s))) acc)
-      (be-signed s (fx+ i 1) (+ (* acc 256) (byte s i)))))
+  ;; Unsigned big-endian integer from s[i, end) in one fixnum (end - i <= 7).
+  (def- be-small ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx= i end) acc (be-small s (fx+ i 1) end (fxor (fxshl acc 8) (byte s i)))))
+
+  ;; Computes base^k * acc by repeated squaring in O(log k) tail steps so large decimals never overflow the stack.
+  (def- pow-int ((base int) (k i64) (acc int)) -> int
+    (cond ((fx<= k 0) acc)
+          ((fx= (fxand k 1) 1) (pow-int (* base base) (fxshr k 1) (* acc base)))
+          (t (pow-int (* base base) (fxshr k 1) acc))))
 
   ;; 256^k as an exact integer.
-  (def- be-pow ((k i64)) -> int (if (fx= k 0) 1 (* 256 (be-pow (fx- k 1)))))
+  (def- be-pow ((k i64)) -> int (pow-int 256 k 1))
+
+  ;; Unsigned big-endian exact integer from s[lo, hi) by halving (O(log n) stack depth, skipping zero high halves).
+  (def- be-unsigned ((s str) (lo i64) (hi i64)) -> int
+    (let ((n (fx- hi lo)))
+      (if (fx<= n 7) (be-small s lo hi 0)
+        (let* ((mid (fx+ lo (fxshr n 1)))
+               (lhs (be-unsigned s lo mid))
+               (rhs (be-unsigned s mid hi)))
+          (if (= lhs 0) rhs (+ (* lhs (be-pow (fx- hi mid))) rhs))))))
+
+  ;; Advances past redundant big-endian two's-complement sign-extension bytes (0x00 before < 128, 0xFF before >= 128).
+  (def- trim-sign ((s str) (i i64) (n i64) (neg bool)) -> i64
+    (if (fx>= (fx+ i 1) n)
+      i
+      (let ((b (byte s i)) (nxt (byte s (fx+ i 1))))
+        (if (if neg (and (fx= b 255) (fx>= nxt 128)) (and (fx= b 0) (fx< nxt 128)))
+          (trim-sign s (fx+ i 1) n neg)
+          i))))
+
+  ;; Interprets big-endian two's-complement bytes as an exact integer (DECIMAL in FLBA or BYTE_ARRAY).
+  (def- be-signed ((s str)) -> int
+    (let ((n (len s)))
+      (if (fx= n 0) 0
+        (let* ((neg (fx>= (byte s 0) 128))
+               (lo (trim-sign s 0 n neg))
+               (acc (be-unsigned s lo n)))
+          (if neg (- acc (be-pow (fx- n lo))) acc)))))
 
   ;; The unscaled integer of a DECIMAL entry stored as INT32, INT64, FLBA or BYTE_ARRAY.
   (def decimal-unscaled ((c Column) (i i64)) -> int
-    (case (column-type c) ((1 2) (column-int c i)) (else (be-signed (column-bytes c i) 0 0))))
+    (case (column-type c) ((1 2) (column-int c i)) (else (be-signed (column-bytes c i)))))
 
   ;; Nanoseconds since the Unix epoch of a legacy INT96 timestamp (signed 8-byte nanos of day, unsigned 4-byte
   ;; Julian day, as Arrow reads them), exact rather than wrapped to 64 bits.
