@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 121 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 125 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1569,10 +1569,10 @@ func xaBeX64StoreToMem(ty any, baseReg any, disp any, opVal any, scP any, locMap
 				t0 := xaBeX64PickXmmTemp(nil)
 				tmp1 := xaBeX64FrTmp1(fr)
 				__th_1 := st
-				__th_2 := xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5, tmp1, t0), __th_1)
+				__th_2 := xaBeX64EmitXmmTmpSave(fr, 5, tmp1, t0, __th_1)
 				__th_3 := xaBeX64LoadOpXmm(opVal, t0, locMap, vmap, fr, dataMap, __th_2)
 				__th_4 := xaBeX64Emit([]any{96, baseReg, disp, t0}, __th_3)
-				return xaBeX64Emit(xaBeX64XmmRestIns(fr, t0, 5, tmp1), __th_4)
+				return xaBeX64EmitXmmTmpRest(fr, t0, 5, tmp1, __th_4)
 			}
 		} else if alEqual(ty, "f32") {
 			needCvt := ((!alTruthy(vVarP)) && (!(alEq(xaAirVOpTag(opVal), alSym("imm-i")))))
@@ -1581,12 +1581,12 @@ func xaBeX64StoreToMem(ty any, baseReg any, disp any, opVal any, scP any, locMap
 			} else {
 				t0 := xaBeX64PickXmmTemp(nil)
 				tmp1 := xaBeX64FrTmp1(fr)
-				s0 := xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5, tmp1, t0), st)
+				s0 := xaBeX64EmitXmmTmpSave(fr, 5, tmp1, t0, st)
 				s1 := xaBeX64LoadOpXmm(opVal, t0, locMap, vmap, fr, dataMap, s0)
 				s2 := func() any { if alTruthy(needCvt) { return xaBeX64Emit([]any{117, t0, t0}, s1) }; return s1 }()
 				__th_1 := s2
 				__th_2 := xaBeX64Emit([]any{115, baseReg, disp, t0}, __th_1)
-				return xaBeX64Emit(xaBeX64XmmRestIns(fr, t0, 5, tmp1), __th_2)
+				return xaBeX64EmitXmmTmpRest(fr, t0, 5, tmp1, __th_2)
 			}
 		} else if alEqual(ty, "b1") {
 			if (!(baseReg == 11)) {
@@ -2289,16 +2289,39 @@ func xaBeX64PlanMaxRaw(plan any, mx any) any {
 // Emit, on the cold path before the slow call's argument setup, the stores of every register a cold safepoint must
 // preserve into its save slot (GPRs by mov, FP values by movsd).
 func xaBeX64EmitCspSavesCold(saves any, fr any, st any) any {
+	return xaBeX64EmitCspSavesIn(true, saves, fr, st)
+}
+
+// Emit, on the cold path right after the slow call, the reloads of the saved registers; each GC save slot is then
+// reset to nil so no stale root outlives the call.
+func xaBeX64EmitCspRestoresCold(saves any, fr any, st any) any {
+	return xaBeX64EmitCspRestoresIn(true, saves, fr, st)
+}
+
+// Emit `ins` onto the out-of-line cold stream when `cold-p`, else inline.
+func xaBeX64EmitIn(coldP any, ins any, st any) any {
+	if alTruthy(coldP) {
+		return xaBeX64EmitCold(ins, st)
+	} else {
+		return xaBeX64Emit(ins, st)
+	}
+}
+
+// Emit the save-slot stores of a cold safepoint's live caller-saved registers (GPRs by mov, FP values by movsd), on
+// the cold stream when `cold-p` (an `l.alloc` slow path) or inline (a call that is itself in a cold block).
+func xaBeX64EmitCspSavesIn(coldP any, saves any, fr any, st any) any {
 	if (saves == nil) {
 		return st
 	} else {
 		sv := alHead(saves)
 		rx := xaBeX64ResolveLoc(nth(0, sv), fr)
 		sx := xaBeX64ResolveLoc(nth(1, sv), fr)
-		return xaBeX64EmitCspSavesCold(
+		return xaBeX64EmitCspSavesIn(
+			coldP,
 			alTail(saves),
 			fr,
-			xaBeX64EmitCold(
+			xaBeX64EmitIn(
+				coldP,
 				func() any { if alEq(alHead(rx), alSym("xmm")) { return []any{96, 5, alTail(sx), alTail(rx)} }; return []any{3, 5, alTail(sx), alTail(rx)} }(),
 				st,
 			),
@@ -2306,25 +2329,51 @@ func xaBeX64EmitCspSavesCold(saves any, fr any, st any) any {
 	}
 }
 
-// Emit, on the cold path right after the slow call, the reloads of the saved registers; each GC save slot is then
-// reset to nil so no stale root outlives the call.
-func xaBeX64EmitCspRestoresCold(saves any, fr any, st any) any {
+// Emit the reloads of a cold safepoint's saved registers after its call, resetting each GC save slot to nil so no
+// stale root outlives the call; cold stream or inline as in `xa-be-x64-emit-csp-saves-in`.
+func xaBeX64EmitCspRestoresIn(coldP any, saves any, fr any, st any) any {
 	if (saves == nil) {
 		return st
 	} else {
 		sv := alHead(saves)
 		rx := xaBeX64ResolveLoc(nth(0, sv), fr)
 		sx := xaBeX64ResolveLoc(nth(1, sv), fr)
-		st1 := xaBeX64EmitCold(
+		st1 := xaBeX64EmitIn(
+			coldP,
 			func() any { if alEq(alHead(rx), alSym("xmm")) { return []any{95, alTail(rx), 5, alTail(sx)} }; return []any{2, alTail(rx), 5, alTail(sx)} }(),
 			st,
 		)
-		return xaBeX64EmitCspRestoresCold(
+		return xaBeX64EmitCspRestoresIn(
+			coldP,
 			alTail(saves),
 			fr,
-			func() any { if alTruthy(xaAirRaGcSlotP(nth(1, sv))) { return xaBeX64EmitCold([]any{142, 5, alTail(sx), 7}, st1) }; return st1 }(),
+			func() any { if alTruthy(xaAirRaGcSlotP(nth(1, sv))) { return xaBeX64EmitIn(coldP, []any{142, 5, alTail(sx), 7}, st1) }; return st1 }(),
 		)
 	}
+}
+
+// Lower a `c` op (`call*`). A call in a cold block is a cold safepoint: the caller-saved registers live across it
+// (the RA save plan at `ipos`) are stored before its argument setup and reloaded after its results are received.
+func xaBeX64LowerInstOpC(ins any, ipos any, airFn any, ctx any, st any, opstr any, c0 any, c2 any, args any, dsts any, dataMap any, locMap any, vmap any, fr any, valtbl any, hasD0 any, d0 any, d0Ty any, d0Xloc any) any {
+	saves := xaBeX64CspSaves(ctx, ipos)
+	return xaBeX64EmitCspRestoresIn(
+		nil,
+		saves,
+		fr,
+		xaBeX64LowerCallOp(
+			ins,
+			ctx,
+			xaBeX64EmitCspSavesIn(nil, saves, fr, st),
+			opstr,
+			args,
+			dsts,
+			dataMap,
+			locMap,
+			vmap,
+			fr,
+			valtbl,
+		),
+	)
 }
 
 // Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32.

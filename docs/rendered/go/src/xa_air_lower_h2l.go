@@ -498,7 +498,8 @@ func xaAirH2lEmitTrapBlk(bname any, trapKind any, src any, st any) any {
 
 // Fact / kind helpers for H->L
 // Map each module data label to its runtime kind string (`string`, `f64`, `vec`, `pair`, `bigint`); a string
-// payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`.
+// payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`, and an `f64`
+// payload under "$f:<label>" for `xa-air-h2l-f64-const-raw`.
 func xaAirH2lBuildDataKinds(data any, acc any) any {
 	if (data == nil) {
 		return acc
@@ -508,12 +509,13 @@ func xaAirH2lBuildDataKinds(data any, acc any) any {
 			alTail(data),
 			func() any {
 				if (pairp(d) && pairp(alTail(d)) && stringp(nth(0, d))) {
-					acc1 := xaSbPut(nth(0, d), alStr(nth(1, d)), acc)
-					if (alEqual(alStr(nth(1, d)), "string") &&
-						pairp(alTail(alTail(d))) &&
-						stringp(nth(2, d)) &&
-						(alLen(nth(2, d)) <= 32)) {
+					k := alStr(nth(1, d))
+					plP := pairp(alTail(alTail(d)))
+					acc1 := xaSbPut(nth(0, d), k, acc)
+					if (alEqual(k, "string") && alTruthy(plP) && stringp(nth(2, d)) && (alLen(nth(2, d)) <= 32)) {
 						return xaSbPut(alCat("$s:", nth(0, d)), nth(2, d), acc1)
+					} else if (alEqual(k, "f64") && alTruthy(plP) && f64p(nth(2, d))) {
+						return xaSbPut(alCat("$f:", nth(0, d)), nth(2, d), acc1)
 					} else {
 						return acc1
 					}

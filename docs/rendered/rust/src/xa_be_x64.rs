@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 152 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2816,6 +2816,57 @@ pub fn xa_be_x64_xmm_rest_ins(fr: Val, xreg: Val, base: Val, disp: Val) -> Val {
     vec![(if al_truthy(&(xa_be_x64_fr_has_simd(fr))) { 97 } else { 95 }), xreg, base, disp]
 }
 
+/// True when XMM `x` is the target's reserved FP scratch (`xmm15` on SysV and Android x86-64: the allocator never
+/// assigns it and no caller expects it preserved), so a lowering temporary there needs no save or restore.
+pub fn xa_be_x64_xmm_free_p(fr: Val, x: Val) -> Val {
+    ((x == 15) && ((fr.len() > 27) && (!fr[27].is_none())))
+}
+
+/// Save XMM temporary `x` to `[base + disp]` before a lowering clobbers it, unless it is the free FP scratch.
+pub fn xa_be_x64_emit_xmm_tmp_save(fr: Val, base: Val, disp: Val, x: Val, st: Val) -> Val {
+    if al_truthy(&(xa_be_x64_xmm_free_p(fr, x))) {
+        st
+    } else {
+        xa_be_x64_emit(xa_be_x64_xmm_save_ins(fr, base, disp, x), st)
+    }
+}
+
+/// Restore XMM temporary `x` from `[base + disp]` after a lowering clobbered it, unless it is the free FP scratch.
+pub fn xa_be_x64_emit_xmm_tmp_rest(fr: Val, x: Val, base: Val, disp: Val, st: Val) -> Val {
+    if al_truthy(&(xa_be_x64_xmm_free_p(fr, x))) {
+        st
+    } else {
+        xa_be_x64_emit(xa_be_x64_xmm_rest_ins(fr, x, base, disp), st)
+    }
+}
+
+/// Save XMM temporary `x` with explicit store opcode `op` (96 movsd, 98 movupd) unless it is the free FP scratch.
+pub fn xa_be_x64_emit_xmm_tmp_save_op(fr: Val, op: Val, disp: Val, x: Val, st: Val) -> Val {
+    if al_truthy(&(xa_be_x64_xmm_free_p(fr, x))) {
+        st
+    } else {
+        xa_be_x64_emit(vec![op, 5, disp, x], st)
+    }
+}
+
+/// Restore XMM temporary `x` with explicit load opcode `op` (95 movsd, 97 movupd) unless it is the free FP scratch.
+pub fn xa_be_x64_emit_xmm_tmp_rest_op(fr: Val, op: Val, x: Val, disp: Val, st: Val) -> Val {
+    if al_truthy(&(xa_be_x64_xmm_free_p(fr, x))) {
+        st
+    } else {
+        xa_be_x64_emit(vec![op, x, 5, disp], st)
+    }
+}
+
+/// Frame `fr` extended with slot 27: whether the RA target reserves `xmm15` as the free FP scratch.
+pub fn xa_be_x64_fr_with_scratch(fr: Val, target: Val) -> Val {
+    if (fr.len() > 27) {
+        fr
+    } else {
+        xa_air_list_to_vec(append(xa_be_x64_vec_to_list(fr), vec![xa_air_ra_tgt_is_reserved_p(target, "xmm15")]))
+    }
+}
+
 /// Store an XMM register into a resolved destination, preserving 128-bit SIMD lanes when active.
 pub fn xa_be_x64_store_xmm(xloc: Val, xreg: Val, fr: Val, st: Val) -> Val {
     let tag = head(xloc);
@@ -3893,7 +3944,9 @@ pub fn xa_be_x64_mir_insts_loop(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: V
 }
 
 /// Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
-/// Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry.
+/// Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry; bit 4096 keeps a
+/// cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p, and every no-heap-regs function: its `r12`/`r13`
+/// unlock needs an uncounted frame, which a cold safepoint's save plan would count).
 // local
 fn xa_be_x64_mir_insts_rev(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: Val, target: Val, all_caller_clobs: Val, nogc_fns: Val, acc: Val, fmask: Val, clo_rev: Val) -> Val {
     if (i >= n) {
@@ -3903,7 +3956,8 @@ fn xa_be_x64_mir_insts_rev(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: Val, t
         let op0 = xa_air_inst_op(ins);
         let op = (if stringp(op0) { op0 } else { op0.to_string() });
         let c0 = (if (op.len() > 0) { al_at(op, 0) } else { 0 });
-        let mi = xa_be_x64_mir_inst_op(ins, op, c0, vmap, vrep_m, target, all_caller_clobs, nogc_fns);
+        let mi0 = xa_be_x64_mir_inst_op(ins, op, c0, vmap, vrep_m, target, all_caller_clobs, nogc_fns);
+        let mi = (if ((fmask & 5120) == 1024) { xa_be_x64_mir_cold_call(op, mi0) } else { mi0 });
         let extra = (if ((c0 == 104) && (op == "h.case")) { 512 } else { (if ((c0 == 99) &&
             ((fmask & 3072) == 0) &&
             ((op == "call.rt") || (op == "call") || (op == "call.u")) &&
@@ -3914,6 +3968,49 @@ fn xa_be_x64_mir_insts_rev(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: Val, t
             clo_rev
         };
         xa_be_x64_mir_insts_rev(insts, al_wrap((i + 1)), n, vmap, vrep_m, target, all_caller_clobs, nogc_fns, cons(mi, acc), (fmask | (xa_air_ra_minst_flags(mi) | extra)), clo1)
+    }
+}
+
+/// True when no block opens a catch region or an arena (`handler` block, `h.catch.enter`, `h.arena.enter`), so a
+/// cold block's call may become a cold safepoint: an unwind into this frame would skip the reload after the call, and
+/// the arena scrub plan does not cover the save slots.
+pub fn xa_be_x64_cold_csp_ok_p(blocks: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else if al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(blocks, i)), "handler"))) {
+        None
+    } else if al_truthy(&(xa_be_x64_insts_open_region_p(xa_air_blk_insts(xa_air_v_blk_at(blocks, i)), 0, xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(blocks, i)))))) {
+        None
+    } else {
+        xa_be_x64_cold_csp_ok_p(blocks, al_wrap((i + 1)), n)
+    }
+}
+
+/// True when insts[i..n) holds an `h.catch.enter` or `h.arena.enter`.
+pub fn xa_be_x64_insts_open_region_p(insts: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else if al_truthy(&({
+        let op = (xa_air_inst_op(xa_air_v_inst_at(insts, i))).to_string();
+        ((op == "h.catch.enter") || (op == "h.arena.enter"))
+    })) {
+        true
+    } else {
+        xa_be_x64_insts_open_region_p(insts, al_wrap((i + 1)), n)
+    }
+}
+
+/// A call inside a cold block (a slow path) becomes a cold safepoint (MIR flag 256) without caller-saved clobbers: values
+/// live across it keep their registers through the hot path, and the backend saves and reloads the caller-saved ones
+/// around the call itself (RA save plan), instead of the allocator spilling them for their whole lifetime.
+pub fn xa_be_x64_mir_cold_call(op: Val, mi: Val) -> Val {
+    let fl = xa_air_ra_minst_flags(mi);
+    if ((!((fl & 2) == 0)) &&
+        ((fl & 256) == 0) &&
+        ((op == "call.rt") || (op == "call") || (op == "call.u") || (op == "call.clo"))) {
+        xa_air_ra_mk_minst(mi[0], mi[1], mi[2], None, (fl | 256))
+    } else {
+        mi
     }
 }
 
@@ -3948,7 +4045,7 @@ pub fn xa_be_x64_noreturn_rt_p(nm: Val) -> Val {
 /// Lower blocks and wire abnormal catch edges, then append all closure-self vregs to the entry parameters.
 /// Frame-retaining tailcalls stay safepoints, even when no outgoing argument slots are required.
 // local
-fn xa_be_x64_mir_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvids: Val, vmap: Val, vrep_m: Val, abn_edges_m: Val, target: Val, all_caller_clobs: Val, nogc_fns: Val, clo_rev: Val, blk_acc: Val, sp_p: Val, catch_p: Val) -> Val {
+fn xa_be_x64_mir_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvids: Val, vmap: Val, vrep_m: Val, abn_edges_m: Val, target: Val, all_caller_clobs: Val, nogc_fns: Val, clo_rev: Val, blk_acc: Val, sp_p: Val, catch_p: Val, csp_off: Val) -> Val {
     if (i >= n) {
         let clo_vids = reverse(clo_rev);
         let blks = xa_air_list_to_vec(reverse(blk_acc));
@@ -3967,7 +4064,7 @@ fn xa_be_x64_mir_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvids: Val
         let battrs = xa_air_blk_attrs(blk);
         let insts = xa_air_blk_insts(blk);
         let ni = xa_air_v_ninsts(insts);
-        let cold_seed = (if (pairp(battrs) && al_truthy(&(xa_air_v_has_attr_p(battrs, "cold")))) { 1024 } else { (if (i == 0) { 2048 } else { 0 }) });
+        let cold_seed = (csp_off | (if (pairp(battrs) && al_truthy(&(xa_air_v_has_attr_p(battrs, "cold")))) { 1024 } else { (if (i == 0) { 2048 } else { 0 }) }));
         let handler_p = (if pairp(battrs) { xa_air_v_has_attr_p(battrs, "handler") } else { None });
         let params = al_vec_ref(bpvids, i);
         let mi_res = xa_be_x64_mir_insts_rev(insts, 0, ni, vmap, vrep_m, target, all_caller_clobs, nogc_fns, None, cold_seed, clo_rev);
@@ -4046,7 +4143,7 @@ fn xa_be_x64_mir_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvids: Val
                 norm_succs
             )
         };
-        xa_be_x64_mir_blocks_loop(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, mi_res[2], cons(mblk, blk_acc), (if al_truthy(&(sp_p)) { sp_p } else { blk_sp }), (if al_truthy(&(catch_p)) { catch_p } else { blk_catch }))
+        xa_be_x64_mir_blocks_loop(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, mi_res[2], cons(mblk, blk_acc), (if al_truthy(&(sp_p)) { sp_p } else { blk_sp }), (if al_truthy(&(catch_p)) { catch_p } else { blk_catch }), csp_off)
     }
 }
 
@@ -4077,7 +4174,13 @@ pub fn xa_be_x64_build_mir_nogc(air_fn: Val, target: Val, nogc_fns: Val) -> Val 
         )
     };
     let mir_vrep_m = (if al_truthy(&(xa_be_x64_vregs_has_fp_p(vregs, 0, vregs.len()))) { vrep_m } else { None });
-    let bres = xa_be_x64_mir_blocks_loop(blocks, 0, nblks, bmap, bpvids, vmap, mir_vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, None, None, None, None);
+    let csp_off = if (al_truthy(&(xa_air_ra_tgt_is_pinned_p(target, "r12"))) &&
+            al_truthy(&(xa_be_x64_cold_csp_ok_p(blocks, 0, nblks)))) {
+        0
+    } else {
+        4096
+    };
+    let bres = xa_be_x64_mir_blocks_loop(blocks, 0, nblks, bmap, bpvids, vmap, mir_vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, None, None, None, None, csp_off);
     vec![
         xa_air_ra_mk_mfn(
             xa_air_fn_name(air_fn),
