@@ -59,7 +59,7 @@
                  (is-u (and has-ty (xar-ty-is-unique-p ty)))
                  (is-str (and (not (equal nm "_"))
                               (if (stringp ty-s) (xar-kt-is-string-ty-p ty-s) (xar-kt-str-expr-p rhs outer-env stbl))))
-                 (stbl2 (if is-str (xar-kt-put-in stbl "__kt_lstrs" nm t) stbl)))
+                 (stbl2 (xar-t15-sk-bind-var-ty (if is-str (xar-kt-put-in stbl "__kt_lstrs" nm t) stbl) sym has-ty ty rhs)))
             (xar-kt-let-prep-loop (cdr bnds) body outer-env env2 stbl2
               (cons (vec nm rstr ty-s is-mut is-u) acc))))))))
 
@@ -86,7 +86,7 @@
           (bind (nm env2) (xar-kt-env-alloc-wild sym env)
             (let* ((is-str (and (not (equal nm "_"))
                                 (if (stringp ty-s) (xar-kt-is-string-ty-p ty-s) (xar-kt-str-expr-p rhs env stbl))))
-                   (stbl2 (if is-str (xar-kt-put-in stbl "__kt_lstrs" nm t) stbl))
+                   (stbl2 (xar-t15-sk-bind-var-ty (if is-str (xar-kt-put-in stbl "__kt_lstrs" nm t) stbl) sym has-ty ty rhs))
                    (line (xar-kt-emit-let-line nm rstr ty-s is-mut is-u (xar-kt-indent lvl))))
               (xar-kt-letstar-emit-loop (cdr bnds) body lvl env2 stbl2 (cons line acc)))))))))
 
@@ -715,7 +715,13 @@
                   (tail (if (equal mode "void") "" (xar-kt-emit-ret-str "null" mode lvl))))
              (bytes-concat (reverse (cons (cat pad "while (" cstr ") {\n" bstr pad "}\n" tail) acc))))))
         (t
-         (bytes-concat (reverse (cons (xar-kt-emit-ret-str (xar-kt-render-expr cur env stbl) mode lvl) acc))))))))
+         (let* ((es0 (xar-kt-render-expr cur env stbl))
+                (es (if (and (or (equal mode "ret-typed") (equal mode "expr-typed"))
+                             (not (null stbl)) (get stbl "__kt_ret_long")
+                             (xar-t15-kt-len-call-p cur))
+                      (cat es0 ".toLong()")
+                      es0)))
+           (bytes-concat (reverse (cons (xar-kt-emit-ret-str es mode lvl) acc)))))))))
 
 ;; Render a sequence of Alien body forms into Kotlin statements in return, expression, or void mode.
 (def xar-kt-render-stmts (stmts (mode str) (lvl i64) env stbl acc) -> str
@@ -836,37 +842,42 @@
              (fn-name (xar-kt-sanitize-ident fn-raw kw))
              (mod-ctx (xar-env-to-mod-ctx env0)))
         (bind (tvars tpset0) (xar-disambig-tparams tparams kw t)
-          (let* ((tpset (xar-t12-tpset-with-lens tpset0 lenvs))
-                 (tdecl (if (null tvars) "" (cat "<" (string-join tvars ", ") "> ")))
+          (let* ((tpset-own (xar-t12-tpset-with-lens tpset0 lenvs))
+                 (tpset (xar-t15-sk-merge-tpset (if (null stbl) nil (get stbl "__cur_tpset")) tpset-own))
                  (evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
                  (stbl-tp (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset))
-                 (vis (if (equal kind-tag "local") "private " "")))
+                 (vis (cond ((equal kind-tag "local") "private ") ((equal kind-tag "override") "override ") (t ""))))
             (if (not (or (null params) (pairp params) (symbolp params)))
               (cat pad vis "val " fn-name " = " (xar-kt-render-expr params env0 stbl) "\n\n")
-              (bind (has-ret raw-ret has-cap cap-spec reqs0 ens0 decs body) (xar-split-defun-parts-ev rest evset)
-                (bind (ret-ty-expr has-rpred rpred)
-                  (if has-ret (xar-split-ret-refinement-tp raw-ret stbl-tp tpset mod-ctx) (values nil nil nil))
-                  (bind (pnames ptypes has-rest param-reqs uniq-ps env1)
-                    (xar-kt-bind-params params (equal kind-tag "macro") env0 stbl-tp)
-                    (let* ((stbl-m (put (put (put stbl-tp "__kt_lbools" (map)) "__kt_lstrs" (map))
-                                        "__kt_muts" (xar-sk-collect-muts body (map))))
-                           (stbl-fn (xar-kt-record-param-types pnames ptypes stbl-m))
-                           (reqs (xar-append-fast param-reqs reqs0))
-                           (ens (if has-rpred (cons rpred ens0) ens0))
-                           (ret-ann (if has-ret (xar-kt-render-type-tp ret-ty-expr kw env1 stbl-fn tpset) "Any?"))
-                           (ret-mode (if (equal ret-ann "Any?") "ret" "ret-typed"))
-                           (cap-s (cond (has-cap (xar-fmt-cap-spec cap-spec)) ((not (null evars)) (string-join evars " ")) (t nil)))
-                           (m-cmt (if (equal kind-tag "macro") (cat pad "// macro\n") ""))
-                           (c-cmt (if (null cap-s) "" (cat pad "// !caps: " (xar-sanitize-comment cap-s nil) "\n")))
-                           (u-all (if (and has-ret (xar-ty-is-unique-p ret-ty-expr)) (xar-append-fast uniq-ps (list (cat "-> " (str ret-ty-expr)))) uniq-ps))
-                           (u-cmt (if (null u-all) "" (cat pad "// !unique: " (xar-sanitize-comment (string-join u-all ", ") nil) "\n")))
-                           (blvl (fx+ lvl 1)))
-                      (cat m-cmt c-cmt u-cmt
-                        pad vis "fun " tdecl fn-name "(" (xar-kt-fmt-fn-params pnames ptypes has-rest nil) "): " ret-ann " {\n"
-                        (xar-kt-render-contract-cmts decs "decreases" blvl env1 stbl-fn nil)
-                        (xar-kt-render-contracts reqs "require" "requires" blvl env1 stbl-fn nil)
-                        (xar-kt-render-fn-body body ret-mode ret-ann blvl ens env1 stbl-fn)
-                        pad "}\n\n"))))))))))))
+              (bind (tvars-all wparams stbl-w)
+                (xar-t15-kt-prep-where (xar-t15-where (cadr form)) tvars params tpset env0 stbl-tp)
+                (bind (has-ret raw-ret has-cap cap-spec reqs0 ens0 decs body) (xar-split-defun-parts-ev rest evset)
+                  (bind (ret-ty-expr has-rpred rpred)
+                    (if has-ret (xar-split-ret-refinement-tp raw-ret stbl-w tpset mod-ctx) (values nil nil nil))
+                    (bind (pnames ptypes has-rest param-reqs uniq-ps env1)
+                      (xar-kt-bind-params params (equal kind-tag "macro") env0 stbl-w)
+                      (let* ((tdecl (if (null tvars-all) "" (cat "<" (string-join tvars-all ", ") "> ")))
+                             (stbl-m (put (put (put stbl-w "__kt_lbools" (map)) "__kt_lstrs" (map))
+                                          "__kt_muts" (xar-sk-collect-muts body (map))))
+                             (stbl-fn0 (xar-stbl-with-param-tys (xar-kt-record-param-types pnames ptypes stbl-m) params))
+                             (reqs (xar-append-fast param-reqs reqs0))
+                             (ens (if has-rpred (cons rpred ens0) ens0))
+                             (ret-ann (if has-ret (xar-kt-render-type-tp ret-ty-expr kw env1 stbl-fn0 tpset) "Any?"))
+                             (stbl-fn (if (equal ret-ann "Long") (put stbl-fn0 "__kt_ret_long" t) stbl-fn0))
+                             (ret-mode (if (equal ret-ann "Any?") "ret" "ret-typed"))
+                             (cap-s (cond (has-cap (xar-fmt-cap-spec cap-spec)) ((not (null evars)) (string-join evars " ")) (t nil)))
+                             (m-cmt (if (equal kind-tag "macro") (cat pad "// macro\n") ""))
+                             (c-cmt (if (null cap-s) "" (cat pad "// !caps: " (xar-sanitize-comment cap-s nil) "\n")))
+                             (u-all (if (and has-ret (xar-ty-is-unique-p ret-ty-expr)) (xar-append-fast uniq-ps (list (cat "-> " (str ret-ty-expr)))) uniq-ps))
+                             (u-cmt (if (null u-all) "" (cat pad "// !unique: " (xar-sanitize-comment (string-join u-all ", ") nil) "\n")))
+                             (pstr (xar-t15-sk-join-params wparams (xar-kt-fmt-fn-params pnames ptypes has-rest nil)))
+                             (blvl (fx+ lvl 1)))
+                        (cat m-cmt c-cmt u-cmt
+                          pad vis "fun " tdecl fn-name "(" pstr "): " ret-ann " {\n"
+                          (xar-kt-render-contract-cmts decs "decreases" blvl env1 stbl-fn nil)
+                          (xar-kt-render-contracts reqs "require" "requires" blvl env1 stbl-fn nil)
+                          (xar-kt-render-fn-body body ret-mode ret-ann blvl ens env1 stbl-fn)
+                          pad "}\n\n")))))))))))))
 
 ;; Format Kotlin `data class` constructor properties (`val field: Type`).
 (def- xar-kt-struct-prop-list (fields env stbl kw tpset (idx i64) acc)
@@ -987,25 +998,29 @@
             (cons (cat (xar-kt-indent lvl) "fun " (xar-kt-sanitize-ident mraw kw)
                        "(" (xar-kt-fmt-fn-params pn pt nil nil) "): " rty "\n") acc)))))))
 
-;; Render a `(trait ...)` declaration as a Kotlin `interface`.
+;; Render a `(trait ...)` declaration as a Kotlin `interface` (dispatching Wave-T15 traits to multi-param/assoc interfaces).
 (def- xar-kt-render-trait-env (f (lvl i64) env stbl) -> str
-  (bind (traw tyvar) (xar-trait-hdr f)
-    (let* ((kw (xar-env-kw env))
-           (pad (xar-kt-indent lvl))
-           (tname (xar-kt-lookup-pascal traw env stbl kw))
-           (tv (if (equal tyvar "") "" (xar-kt-pascal-ident tyvar kw)))
-           (tpset (if (equal tyvar "") nil (put (map) tyvar tv)))
-           (stbl-tp (xar-stbl-with-tpset stbl tpset)))
-      (cat pad "interface " tname (if (equal tv "") "" (cat "<" tv ">")) " {\n"
-        (xar-kt-trait-methods (xar-trait-methods f) (fx+ lvl 1) env stbl-tp kw tpset nil)
-        pad "}\n\n"))))
+  (if (xar-t15-trait-p f)
+    (xar-t15-kt-render-trait f lvl env stbl)
+    (bind (traw tyvar) (xar-trait-hdr f)
+      (let* ((kw (xar-env-kw env))
+             (pad (xar-kt-indent lvl))
+             (tname (xar-kt-lookup-pascal traw env stbl kw))
+             (tv (if (equal tyvar "") "" (xar-kt-pascal-ident tyvar kw)))
+             (tpset (if (equal tyvar "") nil (put (map) tyvar tv)))
+             (stbl-tp (xar-stbl-with-tpset stbl tpset)))
+        (cat pad "interface " tname (if (equal tv "") "" (cat "<" tv ">")) " {\n"
+          (xar-kt-trait-methods (xar-trait-methods f) (fx+ lvl 1) env stbl-tp kw tpset nil)
+          pad "}\n\n")))))
 
-;; Render an `(impl ...)` block in Kotlin as a commented group of functions implementing the trait.
+;; Render an `(impl ...)` block in Kotlin (dispatching Wave-T15 impls to witness `object` or generic `class` declarations).
 (def- xar-kt-render-impl-env (f (lvl i64) env stbl) -> str
-  (bind (traw ty) (xar-impl-hdr f)
-    (let* ((pad (xar-kt-indent lvl))
-           (hdr (cat pad "// impl (" (xar-sanitize-comment (cat traw " " (xar-ty-expr-label ty)) nil) ")\n")))
-      (cat hdr (xar-kt-render-impl-bodies (xar-impl-members f) lvl env stbl nil)))))
+  (if (xar-t15-impl-p f env stbl)
+    (xar-t15-kt-render-impl f lvl env stbl)
+    (bind (traw ty) (xar-impl-hdr f)
+      (let* ((pad (xar-kt-indent lvl))
+             (hdr (cat pad "// impl (" (xar-sanitize-comment (cat traw " " (xar-ty-expr-label ty)) nil) ")\n")))
+        (cat hdr (xar-kt-render-impl-bodies (xar-impl-members f) lvl env stbl nil))))))
 
 ;; Render each method of an `(impl ...)` block as a Kotlin `fun`.
 (def- xar-kt-render-impl-bodies (ds (lvl i64) env stbl acc) -> str
@@ -1209,8 +1224,9 @@
                         (is-s (and has-ret (xar-kt-alien-str-ty-p raw-ret)))
                         (fkey (if (null mod-pfx) (string-downcase fraw) (cat mod-pfx "/" (string-downcase fraw))))
                         (s1 (if is-b (xar-kt-put-in stbl "__kt_bfns" fkey t) stbl))
-                        (s2 (if is-s (xar-kt-put-in s1 "__kt_sfns" fkey t) s1)))
-                   (xar-kt-prescan-extras rem mod-pfx kw s2)))))
+                        (s2 (if is-s (xar-kt-put-in s1 "__kt_sfns" fkey t) s1))
+                        (s3 (if has-ret (put s2 (cat "__t15_ret_" fkey) raw-ret) s2)))
+                   (xar-kt-prescan-extras rem mod-pfx kw s3)))))
             ((and (xar-str-eq2 hn "struct" "defstruct") (fx>= flen 2)
                   (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
              (bind (_ssym sraw _tps) (xar-split-type-hdr (cadr f))
