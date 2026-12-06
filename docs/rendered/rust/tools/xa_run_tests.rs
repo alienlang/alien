@@ -2959,7 +2959,8 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-xlsx-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["xlsx"]), env_s, wd, None),
         xrt_cmd_job("exp-raster-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["raster"]), env_s, wd, None),
         xrt_cmd_job("exp-x509-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["x509"]), env_s, wd, None),
-        xrt_cmd_job("exp-gif-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["gif"]), env_s, wd, None)
+        xrt_cmd_job("exp-gif-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["gif"]), env_s, wd, None),
+        xrt_cmd_job("exp-automata-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["automata"]), env_s, wd, None)
     ]
 }
 
