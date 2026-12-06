@@ -196,6 +196,11 @@ async function main() {
   const imgs = walkEls(env.mount).filter((e) => e.tagName === "IMG");
   assert.ok(imgs.length >= 1, "at least one photo image mounted");
   assert.match(imgs[0].attrs.get("src") || imgs[0].src || "", /photo_0\.png$/, "asset URL includes .png");
+  for (const imgEl of imgs) {
+    const wPx = parseFloat(imgEl.style.width || "0"), hPx = parseFloat(imgEl.style.height || "0");
+    assert.ok(wPx >= 300 && hPx >= 200, `feed image must stretch to card frame, got ${wPx}x${hPx}`);
+    assert.equal(imgEl.style.objectFit, "cover", "feed image uses AM_P_CONTENT_MODE=1 (cover)");
+  }
   console.log(`[PASS] Cold boot: 10K LazyList mounted (${imgs.length} visible photo cards, 0 faults)`);
 
   // Flow 2: Theme toggle (Dark -> Light -> Dark)
@@ -278,6 +283,10 @@ async function main() {
   await flushAll();
   const lbImg = findNodeId(host, (_id, r) => r.node?.kind === 7 && r.node?.p?.[24] === -320 && r.node?.p?.[25] === -160);
   assert.ok(lbImg, "Lightbox negative pan preserved signed tx=-320, ty=-160");
+  const lbW = parseFloat(lbImg[1].el.style.width || "0"), lbH = parseFloat(lbImg[1].el.style.height || "0");
+  assert.ok(lbW >= 300 && lbH >= 200 && lbImg[1].node.f[2] >= 4800 && lbImg[1].node.f[3] >= 3200,
+    `lightbox image must stretch to full frame, got dom=${lbW}x${lbH} f=${JSON.stringify(lbImg[1].node.f)}`);
+  assert.equal(lbImg[1].el.style.objectFit, "contain", "lightbox image uses AM_P_CONTENT_MODE=0 (contain)");
   const resetBtn = findBtn(env.mount, "Reset 2.5x");
   const [rstId] = findNodeId(host, (_id, r) => r.el === resetBtn);
   host.enqueue({ kind: 2, target: rstId, handler: 27, arg3: host.epoch() });
