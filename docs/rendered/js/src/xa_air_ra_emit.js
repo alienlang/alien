@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 138 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3842,6 +3842,113 @@ function xaAirRaBsCatchArenaSnap(tx64, ta64) {
   return ceArOk;
 }
 
+/** AIR-L fixture for the remat group: six fixnum, a nil and a negative constant all live across two calls. */
+function xaAirRaBsRematSrc() {
+  return ("(func rm_hp ((x val)) -> (val) (attrs (effects read write alloc move hp trap div)) (block entry ((x val)) " + "(= (c1 val) (h.const (i 101)) (facts fix)) (= (c2 val) (h.const (i 102)) (facts fix)) " + "(= (c3 val) (h.const (i 103)) (facts fix)) (= (c4 val) (h.const (i 104)) (facts fix)) " + "(= (c5 val) (h.const (i 105)) (facts fix)) (= (c6 val) (h.const (i 106)) (facts fix)) " + "(= (c7 val) (h.const nil)) (= (c8 val) (h.const (i -7))) " + "(= (r1 val) (call g x)) (= (r2 val) (call g r1)) " + "(= (s1 val) (call g6 c1 c2 c3 c4 c5 c6)) (= (s2 val) (call g6 c7 c8 c1 c2 c3 r2)) " + "(= (s3 val) (call g6 c4 c5 c6 c7 c8 s1)) (= (s4 val) (call g6 s2 s3 c1 c2 c3 c4)) (ret s4)))");
+}
+
+/**
+ * One target's remat check: the chosen allocation is the split function, its frame is strictly smaller than the
+ * spilling allocation's, the post-RA checker accepts it, and no surviving `h.const` vreg lives in a stack slot.
+ */
+function xaAirRaBsRematOkP(airFn, mir0, rm, target) {
+  const ra0 = xaAirRaAllocate(nth(0n, mir0), target);
+  const fn1 = nth(0n, rm);
+  const mfn1 = nth(0n, nth(1n, rm));
+  const ra1 = nth(2n, rm);
+  const sc = xaAirRaRematScanBlks(
+    xaAirFnBlocks(fn1),
+    0n,
+    al_len(xaAirFnBlocks(fn1)),
+    xaAirRaTgtName(target),
+    new Map(),
+    new Map()
+  );
+  const left = xaAirRaRematSpilled(
+    al_vec_ref(mfn1, 2n),
+    0n,
+    al_len(al_vec_ref(mfn1, 2n)),
+    xaAirRaResLocMap(ra1),
+    nth(0n, sc),
+    new Map(),
+    new Map()
+  );
+  return (
+    al_bool((!(al_eq(fn1, airFn)))) &&
+    (
+      al_bool((xaAirRaResTotalFrameBytes(ra1) < xaAirRaResTotalFrameBytes(ra0))) &&
+      (
+        al_bool((xaAirRaResNGcSlots(ra1) < xaAirRaResNGcSlots(ra0))) &&
+        (
+          al_bool((!(head(xaAirRaCheckResult(mfn1, target, ra1)) === null))) &&
+          al_bool((al_len(left) === 0n))
+        )
+      )
+    )
+  );
+}
+
+/**
+ * AIR-L fixture whose six constants cross calls only in an intermediate block, so the pre-allocation split leaves
+ * them and the allocator's spills drive the rematerializing retry.
+ */
+function xaAirRaBsRematSrc2() {
+  return ("(func rm_mid ((x val)) -> (val) (attrs (effects read write alloc move hp trap div)) (block entry ((x val)) " + "(= (c1 val) (h.const (i 11)) (facts fix)) (= (c2 val) (h.const (i 12)) (facts fix)) " + "(= (c3 val) (h.const (i 13)) (facts fix)) (= (c4 val) (h.const (i 14)) (facts fix)) " + "(= (c5 val) (h.const nil)) (= (c6 val) (h.const (i -3))) (jump (mid))) " + "(block mid () (= (r1 val) (call g x)) (= (r2 val) (call g r1)) (jump (use r2))) " + "(block use ((p val)) (= (s1 val) (call g6 c1 c2 c3 c4 c5 c6)) (= (s2 val) (call g2 p s1)) (ret s2)))");
+}
+
+/**
+ * The backends' rematerializing allocation (xa-be-x64-ra-remat / xa-be-a64-ra-remat) over the generic AIR -> MIR
+ * bridge: pre-allocation split, allocation, then one spill-driven retry kept when the frame is no larger.
+ */
+function xaAirRaBsRematRun(airFn0, target) {
+  const airFn = xaAirRaRematPresplit(airFn0, target);
+  const mfn0 = xaAirRaFromAirFn(airFn, target);
+  const ra0 = xaAirRaAllocate(mfn0, target);
+  const fn1 = xaAirRaRematFn(airFn, mfn0, ra0, target);
+  if ((fn1 === null)) {
+    return [airFn, [mfn0], ra0];
+  } else {
+    const mfn1 = xaAirRaFromAirFn(fn1, target);
+    const ra1 = xaAirRaAllocate(mfn1, target);
+    if (al_truthy(xaAirRaRematBetterP(ra0, ra1))) {
+      return [fn1, [mfn1], ra1];
+    } else {
+      return [airFn, [mfn0], ra0];
+    }
+  }
+}
+
+/**
+ * Bench-suite group: constants live across calls on x86-64 and AArch64 are rematerialized at their uses, by the
+ * pre-allocation split (fixture 1) and by the spill-driven retry (fixture 2), removing GC slots with a clean post-RA
+ * check.
+ */
+function xaAirRaBsRemat(tx64, ta64) {
+  const f1 = tail(xaAirParseFunc(head(xaStdParseLisp(xaAirRaBsRematSrc()))));
+  const f2 = tail(xaAirParseFunc(head(xaStdParseLisp(xaAirRaBsRematSrc2()))));
+  return (
+    al_truthy(xaAirRaBsRematOkP(f1, [xaAirRaFromAirFn(f1, tx64)], xaAirRaBsRematRun(f1, tx64), tx64))
+      ? (
+        al_truthy(xaAirRaBsRematOkP(f1, [xaAirRaFromAirFn(f1, ta64)], xaAirRaBsRematRun(f1, ta64), ta64))
+          ? (
+            al_eq(xaAirRaRematPresplit(f2, tx64), f2)
+              ? (
+                al_eq(xaAirRaRematPresplit(f2, ta64), f2)
+                  ? (
+                    al_truthy(xaAirRaBsRematOkP(f2, [xaAirRaFromAirFn(f2, tx64)], xaAirRaBsRematRun(f2, tx64), tx64))
+                      ? xaAirRaBsRematOkP(f2, [xaAirRaFromAirFn(f2, ta64)], xaAirRaBsRematRun(f2, ta64), ta64)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
 /** Self-test and benchmark suite covering parallel copies, AIR bridging, nested arenas, catch handlers, raw safepoints, RPO, allocas, tailcalls, copy chains, and 100-block stress. */
 function xaAirRaBenchSuite() {
   const tx64 = xaAirRaTargetX64();
@@ -3890,6 +3997,7 @@ function xaAirRaBenchSuite() {
   const fastAeChkX64 = nth(1n, fae);
   const fastAeChkA64 = nth(2n, fae);
   const ceArOk = xaAirRaBsCatchArenaSnap(tx64, ta64);
+  const rematOk = xaAirRaBsRemat(tx64, ta64);
   return [
     (
       al_truthy(pc1)
@@ -3940,18 +4048,22 @@ function xaAirRaBenchSuite() {
                                                                                                 ? (
                                                                                                   al_truthy(ceArOk)
                                                                                                     ? (
-                                                                                                      al_truthy(xaAirRaSpillHomesTest())
+                                                                                                      al_truthy(rematOk)
                                                                                                         ? (
-                                                                                                          al_truthy(xaAirRaCompactCrossingTest(tx64))
+                                                                                                          al_truthy(xaAirRaSpillHomesTest())
                                                                                                             ? (
-                                                                                                              al_truthy(xaAirRaCompactCrossingTest(ta64))
+                                                                                                              al_truthy(xaAirRaCompactCrossingTest(tx64))
                                                                                                                 ? (
-                                                                                                                  (nth(0n, negChk) === null)
+                                                                                                                  al_truthy(xaAirRaCompactCrossingTest(ta64))
                                                                                                                     ? (
-                                                                                                                      al_truthy(nth(0n, bStressX64))
+                                                                                                                      (nth(0n, negChk) === null)
                                                                                                                         ? (
-                                                                                                                          al_truthy(nth(1n, bStressX64))
-                                                                                                                            ? (al_truthy(nth(0n, bStressA64)) ? nth(1n, bStressA64) : null)
+                                                                                                                          al_truthy(nth(0n, bStressX64))
+                                                                                                                            ? (
+                                                                                                                              al_truthy(nth(1n, bStressX64))
+                                                                                                                                ? (al_truthy(nth(0n, bStressA64)) ? nth(1n, bStressA64) : null)
+                                                                                                                                : null
+                                                                                                                            )
                                                                                                                             : null
                                                                                                                         )
                                                                                                                         : null
@@ -4028,6 +4140,7 @@ function xaAirRaBenchSuite() {
     [sym("cc-chain"), ccChainOk],
     [sym("fast-ae"), fastAeOk, fastAeChkX64, fastAeChkA64],
     [sym("catch-arena-snap"), ceArOk],
+    [sym("remat"), rematOk],
     [sym("neg-caught"), al_bool((nth(0n, negChk) === null))],
     [sym("stress-x64"), bStressX64],
     [sym("stress-a64"), bStressA64]

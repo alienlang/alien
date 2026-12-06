@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 115 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 118 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2060,21 +2060,73 @@ def xa_be_a64_peep_final_reloads_loop(xs, safe_slot_min, acc):
         else:
             return xa_be_a64_peep_final_reloads_loop(tail(xs), safe_slot_min, cons(ins, acc))
 
+# MIR build plus allocation `(air-fn mir-res ra-res)`: small constants live across a safepoint are first cloned at
+# their uses (xa-air-ra-remat-presplit); if the allocator still spills one, the function is re-lowered once with the
+# spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no larger. The O(N) fast
+# allocator does neither.
+def xa_be_a64_ra_remat(air_fn0, fast_ra_p, check_p, target, fn_lbl_map):
+    air_fn = (air_fn0 if al_truthy(fast_ra_p) else xa_air_ra_remat_presplit(air_fn0, target))
+    mir0 = xa_be_a64_build_mir_with_scan(air_fn, target, fn_lbl_map)
+    ra0 = (
+        xa_air_ra_allocate_fast_opts(nth(0, mir0), target, check_p)
+        if al_truthy(fast_ra_p)
+        else xa_air_ra_allocate_opts(nth(0, mir0), target, check_p)
+    )
+    fn1 = (None if al_truthy(fast_ra_p) else xa_air_ra_remat_fn(air_fn, nth(0, mir0), ra0, target))
+    if (fn1 is None):
+        return [air_fn, mir0, ra0]
+    else:
+        mir1 = xa_be_a64_build_mir_with_scan(fn1, target, fn_lbl_map)
+        ra1 = xa_air_ra_allocate_opts(nth(0, mir1), target, check_p)
+        if al_truthy(xa_air_ra_remat_better_p(ra0, ra1)):
+            return [fn1, mir1, ra1]
+        else:
+            return [air_fn, mir0, ra0]
+
+# True when every RA remat fixture source rematerializes through both real backend MIR builders with a smaller frame.
+def xa_be_a64_remat_st_loop(srcs, tx, ta):
+    if (srcs is None):
+        return True
+    else:
+        f = tail(xa_air_parse_func(head(xa_std_parse_lisp(head(srcs)))))
+        if (al_truthy(xa_air_ra_bs_remat_ok_p(
+                f,
+                xa_be_x64_build_mir(f, tx),
+                xa_be_x64_ra_remat(f, None, True, tx, None),
+                tx
+            )) and
+            al_truthy(xa_air_ra_bs_remat_ok_p(
+                f,
+                xa_be_a64_build_mir_with_scan(f, ta, None),
+                xa_be_a64_ra_remat(f, None, True, ta, None),
+                ta
+            ))):
+            return xa_be_a64_remat_st_loop(tail(srcs), tx, ta)
+        else:
+            return None
+
+# Backend-level remat gate (`--call xa-be-a64-remat-selftest`): `(t "remat" 2)` when both fixtures pass on both targets.
+def xa_be_a64_remat_selftest():
+    srcs = [xa_air_ra_bs_remat_src(), xa_air_ra_bs_remat_src2()]
+    return [
+        xa_be_a64_remat_st_loop(srcs, xa_air_ra_target_x64(), xa_air_ra_target_a64()),
+        "remat",
+        xa_list_len(srcs)
+    ]
+
 # Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target (MIR build, full or fast
 # RA, optimistic frameless emission with automatic framed retry, optional IR check) and an optional module `sv-m`.
-def xa_be_a64_compile_fn_with_tgt_sv(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m):
-    mir_res = xa_be_a64_build_mir_with_scan(air_l_fn, target, fn_lbl_map)
+def xa_be_a64_compile_fn_with_tgt_sv(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m):
+    rm = xa_be_a64_ra_remat(air_l_fn0, fast_ra_p, check_p, target, fn_lbl_map)
+    air_l_fn = nth(0, rm)
+    mir_res = nth(1, rm)
     mfn = nth(0, mir_res)
     vmap = nth(1, mir_res)
     bmap = nth(3, mir_res)
     clo_self_vids = nth(4, mir_res)
     fscan = nth(5, mir_res)
     call_use_m = nth(6, mir_res)
-    ra_res = (
-        xa_air_ra_allocate_fast_opts(mfn, target, check_p)
-        if al_truthy(fast_ra_p)
-        else xa_air_ra_allocate_opts(mfn, target, check_p)
-    )
+    ra_res = nth(2, rm)
     ra_chk = (xa_air_ra_check_result(mfn, target, ra_res) if al_truthy(check_p) else [True, None])
     if (nth(0, ra_chk) is None):
         return xa_air_err(("Post-RA check failed in " + (xa_air_fn_name(air_l_fn) + (": " + xa_be_a64_join_errs(nth(1, ra_chk))))))

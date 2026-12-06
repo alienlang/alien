@@ -43,7 +43,7 @@ Compiled Alien binaries and the compiler itself require **only the Linux kernel*
 
 ### Compiler Source Layout (`src/`)
 
-The compiler source is organized into **102 modular `.aln` files** (88 core modules plus 14 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
+The compiler source is organized into **114 modular `.aln` files** (100 core modules plus 14 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
 
 | Role | Module | Responsibility |
 |---|---|---|
@@ -63,7 +63,8 @@ The compiler source is organized into **102 modular `.aln` files** (88 core modu
 | | [`src/xa_air_rt_x64_tmpl.aln`](../src/xa_air_rt_x64_tmpl.aln) | Reader and shard list for the preassembled x86-64 runtime templates (format, decoder, packed record index) |
 | | `src/xa_air_rt_x64_tmpl_{core,num,data,sys,sb,par,pal}.aln` | Generated tables of preassembled x86-64 templates (including `-O2` GC-slot variants), one self-contained shard per portable runtime source module, linked by x86-64 compiles instead of lowering each routine |
 | **AIR Optimizer & Register Allocator** | [`src/xa_air_opt.aln`](../src/xa_air_opt.aln) | Target-neutral AIR-H and AIR-L optimization passes (`xa-air-opt-*`) |
-| | [`src/xa_air_ra.aln`](../src/xa_air_ra.aln) | Shared MIR register allocator: liveness, hole-aware linear scan, parallel-copy resolver, frame layout and scrub plans, `O(N)` sandbox allocator, post-RA checker (`xa-air-ra-*`) |
+| | [`src/xa_air_opt_licm.aln`](../src/xa_air_opt_licm.aln) | AIR-L natural-loop invariant code motion into preheaders (`xa-air-opt-licm-*`, see [AIR §10](AIR.md#10-passes)) |
+| | [`src/xa_air_ra.aln`](../src/xa_air_ra.aln) | Shared MIR register allocator: liveness, hole-aware linear scan, small-constant rematerialization, parallel-copy resolver, frame layout and scrub plans, `O(N)` sandbox allocator, post-RA checker (`xa-air-ra-*`) |
 | **Target Backend Kits** | [`src/xa_be_x64.aln`](../src/xa_be_x64.aln) | x86-64 kit: MIR builder, instruction selection (AVX2/SSE2 SIMD), frames, streaming peephole, emitter, checker, W^X JIT |
 | | [`src/xa_be_a64.aln`](../src/xa_be_a64.aln) | AArch64 kit: ARMv8-A encoder, ELF64 writer, MIR builder, instruction selection (128-bit NEON SIMD), frames, emitter, checker, standalone program builder, W^X JIT |
 | **Frontend (5 analysis modules)** | [`src/xa_comp_mac.aln`](../src/xa_comp_mac.aln) | Module/context structs, 142-builtin table, gradual type representation and builtin signatures, type-alias expansion, `struct`/`data`/`match` and module-macro expansion with template hygiene |

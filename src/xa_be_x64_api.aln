@@ -1435,17 +1435,34 @@
 (def xa-be-x64-map-or-nil (m)
   (if (fx= (map-len m) 0) nil m))
 
+;; MIR build (with the `nogc-fns` callee set) plus allocation `(air-fn mir-res ra-res)`: small constants live across a
+;; safepoint are first cloned at their uses (xa-air-ra-remat-presplit); if the allocator still spills one, the function
+;; is re-lowered once with the spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no
+;; larger. The O(N) fast allocator does neither.
+(def xa-be-x64-ra-remat (air-fn0 fast-ra-p check-p target nogc-fns)
+  (let* ((air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
+         (mir0 (xa-be-x64-build-mir-nogc air-fn target nogc-fns))
+         (ra0 (if fast-ra-p
+                (xa-air-ra-allocate-fast-opts (nth 0 mir0) target check-p)
+                (xa-air-ra-allocate-opts (nth 0 mir0) target check-p)))
+         (fn1 (if fast-ra-p nil (xa-air-ra-remat-fn air-fn (nth 0 mir0) ra0 target))))
+    (if (null fn1)
+      (list air-fn mir0 ra0)
+      (let* ((mir1 (xa-be-x64-build-mir-nogc fn1 target nogc-fns))
+             (ra1 (xa-air-ra-allocate-opts (nth 0 mir1) target check-p)))
+        (if (xa-air-ra-remat-better-p ra0 ra1) (list fn1 mir1 ra1) (list air-fn mir0 ra0))))))
+
 ;; Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`.
-(def xa-be-x64-compile-fn-ra-sv-td (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m td nogc-fns)
-  (let* ((mir-res (xa-be-x64-build-mir-nogc air-l-fn target nogc-fns))
+(def xa-be-x64-compile-fn-ra-sv-td (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m td nogc-fns)
+  (let* ((rm (xa-be-x64-ra-remat air-l-fn0 fast-ra-p check-p target nogc-fns))
+         (air-l-fn (nth 0 rm))
+         (mir-res (nth 1 rm))
          (mfn (nth 0 mir-res))
          (vmap (nth 1 mir-res))
          (vrep-m (nth 2 mir-res))
          (bmap (nth 3 mir-res))
          (clo-self-vids (nth 4 mir-res))
-         (ra-res (if fast-ra-p
-                   (xa-air-ra-allocate-fast-opts mfn target check-p)
-                   (xa-air-ra-allocate-opts mfn target check-p)))
+         (ra-res (nth 2 rm))
          (ra-chk (if check-p
                    (xa-air-ra-check-result mfn target ra-res)
                    (list t nil))))

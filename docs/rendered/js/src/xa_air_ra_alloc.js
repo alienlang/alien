@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 241 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3548,5 +3548,475 @@ function xaAirRaAllocateOpts(mfn, target, needMovesP) {
 /** Full linear-scan register allocator entry point with move-list generation enabled. */
 function xaAirRaAllocate(mfn, target) {
   return xaAirRaAllocateOpts(mfn, target, true);
+}
+
+/**
+ * True when an `h.const` operand is a non-pointer immediate one instruction materializes on `tname`: nil, or a
+ * fixnum whose tagged word fits a sign-extended imm32 (x86-64) or one movz/movn (AArch64).
+ */
+function xaAirRaRematImmP(a, tname) {
+  if ((!pairp(a))) {
+    return null;
+  } else if (al_eq(head(a), sym("imm-nil"))) {
+    return true;
+  } else if ((al_eq(head(a), sym("imm-i")) && pairp(tail(a)) && numberp(nth(1n, a)))) {
+    const n = nth(1n, a);
+    if (al_equal(tname, "x86-64")) {
+      return (al_bool((n >= -268435456n)) && al_bool((n < 268435456n)));
+    } else {
+      return (al_bool((n >= -8192n)) && al_bool((n < 8192n)));
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Scans one block for rematerializable constant definitions (`name -> inst`) and for names that must stay
+ * unsplit (referenced by a fact or by the pinned `h.refine`, which must open its block, or defined more than once).
+ */
+/** @param {bigint} i @param {bigint} n */
+function xaAirRaRematScanInsts(insts, i, n, tname, defs, bad) {
+  if ((i >= n)) {
+    return [defs, bad];
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const dsts = xaAirInstDsts(ins);
+    const args = xaAirInstArgs(ins);
+    const pinned = al_equal(op, "h.refine");
+    const bad1 = xaAirRaRematMarkBad(xaAirRaRematFactVars(xaAirInstFacts(ins), null), (al_truthy(pinned) ? xaAirRaRematArgVars(args, null) : null), bad);
+    const cand = (
+      al_equal(op, "h.const")
+        ? (
+          pairp(dsts)
+            ? (
+              (tail(dsts) === null)
+                ? (
+                  al_equal(al_str(nth(1n, head(dsts))), "val")
+                    ? (pairp(args) ? ((tail(args) === null) ? xaAirRaRematImmP(head(args), tname) : null) : null)
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    const dn = (al_truthy(cand) ? nth(0n, head(dsts)) : null);
+    return xaAirRaRematScanInsts(insts, al_wrap((i + 1n)), n, tname, ((al_truthy(cand) && (!defs.has(dn))) ? mapPut(defs, dn, ins) : defs), ((al_truthy(cand) && defs.has(dn)) ? mapPut(bad1, dn, true) : bad1));
+  }
+}
+
+/** Variable names mentioned by `len-of` facts. */
+function xaAirRaRematFactVars(facts, acc) {
+  if ((facts === null)) {
+    return acc;
+  } else if ((pairp(head(facts)) && pairp(tail(head(facts))) && stringp(nth(1n, head(facts))))) {
+    return xaAirRaRematFactVars(tail(facts), cons(nth(1n, head(facts)), acc));
+  } else {
+    return xaAirRaRematFactVars(tail(facts), acc);
+  }
+}
+
+/** Variable names referenced directly by an operand list. */
+function xaAirRaRematArgVars(args, acc) {
+  if ((args === null)) {
+    return acc;
+  } else if ((pairp(head(args)) && al_eq(head(head(args)), sym("var")))) {
+    return xaAirRaRematArgVars(tail(args), cons(nth(1n, head(args)), acc));
+  } else {
+    return xaAirRaRematArgVars(tail(args), acc);
+  }
+}
+
+/** Adds two name lists to the must-not-split set. */
+function xaAirRaRematMarkBad(xs, ys, bad) {
+  if ((!(xs === null))) {
+    return xaAirRaRematMarkBad(tail(xs), ys, mapPut(bad, head(xs), true));
+  } else if ((!(ys === null))) {
+    return xaAirRaRematMarkBad(null, tail(ys), mapPut(bad, head(ys), true));
+  } else {
+    return bad;
+  }
+}
+
+/** Scans every block, returning `(defs bad)` as in xa-air-ra-remat-scan-insts. */
+/** @param {bigint} b @param {bigint} nb */
+function xaAirRaRematScanBlks(blocks, b, nb, tname, defs, bad) {
+  if ((b >= nb)) {
+    return [defs, bad];
+  } else {
+    const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
+    const r = xaAirRaRematScanInsts(insts, 0n, al_len(insts), tname, defs, bad);
+    return xaAirRaRematScanBlks(blocks, al_wrap((b + 1n)), nb, tname, nth(0n, r), nth(1n, r));
+  }
+}
+
+/** Names of spilled vregs (stack-slot locations in `loc-map`) that are rematerializable constants. */
+/** @param {bigint} i @param {bigint} n */
+function xaAirRaRematSpilled(vregs, i, n, locMap, defs, bad, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const vr = al_vec_ref(vregs, i);
+    const nm = al_vec_ref(vr, 1n);
+    const loc = locMap.get(al_vec_ref(vr, 0n));
+    return xaAirRaRematSpilled(vregs, al_wrap((i + 1n)), n, locMap, defs, bad, (
+      (al_truthy(xaAirRaAnySlotP(loc)) && defs.has(nm) && (!bad.has(nm)))
+        ? mapPut(acc, nm, true)
+        : acc
+    ));
+  }
+}
+
+/** Rewrites the variables of an edge-argument list through the clone map `cm` (name -> clone name). */
+function xaAirRaRematSubstVars(args, cm, acc) {
+  if ((args === null)) {
+    return reverse(acc);
+  } else {
+    const a = head(args);
+    return xaAirRaRematSubstVars(tail(args), cm, cons(
+      (
+        (pairp(a) && al_eq(head(a), sym("var")) && cm.has(nth(1n, a)))
+          ? [sym("var"), cm.get(nth(1n, a))]
+          : a
+      ),
+      acc
+    ));
+  }
+}
+
+/** Rewrites a `blk-ref` operand's edge arguments through the clone map. */
+function xaAirRaRematSubstBlkref(r, cm) {
+  if ((pairp(r) && al_eq(head(r), sym("blk-ref")))) {
+    return [sym("blk-ref"), nth(1n, r), xaAirRaRematSubstVars(nth(2n, r), cm, null)];
+  } else {
+    return r;
+  }
+}
+
+/** Rewrites one operand list, replacing references to split names by the clone names in `cm` (name -> clone). */
+function xaAirRaRematSubstArgs(args, cm, acc) {
+  if ((args === null)) {
+    return reverse(acc);
+  } else {
+    const a = head(args);
+    const na = ((!pairp(a)) ? a : ((al_eq(head(a), sym("var")) && cm.has(nth(1n, a))) ? [sym("var"), cm.get(nth(1n, a))] : (al_eq(head(a), sym("blk-ref")) ? xaAirRaRematSubstBlkref(a, cm) : (al_eq(head(a), sym("sw-arm")) ? [sym("sw-arm"), nth(1n, a), xaAirRaRematSubstBlkref(nth(2n, a), cm)] : a))));
+    return xaAirRaRematSubstArgs(tail(args), cm, cons(na, acc));
+  }
+}
+
+/**
+ * For the split names referenced by `args`, emits one fresh clone of each constant onto `acc` (reversed instruction
+ * list) and returns `(acc clone-map taken)`.
+ */
+function xaAirRaRematClones(vns, split, defs, valtbl, taken, acc, cm) {
+  if ((vns === null)) {
+    return [acc, cm, taken];
+  } else if (((!split.has(head(vns))) || cm.has(head(vns)))) {
+    return xaAirRaRematClones(tail(vns), split, defs, valtbl, taken, acc, cm);
+  } else {
+    const vn = head(vns);
+    const ci = defs.get(vn);
+    const nn = xaAirRaRematFresh(vn, 0n, valtbl, taken);
+    const clone = xaAirMkInst(
+      [[nn, "val"]],
+      "h.const",
+      xaAirInstArgs(ci),
+      xaAirInstFacts(ci),
+      xaAirInstSrc(ci),
+      xaAirInstAttrs(ci)
+    );
+    return xaAirRaRematClones(tail(vns), split, defs, valtbl, mapPut(taken, nn, true), cons(clone, acc), mapPut(cm, vn, nn));
+  }
+}
+
+/** Fresh clone name `vn_rmK` absent from the value table and from names already taken. */
+/** @param {bigint} k */
+function xaAirRaRematFresh(vn, k, valtbl, taken) {
+  const cand = (vn + ("_rm" + numberToString(k)));
+  if ((valtbl.has(cand) || taken.has(cand))) {
+    return xaAirRaRematFresh(vn, al_wrap((k + 1n)), valtbl, taken);
+  } else {
+    return cand;
+  }
+}
+
+/** All variable names referenced by an operand list, including edge arguments and switch arms (worklist walk). */
+function xaAirRaRematAllVars(args, acc) {
+  if ((args === null)) {
+    return acc;
+  } else {
+    const a = head(args);
+    if ((!pairp(a))) {
+      return xaAirRaRematAllVars(tail(args), acc);
+    } else if (al_eq(head(a), sym("var"))) {
+      return xaAirRaRematAllVars(tail(args), cons(nth(1n, a), acc));
+    } else if (al_eq(head(a), sym("blk-ref"))) {
+      return xaAirRaRematAllVars(xaAppendFast(nth(2n, a), tail(args)), acc);
+    } else if (al_eq(head(a), sym("sw-arm"))) {
+      return xaAirRaRematAllVars(cons(nth(2n, a), tail(args)), acc);
+    } else {
+      return xaAirRaRematAllVars(tail(args), acc);
+    }
+  }
+}
+
+/**
+ * Splits one block: drops the split constants' original definitions and clones them before every use.
+ * Returns `(new-insts-vec new-term taken)`.
+ */
+/** @param {bigint} i @param {bigint} n */
+function xaAirRaRematBlkInsts(insts, i, n, term, split, defs, valtbl, taken, acc) {
+  if ((i >= n)) {
+    const r = xaAirRaRematClones(xaAirRaRematAllVars(xaAirTermArgs(term), null), split, defs, valtbl, taken, acc, new Map());
+    return [
+      xaAirListToVec(reverse(nth(0n, r))),
+      (
+        (al_len(nth(1n, r)) === 0n)
+          ? term
+          : xaAirMkTerm(
+            xaAirTermOp(term),
+            xaAirRaRematSubstArgs(xaAirTermArgs(term), nth(1n, r), null),
+            xaAirTermSrc(term),
+            xaAirTermAttrs(term)
+          )
+      ),
+      nth(2n, r)
+    ];
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const dsts = xaAirInstDsts(ins);
+    const self = (pairp(dsts) && (al_bool((tail(dsts) === null)) && al_bool(split.has(nth(0n, head(dsts))))));
+    if (al_truthy(self)) {
+      return xaAirRaRematBlkInsts(insts, al_wrap((i + 1n)), n, term, split, defs, valtbl, taken, acc);
+    } else {
+      const args = xaAirInstArgs(ins);
+      const r = xaAirRaRematClones(xaAirRaRematAllVars(args, null), split, defs, valtbl, taken, acc, new Map());
+      const nins = (
+        (al_len(nth(1n, r)) === 0n)
+          ? ins
+          : xaAirMkInst(
+            dsts,
+            xaAirInstOp(ins),
+            xaAirRaRematSubstArgs(args, nth(1n, r), null),
+            xaAirInstFacts(ins),
+            xaAirInstSrc(ins),
+            xaAirInstAttrs(ins)
+          )
+      );
+      return xaAirRaRematBlkInsts(insts, al_wrap((i + 1n)), n, term, split, defs, valtbl, nth(2n, r), cons(nins, nth(0n, r)));
+    }
+  }
+}
+
+/** Splits every block of a function. */
+/** @param {bigint} b @param {bigint} nb */
+function xaAirRaRematBlks(blocks, b, nb, split, defs, valtbl, taken, acc) {
+  if ((b >= nb)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const r = xaAirRaRematBlkInsts(insts, 0n, al_len(insts), xaAirBlkTerm(blk), split, defs, valtbl, taken, null);
+    return xaAirRaRematBlks(blocks, al_wrap((b + 1n)), nb, split, defs, valtbl, nth(2n, r), cons(
+      xaAirMkBlk(
+        xaAirBlkId(blk),
+        xaAirBlkName(blk),
+        xaAirBlkParams(blk),
+        nth(0n, r),
+        nth(1n, r),
+        xaAirBlkAttrs(blk)
+      ),
+      acc
+    ));
+  }
+}
+
+/**
+ * Rematerialization rewrite of AIR-L function `air-fn` after allocation `ra-res` of its MIR `mfn` on `target`:
+ * returns the split function when some spilled vreg is a rematerializable constant (within the retry cost bound
+ * xa-air-ra-remat-vregs-per-slot), else nil.
+ */
+function xaAirRaRematFn(airFn, mfn, raRes, target) {
+  const vregs = al_vec_ref(mfn, 2n);
+  const locMap = xaAirRaResLocMap(raRes);
+  if ((!(al_truthy(xaAirRaRematAnyValSlotP(vregs, 0n, al_len(vregs), locMap))))) {
+    return null;
+  } else {
+    const blocks = xaAirFnBlocks(airFn);
+    const nb = al_len(blocks);
+    const sc = xaAirRaRematScanBlks(blocks, 0n, nb, xaAirRaTgtName(target), new Map(), new Map());
+    const split = (
+      (al_len(nth(0n, sc)) === 0n)
+        ? new Map()
+        : xaAirRaRematSpilled(vregs, 0n, al_len(vregs), locMap, nth(0n, sc), nth(1n, sc), new Map())
+    );
+    if (((al_len(split) === 0n) ||
+      (al_len(vregs) > al_wrap((xaAirRaRematVregsPerSlot() * al_len(split)))))) {
+      return null;
+    } else {
+      return xaAirOptRebuildFn(
+        airFn,
+        xaAirRaRematBlks(blocks, 0n, nb, split, nth(0n, sc), xaAirFnValtbl(airFn), new Map(), null)
+      );
+    }
+  }
+}
+
+/**
+ * Cost bound of the spill-driven retry, which re-runs MIR construction and allocation: it runs only while the
+ * function has at most this many vregs per rematerializable spilled constant (large functions with one stray
+ * constant spill keep their slot instead of doubling their allocation time).
+ */
+/** @returns {bigint} */
+function xaAirRaRematVregsPerSlot() {
+  return 48n;
+}
+
+/** True when some `val` vreg was given a stack slot (the only kind a rematerializable constant can be). */
+/** @param {bigint} i @param {bigint} n */
+function xaAirRaRematAnyValSlotP(vregs, i, n, locMap) {
+  if ((i >= n)) {
+    return null;
+  } else if ((al_equal(al_vec_ref(al_vec_ref(vregs, i), 2n), "val") &&
+    al_truthy(xaAirRaAnySlotP(locMap.get(al_vec_ref(al_vec_ref(vregs, i), 0n)))))) {
+    return true;
+  } else {
+    return xaAirRaRematAnyValSlotP(vregs, al_wrap((i + 1n)), n, locMap);
+  }
+}
+
+/** True when the rematerialized allocation `ra1` is no worse than `ra0`: a frame no larger (fewer slots). */
+function xaAirRaRematBetterP(ra0, ra1) {
+  return al_bool((xaAirRaResTotalFrameBytes(ra1) <= xaAirRaResTotalFrameBytes(ra0)));
+}
+
+/**
+ * True for AIR-L calls and the region/safepoint ops that stay `h.*` after lowering, across which a live `val` needs a
+ * root register or a GC slot. A heuristic only: cloning a constant is correct wherever its uses are. The inline
+ * `l.alloc` fast path keeps registers (its slow path saves them through the RA save plan).
+ */
+function xaAirRaRematSpOpP(op) {
+  if ((al_len(op) < 4n)) {
+    return null;
+  } else if ((al_at(op, 0n) === 99n)) {
+    return (al_bool((al_at(op, 1n) === 97n)) && al_bool((al_at(op, 2n) === 108n)));
+  } else if ((al_at(op, 0n) === 104n)) {
+    return (al_equal(op, "h.arena.exit") || (al_equal(op, "h.catch.exit") || al_equal(op, "h.mv.call")));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Pass 1 over one block: records the running safepoint count at each candidate definition (`name -> (b k)`) and
+ * returns `(defpos total)`.
+ */
+/** @param {bigint} i @param {bigint} n @param {bigint} b @param {bigint} k */
+function xaAirRaRematSpDefs(insts, i, n, b, k, defs, defpos) {
+  if ((i >= n)) {
+    return [defpos, k];
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const dsts = xaAirInstDsts(ins);
+    const dn = ((pairp(dsts) && (tail(dsts) === null)) ? nth(0n, head(dsts)) : null);
+    const dp = (((!(dn === null)) && defs.has(dn)) ? mapPut(defpos, dn, [b, k]) : defpos);
+    return xaAirRaRematSpDefs(insts, al_wrap((i + 1n)), n, b, (al_truthy(xaAirRaRematSpOpP(op)) ? al_wrap((k + 1n)) : k), defs, dp);
+  }
+}
+
+/** Pass 1 over all blocks: `(defpos totals)` with `totals` mapping block -> safepoint count. */
+/** @param {bigint} b @param {bigint} nb */
+function xaAirRaRematSpScan(blocks, b, nb, defs, defpos, totals) {
+  if ((b >= nb)) {
+    return [defpos, totals];
+  } else {
+    const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
+    const r = xaAirRaRematSpDefs(insts, 0n, al_len(insts), b, 0n, defs, defpos);
+    return xaAirRaRematSpScan(blocks, al_wrap((b + 1n)), nb, defs, nth(0n, r), mapPut(totals, b, nth(1n, r)));
+  }
+}
+
+/**
+ * Adds to `split` the candidates among `vns` whose value is live across a safepoint at a use in block `b` after `k`
+ * safepoints: a later safepoint in the defining block, or any safepoint before the use (in either block).
+ */
+/** @param {bigint} b @param {bigint} k */
+function xaAirRaRematSpUses(vns, b, k, defpos, totals, bad, split) {
+  if ((vns === null)) {
+    return split;
+  } else {
+    const vn = head(vns);
+    const dp = defpos.get(vn);
+    const cross = (
+      (!(dp === null))
+        ? (
+          (!bad.has(vn))
+            ? (
+              (nth(0n, dp) === b)
+                ? al_bool((k > nth(1n, dp)))
+                : (al_bool((k > 0n)) || al_bool((totals.get(nth(0n, dp)) > nth(1n, dp))))
+            )
+            : null
+        )
+        : null
+    );
+    return xaAirRaRematSpUses(tail(vns), b, k, defpos, totals, bad, (al_truthy(cross) ? mapPut(split, vn, true) : split));
+  }
+}
+
+/** Pass 2 over one block's instructions and terminator, collecting safepoint-crossing constants. */
+/** @param {bigint} i @param {bigint} n @param {bigint} b @param {bigint} k */
+function xaAirRaRematSpBlk(insts, i, n, term, b, k, defpos, totals, bad, split) {
+  if ((i >= n)) {
+    if ((term === null)) {
+      return split;
+    } else {
+      return xaAirRaRematSpUses(xaAirRaRematAllVars(xaAirTermArgs(term), null), b, k, defpos, totals, bad, split);
+    }
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const s1 = xaAirRaRematSpUses(xaAirRaRematAllVars(xaAirInstArgs(ins), null), b, k, defpos, totals, bad, split);
+    return xaAirRaRematSpBlk(insts, al_wrap((i + 1n)), n, term, b, (al_truthy(xaAirRaRematSpOpP(al_str(xaAirInstOp(ins)))) ? al_wrap((k + 1n)) : k), defpos, totals, bad, s1);
+  }
+}
+
+/** Pass 2 over all blocks. */
+/** @param {bigint} b @param {bigint} nb */
+function xaAirRaRematSpSplit(blocks, b, nb, defpos, totals, bad, split) {
+  if ((b >= nb)) {
+    return split;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    return xaAirRaRematSpSplit(blocks, al_wrap((b + 1n)), nb, defpos, totals, bad, xaAirRaRematSpBlk(xaAirBlkInsts(blk), 0n, al_len(xaAirBlkInsts(blk)), xaAirBlkTerm(blk), b, 0n, defpos, totals, bad, split));
+  }
+}
+
+/**
+ * Pre-allocation rematerialization: clones every cheap constant whose value is live across a call or safepoint at
+ * its uses (where it would otherwise occupy a root register or a GC slot), so the common case needs no second
+ * allocation. Returns the function unchanged when no constant crosses a safepoint.
+ */
+function xaAirRaRematPresplit(airFn, target) {
+  const blocks = xaAirFnBlocks(airFn);
+  const nb = al_len(blocks);
+  const sc = xaAirRaRematScanBlks(blocks, 0n, nb, xaAirRaTgtName(target), new Map(), new Map());
+  if ((al_len(nth(0n, sc)) === 0n)) {
+    return airFn;
+  } else {
+    const p1 = xaAirRaRematSpScan(blocks, 0n, nb, nth(0n, sc), new Map(), new Map());
+    const split = xaAirRaRematSpSplit(blocks, 0n, nb, nth(0n, p1), nth(1n, p1), nth(1n, sc), new Map());
+    if ((al_len(split) === 0n)) {
+      return airFn;
+    } else {
+      return xaAirOptRebuildFn(
+        airFn,
+        xaAirRaRematBlks(blocks, 0n, nb, split, nth(0n, sc), xaAirFnValtbl(airFn), new Map(), null)
+      );
+    }
+  }
 }
 

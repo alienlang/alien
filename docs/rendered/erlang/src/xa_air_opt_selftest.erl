@@ -2062,9 +2062,9 @@ xa_air_opt_selftest() ->
     CfgChecks = xa_air_opt_st_cfg_checks(FnZb, FnInvp, FnMch, FnMcs, LenofLd),
     E2eChecks = xa_air_opt_st_e2e_checks(E2eHv, E2eLv, EffResults),
     Checks = (HChecks ++ (LChecks ++ (InlineChecks ++ (NumericChecks ++ (EdgeChecks ++ (CfgChecks ++ (E2eChecks ++ xa_air_opt_st_ffi_mv_checks()))))))),
-    Fails = xa_air_opt_st_collect_fails(Checks, nil),
+    Fails = (xa_air_opt_st_collect_fails(Checks, nil) ++ xa_air_opt_licm_selftest()),
     case (Fails =:= nil orelse Fails =:= []) of
-        true -> [true, "xa-air-opt-selftest", xa_list_len(Checks)];
+        true -> [true, "xa-air-opt-selftest", al_wrap((xa_list_len(Checks) + 1))];
         false -> [nil, "xa-air-opt-selftest", Fails]
     end.
 

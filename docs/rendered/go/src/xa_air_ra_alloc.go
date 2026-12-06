@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 241 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4042,5 +4042,574 @@ func xaAirRaAllocateOpts(mfn any, target any, needMovesP any) any {
 // Full linear-scan register allocator entry point with move-list generation enabled.
 func xaAirRaAllocate(mfn any, target any) any {
 	return xaAirRaAllocateOpts(mfn, target, true)
+}
+
+// True when an `h.const` operand is a non-pointer immediate one instruction materializes on `tname`: nil, or a
+// fixnum whose tagged word fits a sign-extended imm32 (x86-64) or one movz/movn (AArch64).
+func xaAirRaRematImmP(a any, tname any) any {
+	if (!pairp(a)) {
+		return nil
+	} else if alEq(alHead(a), alSym("imm-nil")) {
+		return true
+	} else if (alEq(alHead(a), alSym("imm-i")) && pairp(alTail(a)) && numberp(nth(1, a))) {
+		n := nth(1, a)
+		if alEqual(tname, "x86-64") {
+			return ((n >= -268435456) && (n < 268435456))
+		} else {
+			return ((n >= -8192) && (n < 8192))
+		}
+	} else {
+		return nil
+	}
+}
+
+// Scans one block for rematerializable constant definitions (`name -> inst`) and for names that must stay
+// unsplit (referenced by a fact or by the pinned `h.refine`, which must open its block, or defined more than once).
+func xaAirRaRematScanInsts(insts any, i int64, n int64, tname any, defs any, bad any) any {
+	if (i >= n) {
+		return []any{defs, bad}
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		dsts := xaAirInstDsts(ins)
+		args := xaAirInstArgs(ins)
+		pinned := alEqual(op, "h.refine")
+		bad1 := xaAirRaRematMarkBad(
+			xaAirRaRematFactVars(xaAirInstFacts(ins), nil),
+			func() any { if alTruthy(pinned) { return xaAirRaRematArgVars(args, nil) }; return nil }(),
+			bad,
+		)
+		cand := alAnd(
+			alEqual(op, "h.const"),
+			func() any {
+				return alAnd(
+					pairp(dsts),
+					func() any {
+						return alAnd(
+							(alTail(dsts) == nil),
+							func() any {
+								return alAnd(
+									alEqual(alStr(nth(1, alHead(dsts))), "val"),
+									func() any {
+										return alAnd(
+											pairp(args),
+											func() any {
+												return alAnd((alTail(args) == nil), func() any { return xaAirRaRematImmP(alHead(args), tname) })
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		dn := func() any { if alTruthy(cand) { return nth(0, alHead(dsts)) }; return nil }()
+		return xaAirRaRematScanInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			tname,
+			func() any { if (alTruthy(cand) && (!(alHas(defs, dn)))) { return alPut(defs, dn, ins) }; return defs }(),
+			func() any { if (alTruthy(cand) && alHas(defs, dn)) { return alPut(bad1, dn, true) }; return bad1 }(),
+		)
+	}
+}
+
+// Variable names mentioned by `len-of` facts.
+func xaAirRaRematFactVars(facts any, acc any) any {
+	if (facts == nil) {
+		return acc
+	} else if (pairp(alHead(facts)) && pairp(alTail(alHead(facts))) && stringp(nth(1, alHead(facts)))) {
+		return xaAirRaRematFactVars(alTail(facts), alCons(nth(1, alHead(facts)), acc))
+	} else {
+		return xaAirRaRematFactVars(alTail(facts), acc)
+	}
+}
+
+// Variable names referenced directly by an operand list.
+func xaAirRaRematArgVars(args any, acc any) any {
+	if (args == nil) {
+		return acc
+	} else if (pairp(alHead(args)) && alEq(alHead(alHead(args)), alSym("var"))) {
+		return xaAirRaRematArgVars(alTail(args), alCons(nth(1, alHead(args)), acc))
+	} else {
+		return xaAirRaRematArgVars(alTail(args), acc)
+	}
+}
+
+// Adds two name lists to the must-not-split set.
+func xaAirRaRematMarkBad(xs any, ys any, bad any) any {
+	if (!(xs == nil)) {
+		return xaAirRaRematMarkBad(alTail(xs), ys, alPut(bad, alHead(xs), true))
+	} else if (!(ys == nil)) {
+		return xaAirRaRematMarkBad(nil, alTail(ys), alPut(bad, alHead(ys), true))
+	} else {
+		return bad
+	}
+}
+
+// Scans every block, returning `(defs bad)` as in xa-air-ra-remat-scan-insts.
+func xaAirRaRematScanBlks(blocks any, b int64, nb int64, tname any, defs any, bad any) any {
+	if (b >= nb) {
+		return []any{defs, bad}
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		r := xaAirRaRematScanInsts(insts, 0, alLen(insts), tname, defs, bad)
+		return xaAirRaRematScanBlks(blocks, alWrap((b + 1)), nb, tname, nth(0, r), nth(1, r))
+	}
+}
+
+// Names of spilled vregs (stack-slot locations in `loc-map`) that are rematerializable constants.
+func xaAirRaRematSpilled(vregs any, i int64, n int64, locMap any, defs any, bad any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		vr := alVecRef(vregs, i)
+		nm := alVecRef(vr, 1)
+		loc := alGet(locMap, alVecRef(vr, 0))
+		return xaAirRaRematSpilled(
+			vregs,
+			alWrap((i + 1)),
+			n,
+			locMap,
+			defs,
+			bad,
+			func() any { if (alTruthy(xaAirRaAnySlotP(loc)) && alHas(defs, nm) && (!(alHas(bad, nm)))) { return alPut(acc, nm, true) }; return acc }(),
+		)
+	}
+}
+
+// Rewrites the variables of an edge-argument list through the clone map `cm` (name -> clone name).
+func xaAirRaRematSubstVars(args any, cm any, acc any) any {
+	if (args == nil) {
+		return reverse(acc)
+	} else {
+		a := alHead(args)
+		return xaAirRaRematSubstVars(
+			alTail(args),
+			cm,
+			alCons(func() any { if (pairp(a) && alEq(alHead(a), alSym("var")) && alHas(cm, nth(1, a))) { return []any{alSym("var"), alGet(cm, nth(1, a))} }; return a }(), acc),
+		)
+	}
+}
+
+// Rewrites a `blk-ref` operand's edge arguments through the clone map.
+func xaAirRaRematSubstBlkref(r any, cm any) any {
+	if (pairp(r) && alEq(alHead(r), alSym("blk-ref"))) {
+		return []any{alSym("blk-ref"), nth(1, r), xaAirRaRematSubstVars(nth(2, r), cm, nil)}
+	} else {
+		return r
+	}
+}
+
+// Rewrites one operand list, replacing references to split names by the clone names in `cm` (name -> clone).
+func xaAirRaRematSubstArgs(args any, cm any, acc any) any {
+	if (args == nil) {
+		return reverse(acc)
+	} else {
+		a := alHead(args)
+		na := func() any {
+			if (!pairp(a)) {
+				return a
+			} else if (alEq(alHead(a), alSym("var")) && alHas(cm, nth(1, a))) {
+				return []any{alSym("var"), alGet(cm, nth(1, a))}
+			} else if alEq(alHead(a), alSym("blk-ref")) {
+				return xaAirRaRematSubstBlkref(a, cm)
+			} else if alEq(alHead(a), alSym("sw-arm")) {
+				return []any{alSym("sw-arm"), nth(1, a), xaAirRaRematSubstBlkref(nth(2, a), cm)}
+			} else {
+				return a
+			}
+		}()
+		return xaAirRaRematSubstArgs(alTail(args), cm, alCons(na, acc))
+	}
+}
+
+// For the split names referenced by `args`, emits one fresh clone of each constant onto `acc` (reversed instruction
+// list) and returns `(acc clone-map taken)`.
+func xaAirRaRematClones(vns any, split any, defs any, valtbl any, taken any, acc any, cm any) any {
+	if (vns == nil) {
+		return []any{acc, cm, taken}
+	} else if ((!(alHas(split, alHead(vns)))) || alHas(cm, alHead(vns))) {
+		return xaAirRaRematClones(alTail(vns), split, defs, valtbl, taken, acc, cm)
+	} else {
+		vn := alHead(vns)
+		ci := alGet(defs, vn)
+		nn := xaAirRaRematFresh(vn, 0, valtbl, taken)
+		clone := xaAirMkInst(
+			[]any{[]any{nn, "val"}},
+			"h.const",
+			xaAirInstArgs(ci),
+			xaAirInstFacts(ci),
+			xaAirInstSrc(ci),
+			xaAirInstAttrs(ci),
+		)
+		return xaAirRaRematClones(
+			alTail(vns),
+			split,
+			defs,
+			valtbl,
+			alPut(taken, nn, true),
+			alCons(clone, acc),
+			alPut(cm, vn, nn),
+		)
+	}
+}
+
+// Fresh clone name `vn_rmK` absent from the value table and from names already taken.
+func xaAirRaRematFresh(vn any, k int64, valtbl any, taken any) any {
+	cand := alCat(vn, alCat("_rm", numberToString(k)))
+	if (alHas(valtbl, cand) || alHas(taken, cand)) {
+		return xaAirRaRematFresh(vn, alWrap((k + 1)), valtbl, taken)
+	} else {
+		return cand
+	}
+}
+
+// All variable names referenced by an operand list, including edge arguments and switch arms (worklist walk).
+func xaAirRaRematAllVars(args any, acc any) any {
+	if (args == nil) {
+		return acc
+	} else {
+		a := alHead(args)
+		if (!pairp(a)) {
+			return xaAirRaRematAllVars(alTail(args), acc)
+		} else if alEq(alHead(a), alSym("var")) {
+			return xaAirRaRematAllVars(alTail(args), alCons(nth(1, a), acc))
+		} else if alEq(alHead(a), alSym("blk-ref")) {
+			return xaAirRaRematAllVars(xaAppendFast(nth(2, a), alTail(args)), acc)
+		} else if alEq(alHead(a), alSym("sw-arm")) {
+			return xaAirRaRematAllVars(alCons(nth(2, a), alTail(args)), acc)
+		} else {
+			return xaAirRaRematAllVars(alTail(args), acc)
+		}
+	}
+}
+
+// Splits one block: drops the split constants' original definitions and clones them before every use.
+// Returns `(new-insts-vec new-term taken)`.
+func xaAirRaRematBlkInsts(insts any, i int64, n int64, term any, split any, defs any, valtbl any, taken any, acc any) any {
+	if (i >= n) {
+		r := xaAirRaRematClones(
+			xaAirRaRematAllVars(xaAirTermArgs(term), nil),
+			split,
+			defs,
+			valtbl,
+			taken,
+			acc,
+			map[any]any{},
+		)
+		return []any{
+			xaAirListToVec(reverse(nth(0, r))),
+			func() any {
+				if (alLen(nth(1, r)) == 0) {
+					return term
+				} else {
+					return xaAirMkTerm(
+						xaAirTermOp(term),
+						xaAirRaRematSubstArgs(xaAirTermArgs(term), nth(1, r), nil),
+						xaAirTermSrc(term),
+						xaAirTermAttrs(term),
+					)
+				}
+			}(),
+			nth(2, r),
+		}
+	} else {
+		ins := alVecRef(insts, i)
+		dsts := xaAirInstDsts(ins)
+		self := (pairp(dsts) && (alTail(dsts) == nil) && alHas(split, nth(0, alHead(dsts))))
+		if alTruthy(self) {
+			return xaAirRaRematBlkInsts(insts, alWrap((i + 1)), n, term, split, defs, valtbl, taken, acc)
+		} else {
+			args := xaAirInstArgs(ins)
+			r := xaAirRaRematClones(
+				xaAirRaRematAllVars(args, nil),
+				split,
+				defs,
+				valtbl,
+				taken,
+				acc,
+				map[any]any{},
+			)
+			nins := func() any {
+				if (alLen(nth(1, r)) == 0) {
+					return ins
+				} else {
+					return xaAirMkInst(
+						dsts,
+						xaAirInstOp(ins),
+						xaAirRaRematSubstArgs(args, nth(1, r), nil),
+						xaAirInstFacts(ins),
+						xaAirInstSrc(ins),
+						xaAirInstAttrs(ins),
+					)
+				}
+			}()
+			return xaAirRaRematBlkInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				term,
+				split,
+				defs,
+				valtbl,
+				nth(2, r),
+				alCons(nins, nth(0, r)),
+			)
+		}
+	}
+}
+
+// Splits every block of a function.
+func xaAirRaRematBlks(blocks any, b int64, nb int64, split any, defs any, valtbl any, taken any, acc any) any {
+	if (b >= nb) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		r := xaAirRaRematBlkInsts(insts, 0, alLen(insts), xaAirBlkTerm(blk), split, defs, valtbl, taken, nil)
+		return xaAirRaRematBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			split,
+			defs,
+			valtbl,
+			nth(2, r),
+			alCons(xaAirMkBlk(
+				xaAirBlkId(blk),
+				xaAirBlkName(blk),
+				xaAirBlkParams(blk),
+				nth(0, r),
+				nth(1, r),
+				xaAirBlkAttrs(blk),
+			), acc),
+		)
+	}
+}
+
+// Rematerialization rewrite of AIR-L function `air-fn` after allocation `ra-res` of its MIR `mfn` on `target`:
+// returns the split function when some spilled vreg is a rematerializable constant (within the retry cost bound
+// xa-air-ra-remat-vregs-per-slot), else nil.
+func xaAirRaRematFn(airFn any, mfn any, raRes any, target any) any {
+	vregs := alVecRef(mfn, 2)
+	locMap := xaAirRaResLocMap(raRes)
+	if (!(alTruthy(xaAirRaRematAnyValSlotP(vregs, 0, alLen(vregs), locMap)))) {
+		return nil
+	} else {
+		blocks := xaAirFnBlocks(airFn)
+		nb := alLen(blocks)
+		sc := xaAirRaRematScanBlks(blocks, 0, nb, xaAirRaTgtName(target), map[any]any{}, map[any]any{})
+		split := func() any { if (alLen(nth(0, sc)) == 0) { return map[any]any{} }; return xaAirRaRematSpilled(vregs, 0, alLen(vregs), locMap, nth(0, sc), nth(1, sc), map[any]any{}) }()
+		if ((alLen(split) == 0) || (alLen(vregs) > alWrap((xaAirRaRematVregsPerSlot() * alLen(split))))) {
+			return nil
+		} else {
+			return xaAirOptRebuildFn(
+				airFn,
+				xaAirRaRematBlks(blocks, 0, nb, split, nth(0, sc), xaAirFnValtbl(airFn), map[any]any{}, nil),
+			)
+		}
+	}
+}
+
+// Cost bound of the spill-driven retry, which re-runs MIR construction and allocation: it runs only while the
+// function has at most this many vregs per rematerializable spilled constant (large functions with one stray
+// constant spill keep their slot instead of doubling their allocation time).
+func xaAirRaRematVregsPerSlot() int64 {
+	return 48
+}
+
+// True when some `val` vreg was given a stack slot (the only kind a rematerializable constant can be).
+func xaAirRaRematAnyValSlotP(vregs any, i int64, n int64, locMap any) any {
+	if (i >= n) {
+		return nil
+	} else if (alEqual(alVecRef(alVecRef(vregs, i), 2), "val") &&
+		alTruthy(xaAirRaAnySlotP(alGet(locMap, alVecRef(alVecRef(vregs, i), 0))))) {
+		return true
+	} else {
+		return xaAirRaRematAnyValSlotP(vregs, alWrap((i + 1)), n, locMap)
+	}
+}
+
+// True when the rematerialized allocation `ra1` is no worse than `ra0`: a frame no larger (fewer slots).
+func xaAirRaRematBetterP(ra0 any, ra1 any) any {
+	return (xaAirRaResTotalFrameBytes(ra1) <= xaAirRaResTotalFrameBytes(ra0))
+}
+
+// True for AIR-L calls and the region/safepoint ops that stay `h.*` after lowering, across which a live `val` needs a
+// root register or a GC slot. A heuristic only: cloning a constant is correct wherever its uses are. The inline
+// `l.alloc` fast path keeps registers (its slow path saves them through the RA save plan).
+func xaAirRaRematSpOpP(op any) any {
+	if (alLen(op) < 4) {
+		return nil
+	} else if (alAt(op, 0) == 99) {
+		return ((alAt(op, 1) == 97) && (alAt(op, 2) == 108))
+	} else if (alAt(op, 0) == 104) {
+		return (alEqual(op, "h.arena.exit") || alEqual(op, "h.catch.exit") || alEqual(op, "h.mv.call"))
+	} else {
+		return nil
+	}
+}
+
+// Pass 1 over one block: records the running safepoint count at each candidate definition (`name -> (b k)`) and
+// returns `(defpos total)`.
+func xaAirRaRematSpDefs(insts any, i int64, n int64, b int64, k int64, defs any, defpos any) any {
+	if (i >= n) {
+		return []any{defpos, k}
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		dsts := xaAirInstDsts(ins)
+		dn := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return nth(0, alHead(dsts)) }; return nil }()
+		dp := func() any { if ((!(dn == nil)) && alHas(defs, dn)) { return alPut(defpos, dn, []any{b, k}) }; return defpos }()
+		return xaAirRaRematSpDefs(
+			insts,
+			alWrap((i + 1)),
+			n,
+			b,
+			func() any { if alTruthy(xaAirRaRematSpOpP(op)) { return alWrap((k + 1)) }; return k }(),
+			defs,
+			dp,
+		)
+	}
+}
+
+// Pass 1 over all blocks: `(defpos totals)` with `totals` mapping block -> safepoint count.
+func xaAirRaRematSpScan(blocks any, b int64, nb int64, defs any, defpos any, totals any) any {
+	if (b >= nb) {
+		return []any{defpos, totals}
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		r := xaAirRaRematSpDefs(insts, 0, alLen(insts), b, 0, defs, defpos)
+		return xaAirRaRematSpScan(blocks, alWrap((b + 1)), nb, defs, nth(0, r), alPut(totals, b, nth(1, r)))
+	}
+}
+
+// Adds to `split` the candidates among `vns` whose value is live across a safepoint at a use in block `b` after `k`
+// safepoints: a later safepoint in the defining block, or any safepoint before the use (in either block).
+func xaAirRaRematSpUses(vns any, b int64, k int64, defpos any, totals any, bad any, split any) any {
+	if (vns == nil) {
+		return split
+	} else {
+		vn := alHead(vns)
+		dp := alGet(defpos, vn)
+		cross := alAnd(
+			(!(dp == nil)),
+			func() any {
+				return alAnd(
+					(!(alHas(bad, vn))),
+					func() any {
+						return func() any { if (nth(0, dp) == b) { return (k > nth(1, dp)) }; return ((k > 0) || (alGet(totals, nth(0, dp)) > nth(1, dp))) }()
+					},
+				)
+			},
+		)
+		return xaAirRaRematSpUses(
+			alTail(vns),
+			b,
+			k,
+			defpos,
+			totals,
+			bad,
+			func() any { if alTruthy(cross) { return alPut(split, vn, true) }; return split }(),
+		)
+	}
+}
+
+// Pass 2 over one block's instructions and terminator, collecting safepoint-crossing constants.
+func xaAirRaRematSpBlk(insts any, i int64, n int64, term any, b int64, k int64, defpos any, totals any, bad any, split any) any {
+	if (i >= n) {
+		if (term == nil) {
+			return split
+		} else {
+			return xaAirRaRematSpUses(
+				xaAirRaRematAllVars(xaAirTermArgs(term), nil),
+				b,
+				k,
+				defpos,
+				totals,
+				bad,
+				split,
+			)
+		}
+	} else {
+		ins := alVecRef(insts, i)
+		s1 := xaAirRaRematSpUses(
+			xaAirRaRematAllVars(xaAirInstArgs(ins), nil),
+			b,
+			k,
+			defpos,
+			totals,
+			bad,
+			split,
+		)
+		return xaAirRaRematSpBlk(
+			insts,
+			alWrap((i + 1)),
+			n,
+			term,
+			b,
+			func() any { if alTruthy(xaAirRaRematSpOpP(alStr(xaAirInstOp(ins)))) { return alWrap((k + 1)) }; return k }(),
+			defpos,
+			totals,
+			bad,
+			s1,
+		)
+	}
+}
+
+// Pass 2 over all blocks.
+func xaAirRaRematSpSplit(blocks any, b int64, nb int64, defpos any, totals any, bad any, split any) any {
+	if (b >= nb) {
+		return split
+	} else {
+		blk := alVecRef(blocks, b)
+		return xaAirRaRematSpSplit(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			defpos,
+			totals,
+			bad,
+			xaAirRaRematSpBlk(
+				xaAirBlkInsts(blk),
+				0,
+				alLen(xaAirBlkInsts(blk)),
+				xaAirBlkTerm(blk),
+				b,
+				0,
+				defpos,
+				totals,
+				bad,
+				split,
+			),
+		)
+	}
+}
+
+// Pre-allocation rematerialization: clones every cheap constant whose value is live across a call or safepoint at
+// its uses (where it would otherwise occupy a root register or a GC slot), so the common case needs no second
+// allocation. Returns the function unchanged when no constant crosses a safepoint.
+func xaAirRaRematPresplit(airFn any, target any) any {
+	blocks := xaAirFnBlocks(airFn)
+	nb := alLen(blocks)
+	sc := xaAirRaRematScanBlks(blocks, 0, nb, xaAirRaTgtName(target), map[any]any{}, map[any]any{})
+	if (alLen(nth(0, sc)) == 0) {
+		return airFn
+	} else {
+		p1 := xaAirRaRematSpScan(blocks, 0, nb, nth(0, sc), map[any]any{}, map[any]any{})
+		split := xaAirRaRematSpSplit(blocks, 0, nb, nth(0, p1), nth(1, p1), nth(1, sc), map[any]any{})
+		if (alLen(split) == 0) {
+			return airFn
+		} else {
+			return xaAirOptRebuildFn(
+				airFn,
+				xaAirRaRematBlks(blocks, 0, nb, split, nth(0, sc), xaAirFnValtbl(airFn), map[any]any{}, nil),
+			)
+		}
+	}
 }
 

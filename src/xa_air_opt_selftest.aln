@@ -1704,9 +1704,9 @@
          (e2e-checks (xa-air-opt-st-e2e-checks e2e-hv e2e-lv eff-results))
          (checks (append h-checks (append l-checks (append inline-checks (append numeric-checks
                    (append edge-checks (append cfg-checks (append e2e-checks (xa-air-opt-st-ffi-mv-checks)))))))))
-         (fails (xa-air-opt-st-collect-fails checks nil)))
+         (fails (append (xa-air-opt-st-collect-fails checks nil) (xa-air-opt-licm-selftest))))
     (if (null fails)
-      (list t "xa-air-opt-selftest" (xa-list-len checks))
+      (list t "xa-air-opt-selftest" (fx+ (xa-list-len checks) 1))
       (list nil "xa-air-opt-selftest" fails))))
 
 ;; Self-test: both AIR-H and AIR-L optimizers preserve h.case arm target blocks and stay verifier-clean.

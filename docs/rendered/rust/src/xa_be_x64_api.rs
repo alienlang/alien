@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 169 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 170 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2350,19 +2350,47 @@ pub fn xa_be_x64_map_or_nil(m: Val) -> Val {
     }
 }
 
+/// MIR build (with the `nogc-fns` callee set) plus allocation `(air-fn mir-res ra-res)`: small constants live across a
+/// safepoint are first cloned at their uses (xa-air-ra-remat-presplit); if the allocator still spills one, the function
+/// is re-lowered once with the spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no
+/// larger. The O(N) fast allocator does neither.
+pub fn xa_be_x64_ra_remat(air_fn0: Val, fast_ra_p: Val, check_p: Val, target: Val, nogc_fns: Val) -> Val {
+    let air_fn = (if al_truthy(&(fast_ra_p)) { air_fn0 } else { xa_air_ra_remat_presplit(air_fn0, target) });
+    let mir0 = xa_be_x64_build_mir_nogc(air_fn, target, nogc_fns);
+    let ra0 = if al_truthy(&(fast_ra_p)) {
+        xa_air_ra_allocate_fast_opts(nth(0, mir0), target, check_p)
+    } else {
+        xa_air_ra_allocate_opts(nth(0, mir0), target, check_p)
+    };
+    let fn1 = if al_truthy(&(fast_ra_p)) {
+        None
+    } else {
+        xa_air_ra_remat_fn(air_fn, nth(0, mir0), ra0, target)
+    };
+    if fn1.is_none() {
+        vec![air_fn, mir0, ra0]
+    } else {
+        let mir1 = xa_be_x64_build_mir_nogc(fn1, target, nogc_fns);
+        let ra1 = xa_air_ra_allocate_opts(nth(0, mir1), target, check_p);
+        if al_truthy(&(xa_air_ra_remat_better_p(ra0, ra1))) {
+            vec![fn1, mir1, ra1]
+        } else {
+            vec![air_fn, mir0, ra0]
+        }
+    }
+}
+
 /// Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`.
-pub fn xa_be_x64_compile_fn_ra_sv_td(air_l_fn: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, td: Val, nogc_fns: Val) -> Val {
-    let mir_res = xa_be_x64_build_mir_nogc(air_l_fn, target, nogc_fns);
+pub fn xa_be_x64_compile_fn_ra_sv_td(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, td: Val, nogc_fns: Val) -> Val {
+    let rm = xa_be_x64_ra_remat(air_l_fn0, fast_ra_p, check_p, target, nogc_fns);
+    let air_l_fn = nth(0, rm);
+    let mir_res = nth(1, rm);
     let mfn = nth(0, mir_res);
     let vmap = nth(1, mir_res);
     let vrep_m = nth(2, mir_res);
     let bmap = nth(3, mir_res);
     let clo_self_vids = nth(4, mir_res);
-    let ra_res = if al_truthy(&(fast_ra_p)) {
-        xa_air_ra_allocate_fast_opts(mfn, target, check_p)
-    } else {
-        xa_air_ra_allocate_opts(mfn, target, check_p)
-    };
+    let ra_res = nth(2, rm);
     let ra_chk = if al_truthy(&(check_p)) {
         xa_air_ra_check_result(mfn, target, ra_res)
     } else {

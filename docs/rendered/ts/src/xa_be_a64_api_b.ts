@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 115 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 118 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2572,22 +2572,74 @@ function xaBeA64PeepFinalReloadsLoop(xs: unknown, safeSlotMin: unknown, acc: unk
 }
 
 /**
+ * MIR build plus allocation `(air-fn mir-res ra-res)`: small constants live across a safepoint are first cloned at
+ * their uses (xa-air-ra-remat-presplit); if the allocator still spills one, the function is re-lowered once with the
+ * spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no larger. The O(N) fast
+ * allocator does neither.
+ */
+export function xaBeA64RaRemat(airFn0: unknown, fastRaP: unknown, checkP: unknown, target: unknown, fnLblMap: unknown): unknown {
+  const airFn = (al_truthy(fastRaP) ? airFn0 : xaAirRaRematPresplit(airFn0, target));
+  const mir0 = xaBeA64BuildMirWithScan(airFn, target, fnLblMap);
+  const ra0 = (
+    al_truthy(fastRaP)
+      ? xaAirRaAllocateFastOpts(nth(0n, mir0), target, checkP)
+      : xaAirRaAllocateOpts(nth(0n, mir0), target, checkP)
+  );
+  const fn1 = (al_truthy(fastRaP) ? null : xaAirRaRematFn(airFn, nth(0n, mir0), ra0, target));
+  if ((fn1 === null)) {
+    return [airFn, mir0, ra0];
+  } else {
+    const mir1 = xaBeA64BuildMirWithScan(fn1, target, fnLblMap);
+    const ra1 = xaAirRaAllocateOpts(nth(0n, mir1), target, checkP);
+    if (al_truthy(xaAirRaRematBetterP(ra0, ra1))) {
+      return [fn1, mir1, ra1];
+    } else {
+      return [airFn, mir0, ra0];
+    }
+  }
+}
+
+/** True when every RA remat fixture source rematerializes through both real backend MIR builders with a smaller frame. */
+export function xaBeA64RematStLoop(srcs: unknown, tx: unknown, ta: unknown): unknown {
+  if ((srcs === null)) {
+    return true;
+  } else {
+    const f = tail(xaAirParseFunc(head(xaStdParseLisp(head(srcs)))));
+    if ((al_truthy(xaAirRaBsRematOkP(f, xaBeX64BuildMir(f, tx), xaBeX64RaRemat(f, null, true, tx, null), tx)) &&
+      al_truthy(xaAirRaBsRematOkP(
+        f,
+        xaBeA64BuildMirWithScan(f, ta, null),
+        xaBeA64RaRemat(f, null, true, ta, null),
+        ta
+      )))) {
+      return xaBeA64RematStLoop(tail(srcs), tx, ta);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Backend-level remat gate (`--call xa-be-a64-remat-selftest`): `(t "remat" 2)` when both fixtures pass on both targets. */
+export function xaBeA64RematSelftest(): unknown {
+  const srcs = [xaAirRaBsRematSrc(), xaAirRaBsRematSrc2()];
+  return [xaBeA64RematStLoop(srcs, xaAirRaTargetX64(), xaAirRaTargetA64()), "remat", xaListLen(srcs)];
+}
+
+/**
  * Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target (MIR build, full or fast
  * RA, optimistic frameless emission with automatic framed retry, optional IR check) and an optional module `sv-m`.
  */
-export function xaBeA64CompileFnWithTgtSv(airLFn: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, target: unknown, svM: unknown): unknown {
-  const mirRes = xaBeA64BuildMirWithScan(airLFn, target, fnLblMap);
+export function xaBeA64CompileFnWithTgtSv(airLFn0: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, target: unknown, svM: unknown): unknown {
+  const rm = xaBeA64RaRemat(airLFn0, fastRaP, checkP, target, fnLblMap);
+  const airLFn = nth(0n, rm);
+  const mirRes = nth(1n, rm);
   const mfn = nth(0n, mirRes);
   const vmap = nth(1n, mirRes);
   const bmap = nth(3n, mirRes);
   const cloSelfVids = nth(4n, mirRes);
   const fscan = nth(5n, mirRes);
   const callUseM = nth(6n, mirRes);
-  const raRes = (
-    al_truthy(fastRaP)
-      ? xaAirRaAllocateFastOpts(mfn, target, checkP)
-      : xaAirRaAllocateOpts(mfn, target, checkP)
-  );
+  const raRes = nth(2n, rm);
   const raChk = (al_truthy(checkP) ? xaAirRaCheckResult(mfn, target, raRes) : [true, null]);
   if ((nth(0n, raChk) === null)) {
     return xaAirErr(("Post-RA check failed in " + (xaAirFnName(airLFn) + (": " + xaBeA64JoinErrs(nth(1n, raChk))))));

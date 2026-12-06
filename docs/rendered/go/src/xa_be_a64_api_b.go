@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 115 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 118 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2681,17 +2681,71 @@ func xaBeA64PeepFinalReloadsLoop(xs any, safeSlotMin any, acc any) any {
 	}
 }
 
+// MIR build plus allocation `(air-fn mir-res ra-res)`: small constants live across a safepoint are first cloned at
+// their uses (xa-air-ra-remat-presplit); if the allocator still spills one, the function is re-lowered once with the
+// spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no larger. The O(N) fast
+// allocator does neither.
+func xaBeA64RaRemat(airFn0 any, fastRaP any, checkP any, target any, fnLblMap any) any {
+	airFn := func() any { if alTruthy(fastRaP) { return airFn0 }; return xaAirRaRematPresplit(airFn0, target) }()
+	mir0 := xaBeA64BuildMirWithScan(airFn, target, fnLblMap)
+	ra0 := func() any { if alTruthy(fastRaP) { return xaAirRaAllocateFastOpts(nth(0, mir0), target, checkP) }; return xaAirRaAllocateOpts(nth(0, mir0), target, checkP) }()
+	fn1 := func() any { if alTruthy(fastRaP) { return nil }; return xaAirRaRematFn(airFn, nth(0, mir0), ra0, target) }()
+	if (fn1 == nil) {
+		return []any{airFn, mir0, ra0}
+	} else {
+		mir1 := xaBeA64BuildMirWithScan(fn1, target, fnLblMap)
+		ra1 := xaAirRaAllocateOpts(nth(0, mir1), target, checkP)
+		if alTruthy(xaAirRaRematBetterP(ra0, ra1)) {
+			return []any{fn1, mir1, ra1}
+		} else {
+			return []any{airFn, mir0, ra0}
+		}
+	}
+}
+
+// True when every RA remat fixture source rematerializes through both real backend MIR builders with a smaller frame.
+func xaBeA64RematStLoop(srcs any, tx any, ta any) any {
+	if (srcs == nil) {
+		return true
+	} else {
+		f := alTail(xaAirParseFunc(alHead(xaStdParseLisp(alHead(srcs)))))
+		if (alTruthy(xaAirRaBsRematOkP(f, xaBeX64BuildMir(f, tx), xaBeX64RaRemat(f, nil, true, tx, nil), tx)) &&
+			alTruthy(xaAirRaBsRematOkP(
+				f,
+				xaBeA64BuildMirWithScan(f, ta, nil),
+				xaBeA64RaRemat(f, nil, true, ta, nil),
+				ta,
+			))) {
+			return xaBeA64RematStLoop(alTail(srcs), tx, ta)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Backend-level remat gate (`--call xa-be-a64-remat-selftest`): `(t "remat" 2)` when both fixtures pass on both targets.
+func xaBeA64RematSelftest() any {
+	srcs := []any{xaAirRaBsRematSrc(), xaAirRaBsRematSrc2()}
+	return []any{
+		xaBeA64RematStLoop(srcs, xaAirRaTargetX64(), xaAirRaTargetA64()),
+		"remat",
+		xaListLen(srcs),
+	}
+}
+
 // Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target (MIR build, full or fast
 // RA, optimistic frameless emission with automatic framed retry, optional IR check) and an optional module `sv-m`.
-func xaBeA64CompileFnWithTgtSv(airLFn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any) any {
-	mirRes := xaBeA64BuildMirWithScan(airLFn, target, fnLblMap)
+func xaBeA64CompileFnWithTgtSv(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any) any {
+	rm := xaBeA64RaRemat(airLFn0, fastRaP, checkP, target, fnLblMap)
+	airLFn := nth(0, rm)
+	mirRes := nth(1, rm)
 	mfn := nth(0, mirRes)
 	vmap := nth(1, mirRes)
 	bmap := nth(3, mirRes)
 	cloSelfVids := nth(4, mirRes)
 	fscan := nth(5, mirRes)
 	callUseM := nth(6, mirRes)
-	raRes := func() any { if alTruthy(fastRaP) { return xaAirRaAllocateFastOpts(mfn, target, checkP) }; return xaAirRaAllocateOpts(mfn, target, checkP) }()
+	raRes := nth(2, rm)
 	raChk := func() any { if alTruthy(checkP) { return xaAirRaCheckResult(mfn, target, raRes) }; return []any{true, nil} }()
 	if (nth(0, raChk) == nil) {
 		return xaAirErr(alCat("Post-RA check failed in ", alCat(xaAirFnName(airLFn), alCat(": ", xaBeA64JoinErrs(nth(1, raChk))))))

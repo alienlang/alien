@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 133 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 138 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3624,6 +3624,90 @@ def xa_air_ra_bs_catch_arena_snap(tx64, ta64):
     )
     return ce_ar_ok
 
+# AIR-L fixture for the remat group: six fixnum, a nil and a negative constant all live across two calls.
+def xa_air_ra_bs_remat_src():
+    return ("(func rm_hp ((x val)) -> (val) (attrs (effects read write alloc move hp trap div)) (block entry ((x val)) " + "(= (c1 val) (h.const (i 101)) (facts fix)) (= (c2 val) (h.const (i 102)) (facts fix)) " + "(= (c3 val) (h.const (i 103)) (facts fix)) (= (c4 val) (h.const (i 104)) (facts fix)) " + "(= (c5 val) (h.const (i 105)) (facts fix)) (= (c6 val) (h.const (i 106)) (facts fix)) " + "(= (c7 val) (h.const nil)) (= (c8 val) (h.const (i -7))) " + "(= (r1 val) (call g x)) (= (r2 val) (call g r1)) " + "(= (s1 val) (call g6 c1 c2 c3 c4 c5 c6)) (= (s2 val) (call g6 c7 c8 c1 c2 c3 r2)) " + "(= (s3 val) (call g6 c4 c5 c6 c7 c8 s1)) (= (s4 val) (call g6 s2 s3 c1 c2 c3 c4)) (ret s4)))")
+
+# One target's remat check: the chosen allocation is the split function, its frame is strictly smaller than the
+# spilling allocation's, the post-RA checker accepts it, and no surviving `h.const` vreg lives in a stack slot.
+def xa_air_ra_bs_remat_ok_p(air_fn, mir0, rm, target):
+    ra0 = xa_air_ra_allocate(nth(0, mir0), target)
+    fn1 = nth(0, rm)
+    mfn1 = nth(0, nth(1, rm))
+    ra1 = nth(2, rm)
+    sc = xa_air_ra_remat_scan_blks(
+        xa_air_fn_blocks(fn1),
+        0,
+        al_len(xa_air_fn_blocks(fn1)),
+        xa_air_ra_tgt_name(target),
+        {},
+        {}
+    )
+    left = xa_air_ra_remat_spilled(mfn1[2], 0, al_len(mfn1[2]), xa_air_ra_res_loc_map(ra1), nth(0, sc), {}, {})
+    return (
+        al_bool((not al_eq(fn1, air_fn))) and
+        (
+            al_bool((xa_air_ra_res_total_frame_bytes(ra1) < xa_air_ra_res_total_frame_bytes(ra0))) and
+            (
+                al_bool((xa_air_ra_res_n_gc_slots(ra1) < xa_air_ra_res_n_gc_slots(ra0))) and
+                (
+                    al_bool((not (head(xa_air_ra_check_result(mfn1, target, ra1)) is None))) and
+                    al_bool(al_num_eq(al_len(left), 0))
+                )
+            )
+        )
+    )
+
+# AIR-L fixture whose six constants cross calls only in an intermediate block, so the pre-allocation split leaves
+# them and the allocator's spills drive the rematerializing retry.
+def xa_air_ra_bs_remat_src2():
+    return ("(func rm_mid ((x val)) -> (val) (attrs (effects read write alloc move hp trap div)) (block entry ((x val)) " + "(= (c1 val) (h.const (i 11)) (facts fix)) (= (c2 val) (h.const (i 12)) (facts fix)) " + "(= (c3 val) (h.const (i 13)) (facts fix)) (= (c4 val) (h.const (i 14)) (facts fix)) " + "(= (c5 val) (h.const nil)) (= (c6 val) (h.const (i -3))) (jump (mid))) " + "(block mid () (= (r1 val) (call g x)) (= (r2 val) (call g r1)) (jump (use r2))) " + "(block use ((p val)) (= (s1 val) (call g6 c1 c2 c3 c4 c5 c6)) (= (s2 val) (call g2 p s1)) (ret s2)))")
+
+# The backends' rematerializing allocation (xa-be-x64-ra-remat / xa-be-a64-ra-remat) over the generic AIR -> MIR
+# bridge: pre-allocation split, allocation, then one spill-driven retry kept when the frame is no larger.
+def xa_air_ra_bs_remat_run(air_fn0, target):
+    air_fn = xa_air_ra_remat_presplit(air_fn0, target)
+    mfn0 = xa_air_ra_from_air_fn(air_fn, target)
+    ra0 = xa_air_ra_allocate(mfn0, target)
+    fn1 = xa_air_ra_remat_fn(air_fn, mfn0, ra0, target)
+    if (fn1 is None):
+        return [air_fn, [mfn0], ra0]
+    else:
+        mfn1 = xa_air_ra_from_air_fn(fn1, target)
+        ra1 = xa_air_ra_allocate(mfn1, target)
+        if al_truthy(xa_air_ra_remat_better_p(ra0, ra1)):
+            return [fn1, [mfn1], ra1]
+        else:
+            return [air_fn, [mfn0], ra0]
+
+# Bench-suite group: constants live across calls on x86-64 and AArch64 are rematerialized at their uses, by the
+# pre-allocation split (fixture 1) and by the spill-driven retry (fixture 2), removing GC slots with a clean post-RA
+# check.
+def xa_air_ra_bs_remat(tx64, ta64):
+    f1 = tail(xa_air_parse_func(head(xa_std_parse_lisp(xa_air_ra_bs_remat_src()))))
+    f2 = tail(xa_air_parse_func(head(xa_std_parse_lisp(xa_air_ra_bs_remat_src2()))))
+    return (
+        (
+            (
+                (
+                    (
+                        xa_air_ra_bs_remat_ok_p(f2, [xa_air_ra_from_air_fn(f2, ta64)], xa_air_ra_bs_remat_run(f2, ta64), ta64)
+                        if al_truthy(xa_air_ra_bs_remat_ok_p(f2, [xa_air_ra_from_air_fn(f2, tx64)], xa_air_ra_bs_remat_run(f2, tx64), tx64))
+                        else None
+                    )
+                    if al_eq(xa_air_ra_remat_presplit(f2, ta64), f2)
+                    else None
+                )
+                if al_eq(xa_air_ra_remat_presplit(f2, tx64), f2)
+                else None
+            )
+            if al_truthy(xa_air_ra_bs_remat_ok_p(f1, [xa_air_ra_from_air_fn(f1, ta64)], xa_air_ra_bs_remat_run(f1, ta64), ta64))
+            else None
+        )
+        if al_truthy(xa_air_ra_bs_remat_ok_p(f1, [xa_air_ra_from_air_fn(f1, tx64)], xa_air_ra_bs_remat_run(f1, tx64), tx64))
+        else None
+    )
+
 # Self-test and benchmark suite covering parallel copies, AIR bridging, nested arenas, catch handlers, raw safepoints, RPO, allocas, tailcalls, copy chains, and 100-block stress.
 def xa_air_ra_bench_suite():
     tx64 = xa_air_ra_target_x64()
@@ -3672,6 +3756,7 @@ def xa_air_ra_bench_suite():
     fast_ae_chk_x64 = nth(1, fae)
     fast_ae_chk_a64 = nth(2, fae)
     ce_ar_ok = xa_air_ra_bs_catch_arena_snap(tx64, ta64)
+    remat_ok = xa_air_ra_bs_remat(tx64, ta64)
     return [
         (
             (
@@ -3703,23 +3788,27 @@ def xa_air_ra_bench_suite():
                                                                                                                     (
                                                                                                                         (
                                                                                                                             (
-                                                                                                                                (nth(1, b_stress_a64) if al_truthy(nth(0, b_stress_a64)) else None)
-                                                                                                                                if al_truthy(nth(1, b_stress_x64))
+                                                                                                                                (
+                                                                                                                                    (nth(1, b_stress_a64) if al_truthy(nth(0, b_stress_a64)) else None)
+                                                                                                                                    if al_truthy(nth(1, b_stress_x64))
+                                                                                                                                    else None
+                                                                                                                                )
+                                                                                                                                if al_truthy(nth(0, b_stress_x64))
                                                                                                                                 else None
                                                                                                                             )
-                                                                                                                            if al_truthy(nth(0, b_stress_x64))
+                                                                                                                            if (nth(0, neg_chk) is None)
                                                                                                                             else None
                                                                                                                         )
-                                                                                                                        if (nth(0, neg_chk) is None)
+                                                                                                                        if al_truthy(xa_air_ra_compact_crossing_test(ta64))
                                                                                                                         else None
                                                                                                                     )
-                                                                                                                    if al_truthy(xa_air_ra_compact_crossing_test(ta64))
+                                                                                                                    if al_truthy(xa_air_ra_compact_crossing_test(tx64))
                                                                                                                     else None
                                                                                                                 )
-                                                                                                                if al_truthy(xa_air_ra_compact_crossing_test(tx64))
+                                                                                                                if al_truthy(xa_air_ra_spill_homes_test())
                                                                                                                 else None
                                                                                                             )
-                                                                                                            if al_truthy(xa_air_ra_spill_homes_test())
+                                                                                                            if al_truthy(remat_ok)
                                                                                                             else None
                                                                                                         )
                                                                                                         if al_truthy(ce_ar_ok)
@@ -3810,6 +3899,7 @@ def xa_air_ra_bench_suite():
         [sym("cc-chain"), cc_chain_ok],
         [sym("fast-ae"), fast_ae_ok, fast_ae_chk_x64, fast_ae_chk_a64],
         [sym("catch-arena-snap"), ce_ar_ok],
+        [sym("remat"), remat_ok],
         [sym("neg-caught"), al_bool((nth(0, neg_chk) is None))],
         [sym("stress-x64"), b_stress_x64],
         [sym("stress-a64"), b_stress_a64]

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 191 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5100,8 +5100,13 @@ func xaAirOptLKindGuardFold(fn any) any {
 // Public AIR-L Entry Points
 // Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, CFG/param simplification,
 // availability GVN, consecutive same-condition diamond fusion, post-GVN CFG merge when edges changed, pruning, DCE,
-// and alloc coalescing.
+// and alloc coalescing, followed by natural-loop invariant code motion (xa-air-opt-licm-fn).
 func xaAirOptLFn(fn0 any) any {
+	return xaAirOptLicmFn(xaAirOptLFnCore(fn0))
+}
+
+// The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion.
+func xaAirOptLFnCore(fn0 any) any {
 	fn := xaAirOptLKindGuardFold(fn0)
 	blocks0 := xaAirFnBlocks(fn)
 	valtbl0 := xaAirFnValtbl(fn)
