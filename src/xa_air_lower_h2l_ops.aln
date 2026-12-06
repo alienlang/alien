@@ -1452,6 +1452,13 @@
       (t
        (xa-air-h2l-emit-inst (xa-air-mk-inst dsts (xa-air-inst-op ins) args facts src attrs) st)))))
 
+;; True when the H->L kind map proves variable `x-op` is an `f64` or a fixnum, the exact kinds a `h.check` of that kind
+;; tests (its result is already substituted by its source): the same map licenses every consumer's unchecked fast path,
+;; and an inlined `f64` helper's parameter guard on a typed-vector element read is the case AIR-H facts cannot see.
+(def xa-air-h2l-check-known-p (kind x-op kmap)
+  (and (eq (xa-air-v-op-tag x-op) 'var) (or (equal kind "f64") (equal kind "fix"))
+       (equal (xa-sb-get-val (xa-air-v-op-arg1 x-op) kmap) kind)))
+
 ;; Dispatch one AIR-H instruction. Walk the fixed record spine once, and do not unpack
 ;; facts or attributes when an unchanged instruction can be forwarded verbatim.
 (def xa-air-h2l-inst (ins valtbl blocks st)
@@ -1519,6 +1526,8 @@
               (if (equal ty "i64")
                 (xa-air-h2l-emit-facts dsts "l.add" (list a0 (list 'imm-i 0)) facts attrs st0)
                 (xa-air-h2l-emit-facts dsts "h.const" (list a0) facts attrs st0)))))))
+      ((and (equal op "h.check") (xa-air-h2l-check-known-p (xa-air-v-op-arg1 (nth 0 args)) (nth 1 args) (xa-air-h2l-st-kmap st0)))
+       st0)
       ((equal op "h.check")
        (let* ((kind (xa-air-v-op-arg1 (nth 0 args)))
               (x-op (nth 1 args))
