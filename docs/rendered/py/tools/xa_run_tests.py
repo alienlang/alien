@@ -2390,7 +2390,11 @@ def xrt_fmt_check_bench_files():
         "bench/ann/alien_arm.aln",
         "bench/ann/run.aln",
         "bench/ddg/alien_arm.aln",
-        "bench/ddg/run.aln"
+        "bench/ddg/run.aln",
+        "bench/slam/alien_arm.aln",
+        "bench/slam/run.aln",
+        "bench/ann/alien_arm.aln",
+        "bench/ann/run.aln"
     ]
 
 # Static test source paths checked by alien-fmt --check.
@@ -2563,6 +2567,12 @@ def xrt_fmt_check_test_files():
         "tests/exp_ddg_test.aln",
         "tests/exp_ddg_edge_test.aln",
         "tests/exp_ddg_review_test.aln",
+        "tests/exp_slam_test.aln",
+        "tests/exp_slam_edge_test.aln",
+        "tests/exp_slam_review_test.aln",
+        "tests/exp_geom3d_test.aln",
+        "tests/exp_geom3d_edge_test.aln",
+        "tests/exp_geom3d_review_test.aln",
         "tests/exp_ann_test.aln",
         "tests/exp_ann_edge_test.aln",
         "tests/exp_binfmt_test.aln",
@@ -2842,7 +2852,8 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-prob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["prob"]), env_s, wd, None),
         xrt_cmd_job("exp-quant-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["quant"]), env_s, wd, None),
         xrt_cmd_job("exp-jsonschema-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["jsonschema"]), env_s, wd, None),
-        xrt_cmd_job("exp-datalog-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["datalog"]), env_s, wd, None)
+        xrt_cmd_job("exp-datalog-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["datalog"]), env_s, wd, None),
+        xrt_cmd_job("exp-slam-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["slam"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
