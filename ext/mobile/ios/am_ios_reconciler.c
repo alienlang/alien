@@ -73,7 +73,7 @@ typedef struct {
 typedef struct {
   uint32_t list_id;
   int64_t logical_scroll_y_q4;
-  uint32_t sent_scroll_gen, sent_sample_seq;
+  uint32_t sent_scroll_gen, sent_sample_seq, sent_jump_seq;
 } PendingScroll;
 
 typedef struct {
@@ -1329,15 +1329,18 @@ static int apply_patch_locked(AmIosHost *h, const AmPatchEnvelope *e,
     if (need_reset)
       *need_reset = true;
   } else {
-    /* A committed explicit jump supersedes an older unacked drag. Merely
-     * rebasing/remounting a list or aborting the jump must not clear it. */
+    /* A committed newer jump supersedes an unacked drag even when it was
+     * delivered by LIST_WINDOW alone (e.g. reset). A rebase or remount with
+     * unchanged jump provenance must leave the drag pending. */
     for (uint32_t i = 0; i < cand->count && h->pending_scroll_count; ++i) {
       const ShadowNode *n = &cand->nodes[i];
-      if (n->kind == AM_VIEW_LAZY_LIST && n->saw_scroll_to && !n->scroll_restore) {
-        uint32_t slot = pending_slot(h, n->list.list_id);
-        if (slot != UINT32_MAX)
-          pending_remove(h, slot);
-      }
+      if (n->kind != AM_VIEW_LAZY_LIST || !n->saw_list_window)
+        continue;
+      uint32_t slot = pending_slot(h, n->list.list_id);
+      bool explicit_jump = n->saw_scroll_to && !n->scroll_restore;
+      if (slot != UINT32_MAX &&
+          (explicit_jump || n->list.jump_seq > h->pending_scrolls[slot].sent_jump_seq))
+        pending_remove(h, slot);
     }
     stage_publish(&h->live, cand);
     h->committed_view_epoch = ph.epoch;
@@ -1630,6 +1633,7 @@ int am_ios_host_send_scroll_provenance(
     pending->logical_scroll_y_q4 = y;
     pending->sent_scroll_gen = gen;
     pending->sent_sample_seq = seq;
+    pending->sent_jump_seq = jump_seq;
   }
   n->last_scroll_sample_seq = seq;
   return send_event(h, AM_EV_SCROLL, id, hd, ts, y, vh, vel, (int32_t)ep,
