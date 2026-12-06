@@ -16,8 +16,7 @@
     ("src/xa_comp_traits.aln" 6687)
     ("src/xa_comp_types.aln" 13137)
     ("tools/xa_eval_ext.aln" 22615)
-    ("tools/xa_self_test.aln" 16307)
-    ("tools/xa_xao_linker.aln" 11993))
+    ("tools/xa_self_test.aln" 16307))
   (funcs
     ("lib/exp/ml/exec_rt.aln" (mod "exp.ml.exec_rt") "lower-new-node!" 179)
     ("lib/exp/ml/exec_rt.aln" (mod "exp.ml.exec_rt") "lower-op-node" 354)
@@ -73,7 +72,4 @@
     ("tools/xa_self_test.aln" top "xat-p15e-src" 191)
     ("tools/xa_self_test.aln" top "xat-p16e-src" 162)
     ("tools/xa_self_test.aln" top "xat-p21-xao-and-lib-macros-run" 187)
-    ("tools/xa_self_test.aln" top "xat-p7-v2-src" 161)
-    ("tools/xa_xao_linker.aln" top "xal-iface-hdr-loop" 172)
-    ("tools/xa_xao_linker.aln" top "xal-run-self-test-sigs" 184)
-    ("tools/xa_xao_linker.aln" top "xal-scan-loop" 333)))
+    ("tools/xa_self_test.aln" top "xat-p7-v2-src" 161)))
