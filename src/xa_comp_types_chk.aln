@@ -509,11 +509,13 @@
                    (cat (xa-gtyp-fmt-eval exp (car dyn1) nil)
                      (cat ", got " (xa-gtyp-fmt-eval tr (car dyn1) nil)))))))))))))
 
-;; Pushes body expressions onto the generic typecheck stack, forwarding `exp` only to the final tail expression.
+;; Pushes body expressions onto the generic typecheck stack, forwarding `exp` only to the final tail expression; a
+;; variable alone as a statement has no effect to check, so only a tail variable is typed (`xa-gtyp-chk-loop`).
 (def xa-gtyp-chk-push-seq (exprs env exp stk)
   (cond
     ((null exprs) stk)
     ((null (cdr exprs)) (cons (list (car exprs) env exp) stk))
+    ((symbolp (car exprs)) (xa-gtyp-chk-push-seq (cdr exprs) env exp stk))
     (t
      (xa-gtyp-chk-push-seq (cdr exprs) env exp (cons (list (car exprs) env nil) stk)))))
 
@@ -610,7 +612,9 @@
            (env (nth 1 item))
            (exp (nth 2 item)))
       (if (null (pairp expr))
-        (if (and (null exp) (null (vec-ref state 8)))
+        ;; A variable is typed even with nothing expected: one owing a negative effect obligation must not be
+        ;; returned as `any` (`xa-gtyp-chk-ret`), as in `(def (launder A) ((x A)) -> any x)` instantiated with one.
+        (if (and (null exp) (null (vec-ref state 8)) (null (symbolp expr)))
           (xa-gtyp-chk-loop rem state dyn)
           (xa-gtyp-chk-loop rem state (xa-gtyp-chk-ret expr env exp state dyn)))
         (let* ((hd (car expr))

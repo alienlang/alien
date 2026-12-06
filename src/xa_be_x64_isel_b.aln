@@ -1603,8 +1603,9 @@
       (t (->> st (xa-be-x64-emit (list 164 dx cx)) (xa-be-x64-emit (list opc dx ax bx)))))))
 
 ;; Register-resident `v.broadcast`: a zero splat is the xor idiom; 32-byte f64/f32/i8 splats are AVX2
-;; vbroadcastsd/vbroadcastss/vpbroadcastb from a register; a 16-byte i8 splat multiplies the low byte by 0x01010101
-;; in r11 and pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil.
+;; vbroadcastsd/vbroadcastss/vpbroadcastb from a register (a spilled f64/f32 scalar is first loaded into the
+;; destination register itself); a 16-byte i8 splat multiplies the low byte by 0x01010101 in r11 and
+;; pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil.
 (def xa-be-x64-v-fast-broadcast (src-op d0-xloc d0-ty loc-map vmap fr st)
   (let* ((vi (xa-be-x64-vec-info d0-ty))
          (ety (nth 0 vi))
@@ -1621,8 +1622,17 @@
          ((fx= tb 16) (xa-be-x64-emit (list 168 dx dx) st))
          (t nil)))
       ((and (fx= tb 32) (or (equal ety "f64") (equal ety "f32")))
-       (let ((sx (xa-be-x64-v-op-xid src-op loc-map vmap fr)))
-         (if (fx< sx 0) nil (xa-be-x64-emit (list (if (equal ety "f64") 165 166) dx sx) st))))
+       (let ((sx (xa-be-x64-v-op-xid src-op loc-map vmap fr))
+             (opc (if (equal ety "f64") 165 166)))
+         (cond
+           ((fx>= sx 0) (xa-be-x64-emit (list opc dx sx) st))
+           ;; Win64 passes a fifth f64 argument on the stack and allocates only xmm0..xmm5, so the scalar may be
+           ;; spilled: splat it from the destination register after loading it there (no scratch register).
+           ((eq tag 'var)
+            (->> st
+              (xa-be-x64-load-op-xmm src-op dx loc-map vmap fr nil)
+              (xa-be-x64-emit (list opc dx dx))))
+           (t nil))))
       ((and (fx= tb 32) (equal ety "i8"))
        (let ((sg (xa-be-x64-sel-op-gpr src-op loc-map vmap fr)))
          (if (fx< sg 0) nil (->> st (xa-be-x64-emit (list 79 dx sg)) (xa-be-x64-emit (list 133 dx dx))))))

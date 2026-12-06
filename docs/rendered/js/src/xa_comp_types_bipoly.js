@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 117 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 120 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -64,15 +64,29 @@ function xaGtypEvalBiPoly(hn, argc, args_orig, arg_vals, state, dyn) {
       () => al_or(
         xaGtypEvalBiPolyCons(hn, argc, args_orig, arg_vals, state, dyn),
         () => al_or(
-          xaGtypEvalBiPolyCxr(hn, argc, arg_vals, state, dyn),
+          xaGtypReadNegChk(hn, head(arg_vals), state, xaGtypEvalBiPolyCxr(hn, argc, arg_vals, state, dyn)),
           () => al_or(
-            xaGtypEvalBiPolySeq(hn, argc, args_orig, arg_vals, state, dyn),
+            xaGtypReadNegChk(hn, (al_equal(hn, "nth") ? nth(1n, arg_vals) : head(arg_vals)), state, xaGtypEvalBiPolySeq(hn, argc, args_orig, arg_vals, state, dyn)),
             () => xaGtypEvalBiPolyMap(hn, argc, args_orig, arg_vals, state, dyn)
           )
         )
       )
     )
   );
+}
+
+/**
+ * `eval-bi-poly` answer `res` of a read (`car`/`cdr`/`cadr`/`cddr`, `nth`, `elt`) from the container type `tc`, refused
+ * when it is `any` while `tc` owes a negative effect obligation (`xa-gtyp-vecref-neg-chk`), as a heterogeneous
+ * `(list 1 pure-g)` does; nil when the bucket did not handle the call.
+ */
+// local
+function xaGtypReadNegChk(hn, tc, state, res) {
+  if ((res === null)) {
+    return null;
+  } else {
+    return xaGtypVecrefNegChk(hn, tc, null, state, res);
+  }
 }
 
 /** `eval-bi-poly` bucket for `vec-len`/`len`: bare-tagged arguments raise, every other shape resolves to `i64`. */
@@ -2921,13 +2935,14 @@ function xaGtypScopeEvars(state) {
 /**
  * Checks a higher-order call (`funcall`, local fn variable, or direct expression call) against a callee type: exact
  * arity for every `("fn" ...)` term, argument types (fitting list/vector literals as direct calls do via
- * `xa-gtyp-lit-args`), effect bounds, and bidirectional checking of literal lambda arguments.
+ * `xa-gtyp-lit-args`), effect bounds, and bidirectional checking of literal lambda arguments. An unknown or bare `fn`
+ * callee checks nothing, so an argument owing a negative effect obligation is refused (`xa-gtyp-chk-any-args`).
  */
 function xaGtypCallFnType(callee, ftype, arg_vals, args_orig, env, state, dyn) {
   const ft = xaGtypDeref(ftype, head(dyn));
   if (((ft === null) || al_equal(ft, "fn") || al_equal(ft, "__err__"))) {
     const _sl = xaGtypChkStrictLamArgs(args_orig, null, state, dyn);
-    return cons(null, dyn);
+    return cons(null, (al_equal(ft, "__err__") ? dyn : xaGtypChkAnyArgs(callee, arg_vals, state, dyn)));
   } else if ((pairp(ft) && al_equal(head(ft), "fn"))) {
     const fps = nth(1n, ft);
     const fret = nth(2n, ft);
@@ -3229,12 +3244,14 @@ function xaGtypApplyVecElem(args_orig, arg_vals, env, state, subst) {
 
 /**
  * Result type of `(get m k)`: `any`, as for every map lookup, except that a value type `vt` making a definite effect
- * claim (`xa-gtyp-eff-claim-p`) is kept. A missing key yields `nil`, through which no callback can run, so a lookup
- * in a typed `(map str (Router !pure))` stays usable although no value of unknown type may pass for that type.
+ * claim (`xa-gtyp-eff-claim-p`) or owing one (`xa-gtyp-eff-claim-neg-p`) is kept. A missing key yields `nil`, through
+ * which no callback can run, so a lookup in a typed `(map str (Router !pure))` stays usable although no value of
+ * unknown type may pass for that type, and one in a `(map str (fn ((fn (i64) i64 !pure)) i64))` keeps its contract.
  */
 function xaGtypGetClaimVal(vt, subst) {
   const r = xaGtypResolveEval(vt, subst, null);
-  if (((!(r === null)) && al_truthy(xaGtypEffClaimP([r], subst, 0n)))) {
+  if (((!(r === null)) &&
+    (al_truthy(xaGtypEffClaimP([r], subst, 0n)) || al_truthy(xaGtypEffClaimNegP(r, subst))))) {
     return r;
   } else {
     return null;
@@ -3303,11 +3320,16 @@ function xaGtypChkClaimArg(ta, tk, state, dyn) {
  * `xa-gtyp-chk-apply-claims` for the spread list of type `lt` and source form `lo` against the parameters `ps` it
  * fills: `nil` fills nothing, a literal `(list e1 ... en)` fills them in order (each element typed on its own), a
  * `(pair A B)` fills one with `A` and the rest from `B`, a `(list E)` fills each with `E`, a heterogeneous list of
- * recorded element types may put any of them anywhere, and any other list holds elements of unknown type.
+ * recorded element types may put any of them anywhere, a union or `(? L)` may be any of its lists, and any other list
+ * holds elements of unknown type.
  */
 function xaGtypChkApplyRestClaims(lt, lo, ps, env, state, dyn) {
   if (((ps === null) || al_equal(lt, "nil"))) {
     return dyn;
+  } else if (al_truthy(xaGtypOrP(lt))) {
+    return xaGtypChkApplyRestOr(nth(1n, lt), ps, env, state, dyn);
+  } else if ((pairp(lt) && al_equal(head(lt), "?"))) {
+    return xaGtypChkApplyRestClaims(xaGtypDeref(nth(1n, lt), head(dyn)), null, ps, env, state, dyn);
   } else if ((pairp(lo) &&
     symbolp(head(lo)) &&
     al_equal(xaBiName(al_str(head(lo))), "list") &&
@@ -3335,6 +3357,15 @@ function xaGtypChkApplyRestClaims(lt, lo, ps, env, state, dyn) {
   }
 }
 
+/** `xa-gtyp-chk-apply-rest-claims` for each member type of a spread list union `ms`, any of which `apply` may spread. */
+function xaGtypChkApplyRestOr(ms, ps, env, state, dyn) {
+  if ((ms === null)) {
+    return dyn;
+  } else {
+    return xaGtypChkApplyRestOr(tail(ms), ps, env, state, xaGtypChkApplyRestClaims(xaGtypDeref(head(ms), head(dyn)), null, ps, env, state, dyn));
+  }
+}
+
 /** Types each element form of a literal spread list in `env` and checks it against the parameter it fills. */
 function xaGtypChkApplyLitClaims(es, ps, env, state, dyn) {
   if (((es === null) || (ps === null))) {
@@ -3357,17 +3388,35 @@ function xaGtypChkApplySameClaims(ets, ps, state, dyn) {
 /**
  * Checks the possible types `ets` (nil when unknown) of the value `apply` passes to a parameter of type `tk`, as a
  * direct call checks its argument. A parameter making a definite effect claim (`xa-gtyp-eff-claim-p`) is unified with
- * each of them and raises the direct call's type error on a mismatch. Any other parameter is unified with all of them
- * in turn (`xa-gtyp-apply-soft-loop`), so its open variables, such as the `A` of `(def (id A) ((x A)) -> A x)`, are
- * bound to the types they receive: `(apply id (list r))` then types as `r` does, never as an open variable a later
- * use could claim as `(Router !pure)` while `r` is an `(Router !io)` or unknown.
+ * each of them and raises the direct call's type error on a mismatch, and so is every one of them that owes a negative
+ * effect obligation (`xa-gtyp-eff-claim-neg-p`), which a mismatch left to the callee's runtime guards would hand to an
+ * `any` or bare-`fn` parameter that never discharges it (`(apply id-untyped (list pure-g))`). Any other value is
+ * unified with the parameter in turn (`xa-gtyp-apply-soft-loop`, after the obligated ones), so its open variables,
+ * such as the `A` of `(def (id A) ((x A)) -> A x)`, are bound to the types they receive: `(apply id (list r))` then
+ * types as `r` does, never as an open variable a later use could claim as `(Router !pure)`.
  */
 function xaGtypChkApplyEachClaim(ets, tk, state, dyn) {
   if ((al_truthy(xaGtypEffClaimP([tk], head(dyn), 0n)) ||
     al_truthy(xaGtypChkApplySinks(ets, tk, state, dyn)))) {
     return xaGtypChkApplyHardLoop(ets, tk, state, dyn);
   } else {
-    return xaGtypApplySoftLoop(ets, tk, dyn, dyn);
+    const neg = xaGtypApplyNegEts(ets, head(dyn), true, null);
+    const dyn1 = ((neg === null) ? dyn : xaGtypChkApplyHardLoop(neg, tk, state, dyn));
+    const rest = ((neg === null) ? ets : xaGtypApplyNegEts(ets, head(dyn), null, null));
+    return xaGtypApplySoftLoop(rest, tk, dyn1, dyn1);
+  }
+}
+
+/** The members of `ets` that owe a negative effect obligation (`want` t) or that owe none (`want` nil), in order. */
+function xaGtypApplyNegEts(ets, subst, want, acc) {
+  if ((ets === null)) {
+    return reverse(acc);
+  } else {
+    return xaGtypApplyNegEts(tail(ets), subst, want, (
+      al_eq(al_bool((!(al_truthy(xaGtypEffClaimNegP(head(ets), subst))))), al_bool((!al_truthy(want))))
+        ? cons(head(ets), acc)
+        : acc
+    ));
   }
 }
 

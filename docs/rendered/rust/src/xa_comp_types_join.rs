@@ -37,9 +37,9 @@ pub fn xa_gtyp_join_eval(t1: Val, t2: Val, kstk: Val, dyn_: Val, n: Val, strict_
     } else if (d1.is_none() || d2.is_none()) {
         xa_gtyp_join_cont(xa_gtyp_join_any_claim(d1, d2, subst), kstk, dyn_, n1, strict_p)
     } else if (d1 == "nil") {
-        xa_gtyp_join_cont(xa_gtyp_join_nil_with(d2, strict_p), kstk, dyn_, n1, strict_p)
+        xa_gtyp_join_cont(xa_gtyp_join_keep_neg(xa_gtyp_join_nil_with(d2, strict_p), d1, d2, subst), kstk, dyn_, n1, strict_p)
     } else if (d2 == "nil") {
-        xa_gtyp_join_cont(xa_gtyp_join_nil_with(d1, strict_p), kstk, dyn_, n1, strict_p)
+        xa_gtyp_join_cont(xa_gtyp_join_keep_neg(xa_gtyp_join_nil_with(d1, strict_p), d1, d2, subst), kstk, dyn_, n1, strict_p)
     } else if (pairp(d1) && (head(d1) == "?") && pairp(d2) && (head(d2) == "?")) {
         xa_gtyp_join_eval(nth(1, d1), nth(1, d2), cons(vec![4, (if al_truthy(&(xa_nth_safe(2, d1))) { xa_nth_safe(2, d2) } else { None })], kstk), dyn_, n1, strict_p)
     } else if (pairp(d1) && (head(d1) == "?")) {
@@ -79,7 +79,7 @@ pub fn xa_gtyp_join_eval(t1: Val, t2: Val, kstk: Val, dyn_: Val, n: Val, strict_
     } else if (al_truthy(&(xa_gtyp_vn_p(d1))) || al_truthy(&(xa_gtyp_vn_p(d2)))) {
         xa_gtyp_join_cont(xa_gtyp_join_vn(d1, d2, subst), kstk, dyn_, n1, strict_p)
     } else if (stringp(d1) && stringp(d2)) {
-        xa_gtyp_join_cont(xa_gtyp_join_strs(d1, d2), kstk, dyn_, n1, strict_p)
+        xa_gtyp_join_cont(xa_gtyp_join_keep_neg(xa_gtyp_join_strs(d1, d2), d1, d2, subst), kstk, dyn_, n1, strict_p)
     } else if (pairp(d1) && pairp(d2) && (head(d1) == "tp") && (head(d2) == "tp")) {
         xa_gtyp_join_cont(xa_gtyp_join_tp_tp(d1, d2), kstk, dyn_, n1, strict_p)
     } else if ((al_truthy(&(xa_gtyp_vec_tp_p(d1))) && al_truthy(&(xa_gtyp_vec_any_p(d2, subst)))) ||
@@ -129,7 +129,7 @@ pub fn xa_gtyp_join_eval(t1: Val, t2: Val, kstk: Val, dyn_: Val, n: Val, strict_
         } else if al_truthy(&(xa_gtyp_subst_strict_p(subst))) {
             panic!("{}", concat("Strict type error: branches join function types ", concat(xa_gtyp_fmt_eval(d1, subst, None), concat(" and ", concat(xa_gtyp_fmt_eval(d2, subst, None), " whose parameter types admit no common argument")))));
         } else {
-            xa_gtyp_join_cont("fn", kstk, dyn_, n1, strict_p)
+            xa_gtyp_join_cont(xa_gtyp_join_keep_neg("fn", d1, d2, subst), kstk, dyn_, n1, strict_p)
         }
     } else if (stringp(d2) &&
         pairp(d1) &&
@@ -182,7 +182,7 @@ pub fn xa_gtyp_join_eval(t1: Val, t2: Val, kstk: Val, dyn_: Val, n: Val, strict_
         xa_gtyp_join_eval(head(l1), head(l2), cons(vec![5, None, tail(l1), tail(l2)], kstk), dyn_, n1, strict_p)
     } else {
         let jr = xa_gtyp_join_eval_fallback(d1, d2, dyn_);
-        xa_gtyp_join_cont(head(jr), kstk, tail(jr), n1, strict_p)
+        xa_gtyp_join_cont(xa_gtyp_join_keep_neg(head(jr), d1, d2, subst), kstk, tail(jr), n1, strict_p)
     }
 }
 
@@ -292,14 +292,16 @@ pub fn xa_gtyp_join_cont(val: Val, kstk: Val, dyn_: Val, n: Val, strict_p: Val) 
     }
 }
 
-/// Joins two branch types during generic inference: ignores `"__err__"`, unifies UVs, and widens gradual mismatches.
+/// Joins two branch types during generic inference: ignores `"__err__"`, unifies UVs, and widens gradual mismatches,
+/// except that a side owing a negative effect obligation keeps it (`xa-gtyp-join-top-keep-neg`).
 pub fn xa_gtyp_join2(t1: Val, t2: Val, dyn_: Val) -> Val {
-    xa_gtyp_join_eval(t1, t2, None, dyn_, 0, None)
+    xa_gtyp_join_top_keep_neg(t1, t2, xa_gtyp_join_eval(t1, t2, None, dyn_, 0, None))
 }
 
-/// Joins two branch types with explicit strictness flag `strict-p` (`t` promotes `"nil"` + `T` to `(? T)`).
+/// Joins two branch types with explicit strictness flag `strict-p` (`t` promotes `"nil"` + `T` to `(? T)`), keeping a
+/// negative effect obligation as `xa-gtyp-join2` does.
 pub fn xa_gtyp_join2_strict(t1: Val, t2: Val, dyn_: Val, strict_p: Val) -> Val {
-    xa_gtyp_join_eval(t1, t2, None, dyn_, 0, strict_p)
+    xa_gtyp_join_top_keep_neg(t1, t2, xa_gtyp_join_eval(t1, t2, None, dyn_, 0, strict_p))
 }
 
 /// Rebinds a local and replaces its variant/alias facts while advancing the binding version.
@@ -2339,7 +2341,7 @@ pub fn xa_gtyp_eval_vecref(hn: Val, args_orig: Val, arg_vals: Val, env: Val, sta
     } else if (pairp(t0) && (head(t0) == "h")) {
         if ((nth(1, t0) == "vec") || ((hn == "at") && (nth(1, t0) == "list"))) {
             let dyn1 = xa_gtyp_chk_arg_pairs(hn, vec![nth(1, arg_vals)], vec!["i64"], state, dyn_);
-            cons(None, dyn1)
+            xa_gtyp_vecref_neg_chk(hn, t0, idx, state, cons(None, dyn1))
         } else {
             panic!("{}", concat("Type error in ", concat(state[0], concat(": argument to ", concat(hn, concat(" expected vec, got ", xa_gtyp_fmt_eval(t0, head(dyn_), None)))))));
         }
@@ -2398,14 +2400,14 @@ pub fn xa_gtyp_eval_vecref(hn: Val, args_orig: Val, arg_vals: Val, env: Val, sta
             if ((!tm.is_none()) && (nth(3, tm)).is_none() && (idx <= xa_list_len(nth(2, tm)))) {
                 cons(xa_gtyp_raw_eval(nth((idx - 1), nth(2, tm)), None, st0, None), dyn1)
             } else {
-                cons(xa_gtyp_norm_base(xa_typ_st_field(t0, idx, st0)), dyn1)
+                xa_gtyp_nom_at_type(t0, idx, tm, st0, dyn1)
             }
         } else {
-            xa_gtyp_eval_vecref_prim(t0, dyn1)
+            xa_gtyp_vecref_neg_chk(hn, t0, idx, state, xa_gtyp_eval_vecref_prim(t0, dyn1))
         }
     } else {
         let dyn1 = xa_gtyp_chk_arg_pairs(hn, vec![nth(1, arg_vals)], vec!["i64"], state, dyn_);
-        xa_gtyp_eval_vecref_prim(t0, dyn1)
+        xa_gtyp_vecref_neg_chk(hn, t0, idx, state, xa_gtyp_eval_vecref_prim(t0, dyn1))
     }
 }
 

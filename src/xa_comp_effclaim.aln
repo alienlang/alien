@@ -11,10 +11,13 @@
 ;;; reads its argument both ways, which is what these predicates give the guards.
 ;;; ============================================================================
 
-;; True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks.
+;; True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks. A bare
+;; nominal name claims through the negative table (`xa-gtyp-nom-negclaim-p`).
 (def xa-gtyp-eff-claim-neg-p (t0 subst)
-  (and (pairp t0)
-    (xa-gtyp-eff-claim-pol-p (list (cons t0 nil)) subst 0)))
+  (if (stringp t0)
+    (xa-gtyp-nom-negclaim-p t0 subst)
+    (and (pairp t0)
+      (xa-gtyp-eff-claim-pol-p (list (cons t0 nil)) subst 0))))
 
 ;; Worklist step of `xa-gtyp-any-claim-pair-bad-p`: pushes the paired children of two same-shaped terms.
 (def xa-gtyp-any-claim-push (a b rem)
@@ -85,6 +88,101 @@
   (or (and (null tk) (null (xa-gtyp-eff-claim-neg-p ta (car dyn))))
       (and (null ta) (null (xa-gtyp-eff-cast-bad-p tk (xa-gtyp-absorb-unk-deep tk (car dyn)))))))
 
+;; True when collapsing `t1` (`("g"/"m" name args)`) to a bare container or nominal name drops a negative effect
+;; obligation that its readers would then see as `any`: one owed through a covariant argument or a literal slot
+;; (`(list pure-g)` as `list`), or a user nominal's own fields. Invariant and contravariant arguments are left to the
+;; either-polarity erasure rule (`xa-gtyp-eff-erase-args-bad-p`), so a typed pure-protocol pid still meets a bare pid.
+(def xa-gtyp-erase-neg-p (t1 subst)
+  (and (pairp t1) (or (equal (car t1) "g") (equal (car t1) "m"))
+       (or (xa-gtyp-nom-negclaim-p t1 subst)
+           (xa-gtyp-erase-neg-args-p (nth 1 t1) (xa-gtyp-inv-mode (nth 1 t1)) (nth 2 t1) 0 subst)
+           (xa-gtyp-any-neg-p (xa-nth-safe 3 t1) subst))))
+
+;; Worker of `xa-gtyp-erase-neg-p` over the type arguments `args` of `name` from position `idx`.
+(def xa-gtyp-erase-neg-args-p (name mode args idx subst)
+  (if (null (pairp args))
+    nil
+    (let ((m (xa-gtyp-inv-mode-at name mode idx subst)))
+      (if (and (not (eq m 'strict)) (not (eq m 'contra)) (xa-gtyp-eff-claim-neg-p (car args) subst))
+        t
+        (xa-gtyp-erase-neg-args-p name mode (cdr args) (+ idx 1) subst)))))
+
+;; True when a type of the list `ts` (nil or not a list: none) owes a negative effect obligation.
+(def xa-gtyp-any-neg-p (ts subst)
+  (cond
+    ((null (pairp ts)) nil)
+    ((xa-gtyp-eff-claim-neg-p (car ts) subst) t)
+    (t (xa-gtyp-any-neg-p (cdr ts) subst))))
+
+;; Join result `r` of two branch types, kept as their closed union when a side owes a negative effect obligation that
+;; `r` no longer owes (the gradual join widened it to `any`, a bare `fn` or a bare container): `(if c 1 pure-g)` is no
+;; `any` for `funcall` to feed, and `(if c (vec 1 2) (make-Box pure-g))` no bare `vec` for `at` to read. A result
+;; demanding bottom where a side owed the obligation (a function meet taking `(Opt __err__)`) accepts nothing there,
+;; so it stands.
+(def xa-gtyp-join-keep-neg (r d1 d2 subst)
+  (if (and (or (xa-gtyp-eff-claim-neg-p d1 subst) (xa-gtyp-eff-claim-neg-p d2 subst))
+           (null (xa-gtyp-eff-claim-neg-p r subst))
+           (null (xa-gtyp-bot-pos-loop (list (cons r nil)) subst 0 nil)))
+    (xa-gtyp-mk-or (list d1 d2))
+    r))
+
+;; `xa-gtyp-join-keep-neg` over a whole branch join of `t1` and `t2`, whose `(type . dyn)` answer is `res`, so every
+;; arm of `xa-gtyp-join-eval` (`values`, fixed-length vectors, failed variable joins included) keeps the obligation.
+(def xa-gtyp-join-top-keep-neg (t1 t2 res)
+  (let ((subst (car (cdr res))))
+    (if (or (xa-gtyp-eff-claim-neg-p t1 subst) (xa-gtyp-eff-claim-neg-p t2 subst))
+      (cons (xa-gtyp-join-keep-neg (car res) (xa-gtyp-resolve-eval t1 subst nil) (xa-gtyp-resolve-eval t2 subst nil) subst)
+            (cdr res))
+      res)))
+
+;; Element type answer `res` (`(type . dyn)`) of `at`/`vec-ref` on `t0` at index form `idx`, refused when it is `any`
+;; while `t0` owes a negative effect obligation: a dynamic index into a `(struct Box (f (fn ((fn (i64) i64 !pure))
+;; i64)))`, or an index into a union holding one, would read `f` as `any` for `funcall` to feed an impure callback.
+;; Slot 0 of a struct or ADT is its tag, which every generated predicate and accessor reads.
+(def xa-gtyp-vecref-neg-chk (hn t0 idx state res)
+  (if (and (null (car res))
+           (not (and (equal idx 0) (stringp t0) (xa-typ-is-struct-p t0)))
+           (xa-gtyp-eff-claim-neg-p t0 (car (cdr res))))
+    (error
+      (cat "Type error in "
+        (cat (vec-ref state 0)
+          (cat ": " (cat hn (cat " cannot type an element of " (cat (xa-gtyp-fmt-eval t0 (car (cdr res)) nil)
+            (cat ", which holds a value owing an effect obligation (give it a precise type, or read a struct field"
+              " with a literal index or its accessor)"))))))))
+    res))
+
+;; `(type . dyn1)` of `(at x idx)`, literal `idx >= 1`, on a struct or ADT `t0` the declared-field path does not type
+;; (type metadata `tm`): a slot of an ADT owing a negative effect obligation is the closed union of that slot over
+;; the variants holding it, so `(at (Live pure-g) 1)` keeps its callback contract; otherwise the slot's base type.
+(def xa-gtyp-nom-at-type (t0 idx tm st0 dyn1)
+  (let ((nt (if (and (not (null tm)) (nth 3 tm) (xa-gtyp-nom-negclaim-p t0 (car dyn1)))
+              (xa-gtyp-adt-held-slots (nth 2 tm) idx st0 nil)
+              nil)))
+    (cons (if (null nt) (xa-gtyp-norm-base (xa-typ-st-field t0 idx st0)) (xa-gtyp-mk-or nt)) dyn1)))
+
+;; Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does).
+(def xa-gtyp-adt-held-slots (vars idx st0 acc)
+  (cond
+    ((null vars) (reverse acc))
+    ((or (null (pairp (car vars))) (< (xa-list-len (cdr (car vars))) idx)) (xa-gtyp-adt-held-slots (cdr vars) idx st0 acc))
+    (t (xa-gtyp-adt-held-slots (cdr vars) idx st0 (cons (xa-gtyp-raw-eval (nth (- idx 1) (cdr (car vars))) nil st0 nil) acc)))))
+
+;; At `(apply f a1 ... an xs)` with `f` of unknown or bare `fn` type, checks every argument and spread element as one
+;; filling an `any` parameter (`xa-gtyp-chk-apply-claims`): nothing checks what such a callee does with a value owing a
+;; negative effect obligation, so `(apply f (list pure-g))` is refused as `(id-untyped pure-g)` is.
+(def xa-gtyp-chk-apply-unk-callee (hn arg_vals args_orig env state dyn)
+  (if (and (equal hn "apply") (pairp arg_vals) (pairp (cdr arg_vals))
+           (let ((ft0 (xa-gtyp-deref (car arg_vals) (car dyn)))) (or (null ft0) (equal ft0 "fn"))))
+    (let* ((lo (if (pairp args_orig) (car (reverse args_orig)) nil))
+           (n (+ (xa-list-len arg_vals) (if (and (pairp lo) (xa-proper-list-p lo)) (xa-list-len lo) 1))))
+      (xa-gtyp-chk-apply-claims (cdr arg_vals) (if (pairp args_orig) (cdr args_orig) nil) (xa-gtyp-any-params n nil)
+        env state dyn))
+    dyn))
+
+;; `n` parameters of unknown type (`any`), as a parameter type list.
+(def xa-gtyp-any-params (n acc)
+  (if (<= n 0) acc (xa-gtyp-any-params (- n 1) (cons nil acc))))
+
 ;; Join of a gradual `any` with the other branch's type: the claiming side when that side owes an effect obligation (widening it away would drop it), else `any` as before.
 (def xa-gtyp-join-any-claim (d1 d2 subst)
   (cond
@@ -103,12 +201,30 @@
     ((or (equal bn "integerp") (equal bn "numberp")) (if truth "int" "f64"))
     (t m)))
 
-;; Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots.
+;; True when `hn` called with one argument is an unmodified compiler-generated struct or ADT predicate
+;; (`xa-gtyp-gen-pred-p`): it only tests its argument's tag, so a value owing a negative effect obligation may
+;; reach its `any` parameter without escaping, as `(Box-p u)` does when it narrows a `(or str Box)` union.
+(def xa-gtyp-gen-pred-call-p (hn argc state)
+  (let ((n (if (stringp hn) (len hn) 0)))
+    (and (fx= argc 1) (fx> n 2) (fx= (at hn (fx- n 2)) 45)
+         (or (fx= (at hn (fx- n 1)) 112) (fx= (at hn (fx- n 1)) 80))
+         (let* ((st0 (vec-ref state 3))
+                (base (sub (string-downcase hn) 0 (fx- n 2))))
+           (and (or (xa-sb-has-p (cat "struct:" base) st0) (xa-sb-has-p (cat "data:" base) st0))
+                (xa-gtyp-gen-pred-p hn base (vec-ref state 1) st0))))))
+
+;; Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots; a generated struct or ADT predicate is exempt (`xa-gtyp-gen-pred-call-p`).
 (def xa-gtyp-chk-any-args (hn args state dyn)
+  (if (xa-gtyp-gen-pred-call-p hn (xa-list-len args) state)
+    dyn
+    (xa-gtyp-chk-any-args-loop hn args state dyn)))
+
+;; Worker of `xa-gtyp-chk-any-args` raising the direct call's type error on the first obligated actual.
+(def xa-gtyp-chk-any-args-loop (hn args state dyn)
   (if (null args)
     dyn
     (let ((ta (car args)))
-      (if (and (pairp ta) (xa-gtyp-eff-claim-neg-p ta (car dyn)))
+      (if (xa-gtyp-eff-claim-neg-p ta (car dyn))
         (error
           (cat "Type error in "
             (cat (vec-ref state 0)
@@ -116,4 +232,4 @@
                 (cat hn
                   (cat " expected any, got "
                     (xa-gtyp-fmt-eval ta (car dyn) nil)))))))
-        (xa-gtyp-chk-any-args hn (cdr args) state dyn)))))
+        (xa-gtyp-chk-any-args-loop hn (cdr args) state dyn)))))
