@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|binfmt] ...
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path,
 ;;;         the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
@@ -137,6 +137,7 @@
 ;;;   linalg   exp.linalg and exp.linalg_decomp zero-caps strict compiles, and pure GEMM/LU/Cholesky/QR/Sym-Eig/SVD suite (-O1/-O2/GC64K, AArch64 under qemu).
 ;;;   stats    exp.stats / exp.optim strict pure suites, AArch64 -O2, and optional Python math, NumPy, and SciPy differential checks.
 ;;;   trees    exp.trees strict pure exact search, clustering and boosting suites, also AArch64 -O2.
+;;;   binfmt   exp.{binfmt_wire,elf,dwarf_line,macho,pe,binfmt} zero-caps strict compiles, pure conformance suite (-O1/-O2/GC64K, AArch64 under qemu), crafted hostile-input + mutation fuzz suite (-O1/-O2/GC64K, AArch64 under qemu), and live differential oracle vs GNU readelf/nm/objdump/addr2line (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without binutils).
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -2219,6 +2220,69 @@
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "exp_trees" "tests/exp_trees_test.aln")))
 
+;; Runs tests/exp_binfmt_oracle_test.aln in one mode, passing [SKIP] through uncounted when host binutils is absent.
+(def run-binfmt-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((argv (append (cons alien (mode-flags mode))
+                 (list "--lib-dir" "lib" "--file" "tests/exp_binfmt_oracle_test.aln" "--run" "main")))
+         (res (sh/exec-in-dir repo-dir nil argv ""))
+         (out (cat (at res 1) (at res 2))))
+    (if (and (fx= (at res 0) 0) (s/contains out "BINFMT_ORACLE_SKIP"))
+      (progn (print-skips (skip-lines out)) tally)
+      (run-marker-check repo-dir (cat "exp_binfmt_oracle vs readelf/nm/addr2line " (mode-label mode)) argv nil
+        "BINFMT_ORACLE_OK" tally))))
+
+;; Runs tests/exp_binfmt_oracle_test.aln for AArch64 -O2 under qemu-aarch64, skipping cleanly without qemu or binutils.
+(def run-binfmt-oracle-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn (print "[SKIP] exp_binfmt_oracle aarch64 -O2: qemu-aarch64 not found") tally)
+      (let* ((bin (sh/path-join tmp-dir "exp_binfmt_oracle_a64"))
+             (t1 (run-marker-check repo-dir "exp_binfmt_oracle build aarch64 -O2"
+                   (list alien "-O2" "--target" "aarch64-linux" "--lib-dir" "lib" "--file"
+                         "tests/exp_binfmt_oracle_test.aln" "--bin" bin)
+                   nil nil tally)))
+        (if (not (sh/file-p bin))
+          t1
+          (let* ((res (sh/exec-in-dir repo-dir nil (list qemu bin "--call" "main") ""))
+                 (out (cat (at res 1) (at res 2))))
+            (if (and (fx= (at res 0) 0) (s/contains out "BINFMT_ORACLE_SKIP"))
+              (progn (print-skips (skip-lines out)) t1)
+              (run-marker-check repo-dir "exp_binfmt_oracle aarch64 -O2 (qemu-aarch64)"
+                (list qemu bin "--call" "main") nil "BINFMT_ORACLE_OK" t1))))))))
+
+;; Section binfmt: zero-caps strict compiles of all 6 modules, pure conformance suite, hostile+fuzz suite, and live GNU oracle across all modes and AArch64.
+(def run-binfmt ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.binfmt_wire compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/binfmt_wire.aln"
+        "--bin" (sh/path-join tmp-dir "binfmt_wire_core")) nil nil)
+    (run-marker-check repo-dir "exp.elf compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/elf.aln"
+        "--bin" (sh/path-join tmp-dir "elf_core")) nil nil)
+    (run-marker-check repo-dir "exp.dwarf_line compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/dwarf_line.aln"
+        "--bin" (sh/path-join tmp-dir "dwarf_line_core")) nil nil)
+    (run-marker-check repo-dir "exp.macho compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/macho.aln"
+        "--bin" (sh/path-join tmp-dir "macho_core")) nil nil)
+    (run-marker-check repo-dir "exp.pe compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/pe.aln"
+        "--bin" (sh/path-join tmp-dir "pe_core")) nil nil)
+    (run-marker-check repo-dir "exp.binfmt compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/binfmt.aln"
+        "--bin" (sh/path-join tmp-dir "binfmt_core")) nil nil)
+    (run-modes repo-dir alien "exp_binfmt --strict-types --caps none" "tests/exp_binfmt_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_binfmt" "tests/exp_binfmt_test.aln")
+    (run-modes repo-dir alien "exp_binfmt_hostile --strict-types --caps io,try" "tests/exp_binfmt_hostile_test.aln"
+      (list "--strict-types" "--caps" "io,try") "BINFMT_HOSTILE_OK" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_binfmt_hostile" "tests/exp_binfmt_hostile_test.aln" "io,try")
+    (run-binfmt-oracle-mode repo-dir alien 'o1)
+    (run-binfmt-oracle-mode repo-dir alien 'o2)
+    (run-binfmt-oracle-mode repo-dir alien 'o1gc)
+    (run-binfmt-oracle-mode repo-dir alien 'o2gc)
+    (run-binfmt-oracle-a64 repo-dir alien tmp-dir)))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -2279,8 +2343,9 @@
          (t55 (if (or all-p (equal section "pdf")) (run-pdf repo-dir alien tmp-dir t54) t54))
          (t56 (if (or all-p (equal section "fft")) (run-fft repo-dir alien tmp-dir t55) t55))
          (t57 (if (or all-p (equal section "linalg")) (run-linalg repo-dir alien tmp-dir t56) t56))
-         (t58 (if (or all-p (equal section "stats")) (run-stats repo-dir alien tmp-dir t57) t57)))
-    (if (or all-p (equal section "trees")) (run-trees repo-dir alien tmp-dir t58) t58)))
+         (t58 (if (or all-p (equal section "stats")) (run-stats repo-dir alien tmp-dir t57) t57))
+         (t59 (if (or all-p (equal section "trees")) (run-trees repo-dir alien tmp-dir t58) t58)))
+    (if (or all-p (equal section "binfmt")) (run-binfmt repo-dir alien tmp-dir t59) t59)))
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
@@ -2288,7 +2353,7 @@
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
-        "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "trees"))
+        "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "trees" "binfmt"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -2360,7 +2425,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|binfmt] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
