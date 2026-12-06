@@ -527,7 +527,14 @@ static BOOL chromeOwnsBackground(NSString *role) {
          [role isEqualToString:@"chrome:fab"];
 }
 
+static void tintIOSDescendants(UIView *v, UIColor *c, BOOL setTextColor);
+
 static void syncChromeLayout(AMUIKitViewController *vc, AMUIKitNode *n) {
+  if ([n.chromeRole isEqualToString:@"chrome:tab_active"]) {
+    tintIOSDescendants(n.view, UIColor.systemBlueColor, YES);
+  } else if ([n.chromeRole isEqualToString:@"chrome:chip_active"]) {
+    tintIOSDescendants(n.view, UIColor.whiteColor, YES);
+  }
   if (!n.blurView)
     return;
   CGRect f = n.view.bounds;
@@ -554,6 +561,18 @@ static void syncChromeLayout(AMUIKitViewController *vc, AMUIKitNode *n) {
   if ([n.chromeRole isEqualToString:@"chrome:glass_pill"]) {
     n.blurView.layer.cornerRadius = n.view.layer.cornerRadius;
     n.blurView.clipsToBounds = YES;
+  }
+}
+
+
+static void tintIOSDescendants(UIView *v, UIColor *c, BOOL setTextColor) {
+  for (UIView *sub in v.subviews) {
+    if ([sub isKindOfClass:[UIImageView class]]) {
+      sub.tintColor = c;
+    } else if (setTextColor && [sub isKindOfClass:[UILabel class]]) {
+      ((UILabel *)sub).textColor = c;
+    }
+    tintIOSDescendants(sub, c, setTextColor);
   }
 }
 
@@ -606,7 +625,8 @@ static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString 
     syncChromeLayout(vc, n);
   } else if ([role isEqualToString:@"chrome:tab_active"]) {
     /* iOS 26 Liquid Glass active tab pill: subtle translucent Cupertino systemBlue glow. */
-    v.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.14];
+    v.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.15];
+    tintIOSDescendants(v, UIColor.systemBlueColor, YES);
     v.layer.cornerRadius = 18.0;
     if (@available(iOS 13.0, *))
       v.layer.cornerCurve = kCACornerCurveContinuous;
@@ -619,6 +639,7 @@ static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString 
   } else if ([role isEqualToString:@"chrome:chip_active"]) {
     v.backgroundColor = UIColor.systemBlueColor;
     v.layer.borderWidth = 0.0;
+    tintIOSDescendants(v, UIColor.whiteColor, YES);
     if (@available(iOS 13.0, *))
       v.layer.cornerCurve = kCACornerCurveContinuous;
   } else if ([role isEqualToString:@"chrome:action_btn"]) {
