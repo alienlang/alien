@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 137 fns, 0 structs | 23 effectful]
+// [Alien pure view (js) | 180 fns, 0 structs | 25 effectful]
 // effects: sys-exec=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1024,8 +1024,8 @@ function xacTraitClauses(f) {
 }
 
 /** Count functions with ensures/refinement contracts across top-level and module forms to guard against silent proof skipping. */
-/** @param {readonly unknown[]} forms @param {bigint} acc @param {unknown} curMod @param {XacStrintmap} baseTmap @param {XacStrintmap} tmap @param {XacOpts} mexps @param {XacModtypemap} mtyps @returns {bigint} */
-function xacCountContractsLoop(forms, acc, curMod, baseTmap, tmap, mexps, mtyps) {
+/** @param {readonly unknown[]} forms @param {bigint} acc @param {unknown} curMod @param {XacStrintmap} baseTmap @param {XacStrintmap} tmap @param {XacOpts} mexps @param {XacModtypemap} mtyps @param {XacStrset} ra @returns {bigint} */
+function xacCountContractsLoop(forms, acc, curMod, baseTmap, tmap, mexps, mtyps, ra) {
   if ((forms === null)) {
     return acc;
   } else {
@@ -1039,19 +1039,23 @@ function xacCountContractsLoop(forms, acc, curMod, baseTmap, tmap, mexps, mtyps)
       const mname = stringDowncase(al_str(head(tail(f))));
       const mt = mtyps.get(mname);
       const modT = ((mt === null) ? baseTmap : xacBindImportedTkeys(mapKeys(mt), mname, null, true, baseTmap));
-      const subCnt = xacCountContractsLoop(tail(tail(f)), 0n, mname, modT, modT, mexps, mtyps);
-      return xacCountContractsLoop(rem, (acc + subCnt), curMod, baseTmap, tmap, mexps, mtyps);
+      const subCnt = xacCountContractsLoop(tail(tail(f)), 0n, mname, modT, modT, mexps, mtyps, ra);
+      return xacCountContractsLoop(rem, (acc + subCnt), curMod, baseTmap, tmap, mexps, mtyps, ra);
     } else if ((pairp(f) && al_eq(head(f), sym("import")))) {
       const nt = xacApplyImpTypes(f, curMod, tmap, mexps, mtyps);
-      return xacCountContractsLoop(rem, acc, curMod, baseTmap, nt, mexps, mtyps);
+      return xacCountContractsLoop(rem, acc, curMod, baseTmap, nt, mexps, mtyps, ra);
     } else if (al_truthy(xacIsImplFormP(f))) {
-      const subCnt = xacCountContractsLoop(xacImplClauses(f), 0n, curMod, baseTmap, tmap, mexps, mtyps);
-      return xacCountContractsLoop(rem, (acc + subCnt), curMod, baseTmap, tmap, mexps, mtyps);
+      const subCnt = xacCountContractsLoop(xacImplClauses(f), 0n, curMod, baseTmap, tmap, mexps, mtyps, ra);
+      return xacCountContractsLoop(rem, (acc + subCnt), curMod, baseTmap, tmap, mexps, mtyps, ra);
     } else if (al_truthy(xacIsTraitFormP(f))) {
-      const subCnt = xacCountContractsLoop(xacTraitClauses(f), 0n, curMod, baseTmap, tmap, mexps, mtyps);
-      return xacCountContractsLoop(rem, (acc + subCnt), curMod, baseTmap, tmap, mexps, mtyps);
+      const subCnt = xacCountContractsLoop(xacTraitClauses(f), 0n, curMod, baseTmap, tmap, mexps, mtyps, ra);
+      return xacCountContractsLoop(rem, (acc + subCnt), curMod, baseTmap, tmap, mexps, mtyps, ra);
     } else {
-      return xacCountContractsLoop(rem, (al_truthy(xacDefunHasEnsuresWith(f, tmap)) ? (acc + 1n) : acc), curMod, baseTmap, tmap, mexps, mtyps);
+      return xacCountContractsLoop(rem, (
+        (al_truthy(xacDefunHasEnsuresWith(f, tmap)) || al_truthy(xacDefAliasRefinedP(f, ra, null)))
+          ? (acc + 1n)
+          : acc
+      ), curMod, baseTmap, tmap, mexps, mtyps, ra);
     }
   }
 }
@@ -1107,7 +1111,10 @@ function xacCountContractsFile(path) {
       const st = xacCollectModTdeclsState(forms, null, new Map(), new Map());
       const baseT = head(st);
       const mtyps = tail(st);
-      return cons(true, xacCountContractsLoop(forms, 0n, null, baseT, baseT, new Map(), mtyps));
+      return cons(
+        true,
+        xacCountContractsLoop(forms, 0n, null, baseT, baseT, new Map(), mtyps, xacRefinedAliasNames(forms))
+      );
     })()
   );
 }
@@ -1375,36 +1382,704 @@ function xacPruneCandidateP(f) {
   return (al_bool((!(xacPruneDefName(f) === null))) && al_bool((!al_truthy(xacPruneMaybeContractP(f)))));
 }
 
+/** Gather every def form of a program: top level, module bodies, and impl and trait method clauses. */
+/** @param {unknown} forms @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xacPruneAllDefs(forms, acc) {
+  if ((!pairp(forms))) {
+    return acc;
+  } else {
+    const f = head(forms);
+    const rem = tail(forms);
+    if ((!(xacPruneDefName(f) === null))) {
+      return xacPruneAllDefs(rem, cons(f, acc));
+    } else if ((pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f)))) {
+      return xacPruneAllDefs(rem, xacPruneAllDefs(tail(tail(f)), acc));
+    } else if (al_truthy(xacIsImplFormP(f))) {
+      return xacPruneAllDefs(rem, xacPruneAllDefs(xacImplClauses(f), acc));
+    } else if (al_truthy(xacIsTraitFormP(f))) {
+      return xacPruneAllDefs(rem, xacPruneAllDefs(xacTraitClauses(f), acc));
+    } else {
+      return xacPruneAllDefs(rem, acc);
+    }
+  }
+}
+
+/** Is `f` a type declaration (struct, defstruct, data, type, enum or newtype) with a header? */
+/** @param {unknown} f @returns {boolean} */
+function xacPruneTdeclP(f) {
+  return (
+    pairp(f)
+      ? (
+        symbolp(head(f))
+          ? (
+            pairp(tail(f))
+              ? (() => {
+                const h = stringDowncase(al_str(head(f)));
+                return (
+                  al_equal(h, "struct") ||
+                  (
+                    al_equal(h, "defstruct") ||
+                    (
+                      al_equal(h, "data") ||
+                      (al_equal(h, "type") || (al_equal(h, "enum") || al_equal(h, "newtype")))
+                    )
+                  )
+                );
+              })()
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
 /**
- * Split top-level forms into (candidates . roots): candidates are contract-free defs directly inside
- * (module ...) forms; roots are every other form (module export lists excluded).
+ * Add a declared name to `acc` both as written and with trailing '?'/'!' stripped, the two spellings
+ * xac-prune-any-tname-p compares mentioned symbols against.
  */
-/** @param {readonly unknown[]} forms @param {readonly unknown[]} cands @param {readonly unknown[]} roots @returns {[readonly unknown[], readonly unknown[]]} */
-function xacPruneSplitLoop(forms, cands, roots) {
+/** @param {XacStrset} acc @param {string} nm @returns {XacStrset} */
+function xacPrunePutName(acc, nm) {
+  return mapPut(mapPut(acc, nm, true), xacPruneStripSuffix(nm, al_len(nm)), true);
+}
+
+/** Add the variant names of an ADT or enum body (bare symbols and clause heads) to `acc`. */
+/** @param {unknown} vs @param {XacStrset} acc @returns {XacStrset} */
+function xacPruneVariantNames(vs, acc) {
+  if ((!pairp(vs))) {
+    return acc;
+  } else if (symbolp(head(vs))) {
+    return xacPruneVariantNames(tail(vs), xacPrunePutName(acc, xacSymBaseName(head(vs))));
+  } else if ((pairp(head(vs)) && symbolp(head(head(vs))))) {
+    return xacPruneVariantNames(tail(vs), xacPrunePutName(acc, xacSymBaseName(head(head(vs)))));
+  } else {
+    return xacPruneVariantNames(tail(vs), acc);
+  }
+}
+
+/**
+ * Record one type declaration: an unparameterized `(type NAME body)` alias seen once goes to the alias map;
+ * every other declared name (structs, ADTs, enums, newtypes, their variants, parameterized or repeated
+ * aliases) goes to `others`. Returns (aliases . others).
+ */
+/** @param {unknown} f @param {ReadonlyMap<string, unknown>} al @param {XacStrset} others @returns {[ReadonlyMap<string, unknown>, XacStrset]} */
+function xacPruneTdeclAdd(f, al, others) {
+  const h = stringDowncase(al_str(head(f)));
+  const raw = xacTypeHdrName(head(tail(f)));
+  const nm = ((raw === null) ? null : xacSymBaseName(raw));
+  const o1 = (
+    (al_equal(h, "data") || al_equal(h, "enum"))
+      ? xacPruneVariantNames(tail(tail(f)), others)
+      : others
+  );
+  if ((nm === null)) {
+    return cons(al, o1);
+  } else if ((al_equal(h, "type") &&
+    symbolp(head(tail(f))) &&
+    (xacProperListLenLoop(f, 0n) === 3n) &&
+    (!al.has(nm)))) {
+    return cons(mapPut(al, nm, nth(2n, f)), o1);
+  } else {
+    return cons(al, xacPrunePutName(o1, nm));
+  }
+}
+
+/** Collect the type declarations of a program at any nesting as (aliases . others) (xac-prune-tdecl-add). */
+/** @param {unknown} forms @param {[ReadonlyMap<string, unknown>, XacStrset]} acc @returns {[ReadonlyMap<string, unknown>, XacStrset]} */
+function xacPruneTdecls(forms, acc) {
+  if ((!pairp(forms))) {
+    return acc;
+  } else {
+    const f = head(forms);
+    const rem = tail(forms);
+    if ((pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f)))) {
+      return xacPruneTdecls(rem, xacPruneTdecls(tail(tail(f)), acc));
+    } else if (al_truthy(xacPruneTdeclP(f))) {
+      return xacPruneTdecls(rem, xacPruneTdeclAdd(f, head(acc), tail(acc)));
+    } else {
+      return xacPruneTdecls(rem, acc);
+    }
+  }
+}
+
+/**
+ * Arity a compound plain type head takes: 1 for list/pvec/?/future/vec (a second `vec` argument is a
+ * length index), 2 for pair/map, -1 (one or more) for tuple, -2 (two or more) for or, and 0 for every other
+ * head (scalars, typed vectors, fn, values, user types), which is never plain.
+ */
+/** @param {unknown} h @returns {bigint} */
+function xacPruneHeadArity(h) {
+  if ((!symbolp(h))) {
+    return 0n;
+  } else {
+    const s = xacUnbangStr(h);
+    if ((al_equal(s, "list") ||
+      al_equal(s, "pvec") ||
+      al_equal(s, "?") ||
+      al_equal(s, "future") ||
+      al_equal(s, "vec") ||
+      al_equal(s, "vector"))) {
+      return 1n;
+    } else if ((al_equal(s, "pair") || al_equal(s, "map"))) {
+      return 2n;
+    } else if (al_equal(s, "tuple")) {
+      return -1n;
+    } else if (al_equal(s, "or")) {
+      return -2n;
+    } else {
+      return 0n;
+    }
+  }
+}
+
+/**
+ * Is a type expression built purely from builtin type names, well-formed unions, lists, pairs, maps, tuples
+ * and options of them, and the plain aliases `pa` (no refinement, struct, ADT, singleton symbol, literal,
+ * function type or length index)?
+ */
+/** @param {unknown} ty @param {XacStrset} pa @returns {boolean} */
+function xacPrunePlainTypeP(ty, pa) {
+  if (symbolp(ty)) {
+    return al_or(xacKnownPrimTypeP(ty), () => al_bool(pa.has(xacSymBaseName(ty))));
+  } else if (pairp(ty)) {
+    const ar = xacPruneHeadArity(head(ty));
+    const n = xacProperListLenLoop(tail(ty), 0n);
+    return (
+      (!(ar === 0n))
+        ? (
+          al_truthy(((ar > 0n) ? al_bool((n === ar)) : al_bool((n >= al_wrap((0n - ar))))))
+            ? xacPrunePlainTypesP(tail(ty), pa)
+            : null
+        )
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Is every element of a proper list a plain type (xac-prune-plain-type-p)? */
+/** @param {unknown} ts @param {XacStrset} pa @returns {boolean} */
+function xacPrunePlainTypesP(ts, pa) {
+  if ((ts === null)) {
+    return true;
+  } else if (pairp(ts)) {
+    return (al_truthy(xacPrunePlainTypeP(head(ts), pa)) ? xacPrunePlainTypesP(tail(ts), pa) : null);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * One pass of the plain-alias fixpoint: add each alias outside `others` whose body is plain under `pa`.
+ * Returns (changed . pa).
+ */
+/** @param {readonly string[]} names @param {ReadonlyMap<string, unknown>} al @param {XacStrset} others @param {XacStrset} pa @param {boolean} changed @returns {[boolean, XacStrset]} */
+function xacPrunePaPass(names, al, others, pa, changed) {
+  if ((names === null)) {
+    return cons(changed, pa);
+  } else if (((!pa.has(head(names))) &&
+    (!others.has(head(names))) &&
+    al_truthy(xacPrunePlainTypeP(al.get(head(names)), pa)))) {
+    return xacPrunePaPass(tail(names), al, others, mapPut(pa, head(names), true), true);
+  } else {
+    return xacPrunePaPass(tail(names), al, others, pa, changed);
+  }
+}
+
+/** Iterate xac-prune-pa-pass to its fixpoint: the aliases that only rename plain types. */
+/** @param {ReadonlyMap<string, unknown>} al @param {XacStrset} others @param {XacStrset} pa @returns {XacStrset} */
+function xacPrunePaFix(al, others, pa) {
+  const r = xacPrunePaPass(mapKeys(al), al, others, pa, null);
+  if (al_truthy(head(r))) {
+    return xacPrunePaFix(al, others, tail(r));
+  } else {
+    return tail(r);
+  }
+}
+
+/** Declared type names that may carry an obligation: every name in `others` plus each alias not in `pa`. */
+/** @param {readonly string[]} names @param {XacStrset} pa @param {XacStrset} acc @returns {XacStrset} */
+function xacPruneOblTnames(names, pa, acc) {
+  if ((names === null)) {
+    return acc;
+  } else if (pa.has(head(names))) {
+    return xacPruneOblTnames(tail(names), pa, acc);
+  } else {
+    return xacPruneOblTnames(tail(names), pa, xacPrunePutName(acc, head(names)));
+  }
+}
+
+/** Is every parameter of a def either bare or a two-element `(name type)` with a plain type? */
+/** @param {unknown} ps @param {XacStrset} pa @returns {boolean} */
+function xacPruneParamsPlainP(ps, pa) {
+  if ((ps === null)) {
+    return true;
+  } else if ((!pairp(ps))) {
+    return null;
+  } else if (symbolp(head(ps))) {
+    return xacPruneParamsPlainP(tail(ps), pa);
+  } else if ((pairp(head(ps)) && pairp(tail(head(ps))) && (tail(tail(head(ps))) === null))) {
+    return (
+      al_truthy(xacPrunePlainTypeP(head(tail(head(ps))), pa))
+        ? xacPruneParamsPlainP(tail(ps), pa)
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Are the parameter annotations and the declared return type (if any) of def `f` all plain? */
+/** @param {unknown} f @param {XacStrset} pa @returns {boolean} */
+function xacPruneSigPlainP(f, pa) {
+  const after = tail(tail(tail(f)));
+  return (
+    al_truthy(xacPruneParamsPlainP(nth(2n, f), pa))
+      ? (
+        (!(pairp(after) && al_truthy(xacArrowSymP(head(after))) && pairp(tail(after))))
+          ? true
+          : xacPrunePlainTypeP(head(tail(after)), pa)
+      )
+      : null
+  );
+}
+
+/** Drop trailing '?' and '!' bytes from the first `n` bytes of `s`. */
+/** @param {string} s @param {bigint} n @returns {string} */
+function xacPruneStripSuffix(s, n) {
+  if (((n > 0n) && ((al_at(s, al_wrap((n - 1n))) === 63n) || (al_at(s, al_wrap((n - 1n))) === 33n)))) {
+    return xacPruneStripSuffix(s, al_wrap((n - 1n)));
+  } else {
+    return al_sub(s, 0n, n);
+  }
+}
+
+/** Is some run of '-'-separated components of `s` starting at byte `i` (ending at or after `j`) in `tn`? */
+/** @param {string} s @param {bigint} i @param {bigint} j @param {bigint} n @param {XacStrset} tn @returns {boolean} */
+function xacPruneTnameEnds(s, i, j, n, tn) {
+  const d = stringFind(s, "-", j);
+  if ((d < 0n)) {
+    return al_bool(tn.has(al_sub(s, i, n)));
+  } else {
+    return (tn.has(al_sub(s, i, d)) ? true : xacPruneTnameEnds(s, i, al_wrap((d + 1n)), n, tn));
+  }
+}
+
+/** Try every component start of `s` at or after byte `i` for xac-prune-tname-ends. */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {XacStrset} tn @returns {boolean} */
+function xacPruneTnameStarts(s, i, n, tn) {
+  if ((i > n)) {
+    return null;
+  } else if (al_truthy(xacPruneTnameEnds(s, i, i, n, tn))) {
+    return true;
+  } else {
+    const d = stringFind(s, "-", i);
+    if ((d < 0n)) {
+      return null;
+    } else {
+      return xacPruneTnameStarts(s, al_wrap((d + 1n)), n, tn);
+    }
+  }
+}
+
+/**
+ * Does any mentioned symbol name a declared type or contain one as a run of '-'-separated components (after
+ * trailing '?'/'!'), the way struct/ADT constructors, accessors and predicates (make-s, s-a, s?) do?
+ */
+/** @param {readonly string[]} syms @param {XacStrset} tn @returns {boolean} */
+function xacPruneAnyTnameP(syms, tn) {
+  if ((syms === null)) {
+    return null;
+  } else if (al_truthy(xacPruneTnameStarts(head(syms), 0n, al_len(head(syms)), tn))) {
+    return true;
+  } else if (al_truthy((() => {
+    const core = xacPruneStripSuffix(head(syms), al_len(head(syms)));
+    return xacPruneTnameStarts(core, 0n, al_len(core), tn);
+  })())) {
+    return true;
+  } else {
+    return xacPruneAnyTnameP(tail(syms), tn);
+  }
+}
+
+/** Is any string of `xs` in the set `s`? */
+/** @param {readonly string[]} xs @param {XacStrset} s @returns {boolean} */
+function xacPruneAnyInP(xs, s) {
+  if ((xs === null)) {
+    return null;
+  } else if (s.has(head(xs))) {
+    return true;
+  } else {
+    return xacPruneAnyInP(tail(xs), s);
+  }
+}
+
+/** Is a `let`-family binding list free of non-plain `((name type) value)` annotations? */
+/** @param {unknown} bs @param {XacStrset} pa @returns {boolean} */
+function xacPruneBindsPlainP(bs, pa) {
+  if ((!pairp(bs))) {
+    return true;
+  } else if ((pairp(head(bs)) && pairp(head(head(bs))))) {
+    return (
+      al_truthy(xacPruneParamsPlainP([head(head(bs))], pa))
+        ? xacPruneBindsPlainP(tail(bs), pa)
+        : null
+    );
+  } else {
+    return xacPruneBindsPlainP(tail(bs), pa);
+  }
+}
+
+/** Does a lambda/fn form carry a non-plain parameter or `-> type` annotation? */
+/** @param {unknown} e @param {XacStrset} pa @returns {boolean} */
+function xacPruneLambdaOblP(e, pa) {
+  return (
+    (!pairp(tail(e)))
+      ? true
+      : (
+        (!(al_truthy(xacPruneParamsPlainP(head(tail(e)), pa))))
+          ? true
+          : (
+            pairp(tail(tail(e)))
+              ? (
+                al_truthy(xacArrowSymP(head(tail(tail(e)))))
+                  ? (
+                    al_bool((!pairp(tail(tail(tail(e)))))) ||
+                    al_bool((!(al_truthy(xacPrunePlainTypeP(head(tail(tail(tail(e)))), pa)))))
+                  )
+                  : null
+              )
+              : null
+          )
+      )
+  );
+}
+
+/**
+ * Does a def/def-/defun/defun-local form carry an own obligation: a possible contract, a generic header (type
+ * or length parameters), or a non-plain signature?
+ */
+/** @param {unknown} e @param {XacStrset} pa @returns {boolean} */
+function xacPruneDefOblP(e, pa) {
+  return al_or(
+    xacPruneMaybeContractP(e),
+    () => (pairp(head(tail(e))) || al_bool((!(al_truthy(xacPruneSigPlainP(e, pa))))))
+  );
+}
+
+/**
+ * Does one subform of a def carry a Wave-T12 annotation: a non-plain lambda/let/bind/nested-def annotation,
+ * a typed-vector head `(i64-vec ...)`, a `(vec T N)` whose element is a type name, or an `or` with a quoted
+ * singleton symbol? Over-approximates on ordinary code (only keeps more defs).
+ */
+/** @param {unknown} e @param {XacStrset} pa @param {XacStrset} tn @returns {boolean} */
+function xacPruneNodeOblP(e, pa, tn) {
+  const h = (symbolp(head(e)) ? xacUnbangStr(head(e)) : "");
+  if ((!(xacPruneDefName(e) === null))) {
+    return xacPruneDefOblP(e, pa);
+  } else if ((al_equal(h, "lambda") || al_equal(h, "fn"))) {
+    return xacPruneLambdaOblP(e, pa);
+  } else if ((al_equal(h, "let") || al_equal(h, "let*") || al_equal(h, "letrec") || al_equal(h, "letrec*"))) {
+    return (pairp(tail(e)) && al_bool((!(al_truthy(xacPruneBindsPlainP(head(tail(e)), pa))))));
+  } else if (al_equal(h, "bind")) {
+    return (pairp(tail(e)) && al_bool((!(al_truthy(xacPruneParamsPlainP(head(tail(e)), pa))))));
+  } else if ((al_equal(h, "i64-vec") ||
+    al_equal(h, "f64-vec") ||
+    al_equal(h, "f32-vec") ||
+    al_equal(h, "i32-vec") ||
+    al_equal(h, "u8-vec"))) {
+    return true;
+  } else if ((al_equal(h, "vec") || al_equal(h, "vector"))) {
+    return (
+      pairp(tail(e))
+        ? (
+          pairp(tail(tail(e)))
+            ? (
+              symbolp(head(tail(e)))
+                ? al_or(
+                  xacKnownPrimTypeP(head(tail(e))),
+                  () => (
+                    al_bool(pa.has(xacSymBaseName(head(tail(e))))) ||
+                    al_bool(tn.has(xacSymBaseName(head(tail(e)))))
+                  )
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  } else if (al_equal(h, "or")) {
+    return xacPruneHasQuotedSymP(tail(e));
+  } else {
+    return null;
+  }
+}
+
+/** Does a list contain a quoted symbol element `'s`? */
+/** @param {unknown} xs @returns {boolean} */
+function xacPruneHasQuotedSymP(xs) {
+  if ((!pairp(xs))) {
+    return null;
+  } else if ((pairp(head(xs)) &&
+    al_eq(head(head(xs)), sym("quote")) &&
+    pairp(tail(head(xs))) &&
+    symbolp(head(tail(head(xs)))))) {
+    return true;
+  } else {
+    return xacPruneHasQuotedSymP(tail(xs));
+  }
+}
+
+/**
+ * Walk every subform (lists, improper tails and vector literals) on an explicit stack, reporting whether any
+ * carries a Wave-T12 annotation (xac-prune-node-obl-p).
+ */
+/** @param {readonly unknown[]} stk @param {XacStrset} pa @param {XacStrset} tn @returns {boolean} */
+function xacPruneWalkOblP(stk, pa, tn) {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const e = head(stk);
+    const rem = tail(stk);
+    if (pairp(e)) {
+      if (al_truthy(xacPruneNodeOblP(e, pa, tn))) {
+        return true;
+      } else {
+        return xacPruneWalkOblP(cons(head(e), cons(tail(e), rem)), pa, tn);
+      }
+    } else if (vecp(e)) {
+      return xacPruneWalkOblP(xacPushVecElems(e, al_wrap((al_len(e) - 1n)), rem), pa, tn);
+    } else {
+      return xacPruneWalkOblP(rem, pa, tn);
+    }
+  }
+}
+
+/**
+ * Per-def facts for the obligation fixpoint: (vec base-name mentioned-symbols self-obligated), where a def is
+ * self-obligated when it or any subform carries an own obligation or annotation (xac-prune-walk-obl-p) or it
+ * mentions an obligation-bearing declared type name `tn`.
+ */
+/** @param {readonly unknown[]} defs @param {XacStrset} pa @param {XacStrset} tn @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xacPruneDefInfos(defs, pa, tn, acc) {
+  if ((defs === null)) {
+    return acc;
+  } else {
+    const f = head(defs);
+    const syms = mapKeys(xacPruneScanSyms([f], new Map()));
+    const self = al_or(xacPruneWalkOblP([f], pa, tn), () => xacPruneAnyTnameP(syms, tn));
+    return xacPruneDefInfos(tail(defs), pa, tn, cons([xacPruneDefName(f), syms, self], acc));
+  }
+}
+
+/** One propagation pass: add each def that is self-obligated or mentions an obligated name. Returns (changed . set). */
+/** @param {readonly unknown[]} infos @param {XacStrset} obl @param {boolean} changed @returns {[boolean, XacStrset]} */
+function xacPruneOblPass(infos, obl, changed) {
+  if ((infos === null)) {
+    return cons(changed, obl);
+  } else {
+    const inf = head(infos);
+    const nm = al_at(inf, 0n);
+    if (((!obl.has(nm)) &&
+      (al_truthy(al_at(inf, 2n)) || al_truthy(xacPruneAnyInP(al_at(inf, 1n), obl))))) {
+      return xacPruneOblPass(tail(infos), mapPut(obl, nm, true), true);
+    } else {
+      return xacPruneOblPass(tail(infos), obl, changed);
+    }
+  }
+}
+
+/** Iterate xac-prune-obl-pass to its fixpoint. */
+/** @param {readonly unknown[]} infos @param {XacStrset} obl @returns {XacStrset} */
+function xacPruneOblFix(infos, obl) {
+  const r = xacPruneOblPass(infos, obl, null);
+  if (al_truthy(head(r))) {
+    return xacPruneOblFix(infos, tail(r));
+  } else {
+    return tail(r);
+  }
+}
+
+/** Base names of every def that carries, or reaches by mention, a contract or a derived Wave-T12 obligation. */
+/** @param {readonly unknown[]} forms @returns {XacStrset} */
+function xacPruneObligatedNames(forms) {
+  const td = xacPruneTdecls(forms, cons(new Map(), new Map()));
+  const pa = xacPrunePaFix(head(td), tail(td), new Map());
+  const tn = xacPruneOblTnames(mapKeys(head(td)), pa, tail(td));
+  return xacPruneOblFix(xacPruneDefInfos(xacPruneAllDefs(forms, null), pa, tn, null), new Map());
+}
+
+/**
+ * Is an alias body a refinement `(base binder pred)` over a scalar base or a refined alias in `ra` (with a
+ * comparison/logical predicate head), or a plain rename of a refined alias?
+ */
+/** @param {unknown} b @param {XacStrset} ra @returns {boolean} */
+function xacRefinedAliasBodyP(b, ra) {
+  if (symbolp(b)) {
+    return al_bool(ra.has(xacSymBaseName(b)));
+  } else if ((pairp(b) && (xacProperListLenLoop(b, 0n) === 3n) && symbolp(head(b)) && symbolp(head(tail(b))))) {
+    const h = xacUnbangStr(head(b));
+    return (
+      (al_equal(h, "i64") ||
+        al_equal(h, "int") ||
+        al_equal(h, "integer") ||
+        al_equal(h, "fixnum") ||
+        al_equal(h, "num") ||
+        al_equal(h, "number") ||
+        al_equal(h, "f64") ||
+        al_equal(h, "float") ||
+        ra.has(xacSymBaseName(head(b))))
+        ? xacRetPredHeadP(nth(2n, b))
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
+/** One pass of the refined-alias fixpoint over the unique aliases outside `others`. Returns (changed . ra). */
+/** @param {readonly string[]} names @param {ReadonlyMap<string, unknown>} al @param {XacStrset} others @param {XacStrset} ra @param {boolean} changed @returns {[boolean, XacStrset]} */
+function xacRaPass(names, al, others, ra, changed) {
+  if ((names === null)) {
+    return cons(changed, ra);
+  } else if (((!ra.has(head(names))) &&
+    (!others.has(head(names))) &&
+    al_truthy(xacRefinedAliasBodyP(al.get(head(names)), ra)))) {
+    return xacRaPass(tail(names), al, others, mapPut(ra, head(names), true), true);
+  } else {
+    return xacRaPass(tail(names), al, others, ra, changed);
+  }
+}
+
+/** Iterate xac-ra-pass to its fixpoint. */
+/** @param {ReadonlyMap<string, unknown>} al @param {XacStrset} others @param {XacStrset} ra @returns {XacStrset} */
+function xacRaFix(al, others, ra) {
+  const r = xacRaPass(mapKeys(al), al, others, ra, null);
+  if (al_truthy(head(r))) {
+    return xacRaFix(al, others, tail(r));
+  } else {
+    return tail(r);
+  }
+}
+
+/**
+ * Base names of the uniquely declared refined type aliases of a program (`(type Port (i64 p (>= p 1)))`,
+ * chains of them, and renames of them), whose uses synthesize contracts the verifiers report as specs.
+ */
+/** @param {unknown} forms @returns {XacStrset} */
+function xacRefinedAliasNames(forms) {
+  const td = xacPruneTdecls(forms, cons(new Map(), new Map()));
+  return xacRaFix(head(td), tail(td), new Map());
+}
+
+/** Does some `(name type)` parameter of a def use a refined alias in `ra` as its type? */
+/** @param {unknown} ps @param {XacStrset} ra @returns {boolean} */
+function xacParamsAliasP(ps, ra) {
+  if ((!pairp(ps))) {
+    return null;
+  } else if ((pairp(head(ps)) &&
+    pairp(tail(head(ps))) &&
+    symbolp(head(tail(head(ps)))) &&
+    ra.has(xacSymBaseName(head(tail(head(ps))))))) {
+    return true;
+  } else {
+    return xacParamsAliasP(tail(ps), ra);
+  }
+}
+
+/**
+ * Does def `f` declare a refined alias (`ra`) as its return type or, when `params` is set, as a parameter
+ * type? The counters add such defs so a verifier that silently drops their synthesized contract is caught.
+ */
+/** @param {unknown} f @param {XacStrset} ra @param {boolean} params @returns {boolean} */
+function xacDefAliasRefinedP(f, ra, params) {
+  return (
+    (!(xacPruneDefName(f) === null))
+      ? (() => {
+        const after = tail(tail(tail(f)));
+        return al_or(
+          (
+            pairp(after)
+              ? (
+                al_truthy(xacArrowSymP(head(after)))
+                  ? (
+                    pairp(tail(after)) &&
+                    (symbolp(head(tail(after))) && al_bool(ra.has(xacSymBaseName(head(tail(after))))))
+                  )
+                  : null
+              )
+              : null
+          ),
+          () => (al_truthy(params) ? xacParamsAliasP(nth(2n, f), ra) : null)
+        );
+      })()
+      : null
+  );
+}
+
+/** Is a top-level form a `(module NAME ...)` bundled from an imported library (a member of `libs`)? */
+/** @param {unknown} f @param {XacStrset} libs @returns {boolean} */
+function xacPruneLibModP(f, libs) {
+  return (
+    pairp(f) &&
+    (
+      al_eq(head(f), sym("module")) &&
+      (pairp(tail(f)) && (symbolp(head(tail(f))) && al_bool(libs.has(al_str(head(tail(f)))))))
+    )
+  );
+}
+
+/**
+ * Is `f` prunable in its module: a contract-free def that, outside library modules, also carries no derived
+ * obligation (its base name is not in the obligated-name set `obl`)?
+ * Under both rules a def using a refined alias in its signature stays, like an inline refinement, so the
+ * anti-skip counters (which count such defs) never exceed what the verifiers see.
+ */
+/** @param {unknown} f @param {boolean} lib @param {XacStrset} obl @param {XacStrset} ra @returns {boolean} */
+function xacPruneCandInP(f, lib, obl, ra) {
+  return (
+    al_truthy(xacPruneCandidateP(f))
+      ? (
+        (!(al_truthy(xacDefAliasRefinedP(f, ra, true))))
+          ? (al_truthy(lib) ? lib : al_bool((!obl.has(xacPruneDefName(f)))))
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Split top-level forms into (candidates . roots): candidates are the prunable defs directly inside
+ * (module ...) forms (xac-prune-cand-in-p); roots are every other form (module export lists excluded).
+ */
+/** @param {readonly unknown[]} forms @param {XacStrset} libs @param {XacStrset} obl @param {XacStrset} ra @param {readonly unknown[]} cands @param {readonly unknown[]} roots @returns {[readonly unknown[], readonly unknown[]]} */
+function xacPruneSplitLoop(forms, libs, obl, ra, cands, roots) {
   if ((forms === null)) {
     return cons(cands, roots);
   } else {
     const f = head(forms);
     if ((pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f)))) {
-      const sub = xacPruneSplitBody(tail(tail(f)), cands, roots);
-      return xacPruneSplitLoop(tail(forms), head(sub), tail(sub));
+      const sub = xacPruneSplitBody(tail(tail(f)), xacPruneLibModP(f, libs), obl, ra, cands, roots);
+      return xacPruneSplitLoop(tail(forms), libs, obl, ra, head(sub), tail(sub));
     } else {
-      return xacPruneSplitLoop(tail(forms), cands, cons(f, roots));
+      return xacPruneSplitLoop(tail(forms), libs, obl, ra, cands, cons(f, roots));
     }
   }
 }
 
 /** Classify the forms of one module body for xac-prune-split-loop. */
-/** @param {unknown} body @param {readonly unknown[]} cands @param {readonly unknown[]} roots @returns {[readonly unknown[], readonly unknown[]]} */
-function xacPruneSplitBody(body, cands, roots) {
+/** @param {unknown} body @param {boolean} lib @param {XacStrset} obl @param {XacStrset} ra @param {readonly unknown[]} cands @param {readonly unknown[]} roots @returns {[readonly unknown[], readonly unknown[]]} */
+function xacPruneSplitBody(body, lib, obl, ra, cands, roots) {
   if ((!pairp(body))) {
     return cons(cands, roots);
-  } else if (al_truthy(xacPruneCandidateP(head(body)))) {
-    return xacPruneSplitBody(tail(body), cons(head(body), cands), roots);
+  } else if (al_truthy(xacPruneCandInP(head(body), lib, obl, ra))) {
+    return xacPruneSplitBody(tail(body), lib, obl, ra, cons(head(body), cands), roots);
   } else if ((pairp(head(body)) && al_eq(head(head(body)), sym("export")))) {
-    return xacPruneSplitBody(tail(body), cands, roots);
+    return xacPruneSplitBody(tail(body), lib, obl, ra, cands, roots);
   } else {
-    return xacPruneSplitBody(tail(body), cands, cons(head(body), roots));
+    return xacPruneSplitBody(tail(body), lib, obl, ra, cands, cons(head(body), roots));
   }
 }
 
@@ -1464,30 +2139,37 @@ function xacPruneExportSyms(xs, dropped, acc) {
 }
 
 /** Rewrite one module body, dropping pruned candidate defs and their export entries. */
-/** @param {unknown} body @param {XacStrset} kept @param {XacStrset} dropped @param {readonly unknown[]} acc @returns {readonly unknown[]} */
-function xacPruneBody(body, kept, dropped, acc) {
+/** @param {unknown} body @param {boolean} lib @param {XacStrset} obl @param {XacStrset} ra @param {XacStrset} kept @param {XacStrset} dropped @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xacPruneBody(body, lib, obl, ra, kept, dropped, acc) {
   if ((!pairp(body))) {
     return reverse(acc);
-  } else if ((al_truthy(xacPruneCandidateP(head(body))) && (!kept.has(xacPruneDefName(head(body)))))) {
-    return xacPruneBody(tail(body), kept, dropped, acc);
+  } else if ((al_truthy(xacPruneCandInP(head(body), lib, obl, ra)) &&
+    (!kept.has(xacPruneDefName(head(body)))))) {
+    return xacPruneBody(tail(body), lib, obl, ra, kept, dropped, acc);
   } else if ((pairp(head(body)) && al_eq(head(head(body)), sym("export")))) {
-    return xacPruneBody(tail(body), kept, dropped, cons(cons(sym("export"), xacPruneExportSyms(tail(head(body)), dropped, null)), acc));
+    return xacPruneBody(tail(body), lib, obl, ra, kept, dropped, cons(cons(sym("export"), xacPruneExportSyms(tail(head(body)), dropped, null)), acc));
   } else {
-    return xacPruneBody(tail(body), kept, dropped, cons(head(body), acc));
+    return xacPruneBody(tail(body), lib, obl, ra, kept, dropped, cons(head(body), acc));
   }
 }
 
 /** Rewrite top-level forms with every module body pruned. */
-/** @param {readonly unknown[]} forms @param {XacStrset} kept @param {XacStrset} dropped @param {readonly unknown[]} acc @returns {readonly unknown[]} */
-function xacPruneFormsLoop(forms, kept, dropped, acc) {
+/** @param {readonly unknown[]} forms @param {XacStrset} libs @param {XacStrset} obl @param {XacStrset} ra @param {XacStrset} kept @param {XacStrset} dropped @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xacPruneFormsLoop(forms, libs, obl, ra, kept, dropped, acc) {
   if ((forms === null)) {
     return reverse(acc);
   } else {
     const f = head(forms);
-    return xacPruneFormsLoop(tail(forms), kept, dropped, cons(
+    return xacPruneFormsLoop(tail(forms), libs, obl, ra, kept, dropped, cons(
       (
         (pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f)))
-          ? cons(sym("module"), cons(head(tail(f)), xacPruneBody(tail(tail(f)), kept, dropped, null)))
+          ? cons(
+            sym("module"),
+            cons(
+              head(tail(f)),
+              xacPruneBody(tail(tail(f)), xacPruneLibModP(f, libs), obl, ra, kept, dropped, null)
+            )
+          )
           : f
       ),
       acc
@@ -1507,10 +2189,12 @@ function xacPruneDropped(names, kept, acc) {
   }
 }
 
-/** Prune a parsed program: returns (cons pruned-forms dropped-count). */
-/** @param {readonly unknown[]} forms @returns {[readonly unknown[], bigint]} */
-function xacPruneVerifyForms(forms) {
-  const sp = xacPruneSplitLoop(forms, null, null);
+/** Prune a parsed program whose library modules are `libs`: returns (cons pruned-forms dropped-count). */
+/** @param {readonly unknown[]} forms @param {XacStrset} libs @returns {[readonly unknown[], bigint]} */
+function xacPruneVerifyForms(forms, libs) {
+  const obl = xacPruneObligatedNames(forms);
+  const ra = xacRefinedAliasNames(forms);
+  const sp = xacPruneSplitLoop(forms, libs, obl, ra, null, null);
   const cands = head(sp);
   const names0 = xacPruneScanSyms(tail(sp), new Map());
   const kept = xacPruneFix(cands, new Map(), names0);
@@ -1518,21 +2202,120 @@ function xacPruneVerifyForms(forms) {
   if ((mapKeys(dropped) === null)) {
     return cons(forms, 0n);
   } else {
-    return cons(xacPruneFormsLoop(forms, kept, dropped, null), al_len(mapKeys(dropped)));
+    return cons(xacPruneFormsLoop(forms, libs, obl, ra, kept, dropped, null), al_len(mapKeys(dropped)));
+  }
+}
+
+/** Library module names: declared in the bundle, imported by some bundled form, and not declared in the entry. */
+/** @param {readonly string[]} mods @param {XacStrset} entryMods @param {XacStrset} imported @param {XacStrset} acc @returns {XacStrset} */
+function xacPruneLibFilter(mods, entryMods, imported, acc) {
+  if ((mods === null)) {
+    return acc;
+  } else if ((imported.has(head(mods)) && (!entryMods.has(head(mods))))) {
+    return xacPruneLibFilter(tail(mods), entryMods, imported, mapPut(acc, head(mods), true));
+  } else {
+    return xacPruneLibFilter(tail(mods), entryMods, imported, acc);
+  }
+}
+
+/** Set of the strings in a list. */
+/** @param {readonly string[]} xs @param {XacStrset} acc @returns {XacStrset} */
+function xacPruneStrSet(xs, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return xacPruneStrSet(tail(xs), mapPut(acc, head(xs), true));
   }
 }
 
 /**
- * Write the pruned extractor input next to `src` (or return `src` unchanged when nothing is pruned),
- * failing closed unless the pruned program round-trips through the reader.
+ * The exact text the bundler appends for an entry file `raw`: a shebang line blanked to a newline and a
+ * final newline added when missing (mirrors xac-concat-pair-contents-loop).
  */
-/** @param {string} src @param {string} dir @param {string} tag @caps !fs @returns {XacResult<unknown>} */
-function xacPruneVerifyFile(src, dir, tag) {
+/** @param {string} raw @returns {string} */
+function xacPruneEntryPart(raw) {
+  const n = al_len(raw);
+  const sb = xacSkipShebang(raw, n);
+  const txt = ((sb > 0n) ? ("\n" + al_sub(raw, sb, n)) : raw);
+  const tn = al_len(txt);
+  if (((tn > 0n) && (al_at(txt, al_wrap((tn - 1n))) === 10n))) {
+    return txt;
+  } else {
+    return (txt + "\n");
+  }
+}
+
+/**
+ * Library module names from the bundle text and the entry part it ends with: declared in the bundle,
+ * imported by some bundled form, and not declared by the entry part. Empty when either side fails to parse.
+ */
+/** @param {string} btxt @param {string} part @returns {XacStrset} */
+function xacPruneLibModsText(btxt, part) {
+  const er = xacParseLisp(part);
+  const br = xacParseLisp(btxt);
+  const es = (al_truthy(head(er)) ? xacScanAstModsImports(tail(er)) : cons(null, null));
+  const bs = (al_truthy(head(br)) ? xacScanAstModsImports(tail(br)) : cons(null, null));
+  if ((al_truthy(head(es)) && al_truthy(head(bs)))) {
+    return xacPruneLibFilter(mapKeys(al_at(tail(bs), 0n)), al_at(tail(es), 0n), xacPruneStrSet(al_at(tail(bs), 1n), new Map()), new Map());
+  } else {
+    return new Map();
+  }
+}
+
+/**
+ * Names of the modules a bundled verification input took from imported library files. `bundle` is the
+ * private staged bundle and `entry-raw` the entry source the bundler held in memory when it wrote that
+ * bundle (slot 3 of its record), so no re-read of the entry file is involved. A bundle that does not end
+ * with the entry part, an unreadable bundle, or a parse failure yields the empty set (no module is treated
+ * as a library; every module gets the obligation-aware rule).
+ */
+/** @param {string} bundle @param {unknown} entryRaw @caps (!fs-ro !try) @returns {XacStrset} */
+function xacPruneLibMods(bundle, entryRaw) {
+  const rb = xaTry(
+    (() => {
+      return readFile(bundle);
+    })
+  );
+  if ((al_eq(al_at(rb, 0n), sym("ok")) && stringp(al_at(rb, 1n)) && stringp(entryRaw))) {
+    const btxt = al_at(rb, 1n);
+    const part = xacPruneEntryPart(entryRaw);
+    const lb = al_len(btxt);
+    const lp = al_len(part);
+    if (((lb >= lp) && al_equal(al_sub(btxt, al_wrap((lb - lp)), lb), part))) {
+      return xacPruneLibModsText(btxt, part);
+    } else {
+      return new Map();
+    }
+  } else {
+    return new Map();
+  }
+}
+
+/**
+ * Library module names for a verify run: empty for a self-contained entry (no bundle record), otherwise
+ * xac-prune-lib-mods over the staged bundle and the bundler's in-memory entry text.
+ */
+/** @param {string} bundle @param {unknown} bpair @caps (!fs-ro !try) @returns {XacStrset} */
+function xacVerifyLibMods(bundle, bpair) {
+  if ((pairp(bpair) && vecp(head(bpair)) && (al_len(head(bpair)) >= 4n))) {
+    return xacPruneLibMods(bundle, al_at(head(bpair), 3n));
+  } else {
+    return new Map();
+  }
+}
+
+/**
+ * Write the pruned extractor input next to `src` (or return `src` unchanged when nothing is pruned), with
+ * `libs` the library module names (xac-prune-lib-mods), failing closed unless the pruned program
+ * round-trips through the reader.
+ */
+/** @param {string} src @param {XacStrset} libs @param {string} dir @param {string} tag @caps !fs @returns {XacResult<unknown>} */
+function xacPruneVerifyFile(src, libs, dir, tag) {
   return xacLetOkWith(
     e(cons(null, ("parse error in " + src + ": " + e))),
     forms(xacParseLisp(readFile(src)))(),
     (() => {
-      const pr = xacPruneVerifyForms(forms);
+      const pr = xacPruneVerifyForms(forms, libs);
       if ((tail(pr) === 0n)) {
         return cons(true, src);
       } else {
@@ -1588,8 +2371,8 @@ function xacVerifyRuntimeSource(source, dir) {
 }
 
 /** Count functions with any contract/refinement and top-level law declarations across a parsed program. */
-/** @param {readonly unknown[]} forms @param {bigint} sAcc @param {bigint} lAcc @param {unknown} curMod @param {XacStrintmap} baseTmap @param {XacStrintmap} tmap @param {XacOpts} mexps @param {XacModtypemap} mtyps @returns {[bigint, bigint]} */
-function xacCountNativeLoop(forms, sAcc, lAcc, curMod, baseTmap, tmap, mexps, mtyps) {
+/** @param {readonly unknown[]} forms @param {bigint} sAcc @param {bigint} lAcc @param {unknown} curMod @param {XacStrintmap} baseTmap @param {XacStrintmap} tmap @param {XacOpts} mexps @param {XacModtypemap} mtyps @param {XacStrset} ra @returns {[bigint, bigint]} */
+function xacCountNativeLoop(forms, sAcc, lAcc, curMod, baseTmap, tmap, mexps, mtyps, ra) {
   if ((forms === null)) {
     return cons(sAcc, lAcc);
   } else {
@@ -1604,21 +2387,25 @@ function xacCountNativeLoop(forms, sAcc, lAcc, curMod, baseTmap, tmap, mexps, mt
       const mt = mtyps.get(mname);
       const modT0 = ((mt === null) ? baseTmap : xacBindImportedTkeys(mapKeys(mt), mname, null, true, baseTmap));
       const modT = xacResolveImpTmapLoop(tail(tail(f)), mname, modT0, mexps, mtyps);
-      const sub = xacCountNativeLoop(tail(tail(f)), 0n, 0n, mname, modT, modT, mexps, mtyps);
-      return xacCountNativeLoop(rem, (sAcc + head(sub)), (lAcc + tail(sub)), curMod, baseTmap, tmap, mexps, mtyps);
+      const sub = xacCountNativeLoop(tail(tail(f)), 0n, 0n, mname, modT, modT, mexps, mtyps, ra);
+      return xacCountNativeLoop(rem, (sAcc + head(sub)), (lAcc + tail(sub)), curMod, baseTmap, tmap, mexps, mtyps, ra);
     } else if ((pairp(f) && al_eq(head(f), sym("import")))) {
       const nt = xacApplyImpTypes(f, curMod, tmap, mexps, mtyps);
-      return xacCountNativeLoop(rem, sAcc, lAcc, curMod, baseTmap, nt, mexps, mtyps);
+      return xacCountNativeLoop(rem, sAcc, lAcc, curMod, baseTmap, nt, mexps, mtyps, ra);
     } else if (al_truthy(xacIsLawFormP(f))) {
-      return xacCountNativeLoop(rem, sAcc, (lAcc + 1n), curMod, baseTmap, tmap, mexps, mtyps);
+      return xacCountNativeLoop(rem, sAcc, (lAcc + 1n), curMod, baseTmap, tmap, mexps, mtyps, ra);
     } else if (al_truthy(xacIsImplFormP(f))) {
-      const sub = xacCountNativeLoop(xacImplClauses(f), 0n, 0n, curMod, baseTmap, tmap, mexps, mtyps);
-      return xacCountNativeLoop(rem, (sAcc + head(sub)), (lAcc + tail(sub)), curMod, baseTmap, tmap, mexps, mtyps);
+      const sub = xacCountNativeLoop(xacImplClauses(f), 0n, 0n, curMod, baseTmap, tmap, mexps, mtyps, ra);
+      return xacCountNativeLoop(rem, (sAcc + head(sub)), (lAcc + tail(sub)), curMod, baseTmap, tmap, mexps, mtyps, ra);
     } else if (al_truthy(xacIsTraitFormP(f))) {
-      const sub = xacCountNativeLoop(xacTraitClauses(f), 0n, 0n, curMod, baseTmap, tmap, mexps, mtyps);
-      return xacCountNativeLoop(rem, (sAcc + head(sub)), (lAcc + tail(sub)), curMod, baseTmap, tmap, mexps, mtyps);
+      const sub = xacCountNativeLoop(xacTraitClauses(f), 0n, 0n, curMod, baseTmap, tmap, mexps, mtyps, ra);
+      return xacCountNativeLoop(rem, (sAcc + head(sub)), (lAcc + tail(sub)), curMod, baseTmap, tmap, mexps, mtyps, ra);
     } else {
-      return xacCountNativeLoop(rem, (al_truthy(xacDefunHasAnyContractWith(f, tmap)) ? (sAcc + 1n) : sAcc), lAcc, curMod, baseTmap, tmap, mexps, mtyps);
+      return xacCountNativeLoop(rem, (
+        (al_truthy(xacDefunHasAnyContractWith(f, tmap)) || al_truthy(xacDefAliasRefinedP(f, ra, true)))
+          ? (sAcc + 1n)
+          : sAcc
+      ), lAcc, curMod, baseTmap, tmap, mexps, mtyps, ra);
     }
   }
 }
@@ -1634,7 +2421,10 @@ function xacCountNativeSpecsAndLawsFile(path) {
       const baseT = head(st);
       const mtyps = tail(st);
       const topT = xacResolveImpTmapLoop(forms, null, baseT, new Map(), mtyps);
-      return cons(true, xacCountNativeLoop(forms, 0n, 0n, null, baseT, topT, new Map(), mtyps));
+      return cons(
+        true,
+        xacCountNativeLoop(forms, 0n, 0n, null, baseT, topT, new Map(), mtyps, xacRefinedAliasNames(forms))
+      );
     })()
   );
 }
@@ -2398,14 +3188,14 @@ function xacEmitVerifyOk(opts, path, source, contracts, theorems, optThms, leanL
 }
 
 /** Extract the (module-helper-pruned) source via alien-lean, check forbidden tokens and theorem counts, append #print axioms, and run the Lean 4 kernel. */
-/** @param {XacOpts} opts @param {string} fileP @param {string} leanBin @param {string} leanExe @param {string} workSrc @param {bigint} contractsCnt @param {bigint} lawsCnt @param {bigint} optThms @param {bigint} t0 @param {boolean} emitOk @caps (!io !fs !exec !try) @returns {bigint} */
-function xacVerifyLeanKernel(opts, fileP, leanBin, leanExe, workSrc, contractsCnt, lawsCnt, optThms, t0, emitOk) {
+/** @param {XacOpts} opts @param {string} fileP @param {string} leanBin @param {string} leanExe @param {string} workSrc @param {XacStrset} libs @param {bigint} contractsCnt @param {bigint} lawsCnt @param {bigint} optThms @param {bigint} t0 @param {boolean} emitOk @caps (!io !fs !exec !try) @returns {bigint} */
+function xacVerifyLeanKernel(opts, fileP, leanBin, leanExe, workSrc, libs, contractsCnt, lawsCnt, optThms, t0, emitOk) {
   return xacLetOkWith(
     e(xacErrOpts(opts, "verify", e, 1n, t0)),
     leanDir(xacMktempDir("xa_ver_lean"))(),
     (() => {
       const tmpLean = xacPathJoin(leanDir, "verify.lean");
-      const pr = xacPruneVerifyFile(workSrc, leanDir, "lean_input");
+      const pr = xacPruneVerifyFile(workSrc, libs, leanDir, "lean_input");
       const exGen = (
         al_truthy(head(pr))
           ? sysExec([leanBin, "--file", tail(pr), "--out", tmpLean, "--stats"], "")
@@ -2522,8 +3312,8 @@ function xacVerifyLeanKernel(opts, fileP, leanBin, leanExe, workSrc, contractsCn
 }
 
 /** Project out proof laws, pure-compile with --caps none, and run Lean 4 kernel verification on a snapshot. */
-/** @param {XacOpts} opts @param {string} compiler @param {string} leanBin @param {string} leanExe @param {string} source @param {string} label @param {string} dir @param {bigint} contractsCnt @param {bigint} optThms @param {bigint} t0 @param {boolean} emitOk @caps (!io !fs !exec !try) @returns {bigint} */
-function xacVerifyFile(opts, compiler, leanBin, leanExe, source, label, dir, contractsCnt, optThms, t0, emitOk) {
+/** @param {XacOpts} opts @param {string} compiler @param {string} leanBin @param {string} leanExe @param {string} source @param {XacStrset} libs @param {string} label @param {string} dir @param {bigint} contractsCnt @param {bigint} optThms @param {bigint} t0 @param {boolean} emitOk @caps (!io !fs !exec !try) @returns {bigint} */
+function xacVerifyFile(opts, compiler, leanBin, leanExe, source, libs, label, dir, contractsCnt, optThms, t0, emitOk) {
   return xacLetOkWith(
     e(xacErrOpts(opts, "verify", e, 1n, t0)),
     (runtimeSource(xacVerifyRuntimeSource(source, dir)))(),
@@ -2542,15 +3332,15 @@ function xacVerifyFile(opts, compiler, leanBin, leanExe, source, label, dir, con
           t0
         );
       } else {
-        return xacVerifyLeanKernel(opts, label, leanBin, leanExe, source, contractsCnt, tail(runtimeSource), optThms, t0, emitOk);
+        return xacVerifyLeanKernel(opts, label, leanBin, leanExe, source, libs, contractsCnt, tail(runtimeSource), optThms, t0, emitOk);
       }
     })()
   );
 }
 
 /** Snapshot input source, count contracts, and run --verify (certifying alien-opt + both optimized and original snapshots if --opt). */
-/** @param {XacOpts} opts @param {string} selfDir @param {string} compiler @param {string} leanBin @param {string} leanExe @param {string} srcFile @param {string} origLabel @param {string} dir @param {bigint} t0 @caps (!io !fs !exec !try) @returns {bigint} */
-function xacVerifySnapshot(opts, selfDir, compiler, leanBin, leanExe, srcFile, origLabel, dir, t0) {
+/** @param {XacOpts} opts @param {string} selfDir @param {string} compiler @param {string} leanBin @param {string} leanExe @param {string} srcFile @param {XacStrset} libs @param {string} origLabel @param {string} dir @param {bigint} t0 @caps (!io !fs !exec !try) @returns {bigint} */
+function xacVerifySnapshot(opts, selfDir, compiler, leanBin, leanExe, srcFile, libs, origLabel, dir, t0) {
   const source = xacPathJoin(dir, "source.aln");
   const _ = writeFile(source, readFile(srcFile));
   return xacLetOkWith(
@@ -2558,7 +3348,7 @@ function xacVerifySnapshot(opts, selfDir, compiler, leanBin, leanExe, srcFile, o
     contractsCnt(xacCountContractsFile(source))(),
     (
       (opts.get("opt") === null)
-        ? xacVerifyFile(opts, compiler, leanBin, leanExe, source, origLabel, dir, contractsCnt, 0n, t0, true)
+        ? xacVerifyFile(opts, compiler, leanBin, leanExe, source, libs, origLabel, dir, contractsCnt, 0n, t0, true)
         : xacLetOkWith(
           e(xacErrOpts(opts, "verify", e, 1n, t0)),
           (optInfo(xacRunOptForVerify(opts, selfDir, source)))(),
@@ -2574,10 +3364,10 @@ function xacVerifySnapshot(opts, selfDir, compiler, leanBin, leanExe, srcFile, o
               ),
               (optThms(xacVerifyOptCert(leanExe, head(optPair), selfDir, optRw)))(),
               (() => {
-                const rc = xacVerifyFile(opts, compiler, leanBin, leanExe, tail(optPair), origLabel, dir, contractsCnt, optThms, t0, null);
+                const rc = xacVerifyFile(opts, compiler, leanBin, leanExe, tail(optPair), libs, origLabel, dir, contractsCnt, optThms, t0, null);
                 xacCleanupOptPair(optPair);
                 if ((rc === 0n)) {
-                  return xacVerifyFile(opts, compiler, leanBin, leanExe, source, origLabel, dir, contractsCnt, optThms, t0, true);
+                  return xacVerifyFile(opts, compiler, leanBin, leanExe, source, libs, origLabel, dir, contractsCnt, optThms, t0, true);
                 } else {
                   return rc;
                 }
@@ -2717,8 +3507,8 @@ function xacEmitVerifyNativeOk(opts, path, source, contracts, specs, laws, vcs, 
 }
 
 /** Pure-compile projected runtime source with --caps none and invoke alien-verify on the module-helper-pruned source, checking spec/law/VC/cert counts. */
-/** @param {XacOpts} opts @param {string} compiler @param {string} verifyBin @param {string} source @param {string} label @param {string} dir @param {bigint} contractsCnt @param {bigint} lawsCnt @param {bigint} optRw @param {bigint} optCerts @param {bigint} t0 @param {boolean} emitOk @caps (!io !fs !exec !try) @returns {bigint} */
-function xacVerifyNativeFile(opts, compiler, verifyBin, source, label, dir, contractsCnt, lawsCnt, optRw, optCerts, t0, emitOk) {
+/** @param {XacOpts} opts @param {string} compiler @param {string} verifyBin @param {string} source @param {XacStrset} libs @param {string} label @param {string} dir @param {bigint} contractsCnt @param {bigint} lawsCnt @param {bigint} optRw @param {bigint} optCerts @param {bigint} t0 @param {boolean} emitOk @caps (!io !fs !exec !try) @returns {bigint} */
+function xacVerifyNativeFile(opts, compiler, verifyBin, source, libs, label, dir, contractsCnt, lawsCnt, optRw, optCerts, t0, emitOk) {
   return xacLetOkWith(
     e(xacErrOpts(opts, "verify-native", e, 1n, t0)),
     (runtimeSource(xacVerifyRuntimeSource(source, dir)))(),
@@ -2737,7 +3527,7 @@ function xacVerifyNativeFile(opts, compiler, verifyBin, source, label, dir, cont
           t0
         );
       } else {
-        const pr = xacPruneVerifyFile(source, dir, "native_input");
+        const pr = xacPruneVerifyFile(source, libs, dir, "native_input");
         const exV = (
           al_truthy(head(pr))
             ? sysExec([verifyBin, "--file", tail(pr), "--stats"], "")
@@ -2790,8 +3580,8 @@ function xacVerifyNativeFile(opts, compiler, verifyBin, source, label, dir, cont
 }
 
 /** Snapshot input source, count specs/laws, and run native certification (verifying both optimized and original when --opt is set). */
-/** @param {XacOpts} opts @param {string} selfDir @param {string} compiler @param {string} verifyBin @param {string} srcFile @param {string} origLabel @param {string} dir @param {bigint} t0 @caps (!io !fs !exec !try) @returns {bigint} */
-function xacVerifyNativeSnapshot(opts, selfDir, compiler, verifyBin, srcFile, origLabel, dir, t0) {
+/** @param {XacOpts} opts @param {string} selfDir @param {string} compiler @param {string} verifyBin @param {string} srcFile @param {XacStrset} libs @param {string} origLabel @param {string} dir @param {bigint} t0 @caps (!io !fs !exec !try) @returns {bigint} */
+function xacVerifyNativeSnapshot(opts, selfDir, compiler, verifyBin, srcFile, libs, origLabel, dir, t0) {
   const source = xacPathJoin(dir, "source.aln");
   const _ = writeFile(source, readFile(srcFile));
   return xacLetOkWith(
@@ -2801,7 +3591,7 @@ function xacVerifyNativeSnapshot(opts, selfDir, compiler, verifyBin, srcFile, or
       const contractsCnt = head(counts);
       const lawsCnt = tail(counts);
       if ((opts.get("opt") === null)) {
-        return xacVerifyNativeFile(opts, compiler, verifyBin, source, origLabel, dir, contractsCnt, lawsCnt, 0n, 0n, t0, true);
+        return xacVerifyNativeFile(opts, compiler, verifyBin, source, libs, origLabel, dir, contractsCnt, lawsCnt, 0n, 0n, t0, true);
       } else {
         return xacLetOkWith(
           e(xacErrOpts(opts, "verify-native", e, 1n, t0)),
@@ -2810,10 +3600,10 @@ function xacVerifyNativeSnapshot(opts, selfDir, compiler, verifyBin, srcFile, or
             const optPair = al_at(optInfo, 0n);
             const optRw = al_at(optInfo, 1n);
             const optCerts = al_at(optInfo, 2n);
-            const rc = xacVerifyNativeFile(opts, compiler, verifyBin, tail(optPair), origLabel, dir, contractsCnt, lawsCnt, optRw, optCerts, t0, null);
+            const rc = xacVerifyNativeFile(opts, compiler, verifyBin, tail(optPair), libs, origLabel, dir, contractsCnt, lawsCnt, optRw, optCerts, t0, null);
             xacCleanupOptPair(optPair);
             if ((rc === 0n)) {
-              return xacVerifyNativeFile(opts, compiler, verifyBin, source, origLabel, dir, contractsCnt, lawsCnt, optRw, optCerts, t0, true);
+              return xacVerifyNativeFile(opts, compiler, verifyBin, source, libs, origLabel, dir, contractsCnt, lawsCnt, optRw, optCerts, t0, true);
             } else {
               return rc;
             }
@@ -2947,7 +3737,7 @@ function xacDoVerifyNative(opts, selfDir, t0) {
             td(xacMktempDir("xa_verify_nat"))
           ),
           (() => {
-            const rc = xacVerifyNativeSnapshot(opts, selfDir, compiler, verifyBin, workSrc, xacOrigLabel(opts, "file"), td, t0);
+            const rc = xacVerifyNativeSnapshot(opts, selfDir, compiler, verifyBin, workSrc, xacVerifyLibMods(workSrc0, bpair), xacOrigLabel(opts, "file"), td, t0);
             xacRmTempDir(td);
             xacCleanupMac(mpair);
             xacCleanupBundle(bpair);
@@ -3032,7 +3822,7 @@ function xacDoVerify(opts, selfDir, t0) {
                   ),
                   td(xacMktempDir("xa_verify"))(),
                   (() => {
-                    const rc = xacVerifySnapshot(opts, selfDir, compiler, leanBin, leanExe, workSrc, xacOrigLabel(opts, "file"), td, t0);
+                    const rc = xacVerifySnapshot(opts, selfDir, compiler, leanBin, leanExe, workSrc, xacVerifyLibMods(workSrc0, bpair), xacOrigLabel(opts, "file"), td, t0);
                     xacRmTempDir(td);
                     xacCleanupMac(mpair);
                     xacCleanupBundle(bpair);
