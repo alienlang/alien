@@ -1877,7 +1877,7 @@ pub fn xa_o2_sf_fx_op_p(hn: Val, argc: Val) -> Val {
         ((argc == 1) || (argc == 2))
     } else {
         if (argc == 2) {
-            xa_str_in(hn, "fx+", "fx*", "fxand", "fxor", "fxxor", "fxshl", "fxshr")
+            xa_str_in(hn, "fx+", "fx*", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "fxmulhi")
         } else {
             None
         }
@@ -1890,7 +1890,10 @@ pub fn xa_o2_sf_small_int_bi_p(hn: Val, argc: Val) -> Val {
         true
     } else {
         if (argc == 2) {
-            xa_str_in(hn, "i32-vec-ref", "u8-vec-ref", "char-code-at", "byte")
+            al_or(
+                xa_word_pure2_p(hn),
+                || xa_str_in(hn, "i32-vec-ref", "u8-vec-ref", "char-code-at", "byte")
+            )
         } else {
             None
         }
@@ -2191,7 +2194,8 @@ pub fn xa_o2_tf_fx_op_p(hn: Val, argc: Val) -> Val {
                 "fxor",
                 "fxxor",
                 "fxshl",
-                "fxshr"
+                "fxshr",
+                "fxmulhi"
             )
         } else {
             None
@@ -2640,41 +2644,44 @@ pub fn xa_o2_cse_bi2_p(hn: Val, args: Val, rtenv: Val, mset: Val, ctxinfo: Val) 
             xa_o2_cse_boxed_struct_or_adt_p(t0, nth(3, ctxinfo))
         }
     } else {
-        xa_str_in(
-            hn,
-            "char-code-at",
-            "byte",
-            "i32-vec-ref",
-            "u8-vec-ref",
-            "map-get",
-            "get",
-            "map-has",
-            "has",
-            "fx+",
-            "fx-",
-            "fx*",
-            "fx/",
-            "fxmod",
-            "fx<",
-            "fx>",
-            "fx<=",
-            "fx>=",
-            "fx=",
-            "fxand",
-            "fxor",
-            "fxxor",
-            "fxshl",
-            "fxshr",
-            "eq",
-            "equal",
-            "<",
-            ">",
-            "<=",
-            ">=",
-            "=",
-            "bytes-skip-ws",
-            "bytes-scan-atom",
-            "bytes-u32-at"
+        al_or(
+            xa_word_pure2_p(hn),
+            || xa_str_in(
+                hn,
+                "char-code-at",
+                "byte",
+                "i32-vec-ref",
+                "u8-vec-ref",
+                "map-get",
+                "get",
+                "map-has",
+                "has",
+                "fx+",
+                "fx-",
+                "fx*",
+                "fx/",
+                "fxmod",
+                "fx<",
+                "fx>",
+                "fx<=",
+                "fx>=",
+                "fx=",
+                "fxand",
+                "fxor",
+                "fxxor",
+                "fxshl",
+                "fxshr",
+                "eq",
+                "equal",
+                "<",
+                ">",
+                "<=",
+                ">=",
+                "=",
+                "bytes-skip-ws",
+                "bytes-scan-atom",
+                "bytes-u32-at"
+            )
         )
     }
 }

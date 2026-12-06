@@ -2715,6 +2715,33 @@ fn xa_air_rt_core_num_part_2() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_b_fxmulhi",
+            vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![sym("wa"), sym("i64"), vec![sym("val->i64"), sym("a")]],
+                    vec![sym("wb"), sym("i64"), vec![sym("val->i64"), sym("b")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), vec![sym("and"), vec![sym("or"), sym("wa"), sym("wb")], 7], 0],
+                    vec![sym("tailcall"), "rt_err_not_num_val"]
+                ],
+                vec![
+                    sym("ret"),
+                    vec![
+                        sym("fix-word"),
+                        vec![sym("and"), vec![sym("shl"), vec![sym("mulh"), sym("wa"), sym("wb")], 1], -8]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_b_numberp",
             vec![vec![sym("x"), sym("val")]],
             sym("->"),

@@ -579,7 +579,7 @@ xa_air_h2l_inst_kind(Op, Args, Facts, KindMap, DataMap) ->
                                                                                                         (Rtn =:= "rt_b_bytes_skip_ws") orelse
                                                                                                         (Rtn =:= "rt_b_bytes_scan_atom") orelse
                                                                                                         (Rtn =:= "rt_b_bytes_find_byte") orelse
-                                                                                                        (Rtn =:= "rt_b_bytes_u32_at") orelse
+                                                                                                        al_truthy(xa_word_rt_fix_p(Rtn)) orelse
                                                                                                         (Rtn =:= "rt_b_bytes_find_byte_in") orelse
                                                                                                         (Rtn =:= "rt_b_bytes_find_json_special") orelse
                                                                                                         (Rtn =:= "rt_b_bytes_skip_json_ws") orelse

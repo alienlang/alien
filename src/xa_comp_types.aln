@@ -1051,7 +1051,7 @@
 
 ;; Recognize the arity of each strbuf append for typing and ownership transfer.
 (def xa-strbuf-update-p (hn argc)
-  (or (and (equal argc 2) (xa-str-in hn "strbuf-push-byte!" "strbuf-push-str!" "strbuf-push-i64!"))
+  (or (and (equal argc 2) (or (xa-str-in hn "strbuf-push-byte!" "strbuf-push-str!" "strbuf-push-i64!") (xa-word-push-p hn)))
       (and (equal argc (if (equal hn "strbuf-push-backref!") 3 4)) (xa-str-in hn "strbuf-push-slice!" "strbuf-push-backref!"))))
 
 ;; Filters builtin signatures by initial byte before checking arity and argument position.
@@ -1064,7 +1064,7 @@
          ((or (and (equal hn "fx-") (or (equal argc 1) (equal argc 2)))
               (and (equal argc 2)
                 (xa-str-in hn "fx+" "fx*" "fx/" "fxmod" "fx<" "fx>" "fx<=" "fx>=" "fx="
-                  "fxand" "fxor" "fxxor" "fxshl" "fxshr"))) 1)
+                  "fxand" "fxor" "fxxor" "fxshl" "fxshr" "fxmulhi"))) 1)
          ((or (and (equal argc 1) (xa-str-in hn "f64sqrt" "f64->int" "f64->str"))
               (and (equal argc 2) (xa-str-in hn "f64+" "f64-" "f64*" "f64/" "f64<" "f64>" "f64="))) "f64")
          ((or (and (equal argc 1) (xa-str-in hn "f64-vec-len" "f64-vec-sum"))
@@ -1091,7 +1091,7 @@
           (cond ((equal idx 0) "strbuf")
                 ((equal hn "strbuf-push-i64!") 0)
                 ((and (equal idx 1) (xa-str-in hn "strbuf-push-str!" "strbuf-push-slice!")) "str")
-                (t 1)))
+                (t (if (xa-word-push-p hn) "int" 1))))
          ((or (and (equal argc 4) (equal hn "bytes-find-byte-in"))
               (and (equal argc 3) (xa-str-in hn "bytes-find-json-special" "bytes-skip-json-ws")))
           (if (equal idx 0) "str" 1))

@@ -198,6 +198,8 @@
     ("strbuf-push-byte!" "rt_b_strbuf_push_byte") ("strbuf-push-str!" "rt_b_strbuf_push_str")
     ("strbuf-push-slice!" "rt_b_strbuf_push_slice") ("strbuf-push-i64!" "rt_b_strbuf_push_i64")
     ("strbuf-push-backref!" "rt_b_strbuf_push_backref")
+    ("strbuf-push-u16!" "rt_b_strbuf_push_u16") ("strbuf-push-u32!" "rt_b_strbuf_push_u32")
+    ("strbuf-push-u56!" "rt_b_strbuf_push_u56") ("strbuf-push-u64!" "rt_b_strbuf_push_u64")
     ("strbuf-clear!" "rt_b_strbuf_clear") ("vec-len" "rt_b_vec_len") ("length" "rt_b_length")
     ("vec-ref" "rt_b_vec_ref") ("vec-set" "rt_b_vec_set")
     (("string-eq-at" "bytes-span-eq") "rt_b_string_eq_at") ("string-join" "rt_b_string_join")
@@ -285,7 +287,7 @@
              (xaire-ok* ((res (xaire-val-is-kind-p (nth 0 vals) k dgen mem)))
                (values t (list (if res t nil)))))))
         (("fx+" "fx-" "fx*" "fx/" "fxmod" "fx<" "fx>" "fx<=" "fx>=" "fx="
-          "fxand" "fxor" "fxxor" "fxshl" "fxshr")
+          "fxand" "fxor" "fxxor" "fxshl" "fxshr" "fxmulhi")
          (xaire-rt-fx bname vals dgen))
         (else
          (let* ((rname (xaire-packed-builtin-label bname 0 nil))

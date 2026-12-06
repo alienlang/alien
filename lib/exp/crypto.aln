@@ -323,34 +323,22 @@
         (b64-encode-loop s alpha pad (fx+ i 3) n (b64-encode-3 s alpha i out))
         (b64-encode-tail s alpha pad i rem out))))
 
-  ;; Encode 21-byte blocks into four 7-byte (56-bit fixnum) words; keep only hot loop values in parameters.
+  ;; Encode 21-byte blocks into four 7-byte words appended with strbuf-push-u56! (no per-word allocation, so one
+  ;; exactly sized buffer serves any input size); keep only hot loop values in parameters.
   (def- b64-enc-fill21 ((s str) (tbl str) (out !strbuf) (i i64) (lim i64)) -> !strbuf
     (if (fx>= i lim) out
       (let* ((q0 (b64-enc-q tbl (bytes-u32-at s i)))
              (q1 (b64-enc-q tbl (bytes-u32-at s (fx+ i 3))))
-             ((out !strbuf) (strbuf-push-slice! out (bytes-u64 (fxor q0 (fxshl (fxand q1 16777215) 32))) 0 7))
+             ((out !strbuf) (strbuf-push-u56! out (fxor q0 (fxshl q1 32))))
              (q2 (b64-enc-q tbl (bytes-u32-at s (fx+ i 6))))
              (q3 (b64-enc-q tbl (bytes-u32-at s (fx+ i 9))))
-             ((out !strbuf)
-              (strbuf-push-slice! out (bytes-u64 (fxor (fxshr q1 24) (fxor (fxshl q2 8) (fxshl (fxand q3 65535) 40)))) 0 7))
+             ((out !strbuf) (strbuf-push-u56! out (fxor (fxshr q1 24) (fxor (fxshl q2 8) (fxshl q3 40)))))
              (q4 (b64-enc-q tbl (bytes-u32-at s (fx+ i 12))))
              (q5 (b64-enc-q tbl (bytes-u32-at s (fx+ i 15))))
-             ((out !strbuf)
-              (strbuf-push-slice! out (bytes-u64 (fxor (fxshr q3 16) (fxor (fxshl q4 16) (fxshl (fxand q5 255) 48)))) 0 7))
+             ((out !strbuf) (strbuf-push-u56! out (fxor (fxshr q3 16) (fxor (fxshl q4 16) (fxshl q5 48)))))
              (q6 (b64-enc-q tbl (bytes-u32-at s (fx+ i 18))))
-             ((out !strbuf) (strbuf-push-slice! out (bytes-u64 (fxor (fxshr q5 8) (fxshl q6 24))) 0 7)))
+             ((out !strbuf) (strbuf-push-u56! out (fxor (fxshr q5 8) (fxshl q6 24)))))
         (b64-enc-fill21 s tbl out (fx+ i 21) lim))))
-
-  ;; Encode s[0..lim) in bounded arena chunks (21000 input -> 28000 output bytes) to keep RSS low, then append tail.
-  (def- b64-enc-chunks ((s str) (alpha str) (pad bool) (tbl str) (i i64) (lim i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i lim)
-      (let ((tail (b64-encode-loop s alpha pad lim n (strbuf-new 28))))
-        (bytes-concat (reverse (if (fx= (len tail) 0) acc (cons tail acc)))))
-      (let* ((nx (fx+ i 21000))
-             (end (if (fx> nx lim) lim nx))
-             (cap (fx* (fx/ (fx- end i) 3) 4))
-             (blk (with-arena (strbuf-to-str (b64-enc-fill21 s tbl (strbuf-new cap) i end)))))
-        (b64-enc-chunks s alpha pad tbl end lim n (cons blk acc)))))
 
   ;; Match bytes-concat's error payload, including its trailing newline, for callers using xa-try.
   (defmacro b64-limit-error ()
@@ -364,14 +352,9 @@
       (cond
         ((fx> size 67108864) (b64-limit-error))
         ((fx< n 22) (b64-encode-loop s alpha pad 0 n (strbuf-new size)))
-        ((fx<= n 4095)
+        (t
          (let ((lim (fx* (fx/ (fx- n 1) 21) 21)))
-           (b64-encode-loop s alpha pad lim n (b64-enc-fill21 s etbl (strbuf-new size) 0 lim))))
-        ((fx<= n 21000)
-         (let ((lim (fx* (fx/ (fx- n 1) 21) 21)))
-           (with-arena (b64-encode-loop s alpha pad lim n (b64-enc-fill21 s etbl (strbuf-new size) 0 lim)))))
-        (t (let ((lim (fx* (fx/ (fx- n 1) 21) 21)))
-             (b64-enc-chunks s alpha pad etbl 0 lim n nil))))))
+           (b64-encode-loop s alpha pad lim n (b64-enc-fill21 s etbl (strbuf-new size) 0 lim)))))))
 
   ;; Decode a 2-sextet tail only when unused bits are zero.
   (def- b64-finish-2 ((a i64) (b i64) (out !strbuf) (err str)) -> (res/Result str str)
@@ -441,20 +424,15 @@
              (p1 (b64-dec-q4 t4 (bytes-u32-at s (fx+ i 4))))
              (p2 (b64-dec-q4 t4 (bytes-u32-at s (fx+ i 8)))))
         (if (fx>= (fxor (fxor p0 p1) p2) 2147483648) nil
-          (let* (((out !strbuf)
-                  (strbuf-push-slice! out (bytes-u64 (fxor p0 (fxor (fxshl p1 24) (fxshl (fxand p2 255) 48)))) 0 7))
+          (let* (((out !strbuf) (strbuf-push-u56! out (fxor p0 (fxor (fxshl p1 24) (fxshl p2 48)))))
                  (p3 (b64-dec-q4 t4 (bytes-u32-at s (fx+ i 12))))
                  (p4 (b64-dec-q4 t4 (bytes-u32-at s (fx+ i 16)))))
             (if (fx>= (fxor p3 p4) 2147483648) nil
-              (let* (((out !strbuf)
-                      (strbuf-push-slice! out
-                        (bytes-u64 (fxor (fxshr p2 8) (fxor (fxshl p3 16) (fxshl (fxand p4 65535) 40)))) 0 7))
+              (let* (((out !strbuf) (strbuf-push-u56! out (fxor (fxshr p2 8) (fxor (fxshl p3 16) (fxshl p4 40)))))
                      (p5 (b64-dec-q4 t4 (bytes-u32-at s (fx+ i 20))))
                      (p6 (b64-dec-q4 t4 (bytes-u32-at s (fx+ i 24)))))
                 (if (fx>= (fxor p5 p6) 2147483648) nil
-                  (b64-dec-chunk28 s t4
-                    (strbuf-push-slice! out
-                      (bytes-u64 (fxor (fxshr p4 16) (fxor (fxshl p5 8) (fxshl p6 32)))) 0 7)
+                  (b64-dec-chunk28 s t4 (strbuf-push-u56! out (fxor (fxshr p4 16) (fxor (fxshl p5 8) (fxshl p6 32))))
                     (fx+ i 28) lim)))))))))
 
   ;; Decode s[0..lim) in arena chunks (first chunk <= 3 KiB for unvalidated input, then 24 KiB chunks).

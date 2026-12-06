@@ -2797,53 +2797,58 @@ func xaO2F64abiGprBiP(hn any, args any, argc any, kenv any, tenv any, ftypes any
 		)
 	} else if alEqual(argc, 2) {
 		return alOr(
-			xaStrIn(
-				hn,
-				"fx+",
-				"fx-",
-				"fx*",
-				"fx/",
-				"fxmod",
-				"fxand",
-				"fxor",
-				"fxxor",
-				"fxshl",
-				"fxshr",
-				"fx<",
-				"fx>",
-				"fx<=",
-				"fx>=",
-				"fx=",
-				"eq",
-				"u8-vec-ref",
-				"i32-vec-ref",
-				"char-code-at",
-				"byte",
-			),
+			xaWordPure2P(hn),
 			func() any {
 				return alOr(
-					alAnd(
-						alEqual(hn, "vec-ref"),
-						func() any {
-							return func() any {
-								at := xaO2F64abiExprTyp(alHead(args), tenv, ftypes, stypes, funs, fn)
-								return xaO2F64abiNonrawVecP(at, stypes, hasraw)
-							}()
-						},
+					xaStrIn(
+						hn,
+						"fx+",
+						"fx-",
+						"fx*",
+						"fx/",
+						"fxmod",
+						"fxand",
+						"fxor",
+						"fxxor",
+						"fxshl",
+						"fxshr",
+						"fx<",
+						"fx>",
+						"fx<=",
+						"fx>=",
+						"fx=",
+						"eq",
+						"u8-vec-ref",
+						"i32-vec-ref",
+						"char-code-at",
+						"byte",
 					),
 					func() any {
-						return alAnd(
-							alEqual(hn, "at"),
+						return alOr(
+							alAnd(
+								alEqual(hn, "vec-ref"),
+								func() any {
+									return func() any {
+										at := xaO2F64abiExprTyp(alHead(args), tenv, ftypes, stypes, funs, fn)
+										return xaO2F64abiNonrawVecP(at, stypes, hasraw)
+									}()
+								},
+							),
 							func() any {
-								return func() any {
-									at := xaO2F64abiExprTyp(alHead(args), tenv, ftypes, stypes, funs, fn)
-									return alOr(
-										xaStrIn(at, "u8-vec", "i32-vec", "str", "slice", "list", "pair"),
-										func() any {
-											return xaO2F64abiNonrawVecP(at, stypes, hasraw)
-										},
-									)
-								}()
+								return alAnd(
+									alEqual(hn, "at"),
+									func() any {
+										return func() any {
+											at := xaO2F64abiExprTyp(alHead(args), tenv, ftypes, stypes, funs, fn)
+											return alOr(
+												xaStrIn(at, "u8-vec", "i32-vec", "str", "slice", "list", "pair"),
+												func() any {
+													return xaO2F64abiNonrawVecP(at, stypes, hasraw)
+												},
+											)
+										}()
+									},
+								)
 							},
 						)
 					},

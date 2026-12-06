@@ -782,13 +782,27 @@ xal_builtin_arity_problem(Hd, Args) ->
             end
     end.
 
-%% Reserve native byte primitives without admitting them to the Lean model (Alien strings can contain arbitrary bytes).
+%% Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
+%% bytes; the word loads, strbuf integer appends and fxmulhi have no AVal definition yet).
 % local
 % -spec xal_unmodeled_bytes_p(atom()) -> boolean().
 xal_unmodeled_bytes_p(Op) ->
-    ((Op =:= 'bytes-find-non-ascii') orelse
-        (Op =:= 'u8-vec-copy-str') orelse
-        (Op =:= 'strbuf-push-backref!')).
+    case (Op =:= 'bytes-find-non-ascii') of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (Op =:= 'u8-vec-copy-str') of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (Op =:= 'strbuf-push-backref!') of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case Op of
+                                AlCase_1 when AlCase_1 =:= 'bytes-u16-at'; AlCase_1 =:= 'bytes-u56-at'; AlCase_1 =:= 'bytes-u16be-at'; AlCase_1 =:= 'bytes-u32be-at'; AlCase_1 =:= fxmulhi; AlCase_1 =:= 'strbuf-push-u16!'; AlCase_1 =:= 'strbuf-push-u32!'; AlCase_1 =:= 'strbuf-push-u56!'; AlCase_1 =:= 'strbuf-push-u64!' -> true;
+                                _ -> nil
+                            end
+                    end
+            end
+    end.
 
 %% Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude.
 xal_pure_builtin_p(Op) ->
@@ -1660,7 +1674,7 @@ xal_check_pure_regular_call(Hd, Expr, Bnd, Rem, Ctx, Allowed, Effects, Vmap, Tma
     case ((not (Effects =:= nil orelse Effects =:= [])) andalso maps:is_key(Hd, Effects)) of
         true -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": pure code cannot call effectful function " ++ al_str(Hd) ++ " (" ++ maps:get(Hd, Effects, nil) ++ ")"));
         false -> case (al_truthy(xal_unmodeled_bytes_p(Hd)) andalso (not maps:is_key(Hd, Bnd))) of
-            true -> al_cons(nil, ("No Lean model for native byte primitive " ++ al_str(Hd) ++ " in " ++ Ctx));
+            true -> al_cons(nil, ("No Lean model for native primitive " ++ al_str(Hd) ++ " in " ++ Ctx));
             false -> case ((Hd =:= 'ffi-callback') andalso (not maps:is_key(Hd, Bnd))) of
                 true -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": ffi-callback is an opaque !ffi effect (static C callback address) with no Lean 4 model; annotate the function !ffi"));
                 false -> case (al_truthy(xal_proper_list_p(al_cdr(Expr))) andalso

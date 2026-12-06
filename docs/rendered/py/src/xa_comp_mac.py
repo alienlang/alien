@@ -801,7 +801,7 @@ def xa_builtin_info_b(name):
     elif al_equal(name, "bytes-i64-at"):
         return [2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"]
     else:
-        return None
+        return xa_word_builtin_info(name)
 
 # Builtin table partition (`c*`): cons/list/char/cli primitives mapped to `(arity direct-rt-label closure-rt-label)`.
 def xa_builtin_info_c(name):
@@ -876,7 +876,7 @@ def xa_builtin_info_fx(name):
     elif al_equal(name, "fxshr"):
         return [2, "rt_b_fxshr", "rt_clo_fxshr"]
     else:
-        return None
+        return xa_word_builtin_info(name)
 
 # Builtin table partition (`f64*`): scalar f64 math and unboxed f64-vec SIMD/vector ops.
 def xa_builtin_info_f64(name):
@@ -1253,7 +1253,7 @@ def xa_builtin_info_st(name):
     elif al_equal(name, "string-join"):
         return [2, "rt_b_string_join", "rt_clo_string_join"]
     else:
-        return None
+        return xa_word_builtin_info(name)
 
 # Builtin table partition (`sy*`): symbol conversions and Linux filesystem/process syscalls.
 def xa_builtin_info_sy(name):
@@ -3006,7 +3006,8 @@ def xa_typ_builtin_ret_fix(hname, argc):
         else:
             return 0
     elif al_equal(argc, 2):
-        if al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8")):
+        if (al_truthy(xa_word_pure2_p(hname)) or
+            al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8"))):
             return 1
         else:
             return 0

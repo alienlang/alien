@@ -1489,7 +1489,20 @@ func xaGtypApcvFastBi(hn any, argc any, arg_vals any, state any) any {
 				t0 := nth(0, arg_vals)
 				t1 := nth(1, arg_vals)
 				if (((t0 == nil) || alEqual(t0, "i64")) && ((t1 == nil) || alEqual(t1, "i64"))) {
-					if alTruthy(xaStrIn(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr")) {
+					if alTruthy(xaStrIn(
+						hn,
+						"fx+",
+						"fx-",
+						"fx*",
+						"fx/",
+						"fxmod",
+						"fxand",
+						"fxor",
+						"fxxor",
+						"fxshl",
+						"fxshr",
+						"fxmulhi",
+					)) {
 						return "i64"
 					} else if alTruthy(xaStrIn(hn, "fx=", "fx<", "fx>", "fx<=", "fx>=")) {
 						return "bool"

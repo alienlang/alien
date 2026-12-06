@@ -1796,10 +1796,14 @@ xa_typ_builtin_vec3_arg(Hn, Argc, Idx) ->
 xa_strbuf_update_p(Hn, Argc) ->
     case case (Argc =:= 2) of
         true ->
-            xa_str_in(Hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!");
+            case xa_str_in(Hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_word_push_p(Hn)
+            end;
         false -> nil
     end of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
         _ ->
             case (Argc =:= case (Hn =:= "strbuf-push-backref!") of
                 true -> 3;
@@ -1834,7 +1838,8 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
                             "fxor",
                             "fxxor",
                             "fxshl",
-                            "fxshr"
+                            "fxshr",
+                            "fxmulhi"
                         )))) of
                     true -> 1;
                     false -> case (((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "f64sqrt", "f64->int", "f64->str"))) orelse
@@ -1910,7 +1915,10 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
                                     true -> 0;
                                     false -> case ((Idx =:= 1) andalso al_truthy(xa_str_in(Hn, "strbuf-push-str!", "strbuf-push-slice!"))) of
                                         true -> "str";
-                                        false -> 1
+                                        false -> case al_truthy(xa_word_push_p(Hn)) of
+                                            true -> "int";
+                                            false -> 1
+                                        end
                                     end
                                 end
                             end;

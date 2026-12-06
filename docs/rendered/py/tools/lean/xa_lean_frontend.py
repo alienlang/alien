@@ -958,12 +958,22 @@ def xal_builtin_arity_problem(hd, args):
         else:
             return xal_arity_error_text(str(hd), rng, n)
 
-# Reserve native byte primitives without admitting them to the Lean model (Alien strings can contain arbitrary bytes).
+# Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
+# bytes; the word loads, strbuf integer appends and fxmulhi have no AVal definition yet).
 # local
 def xal_unmodeled_bytes_p(op: str) -> bool:
     return (
-        al_eq(op, sym("bytes-find-non-ascii")) or
-        (al_eq(op, sym("u8-vec-copy-str")) or al_eq(op, sym("strbuf-push-backref!")))
+        True
+        if al_eq(op, sym("bytes-find-non-ascii"))
+        else (
+            True
+            if al_eq(op, sym("u8-vec-copy-str"))
+            else (
+                True
+                if al_eq(op, sym("strbuf-push-backref!"))
+                else (lambda __xar_k: (True if al_equal(__xar_k, sym("bytes-u16-at")) or al_equal(__xar_k, sym("bytes-u56-at")) or al_equal(__xar_k, sym("bytes-u16be-at")) or al_equal(__xar_k, sym("bytes-u32be-at")) or al_equal(__xar_k, sym("fxmulhi")) or al_equal(__xar_k, sym("strbuf-push-u16!")) or al_equal(__xar_k, sym("strbuf-push-u32!")) or al_equal(__xar_k, sym("strbuf-push-u56!")) or al_equal(__xar_k, sym("strbuf-push-u64!")) else None))(op)
+            )
+        )
     )
 
 # Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude.
@@ -1811,7 +1821,7 @@ def xal_check_pure_regular_call(hd, expr, bnd, rem, ctx, allowed, effects, vmap,
             ("purity violation in " + ctx + ": pure code cannot call effectful function " + str(hd) + " (" + effects.get(hd) + ")")
         )
     elif (al_truthy(xal_unmodeled_bytes_p(hd)) and (not (hd in bnd))):
-        return cons(None, ("No Lean model for native byte primitive " + str(hd) + " in " + ctx))
+        return cons(None, ("No Lean model for native primitive " + str(hd) + " in " + ctx))
     elif (al_eq(hd, sym("ffi-callback")) and (not (hd in bnd))):
         return cons(
             None,

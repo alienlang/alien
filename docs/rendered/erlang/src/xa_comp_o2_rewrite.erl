@@ -2745,52 +2745,56 @@ xa_o2_f64abi_gpr_bi_p(Hn, Args, Argc, Kenv, Tenv, Ftypes, Stypes, Funs, Fn, Hasr
             "len"
         );
         false -> case (Argc =:= 2) of
-            true -> case xa_str_in(
-                Hn,
-                "fx+",
-                "fx-",
-                "fx*",
-                "fx/",
-                "fxmod",
-                "fxand",
-                "fxor",
-                "fxxor",
-                "fxshl",
-                "fxshr",
-                "fx<",
-                "fx>",
-                "fx<=",
-                "fx>=",
-                "fx=",
-                "eq",
-                "u8-vec-ref",
-                "i32-vec-ref",
-                "char-code-at",
-                "byte"
-            ) of
+            true -> case xa_word_pure2_p(Hn) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
-                    case case (Hn =:= "vec-ref") of
-                        true ->
-                            begin
-                                At = xa_o2_f64abi_expr_typ(al_car(Args), Tenv, Ftypes, Stypes, Funs, Fn),
-                                xa_o2_f64abi_nonraw_vec_p(At, Stypes, Hasraw)
-                            end;
-                        false -> nil
-                    end of
+                    case xa_str_in(
+                        Hn,
+                        "fx+",
+                        "fx-",
+                        "fx*",
+                        "fx/",
+                        "fxmod",
+                        "fxand",
+                        "fxor",
+                        "fxxor",
+                        "fxshl",
+                        "fxshr",
+                        "fx<",
+                        "fx>",
+                        "fx<=",
+                        "fx>=",
+                        "fx=",
+                        "eq",
+                        "u8-vec-ref",
+                        "i32-vec-ref",
+                        "char-code-at",
+                        "byte"
+                    ) of
                         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                         _ ->
-                            case (Hn =:= "at") of
+                            case case (Hn =:= "vec-ref") of
                                 true ->
                                     begin
-                                        At_1 = xa_o2_f64abi_expr_typ(al_car(Args), Tenv, Ftypes, Stypes, Funs, Fn),
-                                        case xa_str_in(At_1, "u8-vec", "i32-vec", "str", "slice", "list", "pair") of
-                                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                                            _ ->
-                                                xa_o2_f64abi_nonraw_vec_p(At_1, Stypes, Hasraw)
-                                        end
+                                        At = xa_o2_f64abi_expr_typ(al_car(Args), Tenv, Ftypes, Stypes, Funs, Fn),
+                                        xa_o2_f64abi_nonraw_vec_p(At, Stypes, Hasraw)
                                     end;
                                 false -> nil
+                            end of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case (Hn =:= "at") of
+                                        true ->
+                                            begin
+                                                At_1 = xa_o2_f64abi_expr_typ(al_car(Args), Tenv, Ftypes, Stypes, Funs, Fn),
+                                                case xa_str_in(At_1, "u8-vec", "i32-vec", "str", "slice", "list", "pair") of
+                                                    AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                                    _ ->
+                                                        xa_o2_f64abi_nonraw_vec_p(At_1, Stypes, Hasraw)
+                                                end
+                                            end;
+                                        false -> nil
+                                    end
                             end
                     end
             end;

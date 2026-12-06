@@ -376,6 +376,8 @@ def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
         return None
     elif al_equal(rt_name, "rt_w1d_in_nursery"):
         return True
+    elif al_truthy(xa_word_rt_nogc_p(rt_name)):
+        return True
     elif (al_num_eq(al_at(rt_name, 3), 98) and al_num_eq(al_at(rt_name, 4), 95)):
         __xar_case_k = al_at(rt_name, 5)
         if al_equal(__xar_case_k, 98):
