@@ -297,7 +297,7 @@ def xct_addsub(a, b, sub_p: bool):
     m = xct_lomask(n)
     r = ((al_wrap((xct_ko(a) - xct_ko(b))) if al_truthy(sub_p) else al_wrap((xct_ko(a) + xct_ko(b)))) & m)
     so = ((al_wrap((xct_so(a) - xct_ko(b))) if al_truthy(sub_p) else al_wrap((xct_so(a) + xct_ko(b)))) if ((not (xct_so(a) is None)) and al_truthy(xct_known_p(b))) else (al_wrap((xct_so(b) + xct_ko(a))) if ((not al_truthy(sub_p)) and (not (xct_so(b) is None)) and al_truthy(xct_known_p(a))) else None))
-    rs = xct_rs_union(xct_rs(a), (None if al_truthy(sub_p) else xct_rs(b)))
+    rs = xct_rs_union(xct_rs(a), xct_rs(b))
     rs2 = (
         xct_rs_add_unk(rs)
         if ((so is None) and ((not (xct_so(a) is None)) or (not (xct_so(b) is None))))
@@ -314,10 +314,11 @@ def xct_mul(a, b):
     za = xct_tz(a, 0)
     zb = xct_tz(b, 0)
     z = (16 if (al_wrap((za + zb)) > 16) else al_wrap((za + zb)))
+    rs = xct_rs_union(xct_rs(a), xct_rs(b))
     if (al_truthy(xct_known_p(a)) and al_truthy(xct_known_p(b))):
-        return xct_const((xct_ko(a) * xct_ko(b)))
+        return xct_with_rs(xct_const((xct_ko(a) * xct_ko(b))), rs, None)
     else:
-        return xct_mk(al_or(xct_s(a), lambda: xct_s(b)), xct_lomask(z), 0, None, None, None, None)
+        return xct_mk(al_or(xct_s(a), lambda: xct_s(b)), xct_lomask(z), 0, None, None, rs, None)
 
 # Number of consecutive known-zero low bits of v (0..16).
 def xct_tz(v: Any, i: int) -> int:
@@ -333,9 +334,9 @@ def xct_shl_k(a, k: int):
     if (k <= 0):
         return a
     elif (k >= 16):
-        return xct_mk(xct_s(a), 65535, 0, None, None, None, None)
+        return xct_mk(xct_s(a), 65535, 0, None, None, xct_rs(a), None)
     else:
-        return xct_mk(xct_s(a), ((al_wrap((xct_kz(a) << (k & 63))) | xct_lomask(k)) & 65535), (al_wrap((xct_ko(a) << (k & 63))) & 65535), None, None, None, None)
+        return xct_mk(xct_s(a), ((al_wrap((xct_kz(a) << (k & 63))) | xct_lomask(k)) & 65535), (al_wrap((xct_ko(a) << (k & 63))) & 65535), None, None, xct_rs(a), None)
 
 # Arithmetic (arith-p) or logical right shift by the constant k.
 def xct_shr_k(a, k: int, arith_p: bool):
@@ -343,37 +344,40 @@ def xct_shr_k(a, k: int, arith_p: bool):
         (al_bool((k >= 3)) if al_truthy(arith_p) else None),
         lambda: (True if (k >= 4) else al_or(xct_hz(a), lambda: (xct_fx(a) if al_truthy(arith_p) else None)))
     )
+    rs = xct_rs(a)
     if (k <= 0):
         return a
     elif ((k >= 16) and al_truthy(xct_hz(a))):
-        return xct_const(0)
+        return xct_with_rs(xct_const(0), rs, None)
     elif (k >= 16):
-        return xct_mk(xct_s(a), 0, 0, None, fx, None, None)
+        return xct_mk(xct_s(a), 0, 0, None, fx, rs, None)
     elif al_truthy(xct_hz(a)):
-        return xct_mk(xct_s(a), ((xct_kz(a) >> (k & 63)) | (65535 ^ (65535 >> (k & 63)))), (xct_ko(a) >> (k & 63)), True, True, None, None)
+        return xct_mk(xct_s(a), ((xct_kz(a) >> (k & 63)) | (65535 ^ (65535 >> (k & 63)))), (xct_ko(a) >> (k & 63)), True, True, rs, None)
     elif (al_truthy(arith_p) or (not al_truthy(xct_nn(a)))):
-        return xct_mk(xct_s(a), (xct_kz(a) >> (k & 63)), (xct_ko(a) >> (k & 63)), None, fx, None, None)
+        return xct_mk(xct_s(a), (xct_kz(a) >> (k & 63)), (xct_ko(a) >> (k & 63)), None, fx, rs, None)
     else:
-        return xct_with_nn(xct_mk(xct_s(a), (xct_kz(a) >> (k & 63)), (xct_ko(a) >> (k & 63)), None, fx, None, None))
+        return xct_with_nn(xct_mk(xct_s(a), (xct_kz(a) >> (k & 63)), (xct_ko(a) >> (k & 63)), None, fx, rs, None))
 
 # Bitwise not.
 def xct_not(a):
-    return xct_mk(xct_s(a), xct_ko(a), xct_kz(a), None, xct_fx(a), None, None)
+    return xct_mk(xct_s(a), xct_ko(a), xct_kz(a), None, xct_fx(a), xct_rs(a), None)
 
 # A data-dependent scalar result of the given operands with no known bits.
 def xct_data(avs: list[Any]):
-    return xct_mk(xav_list_any_p((lambda v: al_bool((not (xct_s(v) is None)))), avs), 0, 0, None, None, None, None)
+    rs = xav_list_fold((lambda acc, v: xct_rs_union(acc, xct_rs(v))), None, avs)
+    return xct_mk(xav_list_any_p((lambda v: al_bool((not (xct_s(v) is None)))), avs), 0, 0, None, None, rs, None)
 
 # Zero-extension from a width in bits (8, 16 or 32; 1 for booleans).
 def xct_zext(a, w: int):
+    rs = xct_rs(a)
     if (w <= 1):
-        return xct_mk(xct_s(a), (xct_kz(a) | 65534), (xct_ko(a) & 1), True, True, None, None)
+        return xct_mk(xct_s(a), (xct_kz(a) | 65534), (xct_ko(a) & 1), True, True, rs, None)
     elif (w <= 8):
-        return xct_mk(xct_s(a), (xct_kz(a) | 65280), (xct_ko(a) & 255), True, True, None, None)
+        return xct_mk(xct_s(a), (xct_kz(a) | 65280), (xct_ko(a) & 255), True, True, rs, None)
     elif (w <= 16):
-        return xct_mk(xct_s(a), xct_kz(a), xct_ko(a), True, True, None, None)
+        return xct_mk(xct_s(a), xct_kz(a), xct_ko(a), True, True, rs, None)
     elif (w <= 32):
-        return xct_with_nn(xct_mk(xct_s(a), xct_kz(a), xct_ko(a), None, True, None, None))
+        return xct_with_nn(xct_mk(xct_s(a), xct_kz(a), xct_ko(a), None, True, rs, None))
     else:
         return a
 
