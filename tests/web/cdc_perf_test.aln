@@ -44,6 +44,55 @@
        (probe-loop sid brk drv)))
     ((CtlCrash) (error "probe crash requested"))))
 
+;; Probe loop backed by a sharded CDC broker (routes acks/resyncs via cdc-sharded-*).
+(def- sprobe-loop ((sid i64) (sb lacr/CdcShardedBroker) (drv (pid Obs))) -> bool (!actors !io)
+  (recv-match
+    ((lacr/CdcBatch b)
+     (progn
+       (send drv (ObsBatch sid (lacr/dbcommitbatch-shard b) (lacr/dbcommitbatch-tx b)))
+       (sprobe-loop sid sb drv)))
+    ((lacr/CdcGap sh ls tgt)
+     (progn (send drv (ObsGap sid sh ls tgt)) (sprobe-loop sid sb drv)))
+    ((CtlCredits n) (progn (lacr/cdc-sharded-ack-credits sb sid n) (sprobe-loop sid sb drv)))
+    ((CtlResync sh snap) (progn (lacr/cdc-sharded-ack-resync sb sid sh snap) (sprobe-loop sid sb drv)))
+    ((CtlForge victim)
+     (progn
+       (lacr/cdc-sharded-ack-credits sb victim 1024)
+       (lacr/cdc-sharded-ack-resync sb victim 0 1000000)
+       (sprobe-loop sid sb drv)))
+    ((CtlCrash) (error "sprobe crash requested"))))
+
+;; Sharded probe entry: announce control PID to driver, then run forwarding loop.
+(def- sprobe ((sid i64) (sb lacr/CdcShardedBroker) (drv (pid Obs))) -> bool (!actors !io)
+  (let (((me (pid Ctl)) (self)))
+    (send drv (ObsCtl sid me))
+    (sprobe-loop sid sb drv)))
+
+;; Spawn a sharded probe for sid and subscribe it to sb with cr initial credits.
+(def- add-sprobe ((sb lacr/CdcShardedBroker) (sid i64) (cr i64)) -> (pair (pid Ctl) bool) (!io !actors)
+  (let* (((drv (pid Obs)) (self))
+         ((p (pid lacr/CdcEvent)) (spawn (lambda () (sprobe sid sb drv)) nil))
+         ((ctl (pid Ctl)) (recv-match ((ObsCtl s c) :when (fx= s sid) c))))
+    (cons ctl (lacr/cdc-sharded-subscribe sb sid p cr))))
+
+;; Spawn sharded probes sid..sid+n-1 and return their control PIDs (sid -> ctl).
+(def- add-sprobes ((sb lacr/CdcShardedBroker) (sid i64) (n i64) (cr i64) (acc (map i64 (pid Ctl))))
+  -> (map i64 (pid Ctl)) (!io !actors !try)
+  (if (fx<= n 0)
+    acc
+    (let ((r (add-sprobe sb sid cr)))
+      (if (cdr r)
+        (add-sprobes sb (fx+ sid 1) (fx- n 1) cr (put acc sid (car r)))
+        (error (cat "FAIL: sharded subscribe rejected for sid " (str sid)))))))
+
+;; Publish one commit (prev = tx - 1) on shard across a sharded broker.
+(def- spub ((sb lacr/CdcShardedBroker) (shard i64) (tx i64)) -> bool !actors
+  (lacr/cdc-sharded-publish-commit sb (lacr/make-dbcommitbatch shard tx (fx- tx 1) (list (cat "r" (str tx))))))
+
+;; Publish commits from..to (inclusive) on shard across a sharded broker.
+(def- spub-range ((sb lacr/CdcShardedBroker) (shard i64) (from i64) (to i64)) -> bool !actors
+  (if (fx> from to) t (progn (spub sb shard from) (spub-range sb shard (fx+ from 1) to))))
+
 ;; Probe entry: announce the control PID to the driver, then run the forwarding loop.
 (def- probe ((sid i64) (brk (pid lacr/CdcCmd)) (drv (pid Obs))) -> bool (!actors !io)
   (let (((me (pid Ctl)) (self)))
@@ -237,8 +286,65 @@
          (chk "cap-fanout-after-reuse" rest)
          (chk "cap-newcomer-fresh-baseline" newcomer))))
 
+;; Sharded fanout: 4 relay shards, 32 subscribers spanning negative and zero sids, churn, reuse, and sweep.
+(def- test-sharded-fanout () -> bool (!io !actors !try)
+  (let* ((sb (lacr/cdc-broker-start-sharded 4))
+         (ctls (add-sprobes sb -31 32 1024 (map)))
+         (_p1 (spub-range sb 0 1 5))
+         (ok1 (all-range -31 0 (map) 0 1 5))
+         (dead (list -31 -23 -15 -7 -1 0))
+         (_c (crash-all dead ctls))
+         (_w (quiet 9999 300))
+         (_p2 (spub-range sb 0 6 10))
+         (ok2 (all-range -31 0 (skip-of dead (map)) 0 6 10))
+         (_re (add-sprobe sb -31 1024))
+         (_re2 (add-sprobe sb 0 1024))
+         (_p3 (spub sb 0 11))
+         (g-neg (want-gap -31 0 0 11))
+         (g-zero (want-gap 0 0 0 11))
+         (ok3 (all-batch -30 -2 (skip-of (list -23 -15 -7) (map)) 0 11))
+         (_sw (lacr/cdc-sharded-watermark-sweep sb 5 7))
+         (g-sw (and (want-gap -31 5 0 7) (want-gap 0 5 0 7)))
+         (_s (lacr/cdc-sharded-stop sb)))
+    (and (chk "sharded-initial-fanout" ok1)
+         (chk "sharded-survivors-after-churn" ok2)
+         (chk "sharded-reused-neg-sid-gap" g-neg)
+         (chk "sharded-reused-zero-sid-gap" g-zero)
+         (chk "sharded-survivors-after-reuse" ok3)
+         (chk "sharded-watermark-sweep" g-sw))))
+
+;; Sharded slow-consumer resync: credit exhaustion, forged-ack rejection, stale resync, and clean resumption.
+(def- test-sharded-resync () -> bool (!io !actors !try)
+  (let* ((sb (lacr/cdc-broker-start-sharded 4))
+         (ctls (add-sprobes sb 501 8 2 (map)))
+         (c5 (get ctls 505))
+         (c2 (get ctls 502))
+         (_p1 (spub-range sb 0 1 2))
+         (b5 (and (want-batch 505 0 1) (want-batch 505 0 2)))
+         (_p2 (spub sb 0 3))
+         (g5 (want-gap 505 0 2 3))
+         (_p3 (spub-range sb 0 4 6))
+         (sticky (quiet 505 200))
+         (_f (if (null c2) nil (send c2 (CtlForge 505))))
+         (forged (quiet 505 200))
+         (_r1 (if (null c5) nil (send c5 (CtlResync 0 4))))
+         (stale (want-gap 505 0 4 6))
+         (_r2 (if (null c5) nil (send c5 (CtlResync 0 6))))
+         (_cr (if (null c5) nil (send c5 (CtlCredits 4))))
+         (_w (quiet 505 150))
+         (_p4 (spub sb 0 7))
+         (resumed (want-batch 505 0 7))
+         (_s (lacr/cdc-sharded-stop sb)))
+    (and (chk "sharded-resync-initial" b5)
+         (chk "sharded-resync-gap" g5)
+         (chk "sharded-resync-sticky" sticky)
+         (chk "sharded-resync-forged-ignored" forged)
+         (chk "sharded-resync-stale-readvertised" stale)
+         (chk "sharded-resync-resumed" resumed))))
+
 ;; Run every CdcBroker stress scenario; exit code 42 on success.
 (def main () -> i64 (!io !actors !try)
-  (if (and (test-churn) (test-credits) (test-shards) (test-cap))
+  (if (and (test-churn) (test-credits) (test-shards) (test-cap)
+           (test-sharded-fanout) (test-sharded-resync))
     (progn (print "ALL CDC PERF TABLE TESTS PASSED!") 42)
     1))
