@@ -307,6 +307,9 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
 AmVal am_rt_mk_effect(AmExecCtx *ctx, int64_t kind, AmVal payload_str, int *err);
 bool  am_rt_val_eq(AmExecCtx *ctx, AmVal a, AmVal b, int *err);
 AmVal am_rt_freeze(AmExecCtx *ctx, AmVal v, int *err);
+AmVal am_rt_i59_op(AmExecCtx *ctx, uint32_t op_id, AmVal a, AmVal b, int *err);
+AmVal am_rt_i59_clamp(AmExecCtx *ctx, AmVal x, AmVal lo, AmVal hi, int *err);
+AmVal am_rt_struct_pred(AmExecCtx *ctx, AmVal obj, uint32_t expected_tag, int *err);
 
 /* ========================================================================= */
 /* Public Core Runtime C API (am_runtime.c)                                  */

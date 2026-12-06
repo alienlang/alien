@@ -3220,7 +3220,10 @@ def xav_air_self_test_targets() -> XaiStrPairList:
 
 # Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job.
 def xav_st_crash_res(kind, msg: str):
-    if (al_eq(kind, sym("neg-air")) or al_eq(kind, sym("gcd")) or al_eq(kind, sym("sh"))):
+    if (al_eq(kind, sym("neg-air")) or
+        al_eq(kind, sym("gcd")) or
+        al_eq(kind, sym("sh")) or
+        al_eq(kind, sym("a64"))):
         return [None, 0, 0, None, msg]
     elif al_eq(kind, sym("enc")):
         return [None, msg, None]
@@ -3297,6 +3300,8 @@ def xav_st_run_one_raw(job, comp: str, td: str, rt_tbls: list[Any], verbose):
     elif al_eq(kind, sym("enc")):
         ok, msg, skip_msg = xav_run_check_encoder_quiet(comp, td)
         return [ok, msg, skip_msg]
+    elif al_eq(kind, sym("a64")):
+        return xav_run_a64_selftest(comp, td, rt_tbls, verbose)
     elif al_eq(kind, sym("neg-air")):
         negs = xav_air_negative_tests()
         extras = xav_air_extra_neg_results(rt_tbls)
@@ -4045,6 +4050,7 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
         [sym("air-o2"), "air:vecn_bce:o2", "tests/regress/t14_vecn_bce_dot_ok.aln", "vecn_bce_air_o2"],
         [sym("gcd"), "gcd"],
         [sym("sh"), "sh"],
+        [sym("a64"), "a64"],
         [sym("neg-air"), "neg:air"]
     ]
     rmap = xav_st_run_pool(all_jobs, comp, td, rt_tbls, verbose, jobs)
@@ -4074,5 +4080,14 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
                         if (al_at(renc, 0) is None):
                             return (None, ("encoder cross-check failed: " + al_at(renc, 1)))
                         else:
-                            return xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+6xO2 air_fns=" + str(af) + " mir_fns=" + str(mf) + " mir_insts=" + str(mi) + " neg_rejected=" + str(al_at(rn_air, 1)) + "/" + str(al_at(rn_air, 2))), al_at(renc, 1))
+                            ra64 = rmap.get("a64")
+                            if (ra64 is None):
+                                return (None, "AArch64 MIR verifier: missing worker result")
+                            else:
+                                if pairp(al_at(ra64, 3)):
+                                    xav_print_lines(al_at(ra64, 3))
+                                if (al_at(ra64, 0) is None):
+                                    return (None, ("AArch64 MIR verification failed: " + str(al_at(ra64, 4))))
+                                else:
+                                    return xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+6xO2 air_fns=" + str(af) + " mir_fns=" + str(mf) + " mir_insts=" + str(mi) + " neg_rejected=" + str(al_at(rn_air, 1)) + "/" + str(al_at(rn_air, 2)) + " a64_neg=" + str(al_at(ra64, 1)) + " " + str(al_at(ra64, 4))), al_at(renc, 1))
 

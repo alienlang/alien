@@ -2301,28 +2301,28 @@
     (reverse acc)
     (extract-scanned-lines (cdr slines) (cons (at (car slines) 0) acc))))
 
-;; Runs prose em-dash, OSS IP, and pre-migration path guards over all successfully read docs.
-(def- collect-md-hygiene-loop ((sdocs (list any)) (errs-rev StrList)) -> StrList
+;; Runs prose em-dash, generic internal-token, and pre-migration path guards over all successfully read docs.
+(def- collect-md-hygiene-loop ((sdocs (list any)) (extra-toks StrList) (errs-rev StrList)) -> StrList
   (if (null sdocs)
     (reverse errs-rev)
     (let ((sd (car sdocs)))
       (if (not (eq (at sd 0) 'ok))
-        (collect-md-hygiene-loop (cdr sdocs) errs-rev)
+        (collect-md-hygiene-loop (cdr sdocs) extra-toks errs-rev)
         (let* ((doc-rel (at sd 1))
                (lines (extract-scanned-lines (at sd 5) nil))
-               (derrs (hyg/sdh-check-md-hygiene doc-rel lines)))
-          (collect-md-hygiene-loop (cdr sdocs) (append (reverse derrs) errs-rev)))))))
+               (derrs (hyg/sdh-check-md-hygiene-with doc-rel lines extra-toks)))
+          (collect-md-hygiene-loop (cdr sdocs) extra-toks (append (reverse derrs) errs-rev)))))))
 
-;; Aggregates orphan-doc, Markdown hygiene, and benchmark-JSON OSS IP diagnostics across root.
-(def- collect-hygiene-errors ((root str) (docs StrList) (sdocs (list any))) -> StrList (!fs-ro !try)
+;; Aggregates orphan-doc, Markdown hygiene, and benchmark-JSON diagnostics across root.
+(def- collect-hygiene-errors ((root str) (docs StrList) (sdocs (list any)) (extra-toks StrList)) -> StrList (!fs-ro !try)
   (let* ((idx-r (find-docs-readme-targets sdocs))
          (orphan-errs (hyg/sdh-check-orphan-docs docs (cdr idx-r) (car idx-r)))
-         (md-errs (collect-md-hygiene-loop sdocs nil))
-         (json-errs (hyg/sdh-check-bench-jsons root)))
+         (md-errs (collect-md-hygiene-loop sdocs extra-toks nil))
+         (json-errs (hyg/sdh-check-bench-jsons-with root extra-toks)))
     (append orphan-errs (append md-errs json-errs))))
 
 ;; Processes all target Markdown files via 3-pass pre-scan, pure pmap-vec parallel indexing, and ordered verification.
-(def- process-all-docs ((root str) (docs StrList) (aliases AliasMap) (move-map MoveMap)) -> (vec any) (!fs-ro !try)
+(def- process-all-docs ((root str) (docs StrList) (aliases AliasMap) (move-map MoveMap) (extra-toks StrList)) -> (vec any) (!fs-ro !try)
   (let* ((pre (prescan-all-docs root docs (map) (map) (map) (map) nil))
          (sdocs (at pre 0))
          (path-cache (at pre 1))
@@ -2331,7 +2331,7 @@
          (need-src (at pre 4))
          (caches (build-parallel-caches need-md need-src doc-raws))
          (vres (verify-all-scanned-docs root sdocs aliases move-map (car caches) (cdr caches) path-cache nil nil nil nil 0))
-         (hyg-errs (collect-hygiene-errors root docs sdocs)))
+         (hyg-errs (collect-hygiene-errors root docs sdocs extra-toks)))
     (vec (at vres 0) (append (at vres 1) hyg-errs) (at vres 2) (at vres 3) (at vres 4))))
 
 ;; Prints every diagnostic line in xs to stderr.
@@ -2376,7 +2376,7 @@
           (apply-writes (cdr updates) quiet (fx+ n-links chg)))))))
 
 ;; Executes the full check or synchronization pipeline for the resolved repository root.
-(def- run-sync ((root str) (check-mode bool) (quiet bool) (move-map MoveMap)) -> i64 (!io !fs !try)
+(def- run-sync ((root str) (check-mode bool) (quiet bool) (move-map MoveMap) (extra-toks StrList)) -> i64 (!io !fs !try)
   (let ((docs-r (discover-doc-files root)))
     (if (not (eq (at docs-r 0) 'ok))
       (progn
@@ -2388,7 +2388,7 @@
             (print-err (cat "ERROR: no target documentation files found under " root))
             1)
           (let* ((aliases (builtin-alias-map))
-                 (res (process-all-docs root docs aliases move-map))
+                 (res (process-all-docs root docs aliases move-map extra-toks))
                  (updates (at res 0))
                  (errs (at res 1))
                  (drifts (at res 2))
@@ -2514,4 +2514,6 @@
                        (progn
                          (print-err (cat "ERROR: " (cdr mm-r)))
                          1)
-                       (run-sync root (not (null (get opts "check"))) (not (null (get opts "quiet"))) (cdr mm-r))))))))))))))
+                       (let* ((raw-extra (sh/getenv "ALIEN_FORBIDDEN_TOKENS"))
+                              (extra-toks (hyg/sdh-parse-extra-tokens (if (stringp raw-extra) raw-extra ""))))
+                         (run-sync root (not (null (get opts "check"))) (not (null (get opts "quiet"))) (cdr mm-r) extra-toks))))))))))))))
