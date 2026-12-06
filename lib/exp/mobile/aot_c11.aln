@@ -710,7 +710,8 @@
                         (st14 (emit-line st13 "}")))
                    (LowOk st14 tn)))))))))))
 
-  ;; Lower MECase: evaluate scrutinee once, test each key list, fall through to default.
+  ;; Lower MECase: evaluate the scrutinee once, run the VM's metered key tests in
+  ;; order into hit index hk, then branch on hk, falling through to default.
   (def- lower-case ((sc fe/MirExpr) (arms (list fe/MirCaseArm)) (def-e fe/MirExpr)
                     (env (list (pair str str))) (st EmitSt) (in-tail bool)) -> LowRes
     (match (lower-expr sc env st nil)
@@ -723,19 +724,45 @@
               (fr2 (fresh-tmp st3))
               (st4 (car fr2))
               (sn (cdr fr2))
-              (st5 (emit-line st4 (cat "AmVal " sn " = " scex ";"))))
-         (lower-case-arms arms def-e sn tn env st5 in-tail nil)))))
+              (fr3 (fresh-tmp st4))
+              (hk (cdr fr3))
+              (st5 (emit-line (car fr3) (cat "AmVal " sn " = " scex ";")))
+              (st6 (emit-line st5 (if (null arms) (cat "(void)" sn ";") (cat "int " hk " = -1;")))))
+         (match (emit-case-tests arms sn hk 0 st6)
+           ((res/Err ep) (LowErr (car ep) (cdr ep)))
+           ((res/Ok st7) (lower-case-arms arms def-e hk 0 tn env st7 in-tail nil)))))))
 
-  ;; Compose an OR expression over individual key comparisons.
-  (def- case-key-cond ((sn str) (ks (list i64)) (acc (list str))) -> str
-    (if (null ks)
-      (cat "(" (join (reverse acc) " || " nil) ")")
-      (let ((c (cat "am_rt_val_eq(ctx, " sn ", am_val_from_i59(" (ci64 (car ks)) "), &err)")))
-        (case-key-cond sn (cdr ks) (cons c acc)))))
+  ;; Emit one VM CMP_EQ test unless an earlier test hit: charge the single work
+  ;; unit am_rt_val_eq charges for fixnum operands, trap FUEL like the VM when the
+  ;; budget is spent, then record arm idx in hk when the fixnum test cmp holds.
+  (def- emit-hit-test ((hk str) (cmp str) (idx i64) (st EmitSt)) -> EmitSt
+    (emit-line st (cat "if (" hk " < 0) { if (am_ctx_charge_work(ctx, 1) != AM_OK) { "
+                       "am_aot_leave_fn(ctx); return AM_ERR_FUEL; } if (" cmp ") " hk " = " (d idx) "; }")))
 
-  ;; Emit each arm as if-else cascade, ending with default branch.
+  ;; Emit the key tests of arm idx in key order; like bc_emit's emit-int, reject a
+  ;; synthetic key outside I_MOB with AM_ERR_VERIFY.
+  (def- emit-key-tests ((ks (list i64)) (sn str) (hk str) (idx i64) (st EmitSt))
+                       -> (res/Result EmitSt (pair i64 str))
+    (cond
+      ((null ks) (res/Ok st))
+      ((not (p/am-i-mob-in-range (car ks)))
+       (res/Err (cons (p/AM-ERR-VERIFY) (cat "integer literal out of I_MOB range: " (d (car ks))))))
+      (t (emit-key-tests (cdr ks) sn hk idx
+                         (emit-hit-test hk (cat sn " == am_val_from_i59(" (ci64 (car ks)) ")") idx st)))))
+
+  ;; Emit every arm's key tests in arm order before any arm body runs, so each
+  ;; comparison is metered and checked exactly where the AMBC VM traps.
+  (def- emit-case-tests ((arms (list fe/MirCaseArm)) (sn str) (hk str) (idx i64) (st EmitSt))
+                        -> (res/Result EmitSt (pair i64 str))
+    (if (null arms)
+      (res/Ok st)
+      (match (emit-key-tests (fe/mircasearm-keys (car arms)) sn hk idx st)
+        ((res/Err ep) (res/Err ep))
+        ((res/Ok st1) (emit-case-tests (cdr arms) sn hk (+ idx 1) st1)))))
+
+  ;; Emit each arm as an if/else cascade on hit index hk, ending with default.
   (def- lower-case-arms ((arms (list fe/MirCaseArm)) (def-e fe/MirExpr)
-                         (sn str) (tn str) (env (list (pair str str))) (st EmitSt)
+                         (hk str) (idx i64) (tn str) (env (list (pair str str))) (st EmitSt)
                          (in-tail bool) (seen (list bool))) -> LowRes
     (if (null arms)
       (let* ((st1 (if (null seen)
@@ -750,9 +777,8 @@
                   (st6 (if (null seen) st5 (emit-line st5 "}"))))
              (LowOk st6 tn)))))
       (let* ((arm (car arms))
-             (cond-str (case-key-cond sn (fe/mircasearm-keys arm) nil))
              (prefix (if (null seen) "if " "else if "))
-             (st1 (emit-line st (cat prefix cond-str " {")))
+             (st1 (emit-line st (cat prefix "(" hk " == " (d idx) ") {")))
              (st2 (indent+1 st1)))
         (match (lower-expr (fe/mircasearm-body arm) env st2 in-tail)
           ((LowErr c m) (LowErr c m))
@@ -760,9 +786,11 @@
            (let* ((st4 (emit-line st3 (cat tn " = " bex ";")))
                   (st5 (indent-1 st4))
                   (st6 (emit-line st5 "}")))
-             (lower-case-arms (cdr arms) def-e sn tn env st6 in-tail (cons t seen))))))))
+             (lower-case-arms (cdr arms) def-e hk (+ idx 1) tn env st6 in-tail (cons t seen))))))))
 
-  ;; Lower MEMatch over struct/ADT tags.
+  ;; Lower MEMatch over struct/ADT tags: extract the tag (trapping INVALID on a
+  ;; non-struct, like the VM), run the VM's metered tag tests in arm order into
+  ;; hit index hk, then branch on hk.
   (def- lower-match ((sc fe/MirExpr) (arms (list fe/MirMatchArm))
                      (env (list (pair str str))) (st EmitSt) (in-tail bool)) -> LowRes
     (match (lower-expr sc env st nil)
@@ -777,14 +805,26 @@
               (tn (cdr fr2))
               (st5 (emit-line st4 (cat "AmVal " tn " = AM_NIL;")))
               (fr3 (fresh-tmp st5))
-              (st6 (car fr3))
               (tagn (cdr fr3))
-              (st7 (emit-line st6 (cat "uint32_t " tagn " = am_rt_struct_tag_of(ctx, " sn ", &err);")))
-              (st8 (emit-err-check st7)))
-         (lower-match-arms arms sn tagn tn env st8 in-tail nil)))))
+              (fr4 (fresh-tmp (car fr3)))
+              (hk (cdr fr4))
+              (st6 (emit-line (car fr4) (cat "uint32_t " tagn " = am_rt_struct_tag_of(ctx, " sn ", &err);")))
+              (st7 (emit-err-check st6))
+              (tested (and (not (null arms)) (>= (fe/mirmatcharm-type-idx (car arms)) 0)))
+              (st8 (emit-line st7 (if tested (cat "int " hk " = -1;") (cat "(void)" tagn ";")))))
+         (lower-match-arms arms sn hk 0 tn env (emit-match-tests arms tagn hk 0 st8) in-tail nil)))))
 
-  ;; Emit an if/else chain over expected type_tag matches with bindings.
-  (def- lower-match-arms ((arms (list fe/MirMatchArm)) (sn str) (tagn str)
+  ;; Emit the VM's metered CMP_EQ tag test for each typed arm before the first
+  ;; wildcard arm, which matches unconditionally and needs no test.
+  (def- emit-match-tests ((arms (list fe/MirMatchArm)) (tagn str) (hk str) (idx i64) (st EmitSt)) -> EmitSt
+    (if (or (null arms) (< (fe/mirmatcharm-type-idx (car arms)) 0))
+      st
+      (let ((tag (runtime-struct-tag (fe/mirmatcharm-type-idx (car arms)) (fe/mirmatcharm-ctor-id (car arms)))))
+        (emit-match-tests (cdr arms) tagn hk (+ idx 1) (emit-hit-test hk (cat tagn " == " (cu32 tag)) idx st)))))
+
+  ;; Emit an if/else chain on hit index hk with pattern bindings, trapping
+  ;; INVALID when no arm matched.
+  (def- lower-match-arms ((arms (list fe/MirMatchArm)) (sn str) (hk str) (idx i64)
                           (tn str) (env (list (pair str str))) (st EmitSt)
                           (in-tail bool) (seen (list bool))) -> LowRes
     (if (null arms)
@@ -819,10 +859,8 @@
                       (st7 (emit-line st6 "}")))
                  (LowOk st7 tn)))))
           ;; typed constructor pattern
-          (let* ((expected-tag (runtime-struct-tag (fe/mirmatcharm-type-idx arm)
-                                                   (fe/mirmatcharm-ctor-id arm)))
-                 (prefix (if (null seen) "if " "else if "))
-                 (st1 (emit-line st (cat prefix "(" tagn " == " (cu32 expected-tag) ") {")))
+          (let* ((prefix (if (null seen) "if " "else if "))
+                 (st1 (emit-line st (cat prefix "(" hk " == " (d idx) ") {")))
                  (st2 (indent+1 st1)))
             (match (emit-match-binds (fe/mirmatcharm-bind-vars arm) sn 0 env st2)
               ((res/Err ep) (LowErr (car ep) (cdr ep)))
@@ -838,7 +876,7 @@
                       ;; Arm binders are scoped to their own C block: later
                       ;; arms resolve names against the OUTER env, never
                       ;; against this arm's out-of-scope C locals (R15 H-3).
-                      (lower-match-arms (cdr arms) sn tagn tn env st7 in-tail
+                      (lower-match-arms (cdr arms) sn hk (+ idx 1) tn env st7 in-tail
                                         (cons t seen)))))))))))))
 
   ;; Extract pattern fields from a struct scrutinee into local AmVal bindings.
@@ -1367,24 +1405,28 @@
               (st4 (emit-err-check st3)))
          (LowOk st4 tn)))))
 
-  ;; Lower MEStructPred: cid<0 compares type_id only, else exact type_tag.
+  ;; Lower MEStructPred like the VM: a non-struct is false at no cost, while a
+  ;; struct pays CMP_EQ's work unit before its exact type_tag (cid >= 0) or
+  ;; type_id (cid < 0) is compared, trapping FUEL where the VM does.
   (def- lower-struct-pred ((obj fe/MirExpr) (tidx i64) (cid i64)
                            (env (list (pair str str))) (st EmitSt)) -> LowRes
     (match (lower-expr obj env st nil)
       ((LowErr c m) (LowErr c m))
       ((LowOk st1 oex)
        (let* ((fr (fresh-tmp st1))
-              (st2 (car fr))
               (tn (cdr fr))
+              (fr2 (fresh-tmp (car fr)))
+              (tg (cdr fr2))
               (tid (if (or (= tidx 32512) (= tidx 32000)) tidx (+ tidx 1)))
               (cmp (if (< cid 0)
-                     (cat "(am_val_tag(" oex ") == AM_TAG_STRUCT && "
-                          "(am_rt_struct_tag_of(ctx, " oex ", &err) >> 16U) == " (cu32 tid) ")")
-                     (cat "(am_val_tag(" oex ") == AM_TAG_STRUCT && "
-                          "am_rt_struct_tag_of(ctx, " oex ", &err) == "
-                          (cu32 (runtime-struct-tag tidx cid)) ")")))
-              (st3 (emit-line st2 (cat "AmVal " tn " = am_val_from_bool(" cmp ");"))))
-         (LowOk st3 tn)))))
+                     (cat "(" tg " >> 16U) == " (cu32 tid))
+                     (cat tg " == " (cu32 (runtime-struct-tag tidx cid)))))
+              (st2 (emit-line (car fr2) (cat "AmVal " tn " = AM_FALSE;")))
+              (st3 (indent+1 (emit-line st2 (cat "if (am_val_tag(" oex ") == AM_TAG_STRUCT) {"))))
+              (st4 (emit-err-check (emit-line st3 (cat "uint32_t " tg " = am_rt_struct_tag_of(ctx, " oex ", &err);"))))
+              (st5 (emit-line st4 "if (am_ctx_charge_work(ctx, 1) != AM_OK) { am_aot_leave_fn(ctx); return AM_ERR_FUEL; }"))
+              (st6 (emit-line st5 (cat tn " = am_val_from_bool(" cmp ");"))))
+         (LowOk (emit-line (indent-1 st6) "}") tn)))))
 
   ;; True iff e is the literal MENil expression.
   (def- me-nil? ((e fe/MirExpr)) -> bool
