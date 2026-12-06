@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 240" width="390" height="240" role="img" aria-label="50k 4-Stage RPC Throughput">
+  <title>50k 4-Stage RPC Throughput</title>
+  <desc>4-stage RPC pipeline throughput across AlienOS L2/L1, Go, Linux, and C.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="236.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="16.0" y="24.0" font-size="12.5" font-weight="700" fill="#1f2328">50k 4-Stage RPC Throughput</text>
+  <text x="16.0" y="39.0" font-size="10" fill="#57606a">Linear · AlienOS L2 / ACR as text (gap too large)</text>
+  <text x="16.0" y="58.0" font-size="10.6" font-weight="700" fill="#1f2328">AlienOS L2 / ACR (p99 0.42 us)</text>
+  <text x="370.0" y="58.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">2.66M/s</text>
+  <text x="16.0" y="71.0" font-size="8.8" font-style="italic" fill="#6e7781">10x faster than AlienOS L1 / KVM · too large for this chart</text>
+  <text x="16.0" y="86.0" font-size="10.6" font-weight="600" fill="#57606a">Go goroutines (p99 4.29 us)</text>
+  <text x="370.0" y="86.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">1.22M/s</text>
+  <rect x="16.0" y="91.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="91.5" width="354.0" height="9.5" rx="3" fill="#0284c7"/>
+  <text x="16.0" y="114.0" font-size="10.6" font-weight="700" fill="#1f2328">AlienOS L1 / KVM (HW-MMU)</text>
+  <text x="370.0" y="114.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">262.9k/s</text>
+  <rect x="16.0" y="119.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="119.5" width="76.4" height="9.5" rx="3" fill="#14b8a6"/>
+  <text x="16.0" y="142.0" font-size="10.6" font-weight="600" fill="#57606a">Linux processes (p99 41.27 us)</text>
+  <text x="370.0" y="142.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">32.0k/s</text>
+  <rect x="16.0" y="147.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="147.5" width="9.3" height="9.5" rx="3" fill="#b45309"/>
+  <text x="16.0" y="170.0" font-size="10.6" font-weight="600" fill="#57606a">C pthreads (p99 45.09 us)</text>
+  <text x="370.0" y="170.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">28.0k/s</text>
+  <rect x="16.0" y="175.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="175.5" width="8.1" height="9.5" rx="3" fill="#475569"/>
+  <rect x="16.0" y="208.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
+  <text x="193.0" y="222.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">2.18x Go · 83.2x Linux (L2) · 8.23x Linux w/ HW-MMU</text>
+</svg>

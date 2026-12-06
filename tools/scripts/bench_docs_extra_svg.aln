@@ -1,0 +1,566 @@
+;;; tools/scripts/bench_docs_extra_svg.aln -- Responsive Light/Dark SVGs for concurrency, ML-inf, verif, tokens, code/bin, TechEmpower & MVC
+
+(module bench_docs_extra_svg
+  (export build-extra-responsive-svgs)
+  (import exp.str :as s)
+  (import exp.sjson :as j)
+  (import exp.sh :as sh)
+  (import bench_docs_common)
+  (import bench_docs_svg :as bsvg)
+  (import bench_docs_resp_svg :as bresp)
+
+  ;; ===========================================================================
+  ;; Helper Primitives
+  ;; ===========================================================================
+
+  ;; Wraps a custom 382px panel emitter into a Light/Dark responsive pair under bench-dir.
+  (def- custom-pair (bench-dir stem panel-h title desc body-fn)
+    (bresp/emit-pair bench-dir stem (bresp/wrap-panel-svg panel-h title desc body-fn)))
+
+  ;; Formats req/s compactly as k/s or whole req/s.
+  (def- fmt-web-rps (v)
+    (cond
+      ((not (pos-f64-p v)) "n/a")
+      ((f64-ge v 1000000.0) (cat (fmt-f64-dec (f64/ v 1000000.0) 2 t) "M/s"))
+      ((f64-ge v 1000.0) (cat (fmt-f64-dec (f64/ v 1000.0) 1 t) "k/s"))
+      (t (cat (fmt-f64-dec v 0 t) "/s"))))
+
+  ;; Formats microseconds cleanly for latency panels.
+  (def- fmt-us-lat (v)
+    (cond
+      ((not (pos-f64-p v)) "n/a")
+      ((f64-ge v 1000.0) (cat (fmt-f64-dec (f64/ v 1000.0) 2 t) " ms"))
+      (t (cat (fmt-f64-dec v 0 t) " us"))))
+
+  ;; Formats integer LOC values.
+  (def- fmt-loc (v)
+    (if (pos-f64-p v) (cat (s/fmt-commas (f64->int (f64+ v 0.5))) " LOC") "n/a"))
+
+  ;; Formats megabyte memory values with one decimal.
+  (def- fmt-mb1 (v)
+    (if (pos-f64-p v) (cat (fmt-f64-dec v 1 t) " MB") "n/a"))
+
+  ;; Formats ratio num/den with 1 decimal when >= 10x, 2 decimals otherwise.
+  (def- fmt-rx (num den)
+    (if (and (pos-f64-p num) (pos-f64-p den))
+      (fmt-ratio num den (if (f64-ge (f64/ num den) 10.0) 1 2))
+      "n/a"))
+
+  ;; ===========================================================================
+  ;; 1. Concurrency (conc-1..4) -- Reuses bsvg/emit-conc-panel
+  ;; ===========================================================================
+
+  ;; Builds all 4 responsive Light/Dark ACR concurrency panels from bench/acr/conc_bench/results.json.
+  (def- build-conc-panels (bench-dir conc)
+    (let* ((mdot-sep (cat " " (u-mdot) " "))
+           (specs (list
+                    (vec "alien" "Alien ACR" (arm-color "alien_pure") t)
+                    (vec "go" "Go" (arm-color "go") nil)
+                    (vec "erl" "Erlang" (arm-color "erlang") nil)
+                    (vec "node" "Node.js" (arm-color "node") nil)
+                    (vec "c" "C" (arm-color "c_o2") nil)
+                    (vec "rust" "Rust" (arm-color "rust_o") nil)))
+           (pp-rows (bsvg/conc-collect-rows conc "pingpong" "ns_per_hop" specs nil))
+           (ht-rows (bsvg/conc-collect-rows conc "http_ka" "req_per_sec" specs nil))
+           (rg-rows (bsvg/conc-collect-rows conc "ring" "ns_per_hop" specs nil))
+           (ch-rows (bsvg/conc-collect-rows conc "churn" "us_per_actor" specs nil))
+           (pp-r (get-conc-param-int conc "pingpong" "rounds" 100000))
+           (pp-h (get-conc-param-int conc "pingpong" "hops" (* pp-r 2)))
+           (pp-sub (cat (fmt-count-short pp-r) " rounds (" (fmt-count-short pp-h) " hops)" mdot-sep "Lower is better"))
+           (ht-c (get-conc-param-int conc "http_ka" "clients" 64))
+           (ht-q (get-conc-param-int conc "http_ka" "reqs_per_client" 200))
+           (ht-sub (cat (str ht-c) " clients x " (str ht-q) " reqs" mdot-sep "Higher is better"))
+           (ht-b (bsvg/conc-http-badge
+                   (get-conc-float conc "http_ka" "alien" "req_per_sec")
+                   (get-conc-float conc "http_ka" "node" "req_per_sec")
+                   (get-conc-float conc "http_ka" "go" "req_per_sec")
+                   (get-conc-float conc "http_ka" "erl" "req_per_sec")))
+           (rg-n (get-conc-param-int conc "ring" "n" 1000))
+           (rg-m (get-conc-param-int conc "ring" "m" 100))
+           (rg-h (get-conc-param-int conc "ring" "hops" (* rg-n rg-m)))
+           (rg-t (cat (s/fmt-commas rg-n) "-Actor Ring (ns/hop)"))
+           (rg-sub (cat "N=" (s/fmt-commas rg-n) ", M=" (s/fmt-commas rg-m) " (" (fmt-count-short rg-h) " hops)" mdot-sep "Lower is better"))
+           (ch-n (get-conc-param-int conc "churn" "n" 10000))
+           (ch-sub (cat (s/fmt-commas ch-n) " spawn+reply+exit" mdot-sep "Lower is better")))
+      (append
+        (custom-pair bench-dir "conc-1" 256.0 "Actor Ping-Pong (ns/hop)" "6-language actor ping-pong latency."
+          (lambda (px py pw ph acc)
+            (bsvg/emit-conc-panel px py pw ph "Actor Ping-Pong (ns/hop)" pp-sub pp-rows nil conc-fmt-ns
+              (bsvg/conc-wl-lower-badge conc "pingpong" "ns_per_hop") acc)))
+        (append
+          (custom-pair bench-dir "conc-2" 256.0 "HTTP/1.1 Keep-Alive (req/s)" "6-language HTTP/1.1 keep-alive throughput."
+            (lambda (px py pw ph acc)
+              (bsvg/emit-conc-panel px py pw ph "HTTP/1.1 Keep-Alive (req/s)" ht-sub ht-rows t conc-fmt-rps ht-b acc)))
+          (append
+            (custom-pair bench-dir "conc-3" 256.0 rg-t "6-language 1,000-actor ring hop latency."
+              (lambda (px py pw ph acc)
+                (bsvg/emit-conc-panel px py pw ph rg-t rg-sub rg-rows nil conc-fmt-ns
+                  (bsvg/conc-wl-lower-badge conc "ring" "ns_per_hop") acc)))
+            (custom-pair bench-dir "conc-4" 256.0 "Actor Churn (us/actor)" "6-language actor spawn/reply/exit latency."
+              (lambda (px py pw ph acc)
+                (bsvg/emit-conc-panel px py pw ph "Actor Churn (us/actor)" ch-sub ch-rows nil conc-fmt-us
+                  (bsvg/conc-wl-lower-badge conc "churn" "us_per_actor") acc))))))))
+
+  ;; ===========================================================================
+  ;; 2. Alien-ML Quantized Inference (ml-inf-1..2) -- Reuses bsvg emitters
+  ;; ===========================================================================
+
+  ;; Builds both responsive Light/Dark Alien-ML quantized inference panels from bench/ml/results.json.
+  (def- build-ml-inf-panels (bench-dir ml)
+    (let* ((mdot-sep (cat " " (u-mdot) " "))
+           (m-fp32 (get-ml-inf-mode ml "fp32"))
+           (m-q8 (get-ml-inf-mode ml "q8_0"))
+           (m-vnni (get-ml-inf-mode ml "q8_vnni"))
+           (m-q4 (get-ml-inf-mode ml "q4_g32"))
+           (tps-fp32 (valid-pos-float (jget-raw m-fp32 "decode_tok_per_sec")))
+           (tps-q8 (valid-pos-float (jget-raw m-q8 "decode_tok_per_sec")))
+           (tps-vnni (valid-pos-float (jget-raw m-vnni "decode_tok_per_sec")))
+           (tps-q4 (valid-pos-float (jget-raw m-q4 "decode_tok_per_sec")))
+           (b-fp32 (valid-nonneg-int (jget-raw m-fp32 "linear_bytes")))
+           (b-q8 (valid-nonneg-int (jget-raw m-q8 "linear_bytes")))
+           (b-vnni (valid-nonneg-int (jget-raw m-vnni "linear_bytes")))
+           (b-q4 (valid-nonneg-int (jget-raw m-q4 "linear_bytes")))
+           (rc-cold (get-ml-inf-f64 ml "radix_prefix_cache" "cold_ttft_ms"))
+           (rc-warm (get-ml-inf-f64 ml "radix_prefix_cache" "warm_ttft_ms"))
+           (fk-indep (get-ml-inf-f64 ml "fork_rollouts" "indep_ms"))
+           (fk-fork (get-ml-inf-f64 ml "fork_rollouts" "fork_ms")))
+      (append
+        (custom-pair bench-dir "ml-inf-1" 270.0 "Quantized Decode by Mode"
+          "Alien-ML quantized decode tok/s across FP32, Q8_0, Q8_VNNI, and Q4_G32."
+          (lambda (px py pw ph acc)
+            (bsvg/emit-ml-panel3-decode px py pw ph mdot-sep tps-fp32 tps-q8 tps-vnni tps-q4 b-fp32 b-q4 acc)))
+        (custom-pair bench-dir "ml-inf-2" 270.0 "Quantized Weights, Prefix Cache & CoW Fork"
+          "Alien-ML quantized weight compression, radix prefix cache TTFT, and CoW fork latency."
+          (lambda (px py pw ph acc)
+            (bsvg/emit-ml-panel4-inf px py pw ph mdot-sep m-fp32 m-q8 m-vnni m-q4
+              b-fp32 b-q8 b-vnni b-q4 rc-cold rc-warm fk-indep fk-fork acc))))))
+
+  ;; ===========================================================================
+  ;; 3. Formal Verifiability with Lean 4 (verif-1..3)
+  ;; ===========================================================================
+
+  ;; Emits the standalone Static Verification Hazards panel (7 languages) into a 382px card.
+  (def- emit-verif-haz-panel (px py pw ph surface acc)
+    (let* ((mdot-sep (cat " " (u-mdot) " "))
+           (haz-rows (lmap
+                       (lambda (sp)
+                         (vec (at sp 1) (compute-static-hazards (jget-raw surface (at sp 0)))
+                              (arm-color (at sp 2)) (at sp 3)))
+                       (list (vec "alien" "Alien" "alien_pure" t)
+                             (vec "erlang" "Erlang (OTP)" "erlang" nil)
+                             (vec "python" "Python" "python" nil)
+                             (vec "rust" "Rust" "rust_o" nil)
+                             (vec "go" "Go" "go" nil)
+                             (vec "node" "Node.js" "node" nil)
+                             (vec "c" "C11" "c_o2" nil))))
+           (bw-max (f64- pw 28.0))
+           (vis-items (lfilter-map
+                        (lambda (r)
+                          (let* ((hv (at r 1)) (fv (if (pos-int-p hv) (int->finite-f64-opt hv) nil)))
+                            (if (not (null fv)) (vec fv (at r 3)) nil)))
+                        haz-rows))
+           (win (bsvg/vis-select-window vis-items bw-max nil))
+           (drawn-refs (lfilter-map
+                         (lambda (r)
+                           (let* ((hv (at r 1)) (fv (if (pos-int-p hv) (int->finite-f64-opt hv) nil)))
+                             (if (and (not (null fv)) (bsvg/vis-in-window-p fv win))
+                               (vec fv (bsvg/vis-short-label (at r 0)) (at r 3))
+                               nil)))
+                         haz-rows))
+           (vnames (lfilter-map
+                     (lambda (r)
+                       (let* ((hv (at r 1)) (fv (if (pos-int-p hv) (int->finite-f64-opt hv) nil)))
+                         (if (and (pos-int-p hv) (not (bsvg/vis-in-window-p fv win)))
+                           (bsvg/vis-short-label (at r 0))
+                           nil)))
+                     haz-rows))
+           (sub (bsvg/vis-panel-subtitle "7 langs: mut, ptr, alloc, unsafe, FFI, UB" vnames "" t "too small" mdot-sep))
+           (acc1 (bsvg/emit-panel-frame px py pw ph "Static Verification Hazards" sub acc)))
+      (bsvg/emit-haz-rows haz-rows 0 px py pw win drawn-refs acc1)))
+
+  ;; Builds all 3 responsive Light/Dark Lean 4 formal verifiability panels from verif_results.json.
+  (def- build-verif-panels (bench-dir verif)
+    (let* ((lean (j/jget-map verif "lean4_formal_verification" (map)))
+           (alien-l (j/jget-map lean "alien" (map)))
+           (c11-l (j/jget-map lean "c11_model" (map)))
+           (surface (j/jget-map verif "static_verification_surface" (map)))
+           (alien-ext-ms (valid-nonneg-float (jget-raw alien-l "extraction_ms")))
+           (alien-proof-loc (valid-nonneg-int (jget-raw alien-l "proofs_lean_loc")))
+           (alien-ext-loc (valid-nonneg-int (jget-raw alien-l "extracted_lean_loc")))
+           (alien-hyps (valid-nonneg-int (jget-raw alien-l "total_hypotheses_7_theorems")))
+           (al-total (valid-nonneg-int (jget-raw alien-l "core_theorems_total")))
+           (c-proof-loc (valid-nonneg-int (jget-raw c11-l "model_and_proofs_lean_loc")))
+           (c-hyps (valid-nonneg-int (jget-raw c11-l "total_hypotheses_7_theorems"))))
+      (append
+        (custom-pair bench-dir "verif-1" 266.0 "Handwritten Lean 4 Proof LOC"
+          "Handwritten Lean 4 proof lines comparing Alien and C11 machine model."
+          (lambda (px py pw ph acc)
+            (bsvg/emit-verif-panel1 px py pw ph al-total alien-l alien-proof-loc alien-ext-loc alien-ext-ms c-proof-loc acc)))
+        (append
+          (custom-pair bench-dir "verif-2" 266.0 "Manual Proof Hypotheses"
+            "Explicit theorem preconditions across 7 universal Lean 4 theorems."
+            (lambda (px py pw ph acc)
+              (bsvg/emit-verif-panel2 px py pw ph al-total alien-hyps c-hyps acc)))
+          (custom-pair bench-dir "verif-3" 266.0 "Static Verification Hazards"
+            "7-language static verification hazard audit (mut, ptr, alloc, unsafe, FFI, UB)."
+            (lambda (px py pw ph acc)
+              (emit-verif-haz-panel px py pw ph surface acc)))))))
+
+  ;; ===========================================================================
+  ;; 4. Agent Token Efficiency (tokens-1..2) & Code/Binary Footprint (code-1..2)
+  ;; ===========================================================================
+
+  ;; Emits one token/LOC metric panel into a standalone 382px card.
+  (def- emit-token-panel (px py pw ph title sub-base rows unit badge acc)
+    (let* ((bw-max (f64- pw 28.0))
+           (mdot-sep (cat " " (u-mdot) " "))
+           (win (bsvg/vis-select-window
+                  (lfilter-map
+                    (lambda (r)
+                      (let* ((v (at r 2)) (fv (if (pos-int-p v) (int->finite-f64-opt v) nil)))
+                        (if (not (null fv)) (vec fv (at r 4)) nil)))
+                    rows)
+                  bw-max nil))
+           (refs (lfilter-map
+                   (lambda (r)
+                     (let* ((v (at r 2)) (fv (if (pos-int-p v) (int->finite-f64-opt v) nil)))
+                       (if (and (not (null fv)) (bsvg/vis-in-window-p fv win))
+                         (vec fv (bsvg/vis-short-label (at r 1)) (at r 4))
+                         nil)))
+                   rows))
+           (vnames (lfilter-map
+                     (lambda (r)
+                       (let* ((v (at r 2)) (fv (if (pos-int-p v) (int->finite-f64-opt v) nil)))
+                         (if (and (pos-int-p v) (not (bsvg/vis-in-window-p fv win)))
+                           (bsvg/vis-short-label (at r 1))
+                           nil)))
+                     rows))
+           (acc1 (bsvg/emit-panel-frame px py pw ph title
+                   (bsvg/vis-panel-subtitle sub-base vnames "Lower is better" nil "" mdot-sep) acc))
+           (acc2 (bsvg/emit-token-panel-rows rows 0 px py pw win refs unit acc1)))
+      (if (null badge) acc2 (bsvg/emit-two-panel-badge px py pw ph "9.4" badge acc2))))
+
+  ;; Builds both responsive Light/Dark token efficiency panels from bench/results.json.
+  (def- build-token-panels (bench-dir results)
+    (let* ((specs (list
+                    (vec "alien" "Alien" (arm-color "alien_pure") t)
+                    (vec "python" "Python" (arm-color "python") nil)
+                    (vec "erlang" "Erlang" (arm-color "erlang") nil)
+                    (vec "node" "Node.js" (arm-color "node") nil)
+                    (vec "go" "Go" (arm-color "go") nil)
+                    (vec "rust" "Rust" (arm-color "rust_o") nil)
+                    (vec "c" "C11" (arm-color "c_o2") nil)))
+           (cm (bsvg/collect-token-metrics specs results nil nil nil nil))
+           (tok-rows (sort-by (at cm 0) bsvg/metric-row-le))
+           (loc-rows (sort-by (at cm 1) bsvg/metric-row-le))
+           (a-tok (get-code-int results "alien" "code_est_llm_tokens" "est_llm_tokens"))
+           (tok-b (if (pos-int-p a-tok)
+                    (fmt-pct-vs-list a-tok "fewer"
+                      (list (cons (get-code-int results "go" "code_est_llm_tokens" "est_llm_tokens") "Go")
+                            (cons (get-code-int results "rust" "code_est_llm_tokens" "est_llm_tokens") "Rust")
+                            (cons (get-code-int results "c" "code_est_llm_tokens" "est_llm_tokens") "C")))
+                    nil))
+           (a-loc (get-code-int results "alien" "code_loc" "loc"))
+           (loc-b (if (pos-int-p a-loc)
+                    (fmt-pct-vs-list a-loc "less"
+                      (list (cons (get-code-int results "rust" "code_loc" "loc") "Rust")
+                            (cons (get-code-int results "c" "code_loc" "loc") "C")
+                            (cons (get-code-int results "go" "code_loc" "loc") "Go")))
+                    nil)))
+      (append
+        (custom-pair bench-dir "tokens-1" 290.0 "Est. LLM Tokens (code bytes / 4)"
+          "Estimated LLM tokens across 7 languages on comment-stripped mini_alien.*."
+          (lambda (px py pw ph acc)
+            (emit-token-panel px py pw ph "Est. LLM Tokens (code bytes / 4)"
+              "Fewer tokens = smaller agent context" tok-rows "tok" tok-b acc)))
+        (custom-pair bench-dir "tokens-2" 290.0 "Non-Comment Code LOC"
+          "Non-comment source LOC across 7 languages on mini_alien.*."
+          (lambda (px py pw ph acc)
+            (emit-token-panel px py pw ph "Non-Comment Code LOC"
+              "S-expressions + 1-token defaults + GC" loc-rows "LOC" loc-b acc))))))
+
+  ;; Builds both responsive Light/Dark source-size & compiled-binary panels from bench/results.json.
+  (def- build-code-bin-panels (bench-dir results)
+    (let* ((code (j/jget-map results "code" (map)))
+           (go-ver (get-go-version-short results "go"))
+           (node-lbl (get-node-label results))
+           (py-short (get-py-short results))
+           (mdot-sep (cat " " (u-mdot) " "))
+           (code-rows (list
+                        (vec "Alien" (j/jget-map code "alien" (map)) (arm-color "alien_pure") t)
+                        (vec "Erlang" (j/jget-map code "erlang" (map)) (arm-color "erlang") nil)
+                        (vec "Python" (j/jget-map code "python" (map)) (arm-color "python") nil)
+                        (vec "Node.js" (j/jget-map code "node" (map)) (arm-color "node") nil)
+                        (vec "Rust" (j/jget-map code "rust" (map)) (arm-color "rust_o") nil)
+                        (vec "C11" (j/jget-map code "c" (map)) (arm-color "c_o2") nil)
+                        (vec "Go" (j/jget-map code "go" (map)) (arm-color "go") nil)))
+           (bin-rows (list
+                       (vec (bsvg/bin-arm-label results "Erlang" "erlang" "") (get-compile-bytes results "erlang") (arm-color "erlang") nil)
+                       (vec (bsvg/bin-arm-label results "C -O2" "c_o2" "") (get-compile-bytes results "c_o2") (arm-color "c_o2") nil)
+                       (vec (bsvg/bin-arm-label results "Alien -O1" "alien_pure" "") (get-compile-bytes results "alien_pure") (arm-color "alien_pure") t)
+                       (vec (bsvg/bin-arm-label results "Alien -O2" "alien_o2" "") (get-compile-bytes results "alien_o2") (arm-color "alien_o2") t)
+                       (vec (bsvg/bin-arm-label results "Go" "go" go-ver) (get-compile-bytes results "go") (arm-color "go") nil)
+                       (vec (bsvg/bin-arm-label results "Rust -O" "rust_o" "") (get-compile-bytes results "rust_o") (arm-color "rust_o") nil)
+                       (vec node-lbl nil (arm-color "node") nil)
+                       (vec (cat "Python (" py-short ")") nil (arm-color "python") nil)))
+           (a-loc (get-code-int results "alien" "loc" nil))
+           (p1-b (if (pos-int-p a-loc)
+                   (fmt-pct-vs-list a-loc "smaller"
+                     (list (cons (get-code-int results "rust" "loc" nil) "Rust")
+                           (cons (get-code-int results "c" "loc" nil) "C")
+                           (cons (get-code-int results "go" "loc" nil) "Go")))
+                   nil))
+           (al-bs (keep-some (list (let ((v (get-compile-bytes results "alien_pure"))) (if (pos-int-p v) v nil))
+                                   (let ((v (get-compile-bytes results "alien_o2"))) (if (pos-int-p v) v nil)))))
+           (p2-b (if (null al-bs) nil
+                   (fmt-pct-vs-list (s/max-i64 al-bs) "smaller"
+                     (list (cons (get-compile-bytes results "go") "Go")
+                           (cons (get-compile-bytes results "rust_o") "Rust -O"))))))
+      (append
+        (custom-pair bench-dir "code-1" 326.0 "Source Size (Total LOC & Est. Tokens)"
+          "Total source LOC and estimated LLM tokens across all 7 languages."
+          (lambda (px py pw ph acc)
+            (let* ((bw-max (f64- pw 28.0))
+                   (vis (lfilter-map
+                          (lambda (r)
+                            (let* ((e (at r 1))
+                                   (v (if (mapp e) (valid-nonneg-int (jget-raw e "loc")) nil))
+                                   (fv (if (pos-int-p v) (int->finite-f64-opt v) nil)))
+                              (if (not (null fv)) (vec fv (bsvg/vis-short-label (at r 0)) (at r 3)) nil)))
+                          code-rows))
+                   (win (bsvg/vis-select-window (lmap (lambda (x) (vec (at x 0) (at x 2))) vis) bw-max nil))
+                   (part (bsvg/vis-partition-rows vis win nil nil))
+                   (acc1 (bsvg/emit-panel-frame px py pw ph "Source Size (Total LOC & Est. Tokens)"
+                           (bsvg/vis-panel-subtitle "Compact 1-token defaults with gradual types" (cdr part) "" nil "" mdot-sep) acc))
+                   (acc2 (bsvg/emit-code-size-rows code-rows 0 px py pw win (car part) acc1)))
+              (if (null p1-b) acc2 (bsvg/emit-two-panel-badge px py pw ph "9.2" (cat "Alien source: " p1-b) acc2)))))
+        (custom-pair bench-dir "code-2" 326.0 "Compiled Binary / Bytecode (KB / MB)"
+          "Compiled static binary or bytecode sizes across compiled languages."
+          (lambda (px py pw ph acc)
+            (let* ((bw-max (f64- pw 28.0))
+                   (vis (lfilter-map
+                          (lambda (r)
+                            (let* ((b (at r 1)) (fv (if (pos-int-p b) (int->finite-f64-opt b) nil)))
+                              (if (not (null fv)) (vec fv (bsvg/vis-short-label (at r 0)) (at r 3)) nil)))
+                          bin-rows))
+                   (win (bsvg/vis-select-window (lmap (lambda (x) (vec (at x 0) (at x 2))) vis) bw-max nil))
+                   (part (bsvg/vis-partition-rows vis win nil nil))
+                   (acc1 (bsvg/emit-panel-frame px py pw ph "Compiled Binary / Bytecode (KB / MB)"
+                           (bsvg/vis-panel-subtitle (cat "Static 0-libc ELF64 binaries" mdot-sep "Linear scale")
+                             (cdr part) "" nil "" mdot-sep) acc))
+                   (acc2 (bsvg/emit-bin-size-rows bin-rows 0 px py pw win (car part) acc1)))
+              (if (null p2-b) acc2 (bsvg/emit-two-panel-badge px py pw ph "9.2" (cat "Alien static ELF64: " p2-b) acc2))))))))
+
+  ;; ===========================================================================
+  ;; 5. TechEmpower HTTP + AlienDB (te-1..6) from bench/web/techempower/results.json
+  ;; ===========================================================================
+
+  ;; Extracts a numeric metric from a workloads.<wk>.<arm>.<field> entry in Web/MVC JSON.
+  (def- web-wl-f64 (doc wk arm fld)
+    (let* ((wls (j/jget-map doc "workloads" (map)))
+           (w (j/jget-map wls wk (map)))
+           (a (j/jget-map w arm (map))))
+      (valid-pos-float (jget-raw a fld))))
+
+  ;; Finds the (label . val) pair with the largest positive score in pairs, or nil if empty.
+  (def- max-named-pair (pairs best)
+    (if (null pairs)
+      best
+      (let* ((p (car pairs))
+             (v (cdr p))
+             (next (if (and (pos-f64-p v) (or (null best) (f64> v (cdr best)))) p best)))
+        (max-named-pair (cdr pairs) next))))
+
+  ;; Builds a truthful throughput badge for one TechEmpower endpoint.
+  (def- te-badge (te wk mdot-sep)
+    (let* ((al (web-wl-f64 te wk "alien" "median_req_per_sec"))
+           (bn (web-wl-f64 te wk "bun" "median_req_per_sec"))
+           (go (web-wl-f64 te wk "go" "median_req_per_sec"))
+           (nd (web-wl-f64 te wk "node" "median_req_per_sec"))
+           (py (web-wl-f64 te wk "python" "median_req_per_sec"))
+           (top (max-named-pair (list (cons "AlienWeb" al) (cons "Bun" bn) (cons "Go" go)
+                                      (cons "Node.js" nd) (cons "Python" py)) nil)))
+      (cond
+        ((or (null top) (not (pos-f64-p al))) nil)
+        ((equal (car top) "AlienWeb")
+         (let ((parts (keep-some
+                        (list (if (pos-f64-p bn) (cat (fmt-rx al bn) " Bun") nil)
+                              (if (pos-f64-p go) (cat (fmt-rx al go) " Go") nil)
+                              (if (pos-f64-p nd) (cat (fmt-rx al nd) " Node") nil)))))
+           (if (null parts) nil (cat "AlienWeb #1: " (string-join parts mdot-sep)))))
+        (t
+         (cat (car top) " leads at " (fmt-web-rps (cdr top)) mdot-sep "AlienWeb " (fmt-web-rps al)
+              (if (pos-f64-p py) (cat " (" (fmt-rx al py) " Python)") ""))))))
+
+  ;; Collects 5-stack rows for one TechEmpower endpoint field.
+  (def- te-rows (te wk fld)
+    (list
+      (vec "alien" "AlienWeb" (web-wl-f64 te wk "alien" fld) (arm-color "alien_pure") t)
+      (vec "bun" "Bun" (web-wl-f64 te wk "bun" fld) (arm-color "rust_o") nil)
+      (vec "go" "Go" (web-wl-f64 te wk "go" fld) (arm-color "go") nil)
+      (vec "node" "Node.js" (web-wl-f64 te wk "node" fld) (arm-color "node") nil)
+      (vec "python" "Python (SQLite)" (web-wl-f64 te wk "python" fld) (arm-color "python") nil)))
+
+  ;; Builds all 6 responsive Light/Dark TechEmpower panels (5 endpoints + /json p50 latency).
+  (def- build-te-panels (bench-dir te)
+    (if (or (not (mapp te)) (null (get-or te "workloads" nil)))
+      nil
+      (let* ((mdot-sep (cat " " (u-mdot) " "))
+             (sub (cat "4 workers, 64 clients" mdot-sep "Higher is better"))
+             (ph 236.0)
+             (p50-al (web-wl-f64 te "json" "alien" "median_p50_us"))
+             (p50-bn (web-wl-f64 te "json" "bun" "median_p50_us"))
+             (p50-go (web-wl-f64 te "json" "go" "median_p50_us"))
+             (p50-b (if (and (pos-f64-p p50-al) (pos-f64-p p50-bn) (pos-f64-p p50-go))
+                      (cat "AlienWeb p50: " (fmt-rx p50-bn p50-al) " lower vs Bun" mdot-sep (fmt-rx p50-go p50-al) " vs Go")
+                      nil)))
+        (append
+          (bresp/stack-panel-pair bench-dir "te-1" ph 56.0 28.0 9.5
+            "TechEmpower: /json (req/s)" sub "Serialize a JSON message across 5 stacks."
+            (te-rows te "json" "median_req_per_sec") t fmt-web-rps (te-badge te "json" mdot-sep))
+          (append
+            (bresp/stack-panel-pair bench-dir "te-2" ph 56.0 28.0 9.5
+              "TechEmpower: /db (req/s)" sub "Single random World row lookup across 5 stacks."
+              (te-rows te "db" "median_req_per_sec") t fmt-web-rps (te-badge te "db" mdot-sep))
+            (append
+              (bresp/stack-panel-pair bench-dir "te-3" ph 56.0 28.0 9.5
+                "TechEmpower: /fortunes (req/s)" sub "Fetch, sort, and escape 13 HTML rows across 5 stacks."
+                (te-rows te "fortunes" "median_req_per_sec") t fmt-web-rps (te-badge te "fortunes" mdot-sep))
+              (append
+                (bresp/stack-panel-pair bench-dir "te-4" ph 56.0 28.0 9.5
+                  "TechEmpower: /queries (req/s)" sub "Read 20 World rows from one snapshot across 5 stacks."
+                  (te-rows te "queries" "median_req_per_sec") t fmt-web-rps (te-badge te "queries" mdot-sep))
+                (append
+                  (bresp/stack-panel-pair bench-dir "te-5" ph 56.0 28.0 9.5
+                    "TechEmpower: /updates (req/s)" sub "Read and update 20 World rows atomically across 5 stacks."
+                    (te-rows te "updates" "median_req_per_sec") t fmt-web-rps (te-badge te "updates" mdot-sep))
+                  (bresp/stack-panel-pair bench-dir "te-6" ph 56.0 28.0 9.5
+                    "TechEmpower: /json p50 Latency" (cat "Median latency (us)" mdot-sep "Lower is better")
+                    "Median p50 latency on /json across all 5 stacks."
+                    (te-rows te "json" "median_p50_us") nil fmt-us-lat p50-b)))))))))
+
+  ;; ===========================================================================
+  ;; 6. AlienMVC Suite (mvc-1..6) from bench/web/mvc/results.json
+  ;; ===========================================================================
+
+  ;; Collects 6-stack throughput rows for one AlienMVC workload (m1..m4).
+  (def- mvc-rps-rows (mvc wk)
+    (list
+      (vec "alienmvc" "AlienMVC" (web-wl-f64 mvc wk "alienmvc" "median_req_per_sec") (arm-color "alien_pure") t)
+      (vec "raw" "Raw AlienWeb" (web-wl-f64 mvc wk "raw_alienweb" "median_req_per_sec") (arm-color "alien_o2") t)
+      (vec "go" "Go 1.27" (web-wl-f64 mvc wk "go" "median_req_per_sec") (arm-color "go") nil)
+      (vec "bun" "Bun 1.3" (web-wl-f64 mvc wk "bun" "median_req_per_sec") (arm-color "rust_o") nil)
+      (vec "node" "Node.js v24" (web-wl-f64 mvc wk "node" "median_req_per_sec") (arm-color "node") nil)
+      (vec "python" "Python 3.9" (web-wl-f64 mvc wk "python" "median_req_per_sec") (arm-color "python") nil)))
+
+  ;; Computes maximum read-workload RSS (m1, m2, m4) for one MVC arm.
+  (def- mvc-max-read-rss (mvc arm)
+    (let ((r1 (web-wl-f64 mvc "m1" arm "median_rss_mb"))
+          (r2 (web-wl-f64 mvc "m2" arm "median_rss_mb"))
+          (r4 (web-wl-f64 mvc "m4" arm "median_rss_mb")))
+      (conc-max-pos (list r1 r2 r4))))
+
+  ;; Builds a truthful summary badge for one AlienMVC throughput workload.
+  (def- mvc-wk-badge (mvc wk mdot-sep)
+    (let* ((am (web-wl-f64 mvc wk "alienmvc" "median_req_per_sec"))
+           (rw (web-wl-f64 mvc wk "raw_alienweb" "median_req_per_sec"))
+           (go (web-wl-f64 mvc wk "go" "median_req_per_sec"))
+           (bn (web-wl-f64 mvc wk "bun" "median_req_per_sec")))
+      (if (and (pos-f64-p am) (pos-f64-p rw) (pos-f64-p go) (pos-f64-p bn))
+        (cond
+          ((and (f64-ge rw bn) (f64-ge rw go))
+           (cat "Raw AlienWeb #1 (" (fmt-web-rps rw) ")" mdot-sep "AlienMVC " (fmt-rx am go) " Go"))
+          ((f64-ge am go)
+           (cat "AlienMVC " (fmt-rx am go) " Go & " (fmt-rx am rw) " Raw" mdot-sep "Bun " (fmt-web-rps bn)))
+          (t
+           (cat "AlienMVC " (fmt-web-rps am) mdot-sep "Raw " (fmt-web-rps rw) mdot-sep "Go " (fmt-web-rps go))))
+        nil)))
+
+  ;; Builds all 6 responsive Light/Dark AlienMVC panels (M1-M4 throughput + App LOC + Read Peak RSS).
+  (def- build-mvc-panels (bench-dir mvc)
+    (if (or (not (mapp mvc)) (null (get-or mvc "workloads" nil)))
+      nil
+      (let* ((mdot-sep (cat " " (u-mdot) " "))
+             (meta (j/jget-map mvc "meta" (map)))
+             (loc (j/jget-map meta "app_loc" (map)))
+             (l-am (valid-pos-float (jget-raw loc "alienmvc")))
+             (l-py (valid-pos-float (jget-raw loc "python")))
+             (l-bn (valid-pos-float (jget-raw loc "bun_total")))
+             (l-nd (valid-pos-float (jget-raw loc "node_total")))
+             (l-go (valid-pos-float (jget-raw loc "go")))
+             (l-rw (valid-pos-float (jget-raw loc "raw_alienweb")))
+             (loc-rows (list
+                         (vec "am" "AlienMVC" l-am (arm-color "alien_pure") t)
+                         (vec "py" "Python 3.9" l-py (arm-color "python") nil)
+                         (vec "bn" "Bun 1.3" l-bn (arm-color "rust_o") nil)
+                         (vec "nd" "Node.js v24" l-nd (arm-color "node") nil)
+                         (vec "go" "Go 1.27" l-go (arm-color "go") nil)
+                         (vec "rw" "Raw AlienWeb" l-rw (arm-color "alien_o2") t)))
+             (loc-b (if (and (pos-f64-p l-am) (pos-f64-p l-go) (pos-f64-p l-rw))
+                      (cat (fmt-rx l-go l-am) " smaller vs Go" mdot-sep (fmt-rx l-rw l-am) " vs Raw"
+                           mdot-sep (fmt-rx l-bn l-am) " vs Bun/Node")
+                      nil))
+             (m-go (mvc-max-read-rss mvc "go"))
+             (m-am (mvc-max-read-rss mvc "alienmvc"))
+             (m-rw (mvc-max-read-rss mvc "raw_alienweb"))
+             (m-py (mvc-max-read-rss mvc "python"))
+             (m-bn (mvc-max-read-rss mvc "bun"))
+             (m-nd (mvc-max-read-rss mvc "node"))
+             (rss-rows (list
+                         (vec "go" "Go 1.27" m-go (arm-color "go") nil)
+                         (vec "am" "AlienMVC" m-am (arm-color "alien_pure") t)
+                         (vec "rw" "Raw AlienWeb" m-rw (arm-color "alien_o2") t)
+                         (vec "py" "Python 3.9 (4 procs)" m-py (arm-color "python") nil)
+                         (vec "bn" "Bun 1.3" m-bn (arm-color "rust_o") nil)
+                         (vec "nd" "Node.js v24" m-nd (arm-color "node") nil)))
+             (rss-b (if (and (pos-f64-p m-am) (pos-f64-p m-bn) (pos-f64-p m-nd))
+                      (cat (fmt-rx m-bn m-am) " less RAM vs Bun" mdot-sep (fmt-rx m-nd m-am) " vs Node")
+                      nil))
+             (ph 256.0))
+        (append
+          (bresp/stack-panel-pair bench-dir "mvc-1" ph 56.0 28.0 9.5
+            "MVC M1: SSR Index (req/s)" (cat "AEAD + CSRF + 50 posts HTML" mdot-sep "Higher is better")
+            "AlienMVC M1 SSR Index throughput across 6 stacks."
+            (mvc-rps-rows mvc "m1") t fmt-web-rps (mvc-wk-badge mvc "m1" mdot-sep))
+          (append
+            (bresp/stack-panel-pair bench-dir "mvc-2" ph 56.0 28.0 9.5
+              "MVC M2: JSON REST API (req/s)" (cat "HS256 JWT + 50 posts JSON" mdot-sep "Higher is better")
+              "AlienMVC M2 JSON REST API throughput across 6 stacks."
+              (mvc-rps-rows mvc "m2") t fmt-web-rps (mvc-wk-badge mvc "m2" mdot-sep))
+            (append
+              (bresp/stack-panel-pair bench-dir "mvc-3" ph 56.0 28.0 9.5
+                "MVC M3: Form POST Create (req/s)" (cat "AEAD + CSRF + DB commit" mdot-sep "Higher is better")
+                "AlienMVC M3 Form POST Create throughput across 6 stacks."
+                (mvc-rps-rows mvc "m3") t fmt-web-rps (mvc-wk-badge mvc "m3" mdot-sep))
+              (append
+                (bresp/stack-panel-pair bench-dir "mvc-4" ph 56.0 28.0 9.5
+                  "MVC M4: Validation 422 (req/s)" (cat "AEAD + CSRF + escaped 422 SSR" mdot-sep "Higher is better")
+                  "AlienMVC M4 Validation Error 422 throughput across 6 stacks."
+                  (mvc-rps-rows mvc "m4") t fmt-web-rps (mvc-wk-badge mvc "m4" mdot-sep))
+                (append
+                  (bresp/stack-panel-pair bench-dir "mvc-5" ph 56.0 28.0 9.5
+                    "MVC: Feature-Parity App LOC" (cat "Exact wc -l counts" mdot-sep "Lower is better")
+                    "Matched feature-parity application code size across all 6 stacks."
+                    loc-rows nil fmt-loc loc-b)
+                  (bresp/stack-panel-pair bench-dir "mvc-6" ph 56.0 28.0 9.5
+                    "MVC: Peak Read RSS (VmHWM)" (cat "Max of M1/M2/M4 (MB)" mdot-sep "Lower is better")
+                    "Peak read-workload resident memory across all 6 stacks."
+                    rss-rows nil fmt-mb1 rss-b)))))))))
+
+  ;; Builds all 50 remaining responsive Light/Dark benchmark panels under <assets-dir>/bench/.
+  (def build-extra-responsive-svgs (assets-dir results opt-maps)
+    (let ((bench-dir (sh/path-join assets-dir "bench")))
+      (append
+        (build-conc-panels bench-dir (get opt-maps "conc"))
+        (append
+          (build-ml-inf-panels bench-dir (get opt-maps "ml"))
+          (append
+            (build-verif-panels bench-dir (get opt-maps "verif"))
+            (append
+              (build-token-panels bench-dir results)
+              (append
+                (build-code-bin-panels bench-dir results)
+                (append
+                  (build-te-panels bench-dir (get opt-maps "web_te"))
+                  (build-mvc-panels bench-dir (get opt-maps "web_mvc"))))))))))
+)

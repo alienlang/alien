@@ -1,7 +1,7 @@
 ;;; tools/scripts/bench_docs_resp_svg.aln -- Responsive per-panel Light/Dark SVG builders for update-bench-docs
 
 (module bench_docs_resp_svg
-  (export build-responsive-svgs svg-to-dark)
+  (export build-responsive-svgs svg-to-dark wrap-panel-svg emit-pair stack-panel-pair)
   (import exp.str :as s)
   (import exp.sjson :as j)
   (import exp.sh :as sh)
@@ -70,7 +70,7 @@
     (svg-dark-loop svg 0 (len svg) 0 (dark-hex-map) nil))
 
   ;; Wraps one 382px panel emitter in a standalone responsive 386px SVG card rendered at width="390".
-  (def- wrap-panel-svg (panel-h aria-title desc body-fn)
+  (def wrap-panel-svg (panel-h aria-title desc body-fn)
     (let* ((h (fx+ (f64->int (f64-ceil panel-h)) 4))
            (hs (str h))
            (head (list
@@ -84,13 +84,13 @@
       (bsvg/svg-finish acc)))
 
   ;; Emits a (light . dark) pair of (path . svg-text) outputs under bench-dir for stem.
-  (def- emit-pair (bench-dir stem light-svg)
+  (def emit-pair (bench-dir stem light-svg)
     (list
       (cons (sh/path-join bench-dir (cat stem "-light.svg")) light-svg)
       (cons (sh/path-join bench-dir (cat stem "-dark.svg")) (svg-to-dark light-svg))))
 
   ;; Builds a standalone stack-style responsive panel pair (light + dark) with configurable geometry.
-  (def- stack-panel-pair (bench-dir stem panel-h row-y0 stride bar-h title sub desc rows hi fmt-fn badge)
+  (def stack-panel-pair (bench-dir stem panel-h row-y0 stride bar-h title sub desc rows hi fmt-fn badge)
     (emit-pair bench-dir stem
       (wrap-panel-svg panel-h title desc
         (lambda (px py pw ph acc)

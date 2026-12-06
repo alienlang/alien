@@ -750,11 +750,26 @@ pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
 }
 ```
 
-![AlienOS benchmark: pinned IPC, fan-out, recovery, and primitive controls](docs/assets/bench-os.svg)
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-1-light.svg"><img src="docs/assets/bench/os-1-light.svg" alt="AlienOS: Scheduled IPC Ping-Pong" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-2-light.svg"><img src="docs/assets/bench/os-2-light.svg" alt="AlienOS: 4-Worker Fan-Out / Fan-In" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-3-light.svg"><img src="docs/assets/bench/os-3-light.svg" alt="AlienOS: Crash and Replacement" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-4-light.svg"><img src="docs/assets/bench/os-4-light.svg" alt="AlienOS: Layer-0 Primitives vs C -O3" width="390"></picture>
+</p>
 
-![AlienOS multi-domain /dev/kvm hardware-MMU microkernel vs bare-metal C and Linux](docs/assets/bench-os-linux.svg)
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-kvm-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-kvm-1-light.svg"><img src="docs/assets/bench/os-kvm-1-light.svg" alt="AlienOS KVM HW-MMU: CR3+PCID IPC" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-kvm-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-kvm-2-light.svg"><img src="docs/assets/bench/os-kvm-2-light.svg" alt="AlienOS KVM HW-MMU: Demand Page Fault" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-kvm-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-kvm-3-light.svg"><img src="docs/assets/bench/os-kvm-3-light.svg" alt="AlienOS KVM HW-MMU: Fault and Respawn" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-kvm-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-kvm-4-light.svg"><img src="docs/assets/bench/os-kvm-4-light.svg" alt="AlienOS KVM HW-MMU: Cross-Core Poll IPC" width="390"></picture>
+</p>
 
-![AlienOS 1,000-domain density, 4-stage RPC, and 100-domain fault storm](docs/assets/bench-os-density.svg)
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-den-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-den-1-light.svg"><img src="docs/assets/bench/os-den-1-light.svg" alt="AlienOS: 1,000 Domains Launch Time" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-den-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-den-2-light.svg"><img src="docs/assets/bench/os-den-2-light.svg" alt="AlienOS: 1,000 Domains Live PSS Footprint" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-den-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-den-3-light.svg"><img src="docs/assets/bench/os-den-3-light.svg" alt="AlienOS: 50k 4-Stage RPC Throughput" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-den-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-den-4-light.svg"><img src="docs/assets/bench/os-den-4-light.svg" alt="AlienOS: 100-Domain Fault Storm Recovery" width="390"></picture>
+</p>
 
 | Bare-Metal `/dev/kvm` Ring-3 -> Ring-0 `SYSCALL`/`SYSRET` (200k iters x 27 pooled rounds) | Alien-S (Ring 0) | Bare-Metal C `-O3` (Ring 0) | vs. C `-O3` | Host Linux Syscall Context\* |
 |---|---:|---:|---:|---:|
