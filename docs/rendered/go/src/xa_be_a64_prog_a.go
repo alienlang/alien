@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 61 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,6 +11,48 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return alEq(a, b)
+	}
+}
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alLen(v any) int64 {
 	switch x := v.(type) {
@@ -218,8 +260,6 @@ func xaBeA64RtDataStrs() any {
 	)
 }
 
-// Emit the core RW runtime data layout: GC-scanned static root slots (`rt_static_roots_start..end`),
-// symbol/actor/peer/unix-fd tables, thread-pool state, and CLI option globals.
 // Pack a list of 32-bit unsigned words into little-endian raw bytes (tail-recursive helper).
 // local
 func xaBeA64U32ListBytesLoop(ws any, acc any) any {
@@ -304,9 +344,30 @@ func xaBeA64Sha256K64Bytes() any {
 	)
 }
 
-// Emit AArch64 hardware feature flags, SHA-256 K64 table, and CPU-override env prefixes for target `apple-p`.
+// Return true when `tgt-desc` and `minos` statically guarantee optional ARMv8.0 / mandatory ARMv8.1 CRC32
+// (macOS, iOS simulator, or iOS with `--minos >= 16`; iOS `< 16` includes A7/A8/A9 which lack CRC32).
 // local
-func xaBeA64RtDataHwTail(appleP any) any {
+func xaBeA64StaticCrc32P(tgtDesc any, minos any) any {
+	if (tgtDesc == nil) {
+		return nil
+	} else {
+		os := xaTgtOs(tgtDesc)
+		if (alEqual(os, "darwin") || alEqual(os, "ios-sim")) {
+			return true
+		} else if alEqual(os, "ios") {
+			return (xaBeA64MinosMajor(minos) >= 16)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Emit AArch64 hardware feature flags, SHA-256 K64 table, and Linux/Android CPU-override env prefixes for
+// `tgt-desc` and `minos` (`rt_has_sha_ni=1` on Apple arm64; `rt_has_sse42=1` only when static CRC32 is guaranteed).
+// local
+func xaBeA64RtDataHwTail(tgtDesc any, minos any) any {
+	appleP := alAnd((!(tgtDesc == nil)), func() any { return xaTgtAppleP(tgtDesc) })
+	crc32P := xaBeA64StaticCrc32P(tgtDesc, minos)
 	return xaAppendFast(
 		[]any{
 			[]any{alSym("lbl"), "rt_has_avx2_fma"},
@@ -314,7 +375,7 @@ func xaBeA64RtDataHwTail(appleP any) any {
 			[]any{alSym("lbl"), "rt_has_sha_ni"},
 			[]any{alSym("u64"), func() any { if alTruthy(appleP) { return 1 }; return 0 }()},
 			[]any{alSym("lbl"), "rt_has_sse42"},
-			[]any{alSym("u64"), func() any { if alTruthy(appleP) { return 1 }; return 2 }()},
+			[]any{alSym("u64"), func() any { if alTruthy(crc32P) { return 1 }; return 2 }()},
 			[]any{alSym("align16")},
 			[]any{alSym("lbl"), "a64_sha256_k64"},
 			[]any{alSym("bytes"), xaBeA64Sha256K64Bytes()},
@@ -329,17 +390,18 @@ func xaBeA64RtDataHwTail(appleP any) any {
 	)
 }
 
-// Emit core RW runtime data layout parameterized by `apple-p` (Apple Silicon baseline guarantees CRC32 + SHA2).
-func xaBeA64RtDataGlobalsBaseTgt(appleP any) any {
-	return xaAppendFast(xaBeA64RtDataGlobalsBaseCore(), xaBeA64RtDataHwTail(appleP))
+// Emit core RW runtime data layout parameterized by `tgt-desc` and `minos` for static Apple HW feature baselines.
+func xaBeA64RtDataGlobalsBaseTgt(tgtDesc any, minos any) any {
+	return xaAppendFast(xaBeA64RtDataGlobalsBaseCore(), xaBeA64RtDataHwTail(tgtDesc, minos))
 }
 
 // Emit core RW runtime data layout with default Linux/Android conservative HW flags (probed at startup).
 func xaBeA64RtDataGlobalsBase() any {
-	return xaBeA64RtDataGlobalsBaseTgt(nil)
+	return xaBeA64RtDataGlobalsBaseTgt(nil, nil)
 }
 
-// Emit core RW runtime data layout before the hardware feature tail.
+// Emit the core RW runtime data layout: GC-scanned static root slots (`rt_static_roots_start..end`),
+// symbol/actor/peer/unix-fd tables, thread-pool state, and CLI option globals.
 // local
 func xaBeA64RtDataGlobalsBaseCore() any {
 	return []any{
@@ -583,8 +645,8 @@ func xaBeA64RtJitSymtabData(syms any) any {
 }
 
 // Assemble all static runtime `.data` forms (core strings, empty string, globals, builtin closures, and JIT symtab)
-// with `apple-p` selecting baseline Apple Silicon CRC32/SHA2 flags.
-func xaBeA64RtDataForOptsTgt(bcloRefs any, jitSyms any, appleP any) any {
+// with `tgt-desc` and `minos` selecting static Apple HW feature baselines.
+func xaBeA64RtDataForOptsTgt(bcloRefs any, jitSyms any, tgtDesc any, minos any) any {
 	bcloData := func() any { if (bcloRefs == nil) { return nil }; return xaBeA64RtBcloDataLoop(bcloRefs, xaAirRtBcloTable(), map[any]any{}, nil) }()
 	symtabData := func() any { if (jitSyms == nil) { return []any{[]any{alSym("lbl"), "rt_jit_symtab"}, []any{alSym("u64"), 0}, []any{alSym("u64"), 0}} }; return xaBeA64RtJitSymtabData(jitSyms) }()
 	return xaAppendFast(
@@ -608,14 +670,14 @@ func xaBeA64RtDataForOptsTgt(bcloRefs any, jitSyms any, appleP any) any {
 		},
 		xaAppendFast(
 			xaBeA64RtDataStrs(),
-			xaAppendFast(xaBeA64RtDataGlobalsBaseTgt(appleP), xaAppendFast(bcloData, symtabData)),
+			xaAppendFast(xaBeA64RtDataGlobalsBaseTgt(tgtDesc, minos), xaAppendFast(bcloData, symtabData)),
 		),
 	)
 }
 
 // Assemble all static runtime `.data` forms with default Linux/Android conservative HW flags.
 func xaBeA64RtDataForOpts(bcloRefs any, jitSyms any) any {
-	return xaBeA64RtDataForOptsTgt(bcloRefs, jitSyms, nil)
+	return xaBeA64RtDataForOptsTgt(bcloRefs, jitSyms, nil, nil)
 }
 
 // Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
@@ -3161,7 +3223,7 @@ func xaBeA64TrampSha256HwIr() any {
 	)
 }
 
-// Emit the frameless ARMv8.1 CRC32C leaf `rt_crc32c_hw(x0=seed_u32, x1=ptr, x2=len) -> x0=crc_u32`.
+// Emit the frameless ARMv8.0 optional / ARMv8.1 mandatory CRC32C leaf `rt_crc32c_hw(x0=seed_u32, x1=ptr, x2=len) -> x0=crc_u32`.
 // local
 func xaBeA64TrampCrc32cHwIr() any {
 	return []any{
@@ -3207,7 +3269,8 @@ func xaBeA64TrampCrc32cHwIr() any {
 }
 
 // Emit `a64_env_prefix_val(x0=entry, x1=prefix) -> x0` (0 for '0', 1 for '1', -1 otherwise) and
-// `a64_detect_cpu_features(x0=envp)` probing env overrides and Linux/Android `AT_HWCAP` CRC32/SHA2 bits.
+// `a64_detect_cpu_features(x0=envp)` for Linux/Android executables: probes `AT_HWCAP` CRC32/SHA2 bits and
+// honors `ALIEN_A64_CRC32=0/1`, `ALIEN_A64_SHA2=0/1` (gated by `AT_HWCAP`), and `ALIEN_NO_SHA_NI=1` (always wins).
 // local
 func xaBeA64TrampCpuDetectIr() any {
 	return []any{
@@ -3243,6 +3306,7 @@ func xaBeA64TrampCpuDetectIr() any {
 		[]any{alSym("mov-rr"), 4, 0},
 		[]any{alSym("movn"), 5, 0, 0},
 		[]any{alSym("movn"), 6, 0, 0},
+		[]any{alSym("movz"), 9, 0, 0},
 		[]any{alSym("mov-rr"), 7, 30},
 		[]any{alSym("lbl"), ".La_cpu_env_lp"},
 		[]any{alSym("ldr-x"), 8, 4, 0},
@@ -3271,7 +3335,7 @@ func xaBeA64TrampCpuDetectIr() any {
 		[]any{alSym("bl"), "a64_env_prefix_val"},
 		[]any{alSym("cmp-i"), 0, 1},
 		[]any{alSym("bcond"), "ne", ".La_cpu_env_lp"},
-		[]any{alSym("movz"), 6, 0, 0},
+		[]any{alSym("movz"), 9, 1, 0},
 		[]any{alSym("b"), ".La_cpu_env_lp"},
 		[]any{alSym("lbl"), ".La_cpu_auxv"},
 		[]any{alSym("movz"), 8, 0, 0},
@@ -3285,21 +3349,21 @@ func xaBeA64TrampCpuDetectIr() any {
 		[]any{alSym("mov-rr"), 8, 1},
 		[]any{alSym("b"), ".La_cpu_aux_lp"},
 		[]any{alSym("lbl"), ".La_cpu_apply"},
-		[]any{alSym("tbnz"), 5, 63, ".La_cpu_crc_hw"},
-		[]any{alSym("b"), ".La_cpu_crc_st"},
-		[]any{alSym("lbl"), ".La_cpu_crc_hw"},
+		[]any{alSym("cmp-i"), 5, 2},
+		[]any{alSym("bcond"), "eq", ".La_cpu_crc_st"},
 		[]any{alSym("movz"), 5, 2, 0},
 		[]any{alSym("tbz"), 8, 7, ".La_cpu_crc_st"},
 		[]any{alSym("movz"), 5, 1, 0},
 		[]any{alSym("lbl"), ".La_cpu_crc_st"},
 		[]any{alSym("adr-lbl"), 16, "rt_has_sse42"},
 		[]any{alSym("str-x"), 5, 16, 0},
-		[]any{alSym("tbnz"), 6, 63, ".La_cpu_sha_hw"},
-		[]any{alSym("b"), ".La_cpu_sha_st"},
-		[]any{alSym("lbl"), ".La_cpu_sha_hw"},
-		[]any{alSym("movz"), 6, 0, 0},
-		[]any{alSym("tbz"), 8, 6, ".La_cpu_sha_st"},
+		[]any{alSym("cbnz"), 9, ".La_cpu_sha_off"},
+		[]any{alSym("cbz"), 6, ".La_cpu_sha_st"},
+		[]any{alSym("tbz"), 8, 6, ".La_cpu_sha_off"},
 		[]any{alSym("movz"), 6, 1, 0},
+		[]any{alSym("b"), ".La_cpu_sha_st"},
+		[]any{alSym("lbl"), ".La_cpu_sha_off"},
+		[]any{alSym("movz"), 6, 0, 0},
 		[]any{alSym("lbl"), ".La_cpu_sha_st"},
 		[]any{alSym("adr-lbl"), 16, "rt_has_sha_ni"},
 		[]any{alSym("str-x"), 6, 16, 0},

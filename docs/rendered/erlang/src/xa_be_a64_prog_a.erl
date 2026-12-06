@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 60 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 61 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_cmod_set_data/2, xa_be_a64_cmod_reset_code/1, xa_be_a64_x86data_to_a64_loop/2, xa_be_a64_flatten_irs/2, xa_be_a64_rt_str_data/2, xa_be_a64_rt_cstr_data/2, xa_be_a64_rt_bclo_data_loop/4, xa_be_a64_rt_data_strs/0, xa_be_a64_rt_data_globals_base_tgt/1, xa_be_a64_rt_data_globals_base/0, xa_be_a64_rt_data_globals/0, xa_be_a64_rt_jsym_strs_loop/3, xa_be_a64_rt_jsym_ents_loop/3, xa_be_a64_rt_jit_symtab_data/1, xa_be_a64_rt_data_for_opts_tgt/3, xa_be_a64_rt_data_for_opts/2, xa_be_a64_rt_data_pal/1, xa_be_a64_rt_data_for/1, xa_be_a64_rt_data/0, xa_be_a64_tramp_start_ir/0, xa_be_a64_tramp_start_ir_opts/1, xa_be_a64_tramp_core_ir/0, xa_be_a64_tramp_try_ir/0, xa_be_a64_tramp_try_ir_opts/1, xa_be_a64_tramp_try_ffi_unwind/0, xa_be_a64_tramp_try_ir_a/0, xa_be_a64_tramp_try_ir_b/0, xa_be_a64_tramp_try_ir_c/0, xa_be_a64_tramp_sb_ir/0]).
+-export([xa_be_a64_cmod_set_data/2, xa_be_a64_cmod_reset_code/1, xa_be_a64_x86data_to_a64_loop/2, xa_be_a64_flatten_irs/2, xa_be_a64_rt_str_data/2, xa_be_a64_rt_cstr_data/2, xa_be_a64_rt_bclo_data_loop/4, xa_be_a64_rt_data_strs/0, xa_be_a64_rt_data_globals_base_tgt/2, xa_be_a64_rt_data_globals_base/0, xa_be_a64_rt_data_globals/0, xa_be_a64_rt_jsym_strs_loop/3, xa_be_a64_rt_jsym_ents_loop/3, xa_be_a64_rt_jit_symtab_data/1, xa_be_a64_rt_data_for_opts_tgt/4, xa_be_a64_rt_data_for_opts/2, xa_be_a64_rt_data_pal/1, xa_be_a64_rt_data_for/1, xa_be_a64_rt_data/0, xa_be_a64_tramp_start_ir/0, xa_be_a64_tramp_start_ir_opts/1, xa_be_a64_tramp_core_ir/0, xa_be_a64_tramp_try_ir/0, xa_be_a64_tramp_try_ir_opts/1, xa_be_a64_tramp_try_ffi_unwind/0, xa_be_a64_tramp_try_ir_a/0, xa_be_a64_tramp_try_ir_b/0, xa_be_a64_tramp_try_ir_c/0, xa_be_a64_tramp_sb_ir/0]).
 
 %% Update cmod :data slot (index 16) cleanly without forward macro xa-cmod-upd
 xa_be_a64_cmod_set_data(Mod, Dacc) ->
@@ -143,8 +143,6 @@ xa_be_a64_rt_data_strs() ->
     nil
 )).
 
-%% Emit the core RW runtime data layout: GC-scanned static root slots (`rt_static_roots_start..end`),
-%% symbol/actor/peer/unix-fd tables, thread-pool state, and CLI option globals.
 %% Pack a list of 32-bit unsigned words into little-endian raw bytes (tail-recursive helper).
 % local
 xa_be_a64_u32_list_bytes_loop(Ws, Acc) ->
@@ -226,9 +224,33 @@ xa_be_a64_sha256_k64_bytes() ->
         nil
     ).
 
-%% Emit AArch64 hardware feature flags, SHA-256 K64 table, and CPU-override env prefixes for target `apple-p`.
+%% Return true when `tgt-desc` and `minos` statically guarantee optional ARMv8.0 / mandatory ARMv8.1 CRC32
+%% (macOS, iOS simulator, or iOS with `--minos >= 16`; iOS `< 16` includes A7/A8/A9 which lack CRC32).
 % local
-xa_be_a64_rt_data_hw_tail(AppleP) ->
+xa_be_a64_static_crc32_p(TgtDesc, Minos) ->
+    case (TgtDesc =:= nil orelse TgtDesc =:= []) of
+        true -> nil;
+        false ->
+            Os = xa_tgt_os(TgtDesc),
+            case ((Os =:= "darwin") orelse (Os =:= "ios-sim")) of
+                true -> true;
+                false -> case (Os =:= "ios") of
+                    true -> (xa_be_a64_minos_major(Minos) >= 16);
+                    false -> nil
+                end
+            end
+    end.
+
+%% Emit AArch64 hardware feature flags, SHA-256 K64 table, and Linux/Android CPU-override env prefixes for
+%% `tgt-desc` and `minos` (`rt_has_sha_ni=1` on Apple arm64; `rt_has_sse42=1` only when static CRC32 is guaranteed).
+% local
+xa_be_a64_rt_data_hw_tail(TgtDesc, Minos) ->
+    AppleP = case (not (TgtDesc =:= nil orelse TgtDesc =:= [])) of
+        true ->
+            xa_tgt_apple_p(TgtDesc);
+        false -> nil
+    end,
+    Crc32P = xa_be_a64_static_crc32_p(TgtDesc, Minos),
     xa_append_fast(
         [
             [lbl, "rt_has_avx2_fma"],
@@ -244,7 +266,7 @@ xa_be_a64_rt_data_hw_tail(AppleP) ->
             [lbl, "rt_has_sse42"],
             [
                 u64,
-                case al_truthy(AppleP) of
+                case al_truthy(Crc32P) of
                     true -> 1;
                     false -> 2
                 end
@@ -262,15 +284,16 @@ xa_be_a64_rt_data_hw_tail(AppleP) ->
         )
     ).
 
-%% Emit core RW runtime data layout parameterized by `apple-p` (Apple Silicon baseline guarantees CRC32 + SHA2).
-xa_be_a64_rt_data_globals_base_tgt(AppleP) ->
-    xa_append_fast(xa_be_a64_rt_data_globals_base_core(), xa_be_a64_rt_data_hw_tail(AppleP)).
+%% Emit core RW runtime data layout parameterized by `tgt-desc` and `minos` for static Apple HW feature baselines.
+xa_be_a64_rt_data_globals_base_tgt(TgtDesc, Minos) ->
+    xa_append_fast(xa_be_a64_rt_data_globals_base_core(), xa_be_a64_rt_data_hw_tail(TgtDesc, Minos)).
 
 %% Emit core RW runtime data layout with default Linux/Android conservative HW flags (probed at startup).
 xa_be_a64_rt_data_globals_base() ->
-    xa_be_a64_rt_data_globals_base_tgt(nil).
+    xa_be_a64_rt_data_globals_base_tgt(nil, nil).
 
-%% Emit core RW runtime data layout before the hardware feature tail.
+%% Emit the core RW runtime data layout: GC-scanned static root slots (`rt_static_roots_start..end`),
+%% symbol/actor/peer/unix-fd tables, thread-pool state, and CLI option globals.
 % local
 xa_be_a64_rt_data_globals_base_core() ->
     [
@@ -501,8 +524,8 @@ xa_be_a64_rt_jit_symtab_data(Syms) ->
     xa_append_fast(S1, xa_append_fast(Hdr, Ents)).
 
 %% Assemble all static runtime `.data` forms (core strings, empty string, globals, builtin closures, and JIT symtab)
-%% with `apple-p` selecting baseline Apple Silicon CRC32/SHA2 flags.
-xa_be_a64_rt_data_for_opts_tgt(BcloRefs, JitSyms, AppleP) ->
+%% with `tgt-desc` and `minos` selecting static Apple HW feature baselines.
+xa_be_a64_rt_data_for_opts_tgt(BcloRefs, JitSyms, TgtDesc, Minos) ->
     BcloData = case (BcloRefs =:= nil orelse BcloRefs =:= []) of
         true -> nil;
         false -> xa_be_a64_rt_bclo_data_loop(BcloRefs, xa_air_rt_bclo_table(), #{}, nil)
@@ -532,13 +555,16 @@ xa_be_a64_rt_data_for_opts_tgt(BcloRefs, JitSyms, AppleP) ->
         ],
         xa_append_fast(
             xa_be_a64_rt_data_strs(),
-            xa_append_fast(xa_be_a64_rt_data_globals_base_tgt(AppleP), xa_append_fast(BcloData, SymtabData))
+            xa_append_fast(
+                xa_be_a64_rt_data_globals_base_tgt(TgtDesc, Minos),
+                xa_append_fast(BcloData, SymtabData)
+            )
         )
     ).
 
 %% Assemble all static runtime `.data` forms with default Linux/Android conservative HW flags.
 xa_be_a64_rt_data_for_opts(BcloRefs, JitSyms) ->
-    xa_be_a64_rt_data_for_opts_tgt(BcloRefs, JitSyms, nil).
+    xa_be_a64_rt_data_for_opts_tgt(BcloRefs, JitSyms, nil, nil).
 
 %% Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
 %% handle table, init error buffer) for relocatable AArch64 objects; the 8 KiB futex parking table only on Apple
@@ -3033,7 +3059,7 @@ xa_be_a64_tramp_sha256_hw_ir() ->
         )
     ).
 
-%% Emit the frameless ARMv8.1 CRC32C leaf `rt_crc32c_hw(x0=seed_u32, x1=ptr, x2=len) -> x0=crc_u32`.
+%% Emit the frameless ARMv8.0 optional / ARMv8.1 mandatory CRC32C leaf `rt_crc32c_hw(x0=seed_u32, x1=ptr, x2=len) -> x0=crc_u32`.
 % local
 xa_be_a64_tramp_crc32c_hw_ir() ->
     [
@@ -3078,7 +3104,8 @@ xa_be_a64_tramp_crc32c_hw_ir() ->
     ].
 
 %% Emit `a64_env_prefix_val(x0=entry, x1=prefix) -> x0` (0 for '0', 1 for '1', -1 otherwise) and
-%% `a64_detect_cpu_features(x0=envp)` probing env overrides and Linux/Android `AT_HWCAP` CRC32/SHA2 bits.
+%% `a64_detect_cpu_features(x0=envp)` for Linux/Android executables: probes `AT_HWCAP` CRC32/SHA2 bits and
+%% honors `ALIEN_A64_CRC32=0/1`, `ALIEN_A64_SHA2=0/1` (gated by `AT_HWCAP`), and `ALIEN_NO_SHA_NI=1` (always wins).
 % local
 xa_be_a64_tramp_cpu_detect_ir() ->
     [
@@ -3114,6 +3141,7 @@ xa_be_a64_tramp_cpu_detect_ir() ->
         ['mov-rr', 4, 0],
         [movn, 5, 0, 0],
         [movn, 6, 0, 0],
+        [movz, 9, 0, 0],
         ['mov-rr', 7, 30],
         [lbl, ".La_cpu_env_lp"],
         ['ldr-x', 8, 4, 0],
@@ -3142,7 +3170,7 @@ xa_be_a64_tramp_cpu_detect_ir() ->
         [bl, "a64_env_prefix_val"],
         ['cmp-i', 0, 1],
         [bcond, "ne", ".La_cpu_env_lp"],
-        [movz, 6, 0, 0],
+        [movz, 9, 1, 0],
         [b, ".La_cpu_env_lp"],
         [lbl, ".La_cpu_auxv"],
         [movz, 8, 0, 0],
@@ -3156,21 +3184,21 @@ xa_be_a64_tramp_cpu_detect_ir() ->
         ['mov-rr', 8, 1],
         [b, ".La_cpu_aux_lp"],
         [lbl, ".La_cpu_apply"],
-        [tbnz, 5, 63, ".La_cpu_crc_hw"],
-        [b, ".La_cpu_crc_st"],
-        [lbl, ".La_cpu_crc_hw"],
+        ['cmp-i', 5, 2],
+        [bcond, "eq", ".La_cpu_crc_st"],
         [movz, 5, 2, 0],
         [tbz, 8, 7, ".La_cpu_crc_st"],
         [movz, 5, 1, 0],
         [lbl, ".La_cpu_crc_st"],
         ['adr-lbl', 16, "rt_has_sse42"],
         ['str-x', 5, 16, 0],
-        [tbnz, 6, 63, ".La_cpu_sha_hw"],
-        [b, ".La_cpu_sha_st"],
-        [lbl, ".La_cpu_sha_hw"],
-        [movz, 6, 0, 0],
-        [tbz, 8, 6, ".La_cpu_sha_st"],
+        [cbnz, 9, ".La_cpu_sha_off"],
+        [cbz, 6, ".La_cpu_sha_st"],
+        [tbz, 8, 6, ".La_cpu_sha_off"],
         [movz, 6, 1, 0],
+        [b, ".La_cpu_sha_st"],
+        [lbl, ".La_cpu_sha_off"],
+        [movz, 6, 0, 0],
         [lbl, ".La_cpu_sha_st"],
         ['adr-lbl', 16, "rt_has_sha_ni"],
         ['str-x', 6, 16, 0],
