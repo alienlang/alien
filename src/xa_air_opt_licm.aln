@@ -66,10 +66,26 @@
     ((xa-air-opt-licm-var-p (car args)) nil)
     (t (xa-air-opt-licm-no-vars-p (cdr args)))))
 
-;; True when the divisor operand of a division is an integer immediate other than zero.
-(def xa-air-opt-licm-nonzero-imm-p (opnd)
-  (and (pairp opnd) (eq (car opnd) 'imm-i) (pairp (cdr opnd))
-       (numberp (nth 1 opnd)) (not (= (nth 1 opnd) 0))))
+;; Bit mask of an integer type narrower than 64 bits, 0 for `i64` (full width) and -1 for any other type.
+(def xa-air-opt-licm-width-mask (dty)
+  (cond
+    ((equal dty "i8") 255)
+    ((equal dty "i16") 65535)
+    ((equal dty "i32") 4294967295)
+    ((equal dty "i64") 0)
+    (t -1)))
+
+;; True when the divisor operand of a `dty` division is an integer immediate that stays non-zero after truncation
+;; to the `dty` width (so `(i 256)` divides an `i8` by zero and is rejected). Non-integer types, float immediates
+;; and narrow-type immediates outside +-2^32 are conservatively rejected.
+(def xa-air-opt-licm-nonzero-imm-p (opnd dty)
+  (let ((mask (xa-air-opt-licm-width-mask dty))
+        (n (if (and (pairp opnd) (eq (car opnd) 'imm-i) (pairp (cdr opnd))) (nth 1 opnd) nil)))
+    (cond
+      ((or (not (numberp n)) (f64p n) (fx= mask -1)) nil)
+      ((fx= mask 0) (not (= n 0)))
+      ((or (< n -4294967296) (> n 4294967296)) nil)
+      (t (not (fx= (fxand n mask) 0))))))
 
 ;; True when an item list (attributes, facts) contains a bare or keyed entry named `key`.
 (def xa-air-opt-licm-tag-p (items key)
@@ -402,10 +418,10 @@
     (t nil)))
 
 ;; True when the opcode class and loop summary allow executing the instruction once in the preheader.
-(def xa-air-opt-licm-class-ok-p (cls args cx prefix-ok)
+(def xa-air-opt-licm-class-ok-p (cls args dty cx prefix-ok)
   (cond
     ((eq cls 'pure) t)
-    ((eq cls 'div) (and (pairp args) (pairp (cdr args)) (xa-air-opt-licm-nonzero-imm-p (nth 1 args))))
+    ((eq cls 'div) (and (pairp args) (pairp (cdr args)) (xa-air-opt-licm-nonzero-imm-p (nth 1 args) dty)))
     ((eq cls 'load)
      (and prefix-ok (vec-ref cx 7) (not (vec-ref cx 5)) (not (vec-ref cx 6))))
     (t nil)))
@@ -425,7 +441,7 @@
   (let ((cls (xa-air-opt-licm-op-class op))
         (args (xa-air-inst-args ins)))
     (if (or (null cls)
-            (not (xa-air-opt-licm-class-ok-p cls args cx prefix-ok))
+            (not (xa-air-opt-licm-class-ok-p cls args dty cx prefix-ok))
             (not (xa-air-opt-licm-facts-ok-p (xa-air-inst-facts ins) cx sel)))
       nil
       (let ((nargs (xa-air-opt-licm-map-args args cx sel nil)))
@@ -474,19 +490,31 @@
     ((xa-air-opt-licm-var-p (car args)) (xa-air-opt-licm-add-uses (cdr args) (put need (nth 1 (car args)) t)))
     (t (xa-air-opt-licm-add-uses (cdr args) need))))
 
+;; Adds the variables named by `len-of` facts to a name set (a hoisted fact must keep its referent dominating it).
+(def xa-air-opt-licm-add-fact-uses (facts need)
+  (cond
+    ((null facts) need)
+    ((and (pairp (car facts)) (equal (car (car facts)) "len-of") (pairp (cdr (car facts))))
+     (xa-air-opt-licm-add-fact-uses (cdr facts) (put need (nth 1 (car facts)) t)))
+    (t (xa-air-opt-licm-add-fact-uses (cdr facts) need))))
+
 ;; Cost filter over the selection in reverse order (users before defs): constants and free re-tags stay only when a
-;; kept instruction uses them. Returns the kept instructions in original order.
+;; kept instruction uses them as an operand or `len-of` fact. Loads are never free, since dropping one would let a
+;; later kept load move ahead of it. Returns the kept instructions in original order.
 (def xa-air-opt-licm-keep (sel-rev need acc)
   (if (null sel-rev)
     acc
     (let* ((ins (car sel-rev))
            (args (xa-air-inst-args ins))
+           (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
            (dn (nth 0 (car (xa-air-inst-dsts ins))))
-           (free (or (xa-air-opt-licm-no-vars-p args)
-                     (xa-air-opt-licm-free-op-p (xa-air-opt-licm-opstr (xa-air-inst-op ins))))))
+           (free (and (not (eq (xa-air-opt-licm-op-class op) 'load))
+                      (or (xa-air-opt-licm-no-vars-p args) (xa-air-opt-licm-free-op-p op)))))
       (if (and free (not (has need dn)))
         (xa-air-opt-licm-keep (cdr sel-rev) need acc)
-        (xa-air-opt-licm-keep (cdr sel-rev) (xa-air-opt-licm-add-uses args need) (cons ins acc))))))
+        (xa-air-opt-licm-keep (cdr sel-rev)
+          (xa-air-opt-licm-add-fact-uses (xa-air-inst-facts ins) (xa-air-opt-licm-add-uses args need))
+          (cons ins acc))))))
 
 ;; Name set of the destinations of a list of instructions.
 (def xa-air-opt-licm-dst-set (insts m)
@@ -897,10 +925,62 @@
     "    (block done ()\n"
     "      (ret i)))\n"))
 
+;; Round-2 regression fixtures: narrow divisors that truncate to zero, a hoisted `len-of` fact whose referent is a
+;; free re-tag, and an all-immediate header load ahead of a variable header load.
+(def xa-air-opt-licm-st-r2-src ()
+  (cat
+    "  (func licm_divw ((x8 i8) (x16 i16) (x32 i32) (x64 i64) (n i64)) -> (i64)\n"
+    "    (attrs (effects trap div))\n"
+    "    (block entry ((x8 i8) (x16 i16) (x32 i32) (x64 i64) (n i64))\n"
+    "      (jump (hdr (i 0))))\n"
+    "    (block hdr ((i i64)) (attrs loop-header)\n"
+    "      (= (c b1) (l.lt i n))\n"
+    "      (br c body done))\n"
+    "    (block body ()\n"
+    "      (= (q8 i8) (l.sdiv x8 (i 256)))\n"
+    "      (= (q16 i16) (l.udiv x16 (i 65536)))\n"
+    "      (= (q32 i32) (l.srem x32 (i 4294967296)))\n"
+    "      (= (q8n i8) (l.urem x8 (i -256)))\n"
+    "      (= (q8ok i8) (l.sdiv x8 (i 3)))\n"
+    "      (= (q64ok i64) (l.sdiv x64 (i 4294967296)))\n"
+    "      (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2)))\n"
+    "    (block done ()\n"
+    "      (ret i)))\n"
+    "  (func licm_lenof ((x val) (k i64) (n i64)) -> (i64)\n"
+    "    (attrs (effects div))\n"
+    "    (block entry ((x val) (k i64) (n i64))\n"
+    "      (jump (hdr (i 0))))\n"
+    "    (block hdr ((i i64)) (attrs loop-header)\n"
+    "      (= (c b1) (l.lt i n))\n"
+    "      (br c body done))\n"
+    "    (block body ()\n"
+    "      (= (xb i64) (l.val.bits x))\n"
+    "      (= (y i64) (l.and k (i 7)) (facts (len-of xb)))\n"
+    "      (= (i2 i64) (l.add i y))\n"
+    "      (jump (hdr i2)))\n"
+    "    (block done ()\n"
+    "      (ret i)))\n"
+    "  (func licm_ldimm ((p ptr) (n i64)) -> (i64)\n"
+    "    (attrs (effects read div))\n"
+    "    (block entry ((p ptr) (n i64))\n"
+    "      (jump (hdr (i 0))))\n"
+    "    (block hdr ((i i64)) (attrs loop-header)\n"
+    "      (= (g i64) (l.load (type i64) (data licm_d) (i 0)))\n"
+    "      (= (ln i64) (l.load (type i64) p (i 8)))\n"
+    "      (= (c b1) (l.lt i ln))\n"
+    "      (br c body done))\n"
+    "    (block body ()\n"
+    "      (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2)))\n"
+    "    (block done ()\n"
+    "      (ret i)))\n"))
+
 ;; Parses, hoists and verifies the privileged fixture module, returning `(fn-or-nil verify-ok)` lookups by name.
 (def xa-air-opt-licm-st-mod ()
-  (let* ((src (cat "(air-module licm_st (attrs privileged)\n"
-                (cat (xa-air-opt-licm-st-pos-src) (cat (xa-air-opt-licm-st-neg-src) ")\n"))))
+  (let* ((src (cat "(air-module licm_st (attrs privileged) (data licm_d string \"abcdefgh\")\n"
+                (cat (xa-air-opt-licm-st-pos-src)
+                  (cat (xa-air-opt-licm-st-neg-src) (cat (xa-air-opt-licm-st-r2-src) ")\n")))))
          (pr (xa-air-parse-str src)))
     (if (xa-air-err-p pr)
       nil
@@ -915,6 +995,21 @@
     (and (not (null fn))
          (equal (xa-air-opt-licm-st-def-blk fn dn)
                 (if (null bname) (xa-air-blk-name (vec-ref (xa-air-fn-blocks fn) 0)) bname)))))
+
+;; Round-2 checks over the transformed module `m`: truncated-zero divisors stay, non-zero ones move, a `len-of`
+;; referent moves with its user, and an immediate header load stays ordered before the variable load it precedes.
+(def xa-air-opt-licm-st-r2-checks (m)
+  (list
+    (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_divw" "q8" "body") "licm-div-i8-256")
+    (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_divw" "q16" "body") "licm-div-i16-65536")
+    (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_divw" "q32" "body") "licm-div-i32-2^32")
+    (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_divw" "q8n" "body") "licm-div-i8-neg256")
+    (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_divw" "q8ok" "entry") "licm-div-i8-3")
+    (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_divw" "q64ok" "entry") "licm-div-i64-2^32")
+    (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_lenof" "y" "entry") "licm-lenof-user")
+    (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_lenof" "xb" "entry") "licm-lenof-referent")
+    (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_ldimm" "g" "entry") "licm-ldimm-kept")
+    (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_ldimm" "ln" "entry") "licm-ldimm-next")))
 
 ;; Runs the LICM self-test: positive hoists land in the expected preheaders, every negative stays put, and the
 ;; transformed module passes the privileged AIR verifier. Returns nil on success or a list of failing check names.
@@ -949,4 +1044,4 @@
                  (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_call" "xm" "body") "licm-gc-ptr-bits")
                  (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_call" "fm" "entry") "licm-gc-fix-bits")
                  (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_nopre" "kk" "hdr") "licm-no-preheader"))))
-        (xa-air-opt-licm-st-fails checks nil)))))
+        (xa-air-opt-licm-st-fails (append checks (xa-air-opt-licm-st-r2-checks m)) nil)))))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1457 fns, 0 structs | 161 effectful]
+// [Alien pure view (rust) | 1459 fns, 0 structs | 161 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -22285,7 +22285,8 @@ pub fn xae_nfl_pk3(rev: Val, i: Val, ma: Val, mb: Val, mc: Val, stk: Val) -> Val
     if rev.is_none() {
         stk
     } else {
-        xae_nfl_pk3(tail(rev), al_wrap((i - 1)), ma, mb, mc, cons(cons((if (i == 0) { ma } else { (if (i == 1) { mb } else { mc }) }), head(rev)), stk))
+        let m = (if (i == 0) { ma } else { (if (i == 1) { mb } else { mc }) });
+        xae_nfl_pk3(tail(rev), al_wrap((i - 1)), ma, mb, mc, cons(cons(m, head(rev)), stk))
     }
 }
 
@@ -22313,6 +22314,30 @@ pub fn xae_nfl_pop_n(n: i64, vals: Vec<Val>, acc: Val) -> (Val, Val) {
         cons(acc, vals)
     } else {
         xae_nfl_pop_n(al_wrap((n - 1)), tail(vals), cons(head(vals), acc))
+    }
+}
+
+/// True when rebuilt spine `a` has every element and its terminal tail `eq` to `b` (for O(n) copy-on-write).
+pub fn xae_nfl_same_p(a: Val, b: Val) -> Val {
+    if al_eq(a, b) {
+        true
+    } else if (pairp(a) && pairp(b) && al_eq(head(a), head(b))) {
+        xae_nfl_same_p(tail(a), tail(b))
+    } else {
+        None
+    }
+}
+
+/// True when rebuilt element list `xs` matches vector `v` from index `i` elementwise by `eq`.
+pub fn xae_nfl_vec_same_p(xs: Val, v: Val, i: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else {
+        if al_eq(head(xs), al_at(v, i)) {
+            xae_nfl_vec_same_p(tail(xs), v, al_wrap((i + 1)))
+        } else {
+            None
+        }
     }
 }
 
@@ -22369,18 +22394,18 @@ pub fn xae_nfl_visit_qq_pair(kind: Val, x: Val, stk: Val, vals: Val) -> Val {
         let n = xae_nfl_list_len(x, 0);
         let dtl = xae_nfl_list_tail(x);
         let stk1 = if (!dtl.is_none()) {
-            cons(cons(kind, dtl), cons(cons(7, n), stk))
+            cons(cons(kind, dtl), cons(cons(7, cons(n, x)), stk))
         } else {
-            cons(cons(2, cons(n, None)), stk)
+            cons(cons(2, vec![n, None, x]), stk)
         };
         xae_nfl_loop(xae_nfl_pk3(xae_nfl_rev_kids(x, None), al_wrap((n - 1)), kind, kind, kind, stk1), vals)
     } else if (((hn == "unquote") || (hn == "unquote-splicing")) && pairp(tl) && tail(tl).is_none()) {
         let nk = (if (kind == 10) { 1 } else { al_wrap((kind - 1)) });
-        xae_nfl_loop(cons(cons(1, hd), cons(cons(nk, head(tl)), cons(cons(2, cons(2, None)), stk))), vals)
+        xae_nfl_loop(cons(cons(1, hd), cons(cons(nk, head(tl)), cons(cons(2, vec![2, None, x]), stk))), vals)
     } else if ((hn == "quasiquote") && pairp(tl) && tail(tl).is_none()) {
-        xae_nfl_loop(cons(cons(1, hd), cons(cons(al_wrap((kind + 1)), head(tl)), cons(cons(2, cons(2, None)), stk))), vals)
+        xae_nfl_loop(cons(cons(1, hd), cons(cons(al_wrap((kind + 1)), head(tl)), cons(cons(2, vec![2, None, x]), stk))), vals)
     } else {
-        xae_nfl_loop(cons(cons(kind, hd), cons(cons(kind, tl), cons(cons(8, None), stk))), vals)
+        xae_nfl_loop(cons(cons(kind, hd), cons(cons(kind, tl), cons(cons(8, x), stk))), vals)
     }
 }
 
@@ -22394,9 +22419,9 @@ pub fn xae_nfl_visit_pair(kind: Val, x: Val, stk: Val, vals: Val) -> Val {
         let hn = (if symbolp(head(x)) { string_downcase(head(x).to_string()) } else { "" });
         let md = xae_nfl_modes(kind, hn);
         let stk1 = if ((!tl.is_none()) && ((kind == 4) || ((kind == 6) && f64p(tl)))) {
-            cons(cons(nth(2, md), tl), cons(cons(7, n), stk))
+            cons(cons(nth(2, md), tl), cons(cons(7, cons(n, x)), stk))
         } else {
-            cons(cons(2, cons(n, tl)), stk)
+            cons(cons(2, vec![n, tl, x]), stk)
         };
         xae_nfl_loop(xae_nfl_pk3(xae_nfl_rev_kids(x, None), al_wrap((n - 1)), head(md), nth(1, md), nth(2, md), stk1), vals)
     }
@@ -22408,7 +22433,7 @@ pub fn xae_nfl_visit(kind: Val, x: Val, stk: Val, vals: Val) -> Val {
         xae_nfl_visit_pair(kind, x, stk, vals)
     } else if vecp(x) {
         let n = x.len();
-        xae_nfl_loop(xae_nfl_push_vec_elems(x, al_wrap((n - 1)), xae_nfl_vec_mode(kind), cons(cons(3, n), stk)), vals)
+        xae_nfl_loop(xae_nfl_push_vec_elems(x, al_wrap((n - 1)), xae_nfl_vec_mode(kind), cons(cons(3, cons(n, x)), stk)), vals)
     } else if f64p(x) {
         xae_nfl_loop(stk, cons(xae_nfl_f64_atom(kind, x), vals))
     } else {
@@ -22416,7 +22441,8 @@ pub fn xae_nfl_visit(kind: Val, x: Val, stk: Val, vals: Val) -> Val {
     }
 }
 
-/// Iterative stack machine normalizing code-position f64 literals to (quote <f64>) and rejecting float case keys.
+/// Iterative stack machine normalizing code-position f64 literals to (quote <f64>) and rejecting float case keys,
+/// reusing unchanged pairs and vectors by identity (`eq`) so shared datums never split.
 pub fn xae_nfl_loop(stk: Val, vals: Val) -> Val {
     if stk.is_none() {
         head(vals)
@@ -22425,16 +22451,28 @@ pub fn xae_nfl_loop(stk: Val, vals: Val) -> Val {
         let kind = head(fr);
         let x = tail(fr);
         if (kind == 2) {
-            let pr = xae_nfl_pop_n(head(x), vals, tail(x));
-            xae_nfl_loop(tail(stk), cons(head(pr), tail(pr)))
+            let pr = xae_nfl_pop_n(head(x), vals, nth(1, x));
+            xae_nfl_loop(tail(stk), cons(
+                (if al_truthy(&(xae_nfl_same_p(head(pr), nth(2, x)))) { nth(2, x) } else { head(pr) }),
+                tail(pr)
+            ))
         } else if (kind == 3) {
-            let pr = xae_nfl_pop_n(x, vals, None);
-            xae_nfl_loop(tail(stk), cons(apply(vec, head(pr)), tail(pr)))
+            let pr = xae_nfl_pop_n(head(x), vals, None);
+            xae_nfl_loop(tail(stk), cons(
+                if al_truthy(&(xae_nfl_vec_same_p(head(pr), tail(x), 0))) {
+                    tail(x)
+                } else {
+                    apply(vec, head(pr))
+                },
+                tail(pr)
+            ))
         } else if (kind == 7) {
-            let pr = xae_nfl_pop_n(x, tail(vals), head(vals));
-            xae_nfl_loop(tail(stk), cons(head(pr), tail(pr)))
+            let pr = xae_nfl_pop_n(head(x), tail(vals), head(vals));
+            xae_nfl_loop(tail(stk), cons((if al_truthy(&(xae_nfl_same_p(head(pr), tail(x)))) { tail(x) } else { head(pr) }), tail(pr)))
         } else if (kind == 8) {
-            xae_nfl_loop(tail(stk), cons(cons(head(tail(vals)), head(vals)), tail(tail(vals))))
+            let a = head(tail(vals));
+            let d = head(vals);
+            xae_nfl_loop(tail(stk), cons((if (al_eq(a, head(x)) && al_eq(d, tail(x))) { x } else { cons(a, d) }), tail(tail(vals))))
         } else {
             xae_nfl_visit(kind, x, tail(stk), vals)
         }
@@ -25945,6 +25983,8 @@ pub fn xae_dispatch_pure_2(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_strbuf_push_str(arg_vals, genv)
     } else if __xar_case_k == sym("strbuf-push-slice!") {
         xae_b_strbuf_push_slice(arg_vals, genv)
+    } else if __xar_case_k == sym("strbuf-push-backref!") {
+        xae_b_strbuf_push_backref(arg_vals, genv)
     } else if __xar_case_k == sym("strbuf-push-i64!") {
         xae_b_strbuf_push_i64(arg_vals, genv)
     } else if __xar_case_k == sym("strbuf-to-str") {
@@ -26153,7 +26193,7 @@ pub fn xae_dispatch_pure_2(bname: Val, arg_vals: Val, genv: Val) -> Val {
     } else if __xar_case_k == sym("ffi-ptr-null?") {
         let p = xae_expect_int(xae_arity1(arg_vals, "ffi-ptr-null?"), "ffi-ptr-null?");
         (p == 0)
-    } else if __xar_case_k == sym("ffi-ptr-add") || __xar_case_k == sym("ffi-read-bytes") || __xar_case_k == sym("ffi-write-bytes") || __xar_case_k == sym("ffi-read-str") || __xar_case_k == sym("ffi-read-cstr") || __xar_case_k == sym("ffi-read-i64") || __xar_case_k == sym("ffi-write-i64") || __xar_case_k == sym("ffi-read-f64") || __xar_case_k == sym("ffi-write-f64") || __xar_case_k == sym("ffi-find-json-special") || __xar_case_k == sym("ffi-skip-json-ws") || __xar_case_k == sym("ffi-read-u8") || __xar_case_k == sym("ffi-write-u8") || __xar_case_k == sym("ffi-memcpy") || __xar_case_k == sym("ffi-memset") || __xar_case_k == sym("ffi-span-eq") || __xar_case_k == sym("ffi-copy-at") || __xar_case_k == sym("ffi-read-f64-vec") || __xar_case_k == sym("ffi-read-f64-vec-into!") || __xar_case_k == sym("ffi-write-f64-vec") || __xar_case_k == sym("ffi-read-i64-vec") || __xar_case_k == sym("ffi-write-i64-vec") || __xar_case_k == sym("ffi-f64-dot-ptr") || __xar_case_k == sym("ffi-f64-dot-norm-ptr") || __xar_case_k == sym("ffi-alloc-buf") || __xar_case_k == sym("ffi-free-buf") {
+    } else if __xar_case_k == sym("ffi-ptr-add") || __xar_case_k == sym("ffi-read-bytes") || __xar_case_k == sym("ffi-write-bytes") || __xar_case_k == sym("ffi-read-str") || __xar_case_k == sym("ffi-read-cstr") || __xar_case_k == sym("ffi-read-i64") || __xar_case_k == sym("ffi-write-i64") || __xar_case_k == sym("ffi-read-f64") || __xar_case_k == sym("ffi-write-f64") || __xar_case_k == sym("ffi-find-json-special") || __xar_case_k == sym("ffi-skip-json-ws") || __xar_case_k == sym("ffi-read-u8") || __xar_case_k == sym("ffi-write-u8") || __xar_case_k == sym("ffi-memcpy") || __xar_case_k == sym("ffi-memset") || __xar_case_k == sym("ffi-span-eq") || __xar_case_k == sym("ffi-copy-at") || __xar_case_k == sym("ffi-scan-copy-json-str") || __xar_case_k == sym("ffi-parse-i64-to") || __xar_case_k == sym("ffi-read-f64-vec") || __xar_case_k == sym("ffi-read-f64-vec-into!") || __xar_case_k == sym("ffi-write-f64-vec") || __xar_case_k == sym("ffi-read-i64-vec") || __xar_case_k == sym("ffi-write-i64-vec") || __xar_case_k == sym("ffi-f64-dot-ptr") || __xar_case_k == sym("ffi-f64-dot-norm-ptr") || __xar_case_k == sym("ffi-alloc-buf") || __xar_case_k == sym("ffi-free-buf") {
         xae_raise(concat("FFI error: cannot execute foreign memory builtin '", bname.to_string(), "' in alien-eval interpreter (compile with --out-obj)"))
     } else if __xar_case_k == sym("sys-fd-read-ptr") || __xar_case_k == sym("sys-fd-read-exact-ptr") || __xar_case_k == sym("sys-fd-write-ptr") || __xar_case_k == sym("sys-fd-read-bytes") || __xar_case_k == sym("sys-fd-write-bytes") {
         xae_raise(concat("IO error: cannot execute raw-fd I/O builtin '", bname.to_string(), "' in alien-eval interpreter (compile with --out-obj)"))
@@ -26486,7 +26526,7 @@ pub fn xae_dispatch_builtin(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_pfold(arg_vals, genv)
     } else if __xar_case_k == sym("force") {
         xae_b_force(arg_vals, genv)
-    } else if __xar_case_k == sym("strbuf-new") || __xar_case_k == sym("strbuf-len") || __xar_case_k == sym("strbuf-push-byte!") || __xar_case_k == sym("strbuf-push-str!") || __xar_case_k == sym("strbuf-push-slice!") || __xar_case_k == sym("strbuf-push-i64!") || __xar_case_k == sym("strbuf-to-str") || __xar_case_k == sym("strbuf-clear!") {
+    } else if __xar_case_k == sym("strbuf-new") || __xar_case_k == sym("strbuf-len") || __xar_case_k == sym("strbuf-push-byte!") || __xar_case_k == sym("strbuf-push-str!") || __xar_case_k == sym("strbuf-push-slice!") || __xar_case_k == sym("strbuf-push-i64!") || __xar_case_k == sym("strbuf-push-backref!") || __xar_case_k == sym("strbuf-to-str") || __xar_case_k == sym("strbuf-clear!") {
         xae_dispatch_strbuf(bname, arg_vals, genv)
     } else if __xar_case_k == sym("read-file") || __xar_case_k == sym("mmap-file") || __xar_case_k == sym("write-file") || __xar_case_k == sym("write-stdout") || __xar_case_k == sym("append-file") || __xar_case_k == sym("read-line") || __xar_case_k == sym("bytes-write-file") || __xar_case_k == sym("spawn") || __xar_case_k == sym("make-pid") || __xar_case_k == sym("send") || __xar_case_k == sym("recv") || __xar_case_k == sym("recv-timeout") || __xar_case_k == sym("monitor") || __xar_case_k == sym("node-listen") || __xar_case_k == sym("node-connect") || __xar_case_k == sym("sys-stat") || __xar_case_k == sym("sys-lstat") || __xar_case_k == sym("sys-readlink") || __xar_case_k == sym("sys-getcwd") || __xar_case_k == sym("sys-mkdir") || __xar_case_k == sym("sys-rename") || __xar_case_k == sym("sys-unlink") || __xar_case_k == sym("sys-readdir") || __xar_case_k == sym("sys-exec") || __xar_case_k == sym("proc-spawn") || __xar_case_k == sym("proc-write") || __xar_case_k == sym("proc-read-line") || __xar_case_k == sym("proc-wait") || __xar_case_k == sym("f64") || __xar_case_k == sym("f64->int") || __xar_case_k == sym("int") || __xar_case_k == sym("string-to-number") || __xar_case_k == sym("f64->str") || __xar_case_k == sym("f64sqrt") || __xar_case_k == sym("f64-vec-from-list") || __xar_case_k == sym("f64-vec-dot") || __xar_case_k == sym("f64-vec-add") || __xar_case_k == sym("f64-vec-mul") || __xar_case_k == sym("f64-vec-scale") || __xar_case_k == sym("f64-vec-axpy") || __xar_case_k == sym("i64-vec-make") || __xar_case_k == sym("i64-vec-from-list") || __xar_case_k == sym("i64-vec-sum") || __xar_case_k == sym("f32-vec-make") || __xar_case_k == sym("f32-vec-from-list") || __xar_case_k == sym("f32-vec-dot") || __xar_case_k == sym("f32-vec-add") || __xar_case_k == sym("f32-vec-scale") || __xar_case_k == sym("i32-vec-make") || __xar_case_k == sym("i32-vec-from-list") || __xar_case_k == sym("i32-vec-sum") || __xar_case_k == sym("u8-vec-make") || __xar_case_k == sym("u8-vec-from-list") || __xar_case_k == sym("u8-vec-sum") || __xar_case_k == sym("bytes-byte") || __xar_case_k == sym("bytes-u32") || __xar_case_k == sym("bytes-u64") || __xar_case_k == sym("bytes-concat") || __xar_case_k == sym("bytes-patch-u32") || __xar_case_k == sym("bytes-u32-at") || __xar_case_k == sym("bytes-u64-at") || __xar_case_k == sym("bytes-i64-at") || __xar_case_k == sym("sha256") || __xar_case_k == sym("hmac-sha256") {
         if (xae_genv_try_depth(genv) > 0) {
@@ -26672,6 +26712,7 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("strbuf-push-str!"),
         sym("strbuf-push-slice!"),
         sym("strbuf-push-i64!"),
+        sym("strbuf-push-backref!"),
         sym("strbuf-to-str"),
         sym("strbuf-clear!"),
         sym("slice"),
@@ -26786,6 +26827,8 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("ffi-write-f64"),
         sym("ffi-span-eq"),
         sym("ffi-copy-at"),
+        sym("ffi-scan-copy-json-str"),
+        sym("ffi-parse-i64-to"),
         sym("ffi-read-u8"),
         sym("ffi-write-u8"),
         sym("ffi-memcpy"),
@@ -26889,6 +26932,8 @@ pub fn xae_make_pure_env() -> Vec<Val> {
         sym("ffi-write-f64"),
         sym("ffi-span-eq"),
         sym("ffi-copy-at"),
+        sym("ffi-scan-copy-json-str"),
+        sym("ffi-parse-i64-to"),
         sym("ffi-read-u8"),
         sym("ffi-write-u8"),
         sym("ffi-memcpy"),
@@ -31182,6 +31227,7 @@ pub fn al_toplevel() {
     xae_def_b(xae_b_strbuf_push_i64, "strbuf-push-i64!", strbuf_push_i64_bang, any, any);
     xae_def_b(xae_b_strbuf_to_str, "strbuf-to-str", strbuf_to_str, any);
     xae_def_b(xae_b_strbuf_clear, "strbuf-clear!", strbuf_clear_bang, any);
+    xae_def_b(xae_b_strbuf_push_backref, "strbuf-push-backref!", strbuf_push_backref_bang, any, any, any);
     xae_def_b_cap(xae_b_write_file, "write-file", _bangfs, write_file, str, str);
     xae_def_b_cap(xae_b_write_stdout, "write-stdout", _bangio, write_stdout, str);
     xae_def_b_cap(xae_b_append_file, "append-file", _bangfs, append_file, str, str);
