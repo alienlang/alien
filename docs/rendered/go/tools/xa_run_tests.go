@@ -2820,6 +2820,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/tsdb/run.aln",
 		"bench/tsdb/driver.aln",
 		"bench/tsdb/fixtures.aln",
+		"bench/search/run.aln",
+		"bench/search/bm25_alien.aln",
+		"bench/search/hnsw_alien.aln",
 	}
 	scriptFs := xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", nil)
 	testFs := []any{
@@ -2971,6 +2974,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_tsdb_test.aln",
 		"tests/exp_tsdb_hostile_test.aln",
 		"tests/exp_tsdb_regress_test.aln",
+		"tests/exp_search_test.aln",
+		"tests/exp_search_hostile_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3640,6 +3645,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-tsdb-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"tsdb"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-search-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"search"}),
 			envS,
 			wd,
 			nil,
