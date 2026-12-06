@@ -438,6 +438,8 @@ The Node.js end-to-end checks ([`wasm_rpc_e2e.mjs`](../tests/web/wasm_rpc_e2e.mj
 
 The [published web benchmark snapshot](../bench/web/README.md) has the full rates, latency, memory, checksums and methodology. All arms use four workers on Linux x86-64. The core suite is the median of 5 runs; the extended suite is the median of 3. The C column is a minimal hand-written `gcc -O3` epoll baseline, not an equivalent feature-complete stack.
 
+![AlienWeb vs. C, Go & Node.js](assets/bench-web.svg)
+
 | Workload | Unit | AlienWeb (`--acr -O2`) | C `-O3` | Go 1.27 | Node.js v24 | AlienWeb vs. C / Go / Node |
 |---|---|---:|---:|---:|---:|---:|
 | W1: Dynamic routed JSON API | req/s | **501,739** | 536,903 | 219,928 | 158,705 | 0.93x / 2.28x / 3.16x |

@@ -24,7 +24,7 @@ Head-to-head benchmark charts and auto-updated tables comparing **7 languages** 
 
 > **Note:** Alien's compiler, optimizer, and runtime are undergoing active, ongoing optimization, so the numbers on this page are a point-in-time snapshot and may continue to improve as optimizations land.
 
-All 8 charts and all tables in Sections 2–7 are generated automatically from [`bench/results.json`](../bench/results.json), [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json), [`bench/ml/results.json`](../bench/ml/results.json), and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json) by [`tools/scripts/update-bench-docs.aln`](../tools/scripts/update-bench-docs.aln) (pure Alien, zero Python).
+All 12 charts and all tables in Sections 2–7 (plus stack charts for AlienDB, AlienWeb, AlienDW, and Alien-ML A100 GPU) are generated automatically from [`bench/results.json`](../bench/results.json), [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json), [`bench/ml/results.json`](../bench/ml/results.json), [`bench/ml/results_a100_infer.json`](../bench/ml/results_a100_infer.json), [`bench/db/results.json`](../bench/db/results.json), [`bench/web/results.json`](../bench/web/results.json), [`bench/dw/results.json`](../bench/dw/results.json), and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json) by [`tools/scripts/update-bench-docs.aln`](../tools/scripts/update-bench-docs.aln) (pure Alien, zero Python; 16 managed outputs: 12 SVG charts plus 4 Markdown files).
 
 - **Bit-for-bit output parity**: Every execution arm (`Alien -O1`, `Alien -O2`, `C -O0`, `C -O2`, `Rust -O0`, `Rust -O`, `Go`, `Node.js`, `Erlang`, `Python`) implements the exact same Mini-Alien parser, static auditor, TCO symbolic evaluator with closures and persistent maps, 4-core parallel batch parser, and dynamic codegen workload, asserted to emit **100% identical stdout**.
 - **No artificial handicaps**: C uses chunked bump arenas, FNV-1a interning, persistent 32-way HAMT, `pthreads`, and `dlopen`; Rust uses `SymInterner`, rerootable persistent `HashMap`, `std::thread::scope`, and `cdylib` + `dlopen`; Go uses native slices, `sync.WaitGroup` + `GOMAXPROCS=4`, and `go build -buildmode=plugin`; Node.js uses a persistent 32-way HAMT, `node:worker_threads`, and `new Function`; Erlang uses BEAM OTP persistent maps, `spawn_link` with `+S 4:4`, and `compile:forms` + `code:load_binary`; Python uses iterative regex parsing, `ProcessPoolExecutor`, and `exec`; Alien uses 1-token defaults with gradual type hints, 32-way HAMT, [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes), scoped [`with-arena`](language-guide.md#scoped-pure-bump-arenas-with-arena), and static zero-libc ELF64 emission.
@@ -143,6 +143,26 @@ On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked hand
 On `AMD EPYC-Genoa Processor` (`8` threads, median of `5` trials per mode, `0` leaked handles), in quantized inference (Alien-only settings), Alien-ML shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **14x** with radix prefix caching (`0.12` vs `1.59 ms`), and speeds up CoW fork rollouts by **1.53x** (`2.34` vs `3.59 ms`).
 <!-- BENCH:ML_INFER_SUMMARY:END -->
 
+### Stack Charts: NVIDIA A100 GPU, AlienDB, AlienWeb & AlienDW
+
+In addition to the core language, concurrency, and CPU ML charts above, `update-bench-docs.aln` renders four linear-scale stack charts directly from checked-in benchmark JSONs:
+
+- **Alien-ML on NVIDIA A100-80GB** ([raw JSON](../bench/ml/results_a100_infer.json), [ML Guide](ML-GUIDE.md#phase-2-nvidia-a100-gpu-stack-157-0-spill-ptx-kernels)):
+
+![Alien-ML vs. PyTorch on NVIDIA A100-80GB](assets/bench-ml-a100.svg)
+
+- **AlienDB vs. 6 Open-Source Databases** ([raw JSON](../bench/db/results.json), [AlienDB Guide](ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):
+
+![AlienDB vs. 6 Open-Source Databases](assets/bench-db.svg)
+
+- **AlienWeb vs. C, Go & Node.js** ([raw JSON](../bench/web/results.json), [AlienWeb Guide](ALIEN-WEB-GUIDE.md#benchmarks-and-tuning)):
+
+![AlienWeb vs. C, Go & Node.js](assets/bench-web.svg)
+
+- **AlienDW vs. DuckDB, Polars, DataFusion & SQLite** ([raw JSON](../bench/dw/results.json), [AlienDW Guide](ALIEN-DW-GUIDE.md#5-benchmarks)):
+
+![AlienDW vs. DuckDB, Polars, DataFusion & SQLite](assets/bench-dw.svg)
+
 ---
 
 ## 6. Workload 5: Lean 4 Formal Verifiability
@@ -247,7 +267,7 @@ Interleaved A/B harnesses compare two compiler builds on focused runtime routine
 
 ## 9. Reproducing & Auto-Updating
 
-Running `make bench`, `./bench/acr/conc_bench/run_conc_bench.sh`, or `make verify` automatically refreshes all 8 SVG charts and delimited Markdown tables whenever full results are written (unless `UPDATE_BENCH_DOCS=0`). For Alien-ML, after `./bench/ml/run_bench.aln` successfully writes `--out-json`, if that path resolves to `<repo>/bench/ml/results.json` and `UPDATE_BENCH_DOCS` is not `0`, it runs `tools/scripts/update-bench-docs.aln --root <repo>`; otherwise it prints a skip message:
+Running `make bench`, `./bench/acr/conc_bench/run_conc_bench.sh`, or `make verify` automatically refreshes all 12 SVG charts and delimited Markdown tables whenever full results are written (unless `UPDATE_BENCH_DOCS=0`). For Alien-ML, after `./bench/ml/run_bench.aln` successfully writes `--out-json`, if that path resolves to `<repo>/bench/ml/results.json` and `UPDATE_BENCH_DOCS` is not `0`, it runs `tools/scripts/update-bench-docs.aln --root <repo>`; otherwise it prints a skip message:
 
 ```bash
 make all                                                               # Build self-hosted compiler + all 14 native tools
@@ -255,7 +275,7 @@ make bench                                                             # Workloa
 ./bench/acr/conc_bench/run_conc_bench.sh                               # 6-language ACR concurrency suite (writes bench/acr/conc_bench/results.json + updates charts/docs)
 ./bench/ml/run_bench.aln --out-json bench/ml/results.json --with-infer # Alien-ML CPU + quantized inference (writes bench/ml/results.json; updates docs if path resolves to <repo>/bench/ml/results.json)
 make verify                                                            # Workload 5 Lean 4 proofs (writes verif_results.json + updates charts/docs)
-make update-bench-docs                                                 # Regenerate all 8 docs/assets/bench-*.svg charts + 4 Markdown docs
+make update-bench-docs                                                 # Regenerate all 16 managed outputs (12 docs/assets/bench-*.svg charts + 4 Markdown docs)
 ```
 
 Check whether committed charts and tables match the latest JSON data (pure Alien, zero Python):

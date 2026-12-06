@@ -357,6 +357,8 @@ From C / Swift / JNI, call `alien_lib_init()` once, invoke exported `alndb_*` fu
 
 All comparisons use identical datasets, schemas, and strictly asserted bit-exact checksums (`bench/db/bench_aliendb.aln`, `bench/db/bench_graph_alndb.aln`, `bench/db/bench_oss_dbs.cpp`, `bench/db/bench_embed_c.c`).
 
+![AlienDB vs. 6 Open-Source Databases](assets/bench-db.svg)
+
 ### Linux x86-64: AlienDB `-O2` vs 6 Popular Open-Source Databases (3-run median, ms)
 
 | Engine | W1: 500k PK | W2: 50k SecIdx | W3: 20x Agg (1M) | W4a: 50k Bulk | W4b: 2k Tx (`:mem` / buffered WAL / `fdatasync`) |
