@@ -919,6 +919,11 @@ func xacAcrConflictErr(opts XacOpts) any {
 	} else if (alTruthy(xacAcrObjTargetP(opts)) &&
 		(alTruthy(alGet(opts, "strict-types")) || alTruthy(alGet(opts, "no-typecheck")))) {
 		return alCons("compile", alCat("--acr on ", alGet(opts, "target"), " does not support --strict-types or --no-typecheck"))
+	} else if (alTruthy(xacAcrObjTargetP(opts)) &&
+		(alTruthy(alGet(opts, "check-contracts")) ||
+			alTruthy(alGet(opts, "debug-info")) ||
+			((!(alGet(opts, "caps") == nil)) && (!(alEqual(alGet(opts, "caps"), "all")))))) {
+		return alCons("compile", alCat("--acr on ", alOr(alGet(opts, "target"), func() any { return "x86-64-linux" }), " does not support --caps (other than all), --check-contracts or -g"))
 	} else if ((!alTruthy(xacAcrObjTargetP(opts))) && (!alTruthy(xacElfExeTargetP(opts)))) {
 		return alCons("compile", alCat("--acr is not supported on ", alGet(opts, "target"), " (ACR targets: x86-64-linux, aarch64-linux, and Apple / Android --out-obj objects)"))
 	} else if ((!alTruthy(xacAcrObjTargetP(opts))) &&
@@ -952,10 +957,6 @@ func xacAcrConflictErr(opts XacOpts) any {
 		(!(alGet(opts, "setup-git-diff") == nil)) ||
 		alTruthy(alGet(opts, "reader-self-test"))) {
 		return alCons("cli", "--acr can only be used with ELF compilation (--file or --aln-manifest)")
-	} else if ((!(alGet(opts, "caps") == nil)) && (!(alEqual(alGet(opts, "caps"), "all")))) {
-		return alCons("compile", alCat("--acr does not support --caps ", alGet(opts, "caps"), " (ACR builds are not capability-restricted; omit --caps or use --caps all)"))
-	} else if alTruthy(alGet(opts, "check-contracts")) {
-		return alCons("compile", "--acr does not support --check-contracts")
 	} else if (!(alGet(opts, "trace") == nil)) {
 		return alCons("compile", "--acr does not support --trace")
 	} else if alTruthy(alGet(opts, "profile")) {

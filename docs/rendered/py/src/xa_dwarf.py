@@ -627,12 +627,15 @@ def xa_dw_line_key(name):
     else:
         return base
 
-# CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` (no return address), 1 for
-# the trampoline continuation labels entered inside an established rbp frame, else 0.
+# CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` and the `--acr` green-stack
+# entry trampolines (no return address), 1 for the trampoline continuation labels entered inside an established rbp
+# frame, else 0.
 def xa_dw_seed_kind(lbls):
     if (lbls is None):
         return 0
-    elif al_equal(head(lbls), "_start"):
+    elif (al_equal(head(lbls), "_start") or
+        al_equal(head(lbls), "rt_acr_ctx_trampoline") or
+        al_equal(head(lbls), "rt_acr_a64_ctx_trampoline")):
         return 2
     elif (al_equal(head(lbls), "rt_tail_guard_ret") or al_equal(head(lbls), "rt_try_catch")):
         return 1

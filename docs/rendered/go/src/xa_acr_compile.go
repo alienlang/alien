@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 51 fns, 0 structs | 11 effectful]
+// [Alien pure view (go) | 55 fns, 0 structs | 13 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -54,6 +54,8 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
@@ -313,8 +315,37 @@ func xaAcrCCompileOne(afn any, fnLblMap any, dataMap any, cmod any, o2P any, pre
 		newCmod := nth(1, payload)
 		opt := xaAcrCPeephole(alHead(payload), newCmod, o2P)
 		jtblMap := func() any { if alTruthy(preemptP) { return xaAcrExtractJtbls(xaCmodXcmdata(newCmod), oldData, nil, map[any]any{}) }; return nil }()
-		xaAcrCVerifyUserIr(xaAirFnName(afn), opt, jtblMap, preemptP)
+		xaAcrCVerifyUserIr(
+			xaAirFnName(afn),
+			func() any { if (xaCmodXcmdbg(newCmod) == nil) { return opt }; return xaAcrCDropDbgLbls(opt, nil) }(),
+			jtblMap,
+			preemptP,
+		)
 		return alCons(opt, xaParResetCode(newCmod))
+	}
+}
+
+// `-g` IR without its zero-size `xdbg_*` statement labels, which encode no bytes and no instruction targets, so the
+// post-RA CFG verifier checks exactly the machine code of the ordinary build instead of treating each one as an entry.
+// local
+func xaAcrCDropDbgLbls(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		return xaAcrCDropDbgLbls(
+			alTail(xs),
+			func() any {
+				if (pairp(ins) &&
+					alEqual(alHead(ins), 0) &&
+					stringp(nth(1, ins)) &&
+					(stringFind(nth(1, ins), "xdbg_", 0) == 0)) {
+					return acc
+				} else {
+					return alCons(ins, acc)
+				}
+			}(),
+		)
 	}
 }
 
@@ -697,18 +728,98 @@ func xaAcrCFullManifestR15(r15P any) any {
 	)
 }
 
+// ACR front half honoring `--caps` (caps-str, "all" when unrestricted), `--check-contracts` and `-g` (dbg: the module's
+// `:dbg` value). Default options take `xa-acr-front` unchanged (byte-identical builds); otherwise the module is
+// prepared with the static capability check and contract flags, flagged `:dbg`, and runs the canonical front half.
+// !caps: (!jit !io !try)
+func xaAcrFrontOpts(forms any, o2P any, preemptP any, jitMsg any, capsStr any, contracts any, dbg any) any {
+	if (alEqual(capsStr, "all") && (contracts == nil) && (dbg == nil)) {
+		return xaAcrFront(forms, o2P, preemptP, jitMsg)
+	} else {
+		cmod00 := xaAirPrepCmodOpts(forms, capsStr, true, nil, true, o2P, contracts, nil, true)
+		cmod0 := func() any { if (dbg == nil) { return cmod00 }; return xaCmodUpd(cmod00, _dbg, dbg) }()
+		topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
+		nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
+		parP := ((xaCmodSandboxP(cmod0) == nil) && (xaCmodCaps(cmod0) == nil) && (nF0 >= 160))
+		lw := xaAcrCFrontLower(cmod0, topFn, xaAirBuildFnLblMap(cmod0, topFn), parP)
+		cmod0b := nth(1, lw)
+		lmod := nth(3, lw)
+		if alTruthy(xaAirRtModUsesJitP(lmod)) {
+			panic(jitMsg)
+		} else {
+			pr := xaAcrAuditAndRewriteMod(lmod, cmod0b, xaAirRtCollectBcloRefs(lmod, cmod0b), preemptP)
+			return []any{topFn, nth(0, lw), cmod0b, nth(2, lw), nth(0, pr), nth(1, pr), nth(2, pr)}
+		}
+	}
+}
+
+// Lowering step of the canonical ACR front half (`xa-acr-front`'s replay path): the 8-chunk parallel lowering for
+// parallel-size programs (par-p) or whole-module lowering plus AIR optimization; returns (fn-lbl-map cmod0b data-map
+// lmod).
+// local
+func xaAcrCFrontLower(cmod0 any, topFn any, fnLblMap0 any, parP any) any {
+	if alTruthy(parP) {
+		sr := xaAirLScanCmod(cmod0, topFn, nil)
+		if alTruthy(xaAirErrP(sr)) {
+			panic(alTail(sr))
+		} else {
+			defs := nth(1, alTail(sr))
+			nDefs := xaListLen(defs)
+			tasks := xaAirSplitChunksLoop(
+				defs,
+				0,
+				8,
+				alDiv(nDefs, 8),
+				alMod(nDefs, 8),
+				0,
+				1000000,
+				nth(0, alTail(sr)),
+				topFn,
+				xaAirLCmodPureCloP(cmod0, true),
+				nil,
+				nil,
+				nil,
+			)
+			mpr := xaAirMergeLowerChunks(pmapVec(xaAirM4bParVhlChunk, tasks), 0, nil, nil)
+			lfuncs := alHead(mpr)
+			fnLblMap := xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0)
+			return []any{
+				fnLblMap,
+				xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0),
+				xaAirBuildDataMapLoop(alTail(mpr), map[any]any{}),
+				xaAirMkMod("module", alTail(mpr), lfuncs, []any{"target-independent"}),
+			}
+		}
+	} else {
+		lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})
+		hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
+		hfuncs0 := xaAirModFuncs(hmod)
+		fnLblMap := xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0)
+		return []any{
+			fnLblMap,
+			xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0),
+			xaAirBuildDataMapLoop(xaAirModData(hmod), map[any]any{}),
+			xaAirOptCompileHmod(nil, hmod),
+		}
+	}
+}
+
 // Compile user forms with the bundled ACR green-actor runtime into a packed static ELF64 binary.
 // Runs the shared ACR front half (stage 1, fail-closed JIT-host rejection, audit/rewrite + preemption poll pass),
 // live-lowers only the reachable routines of the validated ACR runtime manifest, tree-shakes stock runtime via
 // merged refs, verifies every user function post-RA CFG when preempt-p is truthy, and emits extended static .data.
+// caps-str/contracts/dbg are those of `xa-acr-front-opts`; a `:dbg` module returns the `xa-dwarf-finish-elf` capture.
 // local
 // !caps: (!jit !io !try)
-func xaAcrCompileUserForms(forms any, o2P any, preemptP any) any {
-	fr := xaAcrFront(
+func xaAcrCompileUserForms(forms any, o2P any, preemptP any, capsStr any, contracts any, dbg any) any {
+	fr := xaAcrFrontOpts(
 		forms,
 		o2P,
 		preemptP,
 		"acr-compile: JIT-host compilation is not supported by the ACR runtime",
+		capsStr,
+		contracts,
+		dbg,
 	)
 	topFn := nth(0, fr)
 	fnLblMap0 := nth(1, fr)
@@ -799,7 +910,7 @@ func xaAcrCompileUserForms(forms any, o2P any, preemptP any) any {
 				alCons([]any{xaOpId("align8")}, xaAcrCPatchMaxFrame(alHead(dataSplit), mf, nil)),
 			)
 			udata := xaAppendFast(xaBuildUserData(modf), alTail(dataSplit))
-			return xaStreamFinishElfOpts(sstf, rtdata, udata, 0, nil)
+			return xaDwarfFinishElf(modf, sstf, rtdata, udata, nil)
 		}
 	}
 }
@@ -3284,19 +3395,41 @@ func xaAcrObjWriteOutputs(opts any, outObj any, res any) any {
 // Compile user Alien forms with the preemptive ACR green-actor runtime at -O1 into a packed ELF64.
 // !caps: (!jit !io !try)
 func xaAcrCompileElfPacked(forms any) any {
-	return xaAcrCompileUserForms(forms, nil, true)
+	return xaAcrCompileUserForms(forms, nil, true, "all", nil, nil)
 }
 
 // Compile user Alien forms with the preemptive ACR green-actor runtime at -O2 into a packed ELF64.
 // !caps: (!jit !io !try)
 func xaAcrCompileElfO2Packed(forms any) any {
-	return xaAcrCompileUserForms(forms, true, true)
+	return xaAcrCompileUserForms(forms, true, true, "all", nil, nil)
 }
 
 // Compile user Alien forms with the cooperative (no-preempt ablation) ACR runtime at -O1 into a packed ELF64.
 // !caps: (!jit !io !try)
 func xaAcrCompileElfCoopPacked(forms any) any {
-	return xaAcrCompileUserForms(forms, nil, nil)
+	return xaAcrCompileUserForms(forms, nil, nil, "all", nil, nil)
+}
+
+// Options entry of the x86-64 ACR ELF build (the CLI uses it for `--caps`, `--check-contracts` and `-g`): `-O2`
+// (o2-p), preemption (nil for `--acr-coop`), `--acr-rt-qos` stamping, the capability spec (nil means "all"),
+// contract checks, and the `-g` source description of `xa-dwarf-elf-from-capture` (nil: packed image, else ELF bytes).
+// !caps: (!jit !io !fs-ro !try)
+func xaAcrCompileElfOpts(forms any, o2P any, preemptP any, rtQosP any, capsStr any, contracts any, dbg any) any {
+	r := xaAcrCompileUserForms(
+		func() any { if alTruthy(rtQosP) { return xaAcrRtQosStampForms(forms) }; return forms }(),
+		o2P,
+		preemptP,
+		func() any { if stringp(capsStr) { return capsStr }; return "all" }(),
+		contracts,
+		func() any { if (dbg == nil) { return nil }; return xaDwsCtx(nth(1, dbg)) }(),
+	)
+	if (dbg == nil) {
+		return r
+	} else if (vecp(r) && alEq(alAt(r, 0), alSym("xa-dwarf-capture"))) {
+		return xaDwarfElfFromCapture(r, dbg, nil)
+	} else {
+		panic("-g: internal error: the ACR x86-64 pipeline dropped the debug-info request")
+	}
 }
 
 // Print one self-test result line cleanly regardless of whether the check returned a string or value.

@@ -883,12 +883,15 @@ func xaDwLineKey(name any) any {
 	}
 }
 
-// CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` (no return address), 1 for
-// the trampoline continuation labels entered inside an established rbp frame, else 0.
+// CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` and the `--acr` green-stack
+// entry trampolines (no return address), 1 for the trampoline continuation labels entered inside an established rbp
+// frame, else 0.
 func xaDwSeedKind(lbls any) any {
 	if (lbls == nil) {
 		return 0
-	} else if alEqual(alHead(lbls), "_start") {
+	} else if (alEqual(alHead(lbls), "_start") ||
+		alEqual(alHead(lbls), "rt_acr_ctx_trampoline") ||
+		alEqual(alHead(lbls), "rt_acr_a64_ctx_trampoline")) {
 		return 2
 	} else if (alEqual(alHead(lbls), "rt_tail_guard_ret") || alEqual(alHead(lbls), "rt_try_catch")) {
 		return 1
