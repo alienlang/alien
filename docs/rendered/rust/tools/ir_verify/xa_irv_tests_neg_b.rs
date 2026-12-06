@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 20 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 21 fns, 0 structs | 0 effectful]
 
 /// Negative suite group 20, suite entries 284-302 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 // local
@@ -8525,7 +8525,7 @@ fn xav_air_neg_group_37() -> Vec<Val> {
     ]
 }
 
-/// Negative suite group 38, suite entries 675-686 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
+/// Negative suite group 38, suite entries 675-705 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 // local
 fn xav_air_neg_group_38() -> Vec<Val> {
     vec![
@@ -9141,6 +9141,80 @@ fn xav_air_neg_group_38() -> Vec<Val> {
     ]
 }
 
+/// Group 39 of fault-injected AIR/MIR negative tests (R16 decoded-fixnum provenance).
+// local
+fn xav_air_neg_group_39() -> Vec<Val> {
+    vec![
+        xav_amir_neg(
+            "air-mir-neg-r16-dec-nfx-src",
+            "xfn_r16d_691",
+            1,
+            true,
+            vec![0, "xfn_r16d_691"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1],
+            vec![18, 3],
+            vec![12, 4, 64],
+            vec![4, 10, 7],
+            vec![36, 10, 3],
+            vec![1, 7, 10],
+            vec![37, 7, 6],
+            vec![1, 3, 7],
+            vec![9, "rt_b_cons"],
+            vec![2, 3, 5, -16],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r16-dec-overwritten",
+            "xfn_r16d_692",
+            1,
+            true,
+            vec![0, "xfn_r16d_692"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1],
+            vec![18, 3],
+            vec![12, 4, 64],
+            vec![1, 10, 6],
+            vec![36, 10, 3],
+            vec![1, 7, 10],
+            vec![11, 7, 1],
+            vec![37, 7, 6],
+            vec![1, 3, 7],
+            vec![9, "rt_b_cons"],
+            vec![2, 3, 5, -16],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r16-dec-times-dec",
+            "xfn_r16d_693",
+            1,
+            true,
+            vec![0, "xfn_r16d_693"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1],
+            vec![18, 3],
+            vec![12, 4, 64],
+            vec![1, 10, 6],
+            vec![36, 10, 3],
+            vec![1, 7, 10],
+            vec![37, 7, 10],
+            vec![1, 3, 7],
+            vec![9, "rt_b_cons"],
+            vec![2, 3, 5, -16],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        )
+    ]
+}
+
 /// Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 pub fn xav_air_negative_tests() -> Val {
     xav_amir_cat_segs(
@@ -9182,7 +9256,8 @@ pub fn xav_air_negative_tests() -> Val {
             xav_air_neg_group_35(),
             xav_air_neg_group_36(),
             xav_air_neg_group_37(),
-            xav_air_neg_group_38()
+            xav_air_neg_group_38(),
+            xav_air_neg_group_39()
         ],
         None
     )

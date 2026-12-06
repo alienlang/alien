@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 57 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 58 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -1282,7 +1282,7 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_u32") ||
                 (nm == "rt_b_bytes_u64") ||
                 (nm == "rt_b_bytes_concat") ||
-                (nm == "rt_b_bytes_crc32c") ||
+                (nm == "rt_b_bits_to_f64") ||
                 (nm == "rt_b_bytes_ascii_upcase") ||
                 (nm == "rt_b_bytes_ascii_downcase") ||
                 (nm == "rt_b_bytes_keccak_f1600")) {
@@ -1312,6 +1312,7 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_to_f64_vec") ||
                 (nm == "rt_b_bytes_to_i32_vec") ||
                 (nm == "rt_b_bytes_to_f32_vec") ||
+                (nm == "rt_b_bytes_crc32c") ||
                 (nm == "rt_b_bytes_keccak_absorb")) {
                 3
             } else if ((nm == "rt_b_bytes_find_byte_in") ||
@@ -1379,10 +1380,33 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_f64_vec_sum_u") ||
                 (nm == "rt_b_f32_vec_from_list") ||
                 (nm == "rt_b_f32_vec_len") ||
-                (nm == "rt_b_f32_vec_sum")) {
+                (nm == "rt_b_f32_vec_sum") ||
+                (nm == "rt_b_f64_to_bits")) {
                 1
-            } else if ((nm == "rt_b_f64_vec_axpy") || (nm == "rt_b_f64_vec_set") || (nm == "rt_b_f32_vec_set")) {
+            } else if ((nm == "rt_b_f64_vec_axpy") ||
+                (nm == "rt_b_f64_vec_set") ||
+                (nm == "rt_b_f32_vec_set") ||
+                (nm == "rt_b_f64_beam_sort") ||
+                (nm == "rt_b_f64_vec_dot_sel") ||
+                (nm == "rt_b_f64_vec_mul_add1")) {
                 3
+            } else if al_truthy(&(xav_str_starts_with_p(nm, "rt_b_fd_"))) {
+                xav_amir_rt_arity_fd(nm)
+            } else if ((nm == "rt_b_f64_beam_reset") || (nm == "rt_b_f64_vec_mask_dot")) {
+                4
+            } else if ((nm == "rt_b_f64_vec_filter_sel") ||
+                (nm == "rt_b_f64_vec_scatter_add") ||
+                (nm == "rt_b_f32_vec_dot_at")) {
+                5
+            } else if ((nm == "rt_b_f64_beam_merge") ||
+                (nm == "rt_b_f64_vec_mask_filter") ||
+                (nm == "rt_b_f64_vec_scatter_add2") ||
+                (nm == "rt_b_f32_beam_search") ||
+                (nm == "rt_b_f32_beam_step") ||
+                (nm == "rt_b_f32_vec_dot_batch") ||
+                (nm == "rt_b_f32_vec_dot_rows") ||
+                (nm == "rt_b_f32_vec_rng_select")) {
+                6
             } else if (al_truthy(&(xav_str_starts_with_p(nm, "rt_b_fx"))) ||
                 al_truthy(&(xav_str_starts_with_p(nm, "rt_b_f64_"))) ||
                 al_truthy(&(xav_str_starts_with_p(nm, "rt_b_f32_")))) {
@@ -1418,8 +1442,16 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 1
             } else if ((nm == "rt_b_i64_vec_set") || (nm == "rt_b_i32_vec_set")) {
                 3
-            } else if (nm == "rt_b_i64_vec_ntt") {
+            } else if ((nm == "rt_b_i32_vec_filter_sel") ||
+                (nm == "rt_b_i32_vec_hist") ||
+                (nm == "rt_b_i64_vec_radix_part8") ||
+                (nm == "rt_b_i64_vec_hash_sum") ||
+                (nm == "rt_b_i64_vec_ntt")) {
                 4
+            } else if ((nm == "rt_b_i32_vec_mask_range") || (nm == "rt_b_i32_vec_filter_range")) {
+                5
+            } else if (nm == "rt_b_i32_vec_pack_cond") {
+                6
             } else if (al_truthy(&(xav_str_starts_with_p(nm, "rt_b_i64_vec_"))) ||
                 al_truthy(&(xav_str_starts_with_p(nm, "rt_b_i32_vec_")))) {
                 2
@@ -1430,6 +1462,42 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
         _ => {
             -1
         }
+    }
+}
+
+/// Exact SysV GPR arity (or -1) of the `rt_b_fd_*` file-descriptor and mmap helpers (`src/xa_air_rt_w1_fd.aln`,
+/// `src/xa_air_rt_w1_uring.aln`), so a call reads exactly its argument registers rather than all six.
+// local
+fn xav_amir_rt_arity_fd(nm: String) -> i64 {
+    if ((nm == "rt_b_fd_close") ||
+        (nm == "rt_b_fd_size") ||
+        (nm == "rt_b_fd_fdatasync") ||
+        (nm == "rt_b_fd_fsync_dir") ||
+        (nm == "rt_b_fd_munmap") ||
+        (nm == "rt_b_fd_mmap_len")) {
+        1
+    } else if ((nm == "rt_b_fd_write_append") ||
+        (nm == "rt_b_fd_ftruncate") ||
+        (nm == "rt_b_fd_flock") ||
+        (nm == "rt_b_fd_mmap_read_i64")) {
+        2
+    } else if ((nm == "rt_b_fd_open") ||
+        (nm == "rt_b_fd_pread") ||
+        (nm == "rt_b_fd_pwrite") ||
+        (nm == "rt_b_fd_pread_u8") ||
+        (nm == "rt_b_fd_fallocate") ||
+        (nm == "rt_b_fd_fallocate_keep_size") ||
+        (nm == "rt_b_fd_mmap_ro") ||
+        (nm == "rt_b_fd_mmap_read_u8") ||
+        (nm == "rt_b_fd_mmap_read_i64_vec") ||
+        (nm == "rt_b_fd_mmap_read_f64_vec") ||
+        (nm == "rt_b_fd_mmap_read_i32_vec") ||
+        (nm == "rt_b_fd_mmap_read_f32_vec")) {
+        3
+    } else if (nm == "rt_b_fd_pwrite_u8") {
+        5
+    } else {
+        -1
     }
 }
 
@@ -1523,7 +1591,6 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 0
             } else if ((nm == "rt_b_reverse") ||
                 (nm == "rt_b_read_file") ||
-                (nm == "rt_b_sys_random_bytes") ||
                 (nm == "rt_b_recv_timeout") ||
                 (nm == "rt_b_recv_deadline") ||
                 (nm == "rt_b_recv_mbox_raw") ||
@@ -1537,10 +1604,11 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
             if ((nm == "rt_b_sys_argv") ||
                 (nm == "rt_b_sys_time_ns") ||
                 (nm == "rt_b_sys_getcwd") ||
-                (nm == "rt_b_self") ||
-                (nm == "rt_b_strbuf_new")) {
+                (nm == "rt_b_self")) {
                 0
             } else if (nm == "rt_b_sys_fd_write_bytes") {
+                4
+            } else if (nm == "rt_b_strbuf_push_slice") {
                 4
             } else if ((nm == "rt_b_substring") ||
                 (nm == "rt_b_string_eq_at") ||
@@ -1586,6 +1654,8 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_slice_to_symbol") ||
                 (nm == "rt_b_shm_ring_attach") ||
                 (nm == "rt_b_shm_ring_close") ||
+                (nm == "rt_b_strbuf_new") ||
+                (nm == "rt_b_sys_random_bytes") ||
                 (nm == "rt_b_strbuf_len") ||
                 (nm == "rt_b_strbuf_to_str") ||
                 (nm == "rt_b_strbuf_clear")) {
@@ -1595,11 +1665,20 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
             }
         }
         117 => {
-            if ((nm == "rt_b_unix_read_line_bounded") ||
+            if (nm == "rt_b_uring_probe") {
+                0
+            } else if ((nm == "rt_b_uring_open") || (nm == "rt_b_uring_close")) {
+                1
+            } else if ((nm == "rt_b_uring_batch_pwrite_sync") || (nm == "rt_b_uring_ring_pread_u8")) {
+                4
+            } else if (nm == "rt_b_uring_ring_pwrite_sync") {
+                5
+            } else if ((nm == "rt_b_unix_read_line_bounded") ||
                 (nm == "rt_b_unix_write_bounded") ||
                 (nm == "rt_b_u8_vec_set") ||
                 (nm == "rt_b_u8_vec_find") ||
-                (nm == "rt_b_u8_vec_copy_str")) {
+                (nm == "rt_b_u8_vec_copy_str") ||
+                (nm == "rt_b_uring_batch_pread_u8")) {
                 3
             } else if ((nm == "rt_b_unix_write") || (nm == "rt_b_u8_vec_make") || (nm == "rt_b_u8_vec_ref")) {
                 2

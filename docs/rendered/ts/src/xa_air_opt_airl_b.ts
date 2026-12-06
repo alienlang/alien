@@ -998,11 +998,7 @@ function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: u
     const key = ((al_truthy(cold) && al_truthy(xaAirOptGvnArithKeyP(key0))) ? null : key0);
     const subChg = (al_truthy(chg) ? chg : al_bool((!(al_eq(orig, ins)))));
     if ((key === null)) {
-      const next = (
-        (al_truthy(avNonempty) && al_truthy(xaAirOptGvnBarrierP(op, attrs)))
-          ? xaAirOptGvnFilterPure(av)
-          : av
-      );
+      const next = ((!al_truthy(avNonempty)) ? av : (al_equal(op, "h.arena.exit") ? xaAirOptGvnAvEmpty() : (al_truthy(xaAirOptGvnBarrierP(op, attrs)) ? xaAirOptGvnFilterPure(av) : av)));
       const nacc = (al_truthy(chg) ? cons(ins, acc) : (al_truthy(subChg) ? cons(ins, xaAirOptGvnPrefix(insts, 0n, i, null)) : null));
       return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, next, cold, subst, tests, nacc, subChg, hi, valtbl);
     } else {

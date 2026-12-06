@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 57 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 58 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1079,7 +1079,7 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_u32") or
             al_equal(nm, "rt_b_bytes_u64") or
             al_equal(nm, "rt_b_bytes_concat") or
-            al_equal(nm, "rt_b_bytes_crc32c") or
+            al_equal(nm, "rt_b_bits_to_f64") or
             al_equal(nm, "rt_b_bytes_ascii_upcase") or
             al_equal(nm, "rt_b_bytes_ascii_downcase") or
             al_equal(nm, "rt_b_bytes_keccak_f1600")):
@@ -1109,6 +1109,7 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_to_f64_vec") or
             al_equal(nm, "rt_b_bytes_to_i32_vec") or
             al_equal(nm, "rt_b_bytes_to_f32_vec") or
+            al_equal(nm, "rt_b_bytes_crc32c") or
             al_equal(nm, "rt_b_bytes_keccak_absorb")):
             return 3
         elif (al_equal(nm, "rt_b_bytes_find_byte_in") or
@@ -1170,12 +1171,33 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_f64_vec_sum_u") or
             al_equal(nm, "rt_b_f32_vec_from_list") or
             al_equal(nm, "rt_b_f32_vec_len") or
-            al_equal(nm, "rt_b_f32_vec_sum")):
+            al_equal(nm, "rt_b_f32_vec_sum") or
+            al_equal(nm, "rt_b_f64_to_bits")):
             return 1
         elif (al_equal(nm, "rt_b_f64_vec_axpy") or
             al_equal(nm, "rt_b_f64_vec_set") or
-            al_equal(nm, "rt_b_f32_vec_set")):
+            al_equal(nm, "rt_b_f32_vec_set") or
+            al_equal(nm, "rt_b_f64_beam_sort") or
+            al_equal(nm, "rt_b_f64_vec_dot_sel") or
+            al_equal(nm, "rt_b_f64_vec_mul_add1")):
             return 3
+        elif al_truthy(xav_str_starts_with_p(nm, "rt_b_fd_")):
+            return xav_amir_rt_arity_fd(nm)
+        elif (al_equal(nm, "rt_b_f64_beam_reset") or al_equal(nm, "rt_b_f64_vec_mask_dot")):
+            return 4
+        elif (al_equal(nm, "rt_b_f64_vec_filter_sel") or
+            al_equal(nm, "rt_b_f64_vec_scatter_add") or
+            al_equal(nm, "rt_b_f32_vec_dot_at")):
+            return 5
+        elif (al_equal(nm, "rt_b_f64_beam_merge") or
+            al_equal(nm, "rt_b_f64_vec_mask_filter") or
+            al_equal(nm, "rt_b_f64_vec_scatter_add2") or
+            al_equal(nm, "rt_b_f32_beam_search") or
+            al_equal(nm, "rt_b_f32_beam_step") or
+            al_equal(nm, "rt_b_f32_vec_dot_batch") or
+            al_equal(nm, "rt_b_f32_vec_dot_rows") or
+            al_equal(nm, "rt_b_f32_vec_rng_select")):
+            return 6
         elif (al_truthy(xav_str_starts_with_p(nm, "rt_b_fx")) or
             al_truthy(xav_str_starts_with_p(nm, "rt_b_f64_")) or
             al_truthy(xav_str_starts_with_p(nm, "rt_b_f32_"))):
@@ -1205,13 +1227,55 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             return 1
         elif (al_equal(nm, "rt_b_i64_vec_set") or al_equal(nm, "rt_b_i32_vec_set")):
             return 3
-        elif al_equal(nm, "rt_b_i64_vec_ntt"):
+        elif (al_equal(nm, "rt_b_i32_vec_filter_sel") or
+            al_equal(nm, "rt_b_i32_vec_hist") or
+            al_equal(nm, "rt_b_i64_vec_radix_part8") or
+            al_equal(nm, "rt_b_i64_vec_hash_sum") or
+            al_equal(nm, "rt_b_i64_vec_ntt")):
             return 4
+        elif (al_equal(nm, "rt_b_i32_vec_mask_range") or al_equal(nm, "rt_b_i32_vec_filter_range")):
+            return 5
+        elif al_equal(nm, "rt_b_i32_vec_pack_cond"):
+            return 6
         elif (al_truthy(xav_str_starts_with_p(nm, "rt_b_i64_vec_")) or
             al_truthy(xav_str_starts_with_p(nm, "rt_b_i32_vec_"))):
             return 2
         else:
             return -1
+    else:
+        return -1
+
+# Exact SysV GPR arity (or -1) of the `rt_b_fd_*` file-descriptor and mmap helpers (`src/xa_air_rt_w1_fd.aln`,
+# `src/xa_air_rt_w1_uring.aln`), so a call reads exactly its argument registers rather than all six.
+# local
+def xav_amir_rt_arity_fd(nm: str) -> int:
+    if (al_equal(nm, "rt_b_fd_close") or
+        al_equal(nm, "rt_b_fd_size") or
+        al_equal(nm, "rt_b_fd_fdatasync") or
+        al_equal(nm, "rt_b_fd_fsync_dir") or
+        al_equal(nm, "rt_b_fd_munmap") or
+        al_equal(nm, "rt_b_fd_mmap_len")):
+        return 1
+    elif (al_equal(nm, "rt_b_fd_write_append") or
+        al_equal(nm, "rt_b_fd_ftruncate") or
+        al_equal(nm, "rt_b_fd_flock") or
+        al_equal(nm, "rt_b_fd_mmap_read_i64")):
+        return 2
+    elif (al_equal(nm, "rt_b_fd_open") or
+        al_equal(nm, "rt_b_fd_pread") or
+        al_equal(nm, "rt_b_fd_pwrite") or
+        al_equal(nm, "rt_b_fd_pread_u8") or
+        al_equal(nm, "rt_b_fd_fallocate") or
+        al_equal(nm, "rt_b_fd_fallocate_keep_size") or
+        al_equal(nm, "rt_b_fd_mmap_ro") or
+        al_equal(nm, "rt_b_fd_mmap_read_u8") or
+        al_equal(nm, "rt_b_fd_mmap_read_i64_vec") or
+        al_equal(nm, "rt_b_fd_mmap_read_f64_vec") or
+        al_equal(nm, "rt_b_fd_mmap_read_i32_vec") or
+        al_equal(nm, "rt_b_fd_mmap_read_f32_vec")):
+        return 3
+    elif al_equal(nm, "rt_b_fd_pwrite_u8"):
+        return 5
     else:
         return -1
 
@@ -1299,7 +1363,6 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             return 0
         elif (al_equal(nm, "rt_b_reverse") or
             al_equal(nm, "rt_b_read_file") or
-            al_equal(nm, "rt_b_sys_random_bytes") or
             al_equal(nm, "rt_b_recv_timeout") or
             al_equal(nm, "rt_b_recv_deadline") or
             al_equal(nm, "rt_b_recv_mbox_raw") or
@@ -1311,10 +1374,11 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
         if (al_equal(nm, "rt_b_sys_argv") or
             al_equal(nm, "rt_b_sys_time_ns") or
             al_equal(nm, "rt_b_sys_getcwd") or
-            al_equal(nm, "rt_b_self") or
-            al_equal(nm, "rt_b_strbuf_new")):
+            al_equal(nm, "rt_b_self")):
             return 0
         elif al_equal(nm, "rt_b_sys_fd_write_bytes"):
+            return 4
+        elif al_equal(nm, "rt_b_strbuf_push_slice"):
             return 4
         elif (al_equal(nm, "rt_b_substring") or
             al_equal(nm, "rt_b_string_eq_at") or
@@ -1360,6 +1424,8 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_slice_to_symbol") or
             al_equal(nm, "rt_b_shm_ring_attach") or
             al_equal(nm, "rt_b_shm_ring_close") or
+            al_equal(nm, "rt_b_strbuf_new") or
+            al_equal(nm, "rt_b_sys_random_bytes") or
             al_equal(nm, "rt_b_strbuf_len") or
             al_equal(nm, "rt_b_strbuf_to_str") or
             al_equal(nm, "rt_b_strbuf_clear")):
@@ -1367,11 +1433,20 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
         else:
             return -1
     elif al_equal(__xar_case_k, 117):
-        if (al_equal(nm, "rt_b_unix_read_line_bounded") or
+        if al_equal(nm, "rt_b_uring_probe"):
+            return 0
+        elif (al_equal(nm, "rt_b_uring_open") or al_equal(nm, "rt_b_uring_close")):
+            return 1
+        elif (al_equal(nm, "rt_b_uring_batch_pwrite_sync") or al_equal(nm, "rt_b_uring_ring_pread_u8")):
+            return 4
+        elif al_equal(nm, "rt_b_uring_ring_pwrite_sync"):
+            return 5
+        elif (al_equal(nm, "rt_b_unix_read_line_bounded") or
             al_equal(nm, "rt_b_unix_write_bounded") or
             al_equal(nm, "rt_b_u8_vec_set") or
             al_equal(nm, "rt_b_u8_vec_find") or
-            al_equal(nm, "rt_b_u8_vec_copy_str")):
+            al_equal(nm, "rt_b_u8_vec_copy_str") or
+            al_equal(nm, "rt_b_uring_batch_pread_u8")):
             return 3
         elif (al_equal(nm, "rt_b_unix_write") or
             al_equal(nm, "rt_b_u8_vec_make") or
