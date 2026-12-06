@@ -34,6 +34,8 @@
 (import exp.dw.codec_parquet)
 (import exp.dw.ml_bridge)
 (import exp.dw.multimodal)
+(import exp.ml.gpu_ir)
+(import exp.dw.gpu_kernels)
 (import exp.dw.db_bridge)
 (import exp.search)
 (import exp.tsdb)
@@ -1399,7 +1401,29 @@
     (check "w5c-multimodal-search-tsdb-asof"
            (and q-ok agg-ok nan-rej ds-ok multi-rej asof-ok rng-ok odd-tol-ok unsort-rej emb-nan-rej anom-ok))))
 
-;; Run all M1a..M3 + Wave 5B + Wave 5C verification suites and exit 0 iff every suite passes.
+;; ---------------------------------------------------------------------------
+;; Suite 16: Wave 5A Alien-S-GPU OLAP Kernel Static Verification & PTX Emission
+;; ---------------------------------------------------------------------------
+(def- check-gpu-kernel-ptx ((kr (result/Result exp.ml.gpu_ir/GirKernel exp.dw.schema/DwErr))) -> bool
+  (match kr
+    ((result/Err _) nil)
+    ((result/Ok k)
+     (match (exp.dw.gpu_kernels/dw-gpu-emit-ptx k 'sm_80)
+       ((result/Err _) nil)
+       ((result/Ok p80)
+        (match (exp.dw.gpu_kernels/dw-gpu-emit-ptx k 'sm_90)
+          ((result/Err _) nil)
+          ((result/Ok p90) (and (fx> (len p80) 500) (fx> (len p90) 500)))))))))
+
+(def- test-w5a-gpu-olap-ptx-verify () -> i64 !io
+  (let ((ok (and (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-q6-kernel))
+                 (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-q1-kernel))
+                 (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-group-sum-f32-kernel))
+                 (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-join-agg-kernel))
+                 (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-synth-sf10-kernel)))))
+    (check "w5a-gpu-olap-ptx-verify" ok)))
+
+;; Run all M1a..M3 + Wave 5A/5B/5C verification suites and exit 0 iff every suite passes.
 (def main () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((p1 (test-sbbf-and-crc))
          (p2 (test-arithmetic))
@@ -1416,6 +1440,7 @@
          (p13 (test-m3-lakehouse-and-dst))
          (p14 (test-w5b-codecs-windows-sketches-cbo))
          (p15 (test-w5c-multimodal-search-tsdb-asof))
-         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 (fx+ p13 (fx+ p14 p15))))))))))))))))
-    (print "ALIEN-DW M1a-W5C TEST SUITE:" tot "/ 15 PASS")
-    (if (fx= tot 15) 0 1)))
+         (p16 (test-w5a-gpu-olap-ptx-verify))
+         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 (fx+ p13 (fx+ p14 (fx+ p15 p16)))))))))))))))))
+    (print "ALIEN-DW M1a-W5A TEST SUITE:" tot "/ 16 PASS")
+    (if (fx= tot 16) 0 1)))
