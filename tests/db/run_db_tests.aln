@@ -602,6 +602,39 @@
     ((fx= (u8-vec-ref u i) (at s i)) (u8-eq-str-loop u s (fx+ i 1) n))
     (t nil)))
 
+;; Check single-op WAL bounds (u32 table_id/schema_version), mismatched row pk preservation, and direct SchemaReg writes.
+(def- test-wal-single-op-bounds ((tbl i64-vec) (wh str) (sc dbt/TableSchema) (s0 st/DbSnap) (s1 st/DbSnap) (r1 dbt/DbRow) (r2 dbt/DbRow)) -> bool !io
+  (let* ((f-mm (res/result-unwrap-or (wal/wal-encode-txn-with-table tbl s1 1 1 (list (st/TxnPut 1 10 r2))) ""))
+         (u-mm (res/result-unwrap-or (wal/wal-encode-txn-u8 tbl s1 1 1 (list (st/TxnPut 1 10 r2))) (u8-vec-make 0 0)))
+         (mm-parity (and (fx> (len f-mm) 0) (fx= (u8-vec-len u-mm) (len f-mm)) (u8-eq-str-loop u-mm f-mm 0 (len f-mm))))
+         (mm-rej (match (wal/wal-replay s1 1 (cat wh f-mm))
+                   ((res/Err (dbt/DbErrCorruptWal _ msg)) (fx>= (string-find msg "PUT row pk mismatch" 0) 0))
+                   (_ nil)))
+         (bad-sc-neg (dbt/make-tableschema 1 "t" -1 "id" (dbt/tableschema-cols sc) nil 'full))
+         (bad-sc-big (dbt/make-tableschema 1 "t" 4294967296 "id" (dbt/tableschema-cols sc) nil 'full))
+         (bad-sc-tid (dbt/make-tableschema 4294967296 "t" 1 "id" (dbt/tableschema-cols sc) nil 'full))
+         (s-neg (res/result-unwrap-or (st/db-create-table s0 bad-sc-neg) s0))
+         (s-big (res/result-unwrap-or (st/db-create-table s0 bad-sc-big) s0))
+         (sver-rej (and (match (wal/wal-single-op-size s-neg (st/TxnPut 1 10 r1)) ((res/Err (dbt/DbErrRange _)) t) (_ nil))
+                        (match (wal/wal-encode-txn-with-table tbl s-neg 1 1 (list (st/TxnPut 1 10 r1))) ((res/Err (dbt/DbErrRange _)) t) (_ nil))
+                        (match (wal/wal-encode-txn-u8 tbl s-big 1 1 (list (st/TxnPut 1 10 r1))) ((res/Err (dbt/DbErrRange _)) t) (_ nil))
+                        (match (wal/wal-encode-txn-with-table tbl s0 1 1 (list (st/TxnSchemaReg bad-sc-neg))) ((res/Err (dbt/DbErrRange _)) t) (_ nil))
+                        (match (wal/wal-encode-txn-with-table tbl s0 1 1 (list (st/TxnSchemaReg bad-sc-big))) ((res/Err (dbt/DbErrRange _)) t) (_ nil))))
+         (tid-rej (and (match (wal/wal-single-op-size s1 (st/TxnPut -1 10 r1)) ((res/Err (dbt/DbErrRange _)) t) (_ nil))
+                       (match (wal/wal-single-op-size s1 (st/TxnDel 4294967296 10)) ((res/Err (dbt/DbErrRange _)) t) (_ nil))
+                       (match (wal/wal-encode-txn-with-table tbl s1 1 1 (list (st/TxnPut -1 10 r1))) ((res/Err (dbt/DbErrRange _)) t) (_ nil))
+                       (match (wal/wal-encode-txn-u8 tbl s1 1 1 (list (st/TxnDel 4294967296 10))) ((res/Err (dbt/DbErrRange _)) t) (_ nil))
+                       (match (wal/wal-encode-txn-with-table tbl s1 1 1 (list (st/TxnPut -1 10 r1) (st/TxnDel 1 10))) ((res/Err (dbt/DbErrRange _)) t) (_ nil))
+                       (match (wal/wal-encode-txn-with-table tbl s0 1 1 (list (st/TxnSchemaReg bad-sc-tid))) ((res/Err (dbt/DbErrRange _)) t) (_ nil))))
+         (f-sc (res/result-unwrap-or (wal/wal-encode-txn-with-table tbl s0 1 1 (list (st/TxnSchemaReg sc))) ""))
+         (u-sc (wal/wal-write-single-into tbl (u8-vec-make (len f-sc) 0) 0 s0 1 1 (st/TxnSchemaReg sc) (len f-sc)))
+         (sc-parity (and (fx> (len f-sc) 36) (u8-eq-str-loop u-sc f-sc 0 (len f-sc)))))
+    (and (chk "single-op-pk-mismatch-parity" mm-parity)
+         (chk "single-op-pk-mismatch-replay-reject" mm-rej)
+         (chk "single-op-sver-u32-bounds" sver-rej)
+         (chk "single-op-tid-u32-bounds" tid-rej)
+         (chk "single-op-schemareg-write-into-parity" sc-parity))))
+
 ;; 10. Test compact WAL-F-SINGLE-OP frames (PUT, DEL, SCHEMA-REG, mixed stream, u8 parity, mid-txn reject, salvage).
 (def- test-wal-single-op () -> bool !io
   (let* ((uuid "0123456789abcdef")
@@ -653,7 +686,8 @@
          (chk "single-op-mixed-replay" rep-ok)
          (chk "single-op-mid-txn-rejected" mid-rej)
          (chk "single-op-corrupt-strict-reject" strict-rej)
-         (chk "single-op-corrupt-salvage-prefix" salv-ok))))
+         (chk "single-op-corrupt-salvage-prefix" salv-ok)
+         (test-wal-single-op-bounds tbl wh sc s0 s1 r1 r2))))
 
 ;; Run full AlienDB M0+Tier2 test suite, printing summary and returning 0 on pass or 1 on failure.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)

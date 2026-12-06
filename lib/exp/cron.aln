@@ -137,13 +137,14 @@
   ;; vec-set left in a raw i64 slot compares exactly instead of tripping a typed boundary.
   (def- pa-ok? ((p PA)) -> bool
     (let ((a (pa-fl p)) (b (pa-sec p)) (c (pa-mn p)) (d (pa-hr p)) (e (pa-mon p)) (f (pa-dom p)))
-      (and (>= a 0) (<= a 127) (>= b 0) (<= b 1152921504606846975) (>= c 0) (<= c 1152921504606846975)
-           (>= d 0) (<= d 16777215) (>= e 0) (<= e 8190) (>= f 0) (<= f 4294967294))))
+      (and (>= a 0) (<= a 127) (>= b 1) (<= b 1152921504606846975) (>= c 1) (<= c 1152921504606846975)
+           (>= d 1) (<= d 16777215) (>= e 2) (<= e 8190) (fx= (fxand e 1) 0)
+           (>= f 0) (<= f 4294967294) (fx= (fxand f 1) 0))))
   ;; Range checks of the day-filter and frequency slots.
   (def- pb-ok? ((p PB)) -> bool
     (let ((a (pb-rneg p)) (b (pb-near p)) (c (pb-dow p)) (d (pb-dpos p)) (e (pb-dnth p)) (f (pb-freq p)))
-      (and (>= a 0) (<= a 4294967294) (>= b 0) (<= b 4294967294) (>= c 0) (<= c 127)
-           (>= d 0) (<= d 34359738367) (>= e 0) (<= e 34359738367) (>= f -1) (<= f 6))))
+      (and (>= a 0) (<= a 4294967294) (fx= (fxand a 1) 0) (>= b 0) (<= b 4294967294) (fx= (fxand b 1) 0)
+           (>= c 0) (<= c 127) (>= d 0) (<= d 34359738367) (>= e 0) (<= e 34359738367) (>= f -1) (<= f 6))))
   ;; Range checks of the interval, DTSTART, bound, anchor, week start and COUNT slots.
   (def- pc-ok? ((p PC)) -> bool
     (let ((a (pc-ivl p)) (b (pc-dts p)) (c (pc-last p)) (d (pc-anc p)) (e (pc-wkst p)) (f (pc-cnt p)))
@@ -187,6 +188,8 @@
   (def- found-tag () -> i64 576460752303423488)
   ;; Budget units one public query may spend (a few ms; about 10 ms on a heavily loaded host).
   (def- call-budget () -> i64 100000)
+  ;; Cumulative budget units one listing (between/take) or non-fast COUNT expansion may spend.
+  (def- list-budget () -> i64 4000000)
 
   ;; Erases a static type after an explicit runtime check, without allocating.
   (def- (cast a b) ((x a)) -> b
@@ -424,16 +427,18 @@
       (cond
         ((and (fx= k 0) (tpos? r (fxmod c 86400) f)) -9)
         ((tpos? r (pmod (fx* u1 u) 86400) f) (if (fx> dir 0) (fx* u1 u) (fx- (fx* (fx+ u1 1) u) 1)))
-        ((and (fx> dir 0) (fx>= (tfast r f uc u1 u) 0)) (fx* u (tfast r f uc u1 u)))
         (t
-        (let* ((dd (fx/ 86400 u)) (g (gcd dd iv)) (pp (fx/ iv g))
-               (inv (if (fx<= pp 1) 0 (minv (fxmod (fx/ dd g) pp) pp 1 0 pp)))
-               (m0 (if (fx= f 4) 1 (sched-mn r))) (s0 (if (fx= f 6) (sched-sec r) 1)) (hr (sched-hr r))
-               (best (tj-loop r uc dd iv g pp inv u dir hr m0 s0 m0 s0 (lowbit hr) (lowbit m0) (if (fx> dir 0) (found-tag) -1))))
-          (cond ((fx= best uc) -9)
-                ((fx> dir 0) (if (fx= best (found-tag)) (fx- (found-tag) 1) (fx* best u)))
-                ((fx< best 0) -1)
-                (t (fx- (fx* (fx+ best 1) u) 1))))))))
+         (let ((tf (if (fx> dir 0) (tfast r f uc u1 u) -1)))
+           (if (fx>= tf 0)
+             (fx* u tf)
+             (let* ((dd (fx/ 86400 u)) (g (gcd dd iv)) (pp (fx/ iv g))
+                    (inv (if (fx<= pp 1) 0 (minv (fxmod (fx/ dd g) pp) pp 1 0 pp)))
+                    (m0 (if (fx= f 4) 1 (sched-mn r))) (s0 (if (fx= f 6) (sched-sec r) 1)) (hr (sched-hr r))
+                    (best (tj-loop r uc dd iv g pp inv u dir hr m0 s0 m0 s0 (lowbit hr) (lowbit m0) (if (fx> dir 0) (found-tag) -1))))
+               (cond ((fx= best uc) -9)
+                     ((fx> dir 0) (if (fx= best (found-tag)) (fx- (found-tag) 1) (fx* best u)))
+                     ((fx< best 0) -1)
+                     (t (fx- (fx* (fx+ best 1) u) 1))))))))))
   ;; Next allowed unit of the day at or after a (hours for f 4, minutes for f 5, seconds for f 6), or -1.
   (def- tnext ((r Sched) (f i64) (a i64)) -> i64
     (case f
@@ -451,8 +456,8 @@
   ;; Cheap forward search before tjump's exact fold: walks the sparser of the two candidate streams (allowed units of
   ;; the day checked for alignment, or aligned units after u1 checked for an allowed time), at most 48 checks, or -1.
   (def- tfast ((r Sched) (f i64) (uc i64) (u1 i64) (u i64)) -> i64
-    (let ((dd (fx/ 86400 u)) (iv (sched-ivl r)))
-      (if (fx<= iv (fx/ dd (tcount r)))
+    (let ((dd (fx/ 86400 u)) (iv (sched-ivl r)) (tc (tcount r)))
+      (if (and (fx> tc 0) (fx<= iv (fx/ dd tc)))
         (tlocal r f (fdiv (fx+ uc 1) dd) dd (pmod (fx+ uc 1) dd) 48)
         (talign r f (fx+ u1 iv) iv u 48))))
   ;; First aligned unit v, v + iv, ... (at most k of them) whose time of day is allowed, or -1.
@@ -658,27 +663,40 @@
   (def- found ((o i64) (who str)) -> (res/Result i64 str)
     (cond ((fx>= o 0) (res/Ok o)) ((fx= o -1) (res/Err (cat who ": no occurrence in range")))
           (t (res/Err (cat who ": search budget exhausted")))))
-  ;; Next occurrence at or after c inside c's day by the time levels alone (the day already passed), or -1.
-  (def- day-next ((r Sched) (c i64) (k i64)) -> i64
+  ;; Next occurrence at or after c inside c's day by the time levels alone: (values occ-or--1 next-c steps-used).
+  ;; When a sub-daily rule jumps past c's day, next-c carries that jump forward so geq does not repeat step-time on c.
+  (def- day-next ((r Sched) (c i64) (k i64) (used i64)) -> (values i64 i64 i64)
     (let* ((dst (fx* (fx/ c 86400) 86400)) (sod (fxmod c 86400)))
       (if (or (fx<= (sched-freq r) 3) (fx= (sched-ivl r) 1))
-        (let ((x (day-time (sched-hr r) (sched-mn r) (sched-sec r) sod 1))) (if (fx< x 0) -1 (fx+ dst x)))
+        (let ((x (day-time (sched-hr r) (sched-mn r) (sched-sec r) sod 1)))
+          (if (fx< x 0) (values -1 (fx+ dst 86400) 1) (values (fx+ dst x) c 1)))
         (let ((j (if (fx<= k 0) -2 (step-time r c dst sod 1))))
-          (cond ((fx= j -9) c) ((or (fx= j -2) (fx>= j (fx+ dst 86400))) -1) (t (day-next r j (fx- k 1))))))))
+          (cond ((fx= j -9) (values c c (fx+ used 1)))
+                ((fx= j -2) (values -1 c (fx+ used 1)))
+                ((fx>= j (fx+ dst 86400)) (values -1 j (fx+ used 1)))
+                (t (day-next r j (fx- k 1) (fx+ used 1))))))))
   ;; Next occurrence in [c, hi]; right after an occurrence in the same day it continues by time levels (no BYSETPOS).
   (def- next-in ((r Sched) (c i64) (hi i64) (n i64) (same? bool)) -> (values i64 i64)
-    (let* ((x (if (and same? (fx= (sched-nsp r) 0) (fx> (fxmod c 86400) 0)) (day-next r c 64) -1))
-           (lim (if (and (fx= (fxand (sched-fl r) 1) 1) (fx< (sched-last r) hi)) (sched-last r) hi)))
-      (cond ((fx<= n 0) (values -2 0)) ((fx< x 0) (geq r c hi n)) ((fx> x lim) (values -1 n)) (t (values x (fx- n 1))))))
-  ;; Collects occurrences in [c, hi], at most cap (over-cap is an error when strict?). Each search for the next result
-  ;; gets a fresh per-search budget n, so a listing fails exactly when one of its gaps would fail rrule-next.
-  (def- collect ((r Sched) (c i64) (hi i64) (cap i64) (strict? bool) (k i64) (n i64) (acc (list i64)) (who str)) -> (res/Result (list i64) str)
+    (if (fx<= n 0) (values -2 0)
+      (let ((lim (if (and (fx= (fxand (sched-fl r) 1) 1) (fx< (sched-last r) hi)) (sched-last r) hi)))
+        (if (and same? (fx= (sched-nsp r) 0) (fx> (fxmod c 86400) 0))
+          (bind ((x i64) (c2 i64) (used i64)) (day-next r c 64 0)
+            (let ((n2 (fx- n used)))
+              (cond ((fx>= x 0) (if (fx> x lim) (values -1 n2) (values x n2)))
+                    ((fx> c2 lim) (values -1 n2))
+                    ((fx<= n2 0) (values -2 0))
+                    (t (geq r c2 hi n2)))))
+          (geq r c hi n)))))
+  ;; Collects occurrences in [c, hi], at most cap (over-cap is an error when strict?). Each gap gets at most call-budget
+  ;; units within the cumulative listing budget rem so a listing neither hides slow gaps nor spends unbounded CPU.
+  (def- collect ((r Sched) (c i64) (hi i64) (cap i64) (strict? bool) (k i64) (rem i64) (acc (list i64)) (who str)) -> (res/Result (list i64) str)
     (if (and (not strict?) (fx>= k cap)) (res/Ok (reverse acc))
-      (bind ((o i64) (n2 i64)) (if (fx> c hi) (values -1 n) (next-in r c hi n (fx> k 0)))
-        (cond ((fx= o -2) (res/Err (cat who ": search budget exhausted")))
-              ((fx< o 0) (res/Ok (reverse acc)))
-              ((fx>= k cap) (res/Err (cat who ": more than 100000 results")))
-              (t (collect r (fx+ o 1) hi cap strict? (fx+ k 1) n (cons o acc) who))))))
+      (let ((bn (if (fx< rem (call-budget)) rem (call-budget))))
+        (bind ((o i64) (n2 i64)) (if (fx> c hi) (values -1 bn) (next-in r c hi bn (fx> k 0)))
+          (cond ((fx= o -2) (res/Err (cat who ": search budget exhausted")))
+                ((fx< o 0) (res/Ok (reverse acc)))
+                ((fx>= k cap) (res/Err (cat who ": more than 100000 results")))
+                (t (collect r (fx+ o 1) hi cap strict? (fx+ k 1) (fx- rem (fx- bn n2)) (cons o acc) who)))))))
   ;; Validates a timestamp argument (-1 when invalid).
   (def- (tval a) ((t0 a)) -> i64 (int-in t0 0 (cron-max-time)))
   ;; True when t is a fire time of the cron expression.
@@ -708,14 +726,14 @@
       (cond ((not (cron-expr? e)) (res/Err "cron: not a CronExpr"))
             ((or (fx< lo 0) (fx< hi 0)) (res/Err "cron: time out of range"))
             ((over-cap? (cast e) lo hi (cron-max-results)) (res/Err "cron: more than 100000 results"))
-            (t (collect (cast e) lo hi (cron-max-results) t 0 (call-budget) nil "cron")))))
+            (t (collect (cast e) lo hi (cron-max-results) t 0 (list-budget) nil "cron")))))
   ;; The first n (0..100000) fire times strictly after t; fewer when the calendar ends first.
   (def (cron-take a b c) ((e a) (t0 b) (n c)) -> (res/Result (list i64) str)
     (let ((s (tval t0)) (k (int-in n 0 (cron-max-results))))
       (cond ((not (cron-expr? e)) (res/Err "cron: not a CronExpr"))
             ((fx< s 0) (res/Err "cron: time out of range"))
             ((fx< k 0) (res/Err "cron: count must be 0..100000"))
-            (t (collect (cast e) (fx+ s 1) (cron-max-time) k nil 0 (call-budget) nil "cron")))))
+            (t (collect (cast e) (fx+ s 1) (cron-max-time) k nil 0 (list-budget) nil "cron")))))
   ;; Unix seconds of a UTC civil time in years 1970..9999.
   (def (cron-civil-to-unix a b c d e f) ((y a) (mo b) (dd c) (h d) (mi e) (s f)) -> (res/Result i64 str)
     (let* ((yv (int-in y 1970 9999)) (mv (int-in mo 1 12)) (dv (int-in dd 1 31)) (hv (int-in h 0 23))
@@ -1023,11 +1041,13 @@
         (t r2))))
   ;; Budget units month counting may spend: enough to count every month of the calendar (at most 2 + 4 + 2 dcost each).
   (def- count-budget () -> i64 4000000)
-  ;; The COUNT-th occurrence (or the last before the calendar ends), -1 when none, -2 when one gap exhausts the
-  ;; per-search budget n; like collect, each gap starts with a fresh budget and same-day results take the shortcut.
-  (def- count-last ((r Sched) (c i64) (k i64) (prev i64) (n i64)) -> i64
-    (bind ((o i64) (n2 i64)) (next-in r c (cron-max-time) n (fx>= prev 0))
-      (cond ((fx= o -2) -2) ((fx< o 0) prev) ((fx<= k 1) o) (t (count-last r (fx+ o 1) (fx- k 1) o n)))))
+  ;; The COUNT-th occurrence (or the last before the calendar ends), -1 when none, -2 when a gap exhausts call-budget
+  ;; or total work exhausts rem; same-day results take the day-next shortcut.
+  (def- count-last ((r Sched) (c i64) (k i64) (prev i64) (rem i64)) -> i64
+    (let ((bn (if (fx< rem (call-budget)) rem (call-budget))))
+      (bind ((o i64) (n2 i64)) (next-in r c (cron-max-time) bn (fx>= prev 0))
+        (cond ((fx= o -2) -2) ((fx< o 0) prev) ((fx<= k 1) o)
+              (t (count-last r (fx+ o 1) (fx- k 1) o (fx- rem (fx- bn n2))))))))
   ;; Gap between occurrences when every aligned period holds exactly DTSTART's offset (no BYxxx filtering), else 0.
   (def- uniform-gap ((r Sched)) -> i64
     (let* ((fq (sched-freq r)) (dts (sched-dts r)) (sod (fxmod dts 86400)) (u (case fq (2 604800) (3 86400) (4 3600) (5 60) (6 1) (else 0))))
@@ -1130,7 +1150,7 @@
             ((fx> gap 0)
              (let ((m (fx/ (fx- (cron-max-time) dts) gap))) (res/Ok (sched-with-last r (fx+ dts (fx* gap (if (fx< k m) k m)))))))
             (t (let* ((fast (fast-count? r))
-                      (l0 (if fast (count-from r dts (cron-max-time) (sched-cnt r) (count-budget)) (count-last r dts (sched-cnt r) -1 (call-budget))))
+                      (l0 (if fast (count-from r dts (cron-max-time) (sched-cnt r) (count-budget)) (count-last r dts (sched-cnt r) -1 (list-budget))))
                       (l (if (and fast (fx= l0 -1)) (bind ((o i64) (n i64)) (scan r (cron-max-time) dts -1 (call-budget)) o) l0)))
                  (if (fx= l -2) (res/Err "rrule: COUNT expansion exceeded the search budget") (res/Ok (sched-with-last r l))))))))
   ;; Frequency name of a rule.
@@ -1170,9 +1190,9 @@
     (let ((lo (tval t1)) (hi (tval t2)))
       (cond ((not (rrule? x)) (res/Err "rrule: not an RRule")) ((or (fx< lo 0) (fx< hi 0)) (res/Err "rrule: time out of range"))
             ((over-cap? (cast x) lo hi (cron-max-results)) (res/Err "rrule: more than 100000 results"))
-            (t (collect (cast x) lo hi (cron-max-results) t 0 (call-budget) nil "rrule")))))
+            (t (collect (cast x) lo hi (cron-max-results) t 0 (list-budget) nil "rrule")))))
   ;; The first n (0..100000) occurrences from DTSTART, honoring COUNT and UNTIL.
   (def (rrule-take a b) ((x a) (n b)) -> (res/Result (list i64) str)
     (let ((k (int-in n 0 (cron-max-results))))
       (cond ((not (rrule? x)) (res/Err "rrule: not an RRule")) ((fx< k 0) (res/Err "rrule: count must be 0..100000"))
-            (t (collect (cast x) (sched-dts (cast x)) (cron-max-time) k nil 0 (call-budget) nil "rrule"))))))
+            (t (collect (cast x) (sched-dts (cast x)) (cron-max-time) k nil 0 (list-budget) nil "rrule"))))))
