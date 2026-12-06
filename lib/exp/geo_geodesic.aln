@@ -1,0 +1,788 @@
+;;; lib/exp/geo_geodesic.aln -- Pure trigonometry, Haversine, Vincenty and exact WGS-84 geodesics, and Geohash
+;;; Usage:
+;;;   (import exp.geo_geodesic :as gd)
+;;;   (gd/vincenty-inverse 40.6 -73.8 49.01666667 2.55)    ; -> (res/Ok (GeoInverse s12 azi1 azi2 iterations))
+;;;   (gd/geodesic-inverse 0.0 0.0 0.5 179.7)              ; Karney's method: converges for antipodal points too
+;;;   (gd/geohash-encode 57.64911 10.40744 11)             ; -> (res/Ok "u4pruydqqvj")
+;;;
+;;; 100% pure (`--caps none --strict-types`). The module carries its own sin, cos, atan and atan2 (fdlibm kernels,
+;;; about 1 ulp), so results are bit-identical on every target. `vincenty-inverse` runs Vincenty's iteration on the
+;;; WGS-84 ellipsoid and, when it fails to converge (near-antipodal points), falls back to `geodesic-inverse`, a port
+;;; of Karney's algorithm (series of order 6, Newton iteration with bisection safeguard), accurate to about 15 nm
+;;; everywhere. Latitudes outside [-90, 90] and non-finite inputs return `(res/Err ...)`; nothing loops unboundedly.
+
+(module exp.geo_geodesic
+  (import result :as res)
+  (export geo-sin geo-cos geo-atan geo-atan2 geo-pi
+          GeoInverse geoinverse-p geoinverse-s12 geoinverse-azi1 geoinverse-azi2 geoinverse-iterations
+          wgs84-a wgs84-f mean-earth-radius
+          haversine-distance haversine-distance-r initial-bearing
+          vincenty-inverse geodesic-inverse
+          geohash-encode geohash-decode geohash-bbox geohash-neighbors geohash-neighbor geohash-valid?)
+
+  ;; Result of an inverse geodesic problem: distance s12 in meters, forward azimuths azi1 at the first point and
+  ;; azi2 at the second in degrees clockwise from north, and the iteration count (-1 for Karney's method).
+  (struct GeoInverse (s12 f64) (azi1 f64) (azi2 f64) (iterations i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Trigonometry (fdlibm kernels)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pi.
+  (def geo-pi () -> f64 3.141592653589793)
+
+  ;; True for finite doubles.
+  (def- fin? ((x f64)) -> bool
+    (and (f64= x x) (f64< x 1.0e+309) (f64> x -1.0e+309)))
+
+  ;; Absolute value.
+  (def- absf ((x f64)) -> f64 (f64* x (f64 (if (f64< x 0.0) -1 1))))
+
+  ;; True for negative numbers and negative zero.
+  (def- signbit? ((x f64)) -> bool
+    (or (f64< x 0.0) (and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0))))
+
+  ;; |x| with the sign of s.
+  (def- copysign ((x f64) (s f64)) -> f64
+    (if (signbit? s) (f64- 0.0 (absf x)) (absf x)))
+
+  ;; Nearest integer with ties to even (|x| < 2^52).
+  (def- round-even ((x f64)) -> f64
+    (let* ((t (f64 (f64->int x))) (d (f64- x t)))
+      (cond ((f64> d 0.5) (f64+ t 1.0))
+            ((f64< d -0.5) (f64- t 1.0))
+            ((f64= d 0.5) (if (fx= (fxand (f64->int t) 1) 0) t (f64+ t 1.0)))
+            ((f64= d -0.5) (if (fx= (fxand (f64->int t) 1) 0) t (f64- t 1.0)))
+            (t t))))
+
+  ;; sin kernel on [-pi/4, pi/4].
+  (def- ksin ((x f64)) -> f64
+    (let* ((z (f64* x x))
+           (r (f64+ 8.33333333332248946124e-03
+                    (f64* z (f64+ -1.98412698298579493134e-04
+                                  (f64* z (f64+ 2.75573137070700676789e-06
+                                                (f64* z (f64+ -2.50507602534068634195e-08 (f64* z 1.58969099521155010221e-10))))))))))
+      (f64+ x (f64* (f64* z x) (f64+ -1.66666666666666324348e-01 (f64* z r))))))
+
+  ;; cos kernel on [-pi/4, pi/4].
+  (def- kcos ((x f64)) -> f64
+    (let* ((z (f64* x x))
+           (r (f64* z (f64+ 4.16666666666666019037e-02
+                            (f64* z (f64+ -1.38888888888741095749e-03
+                                          (f64* z (f64+ 2.48015872894767294178e-05
+                                                        (f64* z (f64+ -2.75573143513906633035e-07
+                                                                      (f64* z (f64+ 2.08757232129817482790e-09
+                                                                                    (f64* z -1.13596475577881948265e-11))))))))))))
+           (hz (f64* 0.5 z))
+           (w (f64- 1.0 hz)))
+      (f64+ w (f64+ (f64- (f64- 1.0 w) hz) (f64* z r)))))
+
+  ;; Quadrant k of x = k pi/2 + r: returns (values k r) with |r| <= pi/4 (Cody-Waite, |x| < 2^20).
+  (def- reduce ((x f64)) -> (values i64 f64)
+    (let* ((k (round-even (f64* x 6.36619772367581382433e-01)))
+           (r (f64- (f64- (f64- x (f64* k 1.57079632673412561417e+00)) (f64* k 6.07710050630396597660e-11))
+                    (f64* k 2.02226624871116645580e-21))))
+      (values (fxand (f64->int k) 3) r)))
+
+  ;; Sine of x radians (NaN outside |x| < 2^20 or for non-finite x).
+  (def geo-sin ((x f64)) -> f64
+    (if (not (and (fin? x) (f64< (absf x) 1048576.0)))
+      (f64/ 0.0 0.0)
+      (bind ((q i64) (r f64)) (reduce x)
+        (case q ((0) (ksin r)) ((1) (kcos r)) ((2) (f64- 0.0 (ksin r))) (else (f64- 0.0 (kcos r)))))))
+
+  ;; Cosine of x radians (NaN outside |x| < 2^20 or for non-finite x).
+  (def geo-cos ((x f64)) -> f64
+    (if (not (and (fin? x) (f64< (absf x) 1048576.0)))
+      (f64/ 0.0 0.0)
+      (bind ((q i64) (r f64)) (reduce x)
+        (case q ((0) (kcos r)) ((1) (f64- 0.0 (ksin r))) ((2) (f64- 0.0 (kcos r))) (else (ksin r))))))
+
+  ;; atan polynomial part shared by every reduction branch.
+  (def- atan-poly ((x f64)) -> f64
+    (let* ((z (f64* x x)) (w (f64* z z))
+           (s1 (f64* z (f64+ 3.33333333333329318027e-01
+                             (f64* w (f64+ 1.42857142725034663711e-01
+                                           (f64* w (f64+ 9.09088713343650656196e-02
+                                                         (f64* w (f64+ 6.66107313738753120669e-02
+                                                                       (f64* w (f64+ 4.97687799461593236017e-02
+                                                                                     (f64* w 1.62858201153657823623e-02))))))))))))
+           (s2 (f64* w (f64+ -1.99999999998764832476e-01
+                             (f64* w (f64+ -1.11111104054623557880e-01
+                                           (f64* w (f64+ -7.69187620504482999495e-02
+                                                         (f64* w (f64+ -5.83357013379057348645e-02
+                                                                       (f64* w -3.65315727442169155270e-02)))))))))))
+      (f64* x (f64+ s1 s2))))
+
+  ;; atan of a nonnegative argument (fdlibm reduction table).
+  (def- atan-pos ((x f64)) -> f64
+    (cond
+      ((f64< x 0.4375) (f64- x (atan-poly x)))
+      ((f64< x 0.6875) (let ((t (f64/ (f64- (f64* 2.0 x) 1.0) (f64+ 2.0 x))))
+                         (f64- 4.63647609000806093515e-01 (f64- (f64- (atan-poly t) 2.26987774529616870924e-17) t))))
+      ((f64< x 1.1875) (let ((t (f64/ (f64- x 1.0) (f64+ x 1.0))))
+                         (f64- 7.85398163397448278999e-01 (f64- (f64- (atan-poly t) 3.06161699786838301793e-17) t))))
+      ((f64< x 2.4375) (let ((t (f64/ (f64- x 1.5) (f64+ 1.0 (f64* 1.5 x)))))
+                         (f64- 9.82793723247329054082e-01 (f64- (f64- (atan-poly t) 1.39033110312309984516e-17) t))))
+      ((f64< x 7.378697629483821e+19) (let ((t (f64/ -1.0 x)))
+                                       (f64- 1.57079632679489655800e+00 (f64- (f64- (atan-poly t) 6.12323399573676603587e-17) t))))
+      (t 1.5707963267948966)))
+
+  ;; Arctangent in radians (NaN stays NaN).
+  (def geo-atan ((x f64)) -> f64
+    (cond ((not (f64= x x)) x) ((signbit? x) (f64- 0.0 (atan-pos (f64- 0.0 x)))) (t (atan-pos x))))
+
+  ;; Four-quadrant arctangent of y/x in radians, following C99 atan2 for zeros, infinities and NaN.
+  (def geo-atan2 ((y f64) (x f64)) -> f64
+    (cond
+      ((or (not (f64= x x)) (not (f64= y y))) (f64/ 0.0 0.0))
+      ((f64= y 0.0) (if (signbit? x) (copysign 3.141592653589793 y) y))
+      ((f64= x 0.0) (copysign 1.5707963267948966 y))
+      ((and (not (fin? x)) (not (fin? y)))
+       (copysign (if (f64> x 0.0) 0.7853981633974483 2.356194490192345) y))
+      ((not (fin? x)) (if (f64> x 0.0) (copysign 0.0 y) (copysign 3.141592653589793 y)))
+      ((not (fin? y)) (copysign 1.5707963267948966 y))
+      (t (let* ((ax (absf x)) (ay (absf y)) (z (atan-pos (f64/ ay ax))))
+           (if (f64> x 0.0)
+             (copysign z y)
+             (copysign (f64- 3.141592653589793 (f64- z 1.2246467991473532e-16)) y))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Spherical helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; WGS-84 semi-major axis in meters.
+  (def wgs84-a () -> f64 6378137.0)
+
+  ;; WGS-84 flattening.
+  (def wgs84-f () -> f64 (f64/ 1.0 298.257223563))
+
+  ;; IUGG mean Earth radius in meters, the default Haversine sphere.
+  (def mean-earth-radius () -> f64 6371008.8)
+
+  ;; Degrees to radians.
+  (def- rad ((d f64)) -> f64 (f64* d 0.017453292519943295))
+
+  ;; Radians to degrees.
+  (def- deg ((r f64)) -> f64 (f64* r 57.29577951308232))
+
+  ;; True for a valid latitude/longitude pair.
+  (def- latlon-ok? ((lat f64) (lon f64)) -> bool
+    (and (fin? lat) (fin? lon) (not (f64> (absf lat) 90.0))))
+
+  ;; Great-circle distance on a sphere of radius r >= 0 (meters) by the Haversine formula, as (res/Ok meters).
+  (def haversine-distance-r ((lat1 f64) (lon1 f64) (lat2 f64) (lon2 f64) (r f64)) -> (res/Result f64 str)
+    (if (not (and (latlon-ok? lat1 lon1) (latlon-ok? lat2 lon2) (fin? r) (not (f64< r 0.0))))
+      (res/Err "geo: invalid coordinates or negative radius")
+      (let* ((p1 (rad lat1)) (p2 (rad lat2))
+             (sdp (geo-sin (f64* 0.5 (f64- p2 p1)))) (sdl (geo-sin (f64* 0.5 (rad (lon-diff lon1 lon2)))))
+             (h (f64+ (f64* sdp sdp) (f64* (f64* (geo-cos p1) (geo-cos p2)) (f64* sdl sdl))))
+             (hc (cond ((f64< h 0.0) 0.0) ((f64> h 1.0) 1.0) (t h))))
+        (res/Ok (f64* (f64* 2.0 r) (geo-atan2 (f64sqrt hc) (f64sqrt (f64- 1.0 hc))))))))
+
+  ;; Haversine distance on the IUGG mean-radius sphere.
+  (def haversine-distance ((lat1 f64) (lon1 f64) (lat2 f64) (lon2 f64)) -> (res/Result f64 str)
+    (haversine-distance-r lat1 lon1 lat2 lon2 (mean-earth-radius)))
+
+  ;; Longitude difference lon2 - lon1 reduced to (-180, 180]; each longitude is reduced exactly first, so the
+  ;; difference can neither overflow nor lose a huge longitude's residue.
+  (def- lon-diff ((lon1 f64) (lon2 f64)) -> f64
+    (rem360 (f64- (rem360 lon2) (rem360 lon1))))
+
+  ;; Initial great-circle bearing from point 1 to point 2 on a sphere, degrees in [0, 360).
+  (def initial-bearing ((lat1 f64) (lon1 f64) (lat2 f64) (lon2 f64)) -> (res/Result f64 str)
+    (if (not (and (latlon-ok? lat1 lon1) (latlon-ok? lat2 lon2)))
+      (res/Err "geo: invalid coordinates")
+      (let* ((p1 (rad lat1)) (p2 (rad lat2)) (dl (rad (lon-diff lon1 lon2)))
+             (y (f64* (geo-sin dl) (geo-cos p2)))
+             (x (f64- (f64* (geo-cos p1) (geo-sin p2)) (f64* (f64* (geo-sin p1) (geo-cos p2)) (geo-cos dl))))
+             (b (deg (geo-atan2 y x))))
+        (res/Ok (if (f64< b 0.0) (f64+ b 360.0) b)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Vincenty's inverse method on WGS-84
+  ;; ---------------------------------------------------------------------------
+
+  ;; One Vincenty iteration state: returns lanes (lambda' sin-sigma cos-sigma sigma cos2-alpha cos-2sigma-m sin-alpha).
+  (def- vin-step ((l f64) (lam f64) (su1 f64) (cu1 f64) (su2 f64) (cu2 f64)) -> f64-vec
+    (let* ((f (wgs84-f)) (sl (geo-sin lam)) (cl (geo-cos lam))
+           (a1 (f64* cu2 sl)) (a2 (f64- (f64* cu1 su2) (f64* (f64* su1 cu2) cl)))
+           (ss (f64sqrt (f64+ (f64* a1 a1) (f64* a2 a2))))
+           (cs (f64+ (f64* su1 su2) (f64* (f64* cu1 cu2) cl)))
+           (sig (geo-atan2 ss cs))
+           (sa (if (f64= ss 0.0) 0.0 (f64/ (f64* (f64* cu1 cu2) sl) ss)))
+           (ca2 (f64- 1.0 (f64* sa sa)))
+           (c2m (if (f64= ca2 0.0) 0.0 (f64- cs (f64/ (f64* 2.0 (f64* su1 su2)) ca2))))
+           (cc (f64* (f64* (f64/ f 16.0) ca2) (f64+ 4.0 (f64* f (f64- 4.0 (f64* 3.0 ca2))))))
+           (lam2 (f64+ l (f64* (f64* (f64* (f64- 1.0 cc) f) sa)
+                               (f64+ sig (f64* (f64* cc ss) (f64+ c2m (f64* (f64* cc cs) (f64+ -1.0 (f64* 2.0 (f64* c2m c2m)))))))))))
+      (f64-vec-from-list (list lam2 ss cs sig ca2 c2m sa))))
+
+  ;; Iterates until lambda changes by less than 1e-12 rad; returns the final state with the iteration count
+  ;; appended, or an empty vector when it fails to converge in 200 steps or lambda leaves [-pi, pi] (antipodal).
+  (def- vin-loop ((l f64) (lam f64) (u f64-vec) (k i64)) -> f64-vec
+    (if (fx>= k 200)
+      (f64-vec-from-list nil)
+      (let* ((st (vin-step l lam (f64-vec-ref u 0) (f64-vec-ref u 1) (f64-vec-ref u 2) (f64-vec-ref u 3)))
+             (lam2 (f64-vec-ref st 0)))
+        (cond
+          ((not (f64< (absf lam2) 3.141592653589793)) (f64-vec-from-list nil))
+          ((f64< (absf (f64- lam2 lam)) 1.0e-12)
+           (f64-vec-from-list (list lam2 (f64-vec-ref st 1) (f64-vec-ref st 2) (f64-vec-ref st 3) (f64-vec-ref st 4)
+                                    (f64-vec-ref st 5) (f64-vec-ref st 6) (f64 (fx+ k 1)))))
+          (t (vin-loop l lam2 u (fx+ k 1)))))))
+
+  ;; Distance and azimuths from a converged Vincenty state.
+  (def- vin-finish ((st f64-vec) (u f64-vec)) -> GeoInverse
+    (let* ((a (wgs84-a)) (f (wgs84-f)) (b (f64* a (f64- 1.0 f)))
+           (lam (f64-vec-ref st 0)) (ss (f64-vec-ref st 1)) (cs (f64-vec-ref st 2)) (sig (f64-vec-ref st 3))
+           (ca2 (f64-vec-ref st 4)) (c2m (f64-vec-ref st 5))
+           (su1 (f64-vec-ref u 0)) (cu1 (f64-vec-ref u 1)) (su2 (f64-vec-ref u 2)) (cu2 (f64-vec-ref u 3))
+           (u2 (f64/ (f64* ca2 (f64- (f64* a a) (f64* b b))) (f64* b b)))
+           (aa (f64+ 1.0 (f64* (f64/ u2 16384.0) (f64+ 4096.0 (f64* u2 (f64+ -768.0 (f64* u2 (f64- 320.0 (f64* 175.0 u2)))))))))
+           (bb (f64* (f64/ u2 1024.0) (f64+ 256.0 (f64* u2 (f64+ -128.0 (f64* u2 (f64- 74.0 (f64* 47.0 u2))))))))
+           (ds (f64* (f64* bb ss)
+                     (f64+ c2m (f64* (f64/ bb 4.0)
+                                     (f64- (f64* cs (f64+ -1.0 (f64* 2.0 (f64* c2m c2m))))
+                                           (f64* (f64* (f64* (f64/ bb 6.0) c2m) (f64+ -3.0 (f64* 4.0 (f64* ss ss))))
+                                                 (f64+ -3.0 (f64* 4.0 (f64* c2m c2m)))))))))
+           (s (f64* (f64* b aa) (f64- sig ds)))
+           (sl (geo-sin lam)) (cl (geo-cos lam))
+           (z1 (deg (geo-atan2 (f64* cu2 sl) (f64- (f64* cu1 su2) (f64* (f64* su1 cu2) cl)))))
+           (z2 (deg (geo-atan2 (f64* cu1 sl) (f64+ (f64* (f64- 0.0 su1) cu2) (f64* (f64* cu1 su2) cl))))))
+      (make-geoinverse s (if (f64< z1 0.0) (f64+ z1 360.0) z1) (if (f64< z2 0.0) (f64+ z2 360.0) z2)
+                       (f64->int (f64-vec-ref st 7)))))
+
+  ;; Reduced-latitude sine and cosine (sin U, cos U) of a geodetic latitude in degrees.
+  (def- reduced ((lat f64)) -> (values f64 f64)
+    (let* ((f (wgs84-f)) (p (rad lat)) (sp (geo-sin p)) (cp (geo-cos p))
+           (y (f64* (f64- 1.0 f) sp)) (r (f64sqrt (f64+ (f64* y y) (f64* cp cp)))))
+      (values (f64/ y r) (f64/ cp r))))
+
+  ;; Vincenty's inverse solution on WGS-84: (res/Ok GeoInverse) with azimuths in [0, 360). Coincident points give
+  ;; distance 0; when the iteration does not converge (near-antipodal points) the exact Karney solution is
+  ;; returned instead, with iterations = -1.
+  (def vincenty-inverse ((lat1 f64) (lon1 f64) (lat2 f64) (lon2 f64)) -> (res/Result GeoInverse str)
+    (if (not (and (latlon-ok? lat1 lon1) (latlon-ok? lat2 lon2)))
+      (res/Err "geo: invalid coordinates")
+      (bind ((su1 f64) (cu1 f64)) (reduced lat1)
+        (bind ((su2 f64) (cu2 f64)) (reduced lat2)
+          (let* ((l (rad (lon-diff lon1 lon2))) (u (f64-vec-from-list (list su1 cu1 su2 cu2))))
+            (if (and (f64= lat1 lat2) (f64= l 0.0))
+              (res/Ok (make-geoinverse 0.0 0.0 0.0 0))
+              (let ((st (vin-loop l l u 0)))
+                (if (fx= (len st) 0)
+                  (geodesic-inverse lat1 lon1 lat2 lon2)
+                  (res/Ok (vin-finish st u))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Karney's geodesic inverse (GeographicLib algorithm, WGS-84, series order 6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Ellipsoid constants: lanes 0 a, 1 f, 2 f1, 3 e2, 4 ep2, 5 n, 6 b, 7 etol2, then A3x (6 lanes) and C3x (15).
+  (def- ell () -> f64-vec
+    (let* ((a 6378137.0) (f (f64/ 1.0 298.257223563)) (f1 (f64- 1.0 f)) (e2 (f64* f (f64- 2.0 f)))
+           (ep2 (f64/ e2 (f64* f1 f1))) (n (f64/ f (f64- 2.0 f))) (b (f64* a f1))
+           (etol2 (f64/ (f64* 0.1 1.4901161193847656e-08)
+                        (f64sqrt (f64/ (f64* (if (f64> f 0.001) f 0.001) (if (f64< (f64- 1.0 (f64/ f 2.0)) 1.0) (f64- 1.0 (f64/ f 2.0)) 1.0)) 2.0)))))
+      (f64-vec-from-list
+        (list a f f1 e2 ep2 n b etol2
+              (f64/ -3.0 128.0) (f64/ (f64- (f64* -2.0 n) 3.0) 64.0) (f64/ (f64- (f64* (f64- (f64- 0.0 n) 3.0) n) 1.0) 16.0)
+              (f64/ (f64- (f64* (f64- (f64* 3.0 n) 1.0) n) 2.0) 8.0) (f64/ (f64- n 1.0) 2.0) 1.0
+              (f64/ 3.0 128.0) (f64/ (f64+ (f64* 2.0 n) 5.0) 128.0) (f64/ (f64+ (f64* (f64+ (f64- 0.0 n) 3.0) n) 3.0) 64.0)
+              (f64/ (f64+ (f64* (f64- (f64- 0.0 n) 0.0) n) 1.0) 8.0) (f64/ (f64+ (f64- 0.0 n) 1.0) 4.0)
+              (f64/ 5.0 256.0) (f64/ (f64+ n 3.0) 128.0) (f64/ (f64+ (f64* (f64- (f64* -3.0 n) 2.0) n) 3.0) 64.0)
+              (f64/ (f64+ (f64* (f64- n 3.0) n) 2.0) 32.0)
+              (f64/ 7.0 512.0) (f64/ (f64+ (f64* -10.0 n) 9.0) 384.0) (f64/ (f64+ (f64* (f64- (f64* 5.0 n) 9.0) n) 5.0) 192.0)
+              (f64/ 7.0 512.0) (f64/ (f64+ (f64* -14.0 n) 7.0) 512.0)
+              (f64/ 21.0 2560.0)))))
+
+  ;; Horner evaluation of lanes [o, o + m] of p at x (highest degree first).
+  (def- polyval ((p f64-vec) (o i64) (m i64) (x f64) (acc f64)) -> f64
+    (if (fx< m 0) acc (polyval p (fx+ o 1) (fx- m 1) x (f64+ (f64* acc x) (f64-vec-ref p o)))))
+
+  ;; A1 - 1 for the distance integral.
+  (def- a1m1 ((eps f64)) -> f64
+    (let* ((e2 (f64* eps eps)) (t (f64/ (f64* e2 (f64+ (f64* e2 (f64+ e2 4.0)) 64.0)) 256.0)))
+      (f64/ (f64+ t eps) (f64- 1.0 eps))))
+
+  ;; A2 - 1 for the reduced-length integral.
+  (def- a2m1 ((eps f64)) -> f64
+    (let* ((e2 (f64* eps eps)) (t (f64/ (f64* e2 (f64- (f64* e2 (f64- (f64* -11.0 e2) 28.0)) 192.0)) 256.0)))
+      (f64/ (f64- t eps) (f64+ 1.0 eps))))
+
+  ;; C1 coefficients (lanes 1..6, lane 0 unused).
+  (def- c1f ((eps f64)) -> f64-vec
+    (let* ((e2 (f64* eps eps)) (d1 eps) (d2 (f64* d1 eps)) (d3 (f64* d2 eps)) (d4 (f64* d3 eps)) (d5 (f64* d4 eps))
+           (d6 (f64* d5 eps)))
+      (f64-vec-from-list
+        (list 0.0 (f64/ (f64* d1 (f64- (f64* (f64+ (f64- 0.0 e2) 6.0) e2) 16.0)) 32.0)
+              (f64/ (f64* d2 (f64- (f64* (f64+ (f64* -9.0 e2) 64.0) e2) 128.0)) 2048.0)
+              (f64/ (f64* d3 (f64- (f64* 9.0 e2) 16.0)) 768.0) (f64/ (f64* d4 (f64- (f64* 3.0 e2) 5.0)) 512.0)
+              (f64/ (f64* d5 -7.0) 1280.0) (f64/ (f64* d6 -7.0) 2048.0)))))
+
+  ;; C2 coefficients (lanes 1..6).
+  (def- c2f ((eps f64)) -> f64-vec
+    (let* ((e2 (f64* eps eps)) (d1 eps) (d2 (f64* d1 eps)) (d3 (f64* d2 eps)) (d4 (f64* d3 eps)) (d5 (f64* d4 eps))
+           (d6 (f64* d5 eps)))
+      (f64-vec-from-list
+        (list 0.0 (f64/ (f64* d1 (f64+ (f64* (f64+ e2 2.0) e2) 16.0)) 32.0)
+              (f64/ (f64* d2 (f64+ (f64* (f64+ (f64* 35.0 e2) 64.0) e2) 384.0)) 2048.0)
+              (f64/ (f64* d3 (f64+ (f64* 15.0 e2) 80.0)) 768.0) (f64/ (f64* d4 (f64+ (f64* 7.0 e2) 35.0)) 512.0)
+              (f64/ (f64* d5 63.0) 1280.0) (f64/ (f64* d6 77.0) 2048.0)))))
+
+  ;; A3 for the longitude integral.
+  (def- a3f ((g f64-vec) (eps f64)) -> f64
+    (polyval g 8 5 eps 0.0))
+
+  ;; C3 coefficients (lanes 1..5).
+  (def- c3f ((g f64-vec) (eps f64)) -> f64-vec
+    (let* ((m1 eps) (m2 (f64* m1 eps)) (m3 (f64* m2 eps)) (m4 (f64* m3 eps)) (m5 (f64* m4 eps)))
+      (f64-vec-from-list
+        (list 0.0 (f64* m1 (polyval g 14 4 eps 0.0)) (f64* m2 (polyval g 19 3 eps 0.0)) (f64* m3 (polyval g 23 2 eps 0.0))
+              (f64* m4 (polyval g 26 1 eps 0.0)) (f64* m5 (polyval g 28 0 eps 0.0))))))
+
+  ;; Clenshaw sum of c[k] sin(2 k x) for k = 1..n from sin x and cos x.
+  (def- sin-series ((sx f64) (cx f64) (c f64-vec) (n i64)) -> f64
+    (let ((ar (f64* 2.0 (f64* (f64- cx sx) (f64+ cx sx)))))
+      (bind ((y0 f64) (y1 f64)) (clenshaw ar c n (if (fx= (fxand n 1) 1) (f64-vec-ref c n) 0.0) 0.0
+                                          (if (fx= (fxand n 1) 1) (fx- n 1) n))
+        (f64* (f64* 2.0 (f64* sx cx)) y0))))
+
+  ;; Clenshaw recurrence over coefficient lanes k down to 1, two at a time.
+  (def- clenshaw ((ar f64) (c f64-vec) (n i64) (y0 f64) (y1 f64) (k i64)) -> (values f64 f64)
+    (if (fx<= k 0)
+      (values y0 y1)
+      (let* ((z1 (f64+ (f64- (f64* ar y0) y1) (f64-vec-ref c k)))
+             (z0 (f64+ (f64- (f64* ar z1) y0) (f64-vec-ref c (fx- k 1)))))
+        (clenshaw ar c n z0 z1 (fx- k 2)))))
+
+  ;; sqrt(x^2 + y^2) without spurious overflow or underflow.
+  (def- hypot ((x f64) (y f64)) -> f64
+    (let* ((ax (absf x)) (ay (absf y)) (m (if (f64> ax ay) ax ay)))
+      (if (f64= m 0.0) 0.0 (let ((u (f64/ ax m)) (v (f64/ ay m))) (f64* m (f64sqrt (f64+ (f64* u u) (f64* v v))))))))
+
+  ;; Lengths: lanes 0 s12/b, 1 m12/b, 2 m0 (GeographicLib `Lengths`, distance and reduced length).
+  (def- lengths ((g f64-vec) (eps f64) (sig12 f64) (v f64-vec)) -> f64-vec
+    (let* ((ssig1 (f64-vec-ref v 0)) (csig1 (f64-vec-ref v 1)) (dn1 (f64-vec-ref v 2))
+           (ssig2 (f64-vec-ref v 3)) (csig2 (f64-vec-ref v 4)) (dn2 (f64-vec-ref v 5))
+           (a1 (a1m1 eps)) (ca (c1f eps)) (a2 (a2m1 eps)) (cb (c2f eps))
+           (m0 (f64- a1 a2)) (a1p (f64+ 1.0 a1)) (a2p (f64+ 1.0 a2))
+           (b1 (f64- (sin-series ssig2 csig2 ca 6) (sin-series ssig1 csig1 ca 6)))
+           (b2 (f64- (sin-series ssig2 csig2 cb 6) (sin-series ssig1 csig1 cb 6)))
+           (j12 (f64+ (f64* m0 sig12) (f64- (f64* a1p b1) (f64* a2p b2))))
+           (m12b (f64- (f64- (f64* dn2 (f64* csig1 ssig2)) (f64* dn1 (f64* ssig1 csig2))) (f64* (f64* csig1 csig2) j12))))
+      (f64-vec-from-list (list (f64* a1p (f64+ sig12 b1)) m12b m0))))
+
+  ;; Positive root k of k^4 + 2k^3 - (x^2 + y^2 - 1) k^2 - 2 y^2 k - y^2 = 0 (GeographicLib `Astroid`).
+  (def- astroid ((x f64) (y f64)) -> f64
+    (let* ((p (f64* x x)) (q (f64* y y)) (r (f64/ (f64- (f64+ p q) 1.0) 6.0)))
+      (if (and (f64= q 0.0) (not (f64> r 0.0)))
+        0.0
+        (let* ((s (f64/ (f64* p q) 4.0)) (r2 (f64* r r)) (r3 (f64* r r2)) (disc (f64* s (f64+ s (f64* 2.0 r3))))
+               (u (if (not (f64< disc 0.0))
+                    (let* ((t3a (f64+ s r3)) (t3 (if (f64< t3a 0.0) (f64- t3a (f64sqrt disc)) (f64+ t3a (f64sqrt disc))))
+                           (tt (cbrt t3)))
+                      (f64+ r (f64+ tt (if (f64= tt 0.0) 0.0 (f64/ r2 tt)))))
+                    (let ((ang (geo-atan2 (f64sqrt (f64- 0.0 disc)) (f64- 0.0 (f64+ s r3)))))
+                      (f64+ r (f64* (f64* 2.0 r) (geo-cos (f64/ ang 3.0)))))))
+               (v (f64sqrt (f64+ (f64* u u) q)))
+               (uv (if (f64< u 0.0) (f64/ q (f64- v u)) (f64+ u v)))
+               (w (f64/ (f64- uv q) (f64* 2.0 v))))
+          (f64/ uv (f64+ (f64sqrt (f64+ uv (f64* w w))) w))))))
+
+  ;; Real cube root (Newton refinement of a power-of-two seed; exact sign).
+  (def- cbrt ((x f64)) -> f64
+    (if (or (f64= x 0.0) (not (fin? x)))
+      x
+      (let* ((a (absf x)) (y0 (cbrt-seed a 1.0)) (y (cbrt-newton a y0 0)))
+        (if (f64< x 0.0) (f64- 0.0 y) y))))
+
+  ;; Power-of-two starting point within a factor of 2 of the cube root.
+  (def- cbrt-seed ((a f64) (y f64)) -> f64
+    (cond ((f64> (f64* (f64* y y) y) (f64* 8.0 a)) (cbrt-seed a (f64* y 0.5)))
+          ((f64< (f64* (f64* (f64* 8.0 y) y) y) a) (cbrt-seed a (f64* y 2.0)))
+          (t y)))
+
+  ;; Newton steps y <- y - (y^3 - a) / (3 y^2).
+  (def- cbrt-newton ((a f64) (y f64) (k i64)) -> f64
+    (if (fx>= k 60)
+      y
+      (let ((y2 (f64- y (f64/ (f64- (f64* (f64* y y) y) a) (f64* 3.0 (f64* y y))))))
+        (if (f64= y2 y) y (cbrt-newton a y2 (fx+ k 1))))))
+
+  ;; Normalizes (s, c) to unit length; lanes 0 sin, 1 cos.
+  (def- norm2 ((s f64) (c f64)) -> f64-vec
+    (let ((r (hypot s c))) (f64-vec-from-list (list (f64/ s r) (f64/ c r)))))
+
+  ;; Exact remainder of x by 90 degrees: (values quadrant r) with |r| <= 45.
+  (def- remquo90 ((x f64)) -> (values i64 f64)
+    (let ((q (round-even (f64/ x 90.0)))) (values (fxand (f64->int q) 3) (f64- x (f64* q 90.0)))))
+
+  ;; GeographicLib `AngRound`: snaps tiny angles to a coarse grid so near-equatorial points behave exactly.
+  (def- ang-round ((x f64)) -> f64
+    (let* ((y (absf x)) (w (f64- 0.0625 y)) (z (if (f64> w 0.0) (f64- 0.0625 w) y)))
+      (copysign z x)))
+
+  ;; sin and cos of x + t degrees with exact reduction to [-45, 45] (GeographicLib `sincosde`).
+  (def- sincosde ((x f64) (t f64)) -> f64-vec
+    (bind ((q i64) (r0 f64)) (remquo90 x)
+      (let* ((r (rad (ang-round (f64+ r0 t)))) (s (geo-sin r)) (c (geo-cos r))
+             (sv (case q ((0) s) ((1) c) ((2) (f64- 0.0 s)) (else (f64- 0.0 c))))
+             (cv (case q ((0) c) ((1) (f64- 0.0 s)) ((2) (f64- 0.0 c)) (else s))))
+        (f64-vec-from-list (list (if (f64= sv 0.0) (copysign sv (f64+ x t)) sv) (f64+ cv 0.0))))))
+
+  ;; sin and cos of x degrees with exact reduction to [-45, 45] (GeographicLib `sincosdx`).
+  (def- sincosdx ((x f64)) -> f64-vec
+    (bind ((q i64) (r0 f64)) (remquo90 x)
+      (let* ((r (rad r0)) (s (geo-sin r)) (c (geo-cos r))
+             (sv (case q ((0) s) ((1) c) ((2) (f64- 0.0 s)) (else (f64- 0.0 c))))
+             (cv (case q ((0) c) ((1) (f64- 0.0 s)) ((2) (f64- 0.0 c)) (else s))))
+        (f64-vec-from-list (list (if (f64= sv 0.0) (copysign sv x) sv) (f64+ cv 0.0))))))
+
+  ;; Error-free sum (values s t) with s + t = u + v.
+  (def- sumx ((u f64) (v f64)) -> (values f64 f64)
+    (let* ((s (f64+ u v)) (up (f64- s v)) (vpp (f64- s up)) (up2 (f64- up u)) (vpp2 (f64- vpp v)))
+      (values s (if (f64= s 0.0) s (f64- 0.0 (f64+ up2 vpp2))))))
+
+  ;; Largest 360 * 2^k not above r (r >= 360), found by exact doubling.
+  (def- rem-top ((r f64) (m f64)) -> f64
+    (if (f64< r (f64* 2.0 m)) m (rem-top r (f64* 2.0 m))))
+
+  ;; Binary long division of r by 360: subtracts each 360 * 2^k (from m down) that fits. Every subtraction is exact
+  ;; (m <= r < 2m, Sterbenz), so the remainder is exact for any finite r.
+  (def- rem-down ((r f64) (m f64)) -> f64
+    (cond ((f64< m 360.0) r)
+          ((not (f64< r m)) (rem-down (f64- r m) (f64* 0.5 m)))
+          (t (rem-down r (f64* 0.5 m)))))
+
+  ;; Exact remainder of x by 360 in (-180, 180] for every finite x, with no float-to-integer conversion (so huge
+  ;; longitudes neither raise nor lose their residue); NaN and infinities come back as NaN.
+  (def- rem360 ((x f64)) -> f64
+    (if (not (fin? x))
+      (f64/ 0.0 0.0)
+      (let* ((a (absf x)) (r (if (f64< a 360.0) a (rem-down a (rem-top a 360.0))))
+             (sr (if (signbit? x) (f64- 0.0 r) r)))
+        (cond ((f64> sr 180.0) (f64- sr 360.0)) ((not (f64> sr -180.0)) (f64+ sr 360.0)) (t sr)))))
+
+  ;; GeographicLib `AngDiff`: lon2 - lon1 reduced to [-180, 180] with its rounding error (values d e).
+  (def- ang-diff ((x f64) (y f64)) -> (values f64 f64)
+    (bind ((d0 f64) (t0 f64)) (sumx (rem360 (f64- 0.0 x)) (rem360 y))
+      (bind ((d f64) (t f64)) (sumx (rem360 d0) t0)
+        (if (or (f64= d 0.0) (f64= (absf d) 180.0))
+          (values (copysign d (if (f64= t 0.0) (f64- y x) (f64- 0.0 t))) t)
+          (values d t)))))
+
+  ;; Degrees of atan2(y, x) with the argument rearranged into [-45, 45] degrees first (GeographicLib `atan2d`).
+  (def- atan2d ((y f64) (x f64)) -> f64
+    (let* ((sw (f64> (absf y) (absf x))) (xx (if sw y x)) (yy (if sw x y))
+           (neg (signbit? xx)) (x2 (if neg (f64- 0.0 xx) xx))
+           (q (fx+ (if sw 2 0) (if neg 1 0)))
+           (ang (deg (geo-atan2 yy x2))))
+      (case q ((1) (f64- (copysign 180.0 yy) ang)) ((2) (f64- 90.0 ang)) ((3) (f64+ -90.0 ang)) (else ang))))
+
+  ;; Lambda12: lanes 0 v (lambda12 - lam12), 1 dv, 2 salp2, 3 calp2, 4 sig12, 5 ssig1, 6 csig1, 7 ssig2, 8 csig2,
+  ;; 9 eps. `p` holds lanes 0 sbet1 1 cbet1 2 dn1 3 sbet2 4 cbet2 5 dn2 6 slam12 7 clam12.
+  (def- lambda12 ((g f64-vec) (p f64-vec) (salp1 f64) (calp1-in f64) (diffp bool)) -> f64-vec
+    (let* ((sbet1 (f64-vec-ref p 0)) (cbet1 (f64-vec-ref p 1)) (dn1 (f64-vec-ref p 2))
+           (sbet2 (f64-vec-ref p 3)) (cbet2 (f64-vec-ref p 4)) (dn2 (f64-vec-ref p 5))
+           (slam120 (f64-vec-ref p 6)) (clam120 (f64-vec-ref p 7))
+           (calp1 (if (and (f64= sbet1 0.0) (f64= calp1-in 0.0)) -1.4916681462400413e-154 calp1-in))
+           (salp0 (f64* salp1 cbet1)) (calp0 (hypot calp1 (f64* salp1 sbet1)))
+           (n1 (norm2 sbet1 (f64* calp1 cbet1))) (ssig1 (f64-vec-ref n1 0)) (csig1 (f64-vec-ref n1 1))
+           (somg1 (f64* salp0 sbet1)) (comg1 (f64* calp1 cbet1))
+           (salp2 (if (not (f64= cbet2 cbet1)) (f64/ salp0 cbet2) salp1))
+           (calp2 (if (or (not (f64= cbet2 cbet1)) (not (f64= (absf sbet2) (f64- 0.0 sbet1))))
+                    (f64/ (f64sqrt (f64+ (f64* (f64* calp1 cbet1) (f64* calp1 cbet1))
+                                         (if (f64< cbet1 (f64- 0.0 sbet1))
+                                           (f64* (f64- cbet2 cbet1) (f64+ cbet1 cbet2))
+                                           (f64* (f64- sbet1 sbet2) (f64+ sbet1 sbet2)))))
+                          cbet2)
+                    (absf calp1)))
+           (n2 (norm2 sbet2 (f64* calp2 cbet2))) (ssig2 (f64-vec-ref n2 0)) (csig2 (f64-vec-ref n2 1))
+           (somg2 (f64* salp0 sbet2)) (comg2 (f64* calp2 cbet2))
+           (x1 (f64- (f64* csig1 ssig2) (f64* ssig1 csig2)))
+           (sig12 (geo-atan2 (f64+ (if (f64> x1 0.0) x1 0.0) 0.0) (f64+ (f64* csig1 csig2) (f64* ssig1 ssig2))))
+           (x2 (f64- (f64* comg1 somg2) (f64* somg1 comg2)))
+           (somg12 (f64+ (if (f64> x2 0.0) x2 0.0) 0.0))
+           (comg12 (f64+ (f64* comg1 comg2) (f64* somg1 somg2)))
+           (eta (geo-atan2 (f64- (f64* somg12 clam120) (f64* comg12 slam120))
+                           (f64+ (f64* comg12 clam120) (f64* somg12 slam120))))
+           (k2 (f64* (f64* calp0 calp0) (f64-vec-ref g 4)))
+           (eps (f64/ k2 (f64+ (f64* 2.0 (f64+ 1.0 (f64sqrt (f64+ 1.0 k2)))) k2)))
+           (c3 (c3f g eps))
+           (b312 (f64- (sin-series ssig2 csig2 c3 5) (sin-series ssig1 csig1 c3 5)))
+           (domg12 (f64* (f64* (f64* (f64- 0.0 (f64-vec-ref g 1)) (a3f g eps)) salp0) (f64+ sig12 b312)))
+           (lam12 (f64+ eta domg12))
+           (dlam12 (cond ((not diffp) 0.0)
+                         ((f64= calp2 0.0) (f64/ (f64* (f64* -2.0 (f64-vec-ref g 2)) dn1) sbet1))
+                         (t (f64* (f64-vec-ref (lengths g eps sig12 (f64-vec-from-list (list ssig1 csig1 dn1 ssig2 csig2 dn2))) 1)
+                                  (f64/ (f64-vec-ref g 2) (f64* calp2 cbet2)))))))
+      (f64-vec-from-list (list lam12 dlam12 salp2 calp2 sig12 ssig1 csig1 ssig2 csig2 eps))))
+
+  ;; InverseStart: lanes 0 sig12 (>= 0 for short lines solved directly), 1 salp1, 2 calp1, 3 salp2, 4 calp2, 5 dnm.
+  (def- inverse-start ((g f64-vec) (p f64-vec) (lam12 f64)) -> f64-vec
+    (let* ((sbet1 (f64-vec-ref p 0)) (cbet1 (f64-vec-ref p 1)) (sbet2 (f64-vec-ref p 3)) (cbet2 (f64-vec-ref p 4))
+           (slam12 (f64-vec-ref p 6)) (clam12 (f64-vec-ref p 7))
+           (f (f64-vec-ref g 1)) (f1 (f64-vec-ref g 2)) (ep2 (f64-vec-ref g 4)) (n (f64-vec-ref g 5))
+           (sbet12 (f64- (f64* sbet2 cbet1) (f64* cbet2 sbet1)))
+           (cbet12 (f64+ (f64* cbet2 cbet1) (f64* sbet2 sbet1)))
+           (sbet12a (f64+ (f64* sbet2 cbet1) (f64* cbet2 sbet1)))
+           (short (and (not (f64< cbet12 0.0)) (f64< sbet12 0.5) (f64< (f64* cbet2 lam12) 0.5)))
+           (sbm (f64* (f64+ sbet1 sbet2) (f64+ sbet1 sbet2)))
+           (dnm (if short (f64sqrt (f64+ 1.0 (f64* ep2 (f64/ sbm (f64+ sbm (f64* (f64+ cbet1 cbet2) (f64+ cbet1 cbet2))))))) 0.0))
+           (omg12 (if short (f64/ lam12 (f64* f1 dnm)) 0.0))
+           (somg12 (if short (geo-sin omg12) slam12))
+           (comg12 (if short (geo-cos omg12) clam12))
+           (salp1 (f64* cbet2 somg12))
+           (calp1 (if (not (f64< comg12 0.0))
+                    (f64+ sbet12 (f64/ (f64* (f64* cbet2 sbet1) (f64* somg12 somg12)) (f64+ 1.0 comg12)))
+                    (f64- sbet12a (f64/ (f64* (f64* cbet2 sbet1) (f64* somg12 somg12)) (f64- 1.0 comg12)))))
+           (ssig12 (hypot salp1 calp1))
+           (csig12 (f64+ (f64* sbet1 sbet2) (f64* (f64* cbet1 cbet2) comg12))))
+      (cond
+        ((and short (f64< ssig12 (f64-vec-ref g 7)))
+         (let* ((s2 (f64* cbet1 somg12))
+                (c2 (f64- sbet12 (f64* (f64* cbet1 sbet2)
+                                       (if (not (f64< comg12 0.0)) (f64/ (f64* somg12 somg12) (f64+ 1.0 comg12)) (f64- 1.0 comg12)))))
+                (nn (norm2 s2 c2)) (na (start-guess salp1 calp1 dnm)))
+           (f64-vec-from-list (list (geo-atan2 ssig12 csig12) (f64-vec-ref na 1) (f64-vec-ref na 2)
+                                    (f64-vec-ref nn 0) (f64-vec-ref nn 1) dnm))))
+        ((or (f64> (absf n) 0.1) (not (f64< csig12 0.0))
+             (not (f64< ssig12 (f64* (f64* (f64* 6.0 (absf n)) 3.141592653589793) (f64* cbet1 cbet1)))))
+         (start-guess salp1 calp1 dnm))
+        (t (astroid-start g p salp1 calp1 sbet12a dnm)))))
+
+  ;; Normalized starting azimuth (a backwards test lets NaN through to the sanity reset).
+  (def- start-guess ((salp1 f64) (calp1 f64) (dnm f64)) -> f64-vec
+    (if (not (or (f64< salp1 0.0) (f64= salp1 0.0)))
+      (let ((na (norm2 salp1 calp1))) (f64-vec-from-list (list -1.0 (f64-vec-ref na 0) (f64-vec-ref na 1) 0.0 0.0 dnm)))
+      (f64-vec-from-list (list -1.0 1.0 0.0 0.0 0.0 dnm))))
+
+  ;; Near-antipodal starting point from the astroid equation (oblate ellipsoid branch of InverseStart).
+  (def- astroid-start ((g f64-vec) (p f64-vec) (salp1-0 f64) (calp1-0 f64) (sbet12a f64) (dnm f64)) -> f64-vec
+    (let* ((sbet1 (f64-vec-ref p 0)) (cbet1 (f64-vec-ref p 1)) (cbet2 (f64-vec-ref p 4))
+           (slam12 (f64-vec-ref p 6)) (clam12 (f64-vec-ref p 7))
+           (f (f64-vec-ref g 1)) (ep2 (f64-vec-ref g 4))
+           (lam12x (geo-atan2 (f64- 0.0 slam12) (f64- 0.0 clam12)))
+           (k2 (f64* (f64* sbet1 sbet1) ep2))
+           (eps (f64/ k2 (f64+ (f64* 2.0 (f64+ 1.0 (f64sqrt (f64+ 1.0 k2)))) k2)))
+           (lamscale (f64* (f64* (f64* f cbet1) (a3f g eps)) 3.141592653589793))
+           (betscale (f64* lamscale cbet1))
+           (x (f64/ lam12x lamscale)) (y (f64/ sbet12a betscale)))
+      (if (and (f64> y -4.440892098500626e-14) (f64> x (f64- -1.0 1.4901161193847656e-05)))
+        (let ((s1 (if (f64< 1.0 (f64- 0.0 x)) 1.0 (f64- 0.0 x))))
+          (start-guess s1 (f64- 0.0 (f64sqrt (f64- 1.0 (f64* s1 s1)))) dnm))
+        (let* ((k (astroid x y))
+               (omg12a (f64* lamscale (f64/ (f64* (f64- 0.0 x) k) (f64+ 1.0 k))))
+               (somg12 (geo-sin omg12a)) (comg12 (f64- 0.0 (geo-cos omg12a))))
+          (start-guess (f64* cbet2 somg12)
+                       (f64- sbet12a (f64/ (f64* (f64* cbet2 sbet1) (f64* somg12 somg12)) (f64- 1.0 comg12))) dnm)))))
+
+  ;; Newton iteration with bracketing on alpha1 (lanes of br: 0 salp1a 1 calp1a 2 salp1b 3 calp1b).
+  (def- newton ((g f64-vec) (p f64-vec) (salp1 f64) (calp1 f64) (br f64-vec) (k i64) (tripn bool) (tripb bool)) -> f64-vec
+    (let* ((lv (lambda12 g p salp1 calp1 (fx< k 20))) (v (f64-vec-ref lv 0)) (dv (f64-vec-ref lv 1)))
+      (if (or tripb (not (or (f64> (absf v) (f64* (if tripn 8.0 1.0) 2.220446049250313e-16)) (f64= (absf v) (f64* (if tripn 8.0 1.0) 2.220446049250313e-16)))) (fx>= k 83))
+        (f64-vec-from-list (list salp1 calp1 (f64-vec-ref lv 2) (f64-vec-ref lv 3) (f64-vec-ref lv 4) (f64-vec-ref lv 5)
+                                 (f64-vec-ref lv 6) (f64-vec-ref lv 7) (f64-vec-ref lv 8) (f64-vec-ref lv 9) (f64 k)))
+        (let* ((upd-b (and (f64> v 0.0) (or (fx> k 20) (f64> (f64/ calp1 salp1) (f64/ (f64-vec-ref br 3) (f64-vec-ref br 2))))))
+               (upd-a (and (not upd-b) (f64< v 0.0)
+                           (or (fx> k 20) (f64< (f64/ calp1 salp1) (f64/ (f64-vec-ref br 1) (f64-vec-ref br 0))))))
+               (br2 (f64-vec-from-list (list (if upd-a salp1 (f64-vec-ref br 0)) (if upd-a calp1 (f64-vec-ref br 1))
+                                             (if upd-b salp1 (f64-vec-ref br 2)) (if upd-b calp1 (f64-vec-ref br 3)))))
+               (dalp1 (if (and (fx< k 20) (f64> dv 0.0)) (f64/ (f64- 0.0 v) dv) 1000.0))
+               (nsalp1 (if (f64< (absf dalp1) 3.141592653589793)
+                         (f64+ (f64* salp1 (geo-cos dalp1)) (f64* calp1 (geo-sin dalp1))) -1.0)))
+          (if (f64> nsalp1 0.0)
+            (let ((nn (norm2 nsalp1 (f64- (f64* calp1 (geo-cos dalp1)) (f64* salp1 (geo-sin dalp1))))))
+              (newton g p (f64-vec-ref nn 0) (f64-vec-ref nn 1) br2 (fx+ k 1) (not (f64> (absf v) (f64* 16.0 2.220446049250313e-16))) nil))
+            (let* ((mid (norm2 (f64* 0.5 (f64+ (f64-vec-ref br2 0) (f64-vec-ref br2 2)))
+                               (f64* 0.5 (f64+ (f64-vec-ref br2 1) (f64-vec-ref br2 3)))))
+                   (s (f64-vec-ref mid 0)) (c (f64-vec-ref mid 1))
+                   (tb (or (f64< (f64+ (absf (f64- (f64-vec-ref br2 0) s)) (f64- (f64-vec-ref br2 1) c)) 3.308722450212111e-24)
+                           (f64< (f64+ (absf (f64- s (f64-vec-ref br2 2))) (f64- c (f64-vec-ref br2 3))) 3.308722450212111e-24))))
+              (newton g p s c br2 (fx+ k 1) nil tb)))))))
+
+  ;; Distance and azimuth result after undoing the canonical transformations.
+  (def- inv-result ((s12 f64) (salp1 f64) (calp1 f64) (salp2 f64) (calp2 f64) (sg f64-vec)) -> GeoInverse
+    (let* ((swapp (f64-vec-ref sg 0)) (lonsign (f64-vec-ref sg 1)) (latsign (f64-vec-ref sg 2))
+           (sa1 (if (f64< swapp 0.0) salp2 salp1)) (ca1 (if (f64< swapp 0.0) calp2 calp1))
+           (sa2 (if (f64< swapp 0.0) salp1 salp2)) (ca2 (if (f64< swapp 0.0) calp1 calp2))
+           (a1 (atan2d (f64* (f64* sa1 swapp) lonsign) (f64* (f64* ca1 swapp) latsign)))
+           (a2 (atan2d (f64* (f64* sa2 swapp) lonsign) (f64* (f64* ca2 swapp) latsign))))
+      (make-geoinverse (f64+ s12 0.0) (if (f64< a1 0.0) (f64+ a1 360.0) a1) (if (f64< a2 0.0) (f64+ a2 360.0) a2) -1)))
+
+  ;; Meridional case: (values ok s12 salp1 calp1 salp2 calp2); ok is false when the meridian is not shortest.
+  (def- meridian ((g f64-vec) (p f64-vec)) -> f64-vec
+    (let* ((sbet1 (f64-vec-ref p 0)) (cbet1 (f64-vec-ref p 1)) (dn1 (f64-vec-ref p 2))
+           (sbet2 (f64-vec-ref p 3)) (cbet2 (f64-vec-ref p 4)) (dn2 (f64-vec-ref p 5))
+           (calp1 (f64-vec-ref p 7)) (salp1 (f64-vec-ref p 6))
+           (ssig1 sbet1) (csig1 (f64* calp1 cbet1)) (ssig2 sbet2) (csig2 cbet2)
+           (x (f64- (f64* csig1 ssig2) (f64* ssig1 csig2)))
+           (sig12 (geo-atan2 (f64+ (if (f64> x 0.0) x 0.0) 0.0) (f64+ (f64* csig1 csig2) (f64* ssig1 ssig2))))
+           (ln (lengths g (f64-vec-ref g 5) sig12 (f64-vec-from-list (list ssig1 csig1 dn1 ssig2 csig2 dn2))))
+           (s12x (f64-vec-ref ln 0)) (m12x (f64-vec-ref ln 1)))
+      (if (or (f64< sig12 1.0) (not (f64< m12x 0.0)))
+        (let ((zero (or (f64< sig12 4.474994432720124e-154)
+                        (and (f64< sig12 2.220446049250313e-16) (or (f64< s12x 0.0) (f64< m12x 0.0))))))
+          (f64-vec-from-list (list 1.0 (if zero 0.0 (f64* s12x (f64-vec-ref g 6))) salp1 calp1 0.0 1.0)))
+        (f64-vec-from-list (list 0.0 0.0 0.0 0.0 0.0 0.0)))))
+
+  ;; General case: InverseStart, then Newton/bisection; returns (s12 salp1 calp1 salp2 calp2).
+  (def- general ((g f64-vec) (p f64-vec) (lam12 f64)) -> f64-vec
+    (let* ((st (inverse-start g p lam12)) (sig12 (f64-vec-ref st 0)))
+      (if (not (f64< sig12 0.0))
+        (f64-vec-from-list (list (f64* (f64* sig12 (f64-vec-ref g 6)) (f64-vec-ref st 5)) (f64-vec-ref st 1) (f64-vec-ref st 2)
+                                 (f64-vec-ref st 3) (f64-vec-ref st 4)))
+        (let* ((r (newton g p (f64-vec-ref st 1) (f64-vec-ref st 2)
+                          (f64-vec-from-list (list 1.4916681462400413e-154 1.0 1.4916681462400413e-154 -1.0)) 0 nil nil))
+               (ln (lengths g (f64-vec-ref r 9) (f64-vec-ref r 4)
+                            (f64-vec-from-list (list (f64-vec-ref r 5) (f64-vec-ref r 6) (f64-vec-ref p 2) (f64-vec-ref r 7)
+                                                     (f64-vec-ref r 8) (f64-vec-ref p 5))))))
+          (f64-vec-from-list (list (f64* (f64-vec-ref ln 0) (f64-vec-ref g 6)) (f64-vec-ref r 0) (f64-vec-ref r 1)
+                                   (f64-vec-ref r 2) (f64-vec-ref r 3)))))))
+
+  ;; Exact inverse geodesic on WGS-84 (Karney 2013): shortest distance in meters and azimuths in [0, 360).
+  ;; Handles coincident, equatorial, meridional, polar and (nearly) antipodal points.
+  (def geodesic-inverse ((lat1 f64) (lon1 f64) (lat2 f64) (lon2 f64)) -> (res/Result GeoInverse str)
+    (if (not (and (latlon-ok? lat1 lon1) (latlon-ok? lat2 lon2)))
+      (res/Err "geo: invalid coordinates")
+      (bind ((d0 f64) (e0 f64)) (ang-diff lon1 lon2)
+        (let* ((g (ell)) (lonsign (if (signbit? d0) -1.0 1.0))
+               (lon12 (f64* d0 lonsign)) (lon12s (f64* e0 lonsign))
+               (lam12 (rad lon12))
+               (sc (sincosde lon12 lon12s)) (slam12 (f64-vec-ref sc 0)) (clam12 (f64-vec-ref sc 1))
+               (lon12s2 (f64- (f64- 180.0 lon12) lon12s))
+               (la1 (ang-round lat1)) (la2 (ang-round lat2))
+               (swapp (if (f64< (absf la1) (absf la2)) -1.0 1.0))
+               (lonsign2 (f64* lonsign swapp))
+               (l1 (if (f64< swapp 0.0) la2 la1)) (l2 (if (f64< swapp 0.0) la1 la2))
+               (latsign (if (signbit? l1) 1.0 -1.0))
+               (lat1c (f64* l1 latsign)) (lat2c (f64* l2 latsign))
+               (s1 (sincosdx lat1c)) (n1 (norm2 (f64* (f64-vec-ref s1 0) (f64-vec-ref g 2)) (f64-vec-ref s1 1)))
+               (sbet1 (f64-vec-ref n1 0)) (cbet1a (f64-vec-ref n1 1))
+               (cbet1 (if (f64> cbet1a 1.4916681462400413e-154) cbet1a 1.4916681462400413e-154))
+               (s2 (sincosdx lat2c)) (n2 (norm2 (f64* (f64-vec-ref s2 0) (f64-vec-ref g 2)) (f64-vec-ref s2 1)))
+               (sbet2a (f64-vec-ref n2 0)) (cbet2a (f64-vec-ref n2 1))
+               (cbet2b (if (f64> cbet2a 1.4916681462400413e-154) cbet2a 1.4916681462400413e-154))
+               (sbet2 (if (and (f64< cbet1 (f64- 0.0 sbet1)) (f64= cbet2b cbet1)) (copysign sbet1 sbet2a) sbet2a))
+               (cbet2 (if (and (not (f64< cbet1 (f64- 0.0 sbet1))) (f64= (absf sbet2) (f64- 0.0 sbet1))) cbet1 cbet2b))
+               (ep2 (f64-vec-ref g 4))
+               (dn1 (f64sqrt (f64+ 1.0 (f64* ep2 (f64* sbet1 sbet1)))))
+               (dn2 (f64sqrt (f64+ 1.0 (f64* ep2 (f64* sbet2 sbet2)))))
+               (p (f64-vec-from-list (list sbet1 cbet1 dn1 sbet2 cbet2 dn2 slam12 clam12)))
+               (sg (f64-vec-from-list (list swapp lonsign2 latsign)))
+               (mer (if (or (f64= lat1c -90.0) (f64= slam12 0.0)) (meridian g p) (f64-vec-from-list (list 0.0)))))
+          (cond
+            ((f64= (f64-vec-ref mer 0) 1.0)
+             (res/Ok (inv-result (f64-vec-ref mer 1) (f64-vec-ref mer 2) (f64-vec-ref mer 3) (f64-vec-ref mer 4)
+                                 (f64-vec-ref mer 5) sg)))
+            ((and (f64= sbet1 0.0) (not (f64< lon12s2 (f64* (f64-vec-ref g 1) 180.0))))
+             (res/Ok (inv-result (f64* (f64-vec-ref g 0) lam12) 1.0 0.0 1.0 0.0 sg)))
+            (t (let ((r (general g p lam12)))
+                 (res/Ok (inv-result (f64-vec-ref r 0) (f64-vec-ref r 1) (f64-vec-ref r 2) (f64-vec-ref r 3)
+                                     (f64-vec-ref r 4) sg)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Geohash (base32, longitude bit first)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Geohash base32 alphabet.
+  (def- gh-alphabet () -> str "0123456789bcdefghjkmnpqrstuvwxyz")
+
+  ;; Value 0..31 of a geohash character (either case), -1 when invalid.
+  (def- gh-value ((b i64)) -> i64
+    (let ((c (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+      (gh-find c 0)))
+
+  ;; Index of byte c in the alphabet from i, -1 when absent.
+  (def- gh-find ((c i64) (i i64)) -> i64
+    (cond ((fx>= i 32) -1) ((fx= (byte (gh-alphabet) i) c) i) (t (gh-find c (fx+ i 1)))))
+
+  ;; Bisection encoder: bounds travel in b (lanes lat-lo lat-hi lon-lo lon-hi); bit k of the whole hash.
+  (def- gh-bits ((lat f64) (lon f64) (b !f64-vec) (k i64) (nbits i64) (ch i64) (acc !strbuf)) -> !strbuf
+    (if (fx>= k nbits)
+      acc
+      (let* ((even (fx= (fxand k 1) 0))
+             (lo (f64-vec-ref b (if even 2 0))) (hi (f64-vec-ref b (if even 3 1)))
+             (mid (f64* 0.5 (f64+ lo hi)))
+             (v (if even lon lat))
+             (bit (if (not (f64< v mid)) 1 0))
+             ((b2 !f64-vec) (if (fx= bit 1) (f64-vec-set b (if even 2 0) mid) (f64-vec-set b (if even 3 1) mid)))
+             (ch2 (fx+ (fx* ch 2) bit)))
+        (if (fx= (fxmod (fx+ k 1) 5) 0)
+          (gh-bits lat lon b2 (fx+ k 1) nbits 0 (strbuf-push-byte! acc (byte (gh-alphabet) ch2)))
+          (gh-bits lat lon b2 (fx+ k 1) nbits ch2 acc)))))
+
+  ;; Geohash of (lat, lon) with 1..20 characters; latitudes outside [-90, 90] and non-finite input are errors.
+  (def geohash-encode ((lat f64) (lon f64) (precision i64)) -> (res/Result str str)
+    (cond
+      ((or (fx< precision 1) (fx> precision 20)) (res/Err "geo: geohash precision must be 1..20"))
+      ((not (and (fin? lat) (fin? lon) (not (f64> (absf lat) 90.0)) (not (f64> (absf lon) 180.0))))
+       (res/Err "geo: geohash needs latitude in [-90, 90] and longitude in [-180, 180]"))
+      (t (res/Ok (strbuf-to-str (gh-bits lat lon (f64-vec-scale (f64-vec-from-list (list -90.0 90.0 -180.0 180.0)) 1.0)
+                                         0 (fx* 5 precision) 0 (strbuf-new precision)))))))
+
+  ;; Narrows bounds b by the 5 bits of value v at hash bit position k.
+  (def- gh-narrow ((b !f64-vec) (v i64) (k i64) (j i64)) -> !f64-vec
+    (if (fx>= j 5)
+      b
+      (let* ((kk (fx+ k j)) (even (fx= (fxand kk 1) 0))
+             (lo (f64-vec-ref b (if even 2 0))) (hi (f64-vec-ref b (if even 3 1)))
+             (mid (f64* 0.5 (f64+ lo hi)))
+             (bit (fxand (fxshr v (fx- 4 j)) 1)))
+        (gh-narrow (if (fx= bit 1) (f64-vec-set b (if even 2 0) mid) (f64-vec-set b (if even 3 1) mid)) v k (fx+ j 1)))))
+
+  ;; Decodes characters from i into bounds; -1 lane 0 marks an invalid character.
+  (def- gh-decode-loop ((h str) (i i64) (b !f64-vec)) -> !f64-vec
+    (if (fx>= i (len h))
+      b
+      (let ((v (gh-value (byte h i))))
+        (if (fx< v 0)
+          (f64-vec-set b 0 1000.0)
+          (gh-decode-loop h (fx+ i 1) (gh-narrow b v (fx* 5 i) 0))))))
+
+  ;; True for a well-formed geohash of 1..20 characters.
+  (def geohash-valid? ((h str)) -> bool
+    (and (fx>= (len h) 1) (fx<= (len h) 20) (gh-all-valid? h 0)))
+
+  ;; Every character is in the alphabet.
+  (def- gh-all-valid? ((h str) (i i64)) -> bool
+    (if (fx>= i (len h)) t (and (fx>= (gh-value (byte h i)) 0) (gh-all-valid? h (fx+ i 1)))))
+
+  ;; Cell bounds (min-lat min-lon max-lat max-lon) of a geohash.
+  (def geohash-bbox ((h str)) -> (res/Result f64-vec str)
+    (if (not (geohash-valid? h))
+      (res/Err "geo: invalid geohash")
+      (let ((b (gh-decode-loop h 0 (f64-vec-scale (f64-vec-from-list (list -90.0 90.0 -180.0 180.0)) 1.0))))
+        (res/Ok (f64-vec-from-list (list (f64-vec-ref b 0) (f64-vec-ref b 2) (f64-vec-ref b 1) (f64-vec-ref b 3)))))))
+
+  ;; Cell center (lat lon) of a geohash.
+  (def geohash-decode ((h str)) -> (res/Result f64-vec str)
+    (match (geohash-bbox h)
+      ((res/Err m) (res/Err m))
+      ((res/Ok b) (res/Ok (f64-vec-from-list (list (f64* 0.5 (f64+ (f64-vec-ref b 0) (f64-vec-ref b 2)))
+                                                   (f64* 0.5 (f64+ (f64-vec-ref b 1) (f64-vec-ref b 3)))))))))
+
+  ;; Adjacent cell dlat rows north and dlon columns east at the same precision: longitude wraps any number of times, and a step past a
+  ;; pole yields "" (no such cell).
+  (def geohash-neighbor ((h str) (dlat i64) (dlon i64)) -> (res/Result str str)
+    (match (geohash-bbox h)
+      ((res/Err m) (res/Err m))
+      ((res/Ok b) (let* ((hh (f64- (f64-vec-ref b 2) (f64-vec-ref b 0))) (ww (f64- (f64-vec-ref b 3) (f64-vec-ref b 1)))
+                         (lat (f64+ (f64* 0.5 (f64+ (f64-vec-ref b 0) (f64-vec-ref b 2))) (f64* (f64 dlat) hh)))
+                         (lon0 (f64+ (f64* 0.5 (f64+ (f64-vec-ref b 1) (f64-vec-ref b 3))) (f64* (f64 dlon) ww)))
+                         (lon (rem360 lon0)))
+                    (if (f64> (absf lat) 90.0) (res/Ok "") (geohash-encode lat lon (len h)))))))
+
+  ;; The 8 neighbors in order N, NE, E, SE, S, SW, W, NW ("" beyond a pole).
+  (def geohash-neighbors ((h str)) -> (res/Result (vec str) str)
+    (if (not (geohash-valid? h))
+      (res/Err "geo: invalid geohash")
+      (res/Ok (vec (gh-or (geohash-neighbor h 1 0)) (gh-or (geohash-neighbor h 1 1)) (gh-or (geohash-neighbor h 0 1))
+                   (gh-or (geohash-neighbor h -1 1)) (gh-or (geohash-neighbor h -1 0)) (gh-or (geohash-neighbor h -1 -1))
+                   (gh-or (geohash-neighbor h 0 -1)) (gh-or (geohash-neighbor h 1 -1))))))
+
+  ;; Unwraps a neighbor result ("" on error, which a valid input never produces).
+  (def- gh-or ((r (res/Result str str))) -> str
+    (match r ((res/Ok s) s) ((res/Err _) ""))))

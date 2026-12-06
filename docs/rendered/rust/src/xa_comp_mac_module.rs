@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 164 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 166 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3353,6 +3353,13 @@ pub fn xa_ta_xif_expand_d(forms: Val, ifm: Val) -> Val {
 /// Collects structs/ADTs, expands all top-level sugar/match/struct forms under an optional node budget, and
 /// enforces privacy.
 pub fn xa_expand_macros_body(forms00: Val, nodelim: Val) -> Val {
+    xa_expand_macros_post_b(xa_expand_macros_pre_b(forms00, nodelim), nodelim)
+}
+
+/// Whole-program expansion up to (not including) trait Pass B: `(res0 pa stbl)`, with `pa` the Pass A result
+/// `(forms . ctx)` or nil when the program uses no trait syntax. The Wave-T14 template planner reads `res0`, the one
+/// point where every constrained generic is still a template written in fully expanded, module-qualified code.
+pub fn xa_expand_macros_pre_b(forms00: Val, nodelim: Val) -> Val {
     let forms0 = xa_ref_desugar(forms00);
     let _pre = xa_mod_chk_privs_pre(forms0);
     let need = xa_tr_needs_p(forms0);
@@ -3361,8 +3368,15 @@ pub fn xa_expand_macros_body(forms00: Val, nodelim: Val) -> Val {
     let stbl0 = xa_mac_collect_structs(forms, None);
     let stbl = (if (nodelim > 0) { xa_avl_put("__sbx_nodelim", nodelim, stbl0) } else { stbl0 });
     let res0 = xa_mac_expand_top_loop(forms, stbl, cons(1, cons(sym("lazy"), forms)), None);
-    let res = (if al_truthy(&(need)) { xa_tr_pass_b(res0, tail(pa)) } else { res0 });
-    let _chk = (if (nodelim > 0) { xa_mac_sbx_chk(res, stbl) } else { true });
+    vec![res0, pa, stbl]
+}
+
+/// Finishes a `xa-expand-macros-pre-b` result: Pass B, the sandbox node-budget check and privacy enforcement.
+pub fn xa_expand_macros_post_b(pre: Val, nodelim: Val) -> Val {
+    let res0 = nth(0, pre);
+    let pa = nth(1, pre);
+    let res = (if pa.is_none() { res0 } else { xa_tr_pass_b(res0, tail(pa)) });
+    let _chk = (if (nodelim > 0) { xa_mac_sbx_chk(res, nth(2, pre)) } else { true });
     xa_mod_enforce_privs_opts(res, None)
 }
 

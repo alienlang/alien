@@ -1,0 +1,33 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; A vec-make too large for the nursery lands in old-gen with one whole-object remembered-set entry, so a young heap
+;; fill adds no per-slot remembered-set entries: peak RSS grows by about the vector itself (32 MiB here), not 2-3x.
+
+;; Hide a value from the type checker and the optimizer so the runtime routine handles the call.
+(def- dyn (x) x)
+
+;; Value in kB of the `/proc/self/status` field named by pfx (e.g. "VmHWM:"), or -1 when absent.
+(def- status-kb ((pfx str)) -> i64 !fs-ro
+  (let* ((s (read-file "/proc/self/status"))
+         (i (string-find s pfx 0)))
+    (if (fx< i 0)
+      -1
+      (let* ((j (string-find s "\n" i))
+             (line (sub s (fx+ i (len pfx)) (if (fx< j 0) (len s) j))))
+        (int (string-trim-kb line))))))
+
+;; The digits of a status line value such as "   12345 kB".
+(def- string-trim-kb ((line str)) -> str
+  (let* ((a (skip-sp line 0))
+         (b (string-find line " " a)))
+    (sub line a (if (fx< b 0) (len line) b))))
+
+;; Index of the first byte of s at or after i that is not a space or a tab.
+(def- skip-sp ((s str) (i i64)) -> i64
+  (if (and (fx< i (len s)) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (skip-sp s (fx+ i 1)) i))
+
+(def main () !fs-ro
+  (let* ((h0 (status-kb "VmHWM:"))
+         (fill (list (dyn 1) (dyn 2)))
+         (v (vec-make (dyn 4194304) fill))
+         (h1 (status-kb "VmHWM:")))
+    (list (vec-len v) (eq (vec-ref v 4194303) fill) (fx< (fx- h1 h0) 49152))))

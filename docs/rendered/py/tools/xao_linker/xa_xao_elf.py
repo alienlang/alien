@@ -1396,7 +1396,8 @@ def xal_pack_phdr_align(flags: int, off: int, vaddr: int, filesz: int, memsz: in
         ]
     )
 
-# Register packed definitions into the symbol map, preserving wire order and offset diagnostics.
+# Register packed definitions into the symbol map, preserving wire order and offset diagnostics; a COMDAT template
+# instance keeps its first definition (`xal-check-dup-syms` already verified every duplicate agrees).
 def xal_reg_defs_loop(defs_bin: str, pos: int, n: int, base_va: int, sec_len: int, obj_id: str, kind: str, sym_va: XalIntmap) -> list[Any]:
     if (pos >= n):
         return [sym_va, None]
@@ -1417,7 +1418,11 @@ def xal_reg_defs_loop(defs_bin: str, pos: int, n: int, base_va: int, sec_len: in
                     bytes_concat(["Object ", obj_id, ": ", kind, " ", sym_2, " offset ", str(def_off), " out of range"])
                 ]
             else:
-                return xal_reg_defs_loop(defs_bin, s1, n, base_va, sec_len, obj_id, kind, map_put(sym_va, sym_2, al_wrap((base_va + def_off))))
+                return xal_reg_defs_loop(defs_bin, s1, n, base_va, sec_len, obj_id, kind, (
+                    sym_va
+                    if (al_truthy(xal_comdat_sym_p(sym_2)) and (sym_2 in sym_va))
+                    else map_put(sym_va, sym_2, al_wrap((base_va + def_off)))
+                ))
 
 # Register a section's packed global definitions into the global symbol-to-VA map.
 def xal_reg_defs(defs_bin: str, base_va: int, sec_len: int, meta: list[Any], sym_va: XalIntmap):
@@ -2090,7 +2095,8 @@ def xal_has_xclo_sym(syms: XalStrlist) -> bool:
         else:
             return xal_has_xclo_sym(tail(syms))
 
-# Scan xclo-defs-bin in forward object order (last-defun-wins), inserting ONLY syms needed in need-map!
+# Scan xclo-defs-bin in forward object order (last-defun-wins, except first-wins for a COMDAT template instance),
+# inserting ONLY syms needed in need-map!
 def xal_scan_xclo_defs_loop(xbin: str, pos: int, n: int, cva: int, cdata_len: int, need_map: XalStrset, sym_va: XalIntmap) -> XalIntmap:
     if (pos >= n):
         return sym_va
@@ -2102,7 +2108,8 @@ def xal_scan_xclo_defs_loop(xbin: str, pos: int, n: int, cva: int, cdata_len: in
         s1 = al_wrap((s0 + slen))
         if ((off < 0) or (al_wrap((off + 16)) > cdata_len)):
             raise RuntimeError("xclo def offset out of range")
-        elif al_truthy(need_map.get(sym_2)):
+        elif (al_truthy(need_map.get(sym_2)) and
+            (not (al_truthy(xal_comdat_sym_p(sym_2)) and (sym_2 in sym_va)))):
             return xal_scan_xclo_defs_loop(xbin, s1, n, cva, cdata_len, need_map, map_put(sym_va, sym_2, al_wrap((cva + off))))
         else:
             return xal_scan_xclo_defs_loop(xbin, s1, n, cva, cdata_len, need_map, sym_va)
@@ -2911,9 +2918,11 @@ def xal_parse_rel_sym(sym_2: str):
         return None
 
 # Verify one candidate function name against global UNIQ_EXPORT masks and the caller's UNIQ_CHECKED set.
-def xal_check_one_uniq(kind: str, fn: str, oi: int, obj_uchk: XalIntmap, all_uexp: XalOwnermaskmap):
+def xal_check_one_uniq(kind: str, fn: str, oi: int, obj_uchk: XalIntmap, all_uexp: XalOwnermaskmap, own_uexp: XalIntmap):
     exp = all_uexp.get(fn)
     if (exp is None):
+        return None
+    elif ((string_find(fn, "__xat_", 0) >= 0) and (fn in own_uexp) and (not al_eq(kind, sym("clo")))):
         return None
     elif al_eq(kind, sym("clo")):
         return ("Link error: !unique function " + fn + " cannot escape as closure across .xao2")
@@ -2928,27 +2937,27 @@ def xal_check_one_uniq(kind: str, fn: str, oi: int, obj_uchk: XalIntmap, all_uex
         return None
 
 # Enforce that no !unique function escapes as a cross-unit closure and that every cross-unit caller matches UNIQ_EXPORT.
-def xal_check_obj_uniq_rels(rbin: str, pos: int, n: int, oi: int, obj_uchk: XalIntmap, all_uexp: XalOwnermaskmap):
+def xal_check_obj_uniq_rels(rbin: str, pos: int, n: int, oi: int, obj_uchk: XalIntmap, all_uexp: XalOwnermaskmap, own_uexp: XalIntmap):
     if (pos >= n):
         return None
     else:
         sym_2, npos = xal_read_str_at(rbin, pos)
         parsed = xal_parse_rel_sym(sym_2)
         if (parsed is None):
-            return xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
+            return xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp, own_uexp)
         else:
             kind = al_at(parsed, 0)
             raw = al_at(parsed, 1)
             alt = al_at(parsed, 2)
-            e1 = xal_check_one_uniq(kind, raw, oi, obj_uchk, all_uexp)
+            e1 = xal_check_one_uniq(kind, raw, oi, obj_uchk, all_uexp, own_uexp)
             if al_truthy(e1):
                 return e1
             else:
-                e2 = (xal_check_one_uniq(kind, alt, oi, obj_uchk, all_uexp) if al_truthy(alt) else None)
+                e2 = (xal_check_one_uniq(kind, alt, oi, obj_uchk, all_uexp, own_uexp) if al_truthy(alt) else None)
                 if al_truthy(e2):
                     return e2
                 else:
-                    return xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
+                    return xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp, own_uexp)
 
 # Verify !unique contract consistency for every object's external relocations.
 def xal_verify_uniq_links_loop(iobjs: list[XalIdxobjpair], all_uexp: XalOwnermaskmap):
@@ -2964,7 +2973,7 @@ def xal_verify_uniq_links_loop(iobjs: list[XalIdxobjpair], all_uexp: XalOwnermas
             return xal_verify_uniq_links_loop(tail(iobjs), all_uexp)
         else:
             obj_uchk = xal_unpack_u64_map(al_at(obj, 17))
-            err = xal_check_obj_uniq_rels(rbin, 0, rlen, oi, obj_uchk, all_uexp)
+            err = xal_check_obj_uniq_rels(rbin, 0, rlen, oi, obj_uchk, all_uexp, xal_unpack_u64_map(al_at(obj, 16)))
             if al_truthy(err):
                 return err
             else:
@@ -3002,12 +3011,14 @@ def xal_collect_cap_info(iobjs: list[XalIdxobjpair], all_cexp: XalUniqownermaskm
 # direct call (the callee flags any escape of it), so it needs neither EFF_ESCAPE nor !dyn, exactly as in a
 # whole-program build. An effectful closure taken without a CAP_CHECKED entry or EFF_ESCAPE flag is an unaccounted
 # escape and fails closed.
-def xal_check_one_cap(kind: str, fn: str, oi: int, obj_ee: bool, obj_cchk: XalIntmap, all_cexp: XalOwnermaskmap):
+def xal_check_one_cap(kind: str, fn: str, oi: int, obj_ee: bool, obj_cchk: XalIntmap, all_cexp: XalOwnermaskmap, own_cexp: XalIntmap):
     exp = all_cexp.get(fn)
     raw = obj_cchk.get(fn)
     if ((not (raw is None)) and (not al_truthy(xal_cchk_mask_valid_p(raw)))):
         return ("Link error: invalid CAP_CHECKED mask for " + fn)
     elif ((exp is None) or al_num_eq(head(exp), oi)):
+        return None
+    elif ((string_find(fn, "__xat_", 0) >= 0) and (fn in own_cexp)):
         return None
     else:
         cmask = tail(exp)
@@ -3020,27 +3031,31 @@ def xal_check_one_cap(kind: str, fn: str, oi: int, obj_ee: bool, obj_cchk: XalIn
             return ("Link error: cross-unit capability mismatch for " + fn)
 
 # Verify cross-unit capability masks and reject effectful closure escapes without !dyn.
-def xal_check_obj_cap_rels(rbin: str, pos: int, n: int, oi: int, obj_ee: bool, obj_cchk: XalIntmap, all_cexp: XalOwnermaskmap):
+def xal_check_obj_cap_rels(rbin: str, pos: int, n: int, oi: int, obj_ee: bool, obj_cchk: XalIntmap, all_cexp: XalOwnermaskmap, own_cexp: XalIntmap):
     if (pos >= n):
         return None
     else:
         sym_2, npos = xal_read_str_at(rbin, pos)
         parsed = xal_parse_rel_sym(sym_2)
         if (parsed is None):
-            return xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
+            return xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp, own_cexp)
         else:
             kind = al_at(parsed, 0)
             raw = al_at(parsed, 1)
             alt = al_at(parsed, 2)
-            e1 = xal_check_one_cap(kind, raw, oi, obj_ee, obj_cchk, all_cexp)
+            e1 = xal_check_one_cap(kind, raw, oi, obj_ee, obj_cchk, all_cexp, own_cexp)
             if al_truthy(e1):
                 return e1
             else:
-                e2 = (xal_check_one_cap(kind, alt, oi, obj_ee, obj_cchk, all_cexp) if al_truthy(alt) else None)
+                e2 = (
+                    xal_check_one_cap(kind, alt, oi, obj_ee, obj_cchk, all_cexp, own_cexp)
+                    if al_truthy(alt)
+                    else None
+                )
                 if al_truthy(e2):
                     return e2
                 else:
-                    return xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
+                    return xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp, own_cexp)
 
 # Verify capability contract consistency for every object's external relocations.
 def xal_verify_cap_links_loop(iobjs: list[XalIdxobjpair], all_cexp: XalOwnermaskmap):
@@ -3057,7 +3072,7 @@ def xal_verify_cap_links_loop(iobjs: list[XalIdxobjpair], all_cexp: XalOwnermask
         else:
             obj_ee = al_at(obj, 20)
             obj_cchk = xal_unpack_u64_map(al_at(obj, 19))
-            err = xal_check_obj_cap_rels(rbin, 0, rlen, oi, obj_ee, obj_cchk, all_cexp)
+            err = xal_check_obj_cap_rels(rbin, 0, rlen, oi, obj_ee, obj_cchk, all_cexp, xal_unpack_u64_map(al_at(obj, 18)))
             if al_truthy(err):
                 return err
             else:
@@ -3093,7 +3108,12 @@ def xal_link_xao_objects_with_thresh_staged(objs: XalVeclist, out_elf: str, bss_
             None,
             (bind_ok(is_a64(arch_err), xal_detect_arch(objs)))(
                 iobjs(xal_idx_list(objs, 0, None)),
-                fail_if(al_or(xal_verify_uniq_links(iobjs), lambda: xal_verify_cap_links(iobjs))),
+                fail_if(
+                    al_or(
+                        xal_check_dup_syms(iobjs),
+                        lambda: al_or(xal_verify_uniq_links(iobjs), lambda: xal_verify_cap_links(iobjs))
+                    )
+                ),
                 tlay(xal_p1_layout_text(iobjs, is_a64, veneer_thresh)),
                 fail_if(al_at(tlay, 12)),
                 toffs_map(al_at(tlay, 0)),

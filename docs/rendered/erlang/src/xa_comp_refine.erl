@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 89 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 104 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_ref_low/1, xa_ref_low2/1, xa_ref_prefix_p/2, xa_ref_binder_sym_p/1, xa_ref_bind_pred/3, xa_ref_conj_list/1, xa_ref_conj/2, xa_ref_type_head_p/2, xa_ref_preds_shape_p/1, xa_ref_param_head_p/1, xa_ref_base_ok_p/2, xa_ref_base_atomic_p/2, xa_ref_spec_kind/3, xa_ref_chk_spec/3, xa_ref_collect_tnames/2, xa_ref_hdr_tpset/1, xa_ref_fv_lim/0, xa_ref_fv_binder_head_p/1, xa_ref_fv_opaque_head_p/1, xa_ref_fv_literal_sym_p/1, xa_ref_fv_bnd_name/1, xa_ref_fv_add_names/2, xa_ref_fv_push_inits/3, xa_ref_fv_push_inits_seq/3, xa_ref_fv_push_body/3, xa_ref_fv_lam_body/1, xa_ref_fv_scan/4, xa_ref_fv_chk_preds/3, xa_ref_collect_refs/5, xa_ref_chain_loop/5, xa_ref_resolve_one/3, xa_ref_resolve_all/4, xa_ref_level_pred/2, xa_ref_levels_pred/3, xa_ref_alias_pred/3, xa_ref_type_pred/6, xa_ref_rw_binder/5, xa_ref_rw_binders/6, xa_ref_rw_ret/5, xa_ref_rw_ret_spec/5, xa_ref_rw_def/3, xa_ref_rw_struct/3, xa_ref_rw_variant/5, xa_ref_rw_vars/6, xa_ref_rw_data/3, xa_ref_rw_type_form/2, xa_ref_lam_guard/2, xa_ref_lam_params/5, xa_ref_lam_plist_p/1, xa_ref_lam_form_p/1, xa_ref_lam_ret_guard/2, xa_ref_lam_ret_pred/3, xa_ref_rw_lam/3, xa_ref_lam_fix/3, xa_ref_lam_eval/4, xa_ref_lam_cont/4, xa_ref_rw_lams/4, xa_ref_def_head_p/1, xa_ref_binders_refined_p/1, xa_ref_vars_refined_p/1, xa_ref_ret_refined_p/1, xa_ref_needs_top_p/1, xa_ref_lam_refined_p/1, xa_ref_needs_p/1, xa_ref_rw_top/4, xa_ref_names_alias_loop/3, xa_ref_self_hit_lvs/2, xa_ref_chk_no_self/2, xa_ref_rw_member_def/3, xa_ref_rw_members/4, xa_ref_refined_names/1, xa_ref_refined_names_loop/3, xa_ref_desugar/1, xa_ref_field_pred/1, xa_ref_field_tail_ok_p/1, xa_ref_mk_param/1, xa_ref_acc_ret/1, xa_ref_upd_param/2, xa_ref_type_nm/1, xa_ref_vecset_seal/2, xa_ref_union_mem_nm/2, xa_ref_seal_lim/0, xa_ref_union_parts/1, xa_ref_vecset_seal_stk/4, xa_ref_vecset_or_seal/3, xa_ta_sub_eff_tok/2, xa_ta_sub_eff_list/3, xa_ta_sub_eff/2, xa_parse_uint_str/3]).
+-export([xa_ref_low/1, xa_ref_low2/1, xa_ref_prefix_p/2, xa_ref_binder_sym_p/1, xa_ref_bind_pred/3, xa_ref_conj_list/1, xa_ref_conj/2, xa_ref_type_head_p/2, xa_ref_preds_shape_p/1, xa_ref_param_head_p/1, xa_ref_base_ok_p/2, xa_ref_base_atomic_p/2, xa_ref_spec_kind/3, xa_ref_chk_spec/3, xa_ref_collect_tnames/2, xa_ref_hdr_tpset/1, xa_ref_fv_lim/0, xa_ref_fv_binder_head_p/1, xa_ref_fv_opaque_head_p/1, xa_ref_fv_literal_sym_p/1, xa_ref_fv_bnd_name/1, xa_ref_fv_add_names/2, xa_ref_fv_push_inits/3, xa_ref_fv_push_inits_seq/3, xa_ref_fv_push_body/3, xa_ref_fv_lam_body/1, xa_ref_fv_scan/4, xa_ref_fv_chk_preds/3, xa_ref_collect_refs/5, xa_ref_chain_loop/5, xa_ref_resolve_one/3, xa_ref_resolve_all/4, xa_ref_level_pred/2, xa_ref_levels_pred/3, xa_ref_alias_pred/3, xa_ref_unwrap_opt/2, xa_ref_rewrap_opt/2, xa_ref_type_pred_base/6, xa_ref_type_pred/6, xa_ref_rw_binder/5, xa_ref_rw_binders/6, xa_ref_rw_ret/5, xa_ref_rw_ret_spec/5, xa_ref_rw_values_slots/8, xa_ref_values_ret_p/1, xa_ref_rw_def/3, xa_ref_rw_struct/3, xa_ref_rw_variant/5, xa_ref_rw_vars/6, xa_ref_rw_data/3, xa_ref_rw_type_form/2, xa_ref_lam_guard/2, xa_ref_lam_params/5, xa_ref_lam_plist_p/1, xa_ref_lam_form_p/1, xa_ref_lam_ret_guard/2, xa_ref_lam_ret_pred/3, xa_ref_rw_lam/3, xa_ref_mk_assert/3, xa_ref_rw_let_bnds/6, xa_ref_fold_letstar/4, xa_ref_rw_let_form/4, xa_ref_rw_bind_vars/6, xa_ref_rw_bind_form/4, xa_ref_lam_fix/3, xa_ref_lam_eval/4, xa_ref_lam_cont/4, xa_ref_rw_lams/4, xa_ref_def_head_p/1, xa_ref_binders_refined_p/1, xa_ref_vars_refined_p/1, xa_ref_ret_refined_p/1, xa_ref_needs_top_p/1, xa_ref_lam_refined_p/1, xa_ref_needs_p/1, xa_ref_rw_top/4, xa_ref_names_alias_loop/3, xa_ref_self_hit_lvs/2, xa_ref_chk_no_self/2, xa_ref_rw_member_def/3, xa_ref_rw_members/4, xa_ref_refined_names/1, xa_ref_refined_names_loop/3, xa_ref_desugar/1, xa_ref_field_pred/1, xa_ref_field_tail_ok_p/1, xa_ref_mk_param/1, xa_ref_acc_ret/1, xa_ref_upd_param/2, xa_ref_type_nm/1, xa_ref_vecset_seal/2, xa_ref_union_mem_nm/2, xa_ref_seal_lim/0, xa_ref_union_parts/1, xa_ref_vecset_seal_stk/4, xa_ref_vecset_or_seal/3, xa_ta_sub_eff_tok/2, xa_ta_sub_eff_list/3, xa_ta_sub_eff/2, xa_ref_has_assert_p/1, xa_ref_lower_assert_ev/3, xa_ref_lower_assert_cont/3, xa_ref_lower_asserts/2, xa_parse_uint_str/3]).
 
 %% Lowercased print name of a symbol, the spelling every declaration table in the compiler is keyed by.
 xa_ref_low(X) ->
@@ -562,9 +562,27 @@ xa_ref_alias_pred(Nm, To, Rtab) ->
         false -> xa_ref_levels_pred(Lvs, To, nil)
     end.
 
-%% Splits a type annotation into `(base-type . predicate-for-target)`, handling a refined alias name, an inline
-%% refinement spec, and an inline spec stacked on a refined alias; nil when nothing is refined.
-xa_ref_type_pred(Rawt, To, Rtab, Tnames, Tpset, Ctx) ->
+%% Peels outer nullable `(? ...)` wrappers off `rawt`, returning `(inner . depth)` tail-recursively.
+xa_ref_unwrap_opt(Rawt, Depth) ->
+    case ((is_list(Rawt) andalso Rawt =/= []) andalso
+        al_truthy(xa_proper_list_p(Rawt)) andalso
+        (xa_list_len(Rawt) =:= 2) andalso
+        is_atom(al_car(Rawt)) andalso
+        (xa_ref_low(al_car(Rawt)) =:= "?")) of
+        true -> xa_ref_unwrap_opt(al_nth(1, Rawt), (Depth + 1));
+        false -> al_cons(Rawt, Depth)
+    end.
+
+%% Re-applies `depth` nullable `(? ...)` type wrappers around `base` tail-recursively.
+xa_ref_rewrap_opt(Base, Depth) ->
+    case (Depth =< 0) of
+        true -> Base;
+        false -> xa_ref_rewrap_opt(['?', Base], (Depth - 1))
+    end.
+
+%% Splits a non-nullable type annotation into `(base-type . predicate-for-target)`, handling a refined alias
+%% name, an inline refinement spec, and an inline spec stacked on a refined alias; nil when unrefined.
+xa_ref_type_pred_base(Rawt, To, Rtab, Tnames, Tpset, Ctx) ->
     case (is_atom(Rawt) andalso (not (Rawt =:= nil orelse Rawt =:= []))) of
         true -> P = xa_ref_alias_pred(xa_ref_low(Rawt), To, Rtab),
         case (P =:= nil orelse P =:= []) of
@@ -583,6 +601,19 @@ xa_ref_type_pred(Rawt, To, Rtab, Tnames, Tpset, Ctx) ->
                     false -> nil
                 end,
                 al_cons(Base, xa_ref_conj(Outer, Inner))
+        end
+    end.
+
+%% Splits a type annotation into `(base-type . predicate-for-target)`, including nullable `(? T)` wrappers
+%% whose predicate is guarded by `(if (null to) t <pred>)`; nil when unrefined.
+xa_ref_type_pred(Rawt, To, Rtab, Tnames, Tpset, Ctx) ->
+    Uw = xa_ref_unwrap_opt(Rawt, 0),
+    R = xa_ref_type_pred_base(al_car(Uw), To, Rtab, Tnames, Tpset, Ctx),
+    case (R =:= nil orelse R =:= []) of
+        true -> nil;
+        false -> case (al_cdr(Uw) > 0) of
+            true -> [xa_ref_rewrap_opt(al_car(R), al_cdr(Uw)) | ['if', [null, To], true, al_cdr(R)]];
+            false -> R
         end
     end.
 
@@ -625,8 +656,8 @@ xa_ref_rw_binders(Ps, Rtab, Tnames, Tpset, Ctx, Acc) ->
         end
     end.
 
-%% Rewrites a `->` return annotation so a refined return type becomes the `(T pred)` refinement the contract
-%% lowering already turns into an `ensures` over `result`.
+%% Rewrites a `->` return annotation so a refined return type (including nullable `(? Port)`) becomes the
+%% `(T pred)` refinement the contract lowering already turns into an `ensures` over `result`.
 xa_ref_rw_ret(Rawret, Rtab, Tnames, Tpset, Ctx) ->
     case (is_atom(Rawret) andalso (not (Rawret =:= nil orelse Rawret =:= []))) of
         true -> P = xa_ref_alias_pred(xa_ref_low(Rawret), result, Rtab),
@@ -636,12 +667,11 @@ xa_ref_rw_ret(Rawret, Rtab, Tnames, Tpset, Ctx) ->
         end;
         false -> case ((is_list(Rawret) andalso Rawret =/= []) andalso
             al_truthy(xa_proper_list_p(Rawret)) andalso
-            (xa_list_len(Rawret) =:= 2) andalso
-            is_atom(al_car(Rawret))) of
-            true -> P_1 = xa_ref_alias_pred(xa_ref_low(al_car(Rawret)), result, Rtab),
-            case (P_1 =:= nil orelse P_1 =:= []) of
+            (xa_list_len(Rawret) =:= 2)) of
+            true -> R = xa_ref_type_pred(al_car(Rawret), result, Rtab, Tnames, Tpset, Ctx),
+            case (R =:= nil orelse R =:= []) of
                 true -> xa_ref_rw_ret_spec(Rawret, Rtab, Tnames, Tpset, Ctx);
-                false -> [al_car(Rawret), xa_ref_conj(P_1, al_nth(1, Rawret))]
+                false -> [al_car(R), xa_ref_conj(al_cdr(R), al_nth(1, Rawret))]
             end;
             false -> xa_ref_rw_ret_spec(Rawret, Rtab, Tnames, Tpset, Ctx)
         end
@@ -655,8 +685,59 @@ xa_ref_rw_ret_spec(Rawret, Rtab, Tnames, Tpset, Ctx) ->
         false -> [al_car(R), al_cdr(R)]
     end.
 
-%% Rewrites one `def` / `def-` / `defun` / `defun-local`: parameter refinements and the return refinement, with
-%% the capability annotation and body left exactly as written.
+%% Rewrites each slot of a `-> (values T0 T1 ...)` return type into `(base-values . ensures-forms)`, binding
+%% slot `idx` to `result` / `__xa_cr<idx>` to match `xa-contract-result-names`.
+xa_ref_rw_values_slots(Slots, Idx, Rtab, Tnames, Tpset, Ctx, Bacc, Eacc) ->
+    case al_null((is_list(Slots) andalso Slots =/= [])) of
+        true -> al_cons(al_cons(values, lists:reverse(Bacc)), lists:reverse(Eacc));
+        false ->
+            Rsym = case (Idx =:= 0) of
+                true -> result;
+                false -> al_sym(("__xa_cr" ++ al_str(Idx)))
+            end,
+            R = xa_ref_type_pred(al_car(Slots), Rsym, Rtab, Tnames, Tpset, Ctx),
+            case (R =:= nil orelse R =:= []) of
+                true ->
+                    xa_ref_rw_values_slots(
+                        al_cdr(Slots),
+                        (Idx + 1),
+                        Rtab,
+                        Tnames,
+                        Tpset,
+                        Ctx,
+                        al_cons(al_car(Slots), Bacc),
+                        Eacc
+                    );
+                false ->
+                    xa_ref_rw_values_slots(
+                        al_cdr(Slots),
+                        (Idx + 1),
+                        Rtab,
+                        Tnames,
+                        Tpset,
+                        Ctx,
+                        al_cons(al_car(R), Bacc),
+                        al_cons([ensures, al_cdr(R)], Eacc)
+                    )
+            end
+    end.
+
+%% True when `rawret` is a multi-value `(values T0 ...)` return annotation.
+xa_ref_values_ret_p(Rawret) ->
+    case (is_list(Rawret) andalso Rawret =/= []) of
+        true ->
+            case al_truthy(xa_proper_list_p(Rawret)) of
+                true ->
+                    ((xa_list_len(Rawret) >= 2) andalso
+                        is_atom(al_car(Rawret)) andalso
+                        (xa_ref_low(al_car(Rawret)) =:= "values"));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Rewrites one `def` / `def-` / `defun` / `defun-local`: parameter refinements and the return refinement
+%% (including `(? Port)` and multi-value `(values Port ...)` slots), leaving capabilities and body intact.
 xa_ref_rw_def(F, Rtab, Tnames) ->
     Hdr = al_nth(1, F),
     Tps = case (is_list(Hdr) andalso Hdr =/= []) of
@@ -668,13 +749,29 @@ xa_ref_rw_def(F, Rtab, Tnames) ->
     Nps = xa_ref_rw_binders(al_nth(2, F), Rtab, Tnames, Tpset, Ctx, nil),
     Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
     Hasret = al_nth(0, Sig),
-    Nret = case al_truthy(Hasret) of
-        true -> xa_ref_rw_ret(al_nth(1, Sig), Rtab, Tnames, Tpset, Ctx);
+    Rawret = case al_truthy(Hasret) of
+        true -> al_nth(1, Sig);
         false -> nil
     end,
-    Withcap = case al_truthy(al_nth(2, Sig)) of
-        true -> al_cons(al_nth(3, Sig), al_nth(4, Sig));
+    Isvals = case al_truthy(Hasret) of true -> xa_ref_values_ret_p(Rawret); false -> nil end,
+    Vr = case al_truthy(Isvals) of
+        true -> xa_ref_rw_values_slots(al_cdr(Rawret), 0, Rtab, Tnames, Tpset, Ctx, nil, nil);
+        false -> nil
+    end,
+    Nret = case al_truthy(Isvals) of
+        true -> al_car(Vr);
+        false -> case al_truthy(Hasret) of
+            true -> xa_ref_rw_ret(Rawret, Rtab, Tnames, Tpset, Ctx);
+            false -> nil
+        end
+    end,
+    Body = case (al_truthy(Isvals) andalso (not al_null(al_cdr(Vr)))) of
+        true -> xa_append_fast(al_cdr(Vr), al_nth(4, Sig));
         false -> al_nth(4, Sig)
+    end,
+    Withcap = case al_truthy(al_nth(2, Sig)) of
+        true -> al_cons(al_nth(3, Sig), Body);
+        false -> Body
     end,
     Nrest = case al_truthy(Hasret) of
         true -> ['->' | al_cons(Nret, Withcap)];
@@ -889,19 +986,166 @@ xa_ref_rw_lam(X, Rtab, Tnames) ->
             [al_car(X) | al_cons(al_car(R), Tail)]
     end.
 
-%% Rewrites a rebuilt node when it turned out to be a `lambda`, after its own children are done, so a guard
-%% this pass synthesizes is never walked again.
+%% Builds one contract-assertion marker for a refined `let`/`let*`/`bind` binder, lowered to an `if`/`__xa_contract_fail`
+%% check under `--check-contracts` and erased to `nil` otherwise.
+xa_ref_mk_assert(Pred, Who, Nm) ->
+    [
+        '__xa_contract_assert',
+        Pred,
+        ("Contract violation: " ++ (Who ++ (" binder " ++ (al_str(Nm) ++ " failed refinement check"))))
+    ].
+
+%% Rewrites one parallel `let`/`par-let` binding list, checking each refined binding inside its own initializer
+%% expression `(let (((nm Base) init)) (__xa_contract_assert ...) nm)` so parallel sibling bindings cannot
+%% capture top-level function calls in the refinement predicate. Returns `(rewritten-bnds . changed-p)`.
+xa_ref_rw_let_bnds(Bnds, Who, Rtab, Tnames, Bacc, Chg) ->
+    case al_null((is_list(Bnds) andalso Bnds =/= [])) of
+        true -> al_cons(lists:reverse(Bacc), Chg);
+        false ->
+            B = al_car(Bnds),
+            case ((is_list(B) andalso B =/= []) andalso
+                al_truthy(xa_proper_list_p(B)) andalso
+                (xa_list_len(B) =:= 2) andalso
+                al_pairp(al_car(B)) andalso
+                al_truthy(xa_proper_list_p(al_car(B))) andalso
+                (xa_list_len(al_car(B)) =:= 2) andalso
+                is_atom(al_car(al_car(B))) andalso
+                (not al_null(al_car(al_car(B))))) of
+                true ->
+                    Nm = al_car(al_car(B)),
+                    R = xa_ref_type_pred(al_nth(1, al_car(B)), Nm, Rtab, Tnames, nil, Who),
+                    case (R =:= nil orelse R =:= []) of
+                        true -> xa_ref_rw_let_bnds(al_cdr(Bnds), Who, Rtab, Tnames, al_cons(B, Bacc), Chg);
+                        false ->
+                            Wrapped = ['let', [[[Nm, al_car(R)], al_nth(1, B)]], xa_ref_mk_assert(al_cdr(R), Who, Nm), Nm],
+                            xa_ref_rw_let_bnds(al_cdr(Bnds), Who, Rtab, Tnames, al_cons([[Nm, al_car(R)], Wrapped], Bacc), true)
+                    end;
+                false -> xa_ref_rw_let_bnds(al_cdr(Bnds), Who, Rtab, Tnames, al_cons(B, Bacc), Chg)
+            end
+    end.
+
+%% Wraps sequential `let*` bindings from right to left so each refined binder's assertion runs immediately after
+%% its own binding, before any subsequent initializer can read it.
+xa_ref_fold_letstar(Rbnds, Body, Rtab, Tnames) ->
+    case (Rbnds =:= nil orelse Rbnds =:= []) of
+        true -> Body;
+        false ->
+            B = al_car(Rbnds),
+            G = case ((is_list(B) andalso B =/= []) andalso
+                al_truthy(xa_proper_list_p(B)) andalso
+                (xa_list_len(B) =:= 2) andalso
+                al_pairp(al_car(B)) andalso
+                al_truthy(xa_proper_list_p(al_car(B))) andalso
+                (xa_list_len(al_car(B)) =:= 2) andalso
+                is_atom(al_car(al_car(B))) andalso
+                (not al_null(al_car(al_car(B))))) of
+                true ->
+                    Nm = al_car(al_car(B)),
+                    R = xa_ref_type_pred(al_nth(1, al_car(B)), Nm, Rtab, Tnames, nil, "let*"),
+                    case (R =:= nil orelse R =:= []) of
+                        true -> nil;
+                        false -> al_cons([[Nm, al_car(R)], al_nth(1, B)], xa_ref_mk_assert(al_cdr(R), "let*", Nm))
+                    end;
+                false -> nil
+            end,
+            Nb = case (G =:= nil orelse G =:= []) of
+                true -> B;
+                false -> al_car(G)
+            end,
+            Nbody = case (G =:= nil orelse G =:= []) of
+                true -> [['let' | al_cons([Nb], Body)]];
+                false -> [['let' | [[Nb] | al_cons(al_cdr(G), Body)]]]
+            end,
+            xa_ref_fold_letstar(al_cdr(Rbnds), Nbody, Rtab, Tnames)
+    end.
+
+%% Rewrites a `let`, `let*`, or `par-let` form whose typed binders carry refinements, leaving unrefined forms verbatim.
+xa_ref_rw_let_form(Node, Hn, Rtab, Tnames) ->
+    case (al_null(xa_proper_list_p(Node)) orelse
+        (xa_list_len(Node) < 3) orelse
+        al_null(al_pairp(al_nth(1, Node))) orelse
+        al_null(xa_proper_list_p(al_nth(1, Node)))) of
+        true -> Node;
+        false ->
+            R = xa_ref_rw_let_bnds(al_nth(1, Node), Hn, Rtab, Tnames, nil, nil),
+            case al_null(al_cdr(R)) of
+                true -> Node;
+                false -> case (Hn =:= "let*") of
+                    true -> al_car(xa_ref_fold_letstar(lists:reverse(al_nth(1, Node)), al_cdr(al_cdr(Node)), Rtab, Tnames));
+                    false -> [al_car(Node) | al_cons(al_car(R), al_cdr(al_cdr(Node)))]
+                end
+            end
+    end.
+
+%% Rewrites a `bind`/`mv-let` binder list, returning `(rewritten-vars . guards)`.
+xa_ref_rw_bind_vars(Vars, Who, Rtab, Tnames, Vacc, Gacc) ->
+    case al_null((is_list(Vars) andalso Vars =/= [])) of
+        true -> al_cons(lists:reverse(Vacc), lists:reverse(Gacc));
+        false ->
+            V = al_car(Vars),
+            case ((is_list(V) andalso V =/= []) andalso
+                al_truthy(xa_proper_list_p(V)) andalso
+                (xa_list_len(V) =:= 2) andalso
+                is_atom(al_car(V)) andalso
+                (not al_null(al_car(V)))) of
+                true ->
+                    Nm = al_car(V),
+                    R = xa_ref_type_pred(al_nth(1, V), Nm, Rtab, Tnames, nil, Who),
+                    case (R =:= nil orelse R =:= []) of
+                        true -> xa_ref_rw_bind_vars(al_cdr(Vars), Who, Rtab, Tnames, al_cons(V, Vacc), Gacc);
+                        false ->
+                            xa_ref_rw_bind_vars(
+                                al_cdr(Vars),
+                                Who,
+                                Rtab,
+                                Tnames,
+                                al_cons([Nm, al_car(R)], Vacc),
+                                al_cons(xa_ref_mk_assert(al_cdr(R), Who, Nm), Gacc)
+                            )
+                    end;
+                false -> xa_ref_rw_bind_vars(al_cdr(Vars), Who, Rtab, Tnames, al_cons(V, Vacc), Gacc)
+            end
+    end.
+
+%% Rewrites a `bind` or `mv-let` form whose typed binders carry refinements, leaving unrefined forms verbatim.
+xa_ref_rw_bind_form(Node, Hn, Rtab, Tnames) ->
+    case (al_null(xa_proper_list_p(Node)) orelse
+        (xa_list_len(Node) < 4) orelse
+        al_null(al_pairp(al_nth(1, Node))) orelse
+        al_null(xa_proper_list_p(al_nth(1, Node)))) of
+        true -> Node;
+        false ->
+            R = xa_ref_rw_bind_vars(al_nth(1, Node), Hn, Rtab, Tnames, nil, nil),
+            case al_null(al_cdr(R)) of
+                true -> Node;
+                false -> [al_car(Node) | [al_car(R) | al_cons(al_nth(2, Node), xa_append_fast(al_cdr(R), al_cdr(al_cdr(al_cdr(Node)))))]]
+            end
+    end.
+
+%% Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`bind`/`mv-let`, after its
+%% own children are done, so guards this pass synthesizes are never walked again.
 xa_ref_lam_fix(Node, Rtab, Tnames) ->
     case al_truthy(xa_ref_lam_form_p(Node)) of
         true -> xa_ref_rw_lam(Node, Rtab, Tnames);
-        false -> Node
+        false -> case ((is_list(Node) andalso Node =/= []) andalso is_atom(al_car(Node))) of
+            true -> Hn = xa_ref_low(al_car(Node)),
+            case al_truthy(xa_str_in(Hn, "let", "let*", "par-let")) of
+                true -> xa_ref_rw_let_form(Node, Hn, Rtab, Tnames);
+                false -> case al_truthy(xa_str_in(Hn, "bind", "mv-let")) of
+                    true -> xa_ref_rw_bind_form(Node, Hn, Rtab, Tnames);
+                    false -> Node
+                end
+            end;
+            false -> Node
+        end
     end.
 
-%% Explicit-stack post-order walk rewriting every `lambda` reachable in an expression tree, skipping quoted data.
+%% Explicit-stack post-order walk rewriting every `lambda` and refined `let`/`bind` reachable in an expression
+%% tree, skipping quoted and quasiquoted data/templates.
 xa_ref_lam_eval(X, Rtab, Tnames, Kstk) ->
     case al_null((is_list(X) andalso X =/= [])) of
         true -> xa_ref_lam_cont(X, Rtab, Tnames, Kstk);
-        false -> case (is_atom(al_car(X)) andalso (xa_ref_low(al_car(X)) =:= "quote")) of
+        false -> case (is_atom(al_car(X)) andalso al_truthy(xa_str_in(xa_ref_low(al_car(X)), "quote", "quasiquote"))) of
             true -> xa_ref_lam_cont(X, Rtab, Tnames, Kstk);
             false -> xa_ref_lam_eval(al_car(X), Rtab, Tnames, al_cons([0, al_cdr(X)], Kstk))
         end
@@ -1029,7 +1273,7 @@ xa_ref_lam_refined_p(Stk) ->
             false -> X = al_car(Stk),
             Rem = al_cdr(Stk),
             Hs = xa_ref_low2(al_car(X)),
-            case (Hs =:= "quote") of
+            case al_truthy(xa_str_in(Hs, "quote", "quasiquote")) of
                 true -> xa_ref_lam_refined_p(Rem);
                 false -> case ((Hs =:= "lambda") andalso
                     al_pairp(al_cdr(X)) andalso
@@ -1148,41 +1392,57 @@ xa_ref_rw_member_def(F, Rtab, Tnames) ->
     Ctx = (xa_ref_low(al_car(F)) ++ (" " ++ al_str(xa_def_hdr_name(Hdr)))),
     Nps = xa_ref_rw_binders(al_nth(2, F), Rtab, Tnames, Tpset, Ctx, nil),
     Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
-    Rawret = case al_truthy(al_nth(0, Sig)) of
+    Hasret = al_nth(0, Sig),
+    Rawret = case al_truthy(Hasret) of
         true -> al_nth(1, Sig);
         false -> nil
     end,
-    Nr = case al_truthy(al_nth(0, Sig)) of
+    Isvals = case al_truthy(Hasret) of true -> xa_ref_values_ret_p(Rawret); false -> nil end,
+    Vr = case al_truthy(Isvals) of
+        true -> xa_ref_rw_values_slots(al_cdr(Rawret), 0, Rtab, Tnames, Tpset, Ctx, nil, nil);
+        false -> nil
+    end,
+    Nr = case (al_truthy(Hasret) andalso (Isvals =:= nil orelse Isvals =:= [])) of
         true -> xa_ref_rw_ret(Rawret, Rtab, Tnames, Tpset, Ctx);
         false -> nil
     end,
-    Refined = case al_truthy(al_nth(0, Sig)) of
+    Refined = case al_truthy(Hasret) of
         true ->
-            case al_null((Nr =:= Rawret)) of
+            case (Isvals =:= nil orelse Isvals =:= []) of
                 true ->
-                    case (is_list(Nr) andalso Nr =/= []) of
+                    case al_null((Nr =:= Rawret)) of
                         true ->
-                            case al_truthy(xa_proper_list_p(Nr)) of true -> (xa_list_len(Nr) =:= 2); false -> nil end;
+                            case (is_list(Nr) andalso Nr =/= []) of
+                                true ->
+                                    case al_truthy(xa_proper_list_p(Nr)) of true -> (xa_list_len(Nr) =:= 2); false -> nil end;
+                                false -> nil
+                            end;
                         false -> nil
                     end;
                 false -> nil
             end;
         false -> nil
     end,
-    Body = case al_truthy(Refined) of
-        true -> al_cons([ensures, al_nth(1, Nr)], al_nth(4, Sig));
-        false -> al_nth(4, Sig)
+    Body = case (al_truthy(Isvals) andalso (not al_null(al_cdr(Vr)))) of
+        true -> xa_append_fast(al_cdr(Vr), al_nth(4, Sig));
+        false -> case al_truthy(Refined) of
+            true -> al_cons([ensures, al_nth(1, Nr)], al_nth(4, Sig));
+            false -> al_nth(4, Sig)
+        end
     end,
     Withcap = case al_truthy(al_nth(2, Sig)) of
         true -> al_cons(al_nth(3, Sig), Body);
         false -> Body
     end,
-    Nrest = case al_truthy(al_nth(0, Sig)) of
-        true ->
-            ['->' | al_cons(case al_truthy(Refined) of
-    true -> al_car(Nr);
-    false -> Rawret
-end, Withcap)];
+    Nret = case al_truthy(Isvals) of
+        true -> al_car(Vr);
+        false -> case al_truthy(Refined) of
+            true -> al_car(Nr);
+            false -> Rawret
+        end
+    end,
+    Nrest = case al_truthy(Hasret) of
+        true -> ['->' | al_cons(Nret, Withcap)];
         false -> Withcap
     end,
     [al_car(F) | [Hdr | al_cons(Nps, Nrest)]].
@@ -1423,6 +1683,68 @@ xa_ta_sub_eff(Eff, Submap) ->
             end
     end.
 
+%% Fast pre-scan checking whether an expression tree contains any `__xa_contract_assert` marker.
+xa_ref_has_assert_p(Stk) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false -> case al_null(al_pairp(al_car(Stk))) of
+            true -> xa_ref_has_assert_p(al_cdr(Stk));
+            false -> X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case (is_atom(al_car(X)) andalso al_truthy(xa_str_in(xa_ref_low(al_car(X)), "quote", "quasiquote"))) of
+                true -> xa_ref_has_assert_p(Rem);
+                false -> case (is_atom(al_car(X)) andalso (al_str(al_car(X)) =:= "__xa_contract_assert")) of
+                    true -> true;
+                    false -> xa_ref_has_assert_p([al_car(X) | al_cons(al_cdr(X), Rem)])
+                end
+            end
+        end
+    end.
+
+%% Explicit-stack post-order walk lowering every `(__xa_contract_assert pred msg)` marker to an active
+%% `(if pred nil (__xa_contract_fail msg))` check when `check-p` is non-nil, or erasing it to `nil` otherwise.
+xa_ref_lower_assert_ev(X, CheckP, Kstk) ->
+    case al_null((is_list(X) andalso X =/= [])) of
+        true -> xa_ref_lower_assert_cont(X, CheckP, Kstk);
+        false -> case (is_atom(al_car(X)) andalso al_truthy(xa_str_in(xa_ref_low(al_car(X)), "quote", "quasiquote"))) of
+            true -> xa_ref_lower_assert_cont(X, CheckP, Kstk);
+            false -> xa_ref_lower_assert_ev(al_car(X), CheckP, al_cons([0, al_cdr(X)], Kstk))
+        end
+    end.
+
+%% Continuation machine of `xa-ref-lower-assert-ev`, rewriting completed `__xa_contract_assert` nodes.
+xa_ref_lower_assert_cont(Val, CheckP, Kstk) ->
+    case (Kstk =:= nil orelse Kstk =:= []) of
+        true -> Val;
+        false ->
+            Fr = al_car(Kstk),
+            Rem = al_cdr(Kstk),
+            case (al_car(Fr) =:= 0) of
+                true -> xa_ref_lower_assert_ev(al_nth(1, Fr), CheckP, al_cons([1, Val], Rem));
+                false ->
+                    Node = al_cons(al_nth(1, Fr), Val),
+                    Out = case (is_atom(al_car(Node)) andalso
+                        (al_str(al_car(Node)) =:= "__xa_contract_assert") andalso
+                        al_pairp(al_cdr(Node)) andalso
+                        al_pairp(al_cdr(al_cdr(Node)))) of
+                        true ->
+                            case al_truthy(CheckP) of
+                                true -> ['if', al_nth(1, Node), nil, ['__xa_contract_fail', al_nth(2, Node)]];
+                                false -> nil
+                            end;
+                        false -> Node
+                    end,
+                    xa_ref_lower_assert_cont(Out, CheckP, Rem)
+            end
+    end.
+
+%% Entry point lowering `__xa_contract_assert` markers inside `x` only when the fast pre-scan finds one.
+xa_ref_lower_asserts(X, CheckP) ->
+    case al_truthy(xa_ref_has_assert_p([X])) of
+        true -> xa_ref_lower_assert_ev(X, CheckP, nil);
+        false -> X
+    end.
+
 %% Parses a decimal non-negative integer string `s` starting at `idx`, returning the integer value.
 xa_parse_uint_str(S, Idx, Acc) ->
     case (Idx >= al_len(S)) of
@@ -1481,6 +1803,9 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_sym(S) when is_list(S) -> list_to_atom(S);
+al_sym(A) when is_atom(A) -> A.
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

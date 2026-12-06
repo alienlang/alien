@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 134 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 135 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -973,7 +973,7 @@ func xaAirLUniqSymBase(e any, env any, st any) any {
 func xaAirLUniqFreshBase(bn any, argc any) any {
 	if ((argc == 1) && alEqual(bn, "strbuf-new")) {
 		return "strbuf"
-	} else if alEqual(bn, "vec") {
+	} else if (alEqual(bn, "vec") || ((argc == 2) && alEqual(bn, "vec-make"))) {
 		return "vec"
 	} else if ((alEqual(bn, "make-map") || alEqual(bn, "map")) && (argc == 0)) {
 		return "map"
@@ -1080,11 +1080,50 @@ func xaAirLUniqExprBase(e any, env any, st any) any {
 				return fp
 			} else if (ui >= 0) {
 				return xaAirLUniqExprBase(nth(ui, args), env, st)
+			} else if alTruthy(xaAirLApplyVecP(bn, args, env, st)) {
+				return "vec"
 			} else {
 				return nil
 			}
 		}
 	}
+}
+
+// `(apply vec ...)` calling the builtin `vec` (its `__xa_b_vec` alias, or a bare `vec` no binding or module function
+// shadows): rt_b_apply then always returns a freshly allocated vector, matching xa-uq-apply-vec-p.
+func xaAirLApplyVecP(bn any, args any, env any, st any) any {
+	return alAnd(
+		alEqual(bn, "apply"),
+		func() any {
+			return alAnd(
+				pairp(args),
+				func() any {
+					return alAnd(
+						pairp(alTail(args)),
+						func() any {
+							return alAnd(
+								symbolp(alHead(args)),
+								func() any {
+									return alAnd(
+										(!(alHead(args) == nil)),
+										func() any {
+											return func() any {
+												fnm := symbolToString(alHead(args))
+												return (alEqual(fnm, "__xa_b_vec") ||
+													(alEqual(fnm, "vec") &&
+														(!(alTruthy(xaSbHasP(fnm, env)))) &&
+														(!(alTruthy(xaSbHasP(fnm, xaAirLStFnsigs(st)))))))
+											}()
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Container kind a direct call of module function `hn` returns uniquely: its declared `!T` return base in the

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 113 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 114 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2242,10 +2242,14 @@ export function xaBeA64NormTermBjoin(term: unknown, bjoinM: unknown): unknown {
   }
 }
 
-/** Check whether a sub-word `l.load*`/`l.loadx` immediately followed by a single-use `l.zext` can fuse into one zero-extending load. */
-export function xaBeA64FusibleLoadZextP(ins0: unknown, ins1: unknown, useCntM: unknown): unknown {
+/**
+ * Classify a sub-word `l.load*`/`l.loadx` immediately followed by a single-use `l.zext`/`l.sext` as `'zext`
+ * (zero-extending load) or `'sext` (sign-extending `ldrsb`/`ldrsh`/`ldrsw` load), else nil.
+ */
+export function xaBeA64FusibleLoadExtKind(ins0: unknown, ins1: unknown, useCntM: unknown): unknown {
   const op1 = al_str(xaAirInstOp(ins1));
-  if ((!(al_equal(op1, "l.zext")))) {
+  const ek = (al_equal(op1, "l.zext") ? sym("zext") : (al_equal(op1, "l.sext") ? sym("sext") : null));
+  if ((ek === null)) {
     return null;
   } else {
     const op0 = al_str(xaAirInstOp(ins0));
@@ -2272,13 +2276,12 @@ export function xaBeA64FusibleLoadZextP(ins0: unknown, ins1: unknown, useCntM: u
         const hasTy1 = (pairp(args1) && al_eq(xaAirVOpTag(head(args1)), sym("imm-type")));
         const src1 = (al_truthy(hasTy1) ? nth(1n, args1) : head(args1));
         const dty1 = al_str(xaAirVDstType(head(d1s)));
-        return (
-          al_equal(xaBeA64UseCntGet(useCntM, vname), 1n) &&
-          (
-            al_eq(xaAirVOpTag(src1), sym("var")) &&
-            (
-              al_equal(xaAirVOpArg1(src1), vname) &&
-              (
+        if ((al_equal(xaBeA64UseCntGet(useCntM, vname), 1n) &&
+          al_eq(xaAirVOpTag(src1), sym("var")) &&
+          al_equal(xaAirVOpArg1(src1), vname) &&
+          al_truthy((
+            al_eq(ek, sym("zext"))
+              ? (
                 (
                   al_equal(mty0, "i8") &&
                   (
@@ -2294,12 +2297,26 @@ export function xaBeA64FusibleLoadZextP(ins0: unknown, ins1: unknown, useCntM: u
                   (al_equal(mty0, "i32") && (al_equal(dty0, "i32") && al_equal(dty1, "i64")))
                 )
               )
-            )
-          )
-        );
+              : (
+                al_equal(mty0, dty0) &&
+                (
+                  al_equal(dty1, "i64") &&
+                  (al_equal(mty0, "i8") || (al_equal(mty0, "i16") || al_equal(mty0, "i32")))
+                )
+              )
+          )))) {
+          return ek;
+        } else {
+          return null;
+        }
       }
     }
   }
+}
+
+/** Check whether a sub-word `l.load*`/`l.loadx` immediately followed by a single-use `l.zext` can fuse into one zero-extending load. */
+export function xaBeA64FusibleLoadZextP(ins0: unknown, ins1: unknown, useCntM: unknown): unknown {
+  return al_eq(xaBeA64FusibleLoadExtKind(ins0, ins1, useCntM), sym("zext"));
 }
 
 /** Check whether an AIR type string represents a full 64-bit GPR value (`i64`, `val`, or `ptr`). */
@@ -2865,8 +2882,7 @@ function xaBeA64LowerBlkInstsOp(insts: unknown, i: unknown, n: unknown, bstart: 
       const locMap = al_at(ctx, 2n);
       const vmap = al_at(ctx, 3n);
       const fr = al_at(ctx, 4n);
-      if (((c21 === 122n) &&
-        al_equal(op1, "l.zext") &&
+      if (((((c21 === 122n) && al_equal(op1, "l.zext")) || ((c21 === 115n) && al_equal(op1, "l.sext"))) &&
         (c20 === 108n) &&
         (al_equal(op0, "l.load") ||
           al_equal(op0, "l.load.imm") ||
@@ -2874,19 +2890,20 @@ function xaBeA64LowerBlkInstsOp(insts: unknown, i: unknown, n: unknown, bstart: 
           al_equal(op0, "l.load.acq") ||
           al_equal(op0, "l.load.sc") ||
           al_equal(op0, "l.loadx")) &&
-        al_truthy(xaBeA64FusibleLoadZextP(ins, ins1, useCntM)))) {
+        (!(xaBeA64FusibleLoadExtKind(ins, ins1, useCntM) === null)))) {
+        const zextP = al_equal(op1, "l.zext");
         const zd0 = head(xaAirInstDsts(ins1));
         const zd0Xloc = xaBeA64VregLoc(xaAirVDstName(zd0), locMap, vmap, fr);
         const dty0 = xaAirVDstType(head(xaAirInstDsts(ins)));
         const st1 = (
           al_equal(op0, "l.loadx")
-            ? xaBeA64EmitLoadxEx(zd0Xloc, xaAirInstArgs(ins), dty0, true, locMap, vmap, fr, al_at(ctx, 1n), st)
+            ? xaBeA64EmitLoadxEx(zd0Xloc, xaAirInstArgs(ins), dty0, zextP, locMap, vmap, fr, al_at(ctx, 1n), st)
             : xaBeA64EmitLoadEx(
               zd0Xloc,
               xaAirInstArgs(ins),
               dty0,
               (al_equal(op0, "l.load.acq") || al_equal(op0, "l.load.sc")),
-              true,
+              zextP,
               locMap,
               vmap,
               fr,
@@ -3127,11 +3144,24 @@ export function xaBeA64PartitionColdOrderEx(ord: unknown, blks: unknown, bjoinM:
   } else {
     const bid = head(ord);
     const blk = xaAirVBlkAt(blks, bid);
+    const top = xaAirInstOp(xaAirBlkTerm(blk));
     const coldP = (
       (!(bid === 0n))
         ? al_or(
           (pairp(xaAirBlkAttrs(blk)) ? xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") : null),
-          () => (al_bool((!(bjoinM === null))) && al_bool(bjoinM.has(xaAirBlkName(blk))))
+          () => (
+            al_eq(top, sym("trap")) ||
+            (
+              al_equal(top, "trap") ||
+              (
+                al_eq(top, sym("unreachable")) ||
+                (
+                  al_equal(top, "unreachable") ||
+                  (al_bool((!(bjoinM === null))) && al_bool(bjoinM.has(xaAirBlkName(blk))))
+                )
+              )
+            )
+          )
         )
         : null
     );
@@ -3398,6 +3428,13 @@ export function xaBeA64ChkOneInst(ins: unknown, idx: unknown, errs: unknown): un
       case sym("fsub-s"):
       case sym("fmul-s"):
       case sym("fdiv-s"):
+      case sym("crc32cb"):
+      case sym("crc32ch"):
+      case sym("crc32cw"):
+      case sym("crc32cx"):
+      case sym("v-sha256h"):
+      case sym("v-sha256h2"):
+      case sym("v-sha256su1"):
       case sym("casal-x"):
       case sym("casal-w"):
       case sym("casal-h"):
@@ -3859,10 +3896,12 @@ function xaBeA64ChkOneInstG2(ins: unknown, idx: unknown, errs: unknown, op: unkn
     case sym("v-mul"):
     case sym("v-mla"):
     case sym("v-cmeq"):
+    case sym("v-cmgt"):
     case sym("v-fadd"):
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
+    case sym("v-fcmgt"):
     case sym("v-orr"):
     {
       if ((al_truthy(xaBeA64ChkVArrP(op, nth(1n, ins))) &&
@@ -3880,6 +3919,8 @@ function xaBeA64ChkOneInstG2(ins: unknown, idx: unknown, errs: unknown, op: unkn
     case sym("v-sxtl"):
     case sym("v-addp-d"):
     case sym("v-faddp-d"):
+    case sym("v-rev32"):
+    case sym("v-sha256su0"):
     {
       if ((al_truthy(xaBeA64ChkReg31P(nth(1n, ins))) && al_truthy(xaBeA64ChkReg31P(nth(2n, ins))))) {
         return errs;
@@ -3991,6 +4032,7 @@ export function xaBeA64ChkVArrP(op: unknown, arr: unknown): unknown {
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
+    case sym("v-fcmgt"):
     {
       return (al_eq(arr, sym("s2")) || (al_eq(arr, sym("s4")) || al_eq(arr, sym("d2"))));
     }

@@ -1620,10 +1620,12 @@
                nil nil))
             (t term)))))))
 
-;; Check whether a sub-word `l.load*`/`l.loadx` immediately followed by a single-use `l.zext` can fuse into one zero-extending load.
-(def xa-be-a64-fusible-load-zext-p (ins0 ins1 use-cnt-m)
-  (let ((op1 (str (xa-air-inst-op ins1))))
-    (if (not (equal op1 "l.zext"))
+;; Classify a sub-word `l.load*`/`l.loadx` immediately followed by a single-use `l.zext`/`l.sext` as `'zext`
+;; (zero-extending load) or `'sext` (sign-extending `ldrsb`/`ldrsh`/`ldrsw` load), else nil.
+(def xa-be-a64-fusible-load-ext-kind (ins0 ins1 use-cnt-m)
+  (let* ((op1 (str (xa-air-inst-op ins1)))
+         (ek (cond ((equal op1 "l.zext") 'zext) ((equal op1 "l.sext") 'sext) (t nil))))
+    (if (null ek)
       nil
       (let ((op0 (str (xa-air-inst-op ins0))))
         (if (not (or (equal op0 "l.load") (equal op0 "l.load.imm") (equal op0 "l.load.vol")
@@ -1643,12 +1645,21 @@
                      (has-ty1 (and (pairp args1) (eq (xa-air-v-op-tag (car args1)) 'imm-type)))
                      (src1 (if has-ty1 (nth 1 args1) (car args1)))
                      (dty1 (str (xa-air-v-dst-type (car d1s)))))
-                (and (equal (xa-be-a64-use-cnt-get use-cnt-m vname) 1)
-                     (eq (xa-air-v-op-tag src1) 'var)
-                     (equal (xa-air-v-op-arg1 src1) vname)
-                     (or (and (equal mty0 "i8") (equal dty0 "i8") (or (equal dty1 "i64") (equal dty1 "i32") (equal dty1 "i16")))
-                         (and (equal mty0 "i16") (equal dty0 "i16") (or (equal dty1 "i64") (equal dty1 "i32")))
-                         (and (equal mty0 "i32") (equal dty0 "i32") (equal dty1 "i64"))))))))))))
+                (if (and (equal (xa-be-a64-use-cnt-get use-cnt-m vname) 1)
+                         (eq (xa-air-v-op-tag src1) 'var)
+                         (equal (xa-air-v-op-arg1 src1) vname)
+                         (if (eq ek 'zext)
+                           (or (and (equal mty0 "i8") (equal dty0 "i8") (or (equal dty1 "i64") (equal dty1 "i32") (equal dty1 "i16")))
+                               (and (equal mty0 "i16") (equal dty0 "i16") (or (equal dty1 "i64") (equal dty1 "i32")))
+                               (and (equal mty0 "i32") (equal dty0 "i32") (equal dty1 "i64")))
+                           (and (equal mty0 dty0) (equal dty1 "i64")
+                                (or (equal mty0 "i8") (equal mty0 "i16") (equal mty0 "i32")))))
+                  ek
+                  nil)))))))))
+
+;; Check whether a sub-word `l.load*`/`l.loadx` immediately followed by a single-use `l.zext` can fuse into one zero-extending load.
+(def xa-be-a64-fusible-load-zext-p (ins0 ins1 use-cnt-m)
+  (eq (xa-be-a64-fusible-load-ext-kind ins0 ins1 use-cnt-m) 'zext))
 
 ;; Check whether an AIR type string represents a full 64-bit GPR value (`i64`, `val`, or `ptr`).
 (def xa-be-a64-ty64-p (ty)
@@ -2046,19 +2057,21 @@
                 (vmap (at ctx 3))
                 (fr (at ctx 4)))
            (cond
-             ((and (fx= c21 122) (equal op1 "l.zext")
+             ((and (or (and (fx= c21 122) (equal op1 "l.zext"))
+                       (and (fx= c21 115) (equal op1 "l.sext")))
                    (fx= c20 108)
                    (or (equal op0 "l.load") (equal op0 "l.load.imm") (equal op0 "l.load.vol")
                        (equal op0 "l.load.acq") (equal op0 "l.load.sc") (equal op0 "l.loadx"))
-                   (xa-be-a64-fusible-load-zext-p ins ins1 use-cnt-m))
-              (let* ((zd0 (car (xa-air-inst-dsts ins1)))
+                   (not (null (xa-be-a64-fusible-load-ext-kind ins ins1 use-cnt-m))))
+              (let* ((zext-p (equal op1 "l.zext"))
+                     (zd0 (car (xa-air-inst-dsts ins1)))
                      (zd0-xloc (xa-be-a64-vreg-loc (xa-air-v-dst-name zd0) loc-map vmap fr))
                      (dty0 (xa-air-v-dst-type (car (xa-air-inst-dsts ins))))
                      (st1 (if (equal op0 "l.loadx")
-                            (xa-be-a64-emit-loadx-ex zd0-xloc (xa-air-inst-args ins) dty0 t
+                            (xa-be-a64-emit-loadx-ex zd0-xloc (xa-air-inst-args ins) dty0 zext-p
                               loc-map vmap fr (at ctx 1) st)
                             (xa-be-a64-emit-load-ex zd0-xloc (xa-air-inst-args ins) dty0
-                              (or (equal op0 "l.load.acq") (equal op0 "l.load.sc")) t
+                              (or (equal op0 "l.load.acq") (equal op0 "l.load.sc")) zext-p
                               loc-map vmap fr (at ctx 1) st))))
                 (xa-be-a64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx st1)))
              ((and (fx= c21 115) (equal op1 "l.select"))
@@ -2231,9 +2244,12 @@
     (xa-append-fast (reverse hot-acc) (reverse cold-acc))
     (let* ((bid (car ord))
            (blk (xa-air-v-blk-at blks bid))
+           (top (xa-air-inst-op (xa-air-blk-term blk)))
            (cold-p (and (not (fx= bid 0))
                         (or (and (pairp (xa-air-blk-attrs blk))
                                  (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold"))
+                            (eq top 'trap) (equal top "trap")
+                            (eq top 'unreachable) (equal top "unreachable")
                             (and (not (null bjoin-m))
                                  (has bjoin-m (xa-air-blk-name blk)))))))
       (if cold-p
@@ -2328,6 +2344,7 @@
            (cons (cat "invalid stlxr operand at #" (str idx)) errs)))
         ((add-r adds-r sub-r subs-r add-ext sub-ext and-r bic-r orr-r eor-r orn-r mul smulh umulh
                 sdiv udiv lslv lsrv asrv rorv rorv32 fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s
+                crc32cb crc32ch crc32cw crc32cx v-sha256h v-sha256h2 v-sha256su1
                 casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
                 swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
          (if (and (xa-be-a64-chk-reg31-p (nth 1 ins))
@@ -2504,14 +2521,14 @@
      (if (and (xa-be-a64-chk-fx-p (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 65535))
        errs
        (cons (cat "invalid svc/brk imm at #" (str idx)) errs)))
-    ((v-add v-mul v-mla v-cmeq v-fadd v-fmul v-fmla v-fcmeq v-orr)
+    ((v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt v-orr)
      (if (and (xa-be-a64-chk-v-arr-p op (nth 1 ins))
               (xa-be-a64-chk-reg31-p (nth 2 ins))
               (xa-be-a64-chk-reg31-p (nth 3 ins))
               (xa-be-a64-chk-reg31-p (nth 4 ins)))
        errs
        (cons (cat "invalid NEON 3-reg operand at #" (str idx)) errs)))
-    ((v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d)
+    ((v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-rev32 v-sha256su0)
      (if (and (xa-be-a64-chk-reg31-p (nth 1 ins)) (xa-be-a64-chk-reg31-p (nth 2 ins)))
        errs
        (cons (cat "invalid NEON 2-reg operand at #" (str idx)) errs)))
@@ -2554,7 +2571,7 @@
 ;; xa-be-a64-inst-word: FP ops s2/s4/d2, MUL/MLA no d2, across-lanes no s2/d2, ORR b8/b16).
 (def xa-be-a64-chk-v-arr-p (op arr)
   (case op
-    ((v-fadd v-fmul v-fmla v-fcmeq) (or (eq arr 's2) (eq arr 's4) (eq arr 'd2)))
+    ((v-fadd v-fmul v-fmla v-fcmeq v-fcmgt) (or (eq arr 's2) (eq arr 's4) (eq arr 'd2)))
     ((v-mul v-mla)
      (or (eq arr 'b8) (eq arr 'b16) (eq arr 'h4) (eq arr 'h8) (eq arr 's2) (eq arr 's4)))
     ((v-addv v-sminv v-smaxv) (or (eq arr 'b8) (eq arr 'b16) (eq arr 'h4) (eq arr 'h8) (eq arr 's4)))
