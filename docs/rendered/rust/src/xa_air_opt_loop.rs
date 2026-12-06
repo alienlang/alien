@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 169 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2504,13 +2504,18 @@ pub fn xa_air_opt_loop_phase(kind: Val, fn_: Val, done: Val, cnt: i64, left: i64
     }
 }
 
-/// Runs nested fact propagation, BCE, 128-bit SIMD vectorization, strength-reduction and unrolling phases: returns
-/// (fn count). Versioned/vectorized functions are cleaned before later phases see them.
+/// Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped on targets without 128-bit SIMD such as
+/// wasm32, marked `no-loop-vec`), strength-reduction and unrolling phases: returns (fn count).
 pub fn xa_air_opt_loop_phases(fn_: Val) -> Val {
     let f0 = xa_air_opt_loop_prop_facts(fn_);
     let p1 = xa_air_opt_loop_phase(sym("bce"), f0, HashMap::new(), 0, 6);
     let f1 = (if (nth(2, p1) > 0) { xa_air_opt_l_fn_core(nth(0, p1)) } else { nth(0, p1) });
-    let pv = xa_air_opt_loop_vec_phase(f1, nth(1, p1), nth(2, p1), 4);
+    let no_vec = xa_air_opt_licm_tag_p(xa_air_fn_attrs(f1), "no-loop-vec");
+    let pv = if al_truthy(&(no_vec)) {
+        vec![f1, nth(1, p1), nth(2, p1)]
+    } else {
+        xa_air_opt_loop_vec_phase(f1, nth(1, p1), nth(2, p1), 4)
+    };
     let f2 = (if (nth(2, pv) > nth(2, p1)) { xa_air_opt_l_fn_core(nth(0, pv)) } else { nth(0, pv) });
     let p2 = xa_air_opt_loop_phase(sym("lsr"), f2, nth(1, pv), nth(2, pv), 6);
     let p3 = xa_air_opt_loop_phase(sym("unroll"), nth(0, p2), nth(1, p2), nth(2, p2), 6);
@@ -2668,6 +2673,32 @@ pub fn xa_air_opt_loop_st_noattr(m0: Val) -> Val {
     ((!bare.is_none()) && al_eq(xa_air_opt_loop_fn(bare), bare))
 }
 
+/// True when adding `extra-attr` to fixture `fname` prevents `xa-air-opt-loop-fn` from emitting `op`.
+pub fn xa_air_opt_loop_st_attr_novec(m0: Val, fname: Val, extra_attr: Val, op: Val) -> Val {
+    let fn_ = xa_air_opt_licm_st_find_fn(m0, fname);
+    let fn1 = if fn_.is_none() {
+        None
+    } else {
+        xa_air_mk_fn(
+            xa_air_fn_name(fn_),
+            xa_air_fn_params(fn_),
+            xa_air_fn_rets(fn_),
+            xa_air_fn_effects(fn_),
+            xa_air_fn_caps(fn_),
+            xa_air_fn_blocks(fn_),
+            xa_air_fn_valtbl(fn_),
+            xa_air_fn_valord(fn_),
+            xa_air_fn_blkidx(fn_),
+            cons(extra_attr, xa_air_fn_attrs(fn_))
+        )
+    };
+    let out = (if fn1.is_none() { None } else { xa_air_opt_loop_fn(fn1) });
+    (
+        (!out.is_none()) &&
+        (xa_air_opt_loop_st_count(xa_air_fn_blocks(out), 0, xa_air_fn_blocks(out).len(), op, 0) == 0)
+    )
+}
+
 /// Runs the loop-pass self-test: versioned, reduced and unrolled fixtures change as expected, the negative ones stay,
 /// and the transformed module passes the privileged AIR verifier. Returns nil on success or the failing check names.
 pub fn xa_air_opt_loop_selftest() -> Val {
@@ -2729,7 +2760,19 @@ pub fn xa_air_opt_loop_selftest() -> Val {
                     "loop-nested-len-prop-bce"
                 ),
                 xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(m, "lp_rev", "l.ult") == 1), "loop-affine-rev-bce"),
-                xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(m, "lp_fsub", "v.sub") == 1), "loop-vec-fsub")
+                xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(m, "lp_fsub", "v.sub") == 1), "loop-vec-fsub"),
+                xa_air_opt_licm_st_check(
+                    xa_air_opt_loop_st_attr_novec(m0, "lp_bce", "no-loop-vec", "v.add"),
+                    "loop-novec-red"
+                ),
+                xa_air_opt_licm_st_check(
+                    xa_air_opt_loop_st_attr_novec(m0, "lp_fsub", "no-loop-vec", "v.sub"),
+                    "loop-novec-map"
+                ),
+                xa_air_opt_licm_st_check(
+                    xa_air_opt_loop_st_attr_novec(m0, "lp_fsub", "acr-preempt", "v.sub"),
+                    "loop-acr-nomap"
+                )
             ],
             None
         )

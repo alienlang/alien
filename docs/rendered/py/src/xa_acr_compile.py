@@ -541,7 +541,8 @@ def xa_acr_front_opts(forms, o2_p, preempt_p, jit_msg, caps_str, contracts, dbg)
         return xa_acr_front(forms, o2_p, preempt_p, jit_msg)
     else:
         cmod00 = xa_air_prep_cmod_opts(forms, caps_str, True, None, True, o2_p, contracts, None, True)
-        cmod0 = (cmod00 if (dbg is None) else xa_cmod_upd(cmod00, _dbg, dbg))
+        cmod01 = (cmod00 if (dbg is None) else xa_cmod_upd(cmod00, _dbg, dbg))
+        cmod0 = (xa_cmod_with_acr_preempt(cmod01) if al_truthy(preempt_p) else cmod01)
         top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
         n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))))
         par_p = (
@@ -2196,13 +2197,14 @@ def xa_acr_compile_x64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
         else raise_err(("acr-compile-x64-obj: not an x86-64 Android target: " + str(td)))
     )
     pfx = (lib_pfx if stringp(lib_pfx) else "")
-    s1 = xa_air_m4b_stage1_user_mt(
+    s1 = xa_air_m4b_stage1_user_mt_opts(
         forms,
         "all",
         True,
         True,
         o2_p,
-        xa_mt_opts_mk(td1, True, lib_p, pfx, None, None)
+        xa_mt_opts_mk(td1, True, lib_p, pfx, None, None),
+        preempt_p
     )
     top_fn = nth(0, s1)
     fn_lbl_map0 = nth(1, s1)

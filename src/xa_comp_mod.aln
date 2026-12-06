@@ -233,6 +233,26 @@
           (xa-nth-safe 8 cflags)
           mt-opts)))
 
+;; Report whether ACR preemption is active on `mod` (`cflags` slot 10).
+(def xa-cmod-acr-preempt-p (mod)
+  (not (null (xa-nth-safe 10 (xa-cmod-cflags mod)))))
+
+;; Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9.
+(def xa-cmod-with-acr-preempt (mod)
+  (let ((cf (xa-cmod-cflags mod)))
+    (xa-cmod-set-cflags mod
+      (list (xa-nth-safe 0 cf)
+            (xa-nth-safe 1 cf)
+            (xa-nth-safe 2 cf)
+            (xa-nth-safe 3 cf)
+            (xa-nth-safe 4 cf)
+            (xa-nth-safe 5 cf)
+            (xa-nth-safe 6 cf)
+            (xa-nth-safe 7 cf)
+            (xa-nth-safe 8 cf)
+            (xa-nth-safe 9 cf)
+            t))))
+
 ;; Compute and cache per-function return-value counts in `cflags` once when `--trace` is active.
 (def xa-trace-cache-retcounts (mod)
   (if (null (xa-cmod-trace-fn mod))

@@ -648,7 +648,8 @@ function xaAcrFrontOpts(forms, o2P, preemptP, jitMsg, capsStr, contracts, dbg) {
     return xaAcrFront(forms, o2P, preemptP, jitMsg);
   } else {
     const cmod00 = xaAirPrepCmodOpts(forms, capsStr, true, null, true, o2P, contracts, null, true);
-    const cmod0 = ((dbg === null) ? cmod00 : xaCmodUpd(cmod00, _dbg, dbg));
+    const cmod01 = ((dbg === null) ? cmod00 : xaCmodUpd(cmod00, _dbg, dbg));
+    const cmod0 = (al_truthy(preemptP) ? xaCmodWithAcrPreempt(cmod01) : cmod01);
     const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
     const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
     const parP = (
@@ -2382,7 +2383,15 @@ function xaAcrCompileX64ObjTd(forms, td, o2P, preemptP, libP, libPfx, nurseryByt
       : (() => { throw new Error(("acr-compile-x64-obj: not an x86-64 Android target: " + al_str(td))); })()
   );
   const pfx = (stringp(libPfx) ? libPfx : "");
-  const s1 = xaAirM4bStage1UserMt(forms, "all", true, true, o2P, xaMtOptsMk(td1, true, libP, pfx, null, null));
+  const s1 = xaAirM4bStage1UserMtOpts(
+    forms,
+    "all",
+    true,
+    true,
+    o2P,
+    xaMtOptsMk(td1, true, libP, pfx, null, null),
+    preemptP
+  );
   const topFn = nth(0n, s1);
   const fnLblMap0 = nth(1n, s1);
   const cmod0b = nth(2n, s1);

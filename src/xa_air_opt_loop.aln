@@ -1682,13 +1682,14 @@
           (list fn done cnt)
           (xa-air-opt-loop-phase kind (nth 0 r) (nth 1 r) (if (nth 2 r) (fx+ cnt 1) cnt) (fx- left 1)))))))
 
-;; Runs nested fact propagation, BCE, 128-bit SIMD vectorization, strength-reduction and unrolling phases: returns
-;; (fn count). Versioned/vectorized functions are cleaned before later phases see them.
+;; Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped on targets without 128-bit SIMD such as
+;; wasm32, marked `no-loop-vec`), strength-reduction and unrolling phases: returns (fn count).
 (def xa-air-opt-loop-phases (fn)
   (let* ((f0 (xa-air-opt-loop-prop-facts fn))
          (p1 (xa-air-opt-loop-phase 'bce f0 (map) 0 6))
          (f1 (if (fx> (nth 2 p1) 0) (xa-air-opt-l-fn-core (nth 0 p1)) (nth 0 p1)))
-         (pv (xa-air-opt-loop-vec-phase f1 (nth 1 p1) (nth 2 p1) 4))
+         (no-vec (xa-air-opt-licm-tag-p (xa-air-fn-attrs f1) "no-loop-vec"))
+         (pv (if no-vec (list f1 (nth 1 p1) (nth 2 p1)) (xa-air-opt-loop-vec-phase f1 (nth 1 p1) (nth 2 p1) 4)))
          (f2 (if (fx> (nth 2 pv) (nth 2 p1)) (xa-air-opt-l-fn-core (nth 0 pv)) (nth 0 pv)))
          (p2 (xa-air-opt-loop-phase 'lsr f2 (nth 1 pv) (nth 2 pv) 6))
          (p3 (xa-air-opt-loop-phase 'unroll (nth 0 p2) (nth 1 p2) (nth 2 p2) 6)))
@@ -2025,6 +2026,18 @@
                    (xa-air-fn-blkidx fn) nil))))
     (and (not (null bare)) (eq (xa-air-opt-loop-fn bare) bare))))
 
+;; True when adding `extra-attr` to fixture `fname` prevents `xa-air-opt-loop-fn` from emitting `op`.
+(def xa-air-opt-loop-st-attr-novec (m0 fname extra-attr op)
+  (let* ((fn (xa-air-opt-licm-st-find-fn m0 fname))
+         (fn1 (if (null fn)
+                nil
+                (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
+                  (xa-air-fn-caps fn) (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-valord fn)
+                  (xa-air-fn-blkidx fn) (cons extra-attr (xa-air-fn-attrs fn)))))
+         (out (if (null fn1) nil (xa-air-opt-loop-fn fn1))))
+    (and (not (null out))
+         (fx= (xa-air-opt-loop-st-count (xa-air-fn-blocks out) 0 (vec-len (xa-air-fn-blocks out)) op 0) 0))))
+
 ;; Runs the loop-pass self-test: versioned, reduced and unrolled fixtures change as expected, the negative ones stay,
 ;; and the transformed module passes the privileged AIR verifier. Returns nil on success or the failing check names.
 (def xa-air-opt-loop-selftest ()
@@ -2056,6 +2069,9 @@
               "loop-step0-untouched")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_nested" "l.ult") 1) "loop-nested-len-prop-bce")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_rev" "l.ult") 1) "loop-affine-rev-bce")
-            (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fsub" "v.sub") 1) "loop-vec-fsub"))
+            (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fsub" "v.sub") 1) "loop-vec-fsub")
+            (xa-air-opt-licm-st-check (xa-air-opt-loop-st-attr-novec m0 "lp_bce" "no-loop-vec" "v.add") "loop-novec-red")
+            (xa-air-opt-licm-st-check (xa-air-opt-loop-st-attr-novec m0 "lp_fsub" "no-loop-vec" "v.sub") "loop-novec-map")
+            (xa-air-opt-licm-st-check (xa-air-opt-loop-st-attr-novec m0 "lp_fsub" "acr-preempt" "v.sub") "loop-acr-nomap"))
           nil)))))
 

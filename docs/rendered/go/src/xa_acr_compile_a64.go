@@ -1689,13 +1689,14 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 	pthreadP := alOr(appleP, func() any { return androidP })
 	libP1 := alOr(libP, func() any { return xaTgtIosP(td1) })
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
-	s1 := xaAirM4bStage1UserMt(
+	s1 := xaAirM4bStage1UserMtOpts(
 		forms,
 		"all",
 		true,
 		true,
 		o2P,
 		xaBeA64MtOptsWithLse(xaMtOptsMk(td1, true, libP1, pfx, nil, nil), xaBeA64CliLseP()),
+		preemptP,
 	)
 	topFn := nth(0, s1)
 	fnLblMap0 := nth(1, s1)

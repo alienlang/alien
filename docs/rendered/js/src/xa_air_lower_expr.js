@@ -3170,21 +3170,16 @@ function xaAirLLowerDef(defItem, st) {
 }
 
 /**
- * Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt` when
- * the `-O2` scan marked the definition (field 14), which enables the AIR-L loop pass (xa-air-opt-loop-fn).
+ * Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
+ * (plus `no-loop-vec` on wasm32 or `acr-preempt` under preemptive ACR) when the `-O2` scan marked field 14.
  */
 function xaAirLDefFnAttrs(defItem, retcnt) {
-  const lo = (al_bool((xaListLen(defItem) > 14n)) && al_bool((!(nth(14n, defItem) === null))));
+  const lo = ((xaListLen(defItem) > 14n) ? nth(14n, defItem) : null);
+  const a0 = (al_eq(lo, sym("no-vec")) ? ["loop-opt", "no-loop-vec"] : (al_eq(lo, sym("acr-preempt")) ? ["loop-opt", "acr-preempt"] : ((!(lo === null)) ? ["loop-opt"] : null)));
   if ((retcnt < 0n)) {
-    if (al_truthy(lo)) {
-      return ["var-results", "loop-opt"];
-    } else {
-      return ["var-results"];
-    }
-  } else if (al_truthy(lo)) {
-    return ["loop-opt"];
+    return cons("var-results", a0);
   } else {
-    return null;
+    return a0;
   }
 }
 
