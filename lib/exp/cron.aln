@@ -223,13 +223,12 @@
     (and (fx>= i 0) (fx< i 60) (not (fx= (fxand (fxshr m i) 1) 0))))
   ;; Mask with bit i set, or 0 outside 0..59.
   (def- bit ((i i64)) -> i64 (if (and (fx>= i 0) (fx< i 60)) (fxshl 1 i) 0))
-  ;; Index of the lowest set bit of a nonnegative 60-bit mask, or -1, by binary narrowing.
-  (def- lowbit ((x0 i64)) -> i64
-    (if (fx= x0 0) -1
-      (let* ((x (fxand x0 (fx- 0 x0))) (a (if (fx= (fxand x 4294967295) 0) 32 0)) (x1 (fxshr x a))
-             (b (if (fx= (fxand x1 65535) 0) 16 0)) (x2 (fxshr x1 b)) (c (if (fx= (fxand x2 255) 0) 8 0)) (x3 (fxshr x2 c))
-             (d (if (fx= (fxand x3 15) 0) 4 0)) (x4 (fxshr x3 d)) (e (if (fx= (fxand x4 3) 0) 2 0)) (x5 (fxshr x4 e)))
-        (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ e (if (fx= (fxand x5 1) 0) 1 0))))))
+  ;; Index of the lowest set bit, or -1. Multiplying the isolated bit by the
+  ;; order-6 de Bruijn constant gives a unique six-bit key for each of 64 positions.
+  (def- lowbit ((x i64)) -> i64
+    (if (fx= x 0) -1
+      (let ((key (fxand (fxmulhi (fxand x (fx- 0 x)) 1143480852205546020) 63)))
+        (fx- (byte "01`2iaL3mjbZVMA4ngkTec[F]WQNHB<5o_hKlYU@fSdE\\PG;^JX?RDO:I>C9=876" key) 48))))
   ;; Index of the highest set bit of a nonnegative 60-bit mask, or -1.
   (def- highbit ((x i64)) -> i64
     (if (fx<= x 0) -1
@@ -775,13 +774,64 @@
             ((or (fx< lo 0) (fx< hi 0)) (res/Err "cron: time out of range"))
             ((over-cap? (cast e) lo hi (cron-max-results)) (res/Err "cron: more than 100000 results"))
             (t (collect (cast e) lo hi (cron-max-results) t 0 (list-budget) nil "cron")))))
+  ;; A five-field schedule with unrestricted months/DOM and plain weekdays repeats weekly.
+  ;; Exclude every special-day form and all RRULEs so calendar/budget semantics stay in collect.
+  (def- weekly-mask ((r Sched)) -> i64
+    (if (and (fx= (fxand (sched-fl r) -65) 0)
+             (fx= (sched-sec r) 1)
+             (fx= (sched-mon r) 8190) (fx= (sched-dom r) 4294967294)
+             (fx= (fxor (fxor (sched-rneg r) (sched-near r)) (fxor (sched-dpos r) (sched-dnth r))) 0)
+             (fx> (sched-hr r) 0) (fx> (sched-mn r) 0))
+      (sched-dow r) 0))
+
+  ;; Emit one hour's minute offsets in increasing order by clearing the low set bit.
+  (def- daily-minutes ((m i64) (base i64) (i i64) (v !i32-vec)) -> !i32-vec
+    (if (fx= m 0) v
+      (daily-minutes (fxand m (fx- m 1)) base (fx+ i 1) (put v i (fx+ base (fx* (lowbit m) 60))))))
+
+  ;; Materialize at most 1440 small offsets once for a batch, not once per date.
+  (def- daily-hours ((h i64) (m i64) (stride i64) (i i64) (v !i32-vec)) -> !i32-vec
+    (if (fx= h 0) v
+      (daily-hours (fxand h (fx- h 1)) m stride (fx+ i stride) (daily-minutes m (fx* (lowbit h) 3600) i v))))
+
+  ;; Lower-bound the first daily offset at or after the inclusive timestamp's second of day.
+  (def- daily-start ((v i32-vec) (sod i64) (lo i64) (hi i64)) -> i64
+    (if (fx= lo hi) lo
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (fx< (at v mid) sod) (daily-start v sod (fx+ mid 1) hi) (daily-start v sod lo mid)))))
+
+  ;; Copy a suffix of one matching day's offsets into the reversed result list.
+  (def- weekly-emit ((v i32-vec) (w i64) (z i64) (i i64) (left i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx= left 0) (reverse acc))
+      ((fx= i (len v)) (weekly-day v w (fx+ z 1) 0 left acc))
+      (t (let ((c (fx+ (fx* z 86400) (at v i))))
+           (if (fx> c (cron-max-time)) (reverse acc)
+             (weekly-emit v w z (fx+ i 1) (fx- left 1) (cons c acc)))))))
+
+  ;; Jump at most a week via the weekday mask and reset the daily index after a jump.
+  (def- weekly-day ((v i32-vec) (w i64) (z i64) (i i64) (left i64) (acc (list i64))) -> (list i64)
+    (let* ((day (wday z)) (next (seek w day 1))
+           (delta (if (fx< next 0) (fx- (fx+ 7 (lowbit w)) day) (fx- next day))))
+      (weekly-emit v w (fx+ z delta) (if (fx= delta 0) i 0) left acc)))
+
+  ;; These bounded batches have at most seven days between results, no expensive
+  ;; day filters, and cannot exhaust either legacy work budget or a 400-year gap.
+  (def- take-weekly ((r Sched) (w i64) (start i64) (n i64)) -> (list i64)
+    (let* ((h (sched-hr r)) (m (sched-mn r)) (stride (pop m))
+           (v (daily-hours h m stride 0 (i32-vec-make (fx* (pop h) stride) 0)))
+           (z (fx/ start 86400)) (i (daily-start v (fxmod start 86400) 0 (len v))))
+      (weekly-day v w z i n nil)))
+
   ;; The first n (0..100000) fire times strictly after t; fewer when the calendar ends first.
   (def (cron-take a b c) ((e a) (t0 b) (n c)) -> (res/Result (list i64) str)
     (let ((s (tval t0)) (k (int-in n 0 (cron-max-results))))
       (cond ((not (cron-expr? e)) (res/Err "cron: not a CronExpr"))
             ((fx< s 0) (res/Err "cron: time out of range"))
             ((fx< k 0) (res/Err "cron: count must be 0..100000"))
-            (t (collect (cast e) (fx+ s 1) (cron-max-time) k nil 0 (list-budget) nil "cron")))))
+            (t (let* ((r (cast e)) (w (if (and (fx>= k 64) (fx<= k 4096)) (weekly-mask r) 0)))
+                 (if (fx> w 0) (res/Ok (take-weekly r w (fx+ s 1) k))
+                   (collect r (fx+ s 1) (cron-max-time) k nil 0 (list-budget) nil "cron")))))))
   ;; Unix seconds of a UTC civil time in years 1970..9999.
   (def (cron-civil-to-unix a b c d e f) ((y a) (mo b) (dd c) (h d) (mi e) (s f)) -> (res/Result i64 str)
     (let* ((yv (int-in y 1970 9999)) (mv (int-in mo 1 12)) (dv (int-in dd 1 31)) (hv (int-in h 0 23))
