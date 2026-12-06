@@ -1942,7 +1942,9 @@ def xa_strip_la_clauses(cls, kstk, st0, tpset):
         return xa_strip_la_list(tail(cl0), cons([4, None, tail(cls), head(cl0)], kstk), st0, tpset)
 
 # Strips 3-arg `(__xa_uniq ...)` wrappers, typed `mv-let` binders, and typed `lambda` headers after type checking,
-# injecting shadow-proof `__xa_b_*` runtime parameter/return guards on typed lambdas.
+# injecting shadow-proof `__xa_b_*` runtime parameter/return guards on typed lambdas. A contract's non-copying `!T`
+# rebind of a `cc-borrow` read (xa-cc-borrow-read-p) loses its cast too, so AIR lowering grants the rebound name no
+# in-place ownership of the parameter an `ensures` reads after the body.
 def xa_strip_la_eval(expr, kstk, st0, tpset):
     if (pairp(expr) is None):
         return xa_strip_la_cont(expr, kstk, st0, tpset)
@@ -1958,7 +1960,7 @@ def xa_strip_la_eval(expr, kstk, st0, tpset):
             elif al_equal(hn, "__xa_uniq"):
                 if (pairp(tail(args)) is None):
                     return xa_strip_la_cont(expr, kstk, st0, tpset)
-                elif (head(args) is None):
+                elif ((head(args) is None) or al_truthy(xa_cc_borrow_read_p(nth(1, args)))):
                     return xa_strip_la_eval(nth(1, args), kstk, st0, tpset)
                 else:
                     return xa_strip_la_eval(nth(1, args), cons([5, hd, head(args)], kstk), st0, tpset)

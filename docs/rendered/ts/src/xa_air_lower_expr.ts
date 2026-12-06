@@ -122,7 +122,10 @@ export function xaAirLEvalCallLiteral(expr: unknown, hd: unknown, hn: unknown, a
   } else if (((c0 === 95n) && al_equal(hn, "__xa_uniq"))) {
     if ((argc < 2n)) {
       return xaAirLCont([sym("err"), "air-lower: malformed __xa_uniq"], kstk, st);
-    } else if ((al_truthy(inTail) || (!(al_equal(wantMv, 1n))) || (!stringp(head(args))))) {
+    } else if ((al_truthy(inTail) ||
+      (!(al_equal(wantMv, 1n))) ||
+      (!stringp(head(args))) ||
+      al_truthy(xaCcBorrowReadP(nth(1n, args))))) {
       return xaAirLEval(nth(1n, args), env, inTail, wantMv, kstk, st);
     } else {
       return xaAirLEval(nth(1n, args), env, null, 1n, cons([sym("uniq-mark"), head(args)], kstk), st);
@@ -889,42 +892,12 @@ export function xaAirLUniqUpdIdx(bn: unknown, argc: unknown): unknown {
 
 /**
  * Container kind of a uniquely owned value an expression yields: an owning variable, a `__xa_uniq` initializer, a
- * fresh-container builtin, a direct call of a `!T`-returning module function, or an update chain on one; else nil.
+ * fresh-container builtin, a direct call of a `!T`-returning module function, an update chain on one, or an
+ * `if`/`cond`/`case`/`progn`/`let`/`let*` join whose every value arm yields that kind (the uniqueness checker's
+ * `ufresh` join, where each arm consumes its owner, so no live binding can observe the joined value); else nil.
  */
 export function xaAirLUniqExprBase(e: unknown, env: unknown, st: unknown): unknown {
-  if (symbolp(e)) {
-    return xaAirLUniqSymBase(e, env, st);
-  } else if ((!(pairp(e) && symbolp(head(e)) && al_truthy(xaAirProperListP(e))))) {
-    return null;
-  } else {
-    const hn = symbolToString(head(e));
-    const args = tail(e);
-    const argc = xaListLen(args);
-    if (al_equal(hn, "__xa_uniq")) {
-      if (pairp(tail(args))) {
-        return xaAirLUniqExprBase(nth(1n, args), env, st);
-      } else {
-        return null;
-      }
-    } else if (((!al_truthy(xaBiAliasP(hn))) && al_truthy(xaSbHasP(hn, env)))) {
-      return null;
-    } else if (((!al_truthy(xaBiAliasP(hn))) && al_truthy(xaSbHasP(hn, xaAirLStFnsigs(st))))) {
-      return xaAirLUniqCallBase(hn, st);
-    } else {
-      const bn = xaBiName(hn);
-      const fp = xaAirLUniqFreshBase(bn, argc);
-      const ui = ((fp === null) ? xaAirLUniqUpdIdx(bn, argc) : -1n);
-      if ((!(fp === null))) {
-        return fp;
-      } else if ((ui >= 0n)) {
-        return xaAirLUniqExprBase(nth(ui, args), env, st);
-      } else if (al_truthy(xaAirLApplyVecP(bn, args, env, st))) {
-        return "vec";
-      } else {
-        return null;
-      }
-    }
-  }
+  return xaAirLUniqWalk([cons(e, null)], null, env, st);
 }
 
 /**

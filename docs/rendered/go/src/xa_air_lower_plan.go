@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 142 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 154 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3633,6 +3633,248 @@ func xaAirLUniqParamMap(kst any, env any, acc any) any {
 			env,
 			func() any { if (stringp(vh) && alEq(nth(1, alHead(kst)), alSym("uniq"))) { return xaSbPut(xaAirLUniqKey(nth(0, alHead(kst)), vh), alCons(nth(2, alHead(kst)), 0), acc) }; return acc }(),
 		)
+	}
+}
+
+// Explicit-stack walk behind xa-air-l-uniq-expr-base over `(expr . shadow)` items; `shadow` maps each name a walked
+// `let`/`let*` binds to its `!T` kind ("" for a plain binder). Every value leaf must yield the one kind `acc`: a leaf
+// with no unique kind, or a second kind, fails the walk with nil, and a diverging leaf (`error`) adds no kind.
+func xaAirLUniqWalk(stk any, acc any, env any, st any) any {
+	if (stk == nil) {
+		return acc
+	} else {
+		step := xaAirLUniqStep(alHead(alHead(stk)), alTail(alHead(stk)), env, st)
+		if (step == nil) {
+			return nil
+		} else if alEq(step, alSym("div")) {
+			return xaAirLUniqWalk(alTail(stk), acc, env, st)
+		} else if stringp(step) {
+			if ((acc == nil) || alEqual(acc, step)) {
+				return xaAirLUniqWalk(alTail(stk), step, env, st)
+			} else {
+				return nil
+			}
+		} else {
+			return xaAirLUniqWalk(xaAppendFast(step, alTail(stk)), acc, env, st)
+		}
+	}
+}
+
+// One xa-air-l-uniq-walk step: the unique container kind leaf `e` yields, `'div` for a form that never returns, the
+// `(expr . shadow)` items (join arms, an update target, a `__xa_uniq` initializer) that decide its kind, or nil.
+func xaAirLUniqStep(e any, sh any, env any, st any) any {
+	if symbolp(e) {
+		return xaAirLUniqSymSh(e, sh, env, st)
+	} else if (!(pairp(e) && symbolp(alHead(e)) && (!(alHead(e) == nil)) && alTruthy(xaAirProperListP(e)))) {
+		return nil
+	} else {
+		return xaAirLUniqFormStep(alStr(alHead(e)), alTail(e), sh, env, st)
+	}
+}
+
+// Kind a symbol leaf owns: a walked `let` binder shadows the function scope (a `!T` binder owns its kind, a plain
+// binder none); any other name owns what xa-air-l-uniq-sym-base finds for it in the function scope.
+func xaAirLUniqSymSh(e any, sh any, env any, st any) any {
+	nm := func() any { if ((e == nil) || alEq(e, true)) { return "" }; return alStr(e) }()
+	if ((!(alEqual(nm, ""))) && alTruthy(xaSbHasP(nm, sh))) {
+		k := xaSbGetVal(nm, sh)
+		if alEqual(k, "") {
+			return nil
+		} else {
+			return k
+		}
+	} else {
+		return xaAirLUniqSymBase(e, env, st)
+	}
+}
+
+// Step for a call form `(hn . args)`: a join yields its value arms, `__xa_uniq` its initializer (a contract `cc-borrow`
+// read is shared), `return-val` diverges, a local head yields no kind and a module function head its `!T` return kind,
+// else the builtin step.
+func xaAirLUniqFormStep(hn any, args any, sh any, env any, st any) any {
+	argc := xaListLen(args)
+	if alEqual(hn, "if") {
+		if (argc == 3) {
+			return []any{alCons(nth(1, args), sh), alCons(nth(2, args), sh)}
+		} else {
+			return nil
+		}
+	} else if alEqual(hn, "cond") {
+		return xaAirLUniqCondArms(args, sh, env, st, nil)
+	} else if alEqual(hn, "case") {
+		if (argc >= 2) {
+			return xaAirLUniqCaseArms(alTail(args), sh, nil)
+		} else {
+			return nil
+		}
+	} else if alEqual(hn, "progn") {
+		if (argc >= 1) {
+			return []any{alCons(xaAirLUniqLast(args), sh)}
+		} else {
+			return nil
+		}
+	} else if (alEqual(hn, "let") || alEqual(hn, "let*")) {
+		return xaAirLUniqLetArm(args, sh, st)
+	} else if alEqual(hn, "__xa_uniq") {
+		if ((argc >= 2) && (!((argc >= 3) && alEq(nth(2, args), alSym("cc-borrow"))))) {
+			return []any{alCons(nth(1, args), sh)}
+		} else {
+			return nil
+		}
+	} else if alEqual(hn, "return-val") {
+		return alSym("div")
+	} else if ((!alTruthy(xaBiAliasP(hn))) && (alTruthy(xaSbHasP(hn, sh)) || alTruthy(xaSbHasP(hn, env)))) {
+		return nil
+	} else if ((!alTruthy(xaBiAliasP(hn))) && alTruthy(xaSbHasP(hn, xaAirLStFnsigs(st)))) {
+		return xaAirLUniqCallBase(hn, st)
+	} else {
+		return xaAirLUniqBiStep(xaBiName(hn), args, argc, sh, env, st)
+	}
+}
+
+// Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error`, or nil.
+func xaAirLUniqBiStep(bn any, args any, argc any, sh any, env any, st any) any {
+	fp := xaAirLUniqFreshBase(bn, argc)
+	ui := func() any { if (fp == nil) { return xaAirLUniqUpdIdx(bn, argc) }; return -1 }()
+	if (!(fp == nil)) {
+		return fp
+	} else if (ui >= 0) {
+		return []any{alCons(nth(ui, args), sh)}
+	} else if (alEqual(bn, "error") || alEqual(bn, "__xa_contract_fail")) {
+		return alSym("div")
+	} else if (alTruthy(xaAirLApplyVecP(bn, args, env, st)) &&
+		(!(alTruthy(xaSbHasP(alStr(alHead(args)), sh))))) {
+		return "vec"
+	} else {
+		return nil
+	}
+}
+
+// Value arms of a `cond` whose every clause has a body and whose last test is an unshadowed `t`, `else` or
+// `otherwise` (a catch-all for codegen and the uniqueness checker alike, so no fallthrough yields nil), else nil.
+func xaAirLUniqCondArms(cls any, sh any, env any, st any, acc any) any {
+	if (!(pairp(cls) &&
+		pairp(alHead(cls)) &&
+		alTruthy(xaAirProperListP(alHead(cls))) &&
+		pairp(alTail(alHead(cls))))) {
+		return nil
+	} else if pairp(alTail(cls)) {
+		return xaAirLUniqCondArms(
+			alTail(cls),
+			sh,
+			env,
+			st,
+			alCons(alCons(xaAirLUniqLast(alTail(alHead(cls))), sh), acc),
+		)
+	} else if alTruthy(xaAirLUniqCatchAllP(alHead(alHead(cls)), sh, env, st)) {
+		return alCons(alCons(xaAirLUniqLast(alTail(alHead(cls))), sh), acc)
+	} else {
+		return nil
+	}
+}
+
+// True for a `cond` test codegen (xa-air-l-is-cond-default-p) and the uniqueness checker both take as unconditional,
+// with no walked `let` binder shadowing the keyword.
+func xaAirLUniqCatchAllP(tst any, sh any, env any, st any) any {
+	return alAnd(
+		symbolp(tst),
+		func() any {
+			return alAnd(
+				(!(tst == nil)),
+				func() any {
+					return alAnd(
+						xaAirLIsCondDefaultP(tst, env, xaAirLStFnsigs(st)),
+						func() any {
+							return (!(alTruthy(xaSbHasP(alStr(tst), sh))))
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Value arms of `case` clauses that all have a body, the last one a `t`/`else` default, else nil.
+func xaAirLUniqCaseArms(cls any, sh any, acc any) any {
+	if (!(pairp(cls) &&
+		pairp(alHead(cls)) &&
+		alTruthy(xaAirProperListP(alHead(cls))) &&
+		pairp(alTail(alHead(cls))))) {
+		return nil
+	} else if pairp(alTail(cls)) {
+		return xaAirLUniqCaseArms(
+			alTail(cls),
+			sh,
+			alCons(alCons(xaAirLUniqLast(alTail(alHead(cls))), sh), acc),
+		)
+	} else if alTruthy(xaAirLIsCaseDefaultP(alHead(alHead(cls)))) {
+		return alCons(alCons(xaAirLUniqLast(alTail(alHead(cls))), sh), acc)
+	} else {
+		return nil
+	}
+}
+
+// Body value of a walked `let`/`let*` as one arm whose shadow adds the binders, else nil for a malformed form.
+func xaAirLUniqLetArm(args any, sh any, st any) any {
+	if (pairp(args) && pairp(alTail(args)) && alTruthy(xaAirProperListP(alHead(args)))) {
+		sh2 := xaAirLUniqLetShadow(alHead(args), sh, xaAirLStSetqnames(st))
+		if alEq(sh2, alSym("bad")) {
+			return nil
+		} else {
+			return []any{alCons(xaAirLUniqLast(alTail(args)), sh2)}
+		}
+	} else {
+		return nil
+	}
+}
+
+// Shadow map extended with a binding list in order: a binder whose initializer is a `(__xa_uniq "kind" ...)` cast (a
+// `!T` binding the uniqueness checker verified) owns that kind; any other binder, or a name `__xa_setq` mutates, owns
+// none (""); `'bad` for a malformed binding.
+func xaAirLUniqLetShadow(bnds any, sh any, sq any) any {
+	if (bnds == nil) {
+		return sh
+	} else {
+		b0 := xaAirLLetBindName(alHead(bnds))
+		if (b0 == nil) {
+			return alSym("bad")
+		} else {
+			return xaAirLUniqLetShadow(
+				alTail(bnds),
+				xaSbPut(
+					alHead(b0),
+					func() any { if alTruthy(xaSbHasP(alHead(b0), sq)) { return "" }; return xaAirLUniqInitKind(nth(1, b0)) }(),
+					sh,
+				),
+				sq,
+			)
+		}
+	}
+}
+
+// Kind a `!T` binder's `(__xa_uniq "kind" init ...)` initializer casts to, else "" (a contract's non-copying rebind of
+// a `cc-borrow` read owns nothing, see xa-cc-borrow-read-p).
+func xaAirLUniqInitKind(rhs any) any {
+	if (pairp(rhs) &&
+		symbolp(alHead(rhs)) &&
+		(!(alHead(rhs) == nil)) &&
+		alEqual(alStr(alHead(rhs)), "__xa_uniq") &&
+		pairp(alTail(rhs)) &&
+		pairp(alTail(alTail(rhs))) &&
+		stringp(nth(1, rhs)) &&
+		(!(alTruthy(xaCcBorrowReadP(nth(2, rhs)))))) {
+		return nth(1, rhs)
+	} else {
+		return ""
+	}
+}
+
+// Last element of a non-empty proper list.
+func xaAirLUniqLast(xs any) any {
+	if pairp(alTail(xs)) {
+		return xaAirLUniqLast(alTail(xs))
+	} else {
+		return alHead(xs)
 	}
 }
 

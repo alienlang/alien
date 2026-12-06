@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 142 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 154 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2621,6 +2621,203 @@ def xa_air_l_uniq_param_map(kst, env, acc):
             if (stringp(vh) and al_eq(nth(1, head(kst)), sym("uniq")))
             else acc
         ))
+
+# Explicit-stack walk behind xa-air-l-uniq-expr-base over `(expr . shadow)` items; `shadow` maps each name a walked
+# `let`/`let*` binds to its `!T` kind ("" for a plain binder). Every value leaf must yield the one kind `acc`: a leaf
+# with no unique kind, or a second kind, fails the walk with nil, and a diverging leaf (`error`) adds no kind.
+def xa_air_l_uniq_walk(stk, acc, env, st):
+    if (stk is None):
+        return acc
+    else:
+        step = xa_air_l_uniq_step(head(head(stk)), tail(head(stk)), env, st)
+        if (step is None):
+            return None
+        elif al_eq(step, sym("div")):
+            return xa_air_l_uniq_walk(tail(stk), acc, env, st)
+        elif stringp(step):
+            if ((acc is None) or al_equal(acc, step)):
+                return xa_air_l_uniq_walk(tail(stk), step, env, st)
+            else:
+                return None
+        else:
+            return xa_air_l_uniq_walk(xa_append_fast(step, tail(stk)), acc, env, st)
+
+# One xa-air-l-uniq-walk step: the unique container kind leaf `e` yields, `'div` for a form that never returns, the
+# `(expr . shadow)` items (join arms, an update target, a `__xa_uniq` initializer) that decide its kind, or nil.
+def xa_air_l_uniq_step(e, sh, env, st):
+    if symbolp(e):
+        return xa_air_l_uniq_sym_sh(e, sh, env, st)
+    elif (not (pairp(e) and
+        symbolp(head(e)) and
+        (not (head(e) is None)) and
+        al_truthy(xa_air_proper_list_p(e)))):
+        return None
+    else:
+        return xa_air_l_uniq_form_step(symbol_to_string(head(e)), tail(e), sh, env, st)
+
+# Kind a symbol leaf owns: a walked `let` binder shadows the function scope (a `!T` binder owns its kind, a plain
+# binder none); any other name owns what xa-air-l-uniq-sym-base finds for it in the function scope.
+def xa_air_l_uniq_sym_sh(e, sh, env, st):
+    nm = ("" if ((e is None) or al_eq(e, True)) else symbol_to_string(e))
+    if ((not al_equal(nm, "")) and al_truthy(xa_sb_has_p(nm, sh))):
+        k = xa_sb_get_val(nm, sh)
+        if al_equal(k, ""):
+            return None
+        else:
+            return k
+    else:
+        return xa_air_l_uniq_sym_base(e, env, st)
+
+# Step for a call form `(hn . args)`: a join yields its value arms, `__xa_uniq` its initializer (a contract `cc-borrow`
+# read is shared), `return-val` diverges, a local head yields no kind and a module function head its `!T` return kind,
+# else the builtin step.
+def xa_air_l_uniq_form_step(hn, args, sh, env, st):
+    argc = xa_list_len(args)
+    if al_equal(hn, "if"):
+        if al_num_eq(argc, 3):
+            return [cons(nth(1, args), sh), cons(nth(2, args), sh)]
+        else:
+            return None
+    elif al_equal(hn, "cond"):
+        return xa_air_l_uniq_cond_arms(args, sh, env, st, None)
+    elif al_equal(hn, "case"):
+        if (argc >= 2):
+            return xa_air_l_uniq_case_arms(tail(args), sh, None)
+        else:
+            return None
+    elif al_equal(hn, "progn"):
+        if (argc >= 1):
+            return [cons(xa_air_l_uniq_last(args), sh)]
+        else:
+            return None
+    elif (al_equal(hn, "let") or al_equal(hn, "let*")):
+        return xa_air_l_uniq_let_arm(args, sh, st)
+    elif al_equal(hn, "__xa_uniq"):
+        if ((argc >= 2) and (not ((argc >= 3) and al_eq(nth(2, args), sym("cc-borrow"))))):
+            return [cons(nth(1, args), sh)]
+        else:
+            return None
+    elif al_equal(hn, "return-val"):
+        return sym("div")
+    elif ((not al_truthy(xa_bi_alias_p(hn))) and
+        (al_truthy(xa_sb_has_p(hn, sh)) or al_truthy(xa_sb_has_p(hn, env)))):
+        return None
+    elif ((not al_truthy(xa_bi_alias_p(hn))) and al_truthy(xa_sb_has_p(hn, xa_air_l_st_fnsigs(st)))):
+        return xa_air_l_uniq_call_base(hn, st)
+    else:
+        return xa_air_l_uniq_bi_step(xa_bi_name(hn), args, argc, sh, env, st)
+
+# Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error`, or nil.
+def xa_air_l_uniq_bi_step(bn, args, argc, sh, env, st):
+    fp = xa_air_l_uniq_fresh_base(bn, argc)
+    ui = (xa_air_l_uniq_upd_idx(bn, argc) if (fp is None) else -1)
+    if (not (fp is None)):
+        return fp
+    elif (ui >= 0):
+        return [cons(nth(ui, args), sh)]
+    elif (al_equal(bn, "error") or al_equal(bn, "__xa_contract_fail")):
+        return sym("div")
+    elif (al_truthy(xa_air_l_apply_vec_p(bn, args, env, st)) and
+        (not al_truthy(xa_sb_has_p(symbol_to_string(head(args)), sh)))):
+        return "vec"
+    else:
+        return None
+
+# Value arms of a `cond` whose every clause has a body and whose last test is an unshadowed `t`, `else` or
+# `otherwise` (a catch-all for codegen and the uniqueness checker alike, so no fallthrough yields nil), else nil.
+def xa_air_l_uniq_cond_arms(cls, sh, env, st, acc):
+    if (not (pairp(cls) and
+        pairp(head(cls)) and
+        al_truthy(xa_air_proper_list_p(head(cls))) and
+        pairp(tail(head(cls))))):
+        return None
+    elif pairp(tail(cls)):
+        return xa_air_l_uniq_cond_arms(tail(cls), sh, env, st, cons(cons(xa_air_l_uniq_last(tail(head(cls))), sh), acc))
+    elif al_truthy(xa_air_l_uniq_catch_all_p(head(head(cls)), sh, env, st)):
+        return cons(cons(xa_air_l_uniq_last(tail(head(cls))), sh), acc)
+    else:
+        return None
+
+# True for a `cond` test codegen (xa-air-l-is-cond-default-p) and the uniqueness checker both take as unconditional,
+# with no walked `let` binder shadowing the keyword.
+def xa_air_l_uniq_catch_all_p(tst, sh, env, st):
+    return (
+        (
+            (
+                al_bool((not al_truthy(xa_sb_has_p(symbol_to_string(tst), sh))))
+                if al_truthy(xa_air_l_is_cond_default_p(tst, env, xa_air_l_st_fnsigs(st)))
+                else None
+            )
+            if (not (tst is None))
+            else None
+        )
+        if symbolp(tst)
+        else None
+    )
+
+# Value arms of `case` clauses that all have a body, the last one a `t`/`else` default, else nil.
+def xa_air_l_uniq_case_arms(cls, sh, acc):
+    if (not (pairp(cls) and
+        pairp(head(cls)) and
+        al_truthy(xa_air_proper_list_p(head(cls))) and
+        pairp(tail(head(cls))))):
+        return None
+    elif pairp(tail(cls)):
+        return xa_air_l_uniq_case_arms(tail(cls), sh, cons(cons(xa_air_l_uniq_last(tail(head(cls))), sh), acc))
+    elif al_truthy(xa_air_l_is_case_default_p(head(head(cls)))):
+        return cons(cons(xa_air_l_uniq_last(tail(head(cls))), sh), acc)
+    else:
+        return None
+
+# Body value of a walked `let`/`let*` as one arm whose shadow adds the binders, else nil for a malformed form.
+def xa_air_l_uniq_let_arm(args, sh, st):
+    if (pairp(args) and pairp(tail(args)) and al_truthy(xa_air_proper_list_p(head(args)))):
+        sh2 = xa_air_l_uniq_let_shadow(head(args), sh, xa_air_l_st_setqnames(st))
+        if al_eq(sh2, sym("bad")):
+            return None
+        else:
+            return [cons(xa_air_l_uniq_last(tail(args)), sh2)]
+    else:
+        return None
+
+# Shadow map extended with a binding list in order: a binder whose initializer is a `(__xa_uniq "kind" ...)` cast (a
+# `!T` binding the uniqueness checker verified) owns that kind; any other binder, or a name `__xa_setq` mutates, owns
+# none (""); `'bad` for a malformed binding.
+def xa_air_l_uniq_let_shadow(bnds, sh, sq):
+    if (bnds is None):
+        return sh
+    else:
+        b0 = xa_air_l_let_bind_name(head(bnds))
+        if (b0 is None):
+            return sym("bad")
+        else:
+            return xa_air_l_uniq_let_shadow(tail(bnds), xa_sb_put(
+                head(b0),
+                ("" if al_truthy(xa_sb_has_p(head(b0), sq)) else xa_air_l_uniq_init_kind(nth(1, b0))),
+                sh
+            ), sq)
+
+# Kind a `!T` binder's `(__xa_uniq "kind" init ...)` initializer casts to, else "" (a contract's non-copying rebind of
+# a `cc-borrow` read owns nothing, see xa-cc-borrow-read-p).
+def xa_air_l_uniq_init_kind(rhs):
+    if (pairp(rhs) and
+        symbolp(head(rhs)) and
+        (not (head(rhs) is None)) and
+        al_equal(symbol_to_string(head(rhs)), "__xa_uniq") and
+        pairp(tail(rhs)) and
+        pairp(tail(tail(rhs))) and
+        stringp(nth(1, rhs)) and
+        (not al_truthy(xa_cc_borrow_read_p(nth(2, rhs))))):
+        return nth(1, rhs)
+    else:
+        return ""
+
+# Last element of a non-empty proper list.
+def xa_air_l_uniq_last(xs):
+    if pairp(tail(xs)):
+        return xa_air_l_uniq_last(tail(xs))
+    else:
+        return head(xs)
 
 # Lower constant-index `__xa_raw_{f64,i64}_ref`: check tag/subtag via `h.is`, refine to the exact raw-struct kind
 # after the subtag check, verify header size, load and box the raw field (with overflow-to-bignum for i64), or

@@ -506,6 +506,13 @@
 (def xa-cc-copy-tag-p (tag)
   (and (pairp tag) (eq (car tag) 'cc-copy) (pairp (cdr tag)) (symbolp (nth 1 tag))))
 
+;; Recognizes a contract wrapper's shared read `(__xa_uniq nil <param> cc-borrow)` of a `!T` parameter
+;; (xa-cc-copy-bind, xa-cc-shared-binds). A `!T` cast of it is a non-copying rebind of the very object an `ensures`
+;; reads after the body, so neither the type-annotation strip nor AIR lowering lets that rebind update it in place.
+(def xa-cc-borrow-read-p (e)
+  (and (pairp e) (eq (car e) '__xa_uniq) (pairp (cdr e)) (null (nth 1 e)) (pairp (cdr (cdr e))) (symbolp (nth 2 e))
+       (pairp (cdr (cdr (cdr e)))) (eq (nth 3 e) 'cc-borrow) (null (cdr (cdr (cdr (cdr e)))))))
+
 ;; Tests whether parameter name `s` is already in a small provenance list `xs`.
 (def xa-cc-str-mem-p (s xs)
   (cond
@@ -602,7 +609,8 @@
     (xa-cc-mut-cont acc mut kstk state)
     (xa-cc-mut-eval (car args) env mut (cons (list 'or-arg (cdr args) env acc) kstk) state)))
 
-;; Applies callee `!T` parameter and FBIP updater mutation effects once all call arguments are evaluated.
+;; Applies callee `!T` parameter and FBIP updater mutation effects once all call arguments are evaluated. The updated
+;; container of an in-place SIMD/beam builtin (xa-uq-ro-upd-idx) counts as mutated like a `put`/`*-set` target.
 (def xa-cc-mut-finish-call (hn pvals env mut kstk state)
   (let* ((is-bi (xa-bi-alias-p hn))
          (bhn (if is-bi (xa-bi-name hn) hn))
@@ -618,7 +626,9 @@
                  (pu (if (or (null uhit) (null (cdr uhit))) nil (car (cdr uhit))))
                  (mut1 (xa-cc-mut-mark-call pvals pu mut)))
             (xa-cc-mut-cont nil mut1 kstk state))
-          (let ((tidx (xa-uq-upd-target-idx bhn (xa-list-len pvals))))
+          (let* ((argc (xa-list-len pvals))
+                 (tidx0 (xa-uq-upd-target-idx bhn argc))
+                 (tidx (if (>= tidx0 0) tidx0 (xa-uq-ro-upd-idx bhn argc))))
             (cond
               ((>= tidx 0)
                (let ((tp (nth tidx pvals)))
