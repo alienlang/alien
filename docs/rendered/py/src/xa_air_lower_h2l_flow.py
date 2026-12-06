@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 174 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 216 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -295,15 +295,17 @@ def xa_air_h2l_mp_cset(cands, kind_map, acc):
     else:
         return xa_air_h2l_mp_cset(tail(cands), kind_map, xa_air_h2l_mp_cset_params(nth(1, head(cands)), kind_map, acc))
 
-# Canonical name of a kind that edge-based param inference propagates (fixnums, the list family, the vector family,
-# strings, symbols, maps and typed vectors; the `str`/`sym` kind aliases of `h.check` canonicalize), else nil. Boxed
-# `f64` stays out: an `f64` param kind selects the unboxed-loop rewrite.
+# Canonical name of a kind that edge-based param inference propagates (fixnums, boxed `f64`, the list family, the
+# vector family, strings, symbols, maps and typed vectors; the `str`/`sym` kind aliases of `h.check` canonicalize),
+# else nil. A param every edge feeds a boxed `f64` (an `if`/`cond` join of f64 arms, a loop-carried float) becomes an
+# `f64` param: its consumers take the inline unboxed path and `xa-air-h2l-fp-select` may unbox it entirely.
 def xa_air_h2l_mp_kind(k):
     if al_equal(k, "str"):
         return "string"
     elif al_equal(k, "sym"):
         return "symbol"
     elif (al_equal(k, "fix") or
+        al_equal(k, "f64") or
         al_equal(k, "pair") or
         al_equal(k, "nil") or
         al_equal(k, "list") or
@@ -733,9 +735,10 @@ def xa_air_h2l_single_def_blocks(blocks, b, nb, insts, i, n, acc):
         v = xa_air_blk_insts(al_vec_ref(blocks, b))
         return xa_air_h2l_single_def_blocks(blocks, al_wrap((b + 1)), nb, v, 0, al_len(v), acc)
 
-# Compute the subset of box candidates whose uses can consume their unboxed representations.
+# Compute the subset of box candidates whose uses can consume their unboxed representations; `mb0` holds the box
+# producers that keep their box regardless (one value two box events could share, see `xa-air-h2l-fp-mat-bad`).
 # local
-def xa_air_h2l_f64_elide_set(blocks, nb, valtbl, subst, kmap, conv, bpm, info):
+def xa_air_h2l_f64_elide_set(blocks, nb, valtbl, subst, kmap, conv, bpm, info, mb0):
     cands = nth(1, info)
     if (cands is None):
         return {}
@@ -745,7 +748,7 @@ def xa_air_h2l_f64_elide_set(blocks, nb, valtbl, subst, kmap, conv, bpm, info):
             if al_num_eq(al_len(conv), 0)
             else xa_air_h2l_single_def_blocks(blocks, 0, nb, None, 0, 0, {})
         )
-        mb = xa_air_h2l_scan_f64_uses_blks(blocks, 0, nb, valtbl, subst, defs, kmap, conv, bpm, nth(2, info), {})
+        mb = xa_air_h2l_scan_f64_uses_blks(blocks, 0, nb, valtbl, subst, defs, kmap, conv, bpm, nth(2, info), mb0)
         return xa_air_h2l_build_elide_set(cands, mb, {})
 
 # Drop candidates used by an instruction or terminator of another block.
@@ -807,9 +810,12 @@ def xa_air_h2l_fp_all_vars_p(ops):
     else:
         return None
 
-# Unbox only arguments of unconditional jumps; a load on a conditional edge could execute on its untaken path.
+# Every edge passes one variable per parameter. An edge argument is unboxed before its terminator, so a conditional
+# edge (`br`/`switch`) loads it even on the untaken path: there, every argument of an `f64` parameter must itself be a
+# known `f64` (as edge-based inference proves for a join of f64 arms); an unconditional `jump` may rely on the target
+# parameter's own fact.
 # local
-def xa_air_h2l_fp_edges_ok_p(edges, nps, blocks):
+def xa_air_h2l_fp_edges_ok_p(edges, ps, blocks, kmap):
     if (edges is None):
         return True
     else:
@@ -819,16 +825,30 @@ def xa_air_h2l_fp_edges_ok_p(edges, nps, blocks):
         return (
             (
                 (
-                    xa_air_h2l_fp_edges_ok_p(tail(edges), nps, blocks)
-                    if al_truthy(xa_air_h2l_fp_all_vars_p(args))
+                    xa_air_h2l_fp_edges_ok_p(tail(edges), ps, blocks, kmap)
+                    if al_truthy((
+                        True
+                        if al_equal(str(xa_air_term_op(term)), "jump")
+                        else xa_air_h2l_fp_args_known_p(args, ps, kmap)
+                    ))
                     else None
                 )
-                if al_num_eq(xa_list_len(args), nps)
+                if al_truthy(xa_air_h2l_fp_all_vars_p(args))
                 else None
             )
-            if al_equal(str(xa_air_term_op(term)), "jump")
+            if al_num_eq(xa_list_len(args), xa_list_len(ps))
             else None
         )
+
+# True when every edge argument bound to an `f64`-kind parameter is a known `f64` variable.
+def xa_air_h2l_fp_args_known_p(args, ps, kmap):
+    if ((args is None) or (ps is None)):
+        return True
+    elif (al_equal(xa_sb_get_val(nth(0, head(ps)), kmap), "f64") and
+        (not al_equal(xa_sb_get_val(xa_air_v_op_arg1(head(args)), kmap), "f64"))):
+        return None
+    else:
+        return xa_air_h2l_fp_args_known_p(tail(args), tail(ps), kmap)
 
 # Add a block's `val` parameters whose kind is `f64` to the candidate set.
 def xa_air_h2l_fp_cand_params(ps, kmap, acc):
@@ -842,8 +862,9 @@ def xa_air_h2l_fp_cand_params(ps, kmap, acc):
             else acc
         ))
 
-# Candidate parameters of non-entry, non-handler `loop-header` blocks that no instruction operand names, that only
-# unconditional `jump`s enter, and whose incoming edges all pass one variable per parameter.
+# Candidate parameters of non-entry, non-handler blocks (loop headers, and joins of two or more edges: a block with a
+# single incoming edge only renames its argument) that no instruction operand names and whose incoming edges all
+# pass one variable per parameter (see `xa-air-h2l-fp-edges-ok-p`).
 # local
 def xa_air_h2l_fp_cands(blocks, b, nb, emap, irefs, kmap, acc):
     if (b >= nb):
@@ -859,14 +880,14 @@ def xa_air_h2l_fp_cands(blocks, b, nb, emap, irefs, kmap, acc):
                 (
                     (
                         (
-                            xa_air_h2l_fp_edges_ok_p(edges, xa_list_len(ps), blocks)
+                            xa_air_h2l_fp_edges_ok_p(edges, ps, blocks, kmap)
                             if (xa_sb_get_val(bname, irefs) is None)
                             else None
                         )
                         if (not al_truthy(xa_air_v_has_attr_p(attrs, "handler")))
                         else None
                     )
-                    if al_truthy(xa_air_v_has_attr_p(attrs, "loop-header"))
+                    if al_truthy(al_or(xa_air_v_has_attr_p(attrs, "loop-header"), lambda: pairp(tail(edges))))
                     else None
                 )
                 if pairp(edges)
@@ -906,7 +927,8 @@ def xa_air_h2l_fp_bin_opnd(opnd, other, other_orig, cands, kmap, bad):
     else:
         return bad
 
-# Scan one block's instructions: candidates are fine as inline f64 consumer operands, bad anywhere else.
+# Scan one block's instructions: candidates are fine as inline f64 consumer operands, bad anywhere else (a refinement
+# the H->L substitution collapses is no use; a narrowing one stays an instruction reading the box).
 def xa_air_h2l_fp_scan_insts(insts, i, n, subst, valtbl, cands, kmap, bad):
     if (i >= n):
         return bad
@@ -915,15 +937,11 @@ def xa_air_h2l_fp_scan_insts(insts, i, n, subst, valtbl, cands, kmap, bad):
         op = str(xa_air_inst_op(ins))
         orig_args = xa_air_inst_args(ins)
         args = xa_air_h2l_subst_ops(orig_args, subst)
-        ck = (
-            sym("skip")
-            if al_equal(op, "h.refine")
-            else xa_air_h2l_is_f64_consumer_op_p(op, args, xa_air_inst_dsts(ins), xa_air_inst_attrs(ins), valtbl)
-        )
+        ck = (xa_air_h2l_is_f64_consumer_op_p(op, args, xa_air_inst_dsts(ins), xa_air_inst_attrs(ins), valtbl) if (not al_equal(op, "h.refine")) else (None if al_truthy(xa_air_h2l_refine_narrows_p(orig_args, kmap)) else sym("skip")))
         nbad = (bad if (al_eq(ck, sym("skip")) or
             al_eq(ck, sym("unbox")) or
             al_eq(ck, sym("sqrt")) or
-            al_eq(ck, sym("f64-to-str"))) else (xa_air_h2l_fp_bin_opnd(nth(2, args), nth(1, args), nth(1, orig_args), cands, kmap, xa_air_h2l_fp_bin_opnd(nth(1, args), nth(2, args), nth(2, orig_args), cands, kmap, bad)) if al_eq(ck, sym("bin")) else xa_air_h2l_fp_bad_ops(args, cands, bad)))
+            al_eq(ck, sym("f64-to-str"))) else (xa_air_h2l_fp_bad_ops([nth(1, args), nth(2, args)], cands, bad) if al_eq(ck, sym("f64-set")) else (xa_air_h2l_fp_bin_opnd(nth(2, args), nth(1, args), nth(1, orig_args), cands, kmap, xa_air_h2l_fp_bin_opnd(nth(1, args), nth(2, args), nth(2, orig_args), cands, kmap, bad)) if al_eq(ck, sym("bin")) else xa_air_h2l_fp_bad_ops(args, cands, bad))))
         return xa_air_h2l_fp_scan_insts(insts, al_wrap((i + 1)), n, subst, valtbl, cands, kmap, nbad)
 
 # Record the edge uses of one `blk-ref`: a candidate passed to a candidate parameter depends on it, to anything
@@ -957,18 +975,407 @@ def xa_air_h2l_fp_scan_term(ops, cands, bpm, bad, deps):
         else:
             return xa_air_h2l_fp_scan_term(tail(ops), cands, bpm, xa_air_h2l_fp_bad_ops([o], cands, bad), deps)
 
-# Scan every block for candidate uses, returning `((bad . deps) . rets)` where `rets` holds the candidates a
-# single-value `ret` returns.
-def xa_air_h2l_fp_scan_blks(blocks, b, nb, subst, valtbl, cands, kmap, bpm, bad, deps, rets):
+# True for a terminator that leaves the function (`ret`, `tailcall`, `trap`).
+def xa_air_h2l_fp_exit_op_p(top):
+    return (al_equal(top, "ret") or (al_equal(top, "tailcall") or al_equal(top, "trap")))
+
+# Names of the blocks a terminator's operands branch to (`blk-ref`, also inside `sw-arm`).
+def xa_air_h2l_fp_term_succs(ops, acc):
+    if (ops is None):
+        return acc
+    elif (pairp(head(ops)) and al_eq(head(head(ops)), sym("blk-ref"))):
+        return xa_air_h2l_fp_term_succs(tail(ops), cons(nth(1, head(ops)), acc))
+    elif (pairp(head(ops)) and al_eq(head(head(ops)), sym("sw-arm"))):
+        return xa_air_h2l_fp_term_succs(cons(nth(2, head(ops)), tail(ops)), acc)
+    else:
+        return xa_air_h2l_fp_term_succs(tail(ops), acc)
+
+# Successor names of a block (its terminator's branch targets).
+def xa_air_h2l_fp_blk_succs(blk):
+    term = xa_air_blk_term(blk)
+    if (term is None):
+        return None
+    else:
+        return xa_air_h2l_fp_term_succs(xa_air_term_args(term), None)
+
+# One backward pass adding to the final region `er` each block that leaves the function or (unless `exits-only`)
+# only branches into `er`. Returns `(er . changed)`.
+def xa_air_h2l_fp_er_pass(blocks, b, exits_only, er, changed):
+    if (b < 0):
+        return cons(er, changed)
+    else:
+        blk = al_vec_ref(blocks, b)
+        bname = xa_air_blk_name(blk)
+        term = xa_air_blk_term(blk)
+        top = ("" if (term is None) else str(xa_air_term_op(term)))
+        in_p = (
+            (
+                al_or(
+                    xa_air_h2l_fp_exit_op_p(top),
+                    lambda: (
+                        (
+                            xa_air_h2l_fp_all_in_p(xa_air_h2l_fp_blk_succs(blk), er)
+                            if (al_equal(top, "jump") or al_equal(top, "br") or al_equal(top, "switch"))
+                            else None
+                        )
+                        if (not al_truthy(exits_only))
+                        else None
+                    )
+                )
+                if (not al_truthy(xa_sb_has_p(bname, er)))
+                else None
+            )
+            if (not (term is None))
+            else None
+        )
+        return xa_air_h2l_fp_er_pass(blocks, al_wrap((b - 1)), exits_only, (xa_sb_put(bname, True, er) if al_truthy(in_p) else er), (changed if al_truthy(changed) else in_p))
+
+# Final region: the blocks from which every path leaves the function without re-entering a cycle (least fixpoint of
+# `xa-air-h2l-fp-er-pass`), so each runs at most once per call. With instruction-level edges (`irefs`: `h.case` arms)
+# the terminators miss successors, so only the exit blocks themselves qualify.
+def xa_air_h2l_fp_er(blocks, nb, irefs, er):
+    r = xa_air_h2l_fp_er_pass(blocks, al_wrap((nb - 1)), al_bool((al_len(irefs) > 0)), er, None)
+    if (al_truthy(tail(r)) and al_num_eq(al_len(irefs), 0)):
+        return xa_air_h2l_fp_er(blocks, nb, irefs, head(r))
+    else:
+        return head(r)
+
+# The final-region blocks reachable from the names of `stk`, as a set.
+def xa_air_h2l_fp_er_reach(stk, blocks, bidx, er, seen):
+    if (stk is None):
+        return seen
+    elif (al_truthy(xa_sb_has_p(head(stk), seen)) or
+        (not al_truthy(xa_sb_has_p(head(stk), er))) or
+        (bidx.get(head(stk)) is None)):
+        return xa_air_h2l_fp_er_reach(tail(stk), blocks, bidx, er, seen)
+    else:
+        return xa_air_h2l_fp_er_reach(xa_rev_prepend(xa_air_h2l_fp_blk_succs(al_vec_ref(blocks, bidx.get(head(stk)))), tail(stk)), blocks, bidx, er, xa_sb_put(head(stk), True, seen))
+
+# Box events of block `b`: the candidates its top re-boxes (`mat`) and the candidate its single-value `ret` returns
+# (`r1`). Each event boxes its value afresh when the value's memo is `nil` (its box was elided).
+def xa_air_h2l_fp_evs(b, mat, r1):
+    ms = xa_sb_get_val(b, mat)
+    rv = xa_sb_get_val(b, r1)
+    if ((rv is None) or al_truthy(xa_air_h2l_fp_name_in_p(rv, ms))):
+        return ms
+    else:
+        return cons(rv, ms)
+
+# Box events of every block of `bs`, prepended to `acc`.
+def xa_air_h2l_fp_evs_of(bs, mat, r1, acc):
+    if (bs is None):
+        return acc
+    else:
+        return xa_air_h2l_fp_evs_of(tail(bs), mat, r1, xa_append_fast(xa_air_h2l_fp_evs(head(bs), mat, r1), acc))
+
+# Keep one box per value on every path: resolve each two box events of one path (two of one block, or one of block
+# `u` and one of a final-region block `u` reaches; `us` are the event blocks) that may box one elided value. `anc`
+# maps each event candidate to its final-region ancestry and `al` holds the loop-region may-alias facts. Returns
+# `acc`, `(bad . mbox)`.
+def xa_air_h2l_fp_mat_bad(us, mat, r1, anc, al, cands, ercs, blocks, bidx, er, acc):
+    if (us is None):
+        return acc
+    else:
+        evs = xa_air_h2l_fp_evs(head(us), mat, r1)
+        rs = map_keys(xa_air_h2l_fp_er_reach(xa_air_h2l_fp_blk_succs(al_vec_ref(blocks, bidx.get(head(us)))), blocks, bidx, er, {}))
+        return xa_air_h2l_fp_mat_bad(tail(us), mat, r1, anc, al, cands, ercs, blocks, bidx, er, xa_air_h2l_fp_pair_bad(evs, evs, xa_air_h2l_fp_evs_of(rs, mat, r1, None), anc, al, cands, ercs, acc))
+
+# Resolve each event of `ps` against every other event of its block (`evs`) and every event of a later block
+# (`later`, where the same candidate counts too).
+def xa_air_h2l_fp_pair_bad(ps, evs, later, anc, al, cands, ercs, acc):
+    if (ps is None):
+        return acc
+    else:
+        return xa_air_h2l_fp_pair_bad(tail(ps), evs, later, anc, al, cands, ercs, xa_air_h2l_fp_clash_all(head(ps), xa_air_h2l_fp_drop_name(head(ps), evs, later), anc, al, cands, ercs, acc))
+
+# Resolve the events of `p` and of each name of `qs`.
+def xa_air_h2l_fp_clash_all(p, qs, anc, al, cands, ercs, acc):
+    if (qs is None):
+        return acc
+    else:
+        return xa_air_h2l_fp_clash_all(p, tail(qs), anc, al, cands, ercs, xa_air_h2l_fp_clash(p, head(qs), anc, al, cands, ercs, acc))
+
+# Resolve two box events of `p` and `q`: when `q` is `p` the candidate stays boxed (`bad`, as before), else the
+# shared final-region ancestry and the origins of each loop-region alias between an ancestor of each keep their box
+# (`xa-air-h2l-fp-resolve`).
+def xa_air_h2l_fp_clash(p, q, anc, al, cands, ercs, acc):
+    pm = xa_sb_get_val(p, anc)
+    ap = ([p] if (pm is None) else map_keys(pm))
+    aq = (xa_sb_put(q, True, {}) if (xa_sb_get_val(q, anc) is None) else xa_sb_get_val(q, anc))
+    if al_equal(p, q):
+        return cons(xa_sb_put(p, True, head(acc)), tail(acc))
+    else:
+        return xa_air_h2l_fp_al_clash(ap, map_keys(aq), al, cands, ercs, xa_air_h2l_fp_resolve(xa_air_h2l_fp_inter(ap, aq, None), cands, ercs, acc))
+
+# Resolve the origins of each loop-region alias between a name of `us` and a name of `vs`.
+def xa_air_h2l_fp_al_clash(us, vs, al, cands, ercs, acc):
+    if (us is None):
+        return acc
+    else:
+        return xa_air_h2l_fp_al_clash(tail(us), vs, al, cands, ercs, xa_air_h2l_fp_al_clash1(head(us), vs, al, cands, ercs, acc))
+
+# Resolve the origins of each loop-region alias between `u` and a name of `vs`.
+def xa_air_h2l_fp_al_clash1(u, vs, al, cands, ercs, acc):
+    if (vs is None):
+        return acc
+    else:
+        os = xa_air_h2l_fp_al_get(al, u, head(vs))
+        return xa_air_h2l_fp_al_clash1(u, tail(vs), al, cands, ercs, (acc if (os is None) else xa_air_h2l_fp_resolve(map_keys(os), cands, ercs, acc)))
+
+# Give a box to each possible origin of a shared elided value among `xs`: a box producer keeps its box (`mbox`) and
+# a candidate defined outside the final region stays boxed (`bad`); a final-region candidate needs nothing, since
+# its own origins are among `xs` and it then carries their box as its memo. `acc` is `(bad . mbox)`.
+def xa_air_h2l_fp_resolve(xs, cands, ercs, acc):
+    if (xs is None):
+        return acc
+    elif (not al_truthy(xa_sb_has_p(head(xs), cands))):
+        return xa_air_h2l_fp_resolve(tail(xs), cands, ercs, cons(head(acc), xa_sb_put(head(xs), True, tail(acc))))
+    elif al_truthy(xa_sb_has_p(head(xs), ercs)):
+        return xa_air_h2l_fp_resolve(tail(xs), cands, ercs, acc)
+    else:
+        return xa_air_h2l_fp_resolve(tail(xs), cands, ercs, cons(xa_sb_put(head(xs), True, head(acc)), tail(acc)))
+
+# The names of `xs` that set `m` holds, prepended to `acc`.
+def xa_air_h2l_fp_inter(xs, m, acc):
+    if (xs is None):
+        return acc
+    elif al_truthy(xa_sb_has_p(head(xs), m)):
+        return xa_air_h2l_fp_inter(tail(xs), m, cons(head(xs), acc))
+    else:
+        return xa_air_h2l_fp_inter(tail(xs), m, acc)
+
+# The names of `xs` other than `p`, prepended to `acc`.
+def xa_air_h2l_fp_drop_name(p, xs, acc):
+    if (xs is None):
+        return acc
+    elif al_equal(p, head(xs)):
+        return xa_air_h2l_fp_drop_name(p, tail(xs), acc)
+    else:
+        return xa_air_h2l_fp_drop_name(p, tail(xs), cons(head(xs), acc))
+
+# Map each name of `ps` to its ancestor set along the reverse nil-flow edges `rdeps` (itself included).
+def xa_air_h2l_fp_anc_map(ps, rdeps, acc):
+    if (ps is None):
+        return acc
+    elif al_truthy(xa_sb_has_p(head(ps), acc)):
+        return xa_air_h2l_fp_anc_map(tail(ps), rdeps, acc)
+    else:
+        return xa_air_h2l_fp_anc_map(tail(ps), rdeps, xa_sb_put(head(ps), xa_air_h2l_fp_anc([head(ps)], rdeps, {}), acc))
+
+# The names reachable from the names of `stk` along `rdeps`, as a set.
+def xa_air_h2l_fp_anc(stk, rdeps, seen):
+    if (stk is None):
+        return seen
+    elif al_truthy(xa_sb_has_p(head(stk), seen)):
+        return xa_air_h2l_fp_anc(tail(stk), rdeps, seen)
+    else:
+        return xa_air_h2l_fp_anc(xa_rev_prepend(xa_sb_get_val(head(stk), rdeps), tail(stk)), rdeps, xa_sb_put(head(stk), True, seen))
+
+# Edge records `(src dst args)` of the function: source and target block names and the argument operands after
+# `subst`.
+def xa_air_h2l_fp_edges(blocks, b, nb, subst, acc):
     if (b >= nb):
-        return cons(cons(bad, deps), rets)
+        return acc
+    else:
+        blk = al_vec_ref(blocks, b)
+        term = xa_air_blk_term(blk)
+        return xa_air_h2l_fp_edges(blocks, al_wrap((b + 1)), nb, subst, (
+            acc
+            if (term is None)
+            else xa_air_h2l_fp_edges_ops(xa_air_h2l_subst_ops(xa_air_term_args(term), subst), xa_air_blk_name(blk), acc)
+        ))
+
+# Add the edges of a terminator's `blk-ref`/`sw-arm` operands leaving block `sn`.
+def xa_air_h2l_fp_edges_ops(ops, sn, acc):
+    if (ops is None):
+        return acc
+    elif (pairp(head(ops)) and al_eq(head(head(ops)), sym("blk-ref"))):
+        return xa_air_h2l_fp_edges_ops(tail(ops), sn, cons([sn, nth(1, head(ops)), nth(2, head(ops))], acc))
+    elif (pairp(head(ops)) and al_eq(head(head(ops)), sym("sw-arm"))):
+        return xa_air_h2l_fp_edges_ops(cons(nth(2, head(ops)), tail(ops)), sn, acc)
+    else:
+        return xa_air_h2l_fp_edges_ops(tail(ops), sn, acc)
+
+# `(param . arg)` pairs of one edge for the target parameters `ps` that are candidates with a variable argument,
+# prepended to `acc`.
+def xa_air_h2l_fp_edge_pairs(ps, args, cands, acc):
+    if ((ps is None) or (args is None)):
+        return acc
+    else:
+        return xa_air_h2l_fp_edge_pairs(tail(ps), tail(args), cands, (
+            cons(cons(nth(0, head(ps)), xa_air_v_op_arg1(head(args))), acc)
+            if (al_truthy(xa_sb_has_p(nth(0, head(ps)), cands)) and
+                al_eq(xa_air_v_op_tag(head(args)), sym("var")))
+            else acc
+        ))
+
+# Reverse nil-flow edges into final-region blocks, `q -> (v ...)`: a value `v` that may carry a `nil` memo (`ncap`:
+# a candidate or an elidable box producer) passed to candidate parameter `q`, unless the source block re-boxes `v`
+# first (it then passes that box as the memo). These blocks run at most once per call, so the edges are exact.
+def xa_air_h2l_fp_rdeps(es, bpm, er, cands, ncap, mat, acc):
+    if (es is None):
+        return acc
+    else:
+        e = head(es)
+        return xa_air_h2l_fp_rdeps(tail(es), bpm, er, cands, ncap, mat, (
+            xa_air_h2l_fp_rdeps_pairs(xa_air_h2l_fp_edge_pairs(xa_sb_get_val(nth(1, e), bpm), nth(2, e), cands, None), ncap, xa_sb_get_val(nth(0, e), mat), acc)
+            if al_truthy(xa_sb_has_p(nth(1, e), er))
+            else acc
+        ))
+
+# Add the nil-flow `(param . arg)` pairs of one edge (`rb`: the candidates its source block re-boxes).
+def xa_air_h2l_fp_rdeps_pairs(prs, ncap, rb, acc):
+    if (prs is None):
+        return acc
+    elif (al_truthy(xa_sb_has_p(tail(head(prs)), ncap)) and
+        (not al_truthy(xa_air_h2l_fp_name_in_p(tail(head(prs)), rb)))):
+        return xa_air_h2l_fp_rdeps_pairs(tail(prs), ncap, rb, xa_sb_put(head(head(prs)), cons(tail(head(prs)), xa_sb_get_val(head(head(prs)), acc)), acc))
+    else:
+        return xa_air_h2l_fp_rdeps_pairs(tail(prs), ncap, rb, acc)
+
+# Origin set recorded for the may-alias fact of `x` and `y` in `al`, or nil.
+def xa_air_h2l_fp_al_get(al, x, y):
+    return xa_sb_get_val(y, xa_sb_get_val(x, al))
+
+# Add origin set `os` to the symmetric may-alias fact of `x` and `y`; returns `(al . changed)`.
+def xa_air_h2l_fp_al_add(al, x, y, os):
+    old = xa_air_h2l_fp_al_get(al, x, y)
+    nw = xa_air_h2l_fp_set_add(map_keys(os), ({} if (old is None) else old))
+    if ((not (old is None)) and al_num_eq(al_len(nw), al_len(old))):
+        return cons(al, None)
+    else:
+        al1 = xa_sb_put(x, xa_sb_put(y, nw, xa_sb_get_val(x, al)), al)
+        return cons(xa_sb_put(y, xa_sb_put(x, nw, xa_sb_get_val(y, al1)), al1), True)
+
+# One pass of the loop-region may-alias analysis over the edges `es` into non-final blocks. Values that may carry a
+# `nil` memo alias (hold one elided box at once) as follows: two candidate parameters of the target when their edge
+# arguments are one value or alias, and a parameter and a value live at the target (defined in a strict dominator,
+# `dmap`) when its argument is or aliases that value. A fresh box producer of the loop body aliases nothing older,
+# so a parameter shifted into another one (the previous best kept as runner-up) is not an alias. Each fact records
+# the origins of the shared box. Returns `(al . changed)`.
+def xa_air_h2l_fp_al_pass(es, bpm, er, cands, ncap, dmap, blkidx, idom, al, changed):
+    if (es is None):
+        return cons(al, changed)
+    else:
+        tn = nth(1, head(es))
+        prs = (
+            None
+            if al_truthy(xa_sb_has_p(tn, er))
+            else xa_air_h2l_fp_edge_pairs(xa_sb_get_val(tn, bpm), nth(2, head(es)), cands, None)
+        )
+        r = xa_air_h2l_fp_al_edge(prs, prs, ncap, dmap, blkidx.get(tn), idom, al, None)
+        return xa_air_h2l_fp_al_pass(tail(es), bpm, er, cands, ncap, dmap, blkidx, idom, head(r), (changed if al_truthy(changed) else tail(r)))
+
+# Apply both alias rules to each `(param . arg)` pair of `ps` (`prs`: all pairs of the edge into block index `ti`).
+def xa_air_h2l_fp_al_edge(ps, prs, ncap, dmap, ti, idom, al, changed):
+    if (ps is None):
+        return cons(al, changed)
+    else:
+        y = head(head(ps))
+        a = tail(head(ps))
+        r1 = xa_air_h2l_fp_al_r1(y, a, prs, ncap, al, changed)
+        am = xa_sb_get_val(a, head(r1))
+        zs = (None if (not al_truthy(xa_sb_has_p(a, ncap))) else ([a] if (am is None) else cons(a, map_keys(am))))
+        r2 = xa_air_h2l_fp_al_r2(y, a, zs, prs, dmap, ti, idom, head(r1), tail(r1))
+        return xa_air_h2l_fp_al_edge(tail(ps), prs, ncap, dmap, ti, idom, head(r2), tail(r2))
+
+# Rule 1: parameter `y` (argument `a`) aliases each other parameter of the edge whose argument is `a` or aliases it.
+def xa_air_h2l_fp_al_r1(y, a, qs, ncap, al, changed):
+    if (qs is None):
+        return cons(al, changed)
+    else:
+        a2 = tail(head(qs))
+        os = (None if al_equal(y, head(head(qs))) else ((xa_sb_put(a, True, {}) if al_truthy(xa_sb_has_p(a, ncap)) else None) if al_equal(a, a2) else xa_air_h2l_fp_al_get(al, a, a2)))
+        r = (cons(al, None) if (os is None) else xa_air_h2l_fp_al_add(al, y, head(head(qs)), os))
+        return xa_air_h2l_fp_al_r1(y, a, tail(qs), ncap, head(r), (changed if al_truthy(changed) else tail(r)))
+
+# Rule 2: parameter `y` (argument `a`) aliases each value of `zs` (`a` itself, then the values aliasing it) that is
+# live at the target: not one of its parameters (`prs`) and defined in a strict dominator of block index `ti`.
+def xa_air_h2l_fp_al_r2(y, a, zs, prs, dmap, ti, idom, al, changed):
+    if (zs is None):
+        return cons(al, changed)
+    else:
+        z = head(zs)
+        d = xa_sb_get_val(z, dmap)
+        os = (None if ((d is None) or
+            (ti is None) or
+            al_num_eq(d, ti) or
+            (not al_truthy(xa_air_v_dom_p(d, ti, idom))) or
+            al_truthy(xa_air_h2l_fp_pair_name_p(z, prs))) else (xa_sb_put(a, True, {}) if al_equal(z, a) else xa_air_h2l_fp_al_get(al, a, z)))
+        r = (cons(al, None) if (os is None) else xa_air_h2l_fp_al_add(al, y, z, os))
+        return xa_air_h2l_fp_al_r2(y, a, tail(zs), prs, dmap, ti, idom, head(r), (changed if al_truthy(changed) else tail(r)))
+
+# True when `z` is the parameter of some `(param . arg)` pair of `prs`.
+def xa_air_h2l_fp_pair_name_p(z, prs):
+    if (prs is None):
+        return None
+    elif al_equal(z, head(head(prs))):
+        return True
+    else:
+        return xa_air_h2l_fp_pair_name_p(z, tail(prs))
+
+# The loop-region may-alias facts: `xa-air-h2l-fp-al-pass` iterated to its fixpoint (facts and origins only grow).
+def xa_air_h2l_fp_al_fix(es, bpm, er, cands, ncap, dmap, blkidx, idom, al):
+    r = xa_air_h2l_fp_al_pass(es, bpm, er, cands, ncap, dmap, blkidx, idom, al, None)
+    if al_truthy(tail(r)):
+        return xa_air_h2l_fp_al_fix(es, bpm, er, cands, ncap, dmap, blkidx, idom, head(r))
+    else:
+        return head(r)
+
+# Block index of each candidate parameter, added to `dmap` (which holds the box producers' blocks), and the set of
+# candidates whose block is in the final region. Returns `(dmap . ercs)`.
+def xa_air_h2l_fp_cand_blks(blocks, b, nb, cands, er, dmap, ercs):
+    if (b >= nb):
+        return cons(dmap, ercs)
+    else:
+        blk = al_vec_ref(blocks, b)
+        r = xa_air_h2l_fp_cand_blk_ps(xa_air_blk_params(blk), b, xa_sb_has_p(xa_air_blk_name(blk), er), cands, dmap, ercs)
+        return xa_air_h2l_fp_cand_blks(blocks, al_wrap((b + 1)), nb, cands, er, head(r), tail(r))
+
+# Record the candidates among one block's parameters `ps` (block index `b`, final region when `in-er`).
+def xa_air_h2l_fp_cand_blk_ps(ps, b, in_er, cands, dmap, ercs):
+    if (ps is None):
+        return cons(dmap, ercs)
+    elif al_truthy(xa_sb_has_p(nth(0, head(ps)), cands)):
+        return xa_air_h2l_fp_cand_blk_ps(tail(ps), b, in_er, cands, xa_sb_put(nth(0, head(ps)), b, dmap), (xa_sb_put(nth(0, head(ps)), True, ercs) if al_truthy(in_er) else ercs))
+    else:
+        return xa_air_h2l_fp_cand_blk_ps(tail(ps), b, in_er, cands, dmap, ercs)
+
+# Resolve the box events of the event blocks `us` (`xa-air-h2l-fp-mat-bad`); `pdef` maps each elidable box producer to
+# its block. Returns `(bad . mbox)`: `bad` extended with the candidates that stay boxed, and the producers that keep
+# their box.
+def xa_air_h2l_fp_ev_bad(us, mat, r1, blocks, nb, blkidx, bpm, er, subst, cands, pdef, bad):
+    es = xa_air_h2l_fp_edges(blocks, 0, nb, subst, None)
+    ncap = xa_air_h2l_fp_set_add(map_keys(pdef), xa_air_h2l_fp_set_add(map_keys(cands), {}))
+    cb = xa_air_h2l_fp_cand_blks(blocks, 0, nb, cands, er, xa_air_h2l_merge_maps(map_keys(pdef), pdef, {}), {})
+    anc = xa_air_h2l_fp_anc_map(xa_air_h2l_fp_evs_of(us, mat, r1, None), xa_air_h2l_fp_rdeps(es, bpm, er, cands, ncap, mat, {}), {})
+    al = xa_air_h2l_fp_al_fix(es, bpm, er, cands, ncap, head(cb), blkidx, nth(2, xa_air_opt_blks_pri(blocks, blkidx)), {})
+    return xa_air_h2l_fp_mat_bad(us, mat, r1, anc, al, cands, tail(cb), blocks, blkidx, er, cons(bad, {}))
+
+# True when name `p` occurs in list `xs`.
+def xa_air_h2l_fp_name_in_p(p, xs):
+    if (xs is None):
+        return None
+    elif al_equal(p, head(xs)):
+        return True
+    else:
+        return xa_air_h2l_fp_name_in_p(p, tail(xs))
+
+# Scan every block for candidate uses, returning `(bad deps rets mat r1)`: `rets` holds the candidates a single-value
+# `ret` returns, `r1` maps each such block to the candidate it returns, and `mat` maps each final-region (`er`) block
+# to the candidates it uses boxed. Such a block runs at most once per call, so it re-boxes the raw value there (once,
+# reusing the memo) instead of keeping the parameter boxed on every iteration.
+def xa_air_h2l_fp_scan_blks(blocks, b, nb, subst, valtbl, cands, kmap, bpm, er, bad, deps, rets, mat, r1):
+    if (b >= nb):
+        return [bad, deps, rets, mat, r1]
     else:
         blk = al_vec_ref(blocks, b)
         insts = xa_air_blk_insts(blk)
-        bad1 = xa_air_h2l_fp_scan_insts(insts, 0, al_len(insts), subst, valtbl, cands, kmap, bad)
         term = xa_air_blk_term(blk)
         targs = (None if (term is None) else xa_air_h2l_subst_ops(xa_air_term_args(term), subst))
         top = ("" if (term is None) else str(xa_air_term_op(term)))
+        exit_p = xa_sb_has_p(xa_air_blk_name(blk), er)
+        bad1 = xa_air_h2l_fp_scan_insts(insts, 0, al_len(insts), subst, valtbl, cands, kmap, ({} if al_truthy(exit_p) else bad))
         ret1 = (
             al_equal(top, "ret") and
             (
@@ -976,8 +1383,32 @@ def xa_air_h2l_fp_scan_blks(blocks, b, nb, subst, valtbl, cands, kmap, bpm, bad,
                 (al_bool((tail(targs) is None)) and al_eq(xa_air_v_op_tag(head(targs)), sym("var")))
             )
         )
+        rv = (xa_air_v_op_arg1(head(targs)) if al_truthy(ret1) else None)
         r = (cons(bad1, deps) if (term is None) else (cons(bad1, deps) if al_truthy(ret1) else (xa_air_h2l_fp_scan_term(targs, cands, bpm, bad1, deps) if (al_equal(top, "jump") or al_equal(top, "br") or al_equal(top, "switch")) else cons(xa_air_h2l_fp_bad_ops(targs, cands, bad1), deps))))
-        return xa_air_h2l_fp_scan_blks(blocks, al_wrap((b + 1)), nb, subst, valtbl, cands, kmap, bpm, head(r), tail(r), (xa_sb_put(xa_air_v_op_arg1(head(targs)), True, rets) if al_truthy(ret1) else rets))
+        bm = (head(r) if al_truthy(exit_p) else None)
+        return xa_air_h2l_fp_scan_blks(blocks, al_wrap((b + 1)), nb, subst, valtbl, cands, kmap, bpm, er, (bad if al_truthy(exit_p) else head(r)), tail(r), (xa_sb_put(rv, True, rets) if al_truthy(ret1) else rets), (
+            mat
+            if ((bm is None) or al_num_eq(al_len(bm), 0))
+            else xa_sb_put(xa_air_blk_name(blk), map_keys(bm), mat)
+        ), (
+            xa_sb_put(xa_air_blk_name(blk), rv, r1)
+            if (al_truthy(ret1) and al_truthy(xa_sb_has_p(rv, cands)))
+            else r1
+        ))
+
+# Add every candidate some exit block re-boxes to the set `acc` (those parameters carry a memo).
+def xa_air_h2l_fp_mat_cands(ks, mat, acc):
+    if (ks is None):
+        return acc
+    else:
+        return xa_air_h2l_fp_mat_cands(tail(ks), mat, xa_air_h2l_fp_set_add(xa_sb_get_val(head(ks), mat), acc))
+
+# Add the names of a list to a set.
+def xa_air_h2l_fp_set_add(xs, acc):
+    if (xs is None):
+        return acc
+    else:
+        return xa_air_h2l_fp_set_add(tail(xs), xa_sb_put(head(xs), True, acc))
 
 # Candidates that are neither bad nor (transitively) passed to a dropped candidate parameter.
 def xa_air_h2l_fp_keep(names, bad, deps, acc):
@@ -1053,23 +1484,37 @@ def xa_air_h2l_fp_only_kept(names, keep, acc):
     else:
         return xa_air_h2l_fp_only_kept(tail(names), keep, (xa_sb_put(head(names), True, acc) if al_truthy(xa_sb_has_p(head(names), keep)) else acc))
 
-# The loop-carried f64 parameters to unbox and the subset needing a memo. Build the block-parameter index only
-# when at least one candidate needs edge-use analysis.
+# The f64 block parameters to unbox, the subset needing a memo (returned or re-boxed by an exit block), the
+# block-parameter index, the exit-block re-box map and the box producers that must keep their box (see
+# `xa-air-h2l-fp-mat-bad`; `pdef` maps each elidable producer to its block). Build the index only when at least one
+# candidate needs edge-use analysis, and run the box-event analysis only when some block boxes a candidate (`us`).
 # local
-def xa_air_h2l_fp_select(blocks, nb, escan, kmap, subst, valtbl):
+def xa_air_h2l_fp_select(blocks, nb, blkidx, escan, kmap, subst, valtbl, pdef):
     cands = xa_air_h2l_fp_cands(blocks, 1, nb, head(escan), tail(escan), kmap, {})
     if al_num_eq(al_len(cands), 0):
-        return [cands, {}, None]
+        return [cands, {}, None, {}, {}]
     else:
         bpm = xa_air_h2l_fp_bparams(blocks, 0, nb, {})
-        r = xa_air_h2l_fp_scan_blks(blocks, 0, nb, subst, valtbl, cands, kmap, bpm, {}, {}, {})
-        deps = tail(head(r))
-        keep = xa_air_h2l_fp_prune_fix(deps, xa_air_h2l_fp_keep(map_keys(cands), head(head(r)), deps, {}))
+        er = xa_air_h2l_fp_er(blocks, nb, tail(escan), {})
+        r = xa_air_h2l_fp_scan_blks(blocks, 0, nb, subst, valtbl, cands, kmap, bpm, er, {}, {}, {}, {}, {})
+        deps = nth(1, r)
+        mat = nth(3, r)
+        r1 = nth(4, r)
+        us = map_keys(xa_air_h2l_fp_set_add(map_keys(r1), xa_air_h2l_fp_set_add(map_keys(mat), {})))
+        bm = (
+            cons(nth(0, r), {})
+            if (us is None)
+            else xa_air_h2l_fp_ev_bad(us, mat, r1, blocks, nb, blkidx, bpm, er, subst, cands, pdef, nth(0, r))
+        )
+        keep = xa_air_h2l_fp_prune_fix(deps, xa_air_h2l_fp_keep(map_keys(cands), head(bm), deps, {}))
         names = map_keys(keep)
+        need = xa_air_h2l_fp_mat_cands(map_keys(mat), mat, nth(2, r))
         return [
             keep,
-            xa_air_h2l_fp_memo_fix(names, deps, keep, xa_air_h2l_fp_only_kept(map_keys(tail(r)), keep, {})),
-            bpm
+            xa_air_h2l_fp_memo_fix(names, deps, keep, xa_air_h2l_fp_only_kept(map_keys(need), keep, {})),
+            bpm,
+            mat,
+            tail(bm)
         ]
 
 # Assign fresh raw `f64` names (and memo `val` names where `memo` asks) to each selected parameter: returns
@@ -1188,6 +1633,63 @@ def xa_air_h2l_fp_close(term, conv, bpm, st):
     else:
         return xa_air_h2l_close_blk(term, st)
 
+# Re-box, at the top of an exit block, each unboxed parameter of `ps` it uses boxed (see `xa-air-h2l-fp-mat-one`).
+def xa_air_h2l_fp_mat_blk(ps, conv, st):
+    if (ps is None):
+        return st
+    elif al_truthy(xa_sb_has_p(head(ps), conv)):
+        return xa_air_h2l_fp_mat_blk(tail(ps), conv, xa_air_h2l_fp_mat_one(head(ps), xa_sb_get_val(head(ps), conv), st))
+    else:
+        return xa_air_h2l_fp_mat_blk(tail(ps), conv, st)
+
+# Re-box unboxed parameter `p` (`c` = `(raw . memo-or-nil)`) once: its non-nil memo (the original box, keeping its
+# identity) or else a fresh box. The block's boxed uses of `p` read the box through the substitution map, and f64
+# consumers keep the raw register through `f64-unbox-map`.
+def xa_air_h2l_fp_mat_one(p, c, st):
+    src = xa_air_h2l_st_src(st)
+    r = (
+        xa_air_h2l_box_f64_to(head(c), None, None, None, st)
+        if (tail(c) is None)
+        else (
+            lambda wr:
+                (
+                    lambda cr:
+                        (
+                            lambda brb:
+                                (
+                                    lambda brj:
+                                        (
+                                            lambda jv:
+                                                (
+                                                    lambda st1:
+                                                        (
+                                                            lambda bxr:
+                                                                (
+                                                                    lambda st2:
+                                                                        cons(head(jv), xa_air_h2l_open_blk(head(brj), [[head(jv), "val", None]], None, st2))
+                                                                )(xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(brj), [head(bxr)], src), tail(bxr)))
+                                                        )(xa_air_h2l_box_f64_to(head(c), None, None, None, xa_air_h2l_open_blk(head(brb), None, None, st1)))
+                                                )(xa_air_h2l_close_blk(
+                                                        xa_air_h2l_br_term(head(cr), head(brb), None, head(brj), [tail(c)], src),
+                                                        tail(jv)
+                                                    ))
+                                        )(xa_air_h2l_fresh_val(tail(brj)))
+                                )(xa_air_h2l_fresh_blk(tail(brb)))
+                        )(xa_air_h2l_fresh_blk(tail(cr)))
+                )(xa_air_h2l_emit_fresh("b1", "l.eq", [[sym("var"), head(wr)], [sym("imm-i"), 7]], tail(wr)))
+        )(xa_air_h2l_emit_fresh("i64", "l.val.bits", [[sym("var"), tail(c)]], st))
+    )
+    st3 = tail(r)
+    st4 = xa_air_h2l_st_set_kinds(
+        st3,
+        xa_sb_put(head(r), "f64", xa_air_h2l_st_kmap(st3)),
+        xa_air_h2l_st_dkmap(st3)
+    )
+    return xa_air_h2l_st_set_f64map(
+        xa_air_h2l_st_set_subst(st4, xa_sb_put(p, head(r), xa_air_h2l_st_subst(st4))),
+        xa_sb_put(head(r), head(c), xa_air_h2l_st_f64map(st4))
+    )
+
 # Lower all AIR-H instructions in a block's instruction vector sequentially into AIR-L.
 def xa_air_h2l_insts_loop(insts, i, n, valtbl, blocks, st):
     if (i >= n):
@@ -1196,7 +1698,8 @@ def xa_air_h2l_insts_loop(insts, i, n, valtbl, blocks, st):
         return xa_air_h2l_insts_loop(insts, al_wrap((i + 1)), n, valtbl, blocks, xa_air_h2l_inst(al_vec_ref(insts, i), valtbl, blocks, st))
 
 # Lower every basic block of a function from AIR-H to AIR-L, resetting `f64-unbox-map` per block (to the raw
-# registers of unboxed f64 parameters, `fp` = `(conv seed bpm)` or nil) and substituting terminator operands.
+# registers of unboxed f64 parameters, `fp` = `(conv seed bpm mat)` or nil) and substituting terminator operands. An
+# exit block first re-boxes the unboxed parameters it uses boxed (`mat`, see `xa-air-h2l-fp-mat-one`).
 def xa_air_h2l_blks_loop(blocks, b, nb, valtbl, fp, seed, st):
     if (b >= nb):
         return st
@@ -1209,20 +1712,34 @@ def xa_air_h2l_blks_loop(blocks, b, nb, valtbl, fp, seed, st):
         insts = xa_air_blk_insts(blk)
         term = xa_air_blk_term(blk)
         st0 = xa_air_h2l_open_blk(bname, bparams, battrs, xa_air_h2l_vs_enter(b, st))
-        st1 = (xa_air_h2l_st_set_f64map(st0, seed) if al_num_eq(b, 0) else st0)
+        st1a = (xa_air_h2l_st_set_f64map(st0, seed) if al_num_eq(b, 0) else st0)
+        mats = (None if (fp is None) else xa_sb_get_val(bname, nth(3, fp)))
+        st1 = (st1a if (mats is None) else xa_air_h2l_fp_mat_blk(mats, nth(0, fp), st1a))
+        bvt = (valtbl if (mats is None) else xa_air_h2l_fp_mat_vt(mats, xa_air_h2l_st_subst(st1), valtbl))
         vs1 = xa_air_h2l_st_vs(st1)
         fz = (None if (vs1 is None) else xa_sb_get_val(b, vs1[7]))
         if (not (fz is None)):
             return xa_air_h2l_blks_loop(blocks, al_wrap((b + 1)), nb, valtbl, fp, seed, xa_air_h2l_st_set_subst(
-                xa_air_h2l_emit_is_br(fz, xa_air_h2l_vs_leave(b, xa_air_h2l_insts_loop(insts, 0, al_wrap((al_len(insts) - 1)), valtbl, blocks, st1))),
+                xa_air_h2l_emit_is_br(fz, xa_air_h2l_vs_leave(b, xa_air_h2l_insts_loop(insts, 0, al_wrap((al_len(insts) - 1)), bvt, blocks, st1))),
                 xa_air_h2l_st_subst(st)
             ))
         else:
-            return xa_air_h2l_blks_loop_term(blocks, b, nb, valtbl, fp, seed, insts, term, st1, st)
+            return xa_air_h2l_blks_loop_term(blocks, b, nb, valtbl, bvt, fp, seed, insts, term, st1, st)
 
-# Lower block `b`'s instructions and its own terminator (the unfused path of `xa-air-h2l-blks-loop`), then continue.
-def xa_air_h2l_blks_loop_term(blocks, b, nb, valtbl, fp, seed, insts, term, st1, st):
-    st2 = xa_air_h2l_vs_leave(b, xa_air_h2l_insts_loop(insts, 0, al_len(insts), valtbl, blocks, st1))
+# Value table for one exit block's instructions: each re-boxed parameter's box (its substitute) borrows the
+# parameter's own entry (a boxed `val` with its `f64` facts), so type and fact queries on the box still answer.
+def xa_air_h2l_fp_mat_vt(ps, subst, valtbl):
+    if (ps is None):
+        return valtbl
+    elif al_truthy(xa_sb_has_p(head(ps), subst)):
+        return xa_air_h2l_fp_mat_vt(tail(ps), subst, map_put(valtbl, xa_sb_get_val(head(ps), subst), valtbl.get(head(ps))))
+    else:
+        return xa_air_h2l_fp_mat_vt(tail(ps), subst, valtbl)
+
+# Lower block `b`'s instructions and its own terminator (the unfused path of `xa-air-h2l-blks-loop`), then continue;
+# `bvt` is the value table for this block's instructions (`valtbl` plus any re-boxed parameter).
+def xa_air_h2l_blks_loop_term(blocks, b, nb, valtbl, bvt, fp, seed, insts, term, st1, st):
+    st2 = xa_air_h2l_vs_leave(b, xa_air_h2l_insts_loop(insts, 0, al_len(insts), bvt, blocks, st1))
     nterm = (
         None
         if (term is None)
@@ -2891,16 +3408,16 @@ def xa_air_h2l_fn_with_data(fn, data_map):
         if (vsr is None)
         else xa_air_h2l_vs_merge_subst(map_keys(head(vsr)), head(vsr), head(sr))
     )
+    finfo = xa_air_h2l_f64_sites(reverse(nth(2, sr)), valtbl, blocks, subst0, kmap1, {}, None, {})
     fsel = (
-        [{}, {}, None]
+        [{}, {}, None, {}, {}]
         if al_truthy(has_reg)
-        else xa_air_h2l_fp_select(blocks, nb, escan, kmap1, subst0, valtbl)
+        else xa_air_h2l_fp_select(blocks, nb, blkidx, escan, kmap1, subst0, valtbl, head(finfo))
     )
     conv0 = head(fsel)
     bpm = nth(2, fsel)
-    finfo = xa_air_h2l_f64_sites(reverse(nth(2, sr)), valtbl, blocks, subst0, kmap1, {}, None, {})
     pbox = nth(2, finfo)
-    elide_m = xa_air_h2l_f64_elide_set(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo)
+    elide_m = xa_air_h2l_f64_elide_set(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo, nth(4, fsel))
     st0a = xa_air_h2l_st_set_elidebox(
         xa_air_h2l_st_set_kinds(
             xa_air_h2l_mk_st(xa_air_h2l_reserve_params(fparams, valtbl), blkidx, subst0),
@@ -2928,7 +3445,7 @@ def xa_air_h2l_fn_with_data(fn, data_map):
         if al_num_eq(al_len(conv0), 0)
         else xa_air_h2l_fp_names(map_keys(conv0), nth(1, fsel), {}, {}, st0b)
     )
-    fp = (None if (fpn is None) else [head(head(fpn)), tail(head(fpn)), bpm])
+    fp = (None if (fpn is None) else [head(head(fpn)), tail(head(fpn)), bpm, nth(3, fsel)])
     st0 = (st0b if (fpn is None) else tail(fpn))
     seed = (({} if (fp is None) else nth(1, fp)) if al_num_eq(al_len(pbox), 0) else (pbox if (fp is None) else xa_air_h2l_merge_maps(map_keys(pbox), pbox, nth(1, fp))))
     st1 = xa_air_h2l_blks_loop(blocks, 0, nb, valtbl, fp, seed, st0)

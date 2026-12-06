@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 152 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 161 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_fixnum_fits/1, xa_be_x64_i32_fits/1, xa_be_x64_align_up/2, xa_be_x64_max2/2, xa_be_x64_in_list_p/2, xa_be_x64_join_errs_loop/2, xa_be_x64_join_errs/1, xa_be_x64_hex_digit/1, xa_be_x64_parse_hex_loop/4, xa_be_x64_u64_to_i64/1, xa_be_x64_parse_hex_i64/1, xa_be_x64_float_special_bits/1, xa_be_x64_norm_qval_push_vec/4, xa_be_x64_norm_qval_map_alist/3, xa_be_x64_norm_qval_loop/2, xa_be_x64_norm_qval_take/4, xa_be_x64_norm_qval/1, xa_be_x64_fn_lbl/2, xa_be_x64_clo_lbl/2, xa_be_x64_fn_arity/2, xa_be_x64_c_clobbers/0, xa_be_x64_rt_variadic_p/1, xa_be_x64_rt_nogc_p/1, xa_be_x64_rt_fixed_arity_b_lo/2, xa_be_x64_rt_fixed_arity_b_hi/2, xa_be_x64_rt_fixed_arity_b/1, xa_be_x64_rt_fixed_arity_1/1, xa_be_x64_rt_fixed_arity_2/1, xa_be_x64_rt_abi/1, xa_be_x64_gpr_id/1, xa_be_x64_xmm_id/1, xa_be_x64_ymm_id/1, xa_be_x64_ymm_loc/1, xa_be_x64_fr_counted_p/1, xa_be_x64_fr_frameless_p/1, xa_be_x64_fr_n_gc_ra/1, xa_be_x64_fr_max_stage/1, xa_be_x64_fr_n_tot/1, xa_be_x64_fr_stage_start/1, xa_be_x64_fr_saved_roots/1, xa_be_x64_fr_saved_raw_offs/1, xa_be_x64_fr_raw_map/1, xa_be_x64_fr_tmp0/1, xa_be_x64_fr_tmp1/1, xa_be_x64_fr_tmp2/1, xa_be_x64_fr_tmp3/1, xa_be_x64_fr_raw_sub/1, xa_be_x64_fr_tot_bytes/1, xa_be_x64_fr_vrep_m/1, xa_be_x64_fr_has_simd/1, xa_be_x64_fr_live_m/1, xa_be_x64_fr_prof_fid/1, xa_be_x64_fr_prof_off/1, xa_be_x64_fr_alloca_base/1, xa_be_x64_fr_alloca_map/1, xa_be_x64_fr_pos_after_prof/1, xa_be_x64_fr_top_used/1, xa_be_x64_fr_xloc_map/1, xa_be_x64_attr_flag_p/2, xa_be_x64_op_shl3_p/2, xa_be_x64_switch_jtbl_scan/5, xa_be_x64_switch_jtbl_info/2, xa_be_x64_split_raw_slots/5, xa_be_x64_map_16b_slots/3, xa_be_x64_map_8b_slots/3, xa_be_x64_extract_root_regs/2, xa_be_x64_map_saved_regs/3, xa_be_x64_nhr_hdr_tag/1, xa_be_x64_count_params_kinds/3, xa_be_x64_count_args_kinds/4, xa_be_x64_extra_args_need_p/2, xa_be_x64_movs_need_tmp_p/1, xa_be_x64_parcopies_need_tmp_p/1, xa_be_x64_fn_has_any_call_p/3, xa_be_x64_insts_have_call_p/3, xa_be_x64_inst_stage_need/1, xa_be_x64_term_stage_need/1, xa_be_x64_blk_max_stage/4, xa_be_x64_inst_may_use_tmp_p/1, xa_be_x64_term_may_use_tmp_p/2, xa_be_x64_blk_uses_tmp_p/3, xa_be_x64_fn_uses_tmp_p/4, xa_be_x64_fn_max_stage/4, xa_be_x64_scan_blk_frame/5, xa_be_x64_scan_fn_frame/5, xa_be_x64_xloc_of_loc/5, xa_be_x64_build_xloc_map/8, xa_be_x64_build_frame_opts/5, xa_be_x64_build_frame/4, xa_be_x64_resolve_loc_typed/3, xa_be_x64_resolve_loc/2, xa_be_x64_gc_slot_off/1, xa_be_x64_stage_slot_off/2, xa_be_x64_stage_argv_off/2, xa_be_x64_emit/2, xa_be_x64_emit_cold/2, xa_be_x64_new_lbl/2, xa_be_x64_op_gpr_id/1, xa_be_x64_op_xmm_id/1, xa_be_x64_pick_temp_loop/2, xa_be_x64_pick_gpr_temp/1, xa_be_x64_pick_xmm_temp/1, xa_be_x64_load_gpr/3, xa_be_x64_store_gpr/3, xa_be_x64_load_xmm/4, xa_be_x64_xmm_save_ins/4, xa_be_x64_xmm_rest_ins/4, xa_be_x64_store_xmm/4, xa_be_x64_narrow_xloc/1, xa_be_x64_mov_xloc/4, xa_be_x64_emit_parcopy_movs/3, xa_be_x64_new_data_lbl/2, xa_be_x64_emit_static_f64_box/3, xa_be_x64_emit_raw_str_data/3, xa_be_x64_raw_str_align_ok_p/1, xa_be_x64_bclo_align_ok_p/0, xa_be_x64_emit_byte_list_data/2, xa_be_x64_emit_i64_list_data/2, xa_be_x64_emit_i32_list_data/2, xa_be_x64_vec_to_list_loop/4, xa_be_x64_vec_to_list/1, xa_be_x64_load_const_reg/5, xa_be_x64_vreg_loc/4, xa_be_x64_vreg_loc_slow/4, xa_be_x64_load_op_gpr/8, xa_be_x64_load_op_xmm/7, xa_be_x64_const_i32_if_ok/3, xa_be_x64_store_const_xloc/5, xa_be_x64_move_op_to_xloc/8, xa_be_x64_mir_add_uses_nofixed_int/3, xa_be_x64_mir_add_uses_nofixed/4, xa_be_x64_vregs_has_fp_p/3, xa_be_x64_mir_add_uses_raw/9, xa_be_x64_mir_v_tie_idx/3, xa_be_x64_mir_build_defs_int/9, xa_be_x64_mir_build_defs_loop/12, xa_be_x64_mir_inst/5, xa_be_x64_mir_insts_loop/8, xa_be_x64_noreturn_rt_p/1, xa_be_x64_build_mir_nogc/3, xa_be_x64_build_mir/2]).
+-export([xa_be_x64_fixnum_fits/1, xa_be_x64_i32_fits/1, xa_be_x64_align_up/2, xa_be_x64_max2/2, xa_be_x64_in_list_p/2, xa_be_x64_join_errs_loop/2, xa_be_x64_join_errs/1, xa_be_x64_hex_digit/1, xa_be_x64_parse_hex_loop/4, xa_be_x64_u64_to_i64/1, xa_be_x64_parse_hex_i64/1, xa_be_x64_float_special_bits/1, xa_be_x64_norm_qval_push_vec/4, xa_be_x64_norm_qval_map_alist/3, xa_be_x64_norm_qval_loop/2, xa_be_x64_norm_qval_take/4, xa_be_x64_norm_qval/1, xa_be_x64_fn_lbl/2, xa_be_x64_clo_lbl/2, xa_be_x64_fn_arity/2, xa_be_x64_c_clobbers/0, xa_be_x64_rt_variadic_p/1, xa_be_x64_rt_nogc_p/1, xa_be_x64_rt_fixed_arity_b_lo/2, xa_be_x64_rt_fixed_arity_b_hi/2, xa_be_x64_rt_fixed_arity_b/1, xa_be_x64_rt_fixed_arity_1/1, xa_be_x64_rt_fixed_arity_2/1, xa_be_x64_rt_abi/1, xa_be_x64_gpr_id/1, xa_be_x64_xmm_id/1, xa_be_x64_ymm_id/1, xa_be_x64_ymm_loc/1, xa_be_x64_fr_counted_p/1, xa_be_x64_fr_frameless_p/1, xa_be_x64_fr_n_gc_ra/1, xa_be_x64_fr_max_stage/1, xa_be_x64_fr_n_tot/1, xa_be_x64_fr_stage_start/1, xa_be_x64_fr_saved_roots/1, xa_be_x64_fr_saved_raw_offs/1, xa_be_x64_fr_raw_map/1, xa_be_x64_fr_tmp0/1, xa_be_x64_fr_tmp1/1, xa_be_x64_fr_tmp2/1, xa_be_x64_fr_tmp3/1, xa_be_x64_fr_raw_sub/1, xa_be_x64_fr_tot_bytes/1, xa_be_x64_fr_vrep_m/1, xa_be_x64_fr_has_simd/1, xa_be_x64_fr_live_m/1, xa_be_x64_fr_prof_fid/1, xa_be_x64_fr_prof_off/1, xa_be_x64_fr_alloca_base/1, xa_be_x64_fr_alloca_map/1, xa_be_x64_fr_pos_after_prof/1, xa_be_x64_fr_top_used/1, xa_be_x64_fr_xloc_map/1, xa_be_x64_attr_flag_p/2, xa_be_x64_op_shl3_p/2, xa_be_x64_switch_jtbl_scan/5, xa_be_x64_switch_jtbl_info/2, xa_be_x64_split_raw_slots/5, xa_be_x64_map_16b_slots/3, xa_be_x64_map_8b_slots/3, xa_be_x64_extract_root_regs/2, xa_be_x64_map_saved_regs/3, xa_be_x64_nhr_hdr_tag/1, xa_be_x64_count_params_kinds/3, xa_be_x64_count_args_kinds/4, xa_be_x64_extra_args_need_p/2, xa_be_x64_movs_need_tmp_p/1, xa_be_x64_parcopies_need_tmp_p/1, xa_be_x64_fn_has_any_call_p/3, xa_be_x64_insts_have_call_p/3, xa_be_x64_inst_stage_need/1, xa_be_x64_term_stage_need/1, xa_be_x64_blk_max_stage/4, xa_be_x64_inst_may_use_tmp_p/1, xa_be_x64_term_may_use_tmp_p/2, xa_be_x64_blk_uses_tmp_p/3, xa_be_x64_fn_uses_tmp_p/4, xa_be_x64_fn_max_stage/4, xa_be_x64_scan_blk_frame/5, xa_be_x64_scan_fn_frame/5, xa_be_x64_xloc_of_loc/5, xa_be_x64_build_xloc_map/8, xa_be_x64_build_frame_opts/5, xa_be_x64_build_frame/4, xa_be_x64_resolve_loc_typed/3, xa_be_x64_resolve_loc/2, xa_be_x64_gc_slot_off/1, xa_be_x64_stage_slot_off/2, xa_be_x64_stage_argv_off/2, xa_be_x64_emit/2, xa_be_x64_emit_cold/2, xa_be_x64_new_lbl/2, xa_be_x64_op_gpr_id/1, xa_be_x64_op_xmm_id/1, xa_be_x64_pick_temp_loop/2, xa_be_x64_pick_gpr_temp/1, xa_be_x64_pick_xmm_temp/1, xa_be_x64_load_gpr/3, xa_be_x64_store_gpr/3, xa_be_x64_load_xmm/4, xa_be_x64_xmm_save_ins/4, xa_be_x64_xmm_rest_ins/4, xa_be_x64_xmm_free_p/2, xa_be_x64_emit_xmm_tmp_save/5, xa_be_x64_emit_xmm_tmp_rest/5, xa_be_x64_emit_xmm_tmp_save_op/5, xa_be_x64_emit_xmm_tmp_rest_op/5, xa_be_x64_fr_with_scratch/2, xa_be_x64_store_xmm/4, xa_be_x64_narrow_xloc/1, xa_be_x64_mov_xloc/4, xa_be_x64_emit_parcopy_movs/3, xa_be_x64_new_data_lbl/2, xa_be_x64_emit_static_f64_box/3, xa_be_x64_emit_raw_str_data/3, xa_be_x64_raw_str_align_ok_p/1, xa_be_x64_bclo_align_ok_p/0, xa_be_x64_emit_byte_list_data/2, xa_be_x64_emit_i64_list_data/2, xa_be_x64_emit_i32_list_data/2, xa_be_x64_vec_to_list_loop/4, xa_be_x64_vec_to_list/1, xa_be_x64_load_const_reg/5, xa_be_x64_vreg_loc/4, xa_be_x64_vreg_loc_slow/4, xa_be_x64_load_op_gpr/8, xa_be_x64_load_op_xmm/7, xa_be_x64_const_i32_if_ok/3, xa_be_x64_store_const_xloc/5, xa_be_x64_move_op_to_xloc/8, xa_be_x64_mir_add_uses_nofixed_int/3, xa_be_x64_mir_add_uses_nofixed/4, xa_be_x64_vregs_has_fp_p/3, xa_be_x64_mir_add_uses_raw/9, xa_be_x64_mir_v_tie_idx/3, xa_be_x64_mir_build_defs_int/9, xa_be_x64_mir_build_defs_loop/12, xa_be_x64_mir_inst/5, xa_be_x64_mir_insts_loop/8, xa_be_x64_cold_csp_ok_p/3, xa_be_x64_insts_open_region_p/3, xa_be_x64_mir_cold_call/2, xa_be_x64_noreturn_rt_p/1, xa_be_x64_build_mir_nogc/3, xa_be_x64_build_mir/2]).
 -export_type([xa_be_x64_str_list/0, xa_be_x64_i64_list/0, xa_be_x64_i64_pair/0, xa_be_x64_slot_map/0, xa_be_x64_reg_off_list/0, xa_be_x64_alist/2]).
 
 %% List of x86-64 register names, labels, or symbol strings.
@@ -2484,6 +2484,46 @@ xa_be_x64_xmm_rest_ins(Fr, Xreg, Base, Disp) ->
         Disp
     ].
 
+%% True when XMM `x` is the target's reserved FP scratch (`xmm15` on SysV and Android x86-64: the allocator never
+%% assigns it and no caller expects it preserved), so a lowering temporary there needs no save or restore.
+xa_be_x64_xmm_free_p(Fr, X) ->
+    ((X =:= 15) andalso (al_len(Fr) > 27) andalso (not al_null(al_at(Fr, 27)))).
+
+%% Save XMM temporary `x` to `[base + disp]` before a lowering clobbers it, unless it is the free FP scratch.
+xa_be_x64_emit_xmm_tmp_save(Fr, Base, Disp, X, St) ->
+    case al_truthy(xa_be_x64_xmm_free_p(Fr, X)) of
+        true -> St;
+        false -> xa_be_x64_emit(xa_be_x64_xmm_save_ins(Fr, Base, Disp, X), St)
+    end.
+
+%% Restore XMM temporary `x` from `[base + disp]` after a lowering clobbered it, unless it is the free FP scratch.
+xa_be_x64_emit_xmm_tmp_rest(Fr, X, Base, Disp, St) ->
+    case al_truthy(xa_be_x64_xmm_free_p(Fr, X)) of
+        true -> St;
+        false -> xa_be_x64_emit(xa_be_x64_xmm_rest_ins(Fr, X, Base, Disp), St)
+    end.
+
+%% Save XMM temporary `x` with explicit store opcode `op` (96 movsd, 98 movupd) unless it is the free FP scratch.
+xa_be_x64_emit_xmm_tmp_save_op(Fr, Op, Disp, X, St) ->
+    case al_truthy(xa_be_x64_xmm_free_p(Fr, X)) of
+        true -> St;
+        false -> xa_be_x64_emit([Op, 5, Disp, X], St)
+    end.
+
+%% Restore XMM temporary `x` with explicit load opcode `op` (95 movsd, 97 movupd) unless it is the free FP scratch.
+xa_be_x64_emit_xmm_tmp_rest_op(Fr, Op, X, Disp, St) ->
+    case al_truthy(xa_be_x64_xmm_free_p(Fr, X)) of
+        true -> St;
+        false -> xa_be_x64_emit([Op, X, 5, Disp], St)
+    end.
+
+%% Frame `fr` extended with slot 27: whether the RA target reserves `xmm15` as the free FP scratch.
+xa_be_x64_fr_with_scratch(Fr, Target) ->
+    case (al_len(Fr) > 27) of
+        true -> Fr;
+        false -> xa_air_list_to_vec((xa_be_x64_vec_to_list(Fr) ++ [xa_air_ra_tgt_is_reserved_p(Target, "xmm15")]))
+    end.
+
 %% Store an XMM register into a resolved destination, preserving 128-bit SIMD lanes when active.
 xa_be_x64_store_xmm(Xloc, Xreg, Fr, St) ->
     Tag = al_car(Xloc),
@@ -3876,7 +3916,9 @@ xa_be_x64_mir_insts_loop(Insts, I, N, Vmap, VrepM, Target, AllCallerClobs, Acc) 
     end.
 
 %% Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
-%% Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry.
+%% Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry; bit 4096 keeps a
+%% cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p, and every no-heap-regs function: its `r12`/`r13`
+%% unlock needs an uncounted frame, which a cold safepoint's save plan would count).
 % local
 xa_be_x64_mir_insts_rev(Insts, I, N, Vmap, VrepM, Target, AllCallerClobs, NogcFns, Acc, Fmask, CloRev) ->
     case (I >= N) of
@@ -3892,7 +3934,11 @@ xa_be_x64_mir_insts_rev(Insts, I, N, Vmap, VrepM, Target, AllCallerClobs, NogcFn
                 true -> al_at(Op, 0);
                 false -> 0
             end,
-            Mi = xa_be_x64_mir_inst_op(Ins, Op, C0, Vmap, VrepM, Target, AllCallerClobs, NogcFns),
+            Mi0 = xa_be_x64_mir_inst_op(Ins, Op, C0, Vmap, VrepM, Target, AllCallerClobs, NogcFns),
+            Mi = case ((Fmask band 5120) =:= 1024) of
+                true -> xa_be_x64_mir_cold_call(Op, Mi0);
+                false -> Mi0
+            end,
             Extra = case ((C0 =:= 104) andalso (Op =:= "h.case")) of
                 true -> 512;
                 false -> case ((C0 =:= 99) andalso
@@ -3922,6 +3968,50 @@ xa_be_x64_mir_insts_rev(Insts, I, N, Vmap, VrepM, Target, AllCallerClobs, NogcFn
             )
     end.
 
+%% True when no block opens a catch region or an arena (`handler` block, `h.catch.enter`, `h.arena.enter`), so a
+%% cold block's call may become a cold safepoint: an unwind into this frame would skip the reload after the call, and
+%% the arena scrub plan does not cover the save slots.
+xa_be_x64_cold_csp_ok_p(Blocks, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false -> case al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(Blocks, I)), "handler")) of
+            true -> nil;
+            false -> case al_truthy(xa_be_x64_insts_open_region_p(
+                xa_air_blk_insts(xa_air_v_blk_at(Blocks, I)),
+                0,
+                xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(Blocks, I)))
+            )) of
+                true -> nil;
+                false -> xa_be_x64_cold_csp_ok_p(Blocks, al_wrap((I + 1)), N)
+            end
+        end
+    end.
+
+%% True when insts[i..n) holds an `h.catch.enter` or `h.arena.enter`.
+xa_be_x64_insts_open_region_p(Insts, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Op = al_str(xa_air_inst_op(xa_air_v_inst_at(Insts, I))),
+            ((Op =:= "h.catch.enter") orelse (Op =:= "h.arena.enter"))
+        end) of
+            true -> true;
+            false -> xa_be_x64_insts_open_region_p(Insts, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% A call inside a cold block (a slow path) becomes a cold safepoint (MIR flag 256) without caller-saved clobbers: values
+%% live across it keep their registers through the hot path, and the backend saves and reloads the caller-saved ones
+%% around the call itself (RA save plan), instead of the allocator spilling them for their whole lifetime.
+xa_be_x64_mir_cold_call(Op, Mi) ->
+    Fl = xa_air_ra_minst_flags(Mi),
+    case ((not ((Fl band 2) =:= 0)) andalso
+        ((Fl band 256) =:= 0) andalso
+        ((Op =:= "call.rt") orelse (Op =:= "call") orelse (Op =:= "call.u") orelse (Op =:= "call.clo"))) of
+        true -> xa_air_ra_mk_minst(al_at(Mi, 0), al_at(Mi, 1), al_at(Mi, 2), nil, (Fl bor 256));
+        false -> Mi
+    end.
+
 %% Runtime error routines (rt_err_* and fatal/OOB diagnostics) that mark a calling block as an error path; only a
 %% layout/spill-weight hint, so a wrong or missing name costs speed, never correctness.
 xa_be_x64_noreturn_rt_p(Nm) ->
@@ -3945,7 +4035,7 @@ xa_be_x64_noreturn_rt_p(Nm) ->
 %% Lower blocks and wire abnormal catch edges, then append all closure-self vregs to the entry parameters.
 %% Frame-retaining tailcalls stay safepoints, even when no outgoing argument slots are required.
 % local
-xa_be_x64_mir_blocks_loop(Blocks, I, N, Bmap, Bpvids, Vmap, VrepM, AbnEdgesM, Target, AllCallerClobs, NogcFns, CloRev, BlkAcc, SpP, CatchP) ->
+xa_be_x64_mir_blocks_loop(Blocks, I, N, Bmap, Bpvids, Vmap, VrepM, AbnEdgesM, Target, AllCallerClobs, NogcFns, CloRev, BlkAcc, SpP, CatchP, CspOff) ->
     case (I >= N) of
         true ->
             CloVids = lists:reverse(CloRev),
@@ -3963,13 +4053,13 @@ xa_be_x64_mir_blocks_loop(Blocks, I, N, Bmap, Bpvids, Vmap, VrepM, AbnEdgesM, Ta
             Battrs = xa_air_blk_attrs(Blk),
             Insts = xa_air_blk_insts(Blk),
             Ni = xa_air_v_ninsts(Insts),
-            ColdSeed = case ((is_list(Battrs) andalso Battrs =/= []) andalso al_truthy(xa_air_v_has_attr_p(Battrs, "cold"))) of
-                true -> 1024;
-                false -> case (I =:= 0) of
-                    true -> 2048;
-                    false -> 0
-                end
-            end,
+            ColdSeed = (CspOff bor case ((is_list(Battrs) andalso Battrs =/= []) andalso al_truthy(xa_air_v_has_attr_p(Battrs, "cold"))) of
+    true -> 1024;
+    false -> case (I =:= 0) of
+        true -> 2048;
+        false -> 0
+    end
+end),
             HandlerP = case (is_list(Battrs) andalso Battrs =/= []) of
                 true ->
                     xa_air_v_has_attr_p(Battrs, "handler");
@@ -4088,7 +4178,8 @@ end),
                 al_at(MiRes, 2),
                 al_cons(Mblk, BlkAcc),
                 case SpP of AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5; _ -> BlkSp end,
-                case CatchP of AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6; _ -> BlkCatch end
+                case CatchP of AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6; _ -> BlkCatch end,
+                CspOff
             )
     end.
 
@@ -4122,6 +4213,11 @@ xa_be_x64_build_mir_nogc(AirFn, Target, NogcFns) ->
         true -> VrepM;
         false -> nil
     end,
+    CspOff = case (al_truthy(xa_air_ra_tgt_is_pinned_p(Target, "r12")) andalso
+        al_truthy(xa_be_x64_cold_csp_ok_p(Blocks, 0, Nblks))) of
+        true -> 0;
+        false -> 4096
+    end,
     Bres = xa_be_x64_mir_blocks_loop(
         Blocks,
         0,
@@ -4137,7 +4233,8 @@ xa_be_x64_build_mir_nogc(AirFn, Target, NogcFns) ->
         nil,
         nil,
         nil,
-        nil
+        nil,
+        CspOff
     ),
     [
         xa_air_ra_mk_mfn(

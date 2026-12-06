@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 152 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 161 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3047,6 +3047,62 @@ export function xaBeX64XmmRestIns(fr: unknown, xreg: unknown, base: unknown, dis
   return [(al_truthy(xaBeX64FrHasSimd(fr)) ? 97n : 95n), xreg, base, disp];
 }
 
+/**
+ * True when XMM `x` is the target's reserved FP scratch (`xmm15` on SysV and Android x86-64: the allocator never
+ * assigns it and no caller expects it preserved), so a lowering temporary there needs no save or restore.
+ */
+export function xaBeX64XmmFreeP(fr: unknown, x: unknown): unknown {
+  return (
+    al_bool((x === 15n)) &&
+    (al_bool((al_len(fr) > 27n)) && al_bool((!(al_vec_ref(fr, 27n) === null))))
+  );
+}
+
+/** Save XMM temporary `x` to `[base + disp]` before a lowering clobbers it, unless it is the free FP scratch. */
+export function xaBeX64EmitXmmTmpSave(fr: unknown, base: unknown, disp: unknown, x: unknown, st: unknown): unknown {
+  if (al_truthy(xaBeX64XmmFreeP(fr, x))) {
+    return st;
+  } else {
+    return xaBeX64Emit(xaBeX64XmmSaveIns(fr, base, disp, x), st);
+  }
+}
+
+/** Restore XMM temporary `x` from `[base + disp]` after a lowering clobbered it, unless it is the free FP scratch. */
+export function xaBeX64EmitXmmTmpRest(fr: unknown, x: unknown, base: unknown, disp: unknown, st: unknown): unknown {
+  if (al_truthy(xaBeX64XmmFreeP(fr, x))) {
+    return st;
+  } else {
+    return xaBeX64Emit(xaBeX64XmmRestIns(fr, x, base, disp), st);
+  }
+}
+
+/** Save XMM temporary `x` with explicit store opcode `op` (96 movsd, 98 movupd) unless it is the free FP scratch. */
+export function xaBeX64EmitXmmTmpSaveOp(fr: unknown, op: unknown, disp: unknown, x: unknown, st: unknown): unknown {
+  if (al_truthy(xaBeX64XmmFreeP(fr, x))) {
+    return st;
+  } else {
+    return xaBeX64Emit([op, 5n, disp, x], st);
+  }
+}
+
+/** Restore XMM temporary `x` with explicit load opcode `op` (95 movsd, 97 movupd) unless it is the free FP scratch. */
+export function xaBeX64EmitXmmTmpRestOp(fr: unknown, op: unknown, x: unknown, disp: unknown, st: unknown): unknown {
+  if (al_truthy(xaBeX64XmmFreeP(fr, x))) {
+    return st;
+  } else {
+    return xaBeX64Emit([op, x, 5n, disp], st);
+  }
+}
+
+/** Frame `fr` extended with slot 27: whether the RA target reserves `xmm15` as the free FP scratch. */
+export function xaBeX64FrWithScratch(fr: unknown, target: unknown): unknown {
+  if ((al_len(fr) > 27n)) {
+    return fr;
+  } else {
+    return xaAirListToVec(append(xaBeX64VecToList(fr), [xaAirRaTgtIsReservedP(target, "xmm15")]));
+  }
+}
+
 /** Store an XMM register into a resolved destination, preserving 128-bit SIMD lanes when active. */
 export function xaBeX64StoreXmm(xloc: unknown, xreg: unknown, fr: unknown, st: unknown): unknown {
   const tag = head(xloc);
@@ -4111,7 +4167,9 @@ export function xaBeX64MirInstsLoop(insts: unknown, i: unknown, n: unknown, vmap
 
 /**
  * Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
- * Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry.
+ * Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry; bit 4096 keeps a
+ * cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p, and every no-heap-regs function: its `r12`/`r13`
+ * unlock needs an uncounted frame, which a cold safepoint's save plan would count).
  */
 // local
 function xaBeX64MirInstsRev(insts: unknown, i: unknown, n: unknown, vmap: unknown, vrepM: unknown, target: unknown, allCallerClobs: unknown, nogcFns: unknown, acc: unknown, fmask: unknown, cloRev: unknown): unknown {
@@ -4122,7 +4180,8 @@ function xaBeX64MirInstsRev(insts: unknown, i: unknown, n: unknown, vmap: unknow
     const op0 = xaAirInstOp(ins);
     const op = (stringp(op0) ? op0 : al_str(op0));
     const c0 = ((al_len(op) > 0n) ? al_at(op, 0n) : 0n);
-    const mi = xaBeX64MirInstOp(ins, op, c0, vmap, vrepM, target, allCallerClobs, nogcFns);
+    const mi0 = xaBeX64MirInstOp(ins, op, c0, vmap, vrepM, target, allCallerClobs, nogcFns);
+    const mi = (((fmask & 5120n) === 1024n) ? xaBeX64MirColdCall(op, mi0) : mi0);
     const extra = (((c0 === 104n) && al_equal(op, "h.case")) ? 512n : (((c0 === 99n) &&
       ((fmask & 3072n) === 0n) &&
       (al_equal(op, "call.rt") || al_equal(op, "call") || al_equal(op, "call.u")) &&
@@ -4133,6 +4192,56 @@ function xaBeX64MirInstsRev(insts: unknown, i: unknown, n: unknown, vmap: unknow
         : cloRev
     );
     return xaBeX64MirInstsRev(insts, al_wrap((i + 1n)), n, vmap, vrepM, target, allCallerClobs, nogcFns, cons(mi, acc), (fmask | (xaAirRaMinstFlags(mi) | extra)), clo1);
+  }
+}
+
+/**
+ * True when no block opens a catch region or an arena (`handler` block, `h.catch.enter`, `h.arena.enter`), so a
+ * cold block's call may become a cold safepoint: an unwind into this frame would skip the reload after the call, and
+ * the arena scrub plan does not cover the save slots.
+ */
+export function xaBeX64ColdCspOkP(blocks: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return true;
+  } else if (al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(blocks, i)), "handler"))) {
+    return null;
+  } else if (al_truthy(xaBeX64InstsOpenRegionP(xaAirBlkInsts(xaAirVBlkAt(blocks, i)), 0n, xaAirVNinsts(xaAirBlkInsts(xaAirVBlkAt(blocks, i)))))) {
+    return null;
+  } else {
+    return xaBeX64ColdCspOkP(blocks, al_wrap((i + 1n)), n);
+  }
+}
+
+/** True when insts[i..n) holds an `h.catch.enter` or `h.arena.enter`. */
+export function xaBeX64InstsOpenRegionP(insts: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy((() => {
+    const op = al_str(xaAirInstOp(xaAirVInstAt(insts, i)));
+    return (al_equal(op, "h.catch.enter") || al_equal(op, "h.arena.enter"));
+  })())) {
+    return true;
+  } else {
+    return xaBeX64InstsOpenRegionP(insts, al_wrap((i + 1n)), n);
+  }
+}
+
+/**
+ * A call inside a cold block (a slow path) becomes a cold safepoint (MIR flag 256) without caller-saved clobbers: values
+ * live across it keep their registers through the hot path, and the backend saves and reloads the caller-saved ones
+ * around the call itself (RA save plan), instead of the allocator spilling them for their whole lifetime.
+ */
+export function xaBeX64MirColdCall(op: unknown, mi: unknown): unknown {
+  const fl = xaAirRaMinstFlags(mi);
+  if (((!((fl & 2n) === 0n)) &&
+    ((fl & 256n) === 0n) &&
+    (al_equal(op, "call.rt") ||
+      al_equal(op, "call") ||
+      al_equal(op, "call.u") ||
+      al_equal(op, "call.clo")))) {
+    return xaAirRaMkMinst(al_vec_ref(mi, 0n), al_vec_ref(mi, 1n), al_vec_ref(mi, 2n), null, (fl | 256n));
+  } else {
+    return mi;
   }
 }
 
@@ -4174,7 +4283,7 @@ export function xaBeX64NoreturnRtP(nm: unknown): unknown {
  * Frame-retaining tailcalls stay safepoints, even when no outgoing argument slots are required.
  */
 // local
-function xaBeX64MirBlocksLoop(blocks: unknown, i: unknown, n: unknown, bmap: unknown, bpvids: unknown, vmap: unknown, vrepM: unknown, abnEdgesM: unknown, target: unknown, allCallerClobs: unknown, nogcFns: unknown, cloRev: unknown, blkAcc: unknown, spP: unknown, catchP: unknown): unknown {
+function xaBeX64MirBlocksLoop(blocks: unknown, i: unknown, n: unknown, bmap: unknown, bpvids: unknown, vmap: unknown, vrepM: unknown, abnEdgesM: unknown, target: unknown, allCallerClobs: unknown, nogcFns: unknown, cloRev: unknown, blkAcc: unknown, spP: unknown, catchP: unknown, cspOff: unknown): unknown {
   if ((i >= n)) {
     const cloVids = reverse(cloRev);
     const blks = xaAirListToVec(reverse(blkAcc));
@@ -4193,7 +4302,7 @@ function xaBeX64MirBlocksLoop(blocks: unknown, i: unknown, n: unknown, bmap: unk
     const battrs = xaAirBlkAttrs(blk);
     const insts = xaAirBlkInsts(blk);
     const ni = xaAirVNinsts(insts);
-    const coldSeed = ((pairp(battrs) && al_truthy(xaAirVHasAttrP(battrs, "cold"))) ? 1024n : ((i === 0n) ? 2048n : 0n));
+    const coldSeed = (cspOff | ((pairp(battrs) && al_truthy(xaAirVHasAttrP(battrs, "cold"))) ? 1024n : ((i === 0n) ? 2048n : 0n)));
     const handlerP = (pairp(battrs) ? xaAirVHasAttrP(battrs, "handler") : null);
     const params = al_vec_ref(bpvids, i);
     const miRes = xaBeX64MirInstsRev(insts, 0n, ni, vmap, vrepM, target, allCallerClobs, nogcFns, null, coldSeed, cloRev);
@@ -4253,7 +4362,7 @@ function xaBeX64MirBlocksLoop(blocks: unknown, i: unknown, n: unknown, bmap: unk
         ? xaAirRaMkMblkHc(i, bname, coldP, handlerP, params, minsts, succs, ecs, ceTargets)
         : xaAirRaMkMblkHca(i, bname, coldP, handlerP, params, minsts, succs, ecs, ceTargets, normSuccs)
     );
-    return xaBeX64MirBlocksLoop(blocks, al_wrap((i + 1n)), n, bmap, bpvids, vmap, vrepM, abnEdgesM, target, allCallerClobs, nogcFns, al_vec_ref(miRes, 2n), cons(mblk, blkAcc), (al_truthy(spP) ? spP : blkSp), (al_truthy(catchP) ? catchP : blkCatch));
+    return xaBeX64MirBlocksLoop(blocks, al_wrap((i + 1n)), n, bmap, bpvids, vmap, vrepM, abnEdgesM, target, allCallerClobs, nogcFns, al_vec_ref(miRes, 2n), cons(mblk, blkAcc), (al_truthy(spP) ? spP : blkSp), (al_truthy(catchP) ? catchP : blkCatch), cspOff);
   }
 }
 
@@ -4286,7 +4395,13 @@ export function xaBeX64BuildMirNogc(airFn: unknown, target: unknown, nogcFns: un
       )
   );
   const mirVrepM = (al_truthy(xaBeX64VregsHasFpP(vregs, 0n, al_len(vregs))) ? vrepM : null);
-  const bres = xaBeX64MirBlocksLoop(blocks, 0n, nblks, bmap, bpvids, vmap, mirVrepM, abnEdgesM, target, allCallerClobs, nogcFns, null, null, null, null);
+  const cspOff = (
+    (al_truthy(xaAirRaTgtIsPinnedP(target, "r12")) &&
+      al_truthy(xaBeX64ColdCspOkP(blocks, 0n, nblks)))
+      ? 0n
+      : 4096n
+  );
+  const bres = xaBeX64MirBlocksLoop(blocks, 0n, nblks, bmap, bpvids, vmap, mirVrepM, abnEdgesM, target, allCallerClobs, nogcFns, null, null, null, null, cspOff);
   return [
     xaAirRaMkMfn(
       xaAirFnName(airFn),
