@@ -17566,8 +17566,11 @@
 ;; lowering, export uniqueness, function caps, uniqueness, shake, fixparams and type inference), so every checked
 ;; error is raised before any codegen; returns `(cmod . uforms)` with the user-macro-expanded forms.
 (def xa-be-x64-jit-frontend (forms) (!jit !io !try)
-  (let* ((uforms (xa-expand-user-macros forms))
-         (mforms (xa-prep-forms-with uforms (or (xa-forms-use-std-p (list uforms)) (xa-air-rest-apply-plp-p uforms))))
+  (let* ((upm (xa-expand-user-macros-pm forms nil nil))
+         (uforms (car upm))
+         (mforms (xa-mod-localize-gen-privs
+                   (xa-prep-forms-with uforms (or (xa-forms-use-std-p (list uforms)) (xa-air-rest-apply-plp-p uforms)))
+                   (cdr upm)))
          (no-tc (xa-cli-no-typecheck-p))
          (strict-tc (xa-cli-strict-types-p))
          (mod0a (xa-cmod-new))
