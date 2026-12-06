@@ -3,7 +3,7 @@
 
 (module exp.sql_bind
   (export BExpr BConst BParam BCol BOuterAgg BUn BArith BConcat BBit BCmp BAnd BOr BNot BIsNull BTruth BBetween
-          BInList BInSet BInSub BExists BScalar BLike BCase BCast BFunc Src SrcNone SrcTable SrcPlan SrcJoin
+          BInList BInSet BInSub BExists BScalar BLike BCase BCast BFunc Src SrcNone SrcTable SrcFilter SrcPlan SrcJoin
           AggSpec AggRef CorePlan SortKey Plan Bctx BindOps make-bindops make-bindinput
           bind-context cx-level bind-query bind-expr bind-list plan-ncols plan-names plan-affs split-and-list
           expr-has-subquery-p const-cond-p any-lit-zero split-const-conds strip-src-consts esc-plan risky-p)
@@ -56,6 +56,7 @@
   (data (Src val)
     (SrcNone)
     (SrcTable (tbl str) (lookup (list (BExpr val))) (lkcol i64) (lkaff i64))
+    (SrcFilter (src (Src val)) (conds (list (BExpr val))))
     (SrcPlan (plan (Plan val)))
     (SrcJoin (kind i64) (l (Src val)) (r (Src val)) (lw i64) (rw i64) (lkeys (list (BExpr val))) (rkeys (list (BExpr val)))
              (kaffs (list i64)) (conds (list (BExpr val))) (probe i64)))
@@ -727,6 +728,9 @@
       (match s
         ((SrcTable tn lookup c a)
          (bind (sl r1) (shift-exprs lookup n delta nil r0) (values (SrcTable tn sl c a) r1)))
+        ((SrcFilter s0 fs)
+         (bind (s1 r1) (shift-src s0 n delta r0)
+           (bind (sf r2) (shift-exprs fs n delta nil r1) (values (SrcFilter s1 sf) r2))))
         ((SrcPlan p)
          (bind (sp r1) (shift-plan p n delta r0) (values (SrcPlan sp) r1)))
         ((SrcJoin k l r lw rw lk rk ka conds pr)
@@ -949,6 +953,9 @@
   ;; appending them to consts (skipping the right side and ON clause of LEFT JOINs).
   (def (strip-src-consts val) ((s (Src val)) (consts (list (BExpr val)))) -> (values (Src val) (list (BExpr val)))
     (match s
+      ((SrcFilter s0 fs)
+       (bind (s1 c1) (strip-src-consts s0 consts)
+         (values (SrcFilter s1 fs) c1)))
       ((SrcJoin kind l r lw rw lk rk ka conds probe)
        (bind (l2 c1) (strip-src-consts l consts)
          (if (fx= kind 2)
@@ -1002,9 +1009,9 @@
                  (sb (span-of b)))
              (cond
                ((or (not (fx= op 7)) (span-sub sa) (span-sub sb) (risky-p ops c)) (extract-keys ops (cdr conds) lw rw (keys-rest-add k c)))
-               ((and (fx< (span-hi sa) lw) (fx>= (span-lo sb) lw) (fx<= (span-lo sb) (span-hi sb)) (fx< (span-hi sb) (fx+ lw rw)))
+               ((and (fx<= (span-lo sa) (span-hi sa)) (fx< (span-hi sa) lw) (fx>= (span-lo sb) lw) (fx<= (span-lo sb) (span-hi sb)) (fx< (span-hi sb) (fx+ lw rw)))
                 (extract-keys ops (cdr conds) lw rw (make-keys (cons a (keys-lk k)) (cons (shift-cols b (fx- lw)) (keys-rk k)) (cons aff (keys-ka k)) (keys-rest k))))
-               ((and (fx< (span-hi sb) lw) (fx>= (span-lo sa) lw) (fx<= (span-lo sa) (span-hi sa)) (fx< (span-hi sa) (fx+ lw rw)))
+               ((and (fx<= (span-lo sb) (span-hi sb)) (fx< (span-hi sb) lw) (fx>= (span-lo sa) lw) (fx<= (span-lo sa) (span-hi sa)) (fx< (span-hi sa) (fx+ lw rw)))
                 (extract-keys ops (cdr conds) lw rw (make-keys (cons b (keys-lk k)) (cons (shift-cols a (fx- lw)) (keys-rk k)) (cons aff (keys-ka k)) (keys-rest k))))
                (t (extract-keys ops (cdr conds) lw rw (keys-rest-add k c))))))
           (_ (extract-keys ops (cdr conds) lw rw (keys-rest-add k c)))))))
@@ -1016,6 +1023,7 @@
   ;; Right-side column probed through an index for a single equi-join key on a base table, or -1.
   (def- (probe-col val) ((r (Src val)) (rk (list (BExpr val))) (ka (list i64))) -> i64
     (match r
+      ((SrcFilter s0 _fs) (probe-col s0 rk ka))
       ((SrcTable _t _l _c _a)
        (if (and (pairp rk) (null (cdr rk)))
          (match (car rk)
@@ -1024,21 +1032,72 @@
          -1))
       (_ -1)))
 
-  ;; Pushes non-risky row-dependent WHERE conjuncts into inner joins where they fit, then extracts join keys;
-  ;; row-independent conjuncts stay in WHERE so eval-const-conds runs them first in order.
+  ;; Splits single-table WHERE conjuncts into safe leading pushdown filters and remaining WHERE conjuncts, stopping
+  ;; pushdown at the first risky or subquery conjunct so later safe filters never hide earlier evaluation errors.
+  (def- (split-table-conds val) ((ops (BindOps val)) (cs (list (BExpr val)))
+                                 (safe (list (BExpr val))) (keep (list (BExpr val))))
+    -> (values (list (BExpr val)) (list (BExpr val)))
+    (if (null cs)
+      (values (reverse safe) (reverse keep))
+      (let* ((c (car cs))
+             (sp (span-of c)))
+        (cond
+          ((and (not (span-sub sp)) (fx> (span-lo sp) (span-hi sp)))
+           (split-table-conds ops (cdr cs) safe (cons c keep)))
+          ((and (not (span-sub sp)) (not (risky-p ops c)))
+           (split-table-conds ops (cdr cs) (cons c safe) keep))
+          (t (values (reverse safe) (append (reverse keep) cs)))))))
+
+  ;; Splits residual join conjuncts into right-only safe filters (shifted by -lw) and remaining conjuncts, stopping
+  ;; right-side pushdown at the first risky or subquery conjunct so errors in earlier conjuncts are never hidden.
+  (def- (split-right-conds val) ((ops (BindOps val)) (cs (list (BExpr val))) (lw i64) (tot i64)
+                                 (rc (list (BExpr val))) (rest (list (BExpr val))))
+    -> (values (list (BExpr val)) (list (BExpr val)))
+    (if (null cs)
+      (values (reverse rc) (reverse rest))
+      (let* ((c (car cs))
+             (sp (span-of c)))
+        (cond
+          ((and (not (span-sub sp)) (fx> (span-lo sp) (span-hi sp)))
+           (split-right-conds ops (cdr cs) lw tot rc (cons c rest)))
+          ((or (span-sub sp) (risky-p ops c))
+           (values (reverse rc) (append (reverse rest) cs)))
+          ((and (fx>= (span-lo sp) lw) (fx<= (span-lo sp) (span-hi sp)) (fx< (span-hi sp) tot))
+           (split-right-conds ops (cdr cs) lw tot (cons (shift-cols c (fx- lw)) rc) rest))
+          (t (split-right-conds ops (cdr cs) lw tot rc (cons c rest)))))))
+
+  ;; Pushes non-risky row-dependent WHERE conjuncts into base tables and inner joins where they fit, then extracts
+  ;; join keys; row-independent constants stay in WHERE so eval-const-conds runs them first in order.
   (def- (push-src val) ((ops (BindOps val)) (s (Src val)) (conds (list (BExpr val)))) -> (values (Src val) (list (BExpr val)))
     (match s
+      ((SrcTable _t _l _c _a)
+       (bind (safe keep) (split-table-conds ops conds nil nil)
+         (values (if (pairp safe) (SrcFilter s safe) s) keep)))
+      ((SrcFilter s0 fs)
+       (bind (safe keep) (split-table-conds ops conds nil nil)
+         (values (if (pairp safe) (SrcFilter s0 (append fs safe)) s) keep)))
       ((SrcJoin kind l r lw rw _lk _rk _ka jc _p)
        (let* ((leftc (fit-conds ops conds lw nil))
               (notleft (unfit-conds ops conds lw nil))
               (mine (if (fx= kind 2) nil (fit-conds ops notleft (fx+ lw rw) nil)))
               (rest (if (fx= kind 2) notleft (unfit-conds ops notleft (fx+ lw rw) nil))))
          (bind (l2 leftover) (push-src ops l leftc)
-           (let* ((k (extract-keys ops (append jc mine) lw rw (make-keys nil nil nil nil)))
-                  (probe (probe-col r (keys-rk k) (keys-ka k))))
-             (values (SrcJoin kind l2 r lw rw (keys-lk k) (keys-rk k) (keys-ka k) (keys-rest k) probe)
-                     (append leftover rest))))))
+           (let ((k (extract-keys ops (append jc mine) lw rw (make-keys nil nil nil nil))))
+             (if (fx= kind 2)
+               (values (SrcJoin kind l2 r lw rw (keys-lk k) (keys-rk k) (keys-ka k) (keys-rest k)
+                                (probe-col r (keys-rk k) (keys-ka k)))
+                       (append leftover rest))
+               (bind (rc rem) (split-right-conds ops (keys-rest k) lw (fx+ lw rw) nil nil)
+                 (bind (r2 rleft) (if (pairp rc) (push-src ops r rc) (values r nil))
+                   (let ((rem2 (if (null rleft) rem (append rem (shift-right-back rleft lw nil)))))
+                     (values (SrcJoin kind l2 r2 lw rw (keys-lk k) (keys-rk k) (keys-ka k) rem2
+                                      (probe-col r2 (keys-rk k) (keys-ka k)))
+                             (append leftover rest))))))))))
       (_ (values s conds))))
+
+  ;; Shifts unpushed right-side conjuncts back by +lw.
+  (def- (shift-right-back val) ((cs (list (BExpr val))) (lw i64) (acc (list (BExpr val)))) -> (list (BExpr val))
+    (if (null cs) (reverse acc) (shift-right-back (cdr cs) lw (cons (shift-cols (car cs) lw) acc))))
 
   ;; Conjuncts that can move into a source whose depth-0 columns all lie below w: no subqueries, nothing that can
   ;; raise on its own, and at least one depth-0 column.
@@ -1177,6 +1236,7 @@
   ;; can be probed and whose expression cannot raise (the conjunct stays in WHERE).
   (def- (lookup-src val) ((ops (BindOps val)) (s (Src val)) (conds (list (BExpr val)))) -> (Src val)
     (match s
+      ((SrcFilter s0 fs) (SrcFilter (lookup-src ops s0 (append fs conds)) fs))
       ((SrcTable tbl _l _c _a)
        (if (null conds)
          s
@@ -1558,6 +1618,7 @@
   (def- (patch-src val) ((s (Src val)) (target i64) (width i64) (agg-idx (map Expr i64))) -> (Src val)
     (match s
       ((SrcTable tn lookup c a) (SrcTable tn (patch-exprs lookup target width agg-idx nil) c a))
+      ((SrcFilter s0 fs) (SrcFilter (patch-src s0 target width agg-idx) (patch-exprs fs target width agg-idx nil)))
       ((SrcPlan p) (SrcPlan (patch-plan p target width agg-idx)))
       ((SrcJoin k l r lw rw lk rk ka conds pr)
        (SrcJoin k (patch-src l target width agg-idx) (patch-src r target width agg-idx) lw rw
@@ -1696,6 +1757,7 @@
   (def- (src-oaggs val) ((s (Src val)) (acc (list (AggRef val)))) -> (list (AggRef val))
     (match s
       ((SrcTable _t lookup _c _a) (exprs-oaggs lookup acc))
+      ((SrcFilter s0 fs) (exprs-oaggs fs (src-oaggs s0 acc)))
       ((SrcPlan p) (append (plan-oaggs p) acc))
       ((SrcJoin _k l r _lw _rw lk rk _ka conds _pr)
        (exprs-oaggs conds (exprs-oaggs rk (exprs-oaggs lk (src-oaggs r (src-oaggs l acc))))))
@@ -1812,6 +1874,7 @@
     (match s
       ((SrcPlan p) (add-depths-shifted (plan-odepths p) 0 acc))
       ((SrcTable _t lookup _c _a) (exprs-odepths lookup acc))
+      ((SrcFilter s0 fs) (exprs-odepths fs (src-odepths s0 acc)))
       ((SrcJoin _k l r _lw _rw lk rk _ka conds _p)
        (exprs-odepths conds (exprs-odepths rk (exprs-odepths lk (src-odepths r (src-odepths l acc))))))
       (_ acc)))
@@ -1877,6 +1940,7 @@
     (match s
       ((SrcPlan p) (fx+ acc (plan-weight p)))
       ((SrcTable _t lookup _c _a) (exprs-weight lookup acc))
+      ((SrcFilter s0 fs) (exprs-weight fs (src-weight s0 acc)))
       ((SrcJoin _k l r _lw _rw lk rk _ka conds _p) (exprs-weight conds (exprs-weight rk (exprs-weight lk (src-weight r (src-weight l acc))))))
       (_ acc)))
 

@@ -29,6 +29,7 @@
   (import exp.sql_weight)
   (import exp.sql_bind)
   (import exp.sql_eval_ops)
+  (import exp.sql_agg)
   (import exp.sql_store)
 
   ;; ---------------------------------------------------------------------------
@@ -277,23 +278,34 @@
 
   ;; sqlite3MemCompare with BINARY collation: NULL < numbers (compared exactly) < text (bytewise).
   (def- vcompare ((a SqlValue) (b SqlValue)) -> i64
-    (let ((ra (vrank a))
-          (rb (vrank b)))
-      (cond
-        ((fx< ra rb) -1)
-        ((fx> ra rb) 1)
-        ((fx= ra 0) 0)
-        ((fx= ra 2) (str-cmp (to-text a) (to-text b)))
-        (t (match a
-             ((SqlReal x)
-              (match b
-                ((SqlReal y) (cond ((f64< x y) -1) ((f64> x y) 1) (t 0)))
-                (_ (fx- 0 (int-real-cmp (int-payload b) x)))))
-             (_ (match b
-                  ((SqlReal y) (int-real-cmp (int-payload a) y))
-                  (_ (let ((x (int64-v (int-payload a)))
-                           (y (int64-v (int-payload b))))
-                       (cond ((< x y) -1) ((> x y) 1) (t 0)))))))))))
+    (match a
+      ((SqlInt ax)
+       (match b
+         ((SqlInt bx) (let ((x (int64-v ax)) (y (int64-v bx))) (cond ((< x y) -1) ((> x y) 1) (t 0))))
+         ((SqlReal y) (int-real-cmp ax y))
+         ((SqlNull) 1)
+         ((SqlText _s) -1)
+         ((SqlBool bb) (let ((x (int64-v ax)) (y (if bb 1 0))) (cond ((< x y) -1) ((> x y) 1) (t 0))))))
+      ((SqlReal x)
+       (match b
+         ((SqlReal y) (cond ((f64< x y) -1) ((f64> x y) 1) (t 0)))
+         ((SqlInt bx) (fx- 0 (int-real-cmp bx x)))
+         ((SqlNull) 1)
+         ((SqlText _s) -1)
+         ((SqlBool bb) (let ((y (if bb 1.0 0.0))) (cond ((f64< x y) -1) ((f64> x y) 1) (t 0))))))
+      ((SqlText sa)
+       (match b
+         ((SqlText sb) (if (equal sa sb) 0 (str-cmp sa sb)))
+         (_ 1)))
+      ((SqlNull) (if (null-p b) 0 -1))
+      ((SqlBool ba)
+       (let ((ax (make-int64 (if ba 1 0))))
+         (match b
+           ((SqlInt bx) (let ((x (if ba 1 0)) (y (int64-v bx))) (cond ((< x y) -1) ((> x y) 1) (t 0))))
+           ((SqlReal y) (int-real-cmp ax y))
+           ((SqlNull) 1)
+           ((SqlText _s) -1)
+           ((SqlBool bb) (cond ((eq ba bb) 0) (ba 1) (t -1))))))))
 
   ;; True for NULL.
   (def- null-p ((v SqlValue)) -> bool
@@ -340,21 +352,35 @@
            (r (mod x y)))
       (make-int64 (if (and (not (= r 0)) (not (eq (< r 0) (< x 0)))) (- r y) r))))
 
-  ;; SQLite arithmetic (op 1 +, 2 -, 3 *, 4 /, 5 %): integer math with overflow promotion to real, NULL
-  ;; propagation, text read as numbers; dividing by zero raises "division by zero".
+  ;; SQLite arithmetic (op 1 +, 2 -, 3 *, 4 /, 5 %): fast-paths direct real/int pairs before num-of coercion.
   (def- arith ((op i64) (a SqlValue) (b SqlValue)) -> SqlValue
-    (let ((na (num-of a))
-          (nb (num-of b)))
-      (match na
-        ((SqlInt x)
-         (match nb
-           ((SqlInt y) (arith-int op x y a b))
-           ((SqlNull) (SqlNull))
-           (_ (arith-real op a b))))
-        ((SqlNull) (SqlNull))
-        (_ (match nb
+    (match a
+      ((SqlReal x)
+       (match b
+         ((SqlReal y)
+          (cond ((fx= op 1) (sql-real (f64+ x y))) ((fx= op 2) (sql-real (f64- x y)))
+                ((fx= op 3) (sql-real (f64* x y))) (t (arith-real op a b))))
+         ((SqlInt ny)
+          (let ((y (f64 (int64-v ny))))
+            (cond ((fx= op 1) (sql-real (f64+ x y))) ((fx= op 2) (sql-real (f64- x y)))
+                  ((fx= op 3) (sql-real (f64* x y))) (t (arith-real op a b)))))
+         ((SqlNull) (SqlNull))
+         (_ (arith-real op a b))))
+      ((SqlInt nx)
+       (match b
+         ((SqlInt ny) (arith-int op nx ny a b))
+         ((SqlReal y)
+          (let ((x (f64 (int64-v nx))))
+            (cond ((fx= op 1) (sql-real (f64+ x y))) ((fx= op 2) (sql-real (f64- x y)))
+                  ((fx= op 3) (sql-real (f64* x y))) (t (arith-real op a b)))))
+         ((SqlNull) (SqlNull))
+         (_ (let ((nb (num-of b))) (match nb ((SqlInt ny) (arith-int op nx ny a b)) ((SqlNull) (SqlNull)) (_ (arith-real op a b)))))))
+      ((SqlNull) (SqlNull))
+      (_ (let ((na (num-of a)) (nb (num-of b)))
+           (match na
+             ((SqlInt x) (match nb ((SqlInt y) (arith-int op x y a b)) ((SqlNull) (SqlNull)) (_ (arith-real op a b))))
              ((SqlNull) (SqlNull))
-             (_ (arith-real op a b)))))))
+             (_ (if (null-p nb) (SqlNull) (arith-real op a b))))))))
 
   ;; Integer arithmetic, falling back to real math on 64-bit overflow.
   (def- arith-int ((op i64) (x Int64) (y Int64) (a SqlValue) (b SqlValue)) -> SqlValue
@@ -499,18 +525,6 @@
     (match env
       ((Ctx _s _p _o mr) mr)))
 
-  ;; Values of a row from position i on, prepended in order to acc.
-  (def- vec-list ((v (vec SqlValue)) (i i64) (acc (list SqlValue))) -> (list SqlValue)
-    (if (fx< i 0) acc (vec-list v (fx- i 1) (cons (at v i) acc))))
-
-  ;; Concatenation of two rows.
-  (def- vcat ((a (vec SqlValue)) (b (vec SqlValue))) -> (vec SqlValue)
-    (apply vec (vec-list a (fx- (len a) 1) (vec-list b (fx- (len b) 1) nil))))
-
-  ;; First n values of a row.
-  (def- vtake ((a (vec SqlValue)) (n i64)) -> (vec SqlValue)
-    (if (fx>= n (len a)) a (apply vec (vec-list a (fx- n 1) nil))))
-
   ;; Row of n NULLs.
   (def- null-row ((n i64)) -> (vec SqlValue)
     (apply vec (null-list n nil)))
@@ -519,9 +533,21 @@
   (def- null-list ((n i64) (acc (list SqlValue))) -> (list SqlValue)
     (if (fx<= n 0) acc (null-list (fx- n 1) (cons (SqlNull) acc))))
 
-  ;; Row holding the values of the expressions evaluated on row.
+  ;; Row holding the values of the expressions evaluated on row (fast path for 1-5 columns).
   (def- project-row ((outs (list (BExpr SqlValue))) (row (vec SqlValue)) (env Ctx)) -> (vec SqlValue)
-    (apply vec (eval-row outs row env nil)))
+    (cond
+      ((null outs) (vec))
+      ((null (cdr outs)) (vec (ev (car outs) row env)))
+      ((null (cdr (cdr outs))) (vec (ev (car outs) row env) (ev (car (cdr outs)) row env)))
+      ((null (cdr (cdr (cdr outs))))
+       (vec (ev (car outs) row env) (ev (car (cdr outs)) row env) (ev (car (cdr (cdr outs))) row env)))
+      ((null (cdr (cdr (cdr (cdr outs)))))
+       (let ((t1 (cdr outs)) (t2 (cdr (cdr outs))) (t3 (cdr (cdr (cdr outs)))))
+         (vec (ev (car outs) row env) (ev (car t1) row env) (ev (car t2) row env) (ev (car t3) row env))))
+      ((null (cdr (cdr (cdr (cdr (cdr outs))))))
+       (let ((t1 (cdr outs)) (t2 (cdr (cdr outs))) (t3 (cdr (cdr (cdr outs)))) (t4 (cdr (cdr (cdr (cdr outs))))))
+         (vec (ev (car outs) row env) (ev (car t1) row env) (ev (car t2) row env) (ev (car t3) row env) (ev (car t4) row env))))
+      (t (apply vec (eval-row outs row env nil)))))
 
   ;; Value of a bound parameter (unbound parameters are NULL, as in SQLite).
   (def- param-value ((env Ctx) (n i64)) -> SqlValue
@@ -659,18 +685,76 @@
       ((BCast x aff) (cast-value (ev x row env) aff))
       ((BFunc fid args) (call-func fid args row env))))
 
+  ;; Direct boolean comparison for jump-if-false predicates (fast-paths matching-type ints/reals/texts without SqlBool).
+  (def- cmp-true ((op i64) (a SqlValue) (b SqlValue) (aff i64)) -> bool
+    (cond
+      ((and (fx>= op 7) (fx<= op 12))
+       (match a
+         ((SqlInt ax)
+          (match b
+            ((SqlInt bx)
+             (if (not (fx= aff 2))
+               (let ((x (int64-v ax)) (y (int64-v bx)))
+                 (case op ((7) (= x y)) ((8) (not (= x y))) ((9) (< x y)) ((10) (<= x y)) ((11) (> x y)) (else (>= x y))))
+               (cmp-true-slow op a b aff)))
+            ((SqlNull) nil)
+            (_ (cmp-true-slow op a b aff))))
+         ((SqlText sa)
+          (match b
+            ((SqlText sb)
+             (if (and (fx<= aff 2) (or (fx= op 7) (fx= op 8)))
+               (if (fx= op 7) (equal sa sb) (not (equal sa sb)))
+               (cmp-true-slow op a b aff)))
+            ((SqlNull) nil)
+            (_ (cmp-true-slow op a b aff))))
+         ((SqlReal x)
+          (match b
+            ((SqlReal y)
+             (if (not (fx= aff 2))
+               (case op ((7) (f64= x y)) ((8) (not (f64= x y))) ((9) (f64< x y)) ((10) (not (f64> x y))) ((11) (f64> x y)) (else (not (f64< x y))))
+               (cmp-true-slow op a b aff)))
+            ((SqlNull) nil)
+            (_ (cmp-true-slow op a b aff))))
+         ((SqlNull) nil)
+         (_ (cmp-true-slow op a b aff))))
+      (t (cmp-true-slow op a b aff))))
+
+  ;; Fallback boolean comparison handling IS/IS NOT, NULLs, mixed types and affinity coercions.
+  (def- cmp-true-slow ((op i64) (a SqlValue) (b SqlValue) (aff i64)) -> bool
+    (cond
+      ((or (fx= op 15) (fx= op 16))
+       (let ((eqv (cond
+                    ((and (null-p a) (null-p b)) t)
+                    ((or (null-p a) (null-p b)) nil)
+                    (t (fx= (vcompare (apply-cmp-aff a aff) (apply-cmp-aff b aff)) 0)))))
+         (if (fx= op 15) eqv (not eqv))))
+      ((or (null-p a) (null-p b)) nil)
+      (t
+       (let ((c (vcompare (apply-cmp-aff a aff) (apply-cmp-aff b aff))))
+         (case op ((7) (fx= c 0)) ((8) (not (fx= c 0))) ((9) (fx< c 0)) ((10) (fx<= c 0)) ((11) (fx> c 0)) (else (fx>= c 0)))))))
+
+  ;; Fast atomic operand evaluator for jump-if-false comparisons (skips full 25-arm ev match for BCol 0 / BConst).
+  (def- ev-atom ((e (BExpr SqlValue)) (row (vec SqlValue)) (env Ctx)) -> SqlValue
+    (match e
+      ((BCol d i _a) (if (fx= d 0) (at row i) (at (outer-row env d) i)))
+      ((BConst v) v)
+      (_ (ev e row env))))
+
   ;; Evaluates a predicate in jump-if-false-or-NULL context (WHERE, HAVING, ON, CASE WHEN, IIF), short-circuiting
   ;; non-negated BETWEEN and AND when the left test is false or NULL (matching SQLite's sqlite3ExprIfFalse).
   (def- ev-true ((e (BExpr SqlValue)) (row (vec SqlValue)) (env Ctx)) -> bool
     (match e
+      ((BCmp op a b aff) (cmp-true op (ev-atom a row env) (ev-atom b row env) aff))
       ((BAnd a b) (and (ev-true a row env) (ev-true b row env)))
       ((BOr a b) (or (ev-true a row env) (ev-true b row env)))
+      ((BIsNull x neg) (if neg (not (null-p (ev-atom x row env))) (null-p (ev-atom x row env))))
+      ((BNot x) (fx= (truth (ev x row env)) 0))
       ((BBetween x lo hi alo ahi neg)
        (if neg
          (fx= (truth (ev e row env)) 1)
-         (let ((v (ev x row env)))
-           (and (fx= (truth (compare-op 12 v (ev lo row env) alo)) 1)
-                (fx= (truth (compare-op 10 v (ev hi row env) ahi)) 1)))))
+         (let ((v (ev-atom x row env)))
+           (and (cmp-true 12 v (ev-atom lo row env) alo)
+                (cmp-true 10 v (ev-atom hi row env) ahi)))))
       (_ (fx= (truth (ev e row env)) 1))))
 
   ;; Searched CASE evaluation: the first WHEN that is true selects its THEN.
@@ -707,28 +791,9 @@
           (t (let ((n (if (fx= op 19) y (- 0 y))))
                (cond
                  ((>= n 64) (sql-int 0))
-                 ((>= n 0) (SqlInt (shl64 xi n)))
+                 ((>= n 0) (SqlInt (make-int64 (box64-v (shl64-box (make-box64 x) n)))))
                  ((<= n -64) (sql-int (if (< x 0) -1 0)))
-                 (t (SqlInt (shr64 xi (- 0 n)))))))))))
-
-  ;; x shifted left by n bits, wrapping in 64 bits. The 2^63 / 2^64 wrap boundaries are spelled through the
-  ;; signed 64-bit limits so every intermediate stays `i64`: a bare 2^63 or 2^64 literal is typed `int` under
-  ;; Wave-T11 and would widen `w` out of the `i64` the Int64 field declares.
-  (def- shl64 ((x Int64) (n i64)) -> Int64
-    (if (fx<= n 0)
-      x
-      (let* ((v (* (int64-v x) 2))
-             (w (cond
-                  ((> v 9223372036854775807)
-                   (- (- (- v 9223372036854775807) 9223372036854775807) 2))
-                  ((< v -9223372036854775808)
-                   (+ (+ (+ v 9223372036854775807) 9223372036854775807) 2))
-                  (t v))))
-        (shl64 (make-int64 w) (fx- n 1)))))
-
-  ;; x shifted right arithmetically by n bits.
-  (def- shr64 ((x Int64) (n i64)) -> Int64
-    (if (fx<= n 0) x (shr64 (make-int64 (/ (int64-v x) 2)) (fx- n 1))))
+                 (t (SqlInt (make-int64 (box64-v (shr64-box (make-box64 x) (- 0 n)))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Row sources and joins
@@ -742,7 +807,30 @@
   (def- slot-rows ((tb (Table SqlValue Int64)) (slots (list i64))) -> (list (vec SqlValue))
     (rows-at (table-rows tb) (rowid-order vcompare tb slots) nil))
 
-  ;; Rows produced by a source.
+  ;; Fast integer key extraction for IntUniqIndex probes (returns boxed Int64 to preserve full 64-bit rowid range).
+  (def- int-probe-key ((v SqlValue) (aff i64)) -> (? Int64)
+    (match v
+      ((SqlInt n) n)
+      ((SqlNull) nil)
+      (_ (match (vkey (apply-cmp-aff v aff))
+           ((SqlInt n) n)
+           (_ nil)))))
+
+  ;; Looks up rows in tb matching v on index ix under affinity aff.
+  (def- index-probe-rows ((tb (Table SqlValue Int64)) (ix (Index SqlValue)) (v SqlValue) (aff i64)) -> (list (vec SqlValue))
+    (if (null-p v)
+      nil
+      (match ix
+        ((IntUniqIndex _n _c _a ents)
+         (let ((kn (int-probe-key v aff)))
+           (if kn
+             (let ((sl (get-or ents (int64-v kn) -1)))
+               (if (fx>= sl 0) (list (pvec-ref (table-rows tb) sl)) nil))
+             nil)))
+        ((Index _n _c _u _a ents)
+         (slot-rows tb (get-or ents (list (vkey (apply-cmp-aff v aff))) nil))))))
+
+  ;; Rows produced by a source (fuses SrcFilter over SrcTable into a single-pass filtered pvec scan).
   (def- src-rows ((s (Src SqlValue)) (env Ctx)) -> (list (vec SqlValue))
     (match s
       ((SrcNone) (list (vec)))
@@ -750,14 +838,16 @@
       ((SrcTable name lookup lkcol lkaff)
        (let* ((tb (find-table (ctx-schema env) name))
               (ix (if (and (pairp lookup) (fx> (table-live tb) 0)) (find-index (table-indexes tb) lkcol) nil)))
-         (if ix
-           (let ((v (ev (car lookup) (vec) env)))
-             (if (null-p v)
-               nil
-               (match ix
-                 ((Index _n _c _u _a ents)
-                  (slot-rows tb (get-or ents (list (vkey (apply-cmp-aff v lkaff))) nil))))))
-           (rows-at (table-rows tb) (scan-slots vcompare tb) nil))))
+         (if ix (index-probe-rows tb ix (ev (car lookup) (vec) env) lkaff) (table-scan-rows vcompare tb))))
+      ((SrcFilter s0 fconds)
+       (match s0
+         ((SrcTable name lookup lkcol lkaff)
+          (let* ((tb (find-table (ctx-schema env) name))
+                 (ix (if (and (pairp lookup) (fx> (table-live tb) 0)) (find-index (table-indexes tb) lkcol) nil)))
+            (if ix
+              (filter-rows (index-probe-rows tb ix (ev (car lookup) (vec) env) lkaff) fconds env nil)
+              (table-scan-filter vcompare tb (lambda ((r (vec SqlValue))) -> bool (all-true fconds r env))))))
+         (_ (filter-rows (src-rows s0 env) fconds env nil))))
       ((SrcJoin kind l r lw rw lk rk ka conds probe) (join-rows kind l r lw rw lk rk ka conds probe env))))
 
   ;; Key of a row for hash joins (nil when a key part is NULL, which never matches).
@@ -768,7 +858,7 @@
         (if (null-p v) nil (join-key (cdr ks) (cdr affs) row env (cons (vkey (apply-cmp-aff v (car affs))) acc))))))
 
   ;; Hash table of right rows by join key (buckets keep row order).
-  (def- build-hash ((rows (list (vec SqlValue))) (rk (list (BExpr SqlValue))) (ka (list i64)) (env Ctx) (m (map (list SqlValue) (list (vec SqlValue))))) -> (map (list SqlValue) (list (vec SqlValue)))
+  (def- build-hash ((rows (list (vec SqlValue))) (rk (list (BExpr SqlValue))) (ka (list i64)) (env Ctx) (m (!map (list SqlValue) (list (vec SqlValue))))) -> (map (list SqlValue) (list (vec SqlValue)))
     (if (null rows)
       m
       (let ((k (join-key rk ka (car rows) env nil)))
@@ -790,11 +880,39 @@
       (check-rows (fx+ (jout-n o) 1) env)
       (make-jout (cons row (jout-rows o)) (fx+ (jout-n o) 1))))
 
+  ;; Fast direct IntUniqIndex join probe loop: reads lk-col directly when >= 0, checks rconds before vcat.
+  (def- join-int-probe ((kind i64) (lrows (list (vec SqlValue))) (rrows (pvec (vec SqlValue))) (rw i64)
+                        (lk0 (BExpr SqlValue)) (lk-col i64) (ka0 i64) (ents (map i64 i64))
+                        (rconds (list (BExpr SqlValue))) (conds (list (BExpr SqlValue)))
+                        (env Ctx) (acc (list (vec SqlValue))) (cnt i64)) -> (list (vec SqlValue))
+    (if (null lrows)
+      (reverse acc)
+      (let* ((lrow (car lrows))
+             (lv (if (fx>= lk-col 0) (at lrow lk-col) (ev lk0 lrow env)))
+             (kn (int-probe-key lv ka0))
+             (sl (if kn (get-or ents (int64-v kn) -1) -1))
+             (hit (if (fx>= sl 0)
+                    (let ((rrow (pvec-ref rrows sl)))
+                      (if (or (null rconds) (all-true rconds rrow env))
+                        (let ((row (vcat-vec lrow rrow)))
+                          (if (or (null conds) (all-true conds row env)) row nil))
+                        nil))
+                    nil)))
+        (cond
+          (hit
+           (progn (check-rows (fx+ cnt 1) env)
+                  (join-int-probe kind (cdr lrows) rrows rw lk0 lk-col ka0 ents rconds conds env (cons hit acc) (fx+ cnt 1))))
+          ((fx= kind 2)
+           (progn (check-rows (fx+ cnt 1) env)
+                  (join-int-probe kind (cdr lrows) rrows rw lk0 lk-col ka0 ents rconds conds env
+                                  (cons (vcat-vec lrow (null-row rw)) acc) (fx+ cnt 1))))
+          (t (join-int-probe kind (cdr lrows) rrows rw lk0 lk-col ka0 ents rconds conds env acc cnt))))))
+
   ;; Matches of one left row against candidate right rows; returns the output and whether any matched.
   (def- join-cands ((lrow (vec SqlValue)) (cands (list (vec SqlValue))) (conds (list (BExpr SqlValue))) (env Ctx) (o Jout) (any bool)) -> (values Jout bool)
     (if (null cands)
       (values o any)
-      (let ((row (vcat lrow (car cands))))
+      (let ((row (vcat-vec lrow (car cands))))
         (if (all-true conds row env)
           (join-cands lrow (cdr cands) conds env (jout-add o row env) t)
           (join-cands lrow (cdr cands) conds env o any)))))
@@ -802,21 +920,26 @@
   ;; Joins left rows with right candidates (all right rows, hash bucket or index probe), null-extending
   ;; unmatched left rows of a LEFT JOIN.
   (def- join-loop ((kind i64) (lrows (list (vec SqlValue))) (rrows (list (vec SqlValue))) (rw i64) (lk (list (BExpr SqlValue)))
-                   (ka (list i64)) (conds (list (BExpr SqlValue))) (hm (map (list SqlValue) (list (vec SqlValue)))) (pix (? (Index SqlValue)))
+                   (ka (list i64)) (rconds (list (BExpr SqlValue))) (conds (list (BExpr SqlValue)))
+                   (hm (map (list SqlValue) (list (vec SqlValue)))) (pix (? (Index SqlValue)))
                    (ptab (? (Table SqlValue Int64))) (env Ctx) (o Jout)) -> (list (vec SqlValue))
     (if (null lrows)
       (reverse (jout-rows o))
       (let* ((lrow (car lrows))
-             (cands (cond
-                      ((null lk) rrows)
-                      (t (let ((k (join-key lk ka lrow env nil)))
-                           (cond
-                             ((null k) nil)
-                             ((and pix ptab) (match pix ((Index _n _c _u _a ents) (slot-rows ptab (get-or ents k nil)))))
-                             (t (reverse (get-or hm k nil)))))))))
+             (cands0 (cond
+                       ((null lk) rrows)
+                       (t (let ((k (join-key lk ka lrow env nil)))
+                            (cond
+                              ((null k) nil)
+                              ((and pix ptab)
+                               (match pix
+                                 ((Index _n _c _u _a ents) (slot-rows ptab (get-or ents k nil)))
+                                 ((IntUniqIndex _n _c _a _e) nil)))
+                              (t (reverse (get-or hm k nil))))))))
+             (cands (if (null rconds) cands0 (filter-rows cands0 rconds env nil))))
         (bind (o2 any) (join-cands lrow cands conds env o nil)
-          (join-loop kind (cdr lrows) rrows rw lk ka conds hm pix ptab env
-                     (if (and (fx= kind 2) (not any)) (jout-add o2 (vcat lrow (null-row rw)) env) o2))))))
+          (join-loop kind (cdr lrows) rrows rw lk ka rconds conds hm pix ptab env
+                     (if (and (fx= kind 2) (not any)) (jout-add o2 (vcat-vec lrow (null-row rw)) env) o2))))))
 
   ;; Evaluates non-subquery row-independent conjuncts once, left to right, before scanning or joining: returns
   ;; (t, remaining conjuncts) when all hold, or (nil, nil) at the first false/NULL constant conjunct.
@@ -840,105 +963,81 @@
           (bind (ok _rem) (eval-const-conds sc env nil)
             (if ok (values t src1 wh1) (values nil src1 nil)))))))
 
-  ;; Rows of a join: runs an index probe when the right side is a base table with a usable index, else a hash join,
-  ;; else a nested loop (for LEFT JOIN, first evaluates any inner-join ON constants inside the right subtree).
+  ;; Unwraps an optional SrcFilter around a base SrcTable, returning (values table-or-nil filter-conds).
+  (def- probe-target ((s (Src SqlValue)) (env Ctx)) -> (values (? (Table SqlValue Int64)) (list (BExpr SqlValue)))
+    (match s
+      ((SrcTable name _l _c _a) (values (find-table (ctx-schema env) name) nil))
+      ((SrcFilter inner fs)
+       (match inner
+         ((SrcTable name _l _c _a) (values (find-table (ctx-schema env) name) fs))
+         (_ (values nil nil))))
+      (_ (values nil nil))))
+
+  ;; Rows of a join: runs an index probe when the right side is a base table (or filtered base table) with a usable
+  ;; index, else a hash join, else a nested loop.
   (def- join-rows ((kind i64) (l (Src SqlValue)) (r (Src SqlValue)) (lw i64) (rw i64) (lk (list (BExpr SqlValue))) (rk (list (BExpr SqlValue))) (ka (list i64))
                    (conds (list (BExpr SqlValue))) (probe i64) (env Ctx)) -> (list (vec SqlValue))
     (let ((lrows (src-rows l env)))
       (bind (rok r1 _rem) (if (fx= kind 2) (eval-core-consts nil r env) (values t r nil))
         (if (not rok)
-          (join-loop kind lrows nil rw nil ka conds (map) nil nil env (make-jout nil 0))
-          (let* ((ptb (if (fx>= probe 0)
-                        (match r1 ((SrcTable name _l _c _a) (find-table (ctx-schema env) name)) (_ nil))
-                        nil))
-                 (pix (if ptb (find-index (table-indexes ptb) probe) nil)))
-            (if (and ptb pix)
-              (join-loop kind lrows nil rw lk ka conds (map) pix ptb env (make-jout nil 0))
-              (let ((rrows (src-rows r1 env)))
-                (join-loop kind lrows rrows rw lk ka conds (if (null lk) (map) (build-hash rrows rk ka env (map))) nil
-                           nil env (make-jout nil 0)))))))))
+          (join-loop kind lrows nil rw nil ka nil conds (map) nil nil env (make-jout nil 0))
+          (bind (ptb rconds) (if (fx>= probe 0) (probe-target r1 env) (values nil nil))
+            (let ((pix (if ptb (find-index (table-indexes ptb) probe) nil)))
+              (if (and ptb pix)
+                (match pix
+                  ((IntUniqIndex _n _c _a ents)
+                   (let* ((lk0 (car lk))
+                          (lk-col (match lk0 ((BCol dp idx _af) (if (fx= dp 0) idx -1)) (_ -1))))
+                     (join-int-probe kind lrows (table-rows ptb) rw lk0 lk-col (car ka) ents rconds conds env nil 0)))
+                  (_ (join-loop kind lrows nil rw lk ka rconds conds (map) pix ptb env (make-jout nil 0))))
+                (let ((rrows (src-rows r1 env)))
+                  (join-loop kind lrows rrows rw lk ka nil conds (if (null lk) (map) (build-hash rrows rk ka env (map))) nil
+                             nil env (make-jout nil 0))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Uncorrelated subquery hoisting
   ;; ---------------------------------------------------------------------------
 
-  ;; Key set of the first column of subquery rows after the comparison affinity, and whether a NULL was seen.
-  (def- rows-keyset ((rows (list (vec SqlValue))) (aff i64) (m (map SqlValue bool)) (hasnull bool)) -> (values (map SqlValue bool) bool)
-    (if (null rows)
-      (values m hasnull)
-      (let ((v (at (car rows) 0)))
-        (if (null-p v)
-          (rows-keyset (cdr rows) aff m t)
-          (rows-keyset (cdr rows) aff (put m (vkey (apply-cmp-aff v aff)) t) hasnull)))))
-
-  ;; Expression with every uncorrelated subquery that is always evaluated (not behind AND, OR, CASE, BETWEEN,
-  ;; IN-list, COALESCE, IFNULL or IIF short-circuits) evaluated once and replaced by its value or key set.
-  (def- hoist ((e (BExpr SqlValue)) (env Ctx)) -> (BExpr SqlValue)
-    (match e
-      ((BInSub x p aff neg)
-       (if (esc-plan p)
-         (BInSub (hoist x env) p aff neg)
-         (let ((rows (run-plan p env)))
-           (bind (keys hasnull) (rows-keyset rows aff (map) nil)
-             (BInSet (hoist x env) keys hasnull (if (null rows) 2 0) aff neg)))))
-      ((BExists p) (if (esc-plan p) e (BConst (SqlBool (run-exists-plan p env)))))
-      ((BScalar p) (if (esc-plan p) e (BConst (run-scalar-plan p env))))
-      ((BUn o x) (BUn o (hoist x env)))
-      ((BArith o a b) (BArith o (hoist a env) (hoist b env)))
-      ((BConcat a b) (BConcat (hoist a env) (hoist b env)))
-      ((BBit o a b) (BBit o (hoist a env) (hoist b env)))
-      ((BCmp o a b f) (BCmp o (hoist a env) (hoist b env) f))
-      ((BAnd a b) (BAnd (hoist a env) b))
-      ((BOr a b) (BOr (hoist a env) b))
-      ((BNot x) (BNot (hoist x env)))
-      ((BIsNull x g) (BIsNull (hoist x env) g))
-      ((BTruth x w g) (BTruth (hoist x env) w g))
-      ((BBetween x lo hi a b g) (BBetween (hoist x env) (hoist lo env) hi a b g))
-      ((BInList x items a g) (if (null items) (BConst (SqlBool g)) (BInList (hoist x env) (hoist-first items env) a g)))
-      ((BInSet x k h m a g) (if (fx= m 1) (BConst (SqlBool g)) (BInSet (hoist x env) k h m a g)))
-      ((BLike x p esc g) (BLike (hoist x env) (hoist p env) (hoist-list esc env nil) g))
-      ((BCase base ws af ts els) (BCase (hoist-list base env nil) (hoist-first ws env) af ts els))
-      ((BCast x a) (BCast (hoist x env) a))
-      ((BFunc f args) (BFunc f (if (or (fx= f 10) (fx= f 11) (fx= f 18)) (hoist-first args env) (hoist-list args env nil))))
-      (_ e)))
-
-  ;; List with only its first expression hoisted (the others are evaluated only when reached).
-  (def- hoist-first ((es (list (BExpr SqlValue))) (env Ctx)) -> (list (BExpr SqlValue))
-    (if (null es) es (cons (hoist (car es) env) (cdr es))))
-
-  ;; Hoisted list of expressions.
-  (def- hoist-list ((es (list (BExpr SqlValue))) (env Ctx) (acc (list (BExpr SqlValue)))) -> (list (BExpr SqlValue))
-    (if (null es) (reverse acc) (hoist-list (cdr es) env (cons (hoist (car es) env) acc))))
-
-  ;; True when an expression contains a subquery.
-  (def- has-sub ((es (list (BExpr SqlValue)))) -> bool
-    (cond
-      ((null es) nil)
-      ((expr-has-subquery-p (car es)) t)
-      (t (has-sub (cdr es)))))
+  ;; Wraps a bool as SqlBool for generic hoisting callbacks.
+  (def- mk-sql-bool ((b bool)) -> SqlValue (SqlBool b))
 
   ;; Hoisted expressions, skipping the walk when none holds a subquery.
   (def- hoist-maybe ((es (list (BExpr SqlValue))) (env Ctx)) -> (list (BExpr SqlValue))
-    (if (has-sub es) (hoist-list es env nil) es))
+    (eval-hoist-maybe es env run-plan run-exists-plan run-scalar-plan mk-sql-bool null-p bind-cmp-key))
 
   ;; Aggregate specifications with hoisted arguments.
   (def- hoist-specs ((ss (list (AggSpec SqlValue))) (env Ctx) (acc (list (AggSpec SqlValue)))) -> (list (AggSpec SqlValue))
-    (if (null ss)
-      (reverse acc)
-      (match (car ss)
-        ((AggSpec f args d) (hoist-specs (cdr ss) env (cons (AggSpec f (hoist-maybe args env) d) acc))))))
+    (eval-hoist-specs ss env run-plan run-exists-plan run-scalar-plan mk-sql-bool null-p bind-cmp-key acc))
 
   ;; ---------------------------------------------------------------------------
   ;; Grouping, aggregates, sorting and query evaluation
   ;; ---------------------------------------------------------------------------
 
-  ;; Stable merge sort of n rows under the sort keys, with SqlValue comparison and NULL handling.
-  (def- sort-rows ((xs (list (vec SqlValue))) (n i64) (keys (list SortKey))) -> (list (vec SqlValue))
-    (eval-sort-rows xs n keys null-p vcompare))
+  ;; Classifies a boxed 64-bit integer for streaming sum/avg/total without allocating on 61-bit fixnums.
+  (def- int-num-info ((n Int64)) -> (values i64 i64 f64 (? Box64))
+    (let ((x (int64-v n)))
+      (if (and (>= x -1152921504606846976) (<= x 1152921504606846975))
+        (values 1 x (f64 x) nil)
+        (values 3 0 (f64 x) (make-box64 x)))))
 
-  ;; Rows with duplicates (on the first n columns) removed, keeping first occurrences in order.
-  (def- dedupe ((rows (list (vec SqlValue))) (n i64) (seen (map (list SqlValue) bool)) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
-    (eval-dedupe rows n vkey seen acc))
+  ;; Numeric classification for streaming sum/avg/total: (0=null, 1=fixnum-int, 2=real, 3=wide-int64).
+  (def- agg-num-info ((v SqlValue)) -> (values i64 i64 f64 (? Box64))
+    (match v
+      ((SqlNull) (values 0 0 0.0 nil))
+      ((SqlInt n) (int-num-info n))
+      ((SqlReal r) (values 2 0 r nil))
+      ((SqlBool b) (if b (values 1 1 1.0 nil) (values 1 0 0.0 nil)))
+      ((SqlText s)
+       (match (num-aff-text s nil)
+         ((SqlInt n) (int-num-info n))
+         ((SqlReal r) (values 2 0 r nil))
+         (_ (values 2 0 (to-real v) nil))))))
+
+  ;; Creates SqlNull for streaming aggregation callbacks.
+  (def- mk-sql-null () -> SqlValue (SqlNull))
+
+  ;; Creates SqlInt from a boxed 64-bit integer for streaming aggregation callbacks.
+  (def- mk-sql-int64 ((b Box64)) -> SqlValue (SqlInt (make-int64 (box64-v b))))
 
 
   ;; Rows passing every predicate.
@@ -1080,9 +1179,9 @@
   ;; the last min()/max() update computed in the same pass) followed by the aggregate values.
   (def- group-row ((rows (list (vec SqlValue))) (width i64) (specs (list (AggSpec SqlValue))) (env Ctx)) -> (vec SqlValue)
     (if (null rows)
-      (vcat (null-row width) (apply vec (agg-values specs nil env nil)))
+      (vcat-vec (null-row width) (apply vec (agg-values specs nil env nil)))
       (bind (vals rep) (agg-values-rep specs rows env nil (car rows))
-        (vcat rep (apply vec vals)))))
+        (vcat-vec rep (apply vec vals)))))
 
   ;; Groups rows by key: the row lists of the groups (rows in input order) sorted by key.
   (def- group-rows ((rows (list (vec SqlValue))) (gb (list (BExpr SqlValue))) (env Ctx)) -> (list (list (vec SqlValue)))
@@ -1136,42 +1235,6 @@
          (_ nil)))
       (_ nil)))
 
-  ;; True when e contains no column reference at any depth, no outer aggregate, and no subquery (SQLite's
-  ;; exprNodeIsConstant check used when moving HAVING conjuncts into WHERE).
-  (def- true-const-cond-p ((e (BExpr SqlValue))) -> bool
-    (match e
-      ((BCol _d _i _a) nil)
-      ((BOuterAgg _d _x _s) nil)
-      ((BInSub _x _p _a _n) nil)
-      ((BExists _p) nil)
-      ((BScalar _p) nil)
-      ((BUn _o x) (true-const-cond-p x))
-      ((BArith _o a b) (and (true-const-cond-p a) (true-const-cond-p b)))
-      ((BConcat a b) (and (true-const-cond-p a) (true-const-cond-p b)))
-      ((BBit _o a b) (and (true-const-cond-p a) (true-const-cond-p b)))
-      ((BCmp _o a b _f) (and (true-const-cond-p a) (true-const-cond-p b)))
-      ((BAnd a b) (and (true-const-cond-p a) (true-const-cond-p b)))
-      ((BOr a b) (and (true-const-cond-p a) (true-const-cond-p b)))
-      ((BNot x) (true-const-cond-p x))
-      ((BIsNull x _n) (true-const-cond-p x))
-      ((BTruth x _w _n) (true-const-cond-p x))
-      ((BBetween x lo hi _a _b _n) (and (true-const-cond-p x) (true-const-cond-p lo) (true-const-cond-p hi)))
-      ((BInList x items _a _n) (and (true-const-cond-p x) (true-const-list-p items)))
-      ((BInSet x _k _h _m _a _n) (true-const-cond-p x))
-      ((BLike x p esc _n) (and (true-const-cond-p x) (true-const-cond-p p) (true-const-list-p esc)))
-      ((BCase base ws _af ts els)
-       (and (true-const-list-p base) (true-const-list-p ws) (true-const-list-p ts) (true-const-list-p els)))
-      ((BCast x _a) (true-const-cond-p x))
-      ((BFunc _f args) (true-const-list-p args))
-      (_ t)))
-
-  ;; True when every expression in es is a true non-column, non-subquery constant.
-  (def- true-const-list-p ((es (list (BExpr SqlValue)))) -> bool
-    (cond
-      ((null es) t)
-      ((true-const-cond-p (car es)) (true-const-list-p (cdr es)))
-      (t nil)))
-
   ;; True when a safe truly constant HAVING conjunct (no columns at any depth, no subqueries, not bare literal
   ;; 0/FALSE) before any risky conjunct evaluates false, skipping FROM scan, GROUP BY and outputs like SQLite.
   (def- having-const-false-p ((hs (list (BExpr SqlValue))) (env Ctx)) -> bool
@@ -1203,8 +1266,12 @@
                     (out (cond
                            (agg
                             (let* ((gb2 (if (null rows) gb (hoist-maybe gb env)))
-                                   (groups (if (null gb2) (list rows) (group-rows rows gb2 env)))
-                                   (posts0 (group-posts groups width (if (null rows) specs (hoist-specs specs env nil)) env nil))
+                                   (specs2 (if (null rows) specs (hoist-specs specs env nil)))
+                                   (posts0 (if (and (pairp rows) (streamable-specs-p specs2))
+                                             (stream-group-agg rows gb2 specs2 env ev vkey null-p agg-num-info vcompare
+                                                               mk-sql-null mk-sql-int64 sql-real vcat-vec)
+                                             (group-posts (if (null gb2) (list rows) (group-rows rows gb2 env))
+                                                          width specs2 env nil)))
                                    (posts (if (or (null posts0) (null having)) posts0 (filter-rows posts0 (hoist-maybe having env) env nil)))
                                    (p1 (if (fx> skip 0) (drop-list posts skip) posts))
                                    (p2 (if (fx>= take 0) (take-n p1 take nil) p1)))
@@ -1213,7 +1280,7 @@
                            (t (let* ((r1 (if (fx> skip 0) (drop-list rows skip) rows))
                                      (r2 (if (fx>= take 0) (take-n r1 take nil) r1)))
                                 (if (null r2) nil (project-rows r2 (hoist-maybe outs env) env nil)))))))
-               (if (and dist dist-ok) (dedupe out nout (map) nil) out))))))))
+               (if (and dist dist-ok) (eval-dedupe out nout vkey (map) nil) out))))))))
 
   ;; Rows of a VALUES list.
   (def- values-rows ((vals (list (list (BExpr SqlValue)))) (env Ctx) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
@@ -1266,8 +1333,13 @@
              (if (and (null ops) (null sort) (or (not (core-dist-p (car cores))) (core-one-row-p (car cores))))
                (run-core-lim (car cores) ov lv t env)
                (let* ((need (if (and (null sort) (fx>= lv 0)) (fx+ (if (fx> ov 0) ov 0) lv) -1))
+                      (sort-need (if (fx>= lv 0) (fx+ (if (fx> ov 0) ov 0) lv) -1))
                       (rows0 (if (null ops) (run-core (car cores) env t) (run-compound cores ops ncols (pairp sort) need env)))
-                      (rows1 (if (pairp sort) (sort-rows rows0 (length rows0) sort) rows0))
+                      (rows1 (if (pairp sort)
+                               (if (fx>= sort-need 0)
+                                 (eval-sort-rows-limit rows0 (length rows0) sort-need sort null-p vcompare)
+                                 (eval-sort-rows rows0 (length rows0) sort null-p vcompare))
+                               rows0))
                       (rows2 (if (fx> ov 0) (drop-list rows1 ov) rows1))
                       (rows3 (if (fx>= lv 0) (take-n rows2 lv nil) rows2)))
                  (if (and (null ops) (core-hidden-p (car cores))) (trim-rows rows3 ncols nil) rows3)))))))))
@@ -1357,7 +1429,7 @@
 
   ;; Rows cut to their first n values.
   (def- trim-rows ((rows (list (vec SqlValue))) (n i64) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
-    (if (null rows) (reverse acc) (trim-rows (cdr rows) n (cons (vtake (car rows) n) acc))))
+    (if (null rows) (reverse acc) (trim-rows (cdr rows) n (cons (vtake-vec (car rows) n) acc))))
 
   ;; ---------------------------------------------------------------------------
   ;; Scalar functions, CAST and LIKE
@@ -1462,8 +1534,8 @@
           ((nan-p r) (SqlNull))
           ((or (f64< r -4503599627370496.0) (f64> r 4503599627370496.0)) (SqlReal r))
           ((fx= n 0) (SqlReal (f64 (f64->int (f64+ r (if (f64< r 0.0) -0.5 0.5))))))
-          ((f64< r 0.0) (SqlReal (f64* (f64 (fmt-fixed (f64* r -1.0) n)) -1.0)))
-          (t (SqlReal (f64 (fmt-fixed r n))))))))
+          ((f64< r 0.0) (SqlReal (f64* (round-fixed-f64 (f64* r -1.0) n) -1.0)))
+          (t (SqlReal (round-fixed-f64 r n)))))))
 
   ;; CAST to an affinity: TEXT renders, INTEGER truncates or reads the integer prefix, REAL converts, NUMERIC
   ;; follows sqlite3VdbeMemNumerify; BLOB keeps text (blobs are not modelled).
@@ -1624,6 +1696,88 @@
       tb
       (insert-all (table-insert null-p vkey sql-int-p to-int int64-v make-int64 sql-int-of tb (insert-row (table-cols tb) pos (car rows) env)) pos (cdr rows) env)))
 
+  ;; Converts one literal expression directly to a typed SqlValue for column affinity aff (skips apply-col-aff on match).
+  (def- lit-aff-val ((e Expr) (aff i64)) -> SqlValue
+    (match e
+      ((ELit lv)
+       (match lv
+         ((LInt n) (let ((v (SqlInt (make-int64 (box64-v n))))) (if (or (fx= aff 2) (fx= aff 5)) (apply-col-aff v aff) v)))
+         ((LText s) (if (fx<= aff 2) (SqlText s) (apply-col-aff (SqlText s) aff)))
+         ((LReal r) (if (fx= aff 5) (sql-real (if (f64= r 0.0) 0.0 r)) (apply-col-aff (sql-real r) aff)))
+         ((LNull) (SqlNull))
+         ((LBool b) (apply-col-aff (sql-int (if b 1 0)) aff))))
+      (_ (SqlNull))))
+
+  ;; Converts a verified all-literal VALUES row into a typed column-order vector using precomputed affinities.
+  (def- lit-row-vec ((es (list Expr)) (affs (vec i64))) -> (vec SqlValue)
+    (case (len affs)
+      ((1) (vec (lit-aff-val (car es) (at affs 0))))
+      ((2) (vec (lit-aff-val (car es) (at affs 0)) (lit-aff-val (car (cdr es)) (at affs 1))))
+      ((3) (let ((t1 (cdr es)))
+             (vec (lit-aff-val (car es) (at affs 0)) (lit-aff-val (car t1) (at affs 1)) (lit-aff-val (car (cdr t1)) (at affs 2)))))
+      ((4) (let* ((t1 (cdr es)) (t2 (cdr t1)) (t3 (cdr t2)))
+             (vec (lit-aff-val (car es) (at affs 0)) (lit-aff-val (car t1) (at affs 1))
+                  (lit-aff-val (car t2) (at affs 2)) (lit-aff-val (car t3) (at affs 3)))))
+      ((5) (let* ((t1 (cdr es)) (t2 (cdr t1)) (t3 (cdr t2)) (t4 (cdr t3)))
+             (vec (lit-aff-val (car es) (at affs 0)) (lit-aff-val (car t1) (at affs 1)) (lit-aff-val (car t2) (at affs 2))
+                  (lit-aff-val (car t3) (at affs 3)) (lit-aff-val (car t4) (at affs 4)))))
+      ((6) (let* ((t1 (cdr es)) (t2 (cdr t1)) (t3 (cdr t2)) (t4 (cdr t3)) (t5 (cdr t4)))
+             (vec (lit-aff-val (car es) (at affs 0)) (lit-aff-val (car t1) (at affs 1)) (lit-aff-val (car t2) (at affs 2))
+                  (lit-aff-val (car t3) (at affs 3)) (lit-aff-val (car t4) (at affs 4)) (lit-aff-val (car t5) (at affs 5)))))
+      (else (lit-row-vec-loop es affs 0 nil))))
+
+  ;; General loop fallback for lit-row-vec beyond 6 columns.
+  (def- lit-row-vec-loop ((es (list Expr)) (affs (vec i64)) (i i64) (acc (list SqlValue))) -> (vec SqlValue)
+    (if (null es) (apply vec (reverse acc)) (lit-row-vec-loop (cdr es) affs (fx+ i 1) (cons (lit-aff-val (car es) (at affs i)) acc))))
+
+  ;; Converts all verified literal VALUES rows to typed vectors.
+  (def- lit-rows-to-vecs ((rows (list (list Expr))) (affs (vec i64)) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
+    (if (null rows) (reverse acc) (lit-rows-to-vecs (cdr rows) affs (cons (lit-row-vec (car rows) affs) acc))))
+
+  ;; Inserts verified all-literal column-order VALUES rows via table-insert-batch.
+  (def- insert-lit-rows ((tb (Table SqlValue Int64)) (rows (list (list Expr)))) -> (Table SqlValue Int64)
+    (let* ((affs (apply vec (relmeta-affs (table-meta tb))))
+           (vecs (lit-rows-to-vecs rows affs nil)))
+      (table-insert-batch null-p vkey sql-int-p to-int int64-v make-int64 sql-int-of tb vecs)))
+
+  ;; Executes an INSERT statement, taking the direct literal VALUES fast path when all rows are column-order literals.
+  (def- exec-insert ((db SqlDb) (sc (Schema SqlValue Int64)) (cx (Bctx SqlValue)) (env Ctx)
+                     (tname str) (cols (list str)) (rows (list (list Expr))) (src (list Query)) (defaults bool))
+                    -> (values SqlDb SqlResult)
+    (let* ((tb (find-table sc tname))
+           (tcols (table-cols tb))
+           (nc (len tcols)))
+      (if (and (not defaults) (null src) (null cols))
+        (bind (ok cnt) (all-lit-rows-p rows nc 0)
+          (if ok
+            (progn
+              (check-rows (fx+ (table-live tb) cnt) env)
+              (values (db-with db (schema-put sc (insert-lit-rows tb rows))) (no-rows cnt)))
+            (let* ((pos (iota nc nil))
+                   (vcx (cx-level cx (list nil) (list nil) nil))
+                   (lim (check-rows-weight rows (schema-tbl-fn sc)))
+                   (srows (insert-values rows pos (table-name-of tb) nil vcx env nil lim))
+                   (_cap (check-rows (fx+ (table-live tb) (length srows)) env))
+                   (tb2 (insert-all tb pos srows env)))
+              (values (db-with db (schema-put sc tb2)) (no-rows (length srows))))))
+        (let* ((pos (if (pairp cols) (col-positions-map (relmeta-colmap (table-meta tb)) cols (table-name-of tb) nil) (iota nc nil)))
+               (_dv (if (and defaults (pairp cols)) (fail (cat "0 values for " (str (length cols)) " columns")) nil))
+               (vcx (cx-level cx (list nil) (list nil) nil))
+               (srows (cond
+                        (defaults (list (vec)))
+                        ((pairp src)
+                         (let ((lim (check-query-weight (car src) (schema-tbl-fn sc))))
+                           (bind (p _r) (bind-query (car src) cx lim)
+                             (if (fx= (plan-ncols p) (length pos))
+                               (run-plan p env)
+                               (fail (cat (str (plan-ncols p)) " values for " (str (length pos)) " columns"))))))
+                        (t (let ((lim (check-rows-weight rows (schema-tbl-fn sc))))
+                             (insert-values rows pos (table-name-of tb) (pairp cols) vcx env nil lim)))))
+               (_cap (check-rows (fx+ (table-live tb) (length srows)) env))
+               (pos2 (if defaults nil pos))
+               (tb2 (insert-all tb pos2 srows env)))
+          (values (db-with db (schema-put sc tb2)) (no-rows (length srows)))))))
+
   ;; Name-resolution scope of a single table in O(1) via cached RelMeta (UPDATE and DELETE, honoring an alias).
   (def- table-scope ((tb (Table SqlValue Int64)) (aliased bool) (alias str)) -> (list Source)
     (let ((al (if aliased alias (string-downcase (table-name-of tb)))))
@@ -1716,12 +1870,10 @@
                     ((has tabs ik) (fail (cat "there is already a table named " iname)))
                     (t (let* ((tb (find-table sc tname))
                               (pos (col-positions-map (relmeta-colmap (table-meta tb)) cols (table-name-of tb) nil))
-                              (ix (index-build null-p vkey (Index iname pos uq nil (map)) (table-rows tb) 0 tb)))
-                         (match tb
-                           ((Table n c r l i m o x mt)
-                            (values (db-with db (Schema (put tabs (string-downcase tname) (Table n c r l i m o (append x (list ix)) mt))
-                                                        (put ixs ik (string-downcase tname))))
-                                    (no-rows 0)))))))))))
+                              (ix (index-build null-p vkey to-int int64-v (Index iname pos uq nil (map)) (table-rows tb) 0 tb)))
+                         (values (db-with db (Schema (put tabs (string-downcase tname) (table-with-indexes tb (append (table-indexes tb) (list ix))))
+                                                     (put ixs ik (string-downcase tname))))
+                                 (no-rows 0)))))))))
             ((SDropIndex iname ife)
               (match sc
                 ((Schema tabs ixs)
@@ -1730,34 +1882,13 @@
                       ((has ixs k)
                        (let* ((tk (get ixs k))
                               (tb (get tabs tk)))
-                         (match tb
-                           ((Table n c r l i m o x mt)
-                            (values (db-with db (Schema (put tabs tk (Table n c r l i m o (remove-index x k nil) mt)) (del ixs k)))
-                                    (no-rows 0))))))
+                         (values (db-with db (Schema (put tabs tk (table-with-indexes tb (remove-index (table-indexes tb) k nil))) (del ixs k)))
+                                 (no-rows 0))))
                       ((has-auto-index-p sc k)
                        (fail "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"))
                       (ife (values db (no-rows 0)))
                       (t (fail (cat "no such index: " iname))))))))
-            ((SInsert tname cols rows src defaults)
-             (let* ((tb (find-table sc tname))
-                    (tcols (table-cols tb))
-                    (pos (if (pairp cols) (col-positions-map (relmeta-colmap (table-meta tb)) cols (table-name-of tb) nil) (iota (len tcols) nil)))
-                    (_dv (if (and defaults (pairp cols)) (fail (cat "0 values for " (str (length cols)) " columns")) nil))
-                    (vcx (cx-level cx (list nil) (list nil) nil))
-                    (srows (cond
-                             (defaults (list (vec)))
-                             ((pairp src)
-                              (let ((lim (check-query-weight (car src) (schema-tbl-fn sc))))
-                                (bind (p _r) (bind-query (car src) cx lim)
-                                  (if (fx= (plan-ncols p) (length pos))
-                                    (run-plan p env)
-                                    (fail (cat (str (plan-ncols p)) " values for " (str (length pos)) " columns"))))))
-                             (t (let ((lim (check-rows-weight rows (schema-tbl-fn sc))))
-                                  (insert-values rows pos (table-name-of tb) (pairp cols) vcx env nil lim)))))
-                    (_cap (check-rows (fx+ (table-live tb) (length srows)) env))
-                    (pos2 (if defaults nil pos))
-                    (tb2 (insert-all tb pos2 srows env)))
-               (values (db-with db (schema-put sc tb2)) (no-rows (length srows)))))
+            ((SInsert tname cols rows src defaults) (exec-insert db sc cx env tname cols rows src defaults))
             ((SUpdate tname aliased alias names exprs where)
              (let* ((tb (find-table sc tname))
                     (pos (col-positions-map (relmeta-colmap (table-meta tb)) names (table-name-of tb) nil))
@@ -1797,22 +1928,19 @@
   ;; Public API
   ;; ---------------------------------------------------------------------------
 
-  ;; Parsed statements of a script.
-  (def- parse-script ((db SqlDb) (sql str)) -> (list Stmt)
-    (match db
-      ((SqlDb _c _s _m md) (p-script (make-ps (lex sql) sql md) 0 nil))))
-
-  ;; Runs statements in order, threading the database.
-  (def- run-stmts ((sts (list Stmt)) (db SqlDb) (params (vec SqlValue)) (acc (list SqlResult))) -> SqlRun
-    (if (null sts)
+  ;; Streams statements one at a time inside an atomic catch-return boundary so tokens and ASTs stay nursery-sized.
+  (def- exec-stream ((src str) (pos i64) (mx i64) (db SqlDb) (params (vec SqlValue)) (acc (list SqlResult))) -> SqlRun
+    (if (fx>= pos (len src))
       (make-sqlrun db (reverse acc))
-      (bind (db2 r) (exec-stmt (car sts) db params)
-        (run-stmts (cdr sts) db2 params (cons r acc)))))
+      (let ((one (step-one src pos mx db params)))
+        (if (step-done one)
+          (make-sqlrun (step-db one) (reverse acc))
+          (exec-stream src (step-next one) (step-mx one) (step-db one) params (cons (step-res one) acc))))))
 
   ;; Executes a script atomically with positional parameters (?, ?N, $N): Ok with the new database and one result
   ;; per statement, or Err and no change at all.
   (def sql-exec-params ((db SqlDb) (sql str) (params (vec SqlValue))) -> (res/Result SqlRun str)
-    (catch-return (res/Ok (run-stmts (parse-script db sql) db params nil))))
+    (catch-return (res/Ok (exec-stream sql 0 0 db params nil))))
 
   ;; Executes a script atomically.
   (def sql-exec ((db SqlDb) (sql str)) -> (res/Result SqlRun str)
@@ -1830,39 +1958,39 @@
   ;; and the first error ("" when every statement succeeded).
   (struct SqlSteps (db SqlDb) (results (list SqlResult)) (error str))
 
-  ;; One executed statement: the database after it, its result and the token index after it.
-  (struct Step (db SqlDb) (res SqlResult) (next i64))
+  ;; One executed statement: the database after it, its result, next byte offset, next param max, and done flag.
+  (struct Step (db SqlDb) (res SqlResult) (next i64) (mx i64) (done bool))
 
-  ;; Parses and executes the statement at token i (raises on syntax and execution errors).
-  (def- step-one ((p Ps) (i i64) (db SqlDb) (params (vec SqlValue))) -> Step
-    (bind (st j) (p-stmt p i)
-      (if (or (is p j ";") (fx= (tok-kind (tk p j)) 8))
-        (bind (db2 r) (exec-stmt st db params)
-          (make-step db2 r j))
-        (make-step db (no-rows 0) (perr p j)))))
+  ;; Lexes, parses and executes the next statement from byte offset pos (keeps only one statement's tokens live).
+  (def- step-one ((src str) (pos i64) (mx i64) (db SqlDb) (params (vec SqlValue))) -> Step
+    (bind (toks nxt mx2) (lex-stmt src pos mx)
+      (if (fx= (tok-kind (at toks 0)) 8)
+        (make-step db (no-rows 0) nxt mx2 t)
+        (let ((p (make-ps toks src (match db ((SqlDb _c _s _m md) md)))))
+          (bind (st j) (p-stmt p 0)
+            (if (or (is p j ";") (fx= (tok-kind (tk p j)) 8))
+              (bind (db2 r) (exec-stmt st db params)
+                (make-step db2 r nxt mx2 nil))
+              (make-step db (no-rows 0) (perr p j) mx2 t)))))))
 
-  ;; Catches one statement's parse or execution error outside the recursive statement driver.
-  (def- step-one-safe ((p Ps) (i i64) (db SqlDb) (params (vec SqlValue))) -> (res/Result Step str)
-    (catch-return (res/Ok (step-one p i db params))))
+  ;; Catches one statement's lex, parse or execution error outside the recursive statement driver.
+  (def- step-one-safe ((src str) (pos i64) (mx i64) (db SqlDb) (params (vec SqlValue))) -> (res/Result Step str)
+    (catch-return (res/Ok (step-one src pos mx db params))))
 
-  ;; Parses and runs statements one at a time from token i; each is atomic and execution stops at the first error.
-  (def- step-loop ((p Ps) (i i64) (db SqlDb) (params (vec SqlValue)) (acc (list SqlResult))) -> SqlSteps
-    (cond
-      ((fx= (tok-kind (tk p i)) 8) (make-sqlsteps db (reverse acc) ""))
-      ((is p i ";") (step-loop p (fx+ i 1) db params acc))
-      (t (match (step-one-safe p i db params)
-           ((res/Ok one) (step-loop p (step-next one) (step-db one) params (cons (step-res one) acc)))
-           ((res/Err e) (make-sqlsteps db (reverse acc) e))))))
-
-  ;; Lexes a statement-by-statement script while containing parser errors.
-  (def- step-parser-safe ((db SqlDb) (sql str)) -> (res/Result Ps str)
-    (catch-return (res/Ok (match db ((SqlDb _c _s _m md) (make-ps (lex sql) sql md))))))
+  ;; Streams statements one at a time from byte offset pos; each is atomic and execution stops at the first error.
+  (def- step-loop ((src str) (pos i64) (mx i64) (db SqlDb) (params (vec SqlValue)) (acc (list SqlResult))) -> SqlSteps
+    (if (fx>= pos (len src))
+      (make-sqlsteps db (reverse acc) "")
+      (match (step-one-safe src pos mx db params)
+        ((res/Ok one)
+         (if (step-done one)
+           (make-sqlsteps (step-db one) (reverse acc) "")
+           (step-loop src (step-next one) (step-mx one) (step-db one) params (cons (step-res one) acc))))
+        ((res/Err e) (make-sqlsteps db (reverse acc) e)))))
 
   ;; Executes a script statement by statement with parameters, like sqlite3_exec in autocommit mode.
   (def sql-exec-each-params ((db SqlDb) (sql str) (params (vec SqlValue))) -> SqlSteps
-    (match (step-parser-safe db sql)
-      ((res/Ok p) (step-loop p 0 db params nil))
-      ((res/Err e) (make-sqlsteps db nil e))))
+    (step-loop sql 0 0 db params nil))
 
   ;; Executes a script statement by statement.
   (def sql-exec-each ((db SqlDb) (sql str)) -> SqlSteps
