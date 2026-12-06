@@ -968,10 +968,22 @@ export function xaAirLEmit0(op: unknown, args: unknown, st: unknown): unknown {
   return xaAirLEmitInst(xaAirMkInst(null, op, args, null, null, null), st);
 }
 
-/** Intern a string literal in module data and emit an `h.const` referencing its label with `(kind string)` fact. */
+/**
+ * Intern a string literal in module data and emit an `h.const` referencing its label with `(kind string)` fact and
+ * `(attr slen N)`, its byte length, which constant-table bounds-check folding (xa-air-opt-kb-fn) reads.
+ */
 export function xaAirLEmitStrConst(s: unknown, st: unknown): unknown {
   const dr = xaAirLInternData("str_", "string", ("S:" + s), s, st);
-  return xaAirLEmit1Facts("v", "val", "h.const", [[sym("imm-data"), head(dr)]], [["kind", "string"]], tail(dr));
+  const vr = xaAirLFreshValLoop("v", xaAirLStVid(tail(dr)), xaAirLStUsed(tail(dr)));
+  const ins = xaAirMkInst(
+    [[head(vr), "val"]],
+    "h.const",
+    [[sym("imm-data"), head(dr)]],
+    [["kind", "string"]],
+    null,
+    [["slen", al_len(s)]]
+  );
+  return cons(head(vr), xaAirLStSetVidInst(tail(dr), tail(vr), ins));
 }
 
 /** Emit an `h.const` producing the immediate `nil` value. */

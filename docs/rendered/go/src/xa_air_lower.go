@@ -1045,17 +1045,20 @@ func xaAirLEmit0(op any, args any, st any) any {
 	return xaAirLEmitInst(xaAirMkInst(nil, op, args, nil, nil, nil), st)
 }
 
-// Intern a string literal in module data and emit an `h.const` referencing its label with `(kind string)` fact.
+// Intern a string literal in module data and emit an `h.const` referencing its label with `(kind string)` fact and
+// `(attr slen N)`, its byte length, which constant-table bounds-check folding (xa-air-opt-kb-fn) reads.
 func xaAirLEmitStrConst(s any, st any) any {
 	dr := xaAirLInternData("str_", "string", alCat("S:", s), s, st)
-	return xaAirLEmit1Facts(
-		"v",
-		"val",
+	vr := xaAirLFreshValLoop("v", xaAirLStVid(alTail(dr)), xaAirLStUsed(alTail(dr)))
+	ins := xaAirMkInst(
+		[]any{[]any{alHead(vr), "val"}},
 		"h.const",
 		[]any{[]any{alSym("imm-data"), alHead(dr)}},
 		[]any{[]any{"kind", "string"}},
-		alTail(dr),
+		nil,
+		[]any{[]any{"slen", alLen(s)}},
 	)
+	return alCons(alHead(vr), xaAirLStSetVidInst(alTail(dr), alTail(vr), ins))
 }
 
 // Emit an `h.const` producing the immediate `nil` value.

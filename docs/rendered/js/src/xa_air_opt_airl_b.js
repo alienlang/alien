@@ -4224,9 +4224,12 @@ function xaAirOptLFn(fn0) {
   return xaAirOptLicmFn(xaAirOptLFnCore(fn0));
 }
 
-/** The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion. */
+/**
+ * The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; the known-bits pass
+ * (xa-air-opt-kb-fn) runs first so strength reduction folds the branches it decides.
+ */
 function xaAirOptLFnCore(fn0) {
-  const fn = xaAirOptLKindGuardFold(fn0);
+  const fn = xaAirOptKbFn(xaAirOptLKindGuardFold(fn0));
   const blocks0 = xaAirFnBlocks(fn);
   const valtbl0 = xaAirFnValtbl(fn);
   const blkidx0 = xaAirFnBlkidx(fn);
