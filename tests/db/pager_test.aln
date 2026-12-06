@@ -1,6 +1,6 @@
 ;;; tests/db/pager_test.aln -- exp.db.pager 4 KiB slotted-page buffer-pool B+Tree, WAL recovery and CRC checks
 ;;; Run with: build/alien --lib-dir lib [-O1|-O2|--gc-size 65536] --file tests/db/pager_test.aln --run main
-;;; 1. 50,000 keys inserted in a scattered order, every third updated and every fifth deleted through a 64-page
+;;; 1. 70,000 keys inserted in a scattered order, every third updated and every fifth deleted through a 64-page
 ;;;    (256 KiB) pool: every lookup, the row count and range scans match the model, and the pool evicted pages more
 ;;;    than 100x its capacity.
 ;;; 2. A clean close and reopen keeps every row.
@@ -101,9 +101,9 @@
 ;; Error register of a state (a borrow, so the state stays usable).
 (defmacro err-of (st) `(i64-vec-ref ,st (pg/pager-ix-err)))
 
-;; Suite 1 and 2: 50,000-key CRUD + range scans through a 64-page pool, then reopen.
+;; Suite 1 and 2: 70,000-key CRUD + range scans through a 64-page pool, then reopen.
 (def- crud-suite ((work str)) -> bool (!io !fs !fs-ro !try)
-  (let* ((n 50000)
+  (let* ((n 70000)
          (dir (cat work "/crud"))
          ((s0 !i64-vec) (pg/pager-open dir 64 0))
          ((s1 !i64-vec) (load-loop s0 0 n))
@@ -132,8 +132,8 @@
          (bad2 (i64-vec-ref r1 (pg/pager-ix-scan-n)))
          (rows2 (i64-vec-ref r1 (pg/pager-ix-rows)))
          (rc2 (pg/pager-close r1)))
-    (and (chk "load-50k-rows" (fx= rows1 n))
-         (chk "crud-50k-lookups-match-model" (and (fx= bad 0) (fx= e1 0)))
+    (and (chk "load-70k-rows" (fx= rows1 n))
+         (chk "crud-70k-lookups-match-model" (and (fx= bad 0) (fx= e1 0)))
          (chk (cat "eviction-churn-100x-pool (evicts=" (str ev) ")") (fx>= ev 6400))
          (chk (cat "tree-height-grew (h=" (str ht) ")") (fx>= ht 3))
          (chk "range-scan-count-sum-order" sc-ok)
@@ -345,5 +345,5 @@
          (d (in-storage-scratch "crc" crc-suite))
          (e (in-storage-scratch "hard" harden-suite)))
     (if (and a b c d e)
-      (let ((_ (say "[PASS] pager_test: CRUD 50k / 64-page pool, crash replay, torn WAL, CRC, fail-closed open"))) 0)
+      (let ((_ (say "[PASS] pager_test: CRUD 70k / 64-page pool, crash replay, torn WAL, CRC, fail-closed open"))) 0)
       (error "pager_test failed"))))
