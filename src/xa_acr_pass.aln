@@ -49,6 +49,7 @@
         ((equal b "__acr_rt_tcp_write") (list "rt_acr_tcp_write" "io" 3))
         ((equal b "__acr_rt_tcp_sendfile") (list "rt_acr_tcp_sendfile" (list "io" "fs-ro") 3))
         ((equal b "__acr_rt_tcp_close") (list "rt_acr_tcp_close" "io" 1))
+        ((equal b "__acr_rt_tcp_owner_cas") (list "rt_acr_tcp_owner_cas" "io" 4))
         ((equal b "__acr_rt_tcp6_listen") (list "rt_acr_tcp6_listen" "io" 1))
         ((equal b "__acr_rt_tcp6_listen_reuseport") (list "rt_acr_tcp6_listen_reuseport" "io" 1))
         ((equal b "__acr_rt_tcp6_connect") (list "rt_acr_tcp6_connect" "io" 3))

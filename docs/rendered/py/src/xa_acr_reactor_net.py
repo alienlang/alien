@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 20 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 21 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1318,6 +1318,8 @@ def xa_acr_reactor_tcp_table_routines():
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0, sym("gen")],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 16, 0],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 24, sym("kind")],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48, 0],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 56, 0],
                                         [sym("call-void"), "rt_acr_upb_spill_drop", sym("ep")],
                                         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8, [sym("+"), sym("fd"), 1]],
                                         [sym("set!"), sym("h"), [sym("or"), sym("i"), [sym("shl"), sym("gen"), 12]]]
@@ -1750,6 +1752,110 @@ def xa_acr_reactor_tcp_ref_routines():
                                 sym("dl0"),
                                 [sym("+"), sym("now"), [sym("*"), [sym("if"), [sym("<"), sym("wms"), 1], 1, sym("wms")], 1000000]]
                             ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+# Emit the owner-epoch CAS that lib/acr_tls.aln uses to reject stale or handed-off TLS connection states.
+# local
+def xa_acr_reactor_tcp_owner_routines():
+    return [
+        [
+            sym("routine"),
+            "rt_acr_tcp_owner_cas",
+            [
+                [sym("fd_val"), sym("val")],
+                [sym("lane_val"), sym("val")],
+                [sym("expect_val"), sym("val")],
+                [sym("new_val"), sym("val")]
+            ],
+            sym("->"),
+            [sym("val")],
+            [sym("call-void"), "rt_w1s_chk_cap", 8],
+            [
+                sym("let"),
+                [
+                    [sym("fw"), sym("i64"), [sym("val->i64"), sym("fd_val")]],
+                    [sym("lw"), sym("i64"), [sym("val->i64"), sym("lane_val")]],
+                    [sym("ew"), sym("i64"), [sym("val->i64"), sym("expect_val")]],
+                    [sym("nw"), sym("i64"), [sym("val->i64"), sym("new_val")]]
+                ],
+                [
+                    sym("if"),
+                    [sym("!="), [sym("and"), [sym("or"), [sym("or"), sym("fw"), sym("ew")], sym("nw")], 7], 0],
+                    [sym("ret"), [None]]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("lw"), 8],
+                    [
+                        sym("if"),
+                        [
+                            sym("or"),
+                            [sym(">"), sym("ew"), -16],
+                            [
+                                sym("and"),
+                                [sym("!="), sym("nw"), -8],
+                                [sym("or"), [sym(">"), sym("nw"), -16], [sym("!="), sym("nw"), [sym("-"), sym("ew"), 8]]]
+                            ]
+                        ],
+                        [sym("ret"), [None]]
+                    ],
+                    [
+                        sym("if"),
+                        [
+                            sym("or"),
+                            [sym("and"), [sym("!="), sym("lw"), 0], [sym("!="), sym("lw"), 16]],
+                            [sym("<"), sym("ew"), 0],
+                            [
+                                sym("and"),
+                                [sym("!="), sym("nw"), -8],
+                                [sym("not"), [sym("and"), [sym("=="), sym("lw"), 0], [sym("=="), sym("nw"), -16]]],
+                                [sym("or"), [sym("<"), sym("nw"), 0], [sym("!="), sym("nw"), [sym("+"), sym("ew"), 8]]]
+                            ]
+                        ],
+                        [sym("ret"), [None]]
+                    ]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("th"), sym("i64"), [sym("sar"), sym("fw"), 3]],
+                        [sym("fd"), sym("i64"), [sym("call"), "rt_acr_tcp_fd_get", sym("th")]]
+                    ],
+                    [sym("if"), [sym("<"), sym("fd"), 0], [sym("ret"), [None]]],
+                    [
+                        sym("let*"),
+                        [
+                            [
+                                sym("ep"),
+                                sym("i64"),
+                                [
+                                    sym("+"),
+                                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0],
+                                    [sym("shl"), [sym("and"), sym("th"), 4095], 6]
+                                ]
+                            ],
+                            [sym("at"), sym("i64"), [sym("+"), sym("ep"), [sym("if"), [sym("=="), sym("lw"), 16], 56, 48]]]
+                        ],
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym("=="), sym("lw"), 16],
+                                [sym(">"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48], -16]
+                            ],
+                            [sym("progn"), [sym("call-void"), "rt_acr_tcp_fd_put", sym("th")], [sym("ret"), [None]]]
+                        ],
+                        [
+                            sym("let-mv"),
+                            [[sym("seen"), sym("i64")], [sym("ok"), sym("b1")]],
+                            [sym("cas"), sym("i64"), [sym("i64->ptr"), sym("at")], 0, sym("ew"), sym("nw")],
+                            [sym("call-void"), "rt_acr_tcp_fd_put", sym("th")],
+                            [sym("ret"), [sym("if"), sym("ok"), [sym("true")], [None]]]
                         ]
                     ]
                 ]
@@ -3200,6 +3306,7 @@ def xa_acr_reactor_tcp_routines():
         [
             xa_acr_reactor_tcp_table_routines(),
             xa_acr_reactor_tcp_ref_routines(),
+            xa_acr_reactor_tcp_owner_routines(),
             xa_acr_reactor_tcp_listen_routines(),
             xa_acr_reactor_tcp_accept_routines(),
             xa_acr_reactor_tcp_write_routines(),

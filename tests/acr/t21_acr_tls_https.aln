@@ -240,7 +240,7 @@
                           (send parent (list 'server-ok (len data)))))))))
               nil)))
     ;; Send, echo, and check the authenticated shutdown in the correct sequence.
-    (let* ((conn (require-value "tls-connect" (tls/acr-tls-connect "127.0.0.1" port 15000)))
+    (let* ((conn (require-value "tls-connect" (tls/acr-tls-connect-insecure "127.0.0.1" port 15000)))
            (conn (require-value "tls-write" (tls/acr-tls-write conn payload)))
            (rd (require-value "tls-read" (tls-read-at-least conn want-len 10000 "")))
            (eof (require-value "tls-close-notify" (tls/acr-tls-read (car rd) 5000))))
@@ -345,7 +345,7 @@
                                 "-tls1_3" "-ciphersuites" "TLS_CHACHA20_POLY1305_SHA256"
                                 "-max_send_frag" "512" "-record_padding" "256" "-naccept" "1" "-www")))
          (port (openssl-ready-port srv 8)))
-    (let* ((conn (require-value "openssl-s_server-tls-connect" (tls/acr-tls-connect "127.0.0.1" port 5000)))
+    (let* ((conn (require-value "openssl-s_server-tls-connect" (tls/acr-tls-connect-insecure "127.0.0.1" port 5000)))
            (conn (require-value "openssl-s_server-write"
                    (tls/acr-tls-write conn "GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")))
            (rd (require-value "openssl-s_server-read" (tls/acr-tls-read conn 5000))))
@@ -402,7 +402,7 @@
                                 "-cert" (cat dir "/test.crt") "-key" (cat dir "/test.key") "-tls1_3"
                                 "-ciphersuites" "TLS_CHACHA20_POLY1305_SHA256" "-naccept" "1")))
          (port (openssl-ready-port srv 8))
-         (c0 (require-value "openssl-ku-connect" (tls/acr-tls-connect "127.0.0.1" port 5000)))
+         (c0 (require-value "openssl-ku-connect" (tls/acr-tls-connect-insecure "127.0.0.1" port 5000)))
          (_k (openssl-console srv "k\n"))
          (_w (proc-write srv "world\n"))
          (c1 (expect-read "openssl-ku-after-k" c0 "world\n"))
@@ -537,7 +537,7 @@
                         (net/acr-tcp-close cfd)))
                     (send parent 'rogue-done)))
                 nil))
-         (conn (tls/acr-tls-connect "127.0.0.1" port 3000)))
+         (conn (tls/acr-tls-connect-insecure "127.0.0.1" port 3000)))
     (recv-match ('rogue-done t) ((:after 3000) nil))
     (net/acr-tcp-close lfd)
     (assert-ok "bad-sh-trunc" (null conn)))
@@ -581,7 +581,7 @@
                   (tls/acr-tls-close c5)
                   (send parent 'ku-server-ok)))
               nil))
-         (c0 (require-value "ku-connect" (tls/acr-tls-connect "127.0.0.1" (cdr lr) 10000)))
+         (c0 (require-value "ku-connect" (tls/acr-tls-connect-insecure "127.0.0.1" (cdr lr) 10000)))
          (c1 (require-value "ku-client-write-1" (tls/acr-tls-write c0 "one")))
          (c2 (require-value "ku-client-update" (tls/acr-tls-key-update c1 t)))
          (c3 (require-value "ku-client-write-2" (tls/acr-tls-write c2 "two")))

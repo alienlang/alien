@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 99 fns, 23 structs | 73 effectful]
+// [Alien pure view (rust) | 99 fns, 23 structs | 75 effectful]
 // effects: spawn=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1714,28 +1714,6 @@ pub mod acr_ws {
         }
     }
 
-    /// Traffic secret protecting records this endpoint receives; it changes whenever the peer's KeyUpdate
-    /// is applied, which lets the pump notice an update the writer may owe.
-    // local
-    fn wss_peer_secret(conn: tls::Tlsconnection) -> String {
-        let __xar_m = conn;
-        if false {
-            if al_truthy(&(client)) {
-                s_secret
-            } else {
-                c_secret
-            }
-        } else {
-            None
-        }
-    }
-
-    /// True when the TLS state records that this endpoint owes the peer a KeyUpdate.
-    // local
-    fn wss_update_owed_p(conn: tls::Tlsconnection) -> bool {
-        tls::acr_tls_update_owed(conn)
-    }
-
     /// Write complete plaintext data through TLS, returning the updated connection or nil (socket closed).
     // local
     // !caps: !io
@@ -2278,14 +2256,19 @@ pub mod acr_ws {
         }
     }
 
-    /// TLS receive pump: reads with no timeout and forwards plaintext to the reader. It never retries a nil
-    /// read (terminal), and when a peer KeyUpdate leaves this side owing one it tells the writer before
-    /// forwarding the data that followed, so replies to that data go out under the updated keys.
+    /// Forward plaintext to the reader; signal authenticated KeyUpdate requests even without following data.
     // local
     // !caps: (!io !actors)
-    fn wss_pump_loop(conn: tls::Tlsconnection, reader: Pid<WsReaderCmd>, writer: Pid<WsWriterCmd>, peer_secret: String, inflight: i64) -> Symbol {
+    fn wss_pump_loop(conn: tls::Tlsconnection, reader: Pid<WsReaderCmd>, writer: Pid<WsWriterCmd>, inflight: i64) -> Symbol {
         let credit = wss_pump_credits(inflight);
-        let rd = tls::acr_tls_read(conn, -1);
+        let rd = tls::acr_tls_read_duplex(
+            conn,
+            -1,
+            (|| {
+                send(writer, acr_ws::WsWriterCmd::WsWriteKeyUpdate);
+                true
+            })
+        );
         if rd.is_none() {
             send(reader, acr_ws::WsReaderCmd::WsReaderPumpEof);
             sym("tls-error")
@@ -2295,15 +2278,34 @@ pub mod acr_ws {
         } else {
             let c1 = head(rd);
             let chunk = tail(rd);
-            let sec1 = wss_peer_secret(c1);
-            if (al_truthy(&(wss_update_owed_p(c1))) && (!(sec1 == peer_secret))) {
-                send(writer, acr_ws::WsWriterCmd::WsWriteKeyUpdate);
-            }
             if (chunk.len() == 0) {
-                wss_pump_loop(c1, reader, writer, sec1, credit)
+                wss_pump_loop(c1, reader, writer, credit)
             } else {
                 send(reader, acr_ws::WsReaderCmd::WsReaderPumpData(chunk));
-                wss_pump_loop(c1, reader, writer, sec1, al_wrap((credit + 1)))
+                wss_pump_loop(c1, reader, writer, al_wrap((credit + 1)))
+            }
+        }
+    }
+
+    /// Prioritize already authenticated KeyUpdate requests over a queued application frame.
+    // local
+    // !caps: (!io !actors)
+    fn wss_write_ready(c: Option<tls::Tlsconnection>) -> Option<tls::Tlsconnection> {
+        if c.is_none() {
+            None
+        } else {
+            let __xar_msg = recv_timeout(0); // recv-match
+            match __xar_msg {
+                None => {
+                    c
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_ws::WsWriterCmd::WsWriteKeyUpdate => {
+                            wss_write_ready(tls::acr_tls_key_update(c, None))
+                        }
+                    }
+                }
             }
         }
     }
@@ -2334,7 +2336,8 @@ pub mod acr_ws {
             } else {
                 let mask4 = (if al_truthy(&(is_client)) { acr_ws_rand_bytes(4) } else { "" });
                 let wire_2 = wire::encode_ws_frame(opcode, fin, is_client, mask4, payload);
-                let c1 = wss_tls_write_all(conn, wire_2);
+                let ready = wss_write_ready(conn);
+                let c1 = (if ready.is_none() { None } else { wss_tls_write_all(ready, wire_2) });
                 let ok = (!c1.is_none());
                 send(reply_to, acr_ws::WsWriterReply::WsWriteAck(wself, ok, None));
                 wss_writer_loop((if al_truthy(&(ok)) { c1 } else { conn }), is_client, close_sent, (!al_truthy(&(ok))), owner)
@@ -2359,7 +2362,12 @@ pub mod acr_ws {
                     let payload = wire::encode_close_payload(code, reason);
                     let mask4 = (if al_truthy(&(is_client)) { acr_ws_rand_bytes(4) } else { "" });
                     let wire_2 = wire::encode_ws_frame(8, true, is_client, mask4, payload);
-                    wss_tls_write_all(conn, wire_2)
+                    let ready = wss_write_ready(conn);
+                    if ready.is_none() {
+                        None
+                    } else {
+                        wss_tls_write_all(ready, wire_2)
+                    }
                 }
             };
             let ok = if al_truthy(&(close_sent)) {
@@ -2482,20 +2490,19 @@ pub mod acr_ws {
         }
     }
 
-    /// Construct a WsConn for WSS: the writer gets the sending half of the TLS state and the reader spawns a
-    /// linked pump with the receiving half (so killing the reader also stops the pump).
+    /// Give the writer only the sending capability and the linked pump only the receiving capability.
     // local
     // !caps: (!io !fs-ro !actors)
-    fn wss_make_conn(conn: tls::Tlsconnection, is_client: bool, opts: WsOpts, leftover: String, path: String, headers: HashMap<String, String>, owner: Option<Pid<WsConnReply>>) -> WsConn {
+    fn wss_start_owned(tx: tls::Tlsconnection, rx: tls::Tlsconnection, is_client: bool, opts: WsOpts, leftover: String, path: String, headers: HashMap<String, String>, owner: Option<Pid<WsConnReply>>) -> WsConn {
         let max_fb = wsopts_max_frame_bytes(opts);
         let rd_tmo = wsopts_read_timeout_ms(opts);
-        let fd = wss_tls_fd(conn);
+        let fd = wss_tls_fd(tx);
         let writer: Pid<WsWriterCmd> = spawn(
             (|| {
                 if (!owner.is_none()) {
                     monitor(owner);
                 }
-                wss_writer_loop(conn, is_client, None, None, owner)
+                wss_writer_loop(tx, is_client, None, None, owner)
             }),
             None
         );
@@ -2508,7 +2515,7 @@ pub mod acr_ws {
                 let pump: Pid<WssPumpCmd> = spawn(
                     (|| {
                         sup::link(rself);
-                        wss_pump_loop(conn, rself, writer, wss_peer_secret(conn), 0)
+                        wss_pump_loop(rx, rself, writer, 0)
                     }),
                     None
                 );
@@ -2517,6 +2524,18 @@ pub mod acr_ws {
             None
         );
         make_wsconn(fd, is_client, max_fb, rd_tmo, writer, reader, path, headers)
+    }
+
+    /// Consume the upgraded TLS state before starting either actor, never by copying the original handle.
+    // local
+    // !caps: (!io !fs-ro !actors)
+    fn wss_make_conn(conn: tls::Tlsconnection, is_client: bool, opts: WsOpts, leftover: String, path: String, headers: HashMap<String, String>, owner: Option<Pid<WsConnReply>>) -> Option<WsConn> {
+        let owned = tls::acr_tls_handoff_duplex(conn);
+        if owned.is_none() {
+            None
+        } else {
+            wss_start_owned(head(owned), tail(owned), is_client, opts, leftover, path, headers, owner)
+        }
     }
 
     /// Send an HTTP rejection over TLS, then close with the state returned by that write (never an older

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 20 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 21 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1352,6 +1352,8 @@ function xaAcrReactorTcpTableRoutines(): unknown {
                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0n, sym("gen")],
                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 16n, 0n],
                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 24n, sym("kind")],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48n, 0n],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 56n, 0n],
                     [sym("call-void"), "rt_acr_upb_spill_drop", sym("ep")],
                     [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8n, [sym("+"), sym("fd"), 1n]],
                     [sym("set!"), sym("h"), [sym("or"), sym("i"), [sym("shl"), sym("gen"), 12n]]]
@@ -1807,6 +1809,111 @@ function xaAcrReactorTcpRefRoutines(): unknown {
                   [sym("*"), [sym("if"), [sym("<"), sym("wms"), 1n], 1n, sym("wms")], 1000000n]
                 ]
               ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  ];
+}
+
+/** Emit the owner-epoch CAS that lib/acr_tls.aln uses to reject stale or handed-off TLS connection states. */
+// local
+function xaAcrReactorTcpOwnerRoutines(): unknown {
+  return [
+    [
+      sym("routine"),
+      "rt_acr_tcp_owner_cas",
+      [
+        [sym("fd_val"), sym("val")],
+        [sym("lane_val"), sym("val")],
+        [sym("expect_val"), sym("val")],
+        [sym("new_val"), sym("val")]
+      ],
+      sym("->"),
+      [sym("val")],
+      [sym("call-void"), "rt_w1s_chk_cap", 8n],
+      [
+        sym("let"),
+        [
+          [sym("fw"), sym("i64"), [sym("val->i64"), sym("fd_val")]],
+          [sym("lw"), sym("i64"), [sym("val->i64"), sym("lane_val")]],
+          [sym("ew"), sym("i64"), [sym("val->i64"), sym("expect_val")]],
+          [sym("nw"), sym("i64"), [sym("val->i64"), sym("new_val")]]
+        ],
+        [
+          sym("if"),
+          [sym("!="), [sym("and"), [sym("or"), [sym("or"), sym("fw"), sym("ew")], sym("nw")], 7n], 0n],
+          [sym("ret"), [null]]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("lw"), 8n],
+          [
+            sym("if"),
+            [
+              sym("or"),
+              [sym(">"), sym("ew"), -16n],
+              [
+                sym("and"),
+                [sym("!="), sym("nw"), -8n],
+                [sym("or"), [sym(">"), sym("nw"), -16n], [sym("!="), sym("nw"), [sym("-"), sym("ew"), 8n]]]
+              ]
+            ],
+            [sym("ret"), [null]]
+          ],
+          [
+            sym("if"),
+            [
+              sym("or"),
+              [sym("and"), [sym("!="), sym("lw"), 0n], [sym("!="), sym("lw"), 16n]],
+              [sym("<"), sym("ew"), 0n],
+              [
+                sym("and"),
+                [sym("!="), sym("nw"), -8n],
+                [sym("not"), [sym("and"), [sym("=="), sym("lw"), 0n], [sym("=="), sym("nw"), -16n]]],
+                [sym("or"), [sym("<"), sym("nw"), 0n], [sym("!="), sym("nw"), [sym("+"), sym("ew"), 8n]]]
+              ]
+            ],
+            [sym("ret"), [null]]
+          ]
+        ],
+        [
+          sym("let*"),
+          [
+            [sym("th"), sym("i64"), [sym("sar"), sym("fw"), 3n]],
+            [sym("fd"), sym("i64"), [sym("call"), "rt_acr_tcp_fd_get", sym("th")]]
+          ],
+          [sym("if"), [sym("<"), sym("fd"), 0n], [sym("ret"), [null]]],
+          [
+            sym("let*"),
+            [
+              [
+                sym("ep"),
+                sym("i64"),
+                [
+                  sym("+"),
+                  [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n],
+                  [sym("shl"), [sym("and"), sym("th"), 4095n], 6n]
+                ]
+              ],
+              [sym("at"), sym("i64"), [sym("+"), sym("ep"), [sym("if"), [sym("=="), sym("lw"), 16n], 56n, 48n]]]
+            ],
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym("=="), sym("lw"), 16n],
+                [sym(">"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48n], -16n]
+              ],
+              [sym("progn"), [sym("call-void"), "rt_acr_tcp_fd_put", sym("th")], [sym("ret"), [null]]]
+            ],
+            [
+              sym("let-mv"),
+              [[sym("seen"), sym("i64")], [sym("ok"), sym("b1")]],
+              [sym("cas"), sym("i64"), [sym("i64->ptr"), sym("at")], 0n, sym("ew"), sym("nw")],
+              [sym("call-void"), "rt_acr_tcp_fd_put", sym("th")],
+              [sym("ret"), [sym("if"), sym("ok"), [sym("true")], [null]]]
             ]
           ]
         ]
@@ -3328,6 +3435,7 @@ export function xaAcrReactorTcpRoutines(): unknown {
     [
       xaAcrReactorTcpTableRoutines(),
       xaAcrReactorTcpRefRoutines(),
+      xaAcrReactorTcpOwnerRoutines(),
       xaAcrReactorTcpListenRoutines(),
       xaAcrReactorTcpAcceptRoutines(),
       xaAcrReactorTcpWriteRoutines(),
