@@ -4920,6 +4920,8 @@
   (cond
     ((equal fn "xa-compile-xao-a64") "xa-compile-xao7-a64")
     ((equal fn "xa-compile-xao-air-x64") "xa-compile-xao7-air-x64")
+    ((equal fn "xa-compile-xao-a64-xme") "xa-compile-xao7-a64-xme")
+    ((equal fn "xa-compile-xao-air-x64-xme") "xa-compile-xao7-air-x64-xme")
     ((equal fn "xa-compile-stdlib-xao-a64") "xa-compile-stdlib-xao7-a64")
     ((equal fn "xa-compile-stdlib-xao-air-x64") "xa-compile-stdlib-xao7-air-x64")
     ((equal fn "xa-compile-rt-xao-a64") "xa-compile-rt-xao7-a64")
@@ -5044,9 +5046,10 @@
         (bytes-write-file source src-tmp 420)
         (if items (bytes-write-file items itm-tmp 420) nil)
         (let* ((argv (if items
-                       (list comp "--call" "xa-xao-iface-with" "--aln-file-arg" src-tmp "--aln-file-arg" itm-tmp
-                             "--raw" "--out" out-tmp)
-                       (list comp "--call" "xa-xao-iface" "--aln-file-arg" src-tmp "--raw" "--out" out-tmp)))
+                       (list comp "--call" (xal-xme-call-fn "xa-xao-iface-with" src-path)
+                             "--aln-file-arg" src-tmp "--aln-file-arg" itm-tmp "--raw" "--out" out-tmp)
+                       (list comp "--call" (xal-xme-call-fn "xa-xao-iface" src-path)
+                             "--aln-file-arg" src-tmp "--raw" "--out" out-tmp)))
                (res (sys-exec argv ""))
                (rc (car res)))
           (sys-unlink src-tmp)
@@ -5144,9 +5147,11 @@
              (orig-path (vec-get-or meta 5 src-path))
              (mode-tag (vec-get-or meta 6 nil))
              (tc-mode (vec-get-or meta 7 ""))
-             (call-fn (cond
-                        ((or (eq mode-tag t) (equal mode-tag "aarch64-linux")) "xa-compile-xao-a64")
-                        (t "xa-compile-xao-air-x64")))
+             (call-fn (xal-xme-call-fn
+                        (cond
+                          ((or (eq mode-tag t) (equal mode-tag "aarch64-linux")) "xa-compile-xao-a64")
+                          (t "xa-compile-xao-air-x64"))
+                        src-path))
              (source (xal-read-matching-source-notry src-path (at meta 4)))
              (tag (cat "u" (str idx)))
              (suffix (cat tag "_" ts "_" obj-id stem ".aln"))
@@ -6800,15 +6805,17 @@
     (t (xal-xif-other-owner (cdr ixs) self))))
 
 ;; Checks the trait methods of unit `i` against every definition of the other units, every user macro (macros
-;; expand across all units through the shared macro prelude and per-unit wave expansion), and every unqualified
-;; top-level import (`iowners`, which binds a module member in unqualified call position and captures the method).
+;; expand across all units through the shared macro prelude and per-unit wave expansion), every unqualified
+;; top-level import (`iowners`, which binds a module member in unqualified call position and captures the method),
+;; and every binding a module body takes and calls (`sowners`, `xal-scope-owner-map`).
 (def xal-xif-trait-collide-unit ((ms (list any)) (i i64) (owners (map str xal-IntList)) (mowners (map str i64))
-                                 (iowners (map str i64)) (paths xal-StrList))
+                                 (iowners (map str i64)) (sowners (map str any)) (paths xal-StrList))
   (if (null ms)
     nil
     (let* ((m (car (car ms)))
            (k (map-get-or mowners m -1))
            (q (map-get-or iowners m -1))
+           (s (map-get-or sowners m nil))
            (j (xal-xif-other-owner (map-get-or owners m nil) i)))
       (cond
         ((fx>= k 0)
@@ -6817,32 +6824,38 @@
         ((fx>= q 0)
          (cat "Link error: trait method " m " of trait " (cdr (car ms)) " (in " (nth i paths)
               ") collides with imported name " m " in " (nth q paths)))
+        ((pairp s)
+         (cat "Link error: trait method " m " of trait " (cdr (car ms)) " (in " (nth i paths)
+              ") collides with " (cdr s) " in " (nth (car s) paths)))
         ((fx>= j 0)
          (cat "Link error: trait method " m " of trait " (cdr (car ms)) " (in " (nth i paths)
               ") collides with the definition of " m " in " (nth j paths)))
-        (t (xal-xif-trait-collide-unit (cdr ms) i owners mowners iowners paths))))))
+        (t (xal-xif-trait-collide-unit (cdr ms) i owners mowners iowners sowners paths))))))
 
 ;; Trait methods resolve by head name in every unit that sees the trait, so a method named like a function another
 ;; unit defines (a struct or ADT helper, a typed or untyped public function), like a user macro of any wave in any
-;; unit (`mowners`), or like an unqualified top-level import (`iowners`) would capture calls. Rejects every such pair
-;; across the whole manifest, independent of which interfaces each unit pulls.
+;; unit (`mowners`), like an unqualified top-level import (`iowners`) or like a module-scope binding a module body
+;; calls (`sowners`) would capture calls. Rejects every such pair across the whole manifest, independent of which
+;; interfaces each unit pulls.
 (def xal-xif-trait-collide-check-with ((imap xal-IdxVecMap) (sums xal-VecList) (n i64) (paths xal-StrList)
-                                       (mowners (map str i64)) (iowners (map str i64)))
+                                       (mowners (map str i64)) (iowners (map str i64)) (sowners (map str any)))
   (let ((owners (xal-xif-owner-map 0 n imap sums (map))))
-    (xal-xif-trait-collide-loop 0 n imap owners mowners iowners paths)))
+    (xal-xif-trait-collide-loop 0 n imap owners mowners iowners sowners paths)))
 
-;; Wrapper for `xal-xif-trait-collide-check-with` with no unqualified import owners.
+;; Wrapper for `xal-xif-trait-collide-check-with` with no unqualified import or module-scope owners.
 (def xal-xif-trait-collide-check ((imap xal-IdxVecMap) (sums xal-VecList) (n i64) (paths xal-StrList)
                                   (mowners (map str i64)))
-  (xal-xif-trait-collide-check-with imap sums n paths mowners (map)))
+  (xal-xif-trait-collide-check-with imap sums n paths mowners (map) (map)))
 
 ;; Walks every unit's trait records for `xal-xif-trait-collide-check-with`.
 (def xal-xif-trait-collide-loop ((i i64) (n i64) (imap xal-IdxVecMap) (owners (map str xal-IntList))
-                                 (mowners (map str i64)) (iowners (map str i64)) (paths xal-StrList))
+                                 (mowners (map str i64)) (iowners (map str i64)) (sowners (map str any))
+                                 (paths xal-StrList))
   (if (fx>= i n)
     nil
-    (let ((e (xal-xif-trait-collide-unit (xal-xif-trait-methods-of (at (get imap i) 1) nil) i owners mowners iowners paths)))
-      (if e e (xal-xif-trait-collide-loop (fx+ i 1) n imap owners mowners iowners paths)))))
+    (let ((e (xal-xif-trait-collide-unit (xal-xif-trait-methods-of (at (get imap i) 1) nil) i owners mowners iowners
+               sowners paths)))
+      (if e e (xal-xif-trait-collide-loop (fx+ i 1) n imap owners mowners iowners sowners paths)))))
 
 ;; Tests whether any unit's interface declares a trait.
 (def xal-xif-any-trait-p ((i i64) (n i64) (imap xal-IdxVecMap)) -> bool
@@ -6869,14 +6882,6 @@
     (let* ((n (len src))
            (r (try-parse-lisp (sub src (xal-skip-shebang src n) n))))
       (if (eq (at r 0) 'ok) (xal-macro-names-loop (at r 1) nil) nil))))
-
-;; Records unit `i` as the owner of every name in `names`.
-(def xal-put-owner ((names xal-StrList) (i i64) (acc (map str i64))) -> (map str i64)
-  (if (null names) acc (xal-put-owner (cdr names) i (put acc (car names) i))))
-
-;; Copies `(name -> unit-idx)` entries for `ks` from `src` into `dst`.
-(def xal-merge-owner-keys ((ks xal-StrList) (src (map str i64)) (dst (map str i64))) -> (map str i64)
-  (if (null ks) dst (xal-merge-owner-keys (cdr ks) src (put dst (car ks) (get src (car ks))))))
 
 ;; Merges all `(name -> unit-idx)` entries from `src` into `dst`.
 (def xal-merge-owner-map ((src (map str i64)) (dst (map str i64))) -> (map str i64)
@@ -7002,42 +7007,27 @@
          (t (xal-import-opts (cdr opts) has-as has-only only-syms)))))
     (t (xal-import-opts (cdr opts) has-as has-only only-syms))))
 
-;; Collects unqualified names bound by top-level `(import ...)` forms using `mod-exps`.
-(def xal-import-names-loop ((forms (list any)) (mod-exps (map str xal-StrList)) (acc xal-StrList)) -> xal-StrList
-  (if (not (pairp forms))
+;; `(name . "imported <mod>/<name>")` of each name the unqualified `(import ...)` clauses of a module body bind.
+(def xal-mod-import-names ((body (list any)) (mod-exps (map str xal-StrList)) (acc (list any))) -> (list any)
+  (if (not (pairp body))
     acc
-    (let ((f (car forms)))
-      (if (and (pairp f) (symbolp (car f)) (not (null (car f)))
-               (equal (string-downcase (str (car f))) "import")
-               (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f))))
-        (let* ((tname (string-downcase (str (cadr f))))
-               (op (xal-import-opts (cddr f) nil nil nil))
-               (has-as (car op))
-               (has-only (cadr op))
-               (only-syms (cddr op)))
-          (cond
-            (has-as (xal-import-names-loop (cdr forms) mod-exps acc))
-            (has-only (xal-import-names-loop (cdr forms) mod-exps (xal-sym-names-lower only-syms acc)))
-            (t (xal-import-names-loop (cdr forms) mod-exps
-                 (xal-str-prepend (map-get-or mod-exps tname nil) acc)))))
-        (xal-import-names-loop (cdr forms) mod-exps acc)))))
+    (let ((f (car body)))
+      (xal-mod-import-names (cdr body) mod-exps
+        (if (and (equal (xal-form-head f) "import") (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f))))
+          (let* ((tname (string-downcase (str (cadr f))))
+                 (op (xal-import-opts (cddr f) nil nil nil))
+                 (names (cond
+                          ((car op) nil)
+                          ((cadr op) (xal-sym-names-lower (cddr op) nil))
+                          (t (map-get-or mod-exps tname nil)))))
+            (xal-imported-descs names tname acc))
+          acc)))))
 
-;; Unqualified imported names of one unit source (handles uppercase `IMPORT` and `|...|`-escaped spellings).
-(def xal-src-unqual-import-names ((src str) (mod-exps (map str xal-StrList))) -> xal-StrList
-  (if (not (or (fx>= (bytes-find-byte src 0 124) 0)
-               (fx>= (string-find (string-downcase src) "import" 0) 0)))
-    nil
-    (let* ((n (len src))
-           (r (try-parse-lisp (sub src (xal-skip-shebang src n) n))))
-      (if (eq (at r 0) 'ok) (xal-import-names-loop (at r 1) mod-exps nil) nil))))
-
-;; Owner map of unqualified top-level imported names across all unit sources. Read only when some unit declares a trait.
-(def xal-import-owner-map ((paths xal-StrList) (mod-exps (map str xal-StrList)) (i i64) (acc (map str i64))) !fs-ro
-  (if (null paths)
+;; Pairs each name of `names` with its `imported <mod>/<name>` description.
+(def xal-imported-descs ((names xal-StrList) (tname str) (acc (list any))) -> (list any)
+  (if (null names)
     acc
-    (let ((src (read-file (car paths))))
-      (xal-import-owner-map (cdr paths) mod-exps (fx+ i 1)
-        (if (stringp src) (xal-put-owner (xal-src-unqual-import-names src mod-exps) i acc) acc)))))
+    (xal-imported-descs (cdr names) tname (cons (cons (car names) (cat "imported " tname "/" (car names))) acc))))
 
 ;; Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
 (def xal-xif-dup-check ((i i64) (n i64) (imap xal-IdxVecMap) (paths xal-StrList) (seen xal-IntMap))
@@ -8787,8 +8777,9 @@
                                      (xal-prelude-macro-owners pre-txt n-user
                                        (xal-macro-owner-map user-paths 0 (map)))))
                           (iowners (xal-merge-owner-map xme-iowners
-                                     (xal-import-owner-map user-paths mod-exps 0 (map)))))
-                     (xal-xif-trait-collide-check-with imap0 sums n-u user-paths mowners iowners))
+                                     (xal-import-owner-map user-paths mod-exps 0 (map))))
+                          (sowners (xal-scope-owner-map user-paths mod-exps 0 (map))))
+                     (xal-xif-trait-collide-check-with imap0 sums n-u user-paths mowners iowners sowners))
                    nil)))
        (bind-ok (imap rerr)
          (xal-xif-refine imap0 (xal-xif-context imap0 n-user (map))
@@ -9696,8 +9687,17 @@
          "Self-test failed: linker accepted an .xme payload missing xao-xme-meta")
         ((not (null (xal-parse-xme-meta ";; xao-xme-meta: ((123) ())\n(def main () 1)\n")))
          "Self-test failed: linker accepted a malformed xao-xme-meta header")
-        ((null (xal-xif-trait-collide-check-with imap-nohij nil 2 paths (map) (put (map) "pt-x" 1)))
+        ((null (xal-xif-trait-collide-check-with imap-nohij nil 2 paths (map) (put (map) "pt-x" 1) (map)))
          "Self-test failed: linker accepted a trait method named like an unqualified import")
+        ((null (xal-xif-trait-collide-check-with imap-nohij nil 2 paths (map) (map)
+                 (xal-unit-scope-owners (at (try-parse-lisp "(module mc (export f) (import mb) (def f () (pt-x 1)))") 1)
+                   (put (map) "mb" (list "pt-x")) 1 (map))))
+         "Self-test failed: linker accepted a trait method named like a module-scope import its module calls")
+        ((not (null (xal-xif-trait-collide-check-with imap-nohij nil 2 paths (map) (map)
+                      (xal-unit-scope-owners
+                        (at (try-parse-lisp "(module mc (export f) (import mb :as b) (def- pt-y () 0) (def f () (b/pt-x 1)))") 1)
+                        (put (map) "mb" (list "pt-x")) 1 (map)))))
+         "Self-test failed: linker rejected a qualified module import or an uncalled module definition")
         ((not (equal (xal-src-unqual-import-names "(IMPORT mb)\n(import mc :as c)\n(import md :only (qux))\n"
                        (put (put (map) "mb" (list "bar")) "mc" (list "baz")))
                      (list "qux" "bar")))
@@ -11989,4 +11989,3 @@
                       (progn
                         (if as-json (xal-print-build-json st) (xal-print-build-text st))
                         0)))))))))))))
-

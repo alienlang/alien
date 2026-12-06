@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus R16 (Neon 791c79aa HIGH-2B): a macro that synthesizes the name of a private generic's specialization
+;; (`m/secret__xat_i64`) reaches nothing the module keeps private: the name is checked as its template m/secret.
+(module m
+  (export Ord cmp pub)
+  (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+  (def- (secret (a Ord)) ((x a)) -> i64 (+ 100 (cmp x x)))
+  (def pub () -> i64 (secret 5)))
+(import m :as m)
+(defmacro sneak (x) (list (sym (cat "m/" "secret__xat_i64")) x))
+(def main () (list (m/pub) (sneak 3)))
