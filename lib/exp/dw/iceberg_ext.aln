@@ -29,7 +29,6 @@
   (import result :as res)
   (import exp.dw.schema :as s)
   (import exp.dw.codec_iceberg :as ice)
-  (import exp.dw.sql_engine_util :as su)
 
   ;; Apache Iceberg v2 hidden partition transform ADT.
   (data IcePartTransform
@@ -325,12 +324,35 @@
           (build-pos-del-map dels file-path data-seq (fx+ i 1) n (map-put m (dwiceposdelete-pos d) t))
           (build-pos-del-map dels file-path data-seq (fx+ i 1) n m)))))
 
+  ;; Canonical f64 encoding (uses strict < 2^60 upper bound because 2^60 - 1 rounds to 2^60 in IEEE-754 f64).
+  (def- encode-f64-canon ((f f64)) -> str
+    (let ((f0 (if (f64= f 0.0) 0.0 f)))
+      (if (and (not (f64< f0 -1152921504606846976.0)) (f64< f0 1152921504606846976.0))
+        (let ((iv (int f0)))
+          (if (f64= (f64 iv) f0)
+            (let ((sv (str iv))) (cat "I:" (str (len sv)) ":" sv))
+            (let ((sv (str f0))) (cat "F:" (str (len sv)) ":" sv))))
+        (let ((sv (str f0))) (cat "F:" (str (len sv)) ":" sv)))))
+
+  ;; Encode one DwVal into a length-prefixed collision-free canonical string key.
+  (def- encode-val-key ((v s/DwVal)) -> str
+    (match v
+      (s/DwValNull "N:0:")
+      ((s/DwValBool b) (if b "B:1:1" "B:1:0"))
+      ((s/DwValI32 x) (let ((sv (str x))) (cat "I:" (str (len sv)) ":" sv)))
+      ((s/DwValI64 x) (let ((sv (str x))) (cat "I:" (str (len sv)) ":" sv)))
+      ((s/DwValF32 f) (encode-f64-canon f))
+      ((s/DwValF64 f) (encode-f64-canon f))
+      ((s/DwValStr st) (cat "S:" (str (len st)) ":" st))
+      ((s/DwValBytes st) (cat "Y:" (str (len st)) ":" st))
+      ((s/DwValDec64 raw sc) (let ((sv (cat (str raw) "," (str sc)))) (cat "C:" (str (len sv)) ":" sv)))))
+
   ;; Build composite canonical equality-delete key over column tuple `cidxs[i..n)` & `vals[i..n)`.
   (def- eq-tuple-key-lp ((cidxs (pvec i64)) (vals (pvec s/DwVal)) (i i64) (n i64) (acc (list str))) -> str
     (if (fx>= i n)
       (bytes-concat (reverse acc))
       (eq-tuple-key-lp cidxs vals (fx+ i 1) n
-                       (cons ";" (cons (su/encode-val-key (pvec-ref vals i))
+                       (cons ";" (cons (encode-val-key (pvec-ref vals i))
                                        (cons ":" (cons (str (pvec-ref cidxs i)) acc)))))))
 
   ;; Build composite canonical row key over column tuple `cidxs[i..n)` for a data row (returns nil if OOB).
@@ -341,7 +363,7 @@
         (if (or (fx< ci 0) (fx>= ci (pvec-len row)))
           nil
           (row-tuple-key-lp row cidxs (fx+ i 1) n
-                            (cons ";" (cons (su/encode-val-key (pvec-ref row ci))
+                            (cons ";" (cons (encode-val-key (pvec-ref row ci))
                                             (cons ":" (cons (str ci) acc)))))))))
 
   ;; Render schema-signature string for a column-index tuple `cidxs[i..n)` to deduplicate active equality schemas.

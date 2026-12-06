@@ -7,28 +7,27 @@
 ;;;   - O(N) chunked HTTP/1.1 header parser: case-insensitive anchored header parsing, duplicate Content-Length
 ;;;     rejection, strict ASCII digit & max-frame-bytes cap, exact body slicing, and RFC 4180 CSV escaping.
 ;;;   - Bounded client-side reply limits (<= 64 MiB), validated table names (^[A-Za-z0-9_]{1,64}$), and
-;;;     PostgreSQL v3 Simple-Query wire encoder via `acr_pg` (propagating errors cleanly).
+;;;     pure AlienQL (AQL) execution over native binary ALNR RPC and HTTP `/query/aql` (zero SQL/PGWire).
 
 (module exp.dw.server_wire
   (export
-    ALNR-OP-PING ALNR-OP-LIST-TABLES ALNR-OP-SQL-CSV ALNR-OP-SQL-ARROW
+    ALNR-OP-PING ALNR-OP-LIST-TABLES ALNR-OP-AQL-CSV ALNR-OP-AQL-ARROW
     ALNR-OP-INGEST-ARROW ALNR-OP-EXPORT-PARQUET
     DwServerCfg make-dwservercfg dwservercfg-host dwservercfg-port dwservercfg-auth-token
     dwservercfg-max-frame-bytes
     dw-server-default-cfg dw-server-validate-cfg
     DwWireCatalog make-dwwirecatalog dwwirecatalog-tables dwwirecatalog-cfg
-    dw-alnr-handle-frame dw-http-handle-request dw-pg-encode-sql-result
+    dw-alnr-handle-frame dw-http-handle-request
     dw-alnr-encode-frame dw-alnr-decode-reply
     dw-alnr-server-start dw-alnr-client-call
     dw-http-server-start dw-http-client-call)
 
   (import result :as res)
   (import acr_net :as net)
-  (import acr_pg :as pg)
   (import exp.dw.schema :as s)
   (import exp.dw.column :as c)
   (import exp.dw.storage :as st)
-  (import exp.dw.sql_bridge :as sqlb)
+  (import exp.dw.aql :as aql)
   (import exp.dw.codec_arrow :as carrow)
   (import exp.dw.codec_parquet :as cpq)
 
@@ -38,8 +37,8 @@
 
   (def ALNR-OP-PING () -> i64 0)
   (def ALNR-OP-LIST-TABLES () -> i64 1)
-  (def ALNR-OP-SQL-CSV () -> i64 2)
-  (def ALNR-OP-SQL-ARROW () -> i64 3)
+  (def ALNR-OP-AQL-CSV () -> i64 2)
+  (def ALNR-OP-AQL-ARROW () -> i64 3)
   (def ALNR-OP-INGEST-ARROW () -> i64 4)
   (def ALNR-OP-EXPORT-PARQUET () -> i64 5)
 
@@ -173,63 +172,6 @@
                 (dt (c/dw-build-table-from-rows sbbf-t sc (s/dw-pvec-from-list rows) 0)))
            (carrow/dw-table->arrow-ipc-stream dt nil))))))
 
-  ;; Build PgColDesc list for PostgreSQL v3 RowDescription message.
-  (def- build-pg-descs ((rows (list (pvec s/DwVal))) (i i64) (n i64) (acc (list pg/PgColDesc))) -> (list pg/PgColDesc)
-    (if (fx>= i n)
-      (reverse acc)
-      (let ((oid (match (first-nonnull-type rows i)
-                   (s/DwI64 20)
-                   (s/DwI32 23)
-                   (s/DwF64 701)
-                   (s/DwBool 16)
-                   (_ 25))))
-        (build-pg-descs rows (fx+ i 1) n
-                        (cons (pg/make-pgcoldesc (cat "c" (str i)) 0 (fx+ i 1) oid -1 -1 0) acc)))))
-
-  ;; Convert one DwVal row into PostgreSQL DataRow cell list ((? str), nil = SQL NULL).
-  (def- row->pg-cells ((r (pvec s/DwVal)) (i i64) (n i64) (acc (list (? str)))) -> (list (? str))
-    (if (fx>= i n)
-      (reverse acc)
-      (let ((v (pvec-ref r i)))
-        (row->pg-cells r (fx+ i 1) n (cons (match v (s/DwValNull nil) (_ (val->str v))) acc)))))
-
-  ;; Encode all DataRow frames for PostgreSQL v3 simple-query response (propagating encode errors!).
-  (def- encode-pg-rows ((rows (list (pvec s/DwVal))) (acc (list str))) -> (res/Result (list str) str)
-    (if (null rows)
-      (res/Ok (reverse acc))
-      (let ((r (car rows)))
-        (match (pg/pg-encode-data-row (row->pg-cells r 0 (pvec-len r) nil))
-          ((res/Err msg) (res/Err msg))
-          ((res/Ok dr) (encode-pg-rows (cdr rows) (cons dr acc)))))))
-
-  ;; Encode PG ErrorResponse + ReadyForQuery safely.
-  (def- pg-err-frame ((msg str)) -> str
-    (let ((eb (match (pg/pg-encode-error (list (cons 83 "ERROR") (cons 67 "XX000") (cons 77 msg)))
-                ((res/Ok s) s) ((res/Err _) "")))
-          (rfq (match (pg/pg-encode-ready 73) ((res/Ok s) s) ((res/Err _) ""))))
-      (cat eb rfq)))
-
-  ;; Execute SQL against catalog and encode complete PostgreSQL v3 Simple-Query wire response!
-  (def dw-pg-encode-sql-result ((wcat DwWireCatalog) (sql str)) -> str
-    (match (sqlb/dw-sql-exec (s/dw-default-config) (dwwirecatalog-tables wcat) sql)
-      ((res/Err e) (pg-err-frame (s/dw-err-msg e)))
-      ((res/Ok rows)
-       (let ((descs (if (null rows)
-                      (list (pg/make-pgcoldesc "c0" 0 1 25 -1 -1 0))
-                      (build-pg-descs rows 0 (pvec-len (car rows)) nil))))
-         (match (pg/pg-encode-row-desc descs)
-           ((res/Err msg) (pg-err-frame msg))
-           ((res/Ok rd)
-            (match (encode-pg-rows rows nil)
-              ((res/Err msg) (pg-err-frame msg))
-              ((res/Ok drs)
-               (match (pg/pg-encode-cmd-complete (cat "SELECT " (str (length rows))))
-                 ((res/Err msg) (pg-err-frame msg))
-                 ((res/Ok cc)
-                  (match (pg/pg-encode-ready 73)
-                    ((res/Err msg) (pg-err-frame msg))
-                    ((res/Ok rfq) (bytes-concat (cons rd (append drs (list cc rfq))))))))))))))))
-
   ;; ---------------------------------------------------------------------------
   ;; 3. ALNR Binary Framing & Request Dispatcher (Pure Core!)
   ;; ---------------------------------------------------------------------------
@@ -272,15 +214,15 @@
         ((fx= op (ALNR-OP-PING)) (cons wcat (encode-alnr-reply 0 "PONG")))
         ((fx= op (ALNR-OP-LIST-TABLES))
          (cons wcat (encode-alnr-reply 0 (join-commas (map-keys tbls) t nil))))
-        ((fx= op (ALNR-OP-SQL-CSV))
-         (match (sqlb/dw-sql-exec (s/dw-default-config) tbls payload)
+        ((fx= op (ALNR-OP-AQL-CSV))
+         (match (aql/dw-aql-query (s/dw-default-config) tbls payload)
            ((res/Err e) (cons wcat (encode-alnr-reply 1 (s/dw-err-msg e))))
-           ((res/Ok rs) (cons wcat (encode-alnr-reply 0 (rows->csv rs nil))))))
-        ((fx= op (ALNR-OP-SQL-ARROW))
-         (match (sqlb/dw-sql-exec (s/dw-default-config) tbls payload)
+           ((res/Ok qr) (cons wcat (encode-alnr-reply 0 (rows->csv (aql/dwaqlresult-rows qr) nil))))))
+        ((fx= op (ALNR-OP-AQL-ARROW))
+         (match (aql/dw-aql-query (s/dw-default-config) tbls payload)
            ((res/Err e) (cons wcat (encode-alnr-reply 1 (s/dw-err-msg e))))
-           ((res/Ok rs)
-            (match (rows->arrow-stream rs)
+           ((res/Ok qr)
+            (match (rows->arrow-stream (aql/dwaqlresult-rows qr))
               ((res/Err e) (cons wcat (encode-alnr-reply 1 (s/dw-err-msg e))))
               ((res/Ok abs) (cons wcat (encode-alnr-reply 0 abs)))))))
         ((fx= op (ALNR-OP-INGEST-ARROW))
@@ -437,17 +379,18 @@
                            (cons wcat (http-resp 200 "OK" "application/json" "{\"status\":\"ok\",\"engine\":\"AlienDW\"}")))
                           ((and (equal meth "GET") (equal path "/tables"))
                            (cons wcat (http-resp 200 "OK" "text/plain" (join-commas (map-keys tbls) t nil))))
-                          ((and (equal meth "POST") (equal path "/query/sql"))
+                          ((and (equal meth "POST") (equal path "/query/aql"))
                            (let ((want-arrow (fx>= (string-find (httpparsedhdrs-accept-val ph)
                                                                 "application/vnd.apache.arrow.stream" 0) 0)))
-                             (match (sqlb/dw-sql-exec (s/dw-default-config) tbls body)
+                             (match (aql/dw-aql-query (s/dw-default-config) tbls body)
                                ((res/Err e) (cons wcat (http-resp 400 "Bad Request" "text/plain" (s/dw-err-msg e))))
-                               ((res/Ok rs)
-                                (if want-arrow
-                                  (match (rows->arrow-stream rs)
-                                    ((res/Err e) (cons wcat (http-resp 500 "Error" "text/plain" (s/dw-err-msg e))))
-                                    ((res/Ok abs) (cons wcat (http-resp 200 "OK" "application/vnd.apache.arrow.stream" abs))))
-                                  (cons wcat (http-resp 200 "OK" "text/csv" (rows->csv rs nil))))))))
+                               ((res/Ok qr)
+                                (let ((rs (aql/dwaqlresult-rows qr)))
+                                  (if want-arrow
+                                    (match (rows->arrow-stream rs)
+                                      ((res/Err e) (cons wcat (http-resp 500 "Error" "text/plain" (s/dw-err-msg e))))
+                                      ((res/Ok abs) (cons wcat (http-resp 200 "OK" "application/vnd.apache.arrow.stream" abs))))
+                                    (cons wcat (http-resp 200 "OK" "text/csv" (rows->csv rs nil)))))))))
                           ((and (equal meth "GET") (string-eq-at path 0 "/export/parquet/"))
                            (let ((tn (sub path 16 (len path))))
                              (cond
