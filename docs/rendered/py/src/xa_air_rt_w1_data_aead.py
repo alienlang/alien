@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 9 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 10 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -23,7 +23,7 @@ def xa_air_rt_w1d_aead_data():
         [sym("data"), "rt_d_aes_rcon", "raw", [1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 0, 0, 0, 0, 0, 0]]
     ]
 
-# Portable AES-128 key expansion (16 B -> 176 B) and single-block encryption (`rt_w1d_aes128_expand_sw`, `_enc_sw`).
+# Portable AES-128/256 key expansion (16 B -> 176 B, 32 B -> 240 B) and single-block encryption with `nr` rounds.
 # local
 def xa_air_rt_w1d_aead_aes_sw():
     return [
@@ -206,6 +206,86 @@ def xa_air_rt_w1d_aead_aes_sw():
         ],
         [
             sym("routine"),
+            "rt_w1d_aes256_expand_sw",
+            [[sym("kp"), sym("i64")], [sym("rk"), sym("ptr")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("rc"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_aes_rcon"]]]]],
+                [sym("memcpy"), sym("rk"), [sym("i64->ptr"), sym("kp")], 32],
+                [
+                    sym("let"),
+                    [[sym("i"), sym("i64"), 8]],
+                    [
+                        sym("while"),
+                        [sym("<"), sym("i"), 60],
+                        [
+                            sym("let*"),
+                            [
+                                [
+                                    sym("prev"),
+                                    sym("i64"),
+                                    [
+                                        sym("zext"),
+                                        sym("i64"),
+                                        [sym("load"), sym("i32"), sym("rk"), [sym("*"), [sym("-"), sym("i"), 1], 4]]
+                                    ]
+                                ],
+                                [sym("m"), sym("i64"), [sym("and"), sym("i"), 7]],
+                                [sym("rot"), sym("i64"), [sym("or"), [sym("shr"), sym("prev"), 8], [sym("shl"), sym("prev"), 24]]],
+                                [
+                                    sym("tw"),
+                                    sym("i64"),
+                                    [
+                                        sym("if"),
+                                        [sym("=="), sym("m"), 0],
+                                        [
+                                            sym("xor"),
+                                            [sym("call"), "rt_w1d_aes_sub_bytes", sym("rot")],
+                                            [
+                                                sym("zext"),
+                                                sym("i64"),
+                                                [sym("load"), sym("i8"), sym("rc"), [sym("-"), [sym("shr"), sym("i"), 3], 1]]
+                                            ]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [sym("=="), sym("m"), 4],
+                                            [sym("call"), "rt_w1d_aes_sub_bytes", sym("prev")],
+                                            sym("prev")
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [
+                                sym("store"),
+                                sym("i32"),
+                                sym("rk"),
+                                [sym("*"), sym("i"), 4],
+                                [
+                                    sym("trunc"),
+                                    sym("i32"),
+                                    [
+                                        sym("xor"),
+                                        [
+                                            sym("zext"),
+                                            sym("i64"),
+                                            [sym("load"), sym("i32"), sym("rk"), [sym("*"), [sym("-"), sym("i"), 8], 4]]
+                                        ],
+                                        sym("tw")
+                                    ]
+                                ]
+                            ]
+                        ],
+                        [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_w1d_aes_xtime",
             [[sym("x"), sym("i64")]],
             sym("->"),
@@ -222,8 +302,13 @@ def xa_air_rt_w1d_aead_aes_sw():
         ],
         [
             sym("routine"),
-            "rt_w1d_aes128_enc_sw",
-            [[sym("rk"), sym("ptr")], [sym("inp"), sym("i64")], [sym("outp"), sym("i64")]],
+            "rt_w1d_aes_enc_sw",
+            [
+                [sym("rk"), sym("ptr")],
+                [sym("nr"), sym("i64")],
+                [sym("inp"), sym("i64")],
+                [sym("outp"), sym("i64")]
+            ],
             sym("->"),
             None,
             [sym("attrs"), sym("noguard")],
@@ -260,7 +345,7 @@ def xa_air_rt_w1d_aead_aes_sw():
                     [[sym("r"), sym("i64"), 1]],
                     [
                         sym("while"),
-                        [sym("<="), sym("r"), 10],
+                        [sym("<="), sym("r"), sym("nr")],
                         [
                             sym("let"),
                             [[sym("ro"), sym("i64"), [sym("*"), sym("r"), 16]]],
@@ -296,7 +381,7 @@ def xa_air_rt_w1d_aead_aes_sw():
                             [sym("store"), sym("i8"), sym("st"), 31, [sym("load"), sym("i8"), sym("st"), 11]],
                             [
                                 sym("if"),
-                                [sym("<"), sym("r"), 10],
+                                [sym("<"), sym("r"), sym("nr")],
                                 [
                                     sym("let"),
                                     [[sym("c"), sym("i64"), 0]],
@@ -445,7 +530,7 @@ def xa_air_rt_w1d_aead_aes_sw():
         ]
     ]
 
-# Portable GHASH + AES-128-GCM fallback (`rt_w1d_ghash_mul_sw`, `rt_w1d_ghash_update_sw`, `rt_w1d_aes128_gcm_sw`).
+# Portable GHASH + AES-128/256-GCM fallback (`rt_w1d_ghash_mul_sw`, `rt_w1d_ghash_update_sw`, `rt_w1d_aes_gcm_sw`).
 # local
 def xa_air_rt_w1d_aead_gcm_sw():
     return [
@@ -635,8 +720,8 @@ def xa_air_rt_w1d_aead_gcm_sw():
         ],
         [
             sym("routine"),
-            "rt_w1d_aes128_gcm_sw",
-            [[sym("ctx"), sym("ptr")]],
+            "rt_w1d_aes_gcm_sw",
+            [[sym("ctx"), sym("ptr")], [sym("nr"), sym("i64")]],
             sym("->"),
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
@@ -652,7 +737,7 @@ def xa_air_rt_w1d_aead_gcm_sw():
                     [sym("outp"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 48]],
                     [sym("tagp"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 56]],
                     [sym("isdec"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 64]],
-                    [sym("rk"), sym("ptr"), [sym("alloca"), 176]],
+                    [sym("rk"), sym("ptr"), [sym("alloca"), 240]],
                     [sym("hraw"), sym("ptr"), [sym("alloca"), 16]],
                     [sym("h"), sym("ptr"), [sym("alloca"), 16]],
                     [sym("x"), sym("ptr"), [sym("alloca"), 16]],
@@ -660,13 +745,19 @@ def xa_air_rt_w1d_aead_gcm_sw():
                     [sym("ej0"), sym("ptr"), [sym("alloca"), 16]],
                     [sym("ks"), sym("ptr"), [sym("alloca"), 16]]
                 ],
-                [sym("call-void"), "rt_w1d_aes128_expand_sw", sym("kp"), sym("rk")],
+                [
+                    sym("if"),
+                    [sym("=="), sym("nr"), 14],
+                    [sym("call-void"), "rt_w1d_aes256_expand_sw", sym("kp"), sym("rk")],
+                    [sym("call-void"), "rt_w1d_aes128_expand_sw", sym("kp"), sym("rk")]
+                ],
                 [sym("store"), sym("i64"), sym("hraw"), 0, 0],
                 [sym("store"), sym("i64"), sym("hraw"), 8, 0],
                 [
                     sym("call-void"),
-                    "rt_w1d_aes128_enc_sw",
+                    "rt_w1d_aes_enc_sw",
                     sym("rk"),
+                    sym("nr"),
                     [sym("ptr->i64"), sym("hraw")],
                     [sym("ptr->i64"), sym("hraw")]
                 ],
@@ -676,8 +767,9 @@ def xa_air_rt_w1d_aead_gcm_sw():
                 [sym("store"), sym("i32"), sym("j0"), 12, [sym("bswap32"), [sym("trunc"), sym("i32"), 1]]],
                 [
                     sym("call-void"),
-                    "rt_w1d_aes128_enc_sw",
+                    "rt_w1d_aes_enc_sw",
                     sym("rk"),
+                    sym("nr"),
                     [sym("ptr->i64"), sym("j0")],
                     [sym("ptr->i64"), sym("ej0")]
                 ],
@@ -718,8 +810,9 @@ def xa_air_rt_w1d_aead_gcm_sw():
                         [sym("set!"), sym("ctr"), [sym("and"), [sym("+"), sym("ctr"), 1], 4294967295]],
                         [
                             sym("call-void"),
-                            "rt_w1d_aes128_enc_sw",
+                            "rt_w1d_aes_enc_sw",
                             sym("rk"),
+                            sym("nr"),
                             [sym("ptr->i64"), sym("j0")],
                             [sym("ptr->i64"), sym("ks")]
                         ],
@@ -1555,7 +1648,7 @@ def xa_air_rt_w1d_aead_poly1305():
         ]
     ]
 
-# Lazy HW capability fetch, CT tag compare, and AES-128 ECB/GCM builtin entrypoints.
+# Lazy HW capability fetch, CT tag compare, and AES-128 ECB plus AES-128/256 GCM builtin entrypoints.
 # local
 def xa_air_rt_w1d_aead_aes_builtins():
     return [
@@ -1608,17 +1701,22 @@ def xa_air_rt_w1d_aead_aes_builtins():
         ],
         [
             sym("routine"),
-            "rt_w1d_aes128_gcm_dispatch",
-            [[sym("ctx"), sym("ptr")]],
+            "rt_w1d_aes_gcm_dispatch",
+            [[sym("ctx"), sym("ptr")], [sym("nr"), sym("i64")]],
             sym("->"),
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
             [
                 sym("if"),
                 [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 2], 0],
-                [sym("ret"), [sym("call"), "rt_aead_aes128_gcm_hw", [sym("ptr->i64"), sym("ctx")]]],
-                [sym("ret"), [sym("call"), "rt_w1d_aes128_gcm_sw", sym("ctx")]]
-            ]
+                [
+                    sym("if"),
+                    [sym("=="), sym("nr"), 14],
+                    [sym("ret"), [sym("call"), "rt_aead_aes256_gcm_hw", [sym("ptr->i64"), sym("ctx")]]],
+                    [sym("ret"), [sym("call"), "rt_aead_aes128_gcm_hw", [sym("ptr->i64"), sym("ctx")]]]
+                ]
+            ],
+            [sym("ret"), [sym("call"), "rt_w1d_aes_gcm_sw", sym("ctx"), sym("nr")]]
         ],
         [
             sym("routine"),
@@ -1688,7 +1786,7 @@ def xa_air_rt_w1d_aead_aes_builtins():
                             sym("let"),
                             [[sym("rk"), sym("ptr"), [sym("alloca"), 176]]],
                             [sym("call-void"), "rt_w1d_aes128_expand_sw", sym("kp"), sym("rk")],
-                            [sym("call-void"), "rt_w1d_aes128_enc_sw", sym("rk"), sym("bp"), sym("op")]
+                            [sym("call-void"), "rt_w1d_aes_enc_sw", sym("rk"), 10, sym("bp"), sym("op")]
                         ]
                     ],
                     [sym("ret"), sym("out")]
@@ -1697,12 +1795,13 @@ def xa_air_rt_w1d_aead_aes_builtins():
         ],
         [
             sym("routine"),
-            "rt_b_bytes_aes128_gcm_seal",
+            "rt_w1d_aes_gcm_seal_k",
             [
                 [sym("key"), sym("val")],
                 [sym("nonce"), sym("val")],
                 [sym("aad"), sym("val")],
-                [sym("pt"), sym("val")]
+                [sym("pt"), sym("val")],
+                [sym("klen"), sym("i64")]
             ],
             sym("->"),
             [sym("val")],
@@ -1729,7 +1828,7 @@ def xa_air_rt_w1d_aead_aes_builtins():
                 ],
                 [
                     sym("if"),
-                    [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wk"), 2]], 8], 16],
+                    [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wk"), 2]], 8], sym("klen")],
                     [
                         sym("progn"),
                         [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_aead_bad_key"]],
@@ -1811,7 +1910,16 @@ def xa_air_rt_w1d_aead_aes_builtins():
                         [sym("store"), sym("i64"), sym("ctx"), 64, 0],
                         [
                             sym("if"),
-                            [sym("=="), [sym("call"), "rt_w1d_aes128_gcm_dispatch", sym("ctx")], 1],
+                            [
+                                sym("=="),
+                                [
+                                    sym("call"),
+                                    "rt_w1d_aes_gcm_dispatch",
+                                    sym("ctx"),
+                                    [sym("if"), [sym("=="), sym("klen"), 32], 14, 10]
+                                ],
+                                1
+                            ],
                             [sym("ret"), sym("out")],
                             [sym("ret"), [None]]
                         ]
@@ -1821,12 +1929,13 @@ def xa_air_rt_w1d_aead_aes_builtins():
         ],
         [
             sym("routine"),
-            "rt_b_bytes_aes128_gcm_open",
+            "rt_w1d_aes_gcm_open_k",
             [
                 [sym("key"), sym("val")],
                 [sym("nonce"), sym("val")],
                 [sym("aad"), sym("val")],
-                [sym("ct"), sym("val")]
+                [sym("ct"), sym("val")],
+                [sym("klen"), sym("i64")]
             ],
             sym("->"),
             [sym("val")],
@@ -1853,7 +1962,7 @@ def xa_air_rt_w1d_aead_aes_builtins():
                 ],
                 [
                     sym("if"),
-                    [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wk"), 2]], 8], 16],
+                    [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wk"), 2]], 8], sym("klen")],
                     [
                         sym("progn"),
                         [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_aead_bad_key"]],
@@ -1935,7 +2044,16 @@ def xa_air_rt_w1d_aead_aes_builtins():
                             [sym("store"), sym("i64"), sym("ctx"), 64, 1],
                             [
                                 sym("if"),
-                                [sym("=="), [sym("call"), "rt_w1d_aes128_gcm_dispatch", sym("ctx")], 1],
+                                [
+                                    sym("=="),
+                                    [
+                                        sym("call"),
+                                        "rt_w1d_aes_gcm_dispatch",
+                                        sym("ctx"),
+                                        [sym("if"), [sym("=="), sym("klen"), 32], 14, 10]
+                                    ],
+                                    1
+                                ],
                                 [sym("ret"), sym("out")],
                                 [sym("ret"), [None]]
                             ]
@@ -1943,6 +2061,58 @@ def xa_air_rt_w1d_aead_aes_builtins():
                     ]
                 ]
             ]
+        ],
+        [
+            sym("routine"),
+            "rt_b_bytes_aes128_gcm_seal",
+            [
+                [sym("key"), sym("val")],
+                [sym("nonce"), sym("val")],
+                [sym("aad"), sym("val")],
+                [sym("pt"), sym("val")]
+            ],
+            sym("->"),
+            [sym("val")],
+            [sym("tailcall"), "rt_w1d_aes_gcm_seal_k", sym("key"), sym("nonce"), sym("aad"), sym("pt"), 16]
+        ],
+        [
+            sym("routine"),
+            "rt_b_bytes_aes128_gcm_open",
+            [
+                [sym("key"), sym("val")],
+                [sym("nonce"), sym("val")],
+                [sym("aad"), sym("val")],
+                [sym("ct"), sym("val")]
+            ],
+            sym("->"),
+            [sym("val")],
+            [sym("tailcall"), "rt_w1d_aes_gcm_open_k", sym("key"), sym("nonce"), sym("aad"), sym("ct"), 16]
+        ],
+        [
+            sym("routine"),
+            "rt_b_bytes_aes256_gcm_seal",
+            [
+                [sym("key"), sym("val")],
+                [sym("nonce"), sym("val")],
+                [sym("aad"), sym("val")],
+                [sym("pt"), sym("val")]
+            ],
+            sym("->"),
+            [sym("val")],
+            [sym("tailcall"), "rt_w1d_aes_gcm_seal_k", sym("key"), sym("nonce"), sym("aad"), sym("pt"), 32]
+        ],
+        [
+            sym("routine"),
+            "rt_b_bytes_aes256_gcm_open",
+            [
+                [sym("key"), sym("val")],
+                [sym("nonce"), sym("val")],
+                [sym("aad"), sym("val")],
+                [sym("ct"), sym("val")]
+            ],
+            sym("->"),
+            [sym("val")],
+            [sym("tailcall"), "rt_w1d_aes_gcm_open_k", sym("key"), sym("nonce"), sym("aad"), sym("ct"), 32]
         ]
     ]
 
@@ -2248,7 +2418,7 @@ def xa_air_rt_w1d_aead_cc_builtins():
         ]
     ]
 
-# Portable stubs for the 4 x86-64 HW leaf labels on non-x86-64-SysV targets (AArch64, WASM, Windows).
+# Portable stubs for the 5 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
 def xa_air_rt_w1d_aead_nonx64_stubs():
     return [
         [
@@ -2276,6 +2446,66 @@ def xa_air_rt_w1d_aead_nonx64_stubs():
             sym("->"),
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
+            [sym("ret"), 0]
+        ],
+        [
+            sym("routine"),
+            "rt_aead_aes256_gcm_hw",
+            [[sym("ctx"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), 0]
+        ],
+        [
+            sym("routine"),
+            "rt_aead_chacha20_avx2",
+            [[sym("ctx"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), 0]
+        ]
+    ]
+
+# Linux AArch64 HW leaf stubs: the `a64-aead-hw` attribute makes the AArch64 backend replace each body with the
+# hand-written AESE/AESMC + PMULL/PMULL2 leaf from `xa_comp_aead_a64.aln` (tree-shaken with the AEAD builtins).
+def xa_air_rt_w1d_aead_a64_stubs():
+    return [
+        [
+            sym("routine"),
+            "rt_aead_hw_probe",
+            [[sym("dummy"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+            [sym("ret"), 1]
+        ],
+        [
+            sym("routine"),
+            "rt_aead_aes128_ecb_hw",
+            [[sym("ctx"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+            [sym("ret"), 0]
+        ],
+        [
+            sym("routine"),
+            "rt_aead_aes128_gcm_hw",
+            [[sym("ctx"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+            [sym("ret"), 0]
+        ],
+        [
+            sym("routine"),
+            "rt_aead_aes256_gcm_hw",
+            [[sym("ctx"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
             [sym("ret"), 0]
         ],
         [
