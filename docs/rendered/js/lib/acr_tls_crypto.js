@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 75 fns, 2 structs | 0 effectful]
+// [Alien pure view (js) | 90 fns, 2 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -73,7 +73,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_tls_crypto
 
-// export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+// export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
 // import exp.crypto_field25519
 
@@ -223,7 +223,10 @@ function acr_tls_crypto__zeroBytes(n) {
   return acr_tls_crypto__zeroBytesRun(n);
 }
 
-/** AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32. */
+/**
+ * AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32
+ * (TLS_AES_256_GCM_SHA384 0x1302 and TLS_CHACHA20_POLY1305_SHA256 0x1303).
+ */
 /** @param {bigint} cipher @returns {bigint} */
 function acr_tls_crypto__tlsCipherKeyLen(cipher) {
   if ((cipher === 4865n)) {
@@ -231,6 +234,81 @@ function acr_tls_crypto__tlsCipherKeyLen(cipher) {
   } else {
     return 32n;
   }
+}
+
+/** Hash.length of a suite's transcript hash and HKDF: 48 for TLS_AES_256_GCM_SHA384 (0x1302), else 32. */
+/** @param {bigint} cipher @returns {bigint} */
+function acr_tls_crypto__tlsCipherHashLen(cipher) {
+  if ((cipher === 4866n)) {
+    return 48n;
+  } else {
+    return 32n;
+  }
+}
+
+/** Hash msg with SHA-384 when hl is 48 and SHA-256 otherwise. */
+/** @param {bigint} hl @param {string} msg @returns {string} */
+function acr_tls_crypto__tlsHash(hl, msg) {
+  if ((hl === 48n)) {
+    return acr_tls_crypto__sha384Impl(msg);
+  } else {
+    return sha256(msg);
+  }
+}
+
+/** Transcript-Hash(msgs) under the negotiated suite's hash. */
+/** @param {bigint} cipher @param {string} msgs @returns {string} */
+function acr_tls_crypto__tlsTh(cipher, msgs) {
+  return acr_tls_crypto__tlsHash(acr_tls_crypto__tlsCipherHashLen(cipher), msgs);
+}
+
+/** HMAC with SHA-384 when hl is 48 and SHA-256 otherwise. */
+/** @param {bigint} hl @param {string} key @param {string} msg @returns {string} */
+function acr_tls_crypto__tlsHmac(hl, key, msg) {
+  if ((hl === 48n)) {
+    return acr_tls_crypto__hmacSha384Impl(key, msg);
+  } else {
+    return hmacSha256(key, msg);
+  }
+}
+
+/**
+ * Record protection key from a traffic secret. An AES-256-GCM key carries one trailing 0x02 suite byte
+ * (33 bytes), so record sealing and the RFC 8446 5.5 budget dispatch on key length alone:
+ * 16 AES-128-GCM, 32 ChaCha20-Poly1305, 33 AES-256-GCM.
+ */
+/** @param {bigint} cipher @param {string} secret @returns {string} */
+function acr_tls_crypto__tlsTrafficKey(cipher, secret) {
+  const k = acr_tls_crypto__hkdfExpandLabelH(acr_tls_crypto__tlsCipherHashLen(cipher), secret, "key", "", acr_tls_crypto__tlsCipherKeyLen(cipher));
+  if ((cipher === 4866n)) {
+    return (k + bytesByte(2n));
+  } else {
+    return k;
+  }
+}
+
+/** Record protection IV (12 bytes) from a traffic secret under the suite's hash. */
+/** @param {bigint} cipher @param {string} secret @returns {string} */
+function acr_tls_crypto__tlsTrafficIv(cipher, secret) {
+  return acr_tls_crypto__hkdfExpandLabelH(acr_tls_crypto__tlsCipherHashLen(cipher), secret, "iv", "", 12n);
+}
+
+/** Suite of a record key as tls-traffic-key builds it: 16 bytes 0x1301, 33 bytes 0x1302, else 0x1303. */
+/** @param {string} key @returns {bigint} */
+function acr_tls_crypto__tlsKeyCipher(key) {
+  if ((al_len(key) === 16n)) {
+    return 4865n;
+  } else if ((al_len(key) === 33n)) {
+    return 4866n;
+  } else {
+    return 4867n;
+  }
+}
+
+/** HKDF-Extract(salt, ikm) = HMAC-Hash(salt, ikm) with the hl-byte hash. */
+/** @param {bigint} hl @param {string} salt @param {string} ikm @returns {string} */
+function acr_tls_crypto__hkdfExtractH(hl, salt, ikm) {
+  return acr_tls_crypto__tlsHmac(hl, salt, ikm);
 }
 
 /** HKDF-Extract(salt, ikm) = HMAC-SHA256(salt, ikm). */
@@ -241,45 +319,64 @@ function acr_tls_crypto__hkdfExtractImpl(salt, ikm) {
 
 /** Derive HKDF blocks with a one-byte counter that terminates before it can wrap. */
 // local
-/** @param {string} prk @param {string} info @param {bigint} n @param {bigint} i @param {string} prev @param {string} acc @returns {string} */
-function acr_tls_crypto__hkdfExpandLoop(prk, info, n, i, prev, acc) {
+/** @param {bigint} hl @param {string} prk @param {string} info @param {bigint} n @param {bigint} i @param {string} prev @param {string} acc @returns {string} */
+function acr_tls_crypto__hkdfExpandLoop(hl, prk, info, n, i, prev, acc) {
   if ((al_len(acc) >= n)) {
     return al_sub(acc, 0n, n);
   } else {
-    const block = hmacSha256(prk, (prev + info + bytesByte(i)));
-    return acr_tls_crypto__hkdfExpandLoop(prk, info, n, al_wrap((i + 1n)), block, (acc + block));
+    const block = acr_tls_crypto__tlsHmac(hl, prk, (prev + info + bytesByte(i)));
+    return acr_tls_crypto__hkdfExpandLoop(hl, prk, info, n, al_wrap((i + 1n)), block, (acc + block));
+  }
+}
+
+/** Expand up to 255 hash blocks as required by RFC 5869. */
+// local
+/** @param {bigint} hl @param {string} prk @param {string} info @param {bigint} length @returns {string} */
+function acr_tls_crypto__hkdfExpandH(hl, prk, info, length) {
+  if (((length < 0n) || (length > al_wrap((255n * hl))))) {
+    throw new Error("Invalid HKDF output length");
+  } else {
+    return acr_tls_crypto__hkdfExpandLoop(hl, prk, info, length, 1n, "", "");
   }
 }
 
 /** Expand up to 255 SHA-256 blocks as required by RFC 5869. */
 /** @param {string} prk @param {string} info @param {bigint} length @returns {string} */
 function acr_tls_crypto__hkdfExpandImpl(prk, info, length) {
-  if (((length < 0n) || (length > 8160n))) {
-    throw new Error("Invalid HKDF output length");
-  } else {
-    return acr_tls_crypto__hkdfExpandLoop(prk, info, length, 1n, "", "");
-  }
+  return acr_tls_crypto__hkdfExpandH(32n, prk, info, length);
 }
 
-/** Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding. */
-/** @param {string} secret @param {string} label @param {string} context @param {bigint} length @returns {string} */
-function acr_tls_crypto__hkdfExpandLabelImpl(secret, label, context, length) {
+/** Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash. */
+/** @param {bigint} hl @param {string} secret @param {string} label @param {string} context @param {bigint} length @returns {string} */
+function acr_tls_crypto__hkdfExpandLabelH(hl, secret, label, context, length) {
   const tlsLabel = ("tls13 " + label);
   if ((al_equal(label, "") ||
     (al_len(tlsLabel) > 255n) ||
     (al_len(context) > 255n) ||
     (length < 0n) ||
-    (length > 8160n))) {
+    (length > al_wrap((255n * hl))))) {
     throw new Error("Invalid TLS HKDF label or length");
   } else {
-    return acr_tls_crypto__hkdfExpandImpl(secret, (acr_tls_crypto__bytesU16Be(length) + bytesByte(al_len(tlsLabel)) + tlsLabel + bytesByte(al_len(context)) + context), length);
+    return acr_tls_crypto__hkdfExpandH(hl, secret, (acr_tls_crypto__bytesU16Be(length) + bytesByte(al_len(tlsLabel)) + tlsLabel + bytesByte(al_len(context)) + context), length);
   }
+}
+
+/** Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256). */
+/** @param {string} secret @param {string} label @param {string} context @param {bigint} length @returns {string} */
+function acr_tls_crypto__hkdfExpandLabelImpl(secret, label, context, length) {
+  return acr_tls_crypto__hkdfExpandLabelH(32n, secret, label, context, length);
+}
+
+/** Derive-Secret(secret, label, messages) for the hl-byte hash. */
+/** @param {bigint} hl @param {string} secret @param {string} label @param {string} messages @returns {string} */
+function acr_tls_crypto__deriveSecretH(hl, secret, label, messages) {
+  return acr_tls_crypto__hkdfExpandLabelH(hl, secret, label, acr_tls_crypto__tlsHash(hl, messages), hl);
 }
 
 /** Derive-Secret for TLS 1.3 key schedule. */
 /** @param {string} secret @param {string} label @param {string} messages @returns {string} */
 function acr_tls_crypto__deriveSecretImpl(secret, label, messages) {
-  return acr_tls_crypto__hkdfExpandLabelImpl(secret, label, sha256(messages), 32n);
+  return acr_tls_crypto__deriveSecretH(32n, secret, label, messages);
 }
 
 /** 32 zero bytes for HKDF inputs. */
@@ -311,32 +408,30 @@ function acr_tls_crypto__tls13DeriveHsSecrets(sharedSecret, helloHash, keyLen) {
   ]);
 }
 
-/** Derive TLS 1.3 application secrets from the hash through server Finished, with suite key-len. */
-/** @param {string} hsSecret @param {string} fullHash @param {bigint} keyLen @returns {ReadonlyMap<string, string>} */
-function acr_tls_crypto__tls13DeriveAppSecrets(hsSecret, fullHash, keyLen) {
-  const derived = acr_tls_crypto__deriveSecretImpl(hsSecret, "derived", "");
-  const master = acr_tls_crypto__hkdfExtractImpl(derived, acr_tls_crypto__zeroKey());
-  const cAp = acr_tls_crypto__hkdfExpandLabelImpl(master, "c ap traffic", fullHash, 32n);
-  const sAp = acr_tls_crypto__hkdfExpandLabelImpl(master, "s ap traffic", fullHash, 32n);
-  const cKey = acr_tls_crypto__hkdfExpandLabelImpl(cAp, "key", "", keyLen);
-  const cIv = acr_tls_crypto__hkdfExpandLabelImpl(cAp, "iv", "", 12n);
-  const sKey = acr_tls_crypto__hkdfExpandLabelImpl(sAp, "key", "", keyLen);
-  const sIv = acr_tls_crypto__hkdfExpandLabelImpl(sAp, "iv", "", 12n);
+/** Derive TLS 1.3 application secrets and record keys of cipher from the hash through server Finished. */
+/** @param {string} hsSecret @param {string} fullHash @param {bigint} cipher @returns {ReadonlyMap<string, string>} */
+function acr_tls_crypto__tls13DeriveAppSecrets(hsSecret, fullHash, cipher) {
+  const hl = acr_tls_crypto__tlsCipherHashLen(cipher);
+  const derived = acr_tls_crypto__deriveSecretH(hl, hsSecret, "derived", "");
+  const master = acr_tls_crypto__hkdfExtractH(hl, derived, acr_tls_crypto__zeroBytes(hl));
+  const cAp = acr_tls_crypto__hkdfExpandLabelH(hl, master, "c ap traffic", fullHash, hl);
+  const sAp = acr_tls_crypto__hkdfExpandLabelH(hl, master, "s ap traffic", fullHash, hl);
   return new Map([
-    [sym("c-key"), cKey],
-    [sym("c-iv"), cIv],
-    [sym("s-key"), sKey],
-    [sym("s-iv"), sIv],
+    [sym("c-key"), acr_tls_crypto__tlsTrafficKey(cipher, cAp)],
+    [sym("c-iv"), acr_tls_crypto__tlsTrafficIv(cipher, cAp)],
+    [sym("s-key"), acr_tls_crypto__tlsTrafficKey(cipher, sAp)],
+    [sym("s-iv"), acr_tls_crypto__tlsTrafficIv(cipher, sAp)],
     [sym("c-ap"), cAp],
     [sym("s-ap"), sAp]
   ]);
 }
 
-/** Compute finished verify data. */
+/** Compute Finished verify_data; a 48-byte base key is a SHA-384 traffic secret, any other a SHA-256 one. */
 /** @param {string} baseKey @param {string} th @returns {string} */
 function acr_tls_crypto__tls13FinishedVerify(baseKey, th) {
-  const fk = acr_tls_crypto__hkdfExpandLabelImpl(baseKey, "finished", "", 32n);
-  return hmacSha256(fk, th);
+  const hl = ((al_len(baseKey) === 48n) ? 48n : 32n);
+  const fk = acr_tls_crypto__hkdfExpandLabelH(hl, baseKey, "finished", "", hl);
+  return acr_tls_crypto__tlsHmac(hl, fk, th);
 }
 
 /** Add two SHA-512 words, propagating the low-lane carry before truncating. */
@@ -548,6 +643,38 @@ function acr_tls_crypto__sha512Init(t0, i, v) {
 /** @param {string} msg @returns {string} */
 function acr_tls_crypto__sha512Impl(msg) {
   return acr_tls_crypto__sha512Loop(acr_tls_crypto__sha512Pad(msg), 0n, acr_tls_crypto__sha512K(), acr_tls_crypto__sha512Init(acr_tls_crypto__sha512H0(), 0n, new Array(al_idx(16n)).fill(0n)));
+}
+
+/** SHA-384 initial hash values (FIPS 180-4 5.3.4) as (high, low) 32-bit word pairs. */
+// local
+/** @returns {string} */
+function acr_tls_crypto__sha384H0() {
+  return acr_tls_crypto__u32TableLit(3418070365n, 3238371032n, 1654270250n, 914150663n, 2438529370n, 812702999n, 355462360n, 4144912697n, 1731405415n, 4290775857n, 2394180231n, 1750603025n, 3675008525n, 1694076839n, 1203062813n, 3204075428n);
+}
+
+/** Compute the raw, 48-byte SHA-384 digest: SHA-512 compression from the SHA-384 IV, truncated. */
+/** @param {string} msg @returns {string} */
+function acr_tls_crypto__sha384Impl(msg) {
+  return al_sub((acr_tls_crypto__sha512Loop(acr_tls_crypto__sha512Pad(msg), 0n, acr_tls_crypto__sha512K(), acr_tls_crypto__sha512Init(acr_tls_crypto__sha384H0(), 0n, new Array(al_idx(16n)).fill(0n)))), 0n, 48n);
+}
+
+/** XOR every byte of s with the constant c. */
+// local
+/** @param {string} s @param {bigint} c @param {bigint} i @param {readonly string[]} acc @returns {string} */
+function acr_tls_crypto__xorConstBytes(s, c, i, acc) {
+  if ((i < 0n)) {
+    return bytesConcat(acc);
+  } else {
+    return acr_tls_crypto__xorConstBytes(s, c, al_wrap((i - 1n)), cons(bytesByte((al_at(s, i) ^ c)), acc));
+  }
+}
+
+/** RFC 2104 / RFC 4231 HMAC-SHA384 (128-byte block; longer keys are hashed first). */
+/** @param {string} key @param {string} msg @returns {string} */
+function acr_tls_crypto__hmacSha384Impl(key, msg) {
+  const k = ((al_len(key) > 128n) ? acr_tls_crypto__sha384Impl(key) : key);
+  const kb = (k + acr_tls_crypto__zeroBytes(al_wrap((128n - al_len(k)))));
+  return acr_tls_crypto__sha384Impl((acr_tls_crypto__xorConstBytes(kb, 92n, 127n, null) + acr_tls_crypto__sha384Impl((acr_tls_crypto__xorConstBytes(kb, 54n, 127n, null) + msg))));
 }
 
 /** Ed25519 identity point. */
