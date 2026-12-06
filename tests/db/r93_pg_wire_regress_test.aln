@@ -1,0 +1,158 @@
+;;; tests/db/r93_pg_wire_regress_test.aln -- Round 93 regressions for the AlienDB PostgreSQL wire server
+;;; Run with: build/alien --acr --lib-dir lib --file tests/db/r93_pg_wire_regress_test.aln --run main
+;;;
+;;; (1) pg-srv-start checked only that the host string was "127.0.0.1" and passed the port straight to
+;;;     acr-tcp-listen-opt, which binds 0.0.0.0:|port| for a negative port, exposing the database (without
+;;;     authentication under trust-loopback) on every interface despite the loopback-only M0 boundary.
+;;; (2) Autocommit INSERT/UPDATE/DELETE evaluated the statement on a snapshot fetched in one shard round trip and
+;;;     applied the resulting row images in another, so concurrent clients overwrote each other: 3 clients x 100
+;;;     acknowledged "UPDATE ctr SET n = n + 1" left n = 140. Autocommit DML now commits as a one-statement SI
+;;;     transaction that is re-evaluated after a write-write conflict (SQLSTATE 40001 once its retries run out).
+;;; (3) A connection that ended (Terminate, disconnect, timeout, bad frame) inside BEGIN never released its SI
+;;;     lease, whose deadline never expires, so the shard kept every later commit's conflict history forever.
+
+(import result :as res)
+(import exp.db.types :as dbt)
+(import exp.db.storage :as stor)
+(import exp.db.acr_shard :as sh)
+(import exp.db.acr_pg_srv :as pgsrv)
+(import acr_pg :as pg)
+
+;; Prints a failure line for name unless ok holds, returning ok.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (if ok t (progn (print (cat "[FAIL] " name)) nil)))
+
+;; Upper-case 4-digit hex of a 16-bit port, as /proc/net/tcp prints it.
+(def- hex4 ((n i64)) -> str
+  (let ((ds "0123456789ABCDEF"))
+    (cat (sub ds (fxand (fxshr n 12) 15) (fx+ (fxand (fxshr n 12) 15) 1))
+         (sub ds (fxand (fxshr n 8) 15) (fx+ (fxand (fxshr n 8) 15) 1))
+         (sub ds (fxand (fxshr n 4) 15) (fx+ (fxand (fxshr n 4) 15) 1))
+         (sub ds (fxand n 15) (fx+ (fxand n 15) 1)))))
+
+;; True when /proc/net/tcp lists a LISTEN socket on 0.0.0.0:port (always nil when /proc is unavailable).
+(def- wildcard-listen-p ((port i64)) -> bool (!fs-ro !try)
+  (match (res/from-try (xa-try (lambda () -> str (read-file "/proc/net/tcp"))))
+    ((res/Ok tcp) (fx>= (string-find tcp (cat "00000000:" (hex4 port) " 00000000:0000 0A") 0) 0))
+    ((res/Err _) nil)))
+
+;; Starts the server with cfg and reports whether it was refused; a server that did start is stopped again.
+(def- refused-p ((cfg pgsrv/PgSrvConfig) (shard sh/DbShard)) -> bool (!actors !io !fs-ro !try)
+  (match (pgsrv/pg-srv-start cfg shard)
+    ((res/Err _) t)
+    ((res/Ok srv)
+     (let* ((bp (pgsrv/pgserverhandle-port srv))
+            (_w (if (wildcard-listen-p bp) (print (cat "  bound 0.0.0.0:" (str bp) " (all interfaces)")) nil))
+            (_s (pgsrv/pg-srv-stop srv)))
+       nil))))
+
+;; Section 1: listener ports outside [0, 65535] are refused and never bind the wildcard address.
+(def- test-bind ((shard sh/DbShard)) -> bool (!actors !io !fs-ro !try)
+  (let* ((port (fx+ 40000 (fxmod (sys-time-ns) 20000)))
+         (neg (refused-p (pgsrv/make-pgsrvconfig "127.0.0.1" (fx* -1 port) t "" 2000) shard))
+         (neg-pw (refused-p (pgsrv/make-pgsrvconfig "127.0.0.1" -1 nil "secretpw" 2000) shard))
+         (big (refused-p (pgsrv/make-pgsrvconfig "127.0.0.1" 70000 t "" 2000) shard))
+         (no-wild (not (wildcard-listen-p port))))
+    (and (chk "negative port with trust-loopback refused" neg)
+         (chk "negative port with password refused" neg-pw)
+         (chk "port above 65535 refused" big)
+         (chk "no 0.0.0.0 listener left on the probed port" no-wild))))
+
+;; Counter table ctr(id, n) with table id 1.
+(def- ctr-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "ctr" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "n" 'i64 nil "")) nil 'raft))
+
+;; Sends n autocommit increments on conn, returning how many the server acknowledged.
+(def- incr-loop ((conn pg/PgConn) (n i64) (ok i64)) -> i64 (!io !actors)
+  (if (fx<= n 0)
+    ok
+    (match (pg/pg-query conn "UPDATE ctr SET n = n + 1 WHERE id = 1")
+      ((res/Ok _) (incr-loop conn (fx- n 1) (fx+ ok 1)))
+      ((res/Err _) (incr-loop conn (fx- n 1) ok)))))
+
+;; Client actor: connects, sends n increments, and reports the acknowledged count (-1 when it cannot connect).
+(def incr-client ((port i64) (n i64) (reply-to (pid i64))) -> bool (!io !actors)
+  (match (pg/pg-connect "127.0.0.1" port "u" "pw" "db" 5000)
+    ((res/Err _) (send reply-to -1))
+    ((res/Ok conn)
+     (let* ((ok (incr-loop conn n 0))
+            (_c (pg/pg-close conn)))
+       (send reply-to ok)))))
+
+;; Integer column 1 of row pk in table 1 on shard, or -1.
+(def- shard-n ((shard sh/DbShard) (pk i64)) -> i64 !actors
+  (let ((row (sh/db-shard-get shard 1 pk 2000)))
+    (if (null row) -1 (match (at (dbt/dbrow-vals row) 1) ((dbt/DbInt v) v) (_ -1)))))
+
+;; Section 2: concurrent autocommit read-modify-write statements never lose an acknowledged update.
+(def- test-lost-updates ((shard sh/DbShard) (port i64)) -> bool (!actors !io)
+  (let* ((me (self))
+         (_w1 (spawn incr-client (list port 120 me)))
+         (_w2 (spawn incr-client (list port 120 me)))
+         (_w3 (spawn incr-client (list port 120 me)))
+         (_w4 (spawn incr-client (list port 120 me)))
+         (r1 (recv-match (x x) ((:after 120000) -1000)))
+         (r2 (recv-match (x x) ((:after 120000) -1000)))
+         (r3 (recv-match (x x) ((:after 120000) -1000)))
+         (r4 (recv-match (x x) ((:after 120000) -1000)))
+         (acked (fx+ (fx+ r1 r2) (fx+ r3 r4)))
+         (n (shard-n shard 1)))
+    (and (chk (cat "concurrent increments acknowledged (" (str acked) "/480; the rest may fail with 40001)")
+              (and (fx> acked 0) (fx<= acked 480)))
+         (chk (cat "final counter " (str n) " equals acknowledged increments " (str acked)) (fx= n acked)))))
+
+;; Polls the shard lease count until it is 0 or tries run out, returning the last count.
+(def- wait-leases-zero ((shard sh/DbShard) (tries i64)) -> i64 !actors
+  (let ((n (sh/db-shard-si-lease-count shard 2000)))
+    (if (or (fx= n 0) (fx<= tries 0))
+      n
+      (let ((_ (recv-match ((:after 20) nil)))) (wait-leases-zero shard (fx- tries 1))))))
+
+;; Opens a connection, runs the statements in order, then ends it with Terminate while BEGIN is still open.
+(def- leave-open-txn ((port i64) (stmts (list str))) -> bool (!io !actors)
+  (match (pg/pg-connect "127.0.0.1" port "u" "pw" "db" 5000)
+    ((res/Err _) nil)
+    ((res/Ok conn)
+     (let* ((_q (run-stmts conn stmts))
+            (_c (pg/pg-close conn)))
+       t))))
+
+;; Runs each statement on conn, ignoring results (a failing one leaves the transaction aborted).
+(def- run-stmts ((conn pg/PgConn) (stmts (list str))) -> bool (!io !actors)
+  (if (null stmts) t (let ((_ (pg/pg-query conn (car stmts)))) (run-stmts conn (cdr stmts)))))
+
+;; Section 3: a connection ending inside an open or aborted transaction releases its SI lease.
+(def- test-lease-release ((shard sh/DbShard) (port i64)) -> bool (!actors !io)
+  (let* ((open-ok (leave-open-txn port (list "BEGIN" "UPDATE ctr SET n = n + 1 WHERE id = 2")))
+         (after-open (wait-leases-zero shard 100))
+         (aborted-ok (leave-open-txn port (list "BEGIN" "SELECT nope FROM missing_table")))
+         (after-abort (wait-leases-zero shard 100))
+         (n2 (shard-n shard 2)))
+    (and (chk "clients connected" (and open-ok aborted-ok))
+         (chk (cat "lease released after Terminate inside BEGIN (leases " (str after-open) ")") (fx= after-open 0))
+         (chk (cat "lease released after Terminate in an aborted transaction (leases " (str after-abort) ")")
+              (fx= after-abort 0))
+         (chk "uncommitted update discarded" (fx= n2 0)))))
+
+;; Starts a memory shard with a counter table and a password PG server, runs every section, returns 0 on success.
+(def main () -> i64 (!actors !io !fs !fs-ro !try)
+  (match (sh/db-shard-start 0 (cat "/tmp/alndb_r93_pg_" (str (sys-time-ns))) "0123456789abcdef" (stor/DurableMemory) 100000 0)
+    ((res/Err e) (progn (print (cat "[FAIL] shard start: " (dbt/db-err-msg e))) 1))
+    ((res/Ok shard)
+     (let* ((_t (sh/db-shard-create-table shard (ctr-schema) 2000))
+            (_r1 (sh/db-shard-put shard 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 0))) 2000))
+            (_r2 (sh/db-shard-put shard 1 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 0))) 2000))
+            (t1 (test-bind shard))
+            (srv-r (pgsrv/pg-srv-start (pgsrv/make-pgsrvconfig "127.0.0.1" 0 nil "pw" 5000) shard))
+            (t23 (match srv-r
+                   ((res/Err m) (chk (cat "server start: " m) nil))
+                   ((res/Ok srv)
+                    (let* ((port (pgsrv/pgserverhandle-port srv))
+                           (t2 (test-lost-updates shard port))
+                           (t3 (test-lease-release shard port))
+                           (_s (pgsrv/pg-srv-stop srv)))
+                      (and t2 t3)))))
+            (_st (sh/db-shard-stop shard)))
+       (if (and t1 t23)
+         (progn (print "[PASS] AlienDB r93 PG wire bind/lost-update/lease regressions ALL PASSED") 0)
+         (progn (print "[FAIL] AlienDB r93 PG wire regressions had failures") 1))))))
