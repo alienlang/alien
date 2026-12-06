@@ -1165,7 +1165,10 @@
         "--bin" (sh/path-join tmp-dir "xml_core")) nil nil)
     (run-modes repo-dir alien "exp_xml --strict-types --caps none" "tests/exp_xml_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "exp_xml r50 VersionNum 1.x and attribute node budget" "tests/exp_xml_r50_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "XML_R50_OK" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "exp_xml" "tests/exp_xml_test.aln")
+    (run-pure-a64 repo-dir alien tmp-dir "exp_xml_r50" "tests/exp_xml_r50_regress_test.aln")
     (run-modes-call repo-dir alien "exp_xml hard allocation ceilings" "tests/exp_xml_test.aln"
       (list "--strict-types" "--caps" "none") "main-caps" nil "XML_CAPS_OK" (list 'o2))
     (run-modes repo-dir alien "exp_xml 100k elements in <100 ms" "tests/exp_xml_scale_test.aln"
