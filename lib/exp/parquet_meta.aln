@@ -222,11 +222,19 @@
   ;; Accepts only in-file unencrypted chunks with a checked extent; the dictionary page, when present, must start
   ;; the chunk and precede the first data page.
   (def- column ((v t/Compact) (leaf Leaf) (rows i64) (end i64) (pad i64)) -> (? Chunk)
-    (let* ((obj (t/field v 3)) (codec (i32-field obj 4)) (n (i64-field obj 5))
-           (size (i64-field obj 7)) (raw (i64-field obj 6)) (pd0 (i64-field obj 9)) (dd (i64-field obj 11))
+    (let* ((obj (t/field v 3))
+           (codec (i32-field obj 4))
+           (n (i64-field obj 5))
+           (size (i64-field obj 7))
+           (raw (i64-field obj 6))
+           (pd0 (i64-field obj 9))
+           (dd (i64-field obj 11))
            (empty (and (fx= n 0) (fx< pd0 4)))
-           (dict (if (and (fx>= dd 4) (or (fx< dd pd0) empty)) dd -1)) (first (if (fx>= dict 4) dict pd0))
-           (pd (if empty (fx+ first size) pd0)) (st (t/field obj 12)))
+           (dict (if (and (fx>= dd 4) (or (fx< dd pd0) empty)) dd -1))
+           (first (if (fx>= dict 4) dict pd0))
+           (pd (if empty (fx+ first size) pd0))
+           (st (t/field obj 12))
+           (empty-zero (and (fx= n 0) (fx= size 0))))
       (if (and (match (t/field v 1) ((t/Missing) t) ((t/Binary path) (equal path "")) (_ nil))
                (match (t/field v 8) ((t/Missing) t) (_ nil))
                (match (t/field v 9) ((t/Missing) t) (_ nil))
@@ -234,12 +242,19 @@
                (column-types? obj leaf) (fx>= codec 0) (fx>= n rows) (fx<= n 1099511627776) (fx>= raw 0)
                (or (fx> (leaf-rep leaf) 0) (fx= n rows))
                (match st ((t/Missing) t) ((t/Fields _m) t) (_ nil))
-               (or (and (fx= n 0) (fx= size 0))
+               (or empty-zero
                    (and (fx>= first 4) (fx>= size 0) (w/fits? first size end) (fx>= pd first) (fx<= pd (fx+ first size)))))
-        (make-chunk leaf codec n first (if (fx> (fx+ (fx+ first size) pad) end) end (fx+ (fx+ first size) pad)) pd dict raw
-                    (match st ((t/Fields _m) (parse-stats st)) (_ (no-stats)))
-                    (match (t/field obj 2) ((t/Seq _k _tag xs) (int-items xs nil)) (_ nil))
-                    (dict-only (t/field obj 13)))
+        (let* ((cs (if empty-zero (if (and (fx>= first 4) (fx<= first end)) first 4) first))
+               (ce
+                 (cond
+                   (empty-zero cs)
+                   ((fx> (fx+ (fx+ first size) pad) end) end)
+                   (t (fx+ (fx+ first size) pad))))
+               (cd (if empty-zero cs pd)))
+          (make-chunk leaf codec n cs ce cd (if empty-zero -1 dict) raw
+                      (match st ((t/Fields _m) (parse-stats st)) (_ (no-stats)))
+                      (match (t/field obj 2) ((t/Seq _k _tag xs) (int-items xs nil)) (_ nil))
+                      (dict-only (t/field obj 13))))
         nil)))
 
   ;; Resolves each column chunk against its schema leaf, rejecting omitted or extra columns.
@@ -265,7 +280,7 @@
     -> (r/Result (pair i64 (list Group)) str)
     (if (null xs) (r/Ok (cons total (reverse out)))
       (let* ((x (car xs)) (n (i64-field x 3)) (cs (t/field x 1)))
-        (if (or (not (struct-list? cs)) (fx< n 0) (fx> n 1099511627776) (fx> total 1152921504606846975)) (r/Err "parquet: invalid row group")
+        (if (or (not (struct-list? cs)) (fx< n 0) (fx> n 1099511627776) (fx> n (fx- 1152921504606846975 total))) (r/Err "parquet: invalid row group")
           (match (columns (struct-items cs) ls n end pad nil)
             ((r/Err e) (r/Err e))
             ((r/Ok col) (groups ls (cdr xs) end pad (fx+ total n)
