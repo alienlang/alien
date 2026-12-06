@@ -295,6 +295,9 @@
          "" (cat fn-name "@" (str idx) ": invalid NEON lane operand"))))
     (v-movi0
      (if (and (fx= n 2) (xav-a64-reg31-p (nth 1 ins))) "" (cat fn-name "@" (str idx) ": invalid NEON movi0 operand")))
+    (fmov-di
+     (if (and (fx= n 3) (xav-a64-reg31-p (nth 1 ins)) (xav-a64-fx-p (nth 2 ins)) (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 255))
+       "" (cat fn-name "@" (str idx) ": invalid fmov immediate operand")))
     (else (cat fn-name "@" (str idx) ": unknown or disallowed AArch64 opcode: " (str op)))))
 
 ;; Validate one symbolic AArch64 instruction for privileged opcodes, standalone `brk`, and operand legality.
@@ -407,7 +410,7 @@
             fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-sx fcvt-ds fcvt-sd
             cnt-8b addv-8b v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt
             v-orr v-mov v-fcvtl v-fcvtl2 v-sxtl v-ushr v-usra v-addv v-sminv v-smaxv
-            v-addp-d v-faddp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d v-movi0
+            v-addp-d v-faddp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d v-movi0 fmov-di
             v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1)
        0)
       ((bl blr) (fxor 262143 (xav-bit 30)))
@@ -452,7 +455,7 @@
             fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-xs fcvt-ds fcvt-sd
             cnt-8b addv-8b v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt
             v-orr v-mov v-fcvtl v-fcvtl2 v-sxtl v-ushr v-usra v-addv v-sminv v-smaxv
-            v-addp-d v-faddp-d v-dup-elt v-dup-s v-dup-d v-movi0
+            v-addp-d v-faddp-d v-dup-elt v-dup-s v-dup-d v-movi0 fmov-di
             v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s
             v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1)
        0)

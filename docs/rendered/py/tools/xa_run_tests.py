@@ -1491,6 +1491,7 @@ def xrt_compiler_modules():
         "src/xa_be_a64_term.aln",
         "src/xa_be_a64_api_a.aln",
         "src/xa_be_a64_api_b.aln",
+        "src/xa_be_a64_peep.aln",
         "src/xa_be_a64_prog_a.aln",
         "src/xa_be_a64_prog_b.aln",
         "src/xa_be_a64_selftest_a.aln",

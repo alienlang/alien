@@ -1246,6 +1246,8 @@ def xa_be_a64_inst_word_g3(op, a1, a2, a3, a4):
         return xa_be_a64_v_copy_word(1308634112, 32, a1, a2, a3)
     elif al_equal(__xar_case_k, sym("v-movi0")):
         return xa_be_a64_u32((1862329344 | xa_be_a64_chk_reg31(a1, "rd")))
+    elif al_equal(__xar_case_k, sym("fmov-di")):
+        return xa_be_a64_u32((509612032 | (al_wrap((xa_be_a64_chk_u(a2, 255, "fmov imm8") << 13)) | xa_be_a64_chk_reg31(a1, "rd"))))
     elif al_equal(__xar_case_k, sym("ldr-rq")):
         return xa_be_a64_ldst_reg_word(1021339648, a1, a2, a3, a4)
     elif al_equal(__xar_case_k, sym("str-rq")):

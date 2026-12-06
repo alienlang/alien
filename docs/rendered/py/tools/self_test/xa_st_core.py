@@ -930,6 +930,7 @@ def xat_compiler_modules():
         "xa_be_a64_term",
         "xa_be_a64_api_a",
         "xa_be_a64_api_b",
+        "xa_be_a64_peep",
         "xa_be_a64_prog_a",
         "xa_be_a64_prog_b",
         "xa_be_a64_selftest_a",

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 120 fns, 0 structs | 11 effectful]
+// [Alien pure view (rust) | 121 fns, 0 structs | 11 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -534,17 +534,32 @@ pub fn xa_obj_x64_collect_exts(insts: Val, def_m: Val, seen: Val, acc: Val) -> V
 
 /// Compile a list of AIR-L functions to AArch64 IR lists for tgt-desc, threading cmod.
 pub fn xa_obj_a64_compile_fns(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, ra_tgt: Val, acc: Val) -> Val {
+    xa_obj_a64_compile_fns_nhr(funcs, fn_lbl_map, data_map, cmod, ra_tgt, None, acc)
+}
+
+/// `xa-obj-a64-compile-fns` with AArch64 no-heap-regs facts `nhr` (a module map from `xa-be-a64-user-nhr-fns`, or nil).
+pub fn xa_obj_a64_compile_fns_nhr(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, ra_tgt: Val, nhr: Val, acc: Val) -> Val {
     if funcs.is_none() {
         cons(cmod, reverse(acc))
     } else {
-        let res = xa_be_a64_compile_fn_with_tgt(head(funcs), fn_lbl_map, data_map, cmod, None, None, ra_tgt);
+        let res = xa_be_a64_compile_fn_with_tgt_sv_nhr(
+            head(funcs),
+            fn_lbl_map,
+            data_map,
+            cmod,
+            None,
+            None,
+            ra_tgt,
+            None,
+            nhr
+        );
         if al_truthy(&(xa_air_err_p(res))) {
             panic!("{}", tail(res));
         } else {
             let pl = tail(res);
             let ir = nth(0, pl);
             let ncmod = xa_be_a64_cmod_reset_code(nth(1, pl));
-            xa_obj_a64_compile_fns(tail(funcs), fn_lbl_map, data_map, ncmod, ra_tgt, cons(ir, acc))
+            xa_obj_a64_compile_fns_nhr(tail(funcs), fn_lbl_map, data_map, ncmod, ra_tgt, nhr, cons(ir, acc))
         }
     }
 }
@@ -936,7 +951,7 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
     let uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0);
     let cmod1 = cmod0;
     let ra_tgt = xa_air_ra_target_a64();
-    let ur = xa_obj_a64_compile_fns(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, None);
+    let ur = xa_obj_a64_compile_fns_nhr(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, xa_be_a64_user_nhr_fns(xa_air_mod_funcs(lmod), cmod1), None);
     let cmod2 = head(ur);
     let u_irs = tail(ur);
     let extra_roots = xa_obj_a64_jit_roots(uses_jit_p, xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for(cmod2, lib_p, has_ffi, bclo_flbls)));

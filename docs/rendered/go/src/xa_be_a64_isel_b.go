@@ -4082,6 +4082,8 @@ func xaBeA64LowerInstOpG6(st any, opstr any, args any, dsts any, dataMap any, lo
 				__th_1 := st
 				__th_2 := xaBeA64LoadOpFprTyped(srcOp, "f32", tx, locMap, vmap, fr, dataMap, __th_1)
 				return xaBeA64StoreFpr(d0Xloc, tx, fr, __th_2)
+			} else if (alEqual(dty, "f64") && alTruthy(xaBeA64F64ImmToFprP(d0Xloc, srcOp))) {
+				return xaBeA64EmitF64ImmToFpr(d0Xloc, srcOp, st)
 			} else if alEqual(dty, "i32") {
 				s1 := xaBeA64MoveOpToXloc(d0Xloc, srcOp, locMap, vmap, fr, nil, dataMap, st)
 				dg := xaBeA64OpGprId(d0Xloc)
