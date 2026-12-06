@@ -2826,7 +2826,14 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/exp_tsdb_hostile_test.aln",
     "tests/exp_tsdb_regress_test.aln",
     "tests/exp_search_test.aln",
-    "tests/exp_search_hostile_test.aln"
+    "tests/exp_search_hostile_test.aln",
+    "tests/exp_geo_test.aln",
+    "tests/exp_geo_hostile_test.aln",
+    "tests/exp_geo_regress_test.aln",
+    "tests/exp_xlsx_test.aln",
+    "tests/exp_xlsx_regress_test.aln",
+    "tests/exp_xlsx_hostile_test.aln",
+    "tests/exp_xlsx_oracle_test.aln"
   ];
   return append(
     srcFs,
@@ -2954,7 +2961,9 @@ function xrtWave1ExpJobs(repo: unknown, envS: unknown, wd: unknown): unknown {
     xrtCmdJob("exp-bpe-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["bpe"]), envS, wd, null),
     xrtCmdJob("exp-audio-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["audio"]), envS, wd, null),
     xrtCmdJob("exp-tsdb-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["tsdb"]), envS, wd, null),
-    xrtCmdJob("exp-search-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["search"]), envS, wd, null)
+    xrtCmdJob("exp-search-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["search"]), envS, wd, null),
+    xrtCmdJob("exp-geo-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["geo"]), envS, wd, null),
+    xrtCmdJob("exp-xlsx-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["xlsx"]), envS, wd, null)
   ];
 }
 

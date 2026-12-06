@@ -228,7 +228,8 @@
              (t 0))))
         (t 0))))
 
-  ;; Copy safe filename bytes, stripping controls, ':', wildcards, quotes, bidi overrides, and collapsing "..".
+  ;; Copy safe filename bytes, stripping controls, ':', wildcards, quotes, bidi overrides, and collapsing "..". A stripped
+  ;; byte keeps the previous-dot state, so ".<NUL>." still collapses to "." instead of re-forming "..".
   (def- sanitize-fn-loop ((s str) (i i64) (n i64) (prev-dot bool) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
@@ -239,7 +240,7 @@
             (cond
               ((or (fx<= b 31) (fx= b 127) (fx= b 34) (fx= b 42) (fx= b 58)
                    (fx= b 59) (fx= b 60) (fx= b 62) (fx= b 63) (fx= b 124))
-               (sanitize-fn-loop s (fx+ i 1) n nil sb))
+               (sanitize-fn-loop s (fx+ i 1) n prev-dot sb))
               ((fx= b 46)
                (if prev-dot
                  (sanitize-fn-loop s (fx+ i 1) n t sb)
@@ -360,7 +361,9 @@
          (err-400 "multipart: Content-Disposition missing name"))
         (t (scan-disp-params val (fx+ semi0 1) n nil nil)))))
 
-  ;; Parse CRLF-separated part headers into (name, filename, content-type), rejecting invalid names and duplicates.
+  ;; Parse CRLF-separated part headers into (name, filename, content-type), rejecting invalid names, duplicates, and any
+  ;; CR/LF/NUL/CTL byte in a value: a bare LF would otherwise hide a second header from this parser while an LF-splitting
+  ;; proxy saw it, and would flow into the part content-type returned to the application.
   (def- parse-part-hdrs-loop ((block str) (pos i64) (n i64) (disp (? str)) (ct (? str))) -> (res/Result (pair (pair str str) str) MultipartErr)
     (if (fx>= pos n)
       (if (null disp)
@@ -382,9 +385,12 @@
         (if (fx<= col 0)
           (err-400 "multipart: malformed part header line")
           (let ((raw-hk (sub line 0 col)))
-            (if (not (wt/valid-header-name-p raw-hk))
-              (err-400 "multipart: invalid part header name")
-              (let ((hk (wt/ascii-lower raw-hk))
+            (cond
+              ((not (wt/valid-header-name-p raw-hk)) (err-400 "multipart: invalid part header name"))
+              ((not (wt/valid-header-val-p (sub line (fx+ col 1) (len line))))
+               (err-400 "multipart: control byte in part header value"))
+              (t
+               (let ((hk (wt/ascii-lower raw-hk))
                     (hv (wt/trim-ows (sub line (fx+ col 1) (len line)))))
                 (cond
                   ((equal hk "content-disposition")
@@ -395,7 +401,7 @@
                    (if (not (null ct))
                      (err-400 "multipart: duplicate Content-Type header")
                      (parse-part-hdrs-loop block next-pos n disp hv)))
-                  (t (parse-part-hdrs-loop block next-pos n disp ct))))))))))
+                  (t (parse-part-hdrs-loop block next-pos n disp ct)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Incremental Streaming Parser (Split-Chunk Safe)
@@ -413,42 +419,63 @@
        (err-400 "multipart: invalid boundary string"))
       (t (res/Ok (make-multipartstream cfg boundary 0 "" 0 0 "" "" "" nil 0 nil)))))
 
-  ;; Advance StatePreamble (0) looking for initial --boundary\r\n or --boundary--.
+  ;; Scan RFC 2046 transport-padding (SP/HTAB, at most 256 bytes) after a delimiter at buf[j..): (1 . k) when CRLF
+  ;; follows and the next part starts at k, (0 . 0) when more input is needed, (3 . 0) when anything else follows.
+  (def- pad-scan ((buf str) (j i64) (n i64) (start i64)) -> (pair i64 i64)
+    (cond
+      ((fx> (fx- j start) 256) (cons 3 0))
+      ((fx>= j n) (cons 0 0))
+      ((or (fx= (byte buf j) 32) (fx= (byte buf j) 9)) (pad-scan buf (fx+ j 1) n start))
+      ((fx= (byte buf j) 13)
+       (cond
+         ((fx>= (fx+ j 1) n) (cons 0 0))
+         ((fx= (byte buf (fx+ j 1)) 10) (cons 1 (fx+ j 2)))
+         (t (cons 3 0))))
+      (t (cons 3 0))))
+
+  ;; Classify the bytes after a "--boundary" ending at after: (1 . k) a part follows at k (optional transport padding
+  ;; then CRLF), (2 . 0) the close delimiter "--", (0 . 0) more input is needed, or (3 . 0) a malformed terminator.
+  (def- delim-tail ((buf str) (after i64) (n i64)) -> (pair i64 i64)
+    (cond
+      ((fx>= after n) (cons 0 0))
+      ((fx= (byte buf after) 45)
+       (cond
+         ((fx>= (fx+ after 1) n) (cons 0 0))
+         ((fx= (byte buf (fx+ after 1)) 45) (cons 2 0))
+         (t (cons 3 0))))
+      (t (pad-scan buf after n after))))
+
+  ;; Apply a delim-tail outcome found in the preamble: enter the first part's headers, finish on the close delimiter,
+  ;; wait for more input, or fail with a 400 naming where the malformed terminator was seen.
+  (def- preamble-step ((st MultipartStream) (tail (pair i64 i64)) (where str))
+    -> (res/Result (pair bool MultipartStream) MultipartErr)
+    (let ((kind (car tail))
+          (buf (multipartstream-buf st)))
+      (cond
+        ((fx= kind 0) (res/Ok (cons nil st)))
+        ((fx= kind 1)
+         (res/Ok (cons t (make-multipartstream (multipartstream-cfg st) (multipartstream-boundary st) 1
+                           (sub buf (cdr tail) (len buf)) (multipartstream-total-bytes st)
+                           (multipartstream-part-count st) "" "" "" nil 0 (multipartstream-parts st)))))
+        ((fx= kind 2)
+         (res/Ok (cons nil (make-multipartstream (multipartstream-cfg st) (multipartstream-boundary st) 3
+                             "" (multipartstream-total-bytes st)
+                             (multipartstream-part-count st) "" "" "" nil 0 (multipartstream-parts st)))))
+        (t (err-400 (cat "multipart: malformed " where " boundary terminator"))))))
+
+  ;; Advance StatePreamble (0) looking for initial --boundary (optional transport padding) CRLF or --boundary--.
   (def- advance-preamble ((st MultipartStream)) -> (res/Result (pair bool MultipartStream) MultipartErr)
     (let* ((buf (multipartstream-buf st))
-           (bnd (multipartstream-boundary st))
-           (dash (cat "--" bnd))
+           (dash (cat "--" (multipartstream-boundary st)))
            (dlen (len dash))
            (n (len buf)))
       (if (and (fx>= n dlen) (string-eq-at buf 0 dash))
-        (cond
-          ((fx< n (fx+ dlen 2)) (res/Ok (cons nil st)))
-          ((string-eq-at buf dlen "\r\n")
-           (res/Ok (cons t (make-multipartstream (multipartstream-cfg st) bnd 1
-                             (sub buf (fx+ dlen 2) n) (multipartstream-total-bytes st)
-                             (multipartstream-part-count st) "" "" "" nil 0 (multipartstream-parts st)))))
-          ((string-eq-at buf dlen "--")
-           (res/Ok (cons nil (make-multipartstream (multipartstream-cfg st) bnd 3
-                               "" (multipartstream-total-bytes st)
-                               (multipartstream-part-count st) "" "" "" nil 0 (multipartstream-parts st)))))
-          (t (err-400 "multipart: malformed initial boundary terminator")))
+        (preamble-step st (delim-tail buf dlen n) "initial")
         (let* ((delim (cat "\r\n" dash))
                (idx (string-find buf delim 0))
                (lim (fx+ (multipartcfg-max-header-bytes (multipartstream-cfg st)) (len delim))))
           (cond
-            ((fx>= idx 0)
-             (let ((after (fx+ idx (len delim))))
-               (cond
-                 ((fx< n (fx+ after 2)) (res/Ok (cons nil st)))
-                 ((string-eq-at buf after "\r\n")
-                  (res/Ok (cons t (make-multipartstream (multipartstream-cfg st) bnd 1
-                                    (sub buf (fx+ after 2) n) (multipartstream-total-bytes st)
-                                    (multipartstream-part-count st) "" "" "" nil 0 (multipartstream-parts st)))))
-                 ((string-eq-at buf after "--")
-                  (res/Ok (cons nil (make-multipartstream (multipartstream-cfg st) bnd 3
-                                      "" (multipartstream-total-bytes st)
-                                      (multipartstream-part-count st) "" "" "" nil 0 (multipartstream-parts st)))))
-                 (t (err-400 "multipart: malformed preamble boundary terminator")))))
+            ((fx>= idx 0) (preamble-step st (delim-tail buf (fx+ idx (len delim)) n) "preamble"))
             ((fx> n lim) (err-400 "multipart: preamble exceeds header limit without boundary"))
             (t (res/Ok (cons nil st))))))))
 
@@ -517,9 +544,9 @@
         ((fx>= idx 0)
          (if (fx> (fx+ (multipartstream-cur-bytes st) idx) max-pb)
            (err-413 "multipart: part body exceeds max-part-bytes")
-           (let ((after (fx+ idx dlen)))
+           (let ((tail (delim-tail buf (fx+ idx dlen) n)))
              (cond
-               ((fx< n (fx+ after 2))
+               ((fx= (car tail) 0)
                 (let ((chunks1 (push-chunk (multipartstream-cur-chunks st) (sub buf 0 idx))))
                   (res/Ok (cons nil (make-multipartstream cfg bnd 2
                                       (sub buf idx n) (multipartstream-total-bytes st)
@@ -528,9 +555,9 @@
                                       (multipartstream-cur-ct st) chunks1
                                       (fx+ (multipartstream-cur-bytes st) idx)
                                       (multipartstream-parts st))))))
-               ((string-eq-at buf after "\r\n")
-                (res/Ok (cons t (finish-part st (sub buf 0 idx) 1 (sub buf (fx+ after 2) n)))))
-               ((string-eq-at buf after "--")
+               ((fx= (car tail) 1)
+                (res/Ok (cons t (finish-part st (sub buf 0 idx) 1 (sub buf (cdr tail) n)))))
+               ((fx= (car tail) 2)
                 (res/Ok (cons nil (finish-part st (sub buf 0 idx) 3 ""))))
                (t (err-400 "multipart: malformed boundary terminator after part"))))))
         ((fx> n dlen)

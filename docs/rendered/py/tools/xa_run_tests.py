@@ -2474,7 +2474,14 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_tsdb_hostile_test.aln",
         "tests/exp_tsdb_regress_test.aln",
         "tests/exp_search_test.aln",
-        "tests/exp_search_hostile_test.aln"
+        "tests/exp_search_hostile_test.aln",
+        "tests/exp_geo_test.aln",
+        "tests/exp_geo_hostile_test.aln",
+        "tests/exp_geo_regress_test.aln",
+        "tests/exp_xlsx_test.aln",
+        "tests/exp_xlsx_regress_test.aln",
+        "tests/exp_xlsx_hostile_test.aln",
+        "tests/exp_xlsx_oracle_test.aln"
     ]
     return append(
         src_fs,
@@ -2608,7 +2615,9 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-bpe-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["bpe"]), env_s, wd, None),
         xrt_cmd_job("exp-audio-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["audio"]), env_s, wd, None),
         xrt_cmd_job("exp-tsdb-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["tsdb"]), env_s, wd, None),
-        xrt_cmd_job("exp-search-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["search"]), env_s, wd, None)
+        xrt_cmd_job("exp-search-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["search"]), env_s, wd, None),
+        xrt_cmd_job("exp-geo-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["geo"]), env_s, wd, None),
+        xrt_cmd_job("exp-xlsx-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["xlsx"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
