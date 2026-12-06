@@ -1457,14 +1457,16 @@
 ;; inductive's deriving clause or a structure field does, unless it is a constructor name right after `|` or a dotted
 ;; name: no constructor of an earlier inductive declaration can follow it. `namespace` (grind's `instantiate
 ;; [namespace X]`), `open` and `set_option` (also tactics and terms), `private` (`x := private e`), `local`/`scoped`
-;; and `where` all occur inside declarations, so they are not on this list.
+;; and `where` all occur inside declarations, so they are not on this list. The section commands `recall` and `omit`
+;; are on it, so a field list or `where` block ends at either (opus1-rev-r59 LOW-2: the binder `id` that `omit a`
+;; continued with on the next line was read as a field shadowing core `id`).
 (def rv-command-only-kw-p (tok)
   (or (equal tok "theorem") (equal tok "def") (equal tok "abbrev") (equal tok "instance")
       (equal tok "example") (equal tok "structure") (equal tok "class") (equal tok "axiom")
       (equal tok "opaque") (equal tok "section") (equal tok "end") (equal tok "mutual")
       (equal tok "import") (equal tok "macro") (equal tok "notation") (equal tok "universe")
       (equal tok "variable") (equal tok "attribute") (equal tok "export") (equal tok "deriving")
-      (equal tok "protected") (equal tok "noncomputable") (equal tok "recall")))
+      (equal tok "protected") (equal tok "noncomputable") (equal tok "recall") (equal tok "omit")))
 
 ;; True when tok ends a header or block lookahead: a command-only keyword or an `inductive` / `coinductive`
 ;; command, the only keywords that can never continue a type header, a `where` block or a `let rec` block. `open`,
@@ -2920,8 +2922,8 @@
          (if (rv-lean-kw-p (sub code q ed)) t (rv-field-entry-head-p code ed n))))
       (t nil))))
 
-;; True when a `::` starts at q: the separator of Lean 4.36.0's `structCtor`, never a token a field list's own
-;; grammar produces anywhere else.
+;; True when a `::` starts at q: the separator of Lean 4.36.0's `structCtor`, or inside a term the `List.cons`
+;; operator, which never starts a field (rv-field-ctor-end tells the two apart).
 (def rv-dcolon-at-p (code q n)
   (and (fx< (fx+ q 1) n) (fx= (byte code q) 58) (fx= (byte code (fx+ q 1)) 58)))
 
@@ -3077,20 +3079,18 @@
                (and (fx= c 62) (or (fx= b 61) (fx= b 45)))
                (and (fx>= q 2) (fx= (byte code (fx- q 2)) 226) (fx= b 134) (or (fx= c 146) (fx= c 166))))))))
 
-;; Index of the first byte of the line holding p.
-(def rv-field-line-start (code p)
-  (if (or (fx<= p 0) (fx= (byte code (fx- p 1)) 10)) p (rv-field-line-start code (fx- p 1))))
-
 ;; True when tok is a field modifier: one that only precedes a field's own name, so it never ends the field head.
 (def rv-field-mod-kw-p (tok)
   (or (equal tok "private") (equal tok "public") (rv-decl-modifier-p tok)))
 
-;; True when tok is a Lean 4.36.0 term keyword that owns the `:` written after it (`if h : p`, `fun x : T`, `let y :
-;; T := e`, `match h : f x with`), so a `:` following it on the line marks no new field.
+;; True when tok is a Lean 4.36.0 term keyword whose binder header owns the `:` written in it (`fun x : T =>`, `if h :
+;; p then`, `let y : T := e;`, `have h : p := e;`, `match h : f x with`, `show T from`, `suffices h : p from`), the
+;; `letDecl` variants `letI`, `haveI`, `let_delayed`, `let_tmp` and `let_fun` included (opus1-rev-r59 LOW-1: `a : Nat
+;; := letI x : Nat := 0; x` was rejected as a second field). The header ends at the first rv-field-header-end-len
+;; token, `then`, `with` or `from` (rv-field-word-state).
 (def rv-field-binder-kw-p (tok)
-  (or (equal tok "if") (equal tok "let") (equal tok "have") (equal tok "fun") (equal tok "show")
-      (equal tok "suffices") (equal tok "match") (equal tok "calc") (equal tok "forall") (equal tok "exists")
-      (equal tok "by") (equal tok "do") (equal tok "from") (equal tok "with")))
+  (member tok (list "fun" "if" "let" "have" "letI" "haveI" "let_delayed" "let_tmp" "let_fun" "show" "suffices"
+                    "match")))
 
 ;; Byte length of a Lean 4.36.0 binder symbol at p that owns the `:` after it (`λ`, `∀`, `∃`, `Σ`, `Π`, `∑`, `∏`,
 ;; `⨆`, `⨅`, `⋂`, `⋃`), else 0. None of them is an identifier character (`isLetterLike` excludes `λ`, `Σ` and `Π`).
@@ -3104,53 +3104,55 @@
           l
           0)))))
 
-;; Walk the bytes of one line of a structure or class field list from i up to p, tracking bracket depth, and return
-;; the field state there: 0 at a field head (only the `where` that opened the list, a `structCtor` `::`, an `@[...]`
-;; attribute or this field's own modifiers have been read), 1 inside the field's name and binders, 2 after the
-;; field's own `:` or `:=`, and 3 after a binder keyword or symbol, which owns every `:` left on the line.
-(def rv-field-line-state-loop (code i p n depth st)
-  (if (fx>= i p)
-    st
-    (let ((c (byte code i)))
-      (cond
-        ((or (fx= c 40) (fx= c 91) (fx= c 123)) (rv-field-line-state-loop code (fx+ i 1) p n (fx+ depth 1) st))
-        ((or (fx= c 41) (fx= c 93) (fx= c 125))
-         (rv-field-line-state-loop code (fx+ i 1) p n (if (fx> depth 0) (fx- depth 1) 0) st))
-        ((rv-utf8-brace-open-p code i n) (rv-field-line-state-loop code (fx+ i 3) p n (fx+ depth 1) st))
-        ((rv-utf8-brace-close-p code i n)
-         (rv-field-line-state-loop code (fx+ i 3) p n (if (fx> depth 0) (fx- depth 1) 0) st))
-        ((fx> depth 0) (rv-field-line-state-loop code (fx+ i 1) p n depth st))
-        ((fx= c 58)
-         (let ((c1 (if (fx< (fx+ i 1) n) (byte code (fx+ i 1)) 0)))
-           (cond
-             ((fx= c1 58) (rv-field-line-state-loop code (fx+ i 2) p n 0 0))
-             ((fx= c1 61) (rv-field-line-state-loop code (fx+ i 2) p n 0 (if (fx= st 3) 3 2)))
-             (t (rv-field-line-state-loop code (fx+ i 1) p n 0 (if (fx= st 3) 3 2))))))
-        ((fx= c 59) (rv-field-line-state-loop code (fx+ i 1) p n 0 0))
-        ((rv-digit-p c)
-         (rv-field-line-state-loop code (rv-scan-lean-numeral code i n) p n 0 (if (fx= st 0) 1 st)))
-        ((fx> (rv-field-binder-sym-len code i n) 0)
-         (rv-field-line-state-loop code (fx+ i (rv-field-binder-sym-len code i n)) p n 0 3))
-        ((fx> (rv-lean-id-first-len code i n) 0)
-         (let* ((ed (rv-lean-ident-end code i n))
-                (tok (sub code i ed)))
-           (cond
-             ((equal tok "where") (rv-field-line-state-loop code ed p n 0 0))
-             ((rv-field-mod-kw-p tok) (rv-field-line-state-loop code ed p n 0 st))
-             ((rv-field-binder-kw-p tok) (rv-field-line-state-loop code ed p n 0 3))
-             (t (rv-field-line-state-loop code ed p n 0 (if (fx= st 0) 1 st))))))
-        (t (rv-field-line-state-loop code (fx+ i 1) p n depth st))))))
+;; Field state (see rv-scan-field-rest) after the word tok at bracket depth 0 of a field list: a binder keyword opens
+;; its header (3, and 4 for the quantifiers `forall` / `exists`, whose header also ends at `,`), `then`, `with` and
+;; `from` end any header (2), a modifier keeps the state (only a head prefix may hold one: rv-field-token-reason), and
+;; any other word names the field at a head (1) and leaves every other state as it is.
+(def rv-field-word-state (tok fst)
+  (cond
+    ((rv-field-binder-kw-p tok) 3)
+    ((or (equal tok "forall") (equal tok "exists")) 4)
+    ((or (equal tok "then") (equal tok "with") (equal tok "from")) 2)
+    ((rv-field-mod-kw-p tok) fst)
+    ((fx= fst 0) 1)
+    (t fst)))
 
-;; Field state of p's line at p (rv-field-line-state-loop), read from the line's first byte.
-(def rv-field-line-state (code p n)
-  (rv-field-line-state-loop code (rv-field-line-start code p) p n 0 0))
+;; Field state after a symbol, numeral, literal stand-in or dot at bracket depth 0 of a field list (comma: the token
+;; is a `,`). None of them starts or names a field, so a head or a field name turns into a term (2: `0 :: []`, `;
+;; ⟨⟩`, `.where`, an operator-led continuation line, opus1-rev-r59 CRIT-1); a `,` ends a quantifier header (4), and
+;; any other binder header keeps owning its `:` (`fun ⟨a, b⟩ : T =>`, `match h : x, h' : y with`).
+(def rv-field-term-state (fst comma)
+  (cond
+    ((fx< fst 2) 2)
+    ((and comma (fx= fst 4)) 2)
+    (t fst)))
 
-;; True when p sits at a field head: nothing precedes it on its line but the `where` that opened the field list,
-;; a `structCtor` `::`, an `@[...]` attribute and this field's own modifiers. A doc comment, attribute or modifier
-;; elsewhere on the line starts a NEW field (opus1-rev-r55 CRIT-1), while `structure S where private a : Nat` and
-;; stacked modifiers such as `private nonrec a : Nat` are valid Lean 4.36.0 (opus1-rev-r57 LOW-2).
-(def rv-field-head-pos-p (code p n)
-  (fx= (rv-field-line-state code p n) 0))
+;; Byte length of a token at p that ends every binder header holding it in valid Lean 4.36.0, after which the field
+;; state is 2: `=>` and `↦` (`fun`, `λ`, match alternatives), `:=` (`let`, `have` and their variants, and a field's
+;; own default), a standalone `|` (`let f : T | alt`) and `;` (a `let` body; never a field separator: Lean's
+;; `structFields` is `manyIndent`, opus1-rev-r59 LOW-2); else 0.
+(def rv-field-header-end-len (code p n)
+  (let ((c (byte code p))
+        (c1 (if (fx< (fx+ p 1) n) (byte code (fx+ p 1)) 0)))
+    (cond
+      ((and (fx= c 61) (fx= c1 62)) 2)
+      ((and (fx= c 58) (fx= c1 61)) 2)
+      ((and (fx= c 226) (fx= c1 134) (fx< (fx+ p 2) n) (fx= (byte code (fx+ p 2)) 166)) 3)
+      ((and (fx= c 124) (fx= (rv-bar-op-len code p n) 0)) 1)
+      ((fx= c 59) 1)
+      (t 0))))
+
+;; End of the `::` of the field list's `structCtor`, which Lean 4.36.0 accepts only right after `where` (`[mods] mk
+;; [binders] ::`, across line breaks), or -1. It is the one `::` after which a new field head starts inside a line;
+;; every later `::` is `List.cons` (opus1-rev-r59 CRIT-1: `a : List Nat := 0 :: [] private Foo : Type` read that
+;; `::` as a head and declared `Foo` unchecked, live with no axioms).
+(def rv-field-ctor-end (code p0 n)
+  (let* ((q (rv-where-skip-mods code p0 n))
+         (ed (rv-lean-name-end code q n)))
+    (cond
+      ((rv-dcolon-at-p code q n) (fx+ q 2))
+      ((or (fx<= ed q) (rv-lean-kw-p (sub code q ed))) -1)
+      (t (rv-ctor-dcolon-end code ed n)))))
 
 ;; Byte length of a Lean 4.36.0 term parser below `maxPrec` that is written as an operator rather than a keyword and
 ;; ends on its own last token, so `Term.app` cannot take the next identifier as an argument and `structFields` reads
@@ -3168,38 +3170,44 @@
       (t 0))))
 
 ;; Rejection message for the token at p, at bracket depth 0 of a structure or class field list (docs: the keep-docs
-;; copy of code, or ""), or nil. Lean 4.36.0's `structFields` is `manyIndent` with no separator, so a field starts
-;; wherever the previous field's type or default ends, on the same line too (opus1-rev-r55 CRIT-1): after a `/--` doc
-;; comment, an `@[...]` block or a field modifier (`private`, `public`, `protected`, `noncomputable`, `nonrec`), each of
-;; which ends a term, and inside a `by` tactic block or a `do` block (with the `for` / `try` / `unless` do-terms), which
-;; Lean ends at any token that is no tactic or `do` element (`by trivial Foo : Type`, `by\n simp Foo : Type`, `do for
-;; _ in l do break Foo : Type`). So a doc comment, attribute or modifier is accepted only at a field head
-;; (rv-field-head-pos-p), and no tactic or `do` block may sit at depth 0 of a field list (none of the audited proofs
-;; has one; a proof obligation belongs in a theorem, and a parenthesized `(by ...)` default still works).
-;; An enumeration of all 285 `term` kinds of `Init` + `Std` on Lean 4.36.0 adds every remaining parser below
-;; `Term.app`'s `leadPrec` that ends on a closed token, so the identifier after it starts a field instead of
-;; becoming an argument: `nat_lit <num>`, `eval_prec <prec>`, `eval_prio <prio>`, `println! <str>` and the operators
-;; of rv-field-lowprec-op-len (opus1-rev-r57 CRIT-2, 30/30 live 0-axiom bypasses). A second depth-0 `:` on a line
-;; whose field already has its type or default is the structural signature of such a field, whatever parser ended
-;; before it, so it is rejected too (defense in depth against any future low-precedence term parser).
-(def rv-field-token-reason (code docs p n)
+;; copy of code; fst and hd: the field state and head-prefix end of rv-scan-field-rest), or nil. Lean 4.36.0's
+;; `structFields` is `manyIndent` with no separator, so a field starts wherever the previous field's type or default
+;; ends, on the same line too (opus1-rev-r55 CRIT-1): after a `/--` doc comment, an `@[...]` block or a field modifier
+;; (`private`, `public`, `protected`, `noncomputable`, `nonrec`), each of which ends a term, and inside a `by` tactic
+;; block or a `do` block (with the `for` / `try` / `unless` do-terms), which Lean ends at any token that is no tactic
+;; or `do` element. So a doc comment, attribute or modifier is accepted only in a head prefix (p < hd), which starts
+;; only where rv-scan-field-rest checks a new field, and no tactic or `do` block may sit at depth 0 of a field list
+;; (none of the audited proofs has one; a parenthesized `(by ...)` default still works). An enumeration of all 285
+;; `term` kinds of `Init` + `Std` on Lean 4.36.0 (171 `syntax` descriptors, 114 builtin parsers) finds these parsers
+;; below `Term.app`'s `maxPrec` that end on a closed token, so the identifier or group after them starts a field
+;; instead of becoming an argument: `nat_lit <num>`, `eval_prec <prec>`, `eval_prio <prio>`, `println! <str>`, the
+;; operators of rv-field-lowprec-op-len (opus1-rev-r57 CRIT-2) and `xs[i]'h` (`Init/GetElem.lean`, opus1-rev-r59
+;; CRIT-2, rejected at its `]'`); `unreachable!`, `Macro.trace[...]`, `by?` and `by_elab` are forbidden words, and
+;; `x |>.` fails to elaborate. A second depth-0 `:` while the field already has its type or default (fst 2) is the
+;; structural signature of such a field, whatever parser ended before it, so it is rejected too.
+(def rv-field-token-reason (code docs p n fst hd)
   (let ((c (byte code p)))
     (cond
       ((and (fx= c 32) (fx< p (len docs)) (fx= (byte docs p) 34))
-       (if (rv-field-head-pos-p code p n)
+       (if (fx< p hd)
          nil
-         "a '/--' doc comment after other code on its line inside a structure or class field list (Lean starts a new, unchecked field right after it)"))
+         (cat "a '/--' doc comment after other code inside a structure or class field list (after a field's name,"
+              " type or default, or on a line continuing a term: Lean starts a new, unchecked field right after it)")))
       ((and (fx= c 64) (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 91))
-       (if (rv-field-head-pos-p code p n)
+       (if (fx< p hd)
          nil
-         "an '@[...]' attribute after other code on its line inside a structure or class field list (Lean starts a new, unchecked field there)"))
-      ((and (fx= c 58) (not (rv-dcolon-at-p code p n))
+         (cat "an '@[...]' attribute after other code inside a structure or class field list (after a field's name,"
+              " type or default, or on a line continuing a term: Lean starts a new, unchecked field there)")))
+      ((and (fx= c 58) (fx= fst 2) (not (rv-dcolon-at-p code p n))
             (not (and (fx> p 0) (fx= (byte code (fx- p 1)) 58)))
-            (not (and (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 61)))
-            (fx= (rv-field-line-state code p n) 2))
-       (cat "a second ':' on a line of a structure or class field list whose field already has its type or default:"
+            (not (and (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 61))))
+       (cat "a second ':' in a structure or class field list whose field already has its type or default:"
             " Lean 4.36.0 starts a new, unchecked field wherever the term before it ends (parenthesize the type or"
             " default, or write the next field on its own line)"))
+      ((and (fx= c 39) (fx> p 0) (fx= (byte code (fx- p 1)) 93))
+       (cat "the ']'' of 'xs[i]'h' (Init/GetElem.lean) at depth 0 of a structure or class field list: Lean 4.36.0"
+            " parses it below 'Term.app' precedence and ends it on its own last token, so a field written right after"
+            " it goes unchecked (parenthesize the type or default)"))
       ((fx> (rv-field-lowprec-op-len code p n) 0)
        (cat "the '" (sub code p (fx+ p (rv-field-lowprec-op-len code p n))) "' term operator at depth 0 of a"
             " structure or class field list: Lean 4.36.0 parses it below 'Term.app' precedence and ends it on its own"
@@ -3215,9 +3223,9 @@
             (cat "a '" tok "' term at depth 0 of a structure or class field list: Lean 4.36.0 parses it below"
                  " 'Term.app' precedence and ends it on its own last token, so a field written right after it goes"
                  " unchecked (parenthesize the type or default)"))
-           ((and (rv-field-mod-kw-p tok) (not (rv-field-head-pos-p code p n)))
-            (cat "a '" tok "' modifier after other code on its line inside a structure or class field list (Lean starts"
-                 " a new, unchecked field there)"))
+           ((and (rv-field-mod-kw-p tok) (not (fx< p hd)))
+            (cat "a '" tok "' modifier after other code inside a structure or class field list (after a field's name,"
+                 " type or default, or on a line continuing a term: Lean starts a new, unchecked field there)"))
            (t nil))))
       (t nil))))
 
@@ -3236,79 +3244,185 @@
 (def rv-group-open-len (code p n)
   (if (rv-utf8-brace-open-p code p n) 3 1))
 
-;; True when the group at p opens a NEW structure or class field after the previous field's own type or default on
-;; the same line: Lean 4.36.0's `structFields` starts a field wherever the one before it ended, so whatever term
-;; parser ended there, `{Foo : Type}`, `[False : Prop]` and `⦃Foo : Type⦄` declare fields (opus1-rev-r57 CRIT-2
-;; defense in depth; an explicit `(...)` group is left out because a parenthesized type ascription is an ordinary
-;; term). Only a group whose head is `<names> :` is such a binder.
+;; True when the group at p, met while the field before it already has its type or default (field state 2), opens a
+;; NEW structure or class field: Lean 4.36.0's `structFields` starts a field wherever the one before it ended, so
+;; whatever term parser ended there, `{Foo : Type}`, `[False : Prop]` and `⦃Foo : Type⦄` declare fields (opus1-rev-r57
+;; CRIT-2 defense in depth; an explicit `(...)` group is left out because a parenthesized type ascription is an
+;; ordinary term). Only a group whose head is `<names> :` is such a binder.
 (def rv-new-field-group-p (code p n)
   (and (or (fx= (byte code p) 123) (fx= (byte code p) 91) (rv-utf8-brace-open-p code p n))
-       (fx= (rv-field-line-state code p n) 2)
        (rv-group-binder-head-p code (rv-skip-ws code (fx+ p (rv-group-open-len code p n)) n) n nil)))
 
 ;; Scan subsequent entries of a `where` (or comma-separated mutual `let rec`) block at bracket depth 0 up to the
-;; next top-level command, rejecting any field or helper shadowing a core Lean symbol. Every line is an entry
-;; candidate (stripped code keeps no column Lean measures), except a line right after a token Lean must continue with
-;; a term (rv-dangling-before-p), which holds a value, body or step and never a new entry; the line after a `by` is a
-;; candidate too. In a field list, an implicit, instance or strict-implicit binder group written after a field's own
-;; type or default declares the next field, so its names are checked and recorded like any other field's
-;; (rv-new-field-group-p). Returns ('ok . names) with the entry names declared so far prepended to acc, or ('err . msg).
-(def rv-scan-where-rest (code p n comps depth kw sep-comma acc docs)
+;; next top-level command, rejecting any helper or instance field shadowing a core Lean symbol. Every line is an entry
+;; candidate (stripped code keeps no column Lean measures), and so is the code after a `;` (`whereDecls` and
+;; `whereStructInst` are `sepByIndent ... "; "`), except a line right after a token Lean must continue with a term
+;; (rv-dangling-before-p), which holds a value, body or step and never a new entry; the line after a `by` is a
+;; candidate too. A structure or class field list is scanned by rv-scan-field-rest instead. Returns ('ok . names) with
+;; the entry names declared so far prepended to acc, or ('err . msg).
+(def rv-scan-where-rest (code p n comps depth kw sep-comma acc)
   (if (fx>= p n)
     (cons 'ok acc)
-    (let* ((c (byte code p))
-           (bad (if (and (fx= depth 0) (equal kw "field")) (rv-field-token-reason code docs p n) nil)))
+    (let ((c (byte code p)))
       (cond
-        ((not (null bad)) (cons 'err (cat "forbidden " bad)))
-        ((and (fx= depth 0) (equal kw "field") (rv-new-field-group-p code p n))
-         (let ((chk (rv-check-group-names code (rv-skip-ws code (fx+ p (rv-group-open-len code p n)) n) n comps kw nil))
-               (ge (rv-bracket-group-end code p n 0)))
-           (if (not (eq (car chk) 'ok))
-             chk
-             (rv-scan-where-rest code (if (fx< ge 0) n ge) n comps 0 kw sep-comma (append (cdr chk) acc) docs))))
         ((or (fx= c 40) (fx= c 91) (fx= c 123))
-         (rv-scan-where-rest code (fx+ p 1) n comps (fx+ depth 1) kw sep-comma acc docs))
+         (rv-scan-where-rest code (fx+ p 1) n comps (fx+ depth 1) kw sep-comma acc))
         ((or (fx= c 41) (fx= c 93) (fx= c 125))
          (if (fx<= depth 0)
            (cons 'ok acc)
-           (rv-scan-where-rest code (fx+ p 1) n comps (fx- depth 1) kw sep-comma acc docs)))
+           (rv-scan-where-rest code (fx+ p 1) n comps (fx- depth 1) kw sep-comma acc)))
         ((rv-utf8-brace-open-p code p n)
-         (rv-scan-where-rest code (fx+ p 3) n comps (fx+ depth 1) kw sep-comma acc docs))
+         (rv-scan-where-rest code (fx+ p 3) n comps (fx+ depth 1) kw sep-comma acc))
         ((rv-utf8-brace-close-p code p n)
          (if (fx<= depth 0)
            (cons 'ok acc)
-           (rv-scan-where-rest code (fx+ p 3) n comps (fx- depth 1) kw sep-comma acc docs)))
+           (rv-scan-where-rest code (fx+ p 3) n comps (fx- depth 1) kw sep-comma acc)))
         ((and (fx= depth 0)
               (or (fx= c 10) (fx= c 59) (and sep-comma (fx= c 44))))
          (let ((q (if (fx= c 10) (rv-skip-htab code (fx+ p 1) n) (rv-skip-ws code (fx+ p 1) n))))
            (cond
              ((fx>= q n) (cons 'ok acc))
-             ((fx= (byte code q) 10) (rv-scan-where-rest code q n comps 0 kw sep-comma acc docs))
+             ((fx= (byte code q) 10) (rv-scan-where-rest code q n comps 0 kw sep-comma acc))
              ((rv-where-stop-at-p code q n) (cons 'ok acc))
-             ((and (fx= c 10) (rv-dangling-before-p code p)) (rv-scan-where-rest code q n comps 0 kw sep-comma acc docs))
+             ((and (fx= c 10) (rv-dangling-before-p code p)) (rv-scan-where-rest code q n comps 0 kw sep-comma acc))
              (t
               (let ((chk (rv-check-one-where-entry code q n comps kw)))
                 (if (not (eq (car chk) 'ok))
                   chk
-                  (rv-scan-where-rest code q n comps 0 kw sep-comma (append (cdr chk) acc) docs)))))))
+                  (rv-scan-where-rest code q n comps 0 kw sep-comma (append (cdr chk) acc))))))))
         ((rv-digit-p c)
-         (rv-scan-where-rest code (rv-scan-lean-numeral code p n) n comps depth kw sep-comma acc docs))
+         (rv-scan-where-rest code (rv-scan-lean-numeral code p n) n comps depth kw sep-comma acc))
         ((fx= c 46)
          (let ((de (rv-scan-dots code p n)))
            (if (and (fx= (fxmod (fx- de p) 3) 1) (fx> (rv-lean-id-first-len code de n) 0))
-             (rv-scan-where-rest code (rv-lean-ident-end code de n) n comps depth kw sep-comma acc docs)
-             (rv-scan-where-rest code de n comps depth kw sep-comma acc docs))))
+             (rv-scan-where-rest code (rv-lean-ident-end code de n) n comps depth kw sep-comma acc)
+             (rv-scan-where-rest code de n comps depth kw sep-comma acc))))
         ((fx> (rv-lean-id-first-len code p n) 0)
          (let ((ed (rv-lean-ident-end code p n)))
            (if (and (fx= depth 0) (rv-where-stop-at-p code p n))
              (cons 'ok acc)
-             (rv-scan-where-rest code ed n comps depth kw sep-comma acc docs))))
-        (t (rv-scan-where-rest code (fx+ p 1) n comps depth kw sep-comma acc docs))))))
+             (rv-scan-where-rest code ed n comps depth kw sep-comma acc))))
+        (t (rv-scan-where-rest code (fx+ p 1) n comps depth kw sep-comma acc))))))
+
+;; Scan a structure or class field list from p up to the next top-level command, rejecting any field shadowing a core
+;; Lean symbol and every place where Lean 4.36.0 would start a field this scan does not check. Threaded state: depth
+;; (bracket depth); fst, the field state at depth 0: 0 at a field head, 1 in the field's name and binders, 2 in its
+;; type or default (or any term the scan cannot place), 3 or 4 in a binder header that owns its `:`
+;; (rv-field-word-state); hd, the end of the current head prefix (the whitespace, `/--` doc comments, `@[...]`
+;; attributes and modifiers rv-where-skip-mods skips from where the head starts; only there may a doc comment,
+;; attribute or modifier stand, rv-field-token-reason); hg, t while the open depth-1 group started at a head (a binder
+;; group field, after whose closer a new field may follow: rv-check-field-groups checked it); and ce, the end of the
+;; `structCtor` `::` (rv-field-ctor-end). A head starts after `where`, at that `::`, after a head group's closer and at
+;; a checked line break (rv-scan-field-newline), and nowhere else: not after `List.cons` `::`, `;`, `.where`, a bracket
+;; closer or on a line that continues a term (opus1-rev-r59 CRIT-1, 30/30 live 0-axiom bypasses). Returns ('ok .
+;; names) with the field names declared so far prepended to acc, or ('err . msg).
+(def rv-scan-field-rest (code p n comps depth fst hd hg ce acc docs)
+  (if (fx>= p n)
+    (cons 'ok acc)
+    (let* ((c (byte code p))
+           (bad (if (fx= depth 0) (rv-field-token-reason code docs p n fst hd) nil)))
+      (cond
+        ((not (null bad)) (cons 'err (cat "forbidden " bad)))
+        ((fx> depth 0) (rv-scan-field-nested code p n comps depth fst hd hg ce acc docs))
+        ((fx= c 10) (rv-scan-field-newline code p n comps fst ce acc docs))
+        ((fx= p (fx- ce 2)) (rv-scan-field-rest code ce n comps 0 0 (rv-where-skip-mods code ce n) nil ce acc docs))
+        ((and (fx= fst 2) (rv-new-field-group-p code p n))
+         (let ((chk (rv-check-group-names code (rv-skip-ws code (fx+ p (rv-group-open-len code p n)) n) n comps
+                                          "field" nil))
+               (ge (rv-bracket-group-end code p n 0)))
+           (if (not (eq (car chk) 'ok))
+             chk
+             (rv-scan-field-rest code (if (fx< ge 0) n ge) n comps 0 2 hd nil ce (append (cdr chk) acc) docs))))
+        ((or (fx= c 40) (fx= c 91) (fx= c 123))
+         (rv-scan-field-rest code (fx+ p 1) n comps 1 fst hd (fx= fst 0) ce acc docs))
+        ((rv-utf8-brace-open-p code p n)
+         (rv-scan-field-rest code (fx+ p 3) n comps 1 (if (fx= fst 0) 1 fst) hd nil ce acc docs))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125) (rv-utf8-brace-close-p code p n)) (cons 'ok acc))
+        ((and (fx= c 64) (fx< p hd) (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 91))
+         (let ((rb (bytes-find-byte code (fx+ p 2) 93)))
+           (rv-scan-field-rest code (if (fx< rb 0) n (fx+ rb 1)) n comps 0 fst hd nil ce acc docs)))
+        (t (rv-scan-field-token code p n comps fst hd ce acc docs))))))
+
+;; Advance rv-scan-field-rest at bracket depth > 0, where no field starts. The closer back to depth 0 ends the group:
+;; after a head group (hg: a field `(a : Nat)`, `{a : Nat}` or `[inst : C]`) a new field may follow on the same line,
+;; so a new head starts there; after any other group the field state stays as it was before the group.
+(def rv-scan-field-nested (code p n comps depth fst hd hg ce acc docs)
+  (let ((c (byte code p)))
+    (cond
+      ((or (fx= c 40) (fx= c 91) (fx= c 123) (rv-utf8-brace-open-p code p n))
+       (rv-scan-field-rest code (fx+ p (if (fx< c 128) 1 3)) n comps (fx+ depth 1) fst hd hg ce acc docs))
+      ((or (fx= c 41) (fx= c 93) (fx= c 125) (rv-utf8-brace-close-p code p n))
+       (let ((q (fx+ p (if (fx< c 128) 1 3))))
+         (cond
+           ((fx> depth 1) (rv-scan-field-rest code q n comps (fx- depth 1) fst hd hg ce acc docs))
+           (hg (rv-scan-field-rest code q n comps 0 0 (rv-where-skip-mods code q n) nil ce acc docs))
+           (t (rv-scan-field-rest code q n comps 0 fst hd nil ce acc docs)))))
+      ((rv-digit-p c) (rv-scan-field-rest code (rv-scan-lean-numeral code p n) n comps depth fst hd hg ce acc docs))
+      ((fx> (rv-lean-id-first-len code p n) 0)
+       (rv-scan-field-rest code (rv-lean-ident-end code p n) n comps depth fst hd hg ce acc docs))
+      (t (rv-scan-field-rest code (fx+ p 1) n comps depth fst hd hg ce acc docs)))))
+
+;; Handle the line break at p (bracket depth 0) of a field list. The next line holds a field candidate, checked by
+;; rv-check-one-where-entry with a new head there, unless the block ends or the line continues a token Lean must
+;; continue with a term (rv-dangling-before-p): there the field state carries over and no head starts (opus1-rev-r59
+;; CRIT-1: the line `(0) private Foo : Type` after `a : Nat :=` declared `Foo` unchecked).
+(def rv-scan-field-newline (code p n comps fst ce acc docs)
+  (let ((q (rv-skip-htab code (fx+ p 1) n)))
+    (cond
+      ((fx>= q n) (cons 'ok acc))
+      ((fx= (byte code q) 10) (rv-scan-field-newline code q n comps fst ce acc docs))
+      ((rv-where-stop-at-p code q n) (cons 'ok acc))
+      ((rv-dangling-before-p code p) (rv-scan-field-rest code q n comps 0 fst -1 nil ce acc docs))
+      (t
+       (let ((chk (rv-check-one-where-entry code q n comps "field")))
+         (if (not (eq (car chk) 'ok))
+           chk
+           (rv-scan-field-rest code q n comps 0 0 (rv-where-skip-mods code q n) nil ce (append (cdr chk) acc)
+                               docs)))))))
+
+;; Advance rv-scan-field-rest over one token at bracket depth 0 of a field list that rv-field-token-reason cleared,
+;; updating the field state: a command keyword ends the block, a word goes through rv-field-word-state, a `:` gives
+;; the field its type (2) unless a binder header owns it, a header-ending token (rv-field-header-end-len) leaves 2, a
+;; binder symbol opens its header (`λ` 3, a quantifier 4), and every other token (a `List.cons` `::`, an operator, a
+;; numeral, a dot-identifier such as `.where`) goes through rv-field-term-state.
+(def rv-scan-field-token (code p n comps fst hd ce acc docs)
+  (let ((c (byte code p))
+        (bar (rv-bar-op-len code p n))
+        (hel (rv-field-header-end-len code p n))
+        (bsl (rv-field-binder-sym-len code p n)))
+    (cond
+      ((fx> (rv-lean-id-first-len code p n) 0)
+       (let ((ed (rv-lean-ident-end code p n)))
+         (if (rv-where-stop-at-p code p n)
+           (cons 'ok acc)
+           (rv-scan-field-rest code ed n comps 0 (rv-field-word-state (sub code p ed) fst) hd nil ce acc docs))))
+      ((rv-dcolon-at-p code p n)
+       (rv-scan-field-rest code (fx+ p 2) n comps 0 (rv-field-term-state fst nil) hd nil ce acc docs))
+      ((fx> hel 0) (rv-scan-field-rest code (fx+ p hel) n comps 0 2 hd nil ce acc docs))
+      ((fx= c 58) (rv-scan-field-rest code (fx+ p 1) n comps 0 (if (fx< fst 2) 2 fst) hd nil ce acc docs))
+      ((fx> bsl 0)
+       (rv-scan-field-rest code (fx+ p bsl) n comps 0 (if (fx= (rv-utf8-decode code p n) 955) 3 4) hd nil ce acc docs))
+      ((fx> bar 0) (rv-scan-field-rest code (fx+ p bar) n comps 0 (rv-field-term-state fst nil) hd nil ce acc docs))
+      ((rv-digit-p c)
+       (rv-scan-field-rest code (rv-scan-lean-numeral code p n) n comps 0 (rv-field-term-state fst nil) hd nil ce acc
+                           docs))
+      ((fx= c 46)
+       (let* ((de (rv-scan-dots code p n))
+              (ed (if (and (fx= (fxmod (fx- de p) 3) 1) (fx> (rv-lean-id-first-len code de n) 0))
+                    (rv-lean-ident-end code de n)
+                    de)))
+         (rv-scan-field-rest code ed n comps 0 (rv-field-term-state fst nil) hd nil ce acc docs)))
+      ((rv-ws-p c) (rv-scan-field-rest code (fx+ p 1) n comps 0 fst hd nil ce acc docs))
+      (t
+       (let ((l (rv-utf8-char-len code p n)))
+         (rv-scan-field-rest code (fx+ p (if (fx> l 1) l 1)) n comps 0 (rv-field-term-state fst (fx= c 44)) hd nil ce
+                             acc docs))))))
 
 ;; Validate all field/helper declaration names inside a `where` block (outside inductive constructor lists) via
 ;; pure lookahead, record each name declared there in dmaps slot 3 (every helper, field and structure-instance entry,
 ;; since Lean declares `<owner>.<name>` for the first two), then resume scanning right after `where`. The `where` of a
-;; structure or class (the dmaps owner) lists fields, whose binder groups are checked too (kw "field").
+;; structure or class (the dmaps owner) lists fields (kw "field"), scanned by rv-scan-field-rest from a head at the
+;; first field with its `structCtor` `::` located once.
 (def rv-scan-where (code i n st ind pub prv aud dmaps)
   (if (not (null ind))
     (rv-scan-decls-loop code i n st nil ind pub prv aud dmaps)
@@ -3316,12 +3430,14 @@
            (okind (car (at dmaps 6)))
            (kw (if (or (equal okind "structure") (equal okind "class")) "field" "where"))
            (p0 (rv-skip-ws code i n))
-           (first-ok (if (rv-where-stop-at-p code p0 n)
-                       (cons 'ok nil)
-                       (rv-check-one-where-entry code p0 n comps kw)))
-           (rest-ok (if (and (eq (car first-ok) 'ok) (not (rv-where-stop-at-p code p0 n)))
-                      (rv-scan-where-rest code p0 n comps 0 kw nil (cdr first-ok) (at dmaps 9))
-                      first-ok)))
+           (stop (rv-where-stop-at-p code p0 n))
+           (first-ok (if stop (cons 'ok nil) (rv-check-one-where-entry code p0 n comps kw)))
+           (rest-ok (cond
+                      ((or stop (not (eq (car first-ok) 'ok))) first-ok)
+                      ((equal kw "field")
+                       (rv-scan-field-rest code p0 n comps 0 0 (rv-where-skip-mods code p0 n) nil
+                                           (rv-field-ctor-end code p0 n) (cdr first-ok) (at dmaps 9)))
+                      (t (rv-scan-where-rest code p0 n comps 0 kw nil (cdr first-ok))))))
       (if (not (eq (car rest-ok) 'ok))
         rest-ok
         (rv-scan-decls-loop code i n st nil ind pub prv aud (rv-dmaps-add-vals dmaps (cdr rest-ok)))))))
@@ -3345,7 +3461,7 @@
                     nil))
              (rest-ok (if (not (null why))
                         (cons 'err why)
-                        (rv-scan-where-rest code p2 n comps 0 "let rec" t (if (fx> ed2 q2) (list nm2) nil) ""))))
+                        (rv-scan-where-rest code p2 n comps 0 "let rec" t (if (fx> ed2 q2) (list nm2) nil)))))
         (if (not (eq (car rest-ok) 'ok))
           rest-ok
           (rv-scan-decls-loop code ed1 n st nil ind pub prv aud (rv-dmaps-add-vals dmaps (cdr rest-ok))))))))
@@ -5071,6 +5187,59 @@
          (ok (rv-st-check ok (equal pub (list "t")) "'public theorem' inside an unnamed section must be recorded")))
     (rv-st-r51-scan-all (rv-st-r55-good-fixtures) 'ok (rv-st-r51-scan-all (rv-st-r55-bad-fixtures) 'err ok))))
 
+;; opus1-rev-r59 bypass fixtures the declaration scanner must reject, each `(label . text)`: a field head read after a
+;; `List.cons` `::`, a `;`, `.where`, a dangling or operator-led continuation line or a multi-line bracket closer
+;; (CRIT-1), the `]'` of `xs[i]'h` before a field (CRIT-2), and a `List.cons` `::` after a `structCtor` with binders.
+(def rv-st-r59-bad-fixtures ()
+  (list
+    (cons "modifier after List.cons" "class Foo where\nstructure S where\n  a : List Nat := 0 :: [] private Foo : Type\n")
+    (cons "doc comment after List.cons" "class Foo where\nstructure S where\n  a : List Nat := 0 :: [] /-- d -/ Foo : Type\n")
+    (cons "modifier after a let body ;" "class Foo where\nstructure S where\n  a : Unit := let _ := 0; ⟨⟩ private Foo : Type\n")
+    (cons "modifier after .where"
+          "class Foo where\ninductive E where\n  | where\nstructure S where\n  a : E := .where private Foo : Type\n")
+    (cons "modifier on a dangling := line" "class Foo where\nstructure S where\n  a : Nat :=\n    (0) private Foo : Type\n")
+    (cons "doc comment on a dangling => line"
+          "class Foo where\nstructure S where\n  a : Nat → Nat := fun x =>\n    (x) /-- d -/ Foo : Type\n")
+    (cons "modifier after a multi-line closer" "class Foo where\nstructure S where\n  a : Nat := (\n    0\n  ) private Foo : Type\n")
+    (cons "modifier on an operator-led line" "class Foo where\nstructure S where\n  a : Nat := 0\n    + (0) private Foo : Type\n")
+    (cons "group after getElem proof" "class Foo where\nstructure S where\n  a : Nat := #[0][0]'(Nat.zero_lt_one) (Foo : Type)\n")
+    (cons "untyped field after getElem proof"
+          "class Foo where\nstructure S where\n  a : Nat := #[0][0]'(Nat.zero_lt_one) Foo\n  private h : Foo = LT Nat\n")
+    (cons "core name after getElem proof in a class" "namespace T\nclass C where\n  a : Nat := #[0][0]'(Nat.zero_lt_one) (False : Prop)\nend T\n")
+    (cons "List.cons after a structCtor"
+          "class Foo where\nstructure S (x : List Nat) where\n  mk (x) :: a : List Nat := 0 :: [] private Foo : Type\n")))
+
+;; opus1-rev-r59 controls the units must keep accepted: the `letDecl` variants own their `:` (LOW-1), `omit` ends a
+;; field list and a `;` in a default is no field separator (LOW-2), and the threaded field state keeps binder group
+;; chains, a documented `structCtor` with binders and modifiers, a two-discriminant `match` and dangling lines legal.
+(def rv-st-r59-good-fixtures ()
+  (list
+    (cons "letI and haveI defaults" "structure S where\n  a : Nat := letI x : Nat := 0; x\n  b : Nat := haveI h : Nat := 0; h\n")
+    (cons "let_delayed and let_tmp defaults"
+          "structure S where\n  a : Nat := let_delayed x : Nat := 0; x\n  b : Nat := let_tmp x : Nat := 0; x\n")
+    (cons "omit after a field list" "section\nvariable (a : Nat) (id : Nat)\nstructure S where\n  f : Nat\nomit a\n  id\nend\n")
+    (cons "semicolon inside a default" "structure S where\n  a : Nat := let x := 0; id x\n")
+    (cons "binder group chains" "structure S where\n  (a : Nat) private (b : Nat) /-- d -/ (c : Nat)\n  (d : Nat :=\n    0) private (e : Nat)\n")
+    (cons "documented structCtor with binders" "structure S (x : Nat) where\n  /-- c -/ private mk (x) :: private (v : Nat) (w : Nat)\n")
+    (cons "two owned match discriminants" "structure S where\n  a : Nat := match _h : (0 : Nat), _h2 : (1 : Nat) with | _, _ => 4\n")
+    (cons "dangling lines with owned colons"
+          "structure S where\n  f : Nat → Nat :=\n    fun x : Nat => x\n  p : Prop := ∀ x : Nat,\n    ∀ y : Nat, x + y = y + x\n")))
+
+;; opus1-rev-r59 units: the `structCtor` `::` is located once (every later `::` is `List.cons`), the field state turns
+;; a head into a term at any non-name token and ends a binder header at its terminator, and the bypass fixtures and
+;; controls scan as expected.
+(def rv-st-r59-units (ok) !io
+  (let* ((ctor "mk (x) :: a : List Nat := 0 :: []")
+         (cons-only "a : List Nat := 0 :: []")
+         (ok (rv-st-check ok (and (fx= (rv-field-ctor-end ctor 0 (len ctor)) 9)
+                                  (fx= (rv-field-ctor-end cons-only 0 (len cons-only)) -1))
+               "only the structCtor '::' right after 'where' may start a field head"))
+         (ok (rv-st-check ok (and (fx= (rv-field-term-state 0 nil) 2) (fx= (rv-field-term-state 4 t) 2)
+                                  (fx= (rv-field-term-state 3 t) 3) (fx= (rv-field-word-state "letI" 2) 3)
+                                  (fx= (rv-field-word-state "then" 3) 2) (fx= (rv-field-word-state "private" 0) 0))
+               "the field state must leave a head at any other token and end a binder header at its terminator")))
+    (rv-st-r51-scan-all (rv-st-r59-good-fixtures) 'ok (rv-st-r51-scan-all (rv-st-r59-bad-fixtures) 'err ok))))
+
 ;; Write each `#(label flag expected-rc text)` gate fixture under tdir, run it through `flag`
 ;; (`--audit-lean-file` or `--scan-lean-file`) and check the exit code.
 (def rv-st-check-gate-fixtures (self-exe tdir specs idx ok) (!io !fs !exec !try)
@@ -5995,6 +6164,7 @@
              (ok (rv-st-r51-units ok))
              (ok (rv-st-r53-units ok))
              (ok (rv-st-r55-units ok))
+             (ok (rv-st-r59-units ok))
              ;; make verify-acr: an ACR file that audits nothing must make Lean print nothing; one that audits must
              ;; print exactly its reports (wrapped lists included) and no other line.
              (acr-two (list "A.t" "A.u"))
