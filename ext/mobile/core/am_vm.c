@@ -119,6 +119,17 @@ AmVal am_rt_const_str(AmExecCtx *ctx, uint32_t str_idx,
     return am_rt_mk_str(ctx, utf8, byte_len, err);
 }
 
+/* Reserves an AOT module's str_count interned literal slots before its init runs (the generated fn_init
+ * wrapper calls it, so am_app_register_aot sees the verdict): more than cfg.bc_max_strs is AM_ERR_VERIFY,
+ * exactly as am_app_load_bytecode rejects a VM string table that size, instead of an AM_ERR_OOM trap in
+ * whichever later turn first evaluates a literal past the budget. A context without an app accepts any count. */
+int am_rt_const_str_reserve(AmExecCtx *ctx, uint32_t str_count) {
+    if (ctx == NULL || ctx->app == NULL || str_count <= ctx->app->cfg.bc_max_strs) return AM_OK;
+    int err = AM_OK;
+    (void)rt_err(ctx, &err, AM_ERR_VERIFY);
+    return err;
+}
+
 AmVal am_rt_str_cat(AmExecCtx *ctx, AmVal a, AmVal b, int *err) {
     const uint8_t *pa, *pb;
     uint32_t la, lb;
