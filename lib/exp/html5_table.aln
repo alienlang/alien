@@ -42,12 +42,13 @@
         (let (((m2 !i64-vec) (d/reset-mode (d/pop-until-tag m1 (tg/tag table)))))
           (if redo? (d/set-redo m2) m2)))))
 
-  ;; Start tag form in table: an empty form element when none is open and no template is on the stack.
+  ;; Start tag form in table: an empty form element, ignored while a form is open outside template contents; only
+  ;; a form outside template contents sets the form element pointer.
   (def- table-form ((m !i64-vec) (s str) (strs (pvec str)) (attrs (list i64))) -> !i64-vec
-    (let* (((m1 !i64-vec) (bd/template-on-stack m)))
-      (if (or (fx= (d/reg m1 res) 1) (fx>= (d/reg m1 form) 0)) m1
+    (let* (((m1 !i64-vec) (bd/parsing-template m)) (tpl (fx= (d/reg m1 res) 1)))
+      (if (and (not tpl) (fx>= (d/reg m1 form) 0)) m1
         (let* (((m2 !i64-vec) (bd/ins m1 s strs (tg/tag form) attrs)) (e (d/reg m2 tmp0)))
-          (d/pop-open (d/set-reg m2 form e))))))
+          (d/pop-open (if tpl m2 (d/set-reg m2 form e)))))))
 
   ;; Start tags in table.
   (def- table-start ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64) (attrs (list i64))) -> !i64-vec
@@ -150,7 +151,7 @@
               (cur (d/stack-top m1)))
          (cond ((fx>= j b) m1)
                ((d/is-tag? m1 cur (tg/tag colgroup)) (d/redo-at (colgroup-leave m1) j))
-               (t m1))))
+               (t (d/insert-ws-runs m1 s strs src j b)))))
       ((fx= k (d/tt comment)) (d/insert-comment m src a b -1))
       ((fx= k (d/tt doctype)) m)
       ((fx= k (d/tt start))
