@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 111 fns, 0 structs | 57 effectful]
+// [Alien pure view (go) | 130 fns, 0 structs | 61 effectful]
 // effects: sys-exec=14
 package alien
 
@@ -387,6 +387,274 @@ func xacA64LseFlag(opts XacOpts) any {
 	}
 }
 
+// Argument S-expression of `xa-compile-air-m4b-elf-dbg` (`-g`): the `*-full-prof` arguments followed by the
+// `xac-debug-spec` source description.
+func xacAirDbgArgs(opts XacOpts, spec string) string {
+	full := xacAirFullProfArgs(opts)
+	return alCat(alSub(full, 0, alWrap((alLen(full) - 1))), " ", spec, ")")
+}
+
+// Why `-g` cannot serve these build options (M0 covers x86-64 Linux static ELF and objects), or nil when it can or
+// was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
+func xacDebugInfoErr(opts XacOpts) any {
+	badMap := xacDebugBadMap(alGet(opts, "debug-prefix-map-rev"))
+	if ((!(alGet(opts, "debug-prefix-map-rev") == nil)) && (alGet(opts, "debug-info") == nil)) {
+		return "--debug-prefix-map requires -g"
+	} else if (!(badMap == nil)) {
+		return alCat("--debug-prefix-map expects OLD=NEW with a non-empty OLD, got: ", badMap)
+	} else if (alGet(opts, "debug-info") == nil) {
+		return nil
+	} else if alTruthy(xacNonX64TargetP(opts)) {
+		return alCat("-g is not supported for --target ", alGet(opts, "target"), " yet (x86-64 Linux only, see docs/DEBUG-INFO.md)")
+	} else if alTruthy(alGet(opts, "acr")) {
+		return "-g is not supported with --acr yet"
+	} else if (alTruthy(alGet(opts, "xao-cache")) || alTruthy(alGet(opts, "auto-xao"))) {
+		return "-g is not supported with --xao-cache or --auto-xao yet"
+	} else {
+		return nil
+	}
+}
+
+// The first `--debug-prefix-map` value without an `=` after a non-empty OLD, or nil.
+func xacDebugBadMap(vals any) any {
+	if (vals == nil) {
+		return nil
+	} else if (stringFind(alHead(vals), "=", 0) <= 0) {
+		return alHead(vals)
+	} else {
+		return xacDebugBadMap(alTail(vals))
+	}
+}
+
+// `(mode . message)` when `-g` or `--debug-prefix-map` reaches a mode that builds no binary or object (render, lean,
+// verify, the JIT, the daemons, fmt, emit-air ...), which would otherwise drop it silently; nil when none applies.
+func xacDebugInfoModeErr(opts XacOpts) any {
+	nc := xacActiveNonCompileFlag(opts)
+	if ((!(nc == nil)) &&
+		(alTruthy(alGet(opts, "debug-info")) || (!(alGet(opts, "debug-prefix-map-rev") == nil)))) {
+		return alCons("cli", alCat(func() any { if alTruthy(alGet(opts, "debug-info")) { return "-g" }; return "--debug-prefix-map" }(), " cannot be combined with ", nc, " (debug info is only produced by builds)"))
+	} else {
+		return nil
+	}
+}
+
+// `(old . new)` pairs of the `--debug-prefix-map OLD=NEW` values, in command-line order, a relative OLD made
+// absolute against the working directory `cwd` (the debug info only holds absolute paths; the compiler normalizes
+// `.` and `..` segments when it matches).
+func xacDebugMaps(cwd string, rev any, acc any) any {
+	if (rev == nil) {
+		return acc
+	} else {
+		v := alHead(rev)
+		e := stringFind(v, "=", 0)
+		return xacDebugMaps(
+			cwd,
+			alTail(rev),
+			alCons(alCons(xacCallerPath(cwd, alSub(v, 0, e)), alSub(v, alWrap((e + 1)), alLen(v))), acc),
+		)
+	}
+}
+
+// Absolute forms of `paths` against `cwd`.
+func xacAbsPaths(cwd string, paths XacStrlist, acc XacStrlist) XacStrlist {
+	if (paths == nil) {
+		return reverse(acc)
+	} else {
+		return xacAbsPaths(cwd, alTail(paths), alCons(xacCallerPath(cwd, alHead(paths)), acc))
+	}
+}
+
+// Paths of the modules an entry file imports (after the entry itself, without duplicates), or nil when it has none.
+// !caps: (!fs-ro !exec !try)
+func xacDebugImportPaths(opts XacOpts, cwd string, entry string) XacStrlist {
+	r := xaTry(
+		func() any {
+			return xacResolveEntryDepsEx(opts, entry, true)
+		},
+	)
+	if (alEq(alAt(r, 0), alSym("ok")) && pairp(alAt(r, 1)) && alEq(alHead(alAt(r, 1)), alSym("mods"))) {
+		return xacDebugPairPaths(cwd, alTail(alAt(r, 1)), entry, nil)
+	} else {
+		panic("non-exhaustive")
+	}
+}
+
+// Absolute paths of `(path . source)` pairs, skipping `entry`.
+func xacDebugPairPaths(cwd string, pairs any, entry string, acc XacStrlist) XacStrlist {
+	if (pairs == nil) {
+		return reverse(acc)
+	} else {
+		p := xacCallerPath(cwd, alHead(alHead(pairs)))
+		return xacDebugPairPaths(
+			cwd,
+			alTail(pairs),
+			entry,
+			func() any { if alEqual(p, entry) { return acc }; return alCons(p, acc) }(),
+		)
+	}
+}
+
+// Insert string `s` into the ascending list `xs`.
+func xacStrInsert(s string, xs XacStrlist) XacStrlist {
+	if (xs == nil) {
+		return []any{s}
+	} else if alTruthy(xacStrLtP(s, alHead(xs), 0)) {
+		return alCons(s, xs)
+	} else {
+		return alCons(alHead(xs), xacStrInsert(s, alTail(xs)))
+	}
+}
+
+// Byte-wise lexicographic `a < b` from index `i`.
+func xacStrLtP(a string, b string, i int64) bool {
+	if (i >= alLen(b)) {
+		return nil
+	} else if (i >= alLen(a)) {
+		return true
+	} else if (alAt(a, i) < alAt(b, i)) {
+		return true
+	} else if (alAt(a, i) > alAt(b, i)) {
+		return nil
+	} else {
+		return xacStrLtP(a, b, alWrap((i + 1)))
+	}
+}
+
+// Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
+// shards, plus `xa_comp_mod.aln` (trampolines).
+func xacDebugRtNames(names any, acc XacStrlist) XacStrlist {
+	if (names == nil) {
+		return acc
+	} else {
+		n := alHead(names)
+		return xacDebugRtNames(
+			alTail(names),
+			func() any {
+				if (stringp(n) &&
+					alTruthy(xacStrEndsWithP(n, ".aln")) &&
+					(alEqual(n, "xa_comp_mod.aln") ||
+						(alTruthy(xacStartsWithP(n, "xa_air_rt")) && (stringFind(n, "_tmpl", 0) < 0)))) {
+					return xacStrInsert(n, acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Runtime sources for `-g` line info as `(checkout-root . paths)`: those of `<checkout>/src` when the compiler is
+// `<checkout>/build/...`, else `(nil)` (runtime routines are then lined to a pseudo file).
+// !caps: (!fs-ro !try)
+func xacDebugRtSources(cwd string, compiler string) any {
+	root := xacDirname(xacDirname(xacCallerPath(cwd, compiler)))
+	src := xacPathJoin(root, "src")
+	r := xaTry(
+		func() any {
+			return sysReaddir(src)
+		},
+	)
+	if (alEq(alAt(r, 0), alSym("ok")) && pairp(alAt(r, 1))) {
+		return alCons(root, xacAbsPaths(src, xacDebugRtNames(alAt(r, 1), nil), nil))
+	} else {
+		return []any{nil}
+	}
+}
+
+// Alien list literal of strings.
+func xacLispStrList(xs XacStrlist, acc XacStrlist) string {
+	if (xs == nil) {
+		return alCat("(", bytesConcat(reverse(acc)), ")")
+	} else {
+		return xacLispStrList(
+			alTail(xs),
+			alCons(alCat(func() any { if (acc == nil) { return "" }; return " " }(), xacLispStr(alHead(xs))), acc),
+		)
+	}
+}
+
+// `-g` source description `(comp-dir program-sources runtime-sources prefix-maps runtime-root)`: the original entry
+// file (not its bundle or macro-expanded copy) and its imports, or the manifest's files, then the runtime sources,
+// the `--debug-prefix-map` pairs and the checkout root the runtime sources are named relative to.
+// !caps: (!fs-ro !exec !try)
+func xacDebugParts(opts XacOpts, compiler string) []any {
+	cwd := alOr(xacCurrentDir(), func() any { return "/" })
+	man := alGet(opts, "manifest")
+	entry := xacCallerPath(
+		cwd,
+		alOr(xacOrigLabel(opts, "file"), func() any { return alOr(man, func() any { return "" }) }),
+	)
+	prog := func() any { if alTruthy(man) { return xacAbsPaths(cwd, xacManifestDupPaths(readFile(man), 0, xacDirname(man), nil), nil) }; return alCons(entry, xacDebugImportPaths(opts, cwd, entry)) }()
+	rt := xacDebugRtSources(cwd, compiler)
+	return []any{
+		cwd,
+		prog,
+		alTail(rt),
+		xacDebugMaps(cwd, alGet(opts, "debug-prefix-map-rev"), nil),
+		alHead(rt),
+	}
+}
+
+// Alien list literal of `(old . new)` string pairs.
+func xacLispPairList(ps any, acc XacStrlist) string {
+	if (ps == nil) {
+		return alCat("(", bytesConcat(reverse(acc)), ")")
+	} else {
+		return xacLispPairList(
+			alTail(ps),
+			alCons(alCat(func() any { if (acc == nil) { return "" }; return " " }(), "(", xacLispStr(alHead(alHead(ps))), " . ", xacLispStr(alTail(alHead(ps))), ")"), acc),
+		)
+	}
+}
+
+// The `-g` source description as the Alien source text `xa-compile-air-m4b-elf-dbg` takes.
+// !caps: (!fs-ro !exec !try)
+func xacDebugSpec(opts XacOpts, compiler string) string {
+	p := xacDebugParts(opts, compiler)
+	return alCat("(", xacLispStr(nth(0, p)), " ", xacLispStrList(nth(1, p), nil), " ", xacLispStrList(nth(2, p), nil), " ", xacLispPairList(nth(3, p), nil), " ", func() any { if (nth(4, p) == nil) { return "nil" }; return xacLispStr(nth(4, p)) }(), ")")
+}
+
+// Push the `-g` source description as `xa-compile-air-obj-cli` flags onto the reversed argv `acc` (unchanged for
+// nil): `--debug-comp-dir`, `--debug-src`, `--debug-rt` and `--debug-map` per entry, and `--debug-rt-root`.
+func xacDebugObjFlags(parts any, acc XacStrlist) XacStrlist {
+	if (parts == nil) {
+		return acc
+	} else {
+		a1 := xacDebugPushEach(
+			"--debug-rt",
+			nth(2, parts),
+			xacDebugPushEach(
+				"--debug-src",
+				nth(1, parts),
+				alCons(nth(0, parts), alCons("--debug-comp-dir", acc)),
+			),
+		)
+		return xacPushOptKv(
+			xacDebugPushEach("--debug-map", xacDebugMapStrs(nth(3, parts), nil), a1),
+			"--debug-rt-root",
+			nth(4, parts),
+		)
+	}
+}
+
+// `OLD=NEW` strings of `(old . new)` pairs, in order.
+func xacDebugMapStrs(ps any, acc XacStrlist) XacStrlist {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		return xacDebugMapStrs(alTail(ps), alCons(alCat(alHead(alHead(ps)), "=", alTail(alHead(ps))), acc))
+	}
+}
+
+// Push `flag path` for every path onto the reversed argv `acc`.
+func xacDebugPushEach(flag string, paths XacStrlist, acc XacStrlist) XacStrlist {
+	if (paths == nil) {
+		return acc
+	} else {
+		return xacDebugPushEach(flag, alTail(paths), alCons(alHead(paths), alCons(flag, acc)))
+	}
+}
+
 // Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
 // the `*-full-prof` entry with the flag argument list.
 // !caps: !exec
@@ -447,6 +715,13 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 				}()
 				entry := func() any { if alTruthy(alGet(opts, "acr-rt-qos")) { return xacAcrRtQosEntry(base) }; return base }()
 				return append([]any{compiler, "--call", entry}, inFlags, tail)
+			} else if alTruthy(alGet(opts, "debug-spec")) {
+				return append(
+					[]any{compiler, "--call", "xa-compile-air-m4b-elf-dbg"},
+					inFlags,
+					[]any{"--args", xacAirDbgArgs(opts, alGet(opts, "debug-spec"))},
+					tail,
+				)
 			} else if alTruthy(useFull) {
 				return append(
 					[]any{
@@ -487,7 +762,11 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 // Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size.
 // !caps: (!io !fs !exec !try)
 func xacBuildElfAs(opts XacOpts, compiler string, binPath string, bname string, t0 int64, emitOk bool) int64 {
-	ex := xacRunElfCompile(opts, compiler, binPath)
+	ex := xacRunElfCompile(
+		func() any { if alTruthy(alGet(opts, "debug-info")) { return alPut(opts, "debug-spec", xacDebugSpec(opts, compiler)) }; return opts }(),
+		compiler,
+		binPath,
+	)
 	rc := nth(0, ex)
 	out := nth(1, ex)
 	err := nth(2, ex)
@@ -524,7 +803,8 @@ func xacFastEligibleP(opts XacOpts) bool {
 		(alGet(opts, "emit-air-l") == nil) &&
 		(alGet(opts, "xao-cache") == nil) &&
 		(alGet(opts, "gc-size") == nil) &&
-		(alGet(opts, "profile") == nil))
+		(alGet(opts, "profile") == nil) &&
+		(alGet(opts, "debug-info") == nil))
 }
 
 // Resolve the caller's physical working directory via getcwd(2) under xa-try, returning nil on failure.
@@ -806,7 +1086,7 @@ func xacStockObjCompileArgv(opts XacOpts, compiler string, objPath string) XacSt
 	r10a := func() any { if (!(lseF == nil)) { return alCons(lseF, r10) }; return r10 }()
 	man := alGet(opts, "manifest")
 	r11 := func() any { if (!(man == nil)) { return xacPushOptKv(r10a, "--aln-manifest", man) }; return xacPushOptKv(r10a, "--file", alGet(opts, "file")) }()
-	return reverse(r11)
+	return reverse(xacDebugObjFlags(alGet(opts, "debug-parts"), r11))
 }
 
 // Prefix each item in a reversed list with pfx in original CLI order (e.g. "-L" or "-l").
@@ -1179,7 +1459,11 @@ func xacDoCompileObjAt(opts XacOpts, compiler string, t0 int64) int64 {
 				tmpDir(xacBuildStagingDir(dest))(),
 				func() any {
 					stagedObj := xacPathJoin(tmpDir, xacStagedObjName(opts))
-					cmd := xacObjCompileArgv(opts, compiler, stagedObj)
+					cmd := xacObjCompileArgv(
+						func() any { if alTruthy(alGet(opts, "debug-info")) { return alPut(opts, "debug-parts", xacDebugParts(opts, compiler)) }; return opts }(),
+						compiler,
+						stagedObj,
+					)
 					ex := sysExec(cmd, "")
 					rc := nth(0, ex)
 					out := nth(1, ex)
@@ -2382,6 +2666,8 @@ func xacDoCompileSt(opts XacOpts, selfDir string, t0 int64, cachedFileSt any) in
 	fileSt := func() any { if (fileP == nil) { return nil }; return alOr(cachedFileSt, func() any { return xacTryStat(fileP) }) }()
 	if (alTruthy(alGet(opts, "sandbox")) || alTruthy(alGet(opts, "safe-jit"))) {
 		return xacErrOpts(opts, "cli", "--sandbox and --safe-jit require --jit-aln <path>", 1, t0)
+	} else if (!(xacDebugInfoErr(opts) == nil)) {
+		return xacErrOpts(opts, "cli", xacDebugInfoErr(opts), 1, t0)
 	} else if ((fileP == nil) && (manP == nil)) {
 		return xacErrOpts(
 			opts,

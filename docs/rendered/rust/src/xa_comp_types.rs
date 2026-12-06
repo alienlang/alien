@@ -5869,6 +5869,8 @@ pub fn xa_gtyp_inv_arg_ok_p(a: Val, b: Val, subst: Val) -> Val {
         true
     } else if al_truthy(&(xa_gtyp_gradual_union_ok_p(da, db, subst))) {
         true
+    } else if al_truthy(&(xa_sym_union_widen_ok_p(da, db))) {
+        true
     } else if (al_truthy(&(xa_gtyp_or_p(da))) && al_truthy(&(xa_gtyp_or_p(db)))) {
         xa_gtyp_or_set_eq_p(nth(1, da), nth(1, db))
     } else if al_truthy(&(xa_gtyp_or_p(da))) {
@@ -5891,6 +5893,8 @@ pub fn xa_gtyp_cov_arg_ok_p(a: Val, b: Val, subst: Val) -> Val {
         true
     } else if (pairp(db) && (head(db) == "?")) {
         xa_gtyp_cov_arg_ok_p(da, nth(1, db), subst)
+    } else if al_truthy(&(xa_sym_union_widen_ok_p(da, db))) {
+        true
     } else if (al_truthy(&(xa_gtyp_or_p(da))) && al_truthy(&(xa_gtyp_or_p(db)))) {
         xa_gtyp_or_subset_p(nth(1, da), nth(1, db))
     } else if (al_truthy(&(xa_gtyp_or_p(da))) && xa_gtyp_open_uv_p(db).is_none()) {

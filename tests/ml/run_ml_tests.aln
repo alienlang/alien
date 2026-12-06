@@ -155,17 +155,22 @@
 ;; Like run-modes with an explicit entry: a test that exports xa-cli-main owns argv, so the CLI
 ;; refuses `--run main` and the runner must name `--run xa-cli-main` instead.
 (def run-modes-entry (repo-dir alien label file extra entry marker modes tally) (!io !exec)
+  (run-modes-entry-env repo-dir alien label file extra entry marker modes nil tally))
+
+;; Like run-modes-entry, adding the environment pairs env to every mode's run.
+(def- run-modes-entry-env (repo-dir alien label file extra entry marker modes env tally) (!io !exec)
   (if (null modes)
     tally
     (let* ((m (car modes))
-           (env-pairs (if (eq m 'o1gc)
-                        (list (cons "ALIEN_ML_GC_STRESS" "1")
-                              (cons "ALIEN_ML_SKIP_LATENCY_ASSERT" "1"))
-                        nil))
+           (env-pairs (append env
+                              (if (eq m 'o1gc)
+                                (list (cons "ALIEN_ML_GC_STRESS" "1")
+                                      (cons "ALIEN_ML_SKIP_LATENCY_ASSERT" "1"))
+                                nil)))
            (argv (append (cons alien (mode-flags m))
                          (append extra (list "--lib-dir" "lib" "--file" file "--run" entry)))))
-      (run-modes-entry repo-dir alien label file extra entry marker (cdr modes)
-                       (run-marker-check repo-dir (cat label " " (mode-label m)) argv env-pairs marker tally)))))
+      (run-modes-entry-env repo-dir alien label file extra entry marker (cdr modes) env
+                           (run-marker-check repo-dir (cat label " " (mode-label m)) argv env-pairs marker tally)))))
 
 ;; Build a temporary pure probe source verifying all 4 M0 modules compile and run under --caps none.
 (def m0-pure-probe-src ()
@@ -872,6 +877,189 @@
       (run-modes-entry repo-dir alien "m10_cuda_fuse_test" "tests/ml/m10_cuda_fuse_test.aln"
         nil "xa-cli-main" "M10_CUDA_FUSE_TESTS_PASSED" (list 'o1 'o2)))))
 
+;; CPU-runnable m12 regressions as (name entry marker needs flags): GPU paths run on mock CUDA/NCCL drivers or the PTX
+;; interpreter, and needs lists the host-tool alternatives a test builds its mock driver or alien-ml-rt daemon with (a
+;; missing one is a [SKIP]). Flag o1 runs a test at -O1 only when its time goes to C builds that every mode would redo
+;; identically: the pure C driver fixtures bh5, bh6 and bh12, and bh10, whose ASan cuBLASLt unit build alone takes about
+;; 40 s. Flag rt passes the shared daemon (m12-rt-bin) as ALIEN_ML_RT_BIN to a test that otherwise compiles its own
+;; alien-ml-rt in every mode. Not listed: opt1/opt5 (daemon paths in argv) and opt3 (prebuilt ext/ml/build/alien-ml-rt);
+;; the RecSys suites (m12-recsys-suites), gpu_plan_recsys, gpu_plan_tbe_scratch and rt_daemon_freshness run in their
+;; own steps.
+(def- m12-cpu-tests () -> (list (list any))
+  (let ((cc (list (list "cc")))
+        (any-cc (list (list "gcc" "cc" "clang"))))
+    (list (list "m12_bh1_fused_plan_test" "main" "M12_BH1_FUSED_PLAN_PASSED" any-cc nil)
+          (list "m12_bh3_dist_ckpt_ag_test" "main" "M12_BH3_ALL_TESTS_PASSED" cc nil)
+          (list "m12_bh4_recsys_ann_ptx_test" "main" "M12_BH4_ALL_PASSED" nil nil)
+          (list "m12_bh5_cuda_static_test" "xa-cli-main" "M12_BH5_CUDA_STATIC_PASSED" cc (list 'o1))
+          (list "m12_bh6_cuda_flash_xform_test" "xa-cli-main" "M12_BH6_CUDA_FLASH_XFORM_PASSED" any-cc (list 'o1))
+          (list "m12_bh7_pure_compiler_sim_test" "main" "M12_BH7_PURE_COMPILER_SIM_ALL_PASSED" nil nil)
+          (list "m12_bh8_ptx_bpe_lora_data_test" "main" "M12_BH8_ALL_PASSED" nil nil)
+          (list "m12_bh9_rt_wrappers_test" "main" "PASS: m12_bh9_rt_wrappers_test" any-cc nil)
+          (list "m12_bh10_cuda_plan_cublaslt_test" "xa-cli-main" "M12_BH10_CUDA_PLAN_PASSED" cc (list 'o1 'rt))
+          (list "m12_bh11_gpu_verify_ptx_emit_test" "main" "M12_BH11_GPU_VERIFY_PTX_EMIT_ALL_PASSED" nil nil)
+          (list "m12_bh12_nccl_alloc_memplan_test" "xa-cli-main" "M12_BH12_NCCL_ALLOC_MEMPLAN_PASSED" cc (list 'o1))
+          (list "m12_opt2_xform_lowering_test" "main" "M12_OPT2_XFORM_LOWERING_PASSED" any-cc nil)
+          (list "m12_opt4_ann_hstu_tbe_test" "main" "M12_OPT4_ALL_PASSED" (list (list "gcc" "cc")) (list 'rt))
+          (list "m12_opt6_dist_optim_ckpt_test" "main" "M12_OPT6_ALL_TESTS_PASSED" any-cc (list 'rt))
+          (list "m12_opt7_gemm_bwd_fused_test" "main" "M12_OPT7_GEMM_BWD_FUSED_PASSED" any-cc nil)
+          (list "m12_opt8_fused_autograd_test" "main" "M12_OPT8_ALL_TESTS_PASSED" any-cc nil))))
+
+;; True when some tool of the alternatives alts is found on this host.
+(def- any-tool-p ((alts (list str))) -> bool (!fs-ro !exec)
+  (cond
+    ((null alts) nil)
+    ((not (null (sh/which (car alts)))) t)
+    (t (any-tool-p (cdr alts)))))
+
+;; Name of the first requirement in needs with none of its alternatives installed ("gcc/cc"), or nil when all are met.
+(def- missing-tool ((needs (list (list str)))) -> (? str) (!fs-ro !exec)
+  (cond
+    ((null needs) nil)
+    ((any-tool-p (car needs)) (missing-tool (cdr needs)))
+    (t (s/join-nonempty (car needs) "/"))))
+
+;; Report [SKIP] for every mode of a test whose required host tool is missing.
+(def- skip-modes ((label str) (tool str) (modes (list sym)) (tally (list i64))) -> (list i64) !io
+  (if (null modes)
+    tally
+    (progn
+      (print (cat "[SKIP] " label " " (mode-label (car modes)) ": " tool " not found"))
+      (skip-modes label tool (cdr modes) (tally-skip tally)))))
+
+;; True when some alternatives list in needs names tool.
+(def- needs-has-p ((needs (list (list str))) (tool str)) -> bool
+  (cond
+    ((null needs) nil)
+    ((not (null (member tool (car needs)))) t)
+    (t (needs-has-p (cdr needs) tool))))
+
+;; True when every tool in ts is one of allowed.
+(def- all-in-p ((ts (list str)) (allowed (list str))) -> bool
+  (cond
+    ((null ts) t)
+    ((null (member (car ts) allowed)) nil)
+    (t (all-in-p (cdr ts) allowed))))
+
+;; True when some non-empty alternatives list in needs names only tools in allowed, so a passing preflight leaves at
+;; least one of them installed (any-cc does not cover a test that runs cc itself).
+(def- needs-within-p ((needs (list (list str))) (allowed (list str))) -> bool
+  (cond
+    ((null needs) nil)
+    ((and (not (null (car needs))) (all-in-p (car needs) allowed)) t)
+    (t (needs-within-p (cdr needs) allowed))))
+
+;; The C compilers rt-build-daemon (lib/exp/ml/runtime_build.aln) accepts for alien-ml-rt.
+(def- daemon-ccs () -> (list str)
+  (list "gcc" "cc" "clang"))
+
+;; The compilers in cs that src runs itself ((sh/which "c"), (sh/sys-which "c"), (list "c" ...) or "/usr/bin/c") and
+;; does not guard with its own [SKIP] message (": c not found", ": c/...", "/c not found" or "compiler not found").
+(def- direct-ccs ((src str) (cs (list str)) (acc (list str))) -> (list str)
+  (if (null cs)
+    (reverse acc)
+    (let* ((c (car cs))
+           (q (cat "\"" c "\""))
+           (used (or (s/contains src (cat "(sh/which " q ")")) (s/contains src (cat "(sh/sys-which " q ")"))
+                     (s/contains src (cat "(list " q)) (s/contains src (cat "\"/usr/bin/" c "\""))))
+           (guarded (or (s/contains src (cat ": " c " not found")) (s/contains src (cat ": " c "/"))
+                        (s/contains src (cat "/" c " not found")) (s/contains src "compiler not found"))))
+      (direct-ccs src (cdr cs) (if (and used (not guarded)) (cons c acc) acc)))))
+
+;; Preflight gaps of one m12 table entry, from its test source: building alien-ml-rt needs a group of C compilers
+;; rt-build-daemon accepts, a compiler the test runs itself needs a group limited to the compilers it runs, and python3
+;; needs either a python3 need or the test's own [SKIP] path for a missing interpreter.
+(def- m12-needs-gaps ((repo-dir str) (tc (list any))) -> (list str) !fs-ro
+  (let* ((name (nth 0 tc))
+         (needs (nth 3 tc))
+         (src (read-file (sh/path-join repo-dir (cat "tests/ml/" name ".aln"))))
+         (direct (direct-ccs src (daemon-ccs) nil)))
+    (append (if (and (or (s/contains src "rt-build-daemon") (s/contains src "alien_ml_rt.c"))
+                     (not (needs-within-p needs (daemon-ccs))))
+              (list (cat name " builds alien-ml-rt without a C compiler need"))
+              nil)
+            (append (if (and (not (null direct)) (not (needs-within-p needs direct)))
+                      (list (cat name " runs " (s/join-nonempty direct "/") " without a need limited to them"))
+                      nil)
+                    (if (and (s/contains src "python3") (not (needs-has-p needs "python3"))
+                             (not (s/contains src "[SKIP]")))
+                      (list (cat name " runs python3 without a python3 need or its own [SKIP]"))
+                      nil)))))
+
+;; Audit every m12 table entry's needs against its test source, so a missing optional tool reports [SKIP], never
+;; [FAIL]; records one PASS or FAIL.
+(def- m12-needs-audit ((repo-dir str) (tests (list (list any))) (gaps (list str)) (tally (list i64))) -> (list i64)
+  (!io !fs-ro)
+  (cond
+    ((not (null tests))
+     (m12-needs-audit repo-dir (cdr tests) (append gaps (m12-needs-gaps repo-dir (car tests))) tally))
+    ((null gaps)
+     (print "[PASS] m12 table needs audit (every optional host tool a test uses is preflighted)")
+     (tally-pass tally))
+    (t
+     (print (cat "[FAIL] m12 table needs audit: " (s/join-nonempty gaps "; ")))
+     (tally-fail tally))))
+
+;; Source of a probe that builds, or reuses by its source-hash sidecar, ext/ml/build/alien-ml-rt and prints its path.
+(def- m12-rt-bin-src () -> str
+  (cat "(import exp.ml.runtime :as rt)\n"
+       "(def main () -> i64 (!io !fs !fs-ro !exec)\n"
+       "  (let ((r (rt/rt-build-daemon \".\" nil)))\n"
+       "    (print (if (eq (car r) 'ok) (cat \"M12_RT_BIN=\" (cdr r)) \"M12_RT_BIN_FAILED\"))\n"
+       "    0))\n"))
+
+;; Absolute path of the shared alien-ml-rt daemon for the m12 rt tests: the caller's ALIEN_ML_RT_BIN when set (every
+;; m12 test then runs that daemon), else one built per run (rt-build-daemon), or nil when no C compiler is installed or
+;; the build fails; those tests then build their own daemon or report [SKIP].
+(def- m12-rt-bin ((repo-dir str) (alien str) (tmp-dir str)) -> (? str) (!io !fs !fs-ro !exec !try)
+  (cond
+    ((fx> (len (sh/getenv-or "ALIEN_ML_RT_BIN" "")) 0)
+     (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+       (print (cat "  m12 shared alien-ml-rt daemon: " bin " (ALIEN_ML_RT_BIN)"))
+       bin))
+    ((not (null (missing-tool (list (list "gcc" "cc" "clang"))))) nil)
+    (t (m12-rt-bin-build repo-dir alien tmp-dir))))
+
+;; Builds (or reuses by its source-hash sidecar) ext/ml/build/alien-ml-rt through a probe program and returns its
+;; absolute path, or nil when the build fails.
+(def- m12-rt-bin-build ((repo-dir str) (alien str) (tmp-dir str)) -> (? str) (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join tmp-dir "m12_rt_bin.aln"))
+         (_w (sh/write-atomic src (m12-rt-bin-src) 384))
+         (res (sh/exec-in-dir repo-dir nil (list alien "-O1" "--lib-dir" "lib" "--file" src "--run" "main") ""))
+         (out (at res 1))
+         (i (s/index-of out "M12_RT_BIN="))
+         (rest (if (fx< i 0) "" (sub out (fx+ i 11) (len out))))
+         (nl (s/index-of rest "\n"))
+         (rel (if (fx< nl 0) rest (sub rest 0 nl)))
+         (bin (cond
+                ((fx= (len rel) 0) nil)
+                ((s/starts-with rel "/") rel)
+                (t (sh/path-join repo-dir rel)))))
+    (if (and (not (null bin)) (sh/file-p bin) (sh/exec-p bin))
+      (progn
+        (print (cat "  m12 shared alien-ml-rt daemon: " bin))
+        bin)
+      (progn
+        (print (cat "  m12 shared alien-ml-rt daemon unavailable (rc=" (str (at res 0)) "): rt tests build theirs"))
+        nil))))
+
+;; Run each (name entry marker needs flags) m12 regression in its modes, or skip it when a required tool is missing.
+(def- run-m12-tests ((repo-dir str) (alien str) (rt-bin (? str)) (tests (list (list any))) (tally (list i64)))
+  -> (list i64) (!io !fs-ro !exec)
+  (if (null tests)
+    tally
+    (let* ((tc (car tests))
+           (name (nth 0 tc))
+           (flags (nth 4 tc))
+           (modes (if (null (member 'o1 flags)) (ml-modes) (list 'o1)))
+           (env (if (and (not (null (member 'rt flags))) (stringp rt-bin)) (list (cons "ALIEN_ML_RT_BIN" rt-bin)) nil))
+           (miss (missing-tool (nth 3 tc))))
+      (run-m12-tests repo-dir alien rt-bin (cdr tests)
+        (if (null miss)
+          (run-modes-entry-env repo-dir alien name (cat "tests/ml/" name ".aln") nil (nth 1 tc) (nth 2 tc) modes env
+                               tally)
+          (skip-modes name miss modes tally))))))
+
 ;; Return the canonical list of all 10 formal ML modules verified by the turnkey verify target.
 (def verify-formal-modules () -> (list str)
   (list "lib/exp/ml/shape.aln"
@@ -1383,28 +1571,22 @@
           "[PASS] m13_bug_swarm_opus_rev2_r67_test"))
       tally)))
 
-;; RecSys serving, out-of-core TBE, columnar streaming and bug/perf-hunt regression suites as (label marker).
-;; run-marker-check counts a suite that exits 0 with a whole-suite [SKIP] (optional host tool absent) as skipped.
+;; RecSys serving, out-of-core TBE, columnar streaming and bug/perf-hunt regression suites, run like m12-cpu-tests
+;; (name entry marker needs flags; run-m12-tests): every one builds or reuses alien-ml-rt, so a host without a C compiler
+;; reports [SKIP], and run-marker-check counts a suite that exits 0 with a whole-suite [SKIP] (an optional tool such as
+;; PyArrow absent) as skipped.
 (def- m12-recsys-suites () -> (list (list any))
-  (list (list "m12_huge_tbe_qcomms_test" "M12_HUGE_TBE_QCOMMS_ALL_PASSED")
-        (list "m12_parquet_stream_test" "M12_PARQUET_STREAM_TEST_OK")
-        (list "m12_recsys_bug_c1_test" "M12_RECSYS_BUG_C1_ALL_PASSED")
-        (list "m12_recsys_bug_c2_test" "M12_RECSYS_BUG_C2_ALL_PASSED")
-        (list "m12_recsys_bug_c3_test" "M12_RECSYS_BUG_C3_ALL_PASSED")
-        (list "m12_recsys_bug_c4_test" "M12_RECSYS_BUG_C4_TEST_OK")
-        (list "m12_recsys_bug_c5_test" "M12_RECSYS_BUG_C5_ALL_PASSED")
-        (list "m12_recsys_perf_c1_test" "M12_RECSYS_PERF_C1_ALL_PASSED")
-        (list "m12_recsys_perf_c2_test" "M12_RECSYS_PERF_C2_ALL_PASSED")
-        (list "m12_recsys_perf_c3_test" "M12_RECSYS_PERF_C3_ALL_PASSED")))
-
-;; Runs each (label marker) suite's main from tests/ml/<label>.aln in every standard ML mode.
-(def- run-suite-list (repo-dir alien suites tally) (!io !exec)
-  (if (null suites)
-    tally
-    (let* ((label (car (car suites)))
-           (marker (car (cdr (car suites)))))
-      (run-suite-list repo-dir alien (cdr suites)
-        (run-modes repo-dir alien label (cat "tests/ml/" label ".aln") nil marker (ml-modes) tally)))))
+  (let ((any-cc (list (list "gcc" "cc" "clang"))))
+    (list (list "m12_huge_tbe_qcomms_test" "main" "M12_HUGE_TBE_QCOMMS_ALL_PASSED" any-cc nil)
+          (list "m12_parquet_stream_test" "main" "M12_PARQUET_STREAM_TEST_OK" any-cc nil)
+          (list "m12_recsys_bug_c1_test" "main" "M12_RECSYS_BUG_C1_ALL_PASSED" any-cc nil)
+          (list "m12_recsys_bug_c2_test" "main" "M12_RECSYS_BUG_C2_ALL_PASSED" any-cc nil)
+          (list "m12_recsys_bug_c3_test" "main" "M12_RECSYS_BUG_C3_ALL_PASSED" any-cc nil)
+          (list "m12_recsys_bug_c4_test" "main" "M12_RECSYS_BUG_C4_TEST_OK" any-cc nil)
+          (list "m12_recsys_bug_c5_test" "main" "M12_RECSYS_BUG_C5_ALL_PASSED" any-cc nil)
+          (list "m12_recsys_perf_c1_test" "main" "M12_RECSYS_PERF_C1_ALL_PASSED" any-cc nil)
+          (list "m12_recsys_perf_c2_test" "main" "M12_RECSYS_PERF_C2_ALL_PASSED" any-cc nil)
+          (list "m12_recsys_perf_c3_test" "main" "M12_RECSYS_PERF_C3_ALL_PASSED" (list (list "gcc")) nil))))
 
 ;; Run the requested ML test section, returning the (pass fail skip) tally triple.
 (def run-section (repo-dir alien tmp-dir section) (!io !fs !fs-ro !exec !try)
@@ -1492,22 +1674,26 @@
                      nil "M11_SERVE_V2_ALL_PASSED" (ml-modes) t24)
                    t24))
             (t26 (if (or all-p (equal section "m12"))
-                   (run-suite-list repo-dir alien (m12-recsys-suites) t25)
+                   (run-m12-tests repo-dir alien nil (m12-recsys-suites)
+                     (m12-needs-audit repo-dir (append (m12-recsys-suites) (m12-cpu-tests)) nil t25))
                    t25))
+            (t27 (if (or all-p (equal section "m12"))
+                   (run-m12-tests repo-dir alien (m12-rt-bin repo-dir alien tmp-dir) (m12-cpu-tests) t26)
+                   t26))
             ;; -O1 only: this suite's cost is the nine C11 daemon builds it compiles, not the Alien tier.
-            (t27 (if (or all-p (equal section "m11") (equal section "m12"))
+            (t28 (if (or all-p (equal section "m11") (equal section "m12"))
                    (run-modes repo-dir alien "m12_opt4_dq_and_fptrap_r16_test"
                      "tests/ml/m12_opt4_dq_and_fptrap_r16_test.aln"
-                     nil "M12_OPT4_DQ_FPTRAP_R16_PASSED" (list 'o1) t26)
-                   t26))
-            (t28 (if (or all-p (equal section "m12"))
+                     nil "M12_OPT4_DQ_FPTRAP_R16_PASSED" (list 'o1) t27)
+                   t27))
+            (t29 (if (or all-p (equal section "m12"))
                    (run-modes repo-dir alien "m12_client_inproc_speed_r16_test"
                      "tests/ml/m12_client_inproc_speed_r16_test.aln"
-                     nil "M12_CLIENT_INPROC_SPEED_R16_ALL_PASSED" (ml-modes) t27)
-                   t27)))
+                     nil "M12_CLIENT_INPROC_SPEED_R16_ALL_PASSED" (ml-modes) t28)
+                   t28)))
        (if (or all-p (equal section "cli"))
-         (run-cli repo-dir alien tmp-dir t28)
-         t28)))))
+         (run-cli repo-dir alien tmp-dir t29)
+         t29)))))
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str

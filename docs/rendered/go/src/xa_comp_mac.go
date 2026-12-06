@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 871 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 872 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -144,8 +144,8 @@ type XaCompAnaStrPair = struct{ Head string; Tail string }
 // Generic list of `(a . b)` pairs for compiler-analysis association tables.
 type XaCompAnaPairList[A any, B any] = []struct{ Head A; Tail B }
 
-// Constructs the 26-field compiler module state (hot/cold code streams, label counter, and 23-slot metadata vector).
-func makeXaCmod(xcmcode any, xcmcold any, xcmid any, xcmfuns any, xcmfunord any, xcmglobs any, xcmglobord any, xcmtops any, xcmlams any, xcmsyms any, xcmsymord any, xcmstrs any, xcmstrord any, xcmbigs any, xcmbigord any, xcmquos any, xcmdata any, xcminline any, xcmlocals any, xcmexports any, xcmfixparams any, xcmprof any, xcmobjpfx any, xcmpure any, xcmo2 any, xcmqlbls any) any {
+// Constructs the 27-field compiler module state (hot/cold code streams, label counter, and 24-slot metadata vector).
+func makeXaCmod(xcmcode any, xcmcold any, xcmid any, xcmfuns any, xcmfunord any, xcmglobs any, xcmglobord any, xcmtops any, xcmlams any, xcmsyms any, xcmsymord any, xcmstrs any, xcmstrord any, xcmbigs any, xcmbigord any, xcmquos any, xcmdata any, xcminline any, xcmlocals any, xcmexports any, xcmfixparams any, xcmprof any, xcmobjpfx any, xcmpure any, xcmo2 any, xcmqlbls any, xcmdbg any) any {
 	return alCons(xcmcode, alCons(xcmcold, alCons(xcmid, []any{
 		xcmfuns,
 		xcmfunord,
@@ -170,10 +170,11 @@ func makeXaCmod(xcmcode any, xcmcold any, xcmid any, xcmfuns any, xcmfunord any,
 		xcmpure,
 		xcmo2,
 		xcmqlbls,
+		xcmdbg,
 	})))
 }
 
-// Functionally replaces the 23-slot metadata vector of an xa-cmod while keeping its hot/cold code lists and id counter.
+// Functionally replaces the 24-slot metadata vector of an xa-cmod while keeping its hot/cold code lists and id counter.
 func xaCmodWithV(mod any, nv any) any {
 	r1 := alTail(mod)
 	r2 := alTail(r1)
@@ -702,7 +703,7 @@ func xaUpdBuildArgs(fields any, mvar any, kvmap any, acc any) any {
 	}
 }
 
-// Canonical ordered keyword-to-accessor table for all 26 `xa-cmod` fields, driving `xa-cmod-upd`.
+// Canonical ordered keyword-to-accessor table for all 27 `xa-cmod` fields, driving `xa-cmod-upd`.
 func xaCmodFieldsAlist() any {
 	return []any{
 		alCons(":code", alSym("xa-cmod-xcmcode")),
@@ -731,6 +732,7 @@ func xaCmodFieldsAlist() any {
 		alCons(":pure", alSym("xa-cmod-xcmpure")),
 		alCons(":o2", alSym("xa-cmod-xcmo2")),
 		alCons(":qlbls", alSym("xa-cmod-xcmqlbls")),
+		alCons(":dbg", alSym("xa-cmod-xcmdbg")),
 	}
 }
 
@@ -894,6 +896,7 @@ func xaCmodNew() any {
 		nil,
 		"",
 		true,
+		nil,
 		nil,
 		nil,
 	)
@@ -19948,6 +19951,11 @@ func xaExpandMacros(forms any) any {
 // Returns the module's AIR quote-label table (metadata slot 22): `vec` data label -> list of `(payload . quote-id)`.
 func xaCmodXcmqlbls(item any) any {
 	return alAt(alTail(alTail(alTail(item))), 22)
+}
+
+// Returns the `-g` debug-info request (nil, or t when the ELF finisher must hand back its layout for DWARF).
+func xaCmodXcmdbg(item any) any {
+	return alAt(alTail(alTail(alTail(item))), 23)
 }
 
 // Finds the quote id recorded for the data entry whose payload object is `payload` (identity, not contents).

@@ -1,0 +1,654 @@
+#!/usr/bin/env alien-run
+;;; tests/dwarf_debuginfo_test.aln -- `alien -g` DWARF debug info regression (image identity, sections, line table,
+;;; CFI, symbols) for static ELF, `--out-obj` and `--link-exe`, read back by a small ELF/DWARF reader written here;
+;;; readelf, addr2line, gdb and cc checks run when those tools exist and print [SKIP] otherwise.
+;;; Usage: [CLI=build/alien] ./tests/dwarf_debuginfo_test.aln [work-dir]
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+
+;; ---------------------------------------------------------------------------
+;; Test program
+;; ---------------------------------------------------------------------------
+
+;; Source of the program under test: three distinct recursive (so never inlined) levels, a module, a struct, a
+;; lambda, macro-generated definitions, an ADT, a trait impl and a redefinition, so every kind of user function is
+;; covered.
+(def prog-source ()
+  (join-lines
+    (list
+      ";; dwarf_debuginfo_test program"
+      "(struct point (x i64) (y i64))"
+      ""
+      "(module geo"
+      "  (export area)"
+      "  (def area ((p point)) -> i64"
+      "    (* (point-x p) (point-y p))))"
+      ""
+      "(import geo)"
+      ""
+      "(def c-level (n)"
+      "  (if (< n 1)"
+      "    (geo/area (make-point 2 3))"
+      "    (+ (c-level (- n 1)) 1)))"
+      ""
+      "(def b-level (n)"
+      "  (if (< n 1)"
+      "    (c-level 3)"
+      "    (+ (b-level (- n 1)) 1)))"
+      ""
+      "(def a-level (n)"
+      "  (let ((f (lambda (k) (+ (b-level k) 1))))"
+      "    (if (< n 1)"
+      "      (funcall f 2)"
+      "      (+ (a-level (- n 1)) 1))))"
+      ""
+      "(defmacro defpair (a b)"
+      "  `(progn (def ,a (x) (+ x 1)) (def ,b (x) (+ x 2))))"
+      ""
+      "(defpair gen-one gen-two)"
+      ""
+      "(data shape (circle (r i64)) (square (s i64)))"
+      ""
+      "(trait (Sized a) (size ((x a)) -> i64))"
+      "(impl (Sized shape)"
+      "  (def size ((x shape)) -> i64 (if (circle-p x) (circle-r x) (square-s x))))"
+      ""
+      "(def redef (x) (+ x 1))"
+      "(def redef (x) (+ x 100))"
+      ""
+      "(def main () !io"
+      "  (print (a-level 2))"
+      "  (print (+ (gen-one 1) (gen-two 1) (circle-r (circle 3)) (size (circle 3)) (redef 1))))"
+      ""
+      "(main)")
+    nil))
+
+;; Lines joined with a trailing newline each.
+(def join-lines ((xs any) (acc any)) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (join-lines (cdr xs) (cons "\n" (cons (car xs) acc)))))
+
+;; Last path component.
+(def basename ((p str)) -> str
+  (let ((i (s/last-index-of p "/")))
+    (if (fx< i 0) p (sub p (fx+ i 1) (len p)))))
+
+;; Lowercase hexadecimal digits of a non-negative integer.
+(def hex-of ((n i64)) -> str
+  (hex-loop n nil))
+
+;; Accumulate hex digits from the least significant one.
+(def hex-loop ((n i64) (acc any)) -> str
+  (let* ((d (fxand n 15))
+         (acc2 (cons (sub "0123456789abcdef" d (fx+ d 1)) acc)))
+    (if (fx< n 16) (bytes-concat acc2) (hex-loop (fxshr n 4) acc2))))
+
+;; One-based line of the first occurrence of `needle` in `text` (0 when absent).
+(def line-of ((text str) (needle str)) -> i64
+  (let ((at-pos (string-find text needle 0)))
+    (if (fx< at-pos 0) 0 (fx+ 1 (count-nl text 0 at-pos 0)))))
+
+;; One-based line of the last occurrence of `needle` in `text` (0 when absent).
+(def line-of-last ((text str) (needle str)) -> i64
+  (line-of-last-from text needle 0 -1))
+
+;; Scan for the last occurrence of `needle` from `pos`, remembering the latest hit.
+(def line-of-last-from ((text str) (needle str) (pos i64) (hit i64)) -> i64
+  (let ((at-pos (string-find text needle pos)))
+    (if (fx< at-pos 0)
+      (if (fx< hit 0) 0 (fx+ 1 (count-nl text 0 hit 0)))
+      (line-of-last-from text needle (fx+ at-pos 1) at-pos))))
+
+;; Newlines in `text[i..end)`.
+(def count-nl ((text str) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx>= i end) acc (count-nl text (fx+ i 1) end (if (fx= (byte text i) 10) (fx+ acc 1) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Little-endian readers
+;; ---------------------------------------------------------------------------
+
+;; Unsigned little-endian integer of `n` bytes at `off`.
+(def rd ((b str) (off i64) (n i64)) -> i64
+  (rd-loop b off (fx- n 1) 0))
+
+;; Accumulate bytes from the most significant one down.
+(def rd-loop ((b str) (off i64) (k i64) (acc i64)) -> i64
+  (if (fx< k 0) acc (rd-loop b off (fx- k 1) (fx+ (fx* acc 256) (byte b (fx+ off k))))))
+
+;; ULEB128 at `off`: `(value . next-offset)`.
+(def uleb ((b str) (off i64)) -> any
+  (uleb-loop b off 0 0))
+
+;; Accumulate ULEB128 groups.
+(def uleb-loop ((b str) (off i64) (shift i64) (acc i64)) -> any
+  (let* ((c (byte b off))
+         (acc2 (fxor acc (fxshl (fxand c 127) shift))))
+    (if (fx< c 128) (cons acc2 (fx+ off 1)) (uleb-loop b (fx+ off 1) (fx+ shift 7) acc2))))
+
+;; SLEB128 at `off`: `(value . next-offset)`.
+(def sleb ((b str) (off i64)) -> any
+  (sleb-loop b off 0 0))
+
+;; Accumulate SLEB128 groups, sign-extending from the last group.
+(def sleb-loop ((b str) (off i64) (shift i64) (acc i64)) -> any
+  (let* ((c (byte b off))
+         (acc2 (fxor acc (fxshl (fxand c 127) shift)))
+         (sh2 (fx+ shift 7)))
+    (cond
+      ((fx>= c 128) (sleb-loop b (fx+ off 1) sh2 acc2))
+      ((fx= (fxand c 64) 0) (cons acc2 (fx+ off 1)))
+      (t (cons (fx- acc2 (fxshl 1 sh2)) (fx+ off 1))))))
+
+;; NUL-terminated string at `off`.
+(def cstr-at ((b str) (off i64)) -> str
+  (let ((e (string-find b (bytes-byte 0) off)))
+    (sub b off (if (fx< e 0) (len b) e))))
+
+;; ---------------------------------------------------------------------------
+;; ELF sections and symbols
+;; ---------------------------------------------------------------------------
+
+;; Section table of an ELF64 image as a map name -> `#(offset size addr)` (empty without section headers).
+(def sections ((b str)) -> any
+  (let* ((shoff (rd b 40 8))
+         (shnum (rd b 60 2))
+         (stridx (rd b 62 2)))
+    (if (or (fx= shoff 0) (fx= shnum 0) (fx> (fx+ shoff (fx* shnum 64)) (len b)))
+      (map)
+      (sections-loop b shoff shnum (rd b (fx+ (fx+ shoff (fx* stridx 64)) 24) 8) 0 (map)))))
+
+;; Read section headers `i..shnum` into the name map.
+(def sections-loop ((b str) (shoff i64) (shnum i64) (stroff i64) (i i64) (m any)) -> any
+  (if (fx>= i shnum)
+    m
+    (let ((h (fx+ shoff (fx* i 64))))
+      (sections-loop b shoff shnum stroff (fx+ i 1)
+        (put m (cstr-at b (fx+ stroff (rd b h 4))) (vec (rd b (fx+ h 24) 8) (rd b (fx+ h 32) 8) (rd b (fx+ h 16) 8)))))))
+
+;; Bytes of a named section ("" when absent).
+(def sec-bytes ((b str) (secs any) (name str)) -> str
+  (let ((e (get secs name)))
+    (if (null e) "" (sub b (at e 0) (fx+ (at e 0) (at e 1))))))
+
+;; Function symbols of `.symtab` as a map name -> `(value . size)`.
+(def symbols ((b str) (secs any)) -> any
+  (let ((st (sec-bytes b secs ".symtab"))
+        (strs (sec-bytes b secs ".strtab")))
+    (symbols-loop st strs 24 (map))))
+
+;; Read 24-byte symbol entries from `off`.
+(def symbols-loop ((st str) (strs str) (off i64) (m any)) -> any
+  (if (fx> (fx+ off 24) (len st))
+    m
+    (symbols-loop st strs (fx+ off 24)
+      (if (fx= (fxand (byte st (fx+ off 4)) 15) 2)
+        (put m (cstr-at strs (rd st off 4)) (cons (rd st (fx+ off 8) 8) (rd st (fx+ off 16) 8)))
+        m))))
+
+;; ---------------------------------------------------------------------------
+;; DWARF 4 line programs
+;; ---------------------------------------------------------------------------
+;; Rows are `#(address file-name line end-sequence-p)`; every unit of `.debug_line` is decoded.
+
+;; All rows of all line-program units, in order.
+(def line-rows ((dl str)) -> any
+  (line-units dl 0 nil))
+
+;; Decode the unit at `off` and the units after it.
+(def line-units ((dl str) (off i64) (acc any)) -> any
+  (if (fx>= (fx+ off 4) (len dl))
+    acc
+    (let* ((ulen (rd dl off 4))
+           (end (fx+ (fx+ off 4) ulen))
+           (hlen (rd dl (fx+ off 6) 4))
+           (prog (fx+ (fx+ off 10) hlen))
+           (opbase (byte dl (fx+ off 15)))
+           (files (line-files dl (skip-strs dl (fx+ (fx+ off 15) opbase)) nil))
+           (hdr (vec (byte dl (fx+ off 10)) (line-base dl (fx+ off 13)) (byte dl (fx+ off 14)) opbase files)))
+      (line-units dl end (append acc (line-prog dl prog end hdr (line-st0) nil))))))
+
+;; Signed line base byte.
+(def line-base ((dl str) (off i64)) -> i64
+  (let ((v (byte dl off))) (if (fx>= v 128) (fx- v 256) v)))
+
+;; Offset after a list of NUL-terminated strings ended by an empty one.
+(def skip-strs ((dl str) (off i64)) -> i64
+  (if (fx= (byte dl off) 0) (fx+ off 1) (skip-strs dl (fx+ (string-find dl (bytes-byte 0) off) 1))))
+
+;; File names of a version 4 header from `off` (in index order from 1).
+(def line-files ((dl str) (off i64) (acc any)) -> any
+  (if (fx= (byte dl off) 0)
+    (reverse acc)
+    (let* ((nm (cstr-at dl off))
+           (p1 (uleb dl (fx+ off (fx+ (len nm) 1))))
+           (p2 (uleb dl (cdr p1)))
+           (p3 (uleb dl (cdr p2))))
+      (line-files dl (cdr p3) (cons nm acc)))))
+
+;; Initial line state `#(address file line)`.
+(def line-st0 () (vec 0 1 1))
+
+;; Row of the state.
+(def line-row ((st any) (hdr any) (end-p bool)) -> any
+  (vec (at st 0) (nth (fx- (at st 1) 1) (at hdr 4)) (at st 2) end-p))
+
+;; Interpret line-program opcodes from `off` to `end`; `hdr` is `#(min-inst line-base line-range opcode-base files)`.
+(def line-prog ((dl str) (off i64) (end i64) (hdr any) (st any) (acc any)) -> any
+  (if (fx>= off end)
+    (reverse acc)
+    (let ((op (byte dl off)))
+      (cond
+        ((fx>= op (at hdr 3))
+         (let* ((adj (fx- op (at hdr 3)))
+                (st2 (vec (fx+ (at st 0) (fx* (fx/ adj (at hdr 2)) (at hdr 0)))
+                          (at st 1)
+                          (fx+ (at st 2) (fx+ (at hdr 1) (fxmod adj (at hdr 2)))))))
+           (line-prog dl (fx+ off 1) end hdr st2 (cons (line-row st2 hdr nil) acc))))
+        ((fx= op 0) (line-ext dl (uleb dl (fx+ off 1)) end hdr st acc))
+        (t (line-std dl off op end hdr st acc))))))
+
+;; Extended opcode (`lp` = `(length . offset of the sub-opcode)`): end_sequence, set_address, others skipped.
+(def line-ext ((dl str) (lp any) (end i64) (hdr any) (st any) (acc any)) -> any
+  (let* ((sub-op (byte dl (cdr lp)))
+         (next (fx+ (cdr lp) (car lp))))
+    (cond
+      ((fx= sub-op 1) (line-prog dl next end hdr (line-st0) (cons (line-row st hdr t) acc)))
+      ((fx= sub-op 2) (line-prog dl next end hdr (vec (rd dl (fx+ (cdr lp) 1) 8) (at st 1) (at st 2)) acc))
+      (t (line-prog dl next end hdr st acc)))))
+
+;; Standard opcodes 1..12.
+(def line-std ((dl str) (off i64) (op i64) (end i64) (hdr any) (st any) (acc any)) -> any
+  (cond
+    ((fx= op 1) (line-prog dl (fx+ off 1) end hdr st (cons (line-row st hdr nil) acc)))
+    ((fx= op 2) (let ((u (uleb dl (fx+ off 1))))
+                  (line-prog dl (cdr u) end hdr (vec (fx+ (at st 0) (fx* (car u) (at hdr 0))) (at st 1) (at st 2)) acc)))
+    ((fx= op 3) (let ((v (sleb dl (fx+ off 1))))
+                  (line-prog dl (cdr v) end hdr (vec (at st 0) (at st 1) (fx+ (at st 2) (car v))) acc)))
+    ((fx= op 4) (let ((u (uleb dl (fx+ off 1))))
+                  (line-prog dl (cdr u) end hdr (vec (at st 0) (car u) (at st 2)) acc)))
+    ((fx= op 8) (line-prog dl (fx+ off 1) end hdr
+                  (vec (fx+ (at st 0) (fx* (fx/ (fx- 255 (at hdr 3)) (at hdr 2)) (at hdr 0))) (at st 1) (at st 2)) acc))
+    ((fx= op 9) (line-prog dl (fx+ off 3) end hdr (vec (fx+ (at st 0) (rd dl (fx+ off 1) 2)) (at st 1) (at st 2)) acc))
+    ((or (fx= op 5) (fx= op 12)) (line-prog dl (cdr (uleb dl (fx+ off 1))) end hdr st acc))
+    (t (line-prog dl (fx+ off 1) end hdr st acc))))
+
+;; The row covering `addr`: a non-end row at or below it whose successor in the same sequence lies above it, or nil.
+(def row-for ((rows any) (addr i64)) -> any
+  (cond
+    ((or (null rows) (null (cdr rows))) nil)
+    ((and (not (at (car rows) 3)) (fx<= (at (car rows) 0) addr) (fx< addr (at (cadr rows) 0))) (car rows))
+    (t (row-for (cdr rows) addr))))
+
+;; ---------------------------------------------------------------------------
+;; .debug_frame and .debug_info walkers
+;; ---------------------------------------------------------------------------
+
+;; FDE start addresses of `.debug_frame` with the count of CIEs: `(cie-count . map start -> range)`; nil when an
+;; entry is malformed (zero length, or running past the section, or an FDE not pointing at a CIE offset).
+(def frame-entries ((df str) (off i64) (cies any) (fdes any)) -> any
+  (cond
+    ((fx= off (len df)) (cons (len cies) fdes))
+    ((fx> (fx+ off 4) (len df)) nil)
+    (t
+     (let* ((ln (rd df off 4))
+            (next (fx+ (fx+ off 4) ln))
+            (id (rd df (fx+ off 4) 4)))
+       (cond
+         ((or (fx= ln 0) (fx> next (len df))) nil)
+         ((fx= id 4294967295) (frame-entries df next (cons off cies) fdes))
+         ((not (member id cies)) nil)
+         (t (frame-entries df next cies (put fdes (rd df (fx+ off 8) 8) (rd df (fx+ off 16) 8)))))))))
+
+;; Compile units of `.debug_info` whose headers are version 4 with 8-byte addresses and whose lengths tile the
+;; section exactly; -1 when not.
+(def info-units ((di str) (off i64) (n i64)) -> i64
+  (cond
+    ((fx= off (len di)) n)
+    ((fx> (fx+ off 11) (len di)) -1)
+    ((not (and (fx= (rd di (fx+ off 4) 2) 4) (fx= (byte di (fx+ off 10)) 8))) -1)
+    (t (info-units di (fx+ (fx+ off 4) (rd di off 4)) (fx+ n 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Checks
+;; ---------------------------------------------------------------------------
+
+;; Print a check result and return 0 on pass or 1 on failure.
+(def check ((name str) (ok bool) (detail str)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name (if (or ok (fx= (len detail) 0)) "" (cat ": " detail))))
+    (if ok 0 1)))
+
+;; True when the two images agree on every byte below `n` outside the ELF header's section-table fields (e_shoff at
+;; 40..47, e_shentsize/e_shnum/e_shstrndx at 58..63).
+(def image-same-p ((a str) (b str) (n i64)) -> bool
+  (and (equal (sub a 0 40) (sub b 0 40))
+       (equal (sub a 48 58) (sub b 48 58))
+       (equal (sub a 64 n) (sub b 64 n))))
+
+;; Line-table and symbol checks of one user function: the symbol exists with a size and the row at its address
+;; names `prog.aln` at the expected line.
+(def check-fn ((syms any) (rows any) (name str) (want i64)) -> i64 !io
+  (let* ((sy (get syms name))
+         (row (if (null sy) nil (row-for rows (car sy))))
+         (got (if (null row) "no row" (cat (basename (at row 1)) ":" (str (at row 2))))))
+    (check (cat "line table: " name " -> prog.aln:" (str want))
+           (and sy (fx> (cdr sy) 0) row (equal got (cat "prog.aln:" (str want))))
+           (if (null sy) "no symbol" got))))
+
+;; Run `argv` and return `(rc . stdout+stderr)`.
+(def run ((argv any)) -> any !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Cross-check with readelf: the debug dump decodes with no warning and shows the subprograms.
+(def check-readelf ((dbg str)) -> i64 (!io !fs-ro !exec)
+  (let ((re (sh/sys-which "readelf")))
+    (if (null re)
+      (progn (print "[SKIP] readelf cross-check: readelf not found") 0)
+      (let* ((r (sh/exec-cmd (list re "--debug-dump=info,line,frames,aranges" dbg) ""))
+             (out (at r 1)))
+        (check "readelf decodes .debug_info/.debug_line/.debug_frame/.debug_aranges without warnings"
+               (and (fx= (at r 0) 0) (fx= (len (at r 2)) 0)
+                    (fx>= (string-find out "DW_TAG_subprogram" 0) 0)
+                    (fx>= (string-find out "c-level" 0) 0)
+                    (fx>= (string-find out "DW_CFA_def_cfa" 0) 0))
+               (sub (at r 2) 0 (s/min-i64 (list 300 (len (at r 2))))))))))
+
+;; Cross-check with addr2line: the address of `c-level` maps to its name and definition line.
+(def check-addr2line ((dbg str) (syms any) (want i64)) -> i64 (!io !fs-ro !exec)
+  (let ((a2l (sh/sys-which "addr2line"))
+        (sy (get syms "c-level")))
+    (if (null a2l)
+      (progn (print "[SKIP] addr2line cross-check: addr2line not found") 0)
+      (let ((r (run (list a2l "-f" "-e" dbg (cat "0x" (hex-of (if sy (car sy) 0)))))))
+        (check "addr2line -f maps c-level to prog.aln:<line>"
+               (and (fx= (car r) 0) (fx>= (string-find (cdr r) "c-level\n" 0) 0)
+                    (fx>= (string-find (cdr r) (cat "prog.aln:" (str want)) 0) 0))
+               (cdr r))))))
+
+;; Cross-check with gdb: a breakpoint on c-level's `def` line stops there and the backtrace unwinds through the
+;; three levels and main. A gdb that cannot trace processes here (ptrace denied) is reported as [SKIP].
+(def check-gdb ((dbg str) (want i64)) -> i64 (!io !fs-ro !exec)
+  (let ((gdb (sh/sys-which "gdb"))
+        (to (sh/sys-which "timeout")))
+    (if (or (null gdb) (null to))
+      (progn (print (cat "[SKIP] gdb backtrace: " (if (null gdb) "gdb" "timeout") " not found")) 0)
+      (let* ((r (run (list to "60" gdb "-batch" "-nx" "-ex" (cat "break prog.aln:" (str want)) "-ex" "run" "-ex" "bt" dbg)))
+             (out (cdr r))
+             (c (string-find out "#0  c-level" 0))
+             (b (string-find out "in b-level" 0))
+             (a (string-find out "in a-level" 0))
+             (m (string-find out "in main" 0)))
+        (if (or (fx>= (string-find out "ptrace" 0) 0) (fx>= (string-find out "Operation not permitted" 0) 0))
+          (progn (print "[SKIP] gdb backtrace: gdb cannot trace processes here") 0)
+          (check "gdb: break on c-level's def line, backtrace c-level <- b-level <- a-level <- main"
+                 (and (fx>= c 0) (fx> b c) (fx> a b) (fx> m a)) (sub out 0 (s/min-i64 (list 600 (len out))))))))))
+
+;; Checks on the -g image `dbg` against the plain image `plain` of the same program.
+(def check-image ((plain str) (dbg str) (src str)) -> i64 !io
+  (let* ((secs (sections dbg))
+         (syms (symbols dbg secs))
+         (rows (line-rows (sec-bytes dbg secs ".debug_line")))
+         (fr (frame-entries (sec-bytes dbg secs ".debug_frame") 0 nil (map)))
+         (cl (get syms "c-level"))
+         (f1 (check "-g leaves the loaded image byte-identical (ELF header section-table fields aside)"
+                    (and (fx> (len dbg) (len plain)) (fx= (rd plain 40 8) 0) (fx= (rd plain 60 2) 0)
+                         (fx>= (rd dbg 40 8) (len plain)) (image-same-p plain dbg (len plain)))
+                    ""))
+         (f2 (check "sections .text .debug_info .debug_abbrev .debug_line .debug_frame .debug_ranges .debug_aranges .symtab"
+                    (and (has secs ".text") (has secs ".debug_info") (has secs ".debug_abbrev") (has secs ".debug_line")
+                         (has secs ".debug_frame") (has secs ".debug_ranges") (has secs ".debug_aranges")
+                         (has secs ".symtab") (has secs ".strtab"))
+                    (str (map-keys secs))))
+         (f3 (check ".debug_info: two version-4 compile units (program, runtime) tiling the section"
+                    (fx= (info-units (sec-bytes dbg secs ".debug_info") 0 0) 2) ""))
+         (f4 (check ".symtab names user, module, struct, lambda and runtime functions"
+                    (and (has syms "main") (has syms "geo/area") (has syms "make-point") (has syms "a-level.lambda0")
+                         (has syms "_start") (has syms "rt_alloc"))
+                    ""))
+         (f5 (fx+ (fx+ (check-fn syms rows "c-level" (line-of src "(def c-level"))
+                       (check-fn syms rows "b-level" (line-of src "(def b-level")))
+                  (fx+ (check-fn syms rows "a-level" (line-of src "(def a-level"))
+                       (fx+ (check-fn syms rows "geo/area" (line-of src "(def area"))
+                            (check-fn syms rows "a-level.lambda0" (line-of src "(def a-level"))))))
+         (f5b (check-more-lines syms rows src))
+         (f6 (check ".debug_frame: one CIE and an FDE starting at every user function"
+                    (and fr (fx= (car fr) 1) cl (has (cdr fr) (car cl))
+                         (has (cdr fr) (car (get-or syms "b-level" (cons -1 0))))
+                         (has (cdr fr) (car (get-or syms "main" (cons -1 0)))))
+                    (if (null fr) "malformed .debug_frame" ""))))
+    (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (fx+ (fx+ f5 f5b) f6)))))
+
+;; Lines of the functions the scanner names indirectly: macro-generated definitions at the macro call, ADT helpers
+;; at their `data` form, a trait impl method (z-encoded helper name) at its `def`, and a redefined function at its
+;; last definition; and a line row for the entry of every function symbol (user and runtime alike).
+(def check-more-lines ((syms any) (rows any) (src str)) -> i64 !io
+  (let ((uncovered (uncovered-syms (map-keys syms) syms rows nil)))
+    (fx+ (fx+ (check-fn syms rows "gen-two" (line-of src "(defpair gen-one"))
+              (check-fn syms rows "circle-r" (line-of src "(data shape")))
+         (fx+ (fx+ (check-fn syms rows "__xat_impl_sizzed_shape_sizze" (line-of src "  (def size ((x shape))"))
+                   (check-fn syms rows "redef" (line-of-last src "(def redef")))
+              (check "every function symbol's entry has a line row" (null uncovered) (str uncovered))))))
+
+;; Function symbols (with a size) whose entry address no line row covers.
+(def uncovered-syms ((names any) (syms any) (rows any) (acc any)) -> any
+  (if (null names)
+    acc
+    (let ((sy (get syms (car names))))
+      (uncovered-syms (cdr names) syms rows
+        (if (and (fx> (cdr sy) 0) (null (row-for rows (car sy)))) (cons (car names) acc) acc)))))
+
+;; Checks that -g refuses the targets M0 does not cover, with a clear message.
+(def check-unsupported ((cli str) (src-path str) (work str)) -> i64 (!io !exec)
+  (let ((r1 (run (list cli "--file" src-path "--bin" (sh/path-join work "a64") "-g" "--target" "aarch64-linux"))))
+    (check "-g --target aarch64-linux fails with a clear unsupported message"
+           (and (not (fx= (car r1) 0)) (fx>= (string-find (cdr r1) "-g is not supported for --target aarch64-linux" 0) 0))
+           (cdr r1))))
+
+;; `--out-obj -g`: the object keeps the plain object's code and data bytes and gains the debug sections with their
+;; relocations and source-named function symbols.
+(def check-obj ((cli str) (src-path str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((po (sh/path-join work "plain.o"))
+         (go (sh/path-join work "dbg.o"))
+         (r1 (run (list cli "--file" src-path "--out-obj" po)))
+         (r2 (run (list cli "--file" src-path "--out-obj" go "-g"))))
+    (if (not (and (fx= (car r1) 0) (fx= (car r2) 0)))
+      (check "--out-obj with and without -g" nil (cat (cdr r1) (cdr r2)))
+      (let* ((pb (read-file po))
+             (gb (read-file go))
+             (ps (sections pb))
+             (gs (sections gb))
+             (syms (symbols gb gs)))
+        (fx+ (check "--out-obj -g keeps the plain object's .text and .data bytes"
+                    (and (equal (sec-bytes pb ps ".text") (sec-bytes gb gs ".text"))
+                         (equal (sec-bytes pb ps ".data") (sec-bytes gb gs ".data")))
+                    "")
+             (check "--out-obj -g adds .debug_* sections, their .rela.debug_* relocations and source-named symbols"
+                    (and (has gs ".debug_info") (has gs ".debug_line") (has gs ".debug_frame") (has gs ".debug_aranges")
+                         (fx> (len (sec-bytes gb gs ".rela.debug_info")) 0) (fx> (len (sec-bytes gb gs ".rela.debug_line")) 0)
+                         (fx> (len (sec-bytes gb gs ".rela.debug_frame")) 0)
+                         (has syms "c-level") (has syms "a-level.lambda0") (has syms "geo/area"))
+                    (str (map-keys gs))))))))
+
+;; `--link-exe -g` through the host C toolchain: the linker relocates the debug sections, so the linked executable's
+;; line table must name prog.aln at each function's definition line ([SKIP] without cc).
+(def check-link ((cli str) (src-path str) (work str) (src str)) -> i64 (!io !fs !exec)
+  (if (null (sh/sys-which "cc"))
+    (progn (print "[SKIP] --link-exe -g: cc not found") 0)
+    (let* ((exe (sh/path-join work "linked"))
+           (plain (sh/path-join work "linked-plain"))
+           (r (run (list cli "--file" src-path "--link-exe" exe "-g")))
+           (r0 (run (list cli "--file" src-path "--link-exe" plain))))
+      (if (not (and (fx= (car r) 0) (fx= (car r0) 0)))
+        (check "--link-exe with and without -g" nil (cat (cdr r) (cdr r0)))
+        (let* ((b (read-file exe))
+               (secs (sections b))
+               (syms (symbols b secs))
+               (rows (line-rows (sec-bytes b secs ".debug_line")))
+               (o1 (run (list exe)))
+               (o0 (run (list plain))))
+          (fx+ (check "--link-exe -g output runs like the plain link, and names no temporary build directory"
+                      (and (equal o1 o0) (fx> (len (cdr o1)) 0) (fx< (string-find b ".alien-build" 0) 0)) (cdr o1))
+               (fx+ (check-fn syms rows "c-level" (line-of src "(def c-level"))
+                    (check-fn syms rows "geo/area" (line-of src "(def area")))))))))
+
+;; Program and C host for the FFI unwinding check: an `export-c` entry that calls C, which calls back into Alien
+;; through an `ffi-callback` that raises; `(alien-src . c-src)`.
+(def ffi-sources () -> any
+  (cons (join-lines
+          (list "(extern-c c-apply \"c_apply\" ((f (c-fn ((a i64)) -> i64)) (x i64)) -> i64)"
+                "(def cb-body ((a i64)) -> i64"
+                "  (if (= a 0) (error \"boom-in-callback\") (+ a 1)))"
+                "(def run-cb ((x i64)) -> i64 !ffi"
+                "  (c-apply (ffi-callback cb-body ((a i64)) -> i64) x))"
+                "(export-c \"alien_run_cb\" run-cb ((x i64)) -> i64)")
+          nil)
+        (join-lines
+          (list "#include <stdint.h>"
+                "#include \"cb.h\""
+                "int64_t c_apply(int64_t (*f)(int64_t), int64_t x) { return f(x) + 1000; }"
+                "static int64_t mid(int64_t v) { return alien_run_cb(v); }"
+                "int main(void) { alien_lib_init(); return (int)(mid(0) == 1000 ? 0 : 1); }")
+          nil)))
+
+;; gdb, stopped inside the error handler of an `ffi-callback` raised under C code called from an `export-c` entry
+;; of a `--link-shared -g` library, unwinds through every Alien and C frame up to the C `main`. [SKIP] without cc
+;; or gdb, or when gdb cannot trace processes.
+(def check-ffi-gdb ((cli str) (work str)) -> i64 (!io !fs !exec)
+  (let ((cc (sh/sys-which "cc"))
+        (gdb (sh/sys-which "gdb"))
+        (to (sh/sys-which "timeout")))
+    (if (or (null cc) (null gdb) (null to))
+      (progn (print (cat "[SKIP] ffi gdb backtrace: " (cond ((null cc) "cc") ((null gdb) "gdb") (t "timeout")) " not found")) 0)
+      (let* ((dir (sh/path-join work "ffi"))
+             (_m (sh/mkdir-p dir))
+             (srcs (ffi-sources))
+             (_w1 (write-file (sh/path-join dir "cb.aln") (car srcs)))
+             (_w2 (write-file (sh/path-join dir "host.c") (cdr srcs)))
+             (lib (sh/path-join dir "libcb.so"))
+             (host (sh/path-join dir "host"))
+             (r1 (run (list cli "--file" (sh/path-join dir "cb.aln") "-g" "--lib" "--link-shared" lib
+                            "--emit-header" (sh/path-join dir "cb.h"))))
+             (r2 (if (fx= (car r1) 0)
+                   (run (list cc "-g" "-O0" "-I" dir (sh/path-join dir "host.c") "-L" dir "-lcb" (cat "-Wl,-rpath," dir) "-o" host))
+                   r1)))
+        (if (not (fx= (car r2) 0))
+          (check "ffi gdb backtrace: build the -g library and its C host" nil (cdr r2))
+          (check-ffi-bt to gdb host))))))
+
+;; Run gdb on the FFI host and check the backtrace frame order.
+(def check-ffi-bt ((to str) (gdb str) (host str)) -> i64 (!io !exec)
+  (let* ((r (run (list to "60" gdb "-batch" "-nx" "-ex" "set breakpoint pending on" "-ex" "break rt_ffi_set_last_err_val"
+                       "-ex" "run" "-ex" "bt 12" host)))
+         (out (cdr r))
+         (p1 (string-find out "__alien_cb_" 0))
+         (p2 (string-find out "in c_apply" 0))
+         (p3 (string-find out "in run-cb" 0))
+         (p4 (string-find out "in alien_run_cb" 0))
+         (p5 (string-find out "in mid" 0))
+         (p6 (string-find out "in main" 0)))
+    (if (or (fx>= (string-find out "ptrace" 0) 0) (fx>= (string-find out "Operation not permitted" 0) 0))
+      (progn (print "[SKIP] ffi gdb backtrace: gdb cannot trace processes here") 0)
+      (check "gdb unwinds an ffi-callback error handler through C and export-c frames to the C main"
+             (and (fx>= p1 0) (fx> p2 p1) (fx> p3 p2) (fx> p4 p3) (fx> p5 p4) (fx> p6 p5))
+             (sub out 0 (s/min-i64 (list 900 (len out))))))))
+
+;; `--debug-prefix-map` with relative and with absolute prefixes: the same program in two directories, built from
+;; the work directory once with relative maps (`repro1=.`, `.=/build`) and once with their absolute equivalents,
+;; gives identical `-g` binaries and objects that name no build directory. Both forms are exercised whether `work`
+;; is relative (the default) or absolute.
+(def check-repro ((cli str) (work str) (src str)) -> i64 (!io !fs !exec)
+  (let* ((base (abs-path work))
+         (acli (if (fx>= (string-find cli "/" 0) 0) (abs-path cli) cli))
+         (_m (and (sh/mkdir-p (sh/path-join work "repro1")) (sh/mkdir-p (sh/path-join work "repro2"))))
+         (_w (and (write-file (sh/path-join work "repro1/p.aln") src) (write-file (sh/path-join work "repro2/p.aln") src)))
+         (rel (list "repro1=." ".=/build"))
+         (abs (list (cat base "/repro2=.") (cat base "=/build")))
+         (b1 (repro-build acli base "repro1" rel "bin"))
+         (b2 (repro-build acli base "repro2" abs "bin"))
+         (o1 (repro-build acli base "repro1" rel "obj"))
+         (o2 (repro-build acli base "repro2" abs "obj")))
+    (fx+ (check "-g --debug-prefix-map, relative and absolute prefixes: identical binaries naming no build directory"
+                (and (stringp b1) (equal b1 b2) (fx< (string-find b1 base 0) 0)) (if (stringp b1) "" "build failed"))
+         (check "--out-obj -g --debug-prefix-map, relative and absolute prefixes: identical objects naming no build directory"
+                (and (stringp o1) (equal o1 o2) (fx< (string-find o1 base 0) 0)) (if (stringp o1) "" "build failed")))))
+
+;; Absolute form of `p` against the current directory.
+(def abs-path ((p str)) -> str !fs-ro
+  (if (and (fx> (len p) 0) (fx= (byte p 0) 47))
+    p
+    (let ((cwd (sh/cwd))) (if (stringp cwd) (cat cwd "/" p) p))))
+
+;; Build `<sub>/p.aln` with `-g` and the prefix maps `maps` as a binary or an object, running the compiler in the
+;; directory `base` (through `/bin/sh -c 'cd ...'`); the output's bytes, or nil.
+(def repro-build ((cli str) (base str) (sub str) (maps any) (kind str)) -> any (!fs !exec)
+  (let* ((out (cat sub (if (equal kind "bin") "/p.bin" "/p.o")))
+         (argv (append (list "/bin/sh" "-c" "cd \"$1\" || exit 1; shift; exec \"$@\"" "sh" base
+                             cli "--file" (cat sub "/p.aln") "-g" (if (equal kind "bin") "--bin" "--out-obj") out)
+                       (map-flags maps nil)))
+         (r (run argv)))
+    (if (fx= (car r) 0) (read-file (sh/path-join base out)) nil)))
+
+;; `--debug-prefix-map` argv entries for the maps, in order.
+(def map-flags ((maps any) (acc any)) -> any
+  (if (null maps) (reverse acc) (map-flags (cdr maps) (cons (car maps) (cons "--debug-prefix-map" acc)))))
+
+;; `-g` in a mode that builds nothing fails instead of being dropped.
+(def check-modes ((cli str) (src-path str)) -> i64 (!io !exec)
+  (let ((r1 (run (list cli "--file" src-path "--render" "py" "-g")))
+        (r2 (run (list cli "--jit-aln" src-path "--run" "main" "-g"))))
+    (check "-g with --render and --jit-aln fails closed"
+           (and (not (fx= (car r1) 0)) (fx>= (string-find (cdr r1) "-g cannot be combined with --render" 0) 0)
+                (not (fx= (car r2) 0)) (fx>= (string-find (cdr r2) "-g cannot be combined with --jit-aln" 0) 0))
+           (cat (cdr r1) (cdr r2)))))
+
+;; `llvm-dwarfdump --verify` accepts the `-g` binary and object ([SKIP] when it is not installed).
+(def check-dwarfdump ((work str)) -> i64 (!io !fs-ro !exec)
+  (let ((dd (or (sh/sys-which "llvm-dwarfdump")
+                (if (sh/exec-p "/opt/llvm/bin/llvm-dwarfdump") "/opt/llvm/bin/llvm-dwarfdump" nil))))
+    (if (null dd)
+      (progn (print "[SKIP] llvm-dwarfdump --verify: llvm-dwarfdump not found") 0)
+      (let ((r1 (run (list dd "--verify" (sh/path-join work "dbg"))))
+            (r2 (run (list dd "--verify" (sh/path-join work "dbg.o")))))
+        (check "llvm-dwarfdump --verify: no errors in the -g binary and object"
+               (and (fx= (car r1) 0) (fx= (car r2) 0)) (cat (cdr r1) (cdr r2)))))))
+
+;; Compile `src-path` with and without -g, run both and check the -g image and the unsupported modes.
+(def run-checks ((cli str) (work str) (src-path str) (src str)) -> i64 (!io !fs !exec)
+  (let* ((plain-p (sh/path-join work "plain"))
+         (dbg-p (sh/path-join work "dbg"))
+         (c1 (run (list cli "--file" src-path "--bin" plain-p)))
+         (c2 (run (list cli "--file" src-path "--bin" dbg-p "-g"))))
+    (if (not (and (fx= (car c1) 0) (fx= (car c2) 0)))
+      (check "compile with and without -g" nil (cat (cdr c1) (cdr c2)))
+      (let* ((o1 (run (list plain-p)))
+             (o2 (run (list dbg-p)))
+             (f0 (check "-g binary runs and prints what the plain one does"
+                        (and (fx= (car o1) 0) (equal (cdr o1) (cdr o2)) (equal (cdr o1) "14\n112\n"))
+                        (cat (cdr o1) " / " (cdr o2))))
+             (plain (read-file plain-p))
+             (dbg (read-file dbg-p))
+             (want (line-of src "(def c-level"))
+             (syms (symbols dbg (sections dbg))))
+        (fx+ (fx+ f0 (check-image plain dbg src))
+             (fx+ (fx+ (check-readelf dbg-p) (check-addr2line dbg-p syms want))
+                  (fx+ (fx+ (check-gdb dbg-p want) (check-unsupported cli src-path work))
+                       (fx+ (fx+ (check-obj cli src-path work) (check-link cli src-path work src))
+                            (fx+ (fx+ (check-ffi-gdb cli work) (check-repro cli work src))
+                                 (fx+ (check-modes cli src-path) (check-dwarfdump work)))))))))))
+
+;; Entry point: write the program to the work directory and run every check; exit status 1 on any failure.
+(def xa-cli-main () (!io !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (work (if (pairp args) (car args) "build/dwarf_debuginfo_test"))
+         (cli0 (sh/getenv "CLI"))
+         (cli (if (and (stringp cli0) (fx> (len cli0) 0)) cli0 "build/alien")))
+    (if (not (sh/mkdir-p work))
+      (progn (print-err (cat "FAIL: could not create work directory: " work)) 1)
+      (let* ((src-path (sh/path-join work "prog.aln"))
+             (src (prog-source))
+             (_w (write-file src-path src))
+             (fails (run-checks cli work src-path src)))
+        (progn
+          (print (if (fx= fails 0) "dwarf-debuginfo: all checks passed" (cat "dwarf-debuginfo: " (str fails) " check(s) failed")))
+          (if (fx= fails 0) 0 1))))))

@@ -2,7 +2,8 @@
 ;;;
 ;;; 100% pure (--caps none). Implements SGD (with momentum and weight decay),
 ;;; PyTorch-compatible decoupled AdamW, cosine warmup LR schedule, and global
-;;; L2 gradient norm clipping over arbitrary PyTrees.
+;;; L2 gradient norm clipping over arbitrary PyTrees. AdamWCfg bundles AdamW hyperparameters
+;;; behind refined field types, so --check-contracts rejects an invalid config at construction.
 
 (module exp.ml.optim
   (import exp.ml.math_pure :as mp)
@@ -15,6 +16,8 @@
           AdamState make-adamstate adamstate-p adamstate-step adamstate-m adamstate-v
           sgd-init sgd-step
           adamw-init adamw-step adamw-step-error
+          AdamWCfg make-adamwcfg adamwcfg-p adamwcfg-lr adamwcfg-beta1 adamwcfg-beta2
+          adamwcfg-eps adamwcfg-weight-decay adamw-default-cfg adamw-step-cfg
           cosine-warmup-lr
           global-grad-norm clip-grad-norm-with-total clip-grad-norm)
 
@@ -28,6 +31,23 @@
     (step i64)
     (m any)
     (v any))
+
+  ;; Finite non-negative f64 (learning rates, weight decay); x - x = 0 rejects NaN and +-inf.
+  (type NonNegF64 (f64 x (and (f64= (f64- x x) 0.0) (not (f64< x 0.0)))))
+
+  ;; Adam moment decay rate in [0, 1); NaN fails the strict upper bound.
+  (type Beta (f64 b (and (not (f64< b 0.0)) (f64< b 1.0))))
+
+  ;; Finite strictly positive f64 (Adam epsilon).
+  (type PosF64 (f64 x (and (f64= (f64- x x) 0.0) (f64> x 0.0))))
+
+  ;; AdamW hyperparameters with field invariants mirroring adamw-step-error (weight decay non-negative, as in PyTorch).
+  (struct AdamWCfg
+    (lr NonNegF64)
+    (beta1 Beta)
+    (beta2 Beta)
+    (eps PosF64)
+    (weight-decay NonNegF64))
 
   ;; ---------------------------------------------------------------------------
   ;; Internal helpers
@@ -663,6 +683,15 @@
                (res (adamw-walk params grads (adamstate-m state) (adamstate-v state) sc (map))))
           (cons (adamwalkres-p res)
                 (make-adamstate step1 (adamwalkres-m res) (adamwalkres-v res)))))))
+
+  ;; PyTorch AdamW defaults (betas 0.9/0.999, eps 1e-8, weight decay 0.01) at learning rate lr.
+  (def adamw-default-cfg ((lr NonNegF64)) -> AdamWCfg
+    (make-adamwcfg lr 0.9 0.999 1e-8 0.01))
+
+  ;; Performs one AdamW update from a typed config; identical to adamw-step with the unpacked fields.
+  (def adamw-step-cfg ((params any) (grads any) (state AdamState) (cfg AdamWCfg)) -> (pair any AdamState)
+    (adamw-step params grads state (adamwcfg-lr cfg) (adamwcfg-beta1 cfg) (adamwcfg-beta2 cfg)
+                (adamwcfg-eps cfg) (adamwcfg-weight-decay cfg)))
 
   ;; ---------------------------------------------------------------------------
   ;; Learning rate schedule

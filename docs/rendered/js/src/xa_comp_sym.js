@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 68 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 69 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -74,6 +74,15 @@ function xaSymDisp(tp) {
  */
 function xaSymWidenOkP(t1, t2) {
   return (al_truthy(xaSymLitP(t1)) ? al_equal(t2, "sym") : null);
+}
+
+/**
+ * One-way widening of a closed singleton symbol union (`(or 'ok 'err)`) to plain `sym` inside immutable and
+ * covariant containers (`pair`, `tuple`, `list`, `vec`, `pvec`, `future`, `map`). Strict invariant positions
+ * (`pid`, user invariant/contravariant generics) use `xa-gtyp-inv-eq-loop` and never widen through this helper.
+ */
+function xaSymUnionWidenOkP(da, db) {
+  return (al_equal(db, "sym") && al_bool((!(xaSymMembersGen(da) === null))));
 }
 
 /**

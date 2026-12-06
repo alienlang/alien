@@ -13401,7 +13401,7 @@
   (make-xa-cmod nil nil (xa-cmod-xcmid mod) (if prof (xa-cmod-xcmfuns mod) nil)
     nil nil nil nil nil (xa-cmod-xcmsyms mod) nil (xa-cmod-xcmstrs mod) nil (xa-cmod-xcmbigs mod) nil
     nil nil nil nil nil nil (xa-cmod-xcmprof mod) (xa-cmod-xcmobjpfx mod) (xa-cmod-xcmpure mod)
-    (xa-cmod-o2-p mod) (xa-cmod-xcmqlbls mod)))
+    (xa-cmod-o2-p mod) (xa-cmod-xcmqlbls mod) nil))
 
 ;; Fused M4b parallel worker: lowers a slice of defs to AIR, specializes known local closures when inline-p is set,
 ;; registers lifted lambdas, and compiles each function into a packed x86-64 chunk.
@@ -14142,7 +14142,7 @@
          (sstf (if (null top-cres) sstf0 (xa-air-append-chunk-code top-cres 4194304 sstf0)))
          (rtdata (xa-air-m4b-rt-data-opts bclo-refs jit-syms))
          (udata (xa-air-m4b-user-data-qs modf (cdr iq))))
-    (xa-stream-finish-elf-opts sstf rtdata udata 0 (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil))))
+    (xa-dwarf-finish-elf modf sstf rtdata udata (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil))))
 
 ;; Compile already-lowered AIR-H functions in a parallel fused pipeline (LPT chunks + single-wave RT overlap when JIT),
 ;; running a pending deferred type check `chk` inside the codegen wave.
@@ -14231,7 +14231,7 @@
                             (xa-air-m4b-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf))))
              (rtdata (xa-air-m4b-rt-data-opts bclo-refs-f jit-syms))
              (udata (xa-air-m4b-user-data-qs modf (cdr iq))))
-        (xa-stream-finish-elf-opts sstf rtdata udata 0 (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil))))))
+        (xa-dwarf-finish-elf modf sstf rtdata udata (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil))))))
 
 ;; Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
 ;; (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
@@ -14380,7 +14380,7 @@
                                     (xa-air-m4b-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf))))
                      (rtdata (xa-air-m4b-rt-data-opts bclo-refs-f jit-syms))
                      (udata (xa-air-m4b-user-data-qs modf (cdr iq))))
-                (xa-stream-finish-elf-opts sstf rtdata udata 0 (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil)))))))
+                (xa-dwarf-finish-elf modf sstf rtdata udata (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil)))))))
       (let* ((_c (xa-air-run-deferred-chk chk))
              (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
              (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr))))
@@ -14422,7 +14422,7 @@
                         (xa-air-m4b-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf))))
          (rtdata (xa-air-m4b-rt-data-opts bclo-refs-f jit-syms))
          (udata (xa-build-user-data-pooled modf)))
-    (xa-stream-finish-elf-opts sstf rtdata udata 0 (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil))))
+    (xa-dwarf-finish-elf modf sstf rtdata udata (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil))))
 
 ;; Default-option M4b build (no profiling, contracts, or tracing).
 (def xa-compile-air-m4b-elf-full (forms caps-str shk pure o2) (!jit !io !try)
@@ -15377,7 +15377,7 @@
         ((or (equal a "--a64-lse") (equal a "--no-a64-lse")) (xa-obj-cli-parse rest (put opts "a64-lse" (equal a "--a64-lse"))))
         ((equal a "--file") (xa-obj-cli-parse (cdr rest) (put opts "file" (car rest))))
         ((equal a "--aln-manifest") (xa-obj-cli-parse (cdr rest) (put opts "manifest" (car rest))))
-        (t (error (cat "xa-compile-air-obj-cli: unknown option: " (str a))))))))
+        (t (xa-dwarf-obj-cli-opt a rest opts))))))
 
 ;; Validate the decimal size and apply the native startup minimum and page rounding.
 (def xa-obj-main-nursery-bytes (raw)
@@ -15433,7 +15433,7 @@
          (nursery-bytes (xa-obj-main-nursery-bytes-td (get opts "gc-size") td)))
     (xa-compile-air-obj-opts-stash forms td out-obj lib-p lib-pfx hdr modmap minos sdk caps shk o2 contracts tc-mode
       nursery-bytes (not (null (get opts "eval-host"))))
-    0))
+    (xa-dwarf-obj-cli-post opts out-obj)))
 
 ;;; ============================================================================
 ;;; x86-64 JIT Link Helpers & Overlapped Demand Compile (xa-jit-compile, xa-jit-compile-demand)

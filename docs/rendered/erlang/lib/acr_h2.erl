@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 138 fns, 19 structs | 81 effectful]
+% [Alien pure view (erlang) | 143 fns, 19 structs | 82 effectful]
 % effects: spawn=12
 -module(acr_h2).
 -export([make_h2frame/4, h2frame_ftype/1, h2frame_flags/1, h2frame_stream_id/1, h2frame_payload/1, hpackctx_entries/1, hpackctx_size/1, hpackctx_max_size/1, acr_h2_preface/0, acr_h2_encode_frame/4, acr_h2_decode_frame/2, acr_h2_frame_settings/1, acr_h2_frame_settings_ack/0, acr_h2_frame_ping/2, acr_h2_frame_goaway/3, acr_h2_frame_rst_stream/2, acr_h2_frame_window_update/2, acr_h2_hpack_int_encode/3, acr_h2_huffman_encode/1, acr_h2_huffman_decode/1, acr_h2_hpack_new/1, acr_h2_hpack_set_max_size/2, acr_h2_hpack_set_proto_max/2, acr_h2_hpack_encode/3, acr_h2_max_header_list/0, acr_h2_hpack_int_decode/3, acr_h2_hpack_decode/2, acr_h2_tcp_transport/1, acr_h2_make_transport/3, acr_h2_response/3, acr_h2_req_method/1, acr_h2_req_path/1, acr_h2_req_scheme/1, acr_h2_req_authority/1, acr_h2_req_headers/1, acr_h2_req_body/1, acr_h2_resp_status/1, acr_h2_resp_headers/1, acr_h2_resp_body/1, acr_h2_req_trailers/1, acr_h2_default_max_body/0, acr_h2_max_conn_buffer/0, acr_h2_max_pending_ctl/0, acr_h2_max_ctl_frames/0, acr_h2_reader_window/0, acr_h2_serve_transport_opts/4, acr_h2_serve_transport/2, acr_h2_start_opts/4, acr_h2_start/2, acr_h2_serve/2, acr_h2_port/1, acr_h2_stop/1, acr_h2_connect_transport_opts/4, acr_h2_connect_transport/3, acr_h2_connect_opts/3, acr_h2_connect/2, acr_h2_request_async/5, acr_h2_request_async_within/6, acr_h2_await/2, acr_h2_request_timeout/6, acr_h2_request/5, acr_h2_reset_stream/3, acr_h2_cancel_stream/2, acr_h2_ping/3, acr_h2_close/1]).
@@ -28,7 +28,7 @@
 
 %% Writer actor state: open-stream send windows (swins doubles as the set of streams the writer
 %% may still send on), pending DATA, and the coordinator to notify when a stream ends or resets.
--record(h2wstate, {tr, hpack, conn_win, peer_init_win, max_frame, swins, pending, closed, srv_owner, cli_owner}).
+-record(h2wstate, {tr, hpack, conn_win, peer_init_win, max_frame, swins, pending, closed, srv_owner, cli_owner, out}).
 
 %% Result of one round-robin pass draining pending outbound DATA frames.
 -record(drainpassres, {ws, progressed}).
@@ -242,7 +242,7 @@ h2server_with_port(Rec, Val) -> Rec#h2server{port = Val}.
 h2server_mgr(#h2server{mgr = Val}) -> Val.
 h2server_with_mgr(Rec, Val) -> Rec#h2server{mgr = Val}.
 
-make_h2wstate(Tr, Hpack, ConnWin, PeerInitWin, MaxFrame, Swins, Pending, Closed, SrvOwner, CliOwner) -> #h2wstate{tr = Tr, hpack = Hpack, conn_win = ConnWin, peer_init_win = PeerInitWin, max_frame = MaxFrame, swins = Swins, pending = Pending, closed = Closed, srv_owner = SrvOwner, cli_owner = CliOwner}.
+make_h2wstate(Tr, Hpack, ConnWin, PeerInitWin, MaxFrame, Swins, Pending, Closed, SrvOwner, CliOwner, Out) -> #h2wstate{tr = Tr, hpack = Hpack, conn_win = ConnWin, peer_init_win = PeerInitWin, max_frame = MaxFrame, swins = Swins, pending = Pending, closed = Closed, srv_owner = SrvOwner, cli_owner = CliOwner, out = Out}.
 h2wstate_p(X) -> is_record(X, h2wstate).
 h2wstate_tr(#h2wstate{tr = Val}) -> Val.
 h2wstate_with_tr(Rec, Val) -> Rec#h2wstate{tr = Val}.
@@ -264,6 +264,8 @@ h2wstate_srv_owner(#h2wstate{srv_owner = Val}) -> Val.
 h2wstate_with_srv_owner(Rec, Val) -> Rec#h2wstate{srv_owner = Val}.
 h2wstate_cli_owner(#h2wstate{cli_owner = Val}) -> Val.
 h2wstate_with_cli_owner(Rec, Val) -> Rec#h2wstate{cli_owner = Val}.
+h2wstate_out(#h2wstate{out = Val}) -> Val.
+h2wstate_with_out(Rec, Val) -> Rec#h2wstate{out = Val}.
 
 make_drainpassres(Ws, Progressed) -> #drainpassres{ws = Ws, progressed = Progressed}.
 drainpassres_p(X) -> is_record(X, drainpassres).
@@ -713,20 +715,14 @@ acr_h2_max_ctl_frames() ->
 acr_h2_reader_window() ->
     acr_h2_hpack:acr_h2_reader_window().
 
-%% Emit an HPACK header block split across HEADERS and CONTINUATION frames per peer-max-frame.
+%% Emit an HPACK header block split across contiguous HEADERS and CONTINUATION frames per peer-max-frame.
 % local
 % !caps: (!io !actors)
-% -spec write_header_block(h2transport(), integer(), string(), integer(), integer(), boolean(), boolean()) -> boolean().
-write_header_block(Tr, Sid, Hblock, Off, MaxFrame, EndStream, First) ->
+% -spec write_header_block(h2wstate(), integer(), string(), integer(), boolean(), boolean()) -> h2wstate().
+write_header_block(Ws, Sid, Hblock, Off, EndStream, First) ->
     Hlen = al_len(Hblock),
-    Rem = al_wrap((Hlen - Off)),
-    Take = acr_h2_hpack:fx_min(Rem, MaxFrame),
+    Take = acr_h2_hpack:fx_min(al_wrap((Hlen - Off)), h2wstate_max_frame(Ws)),
     IsLast = (al_wrap((Off + Take)) >= Hlen),
-    Chunk = al_sub(Hblock, Off, al_wrap((Off + Take))),
-    Ftype = case al_truthy(First) of
-        true -> 1;
-        false -> 9
-    end,
     FEs = case (al_truthy(First) andalso al_truthy(EndStream)) of
         true -> 1;
         false -> 0
@@ -735,50 +731,76 @@ write_header_block(Tr, Sid, Hblock, Off, MaxFrame, EndStream, First) ->
         true -> 4;
         false -> 0
     end,
-    Wire = acr_h2_encode_frame(Ftype, (FEs bor FEh), Sid, Chunk),
-    case (not al_truthy(transport_write_all(Tr, Wire, 15000))) of
-        true -> nil;
-        false -> case al_truthy(IsLast) of
-            true -> true;
-            false -> write_header_block(Tr, Sid, Hblock, al_wrap((Off + Take)), MaxFrame, EndStream, nil)
-        end
+    Ws1 = writer_write(
+        Ws,
+        acr_h2_encode_frame(
+            case al_truthy(First) of
+                true -> 1;
+                false -> 9
+            end,
+            (FEs bor FEh),
+            Sid,
+            al_sub(Hblock, Off, al_wrap((Off + Take)))
+        )
+    ),
+    case (al_truthy(IsLast) orelse al_truthy(h2wstate_closed(Ws1))) of
+        true -> Ws1;
+        false -> write_header_block(Ws1, Sid, Hblock, al_wrap((Off + Take)), EndStream, nil)
     end.
 
-%% Notify the owning coordinator that the writer finished sending (kind 0) or reset (kind 1) sid.
+%% Queue a coordinator event behind the frames already batched, so it is only reported once they
+%% have actually reached the transport.
 % local
-% !caps: !actors
-% -spec writer_notify(h2wstate(), integer(), integer()) -> boolean().
+% -spec writer_defer(h2wstate(), integer()) -> h2wstate().
+writer_defer(Ws, Ev) ->
+    h2wstate_with_out(Ws, outbuf_defer(h2wstate_out(Ws), Ev)).
+
+%% Report to the owning coordinator that the writer finished sending (kind 0) or reset (kind 1) sid.
+% local
+% -spec writer_notify(h2wstate(), integer(), integer()) -> h2wstate().
 writer_notify(Ws, Sid, Kind) ->
-    So = h2wstate_srv_owner(Ws),
-    Co = h2wstate_cli_owner(Ws),
-    case (not (So =:= nil orelse So =:= [])) of
-        true -> (So ! h2srvwriterev(Sid, Kind));
-        false -> nil
-    end,
-    case (not (Co =:= nil orelse Co =:= [])) of
-        true -> (Co ! {h2cliwriterev, Sid, Kind});
-        false -> nil
-    end,
-    true.
+    writer_defer(Ws, al_wrap((al_wrap((Sid * 2)) + Kind))).
 
-%% Tell the owning coordinator that one control reply left the writer, returning its credit.
+%% Report that one control reply left the writer, returning its credit to the coordinator.
+% local
+% -spec writer_ctl_ack(h2wstate()) -> h2wstate().
+writer_ctl_ack(Ws) ->
+    writer_defer(Ws, -1).
+
+%% Deliver deferred coordinator events in the order they were queued.
 % local
 % !caps: !actors
-% -spec writer_ctl_ack(h2wstate()) -> boolean().
-writer_ctl_ack(Ws) ->
-    So = h2wstate_srv_owner(Ws),
-    Co = h2wstate_cli_owner(Ws),
-    case (not (So =:= nil orelse So =:= [])) of
-        true -> (So ! h2srvctlack());
-        false -> nil
-    end,
-    case (not (Co =:= nil orelse Co =:= [])) of
-        true -> (Co ! {h2clictlack});
-        false -> nil
-    end,
-    true.
+% -spec writer_emit_evs(h2wstate(), list(integer())) -> boolean().
+writer_emit_evs(Ws, Evs) ->
+    case (Evs =:= nil orelse Evs =:= []) of
+        true -> true;
+        false ->
+            So = h2wstate_srv_owner(Ws),
+            Co = h2wstate_cli_owner(Ws),
+            Ev = al_car(Evs),
+            case (Ev < 0) of
+                true -> case (not (So =:= nil orelse So =:= [])) of
+                    true -> (So ! h2srvctlack());
+                    false -> nil
+                end,
+                case (not (Co =:= nil orelse Co =:= [])) of
+                    true -> (Co ! {h2clictlack});
+                    false -> nil
+                end;
+                false -> case (not (So =:= nil orelse So =:= [])) of
+                    true -> (So ! h2srvwriterev(al_wrap(al_div(Ev, 2)), (Ev band 1)));
+                    false -> nil
+                end,
+                case (not (Co =:= nil orelse Co =:= [])) of
+                    true -> (Co ! {h2cliwriterev, al_wrap(al_div(Ev, 2)), (Ev band 1)});
+                    false -> nil
+                end
+            end,
+            writer_emit_evs(Ws, al_cdr(Evs))
+    end.
 
-%% Close the transport exactly once (waking the reader) and drop all send state.
+%% Close the transport exactly once (waking the reader) and drop all send state and unsent bytes;
+%% deferred events stay queued so every coordinator waiter is still answered.
 % local
 % !caps: (!io !actors)
 % -spec writer_fail(h2wstate()) -> h2wstate().
@@ -787,31 +809,75 @@ writer_fail(Ws) ->
         true -> Ws;
         false ->
             transport_close(h2wstate_tr(Ws)),
-            make_h2wstate(
-                h2wstate_tr(Ws),
-                h2wstate_hpack(Ws),
-                h2wstate_conn_win(Ws),
-                h2wstate_peer_init_win(Ws),
-                h2wstate_max_frame(Ws),
-                #{},
-                nil,
-                true,
-                h2wstate_srv_owner(Ws),
-                h2wstate_cli_owner(Ws)
+            h2wstate_with_out(
+                h2wstate_with_closed(h2wstate_with_pending(h2wstate_with_swins(Ws, #{}), nil), true),
+                outbuf_drop_bytes(h2wstate_out(Ws))
             )
     end.
 
-%% Write wire bytes unless already closed; a failed write closes the transport via writer-fail.
+%% Hand the whole batch to ONE transport write (a single TLS record / sendto when it fits), then
+%% release its deferred events; a failed write closes the transport via writer-fail first.
 % local
 % !caps: (!io !actors)
-% -spec writer_write(h2wstate(), string(), integer()) -> h2wstate().
-writer_write(Ws, Wire, Tmo) ->
+% -spec writer_flush(h2wstate(), integer()) -> h2wstate().
+writer_flush(Ws, Tmo) ->
+    Ob = h2wstate_out(Ws),
+    Ok = case h2wstate_closed(Ws) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (h2outbuf_bytes(Ob) =:= 0) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    transport_write_all(h2wstate_tr(Ws), outbuf_wire(Ob), Tmo)
+            end
+    end,
+    Ws1 = case al_truthy(Ok) of
+        true -> Ws;
+        false -> writer_fail(Ws)
+    end,
+    writer_emit_evs(Ws1, lists:reverse(h2outbuf_evs(Ob))),
+    h2wstate_with_out(Ws1, outbuf_new()).
+
+%% Flush everything still batched, then close the transport.
+% local
+% !caps: (!io !actors)
+% -spec writer_close(h2wstate(), integer()) -> h2wstate().
+writer_close(Ws, Tmo) ->
+    writer_fail(writer_flush(Ws, Tmo)).
+
+%% Per-write batch cap: one 16 KiB TLS plaintext record for actor-backed (TLS) transports, 64 KiB
+%% for cleartext h2c sockets.
+% local
+% -spec writer_cap(h2wstate()) -> integer().
+writer_cap(Ws) ->
+    case h2wstate_tr(Ws) of
+        {h2tcptransport, _Fd} -> 65536;
+        _ -> 16384
+    end.
+
+%% Append wire bytes to the outbound batch unless already closed; a frame that would overflow the cap
+%% flushes the batch first, and a full batch is flushed at once, so wire order is always preserved.
+% local
+% !caps: (!io !actors)
+% -spec writer_write(h2wstate(), string()) -> h2wstate().
+writer_write(Ws, Wire) ->
     case al_truthy(h2wstate_closed(Ws)) of
         true -> Ws;
-        false -> case al_truthy(transport_write_all(h2wstate_tr(Ws), Wire, Tmo)) of
-            true -> Ws;
-            false -> writer_fail(Ws)
-        end
+        false ->
+            Cap = writer_cap(Ws),
+            Ws1 = case al_truthy(outbuf_fits_p(h2wstate_out(Ws), al_len(Wire), Cap)) of
+                true -> Ws;
+                false -> writer_flush(Ws, 15000)
+            end,
+            case al_truthy(h2wstate_closed(Ws1)) of
+                true -> Ws1;
+                false ->
+                    Ws2 = h2wstate_with_out(Ws1, outbuf_push(h2wstate_out(Ws1), Wire)),
+                    case al_truthy(outbuf_full_p(h2wstate_out(Ws2), Cap)) of
+                        true -> writer_flush(Ws2, 15000);
+                        false -> Ws2
+                    end
+            end
     end.
 
 %% Forget stream sid: drop its send window (so late responses are discarded) and pending DATA.
@@ -846,7 +912,10 @@ drain_pending_pass(Ws, Items, Kept, Progressed) ->
                     Cwin = h2wstate_conn_win(Ws),
                     Avail = acr_h2_hpack:fx_min(
                         acr_h2_hpack:fx_min(Cwin, Swin),
-                        acr_h2_hpack:fx_min(h2wstate_max_frame(Ws), Rem)
+                        acr_h2_hpack:fx_min(
+                            acr_h2_hpack:fx_min(h2wstate_max_frame(Ws), Rem),
+                            outbuf_data_limit(h2wstate_out(Ws), writer_cap(Ws), Rem)
+                        )
                     ),
                     case (Avail =< 0) of
                         true -> drain_pending_pass(Ws, al_cdr(Items), al_cons(Item, Kept), Progressed);
@@ -863,7 +932,7 @@ drain_pending_pass(Ws, Items, Kept, Progressed) ->
                                 Sid,
                                 al_sub(Data, Off, Noff)
                             ),
-                            Ws1 = writer_write(Ws, Wire, 15000),
+                            Ws1 = writer_write(Ws, Wire),
                             case al_truthy(h2wstate_closed(Ws1)) of
                                 true -> make_drainpassres(Ws1, nil);
                                 false ->
@@ -879,11 +948,15 @@ drain_pending_pass(Ws, Items, Kept, Progressed) ->
                                         true -> Kept;
                                         false -> al_cons(make_h2pendingdata(Sid, Data, Noff, Es), Kept)
                                     end,
-                                    case al_truthy(Fin) of
-                                        true -> writer_notify(Ws3, Sid, 0);
-                                        false -> nil
-                                    end,
-                                    drain_pending_pass(Ws3, al_cdr(Items), Kept1, true)
+                                    drain_pending_pass(
+                                        case al_truthy(Fin) of
+                                            true -> writer_notify(Ws3, Sid, 0);
+                                            false -> Ws3
+                                        end,
+                                        al_cdr(Items),
+                                        Kept1,
+                                        true
+                                    )
                             end
                     end
             end
@@ -917,19 +990,18 @@ writer_send_headers(Ws, Sid, Pseudo, Headers, Body) ->
     Enc = acr_h2_hpack_encode(h2wstate_hpack(Ws), (Pseudo ++ Reg), true),
     Ws1 = h2wstate_with_hpack(Ws, al_cdr(Enc)),
     NoBody = (al_len(Body) =:= 0),
-    Ok = write_header_block(h2wstate_tr(Ws1), Sid, al_car(Enc), 0, h2wstate_max_frame(Ws1), NoBody, true),
-    case (not al_truthy(Ok)) of
-        true -> writer_fail(Ws1);
+    Ws2 = write_header_block(Ws1, Sid, al_car(Enc), 0, NoBody, true),
+    case al_truthy(h2wstate_closed(Ws2)) of
+        true -> Ws2;
         false -> case al_truthy(NoBody) of
-            true -> writer_notify(Ws1, Sid, 0),
-            h2wstate_with_swins(Ws1, maps:remove(Sid, h2wstate_swins(Ws1)));
-            false -> Sw = h2wstate_swins(Ws1),
+            true -> h2wstate_with_swins(writer_notify(Ws2, Sid, 0), maps:remove(Sid, h2wstate_swins(Ws2)));
+            false -> Sw = h2wstate_swins(Ws2),
             Sw1 = case maps:is_key(Sid, Sw) of
                 true -> Sw;
-                false -> al_put(Sw, Sid, h2wstate_peer_init_win(Ws1))
+                false -> al_put(Sw, Sid, h2wstate_peer_init_win(Ws2))
             end,
-            Pend = (h2wstate_pending(Ws1) ++ [make_h2pendingdata(Sid, Body, 0, true)]),
-            drain_pending_all(h2wstate_with_pending(h2wstate_with_swins(Ws1, Sw1), Pend))
+            Pend = (h2wstate_pending(Ws2) ++ [make_h2pendingdata(Sid, Body, 0, true)]),
+            drain_pending_all(h2wstate_with_pending(h2wstate_with_swins(Ws2, Sw1), Pend))
         end
     end.
 
@@ -945,17 +1017,14 @@ writer_window_update(Ws, Sid, Inc) ->
         false -> case (Sid =:= 0) of
             true -> Nw = al_wrap((h2wstate_conn_win(Ws) + Inc)),
             case (Nw > 2147483647) of
-                true -> writer_fail(writer_write(Ws, acr_h2_frame_goaway(0, 3, "connection window overflow"), 5000));
+                true -> writer_close(writer_write(Ws, acr_h2_frame_goaway(0, 3, "connection window overflow")), 5000);
                 false -> drain_pending_all(h2wstate_with_conn_win(Ws, Nw))
             end;
             false -> case (not maps:is_key(Sid, Swins)) of
                 true -> Ws;
                 false -> Nw_1 = al_wrap((maps:get(Sid, Swins, nil) + Inc)),
                 case (Nw_1 > 2147483647) of
-                    true ->
-                        Ws1 = writer_drop_stream(writer_write(Ws, acr_h2_frame_rst_stream(Sid, 3), 5000), Sid),
-                        writer_notify(Ws1, Sid, 1),
-                        Ws1;
+                    true -> writer_notify(writer_drop_stream(writer_write(Ws, acr_h2_frame_rst_stream(Sid, 3)), Sid), Sid, 1);
                     false -> drain_pending_all(h2wstate_with_swins(Ws, al_put(Swins, Sid, Nw_1)))
                 end
             end
@@ -987,25 +1056,25 @@ writer_peer_settings(Ws, Mf, Iw, Ht) ->
                 h2wstate_pending(Ws),
                 nil,
                 h2wstate_srv_owner(Ws),
-                h2wstate_cli_owner(Ws)
+                h2wstate_cli_owner(Ws),
+                h2wstate_out(Ws)
             ),
             case al_truthy(stream_wins_overflow_p(Sw1, maps:keys(Sw1))) of
-                true -> writer_fail(writer_write(Ws1, acr_h2_frame_goaway(0, 3, "initial window size overflow"), 5000));
+                true -> writer_close(writer_write(Ws1, acr_h2_frame_goaway(0, 3, "initial window size overflow")), 5000);
                 false -> drain_pending_all(Ws1)
             end
     end.
 
 %% Dedicated per-connection writer actor owning HPACK encoder, wire writes, and send flow control;
-%% any write failure closes the transport exactly once so descriptors never leak.
+%% any write failure closes the transport exactly once so descriptors never leak. Frames from every
+%% command already queued are batched and flushed in one write once the mailbox is momentarily empty.
 % local
 % !caps: (!io !actors)
 % -spec h2_writer_loop(h2wstate()) -> atom().
 h2_writer_loop(Ws) ->
     receive
-        _ -> h2_writer_loop(writer_write(Ws, wire, 15000));
-        _ -> Ws1 = writer_write(Ws, wire, 15000),
-        writer_ctl_ack(Ws1),
-        h2_writer_loop(Ws1);
+        _ -> h2_writer_loop(writer_write(Ws, wire));
+        _ -> h2_writer_loop(writer_ctl_ack(writer_write(Ws, wire)));
         _ -> case al_truthy(h2wstate_closed(Ws)) of
             true -> h2_writer_loop(Ws);
             false -> h2_writer_loop(h2wstate_with_swins(Ws, al_put(h2wstate_swins(Ws), sid, h2wstate_peer_init_win(Ws))))
@@ -1044,19 +1113,23 @@ h2_writer_loop(Ws) ->
         _ -> h2_writer_loop(writer_window_update(Ws, sid, inc));
         _ -> h2_writer_loop(writer_peer_settings(Ws, 'new-max-frame', 'new-init-win', 'new-hdr-tbl'));
         _ -> h2_writer_loop(writer_drop_stream(Ws, sid));
-        _ -> h2_writer_loop(writer_drop_stream(writer_write(Ws, acr_h2_frame_rst_stream(sid, 'err-code'), 5000), sid));
+        _ -> h2_writer_loop(writer_drop_stream(writer_write(Ws, acr_h2_frame_rst_stream(sid, 'err-code')), sid));
         _ -> case maps:is_key(sid, h2wstate_swins(Ws)) of
-            true -> h2_writer_loop(writer_drop_stream(writer_write(Ws, acr_h2_frame_rst_stream(sid, 'err-code'), 5000), sid));
+            true -> h2_writer_loop(writer_drop_stream(writer_write(Ws, acr_h2_frame_rst_stream(sid, 'err-code')), sid));
             false -> h2_writer_loop(Ws)
         end;
-        _ -> h2_writer_loop(writer_write(Ws, acr_h2_frame_goaway('last-sid', 'err-code', debug), 3000));
-        _ -> Ws1_1 = writer_write(Ws, acr_h2_frame_goaway('last-sid', 'err-code', debug), 3000),
-        writer_fail(Ws1_1),
+        _ -> h2_writer_loop(writer_write(Ws, acr_h2_frame_goaway('last-sid', 'err-code', debug)));
+        _ -> writer_close(writer_write(Ws, acr_h2_frame_goaway('last-sid', 'err-code', debug)), 3000),
         writer_ack('reply-to'),
         closed;
-        _ -> writer_fail(Ws),
+        _ -> writer_close(Ws, 3000),
         writer_ack('reply-to'),
         stopped
+    after case al_truthy(outbuf_idle_p(h2wstate_out(Ws))) of
+    true -> 3600000;
+    false -> 0
+end ->
+        h2_writer_loop(writer_flush(Ws, 15000))
     end.
 
 %% Read one full validated RFC 9113 frame from tr + buf into a ReadFrameRes record.
@@ -1545,7 +1618,21 @@ acr_h2_serve_transport_opts(Tr, Handler, MaxBody, MaxStreams) ->
                         'write-err';
                     false ->
                         Coord = self(),
-                        Writer = spawn(fun() -> al_apply(fun() -> h2_writer_loop(make_h2wstate(Tr, acr_h2_hpack_new(4096), 65535, 65535, 16384, #{}, nil, nil, Coord, nil)) end, nil) end),
+                        Writer = spawn(fun() -> al_apply(fun() -> h2_writer_loop(
+        make_h2wstate(
+            Tr,
+            acr_h2_hpack_new(4096),
+            65535,
+            65535,
+            16384,
+            #{},
+            nil,
+            nil,
+            Coord,
+            nil,
+            outbuf_new()
+        )
+    ) end, nil) end),
                         Reader = spawn(fun() -> al_apply(fun() -> transport_watch(Tr),
     h2_srv_reader_loop(Tr, rest, 16384, Coord, acr_h2_reader_window()) end, nil) end),
                         h2_srv_coord_loop(
@@ -2436,7 +2523,21 @@ acr_h2_connect_transport_opts(Tr, Authority, Scheme, MaxBody) ->
             nil;
         false ->
             Coord = spawn(fun() -> al_apply(fun() -> Cself = self(),
-    Writer = spawn(fun() -> al_apply(fun() -> h2_writer_loop(make_h2wstate(Tr, acr_h2_hpack_new(4096), 65535, 65535, 16384, #{}, nil, nil, nil, Cself)) end, nil) end),
+    Writer = spawn(fun() -> al_apply(fun() -> h2_writer_loop(
+        make_h2wstate(
+            Tr,
+            acr_h2_hpack_new(4096),
+            65535,
+            65535,
+            16384,
+            #{},
+            nil,
+            nil,
+            nil,
+            Cself,
+            outbuf_new()
+        )
+    ) end, nil) end),
     Reader = spawn(fun() -> al_apply(fun() -> transport_watch(Tr),
     h2_cli_reader_loop(Tr, "", 16384, Cself, acr_h2_reader_window()) end, nil) end),
     h2_cli_coord_loop(
@@ -2640,6 +2741,15 @@ acr_h2_close(Client) ->
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).

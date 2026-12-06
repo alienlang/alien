@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 138 fns, 19 structs | 81 effectful]
+// [Alien pure view (js) | 143 fns, 19 structs | 82 effectful]
 // effects: spawn=12
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -7,6 +7,7 @@ const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === /
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
@@ -45,6 +46,14 @@ function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vector
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -336,7 +345,7 @@ class AcrH2__H2Server {
  * may still send on), pending DATA, and the coordinator to notify when a stream ends or resets.
  */
 class AcrH2__H2WState {
-  constructor(tr, hpack, connWin, peerInitWin, maxFrame, swins, pending, closed, srvOwner, cliOwner) {
+  constructor(tr, hpack, connWin, peerInitWin, maxFrame, swins, pending, closed, srvOwner, cliOwner, out) {
     this.tr = tr;
     this.hpack = hpack;
     this.connWin = connWin;
@@ -347,6 +356,7 @@ class AcrH2__H2WState {
     this.closed = closed;
     this.srvOwner = srvOwner;
     this.cliOwner = cliOwner;
+    this.out = out;
     Object.freeze(this);
   }
 }
@@ -928,59 +938,80 @@ function acr_h2__acrH2ReaderWindow() {
   return hp.acrH2ReaderWindow();
 }
 
-/** Emit an HPACK header block split across HEADERS and CONTINUATION frames per peer-max-frame. */
+/** Emit an HPACK header block split across contiguous HEADERS and CONTINUATION frames per peer-max-frame. */
 // local
-/** @param {AcrH2__H2Transport} tr @param {bigint} sid @param {string} hblock @param {bigint} off @param {bigint} maxFrame @param {boolean} endStream @param {boolean} first @caps (!io !actors) @returns {boolean} */
-function acr_h2__writeHeaderBlock(tr, sid, hblock, off, maxFrame, endStream, first) {
+/** @param {AcrH2__H2WState} ws @param {bigint} sid @param {string} hblock @param {bigint} off @param {boolean} endStream @param {boolean} first @caps (!io !actors) @returns {AcrH2__H2WState} */
+function acr_h2__writeHeaderBlock(ws, sid, hblock, off, endStream, first) {
   const hlen = al_len(hblock);
-  const rem = al_wrap((hlen - off));
-  const take = hp.fxMin(rem, maxFrame);
+  const take = hp.fxMin(al_wrap((hlen - off)), acr_h2__h2wstateMaxFrame(ws));
   const isLast = al_bool((al_wrap((off + take)) >= hlen));
-  const chunk = al_sub(hblock, off, al_wrap((off + take)));
-  const ftype = (al_truthy(first) ? 1n : 9n);
   const fEs = ((al_truthy(first) && al_truthy(endStream)) ? 1n : 0n);
   const fEh = (al_truthy(isLast) ? 4n : 0n);
-  const wire = acr_h2__acrH2EncodeFrame(ftype, (fEs | fEh), sid, chunk);
-  if ((!(al_truthy(acr_h2__transportWriteAll(tr, wire, 15000n))))) {
-    return null;
-  } else if (al_truthy(isLast)) {
+  const ws1 = acr_h2__writerWrite(ws, acr_h2__acrH2EncodeFrame((al_truthy(first) ? 1n : 9n), (fEs | fEh), sid, al_sub(hblock, off, al_wrap((off + take)))));
+  if ((al_truthy(isLast) || al_truthy(acr_h2__h2wstateClosed(ws1)))) {
+    return ws1;
+  } else {
+    return acr_h2__writeHeaderBlock(ws1, sid, hblock, al_wrap((off + take)), endStream, null);
+  }
+}
+
+/**
+ * Queue a coordinator event behind the frames already batched, so it is only reported once they
+ * have actually reached the transport.
+ */
+// local
+/** @param {AcrH2__H2WState} ws @param {bigint} ev @returns {AcrH2__H2WState} */
+function acr_h2__writerDefer(ws, ev) {
+  return acr_h2__h2wstateWithOut(ws, outbufDefer(acr_h2__h2wstateOut(ws), ev));
+}
+
+/** Report to the owning coordinator that the writer finished sending (kind 0) or reset (kind 1) sid. */
+// local
+/** @param {AcrH2__H2WState} ws @param {bigint} sid @param {bigint} kind @returns {AcrH2__H2WState} */
+function acr_h2__writerNotify(ws, sid, kind) {
+  return acr_h2__writerDefer(ws, al_wrap((al_wrap((sid * 2n)) + kind)));
+}
+
+/** Report that one control reply left the writer, returning its credit to the coordinator. */
+// local
+/** @param {AcrH2__H2WState} ws @returns {AcrH2__H2WState} */
+function acr_h2__writerCtlAck(ws) {
+  return acr_h2__writerDefer(ws, -1n);
+}
+
+/** Deliver deferred coordinator events in the order they were queued. */
+// local
+/** @param {AcrH2__H2WState} ws @param {readonly bigint[]} evs @caps !actors @returns {boolean} */
+function acr_h2__writerEmitEvs(ws, evs) {
+  if ((evs === null)) {
     return true;
   } else {
-    return acr_h2__writeHeaderBlock(tr, sid, hblock, al_wrap((off + take)), maxFrame, endStream, null);
+    const so = acr_h2__h2wstateSrvOwner(ws);
+    const co = acr_h2__h2wstateCliOwner(ws);
+    const ev = head(evs);
+    if ((ev < 0n)) {
+      if ((!(so === null))) {
+        send(so, h2srvctlack());
+      }
+      if ((!(co === null))) {
+        send(co, AcrH2__H2CliCtlAck());
+      }
+    } else {
+      if ((!(so === null))) {
+        send(so, h2srvwriterev(al_wrap(al_div(ev, 2n)), (ev & 1n)));
+      }
+      if ((!(co === null))) {
+        send(co, AcrH2__H2CliWriterEv(al_wrap(al_div(ev, 2n)), (ev & 1n)));
+      }
+    }
+    return acr_h2__writerEmitEvs(ws, tail(evs));
   }
 }
 
-/** Notify the owning coordinator that the writer finished sending (kind 0) or reset (kind 1) sid. */
-// local
-/** @param {AcrH2__H2WState} ws @param {bigint} sid @param {bigint} kind @caps !actors @returns {boolean} */
-function acr_h2__writerNotify(ws, sid, kind) {
-  const so = acr_h2__h2wstateSrvOwner(ws);
-  const co = acr_h2__h2wstateCliOwner(ws);
-  if ((!(so === null))) {
-    send(so, h2srvwriterev(sid, kind));
-  }
-  if ((!(co === null))) {
-    send(co, AcrH2__H2CliWriterEv(sid, kind));
-  }
-  return true;
-}
-
-/** Tell the owning coordinator that one control reply left the writer, returning its credit. */
-// local
-/** @param {AcrH2__H2WState} ws @caps !actors @returns {boolean} */
-function acr_h2__writerCtlAck(ws) {
-  const so = acr_h2__h2wstateSrvOwner(ws);
-  const co = acr_h2__h2wstateCliOwner(ws);
-  if ((!(so === null))) {
-    send(so, h2srvctlack());
-  }
-  if ((!(co === null))) {
-    send(co, AcrH2__H2CliCtlAck());
-  }
-  return true;
-}
-
-/** Close the transport exactly once (waking the reader) and drop all send state. */
+/**
+ * Close the transport exactly once (waking the reader) and drop all send state and unsent bytes;
+ * deferred events stay queued so every coordinator waiter is still answered.
+ */
 // local
 /** @param {AcrH2__H2WState} ws @caps (!io !actors) @returns {AcrH2__H2WState} */
 function acr_h2__writerFail(ws) {
@@ -988,31 +1019,85 @@ function acr_h2__writerFail(ws) {
     return ws;
   } else {
     acr_h2__transportClose(acr_h2__h2wstateTr(ws));
-    return acr_h2__makeH2wstate(
-      acr_h2__h2wstateTr(ws),
-      acr_h2__h2wstateHpack(ws),
-      acr_h2__h2wstateConnWin(ws),
-      acr_h2__h2wstatePeerInitWin(ws),
-      acr_h2__h2wstateMaxFrame(ws),
-      new Map(),
-      null,
-      true,
-      acr_h2__h2wstateSrvOwner(ws),
-      acr_h2__h2wstateCliOwner(ws)
+    return acr_h2__h2wstateWithOut(
+      acr_h2__h2wstateWithClosed(
+        acr_h2__h2wstateWithPending(acr_h2__h2wstateWithSwins(ws, new Map()), null),
+        true
+      ),
+      outbufDropBytes(acr_h2__h2wstateOut(ws))
     );
   }
 }
 
-/** Write wire bytes unless already closed; a failed write closes the transport via writer-fail. */
+/**
+ * Hand the whole batch to ONE transport write (a single TLS record / sendto when it fits), then
+ * release its deferred events; a failed write closes the transport via writer-fail first.
+ */
 // local
-/** @param {AcrH2__H2WState} ws @param {string} wire @param {bigint} tmo @caps (!io !actors) @returns {AcrH2__H2WState} */
-function acr_h2__writerWrite(ws, wire, tmo) {
+/** @param {AcrH2__H2WState} ws @param {bigint} tmo @caps (!io !actors) @returns {AcrH2__H2WState} */
+function acr_h2__writerFlush(ws, tmo) {
+  const ob = acr_h2__h2wstateOut(ws);
+  const ok = al_or(
+    acr_h2__h2wstateClosed(ws),
+    () => (
+      (h2outbufBytes(ob) === 0n)
+        ? true
+        : acr_h2__transportWriteAll(acr_h2__h2wstateTr(ws), outbufWire(ob), tmo)
+    )
+  );
+  const ws1 = (al_truthy(ok) ? ws : acr_h2__writerFail(ws));
+  acr_h2__writerEmitEvs(ws1, reverse(h2outbufEvs(ob)));
+  return acr_h2__h2wstateWithOut(ws1, outbufNew());
+}
+
+/** Flush everything still batched, then close the transport. */
+// local
+/** @param {AcrH2__H2WState} ws @param {bigint} tmo @caps (!io !actors) @returns {AcrH2__H2WState} */
+function acr_h2__writerClose(ws, tmo) {
+  return acr_h2__writerFail(acr_h2__writerFlush(ws, tmo));
+}
+
+/**
+ * Per-write batch cap: one 16 KiB TLS plaintext record for actor-backed (TLS) transports, 64 KiB
+ * for cleartext h2c sockets.
+ */
+// local
+/** @param {AcrH2__H2WState} ws @returns {bigint} */
+function acr_h2__writerCap(ws) {
+  const __xar_m = acr_h2__h2wstateTr(ws);
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH2__H2TcpTransport")) {
+    const _fd = __xar_m.fd;
+    return 65536n;
+  }
+  return 16384n;
+}
+
+/**
+ * Append wire bytes to the outbound batch unless already closed; a frame that would overflow the cap
+ * flushes the batch first, and a full batch is flushed at once, so wire order is always preserved.
+ */
+// local
+/** @param {AcrH2__H2WState} ws @param {string} wire @caps (!io !actors) @returns {AcrH2__H2WState} */
+function acr_h2__writerWrite(ws, wire) {
   if (al_truthy(acr_h2__h2wstateClosed(ws))) {
     return ws;
-  } else if (al_truthy(acr_h2__transportWriteAll(acr_h2__h2wstateTr(ws), wire, tmo))) {
-    return ws;
   } else {
-    return acr_h2__writerFail(ws);
+    const cap = acr_h2__writerCap(ws);
+    const ws1 = (
+      al_truthy(outbufFitsP(acr_h2__h2wstateOut(ws), al_len(wire), cap))
+        ? ws
+        : acr_h2__writerFlush(ws, 15000n)
+    );
+    if (al_truthy(acr_h2__h2wstateClosed(ws1))) {
+      return ws1;
+    } else {
+      const ws2 = acr_h2__h2wstateWithOut(ws1, outbufPush(acr_h2__h2wstateOut(ws1), wire));
+      if (al_truthy(outbufFullP(acr_h2__h2wstateOut(ws2), cap))) {
+        return acr_h2__writerFlush(ws2, 15000n);
+      } else {
+        return ws2;
+      }
+    }
   }
 }
 
@@ -1047,7 +1132,13 @@ function acr_h2__drainPendingPass(ws, items, kept, progressed) {
       const rem = al_wrap((al_len(data) - off));
       const swin = swins.get(sid);
       const cwin = acr_h2__h2wstateConnWin(ws);
-      const avail = hp.fxMin(hp.fxMin(cwin, swin), hp.fxMin(acr_h2__h2wstateMaxFrame(ws), rem));
+      const avail = hp.fxMin(
+        hp.fxMin(cwin, swin),
+        hp.fxMin(
+          hp.fxMin(acr_h2__h2wstateMaxFrame(ws), rem),
+          outbufDataLimit(acr_h2__h2wstateOut(ws), acr_h2__writerCap(ws), rem)
+        )
+      );
       if ((avail <= 0n)) {
         return acr_h2__drainPendingPass(ws, tail(items), cons(item, kept), progressed);
       } else {
@@ -1055,7 +1146,7 @@ function acr_h2__drainPendingPass(ws, items, kept, progressed) {
         const done = al_bool((noff >= al_len(data)));
         const fin = (al_truthy(done) ? es : null);
         const wire = acr_h2__acrH2EncodeFrame(0n, (al_truthy(fin) ? 1n : 0n), sid, al_sub(data, off, noff));
-        const ws1 = acr_h2__writerWrite(ws, wire, 15000n);
+        const ws1 = acr_h2__writerWrite(ws, wire);
         if (al_truthy(acr_h2__h2wstateClosed(ws1))) {
           return acr_h2__makeDrainpassres(ws1, null);
         } else {
@@ -1065,10 +1156,7 @@ function acr_h2__drainPendingPass(ws, items, kept, progressed) {
             (al_truthy(fin) ? mapDel(swins, sid) : mapPut(swins, sid, al_wrap((swin - avail))))
           );
           const kept1 = (al_truthy(done) ? kept : cons(makeH2pendingdata(sid, data, noff, es), kept));
-          if (al_truthy(fin)) {
-            acr_h2__writerNotify(ws3, sid, 0n);
-          }
-          return acr_h2__drainPendingPass(ws3, tail(items), kept1, true);
+          return acr_h2__drainPendingPass((al_truthy(fin) ? acr_h2__writerNotify(ws3, sid, 0n) : ws3), tail(items), kept1, true);
         }
       }
     }
@@ -1104,17 +1192,19 @@ function acr_h2__writerSendHeaders(ws, sid, pseudo, headers, body) {
   const enc = acr_h2__acrH2HpackEncode(acr_h2__h2wstateHpack(ws), append(pseudo, reg), true);
   const ws1 = acr_h2__h2wstateWithHpack(ws, tail(enc));
   const noBody = al_bool((al_len(body) === 0n));
-  const ok = acr_h2__writeHeaderBlock(acr_h2__h2wstateTr(ws1), sid, head(enc), 0n, acr_h2__h2wstateMaxFrame(ws1), noBody, true);
-  if ((!al_truthy(ok))) {
-    return acr_h2__writerFail(ws1);
+  const ws2 = acr_h2__writeHeaderBlock(ws1, sid, head(enc), 0n, noBody, true);
+  if (al_truthy(acr_h2__h2wstateClosed(ws2))) {
+    return ws2;
   } else if (al_truthy(noBody)) {
-    acr_h2__writerNotify(ws1, sid, 0n);
-    return acr_h2__h2wstateWithSwins(ws1, mapDel(acr_h2__h2wstateSwins(ws1), sid));
+    return acr_h2__h2wstateWithSwins(
+      acr_h2__writerNotify(ws2, sid, 0n),
+      mapDel(acr_h2__h2wstateSwins(ws2), sid)
+    );
   } else {
-    const sw = acr_h2__h2wstateSwins(ws1);
-    const sw1 = (sw.has(sid) ? sw : mapPut(sw, sid, acr_h2__h2wstatePeerInitWin(ws1)));
-    const pend = append(acr_h2__h2wstatePending(ws1), [makeH2pendingdata(sid, body, 0n, true)]);
-    return acr_h2__drainPendingAll(acr_h2__h2wstateWithPending(acr_h2__h2wstateWithSwins(ws1, sw1), pend));
+    const sw = acr_h2__h2wstateSwins(ws2);
+    const sw1 = (sw.has(sid) ? sw : mapPut(sw, sid, acr_h2__h2wstatePeerInitWin(ws2)));
+    const pend = append(acr_h2__h2wstatePending(ws2), [makeH2pendingdata(sid, body, 0n, true)]);
+    return acr_h2__drainPendingAll(acr_h2__h2wstateWithPending(acr_h2__h2wstateWithSwins(ws2, sw1), pend));
   }
 }
 
@@ -1131,7 +1221,7 @@ function acr_h2__writerWindowUpdate(ws, sid, inc) {
   } else if ((sid === 0n)) {
     const nw = al_wrap((acr_h2__h2wstateConnWin(ws) + inc));
     if ((nw > 2147483647n)) {
-      return acr_h2__writerFail(acr_h2__writerWrite(ws, acr_h2__acrH2FrameGoaway(0n, 3n, "connection window overflow"), 5000n));
+      return acr_h2__writerClose(acr_h2__writerWrite(ws, acr_h2__acrH2FrameGoaway(0n, 3n, "connection window overflow")), 5000n);
     } else {
       return acr_h2__drainPendingAll(acr_h2__h2wstateWithConnWin(ws, nw));
     }
@@ -1140,9 +1230,7 @@ function acr_h2__writerWindowUpdate(ws, sid, inc) {
   } else {
     const nw = al_wrap((swins.get(sid) + inc));
     if ((nw > 2147483647n)) {
-      const ws1 = acr_h2__writerDropStream(acr_h2__writerWrite(ws, acr_h2__acrH2FrameRstStream(sid, 3n), 5000n), sid);
-      acr_h2__writerNotify(ws1, sid, 1n);
-      return ws1;
+      return acr_h2__writerNotify(acr_h2__writerDropStream(acr_h2__writerWrite(ws, acr_h2__acrH2FrameRstStream(sid, 3n)), sid), sid, 1n);
     } else {
       return acr_h2__drainPendingAll(acr_h2__h2wstateWithSwins(ws, mapPut(swins, sid, nw)));
     }
@@ -1172,10 +1260,11 @@ function acr_h2__writerPeerSettings(ws, mf, iw, ht) {
       acr_h2__h2wstatePending(ws),
       null,
       acr_h2__h2wstateSrvOwner(ws),
-      acr_h2__h2wstateCliOwner(ws)
+      acr_h2__h2wstateCliOwner(ws),
+      acr_h2__h2wstateOut(ws)
     );
     if (al_truthy(streamWinsOverflowP(sw1, mapKeys(sw1)))) {
-      return acr_h2__writerFail(acr_h2__writerWrite(ws1, acr_h2__acrH2FrameGoaway(0n, 3n, "initial window size overflow"), 5000n));
+      return acr_h2__writerClose(acr_h2__writerWrite(ws1, acr_h2__acrH2FrameGoaway(0n, 3n, "initial window size overflow")), 5000n);
     } else {
       return acr_h2__drainPendingAll(ws1);
     }
@@ -1184,88 +1273,91 @@ function acr_h2__writerPeerSettings(ws, mf, iw, ht) {
 
 /**
  * Dedicated per-connection writer actor owning HPACK encoder, wire writes, and send flow control;
- * any write failure closes the transport exactly once so descriptors never leak.
+ * any write failure closes the transport exactly once so descriptors never leak. Frames from every
+ * command already queued are batched and flushed in one write once the mailbox is momentarily empty.
  */
 // local
 /** @param {AcrH2__H2WState} ws @caps (!io !actors) @returns {string} */
 function acr_h2__h2WriterLoop(ws) {
-  const __xar_msg = recv(); // recv-match
-  if (false) {
-    return acr_h2__h2WriterLoop(acr_h2__writerWrite(ws, wire, 15000n));
-  }
-  if (false) {
-    const ws1 = acr_h2__writerWrite(ws, wire, 15000n);
-    acr_h2__writerCtlAck(ws1);
-    return acr_h2__h2WriterLoop(ws1);
-  }
-  if (false) {
-    if (al_truthy(acr_h2__h2wstateClosed(ws))) {
-      return acr_h2__h2WriterLoop(ws);
-    } else {
-      return acr_h2__h2WriterLoop(acr_h2__h2wstateWithSwins(
-        ws,
-        mapPut(acr_h2__h2wstateSwins(ws), sid, acr_h2__h2wstatePeerInitWin(ws))
-      ));
+  const __xar_msg = recvTimeout((al_truthy(outbufIdleP(acr_h2__h2wstateOut(ws))) ? 3600000n : 0n)); // recv-match
+  if (__xar_msg === null) {
+    return acr_h2__h2WriterLoop(acr_h2__writerFlush(ws, 15000n));
+  } else {
+    const __xar_m = __xar_msg[1];
+    if (false) {
+      return acr_h2__h2WriterLoop(acr_h2__writerWrite(ws, wire));
     }
-  }
-  if (false) {
-    if (al_truthy(acr_h2__h2wstateClosed(ws))) {
-      return acr_h2__h2WriterLoop(ws);
-    } else {
-      return acr_h2__h2WriterLoop(acr_h2__writerSendHeaders(ws, sid, (
-        al_equal(method, "CONNECT")
-          ? [cons(":method", method), cons(":authority", authority)]
-          : [
-            cons(":method", method),
-            cons(":scheme", scheme),
-            cons(":authority", authority),
-            cons(":path", path)
-          ]
-      ), headers, body));
+    if (false) {
+      return acr_h2__h2WriterLoop(acr_h2__writerCtlAck(acr_h2__writerWrite(ws, wire)));
     }
-  }
-  if (false) {
-    if ((al_truthy(acr_h2__h2wstateClosed(ws)) || (!acr_h2__h2wstateSwins(ws).has(sid)))) {
-      return acr_h2__h2WriterLoop(ws);
-    } else {
-      const st = (((status >= 200n) && (status <= 599n)) ? status : 500n);
-      return acr_h2__h2WriterLoop(acr_h2__writerSendHeaders(ws, sid, [cons(":status", al_str(st))], headers, body));
+    if (false) {
+      if (al_truthy(acr_h2__h2wstateClosed(ws))) {
+        return acr_h2__h2WriterLoop(ws);
+      } else {
+        return acr_h2__h2WriterLoop(acr_h2__h2wstateWithSwins(
+          ws,
+          mapPut(acr_h2__h2wstateSwins(ws), sid, acr_h2__h2wstatePeerInitWin(ws))
+        ));
+      }
     }
-  }
-  if (false) {
-    return acr_h2__h2WriterLoop(acr_h2__writerWindowUpdate(ws, sid, inc));
-  }
-  if (false) {
-    return acr_h2__h2WriterLoop(acr_h2__writerPeerSettings(ws, newMaxFrame, newInitWin, newHdrTbl));
-  }
-  if (false) {
-    return acr_h2__h2WriterLoop(acr_h2__writerDropStream(ws, sid));
-  }
-  if (false) {
-    return acr_h2__h2WriterLoop(acr_h2__writerDropStream(acr_h2__writerWrite(ws, acr_h2__acrH2FrameRstStream(sid, errCode), 5000n), sid));
-  }
-  if (false) {
-    if (acr_h2__h2wstateSwins(ws).has(sid)) {
-      return acr_h2__h2WriterLoop(acr_h2__writerDropStream(acr_h2__writerWrite(ws, acr_h2__acrH2FrameRstStream(sid, errCode), 5000n), sid));
-    } else {
-      return acr_h2__h2WriterLoop(ws);
+    if (false) {
+      if (al_truthy(acr_h2__h2wstateClosed(ws))) {
+        return acr_h2__h2WriterLoop(ws);
+      } else {
+        return acr_h2__h2WriterLoop(acr_h2__writerSendHeaders(ws, sid, (
+          al_equal(method, "CONNECT")
+            ? [cons(":method", method), cons(":authority", authority)]
+            : [
+              cons(":method", method),
+              cons(":scheme", scheme),
+              cons(":authority", authority),
+              cons(":path", path)
+            ]
+        ), headers, body));
+      }
     }
+    if (false) {
+      if ((al_truthy(acr_h2__h2wstateClosed(ws)) || (!acr_h2__h2wstateSwins(ws).has(sid)))) {
+        return acr_h2__h2WriterLoop(ws);
+      } else {
+        const st = (((status >= 200n) && (status <= 599n)) ? status : 500n);
+        return acr_h2__h2WriterLoop(acr_h2__writerSendHeaders(ws, sid, [cons(":status", al_str(st))], headers, body));
+      }
+    }
+    if (false) {
+      return acr_h2__h2WriterLoop(acr_h2__writerWindowUpdate(ws, sid, inc));
+    }
+    if (false) {
+      return acr_h2__h2WriterLoop(acr_h2__writerPeerSettings(ws, newMaxFrame, newInitWin, newHdrTbl));
+    }
+    if (false) {
+      return acr_h2__h2WriterLoop(acr_h2__writerDropStream(ws, sid));
+    }
+    if (false) {
+      return acr_h2__h2WriterLoop(acr_h2__writerDropStream(acr_h2__writerWrite(ws, acr_h2__acrH2FrameRstStream(sid, errCode)), sid));
+    }
+    if (false) {
+      if (acr_h2__h2wstateSwins(ws).has(sid)) {
+        return acr_h2__h2WriterLoop(acr_h2__writerDropStream(acr_h2__writerWrite(ws, acr_h2__acrH2FrameRstStream(sid, errCode)), sid));
+      } else {
+        return acr_h2__h2WriterLoop(ws);
+      }
+    }
+    if (false) {
+      return acr_h2__h2WriterLoop(acr_h2__writerWrite(ws, acr_h2__acrH2FrameGoaway(lastSid, errCode, debug)));
+    }
+    if (false) {
+      acr_h2__writerClose(acr_h2__writerWrite(ws, acr_h2__acrH2FrameGoaway(lastSid, errCode, debug)), 3000n);
+      writerAck(replyTo);
+      return sym("closed");
+    }
+    if (false) {
+      acr_h2__writerClose(ws, 3000n);
+      writerAck(replyTo);
+      return sym("stopped");
+    }
+    return null;
   }
-  if (false) {
-    return acr_h2__h2WriterLoop(acr_h2__writerWrite(ws, acr_h2__acrH2FrameGoaway(lastSid, errCode, debug), 3000n));
-  }
-  if (false) {
-    const ws1 = acr_h2__writerWrite(ws, acr_h2__acrH2FrameGoaway(lastSid, errCode, debug), 3000n);
-    acr_h2__writerFail(ws1);
-    writerAck(replyTo);
-    return sym("closed");
-  }
-  if (false) {
-    acr_h2__writerFail(ws);
-    writerAck(replyTo);
-    return sym("stopped");
-  }
-  return null;
 }
 
 /** Read one full validated RFC 9113 frame from tr + buf into a ReadFrameRes record. */
@@ -1746,7 +1838,8 @@ function acr_h2__acrH2ServeTransportOpts(tr, handler, maxBody, maxStreams) {
               null,
               null,
               coord,
-              null
+              null,
+              outbufNew()
             ));
           }),
           null
@@ -2745,7 +2838,8 @@ function acr_h2__acrH2ConnectTransportOpts(tr, authority, scheme, maxBody) {
               null,
               null,
               null,
-              cself
+              cself,
+              outbufNew()
             ));
           }),
           null
