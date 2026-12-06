@@ -22075,6 +22075,8 @@
     ((equal hn "ffi-skip-json-ws") (list 3 3  "rt_ffi_skip_json_ws" "ffi"))
     ((equal hn "ffi-span-eq")      (list 3 3  "rt_ffi_span_eq" "ffi"))
     ((equal hn "ffi-copy-at")      (list 5 5  "rt_ffi_copy_at" "ffi"))
+    ((equal hn "ffi-scan-copy-json-str") (list 6 6 "rt_ffi_scan_copy_json_str" "ffi"))
+    ((equal hn "ffi-parse-i64-to") (list 5 5 "rt_ffi_parse_i64_to" "ffi"))
     ((equal hn "ffi-read-f64-vec")       (list 2 2  "rt_ffi_read_f64_vec" "ffi"))
     ((equal hn "ffi-read-f64-vec-into!") (list 3 3  "rt_ffi_read_f64_vec_into" "ffi"))
     ((equal hn "ffi-write-f64-vec")      (list 3 3  "rt_ffi_write_f64_vec" "ffi"))
@@ -43982,6 +43984,8 @@
                  ("ffi_skip_json_ws" 3 "rt_ffi_skip_json_ws")
                  ("ffi_span_eq" 3 "rt_ffi_span_eq")
                  ("ffi_copy_at" 5 "rt_ffi_copy_at")
+                 ("ffi_scan_copy_json_str" 6 "rt_ffi_scan_copy_json_str")
+                 ("ffi_parse_i64_to" 5 "rt_ffi_parse_i64_to")
                  ("ffi_read_f64_vec" 2 "rt_ffi_read_f64_vec")
                  ("ffi_read_f64_vec_into" 3 "rt_ffi_read_f64_vec_into")
                  ("ffi_write_f64_vec" 3 "rt_ffi_write_f64_vec")
@@ -49366,6 +49370,207 @@
     (xa-append-fast (xa-air-rt-pal-ffi-strings-and-cleanup))
     (xa-append-fast (xa-air-rt-pal-ffi-scalars))))
 
+;; Scan the remaining JSON string with bounded word loads, then copy only after validation.
+(def- xa-air-rt-pal-ffi-json-long ()
+  '(
+    (routine "rt_ffi_scan_copy_json_str_long" ((d i64) (room i64) (s i64) (start i64) (end i64) (j i64)) -> (val)
+      (attrs noguard)
+      (let ((sp ptr (i64->ptr s)))
+        (impl
+          (x86-64
+            (if (<= (+ j 16) end)
+              (let ((bias (vec i8 16) (vbcast (vec i8 16) 96))
+                    (q (vec i8 16) (vbcast (vec i8 16) 34))
+                    (b (vec i8 16) (vbcast (vec i8 16) 92)))
+                (while (<= (+ j 16) end)
+                  (let* ((w (vec i8 16) (vload (vec i8 16) sp j))
+                         (marked (vec i8 16) (vor w (vor (veq w q) (veq w b))))
+                         (hit i64 (or (vmask marked) (xor (vmask (vadd w bias)) 65535))))
+                    (if (!= hit 0)
+                      (progn (set! j (+ j (ctz hit))) (break)))
+                    (set! j (+ j 16)))))))
+          (portable
+            ;; Byte-lane subtraction may mark extra lanes only after the first hit.
+            (while (<= (+ j 8) end)
+              (let* ((w i64 (load i64 sp j))
+                     (q i64 (xor w 2459565876494606882))
+                     (b i64 (xor w 6655295901103053916))
+                     (low i64 (or w (- w 2314885530818453536)))
+                     (m i64 (or low (or (and (- q 72340172838076673) (xor q -1))
+                                       (and (- b 72340172838076673) (xor b -1)))))
+                     (hit i64 (and m -9187201950435737472)))
+                (if (!= hit 0)
+                  (progn (set! j (+ j (shr (ctz hit) 3))) (break)))
+                (set! j (+ j 8))))))
+        (while (< j end)
+          (let ((b i64 (zext i64 (load i8 sp j))))
+            (if (or (< b 32) (>= b 128) (== b 34) (== b 92)) (break)))
+          (set! j (+ j 1)))
+        (if (== j end) (ret (fix-word -16)))
+        (if (!= (load i8 sp j) 34) (ret (fix-word -8)))
+        (let ((n i64 (- j start)))
+          (if (> n room) (ret (fix-word -32)))
+          (tailcall "rt_ffi_json_copy_span" d (+ s start) n (+ j 1)))))
+
+    ;; Keep the scan's return index independent of the copy length. Copy overlaps like memmove.
+    (routine "rt_ffi_json_copy_span" ((d i64) (s i64) (n i64) (next i64)) -> (val)
+      (attrs noguard)
+      (if (or (== n 0) (== d s)) (ret (fix-word (shl next 3))))
+      (let ((dp ptr (i64->ptr d)) (sp ptr (i64->ptr s)))
+        (if (or (u<= (+ s n) d) (u<= (+ d n) s))
+          (memcpy dp sp n)
+          (if (u> d s)
+            (progn
+              (while (>= n 8)
+                (set! n (- n 8))
+                (store i64 dp n (load i64 sp n)))
+              (while (> n 0)
+                (set! n (- n 1))
+                (store i8 dp n (load i8 sp n))))
+            (let ((i i64 0))
+              (while (<= (+ i 8) n)
+                (store i64 dp i (load i64 sp i))
+                (set! i (+ i 8)))
+              (while (< i n)
+                (store i8 dp i (load i8 sp i))
+                (set! i (+ i 1)))))))
+      (ret (fix-word (shl next 3))))
+    ))
+
+;; Emit the gated JSON scan-copy entry and its cold checked BigInt path.
+(def- xa-air-rt-pal-ffi-json-entry ()
+  '(
+    ;; Copy a plain ASCII JSON string's payload and return the index after its closing quote.
+    ;; No writes on -1 (escape/control/non-ASCII), -2 (missing quote), or -4 (insufficient capacity).
+    (routine "rt_ffi_scan_copy_json_str" ((dpv val) (dov val) (dcv val) (spv val) (sov val) (sev val)) -> (val)
+      (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
+      (let ((wd i64 (val->i64 dpv)) (wo i64 (val->i64 dov)) (wc i64 (val->i64 dcv))
+            (ws i64 (val->i64 spv)) (wl i64 (val->i64 sov)) (we i64 (val->i64 sev)))
+        (if (or (!= (and (or (or (or wd wo) wc) (or (or ws wl) we)) 7) 0)
+                (<= wd 0) (<= ws 0) (u> wo wc) (u> wc 2147483648) (u> wl we) (u> we 2147483648))
+          (tailcall "rt_ffi_scan_copy_json_str_slow" dpv dov dcv spv sov sev))
+        ;; Validated pointers are below 2^60 and bounds are at most 2^28, so their sums cannot wrap.
+        (if (== wl we) (ret (fix-word -16)))
+        (let* ((s i64 (shr ws 3)) (sp ptr (i64->ptr s)) (lo i64 (shr wl 3)))
+          (if (!= (load i8 sp lo) 34) (ret (fix-word -16)))
+          (let ((start i64 (+ lo 1)) (end i64 (shr we 3))
+                (d i64 (+ (shr wd 3) (shr wo 3))) (room i64 (shr (- wc wo) 3)))
+            (impl
+              (x86-64
+                (if (<= (+ start 16) end)
+                  (let* ((w (vec i8 16) (vload (vec i8 16) sp start))
+                         (bias (vec i8 16) (vbcast (vec i8 16) 96))
+                         (q (vec i8 16) (vbcast (vec i8 16) 34))
+                         (b (vec i8 16) (vbcast (vec i8 16) 92))
+                         (marked (vec i8 16) (vor w (vor (veq w q) (veq w b))))
+                         (hit i64 (or (vmask marked) (xor (vmask (vadd w bias)) 65535))))
+                    (if (== hit 0)
+                      (tailcall "rt_ffi_scan_copy_json_str_long" d room s start end (+ start 16)))
+                    (let* ((n i64 (ctz hit)) (j i64 (+ start n)))
+                      (if (!= (load i8 sp j) 34) (ret (fix-word -8)))
+                      (if (> n room) (ret (fix-word -32)))
+                      (if (> n 0)
+                        (let ((dp ptr (i64->ptr d)) (p ptr (ptr+ sp start)))
+                          ;; Read both ends before any store, without touching the closing quote or destination canary.
+                          (if (== n 1)
+                            (store i8 dp 0 (load i8 p 0))
+                            (if (< n 4)
+                              (let ((a i16 (load i16 p 0)) (z i16 (load i16 p (- n 2))))
+                                (store i16 dp 0 a) (store i16 dp (- n 2) z))
+                              (if (< n 8)
+                                (let ((a i32 (load i32 p 0)) (z i32 (load i32 p (- n 4))))
+                                  (store i32 dp 0 a) (store i32 dp (- n 4) z))
+                                (let ((a i64 (load i64 p 0)) (z i64 (load i64 p (- n 8))))
+                                  (store i64 dp 0 a) (store i64 dp (- n 8) z)))))))
+                      (ret (fix-word (shl (+ j 1) 3))))))
+                (tailcall "rt_ffi_scan_copy_json_str_long" d room s start end start))
+              (portable (tailcall "rt_ffi_scan_copy_json_str_long" d room s start end start)))))))
+
+    (routine "rt_ffi_scan_copy_json_str_slow" ((dpv val) (dov val) (dcv val) (spv val) (sov val) (sev val)) -> (val)
+      (attrs noguard)
+      (let* ((d i64 (call "rt_ffi_val_to_u64" dpv))
+             (off i64 (call "rt_ffi_val_to_i64" dov))
+             (cap i64 (call "rt_ffi_val_to_i64" dcv))
+             (s i64 (call "rt_ffi_val_to_u64" spv))
+             (lo i64 (call "rt_ffi_val_to_i64" sov))
+             (end i64 (call "rt_ffi_val_to_i64" sev)))
+        (if (or (== d 0) (== s 0))
+          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
+        (if (or (u> off cap) (u> cap 268435456) (u> lo end) (u> end 268435456))
+          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
+        (call "rt_ffi_ptr_add_raw" d cap)
+        (call "rt_ffi_ptr_add_raw" s end)
+        (if (or (== lo end) (!= (load i8 (i64->ptr s) lo) 34)) (ret (fix-word -16)))
+        (tailcall "rt_ffi_scan_copy_json_str_long" (+ d off) (- cap off) s (+ lo 1) end (+ lo 1))))
+    ))
+
+;; Share the unchecked decimal loop after both fast and cold paths have validated the spans.
+(def- xa-air-rt-pal-ffi-parse-i64-body ()
+  '(
+    (if (== pos end) (ret (fix-word -16)))
+    (let* ((sp ptr (i64->ptr s)) (b i64 (zext i64 (load i8 sp pos)))
+           (neg i64 0) (acc i64 0))
+      (if (== b 45)
+        (progn
+          (set! neg 1)
+          (set! pos (+ pos 1))
+          (if (== pos end) (ret (fix-word -16)))
+          (set! b (zext i64 (load i8 sp pos)))))
+      (set! b (- b 48))
+      (if (u> b 9) (ret (fix-word -16)))
+      ;; Magnitude arithmetic wraps modulo 2^64, so negating 2^63 gives INT64_MIN.
+      (while (u<= b 9)
+        (set! acc (+ (* acc 10) b))
+        (set! pos (+ pos 1))
+        (if (== pos end) (break))
+        (set! b (- (zext i64 (load i8 sp pos)) 48)))
+      (if (!= neg 0) (set! acc (- 0 acc)))
+      (store i64 (i64->ptr out) 0 acc)
+      (ret (fix-word (shl pos 3))))))
+
+;; Emit the gated decimal parser with no calls on the fixnum path and checked pointer math otherwise.
+(def- xa-air-rt-pal-ffi-parse-i64-routines ()
+  (list
+    (xa-append-fast
+      '(routine "rt_ffi_parse_i64_to" ((sv val) (pv val) (ev val) (ov val) (ofv val)) -> (val)
+         (attrs noguard)
+         (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val")))
+      (list
+        (xa-append-fast
+          '(let* ((ws i64 (val->i64 sv)) (wp i64 (val->i64 pv)) (we i64 (val->i64 ev))
+                  (wo i64 (val->i64 ov)) (wf i64 (val->i64 ofv)))
+             (if (or (!= (and (or (or ws wp) (or we (or wo wf))) 7) 0)
+                     (<= ws 0) (<= wo 0) (u> wp we) (u> we 2147483648)
+                     (<= wf (- 0 wo)))
+               (tailcall "rt_ffi_parse_i64_to_slow" sv pv ev ov ofv)))
+          (list
+            (xa-append-fast
+              ;; Fixnum operands leave ample headroom for the source bound and 8-byte output.
+              '(let* ((s i64 (shr ws 3)) (pos i64 (shr wp 3)) (end i64 (shr we 3))
+                      (out i64 (+ (shr wo 3) (sar wf 3)))))
+              (xa-air-rt-pal-ffi-parse-i64-body))))))
+    (xa-append-fast
+      '(routine "rt_ffi_parse_i64_to_slow" ((sv val) (pv val) (ev val) (ov val) (ofv val)) -> (val)
+         (attrs noguard))
+      (list
+        (xa-append-fast
+          '(let* ((s i64 (call "rt_ffi_val_to_u64" sv))
+                  (pos i64 (call "rt_ffi_val_to_i64" pv))
+                  (end i64 (call "rt_ffi_val_to_i64" ev))
+                  (base i64 (call "rt_ffi_val_to_u64" ov))
+                  (off i64 (call "rt_ffi_val_to_i64" ofv)))
+             (if (or (== s 0) (== base 0))
+               (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
+             (if (or (u> pos end) (u> end 268435456))
+               (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
+             (call "rt_ffi_ptr_add_raw" s end))
+          (list
+            (xa-append-fast
+              '(let ((out i64 (call "rt_ffi_ptr_add_raw" base off)))
+                 (call "rt_ffi_ptr_add_raw" out 8))
+              (xa-air-rt-pal-ffi-parse-i64-body))))))))
+
 ;; Cold slow paths for the zero-copy FFI scan, span-eq, copy-at, and memcpy entrypoints.
 ;; Kept out-of-line so the hot entrypoints contain zero calls and compile 100% frameless.
 (def- xa-air-rt-pal-ffi-scan-slow-routines ()
@@ -49519,7 +49724,10 @@
                     (let ((b0 i64 (load i64 sp 0)) (b1 i64 (load i64 sp (- n 8)))) (store i64 dp 0 b0) (store i64 dp (- n 8) b1) (ret (fix-word (shl n 3))))))
                 (tailcall "rt_ffi_memcpy_raw" d s n))))))
      )
-    (xa-air-rt-pal-ffi-scan-slow-routines)))
+    (->> (xa-air-rt-pal-ffi-parse-i64-routines)
+      (xa-append-fast (xa-air-rt-pal-ffi-json-long))
+      (xa-append-fast (xa-air-rt-pal-ffi-json-entry))
+      (xa-append-fast (xa-air-rt-pal-ffi-scan-slow-routines)))))
 
 ;;; Library lifecycle and per-thread runtime management for the runtime PAL.
 
@@ -91569,12 +91777,12 @@ AE U45 ^6CPAaDxD9DbA7DQA4AWD+D !AE0 VhUilrGAIFI7oCAAAg0iFA @7D IFM6IgUOHznBIlYRw
 
 ;; BEGIN GENERATED AIR-M4B RUNTIME pal
 ;; Regenerate with make templates (tests/run_air_m4b_gen_templates.aln); never edit or merge by hand.
-;; Templates for 213 of 213 pal portable runtime routines (1 with an -O2 variant).
+;; Templates for 219 of 219 pal portable runtime routines (2 with an -O2 variant).
 ;; Returns the x86-64 template table for the pal portable runtime routines (format in src/xa_air_rt_x64_tmpl.aln).
 (def xa-air-m4b-tmpl-text-pal ()
-  "rt_pal_init_fsgsbase rt_pal_map_open_flags rt_pal_map_os_errno rt_pal_neg_errno rt_pal_neg_errno_raw rt_pal_mmap_anon rt_pal_mmap_anon_raw rt_pal_munmap rt_pal_munmap_raw rt_pal_mprotect rt_pal_madvise rt_pal_mmap_file_ro rt_pal_jit_wx rt_pal_jit_alloc rt_pal_jit_write_protect rt_pal_jit_icache_invalidate rt_pal_open rt_pal_close rt_pal_read rt_pal_write rt_pal_stat rt_w1s_stat_path rt_pal_fstat rt_w1s_stat_fd rt_pal_mkdir rt_pal_unlink rt_pal_rename rt_pal_readlink rt_pal_getcwd rt_pal_chmod rt_pal_fcntl_nonblock rt_pal_fcntl_cloexec rt_pal_clock_ns rt_pal_nanosleep rt_div_zero rt_pal_getrandom rt_pal_exit rt_pal_pipe rt_pal_self_exe rt_pal_dir_list rt_pal_posix_spawn rt_pal_spawn_exec rt_pal_spawn_exec_search rt_pal_thread_spawn rt_clone_thread rt_pal_spawn_thread rt_pal_thread_handle rt_pal_thread_tryjoin rt_pal_thread_join rt_pal_pthread_trampoline_prep rt_pal_pthread_trampoline_fini rt_pal_pthread_trampoline rt_pal_thread_spawn_tc_opts rt_pal_thread_spawn_tc rt_pal_thread_spawn_tc_lib rt_pal_tid rt_pal_stack_limit rt_main_stk_limit rt_pal_stack_limit_raw rt_pal_sched_yield rt_pal_futex_table_init rt_pal_futex_table_destroy rt_pal_futex_wait rt_pal_futex_wake rt_pal_sockaddr_to_darwin rt_pal_sun_path_too_long rt_pal_sockaddr_len_darwin rt_pal_sockaddr_from_darwin rt_pal_socket rt_pal_bind rt_pal_listen rt_pal_accept rt_pal_connect rt_pal_sendto rt_pal_sendmsg rt_pal_recvfrom rt_pal_darwin_so_opt rt_pal_setsockopt rt_pal_getsockopt rt_pal_getsockname rt_pal_shutdown rt_pal_poll rt_pal_sys_mmap rt_pal_sys_openat rt_pal_sys_getrandom rt_pal_sys_clock_gettime rt_pal_sys_nanosleep rt_pal_sys_futex rt_pal_sys_fcntl rt_pal_sys_accept4 rt_pal_sys_ppoll rt_pal_sys_pipe2 rt_pal_sys_mkdirat rt_pal_sys_unlinkat rt_pal_sys_renameat rt_pal_sys_readlinkat rt_pal_sys_fchmod rt_pal_sys_fchmodat rt_pal_sys_wait4 rt_pal_waitid_exited_nowait rt_pal_waitid_exited_nowait_nohang rt_pal_sys_kill rt_pal_sys_dup3 rt_pal_sys_ioctl rt_pal_sys_enosys0 rt_pal_sys_enosys1 rt_pal_sys_enosys2 rt_pal_sys_enosys3 rt_pal_sys_enosys4 rt_pal_sys_enosys5 rt_pal_map_rlimit_res rt_pal_map_sig rt_pal_unmap_sig rt_pal_xlate_sigmask rt_pal_sys_sigaction rt_pal_sys_getrlimit rt_pal_sys_prlimit64 rt_pal_sys_fstatat rt_pal_sys_statx rt_ffi_sb_cap_val rt_sb_cap_err rt_ffi_sb_cap_i64 rt_ffi_trap_msg rt_fatal_str rt_ffi_i64_to_val rt_i64_to_val rt_ffi_u64_to_val rt_u64_to_val rt_ffi_val_to_i64 rt_val_to_raw_i64 rt_ffi_val_to_u64 rt_d_ffi_int_ovf rt_err_not_num xstr_17 rt_ffi_val_to_i32 xstr_5 rt_ffi_val_to_u32 xstr_4 rt_ffi_val_to_f64 rt_f64_unbox rt_ffi_val_to_f32 rt_ffi_val_to_bool rt_ffi_box_f64 rt_f64_box rt_ffi_bool_to_val rt_val_t rt_ffi_cstr_to_val rt_d_ffi_cstr_term rt_str_alloc rt_d_ffi_null_ptr xstr_22 xstr_23 rt_ffi_val_to_cstr_buf rt_err_not_str rt_d_ffi_oob rt_d_ffi_cstr_nul rt_gc_oom xstr_33 xstr_44 rt_ffi_cleanup_free_node rt_ffi_cleanup_pop_one rt_ffi_cleanup_unwind rt_lib_err_active_add rt_ffi_set_last_err rt_ffi_clear_last_err rt_ffi_set_last_err_val rt_d_ffi_generic_err rt_ffi_ptr_add_raw rt_d_ffi_ptr_ovf xstr_10 xstr_11 rt_ffi_ptr_add rt_ffi_read_bytes rt_alloc xstr_20 xstr_21 rt_ffi_write_bytes rt_d_ffi_not_u8v_or_str xstr_29 xstr_30 xstr_36 rt_ffi_read_str rt_ffi_read_cstr xstr_25 xstr_31 xstr_32 rt_ffi_read_i64 xstr_18 rt_ffi_write_i64 xstr_16 rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_memcpy rt_ffi_memcpy_slow rt_ffi_memcpy_raw rt_ffi_memset xstr_19 rt_ffi_read_f64_vec rt_ffi_read_f64_vec_into rt_w1d_err_not_f64v_val rt_fbip_ffi_read_f64_vec_into xstr_34 rt_ffi_write_f64_vec rt_ffi_read_i64_vec rt_ffi_write_i64_vec rt_w1d_err_not_i64v_val rt_pal_f64_dot_avx rt_pal_f64_dot_sse rt_pal_f64_dot_norm_avx rt_pal_f64_dot_norm_sse rt_pal_f64_box2 rt_ffi_f64_dot_ptr rt_has_avx2_fma rt_w1s_chk_cap xq_32 xq_33 rt_ffi_f64_dot_norm_ptr xq_34 xq_35 rt_ffi_alloc_buf rt_ffi_free_buf xstr_9 rt_b_sys_fd_read_ptr rt_b_sys_fd_read_exact_ptr xstr_26 xstr_27 rt_b_sys_fd_write_ptr xstr_24 rt_ffi_find_json_special rt_ffi_scan_slow rt_w1d_json_special rt_ffi_skip_json_ws rt_w1d_skip_ws_rest rt_ffi_span_eq rt_ffi_span_eq_slow rt_w1d_eq_bytes_val rt_ffi_copy_at rt_ffi_copy_at_slow xstr_13 xstr_14 xstr_12 xstr_15 rt_lib_abi_version rt_lib_lock_acquire rt_lib_lock_release rt_lib_set_init_err rt_lib_free_perm_slabs rt_lib_free_scratch rt_lib_release_msgs rt_lib_drain_orphans rt_lib_free_orphans_raw rt_lib_actor_detach rt_lib_tc_free rt_w1s_fut_weak_release_all rt_w2p_sbin_release_all_tc rt_lib_tc_destroy rt_lib_alloc_tc_raw rt_init_main_tc rt_semi_size rt_cli_argc rt_cli_argv rt_hash_seed rt_sym_buckets rt_val_empty_str rt_str_empty rt_d_sym_t rt_intern_buf rt_lib_init_globals_on_tc rt_freeze_const_globals xa_init_program rt_lib_release_globals rt_lib_init_rollback rt_lib_do_init rt_lib_ensure_init rt_lib_init rt_lib_attach_tc rt_lib_thread_detach rt_pal_sched_yield_raw rt_lib_thr_key_set rt_lib_thr_key_clear rt_lib_stop_check rt_lib_wake_actors rt_lib_evict_handshakes rt_lib_reap_all rt_lib_free_msg_slabs rt_msg_slab_cnt rt_msg_slab_head rt_lib_free_xf_blks rt_xf_blk_cnt rt_xf_blk_head rt_lib_stop_pool rt_lib_stop_threads rt_lib_shutdown rt_lib_last_error
-4eAAAAww 4eAAAAQZIdMBlAOAAAAAAAAADD IVIw1BFSLWE8MtYXon0iLg0YJD JiEBJt4SIgUiIhQSLuEEIlISQg0xAhBAAAAAJt4SYgUiIBSSLuEIIlISoEDwlhUiEUC4AAAAIlI7dNM lh0xEUC4AAAAAAAAAgUis31w xAcZIlIBlAOAAAASJyeXDD IdMwa////XGSHTQJgDAAAAAAAAww 4qLAAAwDFUGSHTQJgDAAAAAAAAww xAcZIlIBlAOAAAww lh0xEUC4AAAAAAAAAMM IdMwq////XGSHTQJgDAAAAAAAAASJyeXDD IlI8Ilo1Il4xpD 4WAAAAQZIdMBlAOAAAAAAAAADD 4yAAAAQZIdMBlAOAAAAAAAAADD IdMw/////XGSHTQJgDAAAAAAAAww 4eBAAAQZIdMBlAOAAAAAAAAADD 4KBAAAQZIdMBlAOAAAAAAAAADD 4GBAAAQZIdMBlAOAAAAAAAAADD 4OBAAAQZIdMBlAOAAAAAAAAADD 4SBAAAQZIdMBlAOAAAAAAAAADD 4+BAAAQZIdMBlAOAAAAAAAAADD 4qAAAAQZIdMBlAOAAAAAAAAADD VhUilrGAINI7IgO 4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM IN4xCgO lh0iEUCQBAAAINI+C8Ah IlYRojUifjO ItYfojUiGjO VhUilrWATh0gsDCSJOP6 4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w VhUilrmATFkV INI7YgUiznUiWjO IlYRgjUifjO NV42P44cAAAAItYfgzUiejO ItYfgj0iFhNSNCHEItYVQjUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ki0i9BNSL2F8MtYdojUis3V6 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD VhUilrWATh0gsDBSJOP6 I1ISOw0idBeTFu9DOGGAAAA Il4zItYdozUiajUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98kWGSHTQJgDAAAAAAAAASL2F8IlI7dNM IlYRYjUifjO IlYRYzUi3jO ItYRgjUwgPATNiFEMlYXYzUifjO ItYXwz0i1hOSJyeXpD VhUilr2ATFkV 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM ItYXwz0i1hOTL2H4IlI7dlO NV42P44eAAAAMlo3IFs5Dg0i9BO6 ItYfgj0iFhNSNCHEItYVQjUwiPASFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTKSL2H0ItYXwz0i1hOSJyeXpD y/AEHI/DQYh8Pklwy/AWIb2DR0Esm9AEFBLuHAAAAUGSHTQJgDAAAAAAAAASJyeXDD INI7QgUi7nUi2nUiXXGSLSQJAFAAAgUhATnC/CgAAAA6 Nt4WDYWSP42wItYXwz0i1hOTL2H4IlI7dlO 4eAAAAguHAAAAE0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASL2F8MtYdoz0i9BOSJyeXDD Nt4WDYWSP42wMtYH Nt4WDYWSP42yItYXwz0i1hOTL2H4IlI7dlO x8PSL2F8MtYdojUis3V6 Id8x3////j0idBPTLWH6IlI7dlO INI7ogUiznUiWjO xAMSDCO+lh0xEUC4AAAAAAAAAMM IlYRwy0idBdTFu9DEuPAAAATL2FwNV42PQo7AAAAIVIwPgosAAAAI1DAAAAEPcopAAAAItYfQj0i1hM6 IlYRQj0i9BMSLWHuoD IlYRIz0idBdTFuNdIhUhAT3QMtYXw2Uhb7XGItYfQzUiejO ItYfQj0i1hMSLWFsItYXwz0i1hOTL2H4IlI7dlO MtYXwzUiYgUjFA JtbF8p0f5m3NeyUiY8LAAIAAoD INYwCgUiIgUjFA I1IeQ4bAAAAAoD IdMw/////PM
-=AABACADAEAFAGAHAIAJAKALAMANAOAPAQARASATAUAWAYAZAaAbAcAdAeAfAgAhAjAkAlAmAnAoApAqArAtAuAvAwAxAyAzA0A1A2A3A4A6A7A8A9A+A/AABBBCBDBEBFBGBHBIBJBKBLBMBNBOBPBQBRBSBTBUBVBWBXBYBZBaBbBcBdBeBfBgBhBiBjBkBlBmBnBoBpBqBrBsBtBuBvBwBxByBzB0B1B2B3B5B6B8B+BACCCGCICKCMCNCOCQCSCYCfCgChCiCjCkClCnCrCsCwC1C2C6C8C+C/CADBDCDFDHDIDKDMDNDODQDRDSDTDUDVDaDdDeDgDhDkDEDmDpDrDuDnDsDvDDD0D1D2D3D4D5D6D7D8D9D+DBECEDENEQERESETEUEVEWEXEYEZEaEbEcEdEeEhEkElEmEnE
+  "rt_pal_init_fsgsbase rt_pal_map_open_flags rt_pal_map_os_errno rt_pal_neg_errno rt_pal_neg_errno_raw rt_pal_mmap_anon rt_pal_mmap_anon_raw rt_pal_munmap rt_pal_munmap_raw rt_pal_mprotect rt_pal_madvise rt_pal_mmap_file_ro rt_pal_jit_wx rt_pal_jit_alloc rt_pal_jit_write_protect rt_pal_jit_icache_invalidate rt_pal_open rt_pal_close rt_pal_read rt_pal_write rt_pal_stat rt_w1s_stat_path rt_pal_fstat rt_w1s_stat_fd rt_pal_mkdir rt_pal_unlink rt_pal_rename rt_pal_readlink rt_pal_getcwd rt_pal_chmod rt_pal_fcntl_nonblock rt_pal_fcntl_cloexec rt_pal_clock_ns rt_pal_nanosleep rt_div_zero rt_pal_getrandom rt_pal_exit rt_pal_pipe rt_pal_self_exe rt_pal_dir_list rt_pal_posix_spawn rt_pal_spawn_exec rt_pal_spawn_exec_search rt_pal_thread_spawn rt_clone_thread rt_pal_spawn_thread rt_pal_thread_handle rt_pal_thread_tryjoin rt_pal_thread_join rt_pal_pthread_trampoline_prep rt_pal_pthread_trampoline_fini rt_pal_pthread_trampoline rt_pal_thread_spawn_tc_opts rt_pal_thread_spawn_tc rt_pal_thread_spawn_tc_lib rt_pal_tid rt_pal_stack_limit rt_main_stk_limit rt_pal_stack_limit_raw rt_pal_sched_yield rt_pal_futex_table_init rt_pal_futex_table_destroy rt_pal_futex_wait rt_pal_futex_wake rt_pal_sockaddr_to_darwin rt_pal_sun_path_too_long rt_pal_sockaddr_len_darwin rt_pal_sockaddr_from_darwin rt_pal_socket rt_pal_bind rt_pal_listen rt_pal_accept rt_pal_connect rt_pal_sendto rt_pal_sendmsg rt_pal_recvfrom rt_pal_darwin_so_opt rt_pal_setsockopt rt_pal_getsockopt rt_pal_getsockname rt_pal_shutdown rt_pal_poll rt_pal_sys_mmap rt_pal_sys_openat rt_pal_sys_getrandom rt_pal_sys_clock_gettime rt_pal_sys_nanosleep rt_pal_sys_futex rt_pal_sys_fcntl rt_pal_sys_accept4 rt_pal_sys_ppoll rt_pal_sys_pipe2 rt_pal_sys_mkdirat rt_pal_sys_unlinkat rt_pal_sys_renameat rt_pal_sys_readlinkat rt_pal_sys_fchmod rt_pal_sys_fchmodat rt_pal_sys_wait4 rt_pal_waitid_exited_nowait rt_pal_waitid_exited_nowait_nohang rt_pal_sys_kill rt_pal_sys_dup3 rt_pal_sys_ioctl rt_pal_sys_enosys0 rt_pal_sys_enosys1 rt_pal_sys_enosys2 rt_pal_sys_enosys3 rt_pal_sys_enosys4 rt_pal_sys_enosys5 rt_pal_map_rlimit_res rt_pal_map_sig rt_pal_unmap_sig rt_pal_xlate_sigmask rt_pal_sys_sigaction rt_pal_sys_getrlimit rt_pal_sys_prlimit64 rt_pal_sys_fstatat rt_pal_sys_statx rt_ffi_sb_cap_val rt_sb_cap_err rt_ffi_sb_cap_i64 rt_ffi_trap_msg rt_fatal_str rt_ffi_i64_to_val rt_i64_to_val rt_ffi_u64_to_val rt_u64_to_val rt_ffi_val_to_i64 rt_val_to_raw_i64 rt_ffi_val_to_u64 rt_d_ffi_int_ovf rt_err_not_num xstr_17 rt_ffi_val_to_i32 xstr_5 rt_ffi_val_to_u32 xstr_4 rt_ffi_val_to_f64 rt_f64_unbox rt_ffi_val_to_f32 rt_ffi_val_to_bool rt_ffi_box_f64 rt_f64_box rt_ffi_bool_to_val rt_val_t rt_ffi_cstr_to_val rt_d_ffi_cstr_term rt_str_alloc rt_d_ffi_null_ptr xstr_22 xstr_23 rt_ffi_val_to_cstr_buf rt_err_not_str rt_d_ffi_oob rt_d_ffi_cstr_nul rt_gc_oom xstr_33 xstr_44 rt_ffi_cleanup_free_node rt_ffi_cleanup_pop_one rt_ffi_cleanup_unwind rt_lib_err_active_add rt_ffi_set_last_err rt_ffi_clear_last_err rt_ffi_set_last_err_val rt_d_ffi_generic_err rt_ffi_ptr_add_raw rt_d_ffi_ptr_ovf xstr_10 xstr_11 rt_ffi_ptr_add rt_ffi_read_bytes rt_alloc xstr_20 xstr_21 rt_ffi_write_bytes rt_d_ffi_not_u8v_or_str xstr_29 xstr_30 xstr_36 rt_ffi_read_str rt_ffi_read_cstr xstr_25 xstr_31 xstr_32 rt_ffi_read_i64 xstr_18 rt_ffi_write_i64 xstr_16 rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_memcpy rt_ffi_memcpy_slow rt_ffi_memcpy_raw rt_ffi_memset xstr_19 rt_ffi_read_f64_vec rt_ffi_read_f64_vec_into rt_w1d_err_not_f64v_val rt_fbip_ffi_read_f64_vec_into xstr_34 rt_ffi_write_f64_vec rt_ffi_read_i64_vec rt_ffi_write_i64_vec rt_w1d_err_not_i64v_val rt_pal_f64_dot_avx rt_pal_f64_dot_sse rt_pal_f64_dot_norm_avx rt_pal_f64_dot_norm_sse rt_pal_f64_box2 rt_ffi_f64_dot_ptr rt_has_avx2_fma rt_w1s_chk_cap xq_32 xq_33 rt_ffi_f64_dot_norm_ptr xq_34 xq_35 rt_ffi_alloc_buf rt_ffi_free_buf xstr_9 rt_b_sys_fd_read_ptr rt_b_sys_fd_read_exact_ptr xstr_26 xstr_27 rt_b_sys_fd_write_ptr xstr_24 rt_ffi_find_json_special rt_ffi_scan_slow rt_w1d_json_special rt_ffi_skip_json_ws rt_w1d_skip_ws_rest rt_ffi_span_eq rt_ffi_span_eq_slow rt_w1d_eq_bytes_val rt_ffi_copy_at rt_ffi_copy_at_slow xstr_13 xstr_14 xstr_12 xstr_15 rt_ffi_scan_copy_json_str rt_ffi_scan_copy_json_str_slow rt_ffi_scan_copy_json_str_long rt_ffi_json_copy_span rt_ffi_parse_i64_to rt_ffi_parse_i64_to_slow rt_lib_abi_version rt_lib_lock_acquire rt_lib_lock_release rt_lib_set_init_err rt_lib_free_perm_slabs rt_lib_free_scratch rt_lib_release_msgs rt_lib_drain_orphans rt_lib_free_orphans_raw rt_lib_actor_detach rt_lib_tc_free rt_w1s_fut_weak_release_all rt_w2p_sbin_release_all_tc rt_lib_tc_destroy rt_lib_alloc_tc_raw rt_init_main_tc rt_semi_size rt_cli_argc rt_cli_argv rt_hash_seed rt_sym_buckets rt_val_empty_str rt_str_empty rt_d_sym_t rt_intern_buf rt_lib_init_globals_on_tc rt_freeze_const_globals xa_init_program rt_lib_release_globals rt_lib_init_rollback rt_lib_do_init rt_lib_ensure_init rt_lib_init rt_lib_attach_tc rt_lib_thread_detach rt_pal_sched_yield_raw rt_lib_thr_key_set rt_lib_thr_key_clear rt_lib_stop_check rt_lib_wake_actors rt_lib_evict_handshakes rt_lib_reap_all rt_lib_free_msg_slabs rt_msg_slab_cnt rt_msg_slab_head rt_lib_free_xf_blks rt_xf_blk_cnt rt_xf_blk_head rt_lib_stop_pool rt_lib_stop_threads rt_lib_shutdown rt_lib_last_error
+4eAAAAww 4eAAAAQZIdMBlAOAAAAAAAAADD IVIw1BFSLWE8MtYXon0iLg0YJD JiEBJt4SIgUiIhQSLuEEIlISQg0xAhBAAAAAJt4SYgUiIBSSLuEIIlISoEDwlhUiEUC4AAAAIlI7dNM lh0xEUC4AAAAAAAAAgUis31w xAcZIlIBlAOAAAASJyeXDD IdMwa////XGSHTQJgDAAAAAAAAww 4qLAAAwDFUGSHTQJgDAAAAAAAAww xAcZIlIBlAOAAAww lh0xEUC4AAAAAAAAAMM IdMwq////XGSHTQJgDAAAAAAAAASJyeXDD IlI8Ilo1Il4xpD 4WAAAAQZIdMBlAOAAAAAAAAADD 4yAAAAQZIdMBlAOAAAAAAAAADD IdMw/////XGSHTQJgDAAAAAAAAww 4eBAAAQZIdMBlAOAAAAAAAAADD 4KBAAAQZIdMBlAOAAAAAAAAADD 4GBAAAQZIdMBlAOAAAAAAAAADD 4OBAAAQZIdMBlAOAAAAAAAAADD 4SBAAAQZIdMBlAOAAAAAAAAADD 4+BAAAQZIdMBlAOAAAAAAAAADD 4qAAAAQZIdMBlAOAAAAAAAAADD VhUilrGAINI7IgO 4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM IN4xCgO lh0iEUCQBAAAINI+C8Ah IlYRojUifjO ItYfojUiGjO VhUilrWATh0gsDCSJOP6 4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w VhUilrmATFkV INI7YgUiznUiWjO IlYRgjUifjO NV42P44cAAAAItYfgzUiejO ItYfgj0iFhNSNCHEItYVQjUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ki0i9BNSL2F8MtYdojUis3V6 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD VhUilrWATh0gsDBSJOP6 I1ISOw0idBeTFu9DOGGAAAA Il4zItYdozUiajUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98kWGSHTQJgDAAAAAAAAASL2F8IlI7dNM IlYRYjUifjO IlYRYzUi3jO ItYRgjUwgPATNiFEMlYXYzUifjO ItYXwz0i1hOSJyeXpD VhUilr2ATFkV 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM ItYXwz0i1hOTL2H4IlI7dlO NV42P44eAAAAMlo3IFs5Dg0i9BO6 ItYfgj0iFhNSNCHEItYVQjUwiPASFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTKSL2H0ItYXwz0i1hOSJyeXpD y/AEHI/DQYh8Pklwy/AWIb2DR0Esm9AEFBLuHAAAAUGSHTQJgDAAAAAAAAASJyeXDD INI7QgUi7nUi2nUiXXGSLSQJAFAAAgUhATnC/CgAAAA6 Nt4WDYWSP42wItYXwz0i1hOTL2H4IlI7dlO 4eAAAAguHAAAAE0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASL2F8MtYdoz0i9BOSJyeXDD Nt4WDYWSP42wMtYH Nt4WDYWSP42yItYXwz0i1hOTL2H4IlI7dlO x8PSL2F8MtYdojUis3V6 Id8x3////j0idBPTLWH6IlI7dlO INI7ogUiznUiWjO xAMSDCO+lh0xEUC4AAAAAAAAAMM qdASDyOKIl48Jlo1Jl4zMlYRYjO IlYRQjUifjO IlYRIzUi3jO IlYRAzUi/jO IlYR4i0i9hN6 IlYRwy0idBdTFu9DEuPAAAATL2FwNV42PQo7AAAAIVIwPgosAAAAI1DAAAAEPcopAAAAItYfQj0i1hM6 IlYRQj0i9BMSLWHuoD IlYRIz0idBdTFuNdIhUhAT3QMtYXw2Uhb7XGItYfQzUiejO ItYfQj0i1hMSLWFsItYXwz0i1hOTL2H4IlI7dlO IdMw4////j0ggjfZIdMBlAOAAAAAAAAADD IdMww////j0ggjfZIdMBlAOAAAAAAAAADD IlYRgy0idhcTFu9DEKSAAAATL2FsNV42PQYFBAAA ItYRAz0idhLT5g9DHGNAAAA JF4+AAAAQ8whEDAAAg0iFhKTL2FoMlD2Pc4sAAAAJF4+AAAAQ8whmCAAAg0i9hMSLWHuoD ItYRoy0idBKT5gNdXg0iFBLTL2FqK9gtEgBSP4LwINI+iQXKIdMww////j0ggjfZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM ItYfIz0idBMTB8NSLWHuMli3ItYToi0gBHATL2EqJNYwBg0iVBLTLWEoItYXwz0i1hOTL2H4IlI7dlO IdMww////j0ggjfZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM MtYXwzUiYgUjFA JtbF8p0f5m3NeyUiY8LAAIAAoD INYwCgUiIgUjFA I1IeQ4bAAAAAoD IdMw/////PM
+=AABACADAEAFAGAHAIAJAKALAMANAOAPAQARASATAUAWAYAZAaAbAcAdAeAfAgAhAjAkAlAmAnAoApAqArAtAuAvAwAxAyAzA0A1A2A3A4A6A7A8A9A+A/AABBBCBDBEBFBGBHBIBJBKBLBMBNBOBPBQBRBSBTBUBVBWBXBYBZBaBbBcBdBeBfBgBhBiBjBkBlBmBnBoBpBqBrBsBtBuBvBwBxByBzB0B1B2B3B5B6B8B+BACCCGCICKCMCNCOCQCSCYCfCgChCiCjCkClCnCrCsCwC1C2C6C8C+C/CADBDCDFDHDIDKDMDNDODQDRDSDTDUDVDaDdDeDgDhDkDEDmDpDrDuDnDsDvDDD0D1D2D3D4D5D6D7D8D9D+D/DAEBECEDEEEHEIEJETEWEXEYEZEaEbEcEdEeEfEgEhEiEjEkEnEqErEsEtE
 AA U2 ^ !AA0 #AA
 BA U26 ^ !BA0 IlI+INI4DAk9HTAdEg0gIDEQ2fMC0ZASNAgAAAAQ2fME0ZASNAABAAAQ2fMI0ZASNAACAAAQ2fMQ0ZASNAAAIAAS3fMgAAAA0ZASNAAACAAS3fMABAAA0ZASNAAABAAS3fMACAAA0ZASNAIAAAQZIdMBlAOAAAAAAAAADD
 CA U5 ^ !CA0 IV4/+RASJi/w4aBAAAww
@@ -91751,44 +91959,51 @@ rD U11 ^sDtD3B !rD0 lh0iEUCQBAAAINI+CQHVI1oQ+j6B1RESJiPSJAPqHUnOIV4/+VDSFaPewgUj
 uD U27 ^vDED3B !uD0 lh0iEUCQBAAAINI+C8AhXHAAAgUi4jUCwnUiRnUCJzUCIzUCAj6BPUYtBAAAIV4/P4IrBAAAIVo0P44oBAAABtLAAAAgNlD2PcIlBAAAIlI+IFM6DkUixnUw5PATBgMSFC8DOKXAAAQSJGdSBn+AJloyJFs+D0UAR3UhJ/gjQFAAAwUiCjUwqPASFK9DEySAAAASDqPEPc4FBAAAINo+IYXMJtYCI1oc43UjcETSLODSJiASNqE+M1IHIkUizgUwiPASJCdZIdMBlAOAAAAAAAAADj0g6HwDESLAAAASDqvAPQIjAAAAINo+DQ3WINo+EQnNBtYCINWyI1oc83UjcETQLODSjZfiIgUjKxPTNyBCBl4MIFs4DgUiQXGSHTQJgDAAAAAAAAwwBtYCINWyJiAugAAAAg0ggjfZIdMBlAOAAAAAAAAADn0D/mQSPYbUCg0D+KtZJiAQIClA4iBAAAASDCO+lh0xEUC4AAAAAAAAAMcSP8bCmlIC4CBAAAASDCO+lh0xEUC4AAAAAAAAAMcSPYbCI9gvJDEiIgLCAAAAINI44XGSHTQJgDAAAAAAAAwwIl4xMlozpD @ED #5A FFz2pD @vD FFz2pD @vD FFz2pD @vD FFz2pD @3B
 nD U15 ^VC6BaCnCoDqDCCAC $13:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $14:GZUS6Aib1xGbgA3bp5GdlJnC !nD0 #eA INI7ogUiznUiWjUiNBO6 @CC #nA @AC IlYRQzUi3jO @AC IlYRIz0idhdTFu9DEqJAAAATL2F0NV424JGT5gNfdhUPAAAAQcXVIVIw+1ASL2H2ItYdIjO @nC MtYXg3UhbTXHItYfYj0i1BNSLWFyItYXwz0i1hOSJyeXpD @qD ItYfYj0i1BNSLWFyItYXwz0i1hOSJyeXpD @oD I1YP @wD #YA @6B #jA I1YP @xD #YA @6B #jA
 sD U14 ^ZCVC6BaCnCtDCCAC $12:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $13:GZUS6Aib1xGbgA3bp5GdlJnC !sD0 #eA INI7YgUiznUiWjUjK5v9BfwDFKOAAAATLqlBMlYXgjO @CC #nA @AC MtYXY3Uhb/AhNCAAAgUhAjXWMtYXgnUg7DAAAAxdMh0i9hNSJaM6 @nC IlYRYz0idBeTFutfMgUiHj0i1BO6 @nC MlI8INI6CgUjQBBSL2H2ItYdgjUixj0idBPTLWH6IlI7dlO @tD I1YP @yD #YA @6B #jA I1YP @wD #YA @6B #jA oD @ZC #jA
-vD U16 ^VC6BaCnCEDCCAC $14:GZUS6Aib1xGbgA3bp5GdlJnC $15:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA !vD0 VhUilrGBTFkVBdlaHg0gsjCSJOfSJadSJ+MTJWE2oD @CC IlYRQjUifjO @AC IlYRIzUi3jO @CC IlYRAzUi/jO @AC IlYR4i0i9hN6 @AC #6A @nC #7A @nC #8A @nC ItYfIj0i1BL6 @nC #9A @ED I1YP @xD #YA @6B #sA I1YP @zD #YA @6B #sA I1YP @xD #YA @6B #sA
+vD U16 ^VC6BaCnCEDCCAC $14:GZUS6Aib1xGbgA3bp5GdlJnC $15:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA !vD0 VhUilrGBTFkVBdF #6A @CC #7A @AC #8A @CC #9A @AC #+A @AC #/A @nC #AB @nC #BB @nC ItYfIj0i1BL6 @nC #CB @ED I1YP @xD #YA @6B #sA I1YP @zD #YA @6B #sA I1YP @xD #YA @6B #sA
 DD U13 ^VC6BaCnCEDCCAC $11:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $12:GZUS6Aib1xGbgA3bp5GdlJnC !DD0 #eA #fA @CC #gA @CC #oA @AC IlYRQz0idBeTFu9DEWIAAAATL2F2NV42PQIeAAAAIVIw4RES9AAAAAxd8gUhA7nGItYfgj0i1BN6 @nC ItYfYj0i1BN6 @nC ItYfgj0i1hNSLWF0ItYXwz0i1hOSJyeXpD @ED I1YP @qC #YA @6B #jA I1YP @yD #YA @6B #jA
-0D U2 ^ !0D0 4GAAAAww
-1D U2 ^ !1D0 #AA
-2D U2 ^ !2D0 #AA
-3D U2 ^ !3D0 #AA
-4D U2 ^ !4D0 #AA
-5D U27 ^IA !5D0 IV4/PQoeBAAAVhUilrGAINI74hUi9BPSL+DSLWE8ItIcQw0iYhBTJ2F6MtIWgwUidBOTLiFMMlYXYz0iYhDTJ2F0MtImohAAAwUidhMSF+PdMgUh2/nArXA6 @IA MtYXo3UhbTnIIlYRwi0iFBOT5gNSLWEs3Jw6Pg0i1BOTp4NTJ+N6 @IA MtYXY3UhbT3GMtYXQ3Uhb/nArDBTJ6NSBb+AItYfYjO @IA MtYXIn0g7D0dGwUidh+6Ig0xFhOQAAAAIdcRgDAAAAASJWEsItYRgz0idhOT5gdfHh0iFBPSFAHCAAASL2E4IFc4DgUAIj0i4gUh/TXEIdMAAAAAA4LAABAAoD @IA ItYRgj0gAHASJWE4IlYRwy0idhOT5gNf5i0iFBPSHDAAAAAAIdMQIAAAAAASHDEGAAAAAg0xABCAAAAAIdMQwAAAAAASHDEOAAAAAg0xAiFCAAAAAAAAIdMgghAAAAAAAAASHDIaIAAAAAAAAg7BAAAAIlI7dNM #AA
-6D U2 ^ !6D0 #AA
-7D U2 ^ !7D0 #BA
+0D U38 ^1D2D3B !0D0 lh0iEUCQBAAAINI+C8AhzJAAAgUi4jUCwjUCQnUiK3UCC3UCKzUCQj6BPUoTCAAAIV4/P4YRCAAAIVYyP4IPCAAAIlj1Pc4MCAAABtLAAAAgMlj2PcIJCAAANlDyPc4GCAAANlT2PcoECAAANlDyPQI8BAAAIlIyIFM6DkUwoPgSPYLDAg0D+mMSDmvIPUYuBAAAJ1ISB0UiInUwoPASB/+AJlY8JFc6DwUAPjUKyjUiWjUwuPASNGFEMljwP8ofBAAAM1IHIMfQP82AJtLYgBGYgBGYgZWSP42ym9AbJn0uiIiIiIiIiIiZJ9gbTb2DsJdS7yFXcxFXcxFXml0DuttZPw22m9AdQb2D0htZPs+0m9w6Qb2DXLtZPwfwmR0DXjcSBG///DAAMlgyPQ4ABAAABtLQAAAAI9AvSn0DENNTNSQEO9gtMAQTP4byJNY+i8QhFDAAAgUOy/wjjCAAAgUhS/gjBCAAAgUAIj0g6HAdth0g6TAfGh0g6jAfeg0iIgUjyhPTNyBMJt4AIl4DINo6IwUjccRSJOw6OtICINWyI1oc8zUjcATQLOASjBciPg0gqTATNyxFBl4ArzCSP8LCI1oc+zUjcATSP87Aml4DINo6CwUjcchZBl4ArvASPYLAI9gvADEiHk0gAHQSBD+AMlIwlh0xEUC4AAAAAAAAAMMSHDM4////INI44XGSHTQJgDAAAAAAAAww #DB M1YSQgUiCnO @2D IlowJlYypD @2D #EB #EB FFz2pD @1D FFz2pD @3B
+1D U15 ^VC6BaCnC2DCCAC $13:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $14:GZUS6Aib1xGbgA3bp5GdlJnC !1D0 VhUilrWBTFkVBdlaHo2BINI7wgUiznUiWnUiPzUiFhNTJ2E0oD @CC IlYRIjUifjO @AC IlYRAzUi3jO @AC IlYR4yUi/jO @CC IlYRwi0i9hN6 @AC IlYRoi0i9BN6 @AC #FB #GB #HB @nC ItYfwi0i1BK6 @nC #IB #JB @2D I1YP @wD #YA @6B #sA I1YP @xD #YA @6B #sA
+2D A26 ^3D !2D0 J1YQQwUOA/wjGDAAAk0ugBGYgBGYgBmZJ9gbDb2DsBcS7KiIiIiIiIiIml0DutsZPwWyJtLXcxFXcxFXcZWSP420m9AbSvuRP8BgAAAAAApTNyhCzH0DvthZP824m9Adhb2DvtuZPQn6m9w6lb2DrPuZPcNxm9A/YbGRPc90JFo8//PAAwUCQX3DJNYwQkUjBBBT5Asf5uuOBtLQAAAAI9AvAn0DENcSBE86n8wHABgSPYLBKg0g4DCfdgUPACAAA0XFINI+iQ3DINI+cRXCJNYwB0UOBzH2NlTw0xlSPYLBKg0D+CMSDivI1RDTJiMSpgMS5AvfZg0xAD+///PSDCO+lh0xEUC4AAAAAAAAAMMSNSjCJ1YSBgUiCnO @3D #DB #EB
+3D A29 ^ !3D0 IlI0JlIyIVo0PQ4OBAAAIlz9PQoMBAAAIlY+Ilo8M1IDGkUO5/ghwCAAAwUjMcQS5E/DGOKAAAAS5c/DHGGAAAQM2veHP8BgAAAAA8wHABATNyhMJt4OM1IHxkUi7g0gGjASN6HCIlzx+V+6U8wHAg0D2yjMI9gv/DEi8EDSDacAIljx8p+6+8wHACAAAAAkINI6IwUjcIQSLODTNyRAJl4MINI+I0H6rfhZP8BRAAASDieAI9gt0IASP4r9AhINBgUhA/n6JFM4DwUiAXGSHTQJgDAAAAAAAAwwIlowIVIw+JFSJGMSDiPQzdDSBn+A0RBTL6BTJ+BSDaMCIN4xIg0gpHQdsj0gifAdpw0D26BRI+BSDacAIN4xBg0gqHQdrvuEIFc6DMPSli0gifAdFgUiRPPpJFM4DwUiAXGSHTQJgDAAAAAAAAwwJFM4DwUiAXGSHTQJgDAAAAAAAAww
+4D A28 ^5D3B !4D0 lh0iEUCQBAAAINI+C8AhqFAAAgUi4jUCwnUiJ3UCBnUCRzUCIj6BPUISBAAAIV4/P44PBAAAIVYyP4oNBAAAIlj1PcYLBAAABtLAAAAgMlj2PcoHBAAAIlIyIdP2JlDwP44DBAAAIF87DgUwuPASBr+AIFc6DkUw4PATBEMS5Y9DEaNAAAASPYLB3g0g43CdKkUiwjUiGHDwrrBSDacAIlj1PQ4mAAAAJlI8I9gt0cDuBAAAAg0guDDSD6fCPc4ZAAAAJlY8xY/6fY2DfQEAAg0a2rATB4cSDCcAJlD009gTPYLDHk0gpDTSDmfC2FOSFCcdYgUixkUwgPATJCcZIdMBlAOAAAAAAAAADjUiwj09YjUiBkUwgPATJCcZIdMBlAOAAAAAAAAADD #EB #EB #EB FFz2pD @5D FFz2pD @3B
+5D A27 ^VC6BaCnCCCAC $25:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $26:GZUS6Aib1xGbgA3bp5GdlJnC !5D0 VhUilrGBTFkVBdF #6A @CC #7A @AC #8A @AC #9A @CC #+A @AC IlYRwy0idBdTFu9DEicAAAATL2FuNV42PQ4uBAAAItYRIz0idBMT5g9DHeXAAAQSBuPAAAAEPcoaBAAAItYfQzUiejO @nC ItYf4i0i1BL6 @nC IlYR4iUiH7LCAAAAoD @nC ItYRIz0idBMT5g9DEaQAAAASLWE0MtYXIr0D2yAGINY+tQnCIloyMlo3xk86ekUjLFATL2FwMlT2PQ4rAAAAI9gtUgASJ6cuBAAAAg0gqDDSDqfCPc4aAAAAIl41xI96i8wHEBAAItm0KgUA6j0gGHATL2FwMlj309ASPYLPwg0gvDDSD+fC21NSFmcdFgUiQvuBIlI0IdP2ItYT4iUiBgUwmPASJCfZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM #KB #KB #KB I1YP @3C #YA @6B #sA I1YP @iD #YA @6B #sA
+6D U2 ^ !6D0 4GAAAAww
+7D U2 ^ !7D0 #AA
 8D U2 ^ !8D0 #AA
 9D U2 ^ !9D0 #AA
-+D U34 ^IA5D/DAE9DiC !+D0 IV4/PQ4cBAAAVhUilrGAINI7YgUi9BPSLeIoREAAIVIw0pBSJiPSHDIoREAAAAAAAg0xH/////P6 @iC ItYRwj0i4iQAAAASF+PdQg0iHhCSFCcdCseBoD @9D ItYRwj0xAiQAAAAAAAAAItIgwGRAAg0iNBPSHHIsREAAAAAAAgUiHjUh/TnHMt4HMlYXoj0i3hASFaPdFgO @IA ItYfojUh/Xn4ItYfw7bAAAAAoD @AE ItYfw7bAAAAAoD @/D ItYRwj0i4iAEBAA6 @5D ItYRwj0i4hHSLCIiAAAAIV4/0NBSFC8fCsODIloxIFs5DgO @IA ItYRwj0i4hCSLCEMIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYRwj0i4BESLCESIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYRwj0i4BBSLCEGIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYfw7LAAIAAoD @IA 4eAAAAASJyeXDD #AA
-BE U2 ^ !BE0 #AA
-CE U8 ^IA6AGA !CE0 VhUilrGAINI7YgUi9B/vAAgAAgO @GA IlYRojUhA/gjgCAAAgUPAA////whUCAAA8LAAAEAoD @GA IVIw+BHS9AA8///doh0iNhOSJmASJGEEI1IkAAAQAgUiRhBSHHEIAAAQAg0xBBFAAAEAMtYXwzUiZCRAAAASHHIQBAAADAAAAgUiBCYEBAASFAAAABASJGIiREAAoD @6A ItYTojUiBifAAAASJiMSJyeXDj0i9huvAAgAAgO @IA xAMSJyeXDHDwIlI7dNM
-DE U11 ^kAEEFEGEHEIEGAJEKERCLEME $10:0B !DE0 VhUilrGAINI7ogUi9BPSJWH6IlYVgjUiXjO @GA IlYRYjUhA7HCI1DAw///2pwvBAAAAgO @kA I1YB @EE MtYXgzUiYg0iFhNTBgNTL2F2lxUicUCEAAAAlhUiEUCGAAAAMtYXgXGTJyRJgAAAAUGTJyRJQBAAAw0idhdZMlIHlAYEBAQZIlIBlgYEBAQTJydSJWMSNWA @FE #+A @GE MtYXozUiYgUjFA @HE #/A @GA IlYRwjUhA7HCI1DAw///2pwvBAAAAgO @kA I1YB @IE #+A @JE I1YD @KE #AB @pC #BB @ME IlYB @RC lxUikUCgREAAlxUisUCiREAAlh0xEUCuREAABAAAAg7BAAAAlh0xEUC4AAAAAAAAAgUis31w
-NE U6 ^OEPERCLEMEJEKEcCIEGAHE $5:0B !NE0 VhUilrGAINI7IgUjFA @HE #/A @GA IVIw+FGS9AA8///dZhUiFA @IE I1YB @JE I1YD @KE #AB @HC #BB @ME IlYB @RC oD @PE oD @OE #XA oD @cC #XA
-QE U2 ^ !QE0 #AA
-RE U2 ^ !RE0 #CB
-SE U2 ^ !SE0 #CB
-TE U2 ^ !TE0 #CB
-UE U2 ^TE !UE0 pD @TE
-VE U2 ^ !VE0 xA8w
-WE U2 ^ !WE0 xA8w
-XE U2 ^ !XE0 4iBAAAwDFg7BAAAADD
-YE U2 ^ !YE0 #AA
-ZE U2 ^ !ZE0 #AA
-aE U2 ^ !aE0 #BA
-bE U2 ^ !bE0 #AA
-cE U2 ^ !cE0 #AA
-dE U2 ^ !dE0 #AA
-eE A8 ^fEIAgE !eE0 VhUilrGAINI7YgUjFA @gE FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA @fE IdMAAAAAAgUiPv+FP8BAMt4HMlYXoj0i1BP6 @IA ItYfojUh/X354eAAAAASJyeXDD
-hE A9 ^iEIAjE !hE0 VhUilrGAINI7Yh0xFBPAAAAAMtYXwn0g7XwDNKJAAAASNWA @jE MlY2IFc4DgUAIzUiZjU0hH0uAAQAAk00jzUidhOSLiASHDAAAAAAI1YB @iE IlYTAj0iNBPSBH+AIFAyItYTAj0xAAAAAAASJ+86g8wHACAAAAwDfQEAAw0ifwUidBOSLWH6oD @IA ItYfgjUh/X35ItYRwj0gAHASJWE8Jl4wJN4+F8Aju9///j7BAAAAIlI7dNM
-kE U2 ^ !kE0 #AA
-lE U2 ^ !lE0 xA8w
-mE U2 ^ !mE0 xA8w
-nE U2 ^ !nE0 xA8w
-*vD U16 $14:GZUS6Aib1xGbgA3bp5GdlJnC $15:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA !vD0 #rA BdFSDyOMIl48Jlo1Jl4zMlYRYj0xFhPBAAAAoD @CC IlYRQjUifjO @AC IlYRIzUi3jO @CC IlYRAzUi/jO @AC IlYR4i0i9hN6 @AC #6A @nC #7A @nC #8A @nC ItYfIj0i1BL6 @nC #9A @ED I1YP @xD #YA @6B #sA I1YP @zD #YA @6B #sA I1YP @xD #YA @6B #sA
++D U2 ^ !+D0 #AA
+/D U27 ^IA !/D0 IV4/PQoeBAAAVhUilrGAINI74hUi9BPSL+DSLWE8ItIcQw0iYhBTJ2F6MtIWgwUidBOTLiFMMlYXYz0iYhDTJ2F0MtImohAAAwUidhMSF+PdMgUh2/nArXA6 @IA MtYXo3UhbTnIIlYRwi0iFBOT5gNSLWEs3Jw6Pg0i1BOTp4NTJ+N6 @IA MtYXY3UhbT3GMtYXQ3Uhb/nArDBTJ6NSBb+AItYfYjO @IA MtYXIn0g7D0dGwUidh+6Ig0xFhOQAAAAIdcRgDAAAAASJWEsItYRgz0idhOT5gdfHh0iFBPSFAHCAAASL2E4IFc4DgUAIj0i4gUh/TXEIdMAAAAAA4LAABAAoD @IA ItYRgj0gAHASJWE4IlYRwy0idhOT5gNf5i0iFBPSHDAAAAAAIdMQIAAAAAASHDEGAAAAAg0xABCAAAAAIdMQwAAAAAASHDEOAAAAAg0xAiFCAAAAAAAAIdMgghAAAAAAAAASHDIaIAAAAAAAAg7BAAAAIlI7dNM #AA
+AE U2 ^ !AE0 #AA
+BE U2 ^ !BE0 #BA
+CE U2 ^ !CE0 #AA
+DE U2 ^ !DE0 #AA
+EE U34 ^IA/DFEGEDEiC !EE0 IV4/PQ4cBAAAVhUilrGAINI7YgUi9BPSLeIoREAAIVIw0pBSJiPSHDIoREAAAAAAAg0xH/////P6 @iC ItYRwj0i4iQAAAASF+PdQg0iHhCSFCcdCseBoD @DE ItYRwj0xAiQAAAAAAAAAItIgwGRAAg0iNBPSHHIsREAAAAAAAgUiHjUh/TnHMt4HMlYXoj0i3hASFaPdFgO @IA ItYfojUh/Xn4ItYfw7bAAAAAoD @GE ItYfw7bAAAAAoD @FE ItYRwj0i4iAEBAA6 @/D ItYRwj0i4hHSLCIiAAAAIV4/0NBSFC8fCsODIloxIFs5DgO @IA ItYRwj0i4hCSLCEMIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYRwj0i4BESLCESIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYRwj0i4BBSLCEGIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYfw7LAAIAAoD @IA 4eAAAAASJyeXDD #AA
+HE U2 ^ !HE0 #AA
+IE U8 ^IA6AGA !IE0 VhUilrGAINI7YgUi9B/vAAgAAgO @GA IlYRojUhA/gjgCAAAgUPAA////whUCAAA8LAAAEAoD @GA IVIw+BHS9AA8///doh0iNhOSJmASJGEEI1IkAAAQAgUiRhBSHHEIAAAQAg0xBBFAAAEAMtYXwzUiZCRAAAASHHIQBAAADAAAAgUiBCYEBAASFAAAABASJGIiREAAoD @6A ItYTojUiBifAAAASJiMSJyeXDj0i9huvAAgAAgO @IA xAMSJyeXDHDwIlI7dNM
+JE U11 ^kAKELEMENEOEGAPEQERCRESE $10:0B !JE0 VhUilrGAINI7ogUi9BPSJWH6IlYVgjUiXjO @GA IlYRYjUhA7HCI1DAw///2pwvBAAAAgO @kA I1YB @KE MtYXgzUiYg0iFhNTBgNTL2F2lxUicUCEAAAAlhUiEUCGAAAAMtYXgXGTJyRJgAAAAUGTJyRJQBAAAw0idhdZMlIHlAYEBAQZIlIBlgYEBAQTJydSJWMSNWA @LE #LB @ME MtYXozUiYgUjFA @NE #MB @GA IlYRwjUhA7HCI1DAw///2pwvBAAAAgO @kA I1YB @OE #LB @PE I1YD @QE #NB @pC #OB @SE IlYB @RC lxUikUCgREAAlxUisUCiREAAlh0xEUCuREAABAAAAg7BAAAAlh0xEUC4AAAAAAAAAgUis31w
+TE U6 ^UEVERCRESEPEQEcCOEGANE $5:0B !TE0 VhUilrGAINI7IgUjFA @NE #MB @GA IVIw+FGS9AA8///dZhUiFA @OE I1YB @PE I1YD @QE #NB @HC #OB @SE IlYB @RC oD @VE oD @UE #XA oD @cC #XA
+WE U2 ^ !WE0 #AA
+XE U2 ^ !XE0 #PB
+YE U2 ^ !YE0 #PB
+ZE U2 ^ !ZE0 #PB
+aE U2 ^ZE !aE0 pD @ZE
+bE U2 ^ !bE0 xA8w
+cE U2 ^ !cE0 xA8w
+dE U2 ^ !dE0 4iBAAAwDFg7BAAAADD
+eE U2 ^ !eE0 #AA
+fE U2 ^ !fE0 #AA
+gE U2 ^ !gE0 #BA
+hE U2 ^ !hE0 #AA
+iE U2 ^ !iE0 #AA
+jE U2 ^ !jE0 #AA
+kE A8 ^lEIAmE !kE0 VhUilrGAINI7YgUjFA @mE FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA @lE IdMAAAAAAgUiPv+FP8BAMt4HMlYXoj0i1BP6 @IA ItYfojUh/X354eAAAAASJyeXDD
+nE A9 ^oEIApE !nE0 VhUilrGAINI7Yh0xFBPAAAAAMtYXwn0g7XwDNKJAAAASNWA @pE MlY2IFc4DgUAIzUiZjU0hH0uAAQAAk00jzUidhOSLiASHDAAAAAAI1YB @oE IlYTAj0iNBPSBH+AIFAyItYTAj0xAAAAAAASJ+86g8wHACAAAAwDfQEAAw0ifwUidBOSLWH6oD @IA ItYfgjUh/X35ItYRwj0gAHASJWE8Jl4wJN4+F8Aju9///j7BAAAAIlI7dNM
+qE U2 ^ !qE0 #AA
+rE U2 ^ !rE0 xA8w
+sE U2 ^ !sE0 xA8w
+tE U2 ^ !tE0 xA8w
+*vD U16 $14:GZUS6Aib1xGbgA3bp5GdlJnC $15:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA !vD0 #rA BdFSDyOMIl48Jlo1Jl4zMlYRYj0xFhPBAAAAoD @CC #7A @AC #8A @CC #9A @AC #+A @AC #/A @nC #AB @nC #BB @nC ItYfIj0i1BL6 @nC #CB @ED I1YP @xD #YA @6B #sA I1YP @zD #YA @6B #sA I1YP @xD #YA @6B #sA
+*1D U15 $13:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $14:GZUS6Aib1xGbgA3bp5GdlJnC !1D0 #rA BdFSDyOQIl48Jlo1Jl4zMlYRYzUiNBNSHXE+FAAAAgO @CC IlYRIjUifjO @AC IlYRAzUi3jO @AC IlYR4yUi/jO @CC IlYRwi0i9hN6 @AC IlYRoi0i9BN6 @AC #FB #GB #HB @nC ItYfwi0i1BK6 @nC #IB #JB @2D I1YP @wD #YA @6B #sA I1YP @xD #YA @6B #sA
 ")
 ;; END GENERATED AIR-M4B RUNTIME pal
 
@@ -93552,7 +93767,8 @@ nE U2 ^ !nE0 xA8w
          (equal rtn "rt_b_bytes_find_json_special") (equal rtn "rt_b_bytes_skip_json_ws")
          (equal rtn "rt_b_bytes_find_byte_in") (equal rtn "rt_b_bytes_find_non_ascii")
          (equal rtn "rt_ffi_read_u8") (equal rtn "rt_ffi_memcpy") (equal rtn "rt_ffi_memset")
-         (equal rtn "rt_ffi_find_json_special") (equal rtn "rt_ffi_skip_json_ws") (equal rtn "rt_ffi_copy_at"))
+         (equal rtn "rt_ffi_find_json_special") (equal rtn "rt_ffi_skip_json_ws") (equal rtn "rt_ffi_copy_at")
+         (equal rtn "rt_ffi_scan_copy_json_str") (equal rtn "rt_ffi_parse_i64_to"))
      "fix")
     ((or (equal rtn "rt_ffi_write_i64") (equal rtn "rt_ffi_write_u8") (equal rtn "rt_ffi_write_f64"))
      (list "tag" 7))
@@ -94832,7 +95048,30 @@ nE U2 ^ !nE0 xA8w
         (equal rt-name "rt_ffi_span_eq") (equal rt-name "rt_ffi_copy_at")
         (equal rt-name "rt_ffi_memcpy") (equal rt-name "rt_ffi_memset")
         (equal rt-name "rt_ffi_read_u8") (equal rt-name "rt_ffi_write_u8")
-        (equal rt-name "rt_ffi_write_i64") (equal rt-name "rt_ffi_write_f64"))))
+        (equal rt-name "rt_ffi_write_i64") (equal rt-name "rt_ffi_write_f64")
+        (equal rt-name "rt_ffi_scan_copy_json_str") (equal rt-name "rt_ffi_parse_i64_to"))))
+
+;; True when a direct `call`/`call.u` inside a candidate acyclic callee is safe to clone during AIR-H inlining.
+;; Accepts only a static `imm-sym` target distinct from the enclosing callee name (blocking direct self-recursion
+;; expansion; caller-name indirect recursion is already bounded by the 360/200-inst caller growth budget and the
+;; 2-pass cap in `xa-air-opt-h-inline-local-fns`). Rejects `ret-guard`/`handler`/`noinline`/`unique`/`caps`/
+;; `safepoint` attrs (accepting only absent or `(cap ffi)` matching `xa-air-opt-h-inline-call-rt-ok-p`), `unique`
+;; facts, `unique` dsts, and enforces immutable-data args. Enables fast-path / cold-slow-path helper inlining.
+(def xa-air-opt-h-inline-dir-call-ok-p (opstr callee-name valtbl data-kinds args attrs facts dsts)
+  (and (or (equal opstr "call") (equal opstr "call.u"))
+       (pairp args)
+       (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+       (not (equal (str (xa-air-v-op-arg1 (car args))) callee-name))
+       (not (xa-air-v-has-attr-p attrs "ret-guard"))
+       (not (xa-air-v-has-attr-p attrs "handler"))
+       (not (xa-air-v-has-attr-p attrs "noinline"))
+       (let ((ca (xa-air-v-get-attr attrs "cap"))) (or (null ca) (equal (str (cdr ca)) "ffi")))
+       (not (xa-air-v-has-attr-p attrs "caps"))
+       (not (xa-air-v-has-attr-p attrs "safepoint"))
+       (not (xa-air-v-has-attr-p attrs "unique"))
+       (not (xa-air-v-has-fact-p facts "unique"))
+       (not (xa-air-opt-h-inline-dsts-unique-p dsts valtbl))
+       (xa-air-opt-h-inline-data-ok-p args data-kinds)))
 
 ;; True when a `call.rt` is to a whitelisted leaf runtime that is safe to clone across an AIR-H inline (no
 ;; `unique`/`ret-guard`/`handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).
@@ -94855,7 +95094,7 @@ nE U2 ^ !nE0 xA8w
 ;; `l.tc.load sandbox` / `l.i64.to.ptr` ops emitted inline by `xa-air-l-emit-ffi-scalar` are allowed so
 ;; small `!ffi` helpers whose body is just `(ffi-* ...)` + `(call.rt rt_ffi_*)` can be inlined under the
 ;; existing cap-subset, data-immutability, unique-ownership and attribute safety checks.
-(def xa-air-opt-h-inline-inst-ok-p (ins valtbl data-kinds allow-refine-p)
+(def xa-air-opt-h-inline-inst-ok-p (ins valtbl data-kinds allow-refine-p callee-name)
   (let* ((op (xa-air-inst-op ins))
          (opstr (str op))
          (info (xa-air-op-info op)))
@@ -94869,6 +95108,8 @@ nE U2 ^ !nE0 xA8w
         (cond
           ((equal opstr "call.rt")
            (xa-air-opt-h-inline-call-rt-ok-p ins valtbl data-kinds args attrs facts dsts))
+          ((or (equal opstr "call") (equal opstr "call.u"))
+           (xa-air-opt-h-inline-dir-call-ok-p opstr callee-name valtbl data-kinds args attrs facts dsts))
           ((xa-air-v-any-call-op-p opstr) nil)
           ((equal opstr "h.refine")
            (let* ((a0 (if (pairp args) (car args) nil))
@@ -94908,24 +95149,39 @@ nE U2 ^ !nE0 xA8w
           (t t))))))
 
 ;; Verifies that every instruction in a candidate callee block passes AIR-H inline safety checks.
-(def xa-air-opt-h-inline-insts-ok-p (insts i n valtbl data-kinds allow-refine-p)
+(def xa-air-opt-h-inline-insts-ok-p (insts i n valtbl data-kinds allow-refine-p callee-name)
   (cond
     ((fx>= i n) t)
-    ((not (xa-air-opt-h-inline-inst-ok-p (vec-ref insts i) valtbl data-kinds allow-refine-p)) nil)
-    (t (xa-air-opt-h-inline-insts-ok-p insts (fx+ i 1) n valtbl data-kinds allow-refine-p))))
+    ((not (xa-air-opt-h-inline-inst-ok-p (vec-ref insts i) valtbl data-kinds allow-refine-p callee-name)) nil)
+    (t (xa-air-opt-h-inline-insts-ok-p insts (fx+ i 1) n valtbl data-kinds allow-refine-p callee-name))))
 
-;; Validates a candidate callee terminator: arity-matching ret, or jump/br/switch when multi-block inlining is enabled.
-(def xa-air-opt-h-inline-term-ok-p (term nrets data-kinds allow-ctrl-p)
+;; Validates a candidate callee terminator: arity-matching ret, or jump/br/switch when multi-block inlining
+;; is enabled. Also accepts a direct `tailcall`/`tailcall.u` to a non-self `imm-sym` target in multi-block
+;; (allow-ctrl-p) mode: `xa-air-opt-h-inline-clone-term-tc` rewrites it into a `(call g ...)` instruction plus a
+;; `(jump post-bname ...)` terminator so fast-path / cold-slow-path helpers inline end-to-end.
+(def xa-air-opt-h-inline-term-ok-p (term nrets data-kinds allow-ctrl-p callee-name)
   (if (null term)
     nil
     (let ((opstr (str (xa-air-term-op term)))
-          (targs (xa-air-term-args term)))
+          (targs (xa-air-term-args term))
+          (tattrs (xa-air-term-attrs term)))
       (and (xa-air-opt-h-inline-data-ok-p targs data-kinds)
            (cond
              ((equal opstr "ret")
               (fx= (xa-list-len targs) nrets))
              ((and allow-ctrl-p (or (equal opstr "jump") (equal opstr "br") (equal opstr "switch")))
               t)
+             ((and allow-ctrl-p (or (equal opstr "tailcall") (equal opstr "tailcall.u")))
+              (and (pairp targs)
+                   (eq (xa-air-v-op-tag (car targs)) 'imm-sym)
+                   (not (equal (str (xa-air-v-op-arg1 (car targs))) callee-name))
+                   (not (xa-air-v-has-attr-p tattrs "ret-guard"))
+                   (not (xa-air-v-has-attr-p tattrs "handler"))
+                   (not (xa-air-v-has-attr-p tattrs "noinline"))
+                   (let ((ca (xa-air-v-get-attr tattrs "cap"))) (or (null ca) (equal (str (cdr ca)) "ffi")))
+                   (not (xa-air-v-has-attr-p tattrs "caps"))
+                   (not (xa-air-v-has-attr-p tattrs "safepoint"))
+                   (not (xa-air-v-has-attr-p tattrs "unique"))))
              (t nil))))))
 
 ;; Verifies that every 'blk-ref and 'sw-arm target in a candidate terminator resolves in the callee's blkidx.
@@ -94999,7 +95255,7 @@ nE U2 ^ !nE0 xA8w
 ;; Validates the instruction budget (`max-insts` whole-callee cap), presence of at least one return, and clone
 ;; safety of a DAG candidate. Multiple `ret` blocks are allowed: `xa-air-opt-h-inline-clone-term` converts each
 ;; into a jump passing all return values to the caller's split continuation block.
-(def xa-air-opt-h-inline-multi-blks-ok-p (blocks b nb nrets valtbl blkidx data-kinds tot-insts ret-count max-insts)
+(def xa-air-opt-h-inline-multi-blks-ok-p (blocks b nb nrets valtbl blkidx data-kinds tot-insts ret-count max-insts callee-name)
   (if (fx>= b nb)
     (fx>= ret-count 1)
     (let* ((blk (vec-ref blocks b))
@@ -95011,10 +95267,10 @@ nE U2 ^ !nE0 xA8w
       (if (and (fx<= (fx+ ntot nb) max-insts)
                (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
                (xa-air-opt-h-inline-params-ok-p (xa-air-blk-params blk) valtbl)
-               (xa-air-opt-h-inline-insts-ok-p insts 0 ni valtbl data-kinds t)
-               (xa-air-opt-h-inline-term-ok-p term nrets data-kinds t)
+               (xa-air-opt-h-inline-insts-ok-p insts 0 ni valtbl data-kinds t callee-name)
+               (xa-air-opt-h-inline-term-ok-p term nrets data-kinds t callee-name)
                (xa-air-opt-h-inline-term-refs-valid-p (xa-air-term-args term) blkidx))
-        (xa-air-opt-h-inline-multi-blks-ok-p blocks (fx+ b 1) nb nrets valtbl blkidx data-kinds ntot nret max-insts)
+        (xa-air-opt-h-inline-multi-blks-ok-p blocks (fx+ b 1) nb nrets valtbl blkidx data-kinds ntot nret max-insts callee-name)
         nil))))
 
 ;; Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
@@ -95044,16 +95300,16 @@ nE U2 ^ !nE0 xA8w
                 (term (xa-air-blk-term blk0)))
            (and (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk0) "handler"))
                 (fx<= (vec-len insts) (if pure-p 20 40))
-                (xa-air-opt-h-inline-term-ok-p term nrets data-kinds nil)
+                (xa-air-opt-h-inline-term-ok-p term nrets data-kinds nil (xa-air-fn-name fn))
                 (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
                 (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params fn) valtbl)
-                (xa-air-opt-h-inline-insts-ok-p insts 0 (vec-len insts) valtbl data-kinds nil))))
+                (xa-air-opt-h-inline-insts-ok-p insts 0 (vec-len insts) valtbl data-kinds nil (xa-air-fn-name fn)))))
         ((and (fx>= nb 2) (fx<= nrets 4)
               (if pure-p (fx<= nb (if (fx> nrets 1) 12 48)) (fx<= nb (if (fx> nrets 1) 28 36))))
          (let ((blk0 (vec-ref blocks 0))
                (blkidx (xa-air-fn-blkidx fn)))
            (and (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
-                (xa-air-opt-h-inline-multi-blks-ok-p blocks 0 nb nrets valtbl blkidx data-kinds 0 0 max-insts)
+                (xa-air-opt-h-inline-multi-blks-ok-p blocks 0 nb nrets valtbl blkidx data-kinds 0 0 max-insts (xa-air-fn-name fn))
                 (xa-air-opt-h-inline-acyclic-p blocks blkidx))))
         (t nil)))))
 
@@ -95072,15 +95328,46 @@ nE U2 ^ !nE0 xA8w
             (put next 'literal-vecs (put (if (null old) (map) old) name payload)))
           next)))))
 
-;; Collects all module functions passing xa-air-opt-h-inline-callee-ok-p into a callee lookup map.
-(def xa-air-opt-h-inline-build-cands (fns data-kinds acc)
+;; Indexes each module function name to its declared AIR return-type list.
+(def- xa-air-opt-h-inline-build-rets-map (fns acc)
+  (if (null fns)
+    acc
+    (let ((fn (car fns)))
+      (xa-air-opt-h-inline-build-rets-map (cdr fns) (put acc (xa-air-fn-name fn) (xa-air-fn-rets fn))))))
+
+;; True when every `tailcall` / `tailcall.u` terminator in `blocks` targets a known function whose return
+;; signature exactly matches `fn-rets` (required because rewriting `tailcall g` to non-tail `(call g ...)`
+;; enforces exact call return-arity match, unlike shorter-returning `val` tailcalls).
+(def- xa-air-opt-h-inline-tc-rets-match-p (blocks b nb fn-rets rets-map)
+  (if (fx>= b nb)
+    t
+    (let ((term (xa-air-blk-term (vec-ref blocks b))))
+      (if (null term)
+        nil
+        (let ((opstr (str (xa-air-term-op term)))
+              (targs (xa-air-term-args term)))
+          (if (or (equal opstr "tailcall") (equal opstr "tailcall.u"))
+            (let ((tgt (if (and (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
+                         (str (xa-air-v-op-arg1 (car targs))) nil)))
+              (if (and (not (null tgt)) (has rets-map tgt) (equal (get rets-map tgt) fn-rets))
+                (xa-air-opt-h-inline-tc-rets-match-p blocks (fx+ b 1) nb fn-rets rets-map)
+                nil))
+            (xa-air-opt-h-inline-tc-rets-match-p blocks (fx+ b 1) nb fn-rets rets-map)))))))
+
+;; Accumulates inline-eligible module callees whose tailcalls match their own return signature.
+(def- xa-air-opt-h-inline-build-cands-loop (fns data-kinds rets-map acc)
   (if (null fns)
     acc
     (let* ((fn (car fns))
-           (nacc (if (xa-air-opt-h-inline-callee-ok-p fn data-kinds)
-                   (put acc (xa-air-fn-name fn) fn)
-                   acc)))
-      (xa-air-opt-h-inline-build-cands (cdr fns) data-kinds nacc))))
+           (blks (xa-air-fn-blocks fn))
+           (ok (and (xa-air-opt-h-inline-callee-ok-p fn data-kinds)
+                    (xa-air-opt-h-inline-tc-rets-match-p blks 0 (vec-len blks) (xa-air-fn-rets fn) rets-map)))
+           (nacc (if ok (put acc (xa-air-fn-name fn) fn) acc)))
+      (xa-air-opt-h-inline-build-cands-loop (cdr fns) data-kinds rets-map nacc))))
+
+;; Collects all module functions passing xa-air-opt-h-inline-callee-ok-p and tailcall return parity into a callee map.
+(def xa-air-opt-h-inline-build-cands (fns data-kinds acc)
+  (xa-air-opt-h-inline-build-cands-loop fns data-kinds (xa-air-opt-h-inline-build-rets-map fns (map)) acc))
 
 ;; Verifies that call-site argument count and SSA types exactly match the callee's entry parameters.
 (def xa-air-opt-h-inline-args-match-p (cargs cparams valtbl)
@@ -95308,6 +95595,59 @@ nE U2 ^ !nE0 xA8w
         (xa-air-opt-h-inline-rewrite-term-ops targs inl-subst bname-map nil)
         tsrc (xa-air-term-attrs term)))))
 
+;; Allocates fresh caller-unique SSA dsts (names `_tc_r0`..`_tc_r{k-1}`) of types `frets` for a tailcall rewrite,
+;; registering each in `cur-vt`. Returns (list dsts var-ops used-names cur-vt cnt) with var-ops as the `(var name)`
+;; operand list the follow-on `jump` will carry as continuation-block arguments.
+(def xa-air-opt-h-inline-tc-fresh-dsts (frets i n used-names cur-vt cnt dsts-acc vars-acc)
+  (if (fx>= i n)
+    (list (reverse dsts-acc) (reverse vars-acc) used-names cur-vt cnt)
+    (let* ((ty (car frets))
+           (fr (xa-air-opt-fresh-var "_tc_r" cnt used-names))
+           (nm (car fr))
+           (ncnt (cdr fr)))
+      (xa-air-opt-h-inline-tc-fresh-dsts (cdr frets) (fx+ i 1) n
+        (put used-names nm t)
+        (put cur-vt nm (list -1 ty nil -1 -1 "call"))
+        ncnt
+        (cons (list nm ty) dsts-acc)
+        (cons (list 'var nm) vars-acc)))))
+
+;; Tailcall-aware variant of `xa-air-opt-h-inline-clone-term` used by `xa-air-opt-h-inline-clone-blks-rpo-tc`.
+;; Lowers `ret` into a jump to the caller's split continuation block, and lowers a non-self direct `tailcall` /
+;; `tailcall.u` (as pre-validated by `xa-air-opt-h-inline-term-ok-p`) into a `(call g ...)` + `(jump post-bname ...)`
+;; pair so fast-path / cold-slow-path helpers inline end-to-end. Returns (list new-term extra-insts used cur-vt cnt);
+;; extra-insts is nil for non-tailcall terminators.
+(def xa-air-opt-h-inline-clone-term-tc (term post-bname call-src inl-subst bname-map
+                                        frets used-names cur-vt cnt)
+  (let* ((opstr (str (xa-air-term-op term)))
+         (targs (xa-air-term-args term))
+         (tsrc (let ((s (xa-air-term-src term))) (if (null s) call-src s))))
+    (cond
+      ((equal opstr "ret")
+       (let ((srets (xa-air-opt-h-inline-subst-ops targs inl-subst nil)))
+         (list (xa-air-mk-term "jump" (list (list 'blk-ref post-bname srets)) tsrc nil)
+               nil used-names cur-vt cnt)))
+      ((or (equal opstr "tailcall") (equal opstr "tailcall.u"))
+       (let* ((nargs (xa-air-opt-h-inline-subst-ops targs inl-subst nil))
+              (tattrs (xa-air-term-attrs term))
+              (nrets (xa-list-len frets))
+              (fr (xa-air-opt-h-inline-tc-fresh-dsts frets 0 nrets used-names cur-vt cnt nil nil))
+              (ndsts (nth 0 fr))
+              (nvars (nth 1 fr))
+              (u1 (nth 2 fr))
+              (vt1 (nth 3 fr))
+              (cnt1 (nth 4 fr))
+              (call-op (if (equal opstr "tailcall.u") "call.u" "call"))
+              (call-ins (xa-air-mk-inst ndsts call-op nargs nil tsrc tattrs))
+              (jump-term (xa-air-mk-term "jump"
+                           (list (list 'blk-ref post-bname nvars)) tsrc nil)))
+         (list jump-term (list call-ins) u1 vt1 cnt1)))
+      (t
+       (list (xa-air-mk-term (xa-air-term-op term)
+               (xa-air-opt-h-inline-rewrite-term-ops targs inl-subst bname-map nil)
+               tsrc (xa-air-term-attrs term))
+             nil used-names cur-vt cnt)))))
+
 ;; Clones a multi-block callee's blocks in RPO order into extra-blks-m so value renamings dominate all cloned uses.
 (def xa-air-opt-h-inline-clone-blks-rpo (crpo cblocks bname-map post-bname call-src
                                          used-names cur-vt cnt inl-subst next-bid extra-blks-m)
@@ -95337,6 +95677,72 @@ nE U2 ^ !nE0 xA8w
           (nth 0 cl)
           (nth 1 cl)
           (nth 2 cl)
+          (nth 3 cl)
+          (fx+ next-bid 1))))))
+
+;; True when a candidate acyclic callee contains any `tailcall` / `tailcall.u` terminator that would, after
+;; cloning via `xa-air-opt-h-inline-clone-term-tc`, lower to `(call caller-name ...) + (jump post ...)` inside
+;; the caller: a non-tail self-recursion that the compiler can never prove bounded. Rejecting such inlinings
+;; preserves mutual tail recursion (e.g. the classic `even-p` <-> `odd-p` pair) under our fast-path cold-call
+;; inlining extension.
+(def xa-air-opt-h-inline-blk-tc-targets-p (blk caller-name)
+  (let ((term (xa-air-blk-term blk)))
+    (if (null term)
+      nil
+      (let ((opstr (str (xa-air-term-op term)))
+            (targs (xa-air-term-args term)))
+        (and (or (equal opstr "tailcall") (equal opstr "tailcall.u"))
+             (pairp targs)
+             (eq (xa-air-v-op-tag (car targs)) 'imm-sym)
+             (equal (str (xa-air-v-op-arg1 (car targs))) caller-name))))))
+
+;; Walks every block of a candidate callee rejecting it when any tailcall terminator targets caller-name.
+(def xa-air-opt-h-inline-callee-tc-safe-p (blocks b nb caller-name)
+  (cond
+    ((fx>= b nb) t)
+    ((xa-air-opt-h-inline-blk-tc-targets-p (vec-ref blocks b) caller-name) nil)
+    (t (xa-air-opt-h-inline-callee-tc-safe-p blocks (fx+ b 1) nb caller-name))))
+
+;; Tailcall-aware RPO clone used by the fast-path / cold-slow-path AIR-H inliner: identical to
+;; `xa-air-opt-h-inline-clone-blks-rpo` but threads `callee-frets` through `xa-air-opt-h-inline-clone-term-tc`
+;; so block-ending `tailcall` / `tailcall.u` terminators are lowered into `(call g ...)` + `(jump post-bname ...)`.
+(def xa-air-opt-h-inline-clone-blks-rpo-tc (crpo cblocks bname-map post-bname call-src callee-frets
+                                            used-names cur-vt cnt inl-subst next-bid extra-blks-m)
+  (if (null crpo)
+    (list used-names cur-vt cnt inl-subst next-bid extra-blks-m)
+    (let* ((cb (car crpo))
+           (cblk (vec-ref cblocks cb))
+           (new-bn (get bname-map (xa-air-blk-name cblk)))
+           (pr (if (fx= cb 0)
+                 (list nil used-names cur-vt cnt inl-subst)
+                 (xa-air-opt-h-inline-rename-bparams (xa-air-blk-params cblk) used-names cur-vt cnt inl-subst nil)))
+           (nbparams (nth 0 pr))
+           (cinsts (xa-air-blk-insts cblk))
+           (cl (xa-air-opt-h-inline-clone-insts cinsts 0 (vec-len cinsts) call-src
+                 (nth 1 pr) (nth 2 pr) (nth 3 pr) (nth 4 pr) nil))
+           (tr (xa-air-opt-h-inline-clone-term-tc (xa-air-blk-term cblk) post-bname call-src
+                 (nth 3 cl) bname-map callee-frets (nth 0 cl) (nth 1 cl) (nth 2 cl)))
+           (nterm (nth 0 tr))
+           (tc-extra (nth 1 tr))
+           (u2 (nth 2 tr))
+           (vt2 (nth 3 tr))
+           (cnt2 (nth 4 tr))
+           (ninsts (xa-air-list-to-vec
+                     (reverse (if (null tc-extra) (nth 4 cl)
+                                (cons (car tc-extra) (nth 4 cl)))))))
+      (->> cblk
+        xa-air-blk-attrs
+        (xa-air-mk-blk next-bid new-bn nbparams ninsts nterm)
+        (put extra-blks-m next-bid)
+        (xa-air-opt-h-inline-clone-blks-rpo-tc (cdr crpo)
+          cblocks
+          bname-map
+          post-bname
+          call-src
+          callee-frets
+          u2
+          vt2
+          cnt2
           (nth 3 cl)
           (fx+ next-bid 1))))))
 
@@ -95397,7 +95803,10 @@ nE U2 ^ !nE0 xA8w
                  (and (xa-air-cap-allowed-p callee-caps caller-caps)
                       (fx<= (fx+ added est-max) caller-budget)
                       (xa-air-opt-h-inline-args-match-p cargs cparams cur-vt)
-                      (xa-air-opt-h-inline-dsts-match-p dsts (xa-air-fn-rets callee)))))
+                      (xa-air-opt-h-inline-dsts-match-p dsts (xa-air-fn-rets callee))
+                      ;; W6A soundness: never clone a callee whose tailcall targets the caller (would
+                      ;; convert mutual tail recursion into non-tail self recursion and overflow the stack).
+                      (xa-air-opt-h-inline-callee-tc-safe-p cblocks 0 cnb caller-name))))
           (cond
             ((null can-inline)
              (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map
@@ -95443,8 +95852,8 @@ nE U2 ^ !nE0 xA8w
                     (blks-m1 (if (fx< cur-bid orig-nb) (put blks-m cur-bid pre-blk) blks-m))
                     (ex1 (if (fx>= cur-bid orig-nb) (put extra-blks-m cur-bid pre-blk) extra-blks-m))
                     (crpo (car (xa-air-opt-blks-rpo cblocks (xa-air-fn-blkidx callee))))
-                    (clb (xa-air-opt-h-inline-clone-blks-rpo crpo cblocks bname-map post-bn csrc
-                           u1 vt1 cnt1 inl-sub1 next-bid ex1))
+                    (clb (xa-air-opt-h-inline-clone-blks-rpo-tc crpo cblocks bname-map post-bn csrc
+                           (xa-air-fn-rets callee) u1 vt1 cnt1 inl-sub1 next-bid ex1))
                     (u2 (nth 0 clb))
                     (vt2 (nth 1 clb))
                     (cnt2 (nth 2 clb))
@@ -95559,15 +95968,51 @@ nE U2 ^ !nE0 xA8w
       (xa-air-opt-h-inline-fns-loop (cdr fns) orig cand-map
         (cons nfn acc) (or chg (not (eq nfn fn)))))))
 
-;; True when `callee` is a pure, single-return, non-forbidden acyclic callee whose tailcall we may devirtualize into
-;; a plain `call` + `ret` sequence (so the existing inliner can splice it into the caller's block). Multi-block pure
-;; DAG callees are allowed since `cand-map` already validates acyclicity, zero calls/tailcalls, and `<= 320` insts
-;; (within the 360-inst pure caller budget). Callsite additionally requires `(null attrs)` to preserve `ret-guard`.
+;; Linear scan over one block's instructions for a direct `call` or `call.u` opcode.
+(def xa-air-opt-h-fn-insts-have-call-p (insts i n)
+  (cond
+    ((fx>= i n) nil)
+    ((let ((op (str (xa-air-inst-op (vec-ref insts i)))))
+       (or (equal op "call") (equal op "call.u")))
+     t)
+    (t (xa-air-opt-h-fn-insts-have-call-p insts (fx+ i 1) n))))
+
+;; True when one block's instruction stream or terminator contains a `call`/`call.u`/`tailcall`/`tailcall.u` site.
+(def xa-air-opt-h-fn-blk-has-call-site-p (blk)
+  (let ((term (xa-air-blk-term blk)))
+    (if (and (not (null term))
+             (let ((top (str (xa-air-term-op term))))
+               (or (equal top "tailcall") (equal top "tailcall.u"))))
+      t
+      (let ((insts (xa-air-blk-insts blk)))
+        (xa-air-opt-h-fn-insts-have-call-p insts 0 (vec-len insts))))))
+
+;; Tail-recursive block loop backing `xa-air-opt-h-fn-leaf-only-p`.
+(def xa-air-opt-h-fn-leaf-only-blks (blocks b nb)
+  (cond
+    ((fx>= b nb) t)
+    ((xa-air-opt-h-fn-blk-has-call-site-p (vec-ref blocks b)) nil)
+    (t (xa-air-opt-h-fn-leaf-only-blks blocks (fx+ b 1) nb))))
+
+;; True when a callee is a leaf: no `call`/`call.u` insts and no `tailcall`/`tailcall.u` terminators.
+;; Required by `xa-air-opt-h-tc-devirt-ok-p`: rewriting a caller's `(tailcall callee ...)` into
+;; `(call callee ...) + (ret result)` is only sound when callee cannot reach back into the caller
+;; (preserving mutual tail recursion such as `even-p` <-> `odd-p` after the W6A fast-path / cold
+;; -slow-path extension relaxed `xa-air-opt-h-inline-term-ok-p` to accept non-self tailcalls).
+(def xa-air-opt-h-fn-leaf-only-p (fn)
+  (xa-air-opt-h-fn-leaf-only-blks (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn))))
+
+;; True when `callee` is a pure, single-return, non-forbidden acyclic LEAF callee whose tailcall we may
+;; devirtualize into a plain `call` + `ret` sequence (so the existing inliner can splice it into the
+;; caller's block). Multi-block pure DAG LEAF callees are allowed since `cand-map` already validates
+;; acyclicity and `<= 320` insts (within the 360-inst pure caller budget). Callsite additionally
+;; requires `(null attrs)` to preserve `ret-guard`.
 (def xa-air-opt-h-tc-devirt-ok-p (callee)
   (and (not (null callee))
        (not (xa-air-opt-h-inline-fn-forbidden-attr-p callee))
        (equal (xa-air-fn-caps callee) 0)
-       (fx= (xa-list-len (xa-air-fn-rets callee)) 1)))
+       (fx= (xa-list-len (xa-air-fn-rets callee)) 1)
+       (xa-air-opt-h-fn-leaf-only-p callee)))
 
 ;; Rewrite one caller block whose terminator is `(tailcall (sym <leaf>) args...)` to the same block with a
 ;; trailing `(= tcd_N val (call (sym <leaf>) args...))` instruction and a `(ret (var tcd_N))` terminator.
@@ -97981,6 +98426,464 @@ nE U2 ^ !nE0 xA8w
     (if (or (cdr tr) (nth 2 pr) (cdr dr))
       (xa-air-opt-rebuild-fn fn (car dr))
       fn)))
+
+;; Zero-live-range boolean constant folding for dominated `sandbox != 2` and `wp > 0` guards in AIR-L.
+;; Every folded predicate becomes a compile-time b1 constant without extending any SSA live range (MIR Rule R1).
+
+;; True for FFI runtime calls that enforce the Tier-1 `sandbox == 2` trap on entry and never mutate TC[sandbox].
+(def xa-air-opt-l-sbpos-rt-gated-p (rtn)
+  (or (equal rtn "rt_ffi_find_json_special") (equal rtn "rt_ffi_skip_json_ws")
+      (equal rtn "rt_ffi_span_eq") (equal rtn "rt_ffi_copy_at")
+      (equal rtn "rt_ffi_memcpy") (equal rtn "rt_ffi_memset")
+      (equal rtn "rt_ffi_read_u8") (equal rtn "rt_ffi_write_u8")
+      (equal rtn "rt_ffi_read_i64") (equal rtn "rt_ffi_write_i64")
+      (equal rtn "rt_ffi_read_f64") (equal rtn "rt_ffi_write_f64")))
+
+;; True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).
+(def xa-air-opt-l-sbpos-rt-pure-p (rtn)
+  (or (xa-air-opt-l-sbpos-rt-gated-p rtn)
+      (equal rtn "rt_ffi_scan_copy_json_str") (equal rtn "rt_ffi_parse_i64_to")
+      (equal rtn "rt_b_bytes_find_json_special") (equal rtn "rt_b_bytes_skip_json_ws")
+      (equal rtn "rt_b_bytes_find_byte") (equal rtn "rt_b_bytes_find_byte_in")
+      (equal rtn "rt_b_bytes_u32_at") (equal rtn "rt_b_string_eq_at")
+      (equal rtn "rt_b_char_code_at")
+      (equal rtn "rt_add2") (equal rtn "rt_sub2") (equal rtn "rt_mul2")
+      (equal rtn "rt_add2_fold") (equal rtn "rt_sub2_fold") (equal rtn "rt_mul2_fold")
+      (equal rtn "rt_b_lt") (equal rtn "rt_b_le") (equal rtn "rt_b_gt")
+      (equal rtn "rt_b_ge") (equal rtn "rt_b_eq")))
+
+;; Allowlist of non-call AIR-L/AIR-H instructions that cannot mutate TC[sandbox] (all stores/calls clear by default).
+(def xa-air-opt-l-sbpos-safe-op-p (op)
+  (if (fx< (len op) 3)
+    nil
+    (let ((c0 (char-code-at op 0))
+          (c2 (char-code-at op 2)))
+      (cond
+        ((fx= c0 104)
+         (or (equal op "h.const") (equal op "h.refine") (equal op "h.check")
+             (equal op "h.is") (equal op "h.copy")))
+        ((not (fx= c0 108)) nil)
+        ((fx= c2 97) (or (equal op "l.add") (equal op "l.add.ovf") (equal op "l.and")))
+        ((fx= c2 98) (equal op "l.bits.f64"))
+        ((fx= c2 99) (equal op "l.copy"))
+        ((fx= c2 101) (equal op "l.eq"))
+        ((fx= c2 102)
+         (or (equal op "l.fix.word") (equal op "l.fadd") (equal op "l.fsub")
+             (equal op "l.fmul") (equal op "l.fdiv") (equal op "l.feq")
+             (equal op "l.flt") (equal op "l.fle") (equal op "l.fgt")
+             (equal op "l.fge") (equal op "l.fne") (equal op "l.f64.to.i64")
+             (equal op "l.f64.bits")))
+        ((fx= c2 103) (or (equal op "l.gt") (equal op "l.ge")))
+        ((fx= c2 105) (or (equal op "l.i64.to.ptr") (equal op "l.i64.to.f64")))
+        ((fx= c2 108)
+         (or (equal op "l.load") (equal op "l.loadx") (equal op "l.load.imm")
+             (equal op "l.lt") (equal op "l.le")))
+        ((fx= c2 109) (or (equal op "l.mul") (equal op "l.mul.ovf")))
+        ((fx= c2 110) (or (equal op "l.ne") (equal op "l.neg") (equal op "l.not") (equal op "l.nop")))
+        ((fx= c2 111) (equal op "l.or"))
+        ((fx= c2 112) (equal op "l.ptr.to.i64"))
+        ((fx= c2 115)
+         (or (equal op "l.sub") (equal op "l.sub.ovf") (equal op "l.shl")
+             (equal op "l.shr") (equal op "l.sar") (equal op "l.select") (equal op "l.sext")))
+        ((fx= c2 116) (or (equal op "l.tag") (equal op "l.tc.load") (equal op "l.trunc")))
+        ((fx= c2 117)
+         (or (equal op "l.untag") (equal op "l.ult") (equal op "l.ule")
+             (equal op "l.ugt") (equal op "l.uge")))
+        ((fx= c2 118) (equal op "l.val.bits"))
+        ((fx= c2 120) (equal op "l.xor"))
+        ((fx= c2 122) (equal op "l.zext"))
+        (t nil)))))
+
+;; True when an instruction is a canonical unindexed `(l.tc.load (type i64) (sym sandbox))` with no special attrs.
+(def xa-air-opt-l-sbpos-tc-sb-p (op args attrs)
+  (and (equal op "l.tc.load") (null attrs)
+       (pairp args) (pairp (cdr args)) (null (cdr (cdr args)))
+       (eq (xa-air-v-op-tag (car args)) 'imm-type)
+       (equal (str (xa-air-v-op-arg1 (car args))) "i64")
+       (eq (xa-air-v-op-tag (nth 1 args)) 'imm-sym)
+       (equal (str (xa-air-v-op-arg1 (nth 1 args))) "sandbox")))
+
+;; Returns the SSA var name when `args` holds one `'var` and one `(imm-i want)` in either order, else nil.
+(def xa-air-opt-l-sbpos-var-imm (args want)
+  (if (and (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))
+    (let ((a (car args))
+          (b (nth 1 args)))
+      (cond
+        ((and (eq (xa-air-v-op-tag a) 'var) (eq (xa-air-v-op-tag b) 'imm-i)
+              (equal (xa-air-v-op-arg1 b) want))
+         (xa-air-v-op-arg1 a))
+        ((and (eq (xa-air-v-op-tag b) 'var) (eq (xa-air-v-op-tag a) 'imm-i)
+              (equal (xa-air-v-op-arg1 a) want))
+         (xa-air-v-op-arg1 b))
+        (t nil)))
+    nil))
+
+;; Returns the SSA var name `v` for `(l.gt v (i 0))` or `(l.lt (i 0) v)`, else nil.
+(def xa-air-opt-l-sbpos-gt0-var (op args)
+  (if (and (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))
+    (let ((a (car args))
+          (b (nth 1 args)))
+      (cond
+        ((and (equal op "l.gt") (eq (xa-air-v-op-tag a) 'var)
+              (eq (xa-air-v-op-tag b) 'imm-i) (equal (xa-air-v-op-arg1 b) 0))
+         (xa-air-v-op-arg1 a))
+        ((and (equal op "l.lt") (eq (xa-air-v-op-tag a) 'imm-i)
+              (equal (xa-air-v-op-arg1 a) 0) (eq (xa-air-v-op-tag b) 'var))
+         (xa-air-v-op-arg1 b))
+        (t nil)))
+    nil))
+
+;; Records proven (val.bits p) > 0 on canonical user-space platforms (< 2^63); never populate with weaker !=0 facts pointer arguments guaranteed on normal return from verified FFI runtime calls.
+(def xa-air-opt-l-sbpos-rt-nz-args (rtn args zero-m nz-m)
+  (let* ((a1 (if (pairp (cdr args)) (nth 1 args) nil))
+         (p1 (if (and (not (null a1)) (eq (xa-air-v-op-tag a1) 'var)) (xa-air-v-op-arg1 a1) nil)))
+    (cond
+      ((null p1) nz-m)
+      ((or (equal rtn "rt_ffi_find_json_special") (equal rtn "rt_ffi_skip_json_ws")
+           (equal rtn "rt_ffi_span_eq") (equal rtn "rt_ffi_memset"))
+       (put nz-m p1 t))
+      ((equal rtn "rt_ffi_memcpy")
+       (let* ((m1 (put nz-m p1 t))
+              (a2 (if (pairp (cdr (cdr args))) (nth 2 args) nil)))
+         (if (and (not (null a2)) (eq (xa-air-v-op-tag a2) 'var))
+           (put m1 (xa-air-v-op-arg1 a2) t)
+           m1)))
+      ((equal rtn "rt_ffi_copy_at")
+       (let* ((m1 (put nz-m p1 t))
+              (a3 (if (and (pairp (cdr (cdr args))) (pairp (cdr (cdr (cdr args))))) (nth 3 args) nil)))
+         (if (and (not (null a3)) (eq (xa-air-v-op-tag a3) 'var))
+           (put m1 (xa-air-v-op-arg1 a3) t)
+           m1)))
+      ((or (equal rtn "rt_ffi_read_u8") (equal rtn "rt_ffi_write_u8")
+           (equal rtn "rt_ffi_read_i64") (equal rtn "rt_ffi_write_i64")
+           (equal rtn "rt_ffi_read_f64") (equal rtn "rt_ffi_write_f64"))
+       (let ((a2 (if (pairp (cdr (cdr args))) (nth 2 args) nil)))
+         (if (and (not (null a2)) (eq (xa-air-v-op-tag a2) 'var)
+                  (has zero-m (xa-air-v-op-arg1 a2)))
+           (put nz-m p1 t)
+           nz-m)))
+      (t nz-m))))
+
+;; Scans one block's instructions to collect global pure SSA facts (`zero`, `l.val.bits`, fixnum test, `gt 0`) and candidates.
+(def xa-air-opt-l-sbpos-prescan-insts (insts i n has-cand zero-m vb-m a7-m fix-m gt0-m)
+  (if (fx>= i n)
+    (list has-cand zero-m vb-m a7-m fix-m gt0-m)
+    (let* ((ins (vec-ref insts i))
+           (op0 (xa-air-inst-op ins))
+           (op (if (stringp op0) op0 (str op0)))
+           (dsts (xa-air-inst-dsts ins))
+           (d0 (if (and (pairp dsts) (null (cdr dsts))) (xa-air-v-dst-name (car dsts)) nil))
+           (args (xa-air-inst-args ins))
+           (attrs (xa-air-inst-attrs ins))
+           (cand1 (or has-cand
+                      (xa-air-opt-l-sbpos-tc-sb-p op args attrs)
+                      (not (null (xa-air-opt-l-sbpos-gt0-var op args)))))
+           (z1 (if (and (not (null d0)) (equal op "h.const")
+                        (pairp args) (null (cdr args))
+                        (eq (xa-air-v-op-tag (car args)) 'imm-i)
+                        (equal (xa-air-v-op-arg1 (car args)) 0))
+                 (put zero-m d0 t)
+                 zero-m))
+           (vb1 (if (and (not (null d0)) (equal op "l.val.bits")
+                         (pairp args) (null (cdr args))
+                         (eq (xa-air-v-op-tag (car args)) 'var))
+                  (put vb-m d0 (xa-air-v-op-arg1 (car args)))
+                  vb-m))
+           (a7v (if (and (not (null d0)) (equal op "l.and"))
+                  (xa-air-opt-l-sbpos-var-imm args 7)
+                  nil))
+           (a71 (if (and (not (null a7v)) (has vb1 a7v)) (put a7-m d0 (get vb1 a7v)) a7-m))
+           (eq0v (if (and (not (null d0)) (equal op "l.eq"))
+                   (xa-air-opt-l-sbpos-var-imm args 0)
+                   nil))
+           (fix1 (if (and (not (null eq0v)) (has a71 eq0v)) (put fix-m d0 (get a71 eq0v)) fix-m))
+           (gtv (if (not (null d0)) (xa-air-opt-l-sbpos-gt0-var op args) nil))
+           (gt1 (if (not (null gtv)) (put gt0-m d0 gtv) gt0-m)))
+      (xa-air-opt-l-sbpos-prescan-insts insts (fx+ i 1) n cand1 z1 vb1 a71 fix1 gt1))))
+
+;; Prescans all reachable blocks in RPO order so every SSA def is seen before its uses.
+(def xa-air-opt-l-sbpos-prescan-rpo (rpo blocks has-cand zero-m vb-m a7-m fix-m gt0-m)
+  (if (null rpo)
+    (list has-cand zero-m vb-m fix-m gt0-m)
+    (let* ((insts (xa-air-blk-insts (vec-ref blocks (car rpo))))
+           (r (xa-air-opt-l-sbpos-prescan-insts insts 0 (vec-len insts)
+                has-cand zero-m vb-m a7-m fix-m gt0-m)))
+      (xa-air-opt-l-sbpos-prescan-rpo (cdr rpo) blocks
+        (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r)))))
+
+;; Intersects keys of `ks` against `other`, accumulating matching entries into `acc`.
+(def xa-air-opt-l-sbpos-map-inter-loop (ks other acc)
+  (if (null ks)
+    acc
+    (let ((k (car ks)))
+      (xa-air-opt-l-sbpos-map-inter-loop (cdr ks) other (if (has other k) (put acc k t) acc)))))
+
+;; Computes the key intersection of two boolean fact maps, iterating over the smaller map.
+(def xa-air-opt-l-sbpos-map-inter (m1 m2)
+  (let ((n1 (map-len m1))
+        (n2 (map-len m2)))
+    (cond
+      ((or (fx= n1 0) (fx= n2 0)) (map))
+      ((fx<= n1 n2) (xa-air-opt-l-sbpos-map-inter-loop (map-keys m1) m2 (map)))
+      (t (xa-air-opt-l-sbpos-map-inter-loop (map-keys m2) m1 (map))))))
+
+;; True when every key in `ks` is present in `other`.
+(def xa-air-opt-l-sbpos-keys-in-p (ks other)
+  (cond
+    ((null ks) t)
+    ((not (has other (car ks))) nil)
+    (t (xa-air-opt-l-sbpos-keys-in-p (cdr ks) other))))
+
+;; True when two boolean fact maps contain the exact same key set.
+(def xa-air-opt-l-sbpos-map-eq-p (m1 m2)
+  (and (fx= (map-len m1) (map-len m2))
+       (xa-air-opt-l-sbpos-keys-in-p (map-keys m1) m2)))
+
+;; Lattice bottom state: nothing known about TC[sandbox] or positive/fixnum SSA values.
+(def xa-air-opt-l-sbpos-bot ()
+  (list nil (map) (map) (map) (map)))
+
+;; Lattice meet of two dataflow states (`'top` is the identity element).
+(def xa-air-opt-l-sbpos-meet (s1 s2)
+  (cond
+    ((eq s1 'top) s2)
+    ((eq s2 'top) s1)
+    (t
+     (list (and (nth 0 s1) (nth 0 s2))
+           (xa-air-opt-l-sbpos-map-inter (nth 1 s1) (nth 1 s2))
+           (xa-air-opt-l-sbpos-map-inter (nth 2 s1) (nth 2 s2))
+           (xa-air-opt-l-sbpos-map-inter (nth 3 s1) (nth 3 s2))
+           (xa-air-opt-l-sbpos-map-inter (nth 4 s1) (nth 4 s2))))))
+
+;; Exact structural equality on two concrete dataflow states (for fixpoint convergence).
+(def xa-air-opt-l-sbpos-state-eq-p (s1 s2)
+  (cond
+    ((eq s1 s2) t)
+    ((or (eq s1 'top) (eq s2 'top)) nil)
+    (t
+     (and (eq (nth 0 s1) (nth 0 s2))
+          (xa-air-opt-l-sbpos-map-eq-p (nth 1 s1) (nth 1 s2))
+          (xa-air-opt-l-sbpos-map-eq-p (nth 2 s1) (nth 2 s2))
+          (xa-air-opt-l-sbpos-map-eq-p (nth 3 s1) (nth 3 s2))
+          (xa-air-opt-l-sbpos-map-eq-p (nth 4 s1) (nth 4 s2))))))
+
+;; Transfers `(sb-not2 pos-m pos-v nz-v fix-v)` plus intra-block `sb-loads`/`sb-eq2s` across one block's instructions.
+(def xa-air-opt-l-sbpos-xfer-insts (insts i n sb pos-m pos-v nz-v fix-v sb-loads sb-eq2s zero-m)
+  (if (fx>= i n)
+    (cons (list sb pos-m pos-v nz-v fix-v) sb-eq2s)
+    (let* ((ins (vec-ref insts i))
+           (op0 (xa-air-inst-op ins))
+           (op (if (stringp op0) op0 (str op0)))
+           (dsts (xa-air-inst-dsts ins))
+           (d0 (if (and (pairp dsts) (null (cdr dsts))) (xa-air-v-dst-name (car dsts)) nil))
+           (args (xa-air-inst-args ins))
+           (attrs (xa-air-inst-attrs ins)))
+      (cond
+        ((and (not (null d0)) (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+         (let* ((rtn (str (xa-air-v-op-arg1 (car args))))
+                (nz1 (xa-air-opt-l-sbpos-rt-nz-args rtn args zero-m nz-v)))
+           (cond
+             ((xa-air-opt-l-sbpos-rt-gated-p rtn)
+              (xa-air-opt-l-sbpos-xfer-insts insts (fx+ i 1) n t pos-m pos-v nz1 fix-v sb-loads sb-eq2s zero-m))
+             ((xa-air-opt-l-sbpos-rt-pure-p rtn)
+              (xa-air-opt-l-sbpos-xfer-insts insts (fx+ i 1) n sb pos-m pos-v nz1 fix-v sb-loads sb-eq2s zero-m))
+             (t
+              (xa-air-opt-l-sbpos-xfer-insts insts (fx+ i 1) n nil pos-m pos-v nz1 fix-v (map) (map) zero-m)))))
+        ((and (not (null d0)) (xa-air-opt-l-sbpos-tc-sb-p op args attrs))
+         (xa-air-opt-l-sbpos-xfer-insts insts (fx+ i 1) n sb pos-m pos-v nz-v fix-v
+           (put sb-loads d0 t) sb-eq2s zero-m))
+        ((and (not (null d0)) (equal op "l.eq"))
+         (let* ((sbm (xa-air-opt-l-sbpos-var-imm args 2))
+                (eq1 (if (and (not (null sbm)) (has sb-loads sbm)) (put sb-eq2s d0 t) sb-eq2s)))
+           (xa-air-opt-l-sbpos-xfer-insts insts (fx+ i 1) n sb pos-m pos-v nz-v fix-v sb-loads eq1 zero-m)))
+        ((xa-air-opt-l-sbpos-safe-op-p op)
+         (xa-air-opt-l-sbpos-xfer-insts insts (fx+ i 1) n sb pos-m pos-v nz-v fix-v sb-loads sb-eq2s zero-m))
+        (t
+         (xa-air-opt-l-sbpos-xfer-insts insts (fx+ i 1) n nil pos-m pos-v nz-v fix-v (map) (map) zero-m))))))
+
+;; Refines a predecessor's exit state along the branch edge `p -> dst-b` when `bt != bf`.
+(def xa-air-opt-l-sbpos-edge-state (out-pair term blkidx info dst-b)
+  (let ((st (car out-pair))
+        (sb-eq2s (cdr out-pair)))
+    (if (or (null term) (not (equal (str (xa-air-term-op term)) "br")))
+      st
+      (let* ((targs (xa-air-term-args term))
+             (c-op (if (pairp targs) (nth 0 targs) nil))
+             (bt-op (if (and (pairp targs) (pairp (cdr targs))) (nth 1 targs) nil))
+             (bf-op (if (and (pairp targs) (pairp (cdr targs)) (pairp (cdr (cdr targs)))) (nth 2 targs) nil))
+             (bt (if (eq (xa-air-v-op-tag bt-op) 'blk-ref) (get blkidx (xa-air-v-op-arg1 bt-op)) nil))
+             (bf (if (eq (xa-air-v-op-tag bf-op) 'blk-ref) (get blkidx (xa-air-v-op-arg1 bf-op)) nil)))
+        (if (or (not (eq (xa-air-v-op-tag c-op) 'var)) (null bt) (null bf) (fx= bt bf))
+          st
+          (let ((cn (xa-air-v-op-arg1 c-op))
+                (sb (nth 0 st))
+                (pos-m (nth 1 st))
+                (pos-v (nth 2 st))
+                (nz-v (nth 3 st))
+                (fix-v (nth 4 st))
+                (vb-m (nth 2 info))
+                (fix-m (nth 3 info))
+                (gt0-m (nth 4 info)))
+            (cond
+              ((fx= dst-b bf)
+               (if (has sb-eq2s cn) (list t pos-m pos-v nz-v fix-v) st))
+              ((fx= dst-b bt)
+               (let* ((gv (get gt0-m cn))
+                      (gp (if (null gv) nil (get vb-m gv)))
+                      (pos1 (if (null gv) pos-m (put pos-m gv t)))
+                      (pv1 (if (null gp) pos-v (put pos-v gp t)))
+                      (nz1 (if (null gp) nz-v (put nz-v gp t)))
+                      (fp (get fix-m cn))
+                      (fx1 (if (null fp) fix-v (put fix-v fp t))))
+                 (list sb pos1 pv1 nz1 fx1)))
+              (t st))))))))
+
+;; Meets incoming edge states from predecessor list `ps` into accumulator `acc` (`'top` until a visited pred is seen).
+(def xa-air-opt-l-sbpos-meet-preds (ps dst-b blocks out-m blkidx info acc)
+  (if (null ps)
+    acc
+    (let* ((p (car ps))
+           (op (get out-m p)))
+      (if (null op)
+        (xa-air-opt-l-sbpos-meet-preds (cdr ps) dst-b blocks out-m blkidx info acc)
+        (let ((es (xa-air-opt-l-sbpos-edge-state op (xa-air-blk-term (vec-ref blocks p)) blkidx info dst-b)))
+          (xa-air-opt-l-sbpos-meet-preds (cdr ps) dst-b blocks out-m blkidx info
+            (xa-air-opt-l-sbpos-meet acc es)))))))
+
+;; Runs one RPO fixpoint sweep, updating `in-m` and `out-m` and tracking whether any block's entry state changed.
+(def xa-air-opt-l-sbpos-solve-rpo (rpo blocks preds blkidx info in-m out-m chg)
+  (if (null rpo)
+    (list in-m out-m chg)
+    (let* ((b (car rpo))
+           (ps (get preds b))
+           (st-in (cond
+                    ((or (fx= b 0) (eq ps 'handler) (null ps)) (xa-air-opt-l-sbpos-bot))
+                    (t
+                     (let ((m (xa-air-opt-l-sbpos-meet-preds ps b blocks out-m blkidx info 'top)))
+                       (if (eq m 'top) (xa-air-opt-l-sbpos-bot) m)))))
+           (prev-in (get in-m b))
+           (bchg (or (null prev-in) (not (xa-air-opt-l-sbpos-state-eq-p prev-in st-in))))
+           (insts (xa-air-blk-insts (vec-ref blocks b)))
+           (out-pair (if (or bchg (null (get out-m b)))
+                       (xa-air-opt-l-sbpos-xfer-insts insts 0 (vec-len insts)
+                         (nth 0 st-in) (nth 1 st-in) (nth 2 st-in) (nth 3 st-in) (nth 4 st-in)
+                         (map) (map) (nth 1 info))
+                       (get out-m b))))
+      (xa-air-opt-l-sbpos-solve-rpo (cdr rpo) blocks preds blkidx info
+        (if bchg (put in-m b st-in) in-m)
+        (if bchg (put out-m b out-pair) out-m)
+        (or chg bchg)))))
+
+;; Bounded optimistic fixpoint solver (up to 8 RPO sweeps); returns converged `in-m` or nil if non-convergent.
+(def xa-air-opt-l-sbpos-fixpoint (iter max-iter rpo blocks preds blkidx info in-m out-m)
+  (if (fx>= iter max-iter)
+    nil
+    (let ((r (xa-air-opt-l-sbpos-solve-rpo rpo blocks preds blkidx info in-m out-m nil)))
+      (if (not (nth 2 r))
+        (nth 0 r)
+        (xa-air-opt-l-sbpos-fixpoint (fx+ iter 1) max-iter rpo blocks preds blkidx info (nth 0 r) (nth 1 r))))))
+
+;; True when `(signed-i64 v) > 0` is guaranteed by `pos-m`, `pos-v`, or `nz-v` + `fix-v`.
+(def xa-air-opt-l-sbpos-pos-proven-p (v pos-m pos-v nz-v fix-v vb-m)
+  (if (has pos-m v)
+    t
+    (let ((p (get vb-m v)))
+      (if (null p)
+        nil
+        (or (has pos-v p) (and (has nz-v p) (has fix-v p)))))))
+
+;; Rewrites one block's instructions using the converged entry state, folding proven `sandbox == 2` and `v > 0` tests.
+(def xa-air-opt-l-sbpos-rw-insts (insts i n sb pos-m pos-v nz-v fix-v sb-loads info folded-b1 acc chg)
+  (if (fx>= i n)
+    (list (if chg (xa-air-list-to-vec (reverse acc)) insts) folded-b1 chg)
+    (let* ((ins (vec-ref insts i))
+           (op0 (xa-air-inst-op ins))
+           (op (if (stringp op0) op0 (str op0)))
+           (dsts (xa-air-inst-dsts ins))
+           (d0 (if (and (pairp dsts) (null (cdr dsts))) (xa-air-v-dst-name (car dsts)) nil))
+           (args (xa-air-inst-args ins))
+           (attrs (xa-air-inst-attrs ins))
+           (zero-m (nth 1 info))
+           (vb-m (nth 2 info)))
+      (cond
+        ((and (not (null d0)) sb (equal op "l.eq")
+              (let ((sbm (xa-air-opt-l-sbpos-var-imm args 2)))
+                (and (not (null sbm)) (has sb-loads sbm))))
+         (let ((acc0 (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)))
+               (nins (xa-air-opt-l-b1-fold-inst dsts (xa-air-inst-src ins) attrs nil)))
+           (xa-air-opt-l-sbpos-rw-insts insts (fx+ i 1) n sb pos-m pos-v nz-v fix-v sb-loads info
+             (put folded-b1 d0 'false) (cons nins acc0) t)))
+        ((and (not (null d0))
+              (let ((gv (xa-air-opt-l-sbpos-gt0-var op args)))
+                (and (not (null gv))
+                     (xa-air-opt-l-sbpos-pos-proven-p gv pos-m pos-v nz-v fix-v vb-m))))
+         (let ((acc0 (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)))
+               (nins (xa-air-opt-l-b1-fold-inst dsts (xa-air-inst-src ins) attrs t)))
+           (xa-air-opt-l-sbpos-rw-insts insts (fx+ i 1) n sb pos-m pos-v nz-v fix-v sb-loads info
+             (put folded-b1 d0 'true) (cons nins acc0) t)))
+        ((and (not (null d0)) (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+         (let* ((rtn (str (xa-air-v-op-arg1 (car args))))
+                (nz1 (xa-air-opt-l-sbpos-rt-nz-args rtn args zero-m nz-v))
+                (sb1 (cond ((xa-air-opt-l-sbpos-rt-gated-p rtn) t)
+                           ((xa-air-opt-l-sbpos-rt-pure-p rtn) sb)
+                           (t nil)))
+                (sl1 (if (xa-air-opt-l-sbpos-rt-pure-p rtn) sb-loads (map))))
+           (xa-air-opt-l-sbpos-rw-insts insts (fx+ i 1) n sb1 pos-m pos-v nz1 fix-v sl1 info
+             folded-b1 (if chg (cons ins acc) acc) chg)))
+        ((and (not (null d0)) (xa-air-opt-l-sbpos-tc-sb-p op args attrs))
+         (xa-air-opt-l-sbpos-rw-insts insts (fx+ i 1) n sb pos-m pos-v nz-v fix-v (put sb-loads d0 t) info
+           folded-b1 (if chg (cons ins acc) acc) chg))
+        ((xa-air-opt-l-sbpos-safe-op-p op)
+         (xa-air-opt-l-sbpos-rw-insts insts (fx+ i 1) n sb pos-m pos-v nz-v fix-v sb-loads info
+           folded-b1 (if chg (cons ins acc) acc) chg))
+        (t
+         (xa-air-opt-l-sbpos-rw-insts insts (fx+ i 1) n nil pos-m pos-v nz-v fix-v (map) info
+           folded-b1 (if chg (cons ins acc) acc) chg))))))
+
+;; Rewrites all reachable blocks in RPO order using the converged dataflow states and folds `br` on folded b1s.
+(def xa-air-opt-l-sbpos-rw-rpo (rpo blocks in-m info folded-b1 blks-m)
+  (if (null rpo)
+    blks-m
+    (let* ((b (car rpo))
+           (blk (vec-ref blocks b))
+           (st (get in-m b))
+           (insts (xa-air-blk-insts blk))
+           (rr (xa-air-opt-l-sbpos-rw-insts insts 0 (vec-len insts)
+                 (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st)
+                 (map) info folded-b1 nil nil))
+           (ninsts (nth 0 rr))
+           (fb1 (nth 1 rr))
+           (ichg (nth 2 rr))
+           (term (xa-air-blk-term blk))
+           (nterm (if (fx= (map-len fb1) 0) term (xa-air-opt-cfold-term term fb1)))
+           (tchg (not (eq nterm term)))
+           (bm1 (if (or ichg tchg)
+                  (put blks-m b
+                    (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                      ninsts nterm (xa-air-blk-attrs blk)))
+                  blks-m)))
+      (xa-air-opt-l-sbpos-rw-rpo (cdr rpo) blocks in-m info fb1 bm1))))
+
+;; Forward dataflow pass folding dominated `sandbox == 2` and `wp > 0` guards to compile-time b1 constants.
+(def xa-air-opt-l-sb-pos-core (blocks blkidx rr-opt has-hnd has-hcase)
+  (let ((nb (vec-len blocks)))
+    (if (or (fx<= nb 1) has-hcase)
+      (cons blocks nil)
+      (let* ((rr (if (null rr-opt) (xa-air-opt-blks-rpo-opt blocks blkidx has-hnd) rr-opt))
+             (rpo (car rr))
+             (info (xa-air-opt-l-sbpos-prescan-rpo rpo blocks nil (map) (map) (map) (map) (map))))
+        (if (not (nth 0 info))
+          (cons blocks nil)
+          (let ((preds (xa-air-opt-gvn-preds rpo blocks blkidx (map))))
+            (if (null preds)
+              (cons blocks nil)
+              (let ((in-m (xa-air-opt-l-sbpos-fixpoint 0 8 rpo blocks preds blkidx info (map) (map))))
+                (if (null in-m)
+                  (cons blocks nil)
+                  (let ((blks-m (xa-air-opt-l-sbpos-rw-rpo rpo blocks in-m info (map) (map))))
+                    (if (fx= (map-len blks-m) 0)
+                      (cons blocks nil)
+                      (cons (xa-air-opt-h-merge-blks blocks 0 nb blks-m nil) t))))))))))))
 
 ;;; ============================================================================
 ;;; 2b. Shared GVN & Late AIR-L CFG Optimization
@@ -100676,9 +101579,9 @@ nE U2 ^ !nE0 xA8w
               (xa-air-opt-l-kgf-rebuild blocks 0 nb (xa-air-opt-l-kgf-pairs-map fl (map)) nil))))))))
 
 ;; Public AIR-L Entry Points
-;; Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, CFG/param simplification,
-;; availability GVN, consecutive same-condition diamond fusion, post-GVN CFG merge when edges changed, pruning, DCE,
-;; and alloc coalescing.
+;; Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, sandbox/pos constant
+;; folding, CFG/param simplification, availability GVN, consecutive same-condition diamond fusion, post-GVN CFG
+;; merge when edges changed, pruning, DCE, and alloc coalescing.
 (def xa-air-opt-l-fn (fn0)
   (let* ((fn (xa-air-opt-l-kind-guard-fold fn0))
          (blocks0 (xa-air-fn-blocks fn))
@@ -100693,9 +101596,12 @@ nE U2 ^ !nE0 xA8w
          (has-hcase (nth 3 sr))
          (tr (if (fx<= nb 1) (cons sr-blks nil) (xa-air-opt-l-jump-thread-core-opt sr-blks has-hcase)))
          (rr0 (if (or (cdr tr) has-hcase) nil sr-rr))
+         (sp (if (fx<= nb 1) (cons (car tr) nil) (xa-air-opt-l-sb-pos-core (car tr) blkidx0 rr0 has-hnd has-hcase)))
+         (tr0 (if (cdr sp) (xa-air-opt-l-jump-thread-core-opt (car sp) has-hcase) (cons (car sp) nil)))
+         (rr1 (if (cdr sp) nil rr0))
          (sc (if (fx<= nb 1)
-               (list (car tr) blkidx0 nil (if (fx= nb 1) (cons (list 0) (put (map) 0 0)) nil))
-               (xa-air-opt-l-simp-cfg-core (car tr) blocks0 blkidx0 valtbl0 rr0 (or has-hnd has-hcase) has-hcase)))
+               (list (car tr0) blkidx0 nil (if (fx= nb 1) (cons (list 0) (put (map) 0 0)) nil))
+               (xa-air-opt-l-simp-cfg-core (car tr0) blocks0 blkidx0 valtbl0 rr1 (or has-hnd has-hcase) has-hcase)))
          (sc-blks (nth 0 sc))
          (sc-blkidx (nth 1 sc))
          (sc-chg (nth 2 sc))
@@ -100707,7 +101613,7 @@ nE U2 ^ !nE0 xA8w
          (dr (xa-air-opt-dce-after-prune pr (or has-hnd has-hcase)))
          (cr (xa-air-opt-l-coalesce-blks (car dr) 0 (vec-len (car dr)) nil nil)))
     (cond
-      ((or sr-chg (cdr tr) sc-chg (nth 1 gv) (cdr tr1) (cdr fd) (nth 2 pr) (cdr dr))
+      ((or sr-chg (cdr tr) (cdr sp) (cdr tr0) sc-chg (nth 1 gv) (cdr tr1) (cdr fd) (nth 2 pr) (cdr dr))
        (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pr)))
       ((cdr cr)
        (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
@@ -100755,6 +101661,48 @@ nE U2 ^ !nE0 xA8w
 ;; Self-test helper counting total occurrences of an opcode across an AIR function.
 (def xa-air-opt-st-count-op (fn opname)
   (xa-air-opt-st-count-op-blks (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn)) opname 0))
+
+;; Self-test helper: true when an instruction is a direct `call`/`call.u` to a specific symbolic callee.
+(def xa-air-opt-st-is-callee-ins-p (ins callee)
+  (let ((op (str (xa-air-inst-op ins)))
+        (args (xa-air-inst-args ins)))
+    (and (or (equal op "call") (equal op "call.u"))
+         (pairp args)
+         (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+         (equal (str (xa-air-v-op-arg1 (car args))) callee))))
+
+;; Self-test helper: true when a terminator is a `tailcall`/`tailcall.u` to a specific symbolic callee.
+(def xa-air-opt-st-is-callee-term-p (term callee)
+  (if (null term)
+    nil
+    (let ((op (str (xa-air-term-op term)))
+          (targs (xa-air-term-args term)))
+      (and (or (equal op "tailcall") (equal op "tailcall.u"))
+           (pairp targs)
+           (eq (xa-air-v-op-tag (car targs)) 'imm-sym)
+           (equal (str (xa-air-v-op-arg1 (car targs))) callee)))))
+
+;; Self-test helper counting `(call|tailcall ... (sym <callee>) ...)` sites across one function.
+(def xa-air-opt-st-count-callee-insts (insts i n callee acc)
+  (if (fx>= i n)
+    acc
+    (xa-air-opt-st-count-callee-insts insts (fx+ i 1) n callee
+      (if (xa-air-opt-st-is-callee-ins-p (vec-ref insts i) callee) (fx+ acc 1) acc))))
+
+;; Tail-recursive block loop backing xa-air-opt-st-count-callee.
+(def xa-air-opt-st-count-callee-blks (blocks b nb callee acc)
+  (if (fx>= b nb)
+    acc
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (term (xa-air-blk-term blk))
+           (ic (xa-air-opt-st-count-callee-insts insts 0 (vec-len insts) callee acc))
+           (tc (if (xa-air-opt-st-is-callee-term-p term callee) (fx+ ic 1) ic)))
+      (xa-air-opt-st-count-callee-blks blocks (fx+ b 1) nb callee tc))))
+
+;; Self-test helper counting `(call (sym <callee>) ...)` or tail `(tailcall (sym <callee>) ...)` sites across one function.
+(def xa-air-opt-st-count-callee (fn callee)
+  (xa-air-opt-st-count-callee-blks (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn)) callee 0))
 
 ;; Tail-recursive block loop backing xa-air-opt-st-count-op.
 (def xa-air-opt-st-count-op-blks (blocks b nb opname acc)
@@ -101586,7 +102534,44 @@ nE U2 ^ !nE0 xA8w
              "      (= (mc val) (h.check (kind map) m))\n"
              "      (= (y val) (call.rt (sym rt_b_sym) sc))\n"
              "      (= (yc val) (h.check (kind symbol) y))\n"
-             "      (ret fc sc nc mc yc)))"))
+             "      (ret fc sc nc mc yc)))\n"
+             ;; W6A fast-path / cold-slow-path tailcall inlining: `h_tc_fast`'s cold block tailcalls
+             ;; `h_tc_cold` (a different leaf), which `xa-air-opt-h-inline-clone-term-tc` rewrites into
+             ;; `(call h_tc_cold ...)` + `(jump post ...)` when `h_tc_fast` is inlined into `h_tc_caller`.
+             "  (func h_tc_cold ((n val)) -> (val)\n"
+             "    (block entry ((n val))\n"
+             "      (= (c val) (h.const (i 9)))\n"
+             "      (ret c)))\n"
+             "  (func h_tc_fast ((n val)) -> (val)\n"
+             "    (block entry ((n val))\n"
+             "      (= (c b1) (h.null? n))\n"
+             "      (br c cold fast))\n"
+             "    (block fast ()\n"
+             "      (= (r val) (h.const (i 7)))\n"
+             "      (ret r))\n"
+             "    (block cold ()\n"
+             "      (tailcall (sym h_tc_cold) n)))\n"
+             "  (func h_tc_caller ((n val)) -> (val)\n"
+             "    (attrs (effects read write alloc move hp trap div))\n"
+             "    (block entry ((n val))\n"
+             "      (= (r val) (call (sym h_tc_fast) n))\n"
+             "      (ret r)))\n"
+             ;; W6A self-recursion guard: `h_tc_self` tailcalls itself, so `xa-air-opt-h-inline-term-ok-p`
+             ;; must REJECT it; `h_tc_self_caller` must retain its `(call (sym h_tc_self))`.
+             "  (func h_tc_self ((n val)) -> (val)\n"
+             "    (attrs (effects div trap))\n"
+             "    (block entry ((n val))\n"
+             "      (= (c b1) (h.null? n))\n"
+             "      (br c done rec))\n"
+             "    (block rec ()\n"
+             "      (tailcall (sym h_tc_self) n))\n"
+             "    (block done ()\n"
+             "      (ret n)))\n"
+             "  (func h_tc_self_caller ((n val)) -> (val)\n"
+             "    (attrs (effects read write alloc move hp trap div))\n"
+             "    (block entry ((n val))\n"
+             "      (= (r val) (call (sym h_tc_self) n))\n"
+             "      (ret r)))"))
 
 ;; Assemble the shared AIR-H fixture as one module for optimization and verification.
 (def- xa-air-opt-st-h-src ()
@@ -102058,9 +103043,20 @@ nE U2 ^ !nE0 xA8w
                                        (fx= (xa-air-opt-st-count-op fn-cbk "l.select") 1)) "l-cbr-keep-multi-use")))
 
 ;; Check which AIR-H calls inline and which checks survive propagation in suite order.
-(def- xa-air-opt-st-h-inline-checks (fn-inlc fn-inlrj fn-fxshr fn-inls fn-inlio fn-cap-rej fn-rtf)
+(def- xa-air-opt-st-h-inline-checks (fn-inlc fn-inlrj fn-fxshr fn-inls fn-inlio fn-cap-rej fn-rtf fn-tcc fn-tcs)
   (list
              (xa-air-opt-st-check (xa-air-opt-st-call-specialization-p) "h-known-call-specialization")
+             ;; W6A: the fast-path/cold-tailcall helper `h_tc_fast` must be inlined into `h_tc_caller`,
+             ;; leaving ZERO `(call (sym h_tc_fast)` in the caller (the tailcall-rewritten `h_tc_cold`
+             ;; call may remain, or may be further inlined/folded by subsequent AIR-H passes).
+             (xa-air-opt-st-check (and (not (null fn-tcc))
+                                       (fx= (xa-air-opt-st-count-callee fn-tcc "h_tc_fast") 0))
+               "h-inline-cold-tailcall-helper")
+             ;; W6A self-recursion guard: `h_tc_self` tailcalls itself, so it is NEVER a candidate;
+             ;; `h_tc_self_caller` must retain its `(call (sym h_tc_self)` after optimization.
+             (xa-air-opt-st-check (and (not (null fn-tcs))
+                                       (fx>= (xa-air-opt-st-count-callee fn-tcs "h_tc_self") 1))
+               "h-inline-no-self-tailcall")
              (xa-air-opt-st-check (and (not (null fn-inlc))
                                        (fx= (xa-air-opt-st-count-op fn-inlc "call") 1)
                                        (fx>= (vec-len (xa-air-fn-blocks fn-inlc)) 5)
@@ -102359,6 +103355,8 @@ nE U2 ^ !nE0 xA8w
          (fn-inls (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_inl_self")))
          (fn-inlio (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_inl_cap_ok")))
          (fn-inlrj (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_inl_rej_multi")))
+         (fn-tc-caller (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_tc_caller")))
+         (fn-tc-selfc (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_tc_self_caller")))
          (fn-fxshr (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_fxshr_add_fix")))
          (fn-rtf (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_rt_facts")))
          (cl-hnd-insts (if (and (not (null fn-cl)) (fx>= (vec-len (xa-air-fn-blocks fn-cl)) 2))
@@ -102428,7 +103426,7 @@ nE U2 ^ !nE0 xA8w
                      fn-cl cl-hnd-chk-kept fn-vs refined-flist fn-eq eq-insts))
          (l-checks (xa-air-opt-st-l-strength-checks lver fn-ls fn-lc fn-lb fn-lvc shl-lvc fn-lms
                      fn-sum2 fn-lud fn-cbr fn-cbk))
-         (inline-checks (xa-air-opt-st-h-inline-checks fn-inlc fn-inlrj fn-fxshr fn-inls fn-inlio fn-cap-rej fn-rtf))
+         (inline-checks (xa-air-opt-st-h-inline-checks fn-inlc fn-inlrj fn-fxshr fn-inls fn-inlio fn-cap-rej fn-rtf fn-tc-caller fn-tc-selfc))
          (numeric-checks (xa-air-opt-st-l-numeric-checks fn-ltg fn-lff fn-lfb fn-lss fn-lsd fn-las fn-ltc))
          (edge-checks (xa-air-opt-st-edge-checks fn-gvh fn-gvf fn-gvg fn-gvs fn-gva fn-gvi fn-jtj fn-jtloop
                         fn-ccc fn-eqf fn-gvv fn-jtl fn-crt))
@@ -112189,7 +113187,8 @@ nE U2 ^ !nE0 xA8w
       (equal nm "rt_ffi_span_eq") (equal nm "rt_ffi_copy_at")
       (equal nm "rt_ffi_memcpy") (equal nm "rt_ffi_memset")
       (equal nm "rt_ffi_read_u8") (equal nm "rt_ffi_write_u8")
-      (equal nm "rt_ffi_write_i64") (equal nm "rt_ffi_write_f64")))
+      (equal nm "rt_ffi_write_i64") (equal nm "rt_ffi_write_f64")
+      (equal nm "rt_ffi_scan_copy_json_str") (equal nm "rt_ffi_parse_i64_to")))
 
 ;; Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
 ;; safepoint flags and avoid forcing a counted GC frame (O(1) char-bucketed dispatch).
@@ -168709,6 +169708,8 @@ nE U2 ^ !nE0 xA8w
     ((equal name "ffi-write-u8")    (list 3 "rt_ffi_write_u8" "rt_clo_ffi_write_u8"))
     ((equal name "ffi-memcpy")      (list 3 "rt_ffi_memcpy" "rt_clo_ffi_memcpy")) ((equal name "ffi-find-json-special") (list 3 "rt_ffi_find_json_special" "rt_clo_ffi_find_json_special")) ((equal name "ffi-skip-json-ws") (list 3 "rt_ffi_skip_json_ws" "rt_clo_ffi_skip_json_ws"))
     ((equal name "ffi-memset")      (list 3 "rt_ffi_memset" "rt_clo_ffi_memset")) ((equal name "ffi-span-eq") (list 3 "rt_ffi_span_eq" "rt_clo_ffi_span_eq")) ((equal name "ffi-copy-at") (list 5 "rt_ffi_copy_at" "rt_clo_ffi_copy_at"))
+    ((equal name "ffi-scan-copy-json-str") (list 6 "rt_ffi_scan_copy_json_str" "rt_clo_ffi_scan_copy_json_str"))
+    ((equal name "ffi-parse-i64-to") (list 5 "rt_ffi_parse_i64_to" "rt_clo_ffi_parse_i64_to"))
     ((equal name "ffi-read-f64-vec")       (list 2 "rt_ffi_read_f64_vec" "rt_clo_ffi_read_f64_vec"))
     ((equal name "ffi-read-f64-vec-into!") (list 3 "rt_ffi_read_f64_vec_into" "rt_clo_ffi_read_f64_vec_into"))
     ((equal name "ffi-write-f64-vec")      (list 3 "rt_ffi_write_f64_vec" "rt_clo_ffi_write_f64_vec"))
@@ -170370,7 +171371,8 @@ nE U2 ^ !nE0 xA8w
                    "sys-fd-read-ptr" "sys-fd-read-exact-ptr" "sys-fd-write-ptr"
                    "ffi-memcpy" "ffi-memset" "ffi-write-f64-vec" "ffi-write-i64-vec") 1 0))
     ((equal argc 4) (if (xa-str-in hname "bytes-find-byte-in" "sys-fd-write-bytes") 1 0))
-    ((and (equal argc 5) (equal hname "ffi-copy-at")) 1)
+    ((and (equal argc 5) (xa-str-in hname "ffi-copy-at" "ffi-parse-i64-to")) 1)
+    ((and (equal argc 6) (equal hname "ffi-scan-copy-json-str")) 1)
     (t 0)))
 
 ;; Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
@@ -186432,7 +187434,7 @@ nE U2 ^ !nE0 xA8w
                 (equal nm "ffi-read-str") (equal nm "ffi-read-cstr") (equal nm "ffi-read-i64")
                 (equal nm "ffi-write-i64") (equal nm "ffi-read-f64") (equal nm "ffi-write-f64")
                 (equal nm "ffi-alloc-buf") (equal nm "ffi-free-buf") (equal nm "ffi-read-u8")
-                (equal nm "ffi-write-u8") (equal nm "ffi-memcpy") (equal nm "ffi-copy-at") (equal nm "ffi-memset") (equal nm "ffi-find-json-special") (equal nm "ffi-skip-json-ws") (equal nm "ffi-span-eq")
+                (equal nm "ffi-write-u8") (equal nm "ffi-memcpy") (equal nm "ffi-copy-at") (equal nm "ffi-memset") (equal nm "ffi-find-json-special") (equal nm "ffi-skip-json-ws") (equal nm "ffi-span-eq") (equal nm "ffi-scan-copy-json-str") (equal nm "ffi-parse-i64-to")
                 (equal nm "ffi-read-f64-vec") (equal nm "ffi-read-f64-vec-into!")
                 (equal nm "ffi-write-f64-vec") (equal nm "ffi-read-i64-vec")
                 (equal nm "ffi-write-i64-vec") (equal nm "ffi-f64-dot-ptr")
