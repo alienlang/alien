@@ -892,6 +892,170 @@
 (def- test-storage-integration () -> bool (!io !fs !fs-ro !exec !try)
   (in-storage-scratch "int" (lambda ((work str)) (storage-integration-cases (cat work "/int_db")))))
 
+;; Minimal strace probe entrypoint invoked via --call db-enosys-probe.
+(def db-enosys-probe () -> i64 0)
+
+;; Commit one account row via disk-db-exec-txn-checked, creating the table first when mk-p holds.
+(def- db-enosys-put ((ddb stor/DiskDb) (pk i64) (mk-p bool)) -> (stor/DiskTxnOut bool) (!fs !try)
+  (let ((sc (account-schema)) (row (account->dbrow (make-account pk (cat "k" (str pk)) (fx* pk 10) 1))))
+    (stor/disk-db-exec-txn-checked ddb
+      (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+        (match (if mk-p (st/db-txn-create-table tx sc) (res/Ok tx))
+          ((res/Err e) (res/Err e))
+          ((res/Ok tx1)
+           (match (st/db-txn-put tx1 1 row)
+             ((res/Err e) (res/Err e))
+             ((res/Ok tx2) (res/Ok (cons tx2 t))))))))))
+
+;; Extract the DiskDb handle from either branch of DiskTxnOut.
+(def- db-enosys-out-db ((out (stor/DiskTxnOut bool))) -> stor/DiskDb
+  (match out ((stor/DiskTxnOk d _) d) ((stor/DiskTxnErr d _) d)))
+
+;; True when DiskTxnOut succeeded.
+(def- db-enosys-ok-p ((out (stor/DiskTxnOut bool))) -> bool
+  (match out ((stor/DiskTxnOk _ _) t) (_ nil)))
+
+;; True when DiskDb snapshot holds account row pk.
+(def- db-enosys-has-p ((ddb stor/DiskDb) (pk i64)) -> bool
+  (match (st/db-snap-get (stor/diskdb-snap ddb) 1 pk) ((res/Ok _) t) (_ nil)))
+
+;; Child run under strace with Apple PAL syscalls returning ENOSYS: Tier 1 commits via exec-txn,
+;; put-row-fast, and SI commit and recovers cleanly, while Tier 2 fails closed on create and open.
+(def db-enosys-child ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((t1 (cat dir "/t1"))
+         (ok1 (match (stor/disk-db-create t1 "0123456789abcdef" (stor/DurableWalBuffered) 1000 1)
+                ((res/Err _) nil)
+                ((res/Ok d0)
+                 (let* ((r1 (db-enosys-put d0 1 t))
+                        (r2 (stor/disk-db-put-row-fast (db-enosys-out-db r1) 1
+                              (account->dbrow (make-account 2 "k2" 20 1))))
+                        (sb (stor/disk-db-begin-si (db-enosys-out-db r2) 1000 60000))
+                        (stx (res/result-unwrap-or
+                               (st/db-txn-put (cdr sb) 1 (account->dbrow (make-account 3 "k3" 30 1))) (cdr sb)))
+                        (r3 (stor/disk-db-commit-si-checked (car sb) stx 1001))
+                        (ep (stor/diskdb-epoch (db-enosys-out-db r3)))
+                        (_ (stor/disk-db-close (db-enosys-out-db r3))))
+                   (and (db-enosys-ok-p r1) (db-enosys-ok-p r2) (db-enosys-ok-p r3) (= ep 4)
+                        (match (stor/disk-db-open-mode t1 1000 0 (stor/DurableWalBuffered))
+                          ((res/Err _) nil)
+                          ((res/Ok dr)
+                           (let* ((surv (and (db-enosys-has-p dr 1) (db-enosys-has-p dr 2) (db-enosys-has-p dr 3)))
+                                  (r4 (db-enosys-put dr 4 nil))
+                                  (r5 (stor/disk-db-put-row-fast (db-enosys-out-db r4) 1
+                                        (account->dbrow (make-account 5 "k5" 50 1))))
+                                  (_c (stor/disk-db-close (db-enosys-out-db r5))))
+                             (and surv (db-enosys-ok-p r4) (db-enosys-ok-p r5))))))))))
+         (ok2 (match (stor/disk-db-create (cat dir "/t2") "0123456789abcdef" (stor/DurableTier2Sync) 1000 0)
+                ((res/Ok d) (let ((_ (stor/disk-db-close d))) nil))
+                ((res/Err _) t)))
+         (t2o (cat dir "/t2open"))
+         (ok3 (match (stor/disk-db-open-mode t2o 1000 0 (stor/DurableTier2Sync))
+                ((res/Ok d) (let ((_ (stor/disk-db-close d))) nil))
+                ((res/Err _)
+                 (match (stor/disk-db-open-mode t2o 1000 0 (stor/DurableWalBuffered))
+                   ((res/Err _) nil)
+                   ((res/Ok dr)
+                    (let* ((has1 (db-enosys-has-p dr 1))
+                           (w (stor/disk-db-put-row-fast dr 1 (account->dbrow (make-account 2 "t2r" 20 1))))
+                           (_c (stor/disk-db-close (db-enosys-out-db w))))
+                      (and has1 (db-enosys-ok-p w)))))))))
+    (if (and ok1 ok2 ok3) (progn (print "DB_ENOSYS_CHILD_OK") 0) 1)))
+
+;; Child run under strace injecting EIO on pwrite64 for wal.1.adbw: non-ENOSYS errors must fence, not fall back.
+(def db-pwrite-eio-child ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((ok-txn (match (stor/disk-db-open-mode (cat dir "/eio_txn") 1000 0 (stor/DurableWalBuffered))
+                   ((res/Err _) nil)
+                   ((res/Ok d0)
+                    (let* ((r1 (db-enosys-put d0 2 nil))
+                           (unc (match r1 ((stor/DiskTxnErr _ (dbt/DbErrUncertainWrite _)) t) (_ nil)))
+                           (d1 (db-enosys-out-db r1))
+                           (fenced (stor/diskdb-fenced-p d1))
+                           (r2 (db-enosys-put d1 3 nil))
+                           (_c (stor/disk-db-close (db-enosys-out-db r2))))
+                      (and unc fenced (not (db-enosys-ok-p r2)))))))
+         (ok-fast (match (stor/disk-db-open-mode (cat dir "/eio_fast") 1000 0 (stor/DurableWalBuffered))
+                    ((res/Err _) nil)
+                    ((res/Ok d0)
+                     (let* ((r1 (stor/disk-db-put-row-fast d0 1 (account->dbrow (make-account 2 "f2" 20 1))))
+                            (unc (match r1 ((stor/DiskTxnErr _ (dbt/DbErrUncertainWrite _)) t) (_ nil)))
+                            (d1 (db-enosys-out-db r1))
+                            (fenced (stor/diskdb-fenced-p d1))
+                            (_c (stor/disk-db-close d1)))
+                       (and unc fenced))))))
+    (if (and ok-txn ok-fast) (progn (print "DB_PWRITE_EIO_OK") 0) 1)))
+
+;; Child run under strace tracing pwrite64/write on wal.1.adbw to prove normal Tier 1 keeps the fast path.
+(def db-pwrite-fastpath-child ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (match (stor/disk-db-open-mode dir 1000 0 (stor/DurableWalBuffered))
+    ((res/Err _) 1)
+    ((res/Ok d0)
+     (let* ((r1 (db-enosys-put d0 2 nil))
+            (r2 (stor/disk-db-put-row-fast (db-enosys-out-db r1) 1 (account->dbrow (make-account 3 "f3" 30 1))))
+            (_c (stor/disk-db-close (db-enosys-out-db r2))))
+       (if (and (db-enosys-ok-p r1) (db-enosys-ok-p r2)) (progn (print "DB_FASTPATH_OK") 0) 1)))))
+
+;; True when this test binary is an x86-64 ELF (e_machine 62).
+(def- db-x86-64-p () -> bool (!io !fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file (car (sys-argv)))))))
+    (and (eq (vec-ref r 0) 'ok) (fx>= (len (vec-ref r 1)) 20)
+         (fx= (at (vec-ref r 1) 18) 62) (fx= (at (vec-ref r 1) 19) 0))))
+
+;; Create a seeded Tier 1 or Tier 2 database at path with row 1 committed, closing its handle before return.
+(def- db-seed-one ((dir str) (mode stor/DurabilityMode)) -> bool (!fs !fs-ro !try)
+  (match (stor/disk-db-create dir "0123456789abcdef" mode 1000 0)
+    ((res/Err _) nil)
+    ((res/Ok d0)
+     (let* ((w (db-enosys-put d0 1 t))
+            (_c (stor/disk-db-close (db-enosys-out-db w))))
+       (db-enosys-ok-p w)))))
+
+;; 14. Test Tier 1 ENOSYS fallback, non-ENOSYS EIO fencing, and normal pwrite64 fast-path preservation.
+(def- tier1-enosys-cases ((work str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((strace "/usr/bin/strace")
+         (self (car (sys-argv)))
+         (probe (if (and (not (null (sys-stat strace))) (not (null (sys-stat self))))
+                  (car (sys-exec (list strace "-f" "-o" "/dev/null" "-e" "inject=flock:error=ENOSYS"
+                                       self "--call" "db-enosys-probe") ""))
+                  1)))
+    (if (not (= probe 0))
+      (progn (print "[SKIP] tier1-enosys: strace not found or cannot trace") t)
+      (let* ((s1 (db-seed-one (cat work "/t2open") (stor/DurableTier2Sync)))
+             (r1 (sys-exec (list strace "-f" "-o" "/dev/null" "-e"
+                                 "inject=flock,fsync,fdatasync,pread64,pwrite64,ftruncate:error=ENOSYS"
+                                 self "--call" "db-enosys-child" "--args" (cat "(\"" work "\")")) ""))
+             (o1 (cat (nth 1 r1) (nth 2 r1)))
+             (en-ok (and s1 (= (car r1) 0) (>= (string-find o1 "DB_ENOSYS_CHILD_OK" 0) 0)))
+             (x64 (db-x86-64-p))
+             (eio-ok (if (not x64) t
+                       (let* ((sa (db-seed-one (cat work "/eio_txn") (stor/DurableWalBuffered)))
+                              (sb (db-seed-one (cat work "/eio_fast") (stor/DurableWalBuffered)))
+                              (r2 (sys-exec (list strace "-f" "-o" "/dev/null"
+                                                  "-P" (cat work "/eio_txn/wal.1.adbw")
+                                                  "-P" (cat work "/eio_fast/wal.1.adbw")
+                                                  "-e" "trace=pwrite64" "-e" "inject=pwrite64:error=EIO"
+                                                  self "--call" "db-pwrite-eio-child"
+                                                  "--args" (cat "(\"" work "\")")) ""))
+                              (o2 (cat (nth 1 r2) (nth 2 r2))))
+                         (and sa sb (= (car r2) 0) (>= (string-find o2 "DB_PWRITE_EIO_OK" 0) 0)))))
+             (fp-ok (if (not x64) t
+                      (let* ((sf (db-seed-one (cat work "/fast") (stor/DurableWalBuffered)))
+                             (r3 (sys-exec (list strace "-f" "-P" (cat work "/fast/wal.1.adbw")
+                                                 "-e" "trace=pwrite64,write"
+                                                 self "--call" "db-pwrite-fastpath-child"
+                                                 "--args" (cat "(\"" work "/fast\")")) ""))
+                             (o3 (nth 1 r3))
+                             (e3 (nth 2 r3)))
+                        (and sf (= (car r3) 0) (>= (string-find o3 "DB_FASTPATH_OK" 0) 0)
+                             (>= (string-find e3 "pwrite64(" 0) 0)
+                             (< (string-find e3 "write(" 0) 0))))))
+        (and (chk "tier1-enosys-fallback-and-tier2-fail-closed" en-ok)
+             (chk "tier1-pwrite-eio-fences-no-fallback" eio-ok)
+             (chk "tier1-pwrite-fastpath-preserved" fp-ok))))))
+
+;; Run the Tier 1 ENOSYS / EIO / pwrite64 fast-path cases in a fresh scratch directory that is always removed.
+(def- test-tier1-enosys () -> bool (!io !fs !fs-ro !exec !try)
+  (in-storage-scratch "enosys" (lambda ((work str)) (tier1-enosys-cases work))))
+
 ;; Run full AlienDB M0+Tier2+mmap+uring test suite, printing summary and returning 0 on pass or 1 on failure.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((t1 (test-types-and-codecs))
@@ -908,7 +1072,8 @@
          (t11 (test-mmap-builtins))
          (t12 (test-uring-builtins))
          (t13 (test-storage-integration))
-         (all (and t1 t2 t2b t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13)))
+         (t14 (test-tier1-enosys))
+         (all (and t1 t2 t2b t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14)))
     (if all
       (progn (print "[PASS] AlienDB M0+Tier2+mmap+uring ALL PASSED") 0)
       (progn (print "[FAIL] AlienDB M0+Tier2+mmap+uring suite had failures") 1))))
