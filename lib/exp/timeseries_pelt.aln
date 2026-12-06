@@ -24,15 +24,15 @@
              ((next !f64-vec) (f64-vec-set (f64-vec-set out j s2) (fx+ j 1) q2)))
         (prefix xs x0 (fx+ i 1) s2 (f64- (f64- s2 s) v) q2 (f64- (f64- q2 q) w) next))))
 
-  ;; Uses the fast prefix only when it is separated from cancellation at the scale of the
-  ;; accumulated squares. Otherwise use the same segment's independently centered Welford M2.
+  ;; Uses the fast prefix only above 2^-22 of the accumulated squares q, so its ~2^-53 q rounding stays near 1e-9
+  ;; relative even after an early spike inflates q; otherwise the segment's independently centered Welford M2.
   (def- segment ((p Problem) (a i64) (b i64) (n f64) (centered f64)) -> f64
     (let* ((v (problem-prefix p)) (i (fx* a 2)) (j (fx* b 2))
            (s (f64- (f64-vec-ref v j) (f64-vec-ref v i)))
            (q (f64-vec-ref v (fx+ j 1)))
            (direct (f64- (f64- q (f64-vec-ref v (fx+ i 1))) (f64* (f64/ s n) s)))
            (sse (cond ((fx= (fx- b a) 1) 0.0)
-                  ((f64> direct (f64* 1e-12 q)) direct)
+                  ((f64> direct (f64* 2.384185791015625e-07 q)) direct)
                   (t centered)))
            (loss (if (problem-gaussian p)
                    (let ((variance (num/max-f (problem-floor p) (f64/ sse n))))
