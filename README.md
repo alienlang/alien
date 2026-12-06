@@ -577,7 +577,7 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
 
 > **Note:** Alien's compiler, optimizer, and runtime are undergoing active, ongoing optimization, so the numbers below reflect a point-in-time snapshot and may continue to improve (re-run `make bench` to refresh locally).
 >
-> **Macro expansion caching & compile-time measurement:** Pure `defmacro` expansions are content-hash cached automatically by `alien` in two tiers (per-module caching for private library macros like [`lib/acr_tls.aln`](lib/acr_tls.aln), so downstream callers pay zero macro cost even on fresh caller edits, and whole-program caching for local or exported macros; bypass with `--no-macro-cache` or `ALIEN_NO_MACRO_CACHE=1`, see [CLI & Tooling](docs/cli-and-tooling.md)). As a repo rule, compile times for macro-using code are measured with the macro expansion cache warm (reporting cold macro expansion separately when relevant) so libraries stay concise with macros instead of hand-unrolling source code to chase cold compile numbers. The `Cold Compile` row below measures the macro-free Mini-Alien benchmark corpus from scratch with no cache.
+> **Macros:** compile times are measured after macro expansion, which Alien caches by content hash, so the benchmark never rewards hand-unrolled or bloated code; no Mini-Alien implementation defines macros (Alien and every baseline; C keeps only the standard `_POSIX_C_SOURCE` feature-test define and Rust calls only standard-library macros such as `println!`).
 
 ### Compile Time & Runtime
 
