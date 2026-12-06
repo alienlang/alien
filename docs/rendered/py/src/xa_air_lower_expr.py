@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 135 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 136 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2933,9 +2933,23 @@ def xa_air_l_lower_def(def_item, st):
                 nth(1, bi),
                 nth(2, bi),
                 nth(3, bi),
-                (["var-results"] if (retcnt < 0) else None)
+                xa_air_l_def_fn_attrs(def_item, retcnt)
             )
             return cons(xa_air_ok(fn), st2)
+
+# Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt` when
+# the `-O2` scan marked the definition (field 14), which enables the AIR-L loop pass (xa-air-opt-loop-fn).
+def xa_air_l_def_fn_attrs(def_item, retcnt):
+    lo = (al_bool((xa_list_len(def_item) > 14)) and al_bool((not (nth(14, def_item) is None))))
+    if (retcnt < 0):
+        if al_truthy(lo):
+            return ["var-results", "loop-opt"]
+        else:
+            return ["var-results"]
+    elif al_truthy(lo):
+        return ["loop-opt"]
+    else:
+        return None
 
 # Lower all top-level module definitions in order, appending any lifted lambda functions and finalized
 # module data entries.

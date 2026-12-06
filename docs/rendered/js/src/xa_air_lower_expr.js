@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 135 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 136 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3108,10 +3108,29 @@ function xaAirLLowerDef(defItem, st) {
         nth(1n, bi),
         nth(2n, bi),
         nth(3n, bi),
-        ((retcnt < 0n) ? ["var-results"] : null)
+        xaAirLDefFnAttrs(defItem, retcnt)
       );
       return cons(xaAirOk(fn), st2);
     }
+  }
+}
+
+/**
+ * Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt` when
+ * the `-O2` scan marked the definition (field 14), which enables the AIR-L loop pass (xa-air-opt-loop-fn).
+ */
+function xaAirLDefFnAttrs(defItem, retcnt) {
+  const lo = (al_bool((xaListLen(defItem) > 14n)) && al_bool((!(nth(14n, defItem) === null))));
+  if ((retcnt < 0n)) {
+    if (al_truthy(lo)) {
+      return ["var-results", "loop-opt"];
+    } else {
+      return ["var-results"];
+    }
+  } else if (al_truthy(lo)) {
+    return ["loop-opt"];
+  } else {
+    return null;
   }
 }
 

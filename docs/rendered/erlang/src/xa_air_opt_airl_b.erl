@@ -5351,10 +5351,10 @@ xa_air_opt_l_kind_guard_fold(Fn) ->
 %% Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, sandbox/pos constant
 %% folding, CFG/param simplification, availability GVN, consecutive same-condition diamond fusion, post-GVN CFG
 %% merge when edges changed, pruning, DCE, and alloc coalescing, followed by natural-loop invariant code
-%% motion (xa-air-opt-licm-fn) and, last, writable-flag threading between chained in-place FBIP updates
-%% (xa-air-opt-pwf-fn, which must see the final CFG).
+%% motion (xa-air-opt-licm-fn), on `-O2` (`loop-opt`) functions the counted-loop pass (xa-air-opt-loop-fn), and,
+%% last, writable-flag threading between chained in-place FBIP updates (xa-air-opt-pwf-fn, which must see the final CFG).
 xa_air_opt_l_fn(Fn0) ->
-    xa_air_opt_pwf_fn(xa_air_opt_licm_fn(xa_air_opt_l_fn_core(Fn0))).
+    xa_air_opt_pwf_fn(xa_air_opt_loop_fn(xa_air_opt_licm_fn(xa_air_opt_l_fn_core(Fn0)))).
 
 %% The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; the known-bits pass
 %% (xa-air-opt-kb-fn) runs first so strength reduction folds the branches it decides.
