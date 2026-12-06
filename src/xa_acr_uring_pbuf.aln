@@ -292,7 +292,7 @@
 
     ;; Pop a ready fd, leaving raw fd 0 representable and preserving arrival order.
     (routine "rt_acr_upb_accept_pop_locked" ((r i64) (a i64)) -> (i64)
-      (attrs noguard)
+      (attrs noguard no-tc)
       (let ((head i64 (load i64 (i64->ptr a) 40)) (end i64 (load i64 (i64->ptr a) 48)))
         (if (== head end) (ret -1))
         (if (== (+ head 1) end)
@@ -321,7 +321,7 @@
 
     ;; Drop queued connections immediately on close, even when the listener fd must remain pinned.
     (routine "rt_acr_upb_accept_clear_locked" ((r i64) (a i64)) -> ()
-      (attrs noguard)
+      (attrs noguard no-tc)
       (while (== 1 1)
         (let ((cfd i64 (call "rt_acr_upb_accept_pop_locked" r a)))
           (if (< cfd 0) (ret))
@@ -1423,9 +1423,9 @@
           (ret rc))))
 
     ;; Reset slot ep's spill and SEND count when the handle is published or finally closed (stripe
-    ;; lock held), releasing any undrained spill.
+    ;; lock held), releasing any undrained spill. Also runs from rt_acr_lib_free_reactor with TC=0.
     (routine "rt_acr_upb_spill_drop" ((ep i64)) -> ()
-      (attrs noguard)
+      (attrs noguard no-tc)
       (let ((p i64 (load i64 (i64->ptr ep) 32)))
         (store i64 (i64->ptr ep) 32 0)
         (store i64 (i64->ptr ep) 40 0)

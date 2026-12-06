@@ -1063,7 +1063,7 @@ func xaAcrUpbAcceptTableRoutines() any {
 			[]any{[]any{alSym("r"), alSym("i64")}, []any{alSym("a"), alSym("i64")}},
 			alSym("->"),
 			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
 			[]any{
 				alSym("let"),
 				[]any{
@@ -1241,7 +1241,7 @@ func xaAcrUpbAcceptTableRoutines() any {
 			[]any{[]any{alSym("r"), alSym("i64")}, []any{alSym("a"), alSym("i64")}},
 			alSym("->"),
 			nil,
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
 			[]any{
 				alSym("while"),
 				[]any{alSym("=="), 1, 1},
@@ -7033,7 +7033,7 @@ func xaAcrUpbSpillRoutines() any {
 			[]any{[]any{alSym("ep"), alSym("i64")}},
 			alSym("->"),
 			nil,
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
 			[]any{
 				alSym("let"),
 				[]any{

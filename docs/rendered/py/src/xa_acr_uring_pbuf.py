@@ -775,7 +775,7 @@ def xa_acr_upb_accept_table_routines():
             [[sym("r"), sym("i64")], [sym("a"), sym("i64")]],
             sym("->"),
             [sym("i64")],
-            [sym("attrs"), sym("noguard")],
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
             [
                 sym("let"),
                 [
@@ -893,7 +893,7 @@ def xa_acr_upb_accept_table_routines():
             [[sym("r"), sym("i64")], [sym("a"), sym("i64")]],
             sym("->"),
             None,
-            [sym("attrs"), sym("noguard")],
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
             [
                 sym("while"),
                 [sym("=="), 1, 1],
@@ -5017,7 +5017,7 @@ def xa_acr_upb_spill_routines():
             [[sym("ep"), sym("i64")]],
             sym("->"),
             None,
-            [sym("attrs"), sym("noguard")],
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
             [
                 sym("let"),
                 [[sym("p"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32]]],
