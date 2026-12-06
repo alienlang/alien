@@ -2,7 +2,9 @@
 ;;; 100% pure (--caps none --strict-types). Enforces closed HTML-only tag/attr allowlists, void and RCDATA
 ;;; rules, aw-* and DOM-property clobbering guards on both id and name, hardened URL validation (rejecting
 ;;; controls, backslashes, and protocol-relative //), strict RFC 8259 HJsonScript escaping, and manifest-only
-;;; HScriptBootstrap nonce injection.
+;;; HScriptBootstrap nonce injection. Every SafeHtml minting path (builder, HtmlNode tree, table page) records
+;;; private composition metadata (depth, doc root, form/interactive content, aw-* script ids, live root) that the
+;;; pre-seal html-sb-embed checks and the opaque send-safe SafeHtmlFragment conversion enforce.
 
 (module exp.web.html
   (export
@@ -11,6 +13,10 @@
     SafeHtml safehtml-bytes safehtml-part-count safehtml-push-part!
     SafeHtmlBuilder html-builder-new html-sb-open html-sb-attr html-sb-attr-url html-sb-attr-id html-sb-end-open
     html-sb-text html-sb-int html-sb-close html-sb-finish
+    HTML-MAX-BUILDER-BYTES html-builder-new-with-limit html-sb-finish-checked
+    html-sb-data html-sb-aria html-sb-bool html-sb-doctype html-sb-live-root-open html-sb-json-script
+    html-sb-bootstrap html-sb-open-class html-sb-leaf html-sb-embed html-sb-embed-checked
+    SafeHtmlFragment safehtml-to-fragment safehtml-fragment-bytes
     ScriptManifest make-scriptmanifest scriptmanifest-entries
     html-tag-allowed-p html-void-tag-p html-rcdata-tag-p html-attr-allowed-p html-url-attr-p
     html-bool-attr-p html-safe-suffix-p html-reserved-dom-id-p html-sanitize-user-id
@@ -36,12 +42,30 @@
     (tail-last str))
 
   ;; Opaque sealed HTML document minted ONLY by the closed HtmlNode/auto-escaped renderers in this module: either
-  ;; finished bytes (page nil) or a deferred table page whose parts are streamed by the serializer.
-  ;; make-safehtml and the raw/page accessors are intentionally unexported so no external module can forge HTML bytes.
+  ;; finished bytes (page nil) or a deferred table page whose parts are streamed by the serializer, plus private
+  ;; composition metadata: deepest element nesting, doctype/html/head/body at any depth, <form> and <a>/<button>
+  ;; presence, emitted aw-* JSON script ids (and whether one repeats) and the trusted #aw-live-root container.
+  ;; make-safehtml and every accessor are intentionally unexported so no external module can forge HTML bytes.
   (struct SafeHtml
     (raw str)
     (page (? (TablePage !pure)))
-    (parts i64))
+    (parts i64)
+    (max-depth i64)
+    (has-doc-root bool)
+    (contains-form bool)
+    (contains-interactive bool)
+    (script-ids (list str))
+    (has-dup-script-id bool)
+    (has-live-root bool))
+
+  ;; Opaque materialized stream patch: finished bytes only (zero closures, so ACR send-safe), minted exclusively by
+  ;; safehtml-to-fragment from a doc-root-free, live-root-free, duplicate-free SafeHtml of depth <= 128, <= 256 KiB.
+  (struct SafeHtmlFragment
+    (raw str)
+    (max-depth i64)
+    (contains-form bool)
+    (contains-interactive bool)
+    (script-ids (list str)))
 
   ;; Local ASCII lowercase helper (keeps exp.web.html dependency-free from exp.web.types).
   (def- html-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -182,10 +206,11 @@
           (json-id-loop s (fx+ i 1) n)
           nil))))
 
-  ;; True iff id matches the strict reserved HJsonScript id pattern ^aw-[a-z0-9_-]{1,60}$.
+  ;; True iff id matches the strict reserved HJsonScript id pattern ^aw-[a-z0-9_-]{1,60}$ and is not the trusted
+  ;; stream container id "aw-live-root" (shared by the tree renderer, the builder and html-sb-embed).
   (def- valid-json-script-id-p ((id str)) -> bool
     (let ((n (len id)))
-      (and (fx>= n 4) (fx<= n 63) (string-eq-at id 0 "aw-") (json-id-loop id 3 n))))
+      (and (fx>= n 4) (fx<= n 63) (string-eq-at id 0 "aw-") (json-id-loop id 3 n) (not (equal id "aw-live-root")))))
 
   ;; Verify CSP nonce bytes belong strictly to base64/base64url alphabet (16..128 bytes).
   (def- nonce-loop ((s str) (i i64) (n i64)) -> bool
@@ -456,9 +481,28 @@
             ((fx= cls 1) (push-attr-loop u 0 n 0 sb))
             (t (strbuf-push-str! sb u)))))))
 
-  ;; Escape text for HTML text context.
+  ;; True iff s[i..e) holds none of the 5 HTML specials (byte at a time).
+  (def- clean-bytes-p ((s str) (i i64) (e i64)) -> bool
+    (cond
+      ((fx>= i e) t)
+      ((html-special-p (byte s i)) nil)
+      (t (clean-bytes-p s (fx+ i 1) e))))
+
+  ;; True iff s[i..n) holds none of the 5 HTML specials: each whole 7-byte word is cleared by one SWAR test (a
+  ;; flagged word is rechecked bytewise because the word test also flags "#"), the last 0..6 bytes one by one.
+  (def- clean-text-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 7) n)
+       (if (or (fx= (swar-special (bytes-u56-at s i)) 0) (clean-bytes-p s i (fx+ i 7)))
+         (clean-text-loop s (fx+ i 7) n)
+         nil))
+      (t (clean-bytes-p s i n))))
+
+  ;; Escape text for HTML text context; text with no special byte is returned as s itself (zero copy).
   (def html-escape-text ((s str)) -> str
-    (strbuf-to-str (strbuf-push-html-text! (strbuf-new (len s)) s)))
+    (if (clean-text-loop s 0 (len s))
+      s
+      (strbuf-to-str (strbuf-push-html-text! (strbuf-new (len s)) s))))
 
   ;; Escape text for double-quoted HTML attribute context.
   (def html-escape-attr ((s str)) -> str
@@ -649,20 +693,122 @@
   (def html-render ((node HtmlNode)) -> str
     (html-render-with node (make-scriptmanifest (map)) ""))
 
-  ;; Render closed HtmlNode with manifest & CSP nonce into an unforgeable SafeHtml document.
+  ;; True iff s is an element of xs.
+  (def- str-member-p ((s str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) s) t)
+      (t (str-member-p s (cdr xs)))))
+
+  ;; Fold one emitted element (or script) at nesting level lvl into the packed tree metadata acc: bits 0..7 deepest
+  ;; level, bit 8 doc root (html/head/body), bit 9 <form>, bit 10 <a>/<button>, bit 11 JSON script (see meta-ids).
+  (def- mbits-elem ((acc i64) (tag sym) (lvl i64)) -> i64
+    (let ((d (if (fx> lvl (fxand acc 255)) lvl (fxand acc 255)))
+          (f (cond
+               ((or (eq tag 'html) (eq tag 'head) (eq tag 'body)) 256)
+               ((eq tag 'form) 512)
+               ((or (eq tag 'a) (eq tag 'button)) 1024)
+               (t 0))))
+      (fxor (fxor (fxand acc -256) f) d)))
+
+  ;; True iff the HScriptBootstrap asset aid would be emitted (manifest hit, local single-slash URL, valid nonce).
+  (def- bootstrap-ok-p ((mf ScriptManifest) (aid sym) (nonce str)) -> bool
+    (let ((src (get (scriptmanifest-entries mf) aid)))
+      (and (not (null src)) (local-single-slash-p src) (not (url-has-bad-byte-p src 0 (len src)))
+           (html-nonce-valid-p nonce))))
+
+  ;; True iff HJsonScript id/js would be emitted (valid reserved id and RFC 8259 payload).
+  (def- json-script-ok-p ((id str) (js str)) -> bool
+    (and (valid-json-script-id-p id) (car (json/json-parse js))))
+
+  ;; Packed metadata of a child list, mirroring render-kids! exactly (same depth budget and cut-off).
+  (def- meta-kids ((kids (list HtmlNode)) (mf ScriptManifest) (nonce str) (depth i64) (lvl i64) (acc i64)) -> i64
+    (if (or (null kids) (fx<= depth 0))
+      acc
+      (meta-kids (cdr kids) mf nonce depth lvl (meta-node (car kids) mf nonce depth lvl acc))))
+
+  ;; Packed metadata of one node, mirroring render-node!: only elements and scripts actually emitted count.
+  (def- meta-node ((node HtmlNode) (mf ScriptManifest) (nonce str) (depth i64) (lvl i64) (acc i64)) -> i64
+    (if (fx<= depth 0)
+      acc
+      (match node
+        ((HText _) acc)
+        ((HFrag ks) (meta-kids ks mf nonce (fx- depth 1) lvl acc))
+        ((HElem tag _ kids)
+         (cond
+           ((not (html-tag-allowed-p tag)) acc)
+           ((or (html-void-tag-p tag) (html-rcdata-tag-p tag)) (mbits-elem acc tag (fx+ lvl 1)))
+           (t (meta-kids kids mf nonce (fx- depth 1) (fx+ lvl 1) (mbits-elem acc tag (fx+ lvl 1))))))
+        ((HJsonScript id js)
+         (if (json-script-ok-p id js) (fxor (mbits-elem acc 'script (fx+ lvl 1)) 2048) acc))
+        ((HScriptBootstrap aid)
+         (if (bootstrap-ok-p mf aid nonce) (mbits-elem acc 'script (fx+ lvl 1)) acc)))))
+
+  ;; Emitted JSON script ids of a child list (newest first), mirroring render-kids!.
+  (def- ids-kids ((kids (list HtmlNode)) (depth i64) (acc (list str))) -> (list str)
+    (if (or (null kids) (fx<= depth 0))
+      acc
+      (ids-kids (cdr kids) depth (ids-node (car kids) depth acc))))
+
+  ;; Emitted JSON script ids of one node (run only when meta-node saw a JSON script).
+  (def- ids-node ((node HtmlNode) (depth i64) (acc (list str))) -> (list str)
+    (if (fx<= depth 0)
+      acc
+      (match node
+        ((HFrag ks) (ids-kids ks (fx- depth 1) acc))
+        ((HElem tag _ kids)
+         (if (and (html-tag-allowed-p tag) (not (html-void-tag-p tag)) (not (html-rcdata-tag-p tag)))
+           (ids-kids kids (fx- depth 1) acc)
+           acc))
+        ((HJsonScript id js) (if (json-script-ok-p id js) (cons id acc) acc))
+        (_ acc))))
+
+  ;; True iff some id occurs twice in xs.
+  (def- ids-dup-p ((xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((str-member-p (car xs) (cdr xs)) t)
+      (t (ids-dup-p (cdr xs)))))
+
+  ;; Render closed HtmlNode with manifest & CSP nonce into an unforgeable SafeHtml document whose metadata comes
+  ;; from walks that mirror the renderer, so tree-rendered documents obey the same embed checks as builder ones.
   (def html-render-safe-with ((node HtmlNode) (mf ScriptManifest) (nonce str)) -> SafeHtml
-    (make-safehtml (html-render-with node mf nonce) nil 1))
+    (let* ((m (meta-node node mf nonce 128 0 0))
+           (ids (if (fx= (fxand m 2048) 0) nil (reverse (ids-node node 128 nil)))))
+      (make-safehtml (html-render-with node mf nonce) nil 1 (fxand m 255) (not (fx= (fxand m 256) 0))
+        (not (fx= (fxand m 512) 0)) (not (fx= (fxand m 1024) 0)) ids (ids-dup-p ids) nil)))
 
   ;; Render closed HtmlNode with empty manifest into an unforgeable SafeHtml document.
   (def html-render-safe ((node HtmlNode)) -> SafeHtml
-    (make-safehtml (html-render node) nil 1))
+    (html-render-safe-with node (make-scriptmanifest (map)) ""))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Streaming SafeHtmlBuilder (no HtmlNode tree, same escaping and allowlists)
   ;; ---------------------------------------------------------------------------
 
+  ;; Hard cap on the bytes of one SafeHtmlBuilder document (16 MiB). Every builder state satisfies
+  ;; total-bytes + reserved-close-bytes <= cap, so completing and closing the open elements never exceeds it.
+  (def HTML-MAX-BUILDER-BYTES () -> i64 16777216)
+
+  ;; Builder metadata that changes only rarely (kept out of the per-operation builder record): byte cap, sticky
+  ;; byte-cap overflow flag, deepest nesting reached, doc root and live root flags, open <form> and <a>/<button>
+  ;; counts on the stack, sticky contains-form/contains-interactive flags and emitted aw-* script ids (newest first).
+  (struct ShbMeta
+    (max-bytes i64)
+    (overflowed bool)
+    (max-depth i64)
+    (has-doc-root bool)
+    (form-depth i64)
+    (interactive-depth i64)
+    (contains-form bool)
+    (contains-interactive bool)
+    (script-ids (list str))
+    (has-live-root bool))
+
   ;; Opaque streaming builder: reversed list of already-escaped chunks, open-element stack (innermost first), whether
-  ;; the innermost start tag still accepts attributes, nesting depth, and the depth of a dropped (disallowed) subtree.
+  ;; the innermost start tag still accepts attributes, nesting depth, the depth of a dropped (disallowed) subtree, a
+  ;; suppressed void tag awaiting its seal, emitted bytes, bytes reserved for the pending ">" plus every open non-void
+  ;; element's close tag, and the ShbMeta metadata.
   ;; Its constructor is unexported, so every chunk comes from this module's escapers and validated markup.
   (struct SafeHtmlBuilder
     (chunks (list str))
@@ -670,53 +816,140 @@
     (pending bool)
     (depth i64)
     (drop i64)
-    (ignored-void bool))
+    (ignored-void bool)
+    (total-bytes i64)
+    (reserved-close-bytes i64)
+    (meta ShbMeta))
 
-  ;; Fresh empty builder.
+  ;; Fresh empty builder whose byte cap is max-bytes clamped to 0..HTML-MAX-BUILDER-BYTES (small caps exercise the
+  ;; exact-cap behavior deterministically without 16 MiB documents).
+  (def html-builder-new-with-limit ((max-bytes i64)) -> SafeHtmlBuilder
+    (let ((cap (cond
+                 ((fx< max-bytes 0) 0)
+                 ((fx> max-bytes (HTML-MAX-BUILDER-BYTES)) (HTML-MAX-BUILDER-BYTES))
+                 (t max-bytes))))
+      (make-safehtmlbuilder nil nil nil 0 0 nil 0 0 (make-shbmeta cap nil 0 nil 0 0 nil nil nil nil))))
+
+  ;; Fresh empty builder with the default 16 MiB byte cap.
   (def html-builder-new () -> SafeHtmlBuilder
-    (make-safehtmlbuilder nil nil nil 0 0 nil))
+    (html-builder-new-with-limit (HTML-MAX-BUILDER-BYTES)))
+
+  ;; Rebuild b with new chunk/stack state and byte-count deltas, keeping its metadata.
+  (def- shb-set ((b SafeHtmlBuilder) (chunks (list str)) (stack (list sym)) (pending bool) (depth i64) (drop i64)
+                 (ivoid bool) (dbytes i64) (dres i64)) -> SafeHtmlBuilder
+    (make-safehtmlbuilder chunks stack pending depth drop ivoid (fx+ (safehtmlbuilder-total-bytes b) dbytes)
+      (fx+ (safehtmlbuilder-reserved-close-bytes b) dres) (safehtmlbuilder-meta b)))
+
+  ;; True iff b exceeded its byte cap at some point (sticky).
+  (def- shb-over-p ((b SafeHtmlBuilder)) -> bool
+    (shbmeta-overflowed (safehtmlbuilder-meta b)))
+
+  ;; True iff b has not overflowed and a write adding net bytes (new output plus new close reservations) keeps
+  ;; total-bytes + reserved-close-bytes within the cap. A pending ">" is already inside the reservation.
+  (def- shb-fits-p ((b SafeHtmlBuilder) (net i64)) -> bool
+    (let ((m (safehtmlbuilder-meta b)))
+      (and (not (shbmeta-overflowed m))
+           (fx<= (fx+ (fx+ (safehtmlbuilder-total-bytes b) (safehtmlbuilder-reserved-close-bytes b)) net)
+                 (shbmeta-max-bytes m)))))
+
+  ;; Mark b overflowed (sticky) leaving its chunks, stack and pending tag untouched.
+  (def- shb-overflow ((b SafeHtmlBuilder)) -> SafeHtmlBuilder
+    (if (shb-over-p b)
+      b
+      (safehtmlbuilder-with-meta b (shbmeta-with-overflowed (safehtmlbuilder-meta b) t))))
+
+  ;; Metadata with the deepest nesting raised to lvl (m itself when not deeper).
+  (def- shb-meta-deeper ((m ShbMeta) (lvl i64)) -> ShbMeta
+    (if (fx> lvl (shbmeta-max-depth m)) (shbmeta-with-max-depth m lvl) m))
 
   ;; Append one sealed chunk (internal only).
   (def- shb-emit ((b SafeHtmlBuilder) (s str)) -> SafeHtmlBuilder
-    (make-safehtmlbuilder (cons s (safehtmlbuilder-chunks b)) (safehtmlbuilder-stack b)
-      (safehtmlbuilder-pending b) (safehtmlbuilder-depth b) (safehtmlbuilder-drop b) nil))
+    (shb-set b (cons s (safehtmlbuilder-chunks b)) (safehtmlbuilder-stack b) (safehtmlbuilder-pending b)
+      (safehtmlbuilder-depth b) (safehtmlbuilder-drop b) nil (len s) 0))
 
-  ;; Close a pending start tag with ">"; a void element is complete at that point and leaves the stack.
+  ;; Close a pending start tag with ">" (moving its reserved byte into the output, a net-zero change); a void
+  ;; element is complete at that point and leaves the stack.
   (def- shb-seal ((b SafeHtmlBuilder)) -> SafeHtmlBuilder
-    (cond
-      ((safehtmlbuilder-ignored-void b)
-       (make-safehtmlbuilder (safehtmlbuilder-chunks b) (safehtmlbuilder-stack b) nil
-         (safehtmlbuilder-depth b) (safehtmlbuilder-drop b) nil))
-      ((not (safehtmlbuilder-pending b)) b)
-      ((html-void-tag-p (car (safehtmlbuilder-stack b)))
-       (make-safehtmlbuilder (cons ">" (safehtmlbuilder-chunks b)) (cdr (safehtmlbuilder-stack b)) nil
-         (fx- (safehtmlbuilder-depth b) 1) 0 nil))
-      (t
-       (make-safehtmlbuilder (cons ">" (safehtmlbuilder-chunks b)) (safehtmlbuilder-stack b) nil
-         (safehtmlbuilder-depth b) 0 nil))))
+    (let ((cs (safehtmlbuilder-chunks b))
+          (st (safehtmlbuilder-stack b))
+          (d (safehtmlbuilder-depth b)))
+      (cond
+        ((safehtmlbuilder-ignored-void b) (shb-set b cs st nil d (safehtmlbuilder-drop b) nil 0 0))
+        ((not (safehtmlbuilder-pending b)) b)
+        ((html-void-tag-p (car st)) (shb-set b (cons ">" cs) (cdr st) nil (fx- d 1) 0 nil 1 -1))
+        (t (shb-set b (cons ">" cs) st nil d 0 nil 1 -1)))))
 
   ;; Track skipped elements; a skipped void tag can be sealed but never adds a subtree level.
   (def- shb-drop ((b SafeHtmlBuilder) (delta i64) (ignored-void bool)) -> SafeHtmlBuilder
-    (make-safehtmlbuilder (safehtmlbuilder-chunks b) (safehtmlbuilder-stack b) nil
-      (safehtmlbuilder-depth b) (fx+ (safehtmlbuilder-drop b) delta) ignored-void))
+    (shb-set b (safehtmlbuilder-chunks b) (safehtmlbuilder-stack b) nil (safehtmlbuilder-depth b)
+      (fx+ (safehtmlbuilder-drop b) delta) ignored-void 0 0))
 
-  ;; Open an element unless its subtree is excluded by the tag, RCDATA or depth rules.
+  ;; Metadata after opening tag at nesting d: deepest nesting, doc root for html/head/body, open <form> and
+  ;; <a>/<button> counts with their sticky contains flags (m itself for an ordinary element that is not deeper).
+  (def- shb-meta-open ((m ShbMeta) (tag sym) (d i64)) -> ShbMeta
+    (let ((root (or (eq tag 'html) (eq tag 'head) (eq tag 'body)))
+          (form (eq tag 'form))
+          (inter (or (eq tag 'a) (eq tag 'button))))
+      (if (and (fx<= d (shbmeta-max-depth m)) (not root) (not form) (not inter))
+        m
+        (make-shbmeta (shbmeta-max-bytes m) (shbmeta-overflowed m) (if (fx> d (shbmeta-max-depth m)) d (shbmeta-max-depth m))
+          (or (shbmeta-has-doc-root m) root) (if form (fx+ (shbmeta-form-depth m) 1) (shbmeta-form-depth m))
+          (if inter (fx+ (shbmeta-interactive-depth m) 1) (shbmeta-interactive-depth m))
+          (or (shbmeta-contains-form m) form) (or (shbmeta-contains-interactive m) inter) (shbmeta-script-ids m)
+          (shbmeta-has-live-root m)))))
+
+  ;; Metadata after closing tag: one fewer open <form> or <a>/<button>.
+  (def- shb-meta-close ((m ShbMeta) (tag sym)) -> ShbMeta
+    (cond
+      ((eq tag 'form) (shbmeta-with-form-depth m (fx- (shbmeta-form-depth m) 1)))
+      ((or (eq tag 'a) (eq tag 'button)) (shbmeta-with-interactive-depth m (fx- (shbmeta-interactive-depth m) 1)))
+      (t m)))
+
+  ;; True iff the innermost open element is RCDATA (<title>, <textarea>).
+  (def- rcdata-top-p ((st (list sym))) -> bool
+    (and (pairp st) (html-rcdata-tag-p (car st))))
+
+  ;; Open an element unless its subtree is excluded by the tag, RCDATA or depth rules. Its start tag, pending ">"
+  ;; and (non-void) close tag must fit the byte cap; otherwise b only becomes overflowed.
   (def html-sb-open ((b SafeHtmlBuilder) (tag sym)) -> SafeHtmlBuilder
-    (let* ((b1 (shb-seal b))
-           (st (safehtmlbuilder-stack b1)))
-      (if (or (fx> (safehtmlbuilder-drop b1) 0)
-              (not (html-tag-allowed-p tag))
-              (and (pairp st) (html-rcdata-tag-p (car st)))
-              (fx>= (safehtmlbuilder-depth b1) 128))
-        (if (html-void-tag-p tag) (shb-drop b1 0 t) (shb-drop b1 1 nil))
-        (make-safehtmlbuilder (cons (cat "<" (lower-name tag)) (safehtmlbuilder-chunks b1)) (cons tag st) t
-          (fx+ (safehtmlbuilder-depth b1) 1) 0 nil))))
-
-  ;; Emit one attribute on the pending start tag with exactly the HtmlNode attribute rules (dropped otherwise).
-  (def- shb-attr ((b SafeHtmlBuilder) (a HtmlAttr)) -> SafeHtmlBuilder
-    (if (or (fx> (safehtmlbuilder-drop b) 0) (not (safehtmlbuilder-pending b)))
+    (if (shb-over-p b)
       b
-      (shb-emit b (strbuf-to-str (render-attr! (car (safehtmlbuilder-stack b)) a (strbuf-new 32))))))
+      (let* ((b1 (shb-seal b))
+             (st (safehtmlbuilder-stack b1))
+             (void (html-void-tag-p tag)))
+        (if (or (fx> (safehtmlbuilder-drop b1) 0)
+                (not (html-tag-allowed-p tag))
+                (rcdata-top-p st)
+                (fx>= (safehtmlbuilder-depth b1) 128))
+          (if void (shb-drop b1 0 t) (shb-drop b1 1 nil))
+          (let* ((nm (lower-name tag))
+                 (n (len nm))
+                 (close (if void 0 (fx+ 3 n)))
+                 (d (fx+ (safehtmlbuilder-depth b1) 1)))
+            (if (not (shb-fits-p b (fx+ (fx+ n 2) close)))
+              (shb-overflow b)
+              (make-safehtmlbuilder (cons (cat "<" nm) (safehtmlbuilder-chunks b1)) (cons tag st) t d 0 nil
+                (fx+ (safehtmlbuilder-total-bytes b1) (fx+ n 1))
+                (fx+ (safehtmlbuilder-reserved-close-bytes b1) (fx+ close 1))
+                (shb-meta-open (safehtmlbuilder-meta b1) tag d))))))))
+
+  ;; Emit one attribute on the pending start tag with exactly the HtmlNode attribute rules (dropped otherwise); an
+  ;; attribute that does not fit the byte cap overflows the builder.
+  (def- shb-attr ((b SafeHtmlBuilder) (a HtmlAttr)) -> SafeHtmlBuilder
+    (if (or (fx> (safehtmlbuilder-drop b) 0) (not (safehtmlbuilder-pending b)) (shb-over-p b))
+      b
+      (let ((s (strbuf-to-str (render-attr! (car (safehtmlbuilder-stack b)) a (strbuf-new 32)))))
+        (cond
+          ((fx= (len s) 0) b)
+          ((shb-fits-p b (len s)) (shb-emit b s))
+          (t (shb-overflow b))))))
+
+  ;; data-*/aria-*/boolean attribute: shb-attr, additionally refused where tag-attr-ok-p restricts the tag's
+  ;; attributes (<meta>, <link>), using kind as the attribute class.
+  (def- shb-attr-tagged ((b SafeHtmlBuilder) (kind sym) (a HtmlAttr)) -> SafeHtmlBuilder
+    (if (and (safehtmlbuilder-pending b) (not (tag-attr-ok-p (car (safehtmlbuilder-stack b)) kind "")))
+      b
+      (shb-attr b a)))
 
   ;; Plain attribute (AAttr rules: allowlist, <meta>/<link> limits, "u-" prefix on id/name, attribute escaping).
   (def html-sb-attr ((b SafeHtmlBuilder) (name sym) (val str)) -> SafeHtmlBuilder
@@ -730,25 +963,44 @@
   (def html-sb-attr-id ((b SafeHtmlBuilder) (id str)) -> SafeHtmlBuilder
     (shb-attr b (AAttr 'id id)))
 
-  ;; Finish a start tag. Seal void tags with this or close before closing the enclosing element.
+  ;; data-<suffix> attribute (AData rules: 1..64 lowercase [a-z0-9-] suffix, attribute-escaped value).
+  (def html-sb-data ((b SafeHtmlBuilder) (suffix str) (val str)) -> SafeHtmlBuilder
+    (shb-attr-tagged b 'data (AData suffix val)))
+
+  ;; aria-<suffix> attribute (AAria rules: 1..64 lowercase [a-z0-9-] suffix, attribute-escaped value).
+  (def html-sb-aria ((b SafeHtmlBuilder) (suffix str) (val str)) -> SafeHtmlBuilder
+    (shb-attr-tagged b 'aria (AAria suffix val)))
+
+  ;; Allowlisted boolean attribute, emitted bare when on is true (ABool rules).
+  (def html-sb-bool ((b SafeHtmlBuilder) (name sym) (on bool)) -> SafeHtmlBuilder
+    (shb-attr-tagged b name (ABool name on)))
+
+  ;; Finish a start tag. Seal void tags with this or close before closing the enclosing element. Always runs,
+  ;; even on an overflowed builder (the ">" is reserved).
   (def html-sb-end-open ((b SafeHtmlBuilder)) -> SafeHtmlBuilder
     (shb-seal b))
 
-  ;; Match the tree renderer: RCDATA text is part of its parent even at the depth bound.
+  ;; Match the tree renderer: RCDATA text is part of its parent even at the depth bound. Text that does not fit the
+  ;; byte cap overflows the builder without sealing.
   (def html-sb-text ((b SafeHtmlBuilder) (s str)) -> SafeHtmlBuilder
     (let* ((b1 (shb-seal b))
            (st (safehtmlbuilder-stack b1)))
-      (if (or (fx> (safehtmlbuilder-drop b1) 0)
-              (and (fx>= (safehtmlbuilder-depth b1) 128) (not (and (pairp st) (html-rcdata-tag-p (car st))))))
-        b1
-        (shb-emit b1 (html-escape-text s)))))
+      (cond
+        ((shb-over-p b) b)
+        ((or (fx> (safehtmlbuilder-drop b1) 0)
+             (and (fx>= (safehtmlbuilder-depth b1) 128) (not (rcdata-top-p st))))
+         b1)
+        (t
+         (let ((e (html-escape-text s)))
+           (if (shb-fits-p b (len e)) (shb-emit b1 e) (shb-overflow b)))))))
 
   ;; Append the decimal digits of an integer.
   (def html-sb-int ((b SafeHtmlBuilder) (i i64)) -> SafeHtmlBuilder
     (html-sb-text b (str i)))
 
-  ;; Close the innermost element. If a void start tag is still pending (even if suppressed),
-  ;; this call only seals it. A close with no open element or pending tag does nothing.
+  ;; Close the innermost element. If a void start tag is still pending (even if suppressed), this call only seals
+  ;; it. A close with no open element or pending tag does nothing. Always runs, even on an overflowed builder: the
+  ;; close tag was reserved when the element opened.
   (def html-sb-close ((b SafeHtmlBuilder)) -> SafeHtmlBuilder
     (cond
       ((safehtmlbuilder-ignored-void b) (shb-seal b))
@@ -759,14 +1011,213 @@
               (st (safehtmlbuilder-stack b1)))
          (if (null st)
            b1
-           (make-safehtmlbuilder (cons (cat "</" (lower-name (car st)) ">") (safehtmlbuilder-chunks b1)) (cdr st) nil
-             (fx- (safehtmlbuilder-depth b1) 1) 0 nil))))))
+           (let ((c (cat "</" (lower-name (car st)) ">")))
+             (make-safehtmlbuilder (cons c (safehtmlbuilder-chunks b1)) (cdr st) nil (fx- (safehtmlbuilder-depth b1) 1)
+               0 nil (fx+ (safehtmlbuilder-total-bytes b1) (len c)) (fx- (safehtmlbuilder-reserved-close-bytes b1) (len c))
+               (shb-meta-close (safehtmlbuilder-meta b1) (car st)))))))))
 
-  ;; Close every open element and seal the document into an unforgeable SafeHtml.
-  (def html-sb-finish ((b SafeHtmlBuilder)) -> SafeHtml
+  ;; Open-class shorthand: html-sb-open plus a class attribute under tag-attr-ok-p (never on <meta>/<link>).
+  (def html-sb-open-class ((b SafeHtmlBuilder) (tag sym) (cls str)) -> SafeHtmlBuilder
+    (html-sb-attr (html-sb-open b tag) 'class cls))
+
+  ;; Void-safe leaf element: a void tag is only opened and sealed (text ignored, the parent never closed); any other
+  ;; tag gets escaped text and its close. An open refused by the byte cap emits and closes nothing.
+  (def html-sb-leaf ((b SafeHtmlBuilder) (tag sym) (text str)) -> SafeHtmlBuilder
+    (let ((b1 (html-sb-open b tag)))
+      (cond
+        ((shb-over-p b1) b1)
+        ((html-void-tag-p tag) (html-sb-end-open b1))
+        (t (html-sb-close (html-sb-text b1 text))))))
+
+  ;; True iff sealing b would complete a pending void start tag (popping it off the stack).
+  (def- shb-pending-void-p ((b SafeHtmlBuilder)) -> bool
+    (and (safehtmlbuilder-pending b) (html-void-tag-p (car (safehtmlbuilder-stack b)))))
+
+  ;; Nesting depth after sealing b, computed without sealing.
+  (def- shb-eff-depth ((b SafeHtmlBuilder)) -> i64
+    (if (shb-pending-void-p b) (fx- (safehtmlbuilder-depth b) 1) (safehtmlbuilder-depth b)))
+
+  ;; Open-element stack after sealing b, computed without sealing.
+  (def- shb-eff-stack ((b SafeHtmlBuilder)) -> (list sym)
+    (if (shb-pending-void-p b) (cdr (safehtmlbuilder-stack b)) (safehtmlbuilder-stack b)))
+
+  ;; True iff a complete block (script, live root) may start at b: not overflowed, outside dropped subtrees, at an
+  ;; effective depth below 128 and not inside an RCDATA element.
+  (def- shb-block-ok-p ((b SafeHtmlBuilder)) -> bool
+    (and (not (shb-over-p b))
+         (fx= (safehtmlbuilder-drop b) 0)
+         (fx< (shb-eff-depth b) 128)
+         (not (rcdata-top-p (shb-eff-stack b)))))
+
+  ;; Seal b, then append the complete markup s whose deepest element sits at nesting lvl, with new metadata m.
+  (def- shb-emit-block ((b SafeHtmlBuilder) (s str) (lvl i64) (m ShbMeta)) -> SafeHtmlBuilder
+    (let ((b1 (shb-seal b)))
+      (make-safehtmlbuilder (cons s (safehtmlbuilder-chunks b1)) (safehtmlbuilder-stack b1) nil
+        (safehtmlbuilder-depth b1) 0 nil (fx+ (safehtmlbuilder-total-bytes b1) (len s))
+        (safehtmlbuilder-reserved-close-bytes b1) (shb-meta-deeper m lvl))))
+
+  ;; Emit "<!doctype html>" as the very first bytes of an empty top-level document (no-op otherwise).
+  (def html-sb-doctype ((b SafeHtmlBuilder)) -> SafeHtmlBuilder
+    (let ((m (safehtmlbuilder-meta b)))
+      (cond
+        ((or (shb-over-p b) (fx> (safehtmlbuilder-drop b) 0) (pairp (safehtmlbuilder-stack b))
+             (fx> (safehtmlbuilder-total-bytes b) 0) (shbmeta-has-doc-root m) (safehtmlbuilder-pending b)
+             (safehtmlbuilder-ignored-void b))
+         b)
+        ((shb-fits-p b 15) (shb-emit-block b "<!doctype html>" 0 (shbmeta-with-has-doc-root m t)))
+        (t (shb-overflow b)))))
+
+  ;; Open the trusted stream container <div id="aw-live-root"> (at most once per document; closed by html-sb-close).
+  ;; All checks run before sealing; 23 output bytes plus the 6-byte reserved "</div>" must fit the cap.
+  (def html-sb-live-root-open ((b SafeHtmlBuilder)) -> SafeHtmlBuilder
+    (let ((m (safehtmlbuilder-meta b)))
+      (cond
+        ((or (not (shb-block-ok-p b)) (shbmeta-has-live-root m)) b)
+        ((not (shb-fits-p b 29)) (shb-overflow b))
+        (t
+         (let* ((b1 (shb-seal b))
+                (d (fx+ (safehtmlbuilder-depth b1) 1)))
+           (make-safehtmlbuilder (cons "<div id=\"aw-live-root\">" (safehtmlbuilder-chunks b1))
+             (cons 'div (safehtmlbuilder-stack b1)) nil d 0 nil (fx+ (safehtmlbuilder-total-bytes b1) 23)
+             (fx+ (safehtmlbuilder-reserved-close-bytes b1) 6) (shb-meta-deeper (shbmeta-with-has-live-root m t) d)))))))
+
+  ;; Emit <script type="application/json" id="aw-..."> with the HJsonScript rules (valid reserved id other than
+  ;; aw-live-root, not already emitted, RFC 8259 payload). Refusals are no-ops; a byte-cap miss overflows.
+  (def html-sb-json-script ((b SafeHtmlBuilder) (id str) (json-str str)) -> SafeHtmlBuilder
+    (let ((m (safehtmlbuilder-meta b)))
+      (if (or (not (shb-block-ok-p b)) (not (valid-json-script-id-p id)) (str-member-p id (shbmeta-script-ids m)))
+        b
+        (match (html-escape-json-script json-str)
+          ((res/Err _) b)
+          ((res/Ok safe-js)
+           (let ((s (cat "<script type=\"application/json\" id=\"" id "\">" safe-js "</script>")))
+             (if (shb-fits-p b (len s))
+               (shb-emit-block b s (fx+ (shb-eff-depth b) 1)
+                 (shbmeta-with-script-ids m (cons id (shbmeta-script-ids m))))
+               (shb-overflow b))))))))
+
+  ;; Emit the manifest-only classic bootstrap <script src nonce defer> with the HScriptBootstrap rules (manifest hit
+  ;; with a local single-slash URL and a valid CSP nonce). Refusals are no-ops; a byte-cap miss overflows.
+  (def html-sb-bootstrap ((b SafeHtmlBuilder) (mf ScriptManifest) (asset-id sym) (nonce str)) -> SafeHtmlBuilder
+    (let ((src (get (scriptmanifest-entries mf) asset-id)))
+      (if (and (shb-block-ok-p b)
+               (not (null src))
+               (local-single-slash-p src)
+               (not (url-has-bad-byte-p src 0 (len src)))
+               (html-nonce-valid-p nonce))
+        (let ((s (cat "<script src=\"" (html-escape-attr src) "\" nonce=\"" nonce "\" defer></script>")))
+          (if (shb-fits-p b (len s))
+            (shb-emit-block b s (fx+ (shb-eff-depth b) 1) (safehtmlbuilder-meta b))
+            (shb-overflow b)))
+        b)))
+
+  ;; True iff some id in xs is also in ys.
+  (def- ids-collide-p ((xs (list str)) (ys (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((str-member-p (car xs) ys) t)
+      (t (ids-collide-p (cdr xs) ys))))
+
+  ;; Push every element of xs (in order) onto ys, so ys stays newest first.
+  (def- prepend-ids ((xs (list str)) (ys (list str))) -> (list str)
+    (if (null xs) ys (prepend-ids (cdr xs) (cons (car xs) ys))))
+
+  ;; Structural reason embedding frag at b is refused ("" when allowed), evaluated on the post-seal state of b
+  ;; without sealing it, so a refusal never consumes a pending void tag.
+  (def- embed-refusal ((b SafeHtmlBuilder) (frag SafeHtml)) -> str
+    (let* ((m (safehtmlbuilder-meta b))
+           (ed (shb-eff-depth b))
+           (es (shb-eff-stack b)))
+      (cond
+        ((shb-over-p b) "html-embed: builder overflowed")
+        ((fx> (safehtmlbuilder-drop b) 0) "html-embed: inside a dropped subtree")
+        ((or (fx>= ed 128) (fx> (fx+ ed (safehtml-max-depth frag)) 128)) "html-embed: depth limit")
+        ((rcdata-top-p es) "html-embed: inside an RCDATA element")
+        ((not (null (safehtml-page frag))) "html-embed: deferred table page")
+        ((safehtml-has-dup-script-id frag) "html-embed: duplicate script id in fragment")
+        ((and (safehtml-has-live-root frag) (shbmeta-has-live-root m)) "html-embed: second live root")
+        ((and (safehtml-has-doc-root frag)
+              (or (pairp es) (fx> (safehtmlbuilder-total-bytes b) 0) (shbmeta-has-doc-root m)))
+         "html-embed: document root inside a document")
+        ((and (safehtml-contains-form frag) (fx> (shbmeta-form-depth m) 0)) "html-embed: nested form")
+        ((and (safehtml-contains-interactive frag) (fx> (shbmeta-interactive-depth m) 0))
+         "html-embed: nested interactive element")
+        ((ids-collide-p (safehtml-script-ids frag) (shbmeta-script-ids m)) "html-embed: script id collision")
+        (t ""))))
+
+  ;; Seal b and append the pre-sealed bytes of frag, merging its metadata.
+  (def- shb-embed-apply ((b SafeHtmlBuilder) (frag SafeHtml)) -> SafeHtmlBuilder
+    (let ((m (safehtmlbuilder-meta b)))
+      (shb-emit-block b (safehtml-raw frag) (fx+ (shb-eff-depth b) (safehtml-max-depth frag))
+        (make-shbmeta (shbmeta-max-bytes m) nil (shbmeta-max-depth m) (or (shbmeta-has-doc-root m) (safehtml-has-doc-root frag))
+          (shbmeta-form-depth m) (shbmeta-interactive-depth m)
+          (or (shbmeta-contains-form m) (safehtml-contains-form frag))
+          (or (shbmeta-contains-interactive m) (safehtml-contains-interactive frag))
+          (prepend-ids (safehtml-script-ids frag) (shbmeta-script-ids m))
+          (or (shbmeta-has-live-root m) (safehtml-has-live-root frag))))))
+
+  ;; Embed a pre-sealed SafeHtml. A structural refusal (see embed-refusal) returns b unchanged; bytes beyond the cap
+  ;; make b overflowed (sticky) without sealing or emitting.
+  (def html-sb-embed ((b SafeHtmlBuilder) (frag SafeHtml)) -> SafeHtmlBuilder
+    (cond
+      ((not (equal (embed-refusal b frag) "")) b)
+      ((shb-fits-p b (len (safehtml-raw frag))) (shb-embed-apply b frag))
+      (t (shb-overflow b))))
+
+  ;; Checked html-sb-embed: Err with the refusal reason, or Err "html-builder: byte limit exceeded" when frag does
+  ;; not fit the cap (callers should abandon the document; html-sb-embed records the overflow instead).
+  (def html-sb-embed-checked ((b SafeHtmlBuilder) (frag SafeHtml)) -> (res/Result SafeHtmlBuilder str)
+    (let ((why (embed-refusal b frag)))
+      (cond
+        ((not (equal why "")) (res/Err why))
+        ((shb-fits-p b (len (safehtml-raw frag))) (res/Ok (shb-embed-apply b frag)))
+        (t (res/Err "html-builder: byte limit exceeded")))))
+
+  ;; Close every open element (always within the cap: their close tags are reserved).
+  (def- shb-close-all ((b SafeHtmlBuilder)) -> SafeHtmlBuilder
     (if (or (fx> (safehtmlbuilder-drop b) 0) (pairp (safehtmlbuilder-stack b)))
-      (html-sb-finish (html-sb-close b))
-      (make-safehtml (string-join (reverse (safehtmlbuilder-chunks b)) "") nil 1)))
+      (shb-close-all (html-sb-close b))
+      b))
+
+  ;; Append chunks in order to sb.
+  (def- push-chunks! ((sb !strbuf) (cs (list str))) -> !strbuf
+    (if (null cs) sb (push-chunks! (strbuf-push-str! sb (car cs)) (cdr cs))))
+
+  ;; Seal a fully closed builder: one exact-capacity buffer receives every chunk; metadata is carried over.
+  (def- shb-seal-doc ((b SafeHtmlBuilder)) -> SafeHtml
+    (let ((m (safehtmlbuilder-meta b))
+          ((sb !strbuf) (strbuf-new (safehtmlbuilder-total-bytes b))))
+      (make-safehtml (strbuf-to-str (push-chunks! sb (reverse (safehtmlbuilder-chunks b)))) nil 1
+        (shbmeta-max-depth m) (shbmeta-has-doc-root m) (shbmeta-contains-form m)
+        (shbmeta-contains-interactive m) (reverse (shbmeta-script-ids m)) nil (shbmeta-has-live-root m))))
+
+  ;; Close every open element and seal the document into an unforgeable SafeHtml (the empty document if the builder
+  ;; overflowed its byte cap).
+  (def html-sb-finish ((b SafeHtmlBuilder)) -> SafeHtml
+    (let ((c (shb-close-all b)))
+      (if (shb-over-p c) (make-safehtml "" nil 1 0 nil nil nil nil nil nil) (shb-seal-doc c))))
+
+  ;; html-sb-finish that reports an overflowed builder as Err instead of the empty document.
+  (def html-sb-finish-checked ((b SafeHtmlBuilder)) -> (res/Result SafeHtml str)
+    (let ((c (shb-close-all b)))
+      (if (shb-over-p c) (res/Err "html-builder: byte limit exceeded") (res/Ok (shb-seal-doc c)))))
+
+  ;; Materialize doc as an opaque send-safe stream fragment, refusing deferred table pages, document roots,
+  ;; duplicate aw-* script ids, the live root container, depth > 128 and more than 256 KiB of bytes.
+  (def safehtml-to-fragment ((doc SafeHtml)) -> (res/Result SafeHtmlFragment str)
+    (cond
+      ((not (null (safehtml-page doc))) (res/Err "html-fragment: deferred table page"))
+      ((safehtml-has-doc-root doc) (res/Err "html-fragment: document root"))
+      ((safehtml-has-dup-script-id doc) (res/Err "html-fragment: duplicate script id"))
+      ((safehtml-has-live-root doc) (res/Err "html-fragment: live root container"))
+      ((fx> (safehtml-max-depth doc) 128) (res/Err "html-fragment: depth limit"))
+      ((fx> (len (safehtml-raw doc)) 262144) (res/Err "html-fragment: larger than 256 KiB"))
+      (t (res/Ok (make-safehtmlfragment (safehtml-raw doc) (safehtml-max-depth doc) (safehtml-contains-form doc)
+                   (safehtml-contains-interactive doc) (safehtml-script-ids doc))))))
+
+  ;; The finished bytes of a stream fragment.
+  (def safehtml-fragment-bytes ((f SafeHtmlFragment)) -> str
+    (safehtmlfragment-raw f))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Direct-Streaming Auto-Escaped Table Page
@@ -842,7 +1293,8 @@
         (strbuf-to-str (push-parts-loop (strbuf-new (table-page-cap tp)) doc 0 (safehtml-parts doc))))))
 
   ;; Mint an auto-escaped HTML5 table document (zero HtmlNode allocations; title, names and link text are
-  ;; HTML-escaped, every href goes through the URL gate). Rows are rendered when the document is serialized.
+  ;; HTML-escaped, every href goes through the URL gate). Rows are rendered when the document is serialized. Its
+  ;; fixed metadata: html/body/table/tbody/tr/td/a nesting of 7, a document root and <a> links, no form or scripts.
   (def html-render-table-page-safe ((title str) (base i64) (count i64)
                                     (name-fn (fn (i64) str !pure)) (url-fn (fn (i64) str !pure))
                                     (link-text str)) -> SafeHtml
@@ -851,7 +1303,7 @@
            (tail-mid (cat tail-last "<tr><td>"))
            (rows (if (fx> count 0) count 0)))
       (make-safehtml "" (make-tablepage title base rows name-fn url-fn tail-mid tail-last)
-        (fx+ (fx/ (fx+ rows 3) 4) 2))))
+        (fx+ (fx/ (fx+ rows 3) 4) 2) 7 t nil t nil nil nil)))
 
   ;; Validate a dynamic DOM patch SetAttr operation using the exact same tag, URL, and "u-" ID prefix rules as SSR.
   (def html-patch-attr-ok-p ((tag sym) (attr str) (val str)) -> bool
