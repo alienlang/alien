@@ -1,0 +1,184 @@
+;;; Benchmark-only worker account and one-for-one ACR supervision adapters.
+(module density_acr_workers
+  (export measure-density measure-storm)
+  (import acr_supervisor :as sup)
+  (import exp.str :as s)
+
+  ;; Reject incomplete or duplicate barrier events rather than reporting partial timings.
+  (def- check ((condition bool) (message str)) -> nil
+    (if condition nil (error message)))
+
+  ;; Qualify the mailbox grant by worker ID and generation, never reusing an old grant.
+  (def- grant ((id i64) (gen i64)) -> i64
+    (fx+ (fxshl gen 10) (fx+ id 1)))
+
+  ;; Tag each sweep above the grant bits so a late or duplicate reply can't satisfy another wave.
+  (def- token ((cap i64) (phase i64)) -> i64
+    (fx+ cap (fxshl phase 12)))
+
+  ;; Keep the installed grant in actor-local state and answer only on the fixed return route.
+  (def- listen ((owner pid) (cap i64)) -> nil !actors
+    (let ((msg (recv)))
+      (cond ((eq msg 'stop) (send owner (token cap 6)) nil)
+            ((not (fixnump msg)) (error "invalid worker message"))
+            ((fx= msg (fx- 0 cap)) (error "injected domain fault"))
+            (t (send owner (if (and (fx> msg 4095) (fx= (fxand msg 4095) cap)) msg
+                            (fx- 0 (token cap (fxshr msg 12)))))
+               (listen owner cap)))))
+
+  ;; A restarted actor blocks until the coordinator installs its new grant.
+  (def- worker ((owner pid) (id i64)) -> nil !actors
+    (let ((cap (grant id (recv))))
+      (send owner cap)
+      (listen owner cap)))
+
+  ;; Start each direct worker exactly once, retaining its private mailbox handle.
+  (def- launch ((owner pid) (handles (map i64 pid)) (i i64) (n i64)) -> (map i64 pid) !actors
+    (if (fx= i n) handles
+      (let ((p (spawn worker (list owner i))))
+        (send p 1)
+        (launch owner (put handles i p) (fx+ i 1) n))))
+
+  ;; Enqueue a wave before draining. Negative injects a fault; zero shuts down direct workers.
+  (def- dispatch ((handles (map i64 pid)) (lo i64) (hi i64) (gen i64) (phase i64)) -> nil !actors
+    (if (fx= lo hi) nil
+      (let ((cap (grant lo gen)))
+        (send (get handles lo) (cond ((fx< phase 0) (fx- 0 cap))
+                                    ((fx= phase 0) 'stop)
+                                    (t (token cap phase))))
+        (dispatch handles (fx+ lo 1) hi gen phase))))
+
+  ;; During storms, leave other waves' replies and supervisor messages queued.
+  (def- wave-reply ((low i64) (high i64) (sign i64) (selective bool)) -> i64 !actors
+    (if selective
+      (recv-match
+        (x :when (and (fixnump x) (fx>= (fx* x sign) low) (fx< (fx* x sign) high)) (fx* x sign))
+        ((list 'sup-max-restarts _ _ _) (error "supervisor restart budget exhausted"))
+        ((list 'child-done _ _) (error "supervised worker stopped during a reply wave"))
+        ((:after 15000) (error "missing worker reply")))
+      (fx* (recv) sign)))
+
+  ;; Track exact endpoint and wave membership, not just an aggregate sum.
+  (def- collect-wave ((seen !i64-vec) (lo i64) (hi i64) (base i64) (left i64) (sign i64) (selective bool)) -> nil !actors
+    (if (fx= left 0) nil
+      (let ((id (fx- (wave-reply (fx+ base lo) (fx+ base hi) sign selective) base)))
+        (check (and (fx>= id lo) (fx< id hi) (fx= (i64-vec-ref seen id) 0)) "bad or duplicate worker reply")
+        (collect-wave (i64-vec-set seen id 1) lo hi base (fx- left 1) sign selective))))
+
+  ;; The density mailbox has no supervisor notices and can take the direct recv path.
+  (def- receive-wave ((seen !i64-vec) (lo i64) (hi i64) (base i64)) -> nil !actors
+    (collect-wave seen lo hi base (fx- hi lo) 1 nil))
+
+  ;; Every storm phase leaves supervisor notices queued and accepts only its signed token range.
+  (def- receive-storm-wave ((lo i64) (hi i64) (base i64) (sign i64)) -> nil !actors
+    (collect-wave (i64-vec-make 1000 0) lo hi base (fx- hi lo) sign t))
+
+  ;; Find the exact rollup metric; Pss_Anon and Shared_* are not substitutes for Pss.
+  (def- rollup-kib ((lines (list str)) (key str)) -> i64
+    (if (null lines) (error (cat "missing smaps_rollup metric " key))
+      (let ((parts (s/split-ws (car lines))))
+        (if (and (fx= (length parts) 3) (equal (car parts) key) (equal (nth 2 parts) "kB"))
+          (let ((value (s/parse-pos-int (cadr parts))))
+            (if value value (error (cat "invalid smaps_rollup metric " key))))
+          (rollup-kib (cdr lines) key)))))
+
+  ;; Read physical footprint while all 1,000 actors remain live and blocked on their mailboxes.
+  (def- live-memory () -> (pair i64 i64) !fs-ro
+    (let ((rows (s/split-lines (read-file "/proc/self/smaps_rollup"))))
+      (cons (rollup-kib rows "Pss:") (rollup-kib rows "Rss:"))))
+
+  ;; Launch to barrier, warm one complete round-trip sweep, and measure one further sweep.
+  (def measure-density () -> str (!actors !io !fs-ro)
+    (let* ((start (sys-time-ns))
+           (handles (launch (self) (map) 0 1000)))
+      (receive-wave (i64-vec-make 1000 0) 0 1000 (grant 0 1))
+      (let* ((launch-ns (fx- (sys-time-ns) start)) (memory (live-memory)))
+        (dispatch handles 0 1000 1 1)
+        (receive-wave (i64-vec-make 1000 0) 0 1000 (token (grant 0 1) 1))
+        (let* (((seen !i64-vec) (i64-vec-make 1000 0))
+               (ping-start (sys-time-ns)))
+          (dispatch handles 0 1000 1 2)
+          (receive-wave seen 0 1000 (token (grant 0 1) 2))
+          (let* ((ping-ns (fx- (sys-time-ns) ping-start)) (p (str (car memory))) (r (str (cdr memory))))
+            (cat (str launch-ns) " " (str ping-ns) " " p " " r " " p " " r " 0"))))))
+
+  ;; Expose a uniform typed thunk result for the supervisor, even on graceful stop.
+  (def- supervised-worker ((owner pid) (id i64)) -> sym !actors
+    (worker owner id)
+    'stopped)
+
+  ;; Construct real one-for-one specs for exactly the 100 fault targets.
+  (def- specs ((owner pid) (i i64) (acc (list (sup/ChildSpec sym sym !actors))))
+      -> (list (sup/ChildSpec sym sym !actors)) !actors
+    (if (fx= i 1000) acc
+      (specs owner (fx+ i 1)
+        (cons (sup/acr-child-spec (sym (cat "worker-" (str i)))
+                (lambda () (supervised-worker owner i))) acc))))
+
+  ;; Resolve only the supervisor's numbered child names into the bounded capability table.
+  (def- child-id ((name sym)) -> i64
+    (let* ((text (str name))
+           (i (if (s/starts-with text "worker-") (s/parse-pos-int (sub text 7 (len text))) nil)))
+      (if (and i (fx>= i 900) (fx< i 1000) (equal text (cat "worker-" (str i))))
+        i (error "unexpected supervisor child ID"))))
+
+  ;; Install the initial grants only after the supervisor has linked every child.
+  (def- register ((initial (list any)) (handles (map i64 pid))) -> (map i64 pid) !actors
+    (if (null initial) handles
+      (let* ((entry (car initial)) (id (child-id (car entry))) (p (cadr entry)))
+        (check (and (pidp p) (not (has handles id))) "invalid initial child handle")
+        (send p 1)
+        (register (cdr initial) (put handles id p)))))
+
+  ;; Validate a real supervisor exit/restart notice before installing a new mailbox grant.
+  (def- rebind ((handles (map i64 pid)) (replaced !i64-vec) (left i64)) -> (map i64 pid) !actors
+    (if (fx= left 0) handles
+      (let* ((notice (recv-match
+                       ((list 'child-restarted name old fresh _) (vec (child-id name) old fresh))
+                       ((list 'sup-max-restarts _ _ _) (error "supervisor restart budget exhausted"))
+                       ((:after 15000) (error "missing supervisor restart notice"))))
+             (id (at notice 0)) (old (at notice 1)) (fresh (at notice 2)))
+        (check (and (equal old (get handles id)) (pidp fresh) (not (equal fresh old))
+                    (fx= (i64-vec-ref replaced id) 0)) "bad replacement identity")
+        (send fresh 2)
+        (rebind (put handles id fresh) (i64-vec-set replaced id 1) (fx- left 1)))))
+
+  ;; Drain both halves of healthy work around recovery; use fresh grant IDs for denials and health.
+  (def- recover-wave ((handles (map i64 pid))) -> nil !actors
+    (dispatch handles 900 1000 1 -1)
+    (dispatch handles 0 450 1 3)
+    (receive-storm-wave 0 450 (token (grant 0 1) 3) 1)
+    (let ((next (rebind handles (i64-vec-make 1000 0) 100)))
+      (receive-storm-wave 900 1000 (grant 0 2) 1)
+      (dispatch next 450 900 1 3)
+      (receive-storm-wave 450 900 (token (grant 0 1) 3) 1)
+      (dispatch next 900 1000 1 4)
+      (receive-storm-wave 900 1000 (token (grant 0 2) 4) -1)
+      (dispatch next 900 1000 2 5)
+      (receive-storm-wave 900 1000 (token (grant 0 2) 5) 1)))
+
+  ;; Quiesce all senders outside the timer before checking for duplicate or stray messages.
+  (def- stop-storm ((handles (map i64 pid)) (manager pid)) -> nil !actors
+    (dispatch handles 0 900 1 0)
+    (receive-storm-wave 0 900 (token (grant 0 1) 6) 1)
+    (send manager 'stop)
+    (recv-match ((list 'sup-stopped p) :when (equal p manager) nil)
+                ((:after 15000) (error "supervisor did not stop")))
+    (recv-match (_ (error "unmatched storm message")) ((:after 0) nil)))
+
+  ;; Keep all 900 healthy endpoints active while the independent supervisor handles queued faults.
+  (def measure-storm () -> str (!actors !io)
+    (let* ((owner (self))
+           (manager (sup/start-supervisor-typed-opts 'one-for-one (specs owner 900 nil) 100 60))
+           (direct (launch owner (map) 0 900))
+           (initial (recv-match ((list 'sup-ready p items) :when (equal p manager) items)
+                                ((:after 15000) (error "supervisor unavailable"))))
+           (handles (register initial direct)))
+      (receive-storm-wave 0 1000 (grant 0 1) 1)
+      (dispatch handles 0 1000 1 1)
+      (receive-storm-wave 0 1000 (token (grant 0 1) 1) 1)
+      (let ((start (sys-time-ns)))
+        (recover-wave handles)
+        (let ((ns (fx- (sys-time-ns) start)))
+          (stop-storm handles manager)
+          (cat (str ns) " 100 900"))))))
