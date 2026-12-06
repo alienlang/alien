@@ -1,9 +1,10 @@
-// [Alien pure view (js) | 114 fns, 14 structs | 56 effectful]
+// [Alien pure view (js) | 115 fns, 14 structs | 56 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -55,7 +56,10 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_raft
 
-// export: raftcommand, raftlogentry, raftnodestate, raftcluster, make-raftlogentry, make-raftnodestate, raftlogentry-term, raftlogentry-index, raftlogentry-cmd, raftnodestate-id, raftnodestate-term, raftnodestate-role, raftnodestate-voted-for, raftnodestate-log, raftnodestate-last-index, raftnodestate-last-term, raftnodestate-commit-index, raftnodestate-last-applied, raftnodestate-snapshot-index, raftnodestate-snapshot-term, raftnodestate-snapshot-kv, raftnodestate-kv, raftnodestate-next-index, raftnodestate-match-index, raftnodestate-alive, raft-majority, raft-log-up-to-date, raft-term-at, raft-log-length, raft-log-entries, raft-make-node, raft-request-vote, raft-handle-vote-reply, raft-become-leader, raft-client-append, raft-append-entries, raft-handle-append-reply, raft-advance-commit, raft-install-snapshot, raft-handle-snapshot-reply, raft-compact-log, raft-apply-committed, raft-read-ready, raft-cluster-start, raft-kv-put, raft-kv-get, raft-kv-del, raft-kv-cas, raft-kv-put-on, raft-kv-get-on, raft-kv-del-on, raft-kv-cas-on, raft-partition, raft-heal, raft-kill-node, raft-restart-node, raft-set-chaos, raft-chaos-stats, raft-leader, raft-await-leader, raft-node-state, raft-snapshot, raft-cluster-stop
+// export: raftcommand, raftlogentry, raftnodestate, raftcluster, raftrole, make-raftlogentry, make-raftnodestate, raftlogentry-term, raftlogentry-index, raftlogentry-cmd, raftnodestate-id, raftnodestate-term, raftnodestate-role, raftnodestate-voted-for, raftnodestate-log, raftnodestate-last-index, raftnodestate-last-term, raftnodestate-commit-index, raftnodestate-last-applied, raftnodestate-snapshot-index, raftnodestate-snapshot-term, raftnodestate-snapshot-kv, raftnodestate-kv, raftnodestate-next-index, raftnodestate-match-index, raftnodestate-alive, raft-role-of, raft-majority, raft-log-up-to-date, raft-term-at, raft-log-length, raft-log-entries, raft-make-node, raft-request-vote, raft-handle-vote-reply, raft-become-leader, raft-client-append, raft-append-entries, raft-handle-append-reply, raft-advance-commit, raft-install-snapshot, raft-handle-snapshot-reply, raft-compact-log, raft-apply-committed, raft-read-ready, raft-cluster-start, raft-kv-put, raft-kv-get, raft-kv-del, raft-kv-cas, raft-kv-put-on, raft-kv-get-on, raft-kv-del-on, raft-kv-cas-on, raft-partition, raft-heal, raft-kill-node, raft-restart-node, raft-set-chaos, raft-chaos-stats, raft-leader, raft-await-leader, raft-node-state, raft-snapshot, raft-cluster-stop
+
+/** Raft server role (section 5.1); a closed union so role dispatch is exhaustive and typo-proof. */
+/** @typedef {("follower" | "candidate" | "leader")} AcrRaft__RaftRole */
 
 /** Fixed-shape command tuple storing tag, key, expected/current value, and replacement value. */
 /** @typedef {[string, string, string, string]} AcrRaft__RaftCommand */
@@ -165,12 +169,12 @@ function AcrRaft__NodeStop() { return { tag: "AcrRaft__NodeStop" }; }
 function AcrRaft__TickStop() { return { tag: "AcrRaft__TickStop" }; }
 
 /** Messages accepted by the transport router (peer RPC forwarding, discovery, and test controls). */
-/** @typedef {{ tag: "AcrRaft__RouterAttach", nodes: ReadonlyMap<bigint, Pid<AcrRaft__RaftNodeMsg>> } | { tag: "AcrRaft__RouterRpc", from: bigint, to: bigint, rpc: AcrRaft__RaftRpc } | { tag: "AcrRaft__RouterRole", id: bigint, term: bigint, role: string } | { tag: "AcrRaft__RouterNewRef", replyTo: Pid<AcrRaft__RaftReplyMsg> } | { tag: "AcrRaft__RouterClient", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint, target: bigint, req: AcrRaft__RaftClientReq } | { tag: "AcrRaft__RouterInspect", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint, id: bigint } | { tag: "AcrRaft__RouterLeader", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint } | { tag: "AcrRaft__RouterPartition", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint, groupA: readonly bigint[], groupB: readonly bigint[] } | { tag: "AcrRaft__RouterHeal", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint } | { tag: "AcrRaft__RouterAlive", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint, id: bigint, alive: boolean } | { tag: "AcrRaft__RouterSnapshot", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint } | { tag: "AcrRaft__RouterChaos", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint, dropEvery: bigint, dupEvery: bigint, reorderEvery: bigint } | { tag: "AcrRaft__RouterStats", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint } | { tag: "AcrRaft__RouterStop", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint }} AcrRaft__RaftRouterMsg */
+/** @typedef {{ tag: "AcrRaft__RouterAttach", nodes: ReadonlyMap<bigint, Pid<AcrRaft__RaftNodeMsg>> } | { tag: "AcrRaft__RouterRpc", from: bigint, to: bigint, rpc: AcrRaft__RaftRpc } | { tag: "AcrRaft__RouterRole", id: bigint, term: bigint, role: AcrRaft__RaftRole } | { tag: "AcrRaft__RouterNewRef", replyTo: Pid<AcrRaft__RaftReplyMsg> } | { tag: "AcrRaft__RouterClient", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint, target: bigint, req: AcrRaft__RaftClientReq } | { tag: "AcrRaft__RouterInspect", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint, id: bigint } | { tag: "AcrRaft__RouterLeader", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint } | { tag: "AcrRaft__RouterPartition", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint, groupA: readonly bigint[], groupB: readonly bigint[] } | { tag: "AcrRaft__RouterHeal", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint } | { tag: "AcrRaft__RouterAlive", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint, id: bigint, alive: boolean } | { tag: "AcrRaft__RouterSnapshot", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint } | { tag: "AcrRaft__RouterChaos", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint, dropEvery: bigint, dupEvery: bigint, reorderEvery: bigint } | { tag: "AcrRaft__RouterStats", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint } | { tag: "AcrRaft__RouterStop", replyTo: Pid<AcrRaft__RaftReplyMsg>, ref: bigint }} AcrRaft__RaftRouterMsg */
 /** @param {ReadonlyMap<bigint, Pid<AcrRaft__RaftNodeMsg>>} nodes @returns {AcrRaft__RaftRouterMsg} */
 function AcrRaft__RouterAttach(nodes) { return { tag: "AcrRaft__RouterAttach", nodes }; }
 /** @param {bigint} from @param {bigint} to @param {AcrRaft__RaftRpc} rpc @returns {AcrRaft__RaftRouterMsg} */
 function AcrRaft__RouterRpc(from, to, rpc) { return { tag: "AcrRaft__RouterRpc", from, to, rpc }; }
-/** @param {bigint} id @param {bigint} term @param {string} role @returns {AcrRaft__RaftRouterMsg} */
+/** @param {bigint} id @param {bigint} term @param {AcrRaft__RaftRole} role @returns {AcrRaft__RaftRouterMsg} */
 function AcrRaft__RouterRole(id, term, role) { return { tag: "AcrRaft__RouterRole", id, term, role }; }
 /** @param {Pid<AcrRaft__RaftReplyMsg>} replyTo @returns {AcrRaft__RaftRouterMsg} */
 function AcrRaft__RouterNewRef(replyTo) { return { tag: "AcrRaft__RouterNewRef", replyTo }; }
@@ -467,9 +471,39 @@ function acr_raft__listLastEntry(entries) {
   }
 }
 
-/** Build a replica from a chronological entry list (unit tests); kv is rebuilt by applying commits. */
-/** @param {bigint} id @param {bigint} term @param {string} role @param {(bigint | null)} votedFor @param {readonly AcrRaft__RaftLogEntry[]} entries @param {bigint} commitIndex @param {bigint} snapIdx @param {bigint} snapTerm @returns {AcrRaft__RaftNodeState} */
-function acr_raft__raftMakeNode(id, term, role, votedFor, entries, commitIndex, snapIdx, snapTerm) {
+/**
+ * Narrow a caller-supplied role symbol into RaftRole (e.g. before make-raftnodestate), aborting on an
+ * unknown role.
+ */
+/** @param {string} role @returns {AcrRaft__RaftRole} */
+function acr_raft__raftRoleOf(role) {
+  switch (role) {
+    case sym("follower"):
+    {
+      return sym("follower");
+    }
+    case sym("candidate"):
+    {
+      return sym("candidate");
+    }
+    case sym("leader"):
+    {
+      return sym("leader");
+    }
+    default:
+    {
+      throw new Error(("raft: unknown role: " + al_str(role)));
+    }
+  }
+}
+
+/**
+ * Build a replica from a chronological entry list (unit tests); kv is rebuilt by applying commits.
+ * role stays a plain sym for existing callers and is narrowed (unknown roles abort) here.
+ */
+/** @param {bigint} id @param {bigint} term @param {string} role0 @param {(bigint | null)} votedFor @param {readonly AcrRaft__RaftLogEntry[]} entries @param {bigint} commitIndex @param {bigint} snapIdx @param {bigint} snapTerm @returns {AcrRaft__RaftNodeState} */
+function acr_raft__raftMakeNode(id, term, role0, votedFor, entries, commitIndex, snapIdx, snapTerm) {
+  const role = acr_raft__raftRoleOf(role0);
   const last = acr_raft__listLastEntry(entries);
   const lastIndex = ((last === null) ? snapIdx : acr_raft__raftlogentryIndex(last));
   const lastTerm = ((last === null) ? snapTerm : acr_raft__raftlogentryTerm(last));
@@ -1567,12 +1601,23 @@ function acr_raft__nodeRestart(rt) {
 function acr_raft__nodeTick(rt) {
   const st = acr_raft__raftnodertSt(rt);
   const idle = al_wrap((acr_raft__raftnodertIdle(rt) + 1n));
-  if (al_eq(acr_raft__raftnodestateRole(st), sym("leader"))) {
-    return acr_raft__leaderRound(rt);
-  } else if ((idle >= acr_raft__electionTicks(st, acr_raft__raftnodertN(rt)))) {
-    return acr_raft__startElection(acr_raft__raftnodertWithIdle(rt, 0n));
-  } else {
-    return acr_raft__raftnodertWithIdle(rt, idle);
+  switch (acr_raft__raftnodestateRole(st)) {
+    case sym("leader"):
+    {
+      return acr_raft__leaderRound(rt);
+    }
+    case sym("follower"):
+    case sym("candidate"):
+    {
+      if ((idle >= acr_raft__electionTicks(st, acr_raft__raftnodertN(rt)))) {
+        return acr_raft__startElection(acr_raft__raftnodertWithIdle(rt, 0n));
+      } else {
+        return acr_raft__raftnodertWithIdle(rt, idle);
+      }
+    }
+    default: {
+      return null;
+    }
   }
 }
 

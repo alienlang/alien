@@ -7,7 +7,7 @@
 
 (module acr_raft
   (export
-    RaftCommand RaftLogEntry RaftNodeState RaftCluster
+    RaftCommand RaftLogEntry RaftNodeState RaftCluster RaftRole
     make-raftlogentry make-raftnodestate
     raftlogentry-term raftlogentry-index raftlogentry-cmd
     raftnodestate-id raftnodestate-term raftnodestate-role raftnodestate-voted-for
@@ -15,7 +15,7 @@
     raftnodestate-commit-index raftnodestate-last-applied
     raftnodestate-snapshot-index raftnodestate-snapshot-term raftnodestate-snapshot-kv
     raftnodestate-kv raftnodestate-next-index raftnodestate-match-index raftnodestate-alive
-    raft-majority raft-log-up-to-date raft-term-at raft-log-length raft-log-entries
+    raft-role-of raft-majority raft-log-up-to-date raft-term-at raft-log-length raft-log-entries
     raft-make-node raft-request-vote raft-handle-vote-reply raft-become-leader
     raft-client-append raft-append-entries raft-handle-append-reply raft-advance-commit
     raft-install-snapshot raft-handle-snapshot-reply
@@ -25,6 +25,9 @@
     raft-partition raft-heal raft-kill-node raft-restart-node
     raft-set-chaos raft-chaos-stats
     raft-leader raft-await-leader raft-node-state raft-snapshot raft-cluster-stop)
+
+  ;; Raft server role (section 5.1); a closed union so role dispatch is exhaustive and typo-proof.
+  (type RaftRole (or 'follower 'candidate 'leader))
 
   ;; Fixed-shape command tuple storing tag, key, expected/current value, and replacement value.
   (type RaftCommand (tuple sym str str str))
@@ -40,7 +43,7 @@
   (struct RaftNodeState
     (id i64)
     (term i64)
-    (role sym)
+    (role RaftRole)
     (voted-for (? i64))
     (log (map i64 RaftLogEntry))
     (last-index i64)
@@ -103,7 +106,7 @@
   (data RaftRouterMsg
     (RouterAttach (nodes (map i64 (pid RaftNodeMsg))))
     (RouterRpc (from i64) (to i64) (rpc RaftRpc))
-    (RouterRole (id i64) (term i64) (role sym))
+    (RouterRole (id i64) (term i64) (role RaftRole))
     (RouterNewRef (reply-to (pid RaftReplyMsg)))
     (RouterClient (reply-to (pid RaftReplyMsg)) (ref i64) (target i64) (req RaftClientReq))
     (RouterInspect (reply-to (pid RaftReplyMsg)) (ref i64) (id i64))
@@ -157,7 +160,7 @@
     (groups (map i64 i64))
     (alive (map i64 bool))
     (terms (map i64 i64))
-    (roles (map i64 sym))
+    (roles (map i64 RaftRole))
     (cached-leader i64)
     (next-ref i64)
     (drop-every i64)
@@ -298,11 +301,22 @@
       ((null (cdr entries)) (car entries))
       (t (list-last-entry (cdr entries)))))
 
+  ;; Narrow a caller-supplied role symbol into RaftRole (e.g. before make-raftnodestate), aborting on an
+  ;; unknown role.
+  (def raft-role-of ((role sym)) -> RaftRole
+    (case role
+      ((follower) 'follower)
+      ((candidate) 'candidate)
+      ((leader) 'leader)
+      (t (error (cat "raft: unknown role: " (str role))))))
+
   ;; Build a replica from a chronological entry list (unit tests); kv is rebuilt by applying commits.
-  (def raft-make-node ((id i64) (term i64) (role sym) (voted-for (? i64))
+  ;; role stays a plain sym for existing callers and is narrowed (unknown roles abort) here.
+  (def raft-make-node ((id i64) (term i64) (role0 sym) (voted-for (? i64))
                        (entries (list RaftLogEntry)) (commit-index i64)
                        (snap-idx i64) (snap-term i64)) -> RaftNodeState
-    (let* ((last (list-last-entry entries))
+    (let* ((role (raft-role-of role0))
+           (last (list-last-entry entries))
            (last-index (if (null last) snap-idx (raftlogentry-index last)))
            (last-term (if (null last) snap-term (raftlogentry-term last))))
       (make-raftnodestate id term role voted-for (log-index-list entries (make-map))
@@ -981,11 +995,12 @@
   (def- node-tick ((rt RaftNodeRt)) -> RaftNodeRt !actors
     (let ((st (raftnodert-st rt))
           (idle (fx+ (raftnodert-idle rt) 1)))
-      (cond
-        ((eq (raftnodestate-role st) 'leader) (leader-round rt))
-        ((fx>= idle (election-ticks st (raftnodert-n rt)))
-         (start-election (raftnodert-with-idle rt 0)))
-        (t (raftnodert-with-idle rt idle)))))
+      (case (raftnodestate-role st)
+        ((leader) (leader-round rt))
+        ((follower candidate)
+         (if (fx>= idle (election-ticks st (raftnodert-n rt)))
+           (start-election (raftnodert-with-idle rt 0))
+           (raftnodert-with-idle rt idle))))))
 
   ;; Stop the private ticker actor, if one was started.
   (def- stop-ticker ((rt RaftNodeRt)) -> sym !actors

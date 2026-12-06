@@ -11,7 +11,17 @@
   (export link unlink trap-exit exit-actor
           start-supervisor start-supervisor-opts
           acr-child-spec start-supervisor-typed start-supervisor-typed-opts
-          ChildSpec SupPid SupNotice SupCtl)
+          ChildSpec SupPid SupNotice SupCtl SupStrategy)
+
+  ;; Closed set of restart strategies; sup-check-strategy narrows a caller's sym into it, so the
+  ;; supervisor loop dispatches with an exhaustive case and an unknown strategy never reaches it.
+  (type SupStrategy (or 'one-for-one 'one-for-all 'rest-for-one))
+
+  ;; Validated restart budget: max-restarts in the intensity window is never negative.
+  (type SupRestarts (i64 n (>= n 0)))
+
+  ;; Validated intensity window length in seconds (or nanoseconds once scaled): always at least 1.
+  (type SupWindow (i64 n (>= n 1)))
 
   ;; Supervised child handle: the supervisor itself only ever sends the 'start gate symbol to a child
   ;; (links, monitors, and exit signals carry no mailbox message), so children are (pid sym) handles.
@@ -235,13 +245,13 @@
           (sup-prune-ts (cdr ts-list) now window-ns (cons t0 acc))
           (reverse acc)))))
 
-  ;; Validate supervision restart strategy symbol, aborting on unsupported strategy names.
-  (def- sup-check-strategy ((strategy sym)) -> sym
-    (if (or (eq strategy 'one-for-one)
-            (eq strategy 'one-for-all)
-            (eq strategy 'rest-for-one))
-      strategy
-      (error (cat "supervisor: unsupported strategy: " (str strategy)))))
+  ;; Narrow a caller-supplied strategy symbol into SupStrategy, aborting on unsupported strategy names.
+  (def- sup-check-strategy ((strategy sym)) -> SupStrategy
+    (case strategy
+      ((one-for-one) 'one-for-one)
+      ((one-for-all) 'one-for-all)
+      ((rest-for-one) 'rest-for-one)
+      (t (error (cat "supervisor: unsupported strategy: " (str strategy))))))
 
   ;; Build a typed parent notice as cons cells, preserving the wire order without a runtime builder.
   (defmacro sup-send-notice (parent tag &rest fields)
@@ -250,10 +260,43 @@
                      (loop loop (cdr xs) (list 'cons (car xs) acc))))))
       (list 'send parent (list 'cons tag (cells cells (reverse fields) nil)))))
 
+  ;; one-for-one: respawn only the crashed entry in place and report child-restarted to the parent.
+  (def- (sup-restart-one i r !e) ((parent (pid SupNotice)) (entry (ChildEntry i r !e))
+                                  (prefix-rev (list (ChildEntry i r !e))) (suffix (list (ChildEntry i r !e)))
+                                  (recent-count i64)) -> (list (ChildEntry i r !e)) (!actors !e)
+    (let* ((spec (at entry 2))
+           (new-pid (sup-spawn-child spec))
+           (next-children (sup-rev-append prefix-rev (cons (vec new-pid (at entry 1) spec) suffix))))
+      (sup-send-notice parent 'child-restarted (at entry 1) (at entry 0) new-pid recent-count)
+      next-children))
+
+  ;; one-for-all: kill every surviving sibling (newest first), respawn all children in spec order,
+  ;; and report children-restarted with the fresh child summary.
+  (def- (sup-restart-all i r !e) ((parent (pid SupNotice)) (children (list (ChildEntry i r !e)))
+                                  (entry (ChildEntry i r !e)) (prefix-rev (list (ChildEntry i r !e)))
+                                  (suffix (list (ChildEntry i r !e))) (recent-count i64))
+                                 -> (list (ChildEntry i r !e)) (!actors !e)
+    (sup-kill-all (sup-rev-append suffix prefix-rev))
+    (let ((next-children (sup-respawn-all children nil)))
+      (sup-send-notice parent 'children-restarted 'one-for-all (at entry 1) (at entry 0)
+        (sup-child-summary next-children nil) recent-count)
+      next-children))
+
+  ;; rest-for-one: kill the siblings started after the crashed child (newest first), respawn the crashed
+  ;; child and those siblings in spec order, and report children-restarted with the fresh child summary.
+  (def- (sup-restart-rest i r !e) ((parent (pid SupNotice)) (entry (ChildEntry i r !e))
+                                   (prefix-rev (list (ChildEntry i r !e))) (suffix (list (ChildEntry i r !e)))
+                                   (recent-count i64)) -> (list (ChildEntry i r !e)) (!actors !e)
+    (sup-kill-all (reverse suffix))
+    (let ((next-children (sup-rev-append prefix-rev (sup-respawn-all (cons entry suffix) nil))))
+      (sup-send-notice parent 'children-restarted 'rest-for-one (at entry 1) (at entry 0)
+        (sup-child-summary next-children nil) recent-count)
+      next-children))
+
   ;; Main supervisor event loop supporting one-for-one, one-for-all, rest-for-one, and sliding restart intensity.
   ;; Parent notices are consed so every element checks against the typed SupNotice handle protocol.
-  (def- (sup-loop i r !e) ((parent (pid SupNotice)) (strategy sym) (children (list (ChildEntry i r !e)))
-                           (restart-ts (list i64)) (max-restarts i64) (window-ns i64)) -> sym
+  (def- (sup-loop i r !e) ((parent (pid SupNotice)) (strategy SupStrategy) (children (list (ChildEntry i r !e)))
+                           (restart-ts (list i64)) (max-restarts SupRestarts) (window-ns SupWindow)) -> sym
                           (!io !actors !e)
     (let ((msg (recv)))
       (cond
@@ -301,23 +344,16 @@
                                   (sup-kill-all (sup-rev-append suffix prefix-rev))
                                   (sup-send-notice parent 'sup-max-restarts cid child-pid (fx- recent-count 1))
                                   'max-restarts))
-                               ((or (eq strategy 'one-for-all) (eq strategy 'rest-for-one))
-                                (let* ((whole-p (eq strategy 'one-for-all))
-                                       (victims (if whole-p (sup-rev-append suffix prefix-rev) (reverse suffix)))
-                                       (_kill (sup-kill-all victims))
-                                       (next-children (if whole-p
-                                                        (sup-respawn-all children nil)
-                                                        (sup-rev-append prefix-rev (sup-respawn-all (cons entry suffix) nil)))))
-                                  (sup-send-notice parent 'children-restarted strategy cid child-pid
-                                    (sup-child-summary next-children nil) recent-count)
-                                  (sup-loop parent strategy next-children recent max-restarts window-ns)))
                                (t
-                                (let* ((spec (at entry 2))
-                                       (new-pid (sup-spawn-child spec))
-                                       (new-entry (vec new-pid cid spec))
-                                       (next-children (sup-rev-append prefix-rev (cons new-entry suffix))))
-                                  (sup-send-notice parent 'child-restarted cid child-pid new-pid recent-count)
-                                  (sup-loop parent strategy next-children recent max-restarts window-ns)))))))))))))
+                                (sup-loop parent strategy
+                                  (case strategy
+                                    ((one-for-one)
+                                     (sup-restart-one parent entry prefix-rev suffix recent-count))
+                                    ((one-for-all)
+                                     (sup-restart-all parent children entry prefix-rev suffix recent-count))
+                                    ((rest-for-one)
+                                     (sup-restart-rest parent entry prefix-rev suffix recent-count)))
+                                  recent max-restarts window-ns))))))))))))
              ((and (eq tag 'which-children) (pairp rest1))
               (let ((reply-to (car rest1)))
                 (if (pidp reply-to)
@@ -336,8 +372,8 @@
 
   ;; Supervisor actor entry: enables trap-exit, precomputes the clamped restart window, spawns/links
   ;; children, notifies parent, and loops.
-  (def- (sup-entry i r !e) ((parent (pid SupNotice)) (strategy sym) (child-specs (list (ChildSpec i r !e)))
-                            (max-restarts i64) (max-seconds i64)) -> sym (!io !actors !e)
+  (def- (sup-entry i r !e) ((parent (pid SupNotice)) (strategy SupStrategy) (child-specs (list (ChildSpec i r !e)))
+                            (max-restarts SupRestarts) (max-seconds SupWindow)) -> sym (!io !actors !e)
     (trap-exit t)
     (let* ((win-sec (cond
                       ((fx< max-seconds 1) 1)
@@ -349,8 +385,8 @@
       (sup-loop parent strategy children nil max-restarts window-ns)))
 
   ;; Spawn the supervisor actor itself, which owns starting and restarting the given specs.
-  (def- (sup-start i r !e) ((parent (pid SupNotice)) (strategy sym) (child-specs (list (ChildSpec i r !e)))
-                            (max-restarts i64) (max-seconds i64)) -> (pid SupCtl) (!io !actors !e)
+  (def- (sup-start i r !e) ((parent (pid SupNotice)) (strategy SupStrategy) (child-specs (list (ChildSpec i r !e)))
+                            (max-restarts SupRestarts) (max-seconds SupWindow)) -> (pid SupCtl) (!io !actors !e)
     (spawn (lambda () (sup-entry parent strategy child-specs max-restarts max-seconds)) nil))
 
   ;; Verify that a dynamically supplied typed child spec is a ChildSpec built by acr-child-spec.
@@ -412,7 +448,7 @@
 
   ;; Validate restart limits and the complete legacy child list in the caller, then start the supervisor on
   ;; typed specs.
-  (def- (sup-start-legacy e) ((parent (pid SupNotice)) (strategy sym) (child-specs (list e))
+  (def- (sup-start-legacy e) ((parent (pid SupNotice)) (strategy SupStrategy) (child-specs (list e))
                               (max-restarts i64) (max-seconds i64)) -> (pid SupCtl) (!io !actors !dyn)
     (sup-check-intensity max-restarts max-seconds)
     (sup-validate-specs child-specs nil)
