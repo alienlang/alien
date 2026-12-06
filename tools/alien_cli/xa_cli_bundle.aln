@@ -2115,7 +2115,9 @@
                       clean-deps)))
         (xac-macro-modules-loop runner ctx (cdr parts) amb clean cdeps (cons next acc))))))
 
-;; Materialize imports and carry one cache context through both expansion tiers.
+;; Materialize imports and carry one cache context through both expansion tiers. The bundle record is
+;; (vec stage ctx mac-runner entry-text): entry-text is the in-memory entry source the bundle ends with, so
+;; `--verify` can tell entry modules from library modules without re-reading the entry file.
 (def- xac-prepare-bundled-file-ex ((opts xac-Opts) (entry-path str) (lib-ok bool) (self-dir str) (runner any)) -> (xac-Tagged any) (!fs !exec !try)
   (let ((dres (xac-resolve-entry-deps-info opts entry-path lib-ok)))
     (cond
@@ -2135,7 +2137,7 @@
               (src (xac-concat-pair-contents-loop parts nil)))
          (xac-let-ok-with (e (cons 'err e))
            ((stage (xac-stage-source src)))
-           (cons 'bundled (cons (vec stage ctx mac-runner) (cdr stage)))))))))
+           (cons 'bundled (cons (vec stage ctx mac-runner (cdr (car (reverse pairs)))) (cdr stage)))))))))
 
 ;; Return a self-contained entry directly or snapshot resolved imports for source tooling.
 (def xac-prepare-bundled-file ((opts xac-Opts) (entry-path str) (self-dir str)) -> (xac-Tagged any) (!fs !exec !try)
