@@ -6,27 +6,27 @@
   <text x="16.0" y="24.0" font-size="12.5" font-weight="700" fill="#1f2328">Actor Ping-Pong (ns/hop)</text>
   <text x="16.0" y="39.0" font-size="10" fill="#57606a">Linear · Lower is better · C and Rust as text (off-scale)</text>
   <text x="16.0" y="58.0" font-size="10.8" font-weight="700" fill="#1f2328">Alien ACR</text>
-  <text x="370.0" y="58.0" text-anchor="end" font-size="10.8" font-weight="700" fill="#0f766e">70.9 ns</text>
+  <text x="370.0" y="58.0" text-anchor="end" font-size="10.8" font-weight="700" fill="#0f766e">61.4 ns</text>
   <rect x="16.0" y="63.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="63.5" width="67.4" height="9.5" rx="3" fill="#0f766e"/>
+  <rect x="16.0" y="63.5" width="97.8" height="9.5" rx="3" fill="#0f766e"/>
   <text x="16.0" y="86.0" font-size="10.8" font-weight="600" fill="#57606a">Go</text>
-  <text x="370.0" y="86.0" text-anchor="end" font-size="10.8" font-weight="700" fill="#1f2328">163.7 ns</text>
+  <text x="370.0" y="86.0" text-anchor="end" font-size="10.8" font-weight="700" fill="#1f2328">154.1 ns</text>
   <rect x="16.0" y="91.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="91.5" width="155.6" height="9.5" rx="3" fill="#0284c7"/>
+  <rect x="16.0" y="91.5" width="245.4" height="9.5" rx="3" fill="#0284c7"/>
   <text x="16.0" y="114.0" font-size="10.8" font-weight="600" fill="#57606a">Erlang</text>
-  <text x="370.0" y="114.0" text-anchor="end" font-size="10.8" font-weight="700" fill="#1f2328">372.5 ns</text>
+  <text x="370.0" y="114.0" text-anchor="end" font-size="10.8" font-weight="700" fill="#1f2328">222.3 ns</text>
   <rect x="16.0" y="119.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
   <rect x="16.0" y="119.5" width="354.0" height="9.5" rx="3" fill="#be185d"/>
   <text x="16.0" y="142.0" font-size="10.8" font-weight="600" fill="#57606a">Node.js</text>
-  <text x="370.0" y="142.0" text-anchor="end" font-size="10.8" font-weight="700" fill="#1f2328">157.2 ns</text>
+  <text x="370.0" y="142.0" text-anchor="end" font-size="10.8" font-weight="700" fill="#1f2328">196.6 ns</text>
   <rect x="16.0" y="147.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="147.5" width="149.4" height="9.5" rx="3" fill="#16a34a"/>
+  <rect x="16.0" y="147.5" width="312.9" height="9.5" rx="3" fill="#16a34a"/>
   <text x="16.0" y="170.0" font-size="10.8" font-weight="600" fill="#57606a">C</text>
-  <text x="370.0" y="170.0" text-anchor="end" font-size="10.8" font-weight="700" fill="#1f2328">6,763 ns</text>
-  <text x="16.0" y="183.0" font-size="8.8" font-style="italic" fill="#6e7781">95x slower than Alien ACR · gap too large for a linear chart</text>
+  <text x="370.0" y="170.0" text-anchor="end" font-size="10.8" font-weight="700" fill="#1f2328">8,540 ns</text>
+  <text x="16.0" y="183.0" font-size="8.8" font-style="italic" fill="#6e7781">139x slower than Alien ACR · gap too large for a linear chart</text>
   <text x="16.0" y="198.0" font-size="10.8" font-weight="600" fill="#57606a">Rust</text>
-  <text x="370.0" y="198.0" text-anchor="end" font-size="10.8" font-weight="700" fill="#1f2328">6,507 ns</text>
-  <text x="16.0" y="211.0" font-size="8.8" font-style="italic" fill="#6e7781">92x slower than Alien ACR · gap too large for a linear chart</text>
+  <text x="370.0" y="198.0" text-anchor="end" font-size="10.8" font-weight="700" fill="#1f2328">8,996 ns</text>
+  <text x="16.0" y="211.0" font-size="8.8" font-style="italic" fill="#6e7781">146x slower than Alien ACR · gap too large for a linear chart</text>
   <rect x="16.0" y="228.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="193.0" y="242.0" text-anchor="middle" font-size="9.2" font-weight="700" fill="#0f766e">57% faster: Go · 55% Node.js · 81% Erlang · 99% C/Rust</text>
+  <text x="193.0" y="242.0" text-anchor="middle" font-size="9.2" font-weight="700" fill="#0f766e">60% faster: Go · 69% Node.js · 72% Erlang · 99% C/Rust</text>
 </svg>
