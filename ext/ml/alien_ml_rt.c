@@ -3476,6 +3476,31 @@ static bool rt_ext_verb_uses_mmap(RtState *st, const char *verb, char **toks, in
  * V1 ASCII-Line Protocol Dispatcher
  * ------------------------------------------------------------------------- */
 
+/* Serving verbs (SAFETENSORS_/LLAMA3_/L3_/SV_) reply with up to RT_ST_PAYLOAD (64 KiB) bytes.
+ * The buffer lives on the heap in this out-of-line helper: inlined into handle_line it added
+ * 64 KiB to every request frame, and the SHM serve loop nests handle_line, so plain GEMM RPCs
+ * overflowed a 256 KiB daemon stack. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void rt_dispatch_serving_verb(RtState *st, int fd, uint64_t req_id, const char *verb,
+                                     char **toks, int ntoks) {
+    char *payload = calloc(1, RT_ST_PAYLOAD);
+    char errcode[64] = {0}, errbuf[256] = {0};
+    if (!payload) {
+        send_err(fd, req_id, 0, "ERR_OOM", "serving reply buffer allocation failed");
+        return;
+    }
+    const size_t psz = RT_ST_PAYLOAD;
+    int dr = rt_safetensors_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, sizeof(errbuf));
+    if (dr == 0) dr = rt_cuda_llama3_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, sizeof(errbuf));
+    if (dr == 0) dr = rt_cuda_serve_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, sizeof(errbuf));
+    if (dr == 0) dr = rt_llama3_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, sizeof(errbuf));
+    if (dr > 0) send_ok(fd, req_id, payload[0] ? payload : NULL);
+    else send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_PARSE", dr ? errbuf : "unknown verb");
+    free(payload);
+}
+
 static bool handle_line(RtState *st, int fd, char *line) {
     char *t0 = NULL, *t1 = NULL, *t2 = NULL, *rest = NULL;
     if (!rt_parse_header3(line, &t0, &t1, &t2, &rest) || t0[0] != 'V' || t0[1] != '1' || t0[2] != '\0') {
@@ -5041,13 +5066,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "safetensors and native Llama-3 engine require the daemon");
             return true;
         }
-        char payload[RT_ST_PAYLOAD] = {0}, errcode[64] = {0}, errbuf[256] = {0};
-        int dr = rt_safetensors_try_dispatch(st, verb, toks, ntoks, payload, sizeof(payload), errcode, errbuf, sizeof(errbuf));
-        if (dr == 0) dr = rt_cuda_llama3_try_dispatch(st, verb, toks, ntoks, payload, sizeof(payload), errcode, errbuf, sizeof(errbuf));
-        if (dr == 0) dr = rt_cuda_serve_try_dispatch(st, verb, toks, ntoks, payload, sizeof(payload), errcode, errbuf, sizeof(errbuf));
-        if (dr == 0) dr = rt_llama3_try_dispatch(st, verb, toks, ntoks, payload, sizeof(payload), errcode, errbuf, sizeof(errbuf));
-        if (dr > 0) send_ok(fd, req_id, payload[0] ? payload : NULL);
-        else send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_PARSE", dr ? errbuf : "unknown verb");
+        rt_dispatch_serving_verb(st, fd, req_id, verb, toks, ntoks);
         return true;
     }
     {
