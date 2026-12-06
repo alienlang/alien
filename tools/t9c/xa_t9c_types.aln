@@ -458,6 +458,8 @@
           (or (xat9-form-p a 'fn) (xat9-form-p a 'function))
           (pairp (cdr p)) (pairp (cddr p)) (pairp (cdr a)) (pairp (cddr a)))
      (xat9-unify (nth 2 p) (nth 2 a) vs (xat9-unify-list (cadr p) (cadr a) vs sol)))
+    ((and (xat9-form-p p 'map) (pairp (cdr p)) (pairp (cddr p)) (xat9-form-p a '__xat9_lit_map))
+     (xat9-unify (nth 2 p) (xat9-map-elem a 2) vs (xat9-unify (cadr p) (xat9-map-elem a 1) vs sol)))
     ((and (pairp p) (pairp a) (equal (car p) (car a)))
      (xat9-unify-list (cdr p) (cdr a) vs sol))
     (t sol)))
@@ -528,7 +530,7 @@
      (car m))
     ((eq (car m) '__xat9_het_list) 'list)
     ((eq (car m) '__xat9_het_vec) 'vec)
-    ((eq (car m) '__xat9_lit_map) 'map)
+    ((or (eq (car m) '__xat9_lit_map) (eq (car m) '__xat9_lit_map_ref)) 'map)
     ((eq (car m) '__xat9_het_val) nil)
     (t 'struct)))
 
@@ -1168,7 +1170,7 @@
          (t nil)))
       ((or (eq h 'del) (eq h 'map-del))
        (cond
-         ((or (xat9-form-p a 'map) (xat9-form-p a '__xat9_lit_map)) a)
+         ((or (xat9-form-p a 'map) (xat9-form-p a '__xat9_lit_map) (xat9-form-p a '__xat9_lit_map_ref)) a)
          ((or (eq a 'map) (eq a 'any)) 'map)
          (t nil)))
       ((eq h 'car)

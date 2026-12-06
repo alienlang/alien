@@ -2684,10 +2684,33 @@
               acc)))
         (xal-t9c-guarded-params (cdr ps) tvmap mts acc)))))
 
+;; True when any top-level, module, or progn declaration introduces a macro or name matching `target`.
+(def- xal-t9c-macro-or-progn-defines-p ((forms any) (target str)) -> bool
+  (if (not (pairp forms))
+    nil
+    (let* ((f (car forms))
+           (hn (xal-t9c-head f))
+           (hdr (if (and (pairp f) (pairp (cdr f))) (cadr f) nil))
+           (nm (cond
+                 ((and (symbolp hdr) (not (null hdr)) (not (eq hdr t))) hdr)
+                 ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))) (car hdr))
+                 (t nil))))
+      (cond
+        ((and (equal hn "defmacro") (not (null nm)) (equal (string-downcase (str nm)) target)) t)
+        ((equal hn "module")
+         (or (xal-t9c-macro-or-progn-defines-p (cddr f) target)
+             (xal-t9c-macro-or-progn-defines-p (cdr forms) target)))
+        ((equal hn "progn")
+         (let ((pr (xal-t9c-decl-names (cdr f) (map))))
+           (or (null (car pr)) (has (cdr pr) target)
+               (xal-t9c-macro-or-progn-defines-p (cdr f) target)
+               (xal-t9c-macro-or-progn-defines-p (cdr forms) target))))
+        (t (xal-t9c-macro-or-progn-defines-p (cdr forms) target))))))
+
 ;; Replaces slot 10 (the runtime-guarded scalar parameter set) in T9C rewrite context `ctx`.
 (def- xal-t9c-with-guarded ((ctx (vec any)) (gp (map str bool))) -> (vec any)
   (vec (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 5)
-       (at ctx 6) (at ctx 7) (at ctx 8) (at ctx 9) gp))
+       (at ctx 6) (at ctx 7) (at ctx 8) (at ctx 9) gp (at ctx 11)))
 
 ;; Deletes every symbol name in `names` from guarded-parameter map `gp`.
 (def- xal-t9c-del-guarded ((names (list any)) (gp (map str bool))) -> (map str bool)
@@ -2704,9 +2727,9 @@
       ctx
       (xal-t9c-with-guarded ctx (xal-t9c-del-guarded names gp)))))
 
-;; Folds functionp only for an unshadowed runtime-guarded scalar def parameter (`i64` or `str`) in a lowered instance.
+;; Folds functionp only when unshadowed globally and locally on a runtime-guarded scalar def parameter (`i64` or `str`).
 (def- xal-t9c-fold-functionp-p ((hn str) (args any) (arg-types (list any)) (env (map str any)) (ctx (vec any))) -> bool
-  (and (eq (at ctx 6) 'rw) (equal hn "functionp") (not (has env hn)) (not (has (at ctx 8) hn))
+  (and (eq (at ctx 6) 'rw) (at ctx 11) (equal hn "functionp") (not (has env hn)) (not (has (at ctx 8) hn))
        (pairp args) (null (cdr args)) (symbolp (car args)) (not (null (car args)))
        (has (at ctx 10) (string-downcase (str (car args))))))
 
