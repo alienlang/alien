@@ -445,12 +445,13 @@ RT_FFI_API uint64_t alien_ml_ffi_session_id(RtFfiState *handle) {
 }
 
 /* Releases the process-wide registry entries a fork() child inherited from its abandoned runtime (columnar
- * readers, ANN indexes, dynamic embedding tables, batch scratch, process groups), so a runtime created in the
- * child starts empty. They are this process's private copies; NCCL communicators are dropped without calling
- * NCCL (a forked child cannot use the parent's CUDA context). */
+ * readers, ANN indexes, dynamic embedding tables, CPU_WPACK weight packs, batch scratch, process groups), so
+ * a runtime created in the child starts empty. They are this process's private copies; NCCL communicators
+ * are dropped without calling NCCL (a forked child cannot use the parent's CUDA context). */
 static void ffi_fork_drop_inherited(void) {
     pq_cleanup();
     rt_ann_release_all();
+    rt_wpack_release_state(NULL);
     rt_dyn_emb_release_all();
     rt_batch_scratch_free();
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
