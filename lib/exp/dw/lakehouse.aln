@@ -1,0 +1,719 @@
+;;; lib/exp/dw/lakehouse.aln -- Distributed Cloud-Native Lakehouse Catalog (acr_raft) & S3/HTTP Object Store (M3)
+;;; Effects: !io !actors. Implements Section 7 / M3 of docs/ALIEN-DW-DESIGN.md:
+;;;   - Linearizable multi-node Raft MVCC catalog via `acr_raft` (`raft-kv-cas` atomic head pointer updates,
+;;;     surviving minority crashes, leader failover & network partitions with zero split-brain!)
+;;;   - Pure-Alien AWS SigV4 request signer (`dw-s3-sigv4-auth` using `exp.crypto/sha256-hex` & `hmac-sha256`)
+;;;   - S3-compatible HTTP/1.1 Object Store client (`PUT`, `GET`, `GET Range`, `HEAD`, `DELETE`) with strict
+;;;     bucket/key path-traversal validation, monotonic deadlines, and 64 MiB response caps
+;;;   - Embedded loopback S3-compatible object-store server actor (for hermetic E2E & chaos DST testing!)
+
+(module exp.dw.lakehouse
+  (export
+    DwS3Config make-dws3config dws3config-host dws3config-port dws3config-bucket
+    dws3config-region dws3config-access-key dws3config-secret-key
+    dws3config-epoch-base-s dws3config-mono-base-ns
+    dw-s3-valid-key-p dw-s3-valid-amz-date-p dw-s3-epoch-to-amz-date dw-s3-sigv4-auth
+    dw-s3-mock-start dw-s3-put dw-s3-get dw-s3-get-range dw-s3-delete
+    DwRaftCatalog make-dwraftcatalog dwraftcatalog-cluster dwraftcatalog-s3 dwraftcatalog-timeout-ms
+    dw-raft-catalog-start dw-raft-catalog-stop dw-raft-await-leader
+    dw-raft-create-table! dw-raft-commit-append! dw-raft-open-head dw-raft-read-table
+    dw-raft-kill-node dw-raft-restart-node dw-raft-partition dw-raft-heal)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_raft :as raft)
+  (import exp.crypto :as crypto)
+  (import exp.dw.schema :as s)
+  (import exp.dw.column :as c)
+  (import exp.dw.format :as f)
+  (import exp.dw.storage :as st)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. S3 / HTTP Object Store Config, Key Validation & Pure-Alien AWS SigV4
+  ;; ---------------------------------------------------------------------------
+
+  ;; S3-compatible object store endpoint, credentials, and wall-clock anchor (`epoch-base-s` at `mono-base-ns`).
+  (struct DwS3Config
+    (host str)
+    (port i64)
+    (bucket str)
+    (region str)
+    (access-key str)
+    (secret-key str)
+    (epoch-base-s i64)
+    (mono-base-ns i64))
+
+  ;; True iff byte b is valid in an S3 object key ([A-Za-z0-9._/-]).
+  (def- s3-key-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 45) (fx= b 46) (fx= b 47) (fx= b 95)))
+
+  ;; Check all bytes of key[i..n) are valid S3 key chars and contain no ".." or "//" traversal.
+  (def- s3-key-scan ((k str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (s3-key-byte-p (byte k i))) nil)
+      ((and (fx< (fx+ i 1) n) (fx= (byte k i) 46) (fx= (byte k (fx+ i 1)) 46)) nil)
+      ((and (fx< (fx+ i 1) n) (fx= (byte k i) 47) (fx= (byte k (fx+ i 1)) 47)) nil)
+      (t (s3-key-scan k (fx+ i 1) n))))
+
+  ;; Fail-closed S3 bucket/key validator (rejects empty, leading '/', '..', '//', > 512 B, or control chars!).
+  (def dw-s3-valid-key-p ((k str)) -> bool
+    (let ((n (len k)))
+      (and (fx>= n 1) (fx<= n 512) (not (fx= (byte k 0) 47)) (s3-key-scan k 0 n))))
+
+  ;; Convert raw 32-byte digest into lowercase 64-char hex string.
+  (def- bytes->hex-loop ((bs str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let* ((b (byte bs i))
+             (hi (fxshr b 4))
+             (lo (fxand b 15))
+             (hc (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
+             (lc (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo))))
+        (bytes->hex-loop bs (fx+ i 1) n (cons (cat (bytes-byte hc) (bytes-byte lc)) acc)))))
+
+  ;; Pure-Alien AWS Signature Version 4 Authorization header builder (`AWS4-HMAC-SHA256`)!
+  ;; Computes canonical request, SHA-256 payload hash, 4-step HMAC-SHA256 signing key, and hex signature.
+  (def dw-s3-sigv4-auth ((cfg DwS3Config) (method str) (uri-path str) (amz-date str) (payload-sha256 str)) -> str
+    (let* ((date-stamp (if (fx>= (len amz-date) 8) (sub amz-date 0 8) "20260101"))
+           (region (dws3config-region cfg))
+           (host-hdr (cat (dws3config-host cfg) ":" (str (dws3config-port cfg))))
+           (canon-hdrs (cat "host:" host-hdr "\nx-amz-content-sha256:" payload-sha256
+                            "\nx-amz-date:" amz-date "\n"))
+           (signed-hdrs "host;x-amz-content-sha256;x-amz-date")
+           (canon-req (cat method "\n" uri-path "\n\n" canon-hdrs "\n" signed-hdrs "\n" payload-sha256))
+           (scope (cat date-stamp "/" region "/s3/aws4_request"))
+           (str-to-sign (cat "AWS4-HMAC-SHA256\n" amz-date "\n" scope "\n" (crypto/sha256-hex canon-req)))
+           (k-date (hmac-sha256 (cat "AWS4" (dws3config-secret-key cfg)) date-stamp))
+           (k-region (hmac-sha256 k-date region))
+           (k-service (hmac-sha256 k-region "s3"))
+           (k-signing (hmac-sha256 k-service "aws4_request"))
+           (sig (bytes->hex-loop (hmac-sha256 k-signing str-to-sign) 0 32 nil)))
+      (cat "AWS4-HMAC-SHA256 Credential=" (dws3config-access-key cfg) "/" scope
+           ", SignedHeaders=" signed-hdrs ", Signature=" sig)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Deadline-Guarded S3 HTTP/1.1 Transport Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compute remaining ms until monotonic deadline-ns (0 if expired).
+  (def- rem-ms ((deadline-ns i64)) -> i64 !io
+    (let ((d (fx- deadline-ns (sys-time-ns))))
+      (if (fx<= d 0) 0 (fx+ 1 (fx/ d 1000000)))))
+
+  ;; Write all bytes under monotonic deadline.
+  (def- tcp-write-all ((fd i64) (data str) (off i64) (n i64) (deadline-ns i64)) -> bool !io
+    (if (fx>= off n)
+      t
+      (let ((tms (rem-ms deadline-ns)))
+        (if (fx<= tms 0)
+          nil
+          (let ((w (net/acr-tcp-write-opt fd (if (fx= off 0) data (sub data off n)) tms)))
+            (if (or (null w) (fx<= w 0)) nil (tcp-write-all fd data (fx+ off w) n deadline-ns)))))))
+
+  ;; Read exact byte count under monotonic deadline.
+  (def- tcp-read-exact ((fd i64) (want i64) (got i64) (deadline-ns i64) (acc (list str)))
+                       -> (res/Result str s/DwErr) !io
+    (if (fx>= got want)
+      (res/Ok (bytes-concat (reverse acc)))
+      (let ((tms (rem-ms deadline-ns)))
+        (if (fx<= tms 0)
+          (res/Err (s/DwErrIo "S3 TCP read deadline exceeded"))
+          (let ((ch (net/acr-tcp-read-opt fd (fx- want got) tms)))
+            (if (or (null ch) (fx= (len ch) 0))
+              (res/Err (s/DwErrIo "S3 TCP unexpected EOF"))
+              (tcp-read-exact fd want (fx+ got (len ch)) deadline-ns (cons ch acc))))))))
+
+  ;; Read HTTP response until EOF bounded at 64 MiB and monotonic deadline.
+  (def- tcp-read-bounded ((fd i64) (max-b i64) (got i64) (deadline-ns i64) (acc (list str)))
+                         -> (res/Result str s/DwErr) !io
+    (let ((tms (rem-ms deadline-ns)))
+      (if (fx<= tms 0)
+        (res/Err (s/DwErrIo "S3 client deadline exceeded"))
+        (let ((ch (net/acr-tcp-read-opt fd 65536 tms)))
+          (cond
+            ((or (null ch) (fx= (len ch) 0)) (res/Ok (bytes-concat (reverse acc))))
+            ((fx> (fx+ got (len ch)) max-b) (res/Err (s/DwErrValueTooLarge "S3 object exceeds 64 MiB limit")))
+            (t (tcp-read-bounded fd max-b (fx+ got (len ch)) deadline-ns (cons ch acc))))))))
+
+  ;; Format two-digit zero-padded decimal string.
+  (def- pad2 ((v i64)) -> str (if (fx< v 10) (cat "0" (str v)) (str v)))
+
+  ;; Format four-digit zero-padded year string.
+  (def- pad4 ((v i64)) -> str
+    (cond ((fx< v 10) (cat "000" (str v)))
+          ((fx< v 100) (cat "00" (str v)))
+          ((fx< v 1000) (cat "0" (str v)))
+          (t (str v))))
+
+  ;; Pure Howard Hinnant civil-date conversion: Unix UTC epoch seconds -> exact ISO-8601 `YYYYMMDDTHHMMSSZ`!
+  (def dw-s3-epoch-to-amz-date ((epoch-s i64)) -> str
+    (let* ((secs (if (fx< epoch-s 0) 0 epoch-s))
+           (days (fx/ secs 86400))
+           (rem (fxmod secs 86400))
+           (hh (fx/ rem 3600))
+           (mm (fx/ (fxmod rem 3600) 60))
+           (ss (fxmod rem 60))
+           (z (fx+ days 719468))
+           (era (fx/ z 146097))
+           (doe (fx- z (fx* era 146097)))
+           (yoe (fx/ (fx- (fx+ (fx- doe (fx/ doe 1460)) (fx/ doe 36524)) (fx/ doe 146096)) 365))
+           (y0 (fx+ yoe (fx* era 400)))
+           (doy (fx- doe (fx- (fx+ (fx* 365 yoe) (fx/ yoe 4)) (fx/ yoe 100))))
+           (mp (fx/ (fx+ (fx* 5 doy) 2) 153))
+           (dd (fx+ (fx- doy (fx/ (fx+ (fx* 153 mp) 2) 5)) 1))
+           (mo (if (fx< mp 10) (fx+ mp 3) (fx- mp 9)))
+           (yr (if (fx<= mo 2) (fx+ y0 1) y0)))
+      (cat (pad4 yr) (pad2 mo) (pad2 dd) "T" (pad2 hh) (pad2 mm) (pad2 ss) "Z")))
+
+  ;; Current UTC epoch seconds computed from DwS3Config's wall-clock anchor + elapsed monotonic seconds!
+  (def- s3-cur-epoch-s ((cfg DwS3Config)) -> i64 !io
+    (let ((elapsed-ns (fx- (sys-time-ns) (dws3config-mono-base-ns cfg))))
+      (fx+ (dws3config-epoch-base-s cfg) (if (fx> elapsed-ns 0) (fx/ elapsed-ns 1000000000) 0))))
+
+  ;; Convert valid ISO-8601 `YYYYMMDDTHHMMSSZ` back to Unix UTC epoch seconds (returns -1 if malformed!).
+  (def- amz-date->epoch-s ((d str)) -> i64
+    (if (or (not (fx= (len d) 16)) (not (fx= (byte d 8) 84)) (not (fx= (byte d 15) 90)))
+      -1
+      (let ((yr (parse-dec-cap d 0 4 0 9999))
+            (mo (parse-dec-cap d 4 6 0 12))
+            (dd (parse-dec-cap d 6 8 0 31))
+            (hh (parse-dec-cap d 9 11 0 23))
+            (mm (parse-dec-cap d 11 13 0 59))
+            (ss (parse-dec-cap d 13 15 0 59)))
+        (if (or (fx< yr 1970) (fx< mo 1) (fx< dd 1) (fx< hh 0) (fx< mm 0) (fx< ss 0))
+          -1
+          (let* ((y (if (fx<= mo 2) (fx- yr 1) yr))
+                 (era (fx/ y 400))
+                 (yoe (fx- y (fx* era 400)))
+                 (m-adj (if (fx> mo 2) (fx- mo 3) (fx+ mo 9)))
+                 (doy (fx+ (fx/ (fx+ (fx* 153 m-adj) 2) 5) (fx- dd 1)))
+                 (doe (fx+ (fx- (fx+ (fx* 365 yoe) (fx/ yoe 4)) (fx/ yoe 100)) doy))
+                 (days (fx- (fx+ (fx* era 146097) doe) 719468)))
+            (fx+ (fx* days 86400) (fx+ (fx* hh 3600) (fx+ (fx* mm 60) ss))))))))
+
+  ;; Validate ISO-8601 basic x-amz-date format (`YYYYMMDDTHHMMSSZ` with strict range checks on every field!).
+  (def dw-s3-valid-amz-date-p ((d str)) -> bool
+    (fx>= (amz-date->epoch-s d) 0))
+
+  ;; Parse ASCII decimal integer capped at max-v (-1 on invalid/overflow; overflow-checked BEFORE multiply!).
+  (def- parse-dec-cap ((s str) (i i64) (n i64) (acc i64) (max-v i64)) -> i64
+    (cond
+      ((fx= n 0) -1)
+      ((fx>= i n) acc)
+      (t
+       (let ((b (byte s i)))
+         (if (or (fx< b 48) (fx> b 57))
+           -1
+           (let ((d (fx- b 48))
+                 (lim-q (fx/ max-v 10)))
+             (if (or (fx> acc lim-q) (and (fx= acc lim-q) (fx> d (fxmod max-v 10))))
+               -1
+               (parse-dec-cap s (fx+ i 1) n (fx+ (fx* acc 10) d) max-v))))))))
+
+  ;; Parse HTTP response status code & verify Content-Length matches received body (rejects truncated replies!).
+  (def- parse-http-reply ((raw str)) -> (res/Result (pair i64 str) s/DwErr)
+    (let ((hend (string-find raw "\r\n\r\n" 0)))
+      (if (fx< hend 12)
+        (res/Err (s/DwErrIo "malformed S3 HTTP response"))
+        (let* ((sp1 (bytes-find-byte raw 0 32))
+               (code (if (and (fx> sp1 0) (fx<= (fx+ sp1 4) hend))
+                       (parse-dec-cap (sub raw (fx+ sp1 1) (fx+ sp1 4)) 0 3 0 999)
+                       -1))
+               (rl-end (let ((p (string-find raw "\r\n" 0))) (if (or (fx< p 0) (fx> p hend)) hend p)))
+               (hstart (if (fx< rl-end hend) (fx+ rl-end 2) hend))
+               (cl-str (find-hdr-val raw hstart hend "content-length"))
+               (body (sub raw (fx+ hend 4) (len raw))))
+          (cond
+            ((fx< code 100) (res/Err (s/DwErrIo "invalid S3 HTTP status code")))
+            ((fx> (len cl-str) 0)
+             (let ((clen (parse-dec-cap cl-str 0 (len cl-str) 0 67108864)))
+               (if (or (fx< clen 0) (not (fx= (len body) clen)))
+                 (res/Err (s/DwErrIo "truncated or mismatched S3 Content-Length response"))
+                 (res/Ok (cons code body)))))
+            (t (res/Ok (cons code body))))))))
+
+  ;; Execute one SigV4-signed S3 HTTP/1.1 request against DwS3Config!
+  (def- s3-exec-req ((cfg DwS3Config) (method str) (key str) (extra-hdrs str) (body str))
+                    -> (res/Result (pair i64 str) s/DwErr) !io
+    (cond
+      ((or (not (dw-s3-valid-key-p (dws3config-bucket cfg))) (not (dw-s3-valid-key-p key)))
+       (res/Err (s/DwErrInvalidArg "invalid S3 bucket or object key")))
+      ((fx< (len (dws3config-secret-key cfg)) 16)
+       (res/Err (s/DwErrInvalidArg "S3 secret-key must be >= 16 bytes")))
+      (t
+       (let* ((uri (cat "/" (dws3config-bucket cfg) "/" key))
+              (amz-date (dw-s3-epoch-to-amz-date (s3-cur-epoch-s cfg)))
+              (psha (crypto/sha256-hex body))
+              (auth (dw-s3-sigv4-auth cfg method uri amz-date psha))
+              (wire (bytes-concat
+                      (list method " " uri " HTTP/1.1\r\nHost: " (dws3config-host cfg) ":" (str (dws3config-port cfg))
+                            "\r\nx-amz-date: " amz-date "\r\nx-amz-content-sha256: " psha
+                            "\r\nAuthorization: " auth "\r\nContent-Length: " (str (len body))
+                            extra-hdrs "\r\nConnection: close\r\n\r\n" body)))
+              (fd (net/acr-tcp-connect-opt (dws3config-host cfg) (dws3config-port cfg) 5000)))
+         (if (null fd)
+           (res/Err (s/DwErrIo "S3 TCP connect failed"))
+           (let* ((dl (fx+ (sys-time-ns) 15000000000))
+                  (wok (tcp-write-all fd wire 0 (len wire) dl))
+                  (r (if (not wok)
+                       (res/Err (s/DwErrIo "S3 TCP write failed"))
+                       (match (tcp-read-bounded fd 67108864 0 dl nil)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok raw) (parse-http-reply raw)))))
+                  (_c (net/acr-tcp-close fd)))
+             r))))))
+
+  ;; PUT immutable object bytes into S3-compatible store (verifying 200 OK).
+  (def dw-s3-put ((cfg DwS3Config) (key str) (data str)) -> (res/Result bool s/DwErr) !io
+    (match (s3-exec-req cfg "PUT" key "" data)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (if (or (fx= (car pr) 200) (fx= (car pr) 201))
+         (res/Ok t)
+         (res/Err (s/DwErrIo (cat "S3 PUT failed with HTTP " (str (car pr)) ": " (cdr pr))))))))
+
+  ;; GET full object bytes from S3-compatible store (200 OK -> bytes, 404 -> DwErrNotFound).
+  (def dw-s3-get ((cfg DwS3Config) (key str)) -> (res/Result str s/DwErr) !io
+    (match (s3-exec-req cfg "GET" key "" "")
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (cond
+         ((fx= (car pr) 200) (res/Ok (cdr pr)))
+         ((fx= (car pr) 404) (res/Err (s/DwErrNotFound (cat "S3 object not found: " key))))
+         (t (res/Err (s/DwErrIo (cat "S3 GET failed with HTTP " (str (car pr))))))))))
+
+  ;; GET inclusive byte range [lo..hi] from S3-compatible store (`Range: bytes=lo-hi`).
+  ;; Verifies exact returned length on 206 Partial Content, and slices safely if server returns full 200 OK!
+  (def dw-s3-get-range ((cfg DwS3Config) (key str) (lo i64) (hi i64)) -> (res/Result str s/DwErr) !io
+    (if (or (fx< lo 0) (fx< hi lo))
+      (res/Err (s/DwErrInvalidArg "invalid S3 byte range"))
+      (let ((want (fx+ (fx- hi lo) 1)))
+        (match (s3-exec-req cfg "GET" key (cat "\r\nRange: bytes=" (str lo) "-" (str hi)) "")
+          ((res/Err e) (res/Err e))
+          ((res/Ok pr)
+           (cond
+             ((fx= (car pr) 206)
+              (if (fx= (len (cdr pr)) want)
+                (res/Ok (cdr pr))
+                (res/Err (s/DwErrIo "S3 206 range response length mismatch"))))
+             ((fx= (car pr) 200)
+              (if (fx> (fx+ hi 1) (len (cdr pr)))
+                (res/Err (s/DwErrIo "S3 200 full body shorter than requested range"))
+                (res/Ok (sub (cdr pr) lo (fx+ hi 1)))))
+             ((fx= (car pr) 404) (res/Err (s/DwErrNotFound (cat "S3 range object not found: " key))))
+             (t (res/Err (s/DwErrIo (cat "S3 GET Range failed with HTTP " (str (car pr))))))))))))
+
+  ;; DELETE object from S3-compatible store.
+  (def dw-s3-delete ((cfg DwS3Config) (key str)) -> (res/Result bool s/DwErr) !io
+    (match (s3-exec-req cfg "DELETE" key "" "")
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (if (or (fx= (car pr) 200) (fx= (car pr) 204))
+         (res/Ok t)
+         (res/Err (s/DwErrIo (cat "S3 DELETE failed with HTTP " (str (car pr)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Embedded SigV4-Authenticated Mock S3 Server Actor (For Hermetic E2E & DST!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Constant-time string compare for SigV4 signature verification.
+  (def- ct-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
+    (if (fx>= i n) (fx= diff 0) (ct-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i))))))
+
+  ;; Length-checked constant-time equality for SigV4 signatures.
+  (def- ct-eq ((a str) (b str)) -> bool (and (fx= (len a) (len b)) (ct-eq-loop a b 0 (len a) 0)))
+
+  ;; Read HTTP headers up to 16 KiB under deadline.
+  (def- mock-read-hdrs ((fd i64) (got i64) (dl i64) (acc (list str))) -> (res/Result (pair str i64) s/DwErr) !io
+    (let* ((buf (bytes-concat (reverse acc)))
+           (hend (string-find buf "\r\n\r\n" 0)))
+      (cond
+        ((fx>= hend 0) (res/Ok (cons buf hend)))
+        ((fx>= got 16384) (res/Err (s/DwErrValueTooLarge "S3 mock header > 16 KiB")))
+        (t
+         (let ((tms (rem-ms dl)))
+           (if (fx<= tms 0)
+             (res/Err (s/DwErrIo "S3 mock header timeout"))
+             (let ((ch (net/acr-tcp-read-opt fd 4096 tms)))
+               (if (or (null ch) (fx= (len ch) 0))
+                 (res/Err (s/DwErrIo "S3 mock EOF"))
+                 (mock-read-hdrs fd (fx+ got (len ch)) dl (cons ch acc))))))))))
+
+  ;; Extract lowercase header value by exact anchored header name (e.g. "authorization").
+  (def- find-hdr-val ((hdrs str) (pos i64) (end i64) (want-k str)) -> str
+    (if (fx>= pos end)
+      ""
+      (let* ((nl (string-find hdrs "\r\n" pos))
+             (lend (if (or (fx< nl 0) (fx> nl end)) end nl))
+             (next-p (if (fx< lend end) (fx+ lend 2) end))
+             (line (sub hdrs pos lend))
+             (col (bytes-find-byte line 0 58)))
+        (if (and (fx> col 0) (equal (string-downcase (sub line 0 col)) want-k))
+          (let* ((s0 (fx+ col 1))
+                 (s1 (if (and (fx< s0 (len line)) (fx= (byte line s0) 32)) (fx+ s0 1) s0)))
+            (sub line s1 (len line)))
+          (find-hdr-val hdrs next-p end want-k)))))
+
+  ;; Format S3 mock HTTP response.
+  (def- s3-resp ((code i64) (reason str) (body str)) -> str
+    (bytes-concat (list "HTTP/1.1 " (str code) " " reason "\r\nContent-Length: " (str (len body))
+                        "\r\nConnection: close\r\n\r\n" body)))
+
+  ;; Handle one SigV4-authenticated S3 mock connection (PUT / GET / GET Range / DELETE).
+  (def- handle-s3-mock-conn ((cfd i64) (cfg DwS3Config) (store (map str str))) -> (map str str) !io
+    (let ((dl (fx+ (sys-time-ns) 10000000000)))
+      (match (mock-read-hdrs cfd 0 dl nil)
+        ((res/Err _) store)
+        ((res/Ok pr)
+         (let* ((buf (car pr))
+                (hend (cdr pr))
+                (rl-end (let ((p (string-find buf "\r\n" 0))) (if (or (fx< p 0) (fx> p hend)) hend p)))
+                (rline (sub buf 0 rl-end))
+                (sp1 (bytes-find-byte rline 0 32))
+                (sp2 (if (fx> sp1 0) (bytes-find-byte rline (fx+ sp1 1) 32) -1))
+                (hstart (if (fx< rl-end hend) (fx+ rl-end 2) hend)))
+           (if (or (fx<= sp1 0) (fx<= sp2 sp1))
+             (let* ((rb (s3-resp 400 "Bad Request" "bad line"))
+                    (_w (tcp-write-all cfd rb 0 (len rb) dl)))
+               store)
+             (let* ((meth (sub rline 0 sp1))
+                    (uri (sub rline (fx+ sp1 1) sp2))
+                    (amz-date (find-hdr-val buf hstart hend "x-amz-date"))
+                    (psha (find-hdr-val buf hstart hend "x-amz-content-sha256"))
+                    (got-auth (find-hdr-val buf hstart hend "authorization"))
+                    (cl-str (find-hdr-val buf hstart hend "content-length"))
+                    (rng-str (find-hdr-val buf hstart hend "range"))
+                    (want-auth (dw-s3-sigv4-auth cfg meth uri amz-date psha))
+                    (req-s (amz-date->epoch-s amz-date))
+                    (srv-s (s3-cur-epoch-s cfg))
+                    (skew (if (fx>= req-s srv-s) (fx- req-s srv-s) (fx- srv-s req-s))))
+               ;; Enforce valid ISO-8601 date, +/- 15 min (900 s) AWS SigV4 replay window, and constant-time HMAC!
+               (if (or (fx< req-s 0) (fx> skew 900) (not (ct-eq got-auth want-auth)))
+                 (let* ((rb (s3-resp 403 "Forbidden" "SigV4 mismatch"))
+                        (_w (tcp-write-all cfd rb 0 (len rb) dl)))
+                   store)
+                 (let* ((clen (if (fx= (len cl-str) 0) 0 (parse-dec-cap cl-str 0 (len cl-str) 0 67108864)))
+                        (bstart (fx+ hend 4))
+                        (have (fx- (len buf) bstart)))
+                   (if (fx< clen 0)
+                     (let* ((rb (s3-resp 400 "Bad Request" "bad content-length"))
+                            (_w (tcp-write-all cfd rb 0 (len rb) dl)))
+                       store)
+                     (match (if (fx>= have clen)
+                              (res/Ok (sub buf bstart (fx+ bstart clen)))
+                              (match (tcp-read-exact cfd (fx- clen have) 0 dl nil)
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok rest) (res/Ok (cat (sub buf bstart (len buf)) rest)))))
+                       ((res/Err _) store)
+                       ((res/Ok body)
+                        (cond
+                          ((not (ct-eq (crypto/sha256-hex body) psha))
+                           (let* ((rb (s3-resp 400 "Bad Request" "payload sha256 mismatch"))
+                                  (_w (tcp-write-all cfd rb 0 (len rb) dl)))
+                             store))
+                          ((equal meth "PUT")
+                           (let* ((rb (s3-resp 200 "OK" ""))
+                                  (_w (tcp-write-all cfd rb 0 (len rb) dl)))
+                             (put store uri body)))
+                          ((equal meth "GET")
+                           (if (not (has store uri))
+                             (let* ((rb (s3-resp 404 "Not Found" "NoSuchKey"))
+                                    (_w (tcp-write-all cfd rb 0 (len rb) dl)))
+                               store)
+                             (let ((obj (get store uri)))
+                               (if (and (fx> (len rng-str) 6) (string-eq-at rng-str 0 "bytes="))
+                                 (let* ((dash (bytes-find-byte rng-str 6 45))
+                                        (s-lo (if (fx> dash 6) (sub rng-str 6 dash) ""))
+                                        (s-hi (if (and (fx> dash 6) (fx< (fx+ dash 1) (len rng-str)))
+                                                (sub rng-str (fx+ dash 1) (len rng-str))
+                                                ""))
+                                        (lo (parse-dec-cap s-lo 0 (len s-lo) 0 (len obj)))
+                                        (hi (parse-dec-cap s-hi 0 (len s-hi) 0 (len obj))))
+                                   (if (or (fx< dash 6) (fx< lo 0) (fx< hi lo) (fx>= hi (len obj)))
+                                     (let* ((rb (s3-resp 416 "Range Not Satisfiable" ""))
+                                            (_w (tcp-write-all cfd rb 0 (len rb) dl)))
+                                       store)
+                                     (let* ((rb (s3-resp 206 "Partial Content" (sub obj lo (fx+ hi 1))))
+                                            (_w (tcp-write-all cfd rb 0 (len rb) dl)))
+                                       store)))
+                                 (let* ((rb (s3-resp 200 "OK" obj))
+                                        (_w (tcp-write-all cfd rb 0 (len rb) dl)))
+                                   store)))))
+                          ((equal meth "DELETE")
+                           (let* ((rb (s3-resp 204 "No Content" ""))
+                                  (_w (tcp-write-all cfd rb 0 (len rb) dl)))
+                             (del store uri)))
+                          (t
+                           (let* ((rb (s3-resp 405 "Method Not Allowed" ""))
+                                  (_w (tcp-write-all cfd rb 0 (len rb) dl)))
+                             store)))))))))))))))
+
+  ;; Accept loop for SigV4-authenticated mock S3 server actor.
+  (def- s3-mock-loop ((lfd i64) (cfg DwS3Config) (store (map str str)) (rem i64) (idle i64)) -> i64 !io
+    (if (or (fx<= rem 0) (fx<= idle 0))
+      (let ((_c (net/acr-tcp-close lfd))) 0)
+      (let ((cfd (net/acr-tcp-accept-opt lfd 2000)))
+        (if (null cfd)
+          (s3-mock-loop lfd cfg store rem (fx- idle 1))
+          (let* ((st2 (handle-s3-mock-conn cfd cfg store))
+                 (_cc (net/acr-tcp-close cfd)))
+            (s3-mock-loop lfd cfg st2 (fx- rem 1) idle))))))
+
+  ;; Start an embedded SigV4-authenticated S3-compatible mock server actor anchored at UTC `epoch-base-s`!
+  (def dw-s3-mock-start ((bucket str) (access-key str) (secret-key str) (epoch-base-s i64) (max-reqs i64))
+                        -> (res/Result DwS3Config s/DwErr) (!io !actors)
+    (cond
+      ((not (dw-s3-valid-key-p bucket)) (res/Err (s/DwErrInvalidArg "invalid S3 bucket name")))
+      ((fx< (len secret-key) 16) (res/Err (s/DwErrInvalidArg "S3 secret-key must be >= 16 bytes")))
+      (t
+       (let ((fp (net/acr-tcp-listen-opt 0)))
+         (if (null fp)
+           (res/Err (s/DwErrIo "S3 mock listen failed"))
+           (let* ((lfd (car fp))
+                  (port (cdr fp))
+                  (m0 (sys-time-ns))
+                  (cfg (make-dws3config "127.0.0.1" port bucket "us-east-1" access-key secret-key epoch-base-s m0))
+                  (_p (spawn (lambda ((a (pair i64 DwS3Config))) -> i64
+                               (s3-mock-loop (car a) (cdr a) (make-map) max-reqs 30))
+                             (list (cons lfd cfg)))))
+             (res/Ok cfg)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Linearizable Raft-Replicated Lakehouse Catalog (`acr_raft` + S3 Store!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Distributed Lakehouse Catalog backed by an `acr_raft` consensus cluster + S3/HTTP object store.
+  (struct DwRaftCatalog
+    (cluster raft/RaftCluster)
+    (s3 DwS3Config)
+    (timeout-ms i64))
+
+  ;; Boot an n-node (e.g. 3 or 5) Raft Lakehouse Catalog cluster and await initial leader election!
+  (def dw-raft-catalog-start ((n-nodes i64) (s3 DwS3Config) (timeout-ms i64))
+                             -> (res/Result DwRaftCatalog s/DwErr) !actors
+    (if (or (fx< n-nodes 1) (fx> n-nodes 9))
+      (res/Err (s/DwErrInvalidArg "Raft catalog requires 1..9 nodes"))
+      (let* ((cl (raft/raft-cluster-start n-nodes))
+             (ldr (raft/raft-await-leader cl timeout-ms)))
+        (if (fx< ldr 0)
+          (let ((_s (raft/raft-cluster-stop cl)))
+            (res/Err (s/DwErrIo "Raft catalog failed to elect leader within timeout")))
+          ;; Initialize single authoritative linearizable Raft catalog index key (`tname=ver:mkey\n`).
+          (let ((_init (raft/raft-kv-put cl "dw/catalog/index" "" timeout-ms)))
+            (res/Ok (make-dwraftcatalog cl s3 timeout-ms)))))))
+
+  ;; Stop Raft catalog cluster cleanly.
+  (def dw-raft-catalog-stop ((rc DwRaftCatalog)) -> bool !actors
+    (raft/raft-cluster-stop (dwraftcatalog-cluster rc)))
+
+  ;; Await active Raft leader (returns leader node id >= 0 or -1 on timeout).
+  (def dw-raft-await-leader ((rc DwRaftCatalog)) -> i64 !actors
+    (raft/raft-await-leader (dwraftcatalog-cluster rc) (dwraftcatalog-timeout-ms rc)))
+
+  ;; Chaos/fault-injection controls forwarding directly to `acr_raft`.
+  (def dw-raft-kill-node ((rc DwRaftCatalog) (id i64)) -> bool !actors
+    (raft/raft-kill-node (dwraftcatalog-cluster rc) id))
+
+  (def dw-raft-restart-node ((rc DwRaftCatalog) (id i64)) -> bool !actors
+    (raft/raft-restart-node (dwraftcatalog-cluster rc) id))
+
+  (def dw-raft-partition ((rc DwRaftCatalog) (ga (list i64)) (gb (list i64))) -> bool !actors
+    (raft/raft-partition (dwraftcatalog-cluster rc) ga gb))
+
+  (def dw-raft-heal ((rc DwRaftCatalog)) -> bool !actors
+    (raft/raft-heal (dwraftcatalog-cluster rc)))
+
+  ;; Single authoritative linearizable Raft catalog directory key (`tname=ver:mkey\n` lines).
+  (def- raft-index-key () -> str "dw/catalog/index")
+
+  ;; Look up `tname` inside catalog index string (`tname=ver:mkey\n` entries), returning `ver:mkey` or nil.
+  (def- catalog-index-get ((idx str) (pos i64) (n i64) (tname str)) -> (? str)
+    (if (fx>= pos n)
+      nil
+      (let* ((nl (bytes-find-byte idx pos 10))
+             (lend (if (fx< nl 0) n nl))
+             (next-p (if (fx< lend n) (fx+ lend 1) n))
+             (eqp (bytes-find-byte idx pos 61)))
+        (if (and (fx> eqp pos) (fx< eqp lend) (equal (sub idx pos eqp) tname))
+          (sub idx (fx+ eqp 1) lend)
+          (catalog-index-get idx next-p n tname)))))
+
+  ;; Replace `tname`'s line in catalog index string with `tname=new-val\n`.
+  (def- catalog-index-put ((idx str) (pos i64) (n i64) (tname str) (new-val str) (found bool) (acc (list str))) -> str
+    (if (fx>= pos n)
+      (let ((out (if found acc (cons (cat tname "=" new-val "\n") acc))))
+        (bytes-concat (reverse out)))
+      (let* ((nl (bytes-find-byte idx pos 10))
+             (lend (if (fx< nl 0) n nl))
+             (next-p (if (fx< lend n) (fx+ lend 1) n))
+             (eqp (bytes-find-byte idx pos 61)))
+        (if (and (fx> eqp pos) (fx< eqp lend) (equal (sub idx pos eqp) tname))
+          (catalog-index-put idx next-p n tname new-val t (cons (cat tname "=" new-val "\n") acc))
+          (catalog-index-put idx next-p n tname new-val found (cons (cat (sub idx pos lend) "\n") acc))))))
+
+  ;; Parse Raft head pointer value `"<ver>:<manifest_key>"` into (pair ver key).
+  (def- parse-head-val ((v str)) -> (res/Result (pair i64 str) s/DwErr)
+    (let ((col (bytes-find-byte v 0 58)))
+      (if (fx<= col 0)
+        (res/Err (s/DwErrCorrupt "malformed Raft head pointer"))
+        (let ((ver (parse-dec-cap v 0 col 0 (s/DW-MAX-VERSION)))
+              (mkey (sub v (fx+ col 1) (len v))))
+          (if (or (fx< ver 0) (not (dw-s3-valid-key-p mkey)))
+            (res/Err (s/DwErrCorrupt "invalid version or manifest key in Raft head pointer"))
+            (res/Ok (cons ver mkey)))))))
+
+  ;; Atomically create a new table in the Raft catalog via ONE linearizable `raft-kv-cas` on `dw/catalog/index`!
+  ;; Checks existence BEFORE any S3 upload and uses a content-addressed `v_0_<h12>.alndwc` key (never overwrites!).
+  (def dw-raft-create-table! ((rc DwRaftCatalog) (tname str) (sc s/DwSchema)) -> (res/Result bool s/DwErr) (!io !actors)
+    (if (not (st/dw-valid-table-name-p tname))
+      (res/Err (s/DwErrInvalidArg (cat "invalid table name: " tname)))
+      (let* ((cl (dwraftcatalog-cluster rc))
+             (tms (dwraftcatalog-timeout-ms rc))
+             (old-idx (raft/raft-kv-get cl (raft-index-key) tms)))
+        (cond
+          ((null old-idx)
+           (res/Err (s/DwErrIo "Raft catalog index unavailable")))
+          ((not (null (catalog-index-get old-idx 0 (len old-idx) tname)))
+           (res/Err (s/DwErrExists (cat "table already exists in Raft catalog: " tname))))
+          (t
+           (let ((m0 (f/make-dwmanifest 0 (fx/ (sys-time-ns) 1000) (f/COMMIT-NON-CDC) 0 0 0 sc (pvec-empty) (pvec-empty))))
+             (match (f/dw-manifest-encode m0)
+               ((res/Err e) (res/Err e))
+               ((res/Ok mbs)
+                (let* ((mhash (sub (crypto/sha256-hex mbs) 0 12))
+                       (mkey (cat tname "/snapshots/v_0_" mhash ".alndwc"))
+                       (new-idx (cat old-idx tname "=0:" mkey "\n")))
+                  (match (dw-s3-put (dwraftcatalog-s3 rc) mkey mbs)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok _)
+                     (if (raft/raft-kv-cas cl (raft-index-key) old-idx new-idx tms)
+                       (res/Ok t)
+                       (res/Err (s/DwErrConflict (cat "Raft catalog CAS conflict creating table: " tname)))))))))))))))
+
+  ;; Linearizable ReadIndex open of current head (ver . DwManifest) from Raft index + S3!
+  (def dw-raft-open-head ((rc DwRaftCatalog) (tname str)) -> (res/Result (pair i64 f/DwManifest) s/DwErr) (!io !actors)
+    (if (not (st/dw-valid-table-name-p tname))
+      (res/Err (s/DwErrInvalidArg (cat "invalid table name: " tname)))
+      (let ((idx (raft/raft-kv-get (dwraftcatalog-cluster rc) (raft-index-key) (dwraftcatalog-timeout-ms rc))))
+        (if (null idx)
+          (res/Err (s/DwErrIo "Raft catalog index unavailable"))
+          (let ((raw (catalog-index-get idx 0 (len idx) tname)))
+            (if (or (null raw) (fx= (len raw) 0))
+              (res/Err (s/DwErrNotFound (cat "table not found in Raft catalog: " tname)))
+              (match (parse-head-val raw)
+                ((res/Err e) (res/Err e))
+                ((res/Ok pr)
+                 (match (dw-s3-get (dwraftcatalog-s3 rc) (cdr pr))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok mbs)
+                    (match (f/dw-manifest-decode mbs)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok m)
+                       (if (not (fx= (f/dwmanifest-version m) (car pr)))
+                         (res/Err (s/DwErrCorrupt "S3 manifest version != Raft head version"))
+                         (res/Ok (cons (car pr) m)))))))))))))))
+
+  ;; Upload new ALNDW1 stripes [i..n) to S3 with content-addressed unique names, verifying before upload!
+  (def- upload-stripes-s3 ((s3 DwS3Config) (tname str) (sc s/DwSchema) (next-ver i64)
+                           (sts (pvec c/DwStripe)) (req-codec i64) (i i64) (n i64)
+                           (acc (pvec str))) -> (res/Result (pvec str) s/DwErr) !io
+    (if (fx>= i n)
+      (res/Ok acc)
+      (match (f/dw-stripe-encode-codec sc (pvec-ref sts i) req-codec)
+        ((res/Err e) (res/Err e))
+        ((res/Ok sbs)
+         (match (f/dw-stripe-verify-all sc sbs (f/TrustWarehouse))
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (let* ((h16 (sub (crypto/sha256-hex sbs) 0 16))
+                   (nm (cat "s_" (str next-ver) "_" (str i) "_" h16 ".alndw"))
+                   (okey (cat tname "/stripes/" nm)))
+              (match (dw-s3-put s3 okey sbs)
+                ((res/Err e) (res/Err e))
+                ((res/Ok _) (upload-stripes-s3 s3 tname sc next-ver sts req-codec (fx+ i 1) n (pvec-push acc nm)))))))))))
+
+  ;; Append elements of b[i..n) onto pvec a.
+  (def- pvec-append-str ((a (pvec str)) (b (pvec str)) (i i64) (n i64)) -> (pvec str)
+    (if (fx>= i n) a (pvec-append-str (pvec-push a (pvec-ref b i)) b (fx+ i 1) n)))
+
+  ;; Atomically append stripes to a Raft-cataloged S3 lakehouse table via ONE linearizable Raft CAS!
+  (def dw-raft-commit-append! ((rc DwRaftCatalog) (tname str) (expected-parent i64)
+                               (new-stripes (pvec c/DwStripe)) (req-codec i64))
+                               -> (res/Result i64 s/DwErr) (!io !actors)
+    (if (not (st/dw-valid-table-name-p tname))
+      (res/Err (s/DwErrInvalidArg (cat "invalid table name: " tname)))
+      (let* ((cl (dwraftcatalog-cluster rc))
+             (tms (dwraftcatalog-timeout-ms rc))
+             (old-idx (raft/raft-kv-get cl (raft-index-key) tms)))
+        (if (null old-idx)
+          (res/Err (s/DwErrIo "Raft catalog index unavailable"))
+          (let ((raw (catalog-index-get old-idx 0 (len old-idx) tname)))
+            (if (or (null raw) (fx= (len raw) 0))
+              (res/Err (s/DwErrNotFound (cat "table not found in Raft catalog: " tname)))
+              (match (parse-head-val raw)
+                ((res/Err e) (res/Err e))
+                ((res/Ok hpr)
+                 (let ((hver (car hpr))
+                       (old-mkey (cdr hpr)))
+                   (if (and (fx>= expected-parent 0) (not (fx= hver expected-parent)))
+                     (res/Err (s/DwErrConflict "Raft catalog CAS conflict: expected_parent != head"))
+                     (match (dw-s3-get (dwraftcatalog-s3 rc) old-mkey)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok old-mbs)
+                        (match (f/dw-manifest-decode old-mbs)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok head-m)
+                           (let ((next-ver (fx+ hver 1))
+                                 (sc (f/dwmanifest-schema head-m)))
+                             (match (upload-stripes-s3 (dwraftcatalog-s3 rc) tname sc next-ver new-stripes
+                                                       req-codec 0 (pvec-len new-stripes) (pvec-empty))
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok added)
+                                (let* ((all-st (pvec-append-str (f/dwmanifest-stripes head-m) added 0 (pvec-len added)))
+                                       (next-m (f/make-dwmanifest next-ver (fx/ (sys-time-ns) 1000) (f/COMMIT-NON-CDC)
+                                                                  (f/dwmanifest-source-id head-m)
+                                                                  (f/dwmanifest-incarnation head-m)
+                                                                  (f/dwmanifest-last-tx-id head-m)
+                                                                  sc all-st (f/dwmanifest-deletes head-m))))
+                                  (match (f/dw-manifest-encode next-m)
+                                    ((res/Err e) (res/Err e))
+                                    ((res/Ok nmbs)
+                                     (let* ((mhash (sub (crypto/sha256-hex nmbs) 0 12))
+                                            (new-mkey (cat tname "/snapshots/v_" (str next-ver) "_" mhash ".alndwc"))
+                                            (new-hval (cat (str next-ver) ":" new-mkey))
+                                            (new-idx (catalog-index-put old-idx 0 (len old-idx) tname new-hval nil nil)))
+                                       (match (dw-s3-put (dwraftcatalog-s3 rc) new-mkey nmbs)
+                                         ((res/Err e) (res/Err e))
+                                         ((res/Ok _)
+                                          (if (raft/raft-kv-cas cl (raft-index-key) old-idx new-idx tms)
+                                            (res/Ok next-ver)
+                                            (res/Err (s/DwErrConflict "Raft catalog CAS lost race to concurrent writer"))))))))))))))))))))))))))
+
+  ;; Fetch and CRC32C-decode all stripes of manifest from S3 into a validated DwTable!
+  (def- fetch-stripes-s3 ((s3 DwS3Config) (tname str) (sc s/DwSchema) (names (pvec str)) (i i64) (n i64)
+                          (acc (pvec c/DwStripe))) -> (res/Result (pvec c/DwStripe) s/DwErr) !io
+    (if (fx>= i n)
+      (res/Ok acc)
+      (let ((okey (cat tname "/stripes/" (pvec-ref names i))))
+        (match (dw-s3-get s3 okey)
+          ((res/Err e) (res/Err e))
+          ((res/Ok sbs)
+           (match (f/dw-stripe-decode sc sbs (f/TrustWarehouse))
+             ((res/Err e) (res/Err e))
+             ((res/Ok st) (fetch-stripes-s3 s3 tname sc names (fx+ i 1) n (pvec-push acc st)))))))))
+
+  ;; Linearizable read of a complete Raft-cataloged S3 lakehouse table!
+  (def dw-raft-read-table ((rc DwRaftCatalog) (tname str)) -> (res/Result c/DwTable s/DwErr) (!io !actors)
+    (match (dw-raft-open-head rc tname)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (let* ((m (cdr pr))
+              (sc (f/dwmanifest-schema m))
+              (sn (f/dwmanifest-stripes m)))
+         (match (fetch-stripes-s3 (dwraftcatalog-s3 rc) tname sc sn 0 (pvec-len sn) (pvec-empty))
+           ((res/Err e) (res/Err e))
+           ((res/Ok sts) (res/Ok (c/dw-table-from-stripes sc sts)))))))))
