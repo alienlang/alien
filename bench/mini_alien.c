@@ -2543,7 +2543,7 @@ static int cmd_eval_symbolic(const char *path) {
  * 8. Workload 3: parallel-batch <repo-root> <workers>
  * ========================================================================= */
 
-#define PAR_FILE_COUNT 18
+enum { PAR_FILE_COUNT = 18, PAR_TOTAL_JOBS = PAR_FILE_COUNT * 4 };
 
 static const char *const PAR_FILES[PAR_FILE_COUNT] = {
     "src/xa_ir_asm.aln",
@@ -2565,8 +2565,6 @@ static const char *const PAR_FILES[PAR_FILE_COUNT] = {
     "tools/xa_eval_ext.aln",
     "tools/xa_self_test.aln"
 };
-
-#define PAR_TOTAL_JOBS (PAR_FILE_COUNT * 4)
 
 typedef struct ParShared {
     char *paths[PAR_FILE_COUNT];
