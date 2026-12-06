@@ -308,7 +308,8 @@
           (verify-cands-f32 s data poff cents d (fx+ j 1) m cid d2)
           (verify-cands-f32 s data poff cents d (fx+ j 1) m best-id best-d)))))
 
-  ;; Exact-certified nearest centroid for f64 point pts[poff..]: AVX2 top-8 + f64 certificate with full f64 fallback.
+  ;; Exact-certified nearest centroid for f64 point pts[poff..]: AVX2 top-8 + f64 certificate with full f64 fallback;
+  ;; the certificate budgets binary64 rounding of qn2 and of every exact distance, so far points keep canonical f64 ties.
   (def- nearest-exact-f64 ((cs CentSlab) (pts f64-vec) (poff i64) (s !f64-vec)
                             (ei i32-vec) (eu u8-vec)) -> i64
     (let ((k (centslab-k cs))
@@ -332,12 +333,16 @@
                    (rmax (centslab-rmax cs))
                    (delta (f64* (f64* (f64 (fx+ d 16)) 2.384185791015625e-7)
                             (f64+ (f64* rmax rmax) (f64* 2.0 (f64* (f64sqrt qn2) rmax)))))
-                   (lb (f64- (f64+ qn2 kw) delta)))
-              (if (and (h/ann-finite? lb) (f64> lb (f64* (cdr pr) s2)))
+                   (lb (f64- (f64+ qn2 kw) delta))
+                   (dk-s (f64* (cdr pr) s2))
+                   (mag (f64+ (f64+ qn2 (if (f64< kw 0.0) (f64- 0.0 kw) kw)) (f64+ delta dk-s)))
+                   (tau (f64* mag (f64* (f64 (fx+ d 8)) 2.220446049250313e-16))))
+              (if (and (h/ann-finite? lb) (h/ann-finite? tau) (f64> lb (f64+ dk-s tau)))
                 (car pr)
                 (argmin-f64-exact pts poff cents k d 0 0 1.0e308))))))))
 
-  ;; Exact-certified nearest centroid for f32 point data[poff..]: AVX2 top-8 + f64 certificate with full f64 fallback.
+  ;; Exact-certified nearest centroid for f32 point data[poff..]: AVX2 top-8 + f64 certificate with full f64 fallback;
+  ;; the certificate budgets binary64 rounding of qn2 and of every exact distance, so far points keep canonical f64 ties.
   (def- nearest-exact-f32 ((cs CentSlab) (data f32-vec) (poff i64) (s !f64-vec)
                             (ei i32-vec) (eu u8-vec)) -> i64
     (let ((k (centslab-k cs))
@@ -361,8 +366,11 @@
                    (rmax (centslab-rmax cs))
                    (delta (f64* (f64* (f64 (fx+ d 16)) 2.384185791015625e-7)
                             (f64+ (f64* rmax rmax) (f64* 2.0 (f64* (f64sqrt qn2) rmax)))))
-                   (lb (f64- (f64+ qn2 kw) delta)))
-              (if (and (h/ann-finite? lb) (f64> lb (f64* (cdr pr) s2)))
+                   (lb (f64- (f64+ qn2 kw) delta))
+                   (dk-s (f64* (cdr pr) s2))
+                   (mag (f64+ (f64+ qn2 (if (f64< kw 0.0) (f64- 0.0 kw) kw)) (f64+ delta dk-s)))
+                   (tau (f64* mag (f64* (f64 (fx+ d 8)) 2.220446049250313e-16))))
+              (if (and (h/ann-finite? lb) (h/ann-finite? tau) (f64> lb (f64+ dk-s tau)))
                 (car pr)
                 (argmin-f32-exact data poff cents k d 0 0 1.0e308))))))))
 
