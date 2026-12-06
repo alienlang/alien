@@ -1,13 +1,18 @@
 ;;; tests/exp_script_raises_test.aln -- Wave-1 regressions for pure lib/exp modules that report errors by raising
 ;;; Needs !try (so it cannot run under --caps none like tests/exp_script_pure_test.aln):
 ;;;   build/alien --lib-dir lib --file tests/exp_script_raises_test.aln --run main
-;;; Covers strict exp.sjson encoding (LOW 16/19), the exp.json stringify depth cap (LOW 10), and exp.str
-;;; join-nonempty on non-strings (LOW 23).
+;;; Covers strict exp.sjson encoding (LOW 16/19), the exp.json stringify depth cap (LOW 10), exp.str
+;;; join-nonempty on non-strings (LOW 23), and the exp.str / exp.regex / exp.sse / exp.prof 64 MiB error text
+;;; (audit a1cb1af3 LOW).
 
 (import exp.sjson :as j)
 (import exp.json :as json)
 (import exp.jsonl :as jsonl)
 (import exp.str :as s)
+(import exp.regex :as re)
+(import exp.sse :as sse)
+(import exp.prof :as prof)
+(import result :as r)
 
 ;; Raises a descriptive error unless cond-val is truthy.
 (def assert-true (name cond-val)
@@ -69,10 +74,38 @@
     (assert-true "sjson pretty rejects a negative 4301-digit integer in a map"
                  (raises-with-p (lambda () (j/encode-pretty (map "n" too-wide-neg))) "4300 digits"))))
 
+;; sb with k more copies of byte b.
+(def fill-bytes ((sb !strbuf) (b i64) (k i64)) -> !strbuf
+  (if (fx<= k 0) sb (fill-bytes (strbuf-push-byte! sb b) b (fx- k 1))))
+
+;; exp.str, exp.regex, exp.sse and exp.prof builders raise the runtime's exact 64 MiB text (trailing newline
+;; included), so an xa-try caller sees one message for every oversized result; the long replacements make each
+;; builder stop early, 22.4M 0xFF bytes decode to 3 bytes each, and one escape sends the 64 MiB JSON string through
+;; the buffered decoder.
+(def test-str-limit-text () (!try !dyn)
+  (let* ((big (s/repeat "a" 33554433))
+         (rep (s/repeat "b" 4096))
+         (rx (match (re/regex-compile "a") ((r/Ok x) x) ((r/Err e) (error e))))
+         (rt (raise-msg (lambda () (cat big big)))))
+    (assert-equal "runtime 64 MiB text" "String length limit exceeded (limit 67108864 bytes)\n" rt)
+    (assert-equal "exp.str bytes-to-hex raises the runtime's text" rt (raise-msg (lambda () (s/bytes-to-hex big))))
+    (assert-equal "exp.str replace-all raises the runtime's text" rt (raise-msg (lambda () (s/replace-all big "a" rep))))
+    (assert-equal "exp.regex replace-all raises the runtime's text" rt
+                  (raise-msg (lambda () (re/regex-replace-all rx big rep))))
+    (assert-equal "exp.sse UTF-8 replacement raises the runtime's text" rt
+                  (raise-msg (lambda () (sse/parse-events (s/repeat (bytes-byte 255) 22369622)))))
+    (assert-equal "exp.prof escaped JSON string raises the runtime's text" rt
+                  (raise-msg (lambda ()
+                               (prof/json-decode
+                                 (strbuf-to-str
+                                   (strbuf-push-byte! (fill-bytes (strbuf-push-str! (strbuf-new 67108870) "\"\\n") 97 67108864)
+                                                      34))))))))
+
 ;; Runs every raising-path regression check, failing fast with the first mismatch.
 (def run-all () (!try !dyn)
   (test-json-int-fast-path)
   (test-json-int-limit)
+  (test-str-limit-text)
   (let ((bad (cat "a" (bytes-byte 255) "b")))
     (assert-true "LOW16 sjson encode rejects invalid UTF-8 values" (raises-with-p (lambda () (j/encode bad)) "not valid UTF-8"))
     (assert-true "LOW16 sjson encode rejects invalid UTF-8 keys" (raises-with-p (lambda () (j/encode (map bad 1))) "not valid UTF-8"))
