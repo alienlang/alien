@@ -1011,6 +1011,8 @@ xat_compiler_modules() ->
         "xa_be_wasm_isel",
         "xa_comp_mac",
         "xa_comp_traits",
+        "xa_comp_traits_mono",
+        "xa_comp_traits_prepass",
         "xa_comp_types",
         "xa_comp_o2",
         "xa_comp_o2_rewrite",
