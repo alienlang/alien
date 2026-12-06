@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 40 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 38 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_selftest/0, xa_be_a64_rotate_selftest/0]).
+-export([xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_selftest/0]).
 
 %% Regression: GPR moves to or from the 16-byte FP parcopy temps (`mem-16tmp`/`mem-simd`) lower to 8-byte `ldur`/`stur`
 %% instead of being dropped, so mixed GPR/FP cycles closed through shared raw slots deliver every value.
@@ -1596,7 +1596,6 @@ xa_be_a64_selftest_encoder_bit_pattern_spot() ->
         false -> error("a64 mixed GPR/FP parcopy selftest failed")
     end,
     _Cmp0TstCheck = xa_be_a64_cmp0_tst_selftest(),
-    _RotateCheck = xa_be_a64_rotate_selftest(),
     _R11PeepFail = xa_be_a64_r11_peep_edge_selftest(),
     _R11PeepCheck = case (_R11PeepFail =:= nil orelse _R11PeepFail =:= []) of
         true -> true;
@@ -3292,62 +3291,6 @@ xa_be_a64_selftest_adversarial_audit_regressions_bjoin(Cmod0, SbTrIr) ->
         false -> nil
     end,
     [R15Ok, AdvOk].
-
-%% Counts of the 64-bit rotates `(ror-i64 rd rn k)` in an AArch64 IR list, in order.
-% local
-xa_be_a64_st_ror64_cnts(Ir, Acc) ->
-    case (Ir =:= nil orelse Ir =:= []) of
-        true -> lists:reverse(Acc);
-        false -> case (al_pairp(al_car(Ir)) andalso (al_car(al_car(Ir)) =:= 'ror-i64')) of
-            true -> xa_be_a64_st_ror64_cnts(al_cdr(Ir), al_cons(al_nth(3, al_car(Ir)), Acc));
-            false -> xa_be_a64_st_ror64_cnts(al_cdr(Ir), Acc)
-        end
-    end.
-
-%% The rotate idiom of `xa-be-x64-rot-selftest-src` lowers to one `ror xd, xn, #(64-k)` (EXTR, full and fast RA)
-%% and the near misses (BigInt shift counts included, Neon 98cef53d MEDIUM-1) get none; the EXTR words match GNU
-%% objdump and clang for sample registers and counts.
-xa_be_a64_rotate_selftest() ->
-    Pr = xa_air_parse_str(xa_be_x64_rot_selftest_src()),
-    Full = case al_truthy(al_car(Pr)) of
-        true -> xa_be_a64_compile_mod_opts(al_cdr(Pr), #{}, xa_cmod_new(), nil, true);
-        false -> xa_air_err("rot parse")
-    end,
-    Fast = case al_truthy(al_car(Pr)) of
-        true -> xa_be_a64_compile_mod_opts(al_cdr(Pr), #{}, xa_cmod_new(), true, true);
-        false -> xa_air_err("rot parse")
-    end,
-    Fi = case al_truthy(xa_air_err_p(Full)) of
-        true -> nil;
-        false -> al_nth(0, al_cdr(Full))
-    end,
-    Ai = case al_truthy(xa_air_err_p(Fast)) of
-        true -> nil;
-        false -> al_nth(0, al_cdr(Fast))
-    end,
-    case ((not al_truthy(xa_air_err_p(Full))) andalso
-        (not al_truthy(xa_air_err_p(Fast))) andalso
-        (xa_be_a64_st_ror64_cnts(al_nth(0, Fi), nil) =:= [33]) andalso
-        (xa_be_a64_st_ror64_cnts(al_nth(1, Fi), nil) =:= [1]) andalso
-        (xa_be_a64_st_ror64_cnts(al_nth(2, Fi), nil) =:= [57]) andalso
-        (xa_be_a64_st_ror64_cnts(al_nth(0, Ai), nil) =:= [33]) andalso
-        (xa_be_a64_st_ror64_cnts(al_nth(2, Ai), nil) =:= [57]) andalso
-        al_null(xa_be_a64_st_ror64_cnts(al_nth(3, Fi), nil)) andalso
-        al_null(xa_be_a64_st_ror64_cnts(al_nth(4, Fi), nil)) andalso
-        al_null(xa_be_a64_st_ror64_cnts(al_nth(5, Fi), nil)) andalso
-        al_null(xa_be_a64_st_ror64_cnts(al_nth(6, Fi), nil)) andalso
-        al_null(xa_be_a64_st_ror64_cnts(al_nth(7, Fi), nil)) andalso
-        al_null(xa_be_a64_st_ror64_cnts(al_nth(8, Fi), nil)) andalso
-        al_null(xa_be_a64_st_ror64_cnts(al_nth(9, Fi), nil)) andalso
-        al_null(xa_be_a64_st_ror64_cnts(al_nth(8, Ai), nil)) andalso
-        al_null(xa_be_a64_st_ror64_cnts(al_nth(9, Ai), nil)) andalso
-        (xa_be_a64_inst_word(['ror-i64', 0, 1, 33], 0, nil) == 2478933024) andalso
-        (xa_be_a64_inst_word(['ror-i64', 28, 28, 1], 0, nil) == 2480670620) andalso
-        (xa_be_a64_inst_word(['ror-i64', 5, 30, 63], 0, nil) == 2480865221) andalso
-        (xa_be_a64_inst_word(['ror-i64', 17, 16, 32], 0, nil) == 2479915537)) of
-        true -> true;
-        false -> error("a64 selftest: 64-bit rotate idiom (ror/EXTR) regression")
-    end.
 
 %% Alien semantics helpers
 

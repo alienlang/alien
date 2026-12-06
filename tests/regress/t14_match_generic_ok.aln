@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T14 typed ADT `match` binders on generic ADTs: the binder takes the field type instantiated by the
+;; matched value's type arguments, whether the scrutinee is a typed parameter (an exhaustive `case` on a
+;; `(Result (or 'get 'post) str)` payload needs no catch-all) or any other expression whose static type is the ADT
+;; (a call result), and nested patterns read the inner ADT's fields at the outer instantiation.
+(data (Result a e) (Ok (val a)) (Err (err e)))
+(data (Duo a b) (P (fst a) (snd b)))
+(def code ((r (Result (or 'get 'post) str))) -> i64
+  (match r ((Ok v) (case v ((get) 1) ((post) 2))) ((Err m) (+ 100 (string-length m)))))
+(def ok-verb ((v (or 'get 'post))) -> (Result (or 'get 'post) str) (Ok v))
+(def err-verb ((m str)) -> (Result (or 'get 'post) str) (Err m))
+(def parse ((x i64)) -> (Result i64 str) (if (> x 0) (Ok x) (Err "neg")))
+(def via-call ((x i64)) -> i64 (match (parse x) ((Ok n) (* n 2)) ((Err m) (- 0 (string-length m)))))
+(def mkp ((x i64)) -> (Duo (Result i64 str) str) (P (parse x) "tag"))
+(def deep ((d (Duo (Result i64 str) str))) -> i64
+  (match d ((P (Ok n) s) (+ n (string-length s))) ((P (Err m) s) (* 10 (string-length m)))))
+(def main () -> (list i64)
+  (list (code (ok-verb 'get)) (code (ok-verb 'post)) (code (err-verb "abc"))
+        (via-call 21) (via-call -1) (deep (mkp 5)) (deep (mkp -5))))

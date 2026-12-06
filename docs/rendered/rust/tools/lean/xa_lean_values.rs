@@ -932,7 +932,11 @@ pub fn xal_aval_wrap_val_guard(ty: Val, val_expr: Val, body_expr: Val, tenv: Val
     let tps = (if ((!tenv.is_none()) && (tenv.len() >= 5)) { al_at(tenv, 4) } else { None });
     let u = xal_unwrap_opt_type(ty, None);
     let is_opt = head(u);
-    let inner = xal_unwrap_struct_type(tail(u), tenv);
+    let raw = tail(u);
+    let inner = xal_unwrap_struct_type(
+        (if al_truthy(&(xal_t14_ref_type_p(raw))) { head(tail(raw)) } else { raw }),
+        tenv
+    );
     let unm_fn = (if al_truthy(&(is_opt)) { "aGuardOptUnmodelled" } else { "aGuardUnmodelled" });
     if inner.is_none() {
         body_expr
@@ -1953,7 +1957,12 @@ fn xal_darec_all_params(darec: Val) -> Val {
 
 /// Resolves an Alien type expression under generic type-parameter bindings into an internal kind descriptor.
 pub fn xal_type_kind_in(ty: Val, tp_env: Val, smap: Val, dmap: Val, allow_aval: Val) -> Val {
-    if ty.is_none() {
+    if al_truthy(&(xal_t14_ref_type_p(ty))) {
+        al_or(
+            xal_t14_ref_kind(ty, tp_env, smap, dmap),
+            || xal_type_kind_in(head(tail(ty)), tp_env, smap, dmap, allow_aval)
+        )
+    } else if ty.is_none() {
         if al_truthy(&(allow_aval)) {
             sym("aval")
         } else {
@@ -2116,7 +2125,13 @@ pub fn xal_field_type_kind_in(ty: Val, tp_env: Val, smap: Val, dmap: Val) -> Val
 
 /// Detects whether a struct/variant field type is erased to `AVal` or drops a length guard in `_typed` despite enforcing a runtime field guard.
 pub fn xal_aval_field_guarded_p(ty: Val, tps: Val, tp_env: Val, smap: Val, dmap: Val) -> Val {
-    if ty.is_none() {
+    if al_truthy(&(xal_t14_ref_type_p(ty))) {
+        if (xal_t14_ref_kind(ty, tp_env, smap, dmap)).is_none() {
+            xal_aval_field_guarded_p(head(tail(ty)), tps, tp_env, smap, dmap)
+        } else {
+            None
+        }
+    } else if ty.is_none() {
         None
     } else if (!xal_vec_type_len(ty).is_none()) {
         true
@@ -2165,6 +2180,8 @@ pub fn xal_kind_lean_args(ks: Val, acc: Val) -> Val {
 pub fn xal_kind_lean_type_inner(k: Val, top_p: Val) -> Val {
     if (pairp(k) && al_truthy(&(xaln_tag_p(k, sym("utd"))))) {
         xal_kind_lean_type_inner(tail(k), top_p)
+    } else if al_truthy(&(xal_t14_ref_kind_p(k))) {
+        concat("(Subtype (α := ", xal_kind_lean_type(head(tail(k))), ") ", head(tail(tail(k))), ")")
     } else if al_eq(k, sym("int")) {
         "Int"
     } else if al_eq(k, sym("float")) {
@@ -2246,7 +2263,14 @@ pub fn xal_type_to_lean_args(tys: Val, tpset: Val, smap: Val, dmap: Val, acc: Va
 
 /// Translates an Alien type expression (with generic type variables in scope) into Lean 4 type syntax.
 pub fn xal_type_to_lean_inner(ty: Val, tpset: Val, smap: Val, dmap: Val, top_p: Val) -> Val {
-    if ty.is_none() {
+    if al_truthy(&(xal_t14_ref_type_p(ty))) {
+        let k = xal_t14_ref_kind(ty, None, smap, dmap);
+        if k.is_none() {
+            xal_type_to_lean_inner(head(tail(ty)), tpset, smap, dmap, top_p)
+        } else {
+            xal_kind_lean_type(k)
+        }
+    } else if ty.is_none() {
         "AVal"
     } else if symbolp(ty) {
         if ((!tpset.is_none()) && (!(member(ty, tpset)).is_none())) {

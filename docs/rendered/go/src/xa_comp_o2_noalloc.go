@@ -4592,7 +4592,7 @@ func xaO2PreLoop(stk any, funs any, globs any, cspec any, intop any) any {
 								}
 							}
 						} else if alEqual(hn, "__xa_uniq") {
-							if ((argc < 2) || (argc > 3)) {
+							if ((argc < 2) || (argc > 4)) {
 								panic("Malformed __xa_uniq form")
 							} else {
 								return xaO2PreLoop(alCons(alCons(nth(1, args), lex), rem), funs, globs, cspec, intop)

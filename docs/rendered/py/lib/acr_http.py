@@ -2079,7 +2079,7 @@ def acr_http__pool_actor_loop(limit: int, idle_ns: int, old_idle: AcrHttp__HttpP
                 else entries
             )
             retain = (al_bool((not (fd is None))) and (al_bool((idle_ns > 0)) and al_bool((al_len(live) < limit))))
-            next_idle = (map_put(idle, key, cons(cons(fd, al_wrap((now + idle_ns))), live)) if al_truthy(retain) else (map_del(idle, key) if ((not (entries is None)) and (live is None)) else (map_put(idle, key, live) if ((not (entries is None)) and (al_len(live) < al_len(entries))) else idle)))
+            next_idle = ((idle if (fd is None) else map_put(idle, key, cons(cons(fd, al_wrap((now + idle_ns))), live))) if al_truthy(retain) else (map_del(idle, key) if ((not (entries is None)) and (live is None)) else (map_put(idle, key, live) if ((not (entries is None)) and (al_len(live) < al_len(entries))) else idle)))
             if ((not (fd is None)) and (not al_truthy(retain))):
                 net.acr_tcp_close(fd)
             send(reply_to, AcrHttp__HttpPoolReturned(self(), nonce))

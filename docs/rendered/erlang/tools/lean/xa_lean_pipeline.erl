@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 213 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xal_thread_bad_head_p/1, xal_has_thread_loop/1, xal_thread_used_loop/2, xal_thread_fresh/2, xal_thread_apply_step/2, xal_thread_build_letstar/5, xal_thread_expand_list/4, xal_thread_expand_bnds/4, xal_thread_expand_cond/4, xal_thread_expand_case/4, xal_thread_expand_match/4, xal_thread_expand_expr/3, xal_thread_expand_params/4, xal_thread_expand_rest/3, xal_thread_expand_top_loop/4, xal_expand_thread_forms/1, xal_fail_mv4/1, xal_pat_has_or_p/1, xal_pats_have_or_p/1, xal_pat_disj_count/1, xal_pat_disj_count_sum/2, xal_pat_disj_count_prod/2, xal_pat_disjuncts/1, xal_pat_disjuncts_alts/2, xal_pat_combos/1, xal_pat_combos_each/3, xal_cons_each/2, xal_mnorm_pat/1, xal_mnorm_clauses/2, xal_mnorm_match_form/1, xal_mnorm_eval/2, xal_mnorm_cont/2, xal_fail_vec4/1, xal_collect_stk_from_defuns/2, xal_collect_stk_from_laws/2, xal_translate_validate/5, xal_collect_req_names/2, xal_find_req_mention/2, xal_check_untyped_req_calls/3, xal_translate_emit_opts/7, xal_translate_emit/6, xal_roots_prune/2, xal_translate_program_opts/3, xal_translate_program_roots/4, xal_translate_program/2, xal_t9c_precheck_raw/1]).
+-export([xal_thread_bad_head_p/1, xal_has_thread_loop/1, xal_thread_used_loop/2, xal_thread_fresh/2, xal_thread_apply_step/2, xal_thread_build_letstar/5, xal_thread_expand_list/4, xal_thread_expand_bnds/4, xal_thread_expand_cond/4, xal_thread_expand_case/4, xal_thread_expand_match/4, xal_thread_expand_expr/3, xal_thread_expand_params/4, xal_thread_expand_rest/3, xal_thread_expand_top_loop/4, xal_expand_thread_forms/1, xal_fail_mv4/1, xal_pat_has_or_p/1, xal_pats_have_or_p/1, xal_pat_disj_count/1, xal_pat_disj_count_sum/2, xal_pat_disj_count_prod/2, xal_pat_disjuncts/1, xal_pat_disjuncts_alts/2, xal_pat_combos/1, xal_pat_combos_each/3, xal_cons_each/2, xal_mnorm_pat/1, xal_mnorm_clauses/2, xal_mnorm_match_form/1, xal_mnorm_eval/2, xal_mnorm_cont/2, xal_fail_vec4/1, xal_collect_stk_from_defuns/2, xal_collect_stk_from_laws/2, xal_translate_validate/5, xal_collect_req_names/3, xal_find_req_mention/2, xal_check_untyped_req_calls/3, xal_translate_emit_opts/7, xal_translate_emit/6, xal_roots_prune/2, xal_translate_program_opts/3, xal_translate_program_roots/4, xal_translate_program/2, xal_t9c_precheck_raw/1]).
 
 %% Rejects special forms and declarations from being used as thread-last (`->>`) pipeline steps.
 xal_thread_bad_head_p(Hn) ->
@@ -760,13 +760,14 @@ xal_translate_validate(Tdecls, Defuns, Laws, TopOther, Tenv) ->
 %% typed extraction generates (_h_req).  An untyped function (extracted to the AVal model) that calls
 %% or references such a function would silently skip the obligation, so fail closed (same rule as
 %% alien-verify: "cannot call typed/contracted function ... from untyped function").
-%% Collects the map of all functions carrying `requires` preconditions whose call sites must be statically checked.
-xal_collect_req_names(Defuns, Acc) ->
+%% Lists functions whose preconditions or proof-carrying signatures require a checked caller.
+xal_collect_req_names(Defuns, Tenv, Acc) ->
     case (Defuns =:= nil orelse Defuns =:= []) of
         true -> Acc;
-        false -> case (not al_null(al_at(al_car(Defuns), 6))) of
-            true -> xal_collect_req_names(al_cdr(Defuns), al_put(Acc, al_at(al_car(Defuns), 0), true));
-            false -> xal_collect_req_names(al_cdr(Defuns), Acc)
+        false -> case ((not al_null(al_at(al_car(Defuns), 6))) orelse
+            al_truthy(xal_t14_signature_proof_p(al_car(Defuns), Tenv))) of
+            true -> xal_collect_req_names(al_cdr(Defuns), Tenv, al_put(Acc, al_at(al_car(Defuns), 0), true));
+            false -> xal_collect_req_names(al_cdr(Defuns), Tenv, Acc)
         end
     end.
 
@@ -803,7 +804,7 @@ xal_check_untyped_req_calls(Defuns, Tsigs, Reqs) ->
             false -> Hit = xal_find_req_mention(al_at(al_car(Defuns), 2), Reqs),
             case (Hit =:= nil orelse Hit =:= []) of
                 true -> xal_check_untyped_req_calls(al_cdr(Defuns), Tsigs, Reqs);
-                false -> al_cons(nil, ("Lean verify error: untyped function '" ++ al_str(al_at(al_car(Defuns), 0)) ++ "' calls or references '" ++ al_str(Hit) ++ "' which has requires; add type annotations to the caller so the precondition is checked"))
+                false -> al_cons(nil, ("Lean verify error: untyped function '" ++ al_str(al_at(al_car(Defuns), 0)) ++ "' calls or references '" ++ al_str(Hit) ++ "' which has requires or a proof-carrying signature; add type annotations to the caller so the precondition is checked"))
             end
         end
     end.
@@ -933,15 +934,18 @@ xal_translate_emit_opts(ModName, Defuns, TdeclsOrd, Laws, DefMap, Tenv, UsePre) 
                     case al_null(al_at(WrapTRes, 0)) of
                         true -> al_vec([nil, al_at(WrapTRes, 1), 0, 0]);
                         false ->
-                            Reqs = xal_collect_req_names(Defuns, #{}),
-                            Rq = case (al_len(Reqs) =:= 0) of
-                                true -> [true];
-                                false ->
-                                    xal_let_ok(
-                                        (a__r(xal_check_law_req_calls(Laws, Reqs)))(),
-                                        xal_check_untyped_req_calls(Defuns, al_at(WrapTRes, 2), Reqs)
-                                    )
-                            end,
+                            Reqs = xal_collect_req_names(Defuns, Tenv, #{}),
+                            Rq = xal_let_ok(
+                                (a__c(xal_t14_check_untyped_ctors(Defuns, al_at(WrapTRes, 2), Tenv)))(),
+                                case (al_len(Reqs) =:= 0) of
+                                    true -> [true];
+                                    false ->
+                                        xal_let_ok(
+                                            (a__r(xal_check_law_req_calls(Laws, Reqs)))(),
+                                            xal_check_untyped_req_calls(Defuns, al_at(WrapTRes, 2), Reqs)
+                                        )
+                                end
+                            ),
                             case al_null(al_car(Rq)) of
                                 true -> al_vec([nil, al_cdr(Rq), 0, 0]);
                                 false ->
@@ -1137,12 +1141,17 @@ xal_translate_program_opts(Forms0, ModName, UsePre) ->
 xal_translate_program_roots(Forms0, ModName, UsePre, Roots) ->
     xal_let_ok_or(
         fun xal_fail_mv4/1,
-        (nforms(
+        (a__internal(
+            case al_truthy(xal_has_sym_loop([Forms0], '__xat_match_field')) of
+                true -> al_cons(nil, "Type error: reserved ADT field marker");
+                false -> [true]
+            end
+        ))(nforms(
             case al_truthy(xal_mnorm_needed_p(Forms0, nil)) of
                 true -> xal_mnorm_eval(Forms0, nil);
                 false -> al_cons(true, Forms0)
             end
-        ))(a__pc(xal_t9c_precheck_raw(nforms)), mforms(xal_expand_modules(nforms)), tforms(xal_t9c_desugar(mforms)), forms1(xal_expand_thread_forms(tforms)), forms(
+        ), a__pc(xal_t9c_precheck_raw(nforms)), mforms(xal_expand_modules(nforms)), tforms(xal_t9c_desugar(mforms)), forms1(xal_expand_thread_forms(tforms)), forms(
             case (Roots =:= nil orelse Roots =:= []) of
                 true -> al_cons(true, forms1);
                 false -> xal_roots_prune(forms1, Roots)
@@ -1158,8 +1167,13 @@ xal_translate_program_roots(Forms0, ModName, UsePre, Roots) ->
             case al_null(al_car(Vres)) of
                 true -> {values, nil, al_cdr(Vres), 0, 0};
                 false ->
-                    R = xal_translate_emit_opts(ModName, Defuns, al_cdr(Vres), Laws, DefMap, Tenv, UsePre),
-                    {values, al_at(R, 0), al_at(R, 1), al_at(R, 2), al_at(R, 3)}
+                    T14 = xal_t14_check_unextracted(Parsed, TopOther, Defuns, Tenv, xal_t12_ctor_ref_names(forms)),
+                    case al_null(al_car(T14)) of
+                        true -> {values, nil, al_cdr(T14), 0, 0};
+                        false ->
+                            R = xal_translate_emit_opts(ModName, Defuns, al_cdr(Vres), Laws, DefMap, Tenv, UsePre),
+                            {values, al_at(R, 0), al_at(R, 1), al_at(R, 2), al_at(R, 3)}
+                    end
             end
         end
     ).

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 97 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 100 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xal_t12_struct_invariant/3, xal_t12_field_facts/3, xal_t12_desugar_forms/1]).
+-export([xal_t12_struct_invariant/3, xal_t12_field_facts/3, xal_t12_desugar_forms/1, xal_t12_ctor_ref_names/1]).
 
 %% Pairs an error message with the failure convention the pass uses throughout.
 % local
@@ -437,11 +437,10 @@ xal_t12_rw_field_type(Ty, Amap, Tmap) ->
         end
     end.
 
-%% Rewrites a field specification list, returning the rewritten fields, the accessor-keyed
-%% invariant entries and the constructor-argument-indexed entries.
+%% Rewrites fields for constructor checks, retaining their proofs only in the ADT model.
 % local
-% -spec xal_t12_rw_fields(any(), integer(), fun((any()) -> any()), #{any() => any()}, any(), list(any()), list(any()), list(any())) -> {boolean(), any()}.
-xal_t12_rw_fields(Fs, Idx, Accfn, Amap, Tmap, Facc, Iacc, Cacc) ->
+% -spec xal_t12_rw_fields(any(), integer(), fun((any()) -> any()), #{any() => any()}, any(), boolean(), list(any()), list(any()), list(any())) -> {boolean(), any()}.
+xal_t12_rw_fields(Fs, Idx, Accfn, Amap, Tmap, Adt, Facc, Iacc, Cacc) ->
     case (not (is_list(Fs) andalso Fs =/= [])) of
         true -> al_cons(true, al_vec([lists:reverse(Facc), lists:reverse(Iacc), lists:reverse(Cacc)]));
         false ->
@@ -451,22 +450,51 @@ xal_t12_rw_fields(Fs, Idx, Accfn, Amap, Tmap, Facc, Iacc, Cacc) ->
                 (xal_proper_list_len(Fld) =:= 2) andalso
                 is_atom(al_car(Fld)) andalso
                 (not al_null(al_car(Fld))))) of
-                true -> xal_t12_rw_fields(al_cdr(Fs), al_wrap((Idx + 1)), Accfn, Amap, Tmap, al_cons(Fld, Facc), Iacc, Cacc);
+                true ->
+                    xal_t12_rw_fields(
+                        al_cdr(Fs),
+                        al_wrap((Idx + 1)),
+                        Accfn,
+                        Amap,
+                        Tmap,
+                        Adt,
+                        al_cons(Fld, Facc),
+                        Iacc,
+                        Cacc
+                    );
                 false ->
                     R = xal_t12_rw_field_type(al_car(al_cdr(Fld)), Amap, Tmap),
                     case al_null(al_at(R, 0)) of
                         true -> xal_t12_err(al_at(R, 1));
                         false -> case al_null(al_at(R, 2)) of
-                            true -> xal_t12_rw_fields(al_cdr(Fs), al_wrap((Idx + 1)), Accfn, Amap, Tmap, al_cons(Fld, Facc), Iacc, Cacc);
-                            false -> Nf = [al_car(Fld), al_at(R, 1)],
-                            Ent = [Accfn(al_car(Fld)) | al_cons(al_at(R, 2), al_at(R, 3))],
-                            Cent = [Idx | al_cons(al_at(R, 2), al_at(R, 3))],
+                            true -> xal_t12_rw_fields(
+                                al_cdr(Fs),
+                                al_wrap((Idx + 1)),
+                                Accfn,
+                                Amap,
+                                Tmap,
+                                Adt,
+                                al_cons(Fld, Facc),
+                                Iacc,
+                                Cacc
+                            );
+                            false -> Base = al_at(R, 1),
+                            Binder = al_at(R, 2),
+                            Preds = al_at(R, 3),
+                            Ty = case al_truthy(Adt) of
+                                true -> xal_t14_ref_type(Base, Binder, Preds);
+                                false -> Base
+                            end,
+                            Nf = [al_car(Fld), Ty],
+                            Ent = [Accfn(al_car(Fld)) | al_cons(Binder, Preds)],
+                            Cent = [Idx | al_cons(Binder, Preds)],
                             xal_t12_rw_fields(
                                 al_cdr(Fs),
                                 al_wrap((Idx + 1)),
                                 Accfn,
                                 Amap,
                                 Tmap,
+                                Adt,
                                 al_cons(Nf, Facc),
                                 al_cons(Ent, Iacc),
                                 al_cons(Cent, Cacc)
@@ -494,8 +522,9 @@ xal_t12_rw_struct(F, Amap, Tmap, Srefs, Crefs) ->
                 Fields,
                 0,
                 fun(Fn) -> xal_struct_op_sym_get(Sn, Fn) end,
-                Amap,
+                xal_t12_amap_minus_tparams(Amap, al_at(Hdr, 1)),
                 Tmap,
+                nil,
                 nil,
                 nil,
                 nil
@@ -524,6 +553,19 @@ xal_t12_rw_struct(F, Amap, Tmap, Srefs, Crefs) ->
 ]))
                     end
             end
+    end.
+
+%% A declaration's own type parameters shadow same-named aliases inside its fields, as in the compiler: `a` in
+%% `(data (G a) (Mk (v a)))` is the parameter even when `(type a ...)` declares a refinement.
+% local
+% -spec xal_t12_amap_minus_tparams(#{any() => any()}, any()) -> #{any() => any()}.
+xal_t12_amap_minus_tparams(Amap, Tps) ->
+    case (not (is_list(Tps) andalso Tps =/= [])) of
+        true -> Amap;
+        false -> case (is_atom(al_car(Tps)) andalso maps:is_key(al_car(Tps), Amap)) of
+            true -> xal_t12_amap_minus_tparams(maps:remove(al_car(Tps), Amap), al_cdr(Tps));
+            false -> xal_t12_amap_minus_tparams(Amap, al_cdr(Tps))
+        end
     end.
 
 %% Registers the `-with-<field>` obligation of every refined field: the setter takes the record
@@ -558,6 +600,7 @@ xal_t12_rw_variant(V, Amap, Tmap, Crefs, Acc) ->
                 fun(Fn) -> xal_sym_perm((al_str(Vn) ++ "-" ++ al_str(Fn))) end,
                 Amap,
                 Tmap,
+                true,
                 nil,
                 nil,
                 nil
@@ -597,7 +640,23 @@ xal_t12_rw_variants(Vs, Amap, Tmap, Crefs, Acc) ->
 % local
 % -spec xal_t12_rw_data(any(), #{any() => any()}, any(), #{any() => any()}) -> {boolean(), any()}.
 xal_t12_rw_data(F, Amap, Tmap, Crefs) ->
-    R = xal_t12_rw_variants(al_cdr(al_cdr(F)), Amap, Tmap, Crefs, nil),
+    Hdr = case al_pairp(al_cdr(F)) of
+        true -> xal_parse_type_header(al_car(al_cdr(F)));
+        false -> nil
+    end,
+    R = xal_t12_rw_variants(
+        al_cdr(al_cdr(F)),
+        xal_t12_amap_minus_tparams(
+            Amap,
+            case (Hdr =:= nil orelse Hdr =:= []) of
+                true -> nil;
+                false -> al_at(Hdr, 1)
+            end
+        ),
+        Tmap,
+        Crefs,
+        nil
+    ),
     case al_null(al_car(R)) of
         true -> R;
         false -> case (al_cdr(al_cdr(R)) =:= Crefs) of
@@ -1951,12 +2010,36 @@ xal_t12_pass_defuns(Forms, Amap, Tmap, Srefs, Crefs, Decls, Lvsigs, Acc) ->
                 is_atom(al_car(al_cdr(F))) andalso
                 maps:is_key(al_car(al_cdr(F)), Amap) andalso
                 (al_car(maps:get(al_car(al_cdr(F)), Amap, nil)) =:= refine)) of
-                true -> xal_t12_pass_defuns(al_cdr(Forms), Amap, Tmap, Srefs, Crefs, Decls, Lvsigs, Acc);
+                true -> R = xal_t12_rw_field_type(al_car(al_cdr(F)), Amap, Tmap),
+                case al_null(al_at(R, 0)) of
+                    true -> xal_t12_err(al_at(R, 1));
+                    false ->
+                        xal_t12_pass_defuns(
+                            al_cdr(Forms),
+                            Amap,
+                            Tmap,
+                            Srefs,
+                            Crefs,
+                            Decls,
+                            Lvsigs,
+                            al_cons([type, al_car(al_cdr(F)), xal_t14_ref_type(al_at(R, 1), al_at(R, 2), al_at(R, 3))], Acc)
+                        )
+                end;
                 false -> case al_truthy(xal_t12_defun_form_p(F)) of
-                    true -> R = xal_t12_rw_defun(F, Amap, Tmap, Srefs, Crefs, Decls, Lvsigs),
-                    case al_null(al_car(R)) of
-                        true -> R;
-                        false -> xal_t12_pass_defuns(al_cdr(Forms), Amap, Tmap, Srefs, Crefs, Decls, Lvsigs, al_cons(al_cdr(R), Acc))
+                    true -> R_1 = xal_t12_rw_defun(F, Amap, Tmap, Srefs, Crefs, Decls, Lvsigs),
+                    case al_null(al_car(R_1)) of
+                        true -> R_1;
+                        false ->
+                            xal_t12_pass_defuns(
+                                al_cdr(Forms),
+                                Amap,
+                                Tmap,
+                                Srefs,
+                                Crefs,
+                                Decls,
+                                Lvsigs,
+                                al_cons(al_cdr(R_1), Acc)
+                            )
                     end;
                     false -> xal_t12_pass_defuns(al_cdr(Forms), Amap, Tmap, Srefs, Crefs, Decls, Lvsigs, al_cons(F, Acc))
                 end
@@ -2327,6 +2410,32 @@ xal_t12_check_binders(Forms, Tmap, Blocked) ->
                 true -> xal_t12_check_binders(al_cdr(Forms), Tmap, Blocked);
                 false -> Msg
             end
+    end.
+
+%% Constructor, struct maker and `-with-` updater names whose arguments carry a Wave-T12 field obligation, keyed for
+%% the Wave-T14-1 fail-closed scan of code the Lean model never extracts. Malformed declarations yield an empty set;
+%% the main pass reports them.
+% -spec xal_t12_ctor_ref_names(any()) -> #{any() => boolean()}.
+xal_t12_ctor_ref_names(Forms) ->
+    Tmap = xal_t12_add_alias_names(Forms, xal_collect_type_names_loop(Forms, #{})),
+    Ar = xal_t12_collect_aliases(Forms, Tmap, #{}),
+    case al_null(al_car(Ar)) of
+        true -> #{};
+        false ->
+            D1 = xal_t12_pass_decls(Forms, xal_t12_forward_aliases(Forms, al_cdr(Ar), 8), Tmap, nil, #{}, #{}),
+            case al_null(al_car(D1)) of
+                true -> #{};
+                false -> xal_t12_keys_set(maps:keys(al_at(al_cdr(D1), 2)), #{})
+            end
+    end.
+
+%% Folds a key list into a name set.
+% local
+% -spec xal_t12_keys_set(list(any()), #{any() => boolean()}) -> #{any() => boolean()}.
+xal_t12_keys_set(Ks, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false -> xal_t12_keys_set(al_cdr(Ks), al_put(Acc, al_car(Ks), true))
     end.
 
 %% Alien semantics helpers

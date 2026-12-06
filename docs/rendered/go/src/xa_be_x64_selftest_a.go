@@ -1978,7 +1978,6 @@ func xaBeX64Selftest() any {
 	_jtblMaskCheck := xaBeX64JtblMaskSelftest()
 	_peepSextCheck := xaBeX64PeepSextSelftest()
 	_peepCtzCheck := xaBeX64PeepCtzSelftest()
-	_rotateCheck := xaBeX64RotateSelftest()
 	_wordAbiCheck := xaWordAbiSelftest()
 	abiVec := xaBeX64RtAbi("rt_b_vec")
 	abiCons := xaBeX64RtAbi("rt_b_cons")

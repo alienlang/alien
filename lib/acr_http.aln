@@ -1523,7 +1523,7 @@
                 (retain (and (not (null fd)) (fx> idle-ns 0) (fx< (len live) limit)))
                 (next-idle
                   (cond
-                    (retain (put idle key (cons (cons fd (fx+ now idle-ns)) live)))
+                    (retain (if (null fd) idle (put idle key (cons (cons fd (fx+ now idle-ns)) live))))
                     ((and (not (null entries)) (null live)) (del idle key))
                     ((and (not (null entries)) (fx< (len live) (len entries))) (put idle key live))
                     (t idle))))

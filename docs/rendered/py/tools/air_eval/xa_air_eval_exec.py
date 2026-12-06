@@ -102,13 +102,7 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
         "rt_f64_unbox",
         vals,
         xaire_ok_star_((fv(xaire_rt_unbox_f64(nth(0, vals), dgen, mem)))(), (True, [xaire_mk_f64(fv)]))
-    ) if al_equal(__xar_k, "rt_f64_unbox") else ((
-        lambda bname:
-            xaire_ok_star_(
-                (rs(xaire_call_packed_rt(bname, xaire_packed_rt_spec(bname), vals, st)))(),
-                xaire_ok_star_((fv(xaire_rt_unbox_f64(head(rs), dgen, mem)))(), (True, [xaire_mk_f64(fv)]))
-            )
-    )(("rt_b_f64_vec_sum" if al_equal(rname, "rt_b_f64_vec_sum_u") else "rt_b_f64_vec_dot")) if al_equal(__xar_k, "rt_b_f64_vec_sum_u") or al_equal(__xar_k, "rt_b_f64_vec_dot_u") else (xaire_req_arity(
+    ) if al_equal(__xar_k, "rt_f64_unbox") else (xaire_req_arity(
         1,
         rname,
         vals,
@@ -165,7 +159,7 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
                     (True, [(True if al_truthy(res) else None)])
             )((lambda __xar_k_2: (al_bool((fa < fb)) if al_equal(__xar_k_2, "rt_b_f64_lt") else (al_bool((fa > fb)) if al_equal(__xar_k_2, "rt_b_f64_gt") else al_bool(al_num_eq(fa, fb)))))(rname))
         )
-    ) if al_equal(__xar_k, "rt_b_f64_lt") or al_equal(__xar_k, "rt_b_f64_gt") or al_equal(__xar_k, "rt_b_f64_eq") else xaire_call_rt_num_str(rname, vals, st))))))))))))))))))))(rname))
+    ) if al_equal(__xar_k, "rt_b_f64_lt") or al_equal(__xar_k, "rt_b_f64_gt") or al_equal(__xar_k, "rt_b_f64_eq") else xaire_call_rt_num_str(rname, vals, st)))))))))))))))))))(rname))
 
 # Runtime routines for generic arithmetic/comparison, equality, vectors and string access,
 # falling through to `xaire-call-rt-conv` for unmatched names.

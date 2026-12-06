@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 40 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 38 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1976,7 +1976,6 @@ func xaBeA64SelftestEncoderBitPatternSpot() any {
 	_localPeepCheck := func() any { if alTruthy(xaBeA64R5LocalPeepSelftest()) { return true }; return func() any { panic("a64 R5 local peephole selftest failed") }() }()
 	_pcMixedCheck := func() any { if alTruthy(xaBeA64ParcopyMixedSelftest()) { return true }; return func() any { panic("a64 mixed GPR/FP parcopy selftest failed") }() }()
 	_cmp0TstCheck := xaBeA64Cmp0TstSelftest()
-	_rotateCheck := xaBeA64RotateSelftest()
 	_r11PeepFail := xaBeA64R11PeepEdgeSelftest()
 	_r11PeepCheck := func() any { if (_r11PeepFail == nil) { return true }; return func() any { panic(alCat("a64 R11 peephole edge selftest failed: ", _r11PeepFail)) }() }()
 	_r6Check := func() any { if alTruthy(xaBeA64R6CodegenSelftest()) { return true }; return func() any { panic("a64 R6 codegen selftest failed") }() }()
@@ -4117,52 +4116,5 @@ func xaBeA64SelftestAdversarialAuditRegressionsBjoin(cmod0 any, sbTrIr any) any 
 		},
 	)
 	return []any{r15Ok, advOk}
-}
-
-// Counts of the 64-bit rotates `(ror-i64 rd rn k)` in an AArch64 IR list, in order.
-// local
-func xaBeA64StRor64Cnts(ir any, acc any) any {
-	if (ir == nil) {
-		return reverse(acc)
-	} else if (pairp(alHead(ir)) && alEq(alHead(alHead(ir)), alSym("ror-i64"))) {
-		return xaBeA64StRor64Cnts(alTail(ir), alCons(nth(3, alHead(ir)), acc))
-	} else {
-		return xaBeA64StRor64Cnts(alTail(ir), acc)
-	}
-}
-
-// The rotate idiom of `xa-be-x64-rot-selftest-src` lowers to one `ror xd, xn, #(64-k)` (EXTR, full and fast RA)
-// and the near misses (BigInt shift counts included, Neon 98cef53d MEDIUM-1) get none; the EXTR words match GNU
-// objdump and clang for sample registers and counts.
-func xaBeA64RotateSelftest() any {
-	pr := xaAirParseStr(xaBeX64RotSelftestSrc())
-	full := func() any { if alTruthy(alHead(pr)) { return xaBeA64CompileModOpts(alTail(pr), map[any]any{}, xaCmodNew(), nil, true) }; return xaAirErr("rot parse") }()
-	fast := func() any { if alTruthy(alHead(pr)) { return xaBeA64CompileModOpts(alTail(pr), map[any]any{}, xaCmodNew(), true, true) }; return xaAirErr("rot parse") }()
-	fi := func() any { if alTruthy(xaAirErrP(full)) { return nil }; return nth(0, alTail(full)) }()
-	ai := func() any { if alTruthy(xaAirErrP(fast)) { return nil }; return nth(0, alTail(fast)) }()
-	if ((!alTruthy(xaAirErrP(full))) &&
-		(!alTruthy(xaAirErrP(fast))) &&
-		alEqual(xaBeA64StRor64Cnts(nth(0, fi), nil), []any{33}) &&
-		alEqual(xaBeA64StRor64Cnts(nth(1, fi), nil), []any{1}) &&
-		alEqual(xaBeA64StRor64Cnts(nth(2, fi), nil), []any{57}) &&
-		alEqual(xaBeA64StRor64Cnts(nth(0, ai), nil), []any{33}) &&
-		alEqual(xaBeA64StRor64Cnts(nth(2, ai), nil), []any{57}) &&
-		(xaBeA64StRor64Cnts(nth(3, fi), nil) == nil) &&
-		(xaBeA64StRor64Cnts(nth(4, fi), nil) == nil) &&
-		(xaBeA64StRor64Cnts(nth(5, fi), nil) == nil) &&
-		(xaBeA64StRor64Cnts(nth(6, fi), nil) == nil) &&
-		(xaBeA64StRor64Cnts(nth(7, fi), nil) == nil) &&
-		(xaBeA64StRor64Cnts(nth(8, fi), nil) == nil) &&
-		(xaBeA64StRor64Cnts(nth(9, fi), nil) == nil) &&
-		(xaBeA64StRor64Cnts(nth(8, ai), nil) == nil) &&
-		(xaBeA64StRor64Cnts(nth(9, ai), nil) == nil) &&
-		(xaBeA64InstWord([]any{alSym("ror-i64"), 0, 1, 33}, 0, nil) == 2478933024) &&
-		(xaBeA64InstWord([]any{alSym("ror-i64"), 28, 28, 1}, 0, nil) == 2480670620) &&
-		(xaBeA64InstWord([]any{alSym("ror-i64"), 5, 30, 63}, 0, nil) == 2480865221) &&
-		(xaBeA64InstWord([]any{alSym("ror-i64"), 17, 16, 32}, 0, nil) == 2479915537)) {
-		return true
-	} else {
-		panic("a64 selftest: 64-bit rotate idiom (ror/EXTR) regression")
-	}
 }
 

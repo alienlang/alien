@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 187 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 189 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2418,10 +2418,20 @@ function xanTmapEntry(tps) {
   }
 }
 
-/** Read the declared arity of a type name whose tmap entry may be a bare count or a (count . effect-flags) pair. */
+/**
+ * Encode a declared `data` type's arity and effect flags with a `'data` tag so type resolution can distinguish
+ * generic ADTs from structs, containers and type aliases before `dmap` is built.
+ */
+function xanTmapEntryData(tps) {
+  return [sym("data"), xanProperListLen(tps), xanTparamEpflags(tps)];
+}
+
+/** Read the declared arity of a type name whose tmap entry may be a bare count, a pair, or a tagged data vector. */
 function xanTmapArity(tmap, tn) {
   const v = tmap.get(tn);
-  if (pairp(v)) {
+  if (vecp(v)) {
+    return al_at(v, 1n);
+  } else if (pairp(v)) {
     return head(v);
   } else {
     return v;
@@ -2431,11 +2441,21 @@ function xanTmapArity(tmap, tn) {
 /** Read the positional effect-binder flags of a declared type name, or nil when it binds only value parameters. */
 function xanTmapEpflags(tmap, tn) {
   const v = tmap.get(tn);
-  if (pairp(v)) {
+  if (vecp(v)) {
+    return al_at(v, 2n);
+  } else if (pairp(v)) {
     return tail(v);
   } else {
     return null;
   }
+}
+
+/** True when `tn` is registered in `tmap` as a declared `data` (ADT) type. */
+function xanTmapDataP(tmap, tn) {
+  return (
+    al_bool((!(tmap === null))) &&
+    (al_bool(tmap.has(tn)) && (vecp(tmap.get(tn)) && al_eq(al_at(tmap.get(tn), 0n), sym("data"))))
+  );
 }
 
 /**

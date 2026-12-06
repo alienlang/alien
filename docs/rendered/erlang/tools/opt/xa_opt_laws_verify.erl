@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 150 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 188 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xao_compile_pat_args/3, xao_compile_pat/2, xao_pat_var_seq_loop/2, xao_pat_var_seq/1, xao_pat_size_loop/2, xao_pat_size/1, xao_uniq_syms_loop/2, xao_all_in_list_p/2, xao_make_law_ex/9, xao_total_reqs_for_vars/2, xao_make_law/5, xao_law_name/1, xao_law_bidi/1, xao_law_vars/1, xao_law_lhs/1, xao_law_rhs/1, xao_law_fwd_pure/1, xao_law_bwd_pure/1, xao_law_lhs_sz/1, xao_law_rhs_sz/1, xao_law_fwd_reqs/1, xao_law_bwd_reqs/1, xao_dir_safe_p/2, xao_build_law_map_loop/2, xao_build_law_map/1, xao_parse_law_form/1, xao_ls_pow2/1, xao_ls_fix_wrap/1, xao_ls_fix_op_p/1, xao_ls_eval_args/3, xao_ls_fold/3, xao_ls_apply/2, xao_ls_eval/2, xao_ls_unsupported_args/1, xao_ls_unsupported/1, xao_ls_special/1, xao_ls_sample/2, xao_ls_assign/3, xao_ls_trial/2, xao_law_sanity_loop/3, xao_law_sanity/1, xao_law_unchecked_note/1, xao_parse_law_forms_loop/3, xao_parse_law_forms/1, xao_load_laws_file/1, xao_const_fold_op_p/1, xao_fold_fixnum_result/1, xao_eval_const_fold/3, xao_eval_generic_fold/3, xao_match_sexp_list/3, xao_match_sexp/3, xao_subst_sexp_list/3, xao_subst_sexp/2, xao_int_lit_p/1, xao_var_is_fix_p/2, xao_var_is_int_p/2, xao_var_is_nonfix_typed_p/2, xao_var_is_num_typed_p/2, xao_var_is_list_p/2, xao_last_elem/1, xao_fix_op_p/1, xao_int_ret1_op_p/1, xao_int_expr_list_p/3, xao_int_result_p/3, xao_fix_result_p/3, xao_total_fix_list_p/3, xao_total_fix_p/3, xao_total_int_list_p/3, xao_total_int_p/3, xao_list_result_p/3, xao_total_pred1_op_p/1, xao_total_cmp_int_op_p/1, xao_total_cmp_fix_op_p/1, xao_total_expr_list_ctx_p/4, xao_total_expr_ctx_p/4, xao_total_expr_p/3, xao_expr_satisfies_req_ctx_p/5, xao_expr_satisfies_req_p/4, xao_pat_uses_shadow_list_p/2, xao_pat_uses_shadow_p/2, xao_check_env_pure_ctx/5, xao_check_env_pure/4, xao_check_env_reqs_ctx/5, xao_check_env_reqs/4, xao_type_narrowing_law_p/1, xao_branch_class/3, xao_if_branches_same_class_p/4, xao_trivial_term_p/3, xao_if_drop_ok_p/4, xao_root_narrow_ok_p/6, xao_i64_law_p/1, xao_exact_int_safe_law_p/1, xao_expr_has_nonfix_typed_p/2, xao_expr_has_num_typed_p/2, xao_expr_taint_kind/3, xao_scrutinee_pvar_kind/4, xao_intvars_put_syms/3, xao_intvars_bind_pat_vars/3, xao_env_has_nonfix_typed_p/3, xao_law_exact_int_blocked_p/4, xao_push_ni_exprs/4, xao_push_ni_cond/5, xao_push_ni_case/5, xao_push_ni_match/5, xao_bind_mv_values_loop/6, xao_bind_mv_single_loop/5, xao_bind_update_mv_intvars/6, xao_expr_may_be_non_int_loop_ctx/2, xao_expr_may_be_non_int_ctx_p/4, xao_expr_may_be_non_int_p/3, xao_env_has_non_int_ctx_p/5, xao_env_has_non_int_p/4, xao_law_type_ok_k_ctx_p/7, xao_law_type_ok_k_p/6, xao_verify_root_step/8, xao_verify_root_step_k_ctx/10, xao_verify_root_step_k/9, xao_find_single_diff_loop/3, xao_find_single_bind_diff/3, xao_bind_update_intvars_into_ctx/5, xao_bind_update_intvars_into/4, xao_bind_update_intvars_ctx/4, xao_bind_update_intvars/3, xao_let_update_envs_ctx/6, xao_let_update_envs/5, xao_letstar_step_envs/4, xao_find_single_diff_prefix/4, xao_find_single_bind_diff_iv/4, xao_find_letstar_bind_diff_ctx/7, xao_find_letstar_bind_diff/6, xao_letstar_final_envs_ctx/5, xao_letstar_final_envs/4, xao_binds_rhs_setq_syms/2, xao_vstep_let/9, xao_vstep_letstar/9, xao_vstep_lambda/9, xao_vstep_mv_bind/9, xao_vstep_case/9, xao_vstep_match/10, xao_vstep_cond/9, xao_verify_one_step_ctx_eff/9, xao_verify_one_step_ctx/8, xao_verify_one_step/6, xao_verify_chain_loop/7, xao_verify_chain_loop_k_ctx/9, xao_verify_chain_loop_k/8, xao_verify_rewrite_ctx/7, xao_verify_rewrite_with/5, xao_verify_rewrite/4, al_toplevel/0]).
+-export([xao_compile_pat_args/3, xao_compile_pat/2, xao_pat_var_seq_loop/2, xao_pat_var_seq/1, xao_pat_size_loop/2, xao_pat_size/1, xao_uniq_syms_loop/2, xao_all_in_list_p/2, xao_make_law_ex/9, xao_total_reqs_for_vars/2, xao_make_law/5, xao_law_name/1, xao_law_bidi/1, xao_law_vars/1, xao_law_lhs/1, xao_law_rhs/1, xao_law_fwd_pure/1, xao_law_bwd_pure/1, xao_law_lhs_sz/1, xao_law_rhs_sz/1, xao_law_fwd_reqs/1, xao_law_bwd_reqs/1, xao_dir_safe_p/2, xao_build_law_map_loop/2, xao_build_law_map/1, xao_parse_law_form/1, xao_ls_pow2/1, xao_ls_fix_wrap/1, xao_ls_fix_op_p/1, xao_ls_eval_args/3, xao_ls_fold/3, xao_ls_apply/2, xao_ls_eval/2, xao_ls_unsupported_args/1, xao_ls_unsupported/1, xao_ls_special/1, xao_ls_sample/2, xao_ls_assign/3, xao_ls_trial/2, xao_law_sanity_loop/3, xao_law_sanity/1, xao_law_unchecked_note/1, xao_parse_law_forms_loop/3, xao_parse_law_forms/1, xao_load_laws_file/1, xao_const_fold_op_p/1, xao_fold_fixnum_result/1, xao_eval_const_fold/3, xao_eval_generic_fold/3, xao_match_sexp_list/3, xao_match_sexp/3, xao_subst_sexp_list/3, xao_subst_sexp/2, xao_int_lit_p/1, xao_var_is_fix_p/2, xao_var_is_int_p/2, xao_var_is_nonfix_typed_p/2, xao_var_is_num_typed_p/2, xao_var_is_list_p/2, xao_last_elem/1, xao_fix_op_p/1, xao_int_ret1_op_p/1, xao_int_expr_list_p/3, xao_int_result_p/3, xao_fix_result_p/3, xao_total_fix_list_p/3, xao_total_fix_p/3, xao_total_int_list_p/3, xao_total_int_p/3, xao_list_result_p/3, xao_total_pred1_op_p/1, xao_total_cmp_int_op_p/1, xao_total_cmp_fix_op_p/1, xao_total_expr_list_ctx_p/4, xao_total_expr_ctx_p/4, xao_total_expr_p/3, xao_expr_satisfies_req_ctx_p/5, xao_expr_satisfies_req_p/4, xao_pat_uses_shadow_list_p/2, xao_pat_uses_shadow_p/2, xao_check_env_pure_ctx/5, xao_check_env_pure/4, xao_check_env_reqs_ctx/5, xao_check_env_reqs/4, xao_type_narrowing_law_p/1, xao_branch_class/3, xao_if_branches_same_class_p/4, xao_trivial_term_p/3, xao_if_drop_ok_p/4, xao_root_narrow_ok_p/6, xao_i64_law_p/1, xao_exact_int_safe_law_p/1, xao_raw_i64_ftys_p/2, xao_match_clause_iv/6, xao_expr_has_nonfix_typed_ctx_p/4, xao_expr_has_num_typed_ctx_p/4, xao_expr_has_nonfix_typed_p/2, xao_expr_has_num_typed_p/2, xao_expr_taint_kind_ctx/4, xao_expr_taint_kind/3, xao_scrutinee_pvar_kind_ctx/5, xao_scrutinee_pvar_kind/4, xao_intvars_put_syms/3, xao_intvars_bind_pat_vars/3, xao_env_has_nonfix_typed_ctx_p/5, xao_env_has_nonfix_typed_p/3, xao_law_exact_int_blocked_ctx_p/6, xao_law_exact_int_blocked_p/4, xao_push_ni_exprs/4, xao_push_ni_cond/5, xao_push_ni_case/5, xao_push_ni_match/7, xao_bind_mv_values_loop/6, xao_bind_mv_single_loop/5, xao_bind_update_mv_intvars/6, xao_expr_may_be_non_int_loop_ctx/2, xao_expr_may_be_non_int_ctx_p/4, xao_expr_may_be_non_int_p/3, xao_env_has_non_int_ctx_p/5, xao_env_has_non_int_p/4, xao_law_type_ok_k_ctx_p/7, xao_law_type_ok_k_p/6, xao_verify_root_step/8, xao_verify_root_step_k_ctx/10, xao_verify_root_step_k/9, xao_find_single_diff_loop/3, xao_find_single_bind_diff/3, xao_bind_update_intvars_into_ctx/5, xao_bind_update_intvars_into/4, xao_bind_update_intvars_ctx/4, xao_bind_update_intvars/3, xao_let_update_envs_ctx/6, xao_let_update_envs/5, xao_letstar_step_envs/4, xao_find_single_diff_prefix/4, xao_find_single_bind_diff_iv/4, xao_find_letstar_bind_diff_ctx/7, xao_find_letstar_bind_diff/6, xao_letstar_final_envs_ctx/5, xao_letstar_final_envs/4, xao_binds_rhs_setq_syms/2, xao_vstep_let/9, xao_vstep_letstar/9, xao_vstep_lambda/9, xao_vstep_mv_bind/9, xao_vstep_case/9, xao_vstep_match/10, xao_vstep_cond/9, xao_verify_one_step_ctx_eff/9, xao_verify_one_step_ctx/8, xao_verify_one_step/6, xao_verify_chain_loop/7, xao_verify_chain_loop_k_ctx/9, xao_verify_chain_loop_k/8, xao_verify_rewrite_ctx/7, xao_verify_rewrite_with/5, xao_verify_rewrite/4, al_toplevel/0]).
 
 %% Recursively compile each argument pattern of an operator application pattern.
 xao_compile_pat_args(Args, Vars, Acc) ->
@@ -750,7 +750,7 @@ xao_var_is_num_typed_p(S, IntVars) ->
 %% Return true if a variable is statically known to hold a proper list.
 % -spec xao_var_is_list_p(atom(), xao_sym_any_map()) -> boolean().
 xao_var_is_list_p(S, IntVars) ->
-    (al_map_get_or(IntVars, S, nil) =:= list).
+    xao_ivk_list_p(al_map_get_or(IntVars, S, nil)).
 
 %% Return the final element of a non-empty proper list.
 % -spec xao_last_elem(list(A)) -> A.
@@ -1041,7 +1041,7 @@ xao_total_expr_ctx_p(Expr, Shadow, IntVars, Tctx) ->
             true ->
                 Ivk = al_map_get_or(IntVars, Expr, nil),
                 ((al_map_get_or(Shadow, Expr, nil) =:= true) orelse
-                    ((not (Ivk =:= nil orelse Ivk =:= [])) andalso (not (Ivk =:= 'non-int'))));
+                    ((not (Ivk =:= nil orelse Ivk =:= [])) andalso (not al_truthy(xao_ivk_non_int_p(Ivk)))));
             false -> true
         end;
         false -> case (not (is_atom(al_car(Expr)) andalso al_truthy(xao_proper_list_p(Expr)))) of
@@ -1449,43 +1449,966 @@ xao_exact_int_safe_law_p(Rname) ->
         (Rname =:= 'car-cons') orelse
         (Rname =:= 'cdr-cons')).
 
-%% Iterative scan for a variable of declared `int` or `num` type anywhere inside an expression, vectors and quoted
-%% subforms included, so the fail-closed fixnum guard never misses an operand buried in a nested form; `num-only`
-%% narrows the scan to the numeric kind alone.
+%% Unwrap nested `#(ty-in inner-ty inner-al)` scope wrappers so a substituted type argument resolves in its defining alias map.
 % local
-% -spec xao_expr_has_kind_loop(list(any()), xao_sym_any_map(), boolean()) -> boolean().
-xao_expr_has_kind_loop(Stk, IntVars, NumOnly) ->
+xao_unwrap_ty_env(Ty, Al) ->
+    case ((is_tuple(Ty) andalso element(1, Ty) =:= al_vec) andalso
+        (al_len(Ty) =:= 3) andalso
+        (al_at(Ty, 0) =:= 'ty-in')) of
+        true -> xao_unwrap_ty_env(al_at(Ty, 1), al_at(Ty, 2));
+        false -> {values, Ty, Al}
+    end.
+
+%% Bind every type parameter of a generic ADT/struct declaration to an opaque `#(ty-unknown)` sentinel so
+%% declaration type parameters shadow same-named aliases and never trust unchecked generic type arguments.
+% local
+xao_bind_ty_unknown(Tparams, Acc) ->
+    case (Tparams =:= nil orelse Tparams =:= []) of
+        true -> Acc;
+        false -> xao_bind_ty_unknown(al_cdr(Tparams), al_put(Acc, al_car(Tparams), al_vec(['ty-unknown'])))
+    end.
+
+%% Bind generic type parameter names to `(vec 'ty-in arg-ty arg-al)` entries for positional instantiation.
+% local
+xao_bind_ty_subst(Tparams, Args, ArgAl, Acc) ->
+    case ((Tparams =:= nil orelse Tparams =:= []) orelse (Args =:= nil orelse Args =:= [])) of
+        true -> Acc;
+        false ->
+            xao_bind_ty_subst(
+                al_cdr(Tparams),
+                al_cdr(Args),
+                ArgAl,
+                al_put(Acc, al_car(Tparams), al_vec(['ty-in', al_car(Args), ArgAl]))
+            )
+    end.
+
+%% Map `xao-subst-ty-vars` over a list of type argument expressions.
+% local
+% -spec xao_subst_ty_list(any(), any(), integer(), any()) -> any().
+xao_subst_ty_list(Xs, Subst, Depth, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xao_subst_ty_list(
+                al_cdr(Xs),
+                Subst,
+                Depth,
+                al_cons(xao_subst_ty_vars(al_car(Xs), Subst, Depth), Acc)
+            )
+    end.
+
+%% Substitute generic type parameters in a field or alias body type expression, preserving each argument's defining alias scope.
+% local
+% -spec xao_subst_ty_vars(any(), any(), integer()) -> any().
+xao_subst_ty_vars(Ty, Subst, Depth) ->
+    case ((Subst =:= nil orelse Subst =:= []) orelse (Depth >= 24)) of
+        true -> Ty;
+        false -> case ((is_tuple(Ty) andalso element(1, Ty) =:= al_vec) andalso
+            (al_len(Ty) >= 1) andalso
+            ((al_at(Ty, 0) =:= 'ty-in') orelse (al_at(Ty, 0) =:= 'ty-unknown'))) of
+            true -> Ty;
+            false -> Base = xao_decl_type_base(Ty, 0),
+            case al_truthy(xao_non_nil_sym_p(Base)) of
+                true -> S = string:lowercase(al_str(Base)),
+                case maps:is_key(S, Subst) of
+                    true -> maps:get(S, Subst, nil);
+                    false -> Base
+                end;
+                false -> case ((is_list(Base) andalso Base =/= []) andalso al_truthy(xao_proper_list_p(Base))) of
+                    true -> case (al_car(Base) =:= quote) of
+                        true -> Base;
+                        false -> al_cons(al_car(Base), xao_subst_ty_list(al_cdr(Base), Subst, al_wrap((Depth + 1)), nil))
+                    end;
+                    false -> Base
+                end
+            end
+        end
+    end.
+
+%% Resolve a type expression through `#(ty-in ...)` wrappers, Wave-T12 refinements, and `(type ...)` aliases (plain and generic)
+%% until reaching a non-alias head, returning `(values resolved-ty resolved-al)` or `(values nil al)` on cycle/overflow.
+% local
+% -spec xao_resolve_type_head(any(), any(), any(), integer()) -> any().
+xao_resolve_type_head(Ty, Al, Visiting, Depth) ->
+    {values, Ty1, Al1} = xao_unwrap_ty_env(Ty, Al),
+    Base = xao_decl_type_base(Ty1, 0),
+    case (Depth >= 24) of
+        true -> {values, nil, Al1};
+        false -> case al_truthy(xao_non_nil_sym_p(Base)) of
+            true -> S = string:lowercase(al_str(Base)),
+            case ((not (Al1 =:= nil orelse Al1 =:= [])) andalso
+                (not maps:is_key(S, Visiting)) andalso
+                maps:is_key(S, Al1)) of
+                true ->
+                    Entry = maps:get(S, Al1, nil),
+                    case ((is_tuple(Entry) andalso element(1, Entry) =:= al_vec) andalso
+                        (al_at(Entry, 0) =:= alias) andalso
+                        al_null(al_at(Entry, 1))) of
+                        true ->
+                            Eal = case ((al_len(Entry) > 3) andalso (not al_null(al_at(Entry, 3)))) of
+                                true -> al_at(Entry, 3);
+                                false -> Al1
+                            end,
+                            xao_resolve_type_head(al_at(Entry, 2), Eal, al_put(Visiting, S, true), al_wrap((Depth + 1)));
+                        false -> {values, Base, Al1}
+                    end;
+                false -> {values, Base, Al1}
+            end;
+            false -> case ((is_list(Base) andalso Base =/= []) andalso
+                al_truthy(xao_proper_list_p(Base)) andalso
+                al_truthy(xao_non_nil_sym_p(al_car(Base)))) of
+                true -> Hs = string:lowercase(al_str(al_car(Base))),
+                Args = al_cdr(Base),
+                case ((not (Al1 =:= nil orelse Al1 =:= [])) andalso
+                    (not maps:is_key(Hs, Visiting)) andalso
+                    maps:is_key(Hs, Al1)) of
+                    true ->
+                        Entry_1 = maps:get(Hs, Al1, nil),
+                        case ((is_tuple(Entry_1) andalso element(1, Entry_1) =:= al_vec) andalso
+                            (al_at(Entry_1, 0) =:= alias) andalso
+                            (not al_null(al_at(Entry_1, 1))) andalso
+                            (xao_proper_list_len(Args) =:= xao_proper_list_len(al_at(Entry_1, 1)))) of
+                            true ->
+                                Subst = xao_bind_ty_subst(al_at(Entry_1, 1), Args, Al1, #{}),
+                                Eal_1 = case ((al_len(Entry_1) > 3) andalso (not al_null(al_at(Entry_1, 3)))) of
+                                    true -> al_at(Entry_1, 3);
+                                    false -> Al1
+                                end,
+                                Inst = xao_subst_ty_vars(al_at(Entry_1, 2), Subst, 0),
+                                xao_resolve_type_head(Inst, Eal_1, al_put(Visiting, Hs, true), al_wrap((Depth + 1)));
+                            false -> {values, Base, Al1}
+                        end;
+                    false -> {values, Base, Al1}
+                end;
+                false -> {values, Base, Al1}
+            end
+        end
+    end.
+
+%% Return true if `ty` resolves through refinements and `(type ...)` aliases to the fixnum type `i64`/`fixnum`.
+% local
+% -spec xao_type_is_i64_p(any(), any()) -> boolean().
+xao_type_is_i64_p(Ty, Al) ->
+    {values, Rty, _Ral} = xao_resolve_type_head(Ty, Al, #{}, 0),
+    xao_i64_type_p(Rty).
+
+%% True when 1..6 field types all resolve to `i64`: the compiler stores such a monomorphic struct's fields as raw 64-bit
+%% integers, so a field read may exceed the fix61 range and must be treated as an exact `int`.
+% -spec xao_raw_i64_ftys_p(list(any()), any()) -> boolean().
+xao_raw_i64_ftys_p(Ftys, Al) ->
+    N = xao_proper_list_len(Ftys),
+    case (N >= 1) of
+        true ->
+            case (N =< 6) of true -> xao_all_i64_tys_p(Ftys, Al); false -> nil end;
+        false -> nil
+    end.
+
+%% True when every type in the list resolves to `i64`.
+% local
+% -spec xao_all_i64_tys_p(list(any()), any()) -> boolean().
+xao_all_i64_tys_p(Ftys, Al) ->
+    case (Ftys =:= nil orelse Ftys =:= []) of
+        true -> true;
+        false -> case al_truthy(xao_type_is_i64_p(al_car(Ftys), Al)) of
+            true -> xao_all_i64_tys_p(al_cdr(Ftys), Al);
+            false -> nil
+        end
+    end.
+
+%% One `int` type per field, the binder typing of a raw all-`i64` struct.
+% local
+% -spec xao_int_ftys(list(any()), any()) -> list(any()).
+xao_int_ftys(Ftys, Acc) ->
+    case (Ftys =:= nil orelse Ftys =:= []) of
+        true -> Acc;
+        false -> xao_int_ftys(al_cdr(Ftys), al_cons(int, Acc))
+    end.
+
+%% Recognize built-in non-exact-int, non-num primitive and container type names that cannot hold a BigInt directly.
+% local
+% -spec xao_known_non_num_prim_p(string()) -> boolean().
+xao_known_non_num_prim_p(S) ->
+    case (S =:= "str") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (S =:= "string") of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (S =:= "bool") of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case (S =:= "boolean") of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case (S =:= "sym") of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            case (S =:= "symbol") of
+                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                _ ->
+                                                    case (S =:= "f64") of
+                                                        AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                        _ ->
+                                                            case (S =:= "float") of
+                                                                AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                _ ->
+                                                                    case (S =:= "pid") of
+                                                                        AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                                        _ ->
+                                                                            case (S =:= "slice") of
+                                                                                AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                                                _ ->
+                                                                                    case (S =:= "nil") of
+                                                                                        AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                                                                                        _ ->
+                                                                                            case (S =:= "fn") of
+                                                                                                AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
+                                                                                                _ ->
+                                                                                                    case (S =:= "function") of
+                                                                                                        AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
+                                                                                                        _ ->
+                                                                                                            case (S =:= "vec") of
+                                                                                                                AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
+                                                                                                                _ ->
+                                                                                                                    case (S =:= "!vec") of
+                                                                                                                        AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
+                                                                                                                        _ ->
+                                                                                                                            case (S =:= "list") of
+                                                                                                                                AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
+                                                                                                                                _ ->
+                                                                                                                                    case (S =:= "pvec") of
+                                                                                                                                        AlOr_17 when AlOr_17 =/= nil, AlOr_17 =/= false -> AlOr_17;
+                                                                                                                                        _ ->
+                                                                                                                                            case (S =:= "map") of
+                                                                                                                                                AlOr_18 when AlOr_18 =/= nil, AlOr_18 =/= false -> AlOr_18;
+                                                                                                                                                _ ->
+                                                                                                                                                    case (S =:= "!map") of
+                                                                                                                                                        AlOr_19 when AlOr_19 =/= nil, AlOr_19 =/= false -> AlOr_19;
+                                                                                                                                                        _ ->
+                                                                                                                                                            case (S =:= "pair") of
+                                                                                                                                                                AlOr_20 when AlOr_20 =/= nil, AlOr_20 =/= false -> AlOr_20;
+                                                                                                                                                                _ ->
+                                                                                                                                                                    case (S =:= "tuple") of
+                                                                                                                                                                        AlOr_21 when AlOr_21 =/= nil, AlOr_21 =/= false -> AlOr_21;
+                                                                                                                                                                        _ ->
+                                                                                                                                                                            case (S =:= "future") of
+                                                                                                                                                                                AlOr_22 when AlOr_22 =/= nil, AlOr_22 =/= false -> AlOr_22;
+                                                                                                                                                                                _ ->
+                                                                                                                                                                                    case xao_typed_vec_ctor_p(S) of
+                                                                                                                                                                                        AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
+                                                                                                                                                                                        _ ->
+                                                                                                                                                                                            xao_uniq_typed_vec_ctor_p(S)
+                                                                                                                                                                                    end
+                                                                                                                                                                            end
+                                                                                                                                                                    end
+                                                                                                                                                            end
+                                                                                                                                                    end
+                                                                                                                                            end
+                                                                                                                                    end
+                                                                                                                            end
+                                                                                                                    end
+                                                                                                            end
+                                                                                                    end
+                                                                                            end
+                                                                                    end
+                                                                            end
+                                                                    end
+                                                            end
+                                                    end
+                                            end
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% Scan members of an `(or ...)` union type for `int`/`num`/unknown taint, returning `'num`, `'exact-int`, or nil.
+% local
+% -spec xao_union_taint_loop(any(), any(), any(), integer(), boolean(), boolean()) -> any().
+xao_union_taint_loop(Ms, Al, Visiting, Depth, HasExact, HasOther) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true ->
+            case (not al_truthy(HasExact)) of
+                true -> nil;
+                false -> case al_truthy(HasOther) of
+                    true -> num;
+                    false -> 'exact-int'
+                end
+            end;
+        false ->
+            M = al_car(Ms),
+            Tk = xao_type_taint_kind(M, Al, Visiting, Depth),
+            case (Tk =:= num) of
+                true -> num;
+                false -> case (Tk =:= 'exact-int') of
+                    true -> xao_union_taint_loop(al_cdr(Ms), Al, Visiting, Depth, true, HasOther);
+                    false -> xao_union_taint_loop(
+                        al_cdr(Ms),
+                        Al,
+                        Visiting,
+                        Depth,
+                        HasExact,
+                        case HasOther of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                (not al_truthy(xao_type_is_i64_p(M, Al)))
+                        end
+                    )
+                end
+            end
+    end.
+
+%% Classify a type expression for fail-closed match-binder taint: `'exact-int` for `int`/`integer`, `'num` for `num`/`number`,
+%% `any`, uninstantiated type params, or unknown/cyclic types, and nil only for proven fixnum or non-numeric types.
+% local
+% -spec xao_type_taint_kind(any(), any(), any(), integer()) -> any().
+xao_type_taint_kind(Ty, Al, Visiting, Depth) ->
+    {values, Ty1, Al1} = xao_unwrap_ty_env(Ty, Al),
+    Base = xao_decl_type_base(Ty1, 0),
+    case (Base =:= nil orelse Base =:= []) of
+        true -> nil;
+        false -> case (Depth >= 24) of
+            true -> num;
+            false -> case al_truthy(xao_non_nil_sym_p(Base)) of
+                true -> S = string:lowercase(al_str(Base)),
+                case al_truthy(xao_exact_int_type_p(Base)) of
+                    true -> 'exact-int';
+                    false -> case al_truthy(xao_num_type_p(Base)) of
+                        true -> num;
+                        false -> case al_truthy(xao_i64_type_p(Base)) of
+                            true -> nil;
+                            false -> case ((S =:= "any") orelse (S =:= "val")) of
+                                true -> num;
+                                false -> case al_truthy(xao_known_non_num_prim_p(S)) of
+                                    true -> nil;
+                                    false -> case ((not (Al1 =:= nil orelse Al1 =:= [])) andalso maps:is_key(S, Al1)) of
+                                        true -> case maps:is_key(S, Visiting) of
+                                            true -> num;
+                                            false ->
+                                                Entry = maps:get(S, Al1, nil),
+                                                case ((is_tuple(Entry) andalso element(1, Entry) =:= al_vec) andalso
+                                                    (al_at(Entry, 0) =:= alias) andalso
+                                                    al_null(al_at(Entry, 1))) of
+                                                    true -> Eal = case ((al_len(Entry) > 3) andalso (not al_null(al_at(Entry, 3)))) of
+                                                        true -> al_at(Entry, 3);
+                                                        false -> Al1
+                                                    end,
+                                                    xao_type_taint_kind(al_at(Entry, 2), Eal, al_put(Visiting, S, true), al_wrap((Depth + 1)));
+                                                    false -> case ((is_tuple(Entry) andalso element(1, Entry) =:= al_vec) andalso (al_at(Entry, 0) =:= nominal)) of
+                                                        true -> nil;
+                                                        false -> num
+                                                    end
+                                                end
+                                        end;
+                                        false -> num
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end;
+                false -> case ((is_list(Base) andalso Base =/= []) andalso
+                    al_truthy(xao_proper_list_p(Base)) andalso
+                    al_truthy(xao_non_nil_sym_p(al_car(Base)))) of
+                    true -> Hs = string:lowercase(al_str(al_car(Base))),
+                    Args = al_cdr(Base),
+                    case (Hs =:= "quote") of
+                        true -> nil;
+                        false -> case (Hs =:= "?") of
+                            true -> case (al_truthy(xao_list_len_eq(Args, 1)) andalso
+                                al_null(xao_type_taint_kind(al_car(Args), Al1, Visiting, al_wrap((Depth + 1))))) of
+                                true -> nil;
+                                false -> num
+                            end;
+                            false -> case (Hs =:= "or") of
+                                true -> case (Args =:= nil orelse Args =:= []) of
+                                    true -> num;
+                                    false -> xao_union_taint_loop(Args, Al1, Visiting, al_wrap((Depth + 1)), nil, nil)
+                                end;
+                                false -> case al_truthy(xao_known_non_num_prim_p(Hs)) of
+                                    true -> nil;
+                                    false -> case ((not (Al1 =:= nil orelse Al1 =:= [])) andalso maps:is_key(Hs, Al1)) of
+                                        true -> case maps:is_key(Hs, Visiting) of
+                                            true -> num;
+                                            false ->
+                                                Entry_1 = maps:get(Hs, Al1, nil),
+                                                case ((is_tuple(Entry_1) andalso element(1, Entry_1) =:= al_vec) andalso
+                                                    (al_at(Entry_1, 0) =:= alias) andalso
+                                                    (not al_null(al_at(Entry_1, 1))) andalso
+                                                    (xao_proper_list_len(Args) =:= xao_proper_list_len(al_at(Entry_1, 1)))) of
+                                                    true -> Subst = xao_bind_ty_subst(al_at(Entry_1, 1), Args, Al1, #{}),
+                                                    Eal_1 = case ((al_len(Entry_1) > 3) andalso (not al_null(al_at(Entry_1, 3)))) of
+                                                        true -> al_at(Entry_1, 3);
+                                                        false -> Al1
+                                                    end,
+                                                    Inst = xao_subst_ty_vars(al_at(Entry_1, 2), Subst, 0),
+                                                    xao_type_taint_kind(Inst, Eal_1, al_put(Visiting, Hs, true), al_wrap((Depth + 1)));
+                                                    false -> case ((is_tuple(Entry_1) andalso element(1, Entry_1) =:= al_vec) andalso
+                                                        (al_at(Entry_1, 0) =:= nominal)) of
+                                                        true -> nil;
+                                                        false -> num
+                                                    end
+                                                end
+                                        end;
+                                        false -> num
+                                    end
+                                end
+                            end
+                        end
+                    end;
+                    false -> num
+                end
+            end
+        end
+    end.
+
+%% Infer the declared static type and its alias scope for a match scrutinee expression when known, else `(values nil aliases)`.
+% local
+% -spec xao_expr_static_type(any(), any(), xao_sym_any_map(), any()) -> any().
+xao_expr_static_type(E, Shadow, Iv, Aliases) ->
+    case al_truthy(xao_int_lit_p(E)) of
+        true -> {values, case al_truthy(xao_fixnum_fits(E)) of
+    true -> i64;
+    false -> int
+end, Aliases};
+        false -> case is_atom(E) of
+            true -> K = al_map_get_or(Iv, E, nil),
+            case ((K =:= fix) orelse (K =:= true)) of
+                true -> {values, i64, Aliases};
+                false -> case (K =:= 'exact-int') of
+                    true -> {values, int, Aliases};
+                    false -> case (K =:= num) of
+                        true -> {values, num, Aliases};
+                        false -> Te = xao_ivk_type_env(K),
+                        case (not (Te =:= nil orelse Te =:= [])) of
+                            true -> {values, al_car(Te), al_cdr(Te)};
+                            false -> {values, nil, Aliases}
+                        end
+                    end
+                end
+            end;
+            false -> case (al_truthy(xao_fix_result_p(E, Shadow, Iv)) andalso
+                (not al_truthy(xao_expr_has_nonfix_typed_p(E, Iv)))) of
+                true -> {values, i64, Aliases};
+                false -> {values, nil, Aliases}
+            end
+        end
+    end.
+
+%% Join two match-binder type-env entries for the same variable (across `or`-pattern alternatives or repeated binders),
+%% always preferring the stricter fail-closed taint.
+% local
+xao_pat_join_iv_entry(Old, New) ->
+    case (Old =:= nil orelse Old =:= []) of
+        true -> New;
+        false -> case ((Old =:= num) orelse (New =:= num)) of
+            true -> num;
+            false -> case ((Old =:= 'exact-int') orelse (New =:= 'exact-int')) of
+                true -> case (((Old =:= 'exact-int') andalso ((New =:= 'exact-int') orelse (New =:= clear))) orelse
+                    ((New =:= 'exact-int') andalso ((Old =:= 'exact-int') orelse (Old =:= clear)))) of
+                    true -> 'exact-int';
+                    false -> num
+                end;
+                false -> case (Old =:= New) of
+                    true -> Old;
+                    false -> 'non-int'
+                end
+            end
+        end
+    end.
+
+%% Record a joined type-env entry for a pattern variable symbol in `acc`.
+% local
+% -spec xao_pat_acc_put(any(), atom(), any()) -> any().
+xao_pat_acc_put(Acc, V, Ent) ->
+    al_put(Acc, V, xao_pat_join_iv_entry(al_map_get_or(Acc, V, nil), Ent)).
+
+%% Fail-closed helper marking every variable bound inside `pat` as `'num`.
+% local
+xao_pat_taint_vars_loop(Vs, Acc) ->
+    case (Vs =:= nil orelse Vs =:= []) of
+        true -> Acc;
+        false ->
+            V = al_car(Vs),
+            xao_pat_taint_vars_loop(
+                al_cdr(Vs),
+                case is_atom(V) of
+                    true -> xao_pat_acc_put(Acc, V, num);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Mark every variable occurring in a subpattern as `'num` when constructor or arity resolution fails.
+% local
+xao_pat_taint_all_vars(Pat, Acc) ->
+    xao_pat_taint_vars_loop(xao_collect_match_subpat_vars(Pat, nil), Acc).
+
+%% Mark every variable occurring in a list of subpatterns as `'num`.
+% local
+xao_pat_taint_all_list(Pats, Acc) ->
+    case (Pats =:= nil orelse Pats =:= []) of
+        true -> Acc;
+        false -> xao_pat_taint_all_list(al_cdr(Pats), xao_pat_taint_all_vars(al_car(Pats), Acc))
+    end.
+
+%% Compute the type-env entry for a bare pattern variable `v` given its expected type, top-level flag, and scrutinee kind.
+% local
+% -spec xao_pat_var_entry(any(), any(), boolean(), any()) -> any().
+xao_pat_var_entry(ExpTy, ExpAl, IsTop, ScrutK) ->
+    case al_truthy(IsTop) of
+        true -> case ((ScrutK =:= num) orelse (ScrutK =:= 'exact-int')) of
+            true -> case (ExpTy =:= nil orelse ExpTy =:= []) of
+                true -> ScrutK;
+                false ->
+                    Tk = xao_type_taint_kind(ExpTy, ExpAl, #{}, 0),
+                    case (Tk =:= num) of
+                        true -> num;
+                        false -> ScrutK
+                    end
+            end;
+            false -> case (not (ExpTy =:= nil orelse ExpTy =:= [])) of
+                true -> Tk_1 = xao_type_taint_kind(ExpTy, ExpAl, #{}, 0),
+                case (not (Tk_1 =:= nil orelse Tk_1 =:= [])) of
+                    true -> Tk_1;
+                    false -> case al_truthy(xao_type_is_i64_p(ExpTy, ExpAl)) of
+                        true -> case (ScrutK =:= nil orelse ScrutK =:= []) of
+                            true -> clear;
+                            false -> 'non-int'
+                        end;
+                        false -> xao_mk_non_int_iv(ExpTy, ExpAl)
+                    end
+                end;
+                false -> case (ScrutK =:= nil orelse ScrutK =:= []) of
+                    true -> clear;
+                    false -> ScrutK
+                end
+            end
+        end;
+        false -> case (ExpTy =:= nil orelse ExpTy =:= []) of
+            true -> num;
+            false -> Tk_2 = xao_type_taint_kind(ExpTy, ExpAl, #{}, 0),
+            case (not (Tk_2 =:= nil orelse Tk_2 =:= [])) of
+                true -> Tk_2;
+                false -> case al_truthy(xao_type_is_i64_p(ExpTy, ExpAl)) of
+                    true -> 'non-int';
+                    false -> xao_mk_non_int_iv(ExpTy, ExpAl)
+                end
+            end
+        end
+    end.
+
+%% Walk every alternative of an `or`-pattern under the same expected type and join variable entries across branches.
+% local
+% -spec xao_pat_walk_or(any(), any(), any(), boolean(), any(), any(), any(), any()) -> any().
+xao_pat_walk_or(Alts, ExpTy, ExpAl, IsTop, ScrutK, Ctors, Aliases, Acc) ->
+    case (Alts =:= nil orelse Alts =:= []) of
+        true -> Acc;
+        false ->
+            xao_pat_walk_or(
+                al_cdr(Alts),
+                ExpTy,
+                ExpAl,
+                IsTop,
+                ScrutK,
+                Ctors,
+                Aliases,
+                xao_pat_walk(al_car(Alts), ExpTy, ExpAl, IsTop, ScrutK, Ctors, Aliases, Acc)
+            )
+    end.
+
+%% Walk a list of subpatterns that all share one expected element type (for `list` and homogeneous `vec` patterns).
+% local
+xao_pat_walk_homog(Pats, ElemTy, ElemAl, Ctors, Aliases, Acc) ->
+    case (Pats =:= nil orelse Pats =:= []) of
+        true -> Acc;
+        false ->
+            xao_pat_walk_homog(
+                al_cdr(Pats),
+                ElemTy,
+                ElemAl,
+                Ctors,
+                Aliases,
+                xao_pat_walk(al_car(Pats), ElemTy, ElemAl, nil, nil, Ctors, Aliases, Acc)
+            )
+    end.
+
+%% Walk positional subpatterns against parallel field/tuple type expressions under `subst` and `field-al`.
+% local
+xao_pat_walk_fields(Pats, Ftys, Subst, FieldAl, Ctors, Aliases, Acc) ->
+    case (Pats =:= nil orelse Pats =:= []) of
+        true -> Acc;
+        false ->
+            Fty = case (Subst =:= nil orelse Subst =:= []) of
+                true -> al_car(Ftys);
+                false -> xao_subst_ty_vars(al_car(Ftys), Subst, 0)
+            end,
+            xao_pat_walk_fields(
+                al_cdr(Pats),
+                al_cdr(Ftys),
+                Subst,
+                FieldAl,
+                Ctors,
+                Aliases,
+                xao_pat_walk(al_car(Pats), Fty, FieldAl, nil, nil, Ctors, Aliases, Acc)
+            )
+    end.
+
+%% Walk a struct or ADT variant constructor pattern `(Ctor p1 ... pn)`: only concrete field types checked by the
+%% constructor at runtime can be fixnum-safe; declaration type parameters shadow aliases and map to `#(ty-unknown)`,
+%% and a raw all-`i64` struct binds every field as an exact `int` (its 64-bit slots exceed fix61).
+% local
+% -spec xao_pat_walk_ctor(string(), any(), any(), any(), any()) -> any().
+xao_pat_walk_ctor(Hn, Args, Ctors, Aliases, Acc) ->
+    Ci = case (Ctors =:= nil orelse Ctors =:= []) of
+        true -> nil;
+        false -> al_map_get_or(Ctors, Hn, nil)
+    end,
+    case ((Ci =:= nil orelse Ci =:= []) orelse
+        (Ci =:= ambiguous) orelse
+        (not (is_tuple(Ci) andalso element(1, Ci) =:= al_vec)) orelse
+        (not (xao_proper_list_len(Args) =:= xao_proper_list_len(al_at(Ci, 2))))) of
+        true -> xao_pat_taint_all_list(Args, Acc);
+        false ->
+            Tparams = al_at(Ci, 1),
+            DefAl = al_at(Ci, 3),
+            Ftys0 = al_at(Ci, 2),
+            Ftys = case ((al_at(Ci, 4) =:= true) andalso
+                (Tparams =:= nil orelse Tparams =:= []) andalso
+                al_truthy(xao_raw_i64_ftys_p(Ftys0, DefAl))) of
+                true -> xao_int_ftys(Ftys0, nil);
+                false -> Ftys0
+            end,
+            Subst = case (Tparams =:= nil orelse Tparams =:= []) of
+                true -> nil;
+                false -> xao_bind_ty_unknown(Tparams, #{})
+            end,
+            xao_pat_walk_fields(Args, Ftys, Subst, DefAl, Ctors, Aliases, Acc)
+    end.
+
+%% Walk a `match` or `recv-match` pattern propagating runtime-checked field types top-down and collecting per-binder entries.
+%% List/pair/vec elements are not range-checked at runtime, so `cons`/`list`/`vec` subpatterns walk with unknown element type.
+% local
+% -spec xao_pat_walk(any(), any(), any(), boolean(), any(), any(), any(), any()) -> any().
+xao_pat_walk(Pat, ExpTy, ExpAl, IsTop, ScrutK, Ctors, Aliases, Acc) ->
+    case ((Pat =:= nil orelse Pat =:= []) orelse
+        (Pat =:= true) orelse
+        is_number(Pat) orelse
+        is_list(Pat) orelse
+        al_truthy(xao_fl_form_p(Pat))) of
+        true -> Acc;
+        false -> case is_atom(Pat) of
+            true -> Low = string:lowercase(al_str(Pat)),
+            case ((Low =:= "_") orelse (al_truthy(IsTop) andalso (Low =:= "else"))) of
+                true -> Acc;
+                false -> case ((not (Ctors =:= nil orelse Ctors =:= [])) andalso
+                    maps:is_key(Low, Ctors) andalso
+                    al_truthy(begin
+                        Ci = maps:get(Low, Ctors, nil),
+                        ((is_tuple(Ci) andalso element(1, Ci) =:= al_vec) andalso
+                            al_null(al_at(Ci, 4)) andalso
+                            al_null(al_at(Ci, 2)))
+                    end)) of
+                    true -> Acc;
+                    false -> xao_pat_acc_put(Acc, Pat, xao_pat_var_entry(ExpTy, ExpAl, IsTop, ScrutK))
+                end
+            end;
+            false -> case (not ((is_list(Pat) andalso Pat =/= []) andalso
+                al_truthy(xao_proper_list_p(Pat)) andalso
+                is_atom(al_car(Pat)))) of
+                true -> xao_pat_taint_all_vars(Pat, Acc);
+                false -> Hn = string:lowercase(al_str(al_car(Pat))),
+                Args = al_cdr(Pat),
+                case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
+                    true -> Acc;
+                    false -> case (Hn =:= "or") of
+                        true -> xao_pat_walk_or(Args, ExpTy, ExpAl, IsTop, ScrutK, Ctors, Aliases, Acc);
+                        false -> case (Hn =:= "cons") of
+                            true -> case (not al_truthy(xao_list_len_eq(Args, 2))) of
+                                true -> xao_pat_taint_all_list(Args, Acc);
+                                false -> xao_pat_walk_homog(Args, nil, nil, Ctors, Aliases, Acc)
+                            end;
+                            false -> case ((Hn =:= "list") orelse (Hn =:= "vec")) of
+                                true -> xao_pat_walk_homog(Args, nil, nil, Ctors, Aliases, Acc);
+                                false -> xao_pat_walk_ctor(Hn, Args, Ctors, Aliases, Acc)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Apply per-variable match-binder entries from `acc` onto `iv` (`'clear` drops any outer fact).
+% local
+% -spec xao_apply_pat_entries(list(any()), any(), xao_sym_any_map()) -> xao_sym_any_map().
+xao_apply_pat_entries(Ks, Acc, Iv) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Iv;
+        false ->
+            V = al_car(Ks),
+            Ent = maps:get(V, Acc, nil),
+            xao_apply_pat_entries(
+                al_cdr(Ks),
+                Acc,
+                case (Ent =:= clear) of
+                    true -> maps:remove(V, Iv);
+                    false -> al_put(Iv, V, Ent)
+                end
+            )
+    end.
+
+%% Update `iv` for one `match` or `recv-match` clause pattern using declared ADT/struct field types and fail-closed taint.
+% -spec xao_match_clause_iv(any(), any(), any(), any(), xao_sym_any_map(), any()) -> xao_sym_any_map().
+xao_match_clause_iv(Pat, Scrut, ScrutK, Shadow, Iv, Tctx) ->
+    Aliases = xao_tctx_caller_aliases(Tctx),
+    Ctors = xao_tctx_ctors(Tctx),
+    {values, ScrutTy, ScrutAl} = case (Scrut =:= nil orelse Scrut =:= []) of
+        true -> {values, nil, Aliases};
+        false -> xao_expr_static_type(Scrut, Shadow, Iv, Aliases)
+    end,
+    Acc = xao_pat_walk(Pat, ScrutTy, ScrutAl, true, ScrutK, Ctors, Aliases, #{}),
+    xao_apply_pat_entries(maps:keys(Acc), Acc, Iv).
+
+%% Push a list of expressions paired with a shared type environment `iv` onto the context-aware taint worklist.
+% local
+xao_taint_push_list(Xs, Iv, Stk) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Stk;
+        false -> xao_taint_push_list(al_cdr(Xs), Iv, al_cons(al_cons(al_car(Xs), Iv), Stk))
+    end.
+
+%% Push vector elements paired with `iv` onto the context-aware taint worklist.
+% local
+% -spec xao_taint_push_vec(any(), integer(), any(), any()) -> any().
+xao_taint_push_vec(V, Idx, Iv, Stk) ->
+    case (Idx < 0) of
+        true -> Stk;
+        false -> xao_taint_push_vec(V, al_wrap((Idx - 1)), Iv, al_cons(al_cons(al_at(V, Idx), Iv), Stk))
+    end.
+
+%% Push `let`/`par-let` binding RHSes paired with outer `iv` onto the context-aware taint worklist.
+% local
+xao_taint_push_bind_rhses(Bnds, Iv, Stk) ->
+    case (Bnds =:= nil orelse Bnds =:= []) of
+        true -> Stk;
+        false ->
+            B = al_car(Bnds),
+            xao_taint_push_bind_rhses(
+                al_cdr(Bnds),
+                Iv,
+                case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
+                    true -> al_cons(al_cons(al_car(al_cdr(B)), Iv), Stk);
+                    false -> Stk
+                end
+            )
+    end.
+
+%% Push `match` or `recv-match` clause guards and bodies with each clause's pattern-bound `civ` onto the taint worklist.
+% local
+% -spec xao_taint_push_match_clauses(any(), any(), any(), boolean(), any(), any(), any(), any()) -> any().
+xao_taint_push_match_clauses(Clauses, Scrut, ScrutK, Recv, Shadow, Iv0, Tctx, Stk) ->
+    case (Clauses =:= nil orelse Clauses =:= []) of
+        true -> Stk;
+        false ->
+            Cl = al_car(Clauses),
+            case (not ((is_list(Cl) andalso Cl =/= []) andalso
+                al_truthy(xao_proper_list_p(Cl)) andalso
+                al_pairp(al_cdr(Cl)))) of
+                true -> xao_taint_push_match_clauses(
+                    al_cdr(Clauses),
+                    Scrut,
+                    ScrutK,
+                    Recv,
+                    Shadow,
+                    Iv0,
+                    Tctx,
+                    al_cons(al_cons(Cl, Iv0), Stk)
+                );
+                false -> case (al_truthy(Recv) andalso
+                    al_pairp(al_car(Cl)) andalso
+                    is_atom(al_car(al_car(Cl))) andalso
+                    (string:lowercase(al_str(al_car(al_car(Cl)))) =:= ":after")) of
+                    true -> A0 = al_car(Cl),
+                    S1 = xao_taint_push_list(al_cdr(Cl), Iv0, Stk),
+                    S2 = case al_pairp(al_cdr(A0)) of
+                        true -> al_cons(al_cons(al_car(al_cdr(A0)), Iv0), S1);
+                        false -> S1
+                    end,
+                    xao_taint_push_match_clauses(al_cdr(Clauses), Scrut, ScrutK, Recv, Shadow, Iv0, Tctx, S2);
+                    false -> {values, Pat, HasG, Guard, Body, _Wkw} = xao_split_match_clause(Cl),
+                    Civ = xao_match_clause_iv(Pat, Scrut, ScrutK, Shadow, Iv0, Tctx),
+                    Civ1 = case al_truthy(HasG) of
+                        true -> xao_intvars_del_mut_syms(xao_collect_setq_vars(Guard, nil), Civ);
+                        false -> Civ
+                    end,
+                    S1_1 = xao_taint_push_list(Body, Civ1, Stk),
+                    S2_1 = case al_truthy(HasG) of
+                        true -> al_cons(al_cons(Guard, Civ), S1_1);
+                        false -> S1_1
+                    end,
+                    xao_taint_push_match_clauses(al_cdr(Clauses), Scrut, ScrutK, Recv, Shadow, Iv0, Tctx, S2_1)
+                end
+            end
+    end.
+
+%% Step `let*` bindings sequentially for the context-aware taint scan, pushing each RHS under its prefix `iv` and body under the final `iv`.
+% local
+xao_taint_push_letstar(Bnds, Body, Sh, Iv, Muts, Tctx, Stk) ->
+    case (Bnds =:= nil orelse Bnds =:= []) of
+        true -> xao_taint_push_list(Body, Iv, Stk);
+        false ->
+            B = al_car(Bnds),
+            Vs = xao_bind_var_sym(B),
+            Sh1 = case (Vs =:= nil orelse Vs =:= []) of
+                true -> Sh;
+                false -> al_put(Sh, Vs, true)
+            end,
+            S1 = case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
+                true -> al_cons(al_cons(al_car(al_cdr(B)), Iv), Stk);
+                false -> Stk
+            end,
+            Iv0 = case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
+                true -> xao_intvars_del_mut_syms(xao_collect_setq_vars(al_car(al_cdr(B)), nil), Iv);
+                false -> Iv
+            end,
+            Iv1 = xao_intvars_del_mut_syms(Muts, xao_bind_update_intvars_ctx(B, Sh, Iv0, Tctx)),
+            xao_taint_push_letstar(al_cdr(Bnds), Body, Sh1, Iv1, Muts, Tctx, S1)
+    end.
+
+%% Context- and scope-aware scan for any `int` or `num` value inside an expression, tracking match pattern binders and
+%% inner `let`/`let*` rebindings so `(fx* (match b ((Wrap v) v)) 8)` fails closed while shadowed fixnum lets stay untainted.
+% local
+% -spec xao_expr_has_kind_ctx_loop(list(any()), any(), any(), boolean()) -> boolean().
+xao_expr_has_kind_ctx_loop(Stk, Shadow, Tctx, NumOnly) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
         false ->
-            E = al_car(Stk),
+            It = al_car(Stk),
+            E = al_car(It),
+            Iv = al_cdr(It),
             Rem = al_cdr(Stk),
-            case (is_list(E) andalso E =/= []) of
-                true -> xao_expr_has_kind_loop([al_car(E) | al_cons(al_cdr(E), Rem)], IntVars, NumOnly);
-                false -> case (is_tuple(E) andalso element(1, E) =:= al_vec) of
-                    true -> xao_expr_has_kind_loop(xao_push_vec_elems(E, al_wrap((al_len(E) - 1)), Rem), IntVars, NumOnly);
-                    false -> case (is_atom(E) andalso
-                        (not (E =:= nil orelse E =:= [])) andalso
-                        al_truthy(case al_truthy(NumOnly) of
-                            true -> xao_var_is_num_typed_p(E, IntVars);
-                            false -> xao_var_is_nonfix_typed_p(E, IntVars)
-                        end)) of
-                        true -> true;
-                        false -> xao_expr_has_kind_loop(Rem, IntVars, NumOnly)
+            case ((is_list(E) andalso E =/= []) andalso
+                al_truthy(xao_proper_list_p(E)) andalso
+                is_atom(al_car(E))) of
+                true -> Hd = al_car(E),
+                case ((Hd =:= match) andalso
+                    (xao_proper_list_len(E) >= 2) andalso
+                    al_truthy(xao_valid_match_clauses_p(al_cdr(al_cdr(E))))) of
+                    true -> Scrut = al_car(al_cdr(E)),
+                    ScrutK = xao_scrutinee_pvar_kind_ctx(
+                        Scrut,
+                        xao_expr_may_be_non_int_ctx_p(Scrut, Shadow, Iv, Tctx),
+                        Shadow,
+                        Iv,
+                        Tctx
+                    ),
+                    Iv0 = xao_intvars_del_mut_syms(xao_collect_setq_vars(Scrut, nil), Iv),
+                    S1 = xao_taint_push_match_clauses(al_cdr(al_cdr(E)), Scrut, ScrutK, nil, Shadow, Iv0, Tctx, Rem),
+                    xao_expr_has_kind_ctx_loop(al_cons(al_cons(Scrut, Iv), S1), Shadow, Tctx, NumOnly);
+                    false -> case ((Hd =:= 'recv-match') andalso (xao_proper_list_len(E) >= 1)) of
+                        true -> xao_expr_has_kind_ctx_loop(
+                            xao_taint_push_match_clauses(al_cdr(E), nil, num, true, Shadow, Iv, Tctx, Rem),
+                            Shadow,
+                            Tctx,
+                            NumOnly
+                        );
+                        false -> case (((Hd =:= 'let') orelse (Hd =:= 'par-let')) andalso
+                            (xao_proper_list_len(E) >= 3) andalso
+                            al_truthy(xao_proper_list_p(al_car(al_cdr(E)))) andalso
+                            al_truthy(xao_valid_let_binds_with_p(al_car(al_cdr(E)), nil, Tctx))) of
+                            true -> Bnds = al_car(al_cdr(E)),
+                            Body = al_cdr(al_cdr(E)),
+                            Muts = xao_collect_setq_vars_list(Body, xao_binds_rhs_setq_syms(Bnds, nil)),
+                            Iv0_1 = xao_intvars_del_mut_syms(Muts, Iv),
+                            {values, _Bsh, Biv0} = xao_let_update_envs_ctx(Bnds, Shadow, Iv0_1, Shadow, Iv0_1, Tctx),
+                            Biv = xao_intvars_del_mut_syms(Muts, Biv0),
+                            S1_1 = xao_taint_push_list(Body, Biv, Rem),
+                            S2 = xao_taint_push_bind_rhses(Bnds, Iv0_1, S1_1),
+                            xao_expr_has_kind_ctx_loop(S2, Shadow, Tctx, NumOnly);
+                            false -> case ((Hd =:= 'let*') andalso
+                                (xao_proper_list_len(E) >= 3) andalso
+                                al_truthy(xao_proper_list_p(al_car(al_cdr(E)))) andalso
+                                al_truthy(xao_valid_let_binds_with_p(al_car(al_cdr(E)), nil, Tctx))) of
+                                true -> Bnds_1 = al_car(al_cdr(E)),
+                                Body_1 = al_cdr(al_cdr(E)),
+                                Muts_1 = xao_collect_setq_vars_list(Body_1, xao_binds_rhs_setq_syms(Bnds_1, nil)),
+                                Iv0_2 = xao_intvars_del_mut_syms(Muts_1, Iv),
+                                xao_expr_has_kind_ctx_loop(
+                                    xao_taint_push_letstar(Bnds_1, Body_1, Shadow, Iv0_2, Muts_1, Tctx, Rem),
+                                    Shadow,
+                                    Tctx,
+                                    NumOnly
+                                );
+                                false -> xao_expr_has_kind_ctx_loop(
+                                    [al_cons(al_car(E), Iv) | al_cons(al_cons(al_cdr(E), Iv), Rem)],
+                                    Shadow,
+                                    Tctx,
+                                    NumOnly
+                                )
+                            end
+                        end
+                    end
+                end;
+                false -> case (is_list(E) andalso E =/= []) of
+                    true -> xao_expr_has_kind_ctx_loop(
+                        [al_cons(al_car(E), Iv) | al_cons(al_cons(al_cdr(E), Iv), Rem)],
+                        Shadow,
+                        Tctx,
+                        NumOnly
+                    );
+                    false -> case (is_tuple(E) andalso element(1, E) =:= al_vec) of
+                        true -> xao_expr_has_kind_ctx_loop(
+                            xao_taint_push_vec(E, al_wrap((al_len(E) - 1)), Iv, Rem),
+                            Shadow,
+                            Tctx,
+                            NumOnly
+                        );
+                        false -> case (is_atom(E) andalso
+                            (not (E =:= nil orelse E =:= [])) andalso
+                            al_truthy(case al_truthy(NumOnly) of
+                                true -> xao_var_is_num_typed_p(E, Iv);
+                                false -> xao_var_is_nonfix_typed_p(E, Iv)
+                            end)) of
+                            true -> true;
+                            false -> xao_expr_has_kind_ctx_loop(Rem, Shadow, Tctx, NumOnly)
+                        end
                     end
                 end
             end
     end.
 
+%% Return true if an expression mentions any `int`/`num` value (including through nested match binders) under `shadow` and `tctx`.
+% -spec xao_expr_has_nonfix_typed_ctx_p(any(), any(), xao_sym_any_map(), any()) -> boolean().
+xao_expr_has_nonfix_typed_ctx_p(E, Shadow, IntVars, Tctx) ->
+    xao_expr_has_kind_ctx_loop([al_cons(E, IntVars)], Shadow, Tctx, nil).
+
+%% Return true if an expression mentions any `num` value (including through nested match binders) under `shadow` and `tctx`.
+% -spec xao_expr_has_num_typed_ctx_p(any(), any(), xao_sym_any_map(), any()) -> boolean().
+xao_expr_has_num_typed_ctx_p(E, Shadow, IntVars, Tctx) ->
+    xao_expr_has_kind_ctx_loop([al_cons(E, IntVars)], Shadow, Tctx, true).
+
 %% Return true if an expression mentions any value of declared static type `int`/`integer` or `num`/`number`.
 % -spec xao_expr_has_nonfix_typed_p(any(), xao_sym_any_map()) -> boolean().
 xao_expr_has_nonfix_typed_p(E, IntVars) ->
-    xao_expr_has_kind_loop([E], IntVars, nil).
+    xao_expr_has_nonfix_typed_ctx_p(E, #{}, IntVars, nil).
 
 %% Return true if an expression mentions any value of declared static type `num`/`number`.
 % -spec xao_expr_has_num_typed_p(any(), xao_sym_any_map()) -> boolean().
 xao_expr_has_num_typed_p(E, IntVars) ->
-    xao_expr_has_kind_loop([E], IntVars, true).
+    xao_expr_has_num_typed_ctx_p(E, #{}, IntVars, nil).
+
+%% Context-aware taint kind an expression forces on a binder capturing its value, including nested match expressions.
+% -spec xao_expr_taint_kind_ctx(any(), any(), xao_sym_any_map(), any()) -> any().
+xao_expr_taint_kind_ctx(E, Shadow, IntVars, Tctx) ->
+    case (not al_truthy(xao_expr_has_nonfix_typed_ctx_p(E, Shadow, IntVars, Tctx))) of
+        true -> nil;
+        false -> case ((not al_truthy(xao_expr_has_num_typed_ctx_p(E, Shadow, IntVars, Tctx))) andalso
+            al_truthy(xao_int_result_p(E, Shadow, IntVars))) of
+            true -> 'exact-int';
+            false -> num
+        end
+    end.
 
 %% Strictest fail-closed kind an expression forces on a binder that captures its value, so the `int`/`num` facts
 %% of the operands survive every binding form instead of decaying into a plain integer or non-int fact: nil when no
@@ -1493,20 +2416,12 @@ xao_expr_has_num_typed_p(E, IntVars) ->
 %% produces an exact integer, and `'num` otherwise.
 % -spec xao_expr_taint_kind(any(), any(), xao_sym_any_map()) -> any().
 xao_expr_taint_kind(E, Shadow, IntVars) ->
-    case (not al_truthy(xao_expr_has_nonfix_typed_p(E, IntVars))) of
-        true -> nil;
-        false -> case ((not al_truthy(xao_expr_has_num_typed_p(E, IntVars))) andalso
-            al_truthy(xao_int_result_p(E, Shadow, IntVars))) of
-            true -> 'exact-int';
-            false -> num
-        end
-    end.
+    xao_expr_taint_kind_ctx(E, Shadow, IntVars, nil).
 
-%% Kind a scrutinee forces on every variable its match patterns bind: its `int`/`num` taint first (the strictest
-%% fact), then `'non-int` when the scrutinee may be a non-integer, else no fact at all.
-% -spec xao_scrutinee_pvar_kind(any(), boolean(), any(), xao_sym_any_map()) -> any().
-xao_scrutinee_pvar_kind(E, MayBeNonInt, Shadow, IntVars) ->
-    Tk = xao_expr_taint_kind(E, Shadow, IntVars),
+%% Context-aware scrutinee kind forcing `int`/`num` taint (including from nested match expressions) before `'non-int`.
+% -spec xao_scrutinee_pvar_kind_ctx(any(), boolean(), any(), xao_sym_any_map(), any()) -> any().
+xao_scrutinee_pvar_kind_ctx(E, MayBeNonInt, Shadow, IntVars, Tctx) ->
+    Tk = xao_expr_taint_kind_ctx(E, Shadow, IntVars, Tctx),
     case (not (Tk =:= nil orelse Tk =:= [])) of
         true -> Tk;
         false -> case al_truthy(MayBeNonInt) of
@@ -1514,6 +2429,12 @@ xao_scrutinee_pvar_kind(E, MayBeNonInt, Shadow, IntVars) ->
             false -> nil
         end
     end.
+
+%% Kind a scrutinee forces on every variable its match patterns bind: its `int`/`num` taint first (the strictest
+%% fact), then `'non-int` when the scrutinee may be a non-integer, else no fact at all.
+% -spec xao_scrutinee_pvar_kind(any(), boolean(), any(), xao_sym_any_map()) -> any().
+xao_scrutinee_pvar_kind(E, MayBeNonInt, Shadow, IntVars) ->
+    xao_scrutinee_pvar_kind_ctx(E, MayBeNonInt, Shadow, IntVars, nil).
 
 %% Record one type-environment kind for a list of binder symbols.
 % -spec xao_intvars_put_syms(list(any()), any(), xao_sym_any_map()) -> xao_sym_any_map().
@@ -1540,26 +2461,36 @@ xao_intvars_bind_pat_vars(Pvars, K, Iv) ->
         end
     end.
 
+%% Return true if any law-matched substitution entry mentions an `int`- or `num`-typed value under `shadow` and `tctx`.
+% -spec xao_env_has_nonfix_typed_ctx_p(any(), any(), any(), xao_sym_any_map(), any()) -> boolean().
+xao_env_has_nonfix_typed_ctx_p(Ks, Env, Shadow, IntVars, Tctx) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> nil;
+        false -> case al_truthy(xao_expr_has_nonfix_typed_ctx_p(maps:get(al_car(Ks), Env, nil), Shadow, IntVars, Tctx)) of
+            true -> true;
+            false -> xao_env_has_nonfix_typed_ctx_p(al_cdr(Ks), Env, Shadow, IntVars, Tctx)
+        end
+    end.
+
 %% Return true if any law-matched substitution entry mentions an `int`- or `num`-typed value.
 % -spec xao_env_has_nonfix_typed_p(any(), any(), xao_sym_any_map()) -> boolean().
 xao_env_has_nonfix_typed_p(Ks, Env, IntVars) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> nil;
-        false -> case al_truthy(xao_expr_has_nonfix_typed_p(maps:get(al_car(Ks), Env, nil), IntVars)) of
-            true -> true;
-            false -> xao_env_has_nonfix_typed_p(al_cdr(Ks), Env, IntVars)
-        end
+    xao_env_has_nonfix_typed_ctx_p(Ks, Env, #{}, IntVars, nil).
+
+%% Context-aware T11 guard blocking non-exact-int-safe laws when any matched operand mentions an `int` or `num` value.
+% -spec xao_law_exact_int_blocked_ctx_p(any(), any(), any(), any(), xao_sym_any_map(), any()) -> boolean().
+xao_law_exact_int_blocked_ctx_p(Rname, Ks, Env, Shadow, IntVars, Tctx) ->
+    case (not al_truthy(xao_exact_int_safe_law_p(Rname))) of
+        true ->
+            xao_env_has_nonfix_typed_ctx_p(Ks, Env, Shadow, IntVars, Tctx);
+        false -> nil
     end.
 
 %% Fail-closed T11 guard: a rewrite that is not certified sound over exact integers may not fire when any matched
 %% operand mentions an `int` or `num` value, since neither carries the fix61 range those rewrites reason with.
 % -spec xao_law_exact_int_blocked_p(any(), any(), any(), xao_sym_any_map()) -> boolean().
 xao_law_exact_int_blocked_p(Rname, Ks, Env, IntVars) ->
-    case (not al_truthy(xao_exact_int_safe_law_p(Rname))) of
-        true ->
-            xao_env_has_nonfix_typed_p(Ks, Env, IntVars);
-        false -> nil
-    end.
+    xao_law_exact_int_blocked_ctx_p(Rname, Ks, Env, #{}, IntVars, nil).
 
 %% Push a list of expressions paired with a shared `(sh, iv)` environment onto the non-int analysis worklist.
 xao_push_ni_exprs(Xs, Sh, Iv, Stk) ->
@@ -1617,9 +2548,8 @@ xao_push_ni_case(Clauses, Sh, Iv, Stk, HasCa) ->
             end
     end.
 
-%% Push result-position match clause tails onto the non-int worklist, binding pattern vars with the kind their
-%% scrutinee forces (`'non-int`, or its fail-closed `int`/`num` taint).
-xao_push_ni_match(Clauses, Sh, Iv, ScrutK, Stk) ->
+%% Push result-position match clause tails onto the non-int worklist, binding pattern vars with field-aware taint and types.
+xao_push_ni_match(Clauses, Scrut, Sh, Iv, ScrutK, Tctx, Stk) ->
     case (Clauses =:= nil orelse Clauses =:= []) of
         true -> al_cons(true, Stk);
         false ->
@@ -1635,12 +2565,14 @@ xao_push_ni_match(Clauses, Sh, Iv, ScrutK, Stk) ->
                         false ->
                             Pvars = xao_collect_match_pat_vars(Pat, nil),
                             Csh = xao_shadow_add_syms(Pvars, Sh),
-                            Civ = xao_intvars_bind_pat_vars(Pvars, ScrutK, Iv),
+                            Civ = xao_match_clause_iv(Pat, Scrut, ScrutK, Sh, Iv, Tctx),
                             xao_push_ni_match(
                                 al_cdr(Clauses),
+                                Scrut,
                                 Sh,
                                 Iv,
                                 ScrutK,
+                                Tctx,
                                 al_cons(al_vec([xao_last_elem(Body), Csh, Civ]), Stk)
                             )
                     end
@@ -1656,10 +2588,11 @@ xao_bind_mv_values_loop(Vars, Vals, Shadow, EvalIv, TargetIv, Tctx) ->
             V = al_car(Vars),
             Ps = xao_param_sym(V),
             Pt = xao_param_type(V),
-            Dk = xao_declared_type_kind_al(Pt, xao_tctx_aliases(Tctx)),
+            Al = xao_tctx_caller_aliases(Tctx),
+            Dk = xao_declared_type_kind_al(Pt, Al),
             HasVal = (is_list(Vals) andalso Vals =/= []),
             Tk = case al_truthy(HasVal) of
-                true -> xao_expr_taint_kind(al_car(Vals), Shadow, EvalIv);
+                true -> xao_expr_taint_kind_ctx(al_car(Vals), Shadow, EvalIv, Tctx);
                 false -> nil
             end,
             Nvals = case al_truthy(HasVal) of
@@ -1673,11 +2606,19 @@ xao_bind_mv_values_loop(Vars, Vals, Shadow, EvalIv, TargetIv, Tctx) ->
                         true -> al_put(TargetIv, Ps, Dk);
                         false -> case (not (Tk =:= nil orelse Tk =:= [])) of
                             true -> al_put(TargetIv, Ps, Tk);
-                            false -> case (al_truthy(xao_non_int_type_p(Pt)) orelse
-                                (not al_truthy(HasVal)) orelse
-                                al_truthy(xao_expr_may_be_non_int_ctx_p(al_car(Vals), Shadow, EvalIv, Tctx))) of
-                                true -> al_put(TargetIv, Ps, 'non-int');
-                                false -> maps:remove(Ps, TargetIv)
+                            false -> case al_truthy(xao_non_int_type_p(Pt)) of
+                                true -> al_put(TargetIv, Ps, xao_mk_non_int_iv(Pt, Al));
+                                false -> case (not al_truthy(HasVal)) of
+                                    true -> al_put(TargetIv, Ps, 'non-int');
+                                    false -> case (is_atom(al_car(Vals)) andalso
+                                        al_truthy(xao_ivk_non_int_p(al_map_get_or(EvalIv, al_car(Vals), nil)))) of
+                                        true -> al_put(TargetIv, Ps, maps:get(al_car(Vals), EvalIv, nil));
+                                        false -> case al_truthy(xao_expr_may_be_non_int_ctx_p(al_car(Vals), Shadow, EvalIv, Tctx)) of
+                                            true -> al_put(TargetIv, Ps, 'non-int');
+                                            false -> maps:remove(Ps, TargetIv)
+                                        end
+                                    end
+                                end
                             end
                         end
                     end,
@@ -1703,9 +2644,12 @@ xao_bind_mv_single_loop(Vars, RhsNi, RhsTk, TargetIv, Aliases) ->
                         true -> al_put(TargetIv, Ps, Dk);
                         false -> case (not (RhsTk =:= nil orelse RhsTk =:= [])) of
                             true -> al_put(TargetIv, Ps, RhsTk);
-                            false -> case (al_truthy(RhsNi) orelse al_truthy(xao_non_int_type_p(Pt))) of
-                                true -> al_put(TargetIv, Ps, 'non-int');
-                                false -> maps:remove(Ps, TargetIv)
+                            false -> case al_truthy(xao_non_int_type_p(Pt)) of
+                                true -> al_put(TargetIv, Ps, xao_mk_non_int_iv(Pt, Aliases));
+                                false -> case al_truthy(RhsNi) of
+                                    true -> al_put(TargetIv, Ps, 'non-int');
+                                    false -> maps:remove(Ps, TargetIv)
+                                end
                             end
                         end
                     end,
@@ -1724,9 +2668,9 @@ xao_bind_update_mv_intvars(Vars, Rhs, Shadow, EvalIv, TargetIv, Tctx) ->
             xao_bind_mv_single_loop(
                 Vars,
                 xao_expr_may_be_non_int_ctx_p(Rhs, Shadow, EvalIv, Tctx),
-                xao_expr_taint_kind(Rhs, Shadow, EvalIv),
+                xao_expr_taint_kind_ctx(Rhs, Shadow, EvalIv, Tctx),
                 TargetIv,
-                xao_tctx_aliases(Tctx)
+                xao_tctx_caller_aliases(Tctx)
             )
     end.
 
@@ -1751,7 +2695,7 @@ xao_expr_may_be_non_int_loop_ctx(Stk, Tctx) ->
                     true -> true;
                     false -> case is_atom(E) of
                         true -> K = al_map_get_or(Iv, E, nil),
-                        case ((K =:= 'non-int') orelse (K =:= list) orelse (K =:= num)) of
+                        case (al_truthy(xao_ivk_non_int_p(K)) orelse al_truthy(xao_ivk_list_p(K)) orelse (K =:= num)) of
                             true -> true;
                             false -> xao_expr_may_be_non_int_loop_ctx(Rem, Tctx)
                         end;
@@ -1831,9 +2775,9 @@ xao_expr_may_be_non_int_loop_ctx(Stk, Tctx) ->
                                                                     end;
                                                                     false -> case ((Hd =:= match) andalso (is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
                                                                         true -> Scrut = al_car(Args),
-                                                                        ScrutK = xao_scrutinee_pvar_kind(Scrut, xao_expr_may_be_non_int_ctx_p(Scrut, Sh, Iv, Tctx), Sh, Iv),
+                                                                        ScrutK = xao_scrutinee_pvar_kind_ctx(Scrut, xao_expr_may_be_non_int_ctx_p(Scrut, Sh, Iv, Tctx), Sh, Iv, Tctx),
                                                                         Iv0_4 = xao_intvars_del_mut_syms(xao_collect_setq_vars(Scrut, nil), Iv),
-                                                                        R_2 = xao_push_ni_match(al_cdr(Args), Sh, Iv0_4, ScrutK, Rem),
+                                                                        R_2 = xao_push_ni_match(al_cdr(Args), Scrut, Sh, Iv0_4, ScrutK, Tctx, Rem),
                                                                         case al_truthy(al_car(R_2)) of
                                                                             true -> xao_expr_may_be_non_int_loop_ctx(al_cdr(R_2), Tctx);
                                                                             false -> true
@@ -1886,7 +2830,7 @@ xao_env_has_non_int_p(Ks, Env, Shadow, IntVars) ->
 %% `int` or `num` operand carries no fix61 range, so every rewrite outside the exact-integer-safe set fails closed.
 % -spec xao_law_type_ok_k_ctx_p(any(), any(), any(), any(), xao_sym_any_map(), any(), any()) -> boolean().
 xao_law_type_ok_k_ctx_p(Rname, Env, Res, Shadow, IntVars, K, Tctx) ->
-    case al_truthy(xao_law_exact_int_blocked_p(Rname, maps:keys(Env), Env, IntVars)) of
+    case al_truthy(xao_law_exact_int_blocked_ctx_p(Rname, maps:keys(Env), Env, Shadow, IntVars, Tctx)) of
         true -> nil;
         false -> case (al_truthy(xao_i64_law_p(Rname)) andalso
             al_truthy(xao_env_has_non_int_ctx_p(maps:keys(Env), Env, Shadow, IntVars, Tctx))) of
@@ -2080,9 +3024,10 @@ xao_bind_update_intvars_into_ctx(B, Shadow, EvalIv, TargetIv, Tctx) ->
         false ->
             HasRhs = case (is_list(B) andalso B =/= []) of true -> xao_list_len_eq(B, 2); false -> nil end,
             Bt = xao_bind_var_type(B),
-            Dk = xao_declared_type_kind_al(Bt, xao_tctx_aliases(Tctx)),
+            Al = xao_tctx_caller_aliases(Tctx),
+            Dk = xao_declared_type_kind_al(Bt, Al),
             Tk = case al_truthy(HasRhs) of
-                true -> xao_expr_taint_kind(al_car(al_cdr(B)), Shadow, EvalIv);
+                true -> xao_expr_taint_kind_ctx(al_car(al_cdr(B)), Shadow, EvalIv, Tctx);
                 false -> nil
             end,
             case (not (Dk =:= nil orelse Dk =:= [])) of
@@ -2091,8 +3036,8 @@ xao_bind_update_intvars_into_ctx(B, Shadow, EvalIv, TargetIv, Tctx) ->
                     true -> case (al_truthy(HasRhs) andalso
                         al_truthy(xao_list_type_p(Bt)) andalso
                         al_truthy(xao_list_result_p(al_car(al_cdr(B)), Shadow, EvalIv))) of
-                        true -> al_put(TargetIv, Vs, list);
-                        false -> al_put(TargetIv, Vs, 'non-int')
+                        true -> al_put(TargetIv, Vs, xao_mk_list_iv(Bt, Al));
+                        false -> al_put(TargetIv, Vs, xao_mk_non_int_iv(Bt, Al))
                     end;
                     false -> case (not (Tk =:= nil orelse Tk =:= [])) of
                         true -> al_put(TargetIv, Vs, Tk);
@@ -2101,11 +3046,20 @@ xao_bind_update_intvars_into_ctx(B, Shadow, EvalIv, TargetIv, Tctx) ->
                             false -> case (al_truthy(HasRhs) andalso al_truthy(xao_int_result_p(al_car(al_cdr(B)), Shadow, EvalIv))) of
                                 true -> al_put(TargetIv, Vs, int);
                                 false -> case (al_truthy(HasRhs) andalso al_truthy(xao_list_result_p(al_car(al_cdr(B)), Shadow, EvalIv))) of
-                                    true -> al_put(TargetIv, Vs, list);
+                                    true -> case (is_atom(al_car(al_cdr(B))) andalso
+                                        al_truthy(xao_ivk_list_p(al_map_get_or(EvalIv, al_car(al_cdr(B)), nil)))) of
+                                        true -> al_put(TargetIv, Vs, maps:get(al_car(al_cdr(B)), EvalIv, nil));
+                                        false -> al_put(TargetIv, Vs, list)
+                                    end;
                                     false -> case (al_truthy(HasRhs) andalso
-                                        al_truthy(xao_expr_may_be_non_int_ctx_p(al_car(al_cdr(B)), Shadow, EvalIv, Tctx))) of
-                                        true -> al_put(TargetIv, Vs, 'non-int');
-                                        false -> maps:remove(Vs, TargetIv)
+                                        is_atom(al_car(al_cdr(B))) andalso
+                                        al_truthy(xao_ivk_non_int_p(al_map_get_or(EvalIv, al_car(al_cdr(B)), nil)))) of
+                                        true -> al_put(TargetIv, Vs, maps:get(al_car(al_cdr(B)), EvalIv, nil));
+                                        false -> case (al_truthy(HasRhs) andalso
+                                            al_truthy(xao_expr_may_be_non_int_ctx_p(al_car(al_cdr(B)), Shadow, EvalIv, Tctx))) of
+                                            true -> al_put(TargetIv, Vs, 'non-int');
+                                            false -> maps:remove(Vs, TargetIv)
+                                        end
                                     end
                                 end
                             end
@@ -2451,7 +3405,7 @@ xao_vstep_lambda(From, To, RuleName, Dir, LawMap, ImpureFns, Shadow, IntVars, Tc
                     Muts = xao_collect_setq_vars_list(Body1, nil),
                     Piv = xao_intvars_del_mut_syms(
                         Muts,
-                        xao_intvars_update_binder_params_al(Ps1, IntVars, xao_tctx_aliases(Tctx))
+                        xao_intvars_update_binder_params_al(Ps1, IntVars, xao_tctx_caller_aliases(Tctx))
                     ),
                     D = xao_find_single_diff_prefix(Body1, Body2, Piv, nil),
                     case (not (D =:= nil orelse D =:= [])) of
@@ -2667,10 +3621,20 @@ xao_vstep_match(Hd, From, To, RuleName, Dir, LawMap, ImpureFns, Shadow, IntVars,
                                     false -> IntVars
                                 end,
                                 ScrutK = case al_truthy(IsM) of
-                                    true -> xao_scrutinee_pvar_kind(S1, ScrutNi, Shadow, IntVars);
-                                    false -> 'non-int'
+                                    true -> xao_scrutinee_pvar_kind_ctx(S1, ScrutNi, Shadow, IntVars, Tctx);
+                                    false -> num
                                 end,
-                                Civ = xao_intvars_bind_pat_vars(Pvars, ScrutK, Iv0_1),
+                                Civ = xao_match_clause_iv(
+                                    al_car(C1),
+                                    case al_truthy(IsM) of
+                                        true -> S1;
+                                        false -> nil
+                                    end,
+                                    ScrutK,
+                                    Shadow,
+                                    Iv0_1,
+                                    Tctx
+                                ),
                                 Db_1 = xao_find_single_diff_prefix(al_cdr(C1), al_cdr(C2), Civ, nil),
                                 case (not (Db_1 =:= nil orelse Db_1 =:= [])) of
                                     true ->

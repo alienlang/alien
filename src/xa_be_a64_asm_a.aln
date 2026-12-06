@@ -646,7 +646,7 @@
       ((movz movn adr-lbl adr-lbl-add adr-ldr-x cset mrs-cntvct mrs-tpidr mrs-ctr-el0
         fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s)
        (fx= (nth 1 ins) d))
-      ((mov-rr mvn-r neg-r clz rbit rev rev32 ror-i32 ror-i64
+      ((mov-rr mvn-r neg-r clz rbit rev rev32 ror-i32
         add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12
         and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm
         ldur-x ldr-x ldur-w ldr-w ldursw-x ldrsw-x ldur-h ldr-h ldursh-x ldrsh-x ldur-b ldr-b ldursb-x ldrsb-x)
@@ -670,7 +670,7 @@
     (case op1
       ((mvn-r neg-r clz rbit rev rev32)
        (if (and (fx= (nth 1 ins1) d) (fx= (nth 2 ins1) d)) (list op1 d s) nil))
-      ((add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12 ror-i32 ror-i64
+      ((add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12 ror-i32
         ldur-x ldr-x ldur-w ldr-w ldursw-x ldrsw-x ldur-h ldr-h ldursh-x ldrsh-x ldur-b ldr-b ldursb-x ldrsb-x)
        (if (and (fx= (nth 1 ins1) d) (fx= (nth 2 ins1) d)) (list op1 d s (nth 3 ins1)) nil))
       ((and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm)
@@ -700,7 +700,7 @@
   (let ((op (car ins)))
     (case op
       ((lbl movz movn adr-lbl adr-lbl-add adr-ldr-x cset) t)
-      ((mov-rr mvn-r neg-r clz rbit rev rev32 ror-i32 ror-i64
+      ((mov-rr mvn-r neg-r clz rbit rev rev32 ror-i32
         add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12
         and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm
         ldur-x ldr-x ldur-w ldr-w ldursw-x ldrsw-x ldur-h ldr-h ldursh-x ldrsh-x ldur-b ldr-b ldursb-x ldrsb-x)
@@ -958,7 +958,7 @@
         ((mvn-r neg-r clz rbit rev rev32 fmov-dx fmov-sx scvtf-dx)
          (let* ((a (nth 2 ins)) (na (xa-be-a64-peep-cp-reg a copy-m)))
            (if (fx= na a) ins (list op (nth 1 ins) na))))
-        ((add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12 ror-i32 ror-i64
+        ((add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12 ror-i32
           ldur-x ldr-x ldur-w ldr-w ldursw-x ldrsw-x ldur-h ldr-h ldursh-x ldrsh-x ldur-b ldr-b ldursb-x ldrsb-x
           ldur-d ldr-d ldur-s ldr-s ldur-q ldr-q stur-d str-d stur-s str-s stur-q str-q)
          (let* ((a (nth 2 ins)) (na (xa-be-a64-peep-cp-reg a copy-m)))
@@ -1115,7 +1115,7 @@
         and-r bic-r orr-r eor-r orn-r and-r-lsl and-r-lsr and-r-asr
         orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
         and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm
-        mul madd msub neg-r mvn-r clz rbit rev rev32 ror-i32 ror-i64 adr-lbl adr-lbl-add)
+        mul madd msub neg-r mvn-r clz rbit rev rev32 ror-i32 adr-lbl adr-lbl-add)
        (and (fx< (nth 1 mid) 31) (not (fx= (nth 1 mid) 29))))
       (else nil))))
 
@@ -1125,7 +1125,7 @@
     (case op
       ((movz movn adr-lbl adr-lbl-add) nil)
       (movk (equal (nth 1 mid) r))
-      ((mov-rr add-i sub-i add-i12 sub-i12 and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm neg-r mvn-r clz rbit rev rev32 ror-i32 ror-i64)
+      ((mov-rr add-i sub-i add-i12 sub-i12 and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm neg-r mvn-r clz rbit rev rev32 ror-i32)
        (equal (nth 2 mid) r))
       ((madd msub)
        (or (equal (nth 2 mid) r) (equal (nth 3 mid) r) (equal (nth 4 mid) r)))
@@ -1215,7 +1215,7 @@
       and-r bic-r orr-r eor-r orn-r and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
       mul smulh umulh sdiv udiv madd msub
       and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0
-      lslv lsrv asrv rorv rorv32 ror-i32 ror-i64 ubfm sbfm rbit clz rev rev32 neg-r mvn-r
+      lslv lsrv asrv rorv rorv32 ror-i32 ubfm sbfm rbit clz rev rev32 neg-r mvn-r
       cset csel csinc csinv csneg adr-lbl adr-lbl-add adr-ldr-x fmov-xd fmov-xs fcvtzs-xd
       v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s
       ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x
@@ -1383,7 +1383,7 @@
     (case op
       (lbl (if esc 536870911 (fxor fpd (xa-be-a64-peep-fpd-lbl-in env (nth 1 ins)))))
       ((b b-far br ret brk) 0)
-      ((mov-rr mvn-r neg-r clz rbit rev rev32 ror-i32 ror-i64
+      ((mov-rr mvn-r neg-r clz rbit rev rev32 ror-i32
         add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12
         and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm)
        (xa-be-a64-peep-fpd-set (nth 1 ins) (xa-be-a64-peep-fpd-alu1-p ins op fpd ssm) fpd))
@@ -1556,7 +1556,7 @@
           v-ushr v-usra v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-dup-elt v-dup-s v-dup-d v-movi0
           align8 align16 zeros bytes u64 u64-lbl addr)
          (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm))
-        ((mov-rr mvn-r neg-r clz rbit rev rev32 ror-i32 ror-i64
+        ((mov-rr mvn-r neg-r clz rbit rev rev32 ror-i32
           add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12
           and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm)
          (if (and (fx= (nth 2 ins) 29) (fx< (cadr ins) 29)
