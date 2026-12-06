@@ -670,12 +670,16 @@
     (let* ((nn (imax 0 n)))
       (bm-ids-loop nn ids 0 (i64-vec-len ids) 0 (u8-vec-make (fxshr (fx+ nn 7) 3) 0))))
 
-  ;; Choose filtered search regime: 0 = empty, 1 = pre-filter exact SIMD scan (sel <= 2% or matched <= 4*ef or <= k),
-  ;; 2 = ACORN 2-hop predicate-aware HNSW (2% < sel <= 30%), 3 = fast HNSW beam with inline predicate (sel > 30%).
+  ;; Choose filtered search regime: 0 = empty, 1 = pre-filter exact SIMD scan (sel <= 2%, or sel <= 6% with
+  ;; matched <= 10000, or matched <= 4*ef, or matched <= k), 2 = native predicate-aware HNSW traversal via
+  ;; f32-beam-search skip mask (up to 30% selectivity), 3 = fast HNSW pool beam with inline predicate (sel > 30%).
   (def hnsw-filter-plan ((n i64) (matched i64) (k i64) (ef i64)) -> i64
     (cond
       ((or (fx<= n 0) (fx<= matched 0) (fx<= k 0)) 0)
-      ((or (fx<= matched k) (fx<= matched (fx* 4 (imax k ef))) (fx<= (fx* matched 100) (fx* n 2))) 1)
+      ((or (fx<= matched k) (fx<= matched (fx* 4 (imax k ef)))
+           (fx<= (fx* matched 100) (fx* n 2))
+           (and (fx<= matched 10000) (fx<= (fx* matched 100) (fx* n 6))))
+       1)
       ((fx<= (fx* matched 100) (fx* n 30)) 2)
       (t 3)))
 
@@ -733,11 +737,32 @@
            (s2 (f64-beam-sort s1 520 kk)))
       (beam520-pairs ix q qc s2 0 kk nil)))
 
-  ;; Greedy descent through upper layers AND layer 0 to land directly on q's local minimum before ACORN 2-hop walk.
-  (def- acorn-descent ((ix HnswIndex) (qf f32-vec) (bm u8-vec) (s !f64-vec) (ep i64) (key f64)
-                       (layer i64) (pl i64) (kk i64)) -> !f64-vec
-    (if (fx< layer 0)
-      (acorn-init ix qf bm (beam-start s ix pl) ep pl kk)
+  ;; Clear skip[u] = 0 for each live set bit in byte b starting at base0.
+  (def- bm-clear-bits ((ix HnswIndex) (b i64) (bit i64) (base0 i64) (n i64) (skip !u8-vec)) -> !u8-vec
+    (if (or (fx>= bit 8) (fx= b 0)) skip
+      (let* ((u (fx+ base0 bit)))
+        (if (and (not (fx= (fxand b 1) 0)) (fx< u n) (live ix u))
+          (bm-clear-bits ix (fxshr b 1) (fx+ bit 1) base0 n (u8-vec-set skip u 0))
+          (bm-clear-bits ix (fxshr b 1) (fx+ bit 1) base0 n skip)))))
+
+  ;; Build a length-n skip mask (1 = skip, 0 = matching live slot) from packed bitmap bm in O(n/8 + matched).
+  (def- bm-to-skip-loop ((ix HnswIndex) (bm u8-vec) (bi i64) (nbytes i64) (n i64) (skip !u8-vec)) -> u8-vec
+    (if (fx>= bi nbytes) skip
+      (let* ((b (u8-vec-ref bm bi)))
+        (if (fx= b 0)
+          (bm-to-skip-loop ix bm (fx+ bi 1) nbytes n skip)
+          (bm-to-skip-loop ix bm (fx+ bi 1) nbytes n (bm-clear-bits ix b 0 (fxshl bi 3) n skip))))))
+
+  ;; Greedy descent through upper layers max-level..1, then native predicate-aware f32-beam-search on layer 0 using skip.
+  (def- filt-beam-descent ((ix HnswIndex) (qf f32-vec) (skip u8-vec) (s !f64-vec) (ep i64) (key f64)
+                           (layer i64) (pl i64)) -> !f64-vec
+    (if (fx< layer 1)
+      (let* ((rw (hnswindex-rw ix))
+             ((s1 !f64-vec) (beam-start s ix pl))
+             (epv (i32-vec-make 1 ep))
+             ((s2 !f64-vec) (f32-beam-step s1 520 qf (hnswindex-flat ix) rw epv 0 1 skip (hnswindex-sl ix))))
+        (f32-beam-search s2 520 qf (hnswindex-flat ix) rw (hnswindex-graph ix) 0 (hnswindex-b0 ix) skip
+          (hnswindex-sl ix)))
       (let* ((g (hnswindex-graph ix))
              (b (blk ix ep layer))
              ((s1 !f64-vec) (hop-best s ix qf g (fx+ b 1) (i32-vec-ref g b)))
@@ -745,107 +770,47 @@
              (bk (f64-vec-ref s1 (fx+ tb 4))))
         (if (and (f64< bk 1.0e299) (f64< bk key))
           (let* ((bu (f64->int (f64-vec-ref s1 (fx+ tb 5)))))
-            (acorn-descent ix qf bm s1 bu bk layer pl kk))
-          (acorn-descent ix qf bm s1 ep key (fx- layer 1) pl kk)))))
+            (filt-beam-descent ix qf skip s1 bu bk layer pl))
+          (filt-beam-descent ix qf skip s1 ep key (fx- layer 1) pl)))))
 
-  ;; Append matching live layer-0 neighbors of node v into nbuf[0..511], keeping write count in nbuf[512].
-  (def- acorn-gather-nbrs ((ix HnswIndex) (bm u8-vec) (j i64) (cnt i64) (base i64) (nbuf !i32-vec) (w i64))
-      -> !i32-vec
-    (if (or (fx>= j cnt) (fx>= w 512)) (i32-vec-set nbuf 512 w)
-      (let* ((nb (i32-vec-ref (hnswindex-graph ix) (fx+ base j))))
-        (if (and (live ix nb) (hnsw-bitmap-test bm nb))
-          (acorn-gather-nbrs ix bm (fx+ j 1) cnt base (i32-vec-set nbuf w nb) (fx+ w 1))
-          (acorn-gather-nbrs ix bm (fx+ j 1) cnt base nbuf w)))))
-
-  ;; Seed up to need matching live slots from bm across the graph into nbuf[0..511] (count at nbuf[512]).
-  (def- acorn-seed-bm ((ix HnswIndex) (bm u8-vec) (i i64) (step i64) (n i64) (need i64)
-                       (nbuf !i32-vec) (w i64)) -> !i32-vec
-    (cond
-      ((or (fx>= i n) (fx>= w need) (fx>= w 512)) (i32-vec-set nbuf 512 w))
-      ((and (live ix i) (hnsw-bitmap-test bm i))
-       (acorn-seed-bm ix bm (fx+ i step) step n need (i32-vec-set nbuf w i) (fx+ w 1)))
-      (t (acorn-seed-bm ix bm (fx+ i 1) step n need nbuf w))))
-
-  ;; Initialize ACORN layer-0 walk at ep: expand 1-hop + 2-hop matching neighbors, seed from bm if sparse, and walk.
-  (def- acorn-init ((ix HnswIndex) (qf f32-vec) (bm u8-vec) (s !f64-vec) (ep i64) (pl i64) (kk i64)) -> !f64-vec
-    (let* ((n (hnswindex-n ix))
-           (g (hnswindex-graph ix))
-           (eb (fx* ep (hnswindex-b0 ix)))
-           (ec (i32-vec-ref g eb))
-           (w0 (if (and (live ix ep) (hnsw-bitmap-test bm ep)) 1 0))
-           ((nb0 !i32-vec) (i32-vec-set (i32-vec-make 513 0) 512 w0))
-           ((nb1 !i32-vec) (if (fx= w0 1) (i32-vec-set nb0 0 ep) nb0))
-           ((ex0 !u8-vec) (u8-vec-make (fxshr (fx+ n 7) 3) 0))
-           (max-steps (imin n (imax (fx* pl 16) 512))))
-      (acorn-expand-step ix qf bm s 0 ec (fx+ eb 1) nb1 ex0 0 max-steps t kk)))
-
-  ;; Expand 1-hop + 2-hop matching neighbors of the current node into nbuf[0..511] (count at nbuf[512]), then score
-  ;; via f32-beam-step and continue acorn-walk (threading affine s, nbuf, exp2 via tail calls).
-  (def- acorn-expand-step ((ix HnswIndex) (qf f32-vec) (bm u8-vec) (s !f64-vec) (j i64) (cnt i64) (base i64)
-                           (nbuf !i32-vec) (exp2 !u8-vec) (steps i64) (max-steps i64) (init bool) (kk i64))
-      -> !f64-vec
-    (let* ((w (i32-vec-ref nbuf 512)))
-      (if (or (fx>= j cnt) (fx>= w 512))
-        (let* ((n (hnswindex-n ix))
-               ((nb1 !i32-vec) (if (and init (fx< w (imin 32 (imax 16 kk))))
-                                 (acorn-seed-bm ix bm 0 (imax 1 (fx/ n 64)) n (imin 64 (imax 32 kk)) nbuf w)
-                                 nbuf))
-               (w1 (i32-vec-ref nb1 512))
-               ((s1 !f64-vec) (f32-beam-step s 520 qf (hnswindex-flat ix) (hnswindex-rw ix) nb1 0 w1
-                                (hnswindex-noskip ix) (hnswindex-sl ix))))
-          (acorn-walk ix qf bm s1 nb1 exp2 steps max-steps kk))
-        (let* ((g (hnswindex-graph ix))
-               (v (i32-vec-ref g (fx+ base j)))
-               (vbi (fxshr v 3))
-               (vmask (fxshl 1 (fxand v 7)))
-               (vold (u8-vec-ref exp2 vbi)))
-          (cond
-            ((and (live ix v) (hnsw-bitmap-test bm v))
-             (acorn-expand-step ix qf bm s (fx+ j 1) cnt base
-               (i32-vec-set (i32-vec-set nbuf w v) 512 (fx+ w 1)) exp2 steps max-steps init kk))
-            ((not (fx= (fxand vold vmask) 0))
-             (acorn-expand-step ix qf bm s (fx+ j 1) cnt base nbuf exp2 steps max-steps init kk))
-            (t
-             (let* ((vb (fx* v (hnswindex-b0 ix)))
-                    (vc (i32-vec-ref g vb))
-                    ((nb1 !i32-vec) (acorn-gather-nbrs ix bm 0 vc (fx+ vb 1) nbuf w)))
-               (acorn-expand-step ix qf bm s (fx+ j 1) cnt base nb1
-                 (u8-vec-set exp2 vbi (fxor vold vmask)) steps max-steps init kk))))))))
-
-  ;; Main ACORN 2-hop best-first loop: pop best matching candidate s[519] and expand its 1-hop + 2-hop neighborhood.
-  (def- acorn-walk ((ix HnswIndex) (qf f32-vec) (bm u8-vec) (s !f64-vec) (nbuf !i32-vec) (exp2 !u8-vec)
-                    (steps i64) (max-steps i64) (kk i64)) -> !f64-vec
-    (let* ((u (f64->int (f64-vec-ref s 519))))
-      (if (or (fx< u 0) (fx>= steps max-steps)) s
-        (let* ((g (hnswindex-graph ix))
-               (ub (fx* u (hnswindex-b0 ix)))
-               (uc (i32-vec-ref g ub)))
-          (acorn-expand-step ix qf bm s 0 uc (fx+ ub 1) (i32-vec-set nbuf 512 0) exp2 (fx+ steps 1) max-steps nil kk)))))
-
-  ;; Regime 2: ACORN 2-hop predicate-aware HNSW search with bounded visit cap and exact fallback if < k found.
+  ;; Regime 2: Native predicate-aware HNSW traversal via f32-beam-search with skip mask (traverses through non-matching
+  ;; nodes while keeping only matching live slots in the top-ef result heap; exact pre-filter fallback if < k found).
   (def- hnsw-acorn-search ((ix HnswIndex) (q f32-vec) (qf f32-vec) (qc f64) (k i64) (ef i64)
                            (bm u8-vec) (matched i64)) -> (list (pair i64 f64))
-    (let* ((kk (imin k matched))
-           (ef-ac (if (fx<= (fx* matched 10) (hnswindex-n ix)) (fx* ef 2) ef))
-           (pl (beam-width ix (imax kk ef-ac)))
+    (let* ((n (hnswindex-n ix))
+           (kk (imin k matched))
+           (pl (beam-width ix (imax kk ef)))
+           (nbytes (imin (u8-vec-len bm) (fxshr (fx+ n 7) 3)))
+           (skip (bm-to-skip-loop ix bm 0 nbytes n (u8-vec-make n 1)))
            (ep0 (hnswindex-entry-point ix))
-           (s3 (f64-beam-sort (acorn-descent ix qf bm (hnsw-scratch ix) ep0 (qkey ix qf ep0)
-                                (hnswindex-max-level ix) pl kk)
+           (s3 (f64-beam-sort (filt-beam-descent ix qf skip (hnsw-scratch ix) ep0 (qkey ix qf ep0)
+                                (hnswindex-max-level ix) pl)
                  520 kk))
            (res (beam520-pairs ix q qc s3 0 kk nil)))
       (if (fx>= (length res) kk) res (hnsw-prefilter-scan ix q qf qc kk bm))))
 
-  ;; Regime 3: Fast HNSW beam with inline bitmap filter and adaptive ef scaling (fallback to ACORN if < k found).
+  ;; Regime 3: Fast HNSW beam with inline predicate and adaptive ef scaling (avoids building a skip mask).
+  (def- hnsw-highsel-pred ((ix HnswIndex) (q f32-vec) (qf f32-vec) (qc f64) (k i64) (ef i64)
+                           (sel-pct i64) (pred (fn (i64) bool))) -> (list (pair i64 f64))
+    (let* ((kk (imin k (hnswindex-n ix)))
+           (ef-sc (imax kk (fx/ (fx* (imax kk ef) 130) (imax 31 sel-pct))))
+           (pl (beam-width ix ef-sc))
+           (v (hq-run ix (vec qf) pl pl)))
+      (beam-pairs ix q qc v 520 (fx+ 520 pl) kk pred nil)))
+
+  ;; Regime 3 (bitmap): Fast HNSW beam with inline bitmap filter and adaptive ef scaling (fallback to regime 2 if < k).
   (def- hnsw-highsel-search ((ix HnswIndex) (q f32-vec) (qf f32-vec) (qc f64) (k i64) (ef i64)
                              (bm u8-vec) (matched i64)) -> (list (pair i64 f64))
     (let* ((n (hnswindex-n ix))
            (kk (imin k matched))
            (sel-pct (imax 31 (fx/ (fx* matched 100) (imax 1 n))))
-           (ef-sc (imax kk (fx/ (fx* (imax kk ef) 130) sel-pct)))
-           (pl (beam-width ix ef-sc))
-           (v (hq-run ix (vec qf) pl pl))
-           (res (beam-pairs ix q qc v 520 (fx+ 520 pl) kk (lambda ((u i64)) (hnsw-bitmap-test bm u)) nil)))
+           (res (hnsw-highsel-pred ix q qf qc kk ef sel-pct (lambda ((u i64)) (hnsw-bitmap-test bm u)))))
       (if (fx>= (length res) kk) res (hnsw-acorn-search ix q qf qc kk ef bm matched))))
+
+  ;; Strided sample of pred across 0..n-1 (up to 256 probes) to estimate selectivity without an O(N) scan.
+  (def- sample-pred-hits ((pred (fn (i64) bool)) (i i64) (step i64) (n i64) (rem i64) (hits i64)) -> i64
+    (if (or (fx<= rem 0) (fx>= i n)) hits
+      (sample-pred-hits pred (fx+ i step) step n (fx- rem 1) (if (pred i) (fx+ hits 1) hits))))
 
   ;; Selectivity-aware filtered HNSW search using a prebuilt candidate bitmap and matched count.
   (def hnsw-search-filtered-bitmap ((idx HnswIndex) (query f32-vec) (k i64) (ef-search i64)
@@ -862,14 +827,32 @@
             ((fx= plan 2) (hnsw-acorn-search idx q qf qc k ef-search bm matched))
             (t (hnsw-highsel-search idx q qf qc k ef-search bm matched)))))))
 
-  ;; Selectivity-aware filtered HNSW search accepting a slot predicate: builds a packed candidate bitmap and
-  ;; dispatches to pre-filter SIMD scan (<=2%), ACORN 2-hop (2%-30%), or adaptive HNSW beam (>30%).
+  ;; Selectivity-aware filtered HNSW search accepting a slot predicate: for large n (> 2048), samples 256 slots first
+  ;; to avoid an O(N) full-table scan on broad (> 30%) filters; builds a packed bitmap for low/medium selectivity or
+  ;; fallback when the broad-filter beam yields fewer than k matches.
   (def hnsw-search-filtered-adaptive ((idx HnswIndex) (query f32-vec) (k i64) (ef-search i64)
                                       (pred (fn (i64) bool))) -> (list (pair i64 f64))
     (let* ((n (hnswindex-n idx)))
-      (if (or (fx<= k 0) (fx<= n 0)) nil
-        (let* ((bp (hnsw-bitmap-from-pred n pred)))
-          (hnsw-search-filtered-bitmap idx query k ef-search (car bp) (cdr bp))))))
+      (cond
+        ((or (fx<= k 0) (fx<= n 0)) nil)
+        ((fx> n 2048)
+         (let* ((step (imax 1 (fx/ n 256)))
+                (hits (sample-pred-hits pred 0 step n 256 0))
+                (est-pct (fx/ (fx* hits 100) 256)))
+           (if (fx> est-pct 30)
+             (let* ((mc (hnswindex-mc idx))
+                    (q (metric-prep mc query))
+                    (qf (qform mc q (hnswindex-dim idx) (hnswindex-rw idx)))
+                    (qc (metric-qc mc (f32-vec-dot q q)))
+                    (res (hnsw-highsel-pred idx q qf qc k ef-search est-pct pred)))
+               (if (fx>= (length res) k) res
+                 (let* ((bp (hnsw-bitmap-from-pred n pred)))
+                   (hnsw-search-filtered-bitmap idx query k ef-search (car bp) (cdr bp)))))
+             (let* ((bp (hnsw-bitmap-from-pred n pred)))
+               (hnsw-search-filtered-bitmap idx query k ef-search (car bp) (cdr bp))))))
+        (t
+         (let* ((bp (hnsw-bitmap-from-pred n pred)))
+           (hnsw-search-filtered-bitmap idx query k ef-search (car bp) (cdr bp)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. HNSW construction state machine (graph slab G and scratch S both affine, threaded by tail calls)
