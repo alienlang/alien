@@ -1,0 +1,71 @@
+;;; tools/dw/alien_dw.aln -- Standalone Interactive & Batch AlienDW AlienQL (AQL) CLI / REPL
+;;; Build: build/alien -O2 --lib-dir lib --file tools/dw/alien_dw.aln --out-elf build/alien-dw
+;;; Usage:
+;;;   alien-dw --call main -- -e "(create-table s ((k i32) (v f64))) (insert s ((1 10.5) (2 20.5))) (query :from s :group (k) :select ((count *) (sum v)) :order ((asc k)))"
+;;;   alien-dw --call main -- -f script.aql
+;;;   alien-dw --call main             (interactive AlienQL REPL: .tables, .quit, AQL forms)
+
+(import result :as res)
+(import exp.dw.schema :as s)
+(import exp.dw.aql :as aql)
+(import exp.dw.aql_session :as ss)
+
+;; Split multiple top-level parenthesized AQL forms from a script string.
+(def- split-aql-forms ((src str) (i i64) (n i64) (depth i64) (start i64) (in-str bool) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse acc))
+    (in-str
+     (cond
+       ((and (fx= (byte src i) 92) (fx< (fx+ i 1) n)) (split-aql-forms src (fx+ i 2) n depth start t acc))
+       ((fx= (byte src i) 34) (split-aql-forms src (fx+ i 1) n depth start nil acc))
+       (t (split-aql-forms src (fx+ i 1) n depth start t acc))))
+    ((fx= (byte src i) 34) (split-aql-forms src (fx+ i 1) n depth start t acc))
+    ((fx= (byte src i) 40)
+     (split-aql-forms src (fx+ i 1) n (fx+ depth 1) (if (fx= depth 0) i start) nil acc))
+    ((fx= (byte src i) 41)
+     (let ((nd (fx- depth 1)))
+       (if (fx= nd 0)
+         (split-aql-forms src (fx+ i 1) n 0 (fx+ i 1) nil (cons (sub src start (fx+ i 1)) acc))
+         (split-aql-forms src (fx+ i 1) n (if (fx< nd 0) 0 nd) start nil acc))))
+    (t (split-aql-forms src (fx+ i 1) n depth start nil acc))))
+
+(def- run-forms-lp ((sess ss/DwAqlSession) (forms (list str))) -> (pair ss/DwAqlSession i64) (!io !fs !fs-ro !actors !try)
+  (if (null forms) (cons sess 0)
+    (match (ss/dw-aql-session-exec sess (car forms))
+      ((res/Err e) (progn (print "ERROR: " (s/dw-err-msg e)) (cons sess 1)))
+      ((res/Ok pr)
+       (progn
+         (print (aql/dw-aql-format-table (cdr pr)))
+         (run-forms-lp (car pr) (cdr forms)))))))
+
+(def- repl-loop ((sess ss/DwAqlSession)) -> i64 (!io !fs !fs-ro !actors !try)
+  (let ((ln (read-line)))
+    (if (null ln) 0
+      (cond
+        ((or (equal ln ".quit") (equal ln ".exit") (equal ln "\\q")) 0)
+        ((equal ln ".tables")
+         (let ((pr (run-forms-lp sess (list "(tables)")))) (repl-loop (car pr))))
+        (t
+         (let ((pr (run-forms-lp sess (split-aql-forms ln 0 (len ln) 0 0 nil nil))))
+           (repl-loop (car pr))))))))
+
+(def- parse-args-loop ((args (list str)) (sess ss/DwAqlSession)) -> i64 (!io !fs !fs-ro !actors !try)
+  (cond
+    ((null args) (repl-loop sess))
+    ((and (or (equal (car args) "-e") (equal (car args) "-c") (equal (car args) "--aql")) (not (null (cdr args))))
+     (let* ((script (car (cdr args)))
+            (pr (run-forms-lp sess (split-aql-forms script 0 (len script) 0 0 nil nil))))
+       (cdr pr)))
+    ((and (or (equal (car args) "-f") (equal (car args) "--file")) (not (null (cdr args))))
+     (let* ((fp (car (cdr args))) (rr (xa-try (lambda () (read-file fp)))))
+       (if (not (eq (at rr 0) 'ok)) (progn (print "ERROR: cannot read AQL file: " fp) 1)
+         (let* ((script (str (at rr 1)))
+                (pr (run-forms-lp sess (split-aql-forms script 0 (len script) 0 0 nil nil))))
+           (cdr pr)))))
+    ((or (equal (car args) "-h") (equal (car args) "--help"))
+     (progn (print "AlienDW AlienQL (AQL) CLI/REPL — Usage: alien-dw --call main [-- -e \"(query ...)\" | -f file.aql]") 0))
+    (t (parse-args-loop (cdr args) sess))))
+
+(def main () -> i64 (!io !fs !fs-ro !actors !try)
+  (let ((argv (sys-argv)) (sess (ss/dw-aql-session-new 8)))
+    (parse-args-loop (if (null argv) nil (cdr argv)) sess)))

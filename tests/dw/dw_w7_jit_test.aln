@@ -1,0 +1,33 @@
+;;; tests/dw/dw_w7_jit_test.aln -- Wave 7A W^X Sandboxed Native UDF JIT Test
+;;; Run under stock JIT (`build/alien --lib-dir lib --jit-aln tests/dw/dw_w7_jit_test.aln --run main`)
+;;; AND AOT fallback (`build/alien -O2 --lib-dir lib --file tests/dw/dw_w7_jit_test.aln --run main`).
+(import result :as res)
+(import exp.dw.udf_jit :as uj)
+
+(def main () -> i64 (!io !try !jit)
+  (let* ((ps (pvec-push (pvec-empty) "x"))
+         (xs (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 2.0) 1 3.0) 2 4.0))
+         (r-reg (uj/dw-udf-register (uj/dw-udf-empty-registry) "sq1" ps "f64" "(f64+ (f64* x x) 1.0)"))
+         (r-bad (uj/dw-udf-register (uj/dw-udf-empty-registry) "evil" ps "f64" "(read-file \"/etc/passwd\")"))
+         (r-eval (match r-reg
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok reg)
+                    (match (uj/dw-udf-lookup reg "sq1")
+                      (nil (res/Err (uj/make-dwudfdef "x" ps "f64" "")))
+                      (u (uj/dw-udf-eval-batch-f64 u xs nil 4194304 1000000))))))
+         (r-evil (match r-bad
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok reg)
+                    (match (uj/dw-udf-lookup reg "evil")
+                      (nil (res/Err (uj/make-dwudfdef "x" ps "f64" "")))
+                      (u (uj/dw-udf-eval-batch-f64 u xs nil 4194304 1000000))))))
+         (ok-bad (res/err-p r-evil))
+         (jit-live (res/ok-p r-eval))
+         (ok-jit (match r-eval
+                   ((res/Ok out)
+                    (and (f64= (f64-vec-ref out 0) 5.0)
+                         (f64= (f64-vec-ref out 1) 10.0)
+                         (f64= (f64-vec-ref out 2) 17.0)))
+                   ((res/Err _) t))))
+    (print "DW_W7_JIT_TEST|evil_rejected=" ok-bad "|jit_live=" jit-live "|pass=" (and ok-bad ok-jit))
+    (if (and ok-bad ok-jit) 0 1)))
