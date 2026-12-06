@@ -1083,10 +1083,18 @@ to its base type, and every binder annotated with it gains the predicate as a co
 - **Validation**: a cyclic refined alias, a non-variable binder, and a predicate that names a refined alias (it
   would re-enter the alias being expanded) are all rejected. Predicates are ordinary pure expressions, so an
   effectful call inside one fails the capability check instead of smuggling an effect into a contract.
-- **Where a refinement is carried**: `def` / `def-` / `defun` / `defun-local` parameters and returns, `impl` and
-  trait default-method parameters, `lambda` parameters and returns, and `struct` / `data` fields. Other
-  positions keep the base type only; see
+- **Where a refinement is carried**: `def` / `def-` / `defun` / `defun-local` parameters and returns, `impl`
+  method parameters and returns, `trait` method parameters and returns, `lambda` parameters and returns, and
+  `struct` / `data` fields. Other positions keep the base type only; see
   [Known Issues](internals.md#known-issues--open-work).
+- **Trait methods**: a refinement on a required `(m ((x T) ...) -> R)` or default `(def m ...)` trait method
+  becomes a `requires` / `ensures` clause the trait carries onto every impl of the method, written or inherited,
+  whose signature is compared with the base types. The clause runs inside the impl, so an impl parameter may not
+  share the name of a function a carried clause calls (`(even-p i64)` beside a trait parameter typed `Even` is
+  rejected); a trait parameter's own name may, since the clause rebinds it to the impl argument in its slot.
+- **Data is not code**: quoted data, vector literals and the template part of a `quasiquote` are data inside a
+  predicate and inside the code a refinement guards, never a reference, a call or a `lambda`; only a quasiquote's
+  `,` / `,@` holes are code.
 - **Cost**: predicates are contracts, so they are erased unless `--check-contracts` is passed; the alias itself is
   always zero cost. A `lambda` binder is the one exception: its refinement rides the lambda's always-on parameter
   type guard, so it is checked in every build.
