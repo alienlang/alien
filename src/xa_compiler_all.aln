@@ -184786,7 +184786,7 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
 (def xa-cmod-prereg-quote-dm (data-map mod)
   (if (null data-map) mod (xa-cmod-prereg-quote-keys (map-keys data-map) data-map mod)))
 
-;;; xa_comp_traits.aln -- Wave-T9C traits & constrained generics, .xao interface seeding, free-var/purity/shake/fixparam prepasses
+;;; xa_comp_traits.aln -- Wave-T9C/T11 trait declarations, supertraits, impl lowering, Pass A, and XIF1 metadata
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;;; ============================================================================
@@ -185407,6 +185407,7 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
         " method; every method of a trait is a member of it, so a default method is written (def ...)")))))
     t))
 
+;; Parses and validates all required and default method entries of a trait declaration, rejecting duplicates.
 (def xa-tr-parse-methods (ms tdisp tp ctx seen acc)
   (cond
     ((null ms) (reverse acc))
@@ -186646,6 +186647,9 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
                    (xa-avl-put (cat "ty:" low) low ctx)))))
             (t (xa-tr-seed-loop (cdr forms) ctx))))
         (xa-tr-seed-loop (cdr forms) ctx)))))
+
+;;; xa_comp_traits_mono.aln -- Wave-T9C/T11 Pass B monomorphization, .xao interface seeding, and frontend prep
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;;; ---- Pass B: type inference, direct dispatch and monomorphization ---------
 
@@ -189212,6 +189216,9 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
 ;; Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding the stdlib.
 (def xa-prep-forms-with (forms0 embed)
   (xa-prep-forms-opts forms0 embed nil))
+
+;;; xa_comp_traits_prepass.aln -- Top-level module scanning, free-var/mutcap, capability, tree-shaking, and fixparam prepasses
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;; Recognizes an applied packed vector head (`(f64-vec N)`, `(!u8-vec N)`), the only shape in which a packed
 ;; vector carries a compile-time length index and therefore needs its raw signature kept.
