@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T15 merge review NC1: a blanket impl called from an unconstrained generic resolves to the impl at every instantiation.
+(trait (Tag a b) (tag-it ((x a)) -> b))
+(impl (a) (Tag a str) (def tag-it ((x a)) -> str "tagged"))
+(def (f a) ((x a)) -> str (tag-it x))
+(def main () -> str (f 42))

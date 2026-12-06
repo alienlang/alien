@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T15 merge review NC1: a blanket impl over a row-polymorphic record argument resolves to the impl (no runtime stub).
+(trait (Tag a b) (tag-it ((x a)) -> b))
+(impl (a) (Tag a str) (def tag-it ((x a)) -> str "tagged"))
+(def (f r) ((x (record (:k i64) &open r))) -> str (tag-it x))
+(def main () -> str (f (map ':k 1 ':v "hi")))
