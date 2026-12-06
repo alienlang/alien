@@ -8,7 +8,7 @@
   (and (xae-test-t12-sing) (xae-test-t12-sing-pos) (xae-test-t12-case) (xae-test-t12-case-bad)
        (xae-test-t12-len) (xae-test-t12-len-bad) (xae-test-t12-refine) (xae-test-t12-refine-bad)
        (xae-test-t12-fields) (xae-test-t12-vecset) (xae-test-t12-binder) (xae-test-t12-r63) (xae-test-t12-r65)
-       (xae-test-t12-r65-decl)))
+       (xae-test-t12-r65-decl) (xae-test-t12-r67) (xae-test-t12-r67-mod)))
 
 ;; Suite 18 part 1: a singleton symbol literal type guards its one inhabitant, widens into `sym`, and never
 ;; accepts a different symbol or a non-symbol (`sym` does not narrow into a singleton).
@@ -599,3 +599,105 @@
        (import M)
        (M/f -5)"
       "Contract violation (requires) in m/f" (xae-make-env-ct))))
+
+;; Suite 18 part 15 (Opus-2 R67): a refined type heading a two-element `-> (T pred)` return contributes its predicate
+;; (an inline spec and `(? ...)` too, on a trait method as well) and its spec is code to the hygiene and type-parameter
+;; walks; a capability clause before `ensures` keeps `result` in scope, and a lambda's leading `(ensures ...)` is a call.
+(def xae-test-t12-r67 () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-assert-err-msg "t12-r67-ret2-spec"
+      "(def f ((x i64)) -> ((i64 q (> q 0)) (< result 10)) x) (f -5)"
+      "Contract violation (ensures) in f" (xae-make-env-ct))
+    (xae-assert-err-msg "t12-r67-ret2-opt-alias"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p)))
+       (def f ((x (? i64))) -> ((? Even) (or (null result) (< result 10))) x) (f 3)"
+      "Contract violation (ensures) in f" (xae-make-env-ct))
+    (xae-assert-run "t12-r67-ret2-ok"
+      "(def f ((x (? i64))) -> ((? (i64 q (> q 0))) (or (null result) (< result 10))) x) (list (f nil) (f 4))"
+      '(nil 4) (xae-make-env-ct))
+    (xae-assert-err-msg "t12-r67-trait-ret2"
+      "(trait (C a) (g ((x a) (y i64)) -> ((i64 q (> q 0)) (< result 10))))
+       (impl (C i64) (def g ((x i64) (y i64)) -> ((i64 q (> q 0)) (< result 10)) y)) (g 0 -5)"
+      "Contract violation (ensures) in g" (xae-make-env-ct))
+    (xae-assert-err-msg "t12-r67-ret2-hyg"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p)))
+       (def f ((even-p (fn (i64) bool)) (x i64)) -> ((i64 q (= (let (((w Even) q)) w) q)) (> result 0)) x) 1"
+      "let binder w calls even-p, which a local binding of the same name shadows there" (xae-make-env))
+    (xae-assert-err-msg "t12-r67-ret2-tp"
+      "(def (f E) ((x i64)) -> ((i64 q (= (let (((b (i64 E (> E 0))) q)) b) q)) (> result 0)) x) 1"
+      "Type i64 expects 0 type arguments, got 2" (xae-make-env))
+    (xae-assert-err-msg "t12-r67-cap-ensures"
+      "(def result ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type R (i64 p (result p)))
+       (def f ((x i64)) -> (fn (i64) bool) !io (ensures (= (let (((w R) x)) w) x)) (lambda ((z i64)) -> bool t)) 1"
+      "let binder w calls result, which a local binding of the same name shadows there" (xae-make-env))
+    (xae-assert-err-msg "t12-r67-cap-list-ensures"
+      "(def result ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type R (i64 p (result p)))
+       (def f ((x i64)) -> (fn (i64) bool) (!io) (ensures (= (let (((w R) x)) w) x)) (lambda ((z i64)) -> bool t)) 1"
+      "let binder w calls result, which a local binding of the same name shadows there" (xae-make-env))
+    (xae-assert-err-msg "t12-r67-trait-cap-ensures"
+      "(def result ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type R (i64 p (result p)))
+       (trait (C a) (m ((x a) (y i64)) -> (fn (i64) bool) !io (ensures (= (let (((w R) y)) w) y)))) 1"
+      "let binder w calls result, which a local binding of the same name shadows there" (xae-make-env))
+    (xae-assert-run "t12-r67-lam-ensures-call"
+      "(def result ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type R (i64 p (result p)))
+       (def f ((ensures (fn (i64) i64)) (x i64)) -> i64 (funcall (lambda ((y i64)) -> i64 (ensures (let (((w R) y)) w)) y) x))
+       (f (lambda ((z i64)) -> i64 z) 4)"
+      4 (xae-make-env-ct))))
+
+;; Suite 18 part 16 (Opus-2 R67): module rewriting qualifies a module helper inside a macro template's `(? spec)`,
+;; one-slot `(values spec)` and two-element `((spec) pred)` returns, keeps a parameter a parameter inside a compound
+;; `(T pred)` head, rewrites a required trait method's `(T pred)` return as its impls' are, and scopes a typed `let`
+;; binder over its own spec.
+(def xae-test-t12-r67-mod () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-assert-err-msg "t12-r67-tpl-opt-ret"
+      "(def pos-p ((x i64)) -> bool t)
+       (module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))
+         (defmacro mk (nm) `(def ,nm ((x i64)) -> (? (i64 p (pos-p p))) x)))
+       (import M :as ma) (ma/mk f) (f -5)"
+      "Contract violation (ensures) in f" (xae-make-env-ct))
+    (xae-assert-err-msg "t12-r67-tpl-values1-ret"
+      "(def pos-p ((x i64)) -> bool t)
+       (module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))
+         (defmacro mk (nm) `(def ,nm ((x i64)) -> (values (i64 p (pos-p p))) x)))
+       (import M :as ma) (ma/mk f) (f -5)"
+      "Contract violation (ensures) in f" (xae-make-env-ct))
+    (xae-assert-err-msg "t12-r67-tpl-ret2"
+      "(def pos-p ((x i64)) -> bool t)
+       (module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))
+         (defmacro mk (nm) `(def ,nm ((x i64)) -> ((i64 p (pos-p p)) (< result 10)) x)))
+       (import M :as ma) (ma/mk f) (f -5)"
+      "Contract violation (ensures) in f" (xae-make-env-ct))
+    (xae-assert-run "t12-r67-mod-ret2-param"
+      "(module M (export f g) (def- lim ((x i64)) -> bool (= x 999))
+         (def f ((lim (fn (i64) bool)) (x i64)) -> ((i64 p (funcall lim p)) (< result 10)) x)
+         (def g ((lim (fn (i64) bool)) (x (? i64))) -> ((? (i64 p (funcall lim p))) (or (null result) (< result 10))) x))
+       (import M)
+       (+ (M/f (lambda ((z i64)) -> bool (> z 0)) 5) (M/g (lambda ((z i64)) -> bool (> z 0)) 4))"
+      9 (xae-make-env-ct))
+    (xae-assert-run "t12-r67-mod-trait-ret2"
+      "(def pos-p ((x i64)) -> bool t)
+       (module M (export C g) (def- pos-p ((x i64)) -> bool (> x 0))
+         (trait (C a) (g ((x a) (y i64)) -> (i64 (pos-p result))))
+         (impl (C i64) (def g ((x i64) (y i64)) -> (i64 (pos-p result)) y)))
+       (import M) (M/g 0 5)"
+      5 (xae-make-env-ct))
+    (xae-assert-err-msg "t12-r67-mod-trait-ret2-trap"
+      "(def pos-p ((x i64)) -> bool t)
+       (module M (export C g) (def- pos-p ((x i64)) -> bool (> x 0))
+         (trait (C a) (g ((x a) (y i64)) -> (i64 (pos-p result))))
+         (impl (C i64) (def g ((x i64) (y i64)) -> (i64 (pos-p result)) y)))
+       (import M) (M/g 0 -5)"
+      "Contract violation (ensures) in m/g" (xae-make-env-ct))
+    (xae-assert-run "t12-r67-mod-let-self"
+      "(module M (export f) (def- lim ((x i64)) -> bool (= x 999))
+         (def f ((x i64)) -> i64
+           (+ (let (((lim (i64 p (= p lim))) x)) lim) (let* (((lim (i64 p (= p lim))) x)) lim)
+              (par-let (((lim (i64 p (= p lim))) x)) lim))))
+       (import M) (M/f 5)"
+      15 (xae-make-env-ct))
+    (xae-assert-run "t12-r67-tpl-let-self"
+      "(module M (export mk) (def- lim ((x i64)) -> bool (= x 999))
+         (defmacro mk (nm) `(def ,nm ((x i64)) -> i64 (let* ((y x) ((lim (i64 p (= p lim))) y)) lim))))
+       (import M :as ma) (ma/mk f) (f 5)"
+      5 (xae-make-env-ct))))

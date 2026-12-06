@@ -858,7 +858,9 @@
     ((pairp rawret) (xa-mac-has-match-loop (list rawret)))
     (t nil)))
 
-;; Whole-program fast path deciding whether the struct/data/match/sugar expansion pass can be skipped.
+;; Whole-program fast path deciding whether the struct/data/match/sugar expansion pass can be skipped. A `defun` /
+;; `defun-local` carrying refinement syntax (`xa-ref-needs-p`) needs it too: the pass runs `xa-ref-desugar`, and a
+;; module a user-macro expansion had already flattened into `defun`s skipped it, so every inline spec failed.
 (def xa-mac-top-needs-p (forms)
   (if (null forms)
     nil
@@ -887,7 +889,8 @@
                       (xa-mac-has-match-loop (nth 4 sig))
                       (nth 2 sig)
                       (xa-mac-params-need-p (nth 2 f))
-                      (xa-mac-ret-needs-p (car sig) (nth 1 sig)))
+                      (xa-mac-ret-needs-p (car sig) (nth 1 sig))
+                      (xa-ref-needs-p (list f)))
                   t
                   (xa-mac-top-needs-p (cdr forms)))))
              ((xa-mac-has-match-loop (list f)) t)

@@ -1929,6 +1929,7 @@
                (hasmod (xa-expand-macros modded))
                ((not (equal (fxand flags 4) 0)) (xa-expand-macros-body modded 0))
                ((xa-tr-needs-p modded) (xa-expand-macros-body modded 0))
+               ((xa-ref-needs-p modded) (xa-expand-macros-body modded 0))
                (t modded)))
            (expanded (xa-mod-localize-gen-privs expanded0 pm)))
       (cons expanded (list uforms expanded pm)))))
