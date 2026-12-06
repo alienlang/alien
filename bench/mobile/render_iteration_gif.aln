@@ -1,12 +1,15 @@
 #!/usr/bin/env alien-run
 ;;; bench/mobile/render_iteration_gif.aln -- Alien-First driver for rendering
-;;; and verifying Alien-Mobile vs Native side-by-side 1:1 iteration GIFs.
+;;; and verifying Alien-Mobile vs Native side-by-side 1:1 iteration GIFs
+;;; (including 50 FPS high-FPS README GIFs transcoded from 60 FPS MP4 captures).
 ;;;
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib bench/mobile/render_iteration_gif.aln --check
 ;;;   build/alien-run --lib-dir lib bench/mobile/render_iteration_gif.aln \
 ;;;       [--frames-ios <dir>] [--timings-ios <json>] \
 ;;;       [--frames-android <dir>] [--timings-android <json>]
+;;;   build/alien-run --lib-dir lib bench/mobile/render_iteration_gif.aln \
+;;;       [--mp4-ios <file.mp4>] [--mp4-android <file.mp4>] [--ffmpeg <bin>]
 
 (import exp.sh :as sh)
 (import exp.str :as s)
@@ -132,18 +135,74 @@
                        (sync-timings t-and "bench/mobile/iteration_timings_android.json"))))))
         (if (and built ok-i ok-a (= (run-check) 0)) 0 1)))))
 
+;; Transcode a 60 FPS studio MP4 side-by-side capture into a 50 FPS high-FPS
+;; README GIF (840x630, 20 ms frame delay, deterministic bayer_scale=5 palette).
+(def- transcode-mp4-gif ((ffmpeg str) (in-mp4 str) (out-gif str)) -> bool (!io !fs-ro !exec)
+  (if (not (sh/file-p in-mp4))
+      (progn
+        (print (cat "[FAIL] missing input mp4: " in-mp4))
+        nil)
+      (let* ((vf "fps=50,scale=840:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle")
+             (argv (list ffmpeg "-y" "-v" "error" "-i" in-mp4 "-vf" vf "-loop" "0" out-gif))
+             (res (sh/exec-cmd argv "")))
+        (if (= (at res 0) 0)
+            (progn
+              (print (cat "[OK] transcoded 50 FPS GIF -> " out-gif))
+              t)
+            (progn
+              (print (cat "[FAIL] ffmpeg transcode: " (at res 2)))
+              nil)))))
+
+;; Verify that render_iteration_video.c compiles cleanly with -Wall -Wextra -Werror.
+(def- check-video-compositor () -> bool (!io !fs-ro !fs !exec !try)
+  (let ((cc (pick-cc)))
+    (if (null cc)
+        t
+        (sh/with-temp-dir "alien-vid-"
+          (lambda (tmp)
+            (let* ((bin (sh/path-join tmp "render_iteration_video"))
+                   (argv (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                               "bench/mobile/render_iteration_video.c" "-lz" "-lm" "-o" bin))
+                   (res (sh/exec-cmd argv "")))
+              (if (= (at res 0) 0)
+                  t
+                  (progn
+                    (print (cat "[FAIL] compile render_iteration_video.c: " (at res 2)))
+                    nil))))))))
+
+;; Transcode requested 60 FPS MP4 recordings into 50 FPS README GIFs.
+(def- render-mp4-all ((ff-arg str) (mp4-ios str) (t-ios str) (mp4-and str) (t-and str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((ff-opt (if (> (len ff-arg) 0) ff-arg (sh/which "ffmpeg")))
+         (vid-ok (check-video-compositor)))
+    (if (or (null ff-opt) (not vid-ok))
+        (progn
+          (if (null ff-opt) (print "[FAIL] ffmpeg not found (pass --ffmpeg PATH)") nil)
+          1)
+        (let* ((ok-i (if (= (len mp4-ios) 0) t
+                         (and (transcode-mp4-gif ff-opt mp4-ios "docs/assets/mobile-iteration-ios.gif")
+                              (sync-timings t-ios "bench/mobile/iteration_timings_ios.json"))))
+               (ok-a (if (= (len mp4-and) 0) t
+                         (and (transcode-mp4-gif ff-opt mp4-and "docs/assets/mobile-iteration-android.gif")
+                              (sync-timings t-and "bench/mobile/iteration_timings_android.json")))))
+          (if (and ok-i ok-a (= (run-check) 0)) 0 1)))))
+
 ;; CLI entry point: verifies GIFs under --check or re-renders requested platforms.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((args (cdr (sys-argv)))
          (check-only (has-flag-p args "--check"))
          (frames-ios (arg-val args "--frames-ios" ""))
          (frames-and (arg-val args "--frames-android" ""))
+         (mp4-ios (arg-val args "--mp4-ios" ""))
+         (mp4-and (arg-val args "--mp4-android" ""))
+         (ff-bin (arg-val args "--ffmpeg" ""))
          (t-ios (arg-val args "--timings-ios" "bench/mobile/iteration_timings_ios.json"))
          (t-and (arg-val args "--timings-android" "bench/mobile/iteration_timings_android.json")))
     (cond
       (check-only (run-check))
+      ((or (> (len mp4-ios) 0) (> (len mp4-and) 0))
+       (render-mp4-all ff-bin mp4-ios t-ios mp4-and t-and))
       ((and (= (len frames-ios) 0) (= (len frames-and) 0))
        (progn
-         (print "usage: render_iteration_gif.aln --check | [--frames-ios DIR] [--frames-android DIR]")
+         (print "usage: render_iteration_gif.aln --check | [--frames-ios DIR] [--frames-android DIR] | [--mp4-ios FILE] [--mp4-android FILE]")
          2))
       (t (render-all frames-ios t-ios frames-and t-and)))))
