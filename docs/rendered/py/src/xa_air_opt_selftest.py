@@ -1857,9 +1857,12 @@ def xa_air_opt_selftest():
             )
         )
     )
-    fails = append(xa_air_opt_st_collect_fails(checks, None), xa_air_opt_licm_selftest())
+    fails = append(
+        xa_air_opt_st_collect_fails(checks, None),
+        append(xa_air_opt_licm_selftest(), xa_air_opt_kb_selftest())
+    )
     if (fails is None):
-        return [True, "xa-air-opt-selftest", al_wrap((xa_list_len(checks) + 1))]
+        return [True, "xa-air-opt-selftest", al_wrap((xa_list_len(checks) + 2))]
     else:
         return [None, "xa-air-opt-selftest", fails]
 

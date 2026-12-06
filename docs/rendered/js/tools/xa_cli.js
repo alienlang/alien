@@ -120,6 +120,7 @@ function xacCompilerModules() {
     "xa_air_opt_airh.aln",
     "xa_air_opt_airl_a.aln",
     "xa_air_opt_licm.aln",
+    "xa_air_opt_kb.aln",
     "xa_air_opt_airl_b.aln",
     "xa_air_opt_selftest.aln",
     "xa_air_ra.aln",
