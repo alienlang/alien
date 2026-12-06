@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 116 fns, 4 structs | 11 effectful]
+# [Alien pure view (python) | 115 fns, 4 structs | 11 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated, Any
@@ -60,7 +60,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_tls_msg
 
-# export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlsclientcfg-groups, tlsclientcfg-insecure, tlsclientcfg-with-insecure, tlshello, tlshandshake, tls-header, tls-plain-record, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-ee-cache, tls-ee-cache-get, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, tlshttpreq, tlshttpresp, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths, tls-group-x25519, tls-group-hybrid, tls-groups-opt, tls-kem-client-share, tls-kem-server-encaps, tls-kem-client-decaps, tls-record-limit, tls-seq-count, tls-kex-self-check, tls-client-trust-ok, tls-system-ca-pem, tls-hello-share, tls-group-with-share, tls-group-supported
+# export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlsclientcfg-groups, tlsclientcfg-insecure, tlsclientcfg-with-insecure, tlshello, tlshandshake, tls-header, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, tlshttpreq, tlshttpresp, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths, tls-group-x25519, tls-group-hybrid, tls-groups-opt, tls-kem-client-share, tls-kem-server-encaps, tls-kem-client-decaps, tls-record-limit, tls-seq-count, tls-kex-self-check, tls-client-trust-ok, tls-system-ca-pem, tls-hello-share, tls-group-with-share, tls-group-supported, tls-client-groups-default, tls-sigalgs-wire, tls-key-kind-opt
 
 import acr_net
 
@@ -81,7 +81,7 @@ def acr_tls_msg__number_to_string(n: int) -> str:
 # Record tuple preserves the exact transmitted header for AEAD additional data.
 type AcrTlsMsg__TLSRecord = tuple[int, str, str]
 
-# Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite (4865 or
+# Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite (4865, 4866 or
 # 4867), the ALPN protocol ("" for none) and the authenticated peer leaf DER ("" when none was sent).
 @dataclass(frozen=True)
 class AcrTlsMsg__TLSMeta:
@@ -122,22 +122,13 @@ type AcrTlsMsg__TLSPostHs = tuple[list[str], list[str], int, int]
 def acr_tls_msg__tls_header(ct: int, n: int) -> str:
     return (bytes_byte(ct) + bytes_byte(3) + bytes_byte(3) + bytes_u16_be(n))
 
-# Frame a nonempty TLSPlaintext record, or return nil if its length is out of range.
-def acr_tls_msg__tls_plain_record(ct: int, body: str) -> str | None:
-    n = al_len(body)
-    if ((n > 0) and (n <= 16384)):
-        return (acr_tls_msg__tls_header(ct, n) + body)
-    else:
-        return None
-
 # Write a bounded nonempty TLSPlaintext record.
 # !caps: !io
 def acr_tls_msg__tls_write_record(fd: int, ct: int, body: str) -> int | None:
-    wire = acr_tls_msg__tls_plain_record(ct, body)
-    if (wire is None):
+    if (al_num_eq(al_len(body), 0) or (al_len(body) > 16384)):
         return None
     else:
-        return acr_tcp_write(fd, wire, 10000)
+        return acr_tcp_write(fd, (acr_tls_msg__tls_header(ct, al_len(body)) + body), 10000)
 
 # Leave the final sequence number unused, so a direction that reaches it fails closed instead of wrapping.
 def acr_tls_msg__tls_seq_ok(seq: Word64) -> bool:
@@ -389,7 +380,7 @@ def acr_tls_msg__tls_build_client_hello(random: str, shares: list[tuple[int, str
     ext_ver = (bytes_u16_be(43) + bytes_u16_be(3) + bytes_byte(2) + bytes_byte(3) + bytes_byte(4))
     gids = acr_tls_msg__tls_u16_list(acr_tls_msg__tls_share_groups(shares, None), None)
     ext_grp = (bytes_u16_be(10) + bytes_u16_be(al_wrap((2 + al_len(gids)))) + bytes_u16_be(al_len(gids)) + gids)
-    ext_sig = (bytes_u16_be(13) + bytes_u16_be(8) + bytes_u16_be(6) + bytes_byte(8) + bytes_byte(7) + bytes_byte(4) + bytes_byte(3) + bytes_byte(8) + bytes_byte(4))
+    ext_sig = (bytes_u16_be(13) + bytes_u16_be(14) + bytes_u16_be(12) + acr_tls_msg__tls_sigalgs_wire())
     ke = acr_tls_msg__tls_share_entries(shares, None)
     ext_ks = (bytes_u16_be(51) + bytes_u16_be(al_wrap((2 + al_len(ke)))) + bytes_u16_be(al_len(ke)) + ke)
     ext_sni = (
@@ -495,7 +486,7 @@ def acr_tls_msg__tls_ch_share(s: str, off: int, xs: str, hs: str, seen: dict[int
         else:
             return acr_tls_msg__tls_ch_share(s, next, (al_sub(s, start, next) if al_num_eq(group, 29) else xs), (al_sub(s, start, next) if al_num_eq(group, 4588) else hs), map_put(seen, group, True))
 
-# Collect the supported suites (0x1301 AES-128-GCM, 0x1303 ChaCha20-Poly1305) in client order.
+# Collect the supported suites (0x1301 AES-128-GCM, 0x1302 AES-256-GCM, 0x1303 ChaCha20-Poly1305) in client order.
 # local
 def acr_tls_msg__tls_supported_suites(s: str, off: int, end: int, acc: list[int]) -> list[int]:
     if (off >= end):
@@ -504,8 +495,7 @@ def acr_tls_msg__tls_supported_suites(s: str, off: int, end: int, acc: list[int]
         id = u16_be_at(s, off)
         return acr_tls_msg__tls_supported_suites(s, al_wrap((off + 2)), end, (
             cons(id, acc)
-            if ((al_num_eq(id, 4865) or al_num_eq(id, 4867)) and
-                (not al_truthy(acr_tls_msg__i64_member(id, acc))))
+            if ((id >= 4865) and (id <= 4867) and (not al_truthy(acr_tls_msg__i64_member(id, acc))))
             else acc
         ))
 
@@ -571,12 +561,39 @@ def acr_tls_msg__tls_sigalgs_ok(body: str) -> bool:
         (al_bool(al_num_eq((n & 1), 0)) and al_bool(al_num_eq(u16_be_at(body, 0), al_wrap((n - 2)))))
     )
 
-# The TLS 1.3 SignatureScheme this endpoint uses for a key kind: ecdsa_secp256r1_sha256 or ed25519.
+# The TLS 1.3 SignatureScheme this endpoint uses for a key kind: ecdsa_secp256r1_sha256, ed25519, or
+# mldsa44 / mldsa65 / mldsa87 (0x0904 / 0x0905 / 0x0906, draft-ietf-tls-mldsa).
 def acr_tls_msg__tls_key_scheme(kind: str) -> int:
     if al_eq(kind, sym("p256")):
         return 1027
+    elif al_eq(kind, sym("mldsa44")):
+        return 2308
+    elif al_eq(kind, sym("mldsa65")):
+        return 2309
+    elif al_eq(kind, sym("mldsa87")):
+        return 2310
     else:
         return 2055
+
+# Verified SignatureSchemes in preference order: ed25519, ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256 and
+# ML-DSA-44/65/87 (12 bytes), offered in ClientHello and CertificateRequest signature_algorithms.
+def acr_tls_msg__tls_sigalgs_wire() -> str:
+    return (bytes_u16_be(2055) + bytes_u16_be(1027) + bytes_u16_be(2052) + bytes_u16_be(2308) + bytes_u16_be(2309) + bytes_u16_be(2310))
+
+# Key kind named by a 'key-kind / 'client-key-kind option: ed25519, p256 or mldsa44/65/87; 'none otherwise.
+def acr_tls_msg__tls_key_kind_opt(s: str) -> str:
+    if al_equal(s, "ed25519"):
+        return sym("ed25519")
+    elif al_equal(s, "p256"):
+        return sym("p256")
+    elif al_equal(s, "mldsa44"):
+        return sym("mldsa44")
+    elif al_equal(s, "mldsa65"):
+        return sym("mldsa65")
+    elif al_equal(s, "mldsa87"):
+        return sym("mldsa87")
+    else:
+        return sym("none")
 
 # RFC 8446 §4.1.3 HelloRetryRequest magic random value (SHA-256 of "HelloRetryRequest").
 def acr_tls_msg__tls_hrr_random() -> str:
@@ -840,29 +857,6 @@ def acr_tls_msg__tls_cert_msg_self_check() -> bool:
         )
     )
 
-# Prebuild the EncryptedExtensions message for every ALPN the server may select ("" included),
-# so a handshake reuses the cached bytes instead of rebuilding the same extension per connection.
-# local
-def acr_tls_msg__tls_ee_cache_loop(names: list[str], acc: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    if (names is None):
-        return reverse(acc)
-    else:
-        return acr_tls_msg__tls_ee_cache_loop(tail(names), cons(cons(head(names), acr_tls_msg__tls_build_ee(head(names))), acc))
-
-# Cache the no-ALPN message as well as the server's configured ALPN choices.
-def acr_tls_msg__tls_ee_cache(names: list[str]) -> list[tuple[str, str]]:
-    return cons(cons("", acr_tls_msg__tls_build_ee("")), acr_tls_msg__tls_ee_cache_loop(names, None))
-
-# Cached EncryptedExtensions for alpn, falling back to building it when the cache predates the
-# selection (never happens for configs built through acr-tls-server-cfg-opts, kept defensive).
-def acr_tls_msg__tls_ee_cache_get(cache: list[tuple[str, str]], alpn: str) -> str:
-    if (cache is None):
-        return acr_tls_msg__tls_build_ee(alpn)
-    elif al_equal(head(head(cache)), alpn):
-        return tail(head(cache))
-    else:
-        return acr_tls_msg__tls_ee_cache_get(tail(cache), alpn)
-
 # Build EncryptedExtensions carrying only the selected ALPN protocol, if any.
 def acr_tls_msg__tls_build_ee(alpn: str) -> str:
     exts = ("" if al_equal(alpn, "") else acr_tls_msg__tls_alpn_ext([alpn]))
@@ -883,10 +877,9 @@ def acr_tls_msg__tls_build_cert(ders: list[str]) -> str:
     clist = (bytes_byte(0) + bytes_u24_be(al_len(entries)) + entries)
     return (bytes_byte(11) + bytes_u24_be(al_len(clist)) + clist)
 
-# CertificateRequest with an empty context and the schemes this server verifies: ed25519,
-# ecdsa_secp256r1_sha256 and rsa_pss_rsae_sha256.
+# CertificateRequest with an empty context and the schemes this server verifies (tls-sigalgs-wire).
 def acr_tls_msg__tls_build_cert_request() -> str:
-    algs = (bytes_u16_be(6) + bytes_u16_be(2055) + bytes_u16_be(1027) + bytes_u16_be(2052))
+    algs = (bytes_u16_be(12) + acr_tls_msg__tls_sigalgs_wire())
     exts = (bytes_u16_be(13) + bytes_u16_be(al_len(algs)) + algs)
     body = (bytes_byte(0) + bytes_u16_be(al_len(exts)) + exts)
     return (bytes_byte(13) + bytes_u24_be(al_len(body)) + body)
@@ -896,21 +889,27 @@ def acr_tls_msg__tls_build_finished(base_key: str, th: str) -> str:
     verify = tls13_finished_verify(base_key, th)
     return (bytes_byte(20) + bytes_u24_be(al_len(verify)) + verify)
 
-# Default client profile: both suites (ChaCha20-Poly1305 preferred), no ALPN and no client certificate.
+# Default client profile: all three suites (ChaCha20-Poly1305, then AES-128-GCM, then AES-256-GCM), no ALPN,
+# no client certificate, and X25519MLKEM768 + X25519 key shares (tls-client-groups-default).
 def acr_tls_msg__tls_client_cfg(sni: str, pin: str, ca_pem: str, require_ca: bool) -> AcrTlsMsg__TLSClientCfg:
     return acr_tls_msg__make_tlsclientcfg(
         sni,
         pin,
         ca_pem,
         require_ca,
-        [4867, 4865],
+        [4867, 4865, 4866],
         None,
         None,
         "",
         sym("none"),
-        [29],
+        acr_tls_msg__tls_client_groups_default(),
         None
     )
+
+# Default client key exchange: post-quantum X25519MLKEM768 first, then X25519, one share each, so PQ servers
+# negotiate the hybrid and X25519-only servers select the X25519 share with no HelloRetryRequest.
+def acr_tls_msg__tls_client_groups_default() -> list[int]:
+    return [4588, 29]
 
 # Parse a millisecond option: default when absent, -2 when it is not a plain decimal of at most 9 digits.
 def acr_tls_msg__tls_opt_ms(opts: dict[str, str], key: str, default: int) -> int:
@@ -933,12 +932,15 @@ def acr_tls_msg__tls_load_pem_argument(pem_or_path: str) -> str:
     else:
         return read_file(pem_or_path)
 
-# Client suite option: "" offers both (ChaCha20 first), "aes128gcm" or "chacha20" offer one; nil if unknown.
+# Client suite option: "" offers all three (ChaCha20, AES-128-GCM, AES-256-GCM), "aes128gcm", "aes256gcm" or
+# "chacha20" offer one; nil if unknown.
 def acr_tls_msg__tls_client_suites(s: str) -> list[int] | None:
     if al_equal(s, ""):
-        return [4867, 4865]
+        return [4867, 4865, 4866]
     elif al_equal(s, "aes128gcm"):
         return [4865]
+    elif al_equal(s, "aes256gcm"):
+        return [4866]
     elif al_equal(s, "chacha20"):
         return [4867]
     else:
@@ -950,6 +952,8 @@ def acr_tls_msg__tls_server_suite(s: str) -> int:
         return 0
     elif al_equal(s, "aes128gcm"):
         return 4865
+    elif al_equal(s, "aes256gcm"):
+        return 4866
     elif al_equal(s, "chacha20"):
         return 4867
     else:
@@ -1024,9 +1028,10 @@ def acr_tls_msg__tls_seq_count(seq: Word64) -> int:
     else:
         return al_wrap((al_wrap((word64_hi(seq) * 4294967296)) + word64_lo(seq)))
 
-# Conservative local RFC 8446 5.5 record budget, enforced in both sending and receiving directions.
+# Conservative local RFC 8446 5.5 record budget, enforced in both sending and receiving directions: 2^23 records
+# for AES-GCM keys (16-byte AES-128, 33-byte tagged AES-256), 2^36 for ChaCha20-Poly1305.
 def acr_tls_msg__tls_record_limit(key_len: int, _rx: bool) -> int:
-    if al_num_eq(key_len, 16):
+    if (al_num_eq(key_len, 16) or al_num_eq(key_len, 33)):
         return 8388608
     else:
         return 68719476736
@@ -1059,24 +1064,30 @@ def acr_tls_msg__tls_kex_self_check() -> bool:
                                     (
                                         al_bool(al_num_eq(acr_tls_msg__tls_record_limit(32, True), 68719476736)) and
                                         (
-                                            al_bool(al_num_eq(acr_tls_msg__tls_seq_count(make_word64(4294967295, 4294967295)), 68719476736)) and
+                                            al_bool(al_num_eq(acr_tls_msg__tls_record_limit(33, None), 8388608)) and
                                             (
-                                                al_bool(al_num_eq(acr_tls_msg__tls_seq_count(make_word64(1, 5)), 4294967301)) and
+                                                al_bool(al_num_eq(acr_tls_msg__tls_record_limit(33, True), 8388608)) and
                                                 (
-                                                    al_bool((not (share is None))) and
+                                                    al_bool(al_num_eq(acr_tls_msg__tls_seq_count(make_word64(4294967295, 4294967295)), 68719476736)) and
                                                     (
-                                                        al_bool(al_num_eq(al_len(share), 1216)) and
+                                                        al_bool(al_num_eq(acr_tls_msg__tls_seq_count(make_word64(1, 5)), 4294967301)) and
                                                         (
-                                                            al_bool((not (enc is None))) and
+                                                            al_bool((not (share is None))) and
                                                             (
-                                                                al_bool(al_num_eq(al_len(head(enc)), 1120)) and
+                                                                al_bool(al_num_eq(al_len(share), 1216)) and
                                                                 (
-                                                                    al_bool(al_num_eq(al_len(tail(enc)), 64)) and
+                                                                    al_bool((not (enc is None))) and
                                                                     (
-                                                                        al_equal(ss, tail(enc)) and
+                                                                        al_bool(al_num_eq(al_len(head(enc)), 1120)) and
                                                                         (
-                                                                            al_bool((acr_tls_msg__tls_kem_server_encaps(al_sub(share, 0, 1215), m, sx) is None)) and
-                                                                            al_bool((acr_tls_msg__tls_kem_client_decaps(seed, cx, al_sub(head(enc), 0, 1119)) is None))
+                                                                            al_bool(al_num_eq(al_len(tail(enc)), 64)) and
+                                                                            (
+                                                                                al_equal(ss, tail(enc)) and
+                                                                                (
+                                                                                    al_bool((acr_tls_msg__tls_kem_server_encaps(al_sub(share, 0, 1215), m, sx) is None)) and
+                                                                                    al_bool((acr_tls_msg__tls_kem_client_decaps(seed, cx, al_sub(head(enc), 0, 1119)) is None))
+                                                                                )
+                                                                            )
                                                                         )
                                                                     )
                                                                 )
@@ -1163,12 +1174,13 @@ def acr_tls_msg__tls_client_identity(opts: dict[str, str]) -> tuple[tuple[str, s
     cert_der = al_map_get_or(opts, sym("client-cert-der"), "")
     raw_key = al_map_get_or(opts, sym("client-key"), "")
     kind_s = al_map_get_or(opts, sym("client-key-kind"), "")
+    raw_kind = acr_tls_msg__tls_key_kind_opt(("ed25519" if al_equal(kind_s, "") else kind_s))
     chain = (
         (None if al_equal(cert_der, "") else [cert_der])
         if al_equal(cert_pem, "")
         else pem_parse_certs(cert_pem)
     )
-    key = (pem_parse_ec_key(key_pem) if (not al_equal(key_pem, "")) else (None if al_equal(raw_key, "") else (cons(sym("p256"), raw_key) if al_equal(kind_s, "p256") else (cons(sym("ed25519"), raw_key) if (al_equal(kind_s, "") or al_equal(kind_s, "ed25519")) else None))))
+    key = (pem_parse_ec_key(key_pem) if (not al_equal(key_pem, "")) else (None if al_equal(raw_key, "") else (None if al_eq(raw_kind, sym("none")) else cons(raw_kind, raw_key))))
     if ((chain is None) and al_equal(key_pem, "") and al_equal(raw_key, "")):
         return cons(cons(sym("none"), ""), None)
     elif ((chain is None) or (key is None) or (not al_num_eq(al_len(tail(key)), 32))):
@@ -1231,11 +1243,13 @@ def acr_tls_msg__tls_parse_cert_request(msg: str) -> str | None:
         else:
             return None
 
-# Finished is exactly one SHA-256 HMAC. Comparison always scans all 32 verify bytes.
+# Finished is exactly one HMAC of the suite hash (Hash.length = the traffic secret length, 32 or 48).
+# Comparison always scans every verify byte.
 def acr_tls_msg__tls_finished_ok(msg: str, key: str, th: str) -> bool:
+    n = al_wrap((4 + al_len(key)))
     return (
-        bytes_ct_eq(al_sub(msg, 4, 36), tls13_finished_verify(key, th))
-        if al_num_eq(al_len(msg), 36)
+        bytes_ct_eq(al_sub(msg, 4, n), tls13_finished_verify(key, th))
+        if al_num_eq(al_len(msg), n)
         else None
     )
 

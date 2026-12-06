@@ -803,10 +803,15 @@
                       (run-a64-lib-case-flags t128 acr-comp alien-cli qemu "t62_acr_hw_aead_tls_psk" "4" 240 verbose
                         (list "--strict-types"))
                       (record-skip t128 "t62_acr_hw_aead_tls_psk [aarch64]: build/alien CLI not found")))
+              ;; TLS_AES_256_GCM_SHA384, ML-DSA CertificateVerify and default X25519MLKEM768 (pure + live OpenSSL).
+              (t129b (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                       (run-a64-lib-case-flags t129 acr-comp alien-cli qemu "t63_acr_tls_aes256_mldsa_pq" "4" 600 verbose
+                         (list "--strict-types"))
+                       (record-skip t129 "t63_acr_tls_aes256_mldsa_pq [aarch64]: build/alien CLI not found")))
               ;; Wave 10A: old-gen slab pool + inline preemption fast path + ALIEN_ACR_OLD_POOL_CAP=0 parity.
               (t130 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t129 acr-comp alien-cli qemu "t65_acr_oldgen_pool_inline_poll" "4" 180 verbose)
-                      (record-skip t129 "t65_acr_oldgen_pool_inline_poll [aarch64]: build/alien CLI not found")))
+                      (run-a64-lib-case t129b acr-comp alien-cli qemu "t65_acr_oldgen_pool_inline_poll" "4" 180 verbose)
+                      (record-skip t129b "t65_acr_oldgen_pool_inline_poll [aarch64]: build/alien CLI not found")))
               (t131 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case-flags-env t130 acr-comp alien-cli qemu "t65_acr_oldgen_pool_inline_poll" "1" 180
                         verbose nil (list (cons "ALIEN_ACR_OLD_POOL_CAP" "0")) " old-pool=0")

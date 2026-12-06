@@ -136,6 +136,8 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // import acr_tls as tls
 
+// import acr_tls_pqc as tpq
+
 // import acr_grpc_codec as gc
 
 // import acr_supervisor as sup
@@ -214,16 +216,11 @@ func tlsDirNext(d GrpcTlsDir) GrpcTlsDir {
 	}
 }
 
-// KeyUpdate installs the next traffic secret and restarts this direction at sequence zero.
+// KeyUpdate installs the next traffic secret (under the suite hash of the direction's key) and restarts this
+// direction at sequence zero.
 func tlsDirRotate(d GrpcTlsDir) GrpcTlsDir {
-	sec := tls.hkdfExpandLabel(grpctlsdirSecret(d), "traffic upd", "", 32)
-	return makeGrpctlsdir(
-		sec,
-		tls.hkdfExpandLabel(sec, "key", "", alLen(grpctlsdirKey(d))),
-		tls.hkdfExpandLabel(sec, "iv", "", 12),
-		0,
-		0,
-	)
+	nx := tpq.tlsNextTraffic(grpctlsdirSecret(d), grpctlsdirKey(d))
+	return makeGrpctlsdir(alAt(nx, 0), alAt(nx, 1), alAt(nx, 2), 0, 0)
 }
 
 // XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
@@ -258,7 +255,7 @@ func tlsRecordWrite(fd int64, d GrpcTlsDir, typ int64, body string, until int64)
 		nonce := tlsDirNonce(d)
 		header := alCat(bytesByte(23), gc.u16Be(771), gc.u16Be(alWrap((alLen(body) + 17))))
 		inner := alCat(body, bytesByte(typ))
-		wire := alCat(header, func() any { if (alLen(key) == 16) { return tls.aes128GcmEncrypt(key, nonce, header, inner) }; return tls.aeadEncrypt(key, nonce, header, inner) }())
+		wire := alCat(header, tpq.tlsRecordSeal(key, nonce, header, inner))
 		left := tlsLeft(until)
 		return ((!(left == 0)) && alEqual(net.acrTcpWriteOpt(fd, wire, left), alLen(wire)))
 	}
@@ -358,7 +355,7 @@ func tlsRecordRead(fd int64, d GrpcTlsDir, raw string, until int64) *struct{ Hea
 			wire := alSub(all, 5, alWrap((5 + n)))
 			key := grpctlsdirKey(d)
 			nonce := tlsDirNonce(d)
-			inner := func() any { if (alLen(key) == 16) { return tls.aes128GcmDecrypt(key, nonce, header, wire) }; return tls.aeadDecrypt(key, nonce, header, wire) }()
+			inner := tpq.tlsRecordOpen(key, nonce, header, wire)
 			rec := func() any { if (inner == nil) { return nil }; return tlsInner(inner, alWrap((alLen(inner) - 1))) }()
 			if (rec == nil) {
 				return nil

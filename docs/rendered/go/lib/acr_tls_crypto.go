@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 75 fns, 2 structs | 0 effectful]
+// [Alien pure view (go) | 90 fns, 2 structs | 0 effectful]
 package acr_tls_crypto
 
 // Alien semantics helpers used below
@@ -192,7 +192,7 @@ func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the
 
 // module acr_tls_crypto
 
-// export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+// export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
 // import exp.crypto_field25519
 
@@ -325,13 +325,79 @@ func zeroBytes(n int64) string {
 	return zeroBytesRun(n)
 }
 
-// AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32.
+// AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32
+// (TLS_AES_256_GCM_SHA384 0x1302 and TLS_CHACHA20_POLY1305_SHA256 0x1303).
 func tlsCipherKeyLen(cipher int64) int64 {
 	if (cipher == 4865) {
 		return 16
 	} else {
 		return 32
 	}
+}
+
+// Hash.length of a suite's transcript hash and HKDF: 48 for TLS_AES_256_GCM_SHA384 (0x1302), else 32.
+func tlsCipherHashLen(cipher int64) int64 {
+	if (cipher == 4866) {
+		return 48
+	} else {
+		return 32
+	}
+}
+
+// Hash msg with SHA-384 when hl is 48 and SHA-256 otherwise.
+func tlsHash(hl int64, msg string) string {
+	if (hl == 48) {
+		return sha384Impl(msg)
+	} else {
+		return sha256(msg)
+	}
+}
+
+// Transcript-Hash(msgs) under the negotiated suite's hash.
+func tlsTh(cipher int64, msgs string) string {
+	return tlsHash(tlsCipherHashLen(cipher), msgs)
+}
+
+// HMAC with SHA-384 when hl is 48 and SHA-256 otherwise.
+func tlsHmac(hl int64, key string, msg string) string {
+	if (hl == 48) {
+		return hmacSha384Impl(key, msg)
+	} else {
+		return hmacSha256(key, msg)
+	}
+}
+
+// Record protection key from a traffic secret. An AES-256-GCM key carries one trailing 0x02 suite byte
+// (33 bytes), so record sealing and the RFC 8446 5.5 budget dispatch on key length alone:
+// 16 AES-128-GCM, 32 ChaCha20-Poly1305, 33 AES-256-GCM.
+func tlsTrafficKey(cipher int64, secret string) string {
+	k := hkdfExpandLabelH(tlsCipherHashLen(cipher), secret, "key", "", tlsCipherKeyLen(cipher))
+	if (cipher == 4866) {
+		return alCat(k, bytesByte(2))
+	} else {
+		return k
+	}
+}
+
+// Record protection IV (12 bytes) from a traffic secret under the suite's hash.
+func tlsTrafficIv(cipher int64, secret string) string {
+	return hkdfExpandLabelH(tlsCipherHashLen(cipher), secret, "iv", "", 12)
+}
+
+// Suite of a record key as tls-traffic-key builds it: 16 bytes 0x1301, 33 bytes 0x1302, else 0x1303.
+func tlsKeyCipher(key string) int64 {
+	if (alLen(key) == 16) {
+		return 4865
+	} else if (alLen(key) == 33) {
+		return 4866
+	} else {
+		return 4867
+	}
+}
+
+// HKDF-Extract(salt, ikm) = HMAC-Hash(salt, ikm) with the hl-byte hash.
+func hkdfExtractH(hl int64, salt string, ikm string) string {
+	return tlsHmac(hl, salt, ikm)
 }
 
 // HKDF-Extract(salt, ikm) = HMAC-SHA256(salt, ikm).
@@ -341,35 +407,42 @@ func hkdfExtractImpl(salt string, ikm string) string {
 
 // Derive HKDF blocks with a one-byte counter that terminates before it can wrap.
 // local
-func hkdfExpandLoop(prk string, info string, n int64, i int64, prev string, acc string) string {
+func hkdfExpandLoop(hl int64, prk string, info string, n int64, i int64, prev string, acc string) string {
 	if (alLen(acc) >= n) {
 		return alSub(acc, 0, n)
 	} else {
-		block := hmacSha256(prk, alCat(prev, info, bytesByte(i)))
-		return hkdfExpandLoop(prk, info, n, alWrap((i + 1)), block, alCat(acc, block))
+		block := tlsHmac(hl, prk, alCat(prev, info, bytesByte(i)))
+		return hkdfExpandLoop(hl, prk, info, n, alWrap((i + 1)), block, alCat(acc, block))
+	}
+}
+
+// Expand up to 255 hash blocks as required by RFC 5869.
+// local
+func hkdfExpandH(hl int64, prk string, info string, length int64) string {
+	if ((length < 0) || (length > alWrap((255 * hl)))) {
+		panic("Invalid HKDF output length")
+	} else {
+		return hkdfExpandLoop(hl, prk, info, length, 1, "", "")
 	}
 }
 
 // Expand up to 255 SHA-256 blocks as required by RFC 5869.
 func hkdfExpandImpl(prk string, info string, length int64) string {
-	if ((length < 0) || (length > 8160)) {
-		panic("Invalid HKDF output length")
-	} else {
-		return hkdfExpandLoop(prk, info, length, 1, "", "")
-	}
+	return hkdfExpandH(32, prk, info, length)
 }
 
-// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding.
-func hkdfExpandLabelImpl(secret string, label string, context string, length int64) string {
+// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash.
+func hkdfExpandLabelH(hl int64, secret string, label string, context string, length int64) string {
 	tlsLabel := alCat("tls13 ", label)
 	if (alEqual(label, "") ||
 		(alLen(tlsLabel) > 255) ||
 		(alLen(context) > 255) ||
 		(length < 0) ||
-		(length > 8160)) {
+		(length > alWrap((255 * hl)))) {
 		panic("Invalid TLS HKDF label or length")
 	} else {
-		return hkdfExpandImpl(
+		return hkdfExpandH(
+			hl,
 			secret,
 			alCat(bytesU16Be(length), bytesByte(alLen(tlsLabel)), tlsLabel, bytesByte(alLen(context)), context),
 			length,
@@ -377,9 +450,19 @@ func hkdfExpandLabelImpl(secret string, label string, context string, length int
 	}
 }
 
+// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256).
+func hkdfExpandLabelImpl(secret string, label string, context string, length int64) string {
+	return hkdfExpandLabelH(32, secret, label, context, length)
+}
+
+// Derive-Secret(secret, label, messages) for the hl-byte hash.
+func deriveSecretH(hl int64, secret string, label string, messages string) string {
+	return hkdfExpandLabelH(hl, secret, label, tlsHash(hl, messages), hl)
+}
+
 // Derive-Secret for TLS 1.3 key schedule.
 func deriveSecretImpl(secret string, label string, messages string) string {
-	return hkdfExpandLabelImpl(secret, label, sha256(messages), 32)
+	return deriveSecretH(32, secret, label, messages)
 }
 
 // 32 zero bytes for HKDF inputs.
@@ -409,30 +492,28 @@ func tls13DeriveHsSecrets(sharedSecret string, helloHash string, keyLen int64) m
 	}
 }
 
-// Derive TLS 1.3 application secrets from the hash through server Finished, with suite key-len.
-func tls13DeriveAppSecrets(hsSecret string, fullHash string, keyLen int64) map[AlSym]string {
-	derived := deriveSecretImpl(hsSecret, "derived", "")
-	master := hkdfExtractImpl(derived, zeroKey())
-	cAp := hkdfExpandLabelImpl(master, "c ap traffic", fullHash, 32)
-	sAp := hkdfExpandLabelImpl(master, "s ap traffic", fullHash, 32)
-	cKey := hkdfExpandLabelImpl(cAp, "key", "", keyLen)
-	cIv := hkdfExpandLabelImpl(cAp, "iv", "", 12)
-	sKey := hkdfExpandLabelImpl(sAp, "key", "", keyLen)
-	sIv := hkdfExpandLabelImpl(sAp, "iv", "", 12)
+// Derive TLS 1.3 application secrets and record keys of cipher from the hash through server Finished.
+func tls13DeriveAppSecrets(hsSecret string, fullHash string, cipher int64) map[AlSym]string {
+	hl := tlsCipherHashLen(cipher)
+	derived := deriveSecretH(hl, hsSecret, "derived", "")
+	master := hkdfExtractH(hl, derived, zeroBytes(hl))
+	cAp := hkdfExpandLabelH(hl, master, "c ap traffic", fullHash, hl)
+	sAp := hkdfExpandLabelH(hl, master, "s ap traffic", fullHash, hl)
 	return map[AlSym]string{
-		alSym("c-key"): cKey,
-		alSym("c-iv"): cIv,
-		alSym("s-key"): sKey,
-		alSym("s-iv"): sIv,
+		alSym("c-key"): tlsTrafficKey(cipher, cAp),
+		alSym("c-iv"): tlsTrafficIv(cipher, cAp),
+		alSym("s-key"): tlsTrafficKey(cipher, sAp),
+		alSym("s-iv"): tlsTrafficIv(cipher, sAp),
 		alSym("c-ap"): cAp,
 		alSym("s-ap"): sAp,
 	}
 }
 
-// Compute finished verify data.
+// Compute Finished verify_data; a 48-byte base key is a SHA-384 traffic secret, any other a SHA-256 one.
 func tls13FinishedVerify(baseKey string, th string) string {
-	fk := hkdfExpandLabelImpl(baseKey, "finished", "", 32)
-	return hmacSha256(fk, th)
+	hl := func() any { if (alLen(baseKey) == 48) { return 48 }; return 32 }()
+	fk := hkdfExpandLabelH(hl, baseKey, "finished", "", hl)
+	return tlsHmac(hl, fk, th)
 }
 
 // Add two SHA-512 words, propagating the low-lane carry before truncating.
@@ -866,6 +947,51 @@ func sha512Init(t0 string, i int64, v []int64 /* len=16 */) []int64 /* len=16 */
 // Compute the raw, 64-byte SHA-512 digest.
 func sha512Impl(msg string) string {
 	return sha512Loop(sha512Pad(msg), 0, sha512K(), sha512Init(sha512H0(), 0, i64VecMake(16, 0)))
+}
+
+// SHA-384 initial hash values (FIPS 180-4 5.3.4) as (high, low) 32-bit word pairs.
+// local
+func sha384H0() string {
+	return u32TableLit(
+		3418070365,
+		3238371032,
+		1654270250,
+		914150663,
+		2438529370,
+		812702999,
+		355462360,
+		4144912697,
+		1731405415,
+		4290775857,
+		2394180231,
+		1750603025,
+		3675008525,
+		1694076839,
+		1203062813,
+		3204075428,
+	)
+}
+
+// Compute the raw, 48-byte SHA-384 digest: SHA-512 compression from the SHA-384 IV, truncated.
+func sha384Impl(msg string) string {
+	return alSub(sha512Loop(sha512Pad(msg), 0, sha512K(), sha512Init(sha384H0(), 0, i64VecMake(16, 0))), 0, 48)
+}
+
+// XOR every byte of s with the constant c.
+// local
+func xorConstBytes(s string, c int64, i int64, acc []string) string {
+	if (i < 0) {
+		return bytesConcat(acc)
+	} else {
+		return xorConstBytes(s, c, alWrap((i - 1)), alCons(bytesByte((alAt(s, i) ^ c)), acc))
+	}
+}
+
+// RFC 2104 / RFC 4231 HMAC-SHA384 (128-byte block; longer keys are hashed first).
+func hmacSha384Impl(key string, msg string) string {
+	k := func() any { if (alLen(key) > 128) { return sha384Impl(key) }; return key }()
+	kb := alCat(k, zeroBytes(alWrap((128 - alLen(k)))))
+	return sha384Impl(alCat(xorConstBytes(kb, 92, 127, nil), sha384Impl(alCat(xorConstBytes(kb, 54, 127, nil), msg))))
 }
 
 // Ed25519 identity point.
