@@ -1181,6 +1181,10 @@ def xa_be_a64_inst_word_g3(op, a1, a2, a3, a4):
         return xa_be_a64_dproc2_word((237030400 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-fcmeq")):
         return xa_be_a64_dproc2_word((237036544 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
+    elif al_equal(__xar_case_k, sym("v-cmgt")):
+        return xa_be_a64_dproc2_word((236991488 | xa_be_a64_v_arr_bits(a1, True)), a2, a3, a4)
+    elif al_equal(__xar_case_k, sym("v-fcmgt")):
+        return xa_be_a64_dproc2_word((782296064 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-orr")):
         return xa_be_a64_dproc2_word((245373952 | (lambda __xar_k: (0 if al_equal(__xar_k, sym("b8")) else (1073741824 if al_equal(__xar_k, sym("b16")) else raise_err("Invalid AArch64 NEON orr arrangement"))))(a1)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-mov")):
@@ -1271,6 +1275,24 @@ def xa_be_a64_inst_word_g3(op, a1, a2, a3, a4):
         return xa_be_a64_dproc3_word(524320768, a1, a2, a3, a4)
     elif al_equal(__xar_case_k, sym("fmsub-s")):
         return xa_be_a64_dproc3_word(520126464, a1, a2, a3, a4)
+    elif al_equal(__xar_case_k, sym("crc32cb")):
+        return xa_be_a64_dproc2_word(448811008, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("crc32ch")):
+        return xa_be_a64_dproc2_word(448812032, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("crc32cw")):
+        return xa_be_a64_dproc2_word(448813056, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("crc32cx")):
+        return xa_be_a64_dproc2_word(2596297728, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("v-rev32")):
+        return xa_be_a64_dproc2_word(1847592960, a1, a2, 0)
+    elif al_equal(__xar_case_k, sym("v-sha256h")):
+        return xa_be_a64_dproc2_word(1577074688, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("v-sha256h2")):
+        return xa_be_a64_dproc2_word(1577078784, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("v-sha256su0")):
+        return xa_be_a64_dproc2_word(1579689984, a1, a2, 0)
+    elif al_equal(__xar_case_k, sym("v-sha256su1")):
+        return xa_be_a64_dproc2_word(1577082880, a1, a2, a3)
     else:
         raise RuntimeError(("Unknown AArch64 opcode: " + str(op)))
 

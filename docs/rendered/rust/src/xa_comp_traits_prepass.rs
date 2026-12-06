@@ -2802,8 +2802,7 @@ pub fn xa_shake_mod_opts(mod_: Val, force_2: Val, include_std_roots: Val) -> Val
             None
         };
         let tfn = xa_cmod_trace_fn(mod_);
-        let stds1 = (if ((!tfn.is_none()) && (tfn.len() > 0)) { cons("xa-std-json-str", stds0) } else { stds0 });
-        let stds = xa_append_fast(xa_tgx_keep(mod_), stds1);
+        let stds = (if ((!tfn.is_none()) && (tfn.len() > 0)) { cons("xa-std-json-str", stds0) } else { stds0 });
         let r0 = xa_shake_seed_names(stds, funs, None, None);
         let roots = exps;
         if roots.is_none() {

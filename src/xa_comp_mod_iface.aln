@@ -144,7 +144,7 @@
          (mod0b (if (or no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
          (mod0 (xa-cmod-upd mod0b :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
-         (mod1a (xa-xif-scan-unit mforms objid (xa-tgx-ext-items ifitems) ifm privmap mod0e))
+         (mod1a (xa-xif-scan-unit mforms objid ifitems ifm privmap mod0e))
          (mod1 (xa-rstl-lower-cmod
                  (if (not (null (xa-sb-get "xa-std-proper-list-p" (xa-cmod-xcmfuns mod1a))))
                    mod1a
@@ -161,7 +161,7 @@
                       extalist
                       (cons (cons "xa-std-proper-list-p" 1) extalist)))
          (alias-metas (xa-append-fast ifm (xa-ta-own-metas mforms ifm)))
-         (mv-ret-map (xa-xao-a64-mv-ret-map (xa-tgx-ext-items ifitems) alias-metas (map)))
+         (mv-ret-map (xa-xao-a64-mv-ret-map ifitems alias-metas (map)))
          (ext-sigs (xa-xao-a64-ext-sigs-loop extalist1 local-set mv-ret-map (map)))
          (fn-lbl-map-ext (xa-xao-a64-ext-lbls-loop extalist1 local-set (map)))
          (top-fn (xa-air-pick-top-fn-pfx (xa-cmod-xcmfuns mod1ty) fn-lbl-map-ext (cat "xa_top_" objid) 0))
@@ -774,12 +774,9 @@
        (let* ((sp (xa-xif-strip-params params nil))
               (pts (xa-xif-param-raw-types sp nil))
               (rawtypes (if hasret (cons rawret pts) pts))
-              ;; A Wave-T9C impl helper keeps its capability spec too: no source scan sees the lowered name, so the
-              ;; linker reads a caller's extern mask for it from this stub (`xal-xif-seed-impl-caps`).
               (keep-cap (and hascap
                              (or (and isgenfn (xa-xif-hdr-has-effvar-p (cdr hdr)))
-                                 (xa-xif-raw-has-fn-eff-p rawtypes)
-                                 (xa-trm-impl-fn-p fname))))
+                                 (xa-xif-raw-has-fn-eff-p rawtypes))))
               (stub (cond
                       ((and hasret keep-cap) (list 'def sthdr sp '-> rawret rawcap nil))
                       (hasret (list 'def sthdr sp '-> rawret nil))
@@ -922,13 +919,13 @@
     f))
 
 ;; Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
-(def xa-xao-iface (forms0) (!jit !try)
+(def xa-xao-iface (forms0) !jit
   (xa-xao-iface-core forms0 nil nil t nil))
 
 ;; Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
 ;; unit's own compile will see, so its struct/data metas use cross-unit aliases, type names and the linker's ADT
 ;; tag-base pins exactly as compiled. Pins alone (no sibling metas) repeat the isolated, provisional derivation.
-(def xa-xao-iface-with (forms0 extforms) (!jit !try)
+(def xa-xao-iface-with (forms0 extforms) !jit
   (let* ((_shape (if (or (null extforms) (and (pairp extforms) (null (cdr extforms)))) t (error "Malformed XAO extforms")))
          (items (if (pairp extforms) (car extforms) nil))
          (_ok (xa-xao-chk-ifitems items))
@@ -966,7 +963,7 @@
 
 ;; Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
 ;; and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
-(def xa-xao-iface-core (forms0 ifm pins partial xme-p) (!jit !try)
+(def xa-xao-iface-core (forms0 ifm pins partial xme-p) !jit
   (let* ((tp0 (if xme-p (xa-mod-xao-privmeta forms0) (cons forms0 nil)))
          (forms0b (car tp0))
          (_pgchk (xa-umac-chk-progn-defmacro-loop (xa-umac-tag-forms forms0b nil nil)))
@@ -1009,23 +1006,19 @@
          (impl-defs0 (xa-xif-pick (xa-trm-lower-impls mforms nil) (list "def" "defun") nil))
          (impl-defs (if (null privmap) impl-defs0 (car (xa-mod-filter-pub-defs impl-defs0 privmap nil nil))))
          (udefs (if (null impl-defs) udefs0 (xa-append-fast udefs0 impl-defs)))
-         ;; Wave-T14: the templates its public constrained generics reach, for callers in sibling units.
-         (tgen (xa-tgx-iface-records forms0b ifm pins privmap partial))
-         (sig-types (if (null privmap) nil (xa-xif-collect-type-syms (list tgen) (xa-xif-udefs-sig-types udefs nil))))
+         (sig-types (if (null privmap) nil (xa-xif-udefs-sig-types udefs nil)))
          (pub-metas (xa-mod-filter-pub-metas (xa-append-fast tmetas sdmetas) privmap gpub-set gpub-keys sig-types nil))
          ;; Wave-T9C: a unit that declares a `trait` or provides an `impl` publishes one metadata record for
          ;; each, so a sibling unit's compile seeds its trait table (`xa-tr-seed-ctx`) and resolves trait-method
          ;; calls and constrained generics exactly as a whole-program build does, and so the linker sees one
          ;; owner per trait and per `(trait, type)` impl.
          (metas (xa-append-fast mod-metas
-                  (xa-append-fast pub-metas
-                    (xa-append-fast (xa-xif-pub-trait-metas (xa-tr-metas mforms) privmap sig-types nil) tgen))))
+                  (xa-append-fast pub-metas (xa-xif-pub-trait-metas (xa-tr-metas mforms) privmap sig-types nil))))
          (r1 (xa-xif-sig-lines (reverse udefs) stypes nil nil nil))
          (r2 (xa-xif-sig-lines (reverse gdefs) stypes t (cdr r1) (car r1)))
          ;; Trait names, trait method names and impl trait/type names are triggers too: mentioning any of them in
          ;; a sibling unit requires this module's interface (top-level forms only, as module blocks are expanded).
-         (trigs0 (xa-tgx-trigger-names tgen
-                   (xa-trm-form-triggers mforms (xa-xif-def-triggers gdefs (xa-xif-meta-triggers pub-metas nil)))))
+         (trigs0 (xa-trm-form-triggers mforms (xa-xif-def-triggers gdefs (xa-xif-meta-triggers pub-metas nil))))
          (mtrig (xa-xif-mod-triggers forms0b nil trigs0))
          (trigs (xa-xif-slash-mod-triggers trigs0 (car mtrig) (cdr mtrig)))
          (tline (xa-join-rev (cons "\n" (xa-xif-join-names trigs (list "T")))))
@@ -1040,15 +1033,13 @@
     (equal (string-downcase (str (car it))) kind)))
 
 ;; Extract the list of raw `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` forms from XIF interface items (the
-;; linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`, Wave-T14 templates to `xa-tgx-pick-items`).
+;; linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`).
 (def xa-xif-pick-item-metas (items acc)
   (if (null items)
     (reverse acc)
     (let ((it (car items)))
       (xa-xif-pick-item-metas (cdr items)
-        (if (and (xa-xif-item-kind-p it "xif-meta") (not (xa-xif-dbase-pin-item-p it)) (not (xa-tgx-meta-p (nth 1 it))))
-          (cons (nth 1 it) acc)
-          acc)))))
+        (if (and (xa-xif-item-kind-p it "xif-meta") (not (xa-xif-dbase-pin-item-p it))) (cons (nth 1 it) acc) acc)))))
 
 ;; Check whether an interface item is a linker `(xif-meta (__xa_data_base ...))` ADT tag-base pin.
 (def xa-xif-dbase-pin-item-p (it)
@@ -1276,11 +1267,8 @@
   (let* ((_pchk (xa-check-pure-syntax forms))
          (_nchk (xa-mod-chk-nested-modimp forms))
          (mforms (if (xa-mod-has-forms-p forms) (xa-expand-modules-if forms ifm) forms))
-         (xr (xa-expand-macros-seeded-x mforms (xa-append-fast ifm (xa-xif-pick-dbase-pins items nil))
-               (xa-tgx-pick-items items nil) privmap t))
-         ;; Wave-T14: the private functions this unit's published templates call become linkable symbols.
-         (linked (cdr xr))
-         (xforms (xa-tgx-globalize (xa-mod-localize-priv-defs (car xr) privmap nil) (xa-tgx-union (nth 1 linked) nil) nil))
+         (xforms0 (xa-expand-macros-seeded mforms (xa-append-fast ifm (xa-xif-pick-dbase-pins items nil))))
+         (xforms (xa-mod-localize-priv-defs xforms0 privmap nil))
          (_rsv (if (equal objid "std_") t (xa-xao-chk-reserved-defs xforms)))
          (alias-metas (xa-append-fast ifm (xa-ta-own-metas mforms ifm))))
     (->> mod
@@ -1288,8 +1276,7 @@
       (xa-xif-pre-mark-gen items alias-metas)
       (xa-scan-pre-metas xforms)
       (xa-scan-top-raw xforms)
-      (xa-xif-apply-sigs-loop items alias-metas)
-      (xa-tgx-mark-mod linked))))
+      (xa-xif-apply-sigs-loop items alias-metas))))
 
 ;; Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
 (def xa-uxd-ws-p ((ch i64)) -> bool

@@ -898,6 +898,8 @@
   (case op
     (v-fmla (xa-be-a64-dproc2-word (fxor 237030400 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
     (v-fcmeq (xa-be-a64-dproc2-word (fxor 237036544 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
+    (v-cmgt (xa-be-a64-dproc2-word (fxor 236991488 (xa-be-a64-v-arr-bits a1 t)) a2 a3 a4))
+    (v-fcmgt (xa-be-a64-dproc2-word (fxor 782296064 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
     (v-orr
      (xa-be-a64-dproc2-word
        (fxor 245373952 (case a1 (b8 0) (b16 1073741824) (else (error "Invalid AArch64 NEON orr arrangement"))))
@@ -962,6 +964,17 @@
     ;; Scalar FP fused multiply-subtract: (fmsub-{d,s} rd rn rm ra) computes ra - rn * rm.
     (fmsub-d (xa-be-a64-dproc3-word 524320768 a1 a2 a3 a4))
     (fmsub-s (xa-be-a64-dproc3-word 520126464 a1 a2 a3 a4))
+    ;; ARMv8.0 optional / ARMv8.1 mandatory CRC32C: (crc32c{b,h,w,x} rd rn rm) computes crc32c(wn, wm/xm) -> wd.
+    (crc32cb (xa-be-a64-dproc2-word 448811008 a1 a2 a3))
+    (crc32ch (xa-be-a64-dproc2-word 448812032 a1 a2 a3))
+    (crc32cw (xa-be-a64-dproc2-word 448813056 a1 a2 a3))
+    (crc32cx (xa-be-a64-dproc2-word 2596297728 a1 a2 a3))
+    ;; ARMv8 SHA-256 & 128-bit byte-swap within 32-bit lanes (REV32 Vd.16B, Vn.16B).
+    (v-rev32 (xa-be-a64-dproc2-word 1847592960 a1 a2 0))
+    (v-sha256h (xa-be-a64-dproc2-word 1577074688 a1 a2 a3))
+    (v-sha256h2 (xa-be-a64-dproc2-word 1577078784 a1 a2 a3))
+    (v-sha256su0 (xa-be-a64-dproc2-word 1579689984 a1 a2 0))
+    (v-sha256su1 (xa-be-a64-dproc2-word 1577082880 a1 a2 a3))
     (else (error (cat "Unknown AArch64 opcode: " (str op))))))
 
 ;;; Smart AArch64 instruction emitter helpers (imm64, bitmask, add/sub-off, load/store-off)

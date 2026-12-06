@@ -1512,8 +1512,7 @@ pub fn xal_pack_phdr_align(flags: i64, off: i64, vaddr: i64, filesz: i64, memsz:
     )
 }
 
-/// Register packed definitions into the symbol map, preserving wire order and offset diagnostics; a COMDAT template
-/// instance keeps its first definition (`xal-check-dup-syms` already verified every duplicate agrees).
+/// Register packed definitions into the symbol map, preserving wire order and offset diagnostics.
 pub fn xal_reg_defs_loop(defs_bin: String, pos: i64, n: i64, base_va: i64, sec_len: i64, obj_id: String, kind: String, sym_va: XalIntmap) -> Vec<Val> {
     if (pos >= n) {
         vec![sym_va, None]
@@ -1534,11 +1533,7 @@ pub fn xal_reg_defs_loop(defs_bin: String, pos: i64, n: i64, base_va: i64, sec_l
                     bytes_concat(vec!["Object ", obj_id, ": ", kind, " ", sym_2, " offset ", def_off.to_string(), " out of range"])
                 ]
             } else {
-                xal_reg_defs_loop(defs_bin, s1, n, base_va, sec_len, obj_id, kind, if (al_truthy(&(xal_comdat_sym_p(sym_2))) && sym_va.contains_key(sym_2)) {
-                    sym_va
-                } else {
-                    map_put(sym_va, sym_2, al_wrap((base_va + def_off)))
-                })
+                xal_reg_defs_loop(defs_bin, s1, n, base_va, sec_len, obj_id, kind, map_put(sym_va, sym_2, al_wrap((base_va + def_off))))
             }
         }
     }
@@ -2311,8 +2306,7 @@ pub fn xal_has_xclo_sym(syms: XalStrlist) -> bool {
     }
 }
 
-/// Scan xclo-defs-bin in forward object order (last-defun-wins, except first-wins for a COMDAT template instance),
-/// inserting ONLY syms needed in need-map!
+/// Scan xclo-defs-bin in forward object order (last-defun-wins), inserting ONLY syms needed in need-map!
 pub fn xal_scan_xclo_defs_loop(xbin: String, pos: i64, n: i64, cva: i64, cdata_len: i64, need_map: XalStrset, sym_va: XalIntmap) -> XalIntmap {
     if (pos >= n) {
         sym_va
@@ -2324,8 +2318,7 @@ pub fn xal_scan_xclo_defs_loop(xbin: String, pos: i64, n: i64, cva: i64, cdata_l
         let s1 = al_wrap((s0 + slen));
         if ((off < 0) || (al_wrap((off + 16)) > cdata_len)) {
             panic!("{}", "xclo def offset out of range");
-        } else if (al_truthy(&(need_map.get(sym_2))) &&
-            (!(al_truthy(&(xal_comdat_sym_p(sym_2))) && sym_va.contains_key(sym_2)))) {
+        } else if al_truthy(&(need_map.get(sym_2))) {
             xal_scan_xclo_defs_loop(xbin, s1, n, cva, cdata_len, need_map, map_put(sym_va, sym_2, al_wrap((cva + off))))
         } else {
             xal_scan_xclo_defs_loop(xbin, s1, n, cva, cdata_len, need_map, sym_va)
@@ -3309,13 +3302,9 @@ pub fn xal_parse_rel_sym(sym_2: String) -> Val {
 }
 
 /// Verify one candidate function name against global UNIQ_EXPORT masks and the caller's UNIQ_CHECKED set.
-pub fn xal_check_one_uniq(kind: Symbol, fn_: String, oi: i64, obj_uchk: XalIntmap, all_uexp: XalOwnermaskmap, own_uexp: XalIntmap) -> Val {
+pub fn xal_check_one_uniq(kind: Symbol, fn_: String, oi: i64, obj_uchk: XalIntmap, all_uexp: XalOwnermaskmap) -> Val {
     let exp = all_uexp.get(fn_);
     if exp.is_none() {
-        None
-    } else if ((string_find(fn_, "__xat_", 0) >= 0) &&
-        own_uexp.contains_key(fn_) &&
-        (!(al_eq(kind, sym("clo"))))) {
         None
     } else if al_eq(kind, sym("clo")) {
         concat("Link error: !unique function ", fn_, " cannot escape as closure across .xao2")
@@ -3333,31 +3322,27 @@ pub fn xal_check_one_uniq(kind: Symbol, fn_: String, oi: i64, obj_uchk: XalIntma
 }
 
 /// Enforce that no !unique function escapes as a cross-unit closure and that every cross-unit caller matches UNIQ_EXPORT.
-pub fn xal_check_obj_uniq_rels(rbin: String, pos: i64, n: i64, oi: i64, obj_uchk: XalIntmap, all_uexp: XalOwnermaskmap, own_uexp: XalIntmap) -> Val {
+pub fn xal_check_obj_uniq_rels(rbin: String, pos: i64, n: i64, oi: i64, obj_uchk: XalIntmap, all_uexp: XalOwnermaskmap) -> Val {
     if (pos >= n) {
         None
     } else {
         let (sym_2, npos) = xal_read_str_at(rbin, pos);
         let parsed = xal_parse_rel_sym(sym_2);
         if parsed.is_none() {
-            xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp, own_uexp)
+            xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
         } else {
             let kind = al_at(parsed, 0);
             let raw = al_at(parsed, 1);
             let alt = al_at(parsed, 2);
-            let e1 = xal_check_one_uniq(kind, raw, oi, obj_uchk, all_uexp, own_uexp);
+            let e1 = xal_check_one_uniq(kind, raw, oi, obj_uchk, all_uexp);
             if al_truthy(&(e1)) {
                 e1
             } else {
-                let e2 = if al_truthy(&(alt)) {
-                    xal_check_one_uniq(kind, alt, oi, obj_uchk, all_uexp, own_uexp)
-                } else {
-                    None
-                };
+                let e2 = (if al_truthy(&(alt)) { xal_check_one_uniq(kind, alt, oi, obj_uchk, all_uexp) } else { None });
                 if al_truthy(&(e2)) {
                     e2
                 } else {
-                    xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp, own_uexp)
+                    xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
                 }
             }
         }
@@ -3378,7 +3363,7 @@ pub fn xal_verify_uniq_links_loop(iobjs: Vec<XalIdxobjpair>, all_uexp: XalOwnerm
             xal_verify_uniq_links_loop(tail(iobjs), all_uexp)
         } else {
             let obj_uchk = xal_unpack_u64_map(al_at(obj, 17));
-            let err = xal_check_obj_uniq_rels(rbin, 0, rlen, oi, obj_uchk, all_uexp, xal_unpack_u64_map(al_at(obj, 16)));
+            let err = xal_check_obj_uniq_rels(rbin, 0, rlen, oi, obj_uchk, all_uexp);
             if al_truthy(&(err)) {
                 err
             } else {
@@ -3426,14 +3411,12 @@ pub fn xal_collect_cap_info(iobjs: Vec<XalIdxobjpair>, all_cexp: XalUniqownermas
 /// direct call (the callee flags any escape of it), so it needs neither EFF_ESCAPE nor !dyn, exactly as in a
 /// whole-program build. An effectful closure taken without a CAP_CHECKED entry or EFF_ESCAPE flag is an unaccounted
 /// escape and fails closed.
-pub fn xal_check_one_cap(kind: Symbol, fn_: String, oi: i64, obj_ee: bool, obj_cchk: XalIntmap, all_cexp: XalOwnermaskmap, own_cexp: XalIntmap) -> Val {
+pub fn xal_check_one_cap(kind: Symbol, fn_: String, oi: i64, obj_ee: bool, obj_cchk: XalIntmap, all_cexp: XalOwnermaskmap) -> Val {
     let exp = all_cexp.get(fn_);
     let raw = obj_cchk.get(fn_);
     if ((!raw.is_none()) && (!al_truthy(&(xal_cchk_mask_valid_p(raw))))) {
         concat("Link error: invalid CAP_CHECKED mask for ", fn_)
     } else if (exp.is_none() || (head(exp) == oi)) {
-        None
-    } else if ((string_find(fn_, "__xat_", 0) >= 0) && own_cexp.contains_key(fn_)) {
         None
     } else {
         let cmask = tail(exp);
@@ -3449,31 +3432,31 @@ pub fn xal_check_one_cap(kind: Symbol, fn_: String, oi: i64, obj_ee: bool, obj_c
 }
 
 /// Verify cross-unit capability masks and reject effectful closure escapes without !dyn.
-pub fn xal_check_obj_cap_rels(rbin: String, pos: i64, n: i64, oi: i64, obj_ee: bool, obj_cchk: XalIntmap, all_cexp: XalOwnermaskmap, own_cexp: XalIntmap) -> Val {
+pub fn xal_check_obj_cap_rels(rbin: String, pos: i64, n: i64, oi: i64, obj_ee: bool, obj_cchk: XalIntmap, all_cexp: XalOwnermaskmap) -> Val {
     if (pos >= n) {
         None
     } else {
         let (sym_2, npos) = xal_read_str_at(rbin, pos);
         let parsed = xal_parse_rel_sym(sym_2);
         if parsed.is_none() {
-            xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp, own_cexp)
+            xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
         } else {
             let kind = al_at(parsed, 0);
             let raw = al_at(parsed, 1);
             let alt = al_at(parsed, 2);
-            let e1 = xal_check_one_cap(kind, raw, oi, obj_ee, obj_cchk, all_cexp, own_cexp);
+            let e1 = xal_check_one_cap(kind, raw, oi, obj_ee, obj_cchk, all_cexp);
             if al_truthy(&(e1)) {
                 e1
             } else {
                 let e2 = if al_truthy(&(alt)) {
-                    xal_check_one_cap(kind, alt, oi, obj_ee, obj_cchk, all_cexp, own_cexp)
+                    xal_check_one_cap(kind, alt, oi, obj_ee, obj_cchk, all_cexp)
                 } else {
                     None
                 };
                 if al_truthy(&(e2)) {
                     e2
                 } else {
-                    xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp, own_cexp)
+                    xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
                 }
             }
         }
@@ -3495,7 +3478,7 @@ pub fn xal_verify_cap_links_loop(iobjs: Vec<XalIdxobjpair>, all_cexp: XalOwnerma
         } else {
             let obj_ee = al_at(obj, 20);
             let obj_cchk = xal_unpack_u64_map(al_at(obj, 19));
-            let err = xal_check_obj_cap_rels(rbin, 0, rlen, oi, obj_ee, obj_cchk, all_cexp, xal_unpack_u64_map(al_at(obj, 18)));
+            let err = xal_check_obj_cap_rels(rbin, 0, rlen, oi, obj_ee, obj_cchk, all_cexp);
             if al_truthy(&(err)) {
                 err
             } else {
@@ -3539,12 +3522,7 @@ pub fn xal_link_xao_objects_with_thresh_staged(objs: XalVeclist, out_elf: String
             None,
             (bind_ok(is_a64(arch_err), xal_detect_arch(objs)))(
                 iobjs(xal_idx_list(objs, 0, None)),
-                fail_if(
-                    al_or(
-                        xal_check_dup_syms(iobjs),
-                        || al_or(xal_verify_uniq_links(iobjs), || xal_verify_cap_links(iobjs))
-                    )
-                ),
+                fail_if(al_or(xal_verify_uniq_links(iobjs), || xal_verify_cap_links(iobjs))),
                 tlay(xal_p1_layout_text(iobjs, is_a64, veneer_thresh)),
                 fail_if(al_at(tlay, 12)),
                 toffs_map(al_at(tlay, 0)),

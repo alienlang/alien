@@ -909,7 +909,7 @@ pub fn xa_obj_a64_jit_syms(uses_jit_p: Val, rt_lbl_map: Val, tramp_ir: Val, rt_i
 
 /// Compile AArch64 user/runtime IR and validate label/extern invariants, returning (code data bss-sz gdefs bss-lbls)
 /// so `lmod`, `cmod`, `u-irs`, and `rt-irs` become unreachable before object assembly and serialization.
-pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val) -> Val {
+pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, minos: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val) -> Val {
     let apple_p = xa_tgt_apple_p(tgt_desc);
     let bclo_tbl = xa_air_rt_bclo_table();
     let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0);
@@ -968,9 +968,9 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
     let udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_pooled(modf), None);
     let udata = (if al_truthy(&(sa_p)) { xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) } else { udata0 });
     let rt_data_pal = xa_be_a64_rt_data_pal(apple_p);
-    let jit_syms = xa_obj_a64_jit_syms(uses_jit_p, rt_lbl_map, tramp_ir, rt_irs, xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs, None), rt_data_pal));
+    let jit_syms = xa_obj_a64_jit_syms(uses_jit_p, rt_lbl_map, tramp_ir, rt_irs, xa_append_fast(xa_be_a64_rt_data_for_opts_tgt(bclo_refs, None, tgt_desc, minos), rt_data_pal));
     let rt_split = xa_rt_bss_split(
-        xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs, jit_syms), rt_data_pal),
+        xa_append_fast(xa_be_a64_rt_data_for_opts_tgt(bclo_refs, jit_syms, tgt_desc, minos), rt_data_pal),
         sym("lbl"),
         sym("zeros")
     );
@@ -1003,7 +1003,7 @@ pub fn xa_obj_a64_build_bundle(ir: Val, lib_p: Val, lib_pfx: Val, minos: Val, sd
 
 /// Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, minos: Val, sdk: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val) -> Val {
-    let bundle = xa_obj_a64_build_bundle(xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes), lib_p, lib_pfx, minos, sdk, exts, tgt_desc);
+    let bundle = xa_obj_a64_build_bundle(xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, exps, exts, tgt_desc, nursery_bytes), lib_p, lib_pfx, minos, sdk, exts, tgt_desc);
     if al_truthy(&(xa_tgt_apple_p(tgt_desc))) {
         xa_obj_macho_emit(bundle)
     } else {

@@ -1,7 +1,7 @@
 % [Alien pure view (erlang) | 165 fns, 0 structs | 21 effectful]
 % effects: spawn=2, pmap=2
 -module(alien_mod).
--export([xal_is_lisp_ws/1, xal_is_lisp_delim/1, xal_skip_lisp_str/3, xal_skip_bar_sym/3, xal_bar_name/1, xal_scan_lisp_atom/4, xal_cap_name_mask/1, xal_cap_tok_mask/1, xal_put_nonzero_mask/3, xal_rec_defun/7, xal_finalize_mod_defs_loop/8, xal_mdefs_raw_map/2, xal_flush_mod_refs_loop/3, xal_flush_mod_refs/1, xal_rec_form_def/9, xal_push_decl_tok/2, xal_push_mask_decls_loop/4, xal_decl_start/2, xal_finish_scan_decls/3, xal_scan_in_hdr_p/1, xal_scan_loop/14, xal_skip_shebang/2, xal_scan_sigs/1, xal_pack_top_ord_loop/2, xal_pack_ext_cands_loop/6, xal_pack_pruned_refs_loop/6, xal_pack_imports_loop/3, xal_sig_scanner_ver/0, xal_sig_entry_hash/1, xal_scan_summary/4, xal_enc_sig_entries/3, xal_save_sig_cache/3, xal_dec_sig_entries/5, xal_load_sig_cache/2, xal_fmt_extern_items/2, xal_format_externs/1, xal_read_manifest_loop/5, xal_dup_def_name/1, xal_dup_scan_files/3, xal_dup_parse/1, xal_dup_extract_defs/2, xal_dup_skip_str/3, xal_dup_skip_bar/3, xal_dup_fast_loop/8, xal_dup_defs_for_src/1, xal_dup_worker_loop/1, xal_spawn_dup_workers/3, xal_dup_pool_loop/4, xal_dup_merge_one/4, xal_dup_merge_all/5, xal_dup_scan_srcs_seq/5, xal_manifest_dup_err_with_srcs/3, xal_manifest_dup_err_par/2, xal_read_manifest/1, xal_pack_ehdr_arch/2, xal_pack_phdr_align/6, xal_reg_defs_loop/8, xal_reg_defs/5, xal_idx_list/3, xal_detect_arch_loop/3, xal_detect_arch/1, xal_collect_top_syms/3, xal_p1_text/9, xal_p1_text_start/3, xal_a64_add_veneer/4, xal_a64_outside_thresh/2, xal_a64_text_vas_loop/5, xal_a64_scan_obj_rels/9, xal_a64_scan_objs/7, xal_a64_scan_inits/7, xal_collect_a64_veneers/7, xal_map_fx_keys_eq/3, xal_map_fx_eq/2, xal_p1_layout_a64_loop/4, xal_p1_layout_text/3, xal_p1_cdata_loop/5, xal_p1_cdata/5, xal_p1_gmdata_loop/8, xal_p1_gmdata_start/5, xal_read_exp_va_or_sym/5, xal_collect_exps_obj/9, xal_exports_term_bytes/1, xal_collect_exps_all/8, xal_collect_exps_fast/3, xal_read_btbl_va_or_sym/5, xal_obj_barrier_va/5, xal_collect_btbl_bin/8, xal_collect_btbl_exp_fallback/7, xal_collect_btbl_all/8, xal_collect_btbl_fast/5, xal_resolve_obj_syms_loop/8, xal_resolve_obj/4, xal_resolve_all_objs_loop/6, xal_resolve_all_objs/2, xal_has_xclo_sym/1, xal_scan_xclo_defs_loop/7, xal_resolve_lazy_xclo/4, xal_reresolve_missed_objs/5, xal_check_sym_list/4, xal_collect_ext_exp_obj/7, xal_collect_ext_exp_all/5, xal_build_exps_slow_obj/10, xal_build_exps_slow_all/9, xal_build_exps_slow/5, xal_collect_ext_btbl_bin/7, xal_collect_ext_btbl_all/5, xal_build_btbl_slow_bin/8, xal_build_btbl_slow_exp/8, xal_build_btbl_slow_all/9, xal_build_btbl_slow/5, xal_take_n/3, xal_format_missing/1, xal_resolve_target/3, xal_patch_text_loop/12, xal_patch_text_a64_loop/14, xal_patch_cdata_loop/10, xal_patch_job_text/9, xal_exec_patch_job/1, xal_patch_worker_loop/1, xal_patch_pool_loop/4, xal_patch_seq_loop/2, xal_spawn_patch_workers/3, xal_sum_patch_work/2, xal_run_patch_jobs/2, xal_build_patch_jobs/9, xal_emit_texts_patched/7, xal_emit_init_calls/4, xal_emit_init_calls_a64/6, xal_emit_a64_veneers/3, xal_emit_cdatas_patched/4, xal_emit_gmdatas/5, xal_count_rels_loop/3, xal_collect_all_uexp_bin/5, xal_collect_all_uexp/2, xal_opt_strip_u/1, xal_parse_rel_sym/1, xal_check_one_uniq/6, xal_check_obj_uniq_rels/7, xal_verify_uniq_links_loop/2, xal_verify_uniq_links/1, xal_collect_cap_info/4, xal_check_one_cap/7, xal_check_obj_cap_rels/8, xal_verify_cap_links_loop/2, xal_verify_cap_links/1, xal_link_xao_objects_with_thresh_staged/6, xal_link_xao_objects_with_thresh/5, xal_link_xao_objects_staged/5, xal_link_xao_objects/4, xal_link_emit_elf64/1]).
+-export([xal_is_lisp_ws/1, xal_is_lisp_delim/1, xal_skip_lisp_str/3, xal_skip_bar_sym/3, xal_bar_name/1, xal_scan_lisp_atom/4, xal_cap_name_mask/1, xal_cap_tok_mask/1, xal_put_nonzero_mask/3, xal_rec_defun/7, xal_finalize_mod_defs_loop/8, xal_mdefs_raw_map/2, xal_flush_mod_refs_loop/3, xal_flush_mod_refs/1, xal_rec_form_def/9, xal_push_decl_tok/2, xal_push_mask_decls_loop/4, xal_decl_start/2, xal_finish_scan_decls/3, xal_scan_in_hdr_p/1, xal_scan_loop/14, xal_skip_shebang/2, xal_scan_sigs/1, xal_pack_top_ord_loop/2, xal_pack_ext_cands_loop/6, xal_pack_pruned_refs_loop/6, xal_pack_imports_loop/3, xal_sig_scanner_ver/0, xal_sig_entry_hash/1, xal_scan_summary/4, xal_enc_sig_entries/3, xal_save_sig_cache/3, xal_dec_sig_entries/5, xal_load_sig_cache/2, xal_fmt_extern_items/2, xal_format_externs/1, xal_read_manifest_loop/5, xal_dup_def_name/1, xal_dup_scan_files/3, xal_dup_parse/1, xal_dup_extract_defs/2, xal_dup_skip_str/3, xal_dup_skip_bar/3, xal_dup_fast_loop/8, xal_dup_defs_for_src/1, xal_dup_worker_loop/1, xal_spawn_dup_workers/3, xal_dup_pool_loop/4, xal_dup_merge_one/4, xal_dup_merge_all/5, xal_dup_scan_srcs_seq/5, xal_manifest_dup_err_with_srcs/3, xal_manifest_dup_err_par/2, xal_read_manifest/1, xal_pack_ehdr_arch/2, xal_pack_phdr_align/6, xal_reg_defs_loop/8, xal_reg_defs/5, xal_idx_list/3, xal_detect_arch_loop/3, xal_detect_arch/1, xal_collect_top_syms/3, xal_p1_text/9, xal_p1_text_start/3, xal_a64_add_veneer/4, xal_a64_outside_thresh/2, xal_a64_text_vas_loop/5, xal_a64_scan_obj_rels/9, xal_a64_scan_objs/7, xal_a64_scan_inits/7, xal_collect_a64_veneers/7, xal_map_fx_keys_eq/3, xal_map_fx_eq/2, xal_p1_layout_a64_loop/4, xal_p1_layout_text/3, xal_p1_cdata_loop/5, xal_p1_cdata/5, xal_p1_gmdata_loop/8, xal_p1_gmdata_start/5, xal_read_exp_va_or_sym/5, xal_collect_exps_obj/9, xal_exports_term_bytes/1, xal_collect_exps_all/8, xal_collect_exps_fast/3, xal_read_btbl_va_or_sym/5, xal_obj_barrier_va/5, xal_collect_btbl_bin/8, xal_collect_btbl_exp_fallback/7, xal_collect_btbl_all/8, xal_collect_btbl_fast/5, xal_resolve_obj_syms_loop/8, xal_resolve_obj/4, xal_resolve_all_objs_loop/6, xal_resolve_all_objs/2, xal_has_xclo_sym/1, xal_scan_xclo_defs_loop/7, xal_resolve_lazy_xclo/4, xal_reresolve_missed_objs/5, xal_check_sym_list/4, xal_collect_ext_exp_obj/7, xal_collect_ext_exp_all/5, xal_build_exps_slow_obj/10, xal_build_exps_slow_all/9, xal_build_exps_slow/5, xal_collect_ext_btbl_bin/7, xal_collect_ext_btbl_all/5, xal_build_btbl_slow_bin/8, xal_build_btbl_slow_exp/8, xal_build_btbl_slow_all/9, xal_build_btbl_slow/5, xal_take_n/3, xal_format_missing/1, xal_resolve_target/3, xal_patch_text_loop/12, xal_patch_text_a64_loop/14, xal_patch_cdata_loop/10, xal_patch_job_text/9, xal_exec_patch_job/1, xal_patch_worker_loop/1, xal_patch_pool_loop/4, xal_patch_seq_loop/2, xal_spawn_patch_workers/3, xal_sum_patch_work/2, xal_run_patch_jobs/2, xal_build_patch_jobs/9, xal_emit_texts_patched/7, xal_emit_init_calls/4, xal_emit_init_calls_a64/6, xal_emit_a64_veneers/3, xal_emit_cdatas_patched/4, xal_emit_gmdatas/5, xal_count_rels_loop/3, xal_collect_all_uexp_bin/5, xal_collect_all_uexp/2, xal_opt_strip_u/1, xal_parse_rel_sym/1, xal_check_one_uniq/5, xal_check_obj_uniq_rels/6, xal_verify_uniq_links_loop/2, xal_verify_uniq_links/1, xal_collect_cap_info/4, xal_check_one_cap/6, xal_check_obj_cap_rels/7, xal_verify_cap_links_loop/2, xal_verify_cap_links/1, xal_link_xao_objects_with_thresh_staged/6, xal_link_xao_objects_with_thresh/5, xal_link_xao_objects_staged/5, xal_link_xao_objects/4, xal_link_emit_elf64/1]).
 
 %% Check whether a byte is Lisp whitespace recognized by the signature scanner (matches parse-lisp).
 % -spec xal_is_lisp_ws(integer()) -> boolean().
@@ -2371,8 +2371,7 @@ xal_pack_phdr_align(Flags, Off, Vaddr, Filesz, Memsz, Palign) ->
         ]
     ).
 
-%% Register packed definitions into the symbol map, preserving wire order and offset diagnostics; a COMDAT template
-%% instance keeps its first definition (`xal-check-dup-syms` already verified every duplicate agrees).
+%% Register packed definitions into the symbol map, preserving wire order and offset diagnostics.
 % -spec xal_reg_defs_loop(string(), integer(), integer(), integer(), integer(), string(), string(), xal_intmap()) -> list().
 xal_reg_defs_loop(DefsBin, Pos, N, BaseVa, SecLen, ObjId, Kind, SymVa) ->
     case (Pos >= N) of
@@ -2402,10 +2401,7 @@ xal_reg_defs_loop(DefsBin, Pos, N, BaseVa, SecLen, ObjId, Kind, SymVa) ->
                                 SecLen,
                                 ObjId,
                                 Kind,
-                                case (al_truthy(xal_comdat_sym_p(Sym)) andalso maps:is_key(Sym, SymVa)) of
-                                    true -> SymVa;
-                                    false -> al_put(SymVa, Sym, al_wrap((BaseVa + DefOff)))
-                                end
+                                al_put(SymVa, Sym, al_wrap((BaseVa + DefOff)))
                             )
                     end
             end
@@ -3411,8 +3407,7 @@ xal_has_xclo_sym(Syms) ->
             end
     end.
 
-%% Scan xclo-defs-bin in forward object order (last-defun-wins, except first-wins for a COMDAT template instance),
-%% inserting ONLY syms needed in need-map!
+%% Scan xclo-defs-bin in forward object order (last-defun-wins), inserting ONLY syms needed in need-map!
 % -spec xal_scan_xclo_defs_loop(string(), integer(), integer(), integer(), integer(), xal_strset(), xal_intmap()) -> xal_intmap().
 xal_scan_xclo_defs_loop(Xbin, Pos, N, Cva, CdataLen, NeedMap, SymVa) ->
     case (Pos >= N) of
@@ -3425,8 +3420,7 @@ xal_scan_xclo_defs_loop(Xbin, Pos, N, Cva, CdataLen, NeedMap, SymVa) ->
             S1 = al_wrap((S0 + Slen)),
             case ((Off < 0) orelse (al_wrap((Off + 16)) > CdataLen)) of
                 true -> error("xclo def offset out of range");
-                false -> case (al_truthy(maps:get(Sym, NeedMap, nil)) andalso
-                    (not (al_truthy(xal_comdat_sym_p(Sym)) andalso maps:is_key(Sym, SymVa)))) of
+                false -> case al_truthy(maps:get(Sym, NeedMap, nil)) of
                     true -> xal_scan_xclo_defs_loop(
                         Xbin,
                         S1,
@@ -4653,55 +4647,50 @@ xal_parse_rel_sym(Sym) ->
     end.
 
 %% Verify one candidate function name against global UNIQ_EXPORT masks and the caller's UNIQ_CHECKED set.
-% -spec xal_check_one_uniq(atom(), string(), integer(), xal_intmap(), xal_ownermaskmap(), xal_intmap()) -> any().
-xal_check_one_uniq(Kind, Fn, Oi, ObjUchk, AllUexp, OwnUexp) ->
+% -spec xal_check_one_uniq(atom(), string(), integer(), xal_intmap(), xal_ownermaskmap()) -> any().
+xal_check_one_uniq(Kind, Fn, Oi, ObjUchk, AllUexp) ->
     Exp = maps:get(Fn, AllUexp, nil),
     case (Exp =:= nil orelse Exp =:= []) of
         true -> nil;
-        false -> case ((string_find(Fn, "__xat_", 0) >= 0) andalso
-            maps:is_key(Fn, OwnUexp) andalso
-            (not (Kind =:= clo))) of
-            true -> nil;
-            false -> case (Kind =:= clo) of
-                true -> ("Link error: !unique function " ++ Fn ++ " cannot escape as closure across .xao2");
-                false -> case (not (al_car(Exp) =:= Oi)) of
-                    true -> Want = al_cdr(Exp),
-                    Got = maps:get(Fn, ObjUchk, nil),
-                    case (al_truthy(Got) andalso (Got =:= Want)) of
-                        true -> nil;
-                        false -> ("Link error: cross-unit !unique contract mismatch for " ++ Fn)
-                    end;
-                    false -> nil
-                end
+        false -> case (Kind =:= clo) of
+            true -> ("Link error: !unique function " ++ Fn ++ " cannot escape as closure across .xao2");
+            false -> case (not (al_car(Exp) =:= Oi)) of
+                true -> Want = al_cdr(Exp),
+                Got = maps:get(Fn, ObjUchk, nil),
+                case (al_truthy(Got) andalso (Got =:= Want)) of
+                    true -> nil;
+                    false -> ("Link error: cross-unit !unique contract mismatch for " ++ Fn)
+                end;
+                false -> nil
             end
         end
     end.
 
 %% Enforce that no !unique function escapes as a cross-unit closure and that every cross-unit caller matches UNIQ_EXPORT.
-% -spec xal_check_obj_uniq_rels(string(), integer(), integer(), integer(), xal_intmap(), xal_ownermaskmap(), xal_intmap()) -> any().
-xal_check_obj_uniq_rels(Rbin, Pos, N, Oi, ObjUchk, AllUexp, OwnUexp) ->
+% -spec xal_check_obj_uniq_rels(string(), integer(), integer(), integer(), xal_intmap(), xal_ownermaskmap()) -> any().
+xal_check_obj_uniq_rels(Rbin, Pos, N, Oi, ObjUchk, AllUexp) ->
     case (Pos >= N) of
         true -> nil;
         false ->
             {values, Sym, Npos} = xal_read_str_at(Rbin, Pos),
             Parsed = xal_parse_rel_sym(Sym),
             case (Parsed =:= nil orelse Parsed =:= []) of
-                true -> xal_check_obj_uniq_rels(Rbin, Npos, N, Oi, ObjUchk, AllUexp, OwnUexp);
+                true -> xal_check_obj_uniq_rels(Rbin, Npos, N, Oi, ObjUchk, AllUexp);
                 false ->
                     Kind = al_at(Parsed, 0),
                     Raw = al_at(Parsed, 1),
                     Alt = al_at(Parsed, 2),
-                    E1 = xal_check_one_uniq(Kind, Raw, Oi, ObjUchk, AllUexp, OwnUexp),
+                    E1 = xal_check_one_uniq(Kind, Raw, Oi, ObjUchk, AllUexp),
                     case al_truthy(E1) of
                         true -> E1;
                         false ->
                             E2 = case al_truthy(Alt) of
-                                true -> xal_check_one_uniq(Kind, Alt, Oi, ObjUchk, AllUexp, OwnUexp);
+                                true -> xal_check_one_uniq(Kind, Alt, Oi, ObjUchk, AllUexp);
                                 false -> nil
                             end,
                             case al_truthy(E2) of
                                 true -> E2;
-                                false -> xal_check_obj_uniq_rels(Rbin, Npos, N, Oi, ObjUchk, AllUexp, OwnUexp)
+                                false -> xal_check_obj_uniq_rels(Rbin, Npos, N, Oi, ObjUchk, AllUexp)
                             end
                     end
             end
@@ -4722,7 +4711,7 @@ xal_verify_uniq_links_loop(Iobjs, AllUexp) ->
                 true -> xal_verify_uniq_links_loop(al_cdr(Iobjs), AllUexp);
                 false ->
                     ObjUchk = xal_unpack_u64_map(al_at(Obj, 17)),
-                    Err = xal_check_obj_uniq_rels(Rbin, 0, Rlen, Oi, ObjUchk, AllUexp, xal_unpack_u64_map(al_at(Obj, 16))),
+                    Err = xal_check_obj_uniq_rels(Rbin, 0, Rlen, Oi, ObjUchk, AllUexp),
                     case al_truthy(Err) of
                         true -> Err;
                         false -> xal_verify_uniq_links_loop(al_cdr(Iobjs), AllUexp)
@@ -4768,60 +4757,57 @@ xal_collect_cap_info(Iobjs, AllCexp, AnyEe, AnyPic) ->
 %% direct call (the callee flags any escape of it), so it needs neither EFF_ESCAPE nor !dyn, exactly as in a
 %% whole-program build. An effectful closure taken without a CAP_CHECKED entry or EFF_ESCAPE flag is an unaccounted
 %% escape and fails closed.
-% -spec xal_check_one_cap(atom(), string(), integer(), boolean(), xal_intmap(), xal_ownermaskmap(), xal_intmap()) -> any().
-xal_check_one_cap(Kind, Fn, Oi, ObjEe, ObjCchk, AllCexp, OwnCexp) ->
+% -spec xal_check_one_cap(atom(), string(), integer(), boolean(), xal_intmap(), xal_ownermaskmap()) -> any().
+xal_check_one_cap(Kind, Fn, Oi, ObjEe, ObjCchk, AllCexp) ->
     Exp = maps:get(Fn, AllCexp, nil),
     Raw = maps:get(Fn, ObjCchk, nil),
     case ((not (Raw =:= nil orelse Raw =:= [])) andalso (not al_truthy(xal_cchk_mask_valid_p(Raw)))) of
         true -> ("Link error: invalid CAP_CHECKED mask for " ++ Fn);
         false -> case ((Exp =:= nil orelse Exp =:= []) orelse (al_car(Exp) =:= Oi)) of
             true -> nil;
-            false -> case ((string_find(Fn, "__xat_", 0) >= 0) andalso maps:is_key(Fn, OwnCexp)) of
+            false -> Cmask = al_cdr(Exp),
+            Got = case (Raw =:= nil orelse Raw =:= []) of
                 true -> nil;
-                false -> Cmask = al_cdr(Exp),
-                Got = case (Raw =:= nil orelse Raw =:= []) of
-                    true -> nil;
-                    false -> (Raw band 65535)
-                end,
-                case (Got =:= Cmask) of
-                    true -> nil;
-                    false -> case ((Kind =:= clo) andalso
-                        (Got =:= nil orelse Got =:= []) andalso
-                        (not al_truthy(ObjEe)) andalso
-                        (Cmask > 0)) of
-                        true -> ("Link error: effectful function " ++ Fn ++ " cannot escape as closure across .xao2 without !dyn");
-                        false -> ("Link error: cross-unit capability mismatch for " ++ Fn)
-                    end
+                false -> (Raw band 65535)
+            end,
+            case (Got =:= Cmask) of
+                true -> nil;
+                false -> case ((Kind =:= clo) andalso
+                    (Got =:= nil orelse Got =:= []) andalso
+                    (not al_truthy(ObjEe)) andalso
+                    (Cmask > 0)) of
+                    true -> ("Link error: effectful function " ++ Fn ++ " cannot escape as closure across .xao2 without !dyn");
+                    false -> ("Link error: cross-unit capability mismatch for " ++ Fn)
                 end
             end
         end
     end.
 
 %% Verify cross-unit capability masks and reject effectful closure escapes without !dyn.
-% -spec xal_check_obj_cap_rels(string(), integer(), integer(), integer(), boolean(), xal_intmap(), xal_ownermaskmap(), xal_intmap()) -> any().
-xal_check_obj_cap_rels(Rbin, Pos, N, Oi, ObjEe, ObjCchk, AllCexp, OwnCexp) ->
+% -spec xal_check_obj_cap_rels(string(), integer(), integer(), integer(), boolean(), xal_intmap(), xal_ownermaskmap()) -> any().
+xal_check_obj_cap_rels(Rbin, Pos, N, Oi, ObjEe, ObjCchk, AllCexp) ->
     case (Pos >= N) of
         true -> nil;
         false ->
             {values, Sym, Npos} = xal_read_str_at(Rbin, Pos),
             Parsed = xal_parse_rel_sym(Sym),
             case (Parsed =:= nil orelse Parsed =:= []) of
-                true -> xal_check_obj_cap_rels(Rbin, Npos, N, Oi, ObjEe, ObjCchk, AllCexp, OwnCexp);
+                true -> xal_check_obj_cap_rels(Rbin, Npos, N, Oi, ObjEe, ObjCchk, AllCexp);
                 false ->
                     Kind = al_at(Parsed, 0),
                     Raw = al_at(Parsed, 1),
                     Alt = al_at(Parsed, 2),
-                    E1 = xal_check_one_cap(Kind, Raw, Oi, ObjEe, ObjCchk, AllCexp, OwnCexp),
+                    E1 = xal_check_one_cap(Kind, Raw, Oi, ObjEe, ObjCchk, AllCexp),
                     case al_truthy(E1) of
                         true -> E1;
                         false ->
                             E2 = case al_truthy(Alt) of
-                                true -> xal_check_one_cap(Kind, Alt, Oi, ObjEe, ObjCchk, AllCexp, OwnCexp);
+                                true -> xal_check_one_cap(Kind, Alt, Oi, ObjEe, ObjCchk, AllCexp);
                                 false -> nil
                             end,
                             case al_truthy(E2) of
                                 true -> E2;
-                                false -> xal_check_obj_cap_rels(Rbin, Npos, N, Oi, ObjEe, ObjCchk, AllCexp, OwnCexp)
+                                false -> xal_check_obj_cap_rels(Rbin, Npos, N, Oi, ObjEe, ObjCchk, AllCexp)
                             end
                     end
             end
@@ -4843,16 +4829,7 @@ xal_verify_cap_links_loop(Iobjs, AllCexp) ->
                 false ->
                     ObjEe = al_at(Obj, 20),
                     ObjCchk = xal_unpack_u64_map(al_at(Obj, 19)),
-                    Err = xal_check_obj_cap_rels(
-                        Rbin,
-                        0,
-                        Rlen,
-                        Oi,
-                        ObjEe,
-                        ObjCchk,
-                        AllCexp,
-                        xal_unpack_u64_map(al_at(Obj, 18))
-                    ),
+                    Err = xal_check_obj_cap_rels(Rbin, 0, Rlen, Oi, ObjEe, ObjCchk, AllCexp),
                     case al_truthy(Err) of
                         true -> Err;
                         false -> xal_verify_cap_links_loop(al_cdr(Iobjs), AllCexp)
@@ -4891,14 +4868,10 @@ xal_link_xao_objects_with_thresh_staged(Objs, OutElf, BssSize, Workers, VeneerTh
                 false -> xal_let_chain(
                     nil,
                     (bind_ok(is_a64('arch-err'), xal_detect_arch(Objs)))(iobjs(xal_idx_list(Objs, 0, nil)), fail_if(
-                        case xal_check_dup_syms(iobjs) of
+                        case xal_verify_uniq_links(iobjs) of
                             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                             _ ->
-                                case xal_verify_uniq_links(iobjs) of
-                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                                    _ ->
-                                        xal_verify_cap_links(iobjs)
-                                end
+                                xal_verify_cap_links(iobjs)
                         end
                     ), tlay(xal_p1_layout_text(iobjs, 'is-a64', VeneerThresh)), fail_if(al_at(tlay, 12)), toffs_map(al_at(tlay, 0)), init_syms(al_at(tlay, 1)), init_off(al_at(tlay, 2)), sym_va1(al_at(tlay, 4)), rt_iobjs(al_at(tlay, 5)), nonrt_iobjs(al_at(tlay, 6)), obj_vmaps(al_at(tlay, 7)), obj_vlists(al_at(tlay, 8)), init_vmap(al_at(tlay, 9)), init_vlist(al_at(tlay, 10)), codeend(al_at(tlay, 11)), dataoff(
                         case al_truthy('is-a64') of

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 166 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 164 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3527,15 +3527,6 @@ export function xaTaXifExpandD(forms: unknown, ifm: unknown): unknown {
  * enforces privacy.
  */
 export function xaExpandMacrosBody(forms00: unknown, nodelim: unknown): unknown {
-  return xaExpandMacrosPostB(xaExpandMacrosPreB(forms00, nodelim), nodelim);
-}
-
-/**
- * Whole-program expansion up to (not including) trait Pass B: `(res0 pa stbl)`, with `pa` the Pass A result
- * `(forms . ctx)` or nil when the program uses no trait syntax. The Wave-T14 template planner reads `res0`, the one
- * point where every constrained generic is still a template written in fully expanded, module-qualified code.
- */
-export function xaExpandMacrosPreB(forms00: unknown, nodelim: unknown): unknown {
   const forms0 = xaRefDesugar(forms00);
   const _pre = xaModChkPrivsPre(forms0);
   const need = xaTrNeedsP(forms0);
@@ -3544,15 +3535,8 @@ export function xaExpandMacrosPreB(forms00: unknown, nodelim: unknown): unknown 
   const stbl0 = xaMacCollectStructs(forms, null);
   const stbl = ((nodelim > 0n) ? xaAvlPut("__sbx_nodelim", nodelim, stbl0) : stbl0);
   const res0 = xaMacExpandTopLoop(forms, stbl, cons(1n, cons(sym("lazy"), forms)), null);
-  return [res0, pa, stbl];
-}
-
-/** Finishes a `xa-expand-macros-pre-b` result: Pass B, the sandbox node-budget check and privacy enforcement. */
-export function xaExpandMacrosPostB(pre: unknown, nodelim: unknown): unknown {
-  const res0 = nth(0n, pre);
-  const pa = nth(1n, pre);
-  const res = ((pa === null) ? res0 : xaTrPassB(res0, tail(pa)));
-  const _chk = ((nodelim > 0n) ? xaMacSbxChk(res, nth(2n, pre)) : true);
+  const res = (al_truthy(need) ? xaTrPassB(res0, tail(pa)) : res0);
+  const _chk = ((nodelim > 0n) ? xaMacSbxChk(res, stbl) : true);
   return xaModEnforcePrivsOpts(res, null);
 }
 

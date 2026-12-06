@@ -1148,8 +1148,7 @@
          nil)))
     (t nil)))
 
-;; Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, __xa_mod_meta,
-;; Wave-T9C trait/impl, or Wave-T14 __xa_tgen_meta (`xal-tgen-valid-p`) / __xa_tgen_none / __xa_tgen_retry form.
+;; Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, or __xa_mod_meta form.
 ;; A __xa_type_meta record must carry its type-parameter list (effect parameters included, as "!e") in slot
 ;; 3 with exactly `arity` entries, so a record with tparams and target swapped is rejected here rather than
 ;; reaching the compiler's own interface validation.
@@ -1207,12 +1206,6 @@
                               (or (fx= (xal-list-len f) 4)
                                   (and (xal-xif-proper-list-p (nth 4 f))
                                        (xal-xif-impl-constraints-p (nth 4 f))))))
-                        ;; Wave-T14 records must be spelled in the compiler's lowercase, as every reader matches them by prefix.
-                        ((equal h "__xa_tgen_meta") (and (string-eq-at m 0 "(__xa_tgen_meta ") (xal-tgen-valid-p f)))
-                        ((equal h "__xa_tgen_retry") (and (equal m "(__xa_tgen_retry)") (fx= (xal-list-len f) 1)))
-                        ((equal h "__xa_tgen_none")
-                         (and (string-eq-at m 0 "(__xa_tgen_none ") (fx= (xal-list-len f) 3) (xal-tgen-name-p (nth 1 f))
-                              (stringp (nth 2 f)) (fx> (len (nth 2 f)) 0)))
                         ((equal h "__xa_mod_meta")
                          (and (fx= (xal-list-len f) 6)
                               (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
@@ -1914,8 +1907,7 @@
            (needs-sib (and (not (eq mode 'pin))
                            rec
                            (or (xal-xif-sd-needs-refine-p idx rec ictx)
-                               (and has-iface (fx> (len (at sum 6)) 0))
-                               (xal-xif-tgen-retry-p (at rec 1)))))
+                               (and has-iface (fx> (len (at sum 6)) 0)))))
            (sib (if needs-sib
                   (xal-xif-meta-text-for idx (at sum 5) (at sum 10) (at sum 6) ictx)
                   ""))
@@ -1944,14 +1936,6 @@
                   comp-key cache-dir compiler-bin secret src-map nprev
                   (cons (vec 'iface compiler-bin p items (vec cache-dir idx h16 (car orig-paths)) xp (car sizes) secret) jobs)
                   (cons (cons idx (cons 'miss xp)) plan))))))))))
-
-;; Whether a unit's interface carries the Wave-T14 `(__xa_tgen_retry)` marker: its templates could not expand without
-;; sibling metas, so its interface is re-derived with them like any other sibling-dependent unit.
-(def xal-xif-tgen-retry-p ((metas xal-StrList)) -> bool
-  (cond
-    ((null metas) nil)
-    ((string-eq-at (car metas) 0 "(__xa_tgen_retry") t)
-    (t (xal-xif-tgen-retry-p (cdr metas)))))
 
 ;; Parse every planned refined interface (authenticating misses just written) into the index->interface map,
 ;; tracking whether any unit's parsed interface changed.
@@ -2054,17 +2038,15 @@
                 (cons "impl" (cat (nth 1 f) " for " (nth 2 f)))
                 nil))))))
     (let ((nm (xal-xif-meta-name m)))
-      (cond
-        ((null nm) nil)
-        ((or (string-eq-at m 0 "(__xa_tgen_meta") (string-eq-at m 0 "(__xa_tgen_none")) (cons "tgen" nm))
-        (t (cons (if (string-eq-at m 0 "(__xa_mod_meta") "mod" "typ") nm))))))
+      (if (null nm)
+        nil
+        (cons (if (string-eq-at m 0 "(__xa_mod_meta") "mod" "typ") nm)))))
 
 ;; Message prefix naming what a cross-unit metadata collision duplicates.
 (def xal-xif-dup-kind-msg ((kind str)) -> str
   (cond
     ((equal kind "mod") "Link error: duplicate module ")
     ((equal kind "impl") "Link error: duplicate impl of trait ")
-    ((equal kind "tgen") "Link error: duplicate constrained generic template ")
     (t "Link error: duplicate struct/data type ")))
 
 ;; Check one unit's module, struct/data/trait type, and impl metadata entries against previously seen owners to
@@ -2489,12 +2471,11 @@
     acc
     (xal-xif-meta-items (cdr idxs) imap (xal-xif-meta-items-one (at (get imap (car idxs)) 1) acc))))
 
-;; Wrap each public raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form, skipping linker-only private __xa_data_base
-;; reservations and the Wave-T14 __xa_tgen_retry marker.
+;; Wrap each public raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form, skipping linker-only private __xa_data_base reservations.
 (def xal-xif-meta-items-one ((metas xal-StrList) (acc xal-StrList)) -> xal-StrList
   (cond
     ((null metas) acc)
-    ((or (string-eq-at (car metas) 0 "(__xa_data_base") (string-eq-at (car metas) 0 "(__xa_tgen_retry"))
+    ((string-eq-at (car metas) 0 "(__xa_data_base")
      (xal-xif-meta-items-one (cdr metas) acc))
     (t (xal-xif-meta-items-one (cdr metas) (cons (cat "(xif-meta " (car metas) ")\n") acc)))))
 
@@ -2642,9 +2623,8 @@
     (xal-xif-names-bin (cdr names) (cons (cat (bytes-u32 (len (car names))) (car names)) acc))))
 
 ;; Sibling units whose metas module `self` pulls (direct triggers from external and locally-pruned tokens, imports, and
-;; the transitive meta closure), the sorted sibling signature names it references, the mangled Wave-T9C impl-helper
-;; names those units publish plus every name a pulled Wave-T14 template mentions, and the externs its link lists
-;; declare: `(vec mods snames extra-ref-bin link-map)`. A unit that calls a trait method never spells an impl
+;; the transitive meta closure), the sorted sibling signature names it references, and the mangled Wave-T9C impl-helper
+;; names those units publish: `(vec mods snames impl-bin)`. A unit that calls a trait method never spells an impl
 ;; helper, because Pass B rewrites the call to one only after the linker has fixed the unit's externs and stubs, so
 ;; those names are added here or the direct dispatch would reach an undeclared symbol.
 (def xal-xif-mods-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> vec
@@ -2653,23 +2633,13 @@
          (r2 (if (fx= (len ibin) 0) (vec m1 (at r1 1)) (xal-xif-scan-imports ibin 0 (len ibin) self ictx m1 (at r1 1))))
          (snames (xal-sort-str-list (map-keys (at r2 1))))
          (seed (xal-xif-closure-seed snames (at ictx 2) (map-keys (at r2 0)) (at ictx 0) nil))
-         ;; Wave-T14: imported templates add their own references and linked externs (`xal-tgen-extend`).
-         (tg (xal-tgen-extend self ictx (xal-xif-meta-closure seed self ictx (at r2 0)) (at r2 1) (map) 0
-               (xal-tgen-bin-names pbin 0 (len pbin) (map))))
-         (mods (at tg 0))
-         (snames2 (xal-sort-str-list (map-keys (at tg 1))))
+         (mods (xal-xif-meta-closure seed self ictx (at r2 0)))
          (impls (xal-sort-str-list
                   (map-keys (xal-xif-impl-names
                               (xal-xif-mods-metas (xal-xif-sort-fx (map-keys mods)) (at ictx 0) nil)
-                              (at ictx 2) (map)))))
-         (xnames (xal-sort-str-list (map-keys (xal-xif-union-keys impls (at tg 2))))))
-    (vec mods (if (null impls) snames2 (xal-sort-str-list (append impls snames2)))
-      (if (null xnames) "" (xal-xif-names-bin xnames nil))
-      (xal-tgen-link-map (at tg 3) (map)))))
-
-;; A name set holding a list's names and a set's keys.
-(def xal-xif-union-keys ((xs xal-StrList) (set xal-StrSet)) -> xal-StrSet
-  (if (null xs) set (xal-xif-union-keys (cdr xs) (put set (car xs) t))))
+                              (at ictx 2) (map))))))
+    (vec mods (if (null impls) snames (xal-sort-str-list (append impls snames)))
+      (if (null impls) "" (xal-xif-names-bin impls nil)))))
 
 ;; Only the `(xif-meta ...)` items module `self`'s compile receives (or "" when none), the input of interface phase 2.
 (def xal-xif-meta-text-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> str
