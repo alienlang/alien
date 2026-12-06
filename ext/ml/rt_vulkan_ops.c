@@ -810,7 +810,7 @@ RtVulkanStatus rt_vulkan_rope_f32(RtVulkanCtx *ctx, uint64_t h_x, uint64_t h_cos
     RtVkSlot *ss = rt_vk_resolve(ctx, h_sin), *sy = rt_vk_resolve(ctx, h_y);
     if (!sx || !sc || !ss || !sy) return RT_VULKAN_ERR_BAD_HANDLE;
     if (h_y == h_cos || h_y == h_sin) return RT_VULKAN_ERR_INVALID_ARG;
-    if (rows == 0 || D <= 1) return RT_VULKAN_OK;
+    if (rows == 0 || D == 0) return RT_VULKAN_OK;
     if (S == 0 || (D & 1u) != 0u) return RT_VULKAN_ERR_INVALID_ARG;
     uint64_t rd = 0, sh = 0;
     if (!rt_vk_elems(rows, D, &rd) || !rt_vk_elems(S, D >> 1, &sh)) return RT_VULKAN_ERR_OVERFLOW;
@@ -844,6 +844,7 @@ RtVulkanStatus rt_vulkan_gemv_f32(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_b, 
     if (!sa || !sb || !sy) return RT_VULKAN_ERR_BAD_HANDLE;
     if (h_y == h_a || h_y == h_b) return RT_VULKAN_ERR_INVALID_ARG;
     if (N == 0) return RT_VULKAN_OK;
+    if (N > RT_VULKAN_MAX_ELEMS) return RT_VULKAN_ERR_OVERFLOW; /* K == 0 would hide an oversized N */
     uint64_t nk = 0;
     if (!rt_vk_elems(N, K, &nk)) return RT_VULKAN_ERR_OVERFLOW;
     if (!rt_vk_fits(sa, K, 4u) || !rt_vk_fits(sb, nk, 4u) || !rt_vk_fits(sy, N, 4u)) return RT_VULKAN_ERR_INVALID_ARG;
@@ -859,6 +860,7 @@ RtVulkanStatus rt_vulkan_q8_0_gemv(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_w,
     if (!sa || !sw || !ss || !sy) return RT_VULKAN_ERR_BAD_HANDLE;
     if (h_y == h_a || h_y == h_w || h_y == h_s) return RT_VULKAN_ERR_INVALID_ARG;
     if (N == 0) return RT_VULKAN_OK;
+    if (N > RT_VULKAN_MAX_ELEMS) return RT_VULKAN_ERR_OVERFLOW; /* K == 0 would hide an oversized N */
     uint64_t nk = 0;
     if (!rt_vk_elems(N, K, &nk)) return RT_VULKAN_ERR_OVERFLOW;
     /* The shader reads W as packed u32 words; allocations are rounded to 16 B so the last word is in range. */
