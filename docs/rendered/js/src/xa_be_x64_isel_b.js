@@ -308,14 +308,22 @@ function xaBeX64EmitXmmBinopEx(xxOp, dstXloc, opA, opB, locMap, vmap, fr, dataMa
   const stOp = ((al_truthy(simd16P) || al_truthy(xaBeX64FrHasSimd(fr))) ? 98n : 96n);
   const immBF32 = (al_equal(ety, "f32") && al_bool((!al_truthy(bVarP))));
   const rD = ((dx >= 0n) ? dx : xaBeX64PickXmmTemp(((bx >= 0n) ? [bx] : null)));
-  const st0 = ((dx < 0n) ? xaBeX64Emit([stOp, 5n, tmp0, rD], st) : st);
-  if ((al_truthy(f32CvtP) ||
+  const st0 = ((dx < 0n) ? xaBeX64EmitXmmTmpSaveOp(fr, stOp, tmp0, rD, st) : st);
+  if (((bx >= 0n) &&
+    (bx === rD) &&
+    (ax >= 0n) &&
+    (!(ax === bx)) &&
+    (!al_truthy(f32CvtP)) &&
+    (!al_truthy(simd16P)) &&
+    ((xxOp === 86n) || (xxOp === 88n) || (xxOp === 118n) || (xxOp === 119n)))) {
+    return xaBeX64Emit([xxOp, rD, ax], st0);
+  } else if ((al_truthy(f32CvtP) ||
     al_truthy(immBF32) ||
     ((bx >= 0n) && (bx === rD) && (!(al_equal(aXloc, bXloc)))))) {
     const t1 = xaBeX64PickXmmTemp([rD, ((ax >= 0n) ? ax : -1n), ((bx >= 0n) ? bx : -1n)]);
     const s1 = (() => {
       const __th_1 = st0;
-      const __th_2 = xaBeX64Emit([stOp, 5n, tmp1, t1], __th_1);
+      const __th_2 = xaBeX64EmitXmmTmpSaveOp(fr, stOp, tmp1, t1, __th_1);
       const __th_3 = xaBeX64LoadOpXmmTyped(opB, ety, t1, locMap, vmap, fr, dataMap, __th_2);
       return xaBeX64LoadOpXmmTyped(opA, ety, rD, locMap, vmap, fr, dataMap, __th_3);
     })();
@@ -332,11 +340,11 @@ function xaBeX64EmitXmmBinopEx(xxOp, dstXloc, opA, opB, locMap, vmap, fr, dataMa
     );
     const s3 = (() => {
       const __th_1 = s2;
-      const __th_2 = xaBeX64Emit([ldOp, t1, 5n, tmp1], __th_1);
+      const __th_2 = xaBeX64EmitXmmTmpRestOp(fr, ldOp, t1, tmp1, __th_1);
       return xaBeX64StoreXmm(dstXloc, rD, fr, __th_2);
     })();
     if ((dx < 0n)) {
-      return xaBeX64Emit([ldOp, rD, 5n, tmp0], s3);
+      return xaBeX64EmitXmmTmpRestOp(fr, ldOp, rD, tmp0, s3);
     } else {
       return s3;
     }
@@ -348,15 +356,15 @@ function xaBeX64EmitXmmBinopEx(xxOp, dstXloc, opA, opB, locMap, vmap, fr, dataMa
         : (() => {
           const t1 = xaBeX64PickXmmTemp([rD]);
           const __th_1 = st1;
-          const __th_2 = xaBeX64Emit([stOp, 5n, tmp1, t1], __th_1);
+          const __th_2 = xaBeX64EmitXmmTmpSaveOp(fr, stOp, tmp1, t1, __th_1);
           const __th_3 = xaBeX64LoadOpXmmTyped(opB, ety, t1, locMap, vmap, fr, dataMap, __th_2);
           const __th_4 = xaBeX64Emit([xxOp, rD, t1], __th_3);
-          return xaBeX64Emit([ldOp, t1, 5n, tmp1], __th_4);
+          return xaBeX64EmitXmmTmpRestOp(fr, ldOp, t1, tmp1, __th_4);
         })()
     );
     const st3 = xaBeX64StoreXmm(dstXloc, rD, fr, st2);
     if ((dx < 0n)) {
-      return xaBeX64Emit([ldOp, rD, 5n, tmp0], st3);
+      return xaBeX64EmitXmmTmpRestOp(fr, ldOp, rD, tmp0, st3);
     } else {
       return st3;
     }
@@ -410,7 +418,7 @@ function xaBeX64EmitFcmpFlags(args, valtbl, locMap, vmap, fr, dataMap, st) {
     al_truthy(needTl)
       ? (() => {
         const __th_1 = st;
-        const __th_2 = xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5n, tmp0, tl), __th_1);
+        const __th_2 = xaBeX64EmitXmmTmpSave(fr, 5n, tmp0, tl, __th_1);
         return xaBeX64LoadOpXmmTyped(lhs, (al_truthy(f32P) ? "f32" : "f64"), tl, locMap, vmap, fr, dataMap, __th_2);
       })()
       : st
@@ -420,15 +428,15 @@ function xaBeX64EmitFcmpFlags(args, valtbl, locMap, vmap, fr, dataMap, st) {
     al_truthy(needTr)
       ? (() => {
         const __th_1 = s0b;
-        const __th_2 = xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5n, tmp1, tr), __th_1);
+        const __th_2 = xaBeX64EmitXmmTmpSave(fr, 5n, tmp1, tr, __th_1);
         return xaBeX64LoadOpXmmTyped(rhs, (al_truthy(f32P) ? "f32" : "f64"), tr, locMap, vmap, fr, dataMap, __th_2);
       })()
       : s0b
   );
   const s1b = (al_truthy(f32P) ? xaBeX64Emit([116n, tr, tr], s1) : s1);
   const s2 = xaBeX64Emit([91n, tl, tr], s1b);
-  const s3 = (al_truthy(needTr) ? xaBeX64Emit(xaBeX64XmmRestIns(fr, tr, 5n, tmp1), s2) : s2);
-  const s4 = (al_truthy(needTl) ? xaBeX64Emit(xaBeX64XmmRestIns(fr, tl, 5n, tmp0), s3) : s3);
+  const s3 = (al_truthy(needTr) ? xaBeX64EmitXmmTmpRest(fr, tr, 5n, tmp1, s2) : s2);
+  const s4 = (al_truthy(needTl) ? xaBeX64EmitXmmTmpRest(fr, tl, 5n, tmp0, s3) : s3);
   return cons(pred, s4);
 }
 
@@ -1373,11 +1381,11 @@ function xaBeX64EmitSoftFmaEx(simd16P, negBP, ety, d0Xloc, opA, opB, opC, locMap
   const tmp0 = xaBeX64FrTmp0(fr);
   const tmp1 = xaBeX64FrTmp1(fr);
   const tmp2 = xaBeX64FrTmp2(fr);
-  const s0 = ((dx < 0n) ? xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5n, tmp0, rD), st) : st);
+  const s0 = ((dx < 0n) ? xaBeX64EmitXmmTmpSave(fr, 5n, tmp0, rD, st) : st);
   const s1 = (() => {
     const __th_1 = s0;
-    const __th_2 = xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5n, tmp1, t1), __th_1);
-    const __th_3 = xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5n, tmp2, t2), __th_2);
+    const __th_2 = xaBeX64EmitXmmTmpSave(fr, 5n, tmp1, t1, __th_1);
+    const __th_3 = xaBeX64EmitXmmTmpSave(fr, 5n, tmp2, t2, __th_2);
     const __th_4 = xaBeX64LoadOpXmmTyped(opA, ety, t1, locMap, vmap, fr, dataMap, __th_3);
     const __th_5 = xaBeX64LoadOpXmmTyped(opB, ety, t2, locMap, vmap, fr, dataMap, __th_4);
     return xaBeX64LoadOpXmmTyped(opC, ety, rD, locMap, vmap, fr, dataMap, __th_5);
@@ -1401,12 +1409,12 @@ function xaBeX64EmitSoftFmaEx(simd16P, negBP, ety, d0Xloc, opA, opB, opC, locMap
   })()));
   const s3 = (() => {
     const __th_1 = s2;
-    const __th_2 = xaBeX64Emit(xaBeX64XmmRestIns(fr, t2, 5n, tmp2), __th_1);
-    const __th_3 = xaBeX64Emit(xaBeX64XmmRestIns(fr, t1, 5n, tmp1), __th_2);
+    const __th_2 = xaBeX64EmitXmmTmpRest(fr, t2, 5n, tmp2, __th_1);
+    const __th_3 = xaBeX64EmitXmmTmpRest(fr, t1, 5n, tmp1, __th_2);
     return xaBeX64StoreXmm(d0Xloc, rD, fr, __th_3);
   })();
   if ((dx < 0n)) {
-    return xaBeX64Emit(xaBeX64XmmRestIns(fr, rD, 5n, tmp0), s3);
+    return xaBeX64EmitXmmTmpRest(fr, rD, 5n, tmp0, s3);
   } else {
     return s3;
   }
@@ -1453,12 +1461,12 @@ function xaBeX64EmitHwFmaEx(packedP, negBP, ety, dst, opA, opB, opC, locMap, vma
   const tmp1 = xaBeX64FrTmp1(fr);
   const tmp2 = xaBeX64FrTmp2(fr);
   const tmp3 = xaBeX64FrTmp3(fr);
-  const s0 = ((dx < 0n) ? xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5n, tmp0, rd), st) : st);
+  const s0 = ((dx < 0n) ? xaBeX64EmitXmmTmpSave(fr, 5n, tmp0, rd, st) : st);
   const s1 = (
     al_truthy(saveA)
       ? (() => {
         const __th_1 = s0;
-        const __th_2 = xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5n, tmp1, ra), __th_1);
+        const __th_2 = xaBeX64EmitXmmTmpSave(fr, 5n, tmp1, ra, __th_1);
         return xaBeX64LoadOpXmmTyped(opA, ety, ra, locMap, vmap, fr, dataMap, __th_2);
       })()
       : s0
@@ -1467,7 +1475,7 @@ function xaBeX64EmitHwFmaEx(packedP, negBP, ety, dst, opA, opB, opC, locMap, vma
     al_truthy(saveB)
       ? (() => {
         const __th_1 = s1;
-        const __th_2 = xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5n, tmp2, rb), __th_1);
+        const __th_2 = xaBeX64EmitXmmTmpSave(fr, 5n, tmp2, rb, __th_1);
         return xaBeX64LoadOpXmmTyped(opB, ety, rb, locMap, vmap, fr, dataMap, __th_2);
       })()
       : s1
@@ -1480,11 +1488,11 @@ function xaBeX64EmitHwFmaEx(packedP, negBP, ety, dst, opA, opB, opC, locMap, vma
     return xaBeX64Emit([opc, rd, ra, rb], __th_2);
   })();
   const s3a = (al_truthy(packedP) ? xaBeX64Emit([105n], s3) : s3);
-  const s4 = (al_truthy(saveB) ? xaBeX64Emit(xaBeX64XmmRestIns(fr, rb, 5n, tmp2), s3a) : s3a);
-  const s5 = (al_truthy(saveA) ? xaBeX64Emit(xaBeX64XmmRestIns(fr, ra, 5n, tmp1), s4) : s4);
+  const s4 = (al_truthy(saveB) ? xaBeX64EmitXmmTmpRest(fr, rb, 5n, tmp2, s3a) : s3a);
+  const s5 = (al_truthy(saveA) ? xaBeX64EmitXmmTmpRest(fr, ra, 5n, tmp1, s4) : s4);
   const s6 = xaBeX64StoreXmm(dst, rd, fr, s5);
   if ((dx < 0n)) {
-    return xaBeX64Emit(xaBeX64XmmRestIns(fr, rd, 5n, tmp0), s6);
+    return xaBeX64EmitXmmTmpRest(fr, rd, 5n, tmp0, s6);
   } else {
     return s6;
   }
@@ -2840,7 +2848,27 @@ function xaBeX64LowerInstOp(ins, ipos, airFn, ctx, st, opstr, c0, c2) {
   const d0Ty = (al_truthy(hasD0) ? xaAirVDstType(d0) : "val");
   const d0Xloc = (al_truthy(hasD0) ? xaBeX64VregLoc(xaAirVDstName(d0), locMap, vmap, fr) : null);
   if ((c0 === 99n)) {
-    return xaBeX64LowerInstOpC(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, dsts, dataMap, locMap, vmap, fr, valtbl, hasD0, d0, d0Ty, d0Xloc);
+    return xaBeX64LowerInstOpC(
+      ins,
+      ipos,
+      airFn,
+      ctx,
+      st,
+      opstr,
+      c0,
+      c2,
+      args,
+      dsts,
+      dataMap,
+      locMap,
+      vmap,
+      fr,
+      valtbl,
+      hasD0,
+      d0,
+      d0Ty,
+      d0Xloc
+    );
   } else if ((c0 === 104n)) {
     return xaBeX64LowerInstOpH(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, dsts, dataMap, locMap, vmap, fr, valtbl, hasD0, d0, d0Ty, d0Xloc);
   } else if ((c0 === 118n)) {
@@ -3249,18 +3277,24 @@ function xaBeX64LowerInstOpLb(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, ds
     const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
     const srcOp = (al_truthy(hasTy) ? nth(1n, args) : head(args));
     const dty = al_str(d0Ty);
-    if ((al_equal(dty, "f32") && al_eq(xaAirVOpTag(srcOp), sym("imm-f")))) {
+    if ((al_equal(dty, "f64") &&
+      al_eq(xaAirVOpTag(srcOp), sym("imm-i")) &&
+      al_equal(xaAirVOpArg1(srcOp), 0n) &&
+      (xaBeX64OpXmmId(d0Xloc) >= 0n))) {
+      const dx = xaBeX64OpXmmId(d0Xloc);
+      return xaBeX64Emit([168n, dx, dx], st);
+    } else if ((al_equal(dty, "f32") && al_eq(xaAirVOpTag(srcOp), sym("imm-f")))) {
       const dx = xaBeX64OpXmmId(d0Xloc);
       const tx = ((dx >= 0n) ? dx : xaBeX64PickXmmTemp(null));
       const tmp0 = xaBeX64FrTmp0(fr);
-      const s0 = ((dx < 0n) ? xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5n, tmp0, tx), st) : st);
+      const s0 = ((dx < 0n) ? xaBeX64EmitXmmTmpSave(fr, 5n, tmp0, tx, st) : st);
       const s1 = (() => {
         const __th_1 = s0;
         const __th_2 = xaBeX64LoadOpXmmTyped(srcOp, "f32", tx, locMap, vmap, fr, dataMap, __th_1);
         return xaBeX64StoreXmm(d0Xloc, tx, fr, __th_2);
       })();
       if ((dx < 0n)) {
-        return xaBeX64Emit(xaBeX64XmmRestIns(fr, tx, 5n, tmp0), s1);
+        return xaBeX64EmitXmmTmpRest(fr, tx, 5n, tmp0, s1);
       } else {
         return s1;
       }
@@ -3377,10 +3411,10 @@ function xaBeX64LowerInstOpLc(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, ds
         ? xaBeX64Emit([93n, rD, sx], st)
         : (() => {
           const __th_1 = st;
-          const __th_2 = xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5n, tmp0, tx), __th_1);
+          const __th_2 = xaBeX64EmitXmmTmpSave(fr, 5n, tmp0, tx, __th_1);
           const __th_3 = xaBeX64LoadOpXmm(head(args), tx, locMap, vmap, fr, dataMap, __th_2);
           const __th_4 = xaBeX64Emit([93n, rD, tx], __th_3);
-          return xaBeX64Emit(xaBeX64XmmRestIns(fr, tx, 5n, tmp0), __th_4);
+          return xaBeX64EmitXmmTmpRest(fr, tx, 5n, tmp0, __th_4);
         })()
     );
     return xaBeX64StoreGpr(d0Xloc, rD, s0);
@@ -3388,7 +3422,7 @@ function xaBeX64LowerInstOpLc(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, ds
     const dx = xaBeX64OpXmmId(d0Xloc);
     const tx = ((dx >= 0n) ? dx : xaBeX64PickXmmTemp(null));
     const tmp0 = xaBeX64FrTmp0(fr);
-    const s0 = ((dx < 0n) ? xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5n, tmp0, tx), st) : st);
+    const s0 = ((dx < 0n) ? xaBeX64EmitXmmTmpSave(fr, 5n, tmp0, tx, st) : st);
     const s1 = (() => {
       const __th_1 = s0;
       const __th_2 = xaBeX64LoadOpGpr(head(args), 11n, locMap, vmap, fr, null, dataMap, __th_1);
@@ -3396,7 +3430,7 @@ function xaBeX64LowerInstOpLc(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, ds
       return xaBeX64StoreXmm(d0Xloc, tx, fr, __th_3);
     })();
     if ((dx < 0n)) {
-      return xaBeX64Emit(xaBeX64XmmRestIns(fr, tx, 5n, tmp0), s1);
+      return xaBeX64EmitXmmTmpRest(fr, tx, 5n, tmp0, s1);
     } else {
       return s1;
     }
@@ -3404,7 +3438,7 @@ function xaBeX64LowerInstOpLc(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, ds
     const dx = xaBeX64OpXmmId(d0Xloc);
     const tx = ((dx >= 0n) ? dx : xaBeX64PickXmmTemp(null));
     const tmp0 = xaBeX64FrTmp0(fr);
-    const s0 = ((dx < 0n) ? xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5n, tmp0, tx), st) : st);
+    const s0 = ((dx < 0n) ? xaBeX64EmitXmmTmpSave(fr, 5n, tmp0, tx, st) : st);
     const s1 = (() => {
       const __th_1 = s0;
       const __th_2 = xaBeX64LoadOpXmm(head(args), tx, locMap, vmap, fr, dataMap, __th_1);
@@ -3412,7 +3446,7 @@ function xaBeX64LowerInstOpLc(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, ds
       return xaBeX64StoreXmm(d0Xloc, tx, fr, __th_3);
     })();
     if ((dx < 0n)) {
-      return xaBeX64Emit(xaBeX64XmmRestIns(fr, tx, 5n, tmp0), s1);
+      return xaBeX64EmitXmmTmpRest(fr, tx, 5n, tmp0, s1);
     } else {
       return s1;
     }
@@ -3420,7 +3454,7 @@ function xaBeX64LowerInstOpLc(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, ds
     const dx = xaBeX64OpXmmId(d0Xloc);
     const tx = ((dx >= 0n) ? dx : xaBeX64PickXmmTemp(null));
     const tmp0 = xaBeX64FrTmp0(fr);
-    const s0 = ((dx < 0n) ? xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5n, tmp0, tx), st) : st);
+    const s0 = ((dx < 0n) ? xaBeX64EmitXmmTmpSave(fr, 5n, tmp0, tx, st) : st);
     const s1 = (() => {
       const __th_1 = s0;
       const __th_2 = xaBeX64LoadOpXmm(head(args), tx, locMap, vmap, fr, dataMap, __th_1);
@@ -3428,7 +3462,7 @@ function xaBeX64LowerInstOpLc(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, ds
       return xaBeX64StoreXmm(d0Xloc, tx, fr, __th_3);
     })();
     if ((dx < 0n)) {
-      return xaBeX64Emit(xaBeX64XmmRestIns(fr, tx, 5n, tmp0), s1);
+      return xaBeX64EmitXmmTmpRest(fr, tx, 5n, tmp0, s1);
     } else {
       return s1;
     }
@@ -3511,14 +3545,14 @@ function xaBeX64LowerInstOpLf(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, ds
     const dx = xaBeX64OpXmmId(d0Xloc);
     const tx = ((dx >= 0n) ? dx : xaBeX64PickXmmTemp(null));
     const tmp0 = xaBeX64FrTmp0(fr);
-    const s0 = ((dx < 0n) ? xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5n, tmp0, tx), st) : st);
+    const s0 = ((dx < 0n) ? xaBeX64EmitXmmTmpSave(fr, 5n, tmp0, tx, st) : st);
     const s1 = xaBeX64LoadOpXmmTyped(head(args), ety, tx, locMap, vmap, fr, dataMap, s0);
     const s2 = (al_truthy(f32P) ? xaBeX64Emit([116n, tx, tx], s1) : s1);
     const s3 = xaBeX64Emit([90n, tx, tx], s2);
     const s4 = (al_truthy(f32P) ? xaBeX64Emit([117n, tx, tx], s3) : s3);
     const s5 = xaBeX64StoreXmm(d0Xloc, tx, fr, s4);
     if ((dx < 0n)) {
-      return xaBeX64Emit(xaBeX64XmmRestIns(fr, tx, 5n, tmp0), s5);
+      return xaBeX64EmitXmmTmpRest(fr, tx, 5n, tmp0, s5);
     } else {
       return s5;
     }
@@ -4249,8 +4283,11 @@ function xaBeX64LowerInstOpH(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, dst
   }
 }
 
-/** `c` dispatch arm extracted from `xa-be-x64-lower-inst-op` to keep the main dispatcher under the 150-LOC fn cap. */
-function xaBeX64LowerInstOpC(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, dsts, dataMap, locMap, vmap, fr, valtbl, hasD0, d0, d0Ty, d0Xloc) {
+/**
+ * `c` dispatch arm extracted from `xa-be-x64-lower-inst-op` (argument setup, call, results; see
+ * `xa-be-x64-lower-inst-op-c` for the cold-block save plan around it).
+ */
+function xaBeX64LowerCallOp(ins, ctx, st, opstr, args, dsts, dataMap, locMap, vmap, fr, valtbl) {
   const rdsts = xaBeX64MvLiveDsts(dsts, al_vec_ref(ctx, 8n));
   if ((al_equal(opstr, "call") || al_equal(opstr, "call.u"))) {
     const cname = xaAirVCalleeName(args);

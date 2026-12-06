@@ -1092,22 +1092,22 @@
                 (let ((t0 (xa-be-x64-pick-xmm-temp nil))
                       (tmp1 (xa-be-x64-fr-tmp1 fr)))
                   (->> st
-                    (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr 5 tmp1 t0))
+                    (xa-be-x64-emit-xmm-tmp-save fr 5 tmp1 t0)
                     (xa-be-x64-load-op-xmm op-val t0 loc-map vmap fr data-map)
                     (xa-be-x64-emit (list 96 base-reg disp t0))
-                    (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr t0 5 tmp1))))))
+                    (xa-be-x64-emit-xmm-tmp-rest fr t0 5 tmp1)))))
              ((equal ty "f32")
               (let ((need-cvt (and (not v-var-p) (not (eq (xa-air-v-op-tag op-val) 'imm-i)))))
                 (if (and (fx>= vx 0) (not need-cvt))
                   (xa-be-x64-emit (list 115 base-reg disp vx) st)
                   (let* ((t0 (xa-be-x64-pick-xmm-temp nil))
                          (tmp1 (xa-be-x64-fr-tmp1 fr))
-                         (s0 (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr 5 tmp1 t0) st))
+                         (s0 (xa-be-x64-emit-xmm-tmp-save fr 5 tmp1 t0 st))
                          (s1 (xa-be-x64-load-op-xmm op-val t0 loc-map vmap fr data-map s0))
                          (s2 (if need-cvt (xa-be-x64-emit (list 117 t0 t0) s1) s1)))
                     (->> s2
                       (xa-be-x64-emit (list 115 base-reg disp t0))
-                      (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr t0 5 tmp1)))))))
+                      (xa-be-x64-emit-xmm-tmp-rest fr t0 5 tmp1))))))
              ((equal ty "b1")
               (if (not (fx= base-reg 11))
                 (->> st
@@ -1586,27 +1586,50 @@
 ;; Emit, on the cold path before the slow call's argument setup, the stores of every register a cold safepoint must
 ;; preserve into its save slot (GPRs by mov, FP values by movsd).
 (def xa-be-x64-emit-csp-saves-cold (saves fr st)
+  (xa-be-x64-emit-csp-saves-in t saves fr st))
+
+;; Emit, on the cold path right after the slow call, the reloads of the saved registers; each GC save slot is then
+;; reset to nil so no stale root outlives the call.
+(def xa-be-x64-emit-csp-restores-cold (saves fr st)
+  (xa-be-x64-emit-csp-restores-in t saves fr st))
+
+;; Emit `ins` onto the out-of-line cold stream when `cold-p`, else inline.
+(def xa-be-x64-emit-in (cold-p ins st)
+  (if cold-p (xa-be-x64-emit-cold ins st) (xa-be-x64-emit ins st)))
+
+;; Emit the save-slot stores of a cold safepoint's live caller-saved registers (GPRs by mov, FP values by movsd), on
+;; the cold stream when `cold-p` (an `l.alloc` slow path) or inline (a call that is itself in a cold block).
+(def xa-be-x64-emit-csp-saves-in (cold-p saves fr st)
   (if (null saves)
     st
     (let* ((sv (car saves))
            (rx (xa-be-x64-resolve-loc (nth 0 sv) fr))
            (sx (xa-be-x64-resolve-loc (nth 1 sv) fr)))
-      (xa-be-x64-emit-csp-saves-cold (cdr saves) fr
-        (xa-be-x64-emit-cold (if (eq (car rx) 'xmm) (list 96 5 (cdr sx) (cdr rx)) (list 3 5 (cdr sx) (cdr rx))) st)))))
+      (xa-be-x64-emit-csp-saves-in cold-p (cdr saves) fr
+        (xa-be-x64-emit-in cold-p (if (eq (car rx) 'xmm) (list 96 5 (cdr sx) (cdr rx)) (list 3 5 (cdr sx) (cdr rx)))
+          st)))))
 
-;; Emit, on the cold path right after the slow call, the reloads of the saved registers; each GC save slot is then
-;; reset to nil so no stale root outlives the call.
-(def xa-be-x64-emit-csp-restores-cold (saves fr st)
+;; Emit the reloads of a cold safepoint's saved registers after its call, resetting each GC save slot to nil so no
+;; stale root outlives the call; cold stream or inline as in `xa-be-x64-emit-csp-saves-in`.
+(def xa-be-x64-emit-csp-restores-in (cold-p saves fr st)
   (if (null saves)
     st
     (let* ((sv (car saves))
            (rx (xa-be-x64-resolve-loc (nth 0 sv) fr))
            (sx (xa-be-x64-resolve-loc (nth 1 sv) fr))
-           (st1 (xa-be-x64-emit-cold
+           (st1 (xa-be-x64-emit-in cold-p
                   (if (eq (car rx) 'xmm) (list 95 (cdr rx) 5 (cdr sx)) (list 2 (cdr rx) 5 (cdr sx)))
                   st)))
-      (xa-be-x64-emit-csp-restores-cold (cdr saves) fr
-        (if (xa-air-ra-gc-slot-p (nth 1 sv)) (xa-be-x64-emit-cold (list 142 5 (cdr sx) 7) st1) st1)))))
+      (xa-be-x64-emit-csp-restores-in cold-p (cdr saves) fr
+        (if (xa-air-ra-gc-slot-p (nth 1 sv)) (xa-be-x64-emit-in cold-p (list 142 5 (cdr sx) 7) st1) st1)))))
+
+;; Lower a `c` op (`call*`). A call in a cold block is a cold safepoint: the caller-saved registers live across it
+;; (the RA save plan at `ipos`) are stored before its argument setup and reloaded after its results are received.
+(def xa-be-x64-lower-inst-op-c (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
+  (let ((saves (xa-be-x64-csp-saves ctx ipos)))
+    (xa-be-x64-emit-csp-restores-in nil saves fr
+      (xa-be-x64-lower-call-op ins ctx (xa-be-x64-emit-csp-saves-in nil saves fr st) opstr args dsts data-map loc-map
+        vmap fr valtbl))))
 
 ;; Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32.
 (def xa-be-x64-emit-alloc-hdr (r-dst hdr st)
