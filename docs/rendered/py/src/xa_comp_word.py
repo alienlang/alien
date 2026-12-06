@@ -221,7 +221,7 @@ def xa_word_rt_kind(rtn):
         return "f64"
     elif al_equal(rtn, "rt_b_f64_vec_make"):
         return "f64-vec"
-    elif al_equal(rtn, "rt_b_vec_make"):
+    elif (al_equal(rtn, "rt_b_vec_make") or al_equal(rtn, "rt_b_list_to_vec")):
         return "vec"
     elif al_truthy(xa_str_in(
         rtn,
@@ -328,6 +328,7 @@ def xa_word_rt_arity1_p(rtn):
             rtn,
             "rt_b_bytes_ascii_upcase",
             "rt_b_bytes_ascii_downcase",
+            "rt_b_list_to_vec",
             "rt_w1d_strbuf_writable",
             "rt_w1d_vec_writable",
             "rt_w1d_in_nursery",
