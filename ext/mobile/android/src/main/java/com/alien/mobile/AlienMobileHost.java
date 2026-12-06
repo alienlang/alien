@@ -352,6 +352,7 @@ public final class AlienMobileHost implements AutoCloseable {
             throw new IllegalStateException("measureEnvGen rollover limit reached");
         }
         hostMeasureEnvGen++;
+        insetsTracker.syncMinimumGen(hostMeasureEnvGen);
         return hostMeasureEnvGen;
     }
 
@@ -365,7 +366,13 @@ public final class AlienMobileHost implements AutoCloseable {
             return AmProtocol.AM_ERR_INVALID;
         }
         hostMeasureEnvGen++;
+        insetsTracker.syncMinimumGen(hostMeasureEnvGen);
         if (hasViewport && !turnInProgress && !applyInProgress) {
+            if (reconciler.getProfile() == AmProtocol.PROFILE_WAVE3_V1 && insetsTracker.getCommitted() != null) {
+                AlienInsetsTracker.Env c = insetsTracker.getCommitted();
+                return sendViewportAndInsets(c.scaleQ4, c.wQ4, c.hQ4,
+                    c.safeTopQ4, c.safeBottomQ4, c.safeLeftQ4, c.safeRightQ4, c.keyboardBottomQ4);
+            }
             return sendViewport(committedScaleQ4, lastViewportWQ4, lastViewportHQ4,
                 lastSafeTopQ4, lastSafeBotQ4);
         }
@@ -381,6 +388,7 @@ public final class AlienMobileHost implements AutoCloseable {
             return AmProtocol.AM_ERR_INVALID;
         }
         hostMeasureEnvGen++;
+        insetsTracker.syncMinimumGen(hostMeasureEnvGen);
         return sendViewport(displayScaleQ4, widthQ4, heightQ4, safeTopQ4, safeBotQ4);
     }
 
@@ -436,6 +444,7 @@ public final class AlienMobileHost implements AutoCloseable {
             if (hostMeasureEnvGen < gen) {
                 hostMeasureEnvGen = gen;
             }
+            insetsTracker.syncMinimumGen(hostMeasureEnvGen);
             committedMeasureEnvGen = gen;
             committedScaleQ4 = displayScaleQ4;
             lastViewportWQ4 = widthQ4;
@@ -454,6 +463,7 @@ public final class AlienMobileHost implements AutoCloseable {
                                      int keyboardBotQ4) {
         checkOwnerAndOpen();
         if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        insetsTracker.syncMinimumGen(hostMeasureEnvGen);
         insetsTracker.setPendingFromAbsolutes(displayScaleQ4, widthQ4, heightQ4,
             safeTopQ4, safeBotQ4, safeLeftQ4, safeRightQ4, keyboardBotQ4);
         AlienInsetsTracker.Env staged = insetsTracker.getPending();
@@ -613,6 +623,8 @@ public final class AlienMobileHost implements AutoCloseable {
         int rc = runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
         if (rc == AmProtocol.AM_OK && !closed) {
             deepLinkQueue.retireHead(head.ingressId);
+        } else if (isDeterministicAppTrap(rc) && !closed) {
+            deepLinkQueue.dropFaultedHead(head.ingressId);
         }
         return rc;
     }
@@ -626,6 +638,7 @@ public final class AlienMobileHost implements AutoCloseable {
         Long bound = (node != null) ? node.bindings.get(AmProtocol.EV_TAP) : null;
         if (committedEpoch <= 0L || originViewEpoch != committedEpoch
                 || node == null || handlerId == 0L
+                || (reconciler.getProfile() == AmProtocol.PROFILE_WAVE3_V1 && !node.enabled)
                 || bound == null || bound.longValue() != handlerId) {
             return AmProtocol.AM_ERR_STALE_EVENT;
         }
@@ -915,6 +928,7 @@ public final class AlienMobileHost implements AutoCloseable {
         Long bound = (node != null) ? node.bindings.get(AmProtocol.EV_TOGGLE) : null;
         if (committedEpoch <= 0L || originViewEpoch != committedEpoch
                 || node == null || node.kind != AmProtocol.VIEW_TOGGLE
+                || (reconciler.getProfile() == AmProtocol.PROFILE_WAVE3_V1 && !node.enabled)
                 || handlerId == 0L || bound == null || bound.longValue() != handlerId) {
             restoreWidgetToggle(nodeId);
             return AmProtocol.AM_ERR_STALE_EVENT;
