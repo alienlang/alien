@@ -464,12 +464,17 @@
                  (qf (qform-vec mc q (bq1index-dim ix) rw (f32-vec-make rw 0.0))))
             (bq1-batch-rerank ix qs k kk r bb pb i 0 qf (i32-vec-make (imax r 1) 0) s1 ei eu out)))))))
 
+  ;; Lanes of an nq x k batch result: nq * k, or one past the 2^25-lane packed-vector ceiling when that product passes
+  ;; it, so the allocation raises "Vector size out of range" instead of a 61-bit wrap making a short vector.
+  (def- batch-lanes ((nq i64) (k i64)) -> i64
+    (if (and (fx> nq 0) (fx> k (fx/ 33554432 nq))) 33554433 (fx* nq k)))
+
   ;; Shared driver for BQ1 batch search (raw = nil reranks top k*oversample exactly; raw = t returns Hamming top-k).
   (def- bq1-batch-run ((ix Bq1Index) (qs (vec f32-vec)) (k i64) (raw bool)) -> i64-vec
     (let* ((kk0 (imax 0 k))
            (nq (len qs))
            (n (bq1index-n ix)))
-      (if (or (fx= kk0 0) (fx= nq 0) (fx= n 0)) (i64-vec-make (fx* nq kk0) -1)
+      (if (or (fx= kk0 0) (fx= nq 0) (fx= n 0)) (i64-vec-make (batch-lanes nq kk0) -1)
         (let* ((kk (imin kk0 n))
                (r (if raw kk (imin n (imax kk (fx* kk (bq1index-oversample ix))))))
                (bb (fx+ (fx+ (beam-off) 4) (fx* 2 r)))
@@ -477,7 +482,7 @@
                (np (bq1index-nprobe ix)))
           (bq1-batch-loop ix qs kk0 kk r bb pb raw 0
             (f64-zeros (fx+ pb (fx+ 4 (fx* 2 np))))
-            (i32-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make (fx* nq kk0) -1))))))
+            (i32-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make (batch-lanes nq kk0) -1))))))
 
   ;; Batch search with exact f32 rerank: nq*k external ids, row-major and -1 padded.
   (def bq1-search-batch ((ix Bq1Index) (qs (vec f32-vec)) (k i64)) -> i64-vec
@@ -636,13 +641,13 @@
     (let* ((kk0 (imax 0 k))
            (nq (len qs))
            (n (pq8index-n ix)))
-      (if (or (fx= kk0 0) (fx= nq 0) (fx= n 0)) (i64-vec-make (fx* nq kk0) -1)
+      (if (or (fx= kk0 0) (fx= nq 0) (fx= n 0)) (i64-vec-make (batch-lanes nq kk0) -1)
         (let* ((kk (imin kk0 n))
                (r (if (fx> (pq8index-rerank ix) 0) (imin n (imax kk (fx* kk (pq8index-rerank ix)))) kk))
                (bb (fx+ (fx+ (beam-off) 4) (fx* 2 r))))
           (pq8-batch-loop ix qs kk0 kk r bb 0
             (f64-zeros (fx+ bb (fx+ 4 (fx* 2 kk))))
-            (i32-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make (fx* nq kk0) -1))))))
+            (i32-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make (batch-lanes nq kk0) -1))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Binary serialization (AVQ1: magic, kind, header fields, payload sections, CRC32C seal)
