@@ -8,7 +8,8 @@
 
 (module exp.dw.format
   (export
-    ENC-PLAIN ENC-DICT ENC-RLE CODEC-NONE CODEC-DEFLATE CODEC-LZ4
+    ENC-PLAIN ENC-DICT ENC-RLE CODEC-NONE CODEC-DEFLATE CODEC-LZ4 CODEC-SNAPPY CODEC-ZSTD CODEC-LZMA
+    dw-valid-codec-p dw-decompress-page-bytes
     LOCK-MODE-M1 LOCK-MODE-M2
     COMMIT-NON-CDC COMMIT-BASELINE COMMIT-DELTA
     DwTrustTier TrustWarehouse TrustUntrusted
@@ -38,6 +39,10 @@
   (import result :as res)
   (import exp.deflate :as z)
   (import exp.lz4 :as lz4)
+  (import exp.snappy :as snappy)
+  (import exp.zstd :as zstd)
+  (import exp.lzma :as lzma)
+  (import exp.codec_limits :as clim)
   (import exp.ml.bin_codec :as binc)
   (import exp.dw.schema :as s)
   (import exp.dw.column :as c)
@@ -63,6 +68,51 @@
 
   ;; Column page compression codec: LZ4 block (via pure exp.lz4).
   (def CODEC-LZ4 () -> i64 2)
+
+  ;; Column page compression codec: Snappy block (via pure exp.snappy).
+  (def CODEC-SNAPPY () -> i64 3)
+
+  ;; Column page compression codec: Zstd frame (decode via pure exp.zstd; encode falls back to LZ4).
+  (def CODEC-ZSTD () -> i64 4)
+
+  ;; Column page compression codec: LZMA archival block (via pure exp.lzma).
+  (def CODEC-LZMA () -> i64 5)
+
+  ;; Return true iff tag is a recognized ALNDW1 page compression codec.
+  (def dw-valid-codec-p ((tag i64)) -> bool
+    (and (fx>= tag (CODEC-NONE)) (fx<= tag (CODEC-LZMA))))
+
+  ;; Bomb-capped decompression of one ALNDW1 page payload for any supported codec tag (0..5).
+  ;; Self-enforces 0 <= ulen <= DW-MAX-COL-UNCOMP (16 MiB) before touching any decoder.
+  (def dw-decompress-page-bytes ((payload str) (codec i64) (ulen i64)) -> (res/Result str s/DwErr)
+    (cond
+      ((or (fx< ulen 0) (fx> ulen (s/DW-MAX-COL-UNCOMP)))
+       (res/Err (s/DwErrCorrupt "page uncomp_len exceeds hard 16 MiB cap")))
+      ((fx= codec (CODEC-NONE))
+       (if (fx= (len payload) ulen)
+         (res/Ok payload)
+         (res/Err (s/DwErrCorrupt "raw page byte length != uncomp_len"))))
+      ((fx= codec (CODEC-LZ4))
+       (match (lz4/block-decompress-limit payload ulen)
+         ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "lz4 decode failed: " msg))))
+         ((res/Ok dec) (if (fx= (len dec) ulen) (res/Ok dec) (res/Err (s/DwErrCorrupt "lz4 decoded len != uncomp_len"))))))
+      ((fx= codec (CODEC-SNAPPY))
+       (match (snappy/decompress-limit payload ulen)
+         ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "snappy decode failed: " msg))))
+         ((res/Ok dec) (if (fx= (len dec) ulen) (res/Ok dec) (res/Err (s/DwErrCorrupt "snappy decoded len != uncomp_len"))))))
+      ((fx= codec (CODEC-ZSTD))
+       (match (zstd/decompress-limits payload ulen 8388608)
+         ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "zstd decode failed: " msg))))
+         ((res/Ok dec) (if (fx= (len dec) ulen) (res/Ok dec) (res/Err (s/DwErrCorrupt "zstd decoded len != uncomp_len"))))))
+      ((fx= codec (CODEC-LZMA))
+       (match (lzma/lzma-decode-opts payload (clim/make-codeclimits ulen 8388608 ulen))
+         ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "lzma decode failed: " msg))))
+         ((res/Ok dec) (if (fx= (len dec) ulen) (res/Ok dec) (res/Err (s/DwErrCorrupt "lzma decoded len != uncomp_len"))))))
+      ((fx= codec (CODEC-DEFLATE))
+       (match (z/deflate-decompress-limit payload ulen)
+         ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "deflate decode failed: " msg))))
+         ((res/Ok dec) (if (fx= (len dec) ulen) (res/Ok dec) (res/Err (s/DwErrCorrupt "deflate decoded len != uncomp_len"))))))
+      (t (res/Err (s/DwErrCorrupt "unknown ALNDW1 codec tag")))))
 
   ;; Persistent TABLE_META lock_mode: M1_LOCKDIR.
   (def LOCK-MODE-M1 () -> i64 1)
@@ -254,14 +304,22 @@
   (def- encode-valid-raw ((bm (? i64-vec))) -> str
     (if (null bm) "" (bytes-from-tvec bm 0 (i64-vec-len bm))))
 
-  ;; Compress raw bytes with requested codec (NONE/DEFLATE/LZ4), falling back to NONE if compressed >= raw.
+  ;; Compress raw bytes with requested codec (NONE/DEFLATE/LZ4/SNAPPY/LZMA), falling back to NONE if >= raw.
   (def- maybe-compress ((raw str) (req-codec i64)) -> (pair i64 str)
     (cond
       ((or (fx= req-codec (CODEC-NONE)) (fx< (len raw) 64))
        (cons (CODEC-NONE) raw))
-      ((fx= req-codec (CODEC-LZ4))
+      ((or (fx= req-codec (CODEC-LZ4)) (fx= req-codec (CODEC-ZSTD)))
        (match (lz4/block-compress raw)
          ((res/Ok comp) (if (fx< (len comp) (len raw)) (cons (CODEC-LZ4) comp) (cons (CODEC-NONE) raw)))
+         ((res/Err _) (cons (CODEC-NONE) raw))))
+      ((fx= req-codec (CODEC-SNAPPY))
+       (match (snappy/compress raw)
+         ((res/Ok comp) (if (fx< (len comp) (len raw)) (cons (CODEC-SNAPPY) comp) (cons (CODEC-NONE) raw)))
+         ((res/Err _) (cons (CODEC-NONE) raw))))
+      ((fx= req-codec (CODEC-LZMA))
+       (match (lzma/lzma-encode raw)
+         ((res/Ok comp) (if (fx< (len comp) (len raw)) (cons (CODEC-LZMA) comp) (cons (CODEC-NONE) raw)))
          ((res/Err _) (cons (CODEC-NONE) raw))))
       (t
        (let ((comp (z/deflate-compress raw)))
@@ -550,10 +608,9 @@
       (let ((b (pvec-ref bfs i)))
         (if (null b) (infer-bloom-blocks bfs (fx+ i 1) n) (c/dwsbbf-n-blocks b)))))
 
-  ;; Serialize a validated DwStripe into ALNDW1 bytes with explicit codec (CODEC-NONE/CODEC-DEFLATE/CODEC-LZ4).
+  ;; Serialize a validated DwStripe into ALNDW1 bytes with explicit codec (NONE/DEFLATE/LZ4/SNAPPY/LZMA).
   (def dw-stripe-encode-codec ((sc s/DwSchema) (st c/DwStripe) (req-codec i64)) -> (res/Result str s/DwErr)
-    (if (and (not (fx= req-codec (CODEC-NONE))) (not (fx= req-codec (CODEC-DEFLATE)))
-             (not (fx= req-codec (CODEC-LZ4))))
+    (if (not (dw-valid-codec-p req-codec))
       (res/Err (s/DwErrInvalidArg "unsupported ALNDW1 compression codec"))
       (match (dw-stripe-validate sc st)
         ((res/Err e) (res/Err e))
@@ -628,8 +685,7 @@
               (is-last (fx= rem 1))
               (after-null (if (fx> nlen 0) (fx+ noff nlen) min-off)))
          (cond
-           ((and (not (fx= pcodec (CODEC-NONE))) (not (fx= pcodec (CODEC-DEFLATE)))
-                 (not (fx= pcodec (CODEC-LZ4))))
+           ((not (dw-valid-codec-p pcodec))
             (res/Err (s/DwErrCorrupt "unknown per-page codec tag")))
            ((and (fx> nlen 0) (or (fx< noff 64) (not (dw-bounds-ok-p noff nlen data-end))))
             (res/Err (s/DwErrCorrupt "null bitmap page out of bounds")))
@@ -666,8 +722,7 @@
            (res/Err (s/DwErrCorrupt "ENC-DICT used on non-DwStrDict column")))
           ((and is-dict-ty (not (fx= enc (ENC-DICT))))
            (res/Err (s/DwErrCorrupt "DwStrDict column requires ENC-DICT in M1a")))
-          ((and (not (fx= codec (CODEC-NONE))) (not (fx= codec (CODEC-DEFLATE)))
-                (not (fx= codec (CODEC-LZ4))))
+          ((not (dw-valid-codec-p codec))
            (res/Err (s/DwErrCorrupt "unknown column codec tag")))
           ((fx> ulen (s/DW-MAX-COL-UNCOMP))
            (res/Err (s/DwErrCorrupt "column uncomp_len exceeds 16 MiB")))
@@ -1224,17 +1279,7 @@
                                         (res/Ok bm0)
                                         (res/Err (s/DwErrCorrupt "dirty padding bits in validity bitmap")))))))
                          (payload (sub bs doff (fx+ doff dlen)))
-                         (raw-res
-                           (cond
-                             ((fx= (dwchunkpagemeta-codec pm) (CODEC-NONE)) (res/Ok payload))
-                             ((fx= (dwchunkpagemeta-codec pm) (CODEC-LZ4))
-                              (match (lz4/block-decompress-limit payload ulen)
-                                ((res/Ok dec) (res/Ok dec))
-                                ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "lz4 decode failed: " msg))))))
-                             (t
-                              (match (z/deflate-decompress-limit payload ulen)
-                                ((res/Ok dec) (res/Ok dec))
-                                ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "deflate decode failed: " msg)))))))))
+                         (raw-res (dw-decompress-page-bytes payload (dwchunkpagemeta-codec pm) ulen)))
                     (match bm-res
                       ((res/Err e) (res/Err e))
                       ((res/Ok bm)
