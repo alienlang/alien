@@ -242,22 +242,48 @@
 ;; Turn the i64 address on the stack into a bounds-checked i32 address for an access of nb bytes (its width plus any
 ;; static memarg offset). An address below 4 KiB, or one whose last byte lies past memory, raises the recoverable
 ;; memory-fault error (rt_wasm_oob_trap leaves through the exit tag) instead of an uncatchable wasm trap, so export-c
-;; wrappers still unwind their shadow frames, arenas and FFI buffers. The test is (addr - 4096) >u ($memlim4k - nb);
-;; $memlim4k is always far above nb, so the right side cannot wrap.
+;; wrappers still unwind their shadow frames, arenas and FFI buffers. The test is (addr - 4096) >u ($memlim4k - nb),
+;; read from a per-width limit global for the common widths; $memlim4k is always far above nb, so the right side
+;; cannot wrap. A failing test branches to the function's shared trap block (xa-be-wasm-oob-br).
 (def xa-be-wasm-chk-addr (nb fx mc acc)
-  (let ((ta (get fx "ta")))
+  (let ((ta (get fx "ta"))
+        (lim (xa-be-wasm-g-lim nb)))
     (->> acc
       (xa-obj-wasm-local-tee ta)
       (xa-obj-wasm-i64-const 4096)
       (xa-obj-wasm-op 125)
-      (xa-obj-wasm-global-get (xa-be-wasm-g-memlim))
-      (xa-be-wasm-chk-span nb)
-      (xa-obj-wasm-if 64)
-      (xa-obj-wasm-call (xa-be-wasm-fidx "rt_wasm_oob_trap" mc))
-      (xa-obj-wasm-unreachable)
-      (xa-obj-wasm-end)
+      (xa-be-wasm-chk-limit nb lim)
+      (xa-be-wasm-oob-br)
       (xa-obj-wasm-local-get ta)
       (xa-obj-wasm-op 167))))
+
+;; Biased form of xa-be-wasm-chk-addr: the i64 on the stack is already addr - 4096, and the checked i32 it leaves
+;; is that biased value, so the access adds 4096 back through its memarg offset (xa-be-wasm-moff).
+(def xa-be-wasm-chk-addr-b (nb fx mc acc)
+  (let ((ta (get fx "ta")))
+    (->> acc
+      (xa-obj-wasm-local-tee ta)
+      (xa-be-wasm-chk-limit nb (xa-be-wasm-g-lim nb))
+      (xa-be-wasm-oob-br)
+      (xa-obj-wasm-local-get ta)
+      (xa-obj-wasm-op 167))))
+
+;; Does a load or store with offset operand off use the biased address form? Only a nonzero immediate offset folds
+;; the -4096 bias into its own constant for free; the access then carries memarg offset 4096.
+(def xa-be-wasm-bias-p (off) (and (eq (xa-air-v-op-tag off) 'imm-i) (not (= (xa-air-v-op-arg1 off) 0))))
+
+;; Memarg offset of a load or store addressed by xa-be-wasm-addr-b / xa-be-wasm-addrx-b with offset operand off.
+(def xa-be-wasm-moff (off) (if (xa-be-wasm-bias-p off) 4096 0))
+
+;; Compare addr - 4096 (on the stack) against the nb-byte access limit, from global lim when present.
+(def xa-be-wasm-chk-limit (nb lim acc)
+  (if (null lim)
+    (xa-be-wasm-chk-span nb (xa-obj-wasm-global-get (xa-be-wasm-g-memlim) acc))
+    (xa-obj-wasm-op 86 (xa-obj-wasm-global-get lim acc))))
+
+;; Branch to the function's shared memory-fault trap block (rt_wasm_oob_trap) when the i32 on the stack is nonzero:
+;; a `(tbr)` placeholder that xa-obj-wasm-pp-body turns into `br_if` once the body's nesting depth is known.
+(def xa-be-wasm-oob-br (acc) (cons (list 'tbr) acc))
 
 ;; Finish the bounds compare of xa-be-wasm-chk-addr ($memlim4k is on the stack above addr - 4096): a one-byte access
 ;; traps on (addr - 4096) >=u $memlim4k, a wider one on (addr - 4096) >u ($memlim4k - nb).
@@ -277,10 +303,7 @@
     (xa-obj-wasm-op 124)
     (xa-obj-wasm-global-get (xa-be-wasm-g-memlim))
     (xa-obj-wasm-op 86)
-    (xa-obj-wasm-if 64)
-    (xa-obj-wasm-call (xa-be-wasm-fidx "rt_wasm_oob_trap" mc))
-    (xa-obj-wasm-unreachable)
-    (xa-obj-wasm-end)))
+    (xa-be-wasm-oob-br)))
 
 ;; Push the i32 address base + off (both operands, off typically immediate), checked for an nb-byte access.
 (def xa-be-wasm-addr (base off nb fx mc acc)
@@ -289,6 +312,30 @@
                r0
                (let ((r (xa-be-wasm-op off 126 nil fx (cdr r0) (car r0)))) (cons (cons 124 (car r)) (cdr r))))))
     (cons (xa-be-wasm-chk-addr nb fx (cdr r1) (car r1)) (cdr r1))))
+
+;; Load/store addressing: like xa-be-wasm-addr, but a nonzero immediate offset k is pushed as k - 4096 and checked
+;; biased (xa-be-wasm-chk-addr-b), saving the separate bias subtraction; pair with memarg offset xa-be-wasm-moff.
+(def xa-be-wasm-addr-b (base off nb fx mc acc)
+  (if (xa-be-wasm-bias-p off)
+    (let ((r0 (xa-be-wasm-op base 126 nil fx mc acc)))
+      (cons (xa-be-wasm-chk-addr-b nb fx (cdr r0)
+              (cons 124 (xa-obj-wasm-i64-const (- (xa-air-v-op-arg1 off) 4096) (car r0))))
+            (cdr r0)))
+    (xa-be-wasm-addr base off nb fx mc acc)))
+
+;; Indexed form of xa-be-wasm-addr-b: base + idx*scale + off (a zero immediate offset adds nothing).
+(def xa-be-wasm-addrx-b (base idx scale off nb fx mc acc)
+  (let* ((r0 (xa-be-wasm-op base 126 nil fx mc acc))
+         (r1 (xa-be-wasm-op idx 126 nil fx (cdr r0) (car r0)))
+         (r2 (xa-be-wasm-op scale 126 nil fx (cdr r1) (car r1)))
+         (a2 (cons 124 (cons 126 (car r2)))))
+    (cond
+      ((xa-be-wasm-bias-p off)
+       (cons (xa-be-wasm-chk-addr-b nb fx (cdr r2) (cons 124 (xa-obj-wasm-i64-const (- (xa-air-v-op-arg1 off) 4096) a2)))
+             (cdr r2)))
+      ((eq (xa-air-v-op-tag off) 'imm-i) (cons (xa-be-wasm-chk-addr nb fx (cdr r2) a2) (cdr r2)))
+      (t (let ((r3 (xa-be-wasm-op off 126 nil fx (cdr r2) a2)))
+           (cons (xa-be-wasm-chk-addr nb fx (cdr r3) (cons 124 (car r3))) (cdr r3)))))))
 
 ;; Push the i32 address base + idx*scale + off, checked for an nb-byte access.
 (def xa-be-wasm-addrx (base idx scale off nb fx mc acc)
@@ -300,28 +347,34 @@
     (cons (xa-be-wasm-chk-addr nb fx (cdr r3) (cons 124 (car r3))) (cdr r3))))
 
 ;; Emit a typed load from the i32 address on the stack, leaving the value in its natural valtype.
-(def xa-be-wasm-load-ty (ty acc)
+(def xa-be-wasm-load-ty (ty acc) (xa-be-wasm-load-ty-o ty 0 acc))
+
+;; xa-be-wasm-load-ty with static memarg offset mo.
+(def xa-be-wasm-load-ty-o (ty mo acc)
   (cond
-    ((equal ty "f64") (xa-obj-wasm-mem 43 3 0 acc))
-    ((equal ty "f32") (xa-obj-wasm-mem 42 2 0 acc))
-    ((equal ty "i32") (xa-obj-wasm-mem 52 2 0 acc))
-    ((equal ty "i16") (xa-obj-wasm-mem 50 1 0 acc))
-    ((equal ty "i8") (xa-obj-wasm-mem 48 0 0 acc))
-    ((equal ty "b1") (->> acc (xa-obj-wasm-mem 45 0 0) (xa-obj-wasm-i32-const 0) (xa-obj-wasm-op 71)))
-    ((equal ty "vec") (xa-obj-wasm-uleb 0 (xa-obj-wasm-uleb 4 (xa-obj-wasm-uleb 0 (cons 253 acc)))))
-    (t (xa-obj-wasm-mem 41 3 0 acc))))
+    ((equal ty "f64") (xa-obj-wasm-mem 43 3 mo acc))
+    ((equal ty "f32") (xa-obj-wasm-mem 42 2 mo acc))
+    ((equal ty "i32") (xa-obj-wasm-mem 52 2 mo acc))
+    ((equal ty "i16") (xa-obj-wasm-mem 50 1 mo acc))
+    ((equal ty "i8") (xa-obj-wasm-mem 48 0 mo acc))
+    ((equal ty "b1") (->> acc (xa-obj-wasm-mem 45 0 mo) (xa-obj-wasm-i32-const 0) (xa-obj-wasm-op 71)))
+    ((equal ty "vec") (xa-obj-wasm-uleb mo (xa-obj-wasm-uleb 4 (xa-obj-wasm-uleb 0 (cons 253 acc)))))
+    (t (xa-obj-wasm-mem 41 3 mo acc))))
 
 ;; Emit a typed store of (i32 address, value) on the stack.
-(def xa-be-wasm-store-ty (ty acc)
+(def xa-be-wasm-store-ty (ty acc) (xa-be-wasm-store-ty-o ty 0 acc))
+
+;; xa-be-wasm-store-ty with static memarg offset mo.
+(def xa-be-wasm-store-ty-o (ty mo acc)
   (cond
-    ((equal ty "f64") (xa-obj-wasm-mem 57 3 0 acc))
-    ((equal ty "f32") (xa-obj-wasm-mem 56 2 0 acc))
-    ((equal ty "i32") (xa-obj-wasm-mem 62 2 0 acc))
-    ((equal ty "i16") (xa-obj-wasm-mem 61 1 0 acc))
-    ((equal ty "i8") (xa-obj-wasm-mem 60 0 0 acc))
-    ((equal ty "b1") (xa-obj-wasm-mem 58 0 0 acc))
-    ((equal ty "vec") (xa-obj-wasm-uleb 0 (xa-obj-wasm-uleb 4 (xa-obj-wasm-uleb 11 (cons 253 acc)))))
-    (t (xa-obj-wasm-mem 55 3 0 acc))))
+    ((equal ty "f64") (xa-obj-wasm-mem 57 3 mo acc))
+    ((equal ty "f32") (xa-obj-wasm-mem 56 2 mo acc))
+    ((equal ty "i32") (xa-obj-wasm-mem 62 2 mo acc))
+    ((equal ty "i16") (xa-obj-wasm-mem 61 1 mo acc))
+    ((equal ty "i8") (xa-obj-wasm-mem 60 0 mo acc))
+    ((equal ty "b1") (xa-obj-wasm-mem 58 0 mo acc))
+    ((equal ty "vec") (xa-obj-wasm-uleb mo (xa-obj-wasm-uleb 4 (xa-obj-wasm-uleb 11 (cons 253 acc)))))
+    (t (xa-obj-wasm-mem 55 3 mo acc))))
 
 ;; Valtype produced by xa-be-wasm-load-ty for an AIR memory type.
 (def xa-be-wasm-mem-vt (ty)
@@ -490,7 +543,7 @@
 (def xa-be-wasm-emit-call (ins bi ii fx mc acc)
   (let* ((args (xa-air-inst-args ins))
          (nm (xa-air-v-callee-name args))
-         (sp (xa-be-wasm-safepoint-p ins))
+         (sp (xa-be-wasm-safepoint-p ins (get mc "nogc")))
          (xs (if sp (xa-be-wasm-across bi ii fx) nil))
          (a0 (xa-be-wasm-spill xs fx acc))
          (cr (xa-be-wasm-emit-call-core nm (cdr args) fx mc a0))
@@ -821,9 +874,10 @@
          (rest (if (null ty) args (cdr args)))
          (d (car (xa-air-inst-dsts ins)))
          (mty (if (null ty) (xa-be-wasm-tyname (xa-air-v-dst-type d)) ty))
-         (r (xa-be-wasm-addr (nth 0 rest) (if (pairp (cdr rest)) (nth 1 rest) (list 'imm-i 0)) (xa-be-wasm-mem-width mty)
-              fx mc acc)))
-    (cons (xa-be-wasm-set (xa-air-v-dst-name d) (xa-be-wasm-mem-vt mty) fx (xa-be-wasm-load-ty mty (car r))) (cdr r))))
+         (off (if (pairp (cdr rest)) (nth 1 rest) (list 'imm-i 0)))
+         (r (xa-be-wasm-addr-b (nth 0 rest) off (xa-be-wasm-mem-width mty) fx mc acc)))
+    (cons (xa-be-wasm-set (xa-air-v-dst-name d) (xa-be-wasm-mem-vt mty) fx (xa-be-wasm-load-ty-o mty (xa-be-wasm-moff off) (car r)))
+          (cdr r))))
 
 ;; Lower l.store family: (type T) base off val.
 (def xa-be-wasm-emit-store (ins fx mc acc)
@@ -832,9 +886,9 @@
          (rest (if (null ty) args (cdr args)))
          (vop (nth 2 rest))
          (mty (if (null ty) (xa-be-wasm-opty vop fx) ty))
-         (r0 (xa-be-wasm-addr (nth 0 rest) (nth 1 rest) (xa-be-wasm-mem-width mty) fx mc acc))
+         (r0 (xa-be-wasm-addr-b (nth 0 rest) (nth 1 rest) (xa-be-wasm-mem-width mty) fx mc acc))
          (r1 (xa-be-wasm-op vop (xa-be-wasm-mem-vt mty) nil fx (cdr r0) (car r0))))
-    (cons (xa-be-wasm-store-ty mty (car r1)) (cdr r1))))
+    (cons (xa-be-wasm-store-ty-o mty (xa-be-wasm-moff (nth 1 rest)) (car r1)) (cdr r1))))
 
 ;; Lower l.loadx: (type T) base idx scale off.
 (def xa-be-wasm-emit-loadx (ins fx mc acc)
@@ -844,8 +898,9 @@
          (d (car (xa-air-inst-dsts ins)))
          (mty (if (null ty) (xa-be-wasm-tyname (xa-air-v-dst-type d)) ty))
          (off (if (fx>= (xa-list-len rest) 4) (nth 3 rest) (list 'imm-i 0)))
-         (r (xa-be-wasm-addrx (nth 0 rest) (nth 1 rest) (nth 2 rest) off (xa-be-wasm-mem-width mty) fx mc acc)))
-    (cons (xa-be-wasm-set (xa-air-v-dst-name d) (xa-be-wasm-mem-vt mty) fx (xa-be-wasm-load-ty mty (car r))) (cdr r))))
+         (r (xa-be-wasm-addrx-b (nth 0 rest) (nth 1 rest) (nth 2 rest) off (xa-be-wasm-mem-width mty) fx mc acc)))
+    (cons (xa-be-wasm-set (xa-air-v-dst-name d) (xa-be-wasm-mem-vt mty) fx (xa-be-wasm-load-ty-o mty (xa-be-wasm-moff off) (car r)))
+          (cdr r))))
 
 ;; Lower l.storex: (type T) base idx scale off val.
 (def xa-be-wasm-emit-storex (ins fx mc acc)
@@ -856,9 +911,9 @@
          (vop (nth (fx- n 1) rest))
          (off (if (fx>= n 5) (nth 3 rest) (list 'imm-i 0)))
          (mty (if (null ty) (xa-be-wasm-opty vop fx) ty))
-         (r0 (xa-be-wasm-addrx (nth 0 rest) (nth 1 rest) (nth 2 rest) off (xa-be-wasm-mem-width mty) fx mc acc))
+         (r0 (xa-be-wasm-addrx-b (nth 0 rest) (nth 1 rest) (nth 2 rest) off (xa-be-wasm-mem-width mty) fx mc acc))
          (r1 (xa-be-wasm-op vop (xa-be-wasm-mem-vt mty) nil fx (cdr r0) (car r0))))
-    (cons (xa-be-wasm-store-ty mty (car r1)) (cdr r1))))
+    (cons (xa-be-wasm-store-ty-o mty (xa-be-wasm-moff off) (car r1)) (cdr r1))))
 
 ;; Lower l.store.wb obj off v: plain store followed by the rt_rem_slot generational/arena barrier.
 (def xa-be-wasm-emit-store-wb (ins fx mc acc)
@@ -915,7 +970,7 @@
          (r0 (xa-be-wasm-op (nth 2 args) 126 nil fx mc acc))
          (a0 (xa-be-wasm-asm (car r0)
                (ltee tc) (i64 0) (op 85) (if 64)
-               (lget tc) (gget (xa-be-wasm-g-memlim)) (op 86) (trap-if "rt_wasm_oob_trap" mc)))
+               (lget tc) (gget (xa-be-wasm-g-memlim)) (op 86) (xa-be-wasm-oob-br)))
          (r1 (xa-be-wasm-op (nth 0 args) 126 nil fx (cdr r0) a0))
          (a1 (xa-be-wasm-chk-range tc fx (cdr r1) (xa-be-wasm-chk-addr 1 fx (cdr r1) (car r1))))
          (r2 (if copy-p
@@ -1492,6 +1547,14 @@
 (def xa-be-wasm-edge-pop (rparams fx acc)
   (if (null rparams) acc (xa-be-wasm-edge-pop (cdr rparams) fx (xa-obj-wasm-local-set (xa-be-wasm-loc (car rparams) fx) acc))))
 
+;; Can a conditional edge be a single `br_if` (a forward edge with no block arguments to copy)?
+(def xa-be-wasm-brif-p (bref bi fx)
+  (and (null (xa-air-v-op-arg2 bref)) (fx> (get (get fx "bidx") (xa-air-v-op-arg1 bref)) bi)))
+
+;; Emit `br_if` to the structured label of a forward no-argument edge (condition i32 on the stack, d extra labels).
+(def xa-be-wasm-brif (bref bi d fx acc)
+  (xa-obj-wasm-br-if (fx+ (fx- (fx- (get (get fx "bidx") (xa-air-v-op-arg1 bref)) bi) 1) d) acc))
+
 ;; Is a block ref a no-argument fallthrough to the next block?
 (def xa-be-wasm-fall-p (bref bi fx)
   (and (null (xa-air-v-op-arg2 bref)) (equal (get (get fx "bidx") (xa-air-v-op-arg1 bref)) (fx+ bi 1))))
@@ -1600,6 +1663,12 @@
               (bt (nth 1 args))
               (bf (nth 2 args)))
          (cond
+           ((and (fx= d 0) (xa-be-wasm-fall-p bt bi fx) (xa-be-wasm-brif-p bf bi fx))
+            (cons (xa-be-wasm-brif bf bi d fx (cons 69 (car r0))) (cdr r0)))
+           ((xa-be-wasm-brif-p bt bi fx)
+            (xa-be-wasm-edge bf bi d fx (cdr r0) (xa-be-wasm-brif bt bi d fx (car r0))))
+           ((xa-be-wasm-brif-p bf bi fx)
+            (xa-be-wasm-edge bt bi d fx (cdr r0) (xa-be-wasm-brif bf bi d fx (cons 69 (car r0)))))
            ((and (fx= d 0) (xa-be-wasm-fall-p bf bi fx))
             (let ((r1 (xa-be-wasm-edge bt bi 1 fx (cdr r0) (xa-obj-wasm-if 64 (car r0)))))
               (cons (xa-obj-wasm-end (car r1)) (cdr r1))))
@@ -1904,7 +1973,7 @@
          (cfg (xa-be-wasm-cfg-info blks valtbl))
          (infos (nth 2 cfg))
          (livein (xa-be-wasm-live-fix infos (map) nb))
-         (across (xa-be-wasm-across-all blks infos livein 0 nb valtbl (map)))
+         (across (xa-be-wasm-across-all blks infos livein 0 nb valtbl (get mc "nogc") (map)))
          (sl (xa-be-wasm-assign-slots (map-keys across) across (map) 0))
          (k (cdr sl))
          (scan (xa-be-wasm-scan-fn blks 0 nb mc 0 0 (map) nil nil))
