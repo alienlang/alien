@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 225 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 226 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3524,6 +3524,17 @@ export function xaAirLBrTerm(cvar: unknown, tBlk: unknown, fBlk: unknown, st: un
   );
 }
 
+/** Carry a known-struct proof (see `xa-air-l-sacc-note`) from SSA value `v` to its refinement `nv`. */
+export function xaAirLSaccCopy(v: unknown, nv: unknown, st: unknown): unknown {
+  const km = xaAirLNthOrNil(xaAirLStFbip(st), 2n);
+  const hit = ((km === null) ? null : xaSbGetVal(xaAirLSaccKey(v), km));
+  if (pairp(hit)) {
+    return xaAirLStSetFbipAt(st, 2n, xaSbPut(xaAirLSaccKey(nv), hit, km));
+  } else {
+    return st;
+  }
+}
+
 /**
  * Emit an `h.refine` flow-sensitive type narrowing instruction at a branch target and rebind the refined variable
  * (the fixnum kind is the bare `fix` fact; every other predicate kind is a `(kind K)` fact).
@@ -3534,7 +3545,7 @@ export function xaAirLApplyRefine(bname: unknown, refInfo: unknown, env: unknown
     const origV = nth(2n, refInfo);
     const kind = nth(3n, refInfo);
     const rr = xaAirLEmit1((sym_2 + "_r"), "val", "h.refine", [[sym("var"), origV], [sym("imm-fact"), (al_equal(kind, "fix") ? "fix" : ["kind", kind])]], st);
-    return cons(xaSbPut(sym_2, head(rr), env), tail(rr));
+    return cons(xaSbPut(sym_2, head(rr), env), xaAirLSaccCopy(origV, head(rr), tail(rr)));
   } else {
     return cons(env, st);
   }
