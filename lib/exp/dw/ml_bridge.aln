@@ -1,0 +1,178 @@
+;;; lib/exp/dw/ml_bridge.aln -- Pure Alien-ML zero-copy chunk bridge, f32 tensor export & ANN_TOPK
+;;; 100% pure (--caps none --strict-types, 0 !dyn). Implements Section 6.2 & 5.3 ML integration:
+;;;   - Zero-copy chunk-level f32-vec/i64-vec sharing with exp.ml
+;;;   - Explicit 1-copy contiguous [N, D] f32-vec matrix export for dense ML training / Q6
+;;;   - Exact & filtered top-K cosine/inner-product vector retrieval (dw-ann-topk-filtered)
+
+(module exp.dw.ml_bridge
+  (export
+    DwMlTensor make-dwmltensor dwmltensor-rows dwmltensor-dim dwmltensor-data
+    dw-chunk-share-f32
+    dw-table-export-f32-matrix
+    dw-ann-topk-filtered)
+
+  (import result :as res)
+  (import exp.dw.schema :as s)
+  (import exp.dw.column :as c)
+  (import exp.dw.plan :as p)
+  (import exp.dw.exec_scan :as es)
+
+  ;; Dense row-major [rows, dim] f32 feature matrix ready for exp.ml.tensor / featprep / ann.
+  (struct DwMlTensor
+    (rows i64)
+    (dim i64)
+    (data f32-vec))
+
+  ;; Zero-copy extraction of a single 2,048-row ChunkFixedF32 or ChunkF32 backing f32-vec.
+  (def dw-chunk-share-f32 ((col c/DwColChunk)) -> (res/Result f32-vec s/DwErr)
+    (match col
+      ((c/ChunkF32 d _) (res/Ok d))
+      ((c/ChunkFixedF32 _ d _) (res/Ok d))
+      (_ (res/Err (s/DwErrTypeError "column chunk is not f32-vec backed")))))
+
+  ;; Extract one f64 numeric value from col at row r (for numeric -> f32 feature export).
+  (def- col-num-at ((col c/DwColChunk) (r i64)) -> f64
+    (if (not (c/dw-valid-get (c/dw-col-valid col) r))
+      0.0
+      (match col
+        ((c/ChunkF64 d _) (f64-vec-ref d r))
+        ((c/ChunkF32 d _) (f32-vec-ref d r))
+        ((c/ChunkI64 d _) (f64 (i64-vec-ref d r)))
+        ((c/ChunkI32 d _) (f64 (i32-vec-ref d r)))
+        ((c/ChunkBool d _) (f64 (u8-vec-ref d r)))
+        (_ 0.0))))
+
+  ;; Write all selected feature columns [ci..d) for row r into flat [N, D] f32-vec out.
+  (def- export-row-cols ((cols (pvec c/DwColChunk)) (feat-idxs (pvec i64)) (r i64)
+                         (base i64) (ci i64) (dim i64) (out !f32-vec)) -> !f32-vec
+    (if (fx>= ci dim)
+      out
+      (let* ((col (pvec-ref cols (pvec-ref feat-idxs ci)))
+             (v (col-num-at col r)))
+        (export-row-cols cols feat-idxs r base (fx+ ci 1) dim (f32-vec-set out (fx+ base ci) v)))))
+
+  ;; Export rows [r..nr) of one chunk into flat f32-vec out starting at row-off.
+  (def- export-chunk-rows ((ch c/DwChunk) (feat-idxs (pvec i64)) (dim i64) (r i64) (nr i64)
+                           (row-off i64) (out !f32-vec)) -> !f32-vec
+    (if (fx>= r nr)
+      out
+      (let* ((base (fx* (fx+ row-off r) dim))
+             ((out1 !f32-vec) (export-row-cols (c/dwchunk-cols ch) feat-idxs r base 0 dim out)))
+        (export-chunk-rows ch feat-idxs dim (fx+ r 1) nr row-off out1))))
+
+  ;; Export all chunks [ci..nc) of stripe si, rolling over directly to stripe si+1 (zero pair alloc!).
+  (def- export-stripe-chunks ((sts (pvec c/DwStripe)) (si i64) (ns i64)
+                              (chs (pvec c/DwChunk)) (ci i64) (nc i64)
+                              (feat-idxs (pvec i64)) (dim i64) (row-off i64) (out !f32-vec)) -> f32-vec
+    (if (fx>= ci nc)
+      (export-all-stripes sts feat-idxs dim (fx+ si 1) ns row-off out)
+      (let* ((ch (pvec-ref chs ci))
+             (nr (c/dwchunk-rows ch))
+             ((out1 !f32-vec) (export-chunk-rows ch feat-idxs dim 0 nr row-off out)))
+        (export-stripe-chunks sts si ns chs (fx+ ci 1) nc feat-idxs dim (fx+ row-off nr) out1))))
+
+  ;; Export across all stripes [si..ns).
+  (def- export-all-stripes ((sts (pvec c/DwStripe)) (feat-idxs (pvec i64)) (dim i64)
+                            (si i64) (ns i64) (row-off i64) (out !f32-vec)) -> f32-vec
+    (if (fx>= si ns)
+      out
+      (let ((chs (c/dwstripe-chunks (pvec-ref sts si))))
+        (export-stripe-chunks sts si ns chs 0 (pvec-len chs) feat-idxs dim row-off out))))
+
+  ;; Explicit 1-copy export of numeric columns feat-idxs into a flat contiguous [N, D] f32 DwMlTensor.
+  (def dw-table-export-f32-matrix ((tbl c/DwTable) (feat-idxs (pvec i64))) -> DwMlTensor
+    (let* ((n (c/dwtable-total-rows tbl))
+           (d (pvec-len feat-idxs))
+           (sts (c/dwtable-stripes tbl))
+           (flat (export-all-stripes sts feat-idxs d 0 (pvec-len sts) 0 (f32-vec-make (fx* n d) 0.0))))
+      (make-dwmltensor n d flat)))
+
+  ;; Compute inner product between query q[0..dim) and flat embedding vec[base..base+dim).
+  (def- dot-f32-slice ((q f32-vec) (v f32-vec) (base i64) (i i64) (dim i64) (acc f64)) -> f64
+    (if (fx>= i dim)
+      acc
+      (dot-f32-slice q v base (fx+ i 1) dim
+                     (f64+ acc (f64* (f32-vec-ref q i) (f32-vec-ref v (fx+ base i)))))))
+
+  ;; Score surviving rows in chunk ch for filtered ANN_TOPK (exact fallback guarantees recall=1.0).
+  (def- score-chunk-loop ((emb-v f32-vec) (dim i64) (id-v i64-vec) (q f32-vec)
+                          (sel-idx i32-vec) (i i64) (n i64) (acc (list (pair i64 f64))))
+                          -> (list (pair i64 f64))
+    (if (fx>= i n)
+      acc
+      (let* ((r (i32-vec-ref sel-idx i))
+             (sc (dot-f32-slice q emb-v (fx* r dim) 0 dim 0.0)))
+        (score-chunk-loop emb-v dim id-v q sel-idx (fx+ i 1) n (cons (cons (i64-vec-ref id-v r) sc) acc)))))
+
+  ;; Score filtered chunks [ci..nc) across one stripe.
+  (def- score-stripe-chunks ((sc s/DwSchema) (chs (pvec c/DwChunk)) (id-col i64) (emb-col i64)
+                             (q f32-vec) (pred (? p/DwPred)) (ci i64) (nc i64)
+                             (acc (list (pair i64 f64)))) -> (res/Result (list (pair i64 f64)) s/DwErr)
+    (if (fx>= ci nc)
+      (res/Ok acc)
+      (let* ((ch (pvec-ref chs ci))
+             (sel0 (c/dw-sel-all (c/dwchunk-rows ch)))
+             (sel-res (if (null pred) (res/Ok sel0) (es/dw-filter-chunk-sel sc ch pred sel0))))
+        (match sel-res
+          ((res/Err e) (res/Err e))
+          ((res/Ok sel1)
+           (if (fx= (c/dwselvec-len sel1) 0)
+             (score-stripe-chunks sc chs id-col emb-col q pred (fx+ ci 1) nc acc)
+             (let* ((cols (c/dwchunk-cols ch))
+                    (id-v (match (pvec-ref cols id-col) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+                    (ec (pvec-ref cols emb-col)))
+               (match ec
+                 ((c/ChunkFixedF32 dim emb-v _)
+                  (score-stripe-chunks sc chs id-col emb-col q pred (fx+ ci 1) nc
+                                       (score-chunk-loop emb-v dim id-v q (c/dwselvec-idx sel1)
+                                                         0 (c/dwselvec-len sel1) acc)))
+                 (_ (res/Err (s/DwErrTypeError "ANN_TOPK embedding column must be DwFixedF32")))))))))))
+
+  ;; Score across all surviving stripes [si..ns).
+  (def- score-all-stripes ((sc s/DwSchema) (sts (pvec c/DwStripe)) (id-col i64) (emb-col i64)
+                           (q f32-vec) (pred (? p/DwPred)) (si i64) (ns i64)
+                           (acc (list (pair i64 f64)))) -> (res/Result (list (pair i64 f64)) s/DwErr)
+    (if (fx>= si ns)
+      (res/Ok acc)
+      (let ((st (pvec-ref sts si)))
+        (if (es/dw-stripe-pruned-p st pred)
+          (score-all-stripes sc sts id-col emb-col q pred (fx+ si 1) ns acc)
+          (match (score-stripe-chunks sc (c/dwstripe-chunks st) id-col emb-col q pred
+                                      0 (pvec-len (c/dwstripe-chunks st)) acc)
+            ((res/Err e) (res/Err e))
+            ((res/Ok acc1) (score-all-stripes sc sts id-col emb-col q pred (fx+ si 1) ns acc1)))))))
+
+  ;; Merge-sort (id . score) pairs by score DESC, id ASC.
+  (def- merge-scores ((a (list (pair i64 f64))) (b (list (pair i64 f64))) (acc (list (pair i64 f64))))
+                     -> (list (pair i64 f64))
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((let ((cs (s/dw-f64-cmp-total (cdr (car a)) (cdr (car b)))))
+         (or (fx> cs 0) (and (fx= cs 0) (< (car (car a)) (car (car b))))))
+       (merge-scores (cdr a) b (cons (car a) acc)))
+      (t (merge-scores a (cdr b) (cons (car b) acc)))))
+
+  ;; Split score list into two halves.
+  (def- split-scores ((xs (list (pair i64 f64))) (a (list (pair i64 f64))) (b (list (pair i64 f64))))
+                     -> (pair (list (pair i64 f64)) (list (pair i64 f64)))
+    (if (null xs) (cons a b) (split-scores (cdr xs) b (cons (car xs) a))))
+
+  ;; Sort score list descending.
+  (def- sort-scores-desc ((xs (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((h (split-scores xs nil nil)))
+        (merge-scores (sort-scores-desc (car h)) (sort-scores-desc (cdr h)) nil))))
+
+  ;; Take first k entries.
+  (def- take-k ((xs (list (pair i64 f64))) (k i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (or (fx<= k 0) (null xs)) (reverse acc) (take-k (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Execute filtered Top-K inner-product retrieval on DwFixedF32 embedding column (exact recall=1.0).
+  (def dw-ann-topk-filtered ((tbl c/DwTable) (id-col i64) (emb-col i64) (query f32-vec)
+                             (pred (? p/DwPred)) (k i64)) -> (res/Result (list (pair i64 f64)) s/DwErr)
+    (let ((sts (c/dwtable-stripes tbl)))
+      (match (score-all-stripes (c/dwtable-schema tbl) sts id-col emb-col query pred 0 (pvec-len sts) nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok scored) (res/Ok (take-k (sort-scores-desc scored) k nil)))))))

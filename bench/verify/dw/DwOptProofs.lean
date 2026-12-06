@@ -1,0 +1,851 @@
+/-
+  DwOptProofs.lean
+  Kernel-checked Init-only Lean 4.36.0 proofs for AlienDW (lib/exp/dw/).
+
+  Zero Mathlib, zero sorry, zero sorryAx, zero native_decide, standard kernel axioms only
+  (propext, Quot.sound, Classical.choice). Implements all 42 named model-level theorems
+  from docs/ALIEN-DW-DESIGN.md Section 7.1:
+    - 16 Int / Option Int Zone-Map Pruning theorems (zm_skip_*)
+    -  8 3VL (Option Bool) & Bag Relational Rewrite theorems (incl. Left counterexample)
+    -  6 Exact / local DwTotalOrder Agg Monoid & Morsel Partition theorems (excl. IEEE f64)
+    -  3 Bloom Semi-Join Soundness theorems (incl. Left/Anti counterexample)
+    -  3 ASOF JOIN Causality & Direction-Independent Tie-Break theorems
+    -  6 Subtraction-Safe Format Bounds & Conditional MVCC theorems
+-/
+
+namespace AlienDwProofs
+
+/-! ## 1. Int / Option Int Zone-Map Pruning (16 Theorems) -/
+
+structure IntZone where
+  minV : Int
+  maxV : Int
+  hasNonNull : Bool
+  hasNull : Bool
+  deriving DecidableEq, Repr
+
+def ZoneSoundNonNull (xs : List Int) (z : IntZone) : Prop :=
+  (∀ x, x ∈ xs → z.minV ≤ x ∧ x ≤ z.maxV) ∧
+  (xs ≠ [] → z.hasNonNull = true)
+
+def ZoneSoundNullable (xs : List (Option Int)) (z : IntZone) : Prop :=
+  (∀ x, some x ∈ xs → z.minV ≤ x ∧ x ≤ z.maxV ∧ z.hasNonNull = true) ∧
+  (none ∈ xs → z.hasNull = true)
+
+def zmSkipLt (z : IntZone) (k : Int) : Bool := !z.hasNonNull || decide (k ≤ z.minV)
+def zmSkipLe (z : IntZone) (k : Int) : Bool := !z.hasNonNull || decide (k < z.minV)
+def zmSkipEq (z : IntZone) (k : Int) : Bool := !z.hasNonNull || decide (k < z.minV) || decide (z.maxV < k)
+def zmSkipGe (z : IntZone) (k : Int) : Bool := !z.hasNonNull || decide (z.maxV < k)
+def zmSkipGt (z : IntZone) (k : Int) : Bool := !z.hasNonNull || decide (z.maxV ≤ k)
+def zmSkipNe (z : IntZone) (k : Int) : Bool := !z.hasNonNull || (decide (z.minV = k) && decide (z.maxV = k))
+def zmSkipBetween (z : IntZone) (lo hi : Int) : Bool :=
+  !z.hasNonNull || decide (hi < lo) || decide (hi < z.minV) || decide (z.maxV < lo)
+def zmSkipIsNull (z : IntZone) : Bool := !z.hasNull
+def zmSkipIsNotNull (z : IntZone) : Bool := !z.hasNonNull
+
+-- 1..7: NotNull zone-map pruning
+theorem zm_skip_lt_notnull (xs : List Int) (z : IntZone) (k : Int)
+    (hs : ZoneSoundNonNull xs z) (hskip : zmSkipLt z k = true) :
+    ∀ x, x ∈ xs → ¬ (x < k) := by
+  intro x hx hlt
+  have hne : xs ≠ [] := by intro h; subst h; cases hx
+  have hnn : z.hasNonNull = true := hs.2 hne
+  have hbd := hs.1 x hx
+  simp only [zmSkipLt, hnn, Bool.not_true, Bool.false_or, decide_eq_true_eq] at hskip
+  omega
+
+theorem zm_skip_le_notnull (xs : List Int) (z : IntZone) (k : Int)
+    (hs : ZoneSoundNonNull xs z) (hskip : zmSkipLe z k = true) :
+    ∀ x, x ∈ xs → ¬ (x ≤ k) := by
+  intro x hx hle
+  have hne : xs ≠ [] := by intro h; subst h; cases hx
+  have hnn : z.hasNonNull = true := hs.2 hne
+  have hbd := hs.1 x hx
+  simp only [zmSkipLe, hnn, Bool.not_true, Bool.false_or, decide_eq_true_eq] at hskip
+  omega
+
+theorem zm_skip_eq_notnull (xs : List Int) (z : IntZone) (k : Int)
+    (hs : ZoneSoundNonNull xs z) (hskip : zmSkipEq z k = true) :
+    ∀ x, x ∈ xs → x ≠ k := by
+  intro x hx heq
+  have hne : xs ≠ [] := by intro h; subst h; cases hx
+  have hnn : z.hasNonNull = true := hs.2 hne
+  have hbd := hs.1 x hx
+  simp only [zmSkipEq, hnn, Bool.not_true, Bool.false_or, Bool.or_eq_true, decide_eq_true_eq] at hskip
+  omega
+
+theorem zm_skip_ge_notnull (xs : List Int) (z : IntZone) (k : Int)
+    (hs : ZoneSoundNonNull xs z) (hskip : zmSkipGe z k = true) :
+    ∀ x, x ∈ xs → ¬ (x ≥ k) := by
+  intro x hx hge
+  have hne : xs ≠ [] := by intro h; subst h; cases hx
+  have hnn : z.hasNonNull = true := hs.2 hne
+  have hbd := hs.1 x hx
+  simp only [zmSkipGe, hnn, Bool.not_true, Bool.false_or, decide_eq_true_eq] at hskip
+  omega
+
+theorem zm_skip_gt_notnull (xs : List Int) (z : IntZone) (k : Int)
+    (hs : ZoneSoundNonNull xs z) (hskip : zmSkipGt z k = true) :
+    ∀ x, x ∈ xs → ¬ (x > k) := by
+  intro x hx hgt
+  have hne : xs ≠ [] := by intro h; subst h; cases hx
+  have hnn : z.hasNonNull = true := hs.2 hne
+  have hbd := hs.1 x hx
+  simp only [zmSkipGt, hnn, Bool.not_true, Bool.false_or, decide_eq_true_eq] at hskip
+  omega
+
+theorem zm_skip_ne_notnull (xs : List Int) (z : IntZone) (k : Int)
+    (hs : ZoneSoundNonNull xs z) (hskip : zmSkipNe z k = true) :
+    ∀ x, x ∈ xs → ¬ (x ≠ k) := by
+  intro x hx hne_x
+  have hne : xs ≠ [] := by intro h; subst h; cases hx
+  have hnn : z.hasNonNull = true := hs.2 hne
+  have hbd := hs.1 x hx
+  simp only [zmSkipNe, hnn, Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq] at hskip
+  omega
+
+theorem zm_skip_between_notnull (xs : List Int) (z : IntZone) (lo hi : Int)
+    (hs : ZoneSoundNonNull xs z) (hskip : zmSkipBetween z lo hi = true) :
+    ∀ x, x ∈ xs → ¬ (lo ≤ x ∧ x ≤ hi) := by
+  intro x hx ⟨hlo, hhi⟩
+  have hne : xs ≠ [] := by intro h; subst h; cases hx
+  have hnn : z.hasNonNull = true := hs.2 hne
+  have hbd := hs.1 x hx
+  simp only [zmSkipBetween, hnn, Bool.not_true, Bool.false_or, Bool.or_eq_true, decide_eq_true_eq] at hskip
+  omega
+
+-- 8..16: Nullable zone-map pruning (3VL: none never matches comparison predicates)
+theorem zm_skip_lt_nullable (xs : List (Option Int)) (z : IntZone) (k : Int)
+    (hs : ZoneSoundNullable xs z) (hskip : zmSkipLt z k = true) :
+    ∀ x, some x ∈ xs → ¬ (x < k) := by
+  intro x hx hlt
+  obtain ⟨hmin, _, hnn⟩ := hs.1 x hx
+  simp only [zmSkipLt, hnn, Bool.not_true, Bool.false_or, decide_eq_true_eq] at hskip
+  omega
+
+theorem zm_skip_le_nullable (xs : List (Option Int)) (z : IntZone) (k : Int)
+    (hs : ZoneSoundNullable xs z) (hskip : zmSkipLe z k = true) :
+    ∀ x, some x ∈ xs → ¬ (x ≤ k) := by
+  intro x hx hle
+  obtain ⟨hmin, _, hnn⟩ := hs.1 x hx
+  simp only [zmSkipLe, hnn, Bool.not_true, Bool.false_or, decide_eq_true_eq] at hskip
+  omega
+
+theorem zm_skip_eq_nullable (xs : List (Option Int)) (z : IntZone) (k : Int)
+    (hs : ZoneSoundNullable xs z) (hskip : zmSkipEq z k = true) :
+    ∀ x, some x ∈ xs → x ≠ k := by
+  intro x hx heq
+  obtain ⟨hmin, hmax, hnn⟩ := hs.1 x hx
+  simp only [zmSkipEq, hnn, Bool.not_true, Bool.false_or, Bool.or_eq_true, decide_eq_true_eq] at hskip
+  omega
+
+theorem zm_skip_ge_nullable (xs : List (Option Int)) (z : IntZone) (k : Int)
+    (hs : ZoneSoundNullable xs z) (hskip : zmSkipGe z k = true) :
+    ∀ x, some x ∈ xs → ¬ (x ≥ k) := by
+  intro x hx hge
+  obtain ⟨_, hmax, hnn⟩ := hs.1 x hx
+  simp only [zmSkipGe, hnn, Bool.not_true, Bool.false_or, decide_eq_true_eq] at hskip
+  omega
+
+theorem zm_skip_gt_nullable (xs : List (Option Int)) (z : IntZone) (k : Int)
+    (hs : ZoneSoundNullable xs z) (hskip : zmSkipGt z k = true) :
+    ∀ x, some x ∈ xs → ¬ (x > k) := by
+  intro x hx hgt
+  obtain ⟨_, hmax, hnn⟩ := hs.1 x hx
+  simp only [zmSkipGt, hnn, Bool.not_true, Bool.false_or, decide_eq_true_eq] at hskip
+  omega
+
+theorem zm_skip_ne_nullable (xs : List (Option Int)) (z : IntZone) (k : Int)
+    (hs : ZoneSoundNullable xs z) (hskip : zmSkipNe z k = true) :
+    ∀ x, some x ∈ xs → ¬ (x ≠ k) := by
+  intro x hx hne
+  obtain ⟨hmin, hmax, hnn⟩ := hs.1 x hx
+  simp only [zmSkipNe, hnn, Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq] at hskip
+  omega
+
+theorem zm_skip_between_nullable (xs : List (Option Int)) (z : IntZone) (lo hi : Int)
+    (hs : ZoneSoundNullable xs z) (hskip : zmSkipBetween z lo hi = true) :
+    ∀ x, some x ∈ xs → ¬ (lo ≤ x ∧ x ≤ hi) := by
+  intro x hx ⟨hlo, hhi⟩
+  obtain ⟨hmin, hmax, hnn⟩ := hs.1 x hx
+  simp only [zmSkipBetween, hnn, Bool.not_true, Bool.false_or, Bool.or_eq_true, decide_eq_true_eq] at hskip
+  omega
+
+theorem zm_skip_is_null (xs : List (Option Int)) (z : IntZone)
+    (hs : ZoneSoundNullable xs z) (hskip : zmSkipIsNull z = true) :
+    none ∉ xs := by
+  intro hmem
+  have h := hs.2 hmem
+  simp [zmSkipIsNull, h] at hskip
+
+theorem zm_skip_is_not_null (xs : List (Option Int)) (z : IntZone)
+    (hs : ZoneSoundNullable xs z) (hskip : zmSkipIsNotNull z = true) :
+    ∀ x, some x ∉ xs := by
+  intro x hmem
+  have h := (hs.1 x hmem).2.2
+  simp [zmSkipIsNotNull, h] at hskip
+
+/-! ## 2. 3VL (Option Bool) & Bag Relational Rewrites (8 Theorems) -/
+
+def triAnd (a b : Option Bool) : Option Bool :=
+  match a, b with
+  | some false, _ => some false
+  | _, some false => some false
+  | some true, some true => some true
+  | _, _ => none
+
+def keep3 (p : α → Option Bool) (x : α) : Bool :=
+  match p x with
+  | some true => true
+  | _ => false
+
+def filter3 (p : α → Option Bool) (xs : List α) : List α :=
+  xs.filter (keep3 p)
+
+-- 17. Conjunctive filter split/merge under 3VL (preserves exact bag/list)
+theorem filter_and_split_merge (p q : α → Option Bool) (xs : List α) :
+    filter3 (fun x => triAnd (p x) (q x)) xs = filter3 q (filter3 p xs) := by
+  unfold filter3
+  rw [List.filter_filter]
+  congr 1
+  funext x
+  cases hp : p x with
+  | none =>
+    cases hq : q x with
+    | none => simp [keep3, triAnd, hp, hq]
+    | some b => cases b <;> simp [keep3, triAnd, hp, hq]
+  | some b1 =>
+    cases b1 with
+    | false =>
+      cases hq : q x with
+      | none => simp [keep3, triAnd, hp, hq]
+      | some b2 => cases b2 <;> simp [keep3, triAnd, hp, hq]
+    | true =>
+      cases hq : q x with
+      | none => simp [keep3, triAnd, hp, hq]
+      | some b2 => cases b2 <;> simp [keep3, triAnd, hp, hq]
+
+-- 18. Unsatisfiable WHERE folds to empty list (filter context only)
+theorem filter_unsat_empty (p : α → Option Bool) (xs : List α)
+    (hunsat : ∀ x, p x ≠ some true) :
+    filter3 p xs = [] := by
+  unfold filter3
+  induction xs with
+  | nil => rfl
+  | cons a t ih =>
+    have hna : keep3 p a = false := by
+      unfold keep3
+      cases hpa : p a with
+      | none => rfl
+      | some b =>
+        cases b with
+        | false => rfl
+        | true => exact absurd hpa (hunsat a)
+    simp only [List.filter_cons, hna]
+    exact ih
+
+-- 19. Projection pruning equivalence (f ∘ proj = f when dropped cols unreferenced)
+theorem project_prune_equiv (proj : α → β) (f : β → γ) (g : α → γ) (xs : List α)
+    (heq : ∀ x, f (proj x) = g x) :
+    (xs.map proj).map f = xs.map g := by
+  induction xs with
+  | nil => rfl
+  | cons a t ih => simp [heq a, ih]
+
+-- 20. Filter pushdown past total Project (pass-through predicate)
+theorem filter_push_project (proj : α → β) (p : β → Option Bool) (xs : List α) :
+    filter3 p (xs.map proj) = (filter3 (fun x => p (proj x)) xs).map proj := by
+  unfold filter3
+  induction xs with
+  | nil => rfl
+  | cons a t ih =>
+    simp only [List.map_cons, List.filter_cons]
+    have heq : keep3 (fun x => p (proj x)) a = keep3 p (proj a) := rfl
+    rw [heq]
+    cases keep3 p (proj a) with
+    | true => exact congrArg (List.cons (proj a)) ih
+    | false => exact ih
+
+-- Bag joins with explicit residual_on predicate
+def innerJoin {L R : Type} (keyL : L → Int) (keyR : R → Int)
+    (resid : L → R → Option Bool) (ls : List L) (rs : List R) : List (L × R) :=
+  ls.flatMap fun l =>
+    (rs.filter fun r => decide (keyL l = keyR r) && keep3 (fun p => resid p.1 p.2) (l, r)).map (fun r => (l, r))
+
+def leftJoin {L R : Type} (keyL : L → Int) (keyR : R → Int)
+    (resid : L → R → Option Bool) (ls : List L) (rs : List R) : List (L × Option R) :=
+  ls.flatMap fun l =>
+    let hits := rs.filter fun r => decide (keyL l = keyR r) && keep3 (fun p => resid p.1 p.2) (l, r)
+    match hits with
+    | [] => [(l, none)]
+    | _  => hits.map (fun r => (l, some r))
+
+def semiJoin {L R : Type} (keyL : L → Int) (keyR : R → Int)
+    (resid : L → R → Option Bool) (ls : List L) (rs : List R) : List L :=
+  ls.filter fun l => rs.any fun r => decide (keyL l = keyR r) && keep3 (fun p => resid p.1 p.2) (l, r)
+
+def antiJoin {L R : Type} (keyL : L → Int) (keyR : R → Int)
+    (resid : L → R → Option Bool) (ls : List L) (rs : List R) : List L :=
+  ls.filter fun l => !(rs.any fun r => decide (keyL l = keyR r) && keep3 (fun p => resid p.1 p.2) (l, r))
+
+-- 21. Filter pushdown past Inner Join (left-side predicate, preserving residual_on)
+theorem filter_push_inner {L R : Type} (keyL : L → Int) (keyR : R → Int)
+    (resid : L → R → Option Bool) (pL : L → Option Bool) (ls : List L) (rs : List R) :
+    filter3 (fun lr => pL lr.1) (innerJoin keyL keyR resid ls rs) =
+    innerJoin keyL keyR resid (filter3 pL ls) rs := by
+  unfold innerJoin filter3
+  induction ls with
+  | nil => rfl
+  | cons l t ih =>
+    simp only [List.flatMap_cons, List.filter_append, List.filter_cons]
+    cases hp : keep3 pL l with
+    | true =>
+      have hmap : ∀ (xs : List R),
+          List.filter (keep3 (fun lr : L × R => pL lr.1)) (xs.map (fun r => (l, r))) =
+          xs.map (fun r => (l, r)) := by
+        intro xs
+        induction xs with
+        | nil => rfl
+        | cons r rt ihr =>
+          have hk : keep3 (fun lr : L × R => pL lr.1) (l, r) = true := hp
+          simp only [List.map_cons, List.filter_cons, hk, ↓reduceIte, ihr]
+      simp only [hmap, ↓reduceIte, List.flatMap_cons, ih]
+    | false =>
+      have hmap : ∀ (xs : List R),
+          List.filter (keep3 (fun lr : L × R => pL lr.1)) (xs.map (fun r => (l, r))) = [] := by
+        intro xs
+        induction xs with
+        | nil => rfl
+        | cons r rt ihr =>
+          have hk : keep3 (fun lr : L × R => pL lr.1) (l, r) = false := hp
+          simp only [List.map_cons, List.filter_cons, hk, Bool.false_eq_true, ↓reduceIte, ihr]
+      simp only [hmap, List.nil_append, Bool.false_eq_true, ↓reduceIte, ih]
+
+-- 22. Filter pushdown past Semi and Anti Join (left-side predicate)
+theorem filter_push_semi_anti {L R : Type} (keyL : L → Int) (keyR : R → Int)
+    (resid : L → R → Option Bool) (pL : L → Option Bool) (ls : List L) (rs : List R) :
+    filter3 pL (semiJoin keyL keyR resid ls rs) = semiJoin keyL keyR resid (filter3 pL ls) rs ∧
+    filter3 pL (antiJoin keyL keyR resid ls rs) = antiJoin keyL keyR resid (filter3 pL ls) rs := by
+  unfold semiJoin antiJoin filter3
+  constructor
+  · rw [List.filter_filter, List.filter_filter]
+    congr 1; funext l; exact Bool.and_comm _ _
+  · rw [List.filter_filter, List.filter_filter]
+    congr 1; funext l; exact Bool.and_comm _ _
+
+-- 23. Null-rejecting right-side predicate converts Left Join to Inner Join
+theorem left_null_reject_to_inner {L R : Type} (keyL : L → Int) (keyR : R → Int)
+    (resid : L → R → Option Bool) (p : L × Option R → Option Bool)
+    (hrej : ∀ l, p (l, none) ≠ some true) (ls : List L) (rs : List R) :
+    filter3 p (leftJoin keyL keyR resid ls rs) =
+    filter3 p ((innerJoin keyL keyR resid ls rs).map (fun lr => (lr.1, some lr.2))) := by
+  unfold leftJoin innerJoin filter3
+  induction ls with
+  | nil => rfl
+  | cons l t ih =>
+    simp only [List.flatMap_cons, List.map_append, List.filter_append]
+    have hnone : keep3 p (l, none) = false := by
+      unfold keep3
+      cases hp : p (l, none) with
+      | none => rfl
+      | some b =>
+        cases b with
+        | false => rfl
+        | true => exact absurd hp (hrej l)
+    cases hhits : rs.filter (fun r => decide (keyL l = keyR r) && keep3 (fun p => resid p.1 p.2) (l, r)) with
+    | nil =>
+      simp only [List.filter_cons, hnone, List.filter_nil, List.map_nil, List.nil_append]
+      exact ih
+    | cons r rt =>
+      have hmap : (List.map (fun r => (l, some r)) (r :: rt)) =
+          List.map (fun lr : L × R => (lr.1, some lr.2)) (List.map (fun r => (l, r)) (r :: rt)) := by
+        simp [List.map_map]
+      rw [hmap, ih]
+
+-- 24. Strong Counterexample: pushing a non-null-rejecting right predicate (IS NULL) into Left Join
+-- is UNSOUND EVEN WHEN the original post-join filter is retained!
+theorem left_right_push_counterexample :
+    ∃ (ls rs : List Int) (pR : Option Int → Option Bool),
+      filter3 (fun lr => pR lr.2) (leftJoin id id (fun _ _ => some true) ls rs) ≠
+      filter3 (fun lr => pR lr.2) (leftJoin id id (fun _ _ => some true) ls (rs.filter (fun r => keep3 pR (some r)))) := by
+  refine ⟨[1], [1], (fun r => match r with | none => some true | some _ => some false), ?_⟩
+  decide
+
+/-! ## 3. Exact / Local DwTotalOrder Aggregation Monoids (6 Theorems) -/
+
+class DwTotalOrder (α : Type) where
+  le : α → α → Bool
+  le_refl : ∀ a, le a a = true
+  le_trans : ∀ a b c, le a b = true → le b c = true → le a c = true
+  le_antisymm : ∀ a b, le a b = true → le b a = true → a = b
+  le_total : ∀ a b, le a b = true ∨ le b a = true
+
+def dwMin [DwTotalOrder α] (a b : α) : α := if DwTotalOrder.le a b then a else b
+def dwMax [DwTotalOrder α] (a b : α) : α := if DwTotalOrder.le a b then b else a
+
+def dwMinOpt [DwTotalOrder α] (a b : Option α) : Option α :=
+  match a, b with
+  | none, y => y
+  | x, none => x
+  | some x, some y => some (dwMin x y)
+
+def dwMaxOpt [DwTotalOrder α] (a b : Option α) : Option α :=
+  match a, b with
+  | none, y => y
+  | x, none => x
+  | some x, some y => some (dwMax x y)
+
+-- 25. Exact Int SUM forms a commutative monoid
+theorem agg_monoid_int_sum (a b c : Int) :
+    (a + b) + c = a + (b + c) ∧ 0 + a = a ∧ a + 0 = a ∧ a + b = b + a := by
+  omega
+
+-- 26. Exact COUNT forms a commutative monoid
+theorem agg_monoid_count (a b c : Nat) :
+    (a + b) + c = a + (b + c) ∧ 0 + a = a ∧ a + 0 = a ∧ a + b = b + a := by
+  omega
+
+-- 27. Exact AVG (sum, count) pair forms a commutative monoid
+def avgMerge (p1 p2 : Int × Nat) : Int × Nat := (p1.1 + p2.1, p1.2 + p2.2)
+
+theorem agg_monoid_avg_pair (a b c : Int × Nat) :
+    avgMerge (avgMerge a b) c = avgMerge a (avgMerge b c) ∧
+    avgMerge (0, 0) a = a ∧ avgMerge a b = avgMerge b a := by
+  rcases a with ⟨s1, n1⟩
+  rcases b with ⟨s2, n2⟩
+  rcases c with ⟨s3, n3⟩
+  simp only [avgMerge, Prod.mk.injEq]
+  omega
+
+-- Helper: dwMin associativity under DwTotalOrder
+private theorem dwMin_assoc [DwTotalOrder α] (a b c : α) :
+    dwMin (dwMin a b) c = dwMin a (dwMin b c) := by
+  unfold dwMin
+  cases hab : DwTotalOrder.le a b <;> cases hbc : DwTotalOrder.le b c
+  · have hba : DwTotalOrder.le b a = true := (DwTotalOrder.le_total a b).resolve_left (by simp [hab])
+    have hcb : DwTotalOrder.le c b = true := (DwTotalOrder.le_total b c).resolve_left (by simp [hbc])
+    have hca : DwTotalOrder.le c a = true := DwTotalOrder.le_trans c b a hcb hba
+    cases hac : DwTotalOrder.le a c
+    · simp [hbc, hac]
+    · have heq := DwTotalOrder.le_antisymm a c hac hca
+      subst heq; rw [hcb] at hab; cases hab
+  · simp [hab, hbc]
+  · cases hac : DwTotalOrder.le a c <;> simp [hac]
+  · have hac : DwTotalOrder.le a c = true := DwTotalOrder.le_trans a b c hab hbc
+    simp [hab, hac]
+
+-- Helper: dwMax associativity under DwTotalOrder
+private theorem dwMax_assoc [DwTotalOrder α] (a b c : α) :
+    dwMax (dwMax a b) c = dwMax a (dwMax b c) := by
+  unfold dwMax
+  cases hab : DwTotalOrder.le a b <;> cases hbc : DwTotalOrder.le b c
+  · have hba : DwTotalOrder.le b a = true := (DwTotalOrder.le_total a b).resolve_left (by simp [hab])
+    have hcb : DwTotalOrder.le c b = true := (DwTotalOrder.le_total b c).resolve_left (by simp [hbc])
+    have hca : DwTotalOrder.le c a = true := DwTotalOrder.le_trans c b a hcb hba
+    cases hac : DwTotalOrder.le a c
+    · simp [hab, hac]
+    · have heq := DwTotalOrder.le_antisymm a c hac hca
+      subst heq; rw [hcb] at hab; cases hab
+  · cases hac : DwTotalOrder.le a c <;> simp [hac]
+  · simp [hab, hbc]
+  · have hac : DwTotalOrder.le a c = true := DwTotalOrder.le_trans a b c hab hbc
+    simp [hbc, hac]
+
+-- 28. DwTotalOrder MIN monoid
+theorem agg_monoid_min [DwTotalOrder α] (a b c : Option α) :
+    dwMinOpt (dwMinOpt a b) c = dwMinOpt a (dwMinOpt b c) ∧
+    dwMinOpt none a = a ∧ dwMinOpt a none = a := by
+  refine ⟨?_, by cases a <;> rfl, by cases a <;> rfl⟩
+  cases a <;> cases b <;> cases c <;> simp [dwMinOpt, dwMin_assoc]
+
+-- 29. DwTotalOrder MAX monoid
+theorem agg_monoid_max [DwTotalOrder α] (a b c : Option α) :
+    dwMaxOpt (dwMaxOpt a b) c = dwMaxOpt a (dwMaxOpt b c) ∧
+    dwMaxOpt none a = a ∧ dwMaxOpt a none = a := by
+  refine ⟨?_, by cases a <;> rfl, by cases a <;> rfl⟩
+  cases a <;> cases b <;> cases c <;> simp [dwMaxOpt, dwMax_assoc]
+
+-- 30. Parallel morsel-partition equivalence for any associative monoid fold
+theorem agg_morsel_partition_equiv {M : Type} (op : M → M → M) (e : M)
+    (hassoc : ∀ a b c, op (op a b) c = op a (op b c))
+    (hidl : ∀ a, op e a = a) (hidr : ∀ a, op a e = a)
+    (morsels : List (List M)) :
+    (morsels.flatten).foldl op e = (morsels.map (fun m => m.foldl op e)).foldl op e := by
+  have hfold_shift : ∀ (xs : List M) (acc : M), xs.foldl op acc = op acc (xs.foldl op e) := by
+    intro xs
+    induction xs with
+    | nil => intro acc; simp [hidr]
+    | cons x t ih =>
+      intro acc
+      simp only [List.foldl]
+      rw [ih (op acc x), ih (op e x), hidl, hassoc]
+  induction morsels with
+  | nil => rfl
+  | cons m ms ih =>
+    simp only [List.flatten_cons, List.map_cons, List.foldl_append, List.foldl_cons]
+    rw [hidl]
+    rw [hfold_shift ms.flatten (m.foldl op e)]
+    rw [hfold_shift (ms.map (fun m => m.foldl op e)) (m.foldl op e)]
+    rw [ih]
+
+/-! ## 4. Bloom Semi-Join Soundness (3 Theorems) -/
+
+structure Bloom (K : Type) where
+  bits : K → Bool
+
+def bloomEmpty {K : Type} : Bloom K := ⟨fun _ => false⟩
+
+def bloomInsert {K : Type} [DecidableEq K] (b : Bloom K) (k : K) : Bloom K :=
+  ⟨fun x => b.bits x || decide (x = k)⟩
+
+def bloomBuild {K : Type} [DecidableEq K] (ks : List K) : Bloom K :=
+  ks.foldl bloomInsert bloomEmpty
+
+-- 31. Bloom insertion is monotone (zero false negatives)
+theorem bloom_insert_mono {K : Type} [DecidableEq K] (b : Bloom K) (k x : K)
+    (h : b.bits x = true) : (bloomInsert b k).bits x = true := by
+  simp [bloomInsert, h]
+
+private theorem bloomBuild_contains {K : Type} [DecidableEq K] (ks : List K) (b : Bloom K) (x : K) :
+    (x ∈ ks ∨ b.bits x = true) → (ks.foldl bloomInsert b).bits x = true := by
+  induction ks generalizing b with
+  | nil =>
+    intro h
+    rcases h with hmem | hbit
+    · cases hmem
+    · exact hbit
+  | cons k kt ih =>
+    intro h
+    simp only [List.foldl]
+    apply ih
+    rcases h with hmem | hbit
+    · simp only [List.mem_cons] at hmem
+      rcases hmem with rfl | htail
+      · right; simp [bloomInsert]
+      · left; exact htail
+    · right; exact bloom_insert_mono b k x hbit
+
+-- 32. Bloom probe pre-filtering is exact on Inner and Semi joins
+theorem bloom_inner_semi_sound {L R : Type} (keyL : L → Int) (keyR : R → Int)
+    (resid : L → R → Option Bool) (ls : List L) (rs : List R) :
+    let bf := bloomBuild (rs.map keyR)
+    innerJoin keyL keyR resid (ls.filter (fun l => bf.bits (keyL l))) rs =
+      innerJoin keyL keyR resid ls rs ∧
+    semiJoin keyL keyR resid (ls.filter (fun l => bf.bits (keyL l))) rs =
+      semiJoin keyL keyR resid ls rs := by
+  intro bf
+  have hmem : ∀ l r, keyL l = keyR r → r ∈ rs → bf.bits (keyL l) = true := by
+    intro l r heq hr
+    rw [heq]
+    exact bloomBuild_contains (rs.map keyR) bloomEmpty (keyR r) (Or.inl (List.mem_map_of_mem hr))
+  constructor
+  · unfold innerJoin
+    induction ls with
+    | nil => rfl
+    | cons l t ih =>
+      simp only [List.filter_cons, List.flatMap_cons]
+      cases hb : bf.bits (keyL l) with
+      | true => simp only [↓reduceIte, List.flatMap_cons, ih]
+      | false =>
+        have hzero : rs.filter (fun r => decide (keyL l = keyR r) && keep3 (fun p => resid p.1 p.2) (l, r)) = [] := by
+          rw [List.filter_eq_nil_iff]
+          intro r hr hcond
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
+          have ht := hmem l r hcond.1 hr
+          rw [hb] at ht
+          cases ht
+        simp only [Bool.false_eq_true, ↓reduceIte, hzero, List.map_nil, List.nil_append, ih]
+  · unfold semiJoin
+    rw [List.filter_filter]
+    congr 1
+    funext l
+    cases hany : (rs.any fun r => decide (keyL l = keyR r) && keep3 (fun p => resid p.1 p.2) (l, r)) with
+    | false => simp
+    | true =>
+      have hbf : bf.bits (keyL l) = true := by
+        rw [List.any_eq_true] at hany
+        obtain ⟨r, hr, hcond⟩ := hany
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
+        exact hmem l r hcond.1 hr
+      simp [hbf]
+
+-- 33. Counterexample: Bloom probe pre-filtering on Left Join or Anti Join is UNSOUND!
+theorem bloom_left_anti_forbidden :
+    ∃ (ls rs : List Int),
+      let bf := bloomBuild rs
+      leftJoin id id (fun _ _ => some true) (ls.filter (fun l => bf.bits l)) rs ≠
+        leftJoin id id (fun _ _ => some true) ls rs ∧
+      antiJoin id id (fun _ _ => some true) (ls.filter (fun l => bf.bits l)) rs ≠
+        antiJoin id id (fun _ _ => some true) ls rs := by
+  refine ⟨[1], [2], ?_⟩
+  decide
+
+/-! ## 5. ASOF JOIN Causality & Direction-Independent Tie-Break Determinism (3 Theorems) -/
+
+structure AsofRight where
+  eventTs : Int
+  availTs : Int
+  rowSeq : Nat
+  payload : Int
+  deriving DecidableEq, Repr
+
+def asofBetterBackward (tieLast : Bool) (a b : AsofRight) : Bool :=
+  if a.eventTs > b.eventTs then true
+  else if a.eventTs < b.eventTs then false
+  else if tieLast then decide (a.rowSeq > b.rowSeq) else decide (a.rowSeq < b.rowSeq)
+
+def asofBetterForward (tieLast : Bool) (a b : AsofRight) : Bool :=
+  if a.eventTs < b.eventTs then true
+  else if a.eventTs > b.eventTs then false
+  else if tieLast then decide (a.rowSeq > b.rowSeq) else decide (a.rowSeq < b.rowSeq)
+
+def pickBest (better : AsofRight → AsofRight → Bool) (xs : List AsofRight) : Option AsofRight :=
+  xs.foldl (fun acc r =>
+    match acc with
+    | none => some r
+    | some best => if better r best then some r else some best) none
+
+def asofBackwardMatch (rs : List AsofRight) (lTs cutoffTs : Int) (tieLast : Bool) : Option AsofRight :=
+  let cands := rs.filter fun r => decide (r.availTs ≤ cutoffTs) && decide (r.eventTs ≤ lTs)
+  pickBest (asofBetterBackward tieLast) cands
+
+def asofForwardMatch (rs : List AsofRight) (lTs : Int) (tieLast : Bool) : Option AsofRight :=
+  let cands := rs.filter fun r => decide (r.eventTs ≥ lTs)
+  pickBest (asofBetterForward tieLast) cands
+
+private theorem pickBest_mem (better : AsofRight → AsofRight → Bool) (xs : List AsofRight)
+    (r : AsofRight) (h : pickBest better xs = some r) : r ∈ xs := by
+  have hgen : ∀ (ys : List AsofRight) (init : Option AsofRight),
+      ys.foldl (fun acc x => match acc with | none => some x | some b => if better x b then some x else some b) init = some r →
+      r ∈ ys ∨ init = some r := by
+    intro ys
+    induction ys with
+    | nil => intro init hi; right; exact hi
+    | cons x xt ih =>
+      intro init hi
+      simp only [List.foldl] at hi
+      cases init with
+      | none =>
+        simp only at hi
+        rcases ih (some x) hi with htail | hstep
+        · left; exact List.mem_cons_of_mem x htail
+        · injection hstep with heq; subst heq; left; exact List.mem_cons_self
+      | some b =>
+        simp only at hi
+        cases hcmp : better x b with
+        | true =>
+          simp only [hcmp, ↓reduceIte] at hi
+          rcases ih (some x) hi with htail | hstep
+          · left; exact List.mem_cons_of_mem x htail
+          · injection hstep with heq; subst heq; left; exact List.mem_cons_self
+        | false =>
+          simp only [hcmp, Bool.false_eq_true, ↓reduceIte] at hi
+          rcases ih (some b) hi with htail | hstep
+          · left; exact List.mem_cons_of_mem x htail
+          · right; exact hstep
+  rcases hgen xs none h with hm | hn
+  · exact hm
+  · cases hn
+
+-- 34. Backward ASOF with availability filter guarantees zero future/backfill leakage!
+theorem asof_backward_avail_causality (rs : List AsofRight) (lTs cutoffTs : Int) (tieLast : Bool)
+    (r : AsofRight) (h : asofBackwardMatch rs lTs cutoffTs tieLast = some r) :
+    r ∈ rs ∧ r.availTs ≤ cutoffTs ∧ r.eventTs ≤ lTs := by
+  have hmem := pickBest_mem _ _ r h
+  rw [List.mem_filter] at hmem
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hmem
+  exact ⟨hmem.1, hmem.2.1, hmem.2.2⟩
+
+-- 35. Forward ASOF guarantees causal forward ordering r.eventTs >= lTs
+theorem asof_forward_causality (rs : List AsofRight) (lTs : Int) (tieLast : Bool)
+    (r : AsofRight) (h : asofForwardMatch rs lTs tieLast = some r) :
+    r ∈ rs ∧ r.eventTs ≥ lTs := by
+  have hmem := pickBest_mem _ _ r h
+  rw [List.mem_filter] at hmem
+  simp only [decide_eq_true_eq] at hmem
+  exact ⟨hmem.1, hmem.2⟩
+
+-- 36. Tie-break determinism: identical timestamp ties select strictly by FirstSeq/LastSeq
+-- independently of backward vs forward direction!
+theorem asof_tie_seq_det (a b : AsofRight) (ts : Int) (tieLast : Bool)
+    (ha : a.eventTs = ts) (hb : b.eventTs = ts) :
+    asofBetterBackward tieLast a b = asofBetterForward tieLast a b := by
+  unfold asofBetterBackward asofBetterForward
+  simp [ha, hb]
+
+/-! ## 6. Subtraction-Safe Format Bounds & Conditional MVCC Safety (6 Theorems) -/
+
+-- 37. Subtraction-based range check implies off + len <= total without integer overflow
+theorem bounds_sub_no_overflow (off len total : Nat)
+    (h1 : off ≤ total) (h2 : len ≤ total - off) :
+    off + len ≤ total := by
+  omega
+
+-- 38. Non-overlapping consecutive pages [o1, o1+l1) and [o2, o2+l2) with o1 + l1 <= o2
+theorem pages_non_overlap (o1 l1 o2 l2 idx : Nat)
+    (hdisj : o1 + l1 ≤ o2)
+    (h1 : o1 ≤ idx ∧ idx < o1 + l1)
+    (h2 : o2 ≤ idx ∧ idx < o2 + l2) : False := by
+  omega
+
+-- 39. Fixed 2048-row chunk partitioning sums identically to row_count (1..65536)
+theorem chunk_rows_partition (rows : Nat) (hpos : 0 < rows) :
+    let full := (rows - 1) / 2048
+    let tail := rows - full * 2048
+    full * 2048 + tail = rows ∧ 0 < tail ∧ tail ≤ 2048 := by
+  dsimp only
+  omega
+
+structure MvccCatalog where
+  headVer : Nat
+  retainedVers : List Nat         -- finite set of retained snapshot versions on disk
+  snaps : Nat → Option (List Nat) -- version -> referenced stripe IDs
+  liveStripes : Nat → Bool
+  leases : List Nat               -- active pinned versions (M2 online lease model)
+
+def CatalogConsistent (c : MvccCatalog) : Prop :=
+  (∀ v, c.leases.contains v = true → v ∈ c.retainedVers) ∧
+  (∀ v, c.snaps v ≠ none → v ∈ c.retainedVers) ∧
+  (∀ v stripes, c.snaps v = some stripes → ∀ sid, sid ∈ stripes → c.liveStripes sid = true)
+
+def mvccCommit (c : MvccCatalog) (newStripes : List Nat) : MvccCatalog :=
+  let nv := c.headVer + 1
+  { headVer := nv
+    retainedVers := nv :: c.retainedVers
+    snaps := fun v => if v == nv then some newStripes else c.snaps v
+    liveStripes := fun sid => c.liveStripes sid || newStripes.contains sid
+    leases := c.leases }
+
+-- Fully computable mark-and-sweep vacuum modeling REAL stripe reclamation:
+-- snapshots are strictly gated by membership in keptVers, and unreferenced stripes become false!
+def mvccVacuum (c : MvccCatalog) (expireBelow : Nat) : MvccCatalog :=
+  let keepVer (v : Nat) : Bool := !(v < expireBelow && v < c.headVer && !(c.leases.contains v))
+  let keptVers := c.retainedVers.filter keepVer
+  let keptSnaps : Nat → Option (List Nat) := fun v =>
+    if keptVers.contains v then c.snaps v else none
+  let isReferenced (sid : Nat) : Bool :=
+    keptVers.any fun v =>
+      match c.snaps v with
+      | none => false
+      | some stripes => stripes.contains sid
+  { headVer := c.headVer
+    retainedVers := keptVers
+    snaps := keptSnaps
+    liveStripes := fun sid => c.liveStripes sid && isReferenced sid
+    leases := c.leases }
+
+-- 40. Conditional MVCC snapshot immutability: publishing v_{N+1} never alters any v <= N
+theorem mvcc_snap_immutable_cond (c : MvccCatalog) (newStripes : List Nat) (v : Nat)
+    (hv : v ≤ c.headVer) :
+    (mvccCommit c newStripes).snaps v = c.snaps v := by
+  unfold mvccCommit
+  have hne : (v == c.headVer + 1) = false := by
+    simp only [beq_eq_false_iff_ne]
+    omega
+  simp [hne]
+
+-- 41. Conditional MVCC version monotonicity: commit strictly advances headVer
+theorem mvcc_version_mono_cond (c : MvccCatalog) (newStripes : List Nat) :
+    c.headVer < (mvccCommit c newStripes).headVer := by
+  simp only [mvccCommit]
+  omega
+
+-- 42a. Standalone CatalogConsistent preservation for computable mark-and-sweep vacuum (NO lease witness required!)
+theorem mvcc_vacuum_consistent_cond (c : MvccCatalog) (expireBelow : Nat)
+    (hc : CatalogConsistent c) :
+    CatalogConsistent (mvccVacuum c expireBelow) := by
+  have hkeep_fn : ∀ u, c.leases.contains u = true →
+      (!(u < expireBelow && u < c.headVer && !(c.leases.contains u))) = true := by
+    intro u hu; simp only [hu, Bool.not_true, Bool.and_false, Bool.not_false]
+  refine ⟨?_, ?_, ?_⟩
+  · intro u hu
+    simp only [mvccVacuum] at hu ⊢
+    rw [List.mem_filter]
+    exact ⟨hc.1 u hu, hkeep_fn u hu⟩
+  · intro u hne
+    simp only [mvccVacuum] at hne
+    cases hkc : (c.retainedVers.filter (fun w => !(w < expireBelow && w < c.headVer && !(c.leases.contains w)))).contains u with
+    | false =>
+      simp only [hkc, Bool.false_eq_true, ↓reduceIte] at hne
+      exact absurd rfl hne
+    | true => exact List.contains_iff_mem.mp hkc
+  · intro u stripes hs sid hmem
+    simp only [mvccVacuum] at hs ⊢
+    cases hkc : (c.retainedVers.filter (fun w => !(w < expireBelow && w < c.headVer && !(c.leases.contains w)))).contains u with
+    | false =>
+      simp only [hkc, Bool.false_eq_true, ↓reduceIte] at hs
+      cases hs
+    | true =>
+      simp only [hkc, ↓reduceIte] at hs
+      have hlive : c.liveStripes sid = true := hc.2.2 u stripes hs sid hmem
+      have hu_mem : u ∈ c.retainedVers.filter (fun w => !(w < expireBelow && w < c.headVer && !(c.leases.contains w))) :=
+        List.contains_iff_mem.mp hkc
+      have hsc : stripes.contains sid = true := List.contains_iff_mem.mpr hmem
+      simp only [hlive, Bool.true_and, List.any_eq_true]
+      exact ⟨u, hu_mem, by simp only [hs, hsc]⟩
+
+-- 42b. Conditional M2 online-lease GC safety under COMPUTABLE mark-and-sweep reclamation:
+-- vacuum genuinely reclaims unreferenced stripes while preserving CatalogConsistent AND every leased snapshot & its stripes!
+theorem mvcc_lease_gc_safe_cond (c : MvccCatalog) (expireBelow v : Nat)
+    (hc : CatalogConsistent c) (hpin : c.leases.contains v = true) :
+    CatalogConsistent (mvccVacuum c expireBelow) ∧
+    (mvccVacuum c expireBelow).snaps v = c.snaps v ∧
+    ∀ stripes, c.snaps v = some stripes →
+      ∀ sid, sid ∈ stripes → (mvccVacuum c expireBelow).liveStripes sid = true := by
+  have hcons : CatalogConsistent (mvccVacuum c expireBelow) := mvcc_vacuum_consistent_cond c expireBelow hc
+  have hv_mem : v ∈ c.retainedVers.filter (fun w => !(w < expireBelow && w < c.headVer && !(c.leases.contains w))) :=
+    hcons.1 v hpin
+  have hv_kc : (c.retainedVers.filter (fun w => !(w < expireBelow && w < c.headVer && !(c.leases.contains w)))).contains v = true :=
+    List.contains_iff_mem.mpr hv_mem
+  have hsnap : (mvccVacuum c expireBelow).snaps v = c.snaps v := by
+    simp only [mvccVacuum, hv_kc, ↓reduceIte]
+  refine ⟨hcons, hsnap, ?_⟩
+  intro stripes hs sid hmem
+  exact hcons.2.2 v stripes (by rw [hsnap]; exact hs) sid hmem
+
+end AlienDwProofs
+
+-- Strict axiom audit across all 42 theorems (must use ONLY propext, Quot.sound, Classical.choice; 0 sorryAx!)
+#print axioms AlienDwProofs.zm_skip_lt_notnull
+#print axioms AlienDwProofs.zm_skip_le_notnull
+#print axioms AlienDwProofs.zm_skip_eq_notnull
+#print axioms AlienDwProofs.zm_skip_ge_notnull
+#print axioms AlienDwProofs.zm_skip_gt_notnull
+#print axioms AlienDwProofs.zm_skip_ne_notnull
+#print axioms AlienDwProofs.zm_skip_between_notnull
+#print axioms AlienDwProofs.zm_skip_lt_nullable
+#print axioms AlienDwProofs.zm_skip_le_nullable
+#print axioms AlienDwProofs.zm_skip_eq_nullable
+#print axioms AlienDwProofs.zm_skip_ge_nullable
+#print axioms AlienDwProofs.zm_skip_gt_nullable
+#print axioms AlienDwProofs.zm_skip_ne_nullable
+#print axioms AlienDwProofs.zm_skip_between_nullable
+#print axioms AlienDwProofs.zm_skip_is_null
+#print axioms AlienDwProofs.zm_skip_is_not_null
+#print axioms AlienDwProofs.filter_and_split_merge
+#print axioms AlienDwProofs.filter_unsat_empty
+#print axioms AlienDwProofs.project_prune_equiv
+#print axioms AlienDwProofs.filter_push_project
+#print axioms AlienDwProofs.filter_push_inner
+#print axioms AlienDwProofs.filter_push_semi_anti
+#print axioms AlienDwProofs.left_null_reject_to_inner
+#print axioms AlienDwProofs.left_right_push_counterexample
+#print axioms AlienDwProofs.agg_monoid_int_sum
+#print axioms AlienDwProofs.agg_monoid_count
+#print axioms AlienDwProofs.agg_monoid_avg_pair
+#print axioms AlienDwProofs.agg_monoid_min
+#print axioms AlienDwProofs.agg_monoid_max
+#print axioms AlienDwProofs.agg_morsel_partition_equiv
+#print axioms AlienDwProofs.bloom_insert_mono
+#print axioms AlienDwProofs.bloom_inner_semi_sound
+#print axioms AlienDwProofs.bloom_left_anti_forbidden
+#print axioms AlienDwProofs.asof_backward_avail_causality
+#print axioms AlienDwProofs.asof_forward_causality
+#print axioms AlienDwProofs.asof_tie_seq_det
+#print axioms AlienDwProofs.bounds_sub_no_overflow
+#print axioms AlienDwProofs.pages_non_overlap
+#print axioms AlienDwProofs.chunk_rows_partition
+#print axioms AlienDwProofs.mvcc_snap_immutable_cond
+#print axioms AlienDwProofs.mvcc_version_mono_cond
+#print axioms AlienDwProofs.mvcc_vacuum_consistent_cond
+#print axioms AlienDwProofs.mvcc_lease_gc_safe_cond
