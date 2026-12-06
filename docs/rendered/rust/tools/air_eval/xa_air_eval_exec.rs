@@ -1441,6 +1441,23 @@ pub fn xaire_eval_l_float(op: String, args: XaaeAnyList, d0ty: Val) -> Val {
                 )
             )
         }
+        "l.fmin" | "l.fmax" => {
+            xaire_req_min_arity(
+                2,
+                op,
+                args,
+                xaire_ok_star_(
+                    (a(xaire_req_f64(nth(0, args), op)))(b(xaire_req_f64(nth(1, args), op))),
+                    (true, xaire_mk_f64(
+                        if al_truthy(&(xaire_fcmp((if (op == "l.fmin") { "olt" } else { "ogt" }), a, b))) {
+                            a
+                        } else {
+                            b
+                        }
+                    ))
+                )
+            )
+        }
         "l.fsqrt" => {
             xaire_req_min_arity(
                 1,

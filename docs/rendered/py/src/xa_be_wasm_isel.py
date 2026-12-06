@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 169 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 170 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1231,6 +1231,25 @@ def xa_be_wasm_fbin(ins, o64, o32, fx, mc, acc):
         tail(r)
     )
 
+# Lower l.fmin / l.fmax (exact `(a < b) ? a : b` / `(a > b) ? a : b`) as `select a b (f64.lt|f64.gt a b)`: the
+# ordered compare is false on NaN, so NaN and equal (signed-zero) operands pick `b` as on x86-64 and AArch64 (never
+# the NaN-propagating, zero-ordering `f64.min` / `f64.max`).
+def xa_be_wasm_fminmax(ins, fx, mc, acc):
+    args = xa_air_inst_args(ins)
+    d = head(xa_air_inst_dsts(ins))
+    tf = fx.get("tf")
+    tf2 = fx.get("tf2")
+    r0 = xa_be_wasm_op(nth(0, args), 124, None, fx, mc, acc)
+    a0 = xa_obj_wasm_local_set(tf, head(r0))
+    r1 = xa_be_wasm_op(nth(1, args), 124, None, fx, tail(r0), a0)
+    a1 = xa_obj_wasm_local_set(tf2, head(r1))
+    ab = xa_obj_wasm_local_get(tf2, xa_obj_wasm_local_get(tf, a1))
+    cmp = cons(
+        (99 if al_equal(str(xa_air_inst_op(ins)), "l.fmin") else 100),
+        xa_obj_wasm_local_get(tf2, xa_obj_wasm_local_get(tf, ab))
+    )
+    return cons(xa_be_wasm_set(xa_air_v_dst_name(d), 124, fx, xa_obj_wasm_select(cmp)), tail(r1))
+
 # Lower l.fcmp (pred a b) producing b1, covering ordered and unordered IEEE predicates.
 def xa_be_wasm_fcmp(ins, fx, mc, acc):
     args = xa_air_inst_args(ins)
@@ -2141,6 +2160,7 @@ def xa_be_wasm_lower_inst(ins, bi, ii, fx, mc, acc):
         "l.fma"(xa_be_wasm_emit_fma(ins, fx, mc, acc)),
         "l.fmsub"(xa_be_wasm_emit_fma_ex(ins, True, fx, mc, acc)),
         "l.fcmp"(xa_be_wasm_fcmp(ins, fx, mc, acc)),
+        "l.fmin"("l.fmax")(xa_be_wasm_fminmax(ins, fx, mc, acc)),
         ("l.zext"(
             "l.sext",
             "l.trunc",

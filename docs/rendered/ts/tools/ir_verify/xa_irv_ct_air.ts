@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 158 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -795,7 +795,7 @@ export function xctRtKind(name: string): unknown {
     al_equal(name, "rt_fbip_strbuf_push_u16") ||
     al_equal(name, "rt_fbip_strbuf_push_byte"))) {
     return "sbpush";
-  } else if (al_equal(name, "rt_b_strbuf_to_str")) {
+  } else if ((al_equal(name, "rt_b_strbuf_to_str") || al_equal(name, "rt_fbip_strbuf_to_str"))) {
     return "sbstr";
   } else if ((al_equal(name, "rt_w1d_vec_writable") ||
     al_equal(name, "rt_w1d_strbuf_writable") ||
@@ -806,6 +806,7 @@ export function xctRtKind(name: string): unknown {
   } else if ((al_equal(name, "rt_prim_oob") ||
     al_equal(name, "rt_b_error") ||
     al_equal(name, "rt_sb_stack_err") ||
+    al_equal(name, "rt_div_zero") ||
     al_truthy(xavStrStartsWithP(name, "rt_err_")))) {
     return "abort";
   } else {
@@ -881,7 +882,11 @@ export function xctRtWrite(c: XaiCfgMap, kind: string, name: string, args: reado
     const c1 = xctNeedPub(c, a0, ("buffer pointer passed to " + name), where);
     const [ms, mfx] = xctRgReadLoop(c1, xctBaseIds(a0), 8n, null, true);
     const [cs, cfx] = xctRgReadLoop(c1, xctBaseIds(a0), 24n, null, true);
-    return [xctRgPut(c1, site, ms, cs, null, "str"), xctPtrAv(site, "str")];
+    return [xctRgPut((
+      al_truthy(ms)
+        ? xctViol(c1, (where + ": secret buffer length passed to " + name + " (length-dependent copy)"))
+        : c1
+    ), site, ms, cs, null, "str"), xctPtrAv(site, "str")];
   }
 }
 
@@ -1723,12 +1728,18 @@ export function xctFloatOpP(op: string): boolean {
               (
                 al_equal(op, "l.fmsub") ||
                 (
-                  al_equal(op, "l.fcmp") ||
+                  al_equal(op, "l.fmin") ||
                   (
-                    al_equal(op, "l.cvt.i64.f64") ||
+                    al_equal(op, "l.fmax") ||
                     (
-                      al_equal(op, "l.cvt.f64.i64") ||
-                      (al_equal(op, "l.cvt.f32.f64") || al_equal(op, "l.cvt.f64.f32"))
+                      al_equal(op, "l.fcmp") ||
+                      (
+                        al_equal(op, "l.cvt.i64.f64") ||
+                        (
+                          al_equal(op, "l.cvt.f64.i64") ||
+                          (al_equal(op, "l.cvt.f32.f64") || al_equal(op, "l.cvt.f64.f32"))
+                        )
+                      )
                     )
                   )
                 )
@@ -1889,13 +1900,35 @@ export function xctEvalInst(c: XaiCfgMap, ins: unknown): XaiCfgMap {
   }
 }
 
-/** Multi-destination arithmetic (overflow/carry pairs): every result carries the joined operand taint. */
+/** True when multiplying signed 61-bit fixnum a by small non-negative constant b (0..8) cannot overflow signed i64. */
+export function xctFixMulNoOvfP(a: unknown, b: unknown): boolean {
+  return (
+    al_truthy(xctFx(a))
+      ? (al_truthy(xctKnownP(b)) ? (al_bool((xctKo(b) >= 0n)) && al_bool((xctKo(b) <= 8n))) : null)
+      : null
+  );
+}
+
+/**
+ * Multi-destination arithmetic (overflow/carry pairs): l.mul.ovf of a proven fixnum by 0..8 cannot overflow signed i64
+ * (the RT-4 i64-vec lane tag check `l.mul.ovf lane 8`), so its overflow flag is public 0; other pairs join taint.
+ */
 export function xctEvalMulti(c: XaiCfgMap, op: string, dsts: readonly unknown[], args: readonly unknown[]): unknown {
   const avs = xctOpnds(c, args);
-  if (al_truthy(xctAllP(avs))) {
-    return xctDefDsts(c, dsts, xctData(avs));
-  } else {
+  if ((!al_truthy(xctAllP(avs)))) {
     return c;
+  } else if ((al_equal(op, "l.mul.ovf") &&
+    (xavListLen(dsts) === 2n) &&
+    (xavListLen(avs) === 2n) &&
+    (al_truthy(xctFixMulNoOvfP(nth(0n, avs), nth(1n, avs))) ||
+      al_truthy(xctFixMulNoOvfP(nth(1n, avs), nth(0n, avs)))))) {
+    const a = nth(0n, avs);
+    const b = nth(1n, avs);
+    const prod = ((al_truthy(xctKnownP(b)) && (xctKo(b) === 8n)) ? xctShlK(a, 3n) : ((al_truthy(xctKnownP(a)) && (xctKo(a) === 8n)) ? xctShlK(b, 3n) : xctMul(a, b)));
+    const c1 = xctDef(c, head(nth(0n, dsts)), prod);
+    return xctDef(c1, head(nth(1n, dsts)), xctConst(0n));
+  } else {
+    return xctDefDsts(c, dsts, xctData(avs));
   }
 }
 
@@ -2351,9 +2384,13 @@ export function xctGetParsed(c: XaiCfgMap, name: string): unknown {
   }
 }
 
-/** Widen call-context arguments (keep only tag bits) once a function has many contexts, bounding recursion. */
+/**
+ * Widen call-context arguments (keep only tag bits, and an object position only when it is an exact tag offset 0..7)
+ * once a function has many contexts, bounding recursion: the widened values range over a finite set.
+ */
 export function xctWiden(v: unknown): unknown {
-  return xctMk(xctS(v), (xctKz(v) & 7n), (xctKo(v) & 7n), null, xctFx(v), xctRs(v), xctSo(v));
+  const p = xctPo(v);
+  return xctWithPo(xctMk(xctS(v), (xctKz(v) & 7n), (xctKo(v) & 7n), null, xctFx(v), xctRs(v), xctSo(v)), ((numberp(p) && (p >= 0n) && (p < 8n)) ? p : null));
 }
 
 /** Serialize an argument list into a context key suffix. */

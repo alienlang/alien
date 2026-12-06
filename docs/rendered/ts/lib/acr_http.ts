@@ -1,7 +1,11 @@
-// [Alien pure view (ts) | 103 fns, 7 structs | 77 effectful]
+// [Alien pure view (ts) | 111 fns, 7 structs | 80 effectful]
 // effects: spawn=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>;
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -51,6 +55,12 @@ function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values wh
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
 }
+function al_int(x: any): any { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
+  if (typeof x === "bigint") return x;
+  if (typeof x === "number") { if (!Number.isFinite(x)) throw new RangeError("int of a non-finite float"); return BigInt(Math.trunc(x)); }
+  if (typeof x === "string") { const m = /^[ \t\n\r]*([+-]?[0-9]+)/.exec(x); return m ? BigInt(m[1]) : 0n; }
+  throw new TypeError("int: unsupported operand");
+}
 function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
     if (b === 0n) throw new Error("division by zero");
@@ -69,10 +79,10 @@ import * as tls from "./acr_tls";
 
 import * as acr_http_parse from "./acr_http_parse";
 
-import * as acr_http_client from "./acr_http_client";
+import * as hc from "./acr_http_client";
 
 export namespace acr_http {
-  // export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-send-file, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
+  // export: httpreq, httpsendfilereq, httpresp, httpstreamhandle, httpstreamdone, httphandlerout, httpserverhandle, httpstartopts, httpclientresp, tlsgatecmd, acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-send-file, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
 
   /**
    * Commands to a connection's TLS stream gate, the only encrypter of streamed HTTPS records: Claim hands over the
@@ -126,8 +136,38 @@ export namespace acr_http {
   export function HttpPoolStats(replyTo: Pid<HttpPoolReply>, nonce: bigint): HttpPoolCmd { return { tag: "HttpPoolStats", replyTo, nonce }; }
   export function HttpPoolStop(replyTo: Pid<HttpPoolReply>, nonce: bigint): HttpPoolCmd { return { tag: "HttpPoolStop", replyTo, nonce }; }
 
-  /** A client response has textual fields, a numeric status, and normalized response headers. */
-  export type HttpResponseValue = string | bigint | ReadonlyMap<string, string | readonly string[]>;
+  /** Re-export parsed client response record from acr_http_client. */
+  export type HttpClientResp = hc.Httpclientresp;
+
+  /** Response header map accepted by acr-http-response (nil value represents an empty repeated header list). */
+  export type HttpRespHeaders = ReadonlyMap<string, string | readonly string[] | null>;
+
+  /** HTTP/1.1 request record passed to server handlers (HTTPS adds optional :tls-conn and gate bindings). */
+  export type HttpReq = AlRecord<{ ":body": string; ":fd": bigint; ":headers": Httpheaders; ":keep-alive": boolean; ":method": string; ":path": string; ":query": string; ":tls-conn"?: tls.Tlsconnection | null; ":tls-epoch"?: bigint | null; ":tls-gate"?: Pid<TlsGateCmd> | null; ":tls-owner"?: Pid<TlsGateAns> | null; ":version": string; ":write-timeout-ms": bigint }>;
+
+  /** Minimal request record accepted by acr-http-stream-start (satisfied by HttpReq, extended maps, and bare map). */
+  export type HttpStreamReq = ReadonlyMap<unknown, unknown>;
+
+  /** Minimal request record accepted by acr-http-send-file (satisfied by HttpReq and lightweight test maps). */
+  export type HttpSendFileReq = ReadonlyMap<unknown, unknown>;
+
+  /** Buffered HTTP/1.1 response record built by acr-http-response / acr-http-json / acr-http-text. */
+  export type HttpResp = AlRecord<{ ":body": string; ":headers": HttpRespHeaders; ":status": bigint }>;
+
+  /** Active chunked/SSE stream handle returned by acr-http-stream-start. */
+  export type HttpStreamHandle = AlRecord<{ ":fd": bigint; ":keep-alive": boolean; ":no-body": boolean; ":ok": boolean; ":raw": boolean; ":timeout-ms": bigint; ":tls-fd"?: bigint | null; ":tls-gate"?: Pid<TlsGateCmd> | null; ":tls-sid"?: bigint | null; ":tls-starter"?: Pid<TlsGateAns> | null }>;
+
+  /** Stream completion marker returned by acr-http-stream-end and zero-copy acr-http-send-file. */
+  export type HttpStreamDone = AlRecord<{ ":keep-alive": boolean; ":ok": boolean; ":streamed": boolean }>;
+
+  /** Handler return union: either a buffered HttpResp or an HttpStreamDone completion marker. */
+  export type HttpHandlerOut = HttpResp | HttpStreamDone;
+
+  /** Running HTTP/HTTPS server handle returned by acr-http-start and acr-https-serve*. */
+  export type HttpServerHandle = AlRecord<{ ":acceptors"?: bigint | null; ":lfd": bigint; ":listeners"?: readonly bigint[] | null; ":port": bigint; ":reaper": Pid<HttpReaperMsg> | Pid<HttpsReaperMsg>; ":sup": Pid<sup.Supctl> }>;
+
+  /** Optional server startup configuration record accepted by acr-http-start and acr-https-serve-opts. */
+  export type HttpStartOpts = ReadonlyMap<unknown, unknown>;
 
   /** Replies are correlated with the pool PID so independent pools can share a caller mailbox. */
   export type HttpPoolReply = { tag: "HttpPoolSocket"; from: Pid<HttpPoolCmd>; nonce: bigint; claimNonce: bigint; fd: bigint | null } | { tag: "HttpPoolReturned"; from: Pid<HttpPoolCmd>; nonce: bigint } | { tag: "HttpPoolCounts"; from: Pid<HttpPoolCmd>; nonce: bigint; counts: ReadonlyMap<string, bigint> } | { tag: "HttpPoolStopped"; from: Pid<HttpPoolCmd>; nonce: bigint };
@@ -157,72 +197,48 @@ export namespace acr_http {
     return null;
   }
 
-  /**
-   * Request, response, stream and server records are heterogeneous maps keyed by symbols. Under
-   * --strict-types their value type is a type parameter: a record is built as a mixed literal, then
-   * widened here at zero cost (the constant-false join only steers the type checker).
-   */
+  /** Extracts an integer option from opts (or default-val when absent or nil). */
   // local
-  function hrec<U, V>(m: ReadonlyMap<string, U>): ReadonlyMap<string, V> {
-    const e = ((0n === 1n) ? sym("hrec") : m);
-    return e;
-  }
-
-  /** Extracts an integer option from opts map or returns default-val (non-integer values fall back too). */
-  // local
-  function optI64<U>(opts: ReadonlyMap<string, U> | null, key: string, defaultVal: bigint): bigint {
-    if ((mapp(opts) && opts.has(key))) {
-      const v = ((0n === 1n) ? sym("opt") : (opts.get(key) ?? null));
-      if ((numberp(v) && (!f64p(v)))) {
-        return v;
-      } else {
-        return defaultVal;
-      }
-    } else {
+  function optI64(val: bigint | null, defaultVal: bigint): bigint {
+    if ((val === null)) {
       return defaultVal;
+    } else {
+      return val;
     }
   }
 
-  /** Builds an HTTP response map with :status, :headers, and :body fields. */
-  export function acrHttpResponse<K, U, V>(status: bigint, headers: ReadonlyMap<K, U> | null, body: string): ReadonlyMap<string, V> {
-    return hrec(new Map<any, any>([
+  /** Builds an HTTP response record with :status, :headers, and :body fields. */
+  export function acrHttpResponse(status: bigint, headers: HttpRespHeaders | null, body: string): HttpResp {
+    return new Map<any, any>([
       [sym(":status"), status],
-      [sym(":headers"), (mapp(headers) ? headers : new Map())],
+      [sym(":headers"), ((headers === null) ? new Map() : headers)],
       [sym(":body"), (stringp(body) ? body : "")]
-    ]));
+    ]);
   }
 
   /** Builds a JSON HTTP response with Content-Type: application/json; charset=utf-8. */
-  export function acrHttpJson<V>(status: bigint, body: string): ReadonlyMap<string, V> {
+  export function acrHttpJson(status: bigint, body: string): HttpResp {
     return acrHttpResponse(status, new Map<any, any>([["content-type", "application/json; charset=utf-8"]]), body);
   }
 
   /** Builds a plain-text HTTP response with Content-Type: text/plain; charset=utf-8. */
-  export function acrHttpText<V>(status: bigint, body: string): ReadonlyMap<string, V> {
+  export function acrHttpText(status: bigint, body: string): HttpResp {
     return acrHttpResponse(status, new Map<any, any>([["content-type", "text/plain; charset=utf-8"]]), body);
   }
 
   /** Returns t if status forbids a response body and an implied Content-Length (1xx, 204, 304). */
   // local
-  function statusNoBodyP<A>(status: A): boolean {
-    const s = ((0n === 1n) ? sym("status") : status);
+  function statusNoBodyP(status: bigint): boolean {
     return (
-      numberp(s) &&
-      (
-        al_bool((!f64p(s))) &&
-        (
-          (al_bool((s >= 100n)) && al_bool((s < 200n))) ||
-          (al_bool((s === 204n)) || al_bool((s === 304n)))
-        )
-      )
+      (al_bool((status >= 100n)) && al_bool((status < 200n))) ||
+      (al_bool((status === 204n)) || al_bool((status === 304n)))
     );
   }
 
   /** Returns t if status is informational (1xx), which a client never takes as the final response to a request. */
   // local
-  function statusInterimP<A>(status: A): boolean {
-    const s = ((0n === 1n) ? sym("status") : status);
-    return (numberp(s) && (al_bool((!f64p(s))) && (al_bool((s >= 100n)) && al_bool((s < 200n)))));
+  function statusInterimP(status: bigint): boolean {
+    return (al_bool((status >= 100n)) && al_bool((status < 200n)));
   }
 
   /** Returns t if any header entry in hdrs specifies Connection containing exact token "close". */
@@ -249,18 +265,12 @@ export namespace acr_http {
     return headersCloseLoop(hdrs, mapKeys(hdrs));
   }
 
-  /** Returns t if response map resp explicitly sets a Connection header with exact token "close". */
+  /** Returns t if header map hdrs explicitly sets a Connection header with exact token "close". */
   // local
-  function respClosesConnP<V>(resp0: ReadonlyMap<string, V>): boolean {
-    const resp = ((0n === 1n) ? sym("resp") : resp0);
-    const hdrs = (resp.get(sym(":headers")) ?? null);
+  function hdrsClosesConnP(hdrs: HttpRespHeaders): boolean {
     return (
-      mapp(hdrs)
-        ? (
-          (al_len(hdrs) > 0n)
-            ? ((!((al_len(hdrs) === 1n) && hdrs.has("content-type"))) ? headersClosesConnP(hdrs) : null)
-            : null
-        )
+      (al_len(hdrs) > 0n)
+        ? ((!((al_len(hdrs) === 1n) && hdrs.has("content-type"))) ? headersClosesConnP(hdrs) : null)
         : null
     );
   }
@@ -298,23 +308,17 @@ export namespace acr_http {
   }
 
   /**
-   * Serializes a complete non-chunked HTTP/1.1 response map into a single wire string. For HEAD
+   * Serializes a complete non-chunked HTTP/1.1 response into a single wire string. For HEAD
    * requests (head-p) the body is omitted while Content-Length still reports its size; 1xx/204/304 never
    * carry a body or an implied Content-Length, so a keep-alive peer cannot read body bytes as the next
    * response; a handler's Transfer-Encoding (and Content-Length, except on HEAD and 304) is dropped.
    */
   // local
-  function formatHttpResponseWire<V>(resp0: ReadonlyMap<string, V>, keepAlive: boolean, headP: boolean): string {
-    const resp = ((0n === 1n) ? sym("resp") : resp0);
-    const status0 = (resp.get(sym(":status")) ?? null);
-    const status = (((status0 === null) && (!resp.has(sym(":status")))) ? 200n : status0);
-    const hdrs = (resp.get(sym(":headers")) ?? null);
-    const rawBody = (resp.get(sym(":body")) ?? null);
-    const body0 = (stringp(rawBody) ? rawBody : "");
+  function formatHttpResponseParts(status: bigint, hdrs: HttpRespHeaders, body0: string, keepAlive: boolean, headP: boolean): string {
     const noBody = statusNoBodyP(status);
     const body = ((al_truthy(headP) || al_truthy(noBody)) ? "" : body0);
     const statusLine = formatStatusLine(status);
-    const hlen = (mapp(hdrs) ? al_len(hdrs) : 0n);
+    const hlen = al_len(hdrs);
     const connHdr = (al_truthy(keepAlive) ? "connection: keep-alive\r\n\r\n" : "connection: close\r\n\r\n");
     if ((hlen === 0n)) {
       return formatSimpleResponse(statusLine, "", connHdr, body, al_len(body0), noBody);
@@ -325,7 +329,7 @@ export namespace acr_http {
     } else {
       const keepCl = al_or(
         (al_truthy(headP) ? al_bool((!al_truthy(noBody))) : null),
-        () => (numberp(status) && (al_bool((!f64p(status))) && al_bool((status === 304n))))
+        () => al_bool((status === 304n))
       );
       const ft = formatHeadersTracked(
         hdrs,
@@ -365,19 +369,33 @@ export namespace acr_http {
     return (al_bool((!(nw === null))) && al_bool((nw === al_len(wire))));
   }
 
+  /** Serializes and writes a complete non-chunked HTTP/1.1 response from pre-extracted fields. */
+  // local
+  /** @caps !io */
+  function writeHttpResponseParts(fd: bigint, status: bigint, hdrs: HttpRespHeaders, body: string, keepAlive: boolean, timeoutMs: bigint, headP: boolean): boolean {
+    return writeHttpWire(fd, formatHttpResponseParts(status, hdrs, body, keepAlive, headP), timeoutMs);
+  }
+
   /** Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write. */
   // local
   /** @caps !io */
-  function writeHttpResponse<V>(fd: bigint, resp0: ReadonlyMap<string, V>, keepAlive: boolean, timeoutMs: bigint, headP: boolean): boolean {
-    return writeHttpWire(fd, formatHttpResponseWire(resp0, keepAlive, headP), timeoutMs);
+  function writeHttpResponse(fd: bigint, resp: HttpResp, keepAlive: boolean, timeoutMs: bigint, headP: boolean): boolean {
+    return writeHttpResponseParts(fd, alRec8d457c8aGetStatus(resp), alRecdc2b3bfdGetHeaders(resp), alRec7aecd23aGetBody(resp), keepAlive, timeoutMs, headP);
+  }
+
+  /** Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3 from pre-extracted fields. */
+  // local
+  /** @caps !io */
+  function tlsWriteHttpResponseParts(conn: tls.Tlsconnection, status: bigint, hdrs: HttpRespHeaders, body: string, keepAlive: boolean, headP: boolean): tls.Tlsconnection | null {
+    const wire = formatHttpResponseParts(status, hdrs, body, keepAlive, headP);
+    return tls.acrTlsWrite(conn, wire);
   }
 
   /** Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3, returning updated TLSConnection or nil. */
   // local
   /** @caps !io */
-  function tlsWriteHttpResponse<V>(conn: tls.Tlsconnection, resp0: ReadonlyMap<string, V>, keepAlive: boolean, headP: boolean): tls.Tlsconnection | null {
-    const wire = formatHttpResponseWire(resp0, keepAlive, headP);
-    return tls.acrTlsWrite(conn, wire);
+  function tlsWriteHttpResponse(conn: tls.Tlsconnection, resp: HttpResp, keepAlive: boolean, headP: boolean): tls.Tlsconnection | null {
+    return tlsWriteHttpResponseParts(conn, alRec8d457c8aGetStatus(resp), alRecdc2b3bfdGetHeaders(resp), alRec7aecd23aGetBody(resp), keepAlive, headP);
   }
 
   /**
@@ -636,53 +654,22 @@ export namespace acr_http {
    */
   // local
   /** @caps (!io !actors) */
-  function tlsGateCall<V>(st: ReadonlyMap<string, V>, wire: string, finish: boolean): boolean {
-    const me: Pid<TlsGateAns> = self();
-    const sid = (st.get(sym(":tls-sid")) ?? null);
-    const tmo = (st.get(sym(":timeout-ms")) ?? null);
-    const nonce = sysTimeNs();
-    const res = tlsGateRequest((st.get(sym(":tls-gate")) ?? null), TlsGateWrite(me, sid, nonce, wire, finish), sid, nonce, ((tmo > 0n) ? tmo : 15000n), (st.get(sym(":tls-fd")) ?? null));
-    return al_eq(al_at(res, 0n), sym("ok"));
+  function tlsGateCall(st: HttpStreamHandle, wire: string, finish: boolean): boolean {
+    if ((st.has(sym(":tls-gate")) && st.has(sym(":tls-sid")) && st.has(sym(":tls-fd")))) {
+      const me: Pid<TlsGateAns> = self();
+      const sid = alReccff82d91GetTlsSid(st);
+      const tmo = alRecca3d4664GetTimeoutMs(st);
+      const nonce = sysTimeNs();
+      const res = tlsGateRequest(alReca24811b6GetTlsGate(st), TlsGateWrite(me, sid, nonce, wire, finish), sid, nonce, ((tmo > 0n) ? tmo : 15000n), alReccc2082fdGetTlsFd(st));
+      return al_eq(al_at(res, 0n), sym("ok"));
+    } else {
+      return null;
+    }
   }
 
-  /**
-   * Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
-   * Handler framing fields are replaced; an informational status never keeps the connection alive. Over HTTPS
-   * only the connection actor may start, with the unmodified current request map (anything else is refused
-   * without writing); its TLS gate grants one stream per request, whose handle any actor may write and end.
-   * RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
-   * connection closes to delimit it (:raw), while HTTP/1.1 (and any bare fd) keeps chunked framing.
-   */
-  /** @caps (!io !actors) */
-  export function acrHttpStreamStart<A, K, U, V>(reqOrFd: A, status: bigint, headers: ReadonlyMap<K, U> | null): ReadonlyMap<string, V> {
-    const rq = ((0n === 1n) ? sym("req") : reqOrFd);
-    const isReq = mapp(rq);
-    const fd = (al_truthy(isReq) ? (rq.get(sym(":fd")) ?? null) : rq);
-    const noBody = al_or(
-      statusNoBodyP(status),
-      () => (al_truthy(isReq) ? al_equal((rq.get(sym(":method")) ?? null), "HEAD") : null)
-    );
-    const raw = (
-      al_truthy(isReq)
-        ? (al_bool((!al_truthy(noBody))) && al_equal((rq.get(sym(":version")) ?? null), "HTTP/1.0"))
-        : null
-    );
-    const ka = (
-      (al_truthy(isReq) && rq.has(sym(":keep-alive")) && (!al_truthy(statusInterimP(status))))
-        ? (rq.get(sym(":keep-alive")) ?? null)
-        : null
-    );
-    const tmo = (
-      (al_truthy(isReq) && rq.has(sym(":write-timeout-ms")))
-        ? (rq.get(sym(":write-timeout-ms")) ?? null)
-        : 15000n
-    );
-    const hdrs = (mapp(headers) ? headers : new Map());
-    const kaEff = (
-      al_truthy(ka)
-        ? (al_bool((!al_truthy(raw))) && al_bool((!al_truthy(headersClosesConnP(hdrs)))))
-        : null
-    );
+  /** Format the initial wire head for a chunked, raw HTTP/1.0, or header-only stream response. */
+  // local
+  function streamHeadWire<K, U>(status: bigint, hdrs: ReadonlyMap<K, U>, noBody: boolean, raw: boolean, kaEff: boolean): string {
     const statusLine = formatStatusLine(status);
     const hdrsOut = (al_truthy(raw) ? stripFramingLoop(hdrs, mapKeys(hdrs)) : hdrs);
     const ft = formatHeadersTracked(hdrsOut, mapKeys(hdrsOut), [statusLine], null, null, null, null, true, true);
@@ -694,29 +681,44 @@ export namespace acr_http {
         ? h2
         : cons((al_truthy(kaEff) ? "connection: keep-alive\r\n" : "connection: close\r\n"), h2)
     );
-    const wire = bytesConcat(reverse(cons("\r\n", h3)));
-    if ((al_truthy(isReq) && rq.has(sym(":tls-conn")))) {
+    return bytesConcat(reverse(cons("\r\n", h3)));
+  }
+
+  /**
+   * Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
+   * Handler framing fields are replaced; an informational status never keeps the connection alive. Over HTTPS
+   * only the connection actor may start, with the unmodified current request record (anything else is refused
+   * without writing); its TLS gate grants one stream per request, whose handle any actor may write and end.
+   * RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
+   * connection closes to delimit it (:raw), while HTTP/1.1 keeps chunked framing.
+   */
+  /** @caps (!io !actors) */
+  export function acrHttpStreamStart<K, U>(rq: HttpStreamReq, status: bigint, headers: ReadonlyMap<K, U> | null): HttpStreamHandle {
+    const fd = alReccc68065cGetFd(rq);
+    const noBody = al_or(statusNoBodyP(status), () => al_equal(alRec945096e7GetMethod(rq), "HEAD"));
+    const raw = (al_bool((!al_truthy(noBody))) && al_equal(alRecba0df65aGetVersion(rq), "HTTP/1.0"));
+    const ka = (al_truthy(statusInterimP(status)) ? null : alRec2dfc0ec2GetKeepAlive(rq));
+    const tmo = alRec9e80b356GetWriteTimeoutMs(rq);
+    const hdrs = ((headers === null) ? new Map() : headers);
+    const kaEff = (
+      al_truthy(ka)
+        ? (al_bool((!al_truthy(raw))) && al_bool((!al_truthy(headersClosesConnP(hdrs)))))
+        : null
+    );
+    const wire = streamHeadWire(status, hdrs, noBody, raw, kaEff);
+    if (rq.has(sym(":tls-conn"))) {
       const me: Pid<TlsGateAns> = self();
-      if (((!rq.has(sym(":tls-owner"))) ||
-        (!(al_equal(me, (rq.get(sym(":tls-owner")) ?? null)))) ||
-        (!(al_truthy(pidp((rq.get(sym(":tls-gate")) ?? null))))) ||
-        (!(numberp((rq.get(sym(":tls-epoch")) ?? null)))) ||
-        f64p((rq.get(sym(":tls-epoch")) ?? null)))) {
-        return hrec(new Map<any, any>([
-          [sym(":fd"), fd],
-          [sym(":keep-alive"), null],
-          [sym(":timeout-ms"), tmo],
-          [sym(":ok"), null],
-          [sym(":no-body"), noBody]
-        ]));
-      } else {
-        const gate = (rq.get(sym(":tls-gate")) ?? null);
-        const epoch = (rq.get(sym(":tls-epoch")) ?? null);
-        const tlsConn = (rq.get(sym(":tls-conn")) ?? null);
+      if ((rq.has(sym(":tls-owner")) &&
+        al_equal(me, alRecd56a0590GetTlsOwner(rq)) &&
+        rq.has(sym(":tls-gate")) &&
+        rq.has(sym(":tls-epoch")))) {
+        const gate = alRecb3f66b12GetTlsGate(rq);
+        const epoch = alRec4444ea4cGetTlsEpoch(rq);
+        const tlsConn = alRec04b1eee4GetTlsConn(rq);
         const rawFd = tlsConnFd(tlsConn);
         const nonce = sysTimeNs();
         const res = tlsGateRequest(gate, TlsGateClaim(me, epoch, nonce, tlsConn, wire, kaEff), epoch, nonce, ((tmo > 0n) ? tmo : 15000n), rawFd);
-        return hrec(new Map<any, any>([
+        return new Map<any, any>([
           [sym(":fd"), fd],
           [sym(":keep-alive"), kaEff],
           [sym(":timeout-ms"), tmo],
@@ -727,19 +729,28 @@ export namespace acr_http {
           [sym(":tls-sid"), epoch],
           [sym(":tls-fd"), rawFd],
           [sym(":tls-starter"), me]
-        ]));
+        ]);
+      } else {
+        return new Map<any, any>([
+          [sym(":fd"), fd],
+          [sym(":keep-alive"), null],
+          [sym(":timeout-ms"), tmo],
+          [sym(":ok"), null],
+          [sym(":no-body"), noBody],
+          [sym(":raw"), null]
+        ]);
       }
     } else {
       const nw = net.acrTcpWriteOpt(fd, wire, tmo);
       const ok = (al_bool((!(nw === null))) && al_bool((nw === al_len(wire))));
-      return hrec(new Map<any, any>([
+      return new Map<any, any>([
         [sym(":fd"), fd],
         [sym(":keep-alive"), kaEff],
         [sym(":timeout-ms"), tmo],
         [sym(":ok"), ok],
         [sym(":no-body"), noBody],
         [sym(":raw"), raw]
-      ]));
+      ]);
     }
   }
 
@@ -748,21 +759,20 @@ export namespace acr_http {
    * handle st (HTTP or HTTPS), returning t on success.
    */
   /** @caps (!io !actors) */
-  export function acrHttpStreamChunk<V>(st0: ReadonlyMap<string, V>, data: string): boolean {
-    const st = ((0n === 1n) ? sym("stream") : st0);
-    if ((!(al_truthy((st.get(sym(":ok")) ?? null))))) {
+  export function acrHttpStreamChunk(st: HttpStreamHandle, data: string): boolean {
+    if ((!al_truthy(alRec47e57ae1GetOk(st)))) {
       return null;
     } else {
       const n = al_len(data);
-      if ((al_truthy((st.get(sym(":no-body")) ?? null)) || (n === 0n))) {
+      if ((al_truthy(alReceace965bGetNoBody(st)) || (n === 0n))) {
         return true;
       } else {
-        const tmo = (st.get(sym(":timeout-ms")) ?? null);
-        const frame = (al_truthy((st.get(sym(":raw")) ?? null)) ? data : (intToHex(n) + "\r\n" + data + "\r\n"));
+        const tmo = alRecca3d4664GetTimeoutMs(st);
+        const frame = (al_truthy(alRec36c01d27GetRaw(st)) ? data : (intToHex(n) + "\r\n" + data + "\r\n"));
         if (st.has(sym(":tls-gate"))) {
           return tlsGateCall(st, frame, null);
         } else {
-          const fd = (st.get(sym(":fd")) ?? null);
+          const fd = alRec1a0fc160GetFd(st);
           const nw = net.acrTcpWriteOpt(fd, frame, tmo);
           return (al_bool((!(nw === null))) && al_bool((nw === al_len(frame))));
         }
@@ -772,40 +782,39 @@ export namespace acr_http {
 
   /**
    * Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the body),
-   * returning a streamed completion marker map handlers can return directly; HTTPS final state stays at the gate.
+   * returning a streamed completion marker record handlers can return directly; HTTPS final state stays at the gate.
    */
   /** @caps (!io !actors) */
-  export function acrHttpStreamEnd<U, V>(st0: ReadonlyMap<string, U>): ReadonlyMap<string, V> {
-    const st = ((0n === 1n) ? sym("stream") : st0);
-    if ((!(al_truthy((st.get(sym(":ok")) ?? null))))) {
-      return hrec(new Map<any, any>([[sym(":streamed"), true], [sym(":keep-alive"), null], [sym(":ok"), null]]));
+  export function acrHttpStreamEnd(st: HttpStreamHandle): HttpStreamDone {
+    if ((!al_truthy(alRec47e57ae1GetOk(st)))) {
+      return new Map<any, any>([[sym(":streamed"), true], [sym(":keep-alive"), null], [sym(":ok"), null]]);
     } else if (st.has(sym(":tls-gate"))) {
       const ok = tlsGateCall(st, (
-        (al_truthy((st.get(sym(":no-body")) ?? null)) || al_truthy((st.get(sym(":raw")) ?? null)))
+        (al_truthy(alReceace965bGetNoBody(st)) || al_truthy(alRec36c01d27GetRaw(st)))
           ? ""
           : "0\r\n\r\n"
       ), true);
-      return hrec(new Map<any, any>([
+      return new Map<any, any>([
         [sym(":streamed"), true],
-        [sym(":keep-alive"), (al_truthy(ok) ? (st.get(sym(":keep-alive")) ?? null) : null)],
+        [sym(":keep-alive"), (al_truthy(ok) ? alRec10711faeGetKeepAlive(st) : null)],
         [sym(":ok"), ok]
-      ]));
-    } else if ((al_truthy((st.get(sym(":no-body")) ?? null)) || al_truthy((st.get(sym(":raw")) ?? null)))) {
-      return hrec(new Map<any, any>([
+      ]);
+    } else if ((al_truthy(alReceace965bGetNoBody(st)) || al_truthy(alRec36c01d27GetRaw(st)))) {
+      return new Map<any, any>([
         [sym(":streamed"), true],
-        [sym(":keep-alive"), (st.get(sym(":keep-alive")) ?? null)],
+        [sym(":keep-alive"), alRec10711faeGetKeepAlive(st)],
         [sym(":ok"), true]
-      ]));
+      ]);
     } else {
-      const fd = (st.get(sym(":fd")) ?? null);
-      const tmo = (st.get(sym(":timeout-ms")) ?? null);
+      const fd = alRec1a0fc160GetFd(st);
+      const tmo = alRecca3d4664GetTimeoutMs(st);
       const nw = net.acrTcpWriteOpt(fd, "0\r\n\r\n", tmo);
       const ok = (al_bool((!(nw === null))) && al_bool((nw === 5n)));
-      return hrec(new Map<any, any>([
+      return new Map<any, any>([
         [sym(":streamed"), true],
-        [sym(":keep-alive"), (al_truthy(ok) ? (st.get(sym(":keep-alive")) ?? null) : null)],
+        [sym(":keep-alive"), (al_truthy(ok) ? alRec10711faeGetKeepAlive(st) : null)],
         [sym(":ok"), ok]
-      ]));
+      ]);
     }
   }
 
@@ -849,13 +858,12 @@ export namespace acr_http {
    * if closing), on both transports. Over plain TCP (including HEAD/304) the runtime reopens path
    * non-blocking and validates regular-file mode & size before writing headers + zero-copy body; over
    * HTTPS the fallback catches open/read failures cleanly as 404. A missing, unreadable, or non-regular
-   * path (directory, FIFO, socket, device) yields a 404 map; a size beyond the fixnum range yields 500.
+   * path (directory, FIFO, socket, device) yields a 404 response; a size beyond the fixnum range yields 500.
    */
   /** @caps (!io !actors !fs-ro !try) */
-  export function acrHttpSendFile<K, U, V>(req: ReadonlyMap<string, V>, status: bigint, headers: ReadonlyMap<K, U> | null, path: string): ReadonlyMap<string, V> {
-    const rq = ((0n === 1n) ? sym("req") : req);
+  export function acrHttpSendFile<K, U>(rq: HttpSendFileReq, status: bigint, headers: ReadonlyMap<K, U> | null, path: string): HttpHandlerOut {
     const st = sysStat(path);
-    const hdrs0 = (mapp(headers) ? headers : new Map());
+    const hdrs0 = ((headers === null) ? new Map() : headers);
     const closes = headersClosesConnP(hdrs0);
     const hdrs = stripFramingLoop(hdrs0, mapKeys(hdrs0));
     if (((st === null) || (!((nth(2n, st) & 61440n) === 32768n)))) {
@@ -876,14 +884,14 @@ export namespace acr_http {
       }
     } else {
       const size = head(st);
-      const fd = (rq.get(sym(":fd")) ?? null);
-      const bodyless = al_or(statusNoBodyP(status), () => al_equal((rq.get(sym(":method")) ?? null), "HEAD"));
+      const fd = alRec68b9c6e5GetFd(rq);
+      const bodyless = al_or(statusNoBodyP(status), () => al_equal(alRec945096e7GetMethod(rq), "HEAD"));
       const ka = (
         (rq.has(sym(":keep-alive")) && (!al_truthy(statusInterimP(status))))
-          ? (rq.get(sym(":keep-alive")) ?? null)
+          ? alRecbd284e9bGetKeepAlive(rq)
           : null
       );
-      const tmo = (rq.has(sym(":write-timeout-ms")) ? (rq.get(sym(":write-timeout-ms")) ?? null) : 15000n);
+      const tmo = (rq.has(sym(":write-timeout-ms")) ? alRec99b38aefGetWriteTimeoutMs(rq) : 15000n);
       const kaEff = (al_truthy(ka) ? al_bool((!al_truthy(closes))) : null);
       const ft = formatHeadersTracked(
         hdrs,
@@ -909,11 +917,11 @@ export namespace acr_http {
           return acrHttpText(404n, "Not Found");
         } else {
           const ok = (al_bool((!(nw === null))) && al_bool((nw === al_wrap((al_len(wire) + bodyCnt)))));
-          return hrec(new Map<any, any>([
+          return new Map<any, any>([
             [sym(":streamed"), true],
             [sym(":keep-alive"), (al_truthy(ok) ? kaEff : null)],
             [sym(":ok"), ok]
-          ]));
+          ]);
         }
       }
     }
@@ -929,22 +937,22 @@ export namespace acr_http {
    * One dispatch entry: its method ("*" matches any), match path, prefix flag and request handler.
    * The !e parameter publishes the handler's capabilities, so dispatch needs no dynamic call.
    */
-  export interface Route<V, W> {
+  export interface Route {
     readonly method: string;
     readonly path: string;
     readonly prefix: boolean;
-    readonly handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>);
+    readonly handler: ((a0: HttpReq) => HttpHandlerOut);
   }
 
   /** Builds an exact-path route for acr-http-router-typed ("*" as the method matches every method). */
   /** @caps !e */
-  export function acrHttpRoute<V, W>(method: string, path: string, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)): Route<V, W> {
+  export function acrHttpRoute(method: string, path: string, handler: ((a0: HttpReq) => HttpHandlerOut)): Route {
     return makeRoute(method, path, null, handler);
   }
 
   /** Builds a prefix route matching every request path that starts with path. */
   /** @caps !e */
-  export function acrHttpRoutePrefix<V, W>(method: string, path: string, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)): Route<V, W> {
+  export function acrHttpRoutePrefix(method: string, path: string, handler: ((a0: HttpReq) => HttpHandlerOut)): Route {
     return makeRoute(method, path, true, handler);
   }
 
@@ -957,7 +965,7 @@ export namespace acr_http {
    */
   // local
   /** @caps !e */
-  function indexRoutes<V, W>(routes: readonly Route<V, W>[], rank: bigint, exact: ExactRoutes, dynamic: readonly bigint[]): [ExactRoutes, readonly bigint[]] {
+  function indexRoutes(routes: readonly Route[], rank: bigint, exact: ExactRoutes, dynamic: readonly bigint[]): [ExactRoutes, readonly bigint[]] {
     if ((routes === null)) {
       return cons(exact, reverse(dynamic));
     } else {
@@ -977,7 +985,7 @@ export namespace acr_http {
   /** Only prefix or wildcard routes declared before an exact match can override it. */
   // local
   /** @caps (!io !actors !e) */
-  function routeDispatchLoop<V, W>(routes: readonly Route<V, W>[], dynamic: readonly bigint[], req: ReadonlyMap<string, V>, method: string, path: string, exact: bigint | null): ReadonlyMap<string, W> {
+  function routeDispatchLoop(routes: readonly Route[], dynamic: readonly bigint[], req: HttpReq, method: string, path: string, exact: bigint | null): HttpHandlerOut {
     if (((dynamic === null) || ((!(exact === null)) && (head(dynamic) >= exact)))) {
       if ((exact === null)) {
         return acrHttpText(404n, "Not Found");
@@ -997,17 +1005,16 @@ export namespace acr_http {
 
   /** Builds a typed handler with constant-time exact lookup and declaration-order fallback. */
   /** @caps (!io !actors !e) */
-  export function acrHttpRouterTyped<V, W>(routes: readonly Route<V, W>[]): ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>) {
+  export function acrHttpRouterTyped(routes: readonly Route[]): ((a0: HttpReq) => HttpHandlerOut) {
     if (((!(routes === null)) && (tail(routes) === null) && (!al_truthy(routePrefix(head(routes)))))) {
       const r = head(routes);
       const method = routeMethod(r);
       const path = routePath(r);
       const action = routeHandler(r);
       const anyMethod = al_equal(method, "*");
-      return ((req: ReadonlyMap<string, V>): ReadonlyMap<string, W> => {
-        const rq = ((0n === 1n) ? sym("req") : req);
-        if (((al_truthy(anyMethod) || al_equal(method, (rq.get(sym(":method")) ?? null))) &&
-          al_equal(path, (rq.get(sym(":path")) ?? null)))) {
+      return ((req: HttpReq): HttpHandlerOut => {
+        if (((al_truthy(anyMethod) || al_equal(method, alRec06043735GetMethod(req))) &&
+          al_equal(path, alRec0d61ca7fGetPath(req)))) {
           return action(req);
         } else {
           return acrHttpText(404n, "Not Found");
@@ -1017,11 +1024,10 @@ export namespace acr_http {
       const table = indexRoutes(routes, 0n, new Map(), null);
       const exact = table[0];
       const dynamic = table[1];
-      const entries: readonly Route<V, W>[] = vec(...routes);
-      return ((req: ReadonlyMap<string, V>): ReadonlyMap<string, W> => {
-        const rq = ((0n === 1n) ? sym("req") : req);
-        const method = (rq.get(sym(":method")) ?? null);
-        const path = (rq.get(sym(":path")) ?? null);
+      const entries: readonly Route[] = vec(...routes);
+      return ((req: HttpReq): HttpHandlerOut => {
+        const method = alRec06043735GetMethod(req);
+        const path = alRec0d61ca7fGetPath(req);
         const byPath = (exact.get(method) ?? null);
         const hit = ((byPath === null) ? null : (byPath.get(path) ?? null));
         return routeDispatchLoop(entries, dynamic, req, method, path, hit);
@@ -1033,17 +1039,63 @@ export namespace acr_http {
    * Route table built from a legacy untyped route list: its handlers publish no effects, so the
    * table is instantiated at !dyn and only the legacy adapter below pays for dynamic dispatch.
    */
-  export type LegacyRoute<V, W> = Route<V, W>;
+  export type LegacyRoute = Route;
 
   /** Keeps a legacy route's method/path typed: a non-string field can never match a request. */
   // local
-  function routeFieldStr<A>(field0: A): string {
-    const field = ((0n === 1n) ? sym("field") : field0);
+  function routeFieldStr<A>(field: A): string {
     if (stringp(field)) {
-      return field;
+      return al_str(field);
     } else {
       return "";
     }
+  }
+
+  /** Coerce a runtime-checked map into HttpRespHeaders at the shallow container guard boundary. */
+  // local
+  function coerceRespHdrs(h: HttpRespHeaders): HttpRespHeaders {
+    return h;
+  }
+
+  /**
+   * Normalize any map returned by an untyped/legacy handler into HttpHandlerOut (defaulting missing
+   * :headers to an empty map, dropping unknown extra keys, and ignoring a falsy :streamed nil).
+   */
+  // local
+  function normalizeHandlerMap<V>(res: ReadonlyMap<string, V>): HttpHandlerOut {
+    if ((res.has(sym(":streamed")) && (!((res.get(sym(":streamed")) ?? null) === null)))) {
+      return new Map<any, any>([
+        [sym(":streamed"), true],
+        [sym(":keep-alive"), (
+          al_bool(res.has(sym(":keep-alive"))) &&
+          al_bool((!((res.get(sym(":keep-alive")) ?? null) === null)))
+        )],
+        [sym(":ok"), (res.has(sym(":ok")) ? al_bool((!((res.get(sym(":ok")) ?? null) === null))) : true)]
+      ]);
+    } else {
+      const s0 = (res.has(sym(":status")) ? (res.get(sym(":status")) ?? null) : 200n);
+      const status = ((numberp(s0) && (!f64p(s0))) ? al_int(s0) : 200n);
+      const h0 = (res.has(sym(":headers")) ? (res.get(sym(":headers")) ?? null) : null);
+      const hdrs = (mapp(h0) ? coerceRespHdrs(h0) : new Map());
+      const b0 = (res.has(sym(":body")) ? (res.get(sym(":body")) ?? null) : "");
+      const body = (stringp(b0) ? b0 : "");
+      return new Map<any, any>([[sym(":status"), status], [sym(":headers"), hdrs], [sym(":body"), body]]);
+    }
+  }
+
+  /** Wrap an untyped legacy route handler in a typed closure whose return value is normalized to HttpHandlerOut. */
+  // local
+  /** @caps !dyn */
+  function wrapLegacyHandler<H>(handler: H): ((a0: HttpReq) => HttpHandlerOut) {
+    const fn0 = ((0n === 1n) ? sym("handler") : handler);
+    return ((req: HttpReq): HttpHandlerOut => {
+      const res = fn0(req);
+      if ((!mapp(res))) {
+        return acrHttpText(500n, "Invalid Handler Response");
+      } else {
+        return normalizeHandlerMap(res);
+      }
+    });
   }
 
   /**
@@ -1052,12 +1104,17 @@ export namespace acr_http {
    */
   // local
   /** @caps !dyn */
-  function legacyRoute<R, V, W>(route0: R): LegacyRoute<V, W> | null {
+  function legacyRoute<R>(route0: R): LegacyRoute | null {
     const route = ((0n === 1n) ? sym("route") : route0);
     if ((!pairp(route))) {
       return null;
     } else if (al_eq(head(route), sym("prefix"))) {
-      return makeRoute(routeFieldStr(nth(1n, route)), routeFieldStr(nth(2n, route)), true, nth(3n, route));
+      return makeRoute(
+        routeFieldStr(nth(1n, route)),
+        routeFieldStr(nth(2n, route)),
+        true,
+        wrapLegacyHandler(nth(3n, route))
+      );
     } else {
       const pattern = routeFieldStr(nth(1n, route));
       const n = al_len(pattern);
@@ -1066,10 +1123,10 @@ export namespace acr_http {
           routeFieldStr(nth(0n, route)),
           al_sub(pattern, 0n, al_wrap((n - 1n))),
           true,
-          nth(2n, route)
+          wrapLegacyHandler(nth(2n, route))
         );
       } else {
-        return makeRoute(routeFieldStr(nth(0n, route)), pattern, null, nth(2n, route));
+        return makeRoute(routeFieldStr(nth(0n, route)), pattern, null, wrapLegacyHandler(nth(2n, route)));
       }
     }
   }
@@ -1080,7 +1137,7 @@ export namespace acr_http {
    */
   // local
   /** @caps !dyn */
-  function legacyRoutes<R, V, W>(routes: readonly R[], acc: readonly LegacyRoute<V, W>[]): readonly LegacyRoute<V, W>[] {
+  function legacyRoutes<R>(routes: readonly R[], acc: readonly LegacyRoute[]): readonly LegacyRoute[] {
     if ((routes === null)) {
       return reverse(acc);
     } else {
@@ -1095,15 +1152,15 @@ export namespace acr_http {
    * takes the same tables statically.
    */
   /** @caps (!io !actors !dyn) */
-  export function acrHttpRouter<R, V, W>(routes: readonly R[]): ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>) {
+  export function acrHttpRouter<R>(routes: readonly R[]): ((a0: HttpReq) => HttpHandlerOut) {
     return acrHttpRouterTyped(legacyRoutes(routes, null));
   }
 
   /** Invokes the handler on every request, including cache hits, and reports whether to read again. */
   // local
   /** @caps (!io !actors !e) */
-  function serveTcpRequest<V, W>(fd: bigint, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), req: ReadonlyMap<string, V>, ka: boolean, headP: boolean, wrTmo: bigint): boolean {
-    return serveResponse(fd, ((0n === 1n) ? sym("resp") : handler(req)), ka, headP, wrTmo);
+  function serveTcpRequest<V>(fd: bigint, handler: ((a0: HttpReq) => ReadonlyMap<string, V>), req: HttpReq, ka: boolean, headP: boolean, wrTmo: bigint): boolean {
+    return serveResponse(fd, handler(req), ka, headP, wrTmo);
   }
 
   /**
@@ -1112,91 +1169,123 @@ export namespace acr_http {
    */
   // local
   /** @caps !io */
-  function serveResponse<W>(fd: bigint, resp0: ReadonlyMap<string, W>, ka: boolean, headP: boolean, wrTmo: bigint): boolean {
-    const resp = ((0n === 1n) ? sym("resp") : resp0);
+  function serveResponse<V>(fd: bigint, resp: ReadonlyMap<string, V>, ka: boolean, headP: boolean, wrTmo: bigint): boolean {
     if ((!mapp(resp))) {
       writeHttpResponse(fd, acrHttpText(500n, "Invalid Handler Response"), null, wrTmo, null);
       return null;
-    } else if (al_truthy((resp.get(sym(":streamed")) ?? null))) {
-      if ((al_truthy(ka) && al_truthy((resp.get(sym(":keep-alive")) ?? null)))) {
-        return true;
-      } else {
-        return null;
-      }
+    } else if ((resp.has(sym(":streamed")) && (!((resp.get(sym(":streamed")) ?? null) === null)))) {
+      return (
+        al_truthy(ka)
+          ? (
+            al_bool(resp.has(sym(":keep-alive"))) &&
+            al_bool((!((resp.get(sym(":keep-alive")) ?? null) === null)))
+          )
+          : null
+      );
     } else {
-      const status = (resp.get(sym(":status")) ?? null);
-      const line = (al_eq(status, 200n) ? "HTTP/1.1 200 OK\r\n" : (al_eq(status, 404n) ? "HTTP/1.1 404 Not Found\r\n" : null));
-      const hdrs = (resp.get(sym(":headers")) ?? null);
+      const s0 = (resp.has(sym(":status")) ? (resp.get(sym(":status")) ?? null) : 200n);
+      const status = ((numberp(s0) && (!f64p(s0))) ? al_int(s0) : 200n);
+      const line = ((status === 200n) ? "HTTP/1.1 200 OK\r\n" : ((status === 404n) ? "HTTP/1.1 404 Not Found\r\n" : null));
+      const h0 = (resp.has(sym(":headers")) ? (resp.get(sym(":headers")) ?? null) : null);
+      const hdrs = (mapp(h0) ? coerceRespHdrs(h0) : new Map());
       const typeLine = (
-        ((!(line === null)) && mapp(hdrs) && (al_len(hdrs) === 1n))
+        ((!(line === null)) && (al_len(hdrs) === 1n))
           ? canonicalContentTypeLine((hdrs.get("content-type") ?? null))
           : null
       );
+      const b0 = (resp.has(sym(":body")) ? (resp.get(sym(":body")) ?? null) : "");
+      const body = (stringp(b0) ? b0 : "");
       if (((!(typeLine === null)) && (!(line === null)))) {
-        const body0 = (resp.get(sym(":body")) ?? null);
-        const body = (stringp(body0) ? body0 : "");
         const conn = (al_truthy(ka) ? "connection: keep-alive\r\n\r\n" : "connection: close\r\n\r\n");
         const wire = formatSimpleResponse(line, typeLine, conn, (al_truthy(headP) ? "" : body), al_len(body), null);
         return (al_truthy(writeHttpWire(fd, wire, wrTmo)) ? ka : null);
       } else {
         const keep = (
           al_truthy(ka)
-            ? (al_bool((!al_truthy(statusInterimP(status)))) && al_bool((!al_truthy(respClosesConnP(resp)))))
+            ? (al_bool((!al_truthy(statusInterimP(status)))) && al_bool((!al_truthy(hdrsClosesConnP(hdrs)))))
             : null
         );
-        return (al_truthy(writeHttpResponse(fd, resp, keep, wrTmo, headP)) ? keep : null);
+        return (al_truthy(writeHttpResponseParts(fd, status, hdrs, body, keep, wrTmo, headP)) ? keep : null);
       }
     }
   }
 
   /**
-   * Last canonical keep-alive response of a repeated request: #(status body content-type wire), where body and
-   * content-type are the exact string objects the handler returned and wire their framed bytes ("" = none).
+   * Last canonical response on this connection: #(status body content-type wire head-p headers).
+   * The cached header map is immutable and has one canonical content-type; nil marks an unused cache.
    */
-  export type WireCache = [bigint, string, string, string];
+  export type WireCache = [bigint, string, string | null, string, boolean, HttpRespHeaders | null];
 
-  /** Placeholder cache that never matches: an empty wire marks it unused. */
+  /** Start each connection with no response to reuse. */
   // local
   function emptyWireCache(): WireCache {
-    return [0n, "", "", ""];
+    return [0n, "", null, "", null, null];
+  }
+
+  /** Inspect a fresh response header map only when it is not the cached single-entry map. */
+  // local
+  function repeatContentType<H>(headers0: H, cache: WireCache): string | null {
+    const headers = ((0n === 1n) ? sym("headers") : headers0);
+    if (((!(al_at(cache, 5n) === null)) && al_eq(headers, al_at(cache, 5n)))) {
+      return al_at(cache, 2n);
+    } else if ((mapp(headers) && (al_len(headers) === 1n))) {
+      const ct = (headers.get("content-type") ?? null);
+      if (stringp(ct)) {
+        return ct;
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
   }
 
   /**
-   * Runs the handler for a repeated keep-alive request (every request still reaches it) and writes the response.
-   * A response with the identical status, body string and content-type objects as the cached one reuses its wire
-   * bytes: strings are immutable, so the framing is byte-identical. Returns the next cache, or nil to stop.
+   * Always run the handler. Only reuse response framing when status, body and content-type objects
+   * match and both requests agree on HEAD. Returns the next cache, or nil to stop.
    */
   // local
   /** @caps (!io !actors !e) */
-  function serveRepeatRequest<V, W>(fd: bigint, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), req: ReadonlyMap<string, V>, headP: boolean, wrTmo: bigint, cache: WireCache): WireCache | null {
-    const resp = ((0n === 1n) ? sym("resp") : handler(req));
-    if (((!mapp(resp)) || al_truthy((resp.get(sym(":streamed")) ?? null)))) {
+  function serveKeepAlive<V>(fd: bigint, handler: ((a0: HttpReq) => ReadonlyMap<string, V>), req: HttpReq, headP: boolean, wrTmo: bigint, cache: WireCache): WireCache | null {
+    const resp = handler(req);
+    if (((!mapp(resp)) ||
+      (resp.has(sym(":streamed")) && (!((resp.get(sym(":streamed")) ?? null) === null))))) {
       if (al_truthy(serveResponse(fd, resp, true, headP, wrTmo))) {
         return cache;
       } else {
         return null;
       }
     } else {
-      const status = (resp.get(sym(":status")) ?? null);
-      const hdrs = (resp.get(sym(":headers")) ?? null);
-      const body0 = (resp.get(sym(":body")) ?? null);
-      const ct = ((mapp(hdrs) && (al_len(hdrs) === 1n)) ? (hdrs.get("content-type") ?? null) : null);
-      if (((al_len(al_at(cache, 3n)) > 0n) &&
-        al_eq(status, al_at(cache, 0n)) &&
+      const s0 = (resp.has(sym(":status")) ? (resp.get(sym(":status")) ?? null) : 200n);
+      const status = ((numberp(s0) && (!f64p(s0))) ? al_int(s0) : 200n);
+      const hdrs0 = (resp.has(sym(":headers")) ? (resp.get(sym(":headers")) ?? null) : null);
+      const b0 = (resp.has(sym(":body")) ? (resp.get(sym(":body")) ?? null) : "");
+      const body0 = (stringp(b0) ? b0 : "");
+      const ct = repeatContentType(hdrs0, cache);
+      if (((!(ct === null)) &&
+        (status === al_at(cache, 0n)) &&
         al_eq(body0, al_at(cache, 1n)) &&
-        al_eq(ct, al_at(cache, 2n)))) {
+        al_eq(ct, al_at(cache, 2n)) &&
+        al_eq(headP, al_at(cache, 4n)))) {
         if (al_truthy(writeHttpWire(fd, al_at(cache, 3n), wrTmo))) {
           return cache;
         } else {
           return null;
         }
       } else {
-        const line = (al_eq(status, 200n) ? "HTTP/1.1 200 OK\r\n" : (al_eq(status, 404n) ? "HTTP/1.1 404 Not Found\r\n" : null));
+        const line = ((status === 200n) ? "HTTP/1.1 200 OK\r\n" : ((status === 404n) ? "HTTP/1.1 404 Not Found\r\n" : null));
         const typeLine = (((!(line === null)) && (!(ct === null))) ? canonicalContentTypeLine(ct) : null);
-        if (((!(line === null)) && (!(typeLine === null)) && stringp(body0) && stringp(ct))) {
+        if (((!(line === null)) && (!(typeLine === null)) && stringp(ct))) {
           const wire = formatSimpleResponse(line, typeLine, "connection: keep-alive\r\n\r\n", (al_truthy(headP) ? "" : body0), al_len(body0), null);
           if (al_truthy(writeHttpWire(fd, wire, wrTmo))) {
-            return [(al_eq(status, 200n) ? 200n : 404n), body0, ct, wire];
+            return [
+              ((status === 200n) ? 200n : 404n),
+              body0,
+              ct,
+              wire,
+              headP,
+              (mapp(hdrs0) ? coerceRespHdrs(hdrs0) : null)
+            ];
           } else {
             return null;
           }
@@ -1210,33 +1299,33 @@ export namespace acr_http {
   }
 
   /**
-   * Byte-identical, standalone GET/HEAD heads need no reparsing. On a miss the entire read falls
-   * back to the cursor loop, including pipelined requests and partial headers, without discarding bytes.
+   * Only byte-identical, standalone GET/HEAD heads reuse a parse. A miss passes the complete read to
+   * the strict parser, including partial heads and pipeline suffixes. The response cache is independent.
    */
   // local
   /** @caps (!io !actors !e) */
-  function connServeRepeated<V, W>(fd: bigint, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, remReqs: bigint, wire: string, req: ReadonlyMap<string, V>, headP: boolean, want: bigint, rdTmo: bigint, wrTmo: bigint, cache: WireCache): string {
+  function connServeRepeated<V>(fd: bigint, handler: ((a0: HttpReq) => ReadonlyMap<string, V>), cfg: Httpcfg, remReqs: bigint, wire: string, req: HttpReq, headP: boolean, want: bigint, rdTmo: bigint, wrTmo: bigint, cache: WireCache): string {
     const chunk = net.acrTcpReadOpt(fd, want, rdTmo);
     if ((chunk === null)) {
       return sym("timeout");
     } else if ((al_len(chunk) === 0n)) {
       return sym("eof");
     } else if (((remReqs > 1n) && al_equal(chunk, wire))) {
-      const next = serveRepeatRequest(fd, handler, req, headP, wrTmo, cache);
+      const next = serveKeepAlive(fd, handler, req, headP, wrTmo, cache);
       if ((next === null)) {
         return sym("done");
       } else {
         return connServeRepeated(fd, handler, cfg, al_wrap((remReqs - 1n)), wire, req, headP, want, rdTmo, wrTmo, next);
       }
     } else {
-      return connServeLoop(fd, chunk, 0n, handler, cfg, remReqs);
+      return connServeLoop(fd, chunk, 0n, handler, cfg, remReqs, cache);
     }
   }
 
   /** Serves sequential requests, retaining an unread pipeline suffix via its cursor. */
   // local
   /** @caps (!io !actors !e) */
-  function connServeLoop<V, W>(fd: bigint, buf: string, start: bigint, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, remReqs: bigint): string {
+  function connServeLoop<V>(fd: bigint, buf: string, start: bigint, handler: ((a0: HttpReq) => ReadonlyMap<string, V>), cfg: Httpcfg, remReqs: bigint, cache: WireCache): string {
     if ((remReqs <= 0n)) {
       return sym("max-requests");
     } else {
@@ -1256,21 +1345,26 @@ export namespace acr_http {
         }
         return tag;
       } else {
-        const req1 = ((0n === 1n) ? sym("req") : req0);
         const nextBuf = al_at(rr, 3n);
         const nextStart = al_at(rr, 4n);
-        const reqKa = (req1.get(sym(":keep-alive")) ?? null);
+        const reqKa = (req0.get(sym(":keep-alive")) ?? null);
         const ka = (al_truthy(reqKa) ? al_bool((remReqs > 1n)) : null);
-        const req = (al_eq(reqKa, ka) ? req1 : mapPut(req1, sym(":keep-alive"), ka));
+        const req = (al_eq(reqKa, ka) ? req0 : mapPut(req0, sym(":keep-alive"), ka));
         const wrTmo = (cfg.get(sym(":write-timeout-ms")) ?? null);
         const headP = al_equal((req.get(sym(":method")) ?? null), "HEAD");
-        if ((!(al_truthy(serveTcpRequest(fd, handler, req, ka, headP, wrTmo))))) {
+        if ((!al_truthy(ka))) {
+          serveTcpRequest(fd, handler, req, null, headP, wrTmo);
           return sym("done");
-        } else if (al_truthy(al_at(rr, 5n))) {
-          const lim = al_wrap(((cfg.get(sym(":max-header-bytes")) ?? null) + 4n));
-          return connServeRepeated(fd, handler, cfg, al_wrap((remReqs - 1n)), nextBuf, req, headP, ((lim < 4096n) ? lim : 4096n), (cfg.get(sym(":read-timeout-ms")) ?? null), wrTmo, emptyWireCache());
         } else {
-          return connServeLoop(fd, nextBuf, nextStart, handler, cfg, al_wrap((remReqs - 1n)));
+          const next = serveKeepAlive(fd, handler, req, headP, wrTmo, cache);
+          if ((next === null)) {
+            return sym("done");
+          } else if (al_truthy(al_at(rr, 5n))) {
+            const lim = al_wrap(((cfg.get(sym(":max-header-bytes")) ?? null) + 4n));
+            return connServeRepeated(fd, handler, cfg, al_wrap((remReqs - 1n)), nextBuf, req, headP, ((lim < 4096n) ? lim : 4096n), (cfg.get(sym(":read-timeout-ms")) ?? null), wrTmo, next);
+          } else {
+            return connServeLoop(fd, nextBuf, nextStart, handler, cfg, al_wrap((remReqs - 1n)), next);
+          }
         }
       }
     }
@@ -1316,9 +1410,9 @@ export namespace acr_http {
    */
   // local
   /** @caps (!io !actors !e) */
-  function connActor<V, W>(fd: bigint, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, reaper: Pid<HttpReaperMsg>): string {
+  function connActor<V>(fd: bigint, handler: ((a0: HttpReq) => ReadonlyMap<string, V>), cfg: Httpcfg, reaper: Pid<HttpReaperMsg>): string {
     {
-      const tag = connServeLoop(fd, "", 0n, handler, cfg, (cfg.get(sym(":max-keep-alive-requests")) ?? null));
+      const tag = connServeLoop(fd, "", 0n, handler, cfg, (cfg.get(sym(":max-keep-alive-requests")) ?? null), emptyWireCache());
       if ((al_eq(tag, sym("eof")) || al_eq(tag, sym("eof-partial")))) {
         null;
       } else {
@@ -1461,7 +1555,7 @@ export namespace acr_http {
    */
   // local
   /** @caps (!io !actors !e) */
-  function connReaperLoop<V, W>(handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, reaperSelf: Pid<HttpReaperMsg>, active: ReadonlyMap<Pid<HttpConnMsg>, bigint>): string {
+  function connReaperLoop<V>(handler: ((a0: HttpReq) => ReadonlyMap<string, V>), cfg: Httpcfg, reaperSelf: Pid<HttpReaperMsg>, active: ReadonlyMap<Pid<HttpConnMsg>, bigint>): string {
     const msg = recv();
     if ((numberp(msg) && (!f64p(msg)))) {
       const cfd = msg;
@@ -1612,10 +1706,32 @@ export namespace acr_http {
     }
   }
 
+  /** Build an HttpCfg record from optional startup options. */
+  // local
+  function buildHttpCfg(opts: HttpStartOpts | null): Httpcfg {
+    if ((opts === null)) {
+      return new Map<any, any>([
+        [sym(":read-timeout-ms"), 15000n],
+        [sym(":write-timeout-ms"), 15000n],
+        [sym(":max-header-bytes"), 65536n],
+        [sym(":max-body-bytes"), 16777216n],
+        [sym(":max-keep-alive-requests"), 1000n]
+      ]);
+    } else {
+      return new Map<any, any>([
+        [sym(":read-timeout-ms"), optI64((opts.get(sym(":read-timeout-ms")) ?? null), 15000n)],
+        [sym(":write-timeout-ms"), optI64((opts.get(sym(":write-timeout-ms")) ?? null), 15000n)],
+        [sym(":max-header-bytes"), optI64((opts.get(sym(":max-header-bytes")) ?? null), 65536n)],
+        [sym(":max-body-bytes"), optI64((opts.get(sym(":max-body-bytes")) ?? null), 16777216n)],
+        [sym(":max-keep-alive-requests"), optI64((opts.get(sym(":max-keep-alive-requests")) ?? null), 1000n)]
+      ]);
+    }
+  }
+
   /** Acquires all listeners before starting actors, returning nil if any bind fails. */
   // local
   /** @caps (!io !actors !e) */
-  function httpStartImpl<U, V, W, X>(port: bigint, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), opts: ReadonlyMap<string, U> | null, n: bigint, reuseport: boolean): ReadonlyMap<string, X> | null {
+  function httpStartImpl<V>(port: bigint, handler: ((a0: HttpReq) => ReadonlyMap<string, V>), opts: HttpStartOpts | null, n: bigint, reuseport: boolean): HttpServerHandle | null {
     const lp = (al_truthy(reuseport) ? net.acrTcpListenReuseportOpt(port) : net.acrTcpListenOpt(port));
     if ((lp === null)) {
       return null;
@@ -1631,15 +1747,9 @@ export namespace acr_http {
       if ((listeners === null)) {
         return null;
       } else {
-        const cfg = new Map<any, any>([
-          [sym(":read-timeout-ms"), optI64(opts, sym(":read-timeout-ms"), 15000n)],
-          [sym(":write-timeout-ms"), optI64(opts, sym(":write-timeout-ms"), 15000n)],
-          [sym(":max-header-bytes"), optI64(opts, sym(":max-header-bytes"), 65536n)],
-          [sym(":max-body-bytes"), optI64(opts, sym(":max-body-bytes"), 16777216n)],
-          [sym(":max-keep-alive-requests"), optI64(opts, sym(":max-keep-alive-requests"), 1000n)]
-        ]);
-        const pollMs = optI64(opts, sym(":accept-poll-ms"), 200n);
-        const reaper = spawn(
+        const cfg = buildHttpCfg(opts);
+        const pollMs = ((opts === null) ? 200n : optI64((opts.get(sym(":accept-poll-ms")) ?? null), 200n));
+        const reaper: Pid<HttpReaperMsg> = spawn(
           (() => {
             return connReaperLoop(handler, cfg, self(), new Map());
           }),
@@ -1647,14 +1757,14 @@ export namespace acr_http {
         );
         const specs = httpListenerSpecs(acceptListeners, reaper, pollMs, 0n);
         const supPid = sup.startSupervisorTypedOpts(sym("one-for-one"), specs, 100n, 60n);
-        const handle = hrec(new Map<any, any>([
+        const handle = new Map<any, any>([
           [sym(":lfd"), lfd],
           [sym(":listeners"), listeners],
           [sym(":port"), boundPort],
           [sym(":sup"), supPid],
           [sym(":reaper"), reaper],
           [sym(":acceptors"), al_len(acceptListeners)]
-        ]));
+        ]);
         const __xar_msg = recvTimeout(5000n); // recv-match
         if (__xar_msg === null) {
           acrHttpStop(handle);
@@ -1678,39 +1788,36 @@ export namespace acr_http {
    * :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
    */
   /** @caps (!io !actors !e) */
-  export function acrHttpStart<U, V, W, R>(port: bigint, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), opts: ReadonlyMap<string, U> | null): R {
-    const n = optI64(opts, sym(":acceptors"), ((port < 0n) ? 1n : 4n));
+  export function acrHttpStart<V>(port: bigint, handler: ((a0: HttpReq) => ReadonlyMap<string, V>), opts: HttpStartOpts | null): HttpServerHandle | null {
+    const defN = ((port < 0n) ? 1n : 4n);
+    const n = ((opts === null) ? defN : optI64((opts.get(sym(":acceptors")) ?? null), defN));
     const reuseport = (
-      mapp(opts) &&
-      (
-        al_bool(opts.has(sym(":reuseport"))) &&
-        al_bool((!((opts.get(sym(":reuseport")) ?? null) === null)))
-      )
+      (!(opts === null))
+        ? (opts.has(sym(":reuseport")) ? (opts.get(sym(":reuseport")) ?? null) : null)
+        : null
     );
-    const srv = (
-      (0n === 1n)
-        ? sym("server")
-        : httpStartImpl(port, handler, opts, ((n < 1n) ? 1n : ((n > 16n) ? 16n : n)), reuseport)
-    );
-    return srv;
+    return httpStartImpl(port, handler, opts, ((n < 1n) ? 1n : ((n > 16n) ? 16n : n)), reuseport);
   }
 
-  /** Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map. */
+  /** Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle record. */
   /** @caps (!io !actors !e) */
-  export function acrHttpListen<V, W, R>(port: bigint, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)): R {
+  export function acrHttpListen<V>(port: bigint, handler: ((a0: HttpReq) => ReadonlyMap<string, V>)): HttpServerHandle | null {
     return acrHttpStart(port, handler, new Map());
   }
 
   /** Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options. */
   /** @caps (!io !actors !e) */
-  export function acrHttpServe<V, W, R>(port: bigint, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)): R {
+  export function acrHttpServe<V>(port: bigint, handler: ((a0: HttpReq) => ReadonlyMap<string, V>)): HttpServerHandle | null {
     return acrHttpStart(port, handler, new Map());
   }
 
   /** Returns the bound TCP port number of a running HTTP server handle. */
-  export function acrHttpPort<V>(handle: ReadonlyMap<string, V>): bigint {
-    const h = ((0n === 1n) ? sym("handle") : handle);
-    return (h.get(sym(":port")) ?? null);
+  export function acrHttpPort(handle: HttpServerHandle | null): bigint {
+    if ((handle === null)) {
+      throw new Error("acr-http-port: nil server handle");
+    } else {
+      return (handle.get(sym(":port")) ?? null);
+    }
   }
 
   /**
@@ -1720,67 +1827,80 @@ export namespace acr_http {
    * accept and makes each drain (accept-loop-actor), and the supervisor's kill follows the reaper's acknowledgement.
    */
   /** @caps (!io !actors) */
-  export function acrHttpStop<V>(handle0: ReadonlyMap<string, V>): boolean {
-    const handle = ((0n === 1n) ? sym("handle") : handle0);
-    const supPid = (handle.get(sym(":sup")) ?? null);
-    const lfd = (handle.get(sym(":lfd")) ?? null);
-    const reaper = (handle.get(sym(":reaper")) ?? null);
-    const me = self();
-    send(
-      reaper,
-      [sym("drain"), (handle.has(sym(":acceptors")) ? (handle.get(sym(":acceptors")) ?? null) : 1n), me]
-    );
-    if (handle.has(sym(":listeners"))) {
-      closeHttpListeners((handle.get(sym(":listeners")) ?? null));
+  export function acrHttpStop(handle: HttpServerHandle | null): boolean {
+    if ((handle === null)) {
+      return null;
     } else {
-      net.acrTcpClose(lfd);
-    }
-    {
-      const __xar_msg = recvTimeout(5000n); // recv-match
-      if (__xar_msg === null) {
-        null;
+      const supPid = (handle.get(sym(":sup")) ?? null);
+      const lfd = (handle.get(sym(":lfd")) ?? null);
+      const reaper = (handle.get(sym(":reaper")) ?? null);
+      const me: Pid<sup.Supnotice> = self();
+      send(
+        reaper,
+        cons(
+          sym("drain"),
+          cons((handle.has(sym(":acceptors")) ? (handle.get(sym(":acceptors")) ?? null) : 1n), cons(me, null))
+        )
+      );
+      if (handle.has(sym(":listeners"))) {
+        closeHttpListeners((handle.get(sym(":listeners")) ?? null));
       } else {
-        const __xar_m = __xar_msg[1];
-        if (((isPair(__xar_m) && (head(__xar_m) === sym("reaper-drained")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null))) &&
-          ((p) => al_equal(p, reaper))(head(tail(__xar_m))))) {
-          const p = head(tail(__xar_m));
-          true;
-        }
+        net.acrTcpClose(lfd);
       }
-    }
-    send(supPid, [sym("stop"), me]);
-    const acceptorsStopped = (() => {
-      const __xar_msg = recvTimeout(5000n); // recv-match
-      if (__xar_msg === null) {
-        return null;
-      } else {
-        const __xar_m = __xar_msg[1];
-        if ((isPair(__xar_m) && (head(__xar_m) === sym("sup-stopped")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null)))) {
-          const p = head(tail(__xar_m));
-          if (al_equal(p, supPid)) {
-            return true;
+      {
+        const __xar_msg = recvTimeout(5000n); // recv-match
+        if (__xar_msg === null) {
+          null;
+        } else {
+          const __xar_m = __xar_msg[1];
+          if (((isPair(__xar_m) && (head(__xar_m) === sym("reaper-drained")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null))) &&
+            ((p) => al_equal(p, reaper))(head(tail(__xar_m))))) {
+            const p = head(tail(__xar_m));
+            true;
           }
         }
-        return null;
       }
-    })();
-    send(reaper, [sym("stop"), me]);
-    const reaperStopped = (() => {
-      const __xar_msg = recvTimeout(5000n); // recv-match
-      if (__xar_msg === null) {
-        return null;
-      } else {
-        const __xar_m = __xar_msg[1];
-        if ((isPair(__xar_m) && (head(__xar_m) === sym("reaper-stopped")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null)))) {
-          const p = head(tail(__xar_m));
-          if (al_equal(p, reaper)) {
-            return true;
+      send(supPid, cons(sym("stop"), cons(me, null)));
+      const acceptorsStopped = (() => {
+        const __xar_msg = recvTimeout(5000n); // recv-match
+        if (__xar_msg === null) {
+          return null;
+        } else {
+          const __xar_m = __xar_msg[1];
+          if ((isPair(__xar_m) && (head(__xar_m) === sym("sup-stopped")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null)))) {
+            const p = head(tail(__xar_m));
+            if (al_equal(p, supPid)) {
+              return true;
+            }
           }
+          return null;
         }
-        return null;
-      }
-    })();
-    return true;
+      })();
+      send(reaper, cons(sym("stop"), cons(me, null)));
+      const reaperStopped = (() => {
+        const __xar_msg = recvTimeout(5000n); // recv-match
+        if (__xar_msg === null) {
+          return null;
+        } else {
+          const __xar_m = __xar_msg[1];
+          if ((isPair(__xar_m) && (head(__xar_m) === sym("reaper-stopped")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null)))) {
+            const p = head(tail(__xar_m));
+            if (al_equal(p, reaper)) {
+              return true;
+            }
+          }
+          return null;
+        }
+      })();
+      return true;
+    }
+  }
+
+  /** Upgrade a parsed HTTPS request into HttpReq with its effective keep-alive flag and TLS gate binding. */
+  // local
+  function httpsBindReq(req: HttpReq, ka: boolean, owner: Pid<TlsGateAns>, gate: Pid<TlsGateCmd>, epoch: bigint): HttpReq {
+    const r1 = (al_eq(alRec2eda1620GetKeepAlive(req), ka) ? req : mapPut(req, sym(":keep-alive"), ka));
+    return mapPut(mapPut(mapPut(r1, sym(":tls-owner"), owner), sym(":tls-gate"), gate), sym(":tls-epoch"), epoch);
   }
 
   /**
@@ -1790,7 +1910,7 @@ export namespace acr_http {
    */
   // local
   /** @caps (!io !actors !e) */
-  function httpsConnServeLoop<V, W>(conn: tls.Tlsconnection, buf: string, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, remReqs: bigint, gate0: Pid<TlsGateCmd> | null, epoch: bigint): tls.Tlsconnection | null {
+  function httpsConnServeLoop<V>(conn: tls.Tlsconnection, buf: string, handler: ((a0: HttpReq) => ReadonlyMap<string, V>), cfg: Httpcfg, remReqs: bigint, gate0: Pid<TlsGateCmd> | null, epoch: bigint): tls.Tlsconnection | null {
     if ((remReqs <= 0n)) {
       return conn;
     } else {
@@ -1811,17 +1931,11 @@ export namespace acr_http {
       } else {
         const me: Pid<TlsGateAns> = self();
         const gate = ((gate0 === null) ? tlsGateSpawn(me) : gate0);
-        const req1 = ((0n === 1n) ? sym("req") : req0);
         const nextBuf = al_at(rr, 3n);
-        const ka = (al_truthy((req1.get(sym(":keep-alive")) ?? null)) ? al_bool((remReqs > 1n)) : null);
-        const req2 = (
-          al_eq((req1.get(sym(":keep-alive")) ?? null), ka)
-            ? req1
-            : mapPut(req1, sym(":keep-alive"), ka)
-        );
-        const req = mapPut(mapPut(mapPut(req2, sym(":tls-owner"), me), sym(":tls-gate"), gate), sym(":tls-epoch"), epoch);
-        const headP = al_equal((req.get(sym(":method")) ?? null), "HEAD");
-        const resp = ((0n === 1n) ? sym("resp") : handler(req));
+        const ka = (al_truthy((req0.get(sym(":keep-alive")) ?? null)) ? al_bool((remReqs > 1n)) : null);
+        const req = httpsBindReq(req0, ka, me, gate, epoch);
+        const headP = al_equal(alRec06043735GetMethod(req), "HEAD");
+        const resp = handler(req);
         const tmo = (cfg.get(sym(":write-timeout-ms")) ?? null);
         const nonce = sysTimeNs();
         const closed = tlsGateRequest(gate, TlsGateClose(me, epoch, nonce), epoch, nonce, ((tmo > 0n) ? tmo : 15000n), tlsConnFd(c1));
@@ -1833,26 +1947,33 @@ export namespace acr_http {
           } else if ((al_truthy(ka) &&
             al_truthy(al_at(closed, 2n)) &&
             mapp(resp) &&
-            al_truthy((resp.get(sym(":streamed")) ?? null)) &&
-            al_truthy((resp.get(sym(":keep-alive")) ?? null)))) {
+            resp.has(sym(":streamed")) &&
+            (!((resp.get(sym(":streamed")) ?? null) === null)) &&
+            resp.has(sym(":keep-alive")) &&
+            (!((resp.get(sym(":keep-alive")) ?? null) === null)))) {
             return httpsConnServeLoop(cf, nextBuf, handler, cfg, al_wrap((remReqs - 1n)), gate, al_wrap((epoch + 1n)));
           } else {
             return cf;
           }
         } else if ((!(al_eq(outcome, sym("free"))))) {
           return null;
-        } else if ((mapp(resp) && al_truthy((resp.get(sym(":streamed")) ?? null)))) {
+        } else if ((!mapp(resp))) {
+          return tlsWriteHttpResponse(c1, acrHttpText(500n, "Invalid Handler Response"), null, null);
+        } else if ((resp.has(sym(":streamed")) && (!((resp.get(sym(":streamed")) ?? null) === null)))) {
           return null;
-        } else if (mapp(resp)) {
+        } else {
+          const s0 = (resp.has(sym(":status")) ? (resp.get(sym(":status")) ?? null) : 200n);
+          const status = ((numberp(s0) && (!f64p(s0))) ? al_int(s0) : 200n);
+          const h0 = (resp.has(sym(":headers")) ? (resp.get(sym(":headers")) ?? null) : null);
+          const hdrs = (mapp(h0) ? coerceRespHdrs(h0) : new Map());
+          const b0 = (resp.has(sym(":body")) ? (resp.get(sym(":body")) ?? null) : "");
+          const body = (stringp(b0) ? b0 : "");
           const ka2 = (
             al_truthy(ka)
-              ? (
-                al_bool((!(al_truthy(statusInterimP((resp.get(sym(":status")) ?? null)))))) &&
-                al_bool((!al_truthy(respClosesConnP(resp))))
-              )
+              ? (al_bool((!al_truthy(statusInterimP(status)))) && al_bool((!al_truthy(hdrsClosesConnP(hdrs)))))
               : null
           );
-          const c2 = tlsWriteHttpResponse(c1, resp, ka2, headP);
+          const c2 = tlsWriteHttpResponseParts(c1, status, hdrs, body, ka2, headP);
           if ((c2 === null)) {
             return null;
           } else if (al_truthy(ka2)) {
@@ -1860,8 +1981,6 @@ export namespace acr_http {
           } else {
             return c2;
           }
-        } else {
-          return tlsWriteHttpResponse(c1, acrHttpText(500n, "Invalid Handler Response"), null, null);
         }
       }
     }
@@ -1874,12 +1993,8 @@ export namespace acr_http {
    */
   // local
   /** @caps (!io !fs-ro !actors !e) */
-  function httpsConnActor<V, W>(cfd: bigint, tcfg: tls.Tlsservercfg | null, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, reaper: Pid<HttpsReaperMsg>): string {
-    const conn = (
-      (tcfg === null)
-        ? null
-        : tls.acrTlsAcceptFdOpts(cfd, tcfg, (cfg.get(sym(":handshake-timeout-ms")) ?? null))
-    );
+  function httpsConnActor<V>(cfd: bigint, tcfg: tls.Tlsservercfg | null, handler: ((a0: HttpReq) => ReadonlyMap<string, V>), cfg: Httpcfg, hsTmo: bigint, reaper: Pid<HttpsReaperMsg>): string {
+    const conn = ((tcfg === null) ? null : tls.acrTlsAcceptFdOpts(cfd, tcfg, hsTmo));
     if ((conn === null)) {
       net.acrTcpClose(cfd);
       send(reaper, cons(sym("closed"), cons(self(), null)));
@@ -1932,22 +2047,22 @@ export namespace acr_http {
    */
   // local
   /** @caps (!io !fs-ro !actors !e) */
-  function httpsReaperLoop<V, W>(tcfg: tls.Tlsservercfg | null, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, reaperSelf: Pid<HttpsReaperMsg>, active: ReadonlyMap<Pid<HttpConnMsg>, bigint>): string {
+  function httpsReaperLoop<V>(tcfg: tls.Tlsservercfg | null, handler: ((a0: HttpReq) => ReadonlyMap<string, V>), cfg: Httpcfg, hsTmo: bigint, reaperSelf: Pid<HttpsReaperMsg>, active: ReadonlyMap<Pid<HttpConnMsg>, bigint>): string {
     const msg = recv();
     if ((pairp(msg) && al_eq(head(msg), sym("accept-fd")))) {
       const cfd = nth(1n, msg);
       const cpid = spawn(
         (() => {
-          return httpsConnActor(cfd, tcfg, handler, cfg, reaperSelf);
+          return httpsConnActor(cfd, tcfg, handler, cfg, hsTmo, reaperSelf);
         }),
         null
       );
       monitor(cpid);
-      return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, mapPut(active, cpid, cfd));
+      return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, mapPut(active, cpid, cfd));
     } else if ((pairp(msg) && al_eq(head(msg), sym("closed")))) {
       const cpid = nth(1n, msg);
       const nextActive = (active.has(cpid) ? mapDel(active, cpid) : active);
-      return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, nextActive);
+      return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, nextActive);
     } else if ((pairp(msg) && al_eq(head(msg), sym("down")))) {
       const cpid = nth(1n, msg);
       const reason = nth(2n, msg);
@@ -1955,21 +2070,21 @@ export namespace acr_http {
         if ((!(al_eq(reason, sym("normal"))))) {
           net.acrTcpClose((active.get(cpid) ?? null));
         }
-        return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, mapDel(active, cpid));
+        return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, mapDel(active, cpid));
       } else {
-        return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, active);
+        return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, active);
       }
     } else if ((pairp(msg) && al_eq(head(msg), sym("drain")))) {
       const nextActive = reaperDrain(active, nth(1n, msg), null, (sysTimeNs() + 3000000000n), null);
       send(nth(2n, msg), [sym("reaper-drained"), reaperSelf]);
-      return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, nextActive);
+      return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, nextActive);
     } else if ((pairp(msg) && al_eq(head(msg), sym("stop")))) {
       reaperKillAll(active, mapKeys(active));
       httpsReaperAwaitDowns(active, (sysTimeNs() + 2000000000n));
       send(nth(1n, msg), [sym("reaper-stopped"), reaperSelf]);
       return sym("stopped");
     } else {
-      return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, active);
+      return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, active);
     }
   }
 
@@ -1993,30 +2108,24 @@ export namespace acr_http {
     }
   }
 
-  /** Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil. */
+  /** Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle record or nil. */
   // local
   /** @caps (!io !fs-ro !actors !e) */
-  function httpsStartImpl<U, V, W, X>(port: bigint, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), certDer: string, privSeed: string, opts: ReadonlyMap<string, U> | null): ReadonlyMap<string, X> | null {
+  function httpsStartImpl<V>(port: bigint, handler: ((a0: HttpReq) => ReadonlyMap<string, V>), certDer: string, privSeed: string, opts: HttpStartOpts | null): HttpServerHandle | null {
     const lp = net.acrTcpListenOpt(port);
     if ((lp === null)) {
       return null;
     } else {
       const lfd = head(lp);
       const boundPort = tail(lp);
-      const rdTmo = optI64(opts, sym(":read-timeout-ms"), 15000n);
-      const cfg = new Map<any, any>([
-        [sym(":read-timeout-ms"), rdTmo],
-        [sym(":write-timeout-ms"), optI64(opts, sym(":write-timeout-ms"), 15000n)],
-        [sym(":max-header-bytes"), optI64(opts, sym(":max-header-bytes"), 65536n)],
-        [sym(":max-body-bytes"), optI64(opts, sym(":max-body-bytes"), 16777216n)],
-        [sym(":max-keep-alive-requests"), optI64(opts, sym(":max-keep-alive-requests"), 1000n)],
-        [sym(":handshake-timeout-ms"), optI64(opts, sym(":handshake-timeout-ms"), rdTmo)]
-      ]);
-      const pollMs = optI64(opts, sym(":accept-poll-ms"), 200n);
+      const cfg = buildHttpCfg(opts);
+      const rdTmo = (cfg.get(sym(":read-timeout-ms")) ?? null);
+      const hsTmo = ((opts === null) ? rdTmo : optI64((opts.get(sym(":handshake-timeout-ms")) ?? null), rdTmo));
+      const pollMs = ((opts === null) ? 200n : optI64((opts.get(sym(":accept-poll-ms")) ?? null), 200n));
       const tcfg = tls.acrTlsServerCfgOpts(certDer, privSeed, new Map());
-      const reaper = spawn(
+      const reaper: Pid<HttpsReaperMsg> = spawn(
         (() => {
-          return httpsReaperLoop(tcfg, handler, cfg, self(), new Map());
+          return httpsReaperLoop(tcfg, handler, cfg, hsTmo, self(), new Map());
         }),
         null
       );
@@ -2044,13 +2153,13 @@ export namespace acr_http {
           return null;
         }
       })();
-      return hrec(new Map<any, any>([
+      return new Map<any, any>([
         [sym(":lfd"), lfd],
         [sym(":port"), boundPort],
         [sym(":sup"), supPid],
         [sym(":reaper"), reaper],
         [sym(":acceptors"), 1n]
-      ]));
+      ]);
     }
   }
 
@@ -2059,70 +2168,58 @@ export namespace acr_http {
    * Returned server handle works with acr-http-port and acr-http-stop.
    */
   /** @caps (!io !fs-ro !actors !e) */
-  export function acrHttpsServeOpts<U, V, W, R>(port: bigint, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), certDer: string, privSeed: string, opts: ReadonlyMap<string, U> | null): R {
-    const srv = ((0n === 1n) ? sym("server") : httpsStartImpl(port, handler, certDer, privSeed, opts));
-    return srv;
+  export function acrHttpsServeOpts<V>(port: bigint, handler: ((a0: HttpReq) => ReadonlyMap<string, V>), certDer: string, privSeed: string, opts: HttpStartOpts | null): HttpServerHandle | null {
+    return httpsStartImpl(port, handler, certDer, privSeed, opts);
   }
 
   /** Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options. */
   /** @caps (!io !fs-ro !actors !e) */
-  export function acrHttpsServe<V, W, R>(port: bigint, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), certDer: string, privSeed: string): R {
+  export function acrHttpsServe<V>(port: bigint, handler: ((a0: HttpReq) => ReadonlyMap<string, V>), certDer: string, privSeed: string): HttpServerHandle | null {
     return acrHttpsServeOpts(port, handler, certDer, privSeed, new Map());
   }
 
   /** Starts a supervised HTTPS server dispatching routes via acr-http-router with custom options. */
   /** @caps (!io !fs-ro !actors !dyn) */
-  export function acrHttpsServeRoutesOpts<E, U, R>(port: bigint, routes: readonly E[], certDer: string, privSeed: string, opts: ReadonlyMap<string, U> | null): R {
+  export function acrHttpsServeRoutesOpts<E>(port: bigint, routes: readonly E[], certDer: string, privSeed: string, opts: HttpStartOpts | null): HttpServerHandle | null {
     return acrHttpsServeOpts(port, acrHttpRouter(routes), certDer, privSeed, opts);
   }
 
   /** Starts a supervised HTTPS server dispatching routes via acr-http-router with default options. */
   /** @caps (!io !fs-ro !actors !dyn) */
-  export function acrHttpsServeRoutes<E, R>(port: bigint, routes: readonly E[], certDer: string, privSeed: string): R {
+  export function acrHttpsServeRoutes<E>(port: bigint, routes: readonly E[], certDer: string, privSeed: string): HttpServerHandle | null {
     return acrHttpsServeOpts(port, acrHttpRouter(routes), certDer, privSeed, new Map());
   }
 
   /**
    * Performs an HTTP/1.1 request to host:port with method, path, headers map, body, and timeout-ms.
-   * Supports Content-Length and Transfer-Encoding: chunked responses; returns response map or nil
-   * (a gradual result, like acr_net's compat API, so callers keep using it without a nil check).
+   * Supports Content-Length and Transfer-Encoding: chunked responses; returns HttpClientResp or nil.
    * Returns nil without connecting when method is not a token or path/host hold SP, CTL, or DEL bytes,
    * so caller-supplied strings can never inject extra header lines or a second pipelined request.
    */
   /** @caps !io */
-  export function acrHttpRequest<K, U, R>(host: string, port: bigint, method: string, path: string, headers: ReadonlyMap<K, U> | null, body: string, timeoutMs: bigint): R {
-    const resp = (
-      (0n === 1n)
-        ? sym("resp")
-        : httpRequestImpl(host, port, method, path, headers, body, timeoutMs)
-    );
-    return resp;
+  export function acrHttpRequest<K, U>(host: string, port: bigint, method: string, path: string, headers: ReadonlyMap<K, U> | null, body: string, timeoutMs: bigint): HttpClientResp | null {
+    return hc.httpRequestImpl(host, port, method, path, headers, body, timeoutMs);
   }
 
-  /** Convenience HTTP/1.1 GET client returning response map or nil on error. */
+  /** Convenience HTTP/1.1 GET client returning response record or nil on error. */
   /** @caps !io */
-  export function acrHttpGet<R>(host: string, port: bigint, path: string): R {
+  export function acrHttpGet(host: string, port: bigint, path: string): HttpClientResp | null {
     return acrHttpRequest(host, port, "GET", path, new Map(), "", 10000n);
   }
 
-  /** Convenience HTTP/1.1 POST client returning response map or nil on error. */
+  /** Convenience HTTP/1.1 POST client returning response record or nil on error. */
   /** @caps !io */
-  export function acrHttpPost<K, U, R>(host: string, port: bigint, path: string, headers: ReadonlyMap<K, U> | null, body: string): R {
+  export function acrHttpPost<K, U>(host: string, port: bigint, path: string, headers: ReadonlyMap<K, U> | null, body: string): HttpClientResp | null {
     return acrHttpRequest(host, port, "POST", path, headers, body, 10000n);
   }
 
   /**
-   * Performs a one-shot pinned HTTPS/1.1 request returning the full HTTP response map or nil.
+   * Performs a one-shot pinned HTTPS/1.1 request returning the full HttpClientResp or nil.
    * Pins server identity to the 32-byte Ed25519 public key expected-pub and validates request inputs.
    */
   /** @caps (!io !fs-ro) */
-  export function acrHttpsFetchPinned<K, U, R>(host: string, port: bigint, method: string, path: string, headers: ReadonlyMap<K, U> | null, body: string, expectedPub: string, timeoutMs: bigint): R {
-    const resp = (
-      (0n === 1n)
-        ? sym("resp")
-        : httpsFetchPinnedImpl(host, port, method, path, headers, body, expectedPub, timeoutMs)
-    );
-    return resp;
+  export function acrHttpsFetchPinned<K, U>(host: string, port: bigint, method: string, path: string, headers: ReadonlyMap<K, U> | null, body: string, expectedPub: string, timeoutMs: bigint): HttpClientResp | null {
+    return hc.httpsFetchPinnedImpl(host, port, method, path, headers, body, expectedPub, timeoutMs);
   }
 
   /** Opens a persistent pinned TLS 1.3 HTTPS keep-alive session to host:port. */
@@ -2141,12 +2238,12 @@ export namespace acr_http {
   }
 
   /**
-   * Internal implementation of acr-https-session-request returning (? (pair HttpsSession (map sym v))).
+   * Internal implementation of acr-https-session-request returning (? (pair HttpsSession HttpClientResp)).
    * Always closes the session TLS connection on invalid inputs or framing/read error before returning nil.
    */
   // local
   /** @caps !io */
-  function httpsSessionRequestImpl<K, U, V>(sess: HttpsSession, method: string, path: string, headers: ReadonlyMap<K, U> | null, body: string, timeoutMs: bigint): [HttpsSession, ReadonlyMap<string, V>] | null {
+  function httpsSessionRequestImpl<K, U>(sess: HttpsSession, method: string, path: string, headers: ReadonlyMap<K, U> | null, body: string, timeoutMs: bigint): [HttpsSession, HttpClientResp] | null {
     const reqPath = ((stringp(path) && (al_len(path) > 0n)) ? path : "/");
     if ((!(stringp(method) &&
       al_truthy(httpTokenRangeP(method, 0n, al_len(method))) &&
@@ -2158,12 +2255,12 @@ export namespace acr_http {
       const host = httpssessionHost(sess);
       const port = httpssessionPort(sess);
       const buf = httpssessionBuf(sess);
-      const wire = formatHttpRequestWire(host, port, method, reqPath, headers, body, true);
+      const wire = hc.formatHttpRequestWire(host, port, method, reqPath, headers, body, true);
       const c2 = tls.acrTlsWrite(conn, wire);
       if ((c2 === null)) {
         return null;
       } else {
-        const rr = tlsReadHttpResponseLoop(c2, buf, method, timeoutMs, 16n);
+        const rr = hc.tlsReadHttpResponseLoop(c2, buf, method, timeoutMs, 16n);
         const resp = al_at(rr, 1n);
         if ((al_eq(al_at(rr, 0n), sym("ok")) && (!(resp === null)))) {
           return cons(makeHttpssession(al_at(rr, 3n), host, port, al_at(rr, 2n)), resp);
@@ -2177,16 +2274,11 @@ export namespace acr_http {
 
   /**
    * Sends one HTTP/1.1 keep-alive request on an open pinned HttpsSession.
-   * Returns (cons updated-session response-map) on success, or nil on error (closing the session socket).
+   * Returns (cons updated-session response-record) on success, or nil on error (closing the session socket).
    */
   /** @caps !io */
-  export function acrHttpsSessionRequest<K, U, R>(sess: HttpsSession, method: string, path: string, headers: ReadonlyMap<K, U> | null, body: string, timeoutMs: bigint): R {
-    const res = (
-      (0n === 1n)
-        ? sym("res")
-        : httpsSessionRequestImpl(sess, method, path, headers, body, timeoutMs)
-    );
-    return res;
+  export function acrHttpsSessionRequest<K, U>(sess: HttpsSession, method: string, path: string, headers: ReadonlyMap<K, U> | null, body: string, timeoutMs: bigint): [HttpsSession, HttpClientResp] | null {
+    return httpsSessionRequestImpl(sess, method, path, headers, body, timeoutMs);
   }
 
   /** Cleanly closes a persistent pinned HttpsSession with authenticated TLS 1.3 close_notify. */
@@ -2197,13 +2289,8 @@ export namespace acr_http {
 
   /** Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address. */
   /** @caps (!io !actors !e) */
-  export function acrHttpServeMulti<U, V, W, R>(port: bigint, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), nAcceptors: bigint, opts: ReadonlyMap<string, U> | null): R {
-    const srv = (
-      (0n === 1n)
-        ? sym("server")
-        : httpStartImpl(port, handler, opts, ((nAcceptors < 1n) ? 1n : ((nAcceptors > 16n) ? 16n : nAcceptors)), true)
-    );
-    return srv;
+  export function acrHttpServeMulti<V>(port: bigint, handler: ((a0: HttpReq) => ReadonlyMap<string, V>), nAcceptors: bigint, opts: HttpStartOpts | null): HttpServerHandle | null {
+    return httpStartImpl(port, handler, opts, ((nAcceptors < 1n) ? 1n : ((nAcceptors > 16n) ? 16n : nAcceptors)), true);
   }
 
   /** Each origin has a bounded list of truly idle sockets with monotonic expiries. */
@@ -2275,10 +2362,10 @@ export namespace acr_http {
   /** Reports write completion separately so stale-cache failures are not counted as hits. */
   // local
   /** @caps !io */
-  function poolExchange(fd: bigint, wire: string, method: string, timeoutMs: bigint): [ReadonlyMap<string, HttpResponseValue> | null, boolean, boolean] {
+  function poolExchange(fd: bigint, wire: string, method: string, timeoutMs: bigint): [HttpClientResp | null, boolean, boolean] {
     const nw = net.acrTcpWriteOpt(fd, wire, timeoutMs);
     if (((!(nw === null)) && (nw === al_len(wire)))) {
-      const result = ((0n === 1n) ? sym("response") : readHttpResponseLoop(fd, "", method, timeoutMs, 16n));
+      const result = hc.readHttpResponseLoop(fd, "", method, timeoutMs, 16n);
       return [head(result), tail(result), true];
     } else {
       return [null, null, null];
@@ -2442,7 +2529,7 @@ export namespace acr_http {
   /** Runs caller-owned I/O and retries a failed cached exchange once, only for GET/HEAD/OPTIONS. */
   // local
   /** @caps (!io !actors) */
-  function poolCallerExchange(pool: Pid<HttpPoolCmd>, key: string, cached: bigint | null, host: string, port: bigint, method: string, wire: string, timeoutMs: bigint): ReadonlyMap<string, HttpResponseValue> | null {
+  function poolCallerExchange(pool: Pid<HttpPoolCmd>, key: string, cached: bigint | null, host: string, port: bigint, method: string, wire: string, timeoutMs: bigint): HttpClientResp | null {
     const clean = (al_bool((!(cached === null))) && al_bool((net.acrTcpReadOpt(cached, 1n, 0n) === null)));
     const fd = (
       al_truthy(clean)
@@ -2534,7 +2621,7 @@ export namespace acr_http {
   /** Validates framing, checks out an idle socket, then performs TCP I/O in the caller. */
   // local
   /** @caps (!io !actors) */
-  function poolRequestImpl<K, U>(pool: Pid<HttpPoolCmd>, host: string, port: bigint, method: string, path: string, headers: ReadonlyMap<K, U> | null, body: string, timeoutMs: bigint): ReadonlyMap<string, HttpResponseValue> | null {
+  function poolRequestImpl<K, U>(pool: Pid<HttpPoolCmd>, host: string, port: bigint, method: string, path: string, headers: ReadonlyMap<K, U> | null, body: string, timeoutMs: bigint): HttpClientResp | null {
     const reqPath = ((al_len(path) > 0n) ? path : "/");
     if ((!(al_truthy(httpTokenRangeP(method, 0n, al_len(method))) &&
       al_truthy(wireAtomP(reqPath)) &&
@@ -2542,7 +2629,7 @@ export namespace acr_http {
       ((headers === null) || al_truthy(poolHeadersSafeP(headers, mapKeys(headers))))))) {
       return null;
     } else {
-      const wire = formatHttpRequestWire(host, port, method, reqPath, headers, body, true);
+      const wire = hc.formatHttpRequestWire(host, port, method, reqPath, headers, body, true);
       const nonce = net.acrMonotonicNs();
       const key = (host + ":" + al_str(port));
       const ioMs = ((timeoutMs < 0n) ? 15000n : ((timeoutMs > 86400000n) ? 86400000n : timeoutMs));
@@ -2579,13 +2666,8 @@ export namespace acr_http {
 
   /** Returns the response or nil; rejects caller Transfer-Encoding, Content-Length and Connection headers. */
   /** @caps (!io !actors) */
-  export function acrHttpPoolRequest<K, U, R>(pool: Pid<HttpPoolCmd>, host: string, port: bigint, method: string, path: string, headers: ReadonlyMap<K, U> | null, body: string, timeoutMs: bigint): R {
-    const response = (
-      (0n === 1n)
-        ? sym("response")
-        : poolRequestImpl(pool, host, port, method, path, headers, body, timeoutMs)
-    );
-    return response;
+  export function acrHttpPoolRequest<K, U>(pool: Pid<HttpPoolCmd>, host: string, port: bigint, method: string, path: string, headers: ReadonlyMap<K, U> | null, body: string, timeoutMs: bigint): HttpClientResp | null {
+    return poolRequestImpl(pool, host, port, method, path, headers, body, timeoutMs);
   }
 
   /** Returns counts of reused, newly opened, and currently cached sockets. */
@@ -2631,5 +2713,113 @@ export namespace acr_http {
     }
   }
 
+}
+
+function alRec8d457c8aGetStatus(r: AlRecord<{ ":body": string; ":headers": HttpRespHeaders; ":status": bigint }>): bigint {
+  return r.get(sym(":status")) as bigint;
+}
+
+function alRecdc2b3bfdGetHeaders(r: AlRecord<{ ":body": string; ":headers": HttpRespHeaders; ":status": bigint }>): HttpRespHeaders {
+  return r.get(sym(":headers")) as HttpRespHeaders;
+}
+
+function alRec7aecd23aGetBody(r: AlRecord<{ ":body": string; ":headers": HttpRespHeaders; ":status": bigint }>): string {
+  return r.get(sym(":body")) as string;
+}
+
+function alReccff82d91GetTlsSid(r: AlRecord<{ ":fd": bigint; ":keep-alive": boolean; ":no-body": boolean; ":ok": boolean; ":raw": boolean; ":timeout-ms": bigint; ":tls-fd"?: bigint | null; ":tls-gate"?: Pid<TlsGateCmd> | null; ":tls-sid"?: bigint | null; ":tls-starter"?: Pid<TlsGateAns> | null }>): bigint | null {
+  return (r.get(sym(":tls-sid")) ?? null) as bigint | null;
+}
+
+function alRecca3d4664GetTimeoutMs(r: AlRecord<{ ":fd": bigint; ":keep-alive": boolean; ":no-body": boolean; ":ok": boolean; ":raw": boolean; ":timeout-ms": bigint; ":tls-fd"?: bigint | null; ":tls-gate"?: Pid<TlsGateCmd> | null; ":tls-sid"?: bigint | null; ":tls-starter"?: Pid<TlsGateAns> | null }>): bigint {
+  return r.get(sym(":timeout-ms")) as bigint;
+}
+
+function alReca24811b6GetTlsGate(r: AlRecord<{ ":fd": bigint; ":keep-alive": boolean; ":no-body": boolean; ":ok": boolean; ":raw": boolean; ":timeout-ms": bigint; ":tls-fd"?: bigint | null; ":tls-gate"?: Pid<TlsGateCmd> | null; ":tls-sid"?: bigint | null; ":tls-starter"?: Pid<TlsGateAns> | null }>): Pid<TlsGateCmd> | null {
+  return (r.get(sym(":tls-gate")) ?? null) as Pid<TlsGateCmd> | null;
+}
+
+function alReccc2082fdGetTlsFd(r: AlRecord<{ ":fd": bigint; ":keep-alive": boolean; ":no-body": boolean; ":ok": boolean; ":raw": boolean; ":timeout-ms": bigint; ":tls-fd"?: bigint | null; ":tls-gate"?: Pid<TlsGateCmd> | null; ":tls-sid"?: bigint | null; ":tls-starter"?: Pid<TlsGateAns> | null }>): bigint | null {
+  return (r.get(sym(":tls-fd")) ?? null) as bigint | null;
+}
+
+function alReccc68065cGetFd(r: ReadonlyMap<unknown, unknown>): bigint {
+  return r.get(sym(":fd")) as bigint;
+}
+
+function alRec945096e7GetMethod(r: ReadonlyMap<unknown, unknown>): string {
+  return r.get(sym(":method")) as string;
+}
+
+function alRecba0df65aGetVersion(r: ReadonlyMap<unknown, unknown>): string {
+  return r.get(sym(":version")) as string;
+}
+
+function alRec2dfc0ec2GetKeepAlive(r: ReadonlyMap<unknown, unknown>): boolean {
+  return r.get(sym(":keep-alive")) as boolean;
+}
+
+function alRec9e80b356GetWriteTimeoutMs(r: ReadonlyMap<unknown, unknown>): bigint {
+  return r.get(sym(":write-timeout-ms")) as bigint;
+}
+
+function alRecd56a0590GetTlsOwner(r: ReadonlyMap<unknown, unknown>): Pid<TlsGateAns> | null {
+  return (r.get(sym(":tls-owner")) ?? null) as Pid<TlsGateAns> | null;
+}
+
+function alRecb3f66b12GetTlsGate(r: ReadonlyMap<unknown, unknown>): Pid<TlsGateCmd> | null {
+  return (r.get(sym(":tls-gate")) ?? null) as Pid<TlsGateCmd> | null;
+}
+
+function alRec4444ea4cGetTlsEpoch(r: ReadonlyMap<unknown, unknown>): bigint | null {
+  return (r.get(sym(":tls-epoch")) ?? null) as bigint | null;
+}
+
+function alRec04b1eee4GetTlsConn(r: ReadonlyMap<unknown, unknown>): tls.Tlsconnection | null {
+  return (r.get(sym(":tls-conn")) ?? null) as tls.Tlsconnection | null;
+}
+
+function alRec47e57ae1GetOk(r: AlRecord<{ ":fd": bigint; ":keep-alive": boolean; ":no-body": boolean; ":ok": boolean; ":raw": boolean; ":timeout-ms": bigint; ":tls-fd"?: bigint | null; ":tls-gate"?: Pid<TlsGateCmd> | null; ":tls-sid"?: bigint | null; ":tls-starter"?: Pid<TlsGateAns> | null }>): boolean {
+  return r.get(sym(":ok")) as boolean;
+}
+
+function alReceace965bGetNoBody(r: AlRecord<{ ":fd": bigint; ":keep-alive": boolean; ":no-body": boolean; ":ok": boolean; ":raw": boolean; ":timeout-ms": bigint; ":tls-fd"?: bigint | null; ":tls-gate"?: Pid<TlsGateCmd> | null; ":tls-sid"?: bigint | null; ":tls-starter"?: Pid<TlsGateAns> | null }>): boolean {
+  return r.get(sym(":no-body")) as boolean;
+}
+
+function alRec36c01d27GetRaw(r: AlRecord<{ ":fd": bigint; ":keep-alive": boolean; ":no-body": boolean; ":ok": boolean; ":raw": boolean; ":timeout-ms": bigint; ":tls-fd"?: bigint | null; ":tls-gate"?: Pid<TlsGateCmd> | null; ":tls-sid"?: bigint | null; ":tls-starter"?: Pid<TlsGateAns> | null }>): boolean {
+  return r.get(sym(":raw")) as boolean;
+}
+
+function alRec1a0fc160GetFd(r: AlRecord<{ ":fd": bigint; ":keep-alive": boolean; ":no-body": boolean; ":ok": boolean; ":raw": boolean; ":timeout-ms": bigint; ":tls-fd"?: bigint | null; ":tls-gate"?: Pid<TlsGateCmd> | null; ":tls-sid"?: bigint | null; ":tls-starter"?: Pid<TlsGateAns> | null }>): bigint {
+  return r.get(sym(":fd")) as bigint;
+}
+
+function alRec10711faeGetKeepAlive(r: AlRecord<{ ":fd": bigint; ":keep-alive": boolean; ":no-body": boolean; ":ok": boolean; ":raw": boolean; ":timeout-ms": bigint; ":tls-fd"?: bigint | null; ":tls-gate"?: Pid<TlsGateCmd> | null; ":tls-sid"?: bigint | null; ":tls-starter"?: Pid<TlsGateAns> | null }>): boolean {
+  return r.get(sym(":keep-alive")) as boolean;
+}
+
+function alRec68b9c6e5GetFd(r: ReadonlyMap<unknown, unknown>): bigint | null {
+  return (r.get(sym(":fd")) ?? null) as bigint | null;
+}
+
+function alRecbd284e9bGetKeepAlive(r: ReadonlyMap<unknown, unknown>): boolean | null {
+  return (r.get(sym(":keep-alive")) ?? null) as boolean | null;
+}
+
+function alRec99b38aefGetWriteTimeoutMs(r: ReadonlyMap<unknown, unknown>): bigint | null {
+  return (r.get(sym(":write-timeout-ms")) ?? null) as bigint | null;
+}
+
+function alRec06043735GetMethod(r: AlRecord<{ ":body": string; ":fd": bigint; ":headers": Httpheaders; ":keep-alive": boolean; ":method": string; ":path": string; ":query": string; ":tls-conn"?: tls.Tlsconnection | null; ":tls-epoch"?: bigint | null; ":tls-gate"?: Pid<TlsGateCmd> | null; ":tls-owner"?: Pid<TlsGateAns> | null; ":version": string; ":write-timeout-ms": bigint }>): string {
+  return r.get(sym(":method")) as string;
+}
+
+function alRec0d61ca7fGetPath(r: AlRecord<{ ":body": string; ":fd": bigint; ":headers": Httpheaders; ":keep-alive": boolean; ":method": string; ":path": string; ":query": string; ":tls-conn"?: tls.Tlsconnection | null; ":tls-epoch"?: bigint | null; ":tls-gate"?: Pid<TlsGateCmd> | null; ":tls-owner"?: Pid<TlsGateAns> | null; ":version": string; ":write-timeout-ms": bigint }>): string {
+  return r.get(sym(":path")) as string;
+}
+
+function alRec2eda1620GetKeepAlive(r: AlRecord<{ ":body": string; ":fd": bigint; ":headers": Httpheaders; ":keep-alive": boolean; ":method": string; ":path": string; ":query": string; ":tls-conn"?: tls.Tlsconnection | null; ":tls-epoch"?: bigint | null; ":tls-gate"?: Pid<TlsGateCmd> | null; ":tls-owner"?: Pid<TlsGateAns> | null; ":version": string; ":write-timeout-ms": bigint }>): boolean {
+  return r.get(sym(":keep-alive")) as boolean;
 }
 

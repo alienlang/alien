@@ -7,6 +7,7 @@
   (import exp.ml.num :as num)
   (import exp.ml.gpu_fe :as fe)
   (import exp.ml.gpu_verify :as gv)
+  (import exp.ml.cuda_ln_warp :as lw)
   (export cuda-recsys-wire-op-p cuda-recsys-dtype-ok-p layernorm-launch-spec
           layernorm-ast layernorm-bwd-kernel layernorm-bwd-kernels layernorm-tile-rows
           concat-launch-spec concat-ast concat-width
@@ -87,7 +88,8 @@
       ((eq op 'padded-to-jagged) (or (eq dt 'f32) (eq dt 'f64) (eq dt 'i32) (eq dt 'i64)))
       (t (eq dt 'f32))))
 
-  ;; Returns the CUDA launch geometry of a nonempty f32 LayerNorm, or nil to use normal lowering.
+  ;; Returns (grid-x cols eps rows rows-per-block lanes-per-row) for a nonempty f32 LayerNorm (grid-x
+  ;; one-warp blocks; the rest are the kernel's scalar arguments), or nil to use normal lowering.
   (def layernorm-launch-spec ((n gr/MlNode) (nodes vec)) -> any
     (if (and (eq (gr/mlnode-op n) 'layer-norm) (eq (gr/mlnode-dtype n) 'f32))
       (let* ((w (at nodes (cadr (gr/mlnode-input-idxs n))))
@@ -95,127 +97,19 @@
              (numel (sh/shape-numel (gr/mlnode-shape n)))
              (rows (if (fx> cols 0) (fx/ numel cols) 0)))
         (if (and (fx> rows 0) (fx<= rows 2147483647) (fx<= cols 2147483647))
-          (list rows cols (car (gr/mlnode-attrs n)))
+          (let ((rpb (lw/ln-warp-fwd-rows-per-block rows cols)))
+            (list (fx/ (fx+ rows (fx- rpb 1)) rpb) cols (car (gr/mlnode-attrs n)) rows rpb
+                  (lw/ln-warp-fwd-lanes cols)))
           nil))
       nil))
 
-  ;; Keeps the pure LayerNorm's f64 left-to-right reduction order even for cancelling finite inputs.
-  ;; Lane zero computes the statistics and publishes them before every lane writes its columns.
-  (def- layernorm-row-body ((body (list any))) -> any
-    `(let* ((lane i64 (cast i64 (tid-x)))
-            (width i64 (cast i64 cols))
-            (d f64 (cast f64 cols))
-            (base i64 (* (cast i64 (bid-x)) width)))
-       (if (= lane 0)
-         (let ((i i64 0) (sum f64 0.0) (ss f64 0.0))
-           (while (< i width)
-             (set! sum (+ sum (cast f64 (at x (+ base i)))))
-             (set! i (+ i 1)))
-           (let ((mu f64 (/ sum d)))
-             (set! i 0)
-             (while (< i width)
-               (let ((z f64 (- (cast f64 (at x (+ base i))) mu)))
-                 (set! ss (+ ss (* z z))))
-               (set! i (+ i 1)))
-             (shared-put! parts 0 mu)
-             (shared-put! parts 1 (/ 1.0 (sqrt (+ (/ ss d) eps)))))))
-       (sync-threads)
-       (let ((mu f64 (shared-at parts 0)) (inv-sigma f64 (shared-at parts 1)) (c i64 lane))
-         ,@body)))
-
-  ;; Synthesizes one block per row, with f32 tensors and the full-precision LayerNorm epsilon.
+  ;; Synthesizes the warp-parallel forward kernel (8 or 32 lanes per row, f64 statistics).
   (def layernorm-ast ((biased bool)) -> any
-    (let* ((params (append '((x (slice f32 global)) (w (slice f32 global)))
-                           (if biased '((b (slice f32 global))) nil)))
-           (weighted '(* (* (- (cast f64 (at x j)) mu) inv-sigma) (cast f64 (at w c))))
-           (result (if biased (list '+ weighted '(cast f64 (at b c))) weighted)))
-      `(def-kernel ,(if biased 'layernorm_f32_bias 'layernorm_f32)
-         ,(append params '((y (slice f32 global mut)) (cols i32) (eps f64)))
-         (:block (32 1 1) :smem ((parts f64 2)))
-         ,(layernorm-row-body
-            `((while (< c width)
-                (let ((j i64 (+ base c)))
-                  (put! y j (cast f32 ,result)))
-                (set! c (+ c 32))))))))
+    (lw/ln-warp-fwd-ast biased))
 
-  ;; Computes dX and publishes only the two f64 row statistics needed to reconstruct xhat.
-  (def- layernorm-dx-ast () -> any
-    `(def-kernel layernorm_dx_f32
-       ((dy (slice f32 global)) (x (slice f32 global)) (w (slice f32 global))
-        (out (slice f32 global mut)) (stats (slice f64 global mut)) (cols i32) (eps f64))
-       (:block (32 1 1) :smem ((parts f64 4)))
-       ,(layernorm-row-body
-          '((if (= lane 0)
-              (let ((i i64 0) (s1 f64 0.0) (s2 f64 0.0) (slot i64 (* (cast i64 (bid-x)) 2)))
-                (put! stats slot mu)
-                (put! stats (+ slot 1) inv-sigma)
-                (while (< i width)
-                  (let* ((j i64 (+ base i))
-                         (g f64 (* (cast f64 (at dy j)) (cast f64 (at w i))))
-                         (xh f64 (* (- (cast f64 (at x j)) mu) inv-sigma)))
-                    (set! s1 (+ s1 g))
-                    (set! s2 (+ s2 (* g xh))))
-                  (set! i (+ i 1)))
-                (shared-put! parts 2 (/ s1 d))
-                (shared-put! parts 3 (/ s2 d))))
-            (sync-threads)
-            (let ((c1 f64 (shared-at parts 2)) (c2 f64 (shared-at parts 3)))
-              (while (< c width)
-                (let* ((j i64 (+ base c))
-                       (g f64 (* (cast f64 (at dy j)) (cast f64 (at w c))))
-                       (xh f64 (* (- (cast f64 (at x j)) mu) inv-sigma)))
-                  (put! out j (cast f32 (* inv-sigma (- (- g c1) (* xh c2))))))
-                (set! c (+ c 32))))))))
-
-  ;; Caps the affine pass at 512 tiles so final fold latency and partial scratch stay bounded.
+  ;; Rows per affine dW/dB tile (about sqrt(rows), at most 512 tiles of f64 partial scratch).
   (def layernorm-tile-rows ((rows i64)) -> i64
-    (let ((per-tile (fx/ (fx+ rows 511) 512)))
-      (if (fx> per-tile 64) per-tile 64)))
-
-  ;; Accumulates a row tile per block-y in f64; adjacent lanes read adjacent columns.
-  (def- layernorm-affine-partial-ast ((biased bool)) -> any
-    `(def-kernel ,(if biased 'layernorm_dw_db_partial_f32 'layernorm_dw_partial_f32)
-       ((dy (slice f32 global)) (x (slice f32 global)) (stats (slice f64 global))
-        (partials (slice f64 global mut)) (rows i32) (cols i32) (tile-rows i32))
-       (:block (128 1 1))
-       (let* ((c i64 (+ (* (cast i64 (bid-x)) 128) (cast i64 (tid-x))))
-              (d i64 (cast i64 cols))
-              (tile i64 (cast i64 (bid-y)))
-              (span i64 (cast i64 tile-rows))
-              (start i64 (* tile span))
-              (end i64 (min (+ start span) (cast i64 rows))))
-         (if (< c d)
-           (let ((g f64 0.0) (b f64 0.0) (row i64 start) (j i64 (+ (* start d) c)))
-             (while (< row end)
-               (let* ((slot i64 (* row 2))
-                      (v f64 (cast f64 (at dy j)))
-                      (xh f64 (* (- (cast f64 (at x j)) (at stats slot)) (at stats (+ slot 1)))))
-                 (set! g (+ g (* v xh)))
-                 ,@(if biased '((set! b (+ b v))) nil))
-               (set! j (+ j d))
-               (set! row (+ row 1)))
-             (let ((i i64 (+ (* tile ,(if biased '(* d 2) 'd)) c)))
-               (put! partials i g)
-               ,@(if biased '((put! partials (+ i d) b)) nil)))))))
-
-  ;; Folds partials in tile order, rounding only the final writes into packed [dX|dW|dB].
-  (def- layernorm-affine-final-ast ((biased bool)) -> any
-    `(def-kernel ,(if biased 'layernorm_dw_db_final_f32 'layernorm_dw_final_f32)
-       ((partials (slice f64 global)) (out (slice f32 global mut)) (rows i32) (cols i32) (tiles i32))
-       (:block (128 1 1))
-       (let* ((c i64 (+ (* (cast i64 (bid-x)) 128) (cast i64 (tid-x))))
-              (d i64 (cast i64 cols))
-              (md i64 (* (cast i64 rows) d))
-              (stride i64 ,(if biased '(* d 2) 'd))
-              (end i64 (* (cast i64 tiles) stride)))
-         (if (< c d)
-           (let ((g f64 0.0) (b f64 0.0) (i i64 c))
-             (while (< i end)
-               (set! g (+ g (at partials i)))
-               ,@(if biased '((set! b (+ b (at partials (+ i d))))) nil)
-               (set! i (+ i stride)))
-             (put! out (+ md c) (cast f32 g))
-             ,@(if biased '((put! out (+ (+ md d) c) (cast f32 b))) nil))))))
+    (lw/ln-warp-tile-rows rows))
 
   ;; Shares the ordered (key family stage biased) specs between preloading and lowering.
   (def layernorm-bwd-kernels ((biased bool)) -> (list any)
@@ -227,9 +121,9 @@
   ;; Parses and verifies each packed LayerNorm gradient stage before the runtime may load it.
   (def layernorm-bwd-kernel ((stage sym) (biased bool)) -> (pair sym any)
     (let* ((ast (cond
-                  ((eq stage 'dx) (layernorm-dx-ast))
-                  ((eq stage 'partial) (layernorm-affine-partial-ast biased))
-                  ((eq stage 'final) (layernorm-affine-final-ast biased))
+                  ((eq stage 'dx) (lw/ln-warp-dx-ast))
+                  ((eq stage 'partial) (lw/ln-warp-affine-partial-ast biased))
+                  ((eq stage 'final) (lw/ln-warp-affine-final-ast biased))
                   (t nil)))
            (p (if (null ast) (cons 'err "unknown LayerNorm backward kernel stage") (fe/parse-kernel ast))))
       (if (eq (car p) 'err) p (gv/verify-kernel (cdr p)))))

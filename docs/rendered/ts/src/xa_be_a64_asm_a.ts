@@ -621,6 +621,7 @@ export function xaBeA64PeepFlagReaderP(op: unknown): unknown {
     case sym("csinv"):
     case sym("csneg"):
     case sym("ccmp-i"):
+    case sym("fcsel-d"):
     {
       return true;
     }
@@ -3812,6 +3813,7 @@ export function xaBeA64PeepFpdStep(ins: unknown, fpd: unknown, env: unknown, ssm
     case sym("fmadd-d"):
     case sym("fmsub-d"):
     case sym("fcmp-d"):
+    case sym("fcsel-d"):
     case sym("fmov-dd"):
     case sym("fmov-dx"):
     case sym("scvtf-dx"):
@@ -4314,6 +4316,7 @@ function xaBeA64PeepFpdMayDeriveP(xs: unknown, ssm: unknown): unknown {
       case sym("fmadd-d"):
       case sym("fmsub-d"):
       case sym("fcmp-d"):
+      case sym("fcsel-d"):
       case sym("fmov-dd"):
       case sym("fadd-s"):
       case sym("fsub-s"):

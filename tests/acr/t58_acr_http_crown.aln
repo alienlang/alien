@@ -369,7 +369,7 @@
                 (map ':acceptors n ':reuseport reuseport ':max-keep-alive-requests 50 ':max-header-bytes 1024)))
          (_up (assert-ok "multi start" (mapp srv)))
          (port (http/acr-http-port srv))
-         (lfds (get srv ':listeners))
+         (lfds (if (and (mapp srv) (has srv ':listeners)) (get srv ':listeners) nil))
          (accs (acceptor-pids srv))
          (me (self)))
     (assert-ok "multi ephemeral port" (and (> port 0) (< port 65536)))
@@ -397,7 +397,8 @@
         (assert-ok "stop closes live connection" (and (not (null rd)) (= (len rd) 0))))
       (net/acr-tcp-close idle))
     (assert-ok "acceptors exited" (all-down accs))
-    (assert-ok "supervisor and reaper exited" (all-down (list (get srv ':sup) (get srv ':reaper))))
+    (assert-ok "supervisor and reaper exited"
+      (and (mapp srv) (all-down (list (get srv ':sup) (get srv ':reaper)))))
     (assert-ok "stopped server refuses" (null (net/acr-tcp-connect-opt "127.0.0.1" port 1000)))
     ;; An exclusive bind succeeds only once every listener of the group is closed.
     (let ((again (net/acr-tcp-listen port)))
@@ -469,7 +470,8 @@
     (let ((made (await-floods 6 0)))
       (assert-ok "stop-race flood connected" (> made 0)))
     (assert-ok "stop-race acceptors exited" (all-down accs))
-    (assert-ok "stop-race supervisor and reaper exited" (all-down (list (get srv ':sup) (get srv ':reaper))))
+    (assert-ok "stop-race supervisor and reaper exited"
+      (and (mapp srv) (all-down (list (get srv ':sup) (get srv ':reaper)))))
     (let ((fds1 (open-fd-count)))
       (assert-ok (cat "stop-race descriptor leak: " (str fds0) " -> " (str fds1)) (<= fds1 fds0)))
     t))

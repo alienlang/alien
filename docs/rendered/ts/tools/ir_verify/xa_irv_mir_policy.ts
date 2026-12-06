@@ -1406,6 +1406,8 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_xxh64_low") ||
         al_equal(nm, "rt_b_bytes_aes128_gcm_seal") ||
         al_equal(nm, "rt_b_bytes_aes128_gcm_open") ||
+        al_equal(nm, "rt_b_bytes_aes256_gcm_seal") ||
+        al_equal(nm, "rt_b_bytes_aes256_gcm_open") ||
         al_equal(nm, "rt_b_bytes_chacha20_poly1305_seal") ||
         al_equal(nm, "rt_b_bytes_chacha20_poly1305_open"))) {
         return 4n;

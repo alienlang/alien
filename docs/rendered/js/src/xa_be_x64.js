@@ -2225,86 +2225,92 @@ function xaBeX64InstMayUseTmpP(ins) {
                               (
                                 al_equal(op, "l.fdiv") ||
                                 (
-                                  al_equal(op, "l.fcmp") ||
+                                  al_equal(op, "l.fmin") ||
                                   (
-                                    al_equal(op, "l.cvt.i64.f64") ||
+                                    al_equal(op, "l.fmax") ||
                                     (
-                                      al_equal(op, "l.cvt.f64.i64") ||
+                                      al_equal(op, "l.fcmp") ||
                                       (
-                                        al_equal(op, "l.cvt.f32.f64") ||
+                                        al_equal(op, "l.cvt.i64.f64") ||
                                         (
-                                          al_equal(op, "l.cvt.f64.f32") ||
+                                          al_equal(op, "l.cvt.f64.i64") ||
                                           (
-                                            al_equal(op, "l.add.ovf") ||
+                                            al_equal(op, "l.cvt.f32.f64") ||
                                             (
-                                              al_equal(op, "l.sub.ovf") ||
+                                              al_equal(op, "l.cvt.f64.f32") ||
                                               (
-                                                al_equal(op, "l.mul.ovf") ||
+                                                al_equal(op, "l.add.ovf") ||
                                                 (
-                                                  al_equal(op, "l.add.c") ||
+                                                  al_equal(op, "l.sub.ovf") ||
                                                   (
-                                                    al_equal(op, "l.sub.c") ||
+                                                    al_equal(op, "l.mul.ovf") ||
                                                     (
-                                                      al_equal(op, "l.load") ||
+                                                      al_equal(op, "l.add.c") ||
                                                       (
-                                                        al_equal(op, "l.load.imm") ||
+                                                        al_equal(op, "l.sub.c") ||
                                                         (
-                                                          al_equal(op, "l.load.vol") ||
+                                                          al_equal(op, "l.load") ||
                                                           (
-                                                            al_equal(op, "l.load.acq") ||
+                                                            al_equal(op, "l.load.imm") ||
                                                             (
-                                                              al_equal(op, "l.load.sc") ||
+                                                              al_equal(op, "l.load.vol") ||
                                                               (
-                                                                al_equal(op, "l.loadx") ||
+                                                                al_equal(op, "l.load.acq") ||
                                                                 (
-                                                                  al_equal(op, "l.store") ||
+                                                                  al_equal(op, "l.load.sc") ||
                                                                   (
-                                                                    al_equal(op, "l.store.vol") ||
+                                                                    al_equal(op, "l.loadx") ||
                                                                     (
-                                                                      al_equal(op, "l.store.rel") ||
+                                                                      al_equal(op, "l.store") ||
                                                                       (
-                                                                        al_equal(op, "l.store.sc") ||
+                                                                        al_equal(op, "l.store.vol") ||
                                                                         (
-                                                                          al_equal(op, "l.storex") ||
+                                                                          al_equal(op, "l.store.rel") ||
                                                                           (
-                                                                            al_equal(op, "l.tc.load") ||
+                                                                            al_equal(op, "l.store.sc") ||
                                                                             (
-                                                                              al_equal(op, "l.tc.store") ||
+                                                                              al_equal(op, "l.storex") ||
                                                                               (
-                                                                                al_equal(op, "v.load") ||
+                                                                                al_equal(op, "l.tc.load") ||
                                                                                 (
-                                                                                  al_equal(op, "v.store") ||
+                                                                                  al_equal(op, "l.tc.store") ||
                                                                                   (
-                                                                                    al_equal(op, "v.add") ||
+                                                                                    al_equal(op, "v.load") ||
                                                                                     (
-                                                                                      al_equal(op, "v.mul") ||
+                                                                                      al_equal(op, "v.store") ||
                                                                                       (
-                                                                                        al_equal(op, "v.fma") ||
+                                                                                        al_equal(op, "v.add") ||
                                                                                         (
-                                                                                          al_equal(op, "v.cmpeq") ||
+                                                                                          al_equal(op, "v.mul") ||
                                                                                           (
-                                                                                            al_equal(op, "v.cmpgt") ||
+                                                                                            al_equal(op, "v.fma") ||
                                                                                             (
-                                                                                              al_equal(op, "v.movemask") ||
+                                                                                              al_equal(op, "v.cmpeq") ||
                                                                                               (
-                                                                                                al_equal(op, "v.broadcast") ||
+                                                                                                al_equal(op, "v.cmpgt") ||
                                                                                                 (
-                                                                                                  al_equal(op, "v.reduce") ||
+                                                                                                  al_equal(op, "v.movemask") ||
                                                                                                   (
-                                                                                                    al_equal(op, "l.eq") ||
+                                                                                                    al_equal(op, "v.broadcast") ||
                                                                                                     (
-                                                                                                      al_equal(op, "l.ne") ||
+                                                                                                      al_equal(op, "v.reduce") ||
                                                                                                       (
-                                                                                                        al_equal(op, "l.lt") ||
+                                                                                                        al_equal(op, "l.eq") ||
                                                                                                         (
-                                                                                                          al_equal(op, "l.le") ||
+                                                                                                          al_equal(op, "l.ne") ||
                                                                                                           (
-                                                                                                            al_equal(op, "l.gt") ||
+                                                                                                            al_equal(op, "l.lt") ||
                                                                                                             (
-                                                                                                              al_equal(op, "l.ge") ||
+                                                                                                              al_equal(op, "l.le") ||
                                                                                                               (
-                                                                                                                al_equal(op, "l.ult") ||
-                                                                                                                (al_equal(op, "l.ule") || (al_equal(op, "l.ugt") || al_equal(op, "l.uge")))
+                                                                                                                al_equal(op, "l.gt") ||
+                                                                                                                (
+                                                                                                                  al_equal(op, "l.ge") ||
+                                                                                                                  (
+                                                                                                                    al_equal(op, "l.ult") ||
+                                                                                                                    (al_equal(op, "l.ule") || (al_equal(op, "l.ugt") || al_equal(op, "l.uge")))
+                                                                                                                  )
+                                                                                                                )
                                                                                                               )
                                                                                                             )
                                                                                                           )
@@ -3733,7 +3739,9 @@ function xaBeX64MirLConstraints(op, c2) {
       if ((al_equal(op, "l.fadd") ||
         al_equal(op, "l.fsub") ||
         al_equal(op, "l.fmul") ||
-        al_equal(op, "l.fdiv"))) {
+        al_equal(op, "l.fdiv") ||
+        al_equal(op, "l.fmin") ||
+        al_equal(op, "l.fmax"))) {
         return 8n;
       } else {
         return 0n;

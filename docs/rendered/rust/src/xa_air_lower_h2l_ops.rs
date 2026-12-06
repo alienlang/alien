@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 82 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 94 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1369,25 +1369,30 @@ pub fn xa_air_h2l_emit_vec_ref(v_op: Val, idx_op: Val, is_i64_idx: Val, known_fi
         } }) });
         let uir = (if al_truthy(&(has_const_k)) { cons(vec![sym("imm-i"), const_k], st4) } else { (if al_truthy(&(is_i64_idx)) { cons(idx_op, st4) } else { {
             let wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![idx_op], st4);
-            let sr = xa_air_h2l_emit_fresh(
-                "i64",
-                "l.sar",
-                vec![vec![sym("var"), head(wir)], vec![sym("imm-i"), 3]],
-                tail(wir)
-            );
-            cons(vec![sym("var"), head(sr)], tail(sr))
+            cons(vec![sym("var"), head(wir)], tail(wir))
         } }) });
         let ui_op = head(uir);
+        let bits_p = (!(al_truthy(&(has_const_k)) || al_truthy(&(is_i64_idx))));
         let st6 = if al_truthy(&(inb)) {
             tail(uir)
         } else {
             {
-                let lr = xa_air_h2l_emit_fresh(
+                let lr0 = xa_air_h2l_emit_fresh(
                     "i64",
                     "l.load",
                     vec![vec![sym("imm-type"), "i64"], v_op, vec![sym("imm-i"), 3]],
                     tail(uir)
                 );
+                let lr = if al_truthy(&(bits_p)) {
+                    xa_air_h2l_emit_fresh(
+                        "i64",
+                        "l.shl",
+                        vec![vec![sym("var"), head(lr0)], vec![sym("imm-i"), 3]],
+                        tail(lr0)
+                    )
+                } else {
+                    lr0
+                };
                 let bndr = xa_air_h2l_emit_fresh("b1", "l.ult", vec![ui_op, vec![sym("var"), head(lr)]], tail(lr));
                 let st5 = if al_truthy(&(has_const_k)) {
                     {
@@ -1413,7 +1418,13 @@ pub fn xa_air_h2l_emit_vec_ref(v_op: Val, idx_op: Val, is_i64_idx: Val, known_fi
             xa_air_h2l_emit_fresh(
                 "val",
                 "l.loadx",
-                vec![vec![sym("imm-type"), "val"], v_op, ui_op, vec![sym("imm-i"), 8], vec![sym("imm-i"), 11]],
+                vec![
+                    vec![sym("imm-type"), "val"],
+                    v_op,
+                    ui_op,
+                    vec![sym("imm-i"), (if al_truthy(&(bits_p)) { 1 } else { 8 })],
+                    vec![sym("imm-i"), 11]
+                ],
                 st6
             )
         };
@@ -2095,6 +2106,284 @@ pub fn xa_air_h2l_emit_map_get(m_op: Val, k_op: Val, known_sym: Val, dst: Val, s
     xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, st15)
 }
 
+/// Probe one HAMT level inline for symbol key `k-op` in the non-empty root node `root` (the `h.map.get` fast path): a
+/// collision node or a sub-node entry branches to `cold`, an absent bitmap bit or a different leaf key to `miss`. On a
+/// hit the block stays open and the result is `(leaf-entry-var . st)`.
+// local
+fn xa_air_h2l_hamt_probe1(root: Val, k_op: Val, miss: Val, cold: Val, src: Val, st: Val) -> Val {
+    let hr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.load",
+        vec![vec![sym("imm-type"), "i64"], k_op, vec![sym("imm-i"), 13]],
+        st
+    );
+    let bmr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.load",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), root], vec![sym("imm-i"), 3]],
+        tail(hr)
+    );
+    let colr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.and",
+        vec![vec![sym("var"), head(bmr)], vec![sym("imm-i"), 4294967296]],
+        tail(bmr)
+    );
+    let s1 = xa_air_h2l_guard("l.eq", vec![vec![sym("var"), head(colr)], vec![sym("imm-i"), 0]], cold, src, tail(colr));
+    let idx5r = xa_air_h2l_emit_fresh("i64", "l.and", vec![vec![sym("var"), head(hr)], vec![sym("imm-i"), 31]], s1);
+    let bitr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.shl",
+        vec![vec![sym("imm-i"), 1], vec![sym("var"), head(idx5r)]],
+        tail(idx5r)
+    );
+    let presr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.and",
+        vec![vec![sym("var"), head(bmr)], vec![sym("var"), head(bitr)]],
+        tail(bitr)
+    );
+    let s2 = xa_air_h2l_guard("l.ne", vec![vec![sym("var"), head(presr)], vec![sym("imm-i"), 0]], miss, src, tail(presr));
+    let maskr = xa_air_h2l_emit_fresh("i64", "l.sub", vec![vec![sym("var"), head(bitr)], vec![sym("imm-i"), 1]], s2);
+    let maskedr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.and",
+        vec![vec![sym("var"), head(bmr)], vec![sym("var"), head(maskr)]],
+        tail(maskr)
+    );
+    let slotr = xa_air_h2l_emit_fresh("i64", "l.popcnt", vec![vec![sym("var"), head(maskedr)]], tail(maskedr));
+    let entr = xa_air_h2l_emit_fresh(
+        "val",
+        "l.loadx",
+        vec![
+            vec![sym("imm-type"), "val"],
+            vec![sym("var"), root],
+            vec![sym("var"), head(slotr)],
+            vec![sym("imm-i"), 8],
+            vec![sym("imm-i"), 11]
+        ],
+        tail(slotr)
+    );
+    let ewr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![vec![sym("var"), head(entr)]], tail(entr));
+    let etgr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.and",
+        vec![vec![sym("var"), head(ewr)], vec![sym("imm-i"), 7]],
+        tail(ewr)
+    );
+    let s3 = xa_air_h2l_guard("l.eq", vec![vec![sym("var"), head(etgr)], vec![sym("imm-i"), 1]], cold, src, tail(etgr));
+    let ekr = xa_air_h2l_emit_fresh(
+        "val",
+        "l.load",
+        vec![vec![sym("imm-type"), "val"], vec![sym("var"), head(entr)], vec![sym("imm-i"), 7]],
+        s3
+    );
+    let ekwr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![vec![sym("var"), head(ekr)]], tail(ekr));
+    let kwr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![k_op], tail(ekwr));
+    let s4 = xa_air_h2l_guard("l.eq", vec![vec![sym("var"), head(ekwr)], vec![sym("var"), head(kwr)]], miss, src, tail(kwr));
+    cons(head(entr), s4)
+}
+
+/// Enter the inline map probe: unless proven, guard the map receiver (tag 5, subtag 168) and the symbol key (tag 3)
+/// into `full`; an empty root goes to `miss`. Returns `(root-var . st)` with the probe block open.
+// local
+fn xa_air_h2l_hamt_enter(m_op: Val, k_op: Val, known_map: Val, known_sym: Val, miss: Val, full: Val, src: Val, st: Val) -> Val {
+    let s1 = if al_truthy(&(known_map)) {
+        st
+    } else {
+        xa_air_h2l_emit_subtag_guard(m_op, 168, full, src, st)
+    };
+    let s2 = if al_truthy(&(known_sym)) {
+        s1
+    } else {
+        {
+            let kwr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![k_op], s1);
+            let ktr = xa_air_h2l_emit_fresh(
+                "i64",
+                "l.and",
+                vec![vec![sym("var"), head(kwr)], vec![sym("imm-i"), 7]],
+                tail(kwr)
+            );
+            xa_air_h2l_guard("l.eq", vec![vec![sym("var"), head(ktr)], vec![sym("imm-i"), 3]], full, src, tail(ktr))
+        }
+    };
+    let rootr = xa_air_h2l_emit_fresh(
+        "val",
+        "l.load",
+        vec![vec![sym("imm-type"), "val"], m_op, vec![sym("imm-i"), 11]],
+        s2
+    );
+    let rwr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![vec![sym("var"), head(rootr)]], tail(rootr));
+    let s3 = xa_air_h2l_guard("l.ne", vec![vec![sym("var"), head(rwr)], vec![sym("imm-i"), 7]], miss, src, tail(rwr));
+    cons(head(rootr), s3)
+}
+
+/// Close the open block with a cold runtime call `rtn args...` that rejoins `jblk` with its result.
+// local
+fn xa_air_h2l_cold_call_join(blk: Val, rtn: Val, args: Val, jblk: Val, src: Val, st: Val) -> Val {
+    let cr = xa_air_h2l_emit_fresh(
+        "val",
+        "call.rt",
+        cons(vec![sym("imm-sym"), rtn], args),
+        xa_air_h2l_open_blk(blk, None, vec!["cold"], st)
+    );
+    xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(cr)], src), tail(cr))
+}
+
+/// Open `blk`, emit `h.const` operand `cop` and jump to `jblk` with it.
+// local
+fn xa_air_h2l_const_join(blk: Val, cop: Val, jblk: Val, src: Val, st: Val) -> Val {
+    let cr = xa_air_h2l_emit_fresh("val", "h.const", vec![cop], xa_air_h2l_open_blk(blk, None, None, st));
+    xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(cr)], src), tail(cr))
+}
+
+/// Lower `has`/`map-has` (`call.rt rt_b_map_has m k`) inline with the one-level HAMT probe of `h.map.get`: t on a leaf
+/// hit, nil for an empty map, an absent bit or another leaf key. An unproven non-map receiver or non-symbol key re-runs
+/// `rt_b_map_has` cold (its exact result or error); a collision node or deeper level takes `rt_b_map_has_sym_raw`.
+pub fn xa_air_h2l_emit_map_has(m_op: Val, k_op: Val, known_map: Val, known_sym: Val, dst: Val, st: Val) -> Val {
+    let src = xa_air_h2l_st_src(st);
+    let brn = xa_air_h2l_fresh_blk(st);
+    let brc = xa_air_h2l_fresh_blk(tail(brn));
+    let brf = if (al_truthy(&(known_map)) && al_truthy(&(known_sym))) {
+        cons(None, tail(brc))
+    } else {
+        xa_air_h2l_fresh_blk(tail(brc))
+    };
+    let brj = xa_air_h2l_fresh_blk(tail(brf));
+    let jblk = head(brj);
+    let er = xa_air_h2l_hamt_enter(m_op, k_op, known_map, known_sym, head(brn), head(brf), src, tail(brj));
+    let pr = xa_air_h2l_hamt_probe1(head(er), k_op, head(brn), head(brc), src, tail(er));
+    let tr = xa_air_h2l_emit_fresh("val", "h.const", vec![vec![sym("imm-t")]], tail(pr));
+    let st1 = {
+        let __th_1 = tail(tr);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(tr)], src), __th_1);
+        let __th_3 = xa_air_h2l_const_join(head(brn), vec![sym("imm-nil")], jblk, src, __th_2);
+        xa_air_h2l_cold_call_join(head(brc), "rt_b_map_has_sym_raw", vec![m_op, k_op], jblk, src, __th_3)
+    };
+    let st2 = if head(brf).is_none() {
+        st1
+    } else {
+        xa_air_h2l_cold_call_join(head(brf), "rt_b_map_has", vec![m_op, k_op], jblk, src, st1)
+    };
+    xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, st2)
+}
+
+/// Lower a call to the embedded stdlib `get-or`/`map-get-or` (marked `std-getor` by `xa-air-l-std-getor-p`) inline: the
+/// default is already evaluated, a one-level leaf hit returns its stored value (a present nil stays nil) and an empty
+/// map, absent bit or other leaf key returns the default. A collision node or deeper level takes the cold
+/// `rt_b_map_get_sym_raw` and keeps a non-nil result; an unproven receiver or key, or a nil deep result (absent or
+/// present-nil), re-runs the original call, so errors keep the callee's exact behavior.
+pub fn xa_air_h2l_emit_get_or(callee: Val, m_op: Val, k_op: Val, d_op: Val, known_map: Val, known_sym: Val, dst: Val, attrs: Val, st: Val) -> Val {
+    let src = xa_air_h2l_st_src(st);
+    let brm = xa_air_h2l_fresh_blk(st);
+    let brd = xa_air_h2l_fresh_blk(tail(brm));
+    let brc = xa_air_h2l_fresh_blk(tail(brd));
+    let brj = xa_air_h2l_fresh_blk(tail(brc));
+    let jblk = head(brj);
+    let er = xa_air_h2l_hamt_enter(m_op, k_op, known_map, known_sym, head(brm), head(brc), src, tail(brj));
+    let pr = xa_air_h2l_hamt_probe1(head(er), k_op, head(brm), head(brd), src, tail(er));
+    let vr = xa_air_h2l_emit_fresh(
+        "val",
+        "l.load",
+        vec![vec![sym("imm-type"), "val"], vec![sym("var"), head(pr)], vec![sym("imm-i"), 15]],
+        tail(pr)
+    );
+    let st1 = {
+        let __th_1 = tail(vr);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(vr)], src), __th_1);
+        let __th_3 = xa_air_h2l_open_blk(head(brm), None, None, __th_2);
+        let __th_4 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![xa_air_v_op_arg1(d_op)], src), __th_3);
+        xa_air_h2l_open_blk(head(brd), None, vec!["cold"], __th_4)
+    };
+    let dr = xa_air_h2l_emit_fresh(
+        "val",
+        "call.rt",
+        vec![vec![sym("imm-sym"), "rt_b_map_get_sym_raw"], m_op, k_op],
+        st1
+    );
+    let dwr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![vec![sym("var"), head(dr)]], tail(dr));
+    let dnr = xa_air_h2l_emit_fresh(
+        "b1",
+        "l.ne",
+        vec![vec![sym("var"), head(dwr)], vec![sym("imm-i"), 7]],
+        tail(dwr)
+    );
+    let st2 = {
+        let __th_1 = tail(dnr);
+        let __th_2 = xa_air_h2l_close_blk(
+            xa_air_h2l_br_term(head(dnr), jblk, vec![head(dr)], head(brc), None, src),
+            __th_1
+        );
+        xa_air_h2l_open_blk(head(brc), None, vec!["cold"], __th_2)
+    };
+    let cv = xa_air_h2l_fresh_val(st2);
+    let __th_1 = xa_air_h2l_emit(
+        vec![vec![head(cv), "val"]],
+        "call",
+        vec![vec![sym("imm-sym"), callee], m_op, k_op, d_op],
+        xa_air_h2l_drop_attr(attrs, "std-getor"),
+        tail(cv)
+    );
+    let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(cv)], src), __th_1);
+    xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, __th_2)
+}
+
+/// `attrs` without the entries keyed `k` (order kept).
+pub fn xa_air_h2l_drop_attr(attrs: Val, k: Val) -> Val {
+    xa_air_h2l_drop_attr_loop(attrs, k, None)
+}
+
+/// Tail-recursive worker of `xa-air-h2l-drop-attr`, accumulating kept entries in reverse.
+pub fn xa_air_h2l_drop_attr_loop(attrs: Val, k: Val, acc: Val) -> Val {
+    if attrs.is_none() {
+        reverse(acc)
+    } else if (pairp(head(attrs)) && (head(head(attrs)) == k)) {
+        xa_air_h2l_drop_attr_loop(tail(attrs), k, acc)
+    } else {
+        xa_air_h2l_drop_attr_loop(tail(attrs), k, cons(head(attrs), acc))
+    }
+}
+
+/// Callee name of a `call` the stdlib `get-or` fast path can lower (three variable `val` arguments, one `val` result,
+/// the `std-getor` attribute AST lowering puts on calls to the unshadowed stdlib body, a receiver/key that may be a
+/// map/symbol), else nil.
+pub fn xa_air_h2l_getor_callee(args: Val, dsts: Val, attrs: Val, valtbl: Val, blocks: Val, st: Val) -> Val {
+    let cn = if (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
+        xa_air_v_op_arg1(head(args)).to_string()
+    } else {
+        ""
+    };
+    if (((cn == "get-or") || (cn == "map-get-or")) &&
+        (xa_list_len(args) == 4) &&
+        pairp(dsts) &&
+        tail(dsts).is_none() &&
+        (xa_air_v_dst_type(head(dsts)).is_none() || (xa_air_v_dst_type(head(dsts)) == "val")) &&
+        al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
+        al_eq(xa_air_v_op_tag(nth(2, args)), sym("var")) &&
+        al_eq(xa_air_v_op_tag(nth(3, args)), sym("var")) &&
+        (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
+        (xa_air_v_op_type(nth(2, args), valtbl) == "val") &&
+        (xa_air_v_op_type(nth(3, args), valtbl) == "val") &&
+        (!(xa_air_v_get_attr(attrs, "std-getor")).is_none()) &&
+        al_truthy(&(xa_air_h2l_op_may_be_kind_p(nth(1, args), xa_air_h2l_st_kmap(st), valtbl, blocks, "map"))) &&
+        al_truthy(&(xa_air_h2l_op_may_be_kind_p(nth(2, args), xa_air_h2l_st_kmap(st), valtbl, blocks, "symbol")))) {
+        cn
+    } else {
+        None
+    }
+}
+
+/// Resolve receiver/key facts for a stdlib `get-or` call and lower it with `xa-air-h2l-emit-get-or`.
+pub fn xa_air_h2l_lower_get_or(cn: Val, dsts: Val, args: Val, attrs: Val, st: Val) -> Val {
+    let kmap = xa_air_h2l_st_kmap(st);
+    let km = xa_air_h2l_op_is_kind_p(nth(1, args), kmap, "map");
+    let ks = al_or(
+        xa_air_h2l_op_is_kind_p(nth(2, args), kmap, "symbol"),
+        || xa_air_h2l_op_is_kind_p(nth(2, args), kmap, "sym")
+    );
+    xa_air_h2l_emit_get_or(cn, nth(1, args), nth(2, args), nth(3, args), km, ks, nth(0, head(dsts)), attrs, st)
+}
+
 /// Inline f64 math, comparisons & box/unbox
 /// Map binary f64 runtime builtin names (`rt_b_f64_{add,sub,mul,div}`) to their AIR-L floating-point opcodes.
 pub fn xa_air_h2l_f64_bin_lop(rtn: Val) -> Val {
@@ -2274,13 +2563,33 @@ pub fn xa_air_h2l_emit_f64_from_fix(x_op: Val, a_const: Val, dst: Val, facts: Va
     tail(xa_air_h2l_box_f64_to(head(fr), dst, facts, attrs, tail(fr)))
 }
 
-/// Lower `(f64->int x)` on a known f64 inline: truncate with `l.cvt.i64.f64` and tag when the result is a fixnum;
-/// NaN, infinities and |x| >= 2^60 take the cold `rt_b_f64_to_int` path (BigInt or error) on a re-boxed operand.
-pub fn xa_air_h2l_emit_f64_to_int(x_op: Val, dst: Val, st: Val) -> Val {
+/// Selects the `f64->int` (`rt_b_f64_to_int`) and `int` (`rt_b_int`) sites the H-to-L lowering may take inline (one
+/// tagged operand and a destination). The box-elision scan applies the same test, so such a site reads its operand
+/// from `f64-unbox-map` when the producer's box was elided (`int` inlines only a proven or unboxed f64 operand).
+pub fn xa_air_h2l_f2i_p(cname: Val, args: Val, valtbl: Val, dst: Val) -> Val {
+    (
+        ((cname == "rt_b_f64_to_int") || (cname == "rt_b_int")) &&
+        (
+            (xa_list_len(args) == 2) &&
+            ((!dst.is_none()) && (xa_air_v_op_type(nth(1, args), valtbl) == "val"))
+        )
+    )
+}
+
+/// Lowers `(f64->int x)` (or `(int x)` on an f64) inline with no allocation: the unboxed f64 (an elided box's value,
+/// a proven f64's payload or a checked box) truncated by `l.cvt.i64.f64` and tagged in place when it round-trips the
+/// 3-bit tag shift (|x| < 2^60; NaN, infinities and |x| >= 2^63 truncate to INT64_MIN, which never does). Anything
+/// else joins from a cold `rtn` call on the original operand or a re-box of an elided one, so a BigInt from 2^60 up,
+/// the range error and a non-f64 operand stay exactly the runtime's.
+pub fn xa_air_h2l_emit_f64_to_int(rtn: Val, x_op: Val, kf: Val, dst: Val, st: Val) -> Val {
+    let uv = xa_air_h2l_lookup_unboxed_f64(x_op, st);
     let src = xa_air_h2l_st_src(st);
-    let fr = xa_air_h2l_unbox_f64_chk(x_op, true, None, src, st);
-    let fv = head(fr);
-    let ir = xa_air_h2l_emit_fresh("i64", "l.cvt.i64.f64", vec![vec![sym("var"), fv]], tail(fr));
+    let brs = xa_air_h2l_fresh_blk(st);
+    let sblk = head(brs);
+    let brj = xa_air_h2l_fresh_blk(tail(brs));
+    let jblk = head(brj);
+    let fr = xa_air_h2l_unbox_f64_chk(x_op, kf, sblk, src, tail(brj));
+    let ir = xa_air_h2l_emit_fresh("i64", "l.cvt.i64.f64", vec![vec![sym("var"), head(fr)]], tail(fr));
     let shr = xa_air_h2l_emit_fresh(
         "i64",
         "l.shl",
@@ -2293,32 +2602,33 @@ pub fn xa_air_h2l_emit_f64_to_int(x_op: Val, dst: Val, st: Val) -> Val {
         vec![vec![sym("var"), head(shr)], vec![sym("imm-i"), 3]],
         tail(shr)
     );
-    let okr = xa_air_h2l_emit_fresh(
-        "b1",
+    let st1 = xa_air_h2l_word_guard(
         "l.eq",
         vec![vec![sym("var"), head(bkr)], vec![sym("var"), head(ir)]],
+        sblk,
+        src,
         tail(bkr)
     );
-    let brf = xa_air_h2l_fresh_blk(tail(okr));
-    let fblk = head(brf);
-    let brs = xa_air_h2l_fresh_blk(tail(brf));
-    let sblk = head(brs);
-    let brj = xa_air_h2l_fresh_blk(tail(brs));
-    let jblk = head(brj);
-    let st1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(okr), fblk, None, sblk, None, src), tail(brj));
-    let st2 = xa_air_h2l_open_blk(fblk, None, None, st1);
-    let wr = xa_air_h2l_emit_fresh("val", "l.fix.word", vec![vec![sym("var"), head(shr)]], st2);
-    let st3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(wr)], src), tail(wr));
-    let st4 = xa_air_h2l_open_blk(sblk, None, vec!["cold"], st3);
-    let bx = xa_air_h2l_box_f64_to(fv, None, None, None, st4);
-    let cr = xa_air_h2l_emit_fresh(
+    let wr = xa_air_h2l_emit_fresh_attrs(
         "val",
-        "call.rt",
-        vec![vec![sym("imm-sym"), "rt_b_f64_to_int"], vec![sym("var"), head(bx)]],
-        tail(bx)
+        "l.fix.word",
+        vec![vec![sym("var"), head(shr)]],
+        vec![vec!["tag0", true]],
+        st1
     );
-    let st5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(cr)], src), tail(cr));
-    xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, st5)
+    let st2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(wr)], src), tail(wr));
+    let st3 = xa_air_h2l_open_blk(sblk, None, vec!["cold"], st2);
+    let ar = if uv.is_none() {
+        cons(x_op, st3)
+    } else {
+        {
+            let bx = xa_air_h2l_box_f64_to(uv, None, None, None, st3);
+            cons(vec![sym("var"), head(bx)], tail(bx))
+        }
+    };
+    let cr = xa_air_h2l_emit_fresh("val", "call.rt", vec![vec![sym("imm-sym"), rtn], head(ar)], tail(ar));
+    let st4 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(cr)], src), tail(cr));
+    xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, st4)
 }
 
 /// Lower an elided-box `(f64 x)` on a dynamic value directly into an unboxed `f64` join value (inline
@@ -2668,6 +2978,9 @@ pub fn xa_air_h2l_inst(ins: Val, valtbl: Val, blocks: Val, st: Val) -> Val {
         };
         if (op == "h.const") {
             xa_air_h2l_f64_const_raw(dsts, args, xa_air_h2l_emit_inst(ins, st0))
+        } else if ((op == "call") &&
+            (!(xa_air_h2l_getor_callee(args, dsts, nth(2, meta), valtbl, blocks, st0)).is_none())) {
+            xa_air_h2l_lower_get_or(xa_air_h2l_getor_callee(args, dsts, nth(2, meta), valtbl, blocks, st0), dsts, args, nth(2, meta), st0)
         } else if (al_truthy(&(string_eq_at(op, 0, "l."))) || (op == "call") || (op == "call.clo")) {
             xa_air_h2l_emit_inst(
                 if al_eq(args, orig_args) {
@@ -3056,6 +3369,39 @@ fn xa_air_h2l_lower_map_get_op(orig_args: Val, args: Val, valtbl: Val, blocks: V
     }
 }
 
+/// Resolve the map receiver and symbol key facts of a runtime `has` call and lower it inline.
+// local
+fn xa_air_h2l_lower_map_has_op(orig_args: Val, args: Val, st0: Val, kmap: Val, dst: Val, ak1: Val, ak2: Val) -> Val {
+    let oa = (if (pairp(orig_args) && (xa_list_len(orig_args) == 3)) { orig_args } else { args });
+    let km = if (ak1 == "map") {
+        true
+    } else {
+        al_or(
+            xa_air_h2l_op_is_kind_p(nth(1, oa), kmap, "map"),
+            || xa_air_h2l_op_is_kind_p(nth(1, args), kmap, "map")
+        )
+    };
+    let ks = if (ak2 == "symbol") {
+        true
+    } else {
+        if (ak2 == "sym") {
+            true
+        } else {
+            al_or(
+                xa_air_h2l_op_is_kind_p(nth(2, oa), kmap, "symbol"),
+                || al_or(
+                    xa_air_h2l_op_is_kind_p(nth(2, oa), kmap, "sym"),
+                    || al_or(
+                        xa_air_h2l_op_is_kind_p(nth(2, args), kmap, "symbol"),
+                        || xa_air_h2l_op_is_kind_p(nth(2, args), kmap, "sym")
+                    )
+                )
+            )
+        }
+    };
+    xa_air_h2l_emit_map_has(nth(1, args), nth(2, args), km, ks, dst, st0)
+}
+
 /// Reuse the raw f64 SSA value when it is a variable, otherwise call the boxer.
 // local
 fn xa_air_h2l_lower_f64_box_op(dsts: Val, args: Val, facts: Val, attrs: Val, st0: Val, dst: Val) -> Val {
@@ -3289,13 +3635,11 @@ fn xa_air_h2l_lower_rt_skip_ws(orig_args: Val, args: Val, valtbl: Val, blocks: V
 /// Otherwise preserve the original call with its rewritten operands.
 // local
 fn xa_air_h2l_lower_rt_number(ins: Val, dsts: Val, orig_args: Val, args: Val, facts: Val, src: Val, attrs: Val, valtbl: Val, blocks: Val, st0: Val, kmap: Val, dst: Val, ak1: Val, cname: Val, blop: Val, cpred: Val) -> Val {
-    if ((cname == "rt_b_f64_to_int") &&
-        (xa_list_len(args) == 2) &&
-        (!dst.is_none()) &&
-        (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
-        ((!(xa_air_h2l_lookup_unboxed_f64(nth(1, args), st0)).is_none()) ||
+    if (al_truthy(&(xa_air_h2l_f2i_p(cname, args, valtbl, dst))) &&
+        ((cname == "rt_b_f64_to_int") ||
+            (!(xa_air_h2l_lookup_unboxed_f64(nth(1, args), st0)).is_none()) ||
             al_truthy(&(xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "f64"))))) {
-        xa_air_h2l_emit_f64_to_int(nth(1, args), dst, st0)
+        xa_air_h2l_emit_f64_to_int(cname, nth(1, args), xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "f64"), dst, st0)
     } else if ((cname == "rt_b_f64") &&
         (xa_list_len(args) == 2) &&
         (xa_air_v_op_type(nth(1, args), valtbl) == "val")) {
@@ -3407,6 +3751,16 @@ pub fn xa_air_h2l_emit_f64v_red(cname: Val, args: Val, dst: Val, facts: Val, att
 fn xa_air_h2l_lower_rt_access(ins: Val, dsts: Val, orig_args: Val, args: Val, facts: Val, src: Val, attrs: Val, valtbl: Val, blocks: Val, st0: Val, kmap: Val, dst: Val, ak1: Val, ak2: Val, cname: Val, tvk: Val, tvk0: Val, blop: Val, cpred: Val) -> Val {
     if al_truthy(&(xa_air_h2l_f64v_red_p(cname, args, dst, valtbl))) {
         xa_air_h2l_emit_f64v_red(cname, args, dst, facts, attrs, st0)
+    } else if ((cname == "rt_b_map_has") &&
+        (xa_list_len(args) == 3) &&
+        (!dst.is_none()) &&
+        al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
+        al_eq(xa_air_v_op_tag(nth(2, args)), sym("var")) &&
+        (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
+        (xa_air_v_op_type(nth(2, args), valtbl) == "val") &&
+        al_truthy(&(xa_air_h2l_op_may_be_kind_p(nth(1, args), kmap, valtbl, blocks, "map"))) &&
+        al_truthy(&(xa_air_h2l_op_may_be_kind_p(nth(2, args), kmap, valtbl, blocks, "symbol")))) {
+        xa_air_h2l_lower_map_has_op(orig_args, args, st0, kmap, dst, ak1, ak2)
     } else if ((cname == "rt_b_numberp") &&
         (xa_list_len(args) == 2) &&
         (xa_air_v_op_type(nth(1, args), valtbl) == "val")) {

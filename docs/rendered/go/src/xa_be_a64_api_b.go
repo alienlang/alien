@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 121 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1056,7 +1056,7 @@ func xaBeA64CcswColdCalleeP(lbl any) any {
 func xaBeA64CcswReadsFlagsP(ins any) any {
 	__xar_case_k := alHead(ins)
 	switch __xar_case_k {
-	case alSym("bcond"), alSym("bcond-far"), alSym("cset"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"), alSym("ccmp-i"):
+	case alSym("bcond"), alSym("bcond-far"), alSym("cset"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"), alSym("ccmp-i"), alSym("fcsel-d"):
 		return true
 	default:
 		return nil
@@ -2792,9 +2792,27 @@ func xaBeA64RematSelftest() any {
 	}
 }
 
+// Compile one AIR-L function to AArch64 IR with an optional module `sv-m`; runtime stubs tagged `a64-aead-hw`
+// take their hand-written AESE/PMULL leaf body from `xa-a64-aead-leaf-ir` instead of the AIR body.
+func xaBeA64CompileFnWithTgtSv(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any) any {
+	if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "a64-aead-hw")) {
+		fname := xaAirFnName(airLFn0)
+		return xaAirOk(
+			[]any{
+				xaA64AeadLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap)),
+				cmod,
+				[]any{0, 0, 0, alSym("fast")},
+			},
+		)
+	} else {
+		return xaBeA64CompileAirFnSv(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM)
+	}
+}
+
 // Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target (MIR build, full or fast
 // RA, optimistic frameless emission with automatic framed retry, optional IR check) and an optional module `sv-m`.
-func xaBeA64CompileFnWithTgtSv(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any) any {
+// local
+func xaBeA64CompileAirFnSv(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any) any {
 	rm := xaBeA64RaRemat(airLFn0, fastRaP, checkP, target, fnLblMap)
 	airLFn := nth(0, rm)
 	mirRes := nth(1, rm)

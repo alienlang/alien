@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 111 fns, 4 structs | 11 effectful]
+% [Alien pure view (erlang) | 116 fns, 4 structs | 11 effectful]
 -module(acr_tls_msg).
--export([number_to_string/1, tls_header/2, tls_write_record/3, tls_seq_ok/1, tls_seq_next/1, tls_seq_zero/0, tls_nonce/2, tls_deadline/1, tls_ms_left/1, tls_record_header_ok/1, tls_read_record/2, tls_strip_inner/2, tls_dummy_ccs/1, tls_hs_type_ok/2, tls_chunk_end/2, tls_abort/1, tls_alpn_csv_ok/2, tls_alpn_csv/3, tls_alpn_wire/2, tls_alpn_parse/1, tls_alpn_select/2, tls_build_client_hello/5, tls_build_server_hello_psk/6, tls_build_server_hello/5, tls_ext_at/2, tls_id_offered/3, i64_member/2, tls_parse_client_hello/1, tls_key_scheme/1, tls_hrr_random/0, tls_build_hrr/3, tls_ch_psk_info/1, tls_parse_server_hello_psk/4, tls_parse_server_hello/3, be_words/4, tls_negotiation_self_check/0, tls_cert_msg_self_check/0, tls_build_ee/1, tls_build_cert/1, tls_build_cert_request/0, tls_build_finished/2, tls_client_cfg/4, tls_opt_ms/3, tls_client_suites/1, tls_server_suite/1, tls_group_x25519/0, tls_group_hybrid/0, tls_groups_opt/2, tls_kem_client_share/2, tls_kem_server_encaps/3, tls_kem_client_decaps/3, tls_seq_count/1, tls_record_limit/2, tls_kex_self_check/0, tls_client_trust_ok/1, tls_system_ca_pem/0, tls_hello_share/2, tls_group_with_share/2, tls_group_supported/2, tls_client_identity/1, tls_cv_context/2, tls_ee_alpn/2, tls_parse_cert_request/1, tls_finished_ok/3, tls_opt_flag/2, tls_empty_cert_msg/1, tls_max_client_chain/0, tls_max_peer_chain/0, tls_ticket_ok/1, tls_ph_split/7, acr_https_accept_loop/2, http_acc_new/0, http_acc_bytes/1, http_acc_push/3, call_http_handler/2, build_http_resp/1, find_http_body_start/2, parse_http_content_length/4, https_wire_atom_p/1, https_self_check/0, https_host_header/1]).
--export_type([tlsrecord/0, tlshello/0, tlsposths/0, tlshttpsreapermsg/0]).
+-export([number_to_string/1, tls_header/2, tls_plain_record/2, tls_write_record/3, tls_seq_ok/1, tls_seq_next/1, tls_seq_zero/0, tls_nonce/2, tls_deadline/1, tls_ms_left/1, tls_record_header_ok/1, tls_read_record/2, tls_strip_inner/2, tls_dummy_ccs/1, tls_hs_type_ok/2, tls_chunk_end/2, tls_abort/1, tls_alpn_csv_ok/2, tls_alpn_csv/3, tls_alpn_wire/2, tls_alpn_parse/1, tls_alpn_select/2, tls_build_client_hello/5, tls_build_server_hello_psk/6, tls_build_server_hello/5, tls_ext_at/2, tls_id_offered/3, i64_member/2, tls_parse_client_hello/1, tls_key_scheme/1, tls_hrr_random/0, tls_build_hrr/3, tls_ch_psk_info/1, tls_parse_server_hello_psk/4, tls_parse_server_hello/3, be_words/4, tls_negotiation_self_check/0, tls_cert_msg_self_check/0, tls_ee_cache/1, tls_ee_cache_get/2, tls_build_ee/1, tls_build_cert/1, tls_build_cert_request/0, tls_build_finished/2, tls_client_cfg/4, tls_opt_ms/3, tls_client_suites/1, tls_server_suite/1, tls_group_x25519/0, tls_group_hybrid/0, tls_groups_opt/2, tls_kem_client_share/2, tls_kem_server_encaps/3, tls_kem_client_decaps/3, tls_seq_count/1, tls_record_limit/2, tls_kex_self_check/0, tls_client_trust_ok/1, tls_system_ca_pem/0, tls_hello_share/2, tls_group_with_share/2, tls_group_supported/2, tls_client_identity/1, tls_cv_context/2, tls_ee_alpn/2, tls_parse_cert_request/1, tls_finished_ok/3, tls_opt_flag/2, tls_empty_cert_msg/1, tls_max_client_chain/0, tls_max_peer_chain/0, tls_ticket_ok/1, tls_ph_split/7, acr_https_accept_loop/2, http_acc_new/0, http_acc_bytes/1, http_acc_push/3, call_http_handler/2, build_http_resp/1, find_http_body_start/2, parse_http_content_length/4, https_wire_atom_p/1, https_self_check/0, https_host_header/1]).
+-export_type([tlsrecord/0, tlshello/0, tlsposths/0, tlshttpsreapermsg/0, tlshttpreq/0, tlshttpresp/0]).
 
 %% Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite (4865 or
 %% 4867), the ALPN protocol ("" for none) and the authenticated peer leaf DER ("" when none was sent).
@@ -35,6 +35,12 @@
 
 %% Reaper commands for the legacy HTTPS accept loop: 'stop, (list 'accept fd), or (list 'closed worker-pid).
 -type tlshttpsreapermsg() :: atom() | list(atom() | integer() | pid()).
+
+%% Request record passed to legacy HTTPS handlers (headers are not exposed by this profile).
+-type tlshttpreq() :: #{':body' := string(), ':method' := string(), ':path' := string(), ':query' := string()}.
+
+%% Response record accepted by build-http-resp; invalid status or header values still fail closed to 500.
+-type tlshttpresp() :: #{':body' => string(), ':content-type' => string(), ':status' => integer() | string(), _ => term()}.
 
 % module acr_tls_msg
 
@@ -84,13 +90,23 @@ tlsclientcfg_with_insecure(Rec, Val) -> Rec#tlsclientcfg{insecure = Val}.
 tls_header(Ct, N) ->
     (bytes_byte(Ct) ++ bytes_byte(3) ++ bytes_byte(3) ++ bytes_u16_be(N)).
 
+%% Frame a nonempty TLSPlaintext record, or return nil if its length is out of range.
+% -spec tls_plain_record(integer(), string()) -> string() | nil.
+tls_plain_record(Ct, Body) ->
+    N = al_len(Body),
+    case ((N > 0) andalso (N =< 16384)) of
+        true -> (tls_header(Ct, N) ++ Body);
+        false -> nil
+    end.
+
 %% Write a bounded nonempty TLSPlaintext record.
 % !caps: !io
 % -spec tls_write_record(integer(), integer(), string()) -> integer() | nil.
 tls_write_record(Fd, Ct, Body) ->
-    case ((al_len(Body) =:= 0) orelse (al_len(Body) > 16384)) of
+    Wire = tls_plain_record(Ct, Body),
+    case (Wire =:= nil orelse Wire =:= []) of
         true -> nil;
-        false -> acr_tcp_write(Fd, (tls_header(Ct, al_len(Body)) ++ Body), 10000)
+        false -> acr_tcp_write(Fd, Wire, 10000)
     end.
 
 %% Leave the final sequence number unused, so a direction that reaches it fails closed instead of wrapping.
@@ -910,6 +926,33 @@ tls_cert_msg_self_check() ->
         al_null(tls_extract_leaf_cert(tls_cert_msg_fixture(Der, (bytes_u16_be(18) ++ bytes_u16_be(0))))) andalso
         al_null(tls_extract_cert_chain(tls_cert_msg_fixture(Der, (bytes_u16_be(5) ++ bytes_u16_be(0)))))).
 
+%% Prebuild the EncryptedExtensions message for every ALPN the server may select ("" included),
+%% so a handshake reuses the cached bytes instead of rebuilding the same extension per connection.
+% local
+% -spec tls_ee_cache_loop(list(string()), list({string(), string()})) -> list({string(), string()}).
+tls_ee_cache_loop(Names, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> lists:reverse(Acc);
+        false -> tls_ee_cache_loop(al_cdr(Names), al_cons(al_cons(al_car(Names), tls_build_ee(al_car(Names))), Acc))
+    end.
+
+%% Cache the no-ALPN message as well as the server's configured ALPN choices.
+% -spec tls_ee_cache(list(string())) -> list({string(), string()}).
+tls_ee_cache(Names) ->
+    al_cons(al_cons("", tls_build_ee("")), tls_ee_cache_loop(Names, nil)).
+
+%% Cached EncryptedExtensions for alpn, falling back to building it when the cache predates the
+%% selection (never happens for configs built through acr-tls-server-cfg-opts, kept defensive).
+% -spec tls_ee_cache_get(list({string(), string()}), string()) -> string().
+tls_ee_cache_get(Cache, Alpn) ->
+    case (Cache =:= nil orelse Cache =:= []) of
+        true -> tls_build_ee(Alpn);
+        false -> case (al_car(al_car(Cache)) =:= Alpn) of
+            true -> al_cdr(al_car(Cache));
+            false -> tls_ee_cache_get(al_cdr(Cache), Alpn)
+        end
+    end.
+
 %% Build EncryptedExtensions carrying only the selected ALPN protocol, if any.
 % -spec tls_build_ee(string()) -> string().
 tls_build_ee(Alpn) ->
@@ -1540,9 +1583,59 @@ http_acc_push(A, Data, MaxLen) ->
             end
     end.
 
-%% Dispatch a simple HTTP/1.1 request as a string-valued map; headers are not exposed by this profile.
+%% Narrow a legacy handler response map into TlsHttpResp, failing closed via :status -1 on wrong field types.
+% local
+% -spec to_tls_resp(#{atom() => R}) -> tlshttpresp().
+to_tls_resp(M) ->
+    StOk = case (not maps:is_key(':status', M)) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            begin
+                S = maps:get(':status', M, nil),
+                ((is_number(S) andalso (not is_float(S))) orelse is_list(S))
+            end
+    end,
+    BOk = ((not maps:is_key(':body', M)) orelse is_list(maps:get(':body', M, nil))),
+    CtOk = ((not maps:is_key(':content-type', M)) orelse is_list(maps:get(':content-type', M, nil))),
+    case (not (al_truthy(StOk) andalso al_truthy(BOk) andalso al_truthy(CtOk))) of
+        true -> #{':status' => -1};
+        false ->
+            R0 = case maps:is_key(':status', M) of
+                true ->
+                    S_1 = maps:get(':status', M, nil),
+                    case is_list(S_1) of
+                        true -> #{':status' => S_1};
+                        false -> case (is_number(S_1) andalso (not is_float(S_1)) andalso (S_1 >= 100) andalso (S_1 =< 999)) of
+                            true -> #{':status' => al_int(S_1)};
+                            false -> #{':status' => -1}
+                        end
+                    end;
+                false -> #{':status' => 200}
+            end,
+            R1 = case maps:is_key(':body', M) of
+                true ->
+                    B = maps:get(':body', M, nil),
+                    case is_list(B) of
+                        true -> al_put(R0, ':body', B);
+                        false -> R0
+                    end;
+                false -> R0
+            end,
+            R2 = case maps:is_key(':content-type', M) of
+                true ->
+                    C = maps:get(':content-type', M, nil),
+                    case is_list(C) of
+                        true -> al_put(R1, ':content-type', C);
+                        false -> R1
+                    end;
+                false -> R1
+            end,
+            R2
+    end.
+
+%% Dispatch a simple HTTP/1.1 request as a structural record; headers are not exposed by this profile.
 % !caps: !e
-% -spec call_http_handler(fun((#{atom() => string()}) -> #{atom() => R}), string()) -> #{atom() => R}.
+% -spec call_http_handler(fun((tlshttpreq()) -> #{atom() => R}), string()) -> tlshttpresp().
 call_http_handler(Handler, Data) ->
     Nl = string_find(Data, "\r\n", 0),
     Line = case (Nl < 0) of
@@ -1576,7 +1669,7 @@ call_http_handler(Handler, Data) ->
         true -> "";
         false -> al_sub(Data, Start, al_len(Data))
     end,
-    Handler(#{':method' => Method, ':path' => Path, ':query' => Query, ':body' => Body}).
+    to_tls_resp(Handler(#{':method' => Method, ':path' => Path, ':query' => Query, ':body' => Body})).
 
 %% Accept a header field value only if it is field-vchar, SP or HTAB throughout (RFC 9110 5.5): no CR or LF.
 % local
@@ -1663,10 +1756,10 @@ http_reason(Code) ->
 http_resp_wire(Code, Ct, Body) ->
     ("HTTP/1.1 " ++ al_str(Code) ++ " " ++ http_reason(Code) ++ "\r\n" ++ "Content-Type: " ++ Ct ++ "\r\n" ++ "Content-Length: " ++ al_str(al_len(Body)) ++ "\r\n" ++ "Connection: close\r\n\r\n" ++ Body).
 
-%% Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string), a Content-Type
-%% that is not one header field value, or a non-string body becomes a 500, so handler output that echoes
-%% request data can never split the response or inject headers.
-% -spec build_http_resp(#{atom() => V}) -> string().
+%% Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string) or a Content-Type
+%% that is not one header field value becomes a 500, so handler output that echoes request data can never
+%% split the response or inject headers.
+% -spec build_http_resp(tlshttpresp()) -> string().
 build_http_resp(Resp) ->
     Status = case maps:is_key(':status', Resp) of
         true -> maps:get(':status', Resp, nil);
@@ -1681,20 +1774,16 @@ build_http_resp(Resp) ->
         false -> "text/plain"
     end,
     Code = case (is_number(Status) andalso (Status >= 100) andalso (Status =< 999)) of
-        true -> al_int(Status);
+        true -> Status;
         false -> case (is_list(Status) andalso
             (al_len(Status) =:= 3) andalso
             al_truthy(http_digits_ok(Status, 0)) andalso
             (not (al_at(Status, 0) =:= 48))) of
-            true -> al_int(Status);
+            true -> decimal_at(Status, 0, 0);
             false -> -1
         end
     end,
-    case ((Code > 0) andalso
-        is_list(Body) andalso
-        is_list(Ct) andalso
-        (al_len(Ct) > 0) andalso
-        al_truthy(http_value_ok(Ct, 0))) of
+    case ((Code > 0) andalso (al_len(Ct) > 0) andalso al_truthy(http_value_ok(Ct, 0))) of
         true -> http_resp_wire(Code, Ct, Body);
         false -> http_resp_wire(500, "text/plain", "Internal Server Error")
     end.

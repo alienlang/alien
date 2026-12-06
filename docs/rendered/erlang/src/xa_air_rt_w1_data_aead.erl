@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 9 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 10 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1d_aead_data/0, xa_air_rt_w1d_aead_nonx64_stubs/0, xa_air_rt_w1d_aead_routines/0]).
+-export([xa_air_rt_w1d_aead_data/0, xa_air_rt_w1d_aead_nonx64_stubs/0, xa_air_rt_w1d_aead_a64_stubs/0, xa_air_rt_w1d_aead_routines/0]).
 
 %% Data definitions for AEAD: lazy CPUID flag word, public AES Rcon, and error strings.
 xa_air_rt_w1d_aead_data() ->
@@ -13,7 +13,7 @@ xa_air_rt_w1d_aead_data() ->
         [data, "rt_d_aes_rcon", "raw", [1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 0, 0, 0, 0, 0, 0]]
     ].
 
-%% Portable AES-128 key expansion (16 B -> 176 B) and single-block encryption (`rt_w1d_aes128_expand_sw`, `_enc_sw`).
+%% Portable AES-128/256 key expansion (16 B -> 176 B, 32 B -> 240 B) and single-block encryption with `nr` rounds.
 % local
 xa_air_rt_w1d_aead_aes_sw() ->
     [
@@ -140,6 +140,53 @@ xa_air_rt_w1d_aead_aes_sw() ->
         ],
         [
             routine,
+            "rt_w1d_aes256_expand_sw",
+            [[kp, i64], [rk, ptr]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[rc, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_aes_rcon"]]]]],
+                [memcpy, rk, ['i64->ptr', kp], 32],
+                [
+                    'let',
+                    [[i, i64, 8]],
+                    [
+                        while,
+                        ['<', i, 60],
+                        [
+                            'let*',
+                            [
+                                [prev, i64, [zext, i64, [load, i32, rk, ['*', ['-', i, 1], 4]]]],
+                                [m, i64, ['and', i, 7]],
+                                [rot, i64, ['or', [shr, prev, 8], [shl, prev, 24]]],
+                                [
+                                    tw,
+                                    i64,
+                                    [
+                                        'if',
+                                        ['==', m, 0],
+                                        ['xor', [call, "rt_w1d_aes_sub_bytes", rot], [zext, i64, [load, i8, rc, ['-', [shr, i, 3], 1]]]],
+                                        ['if', ['==', m, 4], [call, "rt_w1d_aes_sub_bytes", prev], prev]
+                                    ]
+                                ]
+                            ],
+                            [
+                                store,
+                                i32,
+                                rk,
+                                ['*', i, 4],
+                                [trunc, i32, ['xor', [zext, i64, [load, i32, rk, ['*', ['-', i, 8], 4]]], tw]]
+                            ]
+                        ],
+                        ['set!', i, ['+', i, 1]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
             "rt_w1d_aes_xtime",
             [[x, i64]],
             '->',
@@ -153,8 +200,8 @@ xa_air_rt_w1d_aead_aes_sw() ->
         ],
         [
             routine,
-            "rt_w1d_aes128_enc_sw",
-            [[rk, ptr], [inp, i64], [outp, i64]],
+            "rt_w1d_aes_enc_sw",
+            [[rk, ptr], [nr, i64], [inp, i64], [outp, i64]],
             '->',
             nil,
             [attrs, noguard],
@@ -178,7 +225,7 @@ xa_air_rt_w1d_aead_aes_sw() ->
                     [[r, i64, 1]],
                     [
                         while,
-                        ['<=', r, 10],
+                        ['<=', r, nr],
                         [
                             'let',
                             [[ro, i64, ['*', r, 16]]],
@@ -202,7 +249,7 @@ xa_air_rt_w1d_aead_aes_sw() ->
                             [store, i8, st, 31, [load, i8, st, 11]],
                             [
                                 'if',
-                                ['<', r, 10],
+                                ['<', r, nr],
                                 [
                                     'let',
                                     [[c, i64, 0]],
@@ -295,7 +342,7 @@ xa_air_rt_w1d_aead_aes_sw() ->
         ]
     ].
 
-%% Portable GHASH + AES-128-GCM fallback (`rt_w1d_ghash_mul_sw`, `rt_w1d_ghash_update_sw`, `rt_w1d_aes128_gcm_sw`).
+%% Portable GHASH + AES-128/256-GCM fallback (`rt_w1d_ghash_mul_sw`, `rt_w1d_ghash_update_sw`, `rt_w1d_aes_gcm_sw`).
 % local
 xa_air_rt_w1d_aead_gcm_sw() ->
     [
@@ -402,8 +449,8 @@ xa_air_rt_w1d_aead_gcm_sw() ->
         ],
         [
             routine,
-            "rt_w1d_aes128_gcm_sw",
-            [[ctx, ptr]],
+            "rt_w1d_aes_gcm_sw",
+            [[ctx, ptr], [nr, i64]],
             '->',
             [i64],
             [attrs, noguard],
@@ -419,7 +466,7 @@ xa_air_rt_w1d_aead_gcm_sw() ->
                     [outp, i64, [load, i64, ctx, 48]],
                     [tagp, i64, [load, i64, ctx, 56]],
                     [isdec, i64, [load, i64, ctx, 64]],
-                    [rk, ptr, [alloca, 176]],
+                    [rk, ptr, [alloca, 240]],
                     [hraw, ptr, [alloca, 16]],
                     [h, ptr, [alloca, 16]],
                     [x, ptr, [alloca, 16]],
@@ -427,15 +474,20 @@ xa_air_rt_w1d_aead_gcm_sw() ->
                     [ej0, ptr, [alloca, 16]],
                     [ks, ptr, [alloca, 16]]
                 ],
-                ['call-void', "rt_w1d_aes128_expand_sw", kp, rk],
+                [
+                    'if',
+                    ['==', nr, 14],
+                    ['call-void', "rt_w1d_aes256_expand_sw", kp, rk],
+                    ['call-void', "rt_w1d_aes128_expand_sw", kp, rk]
+                ],
                 [store, i64, hraw, 0, 0],
                 [store, i64, hraw, 8, 0],
-                ['call-void', "rt_w1d_aes128_enc_sw", rk, ['ptr->i64', hraw], ['ptr->i64', hraw]],
+                ['call-void', "rt_w1d_aes_enc_sw", rk, nr, ['ptr->i64', hraw], ['ptr->i64', hraw]],
                 [store, i64, h, 0, [bswap64, [load, i64, hraw, 0]]],
                 [store, i64, h, 8, [bswap64, [load, i64, hraw, 8]]],
                 [memcpy, j0, ['i64->ptr', np], 12],
                 [store, i32, j0, 12, [bswap32, [trunc, i32, 1]]],
-                ['call-void', "rt_w1d_aes128_enc_sw", rk, ['ptr->i64', j0], ['ptr->i64', ej0]],
+                ['call-void', "rt_w1d_aes_enc_sw", rk, nr, ['ptr->i64', j0], ['ptr->i64', ej0]],
                 [store, i64, x, 0, 0],
                 [store, i64, x, 8, 0],
                 ['call-void', "rt_w1d_ghash_update_sw", x, h, ap, alen],
@@ -458,7 +510,7 @@ xa_air_rt_w1d_aead_gcm_sw() ->
                         ['<', pos, ilen],
                         [store, i32, j0, 12, [bswap32, [trunc, i32, ctr]]],
                         ['set!', ctr, ['and', ['+', ctr, 1], 4294967295]],
-                        ['call-void', "rt_w1d_aes128_enc_sw", rk, ['ptr->i64', j0], ['ptr->i64', ks]],
+                        ['call-void', "rt_w1d_aes_enc_sw", rk, nr, ['ptr->i64', j0], ['ptr->i64', ks]],
                         [
                             'let',
                             [['rem', i64, ['-', ilen, pos]]],
@@ -985,7 +1037,7 @@ xa_air_rt_w1d_aead_poly1305() ->
         ]
     ].
 
-%% Lazy HW capability fetch, CT tag compare, and AES-128 ECB/GCM builtin entrypoints.
+%% Lazy HW capability fetch, CT tag compare, and AES-128 ECB plus AES-128/256 GCM builtin entrypoints.
 % local
 xa_air_rt_w1d_aead_aes_builtins() ->
     [
@@ -1030,17 +1082,22 @@ xa_air_rt_w1d_aead_aes_builtins() ->
         ],
         [
             routine,
-            "rt_w1d_aes128_gcm_dispatch",
-            [[ctx, ptr]],
+            "rt_w1d_aes_gcm_dispatch",
+            [[ctx, ptr], [nr, i64]],
             '->',
             [i64],
             [attrs, noguard],
             [
                 'if',
                 ['!=', ['and', [call, "rt_w1d_aead_hw_flags"], 2], 0],
-                [ret, [call, "rt_aead_aes128_gcm_hw", ['ptr->i64', ctx]]],
-                [ret, [call, "rt_w1d_aes128_gcm_sw", ctx]]
-            ]
+                [
+                    'if',
+                    ['==', nr, 14],
+                    [ret, [call, "rt_aead_aes256_gcm_hw", ['ptr->i64', ctx]]],
+                    [ret, [call, "rt_aead_aes128_gcm_hw", ['ptr->i64', ctx]]]
+                ]
+            ],
+            [ret, [call, "rt_w1d_aes_gcm_sw", ctx, nr]]
         ],
         [
             routine,
@@ -1091,7 +1148,7 @@ xa_air_rt_w1d_aead_aes_builtins() ->
                             'let',
                             [[rk, ptr, [alloca, 176]]],
                             ['call-void', "rt_w1d_aes128_expand_sw", kp, rk],
-                            ['call-void', "rt_w1d_aes128_enc_sw", rk, bp, op]
+                            ['call-void', "rt_w1d_aes_enc_sw", rk, 10, bp, op]
                         ]
                     ],
                     [ret, out]
@@ -1100,8 +1157,8 @@ xa_air_rt_w1d_aead_aes_builtins() ->
         ],
         [
             routine,
-            "rt_b_bytes_aes128_gcm_seal",
-            [[key, val], [nonce, val], [aad, val], [pt, val]],
+            "rt_w1d_aes_gcm_seal_k",
+            [[key, val], [nonce, val], [aad, val], [pt, val], [klen, i64]],
             '->',
             [val],
             [
@@ -1123,7 +1180,7 @@ xa_air_rt_w1d_aead_aes_builtins() ->
                 ],
                 [
                     'if',
-                    ['!=', [load, i64, ['i64->ptr', ['-', wk, 2]], 8], 16],
+                    ['!=', [load, i64, ['i64->ptr', ['-', wk, 2]], 8], klen],
                     [progn, ['call-void', "rt_fatal_str", [data, "rt_d_aead_bad_key"]], [ret, [nil]]]
                 ],
                 [
@@ -1163,15 +1220,20 @@ xa_air_rt_w1d_aead_aes_builtins() ->
                         [store, i64, ctx, 48, op],
                         [store, i64, ctx, 56, ['+', op, plen]],
                         [store, i64, ctx, 64, 0],
-                        ['if', ['==', [call, "rt_w1d_aes128_gcm_dispatch", ctx], 1], [ret, out], [ret, [nil]]]
+                        [
+                            'if',
+                            ['==', [call, "rt_w1d_aes_gcm_dispatch", ctx, ['if', ['==', klen, 32], 14, 10]], 1],
+                            [ret, out],
+                            [ret, [nil]]
+                        ]
                     ]
                 ]
             ]
         ],
         [
             routine,
-            "rt_b_bytes_aes128_gcm_open",
-            [[key, val], [nonce, val], [aad, val], [ct, val]],
+            "rt_w1d_aes_gcm_open_k",
+            [[key, val], [nonce, val], [aad, val], [ct, val], [klen, i64]],
             '->',
             [val],
             [
@@ -1193,7 +1255,7 @@ xa_air_rt_w1d_aead_aes_builtins() ->
                 ],
                 [
                     'if',
-                    ['!=', [load, i64, ['i64->ptr', ['-', wk, 2]], 8], 16],
+                    ['!=', [load, i64, ['i64->ptr', ['-', wk, 2]], 8], klen],
                     [progn, ['call-void', "rt_fatal_str", [data, "rt_d_aead_bad_key"]], [ret, [nil]]]
                 ],
                 [
@@ -1233,11 +1295,48 @@ xa_air_rt_w1d_aead_aes_builtins() ->
                             [store, i64, ctx, 48, ['+', ['-', ['val->i64', out], 2], 16]],
                             [store, i64, ctx, 56, ['+', cp, clen]],
                             [store, i64, ctx, 64, 1],
-                            ['if', ['==', [call, "rt_w1d_aes128_gcm_dispatch", ctx], 1], [ret, out], [ret, [nil]]]
+                            [
+                                'if',
+                                ['==', [call, "rt_w1d_aes_gcm_dispatch", ctx, ['if', ['==', klen, 32], 14, 10]], 1],
+                                [ret, out],
+                                [ret, [nil]]
+                            ]
                         ]
                     ]
                 ]
             ]
+        ],
+        [
+            routine,
+            "rt_b_bytes_aes128_gcm_seal",
+            [[key, val], [nonce, val], [aad, val], [pt, val]],
+            '->',
+            [val],
+            [tailcall, "rt_w1d_aes_gcm_seal_k", key, nonce, aad, pt, 16]
+        ],
+        [
+            routine,
+            "rt_b_bytes_aes128_gcm_open",
+            [[key, val], [nonce, val], [aad, val], [ct, val]],
+            '->',
+            [val],
+            [tailcall, "rt_w1d_aes_gcm_open_k", key, nonce, aad, ct, 16]
+        ],
+        [
+            routine,
+            "rt_b_bytes_aes256_gcm_seal",
+            [[key, val], [nonce, val], [aad, val], [pt, val]],
+            '->',
+            [val],
+            [tailcall, "rt_w1d_aes_gcm_seal_k", key, nonce, aad, pt, 32]
+        ],
+        [
+            routine,
+            "rt_b_bytes_aes256_gcm_open",
+            [[key, val], [nonce, val], [aad, val], [ct, val]],
+            '->',
+            [val],
+            [tailcall, "rt_w1d_aes_gcm_open_k", key, nonce, aad, ct, 32]
         ]
     ].
 
@@ -1428,12 +1527,56 @@ xa_air_rt_w1d_aead_cc_builtins() ->
         ]
     ].
 
-%% Portable stubs for the 4 x86-64 HW leaf labels on non-x86-64-SysV targets (AArch64, WASM, Windows).
+%% Portable stubs for the 5 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
 xa_air_rt_w1d_aead_nonx64_stubs() ->
     [
         [routine, "rt_aead_hw_probe", [[dummy, i64]], '->', [i64], [attrs, noguard], [ret, 1]],
         [routine, "rt_aead_aes128_ecb_hw", [[ctx, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
         [routine, "rt_aead_aes128_gcm_hw", [[ctx, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
+        [routine, "rt_aead_aes256_gcm_hw", [[ctx, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
+        [routine, "rt_aead_chacha20_avx2", [[ctx, i64]], '->', [i64], [attrs, noguard], [ret, 0]]
+    ].
+
+%% Linux AArch64 HW leaf stubs: the `a64-aead-hw` attribute makes the AArch64 backend replace each body with the
+%% hand-written AESE/AESMC + PMULL/PMULL2 leaf from `xa_comp_aead_a64.aln` (tree-shaken with the AEAD builtins).
+xa_air_rt_w1d_aead_a64_stubs() ->
+    [
+        [
+            routine,
+            "rt_aead_hw_probe",
+            [[dummy, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, noinline, 'a64-aead-hw'],
+            [ret, 1]
+        ],
+        [
+            routine,
+            "rt_aead_aes128_ecb_hw",
+            [[ctx, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, noinline, 'a64-aead-hw'],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_aead_aes128_gcm_hw",
+            [[ctx, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, noinline, 'a64-aead-hw'],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_aead_aes256_gcm_hw",
+            [[ctx, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, noinline, 'a64-aead-hw'],
+            [ret, 0]
+        ],
         [routine, "rt_aead_chacha20_avx2", [[ctx, i64]], '->', [i64], [attrs, noguard], [ret, 0]]
     ].
 

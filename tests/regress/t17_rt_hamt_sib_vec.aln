@@ -1,0 +1,45 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; T17 RT-3/RT-4: 8-byte lane reads index with the tagged fixnum bits (scale 1). Covers f64/i64/vec reads in
+;; bounds-checked and bounds-proven loops, negative (from-the-end) indices, `at`, many simultaneously live
+;; operands, and i64 lanes on both sides of the 61-bit fixnum boundary (exact BigInt results).
+
+;; Bounds-proven f64 dot product over a shared length.
+(def- fdot ((a f64-vec) (b f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx< i (f64-vec-len a)) (fdot a b (fx+ i 1) (f64+ acc (f64* (f64-vec-ref a i) (f64-vec-ref b i)))) acc))
+(def (dotf N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 (fdot a b 0 0.0))
+;; Untyped entry, so the length-indexed guard runs at the call.
+(def- cdot (a b) (dotf a b))
+
+;; Checked reads at arbitrary (possibly negative) indices of untyped vectors.
+(def- rd (v (is list) acc)
+  (if (null is) (reverse acc) (rd v (cdr is) (cons (at v (car is)) acc))))
+
+;; Eight live f64 reads at once plus a displacement-heavy index mix.
+(def- many ((v f64-vec) (i i64)) -> f64
+  (let* ((a (f64-vec-ref v i)) (b (f64-vec-ref v (fx+ i 1))) (c (f64-vec-ref v (fx+ i 2))) (d (f64-vec-ref v (fx+ i 3)))
+         (e (f64-vec-ref v (fx- i 1))) (f (f64-vec-ref v (fx- i 2))) (g (f64-vec-ref v 0)) (h (f64-vec-ref v -1)))
+    (f64+ (f64+ (f64+ a b) (f64+ c d)) (f64+ (f64+ e f) (f64* g h)))))
+
+;; i64 lane sum with exact BigInt promotion for lanes outside the fixnum range.
+(def- isum ((v i64-vec) (i i64) acc)
+  (if (fx< i (i64-vec-len v)) (isum v (fx+ i 1) (+ acc (i64-vec-ref v i))) acc))
+
+;; Integer dot product of plain vectors, bounds checked per element.
+(def- vdot ((a (vec i64)) (b (vec i64)) (i i64) (acc i64)) -> i64
+  (if (fx< i (len a)) (vdot a b (fx+ i 1) (fx+ acc (fx* (vec-ref a i) (vec-ref b i)))) acc))
+
+(def- fl ((i i64) (acc list)) -> list (if (fx< i 0) acc (fl (fx- i 1) (cons (f64* 0.25 (f64 (fx- i 7))) acc))))
+(def- il ((i i64) (acc list)) -> list (if (fx< i 0) acc (il (fx- i 1) (cons (fx- (fx* i 3) 50) acc))))
+
+(def main ()
+  (let* ((fa (f64-vec-from-list (fl 40 nil)))
+         (fb (f64-vec-from-list (fl 40 nil)))
+         (big (list 1152921504606846975 -1152921504606846976 1152921504606846976 -1152921504606846977
+                    9223372036854775807 -9223372036854775808 0 -1))
+         (iv (i64-vec-from-list big))
+         (va (apply vec (il 30 nil))))
+    (list (cdot fa fb) (many fa 5) (many fa 30)
+          (rd fa (list 0 1 40 -1 -41 7) nil) (rd iv (list 0 1 2 3 4 5 -1 -3) nil) (rd va (list 0 30 -1 -31) nil)
+          (isum iv 0 0) (vdot va va 0 0)
+          (list (i64-vec-ref iv 2) (i64-vec-ref iv 3) (i64-vec-ref iv 4) (i64-vec-ref iv 5) (i64-vec-ref iv -2))
+          (f64-vec-ref (f64-vec-from-list (list -0.0 1.5)) 0))))

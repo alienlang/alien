@@ -1,7 +1,32 @@
 ;;; Pure execution helpers shared by fused and ordinary exp.wasm bytecode instructions.
 (module exp.wasm_exec
   (import exp.wasm_num)
-  (export i32-binop store-word simple-branch-pc put4 cexpr-op)
+  (export i32-binop i32-alu! store-word store-word-fast! simple-branch-pc put4 cexpr-op)
+
+  ;; Inline evaluator for the hot total i32 ALU opcodes; cold signed ops fall back to i32-binop to keep run compact.
+  (defmacro i32-alu! (op a b)
+    `(let ((op# ,op) (a# ,a) (b# ,b))
+       (case op#
+         (106 (fxand (fx+ a# b#) 4294967295))
+         (107 (fxand (fx- a# b#) 4294967295))
+         (108 (fxand (fx* a# b#) 4294967295))
+         (113 (fxand a# b#))
+         (114 (fxor a# b#))
+         (115 (fxxor a# b#))
+         (116 (fxand (fxshl a# (fxand b# 31)) 4294967295))
+         (118 (fxshr a# (fxand b# 31)))
+         (119 (let ((k# (fxand b# 31))) (fxand (fxor (fxshl a# k#) (fxshr a# (fx- 32 k#))) 4294967295)))
+         (73 (if (fx< a# b#) 1 0))
+         (70 (if (fx= a# b#) 1 0))
+         (71 (if (fx= a# b#) 0 1))
+         (else (i32-binop op# a# b#)))))
+
+  ;; Inline aligned-word fast path for bounds-checked i32.store, falling back to store-word when unaligned.
+  (defmacro store-word-fast! (mem addr v)
+    `(let ((ea# ,addr) (v# ,v))
+       (if (fx= (fxand ea# 3) 0)
+         (i32-vec-set ,mem (fxshr ea# 2) (fx- (fxxor v# 2147483648) 2147483648))
+         (store-word ,mem ea# v#))))
 
   ;; Evaluates an integer ALU on u32 stack words. The caller checks division traps before dispatch.
   (def i32-binop ((op i64) (a i64) (b i64)) -> i64

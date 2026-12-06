@@ -1715,7 +1715,13 @@ pub fn xa_air_ra_bridge_is_x64_2addr_p(opstr: Val) -> Val {
                                                             (opstr == "h.fx.or") ||
                                                             (
                                                                 (opstr == "h.fx.xor") ||
-                                                                ((opstr == "l.fadd") || ((opstr == "l.fsub") || ((opstr == "l.fmul") || (opstr == "l.fdiv"))))
+                                                                (
+                                                                    (opstr == "l.fadd") ||
+                                                                    (
+                                                                        (opstr == "l.fsub") ||
+                                                                        ((opstr == "l.fmul") || ((opstr == "l.fdiv") || ((opstr == "l.fmin") || (opstr == "l.fmax"))))
+                                                                    )
+                                                                )
                                                             )
                                                         )
                                                     )

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 81 fns, 2 structs | 0 effectful]
+// [Alien pure view (go) | 75 fns, 2 structs | 0 effectful]
 package acr_tls_crypto
 
 // Alien semantics helpers used below
@@ -197,6 +197,10 @@ func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the
 // import exp.crypto_field25519
 
 // import exp.crypto_scalar25519
+
+// import result as r
+
+// import exp.x509_crypto as x509c
 
 // Accumulate differences in four lanes where possible; the trip count depends only on length.
 // local
@@ -1049,12 +1053,12 @@ func p256Add(p P256Point, q P256Point) P256Point {
 			}
 		} else {
 			h := alMod((u2 - u1), pp)
-			r := alMod((s2 - s1), pp)
+			r_2 := alMod((s2 - s1), pp)
 			hh := alMod((h * h), pp)
 			hhh := alMod((h * hh), pp)
 			v := alMod((u1 * hh), pp)
-			nx := alMod((((r * r) - hhh) - (2 * v)), pp)
-			ny := alMod(((r * alMod((v - nx), pp)) - (s1 * hhh)), pp)
+			nx := alMod((((r_2 * r_2) - hhh) - (2 * v)), pp)
+			ny := alMod(((r_2 * alMod((v - nx), pp)) - (s1 * hhh)), pp)
 			nz := alMod((h * (pz * qz)), pp)
 			return makeP256point(alStr(nx), alStr(ny), alStr(nz))
 		}
@@ -1133,15 +1137,15 @@ func ecdsaDerRs(sig string) *struct{ Head string; Tail string } {
 		(alLen(sig) >= 128)) {
 		return nil
 	} else {
-		r := derPositiveInteger(sig, 2, alLen(sig))
-		if (r == nil) {
+		r_2 := derPositiveInteger(sig, 2, alLen(sig))
+		if (r_2 == nil) {
 			return nil
 		} else {
-			s := derPositiveInteger(sig, alTail(r), alLen(sig))
+			s := derPositiveInteger(sig, alTail(r_2), alLen(sig))
 			if ((s == nil) || (!(alTail(s) == alLen(sig)))) {
 				return nil
 			} else {
-				return alCons(alHead(r), alHead(s))
+				return alCons(alHead(r_2), alHead(s))
 			}
 		}
 	}
@@ -1155,99 +1159,46 @@ func ecdsaP256VerifyImpl(publicKey string, msg string, signature string) bool {
 		return nil
 	} else {
 		pn := alBigInt("115792089210356248762697446949407573529996955224135760342422259061068512044369")
-		r := alInt(alHead(rs))
+		r_2 := alInt(alHead(rs))
 		s := alInt(alTail(rs))
-		if ((r <= 0) || (r >= pn) || (s <= 0) || (s >= pn)) {
+		if ((r_2 <= 0) || (r_2 >= pn) || (s <= 0) || (s >= pn)) {
 			return nil
 		} else {
 			w := alInt(modPowLoop(alStr(alMod(s, pn)), alStr((pn - 2)), alStr(pn), "1"))
 			z := alInt(beToDecimalLoop(sha256(msg), 0, "0"))
 			u1 := alMod((z * w), pn)
-			u2 := alMod((r * w), pn)
+			u2 := alMod((r_2 * w), pn)
 			g := makeP256point(
 				"48439561293906451759052585252797914202762949526041747995844080717082404635286",
 				"36134250956749795798585127919587881956611106672985015071877198253568414405109",
 				"1",
 			)
 			rpoint := p256Add(p256MulLoop(alStr(u1), g, p256Infinity()), p256MulLoop(alStr(u2), q, p256Infinity()))
-			return ((!(alInt(p256pointZ(rpoint)) == 0)) && (alMod(alInt(p256AffineX(rpoint)), pn) == r))
+			return ((!(alInt(p256pointZ(rpoint)) == 0)) && (alMod(alInt(p256AffineX(rpoint)), pn) == r_2))
 		}
 	}
 }
 
-// The NIST P-256 base point G in Jacobian form.
-// local
-func p256Generator() P256Point {
-	return makeP256point(
-		"48439561293906451759052585252797914202762949526041747995844080717082404635286",
-		"36134250956749795798585127919587881956611106672985015071877198253568414405109",
-		"1",
-	)
-}
-
-// Montgomery ladder over the 33-byte big-endian scalar kb from bit i down to 0, keeping r1 = r0 + G.
-// Each step performs exactly one add and one double whatever the bit, so the step sequence is fixed.
-// local
-func p256Ladder(kb string, i int64, r0 P256Point, r1 P256Point) P256Point {
-	if (i < 0) {
-		return r0
-	} else {
-		bit := (alShr(alAt(kb, alWrap((32 - alShr(i, 3)))), (i & 7)) & 1)
-		sum := p256Add(r0, r1)
-		dbl := p256Double(func() any { if (bit == 1) { return r1 }; return r0 }())
-		if (bit == 1) {
-			return p256Ladder(kb, alWrap((i - 1)), sum, dbl)
-		} else {
-			return p256Ladder(kb, alWrap((i - 1)), dbl, sum)
-		}
-	}
-}
-
-// Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) lies in [2^256, 2^257) and is
-// congruent to k, so every signature runs 257 ladder steps whatever the leading zero bits of k (n is the order).
-// local
-func p256MulBaseSecret(kb string) P256Point {
-	pn := alBigInt("115792089210356248762697446949407573529996955224135760342422259061068512044369")
-	k1 := (alInt(beToDecimalLoop(kb, 0, "0")) + pn)
-	k2 := func() any { if (k1 < alBigInt("115792089237316195423570985008687907853269984665640564039457584007913129639936")) { return (k1 + pn) }; return k1 }()
-	return p256Ladder(
-		intStringToBeLoop(alStr(k2), 33, nil),
-		255,
-		p256Generator(),
-		p256Double(p256Generator()),
-	)
-}
-
-// Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point (p is the field prime).
-// local
-func p256EncodeAffine(p P256Point) string {
-	pp := alBigInt("115792089210356248762697446949407573530086143415290314195533631308867097853951")
-	zi := alInt(modPowLoop(alStr(alMod(alInt(p256pointZ(p)), pp)), alStr((pp - 2)), alStr(pp), "1"))
-	zi2 := alMod((zi * zi), pp)
-	zi3 := alMod((zi2 * zi), pp)
-	return alCat(bytesByte(4), intStringToBeLoop(alStr(alMod((alInt(p256pointX(p)) * zi2), pp)), 32, nil), intStringToBeLoop(alStr(alMod((alInt(p256pointY(p)) * zi3), pp)), 32, nil))
-}
-
-// A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n.
+// A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n, checked branch-free on fixed
+// radix-2^52 limbs by exp.x509_crypto (no BigInt conversion of the secret; only the accept bit is released).
 func p256ScalarOk(d string) bool {
-	return ((alLen(d) == 32) &&
-		alTruthy(func() any {
-			v := alInt(beToDecimalLoop(d, 0, "0"))
-			return ((v > 0) &&
-				(v < alBigInt("115792089210356248762697446949407573529996955224135760342422259061068512044369")))
-		}()))
+	return x509c.p256ScalarOkP(d)
 }
 
-// Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range.
+// Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range,
+// with the constant-time fixed-window Montgomery ladder of exp.x509_crypto.
 func ecdsaP256PublicKeyImpl(privateKey string) *string {
-	if (!alTruthy(p256ScalarOk(privateKey))) {
-		return nil
-	} else {
-		return p256EncodeAffine(p256MulBaseSecret(privateKey))
+	_ = x509c.p256PublicKey(privateKey)
+	if false {
+		return pub
 	}
+	if false {
+		return nil
+	}
+	panic("non-exhaustive")
 }
 
-// Minimal positive DER INTEGER for a 32-byte unsigned big-endian value (zero bytes stripped from i).
+// Minimal positive DER INTEGER for a 32-byte unsigned big-endian public value (zero bytes stripped from i).
 // local
 func derUint32Bytes(v string, i int64) string {
 	if ((i < 31) && (alAt(v, i) == 0)) {
@@ -1259,58 +1210,17 @@ func derUint32Bytes(v string, i int64) string {
 	}
 }
 
-// One ECDSA attempt with nonce bytes kb (1 <= k < n): DER ECDSA-Sig-Value, or nil if r or s is zero.
-// local
-func ecdsaP256SignWith(dBytes string, zBytes string, kb string) *string {
-	pn := alBigInt("115792089210356248762697446949407573529996955224135760342422259061068512044369")
-	d := alInt(beToDecimalLoop(dBytes, 0, "0"))
-	z := alInt(beToDecimalLoop(zBytes, 0, "0"))
-	k := alInt(beToDecimalLoop(kb, 0, "0"))
-	r := alMod(alInt(p256AffineX(p256MulBaseSecret(kb))), pn)
-	s := alMod((alInt(modPowLoop(alStr(alMod(k, pn)), alStr((pn - 2)), alStr(pn), "1")) * (z + (r * d))), pn)
-	if ((r == 0) || (s == 0)) {
-		return nil
-	} else {
-		return derSeq(alCat(derUint32Bytes(intStringToBeLoop(alStr(r), 32, nil), 0), derUint32Bytes(intStringToBeLoop(alStr(s), 32, nil), 0)))
-	}
-}
-
-// RFC 6979 3.2 step h for qlen = hlen = 256: T = V = HMAC_K(V); sign when 1 <= T < n and r, s are
-// nonzero, else K = HMAC_K(V || 0x00), V = HMAC_K(V) and retry (bounded; failure is astronomically rare).
-// local
-func ecdsaRfc6979Loop(d string, z string, kk string, v0 string, tries int64) *string {
-	if (tries <= 0) {
-		return nil
-	} else {
-		v := hmacSha256(kk, v0)
-		sig := func() any { if alTruthy(p256ScalarOk(v)) { return ecdsaP256SignWith(d, z, v) }; return nil }()
-		if (!(sig == nil)) {
-			return sig
-		} else {
-			kk2 := hmacSha256(kk, alCat(v, bytesByte(0)))
-			return ecdsaRfc6979Loop(d, z, kk2, hmacSha256(kk2, v), alWrap((tries - 1)))
-		}
-	}
-}
-
-// Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key
-// outside 1 <= d < n. The hash is reduced mod n (bits2octets) before seeding HMAC-DRBG.
+// Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key outside
+// 1 <= d < n. The secret scalars d, k, k^-1 and s stay in exp.x509_crypto fixed-limb Montgomery arithmetic.
 func ecdsaP256SignImpl(privateKey string, msg string) *string {
-	if (!alTruthy(p256ScalarOk(privateKey))) {
-		return nil
-	} else {
-		h1 := intStringToBeLoop(
-			alStr(alMod(alInt(beToDecimalLoop(sha256(msg), 0, "0")), alBigInt("115792089210356248762697446949407573529996955224135760342422259061068512044369"))),
-			32,
-			nil,
-		)
-		one := bytesU64(72340172838076673)
-		v0 := alCat(one, one, one, one)
-		k1 := hmacSha256(zeroBytes(32), alCat(v0, bytesByte(0), privateKey, h1))
-		v1 := hmacSha256(k1, v0)
-		k2 := hmacSha256(k1, alCat(v1, bytesByte(1), privateKey, h1))
-		return ecdsaRfc6979Loop(privateKey, h1, k2, hmacSha256(k2, v1), 64)
+	_ = x509c.p256Sign(privateKey, msg)
+	if false {
+		return derSeq(alCat(derUint32Bytes(alHead(rs), 0), derUint32Bytes(alTail(rs), 0)))
 	}
+	if false {
+		return nil
+	}
+	panic("non-exhaustive")
 }
 
 // Expand MGF1-SHA256 blocks until exactly mask-len bytes have been produced.

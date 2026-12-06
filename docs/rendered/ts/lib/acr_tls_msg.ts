@@ -1,6 +1,9 @@
-// [Alien pure view (ts) | 111 fns, 4 structs | 11 effectful]
+// [Alien pure view (ts) | 116 fns, 4 structs | 11 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>;
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -78,7 +81,7 @@ import * as res from "./result";
 import * as kem from "./exp/crypto_mlkem";
 
 export namespace acr_tls_msg {
-  // export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlsclientcfg-groups, tlsclientcfg-insecure, tlsclientcfg-with-insecure, tlshello, tlshandshake, tls-header, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths, tls-group-x25519, tls-group-hybrid, tls-groups-opt, tls-kem-client-share, tls-kem-server-encaps, tls-kem-client-decaps, tls-record-limit, tls-seq-count, tls-kex-self-check, tls-client-trust-ok, tls-system-ca-pem, tls-hello-share, tls-group-with-share, tls-group-supported
+  // export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlsclientcfg-groups, tlsclientcfg-insecure, tlsclientcfg-with-insecure, tlshello, tlshandshake, tls-header, tls-plain-record, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-ee-cache, tls-ee-cache-get, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, tlshttpreq, tlshttpresp, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths, tls-group-x25519, tls-group-hybrid, tls-groups-opt, tls-kem-client-share, tls-kem-server-encaps, tls-kem-client-decaps, tls-record-limit, tls-seq-count, tls-kex-self-check, tls-client-trust-ok, tls-system-ca-pem, tls-hello-share, tls-group-with-share, tls-group-supported
 
   /** Format a decimal length or HTTP status on the wire. */
   export function numberToString(n: bigint): string {
@@ -136,13 +139,24 @@ export namespace acr_tls_msg {
     return (bytesByte(ct) + bytesByte(3n) + bytesByte(3n) + bytesU16Be(n));
   }
 
+  /** Frame a nonempty TLSPlaintext record, or return nil if its length is out of range. */
+  export function tlsPlainRecord(ct: bigint, body: string): string | null {
+    const n = al_len(body);
+    if (((n > 0n) && (n <= 16384n))) {
+      return (tlsHeader(ct, n) + body);
+    } else {
+      return null;
+    }
+  }
+
   /** Write a bounded nonempty TLSPlaintext record. */
   /** @caps !io */
   export function tlsWriteRecord(fd: bigint, ct: bigint, body: string): bigint | null {
-    if (((al_len(body) === 0n) || (al_len(body) > 16384n))) {
+    const wire = tlsPlainRecord(ct, body);
+    if ((wire === null)) {
       return null;
     } else {
-      return acrTcpWrite(fd, (tlsHeader(ct, al_len(body)) + body), 10000n);
+      return acrTcpWrite(fd, wire, 10000n);
     }
   }
 
@@ -929,6 +943,38 @@ export namespace acr_tls_msg {
     );
   }
 
+  /**
+   * Prebuild the EncryptedExtensions message for every ALPN the server may select ("" included),
+   * so a handshake reuses the cached bytes instead of rebuilding the same extension per connection.
+   */
+  // local
+  function tlsEeCacheLoop(names: readonly string[], acc: readonly [string, string][]): readonly [string, string][] {
+    if ((names === null)) {
+      return reverse(acc);
+    } else {
+      return tlsEeCacheLoop(tail(names), cons(cons(head(names), tlsBuildEe(head(names))), acc));
+    }
+  }
+
+  /** Cache the no-ALPN message as well as the server's configured ALPN choices. */
+  export function tlsEeCache(names: readonly string[]): readonly [string, string][] {
+    return cons(cons("", tlsBuildEe("")), tlsEeCacheLoop(names, null));
+  }
+
+  /**
+   * Cached EncryptedExtensions for alpn, falling back to building it when the cache predates the
+   * selection (never happens for configs built through acr-tls-server-cfg-opts, kept defensive).
+   */
+  export function tlsEeCacheGet(cache: readonly [string, string][], alpn: string): string {
+    if ((cache === null)) {
+      return tlsBuildEe(alpn);
+    } else if (al_equal(head(cache)[0], alpn)) {
+      return head(cache)[1];
+    } else {
+      return tlsEeCacheGet(tail(cache), alpn);
+    }
+  }
+
   /** Build EncryptedExtensions carrying only the selected ALPN protocol, if any. */
   export function tlsBuildEe(alpn: string): string {
     const exts = (al_equal(alpn, "") ? "" : tlsAlpnExt([alpn]));
@@ -1579,9 +1625,73 @@ export namespace acr_tls_msg {
     }
   }
 
-  /** Dispatch a simple HTTP/1.1 request as a string-valued map; headers are not exposed by this profile. */
+  /** Request record passed to legacy HTTPS handlers (headers are not exposed by this profile). */
+  export type TlsHttpReq = AlRecord<{ ":body": string; ":method": string; ":path": string; ":query": string }>;
+
+  /** Response record accepted by build-http-resp; invalid status or header values still fail closed to 500. */
+  export type TlsHttpResp = ReadonlyMap<unknown, unknown>;
+
+  /** Narrow a legacy handler response map into TlsHttpResp, failing closed via :status -1 on wrong field types. */
+  // local
+  function toTlsResp<R>(m: ReadonlyMap<string, R>): TlsHttpResp {
+    const stOk = (
+      (!m.has(sym(":status")))
+        ? true
+        : (() => {
+          const s = (m.get(sym(":status")) ?? null);
+          return ((numberp(s) && al_bool((!f64p(s)))) || stringp(s));
+        })()
+    );
+    const bOk = (al_bool((!m.has(sym(":body")))) || stringp((m.get(sym(":body")) ?? null)));
+    const ctOk = (al_bool((!m.has(sym(":content-type")))) || stringp((m.get(sym(":content-type")) ?? null)));
+    if ((!(al_truthy(stOk) && al_truthy(bOk) && al_truthy(ctOk)))) {
+      return new Map<any, any>([[sym(":status"), -1n]]);
+    } else {
+      const r0 = (
+        m.has(sym(":status"))
+          ? (() => {
+            const s = (m.get(sym(":status")) ?? null);
+            if (stringp(s)) {
+              return new Map<any, any>([[sym(":status"), s]]);
+            } else if ((numberp(s) && (!f64p(s)) && (s >= 100n) && (s <= 999n))) {
+              return new Map<any, any>([[sym(":status"), al_int(s)]]);
+            } else {
+              return new Map<any, any>([[sym(":status"), -1n]]);
+            }
+          })()
+          : new Map<any, any>([[sym(":status"), 200n]])
+      );
+      const r1 = (
+        m.has(sym(":body"))
+          ? (() => {
+            const b = (m.get(sym(":body")) ?? null);
+            if (stringp(b)) {
+              return mapPut(r0, sym(":body"), b);
+            } else {
+              return r0;
+            }
+          })()
+          : r0
+      );
+      const r2 = (
+        m.has(sym(":content-type"))
+          ? (() => {
+            const c = (m.get(sym(":content-type")) ?? null);
+            if (stringp(c)) {
+              return mapPut(r1, sym(":content-type"), c);
+            } else {
+              return r1;
+            }
+          })()
+          : r1
+      );
+      return r2;
+    }
+  }
+
+  /** Dispatch a simple HTTP/1.1 request as a structural record; headers are not exposed by this profile. */
   /** @caps !e */
-  export function callHttpHandler<R>(handler: ((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>), data: string): ReadonlyMap<string, R> {
+  export function callHttpHandler<R>(handler: ((a0: TlsHttpReq) => ReadonlyMap<string, R>), data: string): TlsHttpResp {
     const nl = stringFind(data, "\r\n", 0n);
     const line = ((nl < 0n) ? "" : al_sub(data, 0n, nl));
     const sp1 = bytesFindByte(line, 0n, 32n);
@@ -1593,12 +1703,12 @@ export namespace acr_tls_msg {
     const query = ((qpos < 0n) ? "" : al_sub(fpath, al_wrap((qpos + 1n)), al_len(fpath)));
     const start = findHttpBodyStart(data, 0n);
     const body = ((start < 0n) ? "" : al_sub(data, start, al_len(data)));
-    return handler(new Map<any, any>([
+    return toTlsResp(handler(new Map<any, any>([
       [sym(":method"), method],
       [sym(":path"), path],
       [sym(":query"), query],
       [sym(":body"), body]
-    ]));
+    ])));
   }
 
   /** Accept a header field value only if it is field-vchar, SP or HTAB throughout (RFC 9110 5.5): no CR or LF. */
@@ -1671,23 +1781,19 @@ export namespace acr_tls_msg {
   }
 
   /**
-   * Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string), a Content-Type
-   * that is not one header field value, or a non-string body becomes a 500, so handler output that echoes
-   * request data can never split the response or inject headers.
+   * Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string) or a Content-Type
+   * that is not one header field value becomes a 500, so handler output that echoes request data can never
+   * split the response or inject headers.
    */
-  export function buildHttpResp<V>(resp: ReadonlyMap<string, V>): string {
-    const status = (resp.has(sym(":status")) ? (resp.get(sym(":status")) ?? null) : 200n);
-    const body = (resp.has(sym(":body")) ? (resp.get(sym(":body")) ?? null) : "");
-    const ct = (resp.has(sym(":content-type")) ? (resp.get(sym(":content-type")) ?? null) : "text/plain");
-    const code = ((numberp(status) && (status >= 100n) && (status <= 999n)) ? al_int(status) : ((stringp(status) &&
+  export function buildHttpResp(resp: TlsHttpResp): string {
+    const status = (resp.has(sym(":status")) ? alRec70823c46GetStatus(resp) : 200n);
+    const body = (resp.has(sym(":body")) ? alRec07af93edGetBody(resp) : "");
+    const ct = (resp.has(sym(":content-type")) ? alRecf99827adGetContentType(resp) : "text/plain");
+    const code = ((numberp(status) && (status >= 100n) && (status <= 999n)) ? status : ((stringp(status) &&
       (al_len(status) === 3n) &&
       al_truthy(httpDigitsOk(status, 0n)) &&
-      (!(al_at(status, 0n) === 48n))) ? al_int(status) : -1n));
-    if (((code > 0n) &&
-      stringp(body) &&
-      stringp(ct) &&
-      (al_len(ct) > 0n) &&
-      al_truthy(httpValueOk(ct, 0n)))) {
+      (!(al_at(status, 0n) === 48n))) ? decimalAt(status, 0n, 0n) : -1n));
+    if (((code > 0n) && (al_len(ct) > 0n) && al_truthy(httpValueOk(ct, 0n)))) {
       return httpRespWire(code, ct, body);
     } else {
       return httpRespWire(500n, "text/plain", "Internal Server Error");
@@ -1941,5 +2047,17 @@ export namespace acr_tls_msg {
     }
   }
 
+}
+
+function alRec70823c46GetStatus(r: ReadonlyMap<unknown, unknown>): bigint | string | null {
+  return (r.get(sym(":status")) ?? null) as bigint | string | null;
+}
+
+function alRec07af93edGetBody(r: ReadonlyMap<unknown, unknown>): string | null {
+  return (r.get(sym(":body")) ?? null) as string | null;
+}
+
+function alRecf99827adGetContentType(r: ReadonlyMap<unknown, unknown>): string | null {
+  return (r.get(sym(":content-type")) ?? null) as string | null;
 }
 

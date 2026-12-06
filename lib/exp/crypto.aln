@@ -1116,8 +1116,40 @@
   ;; Five 26-bit Poly1305 accumulator limbs returned from the tight full-block inner loop.
   (struct PolyAcc (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64))
 
-  ;; Finalize Poly1305: carry limbs, select h or h - (2^130 - 5) branch-free, and add s mod 2^128.
-  (def- poly1305-finish ((key str) (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64)) -> str
+  ;; RFC 8439 2.5 clamped 26-bit limb i of r from the little-endian key word w = key[3i..3i+4): shift by 2i, then
+  ;; mask. Branches depend only on the public limb index; a root of the extracted Lean bridge (Poly1305Extracted).
+  (def- poly1305-clamp-limb ((w i64) (i i64)) -> i64
+    (cond
+      ((fx= i 0) (fxand w 67108863))
+      ((fx= i 1) (fxand (fxshr w 2) 67108611))
+      ((fx= i 2) (fxand (fxshr w 4) 67092735))
+      ((fx= i 3) (fxand (fxshr w 6) 66076671))
+      (t (fxand (fxshr w 8) 1048575))))
+
+  ;; Bind h0..h4 to h * r mod 2^130 - 5 with one carry pass (s_k = 5 r_k, h0..h4 and r0..s4 from the caller's
+  ;; scope), then evaluate body. Shared by the full-block loop, the tail block and the Lean extraction root.
+  (defmacro poly1305-mulred (body)
+    `(let* ((d0 (fx+ (fx+ (fx* h0 r0) (fx* h1 s4)) (fx+ (fx* h2 s3) (fx+ (fx* h3 s2) (fx* h4 s1)))))
+            (d1 (fx+ (fx+ (fx* h0 r1) (fx* h1 r0)) (fx+ (fx* h2 s4) (fx+ (fx* h3 s3) (fx* h4 s2)))))
+            (d2 (fx+ (fx+ (fx* h0 r2) (fx* h1 r1)) (fx+ (fx* h2 r0) (fx+ (fx* h3 s4) (fx* h4 s3)))))
+            (d3 (fx+ (fx+ (fx* h0 r3) (fx* h1 r2)) (fx+ (fx* h2 r1) (fx+ (fx* h3 r0) (fx* h4 s4)))))
+            (d4 (fx+ (fx+ (fx* h0 r4) (fx* h1 r3)) (fx+ (fx* h2 r2) (fx+ (fx* h3 r1) (fx* h4 r0)))))
+            (d1 (fx+ d1 (fxshr d0 26))) (d2 (fx+ d2 (fxshr d1 26)))
+            (d3 (fx+ d3 (fxshr d2 26))) (d4 (fx+ d4 (fxshr d3 26)))
+            (a0 (fx+ (fxand d0 67108863) (fx* (fxshr d4 26) 5)))
+            (h0 (fxand a0 67108863))
+            (h1 (fx+ (fxand d1 67108863) (fxshr a0 26)))
+            (h2 (fxand d2 67108863)) (h3 (fxand d3 67108863)) (h4 (fxand d4 67108863)))
+       ,body))
+
+  ;; Limb i of the poly1305-mulred step on scalar limbs; the Lean extraction root pinning the shared macro body.
+  (def- poly1305-mulred-limb ((i i64) (r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64) (s1 i64) (s2 i64) (s3 i64)
+                              (s4 i64) (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64)) -> i64
+    (poly1305-mulred (cond ((fx= i 0) h0) ((fx= i 1) h1) ((fx= i 2) h2) ((fx= i 3) h3) (t h4))))
+
+  ;; Canonical limb i of h mod 2^130 - 5: carry h (twice through h1), then select h or h - (2^130 - 5) with the
+  ;; branch-free keep/reduce masks. Branches depend only on the public limb index; a Lean extraction root.
+  (def- poly1305-freeze-limb ((i i64) (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64)) -> i64
     (let* ((mask 67108863)
            (h2 (fx+ h2 (fxshr h1 26))) (h1 (fxand h1 mask))
            (h3 (fx+ h3 (fxshr h2 26))) (h2 (fxand h2 mask))
@@ -1131,16 +1163,25 @@
            (g3 (fx+ h3 (fxshr g2 26))) (g2 (fxand g2 mask))
            (g4 (fx- (fx+ h4 (fxshr g3 26)) 67108864)) (g3 (fxand g3 mask))
            (keep (fxshr g4 26))
-           (reduce (fxxor keep -1))
-           (h0 (fxor (fxand h0 keep) (fxand g0 reduce)))
-           (h1 (fxor (fxand h1 keep) (fxand g1 reduce)))
-           (h2 (fxor (fxand h2 keep) (fxand g2 reduce)))
-           (h3 (fxor (fxand h3 keep) (fxand g3 reduce)))
-           (h4 (fxor (fxand h4 keep) (fxand g4 reduce)))
-           (f0 (fx+ (u32 (fxor h0 (fxshl h1 26))) (bytes-u32-at key 16)))
-           (f1 (fx+ (fx+ (u32 (fxor (fxshr h1 6) (fxshl h2 20))) (bytes-u32-at key 20)) (fxshr f0 32)))
-           (f2 (fx+ (fx+ (u32 (fxor (fxshr h2 12) (fxshl h3 14))) (bytes-u32-at key 24)) (fxshr f1 32)))
-           (f3 (fx+ (fx+ (u32 (fxor (fxshr h3 18) (fxshl h4 8))) (bytes-u32-at key 28)) (fxshr f2 32))))
+           (reduce (fxxor keep -1)))
+      (cond
+        ((fx= i 0) (fxor (fxand h0 keep) (fxand g0 reduce)))
+        ((fx= i 1) (fxor (fxand h1 keep) (fxand g1 reduce)))
+        ((fx= i 2) (fxor (fxand h2 keep) (fxand g2 reduce)))
+        ((fx= i 3) (fxor (fxand h3 keep) (fxand g3 reduce)))
+        (t (fxor (fxand h4 keep) (fxand g4 reduce))))))
+
+  ;; Finalize Poly1305: freeze h to its canonical limbs and add s mod 2^128.
+  (def- poly1305-finish ((key str) (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64)) -> str
+    (let* ((c0 (poly1305-freeze-limb 0 h0 h1 h2 h3 h4))
+           (c1 (poly1305-freeze-limb 1 h0 h1 h2 h3 h4))
+           (c2 (poly1305-freeze-limb 2 h0 h1 h2 h3 h4))
+           (c3 (poly1305-freeze-limb 3 h0 h1 h2 h3 h4))
+           (c4 (poly1305-freeze-limb 4 h0 h1 h2 h3 h4))
+           (f0 (fx+ (u32 (fxor c0 (fxshl c1 26))) (bytes-u32-at key 16)))
+           (f1 (fx+ (fx+ (u32 (fxor (fxshr c1 6) (fxshl c2 20))) (bytes-u32-at key 20)) (fxshr f0 32)))
+           (f2 (fx+ (fx+ (u32 (fxor (fxshr c2 12) (fxshl c3 14))) (bytes-u32-at key 24)) (fxshr f1 32)))
+           (f3 (fx+ (fx+ (u32 (fxor (fxshr c3 18) (fxshl c4 8))) (bytes-u32-at key 28)) (fxshr f2 32))))
       (cat (bytes-u32 f0) (bytes-u32 f1) (bytes-u32 f2) (bytes-u32 f3))))
 
   ;; Emit one full 16-byte Poly1305 multiply-accumulate-reduce step using 3 word loads (u56, u56, u32) at msg[off..off+16).
@@ -1151,19 +1192,8 @@
             (h1 (fx+ h1 (fxand (fxshr w0 26) 67108863)))
             (h2 (fx+ h2 (fxand (fxshr w1 4) 67108863)))
             (h3 (fx+ h3 (fxand (fxshr w1 30) 67108863)))
-            (h4 (fx+ h4 (fx+ (fxshr (bytes-u32-at ,msg (fx+ ,off 12)) 8) 16777216)))
-            (d0 (fx+ (fx+ (fx* h0 r0) (fx* h1 s4)) (fx+ (fx* h2 s3) (fx+ (fx* h3 s2) (fx* h4 s1)))))
-            (d1 (fx+ (fx+ (fx* h0 r1) (fx* h1 r0)) (fx+ (fx* h2 s4) (fx+ (fx* h3 s3) (fx* h4 s2)))))
-            (d2 (fx+ (fx+ (fx* h0 r2) (fx* h1 r1)) (fx+ (fx* h2 r0) (fx+ (fx* h3 s4) (fx* h4 s3)))))
-            (d3 (fx+ (fx+ (fx* h0 r3) (fx* h1 r2)) (fx+ (fx* h2 r1) (fx+ (fx* h3 r0) (fx* h4 s4)))))
-            (d4 (fx+ (fx+ (fx* h0 r4) (fx* h1 r3)) (fx+ (fx* h2 r2) (fx+ (fx* h3 r1) (fx* h4 r0)))))
-            (d1 (fx+ d1 (fxshr d0 26))) (d2 (fx+ d2 (fxshr d1 26)))
-            (d3 (fx+ d3 (fxshr d2 26))) (d4 (fx+ d4 (fxshr d3 26)))
-            (a0 (fx+ (fxand d0 67108863) (fx* (fxshr d4 26) 5)))
-            (h0 (fxand a0 67108863))
-            (h1 (fx+ (fxand d1 67108863) (fxshr a0 26)))
-            (h2 (fxand d2 67108863)) (h3 (fxand d3 67108863)) (h4 (fxand d4 67108863)))
-       ,body))
+            (h4 (fx+ h4 (fx+ (fxshr (bytes-u32-at ,msg (fx+ ,off 12)) 8) 16777216))))
+       (poly1305-mulred ,body)))
 
   ;; Self-tail-recursive inner loop absorbing full 16-byte blocks in msg[i..lim) with scalar r/s (zero struct loads or tag checks).
   (def- poly1305-fast ((msg str) (i i64) (lim i64)
@@ -1186,17 +1216,12 @@
            (h1 (fx+ h1 (fxand (fxshr (bytes-u32-at block 3) 2) mask)))
            (h2 (fx+ h2 (fxand (fxshr (bytes-u32-at block 6) 4) mask)))
            (h3 (fx+ h3 (fxand (fxshr (bytes-u32-at block 9) 6) mask)))
-           (h4 (fx+ h4 (fx+ (fxshr (bytes-u32-at block 12) 8) hibit)))
-           (d0 (fx+ (fx+ (fx* h0 r0) (fx* h1 s4)) (fx+ (fx* h2 s3) (fx+ (fx* h3 s2) (fx* h4 s1)))))
-           (d1 (fx+ (fx+ (fx* h0 r1) (fx* h1 r0)) (fx+ (fx* h2 s4) (fx+ (fx* h3 s3) (fx* h4 s2)))))
-           (d2 (fx+ (fx+ (fx* h0 r2) (fx* h1 r1)) (fx+ (fx* h2 r0) (fx+ (fx* h3 s4) (fx* h4 s3)))))
-           (d3 (fx+ (fx+ (fx* h0 r3) (fx* h1 r2)) (fx+ (fx* h2 r1) (fx+ (fx* h3 r0) (fx* h4 s4)))))
-           (d4 (fx+ (fx+ (fx* h0 r4) (fx* h1 r3)) (fx+ (fx* h2 r2) (fx+ (fx* h3 r1) (fx* h4 r0)))))
-           (d1 (fx+ d1 (fxshr d0 26))) (d2 (fx+ d2 (fxshr d1 26)))
-           (d3 (fx+ d3 (fxshr d2 26))) (d4 (fx+ d4 (fxshr d3 26)))
-           (a0 (fx+ (fxand d0 mask) (fx* (fxshr d4 26) 5))))
-      (make-polyacc (fxand a0 mask) (fx+ (fxand d1 mask) (fxshr a0 26))
-        (fxand d2 mask) (fxand d3 mask) (fxand d4 mask))))
+           (h4 (fx+ h4 (fx+ (fxshr (bytes-u32-at block 12) 8) hibit))))
+      (make-polyacc (poly1305-mulred-limb 0 r0 r1 r2 r3 r4 s1 s2 s3 s4 h0 h1 h2 h3 h4)
+        (poly1305-mulred-limb 1 r0 r1 r2 r3 r4 s1 s2 s3 s4 h0 h1 h2 h3 h4)
+        (poly1305-mulred-limb 2 r0 r1 r2 r3 r4 s1 s2 s3 s4 h0 h1 h2 h3 h4)
+        (poly1305-mulred-limb 3 r0 r1 r2 r3 r4 s1 s2 s3 s4 h0 h1 h2 h3 h4)
+        (poly1305-mulred-limb 4 r0 r1 r2 r3 r4 s1 s2 s3 s4 h0 h1 h2 h3 h4))))
 
   ;; Absorb msg[start..end) and subsequent (msg . (start . end)) segments using poly1305-fast for full 16-byte runs.
   (def- poly1305-loop ((key str) (msg str) (start i64) (end i64) (segs (list (pair str (pair i64 i64)))) (padded bool)
@@ -1225,11 +1250,11 @@
   ;; Clamp Poly1305 r into five 26-bit limbs and authenticate msg[start..end) followed by segs.
   (def- poly1305-run ((key str) (msg str) (start i64) (end i64)
                       (segs (list (pair str (pair i64 i64)))) (padded bool)) -> str
-    (let ((r0 (fxand (bytes-u32-at key 0) 67108863))
-          (r1 (fxand (fxshr (bytes-u32-at key 3) 2) 67108611))
-          (r2 (fxand (fxshr (bytes-u32-at key 6) 4) 67092735))
-          (r3 (fxand (fxshr (bytes-u32-at key 9) 6) 66076671))
-          (r4 (fxand (fxshr (bytes-u32-at key 12) 8) 1048575)))
+    (let ((r0 (poly1305-clamp-limb (bytes-u32-at key 0) 0))
+          (r1 (poly1305-clamp-limb (bytes-u32-at key 3) 1))
+          (r2 (poly1305-clamp-limb (bytes-u32-at key 6) 2))
+          (r3 (poly1305-clamp-limb (bytes-u32-at key 9) 3))
+          (r4 (poly1305-clamp-limb (bytes-u32-at key 12) 4)))
       (poly1305-loop key msg start end segs padded r0 r1 r2 r3 r4
         (fx* r1 5) (fx* r2 5) (fx* r3 5) (fx* r4 5) 0 0 0 0 0)))
 

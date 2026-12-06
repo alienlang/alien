@@ -4513,7 +4513,9 @@ func xaAirOptLSbposSafeOpP(op any) any {
 				alEqual(op, "l.fge") ||
 				alEqual(op, "l.fne") ||
 				alEqual(op, "l.f64.to.i64") ||
-				alEqual(op, "l.f64.bits"))
+				alEqual(op, "l.f64.bits") ||
+				alEqual(op, "l.fmin") ||
+				alEqual(op, "l.fmax"))
 		} else if (c2 == 103) {
 			return (alEqual(op, "l.gt") || alEqual(op, "l.ge"))
 		} else if (c2 == 105) {

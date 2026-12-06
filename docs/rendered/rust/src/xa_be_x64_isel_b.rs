@@ -3510,6 +3510,8 @@ pub fn xa_be_x64_lower_inst_op_lf(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st
         }
     } else if (opstr == "l.fcmp") {
         xa_be_x64_emit_fcmp(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
+    } else if ((opstr == "l.fmin") || (opstr == "l.fmax")) {
+        xa_be_x64_emit_fminmax(opstr, d0_xloc, args, loc_map, vmap, fr, data_map, st)
     } else if (opstr == "l.fence") {
         xa_be_x64_emit_fence(ins, args, fr, st)
     } else {

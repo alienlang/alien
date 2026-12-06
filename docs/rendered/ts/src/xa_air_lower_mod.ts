@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 228 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 236 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3641,9 +3641,44 @@ export function xaAirLRccAnyF64P(ptys: unknown): unknown {
 }
 
 /**
- * First pass over the original definitions: parameter representations of live candidates with at most six
- * parameters, and the raw-return seed set (single `f64` return guard, one result, a body the lowering supports).
- * Returns `(ptys-map . rset)`.
+ * Raw `f64` parameter budget of the target: the FP argument registers every raw position must fit in, since raw
+ * values never travel in the GC-scanned TC extra-argument area (xmm0..xmm5 on Windows x64, xmm0..xmm7 on x86-64
+ * SysV, d0..d7 on AArch64; wasm32 passes every parameter natively). GPR (`val`) positions past the register limit
+ * still use that area, so the total parameter count is not limited.
+ */
+export function xaAirLRccFpCap(cmod: unknown): unknown {
+  if (al_truthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod)))) {
+    return 6n;
+  } else {
+    return 8n;
+  }
+}
+
+/** Keeps the first `k` raw "f64" positions of a representation list and demotes the later ones to "val". */
+export function xaAirLRccCapPtys(ptys: unknown, k: unknown, acc: unknown): unknown {
+  if ((ptys === null)) {
+    return reverse(acc);
+  } else if (al_equal(head(ptys), "f64")) {
+    return xaAirLRccCapPtys(tail(ptys), al_wrap((k - 1n)), cons(((k > 0n) ? "f64" : "val"), acc));
+  } else {
+    return xaAirLRccCapPtys(tail(ptys), k, cons(head(ptys), acc));
+  }
+}
+
+/** Applies xa-air-l-rcc-cap-ptys to every entry of a ptys map, dropping entries left with no raw position. */
+export function xaAirLRccCapMap(ks: unknown, pm: unknown, k: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const np = xaAirLRccCapPtys(xaSbGetVal(head(ks), pm), k, null);
+    return xaAirLRccCapMap(tail(ks), pm, k, (al_truthy(xaAirLRccAnyF64P(np)) ? xaSbPut(head(ks), np, acc) : acc));
+  }
+}
+
+/**
+ * First pass over the original definitions: parameter representations of live candidates (any parameter count; the
+ * FP register budget is applied afterwards by xa-air-l-rcc-cap-map), and the raw-return seed set (single `f64`
+ * return guard, one result, a body the lowering supports). Returns `(ptys-map . rset)`.
  */
 export function xaAirLRccSeed(defs: unknown, ctx: unknown, pm: unknown, rset: unknown): unknown {
   if ((defs === null)) {
@@ -3655,10 +3690,7 @@ export function xaAirLRccSeed(defs: unknown, ctx: unknown, pm: unknown, rset: un
       stringp(nm)
         ? (
           al_truthy(xaSbHasP(nm, al_vec_ref(ctx, 0n)))
-            ? (
-              al_bool((!(al_truthy(xaSbHasP(nm, al_vec_ref(ctx, 3n)))))) &&
-              al_bool((xaListLen(nth(1n, d)) <= 6n))
-            )
+            ? al_bool((!(al_truthy(xaSbHasP(nm, al_vec_ref(ctx, 3n))))))
             : null
         )
         : null
@@ -3698,7 +3730,8 @@ export function xaAirLRccHead(e: unknown): unknown {
 
 /**
  * 2 for a binary f64 builtin H->L lowering consumes unboxed (arithmetic, comparison), 1 for a unary one
- * (`f64sqrt`, `f64->str`), else 0 (user functions shadow builtins).
+ * (`f64sqrt`, `f64->str`, and the conversions `f64->int`, `int` and `f64->bits`), else 0 (user functions shadow
+ * builtins).
  */
 export function xaAirLRccF64OpClass(hn: unknown, fnSigs: unknown): unknown {
   if (al_truthy(xaSbHasP(hn, fnSigs))) {
@@ -3711,7 +3744,11 @@ export function xaAirLRccF64OpClass(hn: unknown, fnSigs: unknown): unknown {
     al_equal(hn, "f64>") ||
     al_equal(hn, "f64="))) {
     return 2n;
-  } else if ((al_equal(hn, "f64sqrt") || al_equal(hn, "f64->str"))) {
+  } else if ((al_equal(hn, "f64sqrt") ||
+    al_equal(hn, "f64->str") ||
+    al_equal(hn, "f64->int") ||
+    al_equal(hn, "int") ||
+    al_equal(hn, "f64->bits"))) {
     return 1n;
   } else {
     return 0n;
@@ -4027,15 +4064,108 @@ export function xaAirLRccParamFix(defs: unknown, pm: unknown, rset: unknown, fpa
   }
 }
 
-/** Proven-f64 parameter name sets of every function in `pm`. */
-export function xaAirLRccFpars(defs: unknown, pm: unknown, acc: unknown): unknown {
+/**
+ * Statically-f64 name sets of every function in `pm`: its proven-f64 parameters plus the let-bound names
+ * xa-air-l-rcc-let-fpar finds.
+ */
+export function xaAirLRccFpars(defs: unknown, pm: unknown, fnSigs: unknown, acc: unknown): unknown {
   if ((defs === null)) {
     return acc;
   } else {
     const d = head(defs);
     const nm = nth(0n, d);
     const ptys = (stringp(nm) ? xaSbGetVal(nm, pm) : null);
-    return xaAirLRccFpars(tail(defs), pm, ((ptys === null) ? acc : xaSbPut(nm, xaAirLRccFpar(nth(9n, d), ptys, new Map()), acc)));
+    return xaAirLRccFpars(tail(defs), pm, fnSigs, (
+      (ptys === null)
+        ? acc
+        : xaSbPut(
+          nm,
+          xaAirLRccLetFpar(nth(4n, d), xaAirLRccFpar(nth(9n, d), ptys, new Map()), fnSigs, 4n),
+          acc
+        )
+    ));
+  }
+}
+
+/**
+ * `fpar` plus the `let` / `let*` names of `body` every binding of which is statically an f64 (an f64 builtin result, a
+ * name already in the set, or an `if` / `cond` / `let` all of whose tails are), so a binary f64 operand paired with
+ * such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals; a name bound anywhere to
+ * something else stays out. Only profitability depends on it (H->L lowering boxes whenever a use needs the box).
+ */
+export function xaAirLRccLetFpar(body: unknown, fpar: unknown, fnSigs: unknown, iters: bigint): unknown {
+  const r = xaAirLRccLetScan([body], fpar, fnSigs, new Map(), new Map());
+  const nf = xaAirLRccLetMerge(mapKeys(head(r)), tail(r), fpar);
+  if (((iters <= 0n) || (al_len(nf) === al_len(fpar)))) {
+    return nf;
+  } else {
+    return xaAirLRccLetFpar(body, nf, fnSigs, al_wrap((iters - 1n)));
+  }
+}
+
+/** Adds the names of `ks` absent from `bad` to `fpar`. */
+export function xaAirLRccLetMerge(ks: unknown, bad: unknown, fpar: unknown): unknown {
+  if ((ks === null)) {
+    return fpar;
+  } else if (al_truthy(xaSbHasP(head(ks), bad))) {
+    return xaAirLRccLetMerge(tail(ks), bad, fpar);
+  } else {
+    return xaAirLRccLetMerge(tail(ks), bad, xaSbPut(head(ks), true, fpar));
+  }
+}
+
+/**
+ * Worklist walk over expressions `stk` classifying every `let` / `let*` binding name as statically f64 (`good`) or
+ * not (`bad`); returns `(good . bad)`.
+ */
+export function xaAirLRccLetScan(stk: unknown, fpar: unknown, fnSigs: unknown, good: unknown, bad: unknown): unknown {
+  if ((stk === null)) {
+    return cons(good, bad);
+  } else {
+    const e = head(stk);
+    const hn = ((pairp(e) && symbolp(head(e))) ? symbolToString(head(e)) : "");
+    if ((!pairp(e))) {
+      return xaAirLRccLetScan(tail(stk), fpar, fnSigs, good, bad);
+    } else if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+      return xaAirLRccLetScan(tail(stk), fpar, fnSigs, good, bad);
+    } else if (((al_equal(hn, "let") || al_equal(hn, "let*")) &&
+      pairp(tail(e)) &&
+      al_truthy(xaAirProperListP(head(tail(e)))))) {
+      const r = xaAirLRccLetBinds(head(tail(e)), fpar, fnSigs, good, bad, tail(tail(e)), tail(stk));
+      return xaAirLRccLetScan(nth(2n, r), fpar, fnSigs, nth(0n, r), nth(1n, r));
+    } else {
+      return xaAirLRccLetScan(xaAirLRccPushAll(e, tail(stk)), fpar, fnSigs, good, bad);
+    }
+  }
+}
+
+/**
+ * Classifies the bindings `bs` of one `let` (see xa-air-l-rcc-let-scan), pushing their inits and the body forms `body`
+ * onto `stk`; returns `(good bad stk)`.
+ */
+export function xaAirLRccLetBinds(bs: unknown, fpar: unknown, fnSigs: unknown, good: unknown, bad: unknown, body: unknown, stk: unknown): unknown {
+  if ((!pairp(bs))) {
+    return [good, bad, xaAirLRccPushAll(body, stk)];
+  } else {
+    const b = head(bs);
+    const v = (symbolp(b) ? b : ((pairp(b) && pairp(head(b))) ? head(head(b)) : (pairp(b) ? head(b) : null)));
+    const nm = (symbolp(v) ? symbolToString(v) : null);
+    const init = ((pairp(b) && pairp(tail(b))) ? head(tail(b)) : null);
+    const ok = (
+      (!(nm === null))
+        ? (pairp(b) ? (pairp(tail(b)) ? xaAirLRccKnownF64TailsP([init], fpar, fnSigs) : null) : null)
+        : null
+    );
+    return xaAirLRccLetBinds(tail(bs), fpar, fnSigs, ((al_truthy(ok) && (!(nm === null))) ? xaSbPut(nm, true, good) : good), (((!al_truthy(ok)) && (!(nm === null))) ? xaSbPut(nm, true, bad) : bad), body, (pairp(b) ? xaAirLRccPushAll(tail(b), stk) : stk));
+  }
+}
+
+/** Pushes every element of a (possibly improper) list onto `stk`. */
+export function xaAirLRccPushAll(xs: unknown, stk: unknown): unknown {
+  if (pairp(xs)) {
+    return xaAirLRccPushAll(tail(xs), cons(head(xs), stk));
+  } else {
+    return stk;
   }
 }
 
@@ -4075,12 +4205,13 @@ export function xaAirLRccArities(defs: unknown, acc: unknown): unknown {
 }
 
 /**
- * Choose the unboxed-f64 representations (original definitions `defs`, final closed-world context `ctx`) and return
- * the updated signature table.
+ * Choose the unboxed-f64 representations (original definitions `defs`, final closed-world context `ctx`, at most
+ * `fcap` raw parameters per function) and return the updated signature table.
  */
-export function xaAirLRccApply(defs: unknown, ctx: unknown, fnSigs: unknown): unknown {
+export function xaAirLRccApply(defs: unknown, ctx: unknown, fcap: unknown, fnSigs: unknown): unknown {
   const sr = xaAirLRccSeed(defs, ctx, new Map(), new Map());
-  const pm0 = head(sr);
+  const pmu = head(sr);
+  const pm0 = xaAirLRccCapMap(mapKeys(pmu), pmu, fcap, new Map());
   const rset0 = tail(sr);
   const rset = (
     (al_len(rset0) === 0n)
@@ -4090,7 +4221,7 @@ export function xaAirLRccApply(defs: unknown, ctx: unknown, fnSigs: unknown): un
   const pm = (
     (al_len(pm0) === 0n)
       ? pm0
-      : xaAirLRccParamFix(defs, pm0, rset, xaAirLRccFpars(defs, pm0, new Map()), fnSigs, al_wrap((al_len(pm0) + 8n)))
+      : xaAirLRccParamFix(defs, pm0, rset, xaAirLRccFpars(defs, pmu, fnSigs, new Map()), fnSigs, al_wrap((al_len(pm0) + 8n)))
   );
   const names = xaAirLRccUnion(mapKeys(pm), rset);
   if ((names === null)) {
@@ -4191,7 +4322,7 @@ export function xaAirLCwApply(sd: unknown, cmod: unknown, tfn: unknown): unknown
           : xaAirLCwScanLogged(defs, sqs, head(ir), tail(fx_2), sctx, new Map())
       );
       return [
-        xaAirLRccApply(defs, head(sr), fnSigs),
+        xaAirLRccApply(defs, head(sr), xaAirLRccFpCap(cmod), fnSigs),
         xaAirLCwRewriteDefs(defs, head(sr), tail(sr), cmod, tfn, null)
       ];
     }
@@ -4484,7 +4615,12 @@ export function xaAirLScanCmod(cmod0: unknown, topFn: unknown, extSigs: unknown)
     if (al_truthy(xaAirErrP(sr))) {
       return sr;
     } else {
-      return xaAirOk(xaAirLLoopOptApply(xaAirLSaccApply(xaAirLBceApply(xaAirLCwApply(tail(sr), cmod, tfn), cmod), cmod), cmod));
+      return xaAirOk(
+        xaAirLLoopOptApply(xaAirLStdGetorApply(
+          xaAirLSaccApply(xaAirLBceApply(xaAirLCwApply(tail(sr), cmod, tfn), cmod), cmod),
+          cmod
+        ), cmod)
+      );
     }
   }
 }

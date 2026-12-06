@@ -1640,7 +1640,8 @@
              (null (xa-be-x64-chk-one-inst '(186 1) 0 nil))
              (null (xa-be-x64-chk-one-inst '(186 2) 0 nil))
              (not (null (xa-be-x64-chk-one-inst '(186 3) 0 nil)))
-             (not (null (xa-be-x64-chk-one-inst '(184 0 1) 0 nil)))
-             (not (null (xa-be-x64-chk-one-inst '(185 0 1) 0 nil))))
+             (null (xa-be-x64-chk-one-inst '(184 0 1) 0 nil))
+             (null (xa-be-x64-chk-one-inst '(185 8 1) 0 nil))
+             (fx= (xa-inst-size '(184 0 1) 0) 4) (fx= (xa-inst-size '(185 8 1) 0) 5))
       t
       (error "x64 selftest: MMIO volatile load/store and op 186 fence regression"))))

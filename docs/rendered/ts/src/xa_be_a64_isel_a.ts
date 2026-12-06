@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 98 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 99 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2876,5 +2876,26 @@ export function xaBeA64SplitRecvDstsEx(dsts: unknown, locMap: unknown, vmap: unk
 /** Partition call return destinations into GPR return lanes and `d0..d7` FP/SIMD parcopy pairs. */
 export function xaBeA64SplitRecvDsts(dsts: unknown, locMap: unknown, vmap: unknown, fr: unknown, fidx: unknown, gprRa: unknown, gprXl: unknown, gprLive: unknown, fpPairs: unknown): unknown {
   return xaBeA64SplitRecvDstsEx(dsts, locMap, vmap, fr, null, fidx, gprRa, gprXl, gprLive, fpPairs);
+}
+
+/**
+ * `l.fmin` / `l.fmax` (exact `(a < b) ? a : b` / `(a > b) ? a : b`, the select xa-air-opt-l-fminmax-fn fuses) as
+ * `fcmp a, b` + `fcsel d, a, b, mi|gt`: an unordered compare sets NZCV to 0011, so `mi` (N) is the ordered less-than
+ * and `gt` (Z=0 and N=V) the ordered greater-than, each picking `b` on NaN and on equal (signed-zero) operands
+ * exactly as x86-64 minsd/maxsd. Operands outside an FPR use the d30/d31 scratch pair.
+ */
+export function xaBeA64EmitFminmax(opstr: unknown, dstXloc: unknown, opA: unknown, opB: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
+  const dx = xaBeA64OpFprId(dstXloc);
+  const ax = xaBeA64OpFprReg(opA, locMap, vmap, fr);
+  const bx = xaBeA64OpFprReg(opB, locMap, vmap, fr);
+  const rD = ((dx >= 0n) ? dx : 30n);
+  const ra = ((ax >= 0n) ? ax : 30n);
+  const rb = ((bx >= 0n) ? bx : 31n);
+  const s0 = ((ax >= 0n) ? st : xaBeA64LoadOpFprTyped(opA, "f64", ra, locMap, vmap, fr, dataMap, st));
+  const s1 = ((bx >= 0n) ? s0 : xaBeA64LoadOpFprTyped(opB, "f64", rb, locMap, vmap, fr, dataMap, s0));
+  const __th_1 = s1;
+  const __th_2 = xaBeA64Emit([sym("fcmp-d"), ra, rb], __th_1);
+  const __th_3 = xaBeA64Emit([sym("fcsel-d"), rD, ra, rb, (al_equal(opstr, "l.fmin") ? "mi" : "gt")], __th_2);
+  return xaBeA64StoreFpr(dstXloc, rD, fr, __th_3);
 }
 

@@ -6689,6 +6689,13 @@ export function xaAirRtW1dRng(): unknown {
           sym("totb")
         ],
         [
+          sym("store"),
+          sym("i64"),
+          [sym("i64->ptr"), sym("p")],
+          0n,
+          [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0n], -5n]
+        ],
+        [
           sym("if"),
           [
             sym("=="),

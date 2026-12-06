@@ -348,6 +348,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
         boolean hasFgColor;
         int fgColorArgb;
         boolean hasImageFit;
+        float appliedClipRadius = -1f;
+        int appliedBgColor = 0;
+        float appliedBgRadius = -1f;
+        int appliedBorderW = -1;
+        int appliedBorderColor = 0;
 
         NodeRecord(View view, int kind) {
             this.view = view;
@@ -355,7 +360,19 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
     }
 
+    private static final class RoundRectOutlineProvider extends ViewOutlineProvider {
+        float radius;
+        RoundRectOutlineProvider(float radius) { this.radius = radius; }
+        @Override
+        public void getOutline(View view, Outline outline) {
+            outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
+        }
+    }
+
     private boolean isDarkSurface = false;
+    private boolean hasThemeInit = false;
+    private boolean chromeDirty = false;
+    private int dirtyImageCount = 0;
 
     private final AlienNativeRegistries.ViewRegistry<View> nativeViewRegistry =
         new AlienNativeRegistries.ViewRegistry<View>();
@@ -695,7 +712,12 @@ public final class AndroidViewBackend implements AlienViewBackend {
     }
 
     private void syncSystemBarsForTheme(boolean dark) {
+        boolean changed = (!hasThemeInit || isDarkSurface != dark);
+        hasThemeInit = true;
         isDarkSurface = dark;
+        if (!changed) {
+            return;
+        }
         int navColor = dark ? 0xFF1D1B20 : 0xFFF3EDF7;
         rootContainer.setBackgroundColor(navColor);
         if (context instanceof Activity && Build.VERSION.SDK_INT >= 30) {
@@ -709,6 +731,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 }
             }
         }
+        chromeDirty = true;
         int cap = nodes.capacity();
         for (int i = 0; i < cap; i++) {
             if (!nodes.isSlotOccupied(i)) continue;
@@ -737,6 +760,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
     private void applyChromeRole(NodeRecord rec, String role) {
         rec.chromeRole = role;
+        chromeDirty = true;
         View v = rec.view;
         if ("chrome:root".equals(role)) {
             if (rec.hasBgColor) {
@@ -829,38 +853,59 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
     private static void applyRoundedClip(NodeRecord rec) {
         final float rad = (rec.hasRadius && rec.radiusPx > 0f) ? rec.radiusPx : 0f;
+        if (rad == rec.appliedClipRadius) {
+            return;
+        }
         if (rad > 0f && (rec.view instanceof ImageView
                 || "chrome:glass_pill".equals(rec.chromeRole)
                 || "chrome:card".equals(rec.chromeRole))) {
-            rec.view.setOutlineProvider(new ViewOutlineProvider() {
-                @Override
-                public void getOutline(View view, Outline outline) {
-                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), rad);
-                }
-            });
+            ViewOutlineProvider existing = rec.view.getOutlineProvider();
+            if (existing instanceof RoundRectOutlineProvider) {
+                ((RoundRectOutlineProvider) existing).radius = rad;
+                rec.view.invalidateOutline();
+            } else {
+                rec.view.setOutlineProvider(new RoundRectOutlineProvider(rad));
+            }
             rec.view.setClipToOutline(true);
+            rec.appliedClipRadius = rad;
         }
     }
 
     private static void applyBackground(NodeRecord rec) {
         if (!rec.hasBgColor && !rec.hasRadius && !rec.hasBorderWidth) {
-            rec.bgDrawable = null;
-            rec.view.setBackground(null);
+            if (rec.bgDrawable != null) {
+                rec.bgDrawable = null;
+                rec.appliedBgRadius = -1f;
+                rec.appliedBorderW = -1;
+                rec.view.setBackground(null);
+            }
             return;
         }
+        final int bg = rec.hasBgColor ? rec.bgColor : Color.TRANSPARENT;
+        final float rad = (rec.hasRadius && rec.radiusPx > 0f) ? rec.radiusPx : 0f;
+        final int bw = (rec.hasBorderWidth && rec.borderWidthPx > 0) ? rec.borderWidthPx : 0;
+        final int bc = (bw > 0) ? (rec.hasBorderColor ? rec.borderColor : Color.BLACK) : Color.TRANSPARENT;
         GradientDrawable d = rec.bgDrawable;
         boolean newlyCreated = (d == null);
+        if (!newlyCreated
+                && bg == rec.appliedBgColor
+                && rad == rec.appliedBgRadius
+                && bw == rec.appliedBorderW
+                && bc == rec.appliedBorderColor) {
+            applyRoundedClip(rec);
+            return;
+        }
         if (newlyCreated) {
             d = new GradientDrawable();
             rec.bgDrawable = d;
         }
-        d.setColor(rec.hasBgColor ? rec.bgColor : Color.TRANSPARENT);
-        d.setCornerRadius((rec.hasRadius && rec.radiusPx > 0f) ? rec.radiusPx : 0f);
-        if (rec.hasBorderWidth && rec.borderWidthPx > 0) {
-            d.setStroke(rec.borderWidthPx, rec.hasBorderColor ? rec.borderColor : Color.BLACK);
-        } else {
-            d.setStroke(0, Color.TRANSPARENT);
-        }
+        d.setColor(bg);
+        d.setCornerRadius(rad);
+        d.setStroke(bw, bc);
+        rec.appliedBgColor = bg;
+        rec.appliedBgRadius = rad;
+        rec.appliedBorderW = bw;
+        rec.appliedBorderColor = bc;
         if (newlyCreated) {
             rec.view.setBackground(d);
         } else {
@@ -1282,26 +1327,35 @@ public final class AndroidViewBackend implements AlienViewBackend {
         checkUiThread();
         cancelNavTransitionOverlay();
         pendingFocusRootId = 0L;
-        int cap = nodes.capacity();
-        for (int i = 0; i < cap; i++) {
-            if (!nodes.isSlotOccupied(i)) continue;
-            NodeRecord rec = nodes.valueAt(i);
-            rec.pendingImageKey = null;
-            rec.imageDirty = false;
+        if (dirtyImageCount > 0) {
+            int cap = nodes.capacity();
+            for (int i = 0; i < cap; i++) {
+                if (!nodes.isSlotOccupied(i)) continue;
+                NodeRecord rec = nodes.valueAt(i);
+                rec.pendingImageKey = null;
+                rec.imageDirty = false;
+            }
+            dirtyImageCount = 0;
         }
     }
 
     @Override
     public void onCommitPublished(final long codeEpoch, final long viewEpoch, final long frameSeq) {
-        for (int i = 0; i < nodes.capacity(); i++) {
-            if (!nodes.isSlotOccupied(i)) continue; NodeRecord r = nodes.valueAt(i);
-            if (r != null && ("chrome:chip_active".equals(r.chromeRole)
-                    || "chrome:tab_active".equals(r.chromeRole)
-                    || "chrome:action_btn".equals(r.chromeRole))) {
-                tintM3Children(r.view, isDarkSurface ? 0xFFE8DEF8 : 0xFF1D192B);
+        checkUiThread();
+        if (chromeDirty) {
+            chromeDirty = false;
+            final int tint = isDarkSurface ? 0xFFE8DEF8 : 0xFF1D192B;
+            final int cap = nodes.capacity();
+            for (int i = 0; i < cap; i++) {
+                if (!nodes.isSlotOccupied(i)) continue;
+                NodeRecord r = nodes.valueAt(i);
+                if (r != null && ("chrome:chip_active".equals(r.chromeRole)
+                        || "chrome:tab_active".equals(r.chromeRole)
+                        || "chrome:action_btn".equals(r.chromeRole))) {
+                    tintM3Children(r.view, tint);
+                }
             }
         }
-        checkUiThread();
         this.liveCodeEpoch = codeEpoch;
         this.liveViewEpoch = viewEpoch;
         launchPendingNavTransitionOverlay();
@@ -1312,7 +1366,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 semanticView(target).sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED);
             }
         }
-        if (profile != AmProtocol.PROFILE_WAVE3_V1) return;
+        if (profile != AmProtocol.PROFILE_WAVE3_V1 || dirtyImageCount <= 0) return;
+        dirtyImageCount = 0;
         java.util.ArrayList<DirtyImageCommit> dirty = null;
         int cap = nodes.capacity();
         /* Phase 1: commit new keys and immediately pin cache hits before releasing old keys,
@@ -1542,7 +1597,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
             /* Pass 2 prepares candidate and clears old image without launching any background job. */
             applyImagePlaceholderIfReady(rec);
             rec.pendingImageKey = nextKey;
-            rec.imageDirty = true;
+            if (!rec.imageDirty) {
+                rec.imageDirty = true;
+                dirtyImageCount++;
+            }
         }
     }
 
@@ -1857,6 +1915,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
     @Override
     public void insertChild(long parentId, long childId, int index) {
         checkUiThread();
+        NodeRecord parentRec = nodes.get(parentId);
+        if (parentRec != null && parentRec.chromeRole != null) {
+            chromeDirty = true;
+        }
         ViewGroup vg = resolveChildHost(parentId);
         NodeRecord childRec = nodes.get(childId);
         if (vg == null || childRec == null) {

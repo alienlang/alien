@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 81 fns, 2 structs | 0 effectful]
+# [Alien pure view (python) | 75 fns, 2 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated
@@ -65,6 +65,10 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 import exp.crypto_field25519
 
 import exp.crypto_scalar25519
+
+import result as r
+
+import exp.x509_crypto as x509c
 
 # Accumulate differences in four lanes where possible; the trip count depends only on length.
 # local
@@ -566,12 +570,12 @@ def acr_tls_crypto__p256_add(p: AcrTlsCrypto__P256Point, q: AcrTlsCrypto__P256Po
                 return acr_tls_crypto__p256_infinity()
         else:
             h = ((u2 - u1) % pp)
-            r = ((s2 - s1) % pp)
+            r_2 = ((s2 - s1) % pp)
             hh = ((h * h) % pp)
             hhh = ((h * hh) % pp)
             v = ((u1 * hh) % pp)
-            nx = ((((r * r) - hhh) - (2 * v)) % pp)
-            ny = (((r * ((v - nx) % pp)) - (s1 * hhh)) % pp)
+            nx = ((((r_2 * r_2) - hhh) - (2 * v)) % pp)
+            ny = (((r_2 * ((v - nx) % pp)) - (s1 * hhh)) % pp)
             nz = ((h * (pz * qz)) % pp)
             return acr_tls_crypto__make_p256point(str(nx), str(ny), str(nz))
 
@@ -636,15 +640,15 @@ def acr_tls_crypto__ecdsa_der_rs(sig: str) -> tuple[str, str] | None:
         (al_len(sig) >= 128)):
         return None
     else:
-        r = acr_tls_crypto__der_positive_integer(sig, 2, al_len(sig))
-        if (r is None):
+        r_2 = acr_tls_crypto__der_positive_integer(sig, 2, al_len(sig))
+        if (r_2 is None):
             return None
         else:
-            s = acr_tls_crypto__der_positive_integer(sig, tail(r), al_len(sig))
+            s = acr_tls_crypto__der_positive_integer(sig, tail(r_2), al_len(sig))
             if ((s is None) or (not al_num_eq(tail(s), al_len(sig)))):
                 return None
             else:
-                return cons(head(r), head(s))
+                return cons(head(r_2), head(s))
 
 # Verify ASN.1 DER ECDSA-P256-SHA256 with strict point, scalar and integer validation (n is the group order).
 def acr_tls_crypto__ecdsa_p256_verify_impl(public_key: str, msg: str, signature: str) -> bool:
@@ -654,15 +658,15 @@ def acr_tls_crypto__ecdsa_p256_verify_impl(public_key: str, msg: str, signature:
         return None
     else:
         pn = 115792089210356248762697446949407573529996955224135760342422259061068512044369
-        r = al_int(head(rs))
+        r_2 = al_int(head(rs))
         s = al_int(tail(rs))
-        if ((r <= 0) or (r >= pn) or (s <= 0) or (s >= pn)):
+        if ((r_2 <= 0) or (r_2 >= pn) or (s <= 0) or (s >= pn)):
             return None
         else:
             w = al_int(acr_tls_crypto__mod_pow_loop(str((s % pn)), str((pn - 2)), str(pn), "1"))
             z = al_int(acr_tls_crypto__be_to_decimal_loop(sha256(msg), 0, "0"))
             u1 = ((z * w) % pn)
-            u2 = ((r * w) % pn)
+            u2 = ((r_2 * w) % pn)
             g = acr_tls_crypto__make_p256point(
                 "48439561293906451759052585252797914202762949526041747995844080717082404635286",
                 "36134250956749795798585127919587881956611106672985015071877198253568414405109",
@@ -671,77 +675,26 @@ def acr_tls_crypto__ecdsa_p256_verify_impl(public_key: str, msg: str, signature:
             rpoint = acr_tls_crypto__p256_add(acr_tls_crypto__p256_mul_loop(str(u1), g, acr_tls_crypto__p256_infinity()), acr_tls_crypto__p256_mul_loop(str(u2), q, acr_tls_crypto__p256_infinity()))
             return (
                 al_bool((not al_num_eq(al_int(acr_tls_crypto__p256point_z(rpoint)), 0))) and
-                al_bool(al_num_eq((al_int(acr_tls_crypto__p256_affine_x(rpoint)) % pn), r))
+                al_bool(al_num_eq((al_int(acr_tls_crypto__p256_affine_x(rpoint)) % pn), r_2))
             )
 
-# The NIST P-256 base point G in Jacobian form.
-# local
-def acr_tls_crypto__p256_generator() -> AcrTlsCrypto__P256Point:
-    return acr_tls_crypto__make_p256point(
-        "48439561293906451759052585252797914202762949526041747995844080717082404635286",
-        "36134250956749795798585127919587881956611106672985015071877198253568414405109",
-        "1"
-    )
-
-# Montgomery ladder over the 33-byte big-endian scalar kb from bit i down to 0, keeping r1 = r0 + G.
-# Each step performs exactly one add and one double whatever the bit, so the step sequence is fixed.
-# local
-def acr_tls_crypto__p256_ladder(kb: str, i: int, r0: AcrTlsCrypto__P256Point, r1: AcrTlsCrypto__P256Point) -> AcrTlsCrypto__P256Point:
-    if (i < 0):
-        return r0
-    else:
-        bit = ((al_at(kb, al_wrap((32 - (i >> 3)))) >> ((i & 7) & 63)) & 1)
-        sum_2 = acr_tls_crypto__p256_add(r0, r1)
-        dbl = acr_tls_crypto__p256_double((r1 if al_num_eq(bit, 1) else r0))
-        if al_num_eq(bit, 1):
-            return acr_tls_crypto__p256_ladder(kb, al_wrap((i - 1)), sum_2, dbl)
-        else:
-            return acr_tls_crypto__p256_ladder(kb, al_wrap((i - 1)), dbl, sum_2)
-
-# Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) lies in [2^256, 2^257) and is
-# congruent to k, so every signature runs 257 ladder steps whatever the leading zero bits of k (n is the order).
-# local
-def acr_tls_crypto__p256_mul_base_secret(kb: str) -> AcrTlsCrypto__P256Point:
-    pn = 115792089210356248762697446949407573529996955224135760342422259061068512044369
-    k1 = (al_int(acr_tls_crypto__be_to_decimal_loop(kb, 0, "0")) + pn)
-    k2 = (
-        (k1 + pn)
-        if (k1 < 115792089237316195423570985008687907853269984665640564039457584007913129639936)
-        else k1
-    )
-    return acr_tls_crypto__p256_ladder(acr_tls_crypto__int_string_to_be_loop(str(k2), 33, None), 255, acr_tls_crypto__p256_generator(), acr_tls_crypto__p256_double(acr_tls_crypto__p256_generator()))
-
-# Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point (p is the field prime).
-# local
-def acr_tls_crypto__p256_encode_affine(p: AcrTlsCrypto__P256Point) -> str:
-    pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951
-    zi = al_int(acr_tls_crypto__mod_pow_loop(str((al_int(acr_tls_crypto__p256point_z(p)) % pp)), str((pp - 2)), str(pp), "1"))
-    zi2 = ((zi * zi) % pp)
-    zi3 = ((zi2 * zi) % pp)
-    return (bytes_byte(4) + acr_tls_crypto__int_string_to_be_loop(str(((al_int(acr_tls_crypto__p256point_x(p)) * zi2) % pp)), 32, None) + acr_tls_crypto__int_string_to_be_loop(str(((al_int(acr_tls_crypto__p256point_y(p)) * zi3) % pp)), 32, None))
-
-# A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n.
+# A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n, checked branch-free on fixed
+# radix-2^52 limbs by exp.x509_crypto (no BigInt conversion of the secret; only the accept bit is released).
 def acr_tls_crypto__p256_scalar_ok(d: str) -> bool:
-    return (
-        (
-            lambda v:
-                (
-                    al_bool((v > 0)) and
-                    al_bool((v < 115792089210356248762697446949407573529996955224135760342422259061068512044369))
-                )
-        )(al_int(acr_tls_crypto__be_to_decimal_loop(d, 0, "0")))
-        if al_num_eq(al_len(d), 32)
-        else None
-    )
+    return x509c.p256_scalar_ok_p(d)
 
-# Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range.
+# Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range,
+# with the constant-time fixed-window Montgomery ladder of exp.x509_crypto.
 def acr_tls_crypto__ecdsa_p256_public_key_impl(private_key: str) -> str | None:
-    if (not al_truthy(acr_tls_crypto__p256_scalar_ok(private_key))):
+    __xar_m = x509c.p256_public_key(private_key)
+    if False:
+        return pub
+    elif False:
         return None
     else:
-        return acr_tls_crypto__p256_encode_affine(acr_tls_crypto__p256_mul_base_secret(private_key))
+        return None
 
-# Minimal positive DER INTEGER for a 32-byte unsigned big-endian value (zero bytes stripped from i).
+# Minimal positive DER INTEGER for a 32-byte unsigned big-endian public value (zero bytes stripped from i).
 # local
 def acr_tls_crypto__der_uint32_bytes(v: str, i: int) -> str:
     if ((i < 31) and al_num_eq(al_at(v, i), 0)):
@@ -751,52 +704,16 @@ def acr_tls_crypto__der_uint32_bytes(v: str, i: int) -> str:
     else:
         return acr_tls_crypto__der_wrap(2, al_sub(v, i, 32))
 
-# One ECDSA attempt with nonce bytes kb (1 <= k < n): DER ECDSA-Sig-Value, or nil if r or s is zero.
-# local
-def acr_tls_crypto__ecdsa_p256_sign_with(d_bytes: str, z_bytes: str, kb: str) -> str | None:
-    pn = 115792089210356248762697446949407573529996955224135760342422259061068512044369
-    d = al_int(acr_tls_crypto__be_to_decimal_loop(d_bytes, 0, "0"))
-    z = al_int(acr_tls_crypto__be_to_decimal_loop(z_bytes, 0, "0"))
-    k = al_int(acr_tls_crypto__be_to_decimal_loop(kb, 0, "0"))
-    r = (al_int(acr_tls_crypto__p256_affine_x(acr_tls_crypto__p256_mul_base_secret(kb))) % pn)
-    s = ((al_int(acr_tls_crypto__mod_pow_loop(str((k % pn)), str((pn - 2)), str(pn), "1")) * (z + (r * d))) % pn)
-    if (al_num_eq(r, 0) or al_num_eq(s, 0)):
-        return None
-    else:
-        return acr_tls_crypto__der_seq((acr_tls_crypto__der_uint32_bytes(acr_tls_crypto__int_string_to_be_loop(str(r), 32, None), 0) + acr_tls_crypto__der_uint32_bytes(acr_tls_crypto__int_string_to_be_loop(str(s), 32, None), 0)))
-
-# RFC 6979 3.2 step h for qlen = hlen = 256: T = V = HMAC_K(V); sign when 1 <= T < n and r, s are
-# nonzero, else K = HMAC_K(V || 0x00), V = HMAC_K(V) and retry (bounded; failure is astronomically rare).
-# local
-def acr_tls_crypto__ecdsa_rfc6979_loop(d: str, z: str, kk: str, v0: str, tries: int) -> str | None:
-    if (tries <= 0):
-        return None
-    else:
-        v = hmac_sha256(kk, v0)
-        sig = (
-            acr_tls_crypto__ecdsa_p256_sign_with(d, z, v)
-            if al_truthy(acr_tls_crypto__p256_scalar_ok(v))
-            else None
-        )
-        if (not (sig is None)):
-            return sig
-        else:
-            kk2 = hmac_sha256(kk, (v + bytes_byte(0)))
-            return acr_tls_crypto__ecdsa_rfc6979_loop(d, z, kk2, hmac_sha256(kk2, v), al_wrap((tries - 1)))
-
-# Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key
-# outside 1 <= d < n. The hash is reduced mod n (bits2octets) before seeding HMAC-DRBG.
+# Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key outside
+# 1 <= d < n. The secret scalars d, k, k^-1 and s stay in exp.x509_crypto fixed-limb Montgomery arithmetic.
 def acr_tls_crypto__ecdsa_p256_sign_impl(private_key: str, msg: str) -> str | None:
-    if (not al_truthy(acr_tls_crypto__p256_scalar_ok(private_key))):
+    __xar_m = x509c.p256_sign(private_key, msg)
+    if False:
+        return acr_tls_crypto__der_seq((acr_tls_crypto__der_uint32_bytes(head(rs), 0) + acr_tls_crypto__der_uint32_bytes(tail(rs), 0)))
+    elif False:
         return None
     else:
-        h1 = acr_tls_crypto__int_string_to_be_loop(str((al_int(acr_tls_crypto__be_to_decimal_loop(sha256(msg), 0, "0")) % 115792089210356248762697446949407573529996955224135760342422259061068512044369)), 32, None)
-        one = bytes_u64(72340172838076673)
-        v0 = (one + one + one + one)
-        k1 = hmac_sha256(acr_tls_crypto__zero_bytes(32), (v0 + bytes_byte(0) + private_key + h1))
-        v1 = hmac_sha256(k1, v0)
-        k2 = hmac_sha256(k1, (v1 + bytes_byte(1) + private_key + h1))
-        return acr_tls_crypto__ecdsa_rfc6979_loop(private_key, h1, k2, hmac_sha256(k2, v1), 64)
+        return None
 
 # Expand MGF1-SHA256 blocks until exactly mask-len bytes have been produced.
 # local
