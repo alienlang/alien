@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 202 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 203 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -853,6 +853,9 @@ def xan_unify_one(fty0, ak0, tp_set, bind):
             prev = bind.get(fty)
             if al_truthy(xan_kind_compat_p(ak, prev)):
                 return cons(True, bind)
+            elif (al_truthy(xan_t12_ref_k_p(prev)) and
+                al_truthy(xan_kind_compat_p(ak, xan_t12_ref_k_base(prev)))):
+                return cons(True, bind)
             elif (al_eq(prev, sym("empty-list")) and al_truthy(xan_list_kind_p(ak))):
                 return cons(True, map_put(bind, fty, ak))
             elif (al_eq(prev, sym("null")) and
@@ -1614,7 +1617,11 @@ def xan_vc_cond_eq_brs(brs, tacc, facc):
             )
         elif (((al_eq(ka, sym("bool")) or al_eq(ka, sym("null"))) and
                 (al_eq(kb, sym("bool")) or al_eq(kb, sym("null")))) or
-            (al_eq(xan_t12_sym_view(ka), sym("sym")) and al_eq(xan_t12_sym_view(kb), sym("sym")))):
+            (al_eq(xan_t12_sym_view(ka), sym("sym")) and al_eq(xan_t12_sym_view(kb), sym("sym"))) or
+            (al_eq(xan_t12_sym_view(xan_strip_utd(ka)), sym("sym")) and
+                al_eq(xan_t12_sym_view(kb), sym("sym"))) or
+            (al_eq(xan_t12_sym_view(ka), sym("sym")) and
+                al_eq(xan_t12_sym_view(xan_strip_utd(kb)), sym("sym")))):
             return xan_vc_cond_eq_brs(tail(brs), cons(xan_st_add_teq(st0, a, v2), tacc), cons(xan_st_add_tne(st0, a, v2), facc))
         else:
             return cons(None, ("eq is unmodeled/unsafe on heap or mismatched types: " + str(ka) + ", " + str(kb)))
@@ -3059,7 +3066,8 @@ def xan_pats_any_wild_like_p(ps, vmap):
 
 # Match an arm against scrutinee (sv, sk0) -> (cons t (vec matched-env-sts fallthrough-sts)) | (cons nil err); a utd
 # scrutinee matches on its stripped kind, binders stay utd, and catch-all or t/nil arms on it fail closed.
-def xan_vc_match_pat(pat, sv, sk0, env, st, genv, from_or, is_top):
+# `trust-inv` tracks whether the scrutinee comes from a validated ADT value so variant field invariants may be assumed.
+def xan_vc_match_pat(pat, sv, sk0, env, st, genv, from_or, is_top, trust_inv):
     u = xan_utd_p(sk0)
     sk = xan_strip_utd(sk0)
     if (al_truthy(u) and
@@ -3155,46 +3163,70 @@ def xan_vc_match_pat(pat, sv, sk0, env, st, genv, from_or, is_top):
     elif (pairp(pat) and al_truthy(xan_proper_list_p(pat)) and symbolp(head(pat))):
         hd = head(pat)
         if al_eq(hd, sym("or")):
-            return xan_vc_match_or_alts(tail(pat), sv, sk0, env, [st], genv, None)
+            return xan_vc_match_or_alts(tail(pat), sv, sk0, env, [st], genv, trust_inv, None)
         elif (hd in xan_ge_vmap(genv)):
-            vrec = xan_ge_vmap(genv).get(hd)
-            dname = al_at(vrec, 0)
-            fspecs = al_at(vrec, 2)
-            if (not (pairp(sk) and al_eq(head(sk), sym("data")) and al_eq(head(tail(sk)), dname))):
-                return cons(None, ("ADT pattern '" + str(hd) + "' does not match scrutinee type " + str(sk)))
-            else:
-                drec = xan_ge_dmap(genv).get(dname)
-                tp_bind = xan_bind_tparams(al_at(drec, 0), tail(tail(sk)), {})
-                fks_r = xan_vc_field_kinds(fspecs, xan_ge_smap(genv), xan_ge_dmap(genv), tp_bind, None)
-                if (head(fks_r) is None):
-                    return xan_err_cat("Could not resolve ADT field types for ", str(hd))
-                else:
-                    fks = tail(fks_r)
-                    bc = xan_vc_find_bound_ctor(sv, st)
-                    if (not (bc is None)):
-                        if al_eq(head(bc), hd):
-                            return xan_vc_match_subpats(tail(pat), tail(bc), fks, [cons(env, st)], None, genv)
-                        else:
-                            return cons(True, [None, [st]])
-                    else:
-                        ar = xan_vc_alloc_adt_fields(tail(pat), fks, st, None)
-                        fids = head(ar)
-                        s1 = tail(ar)
-                        cr = xan_st_app(s1, ("ctor:" + str(hd)), cons(sym("ctor"), hd), fids, sk)
-                        cid = head(cr)
-                        s2 = tail(cr)
-                        sr_sv = xan_st_sizeof(s2, sv)
-                        s3 = xan_vc_add_adt_sizeof_eq(head(sr_sv), fids, fks, tail(sr_sv))
-                        m_st = xan_st_add_teq(s3, sv, cid)
-                        f_st = xan_st_add_tne(s2, sv, cid)
-                        return xan_let_ok(
-                            (mp(xan_vc_prune_states([m_st], None)))(fp(xan_vc_prune_states([f_st], None))),
-                            xan_vc_match_subpats(tail(pat), fids, fks, xan_vc_tag_env(env, mp, None), fp, genv)
-                        )
+            return xan_vc_match_adt_ctor(hd, tail(pat), sv, sk, env, st, genv, trust_inv)
         else:
             return xan_err_cat("Unsupported match pattern: ", str(hd))
     else:
         return cons(None, "Unsupported match pattern")
+
+# Match an ADT constructor pattern `(hd pats...)` against scrutinee `(sv, sk)`, assuming declared and instantiated
+# field invariants on non-wildcard binders whenever `trust-inv` holds and `sv` was not passed unvalidated.
+def xan_vc_match_adt_ctor(hd, pats, sv, sk, env, st, genv, trust_inv):
+    vrec = xan_ge_vmap(genv).get(hd)
+    dname = al_at(vrec, 0)
+    fspecs = al_at(vrec, 2)
+    if (not (pairp(sk) and al_eq(head(sk), sym("data")) and al_eq(head(tail(sk)), dname))):
+        return cons(None, ("ADT pattern '" + str(hd) + "' does not match scrutinee type " + str(sk)))
+    else:
+        drec = xan_ge_dmap(genv).get(dname)
+        tp_bind = xan_bind_tparams(al_at(drec, 0), tail(tail(sk)), {})
+        fks_r = xan_vc_field_kinds(fspecs, xan_ge_smap(genv), xan_ge_dmap(genv), tp_bind, None)
+        if (head(fks_r) is None):
+            return xan_err_cat("Could not resolve ADT field types for ", str(hd))
+        else:
+            fks = tail(fks_r)
+            bc = xan_vc_find_bound_ctor(sv, st)
+            eff_trust = (al_bool((not al_truthy(xan_t12_ev_utd_arg_p(sv, st)))) if al_truthy(trust_inv) else None)
+            if (not (bc is None)):
+                if al_eq(head(bc), hd):
+                    return xan_let_ok(
+                        (msts(
+                            (
+                                xan_t12_match_field_invs(pats, fspecs, tp_bind, tail(bc), fks, [st], genv)
+                                if al_truthy(eff_trust)
+                                else cons(True, [st])
+                            )
+                        ))(),
+                        xan_vc_match_subpats(pats, tail(bc), fks, xan_vc_tag_env(env, msts, None), None, genv, eff_trust)
+                    )
+                else:
+                    return cons(True, [None, [st]])
+            else:
+                ar = xan_vc_alloc_adt_fields(pats, fks, st, None)
+                fids = head(ar)
+                s1 = tail(ar)
+                cr = xan_st_app(s1, ("ctor:" + str(hd)), cons(sym("ctor"), hd), fids, sk)
+                cid = head(cr)
+                s2 = tail(cr)
+                sr_sv = xan_st_sizeof(s2, sv)
+                s3 = xan_vc_add_adt_sizeof_eq(head(sr_sv), fids, fks, tail(sr_sv))
+                m_st = xan_st_add_teq(s3, sv, cid)
+                f_st = xan_st_add_tne(s2, sv, cid)
+                return xan_let_ok(
+                    (mp(xan_vc_prune_states([m_st], None)))(
+                        fp(xan_vc_prune_states([f_st], None)),
+                        msts(
+                            (
+                                xan_t12_match_field_invs(pats, fspecs, tp_bind, fids, fks, mp, genv)
+                                if al_truthy(eff_trust)
+                                else cons(True, mp)
+                            )
+                        )
+                    ),
+                    xan_vc_match_subpats(pats, fids, fks, xan_vc_tag_env(env, msts, None), fp, genv, eff_trust)
+                )
 
 # Pair a symbolic environment with every state in a list.
 def xan_vc_tag_env(env, sts, acc):
@@ -3242,24 +3274,26 @@ def xan_vc_sum_adt_sizes(fids, fks, st, lin_acc):
             return xan_vc_sum_adt_sizes(tail(fids), tail(fks), st, lin_acc)
 
 # Match constructor sub-patterns left-to-right against unpacked field IDs, collecting matched and fallthrough states.
-def xan_vc_match_subpats(pats, fids, fks, ests, fsts, genv):
+def xan_vc_match_subpats(pats, fids, fks, ests, fsts, genv, trust_inv):
     if ((pats is None) or (ests is None)):
         return cons(True, [ests, fsts])
     else:
         return xan_let_ok(
-            (r(xan_vc_match_subpat_one(head(pats), head(fids), head(fks), ests, genv, None, fsts)))(),
-            xan_vc_match_subpats(tail(pats), tail(fids), tail(fks), al_at(r, 0), al_at(r, 1), genv)
+            (r(xan_vc_match_subpat_one(head(pats), head(fids), head(fks), ests, genv, trust_inv, None, fsts)))(),
+            xan_vc_match_subpats(tail(pats), tail(fids), tail(fks), al_at(r, 0), al_at(r, 1), genv, trust_inv)
         )
 
 # Match one constructor field pattern, expanding nested ADT fields into disjoint variants when refutable.
 # The field value is bound as unvalidated (utd): `match` never checks payload types.
-def xan_vc_match_subpat_one(pat, fid, fk, ests, genv, macc, facc):
+def xan_vc_match_subpat_one(pat, fid, fk, ests, genv, trust_inv, macc, facc):
     if (ests is None):
         return cons(True, [reverse(macc), facc])
     else:
         es = head(ests)
         env1 = head(es)
         st1 = tail(es)
+        child_trust = (al_bool((not al_truthy(xan_t12_ev_utd_arg_p(fid, st1)))) if al_truthy(trust_inv) else None)
+        st1_2 = (xan_st_add_ev_fact(st1, sym("inv-ok"), [fid]) if al_truthy(child_trust) else st1)
         need_exp = (
             pairp(fk) and
             (
@@ -3270,32 +3304,32 @@ def xan_vc_match_subpat_one(pat, fid, fk, ests, genv, macc, facc):
         return xan_let_ok(
             (er(
                 (
-                    xan_vc_expand_adt_sts(fid, fk, [st1], genv, None)
+                    xan_vc_expand_adt_sts(fid, fk, [st1_2], genv, None)
                     if al_truthy(need_exp)
-                    else cons(True, [st1])
+                    else cons(True, [st1_2])
                 )
-            ))(sr(xan_vc_match_arm_sts(pat, fid, xan_utd_kind(fk), env1, er, genv, None, None, None))),
-            xan_vc_match_subpat_one(pat, fid, fk, tail(ests), genv, xan_rev_append(al_at(sr, 0), macc), xan_rev_append(al_at(sr, 1), facc))
+            ))(sr(xan_vc_match_arm_sts(pat, fid, xan_utd_kind(fk), env1, er, genv, None, child_trust, None, None))),
+            xan_vc_match_subpat_one(pat, fid, fk, tail(ests), genv, trust_inv, xan_rev_append(al_at(sr, 0), macc), xan_rev_append(al_at(sr, 1), facc))
         )
 
 # Evaluate (or ...) pattern alternatives sequentially, threading unmatched states to subsequent alternatives.
-def xan_vc_match_or_alts(alts, sv, sk, env, rem_sts, genv, macc):
+def xan_vc_match_or_alts(alts, sv, sk, env, rem_sts, genv, trust_inv, macc):
     if ((alts is None) or (rem_sts is None)):
         return cons(True, [reverse(macc), rem_sts])
     else:
         return xan_let_ok(
-            (r(xan_vc_match_or_step(head(alts), sv, sk, env, rem_sts, genv, None, None)))(),
-            xan_vc_match_or_alts(tail(alts), sv, sk, env, al_at(r, 1), genv, xan_rev_append(al_at(r, 0), macc))
+            (r(xan_vc_match_or_step(head(alts), sv, sk, env, rem_sts, genv, trust_inv, None, None)))(),
+            xan_vc_match_or_alts(tail(alts), sv, sk, env, al_at(r, 1), genv, trust_inv, xan_rev_append(al_at(r, 0), macc))
         )
 
 # Match one (or ...) alternative pattern across all remaining unmatched states.
-def xan_vc_match_or_step(pat, sv, sk, env, sts, genv, macc, facc):
+def xan_vc_match_or_step(pat, sv, sk, env, sts, genv, trust_inv, macc, facc):
     if (sts is None):
         return cons(True, [reverse(macc), reverse(facc)])
     else:
         return xan_let_ok(
-            (r(xan_vc_match_pat(pat, sv, sk, env, head(sts), genv, True, None)))(),
-            xan_vc_match_or_step(pat, sv, sk, env, tail(sts), genv, xan_rev_append(al_at(r, 0), macc), xan_rev_append(al_at(r, 1), facc))
+            (r(xan_vc_match_pat(pat, sv, sk, env, head(sts), genv, True, None, trust_inv)))(),
+            xan_vc_match_or_step(pat, sv, sk, env, tail(sts), genv, trust_inv, xan_rev_append(al_at(r, 0), macc), xan_rev_append(al_at(r, 1), facc))
         )
 
 # Expand a data-typed value sv into disjoint variant states so nested ADT matches close cleanly!
@@ -3581,7 +3615,10 @@ def xan_vc_retype_ctor_brs(brs, exp_k, genv, acc):
                                                                                         lambda fke:
                                                                                             (
                                                                                                 [rid, (xan_utd_kind(ek) if al_truthy(xan_utd_p(rk)) else ek), st]
-                                                                                                if (al_truthy(head(fkb)) and al_truthy(head(fke)) and al_equal(tail(fkb), tail(fke)))
+                                                                                                if (al_truthy(head(fkb)) and
+                                                                                                    al_truthy(head(fke)) and
+                                                                                                    al_equal(tail(fkb), tail(fke)) and
+                                                                                                    al_equal(xan_t12_field_refs(fspecs, tp_b, None), xan_t12_field_refs(fspecs, tp_e, None)))
                                                                                                 else b
                                                                                             )
                                                                                     )(xan_vc_field_kinds(fspecs, xan_ge_smap(genv), xan_ge_dmap(genv), tp_e, None))
@@ -3621,7 +3658,7 @@ def xan_vc_eval_match_clauses_loop(cls, sv, sk, env, sts, cov_adts, genv, exp_k,
             guard = al_at(sr, 3)
             body = al_at(sr, 4)
             return xan_let_ok(
-                (mr(xan_vc_match_arm_sts(pat, sv, sk, env, sts, genv, True, None, None)))(),
+                (mr(xan_vc_match_arm_sts(pat, sv, sk, env, sts, genv, True, al_bool((not al_truthy(xan_utd_p(sk)))), None, None)))(),
                 (
                     lambda m_ests:
                         (
@@ -3662,13 +3699,13 @@ def xan_vc_eval_match_clauses_loop(cls, sv, sk, env, sts, cov_adts, genv, exp_k,
             )
 
 # Match a single clause's top-level pattern against every currently surviving fallthrough state.
-def xan_vc_match_arm_sts(pat, sv, sk, env, sts, genv, is_top, macc, facc):
+def xan_vc_match_arm_sts(pat, sv, sk, env, sts, genv, is_top, trust_inv, macc, facc):
     if (sts is None):
         return cons(True, [reverse(macc), reverse(facc)])
     else:
         return xan_let_ok(
-            (r(xan_vc_match_pat(pat, sv, sk, env, head(sts), genv, None, is_top)))(),
-            xan_vc_match_arm_sts(pat, sv, sk, env, tail(sts), genv, is_top, xan_rev_append(al_at(r, 0), macc), xan_rev_append(al_at(r, 1), facc))
+            (r(xan_vc_match_pat(pat, sv, sk, env, head(sts), genv, None, is_top, trust_inv)))(),
+            xan_vc_match_arm_sts(pat, sv, sk, env, tail(sts), genv, is_top, trust_inv, xan_rev_append(al_at(r, 0), macc), xan_rev_append(al_at(r, 1), facc))
         )
 
 # Split pattern-matched (env . state) pairs across a :when guard into guard-true and guard-false paths.

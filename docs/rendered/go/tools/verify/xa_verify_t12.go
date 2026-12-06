@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 172 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -684,12 +684,14 @@ func xanT12ImplicitRetEns(ty any) any {
 	return xanAppendFast(xanTylenRetEns(ty), xanT12SymsetRetEns(ty))
 }
 
-// Term kinds the kernel compares structurally must never distinguish a closed singleton symbol union from the
-// symbol kind it refines: the membership refinement lives in the path hypotheses, never in a term's runtime
-// kind, so a symbol literal and a union-typed variable stay congruent.
+// Term kinds the kernel compares structurally must never distinguish a closed singleton symbol union or refined
+// ADT type argument from the runtime kind it refines: the refinement lives in path hypotheses, never in a term's
+// runtime kind, so refined and unrefined values stay congruent in the SMT term table.
 func xanT12TermKindView(k any) any {
 	if alTruthy(xanT12SymsetKP(k)) {
 		return alSym("sym")
+	} else if alTruthy(xanT12RefKP(k)) {
+		return xanT12TermKindView(alHead(alTail(k)))
 	} else if (!pairp(k)) {
 		return k
 	} else {
@@ -1612,34 +1614,94 @@ func xanT12TypeRefine(ty any, normAmap any) any {
 	}
 }
 
-// Does a raw type expression mention a refined alias anywhere at all?
-func xanT12MentionsRefineLoop(stk any, normAmap any) any {
+// Same as `xan-t12-type-refine`, respecting bound type parameters in `tp-set` so a type parameter shadows an alias.
+func xanT12TypeRefineIn(ty any, normAmap any, tpSet any) any {
+	if (symbolp(ty) && (!(tpSet == nil)) && alHas(tpSet, ty)) {
+		return nil
+	} else {
+		return xanT12TypeRefine(ty, normAmap)
+	}
+}
+
+// Does a raw type expression mention a refined alias anywhere at all (skipping bound type parameters in `tp-set`)?
+func xanT12MentionsRefineLoop(stk any, normAmap any, tpSet any) any {
 	if (stk == nil) {
 		return nil
 	} else {
 		e := alHead(stk)
 		rem := alTail(stk)
-		if (symbolp(e) && (!(xanT12TypeRefine(e, normAmap) == nil))) {
+		if (symbolp(e) && (!(xanT12TypeRefineIn(e, normAmap, tpSet) == nil))) {
 			return true
 		} else if pairp(e) {
-			return xanT12MentionsRefineLoop(alCons(alHead(e), alCons(alTail(e), rem)), normAmap)
+			return xanT12MentionsRefineLoop(alCons(alHead(e), alCons(alTail(e), rem)), normAmap, tpSet)
 		} else {
-			return xanT12MentionsRefineLoop(rem, normAmap)
+			return xanT12MentionsRefineLoop(rem, normAmap, tpSet)
 		}
 	}
 }
 
-// The refinement a nullable `(? Alias)` type expression carries, or nil when `ty` is not one.
-func xanT12OptTypeRefine(ty any, normAmap any) any {
+// True when every argument of a parameterized ADT type expression is either a bare refined alias or completely free
+// of refined aliases, so only direct generic-ADT arguments that the verifier discharges are admitted.
+func xanT12DataRefArgsOkP(args any, normAmap any, tpSet any) any {
+	if (args == nil) {
+		return true
+	} else if (!pairp(args)) {
+		return nil
+	} else if ((!(xanT12TypeRefineIn(alHead(args), normAmap, tpSet) == nil)) ||
+		(!(alTruthy(xanT12MentionsRefineLoop([]any{alHead(args)}, normAmap, tpSet))))) {
+		return xanT12DataRefArgsOkP(alTail(args), normAmap, tpSet)
+	} else {
+		return nil
+	}
+}
+
+// True when `ty` is a top-level application of a declared parameterized `data` type whose arguments are each either
+// a bare refined alias or refinement-free, so constructors prove and match binders assume those predicates.
+func xanT12DataRefAppP(ty any, tmap any, normAmap any, tpSet any) any {
+	return alAnd(
+		pairp(ty),
+		func() any {
+			return alAnd(
+				xanProperListP(ty),
+				func() any {
+					return alAnd(
+						symbolp(alHead(ty)),
+						func() any {
+							return alAnd(
+								xanTmapDataP(tmap, alHead(ty)),
+								func() any {
+									return alAnd(
+										(xanTmapArity(tmap, alHead(ty)) > 0),
+										func() any {
+											return xanT12DataRefArgsOkP(alTail(ty), normAmap, tpSet)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// The refinement a nullable `(? Alias)` type expression carries, skipping bound type parameters in `tp-set`.
+func xanT12OptTypeRefineIn(ty any, normAmap any, tpSet any) any {
 	if (pairp(ty) &&
 		alTruthy(xanProperListP(ty)) &&
 		(xanProperListLen(ty) == 2) &&
 		symbolp(alHead(ty)) &&
 		alEqual(stringDowncase(alStr(alHead(ty))), "?")) {
-		return xanT12TypeRefine(alHead(alTail(ty)), normAmap)
+		return xanT12TypeRefineIn(alHead(alTail(ty)), normAmap, tpSet)
 	} else {
 		return nil
 	}
+}
+
+// Wrapper preserving the 2-argument signature for callers without `tp-set`.
+func xanT12OptTypeRefine(ty any, normAmap any) any {
+	return xanT12OptTypeRefineIn(ty, normAmap, nil)
 }
 
 // Wrap instantiated refinement predicates in a null guard `(or (null subj) ...)` for nullable `(? Alias)`.
@@ -1653,25 +1715,79 @@ func xanT12OptWrapFacts(fs any, subj any) any {
 	}
 }
 
-// A refined alias is admitted where the caller discharges its predicate: the whole type (or nullable `(? Alias)`)
-// of a parameter or of a def return type. Anywhere else the predicate would be silently dropped, so it fails closed.
-func xanT12CheckRefinePos(ty any, normAmap any, ctx any, allowTop any) any {
+// A refined alias is admitted only where the caller discharges its predicate: the whole type (or nullable
+// `(? Alias)`) of a parameter or def return type, or a direct type argument of a top-level parameterized `data`
+// type there. Anywhere else the predicate would be erased, so it fails closed.
+func xanT12CheckRefinePosIn(ty any, tmap any, normAmap any, tpSet any, ctx any, allowTop any) any {
 	top := alAnd(
 		allowTop,
 		func() any {
-			return ((!(xanT12TypeRefine(ty, normAmap) == nil)) || (!(xanT12OptTypeRefine(ty, normAmap) == nil)))
+			return alOr(
+				(!(xanT12TypeRefineIn(ty, normAmap, tpSet) == nil)),
+				func() any {
+					return alOr(
+						(!(xanT12OptTypeRefineIn(ty, normAmap, tpSet) == nil)),
+						func() any {
+							return xanT12DataRefAppP(ty, tmap, normAmap, tpSet)
+						},
+					)
+				},
+			)
 		},
 	)
-	if (alTruthy(top) || (!(alTruthy(xanT12MentionsRefineLoop([]any{ty}, normAmap))))) {
+	if (alTruthy(top) || (!(alTruthy(xanT12MentionsRefineLoop([]any{ty}, normAmap, tpSet))))) {
 		return alCons(true, ty)
 	} else {
 		return alCons(nil, alCat("Refinement type alias in ", ctx, " where nothing discharges its predicate: ", alStr(ty)))
 	}
 }
 
+// Wrapper preserving the 4-argument signature for callers without `tmap` or `tp-set`.
+func xanT12CheckRefinePos(ty any, normAmap any, ctx any, allowTop any) any {
+	return xanT12CheckRefinePosIn(ty, nil, normAmap, nil, ctx, allowTop)
+}
+
+// Expand one direct argument of a top-level generic `data` type, preserving a bare refined alias as an internal
+// `(__xan_ref base binder pred ...)` node so its invariant survives alias expansion into the ADT kind.
+func xanT12ExpandDataArg(arg any, normAmap any, tpSet any) any {
+	ref := xanT12TypeRefineIn(arg, normAmap, tpSet)
+	if (ref == nil) {
+		return xanExpandType(arg, normAmap, tpSet)
+	} else {
+		base := alAt(alGet(normAmap, arg), 1)
+		return alCons(true, alCons(alSym("__xan_ref"), alCons(base, alCons(alAt(ref, 0), alAt(ref, 1)))))
+	}
+}
+
+// Expand all direct arguments of a top-level generic `data` type while preserving bare refined aliases.
+func xanT12ExpandDataArgs(args any, normAmap any, tpSet any, acc any) any {
+	if (args == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		return xanLetOk(
+			(ea(xanT12ExpandDataArg(alHead(args), normAmap, tpSet)))(),
+			xanT12ExpandDataArgs(alTail(args), normAmap, tpSet, alCons(ea, acc)),
+		)
+	}
+}
+
+// Expand aliases in a type expression, preserving bare refined aliases placed directly in top-level generic `data`
+// arguments when `allow-top` is true so constructors and match binders can track and discharge their invariants.
+func xanT12ExpandType(ty any, tmap any, normAmap any, tpSet any, allowTop any) any {
+	if (alTruthy(allowTop) && alTruthy(xanT12DataRefAppP(ty, tmap, normAmap, tpSet))) {
+		return xanLetOk(
+			(eargs(xanT12ExpandDataArgs(alTail(ty), normAmap, tpSet, nil)))(),
+			alCons(true, alCons(alHead(ty), eargs)),
+		)
+	} else {
+		return xanExpandType(ty, normAmap, tpSet)
+	}
+}
+
 // Collect the implicit requires a function's refined parameter types contribute (including nullable `(? Alias)`),
-// reading the RAW parameter specs so the alias name, and therefore its predicate, is visible before alias expansion.
-func xanT12RefineParamFacts(ps any, normAmap any, ctx any, acc any) any {
+// reading the RAW parameter specs so the alias name, and therefore its predicate, is still visible before alias
+// expansion while respecting bound type parameters in `tp-set`.
+func xanT12RefineParamFactsIn(ps any, normAmap any, tpSet any, ctx any, acc any) any {
 	if (!pairp(ps)) {
 		return alCons(true, reverse(acc))
 	} else {
@@ -1682,37 +1798,43 @@ func xanT12RefineParamFacts(ps any, normAmap any, ctx any, acc any) any {
 			alTruthy(xanProperListP(p)) &&
 			(xanProperListLen(p) >= 2) &&
 			alTruthy(xanNameSymP(alHead(p)))) {
-			ref := xanT12TypeRefine(alHead(alTail(p)), normAmap)
-			oref := xanT12OptTypeRefine(alHead(alTail(p)), normAmap)
+			ref := xanT12TypeRefineIn(alHead(alTail(p)), normAmap, tpSet)
+			oref := xanT12OptTypeRefineIn(alHead(alTail(p)), normAmap, tpSet)
 			if (!(ref == nil)) {
 				return xanLetOk(
 					(fs(xanT12RefineFacts(ref, alHead(p), ctx, nil)))(),
-					xanT12RefineParamFacts(alTail(ps), normAmap, ctx, xanRevAppend(fs, acc)),
+					xanT12RefineParamFactsIn(alTail(ps), normAmap, tpSet, ctx, xanRevAppend(fs, acc)),
 				)
 			} else if (!(oref == nil)) {
 				return xanLetOk(
 					(fs(xanT12RefineFacts(oref, alHead(p), ctx, nil)))(),
-					xanT12RefineParamFacts(
+					xanT12RefineParamFactsIn(
 						alTail(ps),
 						normAmap,
+						tpSet,
 						ctx,
 						xanRevAppend(xanT12OptWrapFacts(fs, alHead(p)), acc),
 					),
 				)
 			} else {
-				return xanT12RefineParamFacts(alTail(ps), normAmap, ctx, acc)
+				return xanT12RefineParamFactsIn(alTail(ps), normAmap, tpSet, ctx, acc)
 			}
 		} else {
-			return xanT12RefineParamFacts(alTail(ps), normAmap, ctx, acc)
+			return xanT12RefineParamFactsIn(alTail(ps), normAmap, tpSet, ctx, acc)
 		}
 	}
 }
 
-// The implicit ensures a refined def return type (or nullable `(? Alias)`) contributes, so the result is PROVEN
-// to satisfy the predicate instead of being assumed to.
-func xanT12RefineRetEns(ty any, normAmap any, ctx any) any {
-	ref := xanT12TypeRefine(ty, normAmap)
-	oref := xanT12OptTypeRefine(ty, normAmap)
+// Wrapper preserving the 4-argument signature for callers without `tp-set`.
+func xanT12RefineParamFacts(ps any, normAmap any, ctx any, acc any) any {
+	return xanT12RefineParamFactsIn(ps, normAmap, nil, ctx, acc)
+}
+
+// The implicit ensures a refined def return type (or nullable `(? Alias)`) contributes, skipping bound type
+// parameters in `tp-set`, so the result is PROVEN to satisfy the predicate instead of being assumed to.
+func xanT12RefineRetEnsIn(ty any, normAmap any, tpSet any, ctx any) any {
+	ref := xanT12TypeRefineIn(ty, normAmap, tpSet)
+	oref := xanT12OptTypeRefineIn(ty, normAmap, tpSet)
 	if (!(ref == nil)) {
 		return xanT12RefineFacts(ref, alSym("result"), ctx, nil)
 	} else if (!(oref == nil)) {
@@ -1723,6 +1845,11 @@ func xanT12RefineRetEns(ty any, normAmap any, ctx any) any {
 	} else {
 		return alCons(true, nil)
 	}
+}
+
+// Wrapper preserving the 3-argument signature for callers without `tp-set`.
+func xanT12RefineRetEns(ty any, normAmap any, ctx any) any {
+	return xanT12RefineRetEnsIn(ty, normAmap, nil, ctx)
 }
 
 // A raw positional write to a declared struct or ADT value could install a field violating a refinement
@@ -1762,44 +1889,49 @@ func xanT12MkRefinedField(base any, binder any, preds any, tmap any, amap any, t
 }
 
 // Resolve a struct or ADT field type, keeping any refinement attached so the constructor can PROVE it and the
-// accessor may ASSUME it. Refined aliases, nullable `(? Alias)`, and inline `(Base binder pred ...)` are admitted.
+// accessor or match binder may ASSUME it. Refined aliases, nullable `(? Alias)`, and inline `(Base binder pred ...)`
+// are admitted; bound type parameters in `tp-set` always shadow same-named aliases.
 func xanT12ResolveFieldType(fty any, tmap any, normAmap any, tpSet any, ctx any) any {
-	ref := xanT12TypeRefine(fty, normAmap)
-	oref := xanT12OptTypeRefine(fty, normAmap)
-	if (!(ref == nil)) {
-		return xanT12MkRefinedField(
-			alAt(alGet(normAmap, fty), 1),
-			alAt(ref, 0),
-			alAt(ref, 1),
-			tmap,
-			normAmap,
-			tpSet,
-			ctx,
-		)
-	} else if (!(oref == nil)) {
-		return xanT12MkRefinedField(
-			[]any{alSym("?"), alAt(alGet(normAmap, alHead(alTail(fty))), 1)},
-			alAt(oref, 0),
-			xanT12OptWrapFacts(alAt(oref, 1), alAt(oref, 0)),
-			tmap,
-			normAmap,
-			tpSet,
-			ctx,
-		)
-	} else if alTruthy(xanT12RefineShapeP(fty, tmap)) {
-		if (!(xanT12TypeRefine(alHead(fty), normAmap) == nil)) {
-			return alCons(nil, alCat("Inline refined field in ", ctx, " may not refine another refinement alias; name the chained refinement with (type ...)"))
+	if (symbolp(fty) && (!(tpSet == nil)) && alHas(tpSet, fty)) {
+		return alCons(true, fty)
+	} else {
+		ref := xanT12TypeRefineIn(fty, normAmap, tpSet)
+		oref := xanT12OptTypeRefineIn(fty, normAmap, tpSet)
+		if (!(ref == nil)) {
+			return xanT12MkRefinedField(
+				alAt(alGet(normAmap, fty), 1),
+				alAt(ref, 0),
+				alAt(ref, 1),
+				tmap,
+				normAmap,
+				tpSet,
+				ctx,
+			)
+		} else if (!(oref == nil)) {
+			return xanT12MkRefinedField(
+				[]any{alSym("?"), alAt(alGet(normAmap, alHead(alTail(fty))), 1)},
+				alAt(oref, 0),
+				xanT12OptWrapFacts(alAt(oref, 1), alAt(oref, 0)),
+				tmap,
+				normAmap,
+				tpSet,
+				ctx,
+			)
+		} else if alTruthy(xanT12RefineShapeP(fty, tmap)) {
+			if (!(xanT12TypeRefineIn(alHead(fty), normAmap, tpSet) == nil)) {
+				return alCons(nil, alCat("Inline refined field in ", ctx, " may not refine another refinement alias; name the chained refinement with (type ...)"))
+			} else {
+				return xanLetOk(
+					(base(xanResolveTypeExpr(alHead(fty), tmap, normAmap, tpSet, tpSet, ctx)))(),
+					xanT12MkRefinedField(base, alHead(alTail(fty)), alTail(alTail(fty)), tmap, normAmap, tpSet, ctx),
+				)
+			}
 		} else {
 			return xanLetOk(
-				(base(xanResolveTypeExpr(alHead(fty), tmap, normAmap, tpSet, tpSet, ctx)))(),
-				xanT12MkRefinedField(base, alHead(alTail(fty)), alTail(alTail(fty)), tmap, normAmap, tpSet, ctx),
+				(ef(xanResolveTypeExpr(fty, tmap, normAmap, tpSet, tpSet, ctx)))(),
+				alCons(true, xanT12WrapSymsetField(ef)),
 			)
 		}
-	} else {
-		return xanLetOk(
-			(ef(xanResolveTypeExpr(fty, tmap, normAmap, tpSet, tpSet, ctx)))(),
-			alCons(true, xanT12WrapSymsetField(ef)),
-		)
 	}
 }
 
@@ -1835,15 +1967,107 @@ func xanT12FtyBase(fty any) any {
 	}
 }
 
-// Prove the field invariants a constructor's or updater's arguments must satisfy. The field binder is the
-// predicate's only free name, so the argument term is bound to it directly and no substitution can capture.
-func xanT12ProveFieldInvs(fspecs any, aids any, aks any, st any, genv any, ctx any) any {
+// True for the internal refined type-argument kind `(ref base-k binder pred1 ...)` carried inside generic ADT kinds.
+func xanT12RefKP(k any) any {
+	return (pairp(k) && alEq(alHead(k), alSym("ref")) && pairp(alTail(k)) && pairp(alTail(alTail(k))))
+}
+
+// Base semantic kind underlying a refined type-argument kind `(ref base-k binder pred1 ...)`.
+func xanT12RefKBase(k any) any {
+	return alHead(alTail(k))
+}
+
+// Refinement `(vec binder preds)` carried by a refined type-argument kind.
+func xanT12RefKRef(k any) any {
+	return []any{alHead(alTail(alTail(k))), alTail(alTail(alTail(k)))}
+}
+
+// Build a canonical refined type-argument kind, alpha-normalizing the binder to `__xan_refv` when capture-free so
+// plain aliases over the same refinement share one structural kind.
+func xanT12RefKMake(baseK any, binder any, preds any) any {
+	if ((!(alEq(binder, alSym("__xan_refv")))) &&
+		alTruthy(xanT12PredMentionsLoop(preds, alSym("__xan_refv")))) {
+		return alCons(alSym("ref"), alCons(baseK, alCons(binder, preds)))
+	} else {
+		return alCons(alSym("ref"), alCons(baseK, alCons(alSym("__xan_refv"), xanT12SubstPredList(preds, binder, alSym("__xan_refv"), nil))))
+	}
+}
+
+// True when a semantic kind is or contains any refined type-argument kind `(ref ...)`.
+func xanT12KindHasRefP(k any) any {
+	if alTruthy(xanT12RefKP(k)) {
+		return true
+	} else if (!pairp(k)) {
+		return nil
+	} else {
+		return alOr(xanT12KindHasRefP(alHead(k)), func() any { return xanT12KindHasRefP(alTail(k)) })
+	}
+}
+
+// True when any kind in a list is or contains a refined type-argument kind `(ref ...)`.
+func xanT12KindsHaveRefP(ks any) any {
+	if (ks == nil) {
+		return nil
+	} else if alTruthy(xanT12KindHasRefP(alHead(ks))) {
+		return true
+	} else {
+		return xanT12KindsHaveRefP(alTail(ks))
+	}
+}
+
+// True when any ADT type-argument kind carries a refinement or closed singleton symbol union invariant.
+func xanT12ArgsHaveInvP(ks any) any {
+	if (ks == nil) {
+		return nil
+	} else if (alTruthy(xanT12RefKP(alHead(ks))) || alTruthy(xanT12SymsetKP(alHead(ks)))) {
+		return true
+	} else {
+		return xanT12ArgsHaveInvP(alTail(ks))
+	}
+}
+
+// Extract the `(vec binder preds)` invariant a field carries, from its own `(__xan_ref ...)` wrapper or from a bare
+// generic type parameter bound in `tp-bind` to a refined `(ref ...)` or closed `(symset ...)` kind.
+func xanT12FieldRef(fty any, tpBind any) any {
+	own := xanT12FtyRef(fty)
+	if (!(own == nil)) {
+		return own
+	} else if (symbolp(fty) && (!(tpBind == nil)) && alHas(tpBind, fty)) {
+		k := alGet(tpBind, fty)
+		if alTruthy(xanT12RefKP(k)) {
+			return xanT12RefKRef(k)
+		} else if alTruthy(xanT12SymsetKP(k)) {
+			return []any{alSym("__xan_symv"), []any{xanT12SymsetFact(alSym("__xan_symv"), alTail(k))}}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Collect per-field refinements for every `(name . type)` spec under `tp-bind` (used by constructor retyping).
+func xanT12FieldRefs(fspecs any, tpBind any, acc any) any {
+	if (fspecs == nil) {
+		return reverse(acc)
+	} else {
+		return xanT12FieldRefs(
+			alTail(fspecs),
+			tpBind,
+			alCons(xanT12FieldRef(alTail(alHead(fspecs)), tpBind), acc),
+		)
+	}
+}
+
+// Prove the field invariants a constructor's or updater's arguments must satisfy, including invariants coming from
+// refined or closed-symbol-union type arguments bound in `tp-bind`.
+func xanT12ProveFieldInvsIn(fspecs any, tpBind any, aids any, aks any, st any, genv any, ctx any) any {
 	if ((fspecs == nil) || (aids == nil) || (aks == nil)) {
 		return alCons(true, st)
 	} else {
-		ref := xanT12FtyRef(alTail(alHead(fspecs)))
+		ref := xanT12FieldRef(alTail(alHead(fspecs)), tpBind)
 		if (ref == nil) {
-			return xanT12ProveFieldInvs(alTail(fspecs), alTail(aids), alTail(aks), st, genv, ctx)
+			return xanT12ProveFieldInvsIn(alTail(fspecs), tpBind, alTail(aids), alTail(aks), st, genv, ctx)
 		} else {
 			return xanLetOk(
 				(s1(
@@ -1855,13 +2079,53 @@ func xanT12ProveFieldInvs(fspecs any, aids any, aks any, st any, genv any, ctx a
 						alCat("field invariant of ", ctx),
 					),
 				))(),
-				xanT12ProveFieldInvs(
+				xanT12ProveFieldInvsIn(
 					alTail(fspecs),
+					tpBind,
 					alTail(aids),
 					alTail(aks),
 					xanStEvRestore(s1, st),
 					genv,
 					ctx,
+				),
+			)
+		}
+	}
+}
+
+// Prove declared field invariants on monomorphic struct/updater arguments (no generic `tp-bind`).
+func xanT12ProveFieldInvs(fspecs any, aids any, aks any, st any, genv any, ctx any) any {
+	return xanT12ProveFieldInvsIn(fspecs, nil, aids, aks, st, genv, ctx)
+}
+
+// Prove closed-symbol-union membership at a polymorphic call site whose instantiated parameter kind is a `symset`,
+// so an unvalidated value cannot enter a recursive generic callee without establishing membership.
+func xanT12ProveSymsetArgs(aids any, aks any, pkinds any, st any, genv any, fname any) any {
+	if ((aids == nil) || (aks == nil) || (pkinds == nil)) {
+		return alCons(true, st)
+	} else {
+		pk := alHead(pkinds)
+		if (!alTruthy(xanT12SymsetKP(pk))) {
+			return xanT12ProveSymsetArgs(alTail(aids), alTail(aks), alTail(pkinds), st, genv, fname)
+		} else {
+			f := xanT12SymsetFact(alSym("__xan_symv"), alTail(pk))
+			return xanLetOk(
+				(s1(
+					xanVcProvePredsOnSt(
+						[]any{f},
+						alPut(map[any]any{}, alSym("__xan_symv"), alCons(alHead(aids), alHead(aks))),
+						xanStEvOff(st),
+						genv,
+						alCat("requires of ", alStr(fname)),
+					),
+				))(),
+				xanT12ProveSymsetArgs(
+					alTail(aids),
+					alTail(aks),
+					alTail(pkinds),
+					xanStEvRestore(s1, st),
+					genv,
+					fname,
 				),
 			)
 		}
@@ -1887,6 +2151,95 @@ func xanT12AccessorSts(fty any, gid any, rk any, st any, genv any) any {
 			alCons(true, xanStEvRestoreList(sts, st, nil)),
 		)
 	}
+}
+
+// Assume one field refinement `(vec binder preds)` on term `fid` across every state in `sts`, enforcing the branch cap.
+func xanT12AssumeRefOnSts(ref any, fid any, fk any, sts any, genv any, acc any) any {
+	if (sts == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		s := alHead(sts)
+		return xanLetOk(
+			(ns(
+				xanVcAssumePreds(
+					alAt(ref, 1),
+					alPut(map[any]any{}, alAt(ref, 0), alCons(fid, xanStripUtd(fk))),
+					[]any{xanStEvOff(s)},
+					genv,
+				),
+			))(),
+			func() any {
+				nacc := xanRevAppend(xanStEvRestoreList(ns, s, nil), acc)
+				if (xanProperListLen(nacc) > 128) {
+					return alCons(nil, "Verification failed: branch explosion limit (128) exceeded")
+				} else {
+					return xanT12AssumeRefOnSts(ref, fid, fk, alTail(sts), genv, nacc)
+				}
+			}(),
+		)
+	}
+}
+
+// Assume every non-wildcard matched ADT variant field's declared invariant (and closed symbol-union membership) on the
+// unpacked field term IDs `fids`, mirroring `xan-t12-accessor-sts` for `match` binders on validated ADT values.
+func xanT12MatchFieldInvs(pats any, fspecs any, tpBind any, fids any, fks any, sts any, genv any) any {
+	if (sts == nil) {
+		return alCons(true, nil)
+	} else if ((pats == nil) || (fspecs == nil) || (fids == nil) || (fks == nil)) {
+		return alCons(true, sts)
+	} else if alEq(alHead(pats), alSym("_")) {
+		return xanT12MatchFieldInvs(alTail(pats), alTail(fspecs), tpBind, alTail(fids), alTail(fks), sts, genv)
+	} else {
+		ref := xanT12FieldRef(alTail(alHead(fspecs)), tpBind)
+		if (ref == nil) {
+			return xanT12MatchFieldInvs(alTail(pats), alTail(fspecs), tpBind, alTail(fids), alTail(fks), sts, genv)
+		} else {
+			return xanLetOk(
+				(sts1(xanT12AssumeRefOnSts(ref, alHead(fids), alHead(fks), sts, genv, nil)))(),
+				xanT12MatchFieldInvs(
+					alTail(pats),
+					alTail(fspecs),
+					tpBind,
+					alTail(fids),
+					alTail(fks),
+					sts1,
+					genv,
+				),
+			)
+		}
+	}
+}
+
+// Record an `utd-arg` path fact for every unvalidated constructor argument so nested `match` patterns on a freshly
+// constructed wrapper never launder an unvalidated inner ADT value into a trusted field invariant.
+func xanT12AddUtdFacts(st any, aids any, aks any) any {
+	if ((aids == nil) || (aks == nil)) {
+		return st
+	} else if alTruthy(xanUtdP(alHead(aks))) {
+		return xanT12AddUtdFacts(
+			xanStAddEvFact(st, alSym("utd-arg"), []any{alHead(aids)}),
+			alTail(aids),
+			alTail(aks),
+		)
+	} else {
+		return xanT12AddUtdFacts(st, alTail(aids), alTail(aks))
+	}
+}
+
+// Scan an event log for an `utd-arg` fact tagging term ID `tid`.
+func xanT12EvUtdArgLoop(tid any, evs any) any {
+	if (evs == nil) {
+		return nil
+	} else if (alEq(alAt(alHead(evs), 0), alSym("utd-arg")) && (alHead(alAt(alHead(evs), 1)) == tid)) {
+		return true
+	} else {
+		return xanT12EvUtdArgLoop(tid, alTail(evs))
+	}
+}
+
+// True when term `tid` was passed as an unvalidated constructor argument on this path.
+func xanT12EvUtdArgP(tid any, st any) any {
+	return xanT12EvUtdArgLoop(tid, xanStEvs(st))
 }
 
 // True when any field spec of a struct or ADT variant carries a refinement invariant.
@@ -1920,65 +2273,431 @@ func xanT12KindHasInvP(k any, smap any, dmap any) any {
 	} else if (alEq(alHead(kk), alSym("struct")) && (!(smap == nil)) && alHas(smap, alHead(alTail(kk)))) {
 		return xanT12FspecsRefinedP(alAt(alGet(smap, alHead(alTail(kk))), 1))
 	} else if (alEq(alHead(kk), alSym("data")) && (!(dmap == nil)) && alHas(dmap, alHead(alTail(kk)))) {
-		return xanT12VariantsRefinedP(alAt(alGet(dmap, alHead(alTail(kk))), 1))
+		return alOr(
+			xanT12VariantsRefinedP(alAt(alGet(dmap, alHead(alTail(kk))), 1)),
+			func() any {
+				return xanT12ArgsHaveInvP(alTail(alTail(kk)))
+			},
+		)
 	} else {
 		return nil
 	}
 }
 
-// Does a call head construct or functionally update a value whose type declares a field invariant?
-func xanT12InvCtorP(hd any, sopmap any, vmap any) any {
+// True when any argument type expression in `args` is a refined wrapper or closed singleton symbol union.
+func xanT12TyArgsHaveInvP(args any) any {
+	if (!pairp(args)) {
+		return nil
+	} else if ((!(xanT12FtyRef(alHead(args)) == nil)) || alTruthy(xanT12ClosedSymsetTypeP(alHead(args)))) {
+		return true
+	} else {
+		return xanT12TyArgsHaveInvP(alTail(args))
+	}
+}
+
+// Record every generic ADT name in `ty` that is instantiated with a refined or closed-symbol-union type argument.
+func xanT12TyCollectInvAdts(ty any, dmap any, acc any) any {
+	if (pairp(ty) &&
+		alTruthy(xanProperListP(ty)) &&
+		symbolp(alHead(ty)) &&
+		(!(dmap == nil)) &&
+		alHas(dmap, alHead(ty)) &&
+		alTruthy(xanT12TyArgsHaveInvP(alTail(ty)))) {
+		return alPut(acc, alHead(ty), true)
+	} else {
+		return acc
+	}
+}
+
+// Scan a list of signature types for generic ADTs instantiated with refined or closed-symbol-union type arguments.
+func xanT12TysCollectInvAdts(tys any, dmap any, acc any) any {
+	if (tys == nil) {
+		return acc
+	} else {
+		return xanT12TysCollectInvAdts(alTail(tys), dmap, xanT12TyCollectInvAdts(alHead(tys), dmap, acc))
+	}
+}
+
+// Scan a list of `(name . type)` field specs for generic ADTs instantiated with refined or closed-symbol-union args.
+func xanT12FspecsCollectInvAdts(fspecs any, dmap any, acc any) any {
+	if (fspecs == nil) {
+		return acc
+	} else {
+		return xanT12FspecsCollectInvAdts(
+			alTail(fspecs),
+			dmap,
+			xanT12TyCollectInvAdts(xanT12FtyBase(alTail(alHead(fspecs))), dmap, acc),
+		)
+	}
+}
+
+// Scan all struct declarations in `smap` for fields instantiating a generic ADT with invariants.
+func xanT12SmapCollectInvAdts(snames any, smap any, dmap any, acc any) any {
+	if (snames == nil) {
+		return acc
+	} else {
+		srec := alGet(smap, alHead(snames))
+		return xanT12SmapCollectInvAdts(
+			alTail(snames),
+			smap,
+			dmap,
+			func() any { if (srec == nil) { return acc }; return xanT12FspecsCollectInvAdts(alAt(srec, 1), dmap, acc) }(),
+		)
+	}
+}
+
+// Scan all variant field lists of one ADT for fields instantiating a generic ADT with invariants.
+func xanT12VarsCollectInvAdts(vs any, dmap any, acc any) any {
+	if (vs == nil) {
+		return acc
+	} else {
+		return xanT12VarsCollectInvAdts(
+			alTail(vs),
+			dmap,
+			xanT12FspecsCollectInvAdts(alTail(alHead(vs)), dmap, acc),
+		)
+	}
+}
+
+// Scan all `data` declarations in `dmap` for variant fields instantiating a generic ADT with invariants.
+func xanT12DmapCollectInvAdts(dnames any, dmap any, acc any) any {
+	if (dnames == nil) {
+		return acc
+	} else {
+		drec := alGet(dmap, alHead(dnames))
+		return xanT12DmapCollectInvAdts(
+			alTail(dnames),
+			dmap,
+			func() any { if (drec == nil) { return acc }; return xanT12VarsCollectInvAdts(alAt(drec, 1), dmap, acc) }(),
+		)
+	}
+}
+
+// Collect every generic ADT name whose signature or struct/ADT field uses a refined or closed-symbol-union type
+// argument anywhere in the program, so effectful bodies cannot construct unchecked instances of those generic ADTs.
+func xanT12CollectInvAdts(defuns any, smap any, dmap any, acc any) any {
+	a0 := func() any { if (smap == nil) { return acc }; return xanT12SmapCollectInvAdts(mapKeys(smap), smap, dmap, acc) }()
+	a1 := func() any { if (dmap == nil) { return a0 }; return xanT12DmapCollectInvAdts(mapKeys(dmap), dmap, a0) }()
+	return xanT12DefunsCollectInvAdts(defuns, dmap, a1)
+}
+
+// Collect generic ADTs instantiated with invariants across every defun's parameter and return types.
+func xanT12DefunsCollectInvAdts(defuns any, dmap any, acc any) any {
+	if (defuns == nil) {
+		return acc
+	} else {
+		d := alHead(defuns)
+		__th_1 := acc
+		__th_2 := xanT12TysCollectInvAdts(alAt(d, 2), dmap, __th_1)
+		__th_3 := xanT12TyCollectInvAdts(alAt(d, 3), dmap, __th_2)
+		return xanT12DefunsCollectInvAdts(alTail(defuns), dmap, __th_3)
+	}
+}
+
+// Does a call head construct or functionally update a value whose type carries a declared or instantiated invariant?
+func xanT12InvCtorP(hd any, sopmap any, vmap any, invAdts any) any {
 	if ((!(sopmap == nil)) && alHas(sopmap, hd)) {
 		d := alGet(sopmap, hd)
 		return alAnd(
 			(alEq(alAt(d, 0), alSym("make")) || alEq(alAt(d, 0), alSym("with"))),
 			func() any {
-				return xanT12FspecsRefinedP(alAt(alAt(d, 2), 1))
+				return alOr(
+					xanT12FspecsRefinedP(alAt(alAt(d, 2), 1)),
+					func() any {
+						return ((!(invAdts == nil)) && alHas(invAdts, alAt(d, 1)))
+					},
+				)
 			},
 		)
 	} else if ((!(vmap == nil)) && alHas(vmap, hd)) {
-		return xanT12FspecsRefinedP(alAt(alGet(vmap, hd), 2))
+		vrec := alGet(vmap, hd)
+		return alOr(
+			xanT12FspecsRefinedP(alAt(vrec, 2)),
+			func() any {
+				return ((!(invAdts == nil)) && alHas(invAdts, alAt(vrec, 0)))
+			},
+		)
 	} else {
 		return nil
 	}
 }
 
-// Walk an effectful body for a construction the pure kernel never checks. An effectful body raises no proof
-// obligations at all, so a field invariant built there would be ASSUMED later by every accessor without ever
-// having been established: SPEC feature #6 requires every other forging path to fail closed, and this is one.
-func xanT12WalkEffCtors(stk any, sopmap any, vmap any, fname any) any {
-	if (stk == nil) {
+// True when any parameter kind in `ks` carries an invariant: a closed symbol union, a refined kind, or a struct or
+// ADT kind that carries one through its declaration or type arguments (`inv-set` from `xan-t14-inv-types`).
+func xanT12ParamsHaveInvP(ks any, invSet any) any {
+	return xanT14KindInvInP(ks, invSet)
+}
+
+// Collect every typed pure function in `tsigs` whose entry assumes a precondition or invariant-bearing generic ADT
+// parameter, since a non-pure or effect-polymorphic body raises no proof obligations to discharge it.
+func xanT12CollectInvFnsLoop(names any, tsigs any, invSet any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		nm := alHead(names)
+		sig := alGet(tsigs, nm)
+		hasInv := alAnd(
+			(!(sig == nil)),
+			func() any {
+				return alOr((!(alAt(sig, 3) == nil)), func() any { return xanT12ParamsHaveInvP(alAt(sig, 1), invSet) })
+			},
+		)
+		return xanT12CollectInvFnsLoop(
+			alTail(names),
+			tsigs,
+			invSet,
+			func() any { if alTruthy(hasInv) { return alPut(acc, nm, true) }; return acc }(),
+		)
+	}
+}
+
+// Map every pure function requiring caller-discharged preconditions or invariant-carrying args to `t`; when any
+// declared type carries an invariant, the raw positional writes `vec-set` and `put` join the set, since an
+// effectful body could forge a payload with them.
+func xanT12CollectInvFns(tsigs any, invSet any) any {
+	fns := func() any { if (tsigs == nil) { return map[any]any{} }; return xanT12CollectInvFnsLoop(mapKeys(tsigs), tsigs, invSet, map[any]any{}) }()
+	if (alLen(invSet) == 0) {
+		return fns
+	} else {
+		return alPut(alPut(fns, alSym("vec-set"), true), alSym("put"), true)
+	}
+}
+
+// Extract parameter variable names from a lambda parameter list (bare, typed, refined, or `&rest`).
+func xanT12EffLamPnames(ps any, acc any) any {
+	if (!pairp(ps)) {
+		return acc
+	} else if (symbolp(alHead(ps)) && alTruthy(xanRestKwP(alHead(ps)))) {
+		return xanT12EffLamPnames(alTail(ps), acc)
+	} else if alTruthy(xanNameSymP(alHead(ps))) {
+		return xanT12EffLamPnames(alTail(ps), alPut(acc, alHead(ps), true))
+	} else if (pairp(alHead(ps)) && alTruthy(xanNameSymP(alHead(alHead(ps))))) {
+		return xanT12EffLamPnames(alTail(ps), alPut(acc, alHead(alHead(ps)), true))
+	} else {
+		return xanT12EffLamPnames(alTail(ps), acc)
+	}
+}
+
+// Skip optional `-> RetType` and `(!eff)` annotations at the head of a lambda body list.
+func xanT12EffLamBody(rest any) any {
+	r1 := func() any { if (pairp(rest) && alTruthy(xanArrowSymP(alHead(rest))) && pairp(alTail(rest))) { return alTail(alTail(rest)) }; return rest }()
+	r2 := func() any { if (pairp(r1) && alTruthy(xanCapFormP(alHead(r1))) && pairp(alTail(r1))) { return alTail(r1) }; return r1 }()
+	return r2
+}
+
+// Walk a list of expressions inside a non-pure body under lexical binder set `bnd`.
+func xanT12WalkEffList(xs any, bnd any, sopmap any, vmap any, invAdts any, invFns any, fname any) any {
+	if (!pairp(xs)) {
 		return alCons(true, nil)
 	} else {
-		e := alHead(stk)
-		rem := alTail(stk)
-		if ((!pairp(e)) || (!alTruthy(xanProperListP(e)))) {
-			return xanT12WalkEffCtors(rem, sopmap, vmap, fname)
-		} else if alEq(alHead(e), alSym("quote")) {
-			return xanT12WalkEffCtors(rem, sopmap, vmap, fname)
-		} else if (symbolp(alHead(e)) && alTruthy(xanT12InvCtorP(alHead(e), sopmap, vmap))) {
-			return alCons(nil, alCat("Effectful function '", alStr(fname), "' builds a value with '", alStr(alHead(e)), "', whose type declares a field invariant: an effectful body raises no proof", " obligations, so nothing could establish it (construct the value in a pure function)"))
+		return xanLetOk(
+			(_r(xanT12WalkEffExpr(alHead(xs), bnd, sopmap, vmap, invAdts, invFns, fname)))(),
+			xanT12WalkEffList(alTail(xs), bnd, sopmap, vmap, invAdts, invFns, fname),
+		)
+	}
+}
+
+// Walk `let`/`let*`/`par-let` binding RHSes (skipping type annotations) and return the extended binder map.
+func xanT12WalkEffBinds(bs any, bnd any, curBnd any, seqP any, sopmap any, vmap any, invAdts any, invFns any, fname any) any {
+	if (!pairp(bs)) {
+		return alCons(true, curBnd)
+	} else {
+		b := alHead(bs)
+		if (!(pairp(b) && alTruthy(xanProperListP(b)) && (xanProperListLen(b) >= 2))) {
+			return xanT12WalkEffBinds(alTail(bs), bnd, curBnd, seqP, sopmap, vmap, invAdts, invFns, fname)
 		} else {
-			return xanT12WalkEffCtors(xanAppendFast(e, rem), sopmap, vmap, fname)
+			lp := func() any { if (xanProperListLen(b) == 2) { return xanLetLhsParts(alHead(b)) }; return nil }()
+			vnm := func() any {
+				if (!(lp == nil)) {
+					return alHead(lp)
+				} else if alTruthy(xanNameSymP(alHead(b))) {
+					return alHead(b)
+				} else {
+					return nil
+				}
+			}()
+			rhs := xanT12LastOf(b)
+			evalBnd := func() any { if alTruthy(seqP) { return curBnd }; return bnd }()
+			return xanLetOk(
+				(_r(xanT12WalkEffExpr(rhs, evalBnd, sopmap, vmap, invAdts, invFns, fname)))(),
+				xanT12WalkEffBinds(
+					alTail(bs),
+					bnd,
+					func() any { if (vnm == nil) { return curBnd }; return alPut(curBnd, vnm, true) }(),
+					seqP,
+					sopmap,
+					vmap,
+					invAdts,
+					invFns,
+					fname,
+				),
+			)
 		}
 	}
 }
 
-// Program-wide guard: a declared field invariant may only be established where the kernel checks it.
-func xanT12CheckEffCtors(defuns any, sopmap any, vmap any) any {
+// Walk `match` clauses in a non-pure body, skipping constructor heads in patterns while checking guards and bodies.
+func xanT12WalkEffMatch(cls any, bnd any, sopmap any, vmap any, invAdts any, invFns any, fname any) any {
+	if (!pairp(cls)) {
+		return alCons(true, nil)
+	} else {
+		sr := xanSplitMatchClause(alHead(cls))
+		if (alAt(sr, 0) == nil) {
+			return xanT12WalkEffMatch(alTail(cls), bnd, sopmap, vmap, invAdts, invFns, fname)
+		} else {
+			pvars := xanPatVarList(alAt(sr, 1), vmap, nil)
+			bnd1 := xanModBindSyms(pvars, bnd)
+			return xanLetOk(
+				(_g(func() any { if alTruthy(alAt(sr, 2)) { return xanT12WalkEffExpr(alAt(sr, 3), bnd1, sopmap, vmap, invAdts, invFns, fname) }; return alCons(true, nil) }()))(_b(xanT12WalkEffList(alAt(sr, 4), bnd1, sopmap, vmap, invAdts, invFns, fname))),
+				xanT12WalkEffMatch(alTail(cls), bnd, sopmap, vmap, invAdts, invFns, fname),
+			)
+		}
+	}
+}
+
+// Walk `case` clauses in a non-pure body, skipping literal datum key lists and checking clause bodies.
+func xanT12WalkEffCase(cls any, bnd any, sopmap any, vmap any, invAdts any, invFns any, fname any) any {
+	if (!pairp(cls)) {
+		return alCons(true, nil)
+	} else {
+		cl := alHead(cls)
+		return xanLetOk(
+			(_b(func() any { if pairp(cl) { return xanT12WalkEffList(alTail(cl), bnd, sopmap, vmap, invAdts, invFns, fname) }; return alCons(true, nil) }()))(),
+			xanT12WalkEffCase(alTail(cls), bnd, sopmap, vmap, invAdts, invFns, fname),
+		)
+	}
+}
+
+// Walk one expression in a non-pure or effect-polymorphic body, rejecting any unshadowed reference (direct call,
+// `funcall`, `apply`, `#'`, `pmap-vec`, or value use) to an invariant constructor/maker/updater or to a pure
+// function whose preconditions or refined generic-ADT parameters cannot be discharged in a non-pure body.
+func xanT12WalkEffExpr(e any, bnd any, sopmap any, vmap any, invAdts any, invFns any, fname any) any {
+	if symbolp(e) {
+		if ((!(bnd == nil)) && alHas(bnd, e)) {
+			return alCons(true, nil)
+		} else if alTruthy(xanT12InvCtorP(e, sopmap, vmap, invAdts)) {
+			return alCons(nil, alCat("Effectful function '", alStr(fname), "' builds or references '", alStr(e), "', whose type declares a field invariant: an effectful body raises no proof", " obligations, so nothing could establish it (construct the value in a pure function)"))
+		} else if ((alEq(e, alSym("vec-set")) || alEq(e, alSym("put"))) && (!(invFns == nil)) && alHas(invFns, e)) {
+			return alCons(nil, alCat("Effectful function '", alStr(fname), "' uses '", alStr(e), "' in a program whose declared types", " carry field invariants: a raw positional write could forge such a payload (fail closed)"))
+		} else if ((!(invFns == nil)) && alHas(invFns, e)) {
+			return alCons(nil, alCat("Effectful function '", alStr(fname), "' calls or references '", alStr(e), "', whose precondition or refined parameter invariant cannot be discharged in a", " non-pure body (call it from a pure function)"))
+		} else {
+			return alCons(true, nil)
+		}
+	} else if ((!pairp(e)) || (!alTruthy(xanProperListP(e)))) {
+		return alCons(true, nil)
+	} else if alEq(alHead(e), alSym("quote")) {
+		return alCons(true, nil)
+	} else if (symbolp(alHead(e)) &&
+		(alEq(alHead(e), alSym("let")) ||
+			alEq(alHead(e), alSym("let*")) ||
+			alEq(alHead(e), alSym("par-let"))) &&
+		(xanProperListLen(e) >= 2) &&
+		alTruthy(xanProperListP(alHead(alTail(e))))) {
+		return xanLetOk(
+			(bnd1(
+				xanT12WalkEffBinds(
+					alHead(alTail(e)),
+					bnd,
+					bnd,
+					alEq(alHead(e), alSym("let*")),
+					sopmap,
+					vmap,
+					invAdts,
+					invFns,
+					fname,
+				),
+			))(),
+			xanT12WalkEffList(alTail(alTail(e)), bnd1, sopmap, vmap, invAdts, invFns, fname),
+		)
+	} else if (symbolp(alHead(e)) &&
+		(alEq(alHead(e), alSym("bind")) || alEq(alHead(e), alSym("mv-let"))) &&
+		(xanProperListLen(e) >= 4) &&
+		alTruthy(xanProperListP(alHead(alTail(e))))) {
+		return xanLetOk(
+			(_p(xanT12WalkEffExpr(nth(2, e), bnd, sopmap, vmap, invAdts, invFns, fname)))(),
+			xanT12WalkEffList(
+				alTail(alTail(alTail(e))),
+				xanT12EffLamPnames(alHead(alTail(e)), bnd),
+				sopmap,
+				vmap,
+				invAdts,
+				invFns,
+				fname,
+			),
+		)
+	} else if (symbolp(alHead(e)) &&
+		alEq(alHead(e), alSym("lambda")) &&
+		(xanProperListLen(e) >= 3) &&
+		alTruthy(xanProperListP(alHead(alTail(e))))) {
+		return xanT12WalkEffList(
+			xanT12EffLamBody(alTail(alTail(e))),
+			xanT12EffLamPnames(alHead(alTail(e)), bnd),
+			sopmap,
+			vmap,
+			invAdts,
+			invFns,
+			fname,
+		)
+	} else if (symbolp(alHead(e)) && alEq(alHead(e), alSym("match")) && (xanProperListLen(e) >= 2)) {
+		return xanLetOk(
+			(_s(xanT12WalkEffExpr(alHead(alTail(e)), bnd, sopmap, vmap, invAdts, invFns, fname)))(),
+			xanT12WalkEffMatch(alTail(alTail(e)), bnd, sopmap, vmap, invAdts, invFns, fname),
+		)
+	} else if (symbolp(alHead(e)) && alEq(alHead(e), alSym("case")) && (xanProperListLen(e) >= 2)) {
+		return xanLetOk(
+			(_s(xanT12WalkEffExpr(alHead(alTail(e)), bnd, sopmap, vmap, invAdts, invFns, fname)))(),
+			xanT12WalkEffCase(alTail(alTail(e)), bnd, sopmap, vmap, invAdts, invFns, fname),
+		)
+	} else if (symbolp(alHead(e)) && alEq(alHead(e), alSym("the")) && (xanProperListLen(e) == 3)) {
+		return xanT12WalkEffExpr(nth(2, e), bnd, sopmap, vmap, invAdts, invFns, fname)
+	} else {
+		return xanT12WalkEffList(e, bnd, sopmap, vmap, invAdts, invFns, fname)
+	}
+}
+
+// Walk all non-pure defuns rejecting unchecked invariant constructions and calls into invariant-assuming pure defs.
+func xanT12CheckEffCtorsLoop(defuns any, sopmap any, vmap any, invAdts any, invFns any) any {
 	if (defuns == nil) {
 		return alCons(true, nil)
 	} else {
 		d := alHead(defuns)
 		if alEq(alAt(d, 4), alSym("pure")) {
-			return xanT12CheckEffCtors(alTail(defuns), sopmap, vmap)
+			return xanT12CheckEffCtorsLoop(alTail(defuns), sopmap, vmap, invAdts, invFns)
 		} else {
 			return xanLetOk(
-				(_r(xanT12WalkEffCtors(alAt(d, 9), sopmap, vmap, alAt(d, 0))))(),
-				xanT12CheckEffCtors(alTail(defuns), sopmap, vmap),
+				(_r(
+					xanT12WalkEffList(
+						alAt(d, 9),
+						xanModBindSyms(alAt(d, 1), map[any]any{}),
+						sopmap,
+						vmap,
+						invAdts,
+						invFns,
+						alAt(d, 0),
+					),
+				))(),
+				xanT12CheckEffCtorsLoop(alTail(defuns), sopmap, vmap, invAdts, invFns),
 			)
 		}
 	}
+}
+
+// Program-wide guard: a declared or instantiated invariant may only be established or consumed where the kernel checks it.
+func xanT12CheckEffCtorsIn(defuns any, sopmap any, vmap any, smap any, dmap any, tsigs any) any {
+	invSet := xanT14InvTypes(smap, dmap)
+	return xanT12CheckEffCtorsLoop(
+		defuns,
+		sopmap,
+		vmap,
+		xanT12CollectInvAdts(defuns, smap, dmap, invSet),
+		xanT12CollectInvFns(tsigs, invSet),
+	)
+}
+
+// Wrapper preserving the 3-argument signature for callers without `smap`, `dmap`, or `tsigs`.
+func xanT12CheckEffCtors(defuns any, sopmap any, vmap any) any {
+	return xanT12CheckEffCtorsLoop(defuns, sopmap, vmap, map[any]any{}, map[any]any{})
 }
 
 // Does a raw alias target mention any refinement alias name anywhere inside it?
@@ -2031,5 +2750,181 @@ func xanT12BadBinderP(b any, tmap any, amap any, own any) any {
 			)
 		},
 	)
+}
+
+// True when a field type expression stores an invariant: a refinement or closed symbol union at any depth, or a
+// mention of a struct or ADT name already known to carry one.
+func xanT14TyInvP(stk any, invSet any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		ty := alHead(stk)
+		if (!(xanT12FtyRef(ty) == nil)) {
+			return true
+		} else if alTruthy(xanT12ClosedSymsetTypeP(ty)) {
+			return true
+		} else if symbolp(ty) {
+			if ((!(ty == nil)) && alHas(invSet, ty)) {
+				return true
+			} else {
+				return xanT14TyInvP(alTail(stk), invSet)
+			}
+		} else if (pairp(ty) && alTruthy(xanProperListP(ty)) && (!(alEq(alHead(ty), alSym("quote"))))) {
+			return xanT14TyInvP(xanRevAppend(ty, alTail(stk)), invSet)
+		} else {
+			return xanT14TyInvP(alTail(stk), invSet)
+		}
+	}
+}
+
+// Field type expressions of every variant of one ADT record.
+func xanT14VariantFtys(vs any, acc any) any {
+	if (!pairp(vs)) {
+		return acc
+	} else {
+		return xanT14VariantFtys(alTail(vs), xanT14FspecFtys(alTail(alHead(vs)), acc))
+	}
+}
+
+// Field type expressions of a `(name . type)` field-spec list.
+func xanT14FspecFtys(fs any, acc any) any {
+	if (!pairp(fs)) {
+		return acc
+	} else {
+		return xanT14FspecFtys(alTail(fs), alCons(alTail(alHead(fs)), acc))
+	}
+}
+
+// One fixpoint round: adds every struct or ADT name whose fields carry an invariant; returns (changed . set).
+func xanT14InvRound(names any, smap any, dmap any, set any, changed any) any {
+	if (names == nil) {
+		return alCons(changed, set)
+	} else {
+		nm := alHead(names)
+		ftys := func() any {
+			if ((!(smap == nil)) && alHas(smap, nm)) {
+				return xanT14FspecFtys(alAt(alGet(smap, nm), 1), nil)
+			} else if ((!(dmap == nil)) && alHas(dmap, nm)) {
+				return xanT14VariantFtys(alAt(alGet(dmap, nm), 1), nil)
+			} else {
+				return nil
+			}
+		}()
+		if (alHas(set, nm) || (!(alTruthy(xanT14TyInvP(ftys, set))))) {
+			return xanT14InvRound(alTail(names), smap, dmap, set, changed)
+		} else {
+			return xanT14InvRound(alTail(names), smap, dmap, alPut(set, nm, true), true)
+		}
+	}
+}
+
+// Iterates the round until no name is added; bounded by the number of declarations.
+func xanT14InvFix(names any, smap any, dmap any, set any, fuel any) any {
+	r := xanT14InvRound(names, smap, dmap, set, nil)
+	if ((alHead(r) == nil) || (fuel <= 0)) {
+		return alTail(r)
+	} else {
+		return xanT14InvFix(names, smap, dmap, alTail(r), alWrap((fuel - 1)))
+	}
+}
+
+// Every declared struct or ADT whose values carry a field invariant directly or through a nested field, so an
+// unchecked value of that type could break an invariant some `match` binder or accessor assumes.
+func xanT14InvTypes(smap any, dmap any) any {
+	names := xanRevAppend(
+		func() any { if (smap == nil) { return nil }; return mapKeys(smap) }(),
+		func() any { if (dmap == nil) { return nil }; return mapKeys(dmap) }(),
+	)
+	return xanT14InvFix(names, smap, dmap, map[any]any{}, alWrap((1 + xanProperListLen(names))))
+}
+
+// True when a semantic kind carries an invariant anywhere: a refined or closed-union kind, or a struct or ADT kind
+// whose declaration (or any type argument) carries one.
+func xanT14KindInvInP(stk any, invSet any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		k := xanStripUtd(alHead(stk))
+		if (alTruthy(xanT12RefKP(k)) || alTruthy(xanT12SymsetKP(k))) {
+			return true
+		} else if (!(pairp(k) && alTruthy(xanProperListP(k)))) {
+			return xanT14KindInvInP(alTail(stk), invSet)
+		} else if ((alEq(alHead(k), alSym("struct")) || alEq(alHead(k), alSym("data"))) &&
+			pairp(alTail(k)) &&
+			alHas(invSet, alHead(alTail(k)))) {
+			return true
+		} else {
+			return xanT14KindInvInP(xanRevAppend(alTail(k), alTail(stk)), invSet)
+		}
+	}
+}
+
+// True when a parameter or field slot stores a struct or ADT whose invariant the receiver assumes; a bare refined or
+// closed-union slot is excluded, since its `requires` is proved at every call site, and container elements stay
+// unvalidated in the receiver anyway.
+func xanT14SlotInvP(k any, invSet any) any {
+	kk := xanStripUtd(k)
+	if (!pairp(kk)) {
+		return nil
+	} else if ((alEq(alHead(kk), alSym("struct")) || alEq(alHead(kk), alSym("data"))) && pairp(alTail(kk))) {
+		return alOr(
+			alHas(invSet, alHead(alTail(kk))),
+			func() any {
+				return xanT14KindInvInP(alTail(alTail(kk)), invSet)
+			},
+		)
+	} else if alEq(alHead(kk), alSym("opt")) {
+		return xanT14SlotInvP(alTail(kk), invSet)
+	} else if (alEq(alHead(kk), alSym("union")) || alEq(alHead(kk), alSym("tuple"))) {
+		return xanT14SlotsInvP(alTail(kk), invSet)
+	} else {
+		return nil
+	}
+}
+
+// True when any kind in a member list is an invariant-carrying slot.
+func xanT14SlotsInvP(ks any, invSet any) any {
+	if (!pairp(ks)) {
+		return nil
+	} else if alTruthy(xanT14SlotInvP(alHead(ks), invSet)) {
+		return true
+	} else {
+		return xanT14SlotsInvP(alTail(ks), invSet)
+	}
+}
+
+// True when term `tid` is a `match` binder whose field invariant was assumed from a validated scrutinee.
+func xanT14EvInvOkP(tid any, evs any) any {
+	if (evs == nil) {
+		return nil
+	} else if (alEq(alAt(alHead(evs), 0), alSym("inv-ok")) && (alHead(alAt(alHead(evs), 1)) == tid)) {
+		return true
+	} else {
+		return xanT14EvInvOkP(tid, alTail(evs))
+	}
+}
+
+// Rejects an unvalidated argument for a slot that stores an invariant-carrying struct or ADT, unless the argument is
+// a `match` binder of a validated scrutinee: the receiver would otherwise assume the invariant of a value nothing
+// checked, laundering a forged payload into a trusted one.
+func xanT14UtdInvArgs(aks any, aids any, st any, pkinds any, smap any, dmap any, what any) any {
+	if (!alTruthy(xanAnyUtdP(aks))) {
+		return alCons(true, nil)
+	} else {
+		return xanT14UtdInvLoop(aks, aids, xanStEvs(st), pkinds, xanT14InvTypes(smap, dmap), what)
+	}
+}
+
+// Walks argument kinds against slot kinds for `xan-t14-utd-inv-args`.
+func xanT14UtdInvLoop(aks any, aids any, evs any, pkinds any, invSet any, what any) any {
+	if ((aks == nil) || (pkinds == nil) || (aids == nil)) {
+		return alCons(true, nil)
+	} else if (alTruthy(xanUtdP(alHead(aks))) &&
+		alTruthy(xanT14SlotInvP(alHead(pkinds), invSet)) &&
+		(!(alTruthy(xanT14EvInvOkP(alHead(aids), evs))))) {
+		return alCons(nil, alCat("Verification error: unvalidated argument passed to ", what, " where the slot type carries a field invariant nothing checked (fail closed)"))
+	} else {
+		return xanT14UtdInvLoop(alTail(aks), alTail(aids), evs, alTail(pkinds), invSet, what)
+	}
 }
 
