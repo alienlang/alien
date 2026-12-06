@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 50 fns, 0 structs | 20 effectful]
+// [Alien pure view (go) | 51 fns, 0 structs | 20 effectful]
 // effects: spawn=1
 package alien
 
@@ -1669,10 +1669,119 @@ func xavAirMirPosGroup03() []any {
 	}
 }
 
+// Positive MIR/AIR-H fixtures 04: recent builtin closures, lea-sib scale=3, and shl>=3 compact-constant provenance.
+// local
+func xavAirMirPosGroup04() []any {
+	return []any{
+		alCons("air-h-pos-recent-builtin-clos", []any{
+			alSym("xa-air-mir-dump"),
+			"m4b",
+			[]any{
+				alSym("air-module"),
+				alSym("m"),
+				[]any{
+					alSym("func"),
+					alSym("f"),
+					nil,
+					alSym("->"),
+					[]any{alSym("val")},
+					[]any{
+						alSym("block"),
+						alSym("entry"),
+						nil,
+						[]any{
+							alSym("="),
+							[]any{alSym("c0"), alSym("val")},
+							[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("integerp")}},
+						},
+						[]any{
+							alSym("="),
+							[]any{alSym("c1"), alSym("val")},
+							[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("fd-open")}},
+						},
+						[]any{
+							alSym("="),
+							[]any{alSym("c2"), alSym("val")},
+							[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("fd-mmap-ro")}},
+						},
+						[]any{
+							alSym("="),
+							[]any{alSym("c3"), alSym("val")},
+							[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("ffi-f64-dot-ptr")}},
+						},
+						[]any{
+							alSym("="),
+							[]any{alSym("c4"), alSym("val")},
+							[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("uring-probe")}},
+						},
+						[]any{alSym("ret"), alSym("c0")},
+					},
+				},
+			},
+			[]any{alSym("air-module"), alSym("m")},
+			nil,
+		}),
+		xavAmirPos(
+			"air-mir-pos-leasib-scale3-fx",
+			"xfn_apos11",
+			2,
+			true,
+			[]any{0, "xfn_apos11"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 6, 5},
+			[]any{34, 6, 3},
+			[]any{4, 0, 5},
+			[]any{148, 2, 6, 0, 3, 0},
+			[]any{3, 5, -24, 2},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirPos(
+			"air-mir-pos-shl31-const-imul-fx",
+			"xfn_apos12",
+			2,
+			true,
+			[]any{0, "xfn_apos12"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 1, 104},
+			[]any{34, 1, 31},
+			[]any{4, 0, 5},
+			[]any{37, 0, 1},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+	}
+}
+
 // Hand-written MIR shapes of compiler output that earlier verifiers falsely rejected (opus-4 R13 `alien-ir-verify
 // --file` triage), each paired with the negative mutants named in its comment so the suite pins both sides.
 func xavAirMirPositiveTests() any {
-	return xavAmirCatSegs([]any{xavAirMirPosGroup01(), xavAirMirPosGroup02(), xavAirMirPosGroup03()}, nil)
+	return xavAmirCatSegs(
+		[]any{
+			xavAirMirPosGroup01(),
+			xavAirMirPosGroup02(),
+			xavAirMirPosGroup03(),
+			xavAirMirPosGroup04(),
+		},
+		nil,
+	)
 }
 
 // Verify every positive MIR fixture, failing on the first false rejection.
@@ -2420,6 +2529,9 @@ func xavAirNegExpectedGroup06() XaiStrPairList {
 		alCons("air-mir-neg-o2r37-l2-quad-value-slot", "xfn_o2r37_670@6: quad-label data word names a non-entry code label or forbidden runtime label: xsym_0"),
 		alCons("air-mir-neg-o2r37-l2-quad-acr-global", "xfn_o2r37_671@6: quad-label data word names a non-entry code label or forbidden runtime label: acr_o2r37_global"),
 		alCons("air-mir-neg-o2r37-l2-quad-undefined-numeric", "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999"),
+		alCons("air-mir-neg-leasib-scale2-raw", "xfn_r16_673@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+		alCons("air-mir-neg-leasib-scale3-nfx-base", "xfn_r16_674@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+		alCons("air-mir-neg-shl2-raw-imul", "xfn_r16_675@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
 	}
 }
 
@@ -2546,7 +2658,7 @@ func xavAirMulfxPath() string {
 	return "tests/regress/sol4_r28_mul_const_trusted_ok.aln"
 }
 
-// Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
+// Run AIR and AIR-M4b verification on representative programs, including the funcall MV and lea-sib regressions.
 func xavAirSelfTestTargets() XaiStrPairList {
 	return []any{
 		alCons("hello_pure", "examples/hello_pure.aln"),
@@ -2554,6 +2666,7 @@ func xavAirSelfTestTargets() XaiStrPairList {
 		alCons("verif_targets", "bench/verify/verif_targets.aln"),
 		alCons("mini_alien", "bench/mini_alien.aln"),
 		alCons("funcall_mv", xavAirFuncallMvPath()),
+		alCons("leasib_scale3_fx", "tests/regress/fuzz_r16_leasib_scale3_fx.aln"),
 	}
 }
 
@@ -2870,6 +2983,7 @@ func xavAirO2SelfTestTargets() XaiStrPairList {
 		alCons("verif_targets", "bench/verify/verif_targets.aln"),
 		alCons("mini_alien", "bench/mini_alien.aln"),
 		alCons("funcall_mv", xavAirFuncallMvPath()),
+		alCons("leasib_scale3_fx", "tests/regress/fuzz_r16_leasib_scale3_fx.aln"),
 	}
 }
 
@@ -3504,6 +3618,26 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 		[]any{alSym("air"), "air:funcall_mv:air", xavAirFuncallMvPath(), "funcall_mv_air", nil},
 		[]any{alSym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true},
 		[]any{alSym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"},
+		[]any{
+			alSym("air"),
+			"air:leasib_scale3_fx:air",
+			"tests/regress/fuzz_r16_leasib_scale3_fx.aln",
+			"leasib_scale3_fx_air",
+			nil,
+		},
+		[]any{
+			alSym("air"),
+			"air:leasib_scale3_fx:m4b",
+			"tests/regress/fuzz_r16_leasib_scale3_fx.aln",
+			"leasib_scale3_fx_m4b",
+			true,
+		},
+		[]any{
+			alSym("air-o2"),
+			"air:leasib_scale3_fx:o2",
+			"tests/regress/fuzz_r16_leasib_scale3_fx.aln",
+			"leasib_scale3_fx_air_o2",
+		},
 		[]any{alSym("gcd"), "gcd"},
 		[]any{alSym("sh"), "sh"},
 		[]any{alSym("neg-air"), "neg:air"},
@@ -3540,7 +3674,7 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 							return xavStGcdSummary(
 								alGet(rmap, "gcd"),
 								alGet(rmap, "sh"),
-								alCat("targets=5x2+5xO2 air_fns=", alStr(af), " mir_fns=", alStr(mf), " mir_insts=", alStr(mi), " neg_rejected=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2))),
+								alCat("targets=", alStr(xavListLen(xavAirSelfTestTargets())), "x2+", alStr(xavListLen(xavAirO2SelfTestTargets())), "xO2 air_fns=", alStr(af), " mir_fns=", alStr(mf), " mir_insts=", alStr(mi), " neg_rejected=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2))),
 								alAt(renc, 1),
 							)
 						}

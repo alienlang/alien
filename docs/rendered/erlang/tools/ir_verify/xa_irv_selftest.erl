@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 50 fns, 0 structs | 20 effectful]
+% [Alien pure view (erlang) | 51 fns, 0 structs | 20 effectful]
 % effects: spawn=1
 -module(alien_mod).
 -export([xav_air_trailing_form_case/0, xav_air_mir_positive_tests/0, xav_run_air_pos_rt_loop/4, xav_air_neg_expected/0, xav_alist_str_get/2, xav_air_neg_judge/3, xav_run_air_neg_rt_loop/5, xav_air_extra_neg_results/1, xav_run_air_extra_negs/4, xav_run_air_neg_loop/3, xav_air_funcall_mv_path/0, xav_air_mulfx_path/0, xav_air_self_test_targets/0, xav_st_crash_res/2, xav_st_run_one_raw/5, xav_st_run_one/5, xav_st_worker/5, xav_st_spawn_workers/7, xav_st_init_live/2, xav_st_dispatch_init/4, xav_st_fail_queued/3, xav_st_pool_loop/6, xav_st_run_serial/6, xav_st_run_pool/6, xav_collect_air_pos/6, xav_air_o2_self_test_targets/0, xav_collect_air_o2/6, xav_collect_air_o2_loop/6, xav_st_gcd_summary/4, xav_collect_air_reg/6, xav_collect_air_reg_tailfall/5, xav_collect_air_regs/5, xav_gcd_unit_cases/0, xav_run_gcd_units_rt_loop/5, xav_sh_pro2/0, xav_sh_unit_cases/0, xav_sh_dump/2, xav_sh_unit_err/3, xav_run_sh_units_rt_loop/6, xav_run_self_test/4]).
@@ -800,11 +800,65 @@ xav_air_mir_pos_group_03() ->
         ])
     ].
 
+%% Positive MIR/AIR-H fixtures 04: recent builtin closures, lea-sib scale=3, and shl>=3 compact-constant provenance.
+% local
+% -spec xav_air_mir_pos_group_04() -> list().
+xav_air_mir_pos_group_04() ->
+    [
+        al_cons("air-h-pos-recent-builtin-clos", [
+            'xa-air-mir-dump',
+            "m4b",
+            [
+                'air-module',
+                m,
+                [
+                    func,
+                    f,
+                    nil,
+                    '->',
+                    [val],
+                    [
+                        block,
+                        entry,
+                        nil,
+                        ['=', [c0, val], ['h.clo.new', [sym, integerp]]],
+                        ['=', [c1, val], ['h.clo.new', [sym, 'fd-open']]],
+                        ['=', [c2, val], ['h.clo.new', [sym, 'fd-mmap-ro']]],
+                        ['=', [c3, val], ['h.clo.new', [sym, 'ffi-f64-dot-ptr']]],
+                        ['=', [c4, val], ['h.clo.new', [sym, 'uring-probe']]],
+                        [ret, c0]
+                    ]
+                ]
+            ],
+            ['air-module', m],
+            nil
+        ]),
+        xav_amir_pos(
+            "air-mir-pos-leasib-scale3-fx",
+            "xfn_apos11",
+            2,
+            true,
+            [[0, "xfn_apos11"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 6, 5], [34, 6, 3], [4, 0, 5], [148, 2, 6, 0, 3, 0], [3, 5, -24, 2], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        ),
+        xav_amir_pos(
+            "air-mir-pos-shl31-const-imul-fx",
+            "xfn_apos12",
+            2,
+            true,
+            [[0, "xfn_apos12"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 1, 104], [34, 1, 31], [4, 0, 5], [37, 0, 1], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        )
+    ].
+
 %% Hand-written MIR shapes of compiler output that earlier verifiers falsely rejected (opus-4 R13 `alien-ir-verify
 %% --file` triage), each paired with the negative mutants named in its comment so the suite pins both sides.
 xav_air_mir_positive_tests() ->
     xav_amir_cat_segs(
-        [xav_air_mir_pos_group_01(), xav_air_mir_pos_group_02(), xav_air_mir_pos_group_03()],
+        [
+            xav_air_mir_pos_group_01(),
+            xav_air_mir_pos_group_02(),
+            xav_air_mir_pos_group_03(),
+            xav_air_mir_pos_group_04()
+        ],
         nil
     ).
 
@@ -1556,7 +1610,10 @@ xav_air_neg_expected_group_06() ->
         al_cons("air-mir-neg-o2r37-l2-quad-sa-main-tc", "xfn_o2r37_669@6: quad-label data word names a non-entry code label or forbidden runtime label: rt_sa_main_tc"),
         al_cons("air-mir-neg-o2r37-l2-quad-value-slot", "xfn_o2r37_670@6: quad-label data word names a non-entry code label or forbidden runtime label: xsym_0"),
         al_cons("air-mir-neg-o2r37-l2-quad-acr-global", "xfn_o2r37_671@6: quad-label data word names a non-entry code label or forbidden runtime label: acr_o2r37_global"),
-        al_cons("air-mir-neg-o2r37-l2-quad-undefined-numeric", "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999")
+        al_cons("air-mir-neg-o2r37-l2-quad-undefined-numeric", "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999"),
+        al_cons("air-mir-neg-leasib-scale2-raw", "xfn_r16_673@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        al_cons("air-mir-neg-leasib-scale3-nfx-base", "xfn_r16_674@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        al_cons("air-mir-neg-shl2-raw-imul", "xfn_r16_675@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     ].
 
 %% Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
@@ -1686,7 +1743,7 @@ xav_air_funcall_mv_path() ->
 xav_air_mulfx_path() ->
     "tests/regress/sol4_r28_mul_const_trusted_ok.aln".
 
-%% Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
+%% Run AIR and AIR-M4b verification on representative programs, including the funcall MV and lea-sib regressions.
 % -spec xav_air_self_test_targets() -> xai_str_pair_list().
 xav_air_self_test_targets() ->
     [
@@ -1694,7 +1751,8 @@ xav_air_self_test_targets() ->
         al_cons("multicore_actors", "examples/multicore_actors.aln"),
         al_cons("verif_targets", "bench/verify/verif_targets.aln"),
         al_cons("mini_alien", "bench/mini_alien.aln"),
-        al_cons("funcall_mv", xav_air_funcall_mv_path())
+        al_cons("funcall_mv", xav_air_funcall_mv_path()),
+        al_cons("leasib_scale3_fx", "tests/regress/fuzz_r16_leasib_scale3_fx.aln")
     ].
 
 %% Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job.
@@ -2008,7 +2066,8 @@ xav_air_o2_self_test_targets() ->
         al_cons("multicore_actors", "examples/multicore_actors.aln"),
         al_cons("verif_targets", "bench/verify/verif_targets.aln"),
         al_cons("mini_alien", "bench/mini_alien.aln"),
-        al_cons("funcall_mv", xav_air_funcall_mv_path())
+        al_cons("funcall_mv", xav_air_funcall_mv_path()),
+        al_cons("leasib_scale3_fx", "tests/regress/fuzz_r16_leasib_scale3_fx.aln")
     ].
 
 %% Collect the positive AIR, M4b and -O2 target results, totaling the verified AIR and MIR counts.
@@ -2647,6 +2706,26 @@ xav_run_self_test(Comp, Td, Verbose, Jobs) ->
         al_vec([air, "air:funcall_mv:air", xav_air_funcall_mv_path(), "funcall_mv_air", nil]),
         al_vec([air, "air:funcall_mv:m4b", xav_air_funcall_mv_path(), "funcall_mv_m4b", true]),
         al_vec(['air-o2', "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"]),
+        al_vec([
+            air,
+            "air:leasib_scale3_fx:air",
+            "tests/regress/fuzz_r16_leasib_scale3_fx.aln",
+            "leasib_scale3_fx_air",
+            nil
+        ]),
+        al_vec([
+            air,
+            "air:leasib_scale3_fx:m4b",
+            "tests/regress/fuzz_r16_leasib_scale3_fx.aln",
+            "leasib_scale3_fx_m4b",
+            true
+        ]),
+        al_vec([
+            'air-o2',
+            "air:leasib_scale3_fx:o2",
+            "tests/regress/fuzz_r16_leasib_scale3_fx.aln",
+            "leasib_scale3_fx_air_o2"
+        ]),
         al_vec([gcd, "gcd"]),
         al_vec([sh, "sh"]),
         al_vec(['neg-air', "neg:air"])
@@ -2685,7 +2764,7 @@ xav_run_self_test(Comp, Td, Verbose, Jobs) ->
                                                     xav_st_gcd_summary(
                                                         maps:get("gcd", Rmap, nil),
                                                         maps:get("sh", Rmap, nil),
-                                                        ("targets=5x2+5xO2 air_fns=" ++ al_str(Af) ++ " mir_fns=" ++ al_str(Mf) ++ " mir_insts=" ++ al_str(Mi) ++ " neg_rejected=" ++ al_str(al_at(RnAir, 1)) ++ "/" ++ al_str(al_at(RnAir, 2))),
+                                                        ("targets=" ++ al_str(xav_list_len(xav_air_self_test_targets())) ++ "x2+" ++ al_str(xav_list_len(xav_air_o2_self_test_targets())) ++ "xO2 air_fns=" ++ al_str(Af) ++ " mir_fns=" ++ al_str(Mf) ++ " mir_insts=" ++ al_str(Mi) ++ " neg_rejected=" ++ al_str(al_at(RnAir, 1)) ++ "/" ++ al_str(al_at(RnAir, 2))),
                                                         al_at(Renc, 1)
                                                     )
                                             end

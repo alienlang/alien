@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 208 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2279,6 +2279,19 @@ export function xaTrSpecOwnerKs(ks: unknown, seen: unknown, acc: unknown): unkno
 }
 
 /**
+ * Prepends `(nm . own)` to the impl-owner list, plus `((xa-tr-chk-name nm) . own)` for parameterized-impl
+ * templates (`__xat_bimpl_*`) so their Pass B abstract check copies keep the impl or trait module's privacy.
+ */
+export function xaTrOwnKsCons(nm: unknown, own: unknown, acc: unknown): unknown {
+  const acc1 = cons(cons(nm, own), acc);
+  if (al_truthy(xaTrBimplNameP(nm))) {
+    return cons(cons(xaTrChkName(nm), own), acc1);
+  } else {
+    return acc1;
+  }
+}
+
+/**
  * The impl helpers a module's impl lowered to, each paired with the module that wrote it, read back from the
  * `io:` keys of the trait table.
  */
@@ -2289,7 +2302,7 @@ export function xaTrOwnKs(ks: unknown, ctx: unknown, acc: unknown): unknown {
     const k = head(ks);
     return xaTrOwnKs(tail(ks), ctx, (
       ((al_len(k) > 3n) && al_equal(al_sub(k, 0n, 3n), "io:"))
-        ? cons(cons(al_sub(k, 3n, al_len(k)), tail(xaAvlGet(k, ctx))), acc)
+        ? xaTrOwnKsCons(al_sub(k, 3n, al_len(k)), tail(xaAvlGet(k, ctx)), acc)
         : acc
     ));
   }

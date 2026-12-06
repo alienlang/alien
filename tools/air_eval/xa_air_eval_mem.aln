@@ -1919,6 +1919,7 @@
     (("bytes-skip-ws" "rt_b_bytes_skip_ws") '("rt_b_bytes_skip_ws" 2 ws))
     (("bytes-scan-atom" "rt_b_bytes_scan_atom") '("rt_b_bytes_scan_atom" 2 atom))
     (("bytes-find-byte" "rt_b_bytes_find_byte") '("rt_b_bytes_find_byte" 3 find))
+    (("bytes-find-non-ascii" "rt_b_bytes_find_non_ascii") '("rt_b_bytes_find_non_ascii" 2 non-ascii))
     (("bytes-find-byte-in" "rt_b_bytes_find_byte_in") '("rt_b_bytes_find_byte_in" 4 find-in))
     (("bytes-find-json-special" "rt_b_bytes_find_json_special") '("rt_b_bytes_find_json_special" 3 special))
     (("bytes-skip-json-ws" "rt_b_bytes_skip_json_ws") '("rt_b_bytes_skip_json_ws" 3 json-ws))
@@ -1951,6 +1952,10 @@
        (values nil (list 'trap "bounds" "Index out of bounds")))
       ((eq op 'ws) (values t (list (bytes-skip-ws text i))))
       ((eq op 'atom) (values t (list (bytes-scan-atom text i))))
+      ((eq op 'non-ascii)
+       (if (or (< i 0) (> i (len text)))
+         (values nil (list 'trap "bounds" "Index out of bounds"))
+         (values t (list (bytes-find-non-ascii text i)))))
       ((eq op 'patch)
        (bind (ok-value n) (xaire-deref-mem (cadr args) dgen mem)
          (cond
