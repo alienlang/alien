@@ -1,0 +1,458 @@
+% [Alien pure view (erlang) | 14 fns, 0 structs | 0 effectful]
+-module(alien_mod).
+-export([xa_air_h2l_tvec_kind_str/1, xa_air_h2l_tvec_subtag/1, xa_air_h2l_tvec_scale/1, xa_air_h2l_tvec_ety/1, xa_air_h2l_tvec_float_p/1, xa_air_h2l_packed_set_kind/1, xa_air_h2l_tvec_len_kind/1, xa_air_h2l_tvec_ref_kind/7, xa_air_h2l_emit_tvec_ref/12, xa_air_h2l_emit_tvec_ref_chk/12, xa_air_h2l_emit_packed_set/7]).
+
+%% Element kind name string for packed vector kind tag ('f64 'f32 'i64 'i32 'u8).
+xa_air_h2l_tvec_kind_str(Ek) ->
+    case (Ek =:= f64) of
+        true -> "f64-vec";
+        false -> case (Ek =:= f32) of
+            true -> "f32-vec";
+            false -> case (Ek =:= i64) of
+                true -> "i64-vec";
+                false -> case (Ek =:= i32) of
+                    true -> "i32-vec";
+                    false -> case (Ek =:= u8) of
+                        true -> "u8-vec";
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% Packed vector runtime subtag for element kind tag ('f64 'f32 'i64 'i32 'u8).
+xa_air_h2l_tvec_subtag(Ek) ->
+    case (Ek =:= f64) of
+        true -> 56;
+        false -> case (Ek =:= f32) of
+            true -> 88;
+            false -> case (Ek =:= i64) of
+                true -> 136;
+                false -> case (Ek =:= i32) of
+                    true -> 184;
+                    false -> case (Ek =:= u8) of
+                        true -> 248;
+                        false -> 0
+                    end
+                end
+            end
+        end
+    end.
+
+%% Packed vector element byte stride for element kind tag ('f64 'f32 'i64 'i32 'u8).
+xa_air_h2l_tvec_scale(Ek) ->
+    case ((Ek =:= f64) orelse (Ek =:= i64)) of
+        true -> 8;
+        false -> case ((Ek =:= f32) orelse (Ek =:= i32)) of
+            true -> 4;
+            false -> 1
+        end
+    end.
+
+%% Packed vector raw AIR element type string for element kind tag ('f64 'f32 'i64 'i32 'u8).
+xa_air_h2l_tvec_ety(Ek) ->
+    case (Ek =:= f64) of
+        true -> "f64";
+        false -> case (Ek =:= f32) of
+            true -> "f32";
+            false -> case (Ek =:= i64) of
+                true -> "i64";
+                false -> case (Ek =:= i32) of
+                    true -> "i32";
+                    false -> "i8"
+                end
+            end
+        end
+    end.
+
+%% True when element kind tag produces a boxed/unboxed f64 result ('f64 or 'f32).
+xa_air_h2l_tvec_float_p(Ek) ->
+    ((Ek =:= f64) orelse (Ek =:= f32)).
+
+%% Packed vector kind tag for certified affine FBIP setter routine name, else nil.
+xa_air_h2l_packed_set_kind(Cname) ->
+    case (Cname =:= "rt_fbip_i64_vec_set") of
+        true -> i64;
+        false -> case (Cname =:= "rt_fbip_f64_vec_set") of
+            true -> f64;
+            false -> case (Cname =:= "rt_fbip_i32_vec_set") of
+                true -> i32;
+                false -> case (Cname =:= "rt_fbip_f32_vec_set") of
+                    true -> f32;
+                    false -> case (Cname =:= "rt_fbip_u8_vec_set") of
+                        true -> u8;
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% Packed vector kind name for explicit `rt_b_*_vec_len` routine name, else nil.
+xa_air_h2l_tvec_len_kind(Cname) ->
+    case (Cname =:= "rt_b_i64_vec_len") of
+        true -> "i64-vec";
+        false -> case (Cname =:= "rt_b_f64_vec_len") of
+            true -> "f64-vec";
+            false -> case (Cname =:= "rt_b_i32_vec_len") of
+                true -> "i32-vec";
+                false -> case (Cname =:= "rt_b_f32_vec_len") of
+                    true -> "f32-vec";
+                    false -> case (Cname =:= "rt_b_u8_vec_len") of
+                        true -> "u8-vec";
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% Typed element read lowered by `xa-air-h2l-emit-tvec-ref`: 'f64/'f32/'i64/'i32/'u8 for an explicit
+%% typed vector reader or `at` on a vector of known typed-vector kind, else nil.
+xa_air_h2l_tvec_ref_kind(Cname, Args, OrigArgs, Dsts, Attrs, Kmap, Valtbl) ->
+    case (not (((Cname =:= "rt_b_at") orelse
+            (Cname =:= "rt_b_f64_vec_ref") orelse
+            (Cname =:= "rt_b_i64_vec_ref") orelse
+            (Cname =:= "rt_b_i32_vec_ref") orelse
+            (Cname =:= "rt_b_f32_vec_ref") orelse
+            (Cname =:= "rt_b_u8_vec_ref")) andalso
+        (xa_list_len(Args) =:= 3) andalso
+        (is_list(Dsts) andalso Dsts =/= []) andalso
+        al_null(al_cdr(Dsts)) andalso
+        (not al_null(al_nth(0, al_car(Dsts)))) andalso
+        (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
+        (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
+        (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val"))) of
+        true -> nil;
+        false -> case (Cname =:= "rt_b_f64_vec_ref") of
+            true -> f64;
+            false -> case (Cname =:= "rt_b_f32_vec_ref") of
+                true -> f32;
+                false -> case (Cname =:= "rt_b_i64_vec_ref") of
+                    true -> i64;
+                    false -> case (Cname =:= "rt_b_i32_vec_ref") of
+                        true -> i32;
+                        false -> case (Cname =:= "rt_b_u8_vec_ref") of
+                            true -> u8;
+                            false -> Ak1h = xa_air_v_get_attr(Attrs, "k1"),
+                            Ak1 = case (Ak1h =:= nil orelse Ak1h =:= []) of
+                                true -> nil;
+                                false -> al_cdr(Ak1h)
+                            end,
+                            case al_truthy(xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "f64-vec")) of
+                                true -> f64;
+                                false -> case al_truthy(xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "f32-vec")) of
+                                    true -> f32;
+                                    false -> case al_truthy(xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "i64-vec")) of
+                                        true -> i64;
+                                        false -> case al_truthy(xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "i32-vec")) of
+                                            true -> i32;
+                                            false -> case al_truthy(xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "u8-vec")) of
+                                                true -> u8;
+                                                false -> nil
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Emit the raw element load (constant offset or indexed SIB) for a packed typed vector read.
+% local
+xa_air_h2l_tvec_load_raw(Ek, XOp, UiOp, ConstK, St) ->
+    Ety = xa_air_h2l_tvec_ety(Ek),
+    Sc = xa_air_h2l_tvec_scale(Ek),
+    case (not (ConstK =:= nil orelse ConstK =:= [])) of
+        true ->
+            xa_air_h2l_emit_fresh(
+                Ety,
+                "l.load",
+                [['imm-type', Ety], XOp, ['imm-i', al_wrap((11 + al_wrap((Sc * ConstK))))]],
+                St
+            );
+        false ->
+            xa_air_h2l_emit_fresh(
+                Ety,
+                "l.loadx",
+                [['imm-type', Ety], XOp, UiOp, ['imm-i', Sc], ['imm-i', 11]],
+                St
+            )
+    end.
+
+%% Lower an element read of a packed typed vector inline: fixnum index, unsigned bounds check
+%% against count at +3, raw element load at +11. Float elements ('f64/'f32) join unboxed into
+%% `f64-unbox-map`; narrow integers ('i32/'u8) sign/zero-extend directly to fixnums without an
+%% overflow branch.
+xa_air_h2l_emit_tvec_ref(Ek, Rtn, XOp, IOp, Known, ConstK, KnownFix, Inb, Dst, Facts, Attrs, St) ->
+    case (al_truthy(Inb) andalso
+        al_truthy(Known) andalso
+        (not (ConstK =:= nil orelse ConstK =:= [])) andalso
+        (not (Ek =:= i64))) of
+        true ->
+            Er = xa_air_h2l_tvec_load_raw(Ek, XOp, nil, ConstK, St),
+            case (Ek =:= f64) of
+                true -> al_cdr(xa_air_h2l_box_f64_to(al_car(Er), Dst, Facts, Attrs, al_cdr(Er)));
+                false -> case (Ek =:= f32) of
+                    true -> Wr = xa_air_h2l_emit_fresh("f64", "l.cvt.f64.f32", [[var, al_car(Er)]], al_cdr(Er)),
+                    al_cdr(xa_air_h2l_box_f64_to(al_car(Wr), Dst, Facts, Attrs, al_cdr(Wr)));
+                    false -> Extop = case (Ek =:= u8) of
+                        true -> "l.zext";
+                        false -> "l.sext"
+                    end,
+                    Xr = xa_air_h2l_emit_fresh("i64", Extop, [['imm-type', "i64"], [var, al_car(Er)]], al_cdr(Er)),
+                    Sr = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Xr)], ['imm-i', 3]], al_cdr(Xr)),
+                    xa_air_h2l_emit_dst(Dst, "val", "l.fix.word", [[var, al_car(Sr)]], [["tag0", true]], al_cdr(Sr))
+                end
+            end;
+        false -> xa_air_h2l_emit_tvec_ref_chk(Ek, Rtn, XOp, IOp, Known, ConstK, KnownFix, Inb, Dst, Facts, Attrs, St)
+    end.
+
+%% Finish the checked element read once the raw lane value `er` has been loaded.
+% local
+xa_air_h2l_tvec_ref_finish(Ek, Rtn, XOp, IOp, Er, Sblk, Jblk, Src, Dst, Facts, Attrs, St) ->
+    case al_truthy(xa_air_h2l_tvec_float_p(Ek)) of
+        true -> Fr = case (Ek =:= f32) of
+            true -> xa_air_h2l_emit_fresh("f64", "l.cvt.f64.f32", [[var, al_car(Er)]], St);
+            false -> al_cons(al_car(Er), St)
+        end,
+        St4 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Fr)], Src), al_cdr(Fr)),
+        St5 = xa_air_h2l_open_blk(Sblk, nil, ["cold"], St4),
+        Svr = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', Rtn], XOp, IOp], St5),
+        Uvr = xa_air_h2l_emit_fresh(
+            "f64",
+            "call.rt",
+            [['imm-sym', "rt_f64_unbox"], [var, al_car(Svr)]],
+            al_cdr(Svr)
+        ),
+        St6 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Uvr)], Src), al_cdr(Uvr)),
+        Fvr = xa_air_h2l_fresh_val(St6),
+        St7 = xa_air_h2l_open_blk(Jblk, [[al_car(Fvr), "f64", nil]], nil, al_cdr(Fvr)),
+        al_cdr(xa_air_h2l_box_f64_to(al_car(Fvr), Dst, Facts, Attrs, St7));
+        false -> case ((Ek =:= i32) orelse (Ek =:= u8)) of
+            true -> Extop = case (Ek =:= u8) of
+                true -> "l.zext";
+                false -> "l.sext"
+            end,
+            Xr = xa_air_h2l_emit_fresh("i64", Extop, [['imm-type', "i64"], [var, al_car(Er)]], St),
+            Sxr = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Xr)], ['imm-i', 3]], al_cdr(Xr)),
+            Fwr = xa_air_h2l_emit_fresh_attrs(
+                "val",
+                "l.fix.word",
+                [[var, al_car(Sxr)]],
+                [["tag0", true]],
+                al_cdr(Sxr)
+            ),
+            St5_1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Fwr)], Src), al_cdr(Fwr)),
+            St6_1 = xa_air_h2l_open_blk(Sblk, nil, ["cold"], St5_1),
+            Svr_1 = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', Rtn], XOp, IOp], St6_1),
+            St7_1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Svr_1)], Src), al_cdr(Svr_1)),
+            xa_air_h2l_open_blk(Jblk, [[Dst, "val", nil]], nil, St7_1);
+            false -> Sxr_1 = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Er)], ['imm-i', 3]], St),
+            Bxr = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Sxr_1)], ['imm-i', 3]], al_cdr(Sxr_1)),
+            Okr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Bxr)], [var, al_car(Er)]], al_cdr(Bxr)),
+            Bro = xa_air_h2l_fresh_blk(al_cdr(Okr)),
+            St4_1 = begin
+                _Th1 = al_cdr(Bro),
+                _Th2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Okr), al_car(Bro), nil, Sblk, nil, Src), _Th1),
+                xa_air_h2l_open_blk(al_car(Bro), nil, nil, _Th2)
+            end,
+            Fwr_1 = xa_air_h2l_emit_fresh_attrs("val", "l.fix.word", [[var, al_car(Sxr_1)]], [["tag0", true]], St4_1),
+            St5_2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Fwr_1)], Src), al_cdr(Fwr_1)),
+            St6_2 = xa_air_h2l_open_blk(Sblk, nil, ["cold"], St5_2),
+            Svr_2 = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', Rtn], XOp, IOp], St6_2),
+            St7_2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Svr_2)], Src), al_cdr(Svr_2)),
+            xa_air_h2l_open_blk(Jblk, [[Dst, "val", nil]], nil, St7_2)
+        end
+    end.
+
+%% Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping only the
+%% bounds comparison when `inb` proves the constant index is inside the vector's length.
+xa_air_h2l_emit_tvec_ref_chk(Ek, Rtn, XOp, IOp, Known, ConstK, KnownFix, Inb, Dst, Facts, Attrs, St) ->
+    Src = xa_air_h2l_st_src(St),
+    Brs = xa_air_h2l_fresh_blk(St),
+    Sblk = al_car(Brs),
+    Brj = xa_air_h2l_fresh_blk(al_cdr(Brs)),
+    Jblk = al_car(Brj),
+    St1 = case al_truthy(Known) of
+        true -> al_cdr(Brj);
+        false -> xa_air_h2l_emit_subtag_guard(XOp, xa_air_h2l_tvec_subtag(Ek), Sblk, Src, al_cdr(Brj))
+    end,
+    St2 = case ((not (ConstK =:= nil orelse ConstK =:= [])) orelse al_truthy(KnownFix)) of
+        true -> St1;
+        false -> xa_air_h2l_emit_fix_guard(IOp, Sblk, Src, St1)
+    end,
+    Uir = case (not (ConstK =:= nil orelse ConstK =:= [])) of
+        true -> al_cons(['imm-i', ConstK], St2);
+        false ->
+            Wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", [IOp], St2),
+            Sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Wir)], ['imm-i', 3]], al_cdr(Wir)),
+            al_cons([var, al_car(Sr)], al_cdr(Sr))
+    end,
+    UiOp = al_car(Uir),
+    Bce = case al_truthy(Inb) of true -> (not (ConstK =:= nil orelse ConstK =:= [])); false -> nil end,
+    St3 = case al_truthy(Bce) of
+        true -> al_cdr(Uir);
+        false ->
+            Lr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], XOp, ['imm-i', 3]], al_cdr(Uir)),
+            Bndr = xa_air_h2l_emit_fresh("b1", "l.ult", [UiOp, [var, al_car(Lr)]], al_cdr(Lr)),
+            Brf = xa_air_h2l_fresh_blk(al_cdr(Bndr)),
+            _Th1 = al_cdr(Brf),
+            _Th2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Bndr), al_car(Brf), nil, Sblk, nil, Src), _Th1),
+            xa_air_h2l_open_blk(al_car(Brf), nil, nil, _Th2)
+    end,
+    Er = xa_air_h2l_tvec_load_raw(Ek, XOp, UiOp, ConstK, St3),
+    xa_air_h2l_tvec_ref_finish(Ek, Rtn, XOp, IOp, Er, Sblk, Jblk, Src, Dst, Facts, Attrs, al_cdr(Er)).
+
+%% Unbox/validate lane value `x` for packed setter of kind `ek` and emit `l.storex`.
+% local
+xa_air_h2l_emit_packed_set_store(Ek, V, IVar, X, KnownX, Fail, Src, St) ->
+    Ty = xa_air_h2l_tvec_ety(Ek),
+    Sc = xa_air_h2l_tvec_scale(Ek),
+    case al_truthy(xa_air_h2l_tvec_float_p(Ek)) of
+        true ->
+            Fr = xa_air_h2l_unbox_f64_chk(X, KnownX, Fail, Src, St),
+            Lane = case (Ek =:= f32) of
+                true -> xa_air_h2l_emit_fresh("f32", "l.cvt.f32.f64", [[var, al_car(Fr)]], al_cdr(Fr));
+                false -> Fr
+            end,
+            xa_air_h2l_emit_facts(
+                nil,
+                "l.storex",
+                [['imm-type', Ty], V, [var, IVar], ['imm-i', Sc], ['imm-i', 11], [var, al_car(Lane)]],
+                nil,
+                nil,
+                al_cdr(Lane)
+            );
+        false ->
+            S6 = case al_truthy(KnownX) of
+                true -> St;
+                false -> xa_air_h2l_emit_fix_guard(X, Fail, Src, St)
+            end,
+            Xw = xa_air_h2l_emit_fresh("i64", "l.val.bits", [X], S6),
+            Raw = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Xw)], ['imm-i', 3]], al_cdr(Xw)),
+            Lane_1 = case (Ek =:= u8) of
+                true -> Ok = xa_air_h2l_guard("l.ule", [[var, al_car(Raw)], ['imm-i', 255]], Fail, Src, al_cdr(Raw)),
+                xa_air_h2l_emit_fresh("i8", "l.trunc", [['imm-type', "i8"], [var, al_car(Raw)]], Ok);
+                false -> case (Ek =:= i32) of
+                    true -> _Th1 = xa_air_h2l_guard("l.ge", [[var, al_car(Raw)], ['imm-i', -2147483648]], Fail, Src, al_cdr(Raw)),
+                    _Th2 = xa_air_h2l_guard("l.le", [[var, al_car(Raw)], ['imm-i', 2147483647]], Fail, Src, _Th1),
+                    xa_air_h2l_emit_fresh("i32", "l.trunc", [['imm-type', "i32"], [var, al_car(Raw)]], _Th2);
+                    false -> Raw
+                end
+            end,
+            xa_air_h2l_emit_facts(
+                nil,
+                "l.storex",
+                [['imm-type', Ty], V, [var, IVar], ['imm-i', Sc], ['imm-i', 11], [var, al_car(Lane_1)]],
+                nil,
+                nil,
+                al_cdr(Lane_1)
+            )
+    end.
+
+%% Inline certified affine packed vector setters (`rt_fbip_{i64,f64,i32,f32,u8}_vec_set`).
+%% Checks sandbox != 2, subtag (skipped if `known-v`), nursery ownership via `rt_w1d_in_nursery`
+%% (zero privileged TC slot reads in user AIR!), non-negative in-bounds fixnum index, and raw lane
+%% value (consuming `f64-unbox-map` directly for f64/f32 so box allocation is elided). Cold slow path
+%% re-boxes elided f64 if needed and delegates to the full FBIP routine for old-space/frozen/sandboxed/
+%% negative-index/fixnum-to-f64/error cases.
+xa_air_h2l_emit_packed_set(Ek, Args, KnownV, KnownI, KnownX, Dst, St) ->
+    V = al_nth(1, Args),
+    Idx = al_nth(2, Args),
+    X = al_nth(3, Args),
+    UvX = case al_truthy(xa_air_h2l_tvec_float_p(Ek)) of
+        true -> xa_air_h2l_lookup_unboxed_f64(X, St);
+        false -> nil
+    end,
+    Src = xa_air_h2l_st_src(St),
+    Slow = xa_air_h2l_fresh_blk(St),
+    Fail = al_car(Slow),
+    Join = xa_air_h2l_fresh_blk(al_cdr(Slow)),
+    Sb = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.tc.load",
+        [['imm-type', "i64"], ['imm-sym', "sandbox"]],
+        al_cdr(Join)
+    ),
+    S0 = xa_air_h2l_guard("l.ne", [[var, al_car(Sb)], ['imm-i', 2]], Fail, Src, al_cdr(Sb)),
+    S1 = case al_truthy(KnownV) of
+        true -> S0;
+        false -> xa_air_h2l_emit_subtag_guard(V, xa_air_h2l_tvec_subtag(Ek), Fail, Src, S0)
+    end,
+    Vw = xa_air_h2l_emit_fresh("i64", "l.val.bits", [V], S1),
+    Obj = xa_air_h2l_emit_fresh("i64", "l.sub", [[var, al_car(Vw)], ['imm-i', 5]], al_cdr(Vw)),
+    Owner = xa_air_h2l_emit_fresh(
+        "i64",
+        "call.rt",
+        [['imm-sym', "rt_w1d_in_nursery"], [var, al_car(Obj)]],
+        al_cdr(Obj)
+    ),
+    S3 = xa_air_h2l_guard("l.ne", [[var, al_car(Owner)], ['imm-i', 0]], Fail, Src, al_cdr(Owner)),
+    S4 = case al_truthy(KnownI) of
+        true -> S3;
+        false -> xa_air_h2l_emit_fix_guard(Idx, Fail, Src, S3)
+    end,
+    Iw = xa_air_h2l_emit_fresh("i64", "l.val.bits", [Idx], S4),
+    I = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Iw)], ['imm-i', 3]], al_cdr(Iw)),
+    Lenr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], V, ['imm-i', 3]], al_cdr(I)),
+    S5 = xa_air_h2l_guard("l.ult", [[var, al_car(I)], [var, al_car(Lenr)]], Fail, Src, al_cdr(Lenr)),
+    S7 = xa_air_h2l_emit_packed_set_store(
+        Ek,
+        V,
+        al_car(I),
+        X,
+        case KnownX of
+            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+            _ ->
+                (not (UvX =:= nil orelse UvX =:= []))
+        end,
+        Fail,
+        Src,
+        S5
+    ),
+    S8 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(al_car(Join), [xa_air_v_op_arg1(V)], Src), S7),
+    S9 = xa_air_h2l_open_blk(Fail, nil, ["cold"], S8),
+    Ret = case (not (UvX =:= nil orelse UvX =:= [])) of
+        true ->
+            Bx = xa_air_h2l_box_f64_to(UvX, nil, nil, nil, S9),
+            xa_air_h2l_emit_fresh("val", "call.rt", [al_nth(0, Args), V, Idx, [var, al_car(Bx)]], al_cdr(Bx));
+        false -> xa_air_h2l_emit_fresh("val", "call.rt", Args, S9)
+    end,
+    S10 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(al_car(Join), [al_car(Ret)], Src), al_cdr(Ret)),
+    xa_air_h2l_open_blk(al_car(Join), [[Dst, "val", nil]], nil, S10).
+
+%% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
+

@@ -204,7 +204,7 @@
 
 ;; 5. Hermetic Format, ALNDVD1 PK verification, Storage MVCC, Lock Contention & Fault Injection (M1 + M2).
 (def test-format-storage-faults () -> i64 (!io !fs !fs-ro !try)
-  (let* ((wh (cat "/tmp/alien-dw-6ad9f1d1/wh_" (str (sys-time-ns))))
+  (let* ((wh (cat "/tmp/alien_dw_test_wh_" (str (sys-time-ns))))
          (_ (sys-mkdir wh))
          (cr1 (exp.dw.storage/dw-create-table! wh "t_m1" (ev-schema) (exp.dw.format/LOCK-MODE-M1)))
          (cr2 (exp.dw.storage/dw-create-table! wh "t_m2" (ev-schema) (exp.dw.format/LOCK-MODE-M2)))
@@ -552,7 +552,177 @@
                 q5-null-ok q6-unsorted-rej bad-dec-enc-rej q6-pos-ok q6-oob-rej q9-rect-ok
                 q4-null-ok q10-bad-ty))))
 
-;; Run all M1a verification suites and exit 0 iff every suite passes.
+;; Helper testing affine nursery & old-space (>32 KiB) packed vector inline set/ref + cold negative-index paths!
+(def- test-packed-vec-loop ((n i64) (i i64) (iv !i64-vec) (i32v !i32-vec) (u8v !u8-vec)
+                            (f32v !f32-vec) (f64v !f64-vec)) -> bool
+  (if (fx>= i n)
+    ;; Exercise cold slow paths (negative index -1 with ELIDED-BOX unboxed f64 arithmetic!) + verify exact values!
+    (let* ((a (f64-vec-ref f64v 0))
+           (b (f32-vec-ref f32v 0))
+           ;; Elided-box (f64+ a 10.5) hitting COLD negative index -1 on BOTH f64-vec-set & f32-vec-set!
+           (f64v2 (f64-vec-set f64v -1 (f64+ a 10.5)))
+           (f32v2 (f32-vec-set f32v -1 (f64+ b 2.25)))
+           (i32v2 (i32-vec-set i32v -1 -2147483648))
+           (u8v2 (u8-vec-set u8v -1 255))
+           (iv2 (i64-vec-set iv -1 -576460752303423488))
+           (last (fx- n 1)))
+      (and (fx= (i64-vec-ref iv2 last) -576460752303423488)
+           (fx= (i32-vec-ref i32v2 last) -2147483648)
+           (fx= (i32-vec-ref i32v2 1) -12345)
+           (fx= (u8-vec-ref u8v2 last) 255)
+           (fx= (u8-vec-ref u8v2 1) 200)
+           (f64= (f64-vec-ref f64v2 last) 12.0)
+           (f64= (f32-vec-ref f32v2 last) 4.75)
+           (fx= (i32-vec-len i32v2) n)
+           (fx= (u8-vec-len u8v2) n)
+           (fx= (f32-vec-len f32v2) n)))
+    (let* (((iv1 !i64-vec) (i64-vec-set iv i (fx- i 5000)))
+           ((i32v1 !i32-vec) (i32-vec-set i32v i (if (fx= i 1) -12345 (fx- i 100))))
+           ((u8v1 !u8-vec) (u8-vec-set u8v i (if (fx= i 1) 200 (fxand i 255))))
+           ((f32v1 !f32-vec) (f32-vec-set f32v i (f64+ (f32-vec-ref f32v i) 2.5)))
+           ((f64v1 !f64-vec) (f64-vec-set f64v i (f64+ (f64-vec-ref f64v i) 1.5))))
+      (test-packed-vec-loop n (fx+ i 1) iv1 i32v1 u8v1 f32v1 f64v1))))
+
+;; ---------------------------------------------------------------------------
+;; 9. M1b Compiler Lowering (All 5 Packed Vecs, Old-Space, Cold Re-Box) & Engine Fallbacks
+;; ---------------------------------------------------------------------------
+(def- test-m1b-compiler-and-fallbacks () -> i64 (!io !actors !try)
+  (let* ((sbbf-t (exp.dw.schema/dw-sbbf-make-table))
+         (cfg (exp.dw.schema/dw-default-config))
+         ;; Test BOTH nursery (n=16, <32 KiB) AND old-space (n=10000, >32 KiB = 80 KiB!) packed vector inline ops!
+         (nurs-ok (test-packed-vec-loop 16 0 (i64-vec-make 16 0) (i32-vec-make 16 0)
+                                        (u8-vec-make 16 0) (f32-vec-make 16 0.0)
+                                        (exp.dw.schema/dw-make-f64-vec-mut 16 0.0)))
+         (old-ok (test-packed-vec-loop 10000 0 (i64-vec-make 10000 0) (i32-vec-make 10000 0)
+                                       (u8-vec-make 10000 0) (f32-vec-make 10000 0.0)
+                                       (exp.dw.schema/dw-make-f64-vec-mut 10000 0.0)))
+         ;; Cold error traps on out-of-range i32 & u8 values MUST still raise!
+         (i32-ovf-trapped (match (result/from-try (xa-try (lambda () -> i32-vec (i32-vec-set (i32-vec-make 4 0) 0 2147483648))))
+                            ((result/Err _) t) ((result/Ok _) nil)))
+         (u8-ovf-trapped (match (result/from-try (xa-try (lambda () -> u8-vec (u8-vec-set (u8-vec-make 4 0) 0 256))))
+                           ((result/Err _) t) ((result/Ok _) nil)))
+         ;; Fixnum passed to f64-vec-set / f32-vec-set hits cold path & converts cleanly!
+         (f64-fix-ok (f64= (f64-vec-ref (f64-vec-set (exp.dw.schema/dw-make-f64-vec-mut 4 0.0) 2 42) 2) 42.0))
+         ;; Sparse 64-bit keys (> 10^14 span) force Q3 & Q4 flat-HT fallbacks (T=1 == T=4 parity!).
+         (sp-sc (match (exp.dw.schema/dw-make-schema "sp"
+                         (exp.dw.schema/dw-pvec-from-list
+                           (list (exp.dw.schema/make-dwcoldef "ts" (exp.dw.schema/DwTsUs) nil)
+                                 (exp.dw.schema/make-dwcoldef "uid" (exp.dw.schema/DwI64) nil)
+                                 (exp.dw.schema/make-dwcoldef "amt" (exp.dw.schema/DwF64) nil)))
+                         (pvec-empty))
+                  ((result/Ok x) x) ((result/Err _) (error "sp-sc"))))
+         (sp-ev (exp.dw.column/dw-build-table-from-rows sbbf-t sp-sc
+                  (exp.dw.schema/dw-pvec-from-list
+                    (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 10) (exp.dw.schema/DwValI64 100000000000000) (exp.dw.schema/DwValF64 10.0)))
+                          (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 20) (exp.dw.schema/DwValI64 -200000000000000) (exp.dw.schema/DwValF64 30.0)))
+                          (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 30) (exp.dw.schema/DwValI64 100000000000000) (exp.dw.schema/DwValF64 25.0)))))
+                  0))
+         (sp-u-sc (match (exp.dw.schema/dw-make-schema "spu"
+                           (exp.dw.schema/dw-pvec-from-list
+                             (list (exp.dw.schema/make-dwcoldef "uid" (exp.dw.schema/DwI64) nil)
+                                   (exp.dw.schema/make-dwcoldef "seg" (exp.dw.schema/DwI32) nil)
+                                   (exp.dw.schema/make-dwcoldef "tier" (exp.dw.schema/DwI32) nil)))
+                           (pvec-empty))
+                    ((result/Ok x) x) ((result/Err _) (error "spu-sc"))))
+         (sp-u (exp.dw.column/dw-build-table-from-rows sbbf-t sp-u-sc
+                 (exp.dw.schema/dw-pvec-from-list
+                   (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 100000000000000) (exp.dw.schema/DwValI32 3) (exp.dw.schema/DwValI32 2)))
+                         (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 -200000000000000) (exp.dw.schema/DwValI32 5) (exp.dw.schema/DwValI32 3)))))
+                 0))
+         (q3-sp1 (exp.dw.exec_agg/dw-exec-radix-group-topn sbbf-t cfg sp-ev 1 2 2))
+         (q3-sp4 (exp.dw.exec_par/dw-par-q3-topn sbbf-t cfg sp-ev 1 2 2 4))
+         (q3-sp-ok (and (fx= (car (car q3-sp1)) 100000000000000) (f64= (cdr (car q3-sp1)) 35.0)
+                        (equal q3-sp1 q3-sp4)))
+         (q4-sp1 (exp.dw.exec_join/dw-exec-q4-star-join sbbf-t cfg sp-ev sp-u 0 1 2 0 1 2 2 0 8))
+         (q4-sp4 (exp.dw.exec_par/dw-par-q4-star-join sbbf-t cfg sp-ev sp-u 0 1 2 0 1 2 2 0 8 4))
+         (q4-sp-ok (and (fx= (i64-vec-ref (car q4-sp1) 3) 2) (f64= (f64-vec-ref (cdr q4-sp1) 3) 35.0)
+                        (fx= (i64-vec-ref (car q4-sp1) 5) 1) (f64= (f64-vec-ref (cdr q4-sp1) 5) 30.0)
+                        (fx= (i64-vec-ref (car q4-sp4) 3) 2) (f64= (f64-vec-ref (cdr q4-sp4) 3) 35.0)))
+         ;; Q9 extreme 60-bit unsorted_val (> 2^58) forces checked fallback without overflow!
+         (q9-big-sc (match (exp.dw.schema/dw-make-schema "q9b"
+                             (exp.dw.schema/dw-pvec-from-list
+                               (list (exp.dw.schema/make-dwcoldef "uv" (exp.dw.schema/DwI64) nil)
+                                     (exp.dw.schema/make-dwcoldef "r" (exp.dw.schema/DwI32) nil)
+                                     (exp.dw.schema/make-dwcoldef "c" (exp.dw.schema/DwI32) nil)
+                                     (exp.dw.schema/make-dwcoldef "m" (exp.dw.schema/DwF64) nil)))
+                             (pvec-empty))
+                      ((result/Ok x) x) ((result/Err _) (error "q9b"))))
+         (q9-big (exp.dw.column/dw-build-table-from-rows sbbf-t q9-big-sc
+                   (exp.dw.schema/dw-pvec-from-list
+                     (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 500000000000000000) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValI32 2) (exp.dw.schema/DwValF64 7.5)))
+                           (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 -500000000000000000) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValI32 2) (exp.dw.schema/DwValF64 9.5)))))
+                   0))
+         (q9-big-ok (match (exp.dw.exec_agg/dw-exec-q9-multi-nullable-group q9-big 0 1 2 3 0 4 16)
+                      ((result/Ok v) (and (fx= (i64-vec-ref (vec-ref v 0) 6) 1) (f64= (f64-vec-ref (vec-ref v 2) 6) 7.5)))
+                      ((result/Err _) nil)))
+         ;; Q1 TwoSum overflow fallback on [1e308, 1e308, -1e308, -1e308] + NaN total-order parity (vec == par)!
+         (q1-ovf-sc (match (exp.dw.schema/dw-make-schema "q1o"
+                             (exp.dw.schema/dw-pvec-from-list
+                               (list (exp.dw.schema/make-dwcoldef "ts" (exp.dw.schema/DwTsUs) nil)
+                                     (exp.dw.schema/make-dwcoldef "reg" (exp.dw.schema/DwI32) nil)
+                                     (exp.dw.schema/make-dwcoldef "amt" (exp.dw.schema/DwF64) nil)
+                                     (exp.dw.schema/make-dwcoldef "qty" (exp.dw.schema/DwI32) nil)))
+                             (pvec-empty))
+                      ((result/Ok x) x) ((result/Err _) (error "q1o"))))
+         (q1-ovf-dt (exp.dw.column/dw-build-table-from-rows sbbf-t q1-ovf-sc
+                      (exp.dw.schema/dw-pvec-from-list
+                        (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 10) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValF64 1e308) (exp.dw.schema/DwValI32 1)))
+                              (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 11) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValF64 1e308) (exp.dw.schema/DwValI32 1)))
+                              (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 12) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValF64 -1e308) (exp.dw.schema/DwValI32 1)))
+                              (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 13) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValF64 -1e308) (exp.dw.schema/DwValI32 1)))))
+                      0))
+         (q1-ovf-v (exp.dw.exec_agg/dw-exec-q1-vectorized q1-ovf-dt 0 1 2 3 0 100 1 -2e308))
+         (q1-ovf-p (exp.dw.exec_par/dw-par-q1 q1-ovf-dt 0 1 2 3 0 100 1 -2e308 2))
+         (q1-ovf-ok (and (fx= (vec-ref q1-ovf-v 0) 4) (fx= (vec-ref q1-ovf-p 0) 4)
+                         (equal (exp.dw.schema/dw-f64-canon-bits (vec-ref q1-ovf-v 1))
+                                (exp.dw.schema/dw-f64-canon-bits (vec-ref q1-ovf-p 1)))))
+         ;; M1 regression: NaN amount row MUST be included under total order in BOTH vec & par Q1!
+         (q1-nan-dt (exp.dw.column/dw-build-table-from-rows sbbf-t q1-ovf-sc
+                      (exp.dw.schema/dw-pvec-from-list
+                        (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 10) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValF64 15.0) (exp.dw.schema/DwValI32 2)))
+                              (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 11) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValF64 (f64/ 0.0 0.0)) (exp.dw.schema/DwValI32 3)))))
+                      0))
+         (q1-nan-v (exp.dw.exec_agg/dw-exec-q1-vectorized q1-nan-dt 0 1 2 3 0 100 1 10.0))
+         (q1-nan-p (exp.dw.exec_par/dw-par-q1 q1-nan-dt 0 1 2 3 0 100 1 10.0 2))
+         (q1-nan-ok (and (fx= (vec-ref q1-nan-v 0) 2) (fx= (vec-ref q1-nan-v 2) 5)
+                         (fx= (vec-ref q1-nan-p 0) 2) (fx= (vec-ref q1-nan-p 2) 5)
+                         (not (f64= (vec-ref q1-nan-v 1) (vec-ref q1-nan-v 1)))
+                         (not (f64= (vec-ref q1-nan-p 1) (vec-ref q1-nan-p 1)))))
+         ;; M2 regression: Q9 boundary thresh = +2^58, uv = -2^58 MUST NOT match!
+         (q9-bnd-dt (exp.dw.column/dw-build-table-from-rows sbbf-t q9-big-sc
+                      (exp.dw.schema/dw-pvec-from-list
+                        (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 -288230376151711744) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValI32 2) (exp.dw.schema/DwValF64 5.0)))
+                              (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 -288230376151711743) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValI32 2) (exp.dw.schema/DwValF64 5.0)))))
+                      0))
+         (q9-bnd-ok (and (match (exp.dw.exec_agg/dw-exec-q9-multi-nullable-group q9-bnd-dt 0 1 2 3 288230376151711744 4 16)
+                           ((result/Ok v) (fx= (i64-vec-ref (vec-ref v 0) 6) 0)) (_ nil))
+                         (match (exp.dw.exec_agg/dw-exec-q9-multi-nullable-group q9-bnd-dt 0 1 2 3 288230376151711743 4 16)
+                           ((result/Ok v) (fx= (i64-vec-ref (vec-ref v 0) 6) 0)) (_ nil))))
+         ;; H1 regression: parallel Q3 & Q4 with NULLs match serial T=1 identically!
+         (nq-sc (match (exp.dw.schema/dw-make-schema "nq"
+                         (exp.dw.schema/dw-pvec-from-list
+                           (list (exp.dw.schema/make-dwcoldef "ts" (exp.dw.schema/DwTsUs) t)
+                                 (exp.dw.schema/make-dwcoldef "uid" (exp.dw.schema/DwI64) t)
+                                 (exp.dw.schema/make-dwcoldef "amt" (exp.dw.schema/DwF64) t)))
+                         (pvec-empty))
+                  ((result/Ok x) x) ((result/Err _) (error "nq"))))
+         (nq-ev (exp.dw.column/dw-build-table-from-rows sbbf-t nq-sc
+                  (exp.dw.schema/dw-pvec-from-list
+                    (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 10) (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValF64 15.0)))
+                          (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 20) (exp.dw.schema/DwValNull) (exp.dw.schema/DwValF64 999.0)))
+                          (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 30) (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValNull)))))
+                  0))
+         (q3-null-ok (equal (exp.dw.exec_agg/dw-exec-radix-group-topn sbbf-t cfg nq-ev 1 2 5)
+                            (exp.dw.exec_par/dw-par-q3-topn sbbf-t cfg nq-ev 1 2 5 4)))
+         (q4-null-par (exp.dw.exec_par/dw-par-q4-star-join sbbf-t cfg nq-ev sp-u 0 1 2 0 1 2 2 0 8 4))
+         (q4-null-ser (exp.dw.exec_join/dw-exec-q4-star-join sbbf-t cfg nq-ev sp-u 0 1 2 0 1 2 2 0 8))
+         (q4-par-null-ok (and (fx= (i64-vec-ref (car q4-null-par) 3) (i64-vec-ref (car q4-null-ser) 3))
+                              (f64= (f64-vec-ref (cdr q4-null-par) 3) (f64-vec-ref (cdr q4-null-ser) 3)))))
+    (check "m1b-compiler-and-fallbacks"
+           (and nurs-ok old-ok i32-ovf-trapped u8-ovf-trapped f64-fix-ok
+                q3-sp-ok q4-sp-ok q9-big-ok q1-ovf-ok q1-nan-ok q9-bnd-ok q3-null-ok q4-par-null-ok))))
+
+;; Run all M1a+M1b verification suites and exit 0 iff every suite passes.
 (def main () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((p1 (test-sbbf-and-crc))
          (p2 (test-arithmetic))
@@ -562,6 +732,7 @@
          (p6 (test-cdc-fence-and-merge))
          (p7 (test-differential-and-gc64k))
          (p8 (test-adversarial-regressions))
-         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 p8)))))))))
-    (print "ALIEN-DW M1a TEST SUITE:" tot "/ 8 PASS")
-    (if (fx= tot 8) 0 1)))
+         (p9 (test-m1b-compiler-and-fallbacks))
+         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 p9))))))))))
+    (print "ALIEN-DW M1a+M1b TEST SUITE:" tot "/ 9 PASS")
+    (if (fx= tot 9) 0 1)))

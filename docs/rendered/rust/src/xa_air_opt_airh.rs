@@ -314,6 +314,9 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_b_f64_sqrt") ||
         (rtn == "rt_f64_box") ||
         (rtn == "rt_b_f64_vec_ref") ||
+        (rtn == "rt_b_f32_vec_ref") ||
+        (rtn == "rt_b_f32_vec_sum") ||
+        (rtn == "rt_b_f32_vec_dot") ||
         (rtn == "rt_b_f64_vec_sum") ||
         (rtn == "rt_b_f64_vec_dot") ||
         (rtn == "rt_ffi_read_f64")) {
@@ -344,6 +347,12 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_b_char_code_at") ||
         (rtn == "rt_b_map_len") ||
         (rtn == "rt_b_f64_vec_len") ||
+        (rtn == "rt_b_i64_vec_len") ||
+        (rtn == "rt_b_i32_vec_len") ||
+        (rtn == "rt_b_f32_vec_len") ||
+        (rtn == "rt_b_u8_vec_len") ||
+        (rtn == "rt_b_i32_vec_ref") ||
+        (rtn == "rt_b_u8_vec_ref") ||
         (rtn == "rt_b_len") ||
         (rtn == "rt_b_length") ||
         (rtn == "rt_b_string_find") ||
@@ -367,8 +376,32 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         "fix"
     } else if ((rtn == "rt_ffi_write_i64") || (rtn == "rt_ffi_write_u8") || (rtn == "rt_ffi_write_f64")) {
         vec!["tag", 7]
-    } else if (rtn == "rt_ffi_read_i64_vec") {
+    } else if ((rtn == "rt_ffi_read_i64_vec") ||
+        (rtn == "rt_b_i64_vec_make") ||
+        (rtn == "rt_b_i64_vec_from_list") ||
+        (rtn == "rt_b_i64_vec_set") ||
+        (rtn == "rt_fbip_i64_vec_set")) {
         vec!["kind", "i64-vec"]
+    } else if ((rtn == "rt_b_i32_vec_make") ||
+        (rtn == "rt_b_i32_vec_from_list") ||
+        (rtn == "rt_b_i32_vec_set") ||
+        (rtn == "rt_fbip_i32_vec_set") ||
+        (rtn == "rt_b_i32_vec_add")) {
+        vec!["kind", "i32-vec"]
+    } else if ((rtn == "rt_b_f32_vec_make") ||
+        (rtn == "rt_b_f32_vec_from_list") ||
+        (rtn == "rt_b_f32_vec_set") ||
+        (rtn == "rt_fbip_f32_vec_set") ||
+        (rtn == "rt_b_f32_vec_add") ||
+        (rtn == "rt_b_f32_vec_scale")) {
+        vec!["kind", "f32-vec"]
+    } else if ((rtn == "rt_b_u8_vec_make") ||
+        (rtn == "rt_b_u8_vec_from_list") ||
+        (rtn == "rt_b_u8_vec_set") ||
+        (rtn == "rt_fbip_u8_vec_set") ||
+        (rtn == "rt_b_u8_vec_copy_str") ||
+        (rtn == "rt_fbip_u8_vec_copy_str")) {
+        vec!["kind", "u8-vec"]
     } else if ((rtn == "rt_b_make_map") ||
         (rtn == "rt_b_map_put") ||
         (rtn == "rt_fbip_map_put") ||
