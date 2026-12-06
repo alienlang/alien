@@ -1385,26 +1385,29 @@
            stk cap memo mcap lr st))))
 
   ;; Unwinds explicit stack on match failure, honoring cuts, predicates, memoized failures, LR seeds, and find-all scan reuse.
+  ;; Reaching the bottom with rem < 0 (a literal's step charge overran max-steps) reports the step limit, not a mismatch.
   (def- vm-fail ((code i32-vec) (sets i32-vec) (inp str) (rlr i32-vec) (lits (vec str))
                  (pos i64) (sp i64) (clen i64) (rem i64)
                  (stk !i32-vec) (cap !i32-vec) (memo !i32-vec) (mcap !i32-vec)
                  (lr !i32-vec) (st !i32-vec)) -> VmOut
     (if (fx< sp 6)
-      (if (fx= (i32-vec-ref st (st-find-mode)) 0)
-        (vm-abort 1 pos rem cap mcap st)
-        (let ((next-p (fx+ (i32-vec-ref st (st-find-pos)) 1))
-              (base (i32-vec-ref st (st-find-base))))
-          (cond
-            ((fx> next-p (len inp))
-             (let ((used (syn/max-i64 1 (fx- (i32-vec-ref st (st-max-steps)) rem))))
-               (make-vmout 0 base cap mcap (i32-vec-set st (st-steps-used) (syn/min-i64 used 2147483647)))))
-            ((fx<= rem 1) (vm-abort 2 next-p 0 cap mcap st))
-            (t
-             (let* (((cap1 !i32-vec) (push-cap2! cap base next-p (i32-vec-ref st 16)))
-                    ((st1 !i32-vec) (i32-vec-set st (st-find-pos) next-p))
-                    ((st2 !i32-vec) (i32-vec-set st1 (st-lr-sp) 0))
-                    ((st3 !i32-vec) (i32-vec-set st2 (st-sup-depth) 0)))
-               (vm-loop code sets inp rlr lits 0 next-p 0 (fx+ base 2) (fx- rem 1) stk cap1 memo mcap lr st3))))))
+      (cond
+        ((fx< rem 0) (vm-abort 2 pos rem cap mcap st))
+        ((fx= (i32-vec-ref st (st-find-mode)) 0) (vm-abort 1 pos rem cap mcap st))
+        (t
+         (let ((next-p (fx+ (i32-vec-ref st (st-find-pos)) 1))
+               (base (i32-vec-ref st (st-find-base))))
+           (cond
+             ((fx> next-p (len inp))
+              (let ((used (syn/max-i64 1 (fx- (i32-vec-ref st (st-max-steps)) rem))))
+                (make-vmout 0 base cap mcap (i32-vec-set st (st-steps-used) (syn/min-i64 used 2147483647)))))
+             ((fx<= rem 1) (vm-abort 2 next-p 0 cap mcap st))
+             (t
+              (let* (((cap1 !i32-vec) (push-cap2! cap base next-p (i32-vec-ref st 16)))
+                     ((st1 !i32-vec) (i32-vec-set st (st-find-pos) next-p))
+                     ((st2 !i32-vec) (i32-vec-set st1 (st-lr-sp) 0))
+                     ((st3 !i32-vec) (i32-vec-set st2 (st-sup-depth) 0)))
+                (vm-loop code sets inp rlr lits 0 next-p 0 (fx+ base 2) (fx- rem 1) stk cap1 memo mcap lr st3)))))))
       (let* ((nsp (fx- sp 6)) (tag (i32-vec-ref stk nsp)))
         (cond
           ((fx<= tag 3)
