@@ -763,6 +763,7 @@
                                  "t_w9b_runtime_perf"
                                  "t_w9a_sched_chain"
                                  "t_r48_acr_pfold_tree_spawn_args"
+                                 "t_r52_acr_fut_reclaim"
                                  "t_hunt_acr_rt"))
              ;; Built with --strict-types: TLS/HTTPS, Wave-T7 interop, recv-match TCO, WS/Dist v2, and ACR lib regressions.
              (strict-fixtures (list "t21_acr_tls_https"
