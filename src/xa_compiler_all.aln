@@ -295894,7 +295894,9 @@ oF U2 ^ !oF0 xA8w
     (xa-sb-put "rt_acr_signal_sleeping_peer" nil)
     (xa-sb-put "rt_acr_wake_batch_on_worker" (list "i64"))
     (xa-sb-put "rt_acr_dio_stat_fd" (list "i64"))
-    (xa-sb-put "rt_acr_dio_detach_cstr" (list "i64" "i64"))))
+    (xa-sb-put "rt_acr_dio_detach_cstr" (list "i64" "i64"))
+    (xa-sb-put "rt_acr_pagesz" (list "i64"))
+    (xa-sb-put "rt_acr_madvise" (list "i64"))))
 
 ;; Verify reactor manifest validation, dual-arch (x86-64 & aarch64) Alien-S v2 lowering,
 ;; ASM root signatures, AArch64 ASM labels, bclo mappings, and privileged AIR verification.
