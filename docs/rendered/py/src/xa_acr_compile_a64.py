@@ -1215,7 +1215,7 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
             )
             rt_split = xa_rt_bss_split(
                 xa_append_fast(
-                    xa_be_a64_rt_data_for_opts_tgt(bclo_refs_f, None, apple_p),
+                    xa_be_a64_rt_data_for_opts_tgt(bclo_refs_f, None, td1, None),
                     xa_be_a64_rt_data_pal(apple_p)
                 ),
                 sym("lbl"),

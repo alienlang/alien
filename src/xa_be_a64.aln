@@ -964,7 +964,7 @@
     ;; Scalar FP fused multiply-subtract: (fmsub-{d,s} rd rn rm ra) computes ra - rn * rm.
     (fmsub-d (xa-be-a64-dproc3-word 524320768 a1 a2 a3 a4))
     (fmsub-s (xa-be-a64-dproc3-word 520126464 a1 a2 a3 a4))
-    ;; ARMv8.1 CRC32C: (crc32c{b,h,w,x} rd rn rm) computes crc32c(wn, wm/xm) -> wd.
+    ;; ARMv8.0 optional / ARMv8.1 mandatory CRC32C: (crc32c{b,h,w,x} rd rn rm) computes crc32c(wn, wm/xm) -> wd.
     (crc32cb (xa-be-a64-dproc2-word 448811008 a1 a2 a3))
     (crc32ch (xa-be-a64-dproc2-word 448812032 a1 a2 a3))
     (crc32cw (xa-be-a64-dproc2-word 448813056 a1 a2 a3))

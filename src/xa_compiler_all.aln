@@ -147287,7 +147287,7 @@ zE U2 ^ !zE0 #AA
     ;; Scalar FP fused multiply-subtract: (fmsub-{d,s} rd rn rm ra) computes ra - rn * rm.
     (fmsub-d (xa-be-a64-dproc3-word 524320768 a1 a2 a3 a4))
     (fmsub-s (xa-be-a64-dproc3-word 520126464 a1 a2 a3 a4))
-    ;; ARMv8.1 CRC32C: (crc32c{b,h,w,x} rd rn rm) computes crc32c(wn, wm/xm) -> wd.
+    ;; ARMv8.0 optional / ARMv8.1 mandatory CRC32C: (crc32c{b,h,w,x} rd rn rm) computes crc32c(wn, wm/xm) -> wd.
     (crc32cb (xa-be-a64-dproc2-word 448811008 a1 a2 a3))
     (crc32ch (xa-be-a64-dproc2-word 448812032 a1 a2 a3))
     (crc32cw (xa-be-a64-dproc2-word 448813056 a1 a2 a3))
@@ -158968,7 +158968,7 @@ zE U2 ^ !zE0 #AA
         acc))))
 
 ;; Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 17).
-(def- xa-be-a64-minos-major (v)
+(def xa-be-a64-minos-major (v)
   (cond
     ((null v) 17)
     ((numberp v) (if (fx> v 0) (fxshr v 16) 17))
@@ -167772,8 +167772,6 @@ zE U2 ^ !zE0 #AA
         (xa-be-a64-rt-cstr-data "a64_msg_bad_cli" "Invalid CLI option\n"))
       nil)))
 
-;; Emit the core RW runtime data layout: GC-scanned static root slots (`rt_static_roots_start..end`),
-;; symbol/actor/peer/unix-fd tables, thread-pool state, and CLI option globals.
 ;; Pack a list of 32-bit unsigned words into little-endian raw bytes (tail-recursive helper).
 (def- xa-be-a64-u32-list-bytes-loop (ws acc)
   (if (null ws)
@@ -167801,33 +167799,48 @@ zE U2 ^ !zE0 #AA
           2428436474 2756734187 3204031479 3329325298)
     nil))
 
-;; Emit AArch64 hardware feature flags, SHA-256 K64 table, and CPU-override env prefixes for target `apple-p`.
-(def- xa-be-a64-rt-data-hw-tail (apple-p)
-  (xa-append-fast
-    (list
-      (list 'lbl "rt_has_avx2_fma") (list 'u64 1)
-      (list 'lbl "rt_has_sha_ni") (list 'u64 (if apple-p 1 0))
-      (list 'lbl "rt_has_sse42") (list 'u64 (if apple-p 1 2))
-      (list 'align16)
-      (list 'lbl "a64_sha256_k64")
-      (list 'bytes (xa-be-a64-sha256-k64-bytes)))
-    (xa-append-fast
-      (xa-be-a64-rt-cstr-data "a64_env_crc32" "ALIEN_A64_CRC32=")
-      (xa-append-fast
-        (xa-be-a64-rt-cstr-data "a64_env_sha2" "ALIEN_A64_SHA2=")
-        (xa-be-a64-rt-cstr-data "a64_env_noshani" "ALIEN_NO_SHA_NI=")))))
+;; Return true when `tgt-desc` and `minos` statically guarantee optional ARMv8.0 / mandatory ARMv8.1 CRC32
+;; (macOS, iOS simulator, or iOS with `--minos >= 16`; iOS `< 16` includes A7/A8/A9 which lack CRC32).
+(def- xa-be-a64-static-crc32-p (tgt-desc minos)
+  (if (null tgt-desc)
+    nil
+    (let ((os (xa-tgt-os tgt-desc)))
+      (cond
+        ((or (equal os "darwin") (equal os "ios-sim")) t)
+        ((equal os "ios") (fx>= (xa-be-a64-minos-major minos) 16))
+        (t nil)))))
 
-;; Emit core RW runtime data layout parameterized by `apple-p` (Apple Silicon baseline guarantees CRC32 + SHA2).
-(def xa-be-a64-rt-data-globals-base-tgt (apple-p)
+;; Emit AArch64 hardware feature flags, SHA-256 K64 table, and Linux/Android CPU-override env prefixes for
+;; `tgt-desc` and `minos` (`rt_has_sha_ni=1` on Apple arm64; `rt_has_sse42=1` only when static CRC32 is guaranteed).
+(def- xa-be-a64-rt-data-hw-tail (tgt-desc minos)
+  (let ((apple-p (and (not (null tgt-desc)) (xa-tgt-apple-p tgt-desc)))
+        (crc32-p (xa-be-a64-static-crc32-p tgt-desc minos)))
+    (xa-append-fast
+      (list
+        (list 'lbl "rt_has_avx2_fma") (list 'u64 1)
+        (list 'lbl "rt_has_sha_ni") (list 'u64 (if apple-p 1 0))
+        (list 'lbl "rt_has_sse42") (list 'u64 (if crc32-p 1 2))
+        (list 'align16)
+        (list 'lbl "a64_sha256_k64")
+        (list 'bytes (xa-be-a64-sha256-k64-bytes)))
+      (xa-append-fast
+        (xa-be-a64-rt-cstr-data "a64_env_crc32" "ALIEN_A64_CRC32=")
+        (xa-append-fast
+          (xa-be-a64-rt-cstr-data "a64_env_sha2" "ALIEN_A64_SHA2=")
+          (xa-be-a64-rt-cstr-data "a64_env_noshani" "ALIEN_NO_SHA_NI="))))))
+
+;; Emit core RW runtime data layout parameterized by `tgt-desc` and `minos` for static Apple HW feature baselines.
+(def xa-be-a64-rt-data-globals-base-tgt (tgt-desc minos)
   (xa-append-fast
     (xa-be-a64-rt-data-globals-base-core)
-    (xa-be-a64-rt-data-hw-tail apple-p)))
+    (xa-be-a64-rt-data-hw-tail tgt-desc minos)))
 
 ;; Emit core RW runtime data layout with default Linux/Android conservative HW flags (probed at startup).
 (def xa-be-a64-rt-data-globals-base ()
-  (xa-be-a64-rt-data-globals-base-tgt nil))
+  (xa-be-a64-rt-data-globals-base-tgt nil nil))
 
-;; Emit core RW runtime data layout before the hardware feature tail.
+;; Emit the core RW runtime data layout: GC-scanned static root slots (`rt_static_roots_start..end`),
+;; symbol/actor/peer/unix-fd tables, thread-pool state, and CLI option globals.
 (def- xa-be-a64-rt-data-globals-base-core ()
   (list
     (list 'align8)
@@ -167963,8 +167976,8 @@ zE U2 ^ !zE0 #AA
     (xa-append-fast s1 (xa-append-fast hdr ents))))
 
 ;; Assemble all static runtime `.data` forms (core strings, empty string, globals, builtin closures, and JIT symtab)
-;; with `apple-p` selecting baseline Apple Silicon CRC32/SHA2 flags.
-(def xa-be-a64-rt-data-for-opts-tgt (bclo-refs jit-syms apple-p)
+;; with `tgt-desc` and `minos` selecting static Apple HW feature baselines.
+(def xa-be-a64-rt-data-for-opts-tgt (bclo-refs jit-syms tgt-desc minos)
   (let* ((bclo-data
            (if (null bclo-refs)
              nil
@@ -167994,12 +168007,12 @@ zE U2 ^ !zE0 #AA
       (xa-append-fast
         (xa-be-a64-rt-data-strs)
         (xa-append-fast
-          (xa-be-a64-rt-data-globals-base-tgt apple-p)
+          (xa-be-a64-rt-data-globals-base-tgt tgt-desc minos)
           (xa-append-fast bclo-data symtab-data))))))
 
 ;; Assemble all static runtime `.data` forms with default Linux/Android conservative HW flags.
 (def xa-be-a64-rt-data-for-opts (bclo-refs jit-syms)
-  (xa-be-a64-rt-data-for-opts-tgt bclo-refs jit-syms nil))
+  (xa-be-a64-rt-data-for-opts-tgt bclo-refs jit-syms nil nil))
 
 ;; Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
 ;; handle table, init error buffer) for relocatable AArch64 objects; the 8 KiB futex parking table only on Apple
@@ -170346,7 +170359,7 @@ zE U2 ^ !zE0 #AA
         (list 'lbl ".La_sha256_done")
         (list 'ret)))))
 
-;; Emit the frameless ARMv8.1 CRC32C leaf `rt_crc32c_hw(x0=seed_u32, x1=ptr, x2=len) -> x0=crc_u32`.
+;; Emit the frameless ARMv8.0 optional / ARMv8.1 mandatory CRC32C leaf `rt_crc32c_hw(x0=seed_u32, x1=ptr, x2=len) -> x0=crc_u32`.
 (def- xa-be-a64-tramp-crc32c-hw-ir ()
   (list
     (list 'lbl "rt_crc32c_hw")
@@ -170389,7 +170402,8 @@ zE U2 ^ !zE0 #AA
     (list 'ret)))
 
 ;; Emit `a64_env_prefix_val(x0=entry, x1=prefix) -> x0` (0 for '0', 1 for '1', -1 otherwise) and
-;; `a64_detect_cpu_features(x0=envp)` probing env overrides and Linux/Android `AT_HWCAP` CRC32/SHA2 bits.
+;; `a64_detect_cpu_features(x0=envp)` for Linux/Android executables: probes `AT_HWCAP` CRC32/SHA2 bits and
+;; honors `ALIEN_A64_CRC32=0/1`, `ALIEN_A64_SHA2=0/1` (gated by `AT_HWCAP`), and `ALIEN_NO_SHA_NI=1` (always wins).
 (def- xa-be-a64-tramp-cpu-detect-ir ()
   (list
     (list 'lbl "a64_env_prefix_val")
@@ -170424,6 +170438,7 @@ zE U2 ^ !zE0 #AA
     (list 'mov-rr 4 0)
     (list 'movn 5 0 0)
     (list 'movn 6 0 0)
+    (list 'movz 9 0 0)
     (list 'mov-rr 7 30)
     (list 'lbl ".La_cpu_env_lp")
     (list 'ldr-x 8 4 0)
@@ -170452,7 +170467,7 @@ zE U2 ^ !zE0 #AA
     (list 'bl "a64_env_prefix_val")
     (list 'cmp-i 0 1)
     (list 'bcond "ne" ".La_cpu_env_lp")
-    (list 'movz 6 0 0)
+    (list 'movz 9 1 0)
     (list 'b ".La_cpu_env_lp")
     (list 'lbl ".La_cpu_auxv")
     (list 'movz 8 0 0)
@@ -170466,21 +170481,21 @@ zE U2 ^ !zE0 #AA
     (list 'mov-rr 8 1)
     (list 'b ".La_cpu_aux_lp")
     (list 'lbl ".La_cpu_apply")
-    (list 'tbnz 5 63 ".La_cpu_crc_hw")
-    (list 'b ".La_cpu_crc_st")
-    (list 'lbl ".La_cpu_crc_hw")
+    (list 'cmp-i 5 2)
+    (list 'bcond "eq" ".La_cpu_crc_st")
     (list 'movz 5 2 0)
     (list 'tbz 8 7 ".La_cpu_crc_st")
     (list 'movz 5 1 0)
     (list 'lbl ".La_cpu_crc_st")
     (list 'adr-lbl 16 "rt_has_sse42")
     (list 'str-x 5 16 0)
-    (list 'tbnz 6 63 ".La_cpu_sha_hw")
-    (list 'b ".La_cpu_sha_st")
-    (list 'lbl ".La_cpu_sha_hw")
-    (list 'movz 6 0 0)
-    (list 'tbz 8 6 ".La_cpu_sha_st")
+    (list 'cbnz 9 ".La_cpu_sha_off")
+    (list 'cbz 6 ".La_cpu_sha_st")
+    (list 'tbz 8 6 ".La_cpu_sha_off")
     (list 'movz 6 1 0)
+    (list 'b ".La_cpu_sha_st")
+    (list 'lbl ".La_cpu_sha_off")
+    (list 'movz 6 0 0)
     (list 'lbl ".La_cpu_sha_st")
     (list 'adr-lbl 16 "rt_has_sha_ni")
     (list 'str-x 6 16 0)
@@ -244186,7 +244201,7 @@ zE U2 ^ !zE0 #AA
 
 ;; Compile AArch64 user/runtime IR and validate label/extern invariants, returning (code data bss-sz gdefs bss-lbls)
 ;; so `lmod`, `cmod`, `u-irs`, and `rt-irs` become unreachable before object assembly and serialization.
-(def xa-obj-a64-build-ir (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes)
+(def xa-obj-a64-build-ir (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes)
   (let* ((apple-p (xa-tgt-apple-p tgt-desc))
          (bclo-tbl (xa-air-rt-bclo-table))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0))
@@ -244245,8 +244260,8 @@ zE U2 ^ !zE0 #AA
          (udata (if sa-p (xa-append-fast udata0 (xa-obj-a64-sa-anchor-data)) udata0))
          (rt-data-pal (xa-be-a64-rt-data-pal apple-p))
          (jit-syms (xa-obj-a64-jit-syms uses-jit-p rt-lbl-map tramp-ir rt-irs
-                     (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs nil apple-p) rt-data-pal)))
-         (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs jit-syms apple-p) rt-data-pal)
+                     (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs nil tgt-desc minos) rt-data-pal)))
+         (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs jit-syms tgt-desc minos) rt-data-pal)
                      'lbl
                      'zeros))
          (data-all (xa-append-fast (car rt-split) udata))
@@ -244274,7 +244289,7 @@ zE U2 ^ !zE0 #AA
 ;; Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 (def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc nursery-bytes)
   (let ((bundle (xa-obj-a64-build-bundle
-                  (xa-obj-a64-build-ir cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes)
+                  (xa-obj-a64-build-ir cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes)
                   lib-p lib-pfx minos sdk exts tgt-desc)))
     (if (xa-tgt-apple-p tgt-desc)
       (xa-obj-macho-emit bundle)
@@ -276632,7 +276647,7 @@ zE U2 ^ !zE0 #AA
                                     init-ir)
                               nil))
                   ;; PAL globals (perm slabs, --lib lifecycle, Apple futex table) as in xa-obj-finish-a64.
-                  (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs-f nil apple-p)
+                  (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs-f nil td1 nil)
                                                (xa-be-a64-rt-data-pal apple-p))
                               'lbl 'zeros))
                   (data-split (xa-acr-uring-split-data data-norm))

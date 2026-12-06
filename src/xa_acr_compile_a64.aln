@@ -1004,7 +1004,7 @@
                                     init-ir)
                               nil))
                   ;; PAL globals (perm slabs, --lib lifecycle, Apple futex table) as in xa-obj-finish-a64.
-                  (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs-f nil apple-p)
+                  (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs-f nil td1 nil)
                                                (xa-be-a64-rt-data-pal apple-p))
                               'lbl 'zeros))
                   (data-split (xa-acr-uring-split-data data-norm))
