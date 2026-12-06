@@ -1949,7 +1949,7 @@ typedef struct {
     int32_t *assign;
     uint8_t *codes; /* n x M */
     _Atomic int64_t next;
-    _Atomic int oom;
+    _Atomic int oom, range;
 } RtAnnEncodeCtx;
 
 static void rt_ann_encode_worker(void *vctx, int tid, int nthreads) {
@@ -1978,6 +1978,7 @@ static void rt_ann_encode_worker(void *vctx, int tid, int nthreads) {
                 }
                 for (; j < d; ++j) rq[j] = xi[j] - ce[j];
             }
+            if (!rt_ann_check_finite(res, 8 * d)) goto overflow;
             for (int64_t m = 0; m < M; ++m) {
                 int32_t c8[8];
                 rt_ann_best_centroid_q8(res + m * ds, d, ix->cb_t16 + m * RT_ANN_PQ_KSUB * ds,
@@ -1993,6 +1994,7 @@ static void rt_ann_encode_worker(void *vctx, int tid, int nthreads) {
             if (ix->type != RT_ANN_IVF_PQ) continue;
             const float *ce = ix->centroids + (int64_t)a * d;
             for (int64_t j = 0; j < d; ++j) res[j] = xi[j] - ce[j];
+            if (!rt_ann_check_finite(res, d)) goto overflow;
             for (int64_t m = 0; m < M; ++m) {
                 int32_t code = rt_ann_best_centroid(res + m * ds, ix->cb_t16 + m * RT_ANN_PQ_KSUB * ds, ds,
                                                     RT_ANN_PQ_KSUB, RT_ANN_L2, NULL);
@@ -2000,6 +2002,11 @@ static void rt_ann_encode_worker(void *vctx, int tid, int nthreads) {
             }
         }
     }
+    free(res);
+    return;
+overflow:
+    /* Finite inputs and centroids can still produce an unrepresentable residual. */
+    atomic_store_explicit(&c->range, 1, memory_order_relaxed);
     free(res);
 }
 
@@ -2064,9 +2071,12 @@ static bool rt_ann_add(RtState *st, RtAnnIndex *ix, const float *x, int64_t n, c
     ec.ix = ix; ec.x = x; ec.n = n; ec.assign = assign; ec.codes = codes;
     atomic_store_explicit(&ec.next, 0, memory_order_relaxed);
     atomic_store_explicit(&ec.oom, 0, memory_order_relaxed);
+    atomic_store_explicit(&ec.range, 0, memory_order_relaxed);
     rt_pool_run(&st->pool, n >= 64 ? rt_ann_threads(st) : 1, rt_ann_encode_worker, &ec);
-    if (atomic_load(&ec.oom)) {
+    if (atomic_load(&ec.oom) || atomic_load(&ec.range)) {
         free(assign); free(codes);
+        if (atomic_load(&ec.range))
+            return rt_ann_err(errcode, errbuf, errsz, "ERR_RANGE", "IVF-PQ append residual overflow");
         return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in ANN_ADD encode");
     }
     /* Reserve every touched list first so a failure leaves the index unchanged. */

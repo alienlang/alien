@@ -161,6 +161,25 @@
     "cannot write import-receipt.json")
   (check "failed receipt leaves no bundle or temp" (and (null (sys-lstat out)) (not (stage-present-p (sys-readdir dir))))))
 
+;; Pins the exact f32 result of composing a rank-one DCN cross layer at import time.
+(def- cross-rounding-test! ((root str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((raw (st (json/encode (map
+                 "sparse.0" (map "dtype" "F32" "shape" (vec 1 1) "data_offsets" (vec 0 4))
+                 "dense.cross.0.u" (map "dtype" "F32" "shape" (vec 2 1) "data_offsets" (vec 4 12))
+                 "dense.cross.0.v" (map "dtype" "F32" "shape" (vec 1 2) "data_offsets" (vec 12 20))
+                 "dense.cross.0.b" (map "dtype" "F32" "shape" (vec 2) "data_offsets" (vec 20 28))
+                 "dense.head.w" (map "dtype" "F32" "shape" (vec 1 2) "data_offsets" (vec 28 36))
+                 "dense.head.b" (map "dtype" "F32" "shape" (vec 1) "data_offsets" (vec 36 40))))
+                 (cat (bytes-u32 0) (bytes-u32 1065353217) (bytes-u32 0) (bytes-u32 1069547520)
+                      (sx/repeat (bytes-u32 0) 6))))
+         (ck (checked "cross rounding fixture" (pt/parse-safetensors raw)))
+         (out (sh/path-join root "cross-rounding")))
+    (checked "import small DCN" (pt/import-bundle! ck 'dcnv2 "fp32" out nil))
+    (let* ((shard (checked "read cross shard" (pt/read-checkpoint! (sh/path-join out "weights-2.safetensors"))))
+           (sl (pt/pttensor-data (get (pt/ptcheckpoint-tensors shard) "dense.cross.0.w"))))
+      (check "(1 + 2^-23) x 1.5 rounds to even, not toward zero"
+             (fx= (bytes-u32-at (slice-to-string sl) 0) 1069547522)))))
+
 ;; Exercises read/import failures independently of Python, torch, the CLI build, and the daemon.
 (def- native-in-temp! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((root (sh/abs-path dir)) (out (sh/path-join root "bundle")) (shard (sh/path-join root "good.safetensors"))
@@ -172,6 +191,7 @@
     (oversized-header-test! (sh/path-join root "oversized.safetensors"))
     (invalid-indexes! root shard)
     (nonfinite-imports! out)
+    (cross-rounding-test! root)
     (rejects-with "EBC rejects a missing final row" (pt/import-bundle! ck 'dlrm "fp32" out hints) "do not cover")
     (rejects-with "non-DLRM quantization fails explicitly" (pt/import-bundle! ck 'mmoe "int4" out nil) "only for DLRM")
     (stage-failure-tests! ck root out)))
