@@ -1,3 +1,11 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-db-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-db-icon.svg">
+    <img src="assets/alien-db-icon.svg" alt="AlienDB icon" width="44">
+  </picture>
+</p>
+
 # AlienDB: Native Embedded & Distributed Database for Alien (`exp.db`)
 
 - **Status**: Draft v2.3 (Unanimously Approved across Opus, Codex/Sol, and Neon)
