@@ -1699,12 +1699,29 @@
        (cli-dispatch (h2clistate-with-streams cs (del (h2clistate-streams cs) sid))))
       (t (h2clistate-with-queue cs (cli-queue-remove (h2clistate-queue cs) sid nil)))))
 
-  ;; Register a PING waiter; a payload already outstanding (live or stale) or more than 64
-  ;; outstanding pings are refused so ACKs always correlate with exactly one waiter.
+  ;; Find the payload key of the oldest stale (timed-out, reply-to=nil) PING entry, or nil if none.
+  (def- cli-oldest-stale-ping ((pings (map str H2PingWait)) (ks (list str))
+                               (best-k (? str)) (best-tok i64)) -> (? str)
+    (if (null ks)
+      best-k
+      (let* ((k (car ks))
+             (w (get pings k))
+             (tok (h2pingwait-token w)))
+        (if (and (null (h2pingwait-reply-to w)) (or (null best-k) (fx< tok best-tok)))
+          (cli-oldest-stale-ping pings (cdr ks) k tok)
+          (cli-oldest-stale-ping pings (cdr ks) best-k best-tok)))))
+
+  ;; Register a PING waiter; refuses any payload already in the 64-slot table (live or stale) to
+  ;; prevent ACK aliasing, and refuses when all 64 slots hold live waiters. When full for a distinct
+  ;; fresh payload, evicts the oldest stale timed-out entry so transient timeouts cannot wedge PINGs.
   (def- cli-on-ping-req ((cs H2CliState) (reply-to (pid H2ClientReply)) (opaque8 str)) -> H2CliState !actors
-    (let ((pings (h2clistate-pings cs))
-          (cself (self))
-          (tok (h2clistate-ping-seq cs)))
+    (let* ((pings0 (h2clistate-pings cs))
+           (cself (self))
+           (tok (h2clistate-ping-seq cs))
+           (evict (if (and (not (has pings0 opaque8)) (fx>= (len pings0) 64))
+                    (cli-oldest-stale-ping pings0 (map-keys pings0) nil 0)
+                    nil))
+           (pings (if (null evict) pings0 (del pings0 evict))))
       (if (or (has pings opaque8) (fx>= (len pings) 64))
         (progn
           (send reply-to (H2PingStarted cself -1))
@@ -1884,8 +1901,9 @@
     t)
 
   ;; Send an HTTP/2 PING with an 8-byte opaque payload and wait up to timeout-ms for its ACK; returns
-  ;; nil on timeout (the waiter is then marked stale), when the same payload is still outstanding, or
-  ;; when 64 pings are already outstanding.
+  ;; nil on timeout (the waiter is marked stale), when the same payload is still present in the 64-slot
+  ;; table (live or stale), or when 64 live pings are already outstanding. Callers should use distinct
+  ;; payloads when keepalives may time out.
   (def acr-h2-ping ((client H2Client) (opaque8 str) (timeout-ms i64)) -> (? str) !actors
     (if (not (fx= (len opaque8) 8))
       nil
