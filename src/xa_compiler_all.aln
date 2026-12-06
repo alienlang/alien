@@ -229168,7 +229168,8 @@ hE U2 ^ !hE0 xA8w
       (cond
         ((null (pairp x)) (xa-mod-uses-loop rem acc))
         ((xa-str-in hn "quote" "__xa_vec_lit") (xa-mod-uses-loop rem acc))
-        ((equal hn "quasiquote") (xa-mod-uses-loop (xa-mod-uses-unquotes (list x) bnd rem) acc))
+        ((equal hn "quasiquote")
+         (xa-mod-uses-loop (xa-mod-uses-push (xa-chk-push-qq-unq-raw (list (cons (xa-list-nth-safe x 1) 0)) nil) bnd rem) acc))
         ((xa-str-in hn "let" "let*" "par-let")
          (xa-mod-uses-loop (xa-mod-uses-let x hn bnd rem) acc))
         ((xa-str-in hn "lambda" "bind" "mv-let")
@@ -229207,19 +229208,6 @@ hE U2 ^ !hE0 xA8w
     (xa-mod-uses-let-inits (cdr bs) seq
       (if seq (xa-mod-uses-bind-one (xa-mod-uses-bind-name (car bs)) bnd) bnd)
       (xa-mod-uses-push (xa-list-tail-safe (car bs) 1) bnd stk))))
-
-;; Pushes the unquoted expressions of a quasiquote template: only they become code.
-(def xa-mod-uses-unquotes (stk bnd acc)
-  (if (null stk)
-    acc
-    (let* ((x (car stk))
-           (rem (cdr stk))
-           (hn (if (pairp x) (xa-mpm-head x) "")))
-      (cond
-        ((null (pairp x)) (xa-mod-uses-unquotes rem bnd acc))
-        ((xa-str-in hn "unquote" "unquote-splicing")
-         (xa-mod-uses-unquotes rem bnd (xa-mod-uses-push (xa-list-tail-safe x 1) bnd acc)))
-        (t (xa-mod-uses-unquotes (cons (car x) (cons (cdr x) rem)) bnd acc))))))
 
 ;; Pushes the steps of a `->>` / `->` chain: a bare symbol step names the function the chain calls.
 (def xa-mod-uses-steps (xs bnd stk)
