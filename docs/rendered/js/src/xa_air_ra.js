@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 183 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 191 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -888,7 +888,7 @@ function xaAirRaVecHasP(v, x) {
 /**
  * Constructs a target register descriptor with pre-indexed class maps and combined unprotected pools, plus the
  * register numbering the linear scan works in (slots 23..27: index -> name vector, name -> index map, caller-saved
- * mask, and the nine candidate pools as index lists with their masks, see xa-air-ra-lx-cand-code).
+ * mask, and the ten candidate pools as index lists with their masks, see xa-air-ra-lx-cand-code).
  */
 /** @param {string} name @param {XaAirRaRegList} root @param {XaAirRaRegList} rawsave @param {XaAirRaRegList} scratch @param {XaAirRaRegList} fp @param {XaAirRaRegList} fpsave @param {XaAirRaRegList} pinned @param {XaAirRaRegList} reserved @param {bigint} stackAlign @param {XaAirRaRegList} args @param {XaAirRaRegList} rets @returns {readonly unknown[]} */
 function xaAirRaMkTarget(name, root, rawsave, scratch, fp, fpsave, pinned, reserved, stackAlign, args, rets) {
@@ -908,7 +908,8 @@ function xaAirRaMkTarget(name, root, rawsave, scratch, fp, fpsave, pinned, reser
     xaAppendFast(xaAppendFast(scratch, rawsave), root),
     fpsave,
     xaAppendFast(fp, fpsave),
-    fp
+    fp,
+    xaAppendFast(root, scratch)
   ];
   const ipools = xaAirRaTgtIdxPools(pools, idxM, null);
   return [
@@ -1074,13 +1075,13 @@ function xaAirRaTgtCallerMask(tgt) {
   return al_vec_ref(tgt, 25n);
 }
 
-/** Accessor for the nine candidate pools as register index lists (see xa-air-ra-lx-cand-code for the numbering). */
+/** Accessor for the ten candidate pools as register index lists (see xa-air-ra-lx-cand-code for the numbering). */
 /** @param {readonly unknown[]} tgt @returns {readonly unknown[]} */
 function xaAirRaTgtIdxPoolsVec(tgt) {
   return al_vec_ref(tgt, 26n);
 }
 
-/** Accessor for the fixnum masks of the nine candidate pools. */
+/** Accessor for the fixnum masks of the ten candidate pools. */
 /** @param {readonly unknown[]} tgt @returns {readonly unknown[]} */
 function xaAirRaTgtPoolMaskVec(tgt) {
   return al_vec_ref(tgt, 27n);
@@ -2752,6 +2753,113 @@ function xaAirRaRpoOrderCv(mfn, coldV) {
     const reachRpo = tail(res0);
     const allRpo = xaAirRaRpoUnreachedLoop(1n, nblks, blks, coldV, heads, head(res0), reachRpo);
     return allRpo;
+  }
+}
+
+/** Fills `pv[b]` with the position of block `b` in the order `ord` (from position `k`); ids outside `pv` are skipped. */
+// local
+/** @param {bigint} k @param {bigint[]} pv @unique pv: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirRaLdPosFill(ord, k, pv) {
+  if ((ord === null)) {
+    return pv;
+  } else {
+    const b = head(ord);
+    return xaAirRaLdPosFill(tail(ord), al_wrap((k + 1n)), (((b >= 0n) && (b < al_len(pv))) ? i64VecSet(pv, b, k) : pv));
+  }
+}
+
+/** Conses the retreating edges `(h . b)` of block `b` (position `bp`) to its successors `succs` onto `acc`. */
+function xaAirRaLdEdgesSuccs(succs, b, bp, posv, n, acc) {
+  if ((succs === null)) {
+    return acc;
+  } else {
+    const s = head(succs);
+    return xaAirRaLdEdgesSuccs(tail(succs), b, bp, posv, n, (
+      ((s >= 0n) && (s < n) && (al_vec_ref(posv, s) >= 0n) && (al_vec_ref(posv, s) <= bp))
+        ? cons(cons(s, b), acc)
+        : acc
+    ));
+  }
+}
+
+/** Retreating edges `(header . latch)` of the blocks of `ord`, consed onto `acc`. */
+function xaAirRaLdEdges(ord, blks, posv, n, acc) {
+  if ((ord === null)) {
+    return acc;
+  } else {
+    const b = head(ord);
+    return xaAirRaLdEdges(tail(ord), blks, posv, n, xaAirRaLdEdgesSuccs(al_vec_ref(al_vec_ref(blks, b), 5n), b, al_vec_ref(posv, b), posv, n, acc));
+  }
+}
+
+/** Conses the predecessor entries `pv[base + k]` for `k` in [k, e) (xa-air-ra-liv-preds-pv) onto `stk`. */
+function xaAirRaLdPreds(pv, base, k, e, stk) {
+  if ((k >= e)) {
+    return stk;
+  } else {
+    return xaAirRaLdPreds(pv, base, al_wrap((k + 1n)), e, cons(al_vec_ref(pv, al_wrap((base + k))), stk));
+  }
+}
+
+/**
+ * Natural-loop walk of header `h` (position `hp`) over the vector `dm` (`dm[b]`: depth, `dm[n + b]`: the last
+ * header walk that reached b, plus one): pops `stk`, and a block first reached in this walk, not above h in the
+ * order, gains one depth level and, unless it is h, pushes its predecessors (table `pv`).
+ */
+// local
+/** @param {bigint} h @param {bigint} hp @param {bigint} n @param {bigint[]} dm @unique dm: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirRaLdWalk(stk, h, hp, posv, pv, n, dm) {
+  if ((stk === null)) {
+    return dm;
+  } else {
+    const b = head(stk);
+    if (((al_vec_ref(dm, al_wrap((n + b))) === al_wrap((h + 1n))) || (al_vec_ref(posv, b) < hp))) {
+      return xaAirRaLdWalk(tail(stk), h, hp, posv, pv, n, dm);
+    } else {
+      const d = al_vec_ref(dm, b);
+      return xaAirRaLdWalk((
+        (b === h)
+          ? tail(stk)
+          : xaAirRaLdPreds(pv, al_wrap((2n * n)), xaAirRaLpStart(pv, b), al_vec_ref(pv, b), tail(stk))
+      ), h, hp, posv, pv, n, i64VecSet(i64VecSet(dm, al_wrap((n + b)), al_wrap((h + 1n))), b, al_wrap((d + 1n))));
+    }
+  }
+}
+
+/** The leading latches of header `h` in the header-sorted edges `hl`, consed onto `acc`: `(latches . rest)`. */
+function xaAirRaLdLatches(hl, h, acc) {
+  if ((pairp(hl) && (head(head(hl)) === h))) {
+    return xaAirRaLdLatches(tail(hl), h, cons(tail(head(hl)), acc));
+  } else {
+    return cons(acc, hl);
+  }
+}
+
+/** One natural-loop walk per header of the header-sorted retreating edges `hl`, started from its latches. */
+// local
+/** @param {bigint} n @param {bigint[]} dm @unique dm: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirRaLdGroups(hl, posv, pv, n, dm) {
+  if ((hl === null)) {
+    return dm;
+  } else {
+    const h = head(head(hl));
+    const g = xaAirRaLdLatches(hl, h, [h]);
+    return xaAirRaLdGroups(tail(g), posv, pv, n, xaAirRaLdWalk(head(g), h, al_vec_ref(posv, h), posv, pv, n, dm));
+  }
+}
+
+/**
+ * Natural-loop nesting depth of every block of `blks` laid out in `ord`: an i64-vec whose slot b is block b's depth
+ * (the slots past the block count are walk scratch), or nil when the order has no retreating edge (no loop).
+ */
+function xaAirRaLoopDepths(ord, blks) {
+  const n = al_len(blks);
+  const posv = xaAirRaLdPosFill(ord, 0n, new Array(al_idx(n)).fill(-1n));
+  const hl = xaAirRaLdEdges(ord, blks, posv, n, null);
+  if ((hl === null)) {
+    return null;
+  } else {
+    return xaAirRaLdGroups(xaAirRaSortCar(hl), posv, xaAirRaLivPredsPv(blks, n), n, new Array(al_idx(al_wrap((2n * n)))).fill(0n));
   }
 }
 
