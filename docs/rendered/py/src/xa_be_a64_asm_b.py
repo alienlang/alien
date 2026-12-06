@@ -1933,7 +1933,9 @@ def xa_be_a64_peep_aligned8_lbl_p(lbl):
                         return (al_bool(al_num_eq(n, 15)) and al_equal(lbl, "rt_tcp_conn_cnt"))
                     elif al_equal(__xar_case_k_2, 117):
                         __xar_case_k_3 = n
-                        if al_equal(__xar_case_k_3, 13):
+                        if al_equal(__xar_case_k_3, 12):
+                            return al_equal(lbl, "rt_uring_tab")
+                        elif al_equal(__xar_case_k_3, 13):
                             return al_equal(lbl, "rt_ux_fd_lock")
                         elif al_equal(__xar_case_k_3, 14):
                             return al_equal(lbl, "rt_unix_fd_tab")

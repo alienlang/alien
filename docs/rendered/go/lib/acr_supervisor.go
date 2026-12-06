@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 37 fns, 1 structs | 24 effectful]
+// [Alien pure view (go) | 40 fns, 1 structs | 27 effectful]
 // effects: spawn=2
 package acr_supervisor
 
@@ -116,7 +116,17 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_supervisor
 
-// export: link, unlink, trap-exit, exit-actor, start-supervisor, start-supervisor-opts, acr-child-spec, start-supervisor-typed, start-supervisor-typed-opts, childspec, suppid, supnotice, supctl
+// export: link, unlink, trap-exit, exit-actor, start-supervisor, start-supervisor-opts, acr-child-spec, start-supervisor-typed, start-supervisor-typed-opts, childspec, suppid, supnotice, supctl, supstrategy
+
+// Closed set of restart strategies; sup-check-strategy narrows a caller's sym into it, so the
+// supervisor loop dispatches with an exhaustive case and an unknown strategy never reaches it.
+type SupStrategy = AlSym /* 'one-for-one | 'one-for-all | 'rest-for-one */
+
+// Validated restart budget: max-restarts in the intensity window is never negative.
+type SupRestarts = int64 /* refine n: (>= n 0) */
+
+// Validated intensity window length in seconds (or nanoseconds once scaled): always at least 1.
+type SupWindow = int64 /* refine n: (>= n 1) */
 
 // Supervised child handle: the supervisor itself only ever sends the 'start gate symbol to a child
 // (links, monitors, and exit signals carry no mailbox message), so children are (pid sym) handles.
@@ -466,14 +476,18 @@ func supPruneTs(tsList []int64, now int64, windowNs int64, acc []int64) []int64 
 	}
 }
 
-// Validate supervision restart strategy symbol, aborting on unsupported strategy names.
+// Narrow a caller-supplied strategy symbol into SupStrategy, aborting on unsupported strategy names.
 // local
-func supCheckStrategy(strategy AlSym) AlSym {
-	if (alEq(strategy, alSym("one-for-one")) ||
-		alEq(strategy, alSym("one-for-all")) ||
-		alEq(strategy, alSym("rest-for-one"))) {
-		return strategy
-	} else {
+func supCheckStrategy(strategy AlSym) SupStrategy {
+	__xar_case_k := strategy
+	switch __xar_case_k {
+	case alSym("one-for-one"):
+		return alSym("one-for-one")
+	case alSym("one-for-all"):
+		return alSym("one-for-all")
+	case alSym("rest-for-one"):
+		return alSym("rest-for-one")
+	default:
 		panic(alCat("supervisor: unsupported strategy: ", alStr(strategy)))
 	}
 }
@@ -491,11 +505,67 @@ func supSendNotice(parent any, tag any, fields ...any) any {
 	return []any{alSym("send"), parent, []any{alSym("cons"), tag, cells(cells, reverse(fields), nil)}}
 }
 
+// one-for-one: respawn only the crashed entry in place and report child-restarted to the parent.
+// local
+// !caps: (!actors !e)
+func supRestartOne[I any, R any](parent AlPid[SupNotice], entry ChildEntry[I, R], prefixRev []ChildEntry[I, R], suffix []ChildEntry[I, R], recentCount int64) []ChildEntry[I, R] {
+	spec := alAt(entry, 2)
+	newPid := supSpawnChild(spec)
+	nextChildren := supRevAppend(prefixRev, alCons([]any{newPid, alAt(entry, 1), spec}, suffix))
+	supSendNotice(
+		parent,
+		alSym("child-restarted"),
+		alAt(entry, 1),
+		alAt(entry, 0),
+		newPid,
+		recentCount,
+	)
+	return nextChildren
+}
+
+// one-for-all: kill every surviving sibling (newest first), respawn all children in spec order,
+// and report children-restarted with the fresh child summary.
+// local
+// !caps: (!actors !e)
+func supRestartAll[I any, R any](parent AlPid[SupNotice], children []ChildEntry[I, R], entry ChildEntry[I, R], prefixRev []ChildEntry[I, R], suffix []ChildEntry[I, R], recentCount int64) []ChildEntry[I, R] {
+	supKillAll(supRevAppend(suffix, prefixRev))
+	nextChildren := supRespawnAll(children, nil)
+	supSendNotice(
+		parent,
+		alSym("children-restarted"),
+		alSym("one-for-all"),
+		alAt(entry, 1),
+		alAt(entry, 0),
+		supChildSummary(nextChildren, nil),
+		recentCount,
+	)
+	return nextChildren
+}
+
+// rest-for-one: kill the siblings started after the crashed child (newest first), respawn the crashed
+// child and those siblings in spec order, and report children-restarted with the fresh child summary.
+// local
+// !caps: (!actors !e)
+func supRestartRest[I any, R any](parent AlPid[SupNotice], entry ChildEntry[I, R], prefixRev []ChildEntry[I, R], suffix []ChildEntry[I, R], recentCount int64) []ChildEntry[I, R] {
+	supKillAll(reverse(suffix))
+	nextChildren := supRevAppend(prefixRev, supRespawnAll(alCons(entry, suffix), nil))
+	supSendNotice(
+		parent,
+		alSym("children-restarted"),
+		alSym("rest-for-one"),
+		alAt(entry, 1),
+		alAt(entry, 0),
+		supChildSummary(nextChildren, nil),
+		recentCount,
+	)
+	return nextChildren
+}
+
 // Main supervisor event loop supporting one-for-one, one-for-all, rest-for-one, and sliding restart intensity.
 // Parent notices are consed so every element checks against the typed SupNotice handle protocol.
 // local
 // !caps: (!io !actors !e)
-func supLoop[I any, R any](parent AlPid[SupNotice], strategy AlSym, children []ChildEntry[I, R], restartTs []int64, maxRestarts int64, windowNs int64) AlSym {
+func supLoop[I any, R any](parent AlPid[SupNotice], strategy SupStrategy, children []ChildEntry[I, R], restartTs []int64, maxRestarts SupRestarts, windowNs SupWindow) AlSym {
 	msg := recv()
 	if alEq(msg, alSym("stop")) {
 		supKillAll(reverse(children))
@@ -539,28 +609,27 @@ func supLoop[I any, R any](parent AlPid[SupNotice], strategy AlSym, children []C
 							supKillAll(supRevAppend(suffix, prefixRev))
 							supSendNotice(parent, alSym("sup-max-restarts"), cid, childPid, alWrap((recentCount - 1)))
 							return alSym("max-restarts")
-						} else if (alEq(strategy, alSym("one-for-all")) || alEq(strategy, alSym("rest-for-one"))) {
-							wholeP := alEq(strategy, alSym("one-for-all"))
-							victims := func() any { if alTruthy(wholeP) { return supRevAppend(suffix, prefixRev) }; return reverse(suffix) }()
-							_kill := supKillAll(victims)
-							nextChildren := func() any { if alTruthy(wholeP) { return supRespawnAll(children, nil) }; return supRevAppend(prefixRev, supRespawnAll(alCons(entry, suffix), nil)) }()
-							supSendNotice(
-								parent,
-								alSym("children-restarted"),
-								strategy,
-								cid,
-								childPid,
-								supChildSummary(nextChildren, nil),
-								recentCount,
-							)
-							return supLoop(parent, strategy, nextChildren, recent, maxRestarts, windowNs)
 						} else {
-							spec := alAt(entry, 2)
-							newPid := supSpawnChild(spec)
-							newEntry := []any{newPid, cid, spec}
-							nextChildren := supRevAppend(prefixRev, alCons(newEntry, suffix))
-							supSendNotice(parent, alSym("child-restarted"), cid, childPid, newPid, recentCount)
-							return supLoop(parent, strategy, nextChildren, recent, maxRestarts, windowNs)
+							return supLoop(
+								parent,
+								strategy,
+								func() any {
+									__xar_case_k := strategy
+									switch __xar_case_k {
+									case alSym("one-for-one"):
+										return supRestartOne(parent, entry, prefixRev, suffix, recentCount)
+									case alSym("one-for-all"):
+										return supRestartAll(parent, children, entry, prefixRev, suffix, recentCount)
+									case alSym("rest-for-one"):
+										return supRestartRest(parent, entry, prefixRev, suffix, recentCount)
+									default:
+										return nil
+									}
+								}(),
+								recent,
+								maxRestarts,
+								windowNs,
+							)
 						}
 					}
 				}
@@ -594,7 +663,7 @@ func supLoop[I any, R any](parent AlPid[SupNotice], strategy AlSym, children []C
 // children, notifies parent, and loops.
 // local
 // !caps: (!io !actors !e)
-func supEntry[I any, R any](parent AlPid[SupNotice], strategy AlSym, childSpecs []ChildSpec[I, R], maxRestarts int64, maxSeconds int64) AlSym {
+func supEntry[I any, R any](parent AlPid[SupNotice], strategy SupStrategy, childSpecs []ChildSpec[I, R], maxRestarts SupRestarts, maxSeconds SupWindow) AlSym {
 	trapExit(true)
 	winSec := func() any {
 		if (maxSeconds < 1) {
@@ -614,7 +683,7 @@ func supEntry[I any, R any](parent AlPid[SupNotice], strategy AlSym, childSpecs 
 // Spawn the supervisor actor itself, which owns starting and restarting the given specs.
 // local
 // !caps: (!io !actors !e)
-func supStart[I any, R any](parent AlPid[SupNotice], strategy AlSym, childSpecs []ChildSpec[I, R], maxRestarts int64, maxSeconds int64) AlPid[SupCtl] {
+func supStart[I any, R any](parent AlPid[SupNotice], strategy SupStrategy, childSpecs []ChildSpec[I, R], maxRestarts SupRestarts, maxSeconds SupWindow) AlPid[SupCtl] {
 	return spawn(
 		func() any {
 			return supEntry(parent, strategy, childSpecs, maxRestarts, maxSeconds)
@@ -710,7 +779,7 @@ func legacyChildSpecs[E any, I any, R any](specs []E, acc []LegacySpec[I, R]) []
 // typed specs.
 // local
 // !caps: (!io !actors !dyn)
-func supStartLegacy[E any](parent AlPid[SupNotice], strategy AlSym, childSpecs []E, maxRestarts int64, maxSeconds int64) AlPid[SupCtl] {
+func supStartLegacy[E any](parent AlPid[SupNotice], strategy SupStrategy, childSpecs []E, maxRestarts int64, maxSeconds int64) AlPid[SupCtl] {
 	supCheckIntensity(maxRestarts, maxSeconds)
 	supValidateSpecs(childSpecs, nil)
 	return supStart(parent, strategy, legacyChildSpecs(childSpecs, nil), maxRestarts, maxSeconds)

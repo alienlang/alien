@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 83 fns, 8 structs | 27 effectful]
+// [Alien pure view (rust) | 86 fns, 8 structs | 29 effectful]
 // effects: spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -18,21 +18,36 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_swim {
-    // export: swimconfig, swimmember, swimrumor, swimmsg, swimreply, swimpid, swimstate, swimping, swimack, swimpingreq, swimindirectping, swimindirectack, swimgossip, swimjoinhello, make-swimconfig, make-swimrumor, swimmember-id, swimmember-node-pid, swimmember-status, swimmember-incarnation, swimmember-since-ns, swim-default-config, swim-start, swim-start-opts, swim-join, swim-members, swim-alive-members, swim-gossip-state, swim-get-state, swim-inject-suspect, swim-crash-node, swim-stop, swim-incarnation-max, swim-dead-cap, swim-relay-cap, swim-dead-retention-ns, swim-state-new, swim-state-handle, swim-state-tick, swim-state-members, swim-state-member, swim-state-incarnation, swim-state-probe-phase, swim-state-probe-target, swim-state-probe-seq, swim-state-relay-count, swim-state-next-tick-ns
+    // export: swimconfig, swimmember, swimrumor, swimmsg, swimreply, swimpid, swimstate, swimstatus, swimphase, swimping, swimack, swimpingreq, swimindirectping, swimindirectack, swimgossip, swimjoinhello, make-swimconfig, make-swimrumor, swimmember-id, swimmember-node-pid, swimmember-status, swimmember-incarnation, swimmember-since-ns, swim-default-config, swim-start, swim-start-opts, swim-join, swim-members, swim-alive-members, swim-gossip-state, swim-get-state, swim-inject-suspect, swim-crash-node, swim-stop, swim-incarnation-max, swim-dead-cap, swim-relay-cap, swim-dead-retention-ns, swim-state-new, swim-state-handle, swim-state-tick, swim-state-members, swim-state-member, swim-state-incarnation, swim-state-probe-phase, swim-state-probe-target, swim-state-probe-seq, swim-state-relay-count, swim-state-next-tick-ns
 
     use acr_crdt as crdt;
 
+    /// Membership state of one node; a closed union so member dispatch is exhaustive and typo-proof.
+    pub type SwimStatus = Symbol /* 'alive | 'suspect | 'dead */;
+
+    /// Failure-detector probe phase: no probe in flight, awaiting a direct ACK, or awaiting an indirect ACK.
+    pub type SwimPhase = Symbol /* 'idle | 'direct | 'indirect */;
+
+    /// Positive protocol timing in milliseconds (a zero period or timeout would spin the detector).
+    pub type SwimMs = i64 /* refine ms: (> ms 0) */;
+
+    /// Non-negative peer count for indirect-probe helpers and gossip fanout.
+    pub type SwimFanout = i64 /* refine k: (>= k 0) */;
+
+    /// Admissible incarnation number in [0, 2^60 - 1] (see swim-incarnation-max).
+    pub type SwimInc = i64 /* refine n: (and (>= n 0) (<= n 1152921504606846975)) */;
+
     /// Tunable SWIM failure-detector and gossip protocol timings (milliseconds and fanout counts).
     pub struct SwimConfig {
-        pub period_ms: i64,
-        pub ack_timeout_ms: i64,
-        pub indirect_timeout_ms: i64,
-        pub suspect_timeout_ms: i64,
-        pub indirect_k: i64,
-        pub gossip_fanout: i64,
+        pub period_ms: SwimMs,
+        pub ack_timeout_ms: SwimMs,
+        pub indirect_timeout_ms: SwimMs,
+        pub suspect_timeout_ms: SwimMs,
+        pub indirect_k: SwimFanout,
+        pub gossip_fanout: SwimFanout,
     }
 
-    pub fn make_swimconfig(period_ms: i64, ack_timeout_ms: i64, indirect_timeout_ms: i64, suspect_timeout_ms: i64, indirect_k: i64, gossip_fanout: i64) -> SwimConfig {
+    pub fn make_swimconfig(period_ms: SwimMs, ack_timeout_ms: SwimMs, indirect_timeout_ms: SwimMs, suspect_timeout_ms: SwimMs, indirect_k: SwimFanout, gossip_fanout: SwimFanout) -> SwimConfig {
         SwimConfig { period_ms, ack_timeout_ms, indirect_timeout_ms, suspect_timeout_ms, indirect_k, gossip_fanout }
     }
 
@@ -40,12 +55,12 @@ pub mod acr_swim {
     pub struct SwimMember {
         pub id: String,
         pub node_pid: Pid<SwimMsg>,
-        pub status: Symbol,
-        pub incarnation: i64,
+        pub status: SwimStatus,
+        pub incarnation: SwimInc,
         pub since_ns: i64,
     }
 
-    pub fn make_swimmember(id: String, node_pid: Pid<SwimMsg>, status: Symbol, incarnation: i64, since_ns: i64) -> SwimMember {
+    pub fn make_swimmember(id: String, node_pid: Pid<SwimMsg>, status: SwimStatus, incarnation: SwimInc, since_ns: i64) -> SwimMember {
         SwimMember { id, node_pid, status, incarnation, since_ns }
     }
 
@@ -61,16 +76,16 @@ pub mod acr_swim {
         SwimRumor { id, node_pid, status, incarnation }
     }
 
-    /// Active failure-detector probe tracking (phase is 'idle, 'direct, or 'indirect).
+    /// Active failure-detector probe tracking for the current probe phase.
     pub struct SwimProbe {
-        pub phase: Symbol,
+        pub phase: SwimPhase,
         pub seq: i64,
         pub target_id: String,
         pub target_pid: Option<Pid<SwimMsg>>,
         pub deadline_ns: i64,
     }
 
-    pub fn make_swimprobe(phase: Symbol, seq: i64, target_id: String, target_pid: Option<Pid<SwimMsg>>, deadline_ns: i64) -> SwimProbe {
+    pub fn make_swimprobe(phase: SwimPhase, seq: i64, target_id: String, target_pid: Option<Pid<SwimMsg>>, deadline_ns: i64) -> SwimProbe {
         SwimProbe { phase, seq, target_id, target_pid, deadline_ns }
     }
 
@@ -270,17 +285,33 @@ pub mod acr_swim {
         }
     }
 
-    /// Map SWIM member status symbol to precedence rank (alive < suspect < dead), -1 if unknown.
+    /// Narrow a wire rumor status into SwimStatus, or nil for an unknown status (such rumors are ignored).
     // local
-    fn status_rank(st: Symbol) -> i64 {
-        if al_eq(st, sym("dead")) {
-            2
-        } else if al_eq(st, sym("suspect")) {
-            1
-        } else if al_eq(st, sym("alive")) {
-            0
+    fn rumor_status(st: Symbol) -> Option<SwimStatus> {
+        let __xar_case_k = st;
+        if __xar_case_k == sym("alive") {
+            sym("alive")
+        } else if __xar_case_k == sym("suspect") {
+            sym("suspect")
+        } else if __xar_case_k == sym("dead") {
+            sym("dead")
         } else {
-            -1
+            None
+        }
+    }
+
+    /// Precedence rank of a member status (alive < suspect < dead) for equal-incarnation merges.
+    // local
+    fn status_rank(st: SwimStatus) -> i64 {
+        let __xar_case_k = st;
+        if __xar_case_k == sym("alive") {
+            0
+        } else if __xar_case_k == sym("suspect") {
+            1
+        } else if __xar_case_k == sym("dead") {
+            2
+        } else {
+            unreachable!("non-exhaustive case")
         }
     }
 
@@ -498,14 +529,23 @@ pub mod acr_swim {
     // local
     // !caps: !actors
     fn apply_rumor(st: SwimState, r: SwimRumor, now: i64) -> SwimState {
+        let rst = rumor_status(swimrumor_status(r));
+        let rinc = swimrumor_incarnation(r);
+        if (rst.is_none() || (rinc < 0) || (rinc > swim_incarnation_max())) {
+            st
+        } else {
+            apply_known_rumor(st, r, rst, rinc, now)
+        }
+    }
+
+    /// Merge a rumor whose status and incarnation were already validated by apply-rumor.
+    // local
+    // !caps: !actors
+    fn apply_known_rumor(st: SwimState, r: SwimRumor, rst: SwimStatus, rinc: SwimInc, now: i64) -> SwimState {
         let my_id = swimstate_id(st);
         let rid = swimrumor_id(r);
         let rpid = swimrumor_node_pid(r);
-        let rst = swimrumor_status(r);
-        let rinc = swimrumor_incarnation(r);
-        if ((rinc < 0) || (rinc > swim_incarnation_max()) || (status_rank(rst) < 0)) {
-            st
-        } else if (rid == my_id) {
+        if (rid == my_id) {
             if ((!(al_eq(rst, sym("alive")))) &&
                 (rinc >= swimstate_incarnation(st)) &&
                 (rinc < swim_incarnation_max())) {
@@ -690,38 +730,55 @@ pub mod acr_swim {
         }
     }
 
+    /// Escalate an expired direct probe to ping-req via up to indirect-k alive helpers, or suspect the
+    /// target at once when no helper (or no target pid) is available.
+    // local
+    // !caps: !actors
+    fn escalate_direct_probe(st: SwimState, pr: SwimProbe, now: i64) -> SwimState {
+        let tid = swimprobe_target_id(pr);
+        let tpid = swimprobe_target_pid(pr);
+        let cfg = swimstate_cfg(st);
+        let helpers = collect_peers_loop(map_keys(swimstate_members(st)), swimstate_members(st), swimstate_id(st), tid, true, None);
+        let picked = pick_k_members(helpers, swimconfig_indirect_k(cfg), swimstate_rng(st), None);
+        let chosen = head(picked);
+        if (chosen.is_none() || tpid.is_none()) {
+            with_probe(mark_suspect(st, tid, now), idle_probe())
+        } else {
+            send_to_members(chosen, acr_swim::SwimMsg::SwimPingReq(swimprobe_seq(pr), tid, tpid, swimstate_me(st), state_rumors(st)));
+            with_rng(with_probe(st, make_swimprobe(
+                sym("indirect"),
+                swimprobe_seq(pr),
+                tid,
+                tpid,
+                al_wrap((now + ms_to_ns(swimconfig_indirect_timeout_ms(cfg))))
+            )), tail(picked))
+        }
+    }
+
     /// Handle expired direct or indirect probe timers; an expired probe is always cleared, even when the
     /// target is already SUSPECT, DEAD, or retired, so failure detection can never stall.
     // local
     // !caps: !actors
     fn check_probe_timeout(st: SwimState, now: i64) -> SwimState {
         let pr = swimstate_probe(st);
-        let ph = swimprobe_phase(pr);
-        if al_eq(ph, sym("idle")) {
+        let pending = (now < swimprobe_deadline_ns(pr));
+        let __xar_case_k = swimprobe_phase(pr);
+        if __xar_case_k == sym("idle") {
             st
-        } else if (now < swimprobe_deadline_ns(pr)) {
-            st
-        } else if al_eq(ph, sym("direct")) {
-            let tid = swimprobe_target_id(pr);
-            let tpid = swimprobe_target_pid(pr);
-            let cfg = swimstate_cfg(st);
-            let helpers = collect_peers_loop(map_keys(swimstate_members(st)), swimstate_members(st), swimstate_id(st), tid, true, None);
-            let picked = pick_k_members(helpers, swimconfig_indirect_k(cfg), swimstate_rng(st), None);
-            let chosen = head(picked);
-            if (chosen.is_none() || tpid.is_none()) {
-                with_probe(mark_suspect(st, tid, now), idle_probe())
+        } else if __xar_case_k == sym("direct") {
+            if al_truthy(&(pending)) {
+                st
             } else {
-                send_to_members(chosen, acr_swim::SwimMsg::SwimPingReq(swimprobe_seq(pr), tid, tpid, swimstate_me(st), state_rumors(st)));
-                with_rng(with_probe(st, make_swimprobe(
-                    sym("indirect"),
-                    swimprobe_seq(pr),
-                    tid,
-                    tpid,
-                    al_wrap((now + ms_to_ns(swimconfig_indirect_timeout_ms(cfg))))
-                )), tail(picked))
+                escalate_direct_probe(st, pr, now)
+            }
+        } else if __xar_case_k == sym("indirect") {
+            if al_truthy(&(pending)) {
+                st
+            } else {
+                with_probe(mark_suspect(st, swimprobe_target_id(pr), now), idle_probe())
             }
         } else {
-            with_probe(mark_suspect(st, swimprobe_target_id(pr), now), idle_probe())
+            unreachable!("non-exhaustive case")
         }
     }
 
@@ -1042,7 +1099,7 @@ pub mod acr_swim {
     }
 
     /// Phase of the active probe in st ('idle, 'direct, or 'indirect).
-    pub fn swim_state_probe_phase(st: SwimState) -> Symbol {
+    pub fn swim_state_probe_phase(st: SwimState) -> SwimPhase {
         swimprobe_phase(swimstate_probe(st))
     }
 

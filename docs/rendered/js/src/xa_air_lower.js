@@ -3156,6 +3156,14 @@ function xaAirLRtBuiltinHi(hn) {
     return [4n, 4n, "rt_b_uring_batch_pwrite_sync", "fs-rw"];
   } else if (al_equal(hn, "uring-batch-pread-u8")) {
     return [3n, 3n, "rt_b_uring_batch_pread_u8", "fs-ro"];
+  } else if (al_equal(hn, "uring-open")) {
+    return [1n, 1n, "rt_b_uring_open", "fs-ro"];
+  } else if (al_equal(hn, "uring-close")) {
+    return [1n, 1n, "rt_b_uring_close", "fs-ro"];
+  } else if (al_equal(hn, "uring-ring-pwrite-sync")) {
+    return [5n, 5n, "rt_b_uring_ring_pwrite_sync", "fs-rw"];
+  } else if (al_equal(hn, "uring-ring-pread-u8")) {
+    return [4n, 4n, "rt_b_uring_ring_pread_u8", "fs-ro"];
   } else {
     return null;
   }

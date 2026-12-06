@@ -1,9 +1,10 @@
-// [Alien pure view (ts) | 114 fns, 14 structs | 56 effectful]
+// [Alien pure view (ts) | 115 fns, 14 structs | 56 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -54,7 +55,10 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 export namespace acr_raft {
-  // export: raftcommand, raftlogentry, raftnodestate, raftcluster, make-raftlogentry, make-raftnodestate, raftlogentry-term, raftlogentry-index, raftlogentry-cmd, raftnodestate-id, raftnodestate-term, raftnodestate-role, raftnodestate-voted-for, raftnodestate-log, raftnodestate-last-index, raftnodestate-last-term, raftnodestate-commit-index, raftnodestate-last-applied, raftnodestate-snapshot-index, raftnodestate-snapshot-term, raftnodestate-snapshot-kv, raftnodestate-kv, raftnodestate-next-index, raftnodestate-match-index, raftnodestate-alive, raft-majority, raft-log-up-to-date, raft-term-at, raft-log-length, raft-log-entries, raft-make-node, raft-request-vote, raft-handle-vote-reply, raft-become-leader, raft-client-append, raft-append-entries, raft-handle-append-reply, raft-advance-commit, raft-install-snapshot, raft-handle-snapshot-reply, raft-compact-log, raft-apply-committed, raft-read-ready, raft-cluster-start, raft-kv-put, raft-kv-get, raft-kv-del, raft-kv-cas, raft-kv-put-on, raft-kv-get-on, raft-kv-del-on, raft-kv-cas-on, raft-partition, raft-heal, raft-kill-node, raft-restart-node, raft-set-chaos, raft-chaos-stats, raft-leader, raft-await-leader, raft-node-state, raft-snapshot, raft-cluster-stop
+  // export: raftcommand, raftlogentry, raftnodestate, raftcluster, raftrole, make-raftlogentry, make-raftnodestate, raftlogentry-term, raftlogentry-index, raftlogentry-cmd, raftnodestate-id, raftnodestate-term, raftnodestate-role, raftnodestate-voted-for, raftnodestate-log, raftnodestate-last-index, raftnodestate-last-term, raftnodestate-commit-index, raftnodestate-last-applied, raftnodestate-snapshot-index, raftnodestate-snapshot-term, raftnodestate-snapshot-kv, raftnodestate-kv, raftnodestate-next-index, raftnodestate-match-index, raftnodestate-alive, raft-role-of, raft-majority, raft-log-up-to-date, raft-term-at, raft-log-length, raft-log-entries, raft-make-node, raft-request-vote, raft-handle-vote-reply, raft-become-leader, raft-client-append, raft-append-entries, raft-handle-append-reply, raft-advance-commit, raft-install-snapshot, raft-handle-snapshot-reply, raft-compact-log, raft-apply-committed, raft-read-ready, raft-cluster-start, raft-kv-put, raft-kv-get, raft-kv-del, raft-kv-cas, raft-kv-put-on, raft-kv-get-on, raft-kv-del-on, raft-kv-cas-on, raft-partition, raft-heal, raft-kill-node, raft-restart-node, raft-set-chaos, raft-chaos-stats, raft-leader, raft-await-leader, raft-node-state, raft-snapshot, raft-cluster-stop
+
+  /** Raft server role (section 5.1); a closed union so role dispatch is exhaustive and typo-proof. */
+  export type RaftRole = "follower" | "candidate" | "leader";
 
   /** Fixed-shape command tuple storing tag, key, expected/current value, and replacement value. */
   export type RaftCommand = [string, string, string, string];
@@ -73,7 +77,7 @@ export namespace acr_raft {
   export interface RaftNodeState {
     readonly id: bigint;
     readonly term: bigint;
-    readonly role: string;
+    readonly role: RaftRole;
     readonly votedFor: bigint | null;
     readonly log: ReadonlyMap<bigint, RaftLogEntry>;
     readonly lastIndex: bigint;
@@ -133,10 +137,10 @@ export namespace acr_raft {
   export function TickStop(): RaftTickMsg { return { tag: "TickStop" }; }
 
   /** Messages accepted by the transport router (peer RPC forwarding, discovery, and test controls). */
-  export type RaftRouterMsg = { tag: "RouterAttach"; nodes: ReadonlyMap<bigint, Pid<RaftNodeMsg>> } | { tag: "RouterRpc"; from: bigint; to: bigint; rpc: RaftRpc } | { tag: "RouterRole"; id: bigint; term: bigint; role: string } | { tag: "RouterNewRef"; replyTo: Pid<RaftReplyMsg> } | { tag: "RouterClient"; replyTo: Pid<RaftReplyMsg>; ref: bigint; target: bigint; req: RaftClientReq } | { tag: "RouterInspect"; replyTo: Pid<RaftReplyMsg>; ref: bigint; id: bigint } | { tag: "RouterLeader"; replyTo: Pid<RaftReplyMsg>; ref: bigint } | { tag: "RouterPartition"; replyTo: Pid<RaftReplyMsg>; ref: bigint; groupA: readonly bigint[]; groupB: readonly bigint[] } | { tag: "RouterHeal"; replyTo: Pid<RaftReplyMsg>; ref: bigint } | { tag: "RouterAlive"; replyTo: Pid<RaftReplyMsg>; ref: bigint; id: bigint; alive: boolean } | { tag: "RouterSnapshot"; replyTo: Pid<RaftReplyMsg>; ref: bigint } | { tag: "RouterChaos"; replyTo: Pid<RaftReplyMsg>; ref: bigint; dropEvery: bigint; dupEvery: bigint; reorderEvery: bigint } | { tag: "RouterStats"; replyTo: Pid<RaftReplyMsg>; ref: bigint } | { tag: "RouterStop"; replyTo: Pid<RaftReplyMsg>; ref: bigint };
+  export type RaftRouterMsg = { tag: "RouterAttach"; nodes: ReadonlyMap<bigint, Pid<RaftNodeMsg>> } | { tag: "RouterRpc"; from: bigint; to: bigint; rpc: RaftRpc } | { tag: "RouterRole"; id: bigint; term: bigint; role: RaftRole } | { tag: "RouterNewRef"; replyTo: Pid<RaftReplyMsg> } | { tag: "RouterClient"; replyTo: Pid<RaftReplyMsg>; ref: bigint; target: bigint; req: RaftClientReq } | { tag: "RouterInspect"; replyTo: Pid<RaftReplyMsg>; ref: bigint; id: bigint } | { tag: "RouterLeader"; replyTo: Pid<RaftReplyMsg>; ref: bigint } | { tag: "RouterPartition"; replyTo: Pid<RaftReplyMsg>; ref: bigint; groupA: readonly bigint[]; groupB: readonly bigint[] } | { tag: "RouterHeal"; replyTo: Pid<RaftReplyMsg>; ref: bigint } | { tag: "RouterAlive"; replyTo: Pid<RaftReplyMsg>; ref: bigint; id: bigint; alive: boolean } | { tag: "RouterSnapshot"; replyTo: Pid<RaftReplyMsg>; ref: bigint } | { tag: "RouterChaos"; replyTo: Pid<RaftReplyMsg>; ref: bigint; dropEvery: bigint; dupEvery: bigint; reorderEvery: bigint } | { tag: "RouterStats"; replyTo: Pid<RaftReplyMsg>; ref: bigint } | { tag: "RouterStop"; replyTo: Pid<RaftReplyMsg>; ref: bigint };
   export function RouterAttach(nodes: ReadonlyMap<bigint, Pid<RaftNodeMsg>>): RaftRouterMsg { return { tag: "RouterAttach", nodes }; }
   export function RouterRpc(from: bigint, to: bigint, rpc: RaftRpc): RaftRouterMsg { return { tag: "RouterRpc", from, to, rpc }; }
-  export function RouterRole(id: bigint, term: bigint, role: string): RaftRouterMsg { return { tag: "RouterRole", id, term, role }; }
+  export function RouterRole(id: bigint, term: bigint, role: RaftRole): RaftRouterMsg { return { tag: "RouterRole", id, term, role }; }
   export function RouterNewRef(replyTo: Pid<RaftReplyMsg>): RaftRouterMsg { return { tag: "RouterNewRef", replyTo }; }
   export function RouterClient(replyTo: Pid<RaftReplyMsg>, ref: bigint, target: bigint, req: RaftClientReq): RaftRouterMsg { return { tag: "RouterClient", replyTo, ref, target, req }; }
   export function RouterInspect(replyTo: Pid<RaftReplyMsg>, ref: bigint, id: bigint): RaftRouterMsg { return { tag: "RouterInspect", replyTo, ref, id }; }
@@ -193,7 +197,7 @@ export namespace acr_raft {
     readonly groups: ReadonlyMap<bigint, bigint>;
     readonly alive: ReadonlyMap<bigint, boolean>;
     readonly terms: ReadonlyMap<bigint, bigint>;
-    readonly roles: ReadonlyMap<bigint, string>;
+    readonly roles: ReadonlyMap<bigint, RaftRole>;
     readonly cachedLeader: bigint;
     readonly nextRef: bigint;
     readonly dropEvery: bigint;
@@ -390,8 +394,37 @@ export namespace acr_raft {
     }
   }
 
-  /** Build a replica from a chronological entry list (unit tests); kv is rebuilt by applying commits. */
-  export function raftMakeNode(id: bigint, term: bigint, role: string, votedFor: bigint | null, entries: readonly RaftLogEntry[], commitIndex: bigint, snapIdx: bigint, snapTerm: bigint): RaftNodeState {
+  /**
+   * Narrow a caller-supplied role symbol into RaftRole (e.g. before make-raftnodestate), aborting on an
+   * unknown role.
+   */
+  export function raftRoleOf(role: string): RaftRole {
+    switch (role) {
+      case sym("follower"):
+      {
+        return sym("follower");
+      }
+      case sym("candidate"):
+      {
+        return sym("candidate");
+      }
+      case sym("leader"):
+      {
+        return sym("leader");
+      }
+      default:
+      {
+        throw new Error(("raft: unknown role: " + al_str(role)));
+      }
+    }
+  }
+
+  /**
+   * Build a replica from a chronological entry list (unit tests); kv is rebuilt by applying commits.
+   * role stays a plain sym for existing callers and is narrowed (unknown roles abort) here.
+   */
+  export function raftMakeNode(id: bigint, term: bigint, role0: string, votedFor: bigint | null, entries: readonly RaftLogEntry[], commitIndex: bigint, snapIdx: bigint, snapTerm: bigint): RaftNodeState {
+    const role = raftRoleOf(role0);
     const last = listLastEntry(entries);
     const lastIndex = ((last === null) ? snapIdx : raftlogentryIndex(last));
     const lastTerm = ((last === null) ? snapTerm : raftlogentryTerm(last));
@@ -1378,12 +1411,23 @@ export namespace acr_raft {
   function nodeTick(rt: RaftNodeRt): RaftNodeRt {
     const st = raftnodertSt(rt);
     const idle = al_wrap((raftnodertIdle(rt) + 1n));
-    if (al_eq(raftnodestateRole(st), sym("leader"))) {
-      return leaderRound(rt);
-    } else if ((idle >= electionTicks(st, raftnodertN(rt)))) {
-      return startElection(raftnodertWithIdle(rt, 0n));
-    } else {
-      return raftnodertWithIdle(rt, idle);
+    switch (raftnodestateRole(st)) {
+      case sym("leader"):
+      {
+        return leaderRound(rt);
+      }
+      case sym("follower"):
+      case sym("candidate"):
+      {
+        if ((idle >= electionTicks(st, raftnodertN(rt)))) {
+          return startElection(raftnodertWithIdle(rt, 0n));
+        } else {
+          return raftnodertWithIdle(rt, idle);
+        }
+      }
+      default: {
+        return null;
+      }
     }
   }
 
