@@ -1601,6 +1601,7 @@ function xavAirOpRows() {
     ["v.fma", 3n, 3n, null],
     ["v.broadcast", 1n, 2n, null],
     ["v.cmpeq", 2n, 2n, null],
+    ["v.cmpgt", 2n, 2n, null],
     ["v.movemask", 1n, 2n, null],
     ["v.reduce", 1n, 3n, null],
     ["v.widen", 1n, 2n, null],
@@ -1820,6 +1821,7 @@ function xavAirBuiltinCloNames() {
     "ffi-free-buf",
     "ffi-memcpy",
     "ffi-memset",
+    "ffi-parse-f64-to",
     "ffi-parse-i64-to",
     "ffi-scan-copy-json-str",
     "ffi-skip-json-ws",
@@ -3196,6 +3198,7 @@ function xavAirVTypingErr(dsts, op, args, valTy) {
     al_equal(op, "v.mul") ||
     al_equal(op, "v.fma") ||
     al_equal(op, "v.cmpeq") ||
+    al_equal(op, "v.cmpgt") ||
     al_equal(op, "v.or"))) {
     return al_or(xavAirDst1Err(dsts, "vec", op), () => xavAirOpndsInErr(args, "vec", valTy, op, 0n));
   } else if (al_equal(op, "v.broadcast")) {

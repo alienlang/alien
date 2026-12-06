@@ -1563,6 +1563,7 @@ xav_air_op_rows() ->
         ["v.fma", 3, 3, nil],
         ["v.broadcast", 1, 2, nil],
         ["v.cmpeq", 2, 2, nil],
+        ["v.cmpgt", 2, 2, nil],
         ["v.movemask", 1, 2, nil],
         ["v.reduce", 1, 3, nil],
         ["v.widen", 1, 2, nil],
@@ -1777,6 +1778,7 @@ xav_air_builtin_clo_names() ->
         "ffi-free-buf",
         "ffi-memcpy",
         "ffi-memset",
+        "ffi-parse-f64-to",
         "ffi-parse-i64-to",
         "ffi-scan-copy-json-str",
         "ffi-skip-json-ws",
@@ -3163,6 +3165,7 @@ xav_air_v_typing_err(Dsts, Op, Args, ValTy) ->
         (Op =:= "v.mul") orelse
         (Op =:= "v.fma") orelse
         (Op =:= "v.cmpeq") orelse
+        (Op =:= "v.cmpgt") orelse
         (Op =:= "v.or")) of
         true -> case xav_air_dst1_err(Dsts, "vec", Op) of
             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
