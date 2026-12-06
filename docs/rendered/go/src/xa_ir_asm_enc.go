@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 223 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3570,6 +3570,13 @@ func xaRtBssBindLabels(labels any, base any, tbl any) any {
 // Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching; a non-nil
 // `note-desc` adds the AIR JIT capability PT_NOTE (the stream must then start at `xa-elf-air-jit-code-off`).
 func xaStreamFinishElfOpts(sst any, rtdata any, udata any, bsssize any, noteDesc any) any {
+	return alAt(xaStreamFinishElfParts(sst, rtdata, udata, bsssize, noteDesc), 0)
+}
+
+// `xa-stream-finish-elf-opts` that also returns the final layout, `#(elf labels code-end data-off data-size
+// data-memsize note-p)`: elf is the packed image and labels the final label -> address table, from which a `-g`
+// build (src/xa_dwarf.aln) describes the unchanged image.
+func xaStreamFinishElfParts(sst any, rtdata any, udata any, bsssize any, noteDesc any) any {
 	vbase := 4194304
 	codeend := alHead(sst)
 	tbl1 := nth(1, sst)
@@ -3607,7 +3614,7 @@ func xaStreamFinishElfOpts(sst any, rtdata any, udata any, bsssize any, noteDesc
 	h3 := func() any { if alTruthy(noteP) { return xaPushAirJitNoteRaw(vbase, noteDesc, h2) }; return h2 }()
 	chunks := xaRevPrepend(h3, bodychunks)
 	totbytes := (dataoff + datasz)
-	return alCons(totbytes, chunks)
+	return []any{alCons(totbytes, chunks), tbl3, codeend, dataoff, datasz, dmemsz, noteP}
 }
 
 // Finalize a streaming W^X JIT session with page-aligned user data, relocation patching, and export addresses.
