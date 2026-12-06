@@ -122,6 +122,9 @@ pub fn xac_compiler_modules() -> XacStrlist {
         "xa_comp_refine.aln",
         "xa_comp_mod.aln",
         "xa_comp_modscope.aln",
+        "xa_dwarf_cfi.aln",
+        "xa_dwarf.aln",
+        "xa_dwarf_obj.aln",
         "xa_acr_driver.aln",
         "xa_acr_x64_switch.aln",
         "xa_acr_a64_switch.aln",
@@ -928,6 +931,8 @@ pub fn xac_daemon_dropped_flag(opts: XacOpts, mode: String) -> Val {
         "--no-shake"
     } else if (al_truthy(&(opts.get("shake"))) && (!(mode == "compile-daemon"))) {
         "--shake"
+    } else if al_truthy(&(opts.get("debug-info"))) {
+        "-g"
     } else {
         None
     }
@@ -1222,7 +1227,7 @@ pub fn xa_cli_main() -> i64 {
                     } else {
                         cons("verify-native", ce)
                     }
-                } } else { (if (!xac_strict_types_conflict_err(opts0).is_none()) { xac_strict_types_conflict_err(opts0) } else { (if (!xac_acr_conflict_err(opts0).is_none()) { xac_acr_conflict_err(opts0) } else { (if (!xac_daemon_flags_conflict_err(opts0).is_none()) { xac_daemon_flags_conflict_err(opts0) } else { (if (!xac_no_typecheck_conflict_err(opts0).is_none()) { xac_no_typecheck_conflict_err(opts0) } else { (if (!xac_fmt_only_opt_err(opts0).is_none()) { cons("cli", xac_fmt_only_opt_err(opts0)) } else { (if al_truthy(&(opts0.get("fmt"))) { {
+                } } else { (if (!xac_strict_types_conflict_err(opts0).is_none()) { xac_strict_types_conflict_err(opts0) } else { (if (!xac_acr_conflict_err(opts0).is_none()) { xac_acr_conflict_err(opts0) } else { (if (!xac_debug_info_mode_err(opts0).is_none()) { xac_debug_info_mode_err(opts0) } else { (if (!xac_daemon_flags_conflict_err(opts0).is_none()) { xac_daemon_flags_conflict_err(opts0) } else { (if (!xac_no_typecheck_conflict_err(opts0).is_none()) { xac_no_typecheck_conflict_err(opts0) } else { (if (!xac_fmt_only_opt_err(opts0).is_none()) { cons("cli", xac_fmt_only_opt_err(opts0)) } else { (if al_truthy(&(opts0.get("fmt"))) { {
                     let ce = xac_fmt_conflict_err(opts0);
                     if ce.is_none() {
                         None
@@ -1243,7 +1248,7 @@ pub fn xa_cli_main() -> i64 {
                     } else {
                         cons((if al_truthy(&(opts0.get("emit-air-l"))) { "emit-air-l" } else { "emit-air" }), ce)
                     }
-                } } else { (if (!xac_mt_conflict_err(opts0).is_none()) { xac_mt_conflict_err(opts0) } else { None }) }) }) }) }) }) }) }) }) }) }) }) }) });
+                } } else { (if (!xac_mt_conflict_err(opts0).is_none()) { xac_mt_conflict_err(opts0) } else { None }) }) }) }) }) }) }) }) }) }) }) }) }) }) });
                 if (!pre_err.is_none()) {
                     xac_err_opts(opts0, head(pre_err), tail(pre_err), 1, t0)
                 } else {

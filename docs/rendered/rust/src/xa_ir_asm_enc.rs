@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 223 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3213,6 +3213,13 @@ pub fn xa_rt_bss_bind_labels(labels: Val, base: Val, tbl: Val) -> Val {
 /// Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching; a non-nil
 /// `note-desc` adds the AIR JIT capability PT_NOTE (the stream must then start at `xa-elf-air-jit-code-off`).
 pub fn xa_stream_finish_elf_opts(sst: Val, rtdata: Val, udata: Val, bsssize: Val, note_desc: Val) -> Val {
+    al_at(xa_stream_finish_elf_parts(sst, rtdata, udata, bsssize, note_desc), 0)
+}
+
+/// `xa-stream-finish-elf-opts` that also returns the final layout, `#(elf labels code-end data-off data-size
+/// data-memsize note-p)`: elf is the packed image and labels the final label -> address table, from which a `-g`
+/// build (src/xa_dwarf.aln) describes the unchanged image.
+pub fn xa_stream_finish_elf_parts(sst: Val, rtdata: Val, udata: Val, bsssize: Val, note_desc: Val) -> Val {
     let vbase = 4194304;
     let codeend = head(sst);
     let tbl1 = nth(1, sst);
@@ -3246,7 +3253,7 @@ pub fn xa_stream_finish_elf_opts(sst: Val, rtdata: Val, udata: Val, bsssize: Val
     let h3 = (if al_truthy(&(note_p)) { xa_push_air_jit_note_raw(vbase, note_desc, h2) } else { h2 });
     let chunks = xa_rev_prepend(h3, bodychunks);
     let totbytes = (dataoff + datasz);
-    cons(totbytes, chunks)
+    vec![cons(totbytes, chunks), tbl3, codeend, dataoff, datasz, dmemsz, note_p]
 }
 
 /// Finalize a streaming W^X JIT session with page-aligned user data, relocation patching, and export addresses.

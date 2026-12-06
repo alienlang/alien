@@ -1818,6 +1818,8 @@ pub fn xac_print_help() -> i64 {
     print("  --no-shake                Disable dead-code elimination");
     print("  -O1, --O1                 Default fast optimization tier (~45 ms cold compile)");
     print("  -O2, --O2                 Release optimization tier (leaf loops, peel inline, escape, FBIP, O2 peephole)");
+    print("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64 Linux ELF/objects); docs/DEBUG-INFO.md");
+    print("  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)");
     print("  --profile                 Compile instrumented ELF64 and pass --profile on run");
     print("  --profile-json            Compile instrumented ELF64 and pass --profile-json on run");
     print("  --trace <fn>              Trace function calls (or \"*\") during compiled execution");
@@ -2510,6 +2512,8 @@ fn xac_bool_flag_key(a: String) -> Val {
         "o2"
     } else if (a == "--profile") {
         "profile"
+    } else if ((a == "-g") || (a == "--debug-info")) {
+        "debug-info"
     } else {
         None
     }
@@ -2649,6 +2653,8 @@ pub fn xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult<Val> {
             xac_take_link_arg(a, rest, opts, "link-libs-rev")
         } else if (a == "--link-dir") {
             xac_take_link_arg(a, rest, opts, "link-dirs-rev")
+        } else if (a == "--debug-prefix-map") {
+            xac_take_link_arg(a, rest, opts, "debug-prefix-map-rev")
         } else if (a == "--gc-size") {
             xac_take_gc_size(a, rest, opts)
         } else if ((a == "--lean-out") || (a == "--out") || (a == "--render-out")) {
