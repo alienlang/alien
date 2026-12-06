@@ -20,7 +20,7 @@
           ws? delim? regular? skip-ws parse-value parse-object parse-name-at parse-literal-at parse-hex-at
           scan-regular number-token parse-number err?
           dict-get dict-get-or-null dict-has? dict-int dict-name dict-num obj-num obj-int obj-name obj-str obj-kind
-          serialize serialize-into fmt-real fmt-num escape-name escape-literal hex-encode hex-val
+          serialize serialize-into fmt-real fmt-num escape-name escape-literal literal-len literal-byte-len hex-encode hex-val
           kv-put kv-del)
 
   (import result :as r)
@@ -471,6 +471,20 @@
       (cond ((fx>= i n) sb)
             ((fx> j i) (lit-into (strbuf-push-slice! sb s i j) s j))
             (t (lit-into (esc-byte sb (byte s i)) s (fx+ i 1))))))
+
+  ;; Bytes escape-literal writes for byte b: 1 for bytes that need no escape, 2 for letter and backslash escapes, 4 for
+  ;; octal ones (the cases of plain-end and esc-byte).
+  (def literal-byte-len ((b i64)) -> i64
+    (cond ((or (fx= b 40) (fx= b 41) (fx= b 92) (fx= b 10) (fx= b 13) (fx= b 9) (fx= b 8) (fx= b 12)) 2)
+          ((fx< b 32) 4)
+          (t 1)))
+
+  ;; Exact length of (escape-literal s), parentheses included, computed without building it.
+  (def literal-len ((s str)) -> i64 (lit-len-loop s 0 2))
+
+  ;; Sums literal-byte-len over s from i.
+  (def- lit-len-loop ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc (lit-len-loop s (fx+ i 1) (fx+ acc (literal-byte-len (byte s i))))))
 
   ;; The literal-string form "(...)" of a byte string.
   (def escape-literal ((s str)) -> str
