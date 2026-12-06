@@ -1,0 +1,335 @@
+;;; AlienOS multi-domain KVM microkernel: Typed Alien-S S1 + S2 Ring-0 handlers.
+;;; Appended after src/xa_compiler_all.aln, tests/alien_s_os_selftest.aln, bench/alien_os/kvm/kvm_os_inline.aln
+;;; and bench/alien_os/kvm/kvm_os_kernels.aln by bench/alien_os/run_kvm_md_bench.aln.
+;;; The handlers reuse the S1 Layer-0 leaves (phys_alloc_frame, phys_free_frame, pte_encode, pte_phys,
+;;; ipc_ring_push, ipc_ring_pop) and the CapSlot layout with its cap_revoke_slot rule, and add the
+;;; cross-address-space IPC, demand paging, domain respawn, virtio-mmio driver and SMP IPI protocols.
+;;; Layout constants mirror kvm_md/kvm_md.h: frame pool 0x2000000, demand window 0x40100000..0x40140000,
+;;; user PTE flags P|W|U|A|D|OWN = 0x267.
+
+;; Ring-0 handlers bound to syscall, fault and IPI descriptors by the VMM (see kvm_md.h for the ABI).
+(def xa-os-kmd-handlers ()
+  (append (xa-os-kmd-ipc-src) (xa-os-kmd-mm-src) (xa-os-kmd-blk-src) (xa-os-kmd-smp-src)))
+
+;; Cross-address-space IPC: capability-checked endpoint send and the receiver's pending receive.
+(def xa-os-kmd-ipc-src ()
+  '((struct-layout EpHdr
+      (epoch u64)
+      (obj-id u32)
+      (recv-dom u32))
+
+    ;; SYSCALL send through CapSlot `slot` of the caller's CSpace to the endpoint bound to this syscall:
+    ;; the slot must be live, carry SEND and name this endpoint at its current epoch; the message is
+    ;; queued on the endpoint's IpcRing (EpHdr follows the 8-slot ring at offset 208). The slot index is
+    ;; bounded before it is scaled, so a huge index cannot wrap onto slot 0. A result >= 0 makes the stub
+    ;; switch CR3 to the receiver.
+    (def sys_ep_send ((msg i64) (slot i64) (caps (slice u8)) (ep (slice u8 mut))) -> i64
+      (if (or (< slot 0) (> slot 7)) (return -1))
+      (let ((off i64 (* slot (sizeof CapSlot))))
+        (if (or (< (len caps) (sizeof CapSlot)) (> off (- (len caps) (sizeof CapSlot)))) (return -1))
+        (if (= (field-get CapSlot flags caps off) 0) (return -2))
+        (if (= (bit-and (field-get CapSlot rights caps off) 1) 0) (return -3))
+        (if (or (!= (field-get CapSlot obj-id caps off) (field-get EpHdr obj-id ep 208))
+                (!= (field-get CapSlot obj-epoch caps off) (field-get EpHdr epoch ep 208)))
+          (return -4))
+        (return (call-leaf ipc_ring_push ep msg slot (field-get EpHdr recv-dom ep 208) 8))))
+
+    ;; Pending receive of the domain the stub just switched to: pops the endpoint ring (-1 when empty).
+    (def sys_ep_recv ((a0 i64) (a1 i64) (ep (slice u8 mut)) (s2 (slice u8))) -> i64
+      (return (call-leaf ipc_ring_pop ep)))))
+
+;; Memory management: demand paging, unmap, and fault-isolated domain respawn.
+(def xa-os-kmd-mm-src ()
+  '(;; #PF handler of a domain with a demand window: only a Ring-3 not-present fault inside the window
+    ;; is resolved (fresh frame from the bitmap, P|W|U|A|D|OWN|NX PTE); returns the frame for the stub to
+    ;; zero, or a negative code that makes the fault fatal (isolation violation).
+    (def pf_demand ((cr2 i64) (ev i64) (bm (slice u8 mut)) (pt (slice u8 mut))) -> i64
+      (if (< (len pt) 4096) (return -6))
+      (if (!= (shr ev 32) 14) (return -1))
+      (if (!= (bit-and ev 5) 4) (return -2))
+      (if (or (< cr2 1074790400) (>= cr2 1075052544)) (return -3))
+      (let ((off i64 (bit-and (shr cr2 9) 4088)))
+        (if (!= (bit-and (load-u64 pt off) 1) 0) (return -4))
+        (let ((f i64 (call-leaf phys_alloc_frame bm)))
+          (if (< f 0) (return -5))
+          (let ((pa i64 (+ 33554432 (shl f 12))))
+            (put-u64! pt off (call-leaf pte_encode pa 615 1))
+            (return pa)))))
+
+    ;; SYSCALL unmap of a demand-window page: clears the PTE and frees the owned frame (0); the stub then
+    ;; runs INVLPG on the address.
+    (def sys_unmap ((va i64) (a1 i64) (bm (slice u8 mut)) (pt (slice u8 mut))) -> i64
+      (if (< (len pt) 4096) (return -6))
+      (if (or (< va 1074790400) (>= va 1075052544)) (return -1))
+      (let* ((off i64 (bit-and (shr va 9) 4088))
+             (pte i64 (load-u64 pt off)))
+        (if (!= (bit-and pte 513) 513) (return -2))
+        (put-u64! pt off 0)
+        (return (call-leaf phys_free_frame bm (shr (- (call-leaf pte_phys pte) 33554432) 12)))))
+
+    ;; Ring-3 fault of a supervised domain (`dom` = its PT page followed by its image record): revokes
+    ;; every CapSlot, returns every owned frame of its 64-entry window, maps the pristine code frames,
+    ;; allocates fresh stack/data/secret frames (recorded for the stub to zero), re-mints its initial
+    ;; capability from the image record and returns the new generation.
+    (def dom_respawn ((caps (slice u8 mut)) (bm (slice u8 mut)) (dom (slice u8 mut))) -> i64
+      ;; One up-front length check lets the bounds facts drop every per-access guard below.
+      (if (or (< (len caps) 256) (< (len dom) 4168)) (return -4))
+      ;; cap_revoke_slot on slots 0..7, over byte offsets so the bounds facts cover every field access.
+      (let ((off i64 0))
+        (while (<= off 224)
+          (let ((se i64 (field-get CapSlot slot-epoch caps off)))
+            (field-put! CapSlot flags caps off 0)
+            (if (u< se 4294967295) (field-put! CapSlot slot-epoch caps off (+ se 1))))
+          (set! off (+ off 32))))
+      (let ((i i64 0))
+        (while (< i 512)
+          (let ((pte i64 (load-u64 dom i)))
+            (if (!= pte 0)
+              (progn
+                (if (= (bit-and pte 513) 513)
+                  (if (< (call-leaf phys_free_frame bm (shr (- (call-leaf pte_phys pte) 33554432) 12)) 0) (return -2)))
+                (put-u64! dom i 0))))
+          (set! i (+ i 8))))
+      (put-u64! dom 0 (load-u64 dom 4104))
+      (put-u64! dom 8 (load-u64 dom 4112))
+      (let* ((fs i64 (call-leaf phys_alloc_frame bm))
+             (fd i64 (call-leaf phys_alloc_frame bm))
+             (fx i64 (call-leaf phys_alloc_frame bm)))
+        (if (or (< fs 0) (< fd 0) (< fx 0)) (return -3))
+        (let ((ps i64 (+ 33554432 (shl fs 12)))
+              (pd i64 (+ 33554432 (shl fd 12)))
+              (px i64 (+ 33554432 (shl fx 12))))
+          (put-u64! dom 128 (call-leaf pte_encode ps 615 1))
+          (put-u64! dom 256 (call-leaf pte_encode pd 615 1))
+          (put-u64! dom 384 (call-leaf pte_encode px 615 1))
+          (put-u64! dom 4144 ps)
+          (put-u64! dom 4152 pd)
+          (put-u64! dom 4160 px)))
+      (field-put! CapSlot obj-id caps 0 (load-u64 dom 4120))
+      (field-put! CapSlot obj-epoch caps 0 (load-u64 dom 4128))
+      (field-put! CapSlot rights caps 0 (load-u64 dom 4136))
+      (field-put! CapSlot kind caps 0 1)
+      (field-put! CapSlot flags caps 0 1)
+      (let ((g i64 (+ (load-u64 dom 4096) 1)))
+        (put-u64! dom 4096 g)
+        (return g)))))
+
+;; Phase S2 virtio-mmio block driver (split virtqueue, one request in flight).
+(def xa-os-kmd-blk-src ()
+  '((struct-layout VirtqDesc
+      (addr u64)
+      (len u32)
+      (flags u16)
+      (next u16))
+
+    ;; One virtio-blk request: header, 512-byte data buffer and status byte as a 3-descriptor chain
+    ;; (`pk` = sector * 4 + isr * 2 + write). The avail entry is published with release fences before the
+    ;; QueueNotify doorbell (a trapped MMIO write the device completes synchronously); with `isr` the
+    ;; driver reads and acknowledges InterruptStatus. Returns the used length or a negative error.
+    (def blk_req ((mmio (slice u8 mut)) (vq (slice u8 mut)) (pk i64)) -> i64
+      (let* ((pa i64 (load-u64 vq 520))
+             (ai i64 (load-u32 vq 512))
+             (wr i64 (bit-and pk 1))
+             (boff i64 (if (= wr 1) 4096 4608)))
+        (put-u32! vq 1024 wr)
+        (put-u32! vq 1028 0)
+        (put-u64! vq 1032 (shr pk 2))
+        (field-put! VirtqDesc addr vq 0 (+ pa 1024))
+        (field-put! VirtqDesc len vq 0 16)
+        (field-put! VirtqDesc flags vq 0 1)
+        (field-put! VirtqDesc next vq 0 1)
+        (field-put! VirtqDesc addr vq 16 (+ pa boff))
+        (field-put! VirtqDesc len vq 16 512)
+        (field-put! VirtqDesc flags vq 16 (if (= wr 1) 1 3))
+        (field-put! VirtqDesc next vq 16 2)
+        (field-put! VirtqDesc addr vq 32 (+ pa 1040))
+        (field-put! VirtqDesc len vq 32 1)
+        (field-put! VirtqDesc flags vq 32 2)
+        (field-put! VirtqDesc next vq 32 0)
+        (put! vq 1040 255)
+        (put-u16! vq (+ 132 (* (bit-and ai 7) 2)) 0)
+        (fence-rel)
+        (let ((ni i64 (bit-and (+ ai 1) 65535)))
+          (put-u16! vq 130 ni)
+          (put-u32! vq 512 ni)
+          (fence-seq)
+          (mmio-put-u32! mmio 80 0)
+          (if (= (bit-and pk 2) 2)
+            (let ((st i64 (mmio-load-u32 mmio 96)))
+              (fence-acq)
+              (if (= (bit-and st 1) 0) (return -10))
+              (mmio-put-u32! mmio 100 st)))
+          (fence-acq)
+          (if (!= (shr (mmio-load-u32 vq 256) 16) ni) (return -11))
+          (let ((eo i64 (+ 260 (* (bit-and ai 7) 8))))
+            (if (!= (load-u32 vq eo) 0) (return -12))
+            (if (!= (at vq 1040) 0) (return -13))
+            (return (load-u32 vq (+ eo 4)))))))
+
+    ;; SYSCALL block I/O: writes sector (i mod 64) with tag (i * 0x9E3779B97F4A7C15) in its first word,
+    ;; reads it back into a second buffer and returns the tag read (`mode` 1 = InterruptStatus protocol).
+    (def sys_blk ((i i64) (mode i64) (mmio (slice u8 mut)) (vq (slice u8 mut))) -> i64
+      (let* ((sec i64 (bit-and i 63))
+             (isr i64 (bit-and mode 1))
+             (base i64 (+ (shl sec 2) (shl isr 1))))
+        (put-u64! vq 4096 (* i -7046029254386353131))
+        (if (!= (call-leaf blk_req mmio vq (+ base 1)) 1) (return -20))
+        (if (!= (call-leaf blk_req mmio vq base) 513) (return -21))
+        (return (load-u64 vq 4608))))
+
+    ;; Device bring-up: magic/version/device id, ACK|DRIVER, VIRTIO_F_VERSION_1, FEATURES_OK, queue 0 of
+    ;; 8 entries at the guest-physical queue memory, QueueReady and DRIVER_OK. Returns the device id.
+    (def sys_blk_init ((a0 i64) (a1 i64) (mmio (slice u8 mut)) (vq (slice u8 mut))) -> i64
+      (let* ((magic i64 (mmio-load-u32 mmio 0))
+             (ver i64 (mmio-load-u32 mmio 4))
+             (dev i64 (mmio-load-u32 mmio 8)))
+        (fence-acq)
+        (if (or (!= magic 1953655158) (!= ver 2) (!= dev 2)) (return -1))
+        (mmio-put-u32! mmio 112 0)
+        (fence-seq)
+        (mmio-put-u32! mmio 112 3)
+        (mmio-put-u32! mmio 20 1)
+        (fence-seq)
+        (if (= (bit-and (mmio-load-u32 mmio 16) 1) 0) (return -2))
+        (mmio-put-u32! mmio 36 1)
+        (mmio-put-u32! mmio 32 1)
+        (mmio-put-u32! mmio 36 0)
+        (mmio-put-u32! mmio 32 0)
+        (mmio-put-u32! mmio 112 11)
+        (fence-seq)
+        (if (= (bit-and (mmio-load-u32 mmio 112) 8) 0) (return -3))
+        (mmio-put-u32! mmio 48 0)
+        (fence-seq)
+        (if (< (mmio-load-u32 mmio 52) 8) (return -4))
+        (mmio-put-u32! mmio 56 8)
+        (let ((pa i64 (load-u64 vq 520)))
+          (mmio-put-u32! mmio 128 (bit-and pa 4294967295))
+          (mmio-put-u32! mmio 132 (shr pa 32))
+          (mmio-put-u32! mmio 144 (bit-and (+ pa 128) 4294967295))
+          (mmio-put-u32! mmio 148 (shr (+ pa 128) 32))
+          (mmio-put-u32! mmio 160 (bit-and (+ pa 256) 4294967295))
+          (mmio-put-u32! mmio 164 (shr (+ pa 256) 32)))
+        (put-u32! vq 512 0)
+        (put-u16! vq 130 0)
+        (fence-seq)
+        (mmio-put-u32! mmio 68 1)
+        (mmio-put-u32! mmio 112 15)
+        (fence-seq)
+        (return dev)))))
+
+;; SMP protocols over the in-kernel xAPIC (ICR at 0x300, EOI at 0xB0) and a shared mailbox/channel.
+(def xa-os-kmd-smp-src ()
+  '(;; vCPU 0 TLB shootdown: retargets the shared PTE (frame A on even, frame B on odd sequence numbers),
+    ;; publishes the sequence, sends the IPI (ICR low from the mailbox; the destination is latched in
+    ;; ICR high), waits for vCPU 1's acknowledgement and returns the value vCPU 1 read after INVLPG.
+    (def sys_tlb_shootdown ((pte (slice u8 mut)) (mbox (slice u8 mut)) (lapic (slice u8 mut))) -> i64
+      (let* ((seq i64 (+ (load-u64 mbox 0) 1))
+             (new i64 (if (= (bit-and seq 1) 1) (load-u64 mbox 16) (load-u64 mbox 8))))
+        (put-u64! pte 0 new)
+        (mmio-put-u64! mbox 0 seq)
+        (fence-seq)
+        (mmio-put-u32! lapic 768 (load-u64 mbox 32))
+        (let ((k i64 0)
+              (lim i64 (load-u64 mbox 24)))
+          (while (and (!= (mmio-load-u64 mbox 64) seq) (< k lim))
+            (set! k (+ k 1)))
+          (fence-acq)
+          (if (>= k lim) (return -1))
+          (return (mmio-load-u64 mbox 72)))))
+
+    ;; vCPU 1 shootdown IPI (after the stub's INVLPG): reads the target through the new translation,
+    ;; acknowledges the sequence and signals EOI.
+    (def ipi_tlb_ack ((target (slice u8)) (mbox (slice u8 mut)) (lapic (slice u8 mut))) -> i64
+      (let ((v i64 (load-u64 target 0))
+            (seq i64 (mmio-load-u64 mbox 0)))
+        (put-u64! mbox 72 v)
+        (fence-rel)
+        (mmio-put-u64! mbox 64 seq)
+        (mmio-put-u32! lapic 176 0)
+        (return 0)))
+
+    ;; Single-producer/single-consumer ring at `base` of a shared channel: 8 sequence-tagged 16-byte slots
+    ;; (message, then the release-published sequence tail+1), the consumer's head on its own cache line
+    ;; (+256) and the producer's tail and cached head on another (+320, +328), so a message costs one
+    ;; cache-line transfer and the producer re-reads the consumer's head only when the ring looks full.
+    (def chan_push ((ch (slice u8 mut)) (base i64) (msg i64)) -> i64
+      (if (or (< base 0) (> base 512) (< (len ch) 1024)) (return -1))
+      (let ((tail i64 (load-u64 ch (+ base 320)))
+            (seen i64 (load-u64 ch (+ base 328))))
+        (if (>= (- tail seen) 8)
+          (progn
+            (set! seen (mmio-load-u64 ch (+ base 256)))
+            (put-u64! ch (+ base 328) seen)
+            (if (>= (- tail seen) 8) (return -2))))
+        (let ((off i64 (+ base (shl (bit-and tail 7) 4))))
+          (put-u64! ch off msg)
+          (fence-rel)
+          (mmio-put-u64! ch (+ off 8) (+ tail 1))
+          (put-u64! ch (+ base 320) (+ tail 1))
+          (return 0))))
+
+    ;; Consumer side of chan_push: the oldest message once its slot carries sequence head+1, else -1.
+    (def chan_pop ((ch (slice u8 mut)) (base i64)) -> i64
+      (if (or (< base 0) (> base 512) (< (len ch) 1024)) (return -2))
+      (let* ((head i64 (load-u64 ch (+ base 256)))
+             (off i64 (+ base (shl (bit-and head 7) 4))))
+        (if (!= (mmio-load-u64 ch (+ off 8)) (+ head 1)) (return -1))
+        (fence-acq)
+        (let ((m i64 (load-u64 ch off)))
+          (fence-rel)
+          (mmio-put-u64! ch (+ base 256) (+ head 1))
+          (return m))))
+
+    ;; vCPU 0 cross-core call: queue the request, IPI vCPU 1 unless `mode` selects its polling server,
+    ;; then wait (bounded) for the reply ring.
+    (def sys_smp_call ((msg i64) (mode i64) (ch (slice u8 mut)) (lapic (slice u8 mut))) -> i64
+      (if (< (call-leaf chan_push ch 0 msg) 0) (return -1))
+      (if (= mode 0)
+        (progn
+          (fence-seq)
+          (mmio-put-u32! lapic 768 16449)))
+      (let ((k i64 0))
+        (while (< k 100000000)
+          (let ((r i64 (call-leaf chan_pop ch 512)))
+            (if (>= r 0) (return r)))
+          (set! k (+ k 1)))
+        (return -2)))
+
+    ;; vCPU 1 IPC IPI: serve every queued request (reply 3m+1) and signal EOI.
+    (def ipi_smp_serve ((a0 i64) (a1 i64) (ch (slice u8 mut)) (lapic (slice u8 mut))) -> i64
+      (let ((n i64 0)
+            (m i64 (call-leaf chan_pop ch 0)))
+        (while (>= m 0)
+          (if (< (call-leaf chan_push ch 512 (+ (* m 3) 1)) 0) (return -1))
+          (set! n (+ n 1))
+          (set! m (call-leaf chan_pop ch 0)))
+        (mmio-put-u32! lapic 176 0)
+        (return n)))
+
+    ;; vCPU 1 Ring-0 polling server step: serves one request, or returns -1 once the quit word is set.
+    (def smp_poll_serve ((a0 i64) (a1 i64) (ch (slice u8 mut)) (quit (slice u8))) -> i64
+      (while (= (mmio-load-u64 quit 0) 0)
+        (let ((m i64 (call-leaf chan_pop ch 0)))
+          (if (>= m 0)
+            (progn
+              (if (< (call-leaf chan_push ch 512 (+ (* m 3) 1)) 0) (return -2))
+              (return m)))))
+      (return -1))))
+
+;; Emits the multi-domain kernel image (S1 leaves + handlers) in build `mode` (see xa-os-kvm-mode-p) and
+;; the routine offsets file the VMM binds descriptors with.
+(def xa-os-kmd-emit (out offsets mode) !fs-rw
+  (let* ((src (append (xa-os-s-kernel-mod-src) (xa-os-kmd-handlers)))
+         (routines (xa-air-rt-s-expand-mod src))
+         (m (xa-os-kvm-build-mod routines mode))
+         (labels (xa-os-s-build-labels routines (map)))
+         (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
+         (ir (if (xa-air-err-p res)
+               (error (cdr res))
+               (xa-os-kvm-flatten (nth 0 (cdr res)) (xa-os-kvm-mode-p mode "align") nil)))
+         (entry (reverse (xa-asm nil (label "_start") (mov-ri 7 98) (mov-ri 0 60) (syscall))))
+         (trap (reverse (xa-asm nil (label "rt_prim_oob") (mov-ri 7 99) (mov-ri 0 60) (syscall))))
+         (core (xa-emit-elf-core (append entry ir trap) nil 0)))
+    (xa-write-elf-raw out (cons (nth 1 core) (car core)))
+    (write-file offsets (xa-os-kvm-offsets routines (nth 4 core) ""))
+    "ok"))
