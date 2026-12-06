@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 69 fns, 15 structs | 24 effectful]
+// [Alien pure view (go) | 71 fns, 15 structs | 24 effectful]
 package acr_h2_conn
 
 // Alien semantics helpers used below
@@ -150,7 +150,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_h2_conn
 
-// export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvctlack, h2srvworkerdone, h2srvworkeridleexit, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2srvstate-workers, h2srvstate-idle, h2srvstate-wsid, h2workermsg, h2wkrun, h2wkpooled, h2wkstop, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, srv-pool-cap, srv-worker-take, srv-worker-assign, srv-worker-cancel, srv-worker-done, srv-worker-down, srv-worker-idle-exit, srv-stop-workers, srv-worker-verdict, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit
+// export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvctlack, h2srvworkerdone, h2srvworkeridleexit, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2srvstate-workers, h2srvstate-idle, h2srvstate-wsid, h2workermsg, h2wkrun, h2wkpooled, h2wkstop, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, srv-pool-cap, srv-worker-take, srv-worker-assign, srv-worker-cancel, srv-worker-done, srv-worker-down, srv-worker-idle-exit, srv-stop-workers, srv-worker-verdict, srv-small-job-p, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit
 
 // import acr_net as net
 
@@ -340,7 +340,8 @@ type H2WkStop struct{}
 func (H2WkStop) isH2WorkerMsg() {}
 
 // Incoming frame events, writer/worker lifecycle events, and control signals for a server connection.
-// H2SrvWorkerDone reports a clean handler completion; H2SrvWorkerIdleExit asks to retire an idle worker.
+// H2SrvWorkerDone reports a clean handler completion (reuse nil after a large body: retire, do not pool the
+// worker); H2SrvWorkerIdleExit asks to retire an idle worker.
 type H2SrvCoordMsg interface {
 	isH2SrvCoordMsg()
 }
@@ -376,6 +377,7 @@ func (H2SrvCtlAck) isH2SrvCoordMsg() {}
 type H2SrvWorkerDone struct {
 	Sid int64
 	W AlPid[H2WorkerMsg]
+	Reuse bool
 }
 
 func (H2SrvWorkerDone) isH2SrvCoordMsg() {}
@@ -1205,7 +1207,9 @@ func srvAwaitSlot(ss H2SrvState, ms int64) H2SrvState {
 				_ = sid
 				w := __xar_v.W
 				_ = w
-				return srvAwaitSlot(srvWorkerDone(ss, sid, w), ms)
+				reuse := __xar_v.Reuse
+				_ = reuse
+				return srvAwaitSlot(srvWorkerDone(ss, sid, w, reuse), ms)
 			}
 			if (alIsPair(__xar_m) &&
 				(alHead(__xar_m) == alSym("down")) &&
@@ -1334,6 +1338,20 @@ func srvPoolCap(ss H2SrvState) int64 {
 	return fxMin(32, h2srvstateMaxStreams(ss))
 }
 
+// Largest request or response body (bytes) a job may carry and still return its worker to the pool. An idle
+// pooled worker keeps its whole heap until it next runs, so a larger body would stay resident for up to its
+// minute of idleness on each of up to 32 idle workers per connection; such a worker is retired instead.
+// local
+func srvReuseMaxBody() int64 {
+	return 65535
+}
+
+// True when neither the request body nor the response body of a finished job exceeds srv-reuse-max-body,
+// so its worker may be pooled.
+func srvSmallJobP(reqBody string, respBody string) bool {
+	return ((alLen(reqBody) <= srvReuseMaxBody()) && (alLen(respBody) <= srvReuseMaxBody()))
+}
+
 // Most recently pooled idle worker, or nil when none is idle (the caller then spawns a fresh one).
 func srvWorkerTake(ss H2SrvState) *AlPid[H2WorkerMsg] {
 	idle := h2srvstateIdle(ss)
@@ -1394,9 +1412,10 @@ func removePid(xs []AlPid[H2WorkerMsg], p AlPid[H2WorkerMsg], acc []AlPid[H2Work
 }
 
 // A worker finished stream sid cleanly (its response is already queued on the writer): release the
-// handler slot and pool the worker, or stop it past the pool bound or when the stream was reset.
+// handler slot and pool the worker, or stop it past the pool bound, when the stream was reset, or when
+// the job carried a large body (reuse nil).
 // !caps: !actors
-func srvWorkerDone(ss H2SrvState, sid int64, w AlPid[H2WorkerMsg]) H2SrvState {
+func srvWorkerDone(ss H2SrvState, sid int64, w AlPid[H2WorkerMsg], reuse bool) H2SrvState {
 	workers := h2srvstateWorkers(ss)
 	st := alMapGetOr(workers, w, 0)
 	if (!((st == sid) || (st == alWrap((0 - sid))))) {
@@ -1406,7 +1425,7 @@ func srvWorkerDone(ss H2SrvState, sid int64, w AlPid[H2WorkerMsg]) H2SrvState {
 			h2srvstateWithActive(ss, activeClear(h2srvstateActive(ss), sid, 2)),
 			alDel(h2srvstateWsid(ss), sid),
 		)
-		if ((st == sid) && (alLen(h2srvstateIdle(ss1)) < srvPoolCap(ss1))) {
+		if (alTruthy(reuse) && (st == sid) && (alLen(h2srvstateIdle(ss1)) < srvPoolCap(ss1))) {
 			send(w, H2WkPooled{})
 			return h2srvstateWithIdle(
 				h2srvstateWithWorkers(ss1, alPut(workers, w, 0)),
