@@ -2730,7 +2730,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/pdf/pdf_report.aln",
         "bench/pdf/run_pdf_bench.aln",
         "bench/linalg_fft/alien_arm.aln",
-        "bench/linalg_fft/run_bench.aln"
+        "bench/linalg_fft/run_bench.aln",
+        "bench/audio/run.aln",
+        "bench/audio/bench_audio.aln"
     ],
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = [
@@ -2873,7 +2875,12 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_linalg_fft_oracle_test.aln",
         "tests/exp_binfmt_test.aln",
         "tests/exp_binfmt_hostile_test.aln",
-        "tests/exp_binfmt_oracle_test.aln"
+        "tests/exp_binfmt_oracle_test.aln",
+        "tests/exp_audio_test.aln",
+        "tests/exp_audio_hostile_test.aln",
+        "tests/exp_audio_oracle_test.aln",
+        "tests/exp_audio_regress_test.aln",
+        "tests/exp_audio_mem_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3515,6 +3522,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-bpe-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["bpe"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-audio-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["audio"]),
             EnvS,
             Wd,
             nil
