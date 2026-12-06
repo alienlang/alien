@@ -648,14 +648,65 @@
                                      ("ambig" ok-ambig) ("ambig-cmp" ok-ambig-cmp) ("dup" ok-dup)))))))
 
 ;;; ============================================================================
-;;; Section 7: Wave-T15 Self-Test Entrypoint
+;;; Section 7: Merge Review Regressions
 ;;; ============================================================================
 
-;; Run all Wave-T15 renderer self-tests (two-result Convert, Seq/Elem, param impl, records, and diagnostics).
+;; Render both record-call fixtures on every target so row and refinement metadata reach their type printers.
+(def- xar-t15-test-record-calls () -> bool !io
+  (let* ((port-src (cat "(type Port (i64 port (>= port 1)))\n"
+                        "(def f ((c (record (:port Port)))) -> i64 1)\n"
+                        "(def use-port () -> i64 (f (map ':port 80)))\n"
+                        "(def make-cfg () -> (record (:port Port)) (map ':port 80))\n"))
+         (row-src (cat "(def (with-host r) ((cfg (record (:host str) &open r)) (h str))\n"
+                       "  -> (record (:host str) &open r) (put cfg ':host h))\n"
+                       "(def use-host () (get (with-host (map ':host \"a\" ':port 1) \"b\") ':port))\n"))
+         (langs (list "py" "js" "ts" "rust" "go" "erl" "cpp" "swift" "kotlin" "compact-ast"))
+         (check (lambda (src)
+                  (xar-all-p langs (lambda (lang)
+                    (xar-t15-test-no-markers-p (xar-t15-test-render src lang)))))))
+    (and (xar-st-report "t15-record-refinement-call" (funcall check port-src) "refinement binder shares its alias name")
+         (xar-st-report "t15-record-row-call" (funcall check row-src) "row-polymorphic record call across all 10 targets"))))
+
+;; Check that C++ aliases and flattened witness names get an explicit collision diagnostic.
+(def- xar-t15-test-cpp-collisions () -> bool (!io !try)
+  (let* ((alias-src (cat "(trait (Conv a b) (conv ((p a)) -> b))\n"
+                         "(impl (Conv i64 int) (def conv ((p i64)) -> int 1))\n"
+                         "(impl (Conv i64 i64) (def conv ((p i64)) -> i64 2))\n"))
+         (label-src (cat "(struct x (v i64)) (struct x_y (v i64)) (struct y_z (v i64)) (struct z (v i64))\n"
+                         "(trait (C a b) (cc ((p a) (q b)) -> i64))\n"
+                         "(impl (C x y_z) (def cc ((p x) (q y_z)) -> i64 1))\n"
+                         "(impl (C x_y z) (def cc ((p x_y) (q z)) -> i64 2))\n"
+                         "(def main () (list (cc (x 1) (y_z 2)) (cc (x_y 1) (z 2))))\n"))
+         (needle "collide after erasure in cpp")
+         (alias-ok (xar-t15-test-diag-raises-all alias-src (list "cpp") needle))
+         (label-ok (xar-t15-test-diag-raises-all label-src (list "cpp") needle)))
+    (xar-st-report "t15-cpp-collisions" (and alias-ok label-ok)
+      (xar-st-m-flags ("int-alias" alias-ok) ("witness-label" label-ok)))))
+
+;; Compile and execute a C++ constraint using a module-qualified associated type and method.
+(def- xar-t15-test-cpp-qualified-projection (td) -> bool (!io !fs !exec)
+  (let* ((src (cat "(module sq (export Seq hd Elem)\n"
+                   "  (trait (Seq c) (:type Elem) (hd ((xs c)) -> Elem))\n"
+                   "  (impl (Seq i64) (:type Elem i64) (def hd ((xs i64)) -> i64 3)))\n"
+                   "(import sq)\n"
+                   "(def (g c :where (sq/Seq c) (= (sq/Elem c) i64)) ((xs c)) -> i64 (sq/hd xs))\n"
+                   "(import sq :as s)\n"
+                   "(def (from-alias c :where (s/Seq c) (= (s/Elem c) i64)) ((xs c)) -> i64 (s/hd xs))\n"))
+         (code (xar-t15-test-render src "cpp"))
+         (text-ok (xar-has-all code "std::same_as<typename sq::Seq<C>::Elem, int64_t>" "return sq::Seq<C>::hd(xs);"))
+         (run-ok (xar-st-run-cpp-one td "t15_cpp_qualified_projection" code
+                   "#include <iostream>\nint main() { std::cout << g(int64_t{1}) << '|' << from_alias(int64_t{2}) << '\\n'; }" "3|3")))
+    (xar-st-report "t15-cpp-qualified-projection" (and text-ok run-ok)
+      (xar-st-m-flags ("text" text-ok) ("cpp" run-ok)))))
+
+;; Run Wave-T15 renderer self-tests, including the merge-review regressions.
 (def xar-t15-test-run (td) -> bool (!io !fs !exec !try)
   (let* ((ok1 (xar-t15-test-conv-run td))
          (ok2 (xar-t15-test-seq-run td))
          (ok3 (xar-t15-test-param-run td))
          (ok4 (xar-t15-test-rec-run td))
-         (ok5 (xar-t15-test-diag-run)))
-    (and ok1 ok2 ok3 ok4 ok5)))
+         (ok5 (xar-t15-test-diag-run))
+         (ok6 (xar-t15-test-record-calls))
+         (ok7 (xar-t15-test-cpp-collisions))
+         (ok8 (xar-t15-test-cpp-qualified-projection td)))
+    (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8)))
