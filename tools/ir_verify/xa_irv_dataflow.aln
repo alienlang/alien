@@ -392,8 +392,9 @@
 
 ;; Join two rbp/rsp- and TC-derived pointer maps at a CFG merge: identical values survive, and any disagreement, a key
 ;; present on one side only included, widens to `'raw` (a frame address or TC pointer of unknown offset, fail closed);
-;; the catch-chain facts (keys 32..34, xav-fpm-drop-catch-facts) survive only when both sides carry the same one, and
-;; the local-code-label and exact-label-address masks (keys 36, 37) are unioned, a register marked on either side.
+;; the catch-chain facts (keys 32..34, xav-fpm-drop-catch-facts) and nhr header (key 38) survive only when both sides
+;; agree, per-GPR unsigned upper bounds (40..55) take the max when both paths agree, and the code-label (36, 37), nhr
+;; dirty (39), and R2-03 address/channel/pointer masks (56..60) are unioned.
 (def xav-fpm-merge-keys ((ks xai-int-list) (a xai-fp-map) (b xai-fp-map) (acc xai-fp-map)) -> xai-fp-map
   (if (null ks)
     acc
@@ -401,7 +402,7 @@
            (same (and (has a k) (has b k) (equal (get a k) (get b k)))))
       (xav-fpm-merge-keys (cdr ks) a b
         (cond
-          ((or (fx= k 36) (fx= k 37) (fx= k 39))
+          ((or (fx= k 36) (fx= k 37) (fx= k 39) (fx= k 56) (fx= k 57) (fx= k 58) (fx= k 59) (fx= k 60))
            (let ((m (fxor (get-or a k 0) (get-or b k 0))))
              (if (fx= m 0) acc (put acc k m))))
           ((and (fx>= k 40) (fx<= k 55))
@@ -629,7 +630,7 @@
     (t
      (let ((rtag (get rslots roff)))
        (cond
-         ((or (eq rtag 'nfx) (eq rtag 'fx)) 1)
+         ((or (eq rtag 'nfx) (eq rtag 'nfx-nil) (eq rtag 'fx)) 1)
          ((eq rtag 'uninit) (if gc-p 2 3))
          ((not (null rtag)) 2)
          (gc-p 1)
@@ -841,7 +842,9 @@
              (let ((roff (fx+ (fx+ be off) 8)))
                (values (xav-vk-set vk dst (xav-frame-load-kind roff -40 rslots (xav-is-gc-slot-p framed nslots roff)))
                        rslots
-                       (xav-nfx-put nfx dst (and (fx= (fxand roff 7) 0) (eq (get rslots roff) 'nfx))))))
+                       (xav-nfx-put nfx dst
+                         (and (fx= (fxand roff 7) 0)
+                              (let ((rt (get rslots roff))) (or (eq rt 'nfx) (eq rt 'nfx-nil))))))))
             ((numberp be)
              ;; Outside a frame, every rsp/rbp/fp-copy load is raw (2): unframed stack slots are not tracked in rslots
              ;; and may hold saved rbp, the return address, or unframed raw pushes/writes.
@@ -916,7 +919,7 @@
                     ((numberp be) 2)
                     (t 3)))
               (dk (if (fx= op 74) (xav-vk-join1 lk (xav-vk-get vk 0)) lk))
-              (ln (and fp (fx= (fxand roff 7) 0) (eq (get rslots roff) 'nfx)))
+              (ln (and fp (fx= (fxand roff 7) 0) (let ((rt (get rslots roff))) (or (eq rt 'nfx) (eq rt 'nfx-nil)))))
               (dnfx (if (fx= op 74) (or ln (xav-nfx-p nfx 0)) ln))
               (nrslots (if fp (xav-taint-store-range roff (fx+ roff 8) rslots) rslots)))
          (values (xav-vk-set vk d dk) nrslots (xav-nfx-put nfx d dnfx))))
