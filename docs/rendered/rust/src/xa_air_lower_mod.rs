@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 224 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 226 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4283,8 +4283,34 @@ pub fn xa_air_l_scan_cmod(cmod0: Val, top_fn: Val, ext_sigs: Val) -> Val {
         if al_truthy(&(xa_air_err_p(sr))) {
             sr
         } else {
-            xa_air_ok(xa_air_l_sacc_apply(xa_air_l_bce_apply(xa_air_l_cw_apply(tail(sr), cmod, tfn), cmod), cmod))
+            xa_air_ok(xa_air_l_loop_opt_apply(xa_air_l_sacc_apply(xa_air_l_bce_apply(xa_air_l_cw_apply(tail(sr), cmod, tfn), cmod), cmod), cmod))
         }
+    }
+}
+
+/// Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set (fields
+/// up to 13 nil-padded, the debug field kept), and lowering turns it into the `loop-opt` function attribute.
+pub fn xa_air_l_loop_opt_apply(sd: Val, cmod: Val) -> Val {
+    if (!al_truthy(&(xa_cmod_o2_p(cmod)))) {
+        sd
+    } else {
+        cons(nth(0, sd), cons(xa_air_l_loop_opt_defs(nth(1, sd), None), tail(tail(sd))))
+    }
+}
+
+/// Tail-recursive definition loop of xa-air-l-loop-opt-apply.
+pub fn xa_air_l_loop_opt_defs(defs: Val, acc: Val) -> Val {
+    if defs.is_none() {
+        reverse(acc)
+    } else {
+        let d = head(defs);
+        xa_air_l_loop_opt_defs(tail(defs), cons(
+            append(
+                xa_dws_pad13(d, 0, (if (xa_list_len(d) > 13) { nth(13, d) } else { None }), None),
+                vec![true]
+            ),
+            acc
+        ))
     }
 }
 
