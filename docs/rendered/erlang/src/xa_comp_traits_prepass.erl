@@ -894,8 +894,9 @@ xa_scan_top_raw(Forms, Mod) ->
                                                     true -> xa_scan_export_c(F, Rem, Mod);
                                                     false -> case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= defvar)) of
                                                         true -> xa_scan_defvar(F, Rem, Mod);
-                                                        false -> V_1 = al_cdr(al_cdr(al_cdr(Mod))),
-                                                        Mod2 = xa_cmod_with_v(Mod, al_put(V_1, 4, al_cons(F, al_at(V_1, 4)))),
+                                                        false -> F1 = xa_ref_lower_asserts(F, xa_cmod_contracts_p(Mod)),
+                                                        V_1 = al_cdr(al_cdr(al_cdr(Mod))),
+                                                        Mod2 = xa_cmod_with_v(Mod, al_put(V_1, 4, al_cons(F1, al_at(V_1, 4)))),
                                                         xa_scan_top_raw(Rem, Mod2)
                                                     end
                                                 end
@@ -1850,7 +1851,7 @@ xa_scan_defun(F, Isloc, Rem, Mod) ->
         false -> al_cons(Retpred, al_nth(1, Cr))
     end,
     Decs = al_nth(2, Cr),
-    RealBody = al_nth(3, Cr),
+    RealBody = xa_ref_lower_asserts(al_nth(3, Cr), xa_cmod_contracts_p(Mod)),
     Hascon = ((not (Reqs =:= nil orelse Reqs =:= [])) orelse
         (not (Enss =:= nil orelse Enss =:= [])) orelse
         (not (Decs =:= nil orelse Decs =:= []))),

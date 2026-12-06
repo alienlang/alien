@@ -204,8 +204,96 @@
                                            (equal (resp-hdr r-html-br-206 "content-type") "text/html; charset=utf-8")
                                            (wt/webresp-raw-html-unsafe r-html-br-206))))))
 
+;; Negotiated encoding for accept-enc against both br and gzip variants ("" for identity).
+(def- neg ((accept-enc str)) -> str
+  (let ((e (sb/static-negotiate-encoding accept-enc (map "br" "B" "gzip" "G")))) (if (null e) "" e)))
+
+;; 4. Wave-4: RFC 9110 qvalue grammar ("0." / "1."), malformed weights, and case-insensitive codings.
+(def- test-w4-negotiation () -> bool
+  (and
+    (chk "w4-q0-dot-excludes-br" (equal (neg "*;q=1, br;q=0.") "gzip"))
+    (chk "w4-q0-000-excludes-br" (equal (neg "br;q=0.000, *") "gzip"))
+    (chk "w4-q1-dot-accepted" (equal (neg "br;q=1., gzip;q=0.5") "br"))
+    (chk "w4-bad-q-excludes-not-wildcard" (equal (neg "br;q=abc, *") "gzip"))
+    (chk "w4-q-over-1-excluded" (equal (neg "br;q=1.001, *") "gzip"))
+    (chk "w4-q-4-digits-excluded" (equal (neg "gzip;q=0.0001, br;q=0.0005, *;q=0.5") ""))
+    (chk "w4-star-q0-identity" (equal (neg "*;q=0") ""))
+    (chk "w4-all-q0-identity" (equal (neg "gzip;q=0, br;q=0") ""))
+    (chk "w4-upper-coding" (equal (neg "BR, GZIP;q=0.1") "br"))
+    (chk "w4-upper-q" (equal (neg "br;Q=0, gzip") "gzip"))
+    (chk "w4-ows-around" (equal (neg " gzip ; q=0.7 ,br;q=0.6 ") "gzip"))
+    (chk "w4-empty-header" (equal (neg "") ""))
+    (chk "w4-only-commas" (equal (neg ",,,") ""))
+    (chk "w4-ext-param-excluded" (equal (neg "br;level=5, gzip") "gzip"))))
+
+;; Deterministic 31-bit LCG step for the range fuzzer.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Check k random Range headers against random totals: a RangeValid result always satisfies 0 <= s <= e < total.
+(def- fuzz-range-loop ((x i64) (k i64)) -> bool
+  (if (fx<= k 0)
+    t
+    (let* ((x1 (lcg x))
+           (x2 (lcg x1))
+           (x3 (lcg x2))
+           (total (fxand x1 63))
+           (a (fxand x2 127))
+           (b (fxand x3 127))
+           (form (fxand (fxshr x3 8) 3))
+           (hdr (case form
+                  (0 (cat "bytes=" (str a) "-" (str b)))
+                  (1 (cat "bytes=" (str a) "-"))
+                  (2 (cat "bytes=-" (str b)))
+                  (else (cat "bytes=" (str a) "-" (str b) "," (str b) "-")))))
+      (match (sb/static-parse-byte-range hdr total)
+        ((sb/RangeValid st en)
+         (if (and (fx<= 0 st) (fx<= st en) (fx< en total) (fx< form 3))
+           (fuzz-range-loop x3 (fx- k 1))
+           (chk (cat "fuzz-range " hdr " total " (str total)) nil)))
+        (_ (fuzz-range-loop x3 (fx- k 1)))))))
+
+;; 5. Wave-4: Range overflow/invalid forms, quoted-comma ETags, Vary on every negotiable branch, and range fuzz.
+(def- test-w4-range-etag () -> bool
+  (let* ((b0 (sb/static-bundle-new))
+         (b1 (ok-b (sb/static-bundle-add-asset b0 "/srv/dist" "/app.js" "0123456789" "\"v1,2\"" nil)))
+         (b2 (ok-b (sb/static-bundle-add-encoded b1 "/app.js" "gzip" "GZ")))
+         (env (mk-env))
+         (inm (lambda ((v str)) -> i64
+                (wt/webresp-status (sb/static-bundle-serve b1 (mk-req "/app.js" (list (cons "if-none-match" v))) env))))
+         (r-416 (sb/static-bundle-serve b2 (mk-req "/app.js" (list (cons "range" "bytes=50-"))) env))
+         (r-304 (sb/static-bundle-serve b2 (mk-req "/app.js" (list (cons "accept-encoding" "gzip")
+                                                                  (cons "if-none-match" "W/\"v1,2-gzip\""))) env))
+         (r-head (sb/static-bundle-serve b1 (mk-req-m "HEAD" "/app.js" (list (cons "range" "bytes=0-1"))) env))
+         (r-ir-weak (sb/static-bundle-serve b1 (mk-req "/app.js" (list (cons "range" "bytes=0-1")
+                                                                      (cons "if-range" "W/\"v1,2\""))) env)))
+    (and
+      (chk "w4-range-overflow-ignored"
+        (match (sb/static-parse-byte-range "bytes=0-99999999999999999999" 10) ((sb/RangeIgnore) t) (_ nil)))
+      (chk "w4-range-start-overflow-ignored"
+        (match (sb/static-parse-byte-range "bytes=99999999999999999999-" 10) ((sb/RangeIgnore) t) (_ nil)))
+      (chk "w4-range-suffix-zero-416" (match (sb/static-parse-byte-range "bytes=-0" 10) ((sb/RangeUnsatisfiable) t) (_ nil)))
+      (chk "w4-range-reversed-ignored" (match (sb/static-parse-byte-range "bytes=10-5" 20) ((sb/RangeIgnore) t) (_ nil)))
+      (chk "w4-range-multi-ignored" (match (sb/static-parse-byte-range "bytes=0-1, 2-3" 20) ((sb/RangeIgnore) t) (_ nil)))
+      (chk "w4-range-plus-ignored" (match (sb/static-parse-byte-range "bytes=+1-2" 20) ((sb/RangeIgnore) t) (_ nil)))
+      (chk "w4-range-neg-start-ignored" (match (sb/static-parse-byte-range "bytes=-1-2" 20) ((sb/RangeIgnore) t) (_ nil)))
+      (chk "w4-range-units-ignored" (match (sb/static-parse-byte-range "items=0-1" 20) ((sb/RangeIgnore) t) (_ nil)))
+      (chk "w4-range-clamp-end" (match (sb/static-parse-byte-range "bytes=5-999" 10) ((sb/RangeValid 5 9) t) (_ nil)))
+      (chk "w4-inm-quoted-comma-304" (fx= (funcall inm "\"v1,2\"") 304))
+      (chk "w4-inm-list-quoted-comma-304" (fx= (funcall inm "\"a\", W/\"v1,2\"") 304))
+      (chk "w4-inm-split-piece-200" (fx= (funcall inm "\"v1") 200))
+      (chk "w4-inm-other-200" (fx= (funcall inm "\"v1\", \"2\"") 200))
+      (chk "w4-vary-on-416" (and (fx= (wt/webresp-status r-416) 416) (equal (resp-hdr r-416 "vary") "Accept-Encoding")))
+      (chk "w4-vary-on-304" (and (fx= (wt/webresp-status r-304) 304) (equal (resp-hdr r-304 "vary") "Accept-Encoding")
+                                 (equal (resp-hdr r-304 "etag") "\"v1,2-gzip\"")))
+      (chk "w4-no-vary-without-variants" (null (resp-hdr (sb/static-bundle-serve b1 (mk-req "/app.js" nil) env) "vary")))
+      (chk "w4-head-range-ignored" (fx= (wt/webresp-status r-head) 200))
+      (chk "w4-if-range-weak-full" (and (fx= (wt/webresp-status r-ir-weak) 200) (equal (resp-body-str r-ir-weak) "0123456789")))
+      (chk "w4-range-fuzz-4000" (fuzz-range-loop 4242 4000)))))
+
 ;; Run all Range and compression tests for exp.web.static_bundle.
 (def main () -> i64
-  (if (and (test-parse-byte-range) (test-range-serving) (test-compressed-negotiation))
+  (if (and (test-parse-byte-range) (test-range-serving) (test-compressed-negotiation)
+           (test-w4-negotiation) (test-w4-range-etag))
     0
     1))

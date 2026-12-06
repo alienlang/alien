@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 72 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 74 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -300,14 +300,21 @@ def xa_sym_members_gen(tp):
     else:
         return None
 
-# Closed singleton symbol members of a MONO-pass type (`"sym:x"` or `(or m ...)`), else `nil`.
+# Closed singleton symbol members of a MONO-pass type (`"sym:x"`, `(or m ...)`, or narrowed `(or-inf m ...)`), else `nil`.
 def xa_sym_members_mono(tp):
     if al_truthy(xa_sym_lit_p(tp)):
         return [tp]
-    elif (pairp(tp) and al_eq(head(tp), sym("or")) and al_truthy(xa_sym_all_lit_p(tail(tp)))):
+    elif (pairp(tp) and
+        (al_eq(head(tp), sym("or")) or al_eq(head(tp), sym("or-inf"))) and
+        al_truthy(xa_sym_all_lit_p(tail(tp)))):
         return tail(tp)
     else:
         return None
+
+# Tests whether a generic closed-union descriptor carries the `'inf` provenance marker added by branch joins
+# and flow-sensitive narrowing, distinguishing inferred unions from declared annotations.
+def xa_sym_or_inf_p(tp):
+    return (pairp(tp) and (al_equal(head(tp), "or") and al_bool((not (xa_nth_safe(2, tp) is None)))))
 
 # Maximum number of members a joined closed symbol union keeps before widening to plain `sym`, bounding the
 # descriptors a long chain of symbol-returning branches can build.
@@ -333,13 +340,21 @@ def xa_sym_symish_p(tp):
     return (al_equal(tp, "sym") or al_bool((not (xa_sym_members_gen(tp) is None))))
 
 # Branch join of two generic-pass singleton symbol types or closed symbol unions: `(if c 'get 'post)` joins
-# to `(or 'get 'post)`, mixing with non-singleton `sym` (or overflowing the union budget) widens cleanly to
-# `sym`, and any non-symbol side returns `nil` so the caller keeps its ordinary join.
+# to `("or" ("sym:get" "sym:post") 'inf)`, mixing with non-singleton `sym` (or overflowing the union budget)
+# widens cleanly to `sym`, and joining two identical DECLARED closed unions preserves declared provenance.
 def xa_sym_join_gen(d1, d2):
     if (al_equal(d1, "sym") and al_truthy(xa_sym_symish_p(d2))):
         return "sym"
     elif (al_equal(d2, "sym") and al_truthy(xa_sym_symish_p(d1))):
         return "sym"
+    elif (al_truthy(xa_gtyp_or_p(d1)) and
+        al_truthy(xa_gtyp_or_p(d2)) and
+        (xa_sym_or_inf_p(d1) is None) and
+        (xa_sym_or_inf_p(d2) is None) and
+        al_truthy(xa_sym_all_lit_p(nth(1, d1))) and
+        al_truthy(xa_sym_all_lit_p(nth(1, d2))) and
+        al_truthy(xa_gtyp_or_set_eq_p(nth(1, d1), nth(1, d2)))):
+        return d1
     else:
         a = xa_sym_members_gen(d1)
         b = xa_sym_members_gen(d2)
@@ -352,7 +367,7 @@ def xa_sym_join_gen(d1, d2):
             elif (tail(ms) is None):
                 return head(ms)
             else:
-                return ["or", ms]
+                return ["or", ms, sym("inf")]
 
 # Branch-join result for the generic join's union arm: the exact closed symbol union when both sides are
 # symbol types, else the ordinary `(or d1 d2)` descriptor.
@@ -463,7 +478,8 @@ def xa_sym_narrow_wide(cur, nm, truth):
         return None
 
 # Narrowing of a non-nullable type through `(eq x 'nm)`: the true branch keeps the single member and the
-# false branch drops it (`"__err__"` when nothing survives, which marks the branch unreachable).
+# false branch drops it (`"__err__"` when nothing survives, which marks the branch unreachable). A multi-member
+# narrowed remainder carries the `'inf` provenance marker so a catch-all `case` in that branch stays open.
 def xa_sym_narrow_in(cur, nm, truth):
     ms = xa_sym_members_gen(cur)
     if (ms is None):
@@ -482,7 +498,7 @@ def xa_sym_narrow_in(cur, nm, truth):
         elif (tail(rest) is None):
             return cons(True, head(rest))
         else:
-            return cons(True, ["or", rest])
+            return cons(True, ["or", rest, sym("inf")])
 
 # Flow-sensitive narrowing of a local's generic type through a symbol equality test, carrying a nullable
 # `(? T)` wrapper into the false branch (the test says nothing about `nil` there).
@@ -515,8 +531,9 @@ def xa_sym_eq_test_pair(args, mset):
         return cons(str(v), nm)
 
 # Mono-pass fact an unshadowed 2-argument `eq`/`equal` test against a quoted symbol literal proves about an
-# unmutated local on its TRUE branch: `(local . "sym:<name>")`, or `nil` when the test proves nothing.
-def xa_sym_mono_eq_fact(hn, args, env, funs, mset):
+# unmutated local: `(local . "sym:<name>")` on its TRUE branch and `(local . (sym-not . <name>))` on its FALSE
+# branch, or `nil` when the test proves nothing.
+def xa_sym_mono_eq_fact(hn, args, env, funs, mset, truth):
     if (xa_str_in(xa_bi_name(hn), "eq", "equal") is None):
         return None
     elif ((xa_bi_alias_p(hn) is None) and
@@ -529,7 +546,49 @@ def xa_sym_mono_eq_fact(hn, args, env, funs, mset):
         if ((pr is None) or (xa_sb_has_p(head(pr), env) is None)):
             return None
         else:
-            return cons(head(pr), xa_sym_mk(tail(pr)))
+            return cons(head(pr), (xa_sym_mk(tail(pr)) if al_truthy(truth) else cons(sym("sym-not"), tail(pr))))
+
+# Narrowing of a mono-pass local descriptor through a positive singleton equality (`"sym:<name>"`) or negative
+# subtraction (`(sym-not . <name>)`), preserving an outer `(opt ...)` wrapper on the false branch.
+def xa_sym_mono_refine(tp, tgt):
+    isopt = (pairp(tp) and al_eq(head(tp), sym("opt")))
+    isopt_s = (xa_typ_is_opt_p(tp) if stringp(tp) else None)
+    inner = (tail(tp) if al_truthy(isopt) else (xa_typ_opt_inner(tp) if al_truthy(isopt_s) else tp))
+    ms = xa_sym_members_mono(inner)
+    if (pairp(tgt) and al_eq(head(tgt), sym("sym-not"))):
+        if (ms is None):
+            return tp
+        else:
+            rest = xa_sym_drop_name(ms, tail(tgt), None)
+            if al_equal(xa_list_len(rest), xa_list_len(ms)):
+                return tp
+            elif (rest is None):
+                if (al_truthy(isopt) or al_truthy(isopt_s)):
+                    return "nil"
+                else:
+                    return sym("dead")
+            elif (tail(rest) is None):
+                if (al_truthy(isopt) or al_truthy(isopt_s)):
+                    return ("opt:" + head(rest))
+                else:
+                    return head(rest)
+            else:
+                u = cons(sym("or-inf"), rest)
+                if (al_truthy(isopt) or al_truthy(isopt_s)):
+                    return cons(sym("opt"), u)
+                else:
+                    return u
+    else:
+        nm = xa_sym_lit_name(tgt)
+        if (not (ms is None)):
+            if al_truthy(xa_sym_name_member_p(nm, ms)):
+                return tgt
+            else:
+                return sym("dead")
+        elif ((inner is None) or al_equal(inner, 0) or al_equal(inner, "sym") or al_equal(inner, "__err__")):
+            return tgt
+        else:
+            return tp
 
 # Refines the flow environment of one branch of an `(eq x 'name)` / `(equal x 'name)` test, leaving it
 # untouched when the test names no unmutated local or the local's type learns nothing.
@@ -704,10 +763,9 @@ def xa_sym_case_exh_p(ms, cls):
     return (al_bool((not (tail(sc) is None))) or al_bool((xa_sym_case_missing(ms, head(sc)) is None)))
 
 # Generic-pass entry: verifies a `case` whose scrutinee has a closed singleton symbol type and reports
-# whether the form is total; every other scrutinee keeps the caller's `hasdef`. The generic pass also INFERS
-# closed types (branch joins, `(eq x 'a)` narrowing) and its type terms carry no provenance (every resolve
-# rebuilds a union canonically), so it cannot tell an annotation from an inference and gives a `case` with a
-# catch-all only the open scan; the mono pass owns the declared-union check there (`xa-sym-case-exh-mono`).
+# whether the form is total; every other scrutinee keeps the caller's `hasdef`. Declared closed unions of
+# two or more members (`("or" ms)` without `'inf`) keep the unreachable-arm typo check even under a catch-all,
+# while inferred branch joins and narrowed unions (`("or" ms 'inf)`) and lone singletons keep the open scan.
 def xa_sym_case_chk_gen(scrut, vt, cls, hasdef):
     if (xa_sym_case_scrut_ok_p(scrut) is None):
         return hasdef
@@ -716,7 +774,10 @@ def xa_sym_case_chk_gen(scrut, vt, cls, hasdef):
         if (ms is None):
             return hasdef
         else:
-            return al_or(xa_sym_case_verify(ms, cls, None), lambda: hasdef)
+            return al_or(
+                xa_sym_case_verify(ms, cls, (pairp(tail(ms)) and al_bool((xa_sym_or_inf_p(vt) is None)))),
+                lambda: hasdef
+            )
 
 # Generic-pass inference entry: the non-raising exhaustiveness probe behind the exact `case` join.
 def xa_sym_case_exh_gen(scrut, vt, cls, hasdef):
@@ -741,19 +802,20 @@ def xa_sym_case_chk_eval(scrut, vt, cls, hasdef, isinf):
         return xa_sym_case_exh_gen(scrut, vt, cls, hasdef)
 
 # Mono-pass entry: raises the Wave-T12 `case` diagnostics (the legacy pass runs first, so it owns the
-# message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check. The mono
-# pass joins branches to plain `sym`, so a closed union of two or more members reaches it only through an
-# annotation and keeps the unreachable-arm check under a catch-all; a lone singleton may be a literal
-# (`(let ((m 'get)) ...)`, `(def g () 'get)`) or an `(eq x 'get)` narrowing, so it gets the open scan.
+# message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check. Declared
+# multi-member unions `(or ...)` keep the unreachable-arm check under a catch-all, while false-branch narrowed
+# `(or-inf ...)` unions and lone singletons get the open scan.
 def xa_sym_case_exh_mono(scrut, cls, env, state):
     if (xa_sym_case_scrut_ok_p(scrut) is None):
         return None
     else:
-        ms = xa_sym_members_mono(xa_typ_infer_val(scrut, env, state))
+        vt = xa_typ_infer_val(scrut, env, state)
+        ms = xa_sym_members_mono(vt)
+        isinf = (pairp(vt) and al_eq(head(vt), sym("or-inf")))
         if (ms is None):
             return None
         else:
-            return xa_sym_case_verify(ms, cls, pairp(tail(ms)))
+            return xa_sym_case_verify(ms, cls, (pairp(tail(ms)) and al_bool((isinf is None))))
 
 # Coarse mono-pass compatibility between a length-indexed vector descriptor and another type code: a
 # length-indexed vector interoperates with its own unindexed kind (and `vec` with tuples/structs), while

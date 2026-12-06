@@ -212,7 +212,34 @@
                   "1, * * * *" "1,,2 * * * *" "5-2 * * * *" "* * * january *" "* * * * sunz" "* * * * */"))) "malformed cron")
     (t "")))
 
+;; Covers zero-copy span parsing and direct strbuf formatting APIs added for streaming callers.
+(def- span-append-cases () -> str
+  (let ((buf "xx2024-02-29T23:59:59.123000000+05:30yy"))
+    (match (dt/datetime-parse-span buf 2 37)
+      ((res/Err _) "span parse failed")
+      ((res/Ok dt0)
+       (match (dt/datetime-parse "2024-02-29T23:59:59.123000000+05:30")
+         ((res/Err _) "datetime-parse failed")
+         ((res/Ok dt1)
+          (let* (((s0 !strbuf) (strbuf-new 64))
+                 ((sb0 !strbuf) (strbuf-push-str! s0 "ts="))
+                 ((sb1 !strbuf) (dt/datetime-append! sb0 dt0))
+                 (app-dt (strbuf-to-str sb1))
+                 ((s2 !strbuf) (strbuf-new 32))
+                 ((sb2 !strbuf) (strbuf-push-str! s2 "d="))
+                 ((sb3 !strbuf) (dt/date-append! sb2 (dt/datetime-date dt0)))
+                 (app-d (strbuf-to-str sb3)))
+            (cond
+              ((not (equal dt0 dt1)) "span parse differs from datetime-parse")
+              ((not (equal app-dt "ts=2024-02-29T23:59:59.123+05:30")) "datetime-append! mismatch")
+              ((not (equal app-d "d=2024-02-29")) "date-append! mismatch")
+              ((res/ok-p (dt/datetime-parse-span buf -1 37)) "span accepts negative start")
+              ((res/ok-p (dt/datetime-parse-span buf 2 99)) "span accepts out-of-range end")
+              ((res/ok-p (dt/datetime-parse-span buf 10 5)) "span accepts inverted range")
+              (t "")))))))))
+
 ;; Returns the runner's success marker or the first nonempty diagnostic.
 (def main () -> str
-  (let ((msg (cat (calendar-cases) (calendar-cycle -719528) (codec-cases) (overflow-cases) (cron-cases))))
+  (let ((msg (cat (calendar-cases) (calendar-cycle -719528) (codec-cases) (overflow-cases) (cron-cases)
+                  (span-append-cases))))
     (if (equal msg "") "ALL_TESTS_PASSED" (cat "FAIL: " msg))))

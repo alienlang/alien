@@ -88,6 +88,10 @@ func init() {
 }
 
 func init() {
+	xaeDefB(xaeBVecMake, "vec-make", vecMake, any, any)
+}
+
+func init() {
 	xaeDefB(xaeBBytesAsciiUpcase, "bytes-ascii-upcase", bytesAsciiUpcase, str)
 }
 
@@ -131,6 +135,7 @@ func xaeWordRegBuiltins(m XaeSymMap) XaeSymMap {
 			alSym("bytes-f32-at"),
 			alSym("bytes-f64be-at"),
 			alSym("f64-vec-make"),
+			alSym("vec-make"),
 			alSym("bytes-ascii-upcase"),
 			alSym("bytes-ascii-downcase"),
 			alSym("bytes-xxh32"),
@@ -172,6 +177,8 @@ func xaeDispatchWord(bname any, argVals any, genv any) any {
 		return xaeBBytesF64beAt(argVals, genv)
 	case alSym("f64-vec-make"):
 		return xaeBF64VecMake(argVals, genv)
+	case alSym("vec-make"):
+		return xaeBVecMake(argVals, genv)
 	case alSym("bytes-ascii-upcase"):
 		return xaeBBytesAsciiUpcase(argVals, genv)
 	case alSym("bytes-ascii-downcase"):
