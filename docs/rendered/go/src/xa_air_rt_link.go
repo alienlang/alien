@@ -615,6 +615,8 @@ func xaAirRtBcloTable() any {
 			[]any{"ffi_skip_json_ws", 3, "rt_ffi_skip_json_ws"},
 			[]any{"ffi_span_eq", 3, "rt_ffi_span_eq"},
 			[]any{"ffi_copy_at", 5, "rt_ffi_copy_at"},
+			[]any{"ffi_scan_copy_json_str", 6, "rt_ffi_scan_copy_json_str"},
+			[]any{"ffi_parse_i64_to", 5, "rt_ffi_parse_i64_to"},
 			[]any{"ffi_read_f64_vec", 2, "rt_ffi_read_f64_vec"},
 			[]any{"ffi_read_f64_vec_into", 3, "rt_ffi_read_f64_vec_into"},
 			[]any{"ffi_write_f64_vec", 3, "rt_ffi_write_f64_vec"},

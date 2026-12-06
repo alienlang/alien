@@ -1103,21 +1103,27 @@ xa_builtin_info_ffi(Name) ->
                                                                                     true -> [3, "rt_ffi_span_eq", "rt_clo_ffi_span_eq"];
                                                                                     false -> case (Name =:= "ffi-copy-at") of
                                                                                         true -> [5, "rt_ffi_copy_at", "rt_clo_ffi_copy_at"];
-                                                                                        false -> case (Name =:= "ffi-read-f64-vec") of
-                                                                                            true -> [2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"];
-                                                                                            false -> case (Name =:= "ffi-read-f64-vec-into!") of
-                                                                                                true -> [3, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"];
-                                                                                                false -> case (Name =:= "ffi-write-f64-vec") of
-                                                                                                    true -> [3, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"];
-                                                                                                    false -> case (Name =:= "ffi-read-i64-vec") of
-                                                                                                        true -> [2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"];
-                                                                                                        false -> case (Name =:= "ffi-write-i64-vec") of
-                                                                                                            true -> [3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"];
-                                                                                                            false -> case (Name =:= "ffi-f64-dot-ptr") of
-                                                                                                                true -> [3, "rt_ffi_f64_dot_ptr", "rt_clo_ffi_f64_dot_ptr"];
-                                                                                                                false -> case (Name =:= "ffi-f64-dot-norm-ptr") of
-                                                                                                                    true -> [3, "rt_ffi_f64_dot_norm_ptr", "rt_clo_ffi_f64_dot_norm_ptr"];
-                                                                                                                    false -> nil
+                                                                                        false -> case (Name =:= "ffi-scan-copy-json-str") of
+                                                                                            true -> [6, "rt_ffi_scan_copy_json_str", "rt_clo_ffi_scan_copy_json_str"];
+                                                                                            false -> case (Name =:= "ffi-parse-i64-to") of
+                                                                                                true -> [5, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"];
+                                                                                                false -> case (Name =:= "ffi-read-f64-vec") of
+                                                                                                    true -> [2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"];
+                                                                                                    false -> case (Name =:= "ffi-read-f64-vec-into!") of
+                                                                                                        true -> [3, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"];
+                                                                                                        false -> case (Name =:= "ffi-write-f64-vec") of
+                                                                                                            true -> [3, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"];
+                                                                                                            false -> case (Name =:= "ffi-read-i64-vec") of
+                                                                                                                true -> [2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"];
+                                                                                                                false -> case (Name =:= "ffi-write-i64-vec") of
+                                                                                                                    true -> [3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"];
+                                                                                                                    false -> case (Name =:= "ffi-f64-dot-ptr") of
+                                                                                                                        true -> [3, "rt_ffi_f64_dot_ptr", "rt_clo_ffi_f64_dot_ptr"];
+                                                                                                                        false -> case (Name =:= "ffi-f64-dot-norm-ptr") of
+                                                                                                                            true -> [3, "rt_ffi_f64_dot_norm_ptr", "rt_clo_ffi_f64_dot_norm_ptr"];
+                                                                                                                            false -> nil
+                                                                                                                        end
+                                                                                                                    end
                                                                                                                 end
                                                                                                             end
                                                                                                         end
@@ -3944,9 +3950,12 @@ xa_typ_builtin_ret_fix(Hname, Argc) ->
                             true -> 1;
                             false -> 0
                         end;
-                        false -> case ((Argc =:= 5) andalso (Hname =:= "ffi-copy-at")) of
+                        false -> case ((Argc =:= 5) andalso al_truthy(xa_str_in(Hname, ["ffi-copy-at", "ffi-parse-i64-to"]))) of
                             true -> 1;
-                            false -> 0
+                            false -> case ((Argc =:= 6) andalso (Hname =:= "ffi-scan-copy-json-str")) of
+                                true -> 1;
+                                false -> 0
+                            end
                         end
                     end
                 end
