@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 55 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 57 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1408,6 +1408,252 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
     else:
         return -1
 
+# Exact SysV GPR arity (`0..6`, or `-1` if unknown) for Tier A `rt_ffi_*` helpers (matches `src/xa_air_rt_pal_ffi.aln`
+# and `src/xa_comp_mac.aln`; `rt_ffi_box_f64` takes its `f64` argument in `xmm0`, so its GPR arity is 0).
+# local
+def xav_amir_rt_arity_ffi(nm: str) -> int:
+    if (al_len(nm) < 9):
+        return -1
+    else:
+        __xar_case_k = al_at(nm, 7)
+        if al_equal(__xar_case_k, 97):
+            if al_equal(nm, "rt_ffi_alloc_buf"):
+                return 1
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 98):
+            if al_equal(nm, "rt_ffi_box_f64"):
+                return 0
+            elif al_equal(nm, "rt_ffi_bool_to_val"):
+                return 1
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 99):
+            if (al_equal(nm, "rt_ffi_cleanup_pop_one") or al_equal(nm, "rt_ffi_clear_last_err")):
+                return 0
+            elif (al_equal(nm, "rt_ffi_cleanup_unwind") or al_equal(nm, "rt_ffi_cstr_to_val")):
+                return 1
+            elif al_equal(nm, "rt_ffi_copy_at"):
+                return 5
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 102):
+            if al_equal(nm, "rt_ffi_free_buf"):
+                return 2
+            elif (al_equal(nm, "rt_ffi_f64_dot_norm_ptr") or
+                al_equal(nm, "rt_ffi_f64_dot_ptr") or
+                al_equal(nm, "rt_ffi_find_json_special")):
+                return 3
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 105):
+            if al_equal(nm, "rt_ffi_i64_to_val"):
+                return 1
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 109):
+            if (al_equal(nm, "rt_ffi_memcpy") or al_equal(nm, "rt_ffi_memset")):
+                return 3
+            elif al_equal(nm, "rt_ffi_memeq"):
+                return 5
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 110):
+            if al_equal(nm, "rt_ffi_null_ptr"):
+                return 0
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 112):
+            if al_equal(nm, "rt_ffi_ptr_null_p"):
+                return 1
+            elif al_equal(nm, "rt_ffi_ptr_add"):
+                return 2
+            elif (al_equal(nm, "rt_ffi_parse_f64_to") or al_equal(nm, "rt_ffi_parse_i64_to")):
+                return 5
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 114):
+            if (al_equal(nm, "rt_ffi_read_bytes") or
+                al_equal(nm, "rt_ffi_read_cstr") or
+                al_equal(nm, "rt_ffi_read_f64") or
+                al_equal(nm, "rt_ffi_read_f64_vec") or
+                al_equal(nm, "rt_ffi_read_i32") or
+                al_equal(nm, "rt_ffi_read_i64") or
+                al_equal(nm, "rt_ffi_read_i64_fx") or
+                al_equal(nm, "rt_ffi_read_i64_vec") or
+                al_equal(nm, "rt_ffi_read_str") or
+                al_equal(nm, "rt_ffi_read_u32") or
+                al_equal(nm, "rt_ffi_read_u8")):
+                return 2
+            elif al_equal(nm, "rt_ffi_read_f64_vec_into"):
+                return 3
+            elif (al_equal(nm, "rt_ffi_read_leb128_to") or
+                al_equal(nm, "rt_ffi_read_zigzag_array") or
+                al_equal(nm, "rt_ffi_read_zigzag_to")):
+                return 5
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 115):
+            if al_equal(nm, "rt_ffi_state_get"):
+                return 0
+            elif (al_equal(nm, "rt_ffi_secret_alloc") or
+                al_equal(nm, "rt_ffi_set_last_err_val") or
+                al_equal(nm, "rt_ffi_state_set")):
+                return 1
+            elif al_equal(nm, "rt_ffi_set_last_err"):
+                return 2
+            elif (al_equal(nm, "rt_ffi_skip_json_ws") or al_equal(nm, "rt_ffi_span_eq")):
+                return 3
+            elif al_equal(nm, "rt_ffi_scan_copy_json_str"):
+                return 6
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 117):
+            if al_equal(nm, "rt_ffi_u64_to_val"):
+                return 1
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 118):
+            if (al_equal(nm, "rt_ffi_val_to_bool") or
+                al_equal(nm, "rt_ffi_val_to_cstr_buf") or
+                al_equal(nm, "rt_ffi_val_to_f32") or
+                al_equal(nm, "rt_ffi_val_to_f64") or
+                al_equal(nm, "rt_ffi_val_to_i32") or
+                al_equal(nm, "rt_ffi_val_to_i64") or
+                al_equal(nm, "rt_ffi_val_to_u32") or
+                al_equal(nm, "rt_ffi_val_to_u64")):
+                return 1
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 119):
+            if (al_equal(nm, "rt_ffi_write_bytes") or
+                al_equal(nm, "rt_ffi_write_f64") or
+                al_equal(nm, "rt_ffi_write_f64_vec") or
+                al_equal(nm, "rt_ffi_write_i32") or
+                al_equal(nm, "rt_ffi_write_i64") or
+                al_equal(nm, "rt_ffi_write_i64_vec") or
+                al_equal(nm, "rt_ffi_write_u8")):
+                return 3
+            elif (al_equal(nm, "rt_ffi_write_leb128") or al_equal(nm, "rt_ffi_write_zigzag")):
+                return 4
+            elif (al_equal(nm, "rt_ffi_write_zigzag_array") or al_equal(nm, "rt_ffi_write_zigzag_from")):
+                return 5
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 122):
+            if al_equal(nm, "rt_ffi_zeroize"):
+                return 2
+            else:
+                return -1
+        else:
+            return -1
+
+# Exact SysV GPR arity (`0..5`, or `-1` if unknown) for Tier A `rt_acr_*` helpers.
+# local
+def xav_amir_rt_arity_acr(nm: str) -> int:
+    if (al_len(nm) < 9):
+        return -1
+    elif al_truthy(string_eq_at(nm, 7, "io_")):
+        if (al_equal(nm, "rt_acr_io_read_line") or al_equal(nm, "rt_acr_io_sys_getcwd")):
+            return 0
+        elif (al_equal(nm, "rt_acr_io_proc_read_line") or
+            al_equal(nm, "rt_acr_io_proc_spawn") or
+            al_equal(nm, "rt_acr_io_proc_wait") or
+            al_equal(nm, "rt_acr_io_read_file") or
+            al_equal(nm, "rt_acr_io_sys_lstat") or
+            al_equal(nm, "rt_acr_io_sys_mkdir") or
+            al_equal(nm, "rt_acr_io_sys_readdir") or
+            al_equal(nm, "rt_acr_io_sys_readlink") or
+            al_equal(nm, "rt_acr_io_sys_stat") or
+            al_equal(nm, "rt_acr_io_sys_unlink")):
+            return 1
+        elif (al_equal(nm, "rt_acr_io_append_file") or
+            al_equal(nm, "rt_acr_io_proc_write") or
+            al_equal(nm, "rt_acr_io_sys_exec") or
+            al_equal(nm, "rt_acr_io_sys_rename") or
+            al_equal(nm, "rt_acr_io_write_file")):
+            return 2
+        elif (al_equal(nm, "rt_acr_io_bytes_write_file") or al_equal(nm, "rt_acr_io_shm_ring_call")):
+            return 3
+        else:
+            return -1
+    elif al_truthy(string_eq_at(nm, 7, "tcp")):
+        if (al_equal(nm, "rt_acr_tcp_close") or
+            al_equal(nm, "rt_acr_tcp_listen") or
+            al_equal(nm, "rt_acr_tcp_listen_reuseport") or
+            al_equal(nm, "rt_acr_tcp6_listen") or
+            al_equal(nm, "rt_acr_tcp6_listen_reuseport")):
+            return 1
+        elif al_equal(nm, "rt_acr_tcp_accept"):
+            return 2
+        elif (al_equal(nm, "rt_acr_tcp_connect") or
+            al_equal(nm, "rt_acr_tcp6_connect") or
+            al_equal(nm, "rt_acr_tcp_read") or
+            al_equal(nm, "rt_acr_tcp_sendfile") or
+            al_equal(nm, "rt_acr_tcp_write")):
+            return 3
+        elif al_equal(nm, "rt_acr_tcp_owner_cas"):
+            return 4
+        else:
+            return -1
+    elif al_truthy(string_eq_at(nm, 7, "udp_")):
+        if al_equal(nm, "rt_acr_udp_close"):
+            return 1
+        elif al_equal(nm, "rt_acr_udp_bind"):
+            return 2
+        elif al_equal(nm, "rt_acr_udp_recv_from"):
+            return 3
+        elif al_equal(nm, "rt_acr_udp_recv_batch"):
+            return 4
+        elif (al_equal(nm, "rt_acr_udp_send_batch") or al_equal(nm, "rt_acr_udp_send_to")):
+            return 5
+        else:
+            return -1
+    elif al_truthy(string_eq_at(nm, 7, "unix_")):
+        if (al_equal(nm, "rt_acr_unix_accept") or
+            al_equal(nm, "rt_acr_unix_close") or
+            al_equal(nm, "rt_acr_unix_connect") or
+            al_equal(nm, "rt_acr_unix_listen") or
+            al_equal(nm, "rt_acr_unix_read_line")):
+            return 1
+        elif al_equal(nm, "rt_acr_unix_write"):
+            return 2
+        elif (al_equal(nm, "rt_acr_unix_read_line_bounded") or al_equal(nm, "rt_acr_unix_write_bounded")):
+            return 3
+        else:
+            return -1
+    elif (al_equal(nm, "rt_acr_poll") or al_equal(nm, "rt_acr_recv") or al_equal(nm, "rt_acr_self")):
+        return 0
+    elif (al_equal(nm, "rt_acr_demonitor") or
+        al_equal(nm, "rt_acr_force") or
+        al_equal(nm, "rt_acr_future") or
+        al_equal(nm, "rt_acr_link") or
+        al_equal(nm, "rt_acr_monitor") or
+        al_equal(nm, "rt_acr_monotonic_ns") or
+        al_equal(nm, "rt_acr_par_run") or
+        al_equal(nm, "rt_acr_pid_alive") or
+        al_equal(nm, "rt_acr_recv_f64_vec") or
+        al_equal(nm, "rt_acr_recv_i64_vec") or
+        al_equal(nm, "rt_acr_recv_mbox_raw") or
+        al_equal(nm, "rt_acr_recv_timeout") or
+        al_equal(nm, "rt_acr_trap_exit") or
+        al_equal(nm, "rt_acr_unlink")):
+        return 1
+    elif (al_equal(nm, "rt_acr_exit_signal") or
+        al_equal(nm, "rt_acr_node_listen") or
+        al_equal(nm, "rt_acr_pmap") or
+        al_equal(nm, "rt_acr_pmap_vec") or
+        al_equal(nm, "rt_acr_send") or
+        al_equal(nm, "rt_acr_send_move") or
+        al_equal(nm, "rt_acr_spawn")):
+        return 2
+    elif (al_equal(nm, "rt_acr_epoll_wait_fd") or al_equal(nm, "rt_acr_node_connect")):
+        return 3
+    elif al_equal(nm, "rt_acr_pfold"):
+        return 4
+    else:
+        return -1
+
 # Return the fixed SysV argument count (`0..6`) for an `rt_*` target (using exact arity tables to avoid
 # false positives on dead scratch registers left by `h.catch.enter` or prior operations).
 # local
@@ -1421,24 +1667,43 @@ def xav_amir_rt_arity(tgt: str) -> int:
             return ar
         else:
             return 6
-    elif ((al_len(tgt) >= 9) and al_truthy(string_eq_at(tgt, 0, "rt_fbip_"))):
-        bn = ("rt_b_" + al_sub(tgt, 8, al_len(tgt)))
-        c5 = al_at(bn, 5)
-        ar = (xav_amir_rt_arity_b_lo(bn, c5) if (c5 < 108) else xav_amir_rt_arity_b_hi(bn, c5))
+    elif ((al_len(tgt) >= 9) and al_truthy(string_eq_at(tgt, 0, "rt_ffi_"))):
+        ar = xav_amir_rt_arity_ffi(tgt)
         if (ar >= 0):
             return ar
         else:
             return 6
+    elif ((al_len(tgt) >= 9) and al_truthy(string_eq_at(tgt, 0, "rt_acr_"))):
+        ar = xav_amir_rt_arity_acr(tgt)
+        if (ar >= 0):
+            return ar
+        else:
+            return 6
+    elif ((al_len(tgt) >= 9) and al_truthy(string_eq_at(tgt, 0, "rt_fbip_"))):
+        if ((al_len(tgt) >= 13) and al_truthy(string_eq_at(tgt, 8, "ffi_"))):
+            ar = xav_amir_rt_arity_ffi(("rt_" + al_sub(tgt, 8, al_len(tgt))))
+            if (ar >= 0):
+                return ar
+            else:
+                return 6
+        else:
+            bn = ("rt_b_" + al_sub(tgt, 8, al_len(tgt)))
+            c5 = al_at(bn, 5)
+            ar = (xav_amir_rt_arity_b_lo(bn, c5) if (c5 < 108) else xav_amir_rt_arity_b_hi(bn, c5))
+            if (ar >= 0):
+                return ar
+            else:
+                return 6
     elif (al_equal(tgt, "rt_arena_enter") or
         al_equal(tgt, "rt_arena_exit_mv") or
         al_equal(tgt, "rt_f64_box") or
         al_equal(tgt, "rt_f64_box_slow") or
         al_equal(tgt, "rt_f64_to_str_raw") or
         al_equal(tgt, "rt_sandbox_tick") or
-        al_equal(tgt, "rt_acr_poll") or
-        al_equal(tgt, "rt_acr_self") or
         al_equal(tgt, "rt_freeze_const_globals") or
-        al_equal(tgt, "rt_gc_entry")):
+        al_equal(tgt, "rt_gc_entry") or
+        al_equal(tgt, "rt_prim_oob") or
+        al_equal(tgt, "rt_prim_oob_val")):
         return 0
     elif (al_equal(tgt, "rt_alloc") or
         al_equal(tgt, "rt_alloc_slow") or
@@ -1455,8 +1720,7 @@ def xav_amir_rt_arity(tgt: str) -> int:
         al_equal(tgt, "rt_val_to_i64") or
         al_equal(tgt, "rt_val_to_raw_i64") or
         al_equal(tgt, "rt_neg") or
-        al_equal(tgt, "rt_fbip_reverse") or
-        al_equal(tgt, "rt_ffi_alloc_buf")):
+        al_equal(tgt, "rt_fbip_reverse")):
         return 1
     elif (al_equal(tgt, "rt_add2") or
         al_equal(tgt, "rt_add2_fold") or
@@ -1472,8 +1736,7 @@ def xav_amir_rt_arity(tgt: str) -> int:
         al_equal(tgt, "rt_str_append2") or
         al_equal(tgt, "rt_rem_slot") or
         al_equal(tgt, "rt_f64_both") or
-        al_equal(tgt, "rt_arena_unwind_to_depth") or
-        al_equal(tgt, "rt_ffi_free_buf")):
+        al_equal(tgt, "rt_arena_unwind_to_depth")):
         return 2
     elif (al_equal(tgt, "rt_slice_chk") or
         al_equal(tgt, "rt_str_range_to_str") or

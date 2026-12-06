@@ -1748,6 +1748,52 @@ fn xav_pol_pos_v3_cases() -> Vec<Val> {
                 vec![19, 5],
                 vec![21]
             ])
+        ],
+        vec![
+            "v3-pos-ffi-exact-arity-dead-unused",
+            None,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v3p5",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3p5"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![4, 7, 7],
+                        vec![9, "xfn_v3p5h"],
+                        vec![4, 7, 0],
+                        vec![4, 6, 0],
+                        vec![9, "rt_ffi_read_u8"],
+                        vec![4, 7, 0],
+                        vec![4, 6, 0],
+                        vec![4, 2, 0],
+                        vec![9, "rt_ffi_write_u8"],
+                        vec![4, 0, 0],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_v3p5h",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3p5h"],
+                        vec![70, 6, 0],
+                        vec![70, 2, 0],
+                        vec![70, 1, 0],
+                        vec![70, 8, 0],
+                        vec![4, 0, 7],
+                        vec![21]
+                    ]
+                ]
+            ])
         ]
     ]
 }
@@ -2207,6 +2253,40 @@ fn xav_pol_neg_v3_cases() -> Vec<Val> {
                 vec![21]
             ]),
             "non-user-callable runtime routine: rt_ffi_trap_msg"
+        ],
+        vec![
+            "v3-neg-ffi-dead-live-arg",
+            None,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v3n15",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3n15"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![4, 7, 7],
+                        vec![9, "xfn_v3n15h"],
+                        vec![4, 7, 0],
+                        vec![9, "rt_ffi_read_u8"],
+                        vec![4, 0, 0],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_v3n15h",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_v3n15h"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ]),
+            "call-clobbered register passed in rsi to rt_ffi_read_u8"
         ]
     ]
 }
