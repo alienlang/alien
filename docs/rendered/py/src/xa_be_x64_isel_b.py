@@ -3477,7 +3477,11 @@ def xa_be_x64_lower_inst_op_lc(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, 
             if al_num_eq(src_r, ag)
             else xa_be_x64_load_op_gpr(op_a, 11, loc_map, vmap, fr, None, data_map, tail(ldn_r))
         )
-        if ((not al_num_eq(r_d, 11)) and (not al_num_eq(src_r, 11))):
+        if al_truthy(xa_be_x64_nz_ctz_p(ctx, d0)):
+            __th_1 = (st0 if al_num_eq(r_d, src_r) else xa_be_x64_emit([163, r_d, r_d], st0))
+            __th_2 = xa_be_x64_emit([189, r_d, src_r], __th_1)
+            return xa_be_x64_store_gpr(d0_xloc, r_d, __th_2)
+        elif ((not al_num_eq(r_d, 11)) and (not al_num_eq(src_r, 11))):
             __th_1 = st0
             __th_2 = xa_be_x64_emit([4, 11, 64], __th_1)
             __th_3 = xa_be_x64_emit([78, r_d, src_r], __th_2)

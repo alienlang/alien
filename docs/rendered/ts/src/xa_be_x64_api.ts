@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 212 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 240 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -257,6 +257,7 @@ export function xaBeX64ShSlotTouch(ins: unknown, off: unknown, groot: unknown): 
     case 40n:
     case 42n:
     case 44n:
+    case 187n:
     case 120n:
     {
       if (((nth(2n, ins) === 5n) || (nth(3n, ins) === 5n))) {
@@ -268,6 +269,8 @@ export function xaBeX64ShSlotTouch(ins: unknown, off: unknown, groot: unknown): 
     case 41n:
     case 43n:
     case 45n:
+    case 188n:
+    case 190n:
     {
       if (((nth(1n, ins) === 5n) || (nth(2n, ins) === 5n))) {
         return sym("use");
@@ -385,6 +388,7 @@ function xaBeX64ShDeadWalk(iv: unknown, n: unknown, lblPos: unknown, kind: unkno
         }
       }
       case 51n:
+      case 191n:
       {
         return xaBeX64ShDeadWalk(iv, n, lblPos, kind, dst, callArityM, al_wrap((i + 1n)), wl, seen, b1);
       }
@@ -1312,6 +1316,8 @@ export function xaBeX64ShRbpEscapeP(ins: unknown): unknown {
     case 41n:
     case 43n:
     case 45n:
+    case 188n:
+    case 190n:
     case 72n:
     case 73n:
     case 74n:
@@ -1467,6 +1473,7 @@ export function xaBeX64GsGrowP(ins: unknown): unknown {
     case 40n:
     case 42n:
     case 44n:
+    case 187n:
     case 56n:
     case 57n:
     case 58n:
@@ -1477,6 +1484,7 @@ export function xaBeX64GsGrowP(ins: unknown): unknown {
     case 70n:
     case 77n:
     case 78n:
+    case 189n:
     case 80n:
     case 84n:
     case 93n:
@@ -1619,7 +1627,7 @@ function xaBeX64GsFlagsWalk(iv: unknown, n: unknown, lblPos: unknown, i: unknown
       } else {
         return xaBeX64GsFlagsWalk(iv, n, lblPos, al_wrap((i + 1n)), wl, mapPut(seen, i, true), b1);
       }
-    } else if ((op === 51n)) {
+    } else if (((op === 51n) || (op === 191n))) {
       return xaBeX64GsFlagsWalk(iv, n, lblPos, al_wrap((i + 1n)), wl, seen, b1);
     } else if (((op === 5n) || (op === 6n) || (op === 60n))) {
       return null;
@@ -1688,6 +1696,7 @@ export function xaBeX64GsLocalClobber(iv: unknown, i: unknown, n: unknown, r11Do
         case 8n:
         case 21n:
         case 51n:
+        case 191n:
         case 60n:
         case 75n:
         {
@@ -1922,7 +1931,542 @@ export function xaBeX64GuardSinkCfg(ir: unknown): unknown {
 }
 
 /**
- * Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
+ * Counts the `(blk-ref name ...)` operands naming each block anywhere in the worklist of operand trees, so a block
+ * reached by any branch, switch arm or handler edge other than the one being examined is never treated as single-entry.
+ */
+// local
+function xaBeX64NzcRefs(stk: unknown, m: unknown): unknown {
+  if ((stk === null)) {
+    return m;
+  } else if ((!pairp(head(stk)))) {
+    return xaBeX64NzcRefs(tail(stk), m);
+  } else if ((al_eq(head(head(stk)), sym("blk-ref")) && pairp(tail(head(stk))))) {
+    const nm = nth(1n, head(stk));
+    return xaBeX64NzcRefs(cons(tail(tail(head(stk))), tail(stk)), mapPut(m, nm, al_wrap(((m.has(nm) ? (m.get(nm) ?? null) : 0n) + 1n))));
+  } else {
+    return xaBeX64NzcRefs(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), m);
+  }
+}
+
+/** Pushes every instruction and terminator of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans. */
+// local
+function xaBeX64NzcAllForms(blks: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const b = xaAirVBlkAt(blks, i);
+    const insts = xaAirBlkInsts(b);
+    const acc1 = xaBeX64NzcInstsForms(insts, 0n, xaAirVNinsts(insts), cons(xaAirBlkTerm(b), acc));
+    return xaBeX64NzcAllForms(blks, al_wrap((i + 1n)), n, acc1);
+  }
+}
+
+/** Pushes the instructions i..n-1 of one block onto acc. */
+// local
+function xaBeX64NzcInstsForms(insts: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaBeX64NzcInstsForms(insts, al_wrap((i + 1n)), n, cons(xaAirVInstAt(insts, i), acc));
+  }
+}
+
+/** Maps every single-destination instruction's SSA name to that instruction (AIR-L defines each name once). */
+// local
+function xaBeX64NzcDefs(blks: unknown, i: unknown, n: unknown, m: unknown): unknown {
+  if ((i >= n)) {
+    return m;
+  } else {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blks, i));
+    return xaBeX64NzcDefs(blks, al_wrap((i + 1n)), n, xaBeX64NzcDefsInsts(insts, 0n, xaAirVNinsts(insts), m));
+  }
+}
+
+/** Adds the single-destination definitions of instructions i..n-1 to m. */
+// local
+function xaBeX64NzcDefsInsts(insts: unknown, i: unknown, n: unknown, m: unknown): unknown {
+  if ((i >= n)) {
+    return m;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const ds = xaAirInstDsts(ins);
+    return xaBeX64NzcDefsInsts(insts, al_wrap((i + 1n)), n, ((pairp(ds) && (tail(ds) === null)) ? mapPut(m, xaAirVDstName(head(ds)), ins) : m));
+  }
+}
+
+/** Splits an `l.ne`/`l.eq` of an i64 variable and an integer immediate (either order) into (var-name . k), else nil. */
+// local
+function xaBeX64NzcVarImm(args: unknown, valtbl: unknown): unknown {
+  const a = nth(0n, args);
+  const b = nth(1n, args);
+  if ((al_eq(xaAirVOpTag(a), sym("var")) &&
+    al_eq(xaAirVOpTag(b), sym("imm-i")) &&
+    al_equal(al_str(xaAirVOpType(a, valtbl)), "i64"))) {
+    return cons(xaAirVOpArg1(a), xaAirVOpArg1(b));
+  } else if ((al_eq(xaAirVOpTag(b), sym("var")) &&
+    al_eq(xaAirVOpTag(a), sym("imm-i")) &&
+    al_equal(al_str(xaAirVOpType(b, valtbl)), "i64"))) {
+    return cons(xaAirVOpArg1(b), xaAirVOpArg1(a));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when i64 instruction `ins` computes zero exactly when var v equals k: `v ^ k`, `v - k`, `v + (-k)` or
+ * `~v` for k = -1, so it is nonzero wherever v != k is known.
+ */
+// local
+function xaBeX64NzcDiffP(ins: unknown, v: unknown, k: unknown): unknown {
+  const op = al_str(xaAirInstOp(ins));
+  const args = xaAirInstArgs(ins);
+  const a = nth(0n, args);
+  const b = nth(1n, args);
+  const aV = (al_eq(xaAirVOpTag(a), sym("var")) && al_equal(xaAirVOpArg1(a), v));
+  const bV = (al_eq(xaAirVOpTag(b), sym("var")) && al_equal(xaAirVOpArg1(b), v));
+  const aK = (al_eq(xaAirVOpTag(a), sym("imm-i")) && al_bool((xaAirVOpArg1(a) === k)));
+  const bK = (al_eq(xaAirVOpTag(b), sym("imm-i")) && al_bool((xaAirVOpArg1(b) === k)));
+  if ((!(al_equal(al_str(xaAirVDstType(head(xaAirInstDsts(ins)))), "i64")))) {
+    return null;
+  } else if (al_equal(op, "l.xor")) {
+    return al_or((al_truthy(aV) ? bK : null), () => (al_truthy(bV) ? aK : null));
+  } else if (al_equal(op, "l.sub")) {
+    return (al_truthy(aV) ? bK : null);
+  } else if (al_equal(op, "l.add")) {
+    return al_or(
+      (
+        al_truthy(aV)
+          ? (al_eq(xaAirVOpTag(b), sym("imm-i")) && al_bool(((xaAirVOpArg1(b) + k) === 0n)))
+          : null
+      ),
+      () => (
+        al_truthy(bV)
+          ? (al_eq(xaAirVOpTag(a), sym("imm-i")) && al_bool(((xaAirVOpArg1(a) + k) === 0n)))
+          : null
+      )
+    );
+  } else if (al_equal(op, "l.not")) {
+    return (al_truthy(aV) ? al_bool((k === -1n)) : null);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Scans the instructions of a single-entry block in which v != k holds, adding to res the destination of each i64
+ * `l.ctz` whose operand is v (k = 0) or an earlier value of the block that is zero only when v = k.
+ */
+// local
+function xaBeX64NzcScan(insts: unknown, i: unknown, n: unknown, v: unknown, k: unknown, nzs: unknown, res: unknown): unknown {
+  if ((i >= n)) {
+    return res;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const ds = xaAirInstDsts(ins);
+    const d = ((pairp(ds) && (tail(ds) === null)) ? head(ds) : null);
+    const args = xaAirInstArgs(ins);
+    const a = (pairp(args) ? head(args) : null);
+    if ((d === null)) {
+      return xaBeX64NzcScan(insts, al_wrap((i + 1n)), n, v, k, nzs, res);
+    } else if ((al_equal(al_str(xaAirInstOp(ins)), "l.ctz") &&
+      al_eq(xaAirVOpTag(a), sym("var")) &&
+      al_equal(al_str(xaAirVDstType(d)), "i64") &&
+      nzs.has(xaAirVOpArg1(a)))) {
+      return xaBeX64NzcScan(insts, al_wrap((i + 1n)), n, v, k, nzs, mapPut(res, xaAirVDstName(d), true));
+    } else if (al_truthy(xaBeX64NzcDiffP(ins, v, k))) {
+      return xaBeX64NzcScan(insts, al_wrap((i + 1n)), n, v, k, mapPut(nzs, xaAirVDstName(d), true), res);
+    } else {
+      return xaBeX64NzcScan(insts, al_wrap((i + 1n)), n, v, k, nzs, res);
+    }
+  }
+}
+
+/**
+ * For block i ending in `br c T F` with c = `v != k` (or `v == k`), scans the arm where v != k when that arm is not
+ * the entry block, is not the other arm too, and has exactly one incoming reference (this branch).
+ */
+// local
+function xaBeX64NzcBlk(blks: unknown, i: unknown, defs: unknown, refs: unknown, valtbl: unknown, entry: unknown, res: unknown): unknown {
+  const tm = xaAirBlkTerm(xaAirVBlkAt(blks, i));
+  const targs = (pairp(tm) ? xaAirTermArgs(tm) : null);
+  const c = (pairp(targs) ? head(targs) : null);
+  const cdef = (
+    (pairp(tm) &&
+      al_equal(al_str(xaAirTermOp(tm)), "br") &&
+      al_eq(xaAirVOpTag(c), sym("var")) &&
+      defs.has(xaAirVOpArg1(c)))
+      ? (defs.get(xaAirVOpArg1(c)) ?? null)
+      : null
+  );
+  const cop = ((cdef === null) ? "" : al_str(xaAirInstOp(cdef)));
+  const vk = (
+    (al_equal(cop, "l.ne") || al_equal(cop, "l.eq"))
+      ? xaBeX64NzcVarImm(xaAirInstArgs(cdef), valtbl)
+      : null
+  );
+  const tn = ((vk === null) ? null : xaAirVOpArg1(nth(1n, targs)));
+  const fn = ((vk === null) ? null : xaAirVOpArg1(nth(2n, targs)));
+  const sn = (al_equal(cop, "l.ne") ? tn : fn);
+  if (((vk === null) ||
+    (!stringp(tn)) ||
+    (!stringp(fn)) ||
+    al_equal(tn, fn) ||
+    al_equal(sn, entry) ||
+    (!refs.has(sn)) ||
+    (!((refs.get(sn) ?? null) === 1n)))) {
+    return res;
+  } else {
+    return xaBeX64NzcTarget(blks, 0n, xaAirVNblks(blks), sn, head(vk), tail(vk), res);
+  }
+}
+
+/** Finds block sn and scans it with v != k known (an initial nonzero set {v} when k = 0). */
+// local
+function xaBeX64NzcTarget(blks: unknown, j: unknown, n: unknown, sn: unknown, v: unknown, k: unknown, res: unknown): unknown {
+  if ((j >= n)) {
+    return res;
+  } else if (al_equal(xaAirBlkName(xaAirVBlkAt(blks, j)), sn)) {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blks, j));
+    return xaBeX64NzcScan(insts, 0n, xaAirVNinsts(insts), v, k, ((k === 0n) ? mapPut(new Map(), v, true) : new Map()), res);
+  } else {
+    return xaBeX64NzcTarget(blks, al_wrap((j + 1n)), n, sn, v, k, res);
+  }
+}
+
+/** Applies xa-be-x64-nzc-blk to blocks i..n-1. */
+// local
+function xaBeX64NzcBlks(blks: unknown, i: unknown, n: unknown, defs: unknown, refs: unknown, valtbl: unknown, entry: unknown, res: unknown): unknown {
+  if ((i >= n)) {
+    return res;
+  } else {
+    return xaBeX64NzcBlks(blks, al_wrap((i + 1n)), n, defs, refs, valtbl, entry, xaBeX64NzcBlk(blks, i, defs, refs, valtbl, entry, res));
+  }
+}
+
+/** True when some instruction of blocks i..n-1 is an `l.ctz` (so functions without one skip the analysis). */
+// local
+function xaBeX64NzcHasCtzP(blks: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy(xaBeX64NzcInstsCtzP(xaAirBlkInsts(xaAirVBlkAt(blks, i)), 0n, xaAirVNinsts(xaAirBlkInsts(xaAirVBlkAt(blks, i)))))) {
+    return true;
+  } else {
+    return xaBeX64NzcHasCtzP(blks, al_wrap((i + 1n)), n);
+  }
+}
+
+/** True when one of instructions i..n-1 is an `l.ctz`. */
+// local
+function xaBeX64NzcInstsCtzP(insts: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else if (al_equal(al_str(xaAirInstOp(xaAirVInstAt(insts, i))), "l.ctz")) {
+    return true;
+  } else {
+    return xaBeX64NzcInstsCtzP(insts, al_wrap((i + 1n)), n);
+  }
+}
+
+/**
+ * Map of the `l.ctz` destinations whose i64 operand is nonzero on every path: the ctz sits in the sole successor
+ * reached when a dominating `v != k` branch holds, and its operand is v (k = 0) or a value zero only at v = k.
+ * Returns nil for functions without l.ctz. The x86-64 backend then emits a bare tzcnt (op 189).
+ */
+export function xaBeX64NzCtzMap(airFn: unknown): unknown {
+  const blks = xaAirFnBlocks(airFn);
+  const n = xaAirVNblks(blks);
+  if (((n === 0n) || (!(al_truthy(xaBeX64NzcHasCtzP(blks, 0n, n)))))) {
+    return null;
+  } else {
+    const refs = xaBeX64NzcRefs(xaBeX64NzcAllForms(blks, 0n, n, null), new Map());
+    const defs = xaBeX64NzcDefs(blks, 0n, n, new Map());
+    return xaBeX64NzcBlks(blks, 0n, n, defs, refs, xaAirFnValtbl(airFn), xaAirBlkName(xaAirVBlkAt(blks, 0n)), new Map());
+  }
+}
+
+/** True when ctx (slot 14, xa-be-x64-nz-ctz-map) proves the source of the `l.ctz` with destination d0 nonzero. */
+export function xaBeX64NzCtzP(ctx: unknown, d0: unknown): unknown {
+  const m = ((al_len(ctx) > 14n) ? al_at(ctx, 14n) : null);
+  return (al_bool((!(m === null))) && al_bool(m.has(xaAirVDstName(d0))));
+}
+
+/**
+ * MIR ALU opcode (23 add, 24 sub, 25 or, 26 and, 27 xor) of an i64 combine whose one operand is var w (the left
+ * one for sub), or 0.
+ */
+// local
+function xaBeX64RmwOp(ins: unknown, w: unknown): unknown {
+  const op = al_str(xaAirInstOp(ins));
+  const args = xaAirInstArgs(ins);
+  const a = nth(0n, args);
+  const b = nth(1n, args);
+  const aW = (al_eq(xaAirVOpTag(a), sym("var")) && al_equal(xaAirVOpArg1(a), w));
+  const bW = (al_eq(xaAirVOpTag(b), sym("var")) && al_equal(xaAirVOpArg1(b), w));
+  const code = (al_equal(op, "l.add") ? 23n : (al_equal(op, "l.sub") ? 24n : (al_equal(op, "l.or") ? 25n : (al_equal(op, "l.and") ? 26n : (al_equal(op, "l.xor") ? 27n : 0n)))));
+  if (((code === 0n) || (al_truthy(aW) && al_truthy(bW)))) {
+    return 0n;
+  } else if ((code === 24n)) {
+    if (al_truthy(aW)) {
+      return 24n;
+    } else {
+      return 0n;
+    }
+  } else if ((al_truthy(aW) || al_truthy(bW))) {
+    return code;
+  } else {
+    return 0n;
+  }
+}
+
+/**
+ * True for the AIR-L ops that may sit between the fused load and its combine: register-only and unable to trap,
+ * store or call, so delaying the load past them changes nothing.
+ */
+// local
+function xaBeX64RmwPureP(ins: unknown): unknown {
+  return xaAirRtInListP(
+    al_str(xaAirInstOp(ins)),
+    [
+      "l.add",
+      "l.sub",
+      "l.mul",
+      "l.and",
+      "l.or",
+      "l.xor",
+      "l.shl",
+      "l.shr",
+      "l.sar",
+      "l.not",
+      "l.neg",
+      "l.ctz",
+      "l.clz",
+      "l.popcnt",
+      "l.eq",
+      "l.ne",
+      "l.lt",
+      "l.le",
+      "l.gt",
+      "l.ge",
+      "l.ult",
+      "l.ule",
+      "l.ugt",
+      "l.uge",
+      "l.zext",
+      "l.sext",
+      "l.trunc"
+    ]
+  );
+}
+
+/** Index of the combine using w within the next `fuel` instructions after i (all pure until then), or -1. */
+// local
+function xaBeX64RmwFindOp(insts: unknown, k: unknown, n: unknown, w: unknown, fuel: unknown): unknown {
+  if (((k >= n) || (fuel <= 0n))) {
+    return -1n;
+  } else if ((xaBeX64RmwOp(xaAirVInstAt(insts, k), w) > 0n)) {
+    return k;
+  } else if (al_truthy(xaBeX64RmwPureP(xaAirVInstAt(insts, k)))) {
+    return xaBeX64RmwFindOp(insts, al_wrap((k + 1n)), n, w, al_wrap((fuel - 1n)));
+  } else {
+    return -1n;
+  }
+}
+
+/** GPR of var operand o under the function's allocation, or -1 when it is not a register-resident var. */
+// local
+function xaBeX64RmwGpr(o: unknown, ctx: unknown): unknown {
+  if (al_eq(xaAirVOpTag(o), sym("var"))) {
+    return xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(o), al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n)));
+  } else {
+    return -1n;
+  }
+}
+
+/** True when `ins` is a plain i64 `l.load`/`l.store` whose first two non-type operands are vars named p and o. */
+// local
+function xaBeX64RmwMemP(ins: unknown, opname: unknown, p: unknown, o: unknown): unknown {
+  const args = xaAirInstArgs(ins);
+  return (
+    al_equal(al_str(xaAirInstOp(ins)), opname) &&
+    (
+      al_eq(xaAirVOpTag(head(args)), sym("imm-type")) &&
+      (
+        al_equal(al_str(xaAirVOpArg1(head(args))), "i64") &&
+        (
+          al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
+          (
+            al_eq(xaAirVOpTag(nth(2n, args)), sym("var")) &&
+            (
+              al_bool((p === null)) ||
+              (al_equal(xaAirVOpArg1(nth(1n, args)), p) && al_equal(xaAirVOpArg1(nth(2n, args)), o))
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Records one fusible triple starting at load index i of a block in m: the load and combine are skipped and the
+ * store becomes `(op [b+i], x)`. Requires single-use i64 results, the combine directly before the store, the same
+ * register-resident base/offset vars on both memory ops, and only pure ops between load and combine.
+ */
+// local
+function xaBeX64RmwAt(insts: unknown, i: unknown, n: unknown, ctx: unknown, m: unknown): unknown {
+  const ld = xaAirVInstAt(insts, i);
+  const ds = xaAirInstDsts(ld);
+  if ((!(pairp(ds) &&
+    (tail(ds) === null) &&
+    al_equal(al_str(xaAirVDstType(head(ds))), "i64") &&
+    al_truthy(xaBeX64RmwMemP(ld, "l.load", null, null))))) {
+    return m;
+  } else {
+    const w = xaAirVDstName(head(ds));
+    const args = xaAirInstArgs(ld);
+    const p = xaAirVOpArg1(nth(1n, args));
+    const o = xaAirVOpArg1(nth(2n, args));
+    const k = (
+      al_equal(xaBeX64UseCnt(al_at(ctx, 8n), w), 1n)
+        ? xaBeX64RmwFindOp(insts, al_wrap((i + 1n)), n, w, 8n)
+        : -1n
+    );
+    const a = ((k >= 0n) ? xaAirVInstAt(insts, k) : null);
+    const ads = ((a === null) ? null : xaAirInstDsts(a));
+    const nw = (
+      (pairp(ads) && (tail(ads) === null) && al_equal(al_str(xaAirVDstType(head(ads))), "i64"))
+        ? xaAirVDstName(head(ads))
+        : null
+    );
+    const s = (((!(nw === null)) && (al_wrap((k + 1n)) < n)) ? xaAirVInstAt(insts, al_wrap((k + 1n))) : null);
+    const sv = ((s === null) ? null : nth(3n, xaAirInstArgs(s)));
+    const bg = xaBeX64RmwGpr(nth(1n, args), ctx);
+    const ig = xaBeX64RmwGpr(nth(2n, args), ctx);
+    if ((!((!(s === null)) &&
+      al_truthy(xaBeX64RmwMemP(s, "l.store", p, o)) &&
+      al_eq(xaAirVOpTag(sv), sym("var")) &&
+      al_equal(xaAirVOpArg1(sv), nw) &&
+      al_equal(xaBeX64UseCnt(al_at(ctx, 8n), nw), 1n) &&
+      (al_truthy(xaBeX64SibRegsOkP(bg, ig)) || al_truthy(xaBeX64SibRegsOkP(ig, bg)))))) {
+      return m;
+    } else {
+      const aargs = xaAirInstArgs(a);
+      const x = (
+        (al_eq(xaAirVOpTag(head(aargs)), sym("var")) && al_equal(xaAirVOpArg1(head(aargs)), w))
+          ? nth(1n, aargs)
+          : head(aargs)
+      );
+      const swap = al_bool((!(al_truthy(xaBeX64SibRegsOkP(bg, ig)))));
+      if ((!(al_eq(xaAirVOpTag(x), sym("var")) ||
+        (al_eq(xaAirVOpTag(x), sym("imm-i")) && al_truthy(xaBeX64I32Fits(xaAirVOpArg1(x))))))) {
+        return m;
+      } else {
+        return mapPut(mapPut(mapPut(m, ("s:" + w), true), ("s:" + nw), true), ("r:" + nw), [(al_truthy(swap) ? ig : bg), (al_truthy(swap) ? bg : ig), x, xaBeX64RmwOp(a, w)]);
+      }
+    }
+  }
+}
+
+/** Scans instructions i..n-1 of one block for fusible read-modify-write triples. */
+// local
+function xaBeX64RmwInsts(insts: unknown, i: unknown, n: unknown, ctx: unknown, m: unknown): unknown {
+  if ((i >= n)) {
+    return m;
+  } else {
+    return xaBeX64RmwInsts(insts, al_wrap((i + 1n)), n, ctx, xaBeX64RmwAt(insts, i, n, ctx, m));
+  }
+}
+
+/** Scans blocks i..n-1. */
+// local
+function xaBeX64RmwBlks(blks: unknown, i: unknown, n: unknown, ctx: unknown, m: unknown): unknown {
+  if ((i >= n)) {
+    return m;
+  } else {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blks, i));
+    return xaBeX64RmwBlks(blks, al_wrap((i + 1n)), n, ctx, xaBeX64RmwInsts(insts, 0n, xaAirVNinsts(insts), ctx, m));
+  }
+}
+
+/**
+ * Map of the fused read-modify-write triples of a function (keys "s:<load or combine dst>" are skipped,
+ * "r:<combine dst>" gives the store's `(base-gpr idx-gpr x-operand alu-op)`), or nil when there is none.
+ */
+export function xaBeX64RmwMap(airFn: unknown, ctx: unknown): unknown {
+  const blks = xaAirFnBlocks(airFn);
+  const m = xaBeX64RmwBlks(blks, 0n, xaAirVNblks(blks), ctx, new Map());
+  if ((al_len(m) === 0n)) {
+    return null;
+  } else {
+    return m;
+  }
+}
+
+/** True for the ALU opcodes a read-modify-write (190) may name. */
+export function xaBeX64RmwAluP(op: unknown): unknown {
+  return (numberp(op) && (al_bool((!f64p(op))) && (al_bool((op >= 23n)) && al_bool((op <= 27n)))));
+}
+
+/**
+ * The fusion entry of AIR instruction ins (ctx slot 15): 'skip for a fused load or combine, the store's entry for a
+ * fused store, else nil.
+ */
+export function xaBeX64RmwEntry(ctx: unknown, ins: unknown): unknown {
+  const m = ((al_len(ctx) > 15n) ? al_at(ctx, 15n) : null);
+  if ((m === null)) {
+    return null;
+  } else {
+    const ds = xaAirInstDsts(ins);
+    if ((pairp(ds) && (tail(ds) === null) && m.has(("s:" + xaAirVDstName(head(ds)))))) {
+      return sym("skip");
+    } else if (((ds === null) &&
+      al_equal(al_str(xaAirInstOp(ins)), "l.store") &&
+      pairp(tail(tail(tail(xaAirInstArgs(ins))))) &&
+      al_eq(xaAirVOpTag(nth(3n, xaAirInstArgs(ins))), sym("var")))) {
+      return (m.get(("r:" + xaAirVOpArg1(nth(3n, xaAirInstArgs(ins))))) ?? null);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * True when one of instructions i..j-1 (below n) belongs to a fused read-modify-write triple, so no lookahead
+ * fusion may consume it (its load or combine is skipped and its store reads the operands' registers).
+ */
+export function xaBeX64RmwNearP(ctx: unknown, insts: unknown, i: unknown, j: unknown, n: unknown): unknown {
+  if (((i >= j) || (i >= n) || (!(al_len(ctx) > 15n)) || (al_at(ctx, 15n) === null))) {
+    return null;
+  } else if ((!(xaBeX64RmwEntry(ctx, xaAirVInstAt(insts, i)) === null))) {
+    return true;
+  } else {
+    return xaBeX64RmwNearP(ctx, insts, al_wrap((i + 1n)), j, n);
+  }
+}
+
+/** Emits a fused store `(190 b i x 0 op)`, loading an immediate or spilled combine operand into r11 first. */
+export function xaBeX64EmitRmw(e: unknown, ctx: unknown, st: unknown): unknown {
+  const x = nth(2n, e);
+  const xg = xaBeX64RmwGpr(x, ctx);
+  if ((xg >= 0n)) {
+    return xaBeX64Emit([190n, nth(0n, e), nth(1n, e), xg, 0n, nth(3n, e)], st);
+  } else {
+    const __th_1 = st;
+    const __th_2 = xaBeX64LoadOpGpr(
+      x,
+      11n,
+      al_at(ctx, 2n),
+      al_at(ctx, 3n),
+      al_at(ctx, 4n),
+      null,
+      al_at(ctx, 1n),
+      __th_1
+    );
+    return xaBeX64Emit([190n, nth(0n, e), nth(1n, e), 11n, 0n, nth(3n, e)], __th_2);
+  }
+}
+
+/**
  * Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
  * `sv-m` and `td`, finishing with stack-guard sinking onto the function's frame pushes.
  */
@@ -1954,7 +2498,7 @@ export function xaBeX64EmitFnBodySvTd(airLFn: unknown, raRes: unknown, locMap: u
   const jtblBlkM = head(jblRes);
   const cmod2 = tail(jblRes);
   const layout = xaAirOptLoopLayout(emitOrd, blks, bmap, null, null);
-  const ctx = [
+  const ctx0 = [
     fnLblMap,
     dataMap,
     locMap,
@@ -1968,8 +2512,11 @@ export function xaBeX64EmitFnBodySvTd(airLFn: unknown, raRes: unknown, locMap: u
     tail(layout),
     xaBeX64SavePlanMap(xaAirRaResSavePlan(raRes), new Map()),
     jtblBlkM,
-    td
+    td,
+    xaBeX64NzCtzMap(airLFn),
+    null
   ];
+  const ctx = vecSet(ctx0, 15n, xaBeX64RmwMap(airLFn, ctx0));
   const st0 = [null, null, xaDwsX64Reset(cmod2)];
   const st1 = xaBeX64EmitPrologueOpts(fnLbl, entryAliases, noguardP, fr, st0);
   const st2 = xaBeX64EmitEntryParams(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, st1);
@@ -3538,14 +4085,14 @@ function xaBeX64CompileModLoopFacts(funcs: unknown, fnLblMap: unknown, dataMap: 
 }
 
 /**
- * Starts each raw module leaf that other module functions call on a 16-byte boundary, as C compilers align
- * function entries; entry points called only from outside the module keep the packed layout.
+ * Starts each raw module leaf that other module functions call on a 32-byte boundary (`align32`, op 191): small hot
+ * leaves at a 48 mod 64 start measurably starve the front end; entry points called only from outside stay packed.
  */
 export function xaBeX64IpraAlign(ipra: unknown, fn: unknown, ir: unknown): unknown {
   if (((ipra === null) || (!(al_vec_ref(ipra, 3n)).has(xaAirFnName(fn))))) {
     return ir;
   } else {
-    return cons([51n], ir);
+    return cons([191n], ir);
   }
 }
 

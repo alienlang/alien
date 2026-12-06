@@ -84,9 +84,9 @@
        (if (and (fx= (nth 2 ins) 5) (xa-be-x64-sh-overlap-p (nth 3 ins) 32 off)) 'use nil))
       (14
        (if (fx= (nth 2 ins) 5) 'use nil))
-      ((148 40 42 44 120)
+      ((148 40 42 44 187 120)
        (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)) 'use nil))
-      ((41 43 45)
+      ((41 43 45 188 190)
        (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)) 'use nil))
       ((72 73 74)
        (if (fx= (nth 1 ins) 5) 'use nil))
@@ -139,7 +139,7 @@
          (if (has seen i)
            (xa-be-x64-sh-dead-p iv n lbl-pos kind dst call-arity-m wl seen b1)
            (xa-be-x64-sh-dead-walk iv n lbl-pos kind dst call-arity-m (fx+ i 1) wl (put seen i t) b1)))
-        (51 (xa-be-x64-sh-dead-walk iv n lbl-pos kind dst call-arity-m (fx+ i 1) wl seen b1))
+        ((51 191) (xa-be-x64-sh-dead-walk iv n lbl-pos kind dst call-arity-m (fx+ i 1) wl seen b1))
         ((5 6)
          (let* ((tgt (nth 2 ins))
                 (ti (get lbl-pos tgt)))
@@ -682,7 +682,7 @@
     (14 (fx= (nth 2 ins) 5))
     (148 (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)))
     (1 (and (fx= (nth 2 ins) 5) (not (fx= (nth 1 ins) 4))))
-    ((3 39 41 43 45 72 73 74 76 136 144 145) (fx= (nth 3 ins) 5))
+    ((3 39 41 43 45 188 190 72 73 74 76 136 144 145) (fx= (nth 3 ins) 5))
     ((17 56 71 79) (fx= (nth 2 ins) 5))
     (else nil)))
 
@@ -742,7 +742,7 @@
       (11 (and (fx= (nth 1 ins) 4) (not (and (numberp (nth 2 ins)) (fx>= (nth 2 ins) 0)))))
       ((72 73) (fx= (nth 3 ins) 4))
       ((76 140 145) (fx= (nth 2 ins) 4))
-      ((1 2 4 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70 77 78 80 84 93
+      ((1 2 4 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187 56 57 58 61 62 67 69 70 77 78 189 80 84 93
         120 132 135 137 183 138 139 141 143 148 163 177)
        (fx= (nth 1 ins) 4))
       (else nil))))
@@ -819,7 +819,7 @@
          (if (has seen i)
            (xa-be-x64-gs-flags-dead-p iv n lbl-pos wl seen b1)
            (xa-be-x64-gs-flags-walk iv n lbl-pos (fx+ i 1) wl (put seen i t) b1)))
-        ((fx= op 51) (xa-be-x64-gs-flags-walk iv n lbl-pos (fx+ i 1) wl seen b1))
+        ((or (fx= op 51) (fx= op 191)) (xa-be-x64-gs-flags-walk iv n lbl-pos (fx+ i 1) wl seen b1))
         ((or (fx= op 5) (fx= op 6) (fx= op 60)) nil)
         ((or (fx= op 7) (fx= op 8))
          (let* ((tgt (nth 1 ins))
@@ -856,7 +856,7 @@
     'unknown
     (let* ((ins (vec-ref iv i))
            (op (car ins)))
-      (if (case op ((0 5 6 7 8 21 51 60 75) t) (else nil))
+      (if (case op ((0 5 6 7 8 21 51 191 60 75) t) (else nil))
         'unknown
         (let ((u (xa-be-x64-lv-step ins 0 nil nil nil 61759))
               (a (xa-be-x64-lv-step ins 131071 nil nil nil 61759)))
@@ -968,7 +968,306 @@
                 (xa-be-x64-gs-rebuild iv 0 n g0 nil)
                 ir))))))))
 
-;; Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
+;;; ---- Proven-nonzero l.ctz operands (tzcnt with no zero guard) ----
+
+;; Counts the `(blk-ref name ...)` operands naming each block anywhere in the worklist of operand trees, so a block
+;; reached by any branch, switch arm or handler edge other than the one being examined is never treated as single-entry.
+(def- xa-be-x64-nzc-refs (stk m)
+  (cond
+    ((null stk) m)
+    ((not (pairp (car stk))) (xa-be-x64-nzc-refs (cdr stk) m))
+    ((and (eq (car (car stk)) 'blk-ref) (pairp (cdr (car stk))))
+     (let ((nm (nth 1 (car stk))))
+       (xa-be-x64-nzc-refs (cons (cdr (cdr (car stk))) (cdr stk)) (put m nm (fx+ (if (has m nm) (get m nm) 0) 1)))))
+    (t (xa-be-x64-nzc-refs (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) m))))
+
+;; Pushes every instruction and terminator of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans.
+(def- xa-be-x64-nzc-all-forms (blks i n acc)
+  (if (fx>= i n)
+    acc
+    (let* ((b (xa-air-v-blk-at blks i))
+           (insts (xa-air-blk-insts b))
+           (acc1 (xa-be-x64-nzc-insts-forms insts 0 (xa-air-v-ninsts insts) (cons (xa-air-blk-term b) acc))))
+      (xa-be-x64-nzc-all-forms blks (fx+ i 1) n acc1))))
+
+;; Pushes the instructions i..n-1 of one block onto acc.
+(def- xa-be-x64-nzc-insts-forms (insts i n acc)
+  (if (fx>= i n) acc (xa-be-x64-nzc-insts-forms insts (fx+ i 1) n (cons (xa-air-v-inst-at insts i) acc))))
+
+;; Maps every single-destination instruction's SSA name to that instruction (AIR-L defines each name once).
+(def- xa-be-x64-nzc-defs (blks i n m)
+  (if (fx>= i n)
+    m
+    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i))))
+      (xa-be-x64-nzc-defs blks (fx+ i 1) n (xa-be-x64-nzc-defs-insts insts 0 (xa-air-v-ninsts insts) m)))))
+
+;; Adds the single-destination definitions of instructions i..n-1 to m.
+(def- xa-be-x64-nzc-defs-insts (insts i n m)
+  (if (fx>= i n)
+    m
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (ds (xa-air-inst-dsts ins)))
+      (xa-be-x64-nzc-defs-insts insts (fx+ i 1) n
+        (if (and (pairp ds) (null (cdr ds))) (put m (xa-air-v-dst-name (car ds)) ins) m)))))
+
+;; Splits an `l.ne`/`l.eq` of an i64 variable and an integer immediate (either order) into (var-name . k), else nil.
+(def- xa-be-x64-nzc-var-imm (args valtbl)
+  (let ((a (nth 0 args)) (b (nth 1 args)))
+    (cond
+      ((and (eq (xa-air-v-op-tag a) 'var) (eq (xa-air-v-op-tag b) 'imm-i)
+            (equal (str (xa-air-v-op-type a valtbl)) "i64"))
+       (cons (xa-air-v-op-arg1 a) (xa-air-v-op-arg1 b)))
+      ((and (eq (xa-air-v-op-tag b) 'var) (eq (xa-air-v-op-tag a) 'imm-i)
+            (equal (str (xa-air-v-op-type b valtbl)) "i64"))
+       (cons (xa-air-v-op-arg1 b) (xa-air-v-op-arg1 a)))
+      (t nil))))
+
+;; True when i64 instruction `ins` computes zero exactly when var v equals k: `v ^ k`, `v - k`, `v + (-k)` or
+;; `~v` for k = -1, so it is nonzero wherever v != k is known.
+(def- xa-be-x64-nzc-diff-p (ins v k)
+  (let* ((op (str (xa-air-inst-op ins)))
+         (args (xa-air-inst-args ins))
+         (a (nth 0 args))
+         (b (nth 1 args))
+         (a-v (and (eq (xa-air-v-op-tag a) 'var) (equal (xa-air-v-op-arg1 a) v)))
+         (b-v (and (eq (xa-air-v-op-tag b) 'var) (equal (xa-air-v-op-arg1 b) v)))
+         (a-k (and (eq (xa-air-v-op-tag a) 'imm-i) (= (xa-air-v-op-arg1 a) k)))
+         (b-k (and (eq (xa-air-v-op-tag b) 'imm-i) (= (xa-air-v-op-arg1 b) k))))
+    (cond
+      ((not (equal (str (xa-air-v-dst-type (car (xa-air-inst-dsts ins)))) "i64")) nil)
+      ((equal op "l.xor") (or (and a-v b-k) (and b-v a-k)))
+      ((equal op "l.sub") (and a-v b-k))
+      ((equal op "l.add") (or (and a-v (eq (xa-air-v-op-tag b) 'imm-i) (= (+ (xa-air-v-op-arg1 b) k) 0))
+                              (and b-v (eq (xa-air-v-op-tag a) 'imm-i) (= (+ (xa-air-v-op-arg1 a) k) 0))))
+      ((equal op "l.not") (and a-v (= k -1)))
+      (t nil))))
+
+;; Scans the instructions of a single-entry block in which v != k holds, adding to res the destination of each i64
+;; `l.ctz` whose operand is v (k = 0) or an earlier value of the block that is zero only when v = k.
+(def- xa-be-x64-nzc-scan (insts i n v k nzs res)
+  (if (fx>= i n)
+    res
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (ds (xa-air-inst-dsts ins))
+           (d (if (and (pairp ds) (null (cdr ds))) (car ds) nil))
+           (args (xa-air-inst-args ins))
+           (a (if (pairp args) (car args) nil)))
+      (cond
+        ((null d) (xa-be-x64-nzc-scan insts (fx+ i 1) n v k nzs res))
+        ((and (equal (str (xa-air-inst-op ins)) "l.ctz") (eq (xa-air-v-op-tag a) 'var)
+              (equal (str (xa-air-v-dst-type d)) "i64") (has nzs (xa-air-v-op-arg1 a)))
+         (xa-be-x64-nzc-scan insts (fx+ i 1) n v k nzs (put res (xa-air-v-dst-name d) t)))
+        ((xa-be-x64-nzc-diff-p ins v k)
+         (xa-be-x64-nzc-scan insts (fx+ i 1) n v k (put nzs (xa-air-v-dst-name d) t) res))
+        (t (xa-be-x64-nzc-scan insts (fx+ i 1) n v k nzs res))))))
+
+;; For block i ending in `br c T F` with c = `v != k` (or `v == k`), scans the arm where v != k when that arm is not
+;; the entry block, is not the other arm too, and has exactly one incoming reference (this branch).
+(def- xa-be-x64-nzc-blk (blks i defs refs valtbl entry res)
+  (let* ((tm (xa-air-blk-term (xa-air-v-blk-at blks i)))
+         (targs (if (pairp tm) (xa-air-term-args tm) nil))
+         (c (if (pairp targs) (car targs) nil))
+         (cdef (if (and (pairp tm) (equal (str (xa-air-term-op tm)) "br") (eq (xa-air-v-op-tag c) 'var)
+                        (has defs (xa-air-v-op-arg1 c)))
+                 (get defs (xa-air-v-op-arg1 c))
+                 nil))
+         (cop (if (null cdef) "" (str (xa-air-inst-op cdef))))
+         (vk (if (or (equal cop "l.ne") (equal cop "l.eq")) (xa-be-x64-nzc-var-imm (xa-air-inst-args cdef) valtbl) nil))
+         (tn (if (null vk) nil (xa-air-v-op-arg1 (nth 1 targs))))
+         (fn (if (null vk) nil (xa-air-v-op-arg1 (nth 2 targs))))
+         (sn (if (equal cop "l.ne") tn fn)))
+    (if (or (null vk) (not (stringp tn)) (not (stringp fn)) (equal tn fn) (equal sn entry)
+            (not (has refs sn)) (not (fx= (get refs sn) 1)))
+      res
+      (xa-be-x64-nzc-target blks 0 (xa-air-v-nblks blks) sn (car vk) (cdr vk) res))))
+
+;; Finds block sn and scans it with v != k known (an initial nonzero set {v} when k = 0).
+(def- xa-be-x64-nzc-target (blks j n sn v k res)
+  (cond
+    ((fx>= j n) res)
+    ((equal (xa-air-blk-name (xa-air-v-blk-at blks j)) sn)
+     (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks j))))
+       (xa-be-x64-nzc-scan insts 0 (xa-air-v-ninsts insts) v k (if (= k 0) (put (map) v t) (map)) res)))
+    (t (xa-be-x64-nzc-target blks (fx+ j 1) n sn v k res))))
+
+;; Applies xa-be-x64-nzc-blk to blocks i..n-1.
+(def- xa-be-x64-nzc-blks (blks i n defs refs valtbl entry res)
+  (if (fx>= i n)
+    res
+    (xa-be-x64-nzc-blks blks (fx+ i 1) n defs refs valtbl entry (xa-be-x64-nzc-blk blks i defs refs valtbl entry res))))
+
+;; True when some instruction of blocks i..n-1 is an `l.ctz` (so functions without one skip the analysis).
+(def- xa-be-x64-nzc-has-ctz-p (blks i n)
+  (cond
+    ((fx>= i n) nil)
+    ((xa-be-x64-nzc-insts-ctz-p (xa-air-blk-insts (xa-air-v-blk-at blks i)) 0
+       (xa-air-v-ninsts (xa-air-blk-insts (xa-air-v-blk-at blks i)))) t)
+    (t (xa-be-x64-nzc-has-ctz-p blks (fx+ i 1) n))))
+
+;; True when one of instructions i..n-1 is an `l.ctz`.
+(def- xa-be-x64-nzc-insts-ctz-p (insts i n)
+  (cond
+    ((fx>= i n) nil)
+    ((equal (str (xa-air-inst-op (xa-air-v-inst-at insts i))) "l.ctz") t)
+    (t (xa-be-x64-nzc-insts-ctz-p insts (fx+ i 1) n))))
+
+;; Map of the `l.ctz` destinations whose i64 operand is nonzero on every path: the ctz sits in the sole successor
+;; reached when a dominating `v != k` branch holds, and its operand is v (k = 0) or a value zero only at v = k.
+;; Returns nil for functions without l.ctz. The x86-64 backend then emits a bare tzcnt (op 189).
+(def xa-be-x64-nz-ctz-map (air-fn)
+  (let* ((blks (xa-air-fn-blocks air-fn))
+         (n (xa-air-v-nblks blks)))
+    (if (or (fx= n 0) (not (xa-be-x64-nzc-has-ctz-p blks 0 n)))
+      nil
+      (let ((refs (xa-be-x64-nzc-refs (xa-be-x64-nzc-all-forms blks 0 n nil) (map)))
+            (defs (xa-be-x64-nzc-defs blks 0 n (map))))
+        (xa-be-x64-nzc-blks blks 0 n defs refs (xa-air-fn-valtbl air-fn)
+          (xa-air-blk-name (xa-air-v-blk-at blks 0)) (map))))))
+
+;; True when ctx (slot 14, xa-be-x64-nz-ctz-map) proves the source of the `l.ctz` with destination d0 nonzero.
+(def xa-be-x64-nz-ctz-p (ctx d0)
+  (let ((m (if (fx> (vec-len ctx) 14) (at ctx 14) nil)))
+    (and (not (null m)) (has m (xa-air-v-dst-name d0)))))
+
+;;; ---- Read-modify-write fusion: `w = l.load p o; ...; n = w OP x; l.store p o n` -> `OP qword [p+o], x` ----
+
+;; MIR ALU opcode (23 add, 24 sub, 25 or, 26 and, 27 xor) of an i64 combine whose one operand is var w (the left
+;; one for sub), or 0.
+(def- xa-be-x64-rmw-op (ins w)
+  (let* ((op (str (xa-air-inst-op ins)))
+         (args (xa-air-inst-args ins))
+         (a (nth 0 args))
+         (b (nth 1 args))
+         (a-w (and (eq (xa-air-v-op-tag a) 'var) (equal (xa-air-v-op-arg1 a) w)))
+         (b-w (and (eq (xa-air-v-op-tag b) 'var) (equal (xa-air-v-op-arg1 b) w)))
+         (code (cond ((equal op "l.add") 23) ((equal op "l.sub") 24) ((equal op "l.or") 25)
+                     ((equal op "l.and") 26) ((equal op "l.xor") 27) (t 0))))
+    (cond
+      ((or (fx= code 0) (and a-w b-w)) 0)
+      ((fx= code 24) (if a-w 24 0))
+      ((or a-w b-w) code)
+      (t 0))))
+
+;; True for the AIR-L ops that may sit between the fused load and its combine: register-only and unable to trap,
+;; store or call, so delaying the load past them changes nothing.
+(def- xa-be-x64-rmw-pure-p (ins)
+  (xa-air-rt-in-list-p (str (xa-air-inst-op ins))
+    '("l.add" "l.sub" "l.mul" "l.and" "l.or" "l.xor" "l.shl" "l.shr" "l.sar" "l.not" "l.neg" "l.ctz" "l.clz"
+      "l.popcnt" "l.eq" "l.ne" "l.lt" "l.le" "l.gt" "l.ge" "l.ult" "l.ule" "l.ugt" "l.uge" "l.zext" "l.sext" "l.trunc")))
+
+;; Index of the combine using w within the next `fuel` instructions after i (all pure until then), or -1.
+(def- xa-be-x64-rmw-find-op (insts k n w fuel)
+  (cond
+    ((or (fx>= k n) (fx<= fuel 0)) -1)
+    ((fx> (xa-be-x64-rmw-op (xa-air-v-inst-at insts k) w) 0) k)
+    ((xa-be-x64-rmw-pure-p (xa-air-v-inst-at insts k)) (xa-be-x64-rmw-find-op insts (fx+ k 1) n w (fx- fuel 1)))
+    (t -1)))
+
+;; GPR of var operand o under the function's allocation, or -1 when it is not a register-resident var.
+(def- xa-be-x64-rmw-gpr (o ctx)
+  (if (eq (xa-air-v-op-tag o) 'var)
+    (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 o) (at ctx 2) (at ctx 3) (at ctx 4)))
+    -1))
+
+;; True when `ins` is a plain i64 `l.load`/`l.store` whose first two non-type operands are vars named p and o.
+(def- xa-be-x64-rmw-mem-p (ins opname p o)
+  (let ((args (xa-air-inst-args ins)))
+    (and (equal (str (xa-air-inst-op ins)) opname)
+         (eq (xa-air-v-op-tag (car args)) 'imm-type) (equal (str (xa-air-v-op-arg1 (car args))) "i64")
+         (eq (xa-air-v-op-tag (nth 1 args)) 'var) (eq (xa-air-v-op-tag (nth 2 args)) 'var)
+         (or (null p) (and (equal (xa-air-v-op-arg1 (nth 1 args)) p) (equal (xa-air-v-op-arg1 (nth 2 args)) o))))))
+
+;; Records one fusible triple starting at load index i of a block in m: the load and combine are skipped and the
+;; store becomes `(op [b+i], x)`. Requires single-use i64 results, the combine directly before the store, the same
+;; register-resident base/offset vars on both memory ops, and only pure ops between load and combine.
+(def- xa-be-x64-rmw-at (insts i n ctx m)
+  (let* ((ld (xa-air-v-inst-at insts i))
+         (ds (xa-air-inst-dsts ld)))
+    (if (not (and (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-dst-type (car ds))) "i64")
+                  (xa-be-x64-rmw-mem-p ld "l.load" nil nil)))
+      m
+      (let* ((w (xa-air-v-dst-name (car ds)))
+             (args (xa-air-inst-args ld))
+             (p (xa-air-v-op-arg1 (nth 1 args)))
+             (o (xa-air-v-op-arg1 (nth 2 args)))
+             (k (if (equal (xa-be-x64-use-cnt (at ctx 8) w) 1) (xa-be-x64-rmw-find-op insts (fx+ i 1) n w 8) -1))
+             (a (if (fx>= k 0) (xa-air-v-inst-at insts k) nil))
+             (ads (if (null a) nil (xa-air-inst-dsts a)))
+             (nw (if (and (pairp ads) (null (cdr ads)) (equal (str (xa-air-v-dst-type (car ads))) "i64"))
+                   (xa-air-v-dst-name (car ads)) nil))
+             (s (if (and (not (null nw)) (fx< (fx+ k 1) n)) (xa-air-v-inst-at insts (fx+ k 1)) nil))
+             (sv (if (null s) nil (nth 3 (xa-air-inst-args s))))
+             (bg (xa-be-x64-rmw-gpr (nth 1 args) ctx))
+             (ig (xa-be-x64-rmw-gpr (nth 2 args) ctx)))
+        (if (not (and (not (null s)) (xa-be-x64-rmw-mem-p s "l.store" p o)
+                      (eq (xa-air-v-op-tag sv) 'var) (equal (xa-air-v-op-arg1 sv) nw)
+                      (equal (xa-be-x64-use-cnt (at ctx 8) nw) 1)
+                      (or (xa-be-x64-sib-regs-ok-p bg ig) (xa-be-x64-sib-regs-ok-p ig bg))))
+          m
+          (let* ((aargs (xa-air-inst-args a))
+                 (x (if (and (eq (xa-air-v-op-tag (car aargs)) 'var) (equal (xa-air-v-op-arg1 (car aargs)) w))
+                      (nth 1 aargs) (car aargs)))
+                 (swap (not (xa-be-x64-sib-regs-ok-p bg ig))))
+            (if (not (or (eq (xa-air-v-op-tag x) 'var)
+                         (and (eq (xa-air-v-op-tag x) 'imm-i) (xa-be-x64-i32-fits (xa-air-v-op-arg1 x)))))
+              m
+              (put (put (put m (cat "s:" w) t) (cat "s:" nw) t)
+                (cat "r:" nw) (list (if swap ig bg) (if swap bg ig) x (xa-be-x64-rmw-op a w))))))))))
+
+;; Scans instructions i..n-1 of one block for fusible read-modify-write triples.
+(def- xa-be-x64-rmw-insts (insts i n ctx m)
+  (if (fx>= i n) m (xa-be-x64-rmw-insts insts (fx+ i 1) n ctx (xa-be-x64-rmw-at insts i n ctx m))))
+
+;; Scans blocks i..n-1.
+(def- xa-be-x64-rmw-blks (blks i n ctx m)
+  (if (fx>= i n)
+    m
+    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i))))
+      (xa-be-x64-rmw-blks blks (fx+ i 1) n ctx (xa-be-x64-rmw-insts insts 0 (xa-air-v-ninsts insts) ctx m)))))
+
+;; Map of the fused read-modify-write triples of a function (keys "s:<load or combine dst>" are skipped,
+;; "r:<combine dst>" gives the store's `(base-gpr idx-gpr x-operand alu-op)`), or nil when there is none.
+(def xa-be-x64-rmw-map (air-fn ctx)
+  (let* ((blks (xa-air-fn-blocks air-fn))
+         (m (xa-be-x64-rmw-blks blks 0 (xa-air-v-nblks blks) ctx (map))))
+    (if (fx= (map-len m) 0) nil m)))
+
+;; True for the ALU opcodes a read-modify-write (190) may name.
+(def xa-be-x64-rmw-alu-p (op)
+  (and (numberp op) (not (f64p op)) (>= op 23) (<= op 27)))
+
+;; The fusion entry of AIR instruction ins (ctx slot 15): 'skip for a fused load or combine, the store's entry for a
+;; fused store, else nil.
+(def xa-be-x64-rmw-entry (ctx ins)
+  (let ((m (if (fx> (vec-len ctx) 15) (at ctx 15) nil)))
+    (if (null m)
+      nil
+      (let ((ds (xa-air-inst-dsts ins)))
+        (cond
+          ((and (pairp ds) (null (cdr ds)) (has m (cat "s:" (xa-air-v-dst-name (car ds))))) 'skip)
+          ((and (null ds) (equal (str (xa-air-inst-op ins)) "l.store") (pairp (cdr (cdr (cdr (xa-air-inst-args ins)))))
+                (eq (xa-air-v-op-tag (nth 3 (xa-air-inst-args ins))) 'var))
+           (get m (cat "r:" (xa-air-v-op-arg1 (nth 3 (xa-air-inst-args ins))))))
+          (t nil))))))
+
+;; True when one of instructions i..j-1 (below n) belongs to a fused read-modify-write triple, so no lookahead
+;; fusion may consume it (its load or combine is skipped and its store reads the operands' registers).
+(def xa-be-x64-rmw-near-p (ctx insts i j n)
+  (cond
+    ((or (fx>= i j) (fx>= i n) (not (fx> (vec-len ctx) 15)) (null (at ctx 15))) nil)
+    ((not (null (xa-be-x64-rmw-entry ctx (xa-air-v-inst-at insts i)))) t)
+    (t (xa-be-x64-rmw-near-p ctx insts (fx+ i 1) j n))))
+
+;; Emits a fused store `(190 b i x 0 op)`, loading an immediate or spilled combine operand into r11 first.
+(def xa-be-x64-emit-rmw (e ctx st)
+  (let* ((x (nth 2 e))
+         (xg (xa-be-x64-rmw-gpr x ctx)))
+    (if (fx>= xg 0)
+      (xa-be-x64-emit (list 190 (nth 0 e) (nth 1 e) xg 0 (nth 3 e)) st)
+      (->> st
+        (xa-be-x64-load-op-gpr x 11 (at ctx 2) (at ctx 3) (at ctx 4) nil (at ctx 1))
+        (xa-be-x64-emit (list 190 (nth 0 e) (nth 1 e) 11 0 (nth 3 e)))))))
+
 ;; Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
 ;; `sv-m` and `td`, finishing with stack-guard sinking onto the function's frame pushes.
 (def xa-be-x64-emit-fn-body-sv-td (air-l-fn ra-res loc-map vmap fr fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1 sv-m td)
@@ -988,9 +1287,10 @@
          (jtbl-blk-m (car jbl-res))
          (cmod2 (cdr jbl-res))
          (layout (xa-air-opt-loop-layout emit-ord blks bmap nil nil))
-         (ctx (vec fn-lbl-map data-map loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m (cdr layout)
-                (xa-be-x64-save-plan-map (xa-air-ra-res-save-plan ra-res) (map))
-                jtbl-blk-m td))
+         (ctx0 (vec fn-lbl-map data-map loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m (cdr layout)
+                 (xa-be-x64-save-plan-map (xa-air-ra-res-save-plan ra-res) (map))
+                 jtbl-blk-m td (xa-be-x64-nz-ctz-map air-l-fn) nil))
+         (ctx (vec-set ctx0 15 (xa-be-x64-rmw-map air-l-fn ctx0)))
          (st0 (list nil nil (xa-dws-x64-reset cmod2)))
          (st1 (xa-be-x64-emit-prologue-opts fn-lbl entry-aliases noguard-p fr st0))
          (st2 (xa-be-x64-emit-entry-params air-l-fn ra-res loc-map vmap fr target clo-self-vids st1))
@@ -1959,10 +2259,10 @@
           (xa-be-x64-compile-mod-loop-facts (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sv-m nogc-fns
             nhr-ctx (xa-be-x64-ipra-record ipra (car funcs) fn-ir) (cons (xa-be-x64-ipra-align ipra (car funcs) fn-ir) acc)))))))
 
-;; Starts each raw module leaf that other module functions call on a 16-byte boundary, as C compilers align
-;; function entries; entry points called only from outside the module keep the packed layout.
+;; Starts each raw module leaf that other module functions call on a 32-byte boundary (`align32`, op 191): small hot
+;; leaves at a 48 mod 64 start measurably starve the front end; entry points called only from outside stay packed.
 (def xa-be-x64-ipra-align (ipra fn ir)
-  (if (or (null ipra) (not (has (vec-ref ipra 3) (xa-air-fn-name fn)))) ir (cons '(51) ir)))
+  (if (or (null ipra) (not (has (vec-ref ipra 3) (xa-air-fn-name fn)))) ir (cons '(191) ir)))
 
 ;; Compute the GC and no-heap-regs facts once for all functions supplied to the module backend.
 (def xa-be-x64-compile-mod-loop-tgt-sv (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m acc)

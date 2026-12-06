@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 212 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 240 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -163,12 +163,12 @@ def xa_be_x64_sh_slot_touch(ins, off, groot):
             return sym("use")
         else:
             return None
-    elif al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 120):
+    elif al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 120):
         if (al_num_eq(nth(2, ins), 5) or al_num_eq(nth(3, ins), 5)):
             return sym("use")
         else:
             return None
-    elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45):
+    elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190):
         if (al_num_eq(nth(1, ins), 5) or al_num_eq(nth(2, ins), 5)):
             return sym("use")
         else:
@@ -248,7 +248,7 @@ def xa_be_x64_sh_dead_walk(iv, n, lbl_pos, kind, dst, call_arity_m, i, wl, seen:
                 return xa_be_x64_sh_dead_p(iv, n, lbl_pos, kind, dst, call_arity_m, wl, seen, b1)
             else:
                 return xa_be_x64_sh_dead_walk(iv, n, lbl_pos, kind, dst, call_arity_m, al_wrap((i + 1)), wl, map_put(seen, i, True), b1)
-        elif al_equal(__xar_case_k, 51):
+        elif al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 191):
             return xa_be_x64_sh_dead_walk(iv, n, lbl_pos, kind, dst, call_arity_m, al_wrap((i + 1)), wl, seen, b1)
         elif al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6):
             tgt = nth(2, ins)
@@ -979,7 +979,7 @@ def xa_be_x64_sh_rbp_escape_p(ins):
         return (al_bool(al_num_eq(nth(2, ins), 5)) or al_bool(al_num_eq(nth(3, ins), 5)))
     elif al_equal(__xar_case_k, 1):
         return (al_bool(al_num_eq(nth(2, ins), 5)) and al_bool((not al_num_eq(nth(1, ins), 4))))
-    elif al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 145):
+    elif al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 145):
         return al_bool(al_num_eq(nth(3, ins), 5))
     elif al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 79):
         return al_bool(al_num_eq(nth(2, ins), 5))
@@ -1076,7 +1076,7 @@ def xa_be_x64_gs_grow_p(ins):
         return al_bool(al_num_eq(nth(3, ins), 4))
     elif al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 145):
         return al_bool(al_num_eq(nth(2, ins), 4))
-    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 177):
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 177):
         return al_bool(al_num_eq(nth(1, ins), 4))
     else:
         return None
@@ -1178,7 +1178,7 @@ def xa_be_x64_gs_flags_walk(iv, n, lbl_pos, i, wl, seen: dict[Any, Any], budget)
                 return xa_be_x64_gs_flags_dead_p(iv, n, lbl_pos, wl, seen, b1)
             else:
                 return xa_be_x64_gs_flags_walk(iv, n, lbl_pos, al_wrap((i + 1)), wl, map_put(seen, i, True), b1)
-        elif al_num_eq(op, 51):
+        elif (al_num_eq(op, 51) or al_num_eq(op, 191)):
             return xa_be_x64_gs_flags_walk(iv, n, lbl_pos, al_wrap((i + 1)), wl, seen, b1)
         elif (al_num_eq(op, 5) or al_num_eq(op, 6) or al_num_eq(op, 60)):
             return None
@@ -1228,7 +1228,7 @@ def xa_be_x64_gs_local_clobber(iv, i, n, r11_done, fl_done, k):
     else:
         ins = al_vec_ref(iv, i)
         op = head(ins)
-        if al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 0) or al_equal(__xar_k, 5) or al_equal(__xar_k, 6) or al_equal(__xar_k, 7) or al_equal(__xar_k, 8) or al_equal(__xar_k, 21) or al_equal(__xar_k, 51) or al_equal(__xar_k, 60) or al_equal(__xar_k, 75) else None))(op)):
+        if al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 0) or al_equal(__xar_k, 5) or al_equal(__xar_k, 6) or al_equal(__xar_k, 7) or al_equal(__xar_k, 8) or al_equal(__xar_k, 21) or al_equal(__xar_k, 51) or al_equal(__xar_k, 191) or al_equal(__xar_k, 60) or al_equal(__xar_k, 75) else None))(op)):
             return sym("unknown")
         else:
             u = xa_be_x64_lv_step(ins, 0, None, None, None, 61759)
@@ -1415,7 +1415,467 @@ def xa_be_x64_guard_sink_cfg(ir):
                 else:
                     return ir
 
-# Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
+# Counts the `(blk-ref name ...)` operands naming each block anywhere in the worklist of operand trees, so a block
+# reached by any branch, switch arm or handler edge other than the one being examined is never treated as single-entry.
+# local
+def xa_be_x64_nzc_refs(stk, m):
+    if (stk is None):
+        return m
+    elif (not pairp(head(stk))):
+        return xa_be_x64_nzc_refs(tail(stk), m)
+    elif (al_eq(head(head(stk)), sym("blk-ref")) and pairp(tail(head(stk)))):
+        nm = nth(1, head(stk))
+        return xa_be_x64_nzc_refs(cons(tail(tail(head(stk))), tail(stk)), map_put(m, nm, al_wrap(((m.get(nm) if (nm in m) else 0) + 1))))
+    else:
+        return xa_be_x64_nzc_refs(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), m)
+
+# Pushes every instruction and terminator of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans.
+# local
+def xa_be_x64_nzc_all_forms(blks, i, n, acc):
+    if (i >= n):
+        return acc
+    else:
+        b = xa_air_v_blk_at(blks, i)
+        insts = xa_air_blk_insts(b)
+        acc1 = xa_be_x64_nzc_insts_forms(insts, 0, xa_air_v_ninsts(insts), cons(xa_air_blk_term(b), acc))
+        return xa_be_x64_nzc_all_forms(blks, al_wrap((i + 1)), n, acc1)
+
+# Pushes the instructions i..n-1 of one block onto acc.
+# local
+def xa_be_x64_nzc_insts_forms(insts, i, n, acc):
+    if (i >= n):
+        return acc
+    else:
+        return xa_be_x64_nzc_insts_forms(insts, al_wrap((i + 1)), n, cons(xa_air_v_inst_at(insts, i), acc))
+
+# Maps every single-destination instruction's SSA name to that instruction (AIR-L defines each name once).
+# local
+def xa_be_x64_nzc_defs(blks, i, n, m):
+    if (i >= n):
+        return m
+    else:
+        insts = xa_air_blk_insts(xa_air_v_blk_at(blks, i))
+        return xa_be_x64_nzc_defs(blks, al_wrap((i + 1)), n, xa_be_x64_nzc_defs_insts(insts, 0, xa_air_v_ninsts(insts), m))
+
+# Adds the single-destination definitions of instructions i..n-1 to m.
+# local
+def xa_be_x64_nzc_defs_insts(insts, i, n, m):
+    if (i >= n):
+        return m
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        return xa_be_x64_nzc_defs_insts(insts, al_wrap((i + 1)), n, (map_put(m, xa_air_v_dst_name(head(ds)), ins) if (pairp(ds) and (tail(ds) is None)) else m))
+
+# Splits an `l.ne`/`l.eq` of an i64 variable and an integer immediate (either order) into (var-name . k), else nil.
+# local
+def xa_be_x64_nzc_var_imm(args, valtbl):
+    a = nth(0, args)
+    b = nth(1, args)
+    if (al_eq(xa_air_v_op_tag(a), sym("var")) and
+        al_eq(xa_air_v_op_tag(b), sym("imm-i")) and
+        al_equal(str(xa_air_v_op_type(a, valtbl)), "i64")):
+        return cons(xa_air_v_op_arg1(a), xa_air_v_op_arg1(b))
+    elif (al_eq(xa_air_v_op_tag(b), sym("var")) and
+        al_eq(xa_air_v_op_tag(a), sym("imm-i")) and
+        al_equal(str(xa_air_v_op_type(b, valtbl)), "i64")):
+        return cons(xa_air_v_op_arg1(b), xa_air_v_op_arg1(a))
+    else:
+        return None
+
+# True when i64 instruction `ins` computes zero exactly when var v equals k: `v ^ k`, `v - k`, `v + (-k)` or
+# `~v` for k = -1, so it is nonzero wherever v != k is known.
+# local
+def xa_be_x64_nzc_diff_p(ins, v, k):
+    op = str(xa_air_inst_op(ins))
+    args = xa_air_inst_args(ins)
+    a = nth(0, args)
+    b = nth(1, args)
+    a_v = (al_eq(xa_air_v_op_tag(a), sym("var")) and al_equal(xa_air_v_op_arg1(a), v))
+    b_v = (al_eq(xa_air_v_op_tag(b), sym("var")) and al_equal(xa_air_v_op_arg1(b), v))
+    a_k = (al_eq(xa_air_v_op_tag(a), sym("imm-i")) and al_bool(al_num_eq(xa_air_v_op_arg1(a), k)))
+    b_k = (al_eq(xa_air_v_op_tag(b), sym("imm-i")) and al_bool(al_num_eq(xa_air_v_op_arg1(b), k)))
+    if (not al_equal(str(xa_air_v_dst_type(head(xa_air_inst_dsts(ins)))), "i64")):
+        return None
+    elif al_equal(op, "l.xor"):
+        return al_or((b_k if al_truthy(a_v) else None), lambda: (a_k if al_truthy(b_v) else None))
+    elif al_equal(op, "l.sub"):
+        return (b_k if al_truthy(a_v) else None)
+    elif al_equal(op, "l.add"):
+        return al_or(
+            (
+                (al_eq(xa_air_v_op_tag(b), sym("imm-i")) and al_bool(al_num_eq((xa_air_v_op_arg1(b) + k), 0)))
+                if al_truthy(a_v)
+                else None
+            ),
+            lambda: (
+                (al_eq(xa_air_v_op_tag(a), sym("imm-i")) and al_bool(al_num_eq((xa_air_v_op_arg1(a) + k), 0)))
+                if al_truthy(b_v)
+                else None
+            )
+        )
+    elif al_equal(op, "l.not"):
+        return (al_bool(al_num_eq(k, -1)) if al_truthy(a_v) else None)
+    else:
+        return None
+
+# Scans the instructions of a single-entry block in which v != k holds, adding to res the destination of each i64
+# `l.ctz` whose operand is v (k = 0) or an earlier value of the block that is zero only when v = k.
+# local
+def xa_be_x64_nzc_scan(insts, i, n, v, k, nzs, res):
+    if (i >= n):
+        return res
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        d = (head(ds) if (pairp(ds) and (tail(ds) is None)) else None)
+        args = xa_air_inst_args(ins)
+        a = (head(args) if pairp(args) else None)
+        if (d is None):
+            return xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, nzs, res)
+        elif (al_equal(str(xa_air_inst_op(ins)), "l.ctz") and
+            al_eq(xa_air_v_op_tag(a), sym("var")) and
+            al_equal(str(xa_air_v_dst_type(d)), "i64") and
+            (xa_air_v_op_arg1(a) in nzs)):
+            return xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, nzs, map_put(res, xa_air_v_dst_name(d), True))
+        elif al_truthy(xa_be_x64_nzc_diff_p(ins, v, k)):
+            return xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, map_put(nzs, xa_air_v_dst_name(d), True), res)
+        else:
+            return xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, nzs, res)
+
+# For block i ending in `br c T F` with c = `v != k` (or `v == k`), scans the arm where v != k when that arm is not
+# the entry block, is not the other arm too, and has exactly one incoming reference (this branch).
+# local
+def xa_be_x64_nzc_blk(blks, i, defs, refs, valtbl, entry, res):
+    tm = xa_air_blk_term(xa_air_v_blk_at(blks, i))
+    targs = (xa_air_term_args(tm) if pairp(tm) else None)
+    c = (head(targs) if pairp(targs) else None)
+    cdef = (
+        defs.get(xa_air_v_op_arg1(c))
+        if (pairp(tm) and
+            al_equal(str(xa_air_term_op(tm)), "br") and
+            al_eq(xa_air_v_op_tag(c), sym("var")) and
+            (xa_air_v_op_arg1(c) in defs))
+        else None
+    )
+    cop = ("" if (cdef is None) else str(xa_air_inst_op(cdef)))
+    vk = (
+        xa_be_x64_nzc_var_imm(xa_air_inst_args(cdef), valtbl)
+        if (al_equal(cop, "l.ne") or al_equal(cop, "l.eq"))
+        else None
+    )
+    tn = (None if (vk is None) else xa_air_v_op_arg1(nth(1, targs)))
+    fn = (None if (vk is None) else xa_air_v_op_arg1(nth(2, targs)))
+    sn = (tn if al_equal(cop, "l.ne") else fn)
+    if ((vk is None) or
+        (not stringp(tn)) or
+        (not stringp(fn)) or
+        al_equal(tn, fn) or
+        al_equal(sn, entry) or
+        (not (sn in refs)) or
+        (not al_num_eq(refs.get(sn), 1))):
+        return res
+    else:
+        return xa_be_x64_nzc_target(blks, 0, xa_air_v_nblks(blks), sn, head(vk), tail(vk), res)
+
+# Finds block sn and scans it with v != k known (an initial nonzero set {v} when k = 0).
+# local
+def xa_be_x64_nzc_target(blks, j, n, sn, v, k, res):
+    if (j >= n):
+        return res
+    elif al_equal(xa_air_blk_name(xa_air_v_blk_at(blks, j)), sn):
+        insts = xa_air_blk_insts(xa_air_v_blk_at(blks, j))
+        return xa_be_x64_nzc_scan(insts, 0, xa_air_v_ninsts(insts), v, k, (map_put({}, v, True) if al_num_eq(k, 0) else {}), res)
+    else:
+        return xa_be_x64_nzc_target(blks, al_wrap((j + 1)), n, sn, v, k, res)
+
+# Applies xa-be-x64-nzc-blk to blocks i..n-1.
+# local
+def xa_be_x64_nzc_blks(blks, i, n, defs, refs, valtbl, entry, res):
+    if (i >= n):
+        return res
+    else:
+        return xa_be_x64_nzc_blks(blks, al_wrap((i + 1)), n, defs, refs, valtbl, entry, xa_be_x64_nzc_blk(blks, i, defs, refs, valtbl, entry, res))
+
+# True when some instruction of blocks i..n-1 is an `l.ctz` (so functions without one skip the analysis).
+# local
+def xa_be_x64_nzc_has_ctz_p(blks, i, n):
+    if (i >= n):
+        return None
+    elif al_truthy(xa_be_x64_nzc_insts_ctz_p(xa_air_blk_insts(xa_air_v_blk_at(blks, i)), 0, xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(blks, i))))):
+        return True
+    else:
+        return xa_be_x64_nzc_has_ctz_p(blks, al_wrap((i + 1)), n)
+
+# True when one of instructions i..n-1 is an `l.ctz`.
+# local
+def xa_be_x64_nzc_insts_ctz_p(insts, i, n):
+    if (i >= n):
+        return None
+    elif al_equal(str(xa_air_inst_op(xa_air_v_inst_at(insts, i))), "l.ctz"):
+        return True
+    else:
+        return xa_be_x64_nzc_insts_ctz_p(insts, al_wrap((i + 1)), n)
+
+# Map of the `l.ctz` destinations whose i64 operand is nonzero on every path: the ctz sits in the sole successor
+# reached when a dominating `v != k` branch holds, and its operand is v (k = 0) or a value zero only at v = k.
+# Returns nil for functions without l.ctz. The x86-64 backend then emits a bare tzcnt (op 189).
+def xa_be_x64_nz_ctz_map(air_fn):
+    blks = xa_air_fn_blocks(air_fn)
+    n = xa_air_v_nblks(blks)
+    if (al_num_eq(n, 0) or (not al_truthy(xa_be_x64_nzc_has_ctz_p(blks, 0, n)))):
+        return None
+    else:
+        refs = xa_be_x64_nzc_refs(xa_be_x64_nzc_all_forms(blks, 0, n, None), {})
+        defs = xa_be_x64_nzc_defs(blks, 0, n, {})
+        return xa_be_x64_nzc_blks(blks, 0, n, defs, refs, xa_air_fn_valtbl(air_fn), xa_air_blk_name(xa_air_v_blk_at(blks, 0)), {})
+
+# True when ctx (slot 14, xa-be-x64-nz-ctz-map) proves the source of the `l.ctz` with destination d0 nonzero.
+def xa_be_x64_nz_ctz_p(ctx, d0):
+    m = (al_at(ctx, 14) if (al_len(ctx) > 14) else None)
+    return (al_bool((not (m is None))) and al_bool((xa_air_v_dst_name(d0) in m)))
+
+# MIR ALU opcode (23 add, 24 sub, 25 or, 26 and, 27 xor) of an i64 combine whose one operand is var w (the left
+# one for sub), or 0.
+# local
+def xa_be_x64_rmw_op(ins, w):
+    op = str(xa_air_inst_op(ins))
+    args = xa_air_inst_args(ins)
+    a = nth(0, args)
+    b = nth(1, args)
+    a_w = (al_eq(xa_air_v_op_tag(a), sym("var")) and al_equal(xa_air_v_op_arg1(a), w))
+    b_w = (al_eq(xa_air_v_op_tag(b), sym("var")) and al_equal(xa_air_v_op_arg1(b), w))
+    code = (23 if al_equal(op, "l.add") else (24 if al_equal(op, "l.sub") else (25 if al_equal(op, "l.or") else (26 if al_equal(op, "l.and") else (27 if al_equal(op, "l.xor") else 0)))))
+    if (al_num_eq(code, 0) or (al_truthy(a_w) and al_truthy(b_w))):
+        return 0
+    elif al_num_eq(code, 24):
+        if al_truthy(a_w):
+            return 24
+        else:
+            return 0
+    elif (al_truthy(a_w) or al_truthy(b_w)):
+        return code
+    else:
+        return 0
+
+# True for the AIR-L ops that may sit between the fused load and its combine: register-only and unable to trap,
+# store or call, so delaying the load past them changes nothing.
+# local
+def xa_be_x64_rmw_pure_p(ins):
+    return xa_air_rt_in_list_p(
+        str(xa_air_inst_op(ins)),
+        [
+            "l.add",
+            "l.sub",
+            "l.mul",
+            "l.and",
+            "l.or",
+            "l.xor",
+            "l.shl",
+            "l.shr",
+            "l.sar",
+            "l.not",
+            "l.neg",
+            "l.ctz",
+            "l.clz",
+            "l.popcnt",
+            "l.eq",
+            "l.ne",
+            "l.lt",
+            "l.le",
+            "l.gt",
+            "l.ge",
+            "l.ult",
+            "l.ule",
+            "l.ugt",
+            "l.uge",
+            "l.zext",
+            "l.sext",
+            "l.trunc"
+        ]
+    )
+
+# Index of the combine using w within the next `fuel` instructions after i (all pure until then), or -1.
+# local
+def xa_be_x64_rmw_find_op(insts, k, n, w, fuel):
+    if ((k >= n) or (fuel <= 0)):
+        return -1
+    elif (xa_be_x64_rmw_op(xa_air_v_inst_at(insts, k), w) > 0):
+        return k
+    elif al_truthy(xa_be_x64_rmw_pure_p(xa_air_v_inst_at(insts, k))):
+        return xa_be_x64_rmw_find_op(insts, al_wrap((k + 1)), n, w, al_wrap((fuel - 1)))
+    else:
+        return -1
+
+# GPR of var operand o under the function's allocation, or -1 when it is not a register-resident var.
+# local
+def xa_be_x64_rmw_gpr(o, ctx):
+    if al_eq(xa_air_v_op_tag(o), sym("var")):
+        return xa_be_x64_op_gpr_id(xa_be_x64_vreg_loc(xa_air_v_op_arg1(o), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4)))
+    else:
+        return -1
+
+# True when `ins` is a plain i64 `l.load`/`l.store` whose first two non-type operands are vars named p and o.
+# local
+def xa_be_x64_rmw_mem_p(ins, opname, p, o):
+    args = xa_air_inst_args(ins)
+    return (
+        al_equal(str(xa_air_inst_op(ins)), opname) and
+        (
+            al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")) and
+            (
+                al_equal(str(xa_air_v_op_arg1(head(args))), "i64") and
+                (
+                    al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
+                    (
+                        al_eq(xa_air_v_op_tag(nth(2, args)), sym("var")) and
+                        (
+                            al_bool((p is None)) or
+                            (al_equal(xa_air_v_op_arg1(nth(1, args)), p) and al_equal(xa_air_v_op_arg1(nth(2, args)), o))
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Records one fusible triple starting at load index i of a block in m: the load and combine are skipped and the
+# store becomes `(op [b+i], x)`. Requires single-use i64 results, the combine directly before the store, the same
+# register-resident base/offset vars on both memory ops, and only pure ops between load and combine.
+# local
+def xa_be_x64_rmw_at(insts, i, n, ctx, m):
+    ld = xa_air_v_inst_at(insts, i)
+    ds = xa_air_inst_dsts(ld)
+    if (not (pairp(ds) and
+        (tail(ds) is None) and
+        al_equal(str(xa_air_v_dst_type(head(ds))), "i64") and
+        al_truthy(xa_be_x64_rmw_mem_p(ld, "l.load", None, None)))):
+        return m
+    else:
+        w = xa_air_v_dst_name(head(ds))
+        args = xa_air_inst_args(ld)
+        p = xa_air_v_op_arg1(nth(1, args))
+        o = xa_air_v_op_arg1(nth(2, args))
+        k = (
+            xa_be_x64_rmw_find_op(insts, al_wrap((i + 1)), n, w, 8)
+            if al_equal(xa_be_x64_use_cnt(al_at(ctx, 8), w), 1)
+            else -1
+        )
+        a = (xa_air_v_inst_at(insts, k) if (k >= 0) else None)
+        ads = (None if (a is None) else xa_air_inst_dsts(a))
+        nw = (
+            xa_air_v_dst_name(head(ads))
+            if (pairp(ads) and (tail(ads) is None) and al_equal(str(xa_air_v_dst_type(head(ads))), "i64"))
+            else None
+        )
+        s = (
+            xa_air_v_inst_at(insts, al_wrap((k + 1)))
+            if ((not (nw is None)) and (al_wrap((k + 1)) < n))
+            else None
+        )
+        sv = (None if (s is None) else nth(3, xa_air_inst_args(s)))
+        bg = xa_be_x64_rmw_gpr(nth(1, args), ctx)
+        ig = xa_be_x64_rmw_gpr(nth(2, args), ctx)
+        if (not ((not (s is None)) and
+            al_truthy(xa_be_x64_rmw_mem_p(s, "l.store", p, o)) and
+            al_eq(xa_air_v_op_tag(sv), sym("var")) and
+            al_equal(xa_air_v_op_arg1(sv), nw) and
+            al_equal(xa_be_x64_use_cnt(al_at(ctx, 8), nw), 1) and
+            (al_truthy(xa_be_x64_sib_regs_ok_p(bg, ig)) or al_truthy(xa_be_x64_sib_regs_ok_p(ig, bg))))):
+            return m
+        else:
+            aargs = xa_air_inst_args(a)
+            x = (
+                nth(1, aargs)
+                if (al_eq(xa_air_v_op_tag(head(aargs)), sym("var")) and al_equal(xa_air_v_op_arg1(head(aargs)), w))
+                else head(aargs)
+            )
+            swap = al_bool((not al_truthy(xa_be_x64_sib_regs_ok_p(bg, ig))))
+            if (not (al_eq(xa_air_v_op_tag(x), sym("var")) or
+                (al_eq(xa_air_v_op_tag(x), sym("imm-i")) and al_truthy(xa_be_x64_i32_fits(xa_air_v_op_arg1(x)))))):
+                return m
+            else:
+                return map_put(map_put(map_put(m, ("s:" + w), True), ("s:" + nw), True), ("r:" + nw), [(ig if al_truthy(swap) else bg), (bg if al_truthy(swap) else ig), x, xa_be_x64_rmw_op(a, w)])
+
+# Scans instructions i..n-1 of one block for fusible read-modify-write triples.
+# local
+def xa_be_x64_rmw_insts(insts, i, n, ctx, m):
+    if (i >= n):
+        return m
+    else:
+        return xa_be_x64_rmw_insts(insts, al_wrap((i + 1)), n, ctx, xa_be_x64_rmw_at(insts, i, n, ctx, m))
+
+# Scans blocks i..n-1.
+# local
+def xa_be_x64_rmw_blks(blks, i, n, ctx, m):
+    if (i >= n):
+        return m
+    else:
+        insts = xa_air_blk_insts(xa_air_v_blk_at(blks, i))
+        return xa_be_x64_rmw_blks(blks, al_wrap((i + 1)), n, ctx, xa_be_x64_rmw_insts(insts, 0, xa_air_v_ninsts(insts), ctx, m))
+
+# Map of the fused read-modify-write triples of a function (keys "s:<load or combine dst>" are skipped,
+# "r:<combine dst>" gives the store's `(base-gpr idx-gpr x-operand alu-op)`), or nil when there is none.
+def xa_be_x64_rmw_map(air_fn, ctx):
+    blks = xa_air_fn_blocks(air_fn)
+    m = xa_be_x64_rmw_blks(blks, 0, xa_air_v_nblks(blks), ctx, {})
+    if al_num_eq(al_len(m), 0):
+        return None
+    else:
+        return m
+
+# True for the ALU opcodes a read-modify-write (190) may name.
+def xa_be_x64_rmw_alu_p(op):
+    return (numberp(op) and (al_bool((not f64p(op))) and (al_bool((op >= 23)) and al_bool((op <= 27)))))
+
+# The fusion entry of AIR instruction ins (ctx slot 15): 'skip for a fused load or combine, the store's entry for a
+# fused store, else nil.
+def xa_be_x64_rmw_entry(ctx, ins):
+    m = (al_at(ctx, 15) if (al_len(ctx) > 15) else None)
+    if (m is None):
+        return None
+    else:
+        ds = xa_air_inst_dsts(ins)
+        if (pairp(ds) and (tail(ds) is None) and (("s:" + xa_air_v_dst_name(head(ds))) in m)):
+            return sym("skip")
+        elif ((ds is None) and
+            al_equal(str(xa_air_inst_op(ins)), "l.store") and
+            pairp(tail(tail(tail(xa_air_inst_args(ins))))) and
+            al_eq(xa_air_v_op_tag(nth(3, xa_air_inst_args(ins))), sym("var"))):
+            return m.get(("r:" + xa_air_v_op_arg1(nth(3, xa_air_inst_args(ins)))))
+        else:
+            return None
+
+# True when one of instructions i..j-1 (below n) belongs to a fused read-modify-write triple, so no lookahead
+# fusion may consume it (its load or combine is skipped and its store reads the operands' registers).
+def xa_be_x64_rmw_near_p(ctx, insts, i, j, n):
+    if ((i >= j) or (i >= n) or (not (al_len(ctx) > 15)) or (al_at(ctx, 15) is None)):
+        return None
+    elif (not (xa_be_x64_rmw_entry(ctx, xa_air_v_inst_at(insts, i)) is None)):
+        return True
+    else:
+        return xa_be_x64_rmw_near_p(ctx, insts, al_wrap((i + 1)), j, n)
+
+# Emits a fused store `(190 b i x 0 op)`, loading an immediate or spilled combine operand into r11 first.
+def xa_be_x64_emit_rmw(e, ctx, st):
+    x = nth(2, e)
+    xg = xa_be_x64_rmw_gpr(x, ctx)
+    if (xg >= 0):
+        return xa_be_x64_emit([190, nth(0, e), nth(1, e), xg, 0, nth(3, e)], st)
+    else:
+        __th_1 = st
+        __th_2 = xa_be_x64_load_op_gpr(
+            x,
+            11,
+            al_at(ctx, 2),
+            al_at(ctx, 3),
+            al_at(ctx, 4),
+            None,
+            al_at(ctx, 1),
+            __th_1
+        )
+        return xa_be_x64_emit([190, nth(0, e), nth(1, e), 11, 0, nth(3, e)], __th_2)
+
 # Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
 # `sv-m` and `td`, finishing with stack-guard sinking onto the function's frame pushes.
 def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, target, clo_self_vids, cmod1, sv_m, td):
@@ -1461,7 +1921,7 @@ def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map
     jtbl_blk_m = head(jbl_res)
     cmod2 = tail(jbl_res)
     layout = xa_air_opt_loop_layout(emit_ord, blks, bmap, None, None)
-    ctx = [
+    ctx0 = [
         fn_lbl_map,
         data_map,
         loc_map,
@@ -1475,8 +1935,11 @@ def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map
         tail(layout),
         xa_be_x64_save_plan_map(xa_air_ra_res_save_plan(ra_res), {}),
         jtbl_blk_m,
-        td
+        td,
+        xa_be_x64_nz_ctz_map(air_l_fn),
+        None
     ]
+    ctx = vec_set(ctx0, 15, xa_be_x64_rmw_map(air_l_fn, ctx0))
     st0 = [None, None, xa_dws_x64_reset(cmod2)]
     st1 = xa_be_x64_emit_prologue_opts(fn_lbl, entry_aliases, noguard_p, fr, st0)
     st2 = xa_be_x64_emit_entry_params(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, st1)
@@ -2778,13 +3241,13 @@ def xa_be_x64_compile_mod_loop_facts(funcs, fn_lbl_map, data_map, cmod, fast_ra_
             cmod1 = nth(1, payload)
             return xa_be_x64_compile_mod_loop_facts(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx, xa_be_x64_ipra_record(ipra, head(funcs), fn_ir), cons(xa_be_x64_ipra_align(ipra, head(funcs), fn_ir), acc))
 
-# Starts each raw module leaf that other module functions call on a 16-byte boundary, as C compilers align
-# function entries; entry points called only from outside the module keep the packed layout.
+# Starts each raw module leaf that other module functions call on a 32-byte boundary (`align32`, op 191): small hot
+# leaves at a 48 mod 64 start measurably starve the front end; entry points called only from outside stay packed.
 def xa_be_x64_ipra_align(ipra, fn, ir):
     if ((ipra is None) or (not (xa_air_fn_name(fn) in ipra[3]))):
         return ir
     else:
-        return cons([51], ir)
+        return cons([191], ir)
 
 # Compute the GC and no-heap-regs facts once for all functions supplied to the module backend.
 def xa_be_x64_compile_mod_loop_tgt_sv(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, acc):

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 67 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 68 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2003,6 +2003,14 @@ function xavAmirExecBlk(idx, end, imap, st, fnName, metaNgc, isJtbl, jinfo, next
   }
 }
 
+/** True when register r still holds a same-block `lea-rip` of a jump table (an `xjtbl_` label). */
+// local
+/** @param {readonly unknown[]} lrip @param {bigint} r @returns {boolean} */
+function xavAmirJtblLripP(lrip, r) {
+  const ent = xavAmirLripEnt(lrip, r);
+  return (pairp(ent) ? (stringp(nth(1n, ent)) ? xavAmirUserNsP(nth(1n, ent), "xjtbl_") : null) : null);
+}
+
 /**
  * Pre-step checks of `ins` outside a verified jump-table dispatch load: any other `(44 dst base idx)` load whose base
  * still holds a same-block `lea-rip` of a jump table must index inside that table's span, and a rt_tail_guard
@@ -2023,6 +2031,10 @@ function xavAmirPreStepErr(ins, op, st, imap, lrip, jspanMap, rtTbls, fnName, id
     } else {
       return "";
     }
+  } else if (((op === 187n) &&
+    (!(lrip === null)) &&
+    (al_truthy(xavAmirJtblLripP(lrip, xavI2(ins))) || al_truthy(xavAmirJtblLripP(lrip, xavI3(ins)))))) {
+    return (fnName + "@" + al_str(idx) + ": unscaled SIB load from a jump table");
   } else if ((((op === 7n) || (op === 8n) || (op === 9n)) &&
     al_equal(xavI1(ins), "rt_tail_guard") &&
     (!(xavCdDead(al_at(st, 13n)) === 0n)))) {
@@ -3009,7 +3021,7 @@ function xavAmirJtblsShapeErr(jtbls, fnName) {
 /**
  * AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
  * nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
- * instruction (opcodes in 0..186), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+ * instruction (opcodes in 0..191), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
  */
 function xavAmirShapeErr(fents) {
   if ((!pairp(fents))) {
@@ -3020,7 +3032,7 @@ function xavAmirShapeErr(fents) {
     const okEnt = (al_bool((flen === 5n)) || al_bool((flen === 6n)));
     const ngc = (al_truthy(okEnt) ? nth(1n, fe) : 0n);
     const e = ((!al_truthy(okEnt)) ? null : ((!(numberp(ngc) && (ngc >= 0n) && (ngc <= 2147483647n))) ? (al_str(nth(0n, fe)) + ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): " + al_str(ngc)) : (() => {
-      const ie = xavIrShapeErr(nth(4n, fe), 0n, al_str(nth(0n, fe)), 186n);
+      const ie = xavIrShapeErr(nth(4n, fe), 0n, al_str(nth(0n, fe)), 191n);
       if ((!(ie === null))) {
         return ie;
       } else if ((flen === 6n)) {

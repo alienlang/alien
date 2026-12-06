@@ -476,10 +476,13 @@ func xaAirM4bTmplAlignOpP(op any) any {
 }
 
 // Test whether a routine's IR contains alignment directives, whose padding depends on the routine's entry address.
-// Both the live and the template path start such routines on a 16-byte boundary, so one layout serves every chunk.
+// Both the live and the template path start such routines on a 16-byte boundary, so one layout serves every chunk;
+// an align32 (191) would need a 32-byte start, so a runtime routine holding one fails closed.
 func xaAirM4bTmplAlignP(ir any) any {
 	if (ir == nil) {
 		return nil
+	} else if (numberp(alHead(alHead(ir))) && (alHead(alHead(ir)) == 191)) {
+		panic("xa-air-m4b-tmpl-align-p: align32 (191) is unsupported in runtime routines")
 	} else if alTruthy(xaAirM4bTmplAlignOpP(alHead(alHead(ir)))) {
 		return true
 	} else {

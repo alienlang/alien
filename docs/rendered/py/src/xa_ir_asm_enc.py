@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 231 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 235 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -84,6 +84,18 @@ def xa_align8_pad(n: int) -> int:
 def xa_align16_pad(n: int) -> int:
     return (al_wrap((0 - n)) & 15)
 
+# Compute bytes (0..31) needed to align an offset up to a 32-byte boundary.
+def xa_align32_pad(n: int) -> int:
+    return (al_wrap((0 - n)) & 31)
+
+# Padding of an `align32` (191): the explicit byte count a relaxer recorded as `(191 n)`, else the pad of pos. Pass 1
+# sizes against the chunk or stream offset and relaxation fixes n, so every later pass emits exactly those bytes.
+def xa_align32_op_pad(ins, pos: int) -> int:
+    if pairp(tail(ins)):
+        return nth(1, ins)
+    else:
+        return xa_align32_pad(pos)
+
 # Return exact encoded x86-64 machine-code byte length of any IR instruction (must match xa-enc-inst-raw).
 def xa_inst_size(ins, pos):
     __xar_case_k = head(ins)
@@ -133,13 +145,15 @@ def xa_inst_size(ins, pos):
         return xa_shiftri_size(nth(2, ins))
     elif al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139):
         return 4
+    elif al_equal(__xar_case_k, 189):
+        return 5
     elif al_equal(__xar_case_k, 38):
         return al_wrap((3 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
     elif al_equal(__xar_case_k, 40):
         return al_wrap((3 + xa_idx_disp_tail_len(nth(2, ins), xa_idx_disp(ins))))
-    elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45):
+    elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190):
         return al_wrap((2 + xa_idx_disp_tail_len(nth(1, ins), xa_idx_disp(ins))))
-    elif al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44):
+    elif al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187):
         return al_wrap((2 + xa_idx_disp_tail_len(nth(2, ins), xa_idx_disp(ins))))
     elif al_equal(__xar_case_k, 46) or al_equal(__xar_case_k, 47):
         return 8
@@ -151,6 +165,8 @@ def xa_inst_size(ins, pos):
         return xa_align8_pad(pos)
     elif al_equal(__xar_case_k, 51):
         return xa_align16_pad(pos)
+    elif al_equal(__xar_case_k, 191):
+        return xa_align32_op_pad(ins, pos)
     elif al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60):
         return al_wrap((2 + xa_reg_hi(nth(1, ins))))
     elif al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 71):
@@ -794,6 +810,16 @@ def xa_enc_inst_raw_high(ins, vaddr, lbls, acc):
         raise RuntimeError("xa-enc-inst-raw: op 185 is reserved/unsupported")
     elif al_equal(__xar_case_k, 186):
         return xa_enc_fence_raw(nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 187):
+        return xa_enc_idxop_disp_raw(1, 139, nth(1, ins), nth(2, ins), nth(3, ins), 0, xa_idx_disp(ins), acc)
+    elif al_equal(__xar_case_k, 188):
+        return xa_enc_idxop_disp_raw(1, 137, nth(3, ins), nth(1, ins), nth(2, ins), 0, xa_idx_disp(ins), acc)
+    elif al_equal(__xar_case_k, 189):
+        return xa_enc_tzcnt_raw(nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 191):
+        return xa_push_nops_raw(xa_align32_op_pad(ins, vaddr), acc)
+    elif al_equal(__xar_case_k, 190):
+        return xa_enc_idxop_disp_raw(1, xa_alu_rr_opcode(nth(5, ins)), nth(3, ins), nth(1, ins), nth(2, ins), 0, nth(4, ins), acc)
     else:
         return xa_enc_unary_raw(op, nth(1, ins), acc)
 
@@ -1008,6 +1034,13 @@ def xa_enc_bsf_raw(dst, src, acc):
     rex = xa_rex(1, xa_reg_hi(dst), 0, xa_reg_hi(src))
     mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src))
     return cons(xa_pk4(rex, 15, 188, mrm), acc)
+
+# Encode 64-bit tzcnt (F3 REX.W 0x0F 0xBC ModRM). Pre-BMI1 CPUs run it as bsf, which agrees for a nonzero source,
+# so the backend only selects it for an `l.ctz` operand proven nonzero.
+def xa_enc_tzcnt_raw(dst, src, acc):
+    rex = xa_rex(1, xa_reg_hi(dst), 0, xa_reg_hi(src))
+    mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src))
+    return cons(xa_pk5(243, rex, 15, 188, mrm), acc)
 
 # Encode 64-bit bit-scan-reverse (REX.W 0x0F 0xBD ModRM) for highest-set-bit/CLZ.
 def xa_enc_bsr_raw(dst, src, acc):
@@ -1725,11 +1758,13 @@ def xa_pass1_align_loop(insts, pos, vbase, acnt, tbl):
             sz = xa_inst_size(ins, pos)
             if (al_num_eq(op, 51) or al_num_eq(op, 50)):
                 return xa_pass1_align_loop(tail(insts), al_wrap((pos + sz)), vbase, al_wrap((acnt + 1)), tbl)
+            elif (al_num_eq(op, 191) and (tail(ins) is None)):
+                return xa_pass1_align_loop(tail(insts), al_wrap((pos + sz)), vbase, al_wrap((acnt + 3)), tbl)
             else:
                 return xa_pass1_align_loop(tail(insts), al_wrap((pos + sz)), vbase, acnt, tbl)
 
 # Bound rel8 using the full signed range, accounting for the branch's own shrink on forward edges.
-# Intervening instructions never grow; each alignment directive can add at most 15 bytes.
+# Intervening instructions never grow; each alignment directive can add at most 15 bytes (an align32 counts as 3).
 # local
 def xa_rel8_span_p(dst, pos, aligns, near_size):
     gap = al_wrap((dst - pos))
@@ -1761,6 +1796,10 @@ def xa_relax_pass1_loop(insts, oldp, newp, vbase, acnt, tbla, tbl1, acc):
             return xa_relax_p1_align16(ins, tail(insts), oldp, newp, vbase, acnt, tbla, tbl1, acc)
         elif al_num_eq(op, 50):
             return xa_relax_p1_align8(ins, tail(insts), oldp, newp, vbase, acnt, tbla, tbl1, acc)
+        elif (al_num_eq(op, 191) and (tail(ins) is None)):
+            osz = xa_align32_pad(oldp)
+            nsz = xa_align32_pad(newp)
+            return xa_relax_pass1_loop(tail(insts), al_wrap((oldp + osz)), al_wrap((newp + nsz)), vbase, al_wrap((acnt + 3)), tbla, tbl1, cons([191, nsz], acc))
         else:
             va = al_wrap((vbase + oldp))
             if (al_num_eq(op, 5) and al_truthy(xa_can_short_br_p(nth(2, ins), va, acnt, tbla, 6))):
@@ -2029,7 +2068,10 @@ def xa_stream_pass1_align_cursor(insts, pos, origin, evts, meta):
             next = al_wrap((pos + (xa_align16_pad(pos) if al_num_eq(op, 51) else xa_align8_pad(pos))))
             return xa_stream_pass1_align_cursor(rest, next, next, cons((al_wrap((al_wrap((pos - origin)) << 6)) | op), evts), al_wrap((meta + 2)))
         else:
-            if numberp(op):
+            if (al_num_eq(op, 191) and (tail(ins) is None)):
+                next = al_wrap((pos + xa_align32_pad(pos)))
+                return xa_stream_pass1_align_cursor(rest, next, next, cons((al_wrap((al_wrap((pos - origin)) << 6)) | 31), evts), al_wrap((meta + 6)))
+            elif numberp(op):
                 return xa_stream_pass1_align_cursor(rest, al_wrap((pos + xa_inst_size(ins, pos))), origin, evts, meta)
             else:
                 return None
@@ -2122,6 +2164,8 @@ def xa_relax_fn_events(evts, newp, vbase, tbla, usemap, gtbl, ltbl, brflags):
             p0 = al_wrap((newp + (ev >> 6)))
             if al_num_eq(op, 51):
                 return xa_relax_fn_events(rest, al_wrap((p0 + xa_align16_pad(p0))), vbase, tbla, usemap, gtbl, ltbl, brflags)
+            elif al_num_eq(op, 31):
+                return xa_relax_fn_events(rest, al_wrap((p0 + xa_align32_pad(p0))), vbase, tbla, usemap, gtbl, ltbl, brflags)
             else:
                 return xa_relax_fn_events(rest, al_wrap((p0 + xa_align8_pad(p0))), vbase, tbla, usemap, gtbl, ltbl, brflags)
 
@@ -2373,7 +2417,10 @@ def xa_stream_fn_pass2_unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc):
         op = head(ins)
         va = al_wrap((vbase + pos))
         __xar_case_k = op
-        if al_equal(__xar_case_k, 5):
+        if al_equal(__xar_case_k, 191):
+            pad = xa_align32_op_pad(ins, pos)
+            return xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + pad)), vbase, gtbl, ltbl, brflags, xa_push_nops_raw(pad, acc))
+        elif al_equal(__xar_case_k, 5):
             t1 = tail(ins)
             cc = head(t1)
             lbl = head(tail(t1))
@@ -2396,9 +2443,22 @@ def xa_stream_fn_pass2_unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc):
             nacc = xa_stream_fn_enc_inst(ins, va, gtbl, ltbl, acc)
             return xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + sz)), vbase, gtbl, ltbl, brflags, nacc)
 
-# Dispatch pass-2 encoding for one function to the 6-register aligned fast path or the unaligned fallback.
+# True when insts hold an `align32` (191).
+def xa_has_align32_p(insts):
+    if (insts is None):
+        return None
+    elif al_num_eq(head(head(insts)), 191):
+        return True
+    else:
+        return xa_has_align32_p(tail(insts))
+
+# Dispatch pass-2 encoding for one function to the 6-register aligned fast path or the unaligned fallback. Pass 1
+# pads align32 against the stream offset; the fast path pads against vaddr, so it needs a 32-byte aligned base when
+# the function holds an align32, and the fallback pads an align32 against the offset itself (align8/align16 keep
+# their vaddr padding there, so only 16-byte aligned bases are exact for them).
 def xa_stream_fn_pass2(insts, pos, vbase, gtbl, ltbl, brflags, acc):
-    if al_num_eq((vbase & 15), 0):
+    if (al_num_eq((vbase & 15), 0) and
+        (al_num_eq((vbase & 31), 0) or (not al_truthy(xa_has_align32_p(insts))))):
         return xa_stream_fn_pass2_loop(insts, al_wrap((vbase + pos)), gtbl, ltbl, brflags, acc)
     else:
         return xa_stream_fn_pass2_unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc)
@@ -3273,7 +3333,7 @@ def xa_obj_x64_unw_pre_ok_p(ins):
     __xar_case_k = op
     if al_equal(__xar_case_k, 19):
         return None
-    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 145) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 183):
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 145) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 183):
         d = nth(1, ins)
         return al_bool((not (al_equal(d, 4) or al_equal(d, 5))))
     elif al_equal(__xar_case_k, 76):

@@ -2958,14 +2958,15 @@ func xaBeX64TrySibMemTail(insts any, mIdx any, n any, pname any, bg any, ig any,
 		d0 := alHead(dsts)
 		dty := alStr(xaAirVDstType(d0))
 		mty := func() any { if alTruthy(hasTy) { return alStr(xaAirVOpArg1(alHead(args))) }; return dty }()
-		if ((k == 3) && alTruthy(xaBeX64W64P(mty)) && alTruthy(xaBeX64W64P(dty))) {
+		if (((k == 3) || (k == 0)) && alTruthy(xaBeX64W64P(mty)) && alTruthy(xaBeX64W64P(dty))) {
 			dx := xaBeX64VregLoc(xaAirVDstName(d0), locMap, vmap, fr)
 			dg := xaBeX64OpGprId(dx)
 			rd := func() any { if (dg >= 0) { return dg }; return 11 }()
+			lop := func() any { if (k == 3) { return 44 }; return 187 }()
 			return alCons(1, func() any {
 				__th_1 := st
 				__th_2 := xaBeX64Emit(
-					func() any { if (disp == 0) { return []any{44, rd, bg, ig} }; return []any{44, rd, bg, ig, disp} }(),
+					func() any { if (disp == 0) { return []any{lop, rd, bg, ig} }; return []any{lop, rd, bg, ig, disp} }(),
 					__th_1,
 				)
 				return xaBeX64StoreGpr(dx, rd, __th_2)
@@ -3018,6 +3019,8 @@ func xaBeX64TrySibMemTail(insts any, mIdx any, n any, pname any, bg any, ig any,
 		sop := func() any {
 			if ((k == 3) && alTruthy(xaBeX64W64P(mty))) {
 				return 45
+			} else if ((k == 0) && alTruthy(xaBeX64W64P(mty))) {
+				return 188
 			} else if ((k == 2) && alEqual(mty, "i32")) {
 				return 43
 			} else if ((k == 0) && alEqual(mty, "i8")) {
@@ -3164,12 +3167,26 @@ func xaBeX64LowerBlkInsts(insts any, i any, n any, bstart any, airFn any, ctx an
 		oplen := alLen(opstr)
 		c0 := func() any { if (oplen > 0) { return alAt(opstr, 0) }; return 0 }()
 		c2 := func() any { if (oplen > 2) { return alAt(opstr, 2) }; return 0 }()
-		hasNext := (alWrap((i + 1)) < n)
+		rmw := xaBeX64RmwEntry(ctx, ins)
+		hasNext := ((alWrap((i + 1)) < n) &&
+			(!(alTruthy(xaBeX64RmwNearP(ctx, insts, alWrap((i + 1)), alWrap((i + 4)), n)))))
 		ins1 := func() any { if alTruthy(hasNext) { return xaAirVInstAt(insts, alWrap((i + 1))) }; return nil }()
 		vfused := func() any { if (alTruthy(hasNext) && (c0 == 118)) { return xaBeX64TryVloadWiden(ins, ins1, ctx, st) }; return nil }()
-		rot := func() any { if ((c0 == 108) && (c2 == 115)) { return xaBeX64TryRotate(insts, i, n, airFn, ctx, st) }; return nil }()
+		rot := func() any { if (alTruthy(hasNext) && (c0 == 108) && (c2 == 115)) { return xaBeX64TryRotate(insts, i, n, airFn, ctx, st) }; return nil }()
 		lek := func() any { if (alTruthy(hasNext) && (c0 == 108) && (c2 == 108)) { return xaBeX64FusibleLoadExtKind(ins, ins1, alAt(ctx, 8)) }; return nil }()
-		if (!(rot == nil)) {
+		if alEq(rmw, alSym("skip")) {
+			return xaBeX64LowerBlkInsts(insts, alWrap((i + 1)), n, bstart, airFn, ctx, st)
+		} else if (!(rmw == nil)) {
+			return xaBeX64LowerBlkInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				bstart,
+				airFn,
+				ctx,
+				xaBeX64EmitRmw(rmw, ctx, st),
+			)
+		} else if (!(rot == nil)) {
 			return xaBeX64LowerBlkInsts(insts, alWrap((i + 3)), n, bstart, airFn, ctx, rot)
 		} else if (!(vfused == nil)) {
 			return xaBeX64LowerBlkInsts(insts, alWrap((i + 2)), n, bstart, airFn, ctx, vfused)
@@ -3723,14 +3740,25 @@ func xaBeX64ChkOneInst(ins any, idx any, errs any) any {
 		if (!numberp(op)) {
 			return alCons(alCat("non-integer opcode at #", alStr(idx)), errs)
 		} else if ((op < 0) ||
-			(op > 186) ||
+			(op > 191) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||
 			(op == 182) ||
 			(op == 184) ||
 			(op == 185)) {
-			return alCons(alCat("opcode out of range 0..186 at #", alStr(idx)), errs)
+			return alCons(alCat("opcode out of range 0..191 at #", alStr(idx)), errs)
+		} else if (op == 191) {
+			if ((alTail(ins) == nil) ||
+				((alTail(alTail(ins)) == nil) &&
+					numberp(nth(1, ins)) &&
+					(!(f64p(nth(1, ins)))) &&
+					(nth(1, ins) >= 0) &&
+					(nth(1, ins) <= 31))) {
+				return errs
+			} else {
+				return alCons(alCat("invalid align32 padding at #", alStr(idx)), errs)
+			}
 		} else if (op == 186) {
 			kind := nth(1, ins)
 			if (pairp(alTail(ins)) &&
@@ -3874,6 +3902,7 @@ func xaBeX64ChkOneInstExt(ins any, op any, idx any, errs any) any {
 		(op == 56) ||
 		(op == 69) ||
 		(op == 78) ||
+		(op == 189) ||
 		(op == 79) ||
 		(op == 80) ||
 		(op == 82) ||
@@ -4037,9 +4066,11 @@ func xaBeX64ChkOneInstExt(ins any, op any, idx any, errs any) any {
 		(op == 42) ||
 		(op == 43) ||
 		(op == 44) ||
+		(op == 187) ||
 		(op == 45) ||
+		(op == 188) ||
 		(op == 120)) {
-		idxR := func() any { if ((op == 41) || (op == 43) || (op == 45)) { return nth(2, ins) }; return nth(3, ins) }()
+		idxR := func() any { if ((op == 41) || (op == 43) || (op == 45) || (op == 188)) { return nth(2, ins) }; return nth(3, ins) }()
 		t4 := alTail(alTail(alTail(alTail(ins))))
 		if (!(alTruthy(xaBeX64ChkRegP(nth(1, ins))) &&
 			alTruthy(xaBeX64ChkRegP(nth(2, ins))) &&
@@ -4049,6 +4080,20 @@ func xaBeX64ChkOneInstExt(ins any, op any, idx any, errs any) any {
 			return alCons(alCat("illegal rsp SIB index at #", alStr(idx)), errs)
 		} else if (pairp(t4) && (!(numberp(alHead(t4)) && alTruthy(xaBeX64I32Fits(alHead(t4)))))) {
 			return alCons(alCat("invalid SIB disp at #", alStr(idx)), errs)
+		} else {
+			return errs
+		}
+	} else if (op == 190) {
+		if (!((xaListLen(ins) == 6) &&
+			alTruthy(xaBeX64ChkRegP(nth(1, ins))) &&
+			alTruthy(xaBeX64ChkRegP(nth(2, ins))) &&
+			alTruthy(xaBeX64ChkRegP(nth(3, ins))) &&
+			numberp(nth(4, ins)) &&
+			alTruthy(xaBeX64I32Fits(nth(4, ins))) &&
+			alTruthy(xaBeX64RmwAluP(nth(5, ins))))) {
+			return alCons(alCat("invalid SIB read-modify-write operand at #", alStr(idx)), errs)
+		} else if (nth(2, ins) == 4) {
+			return alCons(alCat("illegal rsp SIB index at #", alStr(idx)), errs)
 		} else {
 			return errs
 		}
@@ -4110,10 +4155,10 @@ func xaBeX64ChkNegRbpP(ins any) any {
 			return (alEqual(nth(1, ins), 5) && numberp(nth(2, ins)) && (nth(2, ins) < 0))
 		case 148:
 			return (alEqual(nth(2, ins), 5) && numberp(nth(5, ins)) && (nth(5, ins) < 0))
-		case 40, 42, 44, 120:
+		case 40, 42, 44, 187, 120:
 			t4 := alTail(alTail(alTail(alTail(ins))))
 			return (alEqual(nth(2, ins), 5) && pairp(t4) && numberp(alHead(t4)) && (alHead(t4) < 0))
-		case 41, 43, 45:
+		case 41, 43, 45, 188, 190:
 			t4 := alTail(alTail(alTail(alTail(ins))))
 			return (alEqual(nth(1, ins), 5) && pairp(t4) && numberp(alHead(t4)) && (alHead(t4) < 0))
 		default:

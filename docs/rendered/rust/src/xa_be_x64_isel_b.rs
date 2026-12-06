@@ -3317,7 +3317,11 @@ pub fn xa_be_x64_lower_inst_op_lc(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st
         } else {
             xa_be_x64_load_op_gpr(op_a, 11, loc_map, vmap, fr, None, data_map, tail(ldn_r))
         };
-        if ((!(r_d == 11)) && (!(src_r == 11))) {
+        if al_truthy(&(xa_be_x64_nz_ctz_p(ctx, d0))) {
+            let __th_1 = (if (r_d == src_r) { st0 } else { xa_be_x64_emit(vec![163, r_d, r_d], st0) });
+            let __th_2 = xa_be_x64_emit(vec![189, r_d, src_r], __th_1);
+            xa_be_x64_store_gpr(d0_xloc, r_d, __th_2)
+        } else if ((!(r_d == 11)) && (!(src_r == 11))) {
             let __th_1 = st0;
             let __th_2 = xa_be_x64_emit(vec![4, 11, 64], __th_1);
             let __th_3 = xa_be_x64_emit(vec![78, r_d, src_r], __th_2);

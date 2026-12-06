@@ -652,6 +652,7 @@ function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
     case 40n:
     case 42n:
     case 44n:
+    case 187n:
     case 120n:
     {
       const d = xavI1(ins);
@@ -968,6 +969,7 @@ function xavInstRwMasks(ins) {
     case 49n:
     case 50n:
     case 51n:
+    case 191n:
     case 75n:
     case 105n:
     case 186n:
@@ -1072,6 +1074,7 @@ function xavInstRwMasks(ins) {
     case 40n:
     case 42n:
     case 44n:
+    case 187n:
     case 120n:
     {
       return [(xavBitm(xavI2(ins)) | xavBitm(xavI3(ins))), xavBitm(xavI1(ins)), 0n, 0n];
@@ -1079,6 +1082,8 @@ function xavInstRwMasks(ins) {
     case 41n:
     case 43n:
     case 45n:
+    case 188n:
+    case 190n:
     {
       return [(xavBitm(xavI1(ins)) | (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins)))), 0n, 0n, 0n];
     }
@@ -1101,6 +1106,7 @@ function xavInstRwMasks(ins) {
       return [xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0n, 0n];
     }
     case 78n:
+    case 189n:
     case 139n:
     {
       return [(xavBitm(xavI1(ins)) | xavBitm(xavI2(ins))), xavBitm(xavI1(ins)), 0n, 0n];
@@ -1602,6 +1608,10 @@ function xavMemAccessInfo(ins) {
     {
       return [6n, xavI2(ins), 0n, 8n];
     }
+    case 187n:
+    {
+      return [6n, xavI2(ins), 0n, 8n];
+    }
     case 120n:
     {
       return [6n, xavI2(ins), 0n, 4n];
@@ -1615,6 +1625,14 @@ function xavMemAccessInfo(ins) {
       return [7n, xavI1(ins), 0n, 4n];
     }
     case 45n:
+    {
+      return [7n, xavI1(ins), 0n, 8n];
+    }
+    case 188n:
+    {
+      return [7n, xavI1(ins), 0n, 8n];
+    }
+    case 190n:
     {
       return [7n, xavI1(ins), 0n, 8n];
     }
@@ -1730,6 +1748,7 @@ function xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, 
     case 56n:
     case 69n:
     case 78n:
+    case 189n:
     case 80n:
     case 84n:
     case 93n:
@@ -2168,6 +2187,7 @@ function xavUpdateVkindAlu(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, v
       return [xavVkSet(vk, d, 2n), rslots, xavNfxClr(nfx, d)];
     }
     case 44n:
+    case 187n:
     {
       const d = nth(1n, ins);
       const be = xavFpBaseEa(nth(2n, ins), rsp, framed, fpm);
@@ -2284,12 +2304,15 @@ function xavGprWriteSuperset(ins) {
     case 41n:
     case 43n:
     case 45n:
+    case 188n:
+    case 190n:
     case 46n:
     case 47n:
     case 48n:
     case 49n:
     case 50n:
     case 51n:
+    case 191n:
     case 60n:
     case 71n:
     case 75n:

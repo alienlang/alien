@@ -1044,6 +1044,14 @@
               (xa-be-x64-emit (list 40 rd sb si))
               (xa-be-x64-wrap-reg-width rd "i8" t)
               (xa-be-x64-store-gpr dst-xloc rd))))))
+      ((and (xa-be-x64-w64-p mty)
+            (or (xa-be-x64-sib-regs-ok-p bg og) (xa-be-x64-sib-regs-ok-p og bg)))
+       ;; Opcode 187 = mov r64, [b+i*1]: one SIB load instead of a separate address lea.
+       (let* ((swap-bo (not (xa-be-x64-sib-regs-ok-p bg og)))
+              (rd (if (fx>= dg 0) dg 11)))
+         (->> st
+           (xa-be-x64-emit (list 187 rd (if swap-bo og bg) (if swap-bo bg og)))
+           (xa-be-x64-store-gpr dst-xloc rd))))
       (t
        ;; Compute effective address into temp reg (r11 if dst is reg, else t0);
        ;; when offset is an i32 immediate, load op-base directly and fold disp into the memory operand.
@@ -1261,6 +1269,17 @@
            (->> st
              (xa-be-x64-load-op-gpr op-val 11 loc-map vmap fr nil data-map)
              (xa-be-x64-emit (list 41 sb si 11))))))
+      ((and (not sc-p) (xa-be-x64-w64-p mty)
+            (or (xa-be-x64-sib-regs-ok-p bg og) (xa-be-x64-sib-regs-ok-p og bg)))
+       ;; Opcode 188 = mov [b+i*1], r64 (an immediate value goes through r11, which neither address register uses).
+       (let* ((swap-bo (not (xa-be-x64-sib-regs-ok-p bg og)))
+              (sb (if swap-bo og bg))
+              (si (if swap-bo bg og)))
+         (if (fx>= vg 0)
+           (xa-be-x64-emit (list 188 sb si vg) st)
+           (->> st
+             (xa-be-x64-load-op-gpr op-val 11 loc-map vmap fr nil data-map)
+             (xa-be-x64-emit (list 188 sb si 11))))))
       ((and (not sc-p)
             (not (equal mty "b1"))
             (or (fx>= vg 0)
@@ -1347,12 +1366,12 @@
     ((eq (xa-air-v-op-tag op-sc) 'imm-i) (xa-air-v-op-arg1 op-sc))
     (t -1)))
 
-;; Verify base/index GPRs are valid for direct x86-64 SIB encoding (rejecting r11 scratch and rsp/r12 index).
+;; Verify base/index GPRs are valid for direct x86-64 SIB encoding (rejecting r11 scratch and an rsp index).
 (def xa-be-x64-sib-regs-ok-p (bg ig)
   (and (fx>= bg 0) (not (fx= bg 11))
        (fx>= ig 0) (not (fx= ig 11))
-       ;; rsp (4) is illegal as SIB index; also fall back for r12 (12)
-       (not (fx= (fxand ig 7) 4))))
+       ;; rsp (4) is illegal as SIB index; r12 (REX.X with index field 100) is a valid index
+       (not (fx= ig 4))))
 
 ;; Whether an immediate index scale has a register-only address form in xa-be-x64-emit-lea-scaled.
 (def xa-be-x64-lea-scale-p (sc)
@@ -1399,6 +1418,15 @@
                     (t st))))
          (->> st0
            (xa-be-x64-emit (if (fx= disp-val 0) (list 44 rd sib-b sib-i) (list 44 rd sib-b sib-i disp-val)))
+           (xa-be-x64-store-gpr dst-xloc rd))))
+      ((and sib-ok (fx= sc-val 1) (xa-be-x64-w64-p mty))
+       (let ((rd (if (fx>= dg 0) dg 11))
+             (st0 (cond
+                    (sib-load-idx (xa-be-x64-load-op-gpr op-idx 11 loc-map vmap fr nil data-map st))
+                    (sib-load-base (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil data-map st))
+                    (t st))))
+         (->> st0
+           (xa-be-x64-emit (if (fx= disp-val 0) (list 187 rd sib-b sib-i) (list 187 rd sib-b sib-i disp-val)))
            (xa-be-x64-store-gpr dst-xloc rd))))
       ((and sib-ok (fx= sc-val 4) (equal mty "i32"))
        ;; Opcode 42 = zero-extending mov r32, [b+i*4+d]; opcode 120 = sign-extending movsxd r64, [b+i*4+d].
@@ -1493,6 +1521,7 @@
          (sib-ok (and (not (null disp-val)) (or sib-both sib-load-idx sib-load-base)))
          (sib-op (cond
                    ((and sib-ok (fx= sc-val 8) (or (equal mty "i64") (equal mty "val") (equal mty "ptr"))) 45)
+                   ((and sib-ok (fx= sc-val 1) (xa-be-x64-w64-p mty)) 188)
                    ((and sib-ok (fx= sc-val 4) (equal mty "i32")) 43)
                    ((and sib-ok (fx= sc-val 1) (equal mty "i8")) 41)
                    (t 0))))

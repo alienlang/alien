@@ -684,6 +684,7 @@ export function xaBeX64InsRbpBelowP(ins: unknown, limit: unknown): unknown {
       case 40n:
       case 42n:
       case 44n:
+      case 187n:
       case 120n:
       {
         return (al_equal(nth(2n, ins), 5n) || al_equal(nth(3n, ins), 5n));
@@ -691,6 +692,8 @@ export function xaBeX64InsRbpBelowP(ins: unknown, limit: unknown): unknown {
       case 41n:
       case 43n:
       case 45n:
+      case 188n:
+      case 190n:
       {
         return (al_equal(nth(1n, ins), 5n) || al_equal(nth(2n, ins), 5n));
       }
@@ -853,6 +856,7 @@ export function xaBeX64RcsCheck(xs: unknown, csOffM: unknown, hasCall: unknown):
       case 40n:
       case 42n:
       case 44n:
+      case 187n:
       case 120n:
       {
         if ((nth(2n, ins) === 5n)) {
@@ -864,6 +868,8 @@ export function xaBeX64RcsCheck(xs: unknown, csOffM: unknown, hasCall: unknown):
       case 41n:
       case 43n:
       case 45n:
+      case 188n:
+      case 190n:
       case 72n:
       case 73n:
       case 74n:
@@ -921,7 +927,10 @@ export function xaBeX64RcsDefMask(ins: unknown, lblToBid: unknown): unknown {
     case 41n:
     case 43n:
     case 45n:
+    case 188n:
+    case 190n:
     case 51n:
+    case 191n:
     case 71n:
     case 75n:
     case 186n:
@@ -1050,6 +1059,7 @@ export function xaBeX64RcsDefMask(ins: unknown, lblToBid: unknown): unknown {
     case 40n:
     case 42n:
     case 44n:
+    case 187n:
     case 56n:
     case 61n:
     case 62n:
@@ -1057,6 +1067,7 @@ export function xaBeX64RcsDefMask(ins: unknown, lblToBid: unknown): unknown {
     case 70n:
     case 77n:
     case 78n:
+    case 189n:
     case 80n:
     case 84n:
     case 93n:
@@ -1227,6 +1238,7 @@ export function xaBeX64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case 49n:
     case 50n:
     case 51n:
+    case 191n:
     case 52n:
     case 53n:
     case 54n:
@@ -1368,6 +1380,7 @@ export function xaBeX64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case 56n:
     case 69n:
     case 78n:
+    case 189n:
     case 139n:
     case 163n:
     {
@@ -1422,6 +1435,7 @@ export function xaBeX64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case 40n:
     case 42n:
     case 44n:
+    case 187n:
     case 120n:
     {
       const t4 = tail(tail(tail(tail(ins))));
@@ -1445,6 +1459,7 @@ export function xaBeX64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case 41n:
     case 43n:
     case 45n:
+    case 188n:
     {
       const t4 = tail(tail(tail(tail(ins))));
       if (pairp(t4)) {
@@ -1487,6 +1502,17 @@ export function xaBeX64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case 151n:
     {
       return [op, xaBeX64RcsR(nth(1n, ins), remapM), nth(2n, ins), nth(3n, ins)];
+    }
+    case 190n:
+    {
+      return [
+        190n,
+        xaBeX64RcsR(nth(1n, ins), remapM),
+        xaBeX64RcsR(nth(2n, ins), remapM),
+        xaBeX64RcsR(nth(3n, ins), remapM),
+        nth(4n, ins),
+        nth(5n, ins)
+      ];
     }
     default:
     {
@@ -1550,6 +1576,7 @@ export function xaBeX64RcsCanStripFrameP(xs: unknown, seenPro: unknown): unknown
         (op === 8n) ||
         (op === 21n) ||
         (op === 51n) ||
+        (op === 191n) ||
         (op === 52n) ||
         (op === 54n) ||
         (op === 55n) ||
@@ -1608,7 +1635,7 @@ export function xaBeX64RcsCanStripFrameP(xs: unknown, seenPro: unknown): unknown
         } else {
           return xaBeX64RcsCanStripFrameP(tail(xs), seenPro);
         }
-      } else if (((op === 69n) || (op === 78n) || (op === 139n))) {
+      } else if (((op === 69n) || (op === 78n) || (op === 189n) || (op === 139n))) {
         if (((nth(1n, ins) === 4n) ||
           (nth(1n, ins) === 5n) ||
           (nth(2n, ins) === 4n) ||
@@ -1835,6 +1862,7 @@ export function xaBeX64SwPureInfo(ins: unknown, allowGsiP: unknown): unknown {
     case 69n:
     case 77n:
     case 78n:
+    case 189n:
     case 139n:
     {
       return cons(al_wrap((1n << (nth(2n, ins) & 63n))), al_wrap((1n << (nth(1n, ins) & 63n))));
@@ -1850,6 +1878,7 @@ export function xaBeX64SwPureInfo(ins: unknown, allowGsiP: unknown): unknown {
     case 40n:
     case 42n:
     case 44n:
+    case 187n:
     case 120n:
     case 148n:
     {
@@ -3284,6 +3313,7 @@ export function xaBeX64CcwInsGprMask(ins: unknown): unknown {
     case 7n:
     case 8n:
     case 51n:
+    case 191n:
     case 150n:
     {
       return 0n;
@@ -3334,6 +3364,7 @@ export function xaBeX64CcwInsGprMask(ins: unknown): unknown {
     case 69n:
     case 77n:
     case 78n:
+    case 189n:
     case 139n:
     case 163n:
     {
@@ -3366,6 +3397,7 @@ export function xaBeX64CcwInsGprMask(ins: unknown): unknown {
     case 40n:
     case 42n:
     case 44n:
+    case 187n:
     case 120n:
     case 148n:
     {
@@ -3374,6 +3406,8 @@ export function xaBeX64CcwInsGprMask(ins: unknown): unknown {
     case 41n:
     case 43n:
     case 45n:
+    case 188n:
+    case 190n:
     {
       return (al_wrap((1n << (nth(1n, ins) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
     }

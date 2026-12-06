@@ -442,9 +442,12 @@
 (def xa-dws-dbg-label-p (ins)
   (and (pairp ins) (eq (car ins) 0) (pairp (cdr ins)) (stringp (cadr ins)) (xa-dw-prefix-p (cadr ins) "xdbg_")))
 
-;; True when function IR `insts` carries `-g` statement labels (the marker label right after its entry label).
+;; True when function IR `insts` carries `-g` statement labels (the marker label right after its entry label, which
+;; may follow an entry align16/align32).
 (def xa-dws-ir-marked-p (insts)
-  (and (pairp insts) (pairp (cdr insts)) (xa-dws-dbg-label-p (cadr insts))))
+  (if (and (pairp insts) (pairp (car insts)) (or (equal (car insts) '(51)) (equal (car insts) '(191))))
+    (xa-dws-ir-marked-p (cdr insts))
+    (and (pairp insts) (pairp (cdr insts)) (xa-dws-dbg-label-p (cadr insts)))))
 
 ;; Remove the statement labels of `xs`: `(stripped . anchors)`, anchors mapping instruction content to the
 ;; `(object . labels)` entries (program order) of the instructions they preceded.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 212 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 240 fns, 0 structs | 4 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -160,14 +160,14 @@ pub fn xa_be_x64_sh_slot_touch(ins: Val, off: Val, groot: Val) -> Val {
                 None
             }
         }
-        148 | 40 | 42 | 44 | 120 => {
+        148 | 40 | 42 | 44 | 187 | 120 => {
             if ((nth(2, ins) == 5) || (nth(3, ins) == 5)) {
                 sym("use")
             } else {
                 None
             }
         }
-        41 | 43 | 45 => {
+        41 | 43 | 45 | 188 | 190 => {
             if ((nth(1, ins) == 5) || (nth(2, ins) == 5)) {
                 sym("use")
             } else {
@@ -266,7 +266,7 @@ fn xa_be_x64_sh_dead_walk(iv: Val, n: Val, lbl_pos: Val, kind: Val, dst: Val, ca
                     xa_be_x64_sh_dead_walk(iv, n, lbl_pos, kind, dst, call_arity_m, al_wrap((i + 1)), wl, map_put(seen, i, true), b1)
                 }
             }
-            51 => {
+            51 | 191 => {
                 xa_be_x64_sh_dead_walk(iv, n, lbl_pos, kind, dst, call_arity_m, al_wrap((i + 1)), wl, seen, b1)
             }
             5 | 6 => {
@@ -1108,7 +1108,7 @@ pub fn xa_be_x64_sh_rbp_escape_p(ins: Val) -> Val {
         1 => {
             ((nth(2, ins) == 5) && (!(nth(1, ins) == 4)))
         }
-        3 | 39 | 41 | 43 | 45 | 72 | 73 | 74 | 76 | 136 | 144 | 145 => {
+        3 | 39 | 41 | 43 | 45 | 188 | 190 | 72 | 73 | 74 | 76 | 136 | 144 | 145 => {
             (nth(3, ins) == 5)
         }
         17 | 56 | 71 | 79 => {
@@ -1221,7 +1221,7 @@ pub fn xa_be_x64_gs_grow_p(ins: Val) -> Val {
         76 | 140 | 145 => {
             (nth(2, ins) == 4)
         }
-        1 | 2 | 4 | 14 | 15 | 16 | 19 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 139 | 141 | 143 | 148 | 163 | 177 => {
+        1 | 2 | 4 | 14 | 15 | 16 | 19 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 139 | 141 | 143 | 148 | 163 | 177 => {
             (nth(1, ins) == 4)
         }
         _ => {
@@ -1341,7 +1341,7 @@ fn xa_be_x64_gs_flags_walk(iv: Val, n: Val, lbl_pos: Val, i: Val, wl: Val, seen:
             } else {
                 xa_be_x64_gs_flags_walk(iv, n, lbl_pos, al_wrap((i + 1)), wl, map_put(seen, i, true), b1)
             }
-        } else if (op == 51) {
+        } else if ((op == 51) || (op == 191)) {
             xa_be_x64_gs_flags_walk(iv, n, lbl_pos, al_wrap((i + 1)), wl, seen, b1)
         } else if ((op == 5) || (op == 6) || (op == 60)) {
             None
@@ -1401,7 +1401,7 @@ pub fn xa_be_x64_gs_local_clobber(iv: Val, i: Val, n: Val, r11_done: Val, fl_don
         let op = head(ins);
         if al_truthy(&({
             match op {
-                0 | 5 | 6 | 7 | 8 | 21 | 51 | 60 | 75 => {
+                0 | 5 | 6 | 7 | 8 | 21 | 51 | 191 | 60 | 75 => {
                     true
                 }
                 _ => {
@@ -1622,7 +1622,537 @@ pub fn xa_be_x64_guard_sink_cfg(ir: Val) -> Val {
     }
 }
 
-/// Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
+/// Counts the `(blk-ref name ...)` operands naming each block anywhere in the worklist of operand trees, so a block
+/// reached by any branch, switch arm or handler edge other than the one being examined is never treated as single-entry.
+// local
+fn xa_be_x64_nzc_refs(stk: Val, m: Val) -> Val {
+    if stk.is_none() {
+        m
+    } else if (!pairp(head(stk))) {
+        xa_be_x64_nzc_refs(tail(stk), m)
+    } else if (al_eq(head(head(stk)), sym("blk-ref")) && pairp(tail(head(stk)))) {
+        let nm = nth(1, head(stk));
+        xa_be_x64_nzc_refs(cons(tail(tail(head(stk))), tail(stk)), map_put(m, nm, al_wrap(((if m.contains_key(nm) { m.get(nm) } else { 0 }) + 1))))
+    } else {
+        xa_be_x64_nzc_refs(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), m)
+    }
+}
+
+/// Pushes every instruction and terminator of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans.
+// local
+fn xa_be_x64_nzc_all_forms(blks: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let b = xa_air_v_blk_at(blks, i);
+        let insts = xa_air_blk_insts(b);
+        let acc1 = xa_be_x64_nzc_insts_forms(insts, 0, xa_air_v_ninsts(insts), cons(xa_air_blk_term(b), acc));
+        xa_be_x64_nzc_all_forms(blks, al_wrap((i + 1)), n, acc1)
+    }
+}
+
+/// Pushes the instructions i..n-1 of one block onto acc.
+// local
+fn xa_be_x64_nzc_insts_forms(insts: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        xa_be_x64_nzc_insts_forms(insts, al_wrap((i + 1)), n, cons(xa_air_v_inst_at(insts, i), acc))
+    }
+}
+
+/// Maps every single-destination instruction's SSA name to that instruction (AIR-L defines each name once).
+// local
+fn xa_be_x64_nzc_defs(blks: Val, i: Val, n: Val, m: Val) -> Val {
+    if (i >= n) {
+        m
+    } else {
+        let insts = xa_air_blk_insts(xa_air_v_blk_at(blks, i));
+        xa_be_x64_nzc_defs(blks, al_wrap((i + 1)), n, xa_be_x64_nzc_defs_insts(insts, 0, xa_air_v_ninsts(insts), m))
+    }
+}
+
+/// Adds the single-destination definitions of instructions i..n-1 to m.
+// local
+fn xa_be_x64_nzc_defs_insts(insts: Val, i: Val, n: Val, m: Val) -> Val {
+    if (i >= n) {
+        m
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let ds = xa_air_inst_dsts(ins);
+        xa_be_x64_nzc_defs_insts(insts, al_wrap((i + 1)), n, if (pairp(ds) && tail(ds).is_none()) {
+            map_put(m, xa_air_v_dst_name(head(ds)), ins)
+        } else {
+            m
+        })
+    }
+}
+
+/// Splits an `l.ne`/`l.eq` of an i64 variable and an integer immediate (either order) into (var-name . k), else nil.
+// local
+fn xa_be_x64_nzc_var_imm(args: Val, valtbl: Val) -> Val {
+    let a = nth(0, args);
+    let b = nth(1, args);
+    if (al_eq(xa_air_v_op_tag(a), sym("var")) &&
+        al_eq(xa_air_v_op_tag(b), sym("imm-i")) &&
+        ((xa_air_v_op_type(a, valtbl)).to_string() == "i64")) {
+        cons(xa_air_v_op_arg1(a), xa_air_v_op_arg1(b))
+    } else if (al_eq(xa_air_v_op_tag(b), sym("var")) &&
+        al_eq(xa_air_v_op_tag(a), sym("imm-i")) &&
+        ((xa_air_v_op_type(b, valtbl)).to_string() == "i64")) {
+        cons(xa_air_v_op_arg1(b), xa_air_v_op_arg1(a))
+    } else {
+        None
+    }
+}
+
+/// True when i64 instruction `ins` computes zero exactly when var v equals k: `v ^ k`, `v - k`, `v + (-k)` or
+/// `~v` for k = -1, so it is nonzero wherever v != k is known.
+// local
+fn xa_be_x64_nzc_diff_p(ins: Val, v: Val, k: Val) -> Val {
+    let op = xa_air_inst_op(ins).to_string();
+    let args = xa_air_inst_args(ins);
+    let a = nth(0, args);
+    let b = nth(1, args);
+    let a_v = (al_eq(xa_air_v_op_tag(a), sym("var")) && (xa_air_v_op_arg1(a) == v));
+    let b_v = (al_eq(xa_air_v_op_tag(b), sym("var")) && (xa_air_v_op_arg1(b) == v));
+    let a_k = (al_eq(xa_air_v_op_tag(a), sym("imm-i")) && (xa_air_v_op_arg1(a) == k));
+    let b_k = (al_eq(xa_air_v_op_tag(b), sym("imm-i")) && (xa_air_v_op_arg1(b) == k));
+    if (!(xa_air_v_dst_type(head(xa_air_inst_dsts(ins))).to_string() == "i64")) {
+        None
+    } else if (op == "l.xor") {
+        al_or(
+            (if al_truthy(&(a_v)) { b_k } else { None }),
+            || (if al_truthy(&(b_v)) { a_k } else { None })
+        )
+    } else if (op == "l.sub") {
+        (if al_truthy(&(a_v)) { b_k } else { None })
+    } else if (op == "l.add") {
+        al_or(
+            if al_truthy(&(a_v)) {
+                (al_eq(xa_air_v_op_tag(b), sym("imm-i")) && ((xa_air_v_op_arg1(b) + k) == 0))
+            } else {
+                None
+            },
+            || if al_truthy(&(b_v)) {
+                (al_eq(xa_air_v_op_tag(a), sym("imm-i")) && ((xa_air_v_op_arg1(a) + k) == 0))
+            } else {
+                None
+            }
+        )
+    } else if (op == "l.not") {
+        (if al_truthy(&(a_v)) { (k == -1) } else { None })
+    } else {
+        None
+    }
+}
+
+/// Scans the instructions of a single-entry block in which v != k holds, adding to res the destination of each i64
+/// `l.ctz` whose operand is v (k = 0) or an earlier value of the block that is zero only when v = k.
+// local
+fn xa_be_x64_nzc_scan(insts: Val, i: Val, n: Val, v: Val, k: Val, nzs: Val, res: Val) -> Val {
+    if (i >= n) {
+        res
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let ds = xa_air_inst_dsts(ins);
+        let d = (if (pairp(ds) && tail(ds).is_none()) { head(ds) } else { None });
+        let args = xa_air_inst_args(ins);
+        let a = (if pairp(args) { head(args) } else { None });
+        if d.is_none() {
+            xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, nzs, res)
+        } else if ((xa_air_inst_op(ins).to_string() == "l.ctz") &&
+            al_eq(xa_air_v_op_tag(a), sym("var")) &&
+            (xa_air_v_dst_type(d).to_string() == "i64") &&
+            nzs.contains_key(xa_air_v_op_arg1(a))) {
+            xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, nzs, map_put(res, xa_air_v_dst_name(d), true))
+        } else if al_truthy(&(xa_be_x64_nzc_diff_p(ins, v, k))) {
+            xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, map_put(nzs, xa_air_v_dst_name(d), true), res)
+        } else {
+            xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, nzs, res)
+        }
+    }
+}
+
+/// For block i ending in `br c T F` with c = `v != k` (or `v == k`), scans the arm where v != k when that arm is not
+/// the entry block, is not the other arm too, and has exactly one incoming reference (this branch).
+// local
+fn xa_be_x64_nzc_blk(blks: Val, i: Val, defs: Val, refs: Val, valtbl: Val, entry: Val, res: Val) -> Val {
+    let tm = xa_air_blk_term(xa_air_v_blk_at(blks, i));
+    let targs = (if pairp(tm) { xa_air_term_args(tm) } else { None });
+    let c = (if pairp(targs) { head(targs) } else { None });
+    let cdef = if (pairp(tm) &&
+            (xa_air_term_op(tm).to_string() == "br") &&
+            al_eq(xa_air_v_op_tag(c), sym("var")) &&
+            defs.contains_key(xa_air_v_op_arg1(c))) {
+        defs.get(xa_air_v_op_arg1(c))
+    } else {
+        None
+    };
+    let cop = (if cdef.is_none() { "" } else { xa_air_inst_op(cdef).to_string() });
+    let vk = if ((cop == "l.ne") || (cop == "l.eq")) {
+        xa_be_x64_nzc_var_imm(xa_air_inst_args(cdef), valtbl)
+    } else {
+        None
+    };
+    let tn = (if vk.is_none() { None } else { xa_air_v_op_arg1(nth(1, targs)) });
+    let fn_ = (if vk.is_none() { None } else { xa_air_v_op_arg1(nth(2, targs)) });
+    let sn = (if (cop == "l.ne") { tn } else { fn_ });
+    if (vk.is_none() ||
+        (!stringp(tn)) ||
+        (!stringp(fn_)) ||
+        (tn == fn_) ||
+        (sn == entry) ||
+        (!refs.contains_key(sn)) ||
+        (!(refs.get(sn) == 1))) {
+        res
+    } else {
+        xa_be_x64_nzc_target(blks, 0, xa_air_v_nblks(blks), sn, head(vk), tail(vk), res)
+    }
+}
+
+/// Finds block sn and scans it with v != k known (an initial nonzero set {v} when k = 0).
+// local
+fn xa_be_x64_nzc_target(blks: Val, j: Val, n: Val, sn: Val, v: Val, k: Val, res: Val) -> Val {
+    if (j >= n) {
+        res
+    } else if (xa_air_blk_name(xa_air_v_blk_at(blks, j)) == sn) {
+        let insts = xa_air_blk_insts(xa_air_v_blk_at(blks, j));
+        xa_be_x64_nzc_scan(insts, 0, xa_air_v_ninsts(insts), v, k, (if (k == 0) { map_put(HashMap::new(), v, true) } else { HashMap::new() }), res)
+    } else {
+        xa_be_x64_nzc_target(blks, al_wrap((j + 1)), n, sn, v, k, res)
+    }
+}
+
+/// Applies xa-be-x64-nzc-blk to blocks i..n-1.
+// local
+fn xa_be_x64_nzc_blks(blks: Val, i: Val, n: Val, defs: Val, refs: Val, valtbl: Val, entry: Val, res: Val) -> Val {
+    if (i >= n) {
+        res
+    } else {
+        xa_be_x64_nzc_blks(blks, al_wrap((i + 1)), n, defs, refs, valtbl, entry, xa_be_x64_nzc_blk(blks, i, defs, refs, valtbl, entry, res))
+    }
+}
+
+/// True when some instruction of blocks i..n-1 is an `l.ctz` (so functions without one skip the analysis).
+// local
+fn xa_be_x64_nzc_has_ctz_p(blks: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else if al_truthy(&(xa_be_x64_nzc_insts_ctz_p(xa_air_blk_insts(xa_air_v_blk_at(blks, i)), 0, xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(blks, i)))))) {
+        true
+    } else {
+        xa_be_x64_nzc_has_ctz_p(blks, al_wrap((i + 1)), n)
+    }
+}
+
+/// True when one of instructions i..n-1 is an `l.ctz`.
+// local
+fn xa_be_x64_nzc_insts_ctz_p(insts: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else if ((xa_air_inst_op(xa_air_v_inst_at(insts, i))).to_string() == "l.ctz") {
+        true
+    } else {
+        xa_be_x64_nzc_insts_ctz_p(insts, al_wrap((i + 1)), n)
+    }
+}
+
+/// Map of the `l.ctz` destinations whose i64 operand is nonzero on every path: the ctz sits in the sole successor
+/// reached when a dominating `v != k` branch holds, and its operand is v (k = 0) or a value zero only at v = k.
+/// Returns nil for functions without l.ctz. The x86-64 backend then emits a bare tzcnt (op 189).
+pub fn xa_be_x64_nz_ctz_map(air_fn: Val) -> Val {
+    let blks = xa_air_fn_blocks(air_fn);
+    let n = xa_air_v_nblks(blks);
+    if ((n == 0) || (!(al_truthy(&(xa_be_x64_nzc_has_ctz_p(blks, 0, n)))))) {
+        None
+    } else {
+        let refs = xa_be_x64_nzc_refs(xa_be_x64_nzc_all_forms(blks, 0, n, None), HashMap::new());
+        let defs = xa_be_x64_nzc_defs(blks, 0, n, HashMap::new());
+        xa_be_x64_nzc_blks(blks, 0, n, defs, refs, xa_air_fn_valtbl(air_fn), xa_air_blk_name(xa_air_v_blk_at(blks, 0)), HashMap::new())
+    }
+}
+
+/// True when ctx (slot 14, xa-be-x64-nz-ctz-map) proves the source of the `l.ctz` with destination d0 nonzero.
+pub fn xa_be_x64_nz_ctz_p(ctx: Val, d0: Val) -> Val {
+    let m = (if (ctx.len() > 14) { al_at(ctx, 14) } else { None });
+    ((!m.is_none()) && m.contains_key(xa_air_v_dst_name(d0)))
+}
+
+/// MIR ALU opcode (23 add, 24 sub, 25 or, 26 and, 27 xor) of an i64 combine whose one operand is var w (the left
+/// one for sub), or 0.
+// local
+fn xa_be_x64_rmw_op(ins: Val, w: Val) -> Val {
+    let op = xa_air_inst_op(ins).to_string();
+    let args = xa_air_inst_args(ins);
+    let a = nth(0, args);
+    let b = nth(1, args);
+    let a_w = (al_eq(xa_air_v_op_tag(a), sym("var")) && (xa_air_v_op_arg1(a) == w));
+    let b_w = (al_eq(xa_air_v_op_tag(b), sym("var")) && (xa_air_v_op_arg1(b) == w));
+    let code = (if (op == "l.add") { 23 } else { (if (op == "l.sub") { 24 } else { (if (op == "l.or") { 25 } else { (if (op == "l.and") { 26 } else { (if (op == "l.xor") { 27 } else { 0 }) }) }) }) });
+    if ((code == 0) || (al_truthy(&(a_w)) && al_truthy(&(b_w)))) {
+        0
+    } else if (code == 24) {
+        if al_truthy(&(a_w)) {
+            24
+        } else {
+            0
+        }
+    } else if (al_truthy(&(a_w)) || al_truthy(&(b_w))) {
+        code
+    } else {
+        0
+    }
+}
+
+/// True for the AIR-L ops that may sit between the fused load and its combine: register-only and unable to trap,
+/// store or call, so delaying the load past them changes nothing.
+// local
+fn xa_be_x64_rmw_pure_p(ins: Val) -> Val {
+    xa_air_rt_in_list_p(
+        xa_air_inst_op(ins).to_string(),
+        vec![
+            "l.add",
+            "l.sub",
+            "l.mul",
+            "l.and",
+            "l.or",
+            "l.xor",
+            "l.shl",
+            "l.shr",
+            "l.sar",
+            "l.not",
+            "l.neg",
+            "l.ctz",
+            "l.clz",
+            "l.popcnt",
+            "l.eq",
+            "l.ne",
+            "l.lt",
+            "l.le",
+            "l.gt",
+            "l.ge",
+            "l.ult",
+            "l.ule",
+            "l.ugt",
+            "l.uge",
+            "l.zext",
+            "l.sext",
+            "l.trunc"
+        ]
+    )
+}
+
+/// Index of the combine using w within the next `fuel` instructions after i (all pure until then), or -1.
+// local
+fn xa_be_x64_rmw_find_op(insts: Val, k: Val, n: Val, w: Val, fuel: Val) -> Val {
+    if ((k >= n) || (fuel <= 0)) {
+        -1
+    } else if (xa_be_x64_rmw_op(xa_air_v_inst_at(insts, k), w) > 0) {
+        k
+    } else if al_truthy(&(xa_be_x64_rmw_pure_p(xa_air_v_inst_at(insts, k)))) {
+        xa_be_x64_rmw_find_op(insts, al_wrap((k + 1)), n, w, al_wrap((fuel - 1)))
+    } else {
+        -1
+    }
+}
+
+/// GPR of var operand o under the function's allocation, or -1 when it is not a register-resident var.
+// local
+fn xa_be_x64_rmw_gpr(o: Val, ctx: Val) -> Val {
+    if al_eq(xa_air_v_op_tag(o), sym("var")) {
+        xa_be_x64_op_gpr_id(xa_be_x64_vreg_loc(xa_air_v_op_arg1(o), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4)))
+    } else {
+        -1
+    }
+}
+
+/// True when `ins` is a plain i64 `l.load`/`l.store` whose first two non-type operands are vars named p and o.
+// local
+fn xa_be_x64_rmw_mem_p(ins: Val, opname: Val, p: Val, o: Val) -> Val {
+    let args = xa_air_inst_args(ins);
+    (
+        (xa_air_inst_op(ins).to_string() == opname) &&
+        (
+            al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")) &&
+            (
+                (xa_air_v_op_arg1(head(args)).to_string() == "i64") &&
+                (
+                    al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
+                    (
+                        al_eq(xa_air_v_op_tag(nth(2, args)), sym("var")) &&
+                        (
+                            p.is_none() ||
+                            ((xa_air_v_op_arg1(nth(1, args)) == p) && (xa_air_v_op_arg1(nth(2, args)) == o))
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Records one fusible triple starting at load index i of a block in m: the load and combine are skipped and the
+/// store becomes `(op [b+i], x)`. Requires single-use i64 results, the combine directly before the store, the same
+/// register-resident base/offset vars on both memory ops, and only pure ops between load and combine.
+// local
+fn xa_be_x64_rmw_at(insts: Val, i: Val, n: Val, ctx: Val, m: Val) -> Val {
+    let ld = xa_air_v_inst_at(insts, i);
+    let ds = xa_air_inst_dsts(ld);
+    if (!(pairp(ds) &&
+        tail(ds).is_none() &&
+        (xa_air_v_dst_type(head(ds)).to_string() == "i64") &&
+        al_truthy(&(xa_be_x64_rmw_mem_p(ld, "l.load", None, None))))) {
+        m
+    } else {
+        let w = xa_air_v_dst_name(head(ds));
+        let args = xa_air_inst_args(ld);
+        let p = xa_air_v_op_arg1(nth(1, args));
+        let o = xa_air_v_op_arg1(nth(2, args));
+        let k = if (xa_be_x64_use_cnt(al_at(ctx, 8), w) == 1) {
+            xa_be_x64_rmw_find_op(insts, al_wrap((i + 1)), n, w, 8)
+        } else {
+            -1
+        };
+        let a = (if (k >= 0) { xa_air_v_inst_at(insts, k) } else { None });
+        let ads = (if a.is_none() { None } else { xa_air_inst_dsts(a) });
+        let nw = if (pairp(ads) && tail(ads).is_none() && (xa_air_v_dst_type(head(ads)).to_string() == "i64")) {
+            xa_air_v_dst_name(head(ads))
+        } else {
+            None
+        };
+        let s = if ((!nw.is_none()) && (al_wrap((k + 1)) < n)) {
+            xa_air_v_inst_at(insts, al_wrap((k + 1)))
+        } else {
+            None
+        };
+        let sv = (if s.is_none() { None } else { nth(3, xa_air_inst_args(s)) });
+        let bg = xa_be_x64_rmw_gpr(nth(1, args), ctx);
+        let ig = xa_be_x64_rmw_gpr(nth(2, args), ctx);
+        if (!((!s.is_none()) &&
+            al_truthy(&(xa_be_x64_rmw_mem_p(s, "l.store", p, o))) &&
+            al_eq(xa_air_v_op_tag(sv), sym("var")) &&
+            (xa_air_v_op_arg1(sv) == nw) &&
+            (xa_be_x64_use_cnt(al_at(ctx, 8), nw) == 1) &&
+            (al_truthy(&(xa_be_x64_sib_regs_ok_p(bg, ig))) || al_truthy(&(xa_be_x64_sib_regs_ok_p(ig, bg)))))) {
+            m
+        } else {
+            let aargs = xa_air_inst_args(a);
+            let x = if (al_eq(xa_air_v_op_tag(head(aargs)), sym("var")) && (xa_air_v_op_arg1(head(aargs)) == w)) {
+                nth(1, aargs)
+            } else {
+                head(aargs)
+            };
+            let swap = (!(al_truthy(&(xa_be_x64_sib_regs_ok_p(bg, ig)))));
+            if (!(al_eq(xa_air_v_op_tag(x), sym("var")) ||
+                (al_eq(xa_air_v_op_tag(x), sym("imm-i")) &&
+                    al_truthy(&(xa_be_x64_i32_fits(xa_air_v_op_arg1(x))))))) {
+                m
+            } else {
+                map_put(map_put(map_put(m, concat("s:", w), true), concat("s:", nw), true), concat("r:", nw), vec![
+                    (if al_truthy(&(swap)) { ig } else { bg }),
+                    (if al_truthy(&(swap)) { bg } else { ig }),
+                    x,
+                    xa_be_x64_rmw_op(a, w)
+                ])
+            }
+        }
+    }
+}
+
+/// Scans instructions i..n-1 of one block for fusible read-modify-write triples.
+// local
+fn xa_be_x64_rmw_insts(insts: Val, i: Val, n: Val, ctx: Val, m: Val) -> Val {
+    if (i >= n) {
+        m
+    } else {
+        xa_be_x64_rmw_insts(insts, al_wrap((i + 1)), n, ctx, xa_be_x64_rmw_at(insts, i, n, ctx, m))
+    }
+}
+
+/// Scans blocks i..n-1.
+// local
+fn xa_be_x64_rmw_blks(blks: Val, i: Val, n: Val, ctx: Val, m: Val) -> Val {
+    if (i >= n) {
+        m
+    } else {
+        let insts = xa_air_blk_insts(xa_air_v_blk_at(blks, i));
+        xa_be_x64_rmw_blks(blks, al_wrap((i + 1)), n, ctx, xa_be_x64_rmw_insts(insts, 0, xa_air_v_ninsts(insts), ctx, m))
+    }
+}
+
+/// Map of the fused read-modify-write triples of a function (keys "s:<load or combine dst>" are skipped,
+/// "r:<combine dst>" gives the store's `(base-gpr idx-gpr x-operand alu-op)`), or nil when there is none.
+pub fn xa_be_x64_rmw_map(air_fn: Val, ctx: Val) -> Val {
+    let blks = xa_air_fn_blocks(air_fn);
+    let m = xa_be_x64_rmw_blks(blks, 0, xa_air_v_nblks(blks), ctx, HashMap::new());
+    if (m.len() == 0) {
+        None
+    } else {
+        m
+    }
+}
+
+/// True for the ALU opcodes a read-modify-write (190) may name.
+pub fn xa_be_x64_rmw_alu_p(op: Val) -> Val {
+    (numberp(op) && ((!f64p(op)) && ((op >= 23) && (op <= 27))))
+}
+
+/// The fusion entry of AIR instruction ins (ctx slot 15): 'skip for a fused load or combine, the store's entry for a
+/// fused store, else nil.
+pub fn xa_be_x64_rmw_entry(ctx: Val, ins: Val) -> Val {
+    let m = (if (ctx.len() > 15) { al_at(ctx, 15) } else { None });
+    if m.is_none() {
+        None
+    } else {
+        let ds = xa_air_inst_dsts(ins);
+        if (pairp(ds) && tail(ds).is_none() && m.contains_key(concat("s:", xa_air_v_dst_name(head(ds))))) {
+            sym("skip")
+        } else if (ds.is_none() &&
+            (xa_air_inst_op(ins).to_string() == "l.store") &&
+            pairp(tail(tail(tail(xa_air_inst_args(ins))))) &&
+            al_eq(xa_air_v_op_tag(nth(3, xa_air_inst_args(ins))), sym("var"))) {
+            m.get(concat("r:", xa_air_v_op_arg1(nth(3, xa_air_inst_args(ins)))))
+        } else {
+            None
+        }
+    }
+}
+
+/// True when one of instructions i..j-1 (below n) belongs to a fused read-modify-write triple, so no lookahead
+/// fusion may consume it (its load or combine is skipped and its store reads the operands' registers).
+pub fn xa_be_x64_rmw_near_p(ctx: Val, insts: Val, i: Val, j: Val, n: Val) -> Val {
+    if ((i >= j) || (i >= n) || (!(ctx.len() > 15)) || (al_at(ctx, 15)).is_none()) {
+        None
+    } else if (!(xa_be_x64_rmw_entry(ctx, xa_air_v_inst_at(insts, i))).is_none()) {
+        true
+    } else {
+        xa_be_x64_rmw_near_p(ctx, insts, al_wrap((i + 1)), j, n)
+    }
+}
+
+/// Emits a fused store `(190 b i x 0 op)`, loading an immediate or spilled combine operand into r11 first.
+pub fn xa_be_x64_emit_rmw(e: Val, ctx: Val, st: Val) -> Val {
+    let x = nth(2, e);
+    let xg = xa_be_x64_rmw_gpr(x, ctx);
+    if (xg >= 0) {
+        xa_be_x64_emit(vec![190, nth(0, e), nth(1, e), xg, 0, nth(3, e)], st)
+    } else {
+        let __th_1 = st;
+        let __th_2 = xa_be_x64_load_op_gpr(
+            x,
+            11,
+            al_at(ctx, 2),
+            al_at(ctx, 3),
+            al_at(ctx, 4),
+            None,
+            al_at(ctx, 1),
+            __th_1
+        );
+        xa_be_x64_emit(vec![190, nth(0, e), nth(1, e), 11, 0, nth(3, e)], __th_2)
+    }
+}
+
 /// Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
 /// `sv-m` and `td`, finishing with stack-guard sinking onto the function's frame pushes.
 pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vmap: Val, fr: Val, fn_lbl_map: Val, data_map: Val, fn_lbl: Val, entry_aliases: Val, noguard_p: Val, blk_lbl_map: Val, bmap: Val, use_cnt_m: Val, bjoin_m: Val, emit_ord: Val, target: Val, clo_self_vids: Val, cmod1: Val, sv_m: Val, td: Val) -> Val {
@@ -1668,7 +2198,7 @@ pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vm
     let jtbl_blk_m = head(jbl_res);
     let cmod2 = tail(jbl_res);
     let layout = xa_air_opt_loop_layout(emit_ord, blks, bmap, None, None);
-    let ctx = vec![
+    let ctx0 = vec![
         fn_lbl_map,
         data_map,
         loc_map,
@@ -1682,8 +2212,11 @@ pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vm
         tail(layout),
         xa_be_x64_save_plan_map(xa_air_ra_res_save_plan(ra_res), HashMap::new()),
         jtbl_blk_m,
-        td
+        td,
+        xa_be_x64_nz_ctz_map(air_l_fn),
+        None
     ];
+    let ctx = vec_set(ctx0, 15, xa_be_x64_rmw_map(air_l_fn, ctx0));
     let st0 = vec![None, None, xa_dws_x64_reset(cmod2)];
     let st1 = xa_be_x64_emit_prologue_opts(fn_lbl, entry_aliases, noguard_p, fr, st0);
     let st2 = xa_be_x64_emit_entry_params(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, st1);
@@ -3200,13 +3733,13 @@ fn xa_be_x64_compile_mod_loop_facts(funcs: Val, fn_lbl_map: Val, data_map: Val, 
     }
 }
 
-/// Starts each raw module leaf that other module functions call on a 16-byte boundary, as C compilers align
-/// function entries; entry points called only from outside the module keep the packed layout.
+/// Starts each raw module leaf that other module functions call on a 32-byte boundary (`align32`, op 191): small hot
+/// leaves at a 48 mod 64 start measurably starve the front end; entry points called only from outside stay packed.
 pub fn xa_be_x64_ipra_align(ipra: Val, fn_: Val, ir: Val) -> Val {
     if (ipra.is_none() || (!ipra[3].contains_key(xa_air_fn_name(fn_)))) {
         ir
     } else {
-        cons(vec![51], ir)
+        cons(vec![191], ir)
     }
 }
 

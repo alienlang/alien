@@ -1059,7 +1059,7 @@ def xa_obj_elf_emit(bundle):
                                             )(xa_obj_elf_push_shdr(18, 4, 64, 0, rt_off, rt_sz, 6, 1, 8, 24, __th_5))
                                     )(xa_obj_elf_push_shdr(13, 8, 3, 0, bss_off, bss_sz, 0, 0, 16, 0, __th_4))
                             )(xa_obj_elf_push_shdr(7, 1, 3, 0, data_off, data_sz, 0, 0, 16, 0, __th_3))
-                    )(xa_obj_elf_push_shdr(1, 1, 6, 0, text_off, text_sz, 0, 0, 16, 0, __th_2))
+                    )(xa_obj_elf_push_shdr(1, 1, 6, 0, text_off, text_sz, 0, 0, 32, 0, __th_2))
             )(xa_obj_elf_push_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, __th_1))
     )(None)
     shdr_str = xa_obj_elf_blist_str_loop(reverse(shdr_rev), None, 0, None)
