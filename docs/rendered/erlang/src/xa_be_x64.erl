@@ -3620,17 +3620,6 @@ xa_be_x64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs, NogcF
             end,
             xa_air_ra_mk_minst(Opstr, Uses_1, Defs_1, nil, 0);
             false -> Attrs = xa_air_inst_attrs(Ins),
-            CallP = case (C0 =:= 99) of
-                true ->
-                    ((Opstr =:= "call") orelse
-                        (Opstr =:= "call.u") orelse
-                        (Opstr =:= "call.clo") orelse
-                        (Opstr =:= "call.rt") orelse
-                        (Opstr =:= "call.ext") orelse
-                        (Opstr =:= "call.ext.raw"));
-                false -> (Opstr =:= "h.mv.call")
-            end,
-            CloCallP = ((Opstr =:= "call.clo") orelse (Opstr =:= "h.mv.call")),
             RtCallP = ((C0 =:= 99) andalso (Opstr =:= "call.rt")),
             ExtCallP = ((C0 =:= 99) andalso (Opstr =:= "call.ext")),
             ExtRawP = ((C0 =:= 99) andalso (Opstr =:= "call.ext.raw")),
@@ -3638,6 +3627,28 @@ xa_be_x64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs, NogcF
                 true -> xa_air_v_callee_name(RawArgs);
                 false -> nil
             end,
+            InNursP = case al_truthy(RtCallP) of
+                true ->
+                    ((RtCallee =:= "rt_w1d_in_nursery") andalso
+                        (xa_list_len(RawArgs) =:= 2) andalso
+                        (xa_list_len(DefVids) =:= 1));
+                false -> nil
+            end,
+            CallP = case al_truthy(InNursP) of
+                true -> nil;
+                false ->
+                    case (C0 =:= 99) of
+                        true ->
+                            ((Opstr =:= "call") orelse
+                                (Opstr =:= "call.u") orelse
+                                (Opstr =:= "call.clo") orelse
+                                (Opstr =:= "call.rt") orelse
+                                (Opstr =:= "call.ext") orelse
+                                (Opstr =:= "call.ext.raw"));
+                        false -> (Opstr =:= "h.mv.call")
+                    end
+            end,
+            CloCallP = ((Opstr =:= "call.clo") orelse (Opstr =:= "h.mv.call")),
             RtGcP = case (RtCallee =:= nil orelse RtCallee =:= []) of
                 true -> true;
                 false -> (not al_truthy(xa_be_x64_rt_nogc_p(RtCallee)))
@@ -3715,9 +3726,13 @@ xa_be_x64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs, NogcF
                 true -> (F0 bor 2);
                 false -> F0
             end,
-            F4 = case al_truthy(ArenaEnterP) of
-                true -> (F1 bor 16);
+            F2 = case al_truthy(InNursP) of
+                true -> (F1 bor 4);
                 false -> F1
+            end,
+            F4 = case al_truthy(ArenaEnterP) of
+                true -> (F2 bor 16);
+                false -> F2
             end,
             F5 = case al_truthy(ArenaExitP) of
                 true -> (F4 bor 32);
@@ -3738,7 +3753,10 @@ xa_be_x64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs, NogcF
                     al_truthy(SafepointP) orelse
                     al_truthy(ArenaEnterP)) of
                     true -> AllCallerClobs;
-                    false -> nil
+                    false -> case al_truthy(InNursP) of
+                        true -> ["r10"];
+                        false -> nil
+                    end
                 end
             end,
             VarRtP = case al_truthy(RtCallP) of
