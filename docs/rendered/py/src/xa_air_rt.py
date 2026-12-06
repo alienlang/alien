@@ -458,7 +458,19 @@ def xa_air_rt_parse_routine_hdr(form):
 
 # Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
 def xa_air_rt_nogc_ext_p(fnm):
-    return (al_equal(fnm, "rt_sha256_blocks_shani") or al_equal(fnm, "rt_crc32c_hw"))
+    return (
+        al_equal(fnm, "rt_sha256_blocks_shani") or
+        (
+            al_equal(fnm, "rt_crc32c_hw") or
+            (
+                al_equal(fnm, "rt_aead_hw_probe") or
+                (
+                    al_equal(fnm, "rt_aead_aes128_ecb_hw") or
+                    (al_equal(fnm, "rt_aead_aes128_gcm_hw") or al_equal(fnm, "rt_aead_chacha20_avx2"))
+                )
+            )
+        )
+    )
 
 # Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
 def xa_air_rt_default_sigs():
@@ -473,12 +485,16 @@ def xa_air_rt_default_sigs():
     m_9 = xa_sb_put("rt_sb_longjmp", None, m_8)
     m_10 = xa_sb_put("rt_sha256_blocks_shani", None, m_9)
     m_11 = xa_sb_put("rt_crc32c_hw", ["i64"], m_10)
-    m_12 = xa_sb_put("rt_b_xa_try", ["val"], m_11)
-    m_13 = xa_sb_put("rt_unwind_return", None, m_12)
-    m_14 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], m_13)
-    m_15 = xa_sb_put("rt_restore_heap_regs", None, m_14)
-    m_16 = xa_sb_put("xa_init_program", None, m_15)
-    return m_16
+    m_12 = xa_sb_put("rt_aead_hw_probe", ["i64"], m_11)
+    m_13 = xa_sb_put("rt_aead_aes128_ecb_hw", ["i64"], m_12)
+    m_14 = xa_sb_put("rt_aead_aes128_gcm_hw", ["i64"], m_13)
+    m_15 = xa_sb_put("rt_aead_chacha20_avx2", ["i64"], m_14)
+    m_16 = xa_sb_put("rt_b_xa_try", ["val"], m_15)
+    m_17 = xa_sb_put("rt_unwind_return", None, m_16)
+    m_18 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], m_17)
+    m_19 = xa_sb_put("rt_restore_heap_regs", None, m_18)
+    m_20 = xa_sb_put("xa_init_program", None, m_19)
+    return m_20
 
 # Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
 def xa_air_rt_scan_mod_sigs(forms, sigs):
@@ -1313,7 +1329,10 @@ def xa_air_rt_finish_expr_call(kind, extra, vals, st):
         rets = (None if (h is None) else tail(h))
         rty = (head(rets) if pairp(rets) else raise_err(("xa-air-rt: void/unknown call in expr: " + fnm)))
         ops = xa_air_rt_collect_ops(vals, None)
-        return xa_air_rt_emit1("cr_", rty, "call", cons([sym("imm-sym"), fnm], ops), st)
+        if al_truthy(xa_air_rt_nogc_ext_p(fnm)):
+            return xa_air_rt_emit1_attrs("cr_", rty, "call.rt", cons([sym("imm-sym"), fnm], ops), [["nogc", True], ["eff", 3]], st)
+        else:
+            return xa_air_rt_emit1("cr_", rty, "call", cons([sym("imm-sym"), fnm], ops), st)
     elif al_equal(kind, sym("call-clo-expr")):
         ops = xa_air_rt_collect_ops(vals, None)
         return xa_air_rt_emit1("cc_", "val", "call.clo", ops, st)

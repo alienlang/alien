@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 89 fns, 4 structs | 10 effectful]
+// [Alien pure view (go) | 94 fns, 4 structs | 10 effectful]
 package acr_tls_msg
 
 // Alien semantics helpers used below
@@ -157,13 +157,15 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_tls_msg
 
-// export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlshello, tlshandshake, tls-header, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths
+// export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlshello, tlshandshake, tls-header, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths
 
 // import acr_net
 
 // import acr_tls_crypto
 
 // import acr_tls_asn1
+
+// import acr_tls_psk
 
 // Format a decimal length or HTTP status on the wire.
 func numberToString(n int64) string {
@@ -505,13 +507,19 @@ func tlsBuildClientHello(random string, pubKey string, sniHost string, cipherIds
 	return alCat(bytesByte(1), bytesU24Be(alLen(chBody)), chBody)
 }
 
-// Build ServerHello selecting cipher.
-func tlsBuildServerHello(random string, pubKey string, sessionId string, cipher int64) string {
+// Build ServerHello selecting cipher and optional pre_shared_key index (psk-idx < 0 omits extension 41).
+func tlsBuildServerHelloPsk(random string, pubKey string, sessionId string, cipher int64, pskIdx int64) string {
 	extVer := alCat(bytesU16Be(43), bytesU16Be(2), bytesByte(3), bytesByte(4))
 	extKs := alCat(bytesU16Be(51), bytesU16Be(36), bytesU16Be(29), bytesU16Be(32), pubKey)
-	exts := alCat(extVer, extKs)
+	extPsk := func() any { if (pskIdx < 0) { return "" }; return alCat(bytesU16Be(41), bytesU16Be(2), bytesU16Be(pskIdx)) }()
+	exts := alCat(extVer, extKs, extPsk)
 	shBody := alCat(bytesByte(3), bytesByte(3), random, bytesByte(alLen(sessionId)), sessionId, bytesU16Be(cipher), bytesByte(0), bytesU16Be(alLen(exts)), exts)
 	return alCat(bytesByte(2), bytesU24Be(alLen(shBody)), shBody)
+}
+
+// Build ServerHello selecting cipher (full handshake without pre_shared_key).
+func tlsBuildServerHello(random string, pubKey string, sessionId string, cipher int64) string {
+	return tlsBuildServerHelloPsk(random, pubKey, sessionId, cipher, -1)
 }
 
 // Parse a vector of TLS extensions into a duplicate-free map of its raw contents.
@@ -635,7 +643,8 @@ func tlsParseClientHello(ch string) *TLSHello {
 				if ((ext == nil) ||
 					(!(alTruthy(tlsIdOffered(alMapGetOr(ext, 43, ""), 1, 772)))) ||
 					(!(alTruthy(tlsIdOffered(alMapGetOr(ext, 10, ""), 2, 29)))) ||
-					(!(alTruthy(tlsSigalgsOk(alMapGetOr(ext, 13, "")))))) {
+					(!(alTruthy(tlsSigalgsOk(alMapGetOr(ext, 13, ""))))) ||
+					(!(alTruthy(tlsChPskValid(ch, ext))))) {
 					return nil
 				} else {
 					shares := alMapGetOr(ext, 51, "")
@@ -727,9 +736,69 @@ func tlsShRandomOk(sh string) bool {
 		(!(alEqual(tail8, alCat("DOWNGRD", bytesByte(0))))))
 }
 
-// Require the offered TLS version, one of the offered suites, group, and valid random; this client sent
-// an empty legacy session ID. Returns (cons suite server-share).
-func tlsParseServerHello(sh string, offered []int64) *struct{ Head int64; Tail string } {
+// Reject malformed PSK offers even when resumption is disabled. A well-framed modes
+// extension need not offer DHE; that only makes its PSKs ineligible for selection.
+// local
+func tlsChPskValid(ch string, ext map[int64]string) bool {
+	return ((!(alHas(ext, 41))) ||
+		alTruthy(func() any {
+			modes := alMapGetOr(ext, 45, "")
+			n := alLen(modes)
+			return alAnd(
+				(n >= 2),
+				func() any {
+					return alAnd(
+						(alAt(modes, 0) == alWrap((n - 1))),
+						func() any {
+							return alAnd(
+								tlsPskCheckLastExt(ch),
+								func() any {
+									return (!(tlsPskParseChExt(ch, alGet(ext, 41)) == nil))
+								},
+							)
+						},
+					)
+				},
+			)
+		}()))
+}
+
+// Check whether a psk_key_exchange_modes (45) extension body offers mode 1 (psk_dhe_ke).
+// local
+func tlsKexModeDheLoop(s string, i int64, end int64) bool {
+	return ((i < end) && ((alAt(s, i) == 1) || alTruthy(tlsKexModeDheLoop(s, alWrap((i + 1)), end))))
+}
+
+// Extract (has-psk-dhe-ke . pre_shared_key-body) from a validated ClientHello; "" body means no PSK offered.
+func tlsChPskInfo(ch string) struct{ Head bool; Tail string } {
+	sidLen := alAt(ch, 38)
+	csOff := alWrap((39 + sidLen))
+	compOff := alWrap((alWrap((csOff + 2)) + u16BeAt(ch, csOff)))
+	extOff := alWrap((alWrap((compOff + 1)) + alAt(ch, compOff)))
+	ext := tlsExtAt(ch, extOff)
+	if ((ext == nil) || (!(alHas(ext, 41)))) {
+		return alCons(nil, "")
+	} else {
+		modes := alMapGetOr(ext, 45, "")
+		mn := alLen(modes)
+		dheOk := alAnd(
+			(mn >= 2),
+			func() any {
+				return alAnd(
+					(alAt(modes, 0) == alWrap((mn - 1))),
+					func() any {
+						return tlsKexModeDheLoop(modes, 1, mn)
+					},
+				)
+			},
+		)
+		return alCons(dheOk, alGet(ext, 41))
+	}
+}
+
+// Require the offered TLS version, one of the offered suites, group, and valid random; when psk-offered is
+// true, also accept pre_shared_key (41) selecting identity 0. Returns #(suite server-share psk-selected).
+func tlsParseServerHelloPsk(sh string, offered []int64, pskOffered bool) *[]any {
 	if ((alLen(sh) < 44) ||
 		(!(u16BeAt(sh, 4) == 771)) ||
 		(!(alAt(sh, 38) == 0)) ||
@@ -739,16 +808,39 @@ func tlsParseServerHello(sh string, offered []int64) *struct{ Head int64; Tail s
 		return nil
 	} else {
 		ext := tlsExtAt(sh, 42)
-		if ((ext == nil) || (!(alLen(ext) == 2)) || (!(alEqual(alMapGetOr(ext, 43, ""), bytesU16Be(772))))) {
+		if ((ext == nil) || (!(alEqual(alMapGetOr(ext, 43, ""), bytesU16Be(772))))) {
 			return nil
 		} else {
+			n := alLen(ext)
+			hasPsk := alHas(ext, 41)
+			pskOk := alAnd(
+				pskOffered,
+				func() any {
+					return alAnd(hasPsk, func() any { return ((n == 3) && alEqual(alGet(ext, 41), bytesU16Be(0))) })
+				},
+			)
+			fullOk := ((!alTruthy(hasPsk)) && (n == 2))
 			share := alMapGetOr(ext, 51, "")
-			if ((alLen(share) == 36) && (u16BeAt(share, 0) == 29) && (u16BeAt(share, 2) == 32)) {
-				return alCons(u16BeAt(sh, 39), alSub(share, 4, 36))
+			if ((alTruthy(pskOk) || alTruthy(fullOk)) &&
+				(alLen(share) == 36) &&
+				(u16BeAt(share, 0) == 29) &&
+				(u16BeAt(share, 2) == 32)) {
+				return []any{u16BeAt(sh, 39), alSub(share, 4, 36), pskOk}
 			} else {
 				panic("non-exhaustive")
 			}
 		}
+	}
+}
+
+// Require the offered TLS version, one of the offered suites, group, and valid random; this client sent
+// an empty legacy session ID. Returns (cons suite server-share).
+func tlsParseServerHello(sh string, offered []int64) *struct{ Head int64; Tail string } {
+	r := tlsParseServerHelloPsk(sh, offered, nil)
+	if (r == nil) {
+		return nil
+	} else {
+		return alCons(alAt(r, 0), alAt(r, 1))
 	}
 }
 
