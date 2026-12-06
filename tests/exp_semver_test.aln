@@ -621,6 +621,19 @@
     (and (equal (solve-opts reg roots (sv/make-depopts 4 10 10 nil)) "ERR: semver: resolver exceeded max-steps (4)")
          (equal (solve-opts reg roots (sv/make-depopts 5 10 10 nil)) "ERR: semver: package \"missing\" not found (required by a 1.0.0)"))))
 
+;; Sums the three refined SemVerComp fields through an explicit SemVerComp parameter annotation.
+(def- sum-semver-comps ((ma sv/SemVerComp) (mi sv/SemVerComp) (pa sv/SemVerComp)) -> i64
+  (fx+ ma (fx+ mi pa)))
+
+;; Verifies Wave-T12 refined SemVerComp field invariants on parsed, bumped, and boundary versions.
+(def test-t12-refined-comps () -> bool
+  (let* ((v (pv "1.2.3-alpha.1+build.9"))
+         (bumped (match (sv/semver-bump-patch (pv "1.2.3")) ((r/Ok x) x) ((r/Err _) (pv "0.0.0"))))
+         (top (sv/semver-max-component)))
+    (and (fx= (sum-semver-comps (sv/semver-major v) (sv/semver-minor v) (sv/semver-patch v)) 6)
+         (fx= (sum-semver-comps (sv/semver-major bumped) (sv/semver-minor bumped) (sv/semver-patch bumped)) 7)
+         (fx= top 1152921504606846975))))
+
 ;; Filters out successful checks while retaining a precise failure list.
 (def- failures ((xs (list str)) (acc (list str))) -> (list str)
   (if (null xs) (reverse acc) (failures (cdr xs) (if (fx= (len (car xs)) 0) acc (cons (car xs) acc)))))
@@ -631,6 +644,7 @@
                          (algebra-tests) (resolver-tests) (budget-tests) (verify-tests) (huge-input-tests) (explanation-tests)
                          (normalization-tests) (budget-ceiling-tests)
                          (list (test (test-prerelease-length-limit) "bounded prerelease successors")
-                               (test (test-final-candidate-budget) "final candidate respects step budget"))))
+                               (test (test-final-candidate-budget) "final candidate respects step budget")
+                               (test (test-t12-refined-comps) "Wave-T12 SemVerComp field invariants"))))
          (fail (failures checks nil)))
     (if (null fail) (cat "ALL_TESTS_PASSED " (str (length checks)) " checks") (cat "FAIL: " (format-sexp fail)))))
