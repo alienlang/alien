@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 189 fns, 0 structs | 15 effectful]
+// [Alien pure view (rust) | 191 fns, 0 structs | 15 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -376,6 +376,32 @@ pub fn xa_cflags_with_mt(cflags: Val, mt_opts: Val) -> Val {
             mt_opts
         ]
     }
+}
+
+/// Report whether ACR preemption is active on `mod` (`cflags` slot 10).
+pub fn xa_cmod_acr_preempt_p(mod_: Val) -> Val {
+    (!(xa_nth_safe(10, xa_cmod_cflags(mod_))).is_none())
+}
+
+/// Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9.
+pub fn xa_cmod_with_acr_preempt(mod_: Val) -> Val {
+    let cf = xa_cmod_cflags(mod_);
+    xa_cmod_set_cflags(
+        mod_,
+        vec![
+            xa_nth_safe(0, cf),
+            xa_nth_safe(1, cf),
+            xa_nth_safe(2, cf),
+            xa_nth_safe(3, cf),
+            xa_nth_safe(4, cf),
+            xa_nth_safe(5, cf),
+            xa_nth_safe(6, cf),
+            xa_nth_safe(7, cf),
+            xa_nth_safe(8, cf),
+            xa_nth_safe(9, cf),
+            true
+        ]
+    )
 }
 
 /// Compute and cache per-function return-value counts in `cflags` once when `--trace` is active.

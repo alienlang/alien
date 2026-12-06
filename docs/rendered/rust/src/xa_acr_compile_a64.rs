@@ -1349,13 +1349,14 @@ pub fn xa_acr_compile_a64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
     let pthread_p = (if al_truthy(&(apple_p)) { apple_p } else { android_p });
     let lib_p1 = (if al_truthy(&(lib_p)) { lib_p } else { xa_tgt_ios_p(td1) });
     let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
-    let s1 = xa_air_m4b_stage1_user_mt(
+    let s1 = xa_air_m4b_stage1_user_mt_opts(
         forms,
         "all",
         true,
         true,
         o2_p,
-        xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(td1, true, lib_p1, pfx, None, None), xa_be_a64_cli_lse_p())
+        xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(td1, true, lib_p1, pfx, None, None), xa_be_a64_cli_lse_p()),
+        preempt_p
     );
     let top_fn = nth(0, s1);
     let fn_lbl_map0 = nth(1, s1);

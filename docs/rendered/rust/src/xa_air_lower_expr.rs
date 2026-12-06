@@ -3287,20 +3287,15 @@ pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
     }
 }
 
-/// Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt` when
-/// the `-O2` scan marked the definition (field 14), which enables the AIR-L loop pass (xa-air-opt-loop-fn).
+/// Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
+/// (plus `no-loop-vec` on wasm32 or `acr-preempt` under preemptive ACR) when the `-O2` scan marked field 14.
 pub fn xa_air_l_def_fn_attrs(def_item: Val, retcnt: Val) -> Val {
-    let lo = ((xa_list_len(def_item) > 14) && (!(nth(14, def_item)).is_none()));
+    let lo = (if (xa_list_len(def_item) > 14) { nth(14, def_item) } else { None });
+    let a0 = (if al_eq(lo, sym("no-vec")) { vec!["loop-opt", "no-loop-vec"] } else { (if al_eq(lo, sym("acr-preempt")) { vec!["loop-opt", "acr-preempt"] } else { (if (!lo.is_none()) { vec!["loop-opt"] } else { None }) }) });
     if (retcnt < 0) {
-        if al_truthy(&(lo)) {
-            vec!["var-results", "loop-opt"]
-        } else {
-            vec!["var-results"]
-        }
-    } else if al_truthy(&(lo)) {
-        vec!["loop-opt"]
+        cons("var-results", a0)
     } else {
-        None
+        a0
     }
 }
 

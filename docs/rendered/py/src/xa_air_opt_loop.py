@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 168 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 169 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2165,13 +2165,18 @@ def xa_air_opt_loop_phase(kind, fn, done, cnt: int, left: int):
         else:
             return xa_air_opt_loop_phase(kind, nth(0, r), nth(1, r), (al_wrap((cnt + 1)) if al_truthy(nth(2, r)) else cnt), al_wrap((left - 1)))
 
-# Runs nested fact propagation, BCE, 128-bit SIMD vectorization, strength-reduction and unrolling phases: returns
-# (fn count). Versioned/vectorized functions are cleaned before later phases see them.
+# Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped on targets without 128-bit SIMD such as
+# wasm32, marked `no-loop-vec`), strength-reduction and unrolling phases: returns (fn count).
 def xa_air_opt_loop_phases(fn):
     f0 = xa_air_opt_loop_prop_facts(fn)
     p1 = xa_air_opt_loop_phase(sym("bce"), f0, {}, 0, 6)
     f1 = (xa_air_opt_l_fn_core(nth(0, p1)) if (nth(2, p1) > 0) else nth(0, p1))
-    pv = xa_air_opt_loop_vec_phase(f1, nth(1, p1), nth(2, p1), 4)
+    no_vec = xa_air_opt_licm_tag_p(xa_air_fn_attrs(f1), "no-loop-vec")
+    pv = (
+        [f1, nth(1, p1), nth(2, p1)]
+        if al_truthy(no_vec)
+        else xa_air_opt_loop_vec_phase(f1, nth(1, p1), nth(2, p1), 4)
+    )
     f2 = (xa_air_opt_l_fn_core(nth(0, pv)) if (nth(2, pv) > nth(2, p1)) else nth(0, pv))
     p2 = xa_air_opt_loop_phase(sym("lsr"), f2, nth(1, pv), nth(2, pv), 6)
     p3 = xa_air_opt_loop_phase(sym("unroll"), nth(0, p2), nth(1, p2), nth(2, p2), 6)
@@ -2306,6 +2311,31 @@ def xa_air_opt_loop_st_noattr(m0):
     )
     return (al_bool((not (bare is None))) and al_eq(xa_air_opt_loop_fn(bare), bare))
 
+# True when adding `extra-attr` to fixture `fname` prevents `xa-air-opt-loop-fn` from emitting `op`.
+def xa_air_opt_loop_st_attr_novec(m0, fname, extra_attr, op):
+    fn = xa_air_opt_licm_st_find_fn(m0, fname)
+    fn1 = (
+        None
+        if (fn is None)
+        else xa_air_mk_fn(
+            xa_air_fn_name(fn),
+            xa_air_fn_params(fn),
+            xa_air_fn_rets(fn),
+            xa_air_fn_effects(fn),
+            xa_air_fn_caps(fn),
+            xa_air_fn_blocks(fn),
+            xa_air_fn_valtbl(fn),
+            xa_air_fn_valord(fn),
+            xa_air_fn_blkidx(fn),
+            cons(extra_attr, xa_air_fn_attrs(fn))
+        )
+    )
+    out = (None if (fn1 is None) else xa_air_opt_loop_fn(fn1))
+    return (
+        al_bool((not (out is None))) and
+        al_bool(al_num_eq(xa_air_opt_loop_st_count(xa_air_fn_blocks(out), 0, al_len(xa_air_fn_blocks(out)), op, 0), 0))
+    )
+
 # Runs the loop-pass self-test: versioned, reduced and unrolled fixtures change as expected, the negative ones stay,
 # and the transformed module passes the privileged AIR verifier. Returns nil on success or the failing check names.
 def xa_air_opt_loop_selftest():
@@ -2391,6 +2421,18 @@ def xa_air_opt_loop_selftest():
                 xa_air_opt_licm_st_check(
                     al_bool(al_num_eq(xa_air_opt_loop_st_n(m, "lp_fsub", "v.sub"), 1)),
                     "loop-vec-fsub"
+                ),
+                xa_air_opt_licm_st_check(
+                    xa_air_opt_loop_st_attr_novec(m0, "lp_bce", "no-loop-vec", "v.add"),
+                    "loop-novec-red"
+                ),
+                xa_air_opt_licm_st_check(
+                    xa_air_opt_loop_st_attr_novec(m0, "lp_fsub", "no-loop-vec", "v.sub"),
+                    "loop-novec-map"
+                ),
+                xa_air_opt_licm_st_check(
+                    xa_air_opt_loop_st_attr_novec(m0, "lp_fsub", "acr-preempt", "v.sub"),
+                    "loop-acr-nomap"
                 )
             ],
             None

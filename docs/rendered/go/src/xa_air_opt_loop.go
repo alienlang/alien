@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 169 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3120,13 +3120,14 @@ func xaAirOptLoopPhase(kind any, fn any, done any, cnt int64, left int64) any {
 	}
 }
 
-// Runs nested fact propagation, BCE, 128-bit SIMD vectorization, strength-reduction and unrolling phases: returns
-// (fn count). Versioned/vectorized functions are cleaned before later phases see them.
+// Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped on targets without 128-bit SIMD such as
+// wasm32, marked `no-loop-vec`), strength-reduction and unrolling phases: returns (fn count).
 func xaAirOptLoopPhases(fn any) any {
 	f0 := xaAirOptLoopPropFacts(fn)
 	p1 := xaAirOptLoopPhase(alSym("bce"), f0, map[any]any{}, 0, 6)
 	f1 := func() any { if (nth(2, p1) > 0) { return xaAirOptLFnCore(nth(0, p1)) }; return nth(0, p1) }()
-	pv := xaAirOptLoopVecPhase(f1, nth(1, p1), nth(2, p1), 4)
+	noVec := xaAirOptLicmTagP(xaAirFnAttrs(f1), "no-loop-vec")
+	pv := func() any { if alTruthy(noVec) { return []any{f1, nth(1, p1), nth(2, p1)} }; return xaAirOptLoopVecPhase(f1, nth(1, p1), nth(2, p1), 4) }()
 	f2 := func() any { if (nth(2, pv) > nth(2, p1)) { return xaAirOptLFnCore(nth(0, pv)) }; return nth(0, pv) }()
 	p2 := xaAirOptLoopPhase(alSym("lsr"), f2, nth(1, pv), nth(2, pv), 6)
 	p3 := xaAirOptLoopPhase(alSym("unroll"), nth(0, p2), nth(1, p2), nth(2, p2), 6)
@@ -3296,6 +3297,32 @@ func xaAirOptLoopStNoattr(m0 any) any {
 	return ((!(bare == nil)) && alEq(xaAirOptLoopFn(bare), bare))
 }
 
+// True when adding `extra-attr` to fixture `fname` prevents `xa-air-opt-loop-fn` from emitting `op`.
+func xaAirOptLoopStAttrNovec(m0 any, fname any, extraAttr any, op any) any {
+	fn := xaAirOptLicmStFindFn(m0, fname)
+	fn1 := func() any {
+		if (fn == nil) {
+			return nil
+		} else {
+			return xaAirMkFn(
+				xaAirFnName(fn),
+				xaAirFnParams(fn),
+				xaAirFnRets(fn),
+				xaAirFnEffects(fn),
+				xaAirFnCaps(fn),
+				xaAirFnBlocks(fn),
+				xaAirFnValtbl(fn),
+				xaAirFnValord(fn),
+				xaAirFnBlkidx(fn),
+				alCons(extraAttr, xaAirFnAttrs(fn)),
+			)
+		}
+	}()
+	out := func() any { if (fn1 == nil) { return nil }; return xaAirOptLoopFn(fn1) }()
+	return ((!(out == nil)) &&
+		(xaAirOptLoopStCount(xaAirFnBlocks(out), 0, alLen(xaAirFnBlocks(out)), op, 0) == 0))
+}
+
 // Runs the loop-pass self-test: versioned, reduced and unrolled fixtures change as expected, the negative ones stay,
 // and the transformed module passes the privileged AIR verifier. Returns nil on success or the failing check names.
 func xaAirOptLoopSelftest() any {
@@ -3352,6 +3379,18 @@ func xaAirOptLoopSelftest() any {
 				xaAirOptLicmStCheck((xaAirOptLoopStN(m, "lp_nested", "l.ult") == 1), "loop-nested-len-prop-bce"),
 				xaAirOptLicmStCheck((xaAirOptLoopStN(m, "lp_rev", "l.ult") == 1), "loop-affine-rev-bce"),
 				xaAirOptLicmStCheck((xaAirOptLoopStN(m, "lp_fsub", "v.sub") == 1), "loop-vec-fsub"),
+				xaAirOptLicmStCheck(
+					xaAirOptLoopStAttrNovec(m0, "lp_bce", "no-loop-vec", "v.add"),
+					"loop-novec-red",
+				),
+				xaAirOptLicmStCheck(
+					xaAirOptLoopStAttrNovec(m0, "lp_fsub", "no-loop-vec", "v.sub"),
+					"loop-novec-map",
+				),
+				xaAirOptLicmStCheck(
+					xaAirOptLoopStAttrNovec(m0, "lp_fsub", "acr-preempt", "v.sub"),
+					"loop-acr-nomap",
+				),
 			},
 			nil,
 		)

@@ -2805,20 +2805,24 @@
           sr
           (xa-air-ok (xa-air-l-loop-opt-apply (xa-air-l-sacc-apply (xa-air-l-bce-apply (xa-air-l-cw-apply (cdr sr) cmod tfn) cmod) cmod) cmod)))))))
 
-;; Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set (fields
-;; up to 13 nil-padded, the debug field kept), and lowering turns it into the `loop-opt` function attribute.
+;; Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set
+;; (`'no-vec` on wasm32, `'acr-preempt` under preemptive ACR, else `t`), and lowering turns it into function attributes.
 (def xa-air-l-loop-opt-apply (sd cmod)
   (if (not (xa-cmod-o2-p cmod))
     sd
-    (cons (nth 0 sd) (cons (xa-air-l-loop-opt-defs (nth 1 sd) nil) (cdr (cdr sd))))))
+    (let ((tag (cond
+                 ((xa-tgt-wasm-p (xa-cmod-target-desc cmod)) 'no-vec)
+                 ((xa-cmod-acr-preempt-p cmod) 'acr-preempt)
+                 (t t))))
+      (cons (nth 0 sd) (cons (xa-air-l-loop-opt-defs (nth 1 sd) tag nil) (cdr (cdr sd)))))))
 
 ;; Tail-recursive definition loop of xa-air-l-loop-opt-apply.
-(def xa-air-l-loop-opt-defs (defs acc)
+(def xa-air-l-loop-opt-defs (defs tag acc)
   (if (null defs)
     (reverse acc)
     (let ((d (car defs)))
-      (xa-air-l-loop-opt-defs (cdr defs)
-        (cons (append (xa-dws-pad13 d 0 (if (fx> (xa-list-len d) 13) (nth 13 d) nil) nil) (list t)) acc)))))
+      (xa-air-l-loop-opt-defs (cdr defs) tag
+        (cons (append (xa-dws-pad13 d 0 (if (fx> (xa-list-len d) 13) (nth 13 d) nil) nil) (list tag)) acc)))))
 
 ;; Determine module-wide `pureclop` for `cmod` lowering: true when requested because the capability
 ;; checker (`xa-check-fn-caps-mod`) already validated per-function `!dyn` requirements, so the

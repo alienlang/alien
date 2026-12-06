@@ -4371,27 +4371,25 @@ pub fn xa_air_l_scan_cmod(cmod0: Val, top_fn: Val, ext_sigs: Val) -> Val {
     }
 }
 
-/// Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set (fields
-/// up to 13 nil-padded, the debug field kept), and lowering turns it into the `loop-opt` function attribute.
+/// Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set
+/// (`'no-vec` on wasm32, `'acr-preempt` under preemptive ACR, else `t`), and lowering turns it into function attributes.
 pub fn xa_air_l_loop_opt_apply(sd: Val, cmod: Val) -> Val {
     if (!al_truthy(&(xa_cmod_o2_p(cmod)))) {
         sd
     } else {
-        cons(nth(0, sd), cons(xa_air_l_loop_opt_defs(nth(1, sd), None), tail(tail(sd))))
+        let tag = (if al_truthy(&(xa_tgt_wasm_p(xa_cmod_target_desc(cmod)))) { sym("no-vec") } else { (if al_truthy(&(xa_cmod_acr_preempt_p(cmod))) { sym("acr-preempt") } else { true }) });
+        cons(nth(0, sd), cons(xa_air_l_loop_opt_defs(nth(1, sd), tag, None), tail(tail(sd))))
     }
 }
 
 /// Tail-recursive definition loop of xa-air-l-loop-opt-apply.
-pub fn xa_air_l_loop_opt_defs(defs: Val, acc: Val) -> Val {
+pub fn xa_air_l_loop_opt_defs(defs: Val, tag: Val, acc: Val) -> Val {
     if defs.is_none() {
         reverse(acc)
     } else {
         let d = head(defs);
-        xa_air_l_loop_opt_defs(tail(defs), cons(
-            append(
-                xa_dws_pad13(d, 0, (if (xa_list_len(d) > 13) { nth(13, d) } else { None }), None),
-                vec![true]
-            ),
+        xa_air_l_loop_opt_defs(tail(defs), tag, cons(
+            append(xa_dws_pad13(d, 0, (if (xa_list_len(d) > 13) { nth(13, d) } else { None }), None), vec![tag]),
             acc
         ))
     }
