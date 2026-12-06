@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 138 fns, 19 structs | 81 effectful]
+// [Alien pure view (go) | 143 fns, 19 structs | 82 effectful]
 // effects: spawn=12
 package acr_h2
 
@@ -57,6 +57,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
@@ -644,10 +645,11 @@ type H2WState struct {
 	Closed bool
 	SrvOwner *AlPid[H2srvcoordmsg]
 	CliOwner *AlPid[H2ClientCmd]
+	Out H2outbuf
 }
 
-func makeH2wstate(tr H2Transport, hpack HpackCtx, connWin int64, peerInitWin int64, maxFrame int64, swins map[int64]int64, pending []H2pendingdata, closed bool, srvOwner *AlPid[H2srvcoordmsg], cliOwner *AlPid[H2ClientCmd]) H2WState {
-	return H2WState{Tr: tr, Hpack: hpack, ConnWin: connWin, PeerInitWin: peerInitWin, MaxFrame: maxFrame, Swins: swins, Pending: pending, Closed: closed, SrvOwner: srvOwner, CliOwner: cliOwner}
+func makeH2wstate(tr H2Transport, hpack HpackCtx, connWin int64, peerInitWin int64, maxFrame int64, swins map[int64]int64, pending []H2pendingdata, closed bool, srvOwner *AlPid[H2srvcoordmsg], cliOwner *AlPid[H2ClientCmd], out H2outbuf) H2WState {
+	return H2WState{Tr: tr, Hpack: hpack, ConnWin: connWin, PeerInitWin: peerInitWin, MaxFrame: maxFrame, Swins: swins, Pending: pending, Closed: closed, SrvOwner: srvOwner, CliOwner: cliOwner, Out: out}
 }
 
 // Result of one round-robin pass draining pending outbound DATA frames.
@@ -1214,59 +1216,81 @@ func acrH2ReaderWindow() int64 {
 	return hp.acrH2ReaderWindow()
 }
 
-// Emit an HPACK header block split across HEADERS and CONTINUATION frames per peer-max-frame.
+// Emit an HPACK header block split across contiguous HEADERS and CONTINUATION frames per peer-max-frame.
 // local
 // !caps: (!io !actors)
-func writeHeaderBlock(tr H2Transport, sid int64, hblock string, off int64, maxFrame int64, endStream bool, first bool) bool {
+func writeHeaderBlock(ws H2WState, sid int64, hblock string, off int64, endStream bool, first bool) H2WState {
 	hlen := alLen(hblock)
-	rem := alWrap((hlen - off))
-	take := hp.fxMin(rem, maxFrame)
+	take := hp.fxMin(alWrap((hlen - off)), h2wstateMaxFrame(ws))
 	isLast := (alWrap((off + take)) >= hlen)
-	chunk := alSub(hblock, off, alWrap((off + take)))
-	ftype := func() any { if alTruthy(first) { return 1 }; return 9 }()
 	fEs := func() any { if (alTruthy(first) && alTruthy(endStream)) { return 1 }; return 0 }()
 	fEh := func() any { if alTruthy(isLast) { return 4 }; return 0 }()
-	wire := acrH2EncodeFrame(ftype, (fEs | fEh), sid, chunk)
-	if (!(alTruthy(transportWriteAll(tr, wire, 15000)))) {
-		return nil
-	} else if alTruthy(isLast) {
+	ws1 := writerWrite(
+		ws,
+		acrH2EncodeFrame(
+			func() any { if alTruthy(first) { return 1 }; return 9 }(),
+			(fEs | fEh),
+			sid,
+			alSub(hblock, off, alWrap((off + take))),
+		),
+	)
+	if (alTruthy(isLast) || alTruthy(h2wstateClosed(ws1))) {
+		return ws1
+	} else {
+		return writeHeaderBlock(ws1, sid, hblock, alWrap((off + take)), endStream, nil)
+	}
+}
+
+// Queue a coordinator event behind the frames already batched, so it is only reported once they
+// have actually reached the transport.
+// local
+func writerDefer(ws H2WState, ev int64) H2WState {
+	return h2wstateWithOut(ws, outbufDefer(h2wstateOut(ws), ev))
+}
+
+// Report to the owning coordinator that the writer finished sending (kind 0) or reset (kind 1) sid.
+// local
+func writerNotify(ws H2WState, sid int64, kind int64) H2WState {
+	return writerDefer(ws, alWrap((alWrap((sid * 2)) + kind)))
+}
+
+// Report that one control reply left the writer, returning its credit to the coordinator.
+// local
+func writerCtlAck(ws H2WState) H2WState {
+	return writerDefer(ws, -1)
+}
+
+// Deliver deferred coordinator events in the order they were queued.
+// local
+// !caps: !actors
+func writerEmitEvs(ws H2WState, evs []int64) bool {
+	if (evs == nil) {
 		return true
 	} else {
-		return writeHeaderBlock(tr, sid, hblock, alWrap((off + take)), maxFrame, endStream, nil)
+		so := h2wstateSrvOwner(ws)
+		co := h2wstateCliOwner(ws)
+		ev := alHead(evs)
+		if (ev < 0) {
+			if (!(so == nil)) {
+				send(so, h2srvctlack())
+			}
+			if (!(co == nil)) {
+				send(co, H2CliCtlAck{})
+			}
+		} else {
+			if (!(so == nil)) {
+				send(so, h2srvwriterev(alWrap(alDiv(ev, 2)), (ev & 1)))
+			}
+			if (!(co == nil)) {
+				send(co, H2CliWriterEv{Sid: alWrap(alDiv(ev, 2)), Kind: (ev & 1)})
+			}
+		}
+		return writerEmitEvs(ws, alTail(evs))
 	}
 }
 
-// Notify the owning coordinator that the writer finished sending (kind 0) or reset (kind 1) sid.
-// local
-// !caps: !actors
-func writerNotify(ws H2WState, sid int64, kind int64) bool {
-	so := h2wstateSrvOwner(ws)
-	co := h2wstateCliOwner(ws)
-	if (!(so == nil)) {
-		send(so, h2srvwriterev(sid, kind))
-	}
-	if (!(co == nil)) {
-		send(co, H2CliWriterEv{Sid: sid, Kind: kind})
-	}
-	return true
-}
-
-// Tell the owning coordinator that one control reply left the writer, returning its credit.
-// local
-// !caps: !actors
-func writerCtlAck(ws H2WState) bool {
-	so := h2wstateSrvOwner(ws)
-	co := h2wstateCliOwner(ws)
-	if (!(so == nil)) {
-		send(so, h2srvctlack())
-	}
-	if (!(co == nil)) {
-		send(co, H2CliCtlAck{})
-	}
-	return true
-}
-
-// Close the transport exactly once (waking the reader) and drop all send state.
+// Close the transport exactly once (waking the reader) and drop all send state and unsent bytes;
+// deferred events stay queued so every coordinator waiter is still answered.
 // local
 // !caps: (!io !actors)
 func writerFail(ws H2WState) H2WState {
@@ -1274,31 +1298,75 @@ func writerFail(ws H2WState) H2WState {
 		return ws
 	} else {
 		transportClose(h2wstateTr(ws))
-		return makeH2wstate(
-			h2wstateTr(ws),
-			h2wstateHpack(ws),
-			h2wstateConnWin(ws),
-			h2wstatePeerInitWin(ws),
-			h2wstateMaxFrame(ws),
-			map[any]any{},
-			nil,
-			true,
-			h2wstateSrvOwner(ws),
-			h2wstateCliOwner(ws),
+		return h2wstateWithOut(
+			h2wstateWithClosed(h2wstateWithPending(h2wstateWithSwins(ws, map[any]any{}), nil), true),
+			outbufDropBytes(h2wstateOut(ws)),
 		)
 	}
 }
 
-// Write wire bytes unless already closed; a failed write closes the transport via writer-fail.
+// Hand the whole batch to ONE transport write (a single TLS record / sendto when it fits), then
+// release its deferred events; a failed write closes the transport via writer-fail first.
 // local
 // !caps: (!io !actors)
-func writerWrite(ws H2WState, wire string, tmo int64) H2WState {
+func writerFlush(ws H2WState, tmo int64) H2WState {
+	ob := h2wstateOut(ws)
+	ok := alOr(
+		h2wstateClosed(ws),
+		func() any {
+			return alOr(
+				(h2outbufBytes(ob) == 0),
+				func() any {
+					return transportWriteAll(h2wstateTr(ws), outbufWire(ob), tmo)
+				},
+			)
+		},
+	)
+	ws1 := func() any { if alTruthy(ok) { return ws }; return writerFail(ws) }()
+	writerEmitEvs(ws1, reverse(h2outbufEvs(ob)))
+	return h2wstateWithOut(ws1, outbufNew())
+}
+
+// Flush everything still batched, then close the transport.
+// local
+// !caps: (!io !actors)
+func writerClose(ws H2WState, tmo int64) H2WState {
+	return writerFail(writerFlush(ws, tmo))
+}
+
+// Per-write batch cap: one 16 KiB TLS plaintext record for actor-backed (TLS) transports, 64 KiB
+// for cleartext h2c sockets.
+// local
+func writerCap(ws H2WState) int64 {
+	__xar_m := h2wstateTr(ws)
+	if __xar_v, ok := __xar_m.(H2TcpTransport); ok {
+		_fd := __xar_v.Fd
+		_ = _fd
+		return 65536
+	}
+	return 16384
+}
+
+// Append wire bytes to the outbound batch unless already closed; a frame that would overflow the cap
+// flushes the batch first, and a full batch is flushed at once, so wire order is always preserved.
+// local
+// !caps: (!io !actors)
+func writerWrite(ws H2WState, wire string) H2WState {
 	if alTruthy(h2wstateClosed(ws)) {
 		return ws
-	} else if alTruthy(transportWriteAll(h2wstateTr(ws), wire, tmo)) {
-		return ws
 	} else {
-		return writerFail(ws)
+		cap_2 := writerCap(ws)
+		ws1 := func() any { if alTruthy(outbufFitsP(h2wstateOut(ws), alLen(wire), cap_2)) { return ws }; return writerFlush(ws, 15000) }()
+		if alTruthy(h2wstateClosed(ws1)) {
+			return ws1
+		} else {
+			ws2 := h2wstateWithOut(ws1, outbufPush(h2wstateOut(ws1), wire))
+			if alTruthy(outbufFullP(h2wstateOut(ws2), cap_2)) {
+				return writerFlush(ws2, 15000)
+			} else {
+				return ws2
+			}
+		}
 	}
 }
 
@@ -1332,7 +1400,13 @@ func drainPendingPass(ws H2WState, items []H2pendingdata, kept []H2pendingdata, 
 			rem := alWrap((alLen(data) - off))
 			swin := alGet(swins, sid)
 			cwin := h2wstateConnWin(ws)
-			avail := hp.fxMin(hp.fxMin(cwin, swin), hp.fxMin(h2wstateMaxFrame(ws), rem))
+			avail := hp.fxMin(
+				hp.fxMin(cwin, swin),
+				hp.fxMin(
+					hp.fxMin(h2wstateMaxFrame(ws), rem),
+					outbufDataLimit(h2wstateOut(ws), writerCap(ws), rem),
+				),
+			)
 			if (avail <= 0) {
 				return drainPendingPass(ws, alTail(items), alCons(item, kept), progressed)
 			} else {
@@ -1345,7 +1419,7 @@ func drainPendingPass(ws H2WState, items []H2pendingdata, kept []H2pendingdata, 
 					sid,
 					alSub(data, off, noff),
 				)
-				ws1 := writerWrite(ws, wire, 15000)
+				ws1 := writerWrite(ws, wire)
 				if alTruthy(h2wstateClosed(ws1)) {
 					return makeDrainpassres(ws1, nil)
 				} else {
@@ -1355,10 +1429,12 @@ func drainPendingPass(ws H2WState, items []H2pendingdata, kept []H2pendingdata, 
 						func() any { if alTruthy(fin) { return alDel(swins, sid) }; return alPut(swins, sid, alWrap((swin - avail))) }(),
 					)
 					kept1 := func() any { if alTruthy(done) { return kept }; return alCons(makeH2pendingdata(sid, data, noff, es), kept) }()
-					if alTruthy(fin) {
-						writerNotify(ws3, sid, 0)
-					}
-					return drainPendingPass(ws3, alTail(items), kept1, true)
+					return drainPendingPass(
+						func() any { if alTruthy(fin) { return writerNotify(ws3, sid, 0) }; return ws3 }(),
+						alTail(items),
+						kept1,
+						true,
+					)
 				}
 			}
 		}
@@ -1390,17 +1466,16 @@ func writerSendHeaders(ws H2WState, sid int64, pseudo []struct{ Head string; Tai
 	enc := acrH2HpackEncode(h2wstateHpack(ws), append(pseudo, reg), true)
 	ws1 := h2wstateWithHpack(ws, alTail(enc))
 	noBody := (alLen(body) == 0)
-	ok := writeHeaderBlock(h2wstateTr(ws1), sid, alHead(enc), 0, h2wstateMaxFrame(ws1), noBody, true)
-	if (!alTruthy(ok)) {
-		return writerFail(ws1)
+	ws2 := writeHeaderBlock(ws1, sid, alHead(enc), 0, noBody, true)
+	if alTruthy(h2wstateClosed(ws2)) {
+		return ws2
 	} else if alTruthy(noBody) {
-		writerNotify(ws1, sid, 0)
-		return h2wstateWithSwins(ws1, alDel(h2wstateSwins(ws1), sid))
+		return h2wstateWithSwins(writerNotify(ws2, sid, 0), alDel(h2wstateSwins(ws2), sid))
 	} else {
-		sw := h2wstateSwins(ws1)
-		sw1 := func() any { if alHas(sw, sid) { return sw }; return alPut(sw, sid, h2wstatePeerInitWin(ws1)) }()
-		pend := append(h2wstatePending(ws1), []any{makeH2pendingdata(sid, body, 0, true)})
-		return drainPendingAll(h2wstateWithPending(h2wstateWithSwins(ws1, sw1), pend))
+		sw := h2wstateSwins(ws2)
+		sw1 := func() any { if alHas(sw, sid) { return sw }; return alPut(sw, sid, h2wstatePeerInitWin(ws2)) }()
+		pend := append(h2wstatePending(ws2), []any{makeH2pendingdata(sid, body, 0, true)})
+		return drainPendingAll(h2wstateWithPending(h2wstateWithSwins(ws2, sw1), pend))
 	}
 }
 
@@ -1415,7 +1490,7 @@ func writerWindowUpdate(ws H2WState, sid int64, inc int64) H2WState {
 	} else if (sid == 0) {
 		nw := alWrap((h2wstateConnWin(ws) + inc))
 		if (nw > 2147483647) {
-			return writerFail(writerWrite(ws, acrH2FrameGoaway(0, 3, "connection window overflow"), 5000))
+			return writerClose(writerWrite(ws, acrH2FrameGoaway(0, 3, "connection window overflow")), 5000)
 		} else {
 			return drainPendingAll(h2wstateWithConnWin(ws, nw))
 		}
@@ -1424,9 +1499,7 @@ func writerWindowUpdate(ws H2WState, sid int64, inc int64) H2WState {
 	} else {
 		nw := alWrap((alGet(swins, sid) + inc))
 		if (nw > 2147483647) {
-			ws1 := writerDropStream(writerWrite(ws, acrH2FrameRstStream(sid, 3), 5000), sid)
-			writerNotify(ws1, sid, 1)
-			return ws1
+			return writerNotify(writerDropStream(writerWrite(ws, acrH2FrameRstStream(sid, 3)), sid), sid, 1)
 		} else {
 			return drainPendingAll(h2wstateWithSwins(ws, alPut(swins, sid, nw)))
 		}
@@ -1455,9 +1528,10 @@ func writerPeerSettings(ws H2WState, mf int64, iw int64, ht int64) H2WState {
 			nil,
 			h2wstateSrvOwner(ws),
 			h2wstateCliOwner(ws),
+			h2wstateOut(ws),
 		)
 		if alTruthy(streamWinsOverflowP(sw1, mapKeys(sw1))) {
-			return writerFail(writerWrite(ws1, acrH2FrameGoaway(0, 3, "initial window size overflow"), 5000))
+			return writerClose(writerWrite(ws1, acrH2FrameGoaway(0, 3, "initial window size overflow")), 5000)
 		} else {
 			return drainPendingAll(ws1)
 		}
@@ -1465,94 +1539,97 @@ func writerPeerSettings(ws H2WState, mf int64, iw int64, ht int64) H2WState {
 }
 
 // Dedicated per-connection writer actor owning HPACK encoder, wire writes, and send flow control;
-// any write failure closes the transport exactly once so descriptors never leak.
+// any write failure closes the transport exactly once so descriptors never leak. Frames from every
+// command already queued are batched and flushed in one write once the mailbox is momentarily empty.
 // local
 // !caps: (!io !actors)
 func h2WriterLoop(ws H2WState) AlSym {
-	__xar_msg := alRecv() // recv-match
-	if false {
-		return h2WriterLoop(writerWrite(ws, wire, 15000))
-	}
-	if false {
-		ws1 := writerWrite(ws, wire, 15000)
-		writerCtlAck(ws1)
-		return h2WriterLoop(ws1)
-	}
-	if false {
-		if alTruthy(h2wstateClosed(ws)) {
-			return h2WriterLoop(ws)
-		} else {
-			return h2WriterLoop(h2wstateWithSwins(ws, alPut(h2wstateSwins(ws), sid, h2wstatePeerInitWin(ws))))
+	__xar_msg := alRecvTimeout(func() any { if alTruthy(outbufIdleP(h2wstateOut(ws))) { return 3600000 }; return 0 }()) // recv-match
+	if __xar_msg == nil {
+		return h2WriterLoop(writerFlush(ws, 15000))
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if false {
+			return h2WriterLoop(writerWrite(ws, wire))
 		}
-	}
-	if false {
-		if alTruthy(h2wstateClosed(ws)) {
-			return h2WriterLoop(ws)
-		} else {
-			return h2WriterLoop(
-				writerSendHeaders(
-					ws,
-					sid,
-					func() any {
-						if alEqual(method, "CONNECT") {
-							return []any{alCons(":method", method), alCons(":authority", authority)}
-						} else {
-							return []any{
-								alCons(":method", method),
-								alCons(":scheme", scheme),
-								alCons(":authority", authority),
-								alCons(":path", path),
+		if false {
+			return h2WriterLoop(writerCtlAck(writerWrite(ws, wire)))
+		}
+		if false {
+			if alTruthy(h2wstateClosed(ws)) {
+				return h2WriterLoop(ws)
+			} else {
+				return h2WriterLoop(h2wstateWithSwins(ws, alPut(h2wstateSwins(ws), sid, h2wstatePeerInitWin(ws))))
+			}
+		}
+		if false {
+			if alTruthy(h2wstateClosed(ws)) {
+				return h2WriterLoop(ws)
+			} else {
+				return h2WriterLoop(
+					writerSendHeaders(
+						ws,
+						sid,
+						func() any {
+							if alEqual(method, "CONNECT") {
+								return []any{alCons(":method", method), alCons(":authority", authority)}
+							} else {
+								return []any{
+									alCons(":method", method),
+									alCons(":scheme", scheme),
+									alCons(":authority", authority),
+									alCons(":path", path),
+								}
 							}
-						}
-					}(),
-					headers,
-					body,
-				),
-			)
+						}(),
+						headers,
+						body,
+					),
+				)
+			}
 		}
-	}
-	if false {
-		if (alTruthy(h2wstateClosed(ws)) || (!(alHas(h2wstateSwins(ws), sid)))) {
-			return h2WriterLoop(ws)
-		} else {
-			st := func() any { if ((status >= 200) && (status <= 599)) { return status }; return 500 }()
-			return h2WriterLoop(writerSendHeaders(ws, sid, []any{alCons(":status", alStr(st))}, headers, body))
+		if false {
+			if (alTruthy(h2wstateClosed(ws)) || (!(alHas(h2wstateSwins(ws), sid)))) {
+				return h2WriterLoop(ws)
+			} else {
+				st := func() any { if ((status >= 200) && (status <= 599)) { return status }; return 500 }()
+				return h2WriterLoop(writerSendHeaders(ws, sid, []any{alCons(":status", alStr(st))}, headers, body))
+			}
 		}
-	}
-	if false {
-		return h2WriterLoop(writerWindowUpdate(ws, sid, inc))
-	}
-	if false {
-		return h2WriterLoop(writerPeerSettings(ws, newMaxFrame, newInitWin, newHdrTbl))
-	}
-	if false {
-		return h2WriterLoop(writerDropStream(ws, sid))
-	}
-	if false {
-		return h2WriterLoop(writerDropStream(writerWrite(ws, acrH2FrameRstStream(sid, errCode), 5000), sid))
-	}
-	if false {
-		if alHas(h2wstateSwins(ws), sid) {
-			return h2WriterLoop(writerDropStream(writerWrite(ws, acrH2FrameRstStream(sid, errCode), 5000), sid))
-		} else {
-			return h2WriterLoop(ws)
+		if false {
+			return h2WriterLoop(writerWindowUpdate(ws, sid, inc))
 		}
+		if false {
+			return h2WriterLoop(writerPeerSettings(ws, newMaxFrame, newInitWin, newHdrTbl))
+		}
+		if false {
+			return h2WriterLoop(writerDropStream(ws, sid))
+		}
+		if false {
+			return h2WriterLoop(writerDropStream(writerWrite(ws, acrH2FrameRstStream(sid, errCode)), sid))
+		}
+		if false {
+			if alHas(h2wstateSwins(ws), sid) {
+				return h2WriterLoop(writerDropStream(writerWrite(ws, acrH2FrameRstStream(sid, errCode)), sid))
+			} else {
+				return h2WriterLoop(ws)
+			}
+		}
+		if false {
+			return h2WriterLoop(writerWrite(ws, acrH2FrameGoaway(lastSid, errCode, debug)))
+		}
+		if false {
+			writerClose(writerWrite(ws, acrH2FrameGoaway(lastSid, errCode, debug)), 3000)
+			writerAck(replyTo)
+			return alSym("closed")
+		}
+		if false {
+			writerClose(ws, 3000)
+			writerAck(replyTo)
+			return alSym("stopped")
+		}
+		panic("non-exhaustive")
 	}
-	if false {
-		return h2WriterLoop(writerWrite(ws, acrH2FrameGoaway(lastSid, errCode, debug), 3000))
-	}
-	if false {
-		ws1 := writerWrite(ws, acrH2FrameGoaway(lastSid, errCode, debug), 3000)
-		writerFail(ws1)
-		writerAck(replyTo)
-		return alSym("closed")
-	}
-	if false {
-		writerFail(ws)
-		writerAck(replyTo)
-		return alSym("stopped")
-	}
-	panic("non-exhaustive")
 }
 
 // Read one full validated RFC 9113 frame from tr + buf into a ReadFrameRes record.
@@ -2065,7 +2142,21 @@ func acrH2ServeTransportOpts(tr H2Transport, handler func(H2ReqMap) H2RespMap, m
 				coord := self()
 				writer := spawn(
 					func() any {
-						return h2WriterLoop(makeH2wstate(tr, acrH2HpackNew(4096), 65535, 65535, 16384, map[any]any{}, nil, nil, coord, nil))
+						return h2WriterLoop(
+							makeH2wstate(
+								tr,
+								acrH2HpackNew(4096),
+								65535,
+								65535,
+								16384,
+								map[any]any{},
+								nil,
+								nil,
+								coord,
+								nil,
+								outbufNew(),
+							),
+						)
 					},
 					nil,
 				)
@@ -3036,7 +3127,21 @@ func acrH2ConnectTransportOpts(tr H2Transport, authority string, scheme string, 
 				cself := self()
 				writer := spawn(
 					func() any {
-						return h2WriterLoop(makeH2wstate(tr, acrH2HpackNew(4096), 65535, 65535, 16384, map[any]any{}, nil, nil, nil, cself))
+						return h2WriterLoop(
+							makeH2wstate(
+								tr,
+								acrH2HpackNew(4096),
+								65535,
+								65535,
+								16384,
+								map[any]any{},
+								nil,
+								nil,
+								nil,
+								cself,
+								outbufNew(),
+							),
+						)
 					},
 					nil,
 				)

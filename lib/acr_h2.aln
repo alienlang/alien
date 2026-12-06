@@ -316,7 +316,8 @@
     (pending (list H2PendingData))
     (closed bool)
     (srv-owner (? (pid H2SrvCoordMsg)))
-    (cli-owner (? (pid H2ClientCmd))))
+    (cli-owner (? (pid H2ClientCmd)))
+    (out H2OutBuf))
 
   ;; Result of one round-robin pass draining pending outbound DATA frames.
   (struct DrainPassRes
@@ -668,55 +669,91 @@
   ;; 8. Shared Flow-Controlled Writer Actor (HPACK + HEADERS/CONTINUATION + DATA)
   ;; ---------------------------------------------------------------------------
 
-  ;; Emit an HPACK header block split across HEADERS and CONTINUATION frames per peer-max-frame.
-  (def- write-header-block ((tr H2Transport) (sid i64) (hblock str) (off i64)
-                            (max-frame i64) (end-stream bool) (first bool)) -> bool (!io !actors)
+  ;; Emit an HPACK header block split across contiguous HEADERS and CONTINUATION frames per peer-max-frame.
+  (def- write-header-block ((ws H2WState) (sid i64) (hblock str) (off i64)
+                            (end-stream bool) (first bool)) -> H2WState (!io !actors)
     (let* ((hlen (len hblock))
-           (rem (fx- hlen off))
-           (take (hp/fx-min rem max-frame))
+           (take (hp/fx-min (fx- hlen off) (h2wstate-max-frame ws)))
            (is-last (fx>= (fx+ off take) hlen))
-           (chunk (sub hblock off (fx+ off take)))
-           (ftype (if first 1 9))
            (f-es (if (and first end-stream) 1 0))
            (f-eh (if is-last 4 0))
-           (wire (acr-h2-encode-frame ftype (fxor f-es f-eh) sid chunk)))
-      (cond
-        ((not (transport-write-all tr wire 15000)) nil)
-        (is-last t)
-        (t
-         (write-header-block tr sid hblock (fx+ off take) max-frame end-stream nil)))))
+           (ws1 (writer-write ws (acr-h2-encode-frame (if first 1 9) (fxor f-es f-eh) sid
+                                   (sub hblock off (fx+ off take))))))
+      (if (or is-last (h2wstate-closed ws1))
+        ws1
+        (write-header-block ws1 sid hblock (fx+ off take) end-stream nil))))
 
-  ;; Notify the owning coordinator that the writer finished sending (kind 0) or reset (kind 1) sid.
-  (def- writer-notify ((ws H2WState) (sid i64) (kind i64)) -> bool !actors
-    (let ((so (h2wstate-srv-owner ws))
-          (co (h2wstate-cli-owner ws)))
-      (if (not (null so)) (send so (H2SrvWriterEv sid kind)) nil)
-      (if (not (null co)) (send co (H2CliWriterEv sid kind)) nil)
-      t))
+  ;; Queue a coordinator event behind the frames already batched, so it is only reported once they
+  ;; have actually reached the transport.
+  (def- writer-defer ((ws H2WState) (ev i64)) -> H2WState
+    (h2wstate-with-out ws (outbuf-defer (h2wstate-out ws) ev)))
 
-  ;; Tell the owning coordinator that one control reply left the writer, returning its credit.
-  (def- writer-ctl-ack ((ws H2WState)) -> bool !actors
-    (let ((so (h2wstate-srv-owner ws))
-          (co (h2wstate-cli-owner ws)))
-      (if (not (null so)) (send so (H2SrvCtlAck)) nil)
-      (if (not (null co)) (send co (H2CliCtlAck)) nil)
-      t))
+  ;; Report to the owning coordinator that the writer finished sending (kind 0) or reset (kind 1) sid.
+  (def- writer-notify ((ws H2WState) (sid i64) (kind i64)) -> H2WState
+    (writer-defer ws (fx+ (fx* sid 2) kind)))
 
-  ;; Close the transport exactly once (waking the reader) and drop all send state.
+  ;; Report that one control reply left the writer, returning its credit to the coordinator.
+  (def- writer-ctl-ack ((ws H2WState)) -> H2WState
+    (writer-defer ws -1))
+
+  ;; Deliver deferred coordinator events in the order they were queued.
+  (def- writer-emit-evs ((ws H2WState) (evs (list i64))) -> bool !actors
+    (if (null evs)
+      t
+      (let ((so (h2wstate-srv-owner ws))
+            (co (h2wstate-cli-owner ws))
+            (ev (car evs)))
+        (cond
+          ((fx< ev 0)
+           (if (not (null so)) (send so (H2SrvCtlAck)) nil)
+           (if (not (null co)) (send co (H2CliCtlAck)) nil))
+          (t
+           (if (not (null so)) (send so (H2SrvWriterEv (fx/ ev 2) (fxand ev 1))) nil)
+           (if (not (null co)) (send co (H2CliWriterEv (fx/ ev 2) (fxand ev 1))) nil)))
+        (writer-emit-evs ws (cdr evs)))))
+
+  ;; Close the transport exactly once (waking the reader) and drop all send state and unsent bytes;
+  ;; deferred events stay queued so every coordinator waiter is still answered.
   (def- writer-fail ((ws H2WState)) -> H2WState (!io !actors)
     (if (h2wstate-closed ws)
       ws
       (progn
         (transport-close (h2wstate-tr ws))
-        (make-h2wstate (h2wstate-tr ws) (h2wstate-hpack ws) (h2wstate-conn-win ws) (h2wstate-peer-init-win ws)
-          (h2wstate-max-frame ws) (map) nil t (h2wstate-srv-owner ws) (h2wstate-cli-owner ws)))))
+        (h2wstate-with-out (h2wstate-with-closed (h2wstate-with-pending (h2wstate-with-swins ws (map)) nil) t)
+          (outbuf-drop-bytes (h2wstate-out ws))))))
 
-  ;; Write wire bytes unless already closed; a failed write closes the transport via writer-fail.
-  (def- writer-write ((ws H2WState) (wire str) (tmo i64)) -> H2WState (!io !actors)
-    (cond
-      ((h2wstate-closed ws) ws)
-      ((transport-write-all (h2wstate-tr ws) wire tmo) ws)
-      (t (writer-fail ws))))
+  ;; Hand the whole batch to ONE transport write (a single TLS record / sendto when it fits), then
+  ;; release its deferred events; a failed write closes the transport via writer-fail first.
+  (def- writer-flush ((ws H2WState) (tmo i64)) -> H2WState (!io !actors)
+    (let* ((ob (h2wstate-out ws))
+           (ok (or (h2wstate-closed ws) (fx= (h2outbuf-bytes ob) 0)
+                   (transport-write-all (h2wstate-tr ws) (outbuf-wire ob) tmo)))
+           (ws1 (if ok ws (writer-fail ws))))
+      (writer-emit-evs ws1 (reverse (h2outbuf-evs ob)))
+      (h2wstate-with-out ws1 (outbuf-new))))
+
+  ;; Flush everything still batched, then close the transport.
+  (def- writer-close ((ws H2WState) (tmo i64)) -> H2WState (!io !actors)
+    (writer-fail (writer-flush ws tmo)))
+
+  ;; Per-write batch cap: one 16 KiB TLS plaintext record for actor-backed (TLS) transports, 64 KiB
+  ;; for cleartext h2c sockets.
+  (def- writer-cap ((ws H2WState)) -> i64
+    (match (h2wstate-tr ws)
+      ((H2TcpTransport _fd) 65536)
+      (_ 16384)))
+
+  ;; Append wire bytes to the outbound batch unless already closed; a frame that would overflow the cap
+  ;; flushes the batch first, and a full batch is flushed at once, so wire order is always preserved.
+  (def- writer-write ((ws H2WState) (wire str)) -> H2WState (!io !actors)
+    (if (h2wstate-closed ws)
+      ws
+      (let* ((cap (writer-cap ws))
+             (ws1 (if (outbuf-fits-p (h2wstate-out ws) (len wire) cap) ws (writer-flush ws 15000))))
+        (if (h2wstate-closed ws1)
+          ws1
+          (let ((ws2 (h2wstate-with-out ws1 (outbuf-push (h2wstate-out ws1) wire))))
+            (if (outbuf-full-p (h2wstate-out ws2) cap) (writer-flush ws2 15000) ws2))))))
 
   ;; Forget stream sid: drop its send window (so late responses are discarded) and pending DATA.
   (def- writer-drop-stream ((ws H2WState) (sid i64)) -> H2WState
@@ -741,22 +778,23 @@
                   (rem (fx- (len data) off))
                   (swin (get swins sid))
                   (cwin (h2wstate-conn-win ws))
-                  (avail (hp/fx-min (hp/fx-min cwin swin) (hp/fx-min (h2wstate-max-frame ws) rem))))
+                  (avail (hp/fx-min (hp/fx-min cwin swin)
+                           (hp/fx-min (hp/fx-min (h2wstate-max-frame ws) rem)
+                             (outbuf-data-limit (h2wstate-out ws) (writer-cap ws) rem)))))
              (if (fx<= avail 0)
                (drain-pending-pass ws (cdr items) (cons item kept) progressed)
                (let* ((noff (fx+ off avail))
                       (done (fx>= noff (len data)))
                       (fin (and done es))
                       (wire (acr-h2-encode-frame 0 (if fin 1 0) sid (sub data off noff)))
-                      (ws1 (writer-write ws wire 15000)))
+                      (ws1 (writer-write ws wire)))
                  (if (h2wstate-closed ws1)
                    (make-drainpassres ws1 nil)
                    (let* ((ws2 (h2wstate-with-conn-win ws1 (fx- cwin avail)))
                           (ws3 (h2wstate-with-swins ws2
                                  (if fin (del swins sid) (put swins sid (fx- swin avail)))))
                           (kept1 (if done kept (cons (make-h2pendingdata sid data noff es) kept))))
-                     (if fin (writer-notify ws3 sid 0) nil)
-                     (drain-pending-pass ws3 (cdr items) kept1 t)))))))))))
+                     (drain-pending-pass (if fin (writer-notify ws3 sid 0) ws3) (cdr items) kept1 t)))))))))))
 
   ;; Repeatedly drain pending outbound DATA until all is sent or flow-control windows block.
   (def- drain-pending-all ((ws H2WState)) -> H2WState (!io !actors)
@@ -775,18 +813,16 @@
            (enc (acr-h2-hpack-encode (h2wstate-hpack ws) (append pseudo reg) t))
            (ws1 (h2wstate-with-hpack ws (cdr enc)))
            (no-body (fx= (len body) 0))
-           (ok (write-header-block (h2wstate-tr ws1) sid (car enc) 0 (h2wstate-max-frame ws1) no-body t)))
+           (ws2 (write-header-block ws1 sid (car enc) 0 no-body t)))
       (cond
-        ((not ok) (writer-fail ws1))
+        ((h2wstate-closed ws2) ws2)
         (no-body
-         (progn
-           (writer-notify ws1 sid 0)
-           (h2wstate-with-swins ws1 (del (h2wstate-swins ws1) sid))))
+         (h2wstate-with-swins (writer-notify ws2 sid 0) (del (h2wstate-swins ws2) sid)))
         (t
-         (let* ((sw (h2wstate-swins ws1))
-                (sw1 (if (has sw sid) sw (put sw sid (h2wstate-peer-init-win ws1))))
-                (pend (append (h2wstate-pending ws1) (list (make-h2pendingdata sid body 0 t)))))
-           (drain-pending-all (h2wstate-with-pending (h2wstate-with-swins ws1 sw1) pend)))))))
+         (let* ((sw (h2wstate-swins ws2))
+                (sw1 (if (has sw sid) sw (put sw sid (h2wstate-peer-init-win ws2))))
+                (pend (append (h2wstate-pending ws2) (list (make-h2pendingdata sid body 0 t)))))
+           (drain-pending-all (h2wstate-with-pending (h2wstate-with-swins ws2 sw1) pend)))))))
 
   ;; Apply a peer WINDOW_UPDATE: connection overflow is a GOAWAY, stream overflow resets only that
   ;; stream (notifying the coordinator), and updates for streams the writer no longer tracks are ignored.
@@ -797,15 +833,13 @@
         ((fx= sid 0)
          (let ((nw (fx+ (h2wstate-conn-win ws) inc)))
            (if (fx> nw 2147483647)
-             (writer-fail (writer-write ws (acr-h2-frame-goaway 0 3 "connection window overflow") 5000))
+             (writer-close (writer-write ws (acr-h2-frame-goaway 0 3 "connection window overflow")) 5000)
              (drain-pending-all (h2wstate-with-conn-win ws nw)))))
         ((not (has swins sid)) ws)
         (t
          (let ((nw (fx+ (get swins sid) inc)))
            (if (fx> nw 2147483647)
-             (let ((ws1 (writer-drop-stream (writer-write ws (acr-h2-frame-rst-stream sid 3) 5000) sid)))
-               (writer-notify ws1 sid 1)
-               ws1)
+             (writer-notify (writer-drop-stream (writer-write ws (acr-h2-frame-rst-stream sid 3)) sid) sid 1)
              (drain-pending-all (h2wstate-with-swins ws (put swins sid nw)))))))))
 
   ;; Apply peer SETTINGS to the writer, failing closed with GOAWAY(FLOW_CONTROL_ERROR) when the
@@ -818,21 +852,20 @@
              (sw1 (if (fx= delta 0) sw0 (adjust-stream-wins sw0 (map-keys sw0) delta)))
              (ws1 (make-h2wstate (h2wstate-tr ws) (acr-h2-hpack-set-proto-max (h2wstate-hpack ws) ht)
                     (h2wstate-conn-win ws) iw mf sw1 (h2wstate-pending ws) nil
-                    (h2wstate-srv-owner ws) (h2wstate-cli-owner ws))))
+                    (h2wstate-srv-owner ws) (h2wstate-cli-owner ws) (h2wstate-out ws))))
         (if (stream-wins-overflow-p sw1 (map-keys sw1))
-          (writer-fail (writer-write ws1 (acr-h2-frame-goaway 0 3 "initial window size overflow") 5000))
+          (writer-close (writer-write ws1 (acr-h2-frame-goaway 0 3 "initial window size overflow")) 5000)
           (drain-pending-all ws1)))))
 
   ;; Dedicated per-connection writer actor owning HPACK encoder, wire writes, and send flow control;
-  ;; any write failure closes the transport exactly once so descriptors never leak.
+  ;; any write failure closes the transport exactly once so descriptors never leak. Frames from every
+  ;; command already queued are batched and flushed in one write once the mailbox is momentarily empty.
   (def- h2-writer-loop ((ws H2WState)) -> sym (!io !actors)
     (recv-match
       ((H2WSendRaw wire)
-       (h2-writer-loop (writer-write ws wire 15000)))
+       (h2-writer-loop (writer-write ws wire)))
       ((H2WSendCtl wire)
-       (let ((ws1 (writer-write ws wire 15000)))
-         (writer-ctl-ack ws1)
-         (h2-writer-loop ws1)))
+       (h2-writer-loop (writer-ctl-ack (writer-write ws wire))))
       ((H2WOpenStream sid)
        (if (h2wstate-closed ws)
          (h2-writer-loop ws)
@@ -859,22 +892,23 @@
       ((H2WCancelStream sid)
        (h2-writer-loop (writer-drop-stream ws sid)))
       ((H2WCancelAndReset sid err-code)
-       (h2-writer-loop (writer-drop-stream (writer-write ws (acr-h2-frame-rst-stream sid err-code) 5000) sid)))
+       (h2-writer-loop (writer-drop-stream (writer-write ws (acr-h2-frame-rst-stream sid err-code)) sid)))
       ((H2WResetIfOpen sid err-code)
        (if (has (h2wstate-swins ws) sid)
-         (h2-writer-loop (writer-drop-stream (writer-write ws (acr-h2-frame-rst-stream sid err-code) 5000) sid))
+         (h2-writer-loop (writer-drop-stream (writer-write ws (acr-h2-frame-rst-stream sid err-code)) sid))
          (h2-writer-loop ws)))
       ((H2WGoAway last-sid err-code debug)
-       (h2-writer-loop (writer-write ws (acr-h2-frame-goaway last-sid err-code debug) 3000)))
+       (h2-writer-loop (writer-write ws (acr-h2-frame-goaway last-sid err-code debug))))
       ((H2WGoAwayAndClose last-sid err-code debug reply-to)
-       (let ((ws1 (writer-write ws (acr-h2-frame-goaway last-sid err-code debug) 3000)))
-         (writer-fail ws1)
-         (writer-ack reply-to)
-         'closed))
-      ((H2WStop reply-to)
-       (writer-fail ws)
+       (writer-close (writer-write ws (acr-h2-frame-goaway last-sid err-code debug)) 3000)
        (writer-ack reply-to)
-       'stopped)))
+       'closed)
+      ((H2WStop reply-to)
+       (writer-close ws 3000)
+       (writer-ack reply-to)
+       'stopped)
+      ((:after (if (outbuf-idle-p (h2wstate-out ws)) 3600000 0))
+       (h2-writer-loop (writer-flush ws 15000)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 9. Shared Frame Reader Loops (Client & Server)
@@ -1230,7 +1264,7 @@
              (let* ((coord (self))
                     (writer (spawn (lambda ()
                               (h2-writer-loop (make-h2wstate tr (acr-h2-hpack-new 4096) 65535 65535 16384
-                                                (map) nil nil coord nil)))
+                                                (map) nil nil coord nil (outbuf-new))))
                               nil))
                     ((reader (pid H2ReaderMsg))
                      (spawn (lambda ()
@@ -1808,7 +1842,7 @@
                        (let* ((cself (self))
                               (writer (spawn (lambda ()
                                         (h2-writer-loop (make-h2wstate tr (acr-h2-hpack-new 4096) 65535 65535 16384
-                                                          (map) nil nil nil cself)))
+                                                          (map) nil nil nil cself (outbuf-new))))
                                         nil))
                               ((reader (pid H2ReaderMsg))
                                (spawn (lambda ()

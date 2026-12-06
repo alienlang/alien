@@ -29,7 +29,9 @@
     header-block-too-big active-set active-clear srv-idle-p srv-wake-reader srv-goaway srv-drop-stream
     srv-send-ctl srv-grant-credit srv-reset-stream srv-apply-writer-ev srv-await-slot srv-clear-cont
     srv-on-settings stop-all-srv-conns h2-srv-mgr-drain h2-accept-loop H2WriterAck H2HandlerWatchMsg
-    H2SrvMgrReply)
+    H2SrvMgrReply H2OutBuf h2outbuf-bytes h2outbuf-evs outbuf-new outbuf-push outbuf-defer
+    outbuf-drop-bytes outbuf-wire outbuf-fits-p outbuf-full-p outbuf-idle-p
+    outbuf-data-limit)
   (import acr_net :as net)
   (import acr_h2_hpack)
 
@@ -43,6 +45,14 @@
     (data str)
     (off i64)
     (end-stream bool))
+
+  ;; Frames the writer encoded but has not yet handed to the transport (newest first), flushed as one
+  ;; write; evs holds coordinator events (-1 = control-reply ack, else sid*2+kind) released after it.
+  (struct H2OutBuf
+    (chunks (list str))
+    (bytes i64)
+    (frames i64)
+    (evs (list i64)))
 
   ;; Commands accepted by a connection's dedicated writer actor.
   (data H2WriterCmd
@@ -391,6 +401,47 @@
       (send reply-to (H2WDone (self)))
       nil)
     t)
+
+  ;; Fresh empty writer output batch.
+  (def outbuf-new () -> H2OutBuf
+    (make-h2outbuf nil 0 0 nil))
+
+  ;; Append one encoded frame to the batch, keeping wire order.
+  (def outbuf-push ((ob H2OutBuf) (wire str)) -> H2OutBuf
+    (make-h2outbuf (cons wire (h2outbuf-chunks ob)) (fx+ (h2outbuf-bytes ob) (len wire))
+      (fx+ (h2outbuf-frames ob) 1) (h2outbuf-evs ob)))
+
+  ;; Defer one coordinator event until the bytes buffered so far have been flushed.
+  (def outbuf-defer ((ob H2OutBuf) (ev i64)) -> H2OutBuf
+    (h2outbuf-with-evs ob (cons ev (h2outbuf-evs ob))))
+
+  ;; Drop the buffered bytes (the transport failed) while keeping the deferred events to deliver.
+  (def outbuf-drop-bytes ((ob H2OutBuf)) -> H2OutBuf
+    (make-h2outbuf nil 0 0 (h2outbuf-evs ob)))
+
+  ;; Concatenate the batch into the single byte string handed to one transport write.
+  (def outbuf-wire ((ob H2OutBuf)) -> str
+    (let ((cs (h2outbuf-chunks ob)))
+      (if (and (not (null cs)) (null (cdr cs))) (car cs) (bytes-concat (reverse cs)))))
+
+  ;; Return t when n more bytes still fit the batch cap (an empty batch always accepts a frame).
+  (def outbuf-fits-p ((ob H2OutBuf) (n i64) (cap i64)) -> bool
+    (or (fx= (h2outbuf-bytes ob) 0) (fx<= (fx+ (h2outbuf-bytes ob) n) cap)))
+
+  ;; Return t when the batch reached its byte cap or 64 frames and must be flushed now.
+  (def outbuf-full-p ((ob H2OutBuf) (cap i64)) -> bool
+    (or (fx>= (h2outbuf-bytes ob) cap) (fx>= (h2outbuf-frames ob) 64)))
+
+  ;; Largest DATA payload to encode next: fill the rest of the batch when the remaining body fits or at
+  ;; least 1 KiB of room is left (so a TLS record is never split into a full record plus a 9-byte tail),
+  ;; otherwise size a fresh cap-sized frame that flushes the batch first.
+  (def outbuf-data-limit ((ob H2OutBuf) (cap i64) (rem i64)) -> i64
+    (let ((fill (fx- (fx- cap (h2outbuf-bytes ob)) 9)))
+      (if (or (fx>= fill rem) (fx>= fill 1024)) fill (fx- cap 9))))
+
+  ;; Return t when nothing is buffered and no event awaits a flush.
+  (def outbuf-idle-p ((ob H2OutBuf)) -> bool
+    (and (null (h2outbuf-chunks ob)) (null (h2outbuf-evs ob))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Frame Reader Credit & CONTINUATION Bounds
