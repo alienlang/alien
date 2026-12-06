@@ -3,9 +3,9 @@
   (import result :as res)
   (export hard-max-output-bytes sb-push-byte sb-push-str sb-push-slice digit-p hws-p encode-utf8-cp all-hws-p
     trim-hws skip-hws-fwd skip-hws-bwd join-rev-lines count-byte-run alnum-p lower-byte ws-p ascii-punct-p
-    max-url-bytes fail-sb sb-push-escaped escape-html-unbounded alpha-p ctrl-p sb-push-cp scan-dec-entity
-    scan-hex-entity scan-entity-name skip-ascii-zeros safe-url-form-p ltrim-hws rtrim-hws
-    slugify alloc-unique-slug first-info-word)
+    max-url-bytes fail-sb sb-push-escaped sb-push-escaped-range escape-html-unbounded alpha-p ctrl-p sb-push-cp
+    scan-dec-entity scan-hex-entity scan-entity-name skip-ascii-zeros safe-url-form-p ltrim-hws rtrim-hws
+    slugify alloc-unique-slug first-info-word try-decode-entity unescape-md safe-url-fixedpoint-p)
 
   ;; Hard runtime string ceiling (64 MiB) enforced on every bounded HTML write.
   (def- hard-max-output-bytes () -> i64
@@ -41,14 +41,36 @@
         ((fx> (fx+ (strbuf-len sb) n) cap) (fail-sb "output exceeds max-output-bytes"))
         (t (strbuf-push-slice! sb s start end)))))
 
+  ;; Generates a 256-byte RO-data lookup table marking HTML-escapable bytes (& < > " ') as 1 and others as 0.
+  (defmacro make-html-esc-lut ()
+    (let ((go (lambda (self i acc)
+                (if (= i 256)
+                  (bytes-concat (reverse acc))
+                  (let ((v (if (or (= i 38) (= i 60) (= i 62) (= i 34) (= i 39)) 1 0)))
+                    (self self (+ i 1) (cons (bytes-byte v) acc)))))))
+      (go go 0 nil)))
+
+  ;; Static 256-byte HTML-escapable byte lookup table.
+  (def- html-esc-lut () -> str (make-html-esc-lut))
+
+  ;; Scalar tail for scan-html-clean-lut4.
+  (def- scan-html-clean1 ((s str) (i i64) (n i64) (lut str)) -> i64
+    (if (and (fx< i n) (fx= (byte lut (byte s i)) 0))
+      (scan-html-clean1 s (fx+ i 1) n lut)
+      i))
+
+  ;; Scans forward in s from i four bytes per iteration using html-esc-lut until hitting & < > " ' or n.
+  (def- scan-html-clean4 ((s str) (i i64) (n i64) (lut str)) -> i64
+    (if (fx<= (fx+ i 4) n)
+      (if (fx= (fxor (fxor (byte lut (byte s i)) (byte lut (byte s (fx+ i 1))))
+                     (fxor (byte lut (byte s (fx+ i 2))) (byte lut (byte s (fx+ i 3))))) 0)
+        (scan-html-clean4 s (fx+ i 4) n lut)
+        (scan-html-clean1 s i n lut))
+      (scan-html-clean1 s i n lut)))
+
   ;; Scans forward in s from i until hitting an HTML-escapable byte (& < > " ') or end.
   (def- scan-html-clean ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((c (byte s i)))
-        (if (or (fx= c 38) (fx= c 60) (fx= c 62) (fx= c 34) (fx= c 39))
-          i
-          (scan-html-clean s (fx+ i 1) n)))))
+    (scan-html-clean4 s i n (html-esc-lut)))
 
   ;; HTML entity replacing an escapable byte found by scan-html-clean (& < > " or ').
   (def- html-entity ((c i64)) -> str
@@ -59,29 +81,51 @@
       ((fx= c 34) "&quot;")
       (t "&#39;")))
 
-  ;; Appends HTML-escaped bytes of s[i..n) directly into sb, enforcing cap before every write.
-  (def- sb-push-escaped-loop ((sb !strbuf) (s str) (i i64) (n i64) (cap i64)) -> !strbuf
+  ;; Appends HTML-escaped bytes of s[i..n) directly into sb using cached lut, enforcing cap before every write.
+  (def- sb-push-escaped-loop ((sb !strbuf) (s str) (i i64) (n i64) (cap i64) (lut str)) -> !strbuf
     (if (fx>= i n)
       sb
-      (let* ((j (scan-html-clean s i n))
-             ((sb !strbuf) (if (fx> j i) (sb-push-slice sb s i j cap) sb)))
+      (let* ((j (scan-html-clean4 s i n lut))
+             ((sb !strbuf)
+              (if (fx> j i)
+                (let ((m (fx- j i)))
+                  (if (fx> (fx+ (strbuf-len sb) m) cap)
+                    (fail-sb "output exceeds max-output-bytes")
+                    (strbuf-push-slice! sb s i j)))
+                sb)))
         (if (fx>= j n)
           sb
-          (sb-push-escaped-loop (sb-push-str sb (html-entity (byte s j)) cap) s (fx+ j 1) n cap)))))
+          (let* ((ent (html-entity (byte s j)))
+                 (en (len ent))
+                 ((sb !strbuf)
+                  (if (fx> (fx+ (strbuf-len sb) en) cap)
+                    (fail-sb "output exceeds max-output-bytes")
+                    (strbuf-push-str! sb ent))))
+            (sb-push-escaped-loop sb s (fx+ j 1) n cap lut))))))
 
-  ;; Escapes &, <, >, ", and ' directly into the bounded output buffer.
+  ;; Escapes &, <, >, ", and ' from s[lo..hi) directly into the bounded output buffer without substring allocation.
+  (def- sb-push-escaped-range ((sb !strbuf) (s str) (lo i64) (hi i64) (cap i64)) -> !strbuf
+    (if (fx>= lo hi)
+      sb
+      (sb-push-escaped-loop sb s lo hi cap (html-esc-lut))))
+
+  ;; Escapes &, <, >, ", and ' directly into the bounded output buffer with one LUT load.
   (def- sb-push-escaped ((sb !strbuf) (s str) (cap i64)) -> !strbuf
-    (sb-push-escaped-loop sb s 0 (len s) cap))
+    (sb-push-escaped-range sb s 0 (len s) cap))
 
-  ;; Internal loop for md-escape-html copying clean spans in bulk.
-  (def- escape-html-unbounded ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+  ;; Internal loop for md-escape-html copying clean spans in bulk using cached lut.
+  (def- escape-html-unbounded-lut ((sb !strbuf) (s str) (i i64) (n i64) (lut str)) -> !strbuf
     (if (fx>= i n)
       sb
-      (let* ((j (scan-html-clean s i n))
+      (let* ((j (scan-html-clean4 s i n lut))
              ((sb !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
         (if (fx>= j n)
           sb
-          (escape-html-unbounded (strbuf-push-str! sb (html-entity (byte s j))) s (fx+ j 1) n)))))
+          (escape-html-unbounded-lut (strbuf-push-str! sb (html-entity (byte s j))) s (fx+ j 1) n lut)))))
+
+  ;; Internal entry for md-escape-html copying clean spans in bulk.
+  (def- escape-html-unbounded ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (escape-html-unbounded-lut sb s i n (html-esc-lut)))
 
   ;; True for ASCII digits 0..9.
   (def- digit-p ((c i64)) -> bool
@@ -181,12 +225,29 @@
       (skip-ascii-zeros s (fx+ i 1) n)
       i))
 
-  ;; True when any byte in s is an ASCII control character (0x00..0x1F or 0x7F).
-  (def- has-ctrl-byte-p ((s str) (i i64) (n i64)) -> bool
+  ;; Broadcasts an 8-bit byte constant across all four lanes of a 32-bit SWAR mask at compile time.
+  (defmacro swar4 (b)
+    (* b 16843009))
+
+  ;; Scalar tail for SWAR control-byte check (0x00..0x1F or 0x7F).
+  (def- has-ctrl-byte-step ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) nil)
       ((ctrl-p (byte s i)) t)
-      (t (has-ctrl-byte-p s (fx+ i 1) n))))
+      (t (has-ctrl-byte-step s (fx+ i 1) n))))
+
+  ;; True when any byte in s[i..n) is an ASCII control character (0x00..0x1F or 0x7F), scanning 4 bytes via SWAR.
+  (def- has-ctrl-byte-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx<= (fx+ i 4) n)
+      (let ((w (bytes-u32-at s i)))
+        (cond
+          ((fx= (fxand (fxor (fxor (fx- w (swar4 32)) (fx+ w (swar4 1))) w) (swar4 128)) 0)
+           (has-ctrl-byte-p s (fx+ i 4) n))
+          ((or (ctrl-p (byte s i)) (ctrl-p (byte s (fx+ i 1)))
+               (ctrl-p (byte s (fx+ i 2))) (ctrl-p (byte s (fx+ i 3))))
+           t)
+          (t (has-ctrl-byte-p s (fx+ i 4) n))))
+      (has-ctrl-byte-step s i n)))
 
   ;; Case-insensitive ASCII prefix match against a lowercase literal prefix.
   (def- prefix-ci-p ((s str) (lit str) (i i64) (m i64)) -> bool
@@ -195,10 +256,11 @@
       ((fx= (lower-byte (byte s i)) (byte lit i)) (prefix-ci-p s lit (fx+ i 1) m))
       (t nil)))
 
-  ;; Checks whether s starts with lowercase ASCII prefix lit (case-insensitive).
+  ;; Checks whether s starts with lowercase ASCII prefix lit (fast exact match before case-insensitive fallback).
   (def- starts-with-ci-p ((s str) (lit str)) -> bool
     (let ((m (len lit)))
-      (and (fx>= (len s) m) (prefix-ci-p s lit 0 m))))
+      (and (fx>= (len s) m)
+           (or (string-eq-at s 0 lit) (prefix-ci-p s lit 0 m)))))
 
   ;; Scans up to the first /, ?, or #; returns nil if a colon or backslash appears first.
   (def- safe-relative-prefix-p ((s str) (i i64) (n i64)) -> bool
@@ -334,4 +396,127 @@
 
   ;; Scans forward until hitting ASCII whitespace or n.
   (def- scan-non-ws ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (ws-p (byte s i))) i (scan-non-ws s (fx+ i 1) n))))
+    (if (or (fx>= i n) (ws-p (byte s i))) i (scan-non-ws s (fx+ i 1) n)))
+
+  ;; Expands (names value) rows into the cond chain of equal tests it replaces, in row order; names is one spelling
+  ;; or a list of alternate spellings, and no row matching yields nil.
+  (defmacro entity-table (name &rest rows)
+    (let ((go (lambda (self rs acc)
+                (if (null rs)
+                  (cons 'cond (reverse (cons (list 't nil) acc)))
+                  (let* ((ns (car (car rs)))
+                         (eqs (lambda (self2 xs out)
+                                (if (null xs) (reverse out) (self2 self2 (cdr xs) (cons (list 'equal name (car xs)) out)))))
+                         (test (if (stringp ns) (list 'equal name ns) (cons 'or (eqs eqs ns nil)))))
+                    (self self (cdr rs) (cons (list test (car (cdr (car rs)))) acc)))))))
+      (go go rows nil)))
+
+  ;; Maps common HTML5 named character references (without leading & or trailing ;) to their UTF-8 expansion.
+  (def- lookup-named-entity ((name str)) -> (? str)
+    (entity-table name
+      (("amp" "AMP") "&") (("lt" "LT") "<") (("gt" "GT") ">") (("quot" "QUOT") "\"") ("apos" "'")
+      ("nbsp" (encode-utf8-cp 160)) (("copy" "COPY") (encode-utf8-cp 169)) (("reg" "REG") (encode-utf8-cp 174))
+      ("trade" (encode-utf8-cp 8482)) ("mdash" (encode-utf8-cp 8212)) ("ndash" (encode-utf8-cp 8211))
+      ("hellip" (encode-utf8-cp 8230)) ("lsquo" (encode-utf8-cp 8216)) ("rsquo" (encode-utf8-cp 8217))
+      ("ldquo" (encode-utf8-cp 8220)) ("rdquo" (encode-utf8-cp 8221)) ("laquo" (encode-utf8-cp 171))
+      ("raquo" (encode-utf8-cp 187)) ("bull" (encode-utf8-cp 8226)) ("middot" (encode-utf8-cp 183))
+      ("times" (encode-utf8-cp 215)) ("divide" (encode-utf8-cp 247)) ("plusmn" (encode-utf8-cp 177))
+      ("deg" (encode-utf8-cp 176)) ("sect" (encode-utf8-cp 167)) ("para" (encode-utf8-cp 182))
+      ("euro" (encode-utf8-cp 8364)) ("pound" (encode-utf8-cp 163)) ("yen" (encode-utf8-cp 165))
+      ("cent" (encode-utf8-cp 162)) ("minus" (encode-utf8-cp 8722)) ("colon" ":") (("tab" "Tab") "\t")
+      (("newline" "NewLine") "\n") ("sol" "/") ("bsol" "\\") ("num" "#") ("excl" "!") ("lpar" "(") ("rpar" ")")
+      ("lsqb" "[") ("rsqb" "]") ("lcub" "{") ("rcub" "}") ("ast" "*") ("lowbar" "_") ("tilde" "~") ("grave" "`")
+      ("verbar" "|") ("commat" "@") ("percnt" "%") ("dollar" "$") ("plus" "+") ("equals" "=") ("quest" "?")
+      ("semi" ";") ("comma" ",") ("period" ".") ("hat" "^")))
+
+  ;; Decodes one strict CommonMark HTML character reference at '&' index pos, or returns nil.
+  (def- try-decode-entity ((s str) (pos i64) (n i64)) -> (? (tuple str i64))
+    (if (fx>= (fx+ pos 2) n)
+      nil
+      (let ((c1 (byte s (fx+ pos 1))))
+        (cond
+          ((fx= c1 35)
+           (let* ((c2 (byte s (fx+ pos 2)))
+                  (r (if (or (fx= c2 120) (fx= c2 88))
+                       (scan-hex-entity s (fx+ pos 3) n 0 0 6)
+                       (scan-dec-entity s (fx+ pos 2) n 0 0 7)))
+                  (end (at r 0)))
+             (if (and (fx> (at r 1) 0) (fx< end n) (fx= (byte s end) 59))
+               (vec (encode-utf8-cp (at r 2)) (fx+ end 1))
+               nil)))
+          ((alpha-p c1)
+           (let* ((end (scan-entity-name s (fx+ pos 1) n (fx+ pos 33))))
+             (if (and (fx< end n) (fx= (byte s end) 59))
+               (let ((val (lookup-named-entity (sub s (fx+ pos 1) end))))
+                 (if (not (null val)) (vec val (fx+ end 1)) nil))
+               nil)))
+          (t nil)))))
+
+  ;; Unescapes CommonMark backslash escapes and HTML entities in link destinations, titles, and info strings.
+  (def- unescape-md-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let ((c (byte s i)))
+        (cond
+          ((and (fx= c 92) (fx< (fx+ i 1) n) (ascii-punct-p (byte s (fx+ i 1))))
+           (unescape-md-loop (strbuf-push-byte! sb (byte s (fx+ i 1))) s (fx+ i 2) n))
+          ((fx= c 38)
+           (let ((ent (try-decode-entity s i n)))
+             (if (not (null ent))
+               (unescape-md-loop (strbuf-push-str! sb (at ent 0)) s (at ent 1) n)
+               (unescape-md-loop (strbuf-push-byte! sb c) s (fx+ i 1) n))))
+          (t
+           (unescape-md-loop (strbuf-push-byte! sb c) s (fx+ i 1) n))))))
+
+  ;; Unescapes backslash punctuation escapes and HTML character references in a raw Markdown span.
+  (def- unescape-md ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx< (bytes-find-byte-in s 0 n 92) 0) (fx< (bytes-find-byte-in s 0 n 38) 0))
+        s
+        (let (((sb !strbuf) (unescape-md-loop (strbuf-new n) s 0 n)))
+          (strbuf-to-str sb)))))
+
+  ;; Decodes HTML entities leniently (including missing semicolons and leading zeros) for XSS URL auditing.
+  (def- decode-url-entities-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let ((c (byte s i)))
+        (cond
+          ((not (fx= c 38))
+           (decode-url-entities-loop (strbuf-push-byte! sb c) s (fx+ i 1) n))
+          ((and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 35))
+           (let* ((hex (and (fx< (fx+ i 2) n) (or (fx= (byte s (fx+ i 2)) 120) (fx= (byte s (fx+ i 2)) 88))))
+                  (z0 (fx+ i (if hex 3 2)))
+                  (z1 (skip-ascii-zeros s z0 n))
+                  (r (if hex (scan-hex-entity s z1 n 0 0 8) (scan-dec-entity s z1 n 0 0 9)))
+                  (end (at r 0))
+                  (nxt (if (and (fx< end n) (fx= (byte s end) 59)) (fx+ end 1) end)))
+             (if (fx> (fx+ (fx- z1 z0) (at r 1)) 0)
+               (decode-url-entities-loop (sb-push-cp sb (at r 2) t) s nxt n)
+               (decode-url-entities-loop (strbuf-push-byte! sb c) s (fx+ i 1) n))))
+          ((and (fx< (fx+ i 1) n) (alpha-p (byte s (fx+ i 1))))
+           (let* ((end (scan-entity-name s (fx+ i 1) n (fx+ i 20)))
+                  (nm (string-downcase (sub s (fx+ i 1) end)))
+                  (val (lookup-named-entity nm))
+                  (nxt (if (and (fx< end n) (fx= (byte s end) 59)) (fx+ end 1) end)))
+             (if (not (null val))
+               (decode-url-entities-loop (strbuf-push-str! sb val) s nxt n)
+               (decode-url-entities-loop (strbuf-push-byte! sb c) s (fx+ i 1) n))))
+          (t
+           (decode-url-entities-loop (strbuf-push-byte! sb c) s (fx+ i 1) n))))))
+
+  ;; Leniently decodes HTML entities in a URL string so entity-smuggled schemes are exposed before checking.
+  (def- decode-url-entities ((s str)) -> str
+    (if (fx< (bytes-find-byte-in s 0 (len s) 38) 0)
+      s
+      (strbuf-to-str (decode-url-entities-loop (strbuf-new (len s)) s 0 (len s)))))
+
+  ;; Iteratively checks url and its leniently entity-decoded forms (up to 4 passes), failing closed if non-converging.
+  (def- safe-url-fixedpoint-p ((cur str) (steps-left i64)) -> bool
+    (if (not (safe-url-form-p cur))
+      nil
+      (let ((next (decode-url-entities cur)))
+        (cond
+          ((or (eq next cur) (equal next cur)) t)
+          ((fx<= steps-left 0) nil)
+          (t (safe-url-fixedpoint-p next (fx- steps-left 1))))))))
