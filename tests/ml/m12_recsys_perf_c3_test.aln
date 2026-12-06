@@ -562,21 +562,14 @@
 ;; Gate 7: live daemon executor parity
 ;; ---------------------------------------------------------------------------
 
-;; Resolves the alien-ml-rt daemon binary (ALIEN_ML_RT_BIN, ext/ml/build/alien-ml-rt, or a fresh -O2 build).
+;; Resolves the alien-ml-rt daemon binary: ALIEN_ML_RT_BIN, else the source-hash verified rt-build-daemon cache.
 (def- resolve-rt-bin! ((tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
   (let ((env-bin (sh/getenv "ALIEN_ML_RT_BIN")))
-    (cond
-      ((and (stringp env-bin) (fx> (len env-bin) 0))
-       (if (sh/file-p env-bin) env-bin (error (cat "ALIEN_ML_RT_BIN not found: " env-bin))))
-      ((and (sh/file-p "ext/ml/build/alien-ml-rt") (sh/exec-p "ext/ml/build/alien-ml-rt")) "ext/ml/build/alien-ml-rt")
-      (t
-       (let* ((out-bin (sh/path-join tmpdir "alien-ml-rt"))
-              (gcc (sh/sys-which "gcc"))
-              (_g (assert-true "gcc available" (not (null gcc))))
-              (rc (sh/exec-cmd (list gcc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                     "ext/ml/alien_ml_rt.c" "-o" out-bin "-pthread" "-ldl" "-lm") "")))
-         (assert-eq (cat "compile alien-ml-rt: " (at rc 2)) 0 (at rc 0))
-         out-bin)))))
+    (if (and (stringp env-bin) (fx> (len env-bin) 0))
+      (if (sh/file-p env-bin) env-bin (error (cat "ALIEN_ML_RT_BIN not found: " env-bin)))
+      (let ((r (rt/rt-build-daemon "." nil)))
+        (assert-true (cat "rt-build-daemon (tmpdir " tmpdir "): " (str (cdr r))) (eq (car r) 'ok))
+        (str (cdr r))))))
 
 ;; Monotonic positive V1 request ID for the test transport link.
 (def- link-req-id () -> i64 !io
