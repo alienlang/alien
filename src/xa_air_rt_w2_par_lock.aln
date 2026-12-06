@@ -2252,17 +2252,18 @@
              (plen i64 (and fl 4294967295))
              (beg i64 (+ msg 24))
              (end i64 (+ beg plen))
-             (cst i64 (ptr->i64 (alloca 32)))
-             (cp ptr (i64->ptr cst)))
+             (cst i64 (ptr->i64 (alloca 32))))
         ;; A local message flagged (bit 60) with shared-binary or future references hands this receiver new holds, and
         ;; a receiver that drops them may never allocate enough to collect: apply the receiver-side trigger first (the
-        ;; message lives off-heap, so a collection here leaves it in place).
+        ;; message lives off-heap, so a collection here leaves it in place). That call is a safepoint, so the cursor
+        ;; address stays an i64 across it and cp is derived after it (Rule P1), as cp2 is after rt_w2p_dec_val.
         (if (and (== is_rem 0) (!= (and fl (shl 1 60)) 0))
           (call-void "rt_w2p_hold_gc_pressure"))
-        (store i64 cp 0 beg)
-        (store i64 cp 8 end)
-        (store i64 cp 16 1)
-        (store i64 cp 24 is_rem)
+        (let ((cp ptr (i64->ptr cst)))
+          (store i64 cp 0 beg)
+          (store i64 cp 8 end)
+          (store i64 cp 16 1)
+          (store i64 cp 24 is_rem))
         (let* ((v val (call "rt_w2p_dec_val" cst 0))
                (cp2 ptr (i64->ptr cst))
                (ok i64 (load i64 cp2 16)))
