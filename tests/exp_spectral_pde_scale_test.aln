@@ -1,0 +1,148 @@
+;;; Extreme-magnitude regressions for exp.spectral_pde: exact-scale L2/mass diagnostics, NLS mass restoration
+;;; across the subnormal boundary and overflow, subnormal 2D wavenumbers, and the dispersive phase diagnostic.
+
+(import exp.spectral_pde :as p)
+(import exp.spectral_etd :as etd)
+(import exp.fft :as fft)
+(import exp.ml.math_pure :as math)
+(import result :as r)
+
+(type Cv fft/ComplexVec)
+(type Report (pair bool str))
+
+;; One named verdict line; the transcript keeps the measured value even on success.
+(def- check ((name str) (ok bool) (detail str)) -> Report
+  (cons ok (cat (if ok "PASS " "FAIL ") name " " detail "\n")))
+
+;; Accumulate every verdict so a failure never hides a later one.
+(def- join ((a Report) (b Report)) -> Report (cons (and (car a) (car b)) (cat (cdr a) (cdr b))))
+
+;; Absolute value without a library dependency.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Relative distance to a nonzero reference; non-finite inputs give NaN, which fails every bound.
+(def- rel ((x f64) (want f64)) -> f64 (fabs (f64/ (f64- x want) want)))
+
+;; Bound a measured relative error, rejecting NaN.
+(def- within ((x f64) (bound f64)) -> bool (and (etd/spde-finite? x) (f64< x bound)))
+
+;; L2 norm of a constant field must be sqrt(length) |c| at every magnitude, not 0 or an overflow error.
+(def- l2-const ((name str) (n i64) (c f64) (length f64)) -> Report
+  (let ((want (f64* (f64sqrt length) c)))
+    (match (p/spde-l2-norm (f64-vec-make n c) length (p/spde-limits))
+      ((r/Err e) (check name nil e))
+      ((r/Ok x) (check name (within (rel x want) 1.0e-15) (str x))))))
+
+;; A field mixing 1e300 with 1e-300 lanes keeps the dominant lane's exact contribution.
+(def- l2-mixed () -> Report
+  (let ((u (put (f64-vec-make 64 1.0e-300) 5 1.0e300)) (want (f64* (f64sqrt (f64/ 6.283185307179586 64.0)) 1.0e300)))
+    (match (p/spde-l2-norm u 6.283185307179586 (p/spde-limits))
+      ((r/Err e) (check "l2 mixed 1e300/1e-300 lanes" nil e))
+      ((r/Ok x) (check "l2 mixed 1e300/1e-300 lanes" (within (rel x want) 1.0e-15) (str x))))))
+
+;; Normal-range fields keep the plain dot-product formula bit for bit.
+(def- l2-plain () -> Report
+  (match (p/spde-ks-seed 64 (p/spde-limits))
+    ((r/Err e) (check "l2 plain path unchanged" nil e))
+    ((r/Ok u)
+     (match (p/spde-l2-norm u 32.0 (p/spde-limits))
+       ((r/Err e) (check "l2 plain path unchanged" nil e))
+       ((r/Ok x) (check "l2 plain path unchanged" (f64= x (f64sqrt (f64* (f64/ 32.0 64.0) (f64-vec-dot u u)))) (str x)))))))
+
+;; Integrated |psi|^2 of a constant complex field with an explicit reference value.
+(def- mass-const ((name str) (c f64) (length f64) (want f64)) -> Report
+  (match (fft/complex-vec-new (f64-vec-make 64 c) (f64-vec-make 64 0.0))
+    ((r/Err e) (check name nil e))
+    ((r/Ok v)
+     (match (p/spde-nls-mass v length (p/spde-limits))
+       ((r/Err e) (check name nil e))
+       ((r/Ok x) (check name (within (rel x want) 1.0e-15) (str x)))))))
+
+;; Worst lane error of a constant field against amplitude * exp(i theta), relative to the amplitude.
+(def- phase-error ((v Cv) (amp f64) (theta f64) (i i64) (worst f64)) -> f64
+  (if (fx= i (fft/complex-vec-len v)) worst
+    (let* ((dr (f64- (at (fft/complexvec-re v) i) (f64* amp (math/cos theta))))
+           (di (f64- (at (fft/complexvec-im v) i) (f64* amp (math/sin theta))))
+           (e (f64/ (f64sqrt (f64+ (f64* dr dr) (f64* di di))) amp)))
+      (phase-error v amp theta (fx+ i 1) (if (f64> e worst) e worst)))))
+
+;; A constant field only rotates by dt |psi|^2 even when its plain discrete mass overflows.
+(def- nls-huge ((name str) (order i64) (dt f64)) -> Report
+  (let ((amp 1.0e153))
+    (match (p/spde-nls-run (f64-vec-make 512 amp) (f64-vec-make 512 0.0) 512 6.283185307179586 dt 1 order (p/spde-limits))
+      ((r/Err e) (check name nil e))
+      ((r/Ok v) (let ((e (phase-error v amp (f64* dt (f64* amp amp)) 0 0.0)))
+                  (check name (within e 1.0e-8) (str e)))))))
+
+;; A smooth two-harmonic profile, scaled so its plain discrete mass sits just above the normal range.
+(def- profile ((i i64) (n i64) (c f64) (out !f64-vec)) -> f64-vec
+  (if (fx= i n) out
+    (let ((t0 (f64* 6.283185307179586 (f64/ (f64 i) (f64 n)))))
+      (profile (fx+ i 1) n c
+        (put out i (f64* c (f64+ 1.0 (f64+ (f64* 0.5 (math/cos t0)) (f64* 0.25 (math/sin (f64* 2.0 t0)))))))))))
+
+;; Relative mass drift between two fields whose lanes are all near 1e-155: an exact 2^600 lift keeps every
+;; square in the normal range, so plain dot products measure the drift without subnormal rounding.
+(def- mass-drift ((a Cv) (b Cv)) -> f64
+  (let* ((lift 4.149515568880993e180)
+         (ar (f64-vec-scale (fft/complexvec-re a) lift)) (ai (f64-vec-scale (fft/complexvec-im a) lift))
+         (br (f64-vec-scale (fft/complexvec-re b) lift)) (bi (f64-vec-scale (fft/complexvec-im b) lift)))
+    (rel (f64+ (f64-vec-dot br br) (f64-vec-dot bi bi)) (f64+ (f64-vec-dot ar ar) (f64-vec-dot ai ai)))))
+
+;; The initial and final plain masses straddle 2^-1022; restoration must still use the exact ratio.
+(def- nls-straddle () -> Report
+  (let ((re (profile 0 64 1.7340289978977484e-155 (f64-vec-make 64 0.0))) (im (f64-vec-make 64 0.0)))
+    (match (fft/complex-vec-new re im)
+      ((r/Err e) (check "NLS mass across the subnormal boundary" nil e))
+      ((r/Ok v)
+       (match (p/spde-nls-run re im 64 6.283185307179586 0.001 1 2 (p/spde-limits))
+         ((r/Err e) (check "NLS mass across the subnormal boundary" nil e))
+         ((r/Ok w) (let ((d (mass-drift v w))) (check "NLS mass across the subnormal boundary" (within d 1.0e-14) (str d)))))))))
+
+;; Taylor-Green velocity u = A/(2s) sin x cos y on an 8x8 grid, relative to its amplitude.
+(def- tg-error ((u f64-vec) (amp f64) (s f64) (j i64) (worst f64)) -> f64
+  (if (fx= j 64) worst
+    (let* ((x (f64* 0.7853981633974483 (f64 (fxmod j 8)))) (y (f64* 0.7853981633974483 (f64 (fx/ j 8))))
+           (scale (f64/ amp (f64* 2.0 s)))
+           (e (f64/ (fabs (f64- (at u j) (f64* scale (f64* (math/sin x) (math/cos y))))) scale)))
+      (tg-error u amp s (fx+ j 1) (if (f64> e worst) e worst)))))
+
+;; Normal fundamental k^2 is still accepted and exact; a subnormal one must be refused, not silently inexact.
+(def- geometry-case ((name str) (length f64) (accept bool)) -> Report
+  (let ((lim (p/spde-limits)))
+    (match (p/spde-taylor-green 8 8 1.0e-150 lim)
+      ((r/Err e) (check name nil e))
+      ((r/Ok w)
+       (match (p/spde-ns2d-velocity w 8 8 length length lim)
+         ((r/Err e) (check name (not accept) e))
+         ((r/Ok vel)
+          (let ((e (tg-error (car vel) 1.0e-150 (f64/ 6.283185307179586 length) 0 0.0)))
+            (check name (and accept (within e 1.0e-14)) (str e)))))))))
+
+;; The run must also refuse the subnormal geometry before stepping.
+(def- geometry-run () -> Report
+  (let ((lim (p/spde-limits)) (l 1.0e160))
+    (match (p/spde-ns2d-run (f64-vec-make 64 1.0e-150) 8 8 l l 0.0 0.01 1 lim)
+      ((r/Err e) (check "NS run refuses subnormal k^2" t e))
+      ((r/Ok _) (check "NS run refuses subnormal k^2" nil "accepted")))))
+
+;; An excessive Nyquist dispersive phase names its cause instead of a downstream FFT error.
+(def- dispersive-message () -> Report
+  (match (p/spde-nls-run (f64-vec-make 1024 0.01) (f64-vec-make 1024 0.0) 1024 6.283185307179586 20.0 1 2 (p/spde-limits))
+    ((r/Err e) (check "NLS dispersive phase diagnostic" (equal e "spectral PDE: dispersive phase outside the accurate range") e))
+    ((r/Ok _) (check "NLS dispersive phase diagnostic" nil "accepted"))))
+
+;; Run every regression and print the transcript ending in the pass or fail marker.
+(def main () -> str
+  (let* ((l2 (join (l2-const "l2 constant 1e-200" 64 1.0e-200 6.283185307179586)
+               (join (l2-const "l2 constant 1e-160" 64 1.0e-160 6.283185307179586)
+                 (join (l2-const "l2 constant 1e160" 64 1.0e160 6.283185307179586)
+                   (join (l2-const "l2 constant 1e300" 64 1.0e300 6.283185307179586) (join (l2-mixed) (l2-plain)))))))
+         (mass (join (mass-const "mass 1e-160 over 1e300" 1.0e-160 1.0e300 1.0e-20)
+                 (mass-const "mass 1e155 over 1e-10" 1.0e155 1.0e-10 1.0e300)))
+         (nls (join (nls-huge "NLS Strang overflowing plain mass" 2 1.0e-300)
+                (join (nls-huge "NLS Yoshida overflowing plain mass" 4 5.0e-301) (nls-straddle))))
+         (geo (join (geometry-case "NS velocity at L=4e154 (normal k^2)" 4.0e154 t)
+                (join (geometry-case "NS velocity at L=1e160 (subnormal k^2)" 1.0e160 nil) (geometry-run))))
+         (all (join l2 (join mass (join nls (join geo (dispersive-message)))))))
+    (cat (cdr all) (if (car all) "SPDE_SCALE_REVIEW_OK" "SPDE_SCALE_REVIEW_FAIL"))))
