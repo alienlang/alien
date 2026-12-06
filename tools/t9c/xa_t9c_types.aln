@@ -1,0 +1,284 @@
+;;; Shared T9C source-type evidence for alien-lean and alien-verify.
+;;; This audit runs before substitution. It does not select trait impls or replace either tool's model checker.
+;;; Unknown evidence is nil; any is an explicitly gradual type. A callee's variables are substituted before
+;;; comparison, so same-spelled variables in independent declarations do not get confused.
+
+;; Identifies syntax safely, including for incomplete input headed to downstream validation.
+(def- xat9-form-p ((x any) (head sym)) -> bool
+  (and (pairp x) (eq (car x) head)))
+
+;; Reads a binder's name without conflating its annotation with a pattern.
+(def- xat9-name ((p any)) -> any
+  (if (pairp p) (car p) p))
+
+;; Reads a declaration's explicit annotation, leaving untyped positions unknown.
+(def- xat9-ann ((p any)) -> any
+  (if (and (pairp p) (pairp (cdr p))) (cadr p) nil))
+
+;; Parameter and field annotations in positional order.
+(def- xat9-anns ((ps any) (acc (list any))) -> (list any)
+  (if (not (pairp ps)) (reverse acc)
+    (xat9-anns (cdr ps) (cons (xat9-ann (car ps)) acc))))
+
+;; Collects the type variables of a def/record header, excluding effect parameters.
+(def- xat9-vars ((ps any) (acc (map sym bool))) -> (map sym bool)
+  (if (not (pairp ps)) acc
+    (let ((nm (xat9-name (car ps))))
+      (xat9-vars (cdr ps)
+        (if (and (symbolp nm) (not (null nm)) (not (eq (byte (str nm) 0) 33)))
+          (put acc nm t) acc)))))
+
+;; Extracts the annotated result after a definition or lambda's parameter list.
+(def- xat9-ret ((tail any)) -> any
+  (if (and (xat9-form-p tail '->) (pairp (cdr tail))) (cadr tail) nil))
+
+;; Reads grouped or flat fields for a constructor signature.
+(def- xat9-fields ((fs any)) -> (list any)
+  (if (and (pairp fs) (pairp (car fs)) (pairp (caar fs))) (car fs) fs))
+
+;; Registers accessor/updater signatures alongside each user-defined constructor.
+(def- xat9-field-sigs ((fs any) (prefix str) (self any) (vs (map sym bool)) (setter bool)
+                       (sigs (map sym any))) -> (map sym any)
+  (if (not (pairp fs)) sigs
+    (let* ((name (xat9-name (car fs)))
+           (ty (xat9-ann (car fs)))
+           (next (if (not (and name ty)) sigs
+                   (put sigs (sym (cat prefix "-" (str name))) (vec vs (list self) ty)))))
+      (xat9-field-sigs (cdr fs) prefix self vs setter
+        (if (and setter name ty)
+          (put next (sym (cat prefix "-with-" (str name))) (vec vs (list self ty) self)) next)))))
+
+;; Variant constructors also carry the field layout used when destructuring a typed scrutinee.
+(def- xat9-variant-sigs ((xs any) (self any) (vs (map sym bool)) (sigs (map sym any))) -> (map sym any)
+  (if (not (pairp xs)) sigs
+    (let* ((v (car xs))
+           (name (xat9-name v))
+           (fs (if (pairp v) (xat9-fields (cdr v)) nil)))
+      (xat9-variant-sigs (cdr xs) self vs
+        (if (not name) sigs
+          (xat9-field-sigs fs (str name) self vs nil
+            (put sigs name (vec vs (xat9-anns fs nil) self))))))))
+
+;; Trait methods use the trait header's variable, not the calling generic's variable.
+(def- xat9-method-sigs ((ms any) (vs (map sym bool)) (sigs (map sym any))) -> (map sym any)
+  (if (not (pairp ms)) sigs
+    (let* ((m (car ms))
+           (d (if (and (pairp m) (or (eq (car m) 'def) (eq (car m) 'def-))) (cdr m) m)))
+      (xat9-method-sigs (cdr ms) vs
+        (if (and (pairp d) (symbolp (car d)) (car d) (pairp (cdr d)) (pairp (cddr d)))
+          (put sigs (car d) (vec vs (xat9-anns (cadr d) nil) (xat9-ret (cddr d)))) sigs)))))
+
+;; Indexes source signatures only, before a constrained generic is monomorphized.
+(def xat9-signatures ((forms any) (sigs (map sym any))) -> (map sym any)
+  (if (not (pairp forms)) sigs
+    (let ((f (car forms)))
+      (xat9-signatures (cdr forms)
+        (if (not (and (pairp f) (pairp (cdr f)) (xat9-name (cadr f)))) sigs
+          (let* ((h (car f)) (hdr (cadr f)) (name (xat9-name hdr))
+                 (vs (xat9-vars (if (pairp hdr) (cdr hdr) nil) (map))))
+            (cond
+              ((and (or (eq h 'def) (eq h 'def-) (eq h 'defun) (eq h 'defun-local)) (pairp (cddr f)))
+               (put sigs name (vec vs (xat9-anns (nth 2 f) nil) (xat9-ret (cdr (cddr f))))))
+              ((or (eq h 'struct) (eq h 'defstruct))
+               (let* ((fs (xat9-fields (cddr f)))
+                      (self (if (pairp hdr) hdr name))
+                      (make-name (sym (cat "make-" (str name)))))
+                 (xat9-field-sigs fs (str name) self vs t
+                   (put sigs make-name (vec vs (xat9-anns fs nil) self)))))
+              ((eq h 'data) (xat9-variant-sigs (cddr f) (if (pairp hdr) hdr name) vs sigs))
+              ((eq h 'trait) (xat9-method-sigs (cddr f) vs sigs))
+              (t sigs))))))))
+
+;; True if a type expression carries any of the caller's source type variables.
+(def xat9-has-var-p ((ty any) (vs (map sym bool))) -> bool
+  (cond
+    ((pairp ty) (or (xat9-has-var-p (car ty) vs) (xat9-has-var-p (cdr ty) vs)))
+    ((and ty (symbolp ty)) (has vs ty))
+    (t nil)))
+
+;; A declared result independent of a callee's type parameters cannot carry its argument's tags.
+(def xat9-fixed-ret-p ((sig any)) -> bool
+  (and sig (at sig 2) (not (xat9-has-var-p (at sig 2) (at sig 0)))))
+
+;; Substitutes scoped type variables; leaves unknown components unknown rather than assigning the caller's type.
+(def- xat9-subst ((ty any) (vs (map sym bool)) (sol (map sym any))) -> any
+  (cond
+    ((pairp ty) (cons (xat9-subst (car ty) vs sol) (xat9-subst (cdr ty) vs sol)))
+    ((and ty (symbolp ty) (has vs ty)) (get-or sol ty nil))
+    (t ty)))
+
+;; Infers callee variable assignments positionally, retaining the first established type.
+(def- xat9-unify ((p any) (a any) (vs (map sym bool)) (sol (map sym any))) -> (map sym any)
+  (cond
+    ((null a) sol)
+    ((and p (symbolp p) (has vs p)) (if (has sol p) sol (put sol p a)))
+    ((and (pairp p) (pairp a) (equal (car p) (car a)))
+     (xat9-unify-list (cdr p) (cdr a) vs sol))
+    (t sol)))
+
+;; Walks the components of a single typed call or constructor pattern.
+(def- xat9-unify-list ((ps any) (args any) (vs (map sym bool)) (sol (map sym any))) -> (map sym any)
+  (if (not (and (pairp ps) (pairp args))) sol
+    (xat9-unify-list (cdr ps) (cdr args) vs (xat9-unify (car ps) (car args) vs sol))))
+
+;; Joins evidence without giving incompatible concrete branches the type of either branch.
+(def- xat9-join ((a any) (b any)) -> any
+  (if (equal a b) a 'any))
+
+;; Joins the elements of a literal container, preserving nil for an empty literal's unbound element type.
+(def- xat9-elements ((xs any) (env (map sym any)) (sigs (map sym any)) (ty any)) -> any
+  (if (not (pairp xs)) ty
+    (xat9-elements (cdr xs) env sigs (xat9-join ty (xat9-type (car xs) env sigs)))))
+
+;; Known integer lengths do not carry the element type of their container.
+(def xat9-length-p ((h str)) -> bool
+  (or (equal h "len") (equal h "length") (equal h "vec-len") (equal h "pvec-len")
+      (equal h "i64-vec-len") (equal h "f64-vec-len") (equal h "map-len")))
+
+;; Fixed-result predicates do not carry their argument's type.
+(def xat9-predicate-p ((h str)) -> bool
+  (or (equal h "null") (equal h "not") (equal h "equal") (equal h "eq")
+      (equal h "pairp") (equal h "numberp") (equal h "stringp") (equal h "symbolp")
+      (equal h "vecp") (equal h "mapp") (equal h "functionp") (equal h "fixnump")
+      (equal h "has") (equal h "map-has")))
+
+;; Concrete numeric/string operands, independent of the result type of the builtin.
+(def xat9-numeric-op-p ((h str)) -> bool
+  (or (equal h "/") (equal h "mod") (equal h "fx/") (equal h "fxmod")
+      (equal h "f64+") (equal h "f64-") (equal h "f64*") (equal h "f64/")
+      (equal h "f64=") (equal h "f64<") (equal h "f64>") (equal h "f64<=") (equal h "f64>=")
+      (equal h "f64sqrt") (equal h "f64->int") (equal h "f64->str") (equal h "number-to-string")))
+
+;; Infers the value type read from a container, not the container's outer shape.
+(def- xat9-element ((ty any) (head sym) (pos i64)) -> any
+  (if (and (xat9-form-p ty head) (pairp (cdr ty)) (or (fx= pos 1) (pairp (cddr ty)))) (nth pos ty) nil))
+
+;; List/vec element evidence distinguishes a mixed literal from an unconstrained empty one.
+(def- xat9-literal ((h sym) (args any) (env (map sym any)) (sigs (map sym any))) -> any
+  (list h (if (pairp args) (xat9-elements (cdr args) env sigs (xat9-type (car args) env sigs)) nil)))
+
+;; Preserves positional argument evidence for callee substitution and bind producers.
+(def- xat9-arg-types ((args any) (env (map sym any)) (sigs (map sym any)) (acc (list any))) -> (list any)
+  (if (not (pairp args)) (reverse acc)
+    (xat9-arg-types (cdr args) env sigs (cons (xat9-type (car args) env sigs) acc))))
+
+;; Resolves a declared call when its return annotation survives argument substitution.
+(def- xat9-call-type ((sig any) (args any) (env (map sym any)) (sigs (map sym any))) -> any
+  (let ((vs (at sig 0)))
+    (xat9-subst (at sig 2) vs (xat9-unify-list (at sig 1) (xat9-arg-types args env sigs nil) vs (map)))))
+
+;; Extends the symbolic scope with formal binders or inferred producer components.
+(def- xat9-bind-types ((ps any) (ts any) (env (map sym any))) -> (map sym any)
+  (if (not (pairp ps))
+    env
+    (let* ((p (car ps))
+           (name (xat9-name p))
+           (ann (xat9-ann p))
+           (ty
+             (cond
+               (ann ann)
+               ((pairp ts) (car ts))
+               (t nil))))
+      (xat9-bind-types (cdr ps) (if (pairp ts) (cdr ts) nil)
+        (if (and name (symbolp name)) (put env name ty) env)))))
+
+;; Finds the result expression of a body with possibly multiple forms.
+(def- xat9-last ((xs any)) -> any
+  (cond ((not (pairp xs)) nil) ((not (pairp (cdr xs))) (car xs)) (t (xat9-last (cdr xs)))))
+
+;; Tracks common container constructors and projections, without inventing types for unknown operands.
+(def- xat9-container-type ((h sym) (args any) (env (map sym any)) (sigs (map sym any))) -> any
+  (let ((a (if (pairp args) (xat9-type (car args) env sigs) nil))
+        (b (if (and (pairp args) (pairp (cdr args))) (xat9-type (cadr args) env sigs) nil)))
+    (cond
+      ((or (eq h 'put) (eq h 'map-put))
+       (if (xat9-form-p a 'map)
+         (list 'map (or (xat9-element a 'map 1) b)
+           (or (xat9-element a 'map 2) (if (and (pairp args) (pairp (cdr args)) (pairp (cddr args)))
+                                         (xat9-type (nth 2 args) env sigs) nil))) nil))
+      ;; Plain get is gradual, even when a preceding put gave the map temporary shape evidence.
+      ((or (eq h 'get-or) (eq h 'map-get-or))
+       (let ((v (xat9-element a 'map 2)))
+         (if (and v (pairp (cdr args)) (pairp (cddr args)))
+           (xat9-join v (xat9-type (nth 2 args) env sigs)) nil)))
+      ((eq h 'map-keys) (if (xat9-form-p a 'map) (list 'list (xat9-element a 'map 1)) nil))
+      ((eq h 'cons) (if (or (xat9-form-p b 'list) (eq b 'nil-lit)) (list 'list a) (list 'pair a b)))
+      ((eq h 'car) (or (xat9-element a 'list 1) (xat9-element a 'pair 1)))
+      ((eq h 'cdr) (if (xat9-form-p a 'list) a (xat9-element a 'pair 2)))
+      ((or (eq h 'reverse) (eq h 'append))
+       (if (and (xat9-form-p a 'list) (or (eq h 'reverse) (eq b 'nil-lit) (equal a b))) a nil))
+      ((eq h 'vec-set) (if (xat9-form-p a 'vec) a nil))
+      ((or (eq h 'at) (eq h 'vec-ref) (eq h 'pvec-ref))
+       (or (xat9-element a 'vec 1) (xat9-element a 'pvec 1)))
+      ((eq h 'nth) (xat9-element b 'list 1))
+      (t nil))))
+
+;; Names returning scalars have no dependence on a type parameter of their operands.
+(def- xat9-builtin-type ((h sym) (args any) (env (map sym any)) (sigs (map sym any))) -> any
+  (let ((s (str h)))
+    (cond
+      ((xat9-predicate-p s) 'bool)
+      ((xat9-length-p s) 'i64)
+      ((or (eq h 'str) (eq h 'cat) (eq h 'sub) (eq h 'substring) (eq h 'number-to-string)
+           (eq h 'string-append) (eq h 'f64->str)) 'str)
+      ((or (eq h 'fx+) (eq h 'fx-) (eq h 'fx*) (eq h 'fx/) (eq h 'fxmod) (eq h 'f64->int)) 'i64)
+      ((or (eq h '=) (eq h 'fx=) (eq h 'fx<) (eq h 'fx>) (eq h 'f64=) (eq h 'f64<) (eq h 'f64>)) 'bool)
+      ((or (eq h 'f64+) (eq h 'f64-) (eq h 'f64*) (eq h 'f64/) (eq h 'f64sqrt)) 'f64)
+      ((or (eq h 'list) (eq h 'vec)) (xat9-literal h args env sigs))
+      ((or (eq h 'map) (eq h 'make-map)) '(map nil nil))
+      ((member h '(put map-put get-or map-get-or map-keys cons car cdr reverse append vec-set at vec-ref pvec-ref nth))
+       (xat9-container-type h args env sigs))
+      (t nil))))
+
+;; Infers a lambda's parameter shape and annotated or inferred result without trusting a caller's monotype.
+(def- xat9-lambda-type ((e any) (env (map sym any)) (sigs (map sym any))) -> any
+  (let* ((ps (cadr e)) (ann (xat9-ret (cddr e)))
+         (ty (if ann ann (xat9-type (xat9-last (cddr e)) (xat9-bind-types ps nil env) sigs))))
+    (list 'fn (xat9-anns ps nil) ty)))
+
+;; Joins the results of case/cond arms, leaving an unmodelled branch gradual instead of picking one arm.
+(def- xat9-clause-type ((clauses any) (skip-head bool) (env (map sym any)) (sigs (map sym any))) -> any
+  (if (not (pairp clauses)) nil
+    (let* ((arm (car clauses))
+           (body (if (and skip-head (pairp arm)) (cdr arm) arm))
+           (ty (xat9-type (xat9-last body) env sigs)))
+      (if (pairp (cdr clauses)) (xat9-join ty (xat9-clause-type (cdr clauses) skip-head env sigs)) ty))))
+
+;; Computes match joins in each arm's pattern scope, excluding guard expressions from the result.
+(def- xat9-match-type ((clauses any) (sty any) (env (map sym any)) (sigs (map sym any))) -> any
+  (if (not (pairp clauses)) nil
+    (let* ((arm (car clauses))
+           (arm-env (if (pairp arm) (xat9-pattern-types (car arm) sty env sigs) env))
+           (ty (xat9-type (if (pairp arm) (xat9-last (cdr arm)) nil) arm-env sigs)))
+      (if (pairp (cdr clauses)) (xat9-join ty (xat9-match-type (cdr clauses) sty env sigs)) ty))))
+
+;; Conservative source type inference for the audit only. Unsupported forms contribute no type evidence.
+(def- xat9-type ((e any) (env (map sym any)) (sigs (map sym any))) -> any
+  (cond
+    ((null e) 'nil-lit)
+    ((eq e t) 'bool)
+    ((f64p e) 'f64)
+    ((numberp e) 'i64)
+    ((stringp e) 'str)
+    ((symbolp e) (get-or env e nil))
+    ((not (and (pairp e) (symbolp (car e)) (car e))) nil)
+    (t
+     (let ((h (car e)) (args (cdr e)))
+       (cond
+         ((and (eq h 'lambda) (pairp args)) (xat9-lambda-type e env sigs))
+         ((and (eq h 'if) (pairp args) (pairp (cdr args)) (pairp (cddr args)))
+          (xat9-join (xat9-type (nth 1 args) env sigs) (xat9-type (nth 2 args) env sigs)))
+         ((or (eq h 'progn) (eq h 'with-arena)) (xat9-type (xat9-last args) env sigs))
+         ((and (or (eq h 'let) (eq h 'let*) (eq h 'par-let)) (pairp args))
+          (xat9-type (xat9-last (cdr args)) (xat9-let-types (car args) (eq h 'let*) env env sigs) sigs))
+         ((and (or (eq h 'bind) (eq h 'mv-let)) (pairp args) (pairp (cdr args)))
+          (xat9-type (xat9-last (cddr args))
+            (xat9-bind-types (car args) (xat9-values-types (cadr args) env sigs) env) sigs))
+         ((eq h 'cond) (xat9-clause-type args nil env sigs))
+         ((and (eq h 'case) (pairp args)) (xat9-clause-type (cdr args) t env sigs))
+         ((and (eq h 'match) (pairp args)) (xat9-match-type (cdr args) (xat9-type (car args) env sigs) env sigs))
+         ((eq h 'values) (cons 'values (xat9-arg-types args env sigs nil)))
+         ((eq h '__xan_float) 'f64)
+         ((has env h) (let ((ty (get env h))) (or (xat9-element ty 'fn 2) (xat9-element ty 'function 2))))
+         ((has sigs h) (xat9-call-type (get sigs h) args env sigs))
+         (t (xat9-builtin-type h args env sigs)))))))

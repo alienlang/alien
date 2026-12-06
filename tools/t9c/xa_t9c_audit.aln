@@ -1,0 +1,192 @@
+;;; Pre-substitution checks that need the shape of a caller-TV value, rather than just its set of variables.
+
+;; Checks function parameters and compound components in order, with unknown components left gradual.
+(def- xat9-compatible-list-p ((ds any) (as any)) -> bool
+  (cond
+    ((and (null ds) (null as)) t)
+    ((not (and (pairp ds) (pairp as))) nil)
+    (t (and (xat9-compatible-p (car ds) (car as)) (xat9-compatible-list-p (cdr ds) (cdr as))))))
+
+;; A union can accept a value through any one arm, without erasing the shape of the other arms.
+(def- xat9-union-accepts-p ((ds any) (a any)) -> bool
+  (and (pairp ds) (or (xat9-compatible-p (car ds) a) (xat9-union-accepts-p (cdr ds) a))))
+
+;; Gradual consistency over source types. A dynamic leaf can accept a TV only at the same structural position.
+(def- xat9-compatible-p ((d any) (a any)) -> bool
+  (cond
+    ((or (null d) (null a) (eq d 'any) (eq a 'any) (equal d a)) t)
+    ((xat9-form-p d 'or) (xat9-union-accepts-p (cdr d) a))
+    ((eq a 'nil-lit) (or (eq d 'bool) (eq d 'nil) (xat9-form-p d '?) (xat9-form-p d 'list)))
+    ((xat9-form-p d '?) (xat9-compatible-p (cadr d) (if (xat9-form-p a '?) (cadr a) a)))
+    ((and (or (xat9-form-p d 'fn) (xat9-form-p d 'function))
+          (or (xat9-form-p a 'fn) (xat9-form-p a 'function)))
+     (and (xat9-compatible-list-p (cadr a) (cadr d)) (xat9-compatible-p (nth 2 d) (nth 2 a))))
+    ((and (pairp d) (pairp a) (equal (car d) (car a)))
+     (if (and (eq (car d) 'vec) (or (null (cddr d)) (null (cddr a))))
+       (xat9-compatible-p (cadr d) (cadr a))
+       (xat9-compatible-list-p (cdr d) (cdr a))))
+    (t nil)))
+
+;; Report only T9C mismatches. Non-generic typing and modelling remain the tools' responsibility.
+(def- xat9-mismatch-p ((decl any) (actual any) (vars (map sym bool))) -> bool
+  (and (or (xat9-has-var-p decl vars) (xat9-has-var-p actual vars))
+       (not (xat9-compatible-p decl actual))))
+
+;; One annotation diagnostic for call, binding, and result positions.
+(def- xat9-mismatch ((decl any) (actual any) (pos str) (ctx (vec any))) -> (? str)
+  (if (xat9-mismatch-p decl actual (at ctx 1))
+    (cat "Trait error: " pos " in constrained generic " (at ctx 2)
+         " expected " (str decl) ", got " (str actual)) nil))
+
+;; Extends lexical scope with one typed or inferred let binder, preserving parallel let semantics.
+(def- xat9-let-types ((bs any) (seq bool) (outer (map sym any)) (cur (map sym any))
+                      (sigs (map sym any))) -> (map sym any)
+  (if (not (pairp bs)) cur
+    (let ((b (car bs)))
+      (xat9-let-types (cdr bs) seq outer
+        (if (and (pairp b) (pairp (cdr b)))
+          (xat9-bind-types (list (car b)) (list (xat9-type (cadr b) (if seq cur outer) sigs)) cur) cur) sigs))))
+
+;; Only a statically typed multiple-value producer contributes positional type evidence.
+(def- xat9-values-types ((producer any) (env (map sym any)) (sigs (map sym any))) -> any
+  (let ((ty (xat9-type producer env sigs))) (if (xat9-form-p ty 'values) (cdr ty) nil)))
+
+;; Associates pattern binders with only their own field type, not the whole scrutinee's type-variable set.
+(def- xat9-pattern-types ((p any) (ty any) (env (map sym any)) (sigs (map sym any))) -> (map sym any)
+  (cond
+    ((and (symbolp p) p (not (eq p t)) (not (eq p '_)) (not (has sigs p))) (put env p ty))
+    ((not (and (pairp p) (symbolp (car p)) (car p) (not (eq (car p) 'quote)))) env)
+    (t
+     (let* ((sig (get-or sigs (car p) nil))
+            (vs (if sig (at sig 0) (map)))
+            (sol (if sig (xat9-unify (at sig 2) ty vs (map)) (map)))
+            (fields (if sig (xat9-subst (at sig 1) vs sol) nil)))
+       (xat9-pattern-items (cdr p) fields env sigs)))))
+
+;; Walks a pattern's subpatterns and its instantiated constructor fields in lockstep.
+(def- xat9-pattern-items ((ps any) (ts any) (env (map sym any)) (sigs (map sym any))) -> (map sym any)
+  (if (not (pairp ps)) env
+    (xat9-pattern-items (cdr ps) (if (pairp ts) (cdr ts) nil)
+      (xat9-pattern-types (car ps) (if (pairp ts) (car ts) nil) env sigs) sigs)))
+
+;; Checks let initializers before extending the symbol table for their lexical scope.
+(def- xat9-check-let ((bs any) (seq bool) (outer (map sym any)) (cur (map sym any)) (ctx (vec any))) -> (? str)
+  (if (not (pairp bs)) nil
+    (let ((b (car bs)) (env (if seq cur outer)) (sigs (at ctx 0)))
+      (if (not (and (pairp b) (pairp (cdr b)))) (xat9-check-let (cdr bs) seq outer cur ctx)
+        (let* ((actual (xat9-type (cadr b) env sigs))
+               (err (or (xat9-check-expr (cadr b) env ctx)
+                        (xat9-mismatch (xat9-ann (car b)) actual "let binding" ctx))))
+          (or err (xat9-check-let (cdr bs) seq outer
+                    (xat9-bind-types (list (car b)) (list actual) cur) ctx)))))))
+
+;; Checks each bind annotation against the corresponding known producer component.
+(def- xat9-check-bind ((ps any) (ts any) (ctx (vec any))) -> (? str)
+  (if (not (and (pairp ps) (pairp ts))) nil
+    (or (xat9-mismatch (xat9-ann (car ps)) (car ts) "bind component" ctx)
+        (xat9-check-bind (cdr ps) (cdr ts) ctx))))
+
+;; Checks one callable's argument types; raw-flow checks still cover unknown operands.
+(def- xat9-check-args ((ps any) (ts any) (ctx (vec any))) -> (? str)
+  (if (not (and (pairp ps) (pairp ts))) nil
+    (or (xat9-mismatch (car ps) (car ts) "call argument" ctx)
+        (xat9-check-args (cdr ps) (cdr ts) ctx))))
+
+;; Concrete slots of otherwise polymorphic builtins, notably an index in a vector of T.
+(def- xat9-builtin-params ((h sym)) -> any
+  (cond
+    ((or (eq h 'at) (eq h 'vec-ref) (eq h 'vec-set) (eq h 'pvec-ref) (eq h 'pvec-set)) '(nil i64))
+    ((eq h 'nth) '(i64))
+    ((or (eq h 'sub) (eq h 'substring)) '(str i64 i64))
+    (t nil)))
+
+;; Finds the optional declared result and checks only it, never a discarded body expression as a return.
+(def- xat9-check-body ((es any) (expected any) (env (map sym any)) (ctx (vec any))) -> (? str)
+  (if (not (pairp es)) nil
+    (or (xat9-check-expr (car es) env ctx)
+        (if (pairp (cdr es)) (xat9-check-body (cdr es) expected env ctx)
+          (xat9-check-ret (car es) expected env ctx)))))
+
+;; Unwraps result-bearing match clauses while respecting guards and their scope.
+(def- xat9-check-match ((cls any) (sty any) (expected any) (env (map sym any)) (ctx (vec any))) -> (? str)
+  (if (not (pairp cls)) nil
+    (let ((c (car cls)))
+      (or (if (and (pairp c) (pairp (cdr c)))
+            (let ((nenv (xat9-pattern-types (car c) sty env (at ctx 0)))
+                  (body (if (and (eq (cadr c) ':when) (pairp (cddr c))) (cddr c) (cdr c))))
+              (if expected (xat9-check-ret (xat9-last body) expected nenv ctx)
+                (xat9-check-body body nil nenv ctx))) nil)
+          (xat9-check-match (cdr cls) sty expected env ctx)))))
+
+;; Walks case/cond result expressions without interpreting case keys as calls.
+(def- xat9-check-clauses ((cls any) (is-cond bool) (expected any) (env (map sym any)) (ctx (vec any))) -> (? str)
+  (if (not (pairp cls)) nil
+    (let ((c (car cls)))
+      (or (if (pairp c)
+            (let ((body (if is-cond c (cdr c))))
+              (if expected (xat9-check-ret (xat9-last body) expected env ctx)
+                (xat9-check-body body nil env ctx))) nil)
+          (xat9-check-clauses (cdr cls) is-cond expected env ctx)))))
+
+;; Checks result-bearing arms individually for mismatches involving a caller type variable.
+(def- xat9-check-ret ((e any) (expected any) (env (map sym any)) (ctx (vec any))) -> (? str)
+  (if (not expected) nil
+    (let ((sigs (at ctx 0)) (h (if (pairp e) (car e) nil)))
+      (cond
+        ((and (eq h 'if) (pairp (cdr e)) (pairp (cddr e)))
+         (or (xat9-check-ret (nth 2 e) expected env ctx)
+             (if (pairp (cdr (cddr e))) (xat9-check-ret (nth 3 e) expected env ctx) nil)))
+        ((or (eq h 'progn) (eq h 'with-arena) (eq h 'when) (eq h 'unless))
+         (xat9-check-ret (xat9-last (cdr e)) expected env ctx))
+        ((eq h 'cond) (xat9-check-clauses (cdr e) t expected env ctx))
+        ((and (eq h 'case) (pairp (cdr e))) (xat9-check-clauses (cddr e) nil expected env ctx))
+        ((and (eq h 'match) (pairp (cdr e)))
+         (xat9-check-match (cddr e) (xat9-type (cadr e) env sigs) expected env ctx))
+        ((and (or (eq h 'let) (eq h 'let*) (eq h 'par-let)) (pairp (cdr e)))
+         (xat9-check-ret (xat9-last (cddr e)) expected (xat9-let-types (cadr e) (eq h 'let*) env env sigs) ctx))
+        ((and (or (eq h 'bind) (eq h 'mv-let)) (pairp (cdr e)) (pairp (cddr e)))
+         (xat9-check-ret (xat9-last (cdr (cddr e))) expected
+           (xat9-bind-types (cadr e) (xat9-values-types (nth 2 e) env sigs) env) ctx))
+        ((and (or (eq h 'list) (eq h 'vec)) (xat9-form-p expected h))
+         (xat9-check-ret-items (cdr e) (cadr expected) env ctx))
+        (t (xat9-mismatch expected (xat9-type e env sigs) "return" ctx))))))
+
+;; Checks each literal element against its expected element type instead of losing evidence in a join.
+(def- xat9-check-ret-items ((es any) (expected any) (env (map sym any)) (ctx (vec any))) -> (? str)
+  (if (not (pairp es)) nil
+    (or (xat9-check-ret (car es) expected env ctx) (xat9-check-ret-items (cdr es) expected env ctx))))
+
+;; Walks lexical expressions, checking only mismatches with source-level type-variable evidence.
+(def- xat9-check-expr ((e any) (env (map sym any)) (ctx (vec any))) -> (? str)
+  (if (not (pairp e)) nil
+    (let ((h (car e)) (args (cdr e)) (sigs (at ctx 0)))
+      (cond
+        ((or (eq h 'quote) (eq h 'quasiquote) (eq h '__xa_vec_lit) (eq h '__xan_float)) nil)
+        ((and (or (eq h 'let) (eq h 'let*) (eq h 'par-let)) (pairp args))
+         (or (xat9-check-let (car args) (eq h 'let*) env env ctx)
+             (xat9-check-body (cdr args) nil (xat9-let-types (car args) (eq h 'let*) env env sigs) ctx)))
+        ((and (or (eq h 'bind) (eq h 'mv-let)) (pairp args) (pairp (cdr args)))
+         (let ((ts (xat9-values-types (cadr args) env sigs)))
+           (or (xat9-check-expr (cadr args) env ctx) (xat9-check-bind (car args) ts ctx)
+               (xat9-check-body (cddr args) nil (xat9-bind-types (car args) ts env) ctx))))
+        ((and (eq h 'match) (pairp args))
+         (or (xat9-check-expr (car args) env ctx) (xat9-check-match (cdr args) (xat9-type (car args) env sigs) nil env ctx)))
+        ((and (eq h 'case) (pairp args))
+         (or (xat9-check-expr (car args) env ctx) (xat9-check-clauses (cdr args) nil nil env ctx)))
+        ((eq h 'cond) (xat9-check-clauses args t nil env ctx))
+        ((and (eq h 'lambda) (pairp args))
+         (let ((rt (xat9-ret (cdr args))))
+           (xat9-check-body (if rt (cdr (cddr args)) (cdr args)) rt (xat9-bind-types (car args) nil env) ctx)))
+        ((and h (symbolp h) (not (has env h)))
+         (let ((sig (get-or sigs h nil)))
+           (or (if sig
+                 (let* ((vs (at sig 0)) (ps (at sig 1)) (ts (xat9-arg-types args env sigs nil)))
+                   (xat9-check-args (xat9-subst ps vs (xat9-unify-list ps ts vs (map))) ts ctx))
+                 (let ((ps (xat9-builtin-params h)))
+                   (if ps (xat9-check-args ps (xat9-arg-types args env sigs nil) ctx) nil)))
+               (xat9-check-body args nil env ctx))))
+        (t (or (xat9-check-expr h env ctx) (xat9-check-body args nil env ctx)))))))
+
+;; Runs before either tool substitutes an implementation type for the caller's own variables.
+(def xat9-audit ((name str) (vars (map sym bool)) (ps any) (body any) (ret any) (sigs (map sym any))) -> (? str)
+  (xat9-check-body body ret (xat9-bind-types ps nil (map)) (vec sigs vars name)))
