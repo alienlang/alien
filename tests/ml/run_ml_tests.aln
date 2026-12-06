@@ -1633,7 +1633,10 @@
         (run-gpu-plan-perf repo-dir alien (list (cons "ALIEN_ML_SKIP_GPU" "1")) (ml-modes))
         (run-gpu-plan-perf repo-dir alien
           (list (cons "ALIEN_ML_SKIP_GPU" "1") (cons "ALIEN_ML_M13_GPU_ONLY" "0") (cons "ALIEN_ML_REQUIRE_GPU" "0")) (ml-modes))
-        (run-gpu-plan-perf-spoof repo-dir alien tmp-dir))
+        (run-gpu-plan-perf-spoof repo-dir alien tmp-dir)
+        (run-marker-check repo-dir "m13_metal_rt_r53_regress_test (metal_rt load validation and failure cleanup)"
+          (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_metal_rt_r53_regress_test.aln") nil
+          "M13_METAL_RT_R53_REGRESS_PASSED"))
       tally)))
 
 ;; RecSys serving, out-of-core TBE, columnar streaming and bug/perf-hunt regression suites, run like m12-cpu-tests
