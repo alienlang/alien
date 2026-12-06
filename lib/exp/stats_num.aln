@@ -1,0 +1,46 @@
+;;; Shared numerics for the experimental statistics, optimization, and ML packages.
+(module exp.stats_num
+  (import result :as res)
+  (export finite? finite-vector? finite-result abs min-f max-f square matrix-shape? fresh-f64)
+
+  ;; Starts an affine f64 buffer with one native zero-fill allocation.
+  (def fresh-f64 ((size i64)) -> !f64-vec
+    (f64-vec-make size 0.0))
+
+  ;; Rejects IEEE infinities and NaN without boxing or comparison against a rounded literal.
+  (def finite? ((x f64)) -> bool
+    (f64= (f64- x x) 0.0))
+
+  ;; Checks the remaining lanes before an unchecked numeric kernel uses them.
+  (def- scan-finite ((v f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+      (and (finite? (f64-vec-ref v i)) (scan-finite v (fx+ i 1) n))))
+
+  ;; Checks all vector lanes; shape and emptiness are properties of the caller.
+  (def finite-vector? ((v f64-vec)) -> bool
+    (scan-finite v 0 (f64-vec-len v)))
+
+  ;; Turns a floating-point overflow or failed numerical iteration into a recoverable error.
+  (def finite-result ((x f64)) -> (res/Result f64 str)
+    (if (finite? x) (res/Ok x) (res/Err "non-finite numerical result")))
+
+  ;; Computes the magnitude of a finite value.
+  (def abs ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Chooses the smaller finite candidate without a generic numeric dispatch.
+  (def min-f ((x f64) (y f64)) -> f64
+    (if (f64< x y) x y))
+
+  ;; Chooses the larger finite candidate without a generic numeric dispatch.
+  (def max-f ((x f64) (y f64)) -> f64
+    (if (f64> x y) x y))
+
+  ;; Squares a scalar in the typed floating-point domain.
+  (def square ((x f64)) -> f64
+    (f64* x x))
+
+  ;; Validates a nonempty flat matrix without multiplying untrusted dimensions.
+  (def matrix-shape? ((v f64-vec) (rows i64) (cols i64)) -> bool
+    (let ((n (f64-vec-len v)))
+      (and (fx> rows 0) (fx> cols 0) (fx= (fxmod n cols) 0) (fx= (fx/ n cols) rows)))))
