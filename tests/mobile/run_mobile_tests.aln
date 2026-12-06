@@ -491,6 +491,7 @@
       "tests/mobile/test_wave2a_fe_bc.aln"
       "tests/mobile/test_wave2_aot_reload.aln"
       "tests/mobile/test_r48_identity_regress.aln"
+      "tests/mobile/test_r79_aot_branch_work.aln"
       "tests/mobile/r15_textfield.aln"
       "tests/mobile/r72_mcache_thrash.aln"
       "bench/mobile/native_bench.aln"
@@ -692,6 +693,7 @@
          (_ (sh/mkdir-p root))
          (_ (sh/mkdir-p r15))
          (_ (sh/mkdir-p r48))
+         (_ (sh/mkdir-p (cat root "/r79")))
          (_ (sh/mkdir-p wave1))
          (_ (sh/mkdir-p phase0-dir))
          (_ (sh/mkdir-p wave2a))
@@ -720,8 +722,11 @@
          (f12 (run "Mobile CLI integration"
                 (list "build/alien-run" "--no-cache" "tests/mobile/test_mobile_cli.aln" (cat root "/cli"))))
          (f13 (r48-suite r48))
-         (f14 (r72-mcache-suite r15 assets)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 f14)))))))))))))))
+         (f14 (r72-mcache-suite r15 assets))
+         (f15 (run "R79 VM == AOT case/match/predicate work metering parity"
+                (list "build/alien-run" "--no-cache"
+                      "tests/mobile/test_r79_aot_branch_work.aln" (cat root "/r79")))))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 f15))))))))))))))))
 
 ;; Create a missing caller-owned scratch directory, then fail closed on any gate.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)

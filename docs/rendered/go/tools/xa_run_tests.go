@@ -2863,6 +2863,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_mime_scale_test.aln",
 		"tests/exp_cron_test.aln",
 		"tests/exp_cron_scale_test.aln",
+		"tests/exp_unicode_test.aln",
+		"tests/exp_unicode_scale_test.aln",
+		"tests/exp_unicode_python_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3365,6 +3368,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-cron-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"cron"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-unicode-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"unicode"}),
 			envS,
 			wd,
 			nil,

@@ -12,7 +12,8 @@
     DiskTxnOut DiskTxnOk DiskTxnErr
     disk-db-create disk-db-open disk-db-open-mode disk-db-exec-txn disk-db-exec-txn-checked
     disk-db-begin-si disk-db-commit-si-checked disk-db-release-si
-    disk-db-exec-batch-checked disk-db-checkpoint disk-db-close)
+    disk-db-exec-batch-checked disk-db-checkpoint disk-db-close
+    disk-db-read-ckpt-mmap disk-db-exec-batch-uring)
 
   (import result :as res)
   (import exp.db.types :as dbt)
@@ -595,4 +596,79 @@
           (_lk (if (>= (diskdb-lock-fd ddb) 0) (fd-close (diskdb-lock-fd ddb)) 0)))
       (match (diskdb-mode ddb)
         (DurableMemory t)
-        (_ (try-unlink (pjoin (diskdb-dir ddb) "LOCK")))))))
+        (_ (try-unlink (pjoin (diskdb-dir ddb) "LOCK"))))))
+
+  ;; Fast-path checkpoint read via mmap: opens file, mmaps it, reads an i64 at byte 0, and returns it.
+  ;; Wraps all I/O in xa-try to guarantee fd-close and fd-munmap on every error path.
+  (def disk-db-read-ckpt-mmap ((dir str) (ep i64)) -> (res/Result i64 dbt/DbErr) (!fs !fs-ro !try)
+    (let* ((path (ckpt-path dir ep))
+           (fd (fd-open path 0 0)))
+      (if (< fd 0)
+        (res/Err (dbt/DbErrIo (cat "mmap open failed: " path)))
+        (let ((sz (fd-size fd)))
+          (if (< sz 8)
+            (let ((_ (fd-close fd))) (res/Err (dbt/DbErrIo (cat "mmap size too small: " path))))
+            (let* ((handle (fd-mmap-ro fd sz 0))
+                   (_ (fd-close fd)))
+              (if (< handle 0)
+                (res/Err (dbt/DbErrIo (cat "mmap failed: " path)))
+                (match (res/from-try (xa-try (lambda () -> i64 (fd-mmap-read-i64 handle 0))))
+                  ((res/Ok v)
+                   (let ((_ (fd-munmap handle))) (res/Ok v)))
+                  ((res/Err msg)
+                   (let ((_ (fd-munmap handle)))
+                     (res/Err (dbt/DbErrIo (cat "mmap read failed: " path ": " msg)))))))))))))
+
+    ;; Batch writer using io_uring (or pwrite64 fallback): writes multiple WAL frames in one batch call.
+    ;; Returns DiskTxnOut so any fenced DiskDb handle is preserved on uncertain write failure.
+    (def disk-db-exec-batch-uring ((ddb DiskDb) (frames (list str))) -> (DiskTxnOut i64) (!fs !try)
+      (cond
+        ((diskdb-fenced-p ddb)
+         (DiskTxnErr ddb (dbt/DbErrUncertainWrite "writer fenced until recovery")))
+        ((null frames) (DiskTxnOk ddb 0))
+        (t
+         (let* ((do-sync (match (diskdb-mode ddb) (DurableTier2Sync 1) (_ 0)))
+                (wal-fd (diskdb-wal-fd ddb)))
+           (if (< wal-fd 0)
+             (DiskTxnErr ddb (dbt/DbErrIo "no open WAL fd for uring batch"))
+             (disk-db-exec-batch-uring-loop ddb frames wal-fd do-sync (diskdb-wal-bytes ddb) 0))))))
+
+    ;; Build sequential offsets for batch write starting at base-off.
+    (def- disk-db-build-offsets ((bufs vec) (n i64) (i i64) (off i64) (acc (list i64)))
+        -> (list i64)
+      (if (fx>= i n)
+        (reverse acc)
+        (disk-db-build-offsets bufs n (fx+ i 1) (fx+ off (len (vec-ref bufs i))) (cons off acc))))
+
+    ;; Chunked uring batch loop: writes frames in chunks of <= 1024, updating wal-bytes and fencing on error.
+    (def- disk-db-exec-batch-uring-loop ((ddb DiskDb) (frames (list str)) (wal-fd i64) (do-sync i64)
+                                         (cur-off i64) (written i64))
+        -> (DiskTxnOut i64) (!fs !try)
+      (if (null frames)
+        (DiskTxnOk (ddb-with ddb (diskdb-engine ddb) (diskdb-epoch ddb) cur-off (diskdb-wal-fd ddb)) written)
+        (let* ((chunk (take-up-to-acc frames 1024 nil))
+               (rest (drop-up-to frames 1024))
+               (bufs (apply vec chunk))
+               (n (vec-len bufs))
+               (offsets (disk-db-build-offsets bufs n 0 cur-off nil))
+               (sync-now (if (null rest) do-sync 0)))
+          (match (res/from-try (xa-try (lambda () -> i64 (uring-batch-pwrite-sync wal-fd bufs (apply vec offsets) sync-now))))
+            ((res/Err msg)
+             (DiskTxnErr (ddb-with ddb (fence-engine (diskdb-engine ddb)) (diskdb-epoch ddb) cur-off (diskdb-wal-fd ddb))
+                         (dbt/DbErrUncertainWrite (cat "uring batch write failed: " msg))))
+            ((res/Ok rc)
+             (if (< rc 0)
+               (DiskTxnErr (ddb-with ddb (fence-engine (diskdb-engine ddb)) (diskdb-epoch ddb) cur-off (diskdb-wal-fd ddb))
+                           (dbt/DbErrUncertainWrite (cat "uring batch write failed: errno=" (str (fx* rc -1)))))
+               (disk-db-exec-batch-uring-loop ddb rest wal-fd do-sync (fx+ cur-off rc) (fx+ written rc))))))))
+
+    ;; Tail-recursive take up to n elements from a list.
+    (def- take-up-to-acc ((xs (list str)) (n i64) (acc (list str))) -> (list str)
+      (if (or (null xs) (fx<= n 0))
+        (reverse acc)
+        (take-up-to-acc (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+    ;; Drop up to n elements from a list.
+    (def- drop-up-to ((xs (list str)) (n i64)) -> (list str)
+      (if (or (null xs) (fx<= n 0)) xs (drop-up-to (cdr xs) (fx- n 1)))))
+
