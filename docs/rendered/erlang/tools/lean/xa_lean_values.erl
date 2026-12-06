@@ -890,15 +890,18 @@ xal_aval_type_pred_fn(Ty, Tenv) ->
                                                                                                     true -> "aIsI32Vec";
                                                                                                     false -> case (S =:= "u8-vec") of
                                                                                                         true -> "aIsU8Vec";
-                                                                                                        false -> case ((not (Smap =:= nil orelse Smap =:= [])) andalso maps:is_key(Ty, Smap)) of
-                                                                                                            true -> xal_struct_guard_pred(Ty, maps:get(Ty, Smap, nil));
-                                                                                                            false -> case ((not (Dmap =:= nil orelse Dmap =:= [])) andalso maps:is_key(Ty, Dmap)) of
-                                                                                                                true -> Disjs_1 = xal_aval_data_tag_preds(Ty, al_at(maps:get(Ty, Dmap, nil), 1), nil),
-                                                                                                                case (Disjs_1 =:= nil orelse Disjs_1 =:= []) of
-                                                                                                                    true -> "(fun _ => false)";
-                                                                                                                    false -> ("(fun __xal_v => " ++ xal_join(Disjs_1, " || ") ++ ")")
-                                                                                                                end;
-                                                                                                                false -> nil
+                                                                                                        false -> case (S =:= "strbuf") of
+                                                                                                            true -> "aIsStrbuf";
+                                                                                                            false -> case ((not (Smap =:= nil orelse Smap =:= [])) andalso maps:is_key(Ty, Smap)) of
+                                                                                                                true -> xal_struct_guard_pred(Ty, maps:get(Ty, Smap, nil));
+                                                                                                                false -> case ((not (Dmap =:= nil orelse Dmap =:= [])) andalso maps:is_key(Ty, Dmap)) of
+                                                                                                                    true -> Disjs_1 = xal_aval_data_tag_preds(Ty, al_at(maps:get(Ty, Dmap, nil), 1), nil),
+                                                                                                                    case (Disjs_1 =:= nil orelse Disjs_1 =:= []) of
+                                                                                                                        true -> "(fun _ => false)";
+                                                                                                                        false -> ("(fun __xal_v => " ++ xal_join(Disjs_1, " || ") ++ ")")
+                                                                                                                    end;
+                                                                                                                    false -> nil
+                                                                                                                end
                                                                                                             end
                                                                                                         end
                                                                                                     end
@@ -1238,7 +1241,7 @@ xal_builtin_unary(Op) ->
         'u8-vec-len' -> "aU8VecLen";
         'u8-vec-sum' -> "aU8VecSum";
         'u8-vecp' -> "aU8VecP";
-        _ -> nil
+        _ -> xal_bytes_builtin_unary(Op)
     end.
 
 %% Maps 2-argument pure Alien builtins to their corresponding Lean `AVal` prelude function names.
@@ -1254,6 +1257,7 @@ xal_builtin_binary(Op) ->
         fxxor -> "aFxXor";
         fxshl -> "aFxShl";
         fxshr -> "aFxShr";
+        fxmulhi -> "aFxMulHi";
         '<' -> "aLt";
         '>' -> "aGt";
         '<=' -> "aLe";
@@ -1293,7 +1297,7 @@ xal_builtin_binary(Op) ->
         'i32-vec-dot' -> "aI32VecDot";
         'u8-vec-make' -> "aU8VecMake";
         'u8-vec-ref' -> "aU8VecRef";
-        _ -> nil
+        _ -> xal_bytes_builtin_binary(Op)
     end.
 
 %% Maps 3-argument typed-vector Alien builtins to their Lean `AVal` prelude function names.
@@ -1508,7 +1512,7 @@ xal_emit_expr_primitives(Hd, Args, Nf, IntVars, Tenv, Bvars) ->
                                         false -> case ((Hd =:= 'string-append') orelse (Hd =:= cat)) of
                                             true -> Es_7 = xal_emit_expr_list(Args, Nf, IntVars, Tenv, Bvars, nil),
                                             case (Es_7 =:= nil orelse Es_7 =:= []) of
-                                                true -> "(AVal.str \"\")";
+                                                true -> "(AVal.str [])";
                                                 false -> case al_null(al_cdr(Es_7)) of
                                                     true -> al_car(Es_7);
                                                     false -> xal_fold_left("aStrAppend", al_cdr(Es_7), al_car(Es_7))
@@ -1610,7 +1614,7 @@ xal_emit_expr(Expr, Nf, IntVars, Tenv, Bvars) ->
             false -> case is_number(Expr) of
                 true -> ("(AVal.int " ++ xal_lean_int(Expr) ++ ")");
                 false -> case is_list(Expr) of
-                    true -> ("(AVal.str " ++ xal_lean_str(Expr) ++ ")");
+                    true -> ("(AVal.str " ++ xal_lean_bytes(Expr) ++ ")");
                     false -> case is_atom(Expr) of
                         true -> case ((not (IntVars =:= nil orelse IntVars =:= [])) andalso al_truthy(member(Expr, IntVars))) of
                             true -> ("(AVal.int " ++ xal_lean_var(Expr) ++ ")");
@@ -1654,6 +1658,7 @@ xal_fx_bin_int_fn(Op) ->
         fxxor -> "aFxXorInt";
         fxshl -> "aFxShlInt";
         fxshr -> "aFxShrInt";
+        fxmulhi -> "aFxMulHiInt";
         _ -> nil
     end.
 
@@ -2183,7 +2188,10 @@ xal_kind_lean_type_inner(K, TopP) ->
                 false -> case ((K =:= bool) orelse (K =:= tbool)) of
                     true -> "Bool";
                     false -> case (K =:= str) of
-                        true -> "String";
+                        true -> case al_truthy(TopP) of
+                            true -> "List UInt8";
+                            false -> "(List UInt8)"
+                        end;
                         false -> case (K =:= aval) of
                             true -> "AVal";
                             false -> case ((K =:= i64vec) orelse (K =:= i32vec) orelse (K =:= u8vec)) of
@@ -2272,7 +2280,10 @@ xal_type_to_lean_inner(Ty, Tpset, Smap, Dmap, TopP) ->
                         false -> case (S =:= "bool") of
                             true -> "Bool";
                             false -> case ((S =:= "str") orelse (S =:= "string")) of
-                                true -> "String";
+                                true -> case al_truthy(TopP) of
+                                    true -> "List UInt8";
+                                    false -> "(List UInt8)"
+                                end;
                                 false -> case ((S =:= "f64") orelse (S =:= "float")) of
                                     true -> "Float";
                                     false -> case ((S =:= "i64-vec") orelse (S =:= "i32-vec") orelse (S =:= "u8-vec")) of

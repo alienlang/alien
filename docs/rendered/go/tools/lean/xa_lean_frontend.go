@@ -919,7 +919,7 @@ func xalPureSpecialP(op any) any {
 func xalBuiltinArityRange(op any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case alSym("/"), alSym("mod"), alSym("fx+"), alSym("fx*"), alSym("fx/"), alSym("fxmod"), alSym("fxand"), alSym("fxor"), alSym("fxxor"), alSym("fxshl"), alSym("fxshr"), alSym("<"), alSym(">"), alSym("<="), alSym(">="), alSym("="), alSym("fx<"), alSym("fx>"), alSym("fx<="), alSym("fx>="), alSym("fx="), alSym("eq"), alSym("equal"), alSym("cons"), alSym("nth"), alSym("assoc"), alSym("member"), alSym("vec-ref"), alSym("i64-vec-make"), alSym("i64-vec-ref"), alSym("f32-vec-make"), alSym("f32-vec-ref"), alSym("f32-vec-add"), alSym("f32-vec-scale"), alSym("i32-vec-make"), alSym("i32-vec-ref"), alSym("i32-vec-add"), alSym("i32-vec-dot"), alSym("u8-vec-make"), alSym("u8-vec-ref"), alSym("map-get"), alSym("map-has"), alSym("map-del"), alSym("get"), alSym("has"), alSym("del"), alSym("char-code-at"), alSym("byte"), alSym("at"), alSym("list-head-or"):
+	case alSym("/"), alSym("mod"), alSym("fx+"), alSym("fx*"), alSym("fx/"), alSym("fxmod"), alSym("fxand"), alSym("fxor"), alSym("fxxor"), alSym("fxshl"), alSym("fxshr"), alSym("fxmulhi"), alSym("<"), alSym(">"), alSym("<="), alSym(">="), alSym("="), alSym("fx<"), alSym("fx>"), alSym("fx<="), alSym("fx>="), alSym("fx="), alSym("eq"), alSym("equal"), alSym("cons"), alSym("nth"), alSym("assoc"), alSym("member"), alSym("vec-ref"), alSym("i64-vec-make"), alSym("i64-vec-ref"), alSym("f32-vec-make"), alSym("f32-vec-ref"), alSym("f32-vec-add"), alSym("f32-vec-scale"), alSym("i32-vec-make"), alSym("i32-vec-ref"), alSym("i32-vec-add"), alSym("i32-vec-dot"), alSym("u8-vec-make"), alSym("u8-vec-ref"), alSym("map-get"), alSym("map-has"), alSym("map-del"), alSym("get"), alSym("has"), alSym("del"), alSym("char-code-at"), alSym("byte"), alSym("at"), alSym("list-head-or"):
 		return alCons(2, 2)
 	case alSym("car"), alSym("cdr"), alSym("cadr"), alSym("cddr"), alSym("caar"), alSym("cdar"), alSym("reverse"), alSym("length"), alSym("null"), alSym("not"), alSym("pairp"), alSym("numberp"), alSym("fixnump"), alSym("symbolp"), alSym("stringp"), alSym("vecp"), alSym("mapp"), alSym("pidp"), alSym("i64-vecp"), alSym("f64-vecp"), alSym("f32-vecp"), alSym("i32-vecp"), alSym("u8-vecp"), alSym("vec-len"), alSym("i64-vec-from-list"), alSym("i64-vec-len"), alSym("i64-vec-sum"), alSym("f32-vec-from-list"), alSym("f32-vec-len"), alSym("i32-vec-from-list"), alSym("i32-vec-len"), alSym("i32-vec-sum"), alSym("u8-vec-from-list"), alSym("u8-vec-len"), alSym("u8-vec-sum"), alSym("map-len"), alSym("string-length"), alSym("symbol-to-string"), alSym("string-to-symbol"), alSym("sym"), alSym("number-to-string"), alSym("str"), alSym("string-to-number"), alSym("int"), alSym("len"):
 		return alCons(1, 1)
@@ -932,7 +932,7 @@ func xalBuiltinArityRange(op any) any {
 	case alSym("fx-"):
 		return alCons(1, 2)
 	default:
-		return nil
+		return xalBytesBuiltinArity(op)
 	}
 }
 
@@ -964,9 +964,9 @@ func xalBuiltinArityProblem(hd any, args any) any {
 	}
 }
 
-// Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
-// bytes; the word and float loads, strbuf integer and float appends, ASCII case maps, range hashes, fxmulhi and the
-// boxed vec-make fill have no AVal definition yet).
+// Reserve native byte and word primitives without admitting them to the Lean model: the float loads and appends,
+// ASCII case maps, range hashes, back-references and the boxed vec-make fill have no AVal definition yet (the
+// integer word loads and appends are modelled byte-exactly in xa_lean_prelude_bytes.aln).
 // local
 func xalUnmodeledBytesP(op AlSym) bool {
 	return (alEq(op, alSym("bytes-find-non-ascii")) ||
@@ -975,7 +975,7 @@ func xalUnmodeledBytesP(op AlSym) bool {
 		alTruthy(func() any {
 			__xar_case_k := op
 			switch __xar_case_k {
-			case alSym("bytes-u16-at"), alSym("bytes-u56-at"), alSym("bytes-u16be-at"), alSym("bytes-u32be-at"), alSym("fxmulhi"), alSym("strbuf-push-u16!"), alSym("strbuf-push-u32!"), alSym("strbuf-push-u56!"), alSym("strbuf-push-u64!"), alSym("bytes-f64-at"), alSym("bytes-f32-at"), alSym("bytes-f64be-at"), alSym("bytes-ascii-upcase"), alSym("bytes-ascii-downcase"), alSym("bytes-xxh32"), alSym("bytes-xxh64"), alSym("bytes-xxh64-low"), alSym("strbuf-push-f64!"), alSym("strbuf-push-f32!"), alSym("vec-make"):
+			case alSym("bytes-f64-at"), alSym("bytes-f32-at"), alSym("bytes-f64be-at"), alSym("bytes-ascii-upcase"), alSym("bytes-ascii-downcase"), alSym("bytes-xxh32"), alSym("bytes-xxh64"), alSym("bytes-xxh64-low"), alSym("strbuf-push-f64!"), alSym("strbuf-push-f32!"), alSym("vec-make"):
 				return true
 			default:
 				return nil
@@ -1016,6 +1016,8 @@ func xalPureBuiltinP(op any) any {
 	case alSym("fxshl"):
 		return true
 	case alSym("fxshr"):
+		return true
+	case alSym("fxmulhi"):
 		return true
 	case alSym("<"):
 		return true
@@ -1226,7 +1228,7 @@ func xalPureBuiltinP(op any) any {
 	case alSym("at"):
 		return true
 	default:
-		return nil
+		return xalBytesBuiltinP(op)
 	}
 }
 
@@ -2015,7 +2017,8 @@ func xalBangBaseP(s any) any {
 		alEqual(s, "f64-vec") ||
 		alEqual(s, "f32-vec") ||
 		alEqual(s, "i32-vec") ||
-		alEqual(s, "u8-vec"))
+		alEqual(s, "u8-vec") ||
+		alEqual(s, "strbuf"))
 }
 
 // Recognizes packed numeric vector base type names supporting length-indexed `(T N)` syntax.
@@ -2116,6 +2119,7 @@ func xalKnownTypeSymP(sym any) any {
 			alEqual(s, "pid") ||
 			alEqual(s, "any") ||
 			alEqual(s, "val") ||
+			alEqual(s, "strbuf") ||
 			alEqual(s, "list") ||
 			alEqual(s, "pair") ||
 			alEqual(s, "fn") ||

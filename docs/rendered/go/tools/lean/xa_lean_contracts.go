@@ -1144,7 +1144,7 @@ func xalContractTermControl(hd any, args any, len_2 any, vt any, tsigs any, tenv
 			return nil
 		} else if (alTruthy(xalnTagP(r, alSym("str"))) &&
 			(alEq(hd, alSym("len")) || alEq(hd, alSym("string-length")))) {
-			return alCons(alSym("int"), alCat("(Int.ofNat (", alTail(r), ").utf8ByteSize)"))
+			return alCons(alSym("int"), alCat("(Int.ofNat (", alTail(r), ").length)"))
 		} else if (alEq(hd, alSym("vec-len")) && alEq(alHead(r), alSym("bvec"))) {
 			return alCons(alSym("int"), alCat("(Int.ofNat (", alTail(r), ").length)"))
 		} else if (((alEq(hd, alSym("length")) || alEq(hd, alSym("len"))) && alTruthy(xalListKindP(alHead(r)))) ||
@@ -1273,7 +1273,7 @@ func xalContractTermCore(expr any, vt any, tsigs any, tenv any, expectedK any) a
 			return alCons(alSym("bool"), "false")
 		}
 	} else if stringp(expr) {
-		return alCons(alSym("str"), xalLeanStr(expr))
+		return alCons(alSym("str"), xalLeanBytes(expr))
 	} else if (!(xalT12SymlitName(expr) == nil)) {
 		return alCons(xalT12SymsetKind(expr), alCat("(AVal.sym ", xalLeanStr(xalT12SymlitName(expr)), ")"))
 	} else if symbolp(expr) {

@@ -931,7 +931,7 @@ def xal_st_t9a_kernel_negs():
 # Checks that no interpretation is baked into extraction: concrete callers can supply distinct models.
 # local
 def xal_st_t9a_model_obligations() -> str:
-    return ("\nopen T9AParityTest\n" + "private abbrev testModel (b : Bool) : AValModel := ⟨fun _ _ => aBool b, fun _ => b, fun _ _ => b⟩\n" + "theorem st_pid_models : @pidp_check (testModel true) (.int 5) = .int 1 ∧\n" + "    @pidp_check (testModel false) (.int 5) = .int 0 := ⟨rfl, rfl⟩\n" + "theorem st_unknown_models : @aUnmodelled (testModel true) \"test\" .nil = aTrue ∧\n" + "    @aIsBoolMember (testModel false) (.str \"not a bool\") = false := ⟨rfl, rfl⟩\n" + "#print axioms st_pid_models\n#print axioms st_unknown_models\n")
+    return ("\nopen T9AParityTest\n" + "private abbrev testModel (b : Bool) : AValModel := ⟨fun _ _ => aBool b, fun _ => b, fun _ _ => b⟩\n" + "theorem st_pid_models : @pidp_check (testModel true) (.int 5) = .int 1 ∧\n" + "    @pidp_check (testModel false) (.int 5) = .int 0 := ⟨rfl, rfl⟩\n" + "theorem st_unknown_models : @aUnmodelled (testModel true) \"test\" .nil = aTrue ∧\n" + "    @aIsBoolMember (testModel false) (.str [110, 111]) = false := ⟨rfl, rfl⟩\n" + "#print axioms st_pid_models\n#print axioms st_unknown_models\n")
 
 # Prepares the Wave-T9A `(pid M)`, `(or ...)`, and `&rest` parity self-test (positive file, rejections, and kernel negatives).
 # !caps: !fs
@@ -2396,6 +2396,7 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
         k26 = xal_st_finish_t11_intnum(lean_bin, tmp_dir, xal_st_prep_t11_intnum(lean_bin, tmp_dir, use_pre), None, use_pre)
         k27 = xal_st_finish_t12(lean_bin, tmp_dir, xal_st_prep_t12(lean_bin, tmp_dir, use_pre), None, use_pre)
         k28 = xal_st_native_prim_reject()
+        k29 = xal_st_finish_bytes(lean_bin, tmp_dir, xal_st_prep_bytes(lean_bin, tmp_dir, use_pre), None, use_pre)
         return (
             (
                 (
@@ -2421,7 +2422,11 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
                                                                                                 (
                                                                                                     (
                                                                                                         (
-                                                                                                            (((k28 if al_truthy(k27) else None) if al_truthy(k26) else None) if al_truthy(k25) else None)
+                                                                                                            (
+                                                                                                                (((k29 if al_truthy(k28) else None) if al_truthy(k27) else None) if al_truthy(k26) else None)
+                                                                                                                if al_truthy(k25)
+                                                                                                                else None
+                                                                                                            )
                                                                                                             if al_truthy(k24)
                                                                                                             else None
                                                                                                         )
@@ -2544,6 +2549,7 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
         p25 = xal_st_prep_scanner_live_bypasses(lean_bin, tmp_dir, True)
         p26 = xal_st_prep_t11_intnum(lean_bin, tmp_dir, True)
         p27 = xal_st_prep_t12(lean_bin, tmp_dir, True)
+        p29 = xal_st_prep_bytes(lean_bin, tmp_dir, True)
         jobs = xal_st_collect_jobs(
             [
                 p9,
@@ -2567,7 +2573,8 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
                 p13,
                 p18,
                 p24,
-                p25
+                p25,
+                p29
             ],
             None
         )
@@ -2600,6 +2607,7 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
         k26 = xal_st_finish_t11_intnum(lean_bin, tmp_dir, p26, res_map, True)
         k27 = xal_st_finish_t12(lean_bin, tmp_dir, p27, res_map, True)
         k28 = xal_st_native_prim_reject()
+        k29 = xal_st_finish_bytes(lean_bin, tmp_dir, p29, res_map, True)
         return (
             (
                 (
@@ -2625,7 +2633,11 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
                                                                                                 (
                                                                                                     (
                                                                                                         (
-                                                                                                            (((k28 if al_truthy(k27) else None) if al_truthy(k26) else None) if al_truthy(k25) else None)
+                                                                                                            (
+                                                                                                                (((k29 if al_truthy(k28) else None) if al_truthy(k27) else None) if al_truthy(k26) else None)
+                                                                                                                if al_truthy(k25)
+                                                                                                                else None
+                                                                                                            )
                                                                                                             if al_truthy(k24)
                                                                                                             else None
                                                                                                         )

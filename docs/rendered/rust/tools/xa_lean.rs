@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 12 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 14 fns, 0 structs | 6 effectful]
 // effects: sys-exec=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -125,6 +125,7 @@ pub fn xal_print_help() -> Val {
     print("  --file <in.aln>      Input pure Alien source file to translate");
     print("  --out <out.lean>     Output Lean 4 file path (default: stdout)");
     print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)");
+    print("  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)");
     print("  --lean <path>        Explicit lean4 binary path for --self-test");
     print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 or 12 by CPU affinity)");
     print("  --stats              Print LEAN stats line");
@@ -191,6 +192,8 @@ pub fn xal_parse_args_loop(args: XalStrlist, opts: HashMap<String, Val>) -> XalR
             xal_take_str(a, rest, opts, "out")
         } else if (a == "--module") {
             xal_take_str(a, rest, opts, "module")
+        } else if (a == "--roots") {
+            xal_take_str(a, rest, opts, "roots")
         } else if (a == "--lean") {
             xal_take_str(a, rest, opts, "lean")
         } else if (a == "--jobs") {
@@ -212,6 +215,44 @@ pub fn xal_format_stats(dcnt: Val, pure_ok: Val, lcnt: Val, ms: Val) -> Val {
     concat("LEAN defuns=", dcnt.to_string(), " pure_ok=", (if al_truthy(&(pure_ok)) { "t" } else { "nil" }), " lean_lines=", lcnt.to_string(), " ms=", ms.to_string())
 }
 
+/// Splits a `--roots` value at commas, dropping empty segments.
+// local
+fn xal_split_commas(s: String, i: i64, start: i64, acc: Vec<String>) -> Vec<String> {
+    if (i == s.len()) {
+        reverse(
+            if (i > start) {
+                cons((&s[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
+            } else {
+                acc
+            }
+        )
+    } else if (al_at(s, i) == 44) {
+        xal_split_commas(s, al_wrap((i + 1)), al_wrap((i + 1)), if (i > start) {
+            cons((&s[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
+        } else {
+            acc
+        })
+    } else {
+        xal_split_commas(s, al_wrap((i + 1)), start, acc)
+    }
+}
+
+/// Parses for `--roots` slicing: the f64 check runs now, the non-UTF-8 check after pruning (xal-roots-prune).
+// local
+fn xal_parse_lisp_for_roots(src: String) -> XalRespair {
+    let r = try_parse_lisp(src);
+    if (!(al_eq(al_at(r, 0), sym("ok")))) {
+        cons(None, concat("parse error: ", (al_at(r, 1)).to_string()))
+    } else if al_truthy(&(xal_has_f64_p(vec![al_at(r, 1)]))) {
+        cons(
+            None,
+            "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)"
+        )
+    } else {
+        cons(true, al_at(r, 1))
+    }
+}
+
 /// Reads an Alien source file, extracts it to Lean 4, writes to `--out` or stdout, and optionally prints stats.
 // !caps: (!io !fs)
 pub fn xal_run_extract_file(opts: HashMap<String, Val>) -> i64 {
@@ -222,14 +263,17 @@ pub fn xal_run_extract_file(opts: HashMap<String, Val>) -> i64 {
         xal_err(concat("input file not found: ", in_path))
     } else {
         let t0 = sys_time_ns();
-        let pres = xal_parse_lisp_guarded(read_file(in_path));
+        let roots_s = al_map_get_or(opts, "roots", None);
+        let roots = (if roots_s.is_none() { None } else { xal_split_commas(roots_s, 0, 0, None) });
+        let src = read_file(in_path);
+        let pres = (if ((!roots_s.is_none()) && roots.is_none()) { cons(None, "--roots needs at least one name") } else { (if roots.is_none() { xal_parse_lisp_guarded(src) } else { xal_parse_lisp_for_roots(src) }) });
         if head(pres).is_none() {
             xal_err(concat("parse error in ", in_path, ": ", tail(pres)))
         } else {
             let mod_name = al_map_get_or(opts, "module", "AlienExtracted");
             let out_path = al_map_get_or(opts, "out", None);
             let want_stats = al_map_get_or(opts, "stats", None);
-            let (ok, res, dcnt, lcnt) = xal_translate_program(tail(pres), mod_name);
+            let (ok, res, dcnt, lcnt) = xal_translate_program_roots(tail(pres), mod_name, None, roots);
             if ok.is_none() {
                 xal_err(res)
             } else {

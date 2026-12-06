@@ -976,7 +976,7 @@ pub fn xal_st_t9a_kernel_negs() -> Val {
 /// Checks that no interpretation is baked into extraction: concrete callers can supply distinct models.
 // local
 fn xal_st_t9a_model_obligations() -> String {
-    concat("\nopen T9AParityTest\n", "private abbrev testModel (b : Bool) : AValModel := ⟨fun _ _ => aBool b, fun _ => b, fun _ _ => b⟩\n", "theorem st_pid_models : @pidp_check (testModel true) (.int 5) = .int 1 ∧\n", "    @pidp_check (testModel false) (.int 5) = .int 0 := ⟨rfl, rfl⟩\n", "theorem st_unknown_models : @aUnmodelled (testModel true) \"test\" .nil = aTrue ∧\n", "    @aIsBoolMember (testModel false) (.str \"not a bool\") = false := ⟨rfl, rfl⟩\n", "#print axioms st_pid_models\n#print axioms st_unknown_models\n")
+    concat("\nopen T9AParityTest\n", "private abbrev testModel (b : Bool) : AValModel := ⟨fun _ _ => aBool b, fun _ => b, fun _ _ => b⟩\n", "theorem st_pid_models : @pidp_check (testModel true) (.int 5) = .int 1 ∧\n", "    @pidp_check (testModel false) (.int 5) = .int 0 := ⟨rfl, rfl⟩\n", "theorem st_unknown_models : @aUnmodelled (testModel true) \"test\" .nil = aTrue ∧\n", "    @aIsBoolMember (testModel false) (.str [110, 111]) = false := ⟨rfl, rfl⟩\n", "#print axioms st_pid_models\n#print axioms st_unknown_models\n")
 }
 
 /// Prepares the Wave-T9A `(pid M)`, `(or ...)`, and `&rest` parity self-test (positive file, rejections, and kernel negatives).
@@ -2528,6 +2528,7 @@ pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
         let k26 = xal_st_finish_t11_intnum(lean_bin, tmp_dir, xal_st_prep_t11_intnum(lean_bin, tmp_dir, use_pre), None, use_pre);
         let k27 = xal_st_finish_t12(lean_bin, tmp_dir, xal_st_prep_t12(lean_bin, tmp_dir, use_pre), None, use_pre);
         let k28 = xal_st_native_prim_reject();
+        let k29 = xal_st_finish_bytes(lean_bin, tmp_dir, xal_st_prep_bytes(lean_bin, tmp_dir, use_pre), None, use_pre);
         if al_truthy(&(xal_st_callgraph_cycles())) {
             if al_truthy(&(k1)) {
                 if al_truthy(&(k2)) {
@@ -2554,7 +2555,11 @@ pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
                                                                                                     if al_truthy(&(k23)) {
                                                                                                         if al_truthy(&(k24)) {
                                                                                                             if al_truthy(&(k25)) {
-                                                                                                                (if al_truthy(&(k26)) { (if al_truthy(&(k27)) { k28 } else { None }) } else { None })
+                                                                                                                if al_truthy(&(k26)) {
+                                                                                                                    (if al_truthy(&(k27)) { (if al_truthy(&(k28)) { k29 } else { None }) } else { None })
+                                                                                                                } else {
+                                                                                                                    None
+                                                                                                                }
                                                                                                             } else {
                                                                                                                 None
                                                                                                             }
@@ -2682,6 +2687,7 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
         let p25 = xal_st_prep_scanner_live_bypasses(lean_bin, tmp_dir, true);
         let p26 = xal_st_prep_t11_intnum(lean_bin, tmp_dir, true);
         let p27 = xal_st_prep_t12(lean_bin, tmp_dir, true);
+        let p29 = xal_st_prep_bytes(lean_bin, tmp_dir, true);
         let jobs = xal_st_collect_jobs(
             vec![
                 p9,
@@ -2705,7 +2711,8 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
                 p13,
                 p18,
                 p24,
-                p25
+                p25,
+                p29
             ],
             None
         );
@@ -2738,6 +2745,7 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
         let k26 = xal_st_finish_t11_intnum(lean_bin, tmp_dir, p26, res_map, true);
         let k27 = xal_st_finish_t12(lean_bin, tmp_dir, p27, res_map, true);
         let k28 = xal_st_native_prim_reject();
+        let k29 = xal_st_finish_bytes(lean_bin, tmp_dir, p29, res_map, true);
         if al_truthy(&(xal_st_callgraph_cycles())) {
             if al_truthy(&(k1)) {
                 if al_truthy(&(k2)) {
@@ -2764,7 +2772,11 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
                                                                                                     if al_truthy(&(k23)) {
                                                                                                         if al_truthy(&(k24)) {
                                                                                                             if al_truthy(&(k25)) {
-                                                                                                                (if al_truthy(&(k26)) { (if al_truthy(&(k27)) { k28 } else { None }) } else { None })
+                                                                                                                if al_truthy(&(k26)) {
+                                                                                                                    (if al_truthy(&(k27)) { (if al_truthy(&(k28)) { k29 } else { None }) } else { None })
+                                                                                                                } else {
+                                                                                                                    None
+                                                                                                                }
                                                                                                             } else {
                                                                                                                 None
                                                                                                             }
