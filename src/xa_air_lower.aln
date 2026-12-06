@@ -1804,6 +1804,8 @@
     ((equal hn "ffi-skip-json-ws") (list 3 3  "rt_ffi_skip_json_ws" "ffi"))
     ((equal hn "ffi-span-eq")      (list 3 3  "rt_ffi_span_eq" "ffi"))
     ((equal hn "ffi-copy-at")      (list 5 5  "rt_ffi_copy_at" "ffi"))
+    ((equal hn "ffi-scan-copy-json-str") (list 6 6 "rt_ffi_scan_copy_json_str" "ffi"))
+    ((equal hn "ffi-parse-i64-to") (list 5 5 "rt_ffi_parse_i64_to" "ffi"))
     ((equal hn "ffi-read-f64-vec")       (list 2 2  "rt_ffi_read_f64_vec" "ffi"))
     ((equal hn "ffi-read-f64-vec-into!") (list 3 3  "rt_ffi_read_f64_vec_into" "ffi"))
     ((equal hn "ffi-write-f64-vec")      (list 3 3  "rt_ffi_write_f64_vec" "ffi"))

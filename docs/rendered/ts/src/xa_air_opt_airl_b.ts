@@ -4197,9 +4197,9 @@ export function xaAirOptLKindGuardFold(fn: unknown): unknown {
 
 /**
  * Public AIR-L Entry Points
- * Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, CFG/param simplification,
- * availability GVN, consecutive same-condition diamond fusion, post-GVN CFG merge when edges changed, pruning, DCE,
- * and alloc coalescing.
+ * Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, sandbox/pos constant
+ * folding, CFG/param simplification, availability GVN, consecutive same-condition diamond fusion, post-GVN CFG
+ * merge when edges changed, pruning, DCE, and alloc coalescing.
  */
 export function xaAirOptLFn(fn0: unknown): unknown {
   const fn = xaAirOptLKindGuardFold(fn0);
@@ -4215,10 +4215,17 @@ export function xaAirOptLFn(fn0: unknown): unknown {
   const hasHcase = nth(3n, sr);
   const tr = ((nb <= 1n) ? cons(srBlks, null) : xaAirOptLJumpThreadCoreOpt(srBlks, hasHcase));
   const rr0 = ((al_truthy(tail(tr)) || al_truthy(hasHcase)) ? null : srRr);
+  const sp = (
+    (nb <= 1n)
+      ? cons(head(tr), null)
+      : xaAirOptLSbPosCore(head(tr), blkidx0, rr0, hasHnd, hasHcase)
+  );
+  const tr0 = (al_truthy(tail(sp)) ? xaAirOptLJumpThreadCoreOpt(head(sp), hasHcase) : cons(head(sp), null));
+  const rr1 = (al_truthy(tail(sp)) ? null : rr0);
   const sc = (
     (nb <= 1n)
-      ? [head(tr), blkidx0, null, ((nb === 1n) ? cons([0n], mapPut(new Map(), 0n, 0n)) : null)]
-      : xaAirOptLSimpCfgCore(head(tr), blocks0, blkidx0, valtbl0, rr0, (al_truthy(hasHnd) ? hasHnd : hasHcase), hasHcase)
+      ? [head(tr0), blkidx0, null, ((nb === 1n) ? cons([0n], mapPut(new Map(), 0n, 0n)) : null)]
+      : xaAirOptLSimpCfgCore(head(tr0), blocks0, blkidx0, valtbl0, rr1, (al_truthy(hasHnd) ? hasHnd : hasHcase), hasHcase)
   );
   const scBlks = nth(0n, sc);
   const scBlkidx = nth(1n, sc);
@@ -4236,6 +4243,8 @@ export function xaAirOptLFn(fn0: unknown): unknown {
   const cr = xaAirOptLCoalesceBlks(head(dr), 0n, al_len(head(dr)), null, null);
   if ((al_truthy(srChg) ||
     al_truthy(tail(tr)) ||
+    al_truthy(tail(sp)) ||
+    al_truthy(tail(tr0)) ||
     al_truthy(scChg) ||
     al_truthy(nth(1n, gv)) ||
     al_truthy(tail(tr1)) ||
