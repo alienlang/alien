@@ -244,7 +244,7 @@
 (def xar-t11-prepare (forms (lang str))
   (let ((norms (xar-user-norms forms)))
     (bind (ui un) (xar-num-type-uses forms)
-      (let ((out (xar-t11-num-pass (xar-t11-desugar forms lang) lang)))
+      (let ((out (xar-t15-prepare (xar-t11-num-pass (xar-t11-desugar forms lang) lang) lang)))
         (values out (put (put (put (put (map) "norms" norms) "ui" ui) "un" un) "helpers" (xar-t11-helper-uses out (map))))))))
 
 ;; Set of checked-helper stems (`int_add`, `num_from`, ...) called anywhere in the prepared forms,
@@ -695,6 +695,7 @@
 ;; compound, or user type).
 (def xar-is-type-expr-ctx-p (ty stbl tpset mod-ctx)
   (cond
+    ((or (xar-t15-record-p ty) (xar-t15-projection-trait ty stbl)) t)
     ((xar-t12-sym-lit-p ty) t)
     ((xar-t12-refine-p ty stbl mod-ctx) t)
     ((symbolp ty)
@@ -1133,6 +1134,8 @@
 (def xar-render-type-in (ty0 lang kw env stbl)
   (let ((ty (xar-canon-or-nil-ty ty0)))
     (cond
+      ((xar-t15-record-p ty) (xar-t15-render-record ty lang kw env stbl nil))
+      ((xar-t15-projection-trait ty stbl) (xar-t15-render-projection ty lang kw env stbl))
       ((xar-t12-sym-lit-p ty) (xar-t12-sym-union-str (list (xar-t12-sym-lit-name ty)) lang))
       ((xar-t12-refine-p ty stbl (xar-env-to-mod-ctx env))
        (xar-t12-refine-decorate
@@ -2010,7 +2013,8 @@
            (s1 (if (null syn)
                  s0
                  (put s0 "__synth_defs" (xar-rev-set-add syn (map-get-or s0 "__synth_defs" (map)))))))
-      (xar-prescan-trait-methods tkey mod-pfx (xar-trait-methods f) s1 nil))))
+      (xar-prescan-trait-methods tkey mod-pfx (xar-trait-methods f)
+        (xar-t15-register-projections f tkey s1) nil))))
 
 ;; Add every string of a list to a set map, the shape `__synth_defs` keeps its names in.
 (def- xar-rev-set-add (xs m)
@@ -2366,7 +2370,7 @@
                                   (is-eff (and hc (not (xar-cap-spec-pure-p cs)))))
                              (bind (nsx njt nsp npm nio)
                                  (xar-prescan-expr-loop all-e sx jt sp pm io)
-                               (xar-prescan-top-loop-mod rem (fx+ df 1) st (if is-eff (fx+ ef 1) ef) nsx njt nsp npm nio stbl cases mod-ctx mod-pfx)))))))))
+                               (xar-prescan-top-loop-mod rem (fx+ df 1) st (if is-eff (fx+ ef 1) ef) nsx njt nsp npm nio (xar-t15-register-record-return f rty stbl) cases mod-ctx mod-pfx)))))))))
                 ((and (equal hn "type") (pairp (cdr f)) (pairp (cddr f)))
                  (xar-prescan-top-loop-mod rem df st ef sx jt sp pm io stbl cases mod-ctx mod-pfx))
                 ((or (equal hn "defstruct") (equal hn "struct") (equal hn "data"))
