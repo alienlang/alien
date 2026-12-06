@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 172 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -600,13 +600,15 @@ export function xanT12ImplicitRetEns(ty: unknown): unknown {
 }
 
 /**
- * Term kinds the kernel compares structurally must never distinguish a closed singleton symbol union from the
- * symbol kind it refines: the membership refinement lives in the path hypotheses, never in a term's runtime
- * kind, so a symbol literal and a union-typed variable stay congruent.
+ * Term kinds the kernel compares structurally must never distinguish a closed singleton symbol union or refined
+ * ADT type argument from the runtime kind it refines: the refinement lives in path hypotheses, never in a term's
+ * runtime kind, so refined and unrefined values stay congruent in the SMT term table.
  */
 export function xanT12TermKindView(k: unknown): unknown {
   if (al_truthy(xanT12SymsetKP(k))) {
     return sym("sym");
+  } else if (al_truthy(xanT12RefKP(k))) {
+    return xanT12TermKindView(head(tail(k)));
   } else if ((!pairp(k))) {
     return k;
   } else {
@@ -1479,34 +1481,89 @@ export function xanT12TypeRefine(ty: unknown, normAmap: unknown): unknown {
   }
 }
 
-/** Does a raw type expression mention a refined alias anywhere at all? */
-export function xanT12MentionsRefineLoop(stk: unknown, normAmap: unknown): unknown {
+/** Same as `xan-t12-type-refine`, respecting bound type parameters in `tp-set` so a type parameter shadows an alias. */
+export function xanT12TypeRefineIn(ty: unknown, normAmap: unknown, tpSet: unknown): unknown {
+  if ((symbolp(ty) && (!(tpSet === null)) && tpSet.has(ty))) {
+    return null;
+  } else {
+    return xanT12TypeRefine(ty, normAmap);
+  }
+}
+
+/** Does a raw type expression mention a refined alias anywhere at all (skipping bound type parameters in `tp-set`)? */
+export function xanT12MentionsRefineLoop(stk: unknown, normAmap: unknown, tpSet: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else {
     const e = head(stk);
     const rem = tail(stk);
-    if ((symbolp(e) && (!(xanT12TypeRefine(e, normAmap) === null)))) {
+    if ((symbolp(e) && (!(xanT12TypeRefineIn(e, normAmap, tpSet) === null)))) {
       return true;
     } else if (pairp(e)) {
-      return xanT12MentionsRefineLoop(cons(head(e), cons(tail(e), rem)), normAmap);
+      return xanT12MentionsRefineLoop(cons(head(e), cons(tail(e), rem)), normAmap, tpSet);
     } else {
-      return xanT12MentionsRefineLoop(rem, normAmap);
+      return xanT12MentionsRefineLoop(rem, normAmap, tpSet);
     }
   }
 }
 
-/** The refinement a nullable `(? Alias)` type expression carries, or nil when `ty` is not one. */
-export function xanT12OptTypeRefine(ty: unknown, normAmap: unknown): unknown {
+/**
+ * True when every argument of a parameterized ADT type expression is either a bare refined alias or completely free
+ * of refined aliases, so only direct generic-ADT arguments that the verifier discharges are admitted.
+ */
+export function xanT12DataRefArgsOkP(args: unknown, normAmap: unknown, tpSet: unknown): unknown {
+  if ((args === null)) {
+    return true;
+  } else if ((!pairp(args))) {
+    return null;
+  } else if (((!(xanT12TypeRefineIn(head(args), normAmap, tpSet) === null)) ||
+    (!(al_truthy(xanT12MentionsRefineLoop([head(args)], normAmap, tpSet)))))) {
+    return xanT12DataRefArgsOkP(tail(args), normAmap, tpSet);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when `ty` is a top-level application of a declared parameterized `data` type whose arguments are each either
+ * a bare refined alias or refinement-free, so constructors prove and match binders assume those predicates.
+ */
+export function xanT12DataRefAppP(ty: unknown, tmap: unknown, normAmap: unknown, tpSet: unknown): unknown {
+  return (
+    pairp(ty)
+      ? (
+        al_truthy(xanProperListP(ty))
+          ? (
+            symbolp(head(ty))
+              ? (
+                al_truthy(xanTmapDataP(tmap, head(ty)))
+                  ? ((xanTmapArity(tmap, head(ty)) > 0n) ? xanT12DataRefArgsOkP(tail(ty), normAmap, tpSet) : null)
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** The refinement a nullable `(? Alias)` type expression carries, skipping bound type parameters in `tp-set`. */
+export function xanT12OptTypeRefineIn(ty: unknown, normAmap: unknown, tpSet: unknown): unknown {
   if ((pairp(ty) &&
     al_truthy(xanProperListP(ty)) &&
     (xanProperListLen(ty) === 2n) &&
     symbolp(head(ty)) &&
     al_equal(stringDowncase(al_str(head(ty))), "?"))) {
-    return xanT12TypeRefine(head(tail(ty)), normAmap);
+    return xanT12TypeRefineIn(head(tail(ty)), normAmap, tpSet);
   } else {
     return null;
   }
+}
+
+/** Wrapper preserving the 2-argument signature for callers without `tp-set`. */
+export function xanT12OptTypeRefine(ty: unknown, normAmap: unknown): unknown {
+  return xanT12OptTypeRefineIn(ty, normAmap, null);
 }
 
 /** Wrap instantiated refinement predicates in a null guard `(or (null subj) ...)` for nullable `(? Alias)`. */
@@ -1521,19 +1578,25 @@ export function xanT12OptWrapFacts(fs: unknown, subj: unknown): unknown {
 }
 
 /**
- * A refined alias is admitted where the caller discharges its predicate: the whole type (or nullable `(? Alias)`)
- * of a parameter or of a def return type. Anywhere else the predicate would be silently dropped, so it fails closed.
+ * A refined alias is admitted only where the caller discharges its predicate: the whole type (or nullable
+ * `(? Alias)`) of a parameter or def return type, or a direct type argument of a top-level parameterized `data`
+ * type there. Anywhere else the predicate would be erased, so it fails closed.
  */
-export function xanT12CheckRefinePos(ty: unknown, normAmap: unknown, ctx: unknown, allowTop: unknown): unknown {
+export function xanT12CheckRefinePosIn(ty: unknown, tmap: unknown, normAmap: unknown, tpSet: unknown, ctx: unknown, allowTop: unknown): unknown {
   const top = (
     al_truthy(allowTop)
       ? (
-        al_bool((!(xanT12TypeRefine(ty, normAmap) === null))) ||
-        al_bool((!(xanT12OptTypeRefine(ty, normAmap) === null)))
+        (!(xanT12TypeRefineIn(ty, normAmap, tpSet) === null))
+          ? true
+          : (
+            (!(xanT12OptTypeRefineIn(ty, normAmap, tpSet) === null))
+              ? true
+              : xanT12DataRefAppP(ty, tmap, normAmap, tpSet)
+          )
       )
       : null
   );
-  if ((al_truthy(top) || (!(al_truthy(xanT12MentionsRefineLoop([ty], normAmap)))))) {
+  if ((al_truthy(top) || (!(al_truthy(xanT12MentionsRefineLoop([ty], normAmap, tpSet)))))) {
     return cons(true, ty);
   } else {
     return cons(
@@ -1543,11 +1606,58 @@ export function xanT12CheckRefinePos(ty: unknown, normAmap: unknown, ctx: unknow
   }
 }
 
+/** Wrapper preserving the 4-argument signature for callers without `tmap` or `tp-set`. */
+export function xanT12CheckRefinePos(ty: unknown, normAmap: unknown, ctx: unknown, allowTop: unknown): unknown {
+  return xanT12CheckRefinePosIn(ty, null, normAmap, null, ctx, allowTop);
+}
+
+/**
+ * Expand one direct argument of a top-level generic `data` type, preserving a bare refined alias as an internal
+ * `(__xan_ref base binder pred ...)` node so its invariant survives alias expansion into the ADT kind.
+ */
+export function xanT12ExpandDataArg(arg: unknown, normAmap: unknown, tpSet: unknown): unknown {
+  const ref = xanT12TypeRefineIn(arg, normAmap, tpSet);
+  if ((ref === null)) {
+    return xanExpandType(arg, normAmap, tpSet);
+  } else {
+    const base = al_at(normAmap.get(arg), 1n);
+    return cons(true, cons(sym("__xan_ref"), cons(base, cons(al_at(ref, 0n), al_at(ref, 1n)))));
+  }
+}
+
+/** Expand all direct arguments of a top-level generic `data` type while preserving bare refined aliases. */
+export function xanT12ExpandDataArgs(args: unknown, normAmap: unknown, tpSet: unknown, acc: unknown): unknown {
+  if ((args === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    return xanLetOk(
+      (ea(xanT12ExpandDataArg(head(args), normAmap, tpSet)))(),
+      xanT12ExpandDataArgs(tail(args), normAmap, tpSet, cons(ea, acc))
+    );
+  }
+}
+
+/**
+ * Expand aliases in a type expression, preserving bare refined aliases placed directly in top-level generic `data`
+ * arguments when `allow-top` is true so constructors and match binders can track and discharge their invariants.
+ */
+export function xanT12ExpandType(ty: unknown, tmap: unknown, normAmap: unknown, tpSet: unknown, allowTop: unknown): unknown {
+  if ((al_truthy(allowTop) && al_truthy(xanT12DataRefAppP(ty, tmap, normAmap, tpSet)))) {
+    return xanLetOk(
+      (eargs(xanT12ExpandDataArgs(tail(ty), normAmap, tpSet, null)))(),
+      cons(true, cons(head(ty), eargs))
+    );
+  } else {
+    return xanExpandType(ty, normAmap, tpSet);
+  }
+}
+
 /**
  * Collect the implicit requires a function's refined parameter types contribute (including nullable `(? Alias)`),
- * reading the RAW parameter specs so the alias name, and therefore its predicate, is visible before alias expansion.
+ * reading the RAW parameter specs so the alias name, and therefore its predicate, is still visible before alias
+ * expansion while respecting bound type parameters in `tp-set`.
  */
-export function xanT12RefineParamFacts(ps: unknown, normAmap: unknown, ctx: unknown, acc: unknown): unknown {
+export function xanT12RefineParamFactsIn(ps: unknown, normAmap: unknown, tpSet: unknown, ctx: unknown, acc: unknown): unknown {
   if ((!pairp(ps))) {
     return cons(true, reverse(acc));
   } else {
@@ -1558,34 +1668,39 @@ export function xanT12RefineParamFacts(ps: unknown, normAmap: unknown, ctx: unkn
       al_truthy(xanProperListP(p)) &&
       (xanProperListLen(p) >= 2n) &&
       al_truthy(xanNameSymP(head(p))))) {
-      const ref = xanT12TypeRefine(head(tail(p)), normAmap);
-      const oref = xanT12OptTypeRefine(head(tail(p)), normAmap);
+      const ref = xanT12TypeRefineIn(head(tail(p)), normAmap, tpSet);
+      const oref = xanT12OptTypeRefineIn(head(tail(p)), normAmap, tpSet);
       if ((!(ref === null))) {
         return xanLetOk(
           (fs(xanT12RefineFacts(ref, head(p), ctx, null)))(),
-          xanT12RefineParamFacts(tail(ps), normAmap, ctx, xanRevAppend(fs, acc))
+          xanT12RefineParamFactsIn(tail(ps), normAmap, tpSet, ctx, xanRevAppend(fs, acc))
         );
       } else if ((!(oref === null))) {
         return xanLetOk(
           (fs(xanT12RefineFacts(oref, head(p), ctx, null)))(),
-          xanT12RefineParamFacts(tail(ps), normAmap, ctx, xanRevAppend(xanT12OptWrapFacts(fs, head(p)), acc))
+          xanT12RefineParamFactsIn(tail(ps), normAmap, tpSet, ctx, xanRevAppend(xanT12OptWrapFacts(fs, head(p)), acc))
         );
       } else {
-        return xanT12RefineParamFacts(tail(ps), normAmap, ctx, acc);
+        return xanT12RefineParamFactsIn(tail(ps), normAmap, tpSet, ctx, acc);
       }
     } else {
-      return xanT12RefineParamFacts(tail(ps), normAmap, ctx, acc);
+      return xanT12RefineParamFactsIn(tail(ps), normAmap, tpSet, ctx, acc);
     }
   }
 }
 
+/** Wrapper preserving the 4-argument signature for callers without `tp-set`. */
+export function xanT12RefineParamFacts(ps: unknown, normAmap: unknown, ctx: unknown, acc: unknown): unknown {
+  return xanT12RefineParamFactsIn(ps, normAmap, null, ctx, acc);
+}
+
 /**
- * The implicit ensures a refined def return type (or nullable `(? Alias)`) contributes, so the result is PROVEN
- * to satisfy the predicate instead of being assumed to.
+ * The implicit ensures a refined def return type (or nullable `(? Alias)`) contributes, skipping bound type
+ * parameters in `tp-set`, so the result is PROVEN to satisfy the predicate instead of being assumed to.
  */
-export function xanT12RefineRetEns(ty: unknown, normAmap: unknown, ctx: unknown): unknown {
-  const ref = xanT12TypeRefine(ty, normAmap);
-  const oref = xanT12OptTypeRefine(ty, normAmap);
+export function xanT12RefineRetEnsIn(ty: unknown, normAmap: unknown, tpSet: unknown, ctx: unknown): unknown {
+  const ref = xanT12TypeRefineIn(ty, normAmap, tpSet);
+  const oref = xanT12OptTypeRefineIn(ty, normAmap, tpSet);
   if ((!(ref === null))) {
     return xanT12RefineFacts(ref, sym("result"), ctx, null);
   } else if ((!(oref === null))) {
@@ -1596,6 +1711,11 @@ export function xanT12RefineRetEns(ty: unknown, normAmap: unknown, ctx: unknown)
   } else {
     return cons(true, null);
   }
+}
+
+/** Wrapper preserving the 3-argument signature for callers without `tp-set`. */
+export function xanT12RefineRetEns(ty: unknown, normAmap: unknown, ctx: unknown): unknown {
+  return xanT12RefineRetEnsIn(ty, normAmap, null, ctx);
 }
 
 /**
@@ -1647,32 +1767,37 @@ export function xanT12MkRefinedField(base: unknown, binder: unknown, preds: unkn
 
 /**
  * Resolve a struct or ADT field type, keeping any refinement attached so the constructor can PROVE it and the
- * accessor may ASSUME it. Refined aliases, nullable `(? Alias)`, and inline `(Base binder pred ...)` are admitted.
+ * accessor or match binder may ASSUME it. Refined aliases, nullable `(? Alias)`, and inline `(Base binder pred ...)`
+ * are admitted; bound type parameters in `tp-set` always shadow same-named aliases.
  */
 export function xanT12ResolveFieldType(fty: unknown, tmap: unknown, normAmap: unknown, tpSet: unknown, ctx: unknown): unknown {
-  const ref = xanT12TypeRefine(fty, normAmap);
-  const oref = xanT12OptTypeRefine(fty, normAmap);
-  if ((!(ref === null))) {
-    return xanT12MkRefinedField(al_at(normAmap.get(fty), 1n), al_at(ref, 0n), al_at(ref, 1n), tmap, normAmap, tpSet, ctx);
-  } else if ((!(oref === null))) {
-    return xanT12MkRefinedField([sym("?"), al_at(normAmap.get(head(tail(fty))), 1n)], al_at(oref, 0n), xanT12OptWrapFacts(al_at(oref, 1n), al_at(oref, 0n)), tmap, normAmap, tpSet, ctx);
-  } else if (al_truthy(xanT12RefineShapeP(fty, tmap))) {
-    if ((!(xanT12TypeRefine(head(fty), normAmap) === null))) {
-      return cons(
-        null,
-        ("Inline refined field in " + ctx + " may not refine another refinement alias; name the chained refinement with (type ...)")
-      );
+  if ((symbolp(fty) && (!(tpSet === null)) && tpSet.has(fty))) {
+    return cons(true, fty);
+  } else {
+    const ref = xanT12TypeRefineIn(fty, normAmap, tpSet);
+    const oref = xanT12OptTypeRefineIn(fty, normAmap, tpSet);
+    if ((!(ref === null))) {
+      return xanT12MkRefinedField(al_at(normAmap.get(fty), 1n), al_at(ref, 0n), al_at(ref, 1n), tmap, normAmap, tpSet, ctx);
+    } else if ((!(oref === null))) {
+      return xanT12MkRefinedField([sym("?"), al_at(normAmap.get(head(tail(fty))), 1n)], al_at(oref, 0n), xanT12OptWrapFacts(al_at(oref, 1n), al_at(oref, 0n)), tmap, normAmap, tpSet, ctx);
+    } else if (al_truthy(xanT12RefineShapeP(fty, tmap))) {
+      if ((!(xanT12TypeRefineIn(head(fty), normAmap, tpSet) === null))) {
+        return cons(
+          null,
+          ("Inline refined field in " + ctx + " may not refine another refinement alias; name the chained refinement with (type ...)")
+        );
+      } else {
+        return xanLetOk(
+          (base(xanResolveTypeExpr(head(fty), tmap, normAmap, tpSet, tpSet, ctx)))(),
+          xanT12MkRefinedField(base, head(tail(fty)), tail(tail(fty)), tmap, normAmap, tpSet, ctx)
+        );
+      }
     } else {
       return xanLetOk(
-        (base(xanResolveTypeExpr(head(fty), tmap, normAmap, tpSet, tpSet, ctx)))(),
-        xanT12MkRefinedField(base, head(tail(fty)), tail(tail(fty)), tmap, normAmap, tpSet, ctx)
+        (ef(xanResolveTypeExpr(fty, tmap, normAmap, tpSet, tpSet, ctx)))(),
+        cons(true, xanT12WrapSymsetField(ef))
       );
     }
-  } else {
-    return xanLetOk(
-      (ef(xanResolveTypeExpr(fty, tmap, normAmap, tpSet, tpSet, ctx)))(),
-      cons(true, xanT12WrapSymsetField(ef))
-    );
   }
 }
 
@@ -1710,17 +1835,112 @@ export function xanT12FtyBase(fty: unknown): unknown {
   }
 }
 
+/** True for the internal refined type-argument kind `(ref base-k binder pred1 ...)` carried inside generic ADT kinds. */
+export function xanT12RefKP(k: unknown): unknown {
+  return (pairp(k) && (al_eq(head(k), sym("ref")) && (pairp(tail(k)) && pairp(tail(tail(k))))));
+}
+
+/** Base semantic kind underlying a refined type-argument kind `(ref base-k binder pred1 ...)`. */
+export function xanT12RefKBase(k: unknown): unknown {
+  return head(tail(k));
+}
+
+/** Refinement `(vec binder preds)` carried by a refined type-argument kind. */
+export function xanT12RefKRef(k: unknown): unknown {
+  return [head(tail(tail(k))), tail(tail(tail(k)))];
+}
+
 /**
- * Prove the field invariants a constructor's or updater's arguments must satisfy. The field binder is the
- * predicate's only free name, so the argument term is bound to it directly and no substitution can capture.
+ * Build a canonical refined type-argument kind, alpha-normalizing the binder to `__xan_refv` when capture-free so
+ * plain aliases over the same refinement share one structural kind.
  */
-export function xanT12ProveFieldInvs(fspecs: unknown, aids: unknown, aks: unknown, st: unknown, genv: unknown, ctx: unknown): unknown {
+export function xanT12RefKMake(baseK: unknown, binder: unknown, preds: unknown): unknown {
+  if (((!(al_eq(binder, sym("__xan_refv")))) &&
+    al_truthy(xanT12PredMentionsLoop(preds, sym("__xan_refv"))))) {
+    return cons(sym("ref"), cons(baseK, cons(binder, preds)));
+  } else {
+    return cons(
+      sym("ref"),
+      cons(baseK, cons(sym("__xan_refv"), xanT12SubstPredList(preds, binder, sym("__xan_refv"), null)))
+    );
+  }
+}
+
+/** True when a semantic kind is or contains any refined type-argument kind `(ref ...)`. */
+export function xanT12KindHasRefP(k: unknown): unknown {
+  if (al_truthy(xanT12RefKP(k))) {
+    return true;
+  } else if ((!pairp(k))) {
+    return null;
+  } else {
+    return al_or(xanT12KindHasRefP(head(k)), () => xanT12KindHasRefP(tail(k)));
+  }
+}
+
+/** True when any kind in a list is or contains a refined type-argument kind `(ref ...)`. */
+export function xanT12KindsHaveRefP(ks: unknown): unknown {
+  if ((ks === null)) {
+    return null;
+  } else if (al_truthy(xanT12KindHasRefP(head(ks)))) {
+    return true;
+  } else {
+    return xanT12KindsHaveRefP(tail(ks));
+  }
+}
+
+/** True when any ADT type-argument kind carries a refinement or closed singleton symbol union invariant. */
+export function xanT12ArgsHaveInvP(ks: unknown): unknown {
+  if ((ks === null)) {
+    return null;
+  } else if ((al_truthy(xanT12RefKP(head(ks))) || al_truthy(xanT12SymsetKP(head(ks))))) {
+    return true;
+  } else {
+    return xanT12ArgsHaveInvP(tail(ks));
+  }
+}
+
+/**
+ * Extract the `(vec binder preds)` invariant a field carries, from its own `(__xan_ref ...)` wrapper or from a bare
+ * generic type parameter bound in `tp-bind` to a refined `(ref ...)` or closed `(symset ...)` kind.
+ */
+export function xanT12FieldRef(fty: unknown, tpBind: unknown): unknown {
+  const own = xanT12FtyRef(fty);
+  if ((!(own === null))) {
+    return own;
+  } else if ((symbolp(fty) && (!(tpBind === null)) && tpBind.has(fty))) {
+    const k = tpBind.get(fty);
+    if (al_truthy(xanT12RefKP(k))) {
+      return xanT12RefKRef(k);
+    } else if (al_truthy(xanT12SymsetKP(k))) {
+      return [sym("__xan_symv"), [xanT12SymsetFact(sym("__xan_symv"), tail(k))]];
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Collect per-field refinements for every `(name . type)` spec under `tp-bind` (used by constructor retyping). */
+export function xanT12FieldRefs(fspecs: unknown, tpBind: unknown, acc: unknown): unknown {
+  if ((fspecs === null)) {
+    return reverse(acc);
+  } else {
+    return xanT12FieldRefs(tail(fspecs), tpBind, cons(xanT12FieldRef(tail(head(fspecs)), tpBind), acc));
+  }
+}
+
+/**
+ * Prove the field invariants a constructor's or updater's arguments must satisfy, including invariants coming from
+ * refined or closed-symbol-union type arguments bound in `tp-bind`.
+ */
+export function xanT12ProveFieldInvsIn(fspecs: unknown, tpBind: unknown, aids: unknown, aks: unknown, st: unknown, genv: unknown, ctx: unknown): unknown {
   if (((fspecs === null) || (aids === null) || (aks === null))) {
     return cons(true, st);
   } else {
-    const ref = xanT12FtyRef(tail(head(fspecs)));
+    const ref = xanT12FieldRef(tail(head(fspecs)), tpBind);
     if ((ref === null)) {
-      return xanT12ProveFieldInvs(tail(fspecs), tail(aids), tail(aks), st, genv, ctx);
+      return xanT12ProveFieldInvsIn(tail(fspecs), tpBind, tail(aids), tail(aks), st, genv, ctx);
     } else {
       return xanLetOk(
         (s1(
@@ -1732,7 +1952,41 @@ export function xanT12ProveFieldInvs(fspecs: unknown, aids: unknown, aks: unknow
             ("field invariant of " + ctx)
           )
         ))(),
-        xanT12ProveFieldInvs(tail(fspecs), tail(aids), tail(aks), xanStEvRestore(s1, st), genv, ctx)
+        xanT12ProveFieldInvsIn(tail(fspecs), tpBind, tail(aids), tail(aks), xanStEvRestore(s1, st), genv, ctx)
+      );
+    }
+  }
+}
+
+/** Prove declared field invariants on monomorphic struct/updater arguments (no generic `tp-bind`). */
+export function xanT12ProveFieldInvs(fspecs: unknown, aids: unknown, aks: unknown, st: unknown, genv: unknown, ctx: unknown): unknown {
+  return xanT12ProveFieldInvsIn(fspecs, null, aids, aks, st, genv, ctx);
+}
+
+/**
+ * Prove closed-symbol-union membership at a polymorphic call site whose instantiated parameter kind is a `symset`,
+ * so an unvalidated value cannot enter a recursive generic callee without establishing membership.
+ */
+export function xanT12ProveSymsetArgs(aids: unknown, aks: unknown, pkinds: unknown, st: unknown, genv: unknown, fname: unknown): unknown {
+  if (((aids === null) || (aks === null) || (pkinds === null))) {
+    return cons(true, st);
+  } else {
+    const pk = head(pkinds);
+    if ((!al_truthy(xanT12SymsetKP(pk)))) {
+      return xanT12ProveSymsetArgs(tail(aids), tail(aks), tail(pkinds), st, genv, fname);
+    } else {
+      const f = xanT12SymsetFact(sym("__xan_symv"), tail(pk));
+      return xanLetOk(
+        (s1(
+          xanVcProvePredsOnSt(
+            [f],
+            mapPut(new Map(), sym("__xan_symv"), cons(head(aids), head(aks))),
+            xanStEvOff(st),
+            genv,
+            ("requires of " + al_str(fname))
+          )
+        ))(),
+        xanT12ProveSymsetArgs(tail(aids), tail(aks), tail(pkinds), xanStEvRestore(s1, st), genv, fname)
       );
     }
   }
@@ -1759,6 +2013,87 @@ export function xanT12AccessorSts(fty: unknown, gid: unknown, rk: unknown, st: u
       cons(true, xanStEvRestoreList(sts, st, null))
     );
   }
+}
+
+/** Assume one field refinement `(vec binder preds)` on term `fid` across every state in `sts`, enforcing the branch cap. */
+export function xanT12AssumeRefOnSts(ref: unknown, fid: unknown, fk: unknown, sts: unknown, genv: unknown, acc: unknown): unknown {
+  if ((sts === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    const s = head(sts);
+    return xanLetOk(
+      (ns(
+        xanVcAssumePreds(
+          al_at(ref, 1n),
+          mapPut(new Map(), al_at(ref, 0n), cons(fid, xanStripUtd(fk))),
+          [xanStEvOff(s)],
+          genv
+        )
+      ))(),
+      (() => {
+        const nacc = xanRevAppend(xanStEvRestoreList(ns, s, null), acc);
+        if ((xanProperListLen(nacc) > 128n)) {
+          return cons(null, "Verification failed: branch explosion limit (128) exceeded");
+        } else {
+          return xanT12AssumeRefOnSts(ref, fid, fk, tail(sts), genv, nacc);
+        }
+      })()
+    );
+  }
+}
+
+/**
+ * Assume every non-wildcard matched ADT variant field's declared invariant (and closed symbol-union membership) on the
+ * unpacked field term IDs `fids`, mirroring `xan-t12-accessor-sts` for `match` binders on validated ADT values.
+ */
+export function xanT12MatchFieldInvs(pats: unknown, fspecs: unknown, tpBind: unknown, fids: unknown, fks: unknown, sts: unknown, genv: unknown): unknown {
+  if ((sts === null)) {
+    return cons(true, null);
+  } else if (((pats === null) || (fspecs === null) || (fids === null) || (fks === null))) {
+    return cons(true, sts);
+  } else if (al_eq(head(pats), sym("_"))) {
+    return xanT12MatchFieldInvs(tail(pats), tail(fspecs), tpBind, tail(fids), tail(fks), sts, genv);
+  } else {
+    const ref = xanT12FieldRef(tail(head(fspecs)), tpBind);
+    if ((ref === null)) {
+      return xanT12MatchFieldInvs(tail(pats), tail(fspecs), tpBind, tail(fids), tail(fks), sts, genv);
+    } else {
+      return xanLetOk(
+        (sts1(xanT12AssumeRefOnSts(ref, head(fids), head(fks), sts, genv, null)))(),
+        xanT12MatchFieldInvs(tail(pats), tail(fspecs), tpBind, tail(fids), tail(fks), sts1, genv)
+      );
+    }
+  }
+}
+
+/**
+ * Record an `utd-arg` path fact for every unvalidated constructor argument so nested `match` patterns on a freshly
+ * constructed wrapper never launder an unvalidated inner ADT value into a trusted field invariant.
+ */
+export function xanT12AddUtdFacts(st: unknown, aids: unknown, aks: unknown): unknown {
+  if (((aids === null) || (aks === null))) {
+    return st;
+  } else if (al_truthy(xanUtdP(head(aks)))) {
+    return xanT12AddUtdFacts(xanStAddEvFact(st, sym("utd-arg"), [head(aids)]), tail(aids), tail(aks));
+  } else {
+    return xanT12AddUtdFacts(st, tail(aids), tail(aks));
+  }
+}
+
+/** Scan an event log for an `utd-arg` fact tagging term ID `tid`. */
+export function xanT12EvUtdArgLoop(tid: unknown, evs: unknown): unknown {
+  if ((evs === null)) {
+    return null;
+  } else if ((al_eq(al_at(head(evs), 0n), sym("utd-arg")) && (head(al_at(head(evs), 1n)) === tid))) {
+    return true;
+  } else {
+    return xanT12EvUtdArgLoop(tid, tail(evs));
+  }
+}
+
+/** True when term `tid` was passed as an unvalidated constructor argument on this path. */
+export function xanT12EvUtdArgP(tid: unknown, st: unknown): unknown {
+  return xanT12EvUtdArgLoop(tid, xanStEvs(st));
 }
 
 /** True when any field spec of a struct or ADT variant carries a refinement invariant. */
@@ -1794,69 +2129,376 @@ export function xanT12KindHasInvP(k: unknown, smap: unknown, dmap: unknown): unk
   } else if ((al_eq(head(kk), sym("struct")) && (!(smap === null)) && smap.has(head(tail(kk))))) {
     return xanT12FspecsRefinedP(al_at(smap.get(head(tail(kk))), 1n));
   } else if ((al_eq(head(kk), sym("data")) && (!(dmap === null)) && dmap.has(head(tail(kk))))) {
-    return xanT12VariantsRefinedP(al_at(dmap.get(head(tail(kk))), 1n));
+    return al_or(
+      xanT12VariantsRefinedP(al_at(dmap.get(head(tail(kk))), 1n)),
+      () => xanT12ArgsHaveInvP(tail(tail(kk)))
+    );
   } else {
     return null;
   }
 }
 
-/** Does a call head construct or functionally update a value whose type declares a field invariant? */
-export function xanT12InvCtorP(hd: unknown, sopmap: unknown, vmap: unknown): unknown {
+/** True when any argument type expression in `args` is a refined wrapper or closed singleton symbol union. */
+export function xanT12TyArgsHaveInvP(args: unknown): unknown {
+  if ((!pairp(args))) {
+    return null;
+  } else if (((!(xanT12FtyRef(head(args)) === null)) || al_truthy(xanT12ClosedSymsetTypeP(head(args))))) {
+    return true;
+  } else {
+    return xanT12TyArgsHaveInvP(tail(args));
+  }
+}
+
+/** Record every generic ADT name in `ty` that is instantiated with a refined or closed-symbol-union type argument. */
+export function xanT12TyCollectInvAdts(ty: unknown, dmap: unknown, acc: unknown): unknown {
+  if ((pairp(ty) &&
+    al_truthy(xanProperListP(ty)) &&
+    symbolp(head(ty)) &&
+    (!(dmap === null)) &&
+    dmap.has(head(ty)) &&
+    al_truthy(xanT12TyArgsHaveInvP(tail(ty))))) {
+    return mapPut(acc, head(ty), true);
+  } else {
+    return acc;
+  }
+}
+
+/** Scan a list of signature types for generic ADTs instantiated with refined or closed-symbol-union type arguments. */
+export function xanT12TysCollectInvAdts(tys: unknown, dmap: unknown, acc: unknown): unknown {
+  if ((tys === null)) {
+    return acc;
+  } else {
+    return xanT12TysCollectInvAdts(tail(tys), dmap, xanT12TyCollectInvAdts(head(tys), dmap, acc));
+  }
+}
+
+/** Scan a list of `(name . type)` field specs for generic ADTs instantiated with refined or closed-symbol-union args. */
+export function xanT12FspecsCollectInvAdts(fspecs: unknown, dmap: unknown, acc: unknown): unknown {
+  if ((fspecs === null)) {
+    return acc;
+  } else {
+    return xanT12FspecsCollectInvAdts(tail(fspecs), dmap, xanT12TyCollectInvAdts(xanT12FtyBase(tail(head(fspecs))), dmap, acc));
+  }
+}
+
+/** Scan all struct declarations in `smap` for fields instantiating a generic ADT with invariants. */
+export function xanT12SmapCollectInvAdts(snames: unknown, smap: unknown, dmap: unknown, acc: unknown): unknown {
+  if ((snames === null)) {
+    return acc;
+  } else {
+    const srec = smap.get(head(snames));
+    return xanT12SmapCollectInvAdts(tail(snames), smap, dmap, ((srec === null) ? acc : xanT12FspecsCollectInvAdts(al_at(srec, 1n), dmap, acc)));
+  }
+}
+
+/** Scan all variant field lists of one ADT for fields instantiating a generic ADT with invariants. */
+export function xanT12VarsCollectInvAdts(vs: unknown, dmap: unknown, acc: unknown): unknown {
+  if ((vs === null)) {
+    return acc;
+  } else {
+    return xanT12VarsCollectInvAdts(tail(vs), dmap, xanT12FspecsCollectInvAdts(tail(head(vs)), dmap, acc));
+  }
+}
+
+/** Scan all `data` declarations in `dmap` for variant fields instantiating a generic ADT with invariants. */
+export function xanT12DmapCollectInvAdts(dnames: unknown, dmap: unknown, acc: unknown): unknown {
+  if ((dnames === null)) {
+    return acc;
+  } else {
+    const drec = dmap.get(head(dnames));
+    return xanT12DmapCollectInvAdts(tail(dnames), dmap, ((drec === null) ? acc : xanT12VarsCollectInvAdts(al_at(drec, 1n), dmap, acc)));
+  }
+}
+
+/**
+ * Collect every generic ADT name whose signature or struct/ADT field uses a refined or closed-symbol-union type
+ * argument anywhere in the program, so effectful bodies cannot construct unchecked instances of those generic ADTs.
+ */
+export function xanT12CollectInvAdts(defuns: unknown, smap: unknown, dmap: unknown, acc: unknown): unknown {
+  const a0 = ((smap === null) ? acc : xanT12SmapCollectInvAdts(mapKeys(smap), smap, dmap, acc));
+  const a1 = ((dmap === null) ? a0 : xanT12DmapCollectInvAdts(mapKeys(dmap), dmap, a0));
+  return xanT12DefunsCollectInvAdts(defuns, dmap, a1);
+}
+
+/** Collect generic ADTs instantiated with invariants across every defun's parameter and return types. */
+export function xanT12DefunsCollectInvAdts(defuns: unknown, dmap: unknown, acc: unknown): unknown {
+  if ((defuns === null)) {
+    return acc;
+  } else {
+    const d = head(defuns);
+    const __th_1 = acc;
+    const __th_2 = xanT12TysCollectInvAdts(al_at(d, 2n), dmap, __th_1);
+    const __th_3 = xanT12TyCollectInvAdts(al_at(d, 3n), dmap, __th_2);
+    return xanT12DefunsCollectInvAdts(tail(defuns), dmap, __th_3);
+  }
+}
+
+/** Does a call head construct or functionally update a value whose type carries a declared or instantiated invariant? */
+export function xanT12InvCtorP(hd: unknown, sopmap: unknown, vmap: unknown, invAdts: unknown): unknown {
   if (((!(sopmap === null)) && sopmap.has(hd))) {
     const d = sopmap.get(hd);
     return (
       (al_eq(al_at(d, 0n), sym("make")) || al_eq(al_at(d, 0n), sym("with")))
-        ? xanT12FspecsRefinedP(al_at(al_at(d, 2n), 1n))
+        ? al_or(
+          xanT12FspecsRefinedP(al_at(al_at(d, 2n), 1n)),
+          () => (al_bool((!(invAdts === null))) && al_bool(invAdts.has(al_at(d, 1n))))
+        )
         : null
     );
   } else if (((!(vmap === null)) && vmap.has(hd))) {
-    return xanT12FspecsRefinedP(al_at(vmap.get(hd), 2n));
+    const vrec = vmap.get(hd);
+    return al_or(
+      xanT12FspecsRefinedP(al_at(vrec, 2n)),
+      () => (al_bool((!(invAdts === null))) && al_bool(invAdts.has(al_at(vrec, 0n))))
+    );
   } else {
     return null;
   }
 }
 
 /**
- * Walk an effectful body for a construction the pure kernel never checks. An effectful body raises no proof
- * obligations at all, so a field invariant built there would be ASSUMED later by every accessor without ever
- * having been established: SPEC feature #6 requires every other forging path to fail closed, and this is one.
+ * True when any parameter kind in `ks` carries an invariant: a closed symbol union, a refined kind, or a struct or
+ * ADT kind that carries one through its declaration or type arguments (`inv-set` from `xan-t14-inv-types`).
  */
-export function xanT12WalkEffCtors(stk: unknown, sopmap: unknown, vmap: unknown, fname: unknown): unknown {
-  if ((stk === null)) {
+export function xanT12ParamsHaveInvP(ks: unknown, invSet: unknown): unknown {
+  return xanT14KindInvInP(ks, invSet);
+}
+
+/**
+ * Collect every typed pure function in `tsigs` whose entry assumes a precondition or invariant-bearing generic ADT
+ * parameter, since a non-pure or effect-polymorphic body raises no proof obligations to discharge it.
+ */
+export function xanT12CollectInvFnsLoop(names: unknown, tsigs: unknown, invSet: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const nm = head(names);
+    const sig = tsigs.get(nm);
+    const hasInv = (
+      (!(sig === null))
+        ? ((!(al_at(sig, 3n) === null)) ? true : xanT12ParamsHaveInvP(al_at(sig, 1n), invSet))
+        : null
+    );
+    return xanT12CollectInvFnsLoop(tail(names), tsigs, invSet, (al_truthy(hasInv) ? mapPut(acc, nm, true) : acc));
+  }
+}
+
+/**
+ * Map every pure function requiring caller-discharged preconditions or invariant-carrying args to `t`; when any
+ * declared type carries an invariant, the raw positional writes `vec-set` and `put` join the set, since an
+ * effectful body could forge a payload with them.
+ */
+export function xanT12CollectInvFns(tsigs: unknown, invSet: unknown): unknown {
+  const fns = (
+    (tsigs === null)
+      ? new Map()
+      : xanT12CollectInvFnsLoop(mapKeys(tsigs), tsigs, invSet, new Map())
+  );
+  if ((al_len(invSet) === 0n)) {
+    return fns;
+  } else {
+    return mapPut(mapPut(fns, sym("vec-set"), true), sym("put"), true);
+  }
+}
+
+/** Extract parameter variable names from a lambda parameter list (bare, typed, refined, or `&rest`). */
+export function xanT12EffLamPnames(ps: unknown, acc: unknown): unknown {
+  if ((!pairp(ps))) {
+    return acc;
+  } else if ((symbolp(head(ps)) && al_truthy(xanRestKwP(head(ps))))) {
+    return xanT12EffLamPnames(tail(ps), acc);
+  } else if (al_truthy(xanNameSymP(head(ps)))) {
+    return xanT12EffLamPnames(tail(ps), mapPut(acc, head(ps), true));
+  } else if ((pairp(head(ps)) && al_truthy(xanNameSymP(head(head(ps)))))) {
+    return xanT12EffLamPnames(tail(ps), mapPut(acc, head(head(ps)), true));
+  } else {
+    return xanT12EffLamPnames(tail(ps), acc);
+  }
+}
+
+/** Skip optional `-> RetType` and `(!eff)` annotations at the head of a lambda body list. */
+export function xanT12EffLamBody(rest: unknown): unknown {
+  const r1 = (
+    (pairp(rest) && al_truthy(xanArrowSymP(head(rest))) && pairp(tail(rest)))
+      ? tail(tail(rest))
+      : rest
+  );
+  const r2 = ((pairp(r1) && al_truthy(xanCapFormP(head(r1))) && pairp(tail(r1))) ? tail(r1) : r1);
+  return r2;
+}
+
+/** Walk a list of expressions inside a non-pure body under lexical binder set `bnd`. */
+export function xanT12WalkEffList(xs: unknown, bnd: unknown, sopmap: unknown, vmap: unknown, invAdts: unknown, invFns: unknown, fname: unknown): unknown {
+  if ((!pairp(xs))) {
     return cons(true, null);
   } else {
-    const e = head(stk);
-    const rem = tail(stk);
-    if (((!pairp(e)) || (!al_truthy(xanProperListP(e))))) {
-      return xanT12WalkEffCtors(rem, sopmap, vmap, fname);
-    } else if (al_eq(head(e), sym("quote"))) {
-      return xanT12WalkEffCtors(rem, sopmap, vmap, fname);
-    } else if ((symbolp(head(e)) && al_truthy(xanT12InvCtorP(head(e), sopmap, vmap)))) {
-      return cons(
-        null,
-        ("Effectful function '" + al_str(fname) + "' builds a value with '" + al_str(head(e)) + "', whose type declares a field invariant: an effectful body raises no proof" + " obligations, so nothing could establish it (construct the value in a pure function)")
-      );
+    return xanLetOk(
+      (_r(xanT12WalkEffExpr(head(xs), bnd, sopmap, vmap, invAdts, invFns, fname)))(),
+      xanT12WalkEffList(tail(xs), bnd, sopmap, vmap, invAdts, invFns, fname)
+    );
+  }
+}
+
+/** Walk `let`/`let*`/`par-let` binding RHSes (skipping type annotations) and return the extended binder map. */
+export function xanT12WalkEffBinds(bs: unknown, bnd: unknown, curBnd: unknown, seqP: unknown, sopmap: unknown, vmap: unknown, invAdts: unknown, invFns: unknown, fname: unknown): unknown {
+  if ((!pairp(bs))) {
+    return cons(true, curBnd);
+  } else {
+    const b = head(bs);
+    if ((!(pairp(b) && al_truthy(xanProperListP(b)) && (xanProperListLen(b) >= 2n)))) {
+      return xanT12WalkEffBinds(tail(bs), bnd, curBnd, seqP, sopmap, vmap, invAdts, invFns, fname);
     } else {
-      return xanT12WalkEffCtors(xanAppendFast(e, rem), sopmap, vmap, fname);
+      const lp = ((xanProperListLen(b) === 2n) ? xanLetLhsParts(head(b)) : null);
+      const vnm = ((!(lp === null)) ? head(lp) : (al_truthy(xanNameSymP(head(b))) ? head(b) : null));
+      const rhs = xanT12LastOf(b);
+      const evalBnd = (al_truthy(seqP) ? curBnd : bnd);
+      return xanLetOk(
+        (_r(xanT12WalkEffExpr(rhs, evalBnd, sopmap, vmap, invAdts, invFns, fname)))(),
+        xanT12WalkEffBinds(tail(bs), bnd, ((vnm === null) ? curBnd : mapPut(curBnd, vnm, true)), seqP, sopmap, vmap, invAdts, invFns, fname)
+      );
     }
   }
 }
 
-/** Program-wide guard: a declared field invariant may only be established where the kernel checks it. */
-export function xanT12CheckEffCtors(defuns: unknown, sopmap: unknown, vmap: unknown): unknown {
+/** Walk `match` clauses in a non-pure body, skipping constructor heads in patterns while checking guards and bodies. */
+export function xanT12WalkEffMatch(cls: unknown, bnd: unknown, sopmap: unknown, vmap: unknown, invAdts: unknown, invFns: unknown, fname: unknown): unknown {
+  if ((!pairp(cls))) {
+    return cons(true, null);
+  } else {
+    const sr = xanSplitMatchClause(head(cls));
+    if ((al_at(sr, 0n) === null)) {
+      return xanT12WalkEffMatch(tail(cls), bnd, sopmap, vmap, invAdts, invFns, fname);
+    } else {
+      const pvars = xanPatVarList(al_at(sr, 1n), vmap, null);
+      const bnd1 = xanModBindSyms(pvars, bnd);
+      return xanLetOk(
+        (_g(
+          (
+            al_truthy(al_at(sr, 2n))
+              ? xanT12WalkEffExpr(al_at(sr, 3n), bnd1, sopmap, vmap, invAdts, invFns, fname)
+              : cons(true, null)
+          )
+        ))(_b(xanT12WalkEffList(al_at(sr, 4n), bnd1, sopmap, vmap, invAdts, invFns, fname))),
+        xanT12WalkEffMatch(tail(cls), bnd, sopmap, vmap, invAdts, invFns, fname)
+      );
+    }
+  }
+}
+
+/** Walk `case` clauses in a non-pure body, skipping literal datum key lists and checking clause bodies. */
+export function xanT12WalkEffCase(cls: unknown, bnd: unknown, sopmap: unknown, vmap: unknown, invAdts: unknown, invFns: unknown, fname: unknown): unknown {
+  if ((!pairp(cls))) {
+    return cons(true, null);
+  } else {
+    const cl = head(cls);
+    return xanLetOk(
+      (_b(
+        (
+          pairp(cl)
+            ? xanT12WalkEffList(tail(cl), bnd, sopmap, vmap, invAdts, invFns, fname)
+            : cons(true, null)
+        )
+      ))(),
+      xanT12WalkEffCase(tail(cls), bnd, sopmap, vmap, invAdts, invFns, fname)
+    );
+  }
+}
+
+/**
+ * Walk one expression in a non-pure or effect-polymorphic body, rejecting any unshadowed reference (direct call,
+ * `funcall`, `apply`, `#'`, `pmap-vec`, or value use) to an invariant constructor/maker/updater or to a pure
+ * function whose preconditions or refined generic-ADT parameters cannot be discharged in a non-pure body.
+ */
+export function xanT12WalkEffExpr(e: unknown, bnd: unknown, sopmap: unknown, vmap: unknown, invAdts: unknown, invFns: unknown, fname: unknown): unknown {
+  if (symbolp(e)) {
+    if (((!(bnd === null)) && bnd.has(e))) {
+      return cons(true, null);
+    } else if (al_truthy(xanT12InvCtorP(e, sopmap, vmap, invAdts))) {
+      return cons(
+        null,
+        ("Effectful function '" + al_str(fname) + "' builds or references '" + al_str(e) + "', whose type declares a field invariant: an effectful body raises no proof" + " obligations, so nothing could establish it (construct the value in a pure function)")
+      );
+    } else if (((al_eq(e, sym("vec-set")) || al_eq(e, sym("put"))) && (!(invFns === null)) && invFns.has(e))) {
+      return cons(
+        null,
+        ("Effectful function '" + al_str(fname) + "' uses '" + al_str(e) + "' in a program whose declared types" + " carry field invariants: a raw positional write could forge such a payload (fail closed)")
+      );
+    } else if (((!(invFns === null)) && invFns.has(e))) {
+      return cons(
+        null,
+        ("Effectful function '" + al_str(fname) + "' calls or references '" + al_str(e) + "', whose precondition or refined parameter invariant cannot be discharged in a" + " non-pure body (call it from a pure function)")
+      );
+    } else {
+      return cons(true, null);
+    }
+  } else if (((!pairp(e)) || (!al_truthy(xanProperListP(e))))) {
+    return cons(true, null);
+  } else if (al_eq(head(e), sym("quote"))) {
+    return cons(true, null);
+  } else if ((symbolp(head(e)) &&
+    (al_eq(head(e), sym("let")) || al_eq(head(e), sym("let*")) || al_eq(head(e), sym("par-let"))) &&
+    (xanProperListLen(e) >= 2n) &&
+    al_truthy(xanProperListP(head(tail(e)))))) {
+    return xanLetOk(
+      (bnd1(xanT12WalkEffBinds(head(tail(e)), bnd, bnd, al_eq(head(e), sym("let*")), sopmap, vmap, invAdts, invFns, fname)))(),
+      xanT12WalkEffList(tail(tail(e)), bnd1, sopmap, vmap, invAdts, invFns, fname)
+    );
+  } else if ((symbolp(head(e)) &&
+    (al_eq(head(e), sym("bind")) || al_eq(head(e), sym("mv-let"))) &&
+    (xanProperListLen(e) >= 4n) &&
+    al_truthy(xanProperListP(head(tail(e)))))) {
+    return xanLetOk(
+      (_p(xanT12WalkEffExpr(nth(2n, e), bnd, sopmap, vmap, invAdts, invFns, fname)))(),
+      xanT12WalkEffList(tail(tail(tail(e))), xanT12EffLamPnames(head(tail(e)), bnd), sopmap, vmap, invAdts, invFns, fname)
+    );
+  } else if ((symbolp(head(e)) &&
+    al_eq(head(e), sym("lambda")) &&
+    (xanProperListLen(e) >= 3n) &&
+    al_truthy(xanProperListP(head(tail(e)))))) {
+    return xanT12WalkEffList(xanT12EffLamBody(tail(tail(e))), xanT12EffLamPnames(head(tail(e)), bnd), sopmap, vmap, invAdts, invFns, fname);
+  } else if ((symbolp(head(e)) && al_eq(head(e), sym("match")) && (xanProperListLen(e) >= 2n))) {
+    return xanLetOk(
+      (_s(xanT12WalkEffExpr(head(tail(e)), bnd, sopmap, vmap, invAdts, invFns, fname)))(),
+      xanT12WalkEffMatch(tail(tail(e)), bnd, sopmap, vmap, invAdts, invFns, fname)
+    );
+  } else if ((symbolp(head(e)) && al_eq(head(e), sym("case")) && (xanProperListLen(e) >= 2n))) {
+    return xanLetOk(
+      (_s(xanT12WalkEffExpr(head(tail(e)), bnd, sopmap, vmap, invAdts, invFns, fname)))(),
+      xanT12WalkEffCase(tail(tail(e)), bnd, sopmap, vmap, invAdts, invFns, fname)
+    );
+  } else if ((symbolp(head(e)) && al_eq(head(e), sym("the")) && (xanProperListLen(e) === 3n))) {
+    return xanT12WalkEffExpr(nth(2n, e), bnd, sopmap, vmap, invAdts, invFns, fname);
+  } else {
+    return xanT12WalkEffList(e, bnd, sopmap, vmap, invAdts, invFns, fname);
+  }
+}
+
+/** Walk all non-pure defuns rejecting unchecked invariant constructions and calls into invariant-assuming pure defs. */
+export function xanT12CheckEffCtorsLoop(defuns: unknown, sopmap: unknown, vmap: unknown, invAdts: unknown, invFns: unknown): unknown {
   if ((defuns === null)) {
     return cons(true, null);
   } else {
     const d = head(defuns);
     if (al_eq(al_at(d, 4n), sym("pure"))) {
-      return xanT12CheckEffCtors(tail(defuns), sopmap, vmap);
+      return xanT12CheckEffCtorsLoop(tail(defuns), sopmap, vmap, invAdts, invFns);
     } else {
       return xanLetOk(
-        (_r(xanT12WalkEffCtors(al_at(d, 9n), sopmap, vmap, al_at(d, 0n))))(),
-        xanT12CheckEffCtors(tail(defuns), sopmap, vmap)
+        (_r(xanT12WalkEffList(al_at(d, 9n), xanModBindSyms(al_at(d, 1n), new Map()), sopmap, vmap, invAdts, invFns, al_at(d, 0n))))(),
+        xanT12CheckEffCtorsLoop(tail(defuns), sopmap, vmap, invAdts, invFns)
       );
     }
   }
+}
+
+/** Program-wide guard: a declared or instantiated invariant may only be established or consumed where the kernel checks it. */
+export function xanT12CheckEffCtorsIn(defuns: unknown, sopmap: unknown, vmap: unknown, smap: unknown, dmap: unknown, tsigs: unknown): unknown {
+  const invSet = xanT14InvTypes(smap, dmap);
+  return xanT12CheckEffCtorsLoop(defuns, sopmap, vmap, xanT12CollectInvAdts(defuns, smap, dmap, invSet), xanT12CollectInvFns(tsigs, invSet));
+}
+
+/** Wrapper preserving the 3-argument signature for callers without `smap`, `dmap`, or `tsigs`. */
+export function xanT12CheckEffCtors(defuns: unknown, sopmap: unknown, vmap: unknown): unknown {
+  return xanT12CheckEffCtorsLoop(defuns, sopmap, vmap, new Map(), new Map());
 }
 
 /** Does a raw alias target mention any refinement alias name anywhere inside it? */
@@ -1914,5 +2556,178 @@ export function xanT12BadBinderP(b: unknown, tmap: unknown, amap: unknown, own: 
       )
       : null
   );
+}
+
+/**
+ * True when a field type expression stores an invariant: a refinement or closed symbol union at any depth, or a
+ * mention of a struct or ADT name already known to carry one.
+ */
+export function xanT14TyInvP(stk: unknown, invSet: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const ty = head(stk);
+    if ((!(xanT12FtyRef(ty) === null))) {
+      return true;
+    } else if (al_truthy(xanT12ClosedSymsetTypeP(ty))) {
+      return true;
+    } else if (symbolp(ty)) {
+      if (((!(ty === null)) && invSet.has(ty))) {
+        return true;
+      } else {
+        return xanT14TyInvP(tail(stk), invSet);
+      }
+    } else if ((pairp(ty) && al_truthy(xanProperListP(ty)) && (!(al_eq(head(ty), sym("quote")))))) {
+      return xanT14TyInvP(xanRevAppend(ty, tail(stk)), invSet);
+    } else {
+      return xanT14TyInvP(tail(stk), invSet);
+    }
+  }
+}
+
+/** Field type expressions of every variant of one ADT record. */
+export function xanT14VariantFtys(vs: unknown, acc: unknown): unknown {
+  if ((!pairp(vs))) {
+    return acc;
+  } else {
+    return xanT14VariantFtys(tail(vs), xanT14FspecFtys(tail(head(vs)), acc));
+  }
+}
+
+/** Field type expressions of a `(name . type)` field-spec list. */
+export function xanT14FspecFtys(fs: unknown, acc: unknown): unknown {
+  if ((!pairp(fs))) {
+    return acc;
+  } else {
+    return xanT14FspecFtys(tail(fs), cons(tail(head(fs)), acc));
+  }
+}
+
+/** One fixpoint round: adds every struct or ADT name whose fields carry an invariant; returns (changed . set). */
+export function xanT14InvRound(names: unknown, smap: unknown, dmap: unknown, set_2: unknown, changed: unknown): unknown {
+  if ((names === null)) {
+    return cons(changed, set_2);
+  } else {
+    const nm = head(names);
+    const ftys = (((!(smap === null)) && smap.has(nm)) ? xanT14FspecFtys(al_at(smap.get(nm), 1n), null) : (((!(dmap === null)) && dmap.has(nm)) ? xanT14VariantFtys(al_at(dmap.get(nm), 1n), null) : null));
+    if ((set_2.has(nm) || (!(al_truthy(xanT14TyInvP(ftys, set_2)))))) {
+      return xanT14InvRound(tail(names), smap, dmap, set_2, changed);
+    } else {
+      return xanT14InvRound(tail(names), smap, dmap, mapPut(set_2, nm, true), true);
+    }
+  }
+}
+
+/** Iterates the round until no name is added; bounded by the number of declarations. */
+export function xanT14InvFix(names: unknown, smap: unknown, dmap: unknown, set_2: unknown, fuel: unknown): unknown {
+  const r = xanT14InvRound(names, smap, dmap, set_2, null);
+  if (((head(r) === null) || (fuel <= 0n))) {
+    return tail(r);
+  } else {
+    return xanT14InvFix(names, smap, dmap, tail(r), al_wrap((fuel - 1n)));
+  }
+}
+
+/**
+ * Every declared struct or ADT whose values carry a field invariant directly or through a nested field, so an
+ * unchecked value of that type could break an invariant some `match` binder or accessor assumes.
+ */
+export function xanT14InvTypes(smap: unknown, dmap: unknown): unknown {
+  const names = xanRevAppend(((smap === null) ? null : mapKeys(smap)), ((dmap === null) ? null : mapKeys(dmap)));
+  return xanT14InvFix(names, smap, dmap, new Map(), al_wrap((1n + xanProperListLen(names))));
+}
+
+/**
+ * True when a semantic kind carries an invariant anywhere: a refined or closed-union kind, or a struct or ADT kind
+ * whose declaration (or any type argument) carries one.
+ */
+export function xanT14KindInvInP(stk: unknown, invSet: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const k = xanStripUtd(head(stk));
+    if ((al_truthy(xanT12RefKP(k)) || al_truthy(xanT12SymsetKP(k)))) {
+      return true;
+    } else if ((!(pairp(k) && al_truthy(xanProperListP(k))))) {
+      return xanT14KindInvInP(tail(stk), invSet);
+    } else if (((al_eq(head(k), sym("struct")) || al_eq(head(k), sym("data"))) &&
+      pairp(tail(k)) &&
+      invSet.has(head(tail(k))))) {
+      return true;
+    } else {
+      return xanT14KindInvInP(xanRevAppend(tail(k), tail(stk)), invSet);
+    }
+  }
+}
+
+/**
+ * True when a parameter or field slot stores a struct or ADT whose invariant the receiver assumes; a bare refined or
+ * closed-union slot is excluded, since its `requires` is proved at every call site, and container elements stay
+ * unvalidated in the receiver anyway.
+ */
+export function xanT14SlotInvP(k: unknown, invSet: unknown): unknown {
+  const kk = xanStripUtd(k);
+  if ((!pairp(kk))) {
+    return null;
+  } else if (((al_eq(head(kk), sym("struct")) || al_eq(head(kk), sym("data"))) && pairp(tail(kk)))) {
+    return (invSet.has(head(tail(kk))) ? true : xanT14KindInvInP(tail(tail(kk)), invSet));
+  } else if (al_eq(head(kk), sym("opt"))) {
+    return xanT14SlotInvP(tail(kk), invSet);
+  } else if ((al_eq(head(kk), sym("union")) || al_eq(head(kk), sym("tuple")))) {
+    return xanT14SlotsInvP(tail(kk), invSet);
+  } else {
+    return null;
+  }
+}
+
+/** True when any kind in a member list is an invariant-carrying slot. */
+export function xanT14SlotsInvP(ks: unknown, invSet: unknown): unknown {
+  if ((!pairp(ks))) {
+    return null;
+  } else if (al_truthy(xanT14SlotInvP(head(ks), invSet))) {
+    return true;
+  } else {
+    return xanT14SlotsInvP(tail(ks), invSet);
+  }
+}
+
+/** True when term `tid` is a `match` binder whose field invariant was assumed from a validated scrutinee. */
+export function xanT14EvInvOkP(tid: unknown, evs: unknown): unknown {
+  if ((evs === null)) {
+    return null;
+  } else if ((al_eq(al_at(head(evs), 0n), sym("inv-ok")) && (head(al_at(head(evs), 1n)) === tid))) {
+    return true;
+  } else {
+    return xanT14EvInvOkP(tid, tail(evs));
+  }
+}
+
+/**
+ * Rejects an unvalidated argument for a slot that stores an invariant-carrying struct or ADT, unless the argument is
+ * a `match` binder of a validated scrutinee: the receiver would otherwise assume the invariant of a value nothing
+ * checked, laundering a forged payload into a trusted one.
+ */
+export function xanT14UtdInvArgs(aks: unknown, aids: unknown, st: unknown, pkinds: unknown, smap: unknown, dmap: unknown, what: unknown): unknown {
+  if ((!al_truthy(xanAnyUtdP(aks)))) {
+    return cons(true, null);
+  } else {
+    return xanT14UtdInvLoop(aks, aids, xanStEvs(st), pkinds, xanT14InvTypes(smap, dmap), what);
+  }
+}
+
+/** Walks argument kinds against slot kinds for `xan-t14-utd-inv-args`. */
+export function xanT14UtdInvLoop(aks: unknown, aids: unknown, evs: unknown, pkinds: unknown, invSet: unknown, what: unknown): unknown {
+  if (((aks === null) || (pkinds === null) || (aids === null))) {
+    return cons(true, null);
+  } else if ((al_truthy(xanUtdP(head(aks))) &&
+    al_truthy(xanT14SlotInvP(head(pkinds), invSet)) &&
+    (!(al_truthy(xanT14EvInvOkP(head(aids), evs)))))) {
+    return cons(
+      null,
+      ("Verification error: unvalidated argument passed to " + what + " where the slot type carries a field invariant nothing checked (fail closed)")
+    );
+  } else {
+    return xanT14UtdInvLoop(tail(aks), tail(aids), evs, tail(pkinds), invSet, what);
+  }
 }
 

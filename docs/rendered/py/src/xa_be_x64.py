@@ -711,7 +711,6 @@ def xa_be_x64_rt_fixed_arity_b_lo(rt_name, c5):
             al_equal(rt_name, "rt_b_f64_eq") or
             al_equal(rt_name, "rt_b_f64_vec_ref") or
             al_equal(rt_name, "rt_b_f64_vec_dot") or
-            al_equal(rt_name, "rt_b_f64_vec_dot_u") or
             al_equal(rt_name, "rt_b_f64_vec_add") or
             al_equal(rt_name, "rt_b_f64_vec_mul") or
             al_equal(rt_name, "rt_b_f64_vec_scale") or
@@ -737,7 +736,6 @@ def xa_be_x64_rt_fixed_arity_b_lo(rt_name, c5):
             al_equal(rt_name, "rt_b_f64_vec_from_list") or
             al_equal(rt_name, "rt_b_f64_vec_len") or
             al_equal(rt_name, "rt_b_f64_vec_sum") or
-            al_equal(rt_name, "rt_b_f64_vec_sum_u") or
             al_equal(rt_name, "rt_b_f32_vec_from_list") or
             al_equal(rt_name, "rt_b_f32_vec_len") or
             al_equal(rt_name, "rt_b_f32_vec_sum")):

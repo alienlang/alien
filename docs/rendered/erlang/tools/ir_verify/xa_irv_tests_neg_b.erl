@@ -8336,26 +8336,6 @@ xav_air_neg_group_38() ->
             [1, 4, 5],
             [19, 5],
             [21]
-        ),
-        xav_amir_neg(
-            "air-mir-neg-r16-ror64-count-64",
-            "xfn_r16r_675",
-            0,
-            true,
-            [0, "xfn_r16r_675"],
-            [1, 0, 7],
-            [183, 0, 64],
-            [21]
-        ),
-        xav_amir_neg(
-            "air-mir-neg-r16-win64-probe-op182",
-            "xfn_r16r_676",
-            0,
-            true,
-            [0, "xfn_r16r_676"],
-            [1, 0, 7],
-            [182, 0, 33],
-            [21]
         )
     ].
 

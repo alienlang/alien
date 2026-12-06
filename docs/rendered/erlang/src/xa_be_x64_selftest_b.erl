@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 39 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 36 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/0, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0]).
+-export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/0, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0]).
 
 %% Emit nil-fill (tagged 7) for all M counted GC slots [rbp-16 .. rbp-8*(M+1)] in one non-allocating block.
 xa_be_x64_tramp_nil_slots(Idx, M, Acc) ->
@@ -1831,78 +1831,6 @@ xa_be_x64_peep_ctz_selftest() ->
         false -> error("x64 selftest: non-zero bsf/bsr cmove peephole regression")
     end.
 
-%% AIR-L module for the 64-bit rotate idiom selftests (shared shape on both backends): three rotates (or, xor, add
-%% combines, both half orders) and seven near misses (counts not summing to 64, a half with a second use, two
-%% sources, an arithmetic shift, 32-bit operands, and BigInt `imm-i` counts past the fixnum range in either half,
-%% Neon 98cef53d MEDIUM-1) that must keep their shifts.
-xa_be_x64_rot_selftest_src() ->
-    "(air-module rot_mod\n     (func rot_p1 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr x (i 33)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_p2 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (b i64) (l.shr x (i 1)))\n         (= (a i64) (l.shl x (i 63)))\n         (= (d i64) (l.xor b a))\n         (ret d)))\n     (func rot_p3 ((x i64) (y i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64) (y i64))\n         (= (a i64) (l.shl x (i 7)))\n         (= (b i64) (l.shr x (i 57)))\n         (= (d i64) (l.add b a))\n         (= (e i64) (l.mul d y))\n         (ret e)))\n     (func rot_n1 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr x (i 32)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_n2 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr x (i 33)))\n         (= (d i64) (l.or a b))\n         (= (e i64) (l.add d a))\n         (ret e)))\n     (func rot_n3 ((x i64) (y i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64) (y i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr y (i 33)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_n4 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.sar x (i 33)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_n5 ((x i32)) -> (i32)\n       (attrs (effects) (caps))\n       (block entry ((x i32))\n         (= (a i32) (l.shl x (i 31)))\n         (= (b i32) (l.shr x (i 1)))\n         (= (d i32) (l.or a b))\n         (ret d)))\n     (func rot_n6 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 4611686018427387904)))\n         (= (b i64) (l.shr x (i 33)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_n7 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr x (i -9223372036854775808)))\n         (= (d i64) (l.or a b))\n         (ret d))))".
-
-%% Counts of the 64-bit rotates `(183 r k)` in an x86-64 IR list, in order.
-% local
-xa_be_x64_st_ror64_cnts(Ir, Acc) ->
-    case (Ir =:= nil orelse Ir =:= []) of
-        true -> lists:reverse(Acc);
-        false -> case (al_pairp(al_car(Ir)) andalso (al_car(al_car(Ir)) =:= 183)) of
-            true -> xa_be_x64_st_ror64_cnts(al_cdr(Ir), al_cons(al_nth(2, al_car(Ir)), Acc));
-            false -> xa_be_x64_st_ror64_cnts(al_cdr(Ir), Acc)
-        end
-    end.
-
-%% The rotate idiom lowers to one `ror r64, 64-k` with no shift left over (full and fast RA), and every near miss
-%% keeps its shifts and gets no rotate. Op 183 sizes and encodes identically with the Win64 and tc-r15 (Android
-%% x86-64) object options, where op 182 is the 8-byte page-probe pseudo-op (Neon 98cef53d CRITICAL-1).
-xa_be_x64_rotate_selftest() ->
-    Pr = xa_air_parse_str(xa_be_x64_rot_selftest_src()),
-    Full = case al_truthy(al_car(Pr)) of
-        true -> xa_be_x64_compile_mod(al_cdr(Pr), #{}, xa_cmod_new(), nil);
-        false -> xa_air_err("rot parse")
-    end,
-    Fast = case al_truthy(al_car(Pr)) of
-        true -> xa_be_x64_compile_mod(al_cdr(Pr), #{}, xa_cmod_new(), true);
-        false -> xa_air_err("rot parse")
-    end,
-    Fi = case al_truthy(xa_air_err_p(Full)) of
-        true -> nil;
-        false -> al_nth(0, al_cdr(Full))
-    end,
-    Ai = case al_truthy(xa_air_err_p(Fast)) of
-        true -> nil;
-        false -> al_nth(0, al_cdr(Fast))
-    end,
-    R9 = [183, 9, 33],
-    case ((not al_truthy(xa_air_err_p(Full))) andalso
-        (not al_truthy(xa_air_err_p(Fast))) andalso
-        (xa_be_x64_st_ror64_cnts(al_nth(0, Fi), nil) =:= [33]) andalso
-        (xa_be_x64_st_ror64_cnts(al_nth(1, Fi), nil) =:= [1]) andalso
-        (xa_be_x64_st_ror64_cnts(al_nth(2, Fi), nil) =:= [57]) andalso
-        (xa_be_x64_st_ror64_cnts(al_nth(0, Ai), nil) =:= [33]) andalso
-        (xa_be_x64_st_ror64_cnts(al_nth(2, Ai), nil) =:= [57]) andalso
-        (not al_truthy(xa_be_x64_st_has_op_p(al_nth(0, Fi), 34))) andalso
-        (not al_truthy(xa_be_x64_st_has_op_p(al_nth(0, Fi), 35))) andalso
-        (not al_truthy(xa_be_x64_st_has_op_p(al_nth(1, Fi), 34))) andalso
-        (not al_truthy(xa_be_x64_st_has_op_p(al_nth(1, Fi), 35))) andalso
-        al_null(xa_be_x64_st_ror64_cnts(al_nth(3, Fi), nil)) andalso
-        al_truthy(xa_be_x64_st_has_op_p(al_nth(3, Fi), 35)) andalso
-        al_null(xa_be_x64_st_ror64_cnts(al_nth(4, Fi), nil)) andalso
-        al_truthy(xa_be_x64_st_has_op_p(al_nth(4, Fi), 35)) andalso
-        al_null(xa_be_x64_st_ror64_cnts(al_nth(5, Fi), nil)) andalso
-        al_truthy(xa_be_x64_st_has_op_p(al_nth(5, Fi), 35)) andalso
-        al_null(xa_be_x64_st_ror64_cnts(al_nth(6, Fi), nil)) andalso
-        al_truthy(xa_be_x64_st_has_op_p(al_nth(6, Fi), 36)) andalso
-        al_null(xa_be_x64_st_ror64_cnts(al_nth(7, Fi), nil)) andalso
-        al_null(xa_be_x64_st_ror64_cnts(al_nth(8, Fi), nil)) andalso
-        al_null(xa_be_x64_st_ror64_cnts(al_nth(9, Fi), nil)) andalso
-        al_null(xa_be_x64_st_ror64_cnts(al_nth(8, Ai), nil)) andalso
-        al_null(xa_be_x64_st_ror64_cnts(al_nth(9, Ai), nil)) andalso
-        (xa_inst_size(R9, 0) =:= 4) andalso
-        (xa_inst_size_opts(R9, 0, true) =:= 4) andalso
-        (xa_enc_inst_raw_opts(R9, 0, #{}, nil, true, true) =:= xa_enc_ror64_raw(9, 33, nil)) andalso
-        (xa_enc_inst_raw_opts(R9, 0, #{}, nil, nil, true) =:= xa_enc_inst_raw(R9, 0, #{}, nil))) of
-        true -> true;
-        false -> error("x64 selftest: 64-bit rotate idiom (ror r64) regression")
-    end.
-
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -1942,8 +1870,4 @@ al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.
-
-al_null(nil) -> true;
-al_null([]) -> true;
-al_null(_) -> false.
 

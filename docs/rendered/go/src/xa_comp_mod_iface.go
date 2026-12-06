@@ -2726,7 +2726,7 @@ func xaLeanInstChecks(ins any, va any, tbl any, acc any) any {
 		return xaLeanPushRegreg(op, nth(1, ins), nth(1, ins), acc)
 	case 20:
 		return xaLeanPushAluimm(20, 0, nth(1, ins), acc)
-	case 34, 35, 36, 137, 183:
+	case 34, 35, 36, 137:
 		return xaLeanPushShiftimm(op, nth(1, ins), nth(2, ins), acc)
 	case 40:
 		return xaLeanPushSib(40, nth(1, ins), nth(2, ins), nth(3, ins), 0, xaIdxDisp(ins), acc)

@@ -1070,7 +1070,7 @@ func xaBeX64PeepTrimAccLbl(acc any, lbl any) any {
 func xaBeX64PeepSingleGprDefP(op any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 183, 138, 139, 141, 143, 148:
+	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 148:
 		return true
 	default:
 		return nil
@@ -2551,7 +2551,7 @@ func xaBeX64PeepRunExTailB(ins any, op any, r1 any, refM any, safeSlotMin any, h
 				alCons(ins, acc),
 			)
 		}
-	case 23, 24, 29, 30, 34, 35, 36, 37, 57, 58, 61, 62, 67, 69, 78, 137, 183, 138, 139, 163:
+	case 23, 24, 29, 30, 34, 35, 36, 37, 57, 58, 61, 62, 67, 69, 78, 137, 138, 139, 163:
 		d := alHead(alTail(ins))
 		cm1 := func() any { if (copyM == nil) { return nil }; return xaBeX64PeepAlDelCopy(d, copyM, nil) }()
 		am1 := func() any { if (andM == nil) { return nil }; return xaBeX64PeepAlDelAnd(d, andM, nil) }()

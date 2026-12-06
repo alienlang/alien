@@ -260,6 +260,8 @@ pub fn xan_type_mentions_future_p(ty: Val, smap: Val, dmap: Val, visited: Val) -
         let s = string_downcase(hd.to_string());
         if (s == "future") {
             true
+        } else if (al_eq(hd, sym("__xan_ref")) && (xan_proper_list_len(ty) >= 4)) {
+            xan_type_mentions_future_p(head(tail(ty)), smap, dmap, visited)
         } else if ((al_eq(hd, sym("__xan_nom")) || (s == "struct")) &&
             (xan_proper_list_len(ty) == 2) &&
             symbolp(head(tail(ty)))) {
@@ -474,7 +476,7 @@ pub fn xan_type_expr_p_in(expr: Val, tmap: Val, tparams: Val, ep_set: Val, intar
             }
         } else if ((!tmap.is_none()) && tmap.contains_key(hd) && (xan_tmap_arity(tmap, hd) > 0)) {
             if (n == xan_tmap_arity(tmap, hd)) {
-                xan_type_args_p(args, xan_tmap_epflags(tmap, hd), tmap, tparams, ep_set, allow_nom)
+                xan_type_args_p(args, xan_tmap_epflags(tmap, hd), tmap, tparams, ep_set, allow_nom, (if intarg.is_none() { xan_tmap_data_p(tmap, hd) } else { None }))
             } else {
                 None
             }
@@ -487,21 +489,25 @@ pub fn xan_type_expr_p_in(expr: Val, tmap: Val, tparams: Val, ep_set: Val, intar
 }
 
 /// Validate the arguments of a declared parameterized type, checking effect binder positions as effects
-/// (an in-scope !e, a concrete capability, a capability list, or nil for pure) and all others as types.
-pub fn xan_type_args_p(args: Val, flags: Val, tmap: Val, tparams: Val, ep_set: Val, allow_nom: Val) -> Val {
+/// (an in-scope !e, a concrete capability, a capability list, or nil for pure), admitting closed singleton symbol
+/// unions directly as top-level `data` type arguments when `allow-data-arg` is true, and all others as nested types.
+pub fn xan_type_args_p(args: Val, flags: Val, tmap: Val, tparams: Val, ep_set: Val, allow_nom: Val, allow_data_arg: Val) -> Val {
     if args.is_none() {
         true
     } else if (!pairp(args)) {
         None
     } else if (pairp(flags) && al_truthy(&(head(flags)))) {
         if al_truthy(&(xan_valid_fn_eff_p(head(args), ep_set))) {
-            xan_type_args_p(tail(args), tail(flags), tmap, tparams, ep_set, allow_nom)
+            xan_type_args_p(tail(args), tail(flags), tmap, tparams, ep_set, allow_nom, allow_data_arg)
         } else {
             None
         }
     } else {
-        if al_truthy(&(xan_type_expr_p_in(head(args), tmap, tparams, ep_set, true, allow_nom, None))) {
-            xan_type_args_p(tail(args), (if pairp(flags) { tail(flags) } else { None }), tmap, tparams, ep_set, allow_nom)
+        if al_truthy(&(al_or(
+                (if al_truthy(&(allow_data_arg)) { xan_t12_closed_symset_type_p(head(args)) } else { None }),
+                || xan_type_expr_p_in(head(args), tmap, tparams, ep_set, true, allow_nom, None)
+            ))) {
+            xan_type_args_p(tail(args), (if pairp(flags) { tail(flags) } else { None }), tmap, tparams, ep_set, allow_nom, allow_data_arg)
         } else {
             None
         }
@@ -681,11 +687,23 @@ fn xan_type_kind_name(expr: Val, smap: Val, dmap: Val) -> Val {
 }
 
 /// Canonicalize a symbolic type expression, resolving a bound type parameter and the top-level-only '!' sigil
-/// before falling back to the ordinary type-name table.
+/// before falling back to the ordinary type-name table. A refined or closed-symbol-union type parameter strips to
+/// its runtime base at top-level field position and fails closed inside unchecked nested containers (`intarg` true).
 // local
 fn xan_type_kind_sym(expr: Val, smap: Val, dmap: Val, tp_bind: Val, intarg: Val) -> Val {
     if ((!tp_bind.is_none()) && tp_bind.contains_key(expr)) {
-        tp_bind.get(expr)
+        let k = tp_bind.get(expr);
+        if al_truthy(&(xan_t12_ref_k_p(k))) {
+            if al_truthy(&(intarg)) {
+                None
+            } else {
+                xan_t12_ref_k_base(k)
+            }
+        } else if (al_truthy(&(intarg)) && al_truthy(&(xan_t12_symset_k_p(k)))) {
+            None
+        } else {
+            k
+        }
     } else if al_truthy(&(xan_sym_bang_p(expr))) {
         if (al_truthy(&(intarg)) || (!al_truthy(&(xan_valid_bang_type_p(expr))))) {
             None
@@ -721,7 +739,11 @@ pub fn xan_type_kind_in(expr: Val, smap: Val, dmap: Val, tp_bind: Val, intarg: V
             al_truthy(&(xan_t12_symlit_p(expr)))) {
             cons(sym("symset"), vec![xan_t12_symlit_name(expr)])
         } else if (al_eq(hd, sym("__xan_ref")) && (n >= 3)) {
-            xan_type_kind_in(head(args), smap, dmap, tp_bind, intarg)
+            if al_truthy(&(intarg)) {
+                None
+            } else {
+                xan_type_kind_in(head(args), smap, dmap, tp_bind, intarg)
+            }
         } else if (al_eq(hd, sym("__xan_nom")) && (n == 1) && symbolp(head(args))) {
             let nm = head(args);
             if ((!smap.is_none()) &&
@@ -872,7 +894,7 @@ pub fn xan_type_kind_in(expr: Val, smap: Val, dmap: Val, tp_bind: Val, intarg: V
             smap.contains_key(hd) &&
             (n > 0) &&
             (n == xan_proper_list_len(al_at(smap.get(hd), 0)))) {
-            let kr = xan_type_kind_args_in(args, xan_tparam_epflags(al_at(smap.get(hd), 0)), smap, dmap, tp_bind, None);
+            let kr = xan_type_kind_args_in(args, xan_tparam_epflags(al_at(smap.get(hd), 0)), smap, dmap, tp_bind, None, None);
             if head(kr).is_none() {
                 None
             } else {
@@ -882,7 +904,7 @@ pub fn xan_type_kind_in(expr: Val, smap: Val, dmap: Val, tp_bind: Val, intarg: V
             dmap.contains_key(hd) &&
             (n > 0) &&
             (n == xan_proper_list_len(al_at(dmap.get(hd), 0)))) {
-            let kr = xan_type_kind_args_in(args, xan_tparam_epflags(al_at(dmap.get(hd), 0)), smap, dmap, tp_bind, None);
+            let kr = xan_type_kind_args_in(args, xan_tparam_epflags(al_at(dmap.get(hd), 0)), smap, dmap, tp_bind, intarg.is_none(), None);
             if head(kr).is_none() {
                 None
             } else {
@@ -896,9 +918,10 @@ pub fn xan_type_kind_in(expr: Val, smap: Val, dmap: Val, tp_bind: Val, intarg: V
     }
 }
 
-/// Canonicalize a declared type's arguments, turning effect binder positions into opaque (eff . names) kinds so an
-/// impure instantiation never collapses onto the pure one, and leaving value positions as ordinary kinds.
-pub fn xan_type_kind_args_in(args: Val, flags: Val, smap: Val, dmap: Val, tp_bind: Val, acc: Val) -> Val {
+/// Canonicalize a declared type's arguments, turning effect binder positions into opaque `(eff . names)` kinds,
+/// preserving refined and closed-symbol-union arguments on top-level `data` types (`allow-data-arg`), and keeping
+/// ordinary value arguments as plain kinds.
+pub fn xan_type_kind_args_in(args: Val, flags: Val, smap: Val, dmap: Val, tp_bind: Val, allow_data_arg: Val, acc: Val) -> Val {
     if args.is_none() {
         cons(true, reverse(acc))
     } else if (pairp(flags) && al_truthy(&(head(flags)))) {
@@ -906,14 +929,23 @@ pub fn xan_type_kind_args_in(args: Val, flags: Val, smap: Val, dmap: Val, tp_bin
         if head(er).is_none() {
             cons(None, None)
         } else {
-            xan_type_kind_args_in(tail(args), tail(flags), smap, dmap, tp_bind, cons(cons(sym("eff"), tail(er)), acc))
+            xan_type_kind_args_in(tail(args), tail(flags), smap, dmap, tp_bind, allow_data_arg, cons(cons(sym("eff"), tail(er)), acc))
         }
     } else {
-        let k = xan_type_kind_in(head(args), smap, dmap, tp_bind, true);
+        let a = head(args);
+        let k = (if (al_truthy(&(allow_data_arg)) && symbolp(a) && (!tp_bind.is_none()) && tp_bind.contains_key(a)) { tp_bind.get(a) } else { (if (al_truthy(&(allow_data_arg)) && (!xan_t12_fty_ref(a).is_none())) { {
+            let bk = xan_type_kind_in(head(tail(a)), smap, dmap, tp_bind, None);
+            let ref_ = xan_t12_fty_ref(a);
+            if bk.is_none() {
+                None
+            } else {
+                xan_t12_ref_k_make(bk, al_at(ref_, 0), al_at(ref_, 1))
+            }
+        } } else { (if (al_truthy(&(allow_data_arg)) && al_truthy(&(xan_t12_closed_symset_type_p(a)))) { xan_t12_symset_kind(xan_t12_closed_symset_names(a)) } else { xan_type_kind_in(a, smap, dmap, tp_bind, true) }) }) });
         if k.is_none() {
             cons(None, None)
         } else {
-            xan_type_kind_args_in(tail(args), (if pairp(flags) { tail(flags) } else { None }), smap, dmap, tp_bind, cons(k, acc))
+            xan_type_kind_args_in(tail(args), (if pairp(flags) { tail(flags) } else { None }), smap, dmap, tp_bind, allow_data_arg, cons(k, acc))
         }
     }
 }
@@ -1104,6 +1136,8 @@ pub fn xan_kind_has_any_p(k: Val) -> Val {
             al_or(xan_kind_has_any_list_p(head(tail(k))), || xan_kind_has_any_p(tail(tail(k))))
         } else if al_eq(tag, sym("fn-eff")) {
             al_or(xan_kind_has_any_list_p(head(tail(tail(k)))), || xan_kind_has_any_p(tail(tail(tail(k)))))
+        } else if al_eq(tag, sym("ref")) {
+            xan_kind_has_any_p(head(tail(k)))
         } else if (al_eq(tag, sym("struct")) || al_eq(tag, sym("data"))) {
             xan_kind_has_any_list_p(tail(tail(k)))
         } else {
@@ -1386,7 +1420,7 @@ pub fn xan_collect_type_arities(forms: Val, tmap: Val, amap: Val, anames: Val, s
                         let tlow = string_downcase(tn.to_string());
                         xan_let_ok(
                             (_tc(xan_check_type_decl(tn, tps, tlow, tmap, seen_low, concat(hd.to_string(), " ", tn.to_string()))))(),
-                            xan_collect_type_arities(tail(forms), map_put(tmap, tn, xan_tmap_entry(tps)), amap, anames, map_put(seen_low, tlow, true))
+                            xan_collect_type_arities(tail(forms), map_put(tmap, tn, (if al_eq(hd, sym("data")) { xan_tmap_entry_data(tps) } else { xan_tmap_entry(tps) })), amap, anames, map_put(seen_low, tlow, true))
                         )
                     }
                 }
@@ -1827,6 +1861,8 @@ pub fn xan_tylen_free_loop(stk: Val, tp_set: Val) -> Val {
         let rem = tail(stk);
         if (!pairp(e)) {
             xan_tylen_free_loop(rem, tp_set)
+        } else if (al_eq(head(e), sym("__xan_ref")) && pairp(tail(e))) {
+            xan_tylen_free_loop(cons(head(tail(e)), rem), tp_set)
         } else if al_truthy(&(xan_tylen_indexed_p(e, tp_set))) {
             None
         } else {
@@ -1862,6 +1898,8 @@ pub fn xan_tylen_unmodelled_loop(stk: Val, tp_set: Val) -> Val {
         let rem = tail(stk);
         if (!pairp(e)) {
             xan_tylen_unmodelled_loop(rem, tp_set)
+        } else if (al_eq(head(e), sym("__xan_ref")) && pairp(tail(e))) {
+            xan_tylen_unmodelled_loop(cons(head(tail(e)), rem), tp_set)
         } else if al_truthy(&(xan_tylen_unmodelled_p(e, tp_set))) {
             true
         } else {
@@ -1909,7 +1947,7 @@ pub fn xan_resolve_type_expr_in(ty: Val, tmap: Val, norm_amap: Val, tp_set: Val,
         cons(None, concat("Invalid type in ", ctx, ": ", ty.to_string()))
     } else {
         xan_let_ok(
-            (_rf(xan_t12_check_refine_pos(ty, norm_amap, ctx, allow_len)))(exp(xan_expand_type(ty, norm_amap, tp_set))),
+            (_rf(xan_t12_check_refine_pos_in(ty, tmap, norm_amap, tp_set, ctx, allow_len)))(exp(xan_t12_expand_type(ty, tmap, norm_amap, tp_set, allow_len))),
             if (!(al_truthy(&(xan_type_expr_expanded_p(exp, tmap, tp_set, ep_set, None))))) {
                 cons(None, concat("Invalid expanded type in ", ctx, ": ", exp.to_string()))
             } else {
@@ -1936,7 +1974,7 @@ pub fn xan_resolve_ret_type_expr_in(ty: Val, tmap: Val, norm_amap: Val, tp_set: 
         cons(None, concat("Invalid return type in ", ctx, ": ", ty.to_string()))
     } else {
         xan_let_ok(
-            (_rf(xan_t12_check_refine_pos(ty, norm_amap, ctx, allow_len)))(exp(xan_expand_type(ty, norm_amap, tp_set))),
+            (_rf(xan_t12_check_refine_pos_in(ty, tmap, norm_amap, tp_set, ctx, allow_len)))(exp(xan_t12_expand_type(ty, tmap, norm_amap, tp_set, allow_len))),
             if (!(al_truthy(&(xan_type_expr_expanded_p(exp, tmap, tp_set, ep_set, true))))) {
                 cons(None, concat("Invalid expanded return type in ", ctx, ": ", exp.to_string()))
             } else {
@@ -2684,8 +2722,8 @@ pub fn xan_parse_defun(f: Val, tmap: Val, norm_amap: Val) -> Val {
                                     } else {
                                         xan_let_ok(
                                             (vlr(xan_t12_vlen_sig_facts(pnames, ptypes, ret_ty, tps, nm.to_string())))(
-                                                rfp(xan_t12_refine_param_facts(ps, norm_amap, nm.to_string(), None)),
-                                                rfr(xan_t12_refine_ret_ens(raw_ret_ty, norm_amap, nm.to_string()))
+                                                rfp(xan_t12_refine_param_facts_in(ps, norm_amap, tp_set, nm.to_string(), None)),
+                                                rfr(xan_t12_refine_ret_ens_in(raw_ret_ty, norm_amap, tp_set, nm.to_string()))
                                             ),
                                             {
                                                 let rest2 = (if al_truthy(&(has_cap)) { tail(rest1) } else { rest1 });

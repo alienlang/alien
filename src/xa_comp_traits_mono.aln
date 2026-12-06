@@ -191,9 +191,11 @@
 
 ;; Type of the ADT field a lowered `match` arm reads with `(vec-ref <scrutinee> <k>)`: the arm's tag names the
 ;; variant and the scrutinee's own type supplies its type arguments. nil whenever the shape, the variant or
-;; the instantiation is unknown, which leaves the binding untyped exactly as before.
-(def xa-tr-adt-field-ty (e env ctx)
-  (let* ((v (xa-tr-vecref-var e))
+;; the instantiation is unknown, which leaves the binding untyped exactly as before. A typed field-read marker
+;; (`xa-mac-adt-fld-proj`) is seen through to the read it wraps.
+(def xa-tr-adt-field-ty (e0 env ctx)
+  (let* ((e (if (and (pairp e0) (equal (car e0) '__xa_uniq) (xa-gtyp-mfld-spec (cdr e0))) (nth 2 e0) e0))
+         (v (xa-tr-vecref-var e))
          (i (if (null v) -1 (- (nth 2 e) 1))))
     (if (< i 0)
       nil

@@ -573,8 +573,8 @@ export function xaAirH2lIsF64ConsumerOpP(op: unknown, args: unknown, dsts: unkno
 }
 
 /**
- * Check whether an instruction produces a boxed `f64` (`h.f64.box`, known-f64 `f64` math/sqrt, `rt_b_f64`, a
- * typed `f64-vec` element read, or `f64-vec-sum` / `f64-vec-dot`) eligible for box elision.
+ * Check whether an instruction produces a boxed `f64` (`h.f64.box`, known-f64 `f64` math/sqrt, `rt_b_f64`, or a
+ * typed `f64-vec` element read) eligible for box elision.
  */
 export function xaAirH2lIsF64BoxCandP(op: unknown, args: unknown, origArgs: unknown, dsts: unknown, attrs: unknown, valtbl: unknown, blocks: unknown, kmap: unknown): unknown {
   if ((!(pairp(dsts) && (tail(dsts) === null)))) {
@@ -620,8 +620,6 @@ export function xaAirH2lIsF64BoxCandP(op: unknown, args: unknown, origArgs: unkn
         al_equal(xaAirVOpType(nth(1n, args), valtbl), "val"))) {
         return true;
       } else if (al_truthy(xaAirH2lTvecFloatP(xaAirH2lTvecRefKind(cname, args, origArgs, dsts, attrs, kmap, valtbl)))) {
-        return true;
-      } else if (al_truthy(xaAirH2lF64vRedP(cname, args, nth(0n, head(dsts)), valtbl))) {
         return true;
       } else if (al_truthy(xaAirH2lWordF64P(cname, args, valtbl))) {
         return true;

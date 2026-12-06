@@ -487,28 +487,7 @@ function xaBeX64LeafMinsOkP(ins, lm) {
     return al_bool(lm.has(nth(1n, ins)));
   } else if (al_truthy(xaBeX64LeafInP(op, [1n, 14n, 22n, 23n, 24n, 25n, 26n, 27n, 28n, 29n, 30n, 37n, 56n, 69n, 77n, 78n, 139n, 163n]))) {
     return (al_truthy(xaBeX64LeafRegOkP(nth(1n, ins))) ? xaBeX64LeafRegOkP(nth(2n, ins)) : null);
-  } else if (al_truthy(xaBeX64LeafInP(op, [
-    4n,
-    10n,
-    11n,
-    12n,
-    13n,
-    31n,
-    32n,
-    33n,
-    34n,
-    35n,
-    36n,
-    57n,
-    58n,
-    61n,
-    62n,
-    67n,
-    137n,
-    183n,
-    138n,
-    141n
-  ]))) {
+  } else if (al_truthy(xaBeX64LeafInP(op, [4n, 10n, 11n, 12n, 13n, 31n, 32n, 33n, 34n, 35n, 36n, 57n, 58n, 61n, 62n, 67n, 137n, 138n, 141n]))) {
     return xaBeX64LeafRegOkP(nth(1n, ins));
   } else if ((op === 148n)) {
     return (
@@ -565,8 +544,8 @@ function xaBeX64LeafFlagsDef(ins) {
     return ["cf", "of"];
   } else if (al_truthy(xaBeX64LeafInP(op, [78n, 139n]))) {
     return ["zf"];
-  } else if (((al_equal(op, 137n) || al_equal(op, 183n)) && numberp(nth(2n, ins)))) {
-    const c = (nth(2n, ins) & (al_equal(op, 137n) ? 31n : 63n));
+  } else if ((al_equal(op, 137n) && numberp(nth(2n, ins)))) {
+    const c = (nth(2n, ins) & 31n);
     if ((c === 0n)) {
       return null;
     } else if ((c === 1n)) {
@@ -662,7 +641,6 @@ function xaBeX64LeafFlagsDeadP(xs, live, tails, seen) {
     77n,
     78n,
     137n,
-    183n,
     138n,
     139n,
     141n,
@@ -694,7 +672,7 @@ function xaBeX64LeafReadsRegP(ins, r) {
     return xaBeX64LeafInP(r, tail(tail(ins)));
   } else if (al_truthy(xaBeX64LeafInP(op, [57n, 58n, 67n]))) {
     return (al_equal(nth(1n, ins), r) || al_equal(r, 1n));
-  } else if (al_truthy(xaBeX64LeafInP(op, [10n, 11n, 12n, 13n, 31n, 32n, 33n, 34n, 35n, 36n, 61n, 62n, 137n, 183n, 138n, 141n]))) {
+  } else if (al_truthy(xaBeX64LeafInP(op, [10n, 11n, 12n, 13n, 31n, 32n, 33n, 34n, 35n, 36n, 61n, 62n, 137n, 138n, 141n]))) {
     return al_equal(nth(1n, ins), r);
   } else {
     return xaBeX64LeafInP(r, tail(ins));

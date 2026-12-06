@@ -2668,7 +2668,9 @@ def xal_eff_args_pure_p(targs, all_params):
 
 # Recognizes valid built-in, nullable, union, parameterized pid, length-indexed vec, tuple, future, effect-annotated fn, and user Alien type expressions.
 def xal_type_expr_p_with_eff(expr, tmap, epset, allow_bang, in_arg):
-    if (expr is None):
+    if al_truthy(xal_t14_ref_type_p(expr)):
+        return xal_type_expr_p_with_eff(head(tail(expr)), tmap, epset, None, None)
+    elif (expr is None):
         return al_bool((in_arg is None))
     elif symbolp(expr):
         if (al_eq(expr, True) or al_eq(expr, sym("_"))):

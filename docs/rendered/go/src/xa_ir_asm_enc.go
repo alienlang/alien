@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 229 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -223,8 +223,6 @@ func xaInstSize(ins any, pos any) any {
 		} else {
 			return 3
 		}
-	case 183:
-		return 4
 	case 138:
 		if (nth(1, ins) >= 8) {
 			return 3
@@ -878,10 +876,6 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncMemop32Raw(137, nth(3, ins), nth(1, ins), nth(2, ins), acc)
 	case 137:
 		return xaEncRor32Raw(nth(1, ins), nth(2, ins), acc)
-	case 183:
-		return xaEncRor64Raw(nth(1, ins), nth(2, ins), acc)
-	case 182:
-		panic("xa-enc-inst-raw: op 182 is the Win64 page-probe pseudo-op, valid only in a Win64 object")
 	case 138:
 		return xaEncBswap32Raw(nth(1, ins), acc)
 	case 139:
@@ -1085,17 +1079,6 @@ func xaEncRor32Raw(dst any, cnt any, acc any) any {
 		return alCons(xaPk4(65, 193, mrm, c), acc)
 	} else {
 		return alCons(xaPk3(193, mrm, c), acc)
-	}
-}
-
-// Encode the 64-bit rotate `ror r64, imm8` (REX.W 0xC1 /1 ib, always 4 bytes) emitted for the AIR-L rotate idiom.
-func xaEncRor64Raw(dst any, cnt any, acc any) any {
-	d := xaChkReg16(dst, "ror-ri64")
-	mrm := xaModrm(3, 1, xaRegLo(d))
-	if ((cnt >= 0) && (cnt <= 63)) {
-		return alCons(xaPk4(xaRex(1, 0, 0, xaRegHi(d)), 193, mrm, cnt), acc)
-	} else {
-		panic(alCat("ror-ri64: rotate count out of range 0..63: ", alStr(cnt)))
 	}
 }
 
@@ -4612,7 +4595,7 @@ func xaObjX64UnwPreOkP(ins any) any {
 	switch __xar_case_k {
 	case 19:
 		return nil
-	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 52, 56, 57, 58, 61, 62, 63, 64, 65, 66, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 145, 148, 163, 183:
+	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 52, 56, 57, 58, 61, 62, 63, 64, 65, 66, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 138, 139, 141, 143, 145, 148, 163:
 		d := nth(1, ins)
 		return (!(alEqual(d, 4) || alEqual(d, 5)))
 	case 76:

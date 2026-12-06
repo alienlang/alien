@@ -201,6 +201,11 @@ func xalTaExpandTypeBudget(ty any, taenv any, subst any, active any, depth any, 
 		b1 := alWrap((budget - 1))
 		if alEq(hd, alSym("quote")) {
 			return alCons(true, alCons(ty, b1))
+		} else if alTruthy(xalT14RefTypeP(ty)) {
+			return xalLetOk(
+				(er(xalTaExpandTypeBudget(alHead(alTail(ty)), taenv, subst, active, depth, b1)))(),
+				alCons(true, alCons(alCons(hd, alCons(alHead(er), alTail(alTail(ty)))), alTail(er))),
+			)
 		} else if alEqual(s, "?") {
 			if (!(n == 1)) {
 				return alCons(nil, alCat("Type error: nullable type ? expects 1 type argument, got ", alStr(n)))
@@ -337,7 +342,7 @@ func xalTaExpandTypeBudget(ty any, taenv any, subst any, active any, depth any, 
 			if (pairp(ent) && (n == xalProperListLen(ent))) {
 				return xalLetOk(
 					(eargs(xalTaExpandAppArgsBudget(args, ent, taenv, subst, active, depth, b1, nil)))(),
-					alCons(true, alCons(alCons(hd, alHead(eargs)), alTail(eargs))),
+					alCons(true, alCons(alCons(hd, xalT14StoreAdtArgs(hd, alHead(eargs), amap)), alTail(eargs))),
 				)
 			} else {
 				return xalLetOk(
@@ -900,7 +905,7 @@ func xalExpandTypeAliases(forms any) any {
 	return xalLetOk(
 		(col(xalTaCollectLoop(forms, map[any]any{}, nil, map[any]any{}, map[any]any{}, nil)))(),
 		func() any {
-			amap := alAt(col, 0)
+			amap := alPut(alAt(col, 0), 0, xalT14DataNames(forms, map[any]any{}))
 			aorder := alAt(col, 1)
 			baseTmap := alAt(col, 2)
 			allTmap := alAt(col, 3)

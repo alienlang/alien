@@ -1271,7 +1271,7 @@ func xavAirMirPosGroup02() []any {
 	}
 }
 
-// Positive MIR fixtures 03, entries 32-46 of xav-air-mir-positive-tests, in original suite order.
+// Positive MIR fixtures 03, entries 32-45 of xav-air-mir-positive-tests, in original suite order.
 // local
 func xavAirMirPosGroup03() []any {
 	return []any{
@@ -1603,19 +1603,6 @@ func xavAirMirPosGroup03() []any {
 			[]any{59, 11},
 			[]any{1, 4, 5},
 			[]any{19, 5},
-			[]any{21},
-		),
-		xavAmirPos(
-			"air-mir-pos-r16-ror64-op183",
-			"xfn_r16r_pos_1",
-			0,
-			true,
-			[]any{0, "xfn_r16r_pos_1"},
-			[]any{1, 0, 7},
-			[]any{183, 0, 33},
-			[]any{1, 1, 6},
-			[]any{183, 1, 1},
-			[]any{183, 1, 63},
 			[]any{21},
 		),
 		xavAmirPos(
@@ -2435,8 +2422,6 @@ func xavAirNegExpectedGroup06() XaiStrPairList {
 		alCons("air-mir-neg-o2r37-l2-quad-undefined-numeric", "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999"),
 		alCons("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
 		alCons("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
-		alCons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-		alCons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..183: 182"),
 	}
 }
 

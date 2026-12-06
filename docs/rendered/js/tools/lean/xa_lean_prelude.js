@@ -108,6 +108,11 @@ function xalTaExpandTypeBudget(ty, taenv, subst, active, depth, budget) {
     const b1 = al_wrap((budget - 1n));
     if (al_eq(hd, sym("quote"))) {
       return cons(true, cons(ty, b1));
+    } else if (al_truthy(xalT14RefTypeP(ty))) {
+      return xalLetOk(
+        (er(xalTaExpandTypeBudget(head(tail(ty)), taenv, subst, active, depth, b1)))(),
+        cons(true, cons(cons(hd, cons(head(er), tail(tail(ty)))), tail(er)))
+      );
     } else if (al_equal(s, "?")) {
       if ((!(n === 1n))) {
         return cons(null, ("Type error: nullable type ? expects 1 type argument, got " + al_str(n)));
@@ -240,7 +245,7 @@ function xalTaExpandTypeBudget(ty, taenv, subst, active, depth, budget) {
       if ((pairp(ent) && (n === xalProperListLen(ent)))) {
         return xalLetOk(
           (eargs(xalTaExpandAppArgsBudget(args, ent, taenv, subst, active, depth, b1, null)))(),
-          cons(true, cons(cons(hd, head(eargs)), tail(eargs)))
+          cons(true, cons(cons(hd, xalT14StoreAdtArgs(hd, head(eargs), amap)), tail(eargs)))
         );
       } else {
         return xalLetOk(
@@ -781,7 +786,7 @@ function xalExpandTypeAliases(forms) {
   return xalLetOk(
     (col(xalTaCollectLoop(forms, new Map(), null, new Map(), new Map(), null)))(),
     (() => {
-      const amap = al_at(col, 0n);
+      const amap = mapPut(al_at(col, 0n), 0n, xalT14DataNames(forms, new Map()));
       const aorder = al_at(col, 1n);
       const baseTmap = al_at(col, 2n);
       const allTmap = al_at(col, 3n);

@@ -136,10 +136,12 @@
     ((and (null args) (null param-kinds)) (cons t (reverse acc)))
     ((or (null args) (null param-kinds)) (cons nil nil))
     (t
-     (let ((r (xal-contract-term (car args) vt tsigs tenv (car param-kinds))))
-       (if (or (null r) (not (xal-kind-boundary-ok-p (car r) (car param-kinds) t)))
+     (let* ((storage (car param-kinds))
+            (base (xal-t14-value-kind storage))
+            (r (xal-contract-term (car args) vt tsigs tenv base)))
+       (if (or (null r) (not (xal-kind-boundary-ok-p (car r) base t)))
          (cons nil nil)
-         (xal-contract-call-args (cdr args) (cdr param-kinds) vt tsigs tenv (cons (cdr r) acc)))))))
+         (xal-contract-call-args (cdr args) (cdr param-kinds) vt tsigs tenv (cons (xal-t14-pack storage (cdr r)) acc)))))))
 
 ;; Translates `let`/`let*` bindings inside contracts, handling shadowing of the special `result` postcondition symbol.
 (def xal-contract-let-binds-in (binds vt tsigs tenv seq-p bound-set pnames vstrs vt-cur)

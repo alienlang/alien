@@ -1201,7 +1201,9 @@ func xaFncapFnNomEvarsP(fn any, stypes any) any {
 }
 
 // Tests whether a dynamic call target expression is EFFECT-TRACKED: an effect-annotated binding, a
-// projection out of one, or a call to a function whose declared return type publishes an effect variable.
+// projection out of one (seen through a `__xa_uniq` binder tag), an ADT `match` field read whose accessor would be
+// tracked (the checker types the binder as that accessor call), or a call to a function whose declared return type
+// publishes an effect variable.
 // The effect checker already charges the caller for such a call, so it is not the unaccounted `any`-typed
 // dynamic call that `!dyn` isolation exists to catch; `xa-fncap-pass2-loop` exempts it.
 func xaFncapEffTrackedP(e any, bnd any, stypes any, depth any) any {
@@ -1218,6 +1220,24 @@ func xaFncapEffTrackedP(e any, bnd any, stypes any, depth any) any {
 		return nil
 	} else if (!(xaSbHasP(alStr(alHead(e)), bnd) == nil)) {
 		return nil
+	} else if (alEqual(alStr(alHead(e)), "__xa_uniq") && pairp(alTail(alTail(e)))) {
+		spec := xaGtypMfldSpec(alTail(e))
+		return alOr(
+			alAnd(
+				(!(spec == nil)),
+				func() any {
+					return alAnd(
+						(xaSbHasP(alStr(alHead(spec)), bnd) == nil),
+						func() any {
+							return xaFncapFnRetEvarsP(alStr(alHead(spec)), stypes)
+						},
+					)
+				},
+			),
+			func() any {
+				return xaFncapEffTrackedP(nth(2, e), bnd, stypes, (depth + 1))
+			},
+		)
 	} else {
 		hn := stringDowncase(alStr(alHead(e)))
 		if alTruthy(xaFncapFnRetEvarsP(hn, stypes)) {

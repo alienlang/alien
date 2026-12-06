@@ -1353,8 +1353,8 @@ func xavRtXmmPartialMap() XaiStrIntMap {
 		15,
 		m1,
 	)
-	m3 := alPut(alPut(m2, "rt_b_f64_vec_sum", 31), "rt_b_f64_vec_sum_u", 31)
-	m4 := alPut(alPut(m3, "rt_b_f64_vec_dot", 63), "rt_b_f64_vec_dot_u", 63)
+	m3 := alPut(m2, "rt_b_f64_vec_sum", 31)
+	m4 := alPut(m3, "rt_b_f64_vec_dot", 63)
 	m5 := alPut(m4, "rt_b_bytes_skip_ws", 255)
 	m6 := alPut(m5, "rt_b_f64_vec_axpy", 511)
 	m7 := alPut(m6, "rt_fbip_f64_vec_axpy", 511)

@@ -701,15 +701,13 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
     elif al_equal(__xar_case_k, 18):
         if (al_equal(rt_name, "rt_b_recv_deadline") or
             al_equal(rt_name, "rt_b_recv_mbox_raw") or
-            al_equal(rt_name, "rt_b_string_length") or
-            al_equal(rt_name, "rt_b_f64_vec_sum_u")):
+            al_equal(rt_name, "rt_b_string_length")):
             return 1
         elif (al_equal(rt_name, "rt_arena_unwind_to") or
             al_equal(rt_name, "rt_b_bytes_skip_ws") or
             al_equal(rt_name, "rt_b_f32_vec_scale") or
             al_equal(rt_name, "rt_b_f64_vec_scale") or
-            al_equal(rt_name, "rt_b_write_elf_raw") or
-            al_equal(rt_name, "rt_b_f64_vec_dot_u")):
+            al_equal(rt_name, "rt_b_write_elf_raw")):
             return 2
         elif al_equal(rt_name, "rt_b_shm_ring_call"):
             return 3

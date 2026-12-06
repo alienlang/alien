@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 145 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 151 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -453,14 +453,14 @@ def xao_opt_case_clauses(clauses, laws, max_iters, node_cap, impure_fns, shadow,
         else:
             return xao_opt_case_clauses(tail(clauses), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, cons(cl, acc), certs, all_ok, any_chg)
 
-# Optimize a pattern clause without leaking pattern bindings or guard mutations into adjacent clauses; `scrut-k`
-# is the kind the scrutinee forces on every variable the pattern binds.
+# Optimize a pattern clause without leaking pattern bindings or guard mutations into adjacent clauses; `scrut` and
+# `scrut-k` supply the scrutinee expression and kind used to taint pattern binders against declared ADT/struct fields.
 # local
-def xao_opt_pattern_clause(cl, laws, max_iters: int, node_cap: int, impure_fns, shadow, int_vars, has_setq: bool, epset, scrut_k):
+def xao_opt_pattern_clause(cl, scrut, laws, max_iters: int, node_cap: int, impure_fns, shadow, int_vars, has_setq: bool, epset, scrut_k):
     pat, has_g, guard, body, wkw = xao_split_match_clause(cl)
     pvars = xao_collect_match_pat_vars(pat, None)
     csh = xao_shadow_add_syms(pvars, shadow)
-    civ = xao_intvars_bind_pat_vars(pvars, scrut_k, int_vars)
+    civ = xao_match_clause_iv(pat, scrut, scrut_k, shadow, int_vars, epset)
     if al_truthy(has_g):
         og, _gs, ok1, chg1, gpc = xao_optimize_expr_rec(guard, laws, max_iters, node_cap, impure_fns, csh, civ, has_setq, epset)
         civ1 = xao_drop_setq_iv(guard, has_setq, civ)
@@ -488,7 +488,7 @@ def xao_opt_timeout_clause(cl, laws, max_iters: int, node_cap: int, impure_fns, 
 
 # Traverse match and receive clauses in source order, keeping opaque certificate order and malformed clauses intact.
 # local
-def xao_opt_pattern_clauses(clauses, laws, max_iters: int, node_cap: int, impure_fns, shadow, int_vars, has_setq: bool, epset, recv: bool, scrut_k, acc, certs, all_ok: bool, any_chg: bool):
+def xao_opt_pattern_clauses(clauses, scrut, laws, max_iters: int, node_cap: int, impure_fns, shadow, int_vars, has_setq: bool, epset, recv: bool, scrut_k, acc, certs, all_ok: bool, any_chg: bool):
     if (clauses is None):
         return (reverse(acc), all_ok, any_chg, [sym("opaque"), certs])
     else:
@@ -496,16 +496,16 @@ def xao_opt_pattern_clauses(clauses, laws, max_iters: int, node_cap: int, impure
         out, ok, chg, local_certs = ((cl, True, None, None) if (not (pairp(cl) and al_truthy(xao_proper_list_p(cl)))) else (xao_opt_timeout_clause(cl, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset) if (al_truthy(recv) and
     pairp(head(cl)) and
     symbolp(head(head(cl))) and
-    al_equal(string_downcase(str(head(head(cl)))), ":after")) else (xao_opt_pattern_clause(cl, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, scrut_k) if pairp(tail(cl)) else (cl, True, None, None))))
-        return xao_opt_pattern_clauses(tail(clauses), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, recv, scrut_k, cons(out, acc), xao_append_fast(local_certs, certs), (ok if al_truthy(all_ok) else None), (any_chg if al_truthy(any_chg) else chg))
+    al_equal(string_downcase(str(head(head(cl)))), ":after")) else (xao_opt_pattern_clause(cl, scrut, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, scrut_k) if pairp(tail(cl)) else (cl, True, None, None))))
+        return xao_opt_pattern_clauses(tail(clauses), scrut, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, recv, scrut_k, cons(out, acc), xao_append_fast(local_certs, certs), (ok if al_truthy(all_ok) else None), (any_chg if al_truthy(any_chg) else chg))
 
-# Match patterns inherit the caller's scrutinee classification.
-def xao_opt_match_clauses(clauses, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, scrut_k, acc, certs, all_ok, any_chg):
-    return xao_opt_pattern_clauses(clauses, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, None, scrut_k, acc, certs, all_ok, any_chg)
+# Match patterns inherit the caller's scrutinee expression and classification.
+def xao_opt_match_clauses(clauses, scrut, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, scrut_k, acc, certs, all_ok, any_chg):
+    return xao_opt_pattern_clauses(clauses, scrut, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, None, scrut_k, acc, certs, all_ok, any_chg)
 
-# Actor messages may be non-integer, and only receive allows an `:after` timeout clause.
+# Actor messages may be any value including BigInts, and only receive allows an `:after` timeout clause.
 def xao_opt_recv_clauses(clauses, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, acc, certs, all_ok, any_chg):
-    return xao_opt_pattern_clauses(clauses, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, True, sym("non-int"), acc, certs, all_ok, any_chg)
+    return xao_opt_pattern_clauses(clauses, None, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, True, sym("num"), acc, certs, all_ok, any_chg)
 
 # Single-pass classification of a regular call's subexpressions:
 #   0 = no special/shadowed descendant AND no relevant law/const-fold op (skip completely!)
@@ -594,14 +594,15 @@ def xao_optimize_expr_rec_k(expr, laws, max_iters, node_cap, impure_fns, shadow,
             return ((cons(sym("case"), cons(oscrut, ocl)) if al_truthy(anyc) else expr), None, (ok2 if al_truthy(ok1) else None), anyc, ([sym("opaque"), [spc, cpc]] if al_truthy(anyc) else None))
         elif (al_eq(hd, sym("match")) and (xao_proper_list_len(expr) >= 2)):
             oscrut, ssteps, ok1, chg1, spc = xao_optimize_expr_rec(head(tail(expr)), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset)
-            scrut_k = xao_scrutinee_pvar_kind(
+            scrut_k = xao_scrutinee_pvar_kind_ctx(
                 head(tail(expr)),
                 xao_expr_may_be_non_int_ctx_p(head(tail(expr)), shadow, int_vars, epset),
                 shadow,
-                int_vars
+                int_vars,
+                epset
             )
             iv0 = xao_drop_setq_iv(head(tail(expr)), has_setq, int_vars)
-            ocl, ok2, chg2, cpc = xao_opt_match_clauses(tail(tail(expr)), laws, max_iters, node_cap, impure_fns, shadow, iv0, has_setq, epset, scrut_k, None, None, True, None)
+            ocl, ok2, chg2, cpc = xao_opt_match_clauses(tail(tail(expr)), head(tail(expr)), laws, max_iters, node_cap, impure_fns, shadow, iv0, has_setq, epset, scrut_k, None, None, True, None)
             anyc = (chg1 if al_truthy(chg1) else chg2)
             return ((cons(sym("match"), cons(oscrut, ocl)) if al_truthy(anyc) else expr), None, (ok2 if al_truthy(ok1) else None), anyc, ([sym("opaque"), [spc, cpc]] if al_truthy(anyc) else None))
         elif (al_eq(hd, sym("recv-match")) and (xao_proper_list_len(expr) >= 1)):
@@ -687,7 +688,7 @@ def xao_opt_rec_lambda(expr, laws, max_iters, node_cap, impure_fns, shadow, int_
         return (expr, None, True, None, None)
     else:
         psh = xao_shadow_add_params(params, shadow)
-        piv0 = xao_intvars_update_binder_params_al(params, int_vars, xao_tctx_aliases(epset))
+        piv0 = xao_intvars_update_binder_params_al(params, int_vars, xao_tctx_caller_aliases(epset))
         piv = xao_drop_setq_iv_list(body, has_setq, piv0)
         obody0, ok, chg0, certs0 = xao_opt_expr_list(body, laws, max_iters, node_cap, impure_fns, psh, piv, has_setq, epset, None, None, True, None)
         hijack = (
@@ -1052,30 +1053,92 @@ def xao_defun_decl_ret_type(f):
     else:
         return None
 
+# Lowercased names of a type header's type parameters.
+# local
+def xao_hdr_tparam_names(hdr) -> list[str]:
+    return xao_tparam_names_loop(xao_type_hdr_tparams(hdr), None)
+
+# Lowercases each type parameter name, reading a constrained `(tyvar Trait)` binder as its tyvar.
+# local
+def xao_tparam_names_loop(tps: list[Any], acc: list[str]) -> list[str]:
+    if (not pairp(tps)):
+        return acc
+    else:
+        tp = (head(head(tps)) if pairp(head(tps)) else head(tps))
+        return xao_tparam_names_loop(tail(tps), (cons(string_downcase(str(tp)), acc) if symbolp(tp) else acc))
+
+# Result taint of one field read: an exact `int` for a raw all-`i64` struct slot, a fail-closed `num` for a field
+# typed by a declaration type parameter (its instantiation is unknown at the call site), else the declared type's.
+# local
+def xao_field_read_taint(fty, tps: list[str], raw: bool, aliases):
+    if al_truthy(raw):
+        return sym("ret-exact-int")
+    elif (symbolp(fty) and
+        (not (fty is None)) and
+        (not (member(string_downcase(str(fty)), tps) is None))):
+        return sym("ret-num")
+    else:
+        return xao_decl_result_taint_kind_al(fty, aliases)
+
 # Record the `int`/`num` taint of every generated field accessor `<prefix>-<field>` of a struct or ADT variant.
 # The `<prefix>-with-<field>` updater returns the aggregate, not the field, so it is never tainted.
 # local
-def xao_taints_fields(pfx: str, fields: list[Any], acc: XaoSymAnyMap, aliases) -> XaoSymAnyMap:
+def xao_taints_fields(pfx: str, fields: list[Any], acc: XaoSymAnyMap, aliases, tps: list[str], raw: bool) -> XaoSymAnyMap:
     if (fields is None):
         return acc
     else:
         fld = head(fields)
         if (not (pairp(fld) and symbolp(head(fld)) and pairp(tail(fld)))):
-            return xao_taints_fields(pfx, tail(fields), acc, aliases)
+            return xao_taints_fields(pfx, tail(fields), acc, aliases, tps, raw)
         else:
-            return xao_taints_fields(pfx, tail(fields), xao_taints_put_sym(acc, string_to_symbol((pfx + "-" + str(head(fld)))), xao_decl_result_taint_kind_al(head(tail(fld)), aliases)), aliases)
+            return xao_taints_fields(pfx, tail(fields), xao_taints_put_sym(acc, string_to_symbol((pfx + "-" + str(head(fld)))), xao_field_read_taint(head(tail(fld)), tps, raw, aliases)), aliases, tps, raw)
 
 # Record the field taints of every variant of an ADT declaration.
 # local
-def xao_taints_data_variants(vs: list[Any], acc: XaoSymAnyMap, aliases) -> XaoSymAnyMap:
+def xao_taints_data_variants(vs: list[Any], acc: XaoSymAnyMap, aliases, tps: list[str]) -> XaoSymAnyMap:
     if (vs is None):
         return acc
     else:
         v = head(vs)
         if (pairp(v) and symbolp(head(v)) and al_truthy(xao_proper_list_p(tail(v)))):
-            return xao_taints_data_variants(tail(vs), xao_taints_fields(str(head(v)), tail(v), acc, aliases), aliases)
+            return xao_taints_data_variants(tail(vs), xao_taints_fields(str(head(v)), tail(v), acc, aliases, tps, None), aliases, tps)
         else:
-            return xao_taints_data_variants(tail(vs), acc, aliases)
+            return xao_taints_data_variants(tail(vs), acc, aliases, tps)
+
+# True for a struct the compiler stores with raw 64-bit `i64` slots (monomorphic, 1..6 fields, all `i64`).
+# local
+def xao_raw_i64_struct_fields_p(tps: list[str], fields: list[Any], aliases) -> bool:
+    return (
+        (
+            (
+                xao_raw_i64_ftys_p(xao_field_types_loop(fields, None), aliases)
+                if al_truthy(xao_list_all_pairs_p(fields))
+                else None
+            )
+            if al_truthy(xao_proper_list_p(fields))
+            else None
+        )
+        if (tps is None)
+        else None
+    )
+
+# True when every element is a `(name type)` field spec.
+# local
+def xao_list_all_pairs_p(xs: list[Any]) -> bool:
+    if (xs is None):
+        return True
+    elif (pairp(head(xs)) and pairp(tail(head(xs)))):
+        return xao_list_all_pairs_p(tail(xs))
+    else:
+        return None
+
+# Declared types of a `(name type)` field-spec list, in order.
+# local
+def xao_field_types_loop(fs: list[Any], acc: list[Any]) -> list[Any]:
+    if (fs is None):
+        return reverse(acc)
+    else:
+        return xao_field_types_loop(tail(fs), cons(head(tail(head(fs))), acc))
 
 # Record the return taint of one trait member: a Traits v2 `(def m ... -> R ...)` default or declaration, or a
 # bodyless Wave-T9C spec `(m (params) -> R ...)`.
@@ -1141,16 +1204,18 @@ def xao_collect_taint_decls_al(forms: list[Any], acc: XaoSymAnyMap, aliases) -> 
                     return xao_collect_taint_decls_al(tail(forms), acc, aliases)
                 else:
                     tpset = xao_tparams_set(xao_type_hdr_tparams(head(tail(f))), {})
+                    tps = xao_hdr_tparam_names(head(tail(f)))
                     fields = xao_extract_struct_fields_with(tail(tail(f)), tpset)
+                    raw = xao_raw_i64_struct_fields_p(tps, fields, aliases)
                     acc1 = (
                         acc
                         if (xao_struct_ambiguous_extra(tail(tail(f)), tpset) is None)
-                        else xao_taints_fields(str(sn_sym), tail(tail(f)), acc, aliases)
+                        else xao_taints_fields(str(sn_sym), tail(tail(f)), acc, aliases, tps, raw)
                     )
-                    return xao_collect_taint_decls_al(tail(forms), xao_taints_fields(str(sn_sym), fields, acc1, aliases), aliases)
+                    return xao_collect_taint_decls_al(tail(forms), xao_taints_fields(str(sn_sym), fields, acc1, aliases, tps, raw), aliases)
             elif al_eq(hd, sym("data")):
                 if al_truthy(xao_proper_list_p(tail(tail(f)))):
-                    return xao_collect_taint_decls_al(tail(forms), xao_taints_data_variants(tail(tail(f)), acc, aliases), aliases)
+                    return xao_collect_taint_decls_al(tail(forms), xao_taints_data_variants(tail(tail(f)), acc, aliases, xao_hdr_tparam_names(head(tail(f)))), aliases)
                 else:
                     return xao_collect_taint_decls_al(tail(forms), acc, aliases)
             elif (al_eq(hd, sym("module")) and symbolp(head(tail(f)))):
@@ -1772,7 +1837,7 @@ def xao_opt_one_defun_form_a(f, laws, max_iters, node_cap, impure_fns, top_shado
     fname = xao_fn_hdr_name(fhdr)
     tpset = xao_tparams_set(xao_fn_hdr_tparams(fhdr), {})
     epset = xao_eparams_set(xao_fn_hdr_eparams(fhdr), {})
-    tctx = xao_make_tctx_full(epset, xao_env_al(aliases), tpset)
+    tctx = xao_make_tctx_full_ctors(epset, xao_env_al(aliases), tpset, xao_env_ctors(aliases))
     params = nth(2, f)
     rest = tail(tail(tail(f)))
     pok, _fps, _rp = xao_parse_params_with(params, True, True, tpset, tctx)
@@ -1803,7 +1868,13 @@ def xao_opt_one_defun_form_a(f, laws, max_iters, node_cap, impure_fns, top_shado
             return (f, 1, 0, 0, None)
         else:
             allow_big = xao_user_struct_base_with_p(rbase, tpset)
-            psh, piv0 = xao_split_param_info_al(params, top_shadow, xao_env_taints(aliases), allow_big, xao_env_al(aliases))
+            psh, piv0 = xao_split_param_info_al(
+    params,
+    top_shadow,
+    xao_env_taints(aliases),
+    allow_big,
+    xao_aliases_without_tpset(xao_env_al(aliases), tpset)
+)
             setq_vars = xao_collect_setq_vars_list(body, None)
             has_setq = al_bool((not (setq_vars is None)))
             piv = (xao_intvars_del_mut_syms(setq_vars, piv0) if al_truthy(has_setq) else piv0)

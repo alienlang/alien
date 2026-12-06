@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 235 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 232 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3190,91 +3190,6 @@ func xaAirVHasImmDataArgP(args any) any {
 		return true
 	} else {
 		return xaAirVHasImmDataArgP(alTail(args))
-	}
-}
-
-// `(kind x k dst)` for `dst = l.shl|l.shr x k` with an i64 var x and dst and a constant count 1..63 (kind 'shl or
-// 'shr), else nil: one half of the 64-bit rotate idiom `xa-air-rotl-match` recognizes. The count is compared with
-// generic `>=`/`<=` because an `imm-i` past the fixnum range (a BigInt such as 2^62) is a valid i64 immediate.
-func xaAirRotHalf(ins any, valtbl any) any {
-	op := alStr(xaAirInstOp(ins))
-	args := xaAirInstArgs(ins)
-	ds := xaAirInstDsts(ins)
-	if ((alEqual(op, "l.shl") || alEqual(op, "l.shr")) &&
-		pairp(ds) &&
-		(alTail(ds) == nil) &&
-		alTruthy(xaAirTypeEqP(xaAirVDstType(alHead(ds)), "i64")) &&
-		pairp(args) &&
-		pairp(alTail(args)) &&
-		(alTail(alTail(args)) == nil) &&
-		alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
-		alTruthy(xaAirTypeEqP(xaAirVOpType(alHead(args), valtbl), "i64")) &&
-		alEq(xaAirVOpTag(nth(1, args)), alSym("imm-i")) &&
-		numberp(xaAirVOpArg1(nth(1, args))) &&
-		(xaAirVOpArg1(nth(1, args)) >= 1) &&
-		(xaAirVOpArg1(nth(1, args)) <= 63)) {
-		return []any{
-			func() any { if alEqual(op, "l.shl") { return alSym("shl") }; return alSym("shr") }(),
-			xaAirVOpArg1(alHead(args)),
-			xaAirVOpArg1(nth(1, args)),
-			xaAirVDstName(alHead(ds)),
-		}
-	} else {
-		return nil
-	}
-}
-
-// Destination of `d = l.or|l.xor|l.add a b` (either operand order, i64 d), else nil. The two rotate halves have
-// disjoint bits, so all three combine ops give the same word.
-func xaAirRotComb(ins any, a any, b any) any {
-	op := alStr(xaAirInstOp(ins))
-	args := xaAirInstArgs(ins)
-	ds := xaAirInstDsts(ins)
-	if ((alEqual(op, "l.or") || alEqual(op, "l.xor") || alEqual(op, "l.add")) &&
-		pairp(ds) &&
-		(alTail(ds) == nil) &&
-		alTruthy(xaAirTypeEqP(xaAirVDstType(alHead(ds)), "i64")) &&
-		pairp(args) &&
-		pairp(alTail(args)) &&
-		(alTail(alTail(args)) == nil) &&
-		alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
-		alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
-		((alEqual(xaAirVOpArg1(alHead(args)), a) && alEqual(xaAirVOpArg1(nth(1, args)), b)) ||
-			(alEqual(xaAirVOpArg1(alHead(args)), b) && alEqual(xaAirVOpArg1(nth(1, args)), a)))) {
-		return xaAirVDstName(alHead(ds))
-	} else {
-		return nil
-	}
-}
-
-// The 64-bit rotate idiom in the three adjacent instructions at index i: `a = l.shl x k` and `b = l.shr x (64 - k)`
-// in either order, then `d = l.or|l.xor|l.add a b`. Returns `(x k d a b)` (d = rotl(x, k) = rotr(x, 64 - k)) or
-// nil; a backend may emit one rotate for the three only after proving a and b have no other use.
-func xaAirRotlMatch(insts any, i any, n any, valtbl any) any {
-	if (alWrap((i + 3)) > n) {
-		return nil
-	} else {
-		h0 := xaAirRotHalf(xaAirVInstAt(insts, i), valtbl)
-		h1 := func() any { if (h0 == nil) { return nil }; return xaAirRotHalf(xaAirVInstAt(insts, alWrap((i + 1))), valtbl) }()
-		if ((h1 == nil) ||
-			alEq(alHead(h0), alHead(h1)) ||
-			(!(alEqual(nth(1, h0), nth(1, h1)))) ||
-			(!(alWrap((nth(2, h0) + nth(2, h1))) == 64))) {
-			return nil
-		} else {
-			d := xaAirRotComb(xaAirVInstAt(insts, alWrap((i + 2))), nth(3, h0), nth(3, h1))
-			if (d == nil) {
-				return nil
-			} else {
-				return []any{
-					nth(1, h0),
-					nth(2, func() any { if alEq(alHead(h0), alSym("shl")) { return h0 }; return h1 }()),
-					d,
-					nth(3, h0),
-					nth(3, h1),
-				}
-			}
-		}
 	}
 }
 

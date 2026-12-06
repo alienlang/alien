@@ -658,7 +658,15 @@ def xal_unify_typelist(fts, aks, tps, tp_env, smap, dmap):
 
 # Unifies one generic type expression against an inferred argument kind, extending or checking `tp-env`.
 def xal_unify_type_term(ft, arg_k, tps, tp_env, smap, dmap):
-    if (symbolp(ft) and (not (member(ft, tps) is None))):
+    if al_truthy(xal_t14_ref_type_p(ft)):
+        rk = xal_t14_ref_kind(ft, tp_env, smap, dmap)
+        if (rk is None):
+            return xal_unify_type_term(head(tail(ft)), arg_k, tps, tp_env, smap, dmap)
+        elif al_truthy(xal_kind_boundary_ok_p(arg_k, xal_t14_value_kind(rk), True)):
+            return cons(True, tp_env)
+        else:
+            return cons(None, None)
+    elif (symbolp(ft) and (not (member(ft, tps) is None))):
         if (ft in tp_env):
             if al_equal(tp_env.get(ft), arg_k):
                 return cons(True, tp_env)
@@ -714,6 +722,11 @@ def xal_typed_infer_ctor_args(args, ftypes, tps, tp_env, vt, tsigs, tenv, astrs)
         return cons(None, None)
     else:
         ft = head(ftypes)
+        ref = (
+            xal_t14_ref_kind(ft, tp_env, xal_tenv_smap(tenv), xal_tenv_dmap(tenv))
+            if al_truthy(xal_t14_ref_type_p(ft))
+            else None
+        )
         ek = (tp_env.get(ft) if (symbolp(ft) and al_truthy(member(ft, tps)) and (ft in tp_env)) else None)
         ar = xal_typed_expr(head(args), vt, tsigs, tenv, None, ek)
         if (ar is None):
@@ -722,7 +735,7 @@ def xal_typed_infer_ctor_args(args, ftypes, tps, tp_env, vt, tsigs, tenv, astrs)
             return xal_let_ok_or(
                 xal_fail_cons,
                 (ur(xal_unify_type_term(ft, xal_strip_utd(head(ar)), tps, tp_env, xal_tenv_smap(tenv), xal_tenv_dmap(tenv))))(),
-                xal_typed_infer_ctor_args(tail(args), tail(ftypes), tps, ur, vt, tsigs, tenv, cons(tail(ar), astrs))
+                xal_typed_infer_ctor_args(tail(args), tail(ftypes), tps, ur, vt, tsigs, tenv, cons(xal_t14_pack(ref, tail(ar)), astrs))
             )
 
 # Type-checks constructor arguments inside contract terms while unifying generic type parameters (by shape).
@@ -733,6 +746,11 @@ def xal_contract_infer_ctor_args(args, ftypes, tps, tp_env, vt, tsigs, tenv, ast
         return cons(None, None)
     else:
         ft = head(ftypes)
+        ref = (
+            xal_t14_ref_kind(ft, tp_env, xal_tenv_smap(tenv), xal_tenv_dmap(tenv))
+            if al_truthy(xal_t14_ref_type_p(ft))
+            else None
+        )
         ek = (tp_env.get(ft) if (symbolp(ft) and al_truthy(member(ft, tps)) and (ft in tp_env)) else None)
         ar = xal_contract_term(head(args), vt, tsigs, tenv, ek)
         if (ar is None):
@@ -741,7 +759,7 @@ def xal_contract_infer_ctor_args(args, ftypes, tps, tp_env, vt, tsigs, tenv, ast
             return xal_let_ok_or(
                 xal_fail_cons,
                 (ur(xal_unify_type_term(ft, xal_strip_utd(head(ar)), tps, tp_env, xal_tenv_smap(tenv), xal_tenv_dmap(tenv))))(),
-                xal_contract_infer_ctor_args(tail(args), tail(ftypes), tps, ur, vt, tsigs, tenv, cons(tail(ar), astrs))
+                xal_contract_infer_ctor_args(tail(args), tail(ftypes), tps, ur, vt, tsigs, tenv, cons(xal_t14_pack(ref, tail(ar)), astrs))
             )
 
 # PROOF-1: the runtime never checks `bool` guards, so a bool-typed input (param, struct field,
@@ -1071,11 +1089,13 @@ def xal_typed_call_args(args, param_kinds, vt, tsigs, tenv, acc):
     elif ((args is None) or (param_kinds is None)):
         return cons(None, None)
     else:
-        r = xal_typed_expr(head(args), vt, tsigs, tenv, None, head(param_kinds))
-        if ((r is None) or (not al_truthy(xal_kind_boundary_ok_p(head(r), head(param_kinds), True)))):
+        storage = head(param_kinds)
+        base = xal_t14_value_kind(storage)
+        r = xal_typed_expr(head(args), vt, tsigs, tenv, None, base)
+        if ((r is None) or (not al_truthy(xal_kind_boundary_ok_p(head(r), base, True)))):
             return cons(None, None)
         else:
-            return xal_typed_call_args(tail(args), tail(param_kinds), vt, tsigs, tenv, cons(tail(r), acc))
+            return xal_typed_call_args(tail(args), tail(param_kinds), vt, tsigs, tenv, cons(xal_t14_pack(storage, tail(r)), acc))
 
 # Collects the set of symbols bound by a parallel `let` header so aliases do not capture shadowed names.
 def xal_collect_let_bound_set(binds, acc):
@@ -1592,8 +1612,7 @@ def xal_filter_missing_unguarded(seen, rem_ctors, acc):
         cl = tail(item)
         return xal_filter_missing_unguarded(tail(seen), rem_ctors, (acc if (vn in rem_ctors) else cons(cl, acc)))
 
-# Translates constructor/struct pattern arguments into Lean patterns, parenthesizing nested applications. Field
-# binders are unvalidated (utd): `match` never checks payload or struct-pattern field types.
+# Lowers constructor fields, opening proof-carrying payloads and leaving ordinary fields unvalidated.
 def xal_typed_match_subpats(pats, ftypes, tp_env, vt, tenv, acc):
     if ((pats is None) and (ftypes is None)):
         return cons(True, [reverse(acc), vt])
@@ -1602,10 +1621,10 @@ def xal_typed_match_subpats(pats, ftypes, tp_env, vt, tenv, acc):
     else:
         smap = xal_tenv_smap(tenv)
         dmap = xal_tenv_dmap(tenv)
-        fk = xal_utd_kind(xal_field_type_kind_in(head(ftypes), tp_env, smap, dmap))
+        fk = xal_field_type_kind_in(head(ftypes), tp_env, smap, dmap)
         return xal_let_ok_or(
             xal_fail_cons,
-            (pinfo(xal_typed_match_pat(head(pats), fk, vt, tenv, None, None)))(),
+            (pinfo(xal_t14_subpat(head(pats), fk, vt, tenv)))(),
             (
                 lambda pstr:
                     (

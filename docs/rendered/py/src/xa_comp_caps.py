@@ -942,7 +942,9 @@ def xa_fncap_fn_nom_evars_p(fn, stypes):
     )
 
 # Tests whether a dynamic call target expression is EFFECT-TRACKED: an effect-annotated binding, a
-# projection out of one, or a call to a function whose declared return type publishes an effect variable.
+# projection out of one (seen through a `__xa_uniq` binder tag), an ADT `match` field read whose accessor would be
+# tracked (the checker types the binder as that accessor call), or a call to a function whose declared return type
+# publishes an effect variable.
 # The effect checker already charges the caller for such a call, so it is not the unaccounted `any`-typed
 # dynamic call that `!dyn` isolation exists to catch; `xa-fncap-pass2-loop` exempts it.
 def xa_fncap_eff_tracked_p(e, bnd, stypes, depth):
@@ -964,6 +966,20 @@ def xa_fncap_eff_tracked_p(e, bnd, stypes, depth):
         return None
     elif (not (xa_sb_has_p(str(head(e)), bnd) is None)):
         return None
+    elif (al_equal(str(head(e)), "__xa_uniq") and pairp(tail(tail(e)))):
+        spec = xa_gtyp_mfld_spec(tail(e))
+        return al_or(
+            (
+                (
+                    xa_fncap_fn_ret_evars_p(str(head(spec)), stypes)
+                    if (xa_sb_has_p(str(head(spec)), bnd) is None)
+                    else None
+                )
+                if (not (spec is None))
+                else None
+            ),
+            lambda: xa_fncap_eff_tracked_p(nth(2, e), bnd, stypes, (depth + 1))
+        )
     else:
         hn = string_downcase(str(head(e)))
         if al_truthy(xa_fncap_fn_ret_evars_p(hn, stypes)):

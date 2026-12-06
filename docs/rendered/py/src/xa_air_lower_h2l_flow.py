@@ -490,8 +490,8 @@ def xa_air_h2l_is_f64_consumer_op_p(op, args, dsts, attrs, valtbl):
     else:
         return None
 
-# Check whether an instruction produces a boxed `f64` (`h.f64.box`, known-f64 `f64` math/sqrt, `rt_b_f64`, a
-# typed `f64-vec` element read, or `f64-vec-sum` / `f64-vec-dot`) eligible for box elision.
+# Check whether an instruction produces a boxed `f64` (`h.f64.box`, known-f64 `f64` math/sqrt, `rt_b_f64`, or a
+# typed `f64-vec` element read) eligible for box elision.
 def xa_air_h2l_is_f64_box_cand_p(op, args, orig_args, dsts, attrs, valtbl, blocks, kmap):
     if (not (pairp(dsts) and (tail(dsts) is None))):
         return None
@@ -536,8 +536,6 @@ def xa_air_h2l_is_f64_box_cand_p(op, args, orig_args, dsts, attrs, valtbl, block
                 al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val")):
                 return True
             elif al_truthy(xa_air_h2l_tvec_float_p(xa_air_h2l_tvec_ref_kind(cname, args, orig_args, dsts, attrs, kmap, valtbl))):
-                return True
-            elif al_truthy(xa_air_h2l_f64v_red_p(cname, args, nth(0, head(dsts)), valtbl)):
                 return True
             elif al_truthy(xa_air_h2l_word_f64_p(cname, args, valtbl)):
                 return True
