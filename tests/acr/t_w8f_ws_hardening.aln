@@ -2,7 +2,7 @@
 ;;; Covers:
 ;;;   1. ws:// Ping-flood timeout bypass in ws-read-message-loop (must enforce shared deadline,
 ;;;      return nil promptly without killing the reader actor, and keep the connection usable).
-;;;   2. ws:// Slowloris partial-frame timeout bypass in read-exact-more (must enforce shared
+;;;   2. ws:// Slowloris partial-frame timeout bypass in read-at-least-more (must enforce shared
 ;;;      deadline instead of resetting timeout-ms on every 1-byte TCP chunk).
 ;;;   3. wss:// 61-bit fixnum overflow in wss-parse-body when max-frame-bytes reaches fixnum max
 ;;;      and a crafted 64-bit frame header declares plen = 2^60 - 1 (must return nil cleanly on
@@ -12,6 +12,8 @@
 ;;;   5. ws:// fragmented text message crossing 100ms receive deadlines (must preserve fragment state).
 ;;;   6. ws:// non-blocking poll with timeout-ms = 0 (must read already-buffered socket frame).
 ;;;   7. ws:// huge timeout-ms = 1000000000000000 (must clamp overflow cleanly without crashing reader).
+;;;   8. ws:// timeout-ms = 0 poll under a Ping burst (must return nil promptly without killing reader).
+;;;   9. ws:// 125-byte Ping flood when peer never reads (must not block recv-timeout on Pong write).
 
 (import acr_net :as net)
 (import acr_ws :as ws)
@@ -385,6 +387,99 @@
             (net/acr-tcp-close lfd)
             t))))))
 
+;; Flood pre-built Ping batches onto fd without ever reading until 'stop arrives or rem hits 0.
+(def- flood-pings-no-read ((fd i64) (batch str) (rem i64)) -> bool (!io !actors)
+  (if (fx<= rem 0)
+    t
+    (let ((stopped (recv-match
+                     ('stop t)
+                     ((:after 0) nil))))
+      (if stopped
+        t
+        (let ((nw (net/acr-tcp-write-opt fd batch 200)))
+          (if (null nw)
+            t
+            (flood-pings-no-read fd batch (fx- rem 1))))))))
+
+;; Test 8: timeout-ms = 0 poll under a Ping burst must return nil promptly without killing reader.
+(def- test-ws-poll-zero-ping-flood () -> bool (!io !fs-ro !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      (check "poll-ping listen" nil)
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (ping1 (cat (bytes-byte 137) (bytes-byte 1) "p"))
+             (burst (repeat-bytes ping1 (fx* 64 (len ping1))))
+             (srv (spawn (lambda ()
+                           (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+                             (if (null cfd)
+                               nil
+                               (let ((req (read-upgrade-req cfd "")))
+                                 (net/acr-tcp-write-opt cfd (make-101-resp req) 5000)
+                                 (net/acr-tcp-write-opt cfd burst 5000)
+                                 (recv-match
+                                   ('send-text t)
+                                   ((:after 5000) nil))
+                                 (net/acr-tcp-write-opt cfd
+                                   (cat (bytes-byte 129) (bytes-byte 16) "poll-after-pings") 5000)
+                                 (sleep-ms 100)
+                                 (net/acr-tcp-close cfd)
+                                 t))))
+                         nil))
+             (conn (ws/acr-ws-connect "127.0.0.1" port "/poll-ping")))
+        (if (null conn)
+          (check "poll-ping connect" nil)
+          (progn
+            (sleep-ms 30)
+            (let* ((t0 (net/acr-monotonic-ns))
+                   (m0 (ws/acr-ws-recv-timeout conn 0))
+                   (elapsed-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)))
+              (check "poll-ping returns nil" (null m0))
+              (check (cat "poll-ping returned promptly (elapsed=" (str elapsed-ms) "ms)")
+                (fx< elapsed-ms 500))
+              (send srv 'send-text)
+              (let ((m1 (ws/acr-ws-recv-timeout conn 3000)))
+                (check "poll-ping connection still alive after poll"
+                  (and (not (null m1))
+                       (eq (ws/wsmessage-kind m1) 'text)
+                       (equal (ws/wsmessage-data m1) "poll-after-pings"))))
+              (ws/acr-ws-close conn 1000 "")
+              (net/acr-tcp-close lfd)
+              t)))))))
+
+;; Test 9: Peer flooding 125-byte Pings while never reading must not block recv-timeout on Pong writes.
+(def- test-ws-ping-flood-peer-never-reads () -> bool (!io !fs-ro !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      (check "pong-backpressure listen" nil)
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (ping125 (cat (bytes-byte 137) (bytes-byte 125) (repeat-bytes "P" 125)))
+             (batch (repeat-bytes ping125 (fx* 64 (len ping125))))
+             (srv (spawn (lambda ()
+                           (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+                             (if (null cfd)
+                               nil
+                               (let ((req (read-upgrade-req cfd "")))
+                                 (net/acr-tcp-write-opt cfd (make-101-resp req) 5000)
+                                 (flood-pings-no-read cfd batch 512)
+                                 (net/acr-tcp-close cfd)
+                                 t))))
+                         nil))
+             (conn (ws/acr-ws-connect "127.0.0.1" port "/pong-backpressure")))
+        (if (null conn)
+          (check "pong-backpressure connect" nil)
+          (let* ((t0 (net/acr-monotonic-ns))
+                 (m1 (ws/acr-ws-recv-timeout conn 150))
+                 (elapsed-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)))
+            (send srv 'stop)
+            (check "pong-backpressure recv-timeout returns nil" (null m1))
+            (check (cat "pong-backpressure honored 150ms deadline (elapsed=" (str elapsed-ms) "ms)")
+              (fx< elapsed-ms 800))
+            (ws/acr-ws-close conn 1000 "")
+            (net/acr-tcp-close lfd)
+            t))))))
+
 (test-ws-ping-timeout-deadline)
 (test-ws-slowloris-frame-deadline)
 (test-wss-64bit-len-overflow)
@@ -392,4 +487,6 @@
 (test-ws-fragmented-across-deadline)
 (test-ws-zero-timeout-poll)
 (test-ws-huge-timeout-no-overflow)
+(test-ws-poll-zero-ping-flood)
+(test-ws-ping-flood-peer-never-reads)
 (print "PASS: t_w8f_ws_hardening")
