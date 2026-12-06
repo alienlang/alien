@@ -154,8 +154,41 @@
     (sys-exec (list "/bin/rmdir" dir) "")
     t))
 
+;; Builds n fresh distinct argv words "w1" .. "wn" (tail-recursive, accumulating from the end).
+(def- argv-words ((n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc (argv-words (fx- n 1) (cons (cat "w" (str n)) acc))))
+
+;; Builds the argv ("/bin/echo" "x" ...) of exactly n entries.
+(def- argv-echo-x ((n i64)) -> (list str)
+  (cons "/bin/echo" (argv-x-loop (fx- n 1) nil)))
+
+;; Prepends n copies of "x" to acc.
+(def- argv-x-loop ((n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc (argv-x-loop (fx- n 1) (cons "x" acc))))
+
+;; Test 4 (Opus-Rev1 R85): the dirty-pool argv detach capped argv at 256 entries ("Index out of bounds" from the 257th),
+;; like the stock runtime. 300-word sys-exec and proc-spawn must now deliver every word, and only an argv of more than
+;; 1048576 entries raises, with the stock runtime's message.
+(def- test-argv-over-256 () (!exec !try)
+  (let* ((words (argv-words 300 nil))
+         (joined (string-join words " "))
+         (r (sys-exec (cons "/bin/echo" words) ""))
+         (h (proc-spawn (cons "/bin/echo" words)))
+         (line (proc-read-line h))
+         (rc (proc-wait h))
+         (big-exec (xa-try (lambda () (sys-exec (argv-echo-x 1048577) ""))))
+         (big-spawn (xa-try (lambda () (proc-spawn (argv-echo-x 1048577)))))
+         (want (vec 'err "sys-exec/proc-spawn: argv exceeds 1048576 entries")))
+    (assert-ok "argv300-exec-rc" (fx= (nth 0 r) 0))
+    (assert-ok "argv300-exec-stdout" (equal (nth 1 r) (cat joined "\n")))
+    (assert-ok "argv300-spawn-line" (equal line joined))
+    (assert-ok "argv300-spawn-rc" (fx= rc 0))
+    (assert-ok "argv-big-exec-raises" (equal big-exec want))
+    (assert-ok "argv-big-spawn-raises" (equal big-spawn want))
+    t))
+
 ;; Entry point supporting --stdin-echo mode for read-line or full ACR subprocess/FS test suite.
-(def xa-cli-main () (!io !fs !exec !actors !dyn)
+(def xa-cli-main () (!io !fs !exec !actors !dyn !try)
   (let ((args (cli-args)))
     (if (and (not (null args)) (equal (car args) "--stdin-echo"))
       (stdin-echo-loop)
@@ -163,5 +196,6 @@
         (test-sys-exec)
         (test-proc-interactive)
         (test-fs-metadata)
-        (print "PASS t18_acr_proc_readline: exec=ok proc=ok fs=ok")
+        (test-argv-over-256)
+        (print "PASS t18_acr_proc_readline: exec=ok proc=ok fs=ok argv=ok")
         0))))

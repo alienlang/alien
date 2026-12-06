@@ -1617,7 +1617,7 @@
         (sys-exec argv stdin-s)))))
 
 ;; Builtin handler for proc-spawn delegating argv validation to the host runtime so every error message (Expected pair,
-;; Expected string, NUL byte, >256 args) is byte-identical to the compiled backends.
+;; Expected string, NUL byte, argv over 1048576 entries) is byte-identical to the compiled backends.
 (def xae-b-proc-spawn (args genv) !exec
   (proc-spawn (xae-arity1 args "proc-spawn")))
 
