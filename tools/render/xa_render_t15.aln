@@ -257,7 +257,9 @@
 ;; Preserve raw owner names in the lookup consumed by target type printers.
 (def- xar-t15-register-projections-loop (as owner stbl)
   (if (not (pairp as)) stbl (xar-t15-register-projections-loop (cdr as) owner
-      (put stbl (cat "__t15_assoc_" (string-downcase (str (cadr (car as))))) owner))))
+      (let* ((name (xar-t15-bind-key (cadr (car as)))) (home (xar-key-mod (str owner)))
+             (table (put stbl (cat "__t15_assoc_" name) owner)))
+        (if home (put table (cat "__t15_assoc_" home "/" name) owner) table)))))
 ;; Identify a projection in a type, leaving ordinary generic constructors alone.
 (def xar-t15-projection-trait (ty stbl)
   (if (and stbl (pairp ty) (symbolp (car ty))) (get stbl (cat "__t15_assoc_" (string-downcase (str (car ty)))))
@@ -319,9 +321,14 @@
     (cond ((equal n "fixnum") "i64") ((equal n "string") "str")
           ((equal n "float") "f64") ((equal n "boolean") "bool")
           ((equal n "symbol") "sym") (t n))))
+;; Transform record fields while preserving the row tail as syntax.
+(def- xar-t15-map-record-items (xs f)
+  (if (or (not (pairp xs)) (eq (car xs) '&open)) xs
+    (cons (funcall f (car xs)) (xar-t15-map-record-items (cdr xs) f))))
 ;; Apply an instance substitution through nested type expressions without replacing constructors.
 (def- xar-t15-subst (ty bs)
   (cond ((symbolp ty) (get-or bs (xar-t15-bind-key ty) ty))
+    ((xar-t15-record-p ty) (cons (car ty) (xar-t15-map-record-items (cdr ty) (lambda (x) (xar-t15-subst x bs)))))
     ((pairp ty) (cons (if (symbolp (car ty)) (car ty) (xar-t15-subst (car ty) bs))
                        (xar-map-list (cdr ty) (lambda (x) (xar-t15-subst x bs)))))
     (t ty)))
@@ -336,12 +343,16 @@
            (alias (if (symbolp ty) (xar-t15-find rg "alias/" ty sc ctx) nil))
            (eqty (if (pairp ty) (xar-t15-equality ty (get st "where")) nil))
            (projection (if (and (pairp ty) (symbolp (car ty))) (xar-t15-find rg "assoc/" (car ty) sc ctx) nil)))
-      (cond (eqty (xar-t15-resolve-type eqty st (fx+ depth 1)))
+      (cond ((xar-t12-refine-p ty (get st "renderer-stbl") ctx)
+         (xar-t15-resolve-type (xar-t12-refine-base ty) st (fx+ depth 1)))
+        (eqty (xar-t15-resolve-type eqty st (fx+ depth 1)))
         (alias (xar-t15-resolve-type alias st (fx+ depth 1)))
         ((and projection (not (has st "match-impl")))
          (let* ((fs (xar-t15-known-impls projection st)) (hit (xar-t15-select-impl fs (cdr ty) st nil))
                 (binding (if (pairp hit) (xar-t15-find-binding (xar-t15-assocs (car hit)) (car ty)) nil)))
            (if binding (xar-t15-resolve-type (xar-t15-subst binding (cadr hit)) st (fx+ depth 1)) ty)))
+        ((xar-t15-record-p ty)
+         (cons (car ty) (xar-t15-map-record-items (cdr ty) (lambda (x) (xar-t15-resolve-type x st (fx+ depth 1))))))
         ((and (pairp ty) (not (eq (car ty) 'quote)) (xar-proper-list-p ty))
          (cons (if (symbolp (car ty)) (car ty) (xar-t15-resolve-type (car ty) st (fx+ depth 1)))
            (xar-map-list (cdr ty) (lambda (x) (xar-t15-resolve-type x st (fx+ depth 1))))))
@@ -349,7 +360,7 @@
 ;; Read an associated type's binding from a selected impl.
 (def- xar-t15-find-binding (xs name)
   (cond ((not (pairp xs)) nil)
-    ((equal (xar-t15-bind-key (cadr (car xs))) (xar-t15-bind-key name)) (nth 2 (car xs)))
+    ((equal (xar-t15-bind-key (cadr (car xs))) (xar-key-base (xar-t15-bind-key name))) (nth 2 (car xs)))
     (t (xar-t15-find-binding (cdr xs) name))))
 ;; Match checked constructor trees; nil is mismatch and a map is successful bindings.
 (def- xar-t15-match (p actual vars bs st)
@@ -418,7 +429,8 @@
 ;; Tell target emitters exactly which dictionary or specialization to name.
 (def- xar-t15-call-info ((key str) tuple ret st)
   (let* ((rg (get st "registry")) (tf (get rg (cat "trait/" key))) (depth (get-or st "bound-depth" 0))
-         (trait (if (pairp (cadr tf)) (car (cadr tf)) (cadr tf)))
+         (trait (cond ((equal (get st "lang") "cpp") (sym key))
+                  ((pairp (cadr tf)) (car (cadr tf))) (t (cadr tf))))
          (scoped (xar-t15-scope-match (get st "dictionaries") key tuple st nil))
          (chosen (if scoped (cddr scoped) tuple)))
     (cond ((or (null tf) (fx>= depth 16)) nil)
@@ -456,6 +468,8 @@
 (def- xar-t15-want-subst (ty vars bs)
   (cond ((symbolp ty)
      (let ((k (xar-t15-bind-key ty))) (if (has vars k) (get bs k) ty)))
+    ((xar-t15-record-p ty)
+     (cons (car ty) (xar-t15-map-record-items (cdr ty) (lambda (x) (xar-t15-want-subst x vars bs)))))
     ((pairp ty) (cons (car ty) (xar-map-list (cdr ty) (lambda (x) (xar-t15-want-subst x vars bs)))))
     (t ty)))
 ;; Walk actual parameters once, checking each against the declared shape as information becomes available.
@@ -471,14 +485,15 @@
 (def- xar-t15-witness-error (method st)
   (error (cat "render: return-only call to " (str method) " needs an explicit witness in " (get st "lang"))))
 ;; Rewrite bare associated names in trait signatures into full projections before inference.
-(def- xar-t15-method-assocs (xs tps acc)
+(def- xar-t15-method-assocs (xs tps prefix acc)
   (if (not (pairp xs)) acc
-    (let ((a (cadr (car xs))))
-      (xar-t15-method-assocs (cdr xs) tps (put acc (xar-t15-bind-key a) (cons a tps))))))
+    (let* ((a (cadr (car xs))) (head (if prefix (sym (cat prefix "/" (str a))) a)))
+      (xar-t15-method-assocs (cdr xs) tps prefix (put acc (xar-t15-bind-key a) (cons head tps))))))
 ;; Resolve T15 methods using argument evidence, then return evidence, then scoped constraints.
 (def- xar-t15-walk-method (x info tf want st)
   (let* ((key (car info)) (d (cadr info)) (tps (xar-t15-trait-params tf))
-         (vars (xar-t15-binding-set tps)) (as (xar-t15-method-assocs (xar-t15-assocs tf) tps (map)))
+         (prefix (if (equal (get st "lang") "cpp") (xar-key-mod (str (car x))) nil))
+         (vars (xar-t15-binding-set tps)) (as (xar-t15-method-assocs (xar-t15-assocs tf) tps prefix (map)))
          (r (xar-t15-subst (xar-t15-return (cddr d)) as))
          (ps (xar-map-list (xar-t15-formal-types (cadr d)) (lambda (p) (xar-t15-subst p as))))
          (resolved-want (xar-t15-resolve-type want st 0))
@@ -754,9 +769,10 @@
          (r (xar-t15-type-in resolved lang (map) nil (xar-stbl-with-tpset (map) vars) vars)))
     (xar-strip-blk-cmts r)))
 ;; Detect erasure in the namespace the backend actually emits; named witnesses keep tuple distinctions.
-(def- xar-t15-erased-impl-key (f (owner str) st) -> str
-  (let* ((lang (get st "lang")) (ts (xar-t15-impl-types f)) (stem (xar-t15-witness-raw owner ts)))
-    (cond ((xar-str-eq2 lang "rust" "cpp")
+(def- xar-t15-erased-impl-key (rec (owner str) st) -> str
+  (let* ((f (xar-impl-rec-form rec)) (lang (get st "lang")) (ts (xar-t15-impl-types f)) (stem (xar-t15-witness-raw owner ts)))
+    (cond ((equal lang "cpp") (xar-cpp-erased-t15-impl-key rec owner st))
+      ((equal lang "rust")
        (let ((vars (xar-t15-binding-set (xar-impl-cons f))))
          (cat owner "/" (string-join (xar-map-list ts (lambda (ty) (xar-t15-erased-type ty vars st))) ","))))
       ((or (equal lang "go") (equal lang "kotlin")) (xar-name-norm stem))
@@ -779,16 +795,18 @@
 ;; Reject duplicate erased declarations before emitting code that cannot be compiled.
 (def- xar-t15-check-impls (fs (owner str) st seen)
   (if (not (pairp fs)) seen
-    (let* ((f (car fs)) (k (xar-t15-erased-impl-key f owner st)) (old (get seen k)))
+    (let* ((f (xar-impl-rec-form (car fs))) (k (xar-t15-erased-impl-key (car fs) owner st)) (old (get seen k)))
       (if old (xar-t15-erasure-error f old owner st)
-        (let ((checked (xar-t15-check-method-names (xar-impl-members f) f owner st (map))))
-          (xar-t15-check-impls (cdr fs) owner st (if checked (put seen k f) seen)))))))
+        (let* ((checked (xar-t15-check-method-names (xar-impl-members f) f owner st (map)))
+               (next (if checked (put seen k f) seen)))
+          (xar-t15-check-impls (cdr fs) owner st
+            (if (equal (get st "lang") "cpp") (xar-cpp-check-t15-labels f owner st next) next)))))))
 ;; Check T15 impl declarations by canonical owner while preserving legacy unary behavior.
 (def- xar-t15-check-erasure (ks st seen)
   (if (not (pairp ks)) seen
     (let* ((k (car ks)) (rg (get st "registry")))
       (if (string-eq-at k 0 "trait/")
-        (let* ((owner (sub k 6 (len k))) (tf (get rg k)) (fs (xar-t15-known-impls owner st))
+        (let* ((owner (sub k 6 (len k))) (tf (get rg k)) (fs (xar-trait-impl-recs owner (get st "renderer-stbl")))
                (owner-st (put st "scope" (or (xar-key-mod owner) ""))))
           (xar-t15-check-erasure (cdr ks) st
             (if (xar-t15-trait-p tf) (xar-t15-check-impls fs owner owner-st seen) seen)))
@@ -801,7 +819,6 @@
                        "renderer-stbl" stbl) "imports" (xar-mod-ctx-empty nil)))
            (checked (xar-t15-check-erasure (map-keys rg) st (map))))
       (if checked (xar-t15-walk-forms forms st nil) forms))))
-;;; xa_render_t15_native.aln -- Wave-T15 Go, Erlang, and C++20 trait, generic, witness, assoc and record helpers
 ;;; ============================================================================
 ;;; Section 1: Shared Native T15 Metadata & Substitution Helpers
 ;;; ============================================================================
@@ -1415,12 +1432,6 @@
 ;;; ============================================================================
 ;;; Section 4: C++20 Wave-T15 Traits, Generics, Witnesses, Assocs & Records
 ;;; ============================================================================
-;; Render a C++20 associated-type projection `(Elem c)` as `typename Seq<C>::Elem`.
-(def xar-t15-cpp-render-projection (ty kw env stbl tpset) -> str
-  (let* ((owner (xar-t15-projection-trait ty stbl)) (tname (xar-cpp-trait-name-in (str owner) env stbl kw))
-         (aname (xar-cpp-pascal-ident (str (car ty)) kw))
-         (targs (xar-strip-blk-cmts-list (xar-cpp-render-type-list (cdr ty) kw env stbl tpset nil) nil)))
-    (cat "typename " tname "<" (string-join targs ", ") ">::" aname)))
 ;; Render a Wave-T15 trait in C++20 as a primary class template declaration `template <typename ...> struct Trait;`.
 (def xar-t15-cpp-render-trait (f env stbl) -> str
   (bind (traw _tyvar) (xar-trait-hdr f)
@@ -1591,8 +1602,8 @@
          (tuple (nth 2 meta))
          (tname (xar-cpp-trait-name-in (str trait) env stbl kw))
          (ttys (xar-strip-blk-cmts-list (xar-cpp-render-type-list tuple kw env stbl nil nil) nil))
-         (mname (xar-cpp-sanitize-ident (str method) kw))
-         (ftys (xar-t15-nat-method-formal-tys trait tuple method env stbl))
+         (raw (xar-key-base (str method))) (mname (xar-cpp-sanitize-ident raw kw))
+         (ftys (xar-t15-nat-method-formal-tys trait tuple raw env stbl))
          (vals (xar-t15-cpp-render-typed-args cargs ftys env stbl nil)))
     (cat tname "<" (string-join ttys ", ") ">::" mname "(" (string-join vals ", ") ")")))
 ;; Match a declared return type AST against a rendered C++20 type string to bind template type variables.
@@ -1623,7 +1634,6 @@
           (if (xar-all-p resolved (lambda (x) (and (stringp x) (fx> (len x) 0))))
             (cat "<" (string-join resolved ", ") ">")
             nil))))))
-;;; xa_render_t15_mobile.aln -- Wave-T15 Swift and Kotlin trait, witness, projection, bound, and record helpers
 ;; ---- Shared Swift/Kotlin Wave-T15 Helpers ----
 ;; Locate the last `.` byte in a qualified target type name, or `-1` when unqualified.
 (def- xar-t15-sk-last-dot ((s str) (i i64) (n i64) (best i64)) -> i64
