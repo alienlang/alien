@@ -1782,3 +1782,75 @@ uint32_t am_app_committed_code_epoch(const AmApp *app) {
 uint32_t am_app_committed_frame_seq(const AmApp *app) {
     return app != NULL ? app->committed_frame_seq : 0U;
 }
+
+/* ========================================================================= */
+/* Direct Native AOT Runtime Helpers (exact I_MOB 59-bit & struct semantics) */
+/* ========================================================================= */
+
+static AmVal aot_rt_fail(AmExecCtx *ctx, int *err, int code) {
+    if (err != NULL) *err = code;
+    am_ctx_fail(ctx, code);
+    return AM_NIL;
+}
+
+/* op_id: 0=+ 1=- 2=* 3=/ 4=% 5=shl 6=shr-a 7=shr-l 8=and 9=or 10=xor
+ *        11=< 12=<= 13=> 14=>= 15=min 16=max 17=abs */
+AmVal am_rt_i59_op(AmExecCtx *ctx, uint32_t op_id, AmVal av, AmVal bv, int *err) {
+    int64_t a = 0;
+    int64_t b = 0;
+    int64_t r = 0;
+    int rc = AM_OK;
+    if (!am_val_get_i64(av, &a)) return aot_rt_fail(ctx, err, AM_ERR_INVALID);
+    if (op_id == 17U) {
+        if (a < 0) {
+            if (!am_mob_sub(0, a, &r)) return aot_rt_fail(ctx, err, AM_ERR_OVERFLOW);
+        } else {
+            r = a;
+        }
+        return am_val_from_i59(r);
+    }
+    if (!am_val_get_i64(bv, &b)) return aot_rt_fail(ctx, err, AM_ERR_INVALID);
+    switch (op_id) {
+        case 0U:  if (!am_mob_add(a, b, &r)) rc = AM_ERR_OVERFLOW; break;
+        case 1U:  if (!am_mob_sub(a, b, &r)) rc = AM_ERR_OVERFLOW; break;
+        case 2U:  if (!am_mob_mul(a, b, &r)) rc = AM_ERR_OVERFLOW; break;
+        case 3U:  rc = am_mob_div_trunc(a, b, &r); break;
+        case 4U:  rc = am_mob_mod_trunc(a, b, &r); break;
+        case 5U:  rc = am_mob_shl(a, b, &r); break;
+        case 6U:  rc = am_mob_shr_arith(a, b, &r); break;
+        case 7U:  rc = am_mob_shr_log(a, b, &r); break;
+        case 8U:  r = a & b; break;
+        case 9U:  r = a | b; break;
+        case 10U: r = a ^ b; break;
+        case 11U: return am_val_from_bool(a < b);
+        case 12U: return am_val_from_bool(a <= b);
+        case 13U: return am_val_from_bool(a > b);
+        case 14U: return am_val_from_bool(a >= b);
+        case 15U: r = (a < b) ? a : b; break;
+        case 16U: r = (a > b) ? a : b; break;
+        default:  return aot_rt_fail(ctx, err, AM_ERR_INVALID);
+    }
+    if (rc != AM_OK) return aot_rt_fail(ctx, err, rc);
+    return am_val_from_i59(r);
+}
+
+AmVal am_rt_i59_clamp(AmExecCtx *ctx, AmVal xv, AmVal lov, AmVal hiv, int *err) {
+    int64_t x = 0;
+    int64_t lo = 0;
+    int64_t hi = 0;
+    if (!am_val_get_i64(xv, &x) || !am_val_get_i64(lov, &lo) || !am_val_get_i64(hiv, &hi)) {
+        return aot_rt_fail(ctx, err, AM_ERR_INVALID);
+    }
+    if (lo > hi) return aot_rt_fail(ctx, err, AM_ERR_INVALID);
+    int64_t r = (x < lo) ? lo : ((x > hi) ? hi : x);
+    return am_val_from_i59(r);
+}
+
+AmVal am_rt_struct_pred(AmExecCtx *ctx, AmVal obj, uint32_t expected_tag, int *err) {
+    (void)err;
+    if (am_val_tag(obj) != AM_TAG_STRUCT) return AM_FALSE;
+    AmObjHdr *h = am_val_obj(ctx, obj, AM_TAG_STRUCT);
+    if (h == NULL) return AM_FALSE;
+    const AmStructObj *so = (const AmStructObj *)h;
+    return am_val_from_bool(so->type_tag == expected_tag);
+}
