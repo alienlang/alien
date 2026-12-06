@@ -79,8 +79,8 @@
     (chk "rng-non-bytes-ignore"
       (match (sb/static-parse-byte-range "items=0-3" 10)
         ((sb/RangeIgnore) t) (_ nil)))
-    ;; Opus-Rev1 R85: RFC 9110 14.1.1 makes a non-zero suffix-range the one satisfiable form on an empty body; no 206
-    ;; can express it, so it is ignored (full 200), while bytes=-0 and any int-range stay unsatisfiable (416).
+    ;; Opus-Rev1 R85: RFC 9110 14.1.2 makes a non-zero suffix-range the one satisfiable form on an empty body; no 206
+    ;; can express it, so it is ignored (full 200, as 14.2 allows), while bytes=-0 and any int-range stay 416.
     (chk "rng-empty-suffix-ignore"
       (match (sb/static-parse-byte-range "bytes=-5" 0)
         ((sb/RangeIgnore) t) (_ nil)))
