@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 114 fns, 8 structs | 24 effectful]
+// [Alien pure view (rust) | 123 fns, 10 structs | 28 effectful]
 // effects: spawn=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -19,7 +19,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_h3 {
-    // export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-port, acr-h3-stop, acr-h3-connect, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+    // export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-start-opts, acr-h3-port, acr-h3-stop, acr-h3-connect, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
 
     use acr_quic as q;
 
@@ -746,7 +746,8 @@ pub mod acr_h3 {
         H3Response { status, headers, body }
     }
 
-    /// Control protocol of HTTP/3 server and client helper actors.
+    /// Control protocol of HTTP/3 server and client helper actors. H3Charge asks a server connection
+    /// actor to reserve n buffered request-body bytes for the sending stream (n <= 0 releases, unanswered).
     #[derive(Debug, Clone, PartialEq)]
     pub enum H3Ctl {
         H3Stop(Pid<H3Ack>, i64),
@@ -754,9 +755,10 @@ pub mod acr_h3 {
         H3Query(Pid<H3Ack>, i64),
         H3Polling(Pid<H3Ack>, i64),
         H3Claim(Pid<H3Ack>, i64, i64),
+        H3Charge(Pid<H3Ack>, i64, i64),
     }
 
-    /// Replies to H3Stop, H3Query, H3Polling and H3Claim.
+    /// Replies to H3Stop, H3Query, H3Polling, H3Claim and a positive H3Charge (1 granted, 0 refused).
     #[derive(Debug, Clone, PartialEq)]
     pub enum H3Ack {
         H3Ok(i64, i64),
@@ -1778,25 +1780,187 @@ pub mod acr_h3 {
         }
     }
 
-    /// Request stream actor: parse, run the handler, write the response with FIN; a frame that may not
-    /// appear on a request stream closes the connection with its H3 error code.
+    /// Largest request (frames as received) one stream may buffer before it is refused (16 MiB).
+    // local
+    fn max_request_bytes() -> i64 {
+        16777216
+    }
+
+    /// Default request-body bytes one server connection may buffer across all of its unfinished request
+    /// streams (16 MiB, the acr_h2 per-connection cap; acr-h3-start-opts sets another); without it a single peer
+    /// could pin up to 100 streams x 16 MiB, since QUIC keeps granting credit while each stream's reader consumes.
+    // local
+    fn conn_body_budget() -> i64 {
+        16777216
+    }
+
+    /// Bytes each request stream buffers before charging the connection budget, and the reservation step
+    /// after that, so requests up to 64 KiB never message the connection actor.
+    // local
+    fn body_quantum() -> i64 {
+        65536
+    }
+
+    /// Ask the connection actor to reserve n more buffered request bytes for this stream; nil when the
+    /// connection budget is exhausted or the actor does not answer.
+    // local
+    // !caps: (!io !actors)
+    fn reserve(owner: Pid<H3Ctl>, n: i64) -> bool {
+        let tag = sys_time_ns();
+        send(owner, acr_h3::H3Ctl::H3Charge(self_(), tag, n));
+        let __xar_msg = recv_timeout(5000); // recv-match
+        match __xar_msg {
+            None => {
+                None
+            }
+            Some(__xar_m) => {
+                match __xar_m {
+                    acr_h3::H3Ack::H3Ok(tg, v) if (tg == tag) => {
+                        (v == 1)
+                    }
+                    _ => None
+                }
+            }
+        }
+    }
+
+    /// Outcome of reading one request stream: the frames (nil on error, timeout, size limit or refusal),
+    /// the bytes reserved from the connection budget (to release) and whether the budget refused it.
+    pub struct H3Body {
+        pub wire: Option<String>,
+        pub held: i64,
+        pub refused: bool,
+    }
+
+    pub fn make_h3body(wire: Option<String>, held: i64, refused: bool) -> H3Body {
+        H3Body { wire, held, refused }
+    }
+
+    /// Server read-to-fin: past the free first quantum, buffered bytes are reserved from the connection
+    /// budget one quantum at a time, and a refusal stops buffering at once.
+    // local
+    // !caps: (!io !actors)
+    fn read_request(c: q::Quicconn, sid: i64, owner: Pid<H3Ctl>, acc: Vec<String>, total: i64, held: i64, deadline: i64) -> H3Body {
+        let left = al_wrap(al_div(al_wrap((deadline - sys_time_ns())), 1000000));
+        if (left <= 0) {
+            make_h3body(None, held, None)
+        } else {
+            let r = q::quic_stream_recv(c, sid, (if (left < 5000) { left } else { 5000 }));
+            if r.is_none() {
+                make_h3body(None, held, None)
+            } else {
+                let n = al_wrap((total + head(r).len()));
+                let need = al_wrap((n - al_wrap((body_quantum() + held))));
+                let grant = if (need <= 0) {
+                    0
+                } else {
+                    al_wrap((body_quantum() * al_wrap(al_div(al_wrap((need + al_wrap((body_quantum() - 1)))), body_quantum()))))
+                };
+                if (n > max_request_bytes()) {
+                    make_h3body(None, held, None)
+                } else if ((grant > 0) && (!(al_truthy(&(reserve(owner, grant)))))) {
+                    make_h3body(None, held, true)
+                } else if al_truthy(&(tail(r))) {
+                    make_h3body(bytes_concat(reverse(cons(head(r), acc))), al_wrap((held + grant)), None)
+                } else {
+                    read_request(c, sid, owner, cons(head(r), acc), n, al_wrap((held + grant)), deadline)
+                }
+            }
+        }
+    }
+
+    /// Discard the rest of a refused request stream until FIN, reset or the deadline: without
+    /// STOP_SENDING the peer keeps sending, and only reading returns that flow-control credit.
+    // local
+    // !caps: (!io !actors)
+    fn drain_until(c: q::Quicconn, sid: i64, deadline: i64) -> Symbol {
+        let left = al_wrap(al_div(al_wrap((deadline - sys_time_ns())), 1000000));
+        if (left <= 0) {
+            sym("drained")
+        } else {
+            let r = q::quic_stream_recv(c, sid, (if (left < 5000) { left } else { 5000 }));
+            if (r.is_none() || al_truthy(&(tail(r)))) {
+                sym("drained")
+            } else {
+                drain_until(c, sid, deadline)
+            }
+        }
+    }
+
+    /// Request stream actor: read within the connection budget, release the reservation, run the
+    /// handler and write the response with FIN. A frame that may not appear on a request stream closes the
+    /// connection with its H3 error code; a malformed or oversized request resets the stream with
+    /// H3_MESSAGE_ERROR and a budget refusal with H3_EXCESSIVE_LOAD, then the rest is drained.
     /// The !e parameter publishes the handler's capabilities, so calling it needs no dynamic dispatch.
     // local
     // !caps: (!io !actors !e)
-    fn request_actor(c: q::Quicconn, sid: i64, handler: impl Fn(H3Request) -> H3Response) -> Symbol {
-        let wire = read_to_fin(c, sid, None, 0, 16777216, al_wrap((sys_time_ns() + 30000000000)));
+    fn request_actor(c: q::Quicconn, sid: i64, owner: Pid<H3Ctl>, handler: impl Fn(H3Request) -> H3Response) -> Symbol {
+        let deadline = al_wrap((sys_time_ns() + 30000000000));
+        let rd = read_request(c, sid, owner, None, 0, 0, deadline);
+        let _rel = if (h3body_held(rd) > 0) {
+            send(owner, acr_h3::H3Ctl::H3Charge(self_(), 0, al_wrap((0 - h3body_held(rd)))))
+        } else {
+            None
+        };
+        let wire = h3body_wire(rd);
         let code = (if wire.is_none() { 0 } else { request_frame_code(wire, 0, None) });
         let req = (if (wire.is_none() || (code > 0)) { None } else { h3_parse_request(wire) });
         if (code > 0) {
             q::quic_close(c, code, "frame not allowed on request stream");
             sym("error")
         } else if req.is_none() {
-            q::quic_stream_reset(c, sid, 270);
-            sym("malformed")
+            q::quic_stream_reset(c, sid, (if al_truthy(&(h3body_refused(rd))) { 263 } else { 270 }));
+            if wire.is_none() {
+                drain_until(c, sid, deadline)
+            } else {
+                sym("malformed")
+            }
         } else {
             let resp = handler(req);
             q::quic_stream_send(c, sid, response_wire(resp, (h3request_method(req) == "HEAD")), true);
             sym("served")
+        }
+    }
+
+    /// Per-connection request-body accounting: the byte cap, the bytes currently reserved and each request
+    /// actor's share (released when its body is complete or the actor exits).
+    pub struct H3Budget {
+        pub cap: i64,
+        pub held: i64,
+        pub charged: HashMap<Pid<H3Ack>, i64>,
+    }
+
+    pub fn make_h3budget(cap: i64, held: i64, charged: HashMap<Pid<H3Ack>, i64>) -> H3Budget {
+        H3Budget { cap, held, charged }
+    }
+
+    /// Apply one H3Charge of n bytes from requester r (n <= 0 releases at most what r holds): returns
+    /// (reply . budget), reply 1 when granted and 0 when the cap would be exceeded.
+    // local
+    fn budget_step(b: H3Budget, r: Pid<H3Ack>, n: i64) -> (i64, H3Budget) {
+        let charged = h3budget_charged(b);
+        let held = h3budget_held(b);
+        let have = al_map_get_or(charged, r, 0);
+        let d = (if (n > 0) { (if (al_wrap((held + n)) <= h3budget_cap(b)) { n } else { 0 }) } else { (if (have < al_wrap((0 - n))) { al_wrap((0 - have)) } else { n }) });
+        let left = al_wrap((have + d));
+        cons(
+            (if ((n <= 0) || (d > 0)) { 1 } else { 0 }),
+            make_h3budget(
+                h3budget_cap(b),
+                al_wrap((held + d)),
+                (if (left > 0) { map_put(charged, r, left) } else { (if charged.contains_key(r) { map_del(charged, r) } else { charged }) })
+            )
+        )
+    }
+
+    /// Release whatever an exited request actor p still held.
+    // local
+    fn budget_drop(b: H3Budget, p: Pid<H3Ack>) -> H3Budget {
+        let charged = h3budget_charged(b);
+        if charged.contains_key(p) {
+            make_h3budget(h3budget_cap(b), al_wrap((h3budget_held(b) - charged.get(p))), map_del(charged, p))
+        } else {
+            b
         }
     }
 
@@ -1810,22 +1974,32 @@ pub mod acr_h3 {
         }
     }
 
-    /// Wait for in-flight requests to finish (bounded), then close with H3_NO_ERROR.
+    /// Wait for in-flight requests to finish (bounded), then close with H3_NO_ERROR. Budget requests keep
+    /// being answered so uploads already in flight can complete during the drain.
     // local
     // !caps: (!io !actors)
-    fn conn_drain(c: q::Quicconn, active: HashMap<Pid<H3Ctl>, i64>, deadline: i64) -> bool {
+    fn conn_drain(c: q::Quicconn, active: HashMap<Pid<H3Ctl>, i64>, deadline: i64, bud: H3Budget) -> bool {
         if ((map_keys(active).len() == 0) || (sys_time_ns() >= deadline)) {
             q::quic_close(c, 256, "server shutdown")
         } else {
             let __xar_msg = recv_timeout(50); // recv-match
             match __xar_msg {
                 None => {
-                    conn_drain(c, active, deadline)
+                    conn_drain(c, active, deadline, bud)
                 }
                 Some(__xar_m) => {
                     if (is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
                         let p = head(tail(__xar_m));
-                        conn_drain(c, untrack(active, p), deadline)
+                        conn_drain(c, untrack(active, p), deadline, budget_drop(bud, p))
+                    } else if matches!(__xar_m, acr_h3::H3Ctl::H3Charge(..)) {
+                        let reply = __xar_m.reply;
+                        let rtag = __xar_m.tag;
+                        let n = __xar_m.n;
+                        let r = budget_step(bud, reply, n);
+                        if (n > 0) {
+                            send(reply, acr_h3::H3Ack::H3Ok(rtag, head(r)));
+                        }
+                        conn_drain(c, active, deadline, tail(r))
                     } else {
                         None
                     }
@@ -1835,14 +2009,14 @@ pub mod acr_h3 {
     }
 
     /// Per-connection server actor: control stream, request dispatch, critical unidirectional stream
-    /// registration (claimed types) and graceful GOAWAY shutdown.
+    /// registration (claimed types), the request-body budget and graceful GOAWAY shutdown.
     // local
     // !caps: (!io !actors !e)
-    fn server_conn(c: q::Quicconn, handler: impl Fn(H3Request) -> H3Response, ctl_sid: i64, tag: i64, active: HashMap<Pid<H3Ctl>, i64>, max_bidi: i64, claimed: Vec<i64>) -> Symbol {
+    fn server_conn(c: q::Quicconn, handler: impl Fn(H3Request) -> H3Response, ctl_sid: i64, tag: i64, active: HashMap<Pid<H3Ctl>, i64>, max_bidi: i64, claimed: Vec<i64>, bud: H3Budget) -> Symbol {
         let __xar_msg = recv_timeout(60000); // recv-match
         match __xar_msg {
             None => {
-                server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed)
+                server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud)
             }
             Some(__xar_m) => {
                 if (false && (tg == tag)) {
@@ -1858,7 +2032,7 @@ pub mod acr_h3 {
                         } else {
                             spawn(
                                 (|| {
-                                    request_actor(c, sid, handler)
+                                    request_actor(c, sid, me, handler)
                                 }),
                                 None
                             )
@@ -1866,14 +2040,14 @@ pub mod acr_h3 {
                         let ntag = sys_time_ns();
                         monitor(p);
                         q::quic_accept_stream_async(c, ntag, 1000);
-                        server_conn(c, handler, ctl_sid, ntag, (if ((sid & 2) == 2) { active } else { map_put(active, p, sid) }), (if ((sid & 2) == 2) { max_bidi } else { (if (sid > max_bidi) { sid } else { max_bidi }) }), claimed)
+                        server_conn(c, handler, ctl_sid, ntag, (if ((sid & 2) == 2) { active } else { map_put(active, p, sid) }), (if ((sid & 2) == 2) { max_bidi } else { (if (sid > max_bidi) { sid } else { max_bidi }) }), claimed, bud)
                     } else {
                         if (!al_truthy(&(conn_open(c)))) {
                             sym("closed")
                         } else {
                             let ntag = sys_time_ns();
                             q::quic_accept_stream_async(c, ntag, 1000);
-                            server_conn(c, handler, ctl_sid, ntag, active, max_bidi, claimed)
+                            server_conn(c, handler, ctl_sid, ntag, active, max_bidi, claimed, bud)
                         }
                     }
                 } else if matches!(__xar_m, acr_h3::H3Ctl::H3Claim(..)) {
@@ -1882,24 +2056,33 @@ pub mod acr_h3 {
                     let ty = __xar_m.ty;
                     let code = h3_uni_check(claimed, ty);
                     send(reply, acr_h3::H3Ack::H3Ok(rtag, code));
-                    server_conn(c, handler, ctl_sid, tag, active, max_bidi, (if (code == 0) { cons(ty, claimed) } else { claimed }))
+                    server_conn(c, handler, ctl_sid, tag, active, max_bidi, (if (code == 0) { cons(ty, claimed) } else { claimed }), bud)
+                } else if matches!(__xar_m, acr_h3::H3Ctl::H3Charge(..)) {
+                    let reply = __xar_m.reply;
+                    let rtag = __xar_m.tag;
+                    let n = __xar_m.n;
+                    let r = budget_step(bud, reply, n);
+                    if (n > 0) {
+                        send(reply, acr_h3::H3Ack::H3Ok(rtag, head(r)));
+                    }
+                    server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, tail(r))
                 } else if (is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
                     let p = head(tail(__xar_m));
                     let reason = head(tail(tail(__xar_m)));
                     if (active.contains_key(p) && (!(al_eq(reason, sym("normal"))))) {
                         q::quic_stream_reset(c, active.get(p), 258);
                     }
-                    server_conn(c, handler, ctl_sid, tag, untrack(active, p), max_bidi, claimed)
+                    server_conn(c, handler, ctl_sid, tag, untrack(active, p), max_bidi, claimed, budget_drop(bud, p))
                 } else if matches!(__xar_m, acr_h3::H3Ctl::H3Stop(..)) {
                     let reply = __xar_m.reply;
                     let rtag = __xar_m.tag;
                     let goaway = (if (max_bidi < 0) { 0 } else { al_wrap((max_bidi + 4)) });
                     q::quic_stream_send(c, ctl_sid, h3_encode_frame(acr_h3::H3Frame::H3Goaway(goaway)), None);
-                    conn_drain(c, active, al_wrap((sys_time_ns() + 5000000000)));
+                    conn_drain(c, active, al_wrap((sys_time_ns() + 5000000000)), bud);
                     send(reply, acr_h3::H3Ack::H3Ok(rtag, goaway));
                     sym("stopped")
                 } else if matches!(__xar_m, acr_h3::H3Ctl::H3GoawaySeen(..)) {
-                    server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed)
+                    server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud)
                 } else {
                     None
                 }
@@ -1907,10 +2090,10 @@ pub mod acr_h3 {
         }
     }
 
-    /// Per-connection actor entry: open the control stream, then serve.
+    /// Per-connection actor entry: open the control stream, then serve with a request-body budget of cap bytes.
     // local
     // !caps: (!io !actors !e)
-    fn server_conn_start(c: q::Quicconn, handler: impl Fn(H3Request) -> H3Response) -> Symbol {
+    fn server_conn_start(c: q::Quicconn, handler: impl Fn(H3Request) -> H3Response, cap: i64) -> Symbol {
         let ctl = q::quic_open_stream(c, None);
         let tag = sys_time_ns();
         if (ctl < 0) {
@@ -1919,7 +2102,7 @@ pub mod acr_h3 {
         } else {
             q::quic_stream_send(c, ctl, control_preface(), None);
             q::quic_accept_stream_async(c, tag, 1000);
-            server_conn(c, handler, ctl, tag, HashMap::new(), -1, None)
+            server_conn(c, handler, ctl, tag, HashMap::new(), -1, None, make_h3budget(cap, 0, HashMap::new()))
         }
     }
 
@@ -1975,14 +2158,15 @@ pub mod acr_h3 {
         }
     }
 
-    /// Acceptor actor: accept QUIC connections and spawn a server actor for each until stopped.
+    /// Acceptor actor: accept QUIC connections and spawn a server actor (request-body budget cap) for each
+    /// until stopped.
     // local
     // !caps: (!io !actors !e)
-    fn acceptor(l: q::Quiclistener, handler: impl Fn(H3Request) -> H3Response, tag: i64, conns: Vec<Pid<H3Ctl>>) -> Symbol {
+    fn acceptor(l: q::Quiclistener, handler: impl Fn(H3Request) -> H3Response, tag: i64, conns: Vec<Pid<H3Ctl>>, cap: i64) -> Symbol {
         let __xar_msg = recv_timeout(60000); // recv-match
         match __xar_msg {
             None => {
-                acceptor(l, handler, tag, conns)
+                acceptor(l, handler, tag, conns, cap)
             }
             Some(__xar_m) => {
                 if (false && (tg == tag)) {
@@ -1992,18 +2176,18 @@ pub mod acr_h3 {
                         let qc = q::make_quicconn(p, None);
                         let cp = spawn(
                             (|| {
-                                server_conn_start(qc, handler)
+                                server_conn_start(qc, handler, cap)
                             }),
                             None
                         );
                         monitor(cp);
-                        acceptor(l, handler, ntag, cons(cp, conns))
+                        acceptor(l, handler, ntag, cons(cp, conns), cap)
                     } else {
-                        acceptor(l, handler, ntag, conns)
+                        acceptor(l, handler, ntag, conns, cap)
                     }
                 } else if (is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
                     let p = head(tail(__xar_m));
-                    acceptor(l, handler, tag, remove_pid(conns, p, None))
+                    acceptor(l, handler, tag, remove_pid(conns, p, None), cap)
                 } else if matches!(__xar_m, acr_h3::H3Ctl::H3Stop(..)) {
                     let reply = __xar_m.reply;
                     let rtag = __xar_m.tag;
@@ -2022,10 +2206,13 @@ pub mod acr_h3 {
         }
     }
 
-    /// Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config.
+    /// Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config, holding at most
+    /// max-buffered bytes of unfinished request bodies per connection (a request past it is refused with
+    /// H3_EXCESSIVE_LOAD, so it also bounds the largest request body).
     // !caps: (!io !actors !fs-ro !e)
-    pub fn acr_h3_start(host: String, port: i64, cfg: q::Quicconfig, handler: impl Fn(H3Request) -> H3Response) -> Option<H3Server> {
+    pub fn acr_h3_start_opts(host: String, port: i64, cfg: q::Quicconfig, handler: impl Fn(H3Request) -> H3Response, max_buffered: i64) -> Option<H3Server> {
         let l = q::quic_listen(host, port, cfg);
+        let cap = (if (max_buffered < 0) { 0 } else { max_buffered });
         if l.is_none() {
             None
         } else {
@@ -2033,12 +2220,18 @@ pub mod acr_h3 {
                 (|| {
                     let tag = sys_time_ns();
                     q::quic_accept_async(l, tag, 1000);
-                    acceptor(l, handler, tag, None)
+                    acceptor(l, handler, tag, None, cap)
                 }),
                 None
             );
             make_h3server(l, p, q::quic_listener_port(l))
         }
+    }
+
+    /// Start an HTTP/3 server with the default 16 MiB per-connection request-body budget.
+    // !caps: (!io !actors !fs-ro !e)
+    pub fn acr_h3_start(host: String, port: i64, cfg: q::Quicconfig, handler: impl Fn(H3Request) -> H3Response) -> Option<H3Server> {
+        acr_h3_start_opts(host, port, cfg, handler, conn_body_budget())
     }
 
     /// Bound UDP port of a server.
