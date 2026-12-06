@@ -265,7 +265,7 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`map`](../src/xa_air_lower_plan.aln#L1041) *(form)* | `(map k1 v1 ...)` | `pure` | Special-form constructor for a HAMT map (`(map)` for empty). As a first-class value (`(apply map kvs)`, `(funcall map k v)`, or an argument to a higher-order function) it is the variadic constructor, raising `map expects even number of key/value arguments` on an odd argument count. |
+| [`map`](../src/xa_air_lower_plan.aln#L1043) *(form)* | `(map k1 v1 ...)` | `pure` | Special-form constructor for a HAMT map (`(map)` for empty). As a first-class value (`(apply map kvs)`, `(funcall map k v)`, or an argument to a higher-order function) it is the variadic constructor, raising `map expects even number of key/value arguments` on an odd argument count. |
 | [`make-map`](../src/xa_air_rt_w1_data_hamt_a.aln#L1514) | `(make-map)` | `pure` | Construct an empty HAMT map. |
 | [`map-get`](../src/xa_air_rt_w1_data_hamt_a.aln#L1644) | `(map-get m key)` | `pure` | HAMT map lookup returning value or `nil` (explicit equivalent of `get`). |
 | [`map-put`](../src/xa_air_rt_w1_data_hamt_b.aln#L809) | `(map-put m key val)` | `pure` | Functional HAMT insert/update (in-place FBIP on `(!map K V)`; explicit equivalent of `put`). |
