@@ -46,7 +46,7 @@
                            (flsn 9) (ckpt 10) (woff 11) (sync 12) (err 13) (r0 14) (r1 15) (r2 16) (used 17)
                            (mask 18) (rows 19) (ring 20) (wblen 21) (opstart 22) (pathlen 23) (pinlen 24)
                            (mslot 25) (reads 26) (writes 27) (evicts 28) (walbytes 29) (scann 30) (dirlen 31)
-                           (flushes 32) (oplsn 33) (fmb 34) (dirb 35) (pdb 36) (recov 37) (dpages 38)
+                           (flushes 32) (oplsn 33) (fmb 34) (dirb 35) (pdb 36) (recov 37) (wbad 38)
                            (walthr 39) (r3 40) (mseq 41) (r4 42) (mfall 43) (rnext 44)))))
       (if (null e) (error (cat "hx: unknown header field " (str name))) (car (cdr e)))))
 
@@ -90,13 +90,22 @@
                      (if (= k n) acc (self self (+ k 1) (list 'i64-vec-set acc (list 'fx+ dst k) (nm k)))))))
       (list 'let* (binds binds (- n 1) nil) (stores stores 0 st))))
 
-  ;; Load n little-endian words of string s from byte offset so into state words b.. as straight-line stores.
+  ;; Load n little-endian words of string s from byte offset so into state words b.. as straight-line stores. A word
+  ;; outside the 61-bit fixnum range (only a corrupt or crafted image holds one) is not stored and sets register wbad,
+  ;; so the caller rejects the image instead of a later fx operator raising on a BigInt.
   (defmacro load-words (st b s so n)
     (let ((go (lambda (self k acc)
                 (if (= k n)
                   acc
-                  (self self (+ k 1)
-                        (list 'i64-vec-set acc (list 'fx+ b k) (list 'bytes-i64-at s (list 'fx+ so (* k 8)))))))))
+                  (let ((w (sym (cat "lw-w" (str k))))
+                        (a (sym (cat "lw-a" (str k)))))
+                    (list 'let*
+                          (list (list w (list 'bytes-i64-at s (list 'fx+ so (* k 8))))
+                                (list (list a '!i64-vec)
+                                      (list 'if (list 'fixnump w)
+                                            (list 'i64-vec-set acc (list 'fx+ b k) w)
+                                            (list 'i64-vec-set acc (list 'hx 'wbad) 1))))
+                          (self self (+ k 1) a)))))))
       (go go 0 st)))
 
   ;; Zero n state words from b as straight-line stores.
@@ -325,29 +334,41 @@
   (def- page-seal ((s str)) -> str
     (bytes-patch-u32 s 56 (page-crc s)))
 
-  ;; True when s is a full 4096-byte APG1 page image for pid with a valid CRC32C (the page-id word is compared
-  ;; generically, so a BigInt id decoded from disk is a mismatch, never a type error).
+  ;; True when s is a full 4096-byte APG1 page image for pid with a valid CRC32C. The CRC is checked before the page id,
+  ;; which is compared generically, so a BigInt id decoded from disk is a mismatch, never a type error.
   (def- page-valid-p ((s str) (pid i64)) -> bool
     (and (fx= (len s) 4096)
          (fx= (bytes-u32-at s 0) (PG-MAGIC))
-         (= (bytes-i64-at s 8) pid)
-         (fx= (bytes-u32-at s 56) (page-crc s))))
+         (fx= (bytes-u32-at s 56) (page-crc s))
+         (= (bytes-i64-at s 8) pid)))
+
+  ;; True when the n words of s from byte o are all 61-bit fixnums: checked on a replayed WAL record before any of its
+  ;; words is used, since bytes-i64-at returns any other word as a BigInt every fx operator rejects.
+  (def- words-fix-p ((s str) (o i64) (n i64)) -> bool
+    (cond
+      ((fx<= n 0) t)
+      ((fixnump (bytes-i64-at s o)) (words-fix-p s (fx+ o 8) (fx- n 1)))
+      (t nil)))
 
   ;; Copy words i .. e-1 of string s (word k at byte offset so + 8k) into state words b+i .. b+e-1, 16 words per
-  ;; straight-line block.
+  ;; straight-line block; a word outside the fixnum range is skipped and sets register wbad (see load-words).
   (def- words-load-range ((st !i64-vec) (b i64) (s str) (so i64) (i i64) (e i64)) -> !i64-vec
     (cond
       ((fx<= (fx+ i 16) e)
        (let ((bi (fx+ b i))
              (oi (fx+ so (fx* i 8))))
          (words-load-range (load-words st bi s oi 16) b s so (fx+ i 16) e)))
-      ((fx< i e) (words-load-range (wr st (fx+ b i) (bytes-i64-at s (fx+ so (fx* i 8)))) b s so (fx+ i 1) e))
+      ((fx< i e)
+       (let* ((w (bytes-i64-at s (fx+ so (fx* i 8))))
+              ((s1 !i64-vec) (if (fixnump w) (wr st (fx+ b i) w) (wr st (hx wbad) 1))))
+         (words-load-range s1 b s so (fx+ i 1) e)))
       (t st)))
 
   ;; Load a page whose 8 header words sit at byte so of s into the frame at b, copying only the header and the live
   ;; slot words (free slots of a frame are never read, and every page image written out zeroes them). The entries
-  ;; follow the header directly in a compact WAL image, else they sit at their slot offsets of a full page. A
-  ;; malformed layout is PG-ERR-CORRUPT.
+  ;; follow the header directly in a compact WAL image, else they sit at their slot offsets of a full page. The CRC
+  ;; word is not copied (every write recomputes it, and its high half lies outside the CRC). A malformed layout, or a
+  ;; header or live entry word outside the fixnum range, is PG-ERR-CORRUPT.
   (def- page-load-live ((st !i64-vec) (b i64) (s str) (so i64) (compact bool)) -> !i64-vec
     (let ((n (bytes-i64-at s (fx+ so 24)))
           (w4 (bytes-i64-at s (fx+ so 32))))
@@ -356,8 +377,11 @@
         (let* ((lo (fx+ 8 (fx* (fxand (fxshr w4 32) 65535) 2)))
                (eso (if compact (fx- (fx+ so 64) (fx* lo 8)) so))
                (bh b)
-               ((s1 !i64-vec) (load-words st bh s so 8)))
-          (words-load-range s1 b s eso lo (fx+ lo (fx* n 2)))))))
+               ((s0 !i64-vec) (wr st (hx wbad) 0))
+               ((sh !i64-vec) (load-words s0 bh s so 7))
+               ((s1 !i64-vec) (wr sh (fx+ b (px crc)) 0))
+               ((s2 !i64-vec) (words-load-range s1 b s eso lo (fx+ lo (fx* n 2)))))
+          (if (fx= (rd s2 (hx wbad)) 0) s2 (set-err s2 (PG-ERR-CORRUPT)))))))
 
   ;; Zero the 512 words of the page at b.
   (def- words-zero ((st !i64-vec) (b i64) (i i64)) -> !i64-vec
@@ -1287,12 +1311,12 @@
       (page-seal (cat (strbuf-to-str sb) (bytes-from-tvec (i64-vec-make 502 0) 0 502)))))
 
   ;; Write every dirty resident page (frames f..cap-1), batching up to 64 page images per io_uring submission (or
-  ;; per-page fd-pwrite when no ring is open).
+  ;; per-page fd-pwrite when no ring is open); a failed batch stops the flush, since the pager is then fenced anyway.
   (def- flush-dirty ((st !i64-vec) (f i64) (bufs (list str)) (offs (list i64)) (k i64)) -> !i64-vec (!fs !try)
     (cond
       ((or (fx>= f (rd st (hx used))) (fx>= k 64))
        (let* (((s1 !i64-vec) (flush-batch st bufs offs k)))
-         (if (fx>= f (rd s1 (hx used))) s1 (flush-dirty s1 f nil nil 0))))
+         (if (or (errp s1) (fx>= f (rd s1 (hx used)))) s1 (flush-dirty s1 f nil nil 0))))
       ((and (fx= (rd st (fmx f 2)) 1) (fx>= (rd st (fmx f 0)) 0)) (page-out st f 1 bufs offs k))
       (t (flush-dirty st (fx+ f 1) bufs offs k))))
 
@@ -1354,10 +1378,9 @@
              (ok3 (and ok2 (fx= (fd-ftruncate wfd 0) 0) (or (fx= (rd s1 (hx sync)) 0) (fx= (fd-fdatasync wfd) 0)))))
         (if (not ok3)
           (set-err s1 (PG-ERR-IO))
-          (let ((lsn (rd s1 (hx lsn)))
-                (np (rd s1 (hx npages))))
-            (dir-fsync (wr (wr (wr (wr (wr (wr s1 (hx mslot) slot) (hx mseq) seq) (hx ckpt) lsn) (hx woff) 0) (hx flsn) lsn)
-                           (hx dpages) np)))))))
+          (let ((lsn (rd s1 (hx lsn))))
+            (dir-fsync (wr (wr (wr (wr (wr s1 (hx mslot) slot) (hx mseq) seq) (hx ckpt) lsn) (hx woff) 0) (hx flsn)
+                           lsn)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 11. Recovery: meta selection, WAL replay with LSN idempotence and torn-tail truncation
@@ -1383,9 +1406,9 @@
            (<= ht 31) (fixp rows) (>= rows 0))))
 
   ;; Load the newer valid meta slot into the header (checkpoint LSN, root, page count, height, rows); none valid sets
-  ;; PG-ERR-CRC and a selected slot with an out-of-range field PG-ERR-CORRUPT. A failed read of either slot is
-  ;; PG-ERR-IO, never a fall back to the other slot: the unread one may be the newest checkpoint, after which the WAL
-  ;; no longer holds what the older slot would need.
+  ;; PG-ERR-CRC and a selected slot with an out-of-range field PG-ERR-CORRUPT. A failed or short read of either slot
+  ;; is PG-ERR-IO, never a fall back to the other slot: the unread one may be the newest checkpoint, after which the
+  ;; WAL no longer holds what the older slot would need. mfall records a fall back past an invalid slot.
   (def- meta-load ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
     (let* ((dbfd (rd st (hx dbfd)))
            (r0 (pread-or-nil dbfd 4096 0))
@@ -1397,19 +1420,17 @@
            (slot (if (fx> q1 q0) 1 0))
            (m (if (fx= slot 1) m1 m0)))
       (cond
-        ((or (null r0) (null r1)) (set-err st (PG-ERR-IO)))
+        ((or (fx< (len m0) 4096) (fx< (len m1) 4096)) (set-err st (PG-ERR-IO)))
         ((and (fx< q0 0) (fx< q1 0)) (set-err st (PG-ERR-CRC)))
         ((not (meta-fields-ok-p m)) (set-err st (PG-ERR-CORRUPT)))
         (t
-         (wr (wr (wr (wr (wr (wr (wr (wr (wr (wr (wr st (hx mfall) (if (or (fx< q0 0) (fx< q1 0)) 1 0)) (hx mslot) slot) (hx mseq) (if (fx= slot 1) q1 q0)) (hx ckpt)
-                                             (bytes-i64-at m 16))
-                                         (hx lsn) (bytes-i64-at m 16))
-                                     (hx flsn) (bytes-i64-at m 16))
-                                 (hx root) (bytes-i64-at m 24))
-                             (hx npages) (bytes-i64-at m 32))
-                         (hx height) (bytes-i64-at m 40))
-                     (hx rows) (bytes-i64-at m 48))
-             (hx dpages) (fxshr (fd-size dbfd) 12))))))
+         (let* ((lsn (bytes-i64-at m 16))
+                ((s1 !i64-vec) (wr (wr (wr st (hx mfall) (if (or (fx< q0 0) (fx< q1 0)) 1 0)) (hx mslot) slot) (hx mseq)
+                                   (if (fx= slot 1) q1 q0))))
+           (wr (wr (wr (wr (wr (wr (wr s1 (hx ckpt) lsn) (hx lsn) lsn) (hx flsn) lsn) (hx root) (bytes-i64-at m 24))
+                           (hx npages) (bytes-i64-at m 32))
+                       (hx height) (bytes-i64-at m 40))
+               (hx rows) (bytes-i64-at m 48)))))))
 
   ;; True for a record type that edits one page (pid in word 2): leaf put, delete, insert, internal insert, the two
   ;; image kinds, separator rewrite, trim and bulk add.
@@ -1417,15 +1438,18 @@
     (or (and (fx>= ty 1) (fx<= ty 6) (not (fx= ty (wx meta)))) (and (fx>= ty (wx cimg)) (fx<= ty (wx bulk)))))
 
   ;; Redo a bulk-add record (cnt entries at byte po+16 of p, side 0 prepend / 1 append, sz record words) on the page
-  ;; at b; a size mismatch or a page without room is PG-ERR-WAL.
+  ;; at b; a size mismatch, a page without room or an entry word outside the fixnum range is PG-ERR-WAL.
   (def- bulk-replay ((st !i64-vec) (b i64) (p str) (po i64) (sz i64)) -> !i64-vec
     (let ((cnt (bytes-i64-at p po))
           (side (bytes-i64-at p (fx+ po 8))))
       (if (not (and (>= cnt 1) (<= cnt (MAXE)) (or (= side 0) (= side 1)) (fx= sz (fx+ 5 (fx* cnt 2)))))
         (set-err st (PG-ERR-WAL))
-        (let* (((s1 !i64-vec) (bulk-room st b cnt side))
+        (let* (((s1 !i64-vec) (bulk-room (wr st (hx wbad) 0) b cnt side))
                (dst (rd s1 (hx r2))))
-          (if (errp s1) s1 (words-load-range s1 dst p (fx+ po 16) 0 (fx* cnt 2)))))))
+          (if (errp s1)
+            s1
+            (let (((s2 !i64-vec) (words-load-range s1 dst p (fx+ po 16) 0 (fx* cnt 2))))
+              (if (fx= (rd s2 (hx wbad)) 0) s2 (set-err s2 (PG-ERR-WAL)))))))))
 
   ;; Redo a compact page image (sz record words) on the page at b; a size that disagrees with its key count is
   ;; PG-ERR-WAL and a malformed layout PG-ERR-CORRUPT.
@@ -1503,10 +1527,12 @@
         (set-err st (PG-ERR-WAL)))))
 
   ;; Replay the records of one verified block payload p (nw words) from word w, skipping LSNs at or below the
-  ;; checkpoint and tracking the highest LSN seen. Writers assign consecutive LSNs and a checkpoint truncates the WAL
-  ;; only after its meta page is durable, so the records form one run that starts at or below checkpoint + 1. A gap
-  ;; (the run starting later, as after falling back to the older meta slot when the newest one fails its CRC once the
-  ;; WAL was already truncated past the older checkpoint) is PG-ERR-WAL instead of a silently stale tree; rnext holds
+  ;; checkpoint and tracking the highest LSN seen. Every word of a record is checked to be a fixnum (its header word
+  ;; with generic comparisons) before any is used, so a crafted CRC-valid block is PG-ERR-WAL, never an uncaught
+  ;; BigInt. Writers assign consecutive LSNs from 1 and a checkpoint truncates the WAL only after its meta page is
+  ;; durable, so the records form one run that starts at or below checkpoint + 1. A gap (the run starting later, as
+  ;; after falling back to the older meta slot when the newest one fails its CRC once the WAL was already truncated
+  ;; past the older checkpoint) or an LSN at or below 0 is PG-ERR-WAL instead of a silently stale tree; rnext holds
   ;; the next expected LSN (0 before the first record).
   (def- replay-recs ((st !i64-vec) (p str) (w i64) (nw i64)) -> !i64-vec (!fs !fs-ro !try)
     (if (or (fx>= w nw) (errp st))
@@ -1516,14 +1542,15 @@
              (h (if (and (>= h0 0) (< h0 1099511627776)) h0 0))
              (ty (fxand h 255))
              (sz (fxshr h 8))
-             (fits0 (and (fx> h 0) (fx>= sz (rec-min-words ty)) (fx<= sz (fx- nw w))))
+             (fits0 (and (fx> h 0) (fx>= sz (rec-min-words ty)) (fx<= sz (fx- nw w))
+                         (words-fix-p p (fx+ o 8) (fx- sz 1))))
              (lsn0 (if fits0 (bytes-i64-at p (fx+ o 8)) 0))
              (pid0 (if fits0 (bytes-i64-at p (fx+ o 16)) 0))
              (fits (and fits0 (fixp lsn0) (fixp pid0)))
              (lsn (if fits lsn0 0))
              (pid (if fits pid0 0))
              (nx (rd st (hx rnext)))
-             (gap (if (fx= nx 0) (fx> lsn (fx+ (rd st (hx ckpt)) 1)) (not (fx= lsn nx)))))
+             (gap (or (fx<= lsn 0) (if (fx= nx 0) (fx> lsn (fx+ (rd st (hx ckpt)) 1)) (not (fx= lsn nx))))))
         (cond
           ((not fits) (set-err st (PG-ERR-WAL)))
           ((and (page-rec-p ty) (or (fx< pid 2) (fx> pid 1099511627776))) (set-err st (PG-ERR-WAL)))
@@ -1543,22 +1570,26 @@
              (replay-recs s2 p (fx+ w sz) nw)))))))
 
   ;; Replay WAL blocks from byte offset off; the first incomplete, mis-framed (including a word count past the staging
-  ;; buffer, more than any writer emits) or CRC-failing block is a torn tail and the WAL is truncated there. A failed
-  ;; OS read is PG-ERR-IO and truncates nothing.
+  ;; buffer, more than any writer emits) or CRC-failing block is a torn tail and the WAL is truncated there (the word
+  ;; count is compared generically, so a torn header can never surface as a BigInt). A failed OS read, or a read that
+  ;; comes up short inside the size the file reported, is PG-ERR-IO and truncates nothing.
   (def- replay-blocks ((st !i64-vec) (off i64) (size i64)) -> !i64-vec (!fs !fs-ro !try)
     (let* ((wfd (rd st (hx walfd)))
-           (hr (if (fx<= (fx+ off 32) size) (pread-or-nil wfd 32 off) ""))
+           (inh (fx<= (fx+ off 32) size))
+           (hr (if inh (pread-or-nil wfd 32 off) ""))
            (hdr (if (null hr) "" hr))
-           (nw (if (fx= (len hdr) 32) (bytes-i64-at hdr 16) -1))
-           (okh (and (fx= (len hdr) 32) (fx= (bytes-u32-at hdr 0) (WAL-MAGIC)) (> nw 0) (<= nw (rx wbcap))
+           (full (fx= (len hdr) 32))
+           (nw (if full (bytes-i64-at hdr 16) -1))
+           (okh (and full (fx= (bytes-u32-at hdr 0) (WAL-MAGIC)) (> nw 0) (<= nw (rx wbcap))
                      (<= nw (fxshr (fx- size (fx+ off 32)) 3))))
            (pr (if okh (pread-or-nil wfd (fx* nw 8) (fx+ off 32)) ""))
            (p (if (null pr) "" pr))
-           (okc (and okh (fx= (len p) (fx* nw 8))
+           (short (or (and inh (not full)) (and okh (not (fx= (len p) (fx* nw 8))))))
+           (okc (and okh (not short)
                      (fx= (bytes-u32-at hdr 24) (crc32c-str (crc32c-str 0 hdr 0 24) p 0 (len p))))))
       (cond
         ((errp st) st)
-        ((or (null hr) (null pr)) (set-err st (PG-ERR-IO)))
+        ((or (null hr) (null pr) short) (set-err st (PG-ERR-IO)))
         (okc (replay-blocks (replay-recs st p 0 nw) (fx+ off (fx+ 32 (fx* nw 8))) size))
         ((fx< off size) (if (fx= (fd-ftruncate wfd off) 0) (wr st (hx woff) off) (set-err st (PG-ERR-IO))))
         (t (wr st (hx woff) off)))))
@@ -1589,16 +1620,18 @@
           (scan-chunk s pid0 (fx+ i 1) k mx rows)))))
 
   ;; Scan data pages pid .. np-1 of pager.db 64 pages per read for (highest page LSN . leaf row total), or nil when a
-  ;; read fails.
-  (def- scan-pages ((fd i64) (pid i64) (np i64) (mx i64) (rows i64)) -> (? (pair i64 i64)) (!fs-ro !try)
+  ;; read fails or comes up short below the fp pages the file was reported to hold (pages past them were never written).
+  (def- scan-pages ((fd i64) (pid i64) (np i64) (fp i64) (mx i64) (rows i64)) -> (? (pair i64 i64)) (!fs-ro !try)
     (if (fx>= pid np)
       (cons mx rows)
       (let* ((k (if (fx< (fx- np pid) 64) (fx- np pid) 64))
-             (s (pread-or-nil fd (fx* k 4096) (fx* pid 4096))))
-        (if (null s)
+             (want (if (fx< (fx- fp pid) k) (fx- fp pid) k))
+             (r0 (pread-or-nil fd (fx* k 4096) (fx* pid 4096)))
+             (s (if (null r0) "" r0)))
+        (if (or (null r0) (fx< (len s) (fx* want 4096)))
           nil
           (let ((r (scan-chunk s pid 0 (fxshr (len s) 12) mx rows)))
-            (scan-pages fd (fx+ pid k) np (car r) (cdr r)))))))
+            (scan-pages fd (fx+ pid k) np fp (car r) (cdr r)))))))
 
   ;; Rows reachable on disk from page pid: descend leftmost children to the first leaf, then sum the key counts along
   ;; the right-sibling chain, so unreachable pages (left by a bulk load cut short) are never counted. -1 when a page
@@ -1622,13 +1655,13 @@
   ;; After recovering from the older meta slot because the other one is unreadable (a torn or rotted meta write), the
   ;; checkpointed data file may hold pages newer than that meta: raise the LSN counter above every page LSN (so later
   ;; records are never skipped as already applied), recount the rows along the leaf chain reachable from the root
-  ;; (the leaf page total only when that chain is unreadable), keep the page count at least the file's, and
-  ;; checkpoint again. A failed read is PG-ERR-IO.
-  (def- fallback-fix ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
+  ;; (the leaf page total only when that chain is unreadable), keep the page count at least the file's (dbsz bytes,
+  ;; the size open-sized queried, so no second statx can fail here), and checkpoint again. A failed read is PG-ERR-IO.
+  (def- fallback-fix ((st !i64-vec) (dbsz i64)) -> !i64-vec (!fs !fs-ro !try)
     (let* ((dbfd (rd st (hx dbfd)))
-           (fp (fxshr (fd-size dbfd) 12))
+           (fp (fxshr dbsz 12))
            (np (if (fx> fp (rd st (hx npages))) fp (rd st (hx npages))))
-           (r (scan-pages dbfd 2 np -1 0))
+           (r (scan-pages dbfd 2 np fp -1 0))
            (cr (if (null r) -2 (chain-rows dbfd (rd st (hx root)) np 0 0))))
       (if (or (null r) (fx= cr -2))
         (set-err st (PG-ERR-IO))
@@ -1637,18 +1670,21 @@
           (pager-checkpoint (wr (wr (wr (wr (wr st (hx lsn) lsn) (hx flsn) lsn) (hx rows) rows) (hx npages) np)
                                 (hx mfall) 0))))))
 
-  ;; Recover an existing database: load the meta page, replay the WAL, then checkpoint the recovered state (and
-  ;; repair the counters when the older meta slot had to be used).
-  (def- recover ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
+  ;; Recover an existing database whose files hold dbsz and wsz bytes (the sizes open-sized queried): load the meta
+  ;; page, replay the WAL, then checkpoint the recovered state (and repair the counters when the older meta slot had
+  ;; to be used). A negative size (a failed statx) is PG-ERR-IO before any replay, never an empty WAL that the
+  ;; checkpoint would then truncate along with every uncheckpointed commit.
+  (def- recover ((st !i64-vec) (wsz i64) (dbsz i64)) -> !i64-vec (!fs !fs-ro !try)
     (let* (((s1 !i64-vec) (meta-load st)))
-      (if (errp s1)
-        s1
-        (let* ((wsz (fd-size (rd s1 (hx walfd))))
-               ((s2 !i64-vec) (replay-blocks (wr s1 (hx recov) 1) 0 wsz))
-               ((s3 !i64-vec) (drop-blank (wr s2 (hx recov) 0) 0))
-               (lsn (rd s3 (hx lsn)))
-               ((s4 !i64-vec) (pager-checkpoint (wr s3 (hx flsn) lsn))))
-          (if (and (fx= (rd s4 (hx mfall)) 1) (not (errp s4))) (fallback-fix s4) s4)))))
+      (cond
+        ((errp s1) s1)
+        ((or (fx< wsz 0) (fx< dbsz 0)) (set-err s1 (PG-ERR-IO)))
+        (t
+         (let* (((s2 !i64-vec) (replay-blocks (wr s1 (hx recov) 1) 0 wsz))
+                ((s3 !i64-vec) (drop-blank (wr s2 (hx recov) 0) 0))
+                (lsn (rd s3 (hx lsn)))
+                ((s4 !i64-vec) (pager-checkpoint (wr s3 (hx flsn) lsn))))
+           (if (and (fx= (rd s4 (hx mfall)) 1) (not (errp s4))) (fallback-fix s4 dbsz) s4))))))
 
   ;; Format a fresh database: an empty root leaf at page 2, then a checkpoint writes it and both meta slots.
   (def- format-new ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
@@ -1711,38 +1747,49 @@
                               (hx sync) (if (fx= sync 0) 0 1))))
       (open-finish (open-files s1 dbfd wfd lk lk-ok))))
 
-  ;; Validate the opened files and bring the database up: a missing fd or a failed flock (EAGAIN = PG-ERR-LOCKED,
-  ;; any other errno = PG-ERR-IO) fails; both files empty, or a pager.db an interrupted first open left behind,
-  ;; formats a fresh database; a pager.db shorter than its two meta pages (or empty beside a non-empty WAL) is
-  ;; truncated or corrupt and fails closed with PG-ERR-CORRUPT, the file left untouched; anything else is recovered.
+  ;; Validate the opened files and bring the database up: a missing fd or a failed flock (EAGAIN = PG-ERR-LOCKED, any
+  ;; other errno = PG-ERR-IO) fails; otherwise open-sized decides from the two file sizes, each queried exactly once.
   (def- open-files ((st !i64-vec) (dbfd i64) (wfd i64) (lk i64) (lk-ok bool)) -> !i64-vec (!fs !fs-ro !try)
     (cond
       ((or (fx< dbfd 0) (fx< wfd 0)) (set-err st (PG-ERR-IO)))
       ((fx= lk -11) (set-err st (PG-ERR-LOCKED)))
       ((not lk-ok) (set-err st (PG-ERR-IO)))
-      ((and (fx= (fd-size dbfd) 0) (fx= (fd-size wfd) 0)) (format-new st))
-      ((fx< (fd-size dbfd) 8192) (set-err st (PG-ERR-CORRUPT)))
-      ((unformatted-p dbfd wfd) (format-new st))
-      (t (recover st))))
+      (t (open-sized st dbfd (fd-size dbfd) (fd-size wfd)))))
 
-  ;; True when the bytes of s in [i, n) are all zero (n - i a multiple of 8).
+  ;; Bring the database up from its file sizes. A failed size query (fd-size returns -errno, as on a statx EIO) is
+  ;; PG-ERR-IO, never PG-ERR-CORRUPT nor a recovery that reads the WAL as empty and truncates it. Both files empty, or
+  ;; a pager.db an interrupted first open left behind, formats a fresh database (a failed or short read of that
+  ;; candidate is PG-ERR-IO); a pager.db shorter than its two meta pages (or empty beside a non-empty WAL) is
+  ;; truncated or corrupt and fails closed with PG-ERR-CORRUPT, the file left untouched; anything else is recovered.
+  (def- open-sized ((st !i64-vec) (dbfd i64) (dbsz i64) (walsz i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* ((cand (and (fx= dbsz 12288) (fx= walsz 0)))
+           (r (if cand (pread-or-nil dbfd 12288 0) ""))
+           (s (if (null r) "" r)))
+      (cond
+        ((or (fx< dbsz 0) (fx< walsz 0)) (set-err st (PG-ERR-IO)))
+        ((and (fx= dbsz 0) (fx= walsz 0)) (format-new st))
+        ((fx< dbsz 8192) (set-err st (PG-ERR-CORRUPT)))
+        ((and cand (not (fx= (len s) 12288))) (set-err st (PG-ERR-IO)))
+        ((and cand (unformatted-p s)) (format-new st))
+        (t (recover st walsz dbsz)))))
+
+  ;; True when the bytes of s in [i, n) are all zero (n - i a multiple of 4), read as u32 words (always fixnums, so a
+  ;; flipped high bit can never surface as a BigInt).
   (def- zero-p ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((fx= (bytes-i64-at s i) 0) (zero-p s (fx+ i 8) n))
+      ((fx= (bytes-u32-at s i) 0) (zero-p s (fx+ i 4) n))
       (t nil)))
 
-  ;; True when pager.db is exactly what a first open interrupted before its first meta write leaves (a crash, or an
-  ;; I/O error such as ENOSPC): three pages, both meta slots still all zero, page 2 zero or the still-empty root leaf,
-  ;; and an empty WAL. No open ever returned on such a file, so it holds no row and is formatted afresh instead of
-  ;; failing every later open with PG-ERR-CRC.
-  (def- unformatted-p ((dbfd i64) (wfd i64)) -> bool (!fs-ro !try)
-    (let* ((r (if (and (fx= (fd-size wfd) 0) (fx= (fd-size dbfd) 12288)) (pread-or-nil dbfd 12288 0) nil))
-           (s (if (null r) "" r)))
-      (and (fx= (len s) 12288) (zero-p s 0 8192)
-           (or (zero-p s 8192 12288)
-               (let ((p2 (sub s 8192 12288)))
-                 (and (page-valid-p p2 2) (fx= (bytes-u32-at p2 4) 2) (fx= (bytes-i64-at p2 24) 0)))))))
+  ;; True when the 12,288 bytes s of a pager.db beside an empty WAL are exactly what a first open interrupted before
+  ;; its first meta write leaves (a crash, or an I/O error such as ENOSPC): both meta slots still all zero and page 2
+  ;; zero or the never-modified empty root leaf (a leaf with page LSN 0 and no keys). No open ever returned on such a
+  ;; file, so it holds no row and is formatted afresh instead of failing every later open with PG-ERR-CRC.
+  (def- unformatted-p ((s str)) -> bool
+    (and (fx= (len s) 12288) (zero-p s 0 8192)
+         (or (zero-p s 8192 12288)
+             (let ((p2 (sub s 8192 12288)))
+               (and (page-valid-p p2 2) (fx= (bytes-u32-at p2 4) 2) (zero-p p2 16 32))))))
 
   ;; On a failed open, close the ring and both fds (releasing the flock) and mark them closed (-1), so the caller
   ;; never leaks them and pager-close or pager-crash-close on the returned state is a harmless no-op.
