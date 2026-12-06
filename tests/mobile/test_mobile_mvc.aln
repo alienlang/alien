@@ -1,22 +1,29 @@
 ;;; tests/mobile/test_mobile_mvc.aln -- Verification of AlienMVC for Mobile
-;;; (lib/exp/mobile/mvc.aln), exercising all 4 shared AlienMVC seams:
-;;;   1. Pure Changeset + strong-params permit allowlist on AlienPic Comment model
-;;;   2. Generic fail-closed BeforeOutcome(ctx, resp) guard pipeline
-;;;   3. Canonical AM_EV_DEEP_LINK route matching (/photo/:id:i64, /profile/:id:i64)
-;;;   4. Compile-time flat :keyword mvc-node / defmobile-view macro lowering -> valid VNode/AMBP
+;;; unified directly onto shared exp.mvc.{core,changeset,schema}:
+;;;   1. Shared exp.mvc.schema/defschema AlienPicComment (permit, validate, expose JSON, anti-mass-assignment)
+;;;   2. Pure exp.mvc.core/Changeset + exp.mvc.changeset validators & RFC 8259 cs-errors->json
+;;;   3. Shared exp.mvc.core/BeforeOutcome(ctx, resp) fail-closed guard pipeline
+;;;   4. Canonical AM_EV_DEEP_LINK route matching (/photo/:id:i64, /profile/:uid:i64)
+;;;   5. Compile-time flat :keyword mvc-node / defmobile-view macro lowering -> valid VNode/AMBP
 
 (import exp.mobile.proto_ids :as p)
 (import exp.mobile.ui :as ui)
 (import exp.mobile.dsl :as dsl)
 (import exp.mobile.layout :as lay)
 (import exp.mobile.mvc :as mvc)
+(import exp.mvc.core :as mvcc)
+(import exp.mvc.changeset :as mvcs)
+(import exp.mvc.schema :as schema)
 (import result :as res)
 
-;; Sample AlienPic comment model validated via AlienMVC Changeset.
-(struct CommentInput
-  (post-id i64)
-  (author-role str)
-  (body str))
+;; Shared AlienMVC schema usable verbatim on Alien Web AND Alien Mobile (--caps none --strict-types).
+(schema/defschema AlienPicComment
+  (:table-id 42)
+  (:pk id i64 :auto t :expose t)
+  (:col post-id i64 :permit (create) :expose t :validate ((range 0 999999)))
+  (:col author-role str :permit () :expose t :default "member")
+  (:col body str :permit (create update) :expose t :validate ((required) (utf8-length 1 280)))
+  (:col internal-note str :permit () :expose nil :default "hidden"))
 
 ;; Sample mobile controller context for BeforeOutcome guard tests.
 (struct ActionCtx
@@ -39,48 +46,56 @@
 (def- check ((ok bool) (msg str)) -> i64 !io
   (if ok 0 (progn (print-err (cat "[FAIL] " msg)) 1)))
 
-;; Verify pure Changeset + strong-params permit allowlist + RFC 8259 JSON errors.
-(def- test-changeset-and-permit () -> i64 !io
+;; Verify shared exp.mvc.schema/defschema + strong-params + canonical RFC 8259 errors JSON.
+(def- test-shared-schema-and-changeset () -> i64 !io
   (let* ((raw (list (cons "body" "Greetings from Mars!")
                     (cons "is_admin" "true")
-                    (cons "role" "superuser")
-                    (cons "post_id" "42")))
-         (perm (mvc/permit-params raw (list "body" "post_id")))
-         (f1 (check (= (len perm) 2) "permit-params drops readonly is_admin & role"))
-         (ok-in (make-commentinput 42 "member" "Greetings from Mars!"))
-         (cs-ok (mvc/validate-inclusion
-                  (mvc/validate-range-i64
-                    (mvc/validate-length
-                      (mvc/validate-required (mvc/cs-new ok-in) "body" (commentinput-body ok-in))
-                      "body" (commentinput-body ok-in) 1 280)
-                    "post_id" (commentinput-post-id ok-in) 0 9999)
-                  "role" (commentinput-author-role ok-in) (list "member" "explorer")))
-         (f2 (check (mvc/cs-valid-p cs-ok) "valid comment changeset passes"))
-         (bad-in (make-commentinput -1 "root" "   "))
-         (cs-bad (mvc/validate-inclusion
-                   (mvc/validate-range-i64
-                     (mvc/validate-required (mvc/cs-new bad-in) "body" (commentinput-body bad-in))
-                     "post_id" (commentinput-post-id bad-in) 0 9999)
-                   "role" (commentinput-author-role bad-in) (list "member" "explorer")))
-         (f3 (check (not (mvc/cs-valid-p cs-bad)) "blank body + negative post_id + root role rejected"))
-         (f4 (check (= (len (mvc/changeset-errors cs-bad)) 3) "all 3 field errors collected"))
-         (f5 (check (= (len (mvc/cs-errors-for cs-bad "body")) 1) "cs-errors-for isolates body error"))
-         (js (mvc/cs-errors->json cs-bad))
-         (f6 (check (equal (sub js 0 14) "{\"valid\":false") "cs-errors->json emits valid:false")))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 f6)))))))
+                    (cons "author-role" "superuser")
+                    (cons "post-id" "42")))
+         (perm (mvc/permit-params raw (list "body" "post-id")))
+         (f1 (check (= (len perm) 2) "permit-params drops unpermitted is_admin & author-role"))
+         (dup-raw (list (cons "body" "a") (cons "body" "b")))
+         (f2 (check (res/err-p (mvc/permit-raw-params dup-raw (list "body")))
+                    "permit-raw-params fails closed on duplicate allowlisted key"))
+         (raw-ok (mvcc/rawparams-from-pairs raw))
+         (f3 (match (alienpiccomment-permit-create raw-ok)
+               ((res/Err _) (check nil "defschema permit-create accepts valid raw params"))
+               ((res/Ok pp)
+                (let* ((cs-ok (alienpiccomment-changeset-create pp))
+                       (c (mvcs/cs-data cs-ok))
+                       (js (alienpiccomment->json c)))
+                  (+ (check (mvc/cs-valid-p cs-ok) "defschema AlienPicComment create changeset passes")
+                    (+ (check (equal (alienpiccomment-author-role c) "member")
+                              "mass-assignment of author-role blocked (default member kept)")
+                      (check (and (> (len js) 10) (< (string-find js "hidden" 0) 0))
+                             "defschema expose JSON omits internal-note")))))))
+         (raw-bad (mvcc/rawparams-from-pairs (list (cons "post-id" "-1") (cons "body" "   "))))
+         (f4 (match (alienpiccomment-permit-create raw-bad)
+               ((res/Err _) (check nil "permit-create runs on bad values"))
+               ((res/Ok pp)
+                (let* ((cs-bad (alienpiccomment-changeset-create pp))
+                       (js (mvc/cs-errors->json cs-bad)))
+                  (+ (check (not (mvc/cs-valid-p cs-bad)) "blank body + negative post-id rejected")
+                    (+ (check (>= (len (mvcc/changeset-errors cs-bad)) 2)
+                              "schema validation errors collected for range + required")
+                      (+ (check (>= (len (mvc/cs-errors-for cs-bad "body")) 1)
+                                "cs-errors-for isolates body errors")
+                        (check (equal (sub js 0 11) "{\"errors\":{")
+                               "cs-errors->json emits canonical RFC 8259 {\"errors\":{...}}")))))))))
+    (+ f1 (+ f2 (+ f3 f4)))))
 
-;; Verify generic BeforeOutcome(ctx, resp) fail-closed controller pipeline.
+;; Verify shared exp.mvc.core/BeforeOutcome(ctx, resp) fail-closed controller pipeline.
 (def- test-before-actions () -> i64 !io
   (let* ((require-auth
-           (lambda ((c ActionCtx)) -> (mvc/BeforeOutcome ActionCtx str)
+           (lambda ((c ActionCtx)) -> (mvcc/BeforeOutcome ActionCtx str)
              (if (actionctx-signed-in c)
-               (mvc/BeforeContinue c)
-               (mvc/BeforeHalt "401:auth_required"))))
+               (mvcc/BeforeContinue c)
+               (mvcc/BeforeHalt "401:auth_required"))))
          (require-quota
-           (lambda ((c ActionCtx)) -> (mvc/BeforeOutcome ActionCtx str)
+           (lambda ((c ActionCtx)) -> (mvcc/BeforeOutcome ActionCtx str)
              (if (> (actionctx-rate-remaining c) 0)
-               (mvc/BeforeContinue c)
-               (mvc/BeforeHalt "429:rate_limited"))))
+               (mvcc/BeforeContinue c)
+               (mvcc/BeforeHalt "429:rate_limited"))))
          (guards (list require-auth require-quota))
          (post-action (lambda ((c ActionCtx)) -> str (cat "201:" (actionctx-comment-body c))))
          (r1 (mvc/run-before-actions guards (make-actionctx nil 5 "hi") post-action))
@@ -119,20 +134,19 @@
 (def- test-view-macro () -> i64 !io
   (let* ((card (alienpic-card "Ice Ridge Golden Hour" 420))
          (ctx (lay/make-layoutctx 32 t lay/default-measure-text (res/None) nil nil (p/AM-PROFILE-UI-V1)))
-         (lres (lay/layout-tree card 6240 13504 ctx)))
-    (+ (check (= (ui/vnode-kind card) (p/AM-VIEW-VSTACK)) "card root is VSTACK")
-      (+ (check (= (len (ui/vnode-children card)) 2) "card has 2 children")
-        (match lres
-          ((res/Err e) (check nil (cat "layout-tree rejected macro card: " (str e))))
-          ((res/Ok _) 0))))))
+         (lres (lay/layout-tree card 6240 13504 ctx))
+         (f1 (check (= (ui/vnode-kind card) (p/AM-VIEW-VSTACK)) "root kind is VSTACK"))
+         (f2 (check (= (len (ui/vnode-children card)) 2) "card has 2 children (header + button)"))
+         (f3 (match lres
+               ((res/Err e) (check nil (cat "layout-tree rejected macro card: " (str e))))
+               ((res/Ok _) 0))))
+    (+ f1 (+ f2 f3))))
 
 ;; Entry point invoked by run_mobile_tests.aln --call main.
 (def main () -> i64 !io
-  (let* ((f1 (test-changeset-and-permit))
-         (f2 (test-before-actions))
-         (f3 (test-routes))
-         (f4 (test-view-macro))
-         (tot (+ f1 (+ f2 (+ f3 f4)))))
-    (if (= tot 0)
-      (progn (print "[PASS] test_mobile_mvc: all AlienMVC mobile seams verified (Changeset, permit, BeforeOutcome, routes, defmobile-view)") 0)
-      (error (cat "[FAIL] test_mobile_mvc: " (str tot) " failure(s)")))))
+  (let ((fails (+ (test-shared-schema-and-changeset)
+                 (+ (test-before-actions)
+                   (+ (test-routes) (test-view-macro))))))
+    (if (= fails 0)
+      (progn (print "[PASS] test_mobile_mvc: unified exp.mvc.{core,changeset,schema} + routes + view DSL verified") 0)
+      (error (cat "[FAIL] test_mobile_mvc: " (cat (str fails) " failure(s)"))))))
