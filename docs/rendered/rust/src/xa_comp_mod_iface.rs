@@ -2545,7 +2545,7 @@ pub fn xa_lean_inst_checks(ins: Val, va: Val, tbl: Val, acc: Val) -> Val {
         20 => {
             xa_lean_push_aluimm(20, 0, nth(1, ins), acc)
         }
-        34 | 35 | 36 | 137 => {
+        34 | 35 | 36 | 137 | 183 => {
             xa_lean_push_shiftimm(op, nth(1, ins), nth(2, ins), acc)
         }
         40 => {

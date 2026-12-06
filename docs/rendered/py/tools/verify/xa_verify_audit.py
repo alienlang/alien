@@ -238,8 +238,6 @@ def xan_type_mentions_future_p(ty, smap, dmap, visited):
         s = string_downcase(str(hd))
         if al_equal(s, "future"):
             return True
-        elif (al_eq(hd, sym("__xan_ref")) and (xan_proper_list_len(ty) >= 4)):
-            return xan_type_mentions_future_p(head(tail(ty)), smap, dmap, visited)
         elif ((al_eq(hd, sym("__xan_nom")) or al_equal(s, "struct")) and
             al_num_eq(xan_proper_list_len(ty), 2) and
             symbolp(head(tail(ty)))):
@@ -446,7 +444,7 @@ def xan_type_expr_p_in(expr, tmap, tparams, ep_set, intarg, allow_nom, allow_val
             )
         elif ((not (tmap is None)) and (hd in tmap) and (xan_tmap_arity(tmap, hd) > 0)):
             return (
-                xan_type_args_p(args, xan_tmap_epflags(tmap, hd), tmap, tparams, ep_set, allow_nom, (xan_tmap_data_p(tmap, hd) if (intarg is None) else None))
+                xan_type_args_p(args, xan_tmap_epflags(tmap, hd), tmap, tparams, ep_set, allow_nom)
                 if al_num_eq(n, xan_tmap_arity(tmap, hd))
                 else None
             )
@@ -456,26 +454,22 @@ def xan_type_expr_p_in(expr, tmap, tparams, ep_set, intarg, allow_nom, allow_val
         return None
 
 # Validate the arguments of a declared parameterized type, checking effect binder positions as effects
-# (an in-scope !e, a concrete capability, a capability list, or nil for pure), admitting closed singleton symbol
-# unions directly as top-level `data` type arguments when `allow-data-arg` is true, and all others as nested types.
-def xan_type_args_p(args, flags, tmap, tparams, ep_set, allow_nom, allow_data_arg):
+# (an in-scope !e, a concrete capability, a capability list, or nil for pure) and all others as types.
+def xan_type_args_p(args, flags, tmap, tparams, ep_set, allow_nom):
     if (args is None):
         return True
     elif (not pairp(args)):
         return None
     elif (pairp(flags) and al_truthy(head(flags))):
         return (
-            xan_type_args_p(tail(args), tail(flags), tmap, tparams, ep_set, allow_nom, allow_data_arg)
+            xan_type_args_p(tail(args), tail(flags), tmap, tparams, ep_set, allow_nom)
             if al_truthy(xan_valid_fn_eff_p(head(args), ep_set))
             else None
         )
     else:
         return (
-            xan_type_args_p(tail(args), (tail(flags) if pairp(flags) else None), tmap, tparams, ep_set, allow_nom, allow_data_arg)
-            if al_truthy(al_or(
-                (xan_t12_closed_symset_type_p(head(args)) if al_truthy(allow_data_arg) else None),
-                lambda: xan_type_expr_p_in(head(args), tmap, tparams, ep_set, True, allow_nom, None)
-            ))
+            xan_type_args_p(tail(args), (tail(flags) if pairp(flags) else None), tmap, tparams, ep_set, allow_nom)
+            if al_truthy(xan_type_expr_p_in(head(args), tmap, tparams, ep_set, True, allow_nom, None))
             else None
         )
 
@@ -633,21 +627,11 @@ def xan_type_kind_name(expr, smap, dmap):
         return None
 
 # Canonicalize a symbolic type expression, resolving a bound type parameter and the top-level-only '!' sigil
-# before falling back to the ordinary type-name table. A refined or closed-symbol-union type parameter strips to
-# its runtime base at top-level field position and fails closed inside unchecked nested containers (`intarg` true).
+# before falling back to the ordinary type-name table.
 # local
 def xan_type_kind_sym(expr, smap, dmap, tp_bind, intarg):
     if ((not (tp_bind is None)) and (expr in tp_bind)):
-        k = tp_bind.get(expr)
-        if al_truthy(xan_t12_ref_k_p(k)):
-            if al_truthy(intarg):
-                return None
-            else:
-                return xan_t12_ref_k_base(k)
-        elif (al_truthy(intarg) and al_truthy(xan_t12_symset_k_p(k))):
-            return None
-        else:
-            return k
+        return tp_bind.get(expr)
     elif al_truthy(xan_sym_bang_p(expr)):
         if (al_truthy(intarg) or (not al_truthy(xan_valid_bang_type_p(expr)))):
             return None
@@ -679,10 +663,7 @@ def xan_type_kind_in(expr, smap, dmap, tp_bind, intarg):
             al_truthy(xan_t12_symlit_p(expr))):
             return cons(sym("symset"), [xan_t12_symlit_name(expr)])
         elif (al_eq(hd, sym("__xan_ref")) and (n >= 3)):
-            if al_truthy(intarg):
-                return None
-            else:
-                return xan_type_kind_in(head(args), smap, dmap, tp_bind, intarg)
+            return xan_type_kind_in(head(args), smap, dmap, tp_bind, intarg)
         elif (al_eq(hd, sym("__xan_nom")) and al_num_eq(n, 1) and symbolp(head(args))):
             nm = head(args)
             if ((not (smap is None)) and
@@ -818,7 +799,7 @@ def xan_type_kind_in(expr, smap, dmap, tp_bind, intarg):
             (hd in smap) and
             (n > 0) and
             al_num_eq(n, xan_proper_list_len(al_at(smap.get(hd), 0)))):
-            kr = xan_type_kind_args_in(args, xan_tparam_epflags(al_at(smap.get(hd), 0)), smap, dmap, tp_bind, None, None)
+            kr = xan_type_kind_args_in(args, xan_tparam_epflags(al_at(smap.get(hd), 0)), smap, dmap, tp_bind, None)
             if (head(kr) is None):
                 return None
             else:
@@ -827,7 +808,7 @@ def xan_type_kind_in(expr, smap, dmap, tp_bind, intarg):
             (hd in dmap) and
             (n > 0) and
             al_num_eq(n, xan_proper_list_len(al_at(dmap.get(hd), 0)))):
-            kr = xan_type_kind_args_in(args, xan_tparam_epflags(al_at(dmap.get(hd), 0)), smap, dmap, tp_bind, al_bool((intarg is None)), None)
+            kr = xan_type_kind_args_in(args, xan_tparam_epflags(al_at(dmap.get(hd), 0)), smap, dmap, tp_bind, None)
             if (head(kr) is None):
                 return None
             else:
@@ -837,10 +818,9 @@ def xan_type_kind_in(expr, smap, dmap, tp_bind, intarg):
     else:
         return None
 
-# Canonicalize a declared type's arguments, turning effect binder positions into opaque `(eff . names)` kinds,
-# preserving refined and closed-symbol-union arguments on top-level `data` types (`allow-data-arg`), and keeping
-# ordinary value arguments as plain kinds.
-def xan_type_kind_args_in(args, flags, smap, dmap, tp_bind, allow_data_arg, acc):
+# Canonicalize a declared type's arguments, turning effect binder positions into opaque (eff . names) kinds so an
+# impure instantiation never collapses onto the pure one, and leaving value positions as ordinary kinds.
+def xan_type_kind_args_in(args, flags, smap, dmap, tp_bind, acc):
     if (args is None):
         return cons(True, reverse(acc))
     elif (pairp(flags) and al_truthy(head(flags))):
@@ -848,17 +828,13 @@ def xan_type_kind_args_in(args, flags, smap, dmap, tp_bind, allow_data_arg, acc)
         if (head(er) is None):
             return cons(None, None)
         else:
-            return xan_type_kind_args_in(tail(args), tail(flags), smap, dmap, tp_bind, allow_data_arg, cons(cons(sym("eff"), tail(er)), acc))
+            return xan_type_kind_args_in(tail(args), tail(flags), smap, dmap, tp_bind, cons(cons(sym("eff"), tail(er)), acc))
     else:
-        a = head(args)
-        k = (tp_bind.get(a) if (al_truthy(allow_data_arg) and symbolp(a) and (not (tp_bind is None)) and (a in tp_bind)) else ((
-            lambda bk, ref:
-                (None if (bk is None) else xan_t12_ref_k_make(bk, al_at(ref, 0), al_at(ref, 1)))
-        )(xan_type_kind_in(head(tail(a)), smap, dmap, tp_bind, None), xan_t12_fty_ref(a)) if (al_truthy(allow_data_arg) and (not (xan_t12_fty_ref(a) is None))) else (xan_t12_symset_kind(xan_t12_closed_symset_names(a)) if (al_truthy(allow_data_arg) and al_truthy(xan_t12_closed_symset_type_p(a))) else xan_type_kind_in(a, smap, dmap, tp_bind, True))))
+        k = xan_type_kind_in(head(args), smap, dmap, tp_bind, True)
         if (k is None):
             return cons(None, None)
         else:
-            return xan_type_kind_args_in(tail(args), (tail(flags) if pairp(flags) else None), smap, dmap, tp_bind, allow_data_arg, cons(k, acc))
+            return xan_type_kind_args_in(tail(args), (tail(flags) if pairp(flags) else None), smap, dmap, tp_bind, cons(k, acc))
 
 # Map a packed vector base name to its internal semantic kind.
 def xan_packed_vec_kind(s):
@@ -1020,8 +996,6 @@ def xan_kind_has_any_p(k):
                 xan_kind_has_any_list_p(head(tail(tail(k)))),
                 lambda: xan_kind_has_any_p(tail(tail(tail(k))))
             )
-        elif al_eq(tag, sym("ref")):
-            return xan_kind_has_any_p(head(tail(k)))
         elif (al_eq(tag, sym("struct")) or al_eq(tag, sym("data"))):
             return xan_kind_has_any_list_p(tail(tail(k)))
         else:
@@ -1274,7 +1248,7 @@ def xan_collect_type_arities(forms, tmap, amap, anames, seen_low):
                         tlow = string_downcase(str(tn))
                         return xan_let_ok(
                             (_tc(xan_check_type_decl(tn, tps, tlow, tmap, seen_low, (str(hd) + " " + str(tn)))))(),
-                            xan_collect_type_arities(tail(forms), map_put(tmap, tn, (xan_tmap_entry_data(tps) if al_eq(hd, sym("data")) else xan_tmap_entry(tps))), amap, anames, map_put(seen_low, tlow, True))
+                            xan_collect_type_arities(tail(forms), map_put(tmap, tn, xan_tmap_entry(tps)), amap, anames, map_put(seen_low, tlow, True))
                         )
             elif al_eq(hd, sym("type")):
                 if (not al_num_eq(xan_proper_list_len(f), 3)):
@@ -1657,8 +1631,6 @@ def xan_tylen_free_loop(stk, tp_set):
         rem = tail(stk)
         if (not pairp(e)):
             return xan_tylen_free_loop(rem, tp_set)
-        elif (al_eq(head(e), sym("__xan_ref")) and pairp(tail(e))):
-            return xan_tylen_free_loop(cons(head(tail(e)), rem), tp_set)
         elif al_truthy(xan_tylen_indexed_p(e, tp_set)):
             return None
         else:
@@ -1690,8 +1662,6 @@ def xan_tylen_unmodelled_loop(stk, tp_set):
         rem = tail(stk)
         if (not pairp(e)):
             return xan_tylen_unmodelled_loop(rem, tp_set)
-        elif (al_eq(head(e), sym("__xan_ref")) and pairp(tail(e))):
-            return xan_tylen_unmodelled_loop(cons(head(tail(e)), rem), tp_set)
         elif al_truthy(xan_tylen_unmodelled_p(e, tp_set)):
             return True
         else:
@@ -1731,7 +1701,7 @@ def xan_resolve_type_expr_in(ty, tmap, norm_amap, tp_set, ep_set, ctx, allow_len
         return cons(None, ("Invalid type in " + ctx + ": " + str(ty)))
     else:
         return xan_let_ok(
-            (_rf(xan_t12_check_refine_pos_in(ty, tmap, norm_amap, tp_set, ctx, allow_len)))(exp(xan_t12_expand_type(ty, tmap, norm_amap, tp_set, allow_len))),
+            (_rf(xan_t12_check_refine_pos(ty, norm_amap, ctx, allow_len)))(exp(xan_expand_type(ty, norm_amap, tp_set))),
             (
                 cons(None, ("Invalid expanded type in " + ctx + ": " + str(exp)))
                 if (not al_truthy(xan_type_expr_expanded_p(exp, tmap, tp_set, ep_set, None)))
@@ -1754,7 +1724,7 @@ def xan_resolve_ret_type_expr_in(ty, tmap, norm_amap, tp_set, ep_set, ctx, allow
         return cons(None, ("Invalid return type in " + ctx + ": " + str(ty)))
     else:
         return xan_let_ok(
-            (_rf(xan_t12_check_refine_pos_in(ty, tmap, norm_amap, tp_set, ctx, allow_len)))(exp(xan_t12_expand_type(ty, tmap, norm_amap, tp_set, allow_len))),
+            (_rf(xan_t12_check_refine_pos(ty, norm_amap, ctx, allow_len)))(exp(xan_expand_type(ty, norm_amap, tp_set))),
             (
                 cons(None, ("Invalid expanded return type in " + ctx + ": " + str(exp)))
                 if (not al_truthy(xan_type_expr_expanded_p(exp, tmap, tp_set, ep_set, True)))
@@ -2411,8 +2381,8 @@ def xan_parse_defun(f, tmap, norm_amap):
                                                                                                                                                                     if (not (al_at(cinfo, 1) is None))
                                                                                                                                                                     else xan_let_ok(
                                                                                                                                                                         (vlr(xan_t12_vlen_sig_facts(pnames, ptypes, ret_ty, tps, str(nm))))(
-                                                                                                                                                                            rfp(xan_t12_refine_param_facts_in(ps, norm_amap, tp_set, str(nm), None)),
-                                                                                                                                                                            rfr(xan_t12_refine_ret_ens_in(raw_ret_ty, norm_amap, tp_set, str(nm)))
+                                                                                                                                                                            rfp(xan_t12_refine_param_facts(ps, norm_amap, str(nm), None)),
+                                                                                                                                                                            rfr(xan_t12_refine_ret_ens(raw_ret_ty, norm_amap, str(nm)))
                                                                                                                                                                         ),
                                                                                                                                                                         (
                                                                                                                                                                             lambda rest2:

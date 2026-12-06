@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 188 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 150 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -165,7 +165,6 @@ func alDel(m map[any]any, k any) map[any]any {
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
-func alValues(xs ...any) []any { return xs }
 
 // Recursively compile each argument pattern of an operator application pattern.
 func xaoCompilePatArgs(args any, vars any, acc any) any {
@@ -1096,7 +1095,7 @@ func xaoVarIsNumTypedP(s AlSym, intVars XaoSymAnyMap) bool {
 
 // Return true if a variable is statically known to hold a proper list.
 func xaoVarIsListP(s AlSym, intVars XaoSymAnyMap) bool {
-	return xaoIvkListP(alMapGetOr(intVars, s, nil))
+	return alEq(alMapGetOr(intVars, s, nil), alSym("list"))
 }
 
 // Return the final element of a non-empty proper list.
@@ -1432,7 +1431,7 @@ func xaoTotalExprCtxP(expr any, shadow any, intVars any, tctx any) any {
 		if (symbolp(expr) && (!(alEq(expr, true))) && (!(expr == nil))) {
 			ivk := alMapGetOr(intVars, expr, nil)
 			return (alEq(alMapGetOr(shadow, expr, nil), true) ||
-				((!(ivk == nil)) && (!alTruthy(xaoIvkNonIntP(ivk)))))
+				((!(ivk == nil)) && (!(alEq(ivk, alSym("non-int"))))))
 		} else {
 			return true
 		}
@@ -1805,801 +1804,38 @@ func xaoExactIntSafeLawP(rname any) bool {
 		alEq(rname, alSym("cdr-cons")))
 }
 
-// Unwrap nested `#(ty-in inner-ty inner-al)` scope wrappers so a substituted type argument resolves in its defining alias map.
+// Iterative scan for a variable of declared `int` or `num` type anywhere inside an expression, vectors and quoted
+// subforms included, so the fail-closed fixnum guard never misses an operand buried in a nested form; `num-only`
+// narrows the scan to the numeric kind alone.
 // local
-func xaoUnwrapTyEnv(ty any, al any) (any, any) {
-	if (vecp(ty) && (alLen(ty) == 3) && alEq(alAt(ty, 0), alSym("ty-in"))) {
-		return xaoUnwrapTyEnv(alAt(ty, 1), alAt(ty, 2))
-	} else {
-		return ty, al
-	}
-}
-
-// Bind every type parameter of a generic ADT/struct declaration to an opaque `#(ty-unknown)` sentinel so
-// declaration type parameters shadow same-named aliases and never trust unchecked generic type arguments.
-// local
-func xaoBindTyUnknown(tparams any, acc any) any {
-	if (tparams == nil) {
-		return acc
-	} else {
-		return xaoBindTyUnknown(alTail(tparams), alPut(acc, alHead(tparams), []any{alSym("ty-unknown")}))
-	}
-}
-
-// Bind generic type parameter names to `(vec 'ty-in arg-ty arg-al)` entries for positional instantiation.
-// local
-func xaoBindTySubst(tparams any, args any, argAl any, acc any) any {
-	if ((tparams == nil) || (args == nil)) {
-		return acc
-	} else {
-		return xaoBindTySubst(
-			alTail(tparams),
-			alTail(args),
-			argAl,
-			alPut(acc, alHead(tparams), []any{alSym("ty-in"), alHead(args), argAl}),
-		)
-	}
-}
-
-// Map `xao-subst-ty-vars` over a list of type argument expressions.
-// local
-func xaoSubstTyList(xs any, subst any, depth int64, acc any) any {
-	if (xs == nil) {
-		return reverse(acc)
-	} else {
-		return xaoSubstTyList(alTail(xs), subst, depth, alCons(xaoSubstTyVars(alHead(xs), subst, depth), acc))
-	}
-}
-
-// Substitute generic type parameters in a field or alias body type expression, preserving each argument's defining alias scope.
-// local
-func xaoSubstTyVars(ty any, subst any, depth int64) any {
-	if ((subst == nil) || (depth >= 24)) {
-		return ty
-	} else if (vecp(ty) &&
-		(alLen(ty) >= 1) &&
-		(alEq(alAt(ty, 0), alSym("ty-in")) || alEq(alAt(ty, 0), alSym("ty-unknown")))) {
-		return ty
-	} else {
-		base := xaoDeclTypeBase(ty, 0)
-		if alTruthy(xaoNonNilSymP(base)) {
-			s := stringDowncase(alStr(base))
-			if alHas(subst, s) {
-				return alGet(subst, s)
-			} else {
-				return base
-			}
-		} else if (pairp(base) && alTruthy(xaoProperListP(base))) {
-			if alEq(alHead(base), alSym("quote")) {
-				return base
-			} else {
-				return alCons(alHead(base), xaoSubstTyList(alTail(base), subst, alWrap((depth + 1)), nil))
-			}
-		} else {
-			return base
-		}
-	}
-}
-
-// Resolve a type expression through `#(ty-in ...)` wrappers, Wave-T12 refinements, and `(type ...)` aliases (plain and generic)
-// until reaching a non-alias head, returning `(values resolved-ty resolved-al)` or `(values nil al)` on cycle/overflow.
-// local
-func xaoResolveTypeHead(ty any, al any, visiting any, depth int64) any {
-	ty1, al1 := xaoUnwrapTyEnv(ty, al)
-	base := xaoDeclTypeBase(ty1, 0)
-	if (depth >= 24) {
-		return alValues(nil, al1)
-	} else if alTruthy(xaoNonNilSymP(base)) {
-		s := stringDowncase(alStr(base))
-		if ((!(al1 == nil)) && (!(alHas(visiting, s))) && alHas(al1, s)) {
-			entry := alGet(al1, s)
-			if (vecp(entry) && alEq(alAt(entry, 0), alSym("alias")) && (alAt(entry, 1) == nil)) {
-				eal := func() any { if ((alLen(entry) > 3) && (!(alAt(entry, 3) == nil))) { return alAt(entry, 3) }; return al1 }()
-				return xaoResolveTypeHead(alAt(entry, 2), eal, alPut(visiting, s, true), alWrap((depth + 1)))
-			} else {
-				return alValues(base, al1)
-			}
-		} else {
-			return alValues(base, al1)
-		}
-	} else if (pairp(base) && alTruthy(xaoProperListP(base)) && alTruthy(xaoNonNilSymP(alHead(base)))) {
-		hs := stringDowncase(alStr(alHead(base)))
-		args := alTail(base)
-		if ((!(al1 == nil)) && (!(alHas(visiting, hs))) && alHas(al1, hs)) {
-			entry := alGet(al1, hs)
-			if (vecp(entry) &&
-				alEq(alAt(entry, 0), alSym("alias")) &&
-				(!(alAt(entry, 1) == nil)) &&
-				(xaoProperListLen(args) == xaoProperListLen(alAt(entry, 1)))) {
-				subst := xaoBindTySubst(alAt(entry, 1), args, al1, map[any]any{})
-				eal := func() any { if ((alLen(entry) > 3) && (!(alAt(entry, 3) == nil))) { return alAt(entry, 3) }; return al1 }()
-				inst := xaoSubstTyVars(alAt(entry, 2), subst, 0)
-				return xaoResolveTypeHead(inst, eal, alPut(visiting, hs, true), alWrap((depth + 1)))
-			} else {
-				return alValues(base, al1)
-			}
-		} else {
-			return alValues(base, al1)
-		}
-	} else {
-		return alValues(base, al1)
-	}
-}
-
-// Return true if `ty` resolves through refinements and `(type ...)` aliases to the fixnum type `i64`/`fixnum`.
-// local
-func xaoTypeIsI64P(ty any, al any) bool {
-	rty, _ral := xaoResolveTypeHead(ty, al, map[any]any{}, 0)
-	return xaoI64TypeP(rty)
-}
-
-// True when 1..6 field types all resolve to `i64`: the compiler stores such a monomorphic struct's fields as raw 64-bit
-// integers, so a field read may exceed the fix61 range and must be treated as an exact `int`.
-func xaoRawI64FtysP(ftys []any, al any) bool {
-	n := xaoProperListLen(ftys)
-	return ((n >= 1) && (n <= 6) && alTruthy(xaoAllI64TysP(ftys, al)))
-}
-
-// True when every type in the list resolves to `i64`.
-// local
-func xaoAllI64TysP(ftys []any, al any) bool {
-	if (ftys == nil) {
-		return true
-	} else if alTruthy(xaoTypeIsI64P(alHead(ftys), al)) {
-		return xaoAllI64TysP(alTail(ftys), al)
-	} else {
-		return nil
-	}
-}
-
-// One `int` type per field, the binder typing of a raw all-`i64` struct.
-// local
-func xaoIntFtys(ftys []any, acc any) []any {
-	if (ftys == nil) {
-		return acc
-	} else {
-		return xaoIntFtys(alTail(ftys), alCons(alSym("int"), acc))
-	}
-}
-
-// Recognize built-in non-exact-int, non-num primitive and container type names that cannot hold a BigInt directly.
-// local
-func xaoKnownNonNumPrimP(s string) bool {
-	return (alEqual(s, "str") ||
-		alEqual(s, "string") ||
-		alEqual(s, "bool") ||
-		alEqual(s, "boolean") ||
-		alEqual(s, "sym") ||
-		alEqual(s, "symbol") ||
-		alEqual(s, "f64") ||
-		alEqual(s, "float") ||
-		alEqual(s, "pid") ||
-		alEqual(s, "slice") ||
-		alEqual(s, "nil") ||
-		alEqual(s, "fn") ||
-		alEqual(s, "function") ||
-		alEqual(s, "vec") ||
-		alEqual(s, "!vec") ||
-		alEqual(s, "list") ||
-		alEqual(s, "pvec") ||
-		alEqual(s, "map") ||
-		alEqual(s, "!map") ||
-		alEqual(s, "pair") ||
-		alEqual(s, "tuple") ||
-		alEqual(s, "future") ||
-		alTruthy(xaoTypedVecCtorP(s)) ||
-		alTruthy(xaoUniqTypedVecCtorP(s)))
-}
-
-// Scan members of an `(or ...)` union type for `int`/`num`/unknown taint, returning `'num`, `'exact-int`, or nil.
-// local
-func xaoUnionTaintLoop(ms any, al any, visiting any, depth int64, hasExact bool, hasOther bool) any {
-	if (ms == nil) {
-		if (!alTruthy(hasExact)) {
-			return nil
-		} else if alTruthy(hasOther) {
-			return alSym("num")
-		} else {
-			return alSym("exact-int")
-		}
-	} else {
-		m := alHead(ms)
-		tk := xaoTypeTaintKind(m, al, visiting, depth)
-		if alEq(tk, alSym("num")) {
-			return alSym("num")
-		} else if alEq(tk, alSym("exact-int")) {
-			return xaoUnionTaintLoop(alTail(ms), al, visiting, depth, true, hasOther)
-		} else {
-			return xaoUnionTaintLoop(
-				alTail(ms),
-				al,
-				visiting,
-				depth,
-				hasExact,
-				alOr(hasOther, func() any { return (!(alTruthy(xaoTypeIsI64P(m, al)))) }),
-			)
-		}
-	}
-}
-
-// Classify a type expression for fail-closed match-binder taint: `'exact-int` for `int`/`integer`, `'num` for `num`/`number`,
-// `any`, uninstantiated type params, or unknown/cyclic types, and nil only for proven fixnum or non-numeric types.
-// local
-func xaoTypeTaintKind(ty any, al any, visiting any, depth int64) any {
-	ty1, al1 := xaoUnwrapTyEnv(ty, al)
-	base := xaoDeclTypeBase(ty1, 0)
-	if (base == nil) {
-		return nil
-	} else if (depth >= 24) {
-		return alSym("num")
-	} else if alTruthy(xaoNonNilSymP(base)) {
-		s := stringDowncase(alStr(base))
-		if alTruthy(xaoExactIntTypeP(base)) {
-			return alSym("exact-int")
-		} else if alTruthy(xaoNumTypeP(base)) {
-			return alSym("num")
-		} else if alTruthy(xaoI64TypeP(base)) {
-			return nil
-		} else if (alEqual(s, "any") || alEqual(s, "val")) {
-			return alSym("num")
-		} else if alTruthy(xaoKnownNonNumPrimP(s)) {
-			return nil
-		} else if ((!(al1 == nil)) && alHas(al1, s)) {
-			if alHas(visiting, s) {
-				return alSym("num")
-			} else {
-				entry := alGet(al1, s)
-				if (vecp(entry) && alEq(alAt(entry, 0), alSym("alias")) && (alAt(entry, 1) == nil)) {
-					eal := func() any { if ((alLen(entry) > 3) && (!(alAt(entry, 3) == nil))) { return alAt(entry, 3) }; return al1 }()
-					return xaoTypeTaintKind(alAt(entry, 2), eal, alPut(visiting, s, true), alWrap((depth + 1)))
-				} else if (vecp(entry) && alEq(alAt(entry, 0), alSym("nominal"))) {
-					return nil
-				} else {
-					return alSym("num")
-				}
-			}
-		} else {
-			return alSym("num")
-		}
-	} else if (pairp(base) && alTruthy(xaoProperListP(base)) && alTruthy(xaoNonNilSymP(alHead(base)))) {
-		hs := stringDowncase(alStr(alHead(base)))
-		args := alTail(base)
-		if alEqual(hs, "quote") {
-			return nil
-		} else if alEqual(hs, "?") {
-			if (alTruthy(xaoListLenEq(args, 1)) &&
-				(xaoTypeTaintKind(alHead(args), al1, visiting, alWrap((depth + 1))) == nil)) {
-				return nil
-			} else {
-				return alSym("num")
-			}
-		} else if alEqual(hs, "or") {
-			if (args == nil) {
-				return alSym("num")
-			} else {
-				return xaoUnionTaintLoop(args, al1, visiting, alWrap((depth + 1)), nil, nil)
-			}
-		} else if alTruthy(xaoKnownNonNumPrimP(hs)) {
-			return nil
-		} else if ((!(al1 == nil)) && alHas(al1, hs)) {
-			if alHas(visiting, hs) {
-				return alSym("num")
-			} else {
-				entry := alGet(al1, hs)
-				if (vecp(entry) &&
-					alEq(alAt(entry, 0), alSym("alias")) &&
-					(!(alAt(entry, 1) == nil)) &&
-					(xaoProperListLen(args) == xaoProperListLen(alAt(entry, 1)))) {
-					subst := xaoBindTySubst(alAt(entry, 1), args, al1, map[any]any{})
-					eal := func() any { if ((alLen(entry) > 3) && (!(alAt(entry, 3) == nil))) { return alAt(entry, 3) }; return al1 }()
-					inst := xaoSubstTyVars(alAt(entry, 2), subst, 0)
-					return xaoTypeTaintKind(inst, eal, alPut(visiting, hs, true), alWrap((depth + 1)))
-				} else if (vecp(entry) && alEq(alAt(entry, 0), alSym("nominal"))) {
-					return nil
-				} else {
-					return alSym("num")
-				}
-			}
-		} else {
-			return alSym("num")
-		}
-	} else {
-		return alSym("num")
-	}
-}
-
-// Infer the declared static type and its alias scope for a match scrutinee expression when known, else `(values nil aliases)`.
-// local
-func xaoExprStaticType(e any, shadow any, iv XaoSymAnyMap, aliases any) any {
-	if alTruthy(xaoIntLitP(e)) {
-		return alValues(func() any { if alTruthy(xaoFixnumFits(e)) { return alSym("i64") }; return alSym("int") }(), aliases)
-	} else if symbolp(e) {
-		k := alMapGetOr(iv, e, nil)
-		if (alEq(k, alSym("fix")) || alEq(k, true)) {
-			return alValues(alSym("i64"), aliases)
-		} else if alEq(k, alSym("exact-int")) {
-			return alValues(alSym("int"), aliases)
-		} else if alEq(k, alSym("num")) {
-			return alValues(alSym("num"), aliases)
-		} else {
-			te := xaoIvkTypeEnv(k)
-			if (!(te == nil)) {
-				return alValues(alHead(te), alTail(te))
-			} else {
-				return alValues(nil, aliases)
-			}
-		}
-	} else if (alTruthy(xaoFixResultP(e, shadow, iv)) && (!(alTruthy(xaoExprHasNonfixTypedP(e, iv))))) {
-		return alValues(alSym("i64"), aliases)
-	} else {
-		return alValues(nil, aliases)
-	}
-}
-
-// Join two match-binder type-env entries for the same variable (across `or`-pattern alternatives or repeated binders),
-// always preferring the stricter fail-closed taint.
-// local
-func xaoPatJoinIvEntry(old any, new_2 any) any {
-	if (old == nil) {
-		return new_2
-	} else if (alEq(old, alSym("num")) || alEq(new_2, alSym("num"))) {
-		return alSym("num")
-	} else if (alEq(old, alSym("exact-int")) || alEq(new_2, alSym("exact-int"))) {
-		if ((alEq(old, alSym("exact-int")) &&
-				(alEq(new_2, alSym("exact-int")) || alEq(new_2, alSym("clear")))) ||
-			(alEq(new_2, alSym("exact-int")) &&
-				(alEq(old, alSym("exact-int")) || alEq(old, alSym("clear"))))) {
-			return alSym("exact-int")
-		} else {
-			return alSym("num")
-		}
-	} else if alEqual(old, new_2) {
-		return old
-	} else {
-		return alSym("non-int")
-	}
-}
-
-// Record a joined type-env entry for a pattern variable symbol in `acc`.
-// local
-func xaoPatAccPut(acc any, v AlSym, ent any) any {
-	return alPut(acc, v, xaoPatJoinIvEntry(alMapGetOr(acc, v, nil), ent))
-}
-
-// Fail-closed helper marking every variable bound inside `pat` as `'num`.
-// local
-func xaoPatTaintVarsLoop(vs any, acc any) any {
-	if (vs == nil) {
-		return acc
-	} else {
-		v := alHead(vs)
-		return xaoPatTaintVarsLoop(
-			alTail(vs),
-			func() any { if symbolp(v) { return xaoPatAccPut(acc, v, alSym("num")) }; return acc }(),
-		)
-	}
-}
-
-// Mark every variable occurring in a subpattern as `'num` when constructor or arity resolution fails.
-// local
-func xaoPatTaintAllVars(pat any, acc any) any {
-	return xaoPatTaintVarsLoop(xaoCollectMatchSubpatVars(pat, nil), acc)
-}
-
-// Mark every variable occurring in a list of subpatterns as `'num`.
-// local
-func xaoPatTaintAllList(pats any, acc any) any {
-	if (pats == nil) {
-		return acc
-	} else {
-		return xaoPatTaintAllList(alTail(pats), xaoPatTaintAllVars(alHead(pats), acc))
-	}
-}
-
-// Compute the type-env entry for a bare pattern variable `v` given its expected type, top-level flag, and scrutinee kind.
-// local
-func xaoPatVarEntry(expTy any, expAl any, isTop bool, scrutK any) any {
-	if alTruthy(isTop) {
-		if (alEq(scrutK, alSym("num")) || alEq(scrutK, alSym("exact-int"))) {
-			if (expTy == nil) {
-				return scrutK
-			} else {
-				tk := xaoTypeTaintKind(expTy, expAl, map[any]any{}, 0)
-				if alEq(tk, alSym("num")) {
-					return alSym("num")
-				} else {
-					return scrutK
-				}
-			}
-		} else if (!(expTy == nil)) {
-			tk := xaoTypeTaintKind(expTy, expAl, map[any]any{}, 0)
-			if (!(tk == nil)) {
-				return tk
-			} else if alTruthy(xaoTypeIsI64P(expTy, expAl)) {
-				if (scrutK == nil) {
-					return alSym("clear")
-				} else {
-					return alSym("non-int")
-				}
-			} else {
-				return xaoMkNonIntIv(expTy, expAl)
-			}
-		} else {
-			if (scrutK == nil) {
-				return alSym("clear")
-			} else {
-				return scrutK
-			}
-		}
-	} else if (expTy == nil) {
-		return alSym("num")
-	} else {
-		tk := xaoTypeTaintKind(expTy, expAl, map[any]any{}, 0)
-		if (!(tk == nil)) {
-			return tk
-		} else if alTruthy(xaoTypeIsI64P(expTy, expAl)) {
-			return alSym("non-int")
-		} else {
-			return xaoMkNonIntIv(expTy, expAl)
-		}
-	}
-}
-
-// Walk every alternative of an `or`-pattern under the same expected type and join variable entries across branches.
-// local
-func xaoPatWalkOr(alts any, expTy any, expAl any, isTop bool, scrutK any, ctors any, aliases any, acc any) any {
-	if (alts == nil) {
-		return acc
-	} else {
-		return xaoPatWalkOr(
-			alTail(alts),
-			expTy,
-			expAl,
-			isTop,
-			scrutK,
-			ctors,
-			aliases,
-			xaoPatWalk(alHead(alts), expTy, expAl, isTop, scrutK, ctors, aliases, acc),
-		)
-	}
-}
-
-// Walk a list of subpatterns that all share one expected element type (for `list` and homogeneous `vec` patterns).
-// local
-func xaoPatWalkHomog(pats any, elemTy any, elemAl any, ctors any, aliases any, acc any) any {
-	if (pats == nil) {
-		return acc
-	} else {
-		return xaoPatWalkHomog(
-			alTail(pats),
-			elemTy,
-			elemAl,
-			ctors,
-			aliases,
-			xaoPatWalk(alHead(pats), elemTy, elemAl, nil, nil, ctors, aliases, acc),
-		)
-	}
-}
-
-// Walk positional subpatterns against parallel field/tuple type expressions under `subst` and `field-al`.
-// local
-func xaoPatWalkFields(pats any, ftys any, subst any, fieldAl any, ctors any, aliases any, acc any) any {
-	if (pats == nil) {
-		return acc
-	} else {
-		fty := func() any { if (subst == nil) { return alHead(ftys) }; return xaoSubstTyVars(alHead(ftys), subst, 0) }()
-		return xaoPatWalkFields(
-			alTail(pats),
-			alTail(ftys),
-			subst,
-			fieldAl,
-			ctors,
-			aliases,
-			xaoPatWalk(alHead(pats), fty, fieldAl, nil, nil, ctors, aliases, acc),
-		)
-	}
-}
-
-// Walk a struct or ADT variant constructor pattern `(Ctor p1 ... pn)`: only concrete field types checked by the
-// constructor at runtime can be fixnum-safe; declaration type parameters shadow aliases and map to `#(ty-unknown)`,
-// and a raw all-`i64` struct binds every field as an exact `int` (its 64-bit slots exceed fix61).
-// local
-func xaoPatWalkCtor(hn string, args any, ctors any, aliases any, acc any) any {
-	ci := func() any { if (ctors == nil) { return nil }; return alMapGetOr(ctors, hn, nil) }()
-	if ((ci == nil) ||
-		alEq(ci, alSym("ambiguous")) ||
-		(!vecp(ci)) ||
-		(!(xaoProperListLen(args) == xaoProperListLen(alAt(ci, 2))))) {
-		return xaoPatTaintAllList(args, acc)
-	} else {
-		tparams := alAt(ci, 1)
-		defAl := alAt(ci, 3)
-		ftys0 := alAt(ci, 2)
-		ftys := func() any { if (alEq(alAt(ci, 4), true) && (tparams == nil) && alTruthy(xaoRawI64FtysP(ftys0, defAl))) { return xaoIntFtys(ftys0, nil) }; return ftys0 }()
-		subst := func() any { if (tparams == nil) { return nil }; return xaoBindTyUnknown(tparams, map[any]any{}) }()
-		return xaoPatWalkFields(args, ftys, subst, defAl, ctors, aliases, acc)
-	}
-}
-
-// Walk a `match` or `recv-match` pattern propagating runtime-checked field types top-down and collecting per-binder entries.
-// List/pair/vec elements are not range-checked at runtime, so `cons`/`list`/`vec` subpatterns walk with unknown element type.
-// local
-func xaoPatWalk(pat any, expTy any, expAl any, isTop bool, scrutK any, ctors any, aliases any, acc any) any {
-	if ((pat == nil) || alEq(pat, true) || numberp(pat) || stringp(pat) || alTruthy(xaoFlFormP(pat))) {
-		return acc
-	} else if symbolp(pat) {
-		low := stringDowncase(alStr(pat))
-		if (alEqual(low, "_") || (alTruthy(isTop) && alEqual(low, "else"))) {
-			return acc
-		} else if ((!(ctors == nil)) &&
-			alHas(ctors, low) &&
-			alTruthy(func() any {
-				ci := alGet(ctors, low)
-				return (vecp(ci) && (alAt(ci, 4) == nil) && (alAt(ci, 2) == nil))
-			}())) {
-			return acc
-		} else {
-			return xaoPatAccPut(acc, pat, xaoPatVarEntry(expTy, expAl, isTop, scrutK))
-		}
-	} else if (!(pairp(pat) && alTruthy(xaoProperListP(pat)) && symbolp(alHead(pat)))) {
-		return xaoPatTaintAllVars(pat, acc)
-	} else {
-		hn := stringDowncase(alStr(alHead(pat)))
-		args := alTail(pat)
-		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
-			return acc
-		} else if alEqual(hn, "or") {
-			return xaoPatWalkOr(args, expTy, expAl, isTop, scrutK, ctors, aliases, acc)
-		} else if alEqual(hn, "cons") {
-			if (!(alTruthy(xaoListLenEq(args, 2)))) {
-				return xaoPatTaintAllList(args, acc)
-			} else {
-				return xaoPatWalkHomog(args, nil, nil, ctors, aliases, acc)
-			}
-		} else if (alEqual(hn, "list") || alEqual(hn, "vec")) {
-			return xaoPatWalkHomog(args, nil, nil, ctors, aliases, acc)
-		} else {
-			return xaoPatWalkCtor(hn, args, ctors, aliases, acc)
-		}
-	}
-}
-
-// Apply per-variable match-binder entries from `acc` onto `iv` (`'clear` drops any outer fact).
-// local
-func xaoApplyPatEntries(ks []any, acc any, iv XaoSymAnyMap) XaoSymAnyMap {
-	if (ks == nil) {
-		return iv
-	} else {
-		v := alHead(ks)
-		ent := alGet(acc, v)
-		return xaoApplyPatEntries(
-			alTail(ks),
-			acc,
-			func() any { if alEq(ent, alSym("clear")) { return alDel(iv, v) }; return alPut(iv, v, ent) }(),
-		)
-	}
-}
-
-// Update `iv` for one `match` or `recv-match` clause pattern using declared ADT/struct field types and fail-closed taint.
-func xaoMatchClauseIv(pat any, scrut any, scrutK any, shadow any, iv XaoSymAnyMap, tctx any) XaoSymAnyMap {
-	aliases := xaoTctxCallerAliases(tctx)
-	ctors := xaoTctxCtors(tctx)
-	scrutTy, scrutAl := func() any { if (scrut == nil) { return alValues(nil, aliases) }; return xaoExprStaticType(scrut, shadow, iv, aliases) }()
-	acc := xaoPatWalk(pat, scrutTy, scrutAl, true, scrutK, ctors, aliases, map[any]any{})
-	return xaoApplyPatEntries(mapKeys(acc), acc, iv)
-}
-
-// Push a list of expressions paired with a shared type environment `iv` onto the context-aware taint worklist.
-// local
-func xaoTaintPushList(xs any, iv any, stk any) any {
-	if (xs == nil) {
-		return stk
-	} else {
-		return xaoTaintPushList(alTail(xs), iv, alCons(alCons(alHead(xs), iv), stk))
-	}
-}
-
-// Push vector elements paired with `iv` onto the context-aware taint worklist.
-// local
-func xaoTaintPushVec(v any, idx int64, iv any, stk any) any {
-	if (idx < 0) {
-		return stk
-	} else {
-		return xaoTaintPushVec(v, alWrap((idx - 1)), iv, alCons(alCons(alAt(v, idx), iv), stk))
-	}
-}
-
-// Push `let`/`par-let` binding RHSes paired with outer `iv` onto the context-aware taint worklist.
-// local
-func xaoTaintPushBindRhses(bnds any, iv any, stk any) any {
-	if (bnds == nil) {
-		return stk
-	} else {
-		b := alHead(bnds)
-		return xaoTaintPushBindRhses(
-			alTail(bnds),
-			iv,
-			func() any { if (pairp(b) && pairp(alTail(b))) { return alCons(alCons(alHead(alTail(b)), iv), stk) }; return stk }(),
-		)
-	}
-}
-
-// Push `match` or `recv-match` clause guards and bodies with each clause's pattern-bound `civ` onto the taint worklist.
-// local
-func xaoTaintPushMatchClauses(clauses any, scrut any, scrutK any, recv bool, shadow any, iv0 any, tctx any, stk any) any {
-	if (clauses == nil) {
-		return stk
-	} else {
-		cl := alHead(clauses)
-		if (!(pairp(cl) && alTruthy(xaoProperListP(cl)) && pairp(alTail(cl)))) {
-			return xaoTaintPushMatchClauses(
-				alTail(clauses),
-				scrut,
-				scrutK,
-				recv,
-				shadow,
-				iv0,
-				tctx,
-				alCons(alCons(cl, iv0), stk),
-			)
-		} else if (alTruthy(recv) &&
-			pairp(alHead(cl)) &&
-			symbolp(alHead(alHead(cl))) &&
-			alEqual(stringDowncase(alStr(alHead(alHead(cl)))), ":after")) {
-			a0 := alHead(cl)
-			s1 := xaoTaintPushList(alTail(cl), iv0, stk)
-			s2 := func() any { if pairp(alTail(a0)) { return alCons(alCons(alHead(alTail(a0)), iv0), s1) }; return s1 }()
-			return xaoTaintPushMatchClauses(alTail(clauses), scrut, scrutK, recv, shadow, iv0, tctx, s2)
-		} else {
-			pat, hasG, guard, body, _wkw := xaoSplitMatchClause(cl)
-			civ := xaoMatchClauseIv(pat, scrut, scrutK, shadow, iv0, tctx)
-			civ1 := func() any { if alTruthy(hasG) { return xaoIntvarsDelMutSyms(xaoCollectSetqVars(guard, nil), civ) }; return civ }()
-			s1 := xaoTaintPushList(body, civ1, stk)
-			s2 := func() any { if alTruthy(hasG) { return alCons(alCons(guard, civ), s1) }; return s1 }()
-			return xaoTaintPushMatchClauses(alTail(clauses), scrut, scrutK, recv, shadow, iv0, tctx, s2)
-		}
-	}
-}
-
-// Step `let*` bindings sequentially for the context-aware taint scan, pushing each RHS under its prefix `iv` and body under the final `iv`.
-// local
-func xaoTaintPushLetstar(bnds any, body any, sh any, iv any, muts any, tctx any, stk any) any {
-	if (bnds == nil) {
-		return xaoTaintPushList(body, iv, stk)
-	} else {
-		b := alHead(bnds)
-		vs := xaoBindVarSym(b)
-		sh1 := func() any { if (vs == nil) { return sh }; return alPut(sh, vs, true) }()
-		s1 := func() any { if (pairp(b) && pairp(alTail(b))) { return alCons(alCons(alHead(alTail(b)), iv), stk) }; return stk }()
-		iv0 := func() any { if (pairp(b) && pairp(alTail(b))) { return xaoIntvarsDelMutSyms(xaoCollectSetqVars(alHead(alTail(b)), nil), iv) }; return iv }()
-		iv1 := xaoIntvarsDelMutSyms(muts, xaoBindUpdateIntvarsCtx(b, sh, iv0, tctx))
-		return xaoTaintPushLetstar(alTail(bnds), body, sh1, iv1, muts, tctx, s1)
-	}
-}
-
-// Context- and scope-aware scan for any `int` or `num` value inside an expression, tracking match pattern binders and
-// inner `let`/`let*` rebindings so `(fx* (match b ((Wrap v) v)) 8)` fails closed while shadowed fixnum lets stay untainted.
-// local
-func xaoExprHasKindCtxLoop(stk []any, shadow any, tctx any, numOnly bool) bool {
+func xaoExprHasKindLoop(stk []any, intVars XaoSymAnyMap, numOnly bool) bool {
 	if (stk == nil) {
 		return nil
 	} else {
-		it := alHead(stk)
-		e := alHead(it)
-		iv := alTail(it)
+		e := alHead(stk)
 		rem := alTail(stk)
-		if (pairp(e) && alTruthy(xaoProperListP(e)) && symbolp(alHead(e))) {
-			hd := alHead(e)
-			if (alEq(hd, alSym("match")) &&
-				(xaoProperListLen(e) >= 2) &&
-				alTruthy(xaoValidMatchClausesP(alTail(alTail(e))))) {
-				scrut := alHead(alTail(e))
-				scrutK := xaoScrutineePvarKindCtx(
-					scrut,
-					xaoExprMayBeNonIntCtxP(scrut, shadow, iv, tctx),
-					shadow,
-					iv,
-					tctx,
-				)
-				iv0 := xaoIntvarsDelMutSyms(xaoCollectSetqVars(scrut, nil), iv)
-				s1 := xaoTaintPushMatchClauses(alTail(alTail(e)), scrut, scrutK, nil, shadow, iv0, tctx, rem)
-				return xaoExprHasKindCtxLoop(alCons(alCons(scrut, iv), s1), shadow, tctx, numOnly)
-			} else if (alEq(hd, alSym("recv-match")) && (xaoProperListLen(e) >= 1)) {
-				return xaoExprHasKindCtxLoop(
-					xaoTaintPushMatchClauses(alTail(e), nil, alSym("num"), true, shadow, iv, tctx, rem),
-					shadow,
-					tctx,
-					numOnly,
-				)
-			} else if ((alEq(hd, alSym("let")) || alEq(hd, alSym("par-let"))) &&
-				(xaoProperListLen(e) >= 3) &&
-				alTruthy(xaoProperListP(alHead(alTail(e)))) &&
-				alTruthy(xaoValidLetBindsWithP(alHead(alTail(e)), nil, tctx))) {
-				bnds := alHead(alTail(e))
-				body := alTail(alTail(e))
-				muts := xaoCollectSetqVarsList(body, xaoBindsRhsSetqSyms(bnds, nil))
-				iv0 := xaoIntvarsDelMutSyms(muts, iv)
-				_bsh, biv0 := xaoLetUpdateEnvsCtx(bnds, shadow, iv0, shadow, iv0, tctx)
-				biv := xaoIntvarsDelMutSyms(muts, biv0)
-				s1 := xaoTaintPushList(body, biv, rem)
-				s2 := xaoTaintPushBindRhses(bnds, iv0, s1)
-				return xaoExprHasKindCtxLoop(s2, shadow, tctx, numOnly)
-			} else if (alEq(hd, alSym("let*")) &&
-				(xaoProperListLen(e) >= 3) &&
-				alTruthy(xaoProperListP(alHead(alTail(e)))) &&
-				alTruthy(xaoValidLetBindsWithP(alHead(alTail(e)), nil, tctx))) {
-				bnds := alHead(alTail(e))
-				body := alTail(alTail(e))
-				muts := xaoCollectSetqVarsList(body, xaoBindsRhsSetqSyms(bnds, nil))
-				iv0 := xaoIntvarsDelMutSyms(muts, iv)
-				return xaoExprHasKindCtxLoop(
-					xaoTaintPushLetstar(bnds, body, shadow, iv0, muts, tctx, rem),
-					shadow,
-					tctx,
-					numOnly,
-				)
-			} else {
-				return xaoExprHasKindCtxLoop(
-					alCons(alCons(alHead(e), iv), alCons(alCons(alTail(e), iv), rem)),
-					shadow,
-					tctx,
-					numOnly,
-				)
-			}
-		} else if pairp(e) {
-			return xaoExprHasKindCtxLoop(
-				alCons(alCons(alHead(e), iv), alCons(alCons(alTail(e), iv), rem)),
-				shadow,
-				tctx,
-				numOnly,
-			)
+		if pairp(e) {
+			return xaoExprHasKindLoop(alCons(alHead(e), alCons(alTail(e), rem)), intVars, numOnly)
 		} else if vecp(e) {
-			return xaoExprHasKindCtxLoop(
-				xaoTaintPushVec(e, alWrap((alLen(e) - 1)), iv, rem),
-				shadow,
-				tctx,
-				numOnly,
-			)
+			return xaoExprHasKindLoop(xaoPushVecElems(e, alWrap((alLen(e) - 1)), rem), intVars, numOnly)
 		} else if (symbolp(e) &&
 			(!(e == nil)) &&
-			alTruthy(func() any { if alTruthy(numOnly) { return xaoVarIsNumTypedP(e, iv) }; return xaoVarIsNonfixTypedP(e, iv) }())) {
+			alTruthy(func() any { if alTruthy(numOnly) { return xaoVarIsNumTypedP(e, intVars) }; return xaoVarIsNonfixTypedP(e, intVars) }())) {
 			return true
 		} else {
-			return xaoExprHasKindCtxLoop(rem, shadow, tctx, numOnly)
+			return xaoExprHasKindLoop(rem, intVars, numOnly)
 		}
 	}
-}
-
-// Return true if an expression mentions any `int`/`num` value (including through nested match binders) under `shadow` and `tctx`.
-func xaoExprHasNonfixTypedCtxP(e any, shadow any, intVars XaoSymAnyMap, tctx any) bool {
-	return xaoExprHasKindCtxLoop([]any{alCons(e, intVars)}, shadow, tctx, nil)
-}
-
-// Return true if an expression mentions any `num` value (including through nested match binders) under `shadow` and `tctx`.
-func xaoExprHasNumTypedCtxP(e any, shadow any, intVars XaoSymAnyMap, tctx any) bool {
-	return xaoExprHasKindCtxLoop([]any{alCons(e, intVars)}, shadow, tctx, true)
 }
 
 // Return true if an expression mentions any value of declared static type `int`/`integer` or `num`/`number`.
 func xaoExprHasNonfixTypedP(e any, intVars XaoSymAnyMap) bool {
-	return xaoExprHasNonfixTypedCtxP(e, map[any]any{}, intVars, nil)
+	return xaoExprHasKindLoop([]any{e}, intVars, nil)
 }
 
 // Return true if an expression mentions any value of declared static type `num`/`number`.
 func xaoExprHasNumTypedP(e any, intVars XaoSymAnyMap) bool {
-	return xaoExprHasNumTypedCtxP(e, map[any]any{}, intVars, nil)
-}
-
-// Context-aware taint kind an expression forces on a binder capturing its value, including nested match expressions.
-func xaoExprTaintKindCtx(e any, shadow any, intVars XaoSymAnyMap, tctx any) any {
-	if (!(alTruthy(xaoExprHasNonfixTypedCtxP(e, shadow, intVars, tctx)))) {
-		return nil
-	} else if ((!(alTruthy(xaoExprHasNumTypedCtxP(e, shadow, intVars, tctx)))) &&
-		alTruthy(xaoIntResultP(e, shadow, intVars))) {
-		return alSym("exact-int")
-	} else {
-		return alSym("num")
-	}
+	return xaoExprHasKindLoop([]any{e}, intVars, true)
 }
 
 // Strictest fail-closed kind an expression forces on a binder that captures its value, so the `int`/`num` facts
@@ -2607,12 +1843,19 @@ func xaoExprTaintKindCtx(e any, shadow any, intVars XaoSymAnyMap, tctx any) any 
 // `int` or `num` value is involved, `'exact-int` when no `num` value is involved and the expression provably
 // produces an exact integer, and `'num` otherwise.
 func xaoExprTaintKind(e any, shadow any, intVars XaoSymAnyMap) any {
-	return xaoExprTaintKindCtx(e, shadow, intVars, nil)
+	if (!(alTruthy(xaoExprHasNonfixTypedP(e, intVars)))) {
+		return nil
+	} else if ((!(alTruthy(xaoExprHasNumTypedP(e, intVars)))) && alTruthy(xaoIntResultP(e, shadow, intVars))) {
+		return alSym("exact-int")
+	} else {
+		return alSym("num")
+	}
 }
 
-// Context-aware scrutinee kind forcing `int`/`num` taint (including from nested match expressions) before `'non-int`.
-func xaoScrutineePvarKindCtx(e any, mayBeNonInt bool, shadow any, intVars XaoSymAnyMap, tctx any) any {
-	tk := xaoExprTaintKindCtx(e, shadow, intVars, tctx)
+// Kind a scrutinee forces on every variable its match patterns bind: its `int`/`num` taint first (the strictest
+// fact), then `'non-int` when the scrutinee may be a non-integer, else no fact at all.
+func xaoScrutineePvarKind(e any, mayBeNonInt bool, shadow any, intVars XaoSymAnyMap) any {
+	tk := xaoExprTaintKind(e, shadow, intVars)
 	if (!(tk == nil)) {
 		return tk
 	} else if alTruthy(mayBeNonInt) {
@@ -2620,12 +1863,6 @@ func xaoScrutineePvarKindCtx(e any, mayBeNonInt bool, shadow any, intVars XaoSym
 	} else {
 		return nil
 	}
-}
-
-// Kind a scrutinee forces on every variable its match patterns bind: its `int`/`num` taint first (the strictest
-// fact), then `'non-int` when the scrutinee may be a non-integer, else no fact at all.
-func xaoScrutineePvarKind(e any, mayBeNonInt bool, shadow any, intVars XaoSymAnyMap) any {
-	return xaoScrutineePvarKindCtx(e, mayBeNonInt, shadow, intVars, nil)
 }
 
 // Record one type-environment kind for a list of binder symbols.
@@ -2654,32 +1891,21 @@ func xaoIntvarsBindPatVars(pvars []any, k any, iv XaoSymAnyMap) XaoSymAnyMap {
 	}
 }
 
-// Return true if any law-matched substitution entry mentions an `int`- or `num`-typed value under `shadow` and `tctx`.
-func xaoEnvHasNonfixTypedCtxP(ks any, env any, shadow any, intVars XaoSymAnyMap, tctx any) bool {
-	if (ks == nil) {
-		return nil
-	} else if alTruthy(xaoExprHasNonfixTypedCtxP(alGet(env, alHead(ks)), shadow, intVars, tctx)) {
-		return true
-	} else {
-		return xaoEnvHasNonfixTypedCtxP(alTail(ks), env, shadow, intVars, tctx)
-	}
-}
-
 // Return true if any law-matched substitution entry mentions an `int`- or `num`-typed value.
 func xaoEnvHasNonfixTypedP(ks any, env any, intVars XaoSymAnyMap) bool {
-	return xaoEnvHasNonfixTypedCtxP(ks, env, map[any]any{}, intVars, nil)
-}
-
-// Context-aware T11 guard blocking non-exact-int-safe laws when any matched operand mentions an `int` or `num` value.
-func xaoLawExactIntBlockedCtxP(rname any, ks any, env any, shadow any, intVars XaoSymAnyMap, tctx any) bool {
-	return ((!alTruthy(xaoExactIntSafeLawP(rname))) &&
-		alTruthy(xaoEnvHasNonfixTypedCtxP(ks, env, shadow, intVars, tctx)))
+	if (ks == nil) {
+		return nil
+	} else if alTruthy(xaoExprHasNonfixTypedP(alGet(env, alHead(ks)), intVars)) {
+		return true
+	} else {
+		return xaoEnvHasNonfixTypedP(alTail(ks), env, intVars)
+	}
 }
 
 // Fail-closed T11 guard: a rewrite that is not certified sound over exact integers may not fire when any matched
 // operand mentions an `int` or `num` value, since neither carries the fix61 range those rewrites reason with.
 func xaoLawExactIntBlockedP(rname any, ks any, env any, intVars XaoSymAnyMap) bool {
-	return xaoLawExactIntBlockedCtxP(rname, ks, env, map[any]any{}, intVars, nil)
+	return ((!alTruthy(xaoExactIntSafeLawP(rname))) && alTruthy(xaoEnvHasNonfixTypedP(ks, env, intVars)))
 }
 
 // Push a list of expressions paired with a shared `(sh, iv)` environment onto the non-int analysis worklist.
@@ -2732,8 +1958,9 @@ func xaoPushNiCase(clauses any, sh any, iv any, stk any, hasCa any) any {
 	}
 }
 
-// Push result-position match clause tails onto the non-int worklist, binding pattern vars with field-aware taint and types.
-func xaoPushNiMatch(clauses any, scrut any, sh any, iv any, scrutK any, tctx any, stk any) any {
+// Push result-position match clause tails onto the non-int worklist, binding pattern vars with the kind their
+// scrutinee forces (`'non-int`, or its fail-closed `int`/`num` taint).
+func xaoPushNiMatch(clauses any, sh any, iv any, scrutK any, stk any) any {
 	if (clauses == nil) {
 		return alCons(true, stk)
 	} else {
@@ -2747,16 +1974,8 @@ func xaoPushNiMatch(clauses any, scrut any, sh any, iv any, scrutK any, tctx any
 			} else {
 				pvars := xaoCollectMatchPatVars(pat, nil)
 				csh := xaoShadowAddSyms(pvars, sh)
-				civ := xaoMatchClauseIv(pat, scrut, scrutK, sh, iv, tctx)
-				return xaoPushNiMatch(
-					alTail(clauses),
-					scrut,
-					sh,
-					iv,
-					scrutK,
-					tctx,
-					alCons([]any{xaoLastElem(body), csh, civ}, stk),
-				)
+				civ := xaoIntvarsBindPatVars(pvars, scrutK, iv)
+				return xaoPushNiMatch(alTail(clauses), sh, iv, scrutK, alCons([]any{xaoLastElem(body), csh, civ}, stk))
 			}
 		}
 	}
@@ -2771,10 +1990,9 @@ func xaoBindMvValuesLoop(vars any, vals any, shadow any, evalIv any, targetIv an
 		v := alHead(vars)
 		ps := xaoParamSym(v)
 		pt := xaoParamType(v)
-		al := xaoTctxCallerAliases(tctx)
-		dk := xaoDeclaredTypeKindAl(pt, al)
+		dk := xaoDeclaredTypeKindAl(pt, xaoTctxAliases(tctx))
 		hasVal := pairp(vals)
-		tk := func() any { if alTruthy(hasVal) { return xaoExprTaintKindCtx(alHead(vals), shadow, evalIv, tctx) }; return nil }()
+		tk := func() any { if alTruthy(hasVal) { return xaoExprTaintKind(alHead(vals), shadow, evalIv) }; return nil }()
 		nvals := func() any { if alTruthy(hasVal) { return alTail(vals) }; return nil }()
 		if (ps == nil) {
 			return xaoBindMvValuesLoop(alTail(vars), nvals, shadow, evalIv, targetIv, tctx)
@@ -2784,13 +2002,9 @@ func xaoBindMvValuesLoop(vars any, vals any, shadow any, evalIv any, targetIv an
 					return alPut(targetIv, ps, dk)
 				} else if (!(tk == nil)) {
 					return alPut(targetIv, ps, tk)
-				} else if alTruthy(xaoNonIntTypeP(pt)) {
-					return alPut(targetIv, ps, xaoMkNonIntIv(pt, al))
-				} else if (!alTruthy(hasVal)) {
-					return alPut(targetIv, ps, alSym("non-int"))
-				} else if (symbolp(alHead(vals)) && alTruthy(xaoIvkNonIntP(alMapGetOr(evalIv, alHead(vals), nil)))) {
-					return alPut(targetIv, ps, alGet(evalIv, alHead(vals)))
-				} else if alTruthy(xaoExprMayBeNonIntCtxP(alHead(vals), shadow, evalIv, tctx)) {
+				} else if (alTruthy(xaoNonIntTypeP(pt)) ||
+					(!alTruthy(hasVal)) ||
+					alTruthy(xaoExprMayBeNonIntCtxP(alHead(vals), shadow, evalIv, tctx))) {
 					return alPut(targetIv, ps, alSym("non-int"))
 				} else {
 					return alDel(targetIv, ps)
@@ -2819,9 +2033,7 @@ func xaoBindMvSingleLoop(vars any, rhsNi bool, rhsTk any, targetIv any, aliases 
 					return alPut(targetIv, ps, dk)
 				} else if (!(rhsTk == nil)) {
 					return alPut(targetIv, ps, rhsTk)
-				} else if alTruthy(xaoNonIntTypeP(pt)) {
-					return alPut(targetIv, ps, xaoMkNonIntIv(pt, aliases))
-				} else if alTruthy(rhsNi) {
+				} else if (alTruthy(rhsNi) || alTruthy(xaoNonIntTypeP(pt))) {
 					return alPut(targetIv, ps, alSym("non-int"))
 				} else {
 					return alDel(targetIv, ps)
@@ -2843,9 +2055,9 @@ func xaoBindUpdateMvIntvars(vars any, rhs any, shadow any, evalIv any, targetIv 
 		return xaoBindMvSingleLoop(
 			vars,
 			xaoExprMayBeNonIntCtxP(rhs, shadow, evalIv, tctx),
-			xaoExprTaintKindCtx(rhs, shadow, evalIv, tctx),
+			xaoExprTaintKind(rhs, shadow, evalIv),
 			targetIv,
-			xaoTctxCallerAliases(tctx),
+			xaoTctxAliases(tctx),
 		)
 	}
 }
@@ -2866,7 +2078,7 @@ func xaoExprMayBeNonIntLoopCtx(stk any, tctx any) bool {
 			return true
 		} else if symbolp(e) {
 			k := alMapGetOr(iv, e, nil)
-			if (alTruthy(xaoIvkNonIntP(k)) || alTruthy(xaoIvkListP(k)) || alEq(k, alSym("num"))) {
+			if (alEq(k, alSym("non-int")) || alEq(k, alSym("list")) || alEq(k, alSym("num"))) {
 				return true
 			} else {
 				return xaoExprMayBeNonIntLoopCtx(rem, tctx)
@@ -2950,9 +2162,9 @@ func xaoExprMayBeNonIntLoopCtx(stk any, tctx any) bool {
 				}
 			} else if (alEq(hd, alSym("match")) && pairp(args) && pairp(alTail(args))) {
 				scrut := alHead(args)
-				scrutK := xaoScrutineePvarKindCtx(scrut, xaoExprMayBeNonIntCtxP(scrut, sh, iv, tctx), sh, iv, tctx)
+				scrutK := xaoScrutineePvarKind(scrut, xaoExprMayBeNonIntCtxP(scrut, sh, iv, tctx), sh, iv)
 				iv0 := xaoIntvarsDelMutSyms(xaoCollectSetqVars(scrut, nil), iv)
-				r := xaoPushNiMatch(alTail(args), scrut, sh, iv0, scrutK, tctx, rem)
+				r := xaoPushNiMatch(alTail(args), sh, iv0, scrutK, rem)
 				if alTruthy(alHead(r)) {
 					return xaoExprMayBeNonIntLoopCtx(alTail(r), tctx)
 				} else {
@@ -2994,7 +2206,7 @@ func xaoEnvHasNonIntP(ks any, env any, shadow any, intVars XaoSymAnyMap) bool {
 // Static-type guard for one law instance under type/effect context `tctx`. The T11 exact-int gate runs first: an
 // `int` or `num` operand carries no fix61 range, so every rewrite outside the exact-integer-safe set fails closed.
 func xaoLawTypeOkKCtxP(rname any, env any, res any, shadow any, intVars XaoSymAnyMap, k any, tctx any) bool {
-	if alTruthy(xaoLawExactIntBlockedCtxP(rname, mapKeys(env), env, shadow, intVars, tctx)) {
+	if alTruthy(xaoLawExactIntBlockedP(rname, mapKeys(env), env, intVars)) {
 		return nil
 	} else if (alTruthy(xaoI64LawP(rname)) &&
 		alTruthy(xaoEnvHasNonIntCtxP(mapKeys(env), env, shadow, intVars, tctx))) {
@@ -3158,18 +2370,17 @@ func xaoBindUpdateIntvarsIntoCtx(b any, shadow any, evalIv any, targetIv any, tc
 	} else {
 		hasRhs := alAnd(pairp(b), func() any { return xaoListLenEq(b, 2) })
 		bt := xaoBindVarType(b)
-		al := xaoTctxCallerAliases(tctx)
-		dk := xaoDeclaredTypeKindAl(bt, al)
-		tk := func() any { if alTruthy(hasRhs) { return xaoExprTaintKindCtx(alHead(alTail(b)), shadow, evalIv, tctx) }; return nil }()
+		dk := xaoDeclaredTypeKindAl(bt, xaoTctxAliases(tctx))
+		tk := func() any { if alTruthy(hasRhs) { return xaoExprTaintKind(alHead(alTail(b)), shadow, evalIv) }; return nil }()
 		if (!(dk == nil)) {
 			return alPut(targetIv, vs, dk)
 		} else if alTruthy(xaoNonIntTypeP(bt)) {
 			if (alTruthy(hasRhs) &&
 				alTruthy(xaoListTypeP(bt)) &&
 				alTruthy(xaoListResultP(alHead(alTail(b)), shadow, evalIv))) {
-				return alPut(targetIv, vs, xaoMkListIv(bt, al))
+				return alPut(targetIv, vs, alSym("list"))
 			} else {
-				return alPut(targetIv, vs, xaoMkNonIntIv(bt, al))
+				return alPut(targetIv, vs, alSym("non-int"))
 			}
 		} else if (!(tk == nil)) {
 			return alPut(targetIv, vs, tk)
@@ -3178,16 +2389,7 @@ func xaoBindUpdateIntvarsIntoCtx(b any, shadow any, evalIv any, targetIv any, tc
 		} else if (alTruthy(hasRhs) && alTruthy(xaoIntResultP(alHead(alTail(b)), shadow, evalIv))) {
 			return alPut(targetIv, vs, alSym("int"))
 		} else if (alTruthy(hasRhs) && alTruthy(xaoListResultP(alHead(alTail(b)), shadow, evalIv))) {
-			if (symbolp(alHead(alTail(b))) &&
-				alTruthy(xaoIvkListP(alMapGetOr(evalIv, alHead(alTail(b)), nil)))) {
-				return alPut(targetIv, vs, alGet(evalIv, alHead(alTail(b))))
-			} else {
-				return alPut(targetIv, vs, alSym("list"))
-			}
-		} else if (alTruthy(hasRhs) &&
-			symbolp(alHead(alTail(b))) &&
-			alTruthy(xaoIvkNonIntP(alMapGetOr(evalIv, alHead(alTail(b)), nil)))) {
-			return alPut(targetIv, vs, alGet(evalIv, alHead(alTail(b))))
+			return alPut(targetIv, vs, alSym("list"))
 		} else if (alTruthy(hasRhs) && alTruthy(xaoExprMayBeNonIntCtxP(alHead(alTail(b)), shadow, evalIv, tctx))) {
 			return alPut(targetIv, vs, alSym("non-int"))
 		} else {
@@ -3530,10 +2732,7 @@ func xaoVstepLambda(from any, to_2 any, ruleName any, dir any, lawMap any, impur
 		} else {
 			psh := xaoShadowAddParams(ps1, shadow)
 			muts := xaoCollectSetqVarsList(body1, nil)
-			piv := xaoIntvarsDelMutSyms(
-				muts,
-				xaoIntvarsUpdateBinderParamsAl(ps1, intVars, xaoTctxCallerAliases(tctx)),
-			)
+			piv := xaoIntvarsDelMutSyms(muts, xaoIntvarsUpdateBinderParamsAl(ps1, intVars, xaoTctxAliases(tctx)))
 			d := xaoFindSingleDiffPrefix(body1, body2, piv, nil)
 			return alAnd(
 				(!(d == nil)),
@@ -3736,15 +2935,8 @@ func xaoVstepMatch(hd any, from any, to_2 any, ruleName any, dir any, lawMap any
 				csh := xaoShadowAddSyms(pvars, shadow)
 				scrutNi := alOr((!alTruthy(isM)), func() any { return xaoExprMayBeNonIntCtxP(s1, shadow, intVars, tctx) })
 				iv0 := func() any { if alTruthy(isM) { return xaoIntvarsDelMutSyms(xaoCollectSetqVars(s1, nil), intVars) }; return intVars }()
-				scrutK := func() any { if alTruthy(isM) { return xaoScrutineePvarKindCtx(s1, scrutNi, shadow, intVars, tctx) }; return alSym("num") }()
-				civ := xaoMatchClauseIv(
-					alHead(c1),
-					func() any { if alTruthy(isM) { return s1 }; return nil }(),
-					scrutK,
-					shadow,
-					iv0,
-					tctx,
-				)
+				scrutK := func() any { if alTruthy(isM) { return xaoScrutineePvarKind(s1, scrutNi, shadow, intVars) }; return alSym("non-int") }()
+				civ := xaoIntvarsBindPatVars(pvars, scrutK, iv0)
 				db := xaoFindSingleDiffPrefix(alTail(c1), alTail(c2), civ, nil)
 				return alAnd(
 					(!(db == nil)),

@@ -65,11 +65,6 @@ pub fn xal_ta_expand_type_budget(ty: Val, taenv: Val, subst: Val, active: Val, d
         let b1 = al_wrap((budget - 1));
         if al_eq(hd, sym("quote")) {
             cons(true, cons(ty, b1))
-        } else if al_truthy(&(xal_t14_ref_type_p(ty))) {
-            xal_let_ok(
-                (er(xal_ta_expand_type_budget(head(tail(ty)), taenv, subst, active, depth, b1)))(),
-                cons(true, cons(cons(hd, cons(head(er), tail(tail(ty)))), tail(er)))
-            )
         } else if (s == "?") {
             if (!(n == 1)) {
                 cons(None, concat("Type error: nullable type ? expects 1 type argument, got ", n.to_string()))
@@ -205,7 +200,7 @@ pub fn xal_ta_expand_type_budget(ty: Val, taenv: Val, subst: Val, active: Val, d
             if (pairp(ent) && (n == xal_proper_list_len(ent))) {
                 xal_let_ok(
                     (eargs(xal_ta_expand_app_args_budget(args, ent, taenv, subst, active, depth, b1, None)))(),
-                    cons(true, cons(cons(hd, xal_t14_store_adt_args(hd, head(eargs), amap)), tail(eargs)))
+                    cons(true, cons(cons(hd, head(eargs)), tail(eargs)))
                 )
             } else {
                 xal_let_ok(
@@ -764,7 +759,7 @@ pub fn xal_expand_type_aliases(forms: Val) -> Val {
     xal_let_ok(
         (col(xal_ta_collect_loop(forms, HashMap::new(), None, HashMap::new(), HashMap::new(), None)))(),
         {
-            let amap = map_put(al_at(col, 0), 0, xal_t14_data_names(forms, HashMap::new()));
+            let amap = al_at(col, 0);
             let aorder = al_at(col, 1);
             let base_tmap = al_at(col, 2);
             let all_tmap = al_at(col, 3);

@@ -251,21 +251,11 @@ xal_contract_call_args(Args, ParamKinds, Vt, Tsigs, Tenv, Acc) ->
         true -> al_cons(true, lists:reverse(Acc));
         false -> case ((Args =:= nil orelse Args =:= []) orelse (ParamKinds =:= nil orelse ParamKinds =:= [])) of
             true -> [nil];
-            false -> Storage = al_car(ParamKinds),
-            Base = xal_t14_value_kind(Storage),
-            R = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, Base),
+            false -> R = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, al_car(ParamKinds)),
             case ((R =:= nil orelse R =:= []) orelse
-                (not al_truthy(xal_kind_boundary_ok_p(al_car(R), Base, true)))) of
+                (not al_truthy(xal_kind_boundary_ok_p(al_car(R), al_car(ParamKinds), true)))) of
                 true -> [nil];
-                false ->
-                    xal_contract_call_args(
-                        al_cdr(Args),
-                        al_cdr(ParamKinds),
-                        Vt,
-                        Tsigs,
-                        Tenv,
-                        al_cons(xal_t14_pack(Storage, al_cdr(R)), Acc)
-                    )
+                false -> xal_contract_call_args(al_cdr(Args), al_cdr(ParamKinds), Vt, Tsigs, Tenv, al_cons(al_cdr(R), Acc))
             end
         end
     end.

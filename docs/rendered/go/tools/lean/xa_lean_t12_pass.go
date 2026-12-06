@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 100 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 97 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -551,9 +551,10 @@ func xalT12RwFieldType(ty any, amap map[any]any, tmap any) []any {
 	}
 }
 
-// Rewrites fields for constructor checks, retaining their proofs only in the ADT model.
+// Rewrites a field specification list, returning the rewritten fields, the accessor-keyed
+// invariant entries and the constructor-argument-indexed entries.
 // local
-func xalT12RwFields(fs any, idx int64, accfn func(any) any, amap map[any]any, tmap any, adt bool, facc []any, iacc []any, cacc []any) struct{ Head bool; Tail any } {
+func xalT12RwFields(fs any, idx int64, accfn func(any) any, amap map[any]any, tmap any, facc []any, iacc []any, cacc []any) struct{ Head bool; Tail any } {
 	if (!pairp(fs)) {
 		return alCons(true, []any{reverse(facc), reverse(iacc), reverse(cacc)})
 	} else {
@@ -563,48 +564,23 @@ func xalT12RwFields(fs any, idx int64, accfn func(any) any, amap map[any]any, tm
 			(xalProperListLen(fld) == 2) &&
 			symbolp(alHead(fld)) &&
 			(!(alHead(fld) == nil)))) {
-			return xalT12RwFields(
-				alTail(fs),
-				alWrap((idx + 1)),
-				accfn,
-				amap,
-				tmap,
-				adt,
-				alCons(fld, facc),
-				iacc,
-				cacc,
-			)
+			return xalT12RwFields(alTail(fs), alWrap((idx + 1)), accfn, amap, tmap, alCons(fld, facc), iacc, cacc)
 		} else {
 			r := xalT12RwFieldType(alHead(alTail(fld)), amap, tmap)
 			if (alAt(r, 0) == nil) {
 				return xalT12Err(alAt(r, 1))
 			} else if (alAt(r, 2) == nil) {
-				return xalT12RwFields(
-					alTail(fs),
-					alWrap((idx + 1)),
-					accfn,
-					amap,
-					tmap,
-					adt,
-					alCons(fld, facc),
-					iacc,
-					cacc,
-				)
+				return xalT12RwFields(alTail(fs), alWrap((idx + 1)), accfn, amap, tmap, alCons(fld, facc), iacc, cacc)
 			} else {
-				base := alAt(r, 1)
-				binder := alAt(r, 2)
-				preds := alAt(r, 3)
-				ty := func() any { if alTruthy(adt) { return xalT14RefType(base, binder, preds) }; return base }()
-				nf := []any{alHead(fld), ty}
-				ent := alCons(accfn(alHead(fld)), alCons(binder, preds))
-				cent := alCons(idx, alCons(binder, preds))
+				nf := []any{alHead(fld), alAt(r, 1)}
+				ent := alCons(accfn(alHead(fld)), alCons(alAt(r, 2), alAt(r, 3)))
+				cent := alCons(idx, alCons(alAt(r, 2), alAt(r, 3)))
 				return xalT12RwFields(
 					alTail(fs),
 					alWrap((idx + 1)),
 					accfn,
 					amap,
 					tmap,
-					adt,
 					alCons(nf, facc),
 					alCons(ent, iacc),
 					alCons(cent, cacc),
@@ -630,9 +606,8 @@ func xalT12RwStruct(f any, amap map[any]any, tmap any, srefs map[any]any, crefs 
 			func(fn any) any {
 				return xalStructOpSymGet(sn, fn)
 			},
-			xalT12AmapMinusTparams(amap, alAt(hdr, 1)),
+			amap,
 			tmap,
-			nil,
 			nil,
 			nil,
 			nil,
@@ -655,19 +630,6 @@ func xalT12RwStruct(f any, amap map[any]any, tmap any, srefs map[any]any, crefs 
 				})
 			}
 		}
-	}
-}
-
-// A declaration's own type parameters shadow same-named aliases inside its fields, as in the compiler: `a` in
-// `(data (G a) (Mk (v a)))` is the parameter even when `(type a ...)` declares a refinement.
-// local
-func xalT12AmapMinusTparams(amap map[any]any, tps any) map[any]any {
-	if (!pairp(tps)) {
-		return amap
-	} else if (symbolp(alHead(tps)) && alHas(amap, alHead(tps))) {
-		return xalT12AmapMinusTparams(alDel(amap, alHead(tps)), alTail(tps))
-	} else {
-		return xalT12AmapMinusTparams(amap, alTail(tps))
 	}
 }
 
@@ -701,7 +663,6 @@ func xalT12RwVariant(v any, amap map[any]any, tmap any, crefs map[any]any, acc [
 			},
 			amap,
 			tmap,
-			true,
 			nil,
 			nil,
 			nil,
@@ -736,17 +697,7 @@ func xalT12RwVariants(vs any, amap map[any]any, tmap any, crefs map[any]any, acc
 // The original form is kept untouched when no variant field carried a Wave-T12 annotation.
 // local
 func xalT12RwData(f any, amap map[any]any, tmap any, crefs map[any]any) struct{ Head bool; Tail any } {
-	hdr := func() any { if pairp(alTail(f)) { return xalParseTypeHeader(alHead(alTail(f))) }; return nil }()
-	r := xalT12RwVariants(
-		alTail(alTail(f)),
-		xalT12AmapMinusTparams(
-			amap,
-			func() any { if (hdr == nil) { return nil }; return alAt(hdr, 1) }(),
-		),
-		tmap,
-		crefs,
-		nil,
-	)
+	r := xalT12RwVariants(alTail(alTail(f)), amap, tmap, crefs, nil)
 	if (alHead(r) == nil) {
 		return r
 	} else if alEqual(alTail(alTail(r)), crefs) {
@@ -1986,21 +1937,7 @@ func xalT12PassDefuns(forms any, amap map[any]any, tmap any, srefs map[any]any, 
 			symbolp(alHead(alTail(f))) &&
 			alHas(amap, alHead(alTail(f))) &&
 			alEq(alHead(alGet(amap, alHead(alTail(f)))), alSym("refine"))) {
-			r := xalT12RwFieldType(alHead(alTail(f)), amap, tmap)
-			if (alAt(r, 0) == nil) {
-				return xalT12Err(alAt(r, 1))
-			} else {
-				return xalT12PassDefuns(
-					alTail(forms),
-					amap,
-					tmap,
-					srefs,
-					crefs,
-					decls,
-					lvsigs,
-					alCons([]any{alSym("type"), alHead(alTail(f)), xalT14RefType(alAt(r, 1), alAt(r, 2), alAt(r, 3))}, acc),
-				)
-			}
+			return xalT12PassDefuns(alTail(forms), amap, tmap, srefs, crefs, decls, lvsigs, acc)
 		} else if alTruthy(xalT12DefunFormP(f)) {
 			r := xalT12RwDefun(f, amap, tmap, srefs, crefs, decls, lvsigs)
 			if (alHead(r) == nil) {
@@ -2351,41 +2288,6 @@ func xalT12CheckBinders(forms any, tmap any, blocked map[any]bool) *string {
 		} else {
 			return msg
 		}
-	}
-}
-
-// Constructor, struct maker and `-with-` updater names whose arguments carry a Wave-T12 field obligation, keyed for
-// the Wave-T14-1 fail-closed scan of code the Lean model never extracts. Malformed declarations yield an empty set;
-// the main pass reports them.
-func xalT12CtorRefNames(forms any) map[any]bool {
-	tmap := xalT12AddAliasNames(forms, xalCollectTypeNamesLoop(forms, map[any]any{}))
-	ar := xalT12CollectAliases(forms, tmap, map[any]any{})
-	if (alHead(ar) == nil) {
-		return map[any]any{}
-	} else {
-		d1 := xalT12PassDecls(
-			forms,
-			xalT12ForwardAliases(forms, alTail(ar), 8),
-			tmap,
-			nil,
-			map[any]any{},
-			map[any]any{},
-		)
-		if (alHead(d1) == nil) {
-			return map[any]any{}
-		} else {
-			return xalT12KeysSet(mapKeys(alAt(alTail(d1), 2)), map[any]any{})
-		}
-	}
-}
-
-// Folds a key list into a name set.
-// local
-func xalT12KeysSet(ks []any, acc map[any]bool) map[any]bool {
-	if (ks == nil) {
-		return acc
-	} else {
-		return xalT12KeysSet(alTail(ks), alPut(acc, alHead(ks), true))
 	}
 }
 

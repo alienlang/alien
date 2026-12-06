@@ -306,28 +306,6 @@
         (xao-intvars-del-params (cdr params) iv)
         (xao-intvars-del-params (cdr params) (del iv ps))))))
 
-;; Build a typed `'non-int` type-env entry carrying the declared type and its defining alias map for match-binder resolution.
-(def xao-mk-non-int-iv (ty aliases)
-  (if (null ty) 'non-int (cons 'non-int (cons ty aliases))))
-
-;; Build a typed `'list` type-env entry carrying the declared list type and its defining alias map.
-(def xao-mk-list-iv (ty aliases)
-  (if (null ty) 'list (cons 'list (cons ty aliases))))
-
-;; Return true if a type-environment entry represents a non-integer value (bare `'non-int` or typed `('non-int . (ty . al))`).
-(def xao-ivk-non-int-p (k) -> bool
-  (or (eq k 'non-int) (and (pairp k) (eq (car k) 'non-int))))
-
-;; Return true if a type-environment entry represents a list value (bare `'list` or typed `('list . (ty . al))`).
-(def xao-ivk-list-p (k) -> bool
-  (or (eq k 'list) (and (pairp k) (eq (car k) 'list))))
-
-;; Extract the `(ty . aliases)` pair from a typed `'non-int` or `'list` type-environment entry, or nil if untyped.
-(def xao-ivk-type-env (k)
-  (if (and (pairp k) (or (eq (car k) 'non-int) (eq (car k) 'list)) (pairp (cdr k)))
-    (cdr k)
-    nil))
-
 ;; Tail-recursive binder parameter environment updater tracking `&rest` so both typed and bare rest params are marked `'non-int`;
 ;; a declared `int` or `num` binder takes its fail-closed kind instead of inheriting any outer fixnum fact.
 (def xao-intvars-update-binder-params-loop ((params (list any)) (iv xao-sym-any-map) (after-rest bool) aliases) -> xao-sym-any-map
@@ -345,7 +323,7 @@
               (cond
                 (after-rest (put iv ps 'non-int))
                 ((not (null dk)) (put iv ps dk))
-                ((xao-non-int-type-p pt) (put iv ps (xao-mk-non-int-iv pt aliases)))
+                ((xao-non-int-type-p pt) (put iv ps 'non-int))
                 (t (del iv ps)))
               after-rest aliases)))))))
 
@@ -717,46 +695,25 @@
       (equal s "pid") (equal s "or")
       (xao-typed-vec-ctor-p s) (xao-uniq-typed-vec-ctor-p s)))
 
-;; Extract the effect-parameter set from a bare `epset` map, a `(epset . aliases)` pair, or a `#(tctx epset aliases tpset [ctors])` vector.
+;; Extract the effect-parameter set from a bare `epset` map, a `(epset . aliases)` pair, or a `#(tctx epset aliases tpset)` vector.
 (def xao-tctx-epset (tctx)
   (cond
-    ((and (vecp tctx) (fx>= (len tctx) 4) (eq (at tctx 0) 'tctx)) (at tctx 1))
+    ((and (vecp tctx) (fx= (len tctx) 4) (eq (at tctx 0) 'tctx)) (at tctx 1))
     ((pairp tctx) (car tctx))
     (t tctx)))
 
 ;; Extract the type-declaration map from a type context pair or vector, or nil for a bare `epset` map.
 (def xao-tctx-aliases (tctx)
   (cond
-    ((and (vecp tctx) (fx>= (len tctx) 4) (eq (at tctx 0) 'tctx)) (at tctx 2))
+    ((and (vecp tctx) (fx= (len tctx) 4) (eq (at tctx 0) 'tctx)) (at tctx 2))
     ((pairp tctx) (cdr tctx))
     (t nil)))
 
-;; Extract the enclosing value type-parameter set from a `#(tctx epset aliases tpset [ctors])` vector, or nil otherwise.
+;; Extract the enclosing value type-parameter set from a `#(tctx epset aliases tpset)` vector, or nil otherwise.
 (def- xao-tctx-tpset (tctx)
-  (if (and (vecp tctx) (fx>= (len tctx) 4) (eq (at tctx 0) 'tctx))
+  (if (and (vecp tctx) (fx= (len tctx) 4) (eq (at tctx 0) 'tctx))
     (at tctx 3)
     nil))
-
-;; Remove every key in `ks` from an alias map so generic function type parameters shadow same-named top-level aliases.
-(def- xao-del-str-keys-loop ((ks (list any)) al)
-  (if (null ks) al (xao-del-str-keys-loop (cdr ks) (del al (car ks)))))
-
-;; Return `aliases` with any names bound by `tpset` removed (O(1) no-op when `tpset` is empty).
-(def xao-aliases-without-tpset (aliases tpset)
-  (if (or (null aliases) (null tpset) (fx= (len tpset) 0))
-    aliases
-    (xao-del-str-keys-loop (map-keys tpset) aliases)))
-
-;; Extract the caller-scoped alias map from `tctx` with any enclosing generic type parameters shadowed out.
-(def xao-tctx-caller-aliases (tctx)
-  (xao-aliases-without-tpset (xao-tctx-aliases tctx) (xao-tctx-tpset tctx)))
-
-;; Extract the cached ADT/struct constructor index from `tctx`, building it from `aliases` on demand when absent.
-(def xao-tctx-ctors (tctx)
-  (if (and (vecp tctx) (fx>= (len tctx) 5) (eq (at tctx 0) 'tctx) (not (null (at tctx 4))))
-    (at tctx 4)
-    (let ((al (xao-tctx-aliases tctx)))
-      (if (null al) (map) (xao-build-ctors-from-aliases al)))))
 
 ;; Build a compact `(epset . aliases)` type context pair (nil when both components are absent).
 (def xao-make-tctx (epset aliases)
@@ -768,12 +725,6 @@
     ((and (null epset) (null aliases) (null tpset)) nil)
     ((null tpset) (cons epset aliases))
     (t (vec 'tctx epset aliases tpset))))
-
-;; Build a full type context also carrying the precomputed ADT/struct constructor index for match-binder typing.
-(def- xao-make-tctx-full-ctors (epset aliases tpset ctors)
-  (if (null ctors)
-    (xao-make-tctx-full epset aliases tpset)
-    (vec 'tctx epset aliases tpset ctors)))
 
 ;; Iterative worklist checking that an `(or ...)` union contains at least one non-nil member after flattening nested `(or ...)`.
 (def xao-or-has-non-nil-loop (stk) -> bool
@@ -1408,10 +1359,7 @@
       (if (not ok)
         (xao-project-exported-tdecls-loop (cdr ks) al has-exp exp-map acc)
         (let* ((ent (get al k))
-               (e2 (cond
-                     ((eq (at ent 0) 'alias) (vec 'alias (at ent 1) (at ent 2) al))
-                     ((eq (at ent 0) 'nominal) (vec 'nominal (at ent 1) (at ent 2) (at ent 3) al))
-                     (t ent))))
+               (e2 (if (eq (at ent 0) 'alias) (vec 'alias (at ent 1) (at ent 2) al) ent)))
           (xao-project-exported-tdecls-loop (cdr ks) al has-exp exp-map (put acc k e2)))))))
 
 ;; Insert qualified `pfx/tname` entries for every exported type declaration in `tmap` into `aliases`.
@@ -1816,7 +1764,7 @@
                          (after-rest (put iv ps 'non-int))
                          ((not (null dk)) (put iv ps dk))
                          ((xao-i64-type-p pt) (put iv ps (if allow-big 'int 'fix)))
-                         ((xao-non-int-type-p pt) (put iv ps (xao-mk-non-int-iv pt aliases)))
+                         ((xao-non-int-type-p pt) (put iv ps 'non-int))
                          (t (del iv ps)))))
               (xao-split-param-info-loop (cdr params) sh1 iv1 allow-big after-rest aliases))))))))
 
@@ -2334,77 +2282,9 @@
 (def xao-pure-expr-p (expr)
   (xao-pure-expr-loop-ctx (list (cons expr (map))) nil nil))
 
-;; Return the module qualifier prefix up to and including the last `'/'` of a type key, or `""` when unqualified.
-(def- xao-key-mod-prefix ((k str)) -> str
-  (let ((idx (xao-last-slash k (fx- (len k) 1))))
-    (if (fx< idx 0) "" (sub k 0 (fx+ idx 1)))))
-
-;; Map struct or ADT variant field specs to their declared type expressions, using `'any` for untyped fields.
-(def- xao-extract-field-types ((fields (list any)) acc) -> (list any)
-  (if (null fields)
-    (reverse acc)
-    (let ((sp (car fields)))
-      (xao-extract-field-types (cdr fields)
-        (cons (if (and (pairp sp) (xao-list-len-eq sp 2) (symbolp (car sp))) (cadr sp) 'any) acc)))))
-
-;; Insert one constructor record into the constructor index, marking conflicting duplicate keys `'ambiguous` so callers fail closed.
-(def- xao-ctors-put (ctors (key str) info)
-  (if (not (has ctors key))
-    (put ctors key info)
-    (let ((prev (get ctors key)))
-      (if (and (not (eq prev 'ambiguous)) (equal prev info))
-        ctors
-        (put ctors key 'ambiguous)))))
-
-;; Index every variant of a `(data ...)` declaration under `pfx` as `#(tname tparams field-types def-al nil)`.
-(def- xao-ctors-add-variants ((vs (list any)) (pfx str) (tname str) tparams def-al ctors)
-  (if (null vs)
-    ctors
-    (let ((v (car vs)))
-      (cond
-        ((xao-non-nil-sym-p v)
-         (let ((k (cat pfx (string-downcase (str v)))))
-           (xao-ctors-add-variants (cdr vs) pfx tname tparams def-al
-             (xao-ctors-put ctors k (vec tname tparams nil def-al nil)))))
-        ((and (pairp v) (xao-proper-list-p v) (xao-non-nil-sym-p (car v)))
-         (let* ((k (cat pfx (string-downcase (str (car v)))))
-                (ftys (xao-extract-field-types (cdr v) nil)))
-           (xao-ctors-add-variants (cdr vs) pfx tname tparams def-al
-             (xao-ctors-put ctors k (vec tname tparams ftys def-al nil)))))
-        (t (xao-ctors-add-variants (cdr vs) pfx tname tparams def-al ctors))))))
-
-;; Index one `'nominal` struct or ADT entry from `aliases` into the match constructor table.
-(def- xao-ctors-add-entry ((k str) ent aliases ctors)
-  (if (not (and (vecp ent) (fx>= (len ent) 4) (eq (at ent 0) 'nominal)))
-    ctors
-    (let* ((tparams (at ent 1))
-           (raw (at ent 2))
-           (kind (at ent 3))
-           (def-al (if (and (fx> (len ent) 4) (not (null (at ent 4)))) (at ent 4) aliases)))
-      (if (eq kind 'struct)
-        (let* ((psets (xao-split-param-sets-loop tparams (map) (map)))
-               (fields (xao-extract-struct-fields-with-aliases raw (car psets) def-al))
-               (ftys (xao-extract-field-types fields nil)))
-          (xao-ctors-put ctors k (vec k tparams ftys def-al t)))
-        (xao-ctors-add-variants raw (xao-key-mod-prefix k) k tparams def-al ctors)))))
-
-;; Fold over `aliases` keys to populate the ADT variant and struct constructor index for match-binder typing.
-(def- xao-build-ctors-loop ((ks (list any)) aliases ctors)
-  (if (null ks)
-    ctors
-    (let ((k (car ks)))
-      (xao-build-ctors-loop (cdr ks) aliases
-        (if (stringp k) (xao-ctors-add-entry k (get aliases k) aliases ctors) ctors)))))
-
-;; Build the constructor index mapping lowercased variant/struct names (plain and module-qualified) to field-type records.
-(def xao-build-ctors-from-aliases (aliases)
-  (if (null aliases)
-    (map)
-    (xao-build-ctors-loop (map-keys aliases) aliases (map))))
-
-;; Recognize the `#(tdecls aliases mod-tdecls taints [ctors])` type-declaration bundle.
+;; Recognize the `#(tdecls aliases mod-tdecls taints)` type-declaration bundle.
 (def- xao-tdecls-bundle-p (env) -> bool
-  (and (vecp env) (fx>= (len env) 4) (eq (at env 0) 'tdecls)))
+  (and (vecp env) (fx= (len env) 4) (eq (at env 0) 'tdecls)))
 
 ;; Unwrap the active type-declaration map from either a bare map or a type-declaration bundle.
 (def- xao-env-al (env)
@@ -2419,13 +2299,9 @@
 (def- xao-env-taints (env)
   (if (xao-tdecls-bundle-p env) (at env 3) (map)))
 
-;; Unwrap the precomputed ADT/struct constructor index from a type-declaration bundle, or nil if absent.
-(def- xao-env-ctors (env)
-  (if (and (xao-tdecls-bundle-p env) (fx>= (len env) 5)) (at env 4) nil))
-
-;; Pack a type-declaration map, module type-declaration table, declared-taint map and constructor index into one opaque bundle.
+;; Pack a type-declaration map, module type-declaration table and declared-taint map into one opaque bundle.
 (def- xao-pack-tdecls (al mt taints)
-  (vec 'tdecls al mt taints (xao-build-ctors-from-aliases al)))
+  (vec 'tdecls al mt taints))
 
 ;; Inter-procedural impurity fixpoint across top-level def/defun forms with `(type ...)` alias scope `aliases`.
 (def xao-scan-defuns-impure-pass-mod-a ((forms (list any)) mod-pfx (imp xao-sym-set) (chg bool) aliases) -> (pair bool xao-sym-set)

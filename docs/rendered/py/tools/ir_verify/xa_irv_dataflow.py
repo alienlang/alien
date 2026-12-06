@@ -634,7 +634,7 @@ def xav_inst_rw_masks(ins):
         return (0, 0, 0, 0)
     elif al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13):
         return (xav_bit(nth(1, ins)), 0, 0, 0)
-    elif al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138):
+    elif al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 183):
         b = xav_bit(nth(1, ins))
         return (b, b, 0, 0)
     elif al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 71):
@@ -1013,7 +1013,7 @@ def xav_rt_nonfx_ret_p(tgt):
 def xav_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_nfx: int, rsp: int, framed: bool, nslots: int, vk: int, rslots: XaiRslotsMap, r10_alloc: bool, nfx: int, code_lbls: XaiStrSet, fpm: XaiFpMap):
     op = head(ins)
     __xar_case_k = op
-    if al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139):
+    if al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 183):
         d = nth(1, ins)
         return (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
     elif al_equal(__xar_case_k, 53):

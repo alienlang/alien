@@ -933,15 +933,15 @@ function xalTranslateValidate(tdecls, defuns, laws, topOther, tenv) {
  * typed extraction generates (_h_req).  An untyped function (extracted to the AVal model) that calls
  * or references such a function would silently skip the obligation, so fail closed (same rule as
  * alien-verify: "cannot call typed/contracted function ... from untyped function").
- * Lists functions whose preconditions or proof-carrying signatures require a checked caller.
+ * Collects the map of all functions carrying `requires` preconditions whose call sites must be statically checked.
  */
-function xalCollectReqNames(defuns, tenv, acc) {
+function xalCollectReqNames(defuns, acc) {
   if ((defuns === null)) {
     return acc;
-  } else if (((!(al_at(head(defuns), 6n) === null)) || al_truthy(xalT14SignatureProofP(head(defuns), tenv)))) {
-    return xalCollectReqNames(tail(defuns), tenv, mapPut(acc, al_at(head(defuns), 0n), true));
+  } else if ((!(al_at(head(defuns), 6n) === null))) {
+    return xalCollectReqNames(tail(defuns), mapPut(acc, al_at(head(defuns), 0n), true));
   } else {
-    return xalCollectReqNames(tail(defuns), tenv, acc);
+    return xalCollectReqNames(tail(defuns), acc);
   }
 }
 
@@ -982,7 +982,7 @@ function xalCheckUntypedReqCalls(defuns, tsigs, reqs) {
     } else {
       return cons(
         null,
-        ("Lean verify error: untyped function '" + al_str(al_at(head(defuns), 0n)) + "' calls or references '" + al_str(hit) + "' which has requires or a proof-carrying signature; add type annotations to the caller so the precondition is checked")
+        ("Lean verify error: untyped function '" + al_str(al_at(head(defuns), 0n)) + "' calls or references '" + al_str(hit) + "' which has requires; add type annotations to the caller so the precondition is checked")
       );
     }
   }
@@ -1110,17 +1110,14 @@ function xalTranslateEmitOpts(modName, defuns, tdeclsOrd, laws, defMap, tenv, us
       if ((al_at(wrapTRes, 0n) === null)) {
         return [null, al_at(wrapTRes, 1n), 0n, 0n];
       } else {
-        const reqs = xalCollectReqNames(defuns, tenv, new Map());
-        const rq = xalLetOk(
-          (_c(xalT14CheckUntypedCtors(defuns, al_at(wrapTRes, 2n), tenv)))(),
-          (
-            (al_len(reqs) === 0n)
-              ? cons(true, null)
-              : xalLetOk(
-                (_r(xalCheckLawReqCalls(laws, reqs)))(),
-                xalCheckUntypedReqCalls(defuns, al_at(wrapTRes, 2n), reqs)
-              )
-          )
+        const reqs = xalCollectReqNames(defuns, new Map());
+        const rq = (
+          (al_len(reqs) === 0n)
+            ? cons(true, null)
+            : xalLetOk(
+              (_r(xalCheckLawReqCalls(laws, reqs)))(),
+              xalCheckUntypedReqCalls(defuns, al_at(wrapTRes, 2n), reqs)
+            )
         );
         if ((head(rq) === null)) {
           return [null, tail(rq), 0n, 0n];
@@ -1317,14 +1314,7 @@ function xalTranslateProgramOpts(forms0, modName, usePre) {
 function xalTranslateProgramRoots(forms0, modName, usePre, roots) {
   return xalLetOkOr(
     xalFailMv4,
-    (_internal(
-      (
-        al_truthy(xalHasSymLoop([forms0], sym("__xat_match_field")))
-          ? cons(null, "Type error: reserved ADT field marker")
-          : cons(true, null)
-      )
-    ))(
-      nforms((al_truthy(xalMnormNeededP(forms0, null)) ? xalMnormEval(forms0, null) : cons(true, forms0))),
+    (nforms((al_truthy(xalMnormNeededP(forms0, null)) ? xalMnormEval(forms0, null) : cons(true, forms0))))(
       _pc(xalT9cPrecheckRaw(nforms)),
       mforms(xalExpandModules(nforms)),
       tforms(xalT9cDesugar(mforms)),
@@ -1350,13 +1340,8 @@ function xalTranslateProgramRoots(forms0, modName, usePre, roots) {
       if ((head(vres) === null)) {
         return [null, tail(vres), 0n, 0n];
       } else {
-        const t14 = xalT14CheckUnextracted(parsed, topOther, defuns, tenv, xalT12CtorRefNames(forms));
-        if ((head(t14) === null)) {
-          return [null, tail(t14), 0n, 0n];
-        } else {
-          const r = xalTranslateEmitOpts(modName, defuns, tail(vres), laws, defMap, tenv, usePre);
-          return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n)];
-        }
+        const r = xalTranslateEmitOpts(modName, defuns, tail(vres), laws, defMap, tenv, usePre);
+        return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n)];
       }
     })()
   );

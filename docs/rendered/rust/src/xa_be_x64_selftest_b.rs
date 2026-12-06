@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 36 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 39 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1695,6 +1695,78 @@ pub fn xa_be_x64_peep_ctz_selftest() -> Val {
         true
     } else {
         panic!("{}", "x64 selftest: non-zero bsf/bsr cmove peephole regression");
+    }
+}
+
+/// AIR-L module for the 64-bit rotate idiom selftests (shared shape on both backends): three rotates (or, xor, add
+/// combines, both half orders) and seven near misses (counts not summing to 64, a half with a second use, two
+/// sources, an arithmetic shift, 32-bit operands, and BigInt `imm-i` counts past the fixnum range in either half,
+/// Neon 98cef53d MEDIUM-1) that must keep their shifts.
+pub fn xa_be_x64_rot_selftest_src() -> Val {
+    "(air-module rot_mod\n     (func rot_p1 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr x (i 33)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_p2 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (b i64) (l.shr x (i 1)))\n         (= (a i64) (l.shl x (i 63)))\n         (= (d i64) (l.xor b a))\n         (ret d)))\n     (func rot_p3 ((x i64) (y i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64) (y i64))\n         (= (a i64) (l.shl x (i 7)))\n         (= (b i64) (l.shr x (i 57)))\n         (= (d i64) (l.add b a))\n         (= (e i64) (l.mul d y))\n         (ret e)))\n     (func rot_n1 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr x (i 32)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_n2 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr x (i 33)))\n         (= (d i64) (l.or a b))\n         (= (e i64) (l.add d a))\n         (ret e)))\n     (func rot_n3 ((x i64) (y i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64) (y i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr y (i 33)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_n4 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.sar x (i 33)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_n5 ((x i32)) -> (i32)\n       (attrs (effects) (caps))\n       (block entry ((x i32))\n         (= (a i32) (l.shl x (i 31)))\n         (= (b i32) (l.shr x (i 1)))\n         (= (d i32) (l.or a b))\n         (ret d)))\n     (func rot_n6 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 4611686018427387904)))\n         (= (b i64) (l.shr x (i 33)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_n7 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr x (i -9223372036854775808)))\n         (= (d i64) (l.or a b))\n         (ret d))))"
+}
+
+/// Counts of the 64-bit rotates `(183 r k)` in an x86-64 IR list, in order.
+// local
+fn xa_be_x64_st_ror64_cnts(ir: Val, acc: Val) -> Val {
+    if ir.is_none() {
+        reverse(acc)
+    } else if (pairp(head(ir)) && (head(head(ir)) == 183)) {
+        xa_be_x64_st_ror64_cnts(tail(ir), cons(nth(2, head(ir)), acc))
+    } else {
+        xa_be_x64_st_ror64_cnts(tail(ir), acc)
+    }
+}
+
+/// The rotate idiom lowers to one `ror r64, 64-k` with no shift left over (full and fast RA), and every near miss
+/// keeps its shifts and gets no rotate. Op 183 sizes and encodes identically with the Win64 and tc-r15 (Android
+/// x86-64) object options, where op 182 is the 8-byte page-probe pseudo-op (Neon 98cef53d CRITICAL-1).
+pub fn xa_be_x64_rotate_selftest() -> Val {
+    let pr = xa_air_parse_str(xa_be_x64_rot_selftest_src());
+    let full = if al_truthy(&(head(pr))) {
+        xa_be_x64_compile_mod(tail(pr), HashMap::new(), xa_cmod_new(), None)
+    } else {
+        xa_air_err("rot parse")
+    };
+    let fast = if al_truthy(&(head(pr))) {
+        xa_be_x64_compile_mod(tail(pr), HashMap::new(), xa_cmod_new(), true)
+    } else {
+        xa_air_err("rot parse")
+    };
+    let fi = (if al_truthy(&(xa_air_err_p(full))) { None } else { nth(0, tail(full)) });
+    let ai = (if al_truthy(&(xa_air_err_p(fast))) { None } else { nth(0, tail(fast)) });
+    let r9 = vec![183, 9, 33];
+    if ((!al_truthy(&(xa_air_err_p(full)))) &&
+        (!al_truthy(&(xa_air_err_p(fast)))) &&
+        (xa_be_x64_st_ror64_cnts(nth(0, fi), None) == vec![33]) &&
+        (xa_be_x64_st_ror64_cnts(nth(1, fi), None) == vec![1]) &&
+        (xa_be_x64_st_ror64_cnts(nth(2, fi), None) == vec![57]) &&
+        (xa_be_x64_st_ror64_cnts(nth(0, ai), None) == vec![33]) &&
+        (xa_be_x64_st_ror64_cnts(nth(2, ai), None) == vec![57]) &&
+        (!(al_truthy(&(xa_be_x64_st_has_op_p(nth(0, fi), 34))))) &&
+        (!(al_truthy(&(xa_be_x64_st_has_op_p(nth(0, fi), 35))))) &&
+        (!(al_truthy(&(xa_be_x64_st_has_op_p(nth(1, fi), 34))))) &&
+        (!(al_truthy(&(xa_be_x64_st_has_op_p(nth(1, fi), 35))))) &&
+        (xa_be_x64_st_ror64_cnts(nth(3, fi), None)).is_none() &&
+        al_truthy(&(xa_be_x64_st_has_op_p(nth(3, fi), 35))) &&
+        (xa_be_x64_st_ror64_cnts(nth(4, fi), None)).is_none() &&
+        al_truthy(&(xa_be_x64_st_has_op_p(nth(4, fi), 35))) &&
+        (xa_be_x64_st_ror64_cnts(nth(5, fi), None)).is_none() &&
+        al_truthy(&(xa_be_x64_st_has_op_p(nth(5, fi), 35))) &&
+        (xa_be_x64_st_ror64_cnts(nth(6, fi), None)).is_none() &&
+        al_truthy(&(xa_be_x64_st_has_op_p(nth(6, fi), 36))) &&
+        (xa_be_x64_st_ror64_cnts(nth(7, fi), None)).is_none() &&
+        (xa_be_x64_st_ror64_cnts(nth(8, fi), None)).is_none() &&
+        (xa_be_x64_st_ror64_cnts(nth(9, fi), None)).is_none() &&
+        (xa_be_x64_st_ror64_cnts(nth(8, ai), None)).is_none() &&
+        (xa_be_x64_st_ror64_cnts(nth(9, ai), None)).is_none() &&
+        (xa_inst_size(r9, 0) == 4) &&
+        (xa_inst_size_opts(r9, 0, true) == 4) &&
+        (xa_enc_inst_raw_opts(r9, 0, HashMap::new(), None, true, true) == xa_enc_ror64_raw(9, 33, None)) &&
+        (xa_enc_inst_raw_opts(r9, 0, HashMap::new(), None, None, true) == xa_enc_inst_raw(r9, 0, HashMap::new(), None))) {
+        true
+    } else {
+        panic!("{}", "x64 selftest: 64-bit rotate idiom (ror r64) regression");
     }
 }
 

@@ -1532,7 +1532,7 @@
 
 ;; AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
 ;; nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
-;; instruction (opcodes in 0..179), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+;; instruction (opcodes in 0..183), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
 (def xav-amir-shape-err (fents)
   (if (not (pairp fents))
     nil
@@ -1546,7 +1546,7 @@
                  (cat (str (nth 0 fe)) ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): "
                       (str ngc)))
                 (t
-                 (let ((ie (xav-ir-shape-err (nth 4 fe) 0 (str (nth 0 fe)) 181)))
+                 (let ((ie (xav-ir-shape-err (nth 4 fe) 0 (str (nth 0 fe)) 183)))
                    (cond
                      ((not (null ie)) ie)
                      ((fx= flen 6) (xav-amir-jtbls-shape-err (nth 5 fe) (str (nth 0 fe))))

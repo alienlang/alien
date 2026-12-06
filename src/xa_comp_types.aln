@@ -705,26 +705,6 @@
                        (list 1 v0 (cdr bnds) lastb env env))))
             (xa-typ-eval (nth 1 b0) env (cons fr kstk) state)))))))
 
-;; Legacy-pass view of an ADT `match` field-read marker (see `xa-gtyp-mfld-spec`): the accessor call `(acc v)`
-;; whose type the binder takes when `v` is statically the variant's monomorphic ADT and `acc` is unshadowed, else nil.
-(def xa-typ-mfld-call (args env)
-  (let* ((spec (xa-gtyp-mfld-spec args))
-         (rhs (if (null spec) nil (nth 1 args)))
-         (vs (if (and (pairp rhs) (pairp (cdr rhs)) (symbolp (nth 1 rhs)) (not (null (nth 1 rhs)))) (nth 1 rhs) nil))
-         (vh (if (null vs) nil (xa-avl-get (str vs) env))))
-    (if (and (not (null vh)) (equal (cdr vh) (cat "struct:" (nth 1 spec)))
-          (null (xa-avl-get (str (car spec)) env)))
-      (list (car spec) vs)
-      nil)))
-
-;; Legacy type of a generic ADT `match` field binder from the marker's instantiated raw-type hint (see
-;; `xa-mac-mfld-hint`), when the matched value is statically that ADT and the accessor is unshadowed; else nil.
-(def xa-typ-mfld-hint (args env state)
-  (let* ((spec (xa-gtyp-mfld-spec args))
-         (call (if (and (pairp spec) (pairp (cdr (cdr spec)))) (xa-typ-mfld-call args env) nil))
-         (ty (if (null call) 0 (xa-norm-type-in (nth 2 spec) (nth 2 state) t nil t))))
-    (if (equal ty 0) nil ty)))
-
 ;; Core explicit-stack gradual type inferencer computing the static type of an expression under `env` and `state`.
 (def xa-typ-eval (expr env kstk state)
   (cond
@@ -757,8 +737,6 @@
                 (xa-typ-eval (xa-typ-last-expr args) env kstk state)))
              ((equal hn "__xa_uniq")
               (cond
-                ((xa-typ-mfld-hint args env state) (xa-typ-cont (xa-typ-mfld-hint args env state) kstk state))
-                ((xa-typ-mfld-call args env) (xa-typ-eval (xa-typ-mfld-call args env) env kstk state))
                 ((and (pairp (cdr args)) (pairp (cdr (cdr args))) (xa-cc-copy-tag-p (nth 2 args)))
                  (xa-typ-eval (nth 1 (nth 2 args)) env kstk state))
                 ((pairp (cdr args))
@@ -1608,8 +1586,6 @@
                       (xa-typ-chk-loop (xa-typ-chk-push-all0 args env rem) state))
                      ((equal hn "__xa_uniq")
                       (cond
-                        ((not (null (xa-gtyp-mfld-spec args)))
-                         (if (xa-typ-chk-ret expr env exp state) (xa-typ-chk-loop rem state) nil))
                         ((and (pairp (cdr args)) (pairp (cdr (cdr args))) (xa-cc-copy-tag-p (nth 2 args)))
                          (xa-typ-chk-loop (cons (list (nth 1 (nth 2 args)) env exp) rem) state))
                         ((pairp (cdr args))

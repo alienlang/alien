@@ -1162,6 +1162,7 @@ export function xaBeX64PeepSingleGprDefP(op: unknown): unknown {
     case 132n:
     case 135n:
     case 137n:
+    case 183n:
     case 138n:
     case 139n:
     case 141n:
@@ -1989,6 +1990,7 @@ export function xaBeX64PeepRunExTailB(ins: unknown, op: unknown, r1: unknown, re
     case 69n:
     case 78n:
     case 137n:
+    case 183n:
     case 138n:
     case 139n:
     case 163n:

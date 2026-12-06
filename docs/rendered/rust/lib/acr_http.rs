@@ -2336,11 +2336,7 @@ pub mod acr_http {
                     entries
                 };
                 let retain = ((!fd.is_none()) && ((idle_ns > 0) && (live.len() < limit)));
-                let next_idle = (if al_truthy(&(retain)) { if fd.is_none() {
-                    idle
-                } else {
-                    map_put(idle, key, cons(cons(fd, al_wrap((now + idle_ns))), live))
-                } } else { (if ((!entries.is_none()) && live.is_none()) { map_del(idle, key) } else { (if ((!entries.is_none()) && (live.len() < entries.len())) { map_put(idle, key, live) } else { idle }) }) });
+                let next_idle = (if al_truthy(&(retain)) { map_put(idle, key, cons(cons(fd, al_wrap((now + idle_ns))), live)) } else { (if ((!entries.is_none()) && live.is_none()) { map_del(idle, key) } else { (if ((!entries.is_none()) && (live.len() < entries.len())) { map_put(idle, key, live) } else { idle }) }) });
                 if ((!fd.is_none()) && (!al_truthy(&(retain)))) {
                     net::acr_tcp_close(fd);
                 }

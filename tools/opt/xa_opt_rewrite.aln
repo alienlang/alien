@@ -319,13 +319,13 @@
         (xao-opt-case-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq epset
                               (cons cl acc) certs all-ok any-chg)))))
 
-;; Optimize a pattern clause without leaking pattern bindings or guard mutations into adjacent clauses; `scrut` and
-;; `scrut-k` supply the scrutinee expression and kind used to taint pattern binders against declared ADT/struct fields.
-(def- xao-opt-pattern-clause (cl scrut laws (max-iters i64) (node-cap i64) impure-fns shadow int-vars (has-setq bool) epset scrut-k)
+;; Optimize a pattern clause without leaking pattern bindings or guard mutations into adjacent clauses; `scrut-k`
+;; is the kind the scrutinee forces on every variable the pattern binds.
+(def- xao-opt-pattern-clause (cl laws (max-iters i64) (node-cap i64) impure-fns shadow int-vars (has-setq bool) epset scrut-k)
   (bind (pat has-g guard body wkw) (xao-split-match-clause cl)
     (let* ((pvars (xao-collect-match-pat-vars pat nil))
            (csh (xao-shadow-add-syms pvars shadow))
-           (civ (xao-match-clause-iv pat scrut scrut-k shadow int-vars epset)))
+           (civ (xao-intvars-bind-pat-vars pvars scrut-k int-vars)))
       (if has-g
         (bind (og _gs ok1 chg1 gpc)
           (xao-optimize-expr-rec guard laws max-iters node-cap impure-fns csh civ has-setq epset)
@@ -355,7 +355,7 @@
         (values (cons a0 obody) ok chg bcerts)))))
 
 ;; Traverse match and receive clauses in source order, keeping opaque certificate order and malformed clauses intact.
-(def- xao-opt-pattern-clauses (clauses scrut laws (max-iters i64) (node-cap i64) impure-fns shadow int-vars
+(def- xao-opt-pattern-clauses (clauses laws (max-iters i64) (node-cap i64) impure-fns shadow int-vars
                                (has-setq bool) epset (recv bool) scrut-k acc certs (all-ok bool) (any-chg bool))
   (if (null clauses)
     (values (reverse acc) all-ok any-chg (vec 'opaque certs))
@@ -367,18 +367,18 @@
                 (equal (string-downcase (str (car (car cl)))) ":after"))
            (xao-opt-timeout-clause cl laws max-iters node-cap impure-fns shadow int-vars has-setq epset))
           ((pairp (cdr cl))
-           (xao-opt-pattern-clause cl scrut laws max-iters node-cap impure-fns shadow int-vars has-setq epset scrut-k))
+           (xao-opt-pattern-clause cl laws max-iters node-cap impure-fns shadow int-vars has-setq epset scrut-k))
           (t (values cl t nil nil)))
-        (xao-opt-pattern-clauses (cdr clauses) scrut laws max-iters node-cap impure-fns shadow int-vars has-setq epset recv scrut-k
+        (xao-opt-pattern-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq epset recv scrut-k
           (cons out acc) (xao-append-fast local-certs certs) (and all-ok ok) (or any-chg chg))))))
 
-;; Match patterns inherit the caller's scrutinee expression and classification.
-(def xao-opt-match-clauses (clauses scrut laws max-iters node-cap impure-fns shadow int-vars has-setq epset scrut-k acc certs all-ok any-chg)
-  (xao-opt-pattern-clauses clauses scrut laws max-iters node-cap impure-fns shadow int-vars has-setq epset nil scrut-k acc certs all-ok any-chg))
+;; Match patterns inherit the caller's scrutinee classification.
+(def xao-opt-match-clauses (clauses laws max-iters node-cap impure-fns shadow int-vars has-setq epset scrut-k acc certs all-ok any-chg)
+  (xao-opt-pattern-clauses clauses laws max-iters node-cap impure-fns shadow int-vars has-setq epset nil scrut-k acc certs all-ok any-chg))
 
-;; Actor messages may be any value including BigInts, and only receive allows an `:after` timeout clause.
+;; Actor messages may be non-integer, and only receive allows an `:after` timeout clause.
 (def xao-opt-recv-clauses (clauses laws max-iters node-cap impure-fns shadow int-vars has-setq epset acc certs all-ok any-chg)
-  (xao-opt-pattern-clauses clauses nil laws max-iters node-cap impure-fns shadow int-vars has-setq epset t 'num acc certs all-ok any-chg))
+  (xao-opt-pattern-clauses clauses laws max-iters node-cap impure-fns shadow int-vars has-setq epset t 'non-int acc certs all-ok any-chg))
 
 ;; Single-pass classification of a regular call's subexpressions:
 ;;   0 = no special/shadowed descendant AND no relevant law/const-fold op (skip completely!)
@@ -468,11 +468,11 @@
         ((and (eq hd 'match) (fx>= (xao-proper-list-len expr) 2))
          (bind (oscrut ssteps ok1 chg1 spc)
            (xao-optimize-expr-rec (cadr expr) laws max-iters node-cap impure-fns shadow int-vars has-setq epset)
-           (let ((scrut-k (xao-scrutinee-pvar-kind-ctx (cadr expr)
-                            (xao-expr-may-be-non-int-ctx-p (cadr expr) shadow int-vars epset) shadow int-vars epset))
+           (let ((scrut-k (xao-scrutinee-pvar-kind (cadr expr)
+                            (xao-expr-may-be-non-int-ctx-p (cadr expr) shadow int-vars epset) shadow int-vars))
                  (iv0 (xao-drop-setq-iv (cadr expr) has-setq int-vars)))
              (bind (ocl ok2 chg2 cpc)
-               (xao-opt-match-clauses (cddr expr) (cadr expr) laws max-iters node-cap impure-fns shadow iv0 has-setq epset scrut-k nil nil t nil)
+               (xao-opt-match-clauses (cddr expr) laws max-iters node-cap impure-fns shadow iv0 has-setq epset scrut-k nil nil t nil)
                (let ((anyc (or chg1 chg2)))
                  (values (if anyc (cons 'match (cons oscrut ocl)) expr) nil (and ok1 ok2) anyc
                          (if anyc (vec 'opaque (list spc cpc)) nil)))))))
@@ -570,7 +570,7 @@
     (if (null lok)
       (values expr nil t nil nil)
       (let* ((psh (xao-shadow-add-params params shadow))
-             (piv0 (xao-intvars-update-binder-params-al params int-vars (xao-tctx-caller-aliases epset)))
+             (piv0 (xao-intvars-update-binder-params-al params int-vars (xao-tctx-aliases epset)))
              (piv (xao-drop-setq-iv-list body has-setq piv0)))
         (bind (obody0 ok chg0 certs0)
           (xao-opt-expr-list body laws max-iters node-cap impure-fns psh piv has-setq epset nil nil t nil)
@@ -812,65 +812,27 @@
       (cadr rest)
       nil)))
 
-;; Lowercased names of a type header's type parameters.
-(def- xao-hdr-tparam-names (hdr) -> (list str)
-  (xao-tparam-names-loop (xao-type-hdr-tparams hdr) nil))
-
-;; Lowercases each type parameter name, reading a constrained `(tyvar Trait)` binder as its tyvar.
-(def- xao-tparam-names-loop ((tps (list any)) (acc (list str))) -> (list str)
-  (if (not (pairp tps))
-    acc
-    (let ((tp (if (pairp (car tps)) (car (car tps)) (car tps))))
-      (xao-tparam-names-loop (cdr tps) (if (symbolp tp) (cons (string-downcase (str tp)) acc) acc)))))
-
-;; Result taint of one field read: an exact `int` for a raw all-`i64` struct slot, a fail-closed `num` for a field
-;; typed by a declaration type parameter (its instantiation is unknown at the call site), else the declared type's.
-(def- xao-field-read-taint (fty (tps (list str)) (raw bool) aliases)
-  (cond
-    (raw 'ret-exact-int)
-    ((and (symbolp fty) (not (null fty)) (not (null (member (string-downcase (str fty)) tps)))) 'ret-num)
-    (t (xao-decl-result-taint-kind-al fty aliases))))
-
 ;; Record the `int`/`num` taint of every generated field accessor `<prefix>-<field>` of a struct or ADT variant.
 ;; The `<prefix>-with-<field>` updater returns the aggregate, not the field, so it is never tainted.
-(def- xao-taints-fields ((pfx str) (fields (list any)) (acc xao-sym-any-map) aliases (tps (list str)) (raw bool))
-  -> xao-sym-any-map
+(def- xao-taints-fields ((pfx str) (fields (list any)) (acc xao-sym-any-map) aliases) -> xao-sym-any-map
   (if (null fields)
     acc
     (let ((fld (car fields)))
       (if (not (and (pairp fld) (symbolp (car fld)) (pairp (cdr fld))))
-        (xao-taints-fields pfx (cdr fields) acc aliases tps raw)
+        (xao-taints-fields pfx (cdr fields) acc aliases)
         (xao-taints-fields pfx (cdr fields)
           (xao-taints-put-sym acc (sym (cat pfx "-" (str (car fld))))
-            (xao-field-read-taint (cadr fld) tps raw aliases))
-          aliases tps raw)))))
+            (xao-decl-result-taint-kind-al (cadr fld) aliases))
+          aliases)))))
 
 ;; Record the field taints of every variant of an ADT declaration.
-(def- xao-taints-data-variants ((vs (list any)) (acc xao-sym-any-map) aliases (tps (list str))) -> xao-sym-any-map
+(def- xao-taints-data-variants ((vs (list any)) (acc xao-sym-any-map) aliases) -> xao-sym-any-map
   (if (null vs)
     acc
     (let ((v (car vs)))
       (if (and (pairp v) (symbolp (car v)) (xao-proper-list-p (cdr v)))
-        (xao-taints-data-variants (cdr vs) (xao-taints-fields (str (car v)) (cdr v) acc aliases tps nil) aliases tps)
-        (xao-taints-data-variants (cdr vs) acc aliases tps)))))
-
-;; True for a struct the compiler stores with raw 64-bit `i64` slots (monomorphic, 1..6 fields, all `i64`).
-(def- xao-raw-i64-struct-fields-p ((tps (list str)) (fields (list any)) aliases) -> bool
-  (and (null tps)
-       (xao-proper-list-p fields)
-       (xao-list-all-pairs-p fields)
-       (xao-raw-i64-ftys-p (xao-field-types-loop fields nil) aliases)))
-
-;; True when every element is a `(name type)` field spec.
-(def- xao-list-all-pairs-p ((xs (list any))) -> bool
-  (cond
-    ((null xs) t)
-    ((and (pairp (car xs)) (pairp (cdr (car xs)))) (xao-list-all-pairs-p (cdr xs)))
-    (t nil)))
-
-;; Declared types of a `(name type)` field-spec list, in order.
-(def- xao-field-types-loop ((fs (list any)) (acc (list any))) -> (list any)
-  (if (null fs) (reverse acc) (xao-field-types-loop (cdr fs) (cons (cadr (car fs)) acc))))
+        (xao-taints-data-variants (cdr vs) (xao-taints-fields (str (car v)) (cdr v) acc aliases) aliases)
+        (xao-taints-data-variants (cdr vs) acc aliases)))))
 
 ;; Record the return taint of one trait member: a Traits v2 `(def m ... -> R ...)` default or declaration, or a
 ;; bodyless Wave-T9C spec `(m (params) -> R ...)`.
@@ -927,22 +889,19 @@
                (if (null sn-sym)
                  (xao-collect-taint-decls-al (cdr forms) acc aliases)
                  (let* ((tpset (xao-tparams-set (xao-type-hdr-tparams (cadr f)) (map)))
-                        (tps (xao-hdr-tparam-names (cadr f)))
                         (fields (xao-extract-struct-fields-with (cddr f) tpset))
-                        (raw (xao-raw-i64-struct-fields-p tps fields aliases))
                         ;; A one-field struct whose field type is an alias parses two ways; taint BOTH readings,
                         ;; since an extra taint only blocks a rewrite while a missing one would let an aliased
                         ;; `int` or `num` field read reach a fixnum-only or trusted custom law.
                         (acc1 (if (null (xao-struct-ambiguous-extra (cddr f) tpset))
                                 acc
-                                (xao-taints-fields (str sn-sym) (cddr f) acc aliases tps raw))))
+                                (xao-taints-fields (str sn-sym) (cddr f) acc aliases))))
                    (xao-collect-taint-decls-al (cdr forms)
-                     (xao-taints-fields (str sn-sym) fields acc1 aliases tps raw)
+                     (xao-taints-fields (str sn-sym) fields acc1 aliases)
                      aliases)))))
             ((eq hd 'data)
              (if (xao-proper-list-p (cddr f))
-               (xao-collect-taint-decls-al (cdr forms)
-                 (xao-taints-data-variants (cddr f) acc aliases (xao-hdr-tparam-names (cadr f))) aliases)
+               (xao-collect-taint-decls-al (cdr forms) (xao-taints-data-variants (cddr f) acc aliases) aliases)
                (xao-collect-taint-decls-al (cdr forms) acc aliases)))
             ((and (eq hd 'module) (symbolp (cadr f)))
              (let* ((mpfx (string-downcase (str (cadr f))))
@@ -1427,7 +1386,7 @@
          (fname (xao-fn-hdr-name fhdr))
          (tpset (xao-tparams-set (xao-fn-hdr-tparams fhdr) (map)))
          (epset (xao-eparams-set (xao-fn-hdr-eparams fhdr) (map)))
-         (tctx (xao-make-tctx-full-ctors epset (xao-env-al aliases) tpset (xao-env-ctors aliases)))
+         (tctx (xao-make-tctx-full epset (xao-env-al aliases) tpset))
          (params (nth 2 f))
          (rest (cdr (cddr f))))
     (bind (pok _fps _rp) (xao-parse-params-with params t t tpset tctx)
@@ -1445,8 +1404,7 @@
               (let ((allow-big (xao-user-struct-base-with-p rbase tpset)))
                 ;; Seed with the program's declared `int`/`num` result positions: a call or field read of one of
                 ;; them must fail closed exactly like an `int` parameter. Parameters of the same name shadow them.
-                (bind (psh piv0) (xao-split-param-info-al params top-shadow (xao-env-taints aliases) allow-big
-                                   (xao-aliases-without-tpset (xao-env-al aliases) tpset))
+                (bind (psh piv0) (xao-split-param-info-al params top-shadow (xao-env-taints aliases) allow-big (xao-env-al aliases))
                   (let* ((setq-vars (xao-collect-setq-vars-list body nil))
                          (has-setq (not (null setq-vars)))
                          (piv (if has-setq (xao-intvars-del-mut-syms setq-vars piv0) piv0)))

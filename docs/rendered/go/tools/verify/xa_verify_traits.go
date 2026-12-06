@@ -4505,7 +4505,7 @@ func xanVerifyForms(rawForms any) any {
 			normAmap := alAt(p, 11)
 			return xanLetOk(
 				(_cv(xanT12CheckCallVlens(defuns, fnmap)))(
-					_ec(xanT12CheckEffCtorsIn(defuns, sopmap, vmap, smap, dmap, tsigs)),
+					_ec(xanT12CheckEffCtors(defuns, sopmap, vmap)),
 					vd(
 						xanVerifyAllDefuns(
 							defuns,

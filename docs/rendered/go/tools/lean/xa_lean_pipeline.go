@@ -946,14 +946,14 @@ func xalTranslateValidate(tdecls any, defuns any, laws any, topOther any, tenv a
 // typed extraction generates (_h_req).  An untyped function (extracted to the AVal model) that calls
 // or references such a function would silently skip the obligation, so fail closed (same rule as
 // alien-verify: "cannot call typed/contracted function ... from untyped function").
-// Lists functions whose preconditions or proof-carrying signatures require a checked caller.
-func xalCollectReqNames(defuns any, tenv any, acc any) any {
+// Collects the map of all functions carrying `requires` preconditions whose call sites must be statically checked.
+func xalCollectReqNames(defuns any, acc any) any {
 	if (defuns == nil) {
 		return acc
-	} else if ((!(alAt(alHead(defuns), 6) == nil)) || alTruthy(xalT14SignatureProofP(alHead(defuns), tenv))) {
-		return xalCollectReqNames(alTail(defuns), tenv, alPut(acc, alAt(alHead(defuns), 0), true))
+	} else if (!(alAt(alHead(defuns), 6) == nil)) {
+		return xalCollectReqNames(alTail(defuns), alPut(acc, alAt(alHead(defuns), 0), true))
 	} else {
-		return xalCollectReqNames(alTail(defuns), tenv, acc)
+		return xalCollectReqNames(alTail(defuns), acc)
 	}
 }
 
@@ -992,7 +992,7 @@ func xalCheckUntypedReqCalls(defuns any, tsigs any, reqs any) any {
 		if (hit == nil) {
 			return xalCheckUntypedReqCalls(alTail(defuns), tsigs, reqs)
 		} else {
-			return alCons(nil, alCat("Lean verify error: untyped function '", alStr(alAt(alHead(defuns), 0)), "' calls or references '", alStr(hit), "' which has requires or a proof-carrying signature; add type annotations to the caller so the precondition is checked"))
+			return alCons(nil, alCat("Lean verify error: untyped function '", alStr(alAt(alHead(defuns), 0)), "' calls or references '", alStr(hit), "' which has requires; add type annotations to the caller so the precondition is checked"))
 		}
 	}
 }
@@ -1123,20 +1123,17 @@ func xalTranslateEmitOpts(modName any, defuns any, tdeclsOrd any, laws any, defM
 			if (alAt(wrapTRes, 0) == nil) {
 				return []any{nil, alAt(wrapTRes, 1), 0, 0}
 			} else {
-				reqs := xalCollectReqNames(defuns, tenv, map[any]any{})
-				rq := xalLetOk(
-					(_c(xalT14CheckUntypedCtors(defuns, alAt(wrapTRes, 2), tenv)))(),
-					func() any {
-						if (alLen(reqs) == 0) {
-							return alCons(true, nil)
-						} else {
-							return xalLetOk(
-								(_r(xalCheckLawReqCalls(laws, reqs)))(),
-								xalCheckUntypedReqCalls(defuns, alAt(wrapTRes, 2), reqs),
-							)
-						}
-					}(),
-				)
+				reqs := xalCollectReqNames(defuns, map[any]any{})
+				rq := func() any {
+					if (alLen(reqs) == 0) {
+						return alCons(true, nil)
+					} else {
+						return xalLetOk(
+							(_r(xalCheckLawReqCalls(laws, reqs)))(),
+							xalCheckUntypedReqCalls(defuns, alAt(wrapTRes, 2), reqs),
+						)
+					}
+				}()
 				if (alHead(rq) == nil) {
 					return []any{nil, alTail(rq), 0, 0}
 				} else {
@@ -1328,8 +1325,7 @@ func xalTranslateProgramOpts(forms0 any, modName any, usePre any) any {
 func xalTranslateProgramRoots(forms0 any, modName any, usePre any, roots any) any {
 	return xalLetOkOr(
 		xalFailMv4,
-		(_internal(func() any { if alTruthy(xalHasSymLoop([]any{forms0}, alSym("__xat_match_field"))) { return alCons(nil, "Type error: reserved ADT field marker") }; return alCons(true, nil) }()))(
-			nforms(func() any { if alTruthy(xalMnormNeededP(forms0, nil)) { return xalMnormEval(forms0, nil) }; return alCons(true, forms0) }()),
+		(nforms(func() any { if alTruthy(xalMnormNeededP(forms0, nil)) { return xalMnormEval(forms0, nil) }; return alCons(true, forms0) }()))(
 			_pc(xalT9cPrecheckRaw(nforms)),
 			mforms(xalExpandModules(nforms)),
 			tforms(xalT9cDesugar(mforms)),
@@ -1358,13 +1354,8 @@ func xalTranslateProgramRoots(forms0 any, modName any, usePre any, roots any) an
 			if (alHead(vres) == nil) {
 				return alValues(nil, alTail(vres), 0, 0)
 			} else {
-				t14 := xalT14CheckUnextracted(parsed, topOther, defuns, tenv, xalT12CtorRefNames(forms))
-				if (alHead(t14) == nil) {
-					return alValues(nil, alTail(t14), 0, 0)
-				} else {
-					r := xalTranslateEmitOpts(modName, defuns, alTail(vres), laws, defMap, tenv, usePre)
-					return alValues(alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3))
-				}
+				r := xalTranslateEmitOpts(modName, defuns, alTail(vres), laws, defMap, tenv, usePre)
+				return alValues(alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3))
 			}
 		}(),
 	)

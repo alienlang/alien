@@ -354,13 +354,12 @@
 (def xan-t12-implicit-ret-ens (ty)
   (xan-append-fast (xan-tylen-ret-ens ty) (xan-t12-symset-ret-ens ty)))
 
-;; Term kinds the kernel compares structurally must never distinguish a closed singleton symbol union or refined
-;; ADT type argument from the runtime kind it refines: the refinement lives in path hypotheses, never in a term's
-;; runtime kind, so refined and unrefined values stay congruent in the SMT term table.
+;; Term kinds the kernel compares structurally must never distinguish a closed singleton symbol union from the
+;; symbol kind it refines: the membership refinement lives in the path hypotheses, never in a term's runtime
+;; kind, so a symbol literal and a union-typed variable stay congruent.
 (def xan-t12-term-kind-view (k)
   (cond
     ((xan-t12-symset-k-p k) 'sym)
-    ((xan-t12-ref-k-p k) (xan-t12-term-kind-view (cadr k)))
     ((not (pairp k)) k)
     (t (cons (xan-t12-term-kind-view (car k)) (xan-t12-term-kind-view (cdr k))))))
 
@@ -875,52 +874,23 @@
       (if (fx>= (len rec) 3) (at rec 2) nil))
     nil))
 
-;; Same as `xan-t12-type-refine`, respecting bound type parameters in `tp-set` so a type parameter shadows an alias.
-(def xan-t12-type-refine-in (ty norm-amap tp-set)
-  (if (and (symbolp ty) (not (null tp-set)) (has tp-set ty))
-    nil
-    (xan-t12-type-refine ty norm-amap)))
-
-;; Does a raw type expression mention a refined alias anywhere at all (skipping bound type parameters in `tp-set`)?
-(def xan-t12-mentions-refine-loop (stk norm-amap tp-set)
+;; Does a raw type expression mention a refined alias anywhere at all?
+(def xan-t12-mentions-refine-loop (stk norm-amap)
   (if (null stk)
     nil
     (let ((e (car stk))
           (rem (cdr stk)))
       (cond
-        ((and (symbolp e) (not (null (xan-t12-type-refine-in e norm-amap tp-set)))) t)
-        ((pairp e) (xan-t12-mentions-refine-loop (cons (car e) (cons (cdr e) rem)) norm-amap tp-set))
-        (t (xan-t12-mentions-refine-loop rem norm-amap tp-set))))))
+        ((and (symbolp e) (not (null (xan-t12-type-refine e norm-amap)))) t)
+        ((pairp e) (xan-t12-mentions-refine-loop (cons (car e) (cons (cdr e) rem)) norm-amap))
+        (t (xan-t12-mentions-refine-loop rem norm-amap))))))
 
-;; True when every argument of a parameterized ADT type expression is either a bare refined alias or completely free
-;; of refined aliases, so only direct generic-ADT arguments that the verifier discharges are admitted.
-(def xan-t12-data-ref-args-ok-p (args norm-amap tp-set)
-  (cond
-    ((null args) t)
-    ((not (pairp args)) nil)
-    ((or (not (null (xan-t12-type-refine-in (car args) norm-amap tp-set)))
-         (not (xan-t12-mentions-refine-loop (list (car args)) norm-amap tp-set)))
-     (xan-t12-data-ref-args-ok-p (cdr args) norm-amap tp-set))
-    (t nil)))
-
-;; True when `ty` is a top-level application of a declared parameterized `data` type whose arguments are each either
-;; a bare refined alias or refinement-free, so constructors prove and match binders assume those predicates.
-(def xan-t12-data-ref-app-p (ty tmap norm-amap tp-set)
-  (and (pairp ty) (xan-proper-list-p ty) (symbolp (car ty))
-       (xan-tmap-data-p tmap (car ty))
-       (fx> (xan-tmap-arity tmap (car ty)) 0)
-       (xan-t12-data-ref-args-ok-p (cdr ty) norm-amap tp-set)))
-
-;; The refinement a nullable `(? Alias)` type expression carries, skipping bound type parameters in `tp-set`.
-(def xan-t12-opt-type-refine-in (ty norm-amap tp-set)
+;; The refinement a nullable `(? Alias)` type expression carries, or nil when `ty` is not one.
+(def xan-t12-opt-type-refine (ty norm-amap)
   (if (and (pairp ty) (xan-proper-list-p ty) (fx= (xan-proper-list-len ty) 2)
            (symbolp (car ty)) (equal (string-downcase (str (car ty))) "?"))
-    (xan-t12-type-refine-in (cadr ty) norm-amap tp-set)
+    (xan-t12-type-refine (cadr ty) norm-amap)
     nil))
-
-;; Wrapper preserving the 2-argument signature for callers without `tp-set`.
-(def xan-t12-opt-type-refine (ty norm-amap)
-  (xan-t12-opt-type-refine-in ty norm-amap nil))
 
 ;; Wrap instantiated refinement predicates in a null guard `(or (null subj) ...)` for nullable `(? Alias)`.
 (def xan-t12-opt-wrap-facts (fs subj)
@@ -929,88 +899,49 @@
     ((null (cdr fs)) (list (list 'or (list 'null subj) (car fs))))
     (t (list (list 'or (list 'null subj) (cons 'and fs))))))
 
-;; A refined alias is admitted only where the caller discharges its predicate: the whole type (or nullable
-;; `(? Alias)`) of a parameter or def return type, or a direct type argument of a top-level parameterized `data`
-;; type there. Anywhere else the predicate would be erased, so it fails closed.
-(def xan-t12-check-refine-pos-in (ty tmap norm-amap tp-set ctx allow-top)
+;; A refined alias is admitted where the caller discharges its predicate: the whole type (or nullable `(? Alias)`)
+;; of a parameter or of a def return type. Anywhere else the predicate would be silently dropped, so it fails closed.
+(def xan-t12-check-refine-pos (ty norm-amap ctx allow-top)
   (let ((top (and allow-top
-                  (or (not (null (xan-t12-type-refine-in ty norm-amap tp-set)))
-                      (not (null (xan-t12-opt-type-refine-in ty norm-amap tp-set)))
-                      (xan-t12-data-ref-app-p ty tmap norm-amap tp-set)))))
-    (if (or top (not (xan-t12-mentions-refine-loop (list ty) norm-amap tp-set)))
+                  (or (not (null (xan-t12-type-refine ty norm-amap)))
+                      (not (null (xan-t12-opt-type-refine ty norm-amap)))))))
+    (if (or top (not (xan-t12-mentions-refine-loop (list ty) norm-amap)))
       (cons t ty)
       (cons nil (cat "Refinement type alias in " ctx " where nothing discharges its predicate: " (str ty))))))
 
-;; Wrapper preserving the 4-argument signature for callers without `tmap` or `tp-set`.
-(def xan-t12-check-refine-pos (ty norm-amap ctx allow-top)
-  (xan-t12-check-refine-pos-in ty nil norm-amap nil ctx allow-top))
-
-;; Expand one direct argument of a top-level generic `data` type, preserving a bare refined alias as an internal
-;; `(__xan_ref base binder pred ...)` node so its invariant survives alias expansion into the ADT kind.
-(def xan-t12-expand-data-arg (arg norm-amap tp-set)
-  (let ((ref (xan-t12-type-refine-in arg norm-amap tp-set)))
-    (if (null ref)
-      (xan-expand-type arg norm-amap tp-set)
-      (let ((base (at (get norm-amap arg) 1)))
-        (cons t (cons '__xan_ref (cons base (cons (at ref 0) (at ref 1)))))))))
-
-;; Expand all direct arguments of a top-level generic `data` type while preserving bare refined aliases.
-(def xan-t12-expand-data-args (args norm-amap tp-set acc)
-  (if (null args)
-    (cons t (reverse acc))
-    (xan-let-ok ((ea (xan-t12-expand-data-arg (car args) norm-amap tp-set)))
-      (xan-t12-expand-data-args (cdr args) norm-amap tp-set (cons ea acc)))))
-
-;; Expand aliases in a type expression, preserving bare refined aliases placed directly in top-level generic `data`
-;; arguments when `allow-top` is true so constructors and match binders can track and discharge their invariants.
-(def xan-t12-expand-type (ty tmap norm-amap tp-set allow-top)
-  (if (and allow-top (xan-t12-data-ref-app-p ty tmap norm-amap tp-set))
-    (xan-let-ok ((eargs (xan-t12-expand-data-args (cdr ty) norm-amap tp-set nil)))
-      (cons t (cons (car ty) eargs)))
-    (xan-expand-type ty norm-amap tp-set)))
-
 ;; Collect the implicit requires a function's refined parameter types contribute (including nullable `(? Alias)`),
-;; reading the RAW parameter specs so the alias name, and therefore its predicate, is still visible before alias
-;; expansion while respecting bound type parameters in `tp-set`.
-(def xan-t12-refine-param-facts-in (ps norm-amap tp-set ctx acc)
+;; reading the RAW parameter specs so the alias name, and therefore its predicate, is visible before alias expansion.
+(def xan-t12-refine-param-facts (ps norm-amap ctx acc)
   (if (not (pairp ps))
     (cons t (reverse acc))
     (let ((p (car ps)))
       (cond
         ((and (symbolp p) (equal (string-downcase (str p)) "&rest")) (cons t (reverse acc)))
         ((and (pairp p) (xan-proper-list-p p) (fx>= (xan-proper-list-len p) 2) (xan-name-sym-p (car p)))
-         (let ((ref (xan-t12-type-refine-in (cadr p) norm-amap tp-set))
-               (oref (xan-t12-opt-type-refine-in (cadr p) norm-amap tp-set)))
+         (let ((ref (xan-t12-type-refine (cadr p) norm-amap))
+               (oref (xan-t12-opt-type-refine (cadr p) norm-amap)))
            (cond
              ((not (null ref))
               (xan-let-ok ((fs (xan-t12-refine-facts ref (car p) ctx nil)))
-                (xan-t12-refine-param-facts-in (cdr ps) norm-amap tp-set ctx (xan-rev-append fs acc))))
+                (xan-t12-refine-param-facts (cdr ps) norm-amap ctx (xan-rev-append fs acc))))
              ((not (null oref))
               (xan-let-ok ((fs (xan-t12-refine-facts oref (car p) ctx nil)))
-                (xan-t12-refine-param-facts-in (cdr ps) norm-amap tp-set ctx
+                (xan-t12-refine-param-facts (cdr ps) norm-amap ctx
                   (xan-rev-append (xan-t12-opt-wrap-facts fs (car p)) acc))))
-             (t (xan-t12-refine-param-facts-in (cdr ps) norm-amap tp-set ctx acc)))))
-        (t (xan-t12-refine-param-facts-in (cdr ps) norm-amap tp-set ctx acc))))))
+             (t (xan-t12-refine-param-facts (cdr ps) norm-amap ctx acc)))))
+        (t (xan-t12-refine-param-facts (cdr ps) norm-amap ctx acc))))))
 
-;; Wrapper preserving the 4-argument signature for callers without `tp-set`.
-(def xan-t12-refine-param-facts (ps norm-amap ctx acc)
-  (xan-t12-refine-param-facts-in ps norm-amap nil ctx acc))
-
-;; The implicit ensures a refined def return type (or nullable `(? Alias)`) contributes, skipping bound type
-;; parameters in `tp-set`, so the result is PROVEN to satisfy the predicate instead of being assumed to.
-(def xan-t12-refine-ret-ens-in (ty norm-amap tp-set ctx)
-  (let ((ref (xan-t12-type-refine-in ty norm-amap tp-set))
-        (oref (xan-t12-opt-type-refine-in ty norm-amap tp-set)))
+;; The implicit ensures a refined def return type (or nullable `(? Alias)`) contributes, so the result is PROVEN
+;; to satisfy the predicate instead of being assumed to.
+(def xan-t12-refine-ret-ens (ty norm-amap ctx)
+  (let ((ref (xan-t12-type-refine ty norm-amap))
+        (oref (xan-t12-opt-type-refine ty norm-amap)))
     (cond
       ((not (null ref)) (xan-t12-refine-facts ref 'result ctx nil))
       ((not (null oref))
        (xan-let-ok ((fs (xan-t12-refine-facts oref 'result ctx nil)))
          (cons t (xan-t12-opt-wrap-facts fs 'result))))
       (t (cons t nil)))))
-
-;; Wrapper preserving the 3-argument signature for callers without `tp-set`.
-(def xan-t12-refine-ret-ens (ty norm-amap ctx)
-  (xan-t12-refine-ret-ens-in ty norm-amap nil ctx))
 
 ;; A raw positional write to a declared struct or ADT value could install a field violating a refinement
 ;; invariant, so it is named explicitly rather than falling through to the generic unmodelled-op message.
@@ -1042,28 +973,25 @@
     (t (cons t (cons '__xan_ref (cons base (cons binder preds)))))))
 
 ;; Resolve a struct or ADT field type, keeping any refinement attached so the constructor can PROVE it and the
-;; accessor or match binder may ASSUME it. Refined aliases, nullable `(? Alias)`, and inline `(Base binder pred ...)`
-;; are admitted; bound type parameters in `tp-set` always shadow same-named aliases.
+;; accessor may ASSUME it. Refined aliases, nullable `(? Alias)`, and inline `(Base binder pred ...)` are admitted.
 (def xan-t12-resolve-field-type (fty tmap norm-amap tp-set ctx)
-  (if (and (symbolp fty) (not (null tp-set)) (has tp-set fty))
-    (cons t fty)
-    (let ((ref (xan-t12-type-refine-in fty norm-amap tp-set))
-          (oref (xan-t12-opt-type-refine-in fty norm-amap tp-set)))
-      (cond
-        ((not (null ref))
-         (xan-t12-mk-refined-field (at (get norm-amap fty) 1) (at ref 0) (at ref 1) tmap norm-amap tp-set ctx))
-        ((not (null oref))
-         (xan-t12-mk-refined-field (list '? (at (get norm-amap (cadr fty)) 1)) (at oref 0)
-           (xan-t12-opt-wrap-facts (at oref 1) (at oref 0)) tmap norm-amap tp-set ctx))
-        ((xan-t12-refine-shape-p fty tmap)
-         (if (not (null (xan-t12-type-refine-in (car fty) norm-amap tp-set)))
-           (cons nil (cat "Inline refined field in " ctx
-                          " may not refine another refinement alias; name the chained refinement with (type ...)"))
-           (xan-let-ok ((base (xan-resolve-type-expr (car fty) tmap norm-amap tp-set tp-set ctx)))
-             (xan-t12-mk-refined-field base (cadr fty) (cddr fty) tmap norm-amap tp-set ctx))))
-        (t
-         (xan-let-ok ((ef (xan-resolve-type-expr fty tmap norm-amap tp-set tp-set ctx)))
-           (cons t (xan-t12-wrap-symset-field ef))))))))
+  (let ((ref (xan-t12-type-refine fty norm-amap))
+        (oref (xan-t12-opt-type-refine fty norm-amap)))
+    (cond
+      ((not (null ref))
+       (xan-t12-mk-refined-field (at (get norm-amap fty) 1) (at ref 0) (at ref 1) tmap norm-amap tp-set ctx))
+      ((not (null oref))
+       (xan-t12-mk-refined-field (list '? (at (get norm-amap (cadr fty)) 1)) (at oref 0)
+         (xan-t12-opt-wrap-facts (at oref 1) (at oref 0)) tmap norm-amap tp-set ctx))
+      ((xan-t12-refine-shape-p fty tmap)
+       (if (not (null (xan-t12-type-refine (car fty) norm-amap)))
+         (cons nil (cat "Inline refined field in " ctx
+                        " may not refine another refinement alias; name the chained refinement with (type ...)"))
+         (xan-let-ok ((base (xan-resolve-type-expr (car fty) tmap norm-amap tp-set tp-set ctx)))
+           (xan-t12-mk-refined-field base (cadr fty) (cddr fty) tmap norm-amap tp-set ctx))))
+      (t
+       (xan-let-ok ((ef (xan-resolve-type-expr fty tmap norm-amap tp-set tp-set ctx)))
+         (cons t (xan-t12-wrap-symset-field ef)))))))
 
 ;; A struct or ADT field whose type is a CLOSED singleton symbol union carries its membership exactly like a
 ;; feature #6 refinement: the constructor proves it and the accessor hands it downstream (SPEC feature #4).
@@ -1084,102 +1012,20 @@
 (def xan-t12-fty-base (fty)
   (if (null (xan-t12-fty-ref fty)) fty (cadr fty)))
 
-;; True for the internal refined type-argument kind `(ref base-k binder pred1 ...)` carried inside generic ADT kinds.
-(def xan-t12-ref-k-p (k)
-  (and (pairp k) (eq (car k) 'ref) (pairp (cdr k)) (pairp (cddr k))))
-
-;; Base semantic kind underlying a refined type-argument kind `(ref base-k binder pred1 ...)`.
-(def xan-t12-ref-k-base (k)
-  (cadr k))
-
-;; Refinement `(vec binder preds)` carried by a refined type-argument kind.
-(def xan-t12-ref-k-ref (k)
-  (vec (car (cddr k)) (cdr (cddr k))))
-
-;; Build a canonical refined type-argument kind, alpha-normalizing the binder to `__xan_refv` when capture-free so
-;; plain aliases over the same refinement share one structural kind.
-(def xan-t12-ref-k-make (base-k binder preds)
-  (if (and (not (eq binder '__xan_refv)) (xan-t12-pred-mentions-loop preds '__xan_refv))
-    (cons 'ref (cons base-k (cons binder preds)))
-    (cons 'ref (cons base-k (cons '__xan_refv (xan-t12-subst-pred-list preds binder '__xan_refv nil))))))
-
-;; True when a semantic kind is or contains any refined type-argument kind `(ref ...)`.
-(def xan-t12-kind-has-ref-p (k)
-  (cond
-    ((xan-t12-ref-k-p k) t)
-    ((not (pairp k)) nil)
-    (t (or (xan-t12-kind-has-ref-p (car k)) (xan-t12-kind-has-ref-p (cdr k))))))
-
-;; True when any kind in a list is or contains a refined type-argument kind `(ref ...)`.
-(def xan-t12-kinds-have-ref-p (ks)
-  (cond
-    ((null ks) nil)
-    ((xan-t12-kind-has-ref-p (car ks)) t)
-    (t (xan-t12-kinds-have-ref-p (cdr ks)))))
-
-;; True when any ADT type-argument kind carries a refinement or closed singleton symbol union invariant.
-(def xan-t12-args-have-inv-p (ks)
-  (cond
-    ((null ks) nil)
-    ((or (xan-t12-ref-k-p (car ks)) (xan-t12-symset-k-p (car ks))) t)
-    (t (xan-t12-args-have-inv-p (cdr ks)))))
-
-;; Extract the `(vec binder preds)` invariant a field carries, from its own `(__xan_ref ...)` wrapper or from a bare
-;; generic type parameter bound in `tp-bind` to a refined `(ref ...)` or closed `(symset ...)` kind.
-(def xan-t12-field-ref (fty tp-bind)
-  (let ((own (xan-t12-fty-ref fty)))
-    (cond
-      ((not (null own)) own)
-      ((and (symbolp fty) (not (null tp-bind)) (has tp-bind fty))
-       (let ((k (get tp-bind fty)))
-         (cond
-           ((xan-t12-ref-k-p k) (xan-t12-ref-k-ref k))
-           ((xan-t12-symset-k-p k)
-            (vec '__xan_symv (list (xan-t12-symset-fact '__xan_symv (cdr k)))))
-           (t nil))))
-      (t nil))))
-
-;; Collect per-field refinements for every `(name . type)` spec under `tp-bind` (used by constructor retyping).
-(def xan-t12-field-refs (fspecs tp-bind acc)
-  (if (null fspecs)
-    (reverse acc)
-    (xan-t12-field-refs (cdr fspecs) tp-bind
-      (cons (xan-t12-field-ref (cdr (car fspecs)) tp-bind) acc))))
-
-;; Prove the field invariants a constructor's or updater's arguments must satisfy, including invariants coming from
-;; refined or closed-symbol-union type arguments bound in `tp-bind`.
-(def xan-t12-prove-field-invs-in (fspecs tp-bind aids aks st genv ctx)
+;; Prove the field invariants a constructor's or updater's arguments must satisfy. The field binder is the
+;; predicate's only free name, so the argument term is bound to it directly and no substitution can capture.
+(def xan-t12-prove-field-invs (fspecs aids aks st genv ctx)
   (if (or (null fspecs) (null aids) (null aks))
     (cons t st)
-    (let ((ref (xan-t12-field-ref (cdr (car fspecs)) tp-bind)))
+    (let ((ref (xan-t12-fty-ref (cdr (car fspecs)))))
       (if (null ref)
-        (xan-t12-prove-field-invs-in (cdr fspecs) tp-bind (cdr aids) (cdr aks) st genv ctx)
+        (xan-t12-prove-field-invs (cdr fspecs) (cdr aids) (cdr aks) st genv ctx)
         (xan-let-ok ((s1 (xan-vc-prove-preds-on-st (at ref 1)
                            (put (map) (at ref 0) (cons (car aids) (car aks)))
                            (xan-st-ev-off st) genv
                            (cat "field invariant of " ctx))))
-          (xan-t12-prove-field-invs-in (cdr fspecs) tp-bind (cdr aids) (cdr aks)
+          (xan-t12-prove-field-invs (cdr fspecs) (cdr aids) (cdr aks)
             (xan-st-ev-restore s1 st) genv ctx))))))
-
-;; Prove declared field invariants on monomorphic struct/updater arguments (no generic `tp-bind`).
-(def xan-t12-prove-field-invs (fspecs aids aks st genv ctx)
-  (xan-t12-prove-field-invs-in fspecs nil aids aks st genv ctx))
-
-;; Prove closed-symbol-union membership at a polymorphic call site whose instantiated parameter kind is a `symset`,
-;; so an unvalidated value cannot enter a recursive generic callee without establishing membership.
-(def xan-t12-prove-symset-args (aids aks pkinds st genv fname)
-  (if (or (null aids) (null aks) (null pkinds))
-    (cons t st)
-    (let ((pk (car pkinds)))
-      (if (not (xan-t12-symset-k-p pk))
-        (xan-t12-prove-symset-args (cdr aids) (cdr aks) (cdr pkinds) st genv fname)
-        (let ((f (xan-t12-symset-fact '__xan_symv (cdr pk))))
-          (xan-let-ok ((s1 (xan-vc-prove-preds-on-st (list f)
-                             (put (map) '__xan_symv (cons (car aids) (car aks)))
-                             (xan-st-ev-off st) genv
-                             (cat "requires of " (str fname)))))
-            (xan-t12-prove-symset-args (cdr aids) (cdr aks) (cdr pkinds)
-              (xan-st-ev-restore s1 st) genv fname)))))))
 
 ;; Assume a refined field's invariant on an accessor result, so downstream code may USE it. This is sound only
 ;; because every constructor of the type proved the same predicate for that field.
@@ -1191,54 +1037,6 @@
                           (put (map) (at ref 0) (cons gid (xan-strip-utd rk)))
                           (list (xan-st-ev-off st)) genv)))
         (cons t (xan-st-ev-restore-list sts st nil))))))
-
-;; Assume one field refinement `(vec binder preds)` on term `fid` across every state in `sts`, enforcing the branch cap.
-(def xan-t12-assume-ref-on-sts (ref fid fk sts genv acc)
-  (if (null sts)
-    (cons t (reverse acc))
-    (let ((s (car sts)))
-      (xan-let-ok ((ns (xan-vc-assume-preds (at ref 1)
-                         (put (map) (at ref 0) (cons fid (xan-strip-utd fk)))
-                         (list (xan-st-ev-off s)) genv)))
-        (let ((nacc (xan-rev-append (xan-st-ev-restore-list ns s nil) acc)))
-          (if (fx> (xan-proper-list-len nacc) 128)
-            (cons nil "Verification failed: branch explosion limit (128) exceeded")
-            (xan-t12-assume-ref-on-sts ref fid fk (cdr sts) genv nacc)))))))
-
-;; Assume every non-wildcard matched ADT variant field's declared invariant (and closed symbol-union membership) on the
-;; unpacked field term IDs `fids`, mirroring `xan-t12-accessor-sts` for `match` binders on validated ADT values.
-(def xan-t12-match-field-invs (pats fspecs tp-bind fids fks sts genv)
-  (cond
-    ((null sts) (cons t nil))
-    ((or (null pats) (null fspecs) (null fids) (null fks)) (cons t sts))
-    ((eq (car pats) '_)
-     (xan-t12-match-field-invs (cdr pats) (cdr fspecs) tp-bind (cdr fids) (cdr fks) sts genv))
-    (t
-     (let ((ref (xan-t12-field-ref (cdr (car fspecs)) tp-bind)))
-       (if (null ref)
-         (xan-t12-match-field-invs (cdr pats) (cdr fspecs) tp-bind (cdr fids) (cdr fks) sts genv)
-         (xan-let-ok ((sts1 (xan-t12-assume-ref-on-sts ref (car fids) (car fks) sts genv nil)))
-           (xan-t12-match-field-invs (cdr pats) (cdr fspecs) tp-bind (cdr fids) (cdr fks) sts1 genv)))))))
-
-;; Record an `utd-arg` path fact for every unvalidated constructor argument so nested `match` patterns on a freshly
-;; constructed wrapper never launder an unvalidated inner ADT value into a trusted field invariant.
-(def xan-t12-add-utd-facts (st aids aks)
-  (cond
-    ((or (null aids) (null aks)) st)
-    ((xan-utd-p (car aks))
-     (xan-t12-add-utd-facts (xan-st-add-ev-fact st 'utd-arg (list (car aids))) (cdr aids) (cdr aks)))
-    (t (xan-t12-add-utd-facts st (cdr aids) (cdr aks)))))
-
-;; Scan an event log for an `utd-arg` fact tagging term ID `tid`.
-(def xan-t12-ev-utd-arg-loop (tid evs)
-  (cond
-    ((null evs) nil)
-    ((and (eq (at (car evs) 0) 'utd-arg) (fx= (car (at (car evs) 1)) tid)) t)
-    (t (xan-t12-ev-utd-arg-loop tid (cdr evs)))))
-
-;; True when term `tid` was passed as an unvalidated constructor argument on this path.
-(def xan-t12-ev-utd-arg-p (tid st)
-  (xan-t12-ev-utd-arg-loop tid (xan-st-evs st)))
 
 ;; True when any field spec of a struct or ADT variant carries a refinement invariant.
 (def xan-t12-fspecs-refined-p (fspecs)
@@ -1263,253 +1061,46 @@
       ((and (eq (car kk) 'struct) (not (null smap)) (has smap (cadr kk)))
        (xan-t12-fspecs-refined-p (at (get smap (cadr kk)) 1)))
       ((and (eq (car kk) 'data) (not (null dmap)) (has dmap (cadr kk)))
-       (or (xan-t12-variants-refined-p (at (get dmap (cadr kk)) 1))
-           (xan-t12-args-have-inv-p (cddr kk))))
+       (xan-t12-variants-refined-p (at (get dmap (cadr kk)) 1)))
       (t nil))))
 
-;; True when any argument type expression in `args` is a refined wrapper or closed singleton symbol union.
-(def xan-t12-ty-args-have-inv-p (args)
-  (cond
-    ((not (pairp args)) nil)
-    ((or (not (null (xan-t12-fty-ref (car args))))
-         (xan-t12-closed-symset-type-p (car args)))
-     t)
-    (t (xan-t12-ty-args-have-inv-p (cdr args)))))
-
-;; Record every generic ADT name in `ty` that is instantiated with a refined or closed-symbol-union type argument.
-(def xan-t12-ty-collect-inv-adts (ty dmap acc)
-  (if (and (pairp ty) (xan-proper-list-p ty) (symbolp (car ty))
-           (not (null dmap)) (has dmap (car ty))
-           (xan-t12-ty-args-have-inv-p (cdr ty)))
-    (put acc (car ty) t)
-    acc))
-
-;; Scan a list of signature types for generic ADTs instantiated with refined or closed-symbol-union type arguments.
-(def xan-t12-tys-collect-inv-adts (tys dmap acc)
-  (if (null tys)
-    acc
-    (xan-t12-tys-collect-inv-adts (cdr tys) dmap (xan-t12-ty-collect-inv-adts (car tys) dmap acc))))
-
-;; Scan a list of `(name . type)` field specs for generic ADTs instantiated with refined or closed-symbol-union args.
-(def xan-t12-fspecs-collect-inv-adts (fspecs dmap acc)
-  (if (null fspecs)
-    acc
-    (xan-t12-fspecs-collect-inv-adts (cdr fspecs) dmap
-      (xan-t12-ty-collect-inv-adts (xan-t12-fty-base (cdr (car fspecs))) dmap acc))))
-
-;; Scan all struct declarations in `smap` for fields instantiating a generic ADT with invariants.
-(def xan-t12-smap-collect-inv-adts (snames smap dmap acc)
-  (if (null snames)
-    acc
-    (let ((srec (get smap (car snames))))
-      (xan-t12-smap-collect-inv-adts (cdr snames) smap dmap
-        (if (null srec) acc (xan-t12-fspecs-collect-inv-adts (at srec 1) dmap acc))))))
-
-;; Scan all variant field lists of one ADT for fields instantiating a generic ADT with invariants.
-(def xan-t12-vars-collect-inv-adts (vs dmap acc)
-  (if (null vs)
-    acc
-    (xan-t12-vars-collect-inv-adts (cdr vs) dmap
-      (xan-t12-fspecs-collect-inv-adts (cdr (car vs)) dmap acc))))
-
-;; Scan all `data` declarations in `dmap` for variant fields instantiating a generic ADT with invariants.
-(def xan-t12-dmap-collect-inv-adts (dnames dmap acc)
-  (if (null dnames)
-    acc
-    (let ((drec (get dmap (car dnames))))
-      (xan-t12-dmap-collect-inv-adts (cdr dnames) dmap
-        (if (null drec) acc (xan-t12-vars-collect-inv-adts (at drec 1) dmap acc))))))
-
-;; Collect every generic ADT name whose signature or struct/ADT field uses a refined or closed-symbol-union type
-;; argument anywhere in the program, so effectful bodies cannot construct unchecked instances of those generic ADTs.
-(def xan-t12-collect-inv-adts (defuns smap dmap acc)
-  (let* ((a0 (if (null smap) acc (xan-t12-smap-collect-inv-adts (map-keys smap) smap dmap acc)))
-         (a1 (if (null dmap) a0 (xan-t12-dmap-collect-inv-adts (map-keys dmap) dmap a0))))
-    (xan-t12-defuns-collect-inv-adts defuns dmap a1)))
-
-;; Collect generic ADTs instantiated with invariants across every defun's parameter and return types.
-(def xan-t12-defuns-collect-inv-adts (defuns dmap acc)
-  (if (null defuns)
-    acc
-    (let ((d (car defuns)))
-      (->> acc
-        (xan-t12-tys-collect-inv-adts (at d 2) dmap)
-        (xan-t12-ty-collect-inv-adts (at d 3) dmap)
-        (xan-t12-defuns-collect-inv-adts (cdr defuns) dmap)))))
-
-;; Does a call head construct or functionally update a value whose type carries a declared or instantiated invariant?
-(def xan-t12-inv-ctor-p (hd sopmap vmap inv-adts)
+;; Does a call head construct or functionally update a value whose type declares a field invariant?
+(def xan-t12-inv-ctor-p (hd sopmap vmap)
   (cond
     ((and (not (null sopmap)) (has sopmap hd))
      (let ((d (get sopmap hd)))
        (and (or (eq (at d 0) 'make) (eq (at d 0) 'with))
-            (or (xan-t12-fspecs-refined-p (at (at d 2) 1))
-                (and (not (null inv-adts)) (has inv-adts (at d 1)))))))
+            (xan-t12-fspecs-refined-p (at (at d 2) 1)))))
     ((and (not (null vmap)) (has vmap hd))
-     (let ((vrec (get vmap hd)))
-       (or (xan-t12-fspecs-refined-p (at vrec 2))
-           (and (not (null inv-adts)) (has inv-adts (at vrec 0))))))
+     (xan-t12-fspecs-refined-p (at (get vmap hd) 2)))
     (t nil)))
 
-;; True when any parameter kind in `ks` carries an invariant: a closed symbol union, a refined kind, or a struct or
-;; ADT kind that carries one through its declaration or type arguments (`inv-set` from `xan-t14-inv-types`).
-(def xan-t12-params-have-inv-p (ks inv-set)
-  (xan-t14-kind-inv-in-p ks inv-set))
-
-;; Collect every typed pure function in `tsigs` whose entry assumes a precondition or invariant-bearing generic ADT
-;; parameter, since a non-pure or effect-polymorphic body raises no proof obligations to discharge it.
-(def xan-t12-collect-inv-fns-loop (names tsigs inv-set acc)
-  (if (null names)
-    acc
-    (let* ((nm (car names))
-           (sig (get tsigs nm))
-           (has-inv (and (not (null sig))
-                         (or (not (null (at sig 3)))
-                             (xan-t12-params-have-inv-p (at sig 1) inv-set)))))
-      (xan-t12-collect-inv-fns-loop (cdr names) tsigs inv-set (if has-inv (put acc nm t) acc)))))
-
-;; Map every pure function requiring caller-discharged preconditions or invariant-carrying args to `t`; when any
-;; declared type carries an invariant, the raw positional writes `vec-set` and `put` join the set, since an
-;; effectful body could forge a payload with them.
-(def xan-t12-collect-inv-fns (tsigs inv-set)
-  (let ((fns (if (null tsigs) (map) (xan-t12-collect-inv-fns-loop (map-keys tsigs) tsigs inv-set (map)))))
-    (if (fx= (len inv-set) 0) fns (put (put fns 'vec-set t) 'put t))))
-
-;; Extract parameter variable names from a lambda parameter list (bare, typed, refined, or `&rest`).
-(def xan-t12-eff-lam-pnames (ps acc)
-  (cond
-    ((not (pairp ps)) acc)
-    ((and (symbolp (car ps)) (xan-rest-kw-p (car ps)))
-     (xan-t12-eff-lam-pnames (cdr ps) acc))
-    ((xan-name-sym-p (car ps))
-     (xan-t12-eff-lam-pnames (cdr ps) (put acc (car ps) t)))
-    ((and (pairp (car ps)) (xan-name-sym-p (car (car ps))))
-     (xan-t12-eff-lam-pnames (cdr ps) (put acc (car (car ps)) t)))
-    (t (xan-t12-eff-lam-pnames (cdr ps) acc))))
-
-;; Skip optional `-> RetType` and `(!eff)` annotations at the head of a lambda body list.
-(def xan-t12-eff-lam-body (rest)
-  (let* ((r1 (if (and (pairp rest) (xan-arrow-sym-p (car rest)) (pairp (cdr rest))) (cddr rest) rest))
-         (r2 (if (and (pairp r1) (xan-cap-form-p (car r1)) (pairp (cdr r1))) (cdr r1) r1)))
-    r2))
-
-;; Walk a list of expressions inside a non-pure body under lexical binder set `bnd`.
-(def xan-t12-walk-eff-list (xs bnd sopmap vmap inv-adts inv-fns fname)
-  (if (not (pairp xs))
+;; Walk an effectful body for a construction the pure kernel never checks. An effectful body raises no proof
+;; obligations at all, so a field invariant built there would be ASSUMED later by every accessor without ever
+;; having been established: SPEC feature #6 requires every other forging path to fail closed, and this is one.
+(def xan-t12-walk-eff-ctors (stk sopmap vmap fname)
+  (if (null stk)
     (cons t nil)
-    (xan-let-ok ((_r (xan-t12-walk-eff-expr (car xs) bnd sopmap vmap inv-adts inv-fns fname)))
-      (xan-t12-walk-eff-list (cdr xs) bnd sopmap vmap inv-adts inv-fns fname))))
+    (let ((e (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((or (not (pairp e)) (not (xan-proper-list-p e))) (xan-t12-walk-eff-ctors rem sopmap vmap fname))
+        ((eq (car e) 'quote) (xan-t12-walk-eff-ctors rem sopmap vmap fname))
+        ((and (symbolp (car e)) (xan-t12-inv-ctor-p (car e) sopmap vmap))
+         (cons nil (cat "Effectful function '" (str fname) "' builds a value with '" (str (car e))
+                        "', whose type declares a field invariant: an effectful body raises no proof"
+                        " obligations, so nothing could establish it (construct the value in a pure function)")))
+        (t (xan-t12-walk-eff-ctors (xan-append-fast e rem) sopmap vmap fname))))))
 
-;; Walk `let`/`let*`/`par-let` binding RHSes (skipping type annotations) and return the extended binder map.
-(def xan-t12-walk-eff-binds (bs bnd cur-bnd seq-p sopmap vmap inv-adts inv-fns fname)
-  (if (not (pairp bs))
-    (cons t cur-bnd)
-    (let ((b (car bs)))
-      (if (not (and (pairp b) (xan-proper-list-p b) (fx>= (xan-proper-list-len b) 2)))
-        (xan-t12-walk-eff-binds (cdr bs) bnd cur-bnd seq-p sopmap vmap inv-adts inv-fns fname)
-        (let* ((lp (if (fx= (xan-proper-list-len b) 2) (xan-let-lhs-parts (car b)) nil))
-               (vnm (cond
-                      ((not (null lp)) (car lp))
-                      ((xan-name-sym-p (car b)) (car b))
-                      (t nil)))
-               (rhs (xan-t12-last-of b))
-               (eval-bnd (if seq-p cur-bnd bnd)))
-          (xan-let-ok ((_r (xan-t12-walk-eff-expr rhs eval-bnd sopmap vmap inv-adts inv-fns fname)))
-            (xan-t12-walk-eff-binds (cdr bs) bnd (if (null vnm) cur-bnd (put cur-bnd vnm t))
-              seq-p sopmap vmap inv-adts inv-fns fname)))))))
-
-;; Walk `match` clauses in a non-pure body, skipping constructor heads in patterns while checking guards and bodies.
-(def xan-t12-walk-eff-match (cls bnd sopmap vmap inv-adts inv-fns fname)
-  (if (not (pairp cls))
-    (cons t nil)
-    (let ((sr (xan-split-match-clause (car cls))))
-      (if (null (at sr 0))
-        (xan-t12-walk-eff-match (cdr cls) bnd sopmap vmap inv-adts inv-fns fname)
-        (let* ((pvars (xan-pat-var-list (at sr 1) vmap nil))
-               (bnd1 (xan-mod-bind-syms pvars bnd)))
-          (xan-let-ok ((_g (if (at sr 2)
-                             (xan-t12-walk-eff-expr (at sr 3) bnd1 sopmap vmap inv-adts inv-fns fname)
-                             (cons t nil)))
-                       (_b (xan-t12-walk-eff-list (at sr 4) bnd1 sopmap vmap inv-adts inv-fns fname)))
-            (xan-t12-walk-eff-match (cdr cls) bnd sopmap vmap inv-adts inv-fns fname)))))))
-
-;; Walk `case` clauses in a non-pure body, skipping literal datum key lists and checking clause bodies.
-(def xan-t12-walk-eff-case (cls bnd sopmap vmap inv-adts inv-fns fname)
-  (if (not (pairp cls))
-    (cons t nil)
-    (let ((cl (car cls)))
-      (xan-let-ok ((_b (if (pairp cl)
-                         (xan-t12-walk-eff-list (cdr cl) bnd sopmap vmap inv-adts inv-fns fname)
-                         (cons t nil))))
-        (xan-t12-walk-eff-case (cdr cls) bnd sopmap vmap inv-adts inv-fns fname)))))
-
-;; Walk one expression in a non-pure or effect-polymorphic body, rejecting any unshadowed reference (direct call,
-;; `funcall`, `apply`, `#'`, `pmap-vec`, or value use) to an invariant constructor/maker/updater or to a pure
-;; function whose preconditions or refined generic-ADT parameters cannot be discharged in a non-pure body.
-(def xan-t12-walk-eff-expr (e bnd sopmap vmap inv-adts inv-fns fname)
-  (cond
-    ((symbolp e)
-     (cond
-       ((and (not (null bnd)) (has bnd e)) (cons t nil))
-       ((xan-t12-inv-ctor-p e sopmap vmap inv-adts)
-        (cons nil (cat "Effectful function '" (str fname) "' builds or references '" (str e)
-                       "', whose type declares a field invariant: an effectful body raises no proof"
-                       " obligations, so nothing could establish it (construct the value in a pure function)")))
-       ((and (or (eq e 'vec-set) (eq e 'put)) (not (null inv-fns)) (has inv-fns e))
-        (cons nil (cat "Effectful function '" (str fname) "' uses '" (str e) "' in a program whose declared types"
-                       " carry field invariants: a raw positional write could forge such a payload (fail closed)")))
-       ((and (not (null inv-fns)) (has inv-fns e))
-        (cons nil (cat "Effectful function '" (str fname) "' calls or references '" (str e)
-                       "', whose precondition or refined parameter invariant cannot be discharged in a"
-                       " non-pure body (call it from a pure function)")))
-       (t (cons t nil))))
-    ((or (not (pairp e)) (not (xan-proper-list-p e))) (cons t nil))
-    ((eq (car e) 'quote) (cons t nil))
-    ((and (symbolp (car e)) (or (eq (car e) 'let) (eq (car e) 'let*) (eq (car e) 'par-let))
-          (fx>= (xan-proper-list-len e) 2) (xan-proper-list-p (cadr e)))
-     (xan-let-ok ((bnd1 (xan-t12-walk-eff-binds (cadr e) bnd bnd (eq (car e) 'let*)
-                          sopmap vmap inv-adts inv-fns fname)))
-       (xan-t12-walk-eff-list (cddr e) bnd1 sopmap vmap inv-adts inv-fns fname)))
-    ((and (symbolp (car e)) (or (eq (car e) 'bind) (eq (car e) 'mv-let))
-          (fx>= (xan-proper-list-len e) 4) (xan-proper-list-p (cadr e)))
-     (xan-let-ok ((_p (xan-t12-walk-eff-expr (nth 2 e) bnd sopmap vmap inv-adts inv-fns fname)))
-       (xan-t12-walk-eff-list (cdr (cddr e)) (xan-t12-eff-lam-pnames (cadr e) bnd)
-         sopmap vmap inv-adts inv-fns fname)))
-    ((and (symbolp (car e)) (eq (car e) 'lambda)
-          (fx>= (xan-proper-list-len e) 3) (xan-proper-list-p (cadr e)))
-     (xan-t12-walk-eff-list (xan-t12-eff-lam-body (cddr e)) (xan-t12-eff-lam-pnames (cadr e) bnd)
-       sopmap vmap inv-adts inv-fns fname))
-    ((and (symbolp (car e)) (eq (car e) 'match) (fx>= (xan-proper-list-len e) 2))
-     (xan-let-ok ((_s (xan-t12-walk-eff-expr (cadr e) bnd sopmap vmap inv-adts inv-fns fname)))
-       (xan-t12-walk-eff-match (cddr e) bnd sopmap vmap inv-adts inv-fns fname)))
-    ((and (symbolp (car e)) (eq (car e) 'case) (fx>= (xan-proper-list-len e) 2))
-     (xan-let-ok ((_s (xan-t12-walk-eff-expr (cadr e) bnd sopmap vmap inv-adts inv-fns fname)))
-       (xan-t12-walk-eff-case (cddr e) bnd sopmap vmap inv-adts inv-fns fname)))
-    ((and (symbolp (car e)) (eq (car e) 'the) (fx= (xan-proper-list-len e) 3))
-     (xan-t12-walk-eff-expr (nth 2 e) bnd sopmap vmap inv-adts inv-fns fname))
-    (t (xan-t12-walk-eff-list e bnd sopmap vmap inv-adts inv-fns fname))))
-
-;; Walk all non-pure defuns rejecting unchecked invariant constructions and calls into invariant-assuming pure defs.
-(def xan-t12-check-eff-ctors-loop (defuns sopmap vmap inv-adts inv-fns)
+;; Program-wide guard: a declared field invariant may only be established where the kernel checks it.
+(def xan-t12-check-eff-ctors (defuns sopmap vmap)
   (if (null defuns)
     (cons t nil)
     (let ((d (car defuns)))
       (if (eq (at d 4) 'pure)
-        (xan-t12-check-eff-ctors-loop (cdr defuns) sopmap vmap inv-adts inv-fns)
-        (xan-let-ok ((_r (xan-t12-walk-eff-list (at d 9) (xan-mod-bind-syms (at d 1) (map))
-                           sopmap vmap inv-adts inv-fns (at d 0))))
-          (xan-t12-check-eff-ctors-loop (cdr defuns) sopmap vmap inv-adts inv-fns))))))
-
-;; Program-wide guard: a declared or instantiated invariant may only be established or consumed where the kernel checks it.
-(def xan-t12-check-eff-ctors-in (defuns sopmap vmap smap dmap tsigs)
-  (let ((inv-set (xan-t14-inv-types smap dmap)))
-    (xan-t12-check-eff-ctors-loop defuns sopmap vmap
-      (xan-t12-collect-inv-adts defuns smap dmap inv-set)
-      (xan-t12-collect-inv-fns tsigs inv-set))))
-
-;; Wrapper preserving the 3-argument signature for callers without `smap`, `dmap`, or `tsigs`.
-(def xan-t12-check-eff-ctors (defuns sopmap vmap)
-  (xan-t12-check-eff-ctors-loop defuns sopmap vmap (map) (map)))
+        (xan-t12-check-eff-ctors (cdr defuns) sopmap vmap)
+        (xan-let-ok ((_r (xan-t12-walk-eff-ctors (at d 9) sopmap vmap (at d 0))))
+          (xan-t12-check-eff-ctors (cdr defuns) sopmap vmap))))))
 
 ;; Does a raw alias target mention any refinement alias name anywhere inside it?
 (def xan-t12-raw-ref-loop (stk rawmap)
@@ -1544,110 +1135,3 @@
        (or (and (not (null tmap)) (has tmap b)
                 (or (null amap) (not (has amap b))))
            (xan-reserved-op-p b))))
-
-;;; Wave-T14-1: transitive invariant-carrying types
-
-;; True when a field type expression stores an invariant: a refinement or closed symbol union at any depth, or a
-;; mention of a struct or ADT name already known to carry one.
-(def xan-t14-ty-inv-p (stk inv-set)
-  (if (null stk)
-    nil
-    (let ((ty (car stk)))
-      (cond
-        ((not (null (xan-t12-fty-ref ty))) t)
-        ((xan-t12-closed-symset-type-p ty) t)
-        ((symbolp ty) (if (and (not (null ty)) (has inv-set ty)) t (xan-t14-ty-inv-p (cdr stk) inv-set)))
-        ((and (pairp ty) (xan-proper-list-p ty) (not (eq (car ty) 'quote)))
-         (xan-t14-ty-inv-p (xan-rev-append ty (cdr stk)) inv-set))
-        (t (xan-t14-ty-inv-p (cdr stk) inv-set))))))
-
-;; Field type expressions of every variant of one ADT record.
-(def xan-t14-variant-ftys (vs acc)
-  (if (not (pairp vs))
-    acc
-    (xan-t14-variant-ftys (cdr vs) (xan-t14-fspec-ftys (cdr (car vs)) acc))))
-
-;; Field type expressions of a `(name . type)` field-spec list.
-(def xan-t14-fspec-ftys (fs acc)
-  (if (not (pairp fs)) acc (xan-t14-fspec-ftys (cdr fs) (cons (cdr (car fs)) acc))))
-
-;; One fixpoint round: adds every struct or ADT name whose fields carry an invariant; returns (changed . set).
-(def xan-t14-inv-round (names smap dmap set changed)
-  (if (null names)
-    (cons changed set)
-    (let* ((nm (car names))
-           (ftys (cond
-                   ((and (not (null smap)) (has smap nm)) (xan-t14-fspec-ftys (at (get smap nm) 1) nil))
-                   ((and (not (null dmap)) (has dmap nm)) (xan-t14-variant-ftys (at (get dmap nm) 1) nil))
-                   (t nil))))
-      (if (or (has set nm) (not (xan-t14-ty-inv-p ftys set)))
-        (xan-t14-inv-round (cdr names) smap dmap set changed)
-        (xan-t14-inv-round (cdr names) smap dmap (put set nm t) t)))))
-
-;; Iterates the round until no name is added; bounded by the number of declarations.
-(def xan-t14-inv-fix (names smap dmap set fuel)
-  (let ((r (xan-t14-inv-round names smap dmap set nil)))
-    (if (or (null (car r)) (fx<= fuel 0)) (cdr r) (xan-t14-inv-fix names smap dmap (cdr r) (fx- fuel 1)))))
-
-;; Every declared struct or ADT whose values carry a field invariant directly or through a nested field, so an
-;; unchecked value of that type could break an invariant some `match` binder or accessor assumes.
-(def xan-t14-inv-types (smap dmap)
-  (let ((names (xan-rev-append (if (null smap) nil (map-keys smap)) (if (null dmap) nil (map-keys dmap)))))
-    (xan-t14-inv-fix names smap dmap (map) (fx+ 1 (xan-proper-list-len names)))))
-
-;; True when a semantic kind carries an invariant anywhere: a refined or closed-union kind, or a struct or ADT kind
-;; whose declaration (or any type argument) carries one.
-(def xan-t14-kind-inv-in-p (stk inv-set)
-  (if (null stk)
-    nil
-    (let ((k (xan-strip-utd (car stk))))
-      (cond
-        ((or (xan-t12-ref-k-p k) (xan-t12-symset-k-p k)) t)
-        ((not (and (pairp k) (xan-proper-list-p k))) (xan-t14-kind-inv-in-p (cdr stk) inv-set))
-        ((and (or (eq (car k) 'struct) (eq (car k) 'data)) (pairp (cdr k)) (has inv-set (cadr k))) t)
-        (t (xan-t14-kind-inv-in-p (xan-rev-append (cdr k) (cdr stk)) inv-set))))))
-
-;; True when a parameter or field slot stores a struct or ADT whose invariant the receiver assumes; a bare refined or
-;; closed-union slot is excluded, since its `requires` is proved at every call site, and container elements stay
-;; unvalidated in the receiver anyway.
-(def xan-t14-slot-inv-p (k inv-set)
-  (let ((kk (xan-strip-utd k)))
-    (cond
-      ((not (pairp kk)) nil)
-      ((and (or (eq (car kk) 'struct) (eq (car kk) 'data)) (pairp (cdr kk)))
-       (or (has inv-set (cadr kk)) (xan-t14-kind-inv-in-p (cddr kk) inv-set)))
-      ((eq (car kk) 'opt) (xan-t14-slot-inv-p (cdr kk) inv-set))
-      ((or (eq (car kk) 'union) (eq (car kk) 'tuple)) (xan-t14-slots-inv-p (cdr kk) inv-set))
-      (t nil))))
-
-;; True when any kind in a member list is an invariant-carrying slot.
-(def xan-t14-slots-inv-p (ks inv-set)
-  (cond
-    ((not (pairp ks)) nil)
-    ((xan-t14-slot-inv-p (car ks) inv-set) t)
-    (t (xan-t14-slots-inv-p (cdr ks) inv-set))))
-
-;; True when term `tid` is a `match` binder whose field invariant was assumed from a validated scrutinee.
-(def xan-t14-ev-inv-ok-p (tid evs)
-  (cond
-    ((null evs) nil)
-    ((and (eq (at (car evs) 0) 'inv-ok) (fx= (car (at (car evs) 1)) tid)) t)
-    (t (xan-t14-ev-inv-ok-p tid (cdr evs)))))
-
-;; Rejects an unvalidated argument for a slot that stores an invariant-carrying struct or ADT, unless the argument is
-;; a `match` binder of a validated scrutinee: the receiver would otherwise assume the invariant of a value nothing
-;; checked, laundering a forged payload into a trusted one.
-(def xan-t14-utd-inv-args (aks aids st pkinds smap dmap what)
-  (if (not (xan-any-utd-p aks))
-    (cons t nil)
-    (xan-t14-utd-inv-loop aks aids (xan-st-evs st) pkinds (xan-t14-inv-types smap dmap) what)))
-
-;; Walks argument kinds against slot kinds for `xan-t14-utd-inv-args`.
-(def xan-t14-utd-inv-loop (aks aids evs pkinds inv-set what)
-  (cond
-    ((or (null aks) (null pkinds) (null aids)) (cons t nil))
-    ((and (xan-utd-p (car aks)) (xan-t14-slot-inv-p (car pkinds) inv-set)
-          (not (xan-t14-ev-inv-ok-p (car aids) evs)))
-     (cons nil (cat "Verification error: unvalidated argument passed to " what
-                    " where the slot type carries a field invariant nothing checked (fail closed)")))
-    (t (xan-t14-utd-inv-loop (cdr aks) (cdr aids) evs (cdr pkinds) inv-set what))))

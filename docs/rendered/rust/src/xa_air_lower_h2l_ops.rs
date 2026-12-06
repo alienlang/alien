@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 81 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3331,10 +3331,48 @@ fn xa_air_h2l_lower_rt_number(ins: Val, dsts: Val, orig_args: Val, args: Val, fa
     }
 }
 
+/// True for an `f64-vec-sum` / `f64-vec-dot` runtime call with a destination and val operands: it lowers through the
+/// raw-f64 entry (`xa-air-h2l-emit-f64v-red`), and the box-elision scan treats its result as an f64 box candidate.
+pub fn xa_air_h2l_f64v_red_p(cname: Val, args: Val, dst: Val, valtbl: Val) -> Val {
+    (
+        (!dst.is_none()) &&
+        (
+            (
+                (cname == "rt_b_f64_vec_sum") &&
+                ((xa_list_len(args) == 2) && (xa_air_v_op_type(nth(1, args), valtbl) == "val"))
+            ) ||
+            (
+                (cname == "rt_b_f64_vec_dot") &&
+                (
+                    (xa_list_len(args) == 3) &&
+                    (
+                        (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
+                        (xa_air_v_op_type(nth(2, args), valtbl) == "val")
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Lower `f64-vec-sum` / `f64-vec-dot` through its raw-f64 runtime entry (`rt_b_f64_vec_sum_u` / `_dot_u`, the same
+/// checks and charges): the result joins `f64-unbox-map`, and its box is built only when a boxed use remains.
+pub fn xa_air_h2l_emit_f64v_red(cname: Val, args: Val, dst: Val, facts: Val, attrs: Val, st: Val) -> Val {
+    let ur = xa_air_h2l_emit_fresh(
+        "f64",
+        "call.rt",
+        cons(vec![sym("imm-sym"), concat(cname, "_u")], tail(args)),
+        st
+    );
+    tail(xa_air_h2l_box_f64_to(head(ur), dst, facts, attrs, tail(ur)))
+}
+
 /// Specialize runtime container and byte operations before trying the numeric paths.
 // local
 fn xa_air_h2l_lower_rt_access(ins: Val, dsts: Val, orig_args: Val, args: Val, facts: Val, src: Val, attrs: Val, valtbl: Val, blocks: Val, st0: Val, kmap: Val, dst: Val, ak1: Val, ak2: Val, cname: Val, tvk: Val, tvk0: Val, blop: Val, cpred: Val) -> Val {
-    if ((cname == "rt_b_numberp") &&
+    if al_truthy(&(xa_air_h2l_f64v_red_p(cname, args, dst, valtbl))) {
+        xa_air_h2l_emit_f64v_red(cname, args, dst, facts, attrs, st0)
+    } else if ((cname == "rt_b_numberp") &&
         (xa_list_len(args) == 2) &&
         (xa_air_v_op_type(nth(1, args), valtbl) == "val")) {
         if al_truthy(&(xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks))) {

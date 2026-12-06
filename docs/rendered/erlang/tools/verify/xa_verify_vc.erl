@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 203 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 202 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xan_st_init/0, xan_st_true_id/0, xan_st_false_id/0, xan_st_evs/1, xan_st_mode/1, xan_st_alloc_fresh/2, xan_st_alloc_cached/3, xan_st_add_le/2, xan_st_add_eq_int/2, xan_st_add_teq/3, xan_st_add_tne/3, xan_st_bump_vc/3, xan_st_with_evs/3, xan_st_int_const/2, xan_st_lit/3, xan_st_assume_range/4, xan_st_vlen/2, xan_st_sizeof/2, xan_ids_key/2, xan_st_app/5, xan_st_check_dead/1, xan_vc_prove_le/3, xan_vc_prove_nz/3, xan_vc_prove_int_eq/4, xan_vc_prove_range/5, xan_vc_refute_all_states/4, xan_vc_prune_states/2, xan_vc_prune_branches/2, xan_ev_kind_in_p/2, xan_ev_term_eq_p/3, xan_ev_terms_eq_p/3, xan_ev_logged_p/4, xan_st_add_ev_fact/3, xan_st_add_int_facts/3, xan_ev_id_in_p/2, xan_ev_int_seed/2, xan_ev_int_ok_ids/2, xan_ev_int_ok_rb_p/3, xan_ev_int_rb_seed/4, xan_ev_int_step/2, xan_ev_int_close/2, xan_ev_any_eq_p/3, xan_ev_int_known_p/2, xan_ev_int_rb_known_p/3, xan_ev_vacuous_p/3, xan_ev_fail/1, xan_ev_justify/3, xan_st_event/3, xan_st_ev_off/1, xan_st_ev_restore/2, xan_st_ev_restore_list/3, xan_st_ev_reset_ests/2, xan_ge_smap/1, xan_ge_dmap/1, xan_ge_vmap/1, xan_ge_fnmap/1, xan_ge_tsigs/1, xan_ge_cg/1, xan_ge_cur_fn/1, xan_ge_cur_pids/1, xan_ge_cur_decs/1, xan_ge_cur_adts/1, xan_ge_idepth/1, xan_ge_sopmap/1, xan_ge_tctx/1, xan_ge_tparams/1, xan_ge_with_scope/3, xan_ge_with_inline/3, xan_ge_for_lambda/1, xan_st_assume_vlen/3, xan_st_assume_tuple_len/3, xan_vc_resolve_local_kind/4, xan_bind_tparams/3, xan_unify_one/4, xan_unify_list/4, xan_extract_field_types/2, xan_resolve_tp_args/3, xan_lookup_struct_op/3, xan_lookup_struct_field_op/6, xan_vc_eval_args_typed/5, xan_vc_eval_args_typed_loop/5, xan_vc_eval_args_step_k/6, xan_vc_expected_adt_arg_ks/3, xan_vc_expected_struct_arg_ks/3, xan_vc_eval_args/4, xan_vc_eval_args_loop/4, xan_vc_rev_arg_brs/2, xan_vc_eval_args_step/5, xan_vc_append_arg_results/4, xan_vc_prove_pred/5, xan_vc_assume_pred_list/5, xan_vc_assume_preds/4, xan_vc_prove_preds_on_st/5, xan_vc_eval_cond/4, xan_vc_ests_states/2, xan_vc_cond_and_ests/4, xan_vc_cond_and/5, xan_vc_cond_or_ests/4, xan_vc_cond_or/5, xan_vc_cond_map_list/6, xan_vc_cond_over_env_sts/5, xan_vc_cond_from_bool_brs/3, xan_int_operands_ok_p/3, xan_exint_ish_p/1, xan_arith_result_kind/3, xan_vc_cond_cmp_brs/5, xan_kind_list_decidable_eq_p/4, xan_data_variants_decidable_eq_p/5, xan_kind_decidable_eq_p/4, xan_kind_runtime_equal_p/1, xan_vc_cond_equal_brs/4, xan_vc_cond_eq_brs/3, xan_all_nonnull_validated_p/1, xan_nonnull_validated_kind_p/1, xan_type_pred_op_p/1, xan_narrow_pred_op_p/1, xan_fixnump_true_kind/1, xan_fixnump_int_src_p/1, xan_pred_kind_match/2, xan_kind_atomic_members/1, xan_filter_pred_members/4, xan_narrow_kind_by_pred/3, xan_pred_disjoint_tag/1, xan_kind_disjoint_tag/1, xan_st_assert_val_tag_eq/3, xan_st_assert_val_tag_ne/3, xan_vc_split_type_pred_one/4, xan_vc_cond_fixnump/3, xan_vc_cond_type_pred/4, xan_vc_cond_list_pred/4, xan_vc_eval_let_binds/5, xan_vc_eval_one_bind/8, xan_vc_check_let_kinds/3, xan_vc_declared_bind_kind/2, xan_vc_bind_results/5, xan_vc_eval_progn/5, xan_vc_eval_progn_rest/6, xan_vc_eval_over_ests/5, xan_vc_known_const/2, xan_vc_known_const_loop/4, xan_pow2_loop/2, xan_vc_prove_int_args_range/6, xan_vc_guard_int_args/8, xan_vc_eval_arith_op/4, xan_vc_vec_cap_for/1, xan_vc_prove_vec_elem_range/4, xan_vc_vec_elem_kind/1, xan_all_kinds_equal_loop/2, xan_all_kinds_equal_p/1, xan_vc_vec_op_len_br/5, xan_vc_vec_op_ref_br/5, xan_vc_vec_op_typed_br/5, xan_vc_vec_op_arith_br/5, xan_vc_vec_op_br/5, xan_vc_eval_vec_op/3, xan_vc_eval_safe_stdlib/3, xan_vc_ctor_info_of/2, xan_vc_find_bound_ctor_loop/3, xan_vc_find_bound_ctor/2, xan_pat_wild_like_p/2, xan_pats_any_wild_like_p/2, xan_vc_match_pat/9, xan_vc_match_adt_ctor/8, xan_vc_tag_env/3, xan_vc_field_kinds/5, xan_vc_alloc_adt_fields/4, xan_vc_add_adt_sizeof_eq/4, xan_vc_sum_adt_sizes/4, xan_vc_match_subpats/7, xan_vc_match_subpat_one/8, xan_vc_match_or_alts/8, xan_vc_match_or_step/9, xan_vc_expand_adt_variants/7, xan_vc_expand_adt_sts/5, xan_pat_is_ctor_refut_p/3, xan_pats_any_ctor_refut_p/3, xan_prescan_nested_pat/4, xan_prescan_ctor_arg/5, xan_prescan_arg_or/5, xan_prescan_ctor_args/6, xan_prescan_top_pat/6, xan_prescan_top_or/6, xan_vc_prescan_match_utd/6, xan_vc_eval_match_clauses/9, xan_st_event_list/4, xan_ev_pat_shape/2, xan_ev_ctor_term_p/2, xan_ev_pat_flat_p/2, xan_ev_pats_flat_p/2, xan_ev_match_kind/3, xan_vc_retype_ctor_brs/4, xan_vc_eval_match_clauses_loop/9, xan_vc_match_arm_sts/10, xan_vc_eval_guard_ests/5, xan_vc_eval_measure_expr/4]).
+-export([xan_st_init/0, xan_st_true_id/0, xan_st_false_id/0, xan_st_evs/1, xan_st_mode/1, xan_st_alloc_fresh/2, xan_st_alloc_cached/3, xan_st_add_le/2, xan_st_add_eq_int/2, xan_st_add_teq/3, xan_st_add_tne/3, xan_st_bump_vc/3, xan_st_with_evs/3, xan_st_int_const/2, xan_st_lit/3, xan_st_assume_range/4, xan_st_vlen/2, xan_st_sizeof/2, xan_ids_key/2, xan_st_app/5, xan_st_check_dead/1, xan_vc_prove_le/3, xan_vc_prove_nz/3, xan_vc_prove_int_eq/4, xan_vc_prove_range/5, xan_vc_refute_all_states/4, xan_vc_prune_states/2, xan_vc_prune_branches/2, xan_ev_kind_in_p/2, xan_ev_term_eq_p/3, xan_ev_terms_eq_p/3, xan_ev_logged_p/4, xan_st_add_ev_fact/3, xan_st_add_int_facts/3, xan_ev_id_in_p/2, xan_ev_int_seed/2, xan_ev_int_ok_ids/2, xan_ev_int_ok_rb_p/3, xan_ev_int_rb_seed/4, xan_ev_int_step/2, xan_ev_int_close/2, xan_ev_any_eq_p/3, xan_ev_int_known_p/2, xan_ev_int_rb_known_p/3, xan_ev_vacuous_p/3, xan_ev_fail/1, xan_ev_justify/3, xan_st_event/3, xan_st_ev_off/1, xan_st_ev_restore/2, xan_st_ev_restore_list/3, xan_st_ev_reset_ests/2, xan_ge_smap/1, xan_ge_dmap/1, xan_ge_vmap/1, xan_ge_fnmap/1, xan_ge_tsigs/1, xan_ge_cg/1, xan_ge_cur_fn/1, xan_ge_cur_pids/1, xan_ge_cur_decs/1, xan_ge_cur_adts/1, xan_ge_idepth/1, xan_ge_sopmap/1, xan_ge_tctx/1, xan_ge_tparams/1, xan_ge_with_scope/3, xan_ge_with_inline/3, xan_ge_for_lambda/1, xan_st_assume_vlen/3, xan_st_assume_tuple_len/3, xan_vc_resolve_local_kind/4, xan_bind_tparams/3, xan_unify_one/4, xan_unify_list/4, xan_extract_field_types/2, xan_resolve_tp_args/3, xan_lookup_struct_op/3, xan_lookup_struct_field_op/6, xan_vc_eval_args_typed/5, xan_vc_eval_args_typed_loop/5, xan_vc_eval_args_step_k/6, xan_vc_expected_adt_arg_ks/3, xan_vc_expected_struct_arg_ks/3, xan_vc_eval_args/4, xan_vc_eval_args_loop/4, xan_vc_rev_arg_brs/2, xan_vc_eval_args_step/5, xan_vc_append_arg_results/4, xan_vc_prove_pred/5, xan_vc_assume_pred_list/5, xan_vc_assume_preds/4, xan_vc_prove_preds_on_st/5, xan_vc_eval_cond/4, xan_vc_ests_states/2, xan_vc_cond_and_ests/4, xan_vc_cond_and/5, xan_vc_cond_or_ests/4, xan_vc_cond_or/5, xan_vc_cond_map_list/6, xan_vc_cond_over_env_sts/5, xan_vc_cond_from_bool_brs/3, xan_int_operands_ok_p/3, xan_exint_ish_p/1, xan_arith_result_kind/3, xan_vc_cond_cmp_brs/5, xan_kind_list_decidable_eq_p/4, xan_data_variants_decidable_eq_p/5, xan_kind_decidable_eq_p/4, xan_kind_runtime_equal_p/1, xan_vc_cond_equal_brs/4, xan_vc_cond_eq_brs/3, xan_all_nonnull_validated_p/1, xan_nonnull_validated_kind_p/1, xan_type_pred_op_p/1, xan_narrow_pred_op_p/1, xan_fixnump_true_kind/1, xan_fixnump_int_src_p/1, xan_pred_kind_match/2, xan_kind_atomic_members/1, xan_filter_pred_members/4, xan_narrow_kind_by_pred/3, xan_pred_disjoint_tag/1, xan_kind_disjoint_tag/1, xan_st_assert_val_tag_eq/3, xan_st_assert_val_tag_ne/3, xan_vc_split_type_pred_one/4, xan_vc_cond_fixnump/3, xan_vc_cond_type_pred/4, xan_vc_cond_list_pred/4, xan_vc_eval_let_binds/5, xan_vc_eval_one_bind/8, xan_vc_check_let_kinds/3, xan_vc_declared_bind_kind/2, xan_vc_bind_results/5, xan_vc_eval_progn/5, xan_vc_eval_progn_rest/6, xan_vc_eval_over_ests/5, xan_vc_known_const/2, xan_vc_known_const_loop/4, xan_pow2_loop/2, xan_vc_prove_int_args_range/6, xan_vc_guard_int_args/8, xan_vc_eval_arith_op/4, xan_vc_vec_cap_for/1, xan_vc_prove_vec_elem_range/4, xan_vc_vec_elem_kind/1, xan_all_kinds_equal_loop/2, xan_all_kinds_equal_p/1, xan_vc_vec_op_len_br/5, xan_vc_vec_op_ref_br/5, xan_vc_vec_op_typed_br/5, xan_vc_vec_op_arith_br/5, xan_vc_vec_op_br/5, xan_vc_eval_vec_op/3, xan_vc_eval_safe_stdlib/3, xan_vc_ctor_info_of/2, xan_vc_find_bound_ctor_loop/3, xan_vc_find_bound_ctor/2, xan_pat_wild_like_p/2, xan_pats_any_wild_like_p/2, xan_vc_match_pat/8, xan_vc_tag_env/3, xan_vc_field_kinds/5, xan_vc_alloc_adt_fields/4, xan_vc_add_adt_sizeof_eq/4, xan_vc_sum_adt_sizes/4, xan_vc_match_subpats/6, xan_vc_match_subpat_one/7, xan_vc_match_or_alts/7, xan_vc_match_or_step/8, xan_vc_expand_adt_variants/7, xan_vc_expand_adt_sts/5, xan_pat_is_ctor_refut_p/3, xan_pats_any_ctor_refut_p/3, xan_prescan_nested_pat/4, xan_prescan_ctor_arg/5, xan_prescan_arg_or/5, xan_prescan_ctor_args/6, xan_prescan_top_pat/6, xan_prescan_top_or/6, xan_vc_prescan_match_utd/6, xan_vc_eval_match_clauses/9, xan_st_event_list/4, xan_ev_pat_shape/2, xan_ev_ctor_term_p/2, xan_ev_pat_flat_p/2, xan_ev_pats_flat_p/2, xan_ev_match_kind/3, xan_vc_retype_ctor_brs/4, xan_vc_eval_match_clauses_loop/9, xan_vc_match_arm_sts/9, xan_vc_eval_guard_ests/5, xan_vc_eval_measure_expr/4]).
 
 %% Create the initial symbolic state with canonical boolean literal terms t (id 0), nil (id 1), and t != nil.
 xan_st_init() ->
@@ -878,16 +878,12 @@ xan_unify_one(Fty0, Ak0, TpSet, Bind) ->
                 Prev = maps:get(Fty, Bind, nil),
                 case al_truthy(xan_kind_compat_p(Ak, Prev)) of
                     true -> al_cons(true, Bind);
-                    false -> case (al_truthy(xan_t12_ref_k_p(Prev)) andalso
-                        al_truthy(xan_kind_compat_p(Ak, xan_t12_ref_k_base(Prev)))) of
-                        true -> al_cons(true, Bind);
-                        false -> case ((Prev =:= 'empty-list') andalso al_truthy(xan_list_kind_p(Ak))) of
+                    false -> case ((Prev =:= 'empty-list') andalso al_truthy(xan_list_kind_p(Ak))) of
+                        true -> al_cons(true, al_put(Bind, Fty, Ak));
+                        false -> case ((Prev =:= null) andalso
+                            (al_truthy(xan_list_kind_p(Ak)) orelse al_truthy(xan_opt_kind_p(Ak)) orelse (Ak =:= bool))) of
                             true -> al_cons(true, al_put(Bind, Fty, Ak));
-                            false -> case ((Prev =:= null) andalso
-                                (al_truthy(xan_list_kind_p(Ak)) orelse al_truthy(xan_opt_kind_p(Ak)) orelse (Ak =:= bool))) of
-                                true -> al_cons(true, al_put(Bind, Fty, Ak));
-                                false -> [nil]
-                            end
+                            false -> [nil]
                         end
                     end
                 end;
@@ -1833,9 +1829,7 @@ xan_vc_cond_eq_brs(Brs, Tacc, Facc) ->
                     )
                 );
                 false -> case ((((Ka =:= bool) orelse (Ka =:= null)) andalso ((Kb =:= bool) orelse (Kb =:= null))) orelse
-                    ((xan_t12_sym_view(Ka) =:= sym) andalso (xan_t12_sym_view(Kb) =:= sym)) orelse
-                    ((xan_t12_sym_view(xan_strip_utd(Ka)) =:= sym) andalso (xan_t12_sym_view(Kb) =:= sym)) orelse
-                    ((xan_t12_sym_view(Ka) =:= sym) andalso (xan_t12_sym_view(xan_strip_utd(Kb)) =:= sym))) of
+                    ((xan_t12_sym_view(Ka) =:= sym) andalso (xan_t12_sym_view(Kb) =:= sym))) of
                     true -> xan_vc_cond_eq_brs(
                         al_cdr(Brs),
                         al_cons(xan_st_add_teq(St0, A, V2), Tacc),
@@ -3522,8 +3516,7 @@ xan_pats_any_wild_like_p(Ps, Vmap) ->
 
 %% Match an arm against scrutinee (sv, sk0) -> (cons t (vec matched-env-sts fallthrough-sts)) | (cons nil err); a utd
 %% scrutinee matches on its stripped kind, binders stay utd, and catch-all or t/nil arms on it fail closed.
-%% `trust-inv` tracks whether the scrutinee comes from a validated ADT value so variant field invariants may be assumed.
-xan_vc_match_pat(Pat, Sv, Sk0, Env, St, Genv, FromOr, IsTop, TrustInv) ->
+xan_vc_match_pat(Pat, Sv, Sk0, Env, St, Genv, FromOr, IsTop) ->
     U = xan_utd_p(Sk0),
     Sk = xan_strip_utd(Sk0),
     case (al_truthy(U) andalso
@@ -3633,9 +3626,48 @@ xan_vc_match_pat(Pat, Sv, Sk0, Env, St, Genv, FromOr, IsTop, TrustInv) ->
                                             is_atom(al_car(Pat))) of
                                             true -> Hd = al_car(Pat),
                                             case (Hd =:= 'or') of
-                                                true -> xan_vc_match_or_alts(al_cdr(Pat), Sv, Sk0, Env, [St], Genv, TrustInv, nil);
+                                                true -> xan_vc_match_or_alts(al_cdr(Pat), Sv, Sk0, Env, [St], Genv, nil);
                                                 false -> case maps:is_key(Hd, xan_ge_vmap(Genv)) of
-                                                    true -> xan_vc_match_adt_ctor(Hd, al_cdr(Pat), Sv, Sk, Env, St, Genv, TrustInv);
+                                                    true -> Vrec = maps:get(Hd, xan_ge_vmap(Genv), nil),
+                                                    Dname = al_at(Vrec, 0),
+                                                    Fspecs = al_at(Vrec, 2),
+                                                    case (not ((is_list(Sk) andalso Sk =/= []) andalso
+                                                        (al_car(Sk) =:= data) andalso
+                                                        (al_car(al_cdr(Sk)) =:= Dname))) of
+                                                        true -> al_cons(nil, ("ADT pattern '" ++ al_str(Hd) ++ "' does not match scrutinee type " ++ al_str(Sk)));
+                                                        false ->
+                                                            Drec = maps:get(Dname, xan_ge_dmap(Genv), nil),
+                                                            TpBind = xan_bind_tparams(al_at(Drec, 0), al_cdr(al_cdr(Sk)), #{}),
+                                                            FksR = xan_vc_field_kinds(Fspecs, xan_ge_smap(Genv), xan_ge_dmap(Genv), TpBind, nil),
+                                                            case al_null(al_car(FksR)) of
+                                                                true -> xan_err_cat("Could not resolve ADT field types for ", al_str(Hd));
+                                                                false ->
+                                                                    Fks = al_cdr(FksR),
+                                                                    Bc_1 = xan_vc_find_bound_ctor(Sv, St),
+                                                                    case (not (Bc_1 =:= nil orelse Bc_1 =:= [])) of
+                                                                        true ->
+                                                                            case (al_car(Bc_1) =:= Hd) of
+                                                                                true -> xan_vc_match_subpats(al_cdr(Pat), al_cdr(Bc_1), Fks, [al_cons(Env, St)], nil, Genv);
+                                                                                false -> al_cons(true, al_vec([nil, [St]]))
+                                                                            end;
+                                                                        false ->
+                                                                            Ar = xan_vc_alloc_adt_fields(al_cdr(Pat), Fks, St, nil),
+                                                                            Fids = al_car(Ar),
+                                                                            S1_3 = al_cdr(Ar),
+                                                                            Cr_1 = xan_st_app(S1_3, ("ctor:" ++ al_str(Hd)), al_cons(ctor, Hd), Fids, Sk),
+                                                                            Cid_1 = al_car(Cr_1),
+                                                                            S2 = al_cdr(Cr_1),
+                                                                            SrSv = xan_st_sizeof(S2, Sv),
+                                                                            S3 = xan_vc_add_adt_sizeof_eq(al_car(SrSv), Fids, Fks, al_cdr(SrSv)),
+                                                                            MSt_2 = xan_st_add_teq(S3, Sv, Cid_1),
+                                                                            FSt_1 = xan_st_add_tne(S2, Sv, Cid_1),
+                                                                            xan_let_ok(
+                                                                                (mp(xan_vc_prune_states([MSt_2], nil)))(fp(xan_vc_prune_states([FSt_1], nil))),
+                                                                                xan_vc_match_subpats(al_cdr(Pat), Fids, Fks, xan_vc_tag_env(Env, mp, nil), fp, Genv)
+                                                                            )
+                                                                    end
+                                                            end
+                                                    end;
                                                     false -> xan_err_cat("Unsupported match pattern: ", al_str(Hd))
                                                 end
                                             end;
@@ -3649,69 +3681,6 @@ xan_vc_match_pat(Pat, Sv, Sk0, Env, St, Genv, FromOr, IsTop, TrustInv) ->
                 end
             end
         end
-    end.
-
-%% Match an ADT constructor pattern `(hd pats...)` against scrutinee `(sv, sk)`, assuming declared and instantiated
-%% field invariants on non-wildcard binders whenever `trust-inv` holds and `sv` was not passed unvalidated.
-xan_vc_match_adt_ctor(Hd, Pats, Sv, Sk, Env, St, Genv, TrustInv) ->
-    Vrec = maps:get(Hd, xan_ge_vmap(Genv), nil),
-    Dname = al_at(Vrec, 0),
-    Fspecs = al_at(Vrec, 2),
-    case (not ((is_list(Sk) andalso Sk =/= []) andalso
-        (al_car(Sk) =:= data) andalso
-        (al_car(al_cdr(Sk)) =:= Dname))) of
-        true -> al_cons(nil, ("ADT pattern '" ++ al_str(Hd) ++ "' does not match scrutinee type " ++ al_str(Sk)));
-        false ->
-            Drec = maps:get(Dname, xan_ge_dmap(Genv), nil),
-            TpBind = xan_bind_tparams(al_at(Drec, 0), al_cdr(al_cdr(Sk)), #{}),
-            FksR = xan_vc_field_kinds(Fspecs, xan_ge_smap(Genv), xan_ge_dmap(Genv), TpBind, nil),
-            case al_null(al_car(FksR)) of
-                true -> xan_err_cat("Could not resolve ADT field types for ", al_str(Hd));
-                false ->
-                    Fks = al_cdr(FksR),
-                    Bc = xan_vc_find_bound_ctor(Sv, St),
-                    EffTrust = case al_truthy(TrustInv) of
-                        true ->
-                            (not al_truthy(xan_t12_ev_utd_arg_p(Sv, St)));
-                        false -> nil
-                    end,
-                    case (not (Bc =:= nil orelse Bc =:= [])) of
-                        true ->
-                            case (al_car(Bc) =:= Hd) of
-                                true ->
-                                    xan_let_ok(
-                                        (msts(
-                                            case al_truthy(EffTrust) of
-                                                true -> xan_t12_match_field_invs(Pats, Fspecs, TpBind, al_cdr(Bc), Fks, [St], Genv);
-                                                false -> [true | [St]]
-                                            end
-                                        ))(),
-                                        xan_vc_match_subpats(Pats, al_cdr(Bc), Fks, xan_vc_tag_env(Env, msts, nil), nil, Genv, EffTrust)
-                                    );
-                                false -> al_cons(true, al_vec([nil, [St]]))
-                            end;
-                        false ->
-                            Ar = xan_vc_alloc_adt_fields(Pats, Fks, St, nil),
-                            Fids = al_car(Ar),
-                            S1 = al_cdr(Ar),
-                            Cr = xan_st_app(S1, ("ctor:" ++ al_str(Hd)), al_cons(ctor, Hd), Fids, Sk),
-                            Cid = al_car(Cr),
-                            S2 = al_cdr(Cr),
-                            SrSv = xan_st_sizeof(S2, Sv),
-                            S3 = xan_vc_add_adt_sizeof_eq(al_car(SrSv), Fids, Fks, al_cdr(SrSv)),
-                            MSt = xan_st_add_teq(S3, Sv, Cid),
-                            FSt = xan_st_add_tne(S2, Sv, Cid),
-                            xan_let_ok(
-                                (mp(xan_vc_prune_states([MSt], nil)))(fp(xan_vc_prune_states([FSt], nil)), msts(
-                                    case al_truthy(EffTrust) of
-                                        true -> xan_t12_match_field_invs(Pats, Fspecs, TpBind, Fids, Fks, mp, Genv);
-                                        false -> al_cons(true, mp)
-                                    end
-                                )),
-                                xan_vc_match_subpats(Pats, Fids, Fks, xan_vc_tag_env(Env, msts, nil), fp, Genv, EffTrust)
-                            )
-                    end
-            end
     end.
 
 %% Pair a symbolic environment with every state in a list.
@@ -3769,59 +3738,41 @@ xan_vc_sum_adt_sizes(Fids, Fks, St, LinAcc) ->
     end.
 
 %% Match constructor sub-patterns left-to-right against unpacked field IDs, collecting matched and fallthrough states.
-xan_vc_match_subpats(Pats, Fids, Fks, Ests, Fsts, Genv, TrustInv) ->
+xan_vc_match_subpats(Pats, Fids, Fks, Ests, Fsts, Genv) ->
     case ((Pats =:= nil orelse Pats =:= []) orelse (Ests =:= nil orelse Ests =:= [])) of
         true -> al_cons(true, al_vec([Ests, Fsts]));
         false ->
             xan_let_ok(
-                (r(xan_vc_match_subpat_one(al_car(Pats), al_car(Fids), al_car(Fks), Ests, Genv, TrustInv, nil, Fsts)))(),
-                xan_vc_match_subpats(
-                    al_cdr(Pats),
-                    al_cdr(Fids),
-                    al_cdr(Fks),
-                    al_at(r, 0),
-                    al_at(r, 1),
-                    Genv,
-                    TrustInv
-                )
+                (r(xan_vc_match_subpat_one(al_car(Pats), al_car(Fids), al_car(Fks), Ests, Genv, nil, Fsts)))(),
+                xan_vc_match_subpats(al_cdr(Pats), al_cdr(Fids), al_cdr(Fks), al_at(r, 0), al_at(r, 1), Genv)
             )
     end.
 
 %% Match one constructor field pattern, expanding nested ADT fields into disjoint variants when refutable.
 %% The field value is bound as unvalidated (utd): `match` never checks payload types.
-xan_vc_match_subpat_one(Pat, Fid, Fk, Ests, Genv, TrustInv, Macc, Facc) ->
+xan_vc_match_subpat_one(Pat, Fid, Fk, Ests, Genv, Macc, Facc) ->
     case (Ests =:= nil orelse Ests =:= []) of
         true -> al_cons(true, al_vec([lists:reverse(Macc), Facc]));
         false ->
             Es = al_car(Ests),
             Env1 = al_car(Es),
             St1 = al_cdr(Es),
-            ChildTrust = case al_truthy(TrustInv) of
-                true ->
-                    (not al_truthy(xan_t12_ev_utd_arg_p(Fid, St1)));
-                false -> nil
-            end,
-            St1_1 = case al_truthy(ChildTrust) of
-                true -> xan_st_add_ev_fact(St1, 'inv-ok', [Fid]);
-                false -> St1
-            end,
             NeedExp = ((is_list(Fk) andalso Fk =/= []) andalso
                 (al_car(Fk) =:= data) andalso
                 (not al_truthy(xan_pat_irrefutable_p(Pat, xan_ge_vmap(Genv))))),
             xan_let_ok(
                 (er(
                     case al_truthy(NeedExp) of
-                        true -> xan_vc_expand_adt_sts(Fid, Fk, [St1_1], Genv, nil);
-                        false -> [true | [St1_1]]
+                        true -> xan_vc_expand_adt_sts(Fid, Fk, [St1], Genv, nil);
+                        false -> [true | [St1]]
                     end
-                ))(sr(xan_vc_match_arm_sts(Pat, Fid, xan_utd_kind(Fk), Env1, er, Genv, nil, ChildTrust, nil, nil))),
+                ))(sr(xan_vc_match_arm_sts(Pat, Fid, xan_utd_kind(Fk), Env1, er, Genv, nil, nil, nil))),
                 xan_vc_match_subpat_one(
                     Pat,
                     Fid,
                     Fk,
                     al_cdr(Ests),
                     Genv,
-                    TrustInv,
                     xan_rev_append(al_at(sr, 0), Macc),
                     xan_rev_append(al_at(sr, 1), Facc)
                 )
@@ -3829,12 +3780,12 @@ xan_vc_match_subpat_one(Pat, Fid, Fk, Ests, Genv, TrustInv, Macc, Facc) ->
     end.
 
 %% Evaluate (or ...) pattern alternatives sequentially, threading unmatched states to subsequent alternatives.
-xan_vc_match_or_alts(Alts, Sv, Sk, Env, RemSts, Genv, TrustInv, Macc) ->
+xan_vc_match_or_alts(Alts, Sv, Sk, Env, RemSts, Genv, Macc) ->
     case ((Alts =:= nil orelse Alts =:= []) orelse (RemSts =:= nil orelse RemSts =:= [])) of
         true -> al_cons(true, al_vec([lists:reverse(Macc), RemSts]));
         false ->
             xan_let_ok(
-                (r(xan_vc_match_or_step(al_car(Alts), Sv, Sk, Env, RemSts, Genv, TrustInv, nil, nil)))(),
+                (r(xan_vc_match_or_step(al_car(Alts), Sv, Sk, Env, RemSts, Genv, nil, nil)))(),
                 xan_vc_match_or_alts(
                     al_cdr(Alts),
                     Sv,
@@ -3842,19 +3793,18 @@ xan_vc_match_or_alts(Alts, Sv, Sk, Env, RemSts, Genv, TrustInv, Macc) ->
                     Env,
                     al_at(r, 1),
                     Genv,
-                    TrustInv,
                     xan_rev_append(al_at(r, 0), Macc)
                 )
             )
     end.
 
 %% Match one (or ...) alternative pattern across all remaining unmatched states.
-xan_vc_match_or_step(Pat, Sv, Sk, Env, Sts, Genv, TrustInv, Macc, Facc) ->
+xan_vc_match_or_step(Pat, Sv, Sk, Env, Sts, Genv, Macc, Facc) ->
     case (Sts =:= nil orelse Sts =:= []) of
         true -> al_cons(true, al_vec([lists:reverse(Macc), lists:reverse(Facc)]));
         false ->
             xan_let_ok(
-                (r(xan_vc_match_pat(Pat, Sv, Sk, Env, al_car(Sts), Genv, true, nil, TrustInv)))(),
+                (r(xan_vc_match_pat(Pat, Sv, Sk, Env, al_car(Sts), Genv, true, nil)))(),
                 xan_vc_match_or_step(
                     Pat,
                     Sv,
@@ -3862,7 +3812,6 @@ xan_vc_match_or_step(Pat, Sv, Sk, Env, Sts, Genv, TrustInv, Macc, Facc) ->
                     Env,
                     al_cdr(Sts),
                     Genv,
-                    TrustInv,
                     xan_rev_append(al_at(r, 0), Macc),
                     xan_rev_append(al_at(r, 1), Facc)
                 )
@@ -4173,10 +4122,7 @@ xan_vc_retype_ctor_brs(Brs, ExpK, Genv, Acc) ->
                                     TpE = xan_bind_tparams(al_at(Drec, 0), al_cdr(al_cdr(Ek)), #{}),
                                     Fkb = xan_vc_field_kinds(Fspecs, xan_ge_smap(Genv), xan_ge_dmap(Genv), TpB, nil),
                                     Fke = xan_vc_field_kinds(Fspecs, xan_ge_smap(Genv), xan_ge_dmap(Genv), TpE, nil),
-                                    case (al_truthy(al_car(Fkb)) andalso
-                                        al_truthy(al_car(Fke)) andalso
-                                        (al_cdr(Fkb) =:= al_cdr(Fke)) andalso
-                                        (xan_t12_field_refs(Fspecs, TpB, nil) =:= xan_t12_field_refs(Fspecs, TpE, nil))) of
+                                    case (al_truthy(al_car(Fkb)) andalso al_truthy(al_car(Fke)) andalso (al_cdr(Fkb) =:= al_cdr(Fke))) of
                                         true ->
                                             al_vec([
                                                 Rid,
@@ -4210,7 +4156,7 @@ xan_vc_eval_match_clauses_loop(Cls, Sv, Sk, Env, Sts, CovAdts, Genv, ExpK, AccBr
                     Guard = al_at(Sr, 3),
                     Body = al_at(Sr, 4),
                     xan_let_ok(
-                        (mr(xan_vc_match_arm_sts(Pat, Sv, Sk, Env, Sts, Genv, true, (not al_truthy(xan_utd_p(Sk))), nil, nil)))(),
+                        (mr(xan_vc_match_arm_sts(Pat, Sv, Sk, Env, Sts, Genv, true, nil, nil)))(),
                         begin
                             MEsts = al_at(mr, 0),
                             FSts = al_at(mr, 1),
@@ -4262,12 +4208,12 @@ xan_vc_eval_match_clauses_loop(Cls, Sv, Sk, Env, Sts, CovAdts, Genv, ExpK, AccBr
     end.
 
 %% Match a single clause's top-level pattern against every currently surviving fallthrough state.
-xan_vc_match_arm_sts(Pat, Sv, Sk, Env, Sts, Genv, IsTop, TrustInv, Macc, Facc) ->
+xan_vc_match_arm_sts(Pat, Sv, Sk, Env, Sts, Genv, IsTop, Macc, Facc) ->
     case (Sts =:= nil orelse Sts =:= []) of
         true -> al_cons(true, al_vec([lists:reverse(Macc), lists:reverse(Facc)]));
         false ->
             xan_let_ok(
-                (r(xan_vc_match_pat(Pat, Sv, Sk, Env, al_car(Sts), Genv, nil, IsTop, TrustInv)))(),
+                (r(xan_vc_match_pat(Pat, Sv, Sk, Env, al_car(Sts), Genv, nil, IsTop)))(),
                 xan_vc_match_arm_sts(
                     Pat,
                     Sv,
@@ -4276,7 +4222,6 @@ xan_vc_match_arm_sts(Pat, Sv, Sk, Env, Sts, Genv, IsTop, TrustInv, Macc, Facc) -
                     al_cdr(Sts),
                     Genv,
                     IsTop,
-                    TrustInv,
                     xan_rev_append(al_at(r, 0), Macc),
                     xan_rev_append(al_at(r, 1), Facc)
                 )

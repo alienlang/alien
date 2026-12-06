@@ -385,8 +385,6 @@ func xanTypeMentionsFutureP(ty any, smap any, dmap any, visited any) any {
 		s := stringDowncase(alStr(hd))
 		if alEqual(s, "future") {
 			return true
-		} else if (alEq(hd, alSym("__xan_ref")) && (xanProperListLen(ty) >= 4)) {
-			return xanTypeMentionsFutureP(alHead(alTail(ty)), smap, dmap, visited)
 		} else if ((alEq(hd, alSym("__xan_nom")) || alEqual(s, "struct")) &&
 			(xanProperListLen(ty) == 2) &&
 			symbolp(alHead(alTail(ty)))) {
@@ -642,15 +640,7 @@ func xanTypeExprPIn(expr any, tmap any, tparams any, epSet any, intarg any, allo
 			return alAnd(
 				(n == xanTmapArity(tmap, hd)),
 				func() any {
-					return xanTypeArgsP(
-						args,
-						xanTmapEpflags(tmap, hd),
-						tmap,
-						tparams,
-						epSet,
-						allowNom,
-						alAnd((intarg == nil), func() any { return xanTmapDataP(tmap, hd) }),
-					)
+					return xanTypeArgsP(args, xanTmapEpflags(tmap, hd), tmap, tparams, epSet, allowNom)
 				},
 			)
 		} else {
@@ -662,9 +652,8 @@ func xanTypeExprPIn(expr any, tmap any, tparams any, epSet any, intarg any, allo
 }
 
 // Validate the arguments of a declared parameterized type, checking effect binder positions as effects
-// (an in-scope !e, a concrete capability, a capability list, or nil for pure), admitting closed singleton symbol
-// unions directly as top-level `data` type arguments when `allow-data-arg` is true, and all others as nested types.
-func xanTypeArgsP(args any, flags any, tmap any, tparams any, epSet any, allowNom any, allowDataArg any) any {
+// (an in-scope !e, a concrete capability, a capability list, or nil for pure) and all others as types.
+func xanTypeArgsP(args any, flags any, tmap any, tparams any, epSet any, allowNom any) any {
 	if (args == nil) {
 		return true
 	} else if (!pairp(args)) {
@@ -673,17 +662,12 @@ func xanTypeArgsP(args any, flags any, tmap any, tparams any, epSet any, allowNo
 		return alAnd(
 			xanValidFnEffP(alHead(args), epSet),
 			func() any {
-				return xanTypeArgsP(alTail(args), alTail(flags), tmap, tparams, epSet, allowNom, allowDataArg)
+				return xanTypeArgsP(alTail(args), alTail(flags), tmap, tparams, epSet, allowNom)
 			},
 		)
 	} else {
 		return alAnd(
-			alOr(
-				alAnd(allowDataArg, func() any { return xanT12ClosedSymsetTypeP(alHead(args)) }),
-				func() any {
-					return xanTypeExprPIn(alHead(args), tmap, tparams, epSet, true, allowNom, nil)
-				},
-			),
+			xanTypeExprPIn(alHead(args), tmap, tparams, epSet, true, allowNom, nil),
 			func() any {
 				return xanTypeArgsP(
 					alTail(args),
@@ -692,7 +676,6 @@ func xanTypeArgsP(args any, flags any, tmap any, tparams any, epSet any, allowNo
 					tparams,
 					epSet,
 					allowNom,
-					allowDataArg,
 				)
 			},
 		)
@@ -874,23 +857,11 @@ func xanTypeKindName(expr any, smap any, dmap any) any {
 }
 
 // Canonicalize a symbolic type expression, resolving a bound type parameter and the top-level-only '!' sigil
-// before falling back to the ordinary type-name table. A refined or closed-symbol-union type parameter strips to
-// its runtime base at top-level field position and fails closed inside unchecked nested containers (`intarg` true).
+// before falling back to the ordinary type-name table.
 // local
 func xanTypeKindSym(expr any, smap any, dmap any, tpBind any, intarg any) any {
 	if ((!(tpBind == nil)) && alHas(tpBind, expr)) {
-		k := alGet(tpBind, expr)
-		if alTruthy(xanT12RefKP(k)) {
-			if alTruthy(intarg) {
-				return nil
-			} else {
-				return xanT12RefKBase(k)
-			}
-		} else if (alTruthy(intarg) && alTruthy(xanT12SymsetKP(k))) {
-			return nil
-		} else {
-			return k
-		}
+		return alGet(tpBind, expr)
 	} else if alTruthy(xanSymBangP(expr)) {
 		if (alTruthy(intarg) || (!alTruthy(xanValidBangTypeP(expr)))) {
 			return nil
@@ -923,11 +894,7 @@ func xanTypeKindIn(expr any, smap any, dmap any, tpBind any, intarg any) any {
 		if (alEq(hd, alSym("quote")) && (n == 1) && (intarg == nil) && alTruthy(xanT12SymlitP(expr))) {
 			return alCons(alSym("symset"), []any{xanT12SymlitName(expr)})
 		} else if (alEq(hd, alSym("__xan_ref")) && (n >= 3)) {
-			if alTruthy(intarg) {
-				return nil
-			} else {
-				return xanTypeKindIn(alHead(args), smap, dmap, tpBind, intarg)
-			}
+			return xanTypeKindIn(alHead(args), smap, dmap, tpBind, intarg)
 		} else if (alEq(hd, alSym("__xan_nom")) && (n == 1) && symbolp(alHead(args))) {
 			nm := alHead(args)
 			if ((!(smap == nil)) && alHas(smap, nm) && (xanProperListLen(alAt(alGet(smap, nm), 0)) == 0)) {
@@ -1072,15 +1039,7 @@ func xanTypeKindIn(expr any, smap any, dmap any, tpBind any, intarg any) any {
 			alHas(smap, hd) &&
 			(n > 0) &&
 			(n == xanProperListLen(alAt(alGet(smap, hd), 0)))) {
-			kr := xanTypeKindArgsIn(
-				args,
-				xanTparamEpflags(alAt(alGet(smap, hd), 0)),
-				smap,
-				dmap,
-				tpBind,
-				nil,
-				nil,
-			)
+			kr := xanTypeKindArgsIn(args, xanTparamEpflags(alAt(alGet(smap, hd), 0)), smap, dmap, tpBind, nil)
 			if (alHead(kr) == nil) {
 				return nil
 			} else {
@@ -1090,15 +1049,7 @@ func xanTypeKindIn(expr any, smap any, dmap any, tpBind any, intarg any) any {
 			alHas(dmap, hd) &&
 			(n > 0) &&
 			(n == xanProperListLen(alAt(alGet(dmap, hd), 0)))) {
-			kr := xanTypeKindArgsIn(
-				args,
-				xanTparamEpflags(alAt(alGet(dmap, hd), 0)),
-				smap,
-				dmap,
-				tpBind,
-				(intarg == nil),
-				nil,
-			)
+			kr := xanTypeKindArgsIn(args, xanTparamEpflags(alAt(alGet(dmap, hd), 0)), smap, dmap, tpBind, nil)
 			if (alHead(kr) == nil) {
 				return nil
 			} else {
@@ -1112,10 +1063,9 @@ func xanTypeKindIn(expr any, smap any, dmap any, tpBind any, intarg any) any {
 	}
 }
 
-// Canonicalize a declared type's arguments, turning effect binder positions into opaque `(eff . names)` kinds,
-// preserving refined and closed-symbol-union arguments on top-level `data` types (`allow-data-arg`), and keeping
-// ordinary value arguments as plain kinds.
-func xanTypeKindArgsIn(args any, flags any, smap any, dmap any, tpBind any, allowDataArg any, acc any) any {
+// Canonicalize a declared type's arguments, turning effect binder positions into opaque (eff . names) kinds so an
+// impure instantiation never collapses onto the pure one, and leaving value positions as ordinary kinds.
+func xanTypeKindArgsIn(args any, flags any, smap any, dmap any, tpBind any, acc any) any {
 	if (args == nil) {
 		return alCons(true, reverse(acc))
 	} else if (pairp(flags) && alTruthy(alHead(flags))) {
@@ -1129,29 +1079,11 @@ func xanTypeKindArgsIn(args any, flags any, smap any, dmap any, tpBind any, allo
 				smap,
 				dmap,
 				tpBind,
-				allowDataArg,
 				alCons(alCons(alSym("eff"), alTail(er)), acc),
 			)
 		}
 	} else {
-		a := alHead(args)
-		k := func() any {
-			if (alTruthy(allowDataArg) && symbolp(a) && (!(tpBind == nil)) && alHas(tpBind, a)) {
-				return alGet(tpBind, a)
-			} else if (alTruthy(allowDataArg) && (!(xanT12FtyRef(a) == nil))) {
-				bk := xanTypeKindIn(alHead(alTail(a)), smap, dmap, tpBind, nil)
-				ref := xanT12FtyRef(a)
-				if (bk == nil) {
-					return nil
-				} else {
-					return xanT12RefKMake(bk, alAt(ref, 0), alAt(ref, 1))
-				}
-			} else if (alTruthy(allowDataArg) && alTruthy(xanT12ClosedSymsetTypeP(a))) {
-				return xanT12SymsetKind(xanT12ClosedSymsetNames(a))
-			} else {
-				return xanTypeKindIn(a, smap, dmap, tpBind, true)
-			}
-		}()
+		k := xanTypeKindIn(alHead(args), smap, dmap, tpBind, true)
 		if (k == nil) {
 			return alCons(nil, nil)
 		} else {
@@ -1161,7 +1093,6 @@ func xanTypeKindArgsIn(args any, flags any, smap any, dmap any, tpBind any, allo
 				smap,
 				dmap,
 				tpBind,
-				allowDataArg,
 				alCons(k, acc),
 			)
 		}
@@ -1363,8 +1294,6 @@ func xanKindHasAnyP(k any) any {
 					return xanKindHasAnyP(alTail(alTail(alTail(k))))
 				},
 			)
-		} else if alEq(tag, alSym("ref")) {
-			return xanKindHasAnyP(alHead(alTail(k)))
 		} else if (alEq(tag, alSym("struct")) || alEq(tag, alSym("data"))) {
 			return xanKindHasAnyListP(alTail(alTail(k)))
 		} else {
@@ -1659,7 +1588,7 @@ func xanCollectTypeArities(forms any, tmap any, amap any, anames any, seenLow an
 							(_tc(xanCheckTypeDecl(tn, tps, tlow, tmap, seenLow, alCat(alStr(hd), " ", alStr(tn)))))(),
 							xanCollectTypeArities(
 								alTail(forms),
-								alPut(tmap, tn, func() any { if alEq(hd, alSym("data")) { return xanTmapEntryData(tps) }; return xanTmapEntry(tps) }()),
+								alPut(tmap, tn, xanTmapEntry(tps)),
 								amap,
 								anames,
 								alPut(seenLow, tlow, true),
@@ -2101,8 +2030,6 @@ func xanTylenFreeLoop(stk any, tpSet any) any {
 		rem := alTail(stk)
 		if (!pairp(e)) {
 			return xanTylenFreeLoop(rem, tpSet)
-		} else if (alEq(alHead(e), alSym("__xan_ref")) && pairp(alTail(e))) {
-			return xanTylenFreeLoop(alCons(alHead(alTail(e)), rem), tpSet)
 		} else if alTruthy(xanTylenIndexedP(e, tpSet)) {
 			return nil
 		} else {
@@ -2140,8 +2067,6 @@ func xanTylenUnmodelledLoop(stk any, tpSet any) any {
 		rem := alTail(stk)
 		if (!pairp(e)) {
 			return xanTylenUnmodelledLoop(rem, tpSet)
-		} else if (alEq(alHead(e), alSym("__xan_ref")) && pairp(alTail(e))) {
-			return xanTylenUnmodelledLoop(alCons(alHead(alTail(e)), rem), tpSet)
 		} else if alTruthy(xanTylenUnmodelledP(e, tpSet)) {
 			return true
 		} else {
@@ -2189,7 +2114,7 @@ func xanResolveTypeExprIn(ty any, tmap any, normAmap any, tpSet any, epSet any, 
 		return alCons(nil, alCat("Invalid type in ", ctx, ": ", alStr(ty)))
 	} else {
 		return xanLetOk(
-			(_rf(xanT12CheckRefinePosIn(ty, tmap, normAmap, tpSet, ctx, allowLen)))(exp(xanT12ExpandType(ty, tmap, normAmap, tpSet, allowLen))),
+			(_rf(xanT12CheckRefinePos(ty, normAmap, ctx, allowLen)))(exp(xanExpandType(ty, normAmap, tpSet))),
 			func() any { if (!(alTruthy(xanTypeExprExpandedP(exp, tmap, tpSet, epSet, nil)))) { return alCons(nil, alCat("Invalid expanded type in ", ctx, ": ", alStr(exp))) }; return xanCheckTylenExp(exp, ctx, allowLen, tpSet) }(),
 		)
 	}
@@ -2212,7 +2137,7 @@ func xanResolveRetTypeExprIn(ty any, tmap any, normAmap any, tpSet any, epSet an
 		return alCons(nil, alCat("Invalid return type in ", ctx, ": ", alStr(ty)))
 	} else {
 		return xanLetOk(
-			(_rf(xanT12CheckRefinePosIn(ty, tmap, normAmap, tpSet, ctx, allowLen)))(exp(xanT12ExpandType(ty, tmap, normAmap, tpSet, allowLen))),
+			(_rf(xanT12CheckRefinePos(ty, normAmap, ctx, allowLen)))(exp(xanExpandType(ty, normAmap, tpSet))),
 			func() any { if (!(alTruthy(xanTypeExprExpandedP(exp, tmap, tpSet, epSet, true)))) { return alCons(nil, alCat("Invalid expanded return type in ", ctx, ": ", alStr(exp))) }; return xanCheckTylenExp(exp, ctx, allowLen, tpSet) }(),
 		)
 	}
@@ -2984,8 +2909,8 @@ func xanParseDefun(f any, tmap any, normAmap any) any {
 									} else {
 										return xanLetOk(
 											(vlr(xanT12VlenSigFacts(pnames, ptypes, retTy, tps, alStr(nm))))(
-												rfp(xanT12RefineParamFactsIn(ps, normAmap, tpSet, alStr(nm), nil)),
-												rfr(xanT12RefineRetEnsIn(rawRetTy, normAmap, tpSet, alStr(nm))),
+												rfp(xanT12RefineParamFacts(ps, normAmap, alStr(nm), nil)),
+												rfr(xanT12RefineRetEns(rawRetTy, normAmap, alStr(nm))),
 											),
 											func() any {
 												rest2 := func() any { if alTruthy(hasCap) { return alTail(rest1) }; return rest1 }()

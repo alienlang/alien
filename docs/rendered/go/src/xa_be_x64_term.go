@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 106 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1881,7 +1881,8 @@ func xaBeX64AndTestInfo(prevIns any, lastIns any, useCntM any, locMap any, vmap 
 	}
 }
 
-// Returns 0 (not fusible), 1 (1-insn cmp/fcmp/ovf+br), or 2 (2-insn l.and + l.eq/ne 0 + br)
+// Returns 0 (not fusible), 1 (1-insn cmp/fcmp/ovf+br), 2 (2-insn l.and + l.eq/ne 0 + br) or 3 (2-insn inline TC-window
+// probe `call.rt rt_w1d_vec_writable|rt_w1d_in_nursery` + l.eq/ne 0 + br, `xa-be-x64-wr-test-info`).
 // When from-bjoin-p is true, tbref/fbref came from a bool-join block J (not exclusively this block),
 // so edge-arg substitution is disallowed and uc == 1 is required strictly.
 func xaBeX64FusibleBrKind(insts any, ni any, term any, useCntM any, airFn any, ctx any, fromBjoinP any) any {
@@ -1915,7 +1916,15 @@ func xaBeX64FusibleBrKind(insts any, ni any, term any, useCntM any, airFn any, c
 				lop0 := xaAirInstOp(lastIns)
 				lop := func() any { if stringp(lop0) { return lop0 }; return alStr(lop0) }()
 				ldsts := xaAirInstDsts(lastIns)
-				if (alTruthy(xaBeX64CmpOpP(lop)) || alEqual(lop, "l.fcmp")) {
+				if ((ni >= 2) &&
+					(alEqual(lop, "l.ne") || alEqual(lop, "l.eq")) &&
+					(!(alEqual(xaAirVOpArg1(tbref), xaAirVOpArg1(fbref)))) &&
+					pairp(ldsts) &&
+					(alTail(ldsts) == nil) &&
+					alEqual(xaAirVDstName(alHead(ldsts)), cname) &&
+					(!(xaBeX64WrTestInfo(xaAirVInstAt(insts, alWrap((ni - 2))), lastIns, useCntM) == nil))) {
+					return 3
+				} else if (alTruthy(xaBeX64CmpOpP(lop)) || alEqual(lop, "l.fcmp")) {
 					if (pairp(ldsts) && (alTail(ldsts) == nil) && alEqual(xaAirVDstName(alHead(ldsts)), cname)) {
 						if ((ni >= 2) &&
 							(!(xaBeX64AndTestInfo(
@@ -2067,6 +2076,106 @@ func xaBeX64LowerFusedAndBr(bid any, prevIns any, lastIns any, term any, nextBid
 		}
 	}()
 	return xaBeX64EmitCcBr(cc, bid, tbref, fbref, nextBid, airFn, ctx, st1)
+}
+
+// Recognize the inline TC-window probe `w = call.rt rt_w1d_vec_writable|rt_w1d_in_nursery(obj)` (single use) tested
+// by `l.ne w 0` / `l.eq w 0` (either operand order) as the last two instructions of a block, so its `br` lowers to
+// direct jumps (`xa-be-x64-lower-fused-wr-br`). Returns `(list vw-p eq-p obj-op)` or nil.
+func xaBeX64WrTestInfo(prevIns any, lastIns any, useCntM any) any {
+	lop0 := xaAirInstOp(lastIns)
+	lop := func() any { if stringp(lop0) { return lop0 }; return alStr(lop0) }()
+	pop0 := xaAirInstOp(prevIns)
+	pop := func() any { if stringp(pop0) { return pop0 }; return alStr(pop0) }()
+	if (!((alEqual(lop, "l.eq") || alEqual(lop, "l.ne")) && alEqual(pop, "call.rt"))) {
+		return nil
+	} else {
+		largs := xaAirInstArgs(lastIns)
+		la0 := nth(0, largs)
+		la1 := nth(1, largs)
+		wname := func() any {
+			if (alEq(xaAirVOpTag(la0), alSym("var")) &&
+				alEq(xaAirVOpTag(la1), alSym("imm-i")) &&
+				alEqual(xaAirVOpArg1(la1), 0)) {
+				return xaAirVOpArg1(la0)
+			} else if (alEq(xaAirVOpTag(la1), alSym("var")) &&
+				alEq(xaAirVOpTag(la0), alSym("imm-i")) &&
+				alEqual(xaAirVOpArg1(la0), 0)) {
+				return xaAirVOpArg1(la1)
+			} else {
+				return nil
+			}
+		}()
+		pargs := xaAirInstArgs(prevIns)
+		pdsts := xaAirInstDsts(prevIns)
+		rtn := xaAirVCalleeName(pargs)
+		if ((!(wname == nil)) &&
+			(xaListLen(largs) == 2) &&
+			(alEqual(rtn, "rt_w1d_vec_writable") || alEqual(rtn, "rt_w1d_in_nursery")) &&
+			(xaListLen(pargs) == 2) &&
+			pairp(pdsts) &&
+			(alTail(pdsts) == nil) &&
+			alEqual(xaAirVDstName(alHead(pdsts)), wname) &&
+			alEqual(xaBeX64UseCnt(useCntM, wname), 1)) {
+			return []any{alEqual(rtn, "rt_w1d_vec_writable"), alEqual(lop, "l.eq"), nth(1, pargs)}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Lower a fused TC-window probe + `l.eq`/`l.ne 0` + `br` (fusible kind 3) as direct jumps: the probe's miss edge
+// (an out-of-line copy stub when the edge carries block arguments) and its writable edge (copies inline after the hot
+// nursery window), so neither the probe's 0/1 result nor the b1 compare is materialized.
+func xaBeX64LowerFusedWrBr(bid any, prevIns any, lastIns any, term any, nextBid any, airFn any, ctx any, st any) any {
+	targs := xaAirTermArgs(term)
+	cname := xaAirVOpArg1(alHead(targs))
+	tbref0 := xaBeX64BrefSubst(cname, 1, nth(1, targs))
+	fbref0 := xaBeX64BrefSubst(cname, 0, nth(2, targs))
+	info := xaBeX64WrTestInfo(prevIns, lastIns, alAt(ctx, 8))
+	eqP := nth(1, info)
+	bjoinM := alAt(ctx, 9)
+	wbref1 := func() any { if alTruthy(eqP) { return fbref0 }; return tbref0 }()
+	nbref1 := func() any { if alTruthy(eqP) { return tbref0 }; return fbref0 }()
+	wbref := func() any { if (bjoinM == nil) { return wbref1 }; return xaBeX64ResolveBref(wbref1, bjoinM, 6) }()
+	nbref := func() any { if (bjoinM == nil) { return nbref1 }; return xaBeX64ResolveBref(nbref1, bjoinM, 6) }()
+	wbid := alGet(alAt(ctx, 7), xaAirVOpArg1(wbref))
+	nbid := alGet(alAt(ctx, 7), xaAirVOpArg1(nbref))
+	wlbl := xaBeX64BlockLabel(alAt(ctx, 6), wbid)
+	nlbl := xaBeX64BlockLabel(alAt(ctx, 6), nbid)
+	wmovs := xaBeX64BrefEdgeMovs(wbref, airFn, ctx)
+	nmovs := xaBeX64BrefEdgeMovs(nbref, airFn, ctx)
+	wecP := alOr(xaBeX64EdgeHasConstP(xaAirVOpArg2(wbref)), func() any { return pairp(wmovs) })
+	necP := alOr(xaBeX64EdgeHasConstP(xaAirVOpArg2(nbref)), func() any { return pairp(nmovs) })
+	nr := func() any { if alTruthy(necP) { return xaBeX64NewLbl(".Lvwn_", st) }; return alCons(nlbl, st) }()
+	st1 := func() any { if alTruthy(necP) { return xaBeX64EmitColdEdgeStub(alHead(nr), nmovs, nbref, nlbl, airFn, ctx, alTail(nr)) }; return alTail(nr) }()
+	wr := func() any { if alTruthy(wecP) { return xaBeX64NewLbl(".Lvww_", st1) }; return alCons(wlbl, st1) }()
+	wNextP := ((!(nextBid == nil)) && (wbid == nextBid))
+	st2 := xaBeX64EmitWrProbeBr(
+		nth(0, info),
+		nth(2, info),
+		alHead(wr),
+		alHead(nr),
+		alOr(wecP, func() any { return wNextP }),
+		alAt(ctx, 2),
+		alAt(ctx, 3),
+		alAt(ctx, 4),
+		alAt(ctx, 1),
+		alTail(wr),
+	)
+	if alTruthy(wecP) {
+		st3 := func() any {
+			__th_1 := st2
+			__th_2 := xaBeX64Emit([]any{0, alHead(wr)}, __th_1)
+			return xaBeX64EmitEdgeCopiesMovs(wmovs, wbref, airFn, ctx, __th_2)
+		}()
+		if alTruthy(wNextP) {
+			return st3
+		} else {
+			return xaBeX64Emit([]any{7, wlbl}, st3)
+		}
+	} else {
+		return st2
+	}
 }
 
 // Lower a fused compare/fcmp/ovf + `br` pair directly from RFLAGS without materializing a b1 boolean.
@@ -3034,8 +3143,11 @@ func xaBeX64LowerBlkInsts(insts any, i any, n any, bstart any, airFn any, ctx an
 		hasNext := (alWrap((i + 1)) < n)
 		ins1 := func() any { if alTruthy(hasNext) { return xaAirVInstAt(insts, alWrap((i + 1))) }; return nil }()
 		vfused := func() any { if (alTruthy(hasNext) && (c0 == 118)) { return xaBeX64TryVloadWiden(ins, ins1, ctx, st) }; return nil }()
+		rot := func() any { if ((c0 == 108) && (c2 == 115)) { return xaBeX64TryRotate(insts, i, n, airFn, ctx, st) }; return nil }()
 		lek := func() any { if (alTruthy(hasNext) && (c0 == 108) && (c2 == 108)) { return xaBeX64FusibleLoadExtKind(ins, ins1, alAt(ctx, 8)) }; return nil }()
-		if (!(vfused == nil)) {
+		if (!(rot == nil)) {
+			return xaBeX64LowerBlkInsts(insts, alWrap((i + 3)), n, bstart, airFn, ctx, rot)
+		} else if (!(vfused == nil)) {
 			return xaBeX64LowerBlkInsts(insts, alWrap((i + 2)), n, bstart, airFn, ctx, vfused)
 		} else if (!(lek == nil)) {
 			zd0 := alHead(xaAirInstDsts(ins1))
@@ -3145,6 +3257,35 @@ func xaBeX64LowerBlkInsts(insts any, i any, n any, bstart any, airFn any, ctx an
 				}
 			}
 		}
+	}
+}
+
+// Lower the 64-bit rotate idiom at index i (`xa-air-rotl-match`, both shift halves used only by the combine) as
+// one `ror r64, 64-k` in the destination's register (r11 when it is spilled). Returns the new state, or nil. The
+// rotate writes d two instructions early, which is safe: only x and the dead halves end their lives in the window.
+func xaBeX64TryRotate(insts any, i any, n any, airFn any, ctx any, st any) any {
+	m := xaAirRotlMatch(insts, i, n, xaAirFnValtbl(airFn))
+	if ((m == nil) ||
+		(!(alEqual(xaBeX64UseCnt(alAt(ctx, 8), nth(3, m)), 1))) ||
+		(!(alEqual(xaBeX64UseCnt(alAt(ctx, 8), nth(4, m)), 1)))) {
+		return nil
+	} else {
+		dXloc := xaBeX64VregLoc(nth(2, m), alAt(ctx, 2), alAt(ctx, 3), alAt(ctx, 4))
+		dg := xaBeX64OpGprId(dXloc)
+		rd := func() any { if (dg >= 0) { return dg }; return 11 }()
+		__th_1 := st
+		__th_2 := xaBeX64LoadOpGpr(
+			[]any{alSym("var"), alHead(m)},
+			rd,
+			alAt(ctx, 2),
+			alAt(ctx, 3),
+			alAt(ctx, 4),
+			nil,
+			alAt(ctx, 1),
+			__th_1,
+		)
+		__th_3 := xaBeX64Emit([]any{183, rd, alWrap((64 - nth(1, m)))}, __th_2)
+		return xaBeX64StoreGpr(dXloc, rd, __th_3)
 	}
 }
 
@@ -3425,7 +3566,7 @@ func xaBeX64LowerBlksLoop(ord any, airFn any, ctx any, st any) any {
 		fromBjoinP := (!(alEq(term, origTerm)))
 		fkind := xaBeX64FusibleBrKind(insts, ni, term, alAt(ctx, 8), airFn, ctx, fromBjoinP)
 		emitN := func() any {
-			if (fkind == 2) {
+			if ((fkind == 2) || (fkind == 3)) {
 				return alWrap((ni - 2))
 			} else if (fkind == 1) {
 				return alWrap((ni - 1))
@@ -3435,7 +3576,18 @@ func xaBeX64LowerBlksLoop(ord any, airFn any, ctx any, st any) any {
 		}()
 		st2 := xaBeX64LowerBlkInsts(insts, 0, emitN, bstart, airFn, ctx, st1)
 		st3 := func() any {
-			if (fkind == 2) {
+			if (fkind == 3) {
+				return xaBeX64LowerFusedWrBr(
+					bid,
+					xaAirVInstAt(insts, alWrap((ni - 2))),
+					xaAirVInstAt(insts, alWrap((ni - 1))),
+					term,
+					nextBid,
+					airFn,
+					ctx,
+					st2,
+				)
+			} else if (fkind == 2) {
 				return xaBeX64LowerFusedAndBr(
 					bid,
 					xaAirVInstAt(insts, alWrap((ni - 2))),
@@ -3546,8 +3698,8 @@ func xaBeX64ChkOneInst(ins any, idx any, errs any) any {
 		op := alHead(ins)
 		if (!numberp(op)) {
 			return alCons(alCat("non-integer opcode at #", alStr(idx)), errs)
-		} else if ((op < 0) || (op > 181) || (op == 146) || (op == 147) || (op == 149)) {
-			return alCons(alCat("opcode out of range 0..181 at #", alStr(idx)), errs)
+		} else if ((op < 0) || (op > 183) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
+			return alCons(alCat("opcode out of range 0..183 at #", alStr(idx)), errs)
 		} else if ((op == 177) || (op == 178)) {
 			if alTruthy(xaBeX64ChkRegP(nth(1, ins))) {
 				return errs
@@ -3586,7 +3738,7 @@ func xaBeX64ChkOneInst(ins any, idx any, errs any) any {
 			} else {
 				return alCons(alCat("invalid reg-imm32 operand at #", alStr(idx)), errs)
 			}
-		} else if ((op == 34) || (op == 35) || (op == 36) || (op == 137)) {
+		} else if ((op == 34) || (op == 35) || (op == 36) || (op == 137) || (op == 183)) {
 			if (alTruthy(xaBeX64ChkRegP(nth(1, ins))) &&
 				numberp(nth(2, ins)) &&
 				(nth(2, ins) >= 0) &&

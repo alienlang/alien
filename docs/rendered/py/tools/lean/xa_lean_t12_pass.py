@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 100 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 97 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -391,9 +391,10 @@ def xal_t12_rw_field_type(ty: Any, amap: dict[Any, Any], tmap: Any) -> list[Any]
     else:
         return [sym("ok"), ty, None, None]
 
-# Rewrites fields for constructor checks, retaining their proofs only in the ADT model.
+# Rewrites a field specification list, returning the rewritten fields, the accessor-keyed
+# invariant entries and the constructor-argument-indexed entries.
 # local
-def xal_t12_rw_fields(fs: Any, idx: int, accfn: Callable[[Any], Any], amap: dict[Any, Any], tmap: Any, adt: bool, facc: list[Any], iacc: list[Any], cacc: list[Any]) -> tuple[bool, Any]:
+def xal_t12_rw_fields(fs: Any, idx: int, accfn: Callable[[Any], Any], amap: dict[Any, Any], tmap: Any, facc: list[Any], iacc: list[Any], cacc: list[Any]) -> tuple[bool, Any]:
     if (not pairp(fs)):
         return cons(True, [reverse(facc), reverse(iacc), reverse(cacc)])
     else:
@@ -403,22 +404,18 @@ def xal_t12_rw_fields(fs: Any, idx: int, accfn: Callable[[Any], Any], amap: dict
             al_num_eq(xal_proper_list_len(fld), 2) and
             symbolp(head(fld)) and
             (not (head(fld) is None)))):
-            return xal_t12_rw_fields(tail(fs), al_wrap((idx + 1)), accfn, amap, tmap, adt, cons(fld, facc), iacc, cacc)
+            return xal_t12_rw_fields(tail(fs), al_wrap((idx + 1)), accfn, amap, tmap, cons(fld, facc), iacc, cacc)
         else:
             r = xal_t12_rw_field_type(head(tail(fld)), amap, tmap)
             if (al_at(r, 0) is None):
                 return xal_t12_err(al_at(r, 1))
             elif (al_at(r, 2) is None):
-                return xal_t12_rw_fields(tail(fs), al_wrap((idx + 1)), accfn, amap, tmap, adt, cons(fld, facc), iacc, cacc)
+                return xal_t12_rw_fields(tail(fs), al_wrap((idx + 1)), accfn, amap, tmap, cons(fld, facc), iacc, cacc)
             else:
-                base = al_at(r, 1)
-                binder = al_at(r, 2)
-                preds = al_at(r, 3)
-                ty = (xal_t14_ref_type(base, binder, preds) if al_truthy(adt) else base)
-                nf = [head(fld), ty]
-                ent = cons(accfn(head(fld)), cons(binder, preds))
-                cent = cons(idx, cons(binder, preds))
-                return xal_t12_rw_fields(tail(fs), al_wrap((idx + 1)), accfn, amap, tmap, adt, cons(nf, facc), cons(ent, iacc), cons(cent, cacc))
+                nf = [head(fld), al_at(r, 1)]
+                ent = cons(accfn(head(fld)), cons(al_at(r, 2), al_at(r, 3)))
+                cent = cons(idx, cons(al_at(r, 2), al_at(r, 3)))
+                return xal_t12_rw_fields(tail(fs), al_wrap((idx + 1)), accfn, amap, tmap, cons(nf, facc), cons(ent, iacc), cons(cent, cacc))
 
 # Rewrites a `struct` declaration, recording its accessor invariants (for parameter and return
 # positions) and its constructor and `-with-` obligations.
@@ -430,7 +427,7 @@ def xal_t12_rw_struct(f: Any, amap: dict[Any, Any], tmap: Any, srefs: dict[Any, 
     else:
         sn = al_at(hdr, 0)
         fields = xal_defstruct_raw_fields_with(tail(tail(f)), tmap, al_at(hdr, 2))
-        r = xal_t12_rw_fields(fields, 0, (lambda fn: xal_struct_op_sym_get(sn, fn)), xal_t12_amap_minus_tparams(amap, al_at(hdr, 1)), tmap, None, None, None, None)
+        r = xal_t12_rw_fields(fields, 0, (lambda fn: xal_struct_op_sym_get(sn, fn)), amap, tmap, None, None, None)
         if (head(r) is None):
             return r
         else:
@@ -455,17 +452,6 @@ def xal_t12_rw_struct(f: Any, amap: dict[Any, Any], tmap: Any, srefs: dict[Any, 
                     ]
                 )
 
-# A declaration's own type parameters shadow same-named aliases inside its fields, as in the compiler: `a` in
-# `(data (G a) (Mk (v a)))` is the parameter even when `(type a ...)` declares a refinement.
-# local
-def xal_t12_amap_minus_tparams(amap: dict[Any, Any], tps: Any) -> dict[Any, Any]:
-    if (not pairp(tps)):
-        return amap
-    elif (symbolp(head(tps)) and (head(tps) in amap)):
-        return xal_t12_amap_minus_tparams(map_del(amap, head(tps)), tail(tps))
-    else:
-        return xal_t12_amap_minus_tparams(amap, tail(tps))
-
 # Registers the `-with-<field>` obligation of every refined field: the setter takes the record
 # first, so the checked argument sits at index 1.
 # local
@@ -486,7 +472,7 @@ def xal_t12_rw_variant(v: Any, amap: dict[Any, Any], tmap: Any, crefs: dict[Any,
         return cons(True, cons(cons(v, acc), crefs))
     else:
         vn = head(v)
-        r = xal_t12_rw_fields(tail(v), 0, (lambda fn: xal_sym_perm((str(vn) + "-" + str(fn)))), amap, tmap, True, None, None, None)
+        r = xal_t12_rw_fields(tail(v), 0, (lambda fn: xal_sym_perm((str(vn) + "-" + str(fn)))), amap, tmap, None, None, None)
         if (head(r) is None):
             return r
         else:
@@ -511,8 +497,7 @@ def xal_t12_rw_variants(vs: Any, amap: dict[Any, Any], tmap: Any, crefs: dict[An
 # The original form is kept untouched when no variant field carried a Wave-T12 annotation.
 # local
 def xal_t12_rw_data(f: Any, amap: dict[Any, Any], tmap: Any, crefs: dict[Any, Any]) -> tuple[bool, Any]:
-    hdr = (xal_parse_type_header(head(tail(f))) if pairp(tail(f)) else None)
-    r = xal_t12_rw_variants(tail(tail(f)), xal_t12_amap_minus_tparams(amap, (None if (hdr is None) else al_at(hdr, 1))), tmap, crefs, None)
+    r = xal_t12_rw_variants(tail(tail(f)), amap, tmap, crefs, None)
     if (head(r) is None):
         return r
     elif al_equal(tail(tail(r)), crefs):
@@ -1493,11 +1478,7 @@ def xal_t12_pass_defuns(forms: Any, amap: dict[Any, Any], tmap: Any, srefs: dict
             symbolp(head(tail(f))) and
             (head(tail(f)) in amap) and
             al_eq(head(amap.get(head(tail(f)))), sym("refine"))):
-            r = xal_t12_rw_field_type(head(tail(f)), amap, tmap)
-            if (al_at(r, 0) is None):
-                return xal_t12_err(al_at(r, 1))
-            else:
-                return xal_t12_pass_defuns(tail(forms), amap, tmap, srefs, crefs, decls, lvsigs, cons([sym("type"), head(tail(f)), xal_t14_ref_type(al_at(r, 1), al_at(r, 2), al_at(r, 3))], acc))
+            return xal_t12_pass_defuns(tail(forms), amap, tmap, srefs, crefs, decls, lvsigs, acc)
         elif al_truthy(xal_t12_defun_form_p(f)):
             r = xal_t12_rw_defun(f, amap, tmap, srefs, crefs, decls, lvsigs)
             if (head(r) is None):
@@ -1772,27 +1753,4 @@ def xal_t12_check_binders(forms: Any, tmap: Any, blocked: dict[Any, bool]) -> st
             return xal_t12_check_binders(tail(forms), tmap, blocked)
         else:
             return msg
-
-# Constructor, struct maker and `-with-` updater names whose arguments carry a Wave-T12 field obligation, keyed for
-# the Wave-T14-1 fail-closed scan of code the Lean model never extracts. Malformed declarations yield an empty set;
-# the main pass reports them.
-def xal_t12_ctor_ref_names(forms: Any) -> dict[Any, bool]:
-    tmap = xal_t12_add_alias_names(forms, xal_collect_type_names_loop(forms, {}))
-    ar = xal_t12_collect_aliases(forms, tmap, {})
-    if (head(ar) is None):
-        return {}
-    else:
-        d1 = xal_t12_pass_decls(forms, xal_t12_forward_aliases(forms, tail(ar), 8), tmap, None, {}, {})
-        if (head(d1) is None):
-            return {}
-        else:
-            return xal_t12_keys_set(map_keys(al_at(tail(d1), 2)), {})
-
-# Folds a key list into a name set.
-# local
-def xal_t12_keys_set(ks: list[Any], acc: dict[Any, bool]) -> dict[Any, bool]:
-    if (ks is None):
-        return acc
-    else:
-        return xal_t12_keys_set(tail(ks), map_put(acc, head(ks), True))
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 121 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 120 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1006,27 +1006,22 @@ def xao_cenv_has_non_int_ctx_p(ks, cenv: XaoSymIntMap, rawtbl: XaoRawTable, shad
 def xao_cenv_has_non_int_p(ks, cenv: XaoSymIntMap, rawtbl: XaoRawTable, shadow: XaoShadowSet, int_vars: XaoSymAnyMap) -> bool:
     return xao_cenv_has_non_int_ctx_p(ks, cenv, rawtbl, shadow, int_vars, None)
 
-# Return true if any concretized e-match variable mentions an `int`- or `num`-typed value under `shadow` and `tctx`.
-def xao_cenv_has_nonfix_typed_ctx_p(ks, cenv: XaoSymIntMap, rawtbl: XaoRawTable, shadow: XaoShadowSet, int_vars: XaoSymAnyMap, tctx) -> bool:
+# Return true if any concretized e-match variable mentions an `int`- or `num`-typed value.
+def xao_cenv_has_nonfix_typed_p(ks, cenv: XaoSymIntMap, rawtbl: XaoRawTable, int_vars: XaoSymAnyMap) -> bool:
     if (ks is None):
         return None
     else:
         nd = rawtbl.get(cenv.get(head(ks)))
-        if ((not (nd is None)) and
-            al_truthy(xao_expr_has_nonfix_typed_ctx_p(xao_nd_expr(nd), shadow, int_vars, tctx))):
+        if ((not (nd is None)) and al_truthy(xao_expr_has_nonfix_typed_p(xao_nd_expr(nd), int_vars))):
             return True
         else:
-            return xao_cenv_has_nonfix_typed_ctx_p(tail(ks), cenv, rawtbl, shadow, int_vars, tctx)
-
-# Return true if any concretized e-match variable mentions an `int`- or `num`-typed value.
-def xao_cenv_has_nonfix_typed_p(ks, cenv: XaoSymIntMap, rawtbl: XaoRawTable, int_vars: XaoSymAnyMap) -> bool:
-    return xao_cenv_has_nonfix_typed_ctx_p(ks, cenv, rawtbl, {}, int_vars, None)
+            return xao_cenv_has_nonfix_typed_p(tail(ks), cenv, rawtbl, int_vars)
 
 # E-graph form of xao-law-type-ok-k-ctx-p on the match's concrete expressions under `tctx`, with the same
 # fail-closed T11 exact-int gate in front of the i64 guard.
 def xao_match_type_ok_ctx_p(rname, repl, cenv: XaoSymIntMap, rawtbl: XaoRawTable, shadow: XaoShadowSet, int_vars: XaoSymAnyMap, k, tctx) -> bool:
     if ((not al_truthy(xao_exact_int_safe_law_p(rname))) and
-        al_truthy(xao_cenv_has_nonfix_typed_ctx_p(map_keys(cenv), cenv, rawtbl, shadow, int_vars, tctx))):
+        al_truthy(xao_cenv_has_nonfix_typed_p(map_keys(cenv), cenv, rawtbl, int_vars))):
         return None
     elif (al_truthy(xao_i64_law_p(rname)) and
         al_truthy(xao_cenv_has_non_int_ctx_p(map_keys(cenv), cenv, rawtbl, shadow, int_vars, tctx))):

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 189 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 187 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2397,20 +2397,10 @@ export function xanTmapEntry(tps: unknown): unknown {
   }
 }
 
-/**
- * Encode a declared `data` type's arity and effect flags with a `'data` tag so type resolution can distinguish
- * generic ADTs from structs, containers and type aliases before `dmap` is built.
- */
-export function xanTmapEntryData(tps: unknown): unknown {
-  return [sym("data"), xanProperListLen(tps), xanTparamEpflags(tps)];
-}
-
-/** Read the declared arity of a type name whose tmap entry may be a bare count, a pair, or a tagged data vector. */
+/** Read the declared arity of a type name whose tmap entry may be a bare count or a (count . effect-flags) pair. */
 export function xanTmapArity(tmap: unknown, tn: unknown): unknown {
   const v = tmap.get(tn);
-  if (vecp(v)) {
-    return al_at(v, 1n);
-  } else if (pairp(v)) {
+  if (pairp(v)) {
     return head(v);
   } else {
     return v;
@@ -2420,21 +2410,11 @@ export function xanTmapArity(tmap: unknown, tn: unknown): unknown {
 /** Read the positional effect-binder flags of a declared type name, or nil when it binds only value parameters. */
 export function xanTmapEpflags(tmap: unknown, tn: unknown): unknown {
   const v = tmap.get(tn);
-  if (vecp(v)) {
-    return al_at(v, 2n);
-  } else if (pairp(v)) {
+  if (pairp(v)) {
     return tail(v);
   } else {
     return null;
   }
-}
-
-/** True when `tn` is registered in `tmap` as a declared `data` (ADT) type. */
-export function xanTmapDataP(tmap: unknown, tn: unknown): unknown {
-  return (
-    al_bool((!(tmap === null))) &&
-    (al_bool(tmap.has(tn)) && (vecp(tmap.get(tn)) && al_eq(al_at(tmap.get(tn), 0n), sym("data"))))
-  );
 }
 
 /**

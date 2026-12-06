@@ -458,12 +458,6 @@
 ;; Unifies one generic type expression against an inferred argument kind, extending or checking `tp-env`.
 (def xal-unify-type-term (ft arg-k tps tp-env smap dmap)
   (cond
-    ((xal-t14-ref-type-p ft)
-     (let ((rk (xal-t14-ref-kind ft tp-env smap dmap)))
-       (cond
-         ((null rk) (xal-unify-type-term (cadr ft) arg-k tps tp-env smap dmap))
-         ((xal-kind-boundary-ok-p arg-k (xal-t14-value-kind rk) t) (cons t tp-env))
-         (t (cons nil nil)))))
     ((and (symbolp ft) (not (null (member ft tps))))
      (if (has tp-env ft)
        (if (equal (get tp-env ft) arg-k) (cons t tp-env) (cons nil nil))
@@ -511,9 +505,6 @@
     ((or (null args) (null ftypes)) (cons nil nil))
     (t
      (let* ((ft (car ftypes))
-            (ref (if (xal-t14-ref-type-p ft)
-                   (xal-t14-ref-kind ft tp-env (xal-tenv-smap tenv) (xal-tenv-dmap tenv))
-                   nil))
             (ek
               (if (and (symbolp ft) (member ft tps) (has tp-env ft))
                 (get tp-env ft)
@@ -523,7 +514,7 @@
          (cons nil nil)
          (xal-let-ok-or xal-fail-cons
              ((ur (xal-unify-type-term ft (xal-strip-utd (car ar)) tps tp-env (xal-tenv-smap tenv) (xal-tenv-dmap tenv))))
-           (xal-typed-infer-ctor-args (cdr args) (cdr ftypes) tps ur vt tsigs tenv (cons (xal-t14-pack ref (cdr ar)) astrs))))))))
+           (xal-typed-infer-ctor-args (cdr args) (cdr ftypes) tps ur vt tsigs tenv (cons (cdr ar) astrs))))))))
 
 ;; Type-checks constructor arguments inside contract terms while unifying generic type parameters (by shape).
 (def xal-contract-infer-ctor-args (args ftypes tps tp-env vt tsigs tenv astrs)
@@ -532,9 +523,6 @@
     ((or (null args) (null ftypes)) (cons nil nil))
     (t
      (let* ((ft (car ftypes))
-            (ref (if (xal-t14-ref-type-p ft)
-                   (xal-t14-ref-kind ft tp-env (xal-tenv-smap tenv) (xal-tenv-dmap tenv))
-                   nil))
             (ek
               (if (and (symbolp ft) (member ft tps) (has tp-env ft))
                 (get tp-env ft)
@@ -544,7 +532,7 @@
          (cons nil nil)
          (xal-let-ok-or xal-fail-cons
              ((ur (xal-unify-type-term ft (xal-strip-utd (car ar)) tps tp-env (xal-tenv-smap tenv) (xal-tenv-dmap tenv))))
-           (xal-contract-infer-ctor-args (cdr args) (cdr ftypes) tps ur vt tsigs tenv (cons (xal-t14-pack ref (cdr ar)) astrs))))))))
+           (xal-contract-infer-ctor-args (cdr args) (cdr ftypes) tps ur vt tsigs tenv (cons (cdr ar) astrs))))))))
 
 ;; PROOF-1: the runtime never checks `bool` guards, so a bool-typed input (param, struct field,
 ;; data payload, list element) can hold ANY value; only its truthiness is meaningful.  Such values
@@ -755,12 +743,10 @@
     ((and (null args) (null param-kinds)) (cons t (reverse acc)))
     ((or (null args) (null param-kinds)) (cons nil nil))
     (t
-     (let* ((storage (car param-kinds))
-            (base (xal-t14-value-kind storage))
-            (r (xal-typed-expr (car args) vt tsigs tenv nil base)))
-       (if (or (null r) (not (xal-kind-boundary-ok-p (car r) base t)))
+     (let ((r (xal-typed-expr (car args) vt tsigs tenv nil (car param-kinds))))
+       (if (or (null r) (not (xal-kind-boundary-ok-p (car r) (car param-kinds) t)))
          (cons nil nil)
-         (xal-typed-call-args (cdr args) (cdr param-kinds) vt tsigs tenv (cons (xal-t14-pack storage (cdr r)) acc)))))))
+         (xal-typed-call-args (cdr args) (cdr param-kinds) vt tsigs tenv (cons (cdr r) acc)))))))
 
 ;; Collects the set of symbols bound by a parallel `let` header so aliases do not capture shadowed names.
 (def xal-collect-let-bound-set (binds acc)
@@ -1202,7 +1188,8 @@
       (xal-filter-missing-unguarded (cdr seen) rem-ctors
         (if (has rem-ctors vn) acc (cons cl acc))))))
 
-;; Lowers constructor fields, opening proof-carrying payloads and leaving ordinary fields unvalidated.
+;; Translates constructor/struct pattern arguments into Lean patterns, parenthesizing nested applications. Field
+;; binders are unvalidated (utd): `match` never checks payload or struct-pattern field types.
 (def xal-typed-match-subpats (pats ftypes tp-env vt tenv acc)
   (cond
     ((and (null pats) (null ftypes)) (cons t (vec (reverse acc) vt)))
@@ -1210,9 +1197,9 @@
     (t
      (let* ((smap (xal-tenv-smap tenv))
             (dmap (xal-tenv-dmap tenv))
-            (fk (xal-field-type-kind-in (car ftypes) tp-env smap dmap)))
+            (fk (xal-utd-kind (xal-field-type-kind-in (car ftypes) tp-env smap dmap))))
        (xal-let-ok-or xal-fail-cons
-           ((pinfo (xal-t14-subpat (car pats) fk vt tenv)))
+           ((pinfo (xal-typed-match-pat (car pats) fk vt tenv nil nil)))
          (let* ((pstr (at pinfo 0))
                 (vt1 (at pinfo 1))
                 (seg (if (xal-str-contains-p pstr " ") (cat "(" pstr ")") pstr)))
