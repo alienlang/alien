@@ -314,7 +314,8 @@
           (cat (sub base-etag 0 (fx- n 1)) "-" enc "\"")
           (cat base-etag "-" enc)))))
 
-  ;; Parse an RFC 9110 single byte-range header ("bytes=S-E", "bytes=S-", "bytes=-N"); ignores multi-range or non-bytes.
+  ;; Parse an RFC 9110 single byte-range header ("bytes=S-E", "bytes=S-", "bytes=-N"); ignores multi-range, non-bytes,
+  ;; and a non-zero suffix-range of an empty body (satisfiable, yet inexpressible as a 206).
   (def static-parse-byte-range ((hdr str) (total i64)) -> ByteRange
     (let* ((t0 (wt/trim-ows hdr))
            (n (len t0)))
@@ -334,7 +335,10 @@
                      (let ((suf (wt/parse-nonneg-i64-strict e-str)))
                        (cond
                          ((null suf) (RangeIgnore))
-                         ((or (fx<= suf 0) (fx<= total 0)) (RangeUnsatisfiable))
+                         ((fx<= suf 0) (RangeUnsatisfiable))
+                         ;; RFC 9110 14.1.2: on an empty representation a non-zero suffix-range is satisfiable, but no
+                         ;; 206 Content-Range can express it, so Range is ignored (14.2): a full (empty) 200, never 416.
+                         ((fx<= total 0) (RangeIgnore))
                          (t (let ((st (if (fx>= suf total) 0 (fx- total suf))))
                               (RangeValid st (fx- total 1)))))))
                     ((fx= (len e-str) 0)

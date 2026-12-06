@@ -1,0 +1,37 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; sys-exec and proc-spawn reject argv strings over 16 MiB in total, NULs included (Opus-Rev1 R87, R86 MED-1). The
+;; ACR dirty-pool detach copies every string, so a list repeating one shared string (100000 x 2 KiB: 1.6 MB of cons
+;; cells) mapped and copied 195 MiB before execve failed with E2BIG, and a bigger one asked mmap for gigabytes. Every
+;; backend and alien-eval now raise the same error at the same entry before anything is copied; exactly 16 MiB still
+;; reaches execve (the kernel's E2BIG exits 127), an earlier bad entry keeps its own error, a later one loses to it.
+
+;; s repeated 2^k times, built by doubling.
+(def dbl (s k) (if (= k 0) s (dbl (cat s s) (- k 1))))
+
+;; n references to the one string s prepended to acc.
+(def rep (n s acc) (if (= n 0) acc (rep (- n 1) s (cons s acc))))
+
+;; sys-exec of argv with empty stdin under xa-try.
+(def try-exec (argv) (!exec !try) (xa-try (lambda () (sys-exec argv ""))))
+
+;; proc-spawn of argv, waited for, under xa-try.
+(def try-spawn (argv) (!exec !try) (xa-try (lambda () (proc-wait (proc-spawn argv)))))
+
+;; The limit boundary, a shared-string DAG, and the error order around the limit.
+(def main () (!exec !try)
+  (let* ((s4k (dbl "0123456789abcdef" 8))
+         (s4095 (sub s4k 0 4095))
+         (s2k (sub s4k 0 2048))
+         ;; "/bin/echo" and its NUL (10 B) + 4095 x 4096 B + the last string and its NUL: 16777216 B when it is 4085 B.
+         (at-limit (cons "/bin/echo" (rep 4095 s4095 (list (sub s4k 0 4085)))))
+         (over (cons "/bin/echo" (rep 4095 s4095 (list (sub s4k 0 4086)))))
+         (shared (cons "/bin/echo" (rep 100000 s2k nil))))
+    (list (try-exec at-limit)
+          (try-exec over)
+          (try-spawn over)
+          (try-exec shared)
+          (try-spawn shared)
+          (try-exec (cons "/bin/echo" (rep 4095 s4095 (list (sub s4k 0 4086) 42))))
+          (try-spawn (cons "/bin/echo" (rep 9000 s2k 5)))
+          (try-exec (cons "/bin/echo" (cons 42 (cdr shared))))
+          (try-spawn (cons "/bin/echo" (cons (cat "a" (bytes-byte 0)) (cdr shared)))))))

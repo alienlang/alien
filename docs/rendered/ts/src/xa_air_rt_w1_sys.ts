@@ -56,6 +56,8 @@ export function xaAirRtW1sData(): unknown {
       [sym("data"), "rt_d_w1s_rl_toolarge", "string", "read-line exceeded 16 MiB limit\n"],
       [sym("data"), "rt_d_w1s_proc_handle", "string", "proc: invalid or closed handle\n"],
       [sym("data"), "rt_d_w1s_proc_full", "string", "proc-spawn: process table full\n"],
+      [sym("data"), "rt_d_w1s_argv_big", "string", "sys-exec/proc-spawn: argv exceeds 1048576 entries\n"],
+      [sym("data"), "rt_d_w1s_argv_bytes", "string", "sys-exec/proc-spawn: argv exceeds 16777216 bytes\n"],
       [
         sym("data"),
         "rt_d_w1s_sexec_post",
@@ -1421,53 +1423,11 @@ function xaAirRtW1sProcRoutinesPart02(): unknown {
         [sym("progn"), [sym("call-void"), "rt_err_pair"], [sym("ret"), [null]]]
       ],
       [
-        sym("let"),
+        sym("let*"),
         [
-          [sym("av_buf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2064n]]],
-          [sym("cur"), sym("val"), sym("argv")],
-          [sym("argc"), sym("i64"), 0n]
+          [sym("av_stk"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2064n]]],
+          [sym("av_buf"), sym("i64"), [sym("call"), "rt_w1s_argv_build", sym("argv"), sym("av_stk")]]
         ],
-        [
-          sym("while"),
-          [sym("=="), [sym("and"), [sym("val->i64"), sym("cur")], 7n], 1n],
-          [
-            sym("if"),
-            [sym(">="), sym("argc"), 256n],
-            [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]
-          ],
-          [
-            sym("let"),
-            [
-              [
-                sym("elem"),
-                sym("val"),
-                [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("cur")], 1n]], 8n]
-              ]
-            ],
-            [sym("call-void"), "rt_w1s_str_check_no_nul", sym("elem")],
-            [
-              sym("storex"),
-              sym("i64"),
-              [sym("i64->ptr"), sym("av_buf")],
-              sym("argc"),
-              8n,
-              0n,
-              [sym("+"), [sym("-"), [sym("val->i64"), sym("elem")], 2n], 16n]
-            ],
-            [sym("set!"), sym("argc"), [sym("+"), sym("argc"), 1n]],
-            [
-              sym("set!"),
-              sym("cur"),
-              [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("cur")], 1n]], 16n]
-            ]
-          ]
-        ],
-        [
-          sym("if"),
-          [sym("!="), [sym("val->i64"), sym("cur")], 7n],
-          [sym("progn"), [sym("call-void"), "rt_err_pair"], [sym("ret"), [null]]]
-        ],
-        [sym("storex"), sym("i64"), [sym("i64->ptr"), sym("av_buf")], sym("argc"), 8n, 0n, 0n],
         [
           sym("let"),
           [

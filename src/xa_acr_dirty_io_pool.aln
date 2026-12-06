@@ -230,9 +230,11 @@
 ;; Emit argv detachment and buffer growth for sys-exec.
 (def- xa-acr-dio-pool-exec-buffers ()
   '(
-    ;; Validate and detach a proper list of 1..256 NUL-free strings into a single buffer
-    ;; holding char* argv[argc+1] followed by the NUL-terminated string bytes.
-    ;; Uses stack_buf (size 4096) when total size <= 4096, else mmap; returns (buf, mmap_cap).
+    ;; Validate and detach a proper list of 1..1048576 NUL-free strings into a single buffer holding char* argv[argc+1]
+    ;; followed by the NUL-terminated string bytes. More entries raise acr_d_dio_argv_big and strings over 16 MiB in
+    ;; total (NULs included) raise acr_d_dio_argv_bytes, at the same entry as the stock rt_w1s_argv_build, so a list
+    ;; repeating one shared string can never map and copy gigabytes. Uses stack_buf (size 4096) when total size
+    ;; <= 4096, else mmap (8 MiB of pointers plus 16 MiB of strings at most); returns (buf, mmap_cap).
     (routine "rt_acr_dio_detach_argv" ((argv val) (stack_buf i64)) -> (i64 i64)
       (if (!= (and (val->i64 argv) 7) 1)
         (progn (call-void "rt_err_pair") (ret 0 0)))
@@ -240,14 +242,16 @@
             (argc i64 0)
             (str_tot i64 0))
         (while (== (and (val->i64 cur) 7) 1)
-          (if (>= argc 256)
-            (progn (call-void "rt_prim_oob") (ret 0 0)))
+          (if (>= argc 1048576)
+            (progn (call-void "rt_fatal_str" (data "acr_d_dio_argv_big")) (ret 0 0)))
           (let ((elem val (load val (i64->ptr (- (val->i64 cur) 1)) 8)))
             (call-void "rt_w1s_str_check_no_nul" elem)
             (let ((slen i64 (load i64 (i64->ptr (- (val->i64 elem) 2)) 8)))
               (if (and (== argc 0) (>= slen 480))
                 (progn (call-void "rt_prim_oob") (ret 0 0)))
               (set! str_tot (+ (+ str_tot slen) 1))
+              (if (> str_tot 16777216)
+                (progn (call-void "rt_fatal_str" (data "acr_d_dio_argv_bytes")) (ret 0 0)))
               (set! argc (+ argc 1))
               (set! cur (load val (i64->ptr (- (val->i64 cur) 1)) 16)))))
         (if (!= (val->i64 cur) 7)

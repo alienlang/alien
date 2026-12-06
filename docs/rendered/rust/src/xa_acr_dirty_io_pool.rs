@@ -725,8 +725,12 @@ fn xa_acr_dio_pool_exec_buffers() -> Val {
                     vec![sym("=="), vec![sym("and"), vec![sym("val->i64"), sym("cur")], 7], 1],
                     vec![
                         sym("if"),
-                        vec![sym(">="), sym("argc"), 256],
-                        vec![sym("progn"), vec![sym("call-void"), "rt_prim_oob"], vec![sym("ret"), 0, 0]]
+                        vec![sym(">="), sym("argc"), 1048576],
+                        vec![
+                            sym("progn"),
+                            vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_dio_argv_big"]],
+                            vec![sym("ret"), 0, 0]
+                        ]
                     ],
                     vec![
                         sym("let"),
@@ -763,6 +767,15 @@ fn xa_acr_dio_pool_exec_buffers() -> Val {
                                 vec![sym("progn"), vec![sym("call-void"), "rt_prim_oob"], vec![sym("ret"), 0, 0]]
                             ],
                             vec![sym("set!"), sym("str_tot"), vec![sym("+"), vec![sym("+"), sym("str_tot"), sym("slen")], 1]],
+                            vec![
+                                sym("if"),
+                                vec![sym(">"), sym("str_tot"), 16777216],
+                                vec![
+                                    sym("progn"),
+                                    vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_dio_argv_bytes"]],
+                                    vec![sym("ret"), 0, 0]
+                                ]
+                            ],
                             vec![sym("set!"), sym("argc"), vec![sym("+"), sym("argc"), 1]],
                             vec![
                                 sym("set!"),

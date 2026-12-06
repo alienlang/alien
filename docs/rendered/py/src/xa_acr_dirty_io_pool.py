@@ -675,8 +675,12 @@ def xa_acr_dio_pool_exec_buffers():
                     [sym("=="), [sym("and"), [sym("val->i64"), sym("cur")], 7], 1],
                     [
                         sym("if"),
-                        [sym(">="), sym("argc"), 256],
-                        [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), 0, 0]]
+                        [sym(">="), sym("argc"), 1048576],
+                        [
+                            sym("progn"),
+                            [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_dio_argv_big"]],
+                            [sym("ret"), 0, 0]
+                        ]
                     ],
                     [
                         sym("let"),
@@ -703,6 +707,15 @@ def xa_acr_dio_pool_exec_buffers():
                                 [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), 0, 0]]
                             ],
                             [sym("set!"), sym("str_tot"), [sym("+"), [sym("+"), sym("str_tot"), sym("slen")], 1]],
+                            [
+                                sym("if"),
+                                [sym(">"), sym("str_tot"), 16777216],
+                                [
+                                    sym("progn"),
+                                    [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_dio_argv_bytes"]],
+                                    [sym("ret"), 0, 0]
+                                ]
+                            ],
                             [sym("set!"), sym("argc"), [sym("+"), sym("argc"), 1]],
                             [
                                 sym("set!"),

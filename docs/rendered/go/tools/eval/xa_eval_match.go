@@ -2833,22 +2833,17 @@ func init() {
 	xaeDefBCap(xaeBSysReaddir, "sys-readdir", BangfsRo, sysReaddir, str)
 }
 
-// Builtin handler for sys-exec validating a non-empty string argv list and string stdin before executing.
+// Builtin handler for sys-exec delegating stdin and argv validation to the host runtime so every error message
+// (Expected string, Expected pair, NUL byte, argv over 1048576 entries or 16 MiB) is byte-identical to the compiled
+// backends, which check stdin first; it also walks a long argv once instead of twice.
 // !caps: !exec
 func xaeBSysExec(args any, genv any) any {
 	xaeArity2(args, "sys-exec")
-	argv := alHead(args)
-	stdinS := xaeExpectStr(alHead(alTail(args)), "sys-exec")
-	if (!pairp(argv)) {
-		return xaeRaise("sys-exec expects non-empty argv list")
-	} else {
-		xaeCheckStrList(argv, "sys-exec")
-		return sysExec(argv, stdinS)
-	}
+	return sysExec(alHead(args), alHead(alTail(args)))
 }
 
 // Builtin handler for proc-spawn delegating argv validation to the host runtime so every error message (Expected pair,
-// Expected string, NUL byte, >256 args) is byte-identical to the compiled backends.
+// Expected string, NUL byte, argv over 1048576 entries or 16 MiB) is byte-identical to the compiled backends.
 // !caps: !exec
 func xaeBProcSpawn(args any, genv any) any {
 	return procSpawn(xaeArity1(args, "proc-spawn"))

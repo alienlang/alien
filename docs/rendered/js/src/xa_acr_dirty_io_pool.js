@@ -687,8 +687,12 @@ function xaAcrDioPoolExecBuffers() {
           [sym("=="), [sym("and"), [sym("val->i64"), sym("cur")], 7n], 1n],
           [
             sym("if"),
-            [sym(">="), sym("argc"), 256n],
-            [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), 0n, 0n]]
+            [sym(">="), sym("argc"), 1048576n],
+            [
+              sym("progn"),
+              [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_dio_argv_big"]],
+              [sym("ret"), 0n, 0n]
+            ]
           ],
           [
             sym("let"),
@@ -715,6 +719,15 @@ function xaAcrDioPoolExecBuffers() {
                 [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), 0n, 0n]]
               ],
               [sym("set!"), sym("str_tot"), [sym("+"), [sym("+"), sym("str_tot"), sym("slen")], 1n]],
+              [
+                sym("if"),
+                [sym(">"), sym("str_tot"), 16777216n],
+                [
+                  sym("progn"),
+                  [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_dio_argv_bytes"]],
+                  [sym("ret"), 0n, 0n]
+                ]
+              ],
               [sym("set!"), sym("argc"), [sym("+"), sym("argc"), 1n]],
               [
                 sym("set!"),
