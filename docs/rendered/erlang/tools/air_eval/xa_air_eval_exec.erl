@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 51 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 52 fns, 0 structs | 4 effectful]
 -module(alien_mod).
--export([xaire_call_rt/3, xaire_all_strs_p/1, xaire_deref_list/3, xaire_resolve_idx/3, xaire_eval_h_num_op/4, xaire_eval_h_fx_op/3, xaire_eval_h_cmp/5, xaire_eval_l_int2/4, xaire_host_tag5_subtag/1, xaire_host_load_shortcut/5, xaire_host_loadx_shortcut/6, xaire_eval_l_ovf/3, xaire_eval_l_cmp/3, xaire_eval_l_float/3, xaire_simd_lane_to_f64/2, xaire_simd_f64_to_lane/2, xaire_simd_lane_add/3, xaire_simd_lane_mul/3, xaire_simd_lane_fma/4, xaire_simd_lane_cmpeq/3, xaire_simd_lane_cmpgt/3, xaire_simd_map2/5, xaire_simd_or_loop/4, xaire_simd_widen_loop/5, xaire_simd_drop/2, xaire_simd_take/3, xaire_simd_map3/5, xaire_simd_bcast_loop/3, xaire_simd_load_loop/7, xaire_simd_store_loop/6, xaire_simd_movemask_loop/4, xaire_simd_vec_matches_mty_p/2, xaire_simd_reduce_op_ok_p/2, xaire_simd_reduce_loop/4, xaire_cpu_has_p/1, xaire_extract_mty_and_rest/2, xaire_cas_eq_p/3, xaire_eval_l_mem/2, xaire_alloc_fill_loop/5, xaire_eval_simd/2]).
+-export([xaire_call_rt/3, xaire_all_strs_p/1, xaire_deref_list/3, xaire_resolve_idx/3, xaire_eval_h_num_op/4, xaire_eval_h_fx_op/3, xaire_eval_h_cmp/5, xaire_eval_l_int2/4, xaire_host_tag5_subtag/1, xaire_host_load_shortcut/5, xaire_host_loadx_shortcut/6, xaire_eval_l_ovf/3, xaire_eval_l_cmp/3, xaire_eval_l_float/3, xaire_simd_lane_to_f64/2, xaire_simd_f64_to_lane/2, xaire_simd_lane_add/3, xaire_simd_lane_sub/3, xaire_simd_lane_mul/3, xaire_simd_lane_fma/4, xaire_simd_lane_cmpeq/3, xaire_simd_lane_cmpgt/3, xaire_simd_map2/5, xaire_simd_bit_loop/5, xaire_simd_widen_loop/5, xaire_simd_drop/2, xaire_simd_take/3, xaire_simd_map3/5, xaire_simd_bcast_loop/3, xaire_simd_load_loop/7, xaire_simd_store_loop/6, xaire_simd_movemask_loop/4, xaire_simd_vec_matches_mty_p/2, xaire_simd_reduce_op_ok_p/2, xaire_simd_reduce_loop/4, xaire_cpu_has_p/1, xaire_extract_mty_and_rest/2, xaire_cas_eq_p/3, xaire_eval_l_mem/2, xaire_alloc_fill_loop/5, xaire_eval_simd/2]).
 
 %% Binds the arena stack, dead/arena generation sets and memory captured from `st` for the
 %% `xaire-call-rt*` runtime-routine groups (expects `st` in scope).
@@ -1599,6 +1599,26 @@ xaire_simd_lane_add(Ety, A, B) ->
         false -> xaire_int_wrap((A + B), xaire_type_bits(Ety))
     end.
 
+%% Computes single-lane SIMD subtraction with binary32/binary64 float rounding or width-masked integer wrap.
+% -spec xaire_simd_lane_sub(string(), any(), any()) -> any().
+xaire_simd_lane_sub(Ety, A, B) ->
+    case ((Ety =:= "f64") orelse (Ety =:= "f32")) of
+        true ->
+            Fa = xaire_simd_lane_to_f64(Ety, A),
+            Fb = xaire_simd_lane_to_f64(Ety, B),
+            xaire_simd_f64_to_lane(
+                Ety,
+                begin
+                    R = (Fa - Fb),
+                    case (Ety =:= "f32") of
+                        true -> xaire_round_f32(R);
+                        false -> R
+                    end
+                end
+            );
+        false -> xaire_int_wrap((A - B), xaire_type_bits(Ety))
+    end.
+
 %% Computes single-lane SIMD multiplication with binary32/binary64 float rounding or width-masked integer wrap.
 % -spec xaire_simd_lane_mul(string(), any(), any()) -> any().
 xaire_simd_lane_mul(Ety, A, B) ->
@@ -1689,29 +1709,39 @@ xaire_simd_map2(Op, Ety, Xs, Ys, Acc) ->
             B = al_car(Ys),
             R = case (Op =:= "v.add") of
                 true -> xaire_simd_lane_add(Ety, A, B);
-                false -> case (Op =:= "v.mul") of
-                    true -> xaire_simd_lane_mul(Ety, A, B);
-                    false -> case (Op =:= "v.cmpgt") of
-                        true -> xaire_simd_lane_cmpgt(Ety, A, B);
-                        false -> xaire_simd_lane_cmpeq(Ety, A, B)
+                false -> case (Op =:= "v.sub") of
+                    true -> xaire_simd_lane_sub(Ety, A, B);
+                    false -> case (Op =:= "v.mul") of
+                        true -> xaire_simd_lane_mul(Ety, A, B);
+                        false -> case (Op =:= "v.cmpgt") of
+                            true -> xaire_simd_lane_cmpgt(Ety, A, B);
+                            false -> xaire_simd_lane_cmpeq(Ety, A, B)
+                        end
                     end
                 end
             end,
             xaire_simd_map2(Op, Ety, al_cdr(Xs), al_cdr(Ys), al_cons(R, Acc))
     end.
 
-%% Applies `v.or` lane-wise: integer lanes OR their width-wrapped bits, float lanes OR their raw bit patterns.
-xaire_simd_or_loop(Ety, Xs, Ys, Acc) ->
+%% Applies bitwise `v.or`/`v.and`/`v.xor` lane-wise on integer or raw float bit patterns.
+xaire_simd_bit_loop(Op, Ety, Xs, Ys, Acc) ->
     case ((Xs =:= nil orelse Xs =:= []) orelse (Ys =:= nil orelse Ys =:= [])) of
         true -> lists:reverse(Acc);
         false ->
+            K = case (Op =:= "v.and") of
+                true -> 0;
+                false -> case (Op =:= "v.or") of
+                    true -> 1;
+                    false -> 2
+                end
+            end,
             R = case ((Ety =:= "f64") orelse (Ety =:= "f32")) of
-                true -> xaire_u64_or(al_car(Xs), al_car(Ys));
+                true -> xaire_u64_binop(al_car(Xs), al_car(Ys), K);
                 false ->
                     W = xaire_type_bits(Ety),
-                    xaire_int_wrap(xaire_u64_or(xaire_uwrap(al_car(Xs), W), xaire_uwrap(al_car(Ys), W)), W)
+                    xaire_int_wrap(xaire_u64_binop(xaire_uwrap(al_car(Xs), W), xaire_uwrap(al_car(Ys), W), K), W)
             end,
-            xaire_simd_or_loop(Ety, al_cdr(Xs), al_cdr(Ys), al_cons(R, Acc))
+            xaire_simd_bit_loop(Op, Ety, al_cdr(Xs), al_cdr(Ys), al_cons(R, Acc))
     end.
 
 %% Widens the n low lanes for `v.widen`: f32 bit patterns to f64 bit patterns, i32 lanes (already sign-wrapped) to i64.
@@ -2553,7 +2583,7 @@ xaire_eval_simd(Inst, St) ->
                         xaire_finish1(St, dsts, xaire_mk_vec(Ety_2, xaire_simd_bcast_loop(Lanes_1, sv, nil)), facts)
                     )
             end;
-            AlCase_1 when AlCase_1 =:= "v.add"; AlCase_1 =:= "v.mul"; AlCase_1 =:= "v.cmpeq"; AlCase_1 =:= "v.cmpgt"; AlCase_1 =:= "v.or" -> case (xaire_list_len(args) < 2) of
+            AlCase_1 when AlCase_1 =:= "v.add"; AlCase_1 =:= "v.sub"; AlCase_1 =:= "v.mul"; AlCase_1 =:= "v.cmpeq"; AlCase_1 =:= "v.cmpgt"; AlCase_1 =:= "v.or"; AlCase_1 =:= "v.and"; AlCase_1 =:= "v.xor" -> case (xaire_list_len(args) < 2) of
                 true -> xaire_trap("arity", (op ++ " expects 2 vectors"));
                 false ->
                     xaire_ok_star_(
@@ -2568,8 +2598,8 @@ xaire_eval_simd(Inst, St) ->
                                 true -> xaire_trap("type", (op ++ " expects matching xaire-vec operands"));
                                 false ->
                                     Ety_3 = al_nth(1, V0),
-                                    Lanes_2 = case (op =:= "v.or") of
-                                        true -> xaire_simd_or_loop(Ety_3, al_nth(2, V0), al_nth(2, V1), nil);
+                                    Lanes_2 = case ((op =:= "v.or") orelse (op =:= "v.and") orelse (op =:= "v.xor")) of
+                                        true -> xaire_simd_bit_loop(op, Ety_3, al_nth(2, V0), al_nth(2, V1), nil);
                                         false -> xaire_simd_map2(op, Ety_3, al_nth(2, V0), al_nth(2, V1), nil)
                                     end,
                                     xaire_finish1(St, dsts, xaire_mk_vec(Ety_3, Lanes_2), facts)

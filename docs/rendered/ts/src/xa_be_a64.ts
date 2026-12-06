@@ -1890,6 +1890,10 @@ function xaBeA64InstWordG2(pcVaddr: unknown, lbls: unknown, op: unknown, a1: unk
     {
       return xaBeA64Dproc2Word((237011968n | xaBeA64VArrBits(a1, true)), a2, a3, a4);
     }
+    case sym("v-sub"):
+    {
+      return xaBeA64Dproc2Word((773882880n | xaBeA64VArrBits(a1, true)), a2, a3, a4);
+    }
     case sym("v-mul"):
     {
       return xaBeA64Dproc2Word((237018112n | xaBeA64VArrBits(a1, null)), a2, a3, a4);
@@ -1905,6 +1909,10 @@ function xaBeA64InstWordG2(pcVaddr: unknown, lbls: unknown, op: unknown, a1: unk
     case sym("v-fadd"):
     {
       return xaBeA64Dproc2Word((237032448n | xaBeA64VFpArrBits(a1)), a2, a3, a4);
+    }
+    case sym("v-fsub"):
+    {
+      return xaBeA64Dproc2Word((245421056n | xaBeA64VFpArrBits(a1)), a2, a3, a4);
     }
     case sym("v-fmul"):
     {
@@ -1955,6 +1963,44 @@ function xaBeA64InstWordG3(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
           default:
           {
             throw new Error("Invalid AArch64 NEON orr arrangement");
+          }
+        }
+      })()), a2, a3, a4);
+    }
+    case sym("v-and"):
+    {
+      return xaBeA64Dproc2Word((236985344n | (() => {
+        switch (a1) {
+          case sym("b8"):
+          {
+            return 0n;
+          }
+          case sym("b16"):
+          {
+            return 1073741824n;
+          }
+          default:
+          {
+            throw new Error("Invalid AArch64 NEON and arrangement");
+          }
+        }
+      })()), a2, a3, a4);
+    }
+    case sym("v-eor"):
+    {
+      return xaBeA64Dproc2Word((773856256n | (() => {
+        switch (a1) {
+          case sym("b8"):
+          {
+            return 0n;
+          }
+          case sym("b16"):
+          {
+            return 1073741824n;
+          }
+          default:
+          {
+            throw new Error("Invalid AArch64 NEON eor arrangement");
           }
         }
       })()), a2, a3, a4);

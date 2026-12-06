@@ -1648,6 +1648,12 @@ function xaBeA64VNeonMn(opstr, ety) {
     } else {
       return sym("v-add");
     }
+  } else if (al_equal(opstr, "v.sub")) {
+    if (al_truthy(fl)) {
+      return sym("v-fsub");
+    } else {
+      return sym("v-sub");
+    }
   } else if (al_equal(opstr, "v.mul")) {
     if (al_truthy(fl)) {
       return sym("v-fmul");
@@ -1678,6 +1684,10 @@ function xaBeA64VNeonMn(opstr, ety) {
     }
   } else if (al_equal(opstr, "v.or")) {
     return sym("v-orr");
+  } else if (al_equal(opstr, "v.and")) {
+    return sym("v-and");
+  } else if (al_equal(opstr, "v.xor")) {
+    return sym("v-eor");
   } else {
     return null;
   }
@@ -1685,7 +1695,7 @@ function xaBeA64VNeonMn(opstr, ety) {
 
 /** Arrangement operand of a lane-wise NEON op: bytes (b8/b16) for the bitwise ORR, else the vector's lanes. */
 function xaBeA64VOpArr(opstr, vty) {
-  if (al_equal(opstr, "v.or")) {
+  if ((al_equal(opstr, "v.or") || al_equal(opstr, "v.and") || al_equal(opstr, "v.xor"))) {
     if ((nth(3n, xaBeA64VecInfo(vty)) > 8n)) {
       return sym("b16");
     } else {
@@ -2532,10 +2542,13 @@ function xaBeA64LowerInstOp(ins, ipos, airFn, ctx, st, opstr, c0) {
       const vty = (al_truthy(hasTy) ? xaAirVOpArg1(head(args)) : xaAirVOpType(nth(2n, rem), valtbl));
       return xaBeA64EmitVStore(vty, rem, locMap, vmap, fr, dataMap, st);
     } else if ((al_equal(opstr, "v.add") ||
+      al_equal(opstr, "v.sub") ||
       al_equal(opstr, "v.mul") ||
       al_equal(opstr, "v.cmpeq") ||
       al_equal(opstr, "v.cmpgt") ||
-      al_equal(opstr, "v.or"))) {
+      al_equal(opstr, "v.or") ||
+      al_equal(opstr, "v.and") ||
+      al_equal(opstr, "v.xor"))) {
       const opA = nth(0n, args);
       const opB = nth(1n, args);
       const vty = xaAirVOpType(opA, valtbl);
