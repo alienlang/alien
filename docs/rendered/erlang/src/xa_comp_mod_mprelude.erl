@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 140 fns, 0 structs | 23 effectful]
+% [Alien pure view (erlang) | 149 fns, 0 structs | 27 effectful]
 -module(alien_mod).
--export([xa_xao_add_mod_exps/3, xa_xao_scan_mod_exps/3, xa_xao_unit_mod_exports/2, xa_xao_collect_priv_rmap/3, xa_xao_arw_list/4, xa_xao_arw_qq_vec/5, xa_xao_arw_qq/5, xa_xao_arw_let_step/9, xa_xao_arw_case/4, xa_xao_arw_match_cl/7, xa_xao_arw_ev/4, xa_xao_arw_co/2, xa_xao_append_dotted/2, xa_xao_rev_dotted/2, xa_xao_arw_exprs/4, xa_xao_arw_params_loop/4, xa_xao_arw_ret/3, xa_xao_arw_def_form/2, xa_xao_arw_mac_form/2, xa_xao_mac_exported_p/2, xa_xao_collect_pub_rmap/3, xa_xao_merge_avl_keys/3, xa_xao_merge_avl/2, xa_xao_split_unit_macs/5, xa_xao_pick_mset_macs/3, xa_xao_run_base_waves/6, xa_xao_expand_priv_mod_macs/2, xa_xao_index_unit_helpers/7, xa_xao_collect_unit_macs/6, xa_xao_prescan_types/2, xa_xao_mod_metas_to_entries/2, xa_xao_merge_unit_mods/3, xa_xao_prescan_mods/3, xa_xao_other_mods_for_unit/3, xa_xao_unit_defines_mod_p/2, xa_xao_pass1_units/6, xa_xao_pass2_units/8, xa_xao_index_mac_map/2, xa_xao_sym_in_list_p/2, xa_xao_filter_tagged_data_syms/3, xa_xao_seed_mac_syms/4, xa_xao_tagged_extra_syms/2, xa_xao_reach_all/8, xa_xao_macgen_set/2, xa_xao_pick_top_calls/3, xa_xao_strip_tags/2, xa_xao_pick_gen_macs/6, xa_xao_harvest_macgen_units/7, xa_xao_param_names_only/2, xa_xao_param_args_only/2, xa_xao_alias_call/3, xa_xao_collect_mg_pub_syms/5, xa_xao_collect_mg_pub/6, xa_xao_collect_mg_priv_syms/8, xa_xao_collect_mg_priv/8, xa_xao_collect_mg_aliases/4, xa_xao_wrap_pre_items/2, xa_xao_mac_names_set/2, xa_xao_mangled_orig_name/1, xa_xao_collect_pub_aliases/4, xa_xao_pre_type_entries/3, xa_xao_macro_prelude/1, xa_xao_macro_prelude_with_types/3, xa_xao_check_unit_srcs/2, xa_xao_parse_unit_worker/1, xa_xao_vec_to_list_rev/4, xa_xao_parse_unit_srcs/2, xa_xao_parse_unit_srcs_seq/2, xa_xao_macro_prelude_srcs/1, xa_xao_alias_names_set/2, xa_xao_after_sep/1, xa_xao_unit_fn_names/2, xa_xao_is_mangled_helper_p/1, xa_xao_extract_other_prelude/4, xa_xao_read_pre_types/2, xa_xao_read_pre_mods/2, xa_xao_expand_unit_core/3, xa_xao_expand_unit/3, xa_air_drv_join_errs/2, xa_air_pick_top_fn/2, xa_air_pick_top_fn_pfx/4, xa_air_build_fn_lbl_map_loop/3, xa_air_build_fn_lbl_map/2, xa_air_build_data_map_loop/2, xa_air_extra_pub_std_p/1, xa_air_embedded_std_fn_p/2, xa_air_collect_user_roots/3, xa_air_hook_mask_sym/2, xa_air_hook_mask_walk/5, xa_air_needed_hook_mask/3, xa_air_has_apply_loop/1, xa_air_rest_apply_plp_p/1, xa_air_std_roots/3, xa_air_shake_all_loop/4, xa_air_shake_all_std/1, xa_air_shake_pub_roots/4, xa_air_shake_mod/4, xa_air_dropped_user_fns/5, xa_air_check_dropped_user_fns/2, xa_air_cli_tc_mode/0, xa_air_prep_cmod_opts/9, xa_air_prep_cmod_tc/11, xa_air_prep_cmod_core/13, xa_air_prep_cmod_canon_tail/3, xa_air_prep_cmod_head/13, xa_air_mt_std_roots/3, xa_air_prep_cmod_tail/5, xa_air_prep_cmod/8, xa_air_opt_hl_fns_loop/3, xa_air_opt_hl_par_chunk/1, xa_air_opt_hl_split_loop/7, xa_air_opt_hl_merge_loop/4, xa_air_opt_hl_fns/2, xa_air_opt_compile_hmod_opts/3, xa_air_opt_compile_hmod/2, xa_air_opt_verify_hmod_opts/3, xa_air_opt_verify_hmod/2, xa_str_last_byte/3, xa_air_lam_owner/1, xa_air_reg_lifted_lams_pfx_loop/4, xa_air_reg_lifted_lams_loop/3, xa_air_emit_lam_clos_loop/5, xa_air_emit_lam_clos/4, xa_air_attach_prof_fid_one/3, xa_air_attach_prof_fids_loop/4, xa_air_preintern_data_loop/2, xa_emit_air_text/4, xa_emit_air_l_text/4, xa_air_h2l_text/1, xa_air_lower_src_h_text/1, xa_air_lower_src_l_text/1, xa_dump_air_mir_extract_jtbls/5, xa_dump_air_mir_jtbl_strs/2, xa_dump_air_mir_jtbls_sexp_loop/2, xa_dump_air_mir_jtbls_sexp/1, xa_dump_air_mir_fns_loop/5, xa_dump_air_mir_sexp_core/3, xa_dump_air_mir_to/2, xa_dump_air_mir_o2_to/2, xa_dump_air_m4b_mir_to/2]).
+-export([xa_xao_add_mod_exps/3, xa_xao_scan_mod_exps/3, xa_xao_unit_mod_exports/2, xa_xao_collect_priv_rmap/3, xa_xao_arw_list/4, xa_xao_arw_qq_vec/5, xa_xao_arw_qq/5, xa_xao_arw_let_step/9, xa_xao_arw_case/4, xa_xao_arw_match_cl/7, xa_xao_arw_ev/4, xa_xao_arw_co/2, xa_xao_append_dotted/2, xa_xao_rev_dotted/2, xa_xao_arw_exprs/4, xa_xao_arw_params_loop/4, xa_xao_arw_ret/3, xa_xao_arw_def_form/2, xa_xao_arw_mac_form/2, xa_xao_mac_exported_p/2, xa_xao_collect_pub_rmap/3, xa_xao_merge_avl_keys/3, xa_xao_merge_avl/2, xa_xao_split_unit_macs/5, xa_xao_pick_mset_macs/3, xa_xao_run_base_waves/6, xa_xao_expand_priv_mod_macs/2, xa_xao_index_unit_helpers/7, xa_xao_collect_unit_macs/6, xa_xao_prescan_types/2, xa_xao_mod_metas_to_entries/2, xa_xao_merge_unit_mods/3, xa_xao_prescan_mods/3, xa_xao_other_mods_for_unit/3, xa_xao_unit_defines_mod_p/2, xa_xao_pass1_units/6, xa_xao_pass2_units/8, xa_xao_index_mac_map/2, xa_xao_sym_in_list_p/2, xa_xao_filter_tagged_data_syms/3, xa_xao_seed_mac_syms/4, xa_xao_tagged_extra_syms/2, xa_xao_reach_all/8, xa_xao_macgen_set/2, xa_xao_pick_top_calls/3, xa_xao_strip_tags/2, xa_xao_pick_gen_macs/6, xa_xao_harvest_macgen_units/7, xa_xao_param_names_only/2, xa_xao_param_args_only/2, xa_xao_alias_call/3, xa_xao_collect_mg_pub_syms/5, xa_xao_collect_mg_pub/6, xa_xao_collect_mg_priv_syms/8, xa_xao_collect_mg_priv/8, xa_xao_collect_mg_aliases/4, xa_xao_wrap_pre_items/2, xa_xao_mac_names_set/2, xa_xao_mangled_orig_name/1, xa_xao_collect_pub_aliases/4, xa_xao_pre_type_entries/3, xa_xao_macro_prelude/1, xa_xao_macro_prelude_with_types/3, xa_xao_check_unit_srcs/2, xa_xao_parse_unit_worker/1, xa_xao_vec_to_list_rev/4, xa_xao_parse_unit_srcs/2, xa_xao_parse_unit_srcs_seq/2, xa_xao_macro_prelude_srcs/1, xa_xao_alias_names_set/2, xa_xao_after_sep/1, xa_xao_unit_fn_names/2, xa_xao_is_mangled_helper_p/1, xa_xao_extract_other_prelude/4, xa_xao_read_pre_types/2, xa_xao_read_pre_mods/2, xa_xao_expand_unit_core/3, xa_xao_expand_unit/3, xa_air_drv_join_errs/2, xa_air_pick_top_fn/2, xa_air_pick_top_fn_pfx/4, xa_air_build_fn_lbl_map_loop/3, xa_air_build_fn_lbl_map/2, xa_air_build_data_map_loop/2, xa_air_extra_pub_std_p/1, xa_air_embedded_std_fn_p/2, xa_air_collect_user_roots/3, xa_air_hook_mask_sym/2, xa_air_hook_mask_walk/5, xa_air_needed_hook_mask/3, xa_air_has_apply_loop/1, xa_air_rest_apply_plp_p/1, xa_air_std_roots/3, xa_air_shake_all_loop/4, xa_air_shake_all_std/1, xa_air_shake_pub_roots/4, xa_air_shake_mod/4, xa_air_dropped_user_fns/5, xa_air_check_dropped_user_fns/2, xa_air_cli_tc_mode/0, xa_air_prep_cmod_opts/9, xa_air_prep_cmod_tc/11, xa_air_prep_cmod_core/13, xa_air_prep_cmod_canon_tail/3, xa_air_prep_cmod_head/13, xa_air_mt_std_roots/3, xa_air_prep_cmod_tail/5, xa_air_prep_cmod/8, xa_air_opt_hl_fns_loop/3, xa_air_opt_hl_par_chunk/1, xa_air_opt_hl_split_loop/7, xa_air_opt_hl_merge_loop/4, xa_air_opt_hl_fns/2, xa_air_opt_compile_hmod_opts/3, xa_air_opt_compile_hmod/2, xa_air_opt_verify_hmod_opts/3, xa_air_opt_verify_hmod/2, xa_str_last_byte/3, xa_air_lam_owner/1, xa_air_reg_lifted_lams_pfx_loop/4, xa_air_reg_lifted_lams_loop/3, xa_air_emit_lam_clos_loop/5, xa_air_emit_lam_clos/4, xa_air_attach_prof_fid_one/3, xa_air_attach_prof_fids_loop/4, xa_air_preintern_data_loop/2, xa_emit_air_text/4, xa_emit_air_l_text/4, xa_air_h2l_text/1, xa_air_lower_src_h_text/1, xa_air_lower_src_l_text/1, xa_dump_air_mir_extract_jtbls/5, xa_dump_air_mir_jtbl_strs/2, xa_dump_air_mir_jtbls_sexp_loop/2, xa_dump_air_mir_jtbls_sexp/1, xa_dump_air_mir_fns_loop/5, xa_dump_air_mir_sexp_core/3, xa_dump_air_mir_to/2, xa_dump_air_mir_o2_to/2, xa_dump_air_m4b_mir_to/2, xa_dump_air_a64_inst/1, xa_dump_air_a64_insts_loop/2, xa_dump_air_a64_insts/1, xa_dump_air_a64_fns_loop/7, xa_dump_air_a64_mir_sexp_core/2, xa_dump_air_a64_mir_to/2, xa_dump_air_a64_mir_o2_to/2, xa_dump_air_a64_s_lbls/2, xa_dump_air_a64_s_mir_to/2]).
 
 %% Record `<mod>/<sym>` entries from a module `(export ...)` clause into the unit's exported-symbol AVL set.
 xa_xao_add_mod_exps(Mname, Syms, Acc) ->
@@ -3187,6 +3187,147 @@ xa_dump_air_mir_o2_to(Forms, OutPath) ->
 % !caps: (!fs-rw !jit !io !try)
 xa_dump_air_m4b_mir_to(Forms, OutPath) ->
     Src = xa_dump_air_mir_sexp_core(Forms, true, nil),
+    _ = write_file(OutPath, Src),
+    "OK".
+
+%% Format one symbolic AArch64 MIR instruction tuple as a single-line S-expression.
+xa_dump_air_a64_inst(Ins) ->
+    Op = al_car(Ins),
+    Args = al_cdr(Ins),
+    case (Args =:= nil orelse Args =:= []) of
+        true -> xa_cat3("(", al_str(Op), ")\n");
+        false -> xa_ir_sexp_args_loop(Args, [al_str(Op) | ["("]])
+    end.
+
+%% Serialize a list of symbolic AArch64 MIR instructions into an S-expression list body.
+xa_dump_air_a64_insts_loop(Insts, Acc) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> xa_join_rev(al_cons(")", Acc));
+        false -> xa_dump_air_a64_insts_loop(al_cdr(Insts), al_cons(xa_dump_air_a64_inst(al_car(Insts)), Acc))
+    end.
+
+%% Serialize a symbolic AArch64 MIR instruction sequence as a parenthesized S-expression list.
+xa_dump_air_a64_insts(Insts) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> "()";
+        false -> xa_dump_air_a64_insts_loop(Insts, ["(\n"])
+    end.
+
+%% Compile each AIR-L function to symbolic AArch64 MIR and serialize `(fn-lbl n-gc tot-bytes noguard insts jtbls)`.
+xa_dump_air_a64_fns_loop(Funcs, FnLblMap, DataMap, Cmod, Target, SvM, Acc) ->
+    case (Funcs =:= nil orelse Funcs =:= []) of
+        true -> xa_join_rev(al_cons(")", Acc));
+        false ->
+            Afn = al_car(Funcs),
+            OldData = xa_cmod_xcmdata(Cmod),
+            Res = xa_be_a64_compile_fn_with_tgt_sv(Afn, FnLblMap, DataMap, Cmod, nil, true, Target, SvM),
+            case al_truthy(xa_air_err_p(Res)) of
+                true -> error(al_cdr(Res));
+                false ->
+                    Payload = al_cdr(Res),
+                    IrList = al_nth(0, Payload),
+                    NewCmod = al_nth(1, Payload),
+                    Meta = al_nth(2, Payload),
+                    NGcSlots = al_nth(1, Meta),
+                    TotBytes = al_nth(2, Meta),
+                    NoguardP = xa_air_v_has_attr_p(xa_air_fn_attrs(Afn), "noguard"),
+                    Flbl = xa_be_a64_fn_lbl(xa_air_fn_name(Afn), FnLblMap),
+                    Jtbls = xa_dump_air_mir_extract_jtbls(xa_cmod_xcmdata(NewCmod), OldData, nil, #{}, nil),
+                    Entry = xa_cat5(
+                        xa_cat5("(", xa_ir_sexp_esc(Flbl), " ", al_str(NGcSlots), " "),
+                        al_str(TotBytes),
+                        case al_truthy(NoguardP) of
+                            true -> " t\n";
+                            false -> " nil\n"
+                        end,
+                        xa_dump_air_a64_insts(IrList),
+                        xa_cat3(" ", xa_dump_air_mir_jtbls_sexp(Jtbls), ")\n")
+                    ),
+                    xa_dump_air_a64_fns_loop(
+                        al_cdr(Funcs),
+                        FnLblMap,
+                        DataMap,
+                        NewCmod,
+                        Target,
+                        SvM,
+                        al_cons(Entry, Acc)
+                    )
+            end
+    end.
+
+%% Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR, serializing all three stages into one
+%% `(xa-air-a64-mir-dump <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`.
+% !caps: (!jit !io !try)
+xa_dump_air_a64_mir_sexp_core(Forms, O2) ->
+    Cmod0 = xa_air_prep_cmod_opts(Forms, "all", true, nil, true, O2, nil, nil, true),
+    TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod0), 0),
+    FnLblMap0 = xa_air_build_fn_lbl_map(Cmod0, TopFn),
+    Lr = xa_air_l_lower_mod_cmod_opts(Cmod0, TopFn, ["module", true, nil]),
+    Hmod = case al_truthy(xa_air_err_p(Lr)) of
+        true -> error(al_cdr(Lr));
+        false -> al_cdr(Lr)
+    end,
+    Hfuncs0 = xa_air_mod_funcs(Hmod),
+    ModData = xa_air_mod_data(Hmod),
+    FnLblMap = xa_air_reg_lifted_lams_loop(Hfuncs0, FnLblMap0, 0),
+    Cmod0b = xa_air_emit_lam_clos(Hfuncs0, FnLblMap, TopFn, Cmod0),
+    DataMap = xa_air_build_data_map_loop(ModData, #{}),
+    Lmod = xa_air_opt_compile_hmod(nil, Hmod),
+    Lfuncs = xa_air_mod_funcs(Lmod),
+    SvM = xa_be_a64_compute_sv_lbls(Lfuncs, FnLblMap),
+    Sh = xa_air_print_mod(Hmod),
+    Sl = xa_air_print_mod(Lmod),
+    Smir = xa_dump_air_a64_fns_loop(Lfuncs, FnLblMap, DataMap, Cmod0b, xa_air_ra_target_a64(), SvM, ["(\n"]),
+    ModeStr = case al_truthy(O2) of
+        true -> "\"a64-o2\"";
+        false -> "\"a64\""
+    end,
+    xa_cat5(xa_cat4("(xa-air-a64-mir-dump ", ModeStr, "\n", Sh), "\n", Sl, "\n", (Smir ++ ")\n")).
+
+%% Dump default `-O1` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` (used by `alien-ir-verify --arch aarch64`).
+% !caps: (!fs-rw !jit !io !try)
+xa_dump_air_a64_mir_to(Forms, OutPath) ->
+    Src = xa_dump_air_a64_mir_sexp_core(Forms, nil),
+    _ = write_file(OutPath, Src),
+    "OK".
+
+%% Dump `-O2` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` for independent AArch64 `-O2` auditing.
+% !caps: (!fs-rw !jit !io !try)
+xa_dump_air_a64_mir_o2_to(Forms, OutPath) ->
+    Src = xa_dump_air_a64_mir_sexp_core(Forms, true),
+    _ = write_file(OutPath, Src),
+    "OK".
+
+%% Build a direct `(name -> (name nil arity))` label map for a Typed Alien-S routine list.
+xa_dump_air_a64_s_lbls(Routines, M) ->
+    case (Routines =:= nil orelse Routines =:= []) of
+        true -> M;
+        false ->
+            Hdr = xa_air_rt_parse_routine_hdr(al_car(Routines)),
+            Nm = al_nth(0, Hdr),
+            Arity = xa_list_len(al_nth(1, Hdr)),
+            xa_dump_air_a64_s_lbls(al_cdr(Routines), xa_sb_put(Nm, [Nm, nil, Arity], M))
+    end.
+
+%% Expand, lower, optimize, AIR-verify (Layer-0 privileged leaves), and dump a Typed Alien-S module's AArch64 MIR.
+% !caps: (!fs-rw !jit !io !try)
+xa_dump_air_a64_s_mir_to(SForms, OutPath) ->
+    Routines = xa_air_rt_s_expand_mod(SForms),
+    M0 = xa_air_rt_lower_mod("alien_s_a64", Routines, "aarch64"),
+    Opt = xa_air_opt_l_mod(M0),
+    Lmod = case al_truthy(xa_air_err_p(Opt)) of
+        true -> error(al_cdr(Opt));
+        false -> al_cdr(Opt)
+    end,
+    Vr = xa_air_verify_mod_opts(Lmod, true),
+    _Chk = case al_null(al_car(Vr)) of
+        true -> error(xa_air_drv_join_errs(al_nth(1, Vr), ""));
+        false -> true
+    end,
+    Lfuncs = xa_air_mod_funcs(Lmod),
+    FnLblMap = xa_dump_air_a64_s_lbls(Routines, #{}),
+    Smir = xa_dump_air_a64_fns_loop(Lfuncs, FnLblMap, #{}, xa_cmod_new(), xa_air_ra_target_a64(), nil, ["(\n"]),
+    Src = xa_cat3("(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n", Smir, ")\n"),
     _ = write_file(OutPath, Src),
     "OK".
 

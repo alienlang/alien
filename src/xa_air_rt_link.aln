@@ -1252,14 +1252,13 @@
                        "rt_sha256_blocks_shani" "rt_crc32c_hw"
                        "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
                        "rt_aead_aes128_gcm_hw" "rt_aead_chacha20_avx2"
-                       "rt_ffi_bmi2_probe" "rt_ffi_leb128_dec_bmi2" "rt_ffi_leb128_enc_bmi2"
                        "rt_cons_slow" "rt_f64_xmm0_to_int" "rt_bytes_notstr"
                        "rt_err_i64_r0" "rt_err_i64_r1" "rt_err_i64_r2" "rt_err_i64_r3"
                        "rt_err_i64_r4" "rt_err_i64_r5" "rt_err_i64_r6" "rt_err_i64_r7"
                        "rt_err_i64_r8" "rt_err_i64_r9" "rt_err_i64_r10" "rt_err_i64_r11"
                        "rt_err_i64_r12" "rt_err_i64_r13" "rt_err_i64_r14" "rt_err_i64_r15"))
          (globals (list "xa_bss_base" "rt_static_roots_start" "rt_val_t" "rt_val_empty_str"
-                        "rt_user_cli_list" "rt_cli_call_args" "rt_ffi_state_root" "rt_static_roots_end"
+                        "rt_user_cli_list" "rt_cli_call_args" "rt_static_roots_end"
                         "rt_str_empty" "rt_jit_symtab" "rt_opt_sbworker"
                         "rt_dyn_roots_head" "rt_mut_roots_head" "rt_const_roots_head"
                         "rt_arena_stack" "rt_rem_head"
@@ -1283,10 +1282,10 @@
                         "rt_ux_fd_generation" "rt_unix_fd_tab" "rt_shm_generation" "rt_shm_tab"
                         "rt_proc_lock" "rt_proc_generation" "rt_rl_stdin_poison" "rt_proc_tab"
                         "rt_has_avx2_fma" "rt_has_sha_ni" "rt_has_sse42" "rt_mmap_tab" "rt_uring_tab"))
-         (all (xa-append-fast (xa-air-rt-jit-filter-keys (map-keys lmap) nil)
+         (all (xa-append-fast (map-keys lmap)
                 (xa-append-fast tramps
-                  (xa-append-fast globals (xa-air-rt-jit-filter-keys (map-keys bclo) nil))))))
-    (xa-air-rt-jit-syms-dedup all (map) nil)))
+                  (xa-append-fast globals (map-keys bclo))))))
+    (xa-air-rt-jit-syms-dedup (xa-air-rt-jit-filter-keys all nil) (map) nil)))
 
 ;; Returns the full deduplicated JIT runtime symbol table derived from the full merged label map.
 (def xa-air-rt-jit-syms ()

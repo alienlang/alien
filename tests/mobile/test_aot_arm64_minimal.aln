@@ -236,25 +236,40 @@
       (let ((bs (aa/aot-arm64-ok-bytes r)))
         (+ f1 (if is-ios (check-macho-header label bs) (check-elf-header label bs)))))))
 
-;; Assert that non-trivial MIR (e.g. a function whose body is MEInt not
-;; MENil) is rejected with AotArm64Err(AM-ERR-VERIFY, ...).
-(def- check-rejects-nontrivial () -> i64 (!io)
-  (let* ((bad (fe/make-mirmod 0 nil (fe/MTNil) "" ""
-                (list
-                  (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 42))
-                  (fe/make-mirfn "update" 1 nil nil (fe/MTNil) (fe/MENil))
-                  (fe/make-mirfn "view" 2 nil nil (fe/MTNil) (fe/MENil)))
-                0 1 2 65535 65535))
-         (r (aa/aot-arm64-emit-obj bad "am_aot" (aa/TgtIosArm64) 0)))
+;; Assert that Milestone 2 lowers non-trivial MIR (including real apps with
+;; render-row & strings) deterministically into valid Mach-O & ELF64 objects.
+(def- check-full-mir-lowering () -> i64 (!io !fs-ro)
+  (let* ((nt (fe/make-mirmod 0 nil (fe/MTNil) "" ""
+               (list
+                 (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 42))
+                 (fe/make-mirfn "update" 1 nil nil (fe/MTNil) (fe/MENil))
+                 (fe/make-mirfn "view" 2 nil nil (fe/MTNil) (fe/MENil)))
+               0 1 2 65535 65535))
+         (r1 (aa/aot-arm64-emit-obj nt "am_aot" (aa/TgtIosArm64) 0))
+         (r2 (aa/aot-arm64-emit-obj nt "am_aot" (aa/TgtAndroidArm64) 0))
+         (src-c (read-file "examples/mobile/counter.aln"))
+         (rc-ios (aa/aot-arm64-compile-src src-c "counter_app" (aa/TgtIosArm64) 0))
+         (rc-and (aa/aot-arm64-compile-src src-c "counter_app" (aa/TgtAndroidArm64) 0))
+         (src-ap (read-file "examples/alienpic/alienpic.aln"))
+         (rap-ios (aa/aot-arm64-compile-src src-ap "alienpic_app" (aa/TgtIosArm64) 1))
+         (rap-and (aa/aot-arm64-compile-src src-ap "alienpic_app" (aa/TgtAndroidArm64) 1)))
     (cond
-      ((not (aa/aot-arm64-err? r))
-       (progn (print "[FAIL] non-trivial MIR must be rejected") 1))
-      ((not (= (aa/aot-arm64-err-code r) (p/AM-ERR-VERIFY)))
-       (progn
-         (print (cat "[FAIL] expected AM-ERR-VERIFY, got "
-                     (str (aa/aot-arm64-err-code r))))
-         1))
-      (t (progn (print "[PASS] non-trivial MIR rejected with AM-ERR-VERIFY") 0)))))
+      ((or (aa/aot-arm64-err? r1) (aa/aot-arm64-err? r2)
+           (aa/aot-arm64-err? rc-ios) (aa/aot-arm64-err? rc-and)
+           (aa/aot-arm64-err? rap-ios) (aa/aot-arm64-err? rap-and))
+       (progn (print "[FAIL] Milestone 2 full MIR lowering returned error") 1))
+      (t
+       (let ((f1 (assert-u32 "counter ios Mach-O magic" (aa/aot-arm64-ok-bytes rc-ios) 0 4277009103))
+             (f2 (assert-u16 "counter android ELF EM_AARCH64" (aa/aot-arm64-ok-bytes rc-and) 18 183))
+             (f3 (assert-u32 "alienpic ios Mach-O magic" (aa/aot-arm64-ok-bytes rap-ios) 0 4277009103))
+             (f4 (assert-u16 "alienpic android ELF EM_AARCH64" (aa/aot-arm64-ok-bytes rap-and) 18 183)))
+         (if (= (+ f1 (+ f2 (+ f3 f4))) 0)
+           (progn (print (cat "[PASS] Milestone 2 full MIR lowering (counter + 3-screen alienpic: ios="
+                              (cat (str (len (aa/aot-arm64-ok-bytes rap-ios)))
+                                   (cat "B, android="
+                                        (cat (str (len (aa/aot-arm64-ok-bytes rap-and))) "B)")))))
+                  0)
+           1))))))
 
 ;; Assert an invalid sym-prefix (empty, leading digit, non-identifier byte)
 ;; is rejected with AM-ERR-INVALID before any emission starts.
@@ -287,14 +302,14 @@
       (assert-u32 (cat label " surface_profile") (aa/aot-arm64-ok-bytes r)
                   rodata-off prof))))
 
-;; Assert invalid MirMod metadata (present migrate/render-row, bad hash len,
+;; Assert invalid MirMod metadata (out-of-bounds migrate/render-row, bad hash len,
 ;; empty fns) fails closed with AM-ERR-VERIFY, and non-empty schema-desc sets st_size.
 (def- check-mirmod-metadata () -> i64 (!io)
   (let* ((bad-mig (fe/make-mirmod 0 nil (fe/MTNil) "" ""
                     (list (fe/make-mirfn "init" 0 nil nil (fe/MTNil) (fe/MENil))
                           (fe/make-mirfn "update" 1 nil nil (fe/MTNil) (fe/MENil))
                           (fe/make-mirfn "view" 2 nil nil (fe/MTNil) (fe/MENil)))
-                    0 1 2 0 65535))
+                    0 1 2 99 65535))
          (bad-hash (fe/make-mirmod 0 nil (fe/MTNil) "" "short"
                      (list (fe/make-mirfn "init" 0 nil nil (fe/MTNil) (fe/MENil))
                            (fe/make-mirfn "update" 1 nil nil (fe/MTNil) (fe/MENil))
@@ -319,7 +334,7 @@
       (progn (print "[FAIL] MirMod metadata validation check failed") 1))))
 
 ;; Top-level test driver: emit for every (target, profile) combination.
-(def- run-all () -> i64 (!io)
+(def- run-all () -> i64 (!io !fs-ro)
   (let* ((f1 (check-one "ios-legacy" (aa/TgtIosArm64)
                (aa/AM-ARM64-PROFILE-LEGACY-V1) t))
          (f2 (check-one "ios-wave3" (aa/TgtIosArm64)
@@ -328,7 +343,7 @@
                (aa/AM-ARM64-PROFILE-LEGACY-V1) nil))
          (f4 (check-one "android-wave3" (aa/TgtAndroidArm64)
                (aa/AM-ARM64-PROFILE-WAVE3-V1) nil))
-         (f5 (check-rejects-nontrivial))
+         (f5 (check-full-mir-lowering))
          (f6 (check-rejects-bad-prefix))
          (f7 (check-rejects-bad-profile))
          (f8 (check-surface-profile "ios-legacy companion @544"

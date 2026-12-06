@@ -1,0 +1,95 @@
+;;; AlienOS KVM benchmark kernel: Typed Alien-S syscall handlers over the S1 Layer-0 leaves.
+;;; Appended after src/xa_compiler_all.aln, tests/alien_s_os_selftest.aln and kvm_os_inline.aln by
+;;; bench/alien_os/run_kvm_bench.aln.
+;;; Every handler has the uniform syscall ABI (a0, a1, slice1, slice2): the shared Ring-0 entry stub
+;;; passes the two user arguments plus the kernel objects bound to the syscall number.
+
+;; Ring-0 syscall handlers dispatched by number 0..8; each forwards to the checked S1 leaves unchanged.
+(def xa-os-kvm-handlers ()
+  '((def sys_null ((a0 i64) (a1 i64) (s1 (slice u8 mut)) (s2 (slice u8))) -> i64
+      (return 0))
+    (def sys_cap_check ((a0 i64) (a1 i64) (caps (slice u8 mut)) (objs (slice u8))) -> i64
+      (return (call-leaf cap_check caps objs (bit-and a0 7) 3)))
+    (def sys_frame_alloc ((a0 i64) (a1 i64) (bm (slice u8 mut)) (s2 (slice u8))) -> i64
+      (return (call-leaf phys_alloc_frame bm)))
+    (def sys_frame_free ((a0 i64) (a1 i64) (bm (slice u8 mut)) (s2 (slice u8))) -> i64
+      (return (call-leaf phys_free_frame bm a0)))
+    (def sys_pte_map ((a0 i64) (a1 i64) (pt (slice u8 mut)) (s2 (slice u8))) -> i64
+      (let* ((off i64 (* (bit-and a0 255) 8))
+             (prev i64 (* (bit-and (- a0 1) 255) 8))
+             (pte i64 (call-leaf pte_encode (shl a1 12) 3 (bit-and a0 2))))
+        (put-u64! pt off pte)
+        (let* ((walked i64 (load-u64 pt prev))
+               (phys i64 (call-leaf pte_phys walked))
+               (ok i64 (call-leaf pte_check walked (bit-and a0 1))))
+          (return (+ (shr phys 12) ok)))))
+    (def sys_ipc_send ((a0 i64) (a1 i64) (ring (slice u8 mut)) (s2 (slice u8))) -> i64
+      (return (call-leaf ipc_ring_push ring a0 1 2 4096)))
+    (def sys_ipc_recv ((a0 i64) (a1 i64) (ring (slice u8 mut)) (s2 (slice u8))) -> i64
+      (return (call-leaf ipc_ring_pop ring)))
+    (def sys_cap_mint ((a0 i64) (a1 i64) (caps (slice u8 mut)) (objs (slice u8))) -> i64
+      (let ((slot i64 (bit-and a0 7)))
+        (return (call-leaf cap_mint caps objs (bit-or (shl slot 32) slot) 39))))
+    (def sys_cap_revoke ((a0 i64) (a1 i64) (caps (slice u8 mut)) (s2 (slice u8))) -> i64
+      (return (call-leaf cap_revoke_slot caps (bit-and a0 7))))))
+
+;; Records file offsets of every routine so the VMM can bind syscall numbers to handler addresses.
+(def xa-os-kvm-offsets (routines tbl acc)
+  (if (null routines)
+    (cat acc "end " (str (- (xa-lbl-get-val "rt_prim_oob" tbl) 4194304)) "\n")
+    (let ((name (car (xa-air-rt-parse-routine-hdr (car routines)))))
+      (xa-os-kvm-offsets (cdr routines) tbl
+        (cat acc name " " (str (- (xa-lbl-get-val name tbl) 4194304)) "\n")))))
+
+;; Build modes: "plain" (the original packed build), "inline" (call-leaf inlining), "inline-opt" (inlining
+;; plus the AIR-L optimizer); a "-align" suffix starts every routine on a 16-byte boundary like gcc.
+(def xa-os-kvm-mode-p (mode flag)
+  (cond
+    ((equal flag "inline") (or (equal mode "inline") (equal mode "inline-align") (xa-os-kvm-mode-p mode "opt")))
+    ((equal flag "opt") (or (equal mode "inline-opt") (equal mode "inline-opt-align")))
+    (t (or (equal mode "plain-align") (equal mode "inline-align") (equal mode "inline-opt-align")))))
+
+;; Lowers and verifies the kernel, then applies the mode's inlining and optimization, re-verifying the result.
+(def xa-os-kvm-build-mod (routines mode)
+  (let* ((m0 (xa-os-s-lower-and-verify routines "x86-64"))
+         (m1 (if (xa-os-kvm-mode-p mode "inline") (xa-os-il-mod m0 64) m0))
+         (m2 (if (xa-os-kvm-mode-p mode "opt") (xa-os-kvm-opt m1) m1)))
+    (xa-os-kvm-check m2)))
+
+;; Flattens per-routine code, optionally preceding every routine with a 16-byte nop alignment.
+(def xa-os-kvm-flatten (fn-irs align acc)
+  (cond
+    ((null fn-irs) acc)
+    (align (xa-os-kvm-flatten (cdr fn-irs) align (xa-append-fast acc (cons (list 51) (car fn-irs)))))
+    (t (xa-os-kvm-flatten (cdr fn-irs) align (xa-append-fast acc (car fn-irs))))))
+
+;; Runs the AIR-L optimizer, failing closed on an optimizer error.
+(def xa-os-kvm-opt (m)
+  (let ((r (xa-air-opt-l-mod m)))
+    (if (xa-air-err-p r) (error (cat "AIR-L opt failed: " (str (cdr r)))) (cdr r))))
+
+;; Re-runs the privileged AIR verifier and the S1 leaf checks (noguard, no GC values, zero MIR safepoints).
+(def xa-os-kvm-check (m)
+  (let ((v (xa-air-verify-mod-opts m t)))
+    (if (null (car v))
+      (error (cat "AIR verify failed after inlining: " (str (cdr v))))
+      (progn (xa-os-s-verify-fns (xa-air-mod-funcs m) "x86-64") m))))
+
+;; Emits position-independent x86-64 text; a bounds trap re-enters the Ring-0 stub as syscall 60 (fatal).
+(def xa-os-kvm-emit (out offsets) !fs-rw
+  (xa-os-kvm-emit-mode out offsets "inline-opt-align"))
+
+;; xa-os-kvm-emit with an explicit build mode (see xa-os-kvm-mode-p).
+(def xa-os-kvm-emit-mode (out offsets mode) !fs-rw
+  (let* ((src (append (xa-os-s-kernel-mod-src) (xa-os-kvm-handlers)))
+         (routines (xa-air-rt-s-expand-mod src))
+         (m (xa-os-kvm-build-mod routines mode))
+         (labels (xa-os-s-build-labels routines (map)))
+         (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
+         (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-kvm-flatten (nth 0 (cdr res)) (xa-os-kvm-mode-p mode "align") nil)))
+         (entry (reverse (xa-asm nil (label "_start") (mov-ri 7 98) (mov-ri 0 60) (syscall))))
+         (trap (reverse (xa-asm nil (label "rt_prim_oob") (mov-ri 7 99) (mov-ri 0 60) (syscall))))
+         (core (xa-emit-elf-core (append entry ir trap) nil 0)))
+    (xa-write-elf-raw out (cons (nth 1 core) (car core)))
+    (write-file offsets (xa-os-kvm-offsets routines (nth 4 core) ""))
+    "ok"))
