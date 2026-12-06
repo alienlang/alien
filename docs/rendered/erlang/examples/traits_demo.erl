@@ -1,6 +1,7 @@
-% [Alien pure view (erlang) | 26 fns, 1 structs | 2 effectful]
+% [Alien pure view (erlang) | 35 fns, 1 structs | 2 effectful]
 -module(alien_mod).
--export([ord_i64_cmp/2, show_i64_show/1, ord_str_cmp/2, show_str_show/1, ord_score_cmp/2, cmp/2, show_score_show/1, show/1, merge_sort/1, clamp/3, map_sorted/2, render/1, main/0]).
+-export([ord_i64_cmp/2, show_i64_show/1, ord_str_cmp/2, show_str_show/1, ord_score_cmp/2, cmp/2, show_score_show/1, show/1, merge_sort/1, clamp/3, map_sorted/2, render/1, convert_i64_str/1, convert_score_str/1, seq_head_list/1, seq_len_list/1, seq_head_str/1, seq_len_str/1, first_or/3, with_tag/2, main/0]).
+-export_type([scorerec/0]).
 
 %% Named record ordered by points first and tag second, showing traits over a user struct type.
 -record(score, {tag, pts}).
@@ -12,6 +13,19 @@
 %% Rendering of one type to a stable, human-readable string.
 % Alien trait Show: statically monomorphized, zero runtime dispatch.
 % -callback show(A) -> string().
+
+%% Structural record with an optional :note key, checked statically on map literals and updates.
+-type scorerec() :: #{':note' => string(), ':pts' := integer(), ':tag' := string()}.
+
+%% Multi-parameter conversion trait resolved at compile time from argument and expected types.
+% trait Convert(A, B)
+% -callback convert(A) -> B.
+
+%% Sequence trait with an associated element type Elem, avoiding extra type parameters on callers.
+% trait Seq(C)
+% type Elem
+% -callback seq_head(C) -> Elem | nil.
+% -callback seq_len(C) -> integer().
 
 make_score(Tag, Pts) -> #score{tag = Tag, pts = Pts}.
 score_p(X) -> is_record(X, score).
@@ -267,13 +281,83 @@ fruits() ->
 roster() ->
     [make_score("mu", 30), make_score("alpha", 12), make_score("zeta", 30), make_score("beta", 7)].
 
-%% One generic sort, one generic clamp, and one effect-polymorphic map, run at i64, str and Score.
+% Alien impl (Convert i64 str) [convert_i64_str]
+% -spec convert_i64_str(integer()) -> string().
+convert_i64_str(X) ->
+    al_str(X).
+
+% Alien impl (Convert score str) [convert_score_str]
+% -spec convert_score_str(score()) -> string().
+convert_score_str(X) ->
+    (score_tag(X) ++ "=" ++ al_str(score_pts(X))).
+
+%% Renders a ScoreRec structural record, including its optional :note when present.
+% local
+% -spec format_rec(scorerec()) -> string().
+format_rec(X) ->
+    Note = al_map_get_or(X, ':note', ""),
+    case (Note =:= "") of
+        true -> (maps:get(':tag', X, nil) ++ ":" ++ al_str(maps:get(':pts', X, nil)));
+        false -> (maps:get(':tag', X, nil) ++ ":" ++ al_str(maps:get(':pts', X, nil)) ++ "[" ++ Note ++ "]")
+    end.
+
+% Alien impl (Seq list-a) [seq_list]
+% type Elem = A
+% -spec seq_head_list(list(A)) -> A | nil.
+seq_head_list(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> al_car(Xs)
+    end.
+
+% -spec seq_len_list(list(A)) -> integer().
+seq_len_list(Xs) ->
+    al_len(Xs).
+
+% Alien impl (Seq str) [seq_str]
+% type Elem = integer()
+% -spec seq_head_str(string()) -> integer() | nil.
+seq_head_str(Xs) ->
+    case (al_len(Xs) =:= 0) of
+        true -> nil;
+        false -> al_at(Xs, 0)
+    end.
+
+% -spec seq_len_str(string()) -> integer().
+seq_len_str(Xs) ->
+    al_len(Xs).
+
+%% Returns the leading element of any Seq container, falling back to default d when empty.
+% where Seq(C)
+% -spec first_or(map(), C, term()) -> term().
+first_or(_XarW0, Xs, D) ->
+    H = (maps:get(seq_head, _XarW0))(Xs),
+    case (H =:= nil orelse H =:= []) of
+        true -> D;
+        false -> H
+    end.
+
+%% Row-polymorphic updater that replaces :tag while preserving every other key of the caller's record.
+% -spec with_tag(#{':tag' := string(), _ => term()}, string()) -> #{':tag' := string(), _ => term()}.
+with_tag(Rec, Tag) ->
+    al_put(Rec, ':tag', Tag).
+
+%% One generic sort, one generic clamp, an effect-polymorphic map, and the Wave-T15 demos.
 % -spec main() -> list(string()).
 main() ->
     ClampedI64 = [clamp(42, 0, 10), clamp(-7, 0, 10), clamp(5, 0, 10)],
     ClampedStr = [clamp("pear", "fig", "kiwi"), clamp("ant", "fig", "kiwi")],
     ClampedScore = [clamp(make_score("mu", 30), make_score("beta", 7), make_score("alpha", 12))],
-    Step = fun double_pts/1,
+    Rec0 = #{':tag' => "omega", ':pts' => 42},
+    Rec1 = with_tag(al_put(Rec0, ':note', "top"), "prime"),
+    ConvN = convert_i64_str(42),
+    ConvS = convert_score_str(make_score("omega", 42)),
+    Lead = first_or(
+        #{seq_head => fun seq_head_list/1, seq_len => fun seq_len_list/1},
+        merge_sort(roster()),
+        make_score("none", 0)
+    ),
+    LeadByte = first_or(#{seq_head => fun seq_head_str/1, seq_len => fun seq_len_str/1}, "Alien", 0),
     [
         render(merge_sort(nums())),
         render(merge_sort(fruits())),
@@ -281,7 +365,11 @@ main() ->
         render(ClampedI64),
         render(ClampedStr),
         render(ClampedScore),
-        render(map_sorted(Step, roster()))
+        render(map_sorted(fun double_pts/1, roster())),
+        (ConvN ++ "/" ++ ConvS),
+        format_rec(Rec1),
+        (show(Lead) ++ "/" ++ al_str(seq_len_list(roster()))),
+        ("b0=" ++ al_str(LeadByte) ++ "/len=" ++ al_str(seq_len_str("Alien")))
     ].
 
 %% Alien semantics helpers
@@ -305,6 +393,20 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_map_get_or(M, K, D) when is_map(M) ->
+    case maps:find(K, M) of
+        {ok, V} -> V;
+        error -> D
+    end;
+al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);
