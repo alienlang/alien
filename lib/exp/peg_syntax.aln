@@ -35,7 +35,7 @@
           validatedgrammar-rules validatedgrammar-rule-index validatedgrammar-start-idx
           validatedgrammar-nullable validatedgrammar-is-lr validatedgrammar-first-sets
           validatedgrammar-has-explicit-caps
-          clamp-i64 min-i64 max-i64 offset-line-col format-byte-label format-lit-label
+          clamp-i64 min-i64 max-i64 offset-line-col format-byte-label format-lit-label max-name-bytes clip-quote
           bset-empty bset-all bset-single bset-add bset-add-range bset-negate bset-union
           bset-has? bset-empty? bset-all? bset-disjoint? bset-singleton-byte bset-key bset-format
           expr-nullable? expr-first-set expr-has-cut? expr-has-ref? expr-has-cap? expr-has-choice? expr-size
@@ -150,6 +150,13 @@
       ((fx> x hi) hi)
       (t x)))
 
+  ;; Longest rule or capture name a grammar may define (bounds the per-node name bytes of every AST walk).
+  (def max-name-bytes () -> i64 256)
+
+  ;; Clips caller text quoted in a diagnostic to 256 bytes plus "...", so no message can reach the 64 MiB string limit.
+  (def clip-quote ((s str)) -> str
+    (if (fx<= (len s) (max-name-bytes)) s (cat (sub s 0 (max-name-bytes)) "...")))
+
   ;; Default resource limits safe for untrusted grammars and inputs.
   (def default-peg-limits () -> PegLimits
     (make-peglimits
@@ -227,19 +234,21 @@
       ((and (fx>= b 32) (fx<= b 126)) (bytes-byte b))
       (t (cat "\\x" (hex-digit (fxshr b 4)) (hex-digit b)))))
 
-  ;; Escapes bytes of a literal string s inside double quotes for human-readable error labels.
+  ;; Escapes bytes s[i..n) inside double quotes for human-readable error labels ("..." marks a clipped literal).
   (def- fmt-lit-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
-      (strbuf-to-str (strbuf-push-byte! sb 34))
+      (strbuf-to-str (strbuf-push-byte! (if (fx< n (len s)) (strbuf-push-str! sb "...") sb) 34))
       (let ((b (byte s i)))
         (cond
           ((fx= b 34) (fmt-lit-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
           ((fx= b 39) (fmt-lit-loop s (fx+ i 1) n (strbuf-push-byte! sb 39)))
           (t (fmt-lit-loop s (fx+ i 1) n (strbuf-push-str! sb (format-byte-label b))))))))
 
-  ;; Renders literal s as a safely escaped quoted token label with no raw control or NUL bytes.
+  ;; Renders literal s as a safely escaped quoted token label with no raw control or NUL bytes. Only its first 64 bytes
+  ;; are shown, so a programmatic literal of any length yields a label of at most 263 bytes.
   (def format-lit-label ((s str)) -> str
-    (fmt-lit-loop s 0 (len s) (strbuf-push-byte! (strbuf-new (fx+ (len s) 4)) 34)))
+    (let ((n (min-i64 (len s) 64)))
+      (fmt-lit-loop s 0 n (strbuf-push-byte! (strbuf-new (fx+ (fx* 4 n) 8)) 34))))
 
   ;; ---------------------------------------------------------------------------
   ;; 256-bit byte-set helpers (8 signed i32 lanes)
@@ -492,7 +501,7 @@
          (let ((fin (if neg (bset-negate bs) bs)))
            (if (bset-empty? fin)
              (PrErr "peg: empty character class")
-             (PrOk (PClass fin (cat "[" s "]")) i (fx+ nodes 1))))))
+             (PrOk (PClass fin (if (fx> (len s) (max-name-bytes)) (bset-format fin) (cat "[" s "]"))) i (fx+ nodes 1))))))
       ((fx>= i n) (PrErr (syntax-err s i "unterminated character class")))
       ((and stop-rbrack (fx= (byte s i) 93))
        (if (fx= cnt 0)
@@ -891,6 +900,7 @@
        (let ((nm (pegrule-name (car rs))))
          (cond
            ((fx= (len nm) 0) (r/Err "peg: rule name must be non-empty"))
+           ((fx> (len nm) (max-name-bytes)) (r/Err (cat "peg: rule name '" (clip-quote nm) "' exceeds 256 bytes")))
            ((has rmap nm) (r/Err (cat "peg: duplicate rule '" nm "'")))
            (t (index-rules-loop (cdr rs) (fx+ i 1) max-r (put rmap nm i))))))))
 
@@ -920,7 +930,7 @@
            ((PRef nm)
             (if (has rmap nm)
               (r/Ok (cons c1 has-cap))
-              (r/Err (cat "peg: undefined rule '" nm "'"))))
+              (r/Err (cat "peg: undefined rule '" (clip-quote nm) "'"))))
            ((PSeq xs) (check-expr-list xs rmap d1 c1 max-n has-cap))
            ((PChoice xs)
             (if (null xs)
@@ -931,7 +941,9 @@
            ((POpt x) (check-expr x rmap d1 c1 max-n has-cap))
            ((PAnd x) (check-expr x rmap d1 c1 max-n has-cap))
            ((PNot x) (check-expr x rmap d1 c1 max-n has-cap))
-           ((PCap _ x) (check-expr x rmap d1 c1 max-n t))
+           ((PCap nm x) (if (fx> (len nm) (max-name-bytes))
+                          (r/Err (cat "peg: capture name '" (clip-quote nm) "' exceeds 256 bytes"))
+                          (check-expr x rmap d1 c1 max-n t)))
            (_ (r/Ok (cons c1 has-cap))))))))
 
   ;; Validates every rule's expression AST sequentially under shared node budget.
@@ -1180,7 +1192,7 @@
                 (srule (pegcompileopts-start-rule opts))
                 (sidx (if (fx= (len srule) 0) 0 (map-get-or rmap srule -1))))
            (if (fx< sidx 0)
-             (r/Err (cat "peg: start rule '" srule "' is not defined"))
+             (r/Err (cat "peg: start rule '" (clip-quote srule) "' is not defined"))
              (match (check-all-rules rules 0 nr rmap 0 (peglimits-max-expr-nodes slim) nil)
                ((r/Err msg) (r/Err msg))
                ((r/Ok has-cap)
