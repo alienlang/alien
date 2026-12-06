@@ -2148,7 +2148,9 @@ def xa_acr_rt_core_compact_blocks():
     ]
 
 # Emit the per-worker message-node magazine: a lock-free [head, count] list at sched TC+127600 that refills from
-# and spills to acr_msg_batches in 32-node batches, so steady fanout takes acr_msg_lock once per 32 nodes.
+# and spills to acr_msg_batches in B-node batches (B = 32 x 4 KiB on x86-64, 8 x 16 KiB on AArch64), so steady fanout
+# takes acr_msg_lock once per B nodes. A magazine keeps at most 2B nodes (256 KiB) warm per worker and is never trimmed;
+# the global pool counts only nodes on acr_msg_head and acr_msg_batches (acr_msg_cnt = |head| + B * |batches|).
 # local
 def xa_acr_rt_core_msg_mag():
     return [
@@ -2189,6 +2191,7 @@ def xa_acr_rt_core_msg_mag():
                     [sym("gb"), sym("i64"), [sym("sym-addr"), "acr_msg_batches"]],
                     [sym("ca"), sym("i64"), [sym("sym-addr"), "acr_msg_cnt"]],
                     [sym("ga"), sym("i64"), [sym("sym-addr"), "acr_msg_gact"]],
+                    [sym("bsz"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1], 8, 32]],
                     [sym("fst"), sym("i64"), 0],
                     [sym("n"), sym("i64"), 0]
                 ],
@@ -2219,7 +2222,7 @@ def xa_acr_rt_core_msg_mag():
                             0,
                             [sym("load"), sym("i64"), [sym("i64->ptr"), sym("fst")], 8]
                         ],
-                        [sym("set!"), sym("n"), 32]
+                        [sym("set!"), sym("n"), sym("bsz")]
                     ],
                     [
                         sym("let"),
@@ -2230,7 +2233,7 @@ def xa_acr_rt_core_msg_mag():
                         [sym("set!"), sym("fst"), sym("cur")],
                         [
                             sym("while"),
-                            [sym("and"), [sym("!="), sym("cur"), 0], [sym("<"), sym("n"), 32]],
+                            [sym("and"), [sym("!="), sym("cur"), 0], [sym("<"), sym("n"), sym("bsz")]],
                             [sym("set!"), sym("lst"), sym("cur")],
                             [sym("set!"), sym("cur"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0]],
                             [sym("set!"), sym("n"), [sym("+"), sym("n"), 1]]
@@ -2289,13 +2292,14 @@ def xa_acr_rt_core_msg_mag():
                 [
                     [sym("b"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ms")], 0]],
                     [sym("lst"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ms")], 0]],
+                    [sym("bsz"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1], 8, 32]],
                     [sym("i"), sym("i64"), 1],
                     [sym("lk"), sym("i64"), [sym("sym-addr"), "acr_msg_lock"]],
                     [sym("ca"), sym("i64"), [sym("sym-addr"), "acr_msg_cnt"]]
                 ],
                 [
                     sym("while"),
-                    [sym("<"), sym("i"), 32],
+                    [sym("<"), sym("i"), sym("bsz")],
                     [sym("set!"), sym("lst"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("lst")], 0]],
                     [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
                 ],
@@ -2311,7 +2315,7 @@ def xa_acr_rt_core_msg_mag():
                     sym("i64"),
                     [sym("i64->ptr"), sym("ms")],
                     8,
-                    [sym("-"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ms")], 8], 32]
+                    [sym("-"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ms")], 8], sym("bsz")]
                 ],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("lst")], 0, 0],
                 [
@@ -2324,7 +2328,7 @@ def xa_acr_rt_core_msg_mag():
                     [[sym("cnt"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ca")], 0]]],
                     [
                         sym("if"),
-                        [sym("<="), [sym("+"), sym("cnt"), 32], sym("cap")],
+                        [sym("<="), [sym("+"), sym("cnt"), sym("bsz")], sym("cap")],
                         [
                             sym("let"),
                             [
@@ -2339,7 +2343,7 @@ def xa_acr_rt_core_msg_mag():
                                 [sym("load"), sym("i64"), [sym("i64->ptr"), sym("gb")], 0]
                             ],
                             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("gb")], 0, sym("b")],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ca")], 0, [sym("+"), sym("cnt"), 32]],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ca")], 0, [sym("+"), sym("cnt"), sym("bsz")]],
                             [
                                 sym("store"),
                                 sym("i64"),
@@ -2663,7 +2667,11 @@ def xa_acr_rt_core_msg_pool():
                                 ],
                                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ms")], 0, sym("msg")],
                                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ms")], 8, sym("c")],
-                                [sym("if"), [sym("<"), sym("c"), 64], [sym("ret")]],
+                                [
+                                    sym("if"),
+                                    [sym("<"), sym("c"), [sym("if"), [sym("=="), [sym("arch-id")], 1], 16, 64]],
+                                    [sym("ret")]
+                                ],
                                 [sym("tailcall"), "rt_acr_msg_spill", sym("ms"), sym("cap"), sym("nsz")]
                             ]
                         ],
@@ -2834,6 +2842,8 @@ def xa_acr_rt_core_msg_pool_maint():
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("hd")], 0, 0],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("gb")], 0, 0],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_msg_cnt"]], 0, 0],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_msg_gact"]], 0, 0],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_msg_trim_act"]], 0, 0],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_msg_trim_ns"]], 0, 0],
                 [sym("store-rel"), sym("i64"), sym("lp"), 0, 0],
                 [
@@ -2954,7 +2964,18 @@ def xa_acr_rt_core_msg_pool_maint():
                     ],
                     [sym("ret"), 0]
                 ],
-                [sym("ret"), [sym("+"), sym("ts"), 251000000]]
+                [
+                    sym("let"),
+                    [
+                        [sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]],
+                        [sym("due"), sym("i64"), [sym("+"), sym("ts"), 251000000]]
+                    ],
+                    [sym("if"), [sym("<="), sym("now"), 0], [sym("ret"), 0]],
+                    [
+                        sym("ret"),
+                        [sym("if"), [sym(">"), sym("due"), sym("now")], sym("due"), [sym("+"), sym("now"), 10000000]]
+                    ]
+                ]
             ]
         ],
         [
@@ -2986,7 +3007,12 @@ def xa_acr_rt_core_msg_pool_maint():
                     ],
                     [
                         sym("if"),
-                        [sym("and"), [sym(">"), sym("cnt"), sym("keep")], [sym("!="), sym("b"), 0]],
+                        [
+                            sym("and"),
+                            [sym(">"), sym("cnt"), sym("keep")],
+                            [sym("!="), sym("b"), 0],
+                            [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("hd")], 0], 0]
+                        ],
                         [
                             sym("progn"),
                             [
@@ -2996,7 +3022,13 @@ def xa_acr_rt_core_msg_pool_maint():
                                 0,
                                 [sym("load"), sym("i64"), [sym("i64->ptr"), sym("b")], 8]
                             ],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ca")], 0, [sym("-"), sym("cnt"), 32]],
+                            [
+                                sym("store"),
+                                sym("i64"),
+                                [sym("i64->ptr"), sym("ca")],
+                                0,
+                                [sym("-"), sym("cnt"), [sym("if"), [sym("=="), [sym("arch-id")], 1], 8, 32]]
+                            ],
                             [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("lk")], 0, 0],
                             [sym("ret"), sym("b")]
                         ]

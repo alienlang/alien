@@ -283,7 +283,8 @@
                                (cons "ALIEN_ACR_URING_SEND_ALL" (if (equal t67-tier "epoll") "" "1"))
                                (cons "ALIEN_ACR_URING_SEND_POOL_CAP" (if (equal t67-tier "pool0") "0" ""))
                                (cons "ALIEN_ACR_MSG_POOL_CAP" (if (equal t67-tier "pool0") "0" ""))
-                               (cons "T67_POOL0" (if (equal t67-tier "pool0") "1" "")))
+                               (cons "T67_POOL0" (if (equal t67-tier "pool0") "1" ""))
+                               (cons "T67_REQUIRE_RING" (if (equal t67-tier "epoll") "" "1")))
                          base-env))
                 (t60-ring
                  (append (list (cons "ALIEN_ACR_IO_URING" "1") (cons "ALIEN_ACR_URING_PBUF" t60-ring)

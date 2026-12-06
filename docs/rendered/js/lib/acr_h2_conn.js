@@ -1330,20 +1330,15 @@ function acr_h2_conn__srvWorkerIdleExit(ss, w) {
  * After reporting a finished job, wait for the coordinator's verdict: t once pooled, nil to exit (told to
  * stop, coordinator gone, or no verdict by deadline-ns because the coordinator loop ended while the handler
  * swallowed its stop). Stray messages, such as a handler's leftovers, are dropped so no job inherits them.
- * A negative deadline-ns is a fresh budget of -deadline-ns ms, so the usual prompt verdict reads no clock; the
- * first stray message pins it to an absolute sys-time-ns deadline.
+ * rem-ms is the wait left until deadline-ns, which the caller derives from the same clock read, so only a
+ * stray message costs another clock read.
  */
-/** @param {Pid<AcrH2Conn__H2SrvCoordMsg>} coord @param {bigint} deadlineNs @caps (!io !actors) @returns {boolean} */
-function acr_h2_conn__srvWorkerVerdict(coord, deadlineNs) {
-  const rem = (
-    (deadlineNs < 0n)
-      ? al_wrap((0n - deadlineNs))
-      : al_wrap(al_div(al_wrap((deadlineNs - sysTimeNs())), 1000000n))
-  );
-  if ((rem <= 0n)) {
+/** @param {Pid<AcrH2Conn__H2SrvCoordMsg>} coord @param {bigint} deadlineNs @param {bigint} remMs @caps (!io !actors) @returns {boolean} */
+function acr_h2_conn__srvWorkerVerdict(coord, deadlineNs, remMs) {
+  if ((remMs <= 0n)) {
     return null;
   } else {
-    const __xar_msg = recvTimeout(rem); // recv-match
+    const __xar_msg = recvTimeout(remMs); // recv-match
     if (__xar_msg === null) {
       return null;
     } else {
@@ -1360,7 +1355,7 @@ function acr_h2_conn__srvWorkerVerdict(coord, deadlineNs) {
           return null;
         }
       }
-      return acr_h2_conn__srvWorkerVerdict(coord, ((deadlineNs < 0n) ? al_wrap((sysTimeNs() + al_wrap((rem * 1000000n)))) : deadlineNs));
+      return acr_h2_conn__srvWorkerVerdict(coord, deadlineNs, al_wrap(al_div(al_wrap((deadlineNs - sysTimeNs())), 1000000n)));
     }
   }
 }
