@@ -4015,7 +4015,7 @@ pub fn xa_air_l_sacc_rg_ok_p(rgs: Val) -> Val {
 }
 
 /// Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
-/// `p` (the builtin, unshadowed by a definition of that name), else nil.
+/// `p` (the builtin, unshadowed by a definition or the parameter of that name) with a fixnum literal `k`, else nil.
 pub fn xa_air_l_sacc_body_slot(params: Val, body: Val, fn_sigs: Val) -> Val {
     if ((!pairp(params)) || (!tail(params).is_none()) || (!pairp(body)) || (!tail(body).is_none())) {
         None
@@ -4026,8 +4026,10 @@ pub fn xa_air_l_sacc_body_slot(params: Val, body: Val, fn_sigs: Val) -> Val {
             symbolp(head(e)) &&
             symbolp(nth(1, e)) &&
             al_eq(nth(1, e), head(params)) &&
+            (!(al_eq(head(e), head(params)))) &&
             numberp(nth(2, e)) &&
-            (!(f64p(nth(2, e))))) {
+            (!(f64p(nth(2, e)))) &&
+            al_truthy(&(xa_air_l_fixnum_fits(nth(2, e))))) {
             let hn = symbol_to_string(head(e));
             if (((hn == "vec-ref") && (!(al_truthy(&(xa_sb_has_p(hn, fn_sigs)))))) ||
                 (al_truthy(&(xa_bi_alias_p(hn))) && (xa_bi_name(hn) == "vec-ref"))) {

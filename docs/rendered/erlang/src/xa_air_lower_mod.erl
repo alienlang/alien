@@ -4807,7 +4807,7 @@ xa_air_l_sacc_rg_ok_p(Rgs) ->
     end.
 
 %% Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
-%% `p` (the builtin, unshadowed by a definition of that name), else nil.
+%% `p` (the builtin, unshadowed by a definition or the parameter of that name) with a fixnum literal `k`, else nil.
 xa_air_l_sacc_body_slot(Params, Body, FnSigs) ->
     case ((not (is_list(Params) andalso Params =/= [])) orelse
         (not al_null(al_cdr(Params))) orelse
@@ -4821,8 +4821,10 @@ xa_air_l_sacc_body_slot(Params, Body, FnSigs) ->
                 is_atom(al_car(E)) andalso
                 is_atom(al_nth(1, E)) andalso
                 (al_nth(1, E) =:= al_car(Params)) andalso
+                (not (al_car(E) =:= al_car(Params))) andalso
                 is_number(al_nth(2, E)) andalso
-                (not is_float(al_nth(2, E)))) of
+                (not is_float(al_nth(2, E))) andalso
+                al_truthy(xa_air_l_fixnum_fits(al_nth(2, E)))) of
                 true ->
                     Hn = symbol_to_string(al_car(E)),
                     case (((Hn =:= "vec-ref") andalso (not al_truthy(xa_sb_has_p(Hn, FnSigs)))) orelse

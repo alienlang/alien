@@ -4651,7 +4651,7 @@ func xaAirLSaccRgOkP(rgs any) any {
 }
 
 // Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
-// `p` (the builtin, unshadowed by a definition of that name), else nil.
+// `p` (the builtin, unshadowed by a definition or the parameter of that name) with a fixnum literal `k`, else nil.
 func xaAirLSaccBodySlot(params any, body any, fnSigs any) any {
 	if ((!pairp(params)) || (!(alTail(params) == nil)) || (!pairp(body)) || (!(alTail(body) == nil))) {
 		return nil
@@ -4662,8 +4662,10 @@ func xaAirLSaccBodySlot(params any, body any, fnSigs any) any {
 			symbolp(alHead(e)) &&
 			symbolp(nth(1, e)) &&
 			alEq(nth(1, e), alHead(params)) &&
+			(!(alEq(alHead(e), alHead(params)))) &&
 			numberp(nth(2, e)) &&
-			(!(f64p(nth(2, e))))) {
+			(!(f64p(nth(2, e)))) &&
+			alTruthy(xaAirLFixnumFits(nth(2, e)))) {
 			hn := symbolToString(alHead(e))
 			if ((alEqual(hn, "vec-ref") && (!(alTruthy(xaSbHasP(hn, fnSigs))))) ||
 				(alTruthy(xaBiAliasP(hn)) && alEqual(xaBiName(hn), "vec-ref"))) {
