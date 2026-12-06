@@ -142,7 +142,10 @@
 ;;;            non-finite literals, LAG/LEAD defaults, flat set-op chains, stable ORDER BY) and the round-87 multimodal
 ;;;            regressions (tests/dw/dw_r87_multimodal_regress_test.aln), those five --strict-types --caps none, plus
 ;;;            the round-60/64/67/69/71 M2a/M1c storage/streaming/HTAP regressions (tests/dw/dw_r60_regress_test.aln,
-;;;            --strict-types), every mode plus AArch64 -O2 under qemu-aarch64.
+;;;            --strict-types), every mode plus AArch64 -O2 under qemu-aarch64, the Wave 6D R56/R58 Iceberg transform
+;;;            and REST CAS JSON regressions (tests/dw/dw_w6d_r5{6,8}_regress_test.aln, --strict-types --caps none,
+;;;            every mode plus AArch64) and the Wave 6D R56/R58 spill regressions (tests/dw/dw_w6d_r5{6,8}_spill_test.aln,
+;;;            every mode).
 ;;;   png      exp.png zero-caps strict compile, pure PNG decoder/encoder suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
 ;;;   jpeg     exp.jpeg zero-caps strict compile, pure JPEG baseline/progressive suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
 ;;;   image    exp.image zero-caps strict compile, pure Image/resize/normalize/PNM suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
@@ -2290,8 +2293,9 @@
           t1)))))
 
 ;; Section dw: the AlienDW M1a-W6D suite (its file and lock tests need the default capabilities), the round-54,
-;; round-56, Wave-5B R62, round-68 and round-87 strict pure regressions, and the round-60/64/67/69/71 M2a/M1c
-;; regressions (--strict-types) in every mode, plus all six regression suites on AArch64 -O2 under qemu-aarch64.
+;; round-56, Wave-5B R62, round-68, round-87, Wave-6D R56 and Wave-6D R58 strict pure regressions, and the
+;; round-60/64/67/69/71 M2a/M1c regressions (--strict-types) in every mode, plus the regressions on AArch64 -O2 under
+;; qemu-aarch64, and the Wave-6D R56 and R58 spill regressions (default capabilities) in every mode.
 (def run-dw (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-modes repo-dir alien "dw M1a-W6D suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W6D TEST SUITE: 21 / 21 PASS"
@@ -2314,7 +2318,17 @@
     (run-pure-a64 repo-dir alien tmp-dir "dw_r87" "tests/dw/dw_r87_multimodal_regress_test.aln")
     (run-modes repo-dir alien "dw_r60 regressions --strict-types" "tests/dw/dw_r60_regress_test.aln"
       (list "--strict-types") "ALIEN-DW R60 REGRESSION SUITE: 12 / 12 PASS" (all-modes))
-    (run-dw-r60-a64 repo-dir alien tmp-dir)))
+    (run-dw-r60-a64 repo-dir alien tmp-dir)
+    (run-modes repo-dir alien "dw_w6d_r56 Iceberg regressions --strict-types --caps none" "tests/dw/dw_w6d_r56_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "DW_W6D_R56_OK ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "dw_w6d_r56" "tests/dw/dw_w6d_r56_regress_test.aln")
+    (run-modes repo-dir alien "dw_w6d_r56 spill regressions" "tests/dw/dw_w6d_r56_spill_test.aln" nil
+      "DW_W6D_R56_SPILL_OK ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "dw_w6d_r58 REST regressions --strict-types --caps none" "tests/dw/dw_w6d_r58_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "DW_W6D_R58_OK ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "dw_w6d_r58" "tests/dw/dw_w6d_r58_regress_test.aln")
+    (run-modes repo-dir alien "dw_w6d_r58 spill regressions" "tests/dw/dw_w6d_r58_spill_test.aln" nil
+      "DW_W6D_R58_SPILL_OK ALL_TESTS_PASSED" (all-modes))))
 
 ;; Section png: zero-caps strict compile of exp.png, pure suite across all modes and AArch64, plus fixture/bomb/H2/M-A scale gate.
 (def run-png ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
