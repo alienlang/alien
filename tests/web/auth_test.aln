@@ -250,8 +250,119 @@
                                       (equal (resp-hdr (car m3) "retry-after") "1")
                                       (equal (resp-hdr (car m3) "x-ratelimit-remaining") "0")))))))))
 
+;; Build an HS256 token over raw header and payload JSON, signing the exact compact input with secret.
+(def- forge-hs256 ((secret str) (hdr-json str) (pl-json str)) -> str
+  (let ((inp (cat (crypto/base64url-nopad-encode hdr-json) "." (crypto/base64url-nopad-encode pl-json))))
+    (cat inp "." (crypto/base64url-nopad-encode (crypto/hmac-sha256 secret inp)))))
+
+;; True iff jwt-verify-hs256 rejects tok at now 1500 with no iss/aud policy.
+(def- jwt-rej ((secret str) (tok str)) -> bool
+  (match (auth/jwt-verify-hs256 secret tok 1500 nil nil) ((res/Err _) t) (_ nil)))
+
+;; Flip one bit of every byte of tok in turn and require each mutant to be rejected (exhaustive single-byte fuzz).
+(def- mutate-all-rejected ((secret str) (tok str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((m (cat (sub tok 0 i) (bytes-byte (fxxor (byte tok i) 1)) (sub tok (fx+ i 1) n))))
+      (and (jwt-rej secret m) (mutate-all-rejected secret tok (fx+ i 1) n)))))
+
+;; 6. Wave-4 JWT algorithm-confusion, duplicate-claim, encoding and exhaustive mutation regressions.
+(def- test-w4-jwt () -> bool
+  (let* ((secret "0123456789abcdef0123456789abcdef")
+         (hs "{\"alg\":\"HS256\",\"typ\":\"JWT\"}")
+         (pl "{\"sub\":\"u\",\"exp\":2000}")
+         (good (forge-hs256 secret hs pl))
+         (n (len good)))
+    (and
+      (chk "w4-jwt-forged-good-ok" (match (auth/jwt-verify-hs256 secret good 1500 nil nil) ((res/Ok p) (equal p pl)) (_ nil)))
+      (chk "w4-jwt-alg-lowercase" (jwt-rej secret (forge-hs256 secret "{\"alg\":\"hs256\"}" pl)))
+      (chk "w4-jwt-alg-none-lower" (jwt-rej secret (forge-hs256 secret "{\"alg\":\"none\"}" pl)))
+      (chk "w4-jwt-alg-missing" (jwt-rej secret (forge-hs256 secret "{\"typ\":\"JWT\"}" pl)))
+      (chk "w4-jwt-alg-dup" (jwt-rej secret (forge-hs256 secret "{\"alg\":\"none\",\"alg\":\"HS256\"}" pl)))
+      (chk "w4-jwt-alg-array" (jwt-rej secret (forge-hs256 secret "{\"alg\":[\"HS256\"]}" pl)))
+      (chk "w4-jwt-crit" (jwt-rej secret (forge-hs256 secret "{\"alg\":\"HS256\",\"crit\":[\"exp\"]}" pl)))
+      (chk "w4-jwt-b64-false" (jwt-rej secret (forge-hs256 secret "{\"alg\":\"HS256\",\"b64\":false}" pl)))
+      (chk "w4-jwt-dup-exp" (jwt-rej secret (forge-hs256 secret hs "{\"exp\":1,\"exp\":2000}")))
+      (chk "w4-jwt-dup-nbf" (jwt-rej secret (forge-hs256 secret hs "{\"exp\":2000,\"nbf\":1,\"nbf\":1}")))
+      (chk "w4-jwt-exp-string" (jwt-rej secret (forge-hs256 secret hs "{\"exp\":\"2000\"}")))
+      (chk "w4-jwt-exp-negative" (jwt-rej secret (forge-hs256 secret hs "{\"exp\":-5}")))
+      (chk "w4-jwt-exp-huge" (jwt-rej secret (forge-hs256 secret hs "{\"exp\":99999999999999999999}")))
+      (chk "w4-jwt-exp-null" (jwt-rej secret (forge-hs256 secret hs "{\"exp\":null}")))
+      (chk "w4-jwt-nbf-future-float" (jwt-rej secret (forge-hs256 secret hs "{\"exp\":2000,\"nbf\":1500.5}")))
+      (chk "w4-jwt-exp-float-ok"
+        (match (auth/jwt-verify-hs256 secret (forge-hs256 secret hs "{\"exp\":1500.5}") 1500 nil nil) ((res/Ok _) t) (_ nil)))
+      (chk "w4-jwt-payload-array" (jwt-rej secret (forge-hs256 secret hs "[1]")))
+      (chk "w4-jwt-wrong-secret" (jwt-rej "fedcba9876543210fedcba9876543210" good))
+      (chk "w4-jwt-leading-space" (jwt-rej secret (cat " " good)))
+      (chk "w4-jwt-trailing-newline" (jwt-rej secret (cat good "\n")))
+      (chk "w4-jwt-empty-sig" (jwt-rej secret (sub good 0 (fx+ (bytes-find-byte good (fx+ (bytes-find-byte good 0 46) 1) 46) 1))))
+      (chk "w4-jwt-std-b64-sig"
+        (jwt-rej secret (cat (sub good 0 (fx- n 2)) "+/")))
+      (chk "w4-jwt-now-negative" (match (auth/jwt-verify-hs256 secret good -1 nil nil) ((res/Err _) t) (_ nil)))
+      (chk "w4-jwt-now-huge" (match (auth/jwt-verify-hs256 secret good 1152921504606846975 nil nil) ((res/Err _) t) (_ nil)))
+      (chk "w4-jwt-exhaustive-bitflip" (mutate-all-rejected secret good 0 n)))))
+
+;; 7. Wave-4 rate limiter overflow, clock and cost regressions plus CSRF/PKCE edge cases.
+(def- test-w4-ratelimit-csrf-pkce () -> bool
+  (let* ((rl0 (match (auth/rate-limiter-new (auth/make-ratelimitcfg 5 1 4)) ((res/Ok r) r) (_ (error "rl"))))
+         (big (auth/rate-limiter-check rl0 "k" 1000 1152921504606846975))
+         (huge1 (auth/rate-limiter-check rl0 "k" 1000 10000000000000000))
+         (over (auth/rate-limiter-check rl0 "k" 1000 6))
+         (neg (auth/rate-limiter-check rl0 "k" 1000 -7))
+         (e1 (auth/rate-limiter-check rl0 "k" -1152921504606846976 5))
+         (e2 (auth/rate-limiter-check (auth/ratelimitres-limiter e1) "k" 1152921504606846975 5))
+         (e3 (auth/rate-limiter-check (auth/ratelimitres-limiter e2) "k" -1152921504606846976 1))
+         (secret "fedcba9876543210fedcba9876543210")
+         (rfc-v "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"))
+    (and
+      (chk "w4-rl-max-cost-no-wrap"
+        (and (not (auth/ratelimitres-allowed big)) (fx= (auth/ratelimitres-retry-after-ms big) 1000)
+             (fx= (auth/ratelimitres-remaining big) 5)))
+      (chk "w4-rl-1e16-cost-no-wrap"
+        (and (not (auth/ratelimitres-allowed huge1)) (fx= (auth/ratelimitres-retry-after-ms huge1) 1000)))
+      (chk "w4-rl-cost-over-cap-denied" (not (auth/ratelimitres-allowed over)))
+      (chk "w4-rl-negative-cost-free" (and (auth/ratelimitres-allowed neg) (fx= (auth/ratelimitres-remaining neg) 5)))
+      (chk "w4-rl-extreme-clock-no-trap"
+        (and (auth/ratelimitres-allowed e1) (fx= (auth/ratelimitres-remaining e1) 0)
+             (auth/ratelimitres-allowed e2) (fx= (auth/ratelimitres-remaining e2) 0)
+             (not (auth/ratelimitres-allowed e3))))
+      (chk "w4-csrf-empty-tokens" (not (auth/csrf-verify secret "s" "" "")))
+      (chk "w4-csrf-dot-only" (not (auth/csrf-verify secret "s" "." ".")))
+      (chk "w4-csrf-two-dots" (not (auth/csrf-verify secret "s" "a.b.c" "a.b.c")))
+      (chk "w4-csrf-short-nonce" (match (auth/csrf-token-make secret "s" "short") ((res/Err _) t) (_ nil)))
+      (chk "w4-pkce-43-ok" (auth/pkce-verifier-valid-p rfc-v))
+      (chk "w4-pkce-space" (not (auth/pkce-verifier-valid-p (cat (sub rfc-v 0 42) " "))))
+      (chk "w4-pkce-percent" (not (auth/pkce-verifier-valid-p (cat (sub rfc-v 0 42) "%"))))
+      (chk "w4-pkce-plus" (not (auth/pkce-verifier-valid-p (cat (sub rfc-v 0 42) "+"))))
+      (chk "w4-pkce-nul" (not (auth/pkce-verifier-valid-p (cat (sub rfc-v 0 42) (bytes-byte 0)))))
+      (chk "w4-pkce-utf8" (not (auth/pkce-verifier-valid-p (cat (sub rfc-v 0 41) (bytes-byte 195) (bytes-byte 169)))))
+      (chk "w4-pkce-empty-challenge" (not (auth/pkce-verify-s256 rfc-v "")))
+      (chk "w4-ct-eq-symmetric" (and (not (auth/auth-ct-eq "abc" "abd")) (not (auth/auth-ct-eq "abd" "abc")))))))
+
+;; 8. Wave-4 CSRF form fallback only for the exact form-urlencoded media type.
+(def- test-w4-csrf-form-ct () -> bool
+  (let* ((secret "fedcba9876543210fedcba9876543210")
+         (origin "https://app.example.com")
+         (cfg (match (auth/csrf-cfg-build secret "__Host-csrf" "x-csrf-token" origin) ((res/Ok c) c) (_ (error "cfg"))))
+         (tok (match (auth/csrf-token-make secret "sess-99" "nonce-0123456789abcdef") ((res/Ok tk) tk) (_ (error "tok"))))
+         (ok-h (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+         (mw-h (funcall (auth/csrf-middleware cfg (lambda ((_req wt/WebReq)) -> (? str) "sess-99")) ok-h))
+         (env (mk-env 1700000000000))
+         (post (lambda ((ct str)) -> i64
+                 (wt/webresp-status
+                   (funcall mw-h (mk-req "POST" "/f" (list (cons "origin" origin)
+                                                           (cons "cookie" (cat "__Host-csrf=" tok))
+                                                           (cons "content-type" ct))
+                                   (wt/ReqBytes (cat "csrf_token=" tok))) env)))))
+    (and
+      (chk "w4-csrf-form-params-ok" (fx= (funcall post "application/x-www-form-urlencoded; charset=utf-8") 200))
+      (chk "w4-csrf-form-upper-ok" (fx= (funcall post "APPLICATION/X-WWW-FORM-URLENCODED") 200))
+      (chk "w4-csrf-form-subtype-suffix-403" (fx= (funcall post "application/x-www-form-urlencodedX") 403))
+      (chk "w4-csrf-form-json-403" (fx= (funcall post "application/json") 403)))))
+
 ;; Run all exp.web.auth tests.
 (def main () -> i64
-  (if (and (test-ct-eq) (test-jwt-hs256) (test-csrf) (test-pkce) (test-rate-limiter))
+  (if (and (test-ct-eq) (test-jwt-hs256) (test-csrf) (test-pkce) (test-rate-limiter)
+           (test-w4-jwt) (test-w4-ratelimit-csrf-pkce) (test-w4-csrf-form-ct))
     0
     1))
