@@ -718,18 +718,20 @@
     "mmv_done:\n" \
     "    cp.async.wait_group 0;\n    bar.sync 0;\n" \
     "    mov.u32 %r0, w4t_dyn; mad.lo.u32 %r0, %thread, 32, %r0;\n" \
-    "    setp.ne.u32 %p, %warp, 0; @%p bra mmv_publish;\n" \
-    "    bar.sync 0; mov.u32 %r1, 1;\n" \
+    "    setp.eq.u32 %p, %warp, 0; @%p bra mmv_after_publish;\n" \
+    "    st.shared.v2.f64 [%r0], {%sum0, %sum1}; st.shared.v2.f64 [%r0+16], {%sum2, %sum3};\n" \
+    "mmv_after_publish:\n" \
+    "    bar.sync 0;\n" \
+    "    setp.ne.u32 %p, %warp, 0; @%p bra mmv_exit;\n" \
+    "    mov.u32 %r1, 1;\n" \
     "mmv_reduce:\n" \
     "    add.u32 %r0, %r0, 1024;\n" \
     "    ld.shared.v2.f64 {%f64a, %f64b}, [%r0]; add.f64 %sum0, %sum0, %f64a; add.f64 %sum1, %sum1, %f64b;\n" \
     "    ld.shared.v2.f64 {%f64a, %f64b}, [%r0+16]; add.f64 %sum2, %sum2, %f64a; add.f64 %sum3, %sum3, %f64b;\n" \
     "    add.u32 %r1, %r1, 1; setp.lt.u32 %p, %r1, 8; @%p bra mmv_reduce;\n" \
     W4T_MMV_OUTS(ty, store, retry) \
-    "    ret;\n" \
-    "mmv_publish:\n" \
-    "    st.shared.v2.f64 [%r0], {%sum0, %sum1}; st.shared.v2.f64 [%r0+16], {%sum2, %sum3};\n" \
-    "    bar.sync 0;\n    ret;\n}\n"
+    "mmv_exit:\n" \
+    "    ret;\n}\n"
 
 static const char RT_CUDA_W4_TURBO_PTX[] =
     W4T_PTX_PACK
