@@ -303,7 +303,7 @@
   (def- start-error ((backend str)) -> str !ffi
     (if (has-ctl-char-p backend) "ERR_INVALID_ARG invalid backend: control byte" (last-error)))
 
-  ;; Creates the in-process runtime for backend ("cpu", "cuda" or "auto"; threads <= 0 keeps the daemon
+  ;; Creates the in-process runtime for backend ("cpu", "cuda", "vulkan" or "auto"; threads <= 0 keeps the daemon
   ;; default) and allocates the session scratch, returning (ok . RtFfiSession) or (err . msg).
   (def rtf-start ((backend str) (threads i64)) -> (pair sym any) !ffi
     (let ((st (create-runtime backend threads)))
