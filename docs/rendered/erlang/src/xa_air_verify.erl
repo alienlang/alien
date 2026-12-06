@@ -1715,7 +1715,9 @@ xa_air_v_known_sys_p(Sname) ->
         (Sname =:= "prlimit64") orelse
         (Sname =:= "seccomp") orelse
         (Sname =:= "close_range") orelse
-        (Sname =:= "fchmod")).
+        (Sname =:= "fchmod") orelse
+        (Sname =:= "io_uring_setup") orelse
+        (Sname =:= "io_uring_enter")).
 
 %% Checks whether an operand refers to static imm-data or an immutable SSA value.
 xa_air_v_op_immutable_p(Op, Valtbl, Blocks) ->

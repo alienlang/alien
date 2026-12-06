@@ -84,6 +84,7 @@ xa_air_rt_full_data_forms_pal(Pal) ->
             xa_air_rt_w1d_data(),
             xa_air_rt_w1s_data(),
             xa_air_rt_w1f_data(),
+            xa_air_rt_w1u_data(),
             xa_air_rt_w2s_data(),
             xa_air_rt_w2p_data(),
             Pal
@@ -100,6 +101,7 @@ xa_air_rt_full_merged_forms() ->
         xa_air_rt_w1d_routines(),
         xa_air_rt_w1s_routines(),
         xa_air_rt_w1f_routines(),
+        xa_air_rt_w1u_routines(),
         xa_air_rt_w2s_routines(),
         xa_air_rt_w2p_routines(),
         xa_air_rt_pal_routines()
@@ -132,6 +134,7 @@ xa_air_rt_full_merged_forms_for(Target) ->
                 xa_air_rt_w1d_data(),
                 xa_air_rt_w1s_data(),
                 xa_air_rt_w1f_data(),
+                xa_air_rt_w1u_data(),
                 xa_air_rt_w2s_data(),
                 xa_air_rt_w2p_data(),
                 xa_air_rt_pal_data(),
@@ -143,6 +146,7 @@ xa_air_rt_full_merged_forms_for(Target) ->
                 xa_air_rt_w1d_routines(),
                 xa_air_rt_w1s_routines(),
                 xa_air_rt_w1f_routines(),
+                xa_air_rt_w1u_routines(),
                 xa_air_rt_w2s_routines(),
                 xa_air_rt_w2p_routines(),
                 xa_air_rt_pal_routines(),
@@ -516,7 +520,17 @@ xa_air_rt_bclo_table() ->
             ["fd_fdatasync", 1],
             ["fd_ftruncate", 2],
             ["fd_fsync_dir", 1],
-            ["fd_flock", 2]
+            ["fd_flock", 2],
+            ["fd_mmap_ro", 3],
+            ["fd_munmap", 1],
+            ["fd_mmap_len", 1],
+            ["fd_mmap_read_u8", 3],
+            ["fd_mmap_read_i64", 2],
+            ["fd_mmap_read_i64_vec", 3],
+            ["fd_mmap_read_f64_vec", 3],
+            ["uring_probe", 0],
+            ["uring_batch_pwrite_sync", 4],
+            ["uring_batch_pread_u8", 3]
         ],
         M2
     ),
@@ -2018,7 +2032,8 @@ xa_air_rt_jit_syms_from(Lmap) ->
         "rt_rl_stdin_poison",
         "rt_proc_tab",
         "rt_has_avx2_fma",
-        "rt_has_sha_ni"
+        "rt_has_sha_ni",
+        "rt_mmap_tab"
     ],
     All = xa_append_fast(
         xa_air_rt_jit_filter_keys(maps:keys(Lmap), nil),

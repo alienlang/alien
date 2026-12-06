@@ -8877,7 +8877,16 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "ffi-f64-dot-ptr") ||
 				alEqual(nm, "ffi-f64-dot-norm-ptr")) {
 				return "ffi"
-			} else if (alEqual(nm, "fd-pread") || alEqual(nm, "fd-pread-u8") || alEqual(nm, "fd-size")) {
+			} else if (alEqual(nm, "fd-pread") ||
+				alEqual(nm, "fd-pread-u8") ||
+				alEqual(nm, "fd-size") ||
+				alEqual(nm, "fd-mmap-ro") ||
+				alEqual(nm, "fd-munmap") ||
+				alEqual(nm, "fd-mmap-len") ||
+				alEqual(nm, "fd-mmap-read-u8") ||
+				alEqual(nm, "fd-mmap-read-i64") ||
+				alEqual(nm, "fd-mmap-read-i64-vec") ||
+				alEqual(nm, "fd-mmap-read-f64-vec")) {
 				return "fs-ro"
 			} else if (alEqual(nm, "fd-open") ||
 				alEqual(nm, "fd-close") ||
@@ -8972,6 +8981,10 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "unix-write-bounded") ||
 				alEqual(nm, "unix-close")) {
 				return "net"
+			} else if (alEqual(nm, "uring-probe") || alEqual(nm, "uring-batch-pread-u8")) {
+				return "fs-ro"
+			} else if alEqual(nm, "uring-batch-pwrite-sync") {
+				return "fs-rw"
 			} else {
 				return nil
 			}

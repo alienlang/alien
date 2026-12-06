@@ -8438,7 +8438,16 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "ffi-f64-dot-ptr") ||
                     (nm == "ffi-f64-dot-norm-ptr")) {
                     "ffi"
-                } else if ((nm == "fd-pread") || (nm == "fd-pread-u8") || (nm == "fd-size")) {
+                } else if ((nm == "fd-pread") ||
+                    (nm == "fd-pread-u8") ||
+                    (nm == "fd-size") ||
+                    (nm == "fd-mmap-ro") ||
+                    (nm == "fd-munmap") ||
+                    (nm == "fd-mmap-len") ||
+                    (nm == "fd-mmap-read-u8") ||
+                    (nm == "fd-mmap-read-i64") ||
+                    (nm == "fd-mmap-read-i64-vec") ||
+                    (nm == "fd-mmap-read-f64-vec")) {
                     "fs-ro"
                 } else if ((nm == "fd-open") ||
                     (nm == "fd-close") ||
@@ -8535,6 +8544,10 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "unix-write-bounded") ||
                     (nm == "unix-close")) {
                     "net"
+                } else if ((nm == "uring-probe") || (nm == "uring-batch-pread-u8")) {
+                    "fs-ro"
+                } else if (nm == "uring-batch-pwrite-sync") {
+                    "fs-rw"
                 } else {
                     None
                 }
