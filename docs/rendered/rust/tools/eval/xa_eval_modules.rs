@@ -1,0 +1,3051 @@
+// [Alien pure view (rust) | 130 fns, 0 structs | 0 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// ---- flow analysis: which quasiquote nodes / quoted symbols of a module's macros (and of the helper functions
+/// whose result reaches a macro result) can become part of an expansion ----
+/// fl is t when the value of the expression may reach the macro result (the default for anything the analysis does
+/// not positively know to be consumed as data). The only constructs that stop the flow are listed in
+/// xae-mfl-consume-p (comparisons, predicates, arithmetic, string builders), conditions of if/cond, case keys and
+/// the key/probe arguments of lookups (assoc/member/map-get/get). acc collects the nodes (pairs) that are
+/// templates and, as strings, the names of variables and functions that were seen in a flowing position (fv, the
+/// set of those names from the previous pass, makes let-bound variables and helper results flow: fixpoint).
+/// Identifies data-consuming primitives (comparisons, predicates, math, string builders) that halt template flow.
+pub fn xae_mfl_consume_p(hn: Val) -> Val {
+    (
+        (hn == "equal") ||
+        (
+            (hn == "eq") ||
+            (
+                (hn == "null") ||
+                (
+                    (hn == "not") ||
+                    (
+                        (hn == "pairp") ||
+                        (
+                            (hn == "symbolp") ||
+                            (
+                                (hn == "numberp") ||
+                                (
+                                    (hn == "stringp") ||
+                                    (
+                                        (hn == "atom") ||
+                                        (
+                                            (hn == "length") ||
+                                            (
+                                                (hn == "len") ||
+                                                (
+                                                    (hn == "has") ||
+                                                    (
+                                                        (hn == "map-has") ||
+                                                        (
+                                                            (hn == "str") ||
+                                                            (
+                                                                (hn == "cat") ||
+                                                                (
+                                                                    (hn == "format-sexp") ||
+                                                                    (
+                                                                        (hn == "error") ||
+                                                                        (
+                                                                            (hn == "=") ||
+                                                                            (
+                                                                                (hn == "<") ||
+                                                                                (
+                                                                                    (hn == ">") ||
+                                                                                    (
+                                                                                        (hn == "<=") ||
+                                                                                        (
+                                                                                            (hn == ">=") ||
+                                                                                            (
+                                                                                                (hn == "+") ||
+                                                                                                (
+                                                                                                    (hn == "-") ||
+                                                                                                    (
+                                                                                                        (hn == "*") ||
+                                                                                                        (
+                                                                                                            (hn == "/") ||
+                                                                                                            (
+                                                                                                                (hn == "mod") ||
+                                                                                                                (
+                                                                                                                    (hn == "fx=") ||
+                                                                                                                    (
+                                                                                                                        (hn == "fx<") ||
+                                                                                                                        ((hn == "fx>") || ((hn == "fx<=") || ((hn == "fx>=") || ((hn == "fx+") || (hn == "fx-")))))
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// results are (parts of) their arguments: the arguments flow when the call's value does
+pub fn xae_mfl_derive_p(hn: Val) -> Val {
+    (
+        (hn == "car") ||
+        (
+            (hn == "cdr") ||
+            (
+                (hn == "cadr") ||
+                (
+                    (hn == "cddr") ||
+                    (
+                        (hn == "caar") ||
+                        (
+                            (hn == "nth") ||
+                            (
+                                (hn == "first") ||
+                                ((hn == "second") || ((hn == "third") || ((hn == "rest") || (hn == "last"))))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Recognizes lookup primitives (assoc, member, map-get, get) whose quoted probe keys are data, not templates.
+pub fn xae_mfl_lookup_p(hn: Val) -> Val {
+    ((hn == "assoc") || ((hn == "member") || ((hn == "map-get") || (hn == "get"))))
+}
+
+/// Pointer-identity membership test used to recognize flow-tagged AST template nodes without structural equality.
+pub fn xae_mfl_memq<A>(x: A, xs: Vec<A>) -> bool {
+    if xs.is_none() {
+        None
+    } else if al_eq(x, head(xs)) {
+        true
+    } else {
+        xae_mfl_memq(x, tail(xs))
+    }
+}
+
+/// Checks whether a symbol's lowercase name is in the set of flowing variable/helper names.
+pub fn xae_mfl_name_in_p(v: Val, fv: Val) -> Val {
+    (symbolp(v) && ((!v.is_none()) && (!fv.get(string_downcase(v.to_string())).is_none())))
+}
+
+/// Checks whether any variable in a bind/mv-let target list (bare or typed pair) is in the flowing-names set.
+pub fn xae_mfl_names_in_p(vs: Val, fv: Val) -> Val {
+    if pairp(vs).is_none() {
+        None
+    } else if al_truthy(&(xae_mfl_name_in_p((if pairp(head(vs)) { head(head(vs)) } else { head(vs) }), fv))) {
+        true
+    } else {
+        xae_mfl_names_in_p(tail(vs), fv)
+    }
+}
+
+/// Recognizes (quote ...) AST nodes during macro template flow analysis.
+pub fn xae_mfl_quote_form_p(x: Val) -> Val {
+    (
+        pairp(x) &&
+        (symbolp(head(x)) && ((string_downcase(head(x).to_string()) == "quote") && pairp(tail(x))))
+    )
+}
+
+/// Recognizes quoted def/defun/def-/defun-local/defmacro keywords so emitted definition names stay use-site local.
+pub fn xae_mfl_definer_quote_p(x: Val) -> Val {
+    if al_truthy(&(xae_mfl_quote_form_p(x))) {
+        if symbolp(nth(1, x)) {
+            {
+                let s = string_downcase((nth(1, x)).to_string());
+                (
+                    (s == "def") ||
+                    ((s == "defun") || ((s == "def-") || ((s == "defun-local") || (s == "defmacro"))))
+                )
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Mutual-recursion helper dispatching sub-expression flow analysis to xae-mfl-expr.
+pub fn xae_mfl_sub(e: Val, fl: Val, fv: Val, acc: Val) -> Val {
+    xae_mfl_expr(e, fl, fv, acc)
+}
+
+/// Runs flow analysis across every expression in a list with a uniform flowing flag.
+pub fn xae_mfl_list(xs: Val, fl: Val, fv: Val, acc: Val) -> Val {
+    if pairp(xs) {
+        xae_mfl_list(tail(xs), fl, fv, xae_mfl_sub(head(xs), fl, fv, acc))
+    } else {
+        acc
+    }
+}
+
+/// lookup arguments: quoted probes are only compared, the other arguments (the table) flow with the call
+/// a table that is itself computed (a call) and probed with a quoted key is data: its quoted keys must keep matching the
+/// plain probe, so it is not a template and the helpers building it keep their run-time values
+/// Recognizes non-quote call expressions when detecting computed lookup tables probed by quoted keys.
+pub fn xae_mfl_call_form_p(x: Val) -> Val {
+    (pairp(x) && (symbolp(head(x)) && (!al_truthy(&(xae_mfl_quote_form_p(x))))))
+}
+
+/// Checks whether any argument to a lookup call is a quoted probe literal.
+pub fn xae_mfl_any_quote_p(xs: Val) -> Val {
+    if (!pairp(xs)) {
+        None
+    } else if al_truthy(&(xae_mfl_quote_form_p(head(xs)))) {
+        true
+    } else {
+        xae_mfl_any_quote_p(tail(xs))
+    }
+}
+
+/// Analyzes lookup arguments so quoted probes and computed tables probed by quoted keys do not flow as templates.
+pub fn xae_mfl_lookup_args_in(xs: Val, fl: Val, qp: Val, fv: Val, acc: Val) -> Val {
+    if pairp(xs) {
+        xae_mfl_lookup_args_in(tail(xs), fl, qp, fv, xae_mfl_sub(head(xs), if al_truthy(&(fl)) {
+            (
+                (!al_truthy(&(xae_mfl_quote_form_p(head(xs))))) &&
+                (!(al_truthy(&(qp)) && al_truthy(&(xae_mfl_call_form_p(head(xs))))))
+            )
+        } else {
+            None
+        }, fv, acc))
+    } else {
+        acc
+    }
+}
+
+/// Entry wrapper analyzing assoc/member/map-get/get arguments for data-vs-template flow.
+pub fn xae_mfl_lookup_args(xs: Val, fl: Val, fv: Val, acc: Val) -> Val {
+    xae_mfl_lookup_args_in(xs, fl, xae_mfl_any_quote_p(xs), fv, acc)
+}
+
+/// (list 'def 'name ...) builds a definition: the quoted name belongs to the use site
+pub fn xae_mfl_list_args(xs: Val, fv: Val, acc: Val) -> Val {
+    if (pairp(xs) && al_truthy(&(xae_mfl_definer_quote_p(head(xs)))) && pairp(tail(xs))) {
+        xae_mfl_list(tail(tail(xs)), true, fv, xae_mfl_sub(nth(1, xs), (!(al_truthy(&(xae_mfl_quote_form_p(nth(1, xs)))))), fv, acc))
+    } else {
+        xae_mfl_list(xs, true, fv, acc)
+    }
+}
+
+/// Pushes elements of a quasiquoted vector onto the macro-hygiene flow worklist at the same nesting depth.
+pub fn xae_mfl_push_vec(v: Val, i: Val, depth: Val, stk: Val) -> Val {
+    if (i < 0) {
+        stk
+    } else {
+        xae_mfl_push_vec(v, al_wrap((i - 1)), depth, cons(cons(al_at(v, i), depth), stk))
+    }
+}
+
+/// Iterative quasiquote walker that propagates flow into depth-0 unquote holes except under quoted holes ',x.
+pub fn xae_mfl_qq_loop(stk: Val, fl: Val, fv: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else {
+        let top = head(stk);
+        let q = head(top);
+        let depth = tail(top);
+        let rem = tail(stk);
+        if vecp(q) {
+            xae_mfl_qq_loop(xae_mfl_push_vec(q, al_wrap((q.len() - 1)), depth, rem), fl, fv, acc)
+        } else if pairp(q).is_none() {
+            xae_mfl_qq_loop(rem, fl, fv, acc)
+        } else {
+            let hd = head(q);
+            let tl = tail(q);
+            if (symbolp(hd) &&
+                ((string_downcase(hd.to_string()) == "unquote") ||
+                    (string_downcase(hd.to_string()) == "unquote-splicing")) &&
+                pairp(tl) &&
+                tail(tl).is_none()) {
+                if (depth == 0) {
+                    xae_mfl_qq_loop(rem, fl, fv, xae_mfl_sub(head(tl), fl, fv, acc))
+                } else {
+                    xae_mfl_qq_loop(cons(cons(head(tl), (depth - 1)), rem), fl, fv, acc)
+                }
+            } else if (symbolp(hd) &&
+                (string_downcase(hd.to_string()) == "quasiquote") &&
+                pairp(tl) &&
+                tail(tl).is_none()) {
+                xae_mfl_qq_loop(cons(cons(head(tl), (depth + 1)), rem), fl, fv, acc)
+            } else if (symbolp(hd) &&
+                (string_downcase(hd.to_string()) == "quote") &&
+                (depth == 0) &&
+                pairp(tl) &&
+                tail(tl).is_none() &&
+                al_truthy(&(xae_mtp_hole_p(head(tl))))) {
+                xae_mfl_qq_loop(rem, fl, fv, xae_mfl_sub(nth(1, head(tl)), None, fv, acc))
+            } else {
+                xae_mfl_qq_loop(cons(cons(hd, depth), cons(cons(tl, depth), rem)), fl, fv, acc)
+            }
+        }
+    }
+}
+
+/// Analyzes cond clauses treating tests as non-flowing conditions and trailing bodies as flowing with the cond.
+pub fn xae_mfl_clauses(cls: Val, fl: Val, fv: Val, acc: Val) -> Val {
+    if pairp(cls).is_none() {
+        acc
+    } else {
+        let cl = head(cls);
+        xae_mfl_clauses(tail(cls), fl, fv, (if pairp(cl).is_none() { acc } else { (if pairp(tail(cl)).is_none() { xae_mfl_sub(head(cl), fl, fv, acc) } else { xae_mfl_list(tail(cl), fl, fv, xae_mfl_sub(head(cl), None, fv, acc)) }) }))
+    }
+}
+
+/// Analyzes case/match/recv-match arm bodies while ignoring pattern/key heads.
+pub fn xae_mfl_body_clauses(cls: Val, fl: Val, fv: Val, acc: Val) -> Val {
+    if pairp(cls).is_none() {
+        acc
+    } else {
+        let cl = head(cls);
+        xae_mfl_body_clauses(tail(cls), fl, fv, (if pairp(cl) { xae_mfl_list(tail(cl), fl, fv, acc) } else { acc }))
+    }
+}
+
+/// Propagates flow to a let binding's initializer only if the bound variable itself is in the flowing-names set.
+pub fn xae_mfl_let_bnds(bnds: Val, fv: Val, acc: Val) -> Val {
+    if pairp(bnds).is_none() {
+        acc
+    } else {
+        let b = head(bnds);
+        xae_mfl_let_bnds(tail(bnds), fv, if (pairp(b) && pairp(tail(b))) {
+            xae_mfl_sub(nth(1, b), xae_mfl_name_in_p((if pairp(head(b)) { head(head(b)) } else { head(b) }), fv), fv, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Records flowing call nodes/callee names and routes argument flow according to consume/derive/lookup/list rules.
+pub fn xae_mfl_call(e: Val, hd: Val, hn: Val, tl: Val, fl: Val, fv: Val, acc: Val) -> Val {
+    let acc1 = (if (al_truthy(&(fl)) && (!hd.is_none())) { cons(e, cons(hn, acc)) } else { acc });
+    if al_truthy(&(xae_mfl_consume_p(hn))) {
+        xae_mfl_list(tl, None, fv, acc1)
+    } else if al_truthy(&(xae_mfl_derive_p(hn))) {
+        xae_mfl_list(tl, fl, fv, acc1)
+    } else if al_truthy(&(xae_mfl_lookup_p(hn))) {
+        xae_mfl_lookup_args(tl, fl, fv, acc1)
+    } else if ((hn == "map-get-or") || (hn == "get-or")) {
+        if (pairp(tl) && pairp(tail(tl))) {
+            let acc2 = xae_mfl_lookup_args(vec![head(tl), head(tail(tl))], fl, fv, acc1);
+            xae_mfl_list(tail(tail(tl)), fl, fv, acc2)
+        } else {
+            xae_mfl_list(tl, fl, fv, acc1)
+        }
+    } else if (hn == "list") {
+        xae_mfl_list_args(tl, fv, acc1)
+    } else {
+        xae_mfl_list(tl, true, fv, acc1)
+    }
+}
+
+/// Core flow-analysis visitor collecting quasiquote/quoted-symbol template nodes and flowing variable/helper names.
+pub fn xae_mfl_expr(e: Val, fl: Val, fv: Val, acc: Val) -> Val {
+    if symbolp(e) {
+        if (al_truthy(&(fl)) && (!e.is_none())) {
+            cons(string_downcase(e.to_string()), acc)
+        } else {
+            acc
+        }
+    } else if pairp(e).is_none() {
+        acc
+    } else {
+        let hd = head(e);
+        let tl = tail(e);
+        if symbolp(hd).is_none() {
+            xae_mfl_list(e, true, fv, acc)
+        } else {
+            let hn = string_downcase(hd.to_string());
+            if (hn == "__xa_vec_lit") {
+                acc
+            } else if (hn == "quote") {
+                if (al_truthy(&(fl)) && pairp(tl) && symbolp(head(tl)) && (!head(tl).is_none())) {
+                    cons(e, acc)
+                } else {
+                    acc
+                }
+            } else if (hn == "quasiquote") {
+                if (pairp(tl) && tail(tl).is_none()) {
+                    xae_mfl_qq_loop(vec![cons(head(tl), 0)], fl, fv, (if al_truthy(&(fl)) { cons(e, acc) } else { acc }))
+                } else {
+                    acc
+                }
+            } else if (hn == "if") {
+                if pairp(tl) {
+                    xae_mfl_list(tail(tl), fl, fv, xae_mfl_sub(head(tl), None, fv, acc))
+                } else {
+                    acc
+                }
+            } else if (hn == "cond") {
+                xae_mfl_clauses(tl, fl, fv, acc)
+            } else if ((hn == "let") || (hn == "let*") || (hn == "par-let")) {
+                if pairp(tl) {
+                    xae_mfl_list(tail(tl), fl, fv, xae_mfl_let_bnds(head(tl), fv, acc))
+                } else {
+                    acc
+                }
+            } else if ((hn == "bind") || (hn == "mv-let")) {
+                if (pairp(tl) && pairp(tail(tl))) {
+                    xae_mfl_list(tail(tail(tl)), fl, fv, xae_mfl_sub(nth(1, tl), xae_mfl_names_in_p(head(tl), fv), fv, acc))
+                } else {
+                    acc
+                }
+            } else if (hn == "lambda") {
+                if pairp(tl) {
+                    let after = tail(tl);
+                    let body = if (pairp(after) &&
+                            symbolp(head(after)) &&
+                            (string_downcase(head(after).to_string()) == "->") &&
+                            pairp(tail(after))) {
+                        tail(tail(after))
+                    } else {
+                        after
+                    };
+                    xae_mfl_list(body, fl, fv, acc)
+                } else {
+                    acc
+                }
+            } else if (hn == "case") {
+                if pairp(tl) {
+                    xae_mfl_body_clauses(tail(tl), fl, fv, xae_mfl_sub(head(tl), None, fv, acc))
+                } else {
+                    acc
+                }
+            } else if (hn == "match") {
+                if pairp(tl) {
+                    xae_mfl_body_clauses(tail(tl), fl, fv, xae_mfl_sub(head(tl), true, fv, acc))
+                } else {
+                    acc
+                }
+            } else if (hn == "recv-match") {
+                xae_mfl_body_clauses(tl, fl, fv, acc)
+            } else if ((hn == "and") ||
+                (hn == "or") ||
+                (hn == "progn") ||
+                (hn == "values") ||
+                (hn == "catch-return") ||
+                (hn == "return-val") ||
+                (hn == "with-arena") ||
+                (hn == "future") ||
+                (hn == "->>")) {
+                xae_mfl_list(tl, fl, fv, acc)
+            } else {
+                xae_mfl_call(e, hd, hn, tl, fl, fv, acc)
+            }
+        }
+    }
+}
+
+/// Analyzes a function/macro body so only the final tail expression flows into its return value.
+pub fn xae_mfl_body_loop(xs: Val, fv: Val, acc: Val) -> Val {
+    if pairp(xs).is_none() {
+        acc
+    } else if pairp(tail(xs)).is_none() {
+        xae_mfl_sub(head(xs), true, fv, acc)
+    } else {
+        xae_mfl_body_loop(tail(xs), fv, xae_mfl_sub(head(xs), None, fv, acc))
+    }
+}
+
+/// body forms of a (def name params [-> ret] [!caps] body...) form
+pub fn xae_mfl_def_body(f: Val) -> Val {
+    let after = tail(tail(tail(f)));
+    let hasret = (pairp(after) && (symbolp(head(after)) && (string_downcase(head(after).to_string()) == "->")));
+    let after1 = (if al_truthy(&(hasret)) { tail(tail(after)) } else { after });
+    let hascap = if pairp(after1) {
+        if pairp(tail(after1)) {
+            al_or(
+                xae_sym_bang_p(head(after1)),
+                || (if pairp(head(after1)) { xae_sym_bang_p(head(head(after1))) } else { None })
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if al_truthy(&(hascap)) {
+        tail(after1)
+    } else {
+        after1
+    }
+}
+
+/// the analysable functions of a module: (macro-p name body-forms); macros always return their body's value,
+/// helper functions only when some flowing position names them (name in fv)
+pub fn xae_mfl_specs(forms: Val, acc: Val) -> Val {
+    if pairp(forms).is_none() {
+        reverse(acc)
+    } else {
+        let f = head(forms);
+        xae_mfl_specs(tail(forms), if (pairp(f) && symbolp(head(f)) && pairp(tail(f)) && pairp(tail(tail(f)))) {
+            {
+                let hn = string_downcase(head(f).to_string());
+                if ((hn == "defmacro") && symbolp(nth(1, f))) {
+                    cons(vec![true, "", tail(tail(tail(f)))], acc)
+                } else if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
+                    (!(xae_def_hdr_name(nth(1, f))).is_none())) {
+                    cons(
+                        vec![None, string_downcase((xae_def_hdr_name(nth(1, f))).to_string()), xae_mfl_def_body(f)],
+                        acc
+                    )
+                } else {
+                    acc
+                }
+            }
+        } else {
+            acc
+        })
+    }
+}
+
+/// Checks whether a module defines at least one defmacro so hygiene flow analysis can be skipped otherwise.
+pub fn xae_mfl_has_macro_p(specs: Val) -> Val {
+    if specs.is_none() {
+        None
+    } else if al_truthy(&(head(head(specs)))) {
+        true
+    } else {
+        xae_mfl_has_macro_p(tail(specs))
+    }
+}
+
+/// Runs one flow-analysis pass over all module macros and any helper functions currently marked flowing.
+pub fn xae_mfl_pass(specs: Val, fv: Val, acc: Val) -> Val {
+    if specs.is_none() {
+        acc
+    } else {
+        let sp = head(specs);
+        xae_mfl_pass(tail(specs), fv, if (al_truthy(&(nth(0, sp))) || (!(fv.get(nth(1, sp))).is_none())) {
+            xae_mfl_body_loop(nth(2, sp), fv, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Adds newly discovered flowing variable and helper names into the fixpoint set fv.
+pub fn xae_mfl_grow(acc: Val, fv: Val) -> Val {
+    if acc.is_none() {
+        fv
+    } else if (stringp(head(acc)) && fv.get(head(acc)).is_none()) {
+        xae_mfl_grow(tail(acc), map_put(fv, head(acc), true))
+    } else {
+        xae_mfl_grow(tail(acc), fv)
+    }
+}
+
+/// Filters collected flow-analysis entries down to the pair AST nodes representing hygienic templates.
+pub fn xae_mfl_nodes(acc: Val, out: Val) -> Val {
+    if acc.is_none() {
+        out
+    } else if pairp(head(acc)) {
+        xae_mfl_nodes(tail(acc), cons(head(acc), out))
+    } else {
+        xae_mfl_nodes(tail(acc), out)
+    }
+}
+
+/// Iterates flow-analysis passes until the flowing-names set reaches a fixpoint, returning (fv . template-nodes).
+pub fn xae_mfl_fix(specs: Val, fv: Val) -> Val {
+    let acc = xae_mfl_pass(specs, fv, None);
+    let nf = xae_mfl_grow(acc, fv);
+    if al_eq(nf, fv) {
+        cons(fv, xae_mfl_nodes(acc, None))
+    } else {
+        xae_mfl_fix(specs, nf)
+    }
+}
+
+/// (flowing-names . template-nodes) of a module body (list of forms)
+pub fn xae_mfl_module(forms: Val) -> Val {
+    let specs = xae_mfl_specs(forms, None);
+    if al_truthy(&(xae_mfl_has_macro_p(specs))) {
+        xae_mfl_fix(specs, HashMap::new())
+    } else {
+        cons(HashMap::new(), None)
+    }
+}
+
+/// ---- scope-aware template walker ----
+/// Recognizes unary (unquote ...) and (unquote-splicing ...) holes inside a quasiquote template.
+pub fn xae_mtp_hole_p(x: Val) -> Val {
+    if pairp(x) {
+        if symbolp(head(x)) {
+            if pairp(tail(x)) {
+                if tail(tail(x)).is_none() {
+                    {
+                        let hn = string_downcase(head(x).to_string());
+                        ((hn == "unquote") || (hn == "unquote-splicing"))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Rewrites the expression inside an unquote/unquote-splicing hole using the macro's own lexical scope.
+pub fn xae_mtp_hole(x: Val, mlex: Val, env: Val) -> Val {
+    vec![head(x), xae_mod_rw_expr(nth(1, x), mlex, env)]
+}
+
+/// template data / unsupported shapes: nothing is renamed, only unquote holes are processed
+pub fn xae_mtp_opaque(f: Val, mlex: Val, env: Val) -> Val {
+    xae_mod_rw_qq(f, 0, mlex, env)
+}
+
+/// Qualifies a free template symbol in the defining module, leaving unknown-prefix slash symbols untouched.
+pub fn xae_mtp_sym(s: Val, sc: Val, env: Val) -> Val {
+    let nm = string_downcase(s.to_string());
+    let sl = xae_mod_last_slash(nm, 0, -1);
+    if ((sl >= 0) &&
+        ((sl <= 0) ||
+            (al_at(env, 5)).get((&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */)).is_none())) {
+        s
+    } else {
+        xae_mod_rw_sym(s, sc, None, env)
+    }
+}
+
+/// Records a template-introduced binder (skipping &rest and unquote holes) into the template lexical scope.
+pub fn xae_mtp_bind(x: Val, sc: Val) -> Val {
+    let s = (if (pairp(x) && xae_mtp_hole_p(x).is_none()) { head(x) } else { x });
+    if (symbolp(s) && (!s.is_none()) && (!(string_downcase(s.to_string()) == "&rest"))) {
+        map_put(sc, string_downcase(s.to_string()), true)
+    } else {
+        sc
+    }
+}
+
+/// Reverses accumulated template elements onto a possibly dotted tail without losing improper-list shape.
+pub fn xae_mtp_rev_onto(acc: Val, tail_2: Val) -> Val {
+    if acc.is_none() {
+        tail_2
+    } else {
+        xae_mtp_rev_onto(tail(acc), cons(head(acc), tail_2))
+    }
+}
+
+/// Mutual-recursion helper dispatching template sub-form rewriting to xae-mtp-expr.
+pub fn xae_mtp_sub(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
+    xae_mtp_expr(f, sc, mlex, env)
+}
+
+/// Rewrites a sequence of template expressions while preserving dotted tails and tail unquote holes.
+pub fn xae_mtp_list_loop(xs: Val, sc: Val, mlex: Val, env: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if pairp(xs).is_none() {
+        xae_mtp_rev_onto(acc, xs)
+    } else if al_truthy(&(xae_mtp_hole_p(xs))) {
+        xae_mtp_rev_onto(acc, xae_mtp_hole(xs, mlex, env))
+    } else {
+        xae_mtp_list_loop(tail(xs), sc, mlex, env, cons(xae_mtp_sub(head(xs), sc, mlex, env), acc))
+    }
+}
+
+/// Rewrites a list of template sub-expressions under the current template and macro lexical scopes.
+pub fn xae_mtp_list(xs: Val, sc: Val, mlex: Val, env: Val) -> Val {
+    xae_mtp_list_loop(xs, sc, mlex, env, None)
+}
+
+/// names a (proper) parameter / variable list binds; nil when the shape is not a plain list of symbols,
+/// typed pairs (name type [default]) and unquote holes
+pub fn xae_mtp_params_ok(ps: Val) -> Val {
+    if ps.is_none() {
+        true
+    } else if pairp(ps).is_none() {
+        None
+    } else if al_truthy(&(xae_mtp_hole_p(ps))) {
+        true
+    } else {
+        let p = head(ps);
+        if (symbolp(p) ||
+            al_truthy(&(xae_mtp_hole_p(p))) ||
+            (pairp(p) &&
+                symbolp(head(p)) &&
+                pairp(tail(p)) &&
+                al_truthy(&(xae_proper_list_p(p))) &&
+                (xae_proper_list_len_loop(p, 0) <= 3))) {
+            xae_mtp_params_ok(tail(ps))
+        } else {
+            None
+        }
+    }
+}
+
+/// Maps xae-mtp-rw-type across compound type arguments inside a hygienic macro template.
+pub fn xae_mtp_rw_type_list(xs: Val, mlex: Val, env: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xae_mtp_rw_type_list(tail(xs), mlex, env, cons(xae_mtp_rw_type(head(xs), mlex, env), acc))
+    }
+}
+
+/// Rewrites a type expression inside a macro template, honoring unquote holes, active generic tparams, and fn effect clauses.
+pub fn xae_mtp_rw_type(texpr: Val, mlex: Val, env: Val) -> Val {
+    if texpr.is_none() {
+        None
+    } else if al_truthy(&(xae_mtp_hole_p(texpr))) {
+        xae_mtp_hole(texpr, mlex, env)
+    } else if symbolp(texpr) {
+        xae_mod_rw_type(texpr, xae_mod_env_tpset(env), env)
+    } else if al_truthy(&(xae_t12_quote_type_p(texpr))) {
+        xae_mtp_opaque(texpr, mlex, env)
+    } else if (al_truthy(&(xae_t12_refine_shape_p(texpr))) &&
+        al_truthy(&(xae_t12_mod_refine_base_p(head(texpr), xae_mod_env_tpset(env), env)))) {
+        cons(xae_mtp_rw_type(head(texpr), mlex, env), xae_mtp_opaque(tail(texpr), mlex, env))
+    } else if (pairp(texpr) && al_truthy(&(xae_proper_list_p(texpr)))) {
+        let hd = head(texpr);
+        let args = tail(texpr);
+        if (symbolp(hd) &&
+            (!hd.is_none()) &&
+            al_truthy(&({
+                let hs = string_downcase(hd.to_string());
+                ((hs == "fn") || (hs == "function"))
+            })) &&
+            pairp(args) &&
+            pairp(tail(args)) &&
+            (tail(tail(args)).is_none() || tail(tail(tail(args))).is_none())) {
+            let ps = head(args);
+            let rps = (if al_truthy(&(xae_mtp_hole_p(ps))) { xae_mtp_hole(ps, mlex, env) } else { (if (pairp(ps) && al_truthy(&(xae_proper_list_p(ps)))) { xae_mtp_rw_type_list(ps, mlex, env, None) } else { xae_mtp_rw_type(ps, mlex, env) }) });
+            let rret = xae_mtp_rw_type(head(tail(args)), mlex, env);
+            if tail(tail(args)).is_none() {
+                vec![hd, rps, rret]
+            } else {
+                vec![hd, rps, rret, xae_mtp_opaque(nth(2, args), mlex, env)]
+            }
+        } else {
+            xae_mtp_rw_type_list(texpr, mlex, env, None)
+        }
+    } else {
+        xae_mtp_opaque(texpr, mlex, env)
+    }
+}
+
+/// Checks that every type parameter entry in a template generic def header is a non-nil symbol or unquote hole.
+pub fn xae_mtp_hdr_tps_ok(tps: Val) -> Val {
+    if tps.is_none() {
+        true
+    } else if pairp(tps).is_none() {
+        None
+    } else if ((symbolp(head(tps)) && (!head(tps).is_none())) || al_truthy(&(xae_mtp_hole_p(head(tps))))) {
+        xae_mtp_hdr_tps_ok(tail(tps))
+    } else {
+        None
+    }
+}
+
+/// Checks whether a template def header is a valid plain name, unquote hole, or generic (name tp1 ...) list.
+pub fn xae_mtp_hdr_ok(hdr: Val) -> Val {
+    if (symbolp(hdr) && (!hdr.is_none())) {
+        true
+    } else {
+        al_or(
+            xae_mtp_hole_p(hdr),
+            || if pairp(hdr) {
+                if al_truthy(&(xae_proper_list_p(hdr))) {
+                    if pairp(tail(hdr)) {
+                        if al_truthy(&((if (symbolp(head(hdr)) && (!head(hdr).is_none())) { true } else { xae_mtp_hole_p(head(hdr)) }))) {
+                            xae_mtp_hdr_tps_ok(tail(hdr))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        )
+    }
+}
+
+/// Collects literal value type-parameter names (skipping ! effect params) from a template generic def header into a tpset map.
+pub fn xae_mtp_hdr_tpset(tps: Val, acc: XaeStrSet) -> XaeStrSet {
+    if pairp(tps).is_none() {
+        acc
+    } else if (symbolp(head(tps)) && (!head(tps).is_none()) && (!al_truthy(&(xae_sym_bang_p(head(tps)))))) {
+        xae_mtp_hdr_tpset(tail(tps), map_put(acc, string_downcase(head(tps).to_string()), true))
+    } else {
+        xae_mtp_hdr_tpset(tail(tps), acc)
+    }
+}
+
+/// Rewrites unquote holes inside a generic template def header while leaving literal name and tparams intact.
+pub fn xae_mtp_rw_hdr_list(xs: Val, mlex: Val, env: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let x = head(xs);
+        xae_mtp_rw_hdr_list(tail(xs), mlex, env, cons((if al_truthy(&(xae_mtp_hole_p(x))) { xae_mtp_hole(x, mlex, env) } else { x }), acc))
+    }
+}
+
+/// Rewrites a plain or generic template def header, processing only unquote holes.
+pub fn xae_mtp_rw_hdr(hdr: Val, mlex: Val, env: Val) -> Val {
+    if al_truthy(&(xae_mtp_hole_p(hdr))) {
+        xae_mtp_hole(hdr, mlex, env)
+    } else if pairp(hdr) {
+        xae_mtp_rw_hdr_list(hdr, mlex, env, None)
+    } else {
+        hdr
+    }
+}
+
+/// Rewrites a template def's -> return type or (T pred) refinement hygienically under the def's tpset and scope.
+pub fn xae_mtp_rw_ret(rawret: Val, sc: Val, mlex: Val, env: Val) -> Val {
+    if al_truthy(&(xae_mtp_hole_p(rawret))) {
+        xae_mtp_hole(rawret, mlex, env)
+    } else {
+        let typs = xae_mod_all_types_map(env);
+        let aliases = al_at(env, 5);
+        let modmap = al_at(env, 6);
+        let tpset = xae_mod_env_tpset(env);
+        if (pairp(rawret) && (xae_proper_list_len_loop(rawret, 0) == 2)) {
+            let t0 = head(rawret);
+            let p0 = head(tail(rawret));
+            let res_tp = tpset.contains_key("result");
+            let res_ty = {
+                let ar = xae_mod_lookup_type_arity("result", typs, aliases, modmap);
+                ((!ar.is_none()) && (ar == 0))
+            };
+            let t0_non_atomic = if symbolp(t0) {
+                if (!t0.is_none()) {
+                    {
+                        let ts = string_downcase(t0.to_string());
+                        (
+                            (ts == "values") ||
+                            ((ts == "fn") || ((ts == "function") || ((ts == "struct") || ((ts == "?") || (ts == "tuple")))))
+                        )
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let has_res = (if (!al_truthy(&(res_tp))) { xae_ret_mentions_result_p(p0) } else { None });
+            if al_truthy(&(xae_mtp_hole_p(p0))) {
+                xae_mtp_rw_type(rawret, mlex, env)
+            } else if ((!al_truthy(&(res_tp))) &&
+                (!al_truthy(&(res_ty))) &&
+                (!al_truthy(&(t0_non_atomic))) &&
+                al_eq(p0, sym("result"))) {
+                vec![xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, sc, mlex, env)]
+            } else if (!pairp(p0)) {
+                xae_mtp_rw_type(rawret, mlex, env)
+            } else if (symbolp(t0) && (!t0.is_none())) {
+                let ts = string_downcase(t0.to_string());
+                if ((ts == "values") ||
+                    (ts == "fn") ||
+                    (ts == "function") ||
+                    (ts == "struct") ||
+                    (ts == "?") ||
+                    (ts == "tuple")) {
+                    xae_mtp_rw_type(rawret, mlex, env)
+                } else if ((ts == "list") ||
+                    (ts == "vec") ||
+                    (ts == "pvec") ||
+                    (ts == "!vec") ||
+                    (ts == "map") ||
+                    (ts == "!map") ||
+                    (ts == "pair") ||
+                    (ts == "future")) {
+                    if (al_truthy(&(has_res)) || al_truthy(&(xae_ret_pred_head_p(p0)))) {
+                        vec![xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, sc, mlex, env)]
+                    } else {
+                        xae_mtp_rw_type(rawret, mlex, env)
+                    }
+                } else {
+                    let ar = xae_mod_lookup_type_arity(ts, typs, aliases, modmap);
+                    if ((!ar.is_none()) && (ar > 0)) {
+                        if ((ar == 1) &&
+                            (!al_truthy(&(has_res))) &&
+                            al_truthy(&(xae_mod_type_expr_p(p0, typs, aliases, modmap, tpset)))) {
+                            xae_mtp_rw_type(rawret, mlex, env)
+                        } else if al_truthy(&(has_res)) {
+                            vec![xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, sc, mlex, env)]
+                        } else {
+                            xae_mtp_rw_type(rawret, mlex, env)
+                        }
+                    } else if al_truthy(&(xae_mod_type_expr_p(rawret, typs, aliases, modmap, tpset))) {
+                        xae_mtp_rw_type(rawret, mlex, env)
+                    } else {
+                        vec![xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, sc, mlex, env)]
+                    }
+                }
+            } else {
+                vec![xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, sc, mlex, env)]
+            }
+        } else {
+            xae_mtp_rw_type(rawret, mlex, env)
+        }
+    }
+}
+
+/// Collects literal parameter names before rewriting refinements, leaving unquote holes opaque.
+pub fn xae_mtp_params_scope(ps: Val, sc: Val) -> Val {
+    if (pairp(ps).is_none() || al_truthy(&(xae_mtp_hole_p(ps)))) {
+        sc
+    } else {
+        xae_mtp_params_scope(tail(ps), xae_mtp_bind(head(ps), sc))
+    }
+}
+
+/// Rewrites template parameter types, in-scope refinements, and unquote holes.
+pub fn xae_mtp_params_loop(ps: Val, sc: Val, mlex: Val, env: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else if pairp(ps).is_none() {
+        xae_mtp_rev_onto(acc, ps)
+    } else if al_truthy(&(xae_mtp_hole_p(ps))) {
+        xae_mtp_rev_onto(acc, xae_mtp_hole(ps, mlex, env))
+    } else {
+        let p = head(ps);
+        xae_mtp_params_loop(tail(ps), sc, mlex, env, cons(
+            (if al_truthy(&(xae_mtp_hole_p(p))) { xae_mtp_hole(p, mlex, env) } else { (if pairp(p) { if pairp(tail(tail(p))) {
+                vec![head(p), xae_mtp_rw_type(nth(1, p), mlex, env), xae_mtp_sub(nth(2, p), sc, mlex, env)]
+            } else {
+                vec![head(p), xae_mtp_rw_type(nth(1, p), mlex, env)]
+            } } else { p }) }),
+            acc
+        ))
+    }
+}
+
+/// Returns rewritten template parameters and their scope for the surrounding body and contracts.
+pub fn xae_mtp_params(ps: Val, sc: Val, mlex: Val, env: Val) -> Val {
+    let psc = xae_mtp_params_scope(ps, sc);
+    cons(xae_mtp_params_loop(ps, psc, mlex, env, None), psc)
+}
+
+/// Scope-aware template rewriter for (lambda params [-> RetType] body...), falling back to opaque on non-standard shapes.
+pub fn xae_mtp_lambda(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
+    if (pairp(tail(f)) && al_truthy(&(xae_mtp_params_ok(nth(1, f))))) {
+        let pr = xae_mtp_params(nth(1, f), sc, mlex, env);
+        let after = tail(tail(f));
+        let hasret = (
+            pairp(after) &&
+            (
+                symbolp(head(after)) &&
+                (
+                    (string_downcase(head(after).to_string()) == "->") &&
+                    (pairp(tail(after)) && pairp(tail(tail(after))))
+                )
+            )
+        );
+        if al_truthy(&(hasret)) {
+            cons(
+                head(f),
+                cons(
+                    head(pr),
+                    cons(
+                        head(after),
+                        cons(
+                            xae_mtp_rw_type(head(tail(after)), mlex, env),
+                            xae_mtp_list(tail(tail(after)), tail(pr), mlex, env)
+                        )
+                    )
+                )
+            )
+        } else {
+            cons(head(f), cons(head(pr), xae_mtp_list(after, tail(pr), mlex, env)))
+        }
+    } else {
+        xae_mtp_opaque(f, mlex, env)
+    }
+}
+
+/// Rewrites leading requires/ensures/decreases clauses of a template def body, scoping result only inside ensures.
+pub fn xae_mtp_contracts_body(xs: Val, sc: Val, mlex: Val, env: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if pairp(xs).is_none() {
+        xae_mtp_rev_onto(acc, xs)
+    } else if al_truthy(&(xae_mtp_hole_p(xs))) {
+        xae_mtp_rev_onto(acc, xae_mtp_hole(xs, mlex, env))
+    } else {
+        let f = head(xs);
+        if al_truthy(&(xae_mtp_hole_p(f))) {
+            xae_mtp_contracts_body(tail(xs), sc, mlex, env, cons(xae_mtp_hole(f, mlex, env), acc))
+        } else if ((!tail(xs).is_none()) && pairp(f) && symbolp(head(f))) {
+            let hn = string_downcase(head(f).to_string());
+            if (hn == "ensures") {
+                xae_mtp_contracts_body(tail(xs), sc, mlex, env, cons(cons(head(f), xae_mtp_list(tail(f), map_put(sc, "result", true), mlex, env)), acc))
+            } else if ((hn == "requires") || (hn == "decreases")) {
+                xae_mtp_contracts_body(tail(xs), sc, mlex, env, cons(cons(head(f), xae_mtp_list(tail(f), sc, mlex, env)), acc))
+            } else {
+                xae_mtp_list_loop(xs, sc, mlex, env, acc)
+            }
+        } else {
+            xae_mtp_list_loop(xs, sc, mlex, env, acc)
+        }
+    }
+}
+
+/// (def name|(name tp1 ...) params [-> ret] [!caps] body...) emitted by a template: name/tparams belong to use site; params scope contracts/body (`result` only in return refinements and `ensures`).
+pub fn xae_mtp_def(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
+    let hdr = (if pairp(tail(f)) { nth(1, f) } else { None });
+    let after = (if (pairp(tail(f)) && pairp(tail(tail(f)))) { tail(tail(tail(f))) } else { None });
+    let isdm = (string_downcase(head(f).to_string()) == "defmacro");
+    if (pairp(tail(f)) &&
+        pairp(tail(tail(f))) &&
+        al_truthy(&(xae_mtp_hdr_ok(hdr))) &&
+        (symbolp(hdr) || al_truthy(&(xae_mtp_hole_p(hdr))) || (!al_truthy(&(isdm)))) &&
+        al_truthy(&(xae_mtp_params_ok(nth(2, f))))) {
+        let hasret = (
+            (!al_truthy(&(isdm))) &&
+            (pairp(after) && (symbolp(head(after)) && (string_downcase(head(after).to_string()) == "->")))
+        );
+        let retok = ((!al_truthy(&(hasret))) || (pairp(tail(after)) && pairp(tail(tail(after)))));
+        if (!al_truthy(&(retok))) {
+            xae_mtp_opaque(f, mlex, env)
+        } else {
+            let tpset = if (pairp(hdr) && (!al_truthy(&(xae_mtp_hole_p(hdr))))) {
+                xae_mtp_hdr_tpset(tail(hdr), HashMap::new())
+            } else {
+                HashMap::new()
+            };
+            let env1 = xae_mod_env_with_tpset(env, tpset);
+            let pr = xae_mtp_params(nth(2, f), sc, mlex, env1);
+            let bsc = tail(pr);
+            let nhdr = xae_mtp_rw_hdr(hdr, mlex, env);
+            let nret = if al_truthy(&(hasret)) {
+                xae_mtp_rw_ret(head(tail(after)), map_put(bsc, "result", true), mlex, env1)
+            } else {
+                None
+            };
+            let after1 = (if al_truthy(&(hasret)) { tail(tail(after)) } else { after });
+            let hascap = if (!al_truthy(&(isdm))) {
+                if pairp(after1) {
+                    if pairp(tail(after1)) {
+                        al_or(
+                            xae_sym_bang_p(head(after1)),
+                            || (if pairp(head(after1)) { xae_sym_bang_p(head(head(after1))) } else { None })
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let rem = (if al_truthy(&(hascap)) { tail(after1) } else { after1 });
+            let nbody = if al_truthy(&(isdm)) {
+                xae_mtp_list(rem, bsc, mlex, env1)
+            } else {
+                xae_mtp_contracts_body(rem, bsc, mlex, env1, None)
+            };
+            let wcap = (if al_truthy(&(hascap)) { cons(head(after1), nbody) } else { nbody });
+            let nrest = (if al_truthy(&(hasret)) { cons(head(after), cons(nret, wcap)) } else { wcap });
+            cons(head(f), cons(nhdr, cons(head(pr), nrest)))
+        }
+    } else {
+        xae_mtp_opaque(f, mlex, env)
+    }
+}
+
+/// Validates that a template let/let* binding list has standard symbol, hole, or (lhs init) entries.
+pub fn xae_mtp_bnds_ok(bnds: Val) -> Val {
+    if bnds.is_none() {
+        true
+    } else if pairp(bnds).is_none() {
+        None
+    } else {
+        let b = head(bnds);
+        if ((symbolp(b) && (!b.is_none())) ||
+            al_truthy(&(xae_mtp_hole_p(b))) ||
+            (pairp(b) &&
+                al_truthy(&(xae_proper_list_p(b))) &&
+                pairp(tail(b)) &&
+                tail(tail(b)).is_none() &&
+                (symbolp(head(b)) ||
+                    al_truthy(&(xae_mtp_hole_p(head(b)))) ||
+                    (pairp(head(b)) &&
+                        symbolp(head(head(b))) &&
+                        pairp(tail(head(b))) &&
+                        tail(tail(head(b))).is_none())))) {
+            xae_mtp_bnds_ok(tail(bnds))
+        } else {
+            None
+        }
+    }
+}
+
+/// rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body)
+pub fn xae_mtp_bnds_loop(bnds: Val, sc: Val, isstar: Val, nsc: Val, mlex: Val, env: Val, acc: Val) -> Val {
+    if pairp(bnds).is_none() {
+        cons(reverse(acc), nsc)
+    } else {
+        let b = head(bnds);
+        if al_truthy(&(xae_mtp_hole_p(b))) {
+            xae_mtp_bnds_loop(tail(bnds), sc, isstar, nsc, mlex, env, cons(xae_mtp_hole(b, mlex, env), acc))
+        } else if pairp(b) {
+            let lhs = head(b);
+            let init = xae_mtp_sub(nth(1, b), (if al_truthy(&(isstar)) { nsc } else { sc }), mlex, env);
+            let nlhs = (if al_truthy(&(xae_mtp_hole_p(lhs))) { xae_mtp_hole(lhs, mlex, env) } else { (if pairp(lhs) { vec![head(lhs), xae_mtp_rw_type(nth(1, lhs), mlex, env)] } else { lhs }) });
+            xae_mtp_bnds_loop(tail(bnds), sc, isstar, xae_mtp_bind(lhs, nsc), mlex, env, cons(vec![nlhs, init], acc))
+        } else {
+            xae_mtp_bnds_loop(tail(bnds), sc, isstar, xae_mtp_bind(b, nsc), mlex, env, cons(b, acc))
+        }
+    }
+}
+
+/// Scope-aware template rewriter for let/let*/par-let, propagating sequential vs parallel binder scopes.
+pub fn xae_mtp_let(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
+    let bnds = nth(1, f);
+    if pairp(tail(f)).is_none() {
+        xae_mtp_opaque(f, mlex, env)
+    } else if al_truthy(&(xae_mtp_hole_p(bnds))) {
+        cons(head(f), cons(xae_mtp_hole(bnds, mlex, env), xae_mtp_list(tail(tail(f)), sc, mlex, env)))
+    } else if al_truthy(&(xae_mtp_bnds_ok(bnds))) {
+        let isstar = (string_downcase(head(f).to_string()) == "let*");
+        let br = xae_mtp_bnds_loop(bnds, sc, isstar, sc, mlex, env, None);
+        cons(head(f), cons(head(br), xae_mtp_list(tail(tail(f)), tail(br), mlex, env)))
+    } else {
+        xae_mtp_opaque(f, mlex, env)
+    }
+}
+
+/// Scope-aware template rewriter for (bind/mv-let vars producer body...), scoping vars only over body.
+pub fn xae_mtp_bind_form(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
+    if (pairp(tail(f)) && pairp(tail(tail(f))) && al_truthy(&(xae_mtp_params_ok(nth(1, f))))) {
+        let pr = xae_mtp_params(nth(1, f), sc, mlex, env);
+        cons(
+            head(f),
+            cons(
+                head(pr),
+                cons(xae_mtp_sub(nth(2, f), sc, mlex, env), xae_mtp_list(tail(tail(tail(f))), tail(pr), mlex, env))
+            )
+        )
+    } else {
+        xae_mtp_opaque(f, mlex, env)
+    }
+}
+
+/// Rewrites template cond clauses while preserving unquote holes and dotted tails.
+pub fn xae_mtp_cond_cls(cls: Val, sc: Val, mlex: Val, env: Val, acc: Val) -> Val {
+    if cls.is_none() {
+        reverse(acc)
+    } else if pairp(cls).is_none() {
+        xae_mtp_rev_onto(acc, cls)
+    } else if al_truthy(&(xae_mtp_hole_p(cls))) {
+        xae_mtp_rev_onto(acc, xae_mtp_hole(cls, mlex, env))
+    } else {
+        let cl = head(cls);
+        xae_mtp_cond_cls(tail(cls), sc, mlex, env, cons(
+            if al_truthy(&(xae_mtp_hole_p(cl))) {
+                xae_mtp_hole(cl, mlex, env)
+            } else {
+                xae_mtp_list(cl, sc, mlex, env)
+            },
+            acc
+        ))
+    }
+}
+
+/// Rewrites template case clauses keeping datum keys opaque (holes only) and rewriting arm bodies.
+pub fn xae_mtp_case_cls(cls: Val, sc: Val, mlex: Val, env: Val, acc: Val) -> Val {
+    if cls.is_none() {
+        reverse(acc)
+    } else if pairp(cls).is_none() {
+        xae_mtp_rev_onto(acc, cls)
+    } else if al_truthy(&(xae_mtp_hole_p(cls))) {
+        xae_mtp_rev_onto(acc, xae_mtp_hole(cls, mlex, env))
+    } else {
+        let cl = head(cls);
+        xae_mtp_case_cls(tail(cls), sc, mlex, env, cons(
+            (if al_truthy(&(xae_mtp_hole_p(cl))) { xae_mtp_hole(cl, mlex, env) } else { (if pairp(cl) { cons(xae_mtp_opaque(head(cl), mlex, env), xae_mtp_list(tail(cl), sc, mlex, env)) } else { cl }) }),
+            acc
+        ))
+    }
+}
+
+/// Iteratively detects whether a match pattern contains any unquote/unquote-splicing hole.
+pub fn xae_mtp_pat_has_hole(stk: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else if al_truthy(&(xae_mtp_hole_p(head(stk)))) {
+        true
+    } else if pairp(head(stk)) {
+        xae_mtp_pat_has_hole(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))))
+    } else {
+        xae_mtp_pat_has_hole(tail(stk))
+    }
+}
+
+/// variables an opaque (hole-carrying) pattern may bind: every symbol except list heads, quoted data, _ and t
+pub fn xae_mtp_pat_syms(stk: Val, sc: Val) -> Val {
+    if stk.is_none() {
+        sc
+    } else if symbolp(head(stk)) {
+        let s = string_downcase(head(stk).to_string());
+        if (head(stk).is_none() || (s == "_") || (s == "t")) {
+            xae_mtp_pat_syms(tail(stk), sc)
+        } else {
+            xae_mtp_pat_syms(tail(stk), map_put(sc, s, true))
+        }
+    } else if pairp(head(stk)) {
+        let p = head(stk);
+        if (symbolp(head(p)) &&
+            ((string_downcase(head(p).to_string()) == "quote") ||
+                (string_downcase(head(p).to_string()) == "__xa_vec_lit"))) {
+            xae_mtp_pat_syms(tail(stk), sc)
+        } else {
+            xae_mtp_pat_syms(cons(
+                (if symbolp(head(p)) { tail(p) } else { head(p) }),
+                cons((if symbolp(head(p)) { None } else { tail(p) }), tail(stk))
+            ), sc)
+        }
+    } else {
+        xae_mtp_pat_syms(tail(stk), sc)
+    }
+}
+
+/// Rewrites template match/recv-match clauses (including :after and hole-carrying patterns) with per-arm scopes.
+pub fn xae_mtp_match_cls(cls: Val, isrecv: Val, sc: Val, mlex: Val, env: Val, acc: Val) -> Val {
+    if cls.is_none() {
+        reverse(acc)
+    } else if pairp(cls).is_none() {
+        xae_mtp_rev_onto(acc, cls)
+    } else if al_truthy(&(xae_mtp_hole_p(cls))) {
+        xae_mtp_rev_onto(acc, xae_mtp_hole(cls, mlex, env))
+    } else {
+        let cl = head(cls);
+        xae_mtp_match_cls(tail(cls), isrecv, sc, mlex, env, cons(
+            (if al_truthy(&(xae_mtp_hole_p(cl))) { xae_mtp_hole(cl, mlex, env) } else { (if pairp(cl).is_none() { cl } else { (if (al_truthy(&(isrecv)) &&
+                pairp(head(cl)) &&
+                symbolp(head(head(cl))) &&
+                (string_downcase(head(head(cl)).to_string()) == ":after") &&
+                pairp(tail(head(cl)))) { cons(
+                vec![head(head(cl)), xae_mtp_sub(nth(1, head(cl)), sc, mlex, env)],
+                xae_mtp_list(tail(cl), sc, mlex, env)
+            ) } else { (if al_truthy(&(xae_mtp_pat_has_hole(vec![head(cl)]))) { cons(
+                xae_mtp_opaque(head(cl), mlex, env),
+                xae_mtp_list(tail(cl), xae_mtp_pat_syms(vec![head(cl)], sc), mlex, env)
+            ) } else { {
+                let pr = xae_mod_pat_eval(head(cl), None, env, sc);
+                cons(head(pr), xae_mtp_list(tail(cl), tail(pr), mlex, env))
+            } }) }) }) }),
+            acc
+        ))
+    }
+}
+
+/// Qualifies a macro-template call head, rewriting unshadowed control/effectful builtins to unshadowable __xa_b_* aliases.
+pub fn xae_mtp_call_head(s: Val, sc: Val, env: Val) -> Val {
+    let r = xae_mtp_sym(s, sc, env);
+    if (symbolp(r) && al_eq(r, s) && (!s.is_none())) {
+        let nm = string_downcase(s.to_string());
+        if (sc.contains_key(nm).is_none() && al_truthy(&(xae_mtp_shielded_bi_p(nm)))) {
+            string_to_symbol(concat("__xa_b_", nm))
+        } else {
+            r
+        }
+    } else {
+        r
+    }
+}
+
+/// Main scope-aware quasiquote template rewriter qualifying free module symbols without capturing template binders.
+pub fn xae_mtp_expr(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
+    if vecp(f) {
+        xae_mtp_opaque(f, mlex, env)
+    } else if pairp(f).is_none() {
+        if (symbolp(f) && (!f.is_none())) {
+            xae_mtp_sym(f, sc, env)
+        } else {
+            f
+        }
+    } else if al_truthy(&(xae_mtp_hole_p(f))) {
+        xae_mtp_hole(f, mlex, env)
+    } else if xae_proper_list_p(f).is_none() {
+        xae_mtp_opaque(f, mlex, env)
+    } else if symbolp(head(f)).is_none() {
+        xae_mtp_list(f, sc, mlex, env)
+    } else {
+        let hn = string_downcase(head(f).to_string());
+        if ((hn == "quote") ||
+            (hn == "__xa_vec_lit") ||
+            (hn == "quasiquote") ||
+            (hn == "unquote") ||
+            (hn == "unquote-splicing") ||
+            (hn == "struct") ||
+            (hn == "defstruct") ||
+            (hn == "data") ||
+            (hn == "type") ||
+            (hn == "module") ||
+            (hn == "import") ||
+            (hn == "export")) {
+            xae_mtp_opaque(f, mlex, env)
+        } else if ((hn == "let") || (hn == "let*") || (hn == "par-let")) {
+            xae_mtp_let(f, sc, mlex, env)
+        } else if (hn == "lambda") {
+            xae_mtp_lambda(f, sc, mlex, env)
+        } else if ((hn == "bind") || (hn == "mv-let")) {
+            xae_mtp_bind_form(f, sc, mlex, env)
+        } else if ((hn == "def") ||
+            (hn == "defun") ||
+            (hn == "def-") ||
+            (hn == "defun-local") ||
+            (hn == "defmacro")) {
+            xae_mtp_def(f, sc, mlex, env)
+        } else if (hn == "cond") {
+            cons(head(f), xae_mtp_cond_cls(tail(f), sc, mlex, env, None))
+        } else if (hn == "case") {
+            if pairp(tail(f)) {
+                cons(
+                    head(f),
+                    cons(xae_mtp_sub(nth(1, f), sc, mlex, env), xae_mtp_case_cls(tail(tail(f)), sc, mlex, env, None))
+                )
+            } else {
+                f
+            }
+        } else if (hn == "match") {
+            if pairp(tail(f)) {
+                cons(
+                    head(f),
+                    cons(
+                        xae_mtp_sub(nth(1, f), sc, mlex, env),
+                        xae_mtp_match_cls(tail(tail(f)), None, sc, mlex, env, None)
+                    )
+                )
+            } else {
+                f
+            }
+        } else if (hn == "recv-match") {
+            cons(head(f), xae_mtp_match_cls(tail(f), true, sc, mlex, env, None))
+        } else if ((hn == "if") ||
+            (hn == "and") ||
+            (hn == "or") ||
+            (hn == "progn") ||
+            (hn == "__xa_while") ||
+            (hn == "catch-return") ||
+            (hn == "return-val") ||
+            (hn == "values") ||
+            (hn == "with-arena") ||
+            (hn == "future") ||
+            (hn == "->>")) {
+            cons(head(f), xae_mtp_list(tail(f), sc, mlex, env))
+        } else {
+            cons(xae_mtp_call_head(head(f), sc, env), xae_mtp_list(tail(f), sc, mlex, env))
+        }
+    }
+}
+
+/// names a template defines itself (def/defun/defmacro heads at any depth): they belong to the use site
+pub fn xae_mtp_def_names(stk: Val, sc: Val) -> Val {
+    if stk.is_none() {
+        sc
+    } else if pairp(head(stk)).is_none() {
+        xae_mtp_def_names(tail(stk), sc)
+    } else {
+        let x = head(stk);
+        let hd = head(x);
+        let hn = (if symbolp(hd) { string_downcase(hd.to_string()) } else { "" });
+        let dnm = if (((hn == "def") ||
+                    (hn == "defun") ||
+                    (hn == "def-") ||
+                    (hn == "defun-local") ||
+                    (hn == "defmacro")) &&
+                pairp(tail(x))) {
+            xae_def_hdr_name(nth(1, x))
+        } else {
+            None
+        };
+        let sc2 = (if (!dnm.is_none()) { map_put(sc, string_downcase(dnm.to_string()), true) } else { sc });
+        xae_mtp_def_names(cons(head(x), cons(tail(x), tail(stk))), sc2)
+    }
+}
+
+/// Entry point for hygienic module template rewriting, pre-seeding scope with use-site def names in the template.
+pub fn xae_mod_tpl_root(form: Val, mlex: Val, env: Val) -> Val {
+    xae_mtp_expr(form, xae_mtp_def_names(vec![form], HashMap::new()), mlex, env)
+}
+
+/// Rewrites expressions inside unquote holes within a quasiquoted vector literal.
+pub fn xae_mod_rw_qq_vec(v: Val, i: Val, n: Val, depth: Val, lex: Val, env: Val, acc: Val) -> Val {
+    if (i >= n) {
+        apply(vec, reverse(acc))
+    } else {
+        xae_mod_rw_qq_vec(v, al_wrap((i + 1)), n, depth, lex, env, cons(xae_mod_rw_qq(al_at(v, i), depth, lex, env), acc))
+    }
+}
+
+/// Non-template quasiquote rewriter that leaves template data untouched and rewrites only depth-0 unquote holes.
+pub fn xae_mod_rw_qq(form: Val, depth: Val, lex: Val, env: Val) -> Val {
+    if vecp(form) {
+        xae_mod_rw_qq_vec(form, 0, form.len(), depth, lex, env, None)
+    } else if (!pairp(form)) {
+        form
+    } else {
+        let hd = head(form);
+        let tl = tail(form);
+        if (symbolp(hd) &&
+            ((string_downcase(hd.to_string()) == "unquote") ||
+                (string_downcase(hd.to_string()) == "unquote-splicing")) &&
+            pairp(tl) &&
+            tail(tl).is_none()) {
+            if (depth == 0) {
+                vec![hd, xae_mod_rw_expr(head(tl), lex, env)]
+            } else {
+                vec![hd, xae_mod_rw_qq(head(tl), al_wrap((depth - 1)), lex, env)]
+            }
+        } else if (symbolp(hd) &&
+            (string_downcase(hd.to_string()) == "quasiquote") &&
+            pairp(tl) &&
+            tail(tl).is_none()) {
+            vec![hd, xae_mod_rw_qq(head(tl), al_wrap((depth + 1)), lex, env)]
+        } else {
+            cons(xae_mod_rw_qq(hd, depth, lex, env), xae_mod_rw_qq(tl, depth, lex, env))
+        }
+    }
+}
+
+/// macro-time code (a defmacro body, a macro-time helper copy) calls a flowing module helper through its
+/// macro-time copy `<mod>/__xa_mh_<name>`; the helper's own run-time definition is never altered
+pub fn xae_mod_rw_csym(s: Val, lex: Val, env: Val, callp: Val) -> Val {
+    let r = xae_mod_rw_sym(s, lex, None, env);
+    if (al_truthy(&(callp)) &&
+        (env.len() > 10) &&
+        (!(al_at(env, 7)).is_none()) &&
+        (!(al_at(env, 0)).is_none()) &&
+        symbolp(s) &&
+        (!s.is_none())) {
+        let nm = string_downcase(s.to_string());
+        if ((!lex.contains_key(nm)) &&
+            (al_at(env, 10)).contains_key(nm) &&
+            (string_downcase(r.to_string()) == concat(al_at(env, 0), "/", nm))) {
+            string_to_symbol(concat(al_at(env, 0), "/__xa_mh_", nm))
+        } else {
+            r
+        }
+    } else {
+        r
+    }
+}
+
+/// A let-shaped datum is rewritten as a binding form only if every entry is (lhs rhs).
+pub fn xae_mod_bnds_pair_list_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (!pairp(xs)) {
+        None
+    } else {
+        let b = head(xs);
+        if pairp(b) {
+            if pairp(tail(b)) {
+                (if tail(tail(b)).is_none() { xae_mod_bnds_pair_list_p(tail(xs)) } else { None })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Clause walkers require a proper list of nonempty proper clauses, not raw macro data.
+pub fn xae_mod_all_proper_pairs_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (!pairp(xs)) {
+        None
+    } else if (pairp(head(xs)) && al_truthy(&(xae_proper_list_p(head(xs))))) {
+        xae_mod_all_proper_pairs_p(tail(xs))
+    } else {
+        None
+    }
+}
+
+/// Rewrites module expressions without applying special-form walkers to opaque macro arguments.
+pub fn xae_mod_rw_expr(expr: Val, lex: Val, env: Val) -> Val {
+    if (!pairp(expr)) {
+        if symbolp(expr) {
+            xae_mod_rw_csym(expr, lex, env, true)
+        } else {
+            expr
+        }
+    } else if (!al_truthy(&(xae_proper_list_p(tail(expr))))) {
+        expr
+    } else {
+        let hd = head(expr);
+        let args = tail(expr);
+        if (!symbolp(hd)) {
+            xae_mod_rw_exprs(expr, lex, env)
+        } else {
+            let hn = string_downcase(hd.to_string());
+            if ((hn == "quote") || (hn == "__xa_vec_lit")) {
+                if ((hn == "quote") &&
+                    (env.len() > 7) &&
+                    (!(al_at(env, 7)).is_none()) &&
+                    pairp(args) &&
+                    al_truthy(&(xae_mfl_memq(expr, al_at(env, 8))))) {
+                    vec![hd, xae_mtp_sym(head(args), HashMap::new(), env)]
+                } else {
+                    expr
+                }
+            } else if (hn == "quasiquote") {
+                if (!(pairp(args) && tail(args).is_none())) {
+                    xae_raise("Malformed quasiquote: expects 1 argument")
+                } else {
+                    vec![
+                        hd,
+                        if ((env.len() > 7) &&
+                                (!(al_at(env, 7)).is_none()) &&
+                                al_truthy(&(xae_mfl_memq(expr, al_at(env, 8))))) {
+                            xae_mod_tpl_root(head(args), lex, env)
+                        } else {
+                            xae_mod_rw_qq(head(args), 0, lex, env)
+                        }
+                    ]
+                }
+            } else if (hn == "module") {
+                xae_raise("Module error: module must be at top level")
+            } else if (hn == "import") {
+                xae_raise("Module error: import must be at top level")
+            } else if (((hn == "let") || (hn == "par-let") || (hn == "let*")) &&
+                pairp(args) &&
+                al_truthy(&(xae_mod_bnds_pair_list_p(head(args))))) {
+                let br = xae_mod_rw_let_bnds(head(args), lex, lex, (hn == "let*"), env, None);
+                let rbnds = head(br);
+                let blex = tail(br);
+                cons(hd, cons(rbnds, xae_mod_rw_exprs(tail(args), blex, env)))
+            } else if (((hn == "mv-let") || (hn == "bind")) &&
+                pairp(args) &&
+                pairp(tail(args)) &&
+                al_truthy(&(xae_proper_list_p(head(args))))) {
+                let pr = xae_mod_rw_params(head(args), lex, env);
+                let nbnds = head(pr);
+                let nlex = tail(pr);
+                cons(
+                    hd,
+                    cons(
+                        nbnds,
+                        cons(xae_mod_rw_expr(head(tail(args)), lex, env), xae_mod_rw_exprs(tail(tail(args)), nlex, env))
+                    )
+                )
+            } else if ((hn == "lambda") && pairp(args) && al_truthy(&(xae_proper_list_p(head(args))))) {
+                let pr = xae_mod_rw_params(head(args), lex, env);
+                let nparams = head(pr);
+                let nlex = tail(pr);
+                let after = tail(args);
+                let hasret = (
+                    pairp(after) &&
+                    (
+                        symbolp(head(after)) &&
+                        ((string_downcase(head(after).to_string()) == "->") && pairp(tail(after)))
+                    )
+                );
+                if al_truthy(&(hasret)) {
+                    let nret = xae_mod_rw_type(head(tail(after)), xae_mod_env_tpset(env), env);
+                    cons(
+                        hd,
+                        cons(nparams, cons(head(after), cons(nret, xae_mod_rw_exprs(tail(tail(after)), nlex, env))))
+                    )
+                } else {
+                    cons(hd, cons(nparams, xae_mod_rw_exprs(after, nlex, env)))
+                }
+            } else if ((hn == "case") && pairp(args) && al_truthy(&(xae_mod_all_proper_pairs_p(tail(args))))) {
+                cons(
+                    hd,
+                    cons(xae_mod_rw_expr(head(args), lex, env), xae_mod_rw_case_cls(tail(args), lex, env, None))
+                )
+            } else if ((hn == "cond") && al_truthy(&(xae_mod_all_proper_pairs_p(args)))) {
+                cons(hd, xae_mod_rw_cond_cls(args, lex, env, None))
+            } else if ((hn == "match") && pairp(args) && al_truthy(&(xae_mod_all_proper_pairs_p(tail(args))))) {
+                cons(
+                    hd,
+                    cons(xae_mod_rw_expr(head(args), lex, env), xae_mod_rw_match_cls(tail(args), None, lex, env, None))
+                )
+            } else if ((hn == "recv-match") && al_truthy(&(xae_mod_all_proper_pairs_p(args)))) {
+                cons(hd, xae_mod_rw_match_cls(args, true, lex, env, None))
+            } else if ((hn == "if") ||
+                (hn == "and") ||
+                (hn == "or") ||
+                (hn == "progn") ||
+                (hn == "catch-return") ||
+                (hn == "return-val") ||
+                (hn == "values") ||
+                (hn == "with-arena") ||
+                (hn == "future") ||
+                (hn == "->>") ||
+                (hn == "let") ||
+                (hn == "let*") ||
+                (hn == "par-let") ||
+                (hn == "mv-let") ||
+                (hn == "bind") ||
+                (hn == "lambda") ||
+                (hn == "case") ||
+                (hn == "cond") ||
+                (hn == "match") ||
+                (hn == "recv-match")) {
+                cons(hd, xae_mod_rw_exprs(args, lex, env))
+            } else if ((hn == "setq") || (hn == "defvar") || (hn == "while")) {
+                xae_raise(concat("Pure error: Alien is strictly pure; ", hn, " is not supported"))
+            } else {
+                let nhd = xae_mod_rw_csym(hd, lex, env, xae_mfl_memq(expr, al_at(env, 8)));
+                cons(nhd, xae_mod_rw_exprs(args, lex, env))
+            }
+        }
+    }
+}
+
+/// Tail-recursively applies xae-mod-rw-expr across a list of expressions.
+pub fn xae_mod_rw_exprs_loop(xs: Val, lex: Val, env: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xae_mod_rw_exprs_loop(tail(xs), lex, env, cons(xae_mod_rw_expr(head(xs), lex, env), acc))
+    }
+}
+
+/// Rewrites a list of module expressions under the current lexical shadowing map.
+pub fn xae_mod_rw_exprs(xs: Val, lex: Val, env: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        xae_mod_rw_exprs_loop(xs, lex, env, None)
+    }
+}
+
+/// Merges local module type arities with exported types brought in via unqualified imports.
+pub fn xae_mod_all_types_map(env: Vec<Val>) -> XaeStrIntMap {
+    let typmap = al_at(env, 2);
+    let unqual = al_at(env, 4);
+    let modmap = al_at(env, 6);
+    xae_mod_collect_typs_unqual(map_keys(unqual), unqual, modmap, typmap)
+}
+
+/// Populates a type-arity map with every unqualified-imported symbol that names an exported struct or data type.
+pub fn xae_mod_collect_typs_unqual(ks: XaeStrList, unqual: HashMap<String, XaeStrPair>, modmap: HashMap<String, Vec<Val>>, acc: XaeStrIntMap) -> XaeStrIntMap {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        let tmod = head(unqual.get(k));
+        if al_truthy(&(xae_mod_is_exported_type_p(tmod, k, modmap))) {
+            let mrec = modmap.get(tmod);
+            let ar0 = (if mrec.is_none() { 0 } else { (al_at(mrec, 2)).get(k) });
+            let ar = (if numberp(ar0) { ar0 } else { 0 });
+            xae_mod_collect_typs_unqual(tail(ks), unqual, modmap, map_put(acc, k, ar))
+        } else {
+            xae_mod_collect_typs_unqual(tail(ks), unqual, modmap, acc)
+        }
+    }
+}
+
+/// Resolves the generic parameter arity of a local or alias/module-qualified type name.
+pub fn xae_mod_lookup_type_arity(hs: Val, typs: Val, aliases: Val, modmap: Val) -> Val {
+    let sl = xae_mod_last_slash(hs, 0, -1);
+    if ((sl > 0) && (al_wrap((sl + 1)) < hs.len())) {
+        let pfx = (&hs[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        let mem = (&hs[al_wrap((sl + 1))..hs.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        let ah = (if aliases.is_none() { None } else { aliases.get(pfx) });
+        let tm = (if ah.is_none() { pfx } else { al_at(ah, 0) });
+        let mrec = (if modmap.is_none() { None } else { modmap.get(tm) });
+        if mrec.is_none() {
+            None
+        } else {
+            (al_at(mrec, 2)).get(mem)
+        }
+    } else {
+        typs.get(hs)
+    }
+}
+
+/// Checks that every argument in a module-level compound type expression is a valid type expression.
+pub fn xae_mod_type_expr_list_p(xs: Val, typs: Val, aliases: Val, modmap: Val, tpset: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (pairp(xs) && al_truthy(&(xae_mod_type_expr_p(head(xs), typs, aliases, modmap, tpset)))) {
+        xae_mod_type_expr_list_p(tail(xs), typs, aliases, modmap, tpset)
+    } else {
+        None
+    }
+}
+
+/// Module-pass predicate distinguishing valid type expressions from return-type refinement pairs (T pred).
+pub fn xae_mod_type_expr_p(expr: Val, typs: Val, aliases: Val, modmap: Val, tpset: Val) -> Val {
+    if symbolp(expr) {
+        let ls = xae_unbang_type_str(expr);
+        al_or(
+            xae_atomic_type_sym_p(expr),
+            || al_or(
+                (if al_truthy(&(xae_sym_bang_p(expr))) { xae_type_fbip_base_p(ls) } else { None }),
+                || if tpset.contains_key(string_downcase(expr.to_string())) {
+                    true
+                } else {
+                    {
+                        let ar = xae_mod_lookup_type_arity(ls, typs, aliases, modmap);
+                        ((!ar.is_none()) && (ar == 0))
+                    }
+                }
+            )
+        )
+    } else if al_truthy(&(xae_t12_quote_type_p(expr))) {
+        (!xae_t12_singleton_name(expr).is_none())
+    } else if (al_truthy(&(xae_t12_refine_shape_p(expr))) &&
+        al_truthy(&(xae_t12_mod_refine_base_arity_p(head(expr), typs, aliases, modmap, tpset)))) {
+        true
+    } else if (pairp(expr) &&
+        (xae_proper_list_len_loop(expr, 0) >= 0) &&
+        symbolp(head(expr)) &&
+        (!head(expr).is_none()) &&
+        (!(al_eq(head(expr), true)))) {
+        let hd = head(expr);
+        let args = tail(expr);
+        let raw_s = string_downcase(hd.to_string());
+        let is_bang = xae_sym_bang_p(hd);
+        let s = xae_unbang_type_str(hd);
+        let n = xae_proper_list_len_loop(args, 0);
+        if (al_truthy(&(is_bang)) && (s == "vec")) {
+            (if (n == 1) { xae_mod_type_expr_p(head(args), typs, aliases, modmap, tpset) } else { None })
+        } else if (al_truthy(&(is_bang)) && (s == "map")) {
+            (if (n == 2) { xae_mod_type_expr_list_p(args, typs, aliases, modmap, tpset) } else { None })
+        } else if al_truthy(&(is_bang)) {
+            None
+        } else if ((s == "list") || (s == "vec") || (s == "pvec") || (s == "?") || (s == "future")) {
+            (if (n == 1) { xae_mod_type_expr_p(head(args), typs, aliases, modmap, tpset) } else { None })
+        } else if ((s == "map") || (s == "pair")) {
+            (if (n == 2) { xae_mod_type_expr_list_p(args, typs, aliases, modmap, tpset) } else { None })
+        } else if ((s == "values") || (s == "tuple")) {
+            (if (n >= 1) { xae_mod_type_expr_list_p(args, typs, aliases, modmap, tpset) } else { None })
+        } else if (s == "struct") {
+            (if (n == 1) { xae_mod_type_expr_p(head(args), typs, aliases, modmap, tpset) } else { None })
+        } else if ((s == "fn") || (s == "function")) {
+            if al_truthy(&((if (n == 2) { true } else { (if (n == 3) { xae_fn_eff_shape_p(nth(2, args)) } else { None }) }))) {
+                if (xae_proper_list_len_loop(head(args), 0) >= 0) {
+                    if al_truthy(&(xae_mod_type_expr_list_p(head(args), typs, aliases, modmap, tpset))) {
+                        xae_mod_type_expr_p(head(tail(args)), typs, aliases, modmap, tpset)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            let ar = xae_mod_lookup_type_arity(raw_s, typs, aliases, modmap);
+            if (!ar.is_none()) {
+                if (ar > 0) {
+                    (if (n == ar) { xae_mod_type_expr_list_p(args, typs, aliases, modmap, tpset) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// Rewrites a function's -> return type and optional refinement predicate (binding result in scope).
+pub fn xae_mod_rw_ret_sig(rawret: Val, lex: Val, env: Val) -> Val {
+    let typs = xae_mod_all_types_map(env);
+    let aliases = al_at(env, 5);
+    let modmap = al_at(env, 6);
+    let tpset = xae_mod_env_tpset(env);
+    if (pairp(rawret) && (xae_proper_list_len_loop(rawret, 0) == 2)) {
+        let t0 = head(rawret);
+        let p0 = head(tail(rawret));
+        let res_tp = tpset.contains_key("result");
+        let res_ty = {
+            let ar = xae_mod_lookup_type_arity("result", typs, aliases, modmap);
+            ((!ar.is_none()) && (ar == 0))
+        };
+        let t0_non_atomic = if symbolp(t0) {
+            if (!t0.is_none()) {
+                {
+                    let ts = string_downcase(t0.to_string());
+                    (
+                        (ts == "values") ||
+                        ((ts == "fn") || ((ts == "function") || ((ts == "struct") || ((ts == "?") || (ts == "tuple")))))
+                    )
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let has_res = (if (!al_truthy(&(res_tp))) { xae_ret_mentions_result_p(p0) } else { None });
+        if ((!al_truthy(&(res_tp))) &&
+            (!al_truthy(&(res_ty))) &&
+            (!al_truthy(&(t0_non_atomic))) &&
+            al_eq(p0, sym("result"))) {
+            vec![xae_mod_rw_type(t0, tpset, env), xae_mod_rw_expr(p0, map_put(lex, "result", true), env)]
+        } else if (!pairp(p0)) {
+            xae_mod_rw_type(rawret, tpset, env)
+        } else if (symbolp(t0) && (!t0.is_none())) {
+            let ts = string_downcase(t0.to_string());
+            if ((ts == "values") ||
+                (ts == "fn") ||
+                (ts == "function") ||
+                (ts == "struct") ||
+                (ts == "?") ||
+                (ts == "tuple")) {
+                xae_mod_rw_type(rawret, tpset, env)
+            } else if ((ts == "list") ||
+                (ts == "vec") ||
+                (ts == "pvec") ||
+                (ts == "!vec") ||
+                (ts == "map") ||
+                (ts == "!map") ||
+                (ts == "pair") ||
+                (ts == "future")) {
+                if (al_truthy(&(has_res)) || al_truthy(&(xae_ret_pred_head_p(p0)))) {
+                    vec![xae_mod_rw_type(t0, tpset, env), xae_mod_rw_expr(p0, map_put(lex, "result", true), env)]
+                } else {
+                    xae_mod_rw_type(rawret, tpset, env)
+                }
+            } else {
+                let ar = xae_mod_lookup_type_arity(ts, typs, aliases, modmap);
+                if ((!ar.is_none()) && (ar > 0)) {
+                    if ((ar == 1) &&
+                        (!al_truthy(&(has_res))) &&
+                        al_truthy(&(xae_mod_type_expr_p(p0, typs, aliases, modmap, tpset)))) {
+                        xae_mod_rw_type(rawret, tpset, env)
+                    } else if al_truthy(&(has_res)) {
+                        vec![xae_mod_rw_type(t0, tpset, env), xae_mod_rw_expr(p0, map_put(lex, "result", true), env)]
+                    } else {
+                        xae_mod_rw_type(rawret, tpset, env)
+                    }
+                } else if al_truthy(&(xae_mod_type_expr_p(rawret, typs, aliases, modmap, tpset))) {
+                    xae_mod_rw_type(rawret, tpset, env)
+                } else {
+                    vec![xae_mod_rw_type(t0, tpset, env), xae_mod_rw_expr(p0, map_put(lex, "result", true), env)]
+                }
+            }
+        } else {
+            vec![xae_mod_rw_type(t0, tpset, env), xae_mod_rw_expr(p0, map_put(lex, "result", true), env)]
+        }
+    } else {
+        xae_mod_rw_type(rawret, tpset, env)
+    }
+}
+
+/// Rewrites leading requires/decreases/ensures contract clauses (binding result in ensures) followed by body forms.
+pub fn xae_mod_rw_contracts_body(xs: Val, lex: Val, env: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(xs);
+        if (pairp(f) && symbolp(head(f))) {
+            let hn = string_downcase(head(f).to_string());
+            if (hn == "ensures") {
+                xae_mod_rw_contracts_body(tail(xs), lex, env, cons(cons(head(f), xae_mod_rw_exprs(tail(f), map_put(lex, "result", true), env)), acc))
+            } else if ((hn == "requires") || (hn == "decreases")) {
+                xae_mod_rw_contracts_body(tail(xs), lex, env, cons(cons(head(f), xae_mod_rw_exprs(tail(f), lex, env)), acc))
+            } else {
+                append(reverse(acc), xae_mod_rw_exprs(xs, lex, env))
+            }
+        } else {
+            append(reverse(acc), xae_mod_rw_exprs(xs, lex, env))
+        }
+    }
+}
+
+/// the same environment in macro-time mode: templates are qualified and flowing helpers are called through their copies
+pub fn xae_mod_env_mt(env: Val) -> Val {
+    vec![
+        al_at(env, 0),
+        al_at(env, 1),
+        al_at(env, 2),
+        al_at(env, 3),
+        al_at(env, 4),
+        al_at(env, 5),
+        al_at(env, 6),
+        true,
+        al_at(env, 8),
+        al_at(env, 9),
+        al_at(env, 10),
+        xae_mod_env_tpset(env)
+    ]
+}
+
+/// names of the module's function definitions that some flowing position names (they get a macro-time copy)
+pub fn xae_mfl_copyset(forms: Val, fv: Val, acc: Val) -> Val {
+    if (!pairp(forms)) {
+        acc
+    } else {
+        let f = head(forms);
+        xae_mfl_copyset(tail(forms), fv, {
+            let dnm = if (pairp(f) &&
+                    symbolp(head(f)) &&
+                    pairp(tail(f)) &&
+                    pairp(tail(tail(f))) &&
+                    al_truthy(&({
+                        let hn = string_downcase(head(f).to_string());
+                        ((hn == "def") || ((hn == "defun") || ((hn == "def-") || (hn == "defun-local"))))
+                    }))) {
+                xae_def_hdr_name(head(tail(f)))
+            } else {
+                None
+            };
+            if ((!dnm.is_none()) && fv.contains_key(string_downcase(dnm.to_string()))) {
+                map_put(acc, string_downcase(dnm.to_string()), true)
+            } else {
+                acc
+            }
+        })
+    }
+}
+
+/// Rewrites a def/defun/def-/defun-local definition, qualifying its name, params, return sig, contracts, and body.
+pub fn xae_mod_rw_def_form(f: Val, env: Val) -> Val {
+    let curmod = al_at(env, 0);
+    let hdr = head(tail(f));
+    let hinfo = xae_parse_fn_hdr(hdr);
+    let fnm = al_at(hinfo, 0);
+    let tpset = al_at(hinfo, 2);
+    let nfnm = if curmod.is_none() {
+        fnm
+    } else {
+        string_to_symbol(concat(curmod, "/", string_downcase(fnm.to_string())))
+    };
+    let nhdr = (if pairp(hdr) { cons(nfnm, tail(xae_mod_rw_def_hdr_cons(hdr, env))) } else { nfnm });
+    let env1 = xae_mod_env_with_tpset(env, tpset);
+    let pr = xae_mod_rw_params(nth(2, f), HashMap::new(), env1);
+    let nparams = head(pr);
+    let lex0 = tail(pr);
+    let after = tail(tail(tail(f)));
+    let hasret = (pairp(after) && (symbolp(head(after)) && (string_downcase(head(after).to_string()) == "->")));
+    let nret = (if al_truthy(&(hasret)) { xae_mod_rw_ret_sig(head(tail(after)), lex0, env1) } else { None });
+    let after1 = (if al_truthy(&(hasret)) { tail(tail(after)) } else { after });
+    let hascap = if pairp(after1) {
+        if pairp(tail(after1)) {
+            al_or(
+                xae_sym_bang_p(head(after1)),
+                || (if pairp(head(after1)) { xae_sym_bang_p(head(head(after1))) } else { None })
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let rawcap = (if al_truthy(&(hascap)) { head(after1) } else { None });
+    let rem = (if al_truthy(&(hascap)) { tail(after1) } else { after1 });
+    let nbody = xae_mod_rw_contracts_body(rem, lex0, env1, None);
+    let withcap = (if al_truthy(&(hascap)) { cons(rawcap, nbody) } else { nbody });
+    let nrest = (if al_truthy(&(hasret)) { cons(sym("->"), cons(nret, withcap)) } else { withcap });
+    cons(head(f), cons(nhdr, cons(nparams, nrest)))
+}
+
+/// Rewrites field type annotations inside a module struct or ADT variant declaration, keeping extra spec elements and an
+/// improper tail verbatim so the expanded declaration is still rejected exactly as it would be at top level.
+pub fn xae_mod_rw_struct_fields(fields: Val, tpset: Val, env: Val, acc: Val) -> Val {
+    if fields.is_none() {
+        reverse(acc)
+    } else if (!pairp(fields)) {
+        xae_rev_onto(acc, fields)
+    } else {
+        let sp = head(fields);
+        if (pairp(sp) && pairp(tail(sp))) {
+            xae_mod_rw_struct_fields(tail(fields), tpset, env, cons(cons(head(sp), cons(xae_mod_rw_type(head(tail(sp)), tpset, env), tail(tail(sp)))), acc))
+        } else {
+            xae_mod_rw_struct_fields(tail(fields), tpset, env, cons(sp, acc))
+        }
+    }
+}
+
+/// Prepends the reversed accumulator onto tail (restoring source order before an improper tail).
+pub fn xae_rev_onto(acc: Val, tail_2: Val) -> Val {
+    if pairp(acc) {
+        xae_rev_onto(tail(acc), cons(head(acc), tail_2))
+    } else {
+        tail_2
+    }
+}
+
+/// Rewrites ADT variant constructors and field types, qualifying variant names with the enclosing module and keeping
+/// malformed variants and an improper variant tail verbatim for the expanded `data` validator.
+pub fn xae_mod_rw_data_vars(vars: Val, curmod: Val, tpset: Val, env: Val, acc: Val) -> Val {
+    if vars.is_none() {
+        reverse(acc)
+    } else if (!pairp(vars)) {
+        xae_rev_onto(acc, vars)
+    } else {
+        let v = head(vars);
+        if symbolp(v) {
+            let vn = string_downcase(v.to_string());
+            let nv = (if curmod.is_none() { v } else { string_to_symbol(concat(curmod, "/", vn)) });
+            xae_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(nv, acc))
+        } else if pairp(v) {
+            let vn = string_downcase(head(v).to_string());
+            let nv = (if curmod.is_none() { head(v) } else { string_to_symbol(concat(curmod, "/", vn)) });
+            let rfs = xae_mod_rw_struct_fields(tail(v), tpset, env, None);
+            xae_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(cons(nv, rfs), acc))
+        } else {
+            xae_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(v, acc))
+        }
+    }
+}
+
+/// Qualifies a bare or generic struct/data header type name with the enclosing module prefix.
+pub fn xae_mod_rw_top_hdr(hdr: Val, curmod: Val) -> Val {
+    if curmod.is_none() {
+        hdr
+    } else if symbolp(hdr) {
+        string_to_symbol(concat(curmod, "/", string_downcase(hdr.to_string())))
+    } else {
+        cons(string_to_symbol(concat(curmod, "/", string_downcase(head(hdr).to_string()))), tail(hdr))
+    }
+}
+
+/// the macro-time copy of a flowing helper definition: same source, qualified templates, copy-calling, fresh name
+pub fn xae_mod_rw_def_copy(f: Val, env: Val) -> Val {
+    let curmod = al_at(env, 0);
+    let hdr = head(tail(f));
+    let fnm = xae_def_hdr_name(hdr);
+    let lowfn = (if fnm.is_none() { "" } else { string_downcase(fnm.to_string()) });
+    if ((!curmod.is_none()) &&
+        (!fnm.is_none()) &&
+        (env.len() > 10) &&
+        (al_at(env, 10)).contains_key(lowfn)) {
+        let mhsym = string_to_symbol(concat("__xa_mh_", lowfn));
+        let mhhdr = (if pairp(hdr) { cons(mhsym, tail(hdr)) } else { mhsym });
+        let cf = xae_mod_rw_def_form(cons(head(f), cons(mhhdr, tail(tail(f)))), xae_mod_env_mt(env));
+        cons(sym("defun-local"), tail(cf))
+    } else {
+        None
+    }
+}
+
+/// Qualifies a trait binder or a method of the named trait under the declaring module.
+/// Rejects a source slash rather than letting a binder claim another module's name.
+// local
+fn xae_mod_qualify_trait_binder(s: Symbol, curmod: Val, tdisp: Val) -> Symbol {
+    let nm = string_downcase(s.to_string());
+    if (string_find(nm, "/", 0) >= 0) {
+        xae_raise(
+            if tdisp.is_none() {
+                concat("Trait error: invalid trait name ", nm)
+            } else {
+                concat("Trait error: invalid method name ", nm, " in trait ", tdisp)
+            }
+        )
+    } else if curmod.is_none() {
+        string_to_symbol(nm)
+    } else {
+        string_to_symbol(concat(curmod, "/", nm))
+    }
+}
+
+/// Qualifies the `requires` / `ensures` / `decreases` clauses of a trait method signature (no body follows them,
+/// so unlike a function's contracts every remaining clause is one).
+pub fn xae_mod_rw_trait_ctrs(cs: Val, lex: Val, env: Val, acc: Val) -> Val {
+    if (!pairp(cs)) {
+        reverse(acc)
+    } else {
+        let c = head(cs);
+        if (pairp(c) && symbolp(head(c)) && al_truthy(&(xae_proper_list_p(c)))) {
+            let elex = if (string_downcase(head(c).to_string()) == "ensures") {
+                map_put(lex, "result", true)
+            } else {
+                lex
+            };
+            xae_mod_rw_trait_ctrs(tail(cs), lex, env, cons(cons(head(c), xae_mod_rw_exprs(tail(c), elex, env)), acc))
+        } else {
+            xae_mod_rw_trait_ctrs(tail(cs), lex, env, cons(c, acc))
+        }
+    }
+}
+
+/// Qualifies the `-> R [!eff] [contracts ...]` tail of one trait method signature, leaving a malformed tail for
+/// the trait validator to report.
+pub fn xae_mod_rw_trait_msig(rest: Val, lex: Val, tpset: Val, env: Val) -> Val {
+    if (!(pairp(rest) &&
+        symbolp(head(rest)) &&
+        (!head(rest).is_none()) &&
+        (string_downcase(head(rest).to_string()) == "->") &&
+        pairp(tail(rest)))) {
+        rest
+    } else {
+        let nret = xae_mod_rw_type(head(tail(rest)), tpset, env);
+        let tail_2 = tail(tail(rest));
+        let has = (if pairp(tail_2) { xae_trait_cap_form_p(head(tail_2)) } else { None });
+        let ctrs = xae_mod_rw_trait_ctrs((if al_truthy(&(has)) { tail(tail_2) } else { tail_2 }), lex, env, None);
+        let wcap = (if al_truthy(&(has)) { cons(head(tail_2), ctrs) } else { ctrs });
+        cons(head(rest), cons(nret, wcap))
+    }
+}
+
+/// Qualifies one `(m ((x a) ...) -> R ...)` trait method declaration: its name becomes a member of the enclosing
+/// module and every type and contract expression is resolved in the module's scope. A default `(def m ...)` method
+/// is qualified like an impl method, with the trait's type parameter kept unqualified.
+pub fn xae_mod_rw_trait_method(m: Val, curmod: Val, tpset: Val, env: Val, tdisp: String) -> Val {
+    if (pairp(m) && al_truthy(&(xae_impl_def_head_p(head(m))))) {
+        xae_mod_rw_impl_method(m, curmod, xae_mod_env_with_tpset(env, tpset), tdisp)
+    } else if (!(pairp(m) &&
+        symbolp(head(m)) &&
+        (!head(m).is_none()) &&
+        al_truthy(&(xae_proper_list_p(m))) &&
+        pairp(tail(m)))) {
+        m
+    } else {
+        let nm = xae_mod_qualify_trait_binder(head(m), curmod, tdisp);
+        let env1 = xae_mod_env_with_tpset(env, tpset);
+        let pr = xae_mod_rw_params(head(tail(m)), HashMap::new(), env1);
+        let nsig = xae_mod_rw_trait_msig(tail(tail(m)), tail(pr), tpset, env1);
+        cons(nm, cons(head(pr), nsig))
+    }
+}
+
+/// Resolves the trait names of a `:super` spec (one `(Eq a)` entry or a list of them) in the module's scope.
+pub fn xae_mod_rw_super_spec(spec: Val, env: Val) -> Val {
+    if (pairp(spec) && symbolp(head(spec)) && (!head(spec).is_none())) {
+        cons(xae_mod_rw_sym(head(spec), HashMap::new(), None, env), tail(spec))
+    } else if (pairp(spec) && al_truthy(&(xae_proper_list_p(spec)))) {
+        xae_mod_rw_super_list(spec, env, None)
+    } else {
+        spec
+    }
+}
+
+/// Resolves each entry of a supertrait list.
+pub fn xae_mod_rw_super_list(es: Val, env: Val, acc: Val) -> Val {
+    if (!pairp(es)) {
+        reverse(acc)
+    } else {
+        xae_mod_rw_super_list(tail(es), env, cons(
+            if (pairp(head(es)) && symbolp(head(head(es))) && (!head(head(es)).is_none())) {
+                cons(xae_mod_rw_sym(head(head(es)), HashMap::new(), None, env), tail(head(es)))
+            } else {
+                head(es)
+            },
+            acc
+        ))
+    }
+}
+
+/// Qualifies every method declaration of one trait.
+pub fn xae_mod_rw_trait_methods(ms: Val, curmod: Val, tpset: Val, env: Val, tdisp: String, acc: Val) -> Val {
+    if (!pairp(ms)) {
+        reverse(acc)
+    } else {
+        xae_mod_rw_trait_methods(tail(ms), curmod, tpset, env, tdisp, cons(xae_mod_rw_trait_method(head(ms), curmod, tpset, env, tdisp), acc))
+    }
+}
+
+/// Qualifies a `(trait (Name a) ...)` declaration written inside `(module m ...)`: the trait becomes `m/Name`
+/// and each method `m/<method>`, the names an importer of `m` reaches them by, so a trait is exported, kept
+/// private and aliased exactly as a struct or a function of the same module is.
+pub fn xae_mod_rw_trait_form(f: Val, env: Val) -> Val {
+    let curmod = al_at(env, 0);
+    let hdr = (if pairp(tail(f)) { head(tail(f)) } else { None });
+    if (!(al_truthy(&(xae_proper_list_p(f))) &&
+        pairp(hdr) &&
+        al_truthy(&(xae_proper_list_p(hdr))) &&
+        symbolp(head(hdr)) &&
+        (!head(hdr).is_none()))) {
+        xae_raise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)")
+    } else {
+        let tdisp = string_downcase(head(hdr).to_string());
+        let nname = xae_mod_qualify_trait_binder(head(hdr), curmod, None);
+        let tpset = xae_mod_tp_set(tail(hdr), HashMap::new());
+        let body = tail(tail(f));
+        let sup = if pairp(body) {
+            (if al_truthy(&(xae_super_kw_p(head(body)))) { pairp(tail(body)) } else { None })
+        } else {
+            None
+        };
+        let nsup = if al_truthy(&(sup)) {
+            vec![head(body), xae_mod_rw_super_spec(head(tail(body)), env)]
+        } else {
+            None
+        };
+        let nms = xae_mod_rw_trait_methods((if al_truthy(&(sup)) { tail(tail(body)) } else { body }), curmod, tpset, env, tdisp, None);
+        cons(head(f), cons(cons(nname, tail(hdr)), append(nsup, nms)))
+    }
+}
+
+/// Collects the type-parameter names of a `(Name a)` trait header, so the trait's own type parameter stays
+/// unqualified in every method signature.
+pub fn xae_mod_tp_set(ps: Val, acc: XaeStrSet) -> XaeStrSet {
+    if (!pairp(ps)) {
+        acc
+    } else {
+        xae_mod_tp_set(tail(ps), if (symbolp(head(ps)) && (!head(ps).is_none())) {
+            map_put(acc, string_downcase(head(ps).to_string()), true)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Qualifies one `(def method ((x T) ...) -> R body)` of an impl block: the method name is qualified by the
+/// module writing the impl, and its signature, contracts and body are resolved in that module's scope.
+pub fn xae_mod_rw_impl_method(d: Val, curmod: Val, env: Val, tdisp: String) -> Val {
+    if (!(pairp(d) &&
+        symbolp(head(d)) &&
+        al_truthy(&(xae_proper_list_p(d))) &&
+        al_truthy(&(xae_impl_def_head_p(head(d)))) &&
+        pairp(tail(d)) &&
+        symbolp(head(tail(d))) &&
+        (!head(tail(d)).is_none()) &&
+        pairp(tail(tail(d))))) {
+        d
+    } else {
+        let nm = xae_mod_qualify_trait_binder(head(tail(d)), curmod, tdisp);
+        let pr = xae_mod_rw_params(nth(2, d), HashMap::new(), env);
+        let lex = tail(pr);
+        let after = tail(tail(tail(d)));
+        let hasret = (
+            pairp(after) &&
+            (
+                symbolp(head(after)) &&
+                ((!head(after).is_none()) && (string_downcase(head(after).to_string()) == "->"))
+            )
+        );
+        let nret = (if al_truthy(&(hasret)) { xae_mod_rw_ret_sig(head(tail(after)), lex, env) } else { None });
+        let after1 = (if al_truthy(&(hasret)) { tail(tail(after)) } else { after });
+        let hascap = if pairp(after1) {
+            (if pairp(tail(after1)) { xae_trait_cap_form_p(head(after1)) } else { None })
+        } else {
+            None
+        };
+        let rawcap = (if al_truthy(&(hascap)) { head(after1) } else { None });
+        let rem = (if al_truthy(&(hascap)) { tail(after1) } else { after1 });
+        let nbody = xae_mod_rw_contracts_body(rem, lex, env, None);
+        let withcap = (if al_truthy(&(hascap)) { cons(rawcap, nbody) } else { nbody });
+        let nrest = (if al_truthy(&(hasret)) { cons(sym("->"), cons(nret, withcap)) } else { withcap });
+        cons(head(d), cons(nm, cons(head(pr), nrest)))
+    }
+}
+
+/// Qualifies every method of one impl block.
+pub fn xae_mod_rw_impl_methods(ds: Val, curmod: Val, env: Val, tdisp: String, acc: Val) -> Val {
+    if (!pairp(ds)) {
+        reverse(acc)
+    } else {
+        xae_mod_rw_impl_methods(tail(ds), curmod, env, tdisp, cons(xae_mod_rw_impl_method(head(ds), curmod, env, tdisp), acc))
+    }
+}
+
+/// Qualifies an `(impl (Trait Type) ...)` declaration: the trait name resolves through the module's own
+/// declarations and imports to the one canonical identity `m/Trait` (rejecting a trait module `m` keeps
+/// private), and the target type through the same type scope every signature uses, so one `(trait, type)` pair
+/// names one impl across the whole program wherever either side was declared.
+pub fn xae_mod_rw_impl_form(f: Val, env: Val) -> Val {
+    if al_truthy(&(xae_impl_par_form_p(tail(f)))) {
+        xae_mod_rw_impl_par_form(f, env)
+    } else {
+        xae_mod_rw_impl_plain_form(f, env)
+    }
+}
+
+/// Type-parameter names of a parameterized impl's `(a (b Ord) ...)` list.
+pub fn xae_mod_cs_tp_set(cs: Val, acc: XaeStrSet) -> XaeStrSet {
+    if (!pairp(cs)) {
+        acc
+    } else {
+        xae_mod_cs_tp_set(tail(cs), (if (symbolp(head(cs)) && (!head(cs).is_none())) { map_put(acc, string_downcase(head(cs).to_string()), true) } else { (if (pairp(head(cs)) && symbolp(head(head(cs))) && (!head(head(cs)).is_none())) { map_put(acc, string_downcase(head(head(cs)).to_string()), true) } else { acc }) }))
+    }
+}
+
+/// Qualifies a parameterized `(impl ((a Ord) ...) (Trait (Ctor a ...)) defs ...)`: constraint and trait names resolve
+/// in the module's scope, the target and method signatures keep the impl's type parameters unqualified.
+pub fn xae_mod_rw_impl_par_form(f: Val, env: Val) -> Val {
+    let curmod = al_at(env, 0);
+    let cs = head(tail(f));
+    let h = nth(2, f);
+    let tdisp = string_downcase(head(h).to_string());
+    let tpset = xae_mod_cs_tp_set(cs, HashMap::new());
+    let env1 = xae_mod_env_with_tpset(env, tpset);
+    let ncs = xae_mod_rw_hdr_tcons(cs, env, None);
+    let ntr = xae_mod_rw_sym(head(h), HashMap::new(), None, env);
+    let nty = xae_mod_rw_type(head(tail(h)), tpset, env1);
+    let nds = xae_mod_rw_impl_methods(tail(tail(tail(f))), curmod, env1, tdisp, None);
+    cons(head(f), cons(ncs, cons(vec![ntr, nty], nds)))
+}
+
+/// Qualifies a plain `(impl (Trait Type) defs ...)` (see xae-mod-rw-impl-form).
+pub fn xae_mod_rw_impl_plain_form(f: Val, env: Val) -> Val {
+    let curmod = al_at(env, 0);
+    let hdr = (if pairp(tail(f)) { head(tail(f)) } else { None });
+    if (!(al_truthy(&(xae_proper_list_p(f))) &&
+        pairp(hdr) &&
+        (xae_proper_list_len_loop(hdr, 0) == 2) &&
+        symbolp(head(hdr)) &&
+        (!head(hdr).is_none()))) {
+        xae_raise("Impl error: expected (impl (Trait Type) (def method ((x Type) ...) -> R body ...) ...)")
+    } else {
+        let tdisp = string_downcase(head(hdr).to_string());
+        let ntr = xae_mod_rw_sym(head(hdr), HashMap::new(), None, env);
+        let nty = xae_mod_rw_type(head(tail(hdr)), HashMap::new(), env);
+        let nds = xae_mod_rw_impl_methods(tail(tail(f)), curmod, env, tdisp, None);
+        cons(head(f), cons(vec![ntr, nty], nds))
+    }
+}
+
+/// Resolves the trait names of one `(a Ord ...)` constrained type parameter of a def header in the module's
+/// scope, so a generic constrained by a module trait names the one canonical trait `m/Ord`.
+pub fn xae_mod_rw_hdr_tnames(ts: Val, env: Val, acc: Val) -> Val {
+    if ts.is_none() {
+        reverse(acc)
+    } else if (!pairp(ts)) {
+        xae_rev_onto(acc, ts)
+    } else {
+        xae_mod_rw_hdr_tnames(tail(ts), env, cons(
+            if (symbolp(head(ts)) && (!head(ts).is_none())) {
+                xae_mod_rw_sym(head(ts), HashMap::new(), None, env)
+            } else {
+                head(ts)
+            },
+            acc
+        ))
+    }
+}
+
+/// Resolves the trait constraints of one header type parameter, leaving a plain or malformed one untouched.
+pub fn xae_mod_rw_hdr_tcon(p: Val, env: Val) -> Val {
+    if (pairp(p) &&
+        al_truthy(&(xae_proper_list_p(p))) &&
+        symbolp(head(p)) &&
+        (!head(p).is_none()) &&
+        pairp(tail(p))) {
+        cons(head(p), xae_mod_rw_hdr_tnames(tail(p), env, None))
+    } else {
+        p
+    }
+}
+
+/// Resolves every trait constraint of a `(f (a Ord) !e)` generic header; a plain `f` header has none.
+pub fn xae_mod_rw_hdr_tcons(ps: Val, env: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else if (!pairp(ps)) {
+        xae_rev_onto(acc, ps)
+    } else {
+        xae_mod_rw_hdr_tcons(tail(ps), env, cons(xae_mod_rw_hdr_tcon(head(ps), env), acc))
+    }
+}
+
+/// Resolves the trait constraints of a definition header before it is qualified.
+pub fn xae_mod_rw_def_hdr_cons(hdr: Val, env: Val) -> Val {
+    if (pairp(hdr) &&
+        al_truthy(&(xae_proper_list_p(hdr))) &&
+        symbolp(head(hdr)) &&
+        (!head(hdr).is_none())) {
+        cons(head(hdr), xae_mod_rw_hdr_tcons(tail(hdr), env, None))
+    } else {
+        hdr
+    }
+}
+
+/// Flattens modules and imports into top-level qualified forms, returning `(rewritten-forms . top-unqual)` so trait
+/// checks can reject unqualified top-level imports colliding with trait methods (including macro-generated traits).
+pub fn xae_mod_rw_top_list_u(outer_types: Val, forms: Val, env: Val, stk: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        if stk.is_none() {
+            cons(reverse(acc), al_at(env, 4))
+        } else {
+            let top = head(stk);
+            xae_mod_rw_top_list_u(outer_types, tail(top), head(top), tail(stk), acc)
+        }
+    } else {
+        let f = head(forms);
+        let curmod = al_at(env, 0);
+        if (pairp(f) && symbolp(head(f))) {
+            let hn = string_downcase(head(f).to_string());
+            if (hn == "module") {
+                let mname = string_downcase(head(tail(f)).to_string());
+                let mrec = (al_at(env, 6)).get(mname);
+                let mfl = xae_mfl_module(tail(tail(f)));
+                let menv = vec![
+                    mname,
+                    al_at(mrec, 1),
+                    al_at(mrec, 2),
+                    al_at(mrec, 3),
+                    HashMap::new(),
+                    HashMap::new(),
+                    al_at(env, 6),
+                    None,
+                    tail(mfl),
+                    head(mfl),
+                    if (head(mfl).len() == 0) {
+                        HashMap::new()
+                    } else {
+                        xae_mfl_copyset(tail(tail(f)), head(mfl), HashMap::new())
+                    }
+                ];
+                xae_mod_rw_top_list_u(outer_types, tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc)
+            } else if (hn == "import") {
+                let res = xae_mod_process_import(f, curmod, al_at(env, 1), al_at(env, 4), al_at(env, 5), al_at(env, 6));
+                let nenv = vec![
+                    curmod,
+                    al_at(env, 1),
+                    al_at(env, 2),
+                    al_at(env, 3),
+                    head(res),
+                    tail(res),
+                    al_at(env, 6),
+                    None,
+                    al_at(env, 8),
+                    al_at(env, 9),
+                    al_at(env, 10)
+                ];
+                xae_mod_rw_top_list_u(outer_types, tail(forms), nenv, stk, acc)
+            } else if (hn == "export") {
+                if curmod.is_none() {
+                    xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(f, acc))
+                } else {
+                    xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, acc)
+                }
+            } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
+                let cp = xae_mod_rw_def_copy(f, env);
+                xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, if cp.is_none() {
+                    cons(xae_mod_rw_def_form(f, env), acc)
+                } else {
+                    cons(cp, cons(xae_mod_rw_def_form(f, env), acc))
+                })
+            } else if (hn == "defmacro") {
+                if ((!al_truthy(&(xae_proper_list_p(f)))) ||
+                    (xae_proper_list_len_loop(f, 0) < 4) ||
+                    (!symbolp(head(tail(f))))) {
+                    xae_raise("Malformed defmacro")
+                } else {
+                    let fnm = head(tail(f));
+                    let nfnm = if curmod.is_none() {
+                        fnm
+                    } else {
+                        string_to_symbol(concat(curmod, "/", string_downcase(fnm.to_string())))
+                    };
+                    let ps = nth(2, f);
+                    let mlex = xae_mac_bind_ps(ps, HashMap::new());
+                    let menv2 = if (curmod.is_none() && ((al_at(env, 4)).len() == 0) && ((al_at(env, 5)).len() == 0)) {
+                        env
+                    } else {
+                        xae_mod_env_mt(env)
+                    };
+                    let nbody = xae_mod_rw_exprs(tail(tail(tail(f))), mlex, menv2);
+                    xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(cons(sym("defmacro"), cons(nfnm, cons(ps, nbody))), acc))
+                }
+            } else if ((hn == "struct") || (hn == "defstruct")) {
+                let hinfo = xae_parse_type_hdr(head(tail(f)), "Struct error");
+                let _pchk = if al_truthy(&(xae_proper_list_p(f))) {
+                    true
+                } else {
+                    xae_raise("Struct error: malformed struct form")
+                };
+                let tpset = xae_tparam_set(al_at(hinfo, 2), HashMap::new());
+                let typs = map_merge(outer_types, xae_mod_all_types_map(env));
+                let fields = xae_mod_raw_struct_fields(tail(tail(f)), tpset, typs);
+                let qname = (if curmod.is_none() { al_at(hinfo, 0) } else { concat(curmod, "/", al_at(hinfo, 0)) });
+                let _fchk = xae_validate_fields(fields, "Struct error", qname, HashMap::new());
+                let nhdr = xae_mod_rw_top_hdr(head(tail(f)), curmod);
+                let nfs = xae_mod_rw_struct_fields(fields, tpset, env, None);
+                xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc))
+            } else if (hn == "data") {
+                let hinfo = xae_parse_type_hdr(head(tail(f)), "Data error");
+                let tpset = xae_tparam_set(al_at(hinfo, 2), HashMap::new());
+                let nhdr = xae_mod_rw_top_hdr(head(tail(f)), curmod);
+                let nvs = xae_mod_rw_data_vars(tail(tail(f)), curmod, tpset, env, None);
+                xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc))
+            } else if (hn == "type") {
+                if (!(xae_proper_list_len_loop(f, 0) == 3)) {
+                    xae_raise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
+                } else {
+                    let hinfo = xae_parse_type_alias_hdr(head(tail(f)));
+                    let tpset = xae_tparam_set(al_at(hinfo, 2), HashMap::new());
+                    let nhdr = xae_mod_rw_top_hdr(head(tail(f)), curmod);
+                    let nrhs = xae_mod_rw_type(nth(2, f), tpset, env);
+                    xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(vec![sym("type"), nhdr, nrhs], acc))
+                }
+            } else if (hn == "defvar") {
+                xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
+            } else if (hn == "trait") {
+                let rw = xae_mod_rw_trait_form(f, env);
+                let outf = (if curmod.is_none() { rw } else { vec![sym("__xa_mod_top"), curmod, rw] });
+                xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(outf, acc))
+            } else if (hn == "impl") {
+                let rw = xae_mod_rw_impl_form(f, env);
+                let outf = (if curmod.is_none() { rw } else { vec![sym("__xa_mod_top"), curmod, rw] });
+                xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(outf, acc))
+            } else {
+                let rw = xae_mod_rw_expr(f, HashMap::new(), env);
+                let outf = (if curmod.is_none() { rw } else { vec![sym("__xa_mod_top"), curmod, rw] });
+                xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(outf, acc))
+            }
+        } else {
+            let rw = xae_mod_rw_expr(f, HashMap::new(), env);
+            let outf = (if curmod.is_none() { rw } else { vec![sym("__xa_mod_top"), curmod, rw] });
+            xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(outf, acc))
+        }
+    }
+}
+
+/// Increments an authorization count for one legitimate module-flattened qualified declaration.
+pub fn xae_mod_ac_inc(k: String, acc: XaeStrIntMap) -> XaeStrIntMap {
+    map_put(acc, k, al_wrap((al_map_get_or(acc, k, 0) + 1)))
+}
+
+/// Consumes one authorization count for a qualified declaration, returning `(ok . updated-counts)`.
+pub fn xae_mod_ac_consume(k: String, acc: XaeStrIntMap) -> Val {
+    let n = al_map_get_or(acc, k, 0);
+    if (n > 0) {
+        cons(true, map_put(acc, k, al_wrap((n - 1))))
+    } else {
+        cons(None, acc)
+    }
+}
+
+/// Tallies legitimate module-qualified defs, macros, structs, ADTs, and type aliases emitted by module flattening
+/// so post-macro enforcement blocks forged `/` declarations.
+pub fn xae_mod_build_authcounts(forms: Vec<Val>, acc: XaeStrIntMap) -> XaeStrIntMap {
+    if forms.is_none() {
+        acc
+    } else {
+        let f = head(forms);
+        if (pairp(f) && symbolp(head(f)) && pairp(tail(f))) {
+            let hn = string_downcase(head(f).to_string());
+            if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
+                (!al_truthy(&(xae_mh_copy_form_p(f)))) &&
+                (!xae_def_hdr_name(head(tail(f))).is_none())) {
+                let low = string_downcase(xae_def_hdr_name(head(tail(f))).to_string());
+                xae_mod_build_authcounts(tail(forms), (if (string_find(low, "/", 0) >= 0) { xae_mod_ac_inc(concat("fn:", low), acc) } else { acc }))
+            } else if ((hn == "defmacro") && symbolp(head(tail(f))) && (!head(tail(f)).is_none())) {
+                let low = string_downcase(head(tail(f)).to_string());
+                xae_mod_build_authcounts(tail(forms), (if (string_find(low, "/", 0) >= 0) { xae_mod_ac_inc(concat("mac:", low), acc) } else { acc }))
+            } else if (((hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "type")) &&
+                (!xae_def_hdr_name(head(tail(f))).is_none())) {
+                let low = string_downcase(xae_def_hdr_name(head(tail(f))).to_string());
+                xae_mod_build_authcounts(tail(forms), (if (string_find(low, "/", 0) >= 0) { xae_mod_ac_inc(concat("typ:", low), acc) } else { acc }))
+            } else {
+                xae_mod_build_authcounts(tail(forms), acc)
+            }
+        } else {
+            xae_mod_build_authcounts(tail(forms), acc)
+        }
+    }
+}
+
+/// Rejects definitions emitted inside `__xa_mod_top` whose names contain `/` (forged cross-module definitions).
+pub fn xae_mod_chk_mtop_inner_def(inner: Val) -> bool {
+    if (pairp(inner) && symbolp(head(inner)) && pairp(tail(inner))) {
+        let hn = string_downcase(head(inner).to_string());
+        if ((hn == "def") ||
+            (hn == "defun") ||
+            (hn == "def-") ||
+            (hn == "defun-local") ||
+            (hn == "defmacro") ||
+            (hn == "struct") ||
+            (hn == "defstruct") ||
+            (hn == "data") ||
+            (hn == "type")) {
+            let nm0 = xae_def_hdr_name(head(tail(inner)));
+            if ((!nm0.is_none()) && (string_find(string_downcase(nm0.to_string()), "/", 0) >= 0)) {
+                xae_raise(concat("Module error: identifier cannot contain '/': ", nm0.to_string()))
+            } else {
+                true
+            }
+        } else {
+            true
+        }
+    } else {
+        true
+    }
+}
+
+/// Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
+/// qualified: a trait declares itself under its module, and an impl defines its methods under the module that
+/// wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
+pub fn xae_mod_decl_own(f: Val) -> Val {
+    let hn = string_downcase(head(f).to_string());
+    if (hn == "trait") {
+        let hdr = (if pairp(tail(f)) { head(tail(f)) } else { None });
+        if (pairp(hdr) && symbolp(head(hdr)) && (!head(hdr).is_none())) {
+            xae_name_mod(string_downcase(head(hdr).to_string()))
+        } else {
+            None
+        }
+    } else {
+        let d = (if (al_truthy(&(xae_impl_par_form_p(tail(f)))) && pairp(tail(tail(tail(f))))) { nth(3, f) } else { (if (pairp(tail(f)) && pairp(tail(tail(f)))) { nth(2, f) } else { None }) });
+        if (pairp(d) && pairp(tail(d)) && symbolp(head(tail(d))) && (!head(tail(d)).is_none())) {
+            xae_name_mod(string_downcase(head(tail(d)).to_string()))
+        } else {
+            None
+        }
+    }
+}
+
+/// Records all non-exported module definitions as qualified private keys mapped to their owning module.
+pub fn xae_mod_add_privs_for(mname: String, ks: XaeStrList, expmap: XaeStrSet, acc: XaeStrMap) -> XaeStrMap {
+    if ks.is_none() {
+        acc
+    } else {
+        let d = head(ks);
+        if expmap.contains_key(d) {
+            xae_mod_add_privs_for(mname, tail(ks), expmap, acc)
+        } else {
+            xae_mod_add_privs_for(mname, tail(ks), expmap, map_put(acc, concat(mname, "/", d), mname))
+        }
+    }
+}
+
+/// Builds the global map of private qualified module symbols used to enforce encapsulation after macro expansion.
+pub fn xae_mod_build_privmap_loop(mns: XaeStrList, modmap: HashMap<String, Vec<Val>>, acc: XaeStrMap) -> XaeStrMap {
+    if mns.is_none() {
+        acc
+    } else {
+        let mn = head(mns);
+        let mrec = modmap.get(mn);
+        let expmap = al_at(mrec, 0);
+        let defmap = al_at(mrec, 1);
+        xae_mod_build_privmap_loop(tail(mns), modmap, xae_mod_add_privs_for(mn, map_keys(defmap), expmap, acc))
+    }
+}
+
+/// Iteratively scans an AST tree and raises a Module error if any private symbol is referenced outside its owning module.
+/// Impl helpers and specializations are checked as the names they are as private as (`xae-mod-priv-hit`).
+pub fn xae_mod_chk_priv_stk(stk: Vec<Val>, privmap: XaeStrMap, ownmod: Val) -> bool {
+    if ((privmap.len() == 0) || stk.is_none()) {
+        true
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if symbolp(x) {
+            let hit = xae_mod_priv_hit(string_downcase(x.to_string()), privmap);
+            if ((!hit.is_none()) && (ownmod.is_none() || (!(tail(hit) == ownmod)))) {
+                let low = head(hit);
+                let sl = xae_mod_last_slash(low, 0, -1);
+                let mem = if (sl < 0) {
+                    low
+                } else {
+                    (&low[al_wrap((sl + 1))..low.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                };
+                xae_raise(concat("Module error: symbol ", mem, " is not exported by module ", tail(hit)))
+            } else {
+                xae_mod_chk_priv_stk(rem, privmap, ownmod)
+            }
+        } else if pairp(x) {
+            xae_mod_chk_priv_stk(cons(head(x), cons(tail(x), rem)), privmap, ownmod)
+        } else if vecp(x) {
+            xae_mod_chk_priv_stk(xae_push_vec_work(x, al_wrap((x.len() - 1)), rem), privmap, ownmod)
+        } else {
+            xae_mod_chk_priv_stk(rem, privmap, ownmod)
+        }
+    }
+}
+
+/// Enforces module privacy and authorized qualified declarations across top-level forms, unwrapping `__xa_mod_top` markers.
+pub fn xae_mod_enforce_privs_loop(forms: Vec<Val>, privmap: XaeStrMap, hasauth: bool, authcounts: XaeStrIntMap, acc: Vec<Val>) -> Vec<Val> {
+    if forms.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(forms);
+        if (pairp(f) && symbolp(head(f))) {
+            let hn = string_downcase(head(f).to_string());
+            if ((hn == "__xa_mod_top") &&
+                pairp(tail(f)) &&
+                pairp(tail(tail(f))) &&
+                tail(tail(tail(f))).is_none()) {
+                let own = head(tail(f));
+                let inn = nth(2, f);
+                let _ns = xae_mod_chk_mtop_inner_def(inn);
+                let _ok = xae_mod_chk_priv_stk(vec![inn], privmap, own);
+                xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, authcounts, cons(inn, acc))
+            } else if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
+                pairp(tail(f)) &&
+                (!xae_def_hdr_name(head(tail(f))).is_none())) {
+                let fn0 = xae_def_hdr_name(head(tail(f)));
+                let lowfn = string_downcase(fn0.to_string());
+                let hassl = (string_find(lowfn, "/", 0) >= 0);
+                let cr = if (al_truthy(&(hassl)) && al_truthy(&(hasauth))) {
+                    xae_mod_ac_consume(concat("fn:", lowfn), authcounts)
+                } else {
+                    cons(true, authcounts)
+                };
+                let _auth = if al_truthy(&(head(cr))) {
+                    true
+                } else {
+                    xae_raise(concat("Module error: identifier cannot contain '/': ", fn0.to_string()))
+                };
+                let own = (if al_truthy(&(hassl)) { xae_mod_priv_of_fn(lowfn) } else { None });
+                let chk = (if pairp(head(tail(f))) { cons(tail(head(tail(f))), tail(tail(f))) } else { tail(tail(f)) });
+                let _ok = xae_mod_chk_priv_stk(vec![chk], privmap, own);
+                xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, tail(cr), cons(f, acc))
+            } else if ((hn == "defmacro") && pairp(tail(f)) && symbolp(head(tail(f))) && (!head(tail(f)).is_none())) {
+                let fn0 = head(tail(f));
+                let lowfn = string_downcase(fn0.to_string());
+                let hassl = (string_find(lowfn, "/", 0) >= 0);
+                let cr = if (al_truthy(&(hassl)) && al_truthy(&(hasauth))) {
+                    xae_mod_ac_consume(concat("mac:", lowfn), authcounts)
+                } else {
+                    cons(true, authcounts)
+                };
+                let _auth = if al_truthy(&(head(cr))) {
+                    true
+                } else {
+                    xae_raise(concat("Module error: identifier cannot contain '/': ", fn0.to_string()))
+                };
+                let own = (if al_truthy(&(hassl)) { xae_mod_priv_of_fn(lowfn) } else { None });
+                let _ok = xae_mod_chk_priv_stk(vec![tail(tail(f))], privmap, own);
+                xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, tail(cr), cons(f, acc))
+            } else if (((hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "type")) &&
+                pairp(tail(f)) &&
+                (!xae_def_hdr_name(head(tail(f))).is_none())) {
+                let tn0 = xae_def_hdr_name(head(tail(f)));
+                let lowt = string_downcase(tn0.to_string());
+                let hassl = (string_find(lowt, "/", 0) >= 0);
+                let cr = if (al_truthy(&(hassl)) && al_truthy(&(hasauth))) {
+                    xae_mod_ac_consume(concat("typ:", lowt), authcounts)
+                } else {
+                    cons(true, authcounts)
+                };
+                let _auth = if al_truthy(&(head(cr))) {
+                    true
+                } else {
+                    xae_raise(concat("Module error: identifier cannot contain '/': ", lowt))
+                };
+                let own = (if al_truthy(&(hassl)) { xae_mod_priv_of_fn(lowt) } else { None });
+                let _ok = xae_mod_chk_priv_stk(vec![tail(tail(f))], privmap, own);
+                xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, tail(cr), cons(f, acc))
+            } else if (hn == "export") {
+                let _ok = xae_mod_chk_export_priv(tail(f), privmap);
+                xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, authcounts, cons(f, acc))
+            } else {
+                let _ok = xae_mod_chk_priv_stk(vec![f], privmap, None);
+                xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, authcounts, cons(f, acc))
+            }
+        } else {
+            let _ok = xae_mod_chk_priv_stk(vec![f], privmap, None);
+            xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, authcounts, cons(f, acc))
+        }
+    }
+}
+
+/// Collects lowercase symbol names from a top-level import's :only list without raising on malformed input.
+pub fn xae_mod_imp_only_set(syms: Val, acc: Val) -> Val {
+    if syms.is_none() {
+        cons(true, acc)
+    } else if (pairp(syms) && symbolp(head(syms)) && (!head(syms).is_none())) {
+        xae_mod_imp_only_set(tail(syms), map_put(acc, string_downcase(head(syms).to_string()), true))
+    } else {
+        None
+    }
+}
+
+/// Parses top-level import options to detect unqualified imports (:as absent) and any :only filter without raising.
+pub fn xae_mod_imp_unqual_opts(opts: Val, hasonly: Val, onlyset: Val) -> Val {
+    if opts.is_none() {
+        vec![true, hasonly, onlyset]
+    } else if (!symbolp(head(opts))) {
+        None
+    } else {
+        let ks = string_downcase(head(opts).to_string());
+        if (ks == ":as") {
+            None
+        } else if (ks == ":only") {
+            if (al_truthy(&(hasonly)) ||
+                (!pairp(tail(opts))) ||
+                (!al_truthy(&(xae_proper_list_p(head(tail(opts))))))) {
+                None
+            } else {
+                let os = xae_mod_imp_only_set(head(tail(opts)), HashMap::new());
+                if os.is_none() {
+                    None
+                } else {
+                    xae_mod_imp_unqual_opts(tail(tail(opts)), true, tail(os))
+                }
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Adds unqualified-imported exported type arities from one module into the top-level type map for struct parsing.
+pub fn xae_mod_imp_add_types(ks: Val, expmap: Val, typmap: Val, hasonly: Val, onlyset: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        if (expmap.contains_key(k) && (hasonly.is_none() || onlyset.contains_key(k))) {
+            let ar0 = typmap.get(k);
+            let ar = (if numberp(ar0) { ar0 } else { 0 });
+            xae_mod_imp_add_types(tail(ks), expmap, typmap, hasonly, onlyset, map_put(acc, k, ar))
+        } else {
+            xae_mod_imp_add_types(tail(ks), expmap, typmap, hasonly, onlyset, acc)
+        }
+    }
+}
+
+/// Extends top-level type arities with exported types brought into scope by an unqualified top-level (import ...).
+pub fn xae_mod_imp_types_step(impform: Val, modmap: Val, typs: Val) -> Val {
+    if ((!al_truthy(&(xae_proper_list_p(impform)))) ||
+        (!pairp(tail(impform))) ||
+        (!symbolp(head(tail(impform))))) {
+        typs
+    } else {
+        let mrec = modmap.get(string_downcase(head(tail(impform)).to_string()));
+        if mrec.is_none() {
+            typs
+        } else {
+            let opts = xae_mod_imp_unqual_opts(tail(tail(impform)), None, HashMap::new());
+            if opts.is_none() {
+                typs
+            } else {
+                let typmap = al_at(mrec, 2);
+                xae_mod_imp_add_types(map_keys(typmap), al_at(mrec, 0), typmap, al_at(opts, 1), al_at(opts, 2), typs)
+            }
+        }
+    }
+}
+
+/// Adds the names a top-level struct/data/type/trait declaration defines (type or trait name, constructor, predicate,
+/// accessors, updaters) to the top-level definition set, tracking unqualified imported types in source order so
+/// single-field structs referencing imported types parse accurately before collision checks.
+pub fn xae_mod_top_decl_defs(forms: Val, modmap: Val, toptypes: Val, defs: Val) -> Val {
+    if forms.is_none() {
+        defs
+    } else {
+        let f = head(forms);
+        if (pairp(f) && symbolp(head(f)) && pairp(tail(f))) {
+            let hn = string_downcase(head(f).to_string());
+            if (hn == "import") {
+                xae_mod_top_decl_defs(tail(forms), modmap, xae_mod_imp_types_step(f, modmap, toptypes), defs)
+            } else if ((hn == "struct") || (hn == "defstruct")) {
+                let hinfo = xae_parse_type_hdr(head(tail(f)), "Struct error");
+                let sname = al_at(hinfo, 0);
+                let d0 = map_put(map_put(map_put(defs, sname, true), concat("make-", sname), true), concat(sname, "-p"), true);
+                let d1 = if al_truthy(&(xae_proper_list_p(f))) {
+                    {
+                        let fields = xae_mod_raw_struct_fields(tail(tail(f)), xae_tparam_set(al_at(hinfo, 2), HashMap::new()), toptypes);
+                        if al_truthy(&(xae_proper_list_p(fields))) {
+                            xae_mod_add_struct_defs(sname, fields, d0)
+                        } else {
+                            d0
+                        }
+                    }
+                } else {
+                    d0
+                };
+                xae_mod_top_decl_defs(tail(forms), modmap, toptypes, d1)
+            } else if (hn == "data") {
+                let tname = al_at(xae_parse_type_hdr(head(tail(f)), "Data error"), 0);
+                xae_mod_top_decl_defs(tail(forms), modmap, toptypes, map_put(map_put(defs, tname, true), concat(tname, "-p"), true))
+            } else if (hn == "type") {
+                let aname = al_at(xae_parse_type_alias_hdr(head(tail(f))), 0);
+                xae_mod_top_decl_defs(tail(forms), modmap, toptypes, map_put(defs, aname, true))
+            } else if ((hn == "trait") &&
+                pairp(head(tail(f))) &&
+                symbolp(head(head(tail(f)))) &&
+                (!head(head(tail(f))).is_none())) {
+                xae_mod_top_decl_defs(tail(forms), modmap, toptypes, map_put(defs, string_downcase(head(head(tail(f))).to_string()), true))
+            } else {
+                xae_mod_top_decl_defs(tail(forms), modmap, toptypes, defs)
+            }
+        } else {
+            xae_mod_top_decl_defs(tail(forms), modmap, toptypes, defs)
+        }
+    }
+}
+
+/// Runs module collection, rewriting, and privacy/auth map construction, returning
+/// `#(rewritten-forms privmap top-unqual authcounts modmap)`.
+pub fn xae_expand_modules_with_privs_u(forms: Val) -> Val {
+    let outer_types = xae_mod_prescan_types(forms, HashMap::new());
+    let mod_exptyps = xae_mod_prescan_mod_exptyps(forms, HashMap::new());
+    let col = xae_mod_collect_loop(
+        outer_types,
+        mod_exptyps,
+        forms,
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new()
+    );
+    let modmap = al_at(col, 0);
+    let privmap = xae_mod_build_privmap_loop(map_keys(modmap), modmap, HashMap::new());
+    let topdefs = xae_mod_top_decl_defs(forms, modmap, al_at(col, 2), al_at(col, 1));
+    let topmfl = (if (modmap.len() == 0) { cons(HashMap::new(), None) } else { xae_mfl_module(forms) });
+    let env0 = vec![
+        None,
+        topdefs,
+        al_at(col, 2),
+        al_at(col, 3),
+        HashMap::new(),
+        HashMap::new(),
+        modmap,
+        None,
+        tail(topmfl),
+        head(topmfl),
+        HashMap::new()
+    ];
+    let rwp = xae_mod_rw_top_list_u(outer_types, forms, env0, None, None);
+    let authcounts = if (modmap.len() == 0) {
+        HashMap::new()
+    } else {
+        xae_mod_build_authcounts(head(rwp), HashMap::new())
+    };
+    vec![head(rwp), privmap, tail(rwp), authcounts, modmap]
+}
+
+/// Pass 1 of type prescanning: indexes struct, data, and type alias arities/bodies while rejecting alias name collisions.
+pub fn xae_prescan_collect_loop(forms: Val, smap: Val, sd_seen: Val, al_seen: Val, al_names: Val) -> Val {
+    if forms.is_none() {
+        cons(smap, reverse(al_names))
+    } else {
+        let f = head(forms);
+        if (pairp(f) && symbolp(head(f)) && pairp(tail(f))) {
+            let hn = string_downcase(head(f).to_string());
+            if ((hn == "progn") && al_truthy(&(xae_proper_list_p(f)))) {
+                xae_prescan_collect_loop(append(tail(f), tail(forms)), smap, sd_seen, al_seen, al_names)
+            } else if ((hn == "struct") || (hn == "defstruct") || (hn == "data")) {
+                let hdr = head(tail(f));
+                if (symbolp(hdr) && (!hdr.is_none())) {
+                    let nm = string_downcase(hdr.to_string());
+                    if al_seen.contains_key(nm) {
+                        xae_raise(concat("Type error: duplicate type definition ", nm))
+                    } else {
+                        xae_prescan_collect_loop(tail(forms), map_put(smap, string_to_symbol(concat("__typ_decl:", nm)), 0), map_put(sd_seen, nm, true), al_seen, al_names)
+                    }
+                } else if (pairp(hdr) &&
+                    symbolp(head(hdr)) &&
+                    (!head(hdr).is_none()) &&
+                    (xae_proper_list_len_loop(tail(hdr), 0) > 0)) {
+                    let nm = string_downcase(head(hdr).to_string());
+                    let ar = xae_proper_list_len_loop(tail(hdr), 0);
+                    let tps = xae_collect_sym_strs(tail(hdr), None);
+                    if al_seen.contains_key(nm) {
+                        xae_raise(concat("Type error: duplicate type definition ", nm))
+                    } else {
+                        xae_prescan_collect_loop(tail(forms), xae_smap_add_all_tparams(
+                            map_put(map_put(smap, string_to_symbol(concat("__typ_decl:", nm)), ar), string_to_symbol(concat("__typ_params:", nm)), reverse(tps)),
+                            tps
+                        ), map_put(sd_seen, nm, true), al_seen, al_names)
+                    }
+                } else {
+                    xae_prescan_collect_loop(tail(forms), smap, sd_seen, al_seen, al_names)
+                }
+            } else if (hn == "type") {
+                if (!(xae_proper_list_len_loop(f, 0) == 3)) {
+                    xae_raise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
+                } else {
+                    let hinfo = xae_parse_type_alias_hdr(head(tail(f)));
+                    let nm = al_at(hinfo, 0);
+                    let ar = al_at(hinfo, 1);
+                    let tps = al_at(hinfo, 2);
+                    let rhs = nth(2, f);
+                    if al_seen.contains_key(nm) {
+                        xae_raise(concat("Type error: duplicate type alias ", nm))
+                    } else if sd_seen.contains_key(nm) {
+                        xae_raise(concat("Type error: duplicate type definition ", nm))
+                    } else {
+                        let sm1 = map_put(map_put(map_put(smap, string_to_symbol(concat("__typ_decl:", nm)), ar), string_to_symbol(concat("__typ_params:", nm)), tps), string_to_symbol(concat("__typ_alias:", nm)), vec![tps, rhs]);
+                        xae_prescan_collect_loop(tail(forms), sm1, sd_seen, map_put(al_seen, nm, true), cons(nm, al_names))
+                    }
+                }
+            } else {
+                xae_prescan_collect_loop(tail(forms), smap, sd_seen, al_seen, al_names)
+            }
+        } else {
+            xae_prescan_collect_loop(tail(forms), smap, sd_seen, al_seen, al_names)
+        }
+    }
+}
+
+/// Pass 2 of type prescanning: validates every collected type alias RHS for boundness, arities, and expanded validity.
+pub fn xae_prescan_validate_aliases(al_names: Val, smap: Val) -> Val {
+    if al_names.is_none() {
+        true
+    } else {
+        let arec = xae_lookup_alias(head(al_names), smap);
+        if (!arec.is_none()) {
+            xae_validate_and_expand_ret_type(
+                al_at(arec, 1),
+                smap,
+                xae_tparam_set(al_at(arec, 0), HashMap::new()),
+                xae_tparam_set(al_at(arec, 0), HashMap::new())
+            );
+        } else {
+            true;
+        }
+        xae_prescan_validate_aliases(tail(al_names), smap)
+    }
+}
+
+/// Lenient type prescan for intermediate macro-expansion waves where macro-emitted types may not yet be expanded.
+pub fn xae_prescan_type_decls_soft(forms: Val, smap: Val) -> Val {
+    let res = catch_return(|| cons(
+        xae_ok_sentinel,
+        head(xae_prescan_collect_loop(forms, smap, HashMap::new(), HashMap::new(), None))
+    ));
+    if (pairp(res) && al_eq(head(res), xae_ok_sentinel)) {
+        tail(res)
+    } else {
+        smap
+    }
+}
+
+/// Pre-populates struct, data, and type alias declarations into smap and verifies alias acyclicity and well-formedness.
+pub fn xae_prescan_type_decls_loop(forms: Val, smap: Val) -> Val {
+    let res = xae_prescan_collect_loop(forms, smap, HashMap::new(), HashMap::new(), None);
+    let sm1 = head(res);
+    let al_names = tail(res);
+    if (!al_names.is_none()) {
+        xae_alias_check_all(al_names, HashMap::new(), sm1);
+        xae_prescan_validate_aliases(al_names, sm1);
+    } else {
+        true;
+    }
+    sm1
+}
+

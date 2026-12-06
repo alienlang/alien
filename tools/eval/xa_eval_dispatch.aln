@@ -2,7 +2,73 @@
 ;;; 9. Builtin Dispatch & Global Environment Construction (115 Builtins)
 ;;; ============================================================================
 
-;; Second-stage pure builtin case dispatcher covering fixnum ops, slices, packed vectors, f64, pvec, and 1-token aliases.
+;; Finish pure dispatch with scalar floats, persistent vectors, aliases, and foreign-operation diagnostics.
+(def- xae-dispatch-pure-tail (bname arg-vals genv)
+  (case bname
+    (f64 (xae-b-f64 arg-vals genv))
+    (f64->int (xae-b-f64-to-int arg-vals genv))
+    (f64->str (xae-b-f64-to-str arg-vals genv))
+    (f64p (xae-b-f64p arg-vals genv))
+    (f64+ (xae-b-f64-add arg-vals genv))
+    (f64- (xae-b-f64-sub arg-vals genv))
+    (f64* (xae-b-f64-mul arg-vals genv))
+    (f64/ (xae-b-f64-div arg-vals genv))
+    (f64sqrt (xae-b-f64sqrt arg-vals genv))
+    (f64< (xae-b-f64-lt arg-vals genv))
+    (f64> (xae-b-f64-gt arg-vals genv))
+    (f64= (xae-b-f64-eq arg-vals genv))
+    (pvec-empty (xae-b-pvec-empty arg-vals genv))
+    (pvecp (xae-b-pvecp arg-vals genv))
+    (pvec-len (xae-b-pvec-len arg-vals genv))
+    (pvec-ref (xae-b-pvec-ref arg-vals genv))
+    (pvec-set (xae-b-pvec-set arg-vals genv))
+    (pvec-push (xae-b-pvec-push arg-vals genv))
+    (xa-pvec-ok-p (xae-b-xa-pvec-ok-p arg-vals genv))
+    (xa-pvec-len (xae-b-xa-pvec-len arg-vals genv))
+    (xa-pvec-ref (xae-b-xa-pvec-ref arg-vals genv))
+    (map (xae-b-map arg-vals genv))
+    (len (xae-b-len arg-vals genv))
+    (at (xae-b-at arg-vals genv))
+    (put (xae-b-put arg-vals genv))
+    (str (xae-b-str arg-vals genv))
+    (sym (xae-b-sym arg-vals genv))
+    (int (xae-b-int arg-vals genv))
+    (cat (xae-b-string-append arg-vals genv))
+    (sub (xae-b-substring arg-vals genv))
+    (byte (xae-b-byte arg-vals genv))
+    (get (xae-b-map-get arg-vals genv))
+    (has (xae-b-map-has arg-vals genv))
+    (del (xae-b-map-del arg-vals genv))
+    (map-get-or (xae-b-map-get-or arg-vals genv))
+    (get-or (xae-b-map-get-or arg-vals genv))
+    (vec-get-or (xae-b-vec-get-or arg-vals genv))
+    (pvec-get-or (xae-b-pvec-get-or arg-vals genv))
+    (list-head-or (xae-b-list-head-or arg-vals genv))
+    (try-parse-lisp (xae-b-try-parse-lisp arg-vals genv))
+    (xa-std-parse-lisp-try (xae-b-xa-std-parse-lisp-try arg-vals genv))
+    (futurep (xae-b-futurep arg-vals genv))
+    (ffi-null-ptr
+     (xae-arity0 arg-vals "ffi-null-ptr")
+     0)
+    (ffi-ptr-null?
+     (let ((p (xae-expect-int (xae-arity1 arg-vals "ffi-ptr-null?") "ffi-ptr-null?")))
+       (= p 0)))
+    ((ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr
+      ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64 ffi-find-json-special ffi-skip-json-ws
+      ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset ffi-span-eq ffi-copy-at ffi-scan-copy-json-str ffi-parse-i64-to ffi-parse-f64-to
+      ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
+      ffi-read-i64-vec ffi-write-i64-vec
+      ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
+      ffi-alloc-buf ffi-free-buf)
+     (xae-raise (cat "FFI error: cannot execute foreign memory builtin '" (str bname)
+                     "' in alien-eval interpreter (compile with --out-obj)")))
+    ((sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
+      sys-fd-read-bytes sys-fd-write-bytes)
+     (xae-raise (cat "IO error: cannot execute raw-fd I/O builtin '" (str bname)
+                     "' in alien-eval interpreter (compile with --out-obj)")))
+    (else (xae-dispatch-word bname arg-vals genv))))
+
+;; Dispatch fixnum, byte, slice, map, and packed vector operations before the remaining pure builtins.
 (def xae-dispatch-pure-2 (bname arg-vals genv)
   (case bname
     (fx+ (xae-b-fx-add arg-vals genv))
@@ -93,68 +159,7 @@
     (u8-vec-copy-str (xae-b-u8-vec-copy-str arg-vals genv))
     (u8-vec-find (xae-b-u8-vec-find arg-vals genv))
     (u8-vec-sum (xae-b-u8-vec-sum arg-vals genv))
-    (f64 (xae-b-f64 arg-vals genv))
-    (f64->int (xae-b-f64-to-int arg-vals genv))
-    (f64->str (xae-b-f64-to-str arg-vals genv))
-    (f64p (xae-b-f64p arg-vals genv))
-    (f64+ (xae-b-f64-add arg-vals genv))
-    (f64- (xae-b-f64-sub arg-vals genv))
-    (f64* (xae-b-f64-mul arg-vals genv))
-    (f64/ (xae-b-f64-div arg-vals genv))
-    (f64sqrt (xae-b-f64sqrt arg-vals genv))
-    (f64< (xae-b-f64-lt arg-vals genv))
-    (f64> (xae-b-f64-gt arg-vals genv))
-    (f64= (xae-b-f64-eq arg-vals genv))
-    (pvec-empty (xae-b-pvec-empty arg-vals genv))
-    (pvecp (xae-b-pvecp arg-vals genv))
-    (pvec-len (xae-b-pvec-len arg-vals genv))
-    (pvec-ref (xae-b-pvec-ref arg-vals genv))
-    (pvec-set (xae-b-pvec-set arg-vals genv))
-    (pvec-push (xae-b-pvec-push arg-vals genv))
-    (xa-pvec-ok-p (xae-b-xa-pvec-ok-p arg-vals genv))
-    (xa-pvec-len (xae-b-xa-pvec-len arg-vals genv))
-    (xa-pvec-ref (xae-b-xa-pvec-ref arg-vals genv))
-    (map (xae-b-map arg-vals genv))
-    (len (xae-b-len arg-vals genv))
-    (at (xae-b-at arg-vals genv))
-    (put (xae-b-put arg-vals genv))
-    (str (xae-b-str arg-vals genv))
-    (sym (xae-b-sym arg-vals genv))
-    (int (xae-b-int arg-vals genv))
-    (cat (xae-b-string-append arg-vals genv))
-    (sub (xae-b-substring arg-vals genv))
-    (byte (xae-b-byte arg-vals genv))
-    (get (xae-b-map-get arg-vals genv))
-    (has (xae-b-map-has arg-vals genv))
-    (del (xae-b-map-del arg-vals genv))
-    (map-get-or (xae-b-map-get-or arg-vals genv))
-    (get-or (xae-b-map-get-or arg-vals genv))
-    (vec-get-or (xae-b-vec-get-or arg-vals genv))
-    (pvec-get-or (xae-b-pvec-get-or arg-vals genv))
-    (list-head-or (xae-b-list-head-or arg-vals genv))
-    (try-parse-lisp (xae-b-try-parse-lisp arg-vals genv))
-    (xa-std-parse-lisp-try (xae-b-xa-std-parse-lisp-try arg-vals genv))
-    (futurep (xae-b-futurep arg-vals genv))
-    (ffi-null-ptr
-     (xae-arity0 arg-vals "ffi-null-ptr")
-     0)
-    (ffi-ptr-null?
-     (let ((p (xae-expect-int (xae-arity1 arg-vals "ffi-ptr-null?") "ffi-ptr-null?")))
-       (= p 0)))
-    ((ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr
-      ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64 ffi-find-json-special ffi-skip-json-ws
-      ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset ffi-span-eq ffi-copy-at ffi-scan-copy-json-str ffi-parse-i64-to ffi-parse-f64-to
-      ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
-      ffi-read-i64-vec ffi-write-i64-vec
-      ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
-      ffi-alloc-buf ffi-free-buf)
-     (xae-raise (cat "FFI error: cannot execute foreign memory builtin '" (str bname)
-                     "' in alien-eval interpreter (compile with --out-obj)")))
-    ((sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
-      sys-fd-read-bytes sys-fd-write-bytes)
-     (xae-raise (cat "IO error: cannot execute raw-fd I/O builtin '" (str bname)
-                     "' in alien-eval interpreter (compile with --out-obj)")))
-    (else (xae-dispatch-word bname arg-vals genv))))
+    (else (xae-dispatch-pure-tail bname arg-vals genv))))
 
 ;; First-stage pure builtin case dispatcher covering pairs, arithmetic, strings, vecs, maps, bytes, and formatting.
 (def xae-dispatch-pure-1 (bname arg-vals genv)

@@ -124,8 +124,8 @@
            "(def pvec-len (pv) 987) (list (pvec-len (pvec-empty)) (xa-pvec-len (pvec-empty)))"
            '(987 0) env))))
 
-;; Suite 15 self-test covering compiled-runtime parity: non-list tolerance, lenient int, BigInt indices, typed guards, TCO, macros, and error wording.
-(def xae-test-parity () (!io !fs !net !exec !actors !jit !try)
+;; Check reserved names, lenient conversions, integer index guards, and packed arithmetic.
+(def- xae-test-parity-builtins () (!io !fs !net !exec !actors !jit !try)
   (and
     (xae-test-reserved-twins)
     (xae-check-eval "par-seq-nonlist"
@@ -181,7 +181,11 @@
       "(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))")
     (xae-check-eval "par-i32-dot-exact"
       "(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))"
-      (list 13835058042397261827 9223372036854775808))
+      (list 13835058042397261827 9223372036854775808))))
+
+;; Check runtime type guards, tail calls, and evaluator depth and error handling.
+(def- xae-test-parity-guards-and-depth () (!io !fs !net !exec !actors !jit !try)
+  (and
     (xae-check-eval "par-typed-ok"
       "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (lit-n (Lit 5)) (lit-n (add-l (Add (Lit 1) (Lit 2)))) (nm-s (Nm \"a\")) (fl-f (Fl (f64 2))) (ls-x (Ls nil)) (ls-x (Ls (list 1))) (pt-x (make-pt 3 \"a\")) (pt-s (pt-with-s (make-pt 3 \"a\") \"b\")) (iq-a (make-iq 1152921504606846976)) (fv-v (make-fv (f64-vec-from-list nil))) (zero-p (Zero)))"
       (list 5 1 "a" (f64 "2.0") nil '(1) 3 "b" 1152921504606846976 (f64-vec-from-list nil) t))
@@ -255,7 +259,11 @@
       (list 'err 100))
     (xae-check-eval "par-xa-try"
       "(list (vec-ref (xa-try (lambda () (car 5))) 0) (xa-try (lambda () 7)) (vec-ref (xa-try (lambda () (vec-ref (vec 1) 5))) 0) (vec-ref (xa-try (lambda () (nth 100000000000000000000 (list 1)))) 0))"
-      (list 'err (vec 'ok 7) 'err 'err))
+      (list 'err (vec 'ok 7) 'err 'err))))
+
+;; Check macros, module rewrites, quasiquotes, and validation of unused code.
+(def- xae-test-parity-macro-expansion () (!io !fs !net !exec !actors !jit !try)
+  (and
     (xae-check-error "par-mod-9seg"
       "(module a.b.c.d.e.f.g.h.i (export f) (def f () 1))")
     (xae-check-error "par-mac-vec-out-mtop"
@@ -300,7 +308,11 @@
       (list nil nil))
     (xae-check-eval "par-qq-f64"
       "(list (f64p (car `(2.0))) (f64p (car `(,2.0))) (f64p (vec-ref `#(2.0) 0)) (f64p `2.0) (f64p (vec-ref (cdr `(a . #(1.5))) 0)) `#(a unquote 1) `#(1 `#(2 ,,(+ 1 2))))"
-      (list t t t t t (vec 'a 'unquote 1) (vec 1 (list 'quasiquote (vec 2 (list 'unquote 3))))))
+      (list t t t t t (vec 'a 'unquote 1) (vec 1 (list 'quasiquote (vec 2 (list 'unquote 3))))))))
+
+;; Check safe standard-library lookups and nested error traps.
+(def- xae-test-parity-safe-lookups-and-traps () (!io !fs !net !exec !actors !jit !try)
+  (and
     (xae-assert-run "par-stdlib-get-or"
       "(let ((m (map 'a 1 'b nil)) (v #(10 20 30)) (pv (pvec-push (pvec-push (pvec-empty) 7) 8)))
          (list
@@ -367,7 +379,11 @@
             (vec 'ok (vec 'ok (vec 'ok 42)))
             (vec 'ok (list (vec 'err "e1") (vec 'ok 7)))
             (vec 'err "outer")
-            (vec 'ok (vec 'err "return-val outside catch-return\n"))))
+            (vec 'ok (vec 'err "return-val outside catch-return\n"))))))
+
+;; Check parameterized containers and module and JIT integration.
+(def- xae-test-parity-containers-and-integration () (!io !fs !net !exec !actors !jit !try)
+  (and
     (xae-check-eval "par-param-containers"
       "(struct Box (vs (vec i64)) (pv (pvec i64)) (mp (map str i64)) (pr (pair str i64)) (ls (list i64)))
        (data Cont (CV (v (!vec i64))) (CM (m (!map str i64))) (CP (pv (pvec i64))))
@@ -420,14 +436,23 @@
     (xae-check-eval "par-xa-try-nested-jit-call"
       "(xa-try (lambda ()
          (xa-jit-call '((def f () !try (xa-try (lambda () (error \"inner\"))))) \"f\" nil)))"
-      (vec 'ok (vec 'err "inner")))
+      (vec 'ok (vec 'err "inner")))))
+
+;; Suite 15 self-test covering compiled-runtime parity: non-list tolerance, lenient int, BigInt indices, typed guards, TCO, macros, and error wording.
+(def xae-test-parity () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-test-parity-builtins)
+    (xae-test-parity-guards-and-depth)
+    (xae-test-parity-macro-expansion)
+    (xae-test-parity-safe-lookups-and-traps)
+    (xae-test-parity-containers-and-integration)
     (xae-parity-state-reuse)
     (xae-parity-error-wording)
     (xae-parity-wave2-typing)
     (xae-parity-t7-types)))
 
-;; Verifies Wave 2 Haskell-style typing parity: generic fn tparams, scoped tparams, type aliases, cycles, modules, and fn types.
-(def xae-parity-wave2-typing () (!io !fs !net !exec !actors !jit !try)
+;; Check generic def syntax, scoped type parameters, and invalid headers.
+(def- xae-parity-wave2-typing-type-parameters () (!io !fs !net !exec !actors !jit !try)
   (and
     ;; 1. Explicit fn type params across def, def-, defun, defun-local + body typed let
     (xae-check-eval "w2-generic-defs"
@@ -499,7 +524,11 @@
       "Type error:")
     (xae-check-error-msg "w2-bad-hdr-improper"
       "(def (f a . b) (x) x)"
-      "Type error:")
+      "Type error:")))
+
+;; Check alias expansion, runtime guards, arity, and cycle detection.
+(def- xae-parity-wave2-typing-type-aliases () (!io !fs !net !exec !actors !jit !try)
+  (and
     ;; 4. Type aliases: 0-arg, parameterized, nested DAG reuse, runtime no-op, struct/data fields
     (xae-check-eval "w2-type-alias-noop"
       "(type Score i64)"
@@ -605,7 +634,11 @@
     (xae-check-error-msg "w2-alias-builtin-name"
       "(type i64 str)
        1"
-      "Type error:")
+      "Type error:")))
+
+;; Check module-scoped types and aliases inside function signatures.
+(def- xae-parity-wave2-typing-modules-and-fn-types () (!io !fs !net !exec !actors !jit !try)
+  (and
     ;; 8. Module-scoped aliases & generic defs (exported, qualified, unqualified, private isolation)
     (xae-check-eval "w2-module-aliases-and-generic-defs"
       "(module M
@@ -677,7 +710,11 @@
     (xae-check-error-msg "w2-fn-type-malformed-arity"
       "(def f ((g (fn (i64)))) g)
        1"
-      "Type error:")
+      "Type error:")))
+
+;; Check malformed annotations, uniqueness, and return refinement handling.
+(def- xae-parity-wave2-typing-container-types () (!io !fs !net !exec !actors !jit !try)
+  (and
     ;; 10. M5 regressions: nested !, non-type/reserved/wildcard container args, and malformed ret container specs
     (xae-check-error-msg "w2-m5-nested-bang-uvec-umap"
       "(def f ((v (!vec (!map str i64)))) v) 1"
@@ -742,7 +779,11 @@
        (def (id a) ((x a)) -> a x)
        (def f ((s Score)) -> Score (+ (id s) 1))
        (f 41)"
-      42)
+      42)))
+
+;; Check macro-generated type scopes and map and pair return guards.
+(def- xae-parity-wave2-typing-macro-hygiene-and-guards () (!io !fs !net !exec !actors !jit !try)
+  (and
     ;; 11. Adversarial review regressions: H1, H2, M1, M2, M3, L1
     ;; H1: generic fn with type parameter named `result`
     (xae-assert-run "w2-h1-tparam-named-result"
@@ -810,7 +851,11 @@
       (xae-make-env-ct))
     (xae-assert-err "w2-m1-ret-map-refinement-enforced"
       "(def f () -> (map (> (len result) 0)) (map)) (f)"
-      (xae-make-env-ct))
+      (xae-make-env-ct))))
+
+;; Check top-level type scope, return predicates, and bounded alias expansion.
+(def- xae-parity-wave2-typing-type-scope-and-expansion () (!io !fs !net !exec !actors !jit !try)
+  (and
     ;; M2: non-top-level (type ...) is an ordinary call (unbound when unshadowed, callable when defined/bound); top-level (progn ...) prescans collisions and aliases
     (xae-check-error-msg "w2-m2-nontop-type-in-def"
       "(def f () (type Bad i64) 1) (f)"
@@ -888,9 +933,18 @@
          (->> 10 ((get-adder 5))))"
       (list 23 15))))
 
-;; Verifies T7 typing & effect parity: (? T), (tuple ...), (future T)/future, (values ...), (fn ... [eff]), effect-poly defs,
-;; typed lambda/bind, plus the Wave-T9A and Wave-T9B surface types layered on top.
-(def xae-parity-t7-types () (!io !fs !net !exec !actors !jit !try)
+;; Verifies Wave 2 Haskell-style typing parity: generic fn tparams, scoped tparams, type aliases, cycles, modules, and fn types.
+(def xae-parity-wave2-typing () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-parity-wave2-typing-type-parameters)
+    (xae-parity-wave2-typing-type-aliases)
+    (xae-parity-wave2-typing-modules-and-fn-types)
+    (xae-parity-wave2-typing-container-types)
+    (xae-parity-wave2-typing-macro-hygiene-and-guards)
+    (xae-parity-wave2-typing-type-scope-and-expansion)))
+
+;; Check nullable, tuple, and future type syntax and runtime guards.
+(def- xae-parity-t7-types-nullable-tuple-future () (!io !fs !net !exec !actors !jit !try)
   (and
     ;; 1. Nullable (? T): runtime guards, collapsing, structs, ADTs, aliases, and rejections
     (xae-check-eval "t7-opt-core"
@@ -988,7 +1042,11 @@
       "Type error:")
     (xae-check-error-msg "t7-future-nested-bang-rejected"
       "(def f ((x (future !vec))) x) 1"
-      "Type error:")
+      "Type error:")))
+
+;; Check effect-polymorphic defs and validate effect arguments in signatures.
+(def- xae-parity-t7-types-effects () (!io !fs !net !exec !actors !jit !try)
+  (and
     ;; 4. Effect-polymorphic defs & 3-arg (fn (A ...) R eff)
     (xae-check-eval "t7-eff-poly-and-fn-eff"
       "(type (PureFn a b) (fn (a) b !pure))
@@ -1040,7 +1098,11 @@
       "Type error:")
     (xae-check-error-msg "t7-fn-pure-in-eff-list-rejected"
       "(def f ((g (fn (i64) i64 (!pure)))) g) 1"
-      "Type error:")
+      "Type error:")))
+
+;; Check typed lambda and multi-value binders, including nested and generic scopes.
+(def- xae-parity-t7-types-typed-binders () (!io !fs !net !exec !actors !jit !try)
+  (and
     ;; 5. Optional typed lambda: runtime param & return guards, multi-values, modules, generic scope, and rejections
     (xae-check-eval "t7-typed-lambda-core"
       "(type Score i64)
@@ -1123,7 +1185,11 @@
       "(bind ((a)) (values 1) a)")
     (xae-check-error-msg "t7-typed-bind-unknown-type"
       "(bind ((a UnknownT)) (values 1) a)"
-      "Type error:")
+      "Type error:")))
+
+;; Check type-name shadowing and multi-value return guards.
+(def- xae-parity-t7-types-typed-return-regressions () (!io !fs !net !exec !actors !jit !try)
+  (and
     ;; 7. Adversarial review regressions: 4-param (fn (fn A B C) R), user type named Result, macro named tuple
     (xae-check-eval "t7-adv-mod-4param-fn-starting-with-fn"
       "(module M
@@ -1189,7 +1255,11 @@
          (bind (c d) (mk-opt 7)
            (bind (e f) (mk-def \"raw\" 99)
              (list a b c d (mk-1 11) e f (tail-ok 5 \"z\")))))"
-      (list 42 "ok" 7 nil 11 "raw" 99 5))
+      (list 42 "ok" 7 nil 11 "raw" 99 5))))
+
+;; Check forged raw representations, tuples, and nullable i64 overflow.
+(def- xae-parity-t7-types-typed-representation-guards () (!io !fs !net !exec !actors !jit !try)
+  (and
     (xae-check-error-msg "t7-h2-raw-i64-forged-str"
       "(struct Pt (x i64) (y i64))
        (def f ((p Pt)) -> i64 42)
@@ -1243,7 +1313,11 @@
     (xae-check-error-msg "t7-l2-opt-i64-param-non-int"
       "(def f ((x (? i64))) -> (? i64) x)
        (f \"bad\")"
-      "Runtime type error")
+      "Runtime type error")))
+
+;; Check raw and boxed struct parity, including actor round-trips.
+(def- xae-parity-t7-types-raw-structs () (!io !fs !net !exec !actors !jit !try)
+  (and
     ;; 9. MEDIUM-3 regressions: exact AOT parity for raw structs vs forged boxed vectors in BOTH directions
     (xae-check-eval "t7-m3-raw-vs-boxed-both-directions"
       "(struct Pt (x i64) (y i64))
@@ -1346,7 +1420,11 @@
               (got (recv))
               (r-tup (xa-try (lambda () (take-tup3 got)))))
          (list (take-pt got) (at r-tup 0)))"
-      (list 41 'err))
+      (list 41 'err))))
+
+;; Check evaluator regressions in equality, actor messaging, and value guards.
+(def- xae-parity-t7-types-wave8-eval () (!io !fs !net !exec !actors !jit !try)
+  (and
     ;; 10. Wave-8 evaluator bug-hunt regressions (EVAL-1..EVAL-6, EVAL-8..EVAL-10)
     (xae-check-eval "w8-eval1-deep-list-equal"
       "(def mk (n acc) (if (= n 0) acc (mk (- n 1) (cons 1 acc))))
@@ -1435,7 +1513,11 @@
        (let* ((a (MkA 1))
               (bad (vec (vec-ref a 0) 1 2 3)))
          (list (MyT-p a) (MyT-p bad)))"
-      (list t t))
+      (list t t))))
+
+;; Check deep wire data, typed actors, and equality and return guard boundaries.
+(def- xae-parity-t7-types-wave8-review () (!io !fs !net !exec !actors !jit !try)
+  (and
     (xae-check-eval "w8-rev1-wire-pack-50k-iterative"
       "(struct Pt (x i64) (y i64))
        (def mk-list (n acc) (if (= n 0) acc (mk-list (- n 1) (cons 1 acc))))
@@ -1495,7 +1577,11 @@
        (def eq-vec (n) (at (xa-try (lambda () (equal (mk-vec n 1) (mk-vec n 1)))) 0))
        (list (eq-car 511) (eq-car 512) (eq-car 513)
              (eq-vec 511) (eq-vec 512) (eq-vec 513))"
-      (list 'ok 'ok 'err 'ok 'ok 'err))
+      (list 'ok 'ok 'err 'ok 'ok 'err))))
+
+;; Check closed unions and actor PID annotations and their guard failures.
+(def- xae-parity-t7-types-unions-and-pids () (!io !fs !net !exec !actors !jit !try)
+  (and
     ;; 11. Wave-T9A typing: typed &rest binders, typed actors (pid M), and closed unions (or T1 T2 ...)
     (xae-check-eval "t9a-types"
       "(struct RawPt (x i64) (y i64))
@@ -1592,7 +1678,11 @@
       "Type error: pid expects 1 type argument")
     (xae-check-error-msg "t9a-pid-unique-arg-rejected"
       "(def f ((x (pid !vec))) x) 1"
-      "Type error:")
+      "Type error:")))
+
+;; Check typed rest syntax, list guards, contracts, and dynamic arity.
+(def- xae-parity-t7-types-typed-rest () (!io !fs !net !exec !actors !jit !try)
+  (and
     (xae-check-error-msg "t9a-rest-non-list-rejected"
       "(def f ((a i64) &rest (xs i64)) a) 1"
       "Type error: &rest parameter annotation must be a list type (xs in defun)")
@@ -1696,7 +1786,11 @@
       "Arity mismatch: sum-all expects at least 1 argument, got 0")
     (xae-check-error-msg "t9a-rest-arity-lam-err"
       "((lambda ((a i64) (b i64) &rest (xs (list i64))) a) 1)"
-      "Arity mismatch: function expects at least 2 arguments, got 1")
+      "Arity mismatch: function expects at least 2 arguments, got 1")))
+
+;; Check effect binders and length-indexed return types under contract checking.
+(def- xae-parity-t7-types-effect-headers () (!io !fs !net !exec !actors !jit !try)
+  (and
     ;; 12. Wave-T9B typing: effect-parameterized struct/data/type headers and length-indexed vectors
     (xae-check-eval "t9b-types"
       "(struct (Router !e) (h (fn (i64) i64 !e)) (nm str))
@@ -1772,7 +1866,11 @@
       "Type error: unknown effect !bogus")
     (xae-check-error-msg "t9b-eff-type-arg-arity-rejected"
       "(struct (R !e) (x i64)) (def f ((r (R !io !io))) r) 1"
-      "Type error: type r expects 1 type argument, got 2")
+      "Type error: type r expects 1 type argument, got 2")))
+
+;; Check vector length guards, effect substitution, and kind errors.
+(def- xae-parity-t7-types-vector-lengths-and-aliases () (!io !fs !net !exec !actors !jit !try)
+  (and
     ;; Length indices: negative, out-of-bound, non-integer, and wrong-arity annotations are all rejected
     (xae-check-error-msg "t9b-vecn-negative-rejected"
       "(def f ((v (vec i64 -1))) v) 1"
@@ -1880,6 +1978,23 @@
       "(def f ((x f64)) -> (f64 (f64> result 0.0)) x) (f 1.5)"
       1.5
       (xae-make-env-ct))))
+
+;; Verifies T7 typing & effect parity: (? T), (tuple ...), (future T)/future, (values ...), (fn ... [eff]), effect-poly defs,
+;; typed lambda/bind, plus the Wave-T9A and Wave-T9B surface types layered on top.
+(def xae-parity-t7-types () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-parity-t7-types-nullable-tuple-future)
+    (xae-parity-t7-types-effects)
+    (xae-parity-t7-types-typed-binders)
+    (xae-parity-t7-types-typed-return-regressions)
+    (xae-parity-t7-types-typed-representation-guards)
+    (xae-parity-t7-types-raw-structs)
+    (xae-parity-t7-types-wave8-eval)
+    (xae-parity-t7-types-wave8-review)
+    (xae-parity-t7-types-unions-and-pids)
+    (xae-parity-t7-types-typed-rest)
+    (xae-parity-t7-types-effect-headers)
+    (xae-parity-t7-types-vector-lengths-and-aliases)))
 
 ;; Runs the list of self-test suite names, tallying passes and failures and printing the aggregate summary.
 (def xae-run-all-suites ((suites xae-str-list) (passed xae-str-list) (failed xae-str-list)) -> i64 (!io !fs !net !exec !actors !jit !try)
