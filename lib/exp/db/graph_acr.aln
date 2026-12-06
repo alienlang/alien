@@ -512,25 +512,43 @@
       (reverse acc)
       (spawn-followers (fx+ i 1) m ldrs cap (cons (spawn follower-entry (list ldrs cap)) acc))))
 
+  ;; Private tagged envelope pairing an ephemeral proxy PID with its single GraphReply.
+  (struct GraphBox
+    (wp (pid GraphReply))
+    (rep GraphReply))
+
+  ;; Ephemeral one-shot proxy actor isolating each GraphReply mailbox so late replies after timeout drop harmlessly.
+  (def- graph-rpc-worker ((caller (pid GraphBox)) (tmo i64)) -> bool !actors
+    (let* ((me (self))
+           (rep (await-graph 1 tmo))
+           (_r (send caller (make-graphbox me rep))))
+      t))
+
+  ;; Await the single GraphReply forwarded by ephemeral proxy wp.
+  (def- graph-rpc-await ((wp (pid GraphReply))) -> GraphReply !actors
+    (recv-match
+      ((GraphBox p rep) :when (equal p wp) rep)))
+
   ;; Synchronously register peer vector and all follower pids on every leader shard (zero startup race).
   (def- wire-leaders-loop ((ldrs (vec (pid GraphLeaderCmd))) (i i64) (n i64) (foll (list (pid GraphFollowerCmd))))
       -> bool !actors
     (if (fx>= i n)
       t
       (let* ((lp (at ldrs i))
-             (r0 (fx+ 50000 (fx* i 100)))
-             (_p (send lp (GraphLSetPeers ldrs (self) r0)))
-             (_pa (await-graph r0 2000))
-             (_f (wire-followers-one lp foll (fx+ r0 1))))
+             (wp (spawn graph-rpc-worker (list (self) 2000)))
+             (_p (send lp (GraphLSetPeers ldrs wp 1)))
+             (_pa (graph-rpc-await wp))
+             (_f (wire-followers-one lp foll)))
         (wire-leaders-loop ldrs (fx+ i 1) n foll))))
 
   ;; Synchronously register every follower pid on one leader shard.
-  (def- wire-followers-one ((lp (pid GraphLeaderCmd)) (foll (list (pid GraphFollowerCmd))) (ref i64)) -> bool !actors
+  (def- wire-followers-one ((lp (pid GraphLeaderCmd)) (foll (list (pid GraphFollowerCmd)))) -> bool !actors
     (if (null foll)
       t
-      (let* ((_ (send lp (GraphLAddFollower (car foll) (self) ref)))
-             (_a (await-graph ref 2000)))
-        (wire-followers-one lp (cdr foll) (fx+ ref 1)))))
+      (let* ((wp (spawn graph-rpc-worker (list (self) 2000)))
+             (_ (send lp (GraphLAddFollower (car foll) wp 1)))
+             (_a (graph-rpc-await wp)))
+        (wire-followers-one lp (cdr foll)))))
 
   ;; Start a 2-tier ACR AlienGraph cluster with n-leaders shards and n-followers bounded read caches.
   (def graph-cluster-start ((n-leaders i64) (n-followers i64) (cache-cap i64)) -> GraphCluster !actors
@@ -558,8 +576,9 @@
   (def- reg-inv-loop ((ldrs (vec (pid GraphLeaderCmd))) (i i64) (n i64) (a sym) (inv sym)) -> bool !actors
     (if (fx>= i n)
       t
-      (let* ((_ (send (at ldrs i) (GraphLRegInv a inv (self) (fx+ 200 i))))
-             (_r (await-graph (fx+ 200 i) 2000)))
+      (let* ((wp (spawn graph-rpc-worker (list (self) 2000)))
+             (_ (send (at ldrs i) (GraphLRegInv a inv wp 1)))
+             (_r (graph-rpc-await wp)))
         (reg-inv-loop ldrs (fx+ i 1) n a inv))))
 
   ;; Register bidirectional inverse edge types across all shards of cluster cl.
@@ -576,61 +595,61 @@
 
   ;; Write-through object add via follower index fidx (maintains read-your-own-writes + versioned invalidation).
   (def graph-cluster-obj-add ((cl GraphCluster) (fidx i64) (id i64) (otype sym) (data str)) -> bool !actors
-    (let* ((fp (pick-follower cl fidx))
-           (_ (send fp (GraphFObjAdd id otype data (self) 10))))
-      (match (await-graph 10 2000) ((GraphOk _) t) (_ nil))))
+    (let* ((wp (spawn graph-rpc-worker (list (self) 2000)))
+           (_ (send (pick-follower cl fidx) (GraphFObjAdd id otype data wp 1))))
+      (match (graph-rpc-await wp) ((GraphOk _) t) (_ nil))))
 
   ;; Write-through object update via follower index fidx (advances version and invalidates peer caches).
   (def graph-cluster-obj-update ((cl GraphCluster) (fidx i64) (id i64) (data str)) -> bool !actors
-    (let* ((fp (pick-follower cl fidx))
-           (_ (send fp (GraphFObjUpd id data (self) 19))))
-      (match (await-graph 19 2000) ((GraphOk _) t) (_ nil))))
+    (let* ((wp (spawn graph-rpc-worker (list (self) 2000)))
+           (_ (send (pick-follower cl fidx) (GraphFObjUpd id data wp 1))))
+      (match (graph-rpc-await wp) ((GraphOk _) t) (_ nil))))
 
   ;; Read-through cached object get via follower index fidx.
   (def graph-cluster-obj-get ((cl GraphCluster) (fidx i64) (id i64)) -> (? gr/GraphObj) !actors
-    (let* ((fp (pick-follower cl fidx))
-           (_ (send fp (GraphFObjGet id (self) 11))))
-      (match (await-graph 11 2000) ((GraphObjReply _ o _) o) (_ nil))))
+    (let* ((wp (spawn graph-rpc-worker (list (self) 2000)))
+           (_ (send (pick-follower cl fidx) (GraphFObjGet id wp 1))))
+      (match (graph-rpc-await wp) ((GraphObjReply _ o _) o) (_ nil))))
 
   ;; Write-through edge add via follower fidx (canonical owner routing + versioned inverse delivery).
   (def graph-cluster-edge-add ((cl GraphCluster) (fidx i64) (id1 i64) (atype sym) (id2 i64) (time i64) (data str))
       -> bool !actors
-    (let* ((fp (pick-follower cl fidx))
-           (_ (send fp (GraphFEdgeAdd id1 atype id2 time data (self) 12))))
-      (match (await-graph 12 2000) ((GraphOk _) t) (_ nil))))
+    (let* ((wp (spawn graph-rpc-worker (list (self) 2000)))
+           (_ (send (pick-follower cl fidx) (GraphFEdgeAdd id1 atype id2 time data wp 1))))
+      (match (graph-rpc-await wp) ((GraphOk _) t) (_ nil))))
 
   ;; Write-through edge delete via follower fidx (canonical owner tombstone + inverse replication).
   (def graph-cluster-edge-del ((cl GraphCluster) (fidx i64) (id1 i64) (atype sym) (id2 i64)) -> bool !actors
-    (let* ((fp (pick-follower cl fidx))
-           (_ (send fp (GraphFEdgeDel id1 atype id2 (self) 18))))
-      (match (await-graph 18 2000) ((GraphOk _) t) (_ nil))))
+    (let* ((wp (spawn graph-rpc-worker (list (self) 2000)))
+           (_ (send (pick-follower cl fidx) (GraphFEdgeDel id1 atype id2 wp 1))))
+      (match (graph-rpc-await wp) ((GraphOk _) t) (_ nil))))
 
   ;; Fetch time-descending edge range via follower fidx.
   (def graph-cluster-edge-range ((cl GraphCluster) (fidx i64) (id1 i64) (atype sym) (pos i64) (limit i64))
       -> (list gr/GraphEdge) !actors
-    (let* ((fp (pick-follower cl fidx))
-           (_ (send fp (GraphFEdgeRange id1 atype pos limit (self) 13))))
-      (match (await-graph 13 2000) ((GraphEdgesReply _ es) es) (_ nil))))
+    (let* ((wp (spawn graph-rpc-worker (list (self) 2000)))
+           (_ (send (pick-follower cl fidx) (GraphFEdgeRange id1 atype pos limit wp 1))))
+      (match (graph-rpc-await wp) ((GraphEdgesReply _ es) es) (_ nil))))
 
   ;; Read-through cached O(1) edge count via follower fidx.
   (def graph-cluster-edge-count ((cl GraphCluster) (fidx i64) (id1 i64) (atype sym)) -> i64 !actors
-    (let* ((fp (pick-follower cl fidx))
-           (_ (send fp (GraphFEdgeCount id1 atype (self) 14))))
-      (match (await-graph 14 2000) ((GraphCountReply _ c _) c) (_ -1))))
+    (let* ((wp (spawn graph-rpc-worker (list (self) 2000)))
+           (_ (send (pick-follower cl fidx) (GraphFEdgeCount id1 atype wp 1))))
+      (match (graph-rpc-await wp) ((GraphCountReply _ c _) c) (_ -1))))
 
   ;; Synchronously flush all cached objects, counts, and fence versions on follower fidx.
   (def graph-cluster-flush-follower ((cl GraphCluster) (fidx i64)) -> bool !actors
-    (let* ((fp (pick-follower cl fidx))
-           (_ (send fp (GraphFFlushAll (self) 21))))
-      (match (await-graph 21 2000) ((GraphOk _) t) (_ nil))))
+    (let* ((wp (spawn graph-rpc-worker (list (self) 2000)))
+           (_ (send (pick-follower cl fidx) (GraphFFlushAll wp 1))))
+      (match (graph-rpc-await wp) ((GraphOk _) t) (_ nil))))
 
   ;; Flush all followers in cluster cl deterministically (used after CDC gap or leader restart).
   (def- flush-all-loop ((fs (vec (pid GraphFollowerCmd))) (i i64) (n i64)) -> bool !actors
     (if (fx>= i n)
       t
-      (let* ((ref (fx+ 2100 i))
-             (_ (send (at fs i) (GraphFFlushAll (self) ref))))
-        (match (await-graph ref 2000)
+      (let* ((wp (spawn graph-rpc-worker (list (self) 2000)))
+             (_ (send (at fs i) (GraphFFlushAll wp 1))))
+        (match (graph-rpc-await wp)
           ((GraphOk _) (flush-all-loop fs (fx+ i 1) n))
           (_ nil)))))
 
@@ -642,9 +661,9 @@
   (def- set-drop-inv-loop ((ldrs (vec (pid GraphLeaderCmd))) (i i64) (n i64) (drop bool)) -> bool !actors
     (if (fx>= i n)
       t
-      (let* ((ref (fx+ 2200 i))
-             (_ (send (at ldrs i) (GraphLSetDropInv drop (self) ref))))
-        (match (await-graph ref 2000)
+      (let* ((wp (spawn graph-rpc-worker (list (self) 2000)))
+             (_ (send (at ldrs i) (GraphLSetDropInv drop wp 1))))
+        (match (graph-rpc-await wp)
           ((GraphOk _) (set-drop-inv-loop ldrs (fx+ i 1) n drop))
           (_ nil)))))
 
@@ -654,7 +673,7 @@
 
   ;; Replicate a list of canonical pending inverse edges synchronously to their target shards.
   (def- sync-pending-loop ((ldrs (vec (pid GraphLeaderCmd))) (nsh i64) (items (list GraphPendingInv))
-                           (ref i64) (acc i64)) -> i64 !actors
+                           (acc i64)) -> i64 !actors
     (if (null items)
       acc
       (let* ((item (car items))
@@ -663,23 +682,24 @@
              (tid1 (gr/graphedgestate-id2 e))
              (tid2 (gr/graphedgestate-id1 e))
              (tsid (id-to-shard tid1 nsh))
+             (wp (spawn graph-rpc-worker (list (self) 2000)))
              (_ (send (at ldrs tsid)
                       (GraphLEdgeReplicate tid1 inv tid2 (gr/graphedgestate-ver e)
                                            (gr/graphedgestate-tombstone e)
                                            (gr/graphedgestate-time e)
-                                           (gr/graphedgestate-data e) (self) ref)))
-             (_a (await-graph ref 2000)))
-        (sync-pending-loop ldrs nsh (cdr items) (fx+ ref 1) (fx+ acc 1)))))
+                                           (gr/graphedgestate-data e) wp 1)))
+             (_a (graph-rpc-await wp)))
+        (sync-pending-loop ldrs nsh (cdr items) (fx+ acc 1)))))
 
   ;; Iterate every shard leader, collect its canonical inverse edges, and repair them idempotently.
   (def- anti-entropy-shard-loop ((ldrs (vec (pid GraphLeaderCmd))) (i i64) (n i64) (acc i64)) -> i64 !actors
     (if (fx>= i n)
       acc
-      (let* ((ref (fx+ 3000 i))
-             (_ (send (at ldrs i) (GraphLDumpCanonicalInvs (self) ref)))
-             (added (match (await-graph ref 2000)
+      (let* ((wp (spawn graph-rpc-worker (list (self) 2000)))
+             (_ (send (at ldrs i) (GraphLDumpCanonicalInvs wp 1)))
+             (added (match (graph-rpc-await wp)
                       ((GraphCanonicalInvsReply _ items)
-                       (sync-pending-loop ldrs n items (fx+ 4000 (fx* i 1000)) 0))
+                       (sync-pending-loop ldrs n items 0))
                       (_ 0))))
         (anti-entropy-shard-loop ldrs (fx+ i 1) n (fx+ acc added)))))
 
@@ -689,9 +709,9 @@
 
   ;; Return (hits . misses) cache statistics for follower fidx.
   (def graph-cluster-follower-stats ((cl GraphCluster) (fidx i64)) -> (pair i64 i64) !actors
-    (let* ((fp (pick-follower cl fidx))
-           (_ (send fp (GraphFStats (self) 15))))
-      (match (await-graph 15 2000) ((GraphCacheStatsReply _ h m) (cons h m)) (_ (cons -1 -1)))))
+    (let* ((wp (spawn graph-rpc-worker (list (self) 2000)))
+           (_ (send (pick-follower cl fidx) (GraphFStats wp 1))))
+      (match (graph-rpc-await wp) ((GraphCacheStatsReply _ h m) (cons h m)) (_ (cons -1 -1)))))
 
   ;; Send an explicit versioned object invalidation to follower fidx (for deterministic fence tests).
   (def graph-cluster-inject-inv-obj ((cl GraphCluster) (fidx i64) (id i64) (ver i64)) -> bool !actors
@@ -700,9 +720,9 @@
   ;; Send an explicit versioned object refill to follower fidx and wait for completion.
   (def graph-cluster-inject-refill-obj ((cl GraphCluster) (fidx i64) (id i64) (obj (? gr/GraphObj))
                                         (ver i64)) -> bool !actors
-    (let* ((fp (pick-follower cl fidx))
-           (_ (send fp (GraphFRefillObj id obj ver (self) 22))))
-      (match (await-graph 22 2000) ((GraphOk _) t) (_ nil))))
+    (let* ((wp (spawn graph-rpc-worker (list (self) 2000)))
+           (_ (send (pick-follower cl fidx) (GraphFRefillObj id obj ver wp 1))))
+      (match (graph-rpc-await wp) ((GraphOk _) t) (_ nil))))
 
   ;; Send an explicit versioned edge invalidation to follower fidx (for deterministic fence tests).
   (def graph-cluster-inject-inv-edge ((cl GraphCluster) (fidx i64) (id1 i64) (atype sym) (ver i64)) -> bool !actors
@@ -711,9 +731,9 @@
   ;; Send an explicit versioned count refill to follower fidx and wait for completion.
   (def graph-cluster-inject-refill-count ((cl GraphCluster) (fidx i64) (id1 i64) (atype sym)
                                           (cnt i64) (ver i64)) -> bool !actors
-    (let* ((fp (pick-follower cl fidx))
-           (_ (send fp (GraphFRefillCount id1 atype cnt ver (self) 23))))
-      (match (await-graph 23 2000) ((GraphOk _) t) (_ nil))))
+    (let* ((wp (spawn graph-rpc-worker (list (self) 2000)))
+           (_ (send (pick-follower cl fidx) (GraphFRefillCount id1 atype cnt ver wp 1))))
+      (match (graph-rpc-await wp) ((GraphOk _) t) (_ nil))))
 
   ;; Stop all leader actors in a vector.
   (def- stop-leaders ((ls (vec (pid GraphLeaderCmd))) (i i64) (n i64)) -> bool !actors

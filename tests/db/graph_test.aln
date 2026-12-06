@@ -169,12 +169,24 @@
                    (= (gr/graphedge-time (car r1)) 3000)
                    (= (gr/graphedge-time (car r3)) 3000))))))
 
+;; Regression test for late-reply mailbox isolation (R64): stale GraphCountReply in caller mailbox must never corrupt next call.
+(def- test-graph-stale-reply-isolation () -> bool (!io !actors)
+  (let* ((cl (gacr/graph-cluster-start 2 2 64))
+         (_a (gacr/graph-cluster-edge-add cl 0 10 'link 20 1000 "x"))
+         ;; Inject stale late replies matching both legacy ref 14 and ref 1 directly into caller's own mailbox.
+         (_s1 (send (self) (gacr/GraphCountReply 14 777 99)))
+         (_s2 (send (self) (gacr/GraphCountReply 1 777 99)))
+         (cnt (gacr/graph-cluster-edge-count cl 0 10 'link))
+         (_st (gacr/graph-cluster-stop cl)))
+    (chk "r64-graph-stale-count-isolated" (= cnt 1))))
+
 ;; Run both pure AlienGraph and distributed 2-tier ACR AlienGraph test suites.
 (def main () -> i64 (!io !actors)
   (let* ((t1 (test-graph-pure))
          (t2 (test-graph-acr-cluster))
          (t3 (test-graph-refill-fence-and-flush))
-         (t4 (test-graph-canonical-and-anti-entropy)))
-    (if (and t1 t2 t3 t4)
+         (t4 (test-graph-canonical-and-anti-entropy))
+         (t5 (test-graph-stale-reply-isolation)))
+    (if (and t1 t2 t3 t4 t5)
       (progn (print "[PASS] AlienDB AlienGraph pure graph + 2-tier ACR leader/follower cache ALL PASSED") 0)
       (progn (print "[FAIL] AlienDB AlienGraph suite had failures") 1))))
