@@ -625,7 +625,12 @@ def xa_air_rt_bclo_table():
         ["bytes_f64be_at", 2],
         ["f64_vec_make", 2],
         ["bytes_ascii_upcase", 1],
-        ["bytes_ascii_downcase", 1]
+        ["bytes_ascii_downcase", 1],
+        ["bytes_xxh32", 4],
+        ["bytes_xxh64", 4],
+        ["bytes_xxh64_low", 4],
+        ["strbuf_push_f64", 2],
+        ["strbuf_push_f32", 2]
     ], m3)
     return m4
 

@@ -1,4 +1,27 @@
-// [Alien pure view (rust) | 2 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 3 fns, 0 structs | 0 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+
+/// XXH32, exact XXH64 or XXH64 low word (`mode` h32, h64 or low) of bytes start..end-1 of a string. The native
+/// builtin checks the string, then the three exact integers, then 0 <= start <= end <= (len s), so it raises the
+/// compiled-code errors ("Expected string", "Expected integer", "Index out of bounds") in the compiled order.
+pub fn xae_b_bytes_xxh(args: Val, name: Val, mode: Val) -> Val {
+    xae_arity4(args, name);
+    let s = head(args);
+    let a = head(tail(args));
+    let b = nth(2, args);
+    let k = nth(3, args);
+    if al_eq(mode, sym("h32")) {
+        bytes_xxh32(s, a, b, k)
+    } else if al_eq(mode, sym("h64")) {
+        bytes_xxh64(s, a, b, k)
+    } else {
+        bytes_xxh64_low(s, a, b, k)
+    }
+}
 
 /// Registers the word builtins in the global binding map built by xae-make-env-ex.
 pub fn xae_word_reg_builtins(m: XaeSymMap) -> XaeSymMap {
@@ -19,7 +42,12 @@ pub fn xae_word_reg_builtins(m: XaeSymMap) -> XaeSymMap {
             sym("bytes-f64be-at"),
             sym("f64-vec-make"),
             sym("bytes-ascii-upcase"),
-            sym("bytes-ascii-downcase")
+            sym("bytes-ascii-downcase"),
+            sym("bytes-xxh32"),
+            sym("bytes-xxh64"),
+            sym("bytes-xxh64-low"),
+            sym("strbuf-push-f64!"),
+            sym("strbuf-push-f32!")
         ]
     )
 }
@@ -57,6 +85,16 @@ pub fn xae_dispatch_word(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_bytes_ascii_upcase(arg_vals, genv)
     } else if __xar_case_k == sym("bytes-ascii-downcase") {
         xae_b_bytes_ascii_downcase(arg_vals, genv)
+    } else if __xar_case_k == sym("bytes-xxh32") {
+        xae_b_bytes_xxh(arg_vals, "bytes-xxh32", sym("h32"))
+    } else if __xar_case_k == sym("bytes-xxh64") {
+        xae_b_bytes_xxh(arg_vals, "bytes-xxh64", sym("h64"))
+    } else if __xar_case_k == sym("bytes-xxh64-low") {
+        xae_b_bytes_xxh(arg_vals, "bytes-xxh64-low", sym("low"))
+    } else if __xar_case_k == sym("strbuf-push-f64!") {
+        xae_b_strbuf_push_f64(arg_vals, genv)
+    } else if __xar_case_k == sym("strbuf-push-f32!") {
+        xae_b_strbuf_push_f32(arg_vals, genv)
     } else {
         xae_raise(concat("Unknown builtin: ", bname.to_string()))
     }
@@ -72,6 +110,8 @@ pub fn al_toplevel() {
     xae_def_b(xae_b_strbuf_push_u32, "strbuf-push-u32!", strbuf_push_u32_bang, any, any);
     xae_def_b(xae_b_strbuf_push_u56, "strbuf-push-u56!", strbuf_push_u56_bang, any, any);
     xae_def_b(xae_b_strbuf_push_u64, "strbuf-push-u64!", strbuf_push_u64_bang, any, any);
+    xae_def_b(xae_b_strbuf_push_f64, "strbuf-push-f64!", strbuf_push_f64_bang, any, any);
+    xae_def_b(xae_b_strbuf_push_f32, "strbuf-push-f32!", strbuf_push_f32_bang, any, any);
     xae_def_b_bytes_at(xae_b_bytes_f64_at, "bytes-f64-at", 8, bytes_f64_at);
     xae_def_b_bytes_at(xae_b_bytes_f32_at, "bytes-f32-at", 4, bytes_f32_at);
     xae_def_b_bytes_at(xae_b_bytes_f64be_at, "bytes-f64be-at", 8, bytes_f64be_at);

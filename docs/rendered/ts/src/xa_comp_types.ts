@@ -1604,7 +1604,7 @@ export function xaStrbufUpdateP(hn: unknown, argc: unknown): unknown {
       al_equal(argc, 2n)
         ? al_or(
           xaStrIn(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!"),
-          () => xaWordPushP(hn)
+          () => al_or(xaWordPushP(hn), () => xaWordPushfP(hn))
         )
         : null
     ),
@@ -1738,6 +1738,8 @@ export function xaTypBuiltinArgType(hn: unknown, argc: unknown, idx: unknown): u
             return 0n;
           } else if ((al_equal(idx, 1n) && al_truthy(xaStrIn(hn, "strbuf-push-str!", "strbuf-push-slice!")))) {
             return "str";
+          } else if (al_truthy(xaWordPushfP(hn))) {
+            return "num";
           } else {
             if (al_truthy(xaWordPushP(hn))) {
               return "int";

@@ -506,7 +506,7 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_b_bytes_skip_ws") ||
 		alEqual(rtn, "rt_b_bytes_scan_atom") ||
 		alEqual(rtn, "rt_b_bytes_find_byte") ||
-		alTruthy(xaWordRtFixP(rtn)) ||
+		alTruthy(xaWordRtFixresP(rtn)) ||
 		alEqual(rtn, "rt_b_bytes_crc32c") ||
 		alEqual(rtn, "rt_b_i64_vec_count_distinct_sel") ||
 		alEqual(rtn, "rt_b_bytes_find_json_special") ||

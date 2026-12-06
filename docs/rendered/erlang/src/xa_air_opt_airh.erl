@@ -387,7 +387,7 @@ xa_air_opt_h_rt_proven_fact(Rtn) ->
                     (Rtn =:= "rt_b_bytes_skip_ws") orelse
                     (Rtn =:= "rt_b_bytes_scan_atom") orelse
                     (Rtn =:= "rt_b_bytes_find_byte") orelse
-                    al_truthy(xa_word_rt_fix_p(Rtn)) orelse
+                    al_truthy(xa_word_rt_fixres_p(Rtn)) orelse
                     (Rtn =:= "rt_b_bytes_crc32c") orelse
                     (Rtn =:= "rt_b_i64_vec_count_distinct_sel") orelse
                     (Rtn =:= "rt_b_bytes_find_json_special") orelse

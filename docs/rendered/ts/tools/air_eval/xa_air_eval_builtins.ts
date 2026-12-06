@@ -546,6 +546,14 @@ function xaireBuiltinRtAlias(bname: string): string | null {
     {
       return "rt_b_strbuf_push_u64";
     }
+    case "strbuf-push-f64!":
+    {
+      return "rt_b_strbuf_push_f64";
+    }
+    case "strbuf-push-f32!":
+    {
+      return "rt_b_strbuf_push_f32";
+    }
     case "f64-vec-make":
     {
       return "rt_b_f64_vec_make";

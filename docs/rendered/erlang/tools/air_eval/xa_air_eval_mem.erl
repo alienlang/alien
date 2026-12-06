@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 182 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 183 fns, 0 structs | 4 effectful]
 -module(alien_mod).
--export([xaire_hp_init/0, xaire_tc_init/0, xaire_val_to_word64/1, xaire_word64_to_val/1, xaire_fix_word_to_val/1, xaire_word_as_u64/1, xaire_word_as_val/1, xaire_read_byte/2, xaire_write_byte/3, xaire_read_bytes_le_loop/5, xaire_write_bytes_le_loop/5, xaire_mem_load/3, xaire_mem_store/4, xaire_mem_store_safe/5, xaire_check_addr_live/3, xaire_base_addr/3, xaire_memcpy_words_loop/5, xaire_zero_mem_loop/4, xaire_memcpy_words_rev_loop/4, xaire_memcpy_loop/5, xaire_memcpy_rev_loop/4, xaire_memcpy/4, xaire_memset_loop/5, xaire_ok/1, xaire_err/1, xaire_err_p/1, xaire_parse_map_loop/3, xaire_safe_parse_lisp/1, xaire_scalar_type_p/1, xaire_vec_elem_p/1, xaire_parse_type/1, xaire_fact_valid_str_p/1, xaire_parse_fact/1, xaire_parse_facts_loop/2, xaire_parse_param/1, xaire_parse_params_loop/2, xaire_parse_rets_loop/2, xaire_hex_imm_p/1, xaire_scan_digits/3, xaire_fl_lit_valid_p/1, xaire_parse_f64_str/1, xaire_parse_f_operand/1, xaire_parse_simple_op/1, xaire_parse_blk_ref_args/2, xaire_parse_blk_ref/1, xaire_parse_operand/1, xaire_parse_op_list/2, xaire_op_takes_type0_p/1, xaire_op_takes_sym0_p/1, xaire_type_form_p/1, xaire_parse_type_arg0/1, xaire_parse_sym_arg0/1, xaire_parse_kind_arg0/1, xaire_parse_fact_arg/1, xaire_parse_sw_key/1, xaire_sw_key_tag_list_p/1, xaire_parse_sw_key_group/3, xaire_parse_sw_arm/1, xaire_parse_sw_arms/2, xaire_all_sw_arms_p/1, xaire_grouped_sw_arms_p/1, xaire_default_clause_p/1, xaire_op_tag_hd_p/1, xaire_parse_hcase_flat/2, xaire_parse_hcase_tail/1, xaire_parse_typed0_rest/2, xaire_parse_sym0_rest/2, xaire_parse_op_args/2, xaire_clause_head_p/1, xaire_split_tail_clauses/2, xaire_parse_clauses/4, xaire_parse_dst_spec/1, xaire_parse_dsts_loop/2, xaire_single_typed_dst_p/1, xaire_parse_dsts/1, xaire_parse_inst/1, xaire_split_switch_flat/2, xaire_parse_term/1, xaire_parse_blk_body/2, xaire_parse_block/1, xaire_reg_params_types/2, xaire_reg_dsts_types/4, xaire_reg_insts_types/4, xaire_parse_blocks_loop/4, xaire_parse_func/1, xaire_byte_int_p/1, xaire_byte_list_ok_p/1, xaire_byte_vec_to_list/4, xaire_extract_byte_list/1, xaire_byte_list_to_str_loop/2, xaire_str_to_cbytes_loop/4, xaire_resolve_data_val/2, xaire_parse_mod_items/4, xaire_parse_module/1, xaire_req_int/2, xaire_req_f64/2, xaire_op_val_type/2, xaire_check_params_facts/5, xaire_bind_params_loop/7, xaire_jump_to_blk/4, xaire_drop_catches_for_frame/2, xaire_unwind_arenas_to/3, xaire_str_hash56_loop/4, xaire_str_hash56/1, xaire_boxed_f64_binop/4, xaire_boxed_f64_cmp/3, xaire_rt_fold_base/1, xaire_rt_num_binop/5, xaire_rt_num_cmp/4, xaire_check_str_range/5, xaire_href_totb/2, xaire_href_vec_to_list/5, xaire_rt_unbox_f64/3, xaire_req_fixnum/3, xaire_rt_string_find/2, xaire_clamp_str_idx/2, xaire_rt_nth_loop/4, xaire_rt_reverse_loop/4, xaire_rt_f64_to_int/2, xaire_packed_rt_spec/1, xaire_packed_deref/4, xaire_packed_list/5, xaire_packed_args/5, xaire_packed_apply/5, xaire_call_packed_rt/4, xaire_byte_op/1, xaire_byte_concat/4, xaire_byte_indexed/7, xaire_call_byte_op/3, xaire_deref_live_href/3, xaire_rt_pair_p/1, xaire_rt_string_eq_at/3, xaire_rt_join_loop/7, xaire_rt_string_join/4, xaire_rt_sequence/5, xaire_rt_type_name/2, xaire_rt_pair_field/4, xaire_rt_accessor/4, xaire_rt_list_search/5, xaire_rt_append_prefix/2, xaire_rt_append_loop/6, xaire_rt_map_op/6, xaire_rt_map_pairs/6, xaire_fmt_fn_sentinel/1, xaire_fmt_raw_tag/1, xaire_href_opaque_sexp/3, xaire_reify_collect_spine/5, xaire_reify_sexp_loop/7, xaire_reify_sexp_val/4, xaire_collect_reified_pair/2, xaire_reify_proper_list_p/1, xaire_format_sexp_loop/2, xaire_format_sexp_reified/1, xaire_fresh_raw_prefix/2, xaire_str_replace_loop/5, xaire_apply_raw_subs/2, xaire_subst_raw_loop/6, xaire_format_program_reified/2, xaire_rt_text_op/6, xaire_rt_fx/3, xaire_rt_fx_name/1]).
+-export([xaire_hp_init/0, xaire_tc_init/0, xaire_val_to_word64/1, xaire_word64_to_val/1, xaire_fix_word_to_val/1, xaire_word_as_u64/1, xaire_word_as_val/1, xaire_read_byte/2, xaire_write_byte/3, xaire_read_bytes_le_loop/5, xaire_write_bytes_le_loop/5, xaire_mem_load/3, xaire_mem_store/4, xaire_mem_store_safe/5, xaire_check_addr_live/3, xaire_base_addr/3, xaire_memcpy_words_loop/5, xaire_zero_mem_loop/4, xaire_memcpy_words_rev_loop/4, xaire_memcpy_loop/5, xaire_memcpy_rev_loop/4, xaire_memcpy/4, xaire_memset_loop/5, xaire_ok/1, xaire_err/1, xaire_err_p/1, xaire_parse_map_loop/3, xaire_safe_parse_lisp/1, xaire_scalar_type_p/1, xaire_vec_elem_p/1, xaire_parse_type/1, xaire_fact_valid_str_p/1, xaire_parse_fact/1, xaire_parse_facts_loop/2, xaire_parse_param/1, xaire_parse_params_loop/2, xaire_parse_rets_loop/2, xaire_hex_imm_p/1, xaire_scan_digits/3, xaire_fl_lit_valid_p/1, xaire_parse_f64_str/1, xaire_parse_f_operand/1, xaire_parse_simple_op/1, xaire_parse_blk_ref_args/2, xaire_parse_blk_ref/1, xaire_parse_operand/1, xaire_parse_op_list/2, xaire_op_takes_type0_p/1, xaire_op_takes_sym0_p/1, xaire_type_form_p/1, xaire_parse_type_arg0/1, xaire_parse_sym_arg0/1, xaire_parse_kind_arg0/1, xaire_parse_fact_arg/1, xaire_parse_sw_key/1, xaire_sw_key_tag_list_p/1, xaire_parse_sw_key_group/3, xaire_parse_sw_arm/1, xaire_parse_sw_arms/2, xaire_all_sw_arms_p/1, xaire_grouped_sw_arms_p/1, xaire_default_clause_p/1, xaire_op_tag_hd_p/1, xaire_parse_hcase_flat/2, xaire_parse_hcase_tail/1, xaire_parse_typed0_rest/2, xaire_parse_sym0_rest/2, xaire_parse_op_args/2, xaire_clause_head_p/1, xaire_split_tail_clauses/2, xaire_parse_clauses/4, xaire_parse_dst_spec/1, xaire_parse_dsts_loop/2, xaire_single_typed_dst_p/1, xaire_parse_dsts/1, xaire_parse_inst/1, xaire_split_switch_flat/2, xaire_parse_term/1, xaire_parse_blk_body/2, xaire_parse_block/1, xaire_reg_params_types/2, xaire_reg_dsts_types/4, xaire_reg_insts_types/4, xaire_parse_blocks_loop/4, xaire_parse_func/1, xaire_byte_int_p/1, xaire_byte_list_ok_p/1, xaire_byte_vec_to_list/4, xaire_extract_byte_list/1, xaire_byte_list_to_str_loop/2, xaire_str_to_cbytes_loop/4, xaire_resolve_data_val/2, xaire_parse_mod_items/4, xaire_parse_module/1, xaire_req_int/2, xaire_req_f64/2, xaire_op_val_type/2, xaire_check_params_facts/5, xaire_bind_params_loop/7, xaire_jump_to_blk/4, xaire_drop_catches_for_frame/2, xaire_unwind_arenas_to/3, xaire_str_hash56_loop/4, xaire_str_hash56/1, xaire_boxed_f64_binop/4, xaire_boxed_f64_cmp/3, xaire_rt_fold_base/1, xaire_rt_num_binop/5, xaire_rt_num_cmp/4, xaire_check_str_range/5, xaire_href_totb/2, xaire_href_vec_to_list/5, xaire_rt_unbox_f64/3, xaire_req_fixnum/3, xaire_rt_string_find/2, xaire_clamp_str_idx/2, xaire_rt_nth_loop/4, xaire_rt_reverse_loop/4, xaire_rt_f64_to_int/2, xaire_packed_rt_spec/1, xaire_packed_deref/4, xaire_packed_list/5, xaire_packed_args/5, xaire_packed_apply/5, xaire_call_packed_rt/4, xaire_byte_op/1, xaire_byte_xxh/5, xaire_byte_concat/4, xaire_byte_indexed/7, xaire_call_byte_op/3, xaire_deref_live_href/3, xaire_rt_pair_p/1, xaire_rt_string_eq_at/3, xaire_rt_join_loop/7, xaire_rt_string_join/4, xaire_rt_sequence/5, xaire_rt_type_name/2, xaire_rt_pair_field/4, xaire_rt_accessor/4, xaire_rt_list_search/5, xaire_rt_append_prefix/2, xaire_rt_append_loop/6, xaire_rt_map_op/6, xaire_rt_map_pairs/6, xaire_fmt_fn_sentinel/1, xaire_fmt_raw_tag/1, xaire_href_opaque_sexp/3, xaire_reify_collect_spine/5, xaire_reify_sexp_loop/7, xaire_reify_sexp_val/4, xaire_collect_reified_pair/2, xaire_reify_proper_list_p/1, xaire_format_sexp_loop/2, xaire_format_sexp_reified/1, xaire_fresh_raw_prefix/2, xaire_str_replace_loop/5, xaire_apply_raw_subs/2, xaire_subst_raw_loop/6, xaire_format_program_reified/2, xaire_rt_text_op/6, xaire_rt_fx/3, xaire_rt_fx_name/1]).
 -export_type([xaae_state/0]).
 
 %% Engine state is private to the interpreter; AIR values never observe this representation.
@@ -3055,7 +3055,9 @@ xaire_packed_rt_spec(Rname) ->
         AlCase_13 when AlCase_13 =:= "rt_b_strbuf_push_u32"; AlCase_13 =:= "rt_fbip_strbuf_push_u32" -> al_cons(2, 'strbuf-push-u32!');
         AlCase_14 when AlCase_14 =:= "rt_b_strbuf_push_u56"; AlCase_14 =:= "rt_fbip_strbuf_push_u56" -> al_cons(2, 'strbuf-push-u56!');
         AlCase_15 when AlCase_15 =:= "rt_b_strbuf_push_u64"; AlCase_15 =:= "rt_fbip_strbuf_push_u64" -> al_cons(2, 'strbuf-push-u64!');
-        AlCase_16 when AlCase_16 =:= "rt_b_strbuf_clear"; AlCase_16 =:= "rt_fbip_strbuf_clear" -> al_cons(1, 'strbuf-clear!');
+        AlCase_16 when AlCase_16 =:= "rt_b_strbuf_push_f64"; AlCase_16 =:= "rt_fbip_strbuf_push_f64" -> al_cons(2, 'strbuf-push-f64!');
+        AlCase_17 when AlCase_17 =:= "rt_b_strbuf_push_f32"; AlCase_17 =:= "rt_fbip_strbuf_push_f32" -> al_cons(2, 'strbuf-push-f32!');
+        AlCase_18 when AlCase_18 =:= "rt_b_strbuf_clear"; AlCase_18 =:= "rt_fbip_strbuf_clear" -> al_cons(1, 'strbuf-clear!');
         _ -> nil
     end.
 
@@ -3180,10 +3182,22 @@ xaire_packed_apply(Rname, F, Args, Astk, Mem) ->
                 _ ->
                     string_eq_at(Rname, 0, "rt_fbip_strbuf_")
             end,
-            Prefix = "strbuf: expected builder, got ",
-            VirtualType = case (al_truthy(StrbufOp) andalso is_list(Msg) andalso al_truthy(string_eq_at(Msg, 0, Prefix))) of
-                true -> xaire_virtual_type_name(al_car(Args), Mem);
-                false -> nil
+            Prefix = case (not (al_truthy(StrbufOp) andalso is_list(Msg))) of
+                true -> nil;
+                false -> case al_truthy(string_eq_at(Msg, 0, "strbuf: expected builder, got ")) of
+                    true -> "strbuf: expected builder, got ";
+                    false -> case (al_truthy(string_eq_at(Msg, 0, "expected an f64 value, got ")) andalso al_pairp(al_cdr(Args))) of
+                        true -> "expected an f64 value, got ";
+                        false -> nil
+                    end
+                end
+            end,
+            VirtualType = case (Prefix =:= nil orelse Prefix =:= []) of
+                true -> nil;
+                false -> case al_truthy(string_eq_at(Prefix, 0, "strbuf")) of
+                    true -> xaire_virtual_type_name(al_car(Args), Mem);
+                    false -> xaire_virtual_type_name(al_car(al_cdr(Args)), Mem)
+                end
             end,
             {values, nil, [
     trap,
@@ -3257,7 +3271,56 @@ xaire_byte_op(Key) ->
         AlCase_21 when AlCase_21 =:= "bytes-find-json-special"; AlCase_21 =:= "rt_b_bytes_find_json_special" -> ["rt_b_bytes_find_json_special", 3, special];
         AlCase_22 when AlCase_22 =:= "bytes-skip-json-ws"; AlCase_22 =:= "rt_b_bytes_skip_json_ws" -> ["rt_b_bytes_skip_json_ws", 3, 'json-ws'];
         AlCase_23 when AlCase_23 =:= "bytes-write-file"; AlCase_23 =:= "rt_b_bytes_write_file" -> ["rt_b_bytes_write_file", 3, write];
+        AlCase_24 when AlCase_24 =:= "bytes-xxh32"; AlCase_24 =:= "rt_b_bytes_xxh32" -> ["rt_b_bytes_xxh32", 4, xxh32];
+        AlCase_25 when AlCase_25 =:= "bytes-xxh64"; AlCase_25 =:= "rt_b_bytes_xxh64" -> ["rt_b_bytes_xxh64", 4, xxh64];
+        AlCase_26 when AlCase_26 =:= "bytes-xxh64-low"; AlCase_26 =:= "rt_b_bytes_xxh64_low" -> ["rt_b_bytes_xxh64_low", 4, 'xxh64-low'];
         _ -> nil
+    end.
+
+%% Interpret the range hashes like the native rt_w1d_xxh_entry: a string ("Expected string"), then three exact
+%% integers ("Expected integer"), then 0 <= start <= end <= (len s); the host builtin hashes the range and a BigInt
+%% XXH64 is arena-wrapped like every interpreted allocation.
+% -spec xaire_byte_xxh(atom(), xaae_any_list(), xaae_gen_set(), xaae_arena_stack(), xaae_mem_map()) -> any().
+xaire_byte_xxh(Op, Args, Dgen, Astk, Mem) ->
+    {values, OkS, S} = xaire_deref_mem(al_nth(0, Args), Dgen, Mem),
+    {values, OkA, A} = xaire_deref_mem(al_nth(1, Args), Dgen, Mem),
+    {values, OkB, B} = xaire_deref_mem(al_nth(2, Args), Dgen, Mem),
+    {values, OkK, K} = xaire_deref_mem(al_nth(3, Args), Dgen, Mem),
+    case (OkS =:= nil orelse OkS =:= []) of
+        true -> {values, nil, S};
+        false -> case (OkA =:= nil orelse OkA =:= []) of
+            true -> {values, nil, A};
+            false -> case (OkB =:= nil orelse OkB =:= []) of
+                true -> {values, nil, B};
+                false -> case (OkK =:= nil orelse OkK =:= []) of
+                    true -> {values, nil, K};
+                    false -> case (not is_list(S)) of
+                        true -> {values, nil, [trap, "type", "Expected string"]};
+                        false -> case (not (al_truthy(integerp(A)) andalso al_truthy(integerp(B)) andalso al_truthy(integerp(K)))) of
+                            true -> {values, nil, [trap, "type", "Expected integer"]};
+                            false -> case ((not al_truthy(fixnump(A))) orelse
+                                (not al_truthy(fixnump(B))) orelse
+                                (A < 0) orelse
+                                (B < A) orelse
+                                (B > al_len(S))) of
+                                true -> {values, nil, [trap, "bounds", "Index out of bounds"]};
+                                false -> H = case Op of
+                                    xxh32 -> bytes_xxh32(S, A, B, K);
+                                    xxh64 -> bytes_xxh64(S, A, B, K);
+                                    _ -> bytes_xxh64_low(S, A, B, K)
+                                end,
+                                {values, true, [
+    case al_truthy(fixnump(H)) of
+        true -> H;
+        false -> xaire_wrap_arena(H, Astk)
+    end
+]}
+                            end
+                        end
+                    end
+                end
+            end
+        end
     end.
 
 %% Resolve the interpreted cons spine and each arena-wrapped string before concatenating.
@@ -3388,44 +3451,47 @@ xaire_call_byte_op(Spec, Args, St) ->
                     true -> {values, nil, Text};
                     false -> {values, true, [xaire_wrap_arena(Text, Astk)]}
                 end;
-                false -> case (Op =:= 'find-in') of
-                    true -> {values, OkByte, N} = xaire_deref_mem(al_nth(3, Args), Dgen, Mem),
-                    case (OkByte =:= nil orelse OkByte =:= []) of
-                        true -> {values, nil, N};
-                        false -> case (not al_truthy(xaire_fixnum_p(N))) of
-                            true -> {values, nil, [trap, "bounds", "Index out of bounds"]};
-                            false -> {values, Ok_1, V} = xaire_deref_mem(al_car(Args), Dgen, Mem),
-                            case (Ok_1 =:= nil orelse Ok_1 =:= []) of
-                                true -> {values, nil, V};
-                                false -> case (not is_list(V)) of
-                                    true -> {values, nil, [trap, "type", "Expected string"]};
-                                    false -> xaire_byte_indexed(Op, al_nth(3, Spec), V, al_cdr(Args), Dgen, Astk, Mem)
+                false -> case ((Op =:= xxh32) orelse (Op =:= xxh64) orelse (Op =:= 'xxh64-low')) of
+                    true -> xaire_byte_xxh(Op, Args, Dgen, Astk, Mem);
+                    false -> case (Op =:= 'find-in') of
+                        true -> {values, OkByte, N} = xaire_deref_mem(al_nth(3, Args), Dgen, Mem),
+                        case (OkByte =:= nil orelse OkByte =:= []) of
+                            true -> {values, nil, N};
+                            false -> case (not al_truthy(xaire_fixnum_p(N))) of
+                                true -> {values, nil, [trap, "bounds", "Index out of bounds"]};
+                                false -> {values, Ok_1, V} = xaire_deref_mem(al_car(Args), Dgen, Mem),
+                                case (Ok_1 =:= nil orelse Ok_1 =:= []) of
+                                    true -> {values, nil, V};
+                                    false -> case (not is_list(V)) of
+                                        true -> {values, nil, [trap, "type", "Expected string"]};
+                                        false -> xaire_byte_indexed(Op, al_nth(3, Spec), V, al_cdr(Args), Dgen, Astk, Mem)
+                                    end
                                 end
                             end
-                        end
-                    end;
-                    false -> {values, Ok_2, V_1} = xaire_deref_mem(al_car(Args), Dgen, Mem),
-                    case (Ok_2 =:= nil orelse Ok_2 =:= []) of
-                        true -> {values, nil, V_1};
-                        false -> case (Arity == 1) of
-                            true -> case (not is_number(V_1)) of
-                                true -> {values, nil, [trap, "type", "Expected integer"]};
-                                false ->
-                                    Text_1 = case Op of
-                                        byte -> bytes_byte(al_mod(V_1, 256));
-                                        u32 -> bytes_u32(al_mod(V_1, 4294967296));
-                                        _ -> bytes_u64(al_mod(V_1, 18446744073709551616))
-                                    end,
-                                    {values, true, [
+                        end;
+                        false -> {values, Ok_2, V_1} = xaire_deref_mem(al_car(Args), Dgen, Mem),
+                        case (Ok_2 =:= nil orelse Ok_2 =:= []) of
+                            true -> {values, nil, V_1};
+                            false -> case (Arity == 1) of
+                                true -> case (not is_number(V_1)) of
+                                    true -> {values, nil, [trap, "type", "Expected integer"]};
+                                    false ->
+                                        Text_1 = case Op of
+                                            byte -> bytes_byte(al_mod(V_1, 256));
+                                            u32 -> bytes_u32(al_mod(V_1, 4294967296));
+                                            _ -> bytes_u64(al_mod(V_1, 18446744073709551616))
+                                        end,
+                                        {values, true, [
     case (Op =:= byte) of
         true -> Text_1;
         false -> xaire_wrap_arena(Text_1, Astk)
     end
 ]}
-                            end;
-                            false -> case (not is_list(V_1)) of
-                                true -> {values, nil, [trap, "type", "Expected string"]};
-                                false -> xaire_byte_indexed(Op, al_nth(3, Spec), V_1, al_cdr(Args), Dgen, Astk, Mem)
+                                end;
+                                false -> case (not is_list(V_1)) of
+                                    true -> {values, nil, [trap, "type", "Expected string"]};
+                                    false -> xaire_byte_indexed(Op, al_nth(3, Spec), V_1, al_cdr(Args), Dgen, Astk, Mem)
+                                end
                             end
                         end
                     end

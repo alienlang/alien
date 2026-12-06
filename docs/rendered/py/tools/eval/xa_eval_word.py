@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 2 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 3 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -7,6 +7,10 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
 def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -40,6 +44,10 @@ xae_def_b(xae_b_strbuf_push_u56, "strbuf-push-u56!", strbuf_push_u56_bang, any, 
 
 xae_def_b(xae_b_strbuf_push_u64, "strbuf-push-u64!", strbuf_push_u64_bang, any, any)
 
+xae_def_b(xae_b_strbuf_push_f64, "strbuf-push-f64!", strbuf_push_f64_bang, any, any)
+
+xae_def_b(xae_b_strbuf_push_f32, "strbuf-push-f32!", strbuf_push_f32_bang, any, any)
+
 xae_def_b_bytes_at(xae_b_bytes_f64_at, "bytes-f64-at", 8, bytes_f64_at)
 
 xae_def_b_bytes_at(xae_b_bytes_f32_at, "bytes-f32-at", 4, bytes_f32_at)
@@ -51,6 +59,22 @@ xae_def_b(xae_b_f64_vec_make, "f64-vec-make", f64_vec_make, any, any)
 xae_def_b(xae_b_bytes_ascii_upcase, "bytes-ascii-upcase", bytes_ascii_upcase, str)
 
 xae_def_b(xae_b_bytes_ascii_downcase, "bytes-ascii-downcase", bytes_ascii_downcase, str)
+
+# XXH32, exact XXH64 or XXH64 low word (`mode` h32, h64 or low) of bytes start..end-1 of a string. The native
+# builtin checks the string, then the three exact integers, then 0 <= start <= end <= (len s), so it raises the
+# compiled-code errors ("Expected string", "Expected integer", "Index out of bounds") in the compiled order.
+def xae_b_bytes_xxh(args, name, mode):
+    xae_arity4(args, name)
+    s = head(args)
+    a = head(tail(args))
+    b = nth(2, args)
+    k = nth(3, args)
+    if al_eq(mode, sym("h32")):
+        return bytes_xxh32(s, a, b, k)
+    elif al_eq(mode, sym("h64")):
+        return bytes_xxh64(s, a, b, k)
+    else:
+        return bytes_xxh64_low(s, a, b, k)
 
 # Registers the word builtins in the global binding map built by xae-make-env-ex.
 def xae_word_reg_builtins(m: XaeSymMap) -> XaeSymMap:
@@ -71,7 +95,12 @@ def xae_word_reg_builtins(m: XaeSymMap) -> XaeSymMap:
             sym("bytes-f64be-at"),
             sym("f64-vec-make"),
             sym("bytes-ascii-upcase"),
-            sym("bytes-ascii-downcase")
+            sym("bytes-ascii-downcase"),
+            sym("bytes-xxh32"),
+            sym("bytes-xxh64"),
+            sym("bytes-xxh64-low"),
+            sym("strbuf-push-f64!"),
+            sym("strbuf-push-f32!")
         ]
     )
 
@@ -108,6 +137,16 @@ def xae_dispatch_word(bname, arg_vals, genv):
         return xae_b_bytes_ascii_upcase(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("bytes-ascii-downcase")):
         return xae_b_bytes_ascii_downcase(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("bytes-xxh32")):
+        return xae_b_bytes_xxh(arg_vals, "bytes-xxh32", sym("h32"))
+    elif al_equal(__xar_case_k, sym("bytes-xxh64")):
+        return xae_b_bytes_xxh(arg_vals, "bytes-xxh64", sym("h64"))
+    elif al_equal(__xar_case_k, sym("bytes-xxh64-low")):
+        return xae_b_bytes_xxh(arg_vals, "bytes-xxh64-low", sym("low"))
+    elif al_equal(__xar_case_k, sym("strbuf-push-f64!")):
+        return xae_b_strbuf_push_f64(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("strbuf-push-f32!")):
+        return xae_b_strbuf_push_f32(arg_vals, genv)
     else:
         return xae_raise(("Unknown builtin: " + str(bname)))
 

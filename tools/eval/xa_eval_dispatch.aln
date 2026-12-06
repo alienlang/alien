@@ -326,7 +326,8 @@
     (pfold (xae-b-pfold arg-vals genv))
     (force (xae-b-force arg-vals genv))
     ((strbuf-new strbuf-len strbuf-push-byte! strbuf-push-str! strbuf-push-slice!
-      strbuf-push-i64! strbuf-push-backref! strbuf-to-str strbuf-clear! strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!)
+      strbuf-push-i64! strbuf-push-backref! strbuf-to-str strbuf-clear! strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!
+      strbuf-push-f64! strbuf-push-f32!)
      (xae-dispatch-strbuf bname arg-vals genv))
     ((read-file mmap-file write-file write-stdout append-file read-line bytes-write-file
       spawn make-pid send recv recv-timeout monitor node-listen node-connect
@@ -339,6 +340,7 @@
       i32-vec-make i32-vec-from-list i32-vec-sum
       u8-vec-make u8-vec-from-list u8-vec-sum
       bytes-byte bytes-u32 bytes-u64 bytes-concat bytes-patch-u32 bytes-u32-at bytes-u64-at bytes-i64-at
+      bytes-xxh32 bytes-xxh64 bytes-xxh64-low f64-vec-make
       sha256 hmac-sha256)
      (if (fx> (xae-genv-try-depth genv) 0)
        (xae-dispatch-leaf bname arg-vals genv)

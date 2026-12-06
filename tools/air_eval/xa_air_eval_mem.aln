@@ -1822,6 +1822,8 @@
     (("rt_b_strbuf_push_u32" "rt_fbip_strbuf_push_u32") (cons 2 strbuf-push-u32!))
     (("rt_b_strbuf_push_u56" "rt_fbip_strbuf_push_u56") (cons 2 strbuf-push-u56!))
     (("rt_b_strbuf_push_u64" "rt_fbip_strbuf_push_u64") (cons 2 strbuf-push-u64!))
+    (("rt_b_strbuf_push_f64" "rt_fbip_strbuf_push_f64") (cons 2 strbuf-push-f64!))
+    (("rt_b_strbuf_push_f32" "rt_fbip_strbuf_push_f32") (cons 2 strbuf-push-f32!))
     (("rt_b_strbuf_clear" "rt_fbip_strbuf_clear") (cons 1 strbuf-clear!))
     (else nil)))
 
@@ -1881,9 +1883,16 @@
              ;; Keep the native error payload for builders, including the newline seen by xa-try.
              (strbuf-op (or (string-eq-at rname 0 "rt_b_strbuf_")
                             (string-eq-at rname 0 "rt_fbip_strbuf_")))
-             (prefix "strbuf: expected builder, got ")
-             (virtual-type (if (and strbuf-op (stringp msg) (string-eq-at msg 0 prefix))
-                             (xaire-virtual-type-name (car args) mem) nil)))
+             ;; A virtual value reaches the host as a wrapper: name the builder (or a float append's value) with its
+             ;; native type instead of the wrapper's.
+             (prefix (cond ((not (and strbuf-op (stringp msg))) nil)
+                           ((string-eq-at msg 0 "strbuf: expected builder, got ") "strbuf: expected builder, got ")
+                           ((and (string-eq-at msg 0 "expected an f64 value, got ") (pairp (cdr args)))
+                            "expected an f64 value, got ")
+                           (else nil)))
+             (virtual-type (cond ((null prefix) nil)
+                                 ((string-eq-at prefix 0 "strbuf") (xaire-virtual-type-name (car args) mem))
+                                 (else (xaire-virtual-type-name (cadr args) mem)))))
         (values nil (list 'trap kind
                       (cond (virtual-type (cat prefix virtual-type "\n"))
                             (strbuf-op raw)
@@ -1936,7 +1945,34 @@
     (("bytes-find-json-special" "rt_b_bytes_find_json_special") '("rt_b_bytes_find_json_special" 3 special))
     (("bytes-skip-json-ws" "rt_b_bytes_skip_json_ws") '("rt_b_bytes_skip_json_ws" 3 json-ws))
     (("bytes-write-file" "rt_b_bytes_write_file") '("rt_b_bytes_write_file" 3 write))
+    (("bytes-xxh32" "rt_b_bytes_xxh32") '("rt_b_bytes_xxh32" 4 xxh32))
+    (("bytes-xxh64" "rt_b_bytes_xxh64") '("rt_b_bytes_xxh64" 4 xxh64))
+    (("bytes-xxh64-low" "rt_b_bytes_xxh64_low") '("rt_b_bytes_xxh64_low" 4 xxh64-low))
     (else nil)))
+
+;; Interpret the range hashes like the native rt_w1d_xxh_entry: a string ("Expected string"), then three exact
+;; integers ("Expected integer"), then 0 <= start <= end <= (len s); the host builtin hashes the range and a BigInt
+;; XXH64 is arena-wrapped like every interpreted allocation.
+(def xaire-byte-xxh ((op sym) (args xaae-any-list) (dgen xaae-gen-set) (astk xaae-arena-stack) (mem xaae-mem-map))
+  (bind (ok-s s) (xaire-deref-mem (nth 0 args) dgen mem)
+    (bind (ok-a a) (xaire-deref-mem (nth 1 args) dgen mem)
+      (bind (ok-b b) (xaire-deref-mem (nth 2 args) dgen mem)
+        (bind (ok-k k) (xaire-deref-mem (nth 3 args) dgen mem)
+          (cond
+            ((null ok-s) (values nil s))
+            ((null ok-a) (values nil a))
+            ((null ok-b) (values nil b))
+            ((null ok-k) (values nil k))
+            ((not (stringp s)) (values nil (list 'trap "type" "Expected string")))
+            ((not (and (integerp a) (integerp b) (integerp k))) (values nil (list 'trap "type" "Expected integer")))
+            ((or (not (fixnump a)) (not (fixnump b)) (< a 0) (< b a) (> b (len s)))
+             (values nil (list 'trap "bounds" "Index out of bounds")))
+            (t
+             (let ((h (case op
+                        (xxh32 (bytes-xxh32 s a b k))
+                        (xxh64 (bytes-xxh64 s a b k))
+                        (else (bytes-xxh64-low s a b k)))))
+               (values t (list (if (fixnump h) h (xaire-wrap-arena h astk))))))))))))
 
 ;; Resolve the interpreted cons spine and each arena-wrapped string before concatenating.
 (def xaire-byte-concat ((xs any) (dgen xaae-gen-set) (mem xaae-mem-map) (acc xaae-str-list))
@@ -2023,6 +2059,7 @@
       ((eq op 'concat)
        (bind (ok text) (xaire-byte-concat (car args) dgen mem nil)
          (if (null ok) (values nil text) (values t (list (xaire-wrap-arena text astk))))))
+      ((or (eq op 'xxh32) (eq op 'xxh64) (eq op 'xxh64-low)) (xaire-byte-xxh op args dgen astk mem))
       ;; Match native rt_b_bytes_find_byte_in: validate the byte fixnum before checking the string receiver.
       ((eq op 'find-in)
        (bind (ok-byte n) (xaire-deref-mem (nth 3 args) dgen mem)

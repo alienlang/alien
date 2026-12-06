@@ -1,12 +1,31 @@
-// [Alien pure view (go) | 2 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 3 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
 type AlSym string
 
+type AlPair struct {
+	Head any
+	Tail any
+}
+
 func alSym(s string) AlSym { return AlSym(s) }
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
 func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
 
 func init() {
 	xaeDefBBytesAt(xaeBBytesU16At, "bytes-u16-at", 2, bytesU16At)
@@ -45,6 +64,14 @@ func init() {
 }
 
 func init() {
+	xaeDefB(xaeBStrbufPushF64, "strbuf-push-f64!", strbufPushF64Bang, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBStrbufPushF32, "strbuf-push-f32!", strbufPushF32Bang, any, any)
+}
+
+func init() {
 	xaeDefBBytesAt(xaeBBytesF64At, "bytes-f64-at", 8, bytesF64At)
 }
 
@@ -68,6 +95,24 @@ func init() {
 	xaeDefB(xaeBBytesAsciiDowncase, "bytes-ascii-downcase", bytesAsciiDowncase, str)
 }
 
+// XXH32, exact XXH64 or XXH64 low word (`mode` h32, h64 or low) of bytes start..end-1 of a string. The native
+// builtin checks the string, then the three exact integers, then 0 <= start <= end <= (len s), so it raises the
+// compiled-code errors ("Expected string", "Expected integer", "Index out of bounds") in the compiled order.
+func xaeBBytesXxh(args any, name any, mode any) any {
+	xaeArity4(args, name)
+	s := alHead(args)
+	a := alHead(alTail(args))
+	b := nth(2, args)
+	k := nth(3, args)
+	if alEq(mode, alSym("h32")) {
+		return bytesXxh32(s, a, b, k)
+	} else if alEq(mode, alSym("h64")) {
+		return bytesXxh64(s, a, b, k)
+	} else {
+		return bytesXxh64Low(s, a, b, k)
+	}
+}
+
 // Registers the word builtins in the global binding map built by xae-make-env-ex.
 func xaeWordRegBuiltins(m XaeSymMap) XaeSymMap {
 	return xaeRegBuiltins(
@@ -88,6 +133,11 @@ func xaeWordRegBuiltins(m XaeSymMap) XaeSymMap {
 			alSym("f64-vec-make"),
 			alSym("bytes-ascii-upcase"),
 			alSym("bytes-ascii-downcase"),
+			alSym("bytes-xxh32"),
+			alSym("bytes-xxh64"),
+			alSym("bytes-xxh64-low"),
+			alSym("strbuf-push-f64!"),
+			alSym("strbuf-push-f32!"),
 		},
 	)
 }
@@ -126,6 +176,16 @@ func xaeDispatchWord(bname any, argVals any, genv any) any {
 		return xaeBBytesAsciiUpcase(argVals, genv)
 	case alSym("bytes-ascii-downcase"):
 		return xaeBBytesAsciiDowncase(argVals, genv)
+	case alSym("bytes-xxh32"):
+		return xaeBBytesXxh(argVals, "bytes-xxh32", alSym("h32"))
+	case alSym("bytes-xxh64"):
+		return xaeBBytesXxh(argVals, "bytes-xxh64", alSym("h64"))
+	case alSym("bytes-xxh64-low"):
+		return xaeBBytesXxh(argVals, "bytes-xxh64-low", alSym("low"))
+	case alSym("strbuf-push-f64!"):
+		return xaeBStrbufPushF64(argVals, genv)
+	case alSym("strbuf-push-f32!"):
+		return xaeBStrbufPushF32(argVals, genv)
 	default:
 		return xaeRaise(alCat("Unknown builtin: ", alStr(bname)))
 	}
