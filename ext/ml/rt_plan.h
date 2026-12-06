@@ -966,7 +966,7 @@ static bool rt_plan_parse_alloc(char **toks, int ntoks, RtPlanOp *op, char *errb
 
 /* TOPK_F32 <scores> <B> <N> <K> <idx-reg>: the indices land in a plan register (normally an ALLOC
  * i64[B*K]) so the op never writes a caller tensor and stays CUDA-Graph capturable. */
-static bool rt_plan_parse_topk(char **toks, int ntoks, int n_inputs, int cur_op, int *last_use,
+static bool rt_plan_parse_topk(const RtState *st, char **toks, int ntoks, int n_inputs, int cur_op, int *last_use,
                                RtPlanOp *op, char *errbuf, size_t errsz) {
     int64_t bn = 0, bk = 0;
     if (ntoks != 6 ||
@@ -981,10 +981,18 @@ static bool rt_plan_parse_topk(char **toks, int ntoks, int n_inputs, int cur_op,
         snprintf(errbuf, errsz, "plan TOPK_F32 indices must be a plan register (r:<i>, e.g. ALLOC i64 B*K)");
         return false;
     }
+    if (op->refs[0].kind == REF_REG && op->refs[0].idx == op->refs[1].idx) {
+        snprintf(errbuf, errsz, "plan TOPK_F32 scores and indices registers must be distinct");
+        return false;
+    }
     if (op->dims[0] < 0 || op->dims[1] < 0 || op->dims[2] < 0 || op->dims[2] > op->dims[1] ||
         op->dims[1] > INT32_MAX || op->dims[0] > INT32_MAX ||
         __builtin_mul_overflow(op->dims[0], op->dims[1], &bn) || __builtin_mul_overflow(op->dims[0], op->dims[2], &bk)) {
         snprintf(errbuf, errsz, "plan TOPK_F32 needs 0 <= K <= N < 2^31");
+        return false;
+    }
+    if (st->is_cuda && op->dims[2] > RT_TOPK_CUDA_MAX_K) {
+        snprintf(errbuf, errsz, "CUDA plan TOPK_F32 supports K <= %d", RT_TOPK_CUDA_MAX_K);
         return false;
     }
     op->kind = POP_TOPK_F32;
@@ -1043,7 +1051,7 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
     /* CR3-W1 begin */
     if (strcmp(v, "ALLOC") == 0) return rt_plan_parse_alloc(toks, ntoks, op, errbuf, errsz);
     if (strcmp(v, "TOPK_F32") == 0)
-        return rt_plan_parse_topk(toks, ntoks, n_inputs, cur_op, last_use, op, errbuf, errsz);
+        return rt_plan_parse_topk(st, toks, ntoks, n_inputs, cur_op, last_use, op, errbuf, errsz);
     /* CR3-W1 end */
     if (strcmp(v, "CPU_FUSED") == 0) {
         if (st->is_cuda) {
@@ -3322,17 +3330,31 @@ cg_replay_fail:
          * now mirrors that). Any op in the plan that uses rt_cuda_ensure_plan_ops_mod
          * forces a pre-load here. */
         bool need_plan_ops = false;
+        bool need_plan_recsys = false;
         for (int i = 0; i < pl->n_ops; ++i) {
             RtPlanOpKind k = pl->ops[i].kind;
             if (k == POP_EMBEDDING_BAG || k == POP_EMBEDDING_BAG_BWD ||
                 k == POP_ROWWISE_ADAGRAD_STATE || k == POP_ROWWISE_ADAGRAD_PARAM ||
                 k == POP_JAGGED_TO_PADDED || k == POP_BUCKETIZE || k == POP_ARGSORT) {
-                need_plan_ops = true; break;
+                need_plan_ops = true;
+            }
+            if (k == POP_TOPK_F32 || k == POP_TBE_FWD || k == POP_TBE_BWD_ADAGRAD ||
+                k == POP_TBE_QUANT_FWD || k == POP_HSTU_ATTN_FWD || k == POP_HSTU_ATTN_BWD ||
+                k == POP_INTERACT_DOT_FWD || k == POP_INTERACT_DOT_BWD ||
+                k == POP_GEMM_EPI || k == POP_PADDED_TO_JAGGED) {
+                need_plan_recsys = true;
             }
         }
         if (need_plan_ops) {
             char ec[64] = {0}, eb[256] = {0};
             if (!rt_cuda_ensure_plan_ops_mod(st, ec, eb, sizeof(eb))) {
+                pl->cg_disabled = true;
+                do_capture = false;
+            }
+        }
+        if (do_capture && need_plan_recsys) {
+            char ec[64] = {0}, eb[256] = {0};
+            if (!rt_cuda_ensure_plan_recsys_mod(st, ec, eb, sizeof(eb))) {
                 pl->cg_disabled = true;
                 do_capture = false;
             }
