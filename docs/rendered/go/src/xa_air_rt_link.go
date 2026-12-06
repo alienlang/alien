@@ -257,7 +257,8 @@ func xaAirRtAddTrampLbls(m any) any {
 	__th_9 := xaSbPut("rt_sb_longjmp", []any{"rt_sb_longjmp", nil, 1}, __th_8)
 	__th_10 := xaSbPut("rt_lib_run_init_on_tc", []any{"rt_lib_run_init_on_tc", nil, 1}, __th_9)
 	__th_11 := xaSbPut("xa_init_program", []any{"xa_init_program", nil, 0}, __th_10)
-	return xaSbPut("rt_sha256_blocks_shani", []any{"rt_sha256_blocks_shani", nil, 3}, __th_11)
+	__th_12 := xaSbPut("rt_sha256_blocks_shani", []any{"rt_sha256_blocks_shani", nil, 3}, __th_11)
+	return xaSbPut("rt_crc32c_hw", []any{"rt_crc32c_hw", nil, 3}, __th_12)
 }
 
 // Assembles merged runtime forms for a specific target, layering Win32 PAL overrides only on Windows targets.
@@ -657,6 +658,11 @@ func xaAirRtBcloTable() any {
 			[]any{"fd_pwrite_u8", 5},
 			[]any{"fd_fdatasync", 1},
 			[]any{"fd_ftruncate", 2},
+			[]any{"fd_fallocate", 3},
+			[]any{"fd_fallocate_keep_size", 3},
+			[]any{"fd_pwrite_u8_slice", 5, "rt_b_fd_pwrite_u8"},
+			[]any{"crc32c_u8_vec", 4},
+			[]any{"crc32c_str", 4},
 			[]any{"fd_fsync_dir", 1},
 			[]any{"fd_flock", 2},
 			[]any{"fd_mmap_ro", 3},
@@ -2061,6 +2067,7 @@ func xaAirRtJitSymsFrom(lmap any) any {
 		"rt_jit_invoke_tramp",
 		"rt_sb_longjmp",
 		"rt_sha256_blocks_shani",
+		"rt_crc32c_hw",
 		"rt_cons_slow",
 		"rt_f64_xmm0_to_int",
 		"rt_bytes_notstr",
@@ -2165,6 +2172,7 @@ func xaAirRtJitSymsFrom(lmap any) any {
 		"rt_proc_tab",
 		"rt_has_avx2_fma",
 		"rt_has_sha_ni",
+		"rt_has_sse42",
 		"rt_mmap_tab",
 		"rt_uring_tab",
 	}
@@ -2388,7 +2396,8 @@ func xaAirRtM4bSelftest() any {
 		__th_9 := xaSbPut("rt_sb_longjmp", []any{"rt_sb_longjmp", nil, 1}, __th_8)
 		__th_10 := xaSbPut("rt_lib_run_init_on_tc", []any{"rt_lib_run_init_on_tc", nil, 1}, __th_9)
 		__th_11 := xaSbPut("xa_init_program", []any{"xa_init_program", nil, 0}, __th_10)
-		return xaSbPut("rt_sha256_blocks_shani", []any{"rt_sha256_blocks_shani", nil, 3}, __th_11)
+		__th_12 := xaSbPut("rt_sha256_blocks_shani", []any{"rt_sha256_blocks_shani", nil, 3}, __th_11)
+		return xaSbPut("rt_crc32c_hw", []any{"rt_crc32c_hw", nil, 3}, __th_12)
 	}()
 	e2 := func() any {
 		if (alEqual(lmap, loweredLmap) &&

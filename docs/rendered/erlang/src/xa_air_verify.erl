@@ -1676,6 +1676,7 @@ xa_air_v_known_sys_p(Sname) ->
         (Sname =:= "fsync") orelse
         (Sname =:= "fdatasync") orelse
         (Sname =:= "ftruncate") orelse
+        (Sname =:= "fallocate") orelse
         (Sname =:= "getcwd") orelse
         (Sname =:= "chdir") orelse
         (Sname =:= "rename") orelse

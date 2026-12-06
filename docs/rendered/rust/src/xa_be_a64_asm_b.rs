@@ -2139,7 +2139,7 @@ pub fn xa_be_a64_peep_aligned8_lbl_p(lbl: Val) -> Val {
                                         (lbl == "rt_hs_slots")
                                     }
                                     12 => {
-                                        (lbl == "rt_hash_seed")
+                                        ((lbl == "rt_hash_seed") || (lbl == "rt_has_sse42"))
                                     }
                                     13 => {
                                         (lbl == "rt_has_sha_ni")

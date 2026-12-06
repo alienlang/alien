@@ -1255,7 +1255,9 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
                     elif ((al_equal(argc, 1) and al_truthy(xa_uq_ro_1arg_p(bhn))) or
                         (al_equal(argc, 2) and al_truthy(xa_uq_ro_2arg_p(bhn))) or
                         (al_equal(argc, 3) and
-                            al_truthy(xa_str_in(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p")))):
+                            al_truthy(xa_str_in(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) or
+                        (al_equal(argc, 4) and al_equal(bhn, "crc32c-u8-vec")) or
+                        (al_equal(argc, 5) and al_truthy(xa_str_in(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice")))):
                         return xa_uq_eval_ro_args(args, env, dead, uid, kstk, state)
                     else:
                         tidx = xa_uq_upd_target_idx(bhn, argc)

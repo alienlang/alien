@@ -3072,6 +3072,8 @@ export function xaBeX64SysNum(sname: unknown): unknown {
     return 426n;
   } else if (al_equal(sname, "ftruncate")) {
     return 77n;
+  } else if (al_equal(sname, "fallocate")) {
+    return 285n;
   } else if (al_equal(sname, "getcwd")) {
     return 79n;
   } else if (al_equal(sname, "chdir")) {

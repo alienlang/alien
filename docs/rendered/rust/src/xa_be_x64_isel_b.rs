@@ -3029,6 +3029,8 @@ pub fn xa_be_x64_sys_num(sname: Val) -> Val {
         426
     } else if (sname == "ftruncate") {
         77
+    } else if (sname == "fallocate") {
+        285
     } else if (sname == "getcwd") {
         79
     } else if (sname == "chdir") {

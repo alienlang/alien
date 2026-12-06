@@ -3632,6 +3632,8 @@ func xaBeX64SysNum(sname any) any {
 		return 426
 	} else if alEqual(sname, "ftruncate") {
 		return 77
+	} else if alEqual(sname, "fallocate") {
+		return 285
 	} else if alEqual(sname, "getcwd") {
 		return 79
 	} else if alEqual(sname, "chdir") {

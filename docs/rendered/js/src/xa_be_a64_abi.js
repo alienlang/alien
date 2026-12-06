@@ -300,7 +300,10 @@ function xaBeA64RtNogcP(rtName) {
                         al_equal(rtName, "rt_slice_chk") ||
                         (
                           al_equal(rtName, "rt_b_map_has") ||
-                          (al_equal(rtName, "rt_b_map_get") || al_equal(rtName, "rt_f64_unbox"))
+                          (
+                            al_equal(rtName, "rt_b_map_get") ||
+                            (al_equal(rtName, "rt_f64_unbox") || al_equal(rtName, "rt_crc32c_hw"))
+                          )
                         )
                       )
                     )
@@ -625,7 +628,8 @@ function xaBeA64RtFixedArity1(rtName) {
           return 2n;
         } else if ((al_equal(rtName, "rt_b_map_put") ||
           al_equal(rtName, "rt_b_vec_set") ||
-          al_equal(rtName, "rt_slice_chk"))) {
+          al_equal(rtName, "rt_slice_chk") ||
+          al_equal(rtName, "rt_crc32c_hw"))) {
           return 3n;
         } else if (al_equal(rtName, "rt_alloc_clo")) {
           return 4n;

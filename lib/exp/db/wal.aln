@@ -12,7 +12,7 @@
     manifest-encode manifest-decode
     wal-header-encode wal-header-decode
     wal-encode-txn wal-encode-txn-with-table wal-encode-txn-u8
-    wal-single-op-size wal-write-single-into
+    wal-single-op-size wal-write-single-into wal-put-frame-size wal-encode-put-frame
     wal-replay wal-salvage
     ckpt-encode ckpt-decode)
 
@@ -743,6 +743,87 @@
                             (fx+ off 33) sc-bs)
                           (fx+ off (fx+ 32 plen)) pcrc))))))))))))))
 
+  ;; Encoded size of the WAL-F-SINGLE-OP PUT frame for row pk (36 B framing + 21 B op header + row bytes), or -1 when
+  ;; the row needs the validating wal-single-op-size path (row/envelope pk mismatch, out-of-range pk or value, invalid
+  ;; text, oversize row).
+  (def wal-put-frame-size ((pk i64) (row dbt/DbRow)) -> i64
+    (let* ((vs (dbt/dbrow-vals row))
+           (ncols (len vs)))
+      (if (and (fx= (dbt/dbrow-pk row) pk) (fx>= pk (dbt/DB-I61-MIN)) (fx<= pk (dbt/DB-I61-MAX)) (fx<= ncols 65535))
+        (let ((rlen (w-vals-size-loop vs 0 ncols 14)))
+          (if (or (fx< rlen 0) (fx> (fx+ 21 rlen) (WAL-MAX-FRAME-BYTES))) -1 (fx+ 57 rlen)))
+        -1)))
+
+  ;; Append the canonical row bytes of one validated DbVal (tag byte, then value) to the affine builder, byte-identical
+  ;; to w-u8-write-dbvals. A DbInt is two word stores: tag plus low byte, then the upper 7 bytes of its i61 encoding.
+  (def- sb-push-dbval ((sb !strbuf) (v dbt/DbVal)) -> !strbuf
+    (match v
+      ((dbt/DbInt x) (strbuf-push-u56! (strbuf-push-u16! sb (fxor 2 (fxshl (fxand x 255) 8))) (fxshr x 8)))
+      (dbt/DbNull (strbuf-push-str! sb (bytes-byte 0)))
+      ((dbt/DbBool b) (strbuf-push-u16! sb (if b 257 1)))
+      ((dbt/DbReal r)
+       (let ((txt (f64->str r)))
+         (strbuf-push-str! (strbuf-push-u32! (strbuf-push-str! sb (bytes-byte 3)) (len txt)) txt)))
+      ((dbt/DbText ts) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-str! sb (bytes-byte 4)) (len ts)) ts))
+      ((dbt/DbBytes bs) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-str! sb (bytes-byte 5)) (len bs)) bs))))
+
+  ;; Append row values vs[i..n) to the affine builder via sb-push-dbval.
+  (def- sb-push-dbvals ((sb !strbuf) (vs (vec dbt/DbVal)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (sb-push-dbvals (sb-push-dbval sb (at vs i)) vs (fx+ i 1) n)))
+
+  ;; Append the header CRC and the PUT payload: op byte, u32 table id and u32 pk width (one 56-bit and one 16-bit
+  ;; store), i61 pk, u32 row length, then the row (u32 schema version, i61 pk, u16 column count, values).
+  (def- sb-put-payload ((sb !strbuf) (hcrc i64) (snap st/DbSnap) (tid i64) (pk i64) (row dbt/DbRow) (plen i64))
+      -> !strbuf
+    (let* ((vs (dbt/dbrow-vals row))
+           (ncols (len vs)))
+      (sb-push-dbvals
+        (strbuf-push-u16!
+          (strbuf-push-u64!
+            (strbuf-push-u32!
+              (strbuf-push-u32!
+                (strbuf-push-u64!
+                  (strbuf-push-u16!
+                    (strbuf-push-u56! (strbuf-push-u32! sb hcrc) (fx+ 8796093022210 (fx* (fxand tid 4294967295) 256)))
+                    0)
+                  pk)
+                (fx- plen 21))
+              (table-sver snap tid))
+            pk)
+          ncols)
+        vs 0 ncols)))
+
+  ;; Append the payload CRC32C (chained from hcrc over the header CRC and payload) and return the finished frame.
+  (def- sb-seal-frame ((sb !strbuf) (hcrc i64) (plen i64)) -> str
+    (let ((pcrc (crc32c-str hcrc (strbuf-to-str sb) 28 (fx+ 4 plen))))
+      (strbuf-to-str (strbuf-push-u32! sb pcrc))))
+
+  ;; Header CRC32C of a WAL-F-SINGLE-OP frame from its three variable fields (five Slicing-by-4 folds over tbl, no
+  ;; buffer): "ADBF", the opcode, lsn, tx-id and plen in frame byte order.
+  (def- single-op-hcrc ((tbl i64-vec) (lsn i64) (tx-id i64) (plen i64)) -> i64
+    (fxxor (w-crc-u32 tbl (w-crc-i61 tbl (w-crc-i61 tbl (w-crc-u32 tbl (w-crc-u32 tbl 4294967295 1178747969) (WAL-F-SINGLE-OP))
+                                                    lsn)
+                                     tx-id)
+                      plen)
+           4294967295))
+
+  ;; Encode the PUT frame of wal-put-frame-size total bytes as one string through a single string builder (word
+  ;; stores instead of per-byte u8-vec updates), byte-identical to wal-write-single-into for the same TxnPut: header
+  ;; ("ADBF" and the opcode as one 64-bit store), header CRC, payload, then the payload CRC32C by crc32c-str (SSE4.2
+  ;; on x86-64) over the built bytes. lsn and tx-id must be u60.
+  (def wal-encode-put-frame ((tbl i64-vec) (snap st/DbSnap) (lsn i64) (tx-id i64) (tid i64) (pk i64) (row dbt/DbRow)
+                             (total i64)) -> str
+    (let* ((plen (fx- total 36))
+           (hcrc (single-op-hcrc tbl lsn tx-id plen)))
+      (sb-seal-frame
+        (sb-put-payload
+          (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new (fx+ total 8)) 26948551745)
+                                                                lsn)
+                                              tx-id)
+                            plen)
+          hcrc snap tid pk row plen)
+        hcrc plen)))
+
   ;; Encode a complete transaction directly into a flat u8-vec for zero-string fd-pwrite-u8 commits.
   (def wal-encode-txn-u8 ((tbl i64-vec) (snap st/DbSnap) (first-lsn i64) (tx-id i64) (ops (list st/TxnOp)))
       -> (res/Result u8-vec dbt/DbErr)
@@ -1120,63 +1201,62 @@
                (res/Ok (make-replaystate snap2 lsn txid frame-end nil 0 0 0 0 nil)))))))
         (t (res/Err (dbt/DbErrCorruptWal off "unknown opcode"))))))
 
-  ;; Tail-recursive WAL replay loop implementing two-stage header-CRC validation and fail-closed corruption detection.
-  (def- replay-loop ((tbl i64-vec) (s str) (off i64) (slen i64) (salvage bool) (rs ReplayState))
+  ;; Start of the trailing run of zero bytes in s[0..i) (i itself when the last byte is nonzero), scanned backwards 4
+  ;; bytes at a time: a crash can leave a WAL whose size was extended but whose last blocks read back as zeros.
+  (def- zero-run-start ((s str) (i i64)) -> i64
+    (cond
+      ((and (fx>= i 4) (fx= (bytes-u32-at s (fx- i 4)) 0)) (zero-run-start s (fx- i 4)))
+      ((and (fx> i 0) (fx= (byte s (fx- i 1)) 0)) (zero-run-start s (fx- i 1)))
+      (t i)))
+
+  ;; Recovery that stops at the last committed frame boundary; it needs a rollover whenever bytes past it were dropped.
+  (def- torn-recovery ((rs ReplayState) (slen i64)) -> (res/Result WalRecovery dbt/DbErr)
+    (let* ((lvo (replaystate-last-valid-off rs))
+           (trunc (fx- slen lvo)))
+      (res/Ok (make-walrecovery (replaystate-snap rs) lvo trunc t))))
+
+  ;; Classify trouble at frame offset off as a torn tail (stop at the last committed frame and roll over, so the next
+  ;; epoch never appends after the dropped bytes) or mid-log corruption (fail closed with msg). Torn: salvage, only
+  ;; zeros from off on, or a last write whose nonzero bytes all end by data-end, the start of the CRC slot that failed
+  ;; (a complete frame keeps a nonzero CRC there with probability 1 - 2^-32), followed only by zeros.
+  (def- tail-or-corrupt ((s str) (off i64) (slen i64) (salvage bool) (rs ReplayState) (data-end i64) (msg str))
       -> (res/Result WalRecovery dbt/DbErr)
+    (let ((z (zero-run-start s slen)))
+      (if (or salvage (fx<= z off) (and (fx< z slen) (fx<= z data-end)))
+        (torn-recovery rs slen)
+        (res/Err (dbt/DbErrCorruptWal off msg)))))
+
+  ;; Verify the payload CRC of the header-validated frame at off and apply it, classifying a mismatch as a torn tail
+  ;; or corruption via tail-or-corrupt.
+  (def- replay-frame ((tbl i64-vec) (s str) (off i64) (slen i64) (salvage bool) (rs ReplayState) (hdr FrameHdr))
+      -> (res/Result WalRecovery dbt/DbErr)
+    (let* ((plen (framehdr-plen hdr))
+           (total (fx+ 36 plen)))
+      (if (fx< (fx- slen off) total)
+        (torn-recovery rs slen)
+        (let* ((fend (fx+ off total))
+               (pcrc-off (fx- fend 4)))
+          (if (not (fx= (bytes-u32-at s pcrc-off) (dbt/crc32c-with-table tbl s off pcrc-off)))
+            (tail-or-corrupt s off slen salvage rs pcrc-off "frame payload_crc32c mismatch")
+            (match (step-frame s off (framehdr-op hdr) (framehdr-lsn hdr) (framehdr-txid hdr) plen fend rs)
+              ((res/Err e) (if salvage (torn-recovery rs slen) (res/Err e)))
+              ((res/Ok rs2) (replay-loop tbl s fend slen salvage rs2))))))))
+
+  ;; Tail-recursive WAL replay loop implementing two-stage header-CRC validation and fail-closed corruption detection.
+  (def- replay-loop ((tbl i64-vec) (s str) (off i64) (slen i64) (salvage bool) (rs ReplayState)) -> (res/Result WalRecovery dbt/DbErr)
     (let ((rem (fx- slen off)))
       (cond
         ((fx= rem 0)
          (let* ((lvo (replaystate-last-valid-off rs))
                 (trunc (fx- slen lvo)))
            (res/Ok (make-walrecovery (replaystate-snap rs) lvo trunc (fx> trunc 0)))))
-        ((fx< rem 32)
-         (let* ((lvo (replaystate-last-valid-off rs))
-                (trunc (fx- slen lvo)))
-           (res/Ok (make-walrecovery (replaystate-snap rs) lvo trunc t))))
+        ((fx< rem 32) (tail-or-corrupt s off slen t rs slen "short frame"))
+        ((not (fx= (bytes-u32-at s (fx+ off 28)) (dbt/crc32c-with-table tbl s off (fx+ off 28))))
+         (tail-or-corrupt s off slen salvage rs (fx+ off 28) "frame header_crc32c mismatch"))
         (t
-         (let ((got-hcrc (bytes-u32-at s (fx+ off 28)))
-               (exp-hcrc (dbt/crc32c-with-table tbl s off (fx+ off 28))))
-           (if (not (fx= got-hcrc exp-hcrc))
-             (if salvage
-               (let* ((lvo (replaystate-last-valid-off rs))
-                      (trunc (fx- slen lvo)))
-                 (res/Ok (make-walrecovery (replaystate-snap rs) lvo trunc t)))
-               (res/Err (dbt/DbErrCorruptWal off "frame header_crc32c mismatch")))
-             (match (validate-frame-header s off rs)
-               ((res/Err e)
-                (if salvage
-                  (let* ((lvo (replaystate-last-valid-off rs))
-                         (trunc (fx- slen lvo)))
-                    (res/Ok (make-walrecovery (replaystate-snap rs) lvo trunc t)))
-                  (res/Err e)))
-               ((res/Ok hdr)
-                (let* ((op (framehdr-op hdr))
-                       (lsn (framehdr-lsn hdr))
-                       (txid (framehdr-txid hdr))
-                       (plen (framehdr-plen hdr))
-                       (total (fx+ 36 plen)))
-                  (if (fx< rem total)
-                    (let* ((lvo (replaystate-last-valid-off rs))
-                           (trunc (fx- slen lvo)))
-                      (res/Ok (make-walrecovery (replaystate-snap rs) lvo trunc t)))
-                    (let* ((fend (fx+ off total))
-                           (pcrc-off (fx- fend 4))
-                           (got-pcrc (bytes-u32-at s pcrc-off))
-                           (exp-pcrc (dbt/crc32c-with-table tbl s off pcrc-off)))
-                      (if (not (fx= got-pcrc exp-pcrc))
-                        (if salvage
-                          (let* ((lvo (replaystate-last-valid-off rs))
-                                 (trunc (fx- slen lvo)))
-                            (res/Ok (make-walrecovery (replaystate-snap rs) lvo trunc t)))
-                          (res/Err (dbt/DbErrCorruptWal off "frame payload_crc32c mismatch")))
-                        (match (step-frame s off op lsn txid plen fend rs)
-                          ((res/Err e)
-                           (if salvage
-                             (let* ((lvo (replaystate-last-valid-off rs))
-                                    (trunc (fx- slen lvo)))
-                               (res/Ok (make-walrecovery (replaystate-snap rs) lvo trunc t)))
-                             (res/Err e)))
-                          ((res/Ok rs2) (replay-loop tbl s fend slen salvage rs2)))))))))))))))
+         (match (validate-frame-header s off rs)
+           ((res/Err e) (if salvage (torn-recovery rs slen) (res/Err e)))
+           ((res/Ok hdr) (replay-frame tbl s off slen salvage rs hdr)))))))
 
   ;; Replay an ADBW v1 WAL byte string strictly on top of base-snap (fails closed on any CRC/header corruption).
   (def wal-replay ((base-snap st/DbSnap) (exp-epoch i64) (wal-bytes str)) -> (res/Result WalRecovery dbt/DbErr)

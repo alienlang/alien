@@ -97,7 +97,7 @@
   (def- hot-db ((dir str) (lock i64) (fd i64) (ep i64) (wb i64) (snap st/DbSnap)) -> disk/DiskDb
     (disk/make-diskdb dir (disk/DurableTier2Sync) ep wb 0
       (st/make-dbengine snap nil (st/dbsnap-tx-id snap) (map) 1 nil 0)
-      (dbt/crc32c-make-table) fd lock))
+      (dbt/crc32c-make-table) fd lock (u8-vec-make 0 0) 0))
 
   ;; Release a catalog or its partially opened prefix on an error.
   (def- unmap-all ((xs (list cold/ColdSegHandle))) -> bool !fs-ro

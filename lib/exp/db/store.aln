@@ -18,7 +18,7 @@
     DbEngine make-dbengine dbengine-p dbengine-snap dbengine-history dbengine-min-retained-tx
     dbengine-leases dbengine-next-lease-id dbengine-fenced dbengine-max-mem-rows
     db-empty-snap db-empty-engine db-create-table db-table-by-id db-table-by-name
-    db-snap-get db-snap-put db-snap-del db-snap-count db-snap-all-rows
+    db-snap-get db-snap-put db-snap-put-direct db-snap-del db-snap-count db-snap-all-rows
     db-index-eq db-index-range db-index-range-desc db-pk-range
     db-build-col-segment db-ensure-col-segment db-col-sum-i64 db-col-sum-where-ge
     db-txn-begin db-txn-create-table db-txn-get db-txn-put db-txn-del
@@ -304,25 +304,34 @@
            nil))
         (_ (validate-row-vals-p vs (fx+ i 1) n)))))
 
-  ;; Insert or replace row by PK in snap, validating row arity & finite floats and skipping unchanged secondary indexes.
-  (def db-snap-put ((snap DbSnap) (tid i64) (row dbt/DbRow)) -> (res/Result DbSnap dbt/DbErr)
+  ;; Shared core of db-snap-put and db-snap-put-direct: validate row arity and finite floats, then (when chk-u60) the
+  ;; u60 range of ntx/nlsn, refuse an insert (never an overwrite) that would push the total row count past a positive
+  ;; max-r, and build the snapshot stamped ntx/nlsn in one allocation while skipping unchanged secondary indexes. The
+  ;; check order matches the generic commit path (db-txn-put validation, then publish-commit u60 and memory checks).
+  (def- snap-put-core ((snap DbSnap) (tid i64) (row dbt/DbRow) (ntx i64) (nlsn i64) (max-r i64) (chk-u60 bool))
+      -> (res/Result DbSnap dbt/DbErr)
     (let ((td (table-by-id-opt snap tid)))
       (if (null td)
         (res/Err (dbt/DbErrNotFound (cat "table id not found: " (str tid))))
         (let* ((vs (dbt/dbrow-vals row))
-               (ncols (tabledata-ncols td)))
+               (ncols (tabledata-ncols td))
+               (rows (tabledata-rows td))
+               (pk (dbt/dbrow-pk row))
+               (old-row (get rows pk))
+               (had-old (not (null old-row))))
           (cond
             ((not (fx= (len vs) ncols))
              (res/Err (dbt/DbErrConstraint (cat "row arity mismatch: expected " (str ncols) " got " (str (len vs))))))
             ((not (validate-row-vals-p vs 0 ncols))
              (res/Err (dbt/DbErrConstraint "non-finite float rejected on row write")))
+            ((and chk-u60 (not (and (dbt/db-u60-valid-p ntx) (dbt/db-u60-valid-p nlsn))))
+             (res/Err (dbt/DbErrRange "tx_id or lsn u60 exhausted")))
+            ((and (fx> max-r 0) (not had-old)
+                  (fx>= (total-rows-loop (dbsnap-tables snap) (map-keys (dbsnap-tables snap)) 0) max-r))
+             (res/Err (dbt/DbErrMemLimit "engine exceeded max_mem_rows")))
             (t
              (let* ((schema (tabledata-schema td))
                     (icols (tabledata-idx-cols td))
-                    (rows (tabledata-rows td))
-                    (pk (dbt/dbrow-pk row))
-                    (old-row (get rows pk))
-                    (had-old (not (null old-row)))
                     (h0 (tabledata-hash-idxs td))
                     (o0 (tabledata-ord-idxs td))
                     (ipr1 (cond
@@ -335,8 +344,17 @@
                     (csegs0 (tabledata-col-segs td))
                     (csegs1 (if (fx= (len csegs0) 0) csegs0 (map)))
                     (td2 (make-tabledata schema (put rows pk row) h1 o1 pk-ord1 csegs1 ncols icols)))
-               (res/Ok (make-dbsnap (dbsnap-db-uuid snap) (dbsnap-tx-id snap) (dbsnap-lsn snap)
+               (res/Ok (make-dbsnap (dbsnap-db-uuid snap) ntx nlsn
                                     (put (dbsnap-tables snap) tid td2) (dbsnap-name-to-id snap))))))))))
+
+  ;; Insert or replace row by PK in snap, validating row arity & finite floats and skipping unchanged secondary indexes.
+  (def db-snap-put ((snap DbSnap) (tid i64) (row dbt/DbRow)) -> (res/Result DbSnap dbt/DbErr)
+    (snap-put-core snap tid row (dbsnap-tx-id snap) (dbsnap-lsn snap) 0 nil))
+
+  ;; Single-PUT commit snapshot for the storage fast path: the put of db-snap-put published directly at tx_id+1 and
+  ;; lsn+1 (DbErrRange once either leaves u60), with the max-mem-rows budget checked only for inserts.
+  (def db-snap-put-direct ((snap DbSnap) (tid i64) (row dbt/DbRow) (max-r i64)) -> (res/Result DbSnap dbt/DbErr)
+    (snap-put-core snap tid row (fx+ (dbsnap-tx-id snap) 1) (fx+ (dbsnap-lsn snap) 1) max-r t))
 
   ;; Delete row by PK in snap if present, updating all secondary indexes synchronously.
   (def db-snap-del ((snap DbSnap) (tid i64) (pk i64)) -> (res/Result DbSnap dbt/DbErr)

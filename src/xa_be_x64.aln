@@ -295,7 +295,7 @@
        (97 (or (equal rt-name "rt_arena_enter") (equal rt-name "rt_arena_exit_mv")
                (equal rt-name "rt_arena_unwind_to") (equal rt-name "rt_arena_unwind_to_depth")))
        (98 (equal rt-name "rt_big_cmp_abs"))
-       (99 (or (equal rt-name "rt_cmp") (equal rt-name "rt_cmp_i")))
+       (99 (or (equal rt-name "rt_cmp") (equal rt-name "rt_cmp_i") (equal rt-name "rt_crc32c_hw")))
        (101 (or (equal rt-name "rt_equal_bool") (equal rt-name "rt_el_core")))
        (102 (or (equal rt-name "rt_f64_unbox") (equal rt-name "rt_f64_both")
                 (equal rt-name "rt_fatal_str") (xa-be-x64-ffi-nogc-p rt-name)))
@@ -499,7 +499,7 @@
     (99 (cond
           ((or (equal rt-name "rt_cmp") (equal rt-name "rt_cmp_i")
                (equal rt-name "rt_cstr_to_num") (equal rt-name "rt_call_clo_vec")) 2)
-          ((equal rt-name "rt_call_clo") 3)
+          ((or (equal rt-name "rt_call_clo") (equal rt-name "rt_crc32c_hw")) 3)
           ((equal rt-name "rt_clone_thread") 4)
           (t -1)))
     (100 (if (equal rt-name "rt_div2") 2 -1))
