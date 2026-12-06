@@ -923,8 +923,14 @@
        (xa-air-h2l-emit-dst dst "b1" cmpop (list wa-op wb-op) attrs st1))
       ((equal op "h.fx.mul")
        (let ((rr (cond
+                   ((and (not (null a-const)) (xa-air-h2l-mul-untag-p wb-op (cdr a-const) b-fix))
+                    (let ((sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list wb-op (list 'imm-i 3)) st1)))
+                      (xa-air-h2l-emit-fresh "i64" "l.mul" (list (list 'imm-i (* (cdr a-const) 8)) (list 'var (car sr))) (cdr sr))))
                    ((not (null a-const))
                     (xa-air-h2l-emit-fresh "i64" "l.mul" (list (list 'imm-i (cdr a-const)) wb-op) st1))
+                   ((and (not (null b-const)) (xa-air-h2l-mul-untag-p wa-op (cdr b-const) a-fix))
+                    (let ((sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list wa-op (list 'imm-i 3)) st1)))
+                      (xa-air-h2l-emit-fresh "i64" "l.mul" (list (list 'var (car sr)) (list 'imm-i (* (cdr b-const) 8))) (cdr sr))))
                    ((not (null b-const))
                     (xa-air-h2l-emit-fresh "i64" "l.mul" (list wa-op (list 'imm-i (cdr b-const))) st1))
                    (t

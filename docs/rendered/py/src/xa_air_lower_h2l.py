@@ -1215,10 +1215,16 @@ def xa_air_h2l_emit_fx(op, a_op, b_op, dst, attrs, a_fix, b_fix, a_const, b_cons
     elif (not (cmpop is None)):
         return xa_air_h2l_emit_dst(dst, "b1", cmpop, [wa_op, wb_op], attrs, st1)
     elif al_equal(op, "h.fx.mul"):
-        rr = (xa_air_h2l_emit_fresh("i64", "l.mul", [[sym("imm-i"), tail(a_const)], wb_op], st1) if (not (a_const is None)) else (xa_air_h2l_emit_fresh("i64", "l.mul", [wa_op, [sym("imm-i"), tail(b_const)]], st1) if (not (b_const is None)) else (
+        rr = ((
+            lambda sr:
+                xa_air_h2l_emit_fresh("i64", "l.mul", [[sym("imm-i"), (tail(a_const) * 8)], [sym("var"), head(sr)]], tail(sr))
+        )(xa_air_h2l_emit_fresh("i64", "l.sar", [wb_op, [sym("imm-i"), 3]], st1)) if ((not (a_const is None)) and al_truthy(xa_air_h2l_mul_untag_p(wb_op, tail(a_const), b_fix))) else (xa_air_h2l_emit_fresh("i64", "l.mul", [[sym("imm-i"), tail(a_const)], wb_op], st1) if (not (a_const is None)) else ((
+            lambda sr:
+                xa_air_h2l_emit_fresh("i64", "l.mul", [[sym("var"), head(sr)], [sym("imm-i"), (tail(b_const) * 8)]], tail(sr))
+        )(xa_air_h2l_emit_fresh("i64", "l.sar", [wa_op, [sym("imm-i"), 3]], st1)) if ((not (b_const is None)) and al_truthy(xa_air_h2l_mul_untag_p(wa_op, tail(b_const), a_fix))) else (xa_air_h2l_emit_fresh("i64", "l.mul", [wa_op, [sym("imm-i"), tail(b_const)]], st1) if (not (b_const is None)) else (
             lambda aur:
                 xa_air_h2l_emit_fresh("i64", "l.mul", [[sym("var"), head(aur)], wb_op], tail(aur))
-        )(xa_air_h2l_emit_fresh("i64", "l.sar", [wa_op, [sym("imm-i"), 3]], st1))))
+        )(xa_air_h2l_emit_fresh("i64", "l.sar", [wa_op, [sym("imm-i"), 3]], st1))))))
         return xa_air_h2l_emit_dst(dst, "val", "l.fix.word", [[sym("var"), head(rr)]], t0_attrs, tail(rr))
     elif al_equal(op, "h.fx.shl"):
         sr = (
