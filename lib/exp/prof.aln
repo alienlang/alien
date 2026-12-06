@@ -178,10 +178,11 @@
           ((fx< b 32) (JPErr (cat "raw control byte inside JSON string at byte " (str i))))
           (t (jp-str-buf s (fx+ i 1) n seg out))))))
 
-  ;; Finishes a decoded string, keeping the 64 MiB limit (and error) of the string-join it replaces.
+  ;; Finishes a decoded string, keeping the 64 MiB limit and the runtime's exact error text (trailing newline
+  ;; included) of the string-join it replaces.
   (def- jp-str-done ((out !strbuf) (next i64)) -> JP
     (if (fx> (strbuf-len out) 67108864)
-      (JPOk (JStr (error "String length limit exceeded (limit 67108864 bytes)")) next)
+      (JPOk (JStr (error "String length limit exceeded (limit 67108864 bytes)\n")) next)
       (JPOk (JStr (strbuf-to-str out)) next)))
 
   ;; Byte that the one-letter JSON escape e stands for, or -1 for an invalid escape letter.

@@ -24,7 +24,8 @@
           pack-f32-vec-le
           unpack-f32-vec-le
           pack-f64-vec-le
-          unpack-f64-vec-le)
+          unpack-f64-vec-le
+          u8-vec-to-bytes)
 
   ;; ---------------------------------------------------------------------------
   ;; Module-private codec macros (pure, flat, expanded once per module)
@@ -579,4 +580,23 @@
       (if (not (fx= (fxand blen 7) 0))
         (error "unpack-f64-vec-le: byte length must be a multiple of 8")
         (let ((n (fxshr blen 3)))
-          (f64-vec-from-list (unpack-f64-rev-loop buf (fx- n 1) nil)))))))
+          (f64-vec-from-list (unpack-f64-rev-loop buf (fx- n 1) nil))))))
+
+  ;; Appends u8-vec bytes [i, n) to sb, four per step.
+  (def- u8-bytes-loop ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (cond
+      ((fx>= i n) sb)
+      ((fx<= (fx+ i 4) n)
+       (u8-bytes-loop v (fx+ i 4) n
+                      (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (u8-vec-ref v i))
+                                                                               (u8-vec-ref v (fx+ i 1)))
+                                                            (u8-vec-ref v (fx+ i 2)))
+                                         (u8-vec-ref v (fx+ i 3)))))
+      (t (u8-bytes-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i))))))
+
+  ;; Byte string of a u8-vec (an upload or checkpoint image), written into one exact-size buffer; a 4-byte chunk and
+  ;; list cell per word held 690 MB for 32 MB. Longer than 64 MiB raises the runtime's string-limit error.
+  (def u8-vec-to-bytes ((v u8-vec)) -> str
+    (if (fx> (u8-vec-len v) 67108864)
+      (error "String length limit exceeded (limit 67108864 bytes)\n")
+      (strbuf-to-str (u8-bytes-loop v 0 (u8-vec-len v) (strbuf-new (u8-vec-len v)))))))

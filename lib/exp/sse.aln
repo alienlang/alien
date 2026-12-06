@@ -136,9 +136,10 @@
   (def- max-str-bytes () -> i64
     67108864)
 
-  ;; Raises the error string-join raised for an oversized result before these decoders wrote into one buffer.
+  ;; Raises the error string-join raised for an oversized result before these decoders wrote into one buffer: the
+  ;; runtime's exact text, trailing newline included, so xa-try callers see an identical message.
   (def- str-limit-error () -> str
-    (error "String length limit exceeded (limit 67108864 bytes)"))
+    (error "String length limit exceeded (limit 67108864 bytes)\n"))
 
   ;; Sizes the decoding of s[i..n) (valid runs copied, each WHATWG maximal ill-formed subpart replaced by the 3 bytes
   ;; of U+FFFD) on top of size, returning (values bytes stop); stop is where a held incomplete trailing prefix
