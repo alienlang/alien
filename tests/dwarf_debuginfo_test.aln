@@ -1073,7 +1073,7 @@
        (fx+ (check-r-h3 cli work) (fx+ (check-r-m1 cli work) (check-r-m2 cli work)))))
 
 ;; ---------------------------------------------------------------------------
-;; Tail functions, embedded library lines and build directories named with `=`
+;; Tail functions, embedded library lines, lambda-like names and build directories named with `=`
 ;; ---------------------------------------------------------------------------
 
 ;; A program whose last function a macro writes and whose code pulls in embedded standard library functions
@@ -1159,6 +1159,65 @@
                 (fx>= (string-find b "/src/p.aln" 0) 0) (fx>= (string-find o "/src/p.aln" 0) 0))
            (if (and (stringp b) (stringp o)) "" "build failed"))))
 
+;; Source of the lambda-name program: real names holding `.lambda` (`f.lambdas.1`, and `build.lambdas`, which a macro
+;; writes while `build` exists), lifted lambdas inside them, a trait specialization of one, and a real function named
+;; like a lifted lambda (`a.b.c.lambda7`).
+(def lam-source ()
+  (join-lines
+    (list
+      ";; dwarf_debuginfo_test lambda-name program"
+      "(trait (Bump a) (bump ((x a)) -> i64))"
+      "(impl (Bump i64) (def bump ((x i64)) -> i64 (+ x 1)))"
+      ""
+      "(def build (x) (+ x 1))"
+      ""
+      "(defmacro def-lams () '(def build.lambdas (n) (let ((f (lambda (y) (+ n y)))) (funcall f 10))))"
+      ""
+      "(def-lams)"
+      ""
+      "(def a.b.c (x)"
+      "  (let ((g (lambda (z) (* x z)))) (funcall g 3)))"
+      ""
+      "(def f.lambdas.1 (x)"
+      "  (let ((h (lambda (w) (- x w)))) (funcall h 1)))"
+      ""
+      "(def a.b.c.lambda7 (x) (+ x 7))"
+      ""
+      "(def (tr.lambdas (a Bump)) ((x a)) -> i64 (bump x))"
+      ""
+      "(def tr (x) x)"
+      ""
+      "(def main () !io"
+      "  (print (+ (build 1) (build.lambdas 2) (a.b.c 3) (f.lambdas.1 4) (a.b.c.lambda7 5) (tr.lambdas 6) (tr 1))))"
+      ""
+      "(main)")
+    nil))
+
+;; `-g` on the lambda-name program: only a trailing `.lambda<digits>` makes a lifted lambda (lined at its owner) and
+;; `__xat_` a specialization (at its generic function). Keying a name at its first `.lambda` once lined
+;; `build.lambdas` and its lambda at `build`, `f.lambdas.1.lambda2` at the first form and `tr.lambdas__xat_i64` at `tr`.
+(def check-lam ((cli str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((src (lam-source))
+         (bin (build-prog cli work "lam" src nil))
+         (dd (find-dwarfdump)))
+    (if (null bin)
+      (check "-g builds the lambda-name program" nil "")
+      (let* ((b (read-file bin))
+             (secs (sections b))
+             (syms (symbols b secs))
+             (rows (line-rows (sec-bytes b secs ".debug_line")))
+             (mac (line-of src "(def-lams)"))
+             (vr (if (null dd) nil (run (list dd "--verify" bin)))))
+        (fx+ (fx+ (fx+ (check-row syms rows "build.lambdas" "lam.aln" mac)
+                       (check-row syms rows "build.lambdas.lambda0" "lam.aln" mac))
+                  (fx+ (check-row syms rows "f.lambdas.1.lambda2" "lam.aln" (line-of src "(def f.lambdas.1"))
+                       (check-row syms rows "tr.lambdas__xat_i64" "lam.aln" (line-of src "(def (tr.lambdas"))))
+             (fx+ (fx+ (check-row syms rows "a.b.c.lambda1" "lam.aln" (line-of src "(def a.b.c (x)"))
+                       (check-row syms rows "a.b.c.lambda7" "lam.aln" (line-of src "(def a.b.c.lambda7")))
+                  (if (null dd)
+                    (progn (print "[SKIP] llvm-dwarfdump --verify (lambda-name program): llvm-dwarfdump not found") 0)
+                    (check "llvm-dwarfdump --verify: no errors in the lambda-name program" (fx= (car vr) 0) (cdr vr)))))))))
+
 ;; Compile `src-path` with and without -g, run both and check the -g image and the unsupported modes.
 (def run-checks ((cli str) (work str) (src-path str) (src str)) -> i64 (!io !fs !exec)
   (let* ((plain-p (sh/path-join work "plain"))
@@ -1183,7 +1242,7 @@
                             (fx+ (fx+ (check-ffi-gdb cli work) (check-repro cli work src))
                                  (fx+ (fx+ (check-modes cli src-path) (check-dwarfdump work))
                                       (fx+ (fx+ (check-m1 cli work) (check-review cli work))
-                                           (fx+ (check-tail cli work) (check-eq-dir cli work src)))))))))))))
+                                           (fx+ (check-tail cli work) (fx+ (check-lam cli work) (check-eq-dir cli work src))))))))))))))
 
 ;; Entry point: write the program to the work directory and run every check; exit status 1 on any failure.
 (def xa-cli-main () (!io !fs !exec)
