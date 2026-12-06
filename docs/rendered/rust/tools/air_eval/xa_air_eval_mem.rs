@@ -2978,7 +2978,7 @@ pub fn xaire_packed_rt_spec(rname: String) -> Val {
         "rt_b_strbuf_len" => {
             cons(1, strbuf_len)
         }
-        "rt_b_strbuf_to_str" => {
+        "rt_b_strbuf_to_str" | "rt_fbip_strbuf_to_str" => {
             cons(1, strbuf_to_str)
         }
         "rt_b_strbuf_push_byte" | "rt_fbip_strbuf_push_byte" => {

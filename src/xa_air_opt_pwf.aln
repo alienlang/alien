@@ -11,8 +11,14 @@
 ;;; The proofs come from a forward walk in reverse post-order over the final AIR-L CFG. A proof is established only
 ;;; on the in-place edge of a recognized update site and survives only an allowlist of instructions that cannot
 ;;; call, allocate, collect, or touch the thread context; every other instruction drops all proofs, and so does
-;;; entry into the function entry, a cycle header (including the ACR preemption poll headers), an exception handler,
-;;; or a block reached by any transfer other than `jump`/`br`.
+;;; entry into the function entry, an exception handler, or a block reached by any transfer other than `jump`/`br`.
+;;; Loops take two walks. The first treats every cycle header as a barrier, so each proof it leaves on a back edge
+;;; was established inside the loop after the header and holds whatever the header knew. The second walk joins those
+;;; back-edge proofs with the header's entry edges, always through a flag parameter (never an unconditional proof),
+;;; so a push loop tests one loop-carried flag instead of its sandbox, subtag and ownership checks. Flag names are
+;;; memoized per join, so a first-walk flag named on a back edge is the second walk's flag of the same join. The
+;;; header records its flags (`pwf-carry`), and xa-air-pwf-uncarry-fn zeroes them on every in-edge when the ACR pass
+;;; puts a preemption poll (a GC safepoint) at the header.
 
 ;; Container kind of an inline FBIP slow-path routine (the cold callee of a fused update site), else nil.
 (def xa-air-pwf-rt-kind (rtn)
@@ -362,12 +368,17 @@
         (xa-air-pwf-any-probe-p blocks (fx+ b 1) nb)))))
 
 ;; Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
-;; ever added on edges, so the walk can stop there).
+;; ever added on edges, so the walk can stop there), and an allowlisted one drops any proof of the name it defines.
 (def xa-air-pwf-xfer (insts i n st)
   (cond
     ((fx>= i n) st)
-    ((xa-air-pwf-safe-inst-p (xa-air-v-inst-at insts i)) (xa-air-pwf-xfer insts (fx+ i 1) n st))
+    ((xa-air-pwf-safe-inst-p (xa-air-v-inst-at insts i))
+     (xa-air-pwf-xfer insts (fx+ i 1) n (xa-air-pwf-kill st (xa-air-pwf-dst (xa-air-v-inst-at insts i)))))
     (t (map))))
+
+;; Proofs `st` without any proof of the SSA name `k` (a name being bound anew).
+(def xa-air-pwf-kill (st k)
+  (if (and (not (null k)) (has st k)) (del st k) st))
 
 ;; Proofs on the in-edge `(pred arm args)`: the predecessor's exit proofs, plus the site container proven of its kind
 ;; on the in-place (true) arm of a site's probe block.
@@ -434,47 +445,61 @@
 (def xa-air-pwf-ekey (p arm)
   (cat (str p) (cat ":" (str arm))))
 
-;; Fresh name `pfx<n>` unused by the function's value table and block index; `fl` is `(n flags valtbl blkidx)`.
+;; Fresh name `pfx<n>` unused by the function's value table and block index; `fl` is `(n flags valtbl blkidx memo)`.
 ;; Returns `(name . fl)`.
 (def xa-air-pwf-fresh (pfx fl)
   (let ((nm (cat pfx (str (nth 0 fl))))
-        (fl1 (list (fx+ (nth 0 fl) 1) (nth 1 fl) (nth 2 fl) (nth 3 fl))))
+        (fl1 (cons (fx+ (nth 0 fl) 1) (cdr fl))))
     (if (or (not (null (get (nth 2 fl) nm))) (not (null (get (nth 3 fl) nm))))
       (xa-air-pwf-fresh pfx fl1)
       (cons nm fl1))))
 
+;; Mode `mode` of a join value at a cycle header (`hdr`), where every proof becomes a flag: `(yes kind)` turns into
+;; `(flag kind)`, so xa-air-pwf-uncarry-fn can always revoke it.
+(def xa-air-pwf-hdr-mode (mode hdr)
+  (if (and hdr (pairp mode) (eq (car mode) 'yes)) (list 'flag (nth 1 mode)) mode))
+
 ;; Proofs of the parameters `params` (from index `j`) of join `b` added to `st`, creating flags as needed: `(st . fl)`.
-(def xa-air-pwf-join-params (b params j es sts st fl)
+;; A parameter without a proof on every edge loses any proof of its name (it is bound anew here).
+(def xa-air-pwf-join-params (b params j es sts st fl hdr)
   (if (null params)
     (cons st fl)
     (let* ((q (car params))
-           (mode (if (equal (str (xa-air-v-param-type q)) "val") (xa-air-pwf-param-mode es sts j nil t nil) nil)))
+           (mode (if (equal (str (xa-air-v-param-type q)) "val")
+                   (xa-air-pwf-hdr-mode (xa-air-pwf-param-mode es sts j nil t nil) hdr)
+                   nil)))
       (cond
-        ((null mode) (xa-air-pwf-join-params b (cdr params) (fx+ j 1) es sts st fl))
+        ((null mode)
+         (xa-air-pwf-join-params b (cdr params) (fx+ j 1) es sts (xa-air-pwf-kill st (xa-air-v-param-name q)) fl hdr))
         ((eq (car mode) 'yes)
-         (xa-air-pwf-join-params b (cdr params) (fx+ j 1) es sts (put st (xa-air-v-param-name q) (cons (nth 1 mode) t)) fl))
+         (xa-air-pwf-join-params b (cdr params) (fx+ j 1) es sts (put st (xa-air-v-param-name q) (cons (nth 1 mode) t)) fl
+           hdr))
         (t
          (let ((nf (xa-air-pwf-new-flag b j mode es sts fl)))
            (xa-air-pwf-join-params b (cdr params) (fx+ j 1) es sts
-             (put st (xa-air-v-param-name q) (cons (nth 1 mode) (car nf))) (cdr nf))))))))
+             (put st (xa-air-v-param-name q) (cons (nth 1 mode) (car nf))) (cdr nf) hdr)))))))
 
-;; New flag for join value `j` (parameter index or SSA name) of block `b` in mode `mode`: `(name . fl)`.
+;; New flag for join value `j` (parameter index or SSA name) of block `b` in mode `mode`: `(name . fl)`. The name is
+;; memoized by block and join value, so both walks name the flag of one join alike.
 (def xa-air-pwf-new-flag (b j mode es sts fl)
-  (let* ((nr (xa-air-pwf-fresh "pwf_" fl))
+  (let* ((key (cat (str b) (if (stringp j) (cat " v" j) (cat " p" (str j)))))
+         (old (get (nth 4 fl) key))
+         (nr (if (null old) (xa-air-pwf-fresh "pwf_" fl) (cons old fl)))
          (fl1 (cdr nr))
          (rec (list (car nr) b (nth 1 mode) (xa-air-pwf-flag-args es sts j (nth 1 mode) nil))))
-    (cons (car nr) (list (nth 0 fl1) (cons rec (nth 1 fl1)) (nth 2 fl1) (nth 3 fl1)))))
+    (cons (car nr) (list (nth 0 fl1) (cons rec (nth 1 fl1)) (nth 2 fl1) (nth 3 fl1) (put (nth 4 fl1) key (car nr))))))
 
-;; Proofs of the values `ks` that reach join `b` unchanged but with differing proofs on its edges, added to `st`: a
-;; value proven or flagged with one kind on some edges gets a fresh flag. Returns `(st . fl)`.
-(def xa-air-pwf-join-vals (b ks es sts st fl)
+;; Proofs of the values `ks` that reach join `b` unchanged but with differing proofs on its edges (any proof at a
+;; cycle header `hdr`), added to `st`: a value proven or flagged with one kind on some edges gets a fresh flag.
+;; Returns `(st . fl)`.
+(def xa-air-pwf-join-vals (b ks es sts st fl hdr)
   (if (null ks)
     (cons st fl)
-    (let ((mode (xa-air-pwf-param-mode es sts (car ks) nil t nil)))
+    (let ((mode (xa-air-pwf-hdr-mode (xa-air-pwf-param-mode es sts (car ks) nil t nil) hdr)))
       (if (and (pairp mode) (eq (car mode) 'flag))
         (let ((nf (xa-air-pwf-new-flag b (car ks) mode es sts fl)))
-          (xa-air-pwf-join-vals b (cdr ks) es sts (put st (car ks) (cons (nth 1 mode) (car nf))) (cdr nf)))
-        (xa-air-pwf-join-vals b (cdr ks) es sts st fl)))))
+          (xa-air-pwf-join-vals b (cdr ks) es sts (put st (car ks) (cons (nth 1 mode) (car nf))) (cdr nf) hdr))
+        (xa-air-pwf-join-vals b (cdr ks) es sts st fl hdr)))))
 
 ;; Keys of the edge states `sts` missing from `base` (the values whose proofs differ between the edges).
 (def xa-air-pwf-cand-keys (sts base acc)
@@ -491,13 +516,59 @@
 
 ;; Entry proofs of the non-barrier join `b` (in-edges `es`) and the flags it creates: `(st . fl)`. A value proven
 ;; identically on every edge keeps its proof; one proven or flagged on only some edges, and every container
-;; parameter with a proof on some edge, gets a flag instead.
-(def xa-air-pwf-join (b params es exits wsite fl)
+;; parameter with a proof on some edge, gets a flag instead. At a cycle header (`hdr`, the second walk's dominance
+;; data) every proof is a flag, since a back edge's state is the first walk's exit state of its source block, and only
+;; a value defined in a block that strictly dominates `b` keeps one: a parameter of `b` is bound anew by each edge and
+;; a value defined inside the cycle is defined anew on each trip, so their back-edge proofs describe stale values.
+(def xa-air-pwf-join (b params es exits wsite fl hdr)
   (let* ((sts (xa-air-pwf-edge-sts es exits wsite nil))
          (st0 (car sts))
-         (base (xa-air-pwf-meet-keys (map-keys st0) st0 (cdr sts) (map)))
-         (vr (xa-air-pwf-join-vals b (map-keys (xa-air-pwf-cand-keys sts base (map))) es sts base fl)))
-    (xa-air-pwf-join-params b params 0 es sts (car vr) (cdr vr))))
+         (base (if hdr (map) (xa-air-pwf-meet-keys (map-keys st0) st0 (cdr sts) (map))))
+         (ks (map-keys (xa-air-pwf-cand-keys sts base (map))))
+         (vr (xa-air-pwf-join-vals b (if hdr (xa-air-pwf-outer-keys ks b hdr nil) ks) es sts base fl hdr)))
+    (xa-air-pwf-join-params b params 0 es sts (car vr) (cdr vr) hdr)))
+
+;; The names of `ks` defined in a block that strictly dominates block `b` (`dom` = `(def-blocks . idom)`), consed onto
+;; `acc`.
+(def xa-air-pwf-outer-keys (ks b dom acc)
+  (cond
+    ((null ks) acc)
+    ((let ((db (get (car dom) (car ks)))) (and (not (null db)) (not (fx= db b)) (xa-air-v-dom-p db b (cdr dom))))
+     (xa-air-pwf-outer-keys (cdr ks) b dom (cons (car ks) acc)))
+    (t (xa-air-pwf-outer-keys (cdr ks) b dom acc))))
+
+;; Map from every SSA name of the blocks `b..nb-1` (block parameters and instruction destinations) to its block.
+(def xa-air-pwf-def-blks (blocks b nb m)
+  (if (fx>= b nb)
+    m
+    (let ((blk (vec-ref blocks b)))
+      (xa-air-pwf-def-blks blocks (fx+ b 1) nb
+        (xa-air-pwf-def-insts (xa-air-blk-insts blk) 0 b (xa-air-pwf-def-params (xa-air-blk-params blk) b m))))))
+
+;; Map `m` with each parameter name of `ps` mapped to block `b`.
+(def xa-air-pwf-def-params (ps b m)
+  (if (null ps) m (xa-air-pwf-def-params (cdr ps) b (put m (xa-air-v-param-name (car ps)) b))))
+
+;; Map `m` with the destination of each instruction of `insts` (from index `i`) mapped to block `b`.
+(def xa-air-pwf-def-insts (insts i b m)
+  (if (fx>= i (xa-air-v-ninsts insts))
+    m
+    (let ((d (xa-air-pwf-dst (xa-air-v-inst-at insts i))))
+      (xa-air-pwf-def-insts insts (fx+ i 1) b (if (null d) m (put m d b))))))
+
+;; Map from block index to the list of its predecessor blocks, from the in-edge map `preds` over the blocks `ks`.
+(def xa-air-pwf-pred-blks (ks preds m)
+  (if (null ks) m (xa-air-pwf-pred-blks (cdr ks) preds (put m (car ks) (xa-air-pwf-edge-srcs (get preds (car ks)) nil)))))
+
+;; Source blocks of the in-edges `es`, consed onto `acc`.
+(def xa-air-pwf-edge-srcs (es acc)
+  (if (null es) acc (xa-air-pwf-edge-srcs (cdr es) (cons (nth 0 (car es)) acc))))
+
+;; Dominance data of the second walk: `(def-blocks . idom)` over the reverse post-order `rr` (`(rpo . ranks)`).
+(def xa-air-pwf-dom-info (rr blocks nb preds)
+  (cons (xa-air-pwf-def-blks blocks 0 nb (map))
+        (xa-air-v-compute-idom-loop (car rr) (xa-air-pwf-pred-blks (map-keys preds) preds (map)) (put (map) 0 0)
+          (xa-air-opt-rn-map (car rr) (cdr rr)))))
 
 ;; True when some in-edge of `es` comes from a block that is unreachable or not strictly earlier in reverse
 ;; post-order than the block of rank `rb` (a retreating edge into a cycle header).
@@ -507,27 +578,47 @@
     ((let ((rp (xa-air-opt-rn-get rn (nth 0 (car es))))) (or (null rp) (null rb) (fx>= rp rb))) t)
     (t (xa-air-pwf-retreat-p (cdr es) rb rn))))
 
-;; Barrier blocks start with no proofs: the entry, exception handlers, targets of unmodelled transfers and cycle
-;; headers (where the ACR preemption pass later inserts its GC-safepoint poll).
+;; True when some in-edge of `es` comes from a block with no reverse post-order rank (unreachable from the entry).
+(def xa-air-pwf-unreach-p (es rn)
+  (cond
+    ((null es) nil)
+    ((null (xa-air-opt-rn-get rn (nth 0 (car es)))) t)
+    (t (xa-air-pwf-unreach-p (cdr es) rn))))
+
+;; Barrier blocks start with no proofs: the entry, exception handlers, targets of unmodelled transfers and blocks
+;; with an unreachable predecessor (cycle headers only in the first walk, see xa-air-pwf-walk).
 (def xa-air-pwf-barrier-p (b blk es irr rn)
   (or (fx= b 0) (null es) (has irr b)
       (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
-      (xa-air-pwf-retreat-p es (xa-air-opt-rn-get rn b) rn)))
+      (xa-air-pwf-unreach-p es rn)))
 
-;; Forward proof walk over the blocks of `rpo` (reverse post-order): `(exits . fl)`, `exits` mapping each walked
-;; block to the proofs at the end of its instructions.
-(def xa-air-pwf-walk (rpo blocks preds irr rn wsite exits fl)
+;; True when the second walk may carry proofs into cycle header `blk`: at most 6 parameters. A flag is one more value
+;; live around the whole loop, and in a loop that already carries more (bench/tsdb's 13-parameter Gorilla encoder,
+;; whose appends run only every few iterations) the extra spill cost more than the skipped checks saved.
+(def xa-air-pwf-carry-ok-p (blk)
+  (fx<= (xa-list-len (xa-air-blk-params blk)) 6))
+
+;; Forward proof walk over the blocks of `rpo` (reverse post-order): `(exits fl hdrs)`, `exits` mapping each walked
+;; block to the proofs at the end of its instructions and `hdrs` the cycle headers that may carry proofs. The first
+;; walk (`pass2` nil) starts every cycle header empty; the second (`pass2` its dominance data, see
+;; xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p), with the first walk's exits seeded into `exits`
+;; (every block's own entry is rewritten before a later block reads it, so only back edges see a seeded state).
+(def xa-air-pwf-walk (rpo blocks preds irr rn wsite exits fl pass2 hdrs)
   (if (null rpo)
-    (cons exits fl)
+    (list exits fl hdrs)
     (let* ((b (car rpo))
            (blk (vec-ref blocks b))
            (es (get preds b))
-           (jr (if (xa-air-pwf-barrier-p b blk es irr rn)
+           (hard (xa-air-pwf-barrier-p b blk es irr rn))
+           (cyc (and (not hard) (xa-air-pwf-retreat-p es (xa-air-opt-rn-get rn b) rn)))
+           (carry (and cyc (xa-air-pwf-carry-ok-p blk)))
+           (jr (if (or hard (and cyc (not (and pass2 carry))))
                  (cons (map) fl)
-                 (xa-air-pwf-join b (xa-air-blk-params blk) es exits wsite fl)))
+                 (xa-air-pwf-join b (xa-air-blk-params blk) es exits wsite fl (if cyc pass2 nil))))
            (insts (xa-air-blk-insts blk))
            (st (xa-air-pwf-xfer insts 0 (xa-air-v-ninsts insts) (car jr))))
-      (xa-air-pwf-walk (cdr rpo) blocks preds irr rn wsite (put exits b st) (cdr jr)))))
+      (xa-air-pwf-walk (cdr rpo) blocks preds irr rn wsite (put exits b st) (cdr jr) pass2
+        (if carry (put hdrs b t) hdrs)))))
 
 ;; Rewrite decisions `(site . proof)` of the sites whose container is proven of the site's kind at the end of their
 ;; check block H: proof t (H's checks are redundant) or the flag that proves it.
@@ -601,8 +692,10 @@
       (list 'blk-ref (xa-air-v-op-arg1 ref)
         (xa-append-fast (xa-air-v-op-arg2 ref) (xa-air-pwf-rec-args recs (xa-air-pwf-ekey p arm) nil))))))
 
-;; Block `p` with flag arguments on its `jump`/`br` edges and flag parameters for its own needed flags.
-(def xa-air-pwf-rw-block (blk p blkidx bflags)
+;; Block `p` with flag arguments on its `jump`/`br` edges and flag parameters for its own needed flags. A cycle
+;; header of the second walk (`hdrs`) also names each of its flags in a `pwfc-<flag>` attribute for
+;; xa-air-pwf-uncarry-fn.
+(def xa-air-pwf-rw-block (blk p blkidx bflags hdrs)
   (let* ((term (xa-air-blk-term blk))
          (targs (if (null term) nil (xa-air-term-args term)))
          (top (if (null term) "" (str (xa-air-term-op term))))
@@ -620,18 +713,22 @@
       blk
       (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) params (xa-air-blk-insts blk)
         (if reg-p (xa-air-mk-term (xa-air-term-op term) nargs (xa-air-term-src term) (xa-air-term-attrs term)) term)
-        (xa-air-blk-attrs blk)))))
+        (if (has hdrs p) (xa-air-pwf-carry-attrs recs (xa-air-blk-attrs blk)) (xa-air-blk-attrs blk))))))
+
+;; Block attributes `attrs` with a `pwfc-<flag>` entry for each flag record of `recs`.
+(def xa-air-pwf-carry-attrs (recs attrs)
+  (if (null recs) attrs (xa-air-pwf-carry-attrs (cdr recs) (cons (cat "pwfc-" (nth 0 (car recs))) attrs))))
 
 ;; i64 flag parameters of the records `recs`.
 (def xa-air-pwf-flag-params (recs acc)
   (if (null recs) (reverse acc) (xa-air-pwf-flag-params (cdr recs) (cons (list (nth 0 (car recs)) "i64" nil) acc))))
 
 ;; Rewrite the blocks `b..nb-1` (`xa-air-pwf-rw-block`) into a list.
-(def xa-air-pwf-rw-blocks (blocks b nb blkidx bflags acc)
+(def xa-air-pwf-rw-blocks (blocks b nb blkidx bflags hdrs acc)
   (if (fx>= b nb)
     (reverse acc)
-    (xa-air-pwf-rw-blocks blocks (fx+ b 1) nb blkidx bflags
-      (cons (xa-air-pwf-rw-block (vec-ref blocks b) b blkidx bflags) acc))))
+    (xa-air-pwf-rw-blocks blocks (fx+ b 1) nb blkidx bflags hdrs
+      (cons (xa-air-pwf-rw-block (vec-ref blocks b) b blkidx bflags hdrs) acc))))
 
 ;; Instructions `i..n-1` of `insts` followed by the list `tail`, as a vector.
 (def xa-air-pwf-take (insts i n tail acc)
@@ -699,7 +796,39 @@
     (let ((nbk (get hmap i)))
       (xa-air-pwf-assemble bv (fx+ i 1) nb hmap extra (cons (if (null nbk) (vec-ref bv i) nbk) acc)))))
 
-;; Run the pass on a function that has at least one ownership probe: sites, proof walk, decisions, needed flags and
+;; Both proof walks: the first with cycle headers as barriers, then, when it met a cycle header that may carry proofs,
+;; the second seeded with the first walk's exits and flag-name memo (its own flag records start empty) and given the
+;; dominance data its header joins need. Returns `(exits fl hdrs)`.
+(def xa-air-pwf-walks (rr blocks preds irr wsite fl0)
+  (let ((w1 (xa-air-pwf-walk (car rr) blocks preds irr (cdr rr) wsite (map) fl0 nil (map))))
+    (if (fx= (map-len (nth 2 w1)) 0)
+      w1
+      (let ((fl1 (nth 1 w1)))
+        (xa-air-pwf-walk (car rr) blocks preds irr (cdr rr) wsite (nth 0 w1)
+          (list (nth 0 fl1) nil (nth 2 fl1) (nth 3 fl1) (nth 4 fl1))
+          (xa-air-pwf-dom-info rr blocks (vec-len blocks) preds) (map))))))
+
+;; Flag records `recs` with every forwarded incoming flag that no record of `names` defines replaced by 0 (a
+;; first-walk flag that the second walk did not recreate; a 0 always runs the checks).
+(def xa-air-pwf-sanitize (recs names acc)
+  (if (null recs)
+    (reverse acc)
+    (let ((r (car recs)))
+      (xa-air-pwf-sanitize (cdr recs) names
+        (cons (list (nth 0 r) (nth 1 r) (nth 2 r) (xa-air-pwf-sanitize-args (nth 3 r) names nil)) acc)))))
+
+;; Edge arguments `args` of one flag record with undefined incoming flags replaced by 0.
+(def xa-air-pwf-sanitize-args (args names acc)
+  (if (null args)
+    (reverse acc)
+    (let ((o (cdr (car args))))
+      (xa-air-pwf-sanitize-args (cdr args) names
+        (cons (if (and (eq (xa-air-v-op-tag o) 'var) (not (has names (xa-air-v-op-arg1 o))))
+                (cons (car (car args)) (list 'imm-i 0))
+                (car args))
+              acc)))))
+
+;; Run the pass on a function that has at least one ownership probe: sites, proof walks, decisions, needed flags and
 ;; the rewrite (followed by the CFG cleanup when a proof made a site's checks unreachable).
 (def xa-air-pwf-run (fn blocks nb)
   (let* ((blkidx (xa-air-fn-blkidx fn))
@@ -711,14 +840,17 @@
          (rr (if (null sites) nil (xa-air-opt-blks-rpo blocks blkidx)))
          (wr (if (null sites)
                nil
-               (xa-air-pwf-walk (car rr) blocks preds (cdr cfg) (cdr rr) (xa-air-pwf-wsite sites (map)) (map)
-                 (list 0 nil (xa-air-fn-valtbl fn) blkidx))))
-         (decs (if (null wr) nil (xa-air-pwf-decide sites (car wr) nil))))
+               (xa-air-pwf-walks rr blocks preds (cdr cfg) (xa-air-pwf-wsite sites (map))
+                 (list 0 nil (xa-air-fn-valtbl fn) blkidx (map)))))
+         (decs (if (null wr) nil (xa-air-pwf-decide sites (nth 0 wr) nil))))
     (if (null decs)
       fn
-      (let* ((fl (cdr wr))
-             (need (xa-air-pwf-need (xa-air-pwf-dec-flags decs nil) (xa-air-pwf-flag-map (nth 1 fl) (map)) (map)))
-             (bv (xa-air-list-to-vec (xa-air-pwf-rw-blocks blocks 0 nb blkidx (xa-air-pwf-bflags (nth 1 fl) need (map)) nil)))
+      (let* ((fl (nth 1 wr))
+             (fm (xa-air-pwf-flag-map (nth 1 fl) (map)))
+             (recs (xa-air-pwf-sanitize (nth 1 fl) fm nil))
+             (need (xa-air-pwf-need (xa-air-pwf-dec-flags decs nil) (xa-air-pwf-flag-map recs (map)) (map)))
+             (bv (xa-air-list-to-vec
+                   (xa-air-pwf-rw-blocks blocks 0 nb blkidx (xa-air-pwf-bflags recs need (map)) (nth 2 wr) nil)))
              (sr (xa-air-pwf-rw-sites decs bv uses fl (map) nil nb))
              (fn1 (xa-air-opt-rebuild-fn fn (xa-air-pwf-assemble bv 0 nb (nth 1 sr) (nth 2 sr) nil))))
         (if (xa-air-pwf-any-elim-p decs) (xa-air-opt-l-cfg-dce fn1) fn1)))))
@@ -731,10 +863,464 @@
     (t (xa-air-pwf-any-elim-p (cdr decs)))))
 
 ;; Thread writable-container proofs between the chained inline FBIP updates of AIR-L function `fn` (see the module
-;; header). A function without an ownership probe is returned unchanged after one cheap scan.
+;; header). A function without an ownership probe is returned unchanged after one cheap scan. When the entry block
+;; heads a loop (a self tail call whose parameter guards all folded away), the walks run on a copy with a fresh
+;; parameter-passing entry block in front (xa-air-opt-licm-entry-pre), so the old entry can take flag parameters;
+;; the copy is kept only when the pass rewrote something.
 (def xa-air-opt-pwf-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (if (vecp blocks) (vec-len blocks) 0)))
-    (if (or (fx< nb 4) (not (xa-air-pwf-any-probe-p blocks 0 nb)))
+    (cond
+      ((or (fx< nb 4) (not (xa-air-pwf-any-probe-p blocks 0 nb))) fn)
+      ((not (xa-air-pwf-entry-loop-p blocks 0 nb (xa-air-blk-name (vec-ref blocks 0)))) (xa-air-pwf-run fn blocks nb))
+      (t
+       (let* ((fn1 (xa-air-opt-rebuild-fn fn
+                     (xa-air-list-to-vec
+                       (xa-air-opt-licm-entry-pre (xa-air-opt-licm-vec-to-list blocks (fx- nb 1) nil) nil
+                         (xa-air-fn-blkidx fn) (xa-air-fn-valtbl fn)))))
+              (b1 (xa-air-fn-blocks fn1))
+              (fn2 (xa-air-pwf-run fn1 b1 (vec-len b1))))
+         (if (eq fn2 fn1) fn fn2))))))
+
+;; True when the terminator of some block of `b..nb-1` names the entry block `ename` (a loop through the entry).
+(def xa-air-pwf-entry-loop-p (blocks b nb ename)
+  (cond
+    ((fx>= b nb) nil)
+    ((let ((term (xa-air-blk-term (vec-ref blocks b))))
+       (and (not (null term)) (xa-air-pwf-names-blk-p (xa-air-term-args term) ename)))
+     t)
+    (t (xa-air-pwf-entry-loop-p blocks (fx+ b 1) nb ename))))
+
+;; True when some `blk-ref` operand of `ops` names the block `bname`.
+(def xa-air-pwf-names-blk-p (ops bname)
+  (cond
+    ((null ops) nil)
+    ((and (pairp (car ops)) (eq (xa-air-v-op-tag (car ops)) 'blk-ref) (equal (xa-air-v-op-arg1 (car ops)) bname)) t)
+    (t (xa-air-pwf-names-blk-p (cdr ops) bname))))
+
+;; `(cm . dead)` over the blocks `b..nb-1`: `cm` maps each block name with `pwfc-` flags to the set of their parameter
+;; indices, `dead` is the set of those flag names.
+(def xa-air-pwf-carry-map (blocks b nb cm dead)
+  (if (fx>= b nb)
+    (cons cm dead)
+    (let* ((blk (vec-ref blocks b))
+           (names (xa-air-pwf-carry-names (xa-air-blk-attrs blk) (map))))
+      (if (fx= (map-len names) 0)
+        (xa-air-pwf-carry-map blocks (fx+ b 1) nb cm dead)
+        (xa-air-pwf-carry-map blocks (fx+ b 1) nb
+          (put cm (xa-air-blk-name blk) (xa-air-pwf-carry-idx (xa-air-blk-params blk) 0 names (map)))
+          (xa-air-pwf-carry-add (map-keys names) dead))))))
+
+;; Set `dead` with the names of `ns` added.
+(def xa-air-pwf-carry-add (ns dead)
+  (if (null ns) dead (xa-air-pwf-carry-add (cdr ns) (put dead (car ns) t))))
+
+;; Set of the flag names that the `pwfc-` attributes of `attrs` name.
+(def xa-air-pwf-carry-names (attrs acc)
+  (cond
+    ((null attrs) acc)
+    ((and (stringp (car attrs)) (string-eq-at (car attrs) 0 "pwfc-"))
+     (xa-air-pwf-carry-names (cdr attrs) (put acc (sub (car attrs) 5 (len (car attrs))) t)))
+    (t (xa-air-pwf-carry-names (cdr attrs) acc))))
+
+;; Set of the indices (from `j`) of the parameters of `params` named in `names`.
+(def xa-air-pwf-carry-idx (params j names acc)
+  (if (null params)
+    acc
+    (xa-air-pwf-carry-idx (cdr params) (fx+ j 1) names
+      (if (has names (xa-air-v-param-name (car params))) (put acc j t) acc))))
+
+;; The elements of `xs` (from index `j`) whose indices are not in the set `ix`.
+(def xa-air-pwf-drop-idx (xs j ix acc)
+  (if (null xs)
+    (reverse acc)
+    (xa-air-pwf-drop-idx (cdr xs) (fx+ j 1) ix (if (has ix j) acc (cons (car xs) acc)))))
+
+;; Terminator operands `targs` with the flag arguments of every edge into a flagged header (`cm`) dropped.
+(def xa-air-pwf-uncarry-targs (targs cm acc)
+  (if (null targs)
+    (reverse acc)
+    (let* ((o (car targs))
+           (ix (if (and (pairp o) (eq (xa-air-v-op-tag o) 'blk-ref)) (get cm (xa-air-v-op-arg1 o)) nil)))
+      (xa-air-pwf-uncarry-targs (cdr targs) cm
+        (cons (if (null ix) o (list 'blk-ref (xa-air-v-op-arg1 o) (xa-air-pwf-drop-idx (xa-air-v-op-arg2 o) 0 ix nil)))
+              acc)))))
+
+;; Instructions of a block whose terminator `br c T F` tests `c = (l.eq 0 0)`, a revoked flag's site test: the
+;; test's definition dropped when it is `c`'s only use, else unchanged (`(insts . jump-p)`).
+(def xa-air-pwf-uncarry-test (insts term uses)
+  (let* ((n (xa-air-v-ninsts insts))
+         (last (if (fx> n 0) (xa-air-v-inst-at insts (fx- n 1)) nil))
+         (targs (if (null term) nil (xa-air-term-args term)))
+         (c (if (and (not (null term)) (equal (str (xa-air-term-op term)) "br") (fx= (xa-list-len targs) 3))
+              (xa-air-pwf-var (car targs))
+              nil))
+         (largs (if (null last) nil (xa-air-inst-args last))))
+    (if (and (not (null c)) (equal (xa-air-pwf-dst last) c) (equal (xa-air-pwf-op last) "l.eq") (equal (get uses c) 1)
+             (fx= (xa-list-len largs) 2) (xa-air-pwf-imm-p (nth 0 largs) 0) (xa-air-pwf-imm-p (nth 1 largs) 0))
+      (cons (xa-air-pwf-take insts 0 (fx- n 1) nil nil) t)
+      (cons insts nil))))
+
+;; The blocks `b..nb-1` of `bv` (flag substitution already applied) without the flag parameters of the headers in
+;; `cm`, without their in-edge flag arguments, and with each site test on a revoked flag folded to a jump to its
+;; check block, as a list.
+(def xa-air-pwf-uncarry-blocks (bv b nb cm uses acc)
+  (if (fx>= b nb)
+    (reverse acc)
+    (let* ((blk (vec-ref bv b))
+           (term (xa-air-blk-term blk))
+           (ix (get cm (xa-air-blk-name blk)))
+           (tr (xa-air-pwf-uncarry-test (xa-air-blk-insts blk) term uses))
+           (nterm (cond
+                    ((null term) term)
+                    ((cdr tr) (xa-air-mk-term "jump" (list (nth 1 (xa-air-term-args term))) (xa-air-term-src term) nil))
+                    (t (xa-air-mk-term (xa-air-term-op term) (xa-air-pwf-uncarry-targs (xa-air-term-args term) cm nil)
+                         (xa-air-term-src term) (xa-air-term-attrs term))))))
+      (xa-air-pwf-uncarry-blocks bv (fx+ b 1) nb cm uses
+        (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk)
+                (if (null ix) (xa-air-blk-params blk) (xa-air-pwf-drop-idx (xa-air-blk-params blk) 0 ix nil))
+                (car tr) nterm (xa-air-blk-attrs blk))
+              acc)))))
+
+;; Substitution map that replaces each flag name of `ns` by the immediate 0.
+(def xa-air-pwf-zero-subst (ns m)
+  (if (null ns) m (xa-air-pwf-zero-subst (cdr ns) (put m (car ns) (list 'imm-i 0)))))
+
+;; Revoke every loop-carried writable flag of AIR-L function `fn`: the `pwfc-` flag parameters of each cycle header
+;; are removed with their edge arguments, every use becomes 0 and each site test on one jumps to its full checks,
+;; which then run on every iteration. The ACR pass calls this before it puts a preemption poll, a GC safepoint that
+;; may move or retire a container, at every cycle header.
+(def xa-air-pwf-uncarry-fn (fn)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (nb (if (vecp blocks) (vec-len blocks) 0))
+         (cd (xa-air-pwf-carry-map blocks 0 nb (map) (map))))
+    (if (fx= (map-len (car cd)) 0)
       fn
-      (xa-air-pwf-run fn blocks nb))))
+      (let* ((bv (xa-air-opt-apply-subst-blks blocks 0 nb (xa-air-pwf-zero-subst (map-keys (cdr cd)) (map)) nil))
+             (uses (xa-air-pwf-uses bv 0 nb (map))))
+        (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-air-pwf-uncarry-blocks bv 0 nb (car cd) uses nil)))))))
+
+;;; ----------------------------------------------------------------------------
+;;; Consumed-builder freeze sites (AIR-H, checked on entry to xa-air-h2l-fn-with-data)
+;;; ----------------------------------------------------------------------------
+;;; AIR lowering calls `rt_fbip_strbuf_to_str`, which retags a builder's block as the result string in place, for a
+;;; (strbuf-to-str b) whose `b` is uniquely owned. `strbuf-to-str` only borrows its builder, though, so `b` may still
+;;; be read after the call. A site keeps the in-place call only when no value that may hold its builder escapes
+;;; through another kind of use or is live after the call. The class of such values is closed over checks,
+;;; refinements, copies, selects, the builder routines (an append may return its builder) and block arguments; a use
+;;; reachable from the call counts unless the path first re-enters the block that defines the value, which a loop
+;;; does before it builds the next builder. Every other site calls the copying `rt_b_strbuf_to_str`.
+
+;; True when AIR-H instruction `ins` is a freeze site (a call of `rt_fbip_strbuf_to_str` on one variable).
+(def xa-air-sbf-site-p (ins)
+  (let ((args (xa-air-inst-args ins)))
+    (and (equal (xa-air-pwf-op ins) "call.rt") (fx= (xa-list-len args) 2)
+         (equal (xa-air-v-callee-name args) "rt_fbip_strbuf_to_str")
+         (eq (xa-air-v-op-tag (nth 1 args)) 'var))))
+
+;; True when some instruction of the blocks `b..nb-1` (from instruction `i` of block `b`) is a freeze site.
+(def xa-air-sbf-any-p (blocks b nb i)
+  (cond
+    ((fx>= b nb) nil)
+    ((fx>= i (xa-air-v-ninsts (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-sbf-any-p blocks (fx+ b 1) nb 0))
+    ((xa-air-sbf-site-p (xa-air-v-inst-at (xa-air-blk-insts (vec-ref blocks b)) i)) t)
+    (t (xa-air-sbf-any-p blocks b nb (fx+ i 1)))))
+
+;; Operands whose value instruction `ins` may return: the operand of a check, a refinement or a copy, both arms of a
+;; select, and the builder of a builder routine (an append or clear returns its builder when it reuses it in place;
+;; `strbuf-new` takes a capacity, not a builder, and always returns a fresh one).
+(def xa-air-sbf-alias-ops (ins)
+  (let* ((op (xa-air-pwf-op ins))
+         (args (xa-air-inst-args ins))
+         (rtn (if (and (equal op "call.rt") (pairp (cdr args))) (xa-air-v-callee-name args) nil)))
+    (cond
+      ((or (equal op "h.check") (equal op "h.refine") (equal op "l.copy")) args)
+      ((or (equal op "h.select") (equal op "l.select")) (cdr args))
+      ((and (not (null rtn)) (not (equal rtn "rt_b_strbuf_new")) (xa-word-strbuf-rt-p rtn)) (list (nth 1 args)))
+      (t nil))))
+
+;; True when the SSA name `m` is a variable operand of `ops` (at any depth).
+(def xa-air-sbf-names-p (m ops)
+  (xa-air-sbf-in-p m (xa-air-sbf-vars ops nil)))
+
+;; True when `m` is an element of the list `xs`.
+(def xa-air-sbf-in-p (m xs)
+  (cond ((null xs) nil) ((equal (car xs) m) t) (t (xa-air-sbf-in-p m (cdr xs)))))
+
+;; Key of parameter `j` of block `b` in the incoming-argument map.
+(def xa-air-sbf-pkey (b j)
+  (cat (str b) (cat " " (str j))))
+
+;; Map `m` with use record `u` added to the list of SSA name `n`.
+(def xa-air-sbf-add (m n u)
+  (let ((old (get m n)))
+    (put m n (cons u (if (null old) nil old)))))
+
+;; True when operand worklist `stk` contains a block reference at any depth.
+(def xa-air-sbf-blkref-p (stk)
+  (cond
+    ((null stk) nil)
+    ((not (pairp (car stk))) (xa-air-sbf-blkref-p (cdr stk)))
+    ((eq (car (car stk)) 'blk-ref) t)
+    (t (xa-air-sbf-blkref-p (xa-append-fast (car stk) (cdr stk))))))
+
+;; Use records `(b pos kind x)` of every `var` (at any depth) of operand worklist `stk` into map `m`.
+(def xa-air-sbf-use-stk (stk b pos kind x m)
+  (if (null stk)
+    m
+    (let ((o (car stk)))
+      (cond
+        ((not (pairp o)) (xa-air-sbf-use-stk (cdr stk) b pos kind x m))
+        ((and (eq (car o) 'var) (pairp (cdr o)))
+         (xa-air-sbf-use-stk (cdr stk) b pos kind x (xa-air-sbf-add m (nth 1 o) (list b pos kind x))))
+        (t (xa-air-sbf-use-stk (xa-append-fast o (cdr stk)) b pos kind x m))))))
+
+;; Variable names (at any depth) of operand worklist `stk`, consed onto `acc`.
+(def xa-air-sbf-vars (stk acc)
+  (if (null stk)
+    acc
+    (let ((o (car stk)))
+      (cond
+        ((not (pairp o)) (xa-air-sbf-vars (cdr stk) acc))
+        ((and (eq (car o) 'var) (pairp (cdr o))) (xa-air-sbf-vars (cdr stk) (cons (nth 1 o) acc)))
+        (t (xa-air-sbf-vars (xa-append-fast o (cdr stk)) acc))))))
+
+;; Scan state `(defs uses pin)` with the arguments `args` (from index `j`) of an edge into block index `tg`: each
+;; variable gets an 'arg use `(tg . j)` and joins the incoming list of that parameter.
+(def xa-air-sbf-arg-uses (args j tg b pos sc)
+  (if (null args)
+    sc
+    (let ((a (car args)))
+      (xa-air-sbf-arg-uses (cdr args) (fx+ j 1) tg b pos
+        (if (eq (xa-air-v-op-tag a) 'var)
+          (list (nth 0 sc)
+                (xa-air-sbf-add (nth 1 sc) (xa-air-v-op-arg1 a) (list b pos 'arg (cons tg j)))
+                (xa-air-sbf-add (nth 2 sc) (xa-air-sbf-pkey tg j) (xa-air-v-op-arg1 a)))
+          sc)))))
+
+;; Scan state with the terminator operands `targs` of block `b`: jump and br targets bind arguments, and any other
+;; operand is an opaque use.
+(def xa-air-sbf-term-uses (targs b pos blkidx sc)
+  (if (null targs)
+    sc
+    (let* ((o (car targs))
+           (tg (if (and (pairp o) (eq (xa-air-v-op-tag o) 'blk-ref)) (get blkidx (xa-air-v-op-arg1 o)) nil)))
+      (xa-air-sbf-term-uses (cdr targs) b pos blkidx
+        (if (null tg)
+          (list (nth 0 sc) (xa-air-sbf-use-stk (list o) b pos 'opaque nil (nth 1 sc)) (nth 2 sc))
+          (xa-air-sbf-arg-uses (xa-air-v-op-arg2 o) 0 tg b pos sc))))))
+
+;; Definition records `(b -1 nil j)` of the parameters `ps` (from index `j`) of block `b` into map `m`.
+(def xa-air-sbf-param-defs (ps j b m)
+  (if (null ps)
+    m
+    (xa-air-sbf-param-defs (cdr ps) (fx+ j 1) b (put m (xa-air-v-param-name (car ps)) (list b -1 nil j)))))
+
+;; Scan state with the instructions `i..n-1` of block `b`: definitions `(b i ins)` and their operand uses ('inst,
+;; or 'opaque for an instruction that names a block).
+(def xa-air-sbf-scan-insts (insts i n b sc)
+  (if (fx>= i n)
+    sc
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (args (xa-air-inst-args ins))
+           (d (xa-air-pwf-dst ins)))
+      (xa-air-sbf-scan-insts insts (fx+ i 1) n b
+        (list (if (null d) (nth 0 sc) (put (nth 0 sc) d (list b i ins)))
+              (xa-air-sbf-use-stk args b i (if (xa-air-sbf-blkref-p args) 'opaque 'inst) ins (nth 1 sc))
+              (nth 2 sc))))))
+
+;; Scan state `(defs uses pin)` of the blocks `b..nb-1`; terminator uses sit at position `ninsts`.
+(def xa-air-sbf-scan (blocks b nb blkidx sc)
+  (if (fx>= b nb)
+    sc
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (n (xa-air-v-ninsts insts))
+           (sc1 (xa-air-sbf-scan-insts insts 0 n b
+                  (list (xa-air-sbf-param-defs (xa-air-blk-params blk) 0 b (nth 0 sc)) (nth 1 sc) (nth 2 sc))))
+           (term (xa-air-blk-term blk)))
+      (xa-air-sbf-scan blocks (fx+ b 1) nb blkidx
+        (if (null term) sc1 (xa-air-sbf-term-uses (xa-air-term-args term) b n blkidx sc1))))))
+
+;; Names the definition record `d` aliases: the alias operands of its instruction (xa-air-sbf-alias-ops), or every
+;; argument passed to a block parameter.
+(def xa-air-sbf-def-links (d pin)
+  (cond
+    ((null d) nil)
+    ((fx= (nth 1 d) -1) (get pin (xa-air-sbf-pkey (nth 0 d) (nth 3 d))))
+    (t (xa-air-sbf-vars (xa-air-sbf-alias-ops (nth 2 d)) nil))))
+
+;; Names the use records `us` of the SSA name `m` alias (the destination of an instruction that may return `m`, the
+;; parameter a block argument binds), consed onto `acc`.
+(def xa-air-sbf-use-links (m us blocks acc)
+  (if (null us)
+    acc
+    (let* ((u (car us))
+           (k (nth 2 u))
+           (p (if (eq k 'arg) (nth (cdr (nth 3 u)) (xa-air-blk-params (vec-ref blocks (car (nth 3 u))))) nil))
+           (nm (cond
+                 ((eq k 'arg) (if (null p) nil (xa-air-v-param-name p)))
+                 ((and (eq k 'inst) (xa-air-sbf-names-p m (xa-air-sbf-alias-ops (nth 3 u)))) (xa-air-pwf-dst (nth 3 u)))
+                 (t nil))))
+      (xa-air-sbf-use-links m (cdr us) blocks (if (null nm) acc (cons nm acc))))))
+
+;; Class `cls` (name -> t) closed over the worklist `wl` (see xa-air-sbf-def-links and xa-air-sbf-use-links).
+(def xa-air-sbf-class (wl cls defs uses pin blocks)
+  (cond
+    ((null wl) cls)
+    ((has cls (car wl)) (xa-air-sbf-class (cdr wl) cls defs uses pin blocks))
+    (t
+     (let ((m (car wl)))
+       (xa-air-sbf-class
+         (xa-append-fast (xa-air-sbf-def-links (get defs m) pin) (xa-air-sbf-use-links m (get uses m) blocks (cdr wl)))
+         (put cls m t) defs uses pin blocks)))))
+
+;; True when the use record `u` of the class member `m` neither extends the class (a block argument, an alias
+;; operand) nor only reads its value (the builder length, predicate and both to-str calls, identity and nil tests).
+(def xa-air-sbf-escape-p (m u)
+  (let ((k (nth 2 u)))
+    (cond
+      ((eq k 'arg) nil)
+      ((not (eq k 'inst)) t)
+      (t
+       (let* ((ins (nth 3 u))
+              (op (xa-air-pwf-op ins))
+              (rtn (if (equal op "call.rt") (xa-air-v-callee-name (xa-air-inst-args ins)) nil)))
+         (not (or (xa-air-sbf-names-p m (xa-air-sbf-alias-ops ins)) (equal op "h.is") (equal op "h.eq")
+                  (equal op "h.null") (equal rtn "rt_b_strbuf_len") (equal rtn "rt_b_strbufp")
+                  (equal rtn "rt_b_strbuf_to_str") (equal rtn "rt_fbip_strbuf_to_str"))))))))
+
+;; True when some use record of `us` (the uses of class member `m`) escapes.
+(def xa-air-sbf-any-escape-p (m us)
+  (cond
+    ((null us) nil)
+    ((xa-air-sbf-escape-p m (car us)) t)
+    (t (xa-air-sbf-any-escape-p m (cdr us)))))
+
+;; True when some use record of `us` lies in block `x` after position `pos` (-2: anywhere in the block).
+(def xa-air-sbf-use-in-p (us x pos)
+  (cond
+    ((null us) nil)
+    ((and (fx= (nth 0 (car us)) x) (fx> (nth 1 (car us)) pos)) t)
+    (t (xa-air-sbf-use-in-p (cdr us) x pos))))
+
+;; Block indices of `xs` not in the set `seen`, consed onto `acc`.
+(def xa-air-sbf-unseen (xs seen acc)
+  (cond
+    ((null xs) acc)
+    ((has seen (car xs)) (xa-air-sbf-unseen (cdr xs) seen acc))
+    (t (xa-air-sbf-unseen (cdr xs) (put seen (car xs) t) (cons (car xs) acc)))))
+
+;; Set `seen` with the block indices of `xs` added.
+(def xa-air-sbf-mark (xs seen)
+  (if (null xs) seen (xa-air-sbf-mark (cdr xs) (put seen (car xs) t))))
+
+;; True when a use of `us` is reachable along the blocks of worklist `wl` before the path enters block `db` (the
+;; value's definition block, nil when unknown); `seen` holds the blocks already queued.
+(def xa-air-sbf-reach-p (wl db us succ seen)
+  (if (null wl)
+    nil
+    (let ((x (car wl)))
+      (cond
+        ((and (not (null db)) (fx= x db)) (xa-air-sbf-reach-p (cdr wl) db us succ seen))
+        ((xa-air-sbf-use-in-p us x -2) t)
+        (t
+         (let ((nx (xa-air-sbf-unseen (get succ x) seen nil)))
+           (xa-air-sbf-reach-p (xa-append-fast nx (cdr wl)) db us succ (xa-air-sbf-mark nx seen))))))))
+
+;; True when class member `m` may be used after the freeze site at instruction `si` of block `sb`: a later use in
+;; that block (unless `m` is only defined there after the site), or a use reachable from the block's successors.
+(def xa-air-sbf-live-after-p (m sb si defs uses succ)
+  (let* ((d (get defs m))
+         (db (if (null d) nil (nth 0 d)))
+         (us (get uses m)))
+    (cond
+      ((and (not (null db)) (fx= db sb) (fx> (nth 1 d) si)) nil)
+      ((xa-air-sbf-use-in-p us sb si) t)
+      (t (let ((s0 (get succ sb)))
+           (xa-air-sbf-reach-p s0 db us succ (xa-air-sbf-mark s0 (map))))))))
+
+;; True when no member of `ms` escapes or is live after the freeze site at instruction `i` of block `b`.
+(def xa-air-sbf-members-ok-p (ms b i defs uses succ)
+  (cond
+    ((null ms) t)
+    ((xa-air-sbf-any-escape-p (car ms) (get uses (car ms))) nil)
+    ((xa-air-sbf-live-after-p (car ms) b i defs uses succ) nil)
+    (t (xa-air-sbf-members-ok-p (cdr ms) b i defs uses succ))))
+
+;; Successor map (block index -> list) of the blocks `b..nb-1`: every block an instruction or the terminator names,
+;; plus each handler block of `hl` (an exception may reach a handler from anywhere).
+(def xa-air-sbf-succ (blocks b nb blkidx hl m)
+  (if (fx>= b nb)
+    m
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (term (xa-air-blk-term blk))
+           (r0 (xa-air-pwf-irr-insts insts 0 (xa-air-v-ninsts insts) blkidx (map)))
+           (r1 (if (null term) r0 (xa-air-pwf-irr-stk (xa-air-term-args term) blkidx r0))))
+      (xa-air-sbf-succ blocks (fx+ b 1) nb blkidx hl (put m b (xa-append-fast hl (map-keys r1)))))))
+
+;; Indices of the handler blocks of `b..nb-1`, consed onto `acc`.
+(def xa-air-sbf-handlers (blocks b nb acc)
+  (cond
+    ((fx>= b nb) acc)
+    ((xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks b)) "handler")
+     (xa-air-sbf-handlers blocks (fx+ b 1) nb (cons b acc)))
+    (t (xa-air-sbf-handlers blocks (fx+ b 1) nb acc))))
+
+;; Demoted site set ("b i" -> t) of the freeze sites among the instructions of the blocks `b..nb-1` (from
+;; instruction `i`) that fail xa-air-sbf-members-ok-p.
+(def xa-air-sbf-demote (blocks b nb i sc succ dem)
+  (cond
+    ((fx>= b nb) dem)
+    ((fx>= i (xa-air-v-ninsts (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-sbf-demote blocks (fx+ b 1) nb 0 sc succ dem))
+    (t
+     (let ((ins (xa-air-v-inst-at (xa-air-blk-insts (vec-ref blocks b)) i)))
+       (xa-air-sbf-demote blocks b nb (fx+ i 1) sc succ
+         (if (and (xa-air-sbf-site-p ins)
+                  (not (xa-air-sbf-members-ok-p
+                         (map-keys (xa-air-sbf-class (list (xa-air-v-op-arg1 (nth 1 (xa-air-inst-args ins)))) (map)
+                                     (nth 0 sc) (nth 1 sc) (nth 2 sc) blocks))
+                         b i (nth 0 sc) (nth 1 sc) succ)))
+           (put dem (xa-air-sbf-pkey b i) t)
+           dem))))))
+
+;; The instructions `i..n-1` of block `b` (list `acc` reversed in front) with every demoted site calling the copying
+;; `rt_b_strbuf_to_str`, as a vector.
+(def xa-air-sbf-rw-insts (insts i n b dem acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (let ((ins (xa-air-v-inst-at insts i)))
+      (xa-air-sbf-rw-insts insts (fx+ i 1) n b dem
+        (cons (if (has dem (xa-air-sbf-pkey b i))
+                (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins)
+                  (cons (list 'imm-sym "rt_b_strbuf_to_str") (cdr (xa-air-inst-args ins)))
+                  (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+                ins)
+              acc)))))
+
+;; The blocks `b..nb-1` with their demoted sites rewritten (xa-air-sbf-rw-insts), as a list.
+(def xa-air-sbf-rw-blocks (blocks b nb dem acc)
+  (if (fx>= b nb)
+    (reverse acc)
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk)))
+      (xa-air-sbf-rw-blocks blocks (fx+ b 1) nb dem
+        (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                (xa-air-sbf-rw-insts insts 0 (xa-air-v-ninsts insts) b dem nil) (xa-air-blk-term blk) (xa-air-blk-attrs blk))
+              acc)))))
+
+;; Check every freeze site of AIR-H function `fn` (see the section header): a site that fails calls the copying
+;; `rt_b_strbuf_to_str` instead. A function without a site is returned unchanged after one scan.
+(def xa-air-sbf-fn (fn)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (nb (if (vecp blocks) (vec-len blocks) 0)))
+    (if (not (xa-air-sbf-any-p blocks 0 nb 0))
+      fn
+      (let* ((blkidx (xa-air-fn-blkidx fn))
+             (sc (xa-air-sbf-scan blocks 0 nb blkidx (list (map) (map) (map))))
+             (succ (xa-air-sbf-succ blocks 0 nb blkidx (xa-air-sbf-handlers blocks 0 nb nil) (map)))
+             (dem (xa-air-sbf-demote blocks 0 nb 0 sc succ (map))))
+        (if (fx= (map-len dem) 0)
+          fn
+          (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-air-sbf-rw-blocks blocks 0 nb dem nil))))))))

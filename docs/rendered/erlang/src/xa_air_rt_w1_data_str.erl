@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 24 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 25 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1d_slice_routines/0, xa_air_rt_w1d_crypto_routines/0, xa_air_rt_w1d_vec_make_routines/0, xa_air_rt_w1d_f32_dots_win/0, xa_air_rt_w1d_beam_search_routines/0, xa_air_rt_w1d_code_scan_routines/0, xa_air_rt_w1d_rng/0]).
+-export([xa_air_rt_w1d_slice_routines/0, xa_air_rt_w1d_crypto_routines/0, xa_air_rt_w1d_vec_make_routines/0, xa_air_rt_w1d_f32_dots_win/0, xa_air_rt_w1d_beam_search_routines/0, xa_air_rt_w1d_code_scan_routines/0, xa_air_rt_w1d_rng/0, xa_air_rt_w1d_strbuf_freeze_routines/0]).
 
 %% Part 1 of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
 %% `rt_slice_chk` .. `rt_b_slice_ref` (6 routines), verbatim in template order.
@@ -4092,6 +4092,128 @@ xa_air_rt_w1d_rng() ->
                     [ret, [nil]]
                 ],
                 [ret, g]
+            ]
+        ]
+    ].
+
+%% `rt_fbip_strbuf_to_str`, which AIR lowering selects for the `strbuf-to-str` of a uniquely owned builder that is dead
+%% after the call (xa-air-sbf-fn turns every other site back into the copying `rt_b_strbuf_to_str`).
+xa_air_rt_w1d_strbuf_freeze_routines() ->
+    [
+        [
+            routine,
+            "rt_fbip_strbuf_to_str",
+            [[sb, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[w, i64, ['val->i64', sb]], [mode, i64, ['tc-load', sandbox]]],
+                ['if', ['or', ['!=', ['and', w, 7], 5], ['==', mode, 2]], [tailcall, "rt_b_strbuf_to_str", sb]],
+                [
+                    'let*',
+                    [[p, ptr, ['i64->ptr', w]], [hdr, i64, [load, i64, p, -5]]],
+                    ['if', ['!=', ['and', hdr, 248], 208], [tailcall, "rt_b_strbuf_to_str", sb]],
+                    [
+                        'let*',
+                        [
+                            [n, i64, [load, i64, p, 3]],
+                            [wa, i64, ['and', n, -8]],
+                            [obj, i64, ['-', w, 5]],
+                            ['end', i64, ['+', obj, [shr, hdr, 8]]],
+                            [send, i64, ['+', obj, ['+', wa, 32]]],
+                            [ab, i64, ['tc-load', 'arena-base']],
+                            [
+                                young,
+                                i64,
+                                [
+                                    'if',
+                                    [
+                                        'and',
+                                        ['u>=', obj, ['tc-load', 'nursery-start']],
+                                        ['u>=', obj, ab],
+                                        ['u<', obj, ['tc-load', 'nursery-end']]
+                                    ],
+                                    1,
+                                    0
+                                ]
+                            ],
+                            [
+                                old,
+                                i64,
+                                [
+                                    'if',
+                                    [
+                                        'and',
+                                        ['==', young, 0],
+                                        ['==', ab, 0],
+                                        ['==', ['tc-load', 'arena-depth'], 0],
+                                        ['or', ['==', mode, 0], ['==', mode, 3]],
+                                        ['u>=', obj, ['tc-load', 'old-start']],
+                                        ['u<', obj, ['tc-load', 'old-bump']]
+                                    ],
+                                    1,
+                                    0
+                                ]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['or', ['==', n, 0], ['u>', send, 'end'], ['==', ['+', young, old], 0]],
+                            [tailcall, "rt_b_strbuf_to_str", sb]
+                        ],
+                        [
+                            'let',
+                            [
+                                [tail, i64, ['-', 'end', send]],
+                                [at_hp, i64, ['if', ['and', ['!=', young, 0], ['==', 'end', ['hp-get']]], 1, 0]],
+                                [
+                                    at_ob,
+                                    i64,
+                                    [
+                                        'if',
+                                        [
+                                            'and',
+                                            ['!=', old, 0],
+                                            ['==', 'end', ['tc-load', 'old-bump']],
+                                            ['or', ['!=', ['and', ['tc-load', 'old-alt-start'], 1], 0], ['==', ['tc-load', 'non-main'], 2]]
+                                        ],
+                                        1,
+                                        0
+                                    ]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['and', ['==', at_hp, 0], ['==', at_ob, 0], ['u>', tail, 4096], ['u<', n, tail]],
+                                [tailcall, "rt_b_strbuf_to_str", sb]
+                            ],
+                            [
+                                store,
+                                i64,
+                                p,
+                                ['+', wa, 19],
+                                ['and', [load, i64, p, ['+', wa, 19]], ['-', [shl, 1, [shl, ['and', n, 7], 3]], 1]]
+                            ],
+                            [store, i64, p, 11, n],
+                            [store, i64, p, 3, ['or', [shl, ['+', wa, 24], 8], 16]],
+                            [store, i64, p, -5, 2064],
+                            [
+                                'if',
+                                ['!=', at_hp, 0],
+                                ['hp-set', send],
+                                [
+                                    'if',
+                                    ['!=', at_ob, 0],
+                                    ['tc-store', 'old-bump', send],
+                                    ['if', ['!=', tail, 0], [store, i64, ['i64->ptr', send], 0, ['or', [shl, tail, 8], 16]]]
+                                ]
+                            ],
+                            [ret, ['i64->val', ['+', w, 5]]]
+                        ]
+                    ]
+                ]
             ]
         ]
     ].

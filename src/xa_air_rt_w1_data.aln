@@ -2902,6 +2902,7 @@
     (xa-append-fast (xa-air-rt-w1d-map-routines))
     (xa-append-fast (xa-air-rt-w1d-slice-routines))
     (xa-append-fast (xa-air-rt-w1d-vec-make-routines))
+    (xa-append-fast (xa-air-rt-w1d-strbuf-freeze-routines))
     (xa-append-fast (xa-air-rt-w1d-pvec-routines))
     (xa-append-fast (xa-air-rt-w1d-x64-simd-routines))
     (xa-append-fast (xa-air-rt-w1d-bytes-routines))

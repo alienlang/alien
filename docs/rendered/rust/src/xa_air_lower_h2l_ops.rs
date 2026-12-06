@@ -562,24 +562,30 @@ pub fn xa_air_h2l_guard(cmp: Val, args: Val, fail: Val, src: Val, st: Val) -> Va
 
 /// Inline certified affine `strbuf-push-byte!` updates for writable builders with spare capacity (the nursery or
 /// current arena, or old space outside arenas: `xa-air-h2l-word-owner-guard`, the test the runtime appends apply).
-/// Frozen, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path.
+/// Frozen, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path. The byte's
+/// fixnum check (skipped when `kf` proves it) comes first and the builder's tag and subtag guards are skipped when
+/// `ksb` proves it a builder, so the sandbox check heads the checks the writable-flag pass (xa-air-opt-pwf-fn) elides.
 // local
-fn xa_air_h2l_emit_strbuf_push_byte(args: Val, kf: Val, dst: Val, st: Val) -> Val {
+fn xa_air_h2l_emit_strbuf_push_byte(args: Val, kf: Val, ksb: Val, dst: Val, st: Val) -> Val {
     let sb_op = nth(1, args);
     let b_op = nth(2, args);
     let src = xa_air_h2l_st_src(st);
     let slow = xa_air_h2l_fresh_blk(st);
     let fail = head(slow);
     let join = xa_air_h2l_fresh_blk(tail(slow));
+    let sf = if al_truthy(&(kf)) {
+        tail(join)
+    } else {
+        xa_air_h2l_emit_fix_guard(b_op, fail, src, tail(join))
+    };
     let sbm = xa_air_h2l_emit_fresh(
         "i64",
         "l.tc.load",
         vec![vec![sym("imm-type"), "i64"], vec![sym("imm-sym"), "sandbox"]],
-        tail(join)
+        sf
     );
     let s0 = xa_air_h2l_guard("l.ne", vec![vec![sym("var"), head(sbm)], vec![sym("imm-i"), 2]], fail, src, tail(sbm));
-    let s1 = xa_air_h2l_emit_subtag_guard(sb_op, 208, fail, src, s0);
-    let s2 = (if al_truthy(&(kf)) { s1 } else { xa_air_h2l_emit_fix_guard(b_op, fail, src, s1) });
+    let s2 = (if al_truthy(&(ksb)) { s0 } else { xa_air_h2l_emit_subtag_guard(sb_op, 208, fail, src, s0) });
     let s3 = xa_air_h2l_word_owner_guard(sb_op, fail, src, s2);
     let nr = xa_air_h2l_emit_fresh(
         "i64",
@@ -3227,9 +3233,10 @@ fn xa_air_h2l_lower_rt_at(ins: Val, dsts: Val, orig_args: Val, args: Val, facts:
     }
 }
 
-/// Skip integer validation for the buffer mutation when the byte is a known fixnum.
+/// Skip integer validation for the buffer mutation when the byte is a known fixnum, and the builder guards when a
+/// dominating fact proves the builder.
 // local
-fn xa_air_h2l_lower_rt_push_byte(args: Val, valtbl: Val, blocks: Val, st0: Val, kmap: Val, dst: Val, ak2: Val) -> Val {
+fn xa_air_h2l_lower_rt_push_byte(orig_args: Val, args: Val, valtbl: Val, blocks: Val, st0: Val, kmap: Val, dst: Val, ak1: Val, ak2: Val) -> Val {
     let b_op = nth(2, args);
     let kf = if (ak2 == "fix") {
         true
@@ -3239,7 +3246,7 @@ fn xa_air_h2l_lower_rt_push_byte(args: Val, valtbl: Val, blocks: Val, st0: Val, 
             || xa_air_h2l_op_known_fix_p(b_op, valtbl, blocks)
         )
     };
-    xa_air_h2l_emit_strbuf_push_byte(args, kf, dst, st0)
+    xa_air_h2l_emit_strbuf_push_byte(args, kf, xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "strbuf"), dst, st0)
 }
 
 /// Resolve string and fixnum kind facts before entering the inline whitespace scan.
@@ -3465,7 +3472,7 @@ fn xa_air_h2l_lower_rt_access(ins: Val, dsts: Val, orig_args: Val, args: Val, fa
         al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
         (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
         (xa_air_v_op_type(nth(2, args), valtbl) == "val")) {
-        xa_air_h2l_lower_rt_push_byte(args, valtbl, blocks, st0, kmap, dst, ak2)
+        xa_air_h2l_lower_rt_push_byte(orig_args, args, valtbl, blocks, st0, kmap, dst, ak1, ak2)
     } else if al_truthy(&(xa_air_h2l_word_f2b_p(cname, args, valtbl, dst))) {
         xa_air_h2l_word_emit_f2b(
             nth(1, args),

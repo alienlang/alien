@@ -426,26 +426,26 @@ xa_air_h2l_guard(Cmp, Args, Fail, Src, St) ->
 
 %% Inline certified affine `strbuf-push-byte!` updates for writable builders with spare capacity (the nursery or
 %% current arena, or old space outside arenas: `xa-air-h2l-word-owner-guard`, the test the runtime appends apply).
-%% Frozen, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path.
+%% Frozen, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path. The byte's
+%% fixnum check (skipped when `kf` proves it) comes first and the builder's tag and subtag guards are skipped when
+%% `ksb` proves it a builder, so the sandbox check heads the checks the writable-flag pass (xa-air-opt-pwf-fn) elides.
 % local
-xa_air_h2l_emit_strbuf_push_byte(Args, Kf, Dst, St) ->
+xa_air_h2l_emit_strbuf_push_byte(Args, Kf, Ksb, Dst, St) ->
     SbOp = al_nth(1, Args),
     BOp = al_nth(2, Args),
     Src = xa_air_h2l_st_src(St),
     Slow = xa_air_h2l_fresh_blk(St),
     Fail = al_car(Slow),
     Join = xa_air_h2l_fresh_blk(al_cdr(Slow)),
-    Sbm = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.tc.load",
-        [['imm-type', "i64"], ['imm-sym', "sandbox"]],
-        al_cdr(Join)
-    ),
+    Sf = case al_truthy(Kf) of
+        true -> al_cdr(Join);
+        false -> xa_air_h2l_emit_fix_guard(BOp, Fail, Src, al_cdr(Join))
+    end,
+    Sbm = xa_air_h2l_emit_fresh("i64", "l.tc.load", [['imm-type', "i64"], ['imm-sym', "sandbox"]], Sf),
     S0 = xa_air_h2l_guard("l.ne", [[var, al_car(Sbm)], ['imm-i', 2]], Fail, Src, al_cdr(Sbm)),
-    S1 = xa_air_h2l_emit_subtag_guard(SbOp, 208, Fail, Src, S0),
-    S2 = case al_truthy(Kf) of
-        true -> S1;
-        false -> xa_air_h2l_emit_fix_guard(BOp, Fail, Src, S1)
+    S2 = case al_truthy(Ksb) of
+        true -> S0;
+        false -> xa_air_h2l_emit_subtag_guard(SbOp, 208, Fail, Src, S0)
     end,
     S3 = xa_air_h2l_word_owner_guard(SbOp, Fail, Src, S2),
     Nr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], SbOp, ['imm-i', 3]], S3),
@@ -2627,9 +2627,10 @@ xa_air_h2l_lower_rt_at(Ins, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl, Blo
         end
     end.
 
-%% Skip integer validation for the buffer mutation when the byte is a known fixnum.
+%% Skip integer validation for the buffer mutation when the byte is a known fixnum, and the builder guards when a
+%% dominating fact proves the builder.
 % local
-xa_air_h2l_lower_rt_push_byte(Args, Valtbl, Blocks, St0, Kmap, Dst, Ak2) ->
+xa_air_h2l_lower_rt_push_byte(OrigArgs, Args, Valtbl, Blocks, St0, Kmap, Dst, Ak1, Ak2) ->
     BOp = al_nth(2, Args),
     Kf = case (Ak2 =:= "fix") of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -2640,7 +2641,13 @@ xa_air_h2l_lower_rt_push_byte(Args, Valtbl, Blocks, St0, Kmap, Dst, Ak2) ->
                     xa_air_h2l_op_known_fix_p(BOp, Valtbl, Blocks)
             end
     end,
-    xa_air_h2l_emit_strbuf_push_byte(Args, Kf, Dst, St0).
+    xa_air_h2l_emit_strbuf_push_byte(
+        Args,
+        Kf,
+        xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "strbuf"),
+        Dst,
+        St0
+    ).
 
 %% Resolve string and fixnum kind facts before entering the inline whitespace scan.
 % local
@@ -2938,7 +2945,7 @@ xa_air_h2l_lower_rt_access(Ins, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl,
                                             (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
                                             (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
                                             (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val")) of
-                                            true -> xa_air_h2l_lower_rt_push_byte(Args, Valtbl, Blocks, St0, Kmap, Dst, Ak2);
+                                            true -> xa_air_h2l_lower_rt_push_byte(OrigArgs, Args, Valtbl, Blocks, St0, Kmap, Dst, Ak1, Ak2);
                                             false -> case al_truthy(xa_air_h2l_word_f2b_p(Cname, Args, Valtbl, Dst)) of
                                                 true -> xa_air_h2l_word_emit_f2b(
                                                     al_nth(1, Args),

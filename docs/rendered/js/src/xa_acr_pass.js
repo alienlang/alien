@@ -1391,9 +1391,14 @@ function xaAcrPProcBlks(blocks, i, nb, fnName, userFns, valtbl, rets, preemptP, 
   }
 }
 
-/** Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn. */
+/**
+ * Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
+ * Preemption first revokes the loop-carried writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC
+ * safepoint, so no in-place proof may cross it.
+ */
 // local
-function xaAcrPProcFn(fn, userFns, preemptP, pollInst) {
+function xaAcrPProcFn(fn0, userFns, preemptP, pollInst) {
+  const fn = (al_truthy(preemptP) ? xaAirPwfUncarryFn(fn0) : fn0);
   const fname = xaAirFnName(fn);
   const blocks = xaAirFnBlocks(fn);
   const nb = xaAirVNblks(blocks);

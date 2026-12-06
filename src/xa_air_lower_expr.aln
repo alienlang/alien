@@ -606,13 +606,15 @@
   (let ((ut (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 5)))
     (if (null ut) st-lam (xa-air-l-st-set-fbip st-lam (list nil nil nil nil nil ut)))))
 
-;; In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil.
+;; In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil. A uniquely owned builder's
+;; `strbuf-to-str` gets the consuming `rt_fbip_strbuf_to_str`, which xa-air-sbf-fn keeps only where the builder is
+;; dead after the call.
 (def xa-air-l-fbip-upd-lbl (hn args env st)
   (let ((bn (xa-bi-name hn)))
     (cond
       ((and (string-eq-at bn 0 "strbuf-")
             (or (xa-strbuf-update-p bn (xa-list-len args))
-                (and (equal bn "strbuf-clear!") (fx= (xa-list-len args) 1))))
+                (and (or (equal bn "strbuf-clear!") (equal bn "strbuf-to-str")) (fx= (xa-list-len args) 1))))
        (if (equal (xa-air-l-uniq-expr-base (car args) env st) "strbuf")
          (cat "rt_fbip" (sub (nth 1 (xa-builtin-info bn)) 4 (len (nth 1 (xa-builtin-info bn)))))
          nil))

@@ -723,20 +723,23 @@ func xaAirH2lGuard(cmp any, args any, fail any, src any, st any) any {
 
 // Inline certified affine `strbuf-push-byte!` updates for writable builders with spare capacity (the nursery or
 // current arena, or old space outside arenas: `xa-air-h2l-word-owner-guard`, the test the runtime appends apply).
-// Frozen, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path.
+// Frozen, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path. The byte's
+// fixnum check (skipped when `kf` proves it) comes first and the builder's tag and subtag guards are skipped when
+// `ksb` proves it a builder, so the sandbox check heads the checks the writable-flag pass (xa-air-opt-pwf-fn) elides.
 // local
-func xaAirH2lEmitStrbufPushByte(args any, kf any, dst any, st any) any {
+func xaAirH2lEmitStrbufPushByte(args any, kf any, ksb any, dst any, st any) any {
 	sbOp := nth(1, args)
 	bOp := nth(2, args)
 	src := xaAirH2lStSrc(st)
 	slow := xaAirH2lFreshBlk(st)
 	fail := alHead(slow)
 	join := xaAirH2lFreshBlk(alTail(slow))
+	sf := func() any { if alTruthy(kf) { return alTail(join) }; return xaAirH2lEmitFixGuard(bOp, fail, src, alTail(join)) }()
 	sbm := xaAirH2lEmitFresh(
 		"i64",
 		"l.tc.load",
 		[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("imm-sym"), "sandbox"}},
-		alTail(join),
+		sf,
 	)
 	s0 := xaAirH2lGuard(
 		"l.ne",
@@ -745,8 +748,7 @@ func xaAirH2lEmitStrbufPushByte(args any, kf any, dst any, st any) any {
 		src,
 		alTail(sbm),
 	)
-	s1 := xaAirH2lEmitSubtagGuard(sbOp, 208, fail, src, s0)
-	s2 := func() any { if alTruthy(kf) { return s1 }; return xaAirH2lEmitFixGuard(bOp, fail, src, s1) }()
+	s2 := func() any { if alTruthy(ksb) { return s0 }; return xaAirH2lEmitSubtagGuard(sbOp, 208, fail, src, s0) }()
 	s3 := xaAirH2lWordOwnerGuard(sbOp, fail, src, s2)
 	nr := xaAirH2lEmitFresh(
 		"i64",
@@ -3566,9 +3568,10 @@ func xaAirH2lLowerRtAt(ins any, dsts any, origArgs any, args any, facts any, src
 	}
 }
 
-// Skip integer validation for the buffer mutation when the byte is a known fixnum.
+// Skip integer validation for the buffer mutation when the byte is a known fixnum, and the builder guards when a
+// dominating fact proves the builder.
 // local
-func xaAirH2lLowerRtPushByte(args any, valtbl any, blocks any, st0 any, kmap any, dst any, ak2 any) any {
+func xaAirH2lLowerRtPushByte(origArgs any, args any, valtbl any, blocks any, st0 any, kmap any, dst any, ak1 any, ak2 any) any {
 	bOp := nth(2, args)
 	kf := alOr(
 		alEqual(ak2, "fix"),
@@ -3581,7 +3584,13 @@ func xaAirH2lLowerRtPushByte(args any, valtbl any, blocks any, st0 any, kmap any
 			)
 		},
 	)
-	return xaAirH2lEmitStrbufPushByte(args, kf, dst, st0)
+	return xaAirH2lEmitStrbufPushByte(
+		args,
+		kf,
+		xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "strbuf"),
+		dst,
+		st0,
+	)
 }
 
 // Resolve string and fixnum kind facts before entering the inline whitespace scan.
@@ -3864,7 +3873,7 @@ func xaAirH2lLowerRtAccess(ins any, dsts any, origArgs any, args any, facts any,
 		alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
 		alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
 		alEqual(xaAirVOpType(nth(2, args), valtbl), "val")) {
-		return xaAirH2lLowerRtPushByte(args, valtbl, blocks, st0, kmap, dst, ak2)
+		return xaAirH2lLowerRtPushByte(origArgs, args, valtbl, blocks, st0, kmap, dst, ak1, ak2)
 	} else if alTruthy(xaAirH2lWordF2bP(cname, args, valtbl, dst)) {
 		return xaAirH2lWordEmitF2b(
 			nth(1, args),

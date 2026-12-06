@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 56 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -213,7 +213,8 @@ pub fn xa_word_rt_bits_p(rtn: Val) -> Val {
 }
 
 /// Proven result kind of a wave-2 or wave-3 runtime label for the AIR-H facts and the H-to-L kind map, or nil
-/// (XXH32 and the XXH64 low word always return a fixnum or raise; `rt_b_bits_to_f64` an f64 or raises).
+/// (XXH32 and the XXH64 low word always return a fixnum or raise; `rt_b_bits_to_f64` an f64 or raises; a builder
+/// routine returns a builder or raises).
 pub fn xa_word_rt_kind(rtn: Val) -> Val {
     if (al_truthy(&(xa_word_rt_f64_p(rtn))) || (rtn == "rt_b_bits_to_f64")) {
         "f64"
@@ -227,21 +228,42 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
         "rt_b_bytes_ascii_downcase",
         "rt_b_bytes_aes128_ecb_block",
         "rt_b_bytes_aes128_gcm_seal",
-        "rt_b_bytes_chacha20_poly1305_seal"
+        "rt_b_bytes_chacha20_poly1305_seal",
+        "rt_b_strbuf_to_str",
+        "rt_fbip_strbuf_to_str"
     ))) {
         "string"
     } else if al_truthy(&(xa_str_in(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))) {
         "fix"
+    } else if al_truthy(&(xa_word_strbuf_rt_p(rtn))) {
+        "strbuf"
+    } else {
+        None
+    }
+}
+
+/// Runtime labels whose every normal return is a string builder: `strbuf-new` and the shared and affine appends and
+/// clears, each of which validates its builder (or allocates a fresh one) before returning it and raises otherwise.
+pub fn xa_word_strbuf_rt_p(rtn: Val) -> Val {
+    if stringp(rtn) {
+        al_or(
+            string_eq_at(rtn, 0, "rt_b_strbuf_push_"),
+            || al_or(
+                string_eq_at(rtn, 0, "rt_fbip_strbuf_push_"),
+                || xa_str_in(rtn, "rt_b_strbuf_new", "rt_b_strbuf_clear", "rt_fbip_strbuf_clear")
+            )
+        )
     } else {
         None
     }
 }
 
 /// AIR-H proven `kind` fact of a heap result that xa-air-opt-h-rt-proven-fact does not list itself (vec-make's
-/// fresh boxed vector), else nil.
+/// fresh boxed vector, a string builder), else nil.
 pub fn xa_word_rt_kind_fact(rtn: Val) -> Val {
-    if (xa_word_rt_kind(rtn) == "vec") {
-        vec!["kind", "vec"]
+    let k = xa_word_rt_kind(rtn);
+    if ((k == "vec") || (k == "strbuf")) {
+        vec!["kind", k]
     } else {
         None
     }
@@ -480,9 +502,9 @@ pub fn xa_air_h2l_word_emit(cname: Val, args: Val, orig_args: Val, ak1: Val, ak2
             xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks)
         }, (if (!c2.is_none()) { true } else { kf2 }), c1, c2, dst, st)
     } else if (xa_word_pushf_rt_width(cname) > 0) {
-        xa_air_h2l_word_emit_push(args, xa_word_pushf_rt_width(cname), xa_air_h2l_arg_kind_p(2, ak2, orig_args, args, kmap, "f64"), true, dst, st)
+        xa_air_h2l_word_emit_push(args, xa_word_pushf_rt_width(cname), xa_air_h2l_arg_kind_p(2, ak2, orig_args, args, kmap, "f64"), true, xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "strbuf"), dst, st)
     } else {
-        xa_air_h2l_word_emit_push(args, xa_word_push_rt_width(cname), kf2, None, dst, st)
+        xa_air_h2l_word_emit_push(args, xa_word_push_rt_width(cname), kf2, None, xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "strbuf"), dst, st)
     }
 }
 
@@ -580,8 +602,10 @@ pub fn xa_air_h2l_word_push_store(sb_op: Val, n_op: Val, raw_op: Val, k: Val, st
 /// inline): length and capacity loads, the store and a length bump. Sandbox mode 2, a non-builder, a frozen or short
 /// builder and a value outside the inline case (a non-fixnum for the integer appends, BigInts included; anything but
 /// an f64 for the float appends, integers included) branch to the cold `rt_fbip_strbuf_push_*` routine, which owns
-/// those cases. `kf` proves the value a fixnum (integer) or an f64 (`float`).
-pub fn xa_air_h2l_word_emit_push(args: Val, k: Val, kf: Val, float_2: Val, dst: Val, st: Val) -> Val {
+/// those cases. `kf` proves the value a fixnum (integer) or an f64 (`float`), and `ksb` the builder (its tag and
+/// subtag guards are skipped). The value check comes first, so the sandbox check heads the checks the writable-flag
+/// pass (xa-air-opt-pwf-fn) elides.
+pub fn xa_air_h2l_word_emit_push(args: Val, k: Val, kf: Val, float_2: Val, ksb: Val, dst: Val, st: Val) -> Val {
     let sb_op = nth(1, args);
     let x_op = nth(2, args);
     let uv = (if al_truthy(&(float_2)) { xa_air_h2l_lookup_unboxed_f64(x_op, st) } else { None });
@@ -589,16 +613,16 @@ pub fn xa_air_h2l_word_emit_push(args: Val, k: Val, kf: Val, float_2: Val, dst: 
     let slow = xa_air_h2l_fresh_blk(st);
     let fail = head(slow);
     let join = xa_air_h2l_fresh_blk(tail(slow));
+    let xr = xa_air_h2l_word_push_val(x_op, float_2, kf, fail, src, tail(join));
     let sbm = xa_air_h2l_emit_fresh(
         "i64",
         "l.tc.load",
         vec![vec![sym("imm-type"), "i64"], vec![sym("imm-sym"), "sandbox"]],
-        tail(join)
+        tail(xr)
     );
     let s0 = xa_air_h2l_word_guard("l.ne", vec![vec![sym("var"), head(sbm)], vec![sym("imm-i"), 2]], fail, src, tail(sbm));
-    let s1 = xa_air_h2l_emit_subtag_guard(sb_op, 208, fail, src, s0);
-    let xr = xa_air_h2l_word_push_val(x_op, float_2, kf, fail, src, s1);
-    let s3 = xa_air_h2l_word_owner_guard(sb_op, fail, src, tail(xr));
+    let s1 = (if al_truthy(&(ksb)) { s0 } else { xa_air_h2l_emit_subtag_guard(sb_op, 208, fail, src, s0) });
+    let s3 = xa_air_h2l_word_owner_guard(sb_op, fail, src, s1);
     let nr = xa_air_h2l_emit_fresh(
         "i64",
         "l.load",

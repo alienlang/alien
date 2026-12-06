@@ -2542,18 +2542,41 @@ end),
                 true -> _Th1_3 = St,
                 _Th2_3 = xa_be_x64_emit_idx_addr_clean(11, OpBase, OpIdx, OpSc, OpDisp, LocMap, Vmap, Fr, DataMap, _Th1_3),
                 xa_be_x64_store_to_mem(Mty, 11, 0, OpVal, nil, LocMap, Vmap, Fr, DataMap, _Th2_3);
-                false -> Areg = xa_be_x64_pick_gpr_temp(
-                    case (Vg >= 0) of
-                        true -> [Vg];
-                        false -> nil
-                    end
-                ),
-                Tmp0 = xa_be_x64_fr_tmp0(Fr),
-                _Th1_4 = St,
-                _Th2_4 = xa_be_x64_emit([3, 5, Tmp0, Areg], _Th1_4),
-                _Th3 = xa_be_x64_emit_idx_addr_clean(Areg, OpBase, OpIdx, OpSc, OpDisp, LocMap, Vmap, Fr, DataMap, _Th2_4),
-                _Th4 = xa_be_x64_store_to_mem(Mty, Areg, 0, OpVal, nil, LocMap, Vmap, Fr, DataMap, _Th3),
-                xa_be_x64_emit([2, Areg, 5, Tmp0], _Th4)
+                false -> case ((Vg >= 0) andalso
+                    (not (Vg =:= 11)) andalso
+                    al_truthy(SibBoth) andalso
+                    (not (DispVal =:= nil orelse DispVal =:= [])) andalso
+                    al_truthy(xa_be_x64_lea_scale_p(ScVal)) andalso
+                    ((Mty =:= "i64") orelse
+                        (Mty =:= "val") orelse
+                        (Mty =:= "ptr") orelse
+                        (Mty =:= "i32") orelse
+                        (Mty =:= "i16"))) of
+                    true -> xa_be_x64_store_to_mem(
+                        Mty,
+                        11,
+                        DispVal,
+                        OpVal,
+                        nil,
+                        LocMap,
+                        Vmap,
+                        Fr,
+                        DataMap,
+                        xa_be_x64_emit_lea_scaled(Bg, Ig, ScVal, St)
+                    );
+                    false -> Areg = xa_be_x64_pick_gpr_temp(
+                        case (Vg >= 0) of
+                            true -> [Vg];
+                            false -> nil
+                        end
+                    ),
+                    Tmp0 = xa_be_x64_fr_tmp0(Fr),
+                    _Th1_4 = St,
+                    _Th2_4 = xa_be_x64_emit([3, 5, Tmp0, Areg], _Th1_4),
+                    _Th3 = xa_be_x64_emit_idx_addr_clean(Areg, OpBase, OpIdx, OpSc, OpDisp, LocMap, Vmap, Fr, DataMap, _Th2_4),
+                    _Th4 = xa_be_x64_store_to_mem(Mty, Areg, 0, OpVal, nil, LocMap, Vmap, Fr, DataMap, _Th3),
+                    xa_be_x64_emit([2, Areg, 5, Tmp0], _Th4)
+                end
             end
         end
     end.

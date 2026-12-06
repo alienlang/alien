@@ -14,6 +14,7 @@
 ;;;   (xa-air-rt-w1d-beam-search-routines) -> Group G f32-beam-search graph walks
 ;;;   (xa-air-rt-w1d-code-scan-routines) -> Group H compact-code row scans
 ;;;   (xa-air-rt-w1d-rng) -> f32-vec-rng-select diversity pruning routines
+;;;   (xa-air-rt-w1d-strbuf-freeze-routines) -> zero-copy strbuf-to-str of a consumed builder
 ;;; ============================================================================
 
 ;;; ----------------------------------------------------------------------------
@@ -1877,4 +1878,60 @@
                   (sar (val->i64 mc_v) 3)) 0)
           (ret (nil)))
         (ret g)))
+   ))
+
+;;; ----------------------------------------------------------------------------
+;;; strbuf-to-str of a consumed affine builder: a zero-copy freeze in place
+;;; ----------------------------------------------------------------------------
+
+;; `rt_fbip_strbuf_to_str`, which AIR lowering selects for the `strbuf-to-str` of a uniquely owned builder that is dead
+;; after the call (xa-air-sbf-fn turns every other site back into the copying `rt_b_strbuf_to_str`).
+(def xa-air-rt-w1d-strbuf-freeze-routines ()
+  '(
+    ;; Retag the consumed builder's block [header n cap bytes ...] in place as an 8-byte pointer-free filler, the
+    ;; result string [header n bytes, NUL and zero padding to the word] and a pointer-free filler over the rest: no
+    ;; copy and no allocation. A tail that ends at the young bump pointer goes back to the allocator, and so does one at
+    ;; the old bump pointer when the space above it is zeroed on reuse (a recycled ring region, a pool scratch heap):
+    ;; main-heap old-gen allocations rely on fresh zero-filled memory there, so its tail stays a filler. Any other tail
+    ;; over 4 KiB that is longer than the string takes the copy, so a short string never strands a large block even
+    ;; before the next collection. A sandboxed, non-builder, empty, foreign (frozen, perm, pre-arena or another
+    ;; heap's) or full builder (no byte left for the terminator) takes rt_b_strbuf_to_str. Only non-pointer words
+    ;; change, so no write barrier is needed, and the block's start keeps a valid header for whole-object remembered-set
+    ;; entries.
+    (routine "rt_fbip_strbuf_to_str" ((sb val)) -> (val)
+      (attrs noguard)
+      (let ((w i64 (val->i64 sb))
+            (mode i64 (tc-load sandbox)))
+        (if (or (!= (and w 7) 5) (== mode 2)) (tailcall "rt_b_strbuf_to_str" sb))
+        (let* ((p ptr (i64->ptr w))
+               (hdr i64 (load i64 p -5)))
+          (if (!= (and hdr 248) 208) (tailcall "rt_b_strbuf_to_str" sb))
+          (let* ((n i64 (load i64 p 3))
+                 (wa i64 (and n -8))
+                 (obj i64 (- w 5))
+                 (end i64 (+ obj (shr hdr 8)))
+                 (send i64 (+ obj (+ wa 32)))
+                 (ab i64 (tc-load arena-base))
+                 (young i64 (if (and (u>= obj (tc-load nursery-start)) (u>= obj ab) (u< obj (tc-load nursery-end))) 1 0))
+                 (old i64 (if (and (== young 0) (== ab 0) (== (tc-load arena-depth) 0) (or (== mode 0) (== mode 3))
+                                   (u>= obj (tc-load old-start)) (u< obj (tc-load old-bump)))
+                            1 0)))
+            (if (or (== n 0) (u> send end) (== (+ young old) 0)) (tailcall "rt_b_strbuf_to_str" sb))
+            (let ((tail i64 (- end send))
+                  (at_hp i64 (if (and (!= young 0) (== end (hp-get))) 1 0))
+                  (at_ob i64 (if (and (!= old 0) (== end (tc-load old-bump))
+                                      (or (!= (and (tc-load old-alt-start) 1) 0) (== (tc-load non-main) 2)))
+                               1 0)))
+              (if (and (== at_hp 0) (== at_ob 0) (u> tail 4096) (u< n tail)) (tailcall "rt_b_strbuf_to_str" sb))
+              ;; Keep the n & 7 payload bytes of the last word and zero the rest: the NUL terminator and padding.
+              (store i64 p (+ wa 19) (and (load i64 p (+ wa 19)) (- (shl 1 (shl (and n 7) 3)) 1)))
+              (store i64 p 11 n)
+              (store i64 p 3 (or (shl (+ wa 24) 8) 16))
+              (store i64 p -5 2064)
+              (if (!= at_hp 0)
+                (hp-set send)
+                (if (!= at_ob 0)
+                  (tc-store old-bump send)
+                  (if (!= tail 0) (store i64 (i64->ptr send) 0 (or (shl tail 8) 16)))))
+              (ret (i64->val (+ w 5))))))))
    ))
