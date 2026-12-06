@@ -926,6 +926,7 @@ static void mock_exec_vec_bin_f32(const MockGraphNode *n, int op) {
     if (!a || !b || !o) return;
     for (uint64_t i = 0; i < cnt; ++i) {
         float x = a[i], y = b[i];
+        if (op == 4) { o[i] = (isnan(x) || isnan(y)) ? NAN : (x > y ? x : (y > x ? y : (signbit(x) ? y : x))); continue; }
         o[i] = op == 0 ? x + y : (op == 1 ? x - y : (op == 2 ? x * y : x / y));
     }
 }
@@ -998,6 +999,7 @@ static void mock_dispatch_kernel(struct CUfunc_st *func, const MockGraphNode *n)
     else if (strcmp(name, "alien_vec_sub_f32") == 0) mock_exec_vec_bin_f32(n, 1);
     else if (strcmp(name, "alien_vec_mul_f32") == 0) mock_exec_vec_bin_f32(n, 2);
     else if (strcmp(name, "alien_vec_div_f32") == 0) mock_exec_vec_bin_f32(n, 3);
+    else if (strcmp(name, "alien_vec_max_f32") == 0) mock_exec_vec_bin_f32(n, 4); /* CR3-W2: max.NaN.f32 */
     /* CR2-W3 end */
     /* Unknown kernels are silently ignored by the mock (other kernels under test
      * use their own mock paths; the plan auto-capture path only launches the 9 above). */
@@ -1051,7 +1053,8 @@ static int mock_kernel_schema(const char *name, int *out_sizes, int max_sizes) {
     else if (strcmp(name, "alien_pr_p2j_bsearch") == 0) { src = PR_PJ; n = 9; }
     else if (strncmp(name, "alien_pr_hstu_", 14) == 0) { src = PR_HS; n = 23; }
     else if (strcmp(name, "alien_vec_add_f32") == 0 || strcmp(name, "alien_vec_sub_f32") == 0 ||
-             strcmp(name, "alien_vec_mul_f32") == 0 || strcmp(name, "alien_vec_div_f32") == 0) { src = PR_VB; n = 4; }
+             strcmp(name, "alien_vec_mul_f32") == 0 || strcmp(name, "alien_vec_div_f32") == 0 ||
+             strcmp(name, "alien_vec_max_f32") == 0) { src = PR_VB; n = 4; }
     else if (strcmp(name, "alien_topk_f32_radix") == 0) { src = TOPK; n = 6; } /* CR3-W1 */
     /* CR2-W3 end */
     else return 0;
