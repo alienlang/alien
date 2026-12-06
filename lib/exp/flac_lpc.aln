@@ -122,10 +122,6 @@
   (def- syms ((prefix str) (i i64) (n i64)) -> (list sym)
     (if (fx>= i n) nil (cons (sym (cat prefix (str i))) (syms prefix (fx+ i 1) n))))
 
-  ;; Updated accumulators r_k + y * y_k (y_0 is the new sample y itself).
-  (def- acc-forms ((rs (list sym)) (ys (list sym))) -> (list any)
-    (if (null rs) nil (cons (list 'fx+ (car rs) (list 'fx* 'y (car ys))) (acc-forms (cdr rs) (cdr ys)))))
-
   ;; All but the last element.
   (def- butlast ((xs (list sym))) -> (list sym)
     (if (or (null xs) (null (cdr xs))) nil (cons (car xs) (butlast (cdr xs)))))
@@ -134,17 +130,27 @@
   (def- i64-params ((xs (list sym))) -> (list any)
     (if (null xs) nil (cons (list (car xs) 'i64) (i64-params (cdr xs)))))
 
-  ;; Generates autoc<n>: exact integer lags 0..n-1 of the fixed-point windowed signal in one pass. The windowed
-  ;; sample is (x * w) >> sh with w a Q15 window and sh chosen so |y| < 2^21, so every sum stays below 2^58 for
-  ;; blocks up to 65535 samples; the last n-1 windowed samples and the n sums live in fixnum parameters.
+  ;; Updated windowed sample and n lag sums at i, with one retained history across the whole block.
+  (def- autoc-step ((ys (list sym)) (rs (list sym)) (j sym) (sample sym) (next any)) -> any
+    (list 'let (list (list sample (list 'fxshr (list 'fx* (list 'i64-vec-ref 'x (list 'fx+ 'off j)) (list 'i64-vec-ref 'w j)) 'sh)))
+          (list 'let (map-autoc-acc rs (cons sample ys) sample) next)))
+
+  ;; Pairs each lag accumulator with the addition for the newly windowed sample.
+  (def- map-autoc-acc ((rs (list sym)) (ys (list sym)) (sample sym)) -> (list any)
+    (if (null rs) nil
+      (cons (list (car rs) (list 'fx+ (car rs) (list 'fx* sample (car ys))))
+            (map-autoc-acc (cdr rs) (cdr ys) sample))))
+
+  ;; Generates autoc<n> for exact integer lags 0..n-1. Advancing twice between backedges reduces rotations of
+  ;; the history and accumulator parameters, with the last odd sample handled by the first half of the body.
   (defmacro def-autoc (n)
-    (let* ((name (sym (cat "autoc" (str n)))) (ys (syms "y" 1 n)) (rs (syms "r" 0 n)))
+    (let* ((name (sym (cat "autoc" (str n)))) (ys (syms "y" 1 n)) (rs (syms "r" 0 n))
+           (ys1 (cons 's1 (butlast ys))) (ys2 (cons 's2 (butlast ys1)))
+           (done (list 'i64-vec-from-list (cons 'list rs)))
+           (step2 (autoc-step ys1 rs 'j 's2 (append (list name 'x 'off 'w 'sh '(fx+ j 1) 'n) ys2 rs)))
+           (step1 (autoc-step ys rs 'i 's1 (list 'let '((j (fx+ i 1))) (list 'if '(fx>= j n) done step2)))))
       (list 'def- name (append (list '(x i64-vec) '(off i64) '(w i64-vec) '(sh i64) '(i i64) '(n i64)) (append (i64-params ys) (i64-params rs)))
-            '-> 'i64-vec
-            (list 'if '(fx>= i n) (list 'i64-vec-from-list (cons 'list rs))
-                  (list 'let '((y (fxshr (fx* (i64-vec-ref x (fx+ off i)) (i64-vec-ref w i)) sh)))
-                        (append (list name 'x 'off 'w 'sh '(fx+ i 1) 'n)
-                                (append (cons 'y (butlast ys)) (acc-forms rs (cons 'y ys)))))))))
+            '-> 'i64-vec (list 'if '(fx>= i n) done step1))))
 
   (def-autoc 7) (def-autoc 9) (def-autoc 13)
 
@@ -197,17 +203,18 @@
   (def- lev-dot ((a f64-vec) (r f64-vec) (i i64) (j i64) (acc f64)) -> f64
     (if (fx>= j i) acc (lev-dot a r i (fx+ j 1) (f64+ acc (f64* (f64-vec-ref a (fx- j 1)) (f64-vec-ref r (fx- i j)))))))
 
-  ;; Next coefficient vector: a'[j] = a[j] - k * a[i-2-j] for j < i - 1, a'[i-1] = k.
-  (def- lev-next ((a f64-vec) (k f64) (i i64) (j i64) (acc (list f64))) -> (list f64)
-    (cond ((fx= j (fx- i 1)) (reverse (cons k acc)))
-          (t (lev-next a k i (fx+ j 1) (cons (f64- (f64-vec-ref a j) (f64* k (f64-vec-ref a (fx- (fx- i 2) j)))) acc)))))
+  ;; Fills the next coefficient vector in place: a'[j] = a[j] - k * a[i-2-j], with k in the last lane.
+  (def- lev-next ((a f64-vec) (k f64) (end i64) (j i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= j end) (f64-vec-set out j k)
+      (let ((v (f64- (f64-vec-ref a j) (f64* k (f64-vec-ref a (fx- (fx- end 1) j))))))
+        (lev-next a k end (fx+ j 1) (f64-vec-set out j v)))))
 
   ;; Levinson-Durbin recursion from order i to max on autocorrelation r with error err.
   (def- levinson ((r f64-vec) (a f64-vec) (err f64) (i i64) (max i64) (cs (list f64-vec)) (es (list f64))) -> LpcSet
     (if (or (fx> i max) (not (f64> err 0.0)))
       (make-lpcset (apply vec (reverse cs)) (f64-vec-from-list (reverse es)) (fx- i 1))
       (let* ((k (f64/ (f64- (f64-vec-ref r i) (lev-dot a r i 1 0.0)) err))
-             (a2 (f64-vec-from-list (lev-next a k i 0 nil)))
+             (a2 (lev-next a k (fx- i 1) 0 (f64-vec-make i 0.0)))
              (e2 (f64* err (f64- 1.0 (f64* k k)))))
         (levinson r a2 e2 (fx+ i 1) max (cons a2 cs) (cons e2 es)))))
 
