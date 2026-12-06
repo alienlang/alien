@@ -11,8 +11,8 @@
   ;; Returns the unsigned seed-zero LZ4 checksum.
   (def xxh32 ((s str)) -> i64 (xx/xxh32 s))
 
-  ;; Fixed fields and the effective frame budget, checked before reading any block data.
-  (struct Header (flags i64) (block i64) (declared i64) (cap i64) (message str))
+  ;; Fixed frame fields plus a one-shot output reservation, separate from the declared size check.
+  (struct Header (flags i64) (block i64) (declared i64) (cap i64) (message str) (reserve bool))
 
   ;; Validates exact content length and optional checksum after the end mark.
   (def- finish ((s str) (p i64) (hd Header) (data str)) -> out/Emit
@@ -37,21 +37,29 @@
            ((fx= ,n 7) (strbuf-push-u56! ,out (bytes-u56-at ,source ,start)))
            (t (strbuf-push-slice! ,out ,source ,start ,end))))
 
-  ;; Short nibbles need no extension read: prove the history, output budget and next token before writing.
-  ;; Exact literal writes and the builder's checked wide backref path share the owned destination.
+  ;; The interior handles short literals and zero or one match-extension byte in one iteration.
+  ;; Leave final sequences, longer extensions and boundary errors to the fully checked reader.
   (def- sequences ((s str) (p i64) (end i64) (o i64) (floor i64) (cap i64) (msg str) (last i64)
                    (next i64) (hd Header) (dst !strbuf)) -> out/Emit
     (if (fx>= p end) (out/Invalid "lz4: missing final literal sequence")
       (let* ((token (byte s p)) (count (fxshr token 4)) (low (fxand token 15))
-             (q (fx+ p 1)) (r (fx+ q count)) (next-token (fx+ r 2))
-             (pos (fx+ o count)) (length (fx+ low 4)) (total (fx+ pos length)))
-        (if (and (fx< count 15) (fx< low 15) (fx< next-token end) (fx<= total cap))
-          (let ((distance (bytes-u16-at s r)))
-            (if (or (fx= distance 0) (fx> distance (fx- pos floor))) (out/Invalid "lz4: invalid match offset")
-              (let* (((with-lit !strbuf) (append-literals dst s q r count))
-                     ((with-match !strbuf) (strbuf-push-backref! with-lit distance length)))
-                (sequences s next-token end total floor cap msg pos next hd with-match))))
-      (let* ((lit (span s (fx+ p 1) end (fxshr token 4) (fx- cap o)))
+             (q (fx+ p 1)) (r (fx+ q count)) (m (fx+ r 2)) (pos (fx+ o count)))
+        (if (and (fx< count 15) (fx< m end))
+          (let* ((extra (if (fx< low 15) 0 (byte s m))) (nex (if (fx< low 15) m (fx+ m 1)))
+                 (length (fx+ (fx+ low 4) extra)) (total (fx+ pos length)))
+            (if (and (fx< extra 255) (fx< nex end) (fx<= total cap))
+              (let ((distance (bytes-u16-at s r)))
+                (if (or (fx= distance 0) (fx> distance (fx- pos floor))) (out/Invalid "lz4: invalid match offset")
+                  (let* (((with-lit !strbuf) (append-literals dst s q r count))
+                         ((with-match !strbuf) (strbuf-push-backref! with-lit distance length)))
+                    (sequences s nex end total floor cap msg pos next hd with-match))))
+              (slow-sequence s p end o floor cap msg last next hd dst token)))
+          (slow-sequence s p end o floor cap msg last next hd dst token)))))
+
+  ;; Decode one extended or final sequence, preserving exact error ordering at the input and output limits.
+  (def- slow-sequence ((s str) (p i64) (end i64) (o i64) (floor i64) (cap i64) (msg str) (last i64)
+                       (next i64) (hd Header) (dst !strbuf) (token i64)) -> out/Emit
+    (let* ((lit (span s (fx+ p 1) end (fxshr token 4) (fx- cap o)))
              (count (fxshr lit 32)) (q (fxand lit 4294967295)) (r (fx+ q count)) (pos (fx+ o count)))
         (cond ((fx= lit -2) (out/Invalid msg))
               ((or (fx< lit 0) (fx> r end)) (out/Invalid "lz4: truncated literals"))
@@ -69,7 +77,7 @@
                              (t (let* ((length (fx+ 4 (fxshr match 32)))
                                        ((with-lit !strbuf) (append-literals dst s q r count))
                                        ((with-match !strbuf) (strbuf-push-backref! with-lit distance length)))
-                                  (sequences s (fxand match 4294967295) end (fx+ pos length) floor cap msg pos next hd with-match))))))))))))))
+                                  (sequences s (fxand match 4294967295) end (fx+ pos length) floor cap msg pos next hd with-match)))))))))))
 
   ;; Verifies raw block bytes before opening a bounded sequence loop or appending them directly.
   (def- blocks ((s str) (p i64) (hd Header) (o i64) (dst !strbuf)) -> out/Emit
@@ -86,11 +94,19 @@
                      ((and (fx= o 0) (fx<= (fx+ next 4) (len s)) (fx= (bytes-u32-at s next) 0))
                       (finish s (fx+ next 4) hd (sub s q r)))
                      (t (blocks s next hd (fx+ o n) (strbuf-push-slice! dst s q r)))))
-              (t (sequences s q r o (if (fx> (fxand flags 32) 0) o 0) cap msg -1 next hd dst))))))
+              (t
+               ;; A size hint may be used once, before the first output. A one-byte block cannot produce bytes.
+               (let* ((reserve (and (fx> n 1) (fx= o 0) (header-reserve hd)))
+                      ((buf !strbuf)
+                       (if reserve
+                         (strbuf-new (b/min-size (header-declared hd) (b/min-size 16777216 (fxshl (fx- (len s) q) 6))))
+                         dst))
+                      (state (if reserve (make-header flags max (header-declared hd) (header-cap hd) (header-message hd) nil) hd)))
+                 (sequences s q r o (if (fx> (fxand flags 32) 0) o 0) cap msg -1 next state buf)))))))
 
   ;; Decodes a raw block whose source length is supplied by the string boundary.
   (def block-decompress-limit ((s str) (limit i64)) -> (res/Result str str)
-    (let* ((cap (b/clamp-output limit)) (msg (b/limit-message cap)) (hd (make-header 0 0 -1 cap msg)))
+    (let* ((cap (b/clamp-output limit)) (msg (b/limit-message cap)) (hd (make-header 0 0 -1 cap msg nil)))
       (match (sequences s 0 (len s) 0 0 cap msg -1 -1 hd (strbuf-new 32))
         ((out/Decoded data _) (res/Ok data))
         ((out/Invalid err) (res/Err err)))))
@@ -114,7 +130,8 @@
               (t (let ((n (if size? (b/fcs64 s q) -1)))
                    (if (fx> n cap) (out/Invalid msg)
                      (let ((hd (make-header flags (fxshl 1 (fx+ 16 (fx* (fx- kind 4) 2))) n
-                                            (if size? n cap) (if (and size? (fx< n cap)) "lz4: content size mismatch" msg))))
+                                            (if size? n cap) (if (and size? (fx< n cap)) "lz4: content size mismatch" msg)
+                                            (fx> n 0))))
                        (blocks s (fx+ r 1) hd 0 (strbuf-new 32))))))))))
 
   ;; Processes standard and skippable frames under a shared total output budget. A lone nonempty frame is returned

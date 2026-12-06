@@ -831,8 +831,13 @@
                   (list (list "fixture" "zstd-entropy.zst" "zstd-entropy.expected")
                         (list "dictionary-fixture" "zstd-dict.zst" "zstd-dict.expected" "zstd-trained.dict")
                         (list "dictionary-fixture" "zstd-raw-dict.zst" "zstd-raw-dict.expected" "zstd-raw.dict"))
-                  (list (list "fixture" "lz4-checked.lz4" "lz4-checked.expected")))))
-    (->> tally
+                  (list (list "fixture" "lz4-checked.lz4" "lz4-checked.expected"))))
+         (bounded (if (equal kind "lz4")
+                    (run-peak-live-cases-rt repo-dir alien tmp-dir "exp_lz4 empty block allocation" file
+                      (list "--strict-types" "--caps" "none") (list "empty-block-allocation")
+                      "LZ4_EMPTY_BLOCKS_OK" (mem-limits 2097151 2097151 0) (all-modes) tally)
+                    tally)))
+    (->> bounded
       (run-marker-check repo-dir (cat name " compiles with --caps none --strict-types -O2")
         (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (cat "lib/exp/" kind ".aln")
               "--bin" (sh/path-join tmp-dir (cat kind "_core"))) nil nil)
