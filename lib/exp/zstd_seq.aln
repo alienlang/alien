@@ -35,9 +35,7 @@
             ((fx= mode 1)
              (if (and (fx< p end) (fx< (byte s p) symbols)) (values (prepare-table (f/rle-fse (byte s p)) kind) (fx+ p 1))
                (values prev -1)))
-            ((fx= mode 2)
-             (bind ((table f/Fse) (next i64)) (f/read-fse s p end symbols (if (fx= kind 1) 8 9))
-               (values (prepare-table table kind) next)))
+            ((fx= mode 2) (f/read-coded-fse s p end symbols (if (fx= kind 1) 8 9) kind))
             (t (values prev (if (fx>= (f/fse-log prev) 0) p -1))))))
 
   ;; Parses the variable-length sequence count, with -1 for missing bytes.
@@ -82,30 +80,17 @@
             ((fx>= q end) (out/Fail "zstd: missing sequence mode byte"))
             (t (sequence-tables s q end last cap msg count lit lp n entropy tree (fx- budget count))))))
 
-  ;; The RFC literal length code entries hold (baseline * 32 + extra-bit count).
-  (def- literal-code ((x i64)) -> i64
-    (if (fx< x 16) (fxshl x 5)
-      (at #(513 577 641 705 770 898 1027 1283 1540 2054 4103 8200 16393 32778 65547 131084 262157 524302 1048591 2097168)
-          (fx- x 16))))
-
-  ;; The RFC match length code entries use the same packed representation.
-  (def- match-code ((x i64)) -> i64
-    (if (fx< x 32) (fxshl (fx+ x 3) 5)
-      (at #(1121 1185 1249 1313 1378 1506 1635 1891 2148 2660 3173 4199 8296 16489 32874 65643 131180 262253
-            524398 1048687 2097264) (fx- x 32))))
-
-  ;; Sequence tables store a length code's decoded baseline/width above its packed transition.
-  (def- decorate ((raw i64-vec) (i i64) (match-len bool) (out !i64-vec)) -> i64-vec
+  ;; Decorates the small predefined or RLE tables that were not built from a distribution.
+  (def- decorate ((raw i64-vec) (i i64) (kind i64) (out !i64-vec)) -> i64-vec
     (if (fx= i (i64-vec-len raw)) out
-      (let* ((e (i64-vec-ref raw i)) (sym (fxand e 255))
-             (code (if match-len (match-code sym) (literal-code sym))))
-        (decorate raw (fx+ i 1) match-len (i64-vec-set out i (fxor e (fxshl code 21)))))))
+      (let ((e (i64-vec-ref raw i)))
+        (decorate raw (fx+ i 1) kind (i64-vec-set out i (f/decorate-entry e (f/fse-symbol e) kind))))))
 
-  ;; Offsets encode their own width. Literal and match lengths only pay for translation when the table changes.
+  ;; Offsets encode their own width and never need to translate a symbol.
   (def prepare-table ((table f/Fse) (kind i64)) -> f/Fse
     (if (or (fx= kind 1) (fx< (f/fse-log table) 0)) table
       (let ((raw (f/fse-tab table)))
-        (f/make-fse (f/fse-log table) (decorate raw 0 (fx= kind 2) (i64-vec-make (i64-vec-len raw) 0))))))
+        (f/make-fse (f/fse-log table) (decorate raw 0 (if (fx= kind 2) 2 0) (i64-vec-make (i64-vec-len raw) 0))))))
 
   ;; Converts an offset value (and literal-zero adjustment) into the actual backward distance.
   (def- offset-of ((v i64) (l i64) (a i64) (c i64) (d i64)) -> i64
