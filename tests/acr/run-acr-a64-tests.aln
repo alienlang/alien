@@ -893,10 +893,16 @@
               (t141 (run-a64-w11c t140 acr-comp alien-cli qemu verbose (a64-w11c-cells)))
               (t142 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case t141 acr-comp alien-cli qemu "t_perf_acr_http_home_rr" "4" 120 verbose)
-                      (record-skip t141 "t_perf_acr_http_home_rr [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t142 0))
-                     " FAIL=" (str (at t142 1)) " SKIP=" (str (at t142 2)) " ==="))
-         (if (fx= (at t141 1) 0) 0 1))))))
+                      (record-skip t141 "t_perf_acr_http_home_rr [aarch64]: build/alien CLI not found")))
+              ;; The exp.cron, exp.protobuf and exp.dwarf_line switches whose x86-64 dispatch restores a temp between
+              ;; the table load and `jmp r11`, compiled and run under the AArch64 CFG verifier.
+              (t143 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case-flags t142 acr-comp alien-cli qemu "t_r98_acr_jtbl_restore" "4" 240 verbose
+                        (list "--strict-types"))
+                      (record-skip t142 "t_r98_acr_jtbl_restore [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t143 0))
+                     " FAIL=" (str (at t143 1)) " SKIP=" (str (at t143 2)) " ==="))
+         (if (fx= (at t143 1) 0) 0 1))))))
 
 ;; Run the mixed cron and dense-switch fixture at both tiers before the rest of the suite.
 (def- run-a64-cfg-regression ((opts (map str any))) -> i64 (!io !fs-ro !exec)
