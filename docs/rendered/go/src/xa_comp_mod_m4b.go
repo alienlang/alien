@@ -835,10 +835,11 @@ func xaAirM4bNonjitStubsIr(rtNames any) any {
 	}()
 	a3 := func() any { if (xaSbHasP("rt_w2s_jit_cli_cleanup", rtNames) == nil) { return xaAsm(a2, label("rt_w2s_jit_cli_cleanup"), ret()) }; return a2 }()
 	base := reverse(xaAirM4bStandaloneJitStubs(xaAirRtStandaloneJitAlts(), rtNames, a3))
-	if alTruthy(xaRtAeadNeededP(rtNames)) {
-		return xaAppendFast(base, xaRtAeadX64Ir())
+	withAead := func() any { if alTruthy(xaRtAeadNeededP(rtNames)) { return xaAppendFast(base, xaRtAeadX64Ir()) }; return base }()
+	if alTruthy(xaRtFfiBmi2NeededP(rtNames)) {
+		return xaAppendFast(withAead, xaRtFfiBmi2X64Ir())
 	} else {
-		return base
+		return withAead
 	}
 }
 
@@ -884,7 +885,7 @@ func xaAirM4bJitCompatIr() any {
 				),
 			),
 		),
-		xaRtAeadX64Ir(),
+		xaAppendFast(xaRtAeadX64Ir(), xaRtFfiBmi2X64Ir()),
 	)
 }
 

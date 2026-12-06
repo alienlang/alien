@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 30 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 32 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6964,9 +6964,123 @@ function xaAirRtPalFfiMemeqRoutines() {
               ]
             ]
           ],
+          [
+            sym("if"),
+            [sym("u<="), sym("n"), 32n],
+            [
+              sym("let"),
+              [
+                [sym("p1"), sym("ptr"), [sym("i64->ptr"), sym("a1")]],
+                [sym("p2"), sym("ptr"), [sym("i64->ptr"), sym("a2")]]
+              ],
+              [
+                sym("if"),
+                [sym("u<="), sym("n"), 16n],
+                [
+                  sym("ret"),
+                  [
+                    sym("if"),
+                    [
+                      sym("=="),
+                      [
+                        sym("or"),
+                        [sym("xor"), [sym("load"), sym("i64"), sym("p1"), 0n], [sym("load"), sym("i64"), sym("p2"), 0n]],
+                        [
+                          sym("xor"),
+                          [sym("load"), sym("i64"), sym("p1"), [sym("-"), sym("n"), 8n]],
+                          [sym("load"), sym("i64"), sym("p2"), [sym("-"), sym("n"), 8n]]
+                        ]
+                      ],
+                      0n
+                    ],
+                    [sym("true")],
+                    [null]
+                  ]
+                ],
+                [
+                  sym("ret"),
+                  [
+                    sym("if"),
+                    [
+                      sym("=="),
+                      [
+                        sym("or"),
+                        [
+                          sym("or"),
+                          [sym("xor"), [sym("load"), sym("i64"), sym("p1"), 0n], [sym("load"), sym("i64"), sym("p2"), 0n]],
+                          [sym("xor"), [sym("load"), sym("i64"), sym("p1"), 8n], [sym("load"), sym("i64"), sym("p2"), 8n]]
+                        ],
+                        [
+                          sym("or"),
+                          [
+                            sym("xor"),
+                            [sym("load"), sym("i64"), sym("p1"), [sym("-"), sym("n"), 16n]],
+                            [sym("load"), sym("i64"), sym("p2"), [sym("-"), sym("n"), 16n]]
+                          ],
+                          [
+                            sym("xor"),
+                            [sym("load"), sym("i64"), sym("p1"), [sym("-"), sym("n"), 8n]],
+                            [sym("load"), sym("i64"), sym("p2"), [sym("-"), sym("n"), 8n]]
+                          ]
+                        ]
+                      ],
+                      0n
+                    ],
+                    [sym("true")],
+                    [null]
+                  ]
+                ]
+              ]
+            ]
+          ],
           [sym("tailcall"), "rt_w1d_eq_bytes_val", sym("a1"), sym("n"), sym("a2"), sym("n")]
         ]
       ]
+    ]
+  ];
+}
+
+/** Portable stubs for the x86-64 BMI1/BMI2 LEB128/ZigZag hardware leaves on non-x86-64-SysV targets. */
+function xaAirRtPalFfiBmi2Nonx64Stubs() {
+  return [
+    [
+      sym("routine"),
+      "rt_ffi_bmi2_probe",
+      [[sym("dummy"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("ret"), 2n]
+    ],
+    [
+      sym("routine"),
+      "rt_ffi_leb128_dec_bmi2",
+      [
+        [sym("s"), sym("i64")],
+        [sym("pos"), sym("i64")],
+        [sym("end"), sym("i64")],
+        [sym("dst"), sym("i64")],
+        [sym("mc"), sym("i64")]
+      ],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [sym("ret"), [sym("fix-word"), -8n]]
+    ],
+    [
+      sym("routine"),
+      "rt_ffi_leb128_enc_bmi2",
+      [
+        [sym("src"), sym("i64")],
+        [sym("mc"), sym("i64")],
+        [sym("out"), sym("i64")],
+        [sym("pos"), sym("i64")],
+        [sym("cap"), sym("i64")]
+      ],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [sym("ret"), [sym("fix-word"), -8n]]
     ]
   ];
 }
@@ -6988,6 +7102,35 @@ function xaAirRtPalFfiLeb128ReadRoutines() {
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [sym("fp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]]],
+          [sym("bf"), sym("i64"), [sym("load"), sym("i64"), sym("fp"), 0n]]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("bf"), 0n],
+          [
+            sym("progn"),
+            [sym("set!"), sym("bf"), [sym("call"), "rt_ffi_bmi2_probe", 0n]],
+            [sym("store"), sym("i64"), sym("fp"), 0n, sym("bf")]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("bf"), 1n],
+          [
+            sym("tailcall"),
+            "rt_ffi_leb128_dec_bmi2",
+            sym("s"),
+            sym("pos"),
+            sym("end"),
+            sym("out"),
+            [sym("if"), [sym("=="), sym("zz"), 0n], -1n, -2n]
+          ]
+        ]
+      ],
       [sym("if"), [sym(">="), sym("pos"), sym("end")], [sym("ret"), [sym("fix-word"), -8n]]],
       [
         sym("let"),
@@ -7276,6 +7419,28 @@ function xaAirRtPalFfiLeb128ReadRoutines() {
           ]
         ],
         [
+          sym("if"),
+          [
+            sym("=="),
+            [
+              sym("load"),
+              sym("i64"),
+              [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+              0n
+            ],
+            1n
+          ],
+          [
+            sym("tailcall"),
+            "rt_ffi_leb128_dec_bmi2",
+            [sym("shr"), sym("ws"), 3n],
+            [sym("shr"), sym("wp"), 3n],
+            [sym("shr"), sym("we"), 3n],
+            [sym("+"), [sym("shr"), sym("wo"), 3n], [sym("sar"), sym("wf"), 3n]],
+            -1n
+          ]
+        ],
+        [
           sym("tailcall"),
           "rt_ffi_read_leb128_core",
           [sym("shr"), sym("ws"), 3n],
@@ -7348,6 +7513,28 @@ function xaAirRtPalFfiLeb128ReadRoutines() {
           ]
         ],
         [
+          sym("if"),
+          [
+            sym("=="),
+            [
+              sym("load"),
+              sym("i64"),
+              [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+              0n
+            ],
+            1n
+          ],
+          [
+            sym("tailcall"),
+            "rt_ffi_leb128_dec_bmi2",
+            [sym("shr"), sym("ws"), 3n],
+            [sym("shr"), sym("wp"), 3n],
+            [sym("shr"), sym("we"), 3n],
+            [sym("+"), [sym("shr"), sym("wo"), 3n], [sym("sar"), sym("wf"), 3n]],
+            -2n
+          ]
+        ],
+        [
           sym("tailcall"),
           "rt_ffi_read_leb128_core",
           [sym("shr"), sym("ws"), 3n],
@@ -7377,6 +7564,27 @@ function xaAirRtPalFfiLeb128WriteRoutines() {
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [sym("fp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]]],
+          [sym("bf"), sym("i64"), [sym("load"), sym("i64"), sym("fp"), 0n]]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("bf"), 0n],
+          [
+            sym("progn"),
+            [sym("set!"), sym("bf"), [sym("call"), "rt_ffi_bmi2_probe", 0n]],
+            [sym("store"), sym("i64"), sym("fp"), 0n, sym("bf")]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("bf"), 1n],
+          [sym("tailcall"), "rt_ffi_leb128_enc_bmi2", sym("u"), -1n, sym("out"), sym("pos"), sym("cap")]
+        ]
+      ],
       [sym("if"), [sym(">="), sym("pos"), sym("cap")], [sym("ret"), [sym("fix-word"), -8n]]],
       [
         sym("if"),
@@ -7567,6 +7775,28 @@ function xaAirRtPalFfiLeb128WriteRoutines() {
           [sym("tailcall"), "rt_ffi_write_leb128_slow", sym("ov"), sym("pv"), sym("cv"), sym("vv"), 0n]
         ],
         [
+          sym("if"),
+          [
+            sym("=="),
+            [
+              sym("load"),
+              sym("i64"),
+              [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+              0n
+            ],
+            1n
+          ],
+          [
+            sym("tailcall"),
+            "rt_ffi_leb128_enc_bmi2",
+            [sym("shr"), sym("wv"), 3n],
+            -1n,
+            [sym("shr"), sym("wo"), 3n],
+            [sym("shr"), sym("wp"), 3n],
+            [sym("shr"), sym("wc"), 3n]
+          ]
+        ],
+        [
           sym("tailcall"),
           "rt_ffi_write_leb128_core",
           [sym("shr"), sym("wo"), 3n],
@@ -7614,6 +7844,28 @@ function xaAirRtPalFfiLeb128WriteRoutines() {
         [
           sym("let"),
           [[sym("v"), sym("i64"), [sym("sar"), sym("wv"), 3n]]],
+          [
+            sym("if"),
+            [
+              sym("=="),
+              [
+                sym("load"),
+                sym("i64"),
+                [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                0n
+              ],
+              1n
+            ],
+            [
+              sym("tailcall"),
+              "rt_ffi_leb128_enc_bmi2",
+              sym("v"),
+              -2n,
+              [sym("shr"), sym("wo"), 3n],
+              [sym("shr"), sym("wp"), 3n],
+              [sym("shr"), sym("wc"), 3n]
+            ]
+          ],
           [
             sym("tailcall"),
             "rt_ffi_write_leb128_core",
@@ -7774,6 +8026,28 @@ function xaAirRtPalFfiLeb128WriteRoutines() {
             ]
           ],
           [
+            sym("if"),
+            [
+              sym("=="),
+              [
+                sym("load"),
+                sym("i64"),
+                [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                0n
+              ],
+              1n
+            ],
+            [
+              sym("tailcall"),
+              "rt_ffi_leb128_enc_bmi2",
+              sym("v"),
+              -2n,
+              [sym("shr"), sym("wo"), 3n],
+              [sym("shr"), sym("wp"), 3n],
+              [sym("shr"), sym("wc"), 3n]
+            ]
+          ],
+          [
             sym("tailcall"),
             "rt_ffi_write_leb128_core",
             [sym("shr"), sym("wo"), 3n],
@@ -7788,11 +8062,11 @@ function xaAirRtPalFfiLeb128WriteRoutines() {
 }
 
 /**
- * Bulk frameless non-overlapping ZigZag LEB128 array decoder/encoder (`ffi-read-zigzag-array`, `ffi-write-zigzag-array`).
+ * Bulk frameless non-overlapping ZigZag LEB128 array decoder (`ffi-read-zigzag-array`).
  * Source and destination buffers must not overlap (same contract as `ffi-memcpy` / `ffi-copy-at`).
  */
 // local
-function xaAirRtPalFfiLeb128ArrayRoutines() {
+function xaAirRtPalFfiLeb128ReadArrayRoutines() {
   return [
     [
       sym("routine"),
@@ -7807,6 +8081,35 @@ function xaAirRtPalFfiLeb128ArrayRoutines() {
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [sym("fp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]]],
+          [sym("bf"), sym("i64"), [sym("load"), sym("i64"), sym("fp"), 0n]]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("bf"), 0n],
+          [
+            sym("progn"),
+            [sym("set!"), sym("bf"), [sym("call"), "rt_ffi_bmi2_probe", 0n]],
+            [sym("store"), sym("i64"), sym("fp"), 0n, sym("bf")]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("bf"), 1n],
+          [
+            sym("tailcall"),
+            "rt_ffi_leb128_dec_bmi2",
+            sym("s"),
+            sym("pos"),
+            sym("end"),
+            sym("dst"),
+            sym("cnt")
+          ]
+        ]
+      ],
       [
         sym("let"),
         [
@@ -8135,6 +8438,28 @@ function xaAirRtPalFfiLeb128ArrayRoutines() {
           ]
         ],
         [
+          sym("if"),
+          [
+            sym("=="),
+            [
+              sym("load"),
+              sym("i64"),
+              [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+              0n
+            ],
+            1n
+          ],
+          [
+            sym("tailcall"),
+            "rt_ffi_leb128_dec_bmi2",
+            [sym("shr"), sym("ws"), 3n],
+            [sym("shr"), sym("wp"), 3n],
+            [sym("shr"), sym("we"), 3n],
+            [sym("shr"), sym("wd"), 3n],
+            [sym("shr"), sym("wc"), 3n]
+          ]
+        ],
+        [
           sym("tailcall"),
           "rt_ffi_read_zigzag_arr_core",
           [sym("shr"), sym("ws"), 3n],
@@ -8144,7 +8469,14 @@ function xaAirRtPalFfiLeb128ArrayRoutines() {
           [sym("shr"), sym("wc"), 3n]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Bulk frameless non-overlapping ZigZag LEB128 array encoder (`ffi-write-zigzag-array`). */
+// local
+function xaAirRtPalFfiLeb128WriteArrayRoutines() {
+  return [
     [
       sym("routine"),
       "rt_ffi_write_zigzag_arr_core",
@@ -8158,6 +8490,35 @@ function xaAirRtPalFfiLeb128ArrayRoutines() {
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [sym("fp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]]],
+          [sym("bf"), sym("i64"), [sym("load"), sym("i64"), sym("fp"), 0n]]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("bf"), 0n],
+          [
+            sym("progn"),
+            [sym("set!"), sym("bf"), [sym("call"), "rt_ffi_bmi2_probe", 0n]],
+            [sym("store"), sym("i64"), sym("fp"), 0n, sym("bf")]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("bf"), 1n],
+          [
+            sym("tailcall"),
+            "rt_ffi_leb128_enc_bmi2",
+            sym("src"),
+            sym("cnt"),
+            sym("out"),
+            sym("pos"),
+            sym("cap")
+          ]
+        ]
+      ],
       [
         sym("let"),
         [
@@ -8382,6 +8743,28 @@ function xaAirRtPalFfiLeb128ArrayRoutines() {
             sym("ov"),
             sym("pv"),
             sym("capv")
+          ]
+        ],
+        [
+          sym("if"),
+          [
+            sym("=="),
+            [
+              sym("load"),
+              sym("i64"),
+              [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+              0n
+            ],
+            1n
+          ],
+          [
+            sym("tailcall"),
+            "rt_ffi_leb128_enc_bmi2",
+            [sym("shr"), sym("ws"), 3n],
+            [sym("shr"), sym("wc"), 3n],
+            [sym("shr"), sym("wo"), 3n],
+            [sym("shr"), sym("wp"), 3n],
+            [sym("shr"), sym("wcap"), 3n]
           ]
         ],
         [
@@ -8908,15 +9291,16 @@ function xaAirRtPalFfiScanRoutines() {
       ]
     ],
     (() => {
-      const __th_1 = xaAirRtPalFfiLeb128ArrayRoutines();
-      const __th_2 = xaAppendFast(xaAirRtPalFfiLeb128WriteRoutines(), __th_1);
-      const __th_3 = xaAppendFast(xaAirRtPalFfiLeb128ReadRoutines(), __th_2);
-      const __th_4 = xaAppendFast(xaAirRtPalFfiMemeqRoutines(), __th_3);
-      const __th_5 = xaAppendFast(xaAirRtPalFfiParseI64Routines(), __th_4);
-      const __th_6 = xaAppendFast(xaAirRtPalFfiParseF64Routines(), __th_5);
-      const __th_7 = xaAppendFast(xaAirRtPalFfiJsonLong(), __th_6);
-      const __th_8 = xaAppendFast(xaAirRtPalFfiJsonEntry(), __th_7);
-      return xaAppendFast(xaAirRtPalFfiScanSlowRoutines(), __th_8);
+      const __th_1 = xaAirRtPalFfiLeb128WriteArrayRoutines();
+      const __th_2 = xaAppendFast(xaAirRtPalFfiLeb128ReadArrayRoutines(), __th_1);
+      const __th_3 = xaAppendFast(xaAirRtPalFfiLeb128WriteRoutines(), __th_2);
+      const __th_4 = xaAppendFast(xaAirRtPalFfiLeb128ReadRoutines(), __th_3);
+      const __th_5 = xaAppendFast(xaAirRtPalFfiMemeqRoutines(), __th_4);
+      const __th_6 = xaAppendFast(xaAirRtPalFfiParseI64Routines(), __th_5);
+      const __th_7 = xaAppendFast(xaAirRtPalFfiParseF64Routines(), __th_6);
+      const __th_8 = xaAppendFast(xaAirRtPalFfiJsonLong(), __th_7);
+      const __th_9 = xaAppendFast(xaAirRtPalFfiJsonEntry(), __th_8);
+      return xaAppendFast(xaAirRtPalFfiScanSlowRoutines(), __th_9);
     })()
   );
 }

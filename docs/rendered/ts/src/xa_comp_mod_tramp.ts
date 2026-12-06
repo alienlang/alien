@@ -1,8 +1,10 @@
-// [Alien pure view (ts) | 42 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 52 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -2325,5 +2327,511 @@ export function xaAirM4bTrampolineIrOpts(cliMainP: unknown): unknown {
 /** General-purpose trampoline layout used by JIT hosts and by template/self-test tooling. */
 export function xaAirM4bTrampolineIr(): unknown {
   return xaAirM4bTrampolineIrOpts(null);
+}
+
+/** Concatenate a list of raw byte integers into a binary string for `(ascii ...)`. */
+// local
+function xaRtBmi2Bytes(bs: unknown, acc: unknown): unknown {
+  if ((bs === null)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    return xaRtBmi2Bytes(tail(bs), cons(bytesByte(head(bs)), acc));
+  }
+}
+
+/** Emit `rt_ffi_bmi2_probe(rdi=dummy) -> rax` (1=BMI1+BMI2 available, 2=portable fallback). */
+// local
+function xaRtFfiBmi2ProbeOnto(acc: unknown): unknown {
+  return xaAsm(
+    acc,
+    label("rt_ffi_bmi2_probe"),
+    movRrip(8n, "rt_cli_envp"),
+    cmpRi(8n, 0n),
+    jcc("e", ".Lbmi2_cpuid"),
+    subRi(4n, 24n),
+    movRi(0n, 1162431553n),
+    movMr32(4n, 0n, 0n),
+    movRi(0n, 1330536270n),
+    movMr32(4n, 4n, 0n),
+    movRi(0n, 1229799999n),
+    movMr32(4n, 8n, 0n),
+    movRi(0n, 50n),
+    movMr8(4n, 12n, 0n),
+    movRi(0n, 61n),
+    movMr8(4n, 13n, 0n),
+    label(".Lbmi2_env_lp"),
+    movRm(9n, 8n, 0n),
+    cmpRi(9n, 0n),
+    jcc("e", ".Lbmi2_env_none"),
+    addRi(8n, 8n),
+    movRr(10n, 4n),
+    movRi(11n, 14n),
+    label(".Lbmi2_env_cmp"),
+    cmpRi(11n, 0n),
+    jcc("e", ".Lbmi2_env_hit"),
+    movzxRm8(0n, 9n, 0n),
+    movzxRm8(2n, 10n, 0n),
+    cmpRr(0n, 2n),
+    jcc("ne", ".Lbmi2_env_lp"),
+    addRi(9n, 1n),
+    addRi(10n, 1n),
+    subRi(11n, 1n),
+    jmp(".Lbmi2_env_cmp"),
+    label(".Lbmi2_env_hit"),
+    movzxRm8(0n, 9n, 0n),
+    cmpRi(0n, 49n),
+    jcc("ne", ".Lbmi2_env_lp"),
+    movzxRm8(0n, 9n, 1n),
+    cmpRi(0n, 0n),
+    jcc("ne", ".Lbmi2_env_lp"),
+    addRi(4n, 24n),
+    movRi(0n, 2n),
+    ret(),
+    label(".Lbmi2_env_none"),
+    addRi(4n, 24n),
+    label(".Lbmi2_cpuid"),
+    push(3n),
+    movRi(0n, 0n),
+    cpuid(),
+    cmpRi(0n, 7n),
+    jcc("b", ".Lbmi2_no"),
+    movRi(0n, 7n),
+    xorRr(1n, 1n),
+    cpuid(),
+    andRi(3n, 264n),
+    cmpRi(3n, 264n),
+    jcc("ne", ".Lbmi2_no"),
+    pop(3n),
+    movRi(0n, 1n),
+    ret(),
+    label(".Lbmi2_no"),
+    pop(3n),
+    movRi(0n, 2n),
+    ret()
+  );
+}
+
+/** Emit `rt_ffi_leb128_dec_bmi2` part A: frameless 1-byte single fast path + bulk ZigZag array PEXT loop. */
+// local
+function xaRtFfiBmi2DecArrOnto(acc: unknown): unknown {
+  const pextRaxR11 = xaRtBmi2Bytes([196n, 194n, 250n, 245n, 195n], null);
+  const pextRaxRbx = xaRtBmi2Bytes([196n, 226n, 250n, 245n, 195n], null);
+  return xaAsm(
+    acc,
+    label("rt_ffi_leb128_dec_bmi2"),
+    cmpRi(8n, 0n),
+    jcc("ge", ".Lbd_multi"),
+    cmpRr(6n, 2n),
+    jcc("ae", ".Lbd_err0"),
+    movzxRx8(0n, 7n, 6n),
+    cmpRi(0n, 128n),
+    jcc("ae", ".Lbd_multi"),
+    cmpRi(8n, -1n),
+    jcc("e", ".Lbd_1b_raw"),
+    movRr(10n, 0n),
+    shrRi(0n, 1n),
+    andRi(10n, 1n),
+    negR(10n),
+    xorRr(0n, 10n),
+    label(".Lbd_1b_raw"),
+    movMr(1n, 0n, 0n),
+    leaRm(0n, 6n, 1n),
+    shlRi(0n, 3n),
+    ret(),
+    label(".Lbd_err0"),
+    movRi(0n, -8n),
+    ret(),
+    label(".Lbd_multi"),
+    push(3n),
+    push(12n),
+    movRr(12n, 1n),
+    addRr(2n, 7n),
+    addRr(6n, 7n),
+    cmpRi(8n, 0n),
+    jcc("e", ".Lbd_done"),
+    movRi(9n, -9187201950435737472n),
+    movRi(3n, 9187201950435737471n),
+    cmpRi(8n, 0n),
+    jcc("l", ".Lbd_one"),
+    label(".Lbd_arr_lp"),
+    movRr(0n, 2n),
+    subRr(0n, 6n),
+    cmpRi(0n, 10n),
+    jcc("b", ".Lbd_arr_tail"),
+    movRm(0n, 6n, 0n),
+    movRr(10n, 0n),
+    notR(10n),
+    andRr(10n, 9n),
+    jcc("e", ".Lbd_arr_910"),
+    leaRm(11n, 10n, -1n),
+    xorRr(11n, 10n),
+    andRr(11n, 3n),
+    ascii(pextRaxR11),
+    bsfRr(10n, 10n),
+    addRi(10n, 1n),
+    shrRi(10n, 3n),
+    addRr(6n, 10n),
+    label(".Lbd_arr_zz"),
+    movRr(11n, 0n),
+    shrRi(0n, 1n),
+    andRi(11n, 1n),
+    negR(11n),
+    xorRr(0n, 11n),
+    movMr(12n, 0n, 0n),
+    addRi(12n, 8n),
+    subRi(8n, 1n),
+    jcc("ne", ".Lbd_arr_lp"),
+    jmp(".Lbd_done"),
+    label(".Lbd_arr_910"),
+    ascii(pextRaxRbx),
+    movzxRm8(10n, 6n, 8n),
+    cmpRi(10n, 128n),
+    jcc("ae", ".Lbd_arr_10"),
+    shlRi(10n, 56n),
+    orRr(0n, 10n),
+    addRi(6n, 9n),
+    jmp(".Lbd_arr_zz"),
+    label(".Lbd_arr_10"),
+    andRi(10n, 127n),
+    shlRi(10n, 56n),
+    orRr(0n, 10n),
+    movzxRm8(11n, 6n, 9n),
+    cmpRi(11n, 1n),
+    jcc("a", ".Lbd_err"),
+    shlRi(11n, 63n),
+    orRr(0n, 11n),
+    addRi(6n, 10n),
+    jmp(".Lbd_arr_zz"),
+    label(".Lbd_arr_tail"),
+    xorRr(0n, 0n),
+    xorRr(1n, 1n),
+    label(".Lbd_at_b"),
+    cmpRr(6n, 2n),
+    jcc("ae", ".Lbd_err"),
+    movzxRm8(10n, 6n, 0n),
+    addRi(6n, 1n),
+    cmpRi(1n, 63n),
+    jcc("e", ".Lbd_at_b9"),
+    movRr(11n, 10n),
+    andRi(11n, 127n),
+    shlRcl(11n),
+    orRr(0n, 11n),
+    cmpRi(10n, 128n),
+    jcc("b", ".Lbd_at_st"),
+    addRi(1n, 7n),
+    jmp(".Lbd_at_b"),
+    label(".Lbd_at_b9"),
+    cmpRi(10n, 1n),
+    jcc("a", ".Lbd_err"),
+    shlRi(10n, 63n),
+    orRr(0n, 10n),
+    label(".Lbd_at_st"),
+    movRr(11n, 0n),
+    shrRi(0n, 1n),
+    andRi(11n, 1n),
+    negR(11n),
+    xorRr(0n, 11n),
+    movMr(12n, 0n, 0n),
+    addRi(12n, 8n),
+    subRi(8n, 1n),
+    jcc("ne", ".Lbd_arr_tail"),
+    jmp(".Lbd_done")
+  );
+}
+
+/** Emit `rt_ffi_leb128_dec_bmi2` part B: multi-byte single scalar PEXT decoder (-1 unsigned, -2 zigzag) + exit. */
+// local
+function xaRtFfiBmi2DecOneOnto(acc: unknown): unknown {
+  const pextRaxR11 = xaRtBmi2Bytes([196n, 194n, 250n, 245n, 195n], null);
+  const pextRaxRbx = xaRtBmi2Bytes([196n, 226n, 250n, 245n, 195n], null);
+  return xaAsm(
+    acc,
+    label(".Lbd_one"),
+    movRr(0n, 2n),
+    subRr(0n, 6n),
+    cmpRi(0n, 10n),
+    jcc("b", ".Lbd_one_tail"),
+    movRm(0n, 6n, 0n),
+    movRr(10n, 0n),
+    notR(10n),
+    andRr(10n, 9n),
+    jcc("e", ".Lbd_one_910"),
+    leaRm(11n, 10n, -1n),
+    xorRr(11n, 10n),
+    andRr(11n, 3n),
+    ascii(pextRaxR11),
+    bsfRr(10n, 10n),
+    addRi(10n, 1n),
+    shrRi(10n, 3n),
+    addRr(6n, 10n),
+    jmp(".Lbd_one_st"),
+    label(".Lbd_one_910"),
+    ascii(pextRaxRbx),
+    movzxRm8(10n, 6n, 8n),
+    cmpRi(10n, 128n),
+    jcc("ae", ".Lbd_one_10"),
+    shlRi(10n, 56n),
+    orRr(0n, 10n),
+    addRi(6n, 9n),
+    jmp(".Lbd_one_st"),
+    label(".Lbd_one_10"),
+    andRi(10n, 127n),
+    shlRi(10n, 56n),
+    orRr(0n, 10n),
+    movzxRm8(11n, 6n, 9n),
+    cmpRi(11n, 1n),
+    jcc("a", ".Lbd_err"),
+    shlRi(11n, 63n),
+    orRr(0n, 11n),
+    addRi(6n, 10n),
+    jmp(".Lbd_one_st"),
+    label(".Lbd_one_tail"),
+    xorRr(0n, 0n),
+    xorRr(1n, 1n),
+    label(".Lbd_ot_b"),
+    cmpRr(6n, 2n),
+    jcc("ae", ".Lbd_err"),
+    movzxRm8(10n, 6n, 0n),
+    addRi(6n, 1n),
+    cmpRi(1n, 63n),
+    jcc("e", ".Lbd_ot_b9"),
+    movRr(11n, 10n),
+    andRi(11n, 127n),
+    shlRcl(11n),
+    orRr(0n, 11n),
+    cmpRi(10n, 128n),
+    jcc("b", ".Lbd_one_st"),
+    addRi(1n, 7n),
+    jmp(".Lbd_ot_b"),
+    label(".Lbd_ot_b9"),
+    cmpRi(10n, 1n),
+    jcc("a", ".Lbd_err"),
+    shlRi(10n, 63n),
+    orRr(0n, 10n),
+    label(".Lbd_one_st"),
+    cmpRi(8n, -1n),
+    jcc("e", ".Lbd_one_raw"),
+    movRr(11n, 0n),
+    shrRi(0n, 1n),
+    andRi(11n, 1n),
+    negR(11n),
+    xorRr(0n, 11n),
+    label(".Lbd_one_raw"),
+    movMr(12n, 0n, 0n),
+    label(".Lbd_done"),
+    movRr(0n, 6n),
+    subRr(0n, 7n),
+    shlRi(0n, 3n),
+    pop(12n),
+    pop(3n),
+    ret(),
+    label(".Lbd_err"),
+    movRi(0n, -8n),
+    pop(12n),
+    pop(3n),
+    ret()
+  );
+}
+
+/** Emit `rt_ffi_leb128_enc_bmi2` part A: zero-push frameless array & 1-byte single encoder (atomic on cap full). */
+// local
+function xaRtFfiBmi2EncArrOnto(acc: unknown): unknown {
+  return xaAsm(
+    acc,
+    label("rt_ffi_leb128_enc_bmi2"),
+    cmpRi(6n, 0n),
+    jcc("ge", ".Lbe_arr_entry"),
+    cmpRr(1n, 8n),
+    jcc("ae", ".Lbe_err0"),
+    movRr(0n, 7n),
+    cmpRi(6n, -1n),
+    jcc("e", ".Lbe_1b_chk"),
+    movRr(10n, 0n),
+    shlRi(0n, 1n),
+    sarRi(10n, 63n),
+    xorRr(0n, 10n),
+    label(".Lbe_1b_chk"),
+    cmpRi(0n, 128n),
+    jcc("ae", ".Lbe_one_mb"),
+    movXr8(2n, 1n, 0n),
+    leaRm(0n, 1n, 1n),
+    shlRi(0n, 3n),
+    ret(),
+    label(".Lbe_err0"),
+    movRi(0n, -8n),
+    ret(),
+    label(".Lbe_arr_entry"),
+    movRr(11n, 2n),
+    addRr(11n, 1n),
+    addRr(8n, 2n),
+    cmpRi(6n, 0n),
+    jcc("e", ".Lbe_done"),
+    label(".Lbe_arr_lp"),
+    movRr(0n, 8n),
+    subRr(0n, 11n),
+    cmpRi(0n, 10n),
+    jcc("b", ".Lbe_arr_tail"),
+    movRm(0n, 7n, 0n),
+    addRi(7n, 8n),
+    movRr(1n, 0n),
+    shlRi(0n, 1n),
+    sarRi(1n, 63n),
+    xorRr(0n, 1n),
+    cmpRi(0n, 128n),
+    jcc("ae", ".Lbe_arr_mb"),
+    movMr8(11n, 0n, 0n),
+    addRi(11n, 1n),
+    subRi(6n, 1n),
+    jcc("ne", ".Lbe_arr_lp"),
+    jmp(".Lbe_done"),
+    label(".Lbe_arr_mb"),
+    movRr(1n, 0n),
+    orRi(1n, 128n),
+    movMr8(11n, 0n, 1n),
+    shrRi(0n, 7n),
+    addRi(11n, 1n),
+    cmpRi(0n, 128n),
+    jcc("ae", ".Lbe_arr_mb"),
+    movMr8(11n, 0n, 0n),
+    addRi(11n, 1n),
+    subRi(6n, 1n),
+    jcc("ne", ".Lbe_arr_lp"),
+    jmp(".Lbe_done"),
+    label(".Lbe_arr_tail"),
+    movRm(0n, 7n, 0n),
+    addRi(7n, 8n),
+    movRr(1n, 0n),
+    shlRi(0n, 1n),
+    sarRi(1n, 63n),
+    xorRr(0n, 1n),
+    movRr(9n, 0n),
+    movRi(10n, 1n),
+    label(".Lbe_at_cnt"),
+    cmpRi(9n, 128n),
+    jcc("b", ".Lbe_at_chk"),
+    shrRi(9n, 7n),
+    addRi(10n, 1n),
+    jmp(".Lbe_at_cnt"),
+    label(".Lbe_at_chk"),
+    movRr(9n, 8n),
+    subRr(9n, 11n),
+    cmpRr(9n, 10n),
+    jcc("b", ".Lbe_err0"),
+    label(".Lbe_at_wr"),
+    cmpRi(0n, 128n),
+    jcc("b", ".Lbe_at_last"),
+    movRr(1n, 0n),
+    orRi(1n, 128n),
+    movMr8(11n, 0n, 1n),
+    shrRi(0n, 7n),
+    addRi(11n, 1n),
+    jmp(".Lbe_at_wr"),
+    label(".Lbe_at_last"),
+    movMr8(11n, 0n, 0n),
+    addRi(11n, 1n),
+    subRi(6n, 1n),
+    jcc("ne", ".Lbe_arr_tail"),
+    jmp(".Lbe_done")
+  );
+}
+
+/** Emit `rt_ffi_leb128_enc_bmi2` part B: zero-push multi-byte single scalar encoder (atomic on cap full). */
+// local
+function xaRtFfiBmi2EncOneOnto(acc: unknown): unknown {
+  return xaAsm(
+    acc,
+    label(".Lbe_one_mb"),
+    movRr(11n, 2n),
+    addRr(11n, 1n),
+    addRr(8n, 2n),
+    movRr(9n, 8n),
+    subRr(9n, 11n),
+    cmpRi(9n, 10n),
+    jcc("b", ".Lbe_one_tail"),
+    label(".Lbe_one_lp"),
+    movRr(1n, 0n),
+    orRi(1n, 128n),
+    movMr8(11n, 0n, 1n),
+    shrRi(0n, 7n),
+    addRi(11n, 1n),
+    cmpRi(0n, 128n),
+    jcc("ae", ".Lbe_one_lp"),
+    movMr8(11n, 0n, 0n),
+    addRi(11n, 1n),
+    label(".Lbe_done"),
+    movRr(0n, 11n),
+    subRr(0n, 2n),
+    shlRi(0n, 3n),
+    ret(),
+    label(".Lbe_one_tail"),
+    movRr(9n, 0n),
+    movRi(10n, 1n),
+    label(".Lbe_ot_cnt"),
+    cmpRi(9n, 128n),
+    jcc("b", ".Lbe_ot_chk"),
+    shrRi(9n, 7n),
+    addRi(10n, 1n),
+    jmp(".Lbe_ot_cnt"),
+    label(".Lbe_ot_chk"),
+    movRr(9n, 8n),
+    subRr(9n, 11n),
+    cmpRr(9n, 10n),
+    jcc("b", ".Lbe_err0"),
+    jmp(".Lbe_one_lp")
+  );
+}
+
+/** True when any LEB128/ZigZag FFI runtime routine is in the shaken runtime routine set `rt-names`. */
+export function xaRtFfiBmi2NeededP(rtNames: unknown): unknown {
+  return (
+    al_bool((!(xaSbHasP("rt_ffi_read_leb128_core", rtNames) === null))) ||
+    (
+      al_bool((!(xaSbHasP("rt_ffi_read_zigzag_arr_core", rtNames) === null))) ||
+      (
+        al_bool((!(xaSbHasP("rt_ffi_write_leb128_core", rtNames) === null))) ||
+        al_bool((!(xaSbHasP("rt_ffi_write_zigzag_arr_core", rtNames) === null)))
+      )
+    )
+  );
+}
+
+/** True when any LEB128/ZigZag FFI runtime routine appears in AIR-L function list `fns`. */
+export function xaRtFfiBmi2NeededPFns(fns: unknown): unknown {
+  if ((fns === null)) {
+    return null;
+  } else {
+    const nm = al_str(xaAirFnName(head(fns)));
+    if ((al_equal(nm, "rt_ffi_read_leb128_core") ||
+      al_equal(nm, "rt_ffi_read_zigzag_arr_core") ||
+      al_equal(nm, "rt_ffi_write_leb128_core") ||
+      al_equal(nm, "rt_ffi_write_zigzag_arr_core"))) {
+      return true;
+    } else {
+      return xaRtFfiBmi2NeededPFns(tail(fns));
+    }
+  }
+}
+
+/** Append the x86-64 BMI2 LEB128/ZigZag hardware leaf suite onto `base` if `rt-mod` includes any LEB128 core routine. */
+export function xaRtFfiBmi2MaybeAppend(base: unknown, rtMod: unknown): unknown {
+  if (al_truthy(xaRtFfiBmi2NeededPFns(xaAirModFuncs(rtMod)))) {
+    return xaAppendFast(base, xaRtFfiBmi2X64Ir());
+  } else {
+    return base;
+  }
+}
+
+/** Emit the x86-64 BMI1/BMI2 LEB128/ZigZag hardware leaf suite as an xa-asm IR list. */
+export function xaRtFfiBmi2X64Ir(): unknown {
+  return reverse(
+    (() => {
+      const __th_1 = null;
+      const __th_2 = xaRtFfiBmi2ProbeOnto(__th_1);
+      const __th_3 = xaRtFfiBmi2DecArrOnto(__th_2);
+      const __th_4 = xaRtFfiBmi2DecOneOnto(__th_3);
+      const __th_5 = xaRtFfiBmi2EncArrOnto(__th_4);
+      return xaRtFfiBmi2EncOneOnto(__th_5);
+    })()
+  );
 }
 

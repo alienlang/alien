@@ -354,7 +354,10 @@ xa_be_x64_ffi_nogc_p(Nm) ->
         (Nm =:= "rt_ffi_write_leb128") orelse
         (Nm =:= "rt_ffi_write_zigzag") orelse
         (Nm =:= "rt_ffi_write_zigzag_from") orelse
-        (Nm =:= "rt_ffi_write_zigzag_array")).
+        (Nm =:= "rt_ffi_write_zigzag_array") orelse
+        (Nm =:= "rt_ffi_bmi2_probe") orelse
+        (Nm =:= "rt_ffi_leb128_dec_bmi2") orelse
+        (Nm =:= "rt_ffi_leb128_enc_bmi2")).
 
 %% Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
 %% safepoint flags and avoid forcing a counted GC frame (O(1) char-bucketed dispatch).
@@ -907,7 +910,8 @@ xa_be_x64_rt_fixed_arity_2(RtName) ->
                 (RtName =:= "rt_fbip_reverse") orelse
                 (RtName =:= "rt_ffi_alloc_buf") orelse
                 (RtName =:= "rt_ffi_state_set") orelse
-                (RtName =:= "rt_ffi_secret_alloc")) of
+                (RtName =:= "rt_ffi_secret_alloc") orelse
+                (RtName =:= "rt_ffi_bmi2_probe")) of
                 true -> 1;
                 false -> case ((RtName =:= "rt_ffi_free_buf") orelse (RtName =:= "rt_ffi_zeroize")) of
                     true -> 2;
@@ -915,7 +919,10 @@ xa_be_x64_rt_fixed_arity_2(RtName) ->
                         (RtName =:= "rt_fbip_map_put") orelse
                         (RtName =:= "rt_fbip_ffi_read_f64_vec_into")) of
                         true -> 3;
-                        false -> -1
+                        false -> case ((RtName =:= "rt_ffi_leb128_dec_bmi2") orelse (RtName =:= "rt_ffi_leb128_enc_bmi2")) of
+                            true -> 5;
+                            false -> -1
+                        end
                     end
                 end
             end
