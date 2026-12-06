@@ -834,7 +834,12 @@ func xaAirM4bNonjitStubsIr(rtNames any) any {
 		}
 	}()
 	a3 := func() any { if (xaSbHasP("rt_w2s_jit_cli_cleanup", rtNames) == nil) { return xaAsm(a2, label("rt_w2s_jit_cli_cleanup"), ret()) }; return a2 }()
-	return reverse(xaAirM4bStandaloneJitStubs(xaAirRtStandaloneJitAlts(), rtNames, a3))
+	base := reverse(xaAirM4bStandaloneJitStubs(xaAirRtStandaloneJitAlts(), rtNames, a3))
+	if alTruthy(xaRtAeadNeededP(rtNames)) {
+		return xaAppendFast(base, xaRtAeadX64Ir())
+	} else {
+		return base
+	}
 }
 
 // Emit the 16 `rt_err_i64_r0..15` compatibility stubs jumping to `rt_err_not_num` for JIT-emitted code in M4b binaries.
@@ -849,34 +854,37 @@ func xaAirM4bJitErrI64Stubs(i any, acc any) any {
 	}
 }
 
-// Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) for M4b.
+// Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) and AEAD HW leaves for M4b.
 func xaAirM4bJitCompatIr() any {
-	return reverse(
-		xaAirM4bJitErrI64Stubs(
-			0,
-			xaAsm(
-				nil,
-				label("rt_bytes_notstr"),
-				jmp("rt_err_not_str"),
-				label("rt_f64_xmm0_to_int"),
-				movqRx(1, 0),
-				shrRi(1, 52),
-				andRi(1, 2047),
-				cmpRi(1, 2047),
-				jcc("e", "rt_err_type"),
-				cvttsd2siRx(7, 0),
-				movRi(1, 1),
-				shlRi(1, 63),
-				cmpRr(7, 1),
-				jcc("ne", "rt_i64_to_val"),
-				movqRx(1, 0),
-				movRi(2, 50144),
-				shlRi(2, 48),
-				cmpRr(1, 2),
-				jcc("ne", "rt_err_type"),
-				jmp("rt_i64_to_val"),
+	return xaAppendFast(
+		reverse(
+			xaAirM4bJitErrI64Stubs(
+				0,
+				xaAsm(
+					nil,
+					label("rt_bytes_notstr"),
+					jmp("rt_err_not_str"),
+					label("rt_f64_xmm0_to_int"),
+					movqRx(1, 0),
+					shrRi(1, 52),
+					andRi(1, 2047),
+					cmpRi(1, 2047),
+					jcc("e", "rt_err_type"),
+					cvttsd2siRx(7, 0),
+					movRi(1, 1),
+					shlRi(1, 63),
+					cmpRr(7, 1),
+					jcc("ne", "rt_i64_to_val"),
+					movqRx(1, 0),
+					movRi(2, 50144),
+					shlRi(2, 48),
+					cmpRr(1, 2),
+					jcc("ne", "rt_err_type"),
+					jmp("rt_i64_to_val"),
+				),
 			),
 		),
+		xaRtAeadX64Ir(),
 	)
 }
 

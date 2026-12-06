@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 120 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 122 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -177,9 +177,25 @@ def xa_air_rt_add_tramp_lbls(m):
     __th_10 = xa_sb_put("rt_lib_run_init_on_tc", ["rt_lib_run_init_on_tc", None, 1], __th_9)
     __th_11 = xa_sb_put("xa_init_program", ["xa_init_program", None, 0], __th_10)
     __th_12 = xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", None, 3], __th_11)
-    return xa_sb_put("rt_crc32c_hw", ["rt_crc32c_hw", None, 3], __th_12)
+    __th_13 = xa_sb_put("rt_crc32c_hw", ["rt_crc32c_hw", None, 3], __th_12)
+    __th_14 = xa_sb_put("rt_aead_hw_probe", ["rt_aead_hw_probe", None, 1], __th_13)
+    __th_15 = xa_sb_put("rt_aead_aes128_ecb_hw", ["rt_aead_aes128_ecb_hw", None, 1], __th_14)
+    __th_16 = xa_sb_put("rt_aead_aes128_gcm_hw", ["rt_aead_aes128_gcm_hw", None, 1], __th_15)
+    return xa_sb_put("rt_aead_chacha20_avx2", ["rt_aead_chacha20_avx2", None, 1], __th_16)
 
-# Assembles merged runtime forms for a specific target, layering Win32 PAL overrides only on Windows targets.
+# True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
+def xa_air_rt_target_x64_sysv_p(target):
+    return (
+        (
+            al_bool((not al_truthy(xa_air_rt_target_windows_p(target))))
+            if al_truthy(string_eq_at(target, 0, "x86-64"))
+            else None
+        )
+        if stringp(target)
+        else None
+    )
+
+# Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 AEAD stubs.
 def xa_air_rt_full_merged_forms_for(target):
     if al_truthy(xa_air_rt_target_windows_p(target)):
         data_list = [
@@ -198,6 +214,7 @@ def xa_air_rt_full_merged_forms_for(target):
             xa_air_rt_core_routines(),
             xa_air_rt_w1n_routines(),
             xa_air_rt_w1d_routines(),
+            xa_air_rt_w1d_aead_nonx64_stubs(),
             xa_air_rt_w1s_routines(),
             xa_air_rt_w1f_routines(),
             xa_air_rt_w1u_routines(),
@@ -209,6 +226,8 @@ def xa_air_rt_full_merged_forms_for(target):
         dlist = xa_air_rt_flatten_data(data_list, None)
         routines = xa_air_rt_merge_routine_groups(routine_lists, None)
         return xa_append_fast(dlist, routines)
+    elif (not al_truthy(xa_air_rt_target_x64_sysv_p(target))):
+        return xa_append_fast(xa_air_rt_full_merged_forms(), xa_air_rt_w1d_aead_nonx64_stubs())
     else:
         return xa_air_rt_full_merged_forms()
 
@@ -633,6 +652,11 @@ def xa_air_rt_bclo_table():
         ["bytes_xxh32", 4],
         ["bytes_xxh64", 4],
         ["bytes_xxh64_low", 4],
+        ["bytes_aes128_ecb_block", 2],
+        ["bytes_aes128_gcm_seal", 4],
+        ["bytes_aes128_gcm_open", 4],
+        ["bytes_chacha20_poly1305_seal", 4],
+        ["bytes_chacha20_poly1305_open", 4],
         ["strbuf_push_f64", 2],
         ["strbuf_push_f32", 2]
     ], m3)
@@ -1375,13 +1399,16 @@ def xa_air_rt_shaken_mod_from_refs_opts(target, u_refs, extra_roots, fix_eff_p):
     fns = (xa_air_l_fix_effects_opts(fns0, True) if al_truthy(fix_eff_p) else fns0)
     return cons(xa_air_mk_mod("xa_rt_full", nth(0, raw), fns, ["privileged"]), nth(3, raw))
 
-# Splits the complete merged runtime WITHOUT lowering its routines, returning (data rforms sigs full-lbl-map);
-# lowering each rform with `xa-air-rt-lower-routine-sigs` reproduces `xa-air-rt-full-mod-and-lbl-map` exactly.
-def xa_air_rt_full_raw_and_lbl_map():
-    forms = xa_air_rt_full_merged_forms()
+# Split the target's complete runtime without lowering it, including its platform-specific stubs.
+def xa_air_rt_full_raw_and_lbl_map_for(target):
+    forms = xa_air_rt_full_merged_forms_for(target)
     sigs = xa_air_rt_scan_mod_sigs(forms, xa_air_rt_default_sigs())
     dr = xa_air_rt_split_mod_items(forms, None, None)
     return [head(dr), tail(dr), sigs, xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(forms, {}))]
+
+# Select the x86-64 SysV raw runtime for the template generator and stock x86-64 linker.
+def xa_air_rt_full_raw_and_lbl_map():
+    return xa_air_rt_full_raw_and_lbl_map_for("x86-64")
 
 # Builds a name -> t membership map over raw (routine ...) forms (stands in for lowered-function lookups).
 def xa_air_rt_rform_names_map(rforms, m):
@@ -1808,6 +1835,10 @@ def xa_air_rt_jit_syms_from(lmap):
         "rt_sb_longjmp",
         "rt_sha256_blocks_shani",
         "rt_crc32c_hw",
+        "rt_aead_hw_probe",
+        "rt_aead_aes128_ecb_hw",
+        "rt_aead_aes128_gcm_hw",
+        "rt_aead_chacha20_avx2",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",
@@ -2111,43 +2142,7 @@ def xa_air_rt_m4b_selftest():
     )
     e1 = (e0 if al_truthy(head(va64)) else cons(("a64 full verify failed: " + str(nth(1, va64))), e0))
     lmap = xa_air_rt_full_fn_lbl_map()
-    lowered_lmap = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (
-                                                                                        lambda __th_11:
-                                                                                            (
-                                                                                                lambda __th_12:
-                                                                                                    xa_sb_put("rt_crc32c_hw", ["rt_crc32c_hw", None, 3], __th_12)
-                                                                                            )(xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", None, 3], __th_11))
-                                                                                    )(xa_sb_put("xa_init_program", ["xa_init_program", None, 0], __th_10))
-                                                                            )(xa_sb_put("rt_lib_run_init_on_tc", ["rt_lib_run_init_on_tc", None, 1], __th_9))
-                                                                    )(xa_sb_put("rt_sb_longjmp", ["rt_sb_longjmp", None, 1], __th_8))
-                                                            )(xa_sb_put("rt_jit_invoke_tramp", ["rt_jit_invoke_tramp", None, 7], __th_7))
-                                                    )(xa_sb_put("rt_clone_thread", ["rt_clone_thread", None, 4], __th_6))
-                                            )(xa_sb_put("rt_unwind_return", ["rt_unwind_return", None, 1], __th_5))
-                                    )(xa_sb_put("rt_b_xa_try", ["rt_b_xa_try", None, 1], __th_4))
-                            )(xa_sb_put("rt_call_clo_vec", ["rt_call_clo_vec", None, 2], __th_3))
-                    )(xa_sb_put("rt_call_clo", ["rt_call_clo", None, 3], __th_2))
-            )(xa_sb_put("rt_gc_entry", ["rt_gc_entry", None, 0], __th_1))
-    )(xa_air_rt_build_fn_lbl_loop(xa_air_mod_funcs(m_x64), {}))
+    lowered_lmap = xa_air_rt_add_tramp_lbls(xa_air_rt_build_fn_lbl_loop(xa_air_mod_funcs(m_x64), {}))
     e2 = (
         e1
         if (al_equal(lmap, lowered_lmap) and
@@ -2160,7 +2155,11 @@ def xa_air_rt_m4b_selftest():
             al_equal(tail(xa_sb_get("rt_jit_invoke_tramp", lmap)), ["rt_jit_invoke_tramp", None, 7]) and
             al_equal(tail(xa_sb_get("rt_call_clo_vec", lmap)), ["rt_call_clo_vec", None, 2]) and
             al_equal(tail(xa_sb_get("rt_lib_run_init_on_tc", lmap)), ["rt_lib_run_init_on_tc", None, 1]) and
-            al_equal(tail(xa_sb_get("xa_init_program", lmap)), ["xa_init_program", None, 0]))
+            al_equal(tail(xa_sb_get("xa_init_program", lmap)), ["xa_init_program", None, 0]) and
+            al_equal(tail(xa_sb_get("rt_aead_hw_probe", lmap)), ["rt_aead_hw_probe", None, 1]) and
+            al_equal(tail(xa_sb_get("rt_aead_aes128_ecb_hw", lmap)), ["rt_aead_aes128_ecb_hw", None, 1]) and
+            al_equal(tail(xa_sb_get("rt_aead_aes128_gcm_hw", lmap)), ["rt_aead_aes128_gcm_hw", None, 1]) and
+            al_equal(tail(xa_sb_get("rt_aead_chacha20_avx2", lmap)), ["rt_aead_chacha20_avx2", None, 1]))
         else cons("full fn-lbl-map check failed", e1)
     )
     shk_x64 = xa_air_rt_shake_mod(None, m_x64, None)
