@@ -161,7 +161,7 @@
                               "make-effect" "make-present" "view-tree" "v-node"
                               "v-box" "v-vstack" "v-hstack" "v-zstack"
                               "v-text" "v-button" "v-text-field" "v-image"
-                              "v-scroll-view" "v-lazy-list" "v-toggle" "v-spacer")))
+                              "v-scroll-view" "v-lazy-list" "v-toggle" "v-spacer" "v-native")))
 
   ;; ---------------------------------------------------------------------------
   ;; Operator lowering and normalized-source emission tables

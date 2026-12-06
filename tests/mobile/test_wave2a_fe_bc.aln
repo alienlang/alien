@@ -418,9 +418,9 @@
          ;; M-2: Event constructors are host-created; only patterns may name them.
          (fails (+ fails (check-reject-has "direct-ev-ctor" "Event constructors"
                            (cat "(def init () (ev-arg0 (EvTimer 0 0 0 0 0 0 0 \"\"))) " (tail-src)))))
-         ;; v-node kinds outside 0..11 fail closed in the frontend.
-         (fails (+ fails (check-reject-has "vnode-kind-12" "v-node kind"
-                           "(def init () 0) (def update (s e) (cons s nil)) (def view (s) (v-node 12 1 nil nil nil nil nil))")))
+         ;; v-node kinds outside 0..12 fail closed in the frontend (12 = AM_VIEW_NATIVE).
+         (fails (+ fails (check-reject-has "vnode-kind-13" "v-node kind"
+                           "(def init () 0) (def update (s e) (cons s nil)) (def view (s) (v-node 13 1 nil nil nil nil nil))")))
          (fails (+ fails (check-reject-has "vnode-kind-neg" "v-node kind"
                            "(def init () 0) (def update (s e) (cons s nil)) (def view (s) (v-node -1 1 nil nil nil nil nil))")))
          ;; Event patterns, bare nullary patterns and struct-name patterns stay valid.
