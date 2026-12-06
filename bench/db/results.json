@@ -72,9 +72,10 @@
   "tier2_fdatasync": {
     "w4b_2k_tx_ms": {
       "aliendb_mem": 0.55,
-      "aliendb_wal_buffered": 4.16,
-      "aliendb_wal_gc100": 2.34,
-      "aliendb_t2_gc50": 30.0,
+      "aliendb_wal_buffered": 4.12,
+      "aliendb_wal_gc100": 2.3,
+      "aliendb_t2_sync": 483.0,
+      "aliendb_t2_gc50": 14.7,
       "lmdb_nosync": 12.67,
       "lmdb_sync": 2079.15,
       "sqlite3_mem": 2.02,
@@ -99,24 +100,26 @@
     "platform": "Apple Silicon M4 Pro (arm64 macOS)",
     "runs": 3,
     "w1_pk_500k_ms": {
-      "aliendb": 13.01,
-      "sqlite3": 158.26
+      "aliendb": 12.28,
+      "sqlite3": 161.63
     },
     "w2_secidx_50k_ms": {
-      "aliendb": 11.13,
-      "sqlite3": 29.73
+      "aliendb": 11.37,
+      "sqlite3": 30.8
     },
     "w3_col_agg_1m_ms": {
-      "aliendb": 0.62,
-      "sqlite3": 20.23
-    }
+      "aliendb": 0.6,
+      "sqlite3": 19.81
+    },
+    "w7_graph_200k_ms": 16.46
   },
   "mobile_android_arm64": {
     "platform": "Android 15 AArch64 (arm64-v8a)",
-    "w1_pk_500k_ms": 38.89,
-    "w3_col_agg_1m_ms": 0.98,
-    "w4b_2k_wal_ms": 5.54,
-    "w4b_2k_t2_fdatasync_ms": 6.01,
-    "w4b_2k_t2_gc_ms": 4.4
+    "w3_col_agg_1m_ms": 0.96,
+    "w4b_2k_wal_ms": 2.91,
+    "w4b_2k_t2_fdatasync_ms": 4.09,
+    "w4b_2k_t2_gc_ms": 2.26,
+    "w7_graph_load_ms": 22.03,
+    "w7_graph_2hop_ms": 3.77
   }
 }
