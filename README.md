@@ -648,16 +648,21 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
 
 ## AlienWeb: Native Web, Safe HTML & Typed RPC (`exp.web`)
 
-**AlienWeb (`exp.web`)** is an opt-in, pure-Alien web stack on ACR: multi-acceptor **HTTP/1.1**, native **TLS 1.3 + HTTP/2**, **`ALNR` v1** typed RPC, typed **`SafeHtml`** for escaped server rendering, and reactive live-view primitives. The native server needs no C libraries or reverse proxy. A **`wasm32-web`** codec and small JS bridge bring unary RPC to the browser, and **Lean 4** checks safety models for escaping, TLS, RPC credits, CDC and snapshot leases.
+**AlienWeb (`exp.web`)** is an opt-in, pure-Alien web stack on ACR: multi-acceptor **HTTP/1.1**, native **TLS 1.3 + HTTP/2**, **`ALNR` v1** typed RPC, typed **`SafeHtml`** with a zero-tree streaming **`SafeHtmlBuilder`**, pure RFC 6455 **WebSocket** and **SSE** codecs, verified **static bundles** with an opt-in Wasm CSP, a loopback **Wasm dev host** and **`alien-dev-v1` hot reload**, commit-atomic **live CDC**, and fenced **MVCC leases** for in-process data. The native server needs no C libraries or reverse proxy. A **`wasm32-web`** codec and small JS bridge bring unary RPC to the browser, and **67 Lean 4 theorems across 8 models** check escaping, streaming HTML, HTTP/1.1 framing, TLS, RPC credits, CDC and snapshot leases.
 
-| Workload | AlienWeb (`--acr -O2`) | C (`gcc -O3`, epoll) | vs. Go 1.27 | vs. Node.js v22 |
+| Workload | AlienWeb (`--acr -O2`) | vs. C `-O3` (epoll) | vs. Go 1.27 | vs. Node.js v24 |
 |---|---:|---:|---:|---:|
-| **W1: Dynamic JSON API** | **494.6k req/s** | 617,372 req/s | **2.07x** | **3.90x** |
-| **W3: `ALNR` v1 Binary RPC** | **563.3k RPC/s** | 659,032 RPC/s | **1.06x** | **1.85x** |
-| **W4: Escaped HTML, 100-Row Table** | **68.5k pages/s** | 125,512 pages/s | **9.92x** | **4.44x** |
-| **W8a: HTTP + 10k In-Memory KV** | **493.0k req/s** | 644,876 req/s | **1.99x** | **4.17x** |
+| **W1: Dynamic JSON API** | **501.7k req/s** | 0.93x | **2.28x** | **3.16x** |
+| **W3: `ALNR` v1 Binary RPC** | **603.6k RPC/s** | **1.01x** | **1.15x** | **1.88x** |
+| **W4: Escaped HTML, 100-Row Table** (64 KiB nursery) | **87.1k pages/s** | **1.04x** | **13.07x** | **4.36x** |
+| **W8a: HTTP + 10k In-Memory KV** | **561.6k req/s** | 0.86x | **2.16x** | **3.72x** |
+| **W6: HTTP + AlienDB MVCC, Lease-Fenced** | **107.6k req/s** | | **1.06x** | |
+| **W5: Live CDC Fan-Out, 1,000 Subscribers** | **904.0k patches/s** | | **1.32x** | |
+| **W7: `wasm32-web` Browser RPC** | **7.9k req/s** | | | **1.01x** |
+| **W2: TLS 1.3 + HTTP/2 JSON** | 13.1k req/s | | 0.41x | |
+| **W5: Live CDC Fan-Out, 5,000 Subscribers** | 302.6k patches/s | | 0.36x | |
 
-Published Linux x86-64 snapshot: four workers, median of five runs. W4 uses a 64 KiB nursery. The C arm is a minimal baseline; W8a does not measure durable storage. See the [benchmark suite](bench/web/README.md) for exact rates, latency, memory and checksum methodology.
+Verified Linux x86-64 snapshot, four workers per arm, checksums checked on every run: W1, W3, W4 and W8a are the median of five runs; W2 and W5 to W7 the median of three. With the default 16 KiB nursery W4 runs at 53.8k pages/s (0.64x C, 8.07x Go). The C arm is a minimal baseline, and W7 is at parity within noise. W2 (H2 frame coalescing) and W5-5000 (ACR park-block and message-node cache) trail Go for runtime-level reasons documented in the [benchmark suite](bench/web/README.md), along with exact rates, latency, memory and methodology.
 
 **Try it:** save as `web-demo.aln`. It starts four `SO_REUSEPORT` acceptors on one loopback port, serves escaped HTML at `/`, and exposes a digit-checked JSON route at `/api/users/42`.
 
