@@ -15,10 +15,13 @@
 ;;;       plan outputs on first launch and replay, per-buffer and batched copies (PLAN_CREATE refuses them on
 ;;;       the wire, so tests/ml/m13_gpu_plan_perf_harness.c compiles the runtime in), a self-dirtying ALLOC
 ;;;       register re-zeroed on every replay, BATCH_RUN TOPK_F32 poison only after a real caller-tensor write,
-;;;       an empty TOPK_F32 inside a cold caller capture, and a batch-copy probe sync fault that must poison
-;;;       with zero later copy / launch / eager submissions.
+;;;       an empty TOPK_F32 inside a cold caller capture, a batch-copy probe sync fault that must poison
+;;;       with zero later copy / launch / eager submissions, a pending bind whose candidates all moved
+;;;       (cancelled, no empty recapture), and ALLOC ERR_OOM with zero handle leak under injected
+;;;       allocation failure (ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC=1).
 ;;;   (5) Physical GPU ([SKIP] without one): gate (4) with exact values, TOPK_F32 == CPU bytes for every
-;;;       case (eager and inside a replayed CUDA Graph plan), ALLOC ERR_OOM with zero handle leak, in-place
+;;;       case (eager and inside a replayed CUDA Graph plan), ALLOC 60 GB ERR_OOM with zero handle leak
+;;;       when total VRAM is below 120 GB (so the failure is guaranteed; [SKIP] on larger devices), in-place
 ;;;       mutation of a bound input; with --perf the perf report (TOPK_F32 B = 1..12, N = 100,000, K = 100 vs
 ;;;       the CPU path; multi-input DLRM-style and jagged HSTU PLAN_RUN staged vs bound).
 ;;;   (6) --asan: Clang ASan + UBSan -Werror daemon (ALIEN_ML_ASAN_CC, else clang on PATH) re-running gates
@@ -26,8 +29,10 @@
 ;;; Options, each a flag of the built binary or an environment variable set to 1: --skip-gpu
 ;;; (ALIEN_ML_SKIP_GPU) skips gate (5), --require-gpu (ALIEN_ML_REQUIRE_GPU) fails without a usable GPU,
 ;;; --gpu-only (ALIEN_ML_M13_GPU_ONLY) runs gate (5) alone, --perf (ALIEN_ML_M13_PERF) adds the perf
-;;; report, --asan (ALIEN_ML_M13_ASAN) adds gate (6). tests/ml/run_ml_tests.aln runs the CPU + mock gates in
-;;; its m13 section and the physical gate (--gpu-only --require-gpu) in its cuda section.
+;;; report, --asan (ALIEN_ML_M13_ASAN) adds gate (6). Skip-GPU with require-GPU or GPU-only is rejected,
+;;; and M13_GPU_PLAN_PERF_PASSED needs at least one CPU, mock or physical gate to have run.
+;;; tests/ml/run_ml_tests.aln runs the CPU + mock gates in its m13 section and the physical gate
+;;; (--gpu-only --require-gpu) in its cuda section, pinning the other flags to 0.
 ;;; Run from the repo root:
 ;;;   [ALIEN_ML_SKIP_GPU=1] build/alien -O1 --lib-dir lib --file tests/ml/m13_gpu_plan_perf_test.aln --run xa-cli-main
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m13_gpu_plan_perf_test.aln --out-elf /tmp/m13_perf &&
@@ -491,6 +496,35 @@
     (check (cat tag " bind policy handle leak") (fx= live0 (live-handles sess)))
     (print (cat "[M13-PERF] " tag ": bind policy (pending bind with a moved input, unbind on a signature miss, "
                 "bind-policy vs ordinary captures) PASS (" i3 ")"))
+    t))
+
+;; Uploads n distinct live (a b) input pairs of 4096 small integers; returns them flattened.
+(def- up-pairs ((sess rt/RtSession) (n i64) (seed i64) (acc (list i64))) -> (list i64) (!io !fs !fs-ro !net !try)
+  (if (fx<= n 0) acc (up-pairs sess (fx- n 1) (fx+ seed 2) (cons (up-ints sess 4096 seed) (cons (up-ints sess 4096 (fx+ seed 1)) acc)))))
+
+;; Pending bind whose every candidate moved (review R2 LOW 1): pair A arms a bind, pairs B and C each
+;; replace both inputs, so the pending bind is cancelled and the staged graph replays (no recapture);
+;; a fresh streak on pair C then binds it with exactly one bind-policy capture.
+(def- bind-cancel-suite! ((tag str) (sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((live0 (live-handles sess))
+         (pid (expect-ok "plan add" (rt/rt-plan-create sess 2 (list 0) (list "EW_BINARY add p:0 p:1"))))
+         (hs (up-pairs sess 3 51 nil))
+         (_a (add-runs! (cat tag " pair A") sess pid (nth 0 hs) (nth 1 hs) 16))
+         (_b (add-runs! (cat tag " pair B") sess pid (nth 2 hs) (nth 3 hs) 16))
+         (_c (add-runs! (cat tag " pair C") sess pid (nth 4 hs) (nth 5 hs) 1))
+         (i1 (info sess pid))
+         (_x (check (cat tag " an all-moved pending bind is cancelled, the staged graph replays: " i1)
+                    (and (fx= (field i1 "captures") 1) (fx= (field i1 "cg_bind_captures") 0) (fx= (field i1 "cg_binds") 0)
+                         (fx= (field i1 "replays") 32))))
+         (_d (add-runs! (cat tag " pair C streak") sess pid (nth 4 hs) (nth 5 hs) 16))
+         (i2 (info sess pid))
+         (_y (check (cat tag " a fresh streak after a cancel binds once: " i2)
+                    (and (fx= (field i2 "captures") 2) (fx= (field i2 "cg_bind_captures") 1) (fx= (field i2 "cg_binds") 1))))
+         (_f (free-all! sess hs))
+         (_p (free-plans! sess (list pid))))
+    (check (cat tag " bind cancel handle leak") (fx= live0 (live-handles sess)))
+    (print (cat "[M13-PERF] " tag ": pending bind with every candidate moved is cancelled (staged graph replays, "
+                "no empty recapture; a fresh streak binds once) PASS (" i2 ")"))
     t))
 
 ;; BIND=0: every replay stages every input (one batch-copy launch per replay on a real GPU).
@@ -1057,6 +1091,8 @@
          (_p (topk-plan-suite! (cat tag " mock CUDA") cpu dev t t))
          (_z (bind-suite! (cat tag " mock CUDA") dev nil))
          (_bp (bind-policy-suite! (cat tag " mock CUDA") dev))
+         (_bc (bind-cancel-suite! (cat tag " mock CUDA") dev))
+         (_om (mock-oom-suite! (cat tag " mock CUDA") (launcher! dir (cat "mocko_" tag ".sh") rt-bin (cat env " ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC=1"))))
          (_n (nobind-suite! (cat tag " mock CUDA") dev0 nil))
          (_nb (nobind-suite! (cat tag " mock CUDA batch-copy") devb0 t))
          (_d (dup-refused! (cat tag " mock CUDA") dev))
@@ -1088,19 +1124,47 @@
            (_g (free-all! gpu (list hg (car rg) (cdr rg)))))
       (gpu-topk-all! cpu gpu (cdr cs) (fx+ seed 7)))))
 
-;; Physical GPU ALLOC ERR_OOM: refused cleanly (eager and under capture) with zero handle leak.
-(def- gpu-oom! ((gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((live0 (live-handles gpu))
-         (pid (expect-ok "plan oom" (rt/rt-plan-create gpu 0 (list 0) (list "ALLOC u8 60000000000"))))
-         (r1 (rt/rt-plan-run gpu pid nil nil))
-         (r2 (rt/rt-plan-run gpu pid nil nil))
-         (_c (check (cat "ALLOC 60 GB must fail with ERR_OOM: " (format-sexp r1) " / " (format-sexp r2))
+;; Plan ALLOC ERR_OOM on a device that cannot satisfy it: refused cleanly on the capture warm-up and
+;; the following run, with zero handle leak.
+(def- oom-check! ((label str) (sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((live0 (live-handles sess))
+         (pid (expect-ok "plan oom" (rt/rt-plan-create sess 0 (list 0) (list "ALLOC u8 60000000000"))))
+         (r1 (rt/rt-plan-run sess pid nil nil))
+         (r2 (rt/rt-plan-run sess pid nil nil))
+         (_c (check (cat label " ALLOC 60 GB must fail with ERR_OOM: " (format-sexp r1) " / " (format-sexp r2))
                     (and (eq (car r1) 'err) (s/contains (format-sexp r1) "ERR_OOM")
                          (eq (car r2) 'err) (s/contains (format-sexp r2) "ERR_OOM"))))
-         (_p (free-plans! gpu (list pid))))
-    (check "ALLOC ERR_OOM handle leak" (fx= live0 (live-handles gpu)))
-    (print "[M13-PERF] physical GPU: plan ALLOC 60 GB -> ERR_OOM (capture warm-up and eager), zero handle leak PASS")
+         (_p (free-plans! sess (list pid))))
+    (check (cat label " ALLOC ERR_OOM handle leak") (fx= live0 (live-handles sess)))
+    (alive! (cat label " ALLOC ERR_OOM") sess)
+    (print (cat "[M13-PERF] " label ": plan ALLOC 60 GB -> ERR_OOM (capture warm-up and next run), zero handle leak PASS"))
     t))
+
+;; Mock CUDA with ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC=1 (every device allocation over 256 bytes fails): the
+;; deterministic, capacity-independent ERR_OOM leak check.
+(def- mock-oom-suite! ((tag str) (ln str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (expect-ok "limit-alloc daemon" (rt/rt-start ln "cuda")))
+         (_o (oom-check! (cat tag " (injected allocation failure)") sess)))
+    (expect-ok "stop" (rt/rt-stop sess))
+    t))
+
+;; Bytes the 60 GB OOM plan needs resident at once (the captured register plus the fresh output slot).
+(def- oom-need-bytes () -> i64
+  120000000000)
+
+;; Physical GPU ALLOC ERR_OOM, capacity-aware: a 60 GB request is legal (under the 64 GiB slot limit), so
+;; the failure is only guaranteed when total VRAM (an upper bound on free VRAM) is below the two buffers
+;; the run needs; larger devices (141 GB H200, 192 GB B200) [SKIP] it, the mock gate covers the leak check.
+(def- gpu-oom! ((gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((inf (expect-ok "INFO" (rt/rt-raw-rpc gpu "V1 95 INFO")))
+         (total (field inf "vram_total"))
+         (free (field inf "vram_free"))
+         (mem (cat "vram_free=" (str free) " vram_total=" (str total))))
+    (if (and (fx> total 0) (fx< total (oom-need-bytes)))
+      (oom-check! (cat "physical GPU (" mem ")") gpu)
+      (let ((_m (print (cat "[SKIP] physical GPU ALLOC 60 GB ERR_OOM: failure not guaranteed (" mem ", need >= "
+                            "runs only below " (str (oom-need-bytes)) " bytes); mock CUDA covers the leak check"))))
+        t))))
 
 ;; Gate 5: physical GPU (CUDA_VISIBLE_DEVICES picks the device); returns nil when absent. The perf
 ;; report runs only with --perf (or ALIEN_ML_M13_PERF=1).
@@ -1124,6 +1188,7 @@
              (_p (topk-plan-suite! "physical GPU" cpu gpu t t))
              (_z (bind-suite! "physical GPU" gpu t))
              (_bp (bind-policy-suite! "physical GPU" gpu))
+             (_bc (bind-cancel-suite! "physical GPU" gpu))
              (_n (nobind-suite! "physical GPU" gpu0 t))
              (hb (perf-harness! dir (cc-bin) "m13_perf_harness_gpu" (list "-O1")))
              (_h1 (dupout-run! "physical GPU batch-copy" hb (list "ALIEN_ML_PLAN_CGRAPH=1")))
@@ -1164,35 +1229,54 @@
   (or (has-flag argv flag) (equal (sh/getenv env) "1")))
 
 ;; Gate 5 under the run's gating: skipped on request, and a required GPU that is absent fails.
-(def- gpu-gate-gated! ((rt-bin str) (dir str) (argv (list str))) -> bool (!io !fs !fs-ro !net !exec !try)
+;; Returns 1 when the physical gate ran, 0 when it was skipped.
+(def- gpu-gate-gated! ((rt-bin str) (dir str) (argv (list str))) -> i64 (!io !fs !fs-ro !net !exec !try)
   (if (flag-or-env argv "--skip-gpu" "ALIEN_ML_SKIP_GPU")
-    (let ((_m (print "[SKIP] physical GPU gate: --skip-gpu / ALIEN_ML_SKIP_GPU=1"))) t)
-    (let ((g (gpu-gate! rt-bin dir (flag-or-env argv "--perf" "ALIEN_ML_M13_PERF"))))
-      (check "physical GPU required (--require-gpu / ALIEN_ML_REQUIRE_GPU=1) but no CUDA device was usable"
-             (or g (not (flag-or-env argv "--require-gpu" "ALIEN_ML_REQUIRE_GPU")))))))
+    (let ((_m (print "[SKIP] physical GPU gate: --skip-gpu / ALIEN_ML_SKIP_GPU=1"))) 0)
+    (let* ((g (gpu-gate! rt-bin dir (flag-or-env argv "--perf" "ALIEN_ML_M13_PERF")))
+           (_c (check "physical GPU required (--require-gpu / ALIEN_ML_REQUIRE_GPU=1) but no CUDA device was usable"
+                      (or g (not (flag-or-env argv "--require-gpu" "ALIEN_ML_REQUIRE_GPU"))))))
+      (if g 1 0))))
 
-;; Drives the gates (--gpu-only skips the ptxas, GCC, CPU and mock gates).
+;; Contradictory gating that would select no gate (or skip a required one); nil when consistent.
+(def- mode-conflict ((argv (list str))) -> (? str) !exec
+  (let ((skip (flag-or-env argv "--skip-gpu" "ALIEN_ML_SKIP_GPU")))
+    (cond
+      ((and skip (flag-or-env argv "--require-gpu" "ALIEN_ML_REQUIRE_GPU"))
+       "--require-gpu / ALIEN_ML_REQUIRE_GPU=1 conflicts with --skip-gpu / ALIEN_ML_SKIP_GPU=1")
+      ((and skip (flag-or-env argv "--gpu-only" "ALIEN_ML_M13_GPU_ONLY"))
+       "--gpu-only / ALIEN_ML_M13_GPU_ONLY=1 conflicts with --skip-gpu / ALIEN_ML_SKIP_GPU=1 (no gate would run)")
+      (t nil))))
+
+;; Runs the selected gates in dir; returns how many real test gates (CPU, mock CUDA, physical GPU) executed.
+(def- run-gates! ((dir str) (argv (list str)) (full bool)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((_x (if full (ptxas-gate! dir) t))
+         (_g (if full (gcc-gate! dir) t))
+         (rt-bin (expect-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+         (nf (if full
+               (let* ((hb (perf-harness! dir (cc-bin) "m13_perf_harness" (list "-O1")))
+                      (_c (cpu-gate! rt-bin hb "gcc"))
+                      (_m (mock-gate! rt-bin dir hb "gcc")))
+                 2)
+               0))
+         (ng (gpu-gate-gated! rt-bin dir argv))
+         (_a (if (and full (flag-or-env argv "--asan" "ALIEN_ML_M13_ASAN"))
+               (asan-gate! dir)
+               (print "[SKIP] ASan gate: pass --asan (or ALIEN_ML_M13_ASAN=1)"))))
+    (fx+ nf ng)))
+
+;; Drives the gates (--gpu-only skips the ptxas, GCC, CPU and mock gates). Contradictory gating fails
+;; before any work, and the pass marker needs at least one real gate to have executed.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((argv (sys-argv))
+         (conflict (mode-conflict argv))
+         (_k (check (cat "conflicting gating: " (if (stringp conflict) conflict "")) (null conflict)))
          (full (not (flag-or-env argv "--gpu-only" "ALIEN_ML_M13_GPU_ONLY")))
          (dir (sh/mktemp-dir "m13-gpu-plan-perf"))
-         (r (xa-try
-              (lambda ()
-                (if full (ptxas-gate! dir) t)
-                (if full (gcc-gate! dir) t)
-                (let ((rt-bin (expect-ok "rt-build-daemon" (rt/rt-build-daemon "." nil))))
-                  (if full
-                    (let ((hb (perf-harness! dir (cc-bin) "m13_perf_harness" (list "-O1"))))
-                      (cpu-gate! rt-bin hb "gcc")
-                      (mock-gate! rt-bin dir hb "gcc"))
-                    t)
-                  (gpu-gate-gated! rt-bin dir argv)
-                  (if (and full (flag-or-env argv "--asan" "ALIEN_ML_M13_ASAN"))
-                    (asan-gate! dir)
-                    (print "[SKIP] ASan gate: pass --asan (or ALIEN_ML_M13_ASAN=1)"))
-                  t)))))
+         (r (xa-try (lambda () (run-gates! dir argv full)))))
     (sh/rm-rf dir)
-    (check (cat "all gates: " (format-sexp r)) (eq 'ok (at r 0))))
+    (check (cat "all gates: " (format-sexp r)) (eq 'ok (at r 0)))
+    (check (cat "no test gate executed (" (format-sexp r) ")") (fx> (at r 1) 0)))
   (print "M13_GPU_PLAN_PERF_PASSED")
   0)
 

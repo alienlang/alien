@@ -1548,7 +1548,7 @@
 
 ;; Runs tests/ml/m13_gpu_plan_perf_test.aln in each mode under env (name . value) gating pairs: the m13
 ;; section runs its CPU + mock CUDA gates (ALIEN_ML_SKIP_GPU), the cuda section its physical GPU gate alone
-;; (ALIEN_ML_M13_GPU_ONLY + ALIEN_ML_REQUIRE_GPU).
+;; (ALIEN_ML_M13_GPU_ONLY + ALIEN_ML_REQUIRE_GPU); each pins the opposite flags to 0 so inherited env cannot empty-pass.
 (def- run-gpu-plan-perf ((repo-dir str) (alien str) (gate (list any)) (modes (list any)) (tally (list i64)))
   -> (list i64) (!io !exec)
   (if (null modes)
@@ -1587,7 +1587,9 @@
         (run-marker-check repo-dir "m13_bug_swarm_opus_rev2_r67_test (in-process lifecycle, runtime_ffi --link-exe driver)"
           (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_bug_swarm_opus_rev2_r67_test.aln") nil
           "[PASS] m13_bug_swarm_opus_rev2_r67_test")
-        (run-gpu-plan-perf repo-dir alien (list (cons "ALIEN_ML_SKIP_GPU" "1")) (ml-modes)))
+        (run-gpu-plan-perf repo-dir alien (list (cons "ALIEN_ML_SKIP_GPU" "1")) (ml-modes))
+        (run-gpu-plan-perf repo-dir alien
+          (list (cons "ALIEN_ML_SKIP_GPU" "1") (cons "ALIEN_ML_M13_GPU_ONLY" "0") (cons "ALIEN_ML_REQUIRE_GPU" "0")) (ml-modes)))
       tally)))
 
 ;; RecSys serving, out-of-core TBE, columnar streaming and bug/perf-hunt regression suites, run like m12-cpu-tests
@@ -1616,7 +1618,8 @@
               (list alien "-O2" "--lib-dir" "lib" "--file" "tests/ml/gpu_numerics_fuzz_test.aln" "--run" "xa-cli-main")
               nil "GPU_NUMERICS_FUZZ_PASSED" tally)
          (run-gpu-plan-perf repo-dir alien
-           (list (cons "ALIEN_ML_M13_GPU_ONLY" "1") (cons "ALIEN_ML_REQUIRE_GPU" "1")) (list 'o1)))))
+           (list (cons "ALIEN_ML_M13_GPU_ONLY" "1") (cons "ALIEN_ML_REQUIRE_GPU" "1") (cons "ALIEN_ML_SKIP_GPU" "0"))
+           (list 'o1)))))
     ((equal section "m8_llama")
      (run-modes-entry repo-dir alien "m8_llama_test" "tests/ml/m8_llama_test.aln"
        nil "xa-cli-main" "M8_LLAMA_ALL_PASSED" (ml-modes) (tally-init)))
