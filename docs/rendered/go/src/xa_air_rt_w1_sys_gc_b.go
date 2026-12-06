@@ -6011,25 +6011,25 @@ func xaAirRtW1sGcArenaRoutinesBPart09() any {
 						},
 					},
 					[]any{
-						alSym("pg_m"),
-						alSym("i64"),
-						[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 16383, 4095},
-					},
-					[]any{
-						alSym("pg_n"),
-						alSym("i64"),
-						[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, -16384, -4096},
-					},
-					[]any{
 						alSym("keep0"),
 						alSym("i64"),
-						[]any{alSym("and"), []any{alSym("+"), alSym("k1"), alSym("pg_m")}, alSym("pg_n")},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), []any{alSym("arch-id")}, 1},
+							[]any{alSym("and"), []any{alSym("+"), alSym("k1"), 16383}, -16384},
+							[]any{alSym("and"), []any{alSym("+"), alSym("k1"), 4095}, -4096},
+						},
 					},
 					[]any{alSym("min_raw"), alSym("i64"), []any{alSym("+"), alSym("live_o"), alSym("req")}},
 					[]any{
 						alSym("min_k"),
 						alSym("i64"),
-						[]any{alSym("and"), []any{alSym("+"), alSym("min_raw"), alSym("pg_m")}, alSym("pg_n")},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), []any{alSym("arch-id")}, 1},
+							[]any{alSym("and"), []any{alSym("+"), alSym("min_raw"), 16383}, -16384},
+							[]any{alSym("and"), []any{alSym("+"), alSym("min_raw"), 4095}, -4096},
+						},
 					},
 					[]any{
 						alSym("cap_raw"),
@@ -6041,7 +6041,16 @@ func xaAirRtW1sGcArenaRoutinesBPart09() any {
 							4294967296,
 						},
 					},
-					[]any{alSym("cap0"), alSym("i64"), []any{alSym("and"), alSym("cap_raw"), alSym("pg_n")}},
+					[]any{
+						alSym("cap0"),
+						alSym("i64"),
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), []any{alSym("arch-id")}, 1},
+							[]any{alSym("and"), alSym("cap_raw"), -16384},
+							[]any{alSym("and"), alSym("cap_raw"), -4096},
+						},
+					},
 					[]any{
 						alSym("cap"),
 						alSym("i64"),

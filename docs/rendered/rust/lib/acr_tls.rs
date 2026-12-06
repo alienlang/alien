@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 157 fns, 2 structs | 50 effectful]
+// [Alien pure view (rust) | 159 fns, 2 structs | 50 effectful]
 // effects: spawn=3
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -108,7 +108,6 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
-fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -139,20 +138,35 @@ pub mod acr_tls {
         pem_load_system_ca()
     }
 
-    /// Emit n unrolled 15-limb radix-2^17 carry passes folding 2^255 -> 19, then pack into a Field vector.
+    /// Emit n carry passes over the ten radix-2^25.5 limbs v0..v9 (26 bits for even limbs, 25 for odd; the carry out
+    /// of v9 folds into v0 as 2^255 = 19 mod p), then one more v0 -> v1 carry, and pack the limbs into a Field vector.
     // macro
     pub fn fp_reduce_passes(n: Val) -> Val {
         let limb = (|i| {
             string_to_symbol(concat("v", i.to_string()))
         });
+        let width = (|i| {
+            if (al_mod(i, 2) == 0) {
+                26
+            } else {
+                25
+            }
+        });
+        let mask = (|i| {
+            if (al_mod(i, 2) == 0) {
+                67108863
+            } else {
+                33554431
+            }
+        });
         let add_pass = (|self_, i, acc| {
-            if (i >= 15) {
+            if (i >= 10) {
                 cons(vec![sym("v0"), vec![sym("fx+"), sym("v0"), vec![sym("fx*"), sym("c"), 19]]], acc)
             } else {
                 let v = limb(i);
                 let acc1 = (if (i == 0) { acc } else { cons(vec![v, vec![sym("fx+"), v, sym("c")]], acc) });
-                let acc2 = cons(vec![sym("c"), vec![sym("fxshr"), v, 17]], acc1);
-                let acc3 = cons(vec![v, vec![sym("fxand"), v, 131071]], acc2);
+                let acc2 = cons(vec![sym("c"), vec![sym("fxshr"), v, width(i)]], acc1);
+                let acc3 = cons(vec![v, vec![sym("fxand"), v, mask(i)]], acc2);
                 self_(self_, (i + 1), acc3)
             }
         });
@@ -163,6 +177,10 @@ pub mod acr_tls {
                 self_(self_, (p + 1), add_pass(add_pass, 0, acc))
             }
         });
+        let tail_2 = vec![
+            vec![sym("v0"), vec![sym("fxand"), sym("v0"), 67108863]],
+            vec![sym("v1"), vec![sym("fx+"), sym("v1"), vec![sym("fxshr"), sym("v0"), 26]]]
+        ];
         let limbs = (|self_, i, acc| {
             if (i < 0) {
                 acc
@@ -173,16 +191,16 @@ pub mod acr_tls {
         let bnds = reverse(
             cons(
                 vec![
-                    vec![sym("r"), vec![sym("!i64-vec"), 15]],
-                    vec![sym("i64-vec-from-list"), cons(sym("list"), limbs(limbs, 14, None))]
+                    vec![sym("r"), vec![sym("!i64-vec"), 10]],
+                    vec![sym("i64-vec-from-list"), cons(sym("list"), limbs(limbs, 9, None))]
                 ],
-                passes(passes, 0, None)
+                append(tail_2, passes(passes, 0, None))
             )
         );
         vec![sym("let*"), bnds, sym("r")]
     }
 
-    /// Emit a 15-limb fp-reduce call applying binary op to corresponding limbs of a and b.
+    /// Emit a 10-limb fp-reduce call applying binary op to corresponding limbs of a and b.
     // macro
     pub fn fp_binop_reduce(op: Val, a: Val, b: Val) -> Val {
         let go = (|self_, i, acc| {
@@ -192,10 +210,31 @@ pub mod acr_tls {
                 self_(self_, (i - 1), cons(vec![op, vec![sym("i64-vec-ref"), a, i], vec![sym("i64-vec-ref"), b, i]], acc))
             }
         });
-        go(go, 14, None)
+        go(go, 9, None)
     }
 
-    /// Emit a 15-limb fp-reduce call scaling each limb of a by constant or scalar k.
+    /// Emit a 10-limb fp-reduce call of a - b + 4p, whose limbs (each at least the matching limb of a reduced b)
+    /// keep every intermediate limb nonnegative.
+    // macro
+    pub fn fp_sub_reduce(a: Val, b: Val) -> Val {
+        let go = (|self_, i, acc| {
+            if (i < 0) {
+                cons(sym("fp-reduce"), acc)
+            } else {
+                self_(self_, (i - 1), cons(
+                    vec![
+                        sym("fx+"),
+                        vec![sym("fx-"), vec![sym("i64-vec-ref"), a, i], vec![sym("i64-vec-ref"), b, i]],
+                        (if (i == 0) { 268435380 } else { (if (al_mod(i, 2) == 0) { 268435452 } else { 134217724 }) })
+                    ],
+                    acc
+                ))
+            }
+        });
+        go(go, 9, None)
+    }
+
+    /// Emit a 10-limb fp-reduce call scaling each limb of a by constant or scalar k.
     // macro
     pub fn fp_scale_reduce(a: Val, k: Val) -> Val {
         let go = (|self_, i, acc| {
@@ -205,10 +244,10 @@ pub mod acr_tls {
                 self_(self_, (i - 1), cons(vec![sym("fx*"), k, vec![sym("i64-vec-ref"), a, i]], acc))
             }
         });
-        go(go, 14, None)
+        go(go, 9, None)
     }
 
-    /// Emit a 15-limb masked selection packed into a Field vector.
+    /// Emit a 10-limb masked selection packed into a Field vector.
     // macro
     pub fn fp_select_limbs(a: Val, b: Val, mask: Val) -> Val {
         let go = (|self_, i, acc| {
@@ -218,10 +257,12 @@ pub mod acr_tls {
                 self_(self_, (i - 1), cons(vec![sym("fp-select-limb"), a, b, mask, i], acc))
             }
         });
-        go(go, 14, None)
+        go(go, 9, None)
     }
 
-    /// Emit unrolled 15-limb schoolbook multiplication with left-linear fx+ chains and 2^255 -> 19 folding.
+    /// Emit the unrolled radix-2^25.5 product. Coefficient k sums a[i]*b[j] over i+j = k plus 19*a[i]*b[j] over
+    /// i+j = k+10, doubling a[i] when i and j are both odd (two odd limb weights overshoot their sum by one bit);
+    /// 19*b[j] and 2*a[i] are computed once.
     // macro
     pub fn fp_mul_body(a: Val, b: Val) -> Val {
         let lsym = (|pfx, i| {
@@ -237,40 +278,60 @@ pub mod acr_tls {
         let sum_list = (|xs| {
             sum_fold(sum_fold, head(xs), tail(xs))
         });
-        let loads = (|self_, pfx, vec_2, i, acc| {
-            if (i < 0) {
-                acc
-            } else {
-                self_(self_, pfx, vec_2, (i - 1), cons(vec![lsym(pfx, i), vec![sym("i64-vec-ref"), vec_2, i]], acc))
-            }
+        let term = (|i, j| {
+            vec![
+                sym("fx*"),
+                (if ((al_mod(i, 2) == 1) && (al_mod(j, 2) == 1)) { lsym("a2_", i) } else { lsym("a", i) }),
+                (if ((i + j) >= 10) { lsym("b19_", j) } else { lsym("b", j) })
+            ]
         });
-        let terms = (|self_, i, hi, k, acc| {
-            if (i > hi) {
+        let terms = (|self_, k, i, acc| {
+            if (i > 9) {
                 reverse(acc)
             } else {
-                self_(self_, (i + 1), hi, k, cons(vec![sym("fx*"), lsym("a", i), lsym("b", (k - i))], acc))
-            }
-        });
-        let coeff = (|k| {
-            let lo = sum_list(terms(terms, 0, k, k, None));
-            if (k == 14) {
-                lo
-            } else {
-                vec![sym("fx+"), lo, vec![sym("fx*"), 19, sum_list(terms(terms, (k + 1), 14, (k + 15), None))]]
+                self_(self_, k, (i + 1), cons(term(i, al_mod(((k - i) + 10), 10)), acc))
             }
         });
         let coeffs = (|self_, k, acc| {
             if (k < 0) {
                 acc
             } else {
-                self_(self_, (k - 1), cons(coeff(k), acc))
+                self_(self_, (k - 1), cons(sum_list(terms(terms, k, 0, None)), acc))
             }
         });
-        let bnds = loads(loads, "a", a, 14, loads(loads, "b", b, 14, None));
-        vec![sym("let*"), bnds, cons(sym("fp-reduce"), coeffs(coeffs, 14, None))]
+        let loads = (|self_, i, acc| {
+            if (i < 0) {
+                acc
+            } else {
+                self_(self_, (i - 1), cons(
+                    vec![lsym("a", i), vec![sym("i64-vec-ref"), a, i]],
+                    cons(vec![lsym("b", i), vec![sym("i64-vec-ref"), b, i]], acc)
+                ))
+            }
+        });
+        let scaled = (|self_, i, acc| {
+            if (i > 9) {
+                acc
+            } else {
+                self_(self_, (i + 1), append(
+                    acc,
+                    cons(
+                        vec![lsym("b19_", i), vec![sym("fx*"), 19, lsym("b", i)]],
+                        if (al_mod(i, 2) == 1) {
+                            vec![vec![lsym("a2_", i), vec![sym("fx*"), 2, lsym("a", i)]]]
+                        } else {
+                            None
+                        }
+                    )
+                ))
+            }
+        });
+        let bnds = scaled(scaled, 1, loads(loads, 9, None));
+        vec![sym("let*"), bnds, cons(sym("fp-reduce"), coeffs(coeffs, 9, None))]
     }
 
-    /// Emit unrolled 15-limb squaring exploiting off-diagonal symmetry (2x low, 38x high, 19x high diagonal).
+    /// Emit the unrolled radix-2^25.5 square: each pair i < j counts twice, odd-odd pairs double again and pairs with
+    /// i+j >= 10 fold by 19 (so 55 limb products instead of 100).
     // macro
     pub fn fp_square_body(a: Val) -> Val {
         let asym = (|i| {
@@ -293,61 +354,40 @@ pub mod acr_tls {
                 self_(self_, (i - 1), cons(vec![asym(i), vec![sym("i64-vec-ref"), a, i]], acc))
             }
         });
-        let pairs = (|self_, i, hi, sum_2, acc| {
-            if (i > hi) {
-                reverse(acc)
+        let term = (|i, j| {
+            let f = ((if (i < j) { 2 } else { 1 }) * (if ((al_mod(i, 2) == 1) && (al_mod(j, 2) == 1)) { 2 } else { 1 }) * (if ((i + j) >= 10) { 19 } else { 1 }));
+            let prod = vec![sym("fx*"), asym(i), asym(j)];
+            if (f == 1) {
+                prod
             } else {
-                self_(self_, (i + 1), hi, sum_2, cons(vec![sym("fx*"), asym(i), asym((sum_2 - i))], acc))
+                vec![sym("fx*"), f, prod]
             }
         });
-        let coeff = (|k| {
-            let even_k = (al_mod(k, 2) == 0);
-            let lo_diag = if al_truthy(&(even_k)) {
-                {
-                    let m = al_div(k, 2);
-                    vec![vec![sym("fx*"), asym(m), asym(m)]]
-                }
+        let pairs = (|self_, k, i, acc| {
+            if (i > 9) {
+                reverse(acc)
             } else {
-                None
-            };
-            let lo_hi = (if al_truthy(&(even_k)) { (al_div(k, 2) - 1) } else { al_div((k - 1), 2) });
-            let lo_ps = if (lo_hi >= 0) {
-                vec![vec![sym("fx*"), 2, sum_list(pairs(pairs, 0, lo_hi, k, None))]]
-            } else {
-                None
-            };
-            let hi_sum = (k + 15);
-            let hi_diag = if al_truthy(&(even_k)) {
-                None
-            } else {
-                {
-                    let m = al_div(hi_sum, 2);
-                    vec![vec![sym("fx*"), 19, vec![sym("fx*"), asym(m), asym(m)]]]
-                }
-            };
-            let hi_hi = (if al_truthy(&(even_k)) { al_div((hi_sum - 1), 2) } else { (al_div(hi_sum, 2) - 1) });
-            let hi_ps = if ((k + 1) <= hi_hi) {
-                vec![vec![sym("fx*"), 38, sum_list(pairs(pairs, (k + 1), hi_hi, hi_sum, None))]]
-            } else {
-                None
-            };
-            let parts = append(lo_diag, append(lo_ps, append(hi_diag, hi_ps)));
-            sum_list(parts)
+                let j = al_mod(((k - i) + 10), 10);
+                self_(self_, k, (i + 1), (if (i <= j) { cons(term(i, j), acc) } else { acc }))
+            }
         });
         let coeffs = (|self_, k, acc| {
             if (k < 0) {
                 acc
             } else {
-                self_(self_, (k - 1), cons(coeff(k), acc))
+                self_(self_, (k - 1), cons(sum_list(pairs(pairs, k, 0, None)), acc))
             }
         });
-        vec![sym("let*"), loads(loads, 14, None), cons(sym("fp-reduce"), coeffs(coeffs, 14, None))]
+        vec![sym("let*"), loads(loads, 9, None), cons(sym("fp-reduce"), coeffs(coeffs, 9, None))]
     }
 
-    /// Reduce fifteen unreduced limb sums through three unrolled carry passes and materialize one Field vector.
+    /// Carry ten nonnegative limb sums once through every limb (folding 2^255 -> 19) and once more from limb 0 into
+    /// limb 1, then materialize one Field vector. Each limb ends within its width except limb 1, which may exceed
+    /// 2^25 by less than 2^13; with such inputs every product coefficient stays below 125*2^52 < 2^59, inside the
+    /// signed 61-bit fixnum range.
     // local
-    fn fp_reduce(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64, v10: i64, v11: i64, v12: i64, v13: i64, v14: i64) -> Field {
-        fp_reduce_passes(3)
+    fn fp_reduce(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64) -> Field {
+        fp_reduce_passes(1)
     }
 
     /// Add two field elements modulo p.
@@ -356,14 +396,13 @@ pub mod acr_tls {
         fp_binop_reduce(fx_plus_, a, b)
     }
 
-    /// Subtract two field elements modulo p; negative limbs are carried with arithmetic shifts.
+    /// Subtract two field elements modulo p (adding 4p keeps every limb nonnegative).
     // local
     fn fp_sub(a: Field, b: Field) -> Field {
-        fp_binop_reduce(fx_, a, b)
+        fp_sub_reduce(a, b)
     }
 
-    /// Reduced schoolbook product. In coefficient k, terms with i+j=k+15 contribute 19*a[i]*b[j].
-    /// Each coefficient is below 15*19*2^34 < 2^43, well within signed fixnums.
+    /// Reduced schoolbook product of two reduced elements (see fp-reduce for the coefficient bound).
     // local
     fn fp_mul(a: Field, b: Field) -> Field {
         fp_mul_body(a, b)
@@ -380,12 +419,11 @@ pub mod acr_tls {
     // local
     fn fp_select(a: Field, b: Field, bit: i64) -> Field {
         let mask = al_wrap((-bit));
-        let r: [i64; 15] = fp_select_limbs(a, b, mask);
+        let r: [i64; 10] = fp_select_limbs(a, b, mask);
         r
     }
 
-    /// Square in radix 2^17. Off-diagonal terms occur twice; terms beyond limb 14 fold by 19.
-    /// The access pattern is fixed and the coefficient bound matches fp-mul.
+    /// Square in radix 2^25.5 with a fixed access pattern; the coefficient bound matches fp-mul.
     // local
     fn fp_square(a: Field) -> Field {
         fp_square_body(a)
@@ -461,7 +499,7 @@ pub mod acr_tls {
         if ((!(k.len() == 32)) || (!(u.len() == 32))) {
             panic!("{}", "X25519 requires 32-byte inputs");
         } else {
-            let coord = fp_load(u, 0, vec![0; (15) as usize]);
+            let coord = fp_load(u);
             x25519_ladder(x25519_clamp_scalar(k), coord, 254, fp_small(1), fp_small(0), coord, fp_small(1), 0)
         }
     }
@@ -1425,27 +1463,27 @@ pub mod acr_tls {
 
     /// Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry.
     // local
-    fn ed_table_fill(tbl: [i64; 960], p: Vec<Field>, prev: Vec<Field>, j: i64) -> [i64; 960] {
+    fn ed_table_fill(tbl: [i64; 640], p: Vec<Field>, prev: Vec<Field>, j: i64) -> [i64; 640] {
         if (j == 16) {
             tbl
         } else {
             let cur = (if (j == 2) { ed_point_double(p) } else { ed_point_add(prev, p) });
-            let tbl_2: [i64; 960] = ed_table_store(tbl, cur, al_wrap((j * 60)), 0);
+            let tbl_2: [i64; 640] = ed_table_store(tbl, cur, al_wrap((j * 40)), 0);
             ed_table_fill(tbl_2, p, cur, al_wrap((j + 1)))
         }
     }
 
-    /// Precompute [0]P..[15]P as one 960-limb table for the radix-16 fixed-window multiplication.
+    /// Precompute [0]P..[15]P as one 640-limb table for the radix-16 fixed-window multiplication.
     // local
-    fn ed_table(p: Vec<Field>) -> [i64; 960] {
-        let tbl: [i64; 960] = ed_table_store(vec![0; (960) as usize], ed_identity(), 0, 0);
-        let tbl_2: [i64; 960] = ed_table_store(tbl, p, 60, 0);
+    fn ed_table(p: Vec<Field>) -> [i64; 640] {
+        let tbl: [i64; 640] = ed_table_store(vec![0; (640) as usize], ed_identity(), 0, 0);
+        let tbl_2: [i64; 640] = ed_table_store(tbl, p, 40, 0);
         ed_table_fill(tbl_2, p, p, 2)
     }
 
     /// Four dedicated doublings and one complete addition per nibble, from the top nibble down, for every scalar.
     // local
-    fn ed_window_loop(scalar: String, tbl: [i64; 960], secret: bool, w: i64, acc: Vec<Field>) -> Vec<Field> {
+    fn ed_window_loop(scalar: String, tbl: [i64; 640], secret: bool, w: i64, acc: Vec<Field>) -> Vec<Field> {
         if (w < 0) {
             acc
         } else {
@@ -1457,7 +1495,7 @@ pub mod acr_tls {
 
     /// Multiply by a 32-byte little-endian scalar; secret scalars run the same operations for every value.
     // local
-    fn ed_scalarmult(scalar: String, tbl: [i64; 960], secret: bool) -> Vec<Field> {
+    fn ed_scalarmult(scalar: String, tbl: [i64; 640], secret: bool) -> Vec<Field> {
         ed_window_loop(scalar, tbl, secret, 63, ed_identity())
     }
 
@@ -1506,7 +1544,7 @@ pub mod acr_tls {
     fn ed_decode_point(s: String) -> P {
         let result = {
             let raw_y = concat((&s[0..31] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte((al_at(s, 31) & 127)));
-            let y = fp_load(raw_y, 0, vec![0; (15) as usize]);
+            let y = fp_load(raw_y);
             let x_sign = (al_at(s, 31) & 128);
             if (!(raw_y == fp_to_bytes(y))) {
                 None
@@ -1542,25 +1580,32 @@ pub mod acr_tls {
         ed_encode_point(ed_scalarmult(a, ed_table(ed_b()), true))
     }
 
-    /// Sign a message with Ed25519 (returns 64-byte signature). Both secret scalar multiplications
-    /// share one base-point table and use the masked fixed-window lookup, so no table read depends on a key bit.
+    /// Sign a message with Ed25519 (returns 64-byte signature) from a 32-byte seed.
     pub fn ed25519_sign(seed: String, msg: String) -> String {
         if (!(seed.len() == 32)) {
             panic!("{}", "Ed25519 requires a 32-byte seed");
         } else {
-            let expanded = ed_expand_secret(seed);
-            let a = head(expanded);
-            let prefix = tail(expanded);
-            let btbl = ed_table(ed_b());
-            let pub_ = ed_encode_point(ed_scalarmult(a, btbl, true));
-            let r_hash = sha512(concat(prefix, msg));
-            let r_sc = ed_hash_to_scalar(r_hash);
-            let r_enc = ed_encode_point(ed_scalarmult(r_sc, btbl, true));
-            let k_hash = sha512(concat(r_enc, pub_, msg));
-            let k = ed_hash_to_scalar(k_hash);
-            let sv = decimal_to_le32((al_mod(((le32_decimal(r_sc) as i64) + ((le32_decimal(k) as i64) * (le32_decimal(a) as i64))), compile_error!("Alien integer literal 7237005577332262213973186563042994240857116359379907606001950938285454250989 exceeds the Rust view's i128 range"))).to_string());
-            concat(r_enc, sv)
+            ed_sign_core(seed, None, msg)
         }
+    }
+
+    /// Ed25519 signature with the public key derived from seed here (pub nil) or once per server configuration
+    /// (pub given), which saves one of the two secret scalar multiplications per signature. Both use one base-point
+    /// table and the masked fixed-window lookup, so no table read depends on a key bit.
+    // local
+    fn ed_sign_core(seed: String, pub_: Option<String>, msg: String) -> String {
+        let expanded = ed_expand_secret(seed);
+        let a = head(expanded);
+        let prefix = tail(expanded);
+        let btbl = ed_table(ed_b());
+        let pub__2 = (if pub_.is_none() { ed_encode_point(ed_scalarmult(a, btbl, true)) } else { pub_ });
+        let r_hash = sha512(concat(prefix, msg));
+        let r_sc = ed_hash_to_scalar(r_hash);
+        let r_enc = ed_encode_point(ed_scalarmult(r_sc, btbl, true));
+        let k_hash = sha512(concat(r_enc, pub__2, msg));
+        let k = ed_hash_to_scalar(k_hash);
+        let sv = decimal_to_le32((al_mod(((le32_decimal(r_sc) as i64) + ((le32_decimal(k) as i64) * (le32_decimal(a) as i64))), compile_error!("Alien integer literal 7237005577332262213973186563042994240857116359379907606001950938285454250989 exceeds the Rust view's i128 range"))).to_string());
+        concat(r_enc, sv)
     }
 
     /// Three dedicated doublings detect pure torsion without a 256-step multiplication or affine encoding.
@@ -2046,7 +2091,7 @@ pub mod acr_tls {
     // local
     fn tls_build_cv(key: String, kind: Symbol, th: String, client: bool) -> Option<String> {
         let ctx = tls_cv_context(th, client);
-        let sig = (if al_eq(kind, sym("p256")) { ecdsa_p256_sign(key, ctx) } else { (if (key.len() == 32) { ed25519_sign(key, ctx) } else { None }) });
+        let sig = (if al_eq(kind, sym("p256")) { ecdsa_p256_sign(key, ctx) } else { (if (key.len() == 32) { ed25519_sign(key, ctx) } else { (if (key.len() == 64) { ed_sign_core((&key[0..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (&key[32..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */), ctx) } else { None }) }) });
         if sig.is_none() {
             None
         } else {
@@ -2604,8 +2649,24 @@ pub mod acr_tls {
             (al_truthy(&(required)) && roots.is_none())) {
             None
         } else {
-            make_tlsservercfg(vec![cert_der], key, kind, tls_alpn_csv(alpn_s, 0, None), roots, required, pref)
+            make_tlsservercfg(
+                vec![cert_der],
+                (if al_eq(kind, sym("ed25519")) { concat(key, ed25519_pubkey(key)) } else { key }),
+                kind,
+                tls_alpn_csv(alpn_s, 0, None),
+                roots,
+                required,
+                pref
+            )
         }
+    }
+
+    /// A server key is a 32-byte Ed25519 seed or P-256 scalar, or an Ed25519 seed followed by its public key as
+    /// acr-tls-server-cfg-opts stores it, so each handshake signs with one scalar multiplication.
+    // local
+    fn tls_server_key_ok(cfg: TLSServerCfg) -> bool {
+        let n = tlsservercfg_key(cfg).len();
+        ((n == 32) || ((n == 64) && al_eq(tlsservercfg_key_kind(cfg), sym("ed25519"))))
     }
 
     /// Run the TLS 1.3 server handshake with a parsed acr-tls-server-cfg-opts profile on an already
@@ -2653,7 +2714,7 @@ pub mod acr_tls {
         if (rec.is_none() ||
             (!(al_at(rec, 1) == "")) ||
             (tls_build_cert(tlsservercfg_chain(cfg)).len() > 262144) ||
-            (!(tlsservercfg_key(cfg).len() == 32))) {
+            (!al_truthy(&(tls_server_key_ok(cfg))))) {
             tls_abort(fd)
         } else {
             let ch = al_at(rec, 0);

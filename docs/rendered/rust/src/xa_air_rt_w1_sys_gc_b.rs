@@ -5027,25 +5027,25 @@ fn xa_air_rt_w1s_gc_arena_routines_b_part_09() -> Val {
                         ]
                     ],
                     vec![
-                        sym("pg_m"),
-                        sym("i64"),
-                        vec![sym("if"), vec![sym("=="), vec![sym("arch-id")], 1], 16383, 4095]
-                    ],
-                    vec![
-                        sym("pg_n"),
-                        sym("i64"),
-                        vec![sym("if"), vec![sym("=="), vec![sym("arch-id")], 1], -16384, -4096]
-                    ],
-                    vec![
                         sym("keep0"),
                         sym("i64"),
-                        vec![sym("and"), vec![sym("+"), sym("k1"), sym("pg_m")], sym("pg_n")]
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), vec![sym("arch-id")], 1],
+                            vec![sym("and"), vec![sym("+"), sym("k1"), 16383], -16384],
+                            vec![sym("and"), vec![sym("+"), sym("k1"), 4095], -4096]
+                        ]
                     ],
                     vec![sym("min_raw"), sym("i64"), vec![sym("+"), sym("live_o"), sym("req")]],
                     vec![
                         sym("min_k"),
                         sym("i64"),
-                        vec![sym("and"), vec![sym("+"), sym("min_raw"), sym("pg_m")], sym("pg_n")]
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), vec![sym("arch-id")], 1],
+                            vec![sym("and"), vec![sym("+"), sym("min_raw"), 16383], -16384],
+                            vec![sym("and"), vec![sym("+"), sym("min_raw"), 4095], -4096]
+                        ]
                     ],
                     vec![
                         sym("cap_raw"),
@@ -5057,7 +5057,16 @@ fn xa_air_rt_w1s_gc_arena_routines_b_part_09() -> Val {
                             4294967296
                         ]
                     ],
-                    vec![sym("cap0"), sym("i64"), vec![sym("and"), sym("cap_raw"), sym("pg_n")]],
+                    vec![
+                        sym("cap0"),
+                        sym("i64"),
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), vec![sym("arch-id")], 1],
+                            vec![sym("and"), sym("cap_raw"), -16384],
+                            vec![sym("and"), sym("cap_raw"), -4096]
+                        ]
+                    ],
                     vec![
                         sym("cap"),
                         sym("i64"),
