@@ -3161,7 +3161,7 @@
       (run-modes repo-dir alien "time series numerical review regressions H1-H5 M1-M2"
         "tests/exp_timeseries_regress_test.aln" flags "TIMESERIES_REGRESS_OK" (all-modes))
       (run-pure-a64-marker repo-dir alien tmp-dir "exp_timeseries_regress" "tests/exp_timeseries_regress_test.aln" "TIMESERIES_REGRESS_OK")
-      (run-modes repo-dir alien "time series scale invariance (ACF/PACF/AR/rolling std/ETS at 2^-997..2^664) R74"
+      (run-modes repo-dir alien "time series scale invariance (ACF/PACF/AR/rolling std/ETS at 2^-997..2^664) + PELT spike cost R74"
         "tests/exp_timeseries_r74_regress_test.aln" flags "TIMESERIES_R74_OK" (all-modes))
       (run-pure-a64-marker repo-dir alien tmp-dir "exp_timeseries_r74" "tests/exp_timeseries_r74_regress_test.aln" "TIMESERIES_R74_OK")
       (run-peak-live-cases-rt repo-dir alien tmp-dir "time series 50000 malformed and edge trials"
