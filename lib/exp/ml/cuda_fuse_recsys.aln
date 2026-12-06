@@ -1,0 +1,402 @@
+;;; CUDA graph boundaries and dense epilogue rewrites for RecSys graphs.
+
+(module exp.ml.cuda_fuse_recsys
+  (import exp.ml.graph :as gr)
+  (import exp.ml.shape :as sh)
+  (import exp.ml.exec_wire :as ew)
+  (import exp.ml.num :as num)
+  (import exp.ml.gpu_fe :as fe)
+  (import exp.ml.gpu_verify :as gv)
+  (export cuda-recsys-wire-op-p cuda-recsys-dtype-ok-p layernorm-launch-spec
+          layernorm-ast layernorm-bwd-kernel layernorm-bwd-kernels layernorm-tile-rows
+          concat-launch-spec concat-ast concat-width
+          fuse-cuda-gemm-epilogues cuda-gemm-epi-line
+          TbeUpdate make-tbeupdate tbeupdate-weights-pos tbe-update-line tbe-wire-input-pos tbe-scalars-valid-p)
+
+  ;; An explicit terminal sparse optimizer update. Positions are zero-based in the graph inputs/outputs.
+  (struct TbeUpdate
+    (weights-pos i64) (grad-out-pos i64) (row-offsets-pos i64) (ids-pos i64) (bag-offsets-pos i64)
+    (sample-weights-pos (? i64)) (lr f64) (eps f64) (weight-decay f64) (mode sym))
+
+  ;; These RecSys operations already have stream-ordered daemon PLAN implementations.
+  (def cuda-recsys-wire-op-p ((op sym)) -> bool
+    (or (eq op 'embedding-bag) (eq op 'embedding-bag-bwd)
+        (eq op 'hstu-attn-fwd) (eq op 'hstu-attn-bwd)
+        (eq op 'dot-interact-fwd) (eq op 'dot-interact-bwd)
+        (eq op 'tbe-fwd) (eq op 'jagged-to-padded) (eq op 'padded-to-jagged)
+        (eq op 'rowwise-adagrad-state) (eq op 'rowwise-adagrad-param)))
+
+  ;; Checks a positional index before reading a graph input or output.
+  (def- index-valid-p ((i i64) (n i64)) -> bool
+    (and (fx>= i 0) (fx< i n)))
+
+  ;; Drops the persistent weights input from the daemon's input numbering, avoiding staged aliases.
+  (def tbe-wire-input-pos ((p TbeUpdate) (pos i64)) -> i64
+    (if (fx> pos (tbeupdate-weights-pos p)) (fx- pos 1) pos))
+
+  ;; Produces the in-place daemon op. Its persistent weight/accumulator handles must not be plan input copies.
+  (def tbe-update-line ((p TbeUpdate) (wh i64) (ah i64) (specs (list any)) (outputs (list i64))
+                        (regs (list i64)) (nodes any)) -> (pair sym str)
+    (let* ((wp (tbeupdate-weights-pos p)) (gp (tbeupdate-grad-out-pos p)) (ro (tbeupdate-row-offsets-pos p))
+           (ix (tbeupdate-ids-pos p)) (bo (tbeupdate-bag-offsets-pos p)) (ps (tbeupdate-sample-weights-pos p))
+           (ni (length specs)) (mode (tbeupdate-mode p)))
+      (cond
+        ((or (fx<= wh 0) (fx<= ah 0) (fx= wh ah)) (cons 'err "TBE optimizer requires distinct weight and accumulator handles"))
+        ((not (and (index-valid-p wp ni) (index-valid-p gp (length outputs))
+                   (index-valid-p ro ni) (index-valid-p ix ni) (index-valid-p bo ni)
+                   (or (null ps) (index-valid-p ps ni))
+                   (not (or (fx= wp ro) (fx= wp ix) (fx= wp bo) (and (not (null ps)) (fx= wp ps))))))
+         (cons 'err "TBE optimizer positions are invalid"))
+        ((not (or (eq mode 'sum) (eq mode 'mean))) (cons 'err "TBE optimizer mode must be sum or mean"))
+        (t (format-tbe-update p wh ah (nth gp regs) (get nodes (nth gp outputs)) (nth wp specs))))))
+
+  ;; The daemon narrows optimizer scalars to f32; reject overflow or an epsilon rounded to zero.
+  (def tbe-scalars-valid-p ((p TbeUpdate)) -> bool
+    (let ((lr (tbeupdate-lr p)) (eps (tbeupdate-eps p)) (wd (tbeupdate-weight-decay p))
+          (max-f32 3.4028234663852886e38))
+      (and (num/f64-finite-p lr) (num/f64-finite-p eps) (num/f64-finite-p wd)
+           (not (f64< lr 0.0)) (f64> eps 0.0) (not (f64< wd 0.0))
+           (not (or (f64> lr max-f32) (f64> eps max-f32) (f64> wd max-f32)))
+           (f64> (num/f32-round eps) 0.0))))
+
+  ;; Serializes a shape-checked, RNE TBE update behind the graph's gradient output.
+  (def- format-tbe-update ((p TbeUpdate) (wh i64) (ah i64) (grad-reg i64) (grad gr/MlNode) (w-spec any)) -> (pair sym str)
+    (let* ((dims (gr/mlnode-shape grad)) (wdt (at w-spec 1)) (wsh (at w-spec 2))
+           (lr (tbeupdate-lr p)) (eps (tbeupdate-eps p)) (wd (tbeupdate-weight-decay p))
+           (ps (tbeupdate-sample-weights-pos p)))
+      (cond
+        ((not (and (eq (gr/mlnode-dtype grad) 'f32) (fx= (length dims) 3)
+                   (fx> (sh/shape-numel dims) 0) (fx= (length wsh) 2) (fx= (cadr wsh) (at dims 2))
+                   (or (eq wdt 'f32) (eq wdt 'bf16) (eq wdt 'f16))))
+         (cons 'err "TBE optimizer needs an f32 [B,T,D] gradient and [rows,D] weights"))
+        (t
+         (cons 'ok (cat "TBE_BWD_ADAGRAD h:" (str wh) ":" (str wdt) ":" (str (sh/shape-numel wsh))
+                        " h:" (str ah) ":f32:" (str (car wsh)) " r:" (str grad-reg)
+                        " p:" (str (tbe-wire-input-pos p (tbeupdate-row-offsets-pos p)))
+                        " p:" (str (tbe-wire-input-pos p (tbeupdate-ids-pos p)))
+                        " p:" (str (tbe-wire-input-pos p (tbeupdate-bag-offsets-pos p)))
+                        " " (if (null ps) "none" (cat "p:" (str (tbe-wire-input-pos p ps))))
+                        " " (str (car dims)) " " (str (cadr dims)) " " (str (at dims 2))
+                        " " (ew/fmt-f64-hex lr) " " (ew/fmt-f64-hex eps)
+                        " " (ew/fmt-f64-hex wd) " " (if (eq (tbeupdate-mode p) 'sum) "0" "1") " 1"))))))
+
+  ;; Rejects unsupported floating-point dtypes before trying to capture a native RecSys plan.
+  (def cuda-recsys-dtype-ok-p ((op sym) (dt sym)) -> bool
+    (cond
+      ((or (eq op 'hstu-attn-fwd) (eq op 'hstu-attn-bwd)) (or (eq dt 'f32) (eq dt 'bf16)))
+      ((eq op 'padded-to-jagged) (or (eq dt 'f32) (eq dt 'f64) (eq dt 'i32) (eq dt 'i64)))
+      (t (eq dt 'f32))))
+
+  ;; Returns the CUDA launch geometry of a nonempty f32 LayerNorm, or nil to use normal lowering.
+  (def layernorm-launch-spec ((n gr/MlNode) (nodes vec)) -> any
+    (if (and (eq (gr/mlnode-op n) 'layer-norm) (eq (gr/mlnode-dtype n) 'f32))
+      (let* ((w (at nodes (cadr (gr/mlnode-input-idxs n))))
+             (cols (sh/shape-numel (gr/mlnode-shape w)))
+             (numel (sh/shape-numel (gr/mlnode-shape n)))
+             (rows (if (fx> cols 0) (fx/ numel cols) 0)))
+        (if (and (fx> rows 0) (fx<= rows 2147483647) (fx<= cols 2147483647))
+          (list rows cols (car (gr/mlnode-attrs n)))
+          nil))
+      nil))
+
+  ;; Keeps the pure LayerNorm's f64 left-to-right reduction order even for cancelling finite inputs.
+  ;; Lane zero computes the statistics and publishes them before every lane writes its columns.
+  (def- layernorm-row-body ((body (list any))) -> any
+    `(let* ((lane i64 (cast i64 (tid-x)))
+            (width i64 (cast i64 cols))
+            (d f64 (cast f64 cols))
+            (base i64 (* (cast i64 (bid-x)) width)))
+       (if (= lane 0)
+         (let ((i i64 0) (sum f64 0.0) (ss f64 0.0))
+           (while (< i width)
+             (set! sum (+ sum (cast f64 (at x (+ base i)))))
+             (set! i (+ i 1)))
+           (let ((mu f64 (/ sum d)))
+             (set! i 0)
+             (while (< i width)
+               (let ((z f64 (- (cast f64 (at x (+ base i))) mu)))
+                 (set! ss (+ ss (* z z))))
+               (set! i (+ i 1)))
+             (shared-put! parts 0 mu)
+             (shared-put! parts 1 (/ 1.0 (sqrt (+ (/ ss d) eps)))))))
+       (sync-threads)
+       (let ((mu f64 (shared-at parts 0)) (inv-sigma f64 (shared-at parts 1)) (c i64 lane))
+         ,@body)))
+
+  ;; Synthesizes one block per row, with f32 tensors and the full-precision LayerNorm epsilon.
+  (def layernorm-ast ((biased bool)) -> any
+    (let* ((params (append '((x (slice f32 global)) (w (slice f32 global)))
+                           (if biased '((b (slice f32 global))) nil)))
+           (weighted '(* (* (- (cast f64 (at x j)) mu) inv-sigma) (cast f64 (at w c))))
+           (result (if biased (list '+ weighted '(cast f64 (at b c))) weighted)))
+      `(def-kernel ,(if biased 'layernorm_f32_bias 'layernorm_f32)
+         ,(append params '((y (slice f32 global mut)) (cols i32) (eps f64)))
+         (:block (32 1 1) :smem ((parts f64 2)))
+         ,(layernorm-row-body
+            `((while (< c width)
+                (let ((j i64 (+ base c)))
+                  (put! y j (cast f32 ,result)))
+                (set! c (+ c 32))))))))
+
+  ;; Computes dX and publishes only the two f64 row statistics needed to reconstruct xhat.
+  (def- layernorm-dx-ast () -> any
+    `(def-kernel layernorm_dx_f32
+       ((dy (slice f32 global)) (x (slice f32 global)) (w (slice f32 global))
+        (out (slice f32 global mut)) (stats (slice f64 global mut)) (cols i32) (eps f64))
+       (:block (32 1 1) :smem ((parts f64 4)))
+       ,(layernorm-row-body
+          '((if (= lane 0)
+              (let ((i i64 0) (s1 f64 0.0) (s2 f64 0.0) (slot i64 (* (cast i64 (bid-x)) 2)))
+                (put! stats slot mu)
+                (put! stats (+ slot 1) inv-sigma)
+                (while (< i width)
+                  (let* ((j i64 (+ base i))
+                         (g f64 (* (cast f64 (at dy j)) (cast f64 (at w i))))
+                         (xh f64 (* (- (cast f64 (at x j)) mu) inv-sigma)))
+                    (set! s1 (+ s1 g))
+                    (set! s2 (+ s2 (* g xh))))
+                  (set! i (+ i 1)))
+                (shared-put! parts 2 (/ s1 d))
+                (shared-put! parts 3 (/ s2 d))))
+            (sync-threads)
+            (let ((c1 f64 (shared-at parts 2)) (c2 f64 (shared-at parts 3)))
+              (while (< c width)
+                (let* ((j i64 (+ base c))
+                       (g f64 (* (cast f64 (at dy j)) (cast f64 (at w c))))
+                       (xh f64 (* (- (cast f64 (at x j)) mu) inv-sigma)))
+                  (put! out j (cast f32 (* inv-sigma (- (- g c1) (* xh c2))))))
+                (set! c (+ c 32))))))))
+
+  ;; Caps the affine pass at 512 tiles so final fold latency and partial scratch stay bounded.
+  (def layernorm-tile-rows ((rows i64)) -> i64
+    (let ((per-tile (fx/ (fx+ rows 511) 512)))
+      (if (fx> per-tile 64) per-tile 64)))
+
+  ;; Accumulates a row tile per block-y in f64; adjacent lanes read adjacent columns.
+  (def- layernorm-affine-partial-ast ((biased bool)) -> any
+    `(def-kernel ,(if biased 'layernorm_dw_db_partial_f32 'layernorm_dw_partial_f32)
+       ((dy (slice f32 global)) (x (slice f32 global)) (stats (slice f64 global))
+        (partials (slice f64 global mut)) (rows i32) (cols i32) (tile-rows i32))
+       (:block (128 1 1))
+       (let* ((c i64 (+ (* (cast i64 (bid-x)) 128) (cast i64 (tid-x))))
+              (d i64 (cast i64 cols))
+              (tile i64 (cast i64 (bid-y)))
+              (span i64 (cast i64 tile-rows))
+              (start i64 (* tile span))
+              (end i64 (min (+ start span) (cast i64 rows))))
+         (if (< c d)
+           (let ((g f64 0.0) (b f64 0.0) (row i64 start) (j i64 (+ (* start d) c)))
+             (while (< row end)
+               (let* ((slot i64 (* row 2))
+                      (v f64 (cast f64 (at dy j)))
+                      (xh f64 (* (- (cast f64 (at x j)) (at stats slot)) (at stats (+ slot 1)))))
+                 (set! g (+ g (* v xh)))
+                 ,@(if biased '((set! b (+ b v))) nil))
+               (set! j (+ j d))
+               (set! row (+ row 1)))
+             (let ((i i64 (+ (* tile ,(if biased '(* d 2) 'd)) c)))
+               (put! partials i g)
+               ,@(if biased '((put! partials (+ i d) b)) nil)))))))
+
+  ;; Folds partials in tile order, rounding only the final writes into packed [dX|dW|dB].
+  (def- layernorm-affine-final-ast ((biased bool)) -> any
+    `(def-kernel ,(if biased 'layernorm_dw_db_final_f32 'layernorm_dw_final_f32)
+       ((partials (slice f64 global)) (out (slice f32 global mut)) (rows i32) (cols i32) (tiles i32))
+       (:block (128 1 1))
+       (let* ((c i64 (+ (* (cast i64 (bid-x)) 128) (cast i64 (tid-x))))
+              (d i64 (cast i64 cols))
+              (md i64 (* (cast i64 rows) d))
+              (stride i64 ,(if biased '(* d 2) 'd))
+              (end i64 (* (cast i64 tiles) stride)))
+         (if (< c d)
+           (let ((g f64 0.0) (b f64 0.0) (i i64 c))
+             (while (< i end)
+               (set! g (+ g (at partials i)))
+               ,@(if biased '((set! b (+ b (at partials (+ i d))))) nil)
+               (set! i (+ i stride)))
+             (put! out (+ md c) (cast f32 g))
+             ,@(if biased '((put! out (+ (+ md d) c) (cast f32 b))) nil))))))
+
+  ;; Shares the ordered (key family stage biased) specs between preloading and lowering.
+  (def layernorm-bwd-kernels ((biased bool)) -> (list any)
+    (let ((grad (if biased "layernorm:dwdb" "layernorm:dw")))
+      (list '("layernorm:dx" layernorm-bwd dx nil)
+            (list (cat grad ":partial") 'layernorm-bwd 'partial biased)
+            (list (cat grad ":final") 'layernorm-bwd 'final biased))))
+
+  ;; Parses and verifies each packed LayerNorm gradient stage before the runtime may load it.
+  (def layernorm-bwd-kernel ((stage sym) (biased bool)) -> (pair sym any)
+    (let* ((ast (cond
+                  ((eq stage 'dx) (layernorm-dx-ast))
+                  ((eq stage 'partial) (layernorm-affine-partial-ast biased))
+                  ((eq stage 'final) (layernorm-affine-final-ast biased))
+                  (t nil)))
+           (p (if (null ast) (cons 'err "unknown LayerNorm backward kernel stage") (fe/parse-kernel ast))))
+      (if (eq (car p) 'err) p (gv/verify-kernel (cdr p)))))
+
+  ;; Collects each input's contiguous row width across and inside the concatenation axis.
+  (def- concat-widths ((ids (list i64)) (nodes vec) (axis i64) (inner i64) (acc (list i64))) -> (list i64)
+    (if (null ids) (reverse acc)
+      (let* ((n (at nodes (car ids))) (width (fx* inner (nth axis (gr/mlnode-shape n)))))
+        (concat-widths (cdr ids) nodes axis inner (cons width acc)))))
+
+  ;; Drops the outer dimensions and the concat axis before computing the contiguous inner span.
+  (def- drop-dims ((xs (list i64)) (n i64)) -> (list i64)
+    (if (fx<= n 0) xs (drop-dims (cdr xs) (fx- n 1))))
+
+  ;; Returns the row widths for nonempty, low-arity f32 concat. Other layouts use the generic copier.
+  (def concat-launch-spec ((n gr/MlNode) (nodes vec)) -> any
+    (let* ((ins (gr/mlnode-input-idxs n)) (arity (length ins)) (shape (gr/mlnode-shape n)))
+      (if (and (eq (gr/mlnode-op n) 'concat) (eq (gr/mlnode-dtype n) 'f32)
+               (fx>= arity 2) (fx<= arity 8)
+               (fx> (sh/shape-numel shape) 0) (fx<= (sh/shape-numel shape) 2147483647))
+        (let* ((a (car (gr/mlnode-attrs n))) (axis (if (fx< a 0) (fx+ a (length shape)) a))
+               (inner (sh/shape-numel (drop-dims shape (fx+ axis 1)))))
+          (concat-widths ins nodes axis inner nil))
+        nil)))
+
+  ;; Builds slice or width parameters. Widths are scalars so shape changes do not consume kernel slots.
+  (def- concat-params ((widths bool) (i i64) (n i64)) -> (list any)
+    (if (fx>= i n) nil
+      (cons (if widths (list (sym (cat "w" (str i))) 'i32)
+              (list (sym (cat "src" (str i))) '(slice f32 global)))
+            (concat-params widths (fx+ i 1) n))))
+
+  ;; Chooses one source per element. Empty inputs are never read because their interval is empty.
+  (def- concat-load ((i i64) (n i64) (offset any)) -> any
+    (let* ((w (sym (cat "w" (str i))))
+           (load `(at ,(sym (cat "src" (str i))) (cast i64 (+ (* row ,w) (- col ,offset)))))
+           (end `(+ ,offset ,w)))
+      (if (fx= (fx+ i 1) n) load
+        `(if (< col ,end) ,load ,(concat-load (fx+ i 1) n end)))))
+
+  ;; Emits one reusable copy kernel per concat arity. Geometry guarantees a positive row width.
+  (def concat-ast ((arity i64)) -> any
+    (let* ((name (sym (cat "concat_f32_arity_" (str arity))))
+           (params (append (concat-params nil 0 arity)
+                           (append '((y (slice f32 global mut)) (n i32) (width i32)) (concat-params t 0 arity)))))
+      `(def-kernel ,name ,params
+         (:block (128 1 1))
+         (let ((i i32 (+ (* (bid-x) 128) (tid-x))))
+           (if (< i n)
+             (let* ((row i32 (/ i width)) (col i32 (- i (* row width))))
+               (put! y (cast i64 i) ,(concat-load 0 arity 0))))))))
+
+  ;; Computes the total packed row width for the concat launch scalar.
+  (def concat-width ((widths (list i64)) (width i64)) -> i64
+    (if (null widths) width (concat-width (cdr widths) (fx+ width (car widths)))))
+
+  ;; Records each DAG edge (and each graph output) so shared producers are never duplicated.
+  (def- mark-uses ((ids (list i64)) (uses any)) -> any
+    (if (null ids) uses
+      (let ((i (car ids)))
+        (mark-uses (cdr ids) (put uses i (fx+ 1 (map-get-or uses i 0)))))))
+
+  ;; Builds the node and use maps in topological order, including repeated operands.
+  (def- index-nodes ((nodes (list gr/MlNode)) (nd-map any) (uses any)) -> (pair any any)
+    (if (null nodes) (cons nd-map uses)
+      (let ((n (car nodes)))
+        (index-nodes (cdr nodes) (put nd-map (gr/mlnode-idx n) n)
+                     (mark-uses (gr/mlnode-input-idxs n) uses)))))
+
+  ;; Enforces single-use edges when absorbing a producer into a later epilogue.
+  (def- private-to-user-p ((n gr/MlNode) (uses any)) -> bool
+    (fx= (map-get-or uses (gr/mlnode-idx n) 0) 1))
+
+  ;; Daemon sigmoid/SiLU/GELU use different tail approximations, so use them only in fast-math mode.
+  (def- epi-activation-p ((op sym) (fast-math bool)) -> bool
+    (or (eq op 'relu) (and fast-math (or (eq op 'silu) (eq op 'gelu) (eq op 'sigmoid)))))
+
+  ;; Finds the 1D source of a row-broadcast bias, or -1 if the operand is not such a view.
+  (def- bias-source ((n gr/MlNode) (width i64) (nodes any)) -> i64
+    (if (eq (gr/mlnode-op n) 'expand)
+      (let* ((i (car (gr/mlnode-input-idxs n)))
+             (src (get nodes i))
+             (shape (gr/mlnode-shape src)))
+        (if (or (equal shape (list width)) (equal shape (list 1 width))) i -1))
+      -1))
+
+  ;; Returns (a b m n k bias residual) for one nonempty rank-two GEMM and at most two ordered adds.
+  (def- match-epi ((n gr/MlNode) (nodes any) (uses any) (depth i64)) -> any
+    (let ((shape (gr/mlnode-shape n)) (op (gr/mlnode-op n)) (ins (gr/mlnode-input-idxs n)))
+      (cond
+        ((or (not (eq (gr/mlnode-dtype n) 'f32)) (not (fx= (length shape) 2))
+             (fx<= (sh/shape-numel shape) 0)) nil)
+        ((and (or (eq op 'matmul) (eq op 'bmm)) (fx= (length ins) 2))
+         (let* ((a (get nodes (car ins))) (b (get nodes (cadr ins)))
+                (ash (gr/mlnode-shape a)) (bsh (gr/mlnode-shape b)))
+           (if (and (fx= (length ash) 2) (fx= (length bsh) 2) (fx> (cadr ash) 0))
+             (list (car ins) (cadr ins) (car shape) (cadr shape) (cadr ash) -1 -1)
+             nil)))
+        ((and (eq op 'add) (fx> depth 0) (fx= (length ins) 2) (not (fx= (car ins) (cadr ins))))
+         (let ((a (get nodes (car ins))) (b (get nodes (cadr ins))))
+           (or (match-epi-add a b shape nodes uses depth)
+               (match-epi-add b a shape nodes uses depth))))
+        (t nil))))
+
+  ;; Absorbs an ordered add only if the intermediate GEMM/biased GEMM has no other users.
+  (def- match-epi-add ((base gr/MlNode) (other gr/MlNode) (shape (list i64))
+                       (nodes any) (uses any) (depth i64)) -> any
+    (if (and (equal (gr/mlnode-shape base) shape) (equal (gr/mlnode-shape other) shape)
+             (eq (gr/mlnode-dtype other) 'f32) (private-to-user-p base uses))
+      (let ((hit (match-epi base nodes uses (fx- depth 1))))
+        (if (and (pairp hit) (fx< (at hit 6) 0))
+          (let ((bias (if (fx< (at hit 5) 0) (bias-source other (cadr shape) nodes) -1)))
+            (append (list (at hit 0) (at hit 1) (at hit 2) (at hit 3) (at hit 4))
+                    (if (fx>= bias 0) (list bias -1) (list (at hit 5) (gr/mlnode-idx other)))))
+          nil))
+      nil))
+
+  ;; Resolves a rank-two swap to the producer and GEMM transpose flag, with no physical copy.
+  (def- gemm-operand ((idx i64) (nodes any)) -> (pair i64 str)
+    (let* ((n (get nodes idx)) (op (gr/mlnode-op n)) (attrs (gr/mlnode-attrs n)))
+      (if (and (eq op 'transpose)
+               (not (fx= (fxmod (fx+ (car attrs) 2) 2) (fxmod (fx+ (cadr attrs) 2) 2))))
+        (cons (car (gr/mlnode-input-idxs n)) "1")
+        (cons idx "0"))))
+
+  ;; Replaces a dense root by GEMM or GEMM_EPI, leaving old dependencies for the graph DCE pass.
+  (def- rewrite-epi ((n gr/MlNode) (nodes any) (uses any) (fast-math bool)) -> gr/MlNode
+    (let* ((act (if (epi-activation-p (gr/mlnode-op n) fast-math) (gr/mlnode-op n) 'none))
+           (src (if (eq act 'none) n (get nodes (car (gr/mlnode-input-idxs n)))))
+           (hit (if (or (eq act 'none) (private-to-user-p src uses)) (match-epi src nodes uses 2) nil)))
+      (if (or (null hit)
+              ;; The native K=1 epilogue starts from a product, not the GEMM's +0 accumulator.
+              (and (not fast-math) (fx= (at hit 4) 1)
+                   (or (not (eq act 'none)) (fx>= (at hit 5) 0) (fx>= (at hit 6) 0)))) n
+        (let* ((bias (at hit 5)) (res (at hit 6))
+               (a (gemm-operand (at hit 0) nodes)) (b (gemm-operand (at hit 1) nodes))
+               (ins (append (list (car a) (car b))
+                            (append (if (fx< bias 0) nil (list bias)) (if (fx< res 0) nil (list res)))))
+               (attrs (list act (at hit 2) (at hit 3) (at hit 4) (fx>= bias 0) (fx>= res 0) (cdr a) (cdr b))))
+          (gr/make-mlnode (gr/mlnode-idx n) (gr/mlnode-id-lo n) (gr/mlnode-id-hi n) 'op 'cuda-gemm-epi
+                          'f32 (gr/mlnode-shape n) (gr/mlnode-strides n) (gr/mlnode-offset n) ins attrs nil)))))
+
+  ;; Rewrites consumers against the original DAG so a later activation can absorb a prior add.
+  (def- rewrite-epis ((ns (list gr/MlNode)) (nodes any) (uses any) (fast-math bool)
+                      (acc (list gr/MlNode))) -> (list gr/MlNode)
+    (if (null ns) (reverse acc)
+      (rewrite-epis (cdr ns) nodes uses fast-math (cons (rewrite-epi (car ns) nodes uses fast-math) acc))))
+
+  ;; Folds dense epilogues independently of the sparse boundaries and prunes the absorbed nodes.
+  (def fuse-cuda-gemm-epilogues ((g gr/MlGraph)) -> gr/MlGraph
+    (let* ((ns (gr/mlgraph-nodes g))
+           (idx (index-nodes ns (map) (mark-uses (gr/mlgraph-output-idxs g) (map))))
+           (fm (gr/mlgraph-fast-math g))
+           (rewritten (rewrite-epis ns (car idx) (cdr idx) fm nil)))
+      (gr/graph-optimize
+        (gr/make-mlgraph (gr/mlgraph-name g) (gr/mlgraph-version g) (gr/mlgraph-input-specs g)
+                         rewritten (gr/mlgraph-output-idxs g) fm (gr/mlgraph-cache-key g)))))
+
+  ;; Serializes the internal epilogue node with absent bias and residual refs spelled as none.
+  (def cuda-gemm-epi-line ((attrs any) (refs (list str))) -> str
+    (let* ((extra (cddr refs)) (has-bias (at attrs 4)) (has-res (at attrs 5))
+           (act (at attrs 0))
+           (inputs (cat (car refs) " " (cadr refs)))
+           (bias (if has-bias (car extra) "none"))
+           (res (if has-res (car (if has-bias (cdr extra) extra)) "none"))
+           (dims (cat (str (at attrs 1)) " " (str (at attrs 2)) " " (str (at attrs 3))
+                      " " (at attrs 6) " " (at attrs 7))))
+      (if (and (eq act 'none) (not has-bias) (not has-res))
+        (cat "GEMM " inputs " " dims)
+        (cat "GEMM_EPI " (str act) " " inputs " " bias " " res " " dims)))))
