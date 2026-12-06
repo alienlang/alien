@@ -1429,6 +1429,25 @@
          (xa-be-a64-peep-final-reloads-loop (cdr xs) safe-slot-min acc))
         (t (xa-be-a64-peep-final-reloads-loop (cdr xs) safe-slot-min (cons ins acc)))))))
 
+;; Check whether one block contains any volatile memory op (`l.load.vol` or `l.store.vol`).
+(def- xa-be-a64-blk-has-vol-p (insts i n)
+  (cond
+    ((fx>= i n) nil)
+    ((let ((op (xa-air-inst-op (xa-air-v-inst-at insts i))))
+       (or (eq op 'l.load.vol) (equal op "l.load.vol")
+           (eq op 'l.store.vol) (equal op "l.store.vol")))
+     t)
+    (t (xa-be-a64-blk-has-vol-p insts (fx+ i 1) n))))
+
+;; Check whether any block in `blks` contains a volatile load or store, so post-peephole LDP/STP pairing stays frame-only.
+(def- xa-be-a64-fn-has-vol-p (blks i n)
+  (if (fx>= i n)
+    nil
+    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i))))
+      (if (xa-be-a64-blk-has-vol-p insts 0 (xa-air-v-ninsts insts))
+        t
+        (xa-be-a64-fn-has-vol-p blks (fx+ i 1) n)))))
+
 ;; MIR build plus allocation `(air-fn mir-res ra-res)`: small constants live across a safepoint are first cloned at
 ;; their uses (xa-air-ra-remat-presplit); if the allocator still spills one, the function is re-lowered once with the
 ;; spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no larger. The O(N) fast
@@ -1522,7 +1541,8 @@
              (sw-res (xa-be-a64-shrink-wrap ir-ccsw fr noguard-p has-fp (cdr em)))
              (ir-scm (xa-be-a64-peep-sink-cold-mov (car sw-res)))
              (ir-thr (xa-be-a64-peep-thread-jmps-late ir-scm))
-             (ir-pair (xa-be-a64-peep-pair-ldst ir-thr nil))
+             (has-vol (xa-be-a64-fn-has-vol-p blks 0 nblks))
+             (ir-pair (xa-be-a64-peep-pair-ldst-ex ir-thr nil has-vol))
              (ir-list (xa-be-a64-peep-final-reloads ir-pair safe-slot-min nil))
              (new-cmod (cdr sw-res))
              (n-gc-slots (xa-be-a64-fr-n-tot fr))

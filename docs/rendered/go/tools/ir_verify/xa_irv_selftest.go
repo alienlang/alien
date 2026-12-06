@@ -1624,6 +1624,18 @@ func xavAirMirPosGroup03() []any {
 			[]any{21},
 		),
 		xavAmirPos(
+			"air-mir-pos-s2-io-fence-op186",
+			"xfn_s2_pos_1",
+			0,
+			true,
+			[]any{0, "xfn_s2_pos_1"},
+			[]any{1, 0, 7},
+			[]any{186, 0},
+			[]any{186, 1},
+			[]any{186, 2},
+			[]any{21},
+		),
+		xavAmirPos(
 			"air-mir-pos-o2r37-quad-label-lrip-classes",
 			"xfn_o2r37_pos_5",
 			0,
@@ -2441,7 +2453,7 @@ func xavAirNegExpectedGroup06() XaiStrPairList {
 		alCons("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
 		alCons("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
 		alCons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-		alCons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..183: 182"),
+		alCons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..186: 182"),
 		alCons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
 		alCons("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@6: unauthorized write to nursery pointer r12"),
 		alCons("air-mir-neg-w10-nhr-dirty-r12-ret", "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"),
@@ -2449,6 +2461,9 @@ func xavAirNegExpectedGroup06() XaiStrPairList {
 		alCons("air-mir-neg-w10-nhr-alloc-call", "xfn_w10_681@8: R4 violation: heap-register-clobbering call rt_alloc while r12/r13 borrowed"),
 		alCons("air-mir-neg-w10-nhr-user-call", "xfn_w10_682@8: R4 violation: heap-register-clobbering call xfn_w10_alloc while r12/r13 borrowed"),
 		alCons("air-mir-neg-w10-nhr-trap-before-save", "xfn_w10_683@5: R4 violation: call/trap rt_err_type before declared r12/r13 save"),
+		alCons("air-mir-neg-s2-fence-kind-3", "xfn_s2_684@2: fence kind out of 0..2 in op 186"),
+		alCons("air-mir-neg-s2-fence-kind-float", "xfn_s2_685@2: fence kind out of 0..2 in op 186"),
+		alCons("air-mir-neg-s2-fence-extra-arg", "xfn_s2_686@2: fence kind out of 0..2 in op 186"),
 	}
 }
 

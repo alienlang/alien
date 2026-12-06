@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 235 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 236 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1001,13 +1001,27 @@ def xa_air_trap_valid_p(name: str) -> bool:
         )
     )
 
-# Validates that an atomic memory ordering is one of rlx, acq, rel, acqrel, or sc.
+# Recognizes explicit hardware I/O orderings, which are valid only on l.fence.
+def xa_air_io_ord_p(name) -> bool:
+    return (al_equal(name, "io-acq") or (al_equal(name, "io-rel") or al_equal(name, "io-seq")))
+
+# Recognizes the shared AIR ordering vocabulary; the verifier enforces per-op legality.
 def xa_air_ord_valid_p(name) -> bool:
     return (
-        al_equal(name, "rlx") or
-        (
-            al_equal(name, "acq") or
-            (al_equal(name, "rel") or (al_equal(name, "acqrel") or al_equal(name, "sc")))
+        True
+        if al_equal(name, "rlx")
+        else (
+            True
+            if al_equal(name, "acq")
+            else (
+                True
+                if al_equal(name, "rel")
+                else (
+                    True
+                    if al_equal(name, "acqrel")
+                    else (True if al_equal(name, "sc") else xa_air_io_ord_p(name))
+                )
+            )
         )
     )
 
@@ -1603,6 +1617,8 @@ def xa_air_op_info_l_rs(op):
         return ["l", "op", 2, 2, 32, 0]
     elif al_equal(op, "l.store"):
         return ["l", "op", 4, 4, 2, 16]
+    elif al_equal(op, "l.store.vol"):
+        return ["l", "op", 4, 4, 130, 528]
     elif al_equal(op, "l.storex"):
         return ["l", "op", 5, 6, 2, 16]
     elif al_equal(op, "l.store.wb"):

@@ -150,6 +150,7 @@ export function xaBeX64LvStep(ins: unknown, live: unknown, lblToBid: unknown, li
     case 0n:
     case 51n:
     case 75n:
+    case 186n:
     {
       return live;
     }
@@ -507,6 +508,7 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: unknown, k: unknown, callAr
       case 0n:
       case 51n:
       case 75n:
+      case 186n:
       case 150n:
       case 82n:
       case 83n:
@@ -3000,7 +3002,8 @@ export function xaBeX64StubBody(xs: unknown, k: unknown, acc: unknown): unknown 
       (op === 51n) ||
       (op === 59n) ||
       (op === 60n) ||
-      (op === 75n))) {
+      (op === 75n) ||
+      (op === 186n))) {
       return null;
     } else {
       return xaBeX64StubBody(tail(xs), al_wrap((k + 1n)), cons(ins, acc));
@@ -4024,6 +4027,7 @@ export function xaBeX64RotPlainOpP(op: unknown): unknown {
     case 59n:
     case 60n:
     case 75n:
+    case 186n:
     {
       return null;
     }

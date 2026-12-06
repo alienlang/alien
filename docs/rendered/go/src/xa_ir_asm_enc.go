@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 231 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -318,7 +318,7 @@ func xaInstSize(ins any, pos any) any {
 		}
 	case 103:
 		return 2
-	case 104, 105:
+	case 104, 105, 186:
 		return 3
 	case 106, 111, 121, 126, 127, 134:
 		return alWrap((4 + xaMemTailLen(nth(2, ins), nth(3, ins))))
@@ -974,8 +974,28 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncMovdquXripRaw(nth(1, ins), nth(2, ins), vaddr, lbls, acc)
 	case 181:
 		return xaEncXxRaw(102, 100, nth(1, ins), nth(2, ins), acc)
+	case 184:
+		panic("xa-enc-inst-raw: op 184 is reserved/unsupported")
+	case 185:
+		panic("xa-enc-inst-raw: op 185 is reserved/unsupported")
+	case 186:
+		return xaEncFenceRaw(nth(1, ins), acc)
 	default:
 		return xaEncUnaryRaw(op, nth(1, ins), acc)
+	}
+}
+
+// Encode x86-64 hardware fence opcode 186: 0=lfence (0F AE E8), 1=sfence (0F AE F8), 2=mfence (0F AE F0).
+// Note: x86-64 sfence orders stores only (not a full release fence on loads); mfence is the full fence.
+func xaEncFenceRaw(k any, acc any) any {
+	if (k == 0) {
+		return alCons(xaPk3(15, 174, 232), acc)
+	} else if (k == 1) {
+		return alCons(xaPk3(15, 174, 248), acc)
+	} else if (k == 2) {
+		return alCons(xaPk3(15, 174, 240), acc)
+	} else {
+		panic(alCat("xa-enc-fence-raw: invalid fence kind (expected 0=lfence, 1=sfence, 2=mfence): ", alStr(k)))
 	}
 }
 

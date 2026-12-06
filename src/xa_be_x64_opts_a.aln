@@ -50,7 +50,7 @@
 (def xa-be-x64-lv-step (ins live lbl-to-bid live-in-m call-arity-m ret-mask)
   (let ((op (car ins)))
     (case op
-      ((0 51 75) live)
+      ((0 51 75 186) live)
       ((5 6)
        (let* ((tgt (nth 2 ins))
               (tbid (get lbl-to-bid tgt))
@@ -153,7 +153,7 @@
            (rem (cdr rev-body)))
       (case op
         ((5 6) (cons (fxor u (fxshl k 17)) rev-body))
-        ((0 51 75 150 82 83 85 86 87 88 89 90 94 99 100 101 102 105 108 109 110 112 113 116 117 118 119
+        ((0 51 75 186 150 82 83 85 86 87 88 89 90 94 99 100 101 102 105 108 109 110 112 113 116 117 118 119
           123 124 125 129 130 131 133 152 153 154 155 156 157 158 159 160 161 162 164 165
           166 167 168 169 170 172 173 174 175 176 179 180 181)
          (xa-be-x64-lv-body-ud rem u k call-arity-m))
@@ -1306,7 +1306,7 @@
       (cond
         ((and (fx= op 7) (fx> k 0)) (cons (reverse acc) (nth 1 ins)))
         ((or (fx>= k 4) (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8)
-             (fx= op 9) (fx= op 21) (fx= op 51) (fx= op 59) (fx= op 60) (fx= op 75))
+             (fx= op 9) (fx= op 21) (fx= op 51) (fx= op 59) (fx= op 60) (fx= op 75) (fx= op 186))
          nil)
         (t (xa-be-x64-stub-body (cdr xs) (fx+ k 1) (cons ins acc)))))))
 
@@ -1799,7 +1799,7 @@
 ;; branch, call, return, pause, syscall, data or alignment directive.
 (def xa-be-x64-rot-plain-op-p (op)
   (case op
-    ((0 5 6 7 8 9 21 46 47 48 49 50 51 53 59 60 75) nil)
+    ((0 5 6 7 8 9 21 46 47 48 49 50 51 53 59 60 75 186) nil)
     (else t)))
 
 ;; Parse a loop-header test right after its label: 1..12 straight-line instructions, one `(5 cc E)` exit with an

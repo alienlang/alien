@@ -755,8 +755,8 @@ fn xav_amir_rt_data_lbl_p(lbl: Val) -> bool {
 }
 
 /// Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
-/// Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183;
-/// rejects Win64 page probe 182); label-bearing ops route to `xav-amir-check-inst-labels`, others straight to `xav-check-inst-bounds`.
+/// Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
+/// I/O fences 186; rejects Win64 probe 182 and reserved 184..185); label ops route to `xav-amir-check-inst-labels`.
 pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls: HashMap<String, V>, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool) -> Val {
     if (!pairp(ins)) {
         concat(fn_name, "@", idx.to_string(), ": MIR instruction is not a list")
@@ -765,12 +765,14 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
         let alen = xav_list_len(ins);
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 183) ||
+            (op > 186) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
-            (op == 182)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..183: ", op.to_string())
+            (op == 182) ||
+            (op == 184) ||
+            (op == 185)) {
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..186: ", op.to_string())
         } else {
             match op {
                 0 | 5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 47 | 180 => {
@@ -990,6 +992,13 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         concat(fn_name, "@", idx.to_string(), ": rotate immediate out of 0..63 in op 183")
                     }
                 }
+                186 => {
+                    if ((alen == 2) && al_truthy(&(fixnump(xav_i1(ins)))) && (xav_i1(ins) >= 0) && (xav_i1(ins) <= 2)) {
+                        None
+                    } else {
+                        concat(fn_name, "@", idx.to_string(), ": fence kind out of 0..2 in op 186")
+                    }
+                }
                 _ => {
                     xav_check_inst_bounds(ins, fn_name, idx, local_lbls, fn_entries)
                 }
@@ -1192,7 +1201,7 @@ pub fn xav_amir_rw_masks(ins: Val) -> Val {
         148 => {
             ((xav_bitm(xav_i2(ins)) | xav_bitm(xav_i3(ins))), xav_bitm(xav_i1(ins)), 0, 0)
         }
-        150 => {
+        150 | 186 => {
             (0, 0, 0, 0)
         }
         _ => {

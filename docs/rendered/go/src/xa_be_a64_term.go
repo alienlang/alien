@@ -3897,7 +3897,7 @@ func xaBeA64ChkOneInstG2(ins any, idx any, errs any, op any) any {
 		} else {
 			return alCons(alCat("invalid single-reg operand at #", alStr(idx)), errs)
 		}
-	case alSym("ret"), alSym("nop"), alSym("dmb-ish"), alSym("dsb-ish"), alSym("isb"), alSym("yield"), alSym("clrex"):
+	case alSym("ret"), alSym("nop"), alSym("dmb-oshld"), alSym("dmb-osh"), alSym("dmb-ishld"), alSym("dmb-ish"), alSym("dsb-ish"), alSym("dsb-sy"), alSym("isb"), alSym("yield"), alSym("clrex"):
 		return errs
 	case alSym("svc"), alSym("brk"):
 		if (alTruthy(xaBeA64ChkFxP(nth(1, ins))) && (nth(1, ins) >= 0) && (nth(1, ins) <= 65535)) {

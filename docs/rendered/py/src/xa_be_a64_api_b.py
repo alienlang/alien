@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 118 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 120 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2060,6 +2060,34 @@ def xa_be_a64_peep_final_reloads_loop(xs, safe_slot_min, acc):
         else:
             return xa_be_a64_peep_final_reloads_loop(tail(xs), safe_slot_min, cons(ins, acc))
 
+# Check whether one block contains any volatile memory op (`l.load.vol` or `l.store.vol`).
+# local
+def xa_be_a64_blk_has_vol_p(insts, i, n):
+    if (i >= n):
+        return None
+    elif al_truthy((
+        lambda op:
+            (
+                al_eq(op, sym("l.load.vol")) or
+                (al_equal(op, "l.load.vol") or (al_eq(op, sym("l.store.vol")) or al_equal(op, "l.store.vol")))
+            )
+    )(xa_air_inst_op(xa_air_v_inst_at(insts, i)))):
+        return True
+    else:
+        return xa_be_a64_blk_has_vol_p(insts, al_wrap((i + 1)), n)
+
+# Check whether any block in `blks` contains a volatile load or store, so post-peephole LDP/STP pairing stays frame-only.
+# local
+def xa_be_a64_fn_has_vol_p(blks, i, n):
+    if (i >= n):
+        return None
+    else:
+        insts = xa_air_blk_insts(xa_air_v_blk_at(blks, i))
+        if al_truthy(xa_be_a64_blk_has_vol_p(insts, 0, xa_air_v_ninsts(insts))):
+            return True
+        else:
+            return xa_be_a64_fn_has_vol_p(blks, al_wrap((i + 1)), n)
+
 # MIR build plus allocation `(air-fn mir-res ra-res)`: small constants live across a safepoint are first cloned at
 # their uses (xa-air-ra-remat-presplit); if the allocator still spills one, the function is re-lowered once with the
 # spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no larger. The O(N) fast
@@ -2170,7 +2198,8 @@ def xa_be_a64_compile_fn_with_tgt_sv(air_l_fn0, fn_lbl_map, data_map, cmod, fast
         sw_res = xa_be_a64_shrink_wrap(ir_ccsw, fr, noguard_p, has_fp, tail(em))
         ir_scm = xa_be_a64_peep_sink_cold_mov(head(sw_res))
         ir_thr = xa_be_a64_peep_thread_jmps_late(ir_scm)
-        ir_pair = xa_be_a64_peep_pair_ldst(ir_thr, None)
+        has_vol = xa_be_a64_fn_has_vol_p(blks, 0, nblks)
+        ir_pair = xa_be_a64_peep_pair_ldst_ex(ir_thr, None, has_vol)
         ir_list = xa_be_a64_peep_final_reloads(ir_pair, safe_slot_min, None)
         new_cmod = tail(sw_res)
         n_gc_slots = xa_be_a64_fr_n_tot(fr)

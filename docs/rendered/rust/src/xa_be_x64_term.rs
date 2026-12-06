@@ -3377,8 +3377,27 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
         let op = head(ins);
         if (!numberp(op)) {
             cons(concat("non-integer opcode at #", idx.to_string()), errs)
-        } else if ((op < 0) || (op > 183) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
-            cons(concat("opcode out of range 0..183 at #", idx.to_string()), errs)
+        } else if ((op < 0) ||
+            (op > 186) ||
+            (op == 146) ||
+            (op == 147) ||
+            (op == 149) ||
+            (op == 182) ||
+            (op == 184) ||
+            (op == 185)) {
+            cons(concat("opcode out of range 0..186 at #", idx.to_string()), errs)
+        } else if (op == 186) {
+            let kind = nth(1, ins);
+            if (pairp(tail(ins)) &&
+                tail(tail(ins)).is_none() &&
+                numberp(kind) &&
+                (!f64p(kind)) &&
+                (kind >= 0) &&
+                (kind <= 2)) {
+                errs
+            } else {
+                cons(concat("invalid fence kind (0..2) at #", idx.to_string()), errs)
+            }
         } else if ((op == 177) || (op == 178)) {
             if al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) {
                 errs

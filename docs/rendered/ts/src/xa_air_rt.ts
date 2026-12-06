@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 143 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 146 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1709,10 +1709,64 @@ export function xaAirRtSPutW(w: unknown, off: unknown, mode: unknown, ptr: unkno
   }
 }
 
-/** Emits a verified non-GC typed Alien-S leaf call as `call.rt` with `(nogc t)` and effects `99` (read|write|trap|div). */
-export function xaAirRtSCallLeaf(fnm: unknown, vals: unknown, st: unknown): unknown {
+/**
+ * Checks both the mapping base and the byte offset for natural alignment, then bounds.
+ * Combining the low bits with OR prevents a misaligned base and offset cancelling each other.
+ */
+export function xaAirRtSMmioChecked(w: unknown, len_2: unknown, base: unknown, idx: unknown, val: unknown, st: unknown): unknown {
+  const mask = ((w === 4n) ? 3n : ((w === 8n) ? 7n : (() => { throw new Error("xa-air-rt: invalid MMIO width"); })()));
+  const nativeP = (
+    al_truthy(xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st))))
+      ? (() => { throw new Error("Alien-S: MMIO is not supported on wasm32"); })()
+      : true
+  );
+  const bits = xaAirRtEmit1("mo_", "i64", "l.or", [base, idx], st);
+  const low = xaAirRtEmit1("ma_", "i64", "l.and", [head(head(bits)), [sym("imm-i"), mask]], tail(bits));
+  const checks = cons(["l.ne", head(head(low)), [sym("imm-i"), 0n]], xaAirRtSIdxSpecs("both", len_2, idx, w));
+  const checks_2 = (
+    (al_truthy(val) && (w === 4n))
+      ? xaAppendFast(checks, [["l.ugt", val, [sym("imm-i"), 4294967295n]]])
+      : checks
+  );
+  return xaAirRtSGuarded(checks_2, tail(low));
+}
+
+/** Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI. */
+export function xaAirRtSMmioLoad(w: unknown, vals: unknown, st: unknown): unknown {
+  const ptr = head(nth(0n, vals));
+  const idx = head(nth(3n, vals));
+  const st1 = xaAirRtSMmioChecked(w, head(nth(1n, vals)), head(nth(2n, vals)), idx, null, st);
+  const ty = xaAirRtSWidthTy(w);
+  const ld = xaAirRtEmit1("mv_", ty, "l.load.vol", [[sym("imm-type"), ty], ptr, idx], st1);
+  if ((w === 8n)) {
+    return ld;
+  } else {
+    return xaAirRtEmit1("cv_", "i64", "l.zext", [[sym("imm-type"), "i64"], head(head(ld))], tail(ld));
+  }
+}
+
+/** Issues a single volatile register write (never a read/modify/write) after validation. */
+export function xaAirRtSMmioPut(w: unknown, vals: unknown, st: unknown): unknown {
+  const ptr = head(nth(0n, vals));
+  const idx = head(nth(3n, vals));
+  const val = head(nth(4n, vals));
+  const st1 = xaAirRtSMmioChecked(w, head(nth(1n, vals)), head(nth(2n, vals)), idx, val, st);
+  const ty = xaAirRtSWidthTy(w);
+  const v = (
+    (w === 8n)
+      ? cons(val, st1)
+      : (() => {
+        const tr = xaAirRtEmit1("cv_", ty, "l.trunc", [[sym("imm-type"), ty], val], st1);
+        return cons(head(head(tr)), tail(tr));
+      })()
+  );
+  return xaAirRtEmit0("l.store.vol", [[sym("imm-type"), ty], ptr, idx, head(v)], tail(v));
+}
+
+/** Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees. */
+export function xaAirRtSCallLeaf(callee: unknown, vals: unknown, st: unknown): unknown {
   const ops = xaAirRtCollectOps(vals, null);
-  return xaAirRtEmit1Attrs("sl_", "i64", "call.rt", cons([sym("imm-sym"), fnm], ops), [["nogc", true], ["eff", 99n]], st);
+  return xaAirRtEmit1Attrs("sl_", "i64", "call.rt", cons([sym("imm-sym"), head(callee)], ops), [["nogc", true], ["eff", (al_truthy(tail(callee)) ? 227n : 99n)]], st);
 }
 
 /** Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered. */
@@ -1750,6 +1804,8 @@ export function xaAirRtFinishExprCall(kind: unknown, extra: unknown, vals: unkno
     return xaAirRtSLoadU64(extra, head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), st);
   } else if (al_equal(kind, sym("s-load-w"))) {
     return xaAirRtSLoadW(nth(0n, extra), nth(1n, extra), nth(2n, extra), head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), st);
+  } else if (al_equal(kind, sym("s-mmio-load"))) {
+    return xaAirRtSMmioLoad(extra, vals, st);
   } else if (al_equal(kind, sym("s-call-leaf"))) {
     return xaAirRtSCallLeaf(extra, vals, st);
   } else if (al_equal(kind, sym("load"))) {
@@ -1861,6 +1917,8 @@ export function xaAirRtFinishStmtCall(kind: unknown, extra: unknown, vals: unkno
     return xaAirRtSBytePut(extra, head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), head(nth(3n, vals)), st);
   } else if (al_equal(kind, sym("s-put-w"))) {
     return xaAirRtSPutW(nth(0n, extra), nth(1n, extra), nth(2n, extra), head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), head(nth(3n, vals)), st);
+  } else if (al_equal(kind, sym("s-mmio-put"))) {
+    return xaAirRtSMmioPut(extra, vals, st);
   } else if (al_equal(kind, sym("store"))) {
     return xaAirRtEmit0("l.store", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
   } else if (al_equal(kind, sym("store-rel"))) {
@@ -2585,8 +2643,10 @@ function xaAirRtStepExprMem(hd: unknown, form: unknown, kstk: unknown, st: unkno
     return xaAirRtEvalArgs(sym("s-load-u64"), xaAirRtKwStr(nth(1n, form)), tail(tail(form)), null, kstk, st);
   } else if (al_equal(hd, "xa-s-load-w")) {
     return xaAirRtEvalArgs(sym("s-load-w"), [nth(1n, form), nth(2n, form), xaAirRtKwStr(nth(3n, form))], tail(tail(tail(tail(form)))), null, kstk, st);
-  } else if (al_equal(hd, "xa-s-call-leaf")) {
-    return xaAirRtEvalArgs(sym("s-call-leaf"), xaAirRtLblStr(nth(1n, form)), tail(tail(form)), null, kstk, st);
+  } else if (al_equal(hd, "xa-s-mmio-load")) {
+    return xaAirRtEvalArgs(sym("s-mmio-load"), nth(1n, form), tail(tail(form)), null, kstk, st);
+  } else if ((al_equal(hd, "xa-s-call-leaf") || al_equal(hd, "xa-s-call-leaf-sync"))) {
+    return xaAirRtEvalArgs(sym("s-call-leaf"), cons(xaAirRtLblStr(nth(1n, form)), al_equal(hd, "xa-s-call-leaf-sync")), tail(tail(form)), null, kstk, st);
   } else if (al_equal(hd, "load")) {
     const mty = xaAirRtParseTy(nth(1n, form));
     const fm = xaAirRtFoldMem(mty, nth(2n, form), nth(3n, form));
@@ -2858,6 +2918,8 @@ function xaAirRtStepStmtCtl(hd: unknown, form: unknown, kstk: unknown, st: unkno
     return xaAirRtEvalArgs(sym("s-byte-put"), xaAirRtKwStr(nth(1n, form)), tail(tail(form)), true, kstk, st);
   } else if (al_equal(hd, "xa-s-put-w")) {
     return xaAirRtEvalArgs(sym("s-put-w"), [nth(1n, form), nth(2n, form), xaAirRtKwStr(nth(3n, form))], tail(tail(tail(tail(form)))), true, kstk, st);
+  } else if (al_equal(hd, "xa-s-mmio-put")) {
+    return xaAirRtEvalArgs(sym("s-mmio-put"), nth(1n, form), tail(tail(form)), true, kstk, st);
   } else {
     return xaAirRtStepStmtMem(hd, form, kstk, st);
   }

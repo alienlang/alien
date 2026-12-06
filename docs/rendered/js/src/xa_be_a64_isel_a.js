@@ -1467,7 +1467,7 @@ function xaBeA64StoreToMem(ty, baseReg, disp, opVal, atomP, locMap, vmap, fr, da
   }
 }
 
-/** Lower `l.store` / `l.store.rel` / `l.store.sc` via direct `[base + disp]` or computed address in `x16`. */
+/** Lower `l.store` / `l.store.vol` / `l.store.rel` / `l.store.sc` via direct `[base + disp]` or computed address in `x16`. */
 function xaBeA64EmitStore(args, atomP, locMap, vmap, fr, dataMap, st) {
   const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
   const rem = (al_truthy(hasTy) ? tail(args) : args);

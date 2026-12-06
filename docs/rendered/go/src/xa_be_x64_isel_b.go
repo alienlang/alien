@@ -4170,21 +4170,7 @@ func xaBeX64LowerInstOpLf(ins any, ipos any, airFn any, ctx any, st any, opstr a
 	} else if alEqual(opstr, "l.fcmp") {
 		return xaBeX64EmitFcmp(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st)
 	} else if alEqual(opstr, "l.fence") {
-		ord := func() any {
-			h := xaAirVGetAttr(xaAirInstAttrs(ins), "ord")
-			if (h == nil) {
-				return "sc"
-			} else {
-				return alStr(alTail(h))
-			}
-		}()
-		if (alEqual(ord, "sc") || alEqual(ord, "acqrel")) {
-			__th_1 := st
-			__th_2 := xaBeX64Emit([]any{4, 11, 0}, __th_1)
-			return xaBeX64Emit([]any{73, 5, xaBeX64FrTmp2(fr), 11}, __th_2)
-		} else {
-			return st
-		}
+		return xaBeX64EmitFence(ins, args, fr, st)
 	} else {
 		panic(alCat("Unsupported AIR-L instruction in xa_be_x64: ", opstr))
 	}
@@ -4555,7 +4541,7 @@ func xaBeX64LowerInstOpLt(ins any, ipos any, airFn any, ctx any, st any, opstr a
 
 // `l.s*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
 func xaBeX64LowerInstOpLs(ins any, ipos any, airFn any, ctx any, st any, opstr any, c0 any, c2 any, args any, dsts any, dataMap any, locMap any, vmap any, fr any, valtbl any, hasD0 any, d0 any, d0Ty any, d0Xloc any) any {
-	if alEqual(opstr, "l.store") {
+	if (alEqual(opstr, "l.store") || alEqual(opstr, "l.store.vol")) {
 		return xaBeX64EmitStore(args, nil, locMap, vmap, fr, dataMap, st)
 	} else if alEqual(opstr, "l.sub") {
 		return xaBeX64EmitAluGpr(

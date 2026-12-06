@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 231 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -224,7 +224,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         103 => {
             2
         }
-        104 | 105 => {
+        104 | 105 | 186 => {
             3
         }
         106 | 111 | 121 | 126 | 127 | 134 => {
@@ -1085,9 +1085,32 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         181 => {
             xa_enc_xx_raw(102, 100, nth(1, ins), nth(2, ins), acc)
         }
+        184 => {
+            panic!("{}", "xa-enc-inst-raw: op 184 is reserved/unsupported");
+        }
+        185 => {
+            panic!("{}", "xa-enc-inst-raw: op 185 is reserved/unsupported");
+        }
+        186 => {
+            xa_enc_fence_raw(nth(1, ins), acc)
+        }
         _ => {
             xa_enc_unary_raw(op, nth(1, ins), acc)
         }
+    }
+}
+
+/// Encode x86-64 hardware fence opcode 186: 0=lfence (0F AE E8), 1=sfence (0F AE F8), 2=mfence (0F AE F0).
+/// Note: x86-64 sfence orders stores only (not a full release fence on loads); mfence is the full fence.
+pub fn xa_enc_fence_raw(k: Val, acc: Val) -> Val {
+    if (k == 0) {
+        cons(xa_pk3(15, 174, 232), acc)
+    } else if (k == 1) {
+        cons(xa_pk3(15, 174, 248), acc)
+    } else if (k == 2) {
+        cons(xa_pk3(15, 174, 240), acc)
+    } else {
+        panic!("{}", concat("xa-enc-fence-raw: invalid fence kind (expected 0=lfence, 1=sfence, 2=mfence): ", k.to_string()));
     }
 }
 

@@ -3501,8 +3501,7 @@ xa_air_h2l_vs_vload_slot(Ins, Subst) ->
         false -> nil
     end.
 
-%% True when `ins` is a call or raw store that could potentially mutate a heap vector (all `call`/`call.clo`/`call.u`/
-%% `h.mv.call`, `l.store*`, and `call.rt` other than pure read-only accessors), requiring `vne` forwarding to reset.
+%% True when a call, raw write, volatile read or fence invalidates heap-vector forwarding.
 xa_air_h2l_vs_call_clobbers_p(Ins) ->
     Op0 = xa_air_inst_op(Ins),
     Op = case is_list(Op0) of
@@ -3517,7 +3516,10 @@ xa_air_h2l_vs_call_clobbers_p(Ins) ->
         (Op =:= "l.storex") orelse
         (Op =:= "l.store.rel") orelse
         (Op =:= "l.store.sc") orelse
-        (Op =:= "l.store.wb")) of
+        (Op =:= "l.store.wb") orelse
+        (Op =:= "l.store.vol") orelse
+        (Op =:= "l.load.vol") orelse
+        (Op =:= "l.fence")) of
         true -> true;
         false -> case (Op =:= "call.rt") of
             true -> Args = xa_air_inst_args(Ins),

@@ -1769,7 +1769,7 @@
        (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
     (115 ;; 's': store*, sub*, sh*, sdiv/srem, sext, select, sym.addr, sys, spin-hint
      (cond
-       ((equal opstr "l.store")
+       ((or (equal opstr "l.store") (equal opstr "l.store.vol"))
         (xa-be-a64-emit-store args nil loc-map vmap fr data-map st))
        ((equal opstr "l.sub")
         (xa-be-a64-emit-alu-gpr 'sub-r 'sub d0-xloc (nth 0 args) (nth 1 args) d0-ty loc-map vmap fr data-map st))
@@ -2164,11 +2164,17 @@
        ((equal opstr "l.fcmp")
         (xa-be-a64-emit-fcmp d0-xloc args valtbl loc-map vmap fr data-map st))
        ((equal opstr "l.fence")
-        (let ((ord (let ((h (xa-air-v-get-attr (xa-air-inst-attrs ins) "ord")))
-                     (if (null h) "sc" (str (cdr h))))))
-          (if (or (equal ord "sc") (equal ord "acqrel"))
-            (xa-be-a64-emit (list 'dmb-ish) st)
-            st)))
+        (let ((io-ord (xa-air-v-io-fence-ord args (xa-air-inst-attrs ins))))
+          (cond
+            ((equal io-ord "io-acq") (xa-be-a64-emit (list 'dmb-oshld) st))
+            ((equal io-ord "io-rel") (xa-be-a64-emit (list 'dmb-osh) st))
+            ((equal io-ord "io-seq") (xa-be-a64-emit (list 'dsb-sy) st))
+            (t
+             (let ((ord (let ((h (xa-air-v-get-attr (xa-air-inst-attrs ins) "ord")))
+                          (if (null h) "sc" (str (cdr h))))))
+               (if (or (equal ord "sc") (equal ord "acqrel"))
+                 (xa-be-a64-emit (list 'dmb-ish) st)
+                 st))))))
        (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
     (122 ;; 'z': l.zext
      (if (equal opstr "l.zext")

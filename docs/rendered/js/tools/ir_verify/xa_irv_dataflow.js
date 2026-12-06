@@ -970,6 +970,7 @@ function xavInstRwMasks(ins) {
     case 51n:
     case 75n:
     case 105n:
+    case 186n:
     {
       return [0n, 0n, 0n, 0n];
     }
@@ -2374,6 +2375,7 @@ function xavGprWriteSuperset(ins) {
     case 179n:
     case 180n:
     case 181n:
+    case 186n:
     {
       return 0n;
     }

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 235 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 236 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1251,13 +1251,19 @@ func xaAirTrapValidP(name string) bool {
 		alEqual(name, "user"))
 }
 
-// Validates that an atomic memory ordering is one of rlx, acq, rel, acqrel, or sc.
+// Recognizes explicit hardware I/O orderings, which are valid only on l.fence.
+func xaAirIoOrdP(name any) bool {
+	return (alEqual(name, "io-acq") || alEqual(name, "io-rel") || alEqual(name, "io-seq"))
+}
+
+// Recognizes the shared AIR ordering vocabulary; the verifier enforces per-op legality.
 func xaAirOrdValidP(name any) bool {
 	return (alEqual(name, "rlx") ||
 		alEqual(name, "acq") ||
 		alEqual(name, "rel") ||
 		alEqual(name, "acqrel") ||
-		alEqual(name, "sc"))
+		alEqual(name, "sc") ||
+		alTruthy(xaAirIoOrdP(name)))
 }
 
 // Returns (list kind-num tag min-off max-off var-size-p) or nil
@@ -1884,6 +1890,8 @@ func xaAirOpInfoLRs(op any) any {
 		return []any{"l", "op", 2, 2, 32, 0}
 	} else if alEqual(op, "l.store") {
 		return []any{"l", "op", 4, 4, 2, 16}
+	} else if alEqual(op, "l.store.vol") {
+		return []any{"l", "op", 4, 4, 130, 528}
 	} else if alEqual(op, "l.storex") {
 		return []any{"l", "op", 5, 6, 2, 16}
 	} else if alEqual(op, "l.store.wb") {

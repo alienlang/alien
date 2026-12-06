@@ -2035,7 +2035,7 @@ pub fn xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState) -> Val {
                     )
                 }
             }
-            "l.store" | "l.store.rel" | "l.store.sc" | "l.store.wb" => {
+            "l.store" | "l.store.vol" | "l.store.rel" | "l.store.sc" | "l.store.wb" => {
                 let mr = xaire_extract_mty_and_rest(args, (if (op == "l.store.wb") { "val" } else { None }));
                 let mty0 = head(mr);
                 let rem = tail(mr);

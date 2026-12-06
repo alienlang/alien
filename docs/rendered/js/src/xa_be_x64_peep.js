@@ -1526,7 +1526,8 @@ function xaBeX64PeepFeedsFxGuardP(d, xs, fuel) {
       (op === 8n) ||
       (op === 9n) ||
       (op === 21n) ||
-      (op === 75n))) {
+      (op === 75n) ||
+      (op === 186n))) {
       return null;
     } else if (al_truthy(xaBeX64PeepOverwritesGprP(ins, d))) {
       return null;

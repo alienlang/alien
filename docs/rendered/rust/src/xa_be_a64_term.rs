@@ -3664,7 +3664,7 @@ fn xa_be_a64_chk_one_inst_g2(ins: Val, idx: Val, errs: Val, op: Val) -> Val {
         } else {
             cons(concat("invalid single-reg operand at #", idx.to_string()), errs)
         }
-    } else if __xar_case_k == sym("ret") || __xar_case_k == sym("nop") || __xar_case_k == sym("dmb-ish") || __xar_case_k == sym("dsb-ish") || __xar_case_k == sym("isb") || __xar_case_k == sym("yield") || __xar_case_k == sym("clrex") {
+    } else if __xar_case_k == sym("ret") || __xar_case_k == sym("nop") || __xar_case_k == sym("dmb-oshld") || __xar_case_k == sym("dmb-osh") || __xar_case_k == sym("dmb-ishld") || __xar_case_k == sym("dmb-ish") || __xar_case_k == sym("dsb-ish") || __xar_case_k == sym("dsb-sy") || __xar_case_k == sym("isb") || __xar_case_k == sym("yield") || __xar_case_k == sym("clrex") {
         errs
     } else if __xar_case_k == sym("svc") || __xar_case_k == sym("brk") {
         if (al_truthy(&(xa_be_a64_chk_fx_p(nth(1, ins)))) && (nth(1, ins) >= 0) && (nth(1, ins) <= 65535)) {

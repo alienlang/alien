@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 43 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 47 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2161,4 +2161,87 @@ def xa_be_x64_nhr_harden_selftest():
         return True
     else:
         raise RuntimeError("x64 selftest: no-heap-regs hardening regression")
+
+# Shared AIR-L fixture exercising exact-width volatile load/store, hardware I/O fences, and legacy fences.
+def xa_be_x64_mmio_selftest_src():
+    return "(air-module mmio_be_st\n     (func mmio_rw32 ((p ptr) (v i32)) -> (i64)\n       (attrs (effects read write sync) (caps))\n       (block entry ((p ptr) (v i32))\n         (l.store.vol (type i32) p (i 4) v)\n         (l.fence io-rel)\n         (= (r32 i32) (l.load.vol (type i32) p (i 0)))\n         (= (r64 i64) (l.zext (type i64) r32))\n         (l.fence (ord io-acq))\n         (ret r64)))\n     (func mmio_rw64 ((p ptr) (v0 i64) (v1 i64)) -> (i64)\n       (attrs (effects read write sync) (caps))\n       (block entry ((p ptr) (v0 i64) (v1 i64))\n         (l.store.vol (type i64) p (i 0) v0)\n         (l.store.vol (type i64) p (i 8) v1)\n         (l.fence (attr ordering \"io-seq\"))\n         (= (d0 i64) (l.load.vol (type i64) p (i 0)))\n         (= (d1 i64) (l.load.vol (type i64) p (i 0)))\n         (ret d1)))\n     (func mmio_pair64 ((p ptr)) -> (i64)\n       (attrs (effects read sync) (caps))\n       (block entry ((p ptr))\n         (= (a i64) (l.load.vol (type i64) p (i 0)))\n         (= (b i64) (l.load.vol (type i64) p (i 8)))\n         (= (s i64) (l.add a b))\n         (ret s)))\n     (func fence_legacy ((p ptr)) -> (i64)\n       (attrs (effects write sync) (caps))\n       (block entry ((p ptr))\n         (l.fence (ord sc))\n         (l.fence (ord acq))\n         (l.fence (ord rel))\n         (ret (i 0)))))"
+
+# Count non-rbp x86-64 loads (`op 2`) or stores (`op 3`/`142`) in an IR list for MMIO preservation checks.
+# local
+def xa_be_x64_st_nonfp_mem_cnt(ir, store_p, n):
+    if (ir is None):
+        return n
+    else:
+        ins = head(ir)
+        op = head(ins)
+        hit = (
+            (
+                (al_bool(al_num_eq(op, 3)) or al_bool(al_num_eq(op, 142))) and
+                al_bool((not al_num_eq(nth(1, ins), 5)))
+            )
+            if al_truthy(store_p)
+            else (al_bool(al_num_eq(op, 2)) and al_bool((not al_num_eq(nth(2, ins), 5))))
+        )
+        return xa_be_x64_st_nonfp_mem_cnt(tail(ir), store_p, (al_wrap((n + 1)) if al_truthy(hit) else n))
+
+# Collect opcode-186 fence kinds in order from an x86-64 IR list.
+# local
+def xa_be_x64_st_fence_kinds(ir, acc):
+    if (ir is None):
+        return reverse(acc)
+    elif (pairp(head(ir)) and al_num_eq(head(head(ir)), 186)):
+        return xa_be_x64_st_fence_kinds(tail(ir), cons(nth(1, head(ir)), acc))
+    else:
+        return xa_be_x64_st_fence_kinds(tail(ir), acc)
+
+# Verify x86-64 lowering, peephole preservation, encoding, and sanity checks for volatile MMIO ops and op 186 fences.
+def xa_be_x64_mmio_selftest():
+    pr = xa_air_parse_str(xa_be_x64_mmio_selftest_src())
+    full = (
+        xa_be_x64_compile_mod(tail(pr), {}, xa_cmod_new(), None)
+        if al_truthy(head(pr))
+        else xa_air_err("mmio parse")
+    )
+    fast = (
+        xa_be_x64_compile_mod(tail(pr), {}, xa_cmod_new(), True)
+        if al_truthy(head(pr))
+        else xa_air_err("mmio parse")
+    )
+    fi = (None if al_truthy(xa_air_err_p(full)) else nth(0, tail(full)))
+    ai = (None if al_truthy(xa_air_err_p(fast)) else nth(0, tail(fast)))
+    rw32 = (None if (fi is None) else nth(0, fi))
+    rw64 = (None if (fi is None) else nth(1, fi))
+    rw64_p = (None if (rw64 is None) else xa_peephole_o2(rw64))
+    leg = (None if (fi is None) else nth(3, fi))
+    if ((not al_truthy(xa_air_err_p(full))) and
+        (not al_truthy(xa_air_err_p(fast))) and
+        al_truthy(xa_be_x64_st_has_op_p(rw32, 136)) and
+        al_truthy(xa_be_x64_st_has_op_p(rw32, 135)) and
+        (not al_truthy(xa_be_x64_st_has_op_p(rw32, 73))) and
+        al_equal(xa_be_x64_st_fence_kinds(rw32, None), [1, 0]) and
+        al_equal(xa_be_x64_st_fence_kinds(nth(0, ai), None), [1, 0]) and
+        al_equal(xa_be_x64_st_fence_kinds(rw64, None), [2]) and
+        al_num_eq(xa_be_x64_st_nonfp_mem_cnt(rw64, True, 0), 2) and
+        al_num_eq(xa_be_x64_st_nonfp_mem_cnt(rw64, None, 0), 2) and
+        al_num_eq(xa_be_x64_st_nonfp_mem_cnt(rw64_p, None, 0), 2) and
+        al_truthy(xa_be_x64_st_has_op_p(leg, 73)) and
+        (xa_be_x64_st_fence_kinds(leg, None) is None) and
+        al_num_eq(xa_op_id("fence"), 186) and
+        al_num_eq(xa_inst_size([186, 0], 0), 3) and
+        al_num_eq(xa_inst_size_opts([186, 2], 0, True), 3) and
+        al_equal(xa_enc_inst_raw([186, 0], 0, {}, None), [xa_pk3(15, 174, 232)]) and
+        al_equal(xa_enc_inst_raw([186, 1], 0, {}, None), [xa_pk3(15, 174, 248)]) and
+        al_equal(xa_enc_inst_raw([186, 2], 0, {}, None), [xa_pk3(15, 174, 240)]) and
+        al_equal(xa_gas_inst([186, 0]), "  lfence\n") and
+        al_equal(xa_gas_inst([186, 1]), "  sfence\n") and
+        al_equal(xa_gas_inst([186, 2]), "  mfence\n") and
+        (xa_be_x64_chk_one_inst([186, 0], 0, None) is None) and
+        (xa_be_x64_chk_one_inst([186, 1], 0, None) is None) and
+        (xa_be_x64_chk_one_inst([186, 2], 0, None) is None) and
+        (not (xa_be_x64_chk_one_inst([186, 3], 0, None) is None)) and
+        (not (xa_be_x64_chk_one_inst([184, 0, 1], 0, None) is None)) and
+        (not (xa_be_x64_chk_one_inst([185, 0, 1], 0, None) is None))):
+        return True
+    else:
+        raise RuntimeError("x64 selftest: MMIO volatile load/store and op 186 fence regression")
 

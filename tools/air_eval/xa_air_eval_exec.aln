@@ -1150,7 +1150,7 @@
                         (xaire-trap "bounds" (cat op ": unaligned atomic access"))
                         (xaire-finish1 st dsts (xaire-mem-load mem eff mty) facts)))))))))))
 
-      (("l.store" "l.store.rel" "l.store.sc" "l.store.wb")
+      (("l.store" "l.store.vol" "l.store.rel" "l.store.sc" "l.store.wb")
        (let* ((mr (xaire-extract-mty-and-rest args (if (equal op "l.store.wb") "val" nil)))
               (mty0 (car mr))
               (rem (cdr mr)))

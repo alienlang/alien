@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 158 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -789,7 +789,7 @@ def xav_air_check_blk_dom_insts(insts: list[Any], bid: int, idx: int, dom_b: Xai
         return None
     else:
         ins = head(insts)
-        uvs = xav_air_opnds_vars_loop(nth(2, ins), None)
+        uvs = (None if al_equal(nth(1, ins), "l.fence") else xav_air_opnds_vars_loop(nth(2, ins), None))
         e1 = xav_air_check_uses_list(uvs, bid, idx, dom_b, def_blk, def_pos, fn_name, bname)
         if (not (e1 is None)):
             return e1
@@ -1288,6 +1288,7 @@ def xav_air_op_rows() -> list[Any]:
         ["l.store.wb", 3, 4, None],
         ["l.store.rel", 4, 4, None],
         ["l.store.sc", 4, 4, None],
+        ["l.store.vol", 4, 4, None],
         ["l.sub", 2, 2, None],
         ["l.sub.ovf", 2, 2, None],
         ["l.sub.c", 2, 2, None],
@@ -2039,24 +2040,27 @@ def xav_air_type0_op_p(op: str) -> bool:
             (
                 al_equal(op, "l.load.vol") or
                 (
-                    al_equal(op, "l.store") or
+                    al_equal(op, "l.loadx") or
                     (
-                        al_equal(op, "l.loadx") or
+                        al_equal(op, "l.store") or
                         (
-                            al_equal(op, "l.storex") or
+                            al_equal(op, "l.store.vol") or
                             (
-                                al_equal(op, "l.load.acq") or
+                                al_equal(op, "l.storex") or
                                 (
-                                    al_equal(op, "l.load.sc") or
+                                    al_equal(op, "l.load.acq") or
                                     (
-                                        al_equal(op, "l.store.rel") or
+                                        al_equal(op, "l.load.sc") or
                                         (
-                                            al_equal(op, "l.store.sc") or
+                                            al_equal(op, "l.store.rel") or
                                             (
-                                                al_equal(op, "l.cas") or
+                                                al_equal(op, "l.store.sc") or
                                                 (
-                                                    al_equal(op, "l.xchg") or
-                                                    (al_equal(op, "l.xadd") or (al_equal(op, "v.load") or al_equal(op, "v.store")))
+                                                    al_equal(op, "l.cas") or
+                                                    (
+                                                        al_equal(op, "l.xchg") or
+                                                        (al_equal(op, "l.xadd") or (al_equal(op, "v.load") or al_equal(op, "v.store")))
+                                                    )
                                                 )
                                             )
                                         )
@@ -2093,16 +2097,19 @@ def xav_air_mem_base_op_p(op: str) -> bool:
         lambda: (
             al_equal(op, "l.store") or
             (
-                al_equal(op, "l.storex") or
+                al_equal(op, "l.store.vol") or
                 (
-                    al_equal(op, "l.store.wb") or
+                    al_equal(op, "l.storex") or
                     (
-                        al_equal(op, "l.store.rel") or
+                        al_equal(op, "l.store.wb") or
                         (
-                            al_equal(op, "l.store.sc") or
+                            al_equal(op, "l.store.rel") or
                             (
-                                al_equal(op, "l.cas") or
-                                (al_equal(op, "l.xadd") or (al_equal(op, "l.xchg") or al_equal(op, "v.store")))
+                                al_equal(op, "l.store.sc") or
+                                (
+                                    al_equal(op, "l.cas") or
+                                    (al_equal(op, "l.xadd") or (al_equal(op, "l.xchg") or al_equal(op, "v.store")))
+                                )
                             )
                         )
                     )
@@ -2354,7 +2361,10 @@ def xav_air_mem_value_err(dsts: XaiStrPairList, op: str, mty: str, rem, val_ty: 
             return (op + " destination type " + xav_air_ty_name(d0) + " mismatches (type " + mty + ")")
         else:
             return None
-    elif (al_equal(op, "l.store") or al_equal(op, "l.store.rel") or al_equal(op, "l.store.sc")):
+    elif (al_equal(op, "l.store") or
+        al_equal(op, "l.store.vol") or
+        al_equal(op, "l.store.rel") or
+        al_equal(op, "l.store.sc")):
         return al_or(
             xav_air_no_dst_err(dsts, op),
             lambda: xav_air_opnd_in_err(xav_air_nth_opnd(rem, 2), mty, val_ty, (op + " stored value"))
@@ -3147,14 +3157,21 @@ def xav_air_check_inst_types(ins, env: list[Any], pfx: str) -> str | None:
     e = (("unknown AIR op '" + op + "'") if (info is None) else (("terminator '" + op + "' used as an instruction") if al_truthy(xav_air_term_op_p(op)) else (("AIR op '" + op + "' arity mismatch (got " + str(nargs) + " operands)") if ((nargs < al_at(info, 0)) or ((al_at(info, 1) >= 0) and (nargs > al_at(info, 1)))) else (("privileged AIR op '" + op + "' requires a privileged module") if (al_truthy(al_at(info, 2)) and (not al_truthy(ffi_i2p_p))) else ((op + " moves a raw ptr through memory or the TC block, which Rule P1 cannot track") if al_truthy(xav_air_has_ptr_type_arg_p(args)) else al_or(
         xav_air_dsts_valid_err(dsts, op),
         lambda: al_or(
-            xav_air_op_typing_err(dsts, op, args, val_ty, al_at(env, 1), al_at(env, 6)),
+            (
+                xav_air_fence_order_err(op, args, xav_air_order_clauses(cls, None))
+                if (pairp(cls) or al_equal(op, "l.fence"))
+                else None
+            ),
             lambda: al_or(
-                xav_air_ptr_opnds_err(op, args, args, val_ty, 0),
-                lambda: (
-                    (op + " cannot define a ptr destination")
-                    if (al_truthy(xav_air_has_ptr_dst_p(dsts)) and
-                        (not al_truthy(xav_air_ptr_dst_ok_p(op, ffi_i2p_p))))
-                    else None
+                xav_air_op_typing_err(dsts, op, args, val_ty, al_at(env, 1), al_at(env, 6)),
+                lambda: al_or(
+                    xav_air_ptr_opnds_err(op, args, args, val_ty, 0),
+                    lambda: (
+                        (op + " cannot define a ptr destination")
+                        if (al_truthy(xav_air_has_ptr_dst_p(dsts)) and
+                            (not al_truthy(xav_air_ptr_dst_ok_p(op, ffi_i2p_p))))
+                        else None
+                    )
                 )
             )
         )
@@ -3273,6 +3290,57 @@ def xav_air_clause_attr(cls, key: str) -> tuple[bool, Any]:
     else:
         return xav_air_clause_attr(tail(cls), key)
 
+# Collect explicit order clauses, preserving missing values so malformed input cannot hide duplicates.
+# local
+def xav_air_order_clauses(cls, acc) -> list[Any]:
+    if (not pairp(cls)):
+        return acc
+    else:
+        c = head(cls)
+        hd = (xav_air_id(head(c)) if pairp(c) else None)
+        k = (xav_air_id(nth(1, c)) if (al_equal(hd, "attr") and pairp(tail(c))) else None)
+        if (al_equal(hd, "ord") and pairp(tail(c)) and (tail(tail(c)) is None)):
+            return xav_air_order_clauses(tail(cls), cons(nth(1, c), acc))
+        elif ((al_equal(k, "ord") or al_equal(k, "ordering")) and
+            pairp(tail(tail(c))) and
+            (tail(tail(tail(c))) is None)):
+            return xav_air_order_clauses(tail(cls), cons(nth(2, c), acc))
+        elif (al_equal(hd, "ord") or al_equal(k, "ord") or al_equal(k, "ordering")):
+            return xav_air_order_clauses(tail(cls), cons(None, acc))
+        else:
+            return xav_air_order_clauses(tail(cls), acc)
+
+# Validate fence syntax and reserve I/O order names for fences, not atomics or plain ops.
+# local
+def xav_air_fence_order_err(op: str, args, orders: list[Any]) -> str | None:
+    fence_p = al_equal(op, "l.fence")
+    raw = (head(orders) if pairp(orders) else (head(args) if (al_truthy(fence_p) and pairp(args)) else None))
+    ord = (
+        xav_air_id(nth(1, raw))
+        if (al_truthy(fence_p) and
+            (orders is None) and
+            pairp(raw) and
+            pairp(tail(raw)) and
+            (tail(tail(raw)) is None) and
+            al_truthy(member(xav_air_id(head(raw)), ["sym", "str"])))
+        else xav_air_id(raw)
+    )
+    io_p = member(ord, ["io-acq", "io-rel", "io-seq"])
+    if (pairp(orders) and (pairp(tail(orders)) or (al_truthy(fence_p) and pairp(args)))):
+        return "multiple ordering clauses"
+    elif al_truthy(fence_p):
+        if (al_truthy(io_p) or al_truthy(member(ord, ["acq", "rel", "acqrel", "sc"]))):
+            return None
+        else:
+            return "invalid or missing l.fence ordering"
+    elif al_truthy(io_p):
+        return "I/O ordering is only valid on l.fence"
+    elif (pairp(orders) and
+        (not al_truthy(member(op, ["l.load.acq", "l.load.sc", "l.store.rel", "l.store.sc", "l.cas", "l.xchg", "l.xadd"])))):
+        return "ordering attributes are only valid on atomic ops and l.fence"
+    else:
+        return None
+
 # Whether a tailcall.rt ret-guard target returns a tagged val (xa-air-v-rt-returns-val-p): an all-val module
 # function, rt_call_clo(_vec), or an rt_b_* builtin.
 def xav_air_rt_returns_val_p(cn: str | None, sigm: dict[str, Any]) -> bool:
@@ -3341,10 +3409,10 @@ def xav_air_check_term_types(term, env: list[Any], pfx: str) -> str | None:
     val_ty = al_at(env, 2)
     info = al_map_get_or(al_at(env, 0), op, None)
     nargs = xav_list_len(args)
-    e = (("unknown AIR terminator '" + op + "'") if (info is None) else (("AIR terminator '" + op + "' arity mismatch (got " + str(nargs) + " operands)") if ((nargs < al_at(info, 0)) or ((al_at(info, 1) >= 0) and (nargs > al_at(info, 1)))) else (xav_air_opnd_in_err(xav_air_nth_opnd(args, 0), "b1", val_ty, "br condition") if al_equal(op, "br") else (xav_air_opnd_in_err(xav_air_nth_opnd(args, 0), "val-or-raw-int", val_ty, "switch scrutinee") if al_equal(op, "switch") else (xav_air_opnds_in_err(args, "val", val_ty, op, 0) if al_equal(op, "h.catch-ret") else (xav_air_opnds_match_err(args, al_at(env, 4), val_ty, "ret", 0, al_at(env, 5)) if al_equal(op, "ret") else (xav_air_tailcall_types_err(op, args, nth(3, term), env) if (al_equal(op, "tailcall") or
+    e = (("unknown AIR terminator '" + op + "'") if (info is None) else ("ordering attributes are not valid on terminators" if (pairp(nth(3, term)) and pairp(xav_air_order_clauses(nth(3, term), None))) else (("AIR terminator '" + op + "' arity mismatch (got " + str(nargs) + " operands)") if ((nargs < al_at(info, 0)) or ((al_at(info, 1) >= 0) and (nargs > al_at(info, 1)))) else (xav_air_opnd_in_err(xav_air_nth_opnd(args, 0), "b1", val_ty, "br condition") if al_equal(op, "br") else (xav_air_opnd_in_err(xav_air_nth_opnd(args, 0), "val-or-raw-int", val_ty, "switch scrutinee") if al_equal(op, "switch") else (xav_air_opnds_in_err(args, "val", val_ty, op, 0) if al_equal(op, "h.catch-ret") else (xav_air_opnds_match_err(args, al_at(env, 4), val_ty, "ret", 0, al_at(env, 5)) if al_equal(op, "ret") else (xav_air_tailcall_types_err(op, args, nth(3, term), env) if (al_equal(op, "tailcall") or
         al_equal(op, "tailcall.u") or
         al_equal(op, "tailcall.clo") or
-        al_equal(op, "tailcall.rt")) else (None if al_equal(op, "jump") else xav_air_ptr_opnds_err(op, args, args, val_ty, 0)))))))))
+        al_equal(op, "tailcall.rt")) else (None if al_equal(op, "jump") else xav_air_ptr_opnds_err(op, args, args, val_ty, 0))))))))))
     if (not (e is None)):
         return (pfx + e)
     else:

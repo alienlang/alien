@@ -8921,6 +8921,36 @@ func xavAirNegGroup38() []any {
 			[]any{12, 4, 24},
 			[]any{9, "rt_err_type"},
 		),
+		xavAmirNeg(
+			"air-mir-neg-s2-fence-kind-3",
+			"xfn_s2_684",
+			0,
+			true,
+			[]any{0, "xfn_s2_684"},
+			[]any{1, 0, 7},
+			[]any{186, 3},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-s2-fence-kind-float",
+			"xfn_s2_685",
+			0,
+			true,
+			[]any{0, "xfn_s2_685"},
+			[]any{1, 0, 7},
+			[]any{186, 1.5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-s2-fence-extra-arg",
+			"xfn_s2_686",
+			0,
+			true,
+			[]any{0, "xfn_s2_686"},
+			[]any{1, 0, 7},
+			[]any{186, 1, 2},
+			[]any{21},
+		),
 	}
 }
 

@@ -2746,8 +2746,12 @@ function xaBeA64PeepLiveUd(ins, blUse, trapLive, callUseM) {
     case sym("bcond"):
     case sym("bcond-far"):
     case sym("ret"):
+    case sym("dmb-oshld"):
+    case sym("dmb-osh"):
+    case sym("dmb-ishld"):
     case sym("dmb-ish"):
     case sym("dsb-ish"):
+    case sym("dsb-sy"):
     case sym("isb"):
     case sym("yield"):
     case sym("clrex"):

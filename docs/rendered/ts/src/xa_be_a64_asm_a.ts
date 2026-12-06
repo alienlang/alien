@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 105 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 106 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2948,13 +2948,16 @@ function xaBeA64PeepPairOverTwo(i0: unknown, m0: unknown, mid0: unknown, r2: unk
   }
 }
 
-/** Prefer the nearest pair; never cross a label, branch, flag op, or other memory access. */
+/**
+ * Prefer the nearest pair; never cross a label, branch, flag op, or other memory access.
+ * When `fp-only` is true (functions with volatile ops), pair only `x29` frame accesses so MMIO ops never merge.
+ */
 // local
-function xaBeA64PeepPairAt(xs: unknown): unknown {
+function xaBeA64PeepPairAt(xs: unknown, fpOnly: unknown): unknown {
   const i0 = head(xs);
   const m0 = xaBeA64PeepMemInfo(i0);
   const r1 = tail(xs);
-  if (((m0 === null) || (r1 === null))) {
+  if (((m0 === null) || (r1 === null) || (al_truthy(fpOnly) && (!(nth(3n, m0) === 29n))))) {
     return null;
   } else {
     const i1 = head(r1);
@@ -2979,34 +2982,43 @@ function xaBeA64PeepPairAt(xs: unknown): unknown {
 
 /** Scan for the first pair so pair-free functions can retain their original list. */
 // local
-function xaBeA64PeepHasPairP(xs: unknown): unknown {
+function xaBeA64PeepHasPairP(xs: unknown, fpOnly: unknown): unknown {
   return (
     pairp(xs)
-      ? (pairp(tail(xs)) ? al_or(xaBeA64PeepPairAt(xs), () => xaBeA64PeepHasPairP(tail(xs))) : null)
+      ? (
+        pairp(tail(xs))
+          ? al_or(xaBeA64PeepPairAt(xs, fpOnly), () => xaBeA64PeepHasPairP(tail(xs), fpOnly))
+          : null
+      )
       : null
   );
 }
 
-/** Linear post-peephole X/D/Q pairing across up to two pure register ops. */
-export function xaBeA64PeepPairLdst(xs: unknown, acc: unknown): unknown {
-  if (((acc === null) && (!al_truthy(xaBeA64PeepHasPairP(xs))))) {
+/** Linear post-peephole X/D/Q pairing across up to two pure register ops (restricted to `x29` when `fp-only` is true). */
+export function xaBeA64PeepPairLdstEx(xs: unknown, acc: unknown, fpOnly: unknown): unknown {
+  if (((acc === null) && (!(al_truthy(xaBeA64PeepHasPairP(xs, fpOnly)))))) {
     return xs;
   } else {
-    return xaBeA64PeepPairLdstLoop(xs, acc);
+    return xaBeA64PeepPairLdstLoop(xs, acc, fpOnly);
   }
+}
+
+/** Linear post-peephole X/D/Q pairing across up to two pure register ops. */
+export function xaBeA64PeepPairLdst(xs: unknown, acc: unknown): unknown {
+  return xaBeA64PeepPairLdstEx(xs, acc, null);
 }
 
 /** Emit each replacement in order and advance past its consumed instructions. */
 // local
-function xaBeA64PeepPairLdstLoop(xs: unknown, acc: unknown): unknown {
+function xaBeA64PeepPairLdstLoop(xs: unknown, acc: unknown, fpOnly: unknown): unknown {
   if ((xs === null)) {
     return reverse(acc);
   } else {
-    const paired = xaBeA64PeepPairAt(xs);
+    const paired = xaBeA64PeepPairAt(xs, fpOnly);
     if ((paired === null)) {
-      return xaBeA64PeepPairLdstLoop(tail(xs), cons(head(xs), acc));
+      return xaBeA64PeepPairLdstLoop(tail(xs), cons(head(xs), acc), fpOnly);
     } else {
-      return xaBeA64PeepPairLdstLoop(head(paired), xaRevPrepend(tail(paired), acc));
+      return xaBeA64PeepPairLdstLoop(head(paired), xaRevPrepend(tail(paired), acc), fpOnly);
     }
   }
 }
@@ -3763,8 +3775,12 @@ export function xaBeA64PeepFpdStep(ins: unknown, fpd: unknown, env: unknown, ssm
     case sym("tbnz"):
     case sym("tbnz-far"):
     case sym("nop"):
+    case sym("dmb-oshld"):
+    case sym("dmb-osh"):
+    case sym("dmb-ishld"):
     case sym("dmb-ish"):
     case sym("dsb-ish"):
+    case sym("dsb-sy"):
     case sym("isb"):
     case sym("yield"):
     case sym("clrex"):
@@ -4262,8 +4278,12 @@ function xaBeA64PeepFpdMayDeriveP(xs: unknown, ssm: unknown): unknown {
       case sym("tbnz"):
       case sym("tbnz-far"):
       case sym("nop"):
+      case sym("dmb-oshld"):
+      case sym("dmb-osh"):
+      case sym("dmb-ishld"):
       case sym("dmb-ish"):
       case sym("dsb-ish"):
+      case sym("dsb-sy"):
       case sym("isb"):
       case sym("yield"):
       case sym("clrex"):

@@ -914,6 +914,7 @@ export function xaBeX64RcsDefMask(ins: unknown, lblToBid: unknown): unknown {
     case 51n:
     case 71n:
     case 75n:
+    case 186n:
     case 79n:
     case 81n:
     case 82n:
@@ -1222,6 +1223,7 @@ export function xaBeX64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case 55n:
     case 68n:
     case 75n:
+    case 186n:
     case 82n:
     case 83n:
     case 85n:
@@ -1543,6 +1545,7 @@ export function xaBeX64RcsCanStripFrameP(xs: unknown, seenPro: unknown): unknown
         (op === 55n) ||
         (op === 68n) ||
         (op === 75n) ||
+        (op === 186n) ||
         (op === 82n) ||
         (op === 83n) ||
         (op === 85n) ||
@@ -2903,7 +2906,8 @@ export function xaBeX64ScanShortRet(xs: unknown, k: unknown, acc: unknown): unkn
       (op === 9n) ||
       (op === 59n) ||
       (op === 60n) ||
-      (op === 75n))) {
+      (op === 75n) ||
+      (op === 186n))) {
       return null;
     } else {
       return xaBeX64ScanShortRet(tail(xs), al_wrap((k - 1n)), cons(ins, acc));
@@ -3385,6 +3389,7 @@ export function xaBeX64CcwScanHot(xs: unknown, csOffs: unknown, gcFloor: unknown
         (op === 59n) ||
         (op === 60n) ||
         (op === 75n) ||
+        (op === 186n) ||
         ((op === 71n) && ((nth(1n, ins) === 208n) || (nth(1n, ins) === 224n))) ||
         ((op === 70n) && (nth(2n, ins) === 224n)))) {
         return null;

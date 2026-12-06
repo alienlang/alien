@@ -2792,6 +2792,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/dwarf_debuginfo_test.aln",
         "tests/run_alien_s_selftest.aln",
         "tests/run_alien_s_num_selftest.aln",
+        "tests/run_alien_s_s2_mmio_test.aln",
+        "tests/alien_s_s2_mmio_test.aln",
         "tests/run_air_selftest.aln",
         "tests/run_air_m1_selftest.aln",
         "tests/run_air_m2_selftest.aln",
@@ -3119,6 +3121,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
             "alien-s-selftest",
             "",
             al_vec([Repo, NeedCd, "alien-s", xrt_aln_script(Repo, "tests/run_alien_s_selftest.aln", nil), EnvS])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "alien-s-s2-mmio-test",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "alien-s-mmio",
+                xrt_aln_script(Repo, "tests/run_alien_s_s2_mmio_test.aln", nil),
+                EnvS
+            ])
         ),
         xrt_cmd_job(
             "alien-s-num-selftest",

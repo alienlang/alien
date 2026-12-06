@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 40 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 42 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_selftest/0, xa_be_a64_rotate_selftest/0]).
+-export([xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_selftest/0, xa_be_a64_rotate_selftest/0, xa_be_a64_mmio_selftest/0]).
 
 %% Regression: GPR moves to or from the 16-byte FP parcopy temps (`mem-16tmp`/`mem-simd`) lower to 8-byte `ldur`/`stur`
 %% instead of being dropped, so mixed GPR/FP cycles closed through shared raw slots deliver every value.
@@ -1597,6 +1597,7 @@ xa_be_a64_selftest_encoder_bit_pattern_spot() ->
     end,
     _Cmp0TstCheck = xa_be_a64_cmp0_tst_selftest(),
     _RotateCheck = xa_be_a64_rotate_selftest(),
+    _MmioCheck = xa_be_a64_mmio_selftest(),
     _R11PeepFail = xa_be_a64_r11_peep_edge_selftest(),
     _R11PeepCheck = case (_R11PeepFail =:= nil orelse _R11PeepFail =:= []) of
         true -> true;
@@ -3347,6 +3348,125 @@ xa_be_a64_rotate_selftest() ->
         (xa_be_a64_inst_word(['ror-i64', 17, 16, 32], 0, nil) == 2479915537)) of
         true -> true;
         false -> error("a64 selftest: 64-bit rotate idiom (ror/EXTR) regression")
+    end.
+
+%% Count non-x29/non-x28 64-bit loads (`ldr-x`/`ldur-x`) or stores (`str-x`/`stur-x`) in an AArch64 IR list.
+% local
+xa_be_a64_st_nonfp_mem_cnt(Ir, StoreP, N) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> N;
+        false ->
+            Ins = al_car(Ir),
+            Op = al_car(Ins),
+            Rn = case (al_pairp(al_cdr(Ins)) andalso al_pairp(al_cdr(al_cdr(Ins)))) of
+                true -> al_nth(2, Ins);
+                false -> -1
+            end,
+            Hit = case al_truthy(case al_truthy(StoreP) of
+                true -> ((Op =:= 'str-x') orelse (Op =:= 'stur-x'));
+                false -> ((Op =:= 'ldr-x') orelse (Op =:= 'ldur-x'))
+            end) of
+                true ->
+                    ((not (Rn =:= 29)) andalso (not (Rn =:= 28)));
+                false -> nil
+            end,
+            xa_be_a64_st_nonfp_mem_cnt(
+                al_cdr(Ir),
+                StoreP,
+                case al_truthy(Hit) of
+                    true -> al_wrap((N + 1));
+                    false -> N
+                end
+            )
+    end.
+
+%% Verify AArch64 lowering, non-pairing volatile guard, and barrier encodings for MMIO ops and hardware I/O fences.
+xa_be_a64_mmio_selftest() ->
+    Pr = xa_air_parse_str(xa_be_x64_mmio_selftest_src()),
+    Full = case al_truthy(al_car(Pr)) of
+        true -> xa_be_a64_compile_mod_opts(al_cdr(Pr), #{}, xa_cmod_new(), nil, true);
+        false -> xa_air_err("mmio parse")
+    end,
+    Fast = case al_truthy(al_car(Pr)) of
+        true -> xa_be_a64_compile_mod_opts(al_cdr(Pr), #{}, xa_cmod_new(), true, true);
+        false -> xa_air_err("mmio parse")
+    end,
+    Fi = case al_truthy(xa_air_err_p(Full)) of
+        true -> nil;
+        false -> al_nth(0, al_cdr(Full))
+    end,
+    Ai = case al_truthy(xa_air_err_p(Fast)) of
+        true -> nil;
+        false -> al_nth(0, al_cdr(Fast))
+    end,
+    Rw32 = case (Fi =:= nil orelse Fi =:= []) of
+        true -> nil;
+        false -> al_nth(0, Fi)
+    end,
+    Rw64 = case (Fi =:= nil orelse Fi =:= []) of
+        true -> nil;
+        false -> al_nth(1, Fi)
+    end,
+    Pair64 = case (Fi =:= nil orelse Fi =:= []) of
+        true -> nil;
+        false -> al_nth(2, Fi)
+    end,
+    Leg = case (Fi =:= nil orelse Fi =:= []) of
+        true -> nil;
+        false -> al_nth(3, Fi)
+    end,
+    Rw32F = case (Ai =:= nil orelse Ai =:= []) of
+        true -> nil;
+        false -> al_nth(0, Ai)
+    end,
+    Rw64F = case (Ai =:= nil orelse Ai =:= []) of
+        true -> nil;
+        false -> al_nth(1, Ai)
+    end,
+    case ((not al_truthy(xa_air_err_p(Full))) andalso
+        (not al_truthy(xa_air_err_p(Fast))) andalso
+        (al_truthy(xa_be_a64_ir_has_op_p(Rw32, 'str-w')) orelse
+            al_truthy(xa_be_a64_ir_has_op_p(Rw32, 'stur-w'))) andalso
+        (al_truthy(xa_be_a64_ir_has_op_p(Rw32, 'ldr-w')) orelse
+            al_truthy(xa_be_a64_ir_has_op_p(Rw32, 'ldur-w'))) andalso
+        al_truthy(xa_be_a64_ir_has_op_p(Rw32, 'dmb-osh')) andalso
+        al_truthy(xa_be_a64_ir_has_op_p(Rw32, 'dmb-oshld')) andalso
+        (not al_truthy(xa_be_a64_ir_has_op_p(Rw32, 'dmb-ish'))) andalso
+        (not al_truthy(xa_be_a64_ir_has_op_p(Rw32, 'dmb-ishld'))) andalso
+        (not al_truthy(xa_be_a64_ir_has_op_p(Rw32, 'dsb-sy'))) andalso
+        al_truthy(xa_be_a64_ir_has_op_p(Rw32F, 'dmb-osh')) andalso
+        al_truthy(xa_be_a64_ir_has_op_p(Rw32F, 'dmb-oshld')) andalso
+        (not al_truthy(xa_be_a64_ir_has_op_p(Rw32F, 'dmb-ish'))) andalso
+        (not al_truthy(xa_be_a64_ir_has_op_p(Rw32F, 'dmb-ishld'))) andalso
+        (not al_truthy(xa_be_a64_ir_has_op_p(Rw32F, 'dsb-sy'))) andalso
+        al_truthy(xa_be_a64_ir_has_op_p(Rw64, 'dsb-sy')) andalso
+        al_truthy(xa_be_a64_ir_has_op_p(Rw64F, 'dsb-sy')) andalso
+        (not al_truthy(xa_be_a64_ir_has_op_p(Rw64, 'dmb-osh'))) andalso
+        (not al_truthy(xa_be_a64_ir_has_op_p(Rw64, 'dmb-oshld'))) andalso
+        (not al_truthy(xa_be_a64_ir_has_op_p(Rw64, 'dmb-ish'))) andalso
+        (not al_truthy(xa_be_a64_ir_has_op_p(Rw64, 'dmb-ishld'))) andalso
+        (not al_truthy(xa_be_a64_ir_has_op_p(Rw64, 'stp-off'))) andalso
+        (xa_be_a64_st_nonfp_mem_cnt(Rw64, true, 0) =:= 2) andalso
+        (xa_be_a64_st_nonfp_mem_cnt(Rw64, nil, 0) =:= 2) andalso
+        (not al_truthy(xa_be_a64_ir_has_op_p(Pair64, 'ldp-off'))) andalso
+        (xa_be_a64_st_nonfp_mem_cnt(Pair64, nil, 0) =:= 2) andalso
+        al_truthy(xa_be_a64_ir_has_op_p(Leg, 'dmb-ish')) andalso
+        (not al_truthy(xa_be_a64_ir_has_op_p(Leg, 'dmb-osh'))) andalso
+        (not al_truthy(xa_be_a64_ir_has_op_p(Leg, 'dmb-oshld'))) andalso
+        (not al_truthy(xa_be_a64_ir_has_op_p(Leg, 'dmb-ishld'))) andalso
+        (not al_truthy(xa_be_a64_ir_has_op_p(Leg, 'dsb-sy'))) andalso
+        al_truthy(xa_be_a64_rcs_known_op_p('dmb-oshld')) andalso
+        al_truthy(xa_be_a64_rcs_known_op_p('dmb-osh')) andalso
+        al_null(xa_be_a64_chk_one_inst(['dmb-oshld'], 0, nil)) andalso
+        al_null(xa_be_a64_chk_one_inst(['dmb-osh'], 0, nil)) andalso
+        al_null(xa_be_a64_chk_one_inst(['dsb-sy'], 0, nil)) andalso
+        (xa_be_a64_inst_word(['dmb-oshld'], 0, nil) == 3573756351) andalso
+        (xa_be_a64_inst_word(['dmb-osh'], 0, nil) == 3573756863) andalso
+        (xa_be_a64_inst_word(['dmb-ishld'], 0, nil) == 3573758399) andalso
+        (xa_be_a64_inst_word(['dmb-ish'], 0, nil) == 3573758911) andalso
+        (xa_be_a64_inst_word(['dsb-sy'], 0, nil) == 3573759903)) of
+        true -> true;
+        false -> error("a64 selftest: MMIO volatile load/store and hardware I/O fence regression")
     end.
 
 %% Alien semantics helpers

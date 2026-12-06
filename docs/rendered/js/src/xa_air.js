@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 235 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 236 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1178,15 +1178,27 @@ function xaAirTrapValidP(name) {
   );
 }
 
-/** Validates that an atomic memory ordering is one of rlx, acq, rel, acqrel, or sc. */
+/** Recognizes explicit hardware I/O orderings, which are valid only on l.fence. */
+/** @returns {boolean} */
+function xaAirIoOrdP(name) {
+  return (al_equal(name, "io-acq") || (al_equal(name, "io-rel") || al_equal(name, "io-seq")));
+}
+
+/** Recognizes the shared AIR ordering vocabulary; the verifier enforces per-op legality. */
 /** @returns {boolean} */
 function xaAirOrdValidP(name) {
   return (
-    al_equal(name, "rlx") ||
-    (
-      al_equal(name, "acq") ||
-      (al_equal(name, "rel") || (al_equal(name, "acqrel") || al_equal(name, "sc")))
-    )
+    al_equal(name, "rlx")
+      ? true
+      : (
+        al_equal(name, "acq")
+          ? true
+          : (
+            al_equal(name, "rel")
+              ? true
+              : (al_equal(name, "acqrel") ? true : (al_equal(name, "sc") ? true : xaAirIoOrdP(name)))
+          )
+      )
   );
 }
 
@@ -1823,6 +1835,8 @@ function xaAirOpInfoLRs(op) {
     return ["l", "op", 2n, 2n, 32n, 0n];
   } else if (al_equal(op, "l.store")) {
     return ["l", "op", 4n, 4n, 2n, 16n];
+  } else if (al_equal(op, "l.store.vol")) {
+    return ["l", "op", 4n, 4n, 130n, 528n];
   } else if (al_equal(op, "l.storex")) {
     return ["l", "op", 5n, 6n, 2n, 16n];
   } else if (al_equal(op, "l.store.wb")) {

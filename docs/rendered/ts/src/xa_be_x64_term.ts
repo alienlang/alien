@@ -3377,8 +3377,27 @@ export function xaBeX64ChkOneInst(ins: unknown, idx: unknown, errs: unknown): un
     const op = head(ins);
     if ((!numberp(op))) {
       return cons(("non-integer opcode at #" + al_str(idx)), errs);
-    } else if (((op < 0n) || (op > 183n) || (op === 146n) || (op === 147n) || (op === 149n) || (op === 182n))) {
-      return cons(("opcode out of range 0..183 at #" + al_str(idx)), errs);
+    } else if (((op < 0n) ||
+      (op > 186n) ||
+      (op === 146n) ||
+      (op === 147n) ||
+      (op === 149n) ||
+      (op === 182n) ||
+      (op === 184n) ||
+      (op === 185n))) {
+      return cons(("opcode out of range 0..186 at #" + al_str(idx)), errs);
+    } else if ((op === 186n)) {
+      const kind = nth(1n, ins);
+      if ((pairp(tail(ins)) &&
+        (tail(tail(ins)) === null) &&
+        numberp(kind) &&
+        (!f64p(kind)) &&
+        (kind >= 0n) &&
+        (kind <= 2n))) {
+        return errs;
+      } else {
+        return cons(("invalid fence kind (0..2) at #" + al_str(idx)), errs);
+      }
     } else if (((op === 177n) || (op === 178n))) {
       if (al_truthy(xaBeX64ChkRegP(nth(1n, ins)))) {
         return errs;
