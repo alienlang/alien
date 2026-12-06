@@ -935,8 +935,9 @@
           (decimal-at s (fx+ off 1) (fx+ (fx* v 10) (fx- c 48))) v))))
 
   ;; Obtain current Unix epoch seconds: combines /proc/stat btime + /proc/uptime and refines with
-  ;; /sys/class/rtc/rtc0/since_epoch when present and within 2s (eliminating floor(btime)+floor(uptime)
-  ;; 0..1.99s truncation lag without trusting an unsynced or local-time hardware RTC).
+  ;; /sys/class/rtc/rtc0/since_epoch when present and within [-1, +3]s (eliminating floor(btime)+floor(uptime)
+  ;; 0..1.99s truncation lag and preventing a +2s->+3s boundary flap back to proc-now, while still rejecting
+  ;; unsynced or local-time hardware RTCs).
   (def x509-now-seconds () -> i64 !fs-ro
     (let* ((stat (read-file "/proc/stat")) (at (string-find stat "btime " 0))
            (uptime (read-file "/proc/uptime"))
@@ -945,8 +946,9 @@
         proc-now
         (let ((rtc-s (read-file "/sys/class/rtc/rtc0/since_epoch")))
           (if (and (fx> (len rtc-s) 0) (fx>= (byte rtc-s 0) 48) (fx<= (byte rtc-s 0) 57))
-            (let ((rtc (decimal-at rtc-s 0 0)))
-              (if (and (fx>= rtc proc-now) (fx<= (fx- rtc proc-now) 2)) rtc proc-now))
+            (let* ((rtc (decimal-at rtc-s 0 0))
+                   (diff (fx- rtc proc-now)))
+              (if (and (fx>= diff -1) (fx<= diff 3)) rtc proc-now))
             proc-now)))))
 
   ;; Whole seconds the true time may exceed x509-now-seconds: that clock is floor(btime) + floor(uptime), trailing

@@ -130,6 +130,7 @@
                        (bytes-byte 1) (bytes-byte 0)
                        (bytes-byte 0) (bytes-byte (len bad-exts)) bad-exts))
          (bad-ch (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte (len ch-body)) ch-body)))
+    (assert-ok "acr-tls-self-check (incl. monotonic rollover)" (acr_tls/acr-tls-self-check))
     (assert-ok "valid nst parses" (not (null (acr_tls_psk/tls-psk-parse-nst bad-nst rms 4865 "" "" 1000))))
     (assert-ok "lifetime > 604800 rejected" (null (acr_tls_psk/tls-psk-parse-nst over-nst rms 4865 "" "" 1000)))
     (assert-ok "psk not-last rejected" (not (acr_tls_psk/tls-psk-check-last-ext bad-ch)))
@@ -355,7 +356,12 @@
          (_start (sh-run (cat "openssl s_server -accept 127.0.0.1:" (str port)
                               " -cert " cert-p " -key " key-p
                               " -tls1_3 -ciphersuites " ossl-suite
-                              " -WWW >/dev/null 2>&1 & echo $! > " pid-p "; sleep 0.25")))
+                              " -WWW >/dev/null 2>&1 & echo $! > " pid-p "; "
+                              "hp=$(printf '%04X' " (str port) "); "
+                              "if [ ! -r /proc/net/tcp ]; then sleep 0.25; else "
+                              "i=0; while [ $i -lt 250 ]; do "
+                              "grep -q \":$hp 00000000:0000 0A \" /proc/net/tcp && break; "
+                              "sleep 0.02; i=$((i+1)); done; fi")))
          (copts (map 'cipher-pref suite 'ca-pem cert-p))
          (req "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
          (r1 (tls-client-rt port copts req))
