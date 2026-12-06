@@ -3553,7 +3553,19 @@ xa_air_l_rt_builtin_hi(Hn) ->
                                                                                                         true -> [4, 4, "rt_b_uring_batch_pwrite_sync", "fs-rw"];
                                                                                                         false -> case (Hn =:= "uring-batch-pread-u8") of
                                                                                                             true -> [3, 3, "rt_b_uring_batch_pread_u8", "fs-ro"];
-                                                                                                            false -> nil
+                                                                                                            false -> case (Hn =:= "uring-open") of
+                                                                                                                true -> [1, 1, "rt_b_uring_open", "fs-ro"];
+                                                                                                                false -> case (Hn =:= "uring-close") of
+                                                                                                                    true -> [1, 1, "rt_b_uring_close", "fs-ro"];
+                                                                                                                    false -> case (Hn =:= "uring-ring-pwrite-sync") of
+                                                                                                                        true -> [5, 5, "rt_b_uring_ring_pwrite_sync", "fs-rw"];
+                                                                                                                        false -> case (Hn =:= "uring-ring-pread-u8") of
+                                                                                                                            true -> [4, 4, "rt_b_uring_ring_pread_u8", "fs-ro"];
+                                                                                                                            false -> nil
+                                                                                                                        end
+                                                                                                                    end
+                                                                                                                end
+                                                                                                            end
                                                                                                         end
                                                                                                     end
                                                                                                 end

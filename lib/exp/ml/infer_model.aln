@@ -40,8 +40,11 @@
           infer-bind-lora! infer-free-weights! infer-free-lora!
           infer-weight-owned-handles infer-lora-owned-handles infer-fwd-plan-owned-handles
           infer-proj-dims infer-ragged-forward!
-          FwdPlan fwdplan-p fwdplan-n-pos fwdplan-cos-h infer-greedy-argmax-ok-p
-          infer-fwd-plan infer-fwd-plan! infer-free-fwd-plan! infer-ragged-forward-plan!)
+          FwdPlan fwdplan-p fwdplan-n-pos fwdplan-cos-h
+          fwdplan-dec-plan-id fwdplan-dec-width fwdplan-dec-bs fwdplan-with-decode
+          infer-greedy-argmax-ok-p
+          infer-fwd-plan infer-fwd-plan! infer-free-fwd-plan!
+          infer-ragged-forward-plan! infer-ragged-forward-plan-opts!)
 
   ;; Architecture-agnostic model configuration unifying Llama/Qwen and GPT-2 hyperparameters.
   (struct InferModelConfig
@@ -1065,24 +1068,39 @@
   ;; With rows (multi-row exact mode) each row runs as its own M = 1 product, so every output row is
   ;; bit-identical to a one-token decode step whatever m is.
   (def- ob-proj ((b OpBatch) (pp ProjPlan) (x str) (m i64) (adapter-slices (list any)) (cfg InferModelConfig)
-                 (rows bool)) -> OpBatch
+                 (rows bool) (cpu bool)) -> OpBatch
     (let* ((b1 (ob-matmul b (projplan-head pp) x (projplan-mid pp) (projplan-tail pp) m (projplan-in-k pp)
-                          (projplan-out-n pp) rows))
+                          (projplan-out-n pp) rows cpu))
            (b2 (if (fx= (len (projplan-bias pp)) 0) b1
                  (ob-row-op b1 "add" (projplan-bias pp) m (projplan-out-n pp)))))
       (if (null adapter-slices)
         b2
-        (ob-lora-delta b2 (car adapter-slices) x m (projplan-w-key pp) cfg rows))))
+        (ob-lora-delta b2 (car adapter-slices) x m (projplan-w-key pp) cfg rows cpu))))
+
+  ;; Appends projection pp with optional fused residual add and activation via GEMM_EPI for unadapted
+  ;; FP32 non-rows projections (bit-identical to unfused GEMM -> bias -> add -> act).
+  (def- ob-proj-epi ((b OpBatch) (pp ProjPlan) (x str) (m i64) (adapter-slices (list any))
+                     (cfg InferModelConfig) (rows bool) (cpu bool) (act str) (res str)) -> OpBatch
+    (if (and (not rows) (null adapter-slices) (equal (projplan-head pp) "GEMM "))
+      (let ((bias-op (if (fx= (len (projplan-bias pp)) 0) "none" (projplan-bias pp)))
+            (res-op (if (fx= (len res) 0) "none" res)))
+        (ob-op b (cat "GEMM_EPI " act " " x (projplan-mid pp) bias-op " " res-op " " (str m) (projplan-tail pp))))
+      (let* ((b1 (ob-proj b pp x m adapter-slices cfg rows cpu))
+             (b2 (if (fx= (len res) 0) b1 (ob-op b1 (cat "EW_BINARY add " res " " (ob-ref b1))))))
+        (if (equal act "none") b2 (ob-op b2 (cat "EW_UNARY " act " " (ob-ref b2)))))))
 
   ;; Appends the product line head x mid m tail over [m, k] input x producing [m, n]. With rows and
-  ;; m > 1 it appends m one-row products over row slices, then stacks them with CONCAT2 (one row of
-  ;; width r * n plus one of width n is the flat [r + 1, n] stack), since the dense M >= 2 kernel sums
-  ;; in a different order than the M = 1 matvec a decode step uses.
-  (def- ob-matmul ((b OpBatch) (head str) (x str) (mid str) (tail str) (m i64) (k i64) (n i64) (rows bool))
-    -> OpBatch
-    (if (or (not rows) (fx= m 1))
-      (ob-op b (cat head x mid (str m) tail))
-      (ob-matmul-rows b head x mid tail k n 0 m "")))
+  ;; m > 1, QGEMM already agrees bit-for-bit across m, CPU FP32 transposed projections use single-pass
+  ;; GEMV_ROWS (bit-identical to M = 1 matvec while reading B once), and any other op falls back to
+  ;; per-row slicing.
+  (def- ob-matmul ((b OpBatch) (head str) (x str) (mid str) (tail str) (m i64) (k i64) (n i64)
+                   (rows bool) (cpu bool)) -> OpBatch
+    (cond
+      ((or (not rows) (fx= m 1) (and (fx>= (len head) 6) (equal (sub head 0 6) "QGEMM ")))
+       (ob-op b (cat head x mid (str m) tail)))
+      ((and cpu (equal head "GEMM ") (fx>= (len tail) 4) (equal (sub tail (fx- (len tail) 4) (len tail)) " 0 1"))
+       (ob-op b (cat "GEMV_ROWS " x mid (str m) " " (str n) " " (str k))))
+      (t (ob-matmul-rows b head x mid tail k n 0 m ""))))
 
   ;; Appends the one-row products of rows [r, m) of x, stacking each onto acc (the stack so far).
   (def- ob-matmul-rows ((b OpBatch) (head str) (x str) (mid str) (tail str) (k i64) (n i64)
@@ -1108,11 +1126,19 @@
                     (gate ProjPlan) (up ProjPlan) (down ProjPlan))
 
   ;; A forward plan: per-layer operands, embedding/final-norm/lm_head operands, the f32 bit literals of
-  ;; 1/d, eps, and the attention scale, and (when cos-h > 0) resident RoPE tables for [0, n-pos) plus
-  ;; resident constants (operands "h:<id>", "" in a host-only plan): 1/d, eps, -2^30, and -iota(vocab).
+  ;; 1/d, eps, and the attention scale, (when cos-h > 0) resident RoPE tables for [0, n-pos) plus
+  ;; resident constants, and (when dec-plan-id > 0) a compiled single-token CPU DecodePlan.
   (struct FwdPlan (layers (list LayerPlan)) (embed str) (wpe str) (norm-w str) (norm-b str) (lm str)
                   (invd-hex str) (eps-hex str) (scale-hex str) (cos-h i64) (sin-h i64) (n-pos i64)
-                  (consts (list i64)))
+                  (consts (list i64)) (dec-plan-id i64) (dec-width i64) (dec-bs i64))
+
+  ;; Returns plan with an attached compiled CPU single-token decode plan ID and its block geometry.
+  (def fwdplan-with-decode ((plan FwdPlan) (plan-id i64) (width i64) (bs i64)) -> FwdPlan
+    (make-fwdplan (fwdplan-layers plan) (fwdplan-embed plan) (fwdplan-wpe plan)
+                  (fwdplan-norm-w plan) (fwdplan-norm-b plan) (fwdplan-lm plan)
+                  (fwdplan-invd-hex plan) (fwdplan-eps-hex plan) (fwdplan-scale-hex plan)
+                  (fwdplan-cos-h plan) (fwdplan-sin-h plan) (fwdplan-n-pos plan) (fwdplan-consts plan)
+                  plan-id width bs))
 
   ;; Returns the operand of an optional handle: "h:<id>", or "" when the key is unbound.
   (def- opt-href ((mw ModelWeights) (k str)) -> str
@@ -1169,14 +1195,14 @@
                     (f32-hex (f64/ 1.0 (f64 (infermodelconfig-d-model cfg))))
                     (f32-hex (infermodelconfig-norm-eps cfg))
                     (f32-hex (f64/ 1.0 (f64sqrt (f64 (infermodelconfig-head-dim cfg)))))
-                    0 0 0 nil)))
+                    0 0 0 nil 0 0 0)))
 
   ;; Appends the adapter's LoRA delta to the newest register when it targets w-key, in either layout:
   ;; canonical exp.ml.lora <w-key>.lora_A [out, r] / .lora_B [r, in] (delta = s * ((x @ B^T) @ A^T)) or
   ;; PEFT <module>.lora_A [r, in] / .lora_B [out, r] (delta = s * ((x @ A^T) @ B^T)), s = alpha / rank.
   ;; A complete canonical pair wins over a PEFT pair.
   (def- ob-lora-delta ((b OpBatch) (lw LoraAdapterWeights) (x str) (m i64) (w-key str)
-                       (cfg InferModelConfig) (rows bool)) -> OpBatch
+                       (cfg InferModelConfig) (rows bool) (cpu bool)) -> OpBatch
     (let* ((hs (loraadapterweights-handles lw))
            (ca-h (map-get-or hs (cat w-key ".lora_A") 0))
            (cb-h (map-get-or hs (cat w-key ".lora_B") 0))
@@ -1195,9 +1221,9 @@
                (scale (f64/ (lora/loraconfig-alpha lcfg) (f64 rank)))
                (n-k (infer-weight-dims cfg w-key))
                (b1 (ob-matmul b "GEMM " x (cat " " (href down-h) " ") (cat " " (str rank) " " (str (cdr n-k)) " 0 1")
-                              m (cdr n-k) rank rows))
+                              m (cdr n-k) rank rows cpu))
                (b2 (ob-matmul b1 "GEMM " (ob-ref b1) (cat " " (href up-h) " ") (cat " " (str (car n-k)) " " (str rank) " 0 1")
-                              m rank (car n-k) rows))
+                              m rank (car n-k) rows cpu))
                (xab-r (ob-ref b2))
                (b3 (ob-fill-f32 b2 scale))
                (b4 (ob-op b3 (cat "EW_BINARY mul " (ob-ref b3) " " xab-r))))
@@ -1291,7 +1317,7 @@
                 (ok (make-fwdplan (fwdplan-layers plan) (fwdplan-embed plan) (fwdplan-wpe plan)
                                   (fwdplan-norm-w plan) (fwdplan-norm-b plan) (fwdplan-lm plan)
                                   (fwdplan-invd-hex plan) (fwdplan-eps-hex plan) (fwdplan-scale-hex plan)
-                                  (car tabs) (cadr tabs) n-pos (cdr rc))))))))))
+                                  (car tabs) (cadr tabs) n-pos (cdr rc) 0 0 0)))))))))
 
   ;; Uploads and epoch-keeps the forward constants (1/d, eps, -2^30, and -i for i < vocab, each f32
   ;; rounded exactly as the FILL / ARANGE ops they replace), returning (ok . handles) in that order.
@@ -1352,13 +1378,15 @@
       nil
       (cons (fwdplan-cos-h plan) (cons (fwdplan-sin-h plan) (fwdplan-consts plan)))))
 
-  ;; Frees a plan's resident RoPE tables and constants (no-op for nil or a host-only plan).
+  ;; Frees a plan's compiled decode plan, resident RoPE tables, and constants (attempts every free).
   (def infer-free-fwd-plan! ((sess rt/RtSession) (plan (? FwdPlan))) -> (pair sym any) (!io !fs !net !try)
-    (if (or (null plan) (fx= (fwdplan-cos-h plan) 0)) (ok t)
-      (let* ((r1 (rt/rt-free sess (fwdplan-cos-h plan)))
-             (r2 (rt/rt-free sess (fwdplan-sin-h plan)))
-             (r3 (free-handle-set! sess (fwdplan-consts plan))))
-        (cond ((not (ok-p r1)) r1) ((not (ok-p r2)) r2) (t r3)))))
+    (if (null plan) (ok t)
+      (let* ((dpid (fwdplan-dec-plan-id plan))
+             (r0 (if (fx> dpid 0) (rt/rt-plan-free sess dpid) (ok t)))
+             (r1 (if (fx> (fwdplan-cos-h plan) 0) (rt/rt-free sess (fwdplan-cos-h plan)) (ok t)))
+             (r2 (if (fx> (fwdplan-cos-h plan) 0) (rt/rt-free sess (fwdplan-sin-h plan)) (ok t)))
+             (r3 (if (fx> (fwdplan-cos-h plan) 0) (free-handle-set! sess (fwdplan-consts plan)) (ok t))))
+        (cond ((not (ok-p r0)) r0) ((not (ok-p r1)) r1) ((not (ok-p r2)) r2) (t r3)))))
 
   ;; Builds [start, start + n) as a list.
   (def- iota-i64 ((start i64) (n i64) (acc (list i64))) -> (list i64)
@@ -1414,6 +1442,24 @@
                                    (max-blocks i64)
                                    (adapter-slices (list any)) (greedy bool) (rows bool))
     -> (pair sym any) (!io !fs !net !try)
+    (infer-ragged-forward-plan-opts! sess mw plan k-pools v-pools copy-ops-i32 num-copies
+                                     slot-map-i32 token-ids pos-ids q-lens seq-lens block-table-i32
+                                     max-blocks adapter-slices greedy rows nil nil))
+
+  ;; Like infer-ragged-forward-plan! with two fast-path options: all-rows returns logits/argmax for
+  ;; every token row without splitting a query into batch = total, and skip-logits stops right after
+  ;; the final layer's KV_POOL_APPLY (skipping last-layer attention/MLP/lm_head for prefill chunks
+  ;; whose logits are discarded).
+  (def infer-ragged-forward-plan-opts! ((sess rt/RtSession) (mw ModelWeights) (plan FwdPlan)
+                                        (k-pools (list i64)) (v-pools (list i64))
+                                        (copy-ops-i32 (list i64)) (num-copies i64)
+                                        (slot-map-i32 (list i64)) (token-ids (list i64))
+                                        (pos-ids (list i64)) (q-lens (list i64))
+                                        (seq-lens (list i64)) (block-table-i32 (list i64))
+                                        (max-blocks i64)
+                                        (adapter-slices (list any)) (greedy bool) (rows bool)
+                                        (all-rows bool) (skip-logits bool))
+    -> (pair sym any) (!io !fs !net !try)
     (let* ((cfg (modelweights-cfg mw))
            (total-tokens (length token-ids))
            (batch (length q-lens)))
@@ -1438,7 +1484,8 @@
                        (fwd-upload-and-run! sess mw plan-n resident total-tokens batch
                          k-pools v-pools copy-ops-i32 num-copies slot-map-i32 token-ids pos-ids
                          q-lens seq-lens block-table-i32 max-blocks adapter-slices
-                         (and greedy (infer-greedy-argmax-ok-p (infermodelconfig-vocab-size cfg))) rows)) nil)))
+                         (and greedy (infer-greedy-argmax-ok-p (infermodelconfig-vocab-size cfg)))
+                         rows all-rows skip-logits)) nil)))
            (if (ok-p r) (cdr r) r))))))
 
   ;; Returns plan restricted to its first n layers (the config's depth).
@@ -1447,7 +1494,8 @@
       (make-fwdplan (take-list (fwdplan-layers plan) n nil) (fwdplan-embed plan) (fwdplan-wpe plan)
                     (fwdplan-norm-w plan) (fwdplan-norm-b plan) (fwdplan-lm plan)
                     (fwdplan-invd-hex plan) (fwdplan-eps-hex plan) (fwdplan-scale-hex plan)
-                    (fwdplan-cos-h plan) (fwdplan-sin-h plan) (fwdplan-n-pos plan) (fwdplan-consts plan))))
+                    (fwdplan-cos-h plan) (fwdplan-sin-h plan) (fwdplan-n-pos plan) (fwdplan-consts plan)
+                    (fwdplan-dec-plan-id plan) (fwdplan-dec-width plan) (fwdplan-dec-bs plan))))
 
   ;; Returns the first n elements of xs.
   (def- take-list ((xs (list LayerPlan)) (n i64) (acc (list LayerPlan))) -> (list LayerPlan)
@@ -1479,6 +1527,7 @@
   (struct FwdCtx
     (sess rt/RtSession) (cfg InferModelConfig) (plan FwdPlan) (gpt2 bool)
     (total i64) (batch i64) (max-blocks i64) (adapters (list any)) (greedy bool) (rows bool)
+    (all-rows bool) (skip-logits bool)
     (meta-h i64) (last-off i64)
     (ql-h i64) (sl-h i64) (bt-h i64) (sm-h i64) (co-h i64) (num-copies i64)
     (invd str) (eps str)
@@ -1493,7 +1542,8 @@
                              (slot-map-i32 (list i64)) (token-ids (list i64))
                              (pos-ids (list i64)) (q-lens (list i64)) (seq-lens (list i64))
                              (block-table-i32 (list i64)) (max-blocks i64)
-                             (adapter-slices (list any)) (greedy bool) (rows bool)) -> (pair sym any) (!io !fs !net !try)
+                             (adapter-slices (list any)) (greedy bool) (rows bool)
+                             (all-rows bool) (skip-logits bool)) -> (pair sym any) (!io !fs !net !try)
     (let* ((cfg (modelweights-cfg mw))
            (gpt2 (eq (infermodelconfig-arch cfg) 'gpt2))
            (last-rows (last-query-rows q-lens 0 nil))
@@ -1506,14 +1556,15 @@
           (if (not (ok-p rrope)) rrope
             (fwd-prologue! sess cfg plan gpt2 resident total batch k-pools v-pools num-copies
                            (length block-table-i32) (length slot-map-i32) (length copy-ops-i32)
-                           max-blocks adapter-slices greedy rows (cdr rmeta) (cdr rrope)))))))
+                           max-blocks adapter-slices greedy rows all-rows skip-logits (cdr rmeta) (cdr rrope)))))))
 
   ;; Batch 0: slices the packed upload, embeds the tokens (plus GPT-2 positions), materializes the norm
   ;; constants and RoPE broadcasts, and runs layer 0 up to its rotated Q/K/V.
   (def- fwd-prologue! ((sess rt/RtSession) (cfg InferModelConfig) (plan FwdPlan) (gpt2 bool) (resident bool)
                        (total i64) (batch i64) (k-pools (list i64)) (v-pools (list i64))
                        (num-copies i64) (n-bt i64) (n-sm i64) (n-co i64) (max-blocks i64)
-                       (adapter-slices (list any)) (greedy bool) (rows bool) (meta-h i64) (rope-h i64))
+                       (adapter-slices (list any)) (greedy bool) (rows bool)
+                       (all-rows bool) (skip-logits bool) (meta-h i64) (rope-h i64))
     -> (pair sym any) (!io !fs !net !try)
     (let* ((meta (href meta-h))
            (d (infermodelconfig-d-model cfg))
@@ -1568,13 +1619,16 @@
            (b11 (if gpt2 b10 (ob-rope-table b10 (nth 1 rb) (nth 2 rb) total (fx+ nh nkv) hd)))
            (b12 (if gpt2 b11 (ob-rope-table b11 (nth 3 rb) (nth 4 rb) total (fx+ nh nkv) hd)))
            (rope-is (if gpt2 nil (list (ob-idx b11) (ob-idx b12))))
-           (ctx0 (make-fwdctx sess cfg plan gpt2 total batch max-blocks adapter-slices greedy rows meta-h (fx+ o-co n-co)
+           (ctx0 (make-fwdctx sess cfg plan gpt2 total batch max-blocks adapter-slices greedy rows all-rows skip-logits
+                              meta-h (fx+ o-co n-co)
                               0 0 0 0 0 num-copies invd-r eps-r
                               (if gpt2 "" (cat "r:" (str (ob-idx b11)))) (if gpt2 "" (cat "r:" (str (ob-idx b12))))))
            (lps (fwdplan-layers plan))
            (pa (if (null lps) (list b12) (ob-pre-attn b12 ctx0 (car lps) (cat "r:" (str x-i)))))
            (rr (if (null lps) (ok nil) (ob-run! sess (car pa) nil (append meta-is (append rope-is (cdr pa)))))))
       (cond
+        ;; Zero layers: with skip-logits there is no KV to write and no logits to return.
+        ((and (null lps) skip-logits) (ok nil))
         ;; Zero layers: the embedding itself is the final residual, normalized and projected here.
         ((null lps)
          (fwd-layer-tail! ctx0 nil nil nil (ob-slice b12 (cat "r:" (str x-i)) 0 (fx* total d)) nil))
@@ -1589,7 +1643,8 @@
                  (rest3 (if (fx> n-co 0) (cdr rest2) rest2))
                  (rest4 (if (null consts) (cdr (cdr rest3)) rest3))
                  (rest5 (if gpt2 rest4 (cdr (cdr rest4))))
-                 (ctx (make-fwdctx sess cfg plan gpt2 total batch max-blocks adapter-slices greedy rows meta-h (fx+ o-co n-co)
+                 (ctx (make-fwdctx sess cfg plan gpt2 total batch max-blocks adapter-slices greedy rows all-rows skip-logits
+                                   meta-h (fx+ o-co n-co)
                                    (nth 1 hs) (nth 2 hs) (nth 3 hs) sm-h co-h num-copies
                                    (if (null consts) (href (nth 0 rest3)) invd-r)
                                    (if (null consts) (href (nth 1 rest3)) eps-r)
@@ -1611,9 +1666,10 @@
                  (ob-layernorm b x (layerplan-norm1-w lp) (layerplan-norm1-b lp) m d (fwdctx-invd ctx) (fwdctx-eps ctx))
                  (ob-rmsnorm b x (layerplan-norm1-w lp) m d (fwdctx-invd ctx) (fwdctx-eps ctx))))
            (h-r (ob-ref b1))
-           (b2 (ob-proj b1 (layerplan-q lp) h-r m ad cfg (fwdctx-rows ctx)))
-           (b3 (ob-proj b2 (layerplan-k lp) h-r m ad cfg (fwdctx-rows ctx)))
-           (b4 (ob-proj b3 (layerplan-v lp) h-r m ad cfg (fwdctx-rows ctx))))
+           (cpu (equal (rt/rtsession-backend (fwdctx-sess ctx)) "cpu"))
+           (b2 (ob-proj b1 (layerplan-q lp) h-r m ad cfg (fwdctx-rows ctx) cpu))
+           (b3 (ob-proj b2 (layerplan-k lp) h-r m ad cfg (fwdctx-rows ctx) cpu))
+           (b4 (ob-proj b3 (layerplan-v lp) h-r m ad cfg (fwdctx-rows ctx) cpu)))
       (if (fwdctx-gpt2 ctx)
         (list b4 (ob-idx b2) (ob-idx b3) (ob-idx b4))
         ;; Rotate Q and K together as one [m, (heads + kv_heads) * hd] row block (RoPE is per head and
@@ -1642,54 +1698,56 @@
            (vp-h (car v-pools))
            (rkv (rt/rt-kv-pool-apply! sess kp-h vp-h (fwdctx-co-h ctx) (fwdctx-num-copies ctx)
                                       k-h v-h (fwdctx-sm-h ctx) (fwdctx-total ctx))))
-      (if (not (ok-p rkv)) rkv
-        (let* ((cfg (fwdctx-cfg ctx))
-               (lp (car lps))
-               (gpt2 (fwdctx-gpt2 ctx))
-               (m (fwdctx-total ctx))
-               (d (infermodelconfig-d-model cfg))
-               (ad (fwdctx-adapters ctx))
-               (b1 (ob-op (ob-new)
-                          (cat "PAGED_ATTN " (href q-h) " " (href kp-h) " " (href vp-h) " "
-                               (href (fwdctx-bt-h ctx)) " " (href (fwdctx-ql-h ctx)) " " (href (fwdctx-sl-h ctx)) " "
-                               (str (fwdctx-batch ctx)) " " (str (infermodelconfig-n-heads cfg)) " "
-                               (str (infermodelconfig-n-kv-heads cfg)) " " (str (fwdctx-max-blocks ctx)) " 1 "
-                               (fwdplan-scale-hex (fwdctx-plan ctx)))))
-               (b2 (ob-proj b1 (layerplan-o lp) (ob-ref b1) m ad cfg (fwdctx-rows ctx)))
-               (b3 (ob-op b2 (cat "EW_BINARY add " (href x-h) " " (ob-ref b2))))
-               (x1-r (ob-ref b3))
-               (x1-i (ob-idx b3))
-               (b4 (if gpt2
-                     (ob-layernorm b3 x1-r (layerplan-norm2-w lp) (layerplan-norm2-b lp) m d (fwdctx-invd ctx) (fwdctx-eps ctx))
-                     (ob-rmsnorm b3 x1-r (layerplan-norm2-w lp) m d (fwdctx-invd ctx) (fwdctx-eps ctx))))
-               (h2-r (ob-ref b4))
-               (b5 (ob-proj b4 (layerplan-gate lp) h2-r m ad cfg (fwdctx-rows ctx)))
-               (donate (list x-h q-h k-h v-h))
-               (k-rest (cdr k-pools))
-               (v-rest (cdr v-pools)))
-          (if gpt2
-            ;; gelu_new runs on the host, so GPT-2 splits the layer around the MLP activation.
-            (let ((rr (ob-run! sess b5 donate (list x1-i (ob-idx b5)))))
-              (if (not (ok-p rr)) rr
-                (let* ((x1-h (car (cdr rr)))
-                       (fc-h (cadr (cdr rr)))
-                       (rx (rt/rt-download-f32 sess fc-h)))
-                  (if (not (ok-p rx)) rx
-                    (let* ((n (f32-vec-len (cdr rx)))
-                           ((out !f32-vec) (f32-vec-make n 0.0))
-                           (ru (rt/rt-upload-f32 sess (gelu-new-loop (cdr rx) out 0 n))))
-                      (if (not (ok-p ru)) ru
-                        (let* ((b6 (ob-proj (ob-new) (layerplan-down lp) (href (cdr ru)) m ad cfg (fwdctx-rows ctx)))
-                               (b7 (ob-op b6 (cat "EW_BINARY add " (href x1-h) " " (ob-ref b6)))))
-                          (fwd-layer-tail! ctx (cdr lps) k-rest v-rest b7 (list x1-h fc-h (cdr ru))))))))))
-            (let* ((g-r (ob-ref b5))
-                   (b6 (ob-op b5 (cat "EW_UNARY silu " g-r)))
-                   (sg-r (ob-ref b6))
-                   (b7 (ob-proj b6 (layerplan-up lp) h2-r m ad cfg (fwdctx-rows ctx)))
-                   (b8 (ob-op b7 (cat "EW_BINARY mul " sg-r " " (ob-ref b7))))
-                   (b9 (ob-proj b8 (layerplan-down lp) (ob-ref b8) m ad cfg (fwdctx-rows ctx)))
-                   (b10 (ob-op b9 (cat "EW_BINARY add " x1-r " " (ob-ref b9)))))
-              (fwd-layer-tail! ctx (cdr lps) k-rest v-rest b10 donate)))))))
+      (cond
+        ((not (ok-p rkv)) rkv)
+        ;; Last layer with skip-logits (base model): every layer's K/V is written; skip attention/MLP/lm_head.
+        ((and (fwdctx-skip-logits ctx) (null (cdr lps)) (null (fwdctx-adapters ctx))) (ok nil))
+        (t
+         (let* ((cfg (fwdctx-cfg ctx))
+                (lp (car lps))
+                (gpt2 (fwdctx-gpt2 ctx))
+                (m (fwdctx-total ctx))
+                (d (infermodelconfig-d-model cfg))
+                (ad (fwdctx-adapters ctx))
+                (cpu (equal (rt/rtsession-backend sess) "cpu"))
+                (b1 (ob-op (ob-new)
+                           (cat "PAGED_ATTN " (href q-h) " " (href kp-h) " " (href vp-h) " "
+                                (href (fwdctx-bt-h ctx)) " " (href (fwdctx-ql-h ctx)) " " (href (fwdctx-sl-h ctx)) " "
+                                (str (fwdctx-batch ctx)) " " (str (infermodelconfig-n-heads cfg)) " "
+                                (str (infermodelconfig-n-kv-heads cfg)) " " (str (fwdctx-max-blocks ctx)) " 1 "
+                                (fwdplan-scale-hex (fwdctx-plan ctx)))))
+                (b3 (ob-proj-epi b1 (layerplan-o lp) (ob-ref b1) m ad cfg (fwdctx-rows ctx) cpu "none" (href x-h)))
+                (x1-r (ob-ref b3))
+                (x1-i (ob-idx b3))
+                (b4 (if gpt2
+                      (ob-layernorm b3 x1-r (layerplan-norm2-w lp) (layerplan-norm2-b lp) m d (fwdctx-invd ctx) (fwdctx-eps ctx))
+                      (ob-rmsnorm b3 x1-r (layerplan-norm2-w lp) m d (fwdctx-invd ctx) (fwdctx-eps ctx))))
+                (h2-r (ob-ref b4))
+                (donate (list x-h q-h k-h v-h))
+                (k-rest (cdr k-pools))
+                (v-rest (cdr v-pools)))
+           (if gpt2
+             ;; gelu_new runs on the host, so GPT-2 splits the layer around the MLP activation.
+             (let* ((b5 (ob-proj b4 (layerplan-gate lp) h2-r m ad cfg (fwdctx-rows ctx) cpu))
+                    (rr (ob-run! sess b5 donate (list x1-i (ob-idx b5)))))
+               (if (not (ok-p rr)) rr
+                 (let* ((x1-h (car (cdr rr)))
+                        (fc-h (cadr (cdr rr)))
+                        (rx (rt/rt-download-f32 sess fc-h)))
+                   (if (not (ok-p rx)) rx
+                     (let* ((n (f32-vec-len (cdr rx)))
+                            ((out !f32-vec) (f32-vec-make n 0.0))
+                            (ru (rt/rt-upload-f32 sess (gelu-new-loop (cdr rx) out 0 n))))
+                       (if (not (ok-p ru)) ru
+                         (let ((b7 (ob-proj-epi (ob-new) (layerplan-down lp) (href (cdr ru)) m ad cfg
+                                                (fwdctx-rows ctx) cpu "none" (href x1-h))))
+                           (fwd-layer-tail! ctx (cdr lps) k-rest v-rest b7 (list x1-h fc-h (cdr ru))))))))))
+             (let* ((b6 (ob-proj-epi b4 (layerplan-gate lp) h2-r m ad cfg (fwdctx-rows ctx) cpu "silu" ""))
+                    (sg-r (ob-ref b6))
+                    (b7 (ob-proj b6 (layerplan-up lp) h2-r m ad cfg (fwdctx-rows ctx) cpu))
+                    (b8 (ob-op b7 (cat "EW_BINARY mul " sg-r " " (ob-ref b7))))
+                    (b10 (ob-proj-epi b8 (layerplan-down lp) (ob-ref b8) m ad cfg (fwdctx-rows ctx) cpu "none" x1-r)))
+               (fwd-layer-tail! ctx (cdr lps) k-rest v-rest b10 donate))))))))
 
   ;; Finishes the batch whose newest register is a layer's output residual: appends the next layer's
   ;; Q/K/V and recurses while layers remain, or appends the final norm and lm_head over each query's
@@ -1709,26 +1767,28 @@
         (let* ((plan (fwdctx-plan ctx))
                (total (fwdctx-total ctx))
                (batch (fwdctx-batch ctx))
+               (all-rows (fwdctx-all-rows ctx))
+               (out-rows (if all-rows total batch))
                (d (infermodelconfig-d-model cfg))
                (vocab (infermodelconfig-vocab-size cfg))
-               ;; Normalization is row-local, so only each query's final row is normalized and projected.
-               (b1 (if (fx= total batch) b
+               ;; Normalization is row-local, so only each query's final row (or all rows) is projected.
+               (b1 (if (or all-rows (fx= total batch)) b
                      (let ((bi (ob-slice b (href (fwdctx-meta-h ctx)) (fwdctx-last-off ctx) batch)))
                        (ob-op bi (cat "GATHER " x2-r " " (ob-ref bi) " " (str total) " " (str d))))))
                (last-r (ob-ref b1))
                (b2 (if (fwdctx-gpt2 ctx)
-                     (ob-layernorm b1 last-r (fwdplan-norm-w plan) (fwdplan-norm-b plan) batch d
+                     (ob-layernorm b1 last-r (fwdplan-norm-w plan) (fwdplan-norm-b plan) out-rows d
                                    (fwdctx-invd ctx) (fwdctx-eps ctx))
-                     (ob-rmsnorm b1 last-r (fwdplan-norm-w plan) batch d (fwdctx-invd ctx) (fwdctx-eps ctx))))
+                     (ob-rmsnorm b1 last-r (fwdplan-norm-w plan) out-rows d (fwdctx-invd ctx) (fwdctx-eps ctx))))
                (b3 (ob-matmul b2 "GEMM " (ob-ref b2) (cat " " (fwdplan-lm plan) " ") (cat " " (str vocab) " " (str d) " 0 1")
-                              batch d vocab (fwdctx-rows ctx))))
+                              out-rows d vocab (fwdctx-rows ctx) (equal (rt/rtsession-backend sess) "cpu"))))
           (if (fwdctx-greedy ctx)
-            (fwd-greedy-tail! sess b3 donate batch vocab (fwdplan-consts plan))
+            (fwd-greedy-tail! sess b3 donate out-rows vocab (fwdplan-consts plan))
             (let ((rr (ob-run! sess b3 donate (list (ob-idx b3)))))
               (if (not (ok-p rr)) rr
                 (let ((rdl (rt/rt-download-f32 sess (car (cdr rr)))))
                   (if (not (ok-p rdl)) rdl
-                    (ok (partition-logits (cdr rdl) batch vocab 0 nil)))))))))))
+                    (ok (partition-logits (cdr rdl) out-rows vocab 0 nil)))))))))))
 
   ;; Appends, after the [batch, vocab] logits in b's newest register, each row's first argmax (as the
   ;; max over where(x == rowmax, -id, -2^30), so -id) and its plain f32 sum: a finite sum proves the row

@@ -1457,8 +1457,9 @@
            ((or (equal nm "unix-listen") (equal nm "unix-accept") (equal nm "unix-connect")
                 (equal nm "unix-read-line") (equal nm "unix-read-line-bounded")
                 (equal nm "unix-write") (equal nm "unix-write-bounded") (equal nm "unix-close")) "net")
-           ((or (equal nm "uring-probe") (equal nm "uring-batch-pread-u8")) "fs-ro")
-           ((equal nm "uring-batch-pwrite-sync") "fs-rw")
+           ((or (equal nm "uring-probe") (equal nm "uring-batch-pread-u8")
+                (equal nm "uring-open") (equal nm "uring-close") (equal nm "uring-ring-pread-u8")) "fs-ro")
+           ((or (equal nm "uring-batch-pwrite-sync") (equal nm "uring-ring-pwrite-sync")) "fs-rw")
            (t nil)))
         (119
          (cond

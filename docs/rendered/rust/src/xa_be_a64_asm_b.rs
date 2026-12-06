@@ -2313,6 +2313,9 @@ pub fn xa_be_a64_peep_aligned8_lbl_p(lbl: Val) -> Val {
                             }
                             117 => {
                                 match n {
+                                    12 => {
+                                        (lbl == "rt_uring_tab")
+                                    }
                                     13 => {
                                         (lbl == "rt_ux_fd_lock")
                                     }
