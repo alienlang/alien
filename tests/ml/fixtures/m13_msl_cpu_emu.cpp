@@ -22,6 +22,8 @@
  *   c++ -std=c++17 -O1 -fsigned-char -ffp-contract=off -fno-fast-math -pthread
  *       -Wno-attributes -I<dir with both Metal stub headers> -DMSL_FILE='"k.metal"'
  *       m13_msl_cpu_emu.cpp -o emu
+ * where the second step adds -fsanitize=undefined,float-divide-by-zero with a trap-on-error flag
+ * whenever the compiler links it, so undefined behavior or a float division by zero traps.
  * Prints M13_MSL_CPU_EMU_PASSED on success; exits 1 on any mismatch.
  * ------------------------------------------------------------------------- */
 
@@ -396,7 +398,12 @@ struct mem_flags {
 
 inline float fma(float a, float b, float c) { return std::fma(a, b, c); }
 inline float exp(float x) { return std::exp(x); }
-inline float rsqrt(float x) { return 1.0f / std::sqrt(x); }
+/* 1 / sqrt(x) with sqrt(+-0) = +-0 mapped to +-Inf explicitly (the IEEE quotient), so a zero sum of squares
+ * (eps = 0) does not divide by zero, which traps under -fsanitize=float-divide-by-zero. */
+inline float rsqrt(float x) {
+    float s = std::sqrt(x);
+    return s == 0.0f ? std::copysign(INFINITY, s) : 1.0f / s;
+}
 inline float fmax(float a, float b) { return std::fmax(a, b); }
 inline float fmin(float a, float b) { return std::fmin(a, b); }
 inline float fabs(float x) { return std::fabs(x); }
@@ -794,7 +801,9 @@ static void test_rmsnorm(size_t rows, size_t D, bool weighted, float mag, float 
     for (size_t r = 0; r < rows; ++r) {
         double ss = 0.0;
         for (size_t j = 0; j < D; ++j) ss += (double)x[r * D + j] * (double)x[r * D + j];
-        double inv = 1.0 / std::sqrt(ss / (double)D + (double)eps);
+        /* An all-zero row with eps = 0 has den = 0: take rsqrt(0) = +Inf like ext/ml/rt_metal_dispatch.h. */
+        double den = std::sqrt(ss / (double)D + (double)eps);
+        double inv = den == 0.0 ? INFINITY : 1.0 / den;
         for (size_t j = 0; j < D; ++j) ref[r * D + j] = (double)x[r * D + j] * inv * (weighted ? w[j] : 1.0);
     }
     run_rmsnorm(x.data(), weighted ? w.data() : nullptr, y.data(), (uint32_t)rows, (uint32_t)D, eps);

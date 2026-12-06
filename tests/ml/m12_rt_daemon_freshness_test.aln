@@ -23,7 +23,8 @@
         (cat (bytes-byte 34) "./build/alien-ml-rt" (bytes-byte 34))
         (cat (bytes-byte 34) "ext/ml/build/alien-ml-rt" (bytes-byte 34))
         (cat (bytes-byte 34) "./ext/ml/build/alien-ml-rt" (bytes-byte 34))
-        (cat (bytes-byte 34) "ext/ml/build/alien-ml-rt-asan" (bytes-byte 34))))
+        (cat (bytes-byte 34) "ext/ml/build/alien-ml-rt-asan" (bytes-byte 34))
+        (cat (bytes-byte 34) "./ext/ml/build/alien-ml-rt-asan" (bytes-byte 34))))
 
 ;; True when some needle occurs in line.
 (def- has-any-p ((line str) (needles (list str))) -> bool
@@ -68,6 +69,8 @@
     (check "ignores comment lines" (not (offending-line-p (cat "  ;; default " q "build/alien-ml-rt" q))))
     (check "detects the rt-build-daemon cache opened directly" (offending-line-p (cat "(sh/exec-p " q "ext/ml/build/alien-ml-rt" q ")")))
     (check "detects the ASan cache opened directly" (offending-line-p (cat q "ext/ml/build/alien-ml-rt-asan" q)))
+    (check "detects the ./ ASan cache opened directly"
+           (offending-line-p (cat "(sh/exec-p " q "./ext/ml/build/alien-ml-rt-asan" q ")")))
     (check "ignores rt-build-daemon itself" (not (offending-line-p (cat "(rt/rt-build-daemon " q "." q " nil)"))))
     (let ((bad (reverse (scan-files "tests/ml" (s/sort-strings (sys-readdir "tests/ml")) nil))))
       (check (cat "CPU ML tests resolve the daemon from an unverified build/ path: " (string-join bad ", ")) (null bad))
