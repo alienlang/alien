@@ -119,14 +119,15 @@
       (ck "export-c main output" "rc=0 out=42\n" (run-wasm (cat dir "/exp.wasm")))
       (ck "export-c add1 call" "i64:42" (run-add1 (cat dir "/exp.wasm"))))))
 
-;; Live suite entry: needs build/alien; works in a private temporary directory.
+;; Live suite entry, run from the repository root: build/alien is a required native tool (built by make tools), so its
+;; absence fails instead of skipping; works in a private temporary directory, and any failed check exits nonzero.
 (def main () -> str (!io !fs !exec)
   (if (not (sys-stat "./build/alien"))
-    (progn (print "[SKIP] exp_wasm_e2e: build/alien not found") "ALL_TESTS_PASSED 0 checks")
+    (error "exp_wasm_e2e: ./build/alien not found (a required native tool: run from the repository root after make tools)")
     (let* ((mk (exec (list "mktemp" "-d" "/tmp/exp-wasm-e2e.XXXXXX")))
            (dir (let ((s (nth 1 mk))) (sub s 0 (- (len s) 1))))
            (tl (check-extras dir (check-all dir (programs) (make-tally 0 nil))))
            (_rm (exec (list "rm" "-rf" "--" dir))))
       (if (null (tally-fails tl))
         (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
-        (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; "))))))
+        (error (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))))

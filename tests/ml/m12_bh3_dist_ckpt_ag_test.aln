@@ -5,6 +5,7 @@
 
 (import exp.str :as s)
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
 (import exp.ml.num :as num)
 (import exp.ml.tensor :as ten)
 (import exp.ml.ops :as ops)
@@ -470,7 +471,7 @@
                  (eq (car ping-r) 'ok)
                  (fx= leaked 0))))))))
 
-;; Entry point running all ML-BH3 regression tests.
+;; Entry point running all ML-BH3 regression tests; a failed case or leaked handle exits nonzero via tk/finish!.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((env-rt (sh/getenv "ALIEN_ML_RT_BIN"))
          (rt-bin
@@ -509,6 +510,5 @@
          (_st (rt/rt-stop sess))
          (_rm (sh/rm-rf tmpdir)))
     (print (cat "active_handles=" (str leaked) " fails=" (str fails)))
-    (if (and (fx= fails 0) (fx= leaked 0))
-      (progn (print "M12_BH3_ALL_TESTS_PASSED") 0)
-      1)))
+    (tk/finish! (and (fx= fails 0) (fx= leaked 0)) "M12_BH3_ALL_TESTS_PASSED"
+                (cat "M12_BH3_FAILED: " (str fails) " failed cases, " (str leaked) " leaked handles"))))

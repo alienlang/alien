@@ -7,6 +7,7 @@
 (import exp.db.store :as st)
 (import exp.db.storage :as stor)
 (import exp.db.acr_2pc :as tpc)
+(import exp.testkit :as tk)
 
 ;; Sleep for ms milliseconds using ACR recv-timeout.
 (def- sleep-ms ((ms i64)) -> bool !actors
@@ -796,7 +797,9 @@
     (if (has-role-arg args)
       (run-child-role args)
       (let* ((ns (sys-time-ns))
-             (bp (fx+ 32000 (fxmod (fx/ ns 1000) 10000)))
+             ;; Listener ports stay in 20000..29999, below the kernel's ephemeral range (32768+ on Linux), so an
+             ;; outgoing connection elsewhere on the host can never hold one and fail a shard or relay start.
+             (bp (fx+ 20000 (fxmod (fx/ ns 1000) 9900)))
              (d1 (make-test-dir "bank"))
              (t1 (test-bank-transfers d1 bp (fx+ bp 1)))
              (_c1 (rm-test-dir d1))
@@ -818,6 +821,4 @@
              (d7 (make-test-dir "part_crash"))
              (t7 (test-part-crash-recovery d7 (fx+ bp 60) (fx+ bp 61)))
              (_c7 (rm-test-dir d7)))
-        (if (and t1 t2 t3 t4 t5 t6 t7)
-          (progn (print "[PASS] ALL 7 JEPSEN 2PC TESTS PASSED") 0)
-          (progn (print "[FAIL] Some Jepsen 2PC tests failed") 1))))))
+        (tk/finish! (and t1 t2 t3 t4 t5 t6 t7) "[PASS] ALL 7 JEPSEN 2PC TESTS PASSED" "Some Jepsen 2PC tests failed")))))

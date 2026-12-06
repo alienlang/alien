@@ -1774,7 +1774,7 @@
     (if (eq (car r-gpu) 'err)
       (if require-gpu-p
         (error (cat "Gate M6-4 FAILED (--require-gpu set, no physical NVIDIA GPU available): " (str (cdr r-gpu))))
-        (print "[INFO] No physical NVIDIA GPU detected; skipped live silicon gate (run with --require-gpu on a GPU host)"))
+        (print "[SKIP] m6 live silicon gate: no physical NVIDIA GPU detected (run with --require-gpu on a GPU host)"))
       (let* ((sess (cdr r-gpu))
              (inner
                (xa-try

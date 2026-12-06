@@ -5,6 +5,7 @@
 
 (import exp.str :as s)
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
 (import exp.ml.bin_codec :as bc)
 (import exp.ml.ckpt :as ckpt)
 (import exp.ml.dist :as dist)
@@ -260,7 +261,8 @@
     (print (cat "ns=" (str ns) " sha256=" (s/bytes-to-hex (sha256 raw))))
     0))
 
-;; Builds into an isolated temporary directory unless a prebuilt daemon is supplied.
+;; Builds into an isolated temporary directory unless a prebuilt daemon is supplied; any failure or leaked handle exits
+;; nonzero through tk/fail! (a plain 1 returned from main would exit 0 under --run main).
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((dir (sh/mktemp-dir "m12-opt6"))
          (override (sh/getenv "ALIEN_ML_RT_BIN"))
@@ -280,6 +282,6 @@
     (sh/rm-rf dir)
     (print (cat "active_handles=" (str n)))
     (cond
-      ((eq (at r 0) 'err) (progn (print (cat "[FAIL] " (str (at r 1)))) 1))
-      ((not (fx= n 0)) 1)
+      ((eq (at r 0) 'err) (tk/fail! (str (at r 1))))
+      ((not (fx= n 0)) (tk/fail! (cat "active_handles=" (str n) " after the run (leaked runtime handles)")))
       (t (progn (print "M12_OPT6_ALL_TESTS_PASSED") 0)))))

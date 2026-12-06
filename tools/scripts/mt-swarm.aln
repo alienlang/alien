@@ -274,9 +274,9 @@
 ;; Expire cooldown entries older than 24 h and cap the map at the 200 newest entries.
 (def prune-cooldown ((cd any) (now-sec i64)) -> any
   (let* ((keys (map-keys cd))
-         (ts (s/sort-ints (cooldown-ts cd keys nil)))
+         (ts (s/sort-i64s (cooldown-ts cd keys nil)))
          (n (length ts))
-         (floor-ts (if (fx> n 200) (int (nth (fx- n 200) ts)) 0)))
+         (floor-ts (if (fx> n 200) (nth (fx- n 200) ts) 0)))
     (cooldown-filter cd keys now-sec 86400 floor-ts (make-map))))
 
 ;; Check whether an analyst may run for (lane, sig): sig not seen in the last 24 h and 10-minute (600 s) lane cooldown.

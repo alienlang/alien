@@ -2,6 +2,7 @@
 ;;; CUDA GEMV and fused transformer inference regression, with a CPU-only skip.
 
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
 (import exp.ml.runtime :as rt)
 (import exp.ml.cuda_graph :as cg)
 (import exp.ml.cuda_xform_ops :as xf)
@@ -348,12 +349,13 @@
        p))
     (t (runtime-bin (cdr args)))))
 
-;; Runs all parity and replay checks on the selected device and audits handle cleanup.
+;; Runs all parity and replay checks on the selected device and audits handle cleanup; without a CUDA device nothing
+;; runs, so it declares a whole-suite skip (tk/skip-suite!) and prints no pass marker.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let ((res (rt/rt-start-device (runtime-bin (cdr (sys-argv))) "cuda" 0)))
     (if (eq (car res) 'err)
       (progn
-        (print (cat "[SKIP] GAP-3 CUDA test: " (str (cdr res))))
+        (tk/skip-suite! "GAP-3 CUDA test" (str (cdr res)))
         0)
       (let* ((s (cdr res))
              (blas (equal (get-or (must (rt/rt-info s)) "cublas" "missing") "1")))

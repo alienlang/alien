@@ -10,6 +10,7 @@
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m10_isa_subset_build_test.aln --run main
 
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
 
 ;; Compiles the runtime translation unit with cc for one ISA subset into obj, returning t on a clean -Werror build.
 (def- build-ok? ((cc str) (cc-label str) (isa (list str)) (isa-label str) (obj str)) -> bool (!io !exec)
@@ -38,7 +39,8 @@
                               "AVX-512F-only" (sh/path-join tmp (cat cc-label "_avx512f_only.o")))))
       (and vnni f-only))))
 
-;; Compiles the ML runtime for both AVX-512 subsets without DQ under GCC and clang.
+;; Compiles the ML runtime for both AVX-512 subsets without DQ under GCC and clang; a failed build fails closed
+;; (nonzero exit), and a host without gcc, this suite's required compiler, is a whole-suite skip.
 (def main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((tmp (sh/mktemp-dir "m10-isa-subset."))
          (gcc (sh/which "gcc"))
@@ -48,10 +50,11 @@
          (ok-gcc (compiler-ok? gcc "gcc" tmp))
          (ok-clang (compiler-ok? clang "clang" tmp))
          (_rm (sh/rm-rf tmp)))
-    (if (and ok-gcc ok-clang (not (null gcc)))
-      (progn
-        (print "M10_ISA_SUBSET_BUILD_PASSED")
-        0)
-      (progn
-        (print "M10_ISA_SUBSET_BUILD_FAILED")
-        1))))
+    (cond
+      ((not (and ok-gcc ok-clang)) (tk/fail! "M10_ISA_SUBSET_BUILD_FAILED"))
+      ((null gcc)
+       (tk/skip-suite! "m10_isa_subset_build_test" "gcc not found")
+       0)
+      (t
+       (print "M10_ISA_SUBSET_BUILD_PASSED")
+       0))))
