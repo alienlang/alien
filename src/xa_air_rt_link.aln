@@ -1489,7 +1489,16 @@
          ;; R91 regression: no exported JIT symbol (hand-assembled leaves and RW globals included) may be skip-listed
          ;; or name an `_ffi_` routine, so rt_jit_symtab never lets a JIT or Tier-1 sandbox unit link raw-memory code.
          (leaks (xa-air-rt-jit-raw-leaks (xa-air-rt-jit-syms-from lmap) nil))
-         (e5 (if (null leaks) e4 (cons (cat "rt_jit_symtab exports raw-memory/--lib/PAL symbols: " (str leaks)) e4)))
+         (e5a (if (null leaks) e4 (cons (cat "rt_jit_symtab exports raw-memory/--lib/PAL symbols: " (str leaks)) e4)))
+         ;; R93 regression: the scan flags every shape Phase 23's opus_r16 jit_symtab scan rejects (the
+         ;; `rt_{b,clo}_sys_fd_*_ptr` wildcard and `_ffi_`/`_pal_`/`_lib_` anywhere), not only skip-listed prefixes.
+         (probe (list "rt_b_sys_fd_pread_ptr" "rt_clo_sys_fd_writev_ptr" "rt_clo_pal_mmap" "rt_fbip_lib_init"
+                      "rt_w1x_ffi_peek" "rt_b_sys_fd_read" "rt_w1s_mmap_anon" "rt_calibrate_ptr"))
+         (plk (xa-air-rt-jit-raw-leaks probe nil))
+         (e5 (if (equal plk (list "rt_b_sys_fd_pread_ptr" "rt_clo_sys_fd_writev_ptr" "rt_clo_pal_mmap" "rt_fbip_lib_init"
+                                  "rt_w1x_ffi_peek"))
+               e5a
+               (cons (cat "xa-air-rt-jit-raw-leaks misses Phase 23 raw-symbol shapes: " (str plk)) e5a)))
          ;; R91 regression: the BMI2 probe's stack copy of its env key must spell ALIEN_NO_BMI2= exactly.
          (bkey (xa-rt-bmi2-probe-key (xa-rt-ffi-bmi2-x64-ir) 0 nil 0))
          (e6 (if (equal bkey "ALIEN_NO_BMI2=")
@@ -1499,14 +1508,25 @@
       (list t "xa-air-rt-m4b-selftest" (xa-list-len (xa-air-mod-funcs m-x64)))
       (list nil "xa-air-rt-m4b-selftest" (reverse e6)))))
 
-;; JIT-exported names (in order) that the skip filter rejects or that contain `_ffi_`, the raw-memory FFI marker
-;; also carried by escaped namespaces such as `rt_fbip_ffi_*`; nil when `rt_jit_symtab` is clean.
+;; JIT-exported names (in order) that `xa-air-rt-jit-raw-leak-p` flags; nil when `rt_jit_symtab` is clean.
 (def xa-air-rt-jit-raw-leaks (xs acc)
   (if (null xs)
     (reverse acc)
     (let ((s (car xs)))
-      (xa-air-rt-jit-raw-leaks (cdr xs)
-        (if (or (xa-air-rt-jit-skip-key-p s) (and (stringp s) (fx>= (string-find s "_ffi_" 0) 0))) (cons s acc) acc)))))
+      (xa-air-rt-jit-raw-leaks (cdr xs) (if (xa-air-rt-jit-raw-leak-p s) (cons s acc) acc)))))
+
+;; Whether JIT-exported name `s` reaches raw-memory, --lib or PAL code: a skip-listed name, any name containing the
+;; `_ffi_`, `_pal_` or `_lib_` marker (escaped namespaces such as `rt_fbip_ffi_*` or `rt_clo_pal_*` carry them too), or
+;; any raw-pointer FD routine or closure `rt_{b,clo}_sys_fd_*_ptr` (the Phase 23 opus_r16 jit_symtab scan's pattern).
+(def xa-air-rt-jit-raw-leak-p (s)
+  (or (xa-air-rt-jit-skip-key-p s)
+      (and (stringp s)
+           (or (fx>= (string-find s "_ffi_" 0) 0)
+               (fx>= (string-find s "_pal_" 0) 0)
+               (fx>= (string-find s "_lib_" 0) 0)
+               (and (or (fx= (string-find s "rt_b_sys_fd_" 0) 0) (fx= (string-find s "rt_clo_sys_fd_" 0) 0))
+                    (fx>= (len s) 4)
+                    (equal (sub s (fx- (len s) 4) (len s)) "_ptr"))))))
 
 ;;; ============================================================================
 ;;; 7. Self-Test (xa-air-rt-selftest)
