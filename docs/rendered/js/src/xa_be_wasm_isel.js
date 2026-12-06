@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 169 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2409,24 +2409,54 @@ function xaBeWasmPro(fx, mc, acc) {
   }
 }
 
-/** Assign block-parameter locals from jump arguments (stack-based parallel copy) and branch to the target. */
-function xaBeWasmEdge(bref, bi, d, fx, mc, acc) {
-  const name = xaAirVOpArg1(bref);
-  const eargs = xaAirVOpArg2(bref);
-  const j = fx.get("bidx").get(name);
+/** Index of an edge target in the emitted block order. */
+function xaBeWasmEdgeIdx(bref, fx) {
+  return fx.get("bidx").get(xaAirVOpArg1(bref));
+}
+
+/** Number of structured labels already closed upon entering b. */
+function xaBeWasmLabelLevel(fx, b) {
+  return fx.get("label-levels").get(b);
+}
+
+/** Translate a forward edge into its Wasm label depth, failing closed on an unlabelled target. */
+function xaBeWasmFwdDepth(bi, j, d, fx) {
+  const level = xaBeWasmLabelLevel(fx, j);
+  if ((level <= xaBeWasmLabelLevel(fx, al_wrap((j - 1n))))) {
+    throw new Error("xa-be-wasm: missing forward branch label");
+  } else {
+    return al_wrap((al_wrap((al_wrap((level - xaBeWasmLabelLevel(fx, bi))) - 1n)) + d));
+  }
+}
+
+/** Emit just the parallel copy of an edge. The stack holds all arguments before any destination is written. */
+function xaBeWasmEdgeCopy(bref, j, fx, mc, acc) {
   const params = fx.get("bparams").get(j);
-  const r = xaBeWasmEdgePush(eargs, params, fx, mc, acc);
-  const a1 = xaBeWasmEdgePop(reverse(params), fx, head(r));
-  const nb = fx.get("nb");
+  const r = xaBeWasmEdgePush(xaAirVOpArg2(bref), params, fx, mc, acc);
+  return cons(xaBeWasmEdgePop(reverse(params), fx, head(r)), tail(r));
+}
+
+/** Assign block-parameter locals and branch, omitting the jump on a top-level fallthrough. */
+function xaBeWasmEdge(bref, bi, d, fx, mc, acc) {
+  const j = xaBeWasmEdgeIdx(bref, fx);
+  const r = xaBeWasmEdgeCopy(bref, j, fx, mc, acc);
+  const a1 = head(r);
   return cons(
-    (((j === al_wrap((bi + 1n))) && (d === 0n)) ? a1 : ((j > bi) ? xaObjWasmBr(al_wrap((al_wrap((al_wrap((j - bi)) - 1n)) + d)), a1) : (() => {
-      const __th_1 = a1;
-      const __th_2 = xaObjWasmI32Const(j, __th_1);
-      const __th_3 = xaObjWasmLocalSet(fx.get("tpc"), __th_2);
-      return xaObjWasmBr(al_wrap((al_wrap((al_wrap((nb - 1n)) - bi)) + d)), __th_3);
-    })())),
+    (((j === al_wrap((bi + 1n))) && (d === 0n)) ? a1 : ((j > bi) ? xaObjWasmBr(xaBeWasmFwdDepth(bi, j, d, fx), a1) : xaBeWasmBackEdge(bi, j, d, fx, a1))),
     tail(r)
   );
+}
+
+/** Jump back to the Wasm loop. A loop targeting only the entry block does not need a PC local. */
+function xaBeWasmBackEdge(bi, j, d, fx, acc) {
+  const route = fx.get("dispatch");
+  const a1 = (
+    (route === null)
+      ? acc
+      : xaObjWasmLocalSet(fx.get("tpc"), xaObjWasmI32Const(route.get(j), acc))
+  );
+  const depth = al_wrap((fx.get("nlabels") - xaBeWasmLabelLevel(fx, bi)));
+  return xaObjWasmBr(al_wrap((depth + d)), a1);
 }
 
 /** Push edge arguments converted to the target parameters' valtypes. */
@@ -2450,28 +2480,56 @@ function xaBeWasmEdgePop(rparams, fx, acc) {
   }
 }
 
-/** Can a conditional edge be a single `br_if` (a forward edge with no block arguments to copy)? */
+/** A no-argument forward edge that skips a block can branch on the i32 condition without an `if`. */
 function xaBeWasmBrifP(bref, bi, fx) {
   return (
     al_bool((xaAirVOpArg2(bref) === null)) &&
-    al_bool((fx.get("bidx").get(xaAirVOpArg1(bref)) > bi))
+    al_bool((xaBeWasmEdgeIdx(bref, fx) > al_wrap((bi + 1n))))
   );
 }
 
-/** Emit `br_if` to the structured label of a forward no-argument edge (condition i32 on the stack, d extra labels). */
+/** Emit `br_if` to the compact label of a forward no-argument edge. */
 function xaBeWasmBrif(bref, bi, d, fx, acc) {
-  return xaObjWasmBrIf(
-    al_wrap((al_wrap((al_wrap((fx.get("bidx").get(xaAirVOpArg1(bref)) - bi)) - 1n)) + d)),
-    acc
-  );
+  return xaObjWasmBrIf(xaBeWasmFwdDepth(bi, xaBeWasmEdgeIdx(bref, fx), d, fx), acc);
 }
 
-/** Is a block ref a no-argument fallthrough to the next block? */
+/** An edge to the next emitted block can fall through after assigning its arguments. */
 function xaBeWasmFallP(bref, bi, fx) {
-  return (
-    al_bool((xaAirVOpArg2(bref) === null)) &&
-    al_equal(fx.get("bidx").get(xaAirVOpArg1(bref)), al_wrap((bi + 1n)))
-  );
+  return al_bool((xaBeWasmEdgeIdx(bref, fx) === al_wrap((bi + 1n))));
+}
+
+/** Emit a conditional arm, treating the immediate successor as fallthrough out of the `if`. */
+function xaBeWasmBrArm(bref, bi, d, fx, mc, acc) {
+  if (al_truthy(xaBeWasmFallP(bref, bi, fx))) {
+    return xaBeWasmEdgeCopy(bref, al_wrap((bi + 1n)), fx, mc, acc);
+  } else {
+    return xaBeWasmEdge(bref, bi, d, fx, mc, acc);
+  }
+}
+
+/** Emit a top-level conditional terminator, keeping each parallel copy inside its own arm when necessary. */
+function xaBeWasmEmitBr(args, bi, fx, mc, acc) {
+  const r0 = xaBeWasmOp(nth(0n, args), 127n, null, fx, mc, acc);
+  const bt = nth(1n, args);
+  const bf = nth(2n, args);
+  const tf = xaBeWasmFallP(bt, bi, fx);
+  const ff = xaBeWasmFallP(bf, bi, fx);
+  if (al_truthy(xaBeWasmBrifP(bt, bi, fx))) {
+    return xaBeWasmEdge(bf, bi, 0n, fx, tail(r0), xaBeWasmBrif(bt, bi, 0n, fx, head(r0)));
+  } else if (al_truthy(xaBeWasmBrifP(bf, bi, fx))) {
+    return xaBeWasmEdge(bt, bi, 0n, fx, tail(r0), xaBeWasmBrif(bf, bi, 0n, fx, cons(69n, head(r0))));
+  } else if ((al_truthy(ff) && (xaAirVOpArg2(bf) === null))) {
+    const r1 = xaBeWasmBrArm(bt, bi, 1n, fx, tail(r0), xaObjWasmIf(64n, head(r0)));
+    return cons(xaObjWasmEnd(head(r1)), tail(r1));
+  } else if ((al_truthy(tf) && (xaAirVOpArg2(bt) === null))) {
+    const r1 = xaBeWasmBrArm(bf, bi, 1n, fx, tail(r0), xaObjWasmIf(64n, cons(69n, head(r0))));
+    return cons(xaObjWasmEnd(head(r1)), tail(r1));
+  } else {
+    const r1 = xaBeWasmBrArm(bt, bi, 1n, fx, tail(r0), xaObjWasmIf(64n, head(r0)));
+    const r2 = xaBeWasmBrArm(bf, bi, 1n, fx, tail(r1), xaObjWasmElse(head(r1)));
+    const a1 = xaObjWasmEnd(head(r2));
+    return cons(((al_truthy(tf) || al_truthy(ff)) ? a1 : xaObjWasmUnreachable(a1)), tail(r2));
+  }
 }
 
 /** Lower `ret vals`: primary result, extra results into $mv globals, $mvn, frame pop, return. */
@@ -2605,35 +2663,16 @@ function xaBeWasmTrapFn(kind) {
   return xaBeA64TrapLabel(kind);
 }
 
-/** Lower a block terminator at extra structured-nesting depth d. */
-function xaBeWasmLowerTerm(tm, bi, d, fx, mc, acc) {
+/** Lower a block's terminator at the outer level of its structured body. */
+function xaBeWasmLowerTerm(tm, bi, fx, mc, acc) {
   const op = al_str(xaAirTermOp(tm));
   const args = xaAirTermArgs(tm);
   if (al_equal(op, "jump")) {
-    return xaBeWasmEdge(head(args), bi, d, fx, mc, acc);
+    return xaBeWasmEdge(head(args), bi, 0n, fx, mc, acc);
   } else if (al_equal(op, "br")) {
-    const r0 = xaBeWasmOp(nth(0n, args), 127n, null, fx, mc, acc);
-    const bt = nth(1n, args);
-    const bf = nth(2n, args);
-    if (((d === 0n) && al_truthy(xaBeWasmFallP(bt, bi, fx)) && al_truthy(xaBeWasmBrifP(bf, bi, fx)))) {
-      return cons(xaBeWasmBrif(bf, bi, d, fx, cons(69n, head(r0))), tail(r0));
-    } else if (al_truthy(xaBeWasmBrifP(bt, bi, fx))) {
-      return xaBeWasmEdge(bf, bi, d, fx, tail(r0), xaBeWasmBrif(bt, bi, d, fx, head(r0)));
-    } else if (al_truthy(xaBeWasmBrifP(bf, bi, fx))) {
-      return xaBeWasmEdge(bt, bi, d, fx, tail(r0), xaBeWasmBrif(bf, bi, d, fx, cons(69n, head(r0))));
-    } else if (((d === 0n) && al_truthy(xaBeWasmFallP(bf, bi, fx)))) {
-      const r1 = xaBeWasmEdge(bt, bi, 1n, fx, tail(r0), xaObjWasmIf(64n, head(r0)));
-      return cons(xaObjWasmEnd(head(r1)), tail(r1));
-    } else if (((d === 0n) && al_truthy(xaBeWasmFallP(bt, bi, fx)))) {
-      const r1 = xaBeWasmEdge(bf, bi, 1n, fx, tail(r0), xaObjWasmIf(64n, cons(69n, head(r0))));
-      return cons(xaObjWasmEnd(head(r1)), tail(r1));
-    } else {
-      const r1 = xaBeWasmEdge(bt, bi, al_wrap((d + 1n)), fx, tail(r0), xaObjWasmIf(64n, head(r0)));
-      const r2 = xaBeWasmEdge(bf, bi, al_wrap((d + 1n)), fx, tail(r1), xaObjWasmElse(head(r1)));
-      return cons(xaObjWasmUnreachable(xaObjWasmEnd(head(r2))), tail(r2));
-    }
+    return xaBeWasmEmitBr(args, bi, fx, mc, acc);
   } else if (al_equal(op, "switch")) {
-    return xaBeWasmEmitSwitch(args, bi, d, fx, mc, acc);
+    return xaBeWasmEmitSwitch(args, bi, 0n, fx, mc, acc);
   } else if (al_equal(op, "ret")) {
     return xaBeWasmEmitRet(args, fx, mc, acc);
   } else if ((al_equal(op, "tailcall") || al_equal(op, "tailcall.u"))) {
@@ -3073,34 +3112,64 @@ function xaBeWasmScanInsts(insts, i, n, mc, s, r, am, fpp, cp) {
   }
 }
 
-/** Does any block have a backward (or self) edge in block order? */
-function xaBeWasmHasBackP(infos, i, n) {
-  if ((i >= n)) {
-    return null;
-  } else if (al_truthy(xaBeWasmAnyLe(nth(0n, infos.get(i)), i))) {
-    return true;
-  } else {
-    return xaBeWasmHasBackP(infos, al_wrap((i + 1n)), n);
-  }
-}
-
-/** Is any element <= i? */
-function xaBeWasmAnyLe(xs, i) {
-  if ((xs === null)) {
-    return null;
-  } else if ((head(xs) <= i)) {
-    return true;
-  } else {
-    return xaBeWasmAnyLe(tail(xs), i);
-  }
-}
-
 /** Map block index -> parameter names (entry block uses its own parameter names, aliased to function params). */
 function xaBeWasmBparams(blks, i, n, m) {
   if ((i >= n)) {
     return m;
   } else {
     return xaBeWasmBparams(blks, al_wrap((i + 1n)), n, mapPut(m, i, xaBeWasmParamNames(xaAirBlkParams(xaAirVBlkAt(blks, i)), null)));
+  }
+}
+
+/** Mark forward targets that need a label and backward targets that need a dispatcher case, excluding entry. */
+function xaBeWasmLabelTargets(succs, i, minJ, marks, back) {
+  if ((succs === null)) {
+    return cons(marks, back);
+  } else {
+    const j = head(succs);
+    if ((j <= i)) {
+      return xaBeWasmLabelTargets(tail(succs), i, minJ, ((j === 0n) ? marks : mapPut(marks, j, true)), mapPut(back, j, true));
+    } else if ((j >= minJ)) {
+      return xaBeWasmLabelTargets(tail(succs), i, minJ, mapPut(marks, j, true), back);
+    } else {
+      return xaBeWasmLabelTargets(tail(succs), i, minJ, marks, back);
+    }
+  }
+}
+
+/** Ignore normal fallthroughs. An immediate successor of a switch can still be the target of a nested arm. */
+function xaBeWasmLabelMarks(blks, infos, i, n, layout) {
+  if ((i >= n)) {
+    return layout;
+  } else {
+    const tm = xaAirBlkTerm(xaAirVBlkAt(blks, i));
+    const minJ = (
+      ((!(tm === null)) && al_equal(al_str(xaAirTermOp(tm)), "switch"))
+        ? al_wrap((i + 1n))
+        : al_wrap((i + 2n))
+    );
+    return xaBeWasmLabelMarks(blks, infos, al_wrap((i + 1n)), n, xaBeWasmLabelTargets(nth(0n, infos.get(i)), i, minJ, head(layout), tail(layout)));
+  }
+}
+
+/** Map each block to the prefix count of used labels through its entry. */
+function xaBeWasmLabelLevels(marks, i, n, level, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const level1 = ((marks.get(i) === null) ? level : al_wrap((level + 1n)));
+    return xaBeWasmLabelLevels(marks, al_wrap((i + 1n)), n, level1, mapPut(acc, i, level1));
+  }
+}
+
+/** Assign compact PCs to actual backward targets. The extra innermost block gives entry label depth 0. */
+function xaBeWasmDispatchPlan(back, levels, i, n, pc, routes, depths) {
+  if ((i >= n)) {
+    return cons(routes, reverse(depths));
+  } else if (((i === 0n) || (!(back.get(i) === null)))) {
+    return xaBeWasmDispatchPlan(back, levels, al_wrap((i + 1n)), n, al_wrap((pc + 1n)), mapPut(routes, i, pc), cons(levels.get(i), depths));
+  } else {
+    return xaBeWasmDispatchPlan(back, levels, al_wrap((i + 1n)), n, pc, routes, depths);
   }
 }
 
@@ -3117,6 +3186,11 @@ function xaBeWasmMkFx(fn, dm, flm, rtP, mc) {
   const next = nth(2n, al);
   const cfg = xaBeWasmCfgInfo(blks, valtbl);
   const infos = nth(2n, cfg);
+  const layout = xaBeWasmLabelMarks(blks, infos, 0n, nb, cons(new Map(), new Map()));
+  const levels = xaBeWasmLabelLevels(head(layout), 0n, nb, 0n, new Map());
+  const back = tail(layout);
+  const entryOnly = al_eq(al_len(back), ((back.get(0n) === null) ? 0n : 1n));
+  const dispatch = (al_truthy(entryOnly) ? null : xaBeWasmDispatchPlan(back, levels, 0n, nb, 0n, new Map(), null));
   const livein = xaBeWasmLiveFix(infos, new Map(), nb);
   const across = xaBeWasmAcrossAll(blks, infos, livein, 0n, nb, valtbl, mc.get("nogc"), new Map());
   const sl = xaBeWasmAssignSlots(mapKeys(across), across, new Map(), 0n);
@@ -3167,12 +3241,16 @@ function xaBeWasmMkFx(fn, dm, flm, rtP, mc) {
   const __th_29 = xaBeWasmMput("bidx", nth(1n, cfg), __th_28);
   const __th_30 = xaBeWasmMput("bparams", xaBeWasmBparams(blks, 0n, nb, new Map()), __th_29);
   const __th_31 = xaBeWasmMput("nb", nb, __th_30);
-  const __th_32 = xaBeWasmMput("back", xaBeWasmHasBackP(infos, 0n, nb), __th_31);
-  const __th_33 = xaBeWasmMput("res", xaBeWasmResVts(rets), __th_32);
-  const __th_34 = xaBeWasmMput("rets", rets, __th_33);
-  const __th_35 = xaBeWasmMput("dm", dm, __th_34);
-  const __th_36 = xaBeWasmMput("flm", flm, __th_35);
-  return xaBeWasmMput("rt-p", rtP, __th_36);
+  const __th_32 = xaBeWasmMput("back", al_bool((al_len(back) > 0n)), __th_31);
+  const __th_33 = xaBeWasmMput("dispatch", head(dispatch), __th_32);
+  const __th_34 = xaBeWasmMput("dispatch-depths", tail(dispatch), __th_33);
+  const __th_35 = xaBeWasmMput("label-levels", levels, __th_34);
+  const __th_36 = xaBeWasmMput("nlabels", al_len(head(layout)), __th_35);
+  const __th_37 = xaBeWasmMput("res", xaBeWasmResVts(rets), __th_36);
+  const __th_38 = xaBeWasmMput("rets", rets, __th_37);
+  const __th_39 = xaBeWasmMput("dm", dm, __th_38);
+  const __th_40 = xaBeWasmMput("flm", flm, __th_39);
+  return xaBeWasmMput("rt-p", rtP, __th_40);
 }
 
 /** Emit one block's instructions and terminator. */
@@ -3183,7 +3261,7 @@ function xaBeWasmEmitBlk(b, bi, fx, mc, acc) {
   if ((tm === null)) {
     return cons(xaObjWasmUnreachable(head(r)), tail(r));
   } else {
-    return xaBeWasmLowerTerm(tm, bi, 0n, fx, tail(r), head(r));
+    return xaBeWasmLowerTerm(tm, bi, fx, tail(r), head(r));
   }
 }
 
@@ -3197,13 +3275,17 @@ function xaBeWasmEmitInsts(insts, i, n, bi, fx, mc, acc) {
   }
 }
 
-/** Emit all blocks in order, closing one structured block label after each. */
+/** Emit all blocks in order, closing a Wasm label only when the next block has one. */
 function xaBeWasmEmitBlks(blks, i, n, fx, mc, acc) {
   if ((i >= n)) {
     return cons(acc, mc);
   } else {
     const r = xaBeWasmEmitBlk(xaAirVBlkAt(blks, i), i, fx, mc, acc);
-    const a1 = ((i < al_wrap((n - 1n))) ? xaObjWasmEnd(head(r)) : head(r));
+    const close = (
+      al_bool((i < al_wrap((n - 1n)))) &&
+      al_bool((xaBeWasmLabelLevel(fx, i) < xaBeWasmLabelLevel(fx, al_wrap((i + 1n)))))
+    );
+    const a1 = (al_truthy(close) ? xaObjWasmEnd(head(r)) : head(r));
     return xaBeWasmEmitBlks(blks, al_wrap((i + 1n)), n, fx, tail(r), a1);
   }
 }
@@ -3214,15 +3296,6 @@ function xaBeWasmOpenBlocks(k, acc) {
     return acc;
   } else {
     return xaBeWasmOpenBlocks(al_wrap((k - 1n)), xaObjWasmBlock(64n, acc));
-  }
-}
-
-/** Ascending list 0..n-1. */
-function xaBeWasmIota(n, acc) {
-  if ((n <= 0n)) {
-    return acc;
-  } else {
-    return xaBeWasmIota(al_wrap((n - 1n)), cons(al_wrap((n - 1n)), acc));
   }
 }
 
@@ -3258,31 +3331,29 @@ function xaBeWasmAllocPro(nm, mc, acc) {
   }
 }
 
+/** Enter the loop's first block or the block selected by a previously taken backward edge. */
+function xaBeWasmEmitDispatch(fx, acc) {
+  const depths = fx.get("dispatch-depths");
+  if ((depths === null)) {
+    return acc;
+  } else {
+    const __th_1 = acc;
+    const __th_2 = xaObjWasmBlock(64n, __th_1);
+    const __th_3 = xaObjWasmLocalGet(fx.get("tpc"), __th_2);
+    const __th_4 = xaObjWasmBrTable(depths, 0n, __th_3);
+    return xaObjWasmEnd(__th_4);
+  }
+}
+
 /** Emit the whole function body (prologue + structured CFG), returning (body-rev . mc). */
 function xaBeWasmEmitBody(fn, fx, mc) {
   const blks = xaAirFnBlocks(fn);
-  const nb = fx.get("nb");
   const a0 = xaBeWasmPro(fx, mc, xaBeWasmAllocPro(xaAirFnName(fn), mc, null));
   const back = fx.get("back");
-  if ((nb === 1n)) {
-    const r = xaBeWasmEmitBlk(xaAirVBlkAt(blks, 0n), 0n, fx, mc, a0);
-    return cons(xaObjWasmUnreachable(head(r)), tail(r));
-  } else if (al_truthy(back)) {
-    const a1 = (() => {
-      const __th_1 = a0;
-      const __th_2 = xaObjWasmLoop(64n, __th_1);
-      const __th_3 = xaBeWasmOpenBlocks(nb, __th_2);
-      const __th_4 = xaObjWasmLocalGet(fx.get("tpc"), __th_3);
-      const __th_5 = xaObjWasmBrTable(xaBeWasmIota(nb, null), 0n, __th_4);
-      return xaObjWasmEnd(__th_5);
-    })();
-    const r = xaBeWasmEmitBlks(blks, 0n, nb, fx, mc, a1);
-    return cons(xaObjWasmUnreachable(xaObjWasmEnd(head(r))), tail(r));
-  } else {
-    const a1 = xaBeWasmOpenBlocks(al_wrap((nb - 1n)), a0);
-    const r = xaBeWasmEmitBlks(blks, 0n, nb, fx, mc, a1);
-    return cons(xaObjWasmUnreachable(head(r)), tail(r));
-  }
+  const a1 = xaBeWasmOpenBlocks(fx.get("nlabels"), (al_truthy(back) ? xaObjWasmLoop(64n, a0) : a0));
+  const r = xaBeWasmEmitBlks(blks, 0n, fx.get("nb"), fx, mc, xaBeWasmEmitDispatch(fx, a1));
+  const a2 = (al_truthy(back) ? xaObjWasmEnd(head(r)) : head(r));
+  return cons(xaObjWasmUnreachable(a2), tail(r));
 }
 
 /** Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. */

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 193 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 199 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2525,22 +2525,27 @@ def xa_be_wasm_data_pass2(ins, pos, amap, mc, acc):
         else:
             raise RuntimeError(("xa-be-wasm: unsupported data IR op " + str(op)))
 
-# Split a forward byte list into (offset bytes) segments, skipping zero runs of 64+ bytes.
-def xa_be_wasm_segments(bs, pos, cur, cur_start, zrun, acc):
+# Split zero-initialized memory into active segments without exceeding V8's 100,000-segment limit.
+def xa_be_wasm_segments(bs, pos):
+    return xa_be_wasm_segments_loop(bs, pos, None, 0, 0, 100000, None)
+
+# Skip zero runs of 16+ bytes while reserving one segment for the remaining payload.
+# Sixteen pays for the new offset/length header and avoids splitting common qword padding.
+def xa_be_wasm_segments_loop(bs, pos, cur, cur_start, zrun, remaining, acc):
     if (bs is None):
         return reverse((acc if (cur is None) else cons([cur_start, reverse(xa_be_wasm_drop_n(cur, zrun))], acc)))
     elif al_num_eq(head(bs), 0):
         if (cur is None):
-            return xa_be_wasm_segments(tail(bs), al_wrap((pos + 1)), None, cur_start, 0, acc)
-        elif (al_wrap((zrun + 1)) >= 64):
-            return xa_be_wasm_segments(tail(bs), al_wrap((pos + 1)), None, 0, 0, cons([cur_start, reverse(xa_be_wasm_drop_n(cur, zrun))], acc))
+            return xa_be_wasm_segments_loop(tail(bs), al_wrap((pos + 1)), None, cur_start, 0, remaining, acc)
+        elif ((remaining > 1) and (al_wrap((zrun + 1)) >= 16)):
+            return xa_be_wasm_segments_loop(tail(bs), al_wrap((pos + 1)), None, 0, 0, al_wrap((remaining - 1)), cons([cur_start, reverse(xa_be_wasm_drop_n(cur, zrun))], acc))
         else:
-            return xa_be_wasm_segments(tail(bs), al_wrap((pos + 1)), cons(0, cur), cur_start, al_wrap((zrun + 1)), acc)
+            return xa_be_wasm_segments_loop(tail(bs), al_wrap((pos + 1)), cons(0, cur), cur_start, al_wrap((zrun + 1)), remaining, acc)
     else:
         if (cur is None):
-            return xa_be_wasm_segments(tail(bs), al_wrap((pos + 1)), [head(bs)], pos, 0, acc)
+            return xa_be_wasm_segments_loop(tail(bs), al_wrap((pos + 1)), [head(bs)], pos, 0, remaining, acc)
         else:
-            return xa_be_wasm_segments(tail(bs), al_wrap((pos + 1)), cons(head(bs), cur), cur_start, 0, acc)
+            return xa_be_wasm_segments_loop(tail(bs), al_wrap((pos + 1)), cons(head(bs), cur), cur_start, 0, remaining, acc)
 
 # Drop the first n elements of a list.
 def xa_be_wasm_drop_n(xs, n):
@@ -2783,6 +2788,10 @@ def xa_be_wasm_gen_exports(exps, mc, acc):
     else:
         return xa_be_wasm_gen_exports(tail(exps), mc, cons(xa_be_wasm_gen_export(head(exps), mc), acc))
 
+# Keep the public export table for runtime lookup; Wasm has no native backtrace to symbolize.
+def xa_be_wasm_user_data(cmod):
+    return xa_norm_insts(xa_build_user_data_opts(cmod, None, None))
+
 # Runtime `.data` forms of a wasm32 module: the portable M4b runtime data plus the PAL-only globals (perm slab head,
 # library lifecycle state) that relocatable builds keep out of the static zero-libc table.
 def xa_be_wasm_rt_data(bclo_refs):
@@ -2931,7 +2940,7 @@ def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_
     thunk_base = al_wrap((tail(r5) + helpers_n))
     lbl2 = xa_be_wasm_rt_lbl_map(rt_lbl_map, map_keys(rt_lbl_map), xa_be_wasm_lbl_map(fn_lbl_map, map_keys(fn_lbl_map), map_put({}, "xa_init_program", "xa_init_program")))
     rtdata0 = xa_norm_insts(xa_be_wasm_rt_data(bclo_refs1))
-    dlbls = xa_be_wasm_data_lbls(xa_norm_insts(xa_build_user_data(cmod1)), xa_be_wasm_data_lbls(rtdata0, xa_be_wasm_data_lbls(xa_be_wasm_own_data(), {})))
+    dlbls = xa_be_wasm_data_lbls(xa_be_wasm_user_data(cmod1), xa_be_wasm_data_lbls(rtdata0, xa_be_wasm_data_lbls(xa_be_wasm_own_data(), {})))
     dlbls2 = (
         lambda __th_1:
             (
@@ -2973,7 +2982,7 @@ def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_
         else raise_err(("xa-be-wasm: " + (str(xa_list_len(helpers)) + " host helper exports, but helpers-n reserves " + str(helpers_n))))
     )
     cm3 = mc3.get("cmod")
-    udata = xa_norm_insts(xa_build_user_data(cm3))
+    udata = xa_be_wasm_user_data(cm3)
     rtdata = xa_norm_insts(xa_be_wasm_rt_data(bclo_refs1))
     data_all = xa_append_fast(rtdata, xa_append_fast(udata, xa_be_wasm_own_data()))
     base = xa_be_wasm_data_base()
@@ -2997,7 +3006,7 @@ def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_
     )(tail(p1))
     p2 = xa_be_wasm_data_pass2(data_all, base, amap, mc3, None)
     mc4 = tail(p2)
-    segs = xa_be_wasm_segments(reverse(head(p2)), base, None, 0, 0, None)
+    segs = xa_be_wasm_segments(reverse(head(p2)), base)
     thunks = xa_be_wasm_thunk_recs(mc4.get("thunk-ord"), mc4, None)
     all_recs = xa_append_fast(
         reverse(head(cu)),
@@ -3076,6 +3085,193 @@ def xa_be_wasm_iota_from(base, n, acc):
         return reverse(acc)
     else:
         return xa_be_wasm_iota_from(al_wrap((base + 1)), al_wrap((n - 1)), cons(base, acc))
+
+# AIR fixture for linear fallthrough, two arms to one block with different arguments, and compact loop dispatch.
+def xa_be_wasm_cfg_fixture():
+    return [
+        sym("air-module"),
+        sym("wasmcfg"),
+        [
+            sym("func"),
+            sym("forward"),
+            [[sym("flag"), sym("b1")], [sym("x"), sym("i64")], [sym("y"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [
+                sym("block"),
+                sym("entry"),
+                [[sym("flag"), sym("b1")], [sym("x"), sym("i64")], [sym("y"), sym("i64")]],
+                [sym("br"), sym("flag"), [sym("join"), sym("x"), sym("y")], [sym("join"), sym("y"), sym("x")]]
+            ],
+            [
+                sym("block"),
+                sym("join"),
+                [[sym("a"), sym("i64")], [sym("b"), sym("i64")]],
+                [sym("jump"), [sym("exit"), sym("a"), sym("b")]]
+            ],
+            [
+                sym("block"),
+                sym("exit"),
+                [[sym("c"), sym("i64")], [sym("d"), sym("i64")]],
+                [sym("="), [sym("r"), sym("i64")], [sym("l.sub"), sym("c"), sym("d")]],
+                [sym("ret"), sym("r")]
+            ]
+        ],
+        [
+            sym("func"),
+            sym("dispatch"),
+            [[sym("n"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), [sym("effects"), sym("div")], [sym("caps")]],
+            [
+                sym("block"),
+                sym("entry"),
+                [[sym("n"), sym("i64")]],
+                [sym("="), [sym("negative"), sym("b1")], [sym("l.lt"), sym("n"), [sym("i"), 0]]],
+                [sym("br"), sym("negative"), [sym("special"), sym("n")], [sym("prefix"), sym("n")]]
+            ],
+            [
+                sym("block"),
+                sym("prefix"),
+                [[sym("normal"), sym("i64")]],
+                [sym("jump"), [sym("head"), sym("normal"), [sym("i"), 7], [sym("i"), 3]]]
+            ],
+            [
+                sym("block"),
+                sym("special"),
+                [[sym("neg"), sym("i64")]],
+                [sym("jump"), [sym("head"), sym("neg"), [sym("i"), 9], [sym("i"), 3]]]
+            ],
+            [
+                sym("block"),
+                sym("head"),
+                [[sym("left"), sym("i64")], [sym("x"), sym("i64")], [sym("y"), sym("i64")]],
+                [sym("="), [sym("ready"), sym("b1")], [sym("l.le"), sym("left"), [sym("i"), 0]]],
+                [
+                    sym("br"),
+                    sym("ready"),
+                    [sym("exit"), sym("x"), sym("y")],
+                    [sym("dec"), sym("left"), sym("x"), sym("y")]
+                ]
+            ],
+            [
+                sym("block"),
+                sym("dec"),
+                [[sym("remain"), sym("i64")], [sym("a"), sym("i64")], [sym("b"), sym("i64")]],
+                [
+                    sym("switch"),
+                    sym("remain"),
+                    [[sym("i"), 1], [sym("one"), sym("a"), sym("b")]],
+                    [sym("default"), [sym("again"), sym("remain"), sym("a"), sym("b")]]
+                ]
+            ],
+            [
+                sym("block"),
+                sym("one"),
+                [[sym("u"), sym("i64")], [sym("v"), sym("i64")]],
+                [sym("jump"), [sym("exit"), sym("u"), sym("v")]]
+            ],
+            [
+                sym("block"),
+                sym("again"),
+                [[sym("k"), sym("i64")], [sym("p"), sym("i64")], [sym("q"), sym("i64")]],
+                [sym("="), [sym("less"), sym("i64")], [sym("l.sub"), sym("k"), [sym("i"), 1]]],
+                [sym("jump"), [sym("head"), sym("less"), sym("q"), sym("p")]]
+            ],
+            [
+                sym("block"),
+                sym("exit"),
+                [[sym("c"), sym("i64")], [sym("d"), sym("i64")]],
+                [sym("="), [sym("r"), sym("i64")], [sym("l.sub"), sym("c"), sym("d")]],
+                [sym("ret"), sym("r")]
+            ]
+        ],
+        [
+            sym("func"),
+            sym("entry_loop"),
+            [[sym("n"), sym("i64")], [sym("s"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), [sym("effects"), sym("div")], [sym("caps")]],
+            [
+                sym("block"),
+                sym("entry"),
+                [[sym("n"), sym("i64")], [sym("s"), sym("i64")]],
+                [sym("="), [sym("ready"), sym("b1")], [sym("l.le"), sym("n"), [sym("i"), 0]]],
+                [sym("br"), sym("ready"), [sym("exit"), sym("s")], [sym("step"), sym("n"), sym("s")]]
+            ],
+            [
+                sym("block"),
+                sym("step"),
+                [[sym("k"), sym("i64")], [sym("a"), sym("i64")]],
+                [sym("="), [sym("less"), sym("i64")], [sym("l.sub"), sym("k"), [sym("i"), 1]]],
+                [sym("="), [sym("sum"), sym("i64")], [sym("l.add"), sym("a"), sym("k")]],
+                [sym("jump"), [sym("entry"), sym("less"), sym("sum")]]
+            ],
+            [sym("block"), sym("exit"), [[sym("r"), sym("i64")]], [sym("ret"), sym("r")]]
+        ]
+    ]
+
+# Lower a verified nonallocating fixture and check how many structured labels and dispatch cases it needs.
+def xa_be_wasm_opt_fixture_fn(fn, type_i, expect_labels, expect_dispatch):
+    mc = map_put({}, "nogc", {})
+    fx = xa_be_wasm_mk_fx(fn, None, None, None, mc)
+    r = xa_be_wasm_emit_body(fn, fx, mc)
+    pv = xa_be_wasm_param_vts(xa_air_fn_params(fn), None)
+    pp = xa_obj_wasm_pp_body(reverse(head(r)), xa_list_len(pv), reverse(fx.get("ltypes")), [126], 0)
+    if (al_eq(fx.get("nlabels"), expect_labels) and
+        al_equal(fx.get("dispatch-depths"), expect_dispatch)):
+        return [type_i, nth(2, pp), xa_obj_wasm_pp_fix(nth(0, pp), {}, nth(3, pp), None)]
+    else:
+        raise RuntimeError(("wasm cfg fixture: incorrect label plan for " + xa_air_fn_name(fn)))
+
+# Check zero runs below and at the split threshold, plus direct execution of structured edges in the engine.
+def xa_be_wasm_opt_fixture_bytes():
+    parsed = xa_air_parse_mod(xa_be_wasm_cfg_fixture())
+    m = (raise_err(tail(parsed)) if al_truthy(xa_air_err_p(parsed)) else tail(parsed))
+    check = xa_air_verify_mod_opts(m, True)
+    fs = (
+        xa_air_mod_funcs(m)
+        if al_truthy(head(check))
+        else raise_err(xa_air_drv_join_errs(nth(1, check), ""))
+    )
+    short = cons(5, xa_be_wasm_repeat(0, 15, [9]))
+    data = [0, 0]
+    long = xa_append_fast(short, xa_be_wasm_repeat(0, 16, [7]))
+    bs = xa_append_fast(data, xa_append_fast(long, [0, 0, 0]))
+    segments = xa_be_wasm_segments(bs, 4096)
+    limited = xa_be_wasm_segments_loop(bs, 4096, None, 0, 0, 1, None)
+    if (not (al_equal(segments, [[4098, short], [4131, [7]]]) and al_equal(limited, [[4098, long]]))):
+        raise RuntimeError("wasm zero-run fixture: unexpected segment offsets, bytes or count")
+    else:
+        return xa_obj_wasm_emit(
+            [
+                cons(sym("types"), [[[127, 126, 126], [126]], [[126], [126]], [[126, 126], [126]]]),
+                cons(
+                    sym("funcs"),
+                    [
+                        xa_be_wasm_opt_fixture_fn(nth(0, fs), 0, 0, None),
+                        xa_be_wasm_opt_fixture_fn(nth(1, fs), 1, 5, [0, 2]),
+                        xa_be_wasm_opt_fixture_fn(nth(2, fs), 2, 1, None)
+                    ]
+                ),
+                cons(sym("memory"), [1, 1]),
+                cons(sym("datas"), segments),
+                cons(sym("globals"), xa_be_wasm_globals(61440, 0, 0)),
+                cons(
+                    sym("exports"),
+                    [["forward", 0, 0], ["dispatch", 0, 1], ["entry_loop", 0, 2], ["memory", 2, 0]]
+                )
+            ]
+        )
+
+# Write the optimizer fixture from the test driver, which validates and runs it in a Wasm engine.
+# !caps: (!io !fs)
+def xa_be_wasm_opt_selftest_cli():
+    av = xa_obj_cli_after_dd(sys_argv())
+    xa_obj_write_file(head(av), xa_be_wasm_opt_fixture_bytes())
+    return 0
 
 # Global declarations (indices match xa-be-wasm-g-*).
 def xa_be_wasm_globals(memlim, ffi_base, ffi_limit):
