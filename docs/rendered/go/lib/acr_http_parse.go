@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 90 fns, 2 structs | 21 effectful]
+// [Alien pure view (go) | 93 fns, 2 structs | 21 effectful]
 package acr_http_parse
 
 // Alien semantics helpers used below
@@ -135,7 +135,7 @@ func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
 
 // module acr_http_parse
 
-// export: tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-parse-headers, http-read-exact-body, http-read-chunked
+// export: tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
 
 // import acr_net as net
 
@@ -754,11 +754,11 @@ func mergeDupsLoop[V any](acc0 map[string]V, dups map[string][]string, keys []st
 
 // Parses header lines from raw[pos..n) into a map keyed by interned lowercase names, joining repeated
 // fields as merge-dups-loop does (repeats are buffered newest-first in dups so joining stays linear).
-// Strict mode (requests) returns nil on obs-fold, a missing colon, a non-token name (including
-// whitespace before the colon), a control byte in a value, or duplicate Host; lenient mode
-// (client responses) skips lines without a colon and trims whitespace around names.
+// Enforces strict RFC 9112 5.1 syntax for both requests and responses (rejecting obs-fold, missing colons,
+// non-token names including whitespace before ':', and CTL bytes in values); reject-dup-host additionally
+// rejects duplicate Host fields on requests.
 // local
-func parseHeadersLoop(raw string, pos int64, n int64, acc map[string]string, dups map[string][]string, ndups int64, strict bool) *map[string]string {
+func parseHeadersLoop(raw string, pos int64, n int64, acc map[string]string, dups map[string][]string, ndups int64, rejectDupHost bool) *map[string]string {
 	if (pos >= n) {
 		if (ndups == 0) {
 			return acc
@@ -770,44 +770,35 @@ func parseHeadersLoop(raw string, pos int64, n int64, acc map[string]string, dup
 		eol := func() any { if (crlf >= 0) { return crlf }; return n }()
 		nextPos := func() any { if (crlf >= 0) { return alWrap((crlf + 2)) }; return n }()
 		if (eol == pos) {
-			return parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, strict)
+			return parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, rejectDupHost)
 		} else {
 			colon := bytesFindByte(raw, pos, 58)
-			if (alTruthy(strict) &&
-				((colon < 0) ||
-					(colon >= eol) ||
-					(!(alTruthy(tokenRangeP(raw, pos, colon)))) ||
-					(!(alTruthy(noCtlLoop(raw, alWrap((colon + 1)), eol)))))) {
+			if ((colon < 0) ||
+				(colon >= eol) ||
+				(!(alTruthy(tokenRangeP(raw, pos, colon)))) ||
+				(!(alTruthy(noCtlLoop(raw, alWrap((colon + 1)), eol))))) {
 				return nil
-			} else if ((colon < 0) || (colon >= eol)) {
-				return parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, strict)
 			} else {
-				klo := func() any { if alTruthy(strict) { return pos }; return trimLeftIdx(raw, pos, colon) }()
-				khi := func() any { if alTruthy(strict) { return colon }; return trimRightIdx(raw, klo, colon) }()
-				if (khi <= klo) {
-					return parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, strict)
-				} else {
-					k := internHeaderName(raw, klo, khi)
-					vlo := trimLeftIdx(raw, alWrap((colon + 1)), eol)
-					vhi := trimRightIdx(raw, vlo, eol)
-					v := func() any { if (vlo < vhi) { return alSub(raw, vlo, vhi) }; return "" }()
-					if alHas(acc, k) {
-						if (alTruthy(strict) && alEqual(k, "host")) {
-							return nil
-						} else {
-							return parseHeadersLoop(
-								raw,
-								nextPos,
-								n,
-								acc,
-								alPut(dups, k, alCons(v, func() any { if alHas(dups, k) { return alGet(dups, k) }; return nil }())),
-								alWrap((ndups + 1)),
-								strict,
-							)
-						}
+				k := internHeaderName(raw, pos, colon)
+				vlo := trimLeftIdx(raw, alWrap((colon + 1)), eol)
+				vhi := trimRightIdx(raw, vlo, eol)
+				v := func() any { if (vlo < vhi) { return alSub(raw, vlo, vhi) }; return "" }()
+				if alHas(acc, k) {
+					if (alTruthy(rejectDupHost) && alEqual(k, "host")) {
+						return nil
 					} else {
-						return parseHeadersLoop(raw, nextPos, n, alPut(acc, k, v), dups, ndups, strict)
+						return parseHeadersLoop(
+							raw,
+							nextPos,
+							n,
+							acc,
+							alPut(dups, k, alCons(v, func() any { if alHas(dups, k) { return alGet(dups, k) }; return nil }())),
+							alWrap((ndups + 1)),
+							rejectDupHost,
+						)
 					}
+				} else {
+					return parseHeadersLoop(raw, nextPos, n, alPut(acc, k, v), dups, ndups, rejectDupHost)
 				}
 			}
 		}
@@ -896,22 +887,40 @@ func parseRequestLineRange(raw string, start int64, n int64) ReqLine {
 	}
 }
 
-// Parses an HTTP/1.1 status line into #('ok version status reason) or #('err detail 0 "").
+// Returns t if s[lo..hi) is an exact 3-digit HTTP status code in 100..999.
+// local
+func statusCodeDigitsP(s string, lo int64, hi int64) bool {
+	return ((alWrap((hi - lo)) == 3) &&
+		alTruthy(func() any {
+			d0 := alAt(s, lo)
+			d1 := alAt(s, alWrap((lo + 1)))
+			d2 := alAt(s, alWrap((lo + 2)))
+			return ((d0 >= 49) && (d0 <= 57) && (d1 >= 48) && (d1 <= 57) && (d2 >= 48) && (d2 <= 57))
+		}()))
+}
+
+// Parses an HTTP/1.x status line strictly into #('ok version status reason) or #('err detail 0 "").
 func parseStatusLine(line string) StatusLine {
 	n := alLen(line)
 	sp1 := bytesFindByte(line, 0, 32)
-	if (sp1 <= 0) {
+	if ((sp1 <= 0) || (!(alTruthy(http1VersionRangeP(line, 0, sp1))))) {
 		return []any{alSym("err"), "bad status line", 0, ""}
 	} else {
-		version := alSub(line, 0, sp1)
 		sp2 := bytesFindByte(line, alWrap((sp1 + 1)), 32)
-		codeStr := func() any { if (sp2 >= 0) { return alSub(line, alWrap((sp1 + 1)), sp2) }; return alSub(line, alWrap((sp1 + 1)), n) }()
-		reason := func() any { if ((sp2 >= 0) && (alWrap((sp2 + 1)) < n)) { return alSub(line, alWrap((sp2 + 1)), n) }; return "" }()
-		code := parseNonnegInt(codeStr)
-		if ((code < 100) || (code > 999)) {
+		codeLo := alWrap((sp1 + 1))
+		codeHi := func() any { if (sp2 >= 0) { return sp2 }; return n }()
+		rlo := func() any { if (sp2 >= 0) { return alWrap((sp2 + 1)) }; return n }()
+		if ((!(alTruthy(statusCodeDigitsP(line, codeLo, codeHi)))) ||
+			(!(alTruthy(noCtlLoop(line, rlo, n))))) {
 			return []any{alSym("err"), "invalid status code", 0, ""}
 		} else {
-			return []any{alSym("ok"), version, code, reason}
+			code := alWrap((alWrap((alWrap((alAt(line, codeLo) - 48)) * 100)) + alWrap((alWrap((alWrap((alAt(line, alWrap((codeLo + 1))) - 48)) * 10)) + alWrap((alAt(line, alWrap((codeLo + 2))) - 48))))))
+			return []any{
+				alSym("ok"),
+				internVersion(line, 0, sp1),
+				code,
+				func() any { if (rlo < n) { return alSub(line, rlo, n) }; return "" }(),
+			}
 		}
 	}
 }
@@ -1248,9 +1257,22 @@ func readLineCrlf(fd int64, buf string, maxLine int64, timeoutMs int64, scanFrom
 	}
 }
 
+// Validates one non-empty chunked trailer line (RFC 9112 7.1.2): token name before ':',
+// no CTL bytes in value, and no forbidden framing/routing fields (Content-Length, Transfer-Encoding, Host).
+// local
+func trailerLineOkP(line string) bool {
+	n := alLen(line)
+	colon := bytesFindByte(line, 0, 58)
+	return ((colon > 0) &&
+		alTruthy(tokenRangeP(line, 0, colon)) &&
+		alTruthy(noCtlLoop(line, alWrap((colon + 1)), n)) &&
+		(!(alTruthy(eqCiSliceP(line, 0, colon, "content-length")))) &&
+		(!(alTruthy(eqCiSliceP(line, 0, colon, "transfer-encoding")))) &&
+		(!(alTruthy(eqCiSliceP(line, 0, colon, "host")))))
+}
+
 // Consumes trailing chunked headers until an empty CRLF line, returning #('ok "" rest-buf) or #('err detail "").
-// Trailer lines holding control bytes (a bare CR or LF line end) are rejected so the trailer section
-// cannot end at a different offset for a recipient that honors bare LF.
+// Rejects non-header, obs-fold, CTL-bearing, or forbidden framing trailer lines.
 // local
 // !caps: !io
 func consumeTrailers(fd int64, buf string, timeoutMs int64, maxLines int64) RdRes {
@@ -1265,7 +1287,7 @@ func consumeTrailers(fd int64, buf string, timeoutMs int64, maxLines int64) RdRe
 			rest := alAt(lr, 2)
 			if (alLen(line) == 0) {
 				return []any{alSym("ok"), "", rest}
-			} else if (!(alTruthy(noCtlLoop(line, 0, alLen(line))))) {
+			} else if (!alTruthy(trailerLineOkP(line))) {
 				return []any{alSym("err"), "invalid trailer line", ""}
 			} else {
 				return consumeTrailers(fd, rest, timeoutMs, alWrap((maxLines - 1)))
@@ -1326,19 +1348,21 @@ func readChunkedLoop(fd int64, buf string, maxBody int64, timeoutMs int64, total
 	}
 }
 
-// Reads all remaining bytes from fd until clean EOF, bounded by max-body.
+// Reads all remaining bytes from fd until clean EOF, allowing up to max-body bytes inclusively.
 // !caps: !io
 func readUntilEofLoop(fd int64, maxBody int64, timeoutMs int64, total int64, chunks []string) RdRes {
-	if (total >= maxBody) {
+	if (total > maxBody) {
 		return []any{alSym("err"), "body too large", ""}
 	} else {
 		rem := alWrap((maxBody - total))
-		ask := func() any { if (rem < 16384) { return rem }; return 16384 }()
+		ask := func() any { if (rem < 16383) { return alWrap((rem + 1)) }; return 16384 }()
 		chunk := net.acrTcpReadOpt(fd, ask, timeoutMs)
 		if (chunk == nil) {
 			return []any{alSym("err"), "timeout reading body", ""}
 		} else if (alLen(chunk) == 0) {
 			return []any{alSym("ok"), bytesConcat(reverse(chunks)), ""}
+		} else if (alLen(chunk) > rem) {
+			return []any{alSym("err"), "body too large", ""}
 		} else {
 			return readUntilEofLoop(fd, maxBody, timeoutMs, alWrap((total + alLen(chunk))), alCons(chunk, chunks))
 		}
@@ -1508,7 +1532,7 @@ func tlsConsumeTrailers(conn tls.Tlsconnection, buf string, timeoutMs int64, max
 			_ = rest
 			if (alLen(line) == 0) {
 				return TlsBufOk{Conn: c1, Data: "", Rest: rest}
-			} else if (!(alTruthy(noCtlLoop(line, 0, alLen(line))))) {
+			} else if (!alTruthy(trailerLineOkP(line))) {
 				return TlsBufErr{Conn: c1, Detail: "invalid trailer line"}
 			} else {
 				return tlsConsumeTrailers(c1, rest, timeoutMs, alWrap((maxLines - 1)))
@@ -1634,10 +1658,10 @@ func tlsReadChunkedLoop(conn tls.Tlsconnection, buf string, maxBody int64, timeo
 	panic("non-exhaustive")
 }
 
-// Reads all remaining TLS application data until authenticated close_notify EOF, bounded by max-body.
+// Reads all remaining TLS application data until authenticated close_notify EOF, allowing up to max-body bytes inclusively.
 // !caps: !io
 func tlsReadUntilEofLoop(conn tls.Tlsconnection, maxBody int64, timeoutMs int64, total int64, chunks []string) TlsBufRes {
-	if (total >= maxBody) {
+	if (total > maxBody) {
 		return TlsBufTooLarge{Conn: conn, Detail: "body too large"}
 	} else {
 		rd := tlsReadChunk(conn, timeoutMs)
@@ -1648,7 +1672,7 @@ func tlsReadUntilEofLoop(conn tls.Tlsconnection, maxBody int64, timeoutMs int64,
 		} else {
 			c1 := alHead(rd)
 			d1 := alTail(rd)
-			if (alWrap((total + alLen(d1))) > maxBody) {
+			if (alLen(d1) > alWrap((maxBody - total))) {
 				return TlsBufTooLarge{Conn: c1, Detail: "body too large"}
 			} else {
 				return tlsReadUntilEofLoop(c1, maxBody, timeoutMs, alWrap((total + alLen(d1))), alCons(d1, chunks))
@@ -1776,7 +1800,12 @@ func httpShouldKeepAliveP(version string, headers map[string]string) bool {
 	return shouldKeepAliveP(version, headers)
 }
 
-// Parses the response header fields of raw[pos..n) in lenient (client) mode, returning nil when parsing fails.
+// True when an HTTP head block has no NUL byte and no bare CR or bare LF (exported head-framing-ok-p).
+func httpHeadFramingOkP(blk string) bool {
+	return headFramingOkP(blk)
+}
+
+// Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers.
 func httpParseHeaders(raw string, pos int64, n int64) *map[string]string {
 	return parseHeadersLoop(raw, pos, n, map[any]any{}, map[any]any{}, 0, nil)
 }

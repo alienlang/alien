@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 90 fns, 2 structs | 21 effectful]
+% [Alien pure view (erlang) | 93 fns, 2 structs | 21 effectful]
 -module(acr_http_parse).
--export([int_to_hex/1, starts_with_p/2, format_status_line/1, wire_atom_p/1, parse_status_line/1, read_header_block/5, read_until_eof_loop/5, tls_read_header_block/5, tls_read_exact_body/4, tls_read_chunked_loop/6, tls_read_until_eof_loop/5, sanitize_hdr_str/1, format_headers_tracked/9, http_ascii_lower/1, http_trim_ows/1, http_parse_nonneg_int/1, http_eq_ci_slice_p/4, http_token_range_p/3, http_header_has_token_ci_p/2, http_should_keep_alive_p/2, http_parse_headers/3, http_read_exact_body/4, http_read_chunked/4, read_http_request/4, tls_read_http_request/3]).
+-export([int_to_hex/1, starts_with_p/2, format_status_line/1, wire_atom_p/1, parse_status_line/1, read_header_block/5, read_until_eof_loop/5, tls_read_header_block/5, tls_read_exact_body/4, tls_read_chunked_loop/6, tls_read_until_eof_loop/5, sanitize_hdr_str/1, format_headers_tracked/9, http_ascii_lower/1, http_trim_ows/1, http_parse_nonneg_int/1, http_eq_ci_slice_p/4, http_token_range_p/3, http_header_has_token_ci_p/2, http_should_keep_alive_p/2, http_head_framing_ok_p/1, http_parse_headers/3, http_read_exact_body/4, http_read_chunked/4, read_http_request/4, tls_read_http_request/3]).
 -export_type([rdres/0, reqline/0, statusline/0, hdrstate/0, tcpreq/1]).
 
 %% Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
@@ -562,12 +562,12 @@ merge_dups_loop(Acc0, Dups, Keys) ->
 
 %% Parses header lines from raw[pos..n) into a map keyed by interned lowercase names, joining repeated
 %% fields as merge-dups-loop does (repeats are buffered newest-first in dups so joining stays linear).
-%% Strict mode (requests) returns nil on obs-fold, a missing colon, a non-token name (including
-%% whitespace before the colon), a control byte in a value, or duplicate Host; lenient mode
-%% (client responses) skips lines without a colon and trims whitespace around names.
+%% Enforces strict RFC 9112 5.1 syntax for both requests and responses (rejecting obs-fold, missing colons,
+%% non-token names including whitespace before ':', and CTL bytes in values); reject-dup-host additionally
+%% rejects duplicate Host fields on requests.
 % local
 % -spec parse_headers_loop(string(), integer(), integer(), #{string() => string()}, #{string() => list(string())}, integer(), boolean()) -> #{string() => string()} | nil.
-parse_headers_loop(Raw, Pos, N, Acc, Dups, Ndups, Strict) ->
+parse_headers_loop(Raw, Pos, N, Acc, Dups, Ndups, RejectDupHost) ->
     case (Pos >= N) of
         true ->
             case (Ndups =:= 0) of
@@ -585,57 +585,42 @@ parse_headers_loop(Raw, Pos, N, Acc, Dups, Ndups, Strict) ->
                 false -> N
             end,
             case (Eol =:= Pos) of
-                true -> parse_headers_loop(Raw, NextPos, N, Acc, Dups, Ndups, Strict);
+                true -> parse_headers_loop(Raw, NextPos, N, Acc, Dups, Ndups, RejectDupHost);
                 false ->
                     Colon = bytes_find_byte(Raw, Pos, 58),
-                    case (al_truthy(Strict) andalso
-                        ((Colon < 0) orelse
-                            (Colon >= Eol) orelse
-                            (not al_truthy(token_range_p(Raw, Pos, Colon))) orelse
-                            (not al_truthy(no_ctl_loop(Raw, al_wrap((Colon + 1)), Eol))))) of
+                    case ((Colon < 0) orelse
+                        (Colon >= Eol) orelse
+                        (not al_truthy(token_range_p(Raw, Pos, Colon))) orelse
+                        (not al_truthy(no_ctl_loop(Raw, al_wrap((Colon + 1)), Eol)))) of
                         true -> nil;
-                        false -> case ((Colon < 0) orelse (Colon >= Eol)) of
-                            true -> parse_headers_loop(Raw, NextPos, N, Acc, Dups, Ndups, Strict);
-                            false -> Klo = case al_truthy(Strict) of
-                                true -> Pos;
-                                false -> trim_left_idx(Raw, Pos, Colon)
+                        false ->
+                            K = intern_header_name(Raw, Pos, Colon),
+                            Vlo = trim_left_idx(Raw, al_wrap((Colon + 1)), Eol),
+                            Vhi = trim_right_idx(Raw, Vlo, Eol),
+                            V = case (Vlo < Vhi) of
+                                true -> al_sub(Raw, Vlo, Vhi);
+                                false -> ""
                             end,
-                            Khi = case al_truthy(Strict) of
-                                true -> Colon;
-                                false -> trim_right_idx(Raw, Klo, Colon)
-                            end,
-                            case (Khi =< Klo) of
-                                true -> parse_headers_loop(Raw, NextPos, N, Acc, Dups, Ndups, Strict);
-                                false ->
-                                    K = intern_header_name(Raw, Klo, Khi),
-                                    Vlo = trim_left_idx(Raw, al_wrap((Colon + 1)), Eol),
-                                    Vhi = trim_right_idx(Raw, Vlo, Eol),
-                                    V = case (Vlo < Vhi) of
-                                        true -> al_sub(Raw, Vlo, Vhi);
-                                        false -> ""
-                                    end,
-                                    case maps:is_key(K, Acc) of
-                                        true ->
-                                            case (al_truthy(Strict) andalso (K =:= "host")) of
-                                                true -> nil;
-                                                false ->
-                                                    parse_headers_loop(
-                                                        Raw,
-                                                        NextPos,
-                                                        N,
-                                                        Acc,
-                                                        al_put(Dups, K, al_cons(V, case maps:is_key(K, Dups) of
-                                                            true -> maps:get(K, Dups, nil);
-                                                            false -> nil
-                                                        end)),
-                                                        al_wrap((Ndups + 1)),
-                                                        Strict
-                                                    )
-                                            end;
-                                        false -> parse_headers_loop(Raw, NextPos, N, al_put(Acc, K, V), Dups, Ndups, Strict)
-                                    end
+                            case maps:is_key(K, Acc) of
+                                true ->
+                                    case (al_truthy(RejectDupHost) andalso (K =:= "host")) of
+                                        true -> nil;
+                                        false ->
+                                            parse_headers_loop(
+                                                Raw,
+                                                NextPos,
+                                                N,
+                                                Acc,
+                                                al_put(Dups, K, al_cons(V, case maps:is_key(K, Dups) of
+                                                    true -> maps:get(K, Dups, nil);
+                                                    false -> nil
+                                                end)),
+                                                al_wrap((Ndups + 1)),
+                                                RejectDupHost
+                                            )
+                                    end;
+                                false -> parse_headers_loop(Raw, NextPos, N, al_put(Acc, K, V), Dups, Ndups, RejectDupHost)
                             end
-                        end
                     end
             end
     end.
@@ -741,28 +726,58 @@ parse_request_line_range(Raw, Start, N) ->
             end
     end.
 
-%% Parses an HTTP/1.1 status line into #('ok version status reason) or #('err detail 0 "").
+%% Returns t if s[lo..hi) is an exact 3-digit HTTP status code in 100..999.
+% local
+% -spec status_code_digits_p(string(), integer(), integer()) -> boolean().
+status_code_digits_p(S, Lo, Hi) ->
+    case (al_wrap((Hi - Lo)) =:= 3) of
+        true ->
+            begin
+                D0 = al_at(S, Lo),
+                D1 = al_at(S, al_wrap((Lo + 1))),
+                D2 = al_at(S, al_wrap((Lo + 2))),
+                ((D0 >= 49) andalso
+                    (D0 =< 57) andalso
+                    (D1 >= 48) andalso
+                    (D1 =< 57) andalso
+                    (D2 >= 48) andalso
+                    (D2 =< 57))
+            end;
+        false -> nil
+    end.
+
+%% Parses an HTTP/1.x status line strictly into #('ok version status reason) or #('err detail 0 "").
 % -spec parse_status_line(string()) -> statusline().
 parse_status_line(Line) ->
     N = al_len(Line),
     Sp1 = bytes_find_byte(Line, 0, 32),
-    case (Sp1 =< 0) of
+    case ((Sp1 =< 0) orelse (not al_truthy(http1_version_range_p(Line, 0, Sp1)))) of
         true -> al_vec([err, "bad status line", 0, ""]);
         false ->
-            Version = al_sub(Line, 0, Sp1),
             Sp2 = bytes_find_byte(Line, al_wrap((Sp1 + 1)), 32),
-            CodeStr = case (Sp2 >= 0) of
-                true -> al_sub(Line, al_wrap((Sp1 + 1)), Sp2);
-                false -> al_sub(Line, al_wrap((Sp1 + 1)), N)
+            CodeLo = al_wrap((Sp1 + 1)),
+            CodeHi = case (Sp2 >= 0) of
+                true -> Sp2;
+                false -> N
             end,
-            Reason = case ((Sp2 >= 0) andalso (al_wrap((Sp2 + 1)) < N)) of
-                true -> al_sub(Line, al_wrap((Sp2 + 1)), N);
-                false -> ""
+            Rlo = case (Sp2 >= 0) of
+                true -> al_wrap((Sp2 + 1));
+                false -> N
             end,
-            Code = parse_nonneg_int(CodeStr),
-            case ((Code < 100) orelse (Code > 999)) of
+            case ((not al_truthy(status_code_digits_p(Line, CodeLo, CodeHi))) orelse
+                (not al_truthy(no_ctl_loop(Line, Rlo, N)))) of
                 true -> al_vec([err, "invalid status code", 0, ""]);
-                false -> al_vec([ok, Version, Code, Reason])
+                false ->
+                    Code = al_wrap((al_wrap((al_wrap((al_at(Line, CodeLo) - 48)) * 100)) + al_wrap((al_wrap((al_wrap((al_at(Line, al_wrap((CodeLo + 1))) - 48)) * 10)) + al_wrap((al_at(Line, al_wrap((CodeLo + 2))) - 48)))))),
+                    al_vec([
+                        ok,
+                        intern_version(Line, 0, Sp1),
+                        Code,
+                        case (Rlo < N) of
+                            true -> al_sub(Line, Rlo, N);
+                            false -> ""
+                        end
+                    ])
             end
     end.
 
@@ -1175,9 +1190,31 @@ read_line_crlf(Fd, Buf, MaxLine, TimeoutMs, ScanFrom) ->
             end
     end.
 
+%% Validates one non-empty chunked trailer line (RFC 9112 7.1.2): token name before ':',
+%% no CTL bytes in value, and no forbidden framing/routing fields (Content-Length, Transfer-Encoding, Host).
+% local
+% -spec trailer_line_ok_p(string()) -> boolean().
+trailer_line_ok_p(Line) ->
+    N = al_len(Line),
+    Colon = bytes_find_byte(Line, 0, 58),
+    case (Colon > 0) of
+        true ->
+            case al_truthy(token_range_p(Line, 0, Colon)) of
+                true ->
+                    case al_truthy(no_ctl_loop(Line, al_wrap((Colon + 1)), N)) of
+                        true ->
+                            ((not al_truthy(eq_ci_slice_p(Line, 0, Colon, "content-length"))) andalso
+                                (not al_truthy(eq_ci_slice_p(Line, 0, Colon, "transfer-encoding"))) andalso
+                                (not al_truthy(eq_ci_slice_p(Line, 0, Colon, "host"))));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Consumes trailing chunked headers until an empty CRLF line, returning #('ok "" rest-buf) or #('err detail "").
-%% Trailer lines holding control bytes (a bare CR or LF line end) are rejected so the trailer section
-%% cannot end at a different offset for a recipient that honors bare LF.
+%% Rejects non-header, obs-fold, CTL-bearing, or forbidden framing trailer lines.
 % local
 % !caps: !io
 % -spec consume_trailers(integer(), string(), integer(), integer()) -> rdres().
@@ -1193,7 +1230,7 @@ consume_trailers(Fd, Buf, TimeoutMs, MaxLines) ->
                     Rest = al_at(Lr, 2),
                     case (al_len(Line) =:= 0) of
                         true -> al_vec([ok, "", Rest]);
-                        false -> case (not al_truthy(no_ctl_loop(Line, 0, al_len(Line)))) of
+                        false -> case (not al_truthy(trailer_line_ok_p(Line))) of
                             true -> al_vec([err, "invalid trailer line", ""]);
                             false -> consume_trailers(Fd, Rest, TimeoutMs, al_wrap((MaxLines - 1)))
                         end
@@ -1254,16 +1291,16 @@ read_chunked_loop(Fd, Buf, MaxBody, TimeoutMs, Total, Parts) ->
             end
     end.
 
-%% Reads all remaining bytes from fd until clean EOF, bounded by max-body.
+%% Reads all remaining bytes from fd until clean EOF, allowing up to max-body bytes inclusively.
 % !caps: !io
 % -spec read_until_eof_loop(integer(), integer(), integer(), integer(), list(string())) -> rdres().
 read_until_eof_loop(Fd, MaxBody, TimeoutMs, Total, Chunks) ->
-    case (Total >= MaxBody) of
+    case (Total > MaxBody) of
         true -> al_vec([err, "body too large", ""]);
         false ->
             Rem = al_wrap((MaxBody - Total)),
-            Ask = case (Rem < 16384) of
-                true -> Rem;
+            Ask = case (Rem < 16383) of
+                true -> al_wrap((Rem + 1));
                 false -> 16384
             end,
             Chunk = acr_net:acr_tcp_read_opt(Fd, Ask, TimeoutMs),
@@ -1271,13 +1308,16 @@ read_until_eof_loop(Fd, MaxBody, TimeoutMs, Total, Chunks) ->
                 true -> al_vec([err, "timeout reading body", ""]);
                 false -> case (al_len(Chunk) =:= 0) of
                     true -> al_vec([ok, bytes_concat(lists:reverse(Chunks)), ""]);
-                    false -> read_until_eof_loop(
-                        Fd,
-                        MaxBody,
-                        TimeoutMs,
-                        al_wrap((Total + al_len(Chunk))),
-                        al_cons(Chunk, Chunks)
-                    )
+                    false -> case (al_len(Chunk) > Rem) of
+                        true -> al_vec([err, "body too large", ""]);
+                        false -> read_until_eof_loop(
+                            Fd,
+                            MaxBody,
+                            TimeoutMs,
+                            al_wrap((Total + al_len(Chunk))),
+                            al_cons(Chunk, Chunks)
+                        )
+                    end
                 end
             end
     end.
@@ -1446,7 +1486,7 @@ tls_consume_trailers(Conn, Buf, TimeoutMs, MaxLines) ->
                 {tlsbuftoolarge, C1_1, Msg_1} -> {tlsbuftoolarge, C1_1, Msg_1};
                 {tlsbufok, C1_2, Line, Rest} -> case (al_len(Line) =:= 0) of
                     true -> {tlsbufok, C1_2, "", Rest};
-                    false -> case (not al_truthy(no_ctl_loop(Line, 0, al_len(Line)))) of
+                    false -> case (not al_truthy(trailer_line_ok_p(Line))) of
                         true -> {tlsbuferr, C1_2, "invalid trailer line"};
                         false -> tls_consume_trailers(C1_2, Rest, TimeoutMs, al_wrap((MaxLines - 1)))
                     end
@@ -1506,11 +1546,11 @@ tls_read_chunked_loop(Conn, Buf, MaxBody, TimeoutMs, Total, Parts) ->
         _ -> nil
     end.
 
-%% Reads all remaining TLS application data until authenticated close_notify EOF, bounded by max-body.
+%% Reads all remaining TLS application data until authenticated close_notify EOF, allowing up to max-body bytes inclusively.
 % !caps: !io
 % -spec tls_read_until_eof_loop(acr_tls:tlsconnection(), integer(), integer(), integer(), list(string())) -> tlsbufres().
 tls_read_until_eof_loop(Conn, MaxBody, TimeoutMs, Total, Chunks) ->
-    case (Total >= MaxBody) of
+    case (Total > MaxBody) of
         true -> {tlsbuftoolarge, Conn, "body too large"};
         false ->
             Rd = tls_read_chunk(Conn, TimeoutMs),
@@ -1520,7 +1560,7 @@ tls_read_until_eof_loop(Conn, MaxBody, TimeoutMs, Total, Chunks) ->
                     true -> {tlsbufok, al_car(Rd), bytes_concat(lists:reverse(Chunks)), ""};
                     false -> C1 = al_car(Rd),
                     D1 = al_cdr(Rd),
-                    case (al_wrap((Total + al_len(D1))) > MaxBody) of
+                    case (al_len(D1) > al_wrap((MaxBody - Total))) of
                         true -> {tlsbuftoolarge, C1, "body too large"};
                         false -> tls_read_until_eof_loop(C1, MaxBody, TimeoutMs, al_wrap((Total + al_len(D1))), al_cons(D1, Chunks))
                     end
@@ -1656,7 +1696,12 @@ http_header_has_token_ci_p(Val, TargetLower) ->
 http_should_keep_alive_p(Version, Headers) ->
     should_keep_alive_p(Version, Headers).
 
-%% Parses the response header fields of raw[pos..n) in lenient (client) mode, returning nil when parsing fails.
+%% True when an HTTP head block has no NUL byte and no bare CR or bare LF (exported head-framing-ok-p).
+% -spec http_head_framing_ok_p(string()) -> boolean().
+http_head_framing_ok_p(Blk) ->
+    head_framing_ok_p(Blk).
+
+%% Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers.
 % -spec http_parse_headers(string(), integer(), integer()) -> #{string() => string()} | nil.
 http_parse_headers(Raw, Pos, N) ->
     parse_headers_loop(Raw, Pos, N, #{}, #{}, 0, nil).
