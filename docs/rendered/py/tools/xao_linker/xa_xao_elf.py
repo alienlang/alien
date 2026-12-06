@@ -1473,7 +1473,7 @@ def xal_collect_top_syms(init_syms, sym_va, acc):
 # Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off
 def xal_p1_text(iobjs: list[XalIdxobjpair], cur_off: int, sym_va: XalIntmap, toffs_map: XalIdxintmap, init_syms_rev: XalStrlist, rt_rev: list[XalIdxobjpair], nonrt_rev: list[XalIdxobjpair], is_a64: bool, ven_counts) -> list[Any]:
     if (iobjs is None):
-        pad = xal_align_pad(cur_off, 16)
+        pad = xal_align_pad(cur_off, 32)
         init_off = al_wrap((cur_off + pad))
         base_init_syms = reverse(init_syms_rev)
         top_syms = xal_collect_top_syms(base_init_syms, sym_va, None)
@@ -1547,7 +1547,7 @@ def xal_p1_text(iobjs: list[XalIdxobjpair], cur_off: int, sym_va: XalIntmap, tof
                 0
             ]
         else:
-            pad = xal_align_pad(cur_off, 16)
+            pad = xal_align_pad(cur_off, 32)
             obj_off = al_wrap((cur_off + pad))
             sym_va2, err = xal_reg_defs(tdefs, al_wrap((4194304 + obj_off)), tlen, [obj_id, "TEXT_DEF"], sym_va)
             if al_truthy(err):
@@ -1565,7 +1565,7 @@ def xal_p1_text(iobjs: list[XalIdxobjpair], cur_off: int, sym_va: XalIntmap, tof
                 n_nrt = (nonrt_rev if al_truthy(is_rt) else cons(pair, nonrt_rev))
                 return xal_p1_text(tail(iobjs), al_wrap((obj_off + al_wrap((tlen + vbytes)))), sym_va2, map_put(toffs_map, idx, obj_off), n_inits, n_rt, n_nrt, is_a64, ven_counts)
 
-# Start Pass 1a .text layout immediately after the 176-byte ELF64 header and two program headers.
+# Start Pass 1a .text layout after the 176-byte ELF64 header and two program headers (first object aligns up to 192 = 0x4000c0).
 def xal_p1_text_start(iobjs: list[XalIdxobjpair], is_a64: bool, ven_counts) -> list[Any]:
     return xal_p1_text(iobjs, 176, {}, {}, None, None, None, is_a64, ven_counts)
 

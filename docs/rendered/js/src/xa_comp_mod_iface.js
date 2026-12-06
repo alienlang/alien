@@ -3142,10 +3142,11 @@ function xaCheckEncSizesLoop(insts, pos, codeend, tbl, idx) {
 /** Self-check that relaxation size predictions match exact emitted machine-code sizes for an IR sequence. */
 function xaCheckEncSizes(codeinsts) {
   const ninsts = xaNormInsts(codeinsts);
-  const rel = xaRelaxCodeChunk(ninsts, 176n, 4194304n, null);
+  const codeoff = xaElfCodeOff();
+  const rel = xaRelaxCodeChunk(ninsts, codeoff, 4194304n, null);
   const codeend = head(rel);
   const tbl1 = nth(1n, rel);
   const rcode = nth(2n, rel);
-  return xaCheckEncSizesLoop(rcode, 176n, codeend, tbl1, 0n);
+  return xaCheckEncSizesLoop(rcode, codeoff, codeend, tbl1, 0n);
 }
 

@@ -563,7 +563,21 @@ def xa_be_x64_emit_alu_gpr(rr_op, ri_op, dst_xloc, op_a0, op_b0, dty, loc_map, v
         if (not (ri_op is None))
         else None
     )
-    if (al_num_eq(rr_op, 24) and
+    if (al_num_eq(rr_op, 26) and
+        al_truthy(xa_be_x64_w64_p(dty)) and
+        al_eq(xa_air_v_op_tag(op_b), sym("imm-i")) and
+        al_equal(xa_air_v_op_arg1(op_b), 4294967295)):
+        r_d = (dg if (dg >= 0) else 11)
+        if (ag >= 0):
+            __th_1 = st
+            __th_2 = xa_be_x64_emit([56, r_d, ag], __th_1)
+            return xa_be_x64_store_gpr(dst_xloc, r_d, __th_2)
+        else:
+            __th_1 = st
+            __th_2 = xa_be_x64_load_op_gpr(op_a, r_d, loc_map, vmap, fr, None, data_map, __th_1)
+            __th_3 = xa_be_x64_emit([56, r_d, r_d], __th_2)
+            return xa_be_x64_store_gpr(dst_xloc, r_d, __th_3)
+    elif (al_num_eq(rr_op, 24) and
         al_eq(xa_air_v_op_tag(op_a), sym("imm-i")) and
         al_equal(xa_air_v_op_arg1(op_a), 0) and
         al_truthy(b_var_p)):

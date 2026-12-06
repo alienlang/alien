@@ -665,176 +665,196 @@ xa_be_x64_emit_alu_gpr(RrOp, RiOp, DstXloc, OpA0, OpB0, Dty, LocMap, Vmap, Fr, D
             end;
         false -> nil
     end,
-    case ((RrOp =:= 24) andalso
-        (xa_air_v_op_tag(OpA) =:= 'imm-i') andalso
-        (xa_air_v_op_arg1(OpA) =:= 0) andalso
-        al_truthy(BVarP)) of
+    case ((RrOp =:= 26) andalso
+        al_truthy(xa_be_x64_w64_p(Dty)) andalso
+        (xa_air_v_op_tag(OpB) =:= 'imm-i') andalso
+        (xa_air_v_op_arg1(OpB) =:= 4294967295)) of
         true -> RD = case (Dg >= 0) of
             true -> Dg;
             false -> 11
         end,
-        _Th1 = St,
-        _Th2 = xa_be_x64_load_op_gpr(OpB, RD, LocMap, Vmap, Fr, nil, DataMap, _Th1),
-        _Th3 = xa_be_x64_emit([61, RD], _Th2),
-        _Th4 = xa_be_x64_wrap_reg_width(RD, Dty, true, _Th3),
-        xa_be_x64_store_gpr(DstXloc, RD, _Th4);
-        false -> case al_truthy(BImmOk) of
+        case (Ag >= 0) of
+            true ->
+                _Th1 = St,
+                _Th2 = xa_be_x64_emit([56, RD, Ag], _Th1),
+                xa_be_x64_store_gpr(DstXloc, RD, _Th2);
+            false ->
+                _Th1_1 = St,
+                _Th2_1 = xa_be_x64_load_op_gpr(OpA, RD, LocMap, Vmap, Fr, nil, DataMap, _Th1_1),
+                _Th3 = xa_be_x64_emit([56, RD, RD], _Th2_1),
+                xa_be_x64_store_gpr(DstXloc, RD, _Th3)
+        end;
+        false -> case ((RrOp =:= 24) andalso
+            (xa_air_v_op_tag(OpA) =:= 'imm-i') andalso
+            (xa_air_v_op_arg1(OpA) =:= 0) andalso
+            al_truthy(BVarP)) of
             true -> RD_1 = case (Dg >= 0) of
                 true -> Dg;
                 false -> 11
             end,
-            Imm = xa_air_v_op_arg1(OpB),
-            W64P = xa_be_x64_w64_p(Dty),
-            MulSc = case ((RiOp =:= 77) andalso (Ag >= 0) andalso (not ((Ag band 7) =:= 4))) of
-                true -> xa_be_x64_mul_lea_sc(Imm);
-                false -> 0
-            end,
-            MulSh = case (RiOp =:= 77) of
-                true -> xa_be_x64_pow2_shift(Imm);
-                false -> -1
-            end,
-            St1 = case (al_truthy(W64P) andalso
-                (Imm =:= 0) andalso
-                ((RiOp =:= 11) orelse (RiOp =:= 12) orelse (RiOp =:= 32) orelse (RiOp =:= 33))) of
-                true -> xa_be_x64_load_op_gpr(OpA, RD_1, LocMap, Vmap, Fr, nil, DataMap, St);
-                false -> case (al_truthy(W64P) andalso
-                    (((RiOp =:= 31) andalso (Imm =:= -1)) orelse ((RiOp =:= 77) andalso (Imm =:= 1)))) of
-                    true -> xa_be_x64_load_op_gpr(OpA, RD_1, LocMap, Vmap, Fr, nil, DataMap, St);
-                    false -> case ((Imm =:= 0) andalso ((RiOp =:= 77) orelse (RiOp =:= 31))) of
-                        true -> xa_be_x64_emit([4, RD_1, 0], St);
-                        false -> case ((RiOp =:= 77) andalso
-                            (Imm =:= 2) andalso
-                            (Ag >= 0) andalso
-                            (not (RD_1 =:= Ag)) andalso
-                            (not ((Ag band 7) =:= 4))) of
-                            true -> xa_be_x64_emit([148, RD_1, Ag, Ag, 0, 0], St);
-                            false -> case ((RiOp =:= 77) andalso (MulSh > 0) andalso (MulSh < 64)) of
-                                true -> _Th1_1 = St,
-                                _Th2_1 = xa_be_x64_load_op_gpr(OpA, RD_1, LocMap, Vmap, Fr, nil, DataMap, _Th1_1),
-                                xa_be_x64_emit([34, RD_1, MulSh], _Th2_1);
-                                false -> case (MulSc > 0) of
-                                    true -> xa_be_x64_emit([148, RD_1, Ag, Ag, MulSc, 0], St);
-                                    false -> case ((RiOp =:= 11) andalso (Ag >= 0) andalso (not (RD_1 =:= Ag))) of
-                                        true -> xa_be_x64_emit([14, RD_1, Ag, Imm], St);
-                                        false -> case ((RiOp =:= 12) andalso
-                                            (Ag >= 0) andalso
-                                            (not (RD_1 =:= Ag)) andalso
-                                            al_truthy(xa_be_x64_i32_fits((0 - Imm)))) of
-                                            true -> xa_be_x64_emit([14, RD_1, Ag, (0 - Imm)], St);
-                                            false -> _Th1_2 = St,
-                                            _Th2_2 = xa_be_x64_load_op_gpr(OpA, RD_1, LocMap, Vmap, Fr, nil, DataMap, _Th1_2),
-                                            xa_be_x64_emit(
-                                                case (RiOp =:= 77) of
-                                                    true -> [77, RD_1, RD_1, Imm];
-                                                    false -> [RiOp, RD_1, Imm]
-                                                end,
-                                                _Th2_2
-                                            )
+            _Th1_2 = St,
+            _Th2_2 = xa_be_x64_load_op_gpr(OpB, RD_1, LocMap, Vmap, Fr, nil, DataMap, _Th1_2),
+            _Th3_1 = xa_be_x64_emit([61, RD_1], _Th2_2),
+            _Th4 = xa_be_x64_wrap_reg_width(RD_1, Dty, true, _Th3_1),
+            xa_be_x64_store_gpr(DstXloc, RD_1, _Th4);
+            false -> case al_truthy(BImmOk) of
+                true -> RD_2 = case (Dg >= 0) of
+                    true -> Dg;
+                    false -> 11
+                end,
+                Imm = xa_air_v_op_arg1(OpB),
+                W64P = xa_be_x64_w64_p(Dty),
+                MulSc = case ((RiOp =:= 77) andalso (Ag >= 0) andalso (not ((Ag band 7) =:= 4))) of
+                    true -> xa_be_x64_mul_lea_sc(Imm);
+                    false -> 0
+                end,
+                MulSh = case (RiOp =:= 77) of
+                    true -> xa_be_x64_pow2_shift(Imm);
+                    false -> -1
+                end,
+                St1 = case (al_truthy(W64P) andalso
+                    (Imm =:= 0) andalso
+                    ((RiOp =:= 11) orelse (RiOp =:= 12) orelse (RiOp =:= 32) orelse (RiOp =:= 33))) of
+                    true -> xa_be_x64_load_op_gpr(OpA, RD_2, LocMap, Vmap, Fr, nil, DataMap, St);
+                    false -> case (al_truthy(W64P) andalso
+                        (((RiOp =:= 31) andalso (Imm =:= -1)) orelse ((RiOp =:= 77) andalso (Imm =:= 1)))) of
+                        true -> xa_be_x64_load_op_gpr(OpA, RD_2, LocMap, Vmap, Fr, nil, DataMap, St);
+                        false -> case ((Imm =:= 0) andalso ((RiOp =:= 77) orelse (RiOp =:= 31))) of
+                            true -> xa_be_x64_emit([4, RD_2, 0], St);
+                            false -> case ((RiOp =:= 77) andalso
+                                (Imm =:= 2) andalso
+                                (Ag >= 0) andalso
+                                (not (RD_2 =:= Ag)) andalso
+                                (not ((Ag band 7) =:= 4))) of
+                                true -> xa_be_x64_emit([148, RD_2, Ag, Ag, 0, 0], St);
+                                false -> case ((RiOp =:= 77) andalso (MulSh > 0) andalso (MulSh < 64)) of
+                                    true -> _Th1_3 = St,
+                                    _Th2_3 = xa_be_x64_load_op_gpr(OpA, RD_2, LocMap, Vmap, Fr, nil, DataMap, _Th1_3),
+                                    xa_be_x64_emit([34, RD_2, MulSh], _Th2_3);
+                                    false -> case (MulSc > 0) of
+                                        true -> xa_be_x64_emit([148, RD_2, Ag, Ag, MulSc, 0], St);
+                                        false -> case ((RiOp =:= 11) andalso (Ag >= 0) andalso (not (RD_2 =:= Ag))) of
+                                            true -> xa_be_x64_emit([14, RD_2, Ag, Imm], St);
+                                            false -> case ((RiOp =:= 12) andalso
+                                                (Ag >= 0) andalso
+                                                (not (RD_2 =:= Ag)) andalso
+                                                al_truthy(xa_be_x64_i32_fits((0 - Imm)))) of
+                                                true -> xa_be_x64_emit([14, RD_2, Ag, (0 - Imm)], St);
+                                                false -> _Th1_4 = St,
+                                                _Th2_4 = xa_be_x64_load_op_gpr(OpA, RD_2, LocMap, Vmap, Fr, nil, DataMap, _Th1_4),
+                                                xa_be_x64_emit(
+                                                    case (RiOp =:= 77) of
+                                                        true -> [77, RD_2, RD_2, Imm];
+                                                        false -> [RiOp, RD_2, Imm]
+                                                    end,
+                                                    _Th2_4
+                                                )
+                                            end
                                         end
                                     end
                                 end
                             end
                         end
                     end
-                end
-            end,
-            _Th1_3 = St1,
-            _Th2_3 = xa_be_x64_wrap_reg_width(RD_1, Dty, true, _Th1_3),
-            xa_be_x64_store_gpr(DstXloc, RD_1, _Th2_3);
-            false -> case (Dg >= 0) of
-                true -> AddSwap = ((Bg band 7) =:= 4),
-                AddBase = case al_truthy(AddSwap) of
-                    true -> Bg;
-                    false -> Ag
                 end,
-                AddIdx = case al_truthy(AddSwap) of
-                    true -> Ag;
-                    false -> Bg
-                end,
-                CanLea3 = ((RrOp =:= 23) andalso
-                    (Ag >= 0) andalso
-                    (Bg >= 0) andalso
-                    (not (Dg =:= Ag)) andalso
-                    (not ((AddIdx band 7) =:= 4))),
-                case al_truthy(CanLea3) of
-                    true -> _Th1_4 = St,
-                    _Th2_4 = xa_be_x64_emit([148, Dg, AddBase, AddIdx, 0, 0], _Th1_4),
-                    xa_be_x64_wrap_reg_width(Dg, Dty, true, _Th2_4);
-                    false -> case (al_truthy(CommP) andalso (Bg =:= Dg) andalso (not (Ag =:= Dg))) of
-                        true -> St1_1 = case (Ag >= 0) of
-                            true -> St;
-                            false -> xa_be_x64_load_op_gpr(OpA, 11, LocMap, Vmap, Fr, nil, DataMap, St)
-                        end,
-                        _Th1_5 = St1_1,
-                        _Th2_5 = xa_be_x64_emit(
-                            [
-                                RrOp,
-                                Dg,
-                                case (Ag >= 0) of
-                                    true -> Ag;
-                                    false -> 11
-                                end
-                            ],
-                            _Th1_5
-                        ),
-                        xa_be_x64_wrap_reg_width(Dg, Dty, true, _Th2_5);
-                        false -> case ((Bg =:= Dg) andalso (not (AXloc =:= BXloc))) of
-                            true -> _Th1_6 = St,
-                            _Th2_6 = xa_be_x64_emit([1, 11, Bg], _Th1_6),
-                            _Th3_1 = xa_be_x64_load_op_gpr(OpA, Dg, LocMap, Vmap, Fr, nil, DataMap, _Th2_6),
-                            _Th4_1 = xa_be_x64_emit([RrOp, Dg, 11], _Th3_1),
-                            xa_be_x64_wrap_reg_width(Dg, Dty, true, _Th4_1);
-                            false -> St1_2 = xa_be_x64_load_op_gpr(OpA, Dg, LocMap, Vmap, Fr, nil, DataMap, St),
-                            case (Bg >= 0) of
-                                true ->
-                                    _Th1_7 = St1_2,
-                                    _Th2_7 = xa_be_x64_emit([RrOp, Dg, Bg], _Th1_7),
-                                    xa_be_x64_wrap_reg_width(Dg, Dty, true, _Th2_7);
-                                false ->
-                                    _Th1_8 = St1_2,
-                                    _Th2_8 = xa_be_x64_load_op_gpr(OpB, 11, LocMap, Vmap, Fr, nil, DataMap, _Th1_8),
-                                    _Th3_2 = xa_be_x64_emit([RrOp, Dg, 11], _Th2_8),
-                                    xa_be_x64_wrap_reg_width(Dg, Dty, true, _Th3_2)
-                            end
-                        end
-                    end
-                end;
-                false -> case (Bg >= 0) of
-                    true -> AddSwap_1 = ((Bg band 7) =:= 4),
-                    AddBase_1 = case al_truthy(AddSwap_1) of
+                _Th1_5 = St1,
+                _Th2_5 = xa_be_x64_wrap_reg_width(RD_2, Dty, true, _Th1_5),
+                xa_be_x64_store_gpr(DstXloc, RD_2, _Th2_5);
+                false -> case (Dg >= 0) of
+                    true -> AddSwap = ((Bg band 7) =:= 4),
+                    AddBase = case al_truthy(AddSwap) of
                         true -> Bg;
                         false -> Ag
                     end,
-                    AddIdx_1 = case al_truthy(AddSwap_1) of
+                    AddIdx = case al_truthy(AddSwap) of
                         true -> Ag;
                         false -> Bg
                     end,
-                    CanLea3_1 = ((RrOp =:= 23) andalso (Ag >= 0) andalso (not ((AddIdx_1 band 7) =:= 4))),
-                    St1_3 = case al_truthy(CanLea3_1) of
-                        true -> xa_be_x64_emit([148, 11, AddBase_1, AddIdx_1, 0, 0], St);
-                        false ->
-                            _Th1_9 = St,
-                            _Th2_9 = xa_be_x64_load_op_gpr(OpA, 11, LocMap, Vmap, Fr, nil, DataMap, _Th1_9),
-                            xa_be_x64_emit([RrOp, 11, Bg], _Th2_9)
-                    end,
-                    _Th1_10 = St1_3,
-                    _Th2_10 = xa_be_x64_wrap_reg_width(11, Dty, true, _Th1_10),
-                    xa_be_x64_store_gpr(DstXloc, 11, _Th2_10);
-                    false -> T0 = xa_be_x64_pick_gpr_temp(
-                        case (Ag >= 0) of
-                            true -> [Ag];
-                            false -> nil
+                    CanLea3 = ((RrOp =:= 23) andalso
+                        (Ag >= 0) andalso
+                        (Bg >= 0) andalso
+                        (not (Dg =:= Ag)) andalso
+                        (not ((AddIdx band 7) =:= 4))),
+                    case al_truthy(CanLea3) of
+                        true -> _Th1_6 = St,
+                        _Th2_6 = xa_be_x64_emit([148, Dg, AddBase, AddIdx, 0, 0], _Th1_6),
+                        xa_be_x64_wrap_reg_width(Dg, Dty, true, _Th2_6);
+                        false -> case (al_truthy(CommP) andalso (Bg =:= Dg) andalso (not (Ag =:= Dg))) of
+                            true -> St1_1 = case (Ag >= 0) of
+                                true -> St;
+                                false -> xa_be_x64_load_op_gpr(OpA, 11, LocMap, Vmap, Fr, nil, DataMap, St)
+                            end,
+                            _Th1_7 = St1_1,
+                            _Th2_7 = xa_be_x64_emit(
+                                [
+                                    RrOp,
+                                    Dg,
+                                    case (Ag >= 0) of
+                                        true -> Ag;
+                                        false -> 11
+                                    end
+                                ],
+                                _Th1_7
+                            ),
+                            xa_be_x64_wrap_reg_width(Dg, Dty, true, _Th2_7);
+                            false -> case ((Bg =:= Dg) andalso (not (AXloc =:= BXloc))) of
+                                true -> _Th1_8 = St,
+                                _Th2_8 = xa_be_x64_emit([1, 11, Bg], _Th1_8),
+                                _Th3_2 = xa_be_x64_load_op_gpr(OpA, Dg, LocMap, Vmap, Fr, nil, DataMap, _Th2_8),
+                                _Th4_1 = xa_be_x64_emit([RrOp, Dg, 11], _Th3_2),
+                                xa_be_x64_wrap_reg_width(Dg, Dty, true, _Th4_1);
+                                false -> St1_2 = xa_be_x64_load_op_gpr(OpA, Dg, LocMap, Vmap, Fr, nil, DataMap, St),
+                                case (Bg >= 0) of
+                                    true ->
+                                        _Th1_9 = St1_2,
+                                        _Th2_9 = xa_be_x64_emit([RrOp, Dg, Bg], _Th1_9),
+                                        xa_be_x64_wrap_reg_width(Dg, Dty, true, _Th2_9);
+                                    false ->
+                                        _Th1_10 = St1_2,
+                                        _Th2_10 = xa_be_x64_load_op_gpr(OpB, 11, LocMap, Vmap, Fr, nil, DataMap, _Th1_10),
+                                        _Th3_3 = xa_be_x64_emit([RrOp, Dg, 11], _Th2_10),
+                                        xa_be_x64_wrap_reg_width(Dg, Dty, true, _Th3_3)
+                                end
+                            end
                         end
-                    ),
-                    Tmp0 = xa_be_x64_fr_tmp0(Fr),
-                    _Th1_11 = St,
-                    _Th2_11 = xa_be_x64_emit([3, 5, Tmp0, T0], _Th1_11),
-                    _Th3_3 = xa_be_x64_load_op_gpr(OpA, T0, LocMap, Vmap, Fr, nil, DataMap, _Th2_11),
-                    _Th4_2 = xa_be_x64_load_op_gpr(OpB, 11, LocMap, Vmap, Fr, nil, DataMap, _Th3_3),
-                    _Th5 = xa_be_x64_emit([RrOp, T0, 11], _Th4_2),
-                    _Th6 = xa_be_x64_wrap_reg_width(T0, Dty, true, _Th5),
-                    _Th7 = xa_be_x64_store_gpr(DstXloc, T0, _Th6),
-                    xa_be_x64_emit([2, T0, 5, Tmp0], _Th7)
+                    end;
+                    false -> case (Bg >= 0) of
+                        true -> AddSwap_1 = ((Bg band 7) =:= 4),
+                        AddBase_1 = case al_truthy(AddSwap_1) of
+                            true -> Bg;
+                            false -> Ag
+                        end,
+                        AddIdx_1 = case al_truthy(AddSwap_1) of
+                            true -> Ag;
+                            false -> Bg
+                        end,
+                        CanLea3_1 = ((RrOp =:= 23) andalso (Ag >= 0) andalso (not ((AddIdx_1 band 7) =:= 4))),
+                        St1_3 = case al_truthy(CanLea3_1) of
+                            true -> xa_be_x64_emit([148, 11, AddBase_1, AddIdx_1, 0, 0], St);
+                            false ->
+                                _Th1_11 = St,
+                                _Th2_11 = xa_be_x64_load_op_gpr(OpA, 11, LocMap, Vmap, Fr, nil, DataMap, _Th1_11),
+                                xa_be_x64_emit([RrOp, 11, Bg], _Th2_11)
+                        end,
+                        _Th1_12 = St1_3,
+                        _Th2_12 = xa_be_x64_wrap_reg_width(11, Dty, true, _Th1_12),
+                        xa_be_x64_store_gpr(DstXloc, 11, _Th2_12);
+                        false -> T0 = xa_be_x64_pick_gpr_temp(
+                            case (Ag >= 0) of
+                                true -> [Ag];
+                                false -> nil
+                            end
+                        ),
+                        Tmp0 = xa_be_x64_fr_tmp0(Fr),
+                        _Th1_13 = St,
+                        _Th2_13 = xa_be_x64_emit([3, 5, Tmp0, T0], _Th1_13),
+                        _Th3_4 = xa_be_x64_load_op_gpr(OpA, T0, LocMap, Vmap, Fr, nil, DataMap, _Th2_13),
+                        _Th4_2 = xa_be_x64_load_op_gpr(OpB, 11, LocMap, Vmap, Fr, nil, DataMap, _Th3_4),
+                        _Th5 = xa_be_x64_emit([RrOp, T0, 11], _Th4_2),
+                        _Th6 = xa_be_x64_wrap_reg_width(T0, Dty, true, _Th5),
+                        _Th7 = xa_be_x64_store_gpr(DstXloc, T0, _Th6),
+                        xa_be_x64_emit([2, T0, 5, Tmp0], _Th7)
+                    end
                 end
             end
         end

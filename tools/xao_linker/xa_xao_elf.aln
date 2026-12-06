@@ -1104,7 +1104,7 @@
 ;;; Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off
 (def xal-p1-text ((iobjs (list xal-IdxObjPair)) (cur-off i64) (sym-va xal-IntMap) (toffs-map xal-IdxIntMap) (init-syms-rev xal-StrList) (rt-rev (list xal-IdxObjPair)) (nonrt-rev (list xal-IdxObjPair)) (is-a64 bool) ven-counts) -> vec
   (if (null iobjs)
-    (let* ((pad (xal-align-pad cur-off 16))
+    (let* ((pad (xal-align-pad cur-off 32))
            (init-off (fx+ cur-off pad))
            (base-init-syms (reverse init-syms-rev))
            (top-syms (xal-collect-top-syms base-init-syms sym-va nil))
@@ -1143,7 +1143,7 @@
         ((and is-a64 (fx> (fx+ tlen vbytes) 134217724))
          (vec nil nil 0 0 nil nil nil (cat "Object " obj-id ": AArch64 .text + veneers exceeds 134217724 bytes") 0))
         (t
-         (let* ((pad (xal-align-pad cur-off 16))
+         (let* ((pad (xal-align-pad cur-off 32))
                 (obj-off (fx+ cur-off pad)))
            (bind (sym-va2 err) (xal-reg-defs tdefs (fx+ 4194304 obj-off) tlen (vec obj-id "TEXT_DEF") sym-va)
              (if err
@@ -1164,7 +1164,7 @@
                    is-a64
                    ven-counts))))))))))
 
-;; Start Pass 1a .text layout immediately after the 176-byte ELF64 header and two program headers.
+;; Start Pass 1a .text layout after the 176-byte ELF64 header and two program headers (first object aligns up to 192 = 0x4000c0).
 (def xal-p1-text-start ((iobjs (list xal-IdxObjPair)) (is-a64 bool) ven-counts) -> vec
   (xal-p1-text iobjs 176 (map) (map) nil nil nil is-a64 ven-counts))
 

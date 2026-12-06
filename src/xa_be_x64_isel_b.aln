@@ -2730,10 +2730,14 @@
              (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
                     (src-op (if has-ty (nth 1 args) (car args)))
                     (r-d (if (fx>= (xa-be-x64-op-gpr-id d0-xloc) 0) (xa-be-x64-op-gpr-id d0-xloc) 11)))
-               (->> st
-                 (xa-be-x64-load-op-gpr src-op r-d loc-map vmap fr nil data-map)
-                 (xa-be-x64-wrap-reg-width r-d (str d0-ty) t)
-                 (xa-be-x64-store-gpr d0-xloc r-d))))
+               (if (eq (xa-air-v-op-tag src-op) 'imm-i)
+                 (->> st
+                   (xa-be-x64-emit (list 4 r-d (xa-be-x64-fold-trunc-imm (xa-air-v-op-arg1 src-op) (str d0-ty))))
+                   (xa-be-x64-store-gpr d0-xloc r-d))
+                 (->> st
+                   (xa-be-x64-load-op-gpr src-op r-d loc-map vmap fr nil data-map)
+                   (xa-be-x64-wrap-reg-width r-d (str d0-ty) t)
+                   (xa-be-x64-store-gpr d0-xloc r-d)))))
             (t (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr))))
 )
 

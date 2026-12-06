@@ -3900,10 +3900,16 @@ function xaBeX64LowerInstOpLt(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, ds
     const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
     const srcOp = (al_truthy(hasTy) ? nth(1n, args) : head(args));
     const rD = ((xaBeX64OpGprId(d0Xloc) >= 0n) ? xaBeX64OpGprId(d0Xloc) : 11n);
-    const __th_1 = st;
-    const __th_2 = xaBeX64LoadOpGpr(srcOp, rD, locMap, vmap, fr, null, dataMap, __th_1);
-    const __th_3 = xaBeX64WrapRegWidth(rD, al_str(d0Ty), true, __th_2);
-    return xaBeX64StoreGpr(d0Xloc, rD, __th_3);
+    if (al_eq(xaAirVOpTag(srcOp), sym("imm-i"))) {
+      const __th_1 = st;
+      const __th_2 = xaBeX64Emit([4n, rD, xaBeX64FoldTruncImm(xaAirVOpArg1(srcOp), al_str(d0Ty))], __th_1);
+      return xaBeX64StoreGpr(d0Xloc, rD, __th_2);
+    } else {
+      const __th_1 = st;
+      const __th_2 = xaBeX64LoadOpGpr(srcOp, rD, locMap, vmap, fr, null, dataMap, __th_1);
+      const __th_3 = xaBeX64WrapRegWidth(rD, al_str(d0Ty), true, __th_2);
+      return xaBeX64StoreGpr(d0Xloc, rD, __th_3);
+    }
   } else {
     throw new Error(("Unsupported AIR-L instruction in xa_be_x64: " + opstr));
   }
