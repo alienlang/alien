@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 155 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 157 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_typ_mk_zeros/2, xa_typ_last_expr/1, xa_typ_join2/2, xa_typ_num_base_mono_p/1, xa_typ_num_res_mono/2, xa_typ_int_lit_type/1, xa_typ_quote_type/1, xa_typ_f64_push_tests/3, xa_typ_scalar_pred_target/1, xa_typ_f64_test_vars/5, xa_typ_pred_refine_one/2, xa_typ_f64_refine/2, xa_struct_match_test_pair/1, xa_typ_struct_match_always_true_p/3, xa_typ_f64_test_env/4, xa_typ_env_get/2, xa_typ_env_bind_params/3, xa_gtyp_f64_refine/3, xa_gtyp_struct_match_always_true_p/4, xa_gtyp_f64_test_env/5, xa_typ_env_shadow/2, xa_typ_scan_mset_loop/2, xa_typ_cond_catch_all_p/3, xa_typ_never_nil_p/1, xa_typ_never_nil_all_p/1, xa_typ_cond_local_never_nil_p/4, xa_typ_cond_exprs/5, xa_typ_case_exprs/3, xa_typ_st_field/3, xa_typ_vec_struct_spec/3, xa_typ_vec_adt_spec/3, xa_typ_nullary_adt_literal/3, xa_typ_vec_chk_step/7, xa_typ_eval_vec/5, xa_typ_stypes_rec/2, xa_typ_vecset_struct/6, xa_typ_body_is_raw_i64_ref_p/1, xa_typ_body_is_raw_i64_ctor_p/1, xa_typ_stypes_has_ri64_ref_p/3, xa_typ_stypes_has_ri64_ctor_p/3, xa_typ_fn_is_raw_i64_p/3, xa_typ_st_field_for/3, xa_typ_eval_fn_ret/3, xa_typ_eval_call/5, xa_typ_ann_num_name/2, xa_typ_ann_widen/2, xa_typ_eval_let/5, xa_typ_eval/4, xa_typ_cont/3, xa_typ_infer_val/3, xa_typ_merge_fp_flags/3, xa_typ_has_one_p/1, xa_typ_enrich_ptypes/3, xa_typ_flags_to_ptypes/2, xa_typ_sync_fix_loop/4, xa_typ_build_msets/3, xa_typ_infer_round/5, xa_typ_builtin_vec3_arg/3, xa_strbuf_update_p/2, xa_typ_builtin_arg_type/3, xa_typ_chk_push_seq/4, xa_typ_chk_let_bnds/5, xa_typ_chk_letstar_bnds/4, xa_typ_chk_test_only/4, xa_typ_chk_cond_cls/6, xa_typ_chk_case_cls/5, xa_typ_chk_push_all0/3, xa_typ_opt_defer_p/3, xa_typ_opt_like_p/1, xa_typ_chk_fn_args/5, xa_typ_non_num_p/1, xa_typ_non_num_all_p/1, xa_typ_non_pair_p/1, xa_typ_non_pair_all_p/1, xa_typ_unwrap_opt_str/1, xa_typ_null_else_env/3, xa_typ_pairp_env_loop/3, xa_typ_chk_bi_args/6, xa_typ_chk_ret/4, xa_typ_chk_call/7, xa_typ_chk_setq/5, xa_typ_chk_short_circuit/5, xa_typ_chk_loop/2, xa_gtyp_norm_base/1, xa_gtyp_int_lit_type/1, xa_gtyp_mk_opt_k/2, xa_gtyp_mk_opt/1, xa_gtyp_or_member_p/2, xa_gtyp_or_add/2, xa_gtyp_or_add_list/2, xa_gtyp_mk_or_fin/2, xa_gtyp_or_lim/0, xa_gtyp_mk_or/1, xa_gtyp_or_nil_ok_p/1, xa_gtyp_or_non_vec_p/1, xa_gtyp_no_len_p/1, xa_gtyp_or_non_len_p/1, xa_gtyp_or_non_idx_p/1, xa_gtyp_or_p/1, xa_gtyp_mk_fn/3, xa_gtyp_fn_eff/1, xa_gtyp_fmt_eff_items/3, xa_gtyp_fmt_eff_join/2, xa_gtyp_fmt_eff/1, xa_gtyp_eff_term/2, xa_gtyp_eff_var_mem_p/2, xa_gtyp_eff_add_uniq/2, xa_gtyp_subst_eff/2, xa_gtyp_subst_eff_loop/4, xa_gtyp_chk_eff_var_name/1, xa_gtyp_chk_eff_var_names/1, xa_gtyp_kind_err/4, xa_gtyp_chk_targ_kinds/3, xa_gtyp_sym_type/2, xa_gtyp_raw_eval/4, xa_gtyp_raw_cont/4, xa_gtyp_skolem_tmap/2, xa_gtyp_raw_list/4, xa_gtyp_bind_tmap/3, xa_gtyp_fresh_tmap_loop/4, xa_gtyp_variant_bottom/3, xa_gtyp_variant_tmap/3, xa_gtyp_fresh_from_list/3, xa_gtyp_uvs_from_tmap/3, xa_gtyp_uv_key/1, xa_gtyp_deref/2, xa_gtyp_size_lim/0, xa_gtyp_size_chk/2, xa_gtyp_work_lim/1, xa_gtyp_size_n/4, xa_gtyp_make_state/9, xa_gtyp_charge/3, xa_gtyp_resolve_eval/3, xa_gtyp_resolve_ev/4, xa_gtyp_resolve_cont/4, xa_gtyp_resolve_list/3, xa_gtyp_fmt_eval/3, xa_gtyp_fmt_eval_n/4, xa_gtyp_fmt_cont_n/4, xa_gtyp_occurs_p/3, xa_gtyp_occurs_n/4, xa_gtyp_push_pairs/3, xa_gtyp_gradual_compat_p/2, xa_gtyp_het_compat_str_p/2, xa_gtyp_het_compat_g_p/3, xa_gtyp_mk_het_list/2, xa_gtyp_het_distinct/4, xa_gtyp_het_closed_p/3, xa_gtyp_het_list_elems_p/1, xa_gtyp_or_elem_type_p/2, xa_gtyp_het_or_elem_p/3, xa_gtyp_het_list_join/3, xa_gtyp_het_elems/1, xa_gtyp_evars_subset_p/2, xa_gtyp_evars_has_euv_p/1]).
+-export([xa_typ_mk_zeros/2, xa_typ_last_expr/1, xa_typ_join2/2, xa_typ_num_base_mono_p/1, xa_typ_num_res_mono/2, xa_typ_int_lit_type/1, xa_typ_quote_type/1, xa_typ_f64_push_tests/3, xa_typ_scalar_pred_target/1, xa_typ_f64_test_vars/5, xa_typ_pred_refine_one/2, xa_typ_f64_refine/2, xa_struct_match_test_pair/1, xa_typ_struct_match_always_true_p/3, xa_typ_f64_test_env/4, xa_typ_env_get/2, xa_typ_env_bind_params/3, xa_gtyp_f64_refine/3, xa_gtyp_struct_match_always_true_p/4, xa_gtyp_f64_test_env/5, xa_typ_env_shadow/2, xa_typ_scan_mset_loop/2, xa_typ_cond_catch_all_p/3, xa_typ_never_nil_p/1, xa_typ_never_nil_all_p/1, xa_typ_cond_local_never_nil_p/4, xa_typ_cond_exprs/5, xa_typ_case_exprs/3, xa_typ_st_field/3, xa_typ_vec_struct_spec/3, xa_typ_vec_adt_spec/3, xa_typ_nullary_adt_literal/3, xa_typ_vec_chk_step/7, xa_typ_eval_vec/5, xa_typ_stypes_rec/2, xa_typ_vecset_struct/6, xa_typ_body_is_raw_i64_ref_p/1, xa_typ_body_is_raw_i64_ctor_p/1, xa_typ_stypes_has_ri64_ref_p/3, xa_typ_stypes_has_ri64_ctor_p/3, xa_typ_fn_is_raw_i64_p/3, xa_typ_st_field_for/3, xa_typ_eval_fn_ret/3, xa_typ_eval_call/5, xa_typ_ann_num_name/2, xa_typ_ann_widen/2, xa_typ_eval_let/5, xa_typ_eval/4, xa_typ_cont/3, xa_typ_infer_val/3, xa_typ_merge_fp_flags/3, xa_typ_has_one_p/1, xa_typ_enrich_ptypes/3, xa_typ_flags_to_ptypes/2, xa_typ_sync_fix_loop/4, xa_typ_build_msets/3, xa_typ_infer_round/5, xa_typ_builtin_vec3_arg/3, xa_strbuf_update_p/2, xa_typ_builtin_arg_type/3, xa_typ_chk_push_seq/4, xa_typ_chk_let_bnds/5, xa_typ_chk_letstar_bnds/4, xa_typ_chk_test_only/4, xa_typ_chk_cond_cls/6, xa_typ_chk_case_cls/5, xa_typ_chk_push_all0/3, xa_typ_opt_defer_p/3, xa_typ_opt_like_p/1, xa_typ_chk_fn_args/5, xa_typ_non_num_p/1, xa_typ_non_num_all_p/1, xa_typ_non_pair_p/1, xa_typ_non_pair_all_p/1, xa_typ_unwrap_opt_str/1, xa_typ_null_else_env/3, xa_typ_pairp_env_loop/3, xa_typ_chk_bi_args/6, xa_typ_chk_ret/4, xa_typ_chk_call/7, xa_typ_chk_setq/5, xa_typ_chk_short_circuit/5, xa_typ_chk_loop/2, xa_gtyp_norm_base/1, xa_gtyp_int_lit_type/1, xa_gtyp_mk_opt_k/2, xa_gtyp_mk_opt/1, xa_gtyp_or_member_p/2, xa_gtyp_or_add/2, xa_gtyp_or_add_list/2, xa_gtyp_mk_or_fin_k/3, xa_gtyp_mk_or_fin/2, xa_gtyp_or_lim/0, xa_gtyp_mk_or_k/2, xa_gtyp_mk_or/1, xa_gtyp_or_nil_ok_p/1, xa_gtyp_or_non_vec_p/1, xa_gtyp_no_len_p/1, xa_gtyp_or_non_len_p/1, xa_gtyp_or_non_idx_p/1, xa_gtyp_or_p/1, xa_gtyp_mk_fn/3, xa_gtyp_fn_eff/1, xa_gtyp_fmt_eff_items/3, xa_gtyp_fmt_eff_join/2, xa_gtyp_fmt_eff/1, xa_gtyp_eff_term/2, xa_gtyp_eff_var_mem_p/2, xa_gtyp_eff_add_uniq/2, xa_gtyp_subst_eff/2, xa_gtyp_subst_eff_loop/4, xa_gtyp_chk_eff_var_name/1, xa_gtyp_chk_eff_var_names/1, xa_gtyp_kind_err/4, xa_gtyp_chk_targ_kinds/3, xa_gtyp_sym_type/2, xa_gtyp_raw_eval/4, xa_gtyp_raw_cont/4, xa_gtyp_skolem_tmap/2, xa_gtyp_raw_list/4, xa_gtyp_bind_tmap/3, xa_gtyp_fresh_tmap_loop/4, xa_gtyp_variant_bottom/3, xa_gtyp_variant_tmap/3, xa_gtyp_fresh_from_list/3, xa_gtyp_uvs_from_tmap/3, xa_gtyp_uv_key/1, xa_gtyp_deref/2, xa_gtyp_size_lim/0, xa_gtyp_size_chk/2, xa_gtyp_work_lim/1, xa_gtyp_size_n/4, xa_gtyp_make_state/9, xa_gtyp_charge/3, xa_gtyp_resolve_eval/3, xa_gtyp_resolve_ev/4, xa_gtyp_resolve_cont/4, xa_gtyp_resolve_list/3, xa_gtyp_fmt_eval/3, xa_gtyp_fmt_eval_n/4, xa_gtyp_fmt_cont_n/4, xa_gtyp_occurs_p/3, xa_gtyp_occurs_n/4, xa_gtyp_push_pairs/3, xa_gtyp_gradual_compat_p/2, xa_gtyp_het_compat_str_p/2, xa_gtyp_het_compat_g_p/3, xa_gtyp_mk_het_list/2, xa_gtyp_het_distinct/4, xa_gtyp_het_closed_p/3, xa_gtyp_het_list_elems_p/1, xa_gtyp_or_elem_type_p/2, xa_gtyp_het_or_elem_p/3, xa_gtyp_het_list_join/3, xa_gtyp_het_elems/1, xa_gtyp_evars_subset_p/2, xa_gtyp_evars_has_euv_p/1]).
 
 %% Builds a list of `n` `0` (`any`) gradual-type tags.
 xa_typ_mk_zeros(N, Acc) ->
@@ -139,13 +139,13 @@ xa_typ_f64_test_vars(Stk, Env, Funs, Mset, Acc) ->
                     case ((al_truthy(Truth) andalso (Hn =:= "and")) orelse
                         ((Truth =:= nil orelse Truth =:= []) andalso (Hn =:= "or"))) of
                         true -> xa_typ_f64_test_vars(xa_typ_f64_push_tests(Args, Truth, Rem), Env, Funs, Mset, Acc);
-                        false -> case (al_truthy(Truth) andalso (not al_null(xa_sym_mono_eq_fact(Hn, Args, Env, Funs, Mset)))) of
+                        false -> case (not al_null(xa_sym_mono_eq_fact(Hn, Args, Env, Funs, Mset, Truth))) of
                             true -> xa_typ_f64_test_vars(
                                 Rem,
                                 Env,
                                 Funs,
                                 Mset,
-                                al_cons(xa_sym_mono_eq_fact(Hn, Args, Env, Funs, Mset), Acc)
+                                al_cons(xa_sym_mono_eq_fact(Hn, Args, Env, Funs, Mset, Truth), Acc)
                             );
                             false -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
                                 true -> Name = xa_bi_name(Hn),
@@ -195,14 +195,9 @@ xa_typ_f64_test_vars(Stk, Env, Funs, Mset, Acc) ->
 %% A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
 %% narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
 xa_typ_pred_refine_one(Tp, Tgt) ->
-    case al_truthy(xa_sym_lit_p(Tgt)) of
-        true -> case ((Tp =:= nil orelse Tp =:= []) orelse
-            (Tp =:= 0) orelse
-            (Tp =:= "sym") orelse
-            (Tp =:= "__err__")) of
-            true -> Tgt;
-            false -> Tp
-        end;
+    case (al_truthy(xa_sym_lit_p(Tgt)) orelse
+        ((is_list(Tgt) andalso Tgt =/= []) andalso (al_car(Tgt) =:= 'sym-not'))) of
+        true -> xa_sym_mono_refine(Tp, Tgt);
         false -> case (Tgt =:= "f64") of
             true -> case ((Tp =:= 1) orelse
                 (is_list(Tp) andalso
@@ -2820,8 +2815,9 @@ xa_gtyp_or_add_list(Ms, Acc) ->
         false -> xa_gtyp_or_add_list(al_cdr(Ms), xa_gtyp_or_add(al_car(Ms), Acc))
     end.
 
-%% Finalizes canonicalized union members into `T`, `("or" ms)`, or their nullable `("?" ...)` wrapper.
-xa_gtyp_mk_or_fin(Rs, Optp) ->
+%% Finalizes canonicalized union members into `T`, `("or" ms)` (or `("or" ms 'inf)` when `inf` is non-nil),
+%% or their nullable `("?" ...)` wrapper.
+xa_gtyp_mk_or_fin_k(Rs, Optp, Inf) ->
     case (Rs =:= nil orelse Rs =:= []) of
         true -> case al_truthy(Optp) of
             true -> "nil";
@@ -2832,7 +2828,10 @@ xa_gtyp_mk_or_fin(Rs, Optp) ->
                 true -> xa_gtyp_mk_opt(al_car(Rs));
                 false -> al_car(Rs)
             end;
-            false -> U = ["or", Rs],
+            false -> U = case al_truthy(Inf) of
+                true -> ["or", Rs, inf];
+                false -> ["or", Rs]
+            end,
             case al_truthy(Optp) of
                 true -> xa_gtyp_mk_opt(U);
                 false -> U
@@ -2840,14 +2839,18 @@ xa_gtyp_mk_or_fin(Rs, Optp) ->
         end
     end.
 
+%% Finalizes canonicalized declared union members into `T`, `("or" ms)`, or their nullable `("?" ...)` wrapper.
+xa_gtyp_mk_or_fin(Rs, Optp) ->
+    xa_gtyp_mk_or_fin_k(Rs, Optp, nil).
+
 %% Maximum member count of one canonical closed union; it bounds the member-by-member search the unifier
 %% runs for union subtyping.
 xa_gtyp_or_lim() ->
     32.
 
-%% Constructs the canonical closed-union type of `ms`: flattened, deduplicated, `any`-absorbing, with
-%% `"nil"` members hoisted into a surrounding `("?" ...)`.
-xa_gtyp_mk_or(Ms) ->
+%% Constructs the canonical closed-union type of `ms`, carrying the optional `'inf` provenance marker when
+%% `inf` is non-nil (for inferred branch joins and narrowed symbol unions).
+xa_gtyp_mk_or_k(Ms, Inf) ->
     Acc = xa_gtyp_or_add_list(Ms, [nil]),
     case (Acc =:= any) of
         true -> nil;
@@ -2855,9 +2858,14 @@ xa_gtyp_mk_or(Ms) ->
             Rs = lists:reverse(al_car(Acc)),
             case (xa_list_len(Rs) > xa_gtyp_or_lim()) of
                 true -> error("Type error: closed union exceeds the member type budget");
-                false -> xa_gtyp_mk_or_fin(Rs, al_cdr(Acc))
+                false -> xa_gtyp_mk_or_fin_k(Rs, al_cdr(Acc), Inf)
             end
     end.
+
+%% Constructs the canonical closed-union type of `ms`: flattened, deduplicated, `any`-absorbing, with
+%% `"nil"` members hoisted into a surrounding `("?" ...)`.
+xa_gtyp_mk_or(Ms) ->
+    xa_gtyp_mk_or_k(Ms, nil).
 
 %% Tests whether `nil` is a value of some member of a closed union (`"nil"`, `"bool"`, a `list` of any
 %% shape, or a nullable `(? T)` member), so `nil` may flow into `(or (list i64) str)` and `(or bool i64)`.
@@ -3665,7 +3673,12 @@ xa_gtyp_resolve_ev(Tp, Subst, Kstk, N) ->
                 xa_gtyp_resolve_ev(al_car(Ts), Subst, al_cons([5, nil, al_cdr(Ts), Expl], Kstk), (N + 1));
                 false -> case al_truthy(xa_gtyp_or_p(D)) of
                     true -> Ms = al_nth(1, D),
-                    xa_gtyp_resolve_ev(al_car(Ms), Subst, al_cons([9, nil, al_cdr(Ms)], Kstk), (N + 1));
+                    xa_gtyp_resolve_ev(
+                        al_car(Ms),
+                        Subst,
+                        al_cons([9, nil, al_cdr(Ms), xa_nth_safe(2, D)], Kstk),
+                        (N + 1)
+                    );
                     false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "?")) of
                         true -> xa_gtyp_resolve_ev(al_nth(1, D), Subst, al_cons([6, xa_nth_safe(2, D)], Kstk), (N + 1));
                         false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "fn")) of
@@ -3796,9 +3809,10 @@ xa_gtyp_resolve_cont(Val, Subst, Kstk, N) ->
                                             false -> case (Kind =:= 9) of
                                                 true -> Ndone_4 = al_cons(Val, al_nth(1, Fr)),
                                                 Todo_4 = al_nth(2, Fr),
+                                                Inf = al_nth(3, Fr),
                                                 case (Todo_4 =:= nil orelse Todo_4 =:= []) of
-                                                    true -> xa_gtyp_resolve_cont(xa_gtyp_mk_or(lists:reverse(Ndone_4)), Subst, Rem, N);
-                                                    false -> xa_gtyp_resolve_ev(al_car(Todo_4), Subst, al_cons([9, Ndone_4, al_cdr(Todo_4)], Rem), N)
+                                                    true -> xa_gtyp_resolve_cont(xa_gtyp_mk_or_k(lists:reverse(Ndone_4), Inf), Subst, Rem, N);
+                                                    false -> xa_gtyp_resolve_ev(al_car(Todo_4), Subst, al_cons([9, Ndone_4, al_cdr(Todo_4), Inf], Rem), N)
                                                 end;
                                                 false -> case (Kind =:= 10) of
                                                     true -> xa_gtyp_resolve_cont(

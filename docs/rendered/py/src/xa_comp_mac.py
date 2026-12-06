@@ -2633,9 +2633,10 @@ def xa_norm_opt_type_in(inner, stbl, isstypes, tpset, allow_alltp):
         else:
             return 0
 
-# Tests whether a normalized runtime type descriptor is the closed-union form `(or m1 m2 ...)`.
+# Tests whether a normalized runtime type descriptor is the closed-union form `(or m1 m2 ...)`
+# (or the flow-narrowed `(or-inf m1 m2 ...)` variant the mono pass builds on false branches).
 def xa_norm_or_desc_p(c):
-    return (pairp(c) and al_eq(head(c), sym("or")))
+    return (pairp(c) and (al_eq(head(c), sym("or")) or al_eq(head(c), sym("or-inf"))))
 
 # Tests whether a normalized runtime type descriptor carries no runtime information (`any`-like), so a
 # union containing it degrades to the unguarded `0` descriptor.
@@ -2851,9 +2852,9 @@ def xa_typ_name(typ):
     else:
         return "any"
 
-# Formats a compound runtime type descriptor (`(or m ...)`, `(opt . inner)`) for diagnostics.
+# Formats a compound runtime type descriptor (`(or m ...)`, `(or-inf m ...)`, `(opt . inner)`) for diagnostics.
 def xa_typ_desc_name(typ):
-    if al_eq(head(typ), sym("or")):
+    if (al_eq(head(typ), sym("or")) or al_eq(head(typ), sym("or-inf"))):
         return ("(or" + (xa_typ_name_join(tail(typ), "") + ")"))
     elif al_eq(head(typ), sym("opt")):
         return ("(? " + (xa_typ_name(tail(typ)) + ")"))
