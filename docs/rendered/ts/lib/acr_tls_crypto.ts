@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 81 fns, 2 structs | 0 effectful]
+// [Alien pure view (ts) | 90 fns, 2 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -75,8 +75,12 @@ import * as expDotcrypto_field25519 from "./exp/crypto_field25519";
 
 import * as expDotcrypto_scalar25519 from "./exp/crypto_scalar25519";
 
+import * as r from "./result";
+
+import * as x509c from "./exp/x509_crypto";
+
 export namespace acr_tls_crypto {
-  // export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+  // export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
   /** Accumulate differences in four lanes where possible; the trip count depends only on length. */
   // local
@@ -199,13 +203,83 @@ export namespace acr_tls_crypto {
     return zeroBytesRun(n);
   }
 
-  /** AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32. */
+  /**
+   * AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32
+   * (TLS_AES_256_GCM_SHA384 0x1302 and TLS_CHACHA20_POLY1305_SHA256 0x1303).
+   */
   export function tlsCipherKeyLen(cipher: bigint): bigint {
     if ((cipher === 4865n)) {
       return 16n;
     } else {
       return 32n;
     }
+  }
+
+  /** Hash.length of a suite's transcript hash and HKDF: 48 for TLS_AES_256_GCM_SHA384 (0x1302), else 32. */
+  export function tlsCipherHashLen(cipher: bigint): bigint {
+    if ((cipher === 4866n)) {
+      return 48n;
+    } else {
+      return 32n;
+    }
+  }
+
+  /** Hash msg with SHA-384 when hl is 48 and SHA-256 otherwise. */
+  export function tlsHash(hl: bigint, msg: string): string {
+    if ((hl === 48n)) {
+      return sha384Impl(msg);
+    } else {
+      return sha256(msg);
+    }
+  }
+
+  /** Transcript-Hash(msgs) under the negotiated suite's hash. */
+  export function tlsTh(cipher: bigint, msgs: string): string {
+    return tlsHash(tlsCipherHashLen(cipher), msgs);
+  }
+
+  /** HMAC with SHA-384 when hl is 48 and SHA-256 otherwise. */
+  export function tlsHmac(hl: bigint, key: string, msg: string): string {
+    if ((hl === 48n)) {
+      return hmacSha384Impl(key, msg);
+    } else {
+      return hmacSha256(key, msg);
+    }
+  }
+
+  /**
+   * Record protection key from a traffic secret. An AES-256-GCM key carries one trailing 0x02 suite byte
+   * (33 bytes), so record sealing and the RFC 8446 5.5 budget dispatch on key length alone:
+   * 16 AES-128-GCM, 32 ChaCha20-Poly1305, 33 AES-256-GCM.
+   */
+  export function tlsTrafficKey(cipher: bigint, secret: string): string {
+    const k = hkdfExpandLabelH(tlsCipherHashLen(cipher), secret, "key", "", tlsCipherKeyLen(cipher));
+    if ((cipher === 4866n)) {
+      return (k + bytesByte(2n));
+    } else {
+      return k;
+    }
+  }
+
+  /** Record protection IV (12 bytes) from a traffic secret under the suite's hash. */
+  export function tlsTrafficIv(cipher: bigint, secret: string): string {
+    return hkdfExpandLabelH(tlsCipherHashLen(cipher), secret, "iv", "", 12n);
+  }
+
+  /** Suite of a record key as tls-traffic-key builds it: 16 bytes 0x1301, 33 bytes 0x1302, else 0x1303. */
+  export function tlsKeyCipher(key: string): bigint {
+    if ((al_len(key) === 16n)) {
+      return 4865n;
+    } else if ((al_len(key) === 33n)) {
+      return 4866n;
+    } else {
+      return 4867n;
+    }
+  }
+
+  /** HKDF-Extract(salt, ikm) = HMAC-Hash(salt, ikm) with the hl-byte hash. */
+  export function hkdfExtractH(hl: bigint, salt: string, ikm: string): string {
+    return tlsHmac(hl, salt, ikm);
   }
 
   /** HKDF-Extract(salt, ikm) = HMAC-SHA256(salt, ikm). */
@@ -215,41 +289,57 @@ export namespace acr_tls_crypto {
 
   /** Derive HKDF blocks with a one-byte counter that terminates before it can wrap. */
   // local
-  function hkdfExpandLoop(prk: string, info: string, n: bigint, i: bigint, prev: string, acc: string): string {
+  function hkdfExpandLoop(hl: bigint, prk: string, info: string, n: bigint, i: bigint, prev: string, acc: string): string {
     if ((al_len(acc) >= n)) {
       return al_sub(acc, 0n, n);
     } else {
-      const block = hmacSha256(prk, (prev + info + bytesByte(i)));
-      return hkdfExpandLoop(prk, info, n, al_wrap((i + 1n)), block, (acc + block));
+      const block = tlsHmac(hl, prk, (prev + info + bytesByte(i)));
+      return hkdfExpandLoop(hl, prk, info, n, al_wrap((i + 1n)), block, (acc + block));
+    }
+  }
+
+  /** Expand up to 255 hash blocks as required by RFC 5869. */
+  // local
+  function hkdfExpandH(hl: bigint, prk: string, info: string, length: bigint): string {
+    if (((length < 0n) || (length > al_wrap((255n * hl))))) {
+      throw new Error("Invalid HKDF output length");
+    } else {
+      return hkdfExpandLoop(hl, prk, info, length, 1n, "", "");
     }
   }
 
   /** Expand up to 255 SHA-256 blocks as required by RFC 5869. */
   export function hkdfExpandImpl(prk: string, info: string, length: bigint): string {
-    if (((length < 0n) || (length > 8160n))) {
-      throw new Error("Invalid HKDF output length");
-    } else {
-      return hkdfExpandLoop(prk, info, length, 1n, "", "");
-    }
+    return hkdfExpandH(32n, prk, info, length);
   }
 
-  /** Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding. */
-  export function hkdfExpandLabelImpl(secret: string, label: string, context: string, length: bigint): string {
+  /** Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash. */
+  export function hkdfExpandLabelH(hl: bigint, secret: string, label: string, context: string, length: bigint): string {
     const tlsLabel = ("tls13 " + label);
     if ((al_equal(label, "") ||
       (al_len(tlsLabel) > 255n) ||
       (al_len(context) > 255n) ||
       (length < 0n) ||
-      (length > 8160n))) {
+      (length > al_wrap((255n * hl))))) {
       throw new Error("Invalid TLS HKDF label or length");
     } else {
-      return hkdfExpandImpl(secret, (bytesU16Be(length) + bytesByte(al_len(tlsLabel)) + tlsLabel + bytesByte(al_len(context)) + context), length);
+      return hkdfExpandH(hl, secret, (bytesU16Be(length) + bytesByte(al_len(tlsLabel)) + tlsLabel + bytesByte(al_len(context)) + context), length);
     }
+  }
+
+  /** Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256). */
+  export function hkdfExpandLabelImpl(secret: string, label: string, context: string, length: bigint): string {
+    return hkdfExpandLabelH(32n, secret, label, context, length);
+  }
+
+  /** Derive-Secret(secret, label, messages) for the hl-byte hash. */
+  export function deriveSecretH(hl: bigint, secret: string, label: string, messages: string): string {
+    return hkdfExpandLabelH(hl, secret, label, tlsHash(hl, messages), hl);
   }
 
   /** Derive-Secret for TLS 1.3 key schedule. */
   export function deriveSecretImpl(secret: string, label: string, messages: string): string {
-    return hkdfExpandLabelImpl(secret, label, sha256(messages), 32n);
+    return deriveSecretH(32n, secret, label, messages);
   }
 
   /** 32 zero bytes for HKDF inputs. */
@@ -279,30 +369,28 @@ export namespace acr_tls_crypto {
     ]);
   }
 
-  /** Derive TLS 1.3 application secrets from the hash through server Finished, with suite key-len. */
-  export function tls13DeriveAppSecrets(hsSecret: string, fullHash: string, keyLen: bigint): ReadonlyMap<string, string> {
-    const derived = deriveSecretImpl(hsSecret, "derived", "");
-    const master = hkdfExtractImpl(derived, zeroKey());
-    const cAp = hkdfExpandLabelImpl(master, "c ap traffic", fullHash, 32n);
-    const sAp = hkdfExpandLabelImpl(master, "s ap traffic", fullHash, 32n);
-    const cKey = hkdfExpandLabelImpl(cAp, "key", "", keyLen);
-    const cIv = hkdfExpandLabelImpl(cAp, "iv", "", 12n);
-    const sKey = hkdfExpandLabelImpl(sAp, "key", "", keyLen);
-    const sIv = hkdfExpandLabelImpl(sAp, "iv", "", 12n);
+  /** Derive TLS 1.3 application secrets and record keys of cipher from the hash through server Finished. */
+  export function tls13DeriveAppSecrets(hsSecret: string, fullHash: string, cipher: bigint): ReadonlyMap<string, string> {
+    const hl = tlsCipherHashLen(cipher);
+    const derived = deriveSecretH(hl, hsSecret, "derived", "");
+    const master = hkdfExtractH(hl, derived, zeroBytes(hl));
+    const cAp = hkdfExpandLabelH(hl, master, "c ap traffic", fullHash, hl);
+    const sAp = hkdfExpandLabelH(hl, master, "s ap traffic", fullHash, hl);
     return new Map<any, any>([
-      [sym("c-key"), cKey],
-      [sym("c-iv"), cIv],
-      [sym("s-key"), sKey],
-      [sym("s-iv"), sIv],
+      [sym("c-key"), tlsTrafficKey(cipher, cAp)],
+      [sym("c-iv"), tlsTrafficIv(cipher, cAp)],
+      [sym("s-key"), tlsTrafficKey(cipher, sAp)],
+      [sym("s-iv"), tlsTrafficIv(cipher, sAp)],
       [sym("c-ap"), cAp],
       [sym("s-ap"), sAp]
     ]);
   }
 
-  /** Compute finished verify data. */
+  /** Compute Finished verify_data; a 48-byte base key is a SHA-384 traffic secret, any other a SHA-256 one. */
   export function tls13FinishedVerify(baseKey: string, th: string): string {
-    const fk = hkdfExpandLabelImpl(baseKey, "finished", "", 32n);
-    return hmacSha256(fk, th);
+    const hl = ((al_len(baseKey) === 48n) ? 48n : 32n);
+    const fk = hkdfExpandLabelH(hl, baseKey, "finished", "", hl);
+    return tlsHmac(hl, fk, th);
   }
 
   /** Add two SHA-512 words, propagating the low-lane carry before truncating. */
@@ -499,6 +587,34 @@ export namespace acr_tls_crypto {
     return sha512Loop(sha512Pad(msg), 0n, sha512K(), sha512Init(sha512H0(), 0n, new Array(al_idx(16n)).fill(0n)));
   }
 
+  /** SHA-384 initial hash values (FIPS 180-4 5.3.4) as (high, low) 32-bit word pairs. */
+  // local
+  function sha384H0(): string {
+    return u32TableLit(3418070365n, 3238371032n, 1654270250n, 914150663n, 2438529370n, 812702999n, 355462360n, 4144912697n, 1731405415n, 4290775857n, 2394180231n, 1750603025n, 3675008525n, 1694076839n, 1203062813n, 3204075428n);
+  }
+
+  /** Compute the raw, 48-byte SHA-384 digest: SHA-512 compression from the SHA-384 IV, truncated. */
+  export function sha384Impl(msg: string): string {
+    return al_sub((sha512Loop(sha512Pad(msg), 0n, sha512K(), sha512Init(sha384H0(), 0n, new Array(al_idx(16n)).fill(0n)))), 0n, 48n);
+  }
+
+  /** XOR every byte of s with the constant c. */
+  // local
+  function xorConstBytes(s: string, c: bigint, i: bigint, acc: readonly string[]): string {
+    if ((i < 0n)) {
+      return bytesConcat(acc);
+    } else {
+      return xorConstBytes(s, c, al_wrap((i - 1n)), cons(bytesByte((al_at(s, i) ^ c)), acc));
+    }
+  }
+
+  /** RFC 2104 / RFC 4231 HMAC-SHA384 (128-byte block; longer keys are hashed first). */
+  export function hmacSha384Impl(key: string, msg: string): string {
+    const k = ((al_len(key) > 128n) ? sha384Impl(key) : key);
+    const kb = (k + zeroBytes(al_wrap((128n - al_len(k)))));
+    return sha384Impl((xorConstBytes(kb, 92n, 127n, null) + sha384Impl((xorConstBytes(kb, 54n, 127n, null) + msg))));
+  }
+
   /** Ed25519 identity point. */
   export function edIdentity(): readonly Field[] {
     return [fpSmall(0n), fpSmall(1n), fpSmall(1n), fpSmall(0n)];
@@ -666,12 +782,12 @@ export namespace acr_tls_crypto {
         }
       } else {
         const h = al_mod((u2 - u1), pp);
-        const r = al_mod((s2 - s1), pp);
+        const r_2 = al_mod((s2 - s1), pp);
         const hh = al_mod((h * h), pp);
         const hhh = al_mod((h * hh), pp);
         const v = al_mod((u1 * hh), pp);
-        const nx = al_mod((((r * r) - hhh) - (2n * v)), pp);
-        const ny = al_mod(((r * al_mod((v - nx), pp)) - (s1 * hhh)), pp);
+        const nx = al_mod((((r_2 * r_2) - hhh) - (2n * v)), pp);
+        const ny = al_mod(((r_2 * al_mod((v - nx), pp)) - (s1 * hhh)), pp);
         const nz = al_mod((h * (pz * qz)), pp);
         return makeP256point(al_str(nx), al_str(ny), al_str(nz));
       }
@@ -746,15 +862,15 @@ export namespace acr_tls_crypto {
       (al_len(sig) >= 128n))) {
       return null;
     } else {
-      const r = derPositiveInteger(sig, 2n, al_len(sig));
-      if ((r === null)) {
+      const r_2 = derPositiveInteger(sig, 2n, al_len(sig));
+      if ((r_2 === null)) {
         return null;
       } else {
-        const s = derPositiveInteger(sig, tail(r), al_len(sig));
+        const s = derPositiveInteger(sig, tail(r_2), al_len(sig));
         if (((s === null) || (!(tail(s) === al_len(sig))))) {
           return null;
         } else {
-          return cons(head(r), head(s));
+          return cons(head(r_2), head(s));
         }
       }
     }
@@ -768,15 +884,15 @@ export namespace acr_tls_crypto {
       return null;
     } else {
       const pn = 115792089210356248762697446949407573529996955224135760342422259061068512044369n;
-      const r = al_int(head(rs));
+      const r_2 = al_int(head(rs));
       const s = al_int(tail(rs));
-      if (((r <= 0n) || (r >= pn) || (s <= 0n) || (s >= pn))) {
+      if (((r_2 <= 0n) || (r_2 >= pn) || (s <= 0n) || (s >= pn))) {
         return null;
       } else {
         const w = al_int(modPowLoop(al_str(al_mod(s, pn)), al_str((pn - 2n)), al_str(pn), "1"));
         const z = al_int(beToDecimalLoop(sha256(msg), 0n, "0"));
         const u1 = al_mod((z * w), pn);
-        const u2 = al_mod((r * w), pn);
+        const u2 = al_mod((r_2 * w), pn);
         const g = makeP256point(
           "48439561293906451759052585252797914202762949526041747995844080717082404635286",
           "36134250956749795798585127919587881956611106672985015071877198253568414405109",
@@ -785,93 +901,36 @@ export namespace acr_tls_crypto {
         const rpoint = p256Add(p256MulLoop(al_str(u1), g, p256Infinity()), p256MulLoop(al_str(u2), q, p256Infinity()));
         return (
           al_bool((!(al_int(p256pointZ(rpoint)) === 0n))) &&
-          al_bool((al_mod(al_int(p256AffineX(rpoint)), pn) === r))
+          al_bool((al_mod(al_int(p256AffineX(rpoint)), pn) === r_2))
         );
       }
     }
   }
 
-  /** The NIST P-256 base point G in Jacobian form. */
-  // local
-  function p256Generator(): P256Point {
-    return makeP256point(
-      "48439561293906451759052585252797914202762949526041747995844080717082404635286",
-      "36134250956749795798585127919587881956611106672985015071877198253568414405109",
-      "1"
-    );
-  }
-
   /**
-   * Montgomery ladder over the 33-byte big-endian scalar kb from bit i down to 0, keeping r1 = r0 + G.
-   * Each step performs exactly one add and one double whatever the bit, so the step sequence is fixed.
+   * A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n, checked branch-free on fixed
+   * radix-2^52 limbs by exp.x509_crypto (no BigInt conversion of the secret; only the accept bit is released).
    */
-  // local
-  function p256Ladder(kb: string, i: bigint, r0: P256Point, r1: P256Point): P256Point {
-    if ((i < 0n)) {
-      return r0;
-    } else {
-      const bit = ((al_at(kb, al_wrap((32n - (i >> 3n)))) >> ((i & 7n) & 63n)) & 1n);
-      const sum_2 = p256Add(r0, r1);
-      const dbl = p256Double(((bit === 1n) ? r1 : r0));
-      if ((bit === 1n)) {
-        return p256Ladder(kb, al_wrap((i - 1n)), sum_2, dbl);
-      } else {
-        return p256Ladder(kb, al_wrap((i - 1n)), dbl, sum_2);
-      }
-    }
-  }
-
-  /**
-   * Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) lies in [2^256, 2^257) and is
-   * congruent to k, so every signature runs 257 ladder steps whatever the leading zero bits of k (n is the order).
-   */
-  // local
-  function p256MulBaseSecret(kb: string): P256Point {
-    const pn = 115792089210356248762697446949407573529996955224135760342422259061068512044369n;
-    const k1 = (al_int(beToDecimalLoop(kb, 0n, "0")) + pn);
-    const k2 = (
-      (k1 < 115792089237316195423570985008687907853269984665640564039457584007913129639936n)
-        ? (k1 + pn)
-        : k1
-    );
-    return p256Ladder(intStringToBeLoop(al_str(k2), 33n, null), 255n, p256Generator(), p256Double(p256Generator()));
-  }
-
-  /** Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point (p is the field prime). */
-  // local
-  function p256EncodeAffine(p: P256Point): string {
-    const pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951n;
-    const zi = al_int(modPowLoop(al_str(al_mod(al_int(p256pointZ(p)), pp)), al_str((pp - 2n)), al_str(pp), "1"));
-    const zi2 = al_mod((zi * zi), pp);
-    const zi3 = al_mod((zi2 * zi), pp);
-    return (bytesByte(4n) + intStringToBeLoop(al_str(al_mod((al_int(p256pointX(p)) * zi2), pp)), 32n, null) + intStringToBeLoop(al_str(al_mod((al_int(p256pointY(p)) * zi3), pp)), 32n, null));
-  }
-
-  /** A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n. */
   export function p256ScalarOk(d: string): boolean {
-    return (
-      (al_len(d) === 32n)
-        ? (() => {
-          const v = al_int(beToDecimalLoop(d, 0n, "0"));
-          return (
-            al_bool((v > 0n)) &&
-            al_bool((v < 115792089210356248762697446949407573529996955224135760342422259061068512044369n))
-          );
-        })()
-        : null
-    );
+    return x509c.p256ScalarOkP(d);
   }
 
-  /** Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range. */
+  /**
+   * Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range,
+   * with the constant-time fixed-window Montgomery ladder of exp.x509_crypto.
+   */
   export function ecdsaP256PublicKeyImpl(privateKey: string): string | null {
-    if ((!al_truthy(p256ScalarOk(privateKey)))) {
-      return null;
-    } else {
-      return p256EncodeAffine(p256MulBaseSecret(privateKey));
+    const __xar_m = x509c.p256PublicKey(privateKey);
+    if (false) {
+      return pub;
     }
+    if (false) {
+      return null;
+    }
+    return null;
   }
 
-  /** Minimal positive DER INTEGER for a 32-byte unsigned big-endian value (zero bytes stripped from i). */
+  /** Minimal positive DER INTEGER for a 32-byte unsigned big-endian public value (zero bytes stripped from i). */
   // local
   function derUint32Bytes(v: string, i: bigint): string {
     if (((i < 31n) && (al_at(v, i) === 0n))) {
@@ -883,58 +942,19 @@ export namespace acr_tls_crypto {
     }
   }
 
-  /** One ECDSA attempt with nonce bytes kb (1 <= k < n): DER ECDSA-Sig-Value, or nil if r or s is zero. */
-  // local
-  function ecdsaP256SignWith(dBytes: string, zBytes: string, kb: string): string | null {
-    const pn = 115792089210356248762697446949407573529996955224135760342422259061068512044369n;
-    const d = al_int(beToDecimalLoop(dBytes, 0n, "0"));
-    const z = al_int(beToDecimalLoop(zBytes, 0n, "0"));
-    const k = al_int(beToDecimalLoop(kb, 0n, "0"));
-    const r = al_mod(al_int(p256AffineX(p256MulBaseSecret(kb))), pn);
-    const s = al_mod((al_int(modPowLoop(al_str(al_mod(k, pn)), al_str((pn - 2n)), al_str(pn), "1")) * (z + (r * d))), pn);
-    if (((r === 0n) || (s === 0n))) {
-      return null;
-    } else {
-      return derSeq((derUint32Bytes(intStringToBeLoop(al_str(r), 32n, null), 0n) + derUint32Bytes(intStringToBeLoop(al_str(s), 32n, null), 0n)));
-    }
-  }
-
   /**
-   * RFC 6979 3.2 step h for qlen = hlen = 256: T = V = HMAC_K(V); sign when 1 <= T < n and r, s are
-   * nonzero, else K = HMAC_K(V || 0x00), V = HMAC_K(V) and retry (bounded; failure is astronomically rare).
-   */
-  // local
-  function ecdsaRfc6979Loop(d: string, z: string, kk: string, v0: string, tries: bigint): string | null {
-    if ((tries <= 0n)) {
-      return null;
-    } else {
-      const v = hmacSha256(kk, v0);
-      const sig = (al_truthy(p256ScalarOk(v)) ? ecdsaP256SignWith(d, z, v) : null);
-      if ((!(sig === null))) {
-        return sig;
-      } else {
-        const kk2 = hmacSha256(kk, (v + bytesByte(0n)));
-        return ecdsaRfc6979Loop(d, z, kk2, hmacSha256(kk2, v), al_wrap((tries - 1n)));
-      }
-    }
-  }
-
-  /**
-   * Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key
-   * outside 1 <= d < n. The hash is reduced mod n (bits2octets) before seeding HMAC-DRBG.
+   * Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key outside
+   * 1 <= d < n. The secret scalars d, k, k^-1 and s stay in exp.x509_crypto fixed-limb Montgomery arithmetic.
    */
   export function ecdsaP256SignImpl(privateKey: string, msg: string): string | null {
-    if ((!al_truthy(p256ScalarOk(privateKey)))) {
-      return null;
-    } else {
-      const h1 = intStringToBeLoop(al_str(al_mod(al_int(beToDecimalLoop(sha256(msg), 0n, "0")), 115792089210356248762697446949407573529996955224135760342422259061068512044369n)), 32n, null);
-      const one = bytesU64(72340172838076673n);
-      const v0 = (one + one + one + one);
-      const k1 = hmacSha256(zeroBytes(32n), (v0 + bytesByte(0n) + privateKey + h1));
-      const v1 = hmacSha256(k1, v0);
-      const k2 = hmacSha256(k1, (v1 + bytesByte(1n) + privateKey + h1));
-      return ecdsaRfc6979Loop(privateKey, h1, k2, hmacSha256(k2, v1), 64n);
+    const __xar_m = x509c.p256Sign(privateKey, msg);
+    if (false) {
+      return derSeq((derUint32Bytes(head(rs), 0n) + derUint32Bytes(tail(rs), 0n)));
     }
+    if (false) {
+      return null;
+    }
+    return null;
   }
 
   /** Expand MGF1-SHA256 blocks until exactly mask-len bytes have been produced. */

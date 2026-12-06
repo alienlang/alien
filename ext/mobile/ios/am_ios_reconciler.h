@@ -99,6 +99,8 @@ int am_ios_host_register_aot(AmIosHost *host, const AmAotVTable *vtable);
 #ifndef ALIEN_MOBILE_RELEASE
 int am_ios_host_hot_reload(AmIosHost *host, const uint8_t *ambc, size_t len,
                            const uint8_t *opt_viewport_amev, size_t opt_vp_len);
+int am_ios_host_hot_reload_diff(AmIosHost *host, const uint8_t *ambc, size_t len,
+                                const uint8_t *opt_viewport_amev, size_t opt_vp_len);
 int am_ios_host_hot_reload_authenticated(AmIosHost *host, AmReloadAuth *auth,
                                          const uint8_t *req, size_t req_len,
                                          const uint8_t *opt_viewport_amev, size_t opt_vp_len,

@@ -1,0 +1,42 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Raw f64 parameters past the sixth (the unboxed internal calling convention keeps up to 8 raw positions in
+;; xmm0..xmm7 / d0..d7, 6 on Windows x64, at any total arity): 8, 10 and 12-parameter helpers, GPR arguments past the
+;; sixth in the TC extra area next to raw f64 ones, a 9th f64 position that stays boxed, mutual tail calls and self
+;; loops, all exact against the evaluator (NaN, signed zero and subnormal operands included).
+(def- nan () -> f64 (f64/ 0.0 0.0))
+;; Horner evaluation through 8 raw f64 parameters, the result returned raw.
+(def- h8 ((x f64) (c0 f64) (c1 f64) (c2 f64) (c3 f64) (c4 f64) (c5 f64) (c6 f64)) -> f64
+  (f64+ c0 (f64* x (f64+ c1 (f64* x (f64+ c2 (f64* x (f64+ c3 (f64* x (f64+ c4 (f64* x (f64+ c5 (f64* x c6)))))))))))))
+;; 10 parameters: two fixnums ahead of 8 raw f64 (GPR and FP argument registers both in use).
+(def- h10 ((k i64) (s i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)) -> f64
+  (let ((w (f64 (fx+ k s))))
+    (f64+ (f64+ (f64* w a0) (f64- a1 a2)) (f64+ (f64/ a3 (f64+ w 1.0)) (f64+ (f64* a4 a5) (f64- a6 a7))))))
+;; 12 parameters: seven fixnums (one in the TC extra area) and five raw f64, mutually tail-recursive with h12b.
+(def- h12a ((n i64) (i i64) (p i64) (q i64) (r i64) (s i64) (t2 i64) (x f64) (y f64) (z f64) (u f64) (v f64)) -> f64
+  (if (fx<= n 0)
+    (f64+ (f64+ x y) (f64+ (f64+ z u) (f64* v (f64 (fx+ (fx+ i p) (fx+ (fx+ q r) (fx+ s t2)))))))
+    (h12b (fx- n 1) (fx+ i 1) q p s r t2 (f64+ x 0.5) (f64* y 1.5) (f64- z u) u (f64+ v x))))
+;; The mutual partner of h12a (same arity and representations).
+(def- h12b ((n i64) (i i64) (p i64) (q i64) (r i64) (s i64) (t2 i64) (x f64) (y f64) (z f64) (u f64) (v f64)) -> f64
+  (if (fx<= n 0)
+    (f64- (f64+ x y) (f64+ z (f64+ u v)))
+    (h12a (fx- n 1) i p q r s (fx+ t2 i) (f64- x 0.25) y (f64+ z 1.0) (f64* u 0.5) v)))
+;; Nine f64 parameters: eight raw, the ninth kept boxed, folded by a self loop.
+(def- h9 ((n i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64)) -> f64
+  (if (fx<= n 0)
+    (f64+ (f64+ (f64+ a0 a1) (f64+ a2 a3)) (f64+ (f64+ a4 a5) (f64+ (f64+ a6 a7) a8)))
+    (h9 (fx- n 1) a1 a2 a3 a4 a5 a6 a7 a8 (f64+ a0 (f64* a8 0.5)))))
+;; Calls each helper over a sweep of arguments and collects the results.
+(def- sweep ((i i64) (n i64) (acc list)) -> list
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((x (f64- (f64* (f64 i) 0.75) 2.0)))
+      (sweep (fx+ i 1) n
+        (cons (list (h8 x 1.0 -0.5 0.25 -0.125 0.0625 -0.03125 0.015625)
+                    (h10 i 3 x -0.0 0.0 5e-324 x 1.0e300 -2.5 x)
+                    (h12a i 1 2 3 4 5 6 x 0.5 -1.5 2.0 x)
+                    (h9 i x 1.0 2.0 3.0 4.0 5.0 6.0 7.0 x))
+          acc)))))
+(def main ()
+  (let ((r (h8 (nan) 1.0 2.0 3.0 4.0 5.0 6.0 7.0)))
+    (list (sweep 0 6 nil) (f64= r r) (f64/ 1.0 (h10 0 0 -0.0 0.0 0.0 1.0 -0.0 0.0 -0.0 0.0)))))

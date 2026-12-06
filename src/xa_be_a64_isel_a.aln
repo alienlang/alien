@@ -2209,3 +2209,21 @@
 ;; Partition call return destinations into GPR return lanes and `d0..d7` FP/SIMD parcopy pairs.
 (def xa-be-a64-split-recv-dsts (dsts loc-map vmap fr fidx gpr-ra gpr-xl gpr-live fp-pairs)
   (xa-be-a64-split-recv-dsts-ex dsts loc-map vmap fr nil fidx gpr-ra gpr-xl gpr-live fp-pairs))
+
+;; `l.fmin` / `l.fmax` (exact `(a < b) ? a : b` / `(a > b) ? a : b`, the select xa-air-opt-l-fminmax-fn fuses) as
+;; `fcmp a, b` + `fcsel d, a, b, mi|gt`: an unordered compare sets NZCV to 0011, so `mi` (N) is the ordered less-than
+;; and `gt` (Z=0 and N=V) the ordered greater-than, each picking `b` on NaN and on equal (signed-zero) operands
+;; exactly as x86-64 minsd/maxsd. Operands outside an FPR use the d30/d31 scratch pair.
+(def xa-be-a64-emit-fminmax (opstr dst-xloc op-a op-b loc-map vmap fr data-map st)
+  (let* ((dx (xa-be-a64-op-fpr-id dst-xloc))
+         (ax (xa-be-a64-op-fpr-reg op-a loc-map vmap fr))
+         (bx (xa-be-a64-op-fpr-reg op-b loc-map vmap fr))
+         (r-d (if (fx>= dx 0) dx 30))
+         (ra (if (fx>= ax 0) ax 30))
+         (rb (if (fx>= bx 0) bx 31))
+         (s0 (if (fx>= ax 0) st (xa-be-a64-load-op-fpr-typed op-a "f64" ra loc-map vmap fr data-map st)))
+         (s1 (if (fx>= bx 0) s0 (xa-be-a64-load-op-fpr-typed op-b "f64" rb loc-map vmap fr data-map s0))))
+    (->> s1
+      (xa-be-a64-emit (list 'fcmp-d ra rb))
+      (xa-be-a64-emit (list 'fcsel-d r-d ra rb (if (equal opstr "l.fmin") "mi" "gt")))
+      (xa-be-a64-store-fpr dst-xloc r-d fr))))

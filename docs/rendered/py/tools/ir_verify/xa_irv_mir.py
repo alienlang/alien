@@ -718,8 +718,8 @@ def xav_amir_rt_data_lbl_p(lbl) -> bool:
 
 # Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 # Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
-# I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191; rejects Win64
-# probe 182 and reserved 184..185); label ops route to `xav-amir-check-inst-labels`.
+# minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191; rejects Win64
+# probe 182); label ops route to `xav-amir-check-inst-labels`.
 def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[str, V], fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool):
     if (not pairp(ins)):
         return (fn_name + "@" + str(idx) + ": MIR instruction is not a list")
@@ -732,9 +732,7 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
-            al_num_eq(op, 182) or
-            al_num_eq(op, 184) or
-            al_num_eq(op, 185)):
+            al_num_eq(op, 182)):
             return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..195: " + str(op))
         else:
             __xar_case_k = op
@@ -866,7 +864,7 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
                     return None
                 else:
                     return (fn_name + "@" + str(idx) + ": invalid movdqu-mx operand in op 151")
-            elif al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 179) or al_equal(__xar_case_k, 181) or al_equal(__xar_case_k, 192) or al_equal(__xar_case_k, 193) or al_equal(__xar_case_k, 194) or al_equal(__xar_case_k, 195):
+            elif al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 179) or al_equal(__xar_case_k, 181) or al_equal(__xar_case_k, 184) or al_equal(__xar_case_k, 185) or al_equal(__xar_case_k, 192) or al_equal(__xar_case_k, 193) or al_equal(__xar_case_k, 194) or al_equal(__xar_case_k, 195):
                 if (al_num_eq(alen, 3) and
                     al_truthy(xav_reg_ok_p(xav_i1(ins))) and
                     al_truthy(xav_reg_ok_p(xav_i2(ins)))):

@@ -79,24 +79,63 @@ static inline bool rt_is_int_dtype(RtDtype dt) {
            dt == DT_BOOL || dt == DT_U8;
 }
 
+/* Unsigned total-order keys of non-NaN f32 / f64 bit patterns (-0.0 orders just below +0.0). The NaN-propagating
+ * max / min and ReLU below compare these keys instead of the floats: clang may evaluate the float compares of the
+ * old isnan-guarded selects on NaN lanes anyway (and lowers them to signaling compares), raising FE_INVALID where
+ * no result depends on them. Results are bit for bit the old ones: NaN when either input is NaN, +0.0 over -0.0
+ * for max and -0.0 over +0.0 for min. */
+static inline uint32_t rt_f32_order_key(uint32_t u) { return (u >> 31) ? ~u : (u | 0x80000000u); }
+static inline uint64_t rt_f64_order_key(uint64_t u) { return (u >> 63) ? ~u : (u | (UINT64_C(1) << 63)); }
+static inline bool rt_f32_bits_nan(uint32_t u) { return (u & 0x7fffffffu) > 0x7f800000u; }
+static inline bool rt_f64_bits_nan(uint64_t u) { return (u & ~(UINT64_C(1) << 63)) > UINT64_C(0x7ff0000000000000); }
+
 static inline float rt_max_f32(float a, float b) {
-    return (isnan(a) || isnan(b)) ? (float)NAN :
-        (a > b ? a : (b > a ? b : ((signbit(a) && !signbit(b)) ? b : a)));
+    uint32_t ua, ub;
+    memcpy(&ua, &a, sizeof(ua));
+    memcpy(&ub, &b, sizeof(ub));
+    if (rt_f32_bits_nan(ua) || rt_f32_bits_nan(ub)) return (float)NAN;
+    return rt_f32_order_key(ua) >= rt_f32_order_key(ub) ? a : b;
 }
 
 static inline float rt_min_f32(float a, float b) {
-    return (isnan(a) || isnan(b)) ? (float)NAN :
-        (a < b ? a : (b < a ? b : ((signbit(a) && !signbit(b)) ? a : b)));
+    uint32_t ua, ub;
+    memcpy(&ua, &a, sizeof(ua));
+    memcpy(&ub, &b, sizeof(ub));
+    if (rt_f32_bits_nan(ua) || rt_f32_bits_nan(ub)) return (float)NAN;
+    return rt_f32_order_key(ua) <= rt_f32_order_key(ub) ? a : b;
 }
 
 static inline double rt_max_f64(double a, double b) {
-    return (isnan(a) || isnan(b)) ? (double)NAN :
-        (a > b ? a : (b > a ? b : ((signbit(a) && !signbit(b)) ? b : a)));
+    uint64_t ua, ub;
+    memcpy(&ua, &a, sizeof(ua));
+    memcpy(&ub, &b, sizeof(ub));
+    if (rt_f64_bits_nan(ua) || rt_f64_bits_nan(ub)) return (double)NAN;
+    return rt_f64_order_key(ua) >= rt_f64_order_key(ub) ? a : b;
 }
 
 static inline double rt_min_f64(double a, double b) {
-    return (isnan(a) || isnan(b)) ? (double)NAN :
-        (a < b ? a : (b < a ? b : ((signbit(a) && !signbit(b)) ? a : b)));
+    uint64_t ua, ub;
+    memcpy(&ua, &a, sizeof(ua));
+    memcpy(&ub, &b, sizeof(ub));
+    if (rt_f64_bits_nan(ua) || rt_f64_bits_nan(ub)) return (double)NAN;
+    return rt_f64_order_key(ua) <= rt_f64_order_key(ub) ? a : b;
+}
+
+/* ReLU with NaN passing through: x when x is NaN or x > 0, else +0.0, decided on the bit pattern. gcc if-converts
+ * the old isnan(x) ? x : (x > 0 ? x : 0) into a MAXSS or a vectorized signaling CMPLTPS, so the scalar build
+ * raised FE_INVALID on a NaN activation that the AVX-512 kernel passed through. */
+static inline bool rt_relu_keep_f32(float x) {
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    return rt_f32_bits_nan(u) || (!(u >> 31) && u != 0u);
+}
+
+static inline float rt_relu_f32(float x) { return rt_relu_keep_f32(x) ? x : 0.0f; }
+
+static inline double rt_relu_f64(double x) {
+    uint64_t u;
+    memcpy(&u, &x, sizeof(u));
+    return (!rt_f64_bits_nan(u) && ((u >> 63) || u == 0u)) ? 0.0 : x;
 }
 
 static inline double rt_get_f64(const RtSlot *s, int64_t i) {
@@ -305,6 +344,13 @@ typedef enum {
     UOP_SIGMOID, UOP_RELU, UOP_SILU, UOP_GELU, UOP_SIN, UOP_COS
 } RtUnaryOp;
 
+/* NaN test on the bit pattern: no FP compare, so it cannot raise FE_INVALID however the compiler lowers it. */
+static inline bool rt_f64_is_nan(double x) {
+    uint64_t u;
+    memcpy(&u, &x, sizeof(u));
+    return rt_f64_bits_nan(u);
+}
+
 static inline double rt_eval_unary_f64(RtUnaryOp uop, double x) {
     static const double INV_SQRT2 = 0.70710678118654752440;
     switch (uop) {
@@ -315,12 +361,17 @@ static inline double rt_eval_unary_f64(RtUnaryOp uop, double x) {
         case UOP_SQRT:    return sqrt(x);
         case UOP_RSQRT:   return 1.0 / sqrt(x);
         case UOP_TANH:    return tanh(x);
-        case UOP_SIGMOID: return x >= 0.0 ? (1.0 / (1.0 + exp(-x))) : (exp(x) / (1.0 + exp(x)));
-        case UOP_RELU:    return isnan(x) ? x : (x > 0.0 ? x : 0.0);
+        /* NaN returns x before the relational sign tests, which raise FE_INVALID on a NaN (the f32 kernels
+         * test the bits first); this path also serves f16 and bf16. */
+        case UOP_SIGMOID: if (rt_f64_is_nan(x)) return x;
+                          return x >= 0.0 ? (1.0 / (1.0 + exp(-x))) : (exp(x) / (1.0 + exp(x)));
+        case UOP_RELU:    return rt_relu_f64(x);
         /* silu(-inf) and gelu(-inf) are the limit 0.0 (-inf * 0 would be NaN). */
-        case UOP_SILU:    if (isinf(x)) return x > 0.0 ? x : 0.0;
+        case UOP_SILU:    if (rt_f64_is_nan(x)) return x;
+                          if (isinf(x)) return x > 0.0 ? x : 0.0;
                           return x * (x >= 0.0 ? (1.0 / (1.0 + exp(-x))) : (exp(x) / (1.0 + exp(x))));
-        case UOP_GELU:    if (isinf(x)) return x > 0.0 ? x : 0.0;
+        case UOP_GELU:    if (rt_f64_is_nan(x)) return x;
+                          if (isinf(x)) return x > 0.0 ? x : 0.0;
                           return (x < -2.0) ? (0.5 * x * erfc(-x * INV_SQRT2))
                                             : (0.5 * x * (1.0 + erf(x * INV_SQRT2)));
         case UOP_SIN:     return sin(x);
@@ -505,6 +556,23 @@ static inline __mmask16 rt_avx512_out_of_range(__m512 vx, float lim) {
     return _mm512_cmpgt_epi32_mask(abits, _mm512_set1_epi32((int)rt_f32_abs_bits(lim)));
 }
 
+/* ReLU keep-mask (x > 0 or NaN, the lanes of _CMP_NLE_UQ against 0) from the bit patterns: a positive signed
+ * pattern is x > 0 or a positive NaN. clang lowers _CMP_NLE_UQ to the signaling VCMPNLEPS, which raised
+ * FE_INVALID on a NaN activation. */
+static inline __mmask16 rt_avx512_relu_keep_ps(__m512 vx) {
+    __m512i b = _mm512_castps_si512(vx);
+    __m512i ab = _mm512_and_si512(b, _mm512_set1_epi32(0x7fffffff));
+    return (__mmask16)(_mm512_cmpgt_epi32_mask(b, _mm512_setzero_si512()) |
+                       _mm512_cmpgt_epi32_mask(ab, _mm512_set1_epi32(0x7f800000)));
+}
+
+static inline __mmask8 rt_avx512_relu_keep_pd(__m512d vx) {
+    __m512i b = _mm512_castpd_si512(vx);
+    __m512i ab = _mm512_and_si512(b, _mm512_set1_epi64(INT64_MAX));
+    return (__mmask8)(_mm512_cmpgt_epi64_mask(b, _mm512_setzero_si512()) |
+                      _mm512_cmpgt_epi64_mask(ab, _mm512_set1_epi64(INT64_C(0x7ff0000000000000))));
+}
+
 /* Replaces the bad lanes of r with f of the matching lanes of vx, keeping every other lane of r. */
 static inline __m512 rt_avx512_fix_lanes_ps(__m512 r, __m512 vx, __mmask16 bad, float (*f)(float)) {
     float lanes[16];
@@ -651,14 +719,11 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
                 __m512 vzero = _mm512_setzero_ps();
                 for (; i + 16 <= n; i += 16) {
                     __m512 vx = _mm512_loadu_ps(ip + i);
-                    __mmask16 m = _mm512_cmp_ps_mask(vx, vzero, _CMP_NLE_UQ);
+                    __mmask16 m = rt_avx512_relu_keep_ps(vx);
                     _mm512_storeu_ps(op_p + i, _mm512_mask_mov_ps(vzero, m, vx));
                 }
 #endif
-                for (; i < n; ++i) {
-                    float x = ip[i];
-                    op_p[i] = isnan(x) ? x : (x > 0.0f ? x : 0.0f);
-                }
+                for (; i < n; ++i) op_p[i] = rt_relu_f32(ip[i]);
                 break;
             }
             case UOP_NEG: {
@@ -758,7 +823,7 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
             __m512d vzero = _mm512_setzero_pd();
             for (; i + 8 <= n; i += 8) {
                 __m512d vx = _mm512_loadu_pd(ip + i);
-                __mmask8 m = _mm512_cmp_pd_mask(vx, vzero, _CMP_NLE_UQ);
+                __mmask8 m = rt_avx512_relu_keep_pd(vx);
                 _mm512_storeu_pd(op_p + i, _mm512_mask_mov_pd(vzero, m, vx));
             }
         } else if (uop == UOP_SQRT) {
@@ -808,6 +873,27 @@ static inline bool rt_cmp_f32_quiet(float x, float y, RtBinaryOp bop) {
     if (mag_x > 0x7F800000u || mag_y > 0x7F800000u) return (bop == BOP_NE);
     int32_t kx = (ux & 0x80000000u) ? -(int32_t)mag_x : (int32_t)mag_x;
     int32_t ky = (uy & 0x80000000u) ? -(int32_t)mag_y : (int32_t)mag_y;
+    switch (bop) {
+        case BOP_EQ: return kx == ky;
+        case BOP_NE: return kx != ky;
+        case BOP_LT: return kx < ky;
+        case BOP_LE: return kx <= ky;
+        case BOP_GT: return kx > ky;
+        case BOP_GE: return kx >= ky;
+        default: return false;
+    }
+}
+
+/* f64 twin of rt_cmp_f32_quiet. The f64 / f16 / bf16 compare loops used the C relational operators, which raise
+ * FE_INVALID on a NaN operand (COMISD), while the f32 path returned false (true for ne) quietly. */
+static inline bool rt_cmp_f64_quiet(double x, double y, RtBinaryOp bop) {
+    uint64_t ux = 0, uy = 0;
+    memcpy(&ux, &x, sizeof(ux));
+    memcpy(&uy, &y, sizeof(uy));
+    if (rt_f64_bits_nan(ux) || rt_f64_bits_nan(uy)) return (bop == BOP_NE);
+    uint64_t mag_x = ux & (uint64_t)INT64_MAX, mag_y = uy & (uint64_t)INT64_MAX;
+    int64_t kx = (ux >> 63) ? -(int64_t)mag_x : (int64_t)mag_x;
+    int64_t ky = (uy >> 63) ? -(int64_t)mag_y : (int64_t)mag_y;
     switch (bop) {
         case BOP_EQ: return kx == ky;
         case BOP_NE: return kx != ky;
@@ -1090,11 +1176,7 @@ static bool rt_op_ew_binary(RtState *st, const char *op, const RtSlot *a, const 
         if (is_cmp) {
             uint8_t *op_p = (uint8_t *)out->host_ptr;
             for (int64_t i = 0; i < n; ++i) {
-                double x = ap[i * sa], y = bp[i * sb];
-                bool r = (bop == BOP_EQ) ? (x == y) : (bop == BOP_NE) ? (x != y) :
-                         (bop == BOP_LT) ? (x < y)  : (bop == BOP_LE) ? (x <= y) :
-                         (bop == BOP_GT) ? (x > y)  : (x >= y);
-                op_p[i] = (uint8_t)(r ? 1 : 0);
+                op_p[i] = (uint8_t)(rt_cmp_f64_quiet(ap[i * sa], bp[i * sb], bop) ? 1 : 0);
             }
         } else if (sa == 1 && sb == 1) {
             const double * __restrict__ rap = ap;
@@ -1176,10 +1258,7 @@ static bool rt_op_ew_binary(RtState *st, const char *op, const RtSlot *a, const 
             for (int64_t i = 0; i < n; ++i) {
                 float x = is_f16 ? rt_f16_to_f32(ap[i * sa]) : rt_bf16_to_f32(ap[i * sa]);
                 float y = is_f16 ? rt_f16_to_f32(bp[i * sb]) : rt_bf16_to_f32(bp[i * sb]);
-                bool r = (bop == BOP_EQ) ? (x == y) : (bop == BOP_NE) ? (x != y) :
-                         (bop == BOP_LT) ? (x < y)  : (bop == BOP_LE) ? (x <= y) :
-                         (bop == BOP_GT) ? (x > y)  : (x >= y);
-                op_p[i] = (uint8_t)(r ? 1 : 0);
+                op_p[i] = (uint8_t)(rt_cmp_f32_quiet(x, y, bop) ? 1 : 0);
             }
         } else {
             uint16_t *op_p = (uint16_t *)out->host_ptr;
@@ -2680,14 +2759,14 @@ static void rt_gemm_f64_kernel_avx512(const double * __restrict__ Ablk, int64_t 
             __m512d r6 = _mm512_maskz_loadu_pd(m, c6 + j), r7 = _mm512_maskz_loadu_pd(m, c7 + j);
             for (int64_t k = 0; k < kc; ++k) {
                 __m512d vb = _mm512_maskz_loadu_pd(m, Bblk + k * ldb + j);
-                r0 = _mm512_add_pd(r0, _mm512_mul_pd(_mm512_set1_pd(a0[k]), vb));
-                r1 = _mm512_add_pd(r1, _mm512_mul_pd(_mm512_set1_pd(a1[k]), vb));
-                r2 = _mm512_add_pd(r2, _mm512_mul_pd(_mm512_set1_pd(a2[k]), vb));
-                r3 = _mm512_add_pd(r3, _mm512_mul_pd(_mm512_set1_pd(a3[k]), vb));
-                r4 = _mm512_add_pd(r4, _mm512_mul_pd(_mm512_set1_pd(a4[k]), vb));
-                r5 = _mm512_add_pd(r5, _mm512_mul_pd(_mm512_set1_pd(a5[k]), vb));
-                r6 = _mm512_add_pd(r6, _mm512_mul_pd(_mm512_set1_pd(a6[k]), vb));
-                r7 = _mm512_add_pd(r7, _mm512_mul_pd(_mm512_set1_pd(a7[k]), vb));
+                r0 = _mm512_add_pd(r0, _mm512_mul_pd(_mm512_maskz_mov_pd(m, _mm512_set1_pd(a0[k])), vb));
+                r1 = _mm512_add_pd(r1, _mm512_mul_pd(_mm512_maskz_mov_pd(m, _mm512_set1_pd(a1[k])), vb));
+                r2 = _mm512_add_pd(r2, _mm512_mul_pd(_mm512_maskz_mov_pd(m, _mm512_set1_pd(a2[k])), vb));
+                r3 = _mm512_add_pd(r3, _mm512_mul_pd(_mm512_maskz_mov_pd(m, _mm512_set1_pd(a3[k])), vb));
+                r4 = _mm512_add_pd(r4, _mm512_mul_pd(_mm512_maskz_mov_pd(m, _mm512_set1_pd(a4[k])), vb));
+                r5 = _mm512_add_pd(r5, _mm512_mul_pd(_mm512_maskz_mov_pd(m, _mm512_set1_pd(a5[k])), vb));
+                r6 = _mm512_add_pd(r6, _mm512_mul_pd(_mm512_maskz_mov_pd(m, _mm512_set1_pd(a6[k])), vb));
+                r7 = _mm512_add_pd(r7, _mm512_mul_pd(_mm512_maskz_mov_pd(m, _mm512_set1_pd(a7[k])), vb));
             }
             _mm512_mask_storeu_pd(c0 + j, m, r0); _mm512_mask_storeu_pd(c1 + j, m, r1);
             _mm512_mask_storeu_pd(c2 + j, m, r2); _mm512_mask_storeu_pd(c3 + j, m, r3);
@@ -2721,7 +2800,7 @@ static void rt_gemm_f64_kernel_avx512(const double * __restrict__ Ablk, int64_t 
             __mmask8 m = (__mmask8)((1u << (unsigned)(nc - j)) - 1u);
             __m512d r0 = _mm512_maskz_loadu_pd(m, ci + j);
             for (int64_t k = 0; k < kc; ++k) {
-                r0 = _mm512_add_pd(r0, _mm512_mul_pd(_mm512_set1_pd(ai[k]), _mm512_maskz_loadu_pd(m, Bblk + k * ldb + j)));
+                r0 = _mm512_add_pd(r0, _mm512_mul_pd(_mm512_maskz_mov_pd(m, _mm512_set1_pd(ai[k])), _mm512_maskz_loadu_pd(m, Bblk + k * ldb + j)));
             }
             _mm512_mask_storeu_pd(ci + j, m, r0);
         }
@@ -4343,15 +4422,21 @@ static bool rt_op_reduce_axis(RtState *st, const char *op, const RtSlot *in,
                     float acc = base[0];
 #if defined(__AVX512F__)
                     /* Reduce finite/non-NaN lanes in parallel. If zero wins,
-                     * let the scalar path choose +0 over -0 independent of order. */
+                     * let the scalar path choose +0 over -0 independent of order.
+                     * NaN lanes (quiet VCMPUNORDPS under gcc and clang) are blended to -Inf before MAXPS:
+                     * MAXPS raises FE_INVALID on a quiet NaN, which killed an
+                     * FP-trapping daemon where the scalar rt_max_f32 loop returns NaN
+                     * quietly. Any NaN still makes the row NaN below. */
                     if (axis_len >= 32) {
-                        __m512 vmax = _mm512_set1_ps(-INFINITY);
+                        const __m512 vninf = _mm512_set1_ps(-INFINITY);
+                        __m512 vmax = vninf;
                         __mmask16 nan_lanes = 0;
                         int64_t a = 0;
                         for (; a + 16 <= axis_len; a += 16) {
                             __m512 v = _mm512_loadu_ps(base + a);
-                            nan_lanes |= _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
-                            vmax = _mm512_max_ps(vmax, v);
+                            __mmask16 nm = _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
+                            nan_lanes |= nm;
+                            vmax = _mm512_max_ps(vmax, _mm512_mask_mov_ps(v, nm, vninf));
                         }
                         if (nan_lanes) { op_p[o] = (float)NAN; continue; }
                         float m = _mm512_reduce_max_ps(vmax);

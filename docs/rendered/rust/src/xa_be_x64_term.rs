@@ -3388,14 +3388,7 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
         let op = head(ins);
         if (!numberp(op)) {
             cons(concat("non-integer opcode at #", idx.to_string()), errs)
-        } else if ((op < 0) ||
-            (op > 195) ||
-            (op == 146) ||
-            (op == 147) ||
-            (op == 149) ||
-            (op == 182) ||
-            (op == 184) ||
-            (op == 185)) {
+        } else if ((op < 0) || (op > 195) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
             cons(concat("opcode out of range 0..195 at #", idx.to_string()), errs)
         } else if (op == 191) {
             if (tail(ins).is_none() ||
@@ -3596,6 +3589,8 @@ pub fn xa_be_x64_chk_one_inst_ext(ins: Val, op: Val, idx: Val, errs: Val) -> Val
         (op == 173) ||
         (op == 179) ||
         (op == 181) ||
+        (op == 184) ||
+        (op == 185) ||
         (op == 192) ||
         (op == 193) ||
         (op == 194) ||

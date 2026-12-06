@@ -998,6 +998,7 @@ xa_be_a64_inst_word_g2(PcVaddr, Lbls, Op, A1, A2, A3, A4) ->
         'fsqrt-d' -> xa_be_a64_dproc2_word(509722624, A1, A2, 0);
         'fmadd-d' -> xa_be_a64_dproc3_word(524288000, A1, A2, A3, A4);
         'fcmp-d' -> xa_be_a64_dproc2_word(509616128, 0, A1, A2);
+        'fcsel-d' -> xa_be_a64_u32((xa_be_a64_dproc2_word(509611008, A1, A2, A3) bor al_wrap((xa_be_a64_cc_code(A4) bsl 12))));
         'fmov-dd' -> xa_be_a64_dproc2_word(509624320, A1, A2, 0);
         'fmov-dx' -> xa_be_a64_dproc2_word(2657550336, A1, A2, 0);
         'fmov-xd' -> xa_be_a64_dproc2_word(2657484800, A1, A2, 0);
@@ -1057,16 +1058,20 @@ xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
             A3,
             A4
         );
-        'v-eor' -> xa_be_a64_dproc2_word(
-            (773856256 bor case A1 of
-                b8 -> 0;
-                b16 -> 1073741824;
-                _ -> error("Invalid AArch64 NEON eor arrangement")
-            end),
-            A2,
-            A3,
-            A4
-        );
+        'v-eor' -> case is_number(A1) of
+            true -> xa_be_a64_dproc2_word(1847598080, A1, A2, A3);
+            false ->
+                xa_be_a64_dproc2_word(
+                    (773856256 bor case A1 of
+                        b8 -> 0;
+                        b16 -> 1073741824;
+                        _ -> error("Invalid AArch64 NEON eor arrangement")
+                    end),
+                    A2,
+                    A3,
+                    A4
+                )
+        end;
         'v-mov' -> xa_be_a64_dproc2_word(1319115776, A1, A2, A2);
         'v-fcvtl' -> xa_be_a64_dproc2_word(241268736, A1, A2, 0);
         'v-fcvtl2' -> xa_be_a64_dproc2_word(1315010560, A1, A2, 0);
@@ -1092,6 +1097,7 @@ xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
         'v-smov-h' -> xa_be_a64_v_copy_word(1308634112, 16, A1, A2, A3);
         'v-smov-s' -> xa_be_a64_v_copy_word(1308634112, 32, A1, A2, A3);
         'v-movi0' -> xa_be_a64_u32((1862329344 bor xa_be_a64_chk_reg31(A1, "rd")));
+        'fmov-di' -> xa_be_a64_u32((509612032 bor (al_wrap((xa_be_a64_chk_u(A2, 255, "fmov imm8") bsl 13)) bor xa_be_a64_chk_reg31(A1, "rd"))));
         'ldr-rq' -> xa_be_a64_ldst_reg_word(1021339648, A1, A2, A3, A4);
         'str-rq' -> xa_be_a64_ldst_reg_word(1017145344, A1, A2, A3, A4);
         'casal-x' -> xa_be_a64_dproc2_word(3370187776, A2, A3, A1);
@@ -1121,6 +1127,19 @@ xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
         'v-sha256h2' -> xa_be_a64_dproc2_word(1577078784, A1, A2, A3);
         'v-sha256su0' -> xa_be_a64_dproc2_word(1579689984, A1, A2, 0);
         'v-sha256su1' -> xa_be_a64_dproc2_word(1577082880, A1, A2, A3);
+        'v-aese' -> xa_be_a64_dproc2_word(1311262720, A1, A2, 0);
+        'v-aesmc' -> xa_be_a64_dproc2_word(1311270912, A1, A2, 0);
+        'v-pmull' -> xa_be_a64_dproc2_word(249618432, A1, A2, A3);
+        'v-pmull2' -> xa_be_a64_dproc2_word(1323360256, A1, A2, A3);
+        'v-ext' -> xa_be_a64_dproc2_word(
+            (1845493760 bor al_wrap((xa_be_a64_chk_u(A4, 15, "ext imm4") bsl 11))),
+            A1,
+            A2,
+            A3
+        );
+        'v-rbit' -> xa_be_a64_dproc2_word(1851807744, A1, A2, 0);
+        'v-zip1-d' -> xa_be_a64_dproc2_word(1321220096, A1, A2, A3);
+        'v-ins-s' -> xa_be_a64_v_copy_word(1308630016, 32, A1, A2, A3);
         _ -> error(("Unknown AArch64 opcode: " ++ al_str(Op)))
     end.
 

@@ -4819,7 +4819,8 @@ func xaBeA64EmitRawElfNfs(nfs any) any {
 // Test support for tests/run_air_m5a_selftest.aln: compile the privileged `(air-module ...)` form that heads `forms`
 // (full RA, or the fast RA after a leading `(fast-ra)` form) and emit a raw ELF of the remaining raw driver forms
 // (which define `_start`) followed by the compiled code, which skips the raw-form normalization (its
-// `movz`/`movk` operands are already internal). Raises on a parse or compile error.
+// `movz`/`movk` operands are already internal) and the module data records (f64 constant pools). Raises on a parse or
+// compile error.
 func xaBeA64EmitAirRawElf(forms any) any {
 	fastP := alEqual(alHead(forms), []any{alSym("fast-ra")})
 	fs := func() any { if alTruthy(fastP) { return alTail(forms) }; return forms }()
@@ -4828,7 +4829,15 @@ func xaBeA64EmitAirRawElf(forms any) any {
 	if alTruthy(xaAirErrP(cr)) {
 		panic(alCat("xa-be-a64-emit-air-raw-elf: ", alStr(alTail(cr))))
 	} else {
-		return xaBeA64EmitRawElfNfs(xaAppendFast(xaBeA64NormRawForms(alTail(fs), nil), xaBeA64NeonCatIrs(nth(0, alTail(cr)), nil)))
+		return xaBeA64EmitRawElfNfs(
+			xaAppendFast(
+				xaBeA64NormRawForms(alTail(fs), nil),
+				xaAppendFast(
+					xaBeA64NeonCatIrs(nth(0, alTail(cr)), nil),
+					xaBeA64X86dataToA64Loop(reverse(xaCmodXcmdata(nth(1, alTail(cr)))), nil),
+				),
+			),
+		)
 	}
 }
 

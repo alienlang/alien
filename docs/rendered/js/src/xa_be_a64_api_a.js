@@ -864,6 +864,7 @@ function xaBeA64RcsKnownOpP(op) {
     case sym("fmadd-d"):
     case sym("fmsub-d"):
     case sym("fcmp-d"):
+    case sym("fcsel-d"):
     case sym("fmov-dd"):
     case sym("fmov-dx"):
     case sym("fmov-xd"):
@@ -893,6 +894,7 @@ function xaBeA64RcsKnownOpP(op) {
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
+    case sym("fmov-di"):
     case sym("v-add"):
     case sym("v-sub"):
     case sym("v-mul"):
@@ -1461,6 +1463,7 @@ function xaBeA64RcsSubstIns(ins, remapM) {
     case sym("fmadd-d"):
     case sym("fmsub-d"):
     case sym("fcmp-d"):
+    case sym("fcsel-d"):
     case sym("fmov-dd"):
     case sym("fadd-s"):
     case sym("fsub-s"):
@@ -1484,6 +1487,7 @@ function xaBeA64RcsSubstIns(ins, remapM) {
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
+    case sym("fmov-di"):
     case sym("v-add"):
     case sym("v-sub"):
     case sym("v-mul"):
@@ -1888,6 +1892,7 @@ function xaBeA64RcsUsesFpSpLrP(ins) {
     case sym("fmadd-d"):
     case sym("fmsub-d"):
     case sym("fcmp-d"):
+    case sym("fcsel-d"):
     case sym("fmov-dd"):
     case sym("fadd-s"):
     case sym("fsub-s"):
@@ -1911,6 +1916,7 @@ function xaBeA64RcsUsesFpSpLrP(ins) {
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
+    case sym("fmov-di"):
     case sym("v-add"):
     case sym("v-sub"):
     case sym("v-mul"):

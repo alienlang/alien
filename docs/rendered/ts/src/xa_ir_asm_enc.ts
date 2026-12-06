@@ -497,6 +497,8 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 160n:
     case 179n:
     case 181n:
+    case 184n:
+    case 185n:
     case 192n:
     case 193n:
     case 194n:
@@ -1523,6 +1525,14 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
     {
       return xaEncXxRaw(102n, 100n, nth(1n, ins), nth(2n, ins), acc);
     }
+    case 184n:
+    {
+      return xaEncXxRaw(242n, 93n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 185n:
+    {
+      return xaEncXxRaw(242n, 95n, nth(1n, ins), nth(2n, ins), acc);
+    }
     case 192n:
     {
       return xaEncXxRaw(102n, 212n, nth(1n, ins), nth(2n, ins), acc);
@@ -1538,14 +1548,6 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
     case 195n:
     {
       return xaEncXxRaw(102n, 219n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 184n:
-    {
-      throw new Error("xa-enc-inst-raw: op 184 is reserved/unsupported");
-    }
-    case 185n:
-    {
-      throw new Error("xa-enc-inst-raw: op 185 is reserved/unsupported");
     }
     case 186n:
     {

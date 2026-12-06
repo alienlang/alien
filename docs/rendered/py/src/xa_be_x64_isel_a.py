@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 126 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 127 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -706,33 +706,46 @@ def xa_be_x64_emit_alu_ovf_core(rr_op, cc, d_res, d_flag, mat_flag_p, op_a, op_b
     r_res = (dg if (dg >= 0) else t0)
     r_flg = (fg if (al_truthy(mat_flag_p) and (fg >= 0)) else t0)
     st0 = (xa_be_x64_emit([3, 5, tmp0, t0], st) if al_truthy(need_t0) else st)
-    st1 = (
-        (
+    b_imm = (
+        xa_air_v_op_arg1(op_b)
+        if (al_num_eq(rr_op, 37) and
+            al_eq(xa_air_v_op_tag(op_b), sym("imm-i")) and
+            al_truthy(xa_be_x64_i32_fits(xa_air_v_op_arg1(op_b))))
+        else None
+    )
+    st1 = ((
+        xa_be_x64_emit([77, r_res, ag, b_imm], st0)
+        if (ag >= 0)
+        else (
             lambda __th_1:
                 (
                     lambda __th_2:
-                        (
-                            lambda __th_3:
-                                xa_be_x64_emit([rr_op, r_res, 11], __th_3)
-                        )(xa_be_x64_load_op_gpr(op_a, r_res, loc_map, vmap, fr, None, data_map, __th_2))
-                )(xa_be_x64_emit([1, 11, bg], __th_1))
+                        xa_be_x64_emit([77, r_res, r_res, b_imm], __th_2)
+                )(xa_be_x64_load_op_gpr(op_a, r_res, loc_map, vmap, fr, None, data_map, __th_1))
         )(st0)
-        if (al_num_eq(bg, r_res) and (not al_equal(a_xloc, b_xloc)))
-        else (
-            lambda s1:
-                (
-                    xa_be_x64_emit([rr_op, r_res, bg], s1)
-                    if (bg >= 0)
-                    else (
-                        lambda __th_1:
-                            (
-                                lambda __th_2:
-                                    xa_be_x64_emit([rr_op, r_res, 11], __th_2)
-                            )(xa_be_x64_load_op_gpr(op_b, 11, loc_map, vmap, fr, None, data_map, __th_1))
-                    )(s1)
-                )
-        )(xa_be_x64_load_op_gpr(op_a, r_res, loc_map, vmap, fr, None, data_map, st0))
-    )
+    ) if (not (b_imm is None)) else ((
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            xa_be_x64_emit([rr_op, r_res, 11], __th_3)
+                    )(xa_be_x64_load_op_gpr(op_a, r_res, loc_map, vmap, fr, None, data_map, __th_2))
+            )(xa_be_x64_emit([1, 11, bg], __th_1))
+    )(st0) if (al_num_eq(bg, r_res) and (not al_equal(a_xloc, b_xloc))) else (
+        lambda s1:
+            (
+                xa_be_x64_emit([rr_op, r_res, bg], s1)
+                if (bg >= 0)
+                else (
+                    lambda __th_1:
+                        (
+                            lambda __th_2:
+                                xa_be_x64_emit([rr_op, r_res, 11], __th_2)
+                        )(xa_be_x64_load_op_gpr(op_b, 11, loc_map, vmap, fr, None, data_map, __th_1))
+                )(s1)
+            )
+    )(xa_be_x64_load_op_gpr(op_a, r_res, loc_map, vmap, fr, None, data_map, st0))))
     st2 = (xa_be_x64_store_gpr(d_res, r_res, st1) if (dg < 0) else st1)
     st4 = (
         st2
@@ -4348,4 +4361,24 @@ def xa_be_x64_emit_call_ext(dsts, args, loc_map, vmap, fr, valtbl, data_map, st)
                     )(xa_be_x64_emit([9, c_name], __th_1))
             )(st3)
             return xa_be_x64_emit_recv_c_ret(dsts, loc_map, vmap, fr, st4)
+
+# `l.fmin` / `l.fmax` (exact `(a < b) ? a : b` / `(a > b) ? a : b`, the branchless f64 select the AIR-L pass
+# xa-air-opt-l-fminmax-fn fuses) as scalar `minsd` / `maxsd` (MIR 184 / 185) with `a` in the destination: SSE2
+# returns the second operand on NaN and on equal (signed-zero) operands, which is that select bit-for-bit. Not
+# commutative, so a `b` living in the destination register goes through a temp (xa-be-x64-emit-xmm-binop-ex).
+def xa_be_x64_emit_fminmax(opstr, d0_xloc, args, loc_map, vmap, fr, data_map, st):
+    return xa_be_x64_emit_xmm_binop_ex(
+        (184 if al_equal(opstr, "l.fmin") else 185),
+        d0_xloc,
+        nth(0, args),
+        nth(1, args),
+        loc_map,
+        vmap,
+        fr,
+        data_map,
+        st,
+        "f64",
+        None,
+        None
+    )
 

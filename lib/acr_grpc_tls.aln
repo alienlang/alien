@@ -15,6 +15,7 @@
   (import acr_net :as net)
   (import acr_h2 :as h2)
   (import acr_tls :as tls)
+  (import acr_tls_pqc :as tpq)
   (import acr_grpc_codec :as gc)
   (import acr_supervisor :as sup)
 
@@ -56,11 +57,11 @@
         (grpctlsdir-with-seq-hi (grpctlsdir-with-seq-lo d 0) (fx+ (grpctlsdir-seq-hi d) 1))
         (grpctlsdir-with-seq-lo d lo))))
 
-  ;; KeyUpdate installs the next traffic secret and restarts this direction at sequence zero.
+  ;; KeyUpdate installs the next traffic secret (under the suite hash of the direction's key) and restarts this
+  ;; direction at sequence zero.
   (def tls-dir-rotate ((d GrpcTlsDir)) -> GrpcTlsDir
-    (let ((sec (tls/hkdf-expand-label (grpctlsdir-secret d) "traffic upd" "" 32)))
-      (make-grpctlsdir sec (tls/hkdf-expand-label sec "key" "" (len (grpctlsdir-key d)))
-        (tls/hkdf-expand-label sec "iv" "" 12) 0 0)))
+    (let ((nx (tpq/tls-next-traffic (grpctlsdir-secret d) (grpctlsdir-key d))))
+      (make-grpctlsdir (at nx 0) (at nx 1) (at nx 2) 0 0)))
 
   ;; XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
   (def- tls-nonce-xor ((iv str) (seq str) (i i64) (acc (list str))) -> str
@@ -78,8 +79,7 @@
              (nonce (tls-dir-nonce d))
              (header (cat (bytes-byte 23) (gc/u16-be 771) (gc/u16-be (fx+ (len body) 17))))
              (inner (cat body (bytes-byte typ)))
-             (wire (cat header (if (fx= (len key) 16) (tls/aes128-gcm-encrypt key nonce header inner)
-                                (tls/aead-encrypt key nonce header inner))))
+             (wire (cat header (tpq/tls-record-seal key nonce header inner)))
              (left (tls-left until)))
         (and (not (fx= left 0)) (equal (net/acr-tcp-write-opt fd wire left) (len wire))))))
 
@@ -129,8 +129,7 @@
                    (wire (sub all 5 (fx+ 5 n)))
                    (key (grpctlsdir-key d))
                    (nonce (tls-dir-nonce d))
-                   (inner (if (fx= (len key) 16) (tls/aes128-gcm-decrypt key nonce header wire)
-                            (tls/aead-decrypt key nonce header wire)))
+                   (inner (tpq/tls-record-open key nonce header wire))
                    (rec (if (null inner) nil (tls-inner inner (fx- (len inner) 1)))))
               (if (null rec) nil (cons rec (sub all (fx+ 5 n) (len all))))))))))
 

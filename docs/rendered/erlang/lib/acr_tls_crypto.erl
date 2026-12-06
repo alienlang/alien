@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 81 fns, 2 structs | 0 effectful]
+% [Alien pure view (erlang) | 90 fns, 2 structs | 0 effectful]
 -module(acr_tls_crypto).
--export([bytes_ct_eq/2, ascii_lower_byte/1, bytes_xor/2, bytes_u16_be/1, bytes_u24_be/1, bytes_u32_be/1, word64_be/1, u16_be_at/2, u24_be_at/2, decimal_to_le32/1, le32_decimal/1, u32/1, zero_bytes/1, tls_cipher_key_len/1, hkdf_extract_impl/2, hkdf_expand_impl/3, hkdf_expand_label_impl/4, derive_secret_impl/3, zero_key/0, tls13_derive_hs_secrets/3, tls13_derive_app_secrets/3, tls13_finished_verify/2, word64_add/2, sha512_impl/1, ed_identity/0, ed_table_store/3, ed_table_entry/3, ed_expand_secret/1, ed_hash_to_scalar/1, p256_decode_public/1, ecdsa_p256_verify_impl/3, p256_scalar_ok/1, ecdsa_p256_public_key_impl/1, ecdsa_p256_sign_impl/2, rsa_pss_sha256_verify_impl/4, rsa_pkcs1_sha256_verify_impl/4, der_wrap/2, der_seq/1, der_bitstring/1, ed25519_oid/0]).
+-export([bytes_ct_eq/2, ascii_lower_byte/1, bytes_xor/2, bytes_u16_be/1, bytes_u24_be/1, bytes_u32_be/1, word64_be/1, u16_be_at/2, u24_be_at/2, decimal_to_le32/1, le32_decimal/1, u32/1, zero_bytes/1, tls_cipher_key_len/1, tls_cipher_hash_len/1, tls_hash/2, tls_th/2, tls_hmac/3, tls_traffic_key/2, tls_traffic_iv/2, tls_key_cipher/1, hkdf_extract_h/3, hkdf_extract_impl/2, hkdf_expand_impl/3, hkdf_expand_label_h/5, hkdf_expand_label_impl/4, derive_secret_h/4, derive_secret_impl/3, zero_key/0, tls13_derive_hs_secrets/3, tls13_derive_app_secrets/3, tls13_finished_verify/2, word64_add/2, sha512_impl/1, sha384_impl/1, hmac_sha384_impl/2, ed_identity/0, ed_table_store/3, ed_table_entry/3, ed_expand_secret/1, ed_hash_to_scalar/1, p256_decode_public/1, ecdsa_p256_verify_impl/3, p256_scalar_ok/1, ecdsa_p256_public_key_impl/1, ecdsa_p256_sign_impl/2, rsa_pss_sha256_verify_impl/4, rsa_pkcs1_sha256_verify_impl/4, der_wrap/2, der_seq/1, der_bitstring/1, ed25519_oid/0]).
 
 %% Represent an unsigned 64-bit word as two independent fixnum lanes.
 -record(word64, {hi, lo}).
@@ -127,13 +127,75 @@ zero_bytes_run(N) ->
 zero_bytes(N) ->
     zero_bytes_run(N).
 
-%% AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32.
+%% AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32
+%% (TLS_AES_256_GCM_SHA384 0x1302 and TLS_CHACHA20_POLY1305_SHA256 0x1303).
 % -spec tls_cipher_key_len(integer()) -> integer().
 tls_cipher_key_len(Cipher) ->
     case (Cipher =:= 4865) of
         true -> 16;
         false -> 32
     end.
+
+%% Hash.length of a suite's transcript hash and HKDF: 48 for TLS_AES_256_GCM_SHA384 (0x1302), else 32.
+% -spec tls_cipher_hash_len(integer()) -> integer().
+tls_cipher_hash_len(Cipher) ->
+    case (Cipher =:= 4866) of
+        true -> 48;
+        false -> 32
+    end.
+
+%% Hash msg with SHA-384 when hl is 48 and SHA-256 otherwise.
+% -spec tls_hash(integer(), string()) -> string().
+tls_hash(Hl, Msg) ->
+    case (Hl =:= 48) of
+        true -> sha384_impl(Msg);
+        false -> sha256(Msg)
+    end.
+
+%% Transcript-Hash(msgs) under the negotiated suite's hash.
+% -spec tls_th(integer(), string()) -> string().
+tls_th(Cipher, Msgs) ->
+    tls_hash(tls_cipher_hash_len(Cipher), Msgs).
+
+%% HMAC with SHA-384 when hl is 48 and SHA-256 otherwise.
+% -spec tls_hmac(integer(), string(), string()) -> string().
+tls_hmac(Hl, Key, Msg) ->
+    case (Hl =:= 48) of
+        true -> hmac_sha384_impl(Key, Msg);
+        false -> hmac_sha256(Key, Msg)
+    end.
+
+%% Record protection key from a traffic secret. An AES-256-GCM key carries one trailing 0x02 suite byte
+%% (33 bytes), so record sealing and the RFC 8446 5.5 budget dispatch on key length alone:
+%% 16 AES-128-GCM, 32 ChaCha20-Poly1305, 33 AES-256-GCM.
+% -spec tls_traffic_key(integer(), string()) -> string().
+tls_traffic_key(Cipher, Secret) ->
+    K = hkdf_expand_label_h(tls_cipher_hash_len(Cipher), Secret, "key", "", tls_cipher_key_len(Cipher)),
+    case (Cipher =:= 4866) of
+        true -> (K ++ bytes_byte(2));
+        false -> K
+    end.
+
+%% Record protection IV (12 bytes) from a traffic secret under the suite's hash.
+% -spec tls_traffic_iv(integer(), string()) -> string().
+tls_traffic_iv(Cipher, Secret) ->
+    hkdf_expand_label_h(tls_cipher_hash_len(Cipher), Secret, "iv", "", 12).
+
+%% Suite of a record key as tls-traffic-key builds it: 16 bytes 0x1301, 33 bytes 0x1302, else 0x1303.
+% -spec tls_key_cipher(string()) -> integer().
+tls_key_cipher(Key) ->
+    case (al_len(Key) =:= 16) of
+        true -> 4865;
+        false -> case (al_len(Key) =:= 33) of
+            true -> 4866;
+            false -> 4867
+        end
+    end.
+
+%% HKDF-Extract(salt, ikm) = HMAC-Hash(salt, ikm) with the hl-byte hash.
+% -spec hkdf_extract_h(integer(), string(), string()) -> string().
+hkdf_extract_h(Hl, Salt, Ikm) ->
+    tls_hmac(Hl, Salt, Ikm).
 
 %% HKDF-Extract(salt, ikm) = HMAC-SHA256(salt, ikm).
 % -spec hkdf_extract_impl(string(), string()) -> string().
@@ -142,45 +204,62 @@ hkdf_extract_impl(Salt, Ikm) ->
 
 %% Derive HKDF blocks with a one-byte counter that terminates before it can wrap.
 % local
-% -spec hkdf_expand_loop(string(), string(), integer(), integer(), string(), string()) -> string().
-hkdf_expand_loop(Prk, Info, N, I, Prev, Acc) ->
+% -spec hkdf_expand_loop(integer(), string(), string(), integer(), integer(), string(), string()) -> string().
+hkdf_expand_loop(Hl, Prk, Info, N, I, Prev, Acc) ->
     case (al_len(Acc) >= N) of
         true -> al_sub(Acc, 0, N);
         false ->
-            Block = hmac_sha256(Prk, (Prev ++ Info ++ bytes_byte(I))),
-            hkdf_expand_loop(Prk, Info, N, al_wrap((I + 1)), Block, (Acc ++ Block))
+            Block = tls_hmac(Hl, Prk, (Prev ++ Info ++ bytes_byte(I))),
+            hkdf_expand_loop(Hl, Prk, Info, N, al_wrap((I + 1)), Block, (Acc ++ Block))
+    end.
+
+%% Expand up to 255 hash blocks as required by RFC 5869.
+% local
+% -spec hkdf_expand_h(integer(), string(), string(), integer()) -> string().
+hkdf_expand_h(Hl, Prk, Info, Length) ->
+    case ((Length < 0) orelse (Length > al_wrap((255 * Hl)))) of
+        true -> error("Invalid HKDF output length");
+        false -> hkdf_expand_loop(Hl, Prk, Info, Length, 1, "", "")
     end.
 
 %% Expand up to 255 SHA-256 blocks as required by RFC 5869.
 % -spec hkdf_expand_impl(string(), string(), integer()) -> string().
 hkdf_expand_impl(Prk, Info, Length) ->
-    case ((Length < 0) orelse (Length > 8160)) of
-        true -> error("Invalid HKDF output length");
-        false -> hkdf_expand_loop(Prk, Info, Length, 1, "", "")
-    end.
+    hkdf_expand_h(32, Prk, Info, Length).
 
-%% Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding.
-% -spec hkdf_expand_label_impl(string(), string(), string(), integer()) -> string().
-hkdf_expand_label_impl(Secret, Label, Context, Length) ->
+%% Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash.
+% -spec hkdf_expand_label_h(integer(), string(), string(), string(), integer()) -> string().
+hkdf_expand_label_h(Hl, Secret, Label, Context, Length) ->
     TlsLabel = ("tls13 " ++ Label),
     case ((Label =:= "") orelse
         (al_len(TlsLabel) > 255) orelse
         (al_len(Context) > 255) orelse
         (Length < 0) orelse
-        (Length > 8160)) of
+        (Length > al_wrap((255 * Hl)))) of
         true -> error("Invalid TLS HKDF label or length");
         false ->
-            hkdf_expand_impl(
+            hkdf_expand_h(
+                Hl,
                 Secret,
                 (bytes_u16_be(Length) ++ bytes_byte(al_len(TlsLabel)) ++ TlsLabel ++ bytes_byte(al_len(Context)) ++ Context),
                 Length
             )
     end.
 
+%% Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256).
+% -spec hkdf_expand_label_impl(string(), string(), string(), integer()) -> string().
+hkdf_expand_label_impl(Secret, Label, Context, Length) ->
+    hkdf_expand_label_h(32, Secret, Label, Context, Length).
+
+%% Derive-Secret(secret, label, messages) for the hl-byte hash.
+% -spec derive_secret_h(integer(), string(), string(), string()) -> string().
+derive_secret_h(Hl, Secret, Label, Messages) ->
+    hkdf_expand_label_h(Hl, Secret, Label, tls_hash(Hl, Messages), Hl).
+
 %% Derive-Secret for TLS 1.3 key schedule.
 % -spec derive_secret_impl(string(), string(), string()) -> string().
 derive_secret_impl(Secret, Label, Messages) ->
-    hkdf_expand_label_impl(Secret, Label, sha256(Messages), 32).
+    derive_secret_h(32, Secret, Label, Messages).
 
 %% 32 zero bytes for HKDF inputs.
 % -spec zero_key() -> string().
@@ -201,24 +280,25 @@ tls13_derive_hs_secrets(SharedSecret, HelloHash, KeyLen) ->
     SIv = hkdf_expand_label_impl(SHs, "iv", "", 12),
     #{'hs-secret' => HsSecret, 'c-hs' => CHs, 's-hs' => SHs, 'c-key' => CKey, 'c-iv' => CIv, 's-key' => SKey, 's-iv' => SIv}.
 
-%% Derive TLS 1.3 application secrets from the hash through server Finished, with suite key-len.
+%% Derive TLS 1.3 application secrets and record keys of cipher from the hash through server Finished.
 % -spec tls13_derive_app_secrets(string(), string(), integer()) -> #{atom() => string()}.
-tls13_derive_app_secrets(HsSecret, FullHash, KeyLen) ->
-    Derived = derive_secret_impl(HsSecret, "derived", ""),
-    Master = hkdf_extract_impl(Derived, zero_key()),
-    CAp = hkdf_expand_label_impl(Master, "c ap traffic", FullHash, 32),
-    SAp = hkdf_expand_label_impl(Master, "s ap traffic", FullHash, 32),
-    CKey = hkdf_expand_label_impl(CAp, "key", "", KeyLen),
-    CIv = hkdf_expand_label_impl(CAp, "iv", "", 12),
-    SKey = hkdf_expand_label_impl(SAp, "key", "", KeyLen),
-    SIv = hkdf_expand_label_impl(SAp, "iv", "", 12),
-    #{'c-key' => CKey, 'c-iv' => CIv, 's-key' => SKey, 's-iv' => SIv, 'c-ap' => CAp, 's-ap' => SAp}.
+tls13_derive_app_secrets(HsSecret, FullHash, Cipher) ->
+    Hl = tls_cipher_hash_len(Cipher),
+    Derived = derive_secret_h(Hl, HsSecret, "derived", ""),
+    Master = hkdf_extract_h(Hl, Derived, zero_bytes(Hl)),
+    CAp = hkdf_expand_label_h(Hl, Master, "c ap traffic", FullHash, Hl),
+    SAp = hkdf_expand_label_h(Hl, Master, "s ap traffic", FullHash, Hl),
+    #{'c-key' => tls_traffic_key(Cipher, CAp), 'c-iv' => tls_traffic_iv(Cipher, CAp), 's-key' => tls_traffic_key(Cipher, SAp), 's-iv' => tls_traffic_iv(Cipher, SAp), 'c-ap' => CAp, 's-ap' => SAp}.
 
-%% Compute finished verify data.
+%% Compute Finished verify_data; a 48-byte base key is a SHA-384 traffic secret, any other a SHA-256 one.
 % -spec tls13_finished_verify(string(), string()) -> string().
 tls13_finished_verify(BaseKey, Th) ->
-    Fk = hkdf_expand_label_impl(BaseKey, "finished", "", 32),
-    hmac_sha256(Fk, Th).
+    Hl = case (al_len(BaseKey) =:= 48) of
+        true -> 48;
+        false -> 32
+    end,
+    Fk = hkdf_expand_label_h(Hl, BaseKey, "finished", "", Hl),
+    tls_hmac(Hl, Fk, Th).
 
 %% Add two SHA-512 words, propagating the low-lane carry before truncating.
 % -spec word64_add(word64(), word64()) -> word64().
@@ -466,6 +546,41 @@ sha512_impl(Msg) ->
         sha512_k(),
         sha512_init(sha512_h0(), 0, al_vec(lists:duplicate(16, 0)))
     ).
+
+%% SHA-384 initial hash values (FIPS 180-4 5.3.4) as (high, low) 32-bit word pairs.
+% local
+% -spec sha384_h0() -> string().
+sha384_h0() ->
+    u32_table_lit([3418070365, 3238371032, 1654270250, 914150663, 2438529370, 812702999, 355462360, 4144912697, 1731405415, 4290775857, 2394180231, 1750603025, 3675008525, 1694076839, 1203062813, 3204075428]).
+
+%% Compute the raw, 48-byte SHA-384 digest: SHA-512 compression from the SHA-384 IV, truncated.
+% -spec sha384_impl(string()) -> string().
+sha384_impl(Msg) ->
+    al_sub(sha512_loop(
+    sha512_pad(Msg),
+    0,
+    sha512_k(),
+    sha512_init(sha384_h0(), 0, al_vec(lists:duplicate(16, 0)))
+), 0, 48).
+
+%% XOR every byte of s with the constant c.
+% local
+% -spec xor_const_bytes(string(), integer(), integer(), list(string())) -> string().
+xor_const_bytes(S, C, I, Acc) ->
+    case (I < 0) of
+        true -> bytes_concat(Acc);
+        false -> xor_const_bytes(S, C, al_wrap((I - 1)), al_cons(bytes_byte((al_at(S, I) bxor C)), Acc))
+    end.
+
+%% RFC 2104 / RFC 4231 HMAC-SHA384 (128-byte block; longer keys are hashed first).
+% -spec hmac_sha384_impl(string(), string()) -> string().
+hmac_sha384_impl(Key, Msg) ->
+    K = case (al_len(Key) > 128) of
+        true -> sha384_impl(Key);
+        false -> Key
+    end,
+    Kb = (K ++ zero_bytes(al_wrap((128 - al_len(K))))),
+    sha384_impl((xor_const_bytes(Kb, 92, 127, nil) ++ sha384_impl((xor_const_bytes(Kb, 54, 127, nil) ++ Msg)))).
 
 %% Ed25519 identity point.
 % -spec ed_identity() -> list(field()).
@@ -783,88 +898,23 @@ ecdsa_p256_verify_impl(PublicKey, Msg, Signature) ->
             end
     end.
 
-%% The NIST P-256 base point G in Jacobian form.
-% local
-% -spec p256_generator() -> p256point().
-p256_generator() ->
-    make_p256point(
-        "48439561293906451759052585252797914202762949526041747995844080717082404635286",
-        "36134250956749795798585127919587881956611106672985015071877198253568414405109",
-        "1"
-    ).
-
-%% Montgomery ladder over the 33-byte big-endian scalar kb from bit i down to 0, keeping r1 = r0 + G.
-%% Each step performs exactly one add and one double whatever the bit, so the step sequence is fixed.
-% local
-% -spec p256_ladder(string(), integer(), p256point(), p256point()) -> p256point().
-p256_ladder(Kb, I, R0, R1) ->
-    case (I < 0) of
-        true -> R0;
-        false ->
-            Bit = ((al_at(Kb, al_wrap((32 - (I bsr 3)))) bsr ((I band 7) band 63)) band 1),
-            Sum = p256_add(R0, R1),
-            Dbl = p256_double(
-                case (Bit =:= 1) of
-                    true -> R1;
-                    false -> R0
-                end
-            ),
-            case (Bit =:= 1) of
-                true -> p256_ladder(Kb, al_wrap((I - 1)), Sum, Dbl);
-                false -> p256_ladder(Kb, al_wrap((I - 1)), Dbl, Sum)
-            end
-    end.
-
-%% Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) lies in [2^256, 2^257) and is
-%% congruent to k, so every signature runs 257 ladder steps whatever the leading zero bits of k (n is the order).
-% local
-% -spec p256_mul_base_secret(string()) -> p256point().
-p256_mul_base_secret(Kb) ->
-    Pn = 115792089210356248762697446949407573529996955224135760342422259061068512044369,
-    K1 = (al_int(be_to_decimal_loop(Kb, 0, "0")) + Pn),
-    K2 = case (K1 < 115792089237316195423570985008687907853269984665640564039457584007913129639936) of
-        true -> (K1 + Pn);
-        false -> K1
-    end,
-    p256_ladder(
-        int_string_to_be_loop(al_str(K2), 33, nil),
-        255,
-        p256_generator(),
-        p256_double(p256_generator())
-    ).
-
-%% Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point (p is the field prime).
-% local
-% -spec p256_encode_affine(p256point()) -> string().
-p256_encode_affine(P) ->
-    Pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951,
-    Zi = al_int(mod_pow_loop(al_str(al_mod(al_int(p256point_z(P)), Pp)), al_str((Pp - 2)), al_str(Pp), "1")),
-    Zi2 = al_mod((Zi * Zi), Pp),
-    Zi3 = al_mod((Zi2 * Zi), Pp),
-    (bytes_byte(4) ++ int_string_to_be_loop(al_str(al_mod((al_int(p256point_x(P)) * Zi2), Pp)), 32, nil) ++ int_string_to_be_loop(al_str(al_mod((al_int(p256point_y(P)) * Zi3), Pp)), 32, nil)).
-
-%% A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n.
+%% A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n, checked branch-free on fixed
+%% radix-2^52 limbs by exp.x509_crypto (no BigInt conversion of the secret; only the accept bit is released).
 % -spec p256_scalar_ok(string()) -> boolean().
 p256_scalar_ok(D) ->
-    case (al_len(D) =:= 32) of
-        true ->
-            begin
-                V = al_int(be_to_decimal_loop(D, 0, "0")),
-                ((V > 0) andalso
-                    (V < 115792089210356248762697446949407573529996955224135760342422259061068512044369))
-            end;
-        false -> nil
-    end.
+    exp_x509_crypto:p256_scalar_ok_p(D).
 
-%% Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range.
+%% Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range,
+%% with the constant-time fixed-window Montgomery ladder of exp.x509_crypto.
 % -spec ecdsa_p256_public_key_impl(string()) -> string() | nil.
 ecdsa_p256_public_key_impl(PrivateKey) ->
-    case (not al_truthy(p256_scalar_ok(PrivateKey))) of
-        true -> nil;
-        false -> p256_encode_affine(p256_mul_base_secret(PrivateKey))
+    case exp_x509_crypto:p256_public_key(PrivateKey) of
+        _ -> pub;
+        _ -> nil;
+        _ -> nil
     end.
 
-%% Minimal positive DER INTEGER for a 32-byte unsigned big-endian value (zero bytes stripped from i).
+%% Minimal positive DER INTEGER for a 32-byte unsigned big-endian public value (zero bytes stripped from i).
 % local
 % -spec der_uint32_bytes(string(), integer()) -> string().
 der_uint32_bytes(V, I) ->
@@ -876,60 +926,14 @@ der_uint32_bytes(V, I) ->
         end
     end.
 
-%% One ECDSA attempt with nonce bytes kb (1 <= k < n): DER ECDSA-Sig-Value, or nil if r or s is zero.
-% local
-% -spec ecdsa_p256_sign_with(string(), string(), string()) -> string() | nil.
-ecdsa_p256_sign_with(DBytes, ZBytes, Kb) ->
-    Pn = 115792089210356248762697446949407573529996955224135760342422259061068512044369,
-    D = al_int(be_to_decimal_loop(DBytes, 0, "0")),
-    Z = al_int(be_to_decimal_loop(ZBytes, 0, "0")),
-    K = al_int(be_to_decimal_loop(Kb, 0, "0")),
-    R = al_mod(al_int(p256_affine_x(p256_mul_base_secret(Kb))), Pn),
-    S = al_mod((al_int(mod_pow_loop(al_str(al_mod(K, Pn)), al_str((Pn - 2)), al_str(Pn), "1")) * (Z + (R * D))), Pn),
-    case ((R == 0) orelse (S == 0)) of
-        true -> nil;
-        false -> der_seq((der_uint32_bytes(int_string_to_be_loop(al_str(R), 32, nil), 0) ++ der_uint32_bytes(int_string_to_be_loop(al_str(S), 32, nil), 0)))
-    end.
-
-%% RFC 6979 3.2 step h for qlen = hlen = 256: T = V = HMAC_K(V); sign when 1 <= T < n and r, s are
-%% nonzero, else K = HMAC_K(V || 0x00), V = HMAC_K(V) and retry (bounded; failure is astronomically rare).
-% local
-% -spec ecdsa_rfc6979_loop(string(), string(), string(), string(), integer()) -> string() | nil.
-ecdsa_rfc6979_loop(D, Z, Kk, V0, Tries) ->
-    case (Tries =< 0) of
-        true -> nil;
-        false ->
-            V = hmac_sha256(Kk, V0),
-            Sig = case al_truthy(p256_scalar_ok(V)) of
-                true -> ecdsa_p256_sign_with(D, Z, V);
-                false -> nil
-            end,
-            case (not (Sig =:= nil orelse Sig =:= [])) of
-                true -> Sig;
-                false ->
-                    Kk2 = hmac_sha256(Kk, (V ++ bytes_byte(0))),
-                    ecdsa_rfc6979_loop(D, Z, Kk2, hmac_sha256(Kk2, V), al_wrap((Tries - 1)))
-            end
-    end.
-
-%% Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key
-%% outside 1 <= d < n. The hash is reduced mod n (bits2octets) before seeding HMAC-DRBG.
+%% Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key outside
+%% 1 <= d < n. The secret scalars d, k, k^-1 and s stay in exp.x509_crypto fixed-limb Montgomery arithmetic.
 % -spec ecdsa_p256_sign_impl(string(), string()) -> string() | nil.
 ecdsa_p256_sign_impl(PrivateKey, Msg) ->
-    case (not al_truthy(p256_scalar_ok(PrivateKey))) of
-        true -> nil;
-        false ->
-            H1 = int_string_to_be_loop(
-                al_str(al_mod(al_int(be_to_decimal_loop(sha256(Msg), 0, "0")), 115792089210356248762697446949407573529996955224135760342422259061068512044369)),
-                32,
-                nil
-            ),
-            One = bytes_u64(72340172838076673),
-            V0 = (One ++ One ++ One ++ One),
-            K1 = hmac_sha256(zero_bytes(32), (V0 ++ bytes_byte(0) ++ PrivateKey ++ H1)),
-            V1 = hmac_sha256(K1, V0),
-            K2 = hmac_sha256(K1, (V1 ++ bytes_byte(1) ++ PrivateKey ++ H1)),
-            ecdsa_rfc6979_loop(PrivateKey, H1, K2, hmac_sha256(K2, V1), 64)
+    case exp_x509_crypto:p256_sign(PrivateKey, Msg) of
+        _ -> der_seq((der_uint32_bytes(al_car(rs), 0) ++ der_uint32_bytes(al_cdr(rs), 0)));
+        _ -> nil;
+        _ -> nil
     end.
 
 %% Expand MGF1-SHA256 blocks until exactly mask-len bytes have been produced.

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 26 fns, 3 structs | 0 effectful]
+// [Alien pure view (go) | 28 fns, 3 structs | 0 effectful]
 package acr_tls_psk
 
 // Alien semantics helpers used below
@@ -121,7 +121,7 @@ func alTail(x any) any { return x.(AlPair).Tail }
 
 // module acr_tls_psk
 
-// export: tlsclientticket, make-tlsclientticket, tlsclientticket-cipher, tlsclientticket-psk, tlsclientticket-peer-cert, tlsclientticket-alpn, tlsserverticket, make-tlsserverticket, tlsserverticket-psk, tlsserverticket-peer-cert, tlschpsk, tls-psk-max-lifetime, tls-psk-derive-hs-secrets, tls-psk-resumption-master, tls-psk-from-nonce, tls-psk-binder-key, tls-psk-compute-binder, tls-psk-kex-modes-ext, tls-psk-seal-server-ticket, tls-psk-open-server-ticket, tls-psk-build-nst, tls-psk-parse-nst, tls-psk-encode-client-ticket, tls-psk-decode-client-ticket, tls-psk-client-fresh-p, tls-psk-append-ch-ext, tls-psk-parse-ch-ext, tls-psk-check-last-ext, tls-psk-select-identity, tls-psk-ticket-key-32
+// export: tlsclientticket, make-tlsclientticket, tlsclientticket-cipher, tlsclientticket-psk, tlsclientticket-peer-cert, tlsclientticket-alpn, tlsserverticket, make-tlsserverticket, tlsserverticket-psk, tlsserverticket-peer-cert, tlschpsk, tls-psk-max-lifetime, tls-psk-len, tls-psk-derive-hs-secrets, tls-psk-resumption-master, tls-psk-from-nonce, tls-psk-binder-key, tls-psk-compute-binder, tls-psk-kex-modes-ext, tls-psk-seal-server-ticket, tls-psk-open-server-ticket, tls-psk-build-nst, tls-psk-parse-nst, tls-psk-encode-client-ticket, tls-psk-decode-client-ticket, tls-psk-client-fresh-p, tls-psk-append-ch-ext, tls-psk-parse-ch-ext, tls-psk-check-last-ext, tls-psk-select-identity, tls-psk-ticket-key-32
 
 // import acr_tls_crypto
 
@@ -194,47 +194,70 @@ func tlsPskTicketKey32(raw string) string {
 	}
 }
 
-// Derive TLS 1.3 handshake secrets from an explicit 32-byte PSK (or zero-key for full handshake)
-// and X25519 shared secret (psk_dhe_ke forward secrecy).
-func tlsPskDeriveHsSecrets(psk string, shared string, chShHash string, keyLen int64) map[AlSym]string {
-	early := hkdfExtractImpl(zeroKey(), psk)
-	derived := deriveSecretImpl(early, "derived", "")
-	hs := hkdfExtractImpl(derived, shared)
-	cHs := hkdfExpandLabelImpl(hs, "c hs traffic", chShHash, 32)
-	sHs := hkdfExpandLabelImpl(hs, "s hs traffic", chShHash, 32)
+// Resumption PSK length (the suite's Hash.length): 48 for TLS_AES_256_GCM_SHA384, else 32.
+func tlsPskLen(cipher int64) int64 {
+	return tlsCipherHashLen(cipher)
+}
+
+// Hash length of a secret: 48 for a SHA-384 secret, 32 for any other.
+// local
+func secretHl(secret string) int64 {
+	if (alLen(secret) == 48) {
+		return 48
+	} else {
+		return 32
+	}
+}
+
+// Derive cipher's TLS 1.3 handshake secrets and record keys from a Hash.length PSK ("" for a full handshake,
+// which uses the all-zero PSK) and the (EC)DHE shared secret (psk_dhe_ke forward secrecy).
+func tlsPskDeriveHsSecrets(psk string, shared string, chShHash string, cipher int64) map[AlSym]string {
+	hl := tlsCipherHashLen(cipher)
+	early := hkdfExtractH(
+		hl,
+		zeroBytes(hl),
+		func() any { if alEqual(psk, "") { return zeroBytes(hl) }; return psk }(),
+	)
+	derived := deriveSecretH(hl, early, "derived", "")
+	hs := hkdfExtractH(hl, derived, shared)
+	cHs := hkdfExpandLabelH(hl, hs, "c hs traffic", chShHash, hl)
+	sHs := hkdfExpandLabelH(hl, hs, "s hs traffic", chShHash, hl)
 	return map[AlSym]string{
 		alSym("hs-secret"): hs,
 		alSym("c-hs"): cHs,
 		alSym("s-hs"): sHs,
-		alSym("c-key"): hkdfExpandLabelImpl(cHs, "key", "", keyLen),
-		alSym("c-iv"): hkdfExpandLabelImpl(cHs, "iv", "", 12),
-		alSym("s-key"): hkdfExpandLabelImpl(sHs, "key", "", keyLen),
-		alSym("s-iv"): hkdfExpandLabelImpl(sHs, "iv", "", 12),
+		alSym("c-key"): tlsTrafficKey(cipher, cHs),
+		alSym("c-iv"): tlsTrafficIv(cipher, cHs),
+		alSym("s-key"): tlsTrafficKey(cipher, sHs),
+		alSym("s-iv"): tlsTrafficIv(cipher, sHs),
 	}
 }
 
 // Derive resumption_master_secret from handshake_secret and transcript hash through client Finished.
 func tlsPskResumptionMaster(hsSecret string, fullTh string) string {
-	derived := deriveSecretImpl(hsSecret, "derived", "")
-	master := hkdfExtractImpl(derived, zeroKey())
-	return hkdfExpandLabelImpl(master, "res master", fullTh, 32)
+	hl := secretHl(hsSecret)
+	derived := deriveSecretH(hl, hsSecret, "derived", "")
+	master := hkdfExtractH(hl, derived, zeroBytes(hl))
+	return hkdfExpandLabelH(hl, master, "res master", fullTh, hl)
 }
 
-// Derive per-ticket resumption PSK: HKDF-Expand-Label(resumption_master_secret, "resumption", nonce, 32).
+// Derive per-ticket resumption PSK: HKDF-Expand-Label(resumption_master_secret, "resumption", nonce, Hash.length).
 func tlsPskFromNonce(resMaster string, nonce string) string {
-	return hkdfExpandLabelImpl(resMaster, "resumption", nonce, 32)
+	hl := secretHl(resMaster)
+	return hkdfExpandLabelH(hl, resMaster, "resumption", nonce, hl)
 }
 
-// Derive the resumption PSK binder finished_key from a 32-byte PSK (RFC 8446 §4.2.11.2).
+// Derive the resumption PSK binder finished_key from a 32- or 48-byte PSK (RFC 8446 §4.2.11.2).
 func tlsPskBinderKey(psk string) string {
-	early := hkdfExtractImpl(zeroKey(), psk)
-	bkey := deriveSecretImpl(early, "res binder", "")
-	return hkdfExpandLabelImpl(bkey, "finished", "", 32)
+	hl := secretHl(psk)
+	early := hkdfExtractH(hl, zeroBytes(hl), psk)
+	bkey := deriveSecretH(hl, early, "res binder", "")
+	return hkdfExpandLabelH(hl, bkey, "finished", "", hl)
 }
 
-// Compute the 32-byte PSK binder HMAC over the truncated ClientHello transcript hash.
+// Compute the Hash.length PSK binder HMAC over the truncated ClientHello transcript hash.
 func tlsPskComputeBinder(psk string, truncTh string) string {
-	return hmacSha256(tlsPskBinderKey(psk), truncTh)
+	return tlsHmac(secretHl(psk), tlsPskBinderKey(psk), truncTh)
 }
 
 // Seal a server ticket blob with ChaCha20-Poly1305 under ticket-key and a 12-byte random nonce.
@@ -253,16 +276,17 @@ func tlsPskOpenServerTicket(ticketKey string, blob string, nowSec int64) *TLSSer
 		nonce := alSub(blob, 0, 12)
 		ct := alSub(blob, 12, alLen(blob))
 		pt := bytesChacha20Poly1305Open(ticketKey, nonce, "alien-tls13-ticket-v1", ct)
-		if ((pt == nil) || (alLen(pt) < 60) || (!(alEqual(alSub(pt, 0, 4), "ATK1")))) {
+		pl := func() any { if ((pt == nil) || (alLen(pt) < 6)) { return 32 }; return tlsPskLen(u16BeAt(pt, 4)) }()
+		if ((pt == nil) || (alLen(pt) < alWrap((28 + pl))) || (!(alEqual(alSub(pt, 0, 4), "ATK1")))) {
 			return nil
 		} else {
 			cipher := u16BeAt(pt, 4)
 			issued := u64BeAt(pt, 6)
 			life := bytesU32beAt(pt, 14)
 			ageAdd := bytesU32beAt(pt, 18)
-			psk := alSub(pt, 22, 54)
-			alen := u16BeAt(pt, 54)
-			pOff := alWrap((56 + alen))
+			psk := alSub(pt, 22, alWrap((22 + pl)))
+			alen := u16BeAt(pt, alWrap((22 + pl)))
+			pOff := alWrap((alWrap((24 + pl)) + alen))
 			if ((life > tlsPskMaxLifetime()) ||
 				(life <= 0) ||
 				(issued < 0) ||
@@ -271,7 +295,7 @@ func tlsPskOpenServerTicket(ticketKey string, blob string, nowSec int64) *TLSSer
 				(alWrap((pOff + 4)) > alLen(pt))) {
 				return nil
 			} else {
-				alpn := alSub(pt, 56, pOff)
+				alpn := alSub(pt, alWrap((24 + pl)), pOff)
 				plen := bytesU32beAt(pt, pOff)
 				pEnd := alWrap((alWrap((pOff + 4)) + plen))
 				if (!(pEnd == alLen(pt))) {
@@ -303,7 +327,7 @@ func tlsPskBuildNst(lifetime int64, ageAdd int64, nonce string, ticket string) s
 // Rejects lifetime == 0 or lifetime > 604800 (7 days, RFC 8446 §4.6.1).
 func tlsPskParseNst(msg string, resMaster string, cipher int64, alpn string, peerCert string, nowSec int64) *TLSClientTicket {
 	n := alLen(msg)
-	if ((n < 17) || (!(alAt(msg, 0) == 4)) || (!(alLen(resMaster) == 32))) {
+	if ((n < 17) || (!(alAt(msg, 0) == 4)) || (!(alLen(resMaster) == tlsPskLen(cipher)))) {
 		return nil
 	} else {
 		life := bytesU32beAt(msg, 4)
@@ -345,16 +369,19 @@ func tlsPskClientFreshP(tkt TLSClientTicket, nowSec int64) bool {
 
 // Deserialize a TLSClientTicket from a binary string; returns nil if malformed or expired.
 func tlsPskDecodeClientTicket(s string, nowSec int64) *TLSClientTicket {
-	if ((alLen(s) < 62) || (!(alEqual(alSub(s, 0, 4), "ACT1")))) {
+	if ((alLen(s) < 62) ||
+		(!(alEqual(alSub(s, 0, 4), "ACT1"))) ||
+		(alLen(s) < alWrap((30 + tlsPskLen(u16BeAt(s, 4)))))) {
 		return nil
 	} else {
 		cipher := u16BeAt(s, 4)
+		pl := tlsPskLen(cipher)
 		recvAt := u64BeAt(s, 6)
 		life := bytesU32beAt(s, 14)
 		ageAdd := bytesU32beAt(s, 18)
-		psk := alSub(s, 22, 54)
-		alen := u16BeAt(s, 54)
-		bOff := alWrap((56 + alen))
+		psk := alSub(s, 22, alWrap((22 + pl)))
+		alen := u16BeAt(s, alWrap((22 + pl)))
+		bOff := alWrap((alWrap((24 + pl)) + alen))
 		if ((life <= 0) ||
 			(life > tlsPskMaxLifetime()) ||
 			(recvAt < 0) ||
@@ -363,7 +390,7 @@ func tlsPskDecodeClientTicket(s string, nowSec int64) *TLSClientTicket {
 			(alWrap((bOff + 2)) > alLen(s))) {
 			return nil
 		} else {
-			alpn := alSub(s, 56, bOff)
+			alpn := alSub(s, alWrap((24 + pl)), bOff)
 			blen := u16BeAt(s, bOff)
 			pOff := alWrap((alWrap((bOff + 2)) + blen))
 			if ((blen == 0) || (alWrap((pOff + 4)) > alLen(s))) {
@@ -397,16 +424,18 @@ func tlsPskKexModesExt() string {
 }
 
 // Append psk_key_exchange_modes (45) + pre_shared_key (41, LAST extension!) to an existing ClientHello
-// message and fill the exact binder HMAC over the truncated transcript (prefix || truncated ClientHello).
+// message and fill the exact binder HMAC over the truncated transcript (prefix || truncated ClientHello),
+// hashed with the ticket suite's hash (binder length bl = Hash.length).
 func tlsPskAppendChExt(chBase string, tkt TLSClientTicket, nowSec int64, transcriptPfx string) string {
+	bl := tlsPskLen(tlsclientticketCipher(tkt))
 	ageS := alWrap((nowSec - tlsclientticketReceivedAt(tkt)))
 	ageMs := func() any { if (ageS < 0) { return 0 }; return alWrap((ageS * 1000)) }()
 	obfAge := (alWrap((ageMs + tlsclientticketAgeAdd(tkt))) & 4294967295)
 	ident := tlsclientticketTicket(tkt)
 	idEntry := alCat(bytesU16Be(alLen(ident)), ident, bytesU32Be(obfAge))
-	pskExtLen := alWrap((alWrap((2 + alLen(idEntry))) + 35))
+	pskExtLen := alWrap((alWrap((2 + alLen(idEntry))) + alWrap((3 + bl))))
 	pskPrefix := alCat(tlsPskKexModesExt(), bytesU16Be(41), bytesU16Be(pskExtLen), bytesU16Be(alLen(idEntry)), idEntry)
-	addTotal := alWrap((alLen(pskPrefix) + 35))
+	addTotal := alWrap((alLen(pskPrefix) + alWrap((3 + bl))))
 	sidLen := alAt(chBase, 38)
 	csOff := alWrap((39 + sidLen))
 	csLen := u16BeAt(chBase, csOff)
@@ -421,8 +450,8 @@ func tlsPskAppendChExt(chBase string, tkt TLSClientTicket, nowSec int64, transcr
 		return chBase
 	} else {
 		truncCh := alCat(bytesByte(1), bytesU24Be(newBodyLen), alSub(chBase, 4, extLenOff), bytesU16Be(newExtLen), alSub(chBase, alWrap((extLenOff + 2)), alLen(chBase)), pskPrefix)
-		binder := tlsPskComputeBinder(tlsclientticketPsk(tkt), sha256(alCat(transcriptPfx, truncCh)))
-		return alCat(truncCh, bytesU16Be(33), bytesByte(32), binder)
+		binder := tlsPskComputeBinder(tlsclientticketPsk(tkt), tlsHash(bl, alCat(transcriptPfx, truncCh)))
+		return alCat(truncCh, bytesU16Be(alWrap((1 + bl))), bytesByte(bl), binder)
 	}
 }
 
@@ -598,7 +627,7 @@ func tlsPskSelectLoop(ids []struct{ Head string; Tail int64 }, binders []string,
 // Select a matching PSK identity from ClientHello pre_shared_key extension; nil falls back to full handshake
 // and a negative index means the selected ticket's binder failed (abort the handshake).
 func tlsPskSelectIdentity(chPsk TLSChPsk, ch string, transcriptPfx string, ticketKey string, cipher int64, alpn string, requireClient bool, nowSec int64) *struct{ Head int64; Tail TLSServerTicket } {
-	truncTh := sha256(alCat(transcriptPfx, alSub(ch, 0, tlschpskTruncLen(chPsk))))
+	truncTh := tlsTh(cipher, alCat(transcriptPfx, alSub(ch, 0, tlschpskTruncLen(chPsk))))
 	return tlsPskSelectLoop(
 		tlschpskIdentities(chPsk),
 		tlschpskBinders(chPsk),

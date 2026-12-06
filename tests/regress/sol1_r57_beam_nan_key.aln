@@ -1,0 +1,110 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; R57: f64-beam-merge admitted every key while its result heap was not full, NaN included. NaN compares false both
+;; ways, so a NaN on top of the max-heap blocked every later admission (an exact top-2 over keys NaN 5 1 3 kept NaN
+;; and 5) and a NaN anywhere broke the heap orders (the candidate min-heap popped it first). A NaN key now ranks as
+;; +inf: the top-2 holds keys 1 and 3 (payloads 2 and 3), and the admitted candidates pop by key: 2 (payload 2), then
+;; 4 (payload 1), then the NaN one (payload 0; key 6 was never admitted past the two best).
+;; R59: f64-beam-sort's insertion pass (m <= k/4) walked all k result slots, so with fewer than k results the
+;; (1e300, -1) sentinels sorted ahead of a +inf result (an admitted NaN) and evicted it: keys 5 NaN with k = 8 gave
+;; payloads (0 -1) for m = 2 but (0 1) for m = 3, and tied keys could come out in a different order per pass. Both
+;; passes now sort only the rn results, by key and then payload, so every m gives the same first m results: (0 1)
+;; twice, (2 0) twice for keys NaN NaN 5 (tied +inf), (1 0 3 2) twice for keys 0 -0 1 0 with k = 16 (-0.0 first),
+;; and no disagreement over 3000 random blocks of NaN, infinite, signed-zero and tied keys (count 0).
+;; R61: the last tie-break compared raw key bits only, so tied keys with NaN payloads of distinct bits (written straight
+;; into the block) could come out in a different order per pass; raw payload bits now break that tie too: 0
+;; disagreements over every rotation, and the full order puts 3 and 4 first, then the NaN payloads by signed bits.
+
+;; A 24-lane f64-vec with keys at lanes 0..3 and a beam block (k results, c candidates) at lane 8.
+(def- with-keys ((a f64) (b f64) (c f64) (d f64) (k i64) (cc i64)) -> f64-vec
+  (f64-beam-reset (f64-vec-from-list (list a b c d 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+                  8 k cc))
+
+;; Payload of the best candidate after n pops of the beam at lane 8 (k = 2: candidates start at lane 16).
+(def- top-after ((s f64-vec) (n i64)) -> f64
+  (if (= n 0) (f64-vec-ref s 17) (top-after (f64-beam-pop s 8) (- n 1))))
+
+;; Stores keys xs at lanes i.. of v.
+(def- put-keys ((v !f64-vec) (xs (list f64)) (i i64)) -> !f64-vec
+  (if (null xs) v (put-keys (f64-vec-set v i (car xs)) (cdr xs) (fx+ i 1))))
+
+;; Keys xs (at most 16) merged into a fresh beam block of k results at lane 16 (payload = key index).
+(def- merged ((xs (list f64)) (k i64)) -> f64-vec
+  (f64-beam-merge (f64-beam-reset (put-keys (f64-vec-make (fx+ 20 (fx* 2 k)) 0.0) xs 0) 16 k 0)
+                  0 (i32-vec-make 0 0) 0 (len xs) 16 (u8-vec-make 0 0)))
+
+;; Payloads of the first m results of (f64-beam-sort s 16 sm).
+(def- pays ((s f64-vec) (sm i64) (m i64)) -> (list f64)
+  (pays-loop (f64-beam-sort s 16 sm) (fx- m 1) nil))
+
+;; Payloads j..0 consed onto acc.
+(def- pays-loop ((s f64-vec) (j i64) (acc (list f64))) -> (list f64)
+  (if (fx< j 0) acc (pays-loop s (fx- j 1) (cons (f64-vec-ref s (fx+ 21 (fx* 2 j))) acc))))
+
+;; The raw bytes of the first m (key, payload) results of (f64-beam-sort s 16 sm).
+(def- head ((s f64-vec) (sm i64) (m i64)) -> str
+  (head-loop (f64-beam-sort s 16 sm) 20 (fx+ 20 (fx* 2 m)) (strbuf-new 64)))
+
+;; Appends lanes i..stop-1 of s as f64 bytes.
+(def- head-loop ((s f64-vec) (i i64) (stop i64) (sb !strbuf)) -> str
+  (if (fx>= i stop) (strbuf-to-str sb) (head-loop s (fx+ i 1) stop (strbuf-push-f64! sb (f64-vec-ref s i)))))
+
+;; MINSTD step.
+(def- rng ((x i64)) -> i64 (fxmod (fx* x 48271) 2147483647))
+
+;; A key drawn from r: NaN, +inf, -inf, 0.0, -0.0, 1.0, 2.0 or an integer in 0..4.
+(def- key-of ((r i64)) -> f64
+  (let ((c (fxmod r 8)))
+    (cond ((fx= c 0) (f64/ 0.0 0.0)) ((fx= c 1) (f64/ 1.0 0.0)) ((fx= c 2) (f64/ -1.0 0.0)) ((fx= c 3) 0.0)
+          ((fx= c 4) (f64* -1.0 0.0)) ((fx= c 5) 1.0) ((fx= c 6) 2.0) (t (f64 (fxmod (fxshr r 3) 5))))))
+
+;; n random keys from seed x consed onto acc, with the next seed.
+(def- keys ((x i64) (n i64) (acc (list f64))) -> (pair (list f64) i64)
+  (if (fx<= n 0) (cons acc x) (keys (rng x) (fx- n 1) (cons (key-of (fxshr x 4)) acc))))
+
+;; bad plus the m in m..k/4 for which the insertion pass and the full heapsort disagree on the first m results.
+(def- check-ms ((s f64-vec) (k i64) (m i64) (bad i64)) -> i64
+  (if (fx> (fx* 4 m) k) bad
+    (check-ms s k (fx+ m 1) (if (equal (head s m m) (sub (head s k k) 0 (fx* 16 m))) bad (fx+ bad 1)))))
+
+;; Disagreements over trials i..n-1 of random blocks (0..16 keys, k in 1..16) from seed x.
+(def- trials ((x i64) (i i64) (n i64) (bad i64)) -> i64
+  (if (fx>= i n) bad
+    (let* ((x1 (rng x)) (x2 (rng x1)) (k (fx+ 1 (fxmod x2 16))) (kp (keys (rng x2) (fxmod x1 17) nil)))
+      (trials (cdr kp) (fx+ i 1) n (check-ms (merged (car kp) k) k 1 bad)))))
+
+;; A NaN with bits hi * 2^32 + lo.
+(def- nan-bits ((hi i64) (lo i64)) -> f64 (bytes-f64-at (cat (bytes-u32 lo) (bytes-u32 hi)) 0))
+
+;; Payloads ps (key kv each) written straight into the result slots of a fresh beam block of k results at lane 16.
+(def- raw-block ((kv f64) (ps (list f64)) (k i64)) -> f64-vec
+  (raw-fill (f64-vec-set (f64-beam-reset (f64-vec-make (fx+ 20 (fx* 2 k)) 0.0) 16 k 0) 19 (f64 (len ps))) kv ps 20))
+
+;; Stores (kv, p) for each p of ps from lane i on.
+(def- raw-fill ((v !f64-vec) (kv f64) (ps (list f64)) (i i64)) -> !f64-vec
+  (if (null ps) v (raw-fill (f64-vec-set (f64-vec-set v i kv) (fx+ i 1) (car ps)) kv (cdr ps) (fx+ i 2))))
+
+;; The raw bytes of the pairs (kv, p) for p in ps.
+(def- want-bytes ((kv f64) (ps (list f64)) (sb !strbuf)) -> str
+  (if (null ps) (strbuf-to-str sb) (want-bytes kv (cdr ps) (strbuf-push-f64! (strbuf-push-f64! sb kv) (car ps)))))
+
+;; Disagreements of m = 2 with the full sort over rotations n..0 of ps (key 1, k = 8), and whether every full sort
+;; equals want.
+(def- rot-check ((ps (list f64)) (n i64) (want str) (bad i64) (ok bool)) -> (pair i64 bool)
+  (if (fx< n 0) (cons bad ok)
+    (let ((s (raw-block 1.0 ps 8)))
+      (rot-check (append (cdr ps) (list (car ps))) (fx- n 1) want
+                 (if (equal (head s 2 2) (sub (head s 8 8) 0 32)) bad (fx+ bad 1)) (and ok (equal (head s 8 5) want))))))
+
+(def main ()
+  (let* ((nan (f64/ 0.0 0.0))
+         (r (f64-beam-sort (f64-beam-merge (with-keys nan 5.0 1.0 3.0 2 0) 0 (i32-vec-make 0 0) 0 4 8 (u8-vec-make 0 0)) 8 2))
+         (c (f64-beam-merge (with-keys nan 4.0 2.0 6.0 2 4) 0 (i32-vec-make 0 0) 0 4 8 (u8-vec-make 0 0)))
+         (s1 (merged (list 5.0 nan) 8))
+         (s2 (merged (list nan nan 5.0) 8))
+         (s3 (merged (list 0.0 (f64* -1.0 0.0) 1.0 0.0) 16)))
+    (list (list (f64-vec-ref r 12) (f64-vec-ref r 13) (f64-vec-ref r 14) (f64-vec-ref r 15))
+          (list (top-after c 0) (top-after c 1) (top-after c 2) (top-after c 3))
+          (list (pays s1 2 2) (pays s1 3 2) (pays s2 2 2) (pays s2 8 2) (pays s3 4 4) (pays s3 16 4)
+                (equal (head s3 4 4) (head s3 16 4)) (trials 12345 0 3000 0))
+          (let ((na (nan-bits 4294443008 1)) (nb (nan-bits 2146959360 1)) (nc (nan-bits 2146959360 2)))
+            (rot-check (list nc na 3.0 nb 4.0) 4 (want-bytes 1.0 (list 3.0 4.0 na nb nc) (strbuf-new 80)) 0 t)))))

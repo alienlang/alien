@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 8 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 7 fns, 0 structs | 6 effectful]
 package acr_http_client
 
 // Alien semantics helpers used below
@@ -169,7 +169,7 @@ func alNarrow[T any](x any) T {
 
 // module acr_http_client
 
-// export: format-http-request-wire, read-http-response-loop, http-request-impl, tls-read-http-response-loop, https-fetch-pinned-impl
+// export: httpclientresp, format-http-request-wire, read-http-response-loop, http-request-impl, tls-read-http-response-loop, https-fetch-pinned-impl
 
 // import acr_net as net
 
@@ -177,13 +177,8 @@ func alNarrow[T any](x any) T {
 
 // import acr_http_parse
 
-// Response maps are heterogeneous maps keyed by symbols; under --strict-types this widens a mixed literal
-// to the caller's value type parameter at zero cost (the constant-false join only steers the type checker).
-// local
-func hrec[U any, V any](m map[AlSym]U) map[AlSym]V {
-	e := func() any { if (0 == 1) { return alSym("hrec") }; return m }()
-	return e
-}
+// Parsed HTTP/1.1 client response record returned by plain TCP and TLS 1.3 client readers.
+type HttpClientResp = map[any]any /* record {:body string; :headers map[string]any; :reason string; :status int64; :version string} */
 
 // Formats a validated HTTP/1.1 request wire message with sanitized headers, Host, Connection, and Content-Length.
 // Suppresses Content-Length when Transfer-Encoding is already supplied.
@@ -216,10 +211,10 @@ func formatHttpRequestWire[K any, U any](host string, port int64, method string,
 // Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
 // responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
 // !caps: !io
-func readHttpResponseLoop[V any](fd int64, buf string, method string, timeoutMs int64, rem1xx int64) struct{ Head *map[AlSym]V; Tail bool } {
+func readHttpResponseLoop(fd int64, buf string, method string, timeoutMs int64, rem1xx int64) struct{ Head *HttpClientResp; Tail bool } {
 	hr := readHeaderBlock(fd, buf, 65536, timeoutMs, 0)
 	if (!(alEq(alAt(hr, 0), alSym("ok")))) {
-		return struct{ Head *map[AlSym]V; Tail bool }{Head: nil, Tail: nil}
+		return struct{ Head *HttpClientResp; Tail bool }{Head: nil, Tail: nil}
 	} else {
 		hdrBlock := alAt(hr, 1)
 		rest0 := alAt(hr, 2)
@@ -229,7 +224,7 @@ func readHttpResponseLoop[V any](fd int64, buf string, method string, timeoutMs 
 		hdrStart := func() any { if (firstCrlf >= 0) { return alWrap((firstCrlf + 2)) }; return hblen }()
 		sl := func() any { if alTruthy(httpHeadFramingOkP(hdrBlock)) { return parseStatusLine(sline) }; return []any{alSym("err"), "invalid header framing", 0, ""} }()
 		if (!(alEq(alAt(sl, 0), alSym("ok")))) {
-			return struct{ Head *map[AlSym]V; Tail bool }{Head: nil, Tail: nil}
+			return struct{ Head *HttpClientResp; Tail bool }{Head: nil, Tail: nil}
 		} else {
 			version := alAt(sl, 1)
 			status := alAt(sl, 2)
@@ -237,7 +232,8 @@ func readHttpResponseLoop[V any](fd int64, buf string, method string, timeoutMs 
 			headers0 := httpParseHeaders(hdrBlock, hdrStart, hblen)
 			headers := func() any { if (headers0 == nil) { return map[any]any{} }; return headers0 }()
 			hasTe := alHas(headers, "transfer-encoding")
-			te := func() any { if alTruthy(hasTe) { return alGet(headers, "transfer-encoding") }; return "" }()
+			te0 := func() any { if alTruthy(hasTe) { return alGet(headers, "transfer-encoding") }; return "" }()
+			te := func() any { if stringp(te0) { return te0 }; return "" }()
 			hasCl := alHas(headers, "content-length")
 			isInterim := ((status >= 100) && (status < 200) && (!(status == 101)))
 			upgrade := ((status == 101) || (alEqual(method, "CONNECT") && (status >= 200) && (status < 300)))
@@ -248,27 +244,26 @@ func readHttpResponseLoop[V any](fd int64, buf string, method string, timeoutMs 
 				},
 			)
 			if (headers0 == nil) {
-				return struct{ Head *map[AlSym]V; Tail bool }{Head: nil, Tail: nil}
+				return struct{ Head *HttpClientResp; Tail bool }{Head: nil, Tail: nil}
 			} else if alTruthy(isInterim) {
 				if (rem1xx <= 0) {
-					return struct{ Head *map[AlSym]V; Tail bool }{Head: nil, Tail: nil}
+					return struct{ Head *HttpClientResp; Tail bool }{Head: nil, Tail: nil}
 				} else {
 					return readHttpResponseLoop(fd, rest0, method, timeoutMs, alWrap((rem1xx - 1)))
 				}
 			} else if alTruthy(noBody) {
-				return struct{ Head *map[AlSym]V; Tail bool }{Head: hrec(
-					map[any]any{
-						alSym(":status"): status,
-						alSym(":reason"): reason,
-						alSym(":version"): version,
-						alSym(":headers"): headers,
-						alSym(":body"): "",
-					},
-				), Tail: nil}
+				return struct{ Head *HttpClientResp; Tail bool }{Head: map[any]any{
+					alSym(":status"): status,
+					alSym(":reason"): reason,
+					alSym(":version"): version,
+					alSym(":headers"): headers,
+					alSym(":body"): "",
+				}, Tail: nil}
 			} else if (alTruthy(hasTe) && alTruthy(hasCl)) {
-				return struct{ Head *map[AlSym]V; Tail bool }{Head: nil, Tail: nil}
+				return struct{ Head *HttpClientResp; Tail bool }{Head: nil, Tail: nil}
 			} else {
-				cl := func() any { if alTruthy(hasCl) { return httpParseNonnegInt(alGet(headers, "content-length")) }; return -1 }()
+				cl0 := func() any { if alTruthy(hasCl) { return alGet(headers, "content-length") }; return "" }()
+				cl := func() any { if (alTruthy(hasCl) && stringp(cl0)) { return httpParseNonnegInt(cl0) }; return -1 }()
 				br := func() any {
 					if alTruthy(hasTe) {
 						if alEqual(httpAsciiLower(httpTrimOws(te)), "chunked") {
@@ -289,17 +284,15 @@ func readHttpResponseLoop[V any](fd int64, buf string, method string, timeoutMs 
 					}
 				}()
 				if (!(alEq(alAt(br, 0), alSym("ok")))) {
-					return struct{ Head *map[AlSym]V; Tail bool }{Head: nil, Tail: nil}
+					return struct{ Head *HttpClientResp; Tail bool }{Head: nil, Tail: nil}
 				} else {
-					return struct{ Head *map[AlSym]V; Tail bool }{Head: hrec(
-						map[any]any{
-							alSym(":status"): status,
-							alSym(":reason"): reason,
-							alSym(":version"): version,
-							alSym(":headers"): headers,
-							alSym(":body"): alAt(br, 1),
-						},
-					), Tail: alAnd(
+					return struct{ Head *HttpClientResp; Tail bool }{Head: map[any]any{
+						alSym(":status"): status,
+						alSym(":reason"): reason,
+						alSym(":version"): version,
+						alSym(":headers"): headers,
+						alSym(":body"): alAt(br, 1),
+					}, Tail: alAnd(
 						alOr(hasTe, func() any { return hasCl }),
 						func() any {
 							return alAnd(
@@ -321,16 +314,16 @@ func readHttpResponseLoop[V any](fd int64, buf string, method string, timeoutMs 
 	}
 }
 
-// Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
+// Reads and parses an HTTP/1.1 response from connected socket fd, returning response record or nil.
 // local
 // !caps: !io
-func readHttpResponse[V any](fd int64, method string, timeoutMs int64) *map[AlSym]V {
+func readHttpResponse(fd int64, method string, timeoutMs int64) *HttpClientResp {
 	return alHead(readHttpResponseLoop(fd, "", method, timeoutMs, 16))
 }
 
 // Validates the request target and performs the request for acr-http-request, returning the response or nil.
 // !caps: !io
-func httpRequestImpl[K any, U any, V any](host string, port int64, method string, path string, headers *map[K]U, body string, timeoutMs int64) *map[AlSym]V {
+func httpRequestImpl[K any, U any](host string, port int64, method string, path string, headers *map[K]U, body string, timeoutMs int64) *HttpClientResp {
 	reqPath := func() any { if (stringp(path) && (alLen(path) > 0)) { return path }; return "/" }()
 	if (!(stringp(method) &&
 		alTruthy(httpTokenRangeP(method, 0, alLen(method))) &&
@@ -345,7 +338,7 @@ func httpRequestImpl[K any, U any, V any](host string, port int64, method string
 // Connects, writes one validated HTTP/1.1 request, and reads the response for acr-http-request.
 // local
 // !caps: !io
-func acrHttpSendRequest[K any, U any, V any](host string, port int64, method string, reqPath string, headers *map[K]U, body string, timeoutMs int64) *map[AlSym]V {
+func acrHttpSendRequest[K any, U any](host string, port int64, method string, reqPath string, headers *map[K]U, body string, timeoutMs int64) *HttpClientResp {
 	fd := net.acrTcpConnectOpt(host, port, timeoutMs)
 	if (fd == nil) {
 		return nil
@@ -364,10 +357,10 @@ func acrHttpSendRequest[K any, U any, V any](host string, port int64, method str
 }
 
 // Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
-// (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp-map next-buf conn1)
+// (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp next-buf conn1)
 // or #('err nil "" conn1).
 // !caps: !io
-func tlsReadHttpResponseLoop[V any](conn tls.Tlsconnection, buf string, method string, timeoutMs int64, rem1xx int64) []any {
+func tlsReadHttpResponseLoop(conn tls.Tlsconnection, buf string, method string, timeoutMs int64, rem1xx int64) []any {
 	_ = tlsReadHeaderBlock(conn, buf, 65536, timeoutMs, 0)
 	if false {
 		return []any{alSym("err"), nil, "", c1}
@@ -387,7 +380,8 @@ func tlsReadHttpResponseLoop[V any](conn tls.Tlsconnection, buf string, method s
 			headers0 := httpParseHeaders(hdrBlock, hdrStart, hblen)
 			headers := func() any { if (headers0 == nil) { return map[any]any{} }; return headers0 }()
 			hasTe := alHas(headers, "transfer-encoding")
-			te := func() any { if alTruthy(hasTe) { return alGet(headers, "transfer-encoding") }; return "" }()
+			te0 := func() any { if alTruthy(hasTe) { return alGet(headers, "transfer-encoding") }; return "" }()
+			te := func() any { if stringp(te0) { return te0 }; return "" }()
 			hasCl := alHas(headers, "content-length")
 			isInterim := ((status >= 100) && (status < 200) && (!(status == 101)))
 			upgrade := ((status == 101) || (alEqual(method, "CONNECT") && (status >= 200) && (status < 300)))
@@ -408,15 +402,13 @@ func tlsReadHttpResponseLoop[V any](conn tls.Tlsconnection, buf string, method s
 			} else if alTruthy(noBody) {
 				return []any{
 					alSym("ok"),
-					hrec(
-						map[any]any{
-							alSym(":status"): status,
-							alSym(":reason"): reason,
-							alSym(":version"): version,
-							alSym(":headers"): headers,
-							alSym(":body"): "",
-						},
-					),
+					map[any]any{
+						alSym(":status"): status,
+						alSym(":reason"): reason,
+						alSym(":version"): version,
+						alSym(":headers"): headers,
+						alSym(":body"): "",
+					},
 					rest0,
 					c1,
 				}
@@ -436,15 +428,13 @@ func tlsReadHttpResponseLoop[V any](conn tls.Tlsconnection, buf string, method s
 					if false {
 						return []any{
 							alSym("ok"),
-							hrec(
-								map[any]any{
-									alSym(":status"): status,
-									alSym(":reason"): reason,
-									alSym(":version"): version,
-									alSym(":headers"): headers,
-									alSym(":body"): body,
-								},
-							),
+							map[any]any{
+								alSym(":status"): status,
+								alSym(":reason"): reason,
+								alSym(":version"): version,
+								alSym(":headers"): headers,
+								alSym(":body"): body,
+							},
 							rest1,
 							c2,
 						}
@@ -452,7 +442,8 @@ func tlsReadHttpResponseLoop[V any](conn tls.Tlsconnection, buf string, method s
 					panic("non-exhaustive")
 				}
 			} else if alTruthy(hasCl) {
-				cl := httpParseNonnegInt(alGet(headers, "content-length"))
+				cl0 := alGet(headers, "content-length")
+				cl := func() any { if stringp(cl0) { return httpParseNonnegInt(cl0) }; return -1 }()
 				if ((cl < 0) || (cl > 16777216)) {
 					return []any{alSym("err"), nil, "", c1}
 				} else {
@@ -466,15 +457,13 @@ func tlsReadHttpResponseLoop[V any](conn tls.Tlsconnection, buf string, method s
 					if false {
 						return []any{
 							alSym("ok"),
-							hrec(
-								map[any]any{
-									alSym(":status"): status,
-									alSym(":reason"): reason,
-									alSym(":version"): version,
-									alSym(":headers"): headers,
-									alSym(":body"): body,
-								},
-							),
+							map[any]any{
+								alSym(":status"): status,
+								alSym(":reason"): reason,
+								alSym(":version"): version,
+								alSym(":headers"): headers,
+								alSym(":body"): body,
+							},
 							rest1,
 							c2,
 						}
@@ -493,15 +482,13 @@ func tlsReadHttpResponseLoop[V any](conn tls.Tlsconnection, buf string, method s
 				if false {
 					return []any{
 						alSym("ok"),
-						hrec(
-							map[any]any{
-								alSym(":status"): status,
-								alSym(":reason"): reason,
-								alSym(":version"): version,
-								alSym(":headers"): headers,
-								alSym(":body"): body,
-							},
-						),
+						map[any]any{
+							alSym(":status"): status,
+							alSym(":reason"): reason,
+							alSym(":version"): version,
+							alSym(":headers"): headers,
+							alSym(":body"): body,
+						},
 						rest1,
 						c2,
 					}
@@ -513,9 +500,9 @@ func tlsReadHttpResponseLoop[V any](conn tls.Tlsconnection, buf string, method s
 	panic("non-exhaustive")
 }
 
-// Internal implementation of acr-https-fetch-pinned returning (? (map sym v)).
+// Internal implementation of acr-https-fetch-pinned returning (? HttpClientResp).
 // !caps: (!io !fs-ro)
-func httpsFetchPinnedImpl[K any, U any, V any](host string, port int64, method string, path string, headers *map[K]U, body string, expectedPub string, timeoutMs int64) *map[AlSym]V {
+func httpsFetchPinnedImpl[K any, U any](host string, port int64, method string, path string, headers *map[K]U, body string, expectedPub string, timeoutMs int64) *HttpClientResp {
 	reqPath := func() any { if (stringp(path) && (alLen(path) > 0)) { return path }; return "/" }()
 	if (!(stringp(method) &&
 		alTruthy(httpTokenRangeP(method, 0, alLen(method))) &&
@@ -536,7 +523,7 @@ func httpsFetchPinnedImpl[K any, U any, V any](host string, port int64, method s
 				rr := tlsReadHttpResponseLoop(c2, "", method, timeoutMs, 16)
 				tls.acrTlsClose(alAt(rr, 3))
 				if alEq(alAt(rr, 0), alSym("ok")) {
-					return alNarrow[*map[AlSym]V](alAt(rr, 1))
+					return alNarrow[*HttpClientResp](alAt(rr, 1))
 				} else {
 					panic("non-exhaustive")
 				}

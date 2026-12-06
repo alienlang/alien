@@ -899,8 +899,8 @@ function xavAmirRtDataLblP(lbl: unknown): boolean {
 /**
  * Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
  * Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
- * I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191; rejects Win64
- * probe 182 and reserved 184..185); label ops route to `xav-amir-check-inst-labels`.
+ * minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191; rejects Win64
+ * probe 182); label ops route to `xav-amir-check-inst-labels`.
  */
 export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: bigint, localLbls: ReadonlyMap<string, V>, fnEntries: XaiStrSet, codeLbls: XaiStrSet, strictP: boolean): unknown {
   if ((!pairp(ins))) {
@@ -914,9 +914,7 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
-      (op === 182n) ||
-      (op === 184n) ||
-      (op === 185n))) {
+      (op === 182n))) {
       return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..195: " + al_str(op));
     } else {
       switch (op) {
@@ -1126,6 +1124,8 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
         case 160n:
         case 179n:
         case 181n:
+        case 184n:
+        case 185n:
         case 192n:
         case 193n:
         case 194n:

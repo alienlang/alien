@@ -1170,6 +1170,8 @@ export function xavInstRwMasks(ins: unknown): unknown {
     case 160n:
     case 179n:
     case 181n:
+    case 184n:
+    case 185n:
     case 192n:
     case 193n:
     case 194n:
@@ -2353,6 +2355,8 @@ export function xavGprWriteSuperset(ins: readonly unknown[]): bigint {
     case 179n:
     case 180n:
     case 181n:
+    case 184n:
+    case 185n:
     case 186n:
     case 192n:
     case 193n:

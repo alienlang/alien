@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 236 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2531,6 +2531,137 @@ function xaAirLResolveRetcnts(defs0, sigs0) {
       : xaAirLExactFpLoop(mvDefs, rm1, sigs0, ex0, al_wrap((xaListLen(mvDefs) + 2n)))
   );
   return xaAirLApplyRetcntDefs(defs0, rm1, ex1, sigs0, null);
+}
+
+/**
+ * Add the stdlib `get-or`/`map-get-or` markers (`xa-air-l-std-getor-mark`) to the `(fn-sigs defs)` scan result;
+ * unchanged in instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
+ */
+function xaAirLStdGetorApply(sd, cmod) {
+  if (((!(xaCmodTraceFn(cmod) === null)) ||
+    (!(xaCmodXcmprof(cmod) === null)) ||
+    al_truthy(xaCmodContractsP(cmod)))) {
+    return sd;
+  } else {
+    return [xaAirLStdGetorMark(nth(1n, sd), nth(0n, sd), nth(0n, sd)), nth(1n, sd)];
+  }
+}
+
+/**
+ * True when `body` is the embedded stdlib `get-or`/`map-get-or` body (`src/xa_stdlib_embed.aln`), as written or with
+ * the front end's `(if (null c) a b)` -> `(if c b a)` normalization applied.
+ */
+function xaAirLStdGetorBodyP(body) {
+  return (
+    al_equal(body, [
+      [
+        sym("if"),
+        [sym("mapp"), sym("m")],
+        [
+          sym("let"),
+          [[sym("v"), [sym("map-get"), sym("m"), sym("k")]]],
+          [
+            sym("if"),
+            sym("v"),
+            sym("v"),
+            [sym("if"), [sym("map-has"), sym("m"), sym("k")], null, sym("default")]
+          ]
+        ],
+        [sym("error"), "map-get-or: expected map"]
+      ]
+    ]) ||
+    al_equal(body, [
+      [
+        sym("if"),
+        [sym("null"), [sym("mapp"), sym("m")]],
+        [sym("error"), "map-get-or: expected map"],
+        [
+          sym("let"),
+          [[sym("v"), [sym("map-get"), sym("m"), sym("k")]]],
+          [
+            sym("if"),
+            [sym("null"), sym("v")],
+            [sym("if"), [sym("map-has"), sym("m"), sym("k")], null, sym("default")],
+            sym("v")
+          ]
+        ]
+      ]
+    ])
+  );
+}
+
+/**
+ * True when def record `d` is the unmodified stdlib `get-or`/`map-get-or` and no module function shadows a name its
+ * body depends on, so a call to it may take the inline HAMT lookup (`xa-air-h2l-emit-get-or`).
+ */
+function xaAirLStdGetorP(d, fnSigs) {
+  const nm = nth(0n, d);
+  return (
+    (al_equal(nm, "get-or") || al_equal(nm, "map-get-or"))
+      ? (
+        al_equal(nth(9n, d), ["m", "k", "default"])
+          ? (
+            al_equal(nth(6n, d), [null, null, null])
+              ? (
+                (nth(7n, d) === null)
+                  ? (
+                    (nth(8n, d) === null)
+                      ? (
+                        al_equal(nth(3n, d), 0n)
+                          ? (
+                            al_truthy(xaAirLStdGetorBodyP(nth(4n, d)))
+                              ? al_bool((!(al_truthy(xaSbHasP("if", fnSigs)) ||
+                                al_truthy(xaSbHasP("let", fnSigs)) ||
+                                al_truthy(xaSbHasP("null", fnSigs)) ||
+                                al_truthy(xaSbHasP("mapp", fnSigs)) ||
+                                al_truthy(xaSbHasP("map-get", fnSigs)) ||
+                                al_truthy(xaSbHasP("map-has", fnSigs)) ||
+                                al_truthy(xaSbHasP("error", fnSigs)))))
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Signature-table key of the stdlib marker for function `nm` (see `xa-air-l-std-getor-mark`). */
+function xaAirLStdGetorKey(nm) {
+  return ("(std " + (nm + ")"));
+}
+
+/** True when `fn-sigs` carries the stdlib `get-or` marker for callee `fname`. */
+function xaAirLStdGetorCallP(fname, fnSigs) {
+  const sig = xaSbGetVal(xaAirLStdGetorKey(fname), fnSigs);
+  return (pairp(sig) && (al_bool((xaListLen(sig) === 7n)) && al_eq(nth(6n, sig), sym("std-getor"))));
+}
+
+/**
+ * Record a marker entry `"(std <name>)"` in `fn-sigs` for each stdlib `get-or`/`map-get-or` def
+ * `xa-air-l-std-getor-p` accepts. The entry is shaped like a signature (arity -1, one result, tag `std-getor` at
+ * index 6) so whole-table scans stay valid; an existing entry of that name (a function literally named so) is kept.
+ */
+function xaAirLStdGetorMark(defs, sigs0, acc) {
+  if ((defs === null)) {
+    return acc;
+  } else if ((al_truthy(xaAirLStdGetorP(head(defs), sigs0)) &&
+    (!(al_truthy(xaSbHasP(xaAirLStdGetorKey(nth(0n, head(defs))), acc)))))) {
+    return xaAirLStdGetorMark(tail(defs), sigs0, xaSbPut(
+      xaAirLStdGetorKey(nth(0n, head(defs))),
+      [-1n, 1n, 0n, null, null, null, sym("std-getor")],
+      acc
+    ));
+  } else {
+    return xaAirLStdGetorMark(tail(defs), sigs0, acc);
+  }
 }
 
 /**

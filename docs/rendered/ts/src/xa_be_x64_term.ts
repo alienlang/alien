@@ -3404,14 +3404,7 @@ export function xaBeX64ChkOneInst(ins: unknown, idx: unknown, errs: unknown): un
     const op = head(ins);
     if ((!numberp(op))) {
       return cons(("non-integer opcode at #" + al_str(idx)), errs);
-    } else if (((op < 0n) ||
-      (op > 195n) ||
-      (op === 146n) ||
-      (op === 147n) ||
-      (op === 149n) ||
-      (op === 182n) ||
-      (op === 184n) ||
-      (op === 185n))) {
+    } else if (((op < 0n) || (op > 195n) || (op === 146n) || (op === 147n) || (op === 149n) || (op === 182n))) {
       return cons(("opcode out of range 0..195 at #" + al_str(idx)), errs);
     } else if ((op === 191n)) {
       if (((tail(ins) === null) ||
@@ -3618,6 +3611,8 @@ export function xaBeX64ChkOneInstExt(ins: unknown, op: unknown, idx: unknown, er
     (op === 173n) ||
     (op === 179n) ||
     (op === 181n) ||
+    (op === 184n) ||
+    (op === 185n) ||
     (op === 192n) ||
     (op === 193n) ||
     (op === 194n) ||

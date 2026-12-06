@@ -1,0 +1,492 @@
+;;; xa_comp_aead_a64.aln -- AArch64 ARMv8 Crypto Extension AEAD leaves (AESE/AESMC + PMULL/PMULL2)
+;;; Bodies for the Linux AArch64 `a64-aead-hw` runtime stubs (`xa-air-rt-w1d-aead-a64-stubs`): the backend swaps
+;;; each stub for its hand-written leaf here, so the leaves are tree-shaken with the AEAD builtins (stock binaries
+;;; carry none). Constants are built with movz/movk/dup/ins; no data is placed in .text.
+;;; Stage-0 compliant: def, def-, let/let*, cond, ->>; zero non-tail direct self-recursion; xa- namespace.
+
+;;; ----------------------------------------------------------------------------
+;;; 1. Register and frame plan
+;;; ----------------------------------------------------------------------------
+;;; Leaves are frameless AAPCS64 calls with ctx in x0 and the result in x0. They use only caller-saved GPRs
+;;; (x0..x17) and save d8..d15 before touching v8..v15.
+;;;   v16..v(16+nr) : AES round keys rk[0..nr] (nr = 10 or 14)
+;;;   v0..v3        : 4 counter / data blocks
+;;;   v4, v5, v6    : GHASH lo / hi / middle product accumulators; v7 : product scratch
+;;;   v8            : GHASH state X (bit-reflected per byte, so x^i is bit i of the 128-bit little-endian lane)
+;;;   v9            : CTR state (REV32 of the counter block, so lane 3 is the block counter)
+;;;   v10           : (0, 0, 0, 1) counter increment
+;;;   v11..v14      : H^1..H^4 in the same bit-reflected domain
+;;;   v15           : reduction constant 0x87 (x^7 + x^2 + x + 1) in both D lanes
+;;; GCM frame (352 bytes): [sp+0..239] key schedule, [sp+240] scratch block, [sp+256] E(K, J0),
+;;; [sp+272] zero-padded final ciphertext block, [sp+288..351] saved d8..d15.
+
+;;; ----------------------------------------------------------------------------
+;;; 2. AES key expansion (AESE-based SubWord) and N-round encryption
+;;; ----------------------------------------------------------------------------
+
+;; Emit `dst = SubWord(src)` for a 32-bit word: broadcast it to all four columns so ShiftRows is the identity, then
+;; AESE against the zero key in v6 (clobbers v7).
+(def- xa-a64ae-subword (acc dst src)
+  (->> acc
+    (cons (list 'v-dup-gpr 's4 7 src))
+    (cons (list 'v-aese 7 6))
+    (cons (list 'v-umov-s dst 7 0))))
+
+;; Store 32-bit words from registers `regs` to consecutive `[sp + off]` slots.
+(def- xa-a64ae-store-words (acc regs off)
+  (if (null regs)
+    acc
+    (xa-a64ae-store-words (cons (list 'str-w (car regs) 31 off) acc) (cdr regs) (+ off 4))))
+
+;; Load 32-bit words from `[base + off]` into registers `regs`.
+(def- xa-a64ae-load-words (acc regs base off)
+  (if (null regs)
+    acc
+    (xa-a64ae-load-words (cons (list 'ldr-w (car regs) base off) acc) (cdr regs) base (+ off 4))))
+
+;; Apply the FIPS 197 prefix chain `w[0] ^= t; w[i] ^= w[i-1]` over registers `regs`.
+(def- xa-a64ae-chain (acc prev regs)
+  (if (null regs)
+    acc
+    (xa-a64ae-chain (cons (list 'eor-r (car regs) (car regs) prev) acc) (car regs) (cdr regs))))
+
+;; Emit one expansion step: `t` = SubWord(`src`) (rotated with rcon when `rcon` > 0), chain over `regs`, store at
+;; `[sp + off]` (uses x9, x10).
+(def- xa-a64ae-exp-step (acc src rcon regs off)
+  (let* ((a0 (xa-a64ae-subword acc 9 src))
+         (a1 (if (> rcon 0)
+               (->> a0
+                 (cons (list 'ror-i32 9 9 8))
+                 (cons (list 'movz 10 rcon 0))
+                 (cons (list 'eor-r 9 9 10)))
+               a0)))
+    (xa-a64ae-store-words (xa-a64ae-chain a1 9 regs) regs off)))
+
+;; AES-128 schedule rounds from words x1..x4 into `[sp + off]`.
+(def- xa-a64ae-exp128-loop (acc rcons off)
+  (if (null rcons)
+    acc
+    (xa-a64ae-exp128-loop (xa-a64ae-exp-step acc 4 (car rcons) '(1 2 3 4) off) (cdr rcons) (+ off 16))))
+
+;; AES-256 schedule rounds from words x1..x8: even keys from SubWord(RotWord(w7)) + rcon, odd keys from SubWord(w3).
+(def- xa-a64ae-exp256-loop (acc rcons off)
+  (let ((a1 (xa-a64ae-exp-step acc 8 (car rcons) '(1 2 3 4) off)))
+    (if (null (cdr rcons))
+      a1
+      (xa-a64ae-exp256-loop (xa-a64ae-exp-step a1 4 0 '(5 6 7 8) (+ off 16)) (cdr rcons) (+ off 32)))))
+
+;; Load round keys rk[i..nr] from `[sp + 16 * i]` into v(16 + i).
+(def- xa-a64ae-load-keys (acc i nr)
+  (if (> i nr)
+    acc
+    (xa-a64ae-load-keys (cons (list 'ldr-q (+ 16 i) 31 (* 16 i)) acc) (+ i 1) nr)))
+
+;; Expand the AES key at `[x11]` (`nr` = 10: 16 bytes, 14: 32 bytes) into `[sp + 0..]` and v16..v(16 + nr).
+;; Clobbers x1..x10, v6 and v7.
+(def- xa-a64ae-expand (acc nr)
+  (let ((a0 (cons (list 'v-movi0 6) acc)))
+    (xa-a64ae-load-keys
+      (if (= nr 14)
+        (xa-a64ae-exp256-loop
+          (xa-a64ae-store-words (xa-a64ae-load-words a0 '(1 2 3 4 5 6 7 8) 11 0) '(1 2 3 4 5 6 7 8) 0)
+          '(1 2 4 8 16 32 64)
+          32)
+        (xa-a64ae-exp128-loop
+          (xa-a64ae-store-words (xa-a64ae-load-words a0 '(1 2 3 4) 11 0) '(1 2 3 4) 0)
+          '(1 2 4 8 16 32 64 128 27 54)
+          16))
+      0
+      nr)))
+
+;; Apply AES rounds r..nr to block register `b` (AESE + AESMC pairs, final AESE + EOR with rk[nr]).
+(def- xa-a64ae-enc1-loop (acc b r nr)
+  (if (= r (- nr 1))
+    (cons (list 'v-eor b b (+ 16 nr)) (cons (list 'v-aese b (+ 16 r)) acc))
+    (xa-a64ae-enc1-loop (cons (list 'v-aesmc b b) (cons (list 'v-aese b (+ 16 r)) acc)) b (+ r 1) nr)))
+
+;; Encrypt block register `b` in place with `nr` rounds.
+(def- xa-a64ae-enc1 (acc b nr)
+  (xa-a64ae-enc1-loop acc b 0 nr))
+
+;; Apply AES rounds r..nr to the 4 independent blocks v0..v3, keeping fusible AESE/AESMC pairs adjacent.
+(def- xa-a64ae-enc4-loop (acc r nr)
+  (if (= r (- nr 1))
+    (->> acc
+      (cons (list 'v-aese 0 (+ 16 r))) (cons (list 'v-aese 1 (+ 16 r)))
+      (cons (list 'v-aese 2 (+ 16 r))) (cons (list 'v-aese 3 (+ 16 r)))
+      (cons (list 'v-eor 0 0 (+ 16 nr))) (cons (list 'v-eor 1 1 (+ 16 nr)))
+      (cons (list 'v-eor 2 2 (+ 16 nr))) (cons (list 'v-eor 3 3 (+ 16 nr))))
+    (xa-a64ae-enc4-loop
+      (->> acc
+        (cons (list 'v-aese 0 (+ 16 r))) (cons (list 'v-aesmc 0 0))
+        (cons (list 'v-aese 1 (+ 16 r))) (cons (list 'v-aesmc 1 1))
+        (cons (list 'v-aese 2 (+ 16 r))) (cons (list 'v-aesmc 2 2))
+        (cons (list 'v-aese 3 (+ 16 r))) (cons (list 'v-aesmc 3 3)))
+      (+ r 1)
+      nr)))
+
+;;; ----------------------------------------------------------------------------
+;;; 3. PMULL GHASH over the bit-reflected domain
+;;; ----------------------------------------------------------------------------
+;;; RBIT on each byte turns a GCM block into the little-endian 128-bit polynomial whose bit i is the x^i
+;;; coefficient, so products are plain carry-less multiplies reduced by x^128 = x^7 + x^2 + x + 1.
+
+;; Start a 128x128 product of block register `a` by H power `h`: v4 = a.lo*h.lo, v5 = a.hi*h.hi,
+;; v6 = a.hi*h.lo ^ a.lo*h.hi (clobbers `a` and v7).
+(def- xa-a64ae-mul-first (acc a h)
+  (->> acc
+    (cons (list 'v-pmull 4 a h))
+    (cons (list 'v-pmull2 5 a h))
+    (cons (list 'v-ext a a a 8))
+    (cons (list 'v-pmull 6 a h))
+    (cons (list 'v-pmull2 7 a h))
+    (cons (list 'v-eor 6 6 7))))
+
+;; Accumulate a further product `a * h` into v4/v5/v6 (clobbers `a` and v7).
+(def- xa-a64ae-mul-acc (acc a h)
+  (->> acc
+    (cons (list 'v-pmull 7 a h)) (cons (list 'v-eor 4 4 7))
+    (cons (list 'v-pmull2 7 a h)) (cons (list 'v-eor 5 5 7))
+    (cons (list 'v-ext a a a 8))
+    (cons (list 'v-pmull 7 a h)) (cons (list 'v-eor 6 6 7))
+    (cons (list 'v-pmull2 7 a h)) (cons (list 'v-eor 6 6 7))))
+
+;; Reduce the 256-bit product (lo v4, hi v5, middle v6) into `out`: fold word 3 then word 2 by 0x87 (v15).
+(def- xa-a64ae-reduce (acc out)
+  (->> acc
+    (cons (list 'v-ext 7 4 5 8))
+    (cons (list 'v-eor 6 6 7))
+    (cons (list 'v-pmull2 7 5 15))
+    (cons (list 'v-eor 6 6 7))
+    (cons (list 'v-pmull2 7 6 15))
+    (cons (list 'v-zip1-d out 4 6))
+    (cons (list 'v-eor out out 7))))
+
+;; GHASH one raw block in v0 into X (v8): X = (X ^ rbit(v0)) * H.
+(def- xa-a64ae-hash1 (acc)
+  (xa-a64ae-reduce
+    (xa-a64ae-mul-first (->> acc (cons (list 'v-rbit 0 0)) (cons (list 'v-eor 0 0 8))) 0 11)
+    8))
+
+;; GHASH 4 raw blocks v0..v3 with one reduction: X = (X ^ C0) * H^4 ^ C1 * H^3 ^ C2 * H^2 ^ C3 * H.
+(def- xa-a64ae-hash4 (acc)
+  (let* ((a0 (->> acc
+               (cons (list 'v-rbit 0 0)) (cons (list 'v-rbit 1 1))
+               (cons (list 'v-rbit 2 2)) (cons (list 'v-rbit 3 3))
+               (cons (list 'v-eor 0 0 8))))
+         (a1 (xa-a64ae-mul-acc (xa-a64ae-mul-first a0 0 14) 1 13)))
+    (xa-a64ae-reduce (xa-a64ae-mul-acc (xa-a64ae-mul-acc a1 2 12) 3 11) 8)))
+
+;; Copy `cnt` (1..15) bytes from `[src]` into the zeroed `[sp + 240]` block and load it into v0 (advances `src`,
+;; consumes `cnt`, uses x16 and x17).
+(def- xa-a64ae-partial (acc lbl src cnt)
+  (->> acc
+    (cons (list 'str-x 31 31 240))
+    (cons (list 'str-x 31 31 248))
+    (cons (list 'add-i 16 31 240))
+    (cons (list 'lbl lbl))
+    (cons (list 'ldr-b 17 src 0))
+    (cons (list 'str-b 17 16 0))
+    (cons (list 'add-i src src 1))
+    (cons (list 'add-i 16 16 1))
+    (cons (list 'sub-i cnt cnt 1))
+    (cons (list 'cbnz cnt lbl))
+    (cons (list 'ldr-q 0 31 240))))
+
+;; GHASH `len` bytes at `[ptr]` (4-block aggregated, then 1-block, then zero-padded partial) into X; label prefix
+;; `p` must be unique per call site (advances `ptr`, consumes `len`).
+(def- xa-a64ae-hash-buf (acc p ptr len)
+  (let* ((a0 (->> acc
+               (cons (list 'lbl (cat p "4")))
+               (cons (list 'cmp-i len 64))
+               (cons (list 'bcond "lo" (cat p "1")))
+               (cons (list 'ldr-q 0 ptr 0)) (cons (list 'ldr-q 1 ptr 16))
+               (cons (list 'ldr-q 2 ptr 32)) (cons (list 'ldr-q 3 ptr 48))
+               (cons (list 'add-i ptr ptr 64))
+               (cons (list 'sub-i len len 64))))
+         (a1 (->> (xa-a64ae-hash4 a0)
+               (cons (list 'b (cat p "4")))
+               (cons (list 'lbl (cat p "1")))
+               (cons (list 'cmp-i len 16))
+               (cons (list 'bcond "lo" (cat p "r")))
+               (cons (list 'ldr-q 0 ptr 0))
+               (cons (list 'add-i ptr ptr 16))
+               (cons (list 'sub-i len len 16))))
+         (a2 (->> (xa-a64ae-hash1 a1)
+               (cons (list 'b (cat p "1")))
+               (cons (list 'lbl (cat p "r")))
+               (cons (list 'cbz len (cat p "d"))))))
+    (cons (list 'lbl (cat p "d")) (xa-a64ae-hash1 (xa-a64ae-partial a2 (cat p "c") ptr len)))))
+
+;;; ----------------------------------------------------------------------------
+;;; 4. AES-GCM leaves (rt_aead_aes128_gcm_hw / rt_aead_aes256_gcm_hw)
+;;; ----------------------------------------------------------------------------
+;;; ctx = {key, nonce, aad, aad_len, in, in_len, out, tag, is_decrypt}, the same contract as the x86-64 leaves:
+;;; seal writes the tag; open verifies the tag over the ciphertext before any decryption. Returns 1 on success.
+
+;; Advance the CTR state and write the next big-endian counter block into `b`.
+(def- xa-a64ae-ctr-next (acc b)
+  (->> acc
+    (cons (list 'v-add 's4 9 9 10))
+    (cons (list 'v-rev32 b 9))))
+
+;; Emit the leaf prologue: frame, d8..d15 saves, ctx in x15, key schedule for `nr` rounds.
+(def- xa-a64ae-gcm-prologue (acc nr)
+  (xa-a64ae-expand
+    (->> acc
+      (cons (list 'sub-i 31 31 352))
+      (cons (list 'stp-d-off 8 9 31 36))
+      (cons (list 'stp-d-off 10 11 31 38))
+      (cons (list 'stp-d-off 12 13 31 40))
+      (cons (list 'stp-d-off 14 15 31 42))
+      (cons (list 'mov-rr 15 0))
+      (cons (list 'ldr-x 11 15 0)))
+    nr))
+
+;; Emit GCM setup: G, H^1..H^4, J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x2..x9.
+(def- xa-a64ae-gcm-setup (acc nr)
+  (let* ((a0 (->> (xa-a64ae-enc1
+                    (->> acc
+                      (cons (list 'movz 9 135 0))
+                      (cons (list 'v-dup-gpr 'd2 15 9))
+                      (cons (list 'v-movi0 0)))
+                    0 nr)
+               (cons (list 'v-rbit 11 0))
+               (cons (list 'v-mov 0 11))))
+         (a1 (xa-a64ae-reduce (xa-a64ae-mul-first a0 0 11) 12))
+         (a2 (xa-a64ae-reduce (xa-a64ae-mul-first (cons (list 'v-mov 0 12) a1) 0 11) 13))
+         (a3 (xa-a64ae-reduce (xa-a64ae-mul-first (cons (list 'v-mov 0 13) a2) 0 11) 14))
+         (a4 (->> a3
+               (cons (list 'ldr-x 2 15 8))
+               (cons (list 'ldr-x 10 2 0))
+               (cons (list 'ldr-w 11 2 8))
+               (cons (list 'str-x 10 31 240))
+               (cons (list 'str-w 11 31 248))
+               (cons (list 'movz 12 256 1))
+               (cons (list 'str-w 12 31 252))
+               (cons (list 'ldr-q 9 31 240))
+               (cons (list 'v-mov 0 9)))))
+    (->> (xa-a64ae-enc1 a4 0 nr)
+      (cons (list 'str-q 0 31 256))
+      (cons (list 'v-rev32 9 9))
+      (cons (list 'v-movi0 10))
+      (cons (list 'movz 12 1 0))
+      (cons (list 'v-ins-s 10 12 3))
+      (cons (list 'v-movi0 8))
+      (cons (list 'ldr-x 3 15 16))
+      (cons (list 'ldr-x 4 15 24))
+      (cons (list 'ldr-x 5 15 32))
+      (cons (list 'ldr-x 6 15 40))
+      (cons (list 'ldr-x 7 15 48))
+      (cons (list 'ldr-x 8 15 56))
+      (cons (list 'ldr-x 9 15 64)))))
+
+;; Emit the 4-block and 1-block CTR loops (x10 = in, x11 = remaining, x12 = out); seal hashes each ciphertext group.
+(def- xa-a64ae-gcm-ctr-bulk (acc nr p)
+  (let* ((a0 (->> acc
+               (cons (list 'lbl (cat p "_ctr")))
+               (cons (list 'mov-rr 10 5))
+               (cons (list 'mov-rr 11 6))
+               (cons (list 'mov-rr 12 7))
+               (cons (list 'lbl (cat p "_b4")))
+               (cons (list 'cmp-i 11 64))
+               (cons (list 'bcond "lo" (cat p "_b1")))))
+         (a1 (xa-a64ae-ctr-next (xa-a64ae-ctr-next (xa-a64ae-ctr-next (xa-a64ae-ctr-next a0 0) 1) 2) 3))
+         (a2 (->> (xa-a64ae-enc4-loop a1 0 nr)
+               (cons (list 'ldr-q 4 10 0)) (cons (list 'ldr-q 5 10 16))
+               (cons (list 'ldr-q 6 10 32)) (cons (list 'ldr-q 7 10 48))
+               (cons (list 'v-eor 0 0 4)) (cons (list 'v-eor 1 1 5))
+               (cons (list 'v-eor 2 2 6)) (cons (list 'v-eor 3 3 7))
+               (cons (list 'str-q 0 12 0)) (cons (list 'str-q 1 12 16))
+               (cons (list 'str-q 2 12 32)) (cons (list 'str-q 3 12 48))
+               (cons (list 'add-i 10 10 64))
+               (cons (list 'add-i 12 12 64))
+               (cons (list 'sub-i 11 11 64))
+               (cons (list 'cbnz 9 (cat p "_b4")))))
+         (a3 (->> (xa-a64ae-hash4 a2)
+               (cons (list 'b (cat p "_b4")))
+               (cons (list 'lbl (cat p "_b1")))
+               (cons (list 'cmp-i 11 16))
+               (cons (list 'bcond "lo" (cat p "_rem")))))
+         (a4 (->> (xa-a64ae-enc1 (xa-a64ae-ctr-next a3 0) 0 nr)
+               (cons (list 'ldr-q 4 10 0))
+               (cons (list 'v-eor 0 0 4))
+               (cons (list 'str-q 0 12 0))
+               (cons (list 'add-i 10 10 16))
+               (cons (list 'add-i 12 12 16))
+               (cons (list 'sub-i 11 11 16))
+               (cons (list 'cbnz 9 (cat p "_b1"))))))
+    (cons (list 'b (cat p "_b1")) (xa-a64ae-hash1 a4))))
+
+;; Emit the 1..15 byte CTR tail: keystream at `[sp + 240]`, ciphertext copy zero-padded at `[sp + 272]` for seal.
+(def- xa-a64ae-gcm-ctr-tail (acc nr p)
+  (let ((a0 (->> (xa-a64ae-enc1
+                   (xa-a64ae-ctr-next
+                     (->> acc
+                       (cons (list 'lbl (cat p "_rem")))
+                       (cons (list 'cbz 11 (cat p "_pdone"))))
+                     0)
+                   0 nr)
+              (cons (list 'str-q 0 31 240))
+              (cons (list 'str-x 31 31 272))
+              (cons (list 'str-x 31 31 280))
+              (cons (list 'add-i 16 31 240))
+              (cons (list 'add-i 17 31 272))
+              (cons (list 'lbl (cat p "_rlp")))
+              (cons (list 'ldr-b 13 10 0))
+              (cons (list 'ldr-b 14 16 0))
+              (cons (list 'eor-r 13 13 14))
+              (cons (list 'str-b 13 12 0))
+              (cons (list 'str-b 13 17 0))
+              (cons (list 'add-i 10 10 1))
+              (cons (list 'add-i 12 12 1))
+              (cons (list 'add-i 16 16 1))
+              (cons (list 'add-i 17 17 1))
+              (cons (list 'sub-i 11 11 1))
+              (cons (list 'cbnz 11 (cat p "_rlp")))
+              (cons (list 'cbnz 9 (cat p "_ok")))
+              (cons (list 'ldr-q 0 31 272)))))
+    (->> (xa-a64ae-hash1 a0)
+      (cons (list 'lbl (cat p "_pdone")))
+      (cons (list 'cbnz 9 (cat p "_ok"))))))
+
+;; Emit the length block, tag computation, seal store / open constant-time compare, and the common epilogue.
+(def- xa-a64ae-gcm-final (acc p)
+  (let ((a0 (->> acc
+              (cons (list 'lbl (cat p "_len")))
+              (cons (list 'ldr-x 13 15 24))
+              (cons (list 'ldr-x 14 15 40))
+              (cons (list 'ubfm 13 13 61 60))
+              (cons (list 'ubfm 14 14 61 60))
+              (cons (list 'rev 13 13))
+              (cons (list 'rev 14 14))
+              (cons (list 'str-x 13 31 240))
+              (cons (list 'str-x 14 31 248))
+              (cons (list 'ldr-q 0 31 240)))))
+    (->> (xa-a64ae-hash1 a0)
+      (cons (list 'v-rbit 0 8))
+      (cons (list 'ldr-q 1 31 256))
+      (cons (list 'v-eor 0 0 1))
+      (cons (list 'cbz 9 (cat p "_st")))
+      (cons (list 'ldr-q 1 8 0))
+      (cons (list 'v-eor 0 0 1))
+      (cons (list 'v-umov-d 13 0 0))
+      (cons (list 'v-umov-d 14 0 1))
+      (cons (list 'orr-r 13 13 14))
+      (cons (list 'cbz 13 (cat p "_ctr")))
+      (cons (list 'movz 0 0 0))
+      (cons (list 'b (cat p "_ret")))
+      (cons (list 'lbl (cat p "_st")))
+      (cons (list 'str-q 0 8 0))
+      (cons (list 'lbl (cat p "_ok")))
+      (cons (list 'movz 0 1 0))
+      (cons (list 'lbl (cat p "_ret")))
+      (cons (list 'ldp-d-off 8 9 31 36))
+      (cons (list 'ldp-d-off 10 11 31 38))
+      (cons (list 'ldp-d-off 12 13 31 40))
+      (cons (list 'ldp-d-off 14 15 31 42))
+      (cons (list 'add-i 31 31 352))
+      (cons (list 'str-x 31 28 224))
+      (cons (list 'ret)))))
+
+;; Emit a complete AES-GCM leaf at label `lbl` for `nr` rounds with local label prefix `p`.
+;; Flow: AAD hash; open hashes the ciphertext, verifies, then runs CTR; seal runs CTR + hash, then the tag.
+(def- xa-a64ae-gcm-ir (lbl nr p)
+  (let* ((a0 (xa-a64ae-gcm-setup (xa-a64ae-gcm-prologue (list (list 'lbl lbl)) nr) nr))
+         (a1 (cons (list 'cbz 9 (cat p "_ctr")) (xa-a64ae-hash-buf a0 (cat p "_aad") 3 4)))
+         (a2 (->> a1
+               (cons (list 'mov-rr 10 5))
+               (cons (list 'mov-rr 11 6))))
+         (a3 (cons (list 'b (cat p "_len")) (xa-a64ae-hash-buf a2 (cat p "_auth") 10 11)))
+         (a4 (xa-a64ae-gcm-ctr-tail (xa-a64ae-gcm-ctr-bulk a3 nr p) nr p)))
+    (reverse (xa-a64ae-gcm-final a4 p))))
+
+;;; ----------------------------------------------------------------------------
+;;; 5. AES-128 ECB block leaf and AT_HWCAP + ALIEN_NO_HW_AEAD probe
+;;; ----------------------------------------------------------------------------
+
+;; Emit `rt_aead_aes128_ecb_hw(x0 = ctx {key, in, out}) -> 0` at label `lbl` (uses v0, v6, v7, v16..v26 only).
+(def- xa-a64ae-ecb-ir (lbl)
+  (let ((a0 (xa-a64ae-expand
+              (->> (list (list 'lbl lbl))
+                (cons (list 'sub-i 31 31 176))
+                (cons (list 'ldr-x 11 0 0)))
+              10)))
+    (reverse
+      (->> (xa-a64ae-enc1 (->> a0 (cons (list 'ldr-x 12 0 8)) (cons (list 'ldr-q 0 12 0))) 0 10)
+        (cons (list 'ldr-x 13 0 16))
+        (cons (list 'str-q 0 13 0))
+        (cons (list 'add-i 31 31 176))
+        (cons (list 'movz 0 0 0))
+        (cons (list 'str-x 31 28 224))
+        (cons (list 'ret))))))
+
+;; Little-endian 32-bit word of the bytes of `s` at `off..off+3`, zero past the end.
+(def- xa-a64ae-str-u32 (s off)
+  (let ((b0 (if (< off (len s)) (char-code-at s off) 0))
+        (b1 (if (< (+ off 1) (len s)) (char-code-at s (+ off 1)) 0))
+        (b2 (if (< (+ off 2) (len s)) (char-code-at s (+ off 2)) 0))
+        (b3 (if (< (+ off 3) (len s)) (char-code-at s (+ off 3)) 0)))
+    (+ b0 (* 256 (+ b1 (* 256 (+ b2 (* 256 b3))))))))
+
+;; Materialize the NUL-terminated string `s` at `[sp + off..]` with movz/movk + str-w (uses x12).
+(def- xa-a64ae-stack-str (acc s off)
+  (if (> off (len s))
+    acc
+    (xa-a64ae-stack-str
+      (cons (list 'str-w 12 31 off) (xa-be-a64-emit-imm64-onto 12 (xa-a64ae-str-u32 s off) acc))
+      s
+      (+ off 4))))
+
+;; Emit `rt_aead_hw_probe(x0) -> flags` at label `lbl`: 1 = portable, 3 = AESE + PMULL usable. Walks the saved
+;; envp (an exact `ALIEN_NO_HW_AEAD=1` forces 1) and then the auxv after it for AT_HWCAP (16) bits 3 (AES) and
+;; 4 (PMULL). A zero `rt_cli_envp` (C-main embeddings) reports the portable path.
+(def- xa-a64ae-probe-ir (lbl)
+  (let ((a0 (xa-a64ae-stack-str (cons (list 'sub-i 31 31 32) (list (list 'lbl lbl))) "ALIEN_NO_HW_AEAD=1" 0)))
+    (reverse
+      (->> a0
+        (cons (list 'adr-lbl 9 "rt_cli_envp"))
+        (cons (list 'ldr-x 9 9 0))
+        (cons (list 'movz 0 1 0))
+        (cons (list 'cbz 9 ".La_aeadp_ret"))
+        (cons (list 'lbl ".La_aeadp_env"))
+        (cons (list 'ldr-x 10 9 0))
+        (cons (list 'add-i 9 9 8))
+        (cons (list 'cbz 10 ".La_aeadp_aux"))
+        (cons (list 'add-i 11 31 0))
+        (cons (list 'lbl ".La_aeadp_cmp"))
+        (cons (list 'ldr-b 12 10 0))
+        (cons (list 'ldr-b 13 11 0))
+        (cons (list 'cmp-r 12 13))
+        (cons (list 'bcond "ne" ".La_aeadp_env"))
+        (cons (list 'cbz 13 ".La_aeadp_ret"))
+        (cons (list 'add-i 10 10 1))
+        (cons (list 'add-i 11 11 1))
+        (cons (list 'b ".La_aeadp_cmp"))
+        (cons (list 'lbl ".La_aeadp_aux"))
+        (cons (list 'ldr-x 10 9 0))
+        (cons (list 'ldr-x 11 9 8))
+        (cons (list 'add-i 9 9 16))
+        (cons (list 'cbz 10 ".La_aeadp_ret"))
+        (cons (list 'cmp-i 10 16))
+        (cons (list 'bcond "ne" ".La_aeadp_aux"))
+        (cons (list 'tbz 11 3 ".La_aeadp_ret"))
+        (cons (list 'tbz 11 4 ".La_aeadp_ret"))
+        (cons (list 'movz 0 3 0))
+        (cons (list 'lbl ".La_aeadp_ret"))
+        (cons (list 'add-i 31 31 32))
+        (cons (list 'str-x 31 28 224))
+        (cons (list 'ret))))))
+
+;;; ----------------------------------------------------------------------------
+;;; 6. Backend entry
+;;; ----------------------------------------------------------------------------
+
+;; Hand-written AArch64 IR for the `a64-aead-hw` runtime stub `fname`, labelled `lbl`; raises for unknown names.
+(def xa-a64-aead-leaf-ir (fname lbl)
+  (cond
+    ((equal fname "rt_aead_hw_probe") (xa-a64ae-probe-ir lbl))
+    ((equal fname "rt_aead_aes128_ecb_hw") (xa-a64ae-ecb-ir lbl))
+    ((equal fname "rt_aead_aes128_gcm_hw") (xa-a64ae-gcm-ir lbl 10 ".La_g128"))
+    ((equal fname "rt_aead_aes256_gcm_hw") (xa-a64ae-gcm-ir lbl 14 ".La_g256"))
+    (t (error (cat "xa-a64-aead-leaf-ir: unknown AEAD leaf " fname)))))

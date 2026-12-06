@@ -1159,14 +1159,15 @@ pub fn xa_be_a64_build_elf_from_cmod(cmod0: Val, prof: Val) -> Val {
             xa_air_attach_prof_fids_loop(lfuncs0, xa_cmod_xcmfuns(cmod0p), top_fn, None)
         };
         let f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0p), None, None);
-        let u_res = xa_be_a64_compile_mod_packed_par(head(f_sp), fn_lbl_map, data_map, cmod0p, None, None);
+        let u_nhr = xa_be_a64_user_nhr_fns(head(f_sp), cmod0p);
+        let u_res = xa_be_a64_compile_mod_packed_par_nhr(head(f_sp), fn_lbl_map, data_map, cmod0p, None, None, u_nhr);
         let u_pl = (if al_truthy(&(xa_air_err_p(u_res))) { panic!("{}", tail(u_res)) } else { tail(u_res) });
         let u_chunks = nth(0, u_pl);
         let cmod0c1 = nth(1, u_pl);
         let t_res = if tail(f_sp).is_none() {
             xa_air_ok(vec![None, cmod0c1])
         } else {
-            xa_be_a64_compile_mod_packed_par(tail(f_sp), fn_lbl_map, data_map, cmod0c1, None, None)
+            xa_be_a64_compile_mod_packed_par_nhr(tail(f_sp), fn_lbl_map, data_map, cmod0c1, None, None, u_nhr)
         };
         let t_pl = (if al_truthy(&(xa_air_err_p(t_res))) { panic!("{}", tail(t_res)) } else { tail(t_res) });
         let top_chunks = nth(0, t_pl);

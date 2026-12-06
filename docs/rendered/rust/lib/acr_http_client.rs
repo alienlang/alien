@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 8 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 7 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -15,7 +15,7 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_http_client {
-    // export: format-http-request-wire, read-http-response-loop, http-request-impl, tls-read-http-response-loop, https-fetch-pinned-impl
+    // export: httpclientresp, format-http-request-wire, read-http-response-loop, http-request-impl, tls-read-http-response-loop, https-fetch-pinned-impl
 
     use acr_net as net;
 
@@ -23,13 +23,8 @@ pub mod acr_http_client {
 
     use acr_http_parse::*;
 
-    /// Response maps are heterogeneous maps keyed by symbols; under --strict-types this widens a mixed literal
-    /// to the caller's value type parameter at zero cost (the constant-false join only steers the type checker).
-    // local
-    fn hrec<U, V>(m: HashMap<Symbol, U>) -> HashMap<Symbol, V> {
-        let e = (if (0 == 1) { sym("hrec") } else { m });
-        e
-    }
+    /// Parsed HTTP/1.1 client response record returned by plain TCP and TLS 1.3 client readers.
+    pub type HttpClientResp = HashMap<Val, Val> /* record {:body: String, :headers: HashMap<String, AlienVal<(String, Vec<String>)>>, :reason: String, :status: i64, :version: String} */;
 
     /// Formats a validated HTTP/1.1 request wire message with sanitized headers, Host, Connection, and Content-Length.
     /// Suppresses Content-Length when Transfer-Encoding is already supplied.
@@ -75,7 +70,7 @@ pub mod acr_http_client {
     /// Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
     /// responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
     // !caps: !io
-    pub fn read_http_response_loop<V>(fd: i64, buf: String, method: String, timeout_ms: i64, rem_1xx: i64) -> (Option<HashMap<Symbol, V>>, bool) {
+    pub fn read_http_response_loop(fd: i64, buf: String, method: String, timeout_ms: i64, rem_1xx: i64) -> (Option<HttpClientResp>, bool) {
         let hr = read_header_block(fd, buf, 65536, timeout_ms, 0);
         if (!(al_eq(al_at(hr, 0), sym("ok")))) {
             cons(None, None)
@@ -104,7 +99,8 @@ pub mod acr_http_client {
                 let headers0 = http_parse_headers(hdr_block, hdr_start, hblen);
                 let headers = (if headers0.is_none() { HashMap::new() } else { headers0 });
                 let has_te = headers.contains_key("transfer-encoding");
-                let te = (if al_truthy(&(has_te)) { headers.get("transfer-encoding") } else { "" });
+                let te0 = (if al_truthy(&(has_te)) { headers.get("transfer-encoding") } else { "" });
+                let te = (if stringp(te0) { te0 } else { "" });
                 let has_cl = headers.contains_key("content-length");
                 let is_interim = ((status >= 100) && ((status < 200) && (!(status == 101))));
                 let upgrade = ((status == 101) || ((method == "CONNECT") && ((status >= 200) && (status < 300))));
@@ -123,19 +119,20 @@ pub mod acr_http_client {
                     }
                 } else if al_truthy(&(no_body)) {
                     cons(
-                        hrec(HashMap::from([
+                        HashMap::from([
                             (sym(":status"), status),
                             (sym(":reason"), reason),
                             (sym(":version"), version),
                             (sym(":headers"), headers),
                             (sym(":body"), "")
-                        ])),
+                        ]),
                         None
                     )
                 } else if (al_truthy(&(has_te)) && al_truthy(&(has_cl))) {
                     cons(None, None)
                 } else {
-                    let cl = (if al_truthy(&(has_cl)) { http_parse_nonneg_int(headers.get("content-length")) } else { -1 });
+                    let cl0 = (if al_truthy(&(has_cl)) { headers.get("content-length") } else { "" });
+                    let cl = (if (al_truthy(&(has_cl)) && stringp(cl0)) { http_parse_nonneg_int(cl0) } else { -1 });
                     let br = (if al_truthy(&(has_te)) { if (http_ascii_lower(http_trim_ows(te)) == "chunked") {
                         http_read_chunked(fd, rest0, 16777216, timeout_ms)
                     } else {
@@ -149,13 +146,13 @@ pub mod acr_http_client {
                         cons(None, None)
                     } else {
                         cons(
-                            hrec(HashMap::from([
+                            HashMap::from([
                                 (sym(":status"), status),
                                 (sym(":reason"), reason),
                                 (sym(":version"), version),
                                 (sym(":headers"), headers),
                                 (sym(":body"), al_at(br, 1))
-                            ])),
+                            ]),
                             if al_truthy(&((if al_truthy(&(has_te)) { has_te } else { has_cl }))) {
                                 if ((al_at(br, 2)).len() == 0) {
                                     if (!(al_truthy(&(has_te)) && (version == "HTTP/1.0"))) {
@@ -176,16 +173,16 @@ pub mod acr_http_client {
         }
     }
 
-    /// Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
+    /// Reads and parses an HTTP/1.1 response from connected socket fd, returning response record or nil.
     // local
     // !caps: !io
-    fn read_http_response<V>(fd: i64, method: String, timeout_ms: i64) -> Option<HashMap<Symbol, V>> {
+    fn read_http_response(fd: i64, method: String, timeout_ms: i64) -> Option<HttpClientResp> {
         head(read_http_response_loop(fd, "", method, timeout_ms, 16))
     }
 
     /// Validates the request target and performs the request for acr-http-request, returning the response or nil.
     // !caps: !io
-    pub fn http_request_impl<K, U, V>(host: String, port: i64, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> Option<HashMap<Symbol, V>> {
+    pub fn http_request_impl<K, U>(host: String, port: i64, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> Option<HttpClientResp> {
         let req_path = (if (stringp(path) && (path.len() > 0)) { path } else { "/" });
         if (!(stringp(method) &&
             al_truthy(&(http_token_range_p(method, 0, method.len()))) &&
@@ -200,7 +197,7 @@ pub mod acr_http_client {
     /// Connects, writes one validated HTTP/1.1 request, and reads the response for acr-http-request.
     // local
     // !caps: !io
-    fn acr_http_send_request<K, U, V>(host: String, port: i64, method: String, req_path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> Option<HashMap<Symbol, V>> {
+    fn acr_http_send_request<K, U>(host: String, port: i64, method: String, req_path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> Option<HttpClientResp> {
         let fd = net::acr_tcp_connect_opt(host, port, timeout_ms);
         if fd.is_none() {
             None
@@ -219,10 +216,10 @@ pub mod acr_http_client {
     }
 
     /// Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
-    /// (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp-map next-buf conn1)
+    /// (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp next-buf conn1)
     /// or #('err nil "" conn1).
     // !caps: !io
-    pub fn tls_read_http_response_loop<V>(conn: tls::Tlsconnection, buf: String, method: String, timeout_ms: i64, rem_1xx: i64) -> (Symbol, Option<HashMap<Symbol, V>>, String, tls::Tlsconnection) {
+    pub fn tls_read_http_response_loop(conn: tls::Tlsconnection, buf: String, method: String, timeout_ms: i64, rem_1xx: i64) -> (Symbol, Option<HttpClientResp>, String, tls::Tlsconnection) {
         let __xar_m = tls_read_header_block(conn, buf, 65536, timeout_ms, 0);
         if false {
             vec![sym("err"), None, "", c1]
@@ -249,7 +246,8 @@ pub mod acr_http_client {
                 let headers0 = http_parse_headers(hdr_block, hdr_start, hblen);
                 let headers = (if headers0.is_none() { HashMap::new() } else { headers0 });
                 let has_te = headers.contains_key("transfer-encoding");
-                let te = (if al_truthy(&(has_te)) { headers.get("transfer-encoding") } else { "" });
+                let te0 = (if al_truthy(&(has_te)) { headers.get("transfer-encoding") } else { "" });
+                let te = (if stringp(te0) { te0 } else { "" });
                 let has_cl = headers.contains_key("content-length");
                 let is_interim = ((status >= 100) && ((status < 200) && (!(status == 101))));
                 let upgrade = ((status == 101) || ((method == "CONNECT") && ((status >= 200) && (status < 300))));
@@ -269,13 +267,13 @@ pub mod acr_http_client {
                 } else if al_truthy(&(no_body)) {
                     vec![
                         sym("ok"),
-                        hrec(HashMap::from([
+                        HashMap::from([
                             (sym(":status"), status),
                             (sym(":reason"), reason),
                             (sym(":version"), version),
                             (sym(":headers"), headers),
                             (sym(":body"), "")
-                        ])),
+                        ]),
                         rest0,
                         c1
                     ]
@@ -293,13 +291,13 @@ pub mod acr_http_client {
                         } else if false {
                             vec![
                                 sym("ok"),
-                                hrec(HashMap::from([
+                                HashMap::from([
                                     (sym(":status"), status),
                                     (sym(":reason"), reason),
                                     (sym(":version"), version),
                                     (sym(":headers"), headers),
                                     (sym(":body"), body)
-                                ])),
+                                ]),
                                 rest1,
                                 c2
                             ]
@@ -308,7 +306,8 @@ pub mod acr_http_client {
                         }
                     }
                 } else if al_truthy(&(has_cl)) {
-                    let cl = http_parse_nonneg_int(headers.get("content-length"));
+                    let cl0 = headers.get("content-length");
+                    let cl = (if stringp(cl0) { http_parse_nonneg_int(cl0) } else { -1 });
                     if ((cl < 0) || (cl > 16777216)) {
                         vec![sym("err"), None, "", c1]
                     } else {
@@ -320,13 +319,13 @@ pub mod acr_http_client {
                         } else if false {
                             vec![
                                 sym("ok"),
-                                hrec(HashMap::from([
+                                HashMap::from([
                                     (sym(":status"), status),
                                     (sym(":reason"), reason),
                                     (sym(":version"), version),
                                     (sym(":headers"), headers),
                                     (sym(":body"), body)
-                                ])),
+                                ]),
                                 rest1,
                                 c2
                             ]
@@ -348,13 +347,13 @@ pub mod acr_http_client {
                     } else if false {
                         vec![
                             sym("ok"),
-                            hrec(HashMap::from([
+                            HashMap::from([
                                 (sym(":status"), status),
                                 (sym(":reason"), reason),
                                 (sym(":version"), version),
                                 (sym(":headers"), headers),
                                 (sym(":body"), body)
-                            ])),
+                            ]),
                             rest1,
                             c2
                         ]
@@ -368,9 +367,9 @@ pub mod acr_http_client {
         }
     }
 
-    /// Internal implementation of acr-https-fetch-pinned returning (? (map sym v)).
+    /// Internal implementation of acr-https-fetch-pinned returning (? HttpClientResp).
     // !caps: (!io !fs-ro)
-    pub fn https_fetch_pinned_impl<K, U, V>(host: String, port: i64, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, expected_pub: String, timeout_ms: i64) -> Option<HashMap<Symbol, V>> {
+    pub fn https_fetch_pinned_impl<K, U>(host: String, port: i64, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, expected_pub: String, timeout_ms: i64) -> Option<HttpClientResp> {
         let req_path = (if (stringp(path) && (path.len() > 0)) { path } else { "/" });
         if (!(stringp(method) &&
             al_truthy(&(http_token_range_p(method, 0, method.len()))) &&

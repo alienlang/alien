@@ -1080,6 +1080,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                         (Nm =:= "rt_b_bytes_xxh64_low") orelse
                         (Nm =:= "rt_b_bytes_aes128_gcm_seal") orelse
                         (Nm =:= "rt_b_bytes_aes128_gcm_open") orelse
+                        (Nm =:= "rt_b_bytes_aes256_gcm_seal") orelse
+                        (Nm =:= "rt_b_bytes_aes256_gcm_open") orelse
                         (Nm =:= "rt_b_bytes_chacha20_poly1305_seal") orelse
                         (Nm =:= "rt_b_bytes_chacha20_poly1305_open")) of
                         true -> 4;
