@@ -20,39 +20,42 @@
   (def tree-max-steps () -> i64
     20000)
 
-  ;; Payoff of a call or put at node price x.
-  (def- payoff ((call bool) (x f64) (k f64)) -> f64
-    (if call (qm/max-f (f64- x k) 0.0) (qm/max-f (f64- k x) 0.0)))
+  ;; Body-only inline scalar max and finiteness checks to avoid cross-module boxing in lattice inner loops.
+  (defmacro fmax-m (x y) `(let ((tm-x ,x) (tm-y ,y)) (if (f64> tm-x tm-y) tm-x tm-y)))
+  ;; Inline IEEE-754 finiteness test without cross-module boxing.
+  (defmacro fin-m (x) `(let ((tf-x ,x)) (f64= (f64- tf-x tf-x) 0.0)))
+  ;; Inline call/put lattice exercise payoff without cross-module boxing.
+  (defmacro payoff-m (call x k) `(if ,call (fmax-m (f64- ,x ,k) 0.0) (fmax-m (f64- ,k ,x) 0.0)))
 
   ;; Fills tab[m] = s * exp((m - n) dx) for m = 0..2n, the price of every node on the log-lattice.
   (def- fill-prices ((tab !f64-vec) (s f64) (dx f64) (n i64) (m i64)) -> !f64-vec
     (if (fx> m (fx* 2 n)) tab
-      (fill-prices (put tab m (f64* s (qm/exp (f64* (f64 (fx- m n)) dx)))) s dx n (fx+ m 1))))
+      (fill-prices (f64-vec-set tab m (f64* s (qm/exp (f64* (f64 (fx- m n)) dx)))) s dx n (fx+ m 1))))
 
   ;; Terminal binomial layer: v[j] = payoff at node price tab[n + 2j - level].
   (def- binom-leaves ((v !f64-vec) (tab f64-vec) (call bool) (k f64) (n i64) (level i64) (j i64)) -> !f64-vec
     (if (fx> j level) v
-      (binom-leaves (put v j (payoff call (at tab (fx+ n (fx- (fx* 2 j) level))) k)) tab call k n level (fx+ j 1))))
+      (binom-leaves (f64-vec-set v j (payoff-m call (f64-vec-ref tab (fx+ n (fx- (fx* 2 j) level))) k)) tab call k n level (fx+ j 1))))
 
   ;; One backward binomial layer in place, ascending j so v[j + 1] is read before it is overwritten.
   (def- binom-layer ((v !f64-vec) (tab f64-vec) (call bool) (amer bool) (k f64) (n i64) (i i64) (pu f64) (pd f64) (j i64)) -> !f64-vec
     (if (fx> j i) v
-      (let* ((cont (f64+ (f64* pu (at v (fx+ j 1))) (f64* pd (at v j))))
-             (val (if amer (qm/max-f cont (payoff call (at tab (fx+ n (fx- (fx* 2 j) i))) k)) cont)))
-        (binom-layer (put v j val) tab call amer k n i pu pd (fx+ j 1)))))
+      (let* ((cont (f64+ (f64* pu (f64-vec-ref v (fx+ j 1))) (f64* pd (f64-vec-ref v j))))
+             (val (if amer (fmax-m cont (payoff-m call (f64-vec-ref tab (fx+ n (fx- (fx* 2 j) i))) k)) cont)))
+        (binom-layer (f64-vec-set v j val) tab call amer k n i pu pd (fx+ j 1)))))
 
   ;; Rolls the binomial lattice back from layer i down to the root.
   (def- binom-back ((v !f64-vec) (tab f64-vec) (call bool) (amer bool) (k f64) (n i64) (i i64) (pu f64) (pd f64)) -> f64
-    (if (fx< i 0) (at v 0)
+    (if (fx< i 0) (f64-vec-ref v 0)
       (binom-back (binom-layer v tab call amer k n i pu pd 0) tab call amer k n (fx- i 1) pu pd)))
 
   ;; Binomial Black-Scholes layer one step before expiry: analytic European value over dt (floored by exercise).
   (def- smooth-binom ((v !f64-vec) (tab f64-vec) (call bool) (amer bool) (k f64) (n i64) (level i64) (dt f64) (r f64) (q f64) (sigma f64) (j i64)) -> !f64-vec
     (if (fx> j level) v
-      (let* ((x (at tab (fx+ n (fx- (fx* 2 j) level))))
+      (let* ((x (f64-vec-ref tab (fx+ n (fx- (fx* 2 j) level))))
              (e (bs/bs-value call x k dt r q sigma))
-             (val (if amer (qm/max-f e (payoff call x k)) e)))
-        (smooth-binom (put v j val) tab call amer k n level dt r q sigma (fx+ j 1)))))
+             (val (if amer (fmax-m e (payoff-m call x k)) e)))
+        (smooth-binom (f64-vec-set v j val) tab call amer k n level dt r q sigma (fx+ j 1)))))
 
   ;; Shared validation: contract inputs, sigma > 0 and a step count in [lo, tree-max-steps].
   (def- tree-error ((s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64) (steps i64) (lo i64)) -> str
@@ -65,7 +68,7 @@
 
   ;; Accepts a finite lattice value.
   (def- finite-ok ((x f64)) -> (res/Result f64 str)
-    (if (qm/finite? x) (res/Ok x) (res/Err "tree: non-finite lattice value")))
+    (if (fin-m x) (res/Ok x) (res/Err "tree: non-finite lattice value")))
 
   ;; CRR lattice value with n steps (smooth = t replaces the last step by the analytic one-step value).
   (def- crr-run ((call bool) (amer bool) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64) (n i64) (smooth bool)) -> (res/Result f64 str)
@@ -117,24 +120,24 @@
   ;; Peizer-Pratt method-2 inversion h(z) for an odd step count n (Leisen-Reimer probabilities).
   (def- peizer-pratt ((z f64) (n f64)) -> f64
     (let* ((w (f64/ z (f64+ (f64+ n 0.3333333333333333) (f64/ 0.1 (f64+ n 1.0)))))
-           (root (f64sqrt (qm/max-f 0.0 (f64- 1.0 (qm/exp (f64- 0.0 (f64* (f64* w w) (f64+ n 0.16666666666666666)))))))))
+           (root (f64sqrt (fmax-m 0.0 (f64- 1.0 (qm/exp (f64- 0.0 (f64* (f64* w w) (f64+ n 0.16666666666666666)))))))))
       (if (f64< z 0.0) (f64- 0.5 (f64* 0.5 root)) (f64+ 0.5 (f64* 0.5 root)))))
 
   ;; Terminal Leisen-Reimer layer: v[j] = payoff(S u^j d^(n-j)), formed as one exp of the log-price.
   (def- lr-leaves ((v !f64-vec) (ls f64) (lu f64) (ld f64) (call bool) (k f64) (n i64) (j i64)) -> !f64-vec
     (if (fx> j n) v
-      (lr-leaves (put v j (payoff call (qm/exp (f64+ ls (f64+ (f64* (f64 j) lu) (f64* (f64 (fx- n j)) ld)))) k)) ls lu ld call k n (fx+ j 1))))
+      (lr-leaves (f64-vec-set v j (payoff-m call (qm/exp (f64+ ls (f64+ (f64* (f64 j) lu) (f64* (f64 (fx- n j)) ld)))) k)) ls lu ld call k n (fx+ j 1))))
 
   ;; One backward Leisen-Reimer layer in place (node prices recomputed only for early exercise).
   (def- lr-layer ((v !f64-vec) (ls f64) (lu f64) (ld f64) (call bool) (amer bool) (k f64) (i i64) (pu f64) (pd f64) (j i64)) -> !f64-vec
     (if (fx> j i) v
-      (let* ((cont (f64+ (f64* pu (at v (fx+ j 1))) (f64* pd (at v j))))
-             (val (if amer (qm/max-f cont (payoff call (qm/exp (f64+ ls (f64+ (f64* (f64 j) lu) (f64* (f64 (fx- i j)) ld)))) k)) cont)))
-        (lr-layer (put v j val) ls lu ld call amer k i pu pd (fx+ j 1)))))
+      (let* ((cont (f64+ (f64* pu (f64-vec-ref v (fx+ j 1))) (f64* pd (f64-vec-ref v j))))
+             (val (if amer (fmax-m cont (payoff-m call (qm/exp (f64+ ls (f64+ (f64* (f64 j) lu) (f64* (f64 (fx- i j)) ld)))) k)) cont)))
+        (lr-layer (f64-vec-set v j val) ls lu ld call amer k i pu pd (fx+ j 1)))))
 
   ;; Rolls the Leisen-Reimer lattice back to the root.
   (def- lr-back ((v !f64-vec) (ls f64) (lu f64) (ld f64) (call bool) (amer bool) (k f64) (i i64) (pu f64) (pd f64)) -> f64
-    (if (fx< i 0) (at v 0)
+    (if (fx< i 0) (f64-vec-ref v 0)
       (lr-back (lr-layer v ls lu ld call amer k i pu pd 0) ls lu ld call amer k (fx- i 1) pu pd)))
 
   ;; Leisen-Reimer binomial price (an even step count is raised to the next odd one); second-order for Europeans.
@@ -164,27 +167,27 @@
   ;; Terminal trinomial layer: v[j] = payoff at tab[n + j - level], j = 0..2 level.
   (def- tri-leaves ((v !f64-vec) (tab f64-vec) (call bool) (k f64) (n i64) (level i64) (j i64)) -> !f64-vec
     (if (fx> j (fx* 2 level)) v
-      (tri-leaves (put v j (payoff call (at tab (fx+ n (fx- j level))) k)) tab call k n level (fx+ j 1))))
+      (tri-leaves (f64-vec-set v j (payoff-m call (f64-vec-ref tab (fx+ n (fx- j level))) k)) tab call k n level (fx+ j 1))))
 
   ;; One backward trinomial layer in place (ascending j reads v[j + 1], v[j + 2] before they change).
   (def- tri-layer ((v !f64-vec) (tab f64-vec) (call bool) (amer bool) (k f64) (n i64) (i i64) (pu f64) (pm f64) (pd f64) (j i64)) -> !f64-vec
     (if (fx> j (fx* 2 i)) v
-      (let* ((cont (f64+ (f64+ (f64* pu (at v (fx+ j 2))) (f64* pm (at v (fx+ j 1)))) (f64* pd (at v j))))
-             (val (if amer (qm/max-f cont (payoff call (at tab (fx+ n (fx- j i))) k)) cont)))
-        (tri-layer (put v j val) tab call amer k n i pu pm pd (fx+ j 1)))))
+      (let* ((cont (f64+ (f64+ (f64* pu (f64-vec-ref v (fx+ j 2))) (f64* pm (f64-vec-ref v (fx+ j 1)))) (f64* pd (f64-vec-ref v j))))
+             (val (if amer (fmax-m cont (payoff-m call (f64-vec-ref tab (fx+ n (fx- j i))) k)) cont)))
+        (tri-layer (f64-vec-set v j val) tab call amer k n i pu pm pd (fx+ j 1)))))
 
   ;; Rolls the trinomial lattice back to the root.
   (def- tri-back ((v !f64-vec) (tab f64-vec) (call bool) (amer bool) (k f64) (n i64) (i i64) (pu f64) (pm f64) (pd f64)) -> f64
-    (if (fx< i 0) (at v 0)
+    (if (fx< i 0) (f64-vec-ref v 0)
       (tri-back (tri-layer v tab call amer k n i pu pm pd 0) tab call amer k n (fx- i 1) pu pm pd)))
 
   ;; Analytic one-step values on trinomial layer `level` (smoothing before Richardson extrapolation).
   (def- smooth-tri ((v !f64-vec) (tab f64-vec) (call bool) (amer bool) (k f64) (n i64) (level i64) (dt f64) (r f64) (q f64) (sigma f64) (j i64)) -> !f64-vec
     (if (fx> j (fx* 2 level)) v
-      (let* ((x (at tab (fx+ n (fx- j level))))
+      (let* ((x (f64-vec-ref tab (fx+ n (fx- j level))))
              (e (bs/bs-value call x k dt r q sigma))
-             (val (if amer (qm/max-f e (payoff call x k)) e)))
-        (smooth-tri (put v j val) tab call amer k n level dt r q sigma (fx+ j 1)))))
+             (val (if amer (fmax-m e (payoff-m call x k)) e)))
+        (smooth-tri (f64-vec-set v j val) tab call amer k n level dt r q sigma (fx+ j 1)))))
 
   ;; Boyle trinomial lattice value (dx = sigma sqrt(2 dt), Hull's moment-matched probabilities).
   (def- tri-run ((call bool) (amer bool) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64) (n i64) (smooth bool)) -> (res/Result f64 str)
