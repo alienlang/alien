@@ -94,12 +94,16 @@
 
 ;; Describe an optional arm; nil executables are recorded as skipped, not benchmarked.
 (def- arm ((label str) (bin (? str)) (args (list str))) -> map
-  (map "label" label "argv" (if bin (cons bin args) nil)))
+  (map "label" label "argv" (if bin (cons bin args) nil) "isa" "x86-64" "execution" "native"))
+
+;; Annotate non-native arms explicitly, even when the corresponding tool is absent.
+(def- on-target ((entry map) (isa str) (execution str)) -> map
+  (put (put entry "isa" isa) "execution" execution))
 
 ;; Put a guest launcher and its ELF together only when both were built/discovered.
 (def- guest ((label str) (tmap map) (key str) (mode str)) -> map
   (let ((bin (get tmap key)))
-    (arm label (if bin (get tmap "qemu") nil) (if bin (list bin mode) nil))))
+    (on-target (arm label (if bin (get tmap "qemu") nil) (if bin (list bin mode) nil)) "aarch64" "qemu-user")))
 
 ;; Each suite compares the same operation and operation count; affinity is uniform within a suite.
 (def- suite ((id str) (n i64) (fan bool) (arms (list map))) -> map
@@ -119,7 +123,8 @@
       (suite "recover" 100 nil (list (arm "Alien ACR supervisor" acr '("recover")) (arm "Linux fork + waitpid" c '("recover"))
                                      (arm "Node Worker" node '("bench/alien_os/baseline.mjs" "recover"))))
       (suite "sdk" 100 nil (list (arm "Alien SDK native" (get m "sdk") nil)
-                                 (arm "Alien SDK Wasm32" node (list "bench/alien_os/reference_wasm.mjs" (get m "wasm")))))
+                                 (on-target (arm "Alien SDK Wasm32" node (list "bench/alien_os/reference_wasm.mjs" (get m "wasm")))
+                                            "wasm32" "v8-wasm")))
       (suite "ring" 2000000 nil (list (arm "Alien-S" l0 '("ring")) (arm "C -O3 reference" l0-c '("ring"))))
       (suite "cap" 2000000 nil (list (arm "Alien-S" l0 '("cap")) (arm "C -O3 reference" l0-c '("cap"))))
       (suite "frame" 2000000 nil (list (arm "Alien-S" l0 '("frame")) (arm "C -O3 reference" l0-c '("frame"))))
@@ -168,9 +173,10 @@
 
 ;; Keep skipped arm names separate, with medians and every elapsed-nanosecond sample for measured arms.
 (def- arm-result ((entry map) (times map)) -> map
-  (let* ((label (get entry "label")) (xs (get-or times label nil)))
-    (if (null xs) (map "label" label "status" "skipped")
-      (map "label" label "median_ns" (b/median-i64 xs) "samples_ns" (apply vec (reverse xs))))))
+  (let* ((label (get entry "label")) (xs (get-or times label nil))
+         (meta (map "label" label "isa" (get entry "isa") "execution" (get entry "execution"))))
+    (if (null xs) (put meta "status" "skipped")
+      (put (put meta "median_ns" (b/median-i64 xs)) "samples_ns" (apply vec (reverse xs))))))
 
 ;; Omit skipped arms from scheduling without hiding their names from the report.
 (def- available ((xs (list map)) (acc (list map))) -> (list map)
@@ -188,14 +194,26 @@
     (let ((x (car rows)))
       (printable (cdr rows) (cons (list (get x "label") (get-or x "median_ns" 'skipped)) acc)))))
 
+;; Mixed-ISA workloads retain the exact instruction set on each arm.
+(def- suite-isa ((arms (list map)) (isa str)) -> str
+  (cond ((null arms) isa)
+        ((equal isa (get (car arms) "isa")) (suite-isa (cdr arms) isa))
+        (t "mixed")))
+
+;; Flag guest CPU emulation, not ordinary host JIT compilation such as V8 WebAssembly.
+(def- emulated-suite-p ((arms (list map))) -> bool
+  (and (pairp arms) (or (equal (get (car arms) "execution") "qemu-user") (emulated-suite-p (cdr arms)))))
+
 ;; Time one workload with its fixed affinity and print only human-friendly summary metrics.
 (def- measure ((smap map) (taskset str) (cpu str) (fan-cpus str) (nrounds i64)) -> map (!fs-ro !exec !io)
-  (let* ((all (get smap "arms")) (pin (if (get smap "fan") fan-cpus cpu))
+  (let* ((id (get smap "id")) (all (get smap "arms"))
+         (pin (if (get smap "fan") fan-cpus cpu))
          (arms (available all nil))
          (times (rounds smap arms taskset pin 0 (fx+ nrounds 1) (map)))
          (rows (arm-results all times nil)))
-    (print (cat (get smap "id") ": " (str (printable rows nil))))
-    (map "id" (get smap "id") "iterations" (get smap "n") "cpu_list" pin "arms" (apply vec rows))))
+    (print (cat id ": " (str (printable rows nil))))
+    (map "id" id "isa" (suite-isa all (get (car all) "isa")) "emulated" (json/json-bool (emulated-suite-p all))
+         "iterations" (get smap "n") "cpu_list" pin "arms" (apply vec rows))))
 
 ;; Stop on the first present tool that rejects a workload or output protocol.
 (def- measure-all ((suites (list map)) (taskset str) (cpu str) (fan-cpus str) (nrounds i64) (acc (list map))) -> (vec map) (!fs-ro !exec !io)
@@ -256,6 +274,14 @@
     (if (and (fx= (pin-count ranges 0) (length cpus)) (all-pinned-p cpus ranges)) nil
       (error (cat "requested CPUs " pin " but Linux allowed only " mask)))))
 
+;; Record Linux-visible SMT sibling groups for just the CPUs used by the suite.
+(def- cpu-siblings ((cpus (list str)) (acc map)) -> map !fs-ro
+  (if (null cpus) acc
+    (let* ((cpu (str (int (car cpus))))
+           (path (cat "/sys/devices/system/cpu/cpu" cpu "/topology/thread_siblings_list"))
+           (siblings (if (sh/file-p path) (s/trim (read-file path)) "")))
+      (cpu-siblings (cdr cpus) (put acc cpu (if (equal siblings "") (json/json-null) siblings))))))
+
 ;; Build once and write raw data plus a chart generated from the exact same result object.
 (def- benchmark ((work str) (cpu str) (fan-cpus str) (nrounds i64)) -> i64 (!fs-ro !fs !exec !io)
   (let ((taskset (probe "taskset" "CPU affinity")) (grep (probe "grep" "effective CPU affinity"))
@@ -264,10 +290,11 @@
       (progn
         (check-pin taskset grep cpu)
         (check-pin taskset grep fan-cpus)
-        (let* ((m (prepare work))
+        (let* ((siblings (cpu-siblings (cons cpu (s/split-char fan-cpus ",")) (map)))
+               (m (prepare work))
                (results (measure-all (append (native-suites m) (guest-suites m)) taskset cpu fan-cpus nrounds nil))
-               (report (map "schema" 1 "architecture" "x86-64" "cpu_model" (model (s/split-lines (read-file "/proc/cpuinfo")))
-                            "rounds" nrounds "gcc" (version (get m "gcc") "-dumpfullversion") "go" (version (get m "go") "version")
+               (report (map "schema" 2 "host_isa" "x86-64" "cpu_model" (model (s/split-lines (read-file "/proc/cpuinfo")))
+                            "thread_siblings_list" siblings "rounds" nrounds "gcc" (version (get m "gcc") "-dumpfullversion") "go" (version (get m "go") "version")
                             "node" (version (get m "node") "--version") "qemu" (version (get m "qemu") "--version")
                             "cross_gcc" (version (get m "cross") "-dumpfullversion")
                             "cross_clang" (version (get m "clang") "-dumpversion") "workloads" results)))

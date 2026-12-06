@@ -115,9 +115,11 @@ async function recover(n) {
   worker = await startRecoveryWorker();
   let completed = 0;
   const start = now();
-  for (; completed < n; completed++) {
+  for (let i = 0; i < n; i++) {
     await finishRecoveryWorker(worker, true);
     worker = await startRecoveryWorker();
+    // Count only the verified exception/exit and successful replacement handshake.
+    completed++;
   }
   const elapsed = now() - start;
   await finishRecoveryWorker(worker, false);
