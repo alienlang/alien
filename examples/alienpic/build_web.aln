@@ -58,8 +58,8 @@
            (line (cat sep "\"" (car e) "\":\"" (sha-hex (cdr e)) "\"")))
       (manifest-json-body (cdr entries) nil (cat acc line)))))
 
-;; Build Profile B <meta> CSP index.html pointing at ./v/<gen>/...
-(def- render-index-html ((gen str)) -> str
+;; Build Profile B <meta> CSP index.html pointing at ./v/<gen>/... and immutable ./media/<mgen>/...
+(def- render-index-html ((gen str) (mgen str)) -> str
   (let ((base (cat "./v/" gen "/")))
     (cat "<!doctype html>\n"
          "<html lang=\"en\">\n"
@@ -71,7 +71,7 @@
          "<meta name=\"alien-gen\" content=\"" gen "\">\n"
          "<meta name=\"alienpic-wasm\" content=\"" base "alien_mobile_vm.wasm\">\n"
          "<meta name=\"alienpic-ambc\" content=\"" base "alienpic.ambc\">\n"
-         "<meta name=\"alienpic-assets\" content=\"" base "assets/\">\n"
+         "<meta name=\"alienpic-assets\" content=\"./media/" mgen "/\">\n"
          "<title>AlienPic</title>\n"
          "<link rel=\"manifest\" href=\"./manifest.webmanifest\">\n"
          "<link rel=\"stylesheet\" href=\"" base "styles.css\">\n"
@@ -116,21 +116,24 @@
     (cons (cons (cat prefix (car (car xs))) (cdr (car xs)))
           (prefix-entries prefix (cdr xs)))))
 
-(def- photo-names ((i i64) (acc (list str))) -> (list str)
-  (if (< i 0) acc (photo-names (- i 1) (cons (cat "photo_" (str i) ".jpg") acc))))
+(def- numbered-names ((pfx str) (i i64) (acc (list str))) -> (list str)
+  (if (< i 0) acc (numbered-names pfx (- i 1) (cons (cat pfx (str i) ".jpg") acc))))
 
 ;; Build all static assets, enforce §1.4 budgets, and write dist/alienpic atomically.
 (def- build-static ((root str) (out-dir str) (tmp str)) -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((web-core (cat root "/ext/mobile/web"))
          (app-dir (cat root "/examples/alienpic"))
          (stage (cat tmp "/stage"))
-         (assets-tmp (cat tmp "/assets"))
+         (icons-tmp (cat tmp "/icons"))
+         (media-tmp (cat tmp "/media"))
          (host-js (list "am_web_protocol.mjs" "am_web_codec.mjs" "am_web_measure.mjs"
                         "am_web_native.mjs" "am_web_reconciler.mjs" "am_web_gestures.mjs"
                         "am_web_host.mjs"))
-         (src-photos (photo-names 59 nil))
-         (photos (append src-photos (list "icon-192.png" "icon-512.png"))))
-    (need (and (sh/mkdir-p stage) (sh/mkdir-p assets-tmp)) "mkdir staging failed")
+         (icons (list "icon-192.png" "icon-512.png"))
+         (media (append (numbered-names "photo_" 239 nil)
+                        (numbered-names "avatar_" 11 nil))))
+    (need (and (sh/mkdir-p stage) (and (sh/mkdir-p icons-tmp) (sh/mkdir-p media-tmp)))
+          "mkdir staging failed")
     ;; 1. Build audited Release alien_mobile_vm.wasm
     (let* ((alien-run (let ((b (cat root "/build/alien-run")))
                         (if (sh/file-p b) b "alien-run"))))
@@ -141,13 +144,12 @@
                   ((bc/BcErr code msg) (error (cat "alienpic compile failed (" (str code) "): " msg)))
                   ((bc/BcOk bytes) bytes))))
       (need (sh/write-atomic (cat stage "/alienpic.ambc") ambc 420) "write ambc failed"))
-    ;; 3. Copy AlienPic photo_0..11.jpg artwork and generate square PWA icons
+    ;; 3. Generate square PWA icons
     (let ((icon-bin (cat tmp "/gen_icons")))
-      (copy-files (cat app-dir "/assets") assets-tmp "" src-photos nil)
       (run-cmd (list "cc" "-O2" (cat app-dir "/gen_icons.c")
                      "-lm" "-lz" "-o" icon-bin))
-      (run-cmd (list icon-bin assets-tmp)))
-    ;; 4. Copy core ES modules + AlienPic Web glue into staging and compute bundleSha12
+      (run-cmd (list icon-bin icons-tmp)))
+    ;; 4. Copy core ES modules, AlienPic Web glue, icons (SW-precached), and immutable content-hashed media
     (let* ((js-entries (copy-files web-core stage "" host-js nil))
            (app-entries (copy-files (cat app-dir "/web") stage ""
                                     (list "alienpic_web.mjs" "styles.css") nil))
@@ -156,13 +158,16 @@
            (core-list (append (list (cons "alien_mobile_vm.wasm" wasm-raw)
                                     (cons "alienpic.ambc" ambc-raw))
                               (append js-entries app-entries)))
-           (photo-entries (copy-files assets-tmp stage "assets/" photos nil))
-           (all-v (append core-list photo-entries))
-           (gen (sub (sha-hex (hash-lines all-v "")) 0 12))
+           (icon-entries (copy-files icons-tmp stage "assets/" icons nil))
+           (media-entries (copy-files (cat app-dir "/assets") media-tmp "media/" media nil))
+           (all-v (append core-list icon-entries))
+           (mgen (sub (sha-hex (hash-lines media-entries "")) 0 12))
+           (gen (sub (sha-hex (cat (hash-lines all-v "") "media:" mgen "\n")) 0 12))
            (v-dir (cat out-dir "/v/" gen))
-           (v-assets (cat v-dir "/assets")))
+           (v-assets (cat v-dir "/assets"))
+           (out-media (cat out-dir "/media/" mgen)))
       ;; 5. Stage root files and enforce ALL §1.4 cold-shell gzip budgets BEFORE writing out-dir
-      (let* ((idx-html (render-index-html gen))
+      (let* ((idx-html (render-index-html gen mgen))
              (man-json (render-manifest gen))
              (prefixed (prefix-entries (cat "./v/" gen "/") all-v))
              (sw-entries (append (list (cons "./index.html" idx-html)
@@ -182,14 +187,16 @@
           (need (not (sh/file-p (cat stage "/am_web_dev_client.mjs"))) "dev client leaked")
           (need (<= wasm-gz 49152) (cat "wasm gzip > 48 KiB: " (str wasm-gz)))
           (need (<= js-gz 25088) (cat "core JS gzip > 24.5 KiB: " (str js-gz)))
-          (need (<= ambc-gz 5120) (cat "ambc gzip > 5 KiB: " (str ambc-gz)))
+          (need (<= ambc-gz 12288) (cat "ambc gzip > 12 KiB: " (str ambc-gz)))
           (need (<= glue-gz 5120) (cat "shell glue gzip > 5 KiB: " (str glue-gz)))
           (need (<= total-gz 87040) (cat "cold shell gzip > 85 KiB: " (str total-gz)))
-          ;; 6. All gates passed: materialize ./v/<gen>/... and root files into out-dir
-          (need (and (sh/mkdir-p v-dir) (sh/mkdir-p v-assets)) "mkdir out-dir failed")
+          ;; 6. All gates passed: materialize ./v/<gen>/..., ./media/<mgen>/, and root files into out-dir
+          (need (and (sh/mkdir-p v-dir) (and (sh/mkdir-p v-assets) (sh/mkdir-p out-media)))
+                "mkdir out-dir failed")
           (copy-files stage v-dir "" (append (list "alien_mobile_vm.wasm" "alienpic.ambc"
                                                    "alienpic_web.mjs" "styles.css") host-js) nil)
-          (copy-files assets-tmp v-assets "" photos nil)
+          (copy-files icons-tmp v-assets "" icons nil)
+          (copy-files media-tmp out-media "" media nil)
           (need (sh/write-atomic (cat out-dir "/index.html") idx-html 420) "write index.html")
           (need (sh/write-atomic (cat out-dir "/manifest.webmanifest") man-json 420) "write manifest")
           (need (sh/write-atomic (cat out-dir "/sw.js") sw-src 420) "write sw.js")

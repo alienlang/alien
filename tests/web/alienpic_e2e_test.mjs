@@ -144,16 +144,24 @@ async function main() {
   assert.ok(mMatch, "RELEASE_MANIFEST JSON embedded in sw.js");
   const manifest = JSON.parse(mMatch[1]);
   assert.equal(manifest.gen, gen);
-  assert.ok(Object.keys(manifest.files).length >= 18, "all versioned files hashed");
+  assert.ok(Object.keys(manifest.files).length >= 15, "all versioned core shell files hashed");
   for (const [rel, expectSha] of Object.entries(manifest.files)) {
     const p = path.join(DIST, rel.replace(/^\.\//, ""));
     const gotSha = crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
     assert.equal(gotSha, expectSha, "SHA-256 matches for " + rel);
   }
-  for (let i = 0; i < 60; i++) {
-    assert.ok(manifest.files[`./v/${gen}/assets/photo_${i}.jpg`], `sw manifest includes photo_${i}.jpg`);
+  const assetsMatch = indexHtml.match(/<meta name="alienpic-assets" content="(\.\/media\/[0-9a-f]{12}\/)">/);
+  assert.ok(assetsMatch, "content-hashed alienpic-assets meta present");
+  const assetsRel = assetsMatch[1];
+  for (let i = 0; i < 240; i++) {
+    const fp = path.join(DIST, assetsRel.replace(/^\.\//, ""), `photo_${i}.jpg`);
+    assert.ok(fs.existsSync(fp) && fs.statSync(fp).size > 5000, `${assetsRel}photo_${i}.jpg present`);
   }
-  console.log(`[PASS] Manifest integrity: gen=${gen}, ${Object.keys(manifest.files).length} files SHA-256 verified`);
+  for (let i = 0; i < 12; i++) {
+    const ap = path.join(DIST, assetsRel.replace(/^\.\//, ""), `avatar_${i}.jpg`);
+    assert.ok(fs.existsSync(ap) && fs.statSync(ap).size > 2000, `${assetsRel}avatar_${i}.jpg present`);
+  }
+  console.log(`[PASS] Manifest & media integrity: gen=${gen}, ${Object.keys(manifest.files).length} core SHA-256 files + 240 photos + 12 avatars at ${assetsRel}`);
 
   // 2. Boot real built Wasm + AMBC + AlienPicHost!
   const { createAlienPicHost } = await import(pathToFileURL(path.join(vDir, "alienpic_web.mjs")).href);
@@ -169,7 +177,7 @@ async function main() {
   const faults = [];
   const host = createAlienPicHost({
     wasm: instance, mount: env.mount, win: env.win, doc: env.doc,
-    navigator: env.nav, history: env.history, assetBase: `./v/${gen}/assets/`,
+    navigator: env.nav, history: env.history, assetBase: assetsRel,
     measurer: new TextMeasurer({ ctx: { font: "", measureText: (s) => ({ width: s.length * 7.5 }) }, segmenter: fakeSeg }),
     raf: (fn) => { rafQueue.push(fn); return rafQueue.length; },
     timers: { setTimeout: (fn, ms) => { const id = timerQueue.length + 1; timerQueue.push({ id, fn, ms, done: false }); return id; }, clearTimeout() {} },
@@ -191,22 +199,25 @@ async function main() {
   };
   await flushAll();
 
-  // Flow 1: Verify initial 10,000-row Cosmic Dark feed rendered!
+  // Flow 1: Verify initial 10,000-row Cosmic Dark feed rendered with profile avatars & full-bleed photos!
   const allTexts = () => walkEls(env.mount).map((e) => e.textContent).filter(Boolean);
   assert.ok(allTexts().some((t) => t.includes("AlienPic")), "brand title rendered");
   assert.ok(findBtn(env.mount, "Europa"), "Europa chip rendered");
-  assert.ok(findBtn(env.mount, "Inspect"), "Inspect button rendered on visible row");
-  const imgs = walkEls(env.mount).filter((e) => e.tagName === "IMG");
-  assert.ok(imgs.length >= 1, "at least one photo image mounted");
-  assert.match(imgs[0].attrs.get("src") || imgs[0].src || "", /photo_0\.jpg$/, "asset URL includes .jpg");
-  for (const imgEl of imgs) {
+  assert.ok(findBtn(env.mount, "View"), "View button rendered on visible row");
+  const allImgs = walkEls(env.mount).filter((e) => e.tagName === "IMG");
+  const feedPhotos = allImgs.filter((e) => /photo_\d+\.jpg$/.test(e.attrs.get("src") || e.src || ""));
+  const feedAvatars = allImgs.filter((e) => /avatar_\d+\.jpg$/.test(e.attrs.get("src") || e.src || ""));
+  assert.ok(feedPhotos.length >= 3, "at least 3 feed photo images mounted");
+  assert.ok(feedAvatars.length >= 3, "at least 3 creator avatar images mounted");
+  assert.match(feedPhotos[0].attrs.get("src") || feedPhotos[0].src || "", /photo_0\.jpg$/);
+  for (const imgEl of feedPhotos) {
     const wPx = parseFloat(imgEl.style.width || "0"), hPx = parseFloat(imgEl.style.height || "0");
     assert.ok(wPx >= 300 && hPx >= 200, `feed image must stretch to card frame, got ${wPx}x${hPx}`);
     assert.equal(imgEl.style.objectFit, "cover", "feed image uses AM_P_CONTENT_MODE=1 (cover)");
   }
-  console.log(`[PASS] Cold boot: 10K LazyList mounted (${imgs.length} visible photo cards, 0 faults)`);
+  console.log(`[PASS] Cold boot: 10K LazyList mounted (${feedPhotos.length} photos + ${feedAvatars.length} avatars, 0 faults)`);
 
-  // Flow 2: Theme toggle (Dark -> Light -> Dark)
+  // Flow 2: Theme toggle (Dark -> Light)
   const themeBtn = findBtn(env.mount, "Light");
   assert.ok(themeBtn, "Dark mode shows Light toggle button");
   const [themeId] = findNodeId(host, (_id, r) => r.el === themeBtn);
@@ -215,15 +226,15 @@ async function main() {
   assert.ok(findBtn(env.mount, "Dark"), "Switched to Light theme (button now says Dark)");
   console.log("[PASS] Theme switch Dark -> Light");
 
-  // Flow 3: Filter chip ("Mars" -> hid 5 -> post #1)
+  // Flow 3: Filter chip ("Mars" -> hid 5 -> posts 1, 7, 13, 19...)
   const marsBtn = findBtn(env.mount, "Mars");
   const [marsId] = findNodeId(host, (_id, r) => r.el === marsBtn);
   host.enqueue({ kind: 2, target: marsId, handler: 5, arg3: host.epoch() });
   await flushAll();
-  assert.ok(allTexts().some((t) => t.includes("Mars Explorer")), "Mars filter renders Mars Explorer row");
+  assert.ok(findBtn(env.mount, "Xen · Mars"), "Mars filter renders Xen · Mars profile button");
   const marsImgs = walkEls(env.mount).filter((e) => e.tagName === "IMG").map((e) => e.attrs.get("src") || e.src || "");
   assert.ok(marsImgs.some((u) => /photo_1\.jpg$/.test(u)) && marsImgs.some((u) => /photo_7\.jpg$/.test(u)) && marsImgs.some((u) => /photo_13\.jpg$/.test(u)),
-    `Mars filter cycles across 10 Mars photos (pid % 60), got ${JSON.stringify(marsImgs)}`);
+    `Mars filter cycles across 40 Mars photos (pid % 240), got ${JSON.stringify(marsImgs)}`);
   console.log("[PASS] World filter chip -> Mars (1,667 rows, photo_1 + photo_7 + photo_13 verified)");
 
   // Flow 4: Refresh button + timer completion
@@ -238,7 +249,8 @@ async function main() {
 
   // Flow 5: Double-tap heart burst + timer auto-fade on row photo (pid = 1)
   const photoEntry = findNodeId(host, (_id, r) => (r.node?.b?.[17] || 0) === 200001);
-  assert.ok(photoEntry, "Feed photo ZStack binds AM_EV_DOUBLE_TAP (200001) and AM_EV_PINCH (300001)");
+  assert.ok(photoEntry, "Feed photo ZStack binds TAP (400001), DOUBLE_TAP (200001), PINCH (300001)");
+  assert.equal(photoEntry[1].node.b[2], 400001, "Clicking feed photo opens Photo Page");
   assert.equal(photoEntry[1].node.b[16], undefined, "Feed card does NOT bind AM_EV_PAN (preserves pan-y scroll)");
   host.enqueue({ kind: 17, target: photoEntry[0], handler: 200001, arg0: 1600, arg2: 960, arg3: host.epoch() });
   await flushAll();
@@ -257,19 +269,48 @@ async function main() {
   await flushAll();
   console.log("[PASS] Feed card transient AM_EV_PINCH + spring snap-back");
 
-  // Flow 7: Open Detail Sheet (AM_PRES_SHEET) + verify AM_VIEW_NATIVE "alienpic.world_card"
-  const inspectBtn = findBtn(env.mount, "Inspect");
-  const [insId, insRec] = findNodeId(host, (_id, r) => r.el === inspectBtn);
-  host.enqueue({ kind: 2, target: insId, handler: insRec.node.b[2], arg3: host.epoch() });
+  // Flow 7: Click Feed Photo directly (AM_EV_TAP -> hid 400001) -> Full Photo Page!
+  host.enqueue({ kind: 2, target: pId, handler: 400001, arg3: host.epoch() });
   await flushAll();
-  assert.equal(host.rec.committed.stack.length, 1, "Detail Sheet mounted on presentation stack");
+  assert.equal(host.rec.committed.stack.length, 1, "Photo Page mounted on presentation stack");
+  assert.ok(allTexts().some((t) => t.includes("Comments (4)")), "Photo Page shows Comments section");
   const wcEl = walkEls(env.mount).find((e) => e.className === "ap-wc");
-  assert.ok(wcEl, "AM_VIEW_NATIVE alienpic.world_card mounted inside Detail Sheet");
-  assert.ok(wcEl.textContent.includes("Mars"), "Native world card received Mars JSON config");
-  assert.ok(wcEl.textContent.includes("0.38g"), "Native world card displays telemetry");
-  console.log("[PASS] Detail Sheet AM_PRES_SHEET + AM_VIEW_NATIVE alienpic.world_card mounted");
+  assert.ok(wcEl, "AM_VIEW_NATIVE alienpic.world_card mounted inside Photo Page");
+  assert.ok(wcEl.textContent.includes("Mars") && wcEl.textContent.includes("0.38g"), "world_card shows Mars telemetry");
+  console.log("[PASS] Click Feed Photo -> Full Photo Page (AM_PRES_NAV + Comments + Reactions + world_card)");
 
-  // Flow 8: Click native Save button inside alienpic.world_card -> AM_EV_NATIVE_EVENT -> State!
+  // Flow 8: Interactive Reactions on Photo Page (Alien + Fire reactions increment live!)
+  const alienRxBefore = findBtn(env.mount, "👽 ");
+  assert.ok(alienRxBefore, "Alien reaction button rendered");
+  const alienCountBefore = parseInt(alienRxBefore.textContent.replace(/[^0-9]/g, ""), 10);
+  const [alienRxId] = findNodeId(host, (_id, r) => r.el === alienRxBefore);
+  host.enqueue({ kind: 2, target: alienRxId, handler: 30, arg3: host.epoch() });
+  await flushAll();
+  const alienRxAfter = findBtn(env.mount, "👽 ");
+  assert.equal(parseInt(alienRxAfter.textContent.replace(/[^0-9]/g, ""), 10), alienCountBefore + 1, "Alien reaction incremented +1");
+
+  const fireRxBefore = findBtn(env.mount, "🔥 ");
+  const fireCountBefore = parseInt(fireRxBefore.textContent.replace(/[^0-9]/g, ""), 10);
+  const [fireRxId] = findNodeId(host, (_id, r) => r.el === fireRxBefore);
+  host.enqueue({ kind: 2, target: fireRxId, handler: 31, arg3: host.epoch() });
+  await flushAll();
+  assert.equal(parseInt(findBtn(env.mount, "🔥 ").textContent.replace(/[^0-9]/g, ""), 10), fireCountBefore + 1, "Fire reaction incremented +1");
+  console.log("[PASS] Photo Page interactive reactions (👽 + 🔥 incremented live)");
+
+  // Flow 9: Live Comment Composer (TEXT_CHANGE with even rev + Post -> new comment renders!)
+  const inputEntry = findNodeId(host, (_id, r) => r.node?.kind === 6 && r.node?.b?.[4] === 28);
+  assert.ok(inputEntry, "Comment TEXT_FIELD mounted with AM_EV_TEXT_CHANGE (28)");
+  host.enqueue({ kind: 4, target: inputEntry[0], handler: 28, arg1: 2, arg3: host.epoch(), str: "Epic Martian rover sunset!" });
+  await flushAll();
+  const postBtn = findBtn(env.mount, "Post");
+  const [postId] = findNodeId(host, (_id, r) => r.el === postBtn);
+  host.enqueue({ kind: 2, target: postId, handler: 29, arg3: host.epoch() });
+  await flushAll();
+  assert.ok(allTexts().some((t) => t.includes("Comments (5)")), "Comment count bumped 4 -> 5");
+  assert.ok(allTexts().some((t) => t.includes("Epic Martian rover sunset!")), "Posted comment rendered on Photo Page");
+  console.log("[PASS] Live comment composer (TEXT_CHANGE + Post -> Comments (5) rendered)");
+
+  // Flow 10: Click native Save button inside alienpic.world_card -> AM_EV_NATIVE_EVENT -> State!
   const saveBtn = walkEls(wcEl).find((e) => e.tagName === "BUTTON");
   assert.equal(saveBtn.textContent, "Save");
   saveBtn.dispatchEvent({ type: "click", isTrusted: true });
@@ -277,9 +318,9 @@ async function main() {
   assert.equal(saveBtn.textContent, "Saved", "AM_EV_NATIVE_EVENT flipped bookmark state inside Alien State!");
   console.log("[PASS] Native DOM Save button -> AM_EV_NATIVE_EVENT -> Alien State round-trip");
 
-  // Flow 9: Persistent Lightbox AM_EV_PINCH + AM_EV_PAN + AM_EV_DOUBLE_TAP + Reset
+  // Flow 11: Persistent Lightbox AM_EV_PINCH + AM_EV_PAN + AM_EV_DOUBLE_TAP + Reset
   const lbEntry = findNodeId(host, (_id, r) => (r.node?.b?.[15] || 0) === 24 && (r.node?.b?.[16] || 0) === 25);
-  assert.ok(lbEntry, "Detail Sheet Lightbox binds PINCH + PAN + DOUBLE_TAP from mount");
+  assert.ok(lbEntry, "Photo Page Lightbox binds PINCH + PAN + DOUBLE_TAP from mount");
   host.enqueue({ kind: 17, target: lbEntry[0], handler: 26, arg0: 1600, arg2: 960, arg3: host.epoch() });
   await flushAll();
   assert.ok(findBtn(env.mount, "Reset 2.5x"), "Lightbox double-tap zoomed to 2.5x");
@@ -300,7 +341,7 @@ async function main() {
   assert.ok(findBtn(env.mount, "Reset 1.0x"), "Lightbox Reset restored 1.0x");
   console.log("[PASS] Lightbox persistent PINCH + PAN + DOUBLE_TAP + Reset");
 
-  // Flow 10: TAP-only Share (native.share) & Copy Link (native.clipboard) with trusted activation permit!
+  // Flow 12: TAP-only Share (native.share) & Copy Link (native.clipboard) with trusted activation permit!
   const shareBtn = findBtn(env.mount, "Share");
   const [shId] = findNodeId(host, (_id, r) => r.el === shareBtn);
   host.emitDirect({ kind: 2, target: shId, handler: 21, arg3: host.epoch() }, { type: "pointerup", isTrusted: true, eventPhase: 2 });
@@ -308,7 +349,7 @@ async function main() {
   await flushAll();
   assert.equal(env.shared.length, 1, "navigator.share invoked under synchronous activation permit");
   assert.equal(env.shared[0].url, "https://yariv.github.io/alien/alienpic/");
-  assert.ok(allTexts().some((t) => t.includes("Done!")), "AM_EV_EFFECT_RESULT updated sheet toast");
+  assert.ok(allTexts().some((t) => t.includes("Done!")), "AM_EV_EFFECT_RESULT updated toast");
 
   const copyBtn = findBtn(env.mount, "Copy Link");
   const [cpId] = findNodeId(host, (_id, r) => r.el === copyBtn);
@@ -319,13 +360,53 @@ async function main() {
   assert.match(env.copied[0], /^https:\/\/yariv\.github\.io\/alien\/alienpic\/\?post=1$/);
   console.log("[PASS] Synchronous activation permit -> native.share & native.clipboard -> AM_EV_EFFECT_RESULT");
 
-  // Flow 11: AM_EV_NAV_POP closes Detail Sheet cleanly
+  // Flow 13: Click creator Profile (@xen, hid 51) from Photo Page -> Full Profile Page!
+  const profBtn = findBtn(env.mount, "Profile: @xen");
+  assert.ok(profBtn, "Photo Page shows clickable Profile: @xen button");
+  const [prBtnId] = findNodeId(host, (_id, r) => r.el === profBtn);
+  host.enqueue({ kind: 2, target: prBtnId, handler: 51, arg3: host.epoch() });
+  await flushAll();
+  assert.equal(host.rec.committed.stack.length, 2, "Profile Page stacked over Photo Page (depth 2)");
+  assert.ok(allTexts().some((t) => t.includes("Canyon rover captain")), "Profile bio rendered");
+  const profLayer = host.rec.layers[1];
+  const profImgs = walkEls(profLayer).filter((e) => e.tagName === "IMG").map((e) => e.attrs.get("src") || e.src || "");
+  assert.ok(profImgs.some((u) => /avatar_1\.jpg$/.test(u)), "Profile Page shows circular avatar_1.jpg");
+  assert.ok(profImgs.some((u) => /photo_1\.jpg$/.test(u)) && profImgs.some((u) => /photo_13\.jpg$/.test(u)),
+    `Profile Page LazyList shows @xen's photos (pid % 12 == 1), got ${JSON.stringify(profImgs)}`);
+
+  // Tapping own avatar/header on Profile Page at nm=4 must preserve stacked Photo Page underneath
+  const ownAvEntry = findNodeId(host, (_id, r) => r.node?.kind === 7 && (r.node?.b?.[2] || 0) === 51);
+  assert.ok(ownAvEntry, "Profile Page header avatar binds hid 51");
+  host.enqueue({ kind: 2, target: ownAvEntry[0], handler: 51, arg3: host.epoch() });
+  await flushAll();
+  assert.equal(host.rec.committed.stack.length, 2, "Re-tapping current profile preserves Photo Page in back stack");
+
+  // Toggle Follow -> Following on Profile Page
+  const folBtn = findBtn(profLayer, "Follow");
+  assert.ok(folBtn, "Follow button rendered on Profile Page");
+  const [folId] = findNodeId(host, (_id, r) => r.el === folBtn);
+  host.enqueue({ kind: 2, target: folId, handler: 40, arg3: host.epoch() });
+  await flushAll();
+  assert.ok(findBtn(host.rec.layers[1], "Following"), "Follow button toggled to Following");
+  console.log("[PASS] Profile Page (circular avatar_1.jpg + bio + Follow toggle + @xen's filtered photos)");
+
+  // Flow 14: Click photo #13 on Profile Page -> Photo Page (#13), then AM_EV_NAV_POP x2 -> Feed!
+  const profPhoto13 = findNodeId(host, (_id, r) => (r.node?.b?.[2] || 0) === 400013);
+  assert.ok(profPhoto13, "Profile Page photo #13 binds AM_EV_TAP (400013)");
+  host.enqueue({ kind: 2, target: profPhoto13[0], handler: 400013, arg3: host.epoch() });
+  await flushAll();
+  assert.equal(host.rec.committed.stack.length, 2, "Photo #13 stacked over Profile Page");
+  assert.ok(allTexts().some((t) => t.includes("Post #13")), "Photo #13 Page rendered");
+
   host.enqueue({ kind: 7, target: 0, handler: 0, arg3: host.epoch() });
   await flushAll();
-  assert.equal(host.rec.committed.stack.length, 0, "AM_EV_NAV_POP closed Detail Sheet");
-  assert.equal(faults.length, 0, "Zero host faults across all 11 flows");
+  assert.equal(host.rec.committed.stack.length, 1, "First AM_EV_NAV_POP returned to Profile Page");
+  host.enqueue({ kind: 7, target: 0, handler: 0, arg3: host.epoch() });
+  await flushAll();
+  assert.equal(host.rec.committed.stack.length, 0, "Second AM_EV_NAV_POP returned to Feed");
+  assert.equal(faults.length, 0, "Zero host faults across all 14 flows");
   host.destroy();
-  console.log("[PASS] ALL 11 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
+  console.log("[PASS] ALL 14 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });
