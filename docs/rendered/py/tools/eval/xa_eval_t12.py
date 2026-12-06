@@ -215,7 +215,10 @@ def xae_t12_rt_lenvar(rt, pts, vals):
 def xae_t12_refine_bad_head_p(s: str) -> bool:
     return al_or(
         xae_builtin_type_ctor_p(s),
-        lambda: al_or(xae_typed_vec_head_p(s), lambda: al_equal(s, "quote"))
+        lambda: al_or(
+            xae_typed_vec_head_p(s),
+            lambda: (al_equal(s, "quote") or (al_equal(s, "record") or al_equal(s, "!record")))
+        )
     )
 
 # True when every element of a proper list is a pair, the shape each refinement predicate must have.
@@ -424,7 +427,7 @@ def xae_t12_preds_for(texpr, smap, tpset, to):
     else:
         r = xae_t12_refine_of(texpr, smap, tpset)
         if (r is None):
-            return None
+            return xae_t15_rec_refine_preds(texpr, smap, tpset, to)
         else:
             return xae_t12_subst_preds(tail(r), head(r), to, None)
 

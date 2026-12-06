@@ -989,6 +989,10 @@ pub fn xa_typ_eval_call(hn0: Val, args: Val, env: Val, kstk: Val, state: Val) ->
             xa_typ_eval(head(args), env, cons(vec![6, nth(1, args)], kstk), state)
         } else if ((hn == "put") && (argc == 3)) {
             xa_typ_eval(head(args), env, cons(vec![7, args, env], kstk), state)
+        } else if (al_truthy(&(xa_str_in(hn, "get", "map-get"))) &&
+            (argc == 2) &&
+            al_truthy(&(xa_rec_kw_lit_p(nth(1, args))))) {
+            xa_typ_eval(head(args), env, cons(vec![15, (nth(1, nth(1, args))).to_string()], kstk), state)
         } else if ((hn == "int") && (argc == 1)) {
             xa_typ_eval(head(args), env, cons(vec![8], kstk), state)
         } else if ((argc == 2) && ((hn == "+") || (hn == "-") || (hn == "*") || (hn == "/"))) {
@@ -1366,6 +1370,8 @@ pub fn xa_typ_cont(val: Val, kstk: Val, state: Val) -> Val {
             }
         } else if (kind == 14) {
             xa_typ_cont(xa_typ_ann_widen(nth(1, fr), val), rem, state)
+        } else if (kind == 15) {
+            xa_typ_cont(xa_rec_mono_get(val, nth(1, fr)), rem, state)
         } else {
             xa_typ_cont(0, rem, state)
         }
@@ -2417,9 +2423,11 @@ pub fn xa_gtyp_norm_base(t0: Val) -> Val {
             }
         } else if al_truthy(&(xa_typ_is_tup_p(t0))) {
             "vec"
+        } else if al_truthy(&(xa_typ_rec_code_p(t0))) {
+            xa_gtrec_from_code(t0)
         } else if al_truthy(&(xa_typ_is_opt_p(t0))) {
             let in_ = xa_typ_opt_inner(t0);
-            xa_gtyp_mk_opt((if (in_ == 1) { "i64" } else { in_ }))
+            xa_gtyp_mk_opt((if (in_ == 1) { "i64" } else { (if al_truthy(&(xa_typ_rec_code_p(in_))) { xa_gtrec_from_code(in_) } else { in_ }) }))
         } else {
             t0
         }
@@ -2931,6 +2939,8 @@ pub fn xa_gtyp_raw_eval(rawt: Val, tmap: Val, st0: Val, kstk: Val) -> Val {
         } else {
             xa_gtyp_raw_cont(xa_gtyp_mk_vn(vk, xa_vecn_packed_elem(vk), vn), tmap, st0, kstk)
         }
+    } else if al_truthy(&(xa_rec_type_p(rawt))) {
+        xa_gtrec_raw_start(rawt, tmap, st0, kstk)
     } else if al_truthy(&(xa_type_is_unique_p(rawt))) {
         let ubase = xa_type_unique_base(rawt);
         if (pairp(rawt) && pairp(tail(rawt))) {
@@ -3084,6 +3094,8 @@ pub fn xa_gtyp_raw_cont(val: Val, tmap: Val, st0: Val, kstk: Val) -> Val {
             }
         } else if (kind == 10) {
             xa_gtyp_raw_cont(xa_gtyp_mk_vn(nth(1, fr), val, nth(2, fr)), tmap, st0, rem)
+        } else if (kind == 11) {
+            xa_gtrec_raw_cont(val, tmap, st0, fr, rem)
         } else {
             xa_gtyp_raw_cont(xa_gtyp_mk_opt(val), tmap, st0, rem)
         }
@@ -3368,7 +3380,7 @@ pub fn xa_gtyp_resolve_cont(val: Val, subst: Val, kstk: Val, n: Val) -> Val {
                 } else if (!lits.is_none()) {
                     xa_gtyp_resolve_cont(vec![nth(1, fr), nth(2, fr), rargs, lits], subst, rem, n)
                 } else {
-                    xa_gtyp_resolve_cont(vec![nth(1, fr), nth(2, fr), rargs], subst, rem, n)
+                    xa_gtyp_resolve_cont(xa_gtrec_resolved_fix(vec![nth(1, fr), nth(2, fr), rargs]), subst, rem, n)
                 }
             } else {
                 xa_gtyp_resolve_ev(head(todo), subst, cons(vec![0, nth(1, fr), nth(2, fr), ndone, tail(todo), lits], rem), n)
@@ -3480,6 +3492,8 @@ pub fn xa_gtyp_fmt_eval_n(tp: Val, subst: Val, kstk: Val, n: Val) -> Val {
             xa_gtyp_fmt_eval_n(head(ms), subst, cons(vec![0, "or", "", tail(ms)], kstk), n1)
         } else if (pairp(d) && (head(d) == "?")) {
             xa_gtyp_fmt_eval_n(nth(1, d), subst, cons(vec![5], kstk), n1)
+        } else if al_truthy(&(xa_gtrec_term_p(d))) {
+            xa_gtyp_fmt_cont_n(xa_gtrec_fmt(d, subst), subst, kstk, n1)
         } else if (pairp(d) &&
             (head(d) == "g") &&
             (nth(1, d) == "vec") &&

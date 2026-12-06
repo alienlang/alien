@@ -41,11 +41,12 @@ function al_map_get_or(m, k, d) { // preserves nil values when key is present
 }
 
 /**
- * Execute all 27 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
+ * Execute all 28 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
  * or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, T7 types/effects, R6, typed lets, W8
  * fixes, T9A unions/pid/&rest, trap model, contract guards, R29 contract-mode exploits, R32 and R34 contract/trap-model gaps,
  * T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2,
- * T12 singleton symbol unions & exhaustive case, polymorphic length-indexed vectors, refinement aliases).
+ * T12 singleton symbol unions & exhaustive case, polymorphic length-indexed vectors, refinement aliases,
+ * T15 multi-parameter traits, associated types and typed structural records).
  */
 /** @caps (!io !try) */
 function xanRunSelfTest() {
@@ -77,6 +78,7 @@ function xanRunSelfTest() {
   const p25 = xanStT9cTraitsConstrainedGenerics();
   const p26 = xanStT11IntNumModtraitsV2();
   const p27 = xanStT12SymPolyvecRefine();
+  const p28 = xanStT15TraitsRecords();
   const ok = (
     al_truthy(p1)
       ? (
@@ -123,7 +125,11 @@ function xanRunSelfTest() {
                                                                                         al_truthy(p22)
                                                                                           ? (
                                                                                             al_truthy(p23)
-                                                                                              ? (al_truthy(p24) ? (al_truthy(p25) ? (al_truthy(p26) ? p27 : null) : null) : null)
+                                                                                              ? (
+                                                                                                al_truthy(p24)
+                                                                                                  ? (al_truthy(p25) ? (al_truthy(p26) ? (al_truthy(p27) ? p28 : null) : null) : null)
+                                                                                                  : null
+                                                                                              )
                                                                                               : null
                                                                                           )
                                                                                           : null
@@ -259,7 +265,7 @@ function xaCliMain() {
           const er = xanVerifyOptEquiv(origSrc, optSrc);
           const ms = xanFormatMs((sysTimeNs() - t0));
           if ((head(er) === null)) {
-            if (al_truthy(opts.get("json"))) {
+            if (al_truthy((opts.get("json") ?? null))) {
               print(("{\"ok\":false,\"stage\":\"verify-native-equiv\",\"orig\":" + xanJsonStr(origFp) + ",\"file\":" + xanJsonStr(fp) + ",\"error\":" + xanJsonStr(tail(er)) + ",\"ms\":" + ms + "}"));
               return 1n;
             } else {
@@ -271,7 +277,7 @@ function xaCliMain() {
             const rwcnt = al_at(v, 1n);
             const vcnt = al_at(v, 2n);
             const ccnt = al_at(v, 3n);
-            if (al_truthy(opts.get("json"))) {
+            if (al_truthy((opts.get("json") ?? null))) {
               print(("{\"ok\":true,\"stage\":\"verify-native-equiv\",\"orig\":" + xanJsonStr(origFp) + ",\"file\":" + xanJsonStr(fp) + ",\"defuns\":" + al_str(dcnt) + ",\"rewritten\":" + al_str(rwcnt) + ",\"vcs\":" + al_str(vcnt) + ",\"kernel_certs\":" + al_str(ccnt) + ",\"ms\":" + ms + "}"));
             } else {
               print(("VERIFY-NATIVE-EQUIV OK defuns=" + al_str(dcnt) + " rewritten=" + al_str(rwcnt) + " vcs=" + al_str(vcnt) + " kernel_certs=" + al_str(ccnt) + " ms=" + ms));
@@ -283,7 +289,7 @@ function xaCliMain() {
           const vr = xanVerifySource(src);
           const ms = xanFormatMs((sysTimeNs() - t0));
           if ((head(vr) === null)) {
-            if (al_truthy(opts.get("json"))) {
+            if (al_truthy((opts.get("json") ?? null))) {
               print(("{\"ok\":false,\"stage\":\"verify-native\",\"file\":" + xanJsonStr(fp) + ",\"error\":" + xanJsonStr(tail(vr)) + ",\"ms\":" + ms + "}"));
               return 1n;
             } else {
@@ -296,7 +302,7 @@ function xaCliMain() {
             const lcnt = al_at(v, 2n);
             const vcnt = al_at(v, 3n);
             const ccnt = al_at(v, 4n);
-            if (al_truthy(opts.get("json"))) {
+            if (al_truthy((opts.get("json") ?? null))) {
               print(("{\"ok\":true,\"stage\":\"verify-native\",\"file\":" + xanJsonStr(fp) + ",\"backend\":\"native\",\"defuns\":" + al_str(dcnt) + ",\"specs\":" + al_str(scnt) + ",\"laws\":" + al_str(lcnt) + ",\"vcs\":" + al_str(vcnt) + ",\"kernel_certs\":" + al_str(ccnt) + ",\"ms\":" + ms + "}"));
             } else {
               print(("VERIFY-NATIVE OK defuns=" + al_str(dcnt) + " specs=" + al_str(scnt) + " laws=" + al_str(lcnt) + " vcs=" + al_str(vcnt) + " kernel_certs=" + al_str(ccnt) + " ms=" + ms));

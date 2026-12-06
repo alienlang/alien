@@ -185,7 +185,7 @@ def xa_mod_trait_method_names(ms, mname, acc):
     else:
         m = head(ms)
         _pv = xa_tr_chk_trait_entry(m, ("in module " + mname))
-        mh = (nth(1, m) if al_truthy(xa_mod_trait_def_entry_p(m)) else (head(m) if pairp(m) else None))
+        mh = (nth(1, m) if al_truthy(xa_mod_trait_def_entry_p(m)) else (xa_nth_safe(1, m) if al_truthy(xa_trmp_assoc_entry_p(m)) else (head(m) if pairp(m) else None)))
         return xa_mod_trait_method_names(tail(ms), mname, (
             cons(xa_mod_check_no_slash_sym(mh, ("trait method in module " + mname)), acc)
             if (symbolp(mh) and (not (mh is None)))
@@ -550,7 +550,7 @@ def xa_mod_scan_body(body, mname, exps, defmap, typmap, adtset, field_decls, mod
                     _bchk = xa_mod_chk_type_name(tname, mname)
                     return xa_mod_scan_body(tail(body), mname, exps, xa_avl_put(tname, True, defmap), xa_avl_put(tname, nth(1, hinfo), typmap), adtset, field_decls, mod_exptyps)
             elif al_equal(hn, "trait"):
-                return xa_mod_scan_body(tail(body), mname, exps, xa_mod_add_trait_defs(cons(xa_mod_trait_decl_name(f, mname), xa_mod_trait_method_names(tail(tail(f)), mname, None)), defmap), typmap, adtset, field_decls, mod_exptyps)
+                return xa_mod_scan_body(tail(body), mname, exps, xa_mod_add_trait_defs(cons(xa_mod_trait_decl_name(f, mname), xa_mod_trait_method_names(tail(tail(f)), mname, None)), defmap), xa_trat_mod_assoc_types(f, typmap), adtset, field_decls, mod_exptyps)
             else:
                 return xa_mod_scan_body(tail(body), mname, exps, defmap, typmap, adtset, field_decls, mod_exptyps)
         else:

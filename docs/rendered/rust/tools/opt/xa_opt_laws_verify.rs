@@ -1,4 +1,6 @@
-// [Alien pure view (rust) | 188 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 190 fns, 0 structs | 2 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -547,7 +549,8 @@ pub fn xao_law_unchecked_note(law: Val) -> Val {
     }
 }
 
-/// Parse custom law forms, rejecting built-in name collisions and laws failing the differential sanity check.
+/// Parse custom law forms, rejecting built-in name collisions, reserved space-led names (the Wave-T15 literal-get
+/// sentinel) and laws failing the differential sanity check.
 pub fn xao_parse_law_forms_loop(forms: Vec<Val>, bmap: XaoSymSet, acc: Vec<Vec<Val>>) -> (bool, Val) {
     if forms.is_none() {
         cons(true, reverse(acc))
@@ -556,7 +559,9 @@ pub fn xao_parse_law_forms_loop(forms: Vec<Val>, bmap: XaoSymSet, acc: Vec<Vec<V
             law(xao_parse_law_form(head(forms)))(),
             {
                 let lname = xao_law_name(law);
-                if (al_eq(lname, sym("const-fold")) || bmap.contains_key(lname)) {
+                if (al_eq(lname, sym("const-fold")) ||
+                    bmap.contains_key(lname) ||
+                    al_truthy(&(xao_t15_space_name_p(lname.to_string())))) {
                     cons(None, concat("custom law name collides with built-in law: ", lname.to_string()))
                 } else {
                     let bad = xao_law_sanity(law);
@@ -3689,6 +3694,60 @@ pub fn xao_verify_rewrite_with(orig_expr: Val, opt_expr: Val, proof_steps: Val, 
 /// Independently verify an equational proof certificate under default empty environments.
 pub fn xao_verify_rewrite(orig_expr: Val, opt_expr: Val, proof_steps: Val, laws: Val) -> Val {
     xao_verify_rewrite_ctx(orig_expr, opt_expr, proof_steps, laws, None, HashMap::new(), HashMap::new())
+}
+
+/// Independently re-check a literal-get rewrite of one expression (`o` rewritten to `n`) by a parallel walk: equal
+/// subtrees pass, a node the law fires on must map to the rewrite of its selected value, opaque forms must be
+/// untouched, and every other node must keep its head and arity with each subform re-checked under the binders it
+/// sees. Any mismatch rejects the whole rewrite of the def.
+pub fn xao_litget_verify(o: Val, n: Val, shadow: Val, int_vars: Val, impure_fns: Val) -> bool {
+    if (o == n) {
+        true
+    } else if (!(pairp(o) && al_truthy(&(xao_proper_list_p(o))))) {
+        None
+    } else if al_truthy(&(xao_t15_lg_opaque_head_p(head(o)))) {
+        None
+    } else {
+        let v = if symbolp(head(o)) {
+            xao_t15_litget_step(o, shadow, int_vars, impure_fns)
+        } else {
+            sym("none")
+        };
+        if (!(al_eq(v, sym("none")))) {
+            xao_litget_verify(v, n, shadow, int_vars, impure_fns)
+        } else {
+            if pairp(n) {
+                if al_truthy(&(xao_proper_list_p(n))) {
+                    if (head(o) == head(n)) {
+                        if (xao_proper_list_len(o) == xao_proper_list_len(n)) {
+                            xao_litget_verify_list(tail(o), tail(n), xao_t15_form_shadow(o, shadow), xao_t15_form_iv(o, int_vars), impure_fns)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Pairwise xao-litget-verify over two equal-length lists of forms.
+pub fn xao_litget_verify_list(os: Val, ns: Val, shadow: Val, int_vars: Val, impure_fns: Val) -> bool {
+    if (os.is_none() && ns.is_none()) {
+        true
+    } else if (!(pairp(os) && pairp(ns))) {
+        None
+    } else if al_truthy(&(xao_litget_verify(head(os), head(ns), shadow, int_vars, impure_fns))) {
+        xao_litget_verify_list(tail(os), tail(ns), shadow, int_vars, impure_fns)
+    } else {
+        None
+    }
 }
 
 pub fn al_toplevel() {

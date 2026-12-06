@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 149 fns, 0 structs | 27 effectful]
+// [Alien pure view (go) | 151 fns, 0 structs | 27 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -116,12 +116,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -2100,6 +2124,32 @@ func xaAirBuildFnLblMap(cmod any, topFn any) any {
 	}
 }
 
+// Gives every scanned definition missing from a function-label map (the Wave-T15 record guard predicates
+// `__xa_recg_*` the scan synthesizes) a global `xfn_<name>` / `xclo_<name>` label, so a parallel fused chunk never
+// mistakes one for a chunk-local lifted lambda that callers in other chunks cannot reach. An error scan is ignored.
+func xaAirAddScanDefLbls(sr any, lblMap any) any {
+	if alTruthy(xaAirErrP(sr)) {
+		return lblMap
+	} else {
+		return xaAirAddDefLblsLoop(nth(1, alTail(sr)), lblMap)
+	}
+}
+
+// Worker of `xa-air-add-scan-def-lbls` over scanned `(name params ...)` definitions.
+func xaAirAddDefLblsLoop(defs any, m any) any {
+	if (defs == nil) {
+		return m
+	} else if alTruthy(xaSbHasP(nth(0, alHead(defs)), m)) {
+		return xaAirAddDefLblsLoop(alTail(defs), m)
+	} else {
+		n := nth(0, alHead(defs))
+		return xaAirAddDefLblsLoop(
+			alTail(defs),
+			xaSbPut(n, []any{alCat("xfn_", n), alCat("xclo_", n), xaListLen(nth(1, alHead(defs))), nil}, m),
+		)
+	}
+}
+
 // Index AIR module data items by label into `(kind payload)` entries for backend data lowering.
 func xaAirBuildDataMapLoop(items any, acc any) any {
 	if (items == nil) {
@@ -2866,7 +2916,7 @@ func xaAirPreinternDataLoop(items any, mod any) any {
 				return xaAirPreinternDataLoop(alTail(items), alTail(xaCmodInternSym(low, mod)))
 			}
 		} else if alEqual(kind, "bigint") {
-			dec := func() any { if stringp(payload) { return payload }; return numberToString(payload) }()
+			dec := func() any { if stringp(payload) { return payload }; return alStr(payload) }()
 			return xaAirPreinternDataLoop(alTail(items), alTail(xaCmodInternBig(dec, mod)))
 		} else {
 			return xaAirPreinternDataLoop(alTail(items), xaCmodPreregQuoteItem(it, mod))

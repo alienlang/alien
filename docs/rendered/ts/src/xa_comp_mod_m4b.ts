@@ -1228,7 +1228,11 @@ export function xaAirM4bInlineAirCandidates(fns: unknown, plan: unknown, sigs: u
 export function xaAirM4bInlineCallCandidate(ins: unknown, caller: unknown, candidates: unknown): unknown {
   const args = xaAirInstArgs(ins);
   const name = (al_equal(xaAirInstOp(ins), "call") ? xaAirVCalleeName(args) : null);
-  const cand = ((al_truthy(name) && (!(al_equal(name, xaAirFnName(caller))))) ? candidates.get(name) : null);
+  const cand = (
+    (al_truthy(name) && (!(al_equal(name, xaAirFnName(caller)))))
+      ? (candidates.get(name) ?? null)
+      : null
+  );
   const attrs = xaAirInstAttrs(ins);
   const dsts = xaAirInstDsts(ins);
   const vt = xaAirFnValtbl(caller);
@@ -1266,7 +1270,7 @@ export function xaAirM4bInlineBlock(ins: unknown, i: unknown, n: unknown, curNam
       const abn = xaAirOptHInlineAllocBnames(blocks, 0n, al_len(blocks), nth(2n, ctx), nth(3n, ctx), new Map());
       const bmap = nth(2n, abn);
       const post = xaAirOptFreshVar("inljoin", nth(1n, abn), nth(0n, abn));
-      const entry = bmap.get(xaAirBlkName(al_at(blocks, 0n)));
+      const entry = (bmap.get(xaAirBlkName(al_at(blocks, 0n))) ?? null);
       const args = tail(xaAirInstArgs(site));
       const bp = xaAirOptHInlineBindParams(
         xaAirFnParams(cand),
@@ -1315,7 +1319,7 @@ export function xaAirM4bInlineClones(blks: unknown, i: unknown, n: unknown, acc:
   if ((i >= n)) {
     return acc;
   } else {
-    return xaAirM4bInlineClones(blks, al_wrap((i + 1n)), n, cons(blks.get(i), acc));
+    return xaAirM4bInlineClones(blks, al_wrap((i + 1n)), n, cons((blks.get(i) ?? null), acc));
   }
 }
 
@@ -3099,8 +3103,8 @@ export function xaCompileAirM4bCmodElfPlan(cmod0: unknown, prof: unknown, chk: u
   );
   const parFusedP = (al_bool((sb === null)) && (al_bool((verifyP === null)) && al_bool((nF0 >= 64n))));
   if (al_truthy(parFusedP)) {
-    const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
     const sr = xaAirLScanCmod(cmod0, topFn, null);
+    const fnLblMap0 = xaAirAddScanDefLbls(sr, xaAirBuildFnLblMap(cmod0, topFn));
     if (al_truthy(xaAirErrP(sr))) {
       throw new Error(tail(sr));
     } else {

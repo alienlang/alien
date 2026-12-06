@@ -1,4 +1,6 @@
-// [Alien pure view (rust) | 149 fns, 0 structs | 27 effectful]
+// [Alien pure view (rust) | 151 fns, 0 structs | 27 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1798,6 +1800,29 @@ pub fn xa_air_build_fn_lbl_map(cmod: Val, top_fn: Val) -> Val {
         m0
     } else {
         xa_sb_put(top_fn, vec![concat("xfn_", top_fn), concat("xclo_", top_fn), 0, None], m0)
+    }
+}
+
+/// Gives every scanned definition missing from a function-label map (the Wave-T15 record guard predicates
+/// `__xa_recg_*` the scan synthesizes) a global `xfn_<name>` / `xclo_<name>` label, so a parallel fused chunk never
+/// mistakes one for a chunk-local lifted lambda that callers in other chunks cannot reach. An error scan is ignored.
+pub fn xa_air_add_scan_def_lbls(sr: Val, lbl_map: Val) -> Val {
+    if al_truthy(&(xa_air_err_p(sr))) {
+        lbl_map
+    } else {
+        xa_air_add_def_lbls_loop(nth(1, tail(sr)), lbl_map)
+    }
+}
+
+/// Worker of `xa-air-add-scan-def-lbls` over scanned `(name params ...)` definitions.
+pub fn xa_air_add_def_lbls_loop(defs: Val, m: Val) -> Val {
+    if defs.is_none() {
+        m
+    } else if al_truthy(&(xa_sb_has_p(nth(0, head(defs)), m))) {
+        xa_air_add_def_lbls_loop(tail(defs), m)
+    } else {
+        let n = nth(0, head(defs));
+        xa_air_add_def_lbls_loop(tail(defs), xa_sb_put(n, vec![concat("xfn_", n), concat("xclo_", n), xa_list_len(nth(1, head(defs))), None], m))
     }
 }
 

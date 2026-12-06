@@ -113,7 +113,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -304,6 +328,8 @@ func xaModTraitMethodNames(ms any, mname any, acc any) any {
 		mh := func() any {
 			if alTruthy(xaModTraitDefEntryP(m)) {
 				return nth(1, m)
+			} else if alTruthy(xaTrmpAssocEntryP(m)) {
+				return xaNthSafe(1, m)
 			} else if pairp(m) {
 				return alHead(m)
 			} else {
@@ -816,7 +842,7 @@ func xaModScanBody(body any, mname any, exps any, defmap any, typmap any, adtset
 						alCons(xaModTraitDeclName(f, mname), xaModTraitMethodNames(alTail(alTail(f)), mname, nil)),
 						defmap,
 					),
-					typmap,
+					xaTratModAssocTypes(f, typmap),
 					adtset,
 					fieldDecls,
 					modExptyps,

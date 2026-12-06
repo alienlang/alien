@@ -635,8 +635,9 @@ def xar_render_prelude(body, lang):
         else names0
     )
     names = (xar_drop_name(names1, "sym") if al_equal(lang, "rust") else names1)
+    t15_pre = xar_t15_pjtr_prelude(body, lang)
     if (names is None):
-        return ""
+        return t15_pre
     else:
         nset = xar_list_to_set(names)
         used0 = (map_put(nset, "al_truthy", True) if ("al_or" in nset) else nset)
@@ -650,7 +651,7 @@ def xar_render_prelude(body, lang):
         )
         cmt = ("# " if al_equal(lang, "py") else "// ")
         code = (xar_prelude_py(used) if al_equal(lang, "py") else (xar_prelude_js(used, None) if al_equal(lang, "js") else (xar_prelude_js(used, True) if al_equal(lang, "ts") else xar_prelude_rust(used))))
-        return (cmt + "Alien semantics helpers used below\n" + code)
+        return (t15_pre + cmt + "Alien semantics helpers used below\n" + code)
 
 # Parenthesize negative literals or unbracketed compound expressions before attaching method/indexing
 # suffixes.
@@ -1145,7 +1146,7 @@ def xar_render_lambda_expr(params, rest, env, stbl, lang):
             else ""
         )
         b1 = ([None] if (body is None) else body)
-        bstr = xar_render_stmts(b1, "ret", 1, env2, stbl, lang, None)
+        bstr = xar_render_stmts(b1, "ret", 1, env2, xar_t15_pjtr_lambda_tys(stbl, params, "ts"), lang, None)
         return ("((" + pstr + ")" + rstr + " => {\n" + bstr + "})")
     else:
         typed = (has_ret if al_truthy(has_ret) else xar_any_nonnull_p(ptys))
@@ -1260,7 +1261,14 @@ def xar_render_map_expr(args, env, stbl, lang):
         return xar_lang_case(
             lang,
             xar_fmt_delim("{", "}", pairs, u, None, 96),
-            xar_fmt_delim("new Map([", "])", pairs, u, None, 96),
+            xar_fmt_delim(
+                ("new Map<any, any>([" if al_equal(lang, "ts") else "new Map(["),
+                "])",
+                pairs,
+                u,
+                None,
+                96
+            ),
             xar_fmt_delim("HashMap::from([", "])", pairs, u, None, 96)
         )
 
@@ -1602,7 +1610,7 @@ def xar_render_primitive_call(expr, hd, hn: str, args, n: int, env, stbl, lang: 
             (xar_wrap_recv(v) + ".iter().sum()")
         )
     elif (al_truthy(xar_str_eq2(hn, "map-get", "get")) and al_num_eq(n, 2)):
-        return (xar_wrap_recv(xar_render_expr(head(args), env, stbl, lang)) + ".get(" + xar_render_expr(head(tail(args)), env, stbl, lang) + ")")
+        return xar_t15_pjtr_render_get(args, env, stbl, lang)
     elif (al_truthy(xar_str_eq2(hn, "map-get-or", "get-or")) and al_num_eq(n, 3)):
         return xar_pjtr_m_call_list("al_map_get_or", args, env, stbl, lang)
     elif (al_truthy(xar_str_eq2(hn, "vec-get-or", "pvec-get-or")) and al_num_eq(n, 3)):
@@ -1657,10 +1665,8 @@ def xar_render_primitive_call(expr, hd, hn: str, args, n: int, env, stbl, lang: 
 # Render compound and constructor calls before falling back to the scoped function.
 # local
 def xar_render_compound_call(expr, hd, hn: str, args, n: int, env, stbl, lang: str) -> str:
-    if (al_equal(hn, "car") and al_num_eq(n, 1)):
-        return ("head(" + xar_render_expr(head(args), env, stbl, lang) + ")")
-    elif (al_equal(hn, "cdr") and al_num_eq(n, 1)):
-        return ("tail(" + xar_render_expr(head(args), env, stbl, lang) + ")")
+    if (al_truthy(xar_str_eq2(hn, "car", "cdr")) and al_num_eq(n, 1)):
+        return xar_t15_pjtr_render_carcdr(hn, head(args), env, stbl, lang)
     elif (al_equal(hn, "cadr") and al_num_eq(n, 1)):
         return ("head(tail(" + xar_render_expr(head(args), env, stbl, lang) + "))")
     elif (al_equal(hn, "cddr") and al_num_eq(n, 1)):
@@ -1747,12 +1753,13 @@ def xar_render_compound_call(expr, hd, hn: str, args, n: int, env, stbl, lang: s
         )
         vals = (xar_rust_clone_bound_args_typed(args, vals1, stbl, None) if (not (btv is None)) else (xar_rust_coerce_trait_str_args(args, vals1, stbl, None) if (al_equal(lang, "rust") and
             (not (stbl is None)) and
-            ("__has_traits" in stbl) and
             (xar_env_rmap(env).get(raw_hd) is None) and
-            al_truthy((
-                lambda tl, mlow:
-                    (xar_trait_owns_method_p(tl, mlow, stbl) if (not (tl is None)) else None)
-            )(*(xar_method_trait_in(raw_hd, env, stbl))))) else vals1))
+            ((("__has_traits" in stbl) and
+                    al_truthy((
+                        lambda tl, mlow:
+                            (xar_trait_owns_method_p(tl, mlow, stbl) if (not (tl is None)) else None)
+                    )(*(xar_method_trait_in(raw_hd, env, stbl))))) or
+                al_truthy(xar_t15_pjtr_rust_where_fn_p(raw_hd, env, stbl)))) else vals1))
         return xar_fmt_delim((fn + "("), ")", vals, xar_lang_unit(lang), None, 100)
 
 # Resolve local call shadowing, syntax and operators before dispatching other shared-backend calls.
@@ -1761,12 +1768,23 @@ def xar_render_builtin_expr(expr, env, stbl, lang):
     args = tail(expr)
     hn = str(hd)
     n = xar_proper_list_len(args)
-    if ((not al_truthy(xar_special_head_p(hn))) and (not (xar_env_rmap(env).get(hn) is None))):
+    if al_equal(hn, "__xar_t15_call"):
+        return xar_t15_pjtr_call(args, env, stbl, lang)
+    elif (al_equal(lang, "rust") and al_equal(hn, "__xar_t15_clone")):
+        return (xar_render_expr(head(args), env, stbl, lang) + ".clone()")
+    elif al_equal(hn, "__xar_t15_generic"):
+        return xar_t15_pjtr_generic(args, env, stbl, lang)
+    elif ((not al_truthy(xar_special_head_p(hn))) and (not (xar_env_rmap(env).get(hn) is None))):
         vals0 = xar_render_expr_list(args, env, stbl, lang, None)
-        vals = (
+        vals1 = (
             xar_rust_pack_args(vals0, xar_varfn_call_k(hn, env, stbl, lang))
             if al_equal(lang, "rust")
             else vals0
+        )
+        vals = (
+            xar_rust_coerce_trait_str_args(args, vals1, stbl, None)
+            if (al_equal(lang, "rust") and al_truthy(xar_t15_pjtr_rust_where_fn_p(hn, env, stbl)))
+            else vals1
         )
         fn = xar_env_lookup_in_opt(hn, env, stbl, lang, None)
         return (fn + "(" + string_join(vals, ", ") + ")")

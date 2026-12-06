@@ -661,11 +661,19 @@ function acr_tls_msg__tlsParseClientHello(ch) {
               ? acr_tls_msg__tlsChShare(shares, 2n, "", "", new Map())
               : null
           );
-          const alpn = (ext.has(16n) ? acr_tls_msg__tlsAlpnParse(ext.get(16n)) : null);
+          const alpn = (ext.has(16n) ? acr_tls_msg__tlsAlpnParse((ext.get(16n) ?? null)) : null);
           if (((pub === null) || (ext.has(16n) && (alpn === null)))) {
             return null;
           } else {
-            return [head(pub), al_sub(ch, 39n, off), suites, alpn, ext.get(13n), tail(pub), ext.get(10n)];
+            return [
+              head(pub),
+              al_sub(ch, 39n, off),
+              suites,
+              alpn,
+              (ext.get(13n) ?? null),
+              tail(pub),
+              (ext.get(10n) ?? null)
+            ];
           }
         }
       }
@@ -781,7 +789,7 @@ function acr_tls_msg__tlsChPskValid(ch, ext) {
               (al_at(modes, 0n) === al_wrap((n - 1n)))
                 ? (
                   al_truthy(tlsPskCheckLastExt(ch))
-                    ? al_bool((!(tlsPskParseChExt(ch, ext.get(41n)) === null)))
+                    ? al_bool((!(tlsPskParseChExt(ch, (ext.get(41n) ?? null)) === null)))
                     : null
                 )
                 : null
@@ -825,7 +833,7 @@ function acr_tls_msg__tlsChPskInfo(ch) {
         )
         : null
     );
-    return cons(dheOk, ext.get(41n));
+    return cons(dheOk, (ext.get(41n) ?? null));
   }
 }
 
@@ -851,7 +859,11 @@ function acr_tls_msg__tlsParseServerHelloPsk(sh, offered, groups, pskOffered) {
       const hasPsk = al_bool(ext.has(41n));
       const pskOk = (
         al_truthy(pskOffered)
-          ? (al_truthy(hasPsk) ? (al_bool((n === 3n)) && al_equal(ext.get(41n), bytesU16Be(0n))) : null)
+          ? (
+            al_truthy(hasPsk)
+              ? (al_bool((n === 3n)) && al_equal((ext.get(41n) ?? null), bytesU16Be(0n)))
+              : null
+          )
           : null
       );
       const fullOk = (al_bool((!al_truthy(hasPsk))) && al_bool((n === 2n)));
@@ -1392,10 +1404,10 @@ function acr_tls_msg__tlsEeAlpn(ext, offered) {
   const groups = al_bool(ext.has(10n));
   const alpn = al_bool(ext.has(16n));
   if (((al_len(ext) === al_wrap((al_wrap(((al_truthy(sni) ? 1n : 0n) + (al_truthy(groups) ? 1n : 0n))) + (al_truthy(alpn) ? 1n : 0n)))) &&
-    ((!al_truthy(sni)) || al_equal(ext.get(0n), "")) &&
+    ((!al_truthy(sni)) || al_equal((ext.get(0n) ?? null), "")) &&
     ((!al_truthy(groups)) ||
       al_truthy((() => {
-        const ids = ext.get(10n);
+        const ids = (ext.get(10n) ?? null);
         const n = al_len(ids);
         return (
           al_bool((n >= 4n)) &&
@@ -1405,7 +1417,7 @@ function acr_tls_msg__tlsEeAlpn(ext, offered) {
     if ((!al_truthy(alpn))) {
       return "";
     } else {
-      const names = acr_tls_msg__tlsAlpnParse(ext.get(16n));
+      const names = acr_tls_msg__tlsAlpnParse((ext.get(16n) ?? null));
       if (((!(names === null)) &&
         (tail(names) === null) &&
         al_truthy(acr_tls_msg__strMember(head(names), offered)))) {
@@ -1429,8 +1441,10 @@ function acr_tls_msg__tlsParseCertRequest(msg) {
     return null;
   } else {
     const ext = acr_tls_msg__tlsExtAt(msg, 5n);
-    if (((!(ext === null)) && ext.has(13n) && al_truthy(acr_tls_msg__tlsSigalgsOk(ext.get(13n))))) {
-      return ext.get(13n);
+    if (((!(ext === null)) &&
+      ext.has(13n) &&
+      al_truthy(acr_tls_msg__tlsSigalgsOk((ext.get(13n) ?? null))))) {
+      return (ext.get(13n) ?? null);
     } else {
       return null;
     }
@@ -1800,9 +1814,9 @@ function acr_tls_msg__httpRespWire(code, ct, body) {
  */
 /** @template V @param {ReadonlyMap<string, V>} resp @returns {string} */
 function acr_tls_msg__buildHttpResp(resp) {
-  const status = (resp.has(sym(":status")) ? resp.get(sym(":status")) : 200n);
-  const body = (resp.has(sym(":body")) ? resp.get(sym(":body")) : "");
-  const ct = (resp.has(sym(":content-type")) ? resp.get(sym(":content-type")) : "text/plain");
+  const status = (resp.has(sym(":status")) ? (resp.get(sym(":status")) ?? null) : 200n);
+  const body = (resp.has(sym(":body")) ? (resp.get(sym(":body")) ?? null) : "");
+  const ct = (resp.has(sym(":content-type")) ? (resp.get(sym(":content-type")) ?? null) : "text/plain");
   const code = ((numberp(status) && (status >= 100n) && (status <= 999n)) ? al_int(status) : ((stringp(status) &&
     (al_len(status) === 3n) &&
     al_truthy(acr_tls_msg__httpDigitsOk(status, 0n)) &&

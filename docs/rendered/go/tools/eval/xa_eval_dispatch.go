@@ -85,7 +85,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -99,9 +123,11 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alCatchReturn(fn func() any) (res any) {
@@ -114,6 +140,28 @@ func alCatchReturn(fn func() any) (res any) {
 }
 func alReturnVal(v any) any { panic(v) }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Alien `int` is an exact integer; this Go view spells it as 64-bit AlInt: int arithmetic is checked and
 // panics past the int64 range, and an integer literal beyond it is a compile error.
@@ -1213,7 +1261,7 @@ func xaeMakePureEnv() []any {
 			alSym("sys-fd-write-bytes"),
 		},
 	)
-	return alPut(xaeGenvWithBindings(env, bm), 7, alCons(alSym("pure-env"), nil))
+	return alNarrow[[]any](alPut(xaeGenvWithBindings(env, bm), 7, alCons(alSym("pure-env"), nil)))
 }
 
 // Constructs a fresh top-level evaluator environment with default (non-contract-checking) settings.
@@ -1275,7 +1323,7 @@ func xaeTryRunEx(src string, genv []any) any {
 // Returns (cons t value) on success, or (cons nil err-msg) on interpreter error.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeTryRun(src string, genv []any) XaeTryRes {
-	ok, v, _ng := xaeTryRunEx(src, genv)
+	ok, v, _ := xaeTryRunEx(src, genv)
 	return alCons(ok, v)
 }
 
@@ -1284,7 +1332,7 @@ func xaeTryRun(src string, genv []any) XaeTryRes {
 func xaeTryCall(genv []any, fnName string, callArgs []any) XaeTryRes {
 	res := alCatchReturn(func() any {
 		fn := xaeEnvLookup(alSym(fnName), nil, genv)
-		v, _ng := xaeApplyTail(fn, callArgs, genv)
+		v, _ := xaeApplyTail(fn, callArgs, genv)
 		return alCons(xaeOkSentinel, xaeSingle(v))
 	})
 	if (pairp(res) && alEq(alHead(res), xaeOkSentinel)) {

@@ -1370,7 +1370,7 @@ export function xaFfiCbLabelOf(cb: unknown, cbMap: unknown): unknown {
   if ((cbMap === null)) {
     return null;
   } else {
-    return cbMap.get(xaFfiCbSigKey(nth(1n, cb), nth(2n, cb), nth(3n, cb)));
+    return (cbMap.get(xaFfiCbSigKey(nth(1n, cb), nth(2n, cb), nth(3n, cb))) ?? null);
   }
 }
 
@@ -1515,7 +1515,7 @@ export function xaFfiCbProveLoop(stk: unknown, env: unknown, proven: unknown): u
   } else {
     const e = head(stk);
     const rem = tail(stk);
-    const cb = (al_truthy(xaFfiCbCanonP(e)) ? xaFfiCbDecode(e) : ((symbolp(e) && (!(e === null)) && env.has(al_str(e))) ? env.get(al_str(e)) : null));
+    const cb = (al_truthy(xaFfiCbCanonP(e)) ? xaFfiCbDecode(e) : ((symbolp(e) && (!(e === null)) && env.has(al_str(e))) ? (env.get(al_str(e)) ?? null) : null));
     if (pairp(cb)) {
       if (((proven === null) ||
         al_truthy(xaFfiSigsEqualP(nth(2n, cb), nth(3n, cb), nth(2n, proven), nth(3n, proven))))) {
@@ -1574,7 +1574,7 @@ export function xaFfiCbEnvBindLoop(bnds: unknown, curEnv: unknown, origEnv: unkn
       const vn = al_str(head(b));
       const rhs = xaFfiLastElem(b);
       const lookupEnv = (al_truthy(seqP) ? curEnv : origEnv);
-      const mutated = curEnv.get(sym("ffi-mutated"));
+      const mutated = (curEnv.get(sym("ffi-mutated")) ?? null);
       const cb = (al_truthy(xaAvlGet(vn, mutated)) ? null : xaFfiCbProveLoop([rhs], lookupEnv, null));
       const nenv = mapPut(curEnv, vn, (al_truthy(cb) ? cb : true));
       return xaFfiCbEnvBindLoop(tail(bnds), nenv, origEnv, seqP, cons(cons(rhs, lookupEnv), stk));
@@ -1636,7 +1636,7 @@ export function xaFfiCheckCbCallsLoop(stk: unknown, extMap: unknown): unknown {
     const rem = tail(stk);
     if ((pairp(e) === null)) {
       if ((symbolp(e) && (!(e === null)) && extMap.has(al_str(e)) && (!cbEnv.has(al_str(e))))) {
-        return xaFfiFirstClassExternErr(al_str(e), extMap.get(al_str(e)));
+        return xaFfiFirstClassExternErr(al_str(e), (extMap.get(al_str(e)) ?? null));
       } else {
         return xaFfiCheckCbCallsLoop(rem, extMap);
       }
@@ -1669,7 +1669,7 @@ export function xaFfiCheckCbCallsLoop(stk: unknown, extMap: unknown): unknown {
             xaFfiPushEnvExprs(tail(tail(args)), xaFfiCbEnvUnbindParams(head(args), cbEnv), rem)
           ), extMap);
         } else if ((extMap.has(al_str(hd)) && (!cbEnv.has(al_str(hd))))) {
-          const _ok = xaFfiCheckExtCallArgs(al_str(hd), args, extMap.get(al_str(hd)), 0n, cbEnv);
+          const _ok = xaFfiCheckExtCallArgs(al_str(hd), args, (extMap.get(al_str(hd)) ?? null), 0n, cbEnv);
           return xaFfiCheckCbCallsLoop(xaFfiPushEnvExprs(args, cbEnv, rem), extMap);
         } else {
           return xaFfiCheckCbCallsLoop(xaFfiPushEnvExprs(args, cbEnv, rem), extMap);
@@ -2111,7 +2111,7 @@ export function xaFfiTypeToC99WithCb(ty: unknown, cbMap: unknown): unknown {
   if (al_truthy(xaFfiCFnTyP(ty))) {
     const key = xaFfiSigTypeKey(xaFfiCFnParams(ty), xaFfiCFnRet(ty));
     if (((!(cbMap === null)) && cbMap.has(key))) {
-      return cbMap.get(key);
+      return (cbMap.get(key) ?? null);
     } else {
       return "void *";
     }

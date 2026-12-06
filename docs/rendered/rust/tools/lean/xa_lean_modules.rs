@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 170 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1493,8 +1493,8 @@ pub fn xal_mod_add_exports_loop(syms: Val, mname: Val, exps: Val) -> Val {
     }
 }
 
-/// Registers every trait method name of a module-scoped trait (bodyless specs and default `def` methods) in
-/// the module defmap, so calls to them qualify to `m/cmp` and `(export cmp)` can name them.
+/// Registers every member name of a module-scoped trait (bodyless specs, default `def` methods and Wave-T15
+/// `(:type Elem)` associated types) in the module defmap, so they qualify to `m/cmp` / `m/elem` and can be exported.
 pub fn xal_mod_scan_trait_methods(xs: Val, mname: Val, defmap: Val) -> Val {
     if xs.is_none() {
         cons(true, defmap)
@@ -1512,7 +1512,7 @@ pub fn xal_mod_scan_trait_methods(xs: Val, mname: Val, defmap: Val) -> Val {
         let m = head(xs);
         let h = (if symbolp(head(m)) { string_downcase(head(m).to_string()) } else { "" });
         let is_def = ((h == "def") || (h == "defun"));
-        let nm = (if al_truthy(&(is_def)) { head(tail(m)) } else { head(m) });
+        let nm = (if (al_truthy(&(is_def)) || (h == ":type")) { head(tail(m)) } else { head(m) });
         xal_let_ok(
             (hr(
                 if al_truthy(&(is_def)) {
@@ -1559,7 +1559,7 @@ pub fn xal_mod_scan_body(body: Val, mname: Val, body_tmap: Val, exps: Val, defma
             } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
                 if (!(al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) >= 2))) {
                     cons(None, concat("Module error: malformed ", hn, " in module ", mname))
-                } else if al_truthy(&(xal_mod_constrained_def_p(f))) {
+                } else if (al_truthy(&(xal_mod_where_def_p(f))) || al_truthy(&(xal_mod_constrained_def_p(f)))) {
                     xal_let_ok(
                         (nr(xal_mod_check_no_slash_sym(head(head(tail(f))), concat(hn, " in module ", mname))))(),
                         xal_mod_scan_body(tail(body), mname, body_tmap, exps, map_put(defmap, nr, true), typmap, adtset, imps)
@@ -1606,7 +1606,7 @@ pub fn xal_mod_scan_body(body: Val, mname: Val, body_tmap: Val, exps: Val, defma
                 } else {
                     xal_let_ok(
                         (tn(xal_mod_check_no_slash_sym(head(head(tail(f))), concat("trait in module ", mname))))(dr(xal_mod_scan_trait_methods(tail(tail(f)), mname, map_put(defmap, tn, true)))),
-                        xal_mod_scan_body(tail(body), mname, body_tmap, exps, dr, typmap, adtset, imps)
+                        xal_mod_scan_body(tail(body), mname, body_tmap, exps, dr, xal_mod_assoc_typmap(tail(tail(f)), xal_proper_list_len(tail(head(tail(f)))), typmap), adtset, imps)
                     )
                 }
             } else if (hn == "impl") {
@@ -1689,7 +1689,8 @@ pub fn xal_mod_trait_methods_map(body: Val, acc: Val) -> Val {
     }
 }
 
-/// Method names declared by one trait body, bodyless specs and default `def` methods alike.
+/// Member names declared by one trait body: bodyless specs, default `def` methods and, as in the compiler's
+/// module pass, associated types, so exporting a trait exports its `m/Elem` with it.
 pub fn xal_mod_trait_method_names(xs: Val, acc: Val) -> Val {
     if (!pairp(xs)) {
         reverse(acc)
@@ -1706,11 +1707,7 @@ pub fn xal_mod_trait_method_names(xs: Val, acc: Val) -> Val {
         (!head(head(xs)).is_none())) {
         let m = head(xs);
         let h = string_downcase(head(m).to_string());
-        let nm = if ((h == "def") || (h == "defun")) {
-            (if pairp(head(tail(m))) { head(head(tail(m))) } else { head(tail(m)) })
-        } else {
-            head(m)
-        };
+        let nm = (if ((h == "def") || (h == "defun")) { (if pairp(head(tail(m))) { head(head(tail(m))) } else { head(tail(m)) }) } else { (if (h == ":type") { head(tail(m)) } else { head(m) }) });
         xal_mod_trait_method_names(tail(xs), if (symbolp(nm) && (!nm.is_none())) {
             cons(string_downcase(nm.to_string()), acc)
         } else {
@@ -1796,7 +1793,7 @@ pub fn xal_mod_collect_loop(forms: Val, top_sym_tmap: Val, modmap: Val, mod_orde
             } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
                 if (!(al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) >= 2))) {
                     xal_mod_collect_loop(tail(forms), top_sym_tmap, modmap, mod_order, topdefs, toptypes, topadt)
-                } else if al_truthy(&(xal_mod_constrained_def_p(f))) {
+                } else if (al_truthy(&(xal_mod_where_def_p(f))) || al_truthy(&(xal_mod_constrained_def_p(f)))) {
                     xal_let_ok(
                         (nr(xal_mod_check_no_slash_sym(head(head(tail(f))), hn)))(),
                         xal_mod_collect_loop(tail(forms), top_sym_tmap, modmap, mod_order, map_put(topdefs, nr, true), toptypes, topadt)
@@ -3353,7 +3350,7 @@ pub fn xal_mod_rw_trait_spec(m: Val, curmod: Val, env2: Val) -> Val {
     }
 }
 
-/// Rewrites a trait body: `:super` options, bodyless method specs and full default-method `def` forms.
+/// Rewrites a trait body: `:super` options, associated types, bodyless method specs and default-method `def` forms.
 pub fn xal_mod_rw_trait_body(xs: Val, curmod: Val, env2: Val, acc: Val) -> Val {
     if xs.is_none() {
         cons(true, reverse(acc))
@@ -3368,6 +3365,11 @@ pub fn xal_mod_rw_trait_body(xs: Val, curmod: Val, env2: Val, acc: Val) -> Val {
                 xal_mod_rw_trait_body(tail(tail(xs)), curmod, env2, cons(sr, cons(head(xs), acc)))
             )
         }
+    } else if al_truthy(&(xal_mod_assoc_entry_p(head(xs)))) {
+        xal_let_ok(
+            (ar(xal_mod_rw_assoc_decl(head(xs), curmod, env2)))(),
+            xal_mod_rw_trait_body(tail(xs), curmod, env2, cons(ar, acc))
+        )
     } else if (pairp(head(xs)) &&
         al_truthy(&(xal_proper_list_p(head(xs)))) &&
         symbolp(head(head(xs))) &&
@@ -3391,25 +3393,94 @@ pub fn xal_mod_rw_trait_body(xs: Val, curmod: Val, env2: Val, acc: Val) -> Val {
     }
 }
 
-/// Flattens one `(trait (Ord a) ...)` declaration, qualifying the trait and all of its method names.
+/// True when every entry of a trait header's parameter list is a non-nil symbol; distinctness, keywords and
+/// reserved spellings are still checked by the trait passes after flattening, as for a top-level trait.
+pub fn xal_mod_tyvar_list_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (!(pairp(xs) && symbolp(head(xs)) && (!head(xs).is_none()) && (!(al_eq(head(xs), true))))) {
+        None
+    } else {
+        xal_mod_tyvar_list_p(tail(xs))
+    }
+}
+
+/// A Wave-T15 associated type entry `(:type Name ...)` of a trait or impl body.
+pub fn xal_mod_assoc_entry_p(e: Val) -> Val {
+    (
+        pairp(e) &&
+        (
+            symbolp(head(e)) &&
+            ((!head(e).is_none()) && (string_downcase(head(e).to_string()) == ":type"))
+        )
+    )
+}
+
+/// Records every associated type a module trait declares in the module typmap with the trait's arity, as the
+/// compiler's module scan does, so `Elem` and `(Elem c)` resolve to `m/elem` in the module's type scope.
+pub fn xal_mod_assoc_typmap(xs: Val, n: Val, typmap: Val) -> Val {
+    if (!pairp(xs)) {
+        typmap
+    } else if (al_truthy(&(xal_mod_assoc_entry_p(head(xs)))) &&
+        pairp(tail(head(xs))) &&
+        symbolp(head(tail(head(xs)))) &&
+        (!head(tail(head(xs))).is_none())) {
+        xal_mod_assoc_typmap(tail(xs), n, map_put(typmap, string_downcase(head(tail(head(xs))).to_string()), n))
+    } else {
+        xal_mod_assoc_typmap(tail(xs), n, typmap)
+    }
+}
+
+/// Rewrites a trait's `(:type Name Bound ...)` declaration: the name becomes the member `m/name` (the spelling
+/// the module's type scope resolves it to) and each bound resolves as a trait name.
+pub fn xal_mod_rw_assoc_decl(e: Val, curmod: Val, env: Val) -> Val {
+    if (!(al_truthy(&(xal_proper_list_p(e))) && pairp(tail(e)))) {
+        cons(None, "Trait error: malformed associated type declaration, expected (:type Name Bound ...)")
+    } else {
+        xal_let_ok(
+            (_n(xal_mod_check_no_slash_sym(head(tail(e)), "associated type")))(bs(xal_mod_rw_super_many(tail(tail(e)), env, None))),
+            cons(true, cons(head(e), cons(xal_mod_qual_name(head(tail(e)), curmod), bs)))
+        )
+    }
+}
+
+/// Rewrites an impl's `(:type Name T)` binding: the name resolves through the module's type scope and imports
+/// to the trait's `m/name` member (an unresolvable one stays bare and the trait pass refuses it), `T` as a type.
+pub fn xal_mod_rw_assoc_bind(e: Val, env: Val, tpset: Val) -> Val {
+    if (!(al_truthy(&(xal_proper_list_p(e))) &&
+        (xal_proper_list_len(e) == 3) &&
+        symbolp(head(tail(e))) &&
+        (!head(tail(e)).is_none()))) {
+        cons(None, "Trait error: malformed associated type binding, expected (:type Name T)")
+    } else {
+        xal_let_ok(
+            (nr(xal_mod_rw_sym(head(tail(e)), None, true, env)))(tr(xal_mod_rw_type(nth(2, e), tpset, env))),
+            cons(true, vec![head(e), nr, tr])
+        )
+    }
+}
+
+/// Flattens one `(trait (Ord a ...) ...)` declaration, qualifying the trait and all of its method and associated
+/// type names. A Wave-T15 trait may take several type parameters; all of them stay unqualified in its members.
 pub fn xal_mod_rw_trait_form(f: Val, env: Val) -> Val {
     let curmod = al_at(env, 0);
     let hdr = (if (al_truthy(&(xal_proper_list_p(f))) && pairp(tail(f))) { head(tail(f)) } else { None });
     if (!(pairp(hdr) &&
         al_truthy(&(xal_proper_list_p(hdr))) &&
-        (xal_proper_list_len(hdr) == 2) &&
+        (xal_proper_list_len(hdr) >= 2) &&
         symbolp(head(hdr)) &&
         (!head(hdr).is_none()) &&
-        (!(al_eq(head(hdr), true))))) {
-        cons(None, "Trait error: malformed trait header, expected (TraitName tyvar)")
+        (!(al_eq(head(hdr), true))) &&
+        al_truthy(&(xal_mod_tyvar_list_p(tail(hdr)))))) {
+        cons(None, "Trait error: malformed trait header, expected (TraitName tyvar ...)")
     } else {
         xal_let_ok(
             (_n(xal_mod_check_no_slash_sym(head(hdr), "trait name")))(ntn(xal_mod_check_trait_name(head(hdr), curmod, env, "trait"))),
             {
-                let tv = head(tail(hdr));
-                let tpset = xal_mod_str_list_to_map(vec![tv], HashMap::new());
+                let tvs = tail(hdr);
+                let tpset = xal_mod_str_list_to_map(tvs, HashMap::new());
                 let env2 = xal_mod_env_with_tpset(env, tpset);
-                let nhdr = vec![ntn, tv];
+                let nhdr = cons(ntn, tvs);
                 xal_let_ok(
                     (mr(xal_mod_rw_trait_body(tail(tail(f)), curmod, env2, None)))(),
                     cons(true, cons(head(f), cons(nhdr, mr)))
@@ -3443,13 +3514,20 @@ pub fn xal_mod_rw_impl_member(f: Val, env: Val, tpfx: Val) -> Val {
     }
 }
 
-/// Rewrites every member of an impl block in source order under the trait's own module prefix.
+/// Rewrites every member of an impl block in source order under the trait's own module prefix; an associated
+/// type binding resolves its name in the type scope instead.
 pub fn xal_mod_rw_impl_members(ms: Val, env: Val, tpfx: Val, acc: Val) -> Val {
     if ms.is_none() {
         cons(true, reverse(acc))
     } else {
         xal_let_ok(
-            (mr(xal_mod_rw_impl_member(head(ms), env, tpfx)))(),
+            (mr(
+                if al_truthy(&(xal_mod_assoc_entry_p(head(ms)))) {
+                    xal_mod_rw_assoc_bind(head(ms), env, al_at(env, 7))
+                } else {
+                    xal_mod_rw_impl_member(head(ms), env, tpfx)
+                }
+            ))(),
             xal_mod_rw_impl_members(tail(ms), env, tpfx, cons(mr, acc))
         )
     }
@@ -3460,40 +3538,53 @@ pub fn xal_mod_trait_prefix(tr: Val) -> Val {
     head(xal_mod_split_prefix(tr))
 }
 
-/// Rewrites an `(Ord T)` impl head: the trait name through import visibility, the type as a type expression.
+/// Rewrites an `(Ord T ...)` impl head: the trait name through import visibility, every type (one per
+/// Wave-T15 trait parameter) as a type expression.
 pub fn xal_mod_rw_impl_head(hdr: Val, env: Val, tpset: Val) -> Val {
     if (!(pairp(hdr) &&
         al_truthy(&(xal_proper_list_p(hdr))) &&
-        (xal_proper_list_len(hdr) == 2) &&
+        (xal_proper_list_len(hdr) >= 2) &&
         symbolp(head(hdr)) &&
         (!head(hdr).is_none()) &&
         (!(al_eq(head(hdr), true))))) {
-        cons(None, "Trait error: malformed impl header, expected (TraitName ConcreteType)")
+        cons(None, "Trait error: malformed impl header, expected (TraitName ConcreteType ...)")
     } else {
         xal_let_ok(
-            (tr(xal_mod_rw_sym(head(hdr), None, None, env)))(ty(xal_mod_rw_type(head(tail(hdr)), tpset, env))),
-            cons(true, vec![tr, ty])
+            (tr(xal_mod_rw_sym(head(hdr), None, None, env)))(tys(xal_mod_rw_type_all(tail(hdr), tpset, env, None))),
+            cons(true, cons(tr, tys))
         )
     }
 }
 
-/// Collects the type variables of a parameterized impl's `((a Ord) (b Ord))` constraint list.
+/// Rewrites every type of a list as a type expression.
+pub fn xal_mod_rw_type_all(ts: Val, tpset: Val, env: Val, acc: Val) -> Val {
+    if ts.is_none() {
+        cons(true, reverse(acc))
+    } else {
+        xal_let_ok(
+            (r(xal_mod_rw_type(head(ts), tpset, env)))(),
+            xal_mod_rw_type_all(tail(ts), tpset, env, cons(r, acc))
+        )
+    }
+}
+
+/// Collects the type variables of a parameterized impl's `((a Ord) b)` parameter list, bare or constrained.
 pub fn xal_mod_impl_cstr_tvs(cs: Val, acc: Val) -> Val {
     if (!pairp(cs)) {
         acc
     } else {
-        xal_mod_impl_cstr_tvs(tail(cs), if (pairp(head(cs)) && symbolp(head(head(cs)))) {
-            map_put(acc, string_downcase(head(head(cs)).to_string()), true)
-        } else {
-            acc
-        })
+        xal_mod_impl_cstr_tvs(tail(cs), (if (pairp(head(cs)) && symbolp(head(head(cs)))) { map_put(acc, string_downcase(head(head(cs)).to_string()), true) } else { (if (symbolp(head(cs)) && (!head(cs).is_none())) { map_put(acc, string_downcase(head(cs).to_string()), true) } else { acc }) }))
     }
 }
 
-/// Resolves the trait names inside a parameterized impl's constraint list `((a Ord) (b Ord))`.
+/// Resolves the trait names inside a parameterized impl's parameter list `((a Ord) b)`; a bare `b` is kept.
 pub fn xal_mod_rw_impl_cstrs(cs: Val, env: Val, acc: Val) -> Val {
     if cs.is_none() {
         cons(true, reverse(acc))
+    } else if (!pairp(cs)) {
+        cons(None, "Trait error: malformed impl constraint list")
+    } else if (symbolp(head(cs)) && (!head(cs).is_none()) && (!(al_eq(head(cs), true)))) {
+        xal_mod_rw_impl_cstrs(tail(cs), env, cons(head(cs), acc))
     } else if (!(pairp(head(cs)) &&
         al_truthy(&(xal_proper_list_p(head(cs)))) &&
         (xal_proper_list_len(head(cs)) >= 2))) {
@@ -3506,13 +3597,13 @@ pub fn xal_mod_rw_impl_cstrs(cs: Val, env: Val, acc: Val) -> Val {
     }
 }
 
-/// Flattens one `(impl ...)` block, plain or parameterized, qualifying its trait, type and member names.
+/// Flattens one `(impl ...)` block, plain or parameterized, qualifying its trait, types and member names.
 pub fn xal_mod_rw_impl_form(f: Val, env: Val) -> Val {
     if (!(al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) >= 2))) {
         cons(None, "Trait error: malformed impl block")
     } else {
         let a1 = head(tail(f));
-        if (pairp(a1) && pairp(head(a1))) {
+        if al_truthy(&(xal_t15_pimpl_p(f))) {
             if (!(al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) >= 3))) {
                 cons(None, "Trait error: a parameterized impl needs a trait head after its constraints")
             } else {
@@ -3538,15 +3629,23 @@ pub fn xal_mod_rw_impl_form(f: Val, env: Val) -> Val {
     }
 }
 
-/// Rewrites one `(tyvar Trait ...)` constraint of a module-scoped constrained generic, resolving every trait
-/// name through import visibility; `!e` effect binders are carried through unchanged.
-pub fn xal_mod_rw_gen_hdr(xs: Val, env: Val, acc: Val) -> Val {
+/// Rewrites the type-parameter list of a module-scoped constrained generic, resolving every trait name through
+/// import visibility; `!e` effect binders are carried through unchanged. In a Wave-T15 `:where` header (`wm`) a
+/// bare type variable is allowed before `:where` and the constraint tail is rewritten by `xal-mod-rw-where-cons`.
+pub fn xal_mod_rw_gen_hdr(xs: Val, env: Val, wm: Val, acc: Val) -> Val {
     if xs.is_none() {
         cons(true, reverse(acc))
     } else if (!pairp(xs)) {
         cons(None, "Trait error: malformed constrained generic header")
+    } else if (al_truthy(&(wm)) && al_eq(head(xs), sym(":where"))) {
+        xal_let_ok(
+            (wr(xal_mod_rw_where_cons(tail(xs), env, None)))(),
+            cons(true, xal_mod_rev_onto(acc, cons(head(xs), wr)))
+        )
     } else if al_truthy(&(xal_sym_bang_p(head(xs)))) {
-        xal_mod_rw_gen_hdr(tail(xs), env, cons(head(xs), acc))
+        xal_mod_rw_gen_hdr(tail(xs), env, wm, cons(head(xs), acc))
+    } else if (al_truthy(&(wm)) && symbolp(head(xs)) && (!head(xs).is_none())) {
+        xal_mod_rw_gen_hdr(tail(xs), env, wm, cons(head(xs), acc))
     } else if (!(pairp(head(xs)) &&
         al_truthy(&(xal_proper_list_p(head(xs)))) &&
         (xal_proper_list_len(head(xs)) >= 2) &&
@@ -3558,61 +3657,127 @@ pub fn xal_mod_rw_gen_hdr(xs: Val, env: Val, acc: Val) -> Val {
     } else {
         xal_let_ok(
             (br(xal_mod_rw_super_many(tail(head(xs)), env, None)))(),
-            xal_mod_rw_gen_hdr(tail(xs), env, cons(cons(head(head(xs)), br), acc))
+            xal_mod_rw_gen_hdr(tail(xs), env, wm, cons(cons(head(head(xs)), br), acc))
         )
     }
 }
 
-/// Collects the type variables bound by a constrained generic header so its parameter types resolve locally.
-pub fn xal_mod_gen_tvs(xs: Val, acc: Val) -> Val {
-    if (!pairp(xs)) {
-        acc
+/// Prepends the reverse of `acc` onto `tail`.
+pub fn xal_mod_rev_onto(acc: Val, tail_2: Val) -> Val {
+    if acc.is_none() {
+        tail_2
     } else {
-        xal_mod_gen_tvs(tail(xs), if (pairp(head(xs)) && symbolp(head(head(xs)))) {
-            map_put(acc, string_downcase(head(head(xs)).to_string()), true)
-        } else {
-            acc
-        })
+        xal_mod_rev_onto(tail(acc), cons(head(acc), tail_2))
     }
 }
 
-/// Flattens a module-scoped constrained generic `(def (f (a Ord)) ...)`: the function name is qualified and
-/// every trait bound is resolved, so the trait pass sees an ordinary top-level generic over `m/ord`.
+/// Rewrites the constraints of a Wave-T15 `:where` tail exactly as the compiler's module pass does: each trait
+/// name resolves through import visibility, and every type argument and both sides of an `(= (m/Elem c) T)`
+/// equality are rewritten as types with the header's type variables (in `env`'s type-parameter set) kept.
+pub fn xal_mod_rw_where_cons(cs: Val, env: Val, acc: Val) -> Val {
+    if cs.is_none() {
+        cons(true, reverse(acc))
+    } else if (!pairp(cs)) {
+        cons(None, "Trait error: malformed :where constraint list")
+    } else {
+        let c = head(cs);
+        if (pairp(c) && al_truthy(&(xal_proper_list_p(c))) && al_eq(head(c), sym("="))) {
+            xal_let_ok(
+                (r(xal_mod_rw_type_all(tail(c), al_at(env, 7), env, None)))(),
+                xal_mod_rw_where_cons(tail(cs), env, cons(cons(head(c), r), acc))
+            )
+        } else if (pairp(c) &&
+            al_truthy(&(xal_proper_list_p(c))) &&
+            symbolp(head(c)) &&
+            (!head(c).is_none()) &&
+            (!(al_eq(head(c), true)))) {
+            xal_let_ok(
+                (tn(xal_mod_rw_sym(head(c), None, None, env)))(r(xal_mod_rw_type_all(tail(c), al_at(env, 7), env, None))),
+                xal_mod_rw_where_cons(tail(cs), env, cons(cons(tn, r), acc))
+            )
+        } else {
+            xal_mod_rw_where_cons(tail(cs), env, cons(c, acc))
+        }
+    }
+}
+
+/// Collects the type variables bound by a constrained generic header (bare or `(tyvar Trait ...)`, up to a
+/// `:where` tail) so its parameter types and constraints resolve locally.
+pub fn xal_mod_gen_tvs(xs: Val, acc: Val) -> Val {
+    if (!pairp(xs)) {
+        acc
+    } else if al_eq(head(xs), sym(":where")) {
+        acc
+    } else if (pairp(head(xs)) && symbolp(head(head(xs)))) {
+        xal_mod_gen_tvs(tail(xs), map_put(acc, string_downcase(head(head(xs)).to_string()), true))
+    } else if (symbolp(head(xs)) && (!head(xs).is_none()) && (!al_truthy(&(xal_sym_bang_p(head(xs)))))) {
+        xal_mod_gen_tvs(tail(xs), map_put(acc, string_downcase(head(xs).to_string()), true))
+    } else {
+        xal_mod_gen_tvs(tail(xs), acc)
+    }
+}
+
+/// Flattens a module-scoped constrained generic `(def (f (a Ord)) ...)` or Wave-T15 `(def (f a b :where ...) ...)`:
+/// the function name is qualified and every trait bound and constraint is resolved, so the trait passes see an
+/// ordinary top-level generic over `m/ord`.
 pub fn xal_mod_rw_generic_def(f: Val, env: Val) -> Val {
     let curmod = al_at(env, 0);
     let hdr = head(tail(f));
     let fnm = head(hdr);
+    let wm = xal_mod_where_def_p(f);
+    let env2 = xal_mod_env_with_tpset(env, xal_mod_gen_tvs(tail(hdr), HashMap::new()));
     xal_let_ok(
         (_n(xal_mod_check_no_slash_sym(fnm, "constrained generic")))(
             nf(xal_mod_check_trait_name(fnm, curmod, env, "constrained generic")),
-            cr(xal_mod_rw_gen_hdr(tail(hdr), env, None))
+            cr(xal_mod_rw_gen_hdr(tail(hdr), env2, wm, None))
         ),
-        {
-            let env2 = xal_mod_env_with_tpset(env, xal_mod_gen_tvs(tail(hdr), HashMap::new()));
-            xal_let_ok(
-                (pr(xal_mod_rw_params(nth(2, f), None, env2)))(),
-                {
-                    let lex0 = tail(pr);
-                    let sig = xal_mod_split_defun_sig(tail(tail(tail(f))));
-                    let hasret = al_at(sig, 0);
-                    xal_let_ok(
-                        (rr(
-                            if al_truthy(&(hasret)) {
-                                xal_mod_rw_ret_sig(al_at(sig, 1), lex0, env2)
-                            } else {
-                                cons(true, None)
-                            }
-                        ))(br(xal_mod_rw_contracts_body(al_at(sig, 4), lex0, env2, None))),
-                        {
-                            let withcap = (if al_truthy(&(al_at(sig, 2))) { cons(al_at(sig, 3), br) } else { br });
-                            let nrest = (if al_truthy(&(hasret)) { cons(sym("->"), cons(rr, withcap)) } else { withcap });
-                            cons(true, cons(head(f), cons(cons(nf, cr), cons(head(pr), nrest))))
+        xal_let_ok(
+            (pr(xal_mod_rw_params(nth(2, f), None, env2)))(),
+            {
+                let lex0 = tail(pr);
+                let sig = xal_mod_split_defun_sig(tail(tail(tail(f))));
+                let hasret = al_at(sig, 0);
+                xal_let_ok(
+                    (rr(
+                        if al_truthy(&(hasret)) {
+                            xal_mod_rw_ret_sig(al_at(sig, 1), lex0, env2)
+                        } else {
+                            cons(true, None)
                         }
-                    )
-                }
-            )
-        }
+                    ))(br(xal_mod_rw_contracts_body(al_at(sig, 4), lex0, env2, None))),
+                    {
+                        let withcap = (if al_truthy(&(al_at(sig, 2))) { cons(al_at(sig, 3), br) } else { br });
+                        let nrest = (if al_truthy(&(hasret)) { cons(sym("->"), cons(rr, withcap)) } else { withcap });
+                        cons(true, cons(head(f), cons(cons(nf, cr), cons(head(pr), nrest))))
+                    }
+                )
+            }
+        )
     )
+}
+
+/// True for a `def` whose generic header carries a Wave-T15 `:where` constraint tail.
+pub fn xal_mod_where_def_p(f: Val) -> Val {
+    if al_truthy(&(xal_proper_list_p(f))) {
+        if pairp(tail(f)) {
+            if pairp(head(tail(f))) {
+                if al_truthy(&(xal_proper_list_p(head(tail(f))))) {
+                    (
+                        symbolp(head(head(tail(f)))) &&
+                        ((!head(head(tail(f))).is_none()) && (!(member(sym(":where"), tail(head(tail(f))))).is_none()))
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// True for a `def` whose header carries a `(tyvar Trait ...)` trait constraint.
@@ -3714,7 +3879,7 @@ pub fn xal_mod_rw_top_list(forms: Val, env: Val, stk: Val, acc: Val) -> Val {
                     )
                 }
             } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
-                if al_truthy(&(xal_mod_constrained_def_p(f))) {
+                if (al_truthy(&(xal_mod_where_def_p(f))) || al_truthy(&(xal_mod_constrained_def_p(f)))) {
                     xal_let_ok(
                         (gr(xal_mod_rw_generic_def(f, env)))(),
                         xal_mod_rw_top_list(tail(forms), env, stk, cons(gr, acc))

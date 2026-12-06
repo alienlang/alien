@@ -171,7 +171,7 @@ function lookupPosOpt(m: ScoreMap, key: string): result.Option<bigint> {
 
 /** Exercises all 16 standard macros from lib/macros.aln alongside T7 typed helpers and returns a tagged summary list. */
 export function demo(): readonly unknown[] {
-  const scores: ScoreMap = new Map([["alpha", 10n], ["beta", 0n]]);
+  const scores: ScoreMap = new Map<any, any>([["alpha", 10n], ["beta", 0n]]);
   const a = when(al_bool((3n > 2n)), 10n, 11n);
   const b = unless(null, 22n);
   const c = ifLet(v(lookupPos(scores, "alpha")), (v * 3n), 0n);

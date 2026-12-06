@@ -220,49 +220,52 @@ def xar_ts_ext_fwd_decls(mlows, tkey: str, stbl, kw, acc: XarStrlist) -> str:
 # Render a Wave-T9C `(trait (Ord a) ...)` declaration as a Python `Protocol`, a JSDoc typedef, a
 # TypeScript interface or a Rust trait, carrying Wave-T11 `:super` supertraits and default methods.
 def xar_render_trait_env(f, env, stbl, lang):
-    traw, tyvar = xar_trait_hdr(f)
-    kw = xar_env_kw(env)
-    cm = xar_env_curmod(env)
-    tkey = xar_resolve_trait_key_env(traw, env, stbl)
-    tname = xar_trait_pascal_in(traw, env, stbl, kw, lang)
-    ms = xar_trait_methods(f)
-    note = xar_sanitize_comment(xar_trait_note(tname), True)
-    sups = xar_map_list(xar_trait_super_raws(f), (lambda r: xar_trait_pascal_in(r, env, stbl, kw, lang)))
-    stbl_tp0, tv = xar_trait_tp_stbl(tyvar, lang, kw, stbl)
-    stbl_tp = map_put(({} if (stbl_tp0 is None) else stbl_tp0), "__cur_trait_form", f)
-    body = xar_pjtr_m_trait_methods(ms, tyvar, env, stbl_tp, lang, kw, None)
-    sup_app = (lambda s: (
-        s
-        if al_equal(tv, "")
-        else (s + ("[" if al_equal(lang, "py") else "<") + tv + ("]" if al_equal(lang, "py") else ">"))
-    ))
-    dcomp = xar_trait_defaults_companion(f, tname, env, stbl, lang, kw)
-    if al_equal(lang, "py"):
-        return ("# " + note + "\n" + "class " + tname + ("" if al_equal(tv, "") else ("[" + tv + "]")) + "(" + ("" if (sups is None) else (string_join(xar_map_list(sups, sup_app), ", ") + ", ")) + "Protocol):\n" + ("    pass\n" if al_num_eq(al_len(body), 0) else body) + "\n")
-    elif al_equal(lang, "js"):
-        return ("/**\n * " + note + "\n" + ("" if al_equal(tv, "") else (" * @template " + tv + "\n")) + " * @typedef {Object} " + tname + "\n" + bytes_concat(
-            xar_map_list(
-                sups,
-                (lambda s: (" * @see " + s + " supertrait: every " + tname + " impl also implements " + sup_app(s) + "\n"))
-            )
-        ) + body + " */\n\n" + dcomp)
-    elif al_equal(lang, "ts"):
-        recs = xar_trait_impl_recs(tkey, stbl)
-        lmod = (None if (recs is None) else xar_impl_rec_mod(xar_list_last(recs)))
-        ext_decls = (
-            xar_ts_ext_fwd_decls(xar_trait_method_lows(f, xar_trait_impls(tkey, stbl)), tkey, stbl, kw, None)
-            if ((not (cm is None)) and (not (lmod is None)) and (not al_equal(lmod, cm)))
-            else ""
-        )
-        return ("/** " + note + " */\n" + "export interface " + tname + ("" if al_equal(tv, "") else ("<" + tv + " = unknown>")) + ("" if (sups is None) else (" extends " + string_join(xar_map_list(sups, sup_app), ", "))) + " {\n" + body + "}\n\n" + dcomp + ("" if al_num_eq(al_len(ext_decls), 0) else (ext_decls + "\n")))
+    if al_truthy(xar_t15_trait_p(f)):
+        return xar_t15_pjtr_trait(f, env, stbl, lang)
     else:
-        recs = xar_trait_impl_recs(tkey, stbl)
-        fwd = (
-            xar_rust_trait_forwarders(tkey, env, stbl)
-            if ((not (recs is None)) and (not al_truthy(xar_trait_has_impl_in_mod_p(cm, recs))))
-            else ""
-        )
-        return ("// " + note + "\n" + "pub trait " + tname + ("" if (sups is None) else (": " + string_join(sups, " + "))) + " {\n" + body + "}\n\n" + fwd)
+        traw, tyvar = xar_trait_hdr(f)
+        kw = xar_env_kw(env)
+        cm = xar_env_curmod(env)
+        tkey = xar_resolve_trait_key_env(traw, env, stbl)
+        tname = xar_trait_pascal_in(traw, env, stbl, kw, lang)
+        ms = xar_trait_methods(f)
+        note = xar_sanitize_comment(xar_trait_note(tname), True)
+        sups = xar_map_list(xar_trait_super_raws(f), (lambda r: xar_trait_pascal_in(r, env, stbl, kw, lang)))
+        stbl_tp0, tv = xar_trait_tp_stbl(tyvar, lang, kw, stbl)
+        stbl_tp = map_put(({} if (stbl_tp0 is None) else stbl_tp0), "__cur_trait_form", f)
+        body = xar_pjtr_m_trait_methods(ms, tyvar, env, stbl_tp, lang, kw, None)
+        sup_app = (lambda s: (
+            s
+            if al_equal(tv, "")
+            else (s + ("[" if al_equal(lang, "py") else "<") + tv + ("]" if al_equal(lang, "py") else ">"))
+        ))
+        dcomp = xar_trait_defaults_companion(f, tname, env, stbl, lang, kw)
+        if al_equal(lang, "py"):
+            return ("# " + note + "\n" + "class " + tname + ("" if al_equal(tv, "") else ("[" + tv + "]")) + "(" + ("" if (sups is None) else (string_join(xar_map_list(sups, sup_app), ", ") + ", ")) + "Protocol):\n" + ("    pass\n" if al_num_eq(al_len(body), 0) else body) + "\n")
+        elif al_equal(lang, "js"):
+            return ("/**\n * " + note + "\n" + ("" if al_equal(tv, "") else (" * @template " + tv + "\n")) + " * @typedef {Object} " + tname + "\n" + bytes_concat(
+                xar_map_list(
+                    sups,
+                    (lambda s: (" * @see " + s + " supertrait: every " + tname + " impl also implements " + sup_app(s) + "\n"))
+                )
+            ) + body + " */\n\n" + dcomp)
+        elif al_equal(lang, "ts"):
+            recs = xar_trait_impl_recs(tkey, stbl)
+            lmod = (None if (recs is None) else xar_impl_rec_mod(xar_list_last(recs)))
+            ext_decls = (
+                xar_ts_ext_fwd_decls(xar_trait_method_lows(f, xar_trait_impls(tkey, stbl)), tkey, stbl, kw, None)
+                if ((not (cm is None)) and (not (lmod is None)) and (not al_equal(lmod, cm)))
+                else ""
+            )
+            return ("/** " + note + " */\n" + "export interface " + tname + ("" if al_equal(tv, "") else ("<" + tv + " = unknown>")) + ("" if (sups is None) else (" extends " + string_join(xar_map_list(sups, sup_app), ", "))) + " {\n" + body + "}\n\n" + dcomp + ("" if al_num_eq(al_len(ext_decls), 0) else (ext_decls + "\n")))
+        else:
+            recs = xar_trait_impl_recs(tkey, stbl)
+            fwd = (
+                xar_rust_trait_forwarders(tkey, env, stbl)
+                if ((not (recs is None)) and (not al_truthy(xar_trait_has_impl_in_mod_p(cm, recs))))
+                else ""
+            )
+            return ("// " + note + "\n" + "pub trait " + tname + ("" if (sups is None) else (": " + string_join(sups, " + "))) + " {\n" + body + "}\n\n" + fwd)
 
 # Identifier-safe label of an impl's concrete type resolved in `env`/`stbl` (`i64`, `m_pt`, `n_pt`),
 # keeping impl-record labels distinct across modules that implement one trait for same-named types.
@@ -1256,53 +1259,56 @@ def xar_trim_trailing_blank(s: str) -> str:
 # `impl` block and TypeScript omits the undeclared interface annotation. Parameterized impls become
 # constrained generic classes, factories or `impl<...>` blocks.
 def xar_render_impl_env(f, env, stbl, lang):
-    traw, ty = xar_impl_hdr(f)
-    kw = xar_env_kw(env)
-    cm = xar_env_curmod(env)
-    tkey = xar_resolve_trait_key_env(traw, env, stbl)
-    tmod = xar_key_mod(tkey)
-    has_trait = al_bool((not (xar_trait_form_of(tkey, stbl) is None)))
-    tname = xar_trait_pascal_in(traw, env, stbl, kw, lang)
-    label = xar_impl_label_in(tkey, tname, ty, env, stbl, kw, lang)
-    ds = xar_impl_members(f)
-    renamed = xar_impl_renamed_members_in(f, tkey, cm)
-    nms = xar_impl_member_names_in(f, tkey, env, lang, kw)
-    tbl = xar_impl_member_table(ds, nms, lang, kw, None)
-    note = xar_sanitize_comment(("Alien impl (" + tname + " " + xar_ty_expr_label(ty) + ")"), True)
-    recs = xar_trait_impl_recs(tkey, stbl)
-    is_last = xar_impl_is_last_rec_p(f, cm, recs)
-    rs_emit_fwd = (
-        (xar_impl_is_last_in_mod_p(f, cm, tmod, recs) if al_equal(cm, tmod) else None)
-        if al_truthy(has_trait)
-        else is_last
-    )
-    fwd = ((xar_rust_trait_forwarders(tkey, env, stbl) if al_truthy(rs_emit_fwd) else "") if al_equal(lang, "rust") else ("" if (not al_truthy(is_last)) else xar_render_trait_forwarders(tkey, env, stbl, lang)))
-    tvars, bounds, stbl_ip = xar_impl_tparams(f, stbl, lang, kw)
-    tystr = xar_render_type_in(ty, lang, kw, env, xar_stbl_rust_dyn(stbl_ip, lang))
-    cnote = (
-        ""
-        if (tvars is None)
-        else (" requires " + xar_bounds_note_in(tvars, bounds, env, stbl, kw, lang, None))
-    )
-    if al_equal(lang, "py"):
-        bodies = xar_render_impl_bodies(renamed, env, stbl, lang, None)
-        return (bodies + "# " + note + cnote + "\nclass " + label + xar_py_tgen(tvars, bounds, env, stbl, kw, None) + ":\n" + ("    pass\n" if (tbl is None) else xar_impl_py_binds(tbl, None)) + "\n" + fwd)
-    elif al_equal(lang, "js"):
-        bodies = xar_render_impl_bodies(renamed, env, stbl, lang, None)
-        return (bodies + "/** " + note + cnote + ("" if (tvars is None) else (" @template " + string_join(tvars, ", "))) + " @type {" + tname + "<" + tystr + ">} */\n" + "const " + label + " = Object.freeze({" + ("" if (tbl is None) else (" " + xar_impl_obj_entries(tbl, None) + " ")) + "});\n\n" + fwd)
-    elif (al_equal(lang, "ts") and (not (tvars is None))):
-        bodies = xar_render_impl_bodies(renamed, env, stbl, lang, None)
-        ents = xar_ts_impl_entries(f, ty, tbl, xar_impl_tpset_of(tvars, f), env, stbl, kw)
-        return (bodies + "/** " + note + " */\n" + "const " + label + " = " + xar_br_tgen(tvars, bounds, env, stbl, kw, "ts", None) + "()" + ((": " + tname + "<" + tystr + ">") if al_truthy(has_trait) else "") + " => ({" + ("" if al_num_eq(al_len(ents), 0) else (" " + ents + " ")) + "});\n\n" + fwd)
-    elif al_equal(lang, "ts"):
-        bodies = xar_render_impl_bodies(renamed, env, stbl, lang, None)
-        tann = ((": " + tname + "<" + tystr + ">") if al_truthy(has_trait) else "")
-        ents = xar_ts_impl_entries(f, ty, tbl, {}, env, stbl, kw)
-        return (bodies + "/** " + note + " */\n" + "const " + label + tann + " = {" + ("" if al_num_eq(al_len(ents), 0) else (" " + ents + " ")) + "};\n\n" + fwd)
-    elif al_truthy(has_trait):
-        return ("// " + note + "\nimpl" + xar_br_tgen(tvars, bounds, env, stbl, kw, "rust", None) + " " + tname + " for " + tystr + " {\n" + xar_trim_trailing_blank(xar_render_impl_rust_items_of(f, env, stbl)) + "}\n\n" + fwd)
+    if al_truthy(xar_t15_impl_p(f, env, stbl)):
+        return xar_t15_pjtr_impl(f, env, stbl, lang)
     else:
-        return ("// " + note + " (trait " + tname + " not declared in this unit)\n" + xar_render_impl_bodies(renamed, env, stbl, "rust", None) + fwd)
+        traw, ty = xar_impl_hdr(f)
+        kw = xar_env_kw(env)
+        cm = xar_env_curmod(env)
+        tkey = xar_resolve_trait_key_env(traw, env, stbl)
+        tmod = xar_key_mod(tkey)
+        has_trait = al_bool((not (xar_trait_form_of(tkey, stbl) is None)))
+        tname = xar_trait_pascal_in(traw, env, stbl, kw, lang)
+        label = xar_impl_label_in(tkey, tname, ty, env, stbl, kw, lang)
+        ds = xar_impl_members(f)
+        renamed = xar_impl_renamed_members_in(f, tkey, cm)
+        nms = xar_impl_member_names_in(f, tkey, env, lang, kw)
+        tbl = xar_impl_member_table(ds, nms, lang, kw, None)
+        note = xar_sanitize_comment(("Alien impl (" + tname + " " + xar_ty_expr_label(ty) + ")"), True)
+        recs = xar_trait_impl_recs(tkey, stbl)
+        is_last = xar_impl_is_last_rec_p(f, cm, recs)
+        rs_emit_fwd = (
+            (xar_impl_is_last_in_mod_p(f, cm, tmod, recs) if al_equal(cm, tmod) else None)
+            if al_truthy(has_trait)
+            else is_last
+        )
+        fwd = ((xar_rust_trait_forwarders(tkey, env, stbl) if al_truthy(rs_emit_fwd) else "") if al_equal(lang, "rust") else ("" if (not al_truthy(is_last)) else xar_render_trait_forwarders(tkey, env, stbl, lang)))
+        tvars, bounds, stbl_ip = xar_impl_tparams(f, stbl, lang, kw)
+        tystr = xar_render_type_in(ty, lang, kw, env, xar_stbl_rust_dyn(stbl_ip, lang))
+        cnote = (
+            ""
+            if (tvars is None)
+            else (" requires " + xar_bounds_note_in(tvars, bounds, env, stbl, kw, lang, None))
+        )
+        if al_equal(lang, "py"):
+            bodies = xar_render_impl_bodies(renamed, env, stbl, lang, None)
+            return (bodies + "# " + note + cnote + "\nclass " + label + xar_py_tgen(tvars, bounds, env, stbl, kw, None) + ":\n" + ("    pass\n" if (tbl is None) else xar_impl_py_binds(tbl, None)) + "\n" + fwd)
+        elif al_equal(lang, "js"):
+            bodies = xar_render_impl_bodies(renamed, env, stbl, lang, None)
+            return (bodies + "/** " + note + cnote + ("" if (tvars is None) else (" @template " + string_join(tvars, ", "))) + " @type {" + tname + "<" + tystr + ">} */\n" + "const " + label + " = Object.freeze({" + ("" if (tbl is None) else (" " + xar_impl_obj_entries(tbl, None) + " ")) + "});\n\n" + fwd)
+        elif (al_equal(lang, "ts") and (not (tvars is None))):
+            bodies = xar_render_impl_bodies(renamed, env, stbl, lang, None)
+            ents = xar_ts_impl_entries(f, ty, tbl, xar_impl_tpset_of(tvars, f), env, stbl, kw)
+            return (bodies + "/** " + note + " */\n" + "const " + label + " = " + xar_br_tgen(tvars, bounds, env, stbl, kw, "ts", None) + "()" + ((": " + tname + "<" + tystr + ">") if al_truthy(has_trait) else "") + " => ({" + ("" if al_num_eq(al_len(ents), 0) else (" " + ents + " ")) + "});\n\n" + fwd)
+        elif al_equal(lang, "ts"):
+            bodies = xar_render_impl_bodies(renamed, env, stbl, lang, None)
+            tann = ((": " + tname + "<" + tystr + ">") if al_truthy(has_trait) else "")
+            ents = xar_ts_impl_entries(f, ty, tbl, {}, env, stbl, kw)
+            return (bodies + "/** " + note + " */\n" + "const " + label + tann + " = {" + ("" if al_num_eq(al_len(ents), 0) else (" " + ents + " ")) + "};\n\n" + fwd)
+        elif al_truthy(has_trait):
+            return ("// " + note + "\nimpl" + xar_br_tgen(tvars, bounds, env, stbl, kw, "rust", None) + " " + tname + " for " + tystr + " {\n" + xar_trim_trailing_blank(xar_render_impl_rust_items_of(f, env, stbl)) + "}\n\n" + fwd)
+        else:
+            return ("// " + note + " (trait " + tname + " not declared in this unit)\n" + xar_render_impl_bodies(renamed, env, stbl, "rust", None) + fwd)
 
 # Emit `this.field = field;` constructor assignments for a frozen JS struct class.
 def xar_js_struct_assigns(fs, acc):
@@ -2593,5 +2599,13 @@ def xar_render_top_loop_env_seen(forms, stbl, lang, annotate, env, docmap, doc_p
 # Render a sequence of top-level forms while threading `(import ...)` scope updates and optional
 # `--annotate` comments.
 def xar_render_top_loop_env(forms, stbl, lang, annotate, env, docmap, doc_pfx, idx, acc):
-    return xar_render_top_loop_env_seen(forms, stbl, lang, annotate, env, docmap, doc_pfx, idx, {}, acc)
+    if (al_equal(lang, "ts") and (xar_env_curmod(env) is None)):
+        stbl2 = xar_t15_pjtr_seed_ts_stbl(forms, stbl)
+        body = xar_render_top_loop_env_seen(forms, stbl2, lang, annotate, env, docmap, doc_pfx, idx, {}, acc)
+        accs = xar_t15_pjtr_ts_accessors(forms, env, stbl2)
+        return (body + accs)
+    elif (al_equal(lang, "rust") and (xar_env_curmod(env) is None)):
+        return xar_render_top_loop_env_seen(forms, xar_t15_pjtr_seed_rust_stbl(forms, stbl), lang, annotate, env, docmap, doc_pfx, idx, {}, acc)
+    else:
+        return xar_render_top_loop_env_seen(forms, stbl, lang, annotate, env, docmap, doc_pfx, idx, {}, acc)
 

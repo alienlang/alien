@@ -509,8 +509,8 @@ def acr_tls__ed_scalarmult(scalar: str, tbl: Annotated[list[int], 320], secret: 
 # swaps y+x with y-x and negates 2dxy under masks, so the sign never selects a branch.
 # local
 def acr_tls__ed_comb_madd(p: list[Field], entry: tuple[list[Field], int]) -> list[Field]:
-    n = head(entry)
-    neg = tail(entry)
+    n = entry[0]
+    neg = entry[1]
     ypx = nth(0, n)
     ymx = nth(1, n)
     t2d = nth(2, n)
@@ -1887,10 +1887,10 @@ def acr_tls__tls_server_retry(fd: int, cfg: AcrTls__TLSServerCfg, deadline: int,
 # Server (share . shared-secret) for (group . client-share): X25519 or X25519MLKEM768; nil on invalid share.
 # local
 def acr_tls__tls_server_kex(kx: tuple[int, str], priv: str, kem_rnd: str) -> tuple[str, str] | None:
-    if al_num_eq(head(kx), tls_group_hybrid()):
-        return tls_kem_server_encaps(tail(kx), al_sub(kem_rnd, 0, 32), priv)
+    if al_num_eq(kx[0], tls_group_hybrid()):
+        return tls_kem_server_encaps(kx[1], al_sub(kem_rnd, 0, 32), priv)
     else:
-        shared = acr_tls__tls_shared_secret(priv, tail(kx))
+        shared = acr_tls__tls_shared_secret(priv, kx[1])
         if (shared is None):
             return None
         else:
@@ -1943,7 +1943,7 @@ def acr_tls__tls_server_hello(fd: int, cfg: AcrTls__TLSServerCfg, deadline: int,
         psk = (zero_key() if (psk_sel is None) else tlsserverticket_psk(tail(psk_sel)))
         resumed = al_bool((not (psk_sel is None)))
         peer0 = ("" if (psk_sel is None) else tlsserverticket_peer_cert(tail(psk_sel)))
-        sh = tls_build_server_hello_psk(al_at(rnd, 1), head(kx), head(ks), sid, cipher, psk_idx)
+        sh = tls_build_server_hello_psk(al_at(rnd, 1), kx[0], head(ks), sid, cipher, psk_idx)
         tr = ((hrr_pfx + ch) + sh)
         hk = tls_psk_derive_hs_secrets(psk, tail(ks), sha256(tr), tls_cipher_key_len(cipher))
         if al_truthy(bad_binder):

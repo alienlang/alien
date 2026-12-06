@@ -518,7 +518,7 @@ xa_trm_hdr_tp(P) ->
 
 %% Drop the trait constraints from a generic header tail, keeping the bare type and effect parameters in order.
 xa_trm_hdr_bare_tail(Ps, Acc) ->
-    case al_null((is_list(Ps) andalso Ps =/= [])) of
+    case (al_null((is_list(Ps) andalso Ps =/= [])) orelse al_truthy(xa_trmp_kw_p(al_car(Ps)))) of
         true -> lists:reverse(Acc);
         false -> xa_trm_hdr_bare_tail(al_cdr(Ps), al_cons(xa_trm_hdr_tp(al_car(Ps)), Acc))
     end.
@@ -553,10 +553,7 @@ xa_trm_impl_form_p(F) ->
 %% whose first form is a constraint list rather than the `(Trait Type)` header: a constraint list's first entry is
 %% itself a pair `(a Ord)`, while an unparameterized header `(Ord i64)` starts with the bare trait symbol.
 xa_trm_impl_constrained_p(F) ->
-    ((is_list(F) andalso F =/= []) andalso
-        al_pairp(al_cdr(F)) andalso
-        al_pairp(al_nth(1, F)) andalso
-        al_pairp(al_car(al_nth(1, F)))).
+    case (is_list(F) andalso F =/= []) of true -> xa_trmp_pimpl_form_p(F); false -> nil end.
 
 %% The `(Trait Type)` header form of an `(impl ...)` block, skipping a Wave-T11 leading constraint list, or nil
 %% when the block carries none.
@@ -619,22 +616,12 @@ xa_trm_trait_super_names(Ms, Acc) ->
                 true -> al_nth(1, Ms);
                 false -> nil
             end,
-            Sn = case (is_atom(Sp) andalso (not (Sp =:= nil orelse Sp =:= []))) of
-                true -> Sp;
-                false -> case ((is_list(Sp) andalso Sp =/= []) andalso is_atom(al_car(Sp)) andalso (not al_null(al_car(Sp)))) of
-                    true -> al_car(Sp);
-                    false -> nil
-                end
-            end,
             xa_trm_trait_super_names(
                 case al_pairp(al_cdr(Ms)) of
                     true -> al_cdr(al_cdr(Ms));
                     false -> nil
                 end,
-                case (Sn =:= nil orelse Sn =:= []) of
-                    true -> Acc;
-                    false -> al_cons(string:lowercase(al_str(Sn)), Acc)
-                end
+                xa_trmp_super_spec_names(Sp, Acc)
             );
             false -> xa_trm_trait_super_names(al_cdr(Ms), Acc)
         end
@@ -657,17 +644,23 @@ xa_trm_trait_member_name(M) ->
             end;
             false -> case al_null(al_car(M)) of
                 true -> nil;
-                false -> case (al_truthy(xa_tr_trait_def_head_p(string:lowercase(al_str(al_car(M))))) andalso
-                    al_pairp(al_cdr(M))) of
-                    true -> H = al_nth(1, M),
-                    case (is_atom(H) andalso (not (H =:= nil orelse H =:= []))) of
-                        true -> H;
-                        false -> case ((is_list(H) andalso H =/= []) andalso is_atom(al_car(H)) andalso (not al_null(al_car(H)))) of
-                            true -> al_car(H);
-                            false -> nil
-                        end
+                false -> case al_truthy(xa_trmp_assoc_entry_p(M)) of
+                    true -> case (al_pairp(al_cdr(M)) andalso is_atom(al_nth(1, M))) of
+                        true -> al_nth(1, M);
+                        false -> nil
                     end;
-                    false -> al_car(M)
+                    false -> case (al_truthy(xa_tr_trait_def_head_p(string:lowercase(al_str(al_car(M))))) andalso
+                        al_pairp(al_cdr(M))) of
+                        true -> H = al_nth(1, M),
+                        case (is_atom(H) andalso (not (H =:= nil orelse H =:= []))) of
+                            true -> H;
+                            false -> case ((is_list(H) andalso H =/= []) andalso is_atom(al_car(H)) andalso (not al_null(al_car(H)))) of
+                                true -> al_car(H);
+                                false -> nil
+                            end
+                        end;
+                        false -> al_car(M)
+                    end
                 end
             end
         end
@@ -758,9 +751,11 @@ xa_trm_lower_impls(Forms, Acc) ->
             F = al_car(Forms),
             xa_trm_lower_impls(
                 al_cdr(Forms),
-                case al_truthy(xa_trm_impl_form_p(F)) of
-                    true ->
-                        Hd = xa_trm_impl_head(F),
+                case al_null(xa_trm_impl_form_p(F)) of
+                    true -> Acc;
+                    false -> case al_truthy(xa_trmp_iface_mp_impl_p(F)) of
+                        true -> xa_rev_prepend(xa_trmp_iface_lower_impl(F), Acc);
+                        false -> Hd = xa_trm_impl_head(F),
                         case (Hd =:= nil orelse Hd =:= []) of
                             true -> Acc;
                             false ->
@@ -768,8 +763,8 @@ xa_trm_lower_impls(Forms, Acc) ->
                                     xa_trm_lower_impl_methods(xa_trm_impl_method_forms(F), al_car(Hd), al_cdr(Hd), nil),
                                     Acc
                                 )
-                        end;
-                    false -> Acc
+                        end
+                    end
                 end
             )
     end.
@@ -828,10 +823,13 @@ xa_trm_form_triggers(Forms, Acc) ->
                     true -> Hd = xa_trm_impl_head(F),
                     xa_trm_form_triggers(
                         al_cdr(Forms),
-                        case (Hd =:= nil orelse Hd =:= []) of
-                            true -> Acc;
-                            false -> [al_car(Hd) | al_cons(al_cdr(Hd), Acc)]
-                        end
+                        xa_trmp_iface_impl_trigs(
+                            F,
+                            case (Hd =:= nil orelse Hd =:= []) of
+                                true -> Acc;
+                                false -> [al_car(Hd) | al_cons(al_cdr(Hd), Acc)]
+                            end
+                        )
                     );
                     false -> xa_trm_form_triggers(al_cdr(Forms), Acc)
                 end
@@ -1004,7 +1002,9 @@ xa_xif_strip_ret_ref(Rawret, Fntpset) ->
                     (string:lowercase(al_str(T0)) =:= "?") orelse
                     (string:lowercase(al_str(T0)) =:= "or") orelse
                     (string:lowercase(al_str(T0)) =:= "tuple") orelse
-                    (string:lowercase(al_str(T0)) =:= "future"))) of
+                    (string:lowercase(al_str(T0)) =:= "future") orelse
+                    (string:lowercase(al_str(T0)) =:= "record") orelse
+                    (string:lowercase(al_str(T0)) =:= "!record"))) of
                 true -> Rawret;
                 false -> case al_truthy(xa_xif_union_type_arg_p(P0, MentRes)) of
                     true -> Rawret;
@@ -1028,7 +1028,7 @@ xa_xif_union_type_arg_p(P0, MentRes) ->
 %% Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect
 %% vars and reading the bare parameter out of a Wave-T9C constrained pair `(a Ord ...)`.
 xa_xif_hdr_tpset(Ps, Acc) ->
-    case al_null((is_list(Ps) andalso Ps =/= [])) of
+    case (al_null((is_list(Ps) andalso Ps =/= [])) orelse al_truthy(xa_trmp_kw_p(al_car(Ps)))) of
         true -> Acc;
         false ->
             P = xa_trm_hdr_tp(al_car(Ps)),
@@ -1223,7 +1223,7 @@ xa_xif_sig_line(F, Stypes, Isgen) ->
     Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
     Hasret = al_car(Sig),
     Rawret = case al_truthy(Hasret) of
-        true -> xa_xif_strip_ret_ref(al_nth(1, Sig), Fntpset);
+        true -> xa_rec_sort_raw(xa_xif_strip_ret_ref(al_nth(1, Sig), Fntpset));
         false -> nil
     end,
     Hascap = al_nth(2, Sig),
@@ -1237,7 +1237,7 @@ xa_xif_sig_line(F, Stypes, Isgen) ->
         al_truthy(Hasret) orelse
         al_truthy(xa_xif_params_typed_p(Params)) orelse
         (xa_rest_marker_idx(Params, 0) >= 0)) of
-        true -> Sp = xa_xif_strip_params(Params, nil),
+        true -> Sp = xa_rec_sort_raw_params(xa_xif_strip_params(Params, nil), nil),
         Pts = xa_xif_param_raw_types(Sp, nil),
         Rawtypes = case al_truthy(Hasret) of
             true -> al_cons(Rawret, Pts);
@@ -1599,7 +1599,11 @@ xa_xao_iface_core(Forms0, Ifm, Pins, Partial, XmeP) ->
         false -> xa_avl_keys_stk([GpubSet], nil)
     end,
     Udefs0 = xa_xif_pick(Mforms, ["def", "defun"], nil),
-    ImplDefs0 = xa_xif_pick(xa_trm_lower_impls(Mforms, nil), ["def", "defun"], nil),
+    ImplDefs0 = xa_xif_pick(
+        xa_trmp_iface_add_inherited(Mforms, xa_trm_lower_impls(Mforms, nil)),
+        ["def", "defun"],
+        nil
+    ),
     ImplDefs = case (Privmap =:= nil orelse Privmap =:= []) of
         true -> ImplDefs0;
         false -> al_car(xa_mod_filter_pub_defs(ImplDefs0, Privmap, nil, nil))
@@ -1614,15 +1618,26 @@ xa_xao_iface_core(Forms0, Ifm, Pins, Partial, XmeP) ->
         false -> xa_xif_collect_type_syms([Tgen], xa_xif_udefs_sig_types(Udefs, nil))
     end,
     PubMetas = xa_mod_filter_pub_metas(xa_append_fast(Tmetas, Sdmetas), Privmap, GpubSet, GpubKeys, SigTypes, nil),
+    Trmetas = xa_xif_pub_trait_metas(xa_tr_metas(Mforms), Privmap, SigTypes, nil),
+    Metas0 = xa_append_fast(ModMetas, xa_append_fast(PubMetas, xa_append_fast(Trmetas, Tgen))),
+    Feat = case (al_truthy(xa_trmp_has_meta2_p(Trmetas)) orelse
+        al_truthy(xa_rec_forms_use_p([Udefs, Gdefs, Metas0]))) of
+        true -> [['__xa_xif_feat', "t15"]];
+        false -> nil
+    end,
     Metas = xa_append_fast(
         ModMetas,
-        xa_append_fast(
-            PubMetas,
-            xa_append_fast(xa_xif_pub_trait_metas(xa_tr_metas(Mforms), Privmap, SigTypes, nil), Tgen)
-        )
+        xa_append_fast(PubMetas, xa_append_fast(xa_append_fast(Feat, Trmetas), Tgen))
     ),
-    R1 = xa_xif_sig_lines(lists:reverse(Udefs), Stypes, nil, nil, nil),
-    R2 = xa_xif_sig_lines(lists:reverse(Gdefs), Stypes, true, al_cdr(R1), al_car(R1)),
+    Atset = xa_trat_iface_names(xa_append_fast(Mforms, Ifm), nil),
+    R1 = xa_xif_sig_lines(lists:reverse(xa_trat_iface_strip(Udefs, Atset, nil)), Stypes, nil, nil, nil),
+    R2 = xa_xif_sig_lines(
+        lists:reverse(xa_trat_iface_strip(Gdefs, Atset, nil)),
+        Stypes,
+        true,
+        al_cdr(R1),
+        al_car(R1)
+    ),
     Trigs0 = xa_tgx_trigger_names(
         Tgen,
         xa_trm_form_triggers(Mforms, xa_xif_def_triggers(Gdefs, xa_xif_meta_triggers(PubMetas, nil)))

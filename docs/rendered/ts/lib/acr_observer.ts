@@ -405,7 +405,7 @@ export namespace acr_observer {
     } else {
       const slot = al_mod(al_wrap((cur - 1n)), cap);
       if (slots.has(slot)) {
-        return ringCollectLoop(slots, cap, al_wrap((cur + 1n)), endSeq, cons(slots.get(slot), acc));
+        return ringCollectLoop(slots, cap, al_wrap((cur + 1n)), endSeq, cons((slots.get(slot) ?? null), acc));
       } else {
         return ringCollectLoop(slots, cap, al_wrap((cur + 1n)), endSeq, acc);
       }
@@ -445,7 +445,7 @@ export namespace acr_observer {
       return cons(reverse(acc), cnt);
     } else {
       const id = head(xs);
-      if ((procs.has(id) && (!(al_eq(obsprocessStatus(procs.get(id)), sym("alive")))))) {
+      if ((procs.has(id) && (!(al_eq(obsprocessStatus((procs.get(id) ?? null)), sym("alive")))))) {
         return filterLiveDeadIds(procs, tail(xs), cons(id, acc), al_wrap((cnt + 1n)));
       } else {
         return filterLiveDeadIds(procs, tail(xs), acc, cnt);
@@ -463,7 +463,7 @@ export namespace acr_observer {
     } else {
       const ordered = append(head_2, reverse(tail_2));
       const kept = filterLiveDeadIds(procs, ordered, null, 0n);
-      return makeDeadqueue(procs, p2id, head(kept), null, tail(kept), tail(kept));
+      return makeDeadqueue(procs, p2id, kept[0], null, kept[1], kept[1]);
     }
   }
 
@@ -476,11 +476,11 @@ export namespace acr_observer {
       const id = head(head_2);
       const rest = tail(head_2);
       const q1 = ((qLen > 0n) ? al_wrap((qLen - 1n)) : 0n);
-      if ((procs.has(id) && (!(al_eq(obsprocessStatus(procs.get(id)), sym("alive")))))) {
-        const p = procs.get(id);
+      if ((procs.has(id) && (!(al_eq(obsprocessStatus((procs.get(id) ?? null)), sym("alive")))))) {
+        const p = (procs.get(id) ?? null);
         const pid = obsprocessPid(p);
         const procs1 = mapDel(procs, id);
-        const p2id1 = ((p2id.has(pid) && (p2id.get(pid) === id)) ? mapDel(p2id, pid) : p2id);
+        const p2id1 = ((p2id.has(pid) && ((p2id.get(pid) ?? null) === id)) ? mapDel(p2id, pid) : p2id);
         return evictDeadLoop(procs1, p2id1, rest, tail_2, al_wrap((cnt - 1n)), q1, maxDead);
       } else {
         return evictDeadLoop(procs, p2id, rest, tail_2, cnt, q1, maxDead);
@@ -499,7 +499,7 @@ export namespace acr_observer {
       return cons(reverse(acc), cnt);
     } else {
       const sid = head(xs);
-      if ((sups.has(sid) && al_equal(obssupnodeHealth(sups.get(sid)), "dead"))) {
+      if ((sups.has(sid) && al_equal(obssupnodeHealth((sups.get(sid) ?? null)), "dead"))) {
         return filterLiveDeadSupIds(sups, tail(xs), cons(sid, acc), al_wrap((cnt + 1n)));
       } else {
         return filterLiveDeadSupIds(sups, tail(xs), acc, cnt);
@@ -517,7 +517,7 @@ export namespace acr_observer {
     } else {
       const ordered = append(head_2, reverse(tail_2));
       const kept = filterLiveDeadSupIds(sups, ordered, null, 0n);
-      return makeSupdeadqueue(sups, sp2id, head(kept), null, tail(kept), tail(kept));
+      return makeSupdeadqueue(sups, sp2id, kept[0], null, kept[1], kept[1]);
     }
   }
 
@@ -530,11 +530,11 @@ export namespace acr_observer {
       const sid = head(head_2);
       const rest = tail(head_2);
       const q1 = ((qLen > 0n) ? al_wrap((qLen - 1n)) : 0n);
-      if ((sups.has(sid) && al_equal(obssupnodeHealth(sups.get(sid)), "dead"))) {
-        const sn = sups.get(sid);
+      if ((sups.has(sid) && al_equal(obssupnodeHealth((sups.get(sid) ?? null)), "dead"))) {
+        const sn = (sups.get(sid) ?? null);
         const spid = obssupnodePid(sn);
         const sups1 = mapDel(sups, sid);
-        const sp2id1 = ((sp2id.has(spid) && (sp2id.get(spid) === sid)) ? mapDel(sp2id, spid) : sp2id);
+        const sp2id1 = ((sp2id.has(spid) && ((sp2id.get(spid) ?? null) === sid)) ? mapDel(sp2id, spid) : sp2id);
         return evictDeadSupsLoop(sups1, sp2id1, rest, tail_2, al_wrap((cnt - 1n)), q1, maxDead);
       } else {
         return evictDeadSupsLoop(sups, sp2id, rest, tail_2, cnt, q1, maxDead);
@@ -577,7 +577,7 @@ export namespace acr_observer {
       return xs;
     } else {
       const halves = splitI64List(xs, null, null);
-      return mergeI64Lists(sortI64List(head(halves)), sortI64List(tail(halves)), null);
+      return mergeI64Lists(sortI64List(halves[0]), sortI64List(halves[1]), null);
     }
   }
 
@@ -587,7 +587,7 @@ export namespace acr_observer {
     if ((ids === null)) {
       return reverse(acc);
     } else if (procs.has(head(ids))) {
-      return collectProcsByIds(procs, tail(ids), cons(procs.get(head(ids)), acc));
+      return collectProcsByIds(procs, tail(ids), cons((procs.get(head(ids)) ?? null), acc));
     } else {
       return collectProcsByIds(procs, tail(ids), acc);
     }
@@ -606,7 +606,7 @@ export namespace acr_observer {
     if ((ids === null)) {
       return reverse(acc);
     } else if (sups.has(head(ids))) {
-      return collectSupsByIds(sups, tail(ids), cons(sups.get(head(ids)), acc));
+      return collectSupsByIds(sups, tail(ids), cons((sups.get(head(ids)) ?? null), acc));
     } else {
       return collectSupsByIds(sups, tail(ids), acc);
     }
@@ -636,8 +636,8 @@ export namespace acr_observer {
   function computeSummary(st: ObsState, nowMs: bigint): ObsSummary {
     const ps = stateProcesses(st);
     const ld = countStatusLoop(ps, 0n, 0n);
-    const live = head(ld);
-    const dead = tail(ld);
+    const live = ld[0];
+    const dead = ld[1];
     const ring = obsstateRing(st);
     const totalEv = al_wrap((eventringNextSeq(ring) - 1n));
     const evCnt = ringCount(ring);
@@ -742,7 +742,7 @@ export namespace acr_observer {
       const item = (
         procs.has(cid)
           ? (() => {
-            const p = procs.get(cid);
+            const p = (procs.get(cid) ?? null);
             return bytesConcat(
               [
                 "{\"id\":",
@@ -972,7 +972,7 @@ export namespace acr_observer {
   // local
   function isRemotePidP(target: ObsTargetPid, myNode: bigint): boolean {
     const parts = parsePidParts(target);
-    const dstNode = head(parts);
+    const dstNode = parts[0];
     return (al_bool((dstNode > 0n)) && al_bool((!(dstNode === myNode))));
   }
 
@@ -997,7 +997,7 @@ export namespace acr_observer {
   /** @caps !actors */
   function ensureMonitored(mon: ReadonlyMap<ObsTargetPid, bigint>, target: ObsTargetPid, myNode: bigint): ReadonlyMap<ObsTargetPid, bigint> {
     if (mon.has(target)) {
-      if ((mon.get(target) < 0n)) {
+      if (((mon.get(target) ?? null) < 0n)) {
         return mapPut(mon, target, 0n);
       } else {
         return mon;
@@ -1020,10 +1020,10 @@ export namespace acr_observer {
   function unwatchTarget(mon: ReadonlyMap<ObsTargetPid, bigint>, target: ObsTargetPid): ReadonlyMap<ObsTargetPid, bigint> {
     if ((!mon.has(target))) {
       return mon;
-    } else if ((mon.get(target) <= 0n)) {
+    } else if (((mon.get(target) ?? null) <= 0n)) {
       return mapPut(mon, target, -1n);
     } else {
-      __acr_rt_demonitor(mon.get(target));
+      __acr_rt_demonitor((mon.get(target) ?? null));
       return mapDel(mon, target);
     }
   }
@@ -1035,8 +1035,8 @@ export namespace acr_observer {
     if ((ks === null)) {
       return true;
     } else {
-      if ((mon.has(head(ks)) && (mon.get(head(ks)) > 0n))) {
-        __acr_rt_demonitor(mon.get(head(ks)));
+      if ((mon.has(head(ks)) && ((mon.get(head(ks)) ?? null) > 0n))) {
+        __acr_rt_demonitor((mon.get(head(ks)) ?? null));
       }
       return unwatchAllLoop(tail(ks), mon);
     }
@@ -1048,7 +1048,7 @@ export namespace acr_observer {
     if ((ks === null)) {
       return acc;
     } else {
-      return activeWatchCount(tail(ks), mon, ((mon.get(head(ks)) >= 0n) ? al_wrap((acc + 1n)) : acc));
+      return activeWatchCount(tail(ks), mon, (((mon.get(head(ks)) ?? null) >= 0n) ? al_wrap((acc + 1n)) : acc));
     }
   }
 
@@ -1070,9 +1070,9 @@ export namespace acr_observer {
     const st1 = (
       p2id.has(deadPid)
         ? (() => {
-          const id = p2id.get(deadPid);
+          const id = (p2id.get(deadPid) ?? null);
           if (procs0.has(id)) {
-            const p = procs0.get(id);
+            const p = (procs0.get(id) ?? null);
             const wasAlive = al_eq(obsprocessStatus(p), sym("alive"));
             if ((!al_truthy(wasAlive))) {
               return st0;
@@ -1116,12 +1116,12 @@ export namespace acr_observer {
                 obsstateSupDeadCount(st0),
                 obsstateSupDeadQLen(st0),
                 obsstateMaxDeadSups(st0),
-                head(pr),
+                pr[0],
                 obsstateTotalMessages(st0),
                 newCrashes,
                 subs1
               );
-              return broadcastEvent(nextSt, tail(pr));
+              return broadcastEvent(nextSt, pr[1]);
             }
           } else {
             return st0;
@@ -1132,9 +1132,9 @@ export namespace acr_observer {
     const sp2id = obsstateSupPidToId(st1);
     const sups0 = obsstateSups(st1);
     if (sp2id.has(deadPid)) {
-      const sid = sp2id.get(deadPid);
+      const sid = (sp2id.get(deadPid) ?? null);
       if (sups0.has(sid)) {
-        const sn = sups0.get(sid);
+        const sn = (sups0.get(sid) ?? null);
         if (al_equal(obssupnodeHealth(sn), "dead")) {
           return st1;
         } else {
@@ -1163,12 +1163,12 @@ export namespace acr_observer {
             supdeadqueueCount(sdq),
             supdeadqueueQLen(sdq),
             obsstateMaxDeadSups(st1),
-            head(pr),
+            pr[0],
             obsstateTotalMessages(st1),
             obsstateCrashes(st1),
             obsstateWsSubs(st1)
           );
-          return broadcastEvent(nextSt, tail(pr));
+          return broadcastEvent(nextSt, pr[1]);
         }
       } else {
         return st1;
@@ -1186,9 +1186,9 @@ export namespace acr_observer {
     const p2id = obsstatePidToId(st);
     const procs0 = obsstateProcs(st);
     const existing = al_bool(p2id.has(target));
-    const id = (al_truthy(existing) ? p2id.get(target) : obsstateNextId(st));
+    const id = (al_truthy(existing) ? (p2id.get(target) ?? null) : obsstateNextId(st));
     const nextId = (al_truthy(existing) ? obsstateNextId(st) : al_wrap((id + 1n)));
-    const oldP = ((al_truthy(existing) && procs0.has(id)) ? procs0.get(id) : null);
+    const oldP = ((al_truthy(existing) && procs0.has(id)) ? (procs0.get(id) ?? null) : null);
     const wasDead = (al_bool((!(oldP === null))) && al_bool((!(al_eq(obsprocessStatus(oldP), sym("alive"))))));
     const proc = (
       al_truthy(wasDead)
@@ -1235,12 +1235,12 @@ export namespace acr_observer {
       obsstateSupDeadCount(st),
       obsstateSupDeadQLen(st),
       obsstateMaxDeadSups(st),
-      head(pr),
+      pr[0],
       obsstateTotalMessages(st),
       obsstateCrashes(st),
       obsstateWsSubs(st)
     );
-    const nextSt = broadcastEvent(st1, tail(pr));
+    const nextSt = broadcastEvent(st1, pr[1]);
     trySendReply(replyTo, ObsIdReply(ref, id));
     return nextSt;
   }
@@ -1255,10 +1255,10 @@ export namespace acr_observer {
       return st;
     } else {
       const nowMs = elapsedMs(obsstateStartNs(st));
-      const id = p2id.get(target);
+      const id = (p2id.get(target) ?? null);
       const procs0 = obsstateProcs(st);
       const hasP = al_bool(procs0.has(id));
-      const oldP = (al_truthy(hasP) ? procs0.get(id) : null);
+      const oldP = (al_truthy(hasP) ? (procs0.get(id) ?? null) : null);
       const pname = ((oldP === null) ? "" : obsprocessName(oldP));
       const wasDead = (al_bool((!(oldP === null))) && al_bool((!(al_eq(obsprocessStatus(oldP), sym("alive"))))));
       const dc1 = (
@@ -1297,12 +1297,12 @@ export namespace acr_observer {
         obsstateSupDeadCount(st),
         obsstateSupDeadQLen(st),
         obsstateMaxDeadSups(st),
-        head(pr),
+        pr[0],
         obsstateTotalMessages(st),
         obsstateCrashes(st),
         obsstateWsSubs(st)
       );
-      const nextSt = broadcastEvent(st1, tail(pr));
+      const nextSt = broadcastEvent(st1, pr[1]);
       trySendReply(replyTo, ObsAck(ref, true));
       return nextSt;
     }
@@ -1317,13 +1317,13 @@ export namespace acr_observer {
       trySendReply(replyTo, ObsAck(ref, null));
       return st;
     } else {
-      const id = p2id.get(target);
+      const id = (p2id.get(target) ?? null);
       const procs0 = obsstateProcs(st);
       if ((!procs0.has(id))) {
         trySendReply(replyTo, ObsAck(ref, null));
         return st;
       } else {
-        const p = procs0.get(id);
+        const p = (procs0.get(id) ?? null);
         const delta = ((msgDelta < 0n) ? 0n : msgDelta);
         const lat = ((latencyUs < 0n) ? 0n : latencyUs);
         const p2 = makeObsprocess(
@@ -1355,8 +1355,8 @@ export namespace acr_observer {
   function handleRecordEvent(st: ObsState, replyTo: Pid<ObsReply>, ref: bigint, kind: string, pidId: bigint, name: string, detail: string, latencyUs: bigint): ObsState {
     const nowMs = elapsedMs(obsstateStartNs(st));
     const pr = ringPush(obsstateRing(st), nowMs, kind, pidId, name, detail, latencyUs);
-    const nextSt = broadcastEvent(obsstateWithRing(st, head(pr)), tail(pr));
-    trySendReply(replyTo, ObsIdReply(ref, obseventSeq(tail(pr))));
+    const nextSt = broadcastEvent(obsstateWithRing(st, pr[0]), pr[1]);
+    trySendReply(replyTo, ObsIdReply(ref, obseventSeq(pr[1])));
     return nextSt;
   }
 
@@ -1368,9 +1368,9 @@ export namespace acr_observer {
     const sp2id = obsstateSupPidToId(st);
     const sups0 = obsstateSups(st);
     const existing = al_bool(sp2id.has(supPid));
-    const sid = (al_truthy(existing) ? sp2id.get(supPid) : obsstateNextSupId(st));
+    const sid = (al_truthy(existing) ? (sp2id.get(supPid) ?? null) : obsstateNextSupId(st));
     const nextSid = (al_truthy(existing) ? obsstateNextSupId(st) : al_wrap((sid + 1n)));
-    const oldSn = ((al_truthy(existing) && sups0.has(sid)) ? sups0.get(sid) : null);
+    const oldSn = ((al_truthy(existing) && sups0.has(sid)) ? (sups0.get(sid) ?? null) : null);
     const wasDead = (al_bool((!(oldSn === null))) && al_equal(obssupnodeHealth(oldSn), "dead"));
     const node = makeObssupnode(
       sid,
@@ -1410,12 +1410,12 @@ export namespace acr_observer {
       obsstateSupDeadCount(st),
       obsstateSupDeadQLen(st),
       obsstateMaxDeadSups(st),
-      head(pr),
+      pr[0],
       obsstateTotalMessages(st),
       obsstateCrashes(st),
       obsstateWsSubs(st)
     );
-    const nextSt = broadcastEvent(st1, tail(pr));
+    const nextSt = broadcastEvent(st1, pr[1]);
     trySendReply(replyTo, ObsIdReply(ref, sid));
     return nextSt;
   }
@@ -1430,10 +1430,10 @@ export namespace acr_observer {
       return st;
     } else {
       const nowMs = elapsedMs(obsstateStartNs(st));
-      const sid = sp2id.get(supPid);
+      const sid = (sp2id.get(supPid) ?? null);
       const sups0 = obsstateSups(st);
       const hasSn = al_bool(sups0.has(sid));
-      const oldSn = (al_truthy(hasSn) ? sups0.get(sid) : null);
+      const oldSn = (al_truthy(hasSn) ? (sups0.get(sid) ?? null) : null);
       const sname = ((oldSn === null) ? "" : obssupnodeName(oldSn));
       const wasDead = (al_bool((!(oldSn === null))) && al_equal(obssupnodeHealth(oldSn), "dead"));
       const sdc1 = (
@@ -1472,12 +1472,12 @@ export namespace acr_observer {
         supdeadqueueCount(sdq),
         supdeadqueueQLen(sdq),
         obsstateMaxDeadSups(st),
-        head(pr),
+        pr[0],
         obsstateTotalMessages(st),
         obsstateCrashes(st),
         obsstateWsSubs(st)
       );
-      const nextSt = broadcastEvent(st1, tail(pr));
+      const nextSt = broadcastEvent(st1, pr[1]);
       trySendReply(replyTo, ObsAck(ref, true));
       return nextSt;
     }
@@ -1493,11 +1493,11 @@ export namespace acr_observer {
       return st;
     } else {
       const nowMs = elapsedMs(obsstateStartNs(st));
-      const sn = sups0.get(supId);
+      const sn = (sups0.get(supId) ?? null);
       const sn2 = obssupnodeWithRestarts(sn, al_wrap((obssupnodeRestarts(sn) + 1n)));
       const pr = ringPush(obsstateRing(st), nowMs, "restart", supId, obssupnodeName(sn), detail, 0n);
-      const st1 = obsstateWithRing(obsstateWithSups(st, mapPut(sups0, supId, sn2)), head(pr));
-      const nextSt = broadcastEvent(st1, tail(pr));
+      const st1 = obsstateWithRing(obsstateWithSups(st, mapPut(sups0, supId, sn2)), pr[0]);
+      const nextSt = broadcastEvent(st1, pr[1]);
       trySendReply(replyTo, ObsAck(ref, true));
       return nextSt;
     }
@@ -1517,11 +1517,11 @@ export namespace acr_observer {
       trySendReply(replyTo, ObsKillReply(ref, 404n, "{\"ok\":false,\"error\":\"not_found\"}"));
       return st;
     } else {
-      const p = obsstateProcs(st).get(id);
+      const p = (obsstateProcs(st).get(id) ?? null);
       const target = obsprocessPid(p);
       const parts = parsePidParts(target);
-      const dstNode = head(parts);
-      const dstLocal = tail(parts);
+      const dstNode = parts[0];
+      const dstLocal = parts[1];
       const myNode = obsstateMyNode(st);
       if ((!(al_eq(obsprocessStatus(p), sym("alive"))))) {
         trySendReply(replyTo, ObsKillReply(ref, 409n, "{\"ok\":false,\"error\":\"already_dead\"}"));
@@ -1539,7 +1539,7 @@ export namespace acr_observer {
         const nowMs = elapsedMs(obsstateStartNs(st));
         const _k = sup.exitActor(target, sym("kill"));
         const pr = ringPush(obsstateRing(st), nowMs, "kill", id, obsprocessName(p), "api_kill", 0n);
-        const nextSt = broadcastEvent(obsstateWithRing(st, head(pr)), tail(pr));
+        const nextSt = broadcastEvent(obsstateWithRing(st, pr[0]), pr[1]);
         trySendReply(replyTo, ObsKillReply(
           ref,
           200n,
@@ -1642,8 +1642,8 @@ export namespace acr_observer {
       {
         const p2id = obsstatePidToId(st);
         if (p2id.has(target)) {
-          const id = p2id.get(target);
-          trySendReply(replyTo, ObsProcInfoReply(ref, (obsstateProcs(st).has(id) ? obsstateProcs(st).get(id) : null)));
+          const id = (p2id.get(target) ?? null);
+          trySendReply(replyTo, ObsProcInfoReply(ref, (obsstateProcs(st).has(id) ? (obsstateProcs(st).get(id) ?? null) : null)));
         } else {
           trySendReply(replyTo, ObsProcInfoReply(ref, null));
         }
@@ -1780,7 +1780,7 @@ export namespace acr_observer {
       const sub = __xar_msg.sub;
       const subs0 = obsstateWsSubs(st);
       if (subs0.has(sub)) {
-        const n = subs0.get(sub);
+        const n = (subs0.get(sub) ?? null);
         return obsEngineLoop(obsstateWithWsSubs(st, mapPut(subs0, sub, ((n > 0n) ? al_wrap((n - 1n)) : 0n))));
       } else {
         return obsEngineLoop(st);
@@ -1838,7 +1838,7 @@ export namespace acr_observer {
   function obsEngineEntry(router: Pid<ObsCmd>, startNs: bigint, opts: ObsOpts): string {
     const _trap = sup.trapExit(true);
     const parts = parsePidParts(asTargetPid(self()));
-    const myNode = ((head(parts) >= 0n) ? head(parts) : 0n);
+    const myNode = ((parts[0] >= 0n) ? parts[0] : 0n);
     send(router, ObsEngineUp(self()));
     return obsEngineLoop(makeObsstate(
       startNs,
@@ -2268,7 +2268,10 @@ export namespace acr_observer {
   function httpJsonResp<W>(status: bigint, body: string): ReadonlyMap<string, W> {
     return http.acrHttpResponse(
       status,
-      new Map([["content-type", "application/json; charset=utf-8"], ["cache-control", "no-store"]]),
+      new Map<any, any>([
+        ["content-type", "application/json; charset=utf-8"],
+        ["cache-control", "no-store"]
+      ]),
       body
     );
   }
@@ -2278,7 +2281,7 @@ export namespace acr_observer {
   function httpHtmlResp<W>(status: bigint, body: string): ReadonlyMap<string, W> {
     return http.acrHttpResponse(
       status,
-      new Map([["content-type", "text/html; charset=utf-8"], ["cache-control", "no-store"]]),
+      new Map<any, any>([["content-type", "text/html; charset=utf-8"], ["cache-control", "no-store"]]),
       body
     );
   }
@@ -2288,7 +2291,7 @@ export namespace acr_observer {
   function reqStr<V>(req0: ReadonlyMap<string, V>, k: string): string {
     const req = ((0n === 1n) ? sym("req") : req0);
     if (req.has(k)) {
-      const val = req.get(k);
+      const val = (req.get(k) ?? null);
       if (stringp(val)) {
         return val;
       } else {
@@ -2304,9 +2307,9 @@ export namespace acr_observer {
   function reqHeader<V>(req0: ReadonlyMap<string, V>, hname: string): string {
     const req = ((0n === 1n) ? sym("req") : req0);
     if (req.has(sym(":headers"))) {
-      const hdrs = req.get(sym(":headers"));
+      const hdrs = (req.get(sym(":headers")) ?? null);
       if ((mapp(hdrs) && hdrs.has(hname))) {
-        const val = hdrs.get(hname);
+        const val = (hdrs.get(hname) ?? null);
         if (stringp(val)) {
           return val;
         } else {
@@ -2327,7 +2330,7 @@ export namespace acr_observer {
     return (
       req.has(sym(":headers"))
         ? (() => {
-          const hdrs = req.get(sym(":headers"));
+          const hdrs = (req.get(sym(":headers")) ?? null);
           return (mapp(hdrs) && al_bool(hdrs.has(hname)));
         })()
         : null
@@ -2702,7 +2705,7 @@ export namespace acr_observer {
           ((req) => {
             return obsHttpDispatch(router, opts, activeToken, htmlBody, req);
           }),
-          new Map([[sym(":read-timeout-ms"), obsoptsReadTimeoutMs(opts)]])
+          new Map<any, any>([[sym(":read-timeout-ms"), obsoptsReadTimeoutMs(opts)]])
         );
         if ((httpSrv === null)) {
           const sref = nextRpcRef();

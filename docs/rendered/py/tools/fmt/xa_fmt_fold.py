@@ -790,9 +790,9 @@ def xaf_tparam_name(pn):
         else:
             return None
 
-# Collect value type parameter names from a header list, skipping `!`-prefixed effect variables.
+# Collect value type parameter names from a header list, stopping at `:where` and skipping `!`-prefixed effect variables.
 def xaf_bind_tparams_map(pitems, bmap):
-    if (pitems is None):
+    if ((pitems is None) or al_equal(xaf_sym_low(xaf_item_node(head(pitems))), ":where")):
         return bmap
     else:
         nm = xaf_tparam_name(xaf_item_node(head(pitems)))
@@ -1766,32 +1766,13 @@ def xaf_split_trait_impl_hdr(hn: str, args: list[list[Any]]):
             return ([a0, head(rest), head(tail(rest))], tail(tail(rest)))
         elif (al_equal(hn, "impl") and
             pairp(rest) and
-            al_truthy(xaf_impl_cons_shape_p(xaf_item_node(a0))) and
-            al_truthy((
-                lambda a1_nd:
-                    (
-                        (
-                            (
-                                (
-                                    lambda h1:
-                                        (al_bool((not (h1 is None))) and al_bool((not al_truthy(xaf_defun_head_p(h1)))))
-                                )(xaf_sym_low(xaf_item_node(head(al_at(a1_nd, 1)))))
-                                if pairp(tail(al_at(a1_nd, 1)))
-                                else None
-                            )
-                            if pairp(al_at(a1_nd, 1))
-                            else None
-                        )
-                        if al_eq(al_at(a1_nd, 0), sym("list"))
-                        else None
-                    )
-            )(xaf_item_node(head(rest))))):
+            al_truthy(xaf_t15_pimpl_hdr_p(xaf_item_node(a0), xaf_item_node(head(rest))))):
             return ([a0, head(rest)], tail(rest))
         else:
             return ([a0], rest)
 
-# Name bound by one `trait` or `impl` member: the head of a bodyless method declaration, or the
-# defined name of a `def`/`def-`/`defun`/`defun-local` member (plain or parameterized header).
+# Name bound by one `trait` or `impl` member: the head of a bodyless method declaration, an associated
+# type `(:type Name ...)`, or the defined name of a `def`/`def-`/`defun`/`defun-local` member.
 # local
 def xaf_trait_impl_member_name(nd):
     if (not (al_eq(al_at(nd, 0), sym("list")) and pairp(al_at(nd, 1)))):
@@ -1801,6 +1782,8 @@ def xaf_trait_impl_member_name(nd):
         hn = xaf_sym_low(xaf_item_node(head(xs)))
         if (hn is None):
             return None
+        elif al_equal(hn, ":type"):
+            return xaf_t15_assoc_member_name(nd)
         elif al_truthy(xaf_defun_head_p(hn)):
             if pairp(tail(xs)):
                 return xaf_type_hdr_name(xaf_item_node(head(tail(xs))))
@@ -3018,6 +3001,8 @@ def xaf_xform_type_node(nd, bound, flags):
                     ))
                 else:
                     return (None, nd)
+            elif al_truthy(xaf_t15_record_head_p(hn)):
+                return xaf_t15_xform_record_type(nd, items, bound, flags, src)
             elif ((al_equal(hn, "fn") or al_equal(hn, "function")) and pairp(tail(items))):
                 return xaf_xform_fn_type(nd, items, bound, flags)
             elif al_equal(hn, "quote"):
@@ -3112,6 +3097,8 @@ def xaf_type_has_wrap_p(nd, tmap):
                 al_truthy(xaf_items_have_singleton_type_p(tail(items)))):
                 return True
             elif al_truthy(xaf_is_refinement_type_p(nd, tmap)):
+                return True
+            elif al_truthy(xaf_t15_record_head_p(hn)):
                 return True
             else:
                 return xaf_any_p(tail(items), (lambda it: xaf_type_has_wrap_p(xaf_item_node(it), tmap)))
@@ -3623,7 +3610,9 @@ def xaf_xform_trait_members(items, is_trait, bound, flags, acc, any_chg):
             if (not (xs is None))
             else None
         )
-        if al_truthy(defp):
+        if al_truthy(xaf_t15_assoc_entry_p(nd)):
+            return xaf_xform_trait_members(tail(items), is_trait, bound, flags, cons(it, acc), any_chg)
+        elif al_truthy(defp):
             chg, nd2 = xaf_xform_node(nd, bound, flags)
             it2 = (xaf_item_with_node(it, nd2) if al_truthy(chg) else it)
             return xaf_xform_trait_members(tail(items), is_trait, bound, flags, cons(it2, acc), (any_chg if al_truthy(any_chg) else chg))
@@ -3647,7 +3636,11 @@ def xaf_xform_trait_impl_form(nd, hn, items, bound, flags):
         pairp(tail(hdr)) and
         al_eq(al_at(h0, 0), sym("list")) and
         pairp(al_at(h0, 1))) else bound))
-    chg, ms = xaf_xform_trait_members(members, al_equal(hn, "trait"), b0, flags, None, None)
+    chg, ms = xaf_xform_trait_members(members, al_equal(hn, "trait"), b0, (
+    xaf_t15_flags_no_fold(flags)
+    if al_truthy(xaf_t15_no_fold_trait_impl_p(hn, hdr, members))
+    else flags
+), None, None)
     return xaf_ret_list_if(chg, cons(head(items), xaf_append(hdr, ms)), al_at(nd, 2), nd)
 
 # Top-level CST node transformer; folds discovered templates in preorder before descending.
@@ -3740,17 +3733,22 @@ def xaf_xform_defun_form(nd, items, bound, flags):
         else bound
     )
     b2 = xaf_bind_param_spec(p_nd, b1)
+    wchg, hdr_nd2 = xaf_t15_xform_where_hdr(hdr_nd, bound)
     pchg, p_nd2 = xaf_xform_typed_binders_node(p_nd, b1, flags)
     hdr, rest1 = xaf_skip_defun_header(tail(tail(tail(items))))
     hchg, hdr2 = xaf_xform_ret_hdr(hdr, b1, flags)
     ctrs, body = xaf_skip_defun_contracts(rest1, None)
     bchg, body2 = xaf_xform_items(body, b2, flags)
     return xaf_ret_list_if(
-        (pchg if al_truthy(pchg) else (hchg if al_truthy(hchg) else bchg)),
+        (
+            wchg
+            if al_truthy(wchg)
+            else (pchg if al_truthy(pchg) else (hchg if al_truthy(hchg) else bchg))
+        ),
         cons(
             head(items),
             cons(
-                head(tail(items)),
+                (xaf_item_with_node(head(tail(items)), hdr_nd2) if al_truthy(wchg) else head(tail(items))),
                 cons(
                     (xaf_item_with_node(p_it, p_nd2) if al_truthy(pchg) else p_it),
                     xaf_append(xaf_tag_t12_ret_hdr(hdr2, b1.get("__xaf_types__")), xaf_append(ctrs, body2))

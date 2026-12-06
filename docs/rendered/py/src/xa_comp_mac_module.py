@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 166 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 170 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -217,8 +217,35 @@ def xa_mod_rw_hdr_tcons(ps, env, acc):
         return reverse(acc)
     elif (not pairp(ps)):
         return xa_rev_prepend(acc, ps)
+    elif al_truthy(xa_trmp_kw_p(head(ps))):
+        return xa_rev_prepend(
+            acc,
+            cons(
+                head(ps),
+                xa_mod_rw_where_cons(tail(ps), xa_mod_pimpl_tp_set(reverse(acc), xa_nth_safe(11, env)), env, None)
+            )
+        )
     else:
         return xa_mod_rw_hdr_tcons(tail(ps), env, cons(xa_mod_rw_hdr_tcon(head(ps), env), acc))
+
+# Resolves the Wave-T15 `:where` constraints of a generic header in the module's scope: each trait name, and
+# the associated type names and types of their arguments, with the header's own type parameters `tpset` kept.
+def xa_mod_rw_where_cons(cs, tpset, env, acc):
+    if (pairp(cs) is None):
+        return reverse(acc)
+    else:
+        c = head(cs)
+        return xa_mod_rw_where_cons(tail(cs), tpset, env, cons(
+            (cons(head(c), xa_mod_rw_type_all(tail(c), tpset, env, None)) if al_truthy(xa_trmp_eq_con_p(c)) else (cons(xa_mod_rw_sym(head(c), None, None, env), xa_mod_rw_type_all(tail(c), tpset, env, None)) if (pairp(c) and al_truthy(xa_proper_list_p(c)) and symbolp(head(c)) and (not (head(c) is None))) else c)),
+            acc
+        ))
+
+# Qualifies every type of a list in the module's scope.
+def xa_mod_rw_type_all(ts, tpset, env, acc):
+    if (pairp(ts) is None):
+        return reverse(acc)
+    else:
+        return xa_mod_rw_type_all(tail(ts), tpset, env, cons(xa_mod_rw_type(head(ts), tpset, env), acc))
 
 # Resolves the trait constraints of a definition header before it is qualified.
 def xa_mod_rw_def_hdr_cons(hdr, env):
@@ -468,6 +495,8 @@ def xa_mod_rw_trait_methods(ms, curmod, tpset, env, tdisp, acc):
         return reverse(acc)
     elif (al_truthy(xa_tr_super_kw_p(head(ms))) and pairp(tail(ms))):
         return xa_mod_rw_trait_methods(tail(tail(ms)), curmod, tpset, env, tdisp, cons(xa_mod_rw_super_spec(nth(1, ms), env), cons(head(ms), acc)))
+    elif al_truthy(xa_trmp_assoc_entry_p(head(ms))):
+        return xa_mod_rw_trait_methods(tail(ms), curmod, tpset, env, tdisp, cons(xa_mod_rw_assoc_decl(head(ms), curmod, env, tdisp), acc))
     else:
         return xa_mod_rw_trait_methods(tail(ms), curmod, tpset, env, tdisp, cons(xa_mod_rw_trait_method(head(ms), curmod, tpset, env, tdisp), acc))
 
@@ -531,7 +560,7 @@ def xa_mod_rw_impl_method(d, curmod, env, tdisp):
                         pairp(tail(d)) and
                         (symbolp(nth(1, d)) and (al_bool((not (nth(1, d) is None))) and pairp(tail(tail(d)))))
                     )
-                    if al_truthy(xa_str_in(string_downcase(str(head(d))), "def", "defun"))
+                    if al_truthy(xa_str_in(string_downcase(str(head(d))), "def", "defun", "def-", "defun-local"))
                     else None
                 )
                 if al_truthy(xa_proper_list_p(d))
@@ -562,7 +591,46 @@ def xa_mod_rw_impl_methods(ds, curmod, env, tdisp, acc):
     if (pairp(ds) is None):
         return reverse(acc)
     else:
-        return xa_mod_rw_impl_methods(tail(ds), curmod, env, tdisp, cons(xa_mod_rw_impl_method(head(ds), curmod, env, tdisp), acc))
+        return xa_mod_rw_impl_methods(tail(ds), curmod, env, tdisp, cons(
+            (
+                xa_mod_rw_assoc_bind(head(ds), env)
+                if al_truthy(xa_trmp_assoc_entry_p(head(ds)))
+                else xa_mod_rw_impl_method(head(ds), curmod, env, tdisp)
+            ),
+            acc
+        ))
+
+# Qualifies a trait's `(:type Name Bound ...)` entry inside a module: the name becomes the member `m/Name` (the
+# spelling the module's type scope resolves `Name` to) and each bound resolves as a trait.
+def xa_mod_rw_assoc_decl(e, curmod, env, tdisp):
+    if (al_truthy(xa_proper_list_p(e)) and
+        pairp(tail(e)) and
+        symbolp(nth(1, e)) and
+        (not (nth(1, e) is None))):
+        return cons(
+            head(e),
+            cons(
+                xa_mod_rw_method_name(nth(1, e), curmod, tdisp),
+                xa_mod_rw_hdr_tnames(tail(tail(e)), env, None)
+            )
+        )
+    else:
+        return e
+
+# Qualifies an impl's `(:type Name T)` binding: the name resolves as a type-scope member, `T` as a type (the
+# impl's own type parameters are already in the environment's type-parameter scope).
+def xa_mod_rw_assoc_bind(e, env):
+    if (al_truthy(xa_proper_list_p(e)) and
+        al_equal(xa_list_len(e), 3) and
+        symbolp(nth(1, e)) and
+        (not (nth(1, e) is None))):
+        return [
+            head(e),
+            xa_mod_rw_sym(nth(1, e), xa_nth_safe(11, env), True, env),
+            xa_mod_rw_type(nth(2, e), xa_nth_safe(11, env), env)
+        ]
+    else:
+        return e
 
 # Qualifies an `(impl ...)` declaration, concrete or parameterized. The two spellings are told apart by the
 # one shared predicate Pass A uses (`xa-tr-pimpl-form-p`), so module flattening and trait lowering can never
@@ -586,15 +654,14 @@ def xa_mod_rw_cimpl_form(f, env):
             pairp(hdr) and
             al_truthy(xa_proper_list_p(hdr)) and
             symbolp(head(hdr)) and
-            pairp(tail(hdr)) and
-            (tail(tail(hdr)) is None))
+            pairp(tail(hdr)))
         else raise_err("Impl error: expected (impl (Trait Type) (def method ((x T) ...) -> R body) ...)")
     )
     tdisp = string_downcase(str(head(hdr)))
     ntr = xa_mod_rw_sym(head(hdr), None, None, env)
-    nty = xa_mod_rw_type(nth(1, hdr), None, env)
+    ntys = xa_mod_rw_type_all(tail(hdr), None, env, None)
     nds = xa_mod_rw_impl_methods(tail(tail(f)), curmod, env, tdisp, None)
-    return cons(head(f), cons([ntr, nty], nds))
+    return cons(head(f), cons(cons(ntr, ntys), nds))
 
 # Qualifies a parameterized `(impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)` declaration, the
 # bare `(impl (a) ...)` spelling of an unconstrained parameter included. The impl's own type parameters are
@@ -611,8 +678,7 @@ def xa_mod_rw_pimpl_form(f, env):
             al_truthy(xa_proper_list_p(tpsraw)) and
             al_truthy(xa_proper_list_p(hdr)) and
             symbolp(head(hdr)) and
-            pairp(tail(hdr)) and
-            (tail(tail(hdr)) is None))
+            pairp(tail(hdr)))
         else raise_err("Impl error: expected (impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)")
     )
     tpset = xa_mod_pimpl_tp_set(tpsraw, xa_nth_safe(11, env))
@@ -620,9 +686,9 @@ def xa_mod_rw_pimpl_form(f, env):
     tdisp = string_downcase(str(head(hdr)))
     ntps = xa_mod_rw_pimpl_tps(tpsraw, env, None)
     ntr = xa_mod_rw_sym(head(hdr), None, None, env)
-    nty = xa_mod_rw_type(nth(1, hdr), tpset, env1)
+    ntys = xa_mod_rw_type_all(tail(hdr), tpset, env1, None)
     nds = xa_mod_rw_impl_methods(tail(tail(tail(f))), curmod, env1, tdisp, None)
-    return cons(head(f), cons(ntps, cons([ntr, nty], nds)))
+    return cons(head(f), cons(ntps, cons(cons(ntr, ntys), nds)))
 
 # Collects the type-parameter names a parameterized impl declares, the bare `a` and the constrained
 # `(a Trait ...)` spellings alike, onto the enclosing type-parameter scope.
@@ -2197,6 +2263,8 @@ def xa_ta_collect_aliases(forms, sdmap, tamap, order):
                 _effok = xa_validate_tdecl_effs([tgt], xa_hdr_effparams_only(tps, None))
                 if (al_equal(al_len(tname), 0) or al_equal(al_at(tname, 0), 33)):
                     raise RuntimeError(("Type error: invalid type alias name " + tname))
+                elif al_equal(al_at(tname, 0), 32):
+                    return xa_rec_chk_decl_name(tname)
                 elif al_truthy(xa_builtin_type_name_p(tname)):
                     raise RuntimeError(("Type error: cannot redefine builtin type " + tname))
                 elif (not (xa_sb_has_p(tname, tamap) is None)):
@@ -2957,9 +3025,9 @@ def xa_expand_macros_pre_b(forms00, nodelim):
     forms0 = xa_ref_desugar(forms00)
     _pre = xa_mod_chk_privs_pre(forms0)
     need = xa_tr_needs_p(forms0)
-    pa = (xa_tr_pass_a(forms0, None) if al_truthy(need) else None)
+    pa = (xa_tr_pass_a(forms0, xa_trat_refined_seed(forms00)) if al_truthy(need) else None)
     forms = xa_expand_type_aliases_lim((head(pa) if al_truthy(need) else forms0), None, nodelim)
-    stbl0 = xa_mac_collect_structs(forms, None)
+    stbl0 = xa_trat_mac_assoc_map(pa, xa_mac_collect_structs(forms, None))
     stbl = (xa_avl_put("__sbx_nodelim", nodelim, stbl0) if (nodelim > 0) else stbl0)
     res0 = xa_mac_expand_top_loop(forms, stbl, cons(1, cons(sym("lazy"), forms)), None)
     return [res0, pa, stbl]

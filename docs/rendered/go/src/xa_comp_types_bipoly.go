@@ -114,12 +114,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 
 // Polymorphic type inference and checking for built-in length, list, pair, and map primitives (`vec-len`, `len`,
 // `list`, `cons`, `car`/`cdr`/`cadr`/`cddr`, `nth`/`elt`, `reverse`, `append`, `make-map`/`map-*`); returns `nil` if unhandled.
@@ -3364,6 +3388,7 @@ func xaGtypBindMvletSlots(vars any, ts any, env any, state any, dyn any) any {
 			if ((declt == nil) || alEqual(st, "__err__")) {
 				return xaGtypBindMvletSlots(alTail(vars), rts, xaGtypEnvPut(nm, declt, env), state, dyn)
 			} else {
+				_bc := xaGtrecChkBinderCast(st, declt, alHead(dyn), "bind binder")
 				ur := xaGtypUnifyOne(st, declt, dyn)
 				if alTruthy(alHead(ur)) {
 					dyn1 := alTail(ur)
@@ -3408,6 +3433,7 @@ func xaGtypBindMvletAny(vars any, prod any, env any, state any, dyn any) any {
 			rawt := nth(1, v)
 			_v := xaGtypValidateBinderType(rawt, state)
 			declt := xaGtypRawEval(rawt, alVecRef(state, 7), st0, nil)
+			_rc := func() any { if alEqual(prod, "__err__") { return true }; return xaGtrecChkBinderCast(nil, declt, alHead(dyn), "bind binder") }()
 			_c := func() any { if ((!(alEqual(prod, "__err__"))) && alTruthy(xaGtypEffCastBadP(declt, alHead(dyn)))) { return func() any { panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": bind/mv-let binder ", alCat(nm, alCat(" expected ", alCat(xaGtypFmtEval(declt, alHead(dyn), nil), ", got any"))))))) }() }; return true }()
 			return xaGtypBindMvletAny(alTail(vars), prod, xaGtypEnvPut(nm, declt, env), state, dyn)
 		} else {

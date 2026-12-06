@@ -287,7 +287,7 @@ xa_air_proper_list_p(Xs) ->
 %% Normalizes a non-empty symbol or string into an AIR identifier string (downcasing strings).
 xa_air_ident_str(X) ->
     case is_atom(X) of
-        true -> S = symbol_to_string(X),
+        true -> S = al_str(X),
         case (al_len(S) > 0) of
             true -> S;
             false -> nil
@@ -4183,12 +4183,12 @@ xa_air_l_ident_bkey(Kind, Payload) ->
     case (Kind =:= "vec") of
         true -> case al_truthy(xa_air_l_small_sexp_p(Payload, nil, 128)) of
             true -> ("QV:" ++ xa_std_format_sexp(Payload));
-            false -> ("QVL:" ++ number_to_string(al_len(Payload)))
+            false -> ("QVL:" ++ al_str(al_len(Payload)))
         end;
         false -> case al_truthy(xa_air_l_small_sexp_p(Payload, nil, 128)) of
             true -> ("QP:" ++ xa_std_format_sexp(Payload));
             false -> case is_atom(al_car(Payload)) of
-                true -> ("QPL:S:" ++ symbol_to_string(al_car(Payload)));
+                true -> ("QPL:S:" ++ al_str(al_car(Payload)));
                 false -> "QPL:"
             end
         end
@@ -4205,7 +4205,7 @@ xa_air_l_ident_data(Pfx, Kind, Src, Payload, St) ->
         true -> al_cons(Hit, St);
         false ->
             Did = xa_air_l_st_dataid(St),
-            Lbl = (Pfx ++ number_to_string(Did)),
+            Lbl = (Pfx ++ al_str(Did)),
             Ntbl = al_put(Tbl, Bkey, al_cons(al_cons(Src, Lbl), Ents)),
             Ndata = al_cons([Lbl, Kind, Payload], xa_air_l_st_datarev(St)),
             St1 = xa_air_l_st_set_data(St, Ntbl, Ndata, al_wrap((Did + 1))),

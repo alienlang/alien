@@ -253,8 +253,8 @@ function xatPhase1Finish(t0, evalBin, parLp, oute) {
 /** @caps (!io !fs !exec) */
 function xatRunPhase1(cfg, td) {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
-  const evalBin = cfg.get("eval");
+  const comp = (cfg.get("compiler") ?? null);
+  const evalBin = (cfg.get("eval") ?? null);
   const irErr = xatRunIrOpcodes(comp, td);
   if ((!(irErr === null))) {
     return [irErr, ""];
@@ -279,9 +279,9 @@ function xatRunPhase1(cfg, td) {
 /** @caps (!io !fs-ro !fs-rw !exec) */
 function xatRunPhase2(cfg, td) {
   const t0 = sysTimeNs();
-  const dir = cfg.get("dir");
+  const dir = (cfg.get("dir") ?? null);
   const parentDir = xatDirname(dir);
-  const comp = cfg.get("compiler");
+  const comp = (cfg.get("compiler") ?? null);
   const allPath = xatPathJoin(dir, "xa_compiler_all.aln");
   const s3Raw = xatPathJoin(td, "xa_s3_raw");
   const s3Hex = xatPathJoin(td, "xa_s3_hex");
@@ -412,9 +412,9 @@ function xatExtractH2Prose(jsonPath) {
 /** @caps (!io !fs !exec) */
 function xatRunPhase3(cfg, td, parityExp) {
   const t0 = sysTimeNs();
-  const dir = cfg.get("dir");
+  const dir = (cfg.get("dir") ?? null);
   const parentDir = xatDirname(dir);
-  const comp = cfg.get("compiler");
+  const comp = (cfg.get("compiler") ?? null);
   const v2Lp = xatPathJoin(parentDir, "self_hosted_v2.aln");
   const compEn = xatPathJoin(parentDir, "composer.en");
   if ((!(al_truthy(xatStatExists(v2Lp)) && al_truthy(xatStatExists(compEn))))) {
@@ -1002,8 +1002,8 @@ function xatRunPhase4Part5(cliBin, comp, td) {
 /** @caps (!io !fs !exec) */
 function xatRunPhase4(cfg, td) {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
-  const evalBin = cfg.get("eval");
+  const comp = (cfg.get("compiler") ?? null);
+  const evalBin = (cfg.get("eval") ?? null);
   return al_or(
     xatFirstErr(
       [
@@ -1011,7 +1011,7 @@ function xatRunPhase4(cfg, td) {
         xatRunPhase4Part2(comp, td),
         xatRunPhase4Part3(comp, td),
         xatRunPhase4Part4(comp, td),
-        xatRunPhase4Part5(cfg.get("cli"), comp, td)
+        xatRunPhase4Part5((cfg.get("cli") ?? null), comp, td)
       ]
     ),
     () => xatPass(
@@ -2429,8 +2429,8 @@ function xatCheckP5JitCallback(dir) {
 /** @caps (!io !fs !exec !actors) */
 function xatRunPhase5(cfg, td) {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
-  const evalBin = cfg.get("eval");
+  const comp = (cfg.get("compiler") ?? null);
+  const evalBin = (cfg.get("eval") ?? null);
   return al_or(
     xatFirstErr(
       [
@@ -2444,7 +2444,7 @@ function xatRunPhase5(cfg, td) {
         ]),
         xatRunPhase5Tools(comp, td),
         xatRunPhase5ActorsTcp(comp, evalBin, td),
-        xatCheckP5JitCallback(cfg.get("dir")),
+        xatCheckP5JitCallback((cfg.get("dir") ?? null)),
         xatSecNetRun(comp, evalBin, td)
       ]
     ),
@@ -2865,20 +2865,20 @@ function xatVerifyCliBin(cliBin, comp, td) {
 /** @caps (!io !fs !exec) */
 function xatRunPhase6(cfg, td) {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
+  const comp = (cfg.get("compiler") ?? null);
   return al_or(
     xatVerifyOsBuiltins(td),
     () => xatBindErr(
       eEv(sEv),
-      xatVerifyEvalBin(cfg.get("eval"), td),
+      xatVerifyEvalBin((cfg.get("eval") ?? null), td),
       xatBindErr(
         eLk(sLk),
-        xatVerifyLinkerBin(cfg.get("linker"), comp, td),
+        xatVerifyLinkerBin((cfg.get("linker") ?? null), comp, td),
         xatBindErr(
           eCl(sCl),
-          xatVerifyCliBin(cfg.get("cli"), comp, td),
+          xatVerifyCliBin((cfg.get("cli") ?? null), comp, td),
           al_or(
-            xatVerifyLinkerXmod(cfg.get("linker"), comp, td),
+            xatVerifyLinkerXmod((cfg.get("linker") ?? null), comp, td),
             () => xatPass(
               t0,
               "Phase 6",
@@ -3084,7 +3084,7 @@ function xatCheckP7Calls(bp, calls) {
 /** @caps (!io !fs !exec) */
 function xatRunPhase7(cfg, td) {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
+  const comp = (cfg.get("compiler") ?? null);
   const lp = xatPutFile(td, "p7_v2.aln", xatP7V2Src());
   const bp = xatPathJoin(td, "p7_v2_elf");
   return al_or(
@@ -3275,8 +3275,8 @@ function xatVerifyCliO2(cliBin, comp, lp, bpCli, expOut) {
 /** @caps (!io !fs !exec) */
 function xatRunPhase8(cfg, td) {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
-  const cliBin = cfg.get("cli");
+  const comp = (cfg.get("compiler") ?? null);
+  const cliBin = (cfg.get("cli") ?? null);
   const lp = xatPutFile(td, "p8_o2.aln", xatP8O2Src());
   const bp1 = xatPathJoin(td, "p8_o1_elf");
   const bp2 = xatPathJoin(td, "p8_o2_elf");

@@ -588,7 +588,7 @@ export function xaBeA64EmitArenaExit(dsts: unknown, args: unknown, ipos: unknown
  */
 export function xaBeA64EmitCatchEnter(args: unknown, blkLblMap: unknown, bmap: unknown, st: unknown): unknown {
   const bref = head(args);
-  const hbid = bmap.get(xaAirVOpArg1(bref));
+  const hbid = (bmap.get(xaAirVOpArg1(bref)) ?? null);
   const hlbl = xaBeA64BlockLabel(blkLblMap, hbid);
   const lzR = xaBeA64NewLbl(".Lctz_", st);
   const lzer = head(lzR);
@@ -2875,7 +2875,7 @@ function xaBeA64LowerInstOpG2(ins: unknown, ipos: unknown, ctx: unknown, st: unk
         return xaBeA64StoreGpr(d0Xloc, rD, __th_3);
       } else if (al_equal(opstr, "l.alloca")) {
         const dname = al_str(xaAirVDstName(d0));
-        const aoff = xaBeA64FrAllocaMap(fr).get(dname);
+        const aoff = (xaBeA64FrAllocaMap(fr).get(dname) ?? null);
         if ((aoff === null)) {
           throw new Error(("Missing A64 alloca frame slot for: " + dname));
         } else {

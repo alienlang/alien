@@ -33,6 +33,8 @@ xa_raw_type_has_param_loop(Stk) ->
                     (Hs =:= "tuple") orelse
                     (Hs =:= "pid") orelse
                     (Hs =:= "or") orelse
+                    (Hs =:= "record") orelse
+                    (Hs =:= "!record") orelse
                     al_truthy(xa_vecn_packed_head_p(Hs)) orelse
                     (Hs =:= "future")) of
                     true -> true;
@@ -264,18 +266,21 @@ xa_scan_pre_has_typed_p(Stk) ->
                             Hn = xa_bi_name(al_str(Hd)),
                             case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
                                 true -> xa_scan_pre_has_typed_p(Rem);
-                                false -> case ((Hn =:= "lambda") andalso (is_list(Args) andalso Args =/= [])) of
-                                    true -> Lh = xa_parse_lambda_hdr(Args),
-                                    case (al_truthy(xa_pure_typed_binder_p(al_nth(0, Lh))) orelse al_truthy(al_nth(2, Lh))) of
-                                        true -> true;
-                                        false -> xa_scan_pre_has_typed_p(xa_rev_prepend(al_nth(4, Lh), Rem))
-                                    end;
-                                    false -> case ((Hn =:= "mv-let") andalso (is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                        true -> case al_truthy(xa_pure_typed_binder_p(al_car(Args))) of
+                                false -> case al_truthy(xa_rec_kw_put_p(Hn, Args)) of
+                                    true -> true;
+                                    false -> case ((Hn =:= "lambda") andalso (is_list(Args) andalso Args =/= [])) of
+                                        true -> Lh = xa_parse_lambda_hdr(Args),
+                                        case (al_truthy(xa_pure_typed_binder_p(al_nth(0, Lh))) orelse al_truthy(al_nth(2, Lh))) of
                                             true -> true;
-                                            false -> xa_scan_pre_has_typed_p(al_cons(al_nth(1, Args), xa_rev_prepend(al_cdr(al_cdr(Args)), Rem)))
+                                            false -> xa_scan_pre_has_typed_p(xa_rev_prepend(al_nth(4, Lh), Rem))
                                         end;
-                                        false -> xa_scan_pre_has_typed_p(xa_rev_prepend(Args, Rem))
+                                        false -> case ((Hn =:= "mv-let") andalso (is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                            true -> case al_truthy(xa_pure_typed_binder_p(al_car(Args))) of
+                                                true -> true;
+                                                false -> xa_scan_pre_has_typed_p(al_cons(al_nth(1, Args), xa_rev_prepend(al_cdr(al_cdr(Args)), Rem)))
+                                            end;
+                                            false -> xa_scan_pre_has_typed_p(xa_rev_prepend(Args, Rem))
+                                        end
                                     end
                                 end
                             end
@@ -317,20 +322,14 @@ xa_scan_pre_ho_loop(Stk, Best) ->
                             Hn = xa_bi_name(al_str(Hd)),
                             case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
                                 true -> xa_scan_pre_ho_loop(Rem, Best);
-                                false -> case (Hn =:= "xa-try") of
-                                    true -> case al_truthy(xa_scan_pre_has_typed_p(Args)) of
-                                        true -> 3;
-                                        false -> xa_scan_pre_ho_loop(Rem, Best)
-                                    end;
-                                    false -> case ((Hn =:= "funcall") orelse (Hn =:= "pfold") orelse (Hn =:= "pmap") orelse (Hn =:= "pmap-vec")) of
-                                        true -> xa_scan_pre_ho_loop(
-                                            xa_scan_pre_push_lex(Args, Lex, Rem),
-                                            case (Best < 2) of
-                                                true -> 2;
-                                                false -> Best
-                                            end
-                                        );
-                                        false -> case (not al_null(xa_sb_has_p(al_str(Hd), Lex))) of
+                                false -> case al_truthy(xa_rec_kw_put_p(Hn, Args)) of
+                                    true -> 3;
+                                    false -> case (Hn =:= "xa-try") of
+                                        true -> case al_truthy(xa_scan_pre_has_typed_p(Args)) of
+                                            true -> 3;
+                                            false -> xa_scan_pre_ho_loop(Rem, Best)
+                                        end;
+                                        false -> case ((Hn =:= "funcall") orelse (Hn =:= "pfold") orelse (Hn =:= "pmap") orelse (Hn =:= "pmap-vec")) of
                                             true -> xa_scan_pre_ho_loop(
                                                 xa_scan_pre_push_lex(Args, Lex, Rem),
                                                 case (Best < 2) of
@@ -338,81 +337,90 @@ xa_scan_pre_ho_loop(Stk, Best) ->
                                                     false -> Best
                                                 end
                                             );
-                                            false -> case (Hn =:= "lambda") of
-                                                true -> case (is_list(Args) andalso Args =/= []) of
-                                                    true ->
-                                                        Lh = xa_parse_lambda_hdr(Args),
-                                                        case (al_truthy(xa_pure_typed_binder_p(al_nth(0, Lh))) orelse al_truthy(al_nth(2, Lh))) of
-                                                            true -> 3;
-                                                            false ->
-                                                                Nlex = xa_scan_pre_add_syms(al_nth(1, Lh), Lex),
-                                                                xa_scan_pre_ho_loop(
-                                                                    xa_scan_pre_push_lex(al_nth(4, Lh), Nlex, Rem),
-                                                                    case (Best < 1) of
-                                                                        true -> 1;
-                                                                        false -> Best
-                                                                    end
-                                                                )
-                                                        end;
-                                                    false ->
-                                                        xa_scan_pre_ho_loop(
-                                                            Rem,
-                                                            case (Best < 1) of
-                                                                true -> 1;
-                                                                false -> Best
-                                                            end
-                                                        )
-                                                end;
-                                                false -> case ((Hn =:= "let") orelse (Hn =:= "let*")) of
-                                                    true -> case al_null((is_list(Args) andalso Args =/= [])) of
-                                                        true -> xa_scan_pre_ho_loop(Rem, Best);
-                                                        false -> xa_scan_pre_ho_let(al_car(Args), (Hn =:= "let*"), Lex, Lex, al_cdr(Args), Rem, Best)
-                                                    end;
-                                                    false -> case (Hn =:= "mv-let") of
-                                                        true -> case (al_null((is_list(Args) andalso Args =/= [])) orelse al_null(al_pairp(al_cdr(Args)))) of
-                                                            true -> xa_scan_pre_ho_loop(Rem, Best);
-                                                            false -> case al_truthy(xa_pure_typed_binder_p(al_car(Args))) of
+                                            false -> case (not al_null(xa_sb_has_p(al_str(Hd), Lex))) of
+                                                true -> xa_scan_pre_ho_loop(
+                                                    xa_scan_pre_push_lex(Args, Lex, Rem),
+                                                    case (Best < 2) of
+                                                        true -> 2;
+                                                        false -> Best
+                                                    end
+                                                );
+                                                false -> case (Hn =:= "lambda") of
+                                                    true -> case (is_list(Args) andalso Args =/= []) of
+                                                        true ->
+                                                            Lh = xa_parse_lambda_hdr(Args),
+                                                            case (al_truthy(xa_pure_typed_binder_p(al_nth(0, Lh))) orelse al_truthy(al_nth(2, Lh))) of
                                                                 true -> 3;
-                                                                false -> Nlex_1 = xa_scan_pre_add_syms(al_car(Args), Lex),
-                                                                xa_scan_pre_ho_loop(
-                                                                    al_cons(al_cons(al_nth(1, Args), Lex), xa_scan_pre_push_lex(al_cdr(al_cdr(Args)), Nlex_1, Rem)),
-                                                                    Best
-                                                                )
-                                                            end
-                                                        end;
-                                                        false -> case (Hn =:= "case") of
-                                                            true -> case al_null((is_list(Args) andalso Args =/= [])) of
-                                                                true -> xa_scan_pre_ho_loop(Rem, Best);
                                                                 false ->
+                                                                    Nlex = xa_scan_pre_add_syms(al_nth(1, Lh), Lex),
                                                                     xa_scan_pre_ho_loop(
-                                                                        al_cons(al_cons(al_car(Args), Lex), xa_scan_pre_push_case(al_cdr(Args), Lex, Rem)),
-                                                                        Best
-                                                                    )
-                                                            end;
-                                                            false -> case (Hn =:= "cond") of
-                                                                true -> xa_scan_pre_ho_loop(xa_scan_pre_push_cond(Args, Lex, Rem), Best);
-                                                                false -> case ((Hn =:= "if") andalso
-                                                                    (is_list(Args) andalso Args =/= []) andalso
-                                                                    al_pairp(al_cdr(Args)) andalso
-                                                                    al_null(al_cdr(al_cdr(Args)))) of
-                                                                    true -> xa_scan_pre_ho_loop(
-                                                                        xa_scan_pre_push_lex(Args, Lex, Rem),
+                                                                        xa_scan_pre_push_lex(al_nth(4, Lh), Nlex, Rem),
                                                                         case (Best < 1) of
                                                                             true -> 1;
                                                                             false -> Best
                                                                         end
-                                                                    );
-                                                                    false -> case (Hn =:= "__xa_uniq") of
-                                                                        true -> case al_pairp(al_cdr(Args)) of
-                                                                            true -> xa_scan_pre_ho_loop(al_cons(al_cons(al_nth(1, Args), Lex), Rem), Best);
-                                                                            false -> xa_scan_pre_ho_loop(Rem, Best)
-                                                                        end;
-                                                                        false -> case (Hn =:= "__xa_setq") of
+                                                                    )
+                                                            end;
+                                                        false ->
+                                                            xa_scan_pre_ho_loop(
+                                                                Rem,
+                                                                case (Best < 1) of
+                                                                    true -> 1;
+                                                                    false -> Best
+                                                                end
+                                                            )
+                                                    end;
+                                                    false -> case ((Hn =:= "let") orelse (Hn =:= "let*")) of
+                                                        true -> case al_null((is_list(Args) andalso Args =/= [])) of
+                                                            true -> xa_scan_pre_ho_loop(Rem, Best);
+                                                            false -> xa_scan_pre_ho_let(al_car(Args), (Hn =:= "let*"), Lex, Lex, al_cdr(Args), Rem, Best)
+                                                        end;
+                                                        false -> case (Hn =:= "mv-let") of
+                                                            true -> case (al_null((is_list(Args) andalso Args =/= [])) orelse al_null(al_pairp(al_cdr(Args)))) of
+                                                                true -> xa_scan_pre_ho_loop(Rem, Best);
+                                                                false -> case al_truthy(xa_pure_typed_binder_p(al_car(Args))) of
+                                                                    true -> 3;
+                                                                    false -> Nlex_1 = xa_scan_pre_add_syms(al_car(Args), Lex),
+                                                                    xa_scan_pre_ho_loop(
+                                                                        al_cons(al_cons(al_nth(1, Args), Lex), xa_scan_pre_push_lex(al_cdr(al_cdr(Args)), Nlex_1, Rem)),
+                                                                        Best
+                                                                    )
+                                                                end
+                                                            end;
+                                                            false -> case (Hn =:= "case") of
+                                                                true -> case al_null((is_list(Args) andalso Args =/= [])) of
+                                                                    true -> xa_scan_pre_ho_loop(Rem, Best);
+                                                                    false ->
+                                                                        xa_scan_pre_ho_loop(
+                                                                            al_cons(al_cons(al_car(Args), Lex), xa_scan_pre_push_case(al_cdr(Args), Lex, Rem)),
+                                                                            Best
+                                                                        )
+                                                                end;
+                                                                false -> case (Hn =:= "cond") of
+                                                                    true -> xa_scan_pre_ho_loop(xa_scan_pre_push_cond(Args, Lex, Rem), Best);
+                                                                    false -> case ((Hn =:= "if") andalso
+                                                                        (is_list(Args) andalso Args =/= []) andalso
+                                                                        al_pairp(al_cdr(Args)) andalso
+                                                                        al_null(al_cdr(al_cdr(Args)))) of
+                                                                        true -> xa_scan_pre_ho_loop(
+                                                                            xa_scan_pre_push_lex(Args, Lex, Rem),
+                                                                            case (Best < 1) of
+                                                                                true -> 1;
+                                                                                false -> Best
+                                                                            end
+                                                                        );
+                                                                        false -> case (Hn =:= "__xa_uniq") of
                                                                             true -> case al_pairp(al_cdr(Args)) of
                                                                                 true -> xa_scan_pre_ho_loop(al_cons(al_cons(al_nth(1, Args), Lex), Rem), Best);
                                                                                 false -> xa_scan_pre_ho_loop(Rem, Best)
                                                                             end;
-                                                                            false -> xa_scan_pre_ho_loop(xa_scan_pre_push_lex(Args, Lex, Rem), Best)
+                                                                            false -> case (Hn =:= "__xa_setq") of
+                                                                                true -> case al_pairp(al_cdr(Args)) of
+                                                                                    true -> xa_scan_pre_ho_loop(al_cons(al_cons(al_nth(1, Args), Lex), Rem), Best);
+                                                                                    false -> xa_scan_pre_ho_loop(Rem, Best)
+                                                                                end;
+                                                                                false -> xa_scan_pre_ho_loop(xa_scan_pre_push_lex(Args, Lex, Rem), Best)
+                                                                            end
                                                                         end
                                                                     end
                                                                 end

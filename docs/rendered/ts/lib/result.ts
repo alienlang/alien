@@ -203,7 +203,7 @@ export namespace result {
    * uses one HAMT lookup on the common non-nil hit path and re-probes only on nil.
    */
   export function mapGetOpt<K, V>(m: ReadonlyMap<K, V>, key: K): Option<V> {
-    const val = m.get(key);
+    const val = (m.get(key) ?? null);
     if (((!(val === null)) || m.has(key))) {
       return Some(val);
     } else {

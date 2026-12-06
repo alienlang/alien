@@ -1,5 +1,7 @@
-// [Alien pure view (rust) | 224 fns, 0 structs | 47 effectful]
+// [Alien pure view (rust) | 233 fns, 0 structs | 47 effectful]
 // effects: sys-exec=5, spawn=3
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2035,6 +2037,8 @@ pub fn xal_xif_valid_meta_p(m: String) -> bool {
                                         } else {
                                             None
                                         }
+                                    } else if (h == "__xa_xif_feat") {
+                                        ((m == "(__xa_xif_feat \"t15\")") && (xal_list_len(f) == 2))
                                     } else if (h == "__xa_mod_meta") {
                                         if (xal_list_len(f) == 6) {
                                             if stringp(nth(1, f)) {
@@ -2057,6 +2061,8 @@ pub fn xal_xif_valid_meta_p(m: String) -> bool {
                                         } else {
                                             None
                                         }
+                                    } else if al_truthy(&(xal_t15_member_p(h, vec!["__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat"]))) {
+                                        xal_xif_valid_meta2_p(h, m, f)
                                     } else {
                                         None
                                     }
@@ -2165,20 +2171,24 @@ pub fn xal_xif_valid_stub_ar_p(name: String, ar: i64, stub: String) -> bool {
                                         if pairp(tail(tail(f))) {
                                             if pairp(tail(tail(tail(f)))) {
                                                 if al_truthy(&(xal_xif_proper_list_p(nth(2, f)))) {
-                                                    if ((ar < 0) || (xal_xif_param_count(nth(2, f), 0) == ar)) {
-                                                        {
-                                                            let hdr = nth(1, f);
-                                                            if (symbolp(hdr) && (!hdr.is_none())) {
-                                                                (string_downcase(hdr.to_string()) == string_downcase(name))
-                                                            } else if (pairp(hdr) &&
-                                                                symbolp(head(hdr)) &&
-                                                                (!head(hdr).is_none()) &&
-                                                                pairp(tail(hdr)) &&
-                                                                al_truthy(&(xal_xif_hdr_tparam_list_p(tail(hdr))))) {
-                                                                (string_downcase(head(hdr).to_string()) == string_downcase(name))
-                                                            } else {
-                                                                None
+                                                    if al_truthy(&(xal_xif_records_ok_p(xal_xif_stub_param_types(nth(2, f), vec![tail(tail(tail(f)))]), 0))) {
+                                                        if ((ar < 0) || (xal_xif_param_count(nth(2, f), 0) == ar)) {
+                                                            {
+                                                                let hdr = nth(1, f);
+                                                                if (symbolp(hdr) && (!hdr.is_none())) {
+                                                                    (string_downcase(hdr.to_string()) == string_downcase(name))
+                                                                } else if (pairp(hdr) &&
+                                                                    symbolp(head(hdr)) &&
+                                                                    (!head(hdr).is_none()) &&
+                                                                    pairp(tail(hdr)) &&
+                                                                    al_truthy(&(xal_xif_hdr_tparam_list_p(tail(hdr))))) {
+                                                                    (string_downcase(head(hdr).to_string()) == string_downcase(name))
+                                                                } else {
+                                                                    None
+                                                                }
                                                             }
+                                                        } else {
+                                                            None
                                                         }
                                                     } else {
                                                         None
@@ -2214,6 +2224,152 @@ pub fn xal_xif_valid_stub_ar_p(name: String, ar: i64, stub: String) -> bool {
         } else {
             None
         }
+    }
+}
+
+/// Wave-T15: every `(record ...)` / `(!record ...)` form inside a stub's parameter list and return spec must follow
+/// the record grammar (keyword keys, `(:k T)` or `(:k :opt T)`, no duplicate key, `&open [r]` last), so a hand-edited
+/// `(record (:k))` is rejected rather than accepted as a well-formed list. Explicit stack; bounded node count.
+pub fn xal_xif_records_ok_p(stk: Val, n: i64) -> bool {
+    if stk.is_none() {
+        true
+    } else if (n > 100000) {
+        None
+    } else if (!pairp(head(stk))) {
+        xal_xif_records_ok_p(tail(stk), al_wrap((n + 1)))
+    } else if al_truthy(&(xal_xif_rec_head_p(head(head(stk))))) {
+        if al_truthy(&(xal_xif_rec_items_ok_p(tail(head(stk)), None))) {
+            xal_xif_records_ok_p(xal_xif_rec_push_types(tail(head(stk)), tail(stk)), al_wrap((n + 1)))
+        } else {
+            None
+        }
+    } else {
+        xal_xif_records_ok_p(xal_xif_push_elems(head(stk), tail(stk)), al_wrap((n + 1)))
+    }
+}
+
+/// Pushes every element of list `xs` (and an improper tail atom) onto the walk stack `rem`.
+pub fn xal_xif_push_elems(xs: Val, rem: Val) -> Val {
+    if xs.is_none() {
+        rem
+    } else if (!pairp(xs)) {
+        cons(xs, rem)
+    } else {
+        xal_xif_push_elems(tail(xs), cons(head(xs), rem))
+    }
+}
+
+/// Type positions of a stub: each typed parameter's annotation (never a binder name, so a parameter called `record`
+/// is not read as a type), pushed in front of `acc` (the return spec and capability tail).
+pub fn xal_xif_stub_param_types(ps: Val, acc: Val) -> Val {
+    if (!pairp(ps)) {
+        acc
+    } else if (pairp(head(ps)) && pairp(tail(head(ps)))) {
+        xal_xif_stub_param_types(tail(ps), cons(tail(head(ps)), acc))
+    } else {
+        xal_xif_stub_param_types(tail(ps), acc)
+    }
+}
+
+/// True for the `record` / `!record` type heads.
+pub fn xal_xif_rec_head_p(h: Val) -> bool {
+    (
+        symbolp(h) &&
+        (
+            (!h.is_none()) &&
+            ((string_downcase(h.to_string()) == "record") || (string_downcase(h.to_string()) == "!record"))
+        )
+    )
+}
+
+/// True for a keyword record key symbol (`:k`, at least one byte after the colon).
+pub fn xal_xif_rec_kw_p(k: Val) -> bool {
+    (
+        symbolp(k) &&
+        ((!k.is_none()) && ((k.to_string().len() >= 2) && (al_at(k.to_string(), 0) == 58)))
+    )
+}
+
+/// True when string `s` is in list `xs`.
+pub fn xal_xif_rec_seen_p(s: String, xs: Val) -> bool {
+    if xs.is_none() {
+        None
+    } else if (head(xs) == s) {
+        true
+    } else {
+        xal_xif_rec_seen_p(s, tail(xs))
+    }
+}
+
+/// Validates the items of one record form: fields, then an optional `&open [row]` tail, with no duplicate key.
+pub fn xal_xif_rec_items_ok_p(items: Val, seen: Val) -> bool {
+    if items.is_none() {
+        true
+    } else if (!pairp(items)) {
+        None
+    } else if (symbolp(head(items)) &&
+        (!head(items).is_none()) &&
+        (string_downcase(head(items).to_string()) == "&open")) {
+        (
+            tail(items).is_none() ||
+            (
+                pairp(tail(items)) &&
+                (
+                    tail(tail(items)).is_none() &&
+                    (
+                        symbolp(head(tail(items))) &&
+                        (
+                            (!head(tail(items)).is_none()) &&
+                            (
+                                (!(al_eq(head(tail(items)), true))) &&
+                                (
+                                    (!(al_at(head(tail(items)).to_string(), 0) == 33)) &&
+                                    (!al_truthy(&(xal_xif_rec_kw_p(head(tail(items))))))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    } else {
+        let it = head(items);
+        if pairp(it) {
+            if al_truthy(&(xal_xif_proper_list_p(it))) {
+                if al_truthy(&(xal_xif_rec_kw_p(head(it)))) {
+                    if ((xal_list_len(it) == 2) ||
+                            ((xal_list_len(it) == 3) &&
+                                symbolp(nth(1, it)) &&
+                                (!(nth(1, it)).is_none()) &&
+                                (string_downcase((nth(1, it)).to_string()) == ":opt"))) {
+                        if (!(al_truthy(&(xal_xif_rec_seen_p(head(it).to_string(), seen))))) {
+                            xal_xif_rec_items_ok_p(tail(items), cons(head(it).to_string(), seen))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Pushes the field types of a (validated) record form's items onto the walk stack, so nested records are checked.
+pub fn xal_xif_rec_push_types(items: Val, rem: Val) -> Val {
+    if (!pairp(items)) {
+        rem
+    } else if (pairp(head(items)) && pairp(tail(head(items)))) {
+        xal_xif_rec_push_types(tail(items), cons((if pairp(tail(tail(head(items)))) { nth(2, head(items)) } else { nth(1, head(items)) }), rem))
+    } else {
+        xal_xif_rec_push_types(tail(items), rem)
     }
 }
 
@@ -3321,7 +3477,16 @@ pub fn xal_xif_meta_name(m: String) -> Val {
 /// Duplicate-detection kind and display name of one XIF1 'M' metadata record: a module, a struct/data/trait type
 /// name, or a (trait, type) impl pair, which two units must never both provide.
 pub fn xal_xif_meta_dup_key(m: String) -> Val {
-    if al_truthy(&(string_eq_at(m, 0, "(__xa_impl_meta"))) {
+    if al_truthy(&(xal_t15_member_p(xal_t15_meta_head(m), vec!["__xa_impl_meta2", "__xa_xif_feat"]))) {
+        None
+    } else {
+        xal_xif_meta_dup_key_1(m)
+    }
+}
+
+/// Duplicate key of a Wave-T11 record (`xal-xif-meta-dup-key`; a meta2 impl is covered by the overlap pass).
+pub fn xal_xif_meta_dup_key_1(m: String) -> Val {
+    if (xal_t15_meta_head(m) == "__xa_impl_meta") {
         let r = try_parse_lisp(m);
         if (!(al_eq(al_at(r, 0), sym("ok")))) {
             None
@@ -3395,17 +3560,18 @@ pub fn xal_xif_trait_methods_of(ms: XalStrlist, acc: Vec<Val>) -> Vec<Val> {
         acc
     } else {
         let m = head(ms);
-        let r = (if al_truthy(&(string_eq_at(m, 0, "(__xa_trait_meta"))) { try_parse_lisp(m) } else { None });
+        let h = xal_t15_meta_head(m);
+        let r = if al_truthy(&(xal_t15_member_p(h, vec!["__xa_trait_meta", "__xa_trait_meta2"]))) {
+            try_parse_lisp(m)
+        } else {
+            None
+        };
         let f = if ((!r.is_none()) && al_eq(al_at(r, 0), sym("ok")) && pairp(al_at(r, 1))) {
             head(al_at(r, 1))
         } else {
             None
         };
-        xal_xif_trait_methods_of(tail(ms), if (pairp(f) && (xal_list_len(f) == 5) && stringp(nth(1, f))) {
-            xal_xif_trait_meth_names(nth(4, f), nth(1, f), acc)
-        } else {
-            acc
-        })
+        xal_xif_trait_methods_of(tail(ms), (if (h == "__xa_trait_meta2") { xal_t15_trait2_members(f, acc) } else { (if (pairp(f) && (xal_list_len(f) == 5) && stringp(nth(1, f))) { xal_xif_trait_meth_names(nth(4, f), nth(1, f), acc) } else { acc }) }))
     }
 }
 
@@ -3833,7 +3999,7 @@ pub fn xal_imported_descs(names: XalStrlist, tname: String, acc: Vec<Val>) -> Ve
 /// Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
 pub fn xal_xif_dup_check(i: i64, n: i64, imap: XalIdxvecmap, paths: XalStrlist, seen: XalIntmap) -> Val {
     if (i >= n) {
-        None
+        xal_t15_overlap_check(0, n, imap, paths, None)
     } else {
         let r = xal_xif_dup_metas(al_at(imap.get(i), 1), i, paths, seen);
         if al_truthy(&(head(r))) {

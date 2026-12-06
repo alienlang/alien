@@ -120,12 +120,36 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -135,7 +159,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // List of strings used across compiler-driver symbol, export, and path tables.
 type XaCompStrList = []string
@@ -869,7 +893,7 @@ func xaInitPreinternQval(qv any, slot any, maxs any, w any, mod any) any {
 			func() any { if alEqual(low, "t") { return mod }; return alTail(xaCmodInternSym(low, mod)) }(),
 		}
 	} else if f64p(qv) {
-		fs := f64ToStr(qv)
+		fs := alStr(qv)
 		return []any{
 			maxs,
 			alWrap((w + 2)),
@@ -1053,7 +1077,7 @@ func xaInitEmitQvalDst(qv any, dst any, slot any, qenv any, acc any) any {
 			return alCons([]any{16, dst, lbl}, acc)
 		}
 	} else if f64p(qv) {
-		a1 := alCons([]any{9, "rt_b_f64"}, xaInitEmitStrBuf(f64ToStr(qv), 7, qenv, acc))
+		a1 := alCons([]any{9, "rt_b_f64"}, xaInitEmitStrBuf(alStr(qv), 7, qenv, acc))
 		if (dst == 0) {
 			return a1
 		} else {
@@ -1224,7 +1248,7 @@ func xaInitBuildQval(qv any, ctx any, mod any) any {
 	} else if symbolp(qv) {
 		return alCons(ctx, xaCgSymLit(alStr(qv), mod))
 	} else if f64p(qv) {
-		return alCons(ctx, xaEmit(xaCgStrInto(f64ToStr(qv), 7, mod), call("rt_b_f64")))
+		return alCons(ctx, xaEmit(xaCgStrInto(alStr(qv), 7, mod), call("rt_b_f64")))
 	} else if (pairp(qv) == nil) {
 		panic(alCat("Unsupported quoted literal value: ", formatSexp(qv)))
 	} else if (symbolp(alHead(qv)) && alEqual(alStr(alHead(qv)), "__xa_vec_lit")) {

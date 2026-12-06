@@ -758,10 +758,13 @@ xae_pv_trait_form(Hn, Args) ->
             );
         false ->
             xae_pv_impl_clauses(
-                case (is_list(Args) andalso Args =/= []) of
-                    true -> al_cdr(Args);
-                    false -> nil
-                end
+                xae_pv_def_items(
+                    case (is_list(Args) andalso Args =/= []) of
+                        true -> al_cdr(Args);
+                        false -> nil
+                    end,
+                    nil
+                )
             )
     end.
 

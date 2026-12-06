@@ -1,6 +1,7 @@
 // [Alien pure view (js) | 26 fns, 1 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function cons(a, b) { return [a, b]; }
 // Alien semantics helpers used below
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 function al_equal(a, b) { // equal: structural; returns true or null

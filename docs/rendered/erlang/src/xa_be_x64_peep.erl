@@ -3937,7 +3937,7 @@ xa_be_x64_collect_blk_arities(Insts, I, N, FnLblMap, M) ->
             Op = case is_list(Op0) of
                 true -> Op0;
                 false -> case is_atom(Op0) of
-                    true -> symbol_to_string(Op0);
+                    true -> al_str(Op0);
                     false -> al_str(Op0)
                 end
             end,
@@ -3984,7 +3984,7 @@ xa_be_x64_collect_fn_arities(Blks, I, N, FnLblMap, M) ->
                     Top = case is_list(Top0) of
                         true -> Top0;
                         false -> case is_atom(Top0) of
-                            true -> symbol_to_string(Top0);
+                            true -> al_str(Top0);
                             false -> al_str(Top0)
                         end
                     end,

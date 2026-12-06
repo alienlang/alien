@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 166 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 170 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -263,8 +263,41 @@ function xaModRwHdrTcons(ps, env, acc) {
     return reverse(acc);
   } else if ((!pairp(ps))) {
     return xaRevPrepend(acc, ps);
+  } else if (al_truthy(xaTrmpKwP(head(ps)))) {
+    return xaRevPrepend(
+      acc,
+      cons(
+        head(ps),
+        xaModRwWhereCons(tail(ps), xaModPimplTpSet(reverse(acc), xaNthSafe(11n, env)), env, null)
+      )
+    );
   } else {
     return xaModRwHdrTcons(tail(ps), env, cons(xaModRwHdrTcon(head(ps), env), acc));
+  }
+}
+
+/**
+ * Resolves the Wave-T15 `:where` constraints of a generic header in the module's scope: each trait name, and
+ * the associated type names and types of their arguments, with the header's own type parameters `tpset` kept.
+ */
+function xaModRwWhereCons(cs, tpset, env, acc) {
+  if ((pairp(cs) === null)) {
+    return reverse(acc);
+  } else {
+    const c = head(cs);
+    return xaModRwWhereCons(tail(cs), tpset, env, cons(
+      (al_truthy(xaTrmpEqConP(c)) ? cons(head(c), xaModRwTypeAll(tail(c), tpset, env, null)) : ((pairp(c) && al_truthy(xaProperListP(c)) && symbolp(head(c)) && (!(head(c) === null))) ? cons(xaModRwSym(head(c), null, null, env), xaModRwTypeAll(tail(c), tpset, env, null)) : c)),
+      acc
+    ));
+  }
+}
+
+/** Qualifies every type of a list in the module's scope. */
+function xaModRwTypeAll(ts, tpset, env, acc) {
+  if ((pairp(ts) === null)) {
+    return reverse(acc);
+  } else {
+    return xaModRwTypeAll(tail(ts), tpset, env, cons(xaModRwType(head(ts), tpset, env), acc));
   }
 }
 
@@ -550,6 +583,8 @@ function xaModRwTraitMethods(ms, curmod, tpset, env, tdisp, acc) {
     return reverse(acc);
   } else if ((al_truthy(xaTrSuperKwP(head(ms))) && pairp(tail(ms)))) {
     return xaModRwTraitMethods(tail(tail(ms)), curmod, tpset, env, tdisp, cons(xaModRwSuperSpec(nth(1n, ms), env), cons(head(ms), acc)));
+  } else if (al_truthy(xaTrmpAssocEntryP(head(ms)))) {
+    return xaModRwTraitMethods(tail(ms), curmod, tpset, env, tdisp, cons(xaModRwAssocDecl(head(ms), curmod, env, tdisp), acc));
   } else {
     return xaModRwTraitMethods(tail(ms), curmod, tpset, env, tdisp, cons(xaModRwTraitMethod(head(ms), curmod, tpset, env, tdisp), acc));
   }
@@ -629,7 +664,7 @@ function xaModRwImplMethod(d, curmod, env, tdisp) {
           ? (
             al_truthy(xaProperListP(d))
               ? (
-                al_truthy(xaStrIn(stringDowncase(al_str(head(d))), "def", "defun"))
+                al_truthy(xaStrIn(stringDowncase(al_str(head(d))), "def", "defun", "def-", "defun-local"))
                   ? (
                     pairp(tail(d)) &&
                     (symbolp(nth(1n, d)) && (al_bool((!(nth(1n, d) === null))) && pairp(tail(tail(d)))))
@@ -663,7 +698,51 @@ function xaModRwImplMethods(ds, curmod, env, tdisp, acc) {
   if ((pairp(ds) === null)) {
     return reverse(acc);
   } else {
-    return xaModRwImplMethods(tail(ds), curmod, env, tdisp, cons(xaModRwImplMethod(head(ds), curmod, env, tdisp), acc));
+    return xaModRwImplMethods(tail(ds), curmod, env, tdisp, cons(
+      (
+        al_truthy(xaTrmpAssocEntryP(head(ds)))
+          ? xaModRwAssocBind(head(ds), env)
+          : xaModRwImplMethod(head(ds), curmod, env, tdisp)
+      ),
+      acc
+    ));
+  }
+}
+
+/**
+ * Qualifies a trait's `(:type Name Bound ...)` entry inside a module: the name becomes the member `m/Name` (the
+ * spelling the module's type scope resolves `Name` to) and each bound resolves as a trait.
+ */
+function xaModRwAssocDecl(e, curmod, env, tdisp) {
+  if ((al_truthy(xaProperListP(e)) &&
+    pairp(tail(e)) &&
+    symbolp(nth(1n, e)) &&
+    (!(nth(1n, e) === null)))) {
+    return cons(
+      head(e),
+      cons(xaModRwMethodName(nth(1n, e), curmod, tdisp), xaModRwHdrTnames(tail(tail(e)), env, null))
+    );
+  } else {
+    return e;
+  }
+}
+
+/**
+ * Qualifies an impl's `(:type Name T)` binding: the name resolves as a type-scope member, `T` as a type (the
+ * impl's own type parameters are already in the environment's type-parameter scope).
+ */
+function xaModRwAssocBind(e, env) {
+  if ((al_truthy(xaProperListP(e)) &&
+    al_equal(xaListLen(e), 3n) &&
+    symbolp(nth(1n, e)) &&
+    (!(nth(1n, e) === null)))) {
+    return [
+      head(e),
+      xaModRwSym(nth(1n, e), xaNthSafe(11n, env), true, env),
+      xaModRwType(nth(2n, e), xaNthSafe(11n, env), env)
+    ];
+  } else {
+    return e;
   }
 }
 
@@ -694,16 +773,15 @@ function xaModRwCimplForm(f, env) {
       pairp(hdr) &&
       al_truthy(xaProperListP(hdr)) &&
       symbolp(head(hdr)) &&
-      pairp(tail(hdr)) &&
-      (tail(tail(hdr)) === null))
+      pairp(tail(hdr)))
       ? true
       : (() => { throw new Error("Impl error: expected (impl (Trait Type) (def method ((x T) ...) -> R body) ...)"); })()
   );
   const tdisp = stringDowncase(al_str(head(hdr)));
   const ntr = xaModRwSym(head(hdr), null, null, env);
-  const nty = xaModRwType(nth(1n, hdr), null, env);
+  const ntys = xaModRwTypeAll(tail(hdr), null, env, null);
   const nds = xaModRwImplMethods(tail(tail(f)), curmod, env, tdisp, null);
-  return cons(head(f), cons([ntr, nty], nds));
+  return cons(head(f), cons(cons(ntr, ntys), nds));
 }
 
 /**
@@ -722,8 +800,7 @@ function xaModRwPimplForm(f, env) {
       al_truthy(xaProperListP(tpsraw)) &&
       al_truthy(xaProperListP(hdr)) &&
       symbolp(head(hdr)) &&
-      pairp(tail(hdr)) &&
-      (tail(tail(hdr)) === null))
+      pairp(tail(hdr)))
       ? true
       : (() => { throw new Error("Impl error: expected (impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)"); })()
   );
@@ -732,9 +809,9 @@ function xaModRwPimplForm(f, env) {
   const tdisp = stringDowncase(al_str(head(hdr)));
   const ntps = xaModRwPimplTps(tpsraw, env, null);
   const ntr = xaModRwSym(head(hdr), null, null, env);
-  const nty = xaModRwType(nth(1n, hdr), tpset, env1);
+  const ntys = xaModRwTypeAll(tail(hdr), tpset, env1, null);
   const nds = xaModRwImplMethods(tail(tail(tail(f))), curmod, env1, tdisp, null);
-  return cons(head(f), cons(ntps, cons([ntr, nty], nds)));
+  return cons(head(f), cons(ntps, cons(cons(ntr, ntys), nds)));
 }
 
 /**
@@ -2619,6 +2696,8 @@ function xaTaCollectAliases(forms, sdmap, tamap, order) {
         const _effok = xaValidateTdeclEffs([tgt], xaHdrEffparamsOnly(tps, null));
         if ((al_equal(al_len(tname), 0n) || al_equal(al_at(tname, 0n), 33n))) {
           throw new Error(("Type error: invalid type alias name " + tname));
+        } else if (al_equal(al_at(tname, 0n), 32n)) {
+          return xaRecChkDeclName(tname);
         } else if (al_truthy(xaBuiltinTypeNameP(tname))) {
           throw new Error(("Type error: cannot redefine builtin type " + tname));
         } else if ((!(xaSbHasP(tname, tamap) === null))) {
@@ -3539,9 +3618,9 @@ function xaExpandMacrosPreB(forms00, nodelim) {
   const forms0 = xaRefDesugar(forms00);
   const _pre = xaModChkPrivsPre(forms0);
   const need = xaTrNeedsP(forms0);
-  const pa = (al_truthy(need) ? xaTrPassA(forms0, null) : null);
+  const pa = (al_truthy(need) ? xaTrPassA(forms0, xaTratRefinedSeed(forms00)) : null);
   const forms = xaExpandTypeAliasesLim((al_truthy(need) ? head(pa) : forms0), null, nodelim);
-  const stbl0 = xaMacCollectStructs(forms, null);
+  const stbl0 = xaTratMacAssocMap(pa, xaMacCollectStructs(forms, null));
   const stbl = ((nodelim > 0n) ? xaAvlPut("__sbx_nodelim", nodelim, stbl0) : stbl0);
   const res0 = xaMacExpandTopLoop(forms, stbl, cons(1n, cons(sym("lazy"), forms)), null);
   return [res0, pa, stbl];
@@ -3658,7 +3737,7 @@ function xaCmodPreregQuoteKeys(ks, dataMap, mod) {
   if ((ks === null)) {
     return mod;
   } else {
-    const e = dataMap.get(head(ks));
+    const e = (dataMap.get(head(ks)) ?? null);
     return xaCmodPreregQuoteKeys(tail(ks), dataMap, (pairp(e) ? xaCmodPreregQuote(head(ks), al_str(nth(0n, e)), nth(1n, e), mod) : mod));
   }
 }

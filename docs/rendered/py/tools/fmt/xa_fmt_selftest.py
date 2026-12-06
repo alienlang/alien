@@ -1911,10 +1911,11 @@ def xaf_run_self_test():
         xaf_run_wave_t9b_self_tests(),
         xaf_run_wave_t9c_self_tests(),
         xaf_run_wave_t11_self_tests(),
-        xaf_run_wave_t12_self_tests()
+        xaf_run_wave_t12_self_tests(),
+        xaf_run_wave_t15_self_tests()
     )
     if al_truthy(ok):
-        print("[PASS] alien-fmt self-test: 259/259 cases passed")
+        print("[PASS] alien-fmt self-test: 271/271 cases passed")
         return 0
     else:
         print("[FAIL] alien-fmt self-test failed")

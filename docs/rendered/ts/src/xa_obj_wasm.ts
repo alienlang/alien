@@ -784,7 +784,7 @@ export function xaObjWasmPpCopyImm(op: unknown, xs: unknown, acc: unknown): unkn
 
 /** Increment the integer count of key k in map m. */
 export function xaObjWasmPpInc(m: unknown, k: unknown): unknown {
-  const c = m.get(k);
+  const c = (m.get(k) ?? null);
   return mapPut(m, k, ((c === null) ? 1n : al_wrap((c + 1n))));
 }
 
@@ -842,16 +842,16 @@ export function xaObjWasmPpCopies(xs: unknown, np: unknown, gets: unknown, write
   } else if ((head(xs) === 32n)) {
     const r = xaObjWasmPpUleb(tail(xs), 0n, 1n);
     const v = head(r);
-    const p = pending.get(v);
+    const p = (pending.get(v) ?? null);
     const dst = ((p === null) ? xaObjWasmPpCopyDst(tail(r)) : null);
-    if (((!(p === null)) && al_eq(tail(p), versions.get(head(p))))) {
+    if (((!(p === null)) && al_eq(tail(p), (versions.get(head(p)) ?? null)))) {
       return xaObjWasmPpCopies(tail(r), np, gets, writes, versions, pending, mapPut(copies, v, head(p)));
     } else if (((!(dst === null)) &&
       (head(dst) >= np) &&
       (!(v === head(dst))) &&
-      al_eq(gets.get(head(dst)), 1n) &&
-      al_eq(writes.get(head(dst)), 1n))) {
-      return xaObjWasmPpCopies(tail(dst), np, gets, writes, xaObjWasmPpInc(versions, head(dst)), mapPut(pending, head(dst), cons(v, versions.get(v))), copies);
+      al_eq((gets.get(head(dst)) ?? null), 1n) &&
+      al_eq((writes.get(head(dst)) ?? null), 1n))) {
+      return xaObjWasmPpCopies(tail(dst), np, gets, writes, xaObjWasmPpInc(versions, head(dst)), mapPut(pending, head(dst), cons(v, (versions.get(v) ?? null))), copies);
     } else {
       return xaObjWasmPpCopies(tail(r), np, gets, writes, versions, pending, copies);
     }
@@ -941,8 +941,8 @@ export function xaObjWasmPpRw(xs: unknown, lp: unknown, d: unknown, w: unknown, 
     if ((op === 32n)) {
       const r = xaObjWasmPpUleb(tail(xs), 0n, 1n);
       const dst = xaObjWasmPpCopyDst(tail(r));
-      const src = tail(lp).get(head(r));
-      if (((!(dst === null)) && al_eq(tail(lp).get(head(dst)), head(r)))) {
+      const src = (tail(lp).get(head(r)) ?? null);
+      if (((!(dst === null)) && al_eq((tail(lp).get(head(dst)) ?? null), head(r)))) {
         return xaObjWasmPpRw(tail(dst), lp, d, w, pend, lc, cs, acc);
       } else {
         return xaObjWasmPpRwGet(tail(r), ((src === null) ? head(r) : src), lp, d, w, pend, lc, cs, acc);
@@ -965,7 +965,7 @@ export function xaObjWasmPpRw(xs: unknown, lp: unknown, d: unknown, w: unknown, 
 export function xaObjWasmPpRwGet(xs: unknown, v: unknown, lp: unknown, d: unknown, w: unknown, pend: unknown, lc: unknown, cs: unknown, acc: unknown): unknown {
   if ((!(v === pend))) {
     return xaObjWasmPpRw(xs, lp, d, w, -1n, null, cs, xaObjWasmPpLop(32n, v, xaObjWasmPpFlush(pend, acc)));
-  } else if (al_eq(head(lp).get(v), 1n)) {
+  } else if (al_eq((head(lp).get(v) ?? null), 1n)) {
     return xaObjWasmPpRw(xs, lp, d, w, -1n, lc, cs, acc);
   } else {
     return xaObjWasmPpRw(xs, lp, d, w, -1n, null, cs, xaObjWasmPpLop(34n, v, acc));
@@ -1064,7 +1064,7 @@ export function xaObjWasmPpLents(ls: unknown, i: unknown, cnt: unknown, acc: unk
   if ((ls === null)) {
     return reverse(acc);
   } else {
-    const c = cnt.get(i);
+    const c = (cnt.get(i) ?? null);
     return xaObjWasmPpLents(tail(ls), al_wrap((i + 1n)), cnt, ((c === null) ? acc : cons([al_wrap((0n - c)), i, head(ls)], acc)));
   }
 }
@@ -1124,14 +1124,14 @@ export function xaObjWasmPpFix(rev: unknown, remap: unknown, lmap: unknown, out:
     const n = (
       al_eq(head(x), sym("loc"))
         ? (() => {
-          const l = lmap.get(v);
+          const l = (lmap.get(v) ?? null);
           if ((l === null)) {
             return v;
           } else {
             return l;
           }
         })()
-        : remap.get(v)
+        : (remap.get(v) ?? null)
     );
     return xaObjWasmPpFix(tail(rev), remap, lmap, cons(nth(1n, x), xaObjWasmPpRevcat(xaObjWasmUleb(n, null), out)));
   } else {
@@ -1161,10 +1161,10 @@ export function xaObjWasmPpCallmap(fs: unknown, i: unknown, m: unknown): unknown
 export function xaObjWasmPpReach(work: unknown, cm: unknown, seen: unknown): unknown {
   if ((work === null)) {
     return seen;
-  } else if ((!(seen.get(head(work)) === null))) {
+  } else if ((!((seen.get(head(work)) ?? null) === null))) {
     return xaObjWasmPpReach(tail(work), cm, seen);
   } else {
-    return xaObjWasmPpReach(xaAppendFast(cm.get(head(work)), tail(work)), cm, mapPut(seen, head(work), true));
+    return xaObjWasmPpReach(xaAppendFast((cm.get(head(work)) ?? null), tail(work)), cm, mapPut(seen, head(work), true));
   }
 }
 
@@ -1181,7 +1181,7 @@ export function xaObjWasmPpImpMap(i: unknown, n: unknown, m: unknown): unknown {
 export function xaObjWasmPpRenum(fs: unknown, i: unknown, next: unknown, seen: unknown, m: unknown): unknown {
   if ((fs === null)) {
     return m;
-  } else if ((seen.get(i) === null)) {
+  } else if (((seen.get(i) ?? null) === null)) {
     return xaObjWasmPpRenum(tail(fs), al_wrap((i + 1n)), next, seen, m);
   } else {
     return xaObjWasmPpRenum(tail(fs), al_wrap((i + 1n)), al_wrap((next + 1n)), seen, mapPut(m, i, next));
@@ -1195,7 +1195,7 @@ export function xaObjWasmPpRenum(fs: unknown, i: unknown, next: unknown, seen: u
 export function xaObjWasmPpKeep(fs: unknown, i: unknown, seen: unknown, remap: unknown, acc: unknown): unknown {
   if ((fs === null)) {
     return reverse(acc);
-  } else if ((seen.get(i) === null)) {
+  } else if (((seen.get(i) ?? null) === null)) {
     return xaObjWasmPpKeep(tail(fs), al_wrap((i + 1n)), seen, remap, acc);
   } else {
     const f = head(fs);
@@ -1278,7 +1278,7 @@ export function xaObjWasmPpSelftest(): unknown {
     ["shake-funcs", xaListLen(head(sh)), 2n],
     ["shake-calls", nth(2n, head(head(sh))), [16n, 2n]],
     ["shake-import", nth(2n, nth(1n, head(sh))), [16n, 0n]],
-    ["shake-dead", tail(sh).get(2n), null],
+    ["shake-dead", (tail(sh).get(2n) ?? null), null],
     ["relocal-decls", nth(2n, rl), [126n, 127n]],
     [
       "relocal-body",

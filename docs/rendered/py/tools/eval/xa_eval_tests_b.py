@@ -63,6 +63,8 @@ def xae_run_suite_by_name(nm):
         return xae_test_t11()
     elif al_equal(nm, "t12"):
         return xae_test_t12()
+    elif al_equal(nm, "t15"):
+        return xae_test_t15()
     elif al_equal(nm, "parity"):
         return xae_test_parity()
     else:
@@ -1158,7 +1160,7 @@ def xae_parity_wave2_typing_type_aliases():
             )
             if al_truthy(xae_check_eval(
                 "w2-type-aliases-core",
-                "(type Score i64)\n       (type Env (map str Score))\n       (type (Table v) (map str v))\n       (type (Pair2 a) (pair a a))\n       (type Quad (Pair2 (Pair2 Score)))\n       (type (Multi a b) (values a b))\n       (struct Record (hi Score) (env Env))\n       (data Entry (EScore (s Score)) (EEmpty))\n       (def add-score ((a Score) (b Score)) -> Score (+ a b))\n       (def (tbl-get v) ((t (Table v)) (k str)) -> v (map-get t k))\n       (def (mk-pair2 a) ((x a)) -> (Pair2 a) (cons x x))\n       (def (dup2 a) ((x a)) -> (Multi a a) (values x x))\n       (let* (((e Env) (map \"x\" 10))\n              ((q Quad) (cons (cons 1 2) (cons 3 4)))\n              (r (make-record 99 e))\n              (en (EScore 7)))\n         (bind (u v) (dup2 5)\n           (list (add-score 3 4)\n                 (tbl-get e \"x\")\n                 (mk-pair2 8)\n                 (car (car q))\n                 (record-hi r)\n                 (escore-s en)\n                 (+ u v))))",
+                "(type Score i64)\n       (type Env (map str Score))\n       (type (Table v) (map str v))\n       (type (Pair2 a) (pair a a))\n       (type Quad (Pair2 (Pair2 Score)))\n       (type (Multi a b) (values a b))\n       (struct RecordT (hi Score) (env Env))\n       (data Entry (EScore (s Score)) (EEmpty))\n       (def add-score ((a Score) (b Score)) -> Score (+ a b))\n       (def (tbl-get v) ((t (Table v)) (k str)) -> v (map-get t k))\n       (def (mk-pair2 a) ((x a)) -> (Pair2 a) (cons x x))\n       (def (dup2 a) ((x a)) -> (Multi a a) (values x x))\n       (let* (((e Env) (map \"x\" 10))\n              ((q Quad) (cons (cons 1 2) (cons 3 4)))\n              (r (make-recordt 99 e))\n              (en (EScore 7)))\n         (bind (u v) (dup2 5)\n           (list (add-score 3 4)\n                 (tbl-get e \"x\")\n                 (mk-pair2 8)\n                 (car (car q))\n                 (recordt-hi r)\n                 (escore-s en)\n                 (+ u v))))",
                 [7, 10, cons(8, 8), 1, 99, 7, 10]
             ))
             else None
@@ -2963,7 +2965,7 @@ def xae_run_all_suites(suites: XaeStrList, passed: XaeStrList, failed: XaeStrLis
         else:
             return xae_run_all_suites(tail(suites), passed, cons(nm, failed))
 
-# Runs all 18 built-in reference-evaluator verification suites for CLI --self-test (parity last).
+# Runs all 19 built-in reference-evaluator verification suites for CLI --self-test (parity last).
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_run_self_test() -> int:
     return xae_run_all_suites([
@@ -2984,6 +2986,7 @@ def xae_run_self_test() -> int:
         "t9c",
         "t11",
         "t12",
+        "t15",
         "parity"
     ], None, None)
 

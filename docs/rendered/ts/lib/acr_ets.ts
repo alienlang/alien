@@ -213,7 +213,7 @@ export namespace acr_ets {
       return data;
     } else {
       const entry = head(entries);
-      return etsWriteEntries(mapPut(data, head(entry), tail(entry)), tail(entries));
+      return etsWriteEntries(mapPut(data, entry[0], entry[1]), tail(entries));
     }
   }
 
@@ -509,7 +509,7 @@ export namespace acr_ets {
       return groups;
     } else {
       const entry = head(entries);
-      const idx = etsHashKey(head(entry), n);
+      const idx = etsHashKey(entry[0], n);
       return etsGroupEntries(tail(entries), n, mapPut(groups, idx, cons(entry, al_map_get_or(groups, idx, null))));
     }
   }

@@ -896,20 +896,26 @@ xar_sw_render_compound_type(Ty, Kw, Env, Stbl, Tpset, EffTp) ->
         end
     end.
 
-%% Translate any Alien gradual type expression into Swift type syntax, preserving Wave-T12 refinements and singletons.
+%% Translate any Alien gradual type expression into Swift type syntax, preserving Wave-T12/T15 refinements, singletons, records, and projections.
 % -spec xar_sw_render_type_tp(any(), any(), any(), any(), any()) -> string().
 xar_sw_render_type_tp(Ty0, Kw, Env, Stbl, Tpset) ->
     Ty = xar_canon_or_nil_ty(Ty0),
     EffTp = xar_eff_tpset(Tpset, Stbl),
-    case al_truthy(xar_t12_sym_lit_p(Ty)) of
-        true -> ("String" ++ xar_sk_sym_cmt([xar_t12_sym_lit_name(Ty)]));
-        false -> case al_truthy(xar_t12_refine_p(Ty, Stbl, xar_env_to_mod_ctx(Env))) of
-            true -> (xar_sw_render_type_tp(xar_t12_refine_base(Ty), Kw, Env, Stbl, Tpset) ++ " /* " ++ xar_sk_sanitize_blk_cmt(xar_t12_refine_note(Ty)) ++ " */");
-            false -> case is_atom(Ty) of
-                true -> xar_sw_render_atom_type(Ty, Kw, Env, Stbl, EffTp);
-                false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
-                    true -> xar_sw_render_compound_type(Ty, Kw, Env, Stbl, Tpset, EffTp);
-                    false -> "Any?"
+    case al_truthy(xar_t15_record_p(Ty)) of
+        true -> xar_t15_render_record(Ty, "swift", Kw, Env, Stbl, EffTp);
+        false -> case al_truthy(xar_t15_projection_trait(Ty, Stbl)) of
+            true -> xar_t15_sw_render_projection(Ty, Kw, Env, Stbl, EffTp);
+            false -> case al_truthy(xar_t12_sym_lit_p(Ty)) of
+                true -> ("String" ++ xar_sk_sym_cmt([xar_t12_sym_lit_name(Ty)]));
+                false -> case al_truthy(xar_t12_refine_p(Ty, Stbl, xar_env_to_mod_ctx(Env))) of
+                    true -> (xar_sw_render_type_tp(xar_t12_refine_base(Ty), Kw, Env, Stbl, Tpset) ++ " /* " ++ xar_sk_sanitize_blk_cmt(xar_t12_refine_note(Ty)) ++ " */");
+                    false -> case is_atom(Ty) of
+                        true -> xar_sw_render_atom_type(Ty, Kw, Env, Stbl, EffTp);
+                        false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
+                            true -> xar_sw_render_compound_type(Ty, Kw, Env, Stbl, Tpset, EffTp);
+                            false -> "Any?"
+                        end
+                    end
                 end
             end
         end
@@ -1062,33 +1068,44 @@ xar_sw_bool_expr_p(Expr, Env, Stbl) ->
             false -> case ((is_list(Expr) andalso Expr =/= []) andalso is_atom(al_car(Expr))) of
                 true -> Hn = al_str(al_car(Expr)),
                 Args = al_cdr(Expr),
-                case ((Hn =:= "progn") orelse (Hn =:= "with-arena")) of
-                    true -> case (is_list(Args) andalso Args =/= []) of
+                case ((Hn =:= "__xar_t15_call") andalso (is_list(Args) andalso Args =/= [])) of
+                    true -> Rt = al_nth(5, al_car(Args)),
+                    case is_atom(Rt) of
                         true ->
-                            xar_sw_bool_expr_p(xar_list_last(Args), Env, Stbl);
+                            xar_str_eq2(string:lowercase(al_str(Rt)), "bool", "boolean");
                         false -> nil
                     end;
-                    false -> case (((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) andalso
-                        (is_list(Args) andalso Args =/= []) andalso
-                        al_pairp(al_cdr(Args))) of
-                        true -> xar_sw_bool_expr_p(xar_list_last(al_cdr(Args)), Env, Stbl);
-                        false -> case (al_truthy(xar_str_eq2(Hn, "mv-let", "bind")) andalso
-                            (is_list(Args) andalso Args =/= []) andalso
-                            al_pairp(al_cdr(Args)) andalso
-                            al_pairp(al_cdr(al_cdr(Args)))) of
-                            true -> xar_sw_bool_expr_p(xar_list_last(al_cdr(al_cdr(Args))), Env, Stbl);
-                            false -> case ((Hn =:= "if") andalso (xar_proper_list_len(Args) >= 3)) of
-                                true -> case al_truthy(xar_sw_bool_expr_p(al_car(al_cdr(Args)), Env, Stbl)) of
-                                    true ->
-                                        xar_sw_bool_expr_p(al_car(al_cdr(al_cdr(Args))), Env, Stbl);
-                                    false -> nil
-                                end;
-                                false -> case ((xar_proper_list_len(Args) =:= 1) andalso
-                                    (not al_null(xar_sw_prescan_lookup("__sw_preds", Hn, Env, Stbl)))) of
-                                    true -> true;
-                                    false -> case (not al_null(xar_sw_prescan_lookup("__sw_bfns", Hn, Env, Stbl))) of
-                                        true -> true;
-                                        false -> nil
+                    false -> case (al_truthy(xar_str_eq2(Hn, "has", "map-has")) andalso (xar_proper_list_len(Args) =:= 2)) of
+                        true -> true;
+                        false -> case ((Hn =:= "progn") orelse (Hn =:= "with-arena")) of
+                            true -> case (is_list(Args) andalso Args =/= []) of
+                                true ->
+                                    xar_sw_bool_expr_p(xar_list_last(Args), Env, Stbl);
+                                false -> nil
+                            end;
+                            false -> case (((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) andalso
+                                (is_list(Args) andalso Args =/= []) andalso
+                                al_pairp(al_cdr(Args))) of
+                                true -> xar_sw_bool_expr_p(xar_list_last(al_cdr(Args)), Env, Stbl);
+                                false -> case (al_truthy(xar_str_eq2(Hn, "mv-let", "bind")) andalso
+                                    (is_list(Args) andalso Args =/= []) andalso
+                                    al_pairp(al_cdr(Args)) andalso
+                                    al_pairp(al_cdr(al_cdr(Args)))) of
+                                    true -> xar_sw_bool_expr_p(xar_list_last(al_cdr(al_cdr(Args))), Env, Stbl);
+                                    false -> case ((Hn =:= "if") andalso (xar_proper_list_len(Args) >= 3)) of
+                                        true -> case al_truthy(xar_sw_bool_expr_p(al_car(al_cdr(Args)), Env, Stbl)) of
+                                            true ->
+                                                xar_sw_bool_expr_p(al_car(al_cdr(al_cdr(Args))), Env, Stbl);
+                                            false -> nil
+                                        end;
+                                        false -> case ((xar_proper_list_len(Args) =:= 1) andalso
+                                            (not al_null(xar_sw_prescan_lookup("__sw_preds", Hn, Env, Stbl)))) of
+                                            true -> true;
+                                            false -> case (not al_null(xar_sw_prescan_lookup("__sw_bfns", Hn, Env, Stbl))) of
+                                                true -> true;
+                                                false -> nil
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -1293,14 +1310,18 @@ xar_sw_render_infix(Hn, Args, Env, Stbl) ->
         end
     end.
 
-%% Pair alternating key/value expressions into Swift `k: v` dictionary literal entries.
+%% Pair alternating key/value expressions into Swift `k: v` dictionary literal entries, boxing `nil` for `[AnyHashable: Any]`.
 % local
 xar_sw_map_pairs(Vals, Acc) ->
     case (Vals =:= nil orelse Vals =:= []) of
         true -> lists:reverse(Acc);
         false ->
             K = al_car(Vals),
-            V = al_list_head_or(al_cdr(Vals), "nil"),
+            V0 = al_list_head_or(al_cdr(Vals), "nil"),
+            V = case (V0 =:= "nil") of
+                true -> "Optional<Any>.none as Any";
+                false -> V0
+            end,
             Rem = case al_pairp(al_cdr(Vals)) of
                 true -> al_cdr(al_cdr(Vals));
                 false -> nil
@@ -1630,54 +1651,86 @@ xar_sw_render_std_builtin(Hn, Args, N, Env, Stbl) ->
                             false -> string_join(Vals, " + ")
                         end
                     end;
-                    false -> case (al_truthy(xar_str_eq2(Hn, "str", "int->str")) andalso (N =:= 1)) of
+                    false -> case (((Hn =:= "str") orelse (Hn =:= "int->str") orelse (Hn =:= "number-to-string")) andalso
+                        (N =:= 1)) of
                         true -> ("String(" ++ xar_sw_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                        false -> case ((Hn =:= "int") andalso (N =:= 1)) of
-                            true -> ("Int64(" ++ xar_sw_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                            false -> case ((Hn =:= "f64") andalso (N =:= 1)) of
-                                true -> ("Double(" ++ xar_sw_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                false -> case ((Hn =:= "cons") andalso (N =:= 2)) of
-                                    true -> ("(" ++ xar_sw_render_expr(al_car(Args), Env, Stbl) ++ ", " ++ xar_sw_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ")");
-                                    false -> case ((Hn =:= "car") andalso (N =:= 1)) of
-                                        true -> (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ ".0");
-                                        false -> case ((Hn =:= "cdr") andalso (N =:= 1)) of
-                                            true -> (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ ".1");
-                                            false -> case ((Hn =:= "list") andalso (N =:= 0)) of
-                                                true -> "[]";
-                                                false -> case ((Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "__xa_vec_lit")) of
-                                                    true -> xar_fmt_delim("[", "]", xar_sw_render_expr_list(Args, Env, Stbl, nil), "    ", nil, 96);
-                                                    false -> case ((Hn =:= "make-map") andalso (N =:= 0)) of
-                                                        true -> "[:]";
-                                                        false -> case (Hn =:= "map") of
-                                                            true -> xar_sw_render_map_expr(Args, Env, Stbl);
-                                                            false -> case (((Hn =:= "vec-ref") orelse
-                                                                    (Hn =:= "at") orelse
-                                                                    (Hn =:= "i64-vec-ref") orelse
-                                                                    (Hn =:= "f64-vec-ref") orelse
-                                                                    (Hn =:= "i32-vec-ref") orelse
-                                                                    (Hn =:= "f32-vec-ref") orelse
-                                                                    (Hn =:= "u8-vec-ref")) andalso
-                                                                (N =:= 2)) of
-                                                                true -> (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ "[" ++ xar_sw_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ "]");
-                                                                false -> case (((Hn =:= "map-get") orelse (Hn =:= "get")) andalso (N =:= 2)) of
+                        false -> case ((Hn =:= "string-to-number") andalso (N =:= 1)) of
+                            true -> ("(Int64(" ++ xar_sw_render_expr(al_car(Args), Env, Stbl) ++ ") ?? 0)");
+                            false -> case ((Hn =:= "int") andalso (N =:= 1)) of
+                                true -> ("Int64(" ++ xar_sw_render_expr(al_car(Args), Env, Stbl) ++ ")");
+                                false -> case ((Hn =:= "f64") andalso (N =:= 1)) of
+                                    true -> ("Double(" ++ xar_sw_render_expr(al_car(Args), Env, Stbl) ++ ")");
+                                    false -> case ((Hn =:= "cons") andalso (N =:= 2)) of
+                                        true -> ("(" ++ xar_sw_render_expr(al_car(Args), Env, Stbl) ++ ", " ++ xar_sw_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ")");
+                                        false -> case ((Hn =:= "car") andalso (N =:= 1)) of
+                                            true -> (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ ".0");
+                                            false -> case ((Hn =:= "cdr") andalso (N =:= 1)) of
+                                                true -> (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ ".1");
+                                                false -> case ((Hn =:= "list") andalso (N =:= 0)) of
+                                                    true -> "[]";
+                                                    false -> case ((Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "__xa_vec_lit")) of
+                                                        true -> xar_fmt_delim("[", "]", xar_sw_render_expr_list(Args, Env, Stbl, nil), "    ", nil, 96);
+                                                        false -> case ((Hn =:= "make-map") andalso (N =:= 0)) of
+                                                            true -> "[:]";
+                                                            false -> case (Hn =:= "map") of
+                                                                true -> xar_sw_render_map_expr(Args, Env, Stbl);
+                                                                false -> case (((Hn =:= "vec-ref") orelse
+                                                                        (Hn =:= "at") orelse
+                                                                        (Hn =:= "i64-vec-ref") orelse
+                                                                        (Hn =:= "f64-vec-ref") orelse
+                                                                        (Hn =:= "i32-vec-ref") orelse
+                                                                        (Hn =:= "f32-vec-ref") orelse
+                                                                        (Hn =:= "u8-vec-ref")) andalso
+                                                                    (N =:= 2)) of
                                                                     true -> (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ "[" ++ xar_sw_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ "]");
-                                                                    false -> case (((Hn =:= "map-get-or") orelse (Hn =:= "get-or")) andalso (N =:= 3)) of
-                                                                        true -> (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ "[" ++ xar_sw_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ", default: " ++ xar_sw_render_expr(al_car(al_cdr(al_cdr(Args))), Env, Stbl) ++ "]");
-                                                                        false -> case (((Hn =:= "string-length") orelse
-                                                                                (Hn =:= "vec-len") orelse
-                                                                                (Hn =:= "map-len") orelse
-                                                                                (Hn =:= "length") orelse
-                                                                                (Hn =:= "i64-vec-len") orelse
-                                                                                (Hn =:= "f64-vec-len") orelse
-                                                                                (Hn =:= "i32-vec-len") orelse
-                                                                                (Hn =:= "f32-vec-len") orelse
-                                                                                (Hn =:= "u8-vec-len") orelse
-                                                                                (Hn =:= "len")) andalso
-                                                                            (N =:= 1)) of
-                                                                            true -> (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ ".count");
-                                                                            false -> case ((Hn =:= "print") andalso (N >= 1)) of
-                                                                                true -> ("print(" ++ string_join(xar_sw_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                false -> nil
+                                                                    false -> case (((Hn =:= "map-get") orelse (Hn =:= "get")) andalso (N =:= 2)) of
+                                                                        true -> case xar_t15_sw_record_get(al_car(Args), al_car(al_cdr(Args)), Env, Stbl) of
+                                                                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                                            _ ->
+                                                                                (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ "[" ++ xar_sw_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ "]")
+                                                                        end;
+                                                                        false -> case (((Hn =:= "map-get-or") orelse (Hn =:= "get-or")) andalso (N =:= 3)) of
+                                                                            true -> case xar_t15_sw_record_get_or(
+                                                                                al_car(Args),
+                                                                                al_car(al_cdr(Args)),
+                                                                                al_car(al_cdr(al_cdr(Args))),
+                                                                                Env,
+                                                                                Stbl
+                                                                            ) of
+                                                                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                                                _ ->
+                                                                                    (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ "[" ++ xar_sw_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ", default: " ++ xar_sw_render_expr(al_car(al_cdr(al_cdr(Args))), Env, Stbl) ++ "]")
+                                                                            end;
+                                                                            false -> case (al_truthy(xar_str_eq2(Hn, "has", "map-has")) andalso (N =:= 2)) of
+                                                                                true -> ("(" ++ xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ ".index(forKey: " ++ xar_sw_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ") != nil)");
+                                                                                false -> case (al_truthy(xar_str_eq2(Hn, "put", "map-put")) andalso (N =:= 3)) of
+                                                                                    true -> V0 = xar_sw_render_expr(al_car(al_cdr(al_cdr(Args))), Env, Stbl),
+                                                                                    V = case (V0 =:= "nil") of
+                                                                                        true -> "Optional<Any>.none as Any";
+                                                                                        false -> V0
+                                                                                    end,
+                                                                                    (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ ".merging([" ++ xar_sw_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ": " ++ V ++ "]) { _, new in new }");
+                                                                                    false -> case (al_truthy(xar_str_eq2(Hn, "del", "map-del")) andalso (N =:= 2)) of
+                                                                                        true -> (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ ".filter { $0.key != " ++ xar_sw_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ " }");
+                                                                                        false -> case (((Hn =:= "string-length") orelse
+                                                                                                (Hn =:= "vec-len") orelse
+                                                                                                (Hn =:= "map-len") orelse
+                                                                                                (Hn =:= "length") orelse
+                                                                                                (Hn =:= "i64-vec-len") orelse
+                                                                                                (Hn =:= "f64-vec-len") orelse
+                                                                                                (Hn =:= "i32-vec-len") orelse
+                                                                                                (Hn =:= "f32-vec-len") orelse
+                                                                                                (Hn =:= "u8-vec-len") orelse
+                                                                                                (Hn =:= "len")) andalso
+                                                                                            (N =:= 1)) of
+                                                                                            true -> ("Int64(" ++ xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ ".count)");
+                                                                                            false -> case ((Hn =:= "print") andalso (N >= 1)) of
+                                                                                                true -> ("print(" ++ string_join(xar_sw_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
+                                                                                                false -> nil
+                                                                                            end
+                                                                                        end
+                                                                                    end
+                                                                                end
                                                                             end
                                                                         end
                                                                     end
@@ -1706,32 +1759,36 @@ xar_sw_render_builtin_expr(Expr, Env, Stbl) ->
     Args = al_cdr(Expr),
     Hn = al_str(Hd),
     N = xar_proper_list_len(Args),
-    case ((not al_truthy(xar_go_special_head_p(Hn))) andalso
-        (not al_null(maps:get(Hn, xar_env_rmap(Env), nil)))) of
-        true -> xar_fmt_delim(
-            (xar_sw_env_lookup(Hn, Env, Stbl) ++ "("),
-            ")",
-            xar_sw_render_expr_list(Args, Env, Stbl, nil),
-            "    ",
-            nil,
-            96
-        );
-        false -> case (Hn =:= "quote") of
-            true -> case (is_list(Args) andalso Args =/= []) of
-                true -> xar_sw_render_quote(al_car(Args));
-                false -> "nil"
-            end;
-            false -> case (Hn =:= "quasiquote") of
-                true -> case (is_list(Args) andalso Args =/= []) of
-                    true -> xar_sw_render_qq(al_car(Args), Env, Stbl, 1);
-                    false -> "nil"
-                end;
-                false -> case ((Hn =:= "unquote") andalso (N =:= 1)) of
-                    true -> xar_sw_render_expr(al_car(Args), Env, Stbl);
-                    false -> case ((Hn =:= "unquote-splicing") andalso (N =:= 1)) of
-                        true -> ("alUnquoteSplice(" ++ xar_sw_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                        false -> case (Hn =:= "catch-return") of
-                            true -> ("alCatchReturn({\n" ++ xar_sw_render_stmts(
+    case (Hn =:= "__xar_t15_call") of
+        true -> xar_t15_sw_render_call(Args, Env, Stbl);
+        false -> case (Hn =:= "__xar_t15_generic") of
+            true -> xar_t15_sw_render_generic_call(Args, Env, Stbl);
+            false -> case ((not al_truthy(xar_go_special_head_p(Hn))) andalso
+                (not al_null(maps:get(Hn, xar_env_rmap(Env), nil)))) of
+                true -> xar_fmt_delim(
+                    (xar_sw_env_lookup(Hn, Env, Stbl) ++ "("),
+                    ")",
+                    xar_sw_render_expr_list(Args, Env, Stbl, nil),
+                    "    ",
+                    nil,
+                    96
+                );
+                false -> case (Hn =:= "quote") of
+                    true -> case (is_list(Args) andalso Args =/= []) of
+                        true -> xar_sw_render_quote(al_car(Args));
+                        false -> "nil"
+                    end;
+                    false -> case (Hn =:= "quasiquote") of
+                        true -> case (is_list(Args) andalso Args =/= []) of
+                            true -> xar_sw_render_qq(al_car(Args), Env, Stbl, 1);
+                            false -> "nil"
+                        end;
+                        false -> case ((Hn =:= "unquote") andalso (N =:= 1)) of
+                            true -> xar_sw_render_expr(al_car(Args), Env, Stbl);
+                            false -> case ((Hn =:= "unquote-splicing") andalso (N =:= 1)) of
+                                true -> ("alUnquoteSplice(" ++ xar_sw_render_expr(al_car(Args), Env, Stbl) ++ ")");
+                                false -> case (Hn =:= "catch-return") of
+                                    true -> ("alCatchReturn({\n" ++ xar_sw_render_stmts(
     case (Args =:= nil orelse Args =:= []) of
         true -> [nil];
         false -> Args
@@ -1742,78 +1799,80 @@ xar_sw_render_builtin_expr(Expr, Env, Stbl) ->
     Stbl,
     nil
 ) ++ "})");
-                            false -> case (Hn =:= "return-val") of
-                                true -> ("alReturnVal(" ++ case (Args =:= nil orelse Args =:= []) of
+                                    false -> case (Hn =:= "return-val") of
+                                        true -> ("alReturnVal(" ++ case (Args =:= nil orelse Args =:= []) of
     true -> "nil";
     false -> xar_sw_render_expr(al_car(Args), Env, Stbl)
 end ++ ")");
-                                false -> case (Hn =:= "->>") of
-                                    true -> xar_sw_render_expr(xar_desugar_thread(Args, Env), Env, Stbl);
-                                    false -> case al_truthy(xar_sw_infix_op(Hn)) of
-                                        true -> xar_sw_render_infix(Hn, Args, Env, Stbl);
-                                        false -> case ((Hn =:= "if") andalso (N >= 2)) of
-                                            true -> C = xar_sw_render_cond(al_car(Args), Env, Stbl),
-                                            Th = xar_sw_render_expr(al_car(al_cdr(Args)), Env, Stbl),
-                                            El = case (N >= 3) of
-                                                true -> xar_sw_render_expr(al_car(al_cdr(al_cdr(Args))), Env, Stbl);
-                                                false -> "nil"
-                                            end,
-                                            case (al_truthy(xar_str_contains_p(C, "\n")) orelse
-                                                al_truthy(xar_str_contains_p(Th, "\n")) orelse
-                                                al_truthy(xar_str_contains_p(El, "\n"))) of
-                                                true -> xar_sw_render_iife(Expr, Env, Stbl);
-                                                false -> ("(" ++ C ++ " ? " ++ Th ++ " : " ++ El ++ ")")
-                                            end;
-                                            false -> case ((Hn =:= "funcall") andalso (N >= 1)) of
-                                                true -> (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ "(" ++ string_join(xar_sw_render_expr_list(al_cdr(Args), Env, Stbl, nil), ", ") ++ ")");
-                                                false -> case (Hn =:= "values") of
-                                                    true -> Vals = xar_sw_render_expr_list(Args, Env, Stbl, nil),
-                                                    case (Vals =:= nil orelse Vals =:= []) of
-                                                        true -> "()";
-                                                        false -> case al_null(al_cdr(Vals)) of
-                                                            true -> al_car(Vals);
-                                                            false -> ("(" ++ string_join(Vals, ", ") ++ ")")
-                                                        end
+                                        false -> case (Hn =:= "->>") of
+                                            true -> xar_sw_render_expr(xar_desugar_thread(Args, Env), Env, Stbl);
+                                            false -> case al_truthy(xar_sw_infix_op(Hn)) of
+                                                true -> xar_sw_render_infix(Hn, Args, Env, Stbl);
+                                                false -> case ((Hn =:= "if") andalso (N >= 2)) of
+                                                    true -> C = xar_sw_render_cond(al_car(Args), Env, Stbl),
+                                                    Th = xar_sw_render_expr(al_car(al_cdr(Args)), Env, Stbl),
+                                                    El = case (N >= 3) of
+                                                        true -> xar_sw_render_expr(al_car(al_cdr(al_cdr(Args))), Env, Stbl);
+                                                        false -> "nil"
+                                                    end,
+                                                    case (al_truthy(xar_str_contains_p(C, "\n")) orelse
+                                                        al_truthy(xar_str_contains_p(Th, "\n")) orelse
+                                                        al_truthy(xar_str_contains_p(El, "\n"))) of
+                                                        true -> xar_sw_render_iife(Expr, Env, Stbl);
+                                                        false -> ("(" ++ C ++ " ? " ++ Th ++ " : " ++ El ++ ")")
                                                     end;
-                                                    false -> case (Hn =:= "lambda") of
-                                                        true -> case (is_list(Args) andalso Args =/= []) of
-                                                            true -> xar_sw_render_lambda_expr(al_car(Args), al_cdr(Args), Env, Stbl);
-                                                            false -> xar_sw_render_lambda_expr(nil, nil, Env, Stbl)
-                                                        end;
-                                                        false -> case (Hn =:= "error") of
-                                                            true -> Vals_1 = xar_sw_render_expr_list(Args, Env, Stbl, nil),
-                                                            ("fatalError(" ++ al_list_head_or(Vals_1, "\"error\"") ++ ")");
-                                                            false -> case ((Hn =:= "let") orelse
-                                                                (Hn =:= "par-let") orelse
-                                                                (Hn =:= "let*") orelse
-                                                                (Hn =:= "mv-let") orelse
-                                                                (Hn =:= "bind") orelse
-                                                                (Hn =:= "progn") orelse
-                                                                (Hn =:= "with-arena") orelse
-                                                                (Hn =:= "cond") orelse
-                                                                (Hn =:= "case") orelse
-                                                                (Hn =:= "match") orelse
-                                                                (Hn =:= "recv-match") orelse
-                                                                (Hn =:= "setq") orelse
-                                                                (Hn =:= "while")) of
-                                                                true -> xar_sw_render_iife(Expr, Env, Stbl);
-                                                                false -> Std = xar_sw_render_std_builtin(Hn, Args, N, Env, Stbl),
-                                                                case (not (Std =:= nil orelse Std =:= [])) of
-                                                                    true -> Std;
-                                                                    false ->
-                                                                        Sa = xar_sw_try_struct_or_adt_call(Hn, Args, N, Env, Stbl),
-                                                                        case (not (Sa =:= nil orelse Sa =:= [])) of
-                                                                            true -> Sa;
+                                                    false -> case ((Hn =:= "funcall") andalso (N >= 1)) of
+                                                        true -> (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ "(" ++ string_join(xar_sw_render_expr_list(al_cdr(Args), Env, Stbl, nil), ", ") ++ ")");
+                                                        false -> case (Hn =:= "values") of
+                                                            true -> Vals = xar_sw_render_expr_list(Args, Env, Stbl, nil),
+                                                            case (Vals =:= nil orelse Vals =:= []) of
+                                                                true -> "()";
+                                                                false -> case al_null(al_cdr(Vals)) of
+                                                                    true -> al_car(Vals);
+                                                                    false -> ("(" ++ string_join(Vals, ", ") ++ ")")
+                                                                end
+                                                            end;
+                                                            false -> case (Hn =:= "lambda") of
+                                                                true -> case (is_list(Args) andalso Args =/= []) of
+                                                                    true -> xar_sw_render_lambda_expr(al_car(Args), al_cdr(Args), Env, Stbl);
+                                                                    false -> xar_sw_render_lambda_expr(nil, nil, Env, Stbl)
+                                                                end;
+                                                                false -> case (Hn =:= "error") of
+                                                                    true -> Vals_1 = xar_sw_render_expr_list(Args, Env, Stbl, nil),
+                                                                    ("fatalError(" ++ al_list_head_or(Vals_1, "\"error\"") ++ ")");
+                                                                    false -> case ((Hn =:= "let") orelse
+                                                                        (Hn =:= "par-let") orelse
+                                                                        (Hn =:= "let*") orelse
+                                                                        (Hn =:= "mv-let") orelse
+                                                                        (Hn =:= "bind") orelse
+                                                                        (Hn =:= "progn") orelse
+                                                                        (Hn =:= "with-arena") orelse
+                                                                        (Hn =:= "cond") orelse
+                                                                        (Hn =:= "case") orelse
+                                                                        (Hn =:= "match") orelse
+                                                                        (Hn =:= "recv-match") orelse
+                                                                        (Hn =:= "setq") orelse
+                                                                        (Hn =:= "while")) of
+                                                                        true -> xar_sw_render_iife(Expr, Env, Stbl);
+                                                                        false -> Std = xar_sw_render_std_builtin(Hn, Args, N, Env, Stbl),
+                                                                        case (not (Std =:= nil orelse Std =:= [])) of
+                                                                            true -> Std;
                                                                             false ->
-                                                                                xar_fmt_delim(
-                                                                                    (xar_sw_env_lookup(Hn, Env, Stbl) ++ "("),
-                                                                                    ")",
-                                                                                    xar_sw_render_expr_list(Args, Env, Stbl, nil),
-                                                                                    "    ",
-                                                                                    nil,
-                                                                                    96
-                                                                                )
+                                                                                Sa = xar_sw_try_struct_or_adt_call(Hn, Args, N, Env, Stbl),
+                                                                                case (not (Sa =:= nil orelse Sa =:= [])) of
+                                                                                    true -> Sa;
+                                                                                    false ->
+                                                                                        xar_fmt_delim(
+                                                                                            (xar_sw_env_lookup(Hn, Env, Stbl) ++ "("),
+                                                                                            ")",
+                                                                                            xar_sw_render_expr_list(Args, Env, Stbl, nil),
+                                                                                            "    ",
+                                                                                            nil,
+                                                                                            96
+                                                                                        )
+                                                                                end
                                                                         end
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -1928,6 +1987,13 @@ al_len(B) when is_binary(B) -> byte_size(B).
 
 al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
 al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].

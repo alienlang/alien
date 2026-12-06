@@ -1660,7 +1660,7 @@ def xac_format_bad_mod_arg(arg: Any) -> str:
 
 # Validate one (import <sym>) form against module naming rules and self-import cycles, deduplicating seen imports.
 def xac_check_import_form(form: tuple[Any, Any], cur_mod: Any, seen_imps: XacStrset, imps_rev: XacStrlist) -> XacResult[Any]:
-    if (not pairp(tail(form))):
+    if (not pairp(form[1])):
         return cons(None, "Security error: invalid module name: ")
     else:
         arg = head(tail(form))

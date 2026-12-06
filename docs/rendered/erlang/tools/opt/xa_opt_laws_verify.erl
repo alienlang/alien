@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 188 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 190 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xao_compile_pat_args/3, xao_compile_pat/2, xao_pat_var_seq_loop/2, xao_pat_var_seq/1, xao_pat_size_loop/2, xao_pat_size/1, xao_uniq_syms_loop/2, xao_all_in_list_p/2, xao_make_law_ex/9, xao_total_reqs_for_vars/2, xao_make_law/5, xao_law_name/1, xao_law_bidi/1, xao_law_vars/1, xao_law_lhs/1, xao_law_rhs/1, xao_law_fwd_pure/1, xao_law_bwd_pure/1, xao_law_lhs_sz/1, xao_law_rhs_sz/1, xao_law_fwd_reqs/1, xao_law_bwd_reqs/1, xao_dir_safe_p/2, xao_build_law_map_loop/2, xao_build_law_map/1, xao_parse_law_form/1, xao_ls_pow2/1, xao_ls_fix_wrap/1, xao_ls_fix_op_p/1, xao_ls_eval_args/3, xao_ls_fold/3, xao_ls_apply/2, xao_ls_eval/2, xao_ls_unsupported_args/1, xao_ls_unsupported/1, xao_ls_special/1, xao_ls_sample/2, xao_ls_assign/3, xao_ls_trial/2, xao_law_sanity_loop/3, xao_law_sanity/1, xao_law_unchecked_note/1, xao_parse_law_forms_loop/3, xao_parse_law_forms/1, xao_load_laws_file/1, xao_const_fold_op_p/1, xao_fold_fixnum_result/1, xao_eval_const_fold/3, xao_eval_generic_fold/3, xao_match_sexp_list/3, xao_match_sexp/3, xao_subst_sexp_list/3, xao_subst_sexp/2, xao_int_lit_p/1, xao_var_is_fix_p/2, xao_var_is_int_p/2, xao_var_is_nonfix_typed_p/2, xao_var_is_num_typed_p/2, xao_var_is_list_p/2, xao_last_elem/1, xao_fix_op_p/1, xao_int_ret1_op_p/1, xao_int_expr_list_p/3, xao_int_result_p/3, xao_fix_result_p/3, xao_total_fix_list_p/3, xao_total_fix_p/3, xao_total_int_list_p/3, xao_total_int_p/3, xao_list_result_p/3, xao_total_pred1_op_p/1, xao_total_cmp_int_op_p/1, xao_total_cmp_fix_op_p/1, xao_total_expr_list_ctx_p/4, xao_total_expr_ctx_p/4, xao_total_expr_p/3, xao_expr_satisfies_req_ctx_p/5, xao_expr_satisfies_req_p/4, xao_pat_uses_shadow_list_p/2, xao_pat_uses_shadow_p/2, xao_check_env_pure_ctx/5, xao_check_env_pure/4, xao_check_env_reqs_ctx/5, xao_check_env_reqs/4, xao_type_narrowing_law_p/1, xao_branch_class/3, xao_if_branches_same_class_p/4, xao_trivial_term_p/3, xao_if_drop_ok_p/4, xao_root_narrow_ok_p/6, xao_i64_law_p/1, xao_exact_int_safe_law_p/1, xao_raw_i64_ftys_p/2, xao_match_clause_iv/6, xao_expr_has_nonfix_typed_ctx_p/4, xao_expr_has_num_typed_ctx_p/4, xao_expr_has_nonfix_typed_p/2, xao_expr_has_num_typed_p/2, xao_expr_taint_kind_ctx/4, xao_expr_taint_kind/3, xao_scrutinee_pvar_kind_ctx/5, xao_scrutinee_pvar_kind/4, xao_intvars_put_syms/3, xao_intvars_bind_pat_vars/3, xao_env_has_nonfix_typed_ctx_p/5, xao_env_has_nonfix_typed_p/3, xao_law_exact_int_blocked_ctx_p/6, xao_law_exact_int_blocked_p/4, xao_push_ni_exprs/4, xao_push_ni_cond/5, xao_push_ni_case/5, xao_push_ni_match/7, xao_bind_mv_values_loop/6, xao_bind_mv_single_loop/5, xao_bind_update_mv_intvars/6, xao_expr_may_be_non_int_loop_ctx/2, xao_expr_may_be_non_int_ctx_p/4, xao_expr_may_be_non_int_p/3, xao_env_has_non_int_ctx_p/5, xao_env_has_non_int_p/4, xao_law_type_ok_k_ctx_p/7, xao_law_type_ok_k_p/6, xao_verify_root_step/8, xao_verify_root_step_k_ctx/10, xao_verify_root_step_k/9, xao_find_single_diff_loop/3, xao_find_single_bind_diff/3, xao_bind_update_intvars_into_ctx/5, xao_bind_update_intvars_into/4, xao_bind_update_intvars_ctx/4, xao_bind_update_intvars/3, xao_let_update_envs_ctx/6, xao_let_update_envs/5, xao_letstar_step_envs/4, xao_find_single_diff_prefix/4, xao_find_single_bind_diff_iv/4, xao_find_letstar_bind_diff_ctx/7, xao_find_letstar_bind_diff/6, xao_letstar_final_envs_ctx/5, xao_letstar_final_envs/4, xao_binds_rhs_setq_syms/2, xao_vstep_let/9, xao_vstep_letstar/9, xao_vstep_lambda/9, xao_vstep_mv_bind/9, xao_vstep_case/9, xao_vstep_match/10, xao_vstep_cond/9, xao_verify_one_step_ctx_eff/9, xao_verify_one_step_ctx/8, xao_verify_one_step/6, xao_verify_chain_loop/7, xao_verify_chain_loop_k_ctx/9, xao_verify_chain_loop_k/8, xao_verify_rewrite_ctx/7, xao_verify_rewrite_with/5, xao_verify_rewrite/4, al_toplevel/0]).
+-export([xao_compile_pat_args/3, xao_compile_pat/2, xao_pat_var_seq_loop/2, xao_pat_var_seq/1, xao_pat_size_loop/2, xao_pat_size/1, xao_uniq_syms_loop/2, xao_all_in_list_p/2, xao_make_law_ex/9, xao_total_reqs_for_vars/2, xao_make_law/5, xao_law_name/1, xao_law_bidi/1, xao_law_vars/1, xao_law_lhs/1, xao_law_rhs/1, xao_law_fwd_pure/1, xao_law_bwd_pure/1, xao_law_lhs_sz/1, xao_law_rhs_sz/1, xao_law_fwd_reqs/1, xao_law_bwd_reqs/1, xao_dir_safe_p/2, xao_build_law_map_loop/2, xao_build_law_map/1, xao_parse_law_form/1, xao_ls_pow2/1, xao_ls_fix_wrap/1, xao_ls_fix_op_p/1, xao_ls_eval_args/3, xao_ls_fold/3, xao_ls_apply/2, xao_ls_eval/2, xao_ls_unsupported_args/1, xao_ls_unsupported/1, xao_ls_special/1, xao_ls_sample/2, xao_ls_assign/3, xao_ls_trial/2, xao_law_sanity_loop/3, xao_law_sanity/1, xao_law_unchecked_note/1, xao_parse_law_forms_loop/3, xao_parse_law_forms/1, xao_load_laws_file/1, xao_const_fold_op_p/1, xao_fold_fixnum_result/1, xao_eval_const_fold/3, xao_eval_generic_fold/3, xao_match_sexp_list/3, xao_match_sexp/3, xao_subst_sexp_list/3, xao_subst_sexp/2, xao_int_lit_p/1, xao_var_is_fix_p/2, xao_var_is_int_p/2, xao_var_is_nonfix_typed_p/2, xao_var_is_num_typed_p/2, xao_var_is_list_p/2, xao_last_elem/1, xao_fix_op_p/1, xao_int_ret1_op_p/1, xao_int_expr_list_p/3, xao_int_result_p/3, xao_fix_result_p/3, xao_total_fix_list_p/3, xao_total_fix_p/3, xao_total_int_list_p/3, xao_total_int_p/3, xao_list_result_p/3, xao_total_pred1_op_p/1, xao_total_cmp_int_op_p/1, xao_total_cmp_fix_op_p/1, xao_total_expr_list_ctx_p/4, xao_total_expr_ctx_p/4, xao_total_expr_p/3, xao_expr_satisfies_req_ctx_p/5, xao_expr_satisfies_req_p/4, xao_pat_uses_shadow_list_p/2, xao_pat_uses_shadow_p/2, xao_check_env_pure_ctx/5, xao_check_env_pure/4, xao_check_env_reqs_ctx/5, xao_check_env_reqs/4, xao_type_narrowing_law_p/1, xao_branch_class/3, xao_if_branches_same_class_p/4, xao_trivial_term_p/3, xao_if_drop_ok_p/4, xao_root_narrow_ok_p/6, xao_i64_law_p/1, xao_exact_int_safe_law_p/1, xao_raw_i64_ftys_p/2, xao_match_clause_iv/6, xao_expr_has_nonfix_typed_ctx_p/4, xao_expr_has_num_typed_ctx_p/4, xao_expr_has_nonfix_typed_p/2, xao_expr_has_num_typed_p/2, xao_expr_taint_kind_ctx/4, xao_expr_taint_kind/3, xao_scrutinee_pvar_kind_ctx/5, xao_scrutinee_pvar_kind/4, xao_intvars_put_syms/3, xao_intvars_bind_pat_vars/3, xao_env_has_nonfix_typed_ctx_p/5, xao_env_has_nonfix_typed_p/3, xao_law_exact_int_blocked_ctx_p/6, xao_law_exact_int_blocked_p/4, xao_push_ni_exprs/4, xao_push_ni_cond/5, xao_push_ni_case/5, xao_push_ni_match/7, xao_bind_mv_values_loop/6, xao_bind_mv_single_loop/5, xao_bind_update_mv_intvars/6, xao_expr_may_be_non_int_loop_ctx/2, xao_expr_may_be_non_int_ctx_p/4, xao_expr_may_be_non_int_p/3, xao_env_has_non_int_ctx_p/5, xao_env_has_non_int_p/4, xao_law_type_ok_k_ctx_p/7, xao_law_type_ok_k_p/6, xao_verify_root_step/8, xao_verify_root_step_k_ctx/10, xao_verify_root_step_k/9, xao_find_single_diff_loop/3, xao_find_single_bind_diff/3, xao_bind_update_intvars_into_ctx/5, xao_bind_update_intvars_into/4, xao_bind_update_intvars_ctx/4, xao_bind_update_intvars/3, xao_let_update_envs_ctx/6, xao_let_update_envs/5, xao_letstar_step_envs/4, xao_find_single_diff_prefix/4, xao_find_single_bind_diff_iv/4, xao_find_letstar_bind_diff_ctx/7, xao_find_letstar_bind_diff/6, xao_letstar_final_envs_ctx/5, xao_letstar_final_envs/4, xao_binds_rhs_setq_syms/2, xao_vstep_let/9, xao_vstep_letstar/9, xao_vstep_lambda/9, xao_vstep_mv_bind/9, xao_vstep_case/9, xao_vstep_match/10, xao_vstep_cond/9, xao_verify_one_step_ctx_eff/9, xao_verify_one_step_ctx/8, xao_verify_one_step/6, xao_verify_chain_loop/7, xao_verify_chain_loop_k_ctx/9, xao_verify_chain_loop_k/8, xao_verify_rewrite_ctx/7, xao_verify_rewrite_with/5, xao_verify_rewrite/4, xao_litget_verify/5, xao_litget_verify_list/5, al_toplevel/0]).
 
 %% Recursively compile each argument pattern of an operator application pattern.
 xao_compile_pat_args(Args, Vars, Acc) ->
@@ -530,7 +530,8 @@ xao_law_unchecked_note(Law) ->
         false -> xao_write_stderr(("custom law " ++ al_str(xao_law_name(Law)) ++ ": not checked (uses unsupported operator " ++ U ++ "); trusted\n"))
     end.
 
-%% Parse custom law forms, rejecting built-in name collisions and laws failing the differential sanity check.
+%% Parse custom law forms, rejecting built-in name collisions, reserved space-led names (the Wave-T15 literal-get
+%% sentinel) and laws failing the differential sanity check.
 % -spec xao_parse_law_forms_loop(list(any()), xao_sym_set(), list(list())) -> {boolean(), any()}.
 xao_parse_law_forms_loop(Forms, Bmap, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
@@ -540,7 +541,9 @@ xao_parse_law_forms_loop(Forms, Bmap, Acc) ->
                 (law(xao_parse_law_form(al_car(Forms))))(),
                 begin
                     Lname = xao_law_name(law),
-                    case ((Lname =:= 'const-fold') orelse maps:is_key(Lname, Bmap)) of
+                    case ((Lname =:= 'const-fold') orelse
+                        maps:is_key(Lname, Bmap) orelse
+                        al_truthy(xao_t15_space_name_p(al_str(Lname)))) of
                         true -> al_cons(nil, ("custom law name collides with built-in law: " ++ al_str(Lname)));
                         false ->
                             Bad = xao_law_sanity(law),
@@ -3890,6 +3893,67 @@ xao_verify_rewrite_with(OrigExpr, OptExpr, ProofSteps, Laws, ImpureFns) ->
 %% Independently verify an equational proof certificate under default empty environments.
 xao_verify_rewrite(OrigExpr, OptExpr, ProofSteps, Laws) ->
     xao_verify_rewrite_ctx(OrigExpr, OptExpr, ProofSteps, Laws, nil, #{}, #{}).
+
+%% Independently re-check a literal-get rewrite of one expression (`o` rewritten to `n`) by a parallel walk: equal
+%% subtrees pass, a node the law fires on must map to the rewrite of its selected value, opaque forms must be
+%% untouched, and every other node must keep its head and arity with each subform re-checked under the binders it
+%% sees. Any mismatch rejects the whole rewrite of the def.
+% -spec xao_litget_verify(any(), any(), any(), any(), any()) -> boolean().
+xao_litget_verify(O, N, Shadow, IntVars, ImpureFns) ->
+    case (O =:= N) of
+        true -> true;
+        false -> case (not ((is_list(O) andalso O =/= []) andalso al_truthy(xao_proper_list_p(O)))) of
+            true -> nil;
+            false -> case al_truthy(xao_t15_lg_opaque_head_p(al_car(O))) of
+                true -> nil;
+                false -> V = case is_atom(al_car(O)) of
+                    true -> xao_t15_litget_step(O, Shadow, IntVars, ImpureFns);
+                    false -> none
+                end,
+                case (not (V =:= none)) of
+                    true -> xao_litget_verify(V, N, Shadow, IntVars, ImpureFns);
+                    false ->
+                        case (is_list(N) andalso N =/= []) of
+                            true ->
+                                case al_truthy(xao_proper_list_p(N)) of
+                                    true ->
+                                        case (al_car(O) =:= al_car(N)) of
+                                            true ->
+                                                case (xao_proper_list_len(O) =:= xao_proper_list_len(N)) of
+                                                    true ->
+                                                        xao_litget_verify_list(
+                                                            al_cdr(O),
+                                                            al_cdr(N),
+                                                            xao_t15_form_shadow(O, Shadow),
+                                                            xao_t15_form_iv(O, IntVars),
+                                                            ImpureFns
+                                                        );
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end
+                end
+            end
+        end
+    end.
+
+%% Pairwise xao-litget-verify over two equal-length lists of forms.
+% -spec xao_litget_verify_list(any(), any(), any(), any(), any()) -> boolean().
+xao_litget_verify_list(Os, Ns, Shadow, IntVars, ImpureFns) ->
+    case ((Os =:= nil orelse Os =:= []) andalso (Ns =:= nil orelse Ns =:= [])) of
+        true -> true;
+        false -> case (not ((is_list(Os) andalso Os =/= []) andalso (is_list(Ns) andalso Ns =/= []))) of
+            true -> nil;
+            false -> case al_truthy(xao_litget_verify(al_car(Os), al_car(Ns), Shadow, IntVars, ImpureFns)) of
+                true -> xao_litget_verify_list(al_cdr(Os), al_cdr(Ns), Shadow, IntVars, ImpureFns);
+                false -> nil
+            end
+        end
+    end.
 
 al_toplevel() ->
     xao_builtin_law_suite(

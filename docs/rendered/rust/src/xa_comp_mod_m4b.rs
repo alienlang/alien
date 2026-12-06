@@ -3134,8 +3134,8 @@ pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val, chk: Val) -> Val 
     };
     let par_fused_p = (sb.is_none() && (verify_p.is_none() && (n_f0 >= 64)));
     if al_truthy(&(par_fused_p)) {
-        let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
         let sr = xa_air_l_scan_cmod(cmod0, top_fn, None);
+        let fn_lbl_map0 = xa_air_add_scan_def_lbls(sr, xa_air_build_fn_lbl_map(cmod0, top_fn));
         if al_truthy(&(xa_air_err_p(sr))) {
             panic!("{}", tail(sr));
         } else {

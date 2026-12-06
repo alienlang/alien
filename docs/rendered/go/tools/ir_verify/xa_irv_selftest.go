@@ -105,13 +105,37 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -121,10 +145,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alQuasiquote(x any) any { return x }
@@ -1711,7 +1737,7 @@ func xavRunAirPosRtLoop(tests XaiNegCaseList, rtTbls []any, verbose any, logsRev
 		return true, reverse(logsRev), nil
 	} else {
 		name := alHead(alHead(tests))
-		ok, msg, _af, _mf, _mi := xavVerifyAirFormRt(alTail(alHead(tests)), rtTbls)
+		ok, msg, _, _, _ := xavVerifyAirFormRt(alTail(alHead(tests)), rtTbls)
 		if (ok == nil) {
 			return nil, reverse(logsRev), alCat("AIR positive MIR test falsely rejected: ", name, " (", msg, ")")
 		} else {
@@ -2518,7 +2544,7 @@ func xavRunAirNegRtLoop(tests XaiNegCaseList, rtTbls []any, cnt int64, verbose a
 		tc := alHead(tests)
 		name := alHead(tc)
 		form := alTail(tc)
-		ok, msg, _af, _mf, _mi := xavVerifyAirFormRt(form, rtTbls)
+		ok, msg, _, _, _ := xavVerifyAirFormRt(form, rtTbls)
 		bad := xavAirNegJudge(name, ok, msg)
 		if (!(bad == nil)) {
 			return nil, cnt, reverse(logsRev), bad
@@ -2533,7 +2559,7 @@ func xavRunAirNegRtLoop(tests XaiNegCaseList, rtTbls []any, cnt int64, verbose a
 // dump form, and a handler edge omitting its arguments into a non-val parameter (the CFG arity check on h.catch.enter
 // targets rejects that first in any whole module, so the type rule behind it is exercised directly).
 func xavAirExtraNegResults(rtTbls []any) []any {
-	tok, tmsg, _tm, _ta, _tf := xavVerifyAirFormsRt(xavAirTrailingFormCase(), rtTbls, "self-test")
+	tok, tmsg, _, _, _ := xavVerifyAirFormsRt(xavAirTrailingFormCase(), rtTbls, "self-test")
 	hmsg := xavAirEdgesTypesErr(
 		[]any{alCons("hnd", nil)},
 		alPut(map[any]any{}, "hnd", []any{"i64"}),
@@ -2624,7 +2650,7 @@ func xavStCrashRes(kind any, msg string) any {
 // Check malformed module boundaries and Phase V1 MIR soundness policy suites without altering the numbered negative manifest.
 // local
 func xavStShapeErrors(rtTbls []any) *string {
-	ok1, err1, _a1, _f1, _i1 := xavVerifyAirFormRt(
+	ok1, err1, _, _, _ := xavVerifyAirFormRt(
 	[]any{
 		alSym("air-module"),
 		alSym("r12"),
@@ -2647,8 +2673,8 @@ func xavStShapeErrors(rtTbls []any) *string {
 	},
 	rtTbls,
 )
-	ok2, err2, _a2, _f2, _i2 := xavVerifyAirFormRt([]any{alSym("xa-air-mir-dump"), alSym("air"), nil, nil, nil}, rtTbls)
-	okv, _vp, _vn, errv := xavRunV1PolicyTests(rtTbls)
+	ok2, err2, _, _, _ := xavVerifyAirFormRt([]any{alSym("xa-air-mir-dump"), alSym("air"), nil, nil, nil}, rtTbls)
+	okv, _, _, errv := xavRunV1PolicyTests(rtTbls)
 	if (alTruthy(ok1) || (!(alEqual(err1, "duplicate AIR function name: same")))) {
 		return "duplicate AIR function was not rejected"
 	} else if (alTruthy(ok2) || (!(alEqual(err2, "empty xa-air-mir-dump (no AIR or MIR input)")))) {
@@ -3435,7 +3461,7 @@ func xavShUnitErr(c any, comp string, rtTbls []any) *string {
 	name := nth(0, c)
 	ngc := nth(1, c)
 	mir := nth(2, c)
-	ok0, msg0, _a0, _f0, _i0 := xavVerifyAirFormRt(xavShDump(mir, ngc), rtTbls)
+	ok0, msg0, _, _, _ := xavVerifyAirFormRt(xavShDump(mir, ngc), rtTbls)
 	if (ok0 == nil) {
 		return alCat(name, ": fixture is not verifier-clean (", msg0, ")")
 	} else {
@@ -3462,7 +3488,7 @@ func xavShUnitErr(c any, comp string, rtTbls []any) *string {
 			} else {
 				res := alHead(alAt(pr, 1))
 				hoisted := (!(alEqual(res, mir)))
-				ok1, msg1, _a1, _f1, _i1 := xavVerifyAirFormRt(xavShDump(res, ngc), rtTbls)
+				ok1, msg1, _, _, _ := xavVerifyAirFormRt(xavShDump(res, ngc), rtTbls)
 				if (ok1 == nil) {
 					return alCat(name, ": stub-hoist output fails verification: ", msg1)
 				} else if (!(alEq(hoisted, nth(3, c)))) {

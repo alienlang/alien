@@ -1905,7 +1905,7 @@ function xaeInternToks(toks, m, acc) {
     const kind = head(tok);
     const val = tail(tok);
     if ((kind === 4n)) {
-      const hit = m.get(val);
+      const hit = (m.get(val) ?? null);
       if ((hit === null)) {
         return xaeInternToks(tail(toks), mapPut(m, val, val), cons(tok, acc));
       } else {
@@ -1913,7 +1913,7 @@ function xaeInternToks(toks, m, acc) {
       }
     } else if (((kind === 5n) && (al_len(val) >= 19n) && al_truthy(xaeIsIntStr(val)))) {
       const key = [sym("big"), val];
-      const hit = m.get(key);
+      const hit = (m.get(key) ?? null);
       const n = ((hit === null) ? al_int(val) : hit);
       return xaeInternToks(tail(toks), ((hit === null) ? mapPut(m, key, n) : m), cons(cons(4n, n), acc));
     } else {
@@ -2218,7 +2218,7 @@ function xaePushMapWork(m, ks, stk) {
     return stk;
   } else {
     const k0 = head(ks);
-    return xaePushMapWork(m, tail(ks), cons(k0, cons(m.get(k0), stk)));
+    return xaePushMapWork(m, tail(ks), cons(k0, cons((m.get(k0) ?? null), stk)));
   }
 }
 
@@ -2384,7 +2384,7 @@ function xaeWpPushMap(m, rks, stk) {
     return stk;
   } else {
     const k = head(rks);
-    return xaeWpPushMap(m, tail(rks), cons(cons(sym("v"), k), cons(cons(sym("v"), m.get(k)), stk)));
+    return xaeWpPushMap(m, tail(rks), cons(cons(sym("v"), k), cons(cons(sym("v"), (m.get(k) ?? null)), stk)));
   }
 }
 
@@ -2484,7 +2484,7 @@ function xaeDagResolve(sl, tbl) {
   if ((head(sl) === 0n)) {
     return tail(sl);
   } else {
-    return tbl.get(tail(sl));
+    return (tbl.get(tail(sl)) ?? null);
   }
 }
 
@@ -2671,7 +2671,7 @@ function xaeSnapGenvLoop(m, ks, acc) {
     return acc;
   } else {
     const sym_2 = head(ks);
-    const v = m.get(sym_2);
+    const v = (m.get(sym_2) ?? null);
     if (al_truthy(functionp(v))) {
       const desc = v();
       if (al_eq(al_at(desc, 0n), xaeFutureSentinel)) {
@@ -2741,7 +2741,7 @@ function xaeRestoreVal(sval, genv) {
   } else if (al_eq(tag, sym("sfut"))) {
     return xaeMakeFuture(xaeRestoreVal(al_at(sval, 1n), genv));
   } else if (al_eq(tag, sym("sb"))) {
-    return xaeGenvBindings(genv).get(al_at(sval, 1n));
+    return (xaeGenvBindings(genv).get(al_at(sval, 1n)) ?? null);
   } else if (al_eq(tag, sym("sraw"))) {
     return xaeMakeRawCtor(al_at(sval, 1n), al_at(sval, 2n), al_at(sval, 3n), al_at(sval, 4n), genv, al_at(sval, 5n), al_vec_get_or(sval, 6n, null));
   } else if (al_eq(tag, sym("stdisp"))) {
@@ -2774,7 +2774,7 @@ function xaeRestoreGenvLoop(snapMap, ks, genv) {
     return genv;
   } else {
     const sym_2 = head(ks);
-    const val = xaeRestoreVal(snapMap.get(sym_2), genv);
+    const val = xaeRestoreVal((snapMap.get(sym_2) ?? null), genv);
     const ng = xaeEnvDefineGlobal(sym_2, val, genv);
     return xaeRestoreGenvLoop(snapMap, tail(ks), ng);
   }

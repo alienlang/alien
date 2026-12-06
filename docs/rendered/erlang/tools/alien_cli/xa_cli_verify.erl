@@ -805,13 +805,49 @@ xac_is_impl_form_p(F) ->
         al_pairp(al_cdr(F)) andalso
         al_pairp(al_car(al_cdr(F)))).
 
-%% Test whether an impl declaration is the Wave-T11 parameterized spelling `(impl ((a Ord)) (Ord (list a)) ...)`,
-%% whose first form is a constraint list (its head is itself a pair) rather than the `(Trait Type)` header.
+%% Test whether an impl declaration is parameterized, by the shared Wave-T15 rule (design 2.2): `(impl X Y ...)` is
+%% parameterized iff Y is a proper list headed by a symbol that is neither a def-family head nor a keyword, so
+%% `(impl ((a Ord)) (Ord (list a)) ...)` and `(impl (a) (Seq (list a)) ...)` are parameterized while
+%% `(impl (Seq str) (:type Elem i64) ...)` and `(impl (T i64) (def- ...))` are concrete.
 % -spec xac_impl_constrained_p(any()) -> boolean().
 xac_impl_constrained_p(F) ->
     case al_truthy(xac_is_impl_form_p(F)) of
         true ->
-            al_pairp(al_car(al_car(al_cdr(F))));
+            case al_pairp(al_cdr(F)) of
+                true ->
+                    case al_pairp(al_cdr(al_cdr(F))) of
+                        true ->
+                            begin
+                                Y = al_car(al_cdr(al_cdr(F))),
+                                case (is_list(Y) andalso Y =/= []) of
+                                    true ->
+                                        case is_atom(al_car(Y)) of
+                                            true ->
+                                                case (not al_null(al_car(Y))) of
+                                                    true ->
+                                                        case (xac_proper_list_len_loop(Y, 0) >= 1) of
+                                                            true ->
+                                                                begin
+                                                                    H = string:lowercase(al_str(al_car(Y))),
+                                                                    (not ((H =:= "def") orelse
+    (H =:= "defun") orelse
+    (H =:= "def-") orelse
+    (H =:= "defun-local") orelse
+    ((al_len(H) > 0) andalso (al_at(H, 0) =:= 58))))
+                                                                end;
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
         false -> nil
     end.
 
@@ -3473,7 +3509,7 @@ xac_run_opt_for_verify_native(Opts, SelfDir, VerifyBin, SrcPath) ->
                     TmpOpt = xac_path_join('tmp-dir', "opt.aln"),
                     SnapOpt = xac_path_join('tmp-dir', "opt_snap.aln"),
                     WantStats = maps:get("opt-stats", Opts, nil),
-                    Cmd = ['opt-bin', "--file", SrcPath, "--out", TmpOpt, "--stats"],
+                    Cmd = ['opt-bin', "--file", SrcPath, "--out", TmpOpt, "--stats", "--equiv-orig"],
                     Ex = sys_exec(Cmd, ""),
                     Rc = al_nth(0, Ex),
                     Out = al_nth(1, Ex),

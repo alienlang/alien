@@ -410,7 +410,7 @@ export namespace acr_tls_msg {
       return bytesConcat(reverse(acc));
     } else {
       const e = head(shares);
-      return tlsShareEntries(tail(shares), cons((bytesU16Be(head(e)) + bytesU16Be(al_len(tail(e))) + tail(e)), acc));
+      return tlsShareEntries(tail(shares), cons((bytesU16Be(e[0]) + bytesU16Be(al_len(e[1])) + e[1]), acc));
     }
   }
 
@@ -420,7 +420,7 @@ export namespace acr_tls_msg {
     if ((shares === null)) {
       return reverse(acc);
     } else {
-      return tlsShareGroups(tail(shares), cons(head(head(shares)), acc));
+      return tlsShareGroups(tail(shares), cons(head(shares)[0], acc));
     }
   }
 
@@ -613,11 +613,19 @@ export namespace acr_tls_msg {
                 ? tlsChShare(shares, 2n, "", "", new Map())
                 : null
             );
-            const alpn = (ext.has(16n) ? tlsAlpnParse(ext.get(16n)) : null);
+            const alpn = (ext.has(16n) ? tlsAlpnParse((ext.get(16n) ?? null)) : null);
             if (((pub === null) || (ext.has(16n) && (alpn === null)))) {
               return null;
             } else {
-              return [head(pub), al_sub(ch, 39n, off), suites, alpn, ext.get(13n), tail(pub), ext.get(10n)];
+              return [
+                head(pub),
+                al_sub(ch, 39n, off),
+                suites,
+                alpn,
+                (ext.get(13n) ?? null),
+                tail(pub),
+                (ext.get(10n) ?? null)
+              ];
             }
           }
         }
@@ -727,7 +735,7 @@ export namespace acr_tls_msg {
                 (al_at(modes, 0n) === al_wrap((n - 1n)))
                   ? (
                     al_truthy(tlsPskCheckLastExt(ch))
-                      ? al_bool((!(tlsPskParseChExt(ch, ext.get(41n)) === null)))
+                      ? al_bool((!(tlsPskParseChExt(ch, (ext.get(41n) ?? null)) === null)))
                       : null
                   )
                   : null
@@ -765,7 +773,7 @@ export namespace acr_tls_msg {
           ? ((al_at(modes, 0n) === al_wrap((mn - 1n))) ? tlsKexModeDheLoop(modes, 1n, mn) : null)
           : null
       );
-      return cons(dheOk, ext.get(41n));
+      return cons(dheOk, (ext.get(41n) ?? null));
     }
   }
 
@@ -790,7 +798,11 @@ export namespace acr_tls_msg {
         const hasPsk = al_bool(ext.has(41n));
         const pskOk = (
           al_truthy(pskOffered)
-            ? (al_truthy(hasPsk) ? (al_bool((n === 3n)) && al_equal(ext.get(41n), bytesU16Be(0n))) : null)
+            ? (
+              al_truthy(hasPsk)
+                ? (al_bool((n === 3n)) && al_equal((ext.get(41n) ?? null), bytesU16Be(0n)))
+                : null
+            )
             : null
         );
         const fullOk = (al_bool((!al_truthy(hasPsk))) && al_bool((n === 2n)));
@@ -843,15 +855,15 @@ export namespace acr_tls_msg {
         ? (
           al_equal(tlsEeAlpn(new Map(), ["h2"]), "")
             ? (
-              al_equal(tlsEeAlpn(new Map([[16n, h2Body]]), ["http/1.1", "h2"]), "h2")
+              al_equal(tlsEeAlpn(new Map<any, any>([[16n, h2Body]]), ["http/1.1", "h2"]), "h2")
                 ? (
-                  (tlsEeAlpn(new Map([[16n, h2Body]]), ["http/1.1"]) === null)
+                  (tlsEeAlpn(new Map<any, any>([[16n, h2Body]]), ["http/1.1"]) === null)
                     ? (
-                      (tlsEeAlpn(new Map([[16n, h2Body]]), null) === null)
+                      (tlsEeAlpn(new Map<any, any>([[16n, h2Body]]), null) === null)
                         ? (
-                          (tlsEeAlpn(new Map([[16n, twoBody]]), ["h2", "http/1.1"]) === null)
+                          (tlsEeAlpn(new Map<any, any>([[16n, twoBody]]), ["h2", "http/1.1"]) === null)
                             ? (
-                              (tlsEeAlpn(new Map([[5n, ""]]), null) === null)
+                              (tlsEeAlpn(new Map<any, any>([[5n, ""]]), null) === null)
                                 ? (
                                   (!(tlsParseServerHello(sh, [4867n, 4865n], [29n]) === null))
                                     ? (
@@ -1297,10 +1309,10 @@ export namespace acr_tls_msg {
     const groups = al_bool(ext.has(10n));
     const alpn = al_bool(ext.has(16n));
     if (((al_len(ext) === al_wrap((al_wrap(((al_truthy(sni) ? 1n : 0n) + (al_truthy(groups) ? 1n : 0n))) + (al_truthy(alpn) ? 1n : 0n)))) &&
-      ((!al_truthy(sni)) || al_equal(ext.get(0n), "")) &&
+      ((!al_truthy(sni)) || al_equal((ext.get(0n) ?? null), "")) &&
       ((!al_truthy(groups)) ||
         al_truthy((() => {
-          const ids = ext.get(10n);
+          const ids = (ext.get(10n) ?? null);
           const n = al_len(ids);
           return (
             al_bool((n >= 4n)) &&
@@ -1310,7 +1322,7 @@ export namespace acr_tls_msg {
       if ((!al_truthy(alpn))) {
         return "";
       } else {
-        const names = tlsAlpnParse(ext.get(16n));
+        const names = tlsAlpnParse((ext.get(16n) ?? null));
         if (((!(names === null)) && (tail(names) === null) && al_truthy(strMember(head(names), offered)))) {
           return head(names);
         } else {
@@ -1331,8 +1343,8 @@ export namespace acr_tls_msg {
       return null;
     } else {
       const ext = tlsExtAt(msg, 5n);
-      if (((!(ext === null)) && ext.has(13n) && al_truthy(tlsSigalgsOk(ext.get(13n))))) {
-        return ext.get(13n);
+      if (((!(ext === null)) && ext.has(13n) && al_truthy(tlsSigalgsOk((ext.get(13n) ?? null))))) {
+        return (ext.get(13n) ?? null);
       } else {
         return null;
       }
@@ -1581,7 +1593,7 @@ export namespace acr_tls_msg {
     const query = ((qpos < 0n) ? "" : al_sub(fpath, al_wrap((qpos + 1n)), al_len(fpath)));
     const start = findHttpBodyStart(data, 0n);
     const body = ((start < 0n) ? "" : al_sub(data, start, al_len(data)));
-    return handler(new Map([
+    return handler(new Map<any, any>([
       [sym(":method"), method],
       [sym(":path"), path],
       [sym(":query"), query],
@@ -1664,9 +1676,9 @@ export namespace acr_tls_msg {
    * request data can never split the response or inject headers.
    */
   export function buildHttpResp<V>(resp: ReadonlyMap<string, V>): string {
-    const status = (resp.has(sym(":status")) ? resp.get(sym(":status")) : 200n);
-    const body = (resp.has(sym(":body")) ? resp.get(sym(":body")) : "");
-    const ct = (resp.has(sym(":content-type")) ? resp.get(sym(":content-type")) : "text/plain");
+    const status = (resp.has(sym(":status")) ? (resp.get(sym(":status")) ?? null) : 200n);
+    const body = (resp.has(sym(":body")) ? (resp.get(sym(":body")) ?? null) : "");
+    const ct = (resp.has(sym(":content-type")) ? (resp.get(sym(":content-type")) ?? null) : "text/plain");
     const code = ((numberp(status) && (status >= 100n) && (status <= 999n)) ? al_int(status) : ((stringp(status) &&
       (al_len(status) === 3n) &&
       al_truthy(httpDigitsOk(status, 0n)) &&
@@ -1825,12 +1837,12 @@ export namespace acr_tls_msg {
     const a3 = ((a2 === null) ? null : httpAccPush(a2, "\nab", 4194304n));
     const a4 = ((a3 === null) ? null : httpAccPush(a3, "c", 4194304n));
     const a5 = ((a4 === null) ? null : httpAccPush(a4, "", 4194304n));
-    const badCt = buildHttpResp(new Map([
+    const badCt = buildHttpResp(new Map<any, any>([
       [sym(":status"), "200"],
       [sym(":content-type"), "text/html\r\nSet-Cookie: a=b"],
       [sym(":body"), "x"]
     ]));
-    const ok = buildHttpResp(new Map([[sym(":status"), "404"], [sym(":body"), "none"]]));
+    const ok = buildHttpResp(new Map<any, any>([[sym(":status"), "404"], [sym(":body"), "none"]]));
     return (
       (!(a2 === null))
         ? (
@@ -1867,7 +1879,7 @@ export namespace acr_tls_msg {
                                                                       (stringFind(ok, "HTTP/1.1 404 Not Found\r\n", 0n) === 0n)
                                                                         ? (
                                                                           (stringFind(
-                                                                            buildHttpResp(new Map([[sym(":status"), "2x0"], [sym(":body"), ""]])),
+                                                                            buildHttpResp(new Map<any, any>([[sym(":status"), "2x0"], [sym(":body"), ""]])),
                                                                             "HTTP/1.1 500 ",
                                                                             0n
                                                                           ) === 0n)

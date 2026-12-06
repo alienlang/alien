@@ -117,7 +117,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -125,6 +149,11 @@ func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+func alSliceHeadOpt[T any](xs []T) *T {
+	if len(xs) == 0 { return nil }
+	v := xs[0]
+	return &v
+}
 
 // module acr_redis
 
@@ -643,7 +672,7 @@ func encodeDepthAcc(v RespVal, depth int64, acc []string) Result[[]string, strin
 		if __xar_v, ok := __xar_m.(RespDouble); ok {
 			d := __xar_v.Val
 			_ = d
-			s := f64ToStr(d)
+			s := alStr(d)
 			_ = parseRespDouble(s)
 			if false {
 				return err("protocol: RESP3 double has no valid wire form")
@@ -1413,34 +1442,34 @@ func joinChunks(chunks []string) string {
 func respNeed(buf string) struct{ Head int64; Tail bool } {
 	n := alLen(buf)
 	if (n == 0) {
-		return alCons(1, nil)
+		return struct{ Head int64; Tail bool }{Head: 1, Tail: nil}
 	} else {
 		prefix := alAt(buf, 0)
 		if ((prefix == 36) || (prefix == 33) || (prefix == 61)) {
 			cr := findCrlf(buf, n, 1, 65536)
 			if (cr < 0) {
-				return alCons(alWrap((n + 1)), nil)
+				return struct{ Head int64; Tail bool }{Head: alWrap((n + 1)), Tail: nil}
 			} else {
 				_ = parseRespLenRange(buf, 1, cr, (prefix == 36))
 				if false {
-					return alCons(alWrap((n + 1)), nil)
+					return struct{ Head int64; Tail bool }{Head: alWrap((n + 1)), Tail: nil}
 				}
 				if false {
 					if ((blen < 0) || (blen > 16777216)) {
-						return alCons(alWrap((n + 1)), nil)
+						return struct{ Head int64; Tail bool }{Head: alWrap((n + 1)), Tail: nil}
 					} else {
 						full := alWrap((alWrap((cr + 4)) + blen))
 						if (full > n) {
-							return alCons(full, true)
+							return struct{ Head int64; Tail bool }{Head: full, Tail: true}
 						} else {
-							return alCons(alWrap((n + 1)), nil)
+							return struct{ Head int64; Tail bool }{Head: alWrap((n + 1)), Tail: nil}
 						}
 					}
 				}
 				panic("non-exhaustive")
 			}
 		} else {
-			return alCons(alWrap((n + 1)), nil)
+			return struct{ Head int64; Tail bool }{Head: alWrap((n + 1)), Tail: nil}
 		}
 	}
 }
@@ -1529,8 +1558,8 @@ func respFill(fd int64, chunks []string, total int64, last int64, need int64, ex
 // local
 // !caps: !io
 func readOneResp(fd int64, cur struct{ Head string; Tail int64 }, deadline int64) Result[struct{ Head RespVal; Tail struct{ Head string; Tail int64 } }, string] {
-	buf := alHead(cur)
-	pos := alTail(cur)
+	buf := cur.Head
+	pos := cur.Tail
 	_ = respDecodeAt(buf, pos)
 	if false {
 		return ok(alCons(alHead(p), alCons(buf, alTail(p))))
@@ -1591,8 +1620,8 @@ func readNResps(fd int64, cur struct{ Head string; Tail int64 }, deadline int64,
 // Compact a cursor to its unread tail, copying at most once per request.
 // local
 func curRest(cur struct{ Head string; Tail int64 }) string {
-	buf := alHead(cur)
-	pos := alTail(cur)
+	buf := cur.Head
+	pos := cur.Tail
 	if (pos == 0) {
 		return buf
 	} else if (pos >= alLen(buf)) {
@@ -2031,7 +2060,7 @@ func findLeaseConn(ls []PoolLease, conn RedisConn) *PoolLease {
 	if (ls == nil) {
 		return nil
 	} else if alTruthy(sameConnP(poolleaseConn(alHead(ls)), conn)) {
-		return alHead(ls)
+		return alSliceHeadOpt(ls)
 	} else {
 		return findLeaseConn(alTail(ls), conn)
 	}
@@ -2055,7 +2084,7 @@ func findLeaseRef(ls []PoolLease, holder AlPid[RedisPoolReply], ref int64) *Pool
 	if (ls == nil) {
 		return nil
 	} else if ((poolleaseRef(alHead(ls)) == ref) && alEqual(poolleaseHolder(alHead(ls)), holder)) {
-		return alHead(ls)
+		return alSliceHeadOpt(ls)
 	} else {
 		return findLeaseRef(alTail(ls), holder, ref)
 	}
@@ -2102,7 +2131,7 @@ func waitersWithout(ws []PoolWaiter, p AlPid[RedisPoolReply], acc []PoolWaiter) 
 // !caps: !actors
 func reapHolder(ls []PoolLease, p AlPid[RedisPoolReply], keep []PoolLease, n int64) struct{ Head []PoolLease; Tail int64 } {
 	if (ls == nil) {
-		return alCons(reverse(keep), n)
+		return struct{ Head []PoolLease; Tail int64 }{Head: reverse(keep), Tail: n}
 	} else if alEqual(poolleaseHolder(alHead(ls)), p) {
 		shutdownConn(poolleaseConn(alHead(ls)))
 		return reapHolder(alTail(ls), p, keep, alWrap((n + 1)))

@@ -49,7 +49,11 @@ def xar_ty_is_unique_p(ty):
         return (al_bool((al_len(s) > 1)) and al_bool(al_num_eq(al_at(s, 0), 33)))
     elif (pairp(ty) and symbolp(head(ty))):
         isb, hn = xar_strip_bang(string_downcase(str(head(ty))))
-        return (xar_str_eq2(hn, "vec", "map") if al_truthy(isb) else None)
+        return (
+            al_or(xar_str_eq2(hn, "vec", "map"), lambda: al_equal(hn, "record"))
+            if al_truthy(isb)
+            else None
+        )
     else:
         return None
 
@@ -132,11 +136,7 @@ def xar_fn_hdr_p(hdr):
             (
                 (
                     (
-                        (
-                            xar_all_p(tail(hdr), (lambda x: (True if symbolp(x) else xar_tparam_constrained_p(x))))
-                            if (not al_eq(head(hdr), True))
-                            else None
-                        )
+                        (xar_t15_fn_hdr_tail_p(tail(hdr)) if (not al_eq(head(hdr), True)) else None)
                         if (not (head(hdr) is None))
                         else None
                     )
@@ -165,7 +165,7 @@ def xar_hdr_constraints_loop(xs, acc):
 # Constraint map of a `def` header (empty when the declaration constrains nothing).
 def xar_hdr_constraints(hdr):
     if (pairp(hdr) and symbolp(head(hdr))):
-        return xar_hdr_constraints_loop(tail(hdr), {})
+        return xar_hdr_constraints_loop(xar_t15_header_params(hdr), {})
     else:
         return {}
 
@@ -189,7 +189,7 @@ def xar_any_bounds_p(bounds) -> bool:
 # Split a function header (symbol or `(name tp1 ...)`) into `(values fn-sym raw-name tparams)`.
 def xar_split_fn_hdr(hdr):
     if (pairp(hdr) and symbolp(head(hdr))):
-        return (head(hdr), str(head(hdr)), xar_tparam_strs(tail(hdr), None))
+        return (head(hdr), str(head(hdr)), xar_tparam_strs(xar_t15_header_params(hdr), None))
     else:
         return (hdr, (str(hdr) if symbolp(hdr) else ""), None)
 
@@ -359,7 +359,11 @@ def xar_infer_arg_ty(arg, stbl):
     elif (pairp(arg) and symbolp(head(arg))):
         hn = string_downcase(str(head(arg)))
         args = tail(arg)
-        if ((al_equal(hn, "at") or
+        if al_equal(hn, "__xar_t15_call"):
+            return nth(5, head(tail(arg)))
+        elif (al_equal(hn, "cdr") and pairp(args)):
+            return xar_t15_pair_item_type(head(args), 1, stbl)
+        elif ((al_equal(hn, "at") or
                 al_equal(hn, "vec-ref") or
                 al_equal(hn, "pvec-ref") or
                 al_equal(hn, "vec-get-or") or
@@ -370,7 +374,10 @@ def xar_infer_arg_ty(arg, stbl):
             cty = xar_infer_arg_ty(head(args), stbl)
             if (pairp(cty) and symbolp(head(cty)) and pairp(tail(cty))):
                 _isb, chn = xar_strip_bang(string_downcase(str(head(cty))))
-                if (al_equal(chn, "vec") or al_equal(chn, "pvec") or al_equal(chn, "list")):
+                if ((al_equal(hn, "car") and al_equal(chn, "pair")) or
+                    al_equal(chn, "vec") or
+                    al_equal(chn, "pvec") or
+                    al_equal(chn, "list")):
                     return head(tail(cty))
                 else:
                     return None
@@ -981,7 +988,7 @@ def xar_trait_items_loop(xs, acc):
         return xar_trait_items_loop((tail(tail(xs)) if pairp(tail(xs)) else None), acc)
     elif al_truthy(xar_trait_default_def_p(head(xs))):
         return xar_trait_items_loop(tail(xs), cons(xar_default_as_decl(head(xs)), acc))
-    elif al_truthy(xar_t11_marker_p(head(xs))):
+    elif (al_truthy(xar_t11_marker_p(head(xs))) or al_truthy(xar_t15_assoc_p(head(xs)))):
         return xar_trait_items_loop(tail(xs), acc)
     elif al_truthy(xar_trait_bodyless_def_p(head(xs))):
         return xar_trait_items_loop(tail(xs), cons(xar_default_as_decl(head(xs)), acc))
@@ -1092,25 +1099,9 @@ def xar_impl_form_p(f) -> bool:
                     (
                         (
                             (
-                                pairp(tail(head(tail(f))))
-                                if symbolp(head(head(tail(f))))
-                                else (
-                                    (
-                                        (
-                                            (
-                                                (symbolp(head(head(tail(tail(f))))) and pairp(tail(head(tail(tail(f))))))
-                                                if al_truthy(xar_proper_list_p(head(tail(tail(f)))))
-                                                else None
-                                            )
-                                            if pairp(head(tail(tail(f))))
-                                            else None
-                                        )
-                                        if pairp(tail(tail(f)))
-                                        else None
-                                    )
-                                    if al_truthy(xar_impl_cons_shape_p(head(tail(f))))
-                                    else None
-                                )
+                                (pairp(tail(nth(2, f))) if al_truthy(xar_impl_cons_shape_p(head(tail(f)))) else None)
+                                if al_truthy(xar_t15_param_impl_p(f))
+                                else (symbolp(head(head(tail(f)))) and pairp(tail(head(tail(f)))))
                             )
                             if al_truthy(xar_proper_list_p(head(tail(f))))
                             else None
@@ -1138,13 +1129,9 @@ def xar_impl_cons_shape_p(x) -> bool:
             xar_all_p(
                 x,
                 (lambda c: (
-                    (
-                        (xar_all_p(tail(c), (lambda s: symbolp(s))) if al_truthy(xar_proper_list_p(c)) else None)
-                        if symbolp(head(c))
-                        else None
-                    )
-                    if pairp(c)
-                    else None
+                    True
+                    if (symbolp(c) and (not al_truthy(xar_t15_keyword_p(c))))
+                    else ((xar_all_syms_p(tail(c)) if symbolp(head(c)) else None) if pairp(c) else None)
                 ))
             )
             if al_truthy(xar_proper_list_p(x))
@@ -1156,7 +1143,7 @@ def xar_impl_cons_shape_p(x) -> bool:
 
 # True for a parameterized impl `(impl ((a Ord)) (Ord (list a)) ...)`.
 def xar_impl_param_p(f) -> bool:
-    return pairp(head(head(tail(f))))
+    return xar_t15_param_impl_p(f)
 
 # Header `(Trait Type)` of an impl, skipping the constraint list of a parameterized impl.
 # local
@@ -1168,10 +1155,7 @@ def xar_impl_hdr_form(f):
 
 # Constraint list `((a Ord) ...)` of a parameterized impl, or `nil` for a concrete one.
 def xar_impl_cons(f):
-    if al_truthy(xar_impl_param_p(f)):
-        return head(tail(f))
-    else:
-        return None
+    return xar_t15_impl_params(f)
 
 # Split an impl header into `(values trait-raw type-expr)`.
 def xar_impl_hdr(f):
@@ -1422,7 +1406,8 @@ def xar_impl_expansion_parts_in(f, tkey: str, impl_mod, stbl):
     recs = xar_trait_impl_recs(tkey, stbl)
     fwds = (
         xar_append_fast(xar_trait_forwarder_defs(tkey, stbl), xar_trait_dispatch_defs(tkey, stbl))
-        if al_truthy(xar_impl_is_last_rec_p(f, impl_mod, recs))
+        if ((not al_truthy(xar_t15_impl_p(f, None, stbl))) and
+            al_truthy(xar_impl_is_last_rec_p(f, impl_mod, recs)))
         else None
     )
     return (mems, fwds)
@@ -1934,7 +1919,9 @@ def xar_t11_mark_traits(forms, taken, scope: str, homes, tbl, claims, acc):
         return (reverse(acc), tbl, claims)
     else:
         f = head(forms)
-        if (al_truthy(xar_trait_form_p(f)) and (not (xar_trait_defaults(f) is None))):
+        if (al_truthy(xar_trait_form_p(f)) and
+            (not al_truthy(xar_t15_trait_p(f))) and
+            (not (xar_trait_defaults(f) is None))):
             traw, _tv = xar_trait_hdr(f)
             tkey = xar_t11_decl_key(traw, scope)
             nf, claims2 = xar_t11_name_defaults(f, taken, claims, scope, tkey, homes)
@@ -1950,7 +1937,9 @@ def xar_t11_mark_traits(forms, taken, scope: str, homes, tbl, claims, acc):
 def xar_t11_dflt_keys(forms, scope: str, acc):
     if (not pairp(forms)):
         return acc
-    elif (al_truthy(xar_trait_form_p(head(forms))) and (not (xar_trait_defaults(head(forms)) is None))):
+    elif (al_truthy(xar_trait_form_p(head(forms))) and
+        (not al_truthy(xar_t15_trait_p(head(forms)))) and
+        (not (xar_trait_defaults(head(forms)) is None))):
         return xar_t11_dflt_keys(tail(forms), scope, (
             lambda traw, _tv:
                 map_put(acc, xar_t11_decl_key(traw, scope), True)

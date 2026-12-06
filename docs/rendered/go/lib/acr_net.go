@@ -116,7 +116,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -1442,26 +1466,26 @@ func dnsParseIpv4Words(s string, pos int64, n int64) []int64 {
 // local
 func dnsParseIpv6Groups(s string, pos int64, n int64, inTail bool, head []int64, tail []int64) struct{ Head []int64; Tail []int64 } {
 	if (pos >= n) {
-		return alCons(head, tail)
+		return struct{ Head []int64; Tail []int64 }{Head: head, Tail: tail}
 	} else {
 		npos := ipv6ScanHexEnd(s, pos, n, 0)
 		if (npos < 0) {
-			return alCons(head, tail)
+			return struct{ Head []int64; Tail []int64 }{Head: head, Tail: tail}
 		} else if ((npos < n) && (alAt(s, npos) == 46)) {
 			ws := dnsParseIpv4Words(s, pos, n)
 			w0 := nth(0, ws)
 			w1 := nth(1, ws)
 			if alTruthy(inTail) {
-				return alCons(head, alCons(w1, alCons(w0, tail)))
+				return struct{ Head []int64; Tail []int64 }{Head: head, Tail: alCons(w1, alCons(w0, tail))}
 			} else {
-				return alCons(alCons(w1, alCons(w0, head)), tail)
+				return struct{ Head []int64; Tail []int64 }{Head: alCons(w1, alCons(w0, head)), Tail: tail}
 			}
 		} else {
 			w := dnsParseHexVal(s, pos, npos, 0)
 			head1 := func() any { if alTruthy(inTail) { return head }; return alCons(w, head) }()
 			tail1 := func() any { if alTruthy(inTail) { return alCons(w, tail) }; return tail }()
 			if (npos >= n) {
-				return alCons(head1, tail1)
+				return struct{ Head []int64; Tail []int64 }{Head: head1, Tail: tail1}
 			} else if ((alWrap((npos + 1)) < n) && (alAt(s, alWrap((npos + 1))) == 58)) {
 				return dnsParseIpv6Groups(s, alWrap((npos + 2)), n, true, head1, tail1)
 			} else {

@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 135 fns, 0 structs | 52 effectful]
+% [Alien pure view (erlang) | 136 fns, 0 structs | 52 effectful]
 % effects: sys-exec=7, spawn=2
 -module(alien_mod).
--export([xal_mac_tolower/1, xal_mac_delim_p/1, xal_mac_skip_cmt/3, xal_mac_skip_str/3, xal_mac_match_at_p/3, xal_mac_bar_unesc/1, xal_mac_defmacro_byte/1, xal_mac_scan_bar/5, xal_may_have_defmacro_loop/4, xal_any_has_defmacro_loop_with/2, xal_any_has_defmacro_loop/1, xal_package_unit_srcs_loop/3, xal_prelude_macro_names_loop/2, xal_prelude_macro_names/1, xal_unit_needs_mexp_loop/4, xal_unit_needs_mexp_p/2, xal_xme_path/5, xal_xme_collect_loop/13, xal_xme_load_fstats/7, xal_prepare_macro_fstats_with/8, xal_prelude_memo_path/3, xal_package_all_src/2, xal_extract_macro_prelude/4, xal_macro_fstats_from_prelude/11, xal_prepare_macro_fstats/7, xal_plan_user_objs/23, xal_plan_all_objs/7, xal_ns_to_ms10/1, xal_fmt_ms10/1, xal_cleanup_stage_info/1, xal_finish_build_staged/8, xal_reap_stale_tmps_script/0, xal_reap_old_format_script/0, xal_hex_run_p/3, xal_legacy_hex16_before_p/2, xal_may_be_legacy_entry_p/1, xal_scan_reap_needs_loop/3, xal_cache_reap_needs/1, xal_check_cache_entries_script/0, xal_has_bad_ctrl_loop/3, xal_has_bad_ctrl_p/1, xal_abs_path_p/1, xal_has_dot_seg_p/1, xal_lstat_symlink_p/1, xal_dir_p/1, xal_match_at_loop/5, xal_proc_env_find_loop/5, xal_getenv/1, xal_current_dir/0, xal_realpath_f_loop/4, xal_realpath_f/1, xal_logical_cwd/0, xal_walk_abs_symlink_stack/2, xal_check_abs_symlink_hit/1, xal_path_symlink_hit/1, xal_prepare_cache_dir/1, xal_strip_trail_slashes_loop/2, xal_strip_trail_slashes/1, xal_split_segs_loop/5, xal_split_segs/1, xal_abs_parent/1, xal_realpath_m_loop/3, xal_realpath_missing/1, xal_resolve_out_native/1, xal_in_dir_p/2, xal_stat_may_be_ef_p/2, xal_read_proc_env/0, xal_env_get_loop/5, xal_env_get/2, xal_default_key_from_env/1, xal_trim_trail_lf/2, xal_sh_resolve_out_script/0, xal_format_cache_alias/1, xal_output_cache_alias_sh/5, xal_native_same_p/4, xal_native_in_dir_p/5, xal_output_cache_alias/5, xal_output_input_alias_loop/3, xal_output_input_alias_native_loop/5, xal_output_input_alias/2, xal_norm_target/1, xal_preflight_build/2, xal_cache_dir_access_err/1, xal_build_manifest_target_tc/7, xal_build_manifest_target/6, xal_rt_compile_worker/2, xal_join_rt_actor/1, xal_incr_pipeline/20, xal_run_miss_build/20, xal_ensure_cached_compiler_snap/3, xal_run_miss_with_compiler/21, xal_build_manifest_private/5, xal_tgen_mod_of/1, xal_tgen_name_p/1, xal_tgen_int_in_p/3, xal_tgen_tp_p/1, xal_tgen_tps_p/2, xal_tgen_def_p/2, xal_tgen_links_p/2, xal_tgen_stub_tail_p/1, xal_tgen_cap_spec_p/1, xal_tgen_bang_p/1, xal_tgen_all_bang_p/1, xal_tgen_has_body_p/1, xal_tgen_stub_p/3, xal_tgen_has_rest_p/1, xal_tgen_valid_p/1, xal_tgen_frees_p/1, xal_tgen_forms/2, xal_tgen_add_names/3, xal_tgen_add_links/3, xal_tgen_tokens/3, xal_tgen_ext_val/1, xal_tgen_link_map/2, xal_tgen_link_map_one/2, xal_tgen_extend/7, xal_tgen_bin_names/4, xal_tgen_add_externs/2, xal_tgen_ext_names/2, xal_tgen_add_externs_loop/4, xal_comdat_sym_p/1, xal_dup_sym_fn/1, xal_comdat_agree_p/3, xal_dup_syms_bin/7, xal_dup_syms_loop/3, xal_check_dup_syms/1, xal_stub_cap_mask/1, xal_stub_cap_list_mask/2, xal_xif_seed_impl_caps/3]).
+-export([xal_mac_tolower/1, xal_mac_delim_p/1, xal_mac_skip_cmt/3, xal_mac_skip_str/3, xal_mac_match_at_p/3, xal_mac_bar_unesc/1, xal_mac_defmacro_byte/1, xal_mac_scan_bar/5, xal_may_have_defmacro_loop/4, xal_any_has_defmacro_loop_with/2, xal_any_has_defmacro_loop/1, xal_package_unit_srcs_loop/3, xal_prelude_macro_names_loop/2, xal_prelude_macro_names/1, xal_unit_needs_mexp_loop/4, xal_unit_needs_mexp_p/2, xal_xme_path/5, xal_xme_collect_loop/13, xal_xme_load_fstats/7, xal_prepare_macro_fstats_with/8, xal_prelude_memo_path/3, xal_package_all_src/2, xal_extract_macro_prelude/4, xal_macro_fstats_from_prelude/11, xal_prepare_macro_fstats/7, xal_plan_user_objs/23, xal_plan_all_objs/7, xal_ns_to_ms10/1, xal_fmt_ms10/1, xal_cleanup_stage_info/1, xal_finish_build_staged/8, xal_reap_stale_tmps_script/0, xal_reap_old_format_script/0, xal_hex_run_p/3, xal_legacy_hex16_before_p/2, xal_may_be_legacy_entry_p/1, xal_scan_reap_needs_loop/3, xal_cache_reap_needs/1, xal_check_cache_entries_script/0, xal_has_bad_ctrl_loop/3, xal_has_bad_ctrl_p/1, xal_abs_path_p/1, xal_has_dot_seg_p/1, xal_lstat_symlink_p/1, xal_dir_p/1, xal_match_at_loop/5, xal_proc_env_find_loop/5, xal_getenv/1, xal_current_dir/0, xal_realpath_f_loop/4, xal_realpath_f/1, xal_logical_cwd/0, xal_walk_abs_symlink_stack/2, xal_check_abs_symlink_hit/1, xal_path_symlink_hit/1, xal_prepare_cache_dir/1, xal_strip_trail_slashes_loop/2, xal_strip_trail_slashes/1, xal_split_segs_loop/5, xal_split_segs/1, xal_abs_parent/1, xal_realpath_m_loop/3, xal_realpath_missing/1, xal_resolve_out_native/1, xal_in_dir_p/2, xal_stat_may_be_ef_p/2, xal_read_proc_env/0, xal_env_get_loop/5, xal_env_get/2, xal_default_key_from_env/1, xal_trim_trail_lf/2, xal_sh_resolve_out_script/0, xal_format_cache_alias/1, xal_output_cache_alias_sh/5, xal_native_same_p/4, xal_native_in_dir_p/5, xal_output_cache_alias/5, xal_output_input_alias_loop/3, xal_output_input_alias_native_loop/5, xal_output_input_alias/2, xal_norm_target/1, xal_preflight_build/2, xal_cache_dir_access_err/1, xal_build_manifest_target_tc/7, xal_build_manifest_target/6, xal_rt_compile_worker/2, xal_join_rt_actor/1, xal_incr_pipeline/20, xal_run_miss_build/20, xal_ensure_cached_compiler_snap/3, xal_run_miss_with_compiler/21, xal_build_manifest_private/5, xal_tgen_mod_of/1, xal_tgen_name_p/1, xal_tgen_int_in_p/3, xal_tgen_tp_p/1, xal_tgen_tps_p/2, xal_tgen_def_p/2, xal_tgen_links_p/2, xal_tgen_stub_tail_p/1, xal_tgen_cap_spec_p/1, xal_tgen_bang_p/1, xal_tgen_all_bang_p/1, xal_tgen_has_body_p/1, xal_tgen_stub_p/3, xal_tgen_has_rest_p/1, xal_tgen_valid_p/1, xal_tgen_frees_p/1, xal_tgen_forms/2, xal_tgen_add_names/3, xal_tgen_add_links/3, xal_tgen_tokens/3, xal_tgen_ext_val/1, xal_tgen_link_map/2, xal_tgen_link_map_one/2, xal_tgen_extend/7, xal_tgen_bin_names/4, xal_tgen_add_externs/2, xal_tgen_ext_names/2, xal_tgen_add_externs_loop/4, xal_comdat_sym_p/1, xal_dup_sym_fn/1, xal_comdat_agree_p/3, xal_comdat_ident_p/3, xal_dup_syms_bin/7, xal_dup_syms_loop/3, xal_check_dup_syms/1, xal_stub_cap_mask/1, xal_stub_cap_list_mask/2, xal_xif_seed_impl_caps/3]).
 
 %% Fold an ASCII uppercase byte to lowercase during fast defmacro prescanning.
 % -spec xal_mac_tolower(integer()) -> integer().
@@ -2697,16 +2697,21 @@ xal_tgen_tp_p(X) ->
 xal_tgen_tps_p(Xs, Seen) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Seen;
-        false -> case ((is_list(Xs) andalso Xs =/= []) andalso al_truthy(xal_tgen_tp_p(al_car(Xs)))) of
-            true -> xal_tgen_tps_p(
-                al_cdr(Xs),
-                case Seen of
-                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                    _ ->
-                        al_pairp(al_car(Xs))
-                end
-            );
-            false -> nil
+        false -> case ((is_list(Xs) andalso Xs =/= []) andalso
+            is_atom(al_car(Xs)) andalso
+            (string:lowercase(al_str(al_car(Xs))) =:= ":where")) of
+            true -> xal_t15_where_p(al_cdr(Xs));
+            false -> case ((is_list(Xs) andalso Xs =/= []) andalso al_truthy(xal_tgen_tp_p(al_car(Xs)))) of
+                true -> xal_tgen_tps_p(
+                    al_cdr(Xs),
+                    case Seen of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            al_pairp(al_car(Xs))
+                    end
+                );
+                false -> nil
+            end
         end
     end.
 
@@ -3213,6 +3218,19 @@ xal_comdat_agree_p(Sym, A, B) ->
     ((maps:get(Fn, xal_unpack_u64_map(al_at(A, 18)), nil) =:= maps:get(Fn, xal_unpack_u64_map(al_at(B, 18)), nil)) andalso
         (maps:get(Fn, xal_unpack_u64_map(al_at(A, 16)), nil) =:= maps:get(Fn, xal_unpack_u64_map(al_at(B, 16)), nil))).
 
+%% Wave-T15 (Section 3.6): two definers of one COMDAT symbol fold only when both record a generated-body identity
+%% for it and the identities are equal; a missing or differing identity is a link error, never a fold. The compiler
+%% records the identity as the `__xat_gid:<fn>` entry of the object's CAP_EXPORT table (`xa-trmp-fmt-gen-idents`),
+%% a name no function can take, so every object format and cache path carries it unchanged.
+% -spec xal_comdat_ident_p(string(), list(), list()) -> boolean().
+xal_comdat_ident_p(Sym, A, B) ->
+    K = ("__xat_gid:" ++ xal_dup_sym_fn(Sym)),
+    Ia = maps:get(K, xal_unpack_u64_map(al_at(A, 18)), nil),
+    Ib = maps:get(K, xal_unpack_u64_map(al_at(B, 18)), nil),
+    ((not (Ia =:= nil orelse Ia =:= [])) andalso
+        (not (Ib =:= nil orelse Ib =:= [])) andalso
+        (Ia =:= Ib)).
+
 %% Checks one packed `[u32 off, u32 slen, sym]*` definition table of user object `idx` against the owners seen so far.
 % -spec xal_dup_syms_bin(string(), integer(), integer(), integer(), list(), xal_intmap(), xal_idxvecmap()) -> list().
 xal_dup_syms_bin(Bin, Pos, N, Idx, Obj, Owners, Objs) ->
@@ -3249,7 +3267,13 @@ xal_dup_syms_bin(Bin, Pos, N, Idx, Obj, Owners, Objs) ->
                             Owners,
                             ("Link error: template instance " ++ Sym ++ " has different capability or uniqueness exports in units " ++ al_at(maps:get(Prev, Objs, nil), 0) ++ " and " ++ al_at(Obj, 0))
                         ]);
-                        false -> xal_dup_syms_bin(Bin, al_wrap((S0 + Slen)), N, Idx, Obj, Owners, Objs)
+                        false -> case (not al_truthy(xal_comdat_ident_p(Sym, maps:get(Prev, Objs, nil), Obj))) of
+                            true -> al_vec([
+                                Owners,
+                                ("Link error: generated symbol " ++ Sym ++ " differs between " ++ al_at(maps:get(Prev, Objs, nil), 0) ++ " and " ++ al_at(Obj, 0))
+                            ]);
+                            false -> xal_dup_syms_bin(Bin, al_wrap((S0 + Slen)), N, Idx, Obj, Owners, Objs)
+                        end
                     end
                 end
             end

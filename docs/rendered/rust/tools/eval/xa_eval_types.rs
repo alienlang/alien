@@ -1,4 +1,6 @@
-// [Alien pure view (rust) | 147 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 168 fns, 0 structs | 1 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -20,10 +22,12 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 pub fn xae_parse_type_alias_hdr(hdr: Val) -> Val {
     if (symbolp(hdr) && (!hdr.is_none())) {
         let raw = hdr.to_string();
+        let _sp = xae_t15_chk_no_lead_space(raw);
         let low = string_downcase(raw);
         if ((raw.len() == 0) ||
             al_truthy(&(xae_sym_bang_p(hdr))) ||
-            al_truthy(&(xae_user_type_name_clash_p(hdr)))) {
+            al_truthy(&(xae_user_type_name_clash_p(hdr))) ||
+            al_truthy(&(xae_t15_kw_sym_p(low)))) {
             xae_raise(concat("Type error: invalid type alias name ", raw))
         } else {
             vec![low, 0, None]
@@ -35,10 +39,12 @@ pub fn xae_parse_type_alias_hdr(hdr: Val) -> Val {
             xae_raise("Type error: invalid type alias header")
         } else {
             let raw = head(hdr).to_string();
+            let _sp = xae_t15_chk_no_lead_space(raw);
             let low = string_downcase(raw);
             if ((raw.len() == 0) ||
                 al_truthy(&(xae_sym_bang_p(head(hdr)))) ||
-                al_truthy(&(xae_user_type_name_clash_p(head(hdr))))) {
+                al_truthy(&(xae_user_type_name_clash_p(head(hdr)))) ||
+                al_truthy(&(xae_t15_kw_sym_p(low)))) {
                 xae_raise(concat("Type error: invalid type alias name ", raw))
             } else if (!pairp(tail(hdr))) {
                 xae_raise(concat("Type error: generic ", low, " expects at least 1 type parameter"))
@@ -121,6 +127,8 @@ pub fn xae_alias_refs_loop(texpr: Val, tpset: XaeStrSet, smap: XaeSymMap, acc: X
         }
     } else if al_truthy(&(xae_t12_quote_type_p(texpr))) {
         acc
+    } else if al_truthy(&(xae_t15_record_form_p(texpr))) {
+        xae_t15_alias_refs_record(texpr, tpset, smap, acc)
     } else if al_truthy(&(xae_t12_refine_p(texpr, smap, tpset))) {
         xae_alias_refs_loop(head(texpr), tpset, smap, acc)
     } else if (pairp(texpr) &&
@@ -270,6 +278,8 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
         if al_truthy(&(xae_sym_bang_p(texpr))) {
             if al_truthy(&(intarg)) {
                 xae_raise("Type error: uniqueness annotation ! is only allowed at top level")
+            } else if (s == "!record") {
+                xae_raise("Type error: !record must be applied as (!record (:k T) ...)")
             } else {
                 xae_check_bang_type(texpr);
                 true
@@ -306,6 +316,8 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
             if al_truthy(&(xae_t12_quote_type_p(texpr))) {
                 xae_t12_chk_singleton(texpr);
                 true
+            } else if al_truthy(&(xae_t15_record_head_p(s))) {
+                xae_t15_validate_record(texpr, smap, tpset, effset, intarg, isb, 0)
             } else if al_truthy(&(xae_t12_refine_p(texpr, smap, tpset))) {
                 xae_t12_validate_refine(texpr, smap, tpset, effset)
             } else if (al_truthy(&(isb)) && al_truthy(&(intarg))) {
@@ -422,6 +434,8 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
                             effset
                         )
                     }
+                } else if al_truthy(&(xae_t15_assoc_proj_valid_p(s, args, smap, tpset, effset))) {
+                    true
                 } else if al_truthy(&(xae_known_type_sym_p(hd))) {
                     xae_raise(concat("Type error: type ", s, " expects 0 type arguments, got ", n.to_string()))
                 } else {
@@ -647,6 +661,8 @@ pub fn xae_expand_type_in(texpr: Val, smap: Val, tpset: Val, submap: Val, visiti
                 (texpr, 1, b0)
             } else if al_truthy(&(xae_t12_quote_type_p(texpr))) {
                 (texpr, 1, b0)
+            } else if al_truthy(&(xae_t15_record_form_p(texpr))) {
+                xae_t15_expand_record_in(texpr, smap, tpset, submap, visiting, b0)
             } else if al_truthy(&(xae_t12_refine_p(texpr, smap, tpset))) {
                 let (eb, bsz, b1) = xae_expand_type_in(head(texpr), smap, tpset, submap, visiting, b0);
                 (xae_t12_refine_merge(eb, head(tail(texpr)), tail(tail(texpr)), smap, tpset), al_wrap((bsz + 1)), b1)
@@ -1085,6 +1101,8 @@ pub fn xae_type_expr_p(expr: Val, smap: Val, tpset: Val) -> Val {
         let n = xae_proper_list_len_loop(args, 0);
         if al_truthy(&(xae_t12_quote_type_p(expr))) {
             (!xae_t12_singleton_name(expr).is_none())
+        } else if al_truthy(&(xae_t15_record_head_p(s))) {
+            xae_t15_record_type_expr_p(expr, smap, tpset)
         } else if al_truthy(&(xae_t12_refine_p(expr, smap, tpset))) {
             xae_type_expr_p(head(expr), smap, tpset)
         } else if (al_truthy(&(is_bang)) && (s == "vec")) {
@@ -1151,15 +1169,18 @@ pub fn xae_type_expr_p(expr: Val, smap: Val, tpset: Val) -> Val {
             }
         } else {
             let ar = xae_lookup_tdecl_arity(raw_s, smap);
-            if (!ar.is_none()) {
-                if (ar > 0) {
-                    (if (n == ar) { xae_targ_list_p(args, smap, tpset) } else { None })
+            al_or(
+                if (!ar.is_none()) {
+                    if (ar > 0) {
+                        (if (n == ar) { xae_targ_list_p(args, smap, tpset) } else { None })
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
-            } else {
-                None
-            }
+                },
+                || xae_t15_assoc_proj_shape_p(raw_s, args, smap, tpset)
+            )
         }
     } else {
         None
@@ -1975,6 +1996,8 @@ pub fn xae_norm_type(typ0: Val, tpset: Val, smap: Val) -> Val {
         let hs = xae_unbang_type_str(head(typ));
         if al_truthy(&(xae_t12_quote_type_p(typ))) {
             xae_t12_singleton_pt(typ)
+        } else if (hs == "record") {
+            xae_t15_norm_record(typ, tpset, smap)
         } else if al_truthy(&(xae_t12_refine_p(typ, smap, tpset))) {
             xae_norm_type(head(typ), tpset, smap)
         } else if (hs == "vec") {
@@ -2204,6 +2227,8 @@ pub fn xae_type_expected_name(pt: Val) -> String {
         concat("(tuple ", (&pt[4..pt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), ")")
     } else if al_truthy(&(xae_str_pfx_p(pt, "sym:"))) {
         concat("'", (&pt[4..pt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if al_truthy(&(xae_str_pfx_p(pt, "rec:"))) {
+        (&pt[4..pt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     } else if al_truthy(&(xae_t12_lenvar_pt_p(pt))) {
         xae_t12_lenvar_name(pt)
     } else if stringp(pt) {
@@ -2352,6 +2377,8 @@ pub fn xae_type_ok_p(pt: Val, v: Val, smap: Val) -> Val {
         ((n >= 0) && (u8_vecp(v) && (v.len() == n)))
     } else if al_truthy(&(xae_str_pfx_p(pt, "sym:"))) {
         xae_t12_singleton_ok_p(pt, v)
+    } else if al_truthy(&(xae_str_pfx_p(pt, "rec:"))) {
+        xae_t15_rec_ok_p(pt, v, smap)
     } else if al_truthy(&(xae_t12_lenvar_pt_p(pt))) {
         xae_type_ok_p(xae_t12_lenvar_head(pt), v, smap)
     } else if (stringp(pt) &&
@@ -3365,6 +3392,581 @@ pub fn xae_eval_type(args: Val, genv: Val) -> Val {
             let _val = xae_validate_and_expand_ret_type(rhs, smap1, xae_tparam_set(tparams, HashMap::new()), xae_tparam_set(tparams, HashMap::new()));
             (None, xae_genv_with_structs(genv, smap1))
         }
+    }
+}
+
+/// Substitutes type variables in `submap` and reduces concrete associated-type projections `(Assoc T ...)`.
+pub fn xae_t15_subst_and_proj(texpr: Val, submap: Val, ctx: Val, depth: i64) -> Val {
+    if (depth > 16) {
+        texpr
+    } else if (symbolp(texpr) && (!texpr.is_none())) {
+        let low = string_downcase(texpr.to_string());
+        if submap.contains_key(low) {
+            submap.get(low)
+        } else {
+            texpr
+        }
+    } else if (pairp(texpr) &&
+        al_truthy(&(xae_proper_list_p(texpr))) &&
+        symbolp(head(texpr)) &&
+        (!head(texpr).is_none())) {
+        let h = string_downcase(head(texpr).to_string());
+        if (h == "quote") {
+            texpr
+        } else if al_truthy(&(xae_t15_record_head_p(h))) {
+            cons(head(texpr), xae_t15_subst_proj_rec_args(tail(texpr), submap, ctx, depth, None))
+        } else if (!(xae_t15_lookup_assoc(h, al_at(ctx, 0))).is_none()) {
+            let sargs = xae_t15_subst_proj_list(tail(texpr), submap, ctx, depth, None);
+            let res = xae_t15_eval_assoc_proj(h, sargs, ctx);
+            if res.is_none() {
+                cons(head(texpr), sargs)
+            } else {
+                xae_t15_subst_and_proj(res, HashMap::new(), ctx, al_wrap((depth + 1)))
+            }
+        } else {
+            cons(head(texpr), xae_t15_subst_proj_list(tail(texpr), submap, ctx, depth, None))
+        }
+    } else if pairp(texpr) {
+        cons(
+            xae_t15_subst_and_proj(head(texpr), submap, ctx, depth),
+            xae_t15_subst_and_proj(tail(texpr), submap, ctx, depth)
+        )
+    } else {
+        texpr
+    }
+}
+
+/// Applies `xae-t15-subst-and-proj` element-wise over a list of type expressions.
+pub fn xae_t15_subst_proj_list(xs: Val, submap: Val, ctx: Val, depth: i64, acc: Val) -> Val {
+    if (!pairp(xs)) {
+        reverse(acc)
+    } else {
+        xae_t15_subst_proj_list(tail(xs), submap, ctx, depth, cons(xae_t15_subst_and_proj(head(xs), submap, ctx, depth), acc))
+    }
+}
+
+/// Applies `xae-t15-subst-and-proj` to field types of `(record ...)` / `(!record ...)` while keeping keys and `&open`.
+// local
+fn xae_t15_subst_proj_rec_args(args: Val, submap: Val, ctx: Val, depth: i64, acc: Val) -> Val {
+    if (!pairp(args)) {
+        reverse(acc)
+    } else {
+        let a = head(args);
+        if (pairp(a) &&
+            al_truthy(&(xae_proper_list_p(a))) &&
+            symbolp(head(a)) &&
+            (!head(a).is_none()) &&
+            al_truthy(&(xae_t15_kw_sym_p(string_downcase(head(a).to_string()))))) {
+            let n = xae_proper_list_len_loop(a, 0);
+            if (n == 2) {
+                xae_t15_subst_proj_rec_args(tail(args), submap, ctx, depth, cons(vec![head(a), xae_t15_subst_and_proj(head(tail(a)), submap, ctx, depth)], acc))
+            } else if ((n == 3) && symbolp(head(tail(a))) && (string_downcase(head(tail(a)).to_string()) == ":opt")) {
+                xae_t15_subst_proj_rec_args(tail(args), submap, ctx, depth, cons(vec![head(a), head(tail(a)), xae_t15_subst_and_proj(nth(2, a), submap, ctx, depth)], acc))
+            } else {
+                xae_t15_subst_proj_rec_args(tail(args), submap, ctx, depth, cons(a, acc))
+            }
+        } else {
+            xae_t15_subst_proj_rec_args(tail(args), submap, ctx, depth, cons(a, acc))
+        }
+    }
+}
+
+/// Raw surface type of a quoted datum, matching the native monomorphizer (`xa-tr-quote-ty`).
+// local
+fn xae_t15_quote_raw_ty(args: Val) -> Val {
+    if (!pairp(args)) {
+        None
+    } else {
+        let q = head(args);
+        if q.is_none() {
+            None
+        } else if al_eq(q, true) {
+            sym("bool")
+        } else if stringp(q) {
+            sym("str")
+        } else if f64p(q) {
+            sym("f64")
+        } else if numberp(q) {
+            if al_truthy(&(xae_fix61p(q))) {
+                sym("i64")
+            } else {
+                None
+            }
+        } else if symbolp(q) {
+            sym("sym")
+        } else {
+            None
+        }
+    }
+}
+
+/// The shared non-nil raw type of every element in `args`, or nil when empty, any element is untyped, or two disagree.
+// local
+fn xae_t15_uniform_raw_ty(args: Val, env: Val, ctx: Val, first: Val) -> Val {
+    if (!pairp(args)) {
+        first
+    } else {
+        let ty = xae_t15_infer_raw_ty(head(args), env, ctx);
+        if ty.is_none() {
+            None
+        } else if first.is_none() {
+            xae_t15_uniform_raw_ty(tail(args), env, ctx, ty)
+        } else if (xae_t15_ty_norm_str(ty) == xae_t15_ty_norm_str(first)) {
+            xae_t15_uniform_raw_ty(tail(args), env, ctx, first)
+        } else {
+            None
+        }
+    }
+}
+
+/// True when every argument in a non-empty list infers the scalar raw type `want`.
+// local
+fn xae_t15_all_raw_ty_p(args: Val, env: Val, ctx: Val, want: String) -> bool {
+    if (!pairp(args)) {
+        true
+    } else {
+        let ty = xae_t15_infer_raw_ty(head(args), env, ctx);
+        if ((!ty.is_none()) && (xae_t15_ty_norm_str(ty) == want)) {
+            xae_t15_all_raw_ty_p(tail(args), env, ctx, want)
+        } else {
+            None
+        }
+    }
+}
+
+/// Extends raw-type `env` across `let`/`let*`/`par-let` bindings for expression type inference.
+// local
+fn xae_t15_infer_let_env(bnds: Val, outer: Val, cur: Val, is_star: bool, ctx: Val) -> Val {
+    if (!pairp(bnds)) {
+        cur
+    } else {
+        let b = head(bnds);
+        let rhs_env = (if al_truthy(&(is_star)) { cur } else { outer });
+        if (!(pairp(b) && pairp(tail(b)))) {
+            xae_t15_infer_let_env(tail(bnds), outer, cur, is_star, ctx)
+        } else {
+            let lhs = head(b);
+            let rhs = head(tail(b));
+            if (pairp(lhs) && symbolp(head(lhs)) && pairp(tail(lhs))) {
+                xae_t15_infer_let_env(tail(bnds), outer, map_put(cur, string_downcase(head(lhs).to_string()), head(tail(lhs))), is_star, ctx)
+            } else {
+                let vn = (if (symbolp(lhs) && (!lhs.is_none())) { string_downcase(lhs.to_string()) } else { "" });
+                xae_t15_infer_let_env(tail(bnds), outer, (if (vn == "") { cur } else { map_put(cur, vn, xae_t15_infer_raw_ty(rhs, rhs_env, ctx)) }), is_star, ctx)
+            }
+        }
+    }
+}
+
+/// Infers the raw surface type of the last expression in a non-empty sequence.
+// local
+fn xae_t15_infer_seq_raw_ty(es: Val, env: Val, ctx: Val) -> Val {
+    if (!pairp(es)) {
+        None
+    } else if tail(es).is_none() {
+        xae_t15_infer_raw_ty(head(es), env, ctx)
+    } else {
+        xae_t15_infer_seq_raw_ty(tail(es), env, ctx)
+    }
+}
+
+/// Infers a conservative raw surface type for a call form, matching the native monomorphizer (no untyped `cons`/`map`/empty `list`).
+// local
+fn xae_t15_infer_call_raw_ty(h: String, args: Val, env: Val, ctx: Val) -> Val {
+    if (h == "quote") {
+        xae_t15_quote_raw_ty(args)
+    } else if (h == "__xa_vec_lit") {
+        sym("vec")
+    } else if ((h == "let") || (h == "let*") || (h == "par-let")) {
+        if pairp(args) {
+            xae_t15_infer_seq_raw_ty(tail(args), xae_t15_infer_let_env(head(args), env, env, (h == "let*"), ctx), ctx)
+        } else {
+            None
+        }
+    } else if ((h == "progn") || (h == "with-arena") || (h == "catch-return")) {
+        xae_t15_infer_seq_raw_ty(args, env, ctx)
+    } else if (h == "if") {
+        if (xae_proper_list_len_loop(args, 0) == 3) {
+            let t1 = xae_t15_infer_raw_ty(head(tail(args)), env, ctx);
+            let t2 = xae_t15_infer_raw_ty(nth(2, args), env, ctx);
+            if ((!t1.is_none()) && (!t2.is_none()) && (xae_t15_ty_norm_str(t1) == xae_t15_ty_norm_str(t2))) {
+                t1
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if ((h == "funcall") &&
+        pairp(args) &&
+        pairp(head(args)) &&
+        symbolp(head(head(args))) &&
+        (string_downcase(head(head(args)).to_string()) == "lambda") &&
+        pairp(tail(head(args))) &&
+        al_truthy(&(xae_return_arrow_p(tail(tail(head(args))))))) {
+        head(tail(tail(tail(head(args)))))
+    } else if env.contains_key(h) {
+        None
+    } else {
+        let smap = al_at(ctx, 0);
+        let sig = (al_at(ctx, 4)).get(h);
+        let msig = (if sig.is_none() { (al_at(ctx, 3)).get(h) } else { None });
+        if (!sig.is_none()) {
+            if (al_at(sig, 1)).is_none() {
+                al_at(sig, 3)
+            } else {
+                let tps = al_at(sig, 1);
+                let tpset = xae_tparam_set(tps, HashMap::new());
+                let atys = xae_t15_infer_arg_tys(args, env, ctx, None);
+                let (ok, b1) = xae_t15_match_ty_list(al_at(sig, 2), atys, tpset, smap, HashMap::new());
+                if (al_truthy(&(ok)) &&
+                    (!(al_at(sig, 3)).is_none()) &&
+                    al_truthy(&(xae_t15_all_tps_bound_p(tps, b1)))) {
+                    xae_t15_subst_and_proj(al_at(sig, 3), b1, ctx, 0)
+                } else {
+                    None
+                }
+            }
+        } else if (!msig.is_none()) {
+            let trec = (al_at(ctx, 1)).get(al_at(msig, 0));
+            let tps = (if trec.is_none() { None } else { al_at(trec, 1) });
+            let tpset = xae_tparam_set(tps, HashMap::new());
+            let atys = xae_t15_infer_arg_tys(args, env, ctx, None);
+            let (ok, b1) = xae_t15_match_ty_list(al_at(msig, 2), atys, tpset, smap, HashMap::new());
+            if (al_truthy(&(ok)) &&
+                (!(al_at(msig, 3)).is_none()) &&
+                al_truthy(&(xae_t15_all_tps_bound_p(tps, b1)))) {
+                xae_t15_subst_and_proj(al_at(msig, 3), b1, ctx, 0)
+            } else {
+                None
+            }
+        } else if (!(smap.get(string_to_symbol(concat("__t15_ctor:", h)))).is_none()) {
+            smap.get(string_to_symbol(concat("__t15_ctor:", h)))
+        } else if ((h.len() > 5) &&
+            ((&h[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "make-") &&
+            (!(smap.get(string_to_symbol(concat("__stype:", (&h[5..h.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))).is_none()) &&
+            (smap.get(string_to_symbol(concat("__typ_decl:", (&h[5..h.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))) == 0)) {
+            string_to_symbol((&h[5..h.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+        } else if al_truthy(&({
+            let own = xae_xat_dvar_owner(string_to_symbol(h), smap);
+            ((!(own == "")) && (smap.get(string_to_symbol(concat("__typ_decl:", own))) == 0))
+        })) {
+            string_to_symbol(xae_xat_dvar_owner(string_to_symbol(h), smap))
+        } else if (h == "list") {
+            let u = xae_t15_uniform_raw_ty(args, env, ctx, None);
+            if u.is_none() {
+                None
+            } else {
+                vec![sym("list"), u]
+            }
+        } else if ((h == "len") ||
+            (h == "fx+") ||
+            (h == "fx-") ||
+            (h == "fx*") ||
+            (h == "fx/") ||
+            (h == "string-find") ||
+            (h == "int") ||
+            (h == "byte")) {
+            sym("i64")
+        } else if ((h == "cat") ||
+            (h == "str") ||
+            (h == "sub") ||
+            (h == "string-downcase") ||
+            (h == "string-upcase") ||
+            (h == "format-sexp")) {
+            sym("str")
+        } else if (h == "sym") {
+            sym("sym")
+        } else if ((h == "f64+") || (h == "f64-") || (h == "f64*") || (h == "f64/") || (h == "float")) {
+            sym("f64")
+        } else if ((h == "null") ||
+            (h == "pairp") ||
+            (h == "vecp") ||
+            (h == "mapp") ||
+            (h == "numberp") ||
+            (h == "stringp") ||
+            (h == "symbolp") ||
+            (h == "f64p") ||
+            (h == "not") ||
+            (h == "equal") ||
+            (h == "eq") ||
+            (h == "<") ||
+            (h == ">") ||
+            (h == "<=") ||
+            (h == ">=") ||
+            (h == "=") ||
+            (h == "fx<") ||
+            (h == "fx>") ||
+            (h == "fx<=") ||
+            (h == "fx>=") ||
+            (h == "fx=") ||
+            (h == "f64<") ||
+            (h == "f64>") ||
+            (h == "f64=")) {
+            sym("bool")
+        } else if (((h == "+") || (h == "-") || (h == "*")) && pairp(args)) {
+            if al_truthy(&(xae_t15_all_raw_ty_p(args, env, ctx, "i64"))) {
+                sym("i64")
+            } else if al_truthy(&(xae_t15_all_raw_ty_p(args, env, ctx, "f64"))) {
+                sym("f64")
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Infers a conservative raw surface type for an expression during trait and generic resolution.
+pub fn xae_t15_infer_raw_ty(e: Val, env: Val, ctx: Val) -> Val {
+    if e.is_none() {
+        None
+    } else if al_eq(e, true) {
+        sym("bool")
+    } else if stringp(e) {
+        sym("str")
+    } else if f64p(e) {
+        sym("f64")
+    } else if numberp(e) {
+        if al_truthy(&(xae_fix61p(e))) {
+            sym("i64")
+        } else if ((e >= -9223372036854775808) && (e <= 9223372036854775807)) {
+            None
+        } else {
+            sym("int")
+        }
+    } else if symbolp(e) {
+        al_map_get_or(env, string_downcase(e.to_string()), None)
+    } else if (pairp(e) && al_truthy(&(xae_proper_list_p(e))) && symbolp(head(e)) && (!head(e).is_none())) {
+        xae_t15_infer_call_raw_ty(string_downcase(head(e).to_string()), tail(e), env, ctx)
+    } else {
+        None
+    }
+}
+
+/// Builds a lowercase key -> field-type map from parsed record fields for order-independent matching.
+// local
+fn xae_t15_rec_fmap_raw(flds: Val, acc: Val) -> Val {
+    if (!pairp(flds)) {
+        acc
+    } else {
+        xae_t15_rec_fmap_raw(tail(flds), map_put(acc, al_at(head(flds), 0), al_at(head(flds), 2)))
+    }
+}
+
+/// Matches each field of parsed pattern record `pfs` against actual record field map `afm`.
+// local
+fn xae_t15_match_rec_fields(pfs: Val, afm: Val, tpset: Val, smap: Val, binds: Val) -> Val {
+    if (!pairp(pfs)) {
+        (true, binds)
+    } else {
+        let pf = head(pfs);
+        let k = al_at(pf, 0);
+        let pt = al_at(pf, 2);
+        if afm.contains_key(k) {
+            let (ok, b2) = xae_t15_match_ty(pt, afm.get(k), tpset, smap, binds);
+            if al_truthy(&(ok)) {
+                xae_t15_match_rec_fields(tail(pfs), afm, tpset, smap, b2)
+            } else {
+                (None, binds)
+            }
+        } else if al_truthy(&(al_at(pf, 1))) {
+            xae_t15_match_rec_fields(tail(pfs), afm, tpset, smap, binds)
+        } else {
+            (None, binds)
+        }
+    }
+}
+
+/// Expands non-variable, non-projection surface types for matching (stripping refinement wrappers to their base).
+// local
+fn xae_t15_match_norm(ty: Val, tpset: Val, smap: Val) -> Val {
+    let et = if (ty.is_none() ||
+            (symbolp(ty) && (!ty.is_none()) && tpset.contains_key(string_downcase(ty.to_string()))) ||
+            (pairp(ty) &&
+                symbolp(head(ty)) &&
+                (!head(ty).is_none()) &&
+                (!(xae_t15_lookup_assoc(string_downcase(head(ty).to_string()), smap)).is_none()))) {
+        ty
+    } else {
+        xae_expand_type(ty, smap, tpset, HashMap::new(), HashMap::new())
+    };
+    if al_truthy(&(xae_t12_refine_p(et, smap, tpset))) {
+        head(et)
+    } else {
+        et
+    }
+}
+
+/// Checked type-pattern matcher binding variables in `tpset` (skipping projections and matching records by key).
+pub fn xae_t15_match_ty(pat: Val, act: Val, tpset: Val, smap: Val, binds: Val) -> Val {
+    if (act.is_none() || (symbolp(act) && (string_downcase(act.to_string()) == "any"))) {
+        (true, binds)
+    } else if (pairp(pat) &&
+        symbolp(head(pat)) &&
+        (!head(pat).is_none()) &&
+        (!(xae_t15_lookup_assoc(string_downcase(head(pat).to_string()), smap)).is_none())) {
+        (true, binds)
+    } else if (symbolp(pat) && (!pat.is_none()) && tpset.contains_key(string_downcase(pat.to_string()))) {
+        let pl = string_downcase(pat.to_string());
+        if binds.contains_key(pl) {
+            if (xae_t15_ty_norm_str(binds.get(pl)) == xae_t15_ty_norm_str(act)) {
+                (true, binds)
+            } else {
+                (None, binds)
+            }
+        } else {
+            (true, map_put(binds, pl, act))
+        }
+    } else {
+        let p = xae_t15_match_norm(pat, tpset, smap);
+        let a = xae_t15_match_norm(act, HashMap::new(), smap);
+        if (symbolp(p) && (!p.is_none())) {
+            let pl = string_downcase(p.to_string());
+            if ((pl == "any") || (symbolp(a) && (pl == string_downcase(a.to_string())))) {
+                (true, binds)
+            } else {
+                (None, binds)
+            }
+        } else if (al_truthy(&(xae_t15_record_form_p(p))) && al_truthy(&(xae_t15_record_form_p(a)))) {
+            let pr = xae_t15_parse_record(p);
+            let ar = xae_t15_parse_record(a);
+            xae_t15_match_rec_fields(al_at(pr, 1), xae_t15_rec_fmap_raw(al_at(ar, 1), HashMap::new()), tpset, smap, binds)
+        } else if (pairp(p) &&
+            pairp(a) &&
+            al_truthy(&(xae_proper_list_p(p))) &&
+            al_truthy(&(xae_proper_list_p(a))) &&
+            (xae_proper_list_len_loop(p, 0) == xae_proper_list_len_loop(a, 0)) &&
+            symbolp(head(p)) &&
+            symbolp(head(a)) &&
+            (string_downcase(head(p).to_string()) == string_downcase(head(a).to_string()))) {
+            xae_t15_match_ty_list(tail(p), tail(a), tpset, smap, binds)
+        } else {
+            (None, binds)
+        }
+    }
+}
+
+/// Matches two lists of surface types element-wise.
+pub fn xae_t15_match_ty_list(ps: Val, as_: Val, tpset: Val, smap: Val, binds: Val) -> Val {
+    if (!pairp(ps)) {
+        (true, binds)
+    } else {
+        let (ok, b2) = xae_t15_match_ty(head(ps), head(as_), tpset, smap, binds);
+        if al_truthy(&(ok)) {
+            xae_t15_match_ty_list(tail(ps), tail(as_), tpset, smap, b2)
+        } else {
+            (None, binds)
+        }
+    }
+}
+
+/// Strips `!` uniqueness annotations from a surface type so a runtime guard lambda passes validation cleanly.
+pub fn xae_t15_strip_bang_ty(texpr: Val) -> Val {
+    if (symbolp(texpr) && (!texpr.is_none()) && al_truthy(&(xae_sym_bang_p(texpr)))) {
+        let s = string_downcase(texpr.to_string());
+        if (al_truthy(&(xae_cap_name_valid_p((&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))) ||
+            (s == "!pure")) {
+            texpr
+        } else {
+            string_to_symbol((&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+        }
+    } else if (pairp(texpr) && symbolp(head(texpr)) && (!head(texpr).is_none())) {
+        let h = string_downcase(head(texpr).to_string());
+        if (h == "quote") {
+            texpr
+        } else if (h == "!") {
+            if pairp(tail(texpr)) {
+                xae_t15_strip_bang_ty(head(tail(texpr)))
+            } else {
+                texpr
+            }
+        } else {
+            cons(xae_t15_strip_bang_ty(head(texpr)), xae_t15_strip_bang_list(tail(texpr), None))
+        }
+    } else if pairp(texpr) {
+        cons(xae_t15_strip_bang_ty(head(texpr)), xae_t15_strip_bang_ty(tail(texpr)))
+    } else {
+        texpr
+    }
+}
+
+/// Maps `xae-t15-strip-bang-ty` over a list.
+// local
+fn xae_t15_strip_bang_list(xs: Val, acc: Val) -> Val {
+    if (!pairp(xs)) {
+        reverse(acc)
+    } else {
+        xae_t15_strip_bang_list(tail(xs), cons(xae_t15_strip_bang_ty(head(xs)), acc))
+    }
+}
+
+/// True when `texpr` still mentions an unbound variable of `tpset` or an unreduced associated-type projection.
+pub fn xae_t15_has_open_ty_p(texpr: Val, tpset: Val, smap: Val) -> bool {
+    if (symbolp(texpr) && (!texpr.is_none())) {
+        tpset.contains_key(string_downcase(texpr.to_string()))
+    } else if (pairp(texpr) && symbolp(head(texpr)) && (!head(texpr).is_none())) {
+        let h = string_downcase(head(texpr).to_string());
+        if (h == "quote") {
+            None
+        } else if (!(xae_t15_lookup_assoc(h, smap)).is_none()) {
+            true
+        } else {
+            xae_t15_list_has_open_ty_p(tail(texpr), tpset, smap)
+        }
+    } else if pairp(texpr) {
+        al_or(
+            xae_t15_has_open_ty_p(head(texpr), tpset, smap),
+            || xae_t15_has_open_ty_p(tail(texpr), tpset, smap)
+        )
+    } else {
+        None
+    }
+}
+
+/// Checks `xae-t15-has-open-ty-p` across a list of type expressions.
+// local
+fn xae_t15_list_has_open_ty_p(xs: Val, tpset: Val, smap: Val) -> bool {
+    if (!pairp(xs)) {
+        None
+    } else if al_truthy(&(xae_t15_has_open_ty_p(head(xs), tpset, smap))) {
+        true
+    } else {
+        xae_t15_list_has_open_ty_p(tail(xs), tpset, smap)
+    }
+}
+
+/// True when `texpr` contains an associated-type projection or a record referencing a type variable in `tpset`.
+pub fn xae_t15_needs_guard_ty_p(texpr: Val, tpset: Val, smap: Val) -> bool {
+    if (pairp(texpr) && symbolp(head(texpr)) && (!head(texpr).is_none())) {
+        let h = string_downcase(head(texpr).to_string());
+        if (h == "quote") {
+            None
+        } else if (!(xae_t15_lookup_assoc(h, smap)).is_none()) {
+            true
+        } else if al_truthy(&(xae_t15_record_head_p(h))) {
+            xae_t15_has_open_ty_p(texpr, tpset, smap)
+        } else {
+            xae_t15_list_needs_guard_p(tail(texpr), tpset, smap)
+        }
+    } else if pairp(texpr) {
+        al_or(
+            xae_t15_needs_guard_ty_p(head(texpr), tpset, smap),
+            || xae_t15_needs_guard_ty_p(tail(texpr), tpset, smap)
+        )
+    } else {
+        None
+    }
+}
+
+/// Checks `xae-t15-needs-guard-ty-p` across a list of parameter types.
+pub fn xae_t15_list_needs_guard_p(xs: Val, tpset: Val, smap: Val) -> bool {
+    if (!pairp(xs)) {
+        None
+    } else if al_truthy(&(xae_t15_needs_guard_ty_p(head(xs), tpset, smap))) {
+        true
+    } else {
+        xae_t15_list_needs_guard_p(tail(xs), tpset, smap)
     }
 }
 

@@ -2919,7 +2919,7 @@ xa_air_ra_cc_chain_vregs(I, N, Acc) ->
             xa_air_ra_cc_chain_vregs(
                 al_wrap((I + 1)),
                 N,
-                al_cons(xa_air_ra_mk_vreg(I, ("c" ++ number_to_string(I)), "i64"), Acc)
+                al_cons(xa_air_ra_mk_vreg(I, ("c" ++ al_str(I)), "i64"), Acc)
             )
     end.
 

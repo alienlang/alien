@@ -7,7 +7,7 @@ xa_air_rt_kw_str(X) ->
     case (X =:= nil orelse X =:= []) of
         true -> "nil";
         false -> case is_atom(X) of
-            true -> symbol_to_string(X);
+            true -> al_str(X);
             false -> case is_list(X) of
                 true -> string:lowercase(X);
                 false -> nil
@@ -20,7 +20,7 @@ xa_air_rt_lbl_str(X) ->
     case is_list(X) of
         true -> X;
         false -> case is_atom(X) of
-            true -> symbol_to_string(X);
+            true -> al_str(X);
             false -> nil
         end
     end.
@@ -29,7 +29,7 @@ xa_air_rt_lbl_str(X) ->
 %% `(vec ELEM LANES)` SIMD vector type (canonicalized by the AIR type parser).
 xa_air_rt_parse_ty(X) ->
     case is_atom(X) of
-        true -> S = symbol_to_string(X),
+        true -> S = al_str(X),
         case al_truthy(xa_air_type_valid_p(S)) of
             true -> S;
             false -> error(("xa-air-rt: invalid type " ++ S))
@@ -260,7 +260,7 @@ xa_air_rt_st_set_loops(St, Loops) ->
 
 %% Probes prefixed numeric candidates until finding an unused SSA value or block name.
 xa_air_rt_fresh_name_loop(Pfx, Id, Used) ->
-    Cand = (Pfx ++ number_to_string(Id)),
+    Cand = (Pfx ++ al_str(Id)),
     case al_truthy(xa_sb_has_p(Cand, Used)) of
         true -> xa_air_rt_fresh_name_loop(Pfx, al_wrap((Id + 1)), Used);
         false -> [Cand, al_wrap((Id + 1)), xa_sb_put(Cand, true, Used)]
@@ -2923,7 +2923,7 @@ xa_air_rt_step_expr(Form, Kstk, St) ->
         false -> case is_number(Form) of
             true -> xa_air_rt_apply_k_val(al_cons(['imm-i', Form], "i64"), Kstk, St);
             false -> case is_atom(Form) of
-                true -> Nm = symbol_to_string(Form),
+                true -> Nm = al_str(Form),
                 Res = xa_air_rt_eval_var(Nm, St),
                 xa_air_rt_apply_k_val(Res, Kstk, St);
                 false -> case is_list(Form) of
@@ -3402,7 +3402,7 @@ xa_air_rt_step_expr_simd(Hd, Form, Kstk, St) ->
                             true -> xa_air_rt_eval_args(vmask, nil, [al_nth(1, Form)], nil, Kstk, St);
                             false -> case (Hd =:= "vred") of
                                 true -> Rop = case is_atom(al_nth(1, Form)) of
-                                    true -> symbol_to_string(al_nth(1, Form));
+                                    true -> al_str(al_nth(1, Form));
                                     false -> ""
                                 end,
                                 case (not (xa_list_len(Form) == 3)) of

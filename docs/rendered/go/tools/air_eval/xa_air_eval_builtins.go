@@ -119,7 +119,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -141,7 +165,7 @@ func alListHeadOr(xs any, d any) any {
 }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -161,11 +185,33 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Tests whether a dereferenced scrutinee matches a parsed `switch` / `h.case` key descriptor.
 func xaireMatchSwKeyP(v any, kdesc XaaeAnyList) bool {
@@ -174,7 +220,7 @@ func xaireMatchSwKeyP(v any, kdesc XaaeAnyList) bool {
 		nv := xaireUnwrapStrictInt(v)
 		return (numberp(nv) && (nv == nth(1, kdesc)))
 	} else if alEq(ktag, alSym("k-sym")) {
-		return ((!(v == nil)) && (!(alEq(v, true))) && symbolp(v) && alEqual(symbolToString(v), nth(1, kdesc)))
+		return ((!(v == nil)) && (!(alEq(v, true))) && symbolp(v) && alEqual(alStr(v), nth(1, kdesc)))
 	} else if alEq(ktag, alSym("k-str")) {
 		return (stringp(v) && alEqual(v, nth(1, kdesc)))
 	} else if alEq(ktag, alSym("k-nil")) {
@@ -262,7 +308,7 @@ func xaireTermRetguard(attrs any) any {
 		if stringp(v) {
 			return v
 		} else if symbolp(v) {
-			return symbolToString(v)
+			return alStr(v)
 		} else {
 			return nil
 		}
@@ -851,7 +897,7 @@ func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeState) any {
 // tables separate from every identifier the parser can introduce.
 func xaireSaveResultCount(env XaaeEnvMap, kind AlSym, name string, count any) XaaeEnvMap {
 	counts := alMapGetOr(env, kind, map[any]any{})
-	return alPut(env, kind, alPut(counts, name, count))
+	return alNarrow[XaaeEnvMap](alPut(env, kind, alPut(counts, name, count)))
 }
 
 // Looks up a recorded dynamic multi-value result count from an environment's symbol-keyed table.
@@ -3147,7 +3193,7 @@ func xaireExecLConv(inst XaaeAnyList, st XaaeState) any {
 								} else if numberp(dv) {
 									return ((xaireStrHash56(alCat("B:", alStr(dv))) * 8) + 6)
 								} else if symbolp(dv) {
-									return ((xaireStrHash56(alCat("S:", symbolToString(dv))) * 8) + 3)
+									return ((xaireStrHash56(alCat("S:", alStr(dv))) * 8) + 3)
 								} else if stringp(dv) {
 									return ((xaireStrHash56(alCat("T:", dv)) * 8) + 2)
 								} else if alTruthy(xaireTagHeadP(dv, alSym("xaire-clo"))) {
@@ -3663,7 +3709,7 @@ func xaireDropArenasForFrame(astk XaaeArenaStack, dgen XaaeGenSet, cfid int64) s
 	if (pairp(astk) && (alTail(alHead(astk)) == cfid)) {
 		return xaireDropArenasForFrame(alTail(astk), alPut(dgen, alHead(alHead(astk)), true), cfid)
 	} else {
-		return alCons(astk, dgen)
+		return struct{ Head XaaeArenaStack; Tail XaaeGenSet }{Head: astk, Tail: dgen}
 	}
 }
 
@@ -5094,7 +5140,7 @@ func xaireEvalModuleOpts(mod XaaeAnyList, fnNameOpt *string, cliArgs XaaeAnyList
 // binds coerced CLI args, and starts the trampoline step loop.
 // !caps: (!io !try)
 func xaireEvalModule(mod XaaeAnyList, fnNameOpt *string, cliArgs XaaeAnyList, fuel any, checkFacts bool) XaaeAnyList {
-	res, _out := xaireEvalModuleOpts(mod, fnNameOpt, cliArgs, fuel, checkFacts, nil)
+	res, _ := xaireEvalModuleOpts(mod, fnNameOpt, cliArgs, fuel, checkFacts, nil)
 	return res
 }
 

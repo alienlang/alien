@@ -104,12 +104,36 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -129,17 +153,41 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
+}
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
 }
 
 // Pairs an error message with the failure convention the pass uses throughout.
 // local
 func xalT12Err(msg string) struct{ Head bool; Tail any } {
-	return alCons(nil, msg)
+	return struct{ Head bool; Tail any }{Head: nil, Tail: msg}
 }
 
 // Is this top-level form a function declaration the pass must rewrite?
@@ -198,7 +246,7 @@ func xalT12AliasKind(target any, tmap any) *AlSym {
 // local
 func xalT12CollectAliases(forms any, tmap any, acc map[any]any) struct{ Head bool; Tail any } {
 	if (!pairp(forms)) {
-		return alCons(true, acc)
+		return struct{ Head bool; Tail any }{Head: true, Tail: acc}
 	} else {
 		f := alHead(forms)
 		if (!(alEqual(xalT12HeadName(f), "type") &&
@@ -315,12 +363,12 @@ func xalT12ResolveRefine(ty any, amap map[any]any, tmap any, active map[any]bool
 				ipreds := alTail(alTail(inner))
 				ibinder := alHead(alTail(alTail(alGet(amap, base))))
 				lifted := xalT12SubstList(ipreds, ibinder, binder, nil)
-				return alCons(true, alCons(ib, xalAppendFast(lifted, own)))
+				return struct{ Head bool; Tail any }{Head: true, Tail: alCons(ib, xalAppendFast(lifted, own))}
 			}
 		} else if alHas(amap, base) {
 			return xalT12Err(alCat("Type error: refinement base ", alStr(base), " is a singleton symbol type, which carries no refinable value"))
 		} else {
-			return alCons(true, alCons(base, own))
+			return struct{ Head bool; Tail any }{Head: true, Tail: alCons(base, own)}
 		}
 	}
 }
@@ -330,7 +378,7 @@ func xalT12ResolveRefine(ty any, amap map[any]any, tmap any, active map[any]bool
 // local
 func xalT12LookupAlias(ty any, amap map[any]any, tmap any) *struct{ Head any; Tail any } {
 	if (symbolp(ty) && (!(ty == nil)) && alHas(amap, ty)) {
-		return alGet(amap, ty)
+		return alNarrow[*struct{ Head any; Tail any }](alGet(amap, ty))
 	} else {
 		panic("non-exhaustive")
 	}
@@ -555,7 +603,7 @@ func xalT12RwFieldType(ty any, amap map[any]any, tmap any) []any {
 // local
 func xalT12RwFields(fs any, idx int64, accfn func(any) any, amap map[any]any, tmap any, adt bool, facc []any, iacc []any, cacc []any) struct{ Head bool; Tail any } {
 	if (!pairp(fs)) {
-		return alCons(true, []any{reverse(facc), reverse(iacc), reverse(cacc)})
+		return struct{ Head bool; Tail any }{Head: true, Tail: []any{reverse(facc), reverse(iacc), reverse(cacc)}}
 	} else {
 		fld := alHead(fs)
 		if (!(pairp(fld) &&
@@ -620,7 +668,7 @@ func xalT12RwFields(fs any, idx int64, accfn func(any) any, amap map[any]any, tm
 func xalT12RwStruct(f any, amap map[any]any, tmap any, srefs map[any]any, crefs map[any]any) struct{ Head bool; Tail any } {
 	hdr := func() any { if pairp(alTail(f)) { return xalParseTypeHeader(alHead(alTail(f))) }; return nil }()
 	if (hdr == nil) {
-		return alCons(true, []any{f, srefs, crefs})
+		return struct{ Head bool; Tail any }{Head: true, Tail: []any{f, srefs, crefs}}
 	} else {
 		sn := alAt(hdr, 0)
 		fields := xalDefstructRawFieldsWith(alTail(alTail(f)), tmap, alAt(hdr, 2))
@@ -646,13 +694,13 @@ func xalT12RwStruct(f any, amap map[any]any, tmap any, srefs map[any]any, crefs 
 			cents := alAt(info, 2)
 			nf := func() any { if (pairp(nfs) && (alTail(nfs) == nil) && pairp(alHead(nfs)) && pairp(alHead(alHead(nfs)))) { return []any{alHead(f), alHead(alTail(f)), nfs} }; return alCons(alHead(f), alCons(alHead(alTail(f)), nfs)) }()
 			if (ents == nil) {
-				return alCons(true, []any{f, srefs, crefs})
+				return struct{ Head bool; Tail any }{Head: true, Tail: []any{f, srefs, crefs}}
 			} else {
-				return alCons(true, []any{
+				return struct{ Head bool; Tail any }{Head: true, Tail: []any{
 					nf,
 					alPut(srefs, sn, ents),
 					xalT12AddSetterRefs(sn, cents, alPut(crefs, xalStructOpSymMake(sn), cents), nfs),
-				})
+				}}
 			}
 		}
 	}
@@ -690,7 +738,7 @@ func xalT12AddSetterRefs(sn any, cents any, crefs map[any]any, nfs any) map[any]
 // local
 func xalT12RwVariant(v any, amap map[any]any, tmap any, crefs map[any]any, acc []any) struct{ Head bool; Tail any } {
 	if (!(pairp(v) && alTruthy(xalProperListP(v)) && symbolp(alHead(v)) && (!(alHead(v) == nil)))) {
-		return alCons(true, alCons(alCons(v, acc), crefs))
+		return struct{ Head bool; Tail any }{Head: true, Tail: alCons(alCons(v, acc), crefs)}
 	} else {
 		vn := alHead(v)
 		r := xalT12RwFields(
@@ -712,7 +760,7 @@ func xalT12RwVariant(v any, amap map[any]any, tmap any, crefs map[any]any, acc [
 			info := alTail(r)
 			cents := alAt(info, 2)
 			nv := func() any { if (cents == nil) { return v }; return alCons(vn, alAt(info, 0)) }()
-			return alCons(true, alCons(alCons(nv, acc), func() any { if (cents == nil) { return crefs }; return alPut(crefs, vn, cents) }()))
+			return struct{ Head bool; Tail any }{Head: true, Tail: alCons(alCons(nv, acc), func() any { if (cents == nil) { return crefs }; return alPut(crefs, vn, cents) }())}
 		}
 	}
 }
@@ -721,7 +769,7 @@ func xalT12RwVariant(v any, amap map[any]any, tmap any, crefs map[any]any, acc [
 // local
 func xalT12RwVariants(vs any, amap map[any]any, tmap any, crefs map[any]any, acc []any) struct{ Head bool; Tail any } {
 	if (!pairp(vs)) {
-		return alCons(true, alCons(reverse(acc), crefs))
+		return struct{ Head bool; Tail any }{Head: true, Tail: alCons(reverse(acc), crefs)}
 	} else {
 		r := xalT12RwVariant(alHead(vs), amap, tmap, crefs, acc)
 		if (alHead(r) == nil) {
@@ -750,9 +798,9 @@ func xalT12RwData(f any, amap map[any]any, tmap any, crefs map[any]any) struct{ 
 	if (alHead(r) == nil) {
 		return r
 	} else if alEqual(alTail(alTail(r)), crefs) {
-		return alCons(true, alCons(f, crefs))
+		return struct{ Head bool; Tail any }{Head: true, Tail: alCons(f, crefs)}
 	} else {
-		return alCons(true, alCons(alCons(alHead(f), alCons(alHead(alTail(f)), alHead(alTail(r)))), alTail(alTail(r))))
+		return struct{ Head bool; Tail any }{Head: true, Tail: alCons(alCons(alHead(f), alCons(alHead(alTail(f)), alHead(alTail(r)))), alTail(alTail(r)))}
 	}
 }
 
@@ -761,14 +809,14 @@ func xalT12RwData(f any, amap map[any]any, tmap any, crefs map[any]any) struct{ 
 // local
 func xalT12RwParams(ps any, amap map[any]any, tmap any, srefs map[any]any, pacc []any, facts []any) struct{ Head bool; Tail any } {
 	if (ps == nil) {
-		return alCons(true, alCons(reverse(pacc), reverse(facts)))
+		return struct{ Head bool; Tail any }{Head: true, Tail: alCons(reverse(pacc), reverse(facts))}
 	} else if (!pairp(ps)) {
-		return alCons(true, alCons(xalAppendFast(reverse(pacc), ps), reverse(facts)))
+		return struct{ Head bool; Tail any }{Head: true, Tail: alCons(xalAppendFast(reverse(pacc), ps), reverse(facts))}
 	} else if alTruthy(xalRestSymP(alHead(ps))) {
 		if alTruthy(xalT12RestHasT12P(alTail(ps), amap, tmap)) {
 			return xalT12Err("Type error: a Wave-T12 refinement or singleton symbol type is not allowed on a &rest parameter")
 		} else {
-			return alCons(true, alCons(xalAppendFast(reverse(pacc), ps), reverse(facts)))
+			return struct{ Head bool; Tail any }{Head: true, Tail: alCons(xalAppendFast(reverse(pacc), ps), reverse(facts))}
 		}
 	} else {
 		p := alHead(ps)
@@ -940,7 +988,7 @@ func xalT12LenvarElemClash(types any, lv any, rawret any) bool {
 // local
 func xalT12LenvarLoop(tps any, names any, types any, rawret any, tparams any, racc []any, eacc []any) struct{ Head bool; Tail any } {
 	if (!pairp(tps)) {
-		return alCons(true, alCons(reverse(racc), reverse(eacc)))
+		return struct{ Head bool; Tail any }{Head: true, Tail: alCons(reverse(racc), reverse(eacc))}
 	} else {
 		lv := alHead(tps)
 		if ((xalT12LenvarParams(names, types, lv, tparams, nil) == nil) &&
@@ -1126,14 +1174,14 @@ func xalT12ParamsOnlyList(xs any, pset map[any]bool) bool {
 // local
 func xalT12CtorObls(ents any, args any, pset map[any]bool, what string, acc []any) struct{ Head bool; Tail any } {
 	if (!pairp(ents)) {
-		return alCons(true, reverse(acc))
+		return struct{ Head bool; Tail any }{Head: true, Tail: reverse(acc)}
 	} else {
 		e := alHead(ents)
 		idx := alHead(e)
 		binder := alHead(alTail(e))
 		preds := alTail(alTail(e))
 		if (idx >= xalProperListLen(args)) {
-			return alCons(true, reverse(acc))
+			return struct{ Head bool; Tail any }{Head: true, Tail: reverse(acc)}
 		} else {
 			a := nth(idx, args)
 			if (!(alTruthy(xalT12ParamsOnlyP(a, pset)))) {
@@ -1156,7 +1204,7 @@ func xalT12CtorObls(ents any, args any, pset map[any]bool, what string, acc []an
 // local
 func xalT12CollectCtorEns(nodes []any, crefs map[any]any, pset map[any]bool, acc []any) struct{ Head bool; Tail any } {
 	if (nodes == nil) {
-		return alCons(true, reverse(acc))
+		return struct{ Head bool; Tail any }{Head: true, Tail: reverse(acc)}
 	} else {
 		e := alHead(nodes)
 		if (!(pairp(e) && alTruthy(xalProperListP(e)) && symbolp(alHead(e)) && alHas(crefs, alHead(e)))) {
@@ -1209,12 +1257,12 @@ func xalT12CaseKey(k any, members any, closed bool) struct{ Head bool; Tail any 
 		if alTruthy(closed) {
 			return xalT12Err(alCat("Lean verify error: unreachable case key ", formatSexp(k), " against a closed singleton symbol union"))
 		} else {
-			return alCons(true, nil)
+			return struct{ Head bool; Tail any }{Head: true, Tail: nil}
 		}
 	} else if (alTruthy(closed) && (xalT12MemberP(alStr(k), members) == nil)) {
 		return xalT12Err(alCat("Lean verify error: unreachable case key ", alStr(k), " is not a member of the closed singleton symbol union"))
 	} else {
-		return alCons(true, alStr(k))
+		return struct{ Head bool; Tail any }{Head: true, Tail: alStr(k)}
 	}
 }
 
@@ -1222,7 +1270,7 @@ func xalT12CaseKey(k any, members any, closed bool) struct{ Head bool; Tail any 
 // local
 func xalT12CaseKeys(ks any, members any, closed bool, seen map[string]bool) struct{ Head bool; Tail any } {
 	if (!pairp(ks)) {
-		return alCons(true, seen)
+		return struct{ Head bool; Tail any }{Head: true, Tail: seen}
 	} else {
 		r := xalT12CaseKey(alHead(ks), members, closed)
 		if (alHead(r) == nil) {
@@ -1242,7 +1290,7 @@ func xalT12CaseKeys(ks any, members any, closed bool, seen map[string]bool) stru
 // local
 func xalT12CaseArms(cls any, members any, closed bool, seen map[string]bool, catchAll bool) struct{ Head bool; Tail any } {
 	if (!pairp(cls)) {
-		return alCons(true, alCons(seen, catchAll))
+		return struct{ Head bool; Tail any }{Head: true, Tail: alCons(seen, catchAll)}
 	} else {
 		cl := alHead(cls)
 		if (!(pairp(cl) && pairp(alTail(cl)))) {
@@ -1353,7 +1401,7 @@ func xalT12NarrowSymof(condE any, pol bool, symof map[any]any) map[any]any {
 				ent := alGet(symof, v)
 				if (alAt(ent, 0) == nil) {
 					if alTruthy(pol) {
-						return alPut(symof, v, []any{true, []any{nm}, true})
+						return alNarrow[map[any]any](alPut(symof, v, []any{true, []any{nm}, true}))
 					} else {
 						return symof
 					}
@@ -1361,7 +1409,7 @@ func xalT12NarrowSymof(condE any, pol bool, symof map[any]any) map[any]any {
 					ms := alAt(ent, 1)
 					if alTruthy(pol) {
 						if alTruthy(xalT12MemberP(nm, ms)) {
-							return alPut(symof, v, []any{true, []any{nm}, true})
+							return alNarrow[map[any]any](alPut(symof, v, []any{true, []any{nm}, true}))
 						} else {
 							return symof
 						}
@@ -1370,7 +1418,7 @@ func xalT12NarrowSymof(condE any, pol bool, symof map[any]any) map[any]any {
 						if (rest == nil) {
 							return symof
 						} else {
-							return alPut(symof, v, []any{true, rest, true})
+							return alNarrow[map[any]any](alPut(symof, v, []any{true, rest, true}))
 						}
 					}
 				}
@@ -1736,7 +1784,7 @@ func xalT12RwDefun(f any, amap map[any]any, tmap any, srefs map[any]any, crefs m
 	hres := xalParseDefunHeaderChecked(alHead(alTail(f)))
 	praw := nth(2, f)
 	if ((alHead(hres) == nil) || (!alTruthy(xalProperListP(praw)))) {
-		return alCons(true, f)
+		return struct{ Head bool; Tail any }{Head: true, Tail: f}
 	} else {
 		hr := alTail(hres)
 		tparams := alAt(hr, 1)
@@ -1748,7 +1796,7 @@ func xalT12RwDefun(f any, amap map[any]any, tmap any, srefs map[any]any, crefs m
 		bforms := alAt(sig, 4)
 		pinfo := xalParseParamListWith(praw, true)
 		if (alHead(pinfo) == nil) {
-			return alCons(true, f)
+			return struct{ Head bool; Tail any }{Head: true, Tail: f}
 		} else {
 			info := alTail(pinfo)
 			names := alAt(info, 0)
@@ -1839,7 +1887,7 @@ func xalT12RwDefunIn(f any, hr any, praw any, tparams any, hasret bool, rawret a
 			tail := xalAppendFast(cforms, bforms)
 			withcap := func() any { if alTruthy(hascap) { return alCons(rawcap, tail) }; return tail }()
 			nrest := func() any { if alTruthy(hasret) { return alCons(alSym("->"), alCons(alAt(rr, 1), withcap)) }; return withcap }()
-			return alCons(true, alCons(alHead(f), alCons(alHead(alTail(f)), alCons(alHead(alTail(pr)), nrest))))
+			return struct{ Head bool; Tail any }{Head: true, Tail: alCons(alHead(f), alCons(alHead(alTail(f)), alCons(alHead(alTail(pr)), nrest)))}
 		}
 	}
 }
@@ -1892,7 +1940,7 @@ func xalT12CollectDecls(forms any, acc map[any]bool) map[any]bool {
 // local
 func xalT12SigDescs(types any, tparams any, acc []any, lvs []any) struct{ Head any; Tail any } {
 	if (!pairp(types)) {
-		return alCons(reverse(lvs), reverse(acc))
+		return struct{ Head any; Tail any }{Head: reverse(lvs), Tail: reverse(acc)}
 	} else {
 		lv := xalT12TypeLenvar(alHead(types), tparams)
 		return xalT12SigDescs(
@@ -1935,7 +1983,7 @@ func xalT12CollectLvsigs(forms any, acc map[any]any) map[any]any {
 // local
 func xalT12PassDecls(forms any, amap map[any]any, tmap any, acc []any, srefs map[any]any, crefs map[any]any) struct{ Head bool; Tail any } {
 	if (!pairp(forms)) {
-		return alCons(true, []any{reverse(acc), srefs, crefs})
+		return struct{ Head bool; Tail any }{Head: true, Tail: []any{reverse(acc), srefs, crefs}}
 	} else {
 		f := alHead(forms)
 		hn := xalT12HeadName(f)
@@ -1978,7 +2026,7 @@ func xalT12PassDecls(forms any, amap map[any]any, tmap any, acc []any, srefs map
 // local
 func xalT12PassDefuns(forms any, amap map[any]any, tmap any, srefs map[any]any, crefs map[any]any, decls map[any]bool, lvsigs map[any]any, acc []any) struct{ Head bool; Tail any } {
 	if (!pairp(forms)) {
-		return alCons(true, reverse(acc))
+		return struct{ Head bool; Tail any }{Head: true, Tail: reverse(acc)}
 	} else {
 		f := alHead(forms)
 		if (alEqual(xalT12HeadName(f), "type") &&
@@ -2084,7 +2132,7 @@ func xalT12DesugarForms(forms any) struct{ Head bool; Tail any } {
 // local
 func xalT12LetBinders(binds any, counts map[any]int64, als map[any]any) struct{ Head any; Tail any } {
 	if (!pairp(binds)) {
-		return alCons(counts, als)
+		return struct{ Head any; Tail any }{Head: counts, Tail: als}
 	} else {
 		b := alHead(binds)
 		lp := func() any { if (pairp(b) && (xalProperListLen(b) == 2)) { return xalLetLhsParts(alHead(b)) }; return nil }()
@@ -2108,7 +2156,7 @@ func xalT12Bump(counts map[any]int64, v any) map[any]int64 {
 	if (!(symbolp(v) && (!(v == nil)) && (!(alEq(v, true))))) {
 		return counts
 	} else {
-		return alPut(counts, v, alWrap((1 + alMapGetOr(counts, v, 0))))
+		return alNarrow[map[any]int64](alPut(counts, v, alWrap((1 + alMapGetOr(counts, v, 0)))))
 	}
 }
 
@@ -2135,7 +2183,7 @@ func xalT12BumpKeys(ks any, counts map[any]int64) map[any]int64 {
 // local
 func xalT12ScopeLoop(stk []any, counts map[any]int64, als map[any]any) struct{ Head any; Tail any } {
 	if (stk == nil) {
-		return alCons(counts, als)
+		return struct{ Head any; Tail any }{Head: counts, Tail: als}
 	} else {
 		e := alHead(stk)
 		rem := alTail(stk)
@@ -2361,7 +2409,7 @@ func xalT12CtorRefNames(forms any) map[any]bool {
 	tmap := xalT12AddAliasNames(forms, xalCollectTypeNamesLoop(forms, map[any]any{}))
 	ar := xalT12CollectAliases(forms, tmap, map[any]any{})
 	if (alHead(ar) == nil) {
-		return map[any]any{}
+		return map[any]bool{}
 	} else {
 		d1 := xalT12PassDecls(
 			forms,
@@ -2372,7 +2420,7 @@ func xalT12CtorRefNames(forms any) map[any]bool {
 			map[any]any{},
 		)
 		if (alHead(d1) == nil) {
-			return map[any]any{}
+			return map[any]bool{}
 		} else {
 			return xalT12KeysSet(mapKeys(alAt(alTail(d1), 2)), map[any]any{})
 		}

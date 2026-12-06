@@ -112,10 +112,16 @@ xar_kt_let_prep_loop(Bnds, Body, OuterEnv, Env, Stbl, Acc) ->
                     end;
                 false -> nil
             end,
-            Stbl2 = case al_truthy(IsStr) of
-                true -> xar_kt_put_in(Stbl, "__kt_lstrs", Nm, true);
-                false -> Stbl
-            end,
+            Stbl2 = xar_t15_sk_bind_var_ty(
+                case al_truthy(IsStr) of
+                    true -> xar_kt_put_in(Stbl, "__kt_lstrs", Nm, true);
+                    false -> Stbl
+                end,
+                Sym,
+                HasTy,
+                Ty,
+                Rhs
+            ),
             xar_kt_let_prep_loop(
                 al_cdr(Bnds),
                 Body,
@@ -178,10 +184,16 @@ xar_kt_letstar_emit_loop(Bnds, Body, Lvl, Env, Stbl, Acc) ->
                     end;
                 false -> nil
             end,
-            Stbl2 = case al_truthy(IsStr) of
-                true -> xar_kt_put_in(Stbl, "__kt_lstrs", Nm, true);
-                false -> Stbl
-            end,
+            Stbl2 = xar_t15_sk_bind_var_ty(
+                case al_truthy(IsStr) of
+                    true -> xar_kt_put_in(Stbl, "__kt_lstrs", Nm, true);
+                    false -> Stbl
+                end,
+                Sym,
+                HasTy,
+                Ty,
+                Rhs
+            ),
             Line = xar_kt_emit_let_line(Nm, Rstr, TyS, IsMut, IsU, xar_kt_indent(Lvl)),
             xar_kt_letstar_emit_loop(al_cdr(Bnds), Body, Lvl, Env2, Stbl2, al_cons(Line, Acc))
     end.
@@ -1326,7 +1338,15 @@ xar_kt_render_one_stmt(Cur, Mode, Lvl, Env, Stbl, Acc) ->
                                                                             end,
                                                                             bytes_concat(lists:reverse(al_cons((Pad_2 ++ "while (" ++ Cstr ++ ") {\n" ++ Bstr_3 ++ Pad_2 ++ "}\n" ++ Tail_1), Acc)))
                                                                     end;
-                                                                    false -> bytes_concat(lists:reverse(al_cons(xar_kt_emit_ret_str(xar_kt_render_expr(Cur, Env, Stbl), Mode, Lvl), Acc)))
+                                                                    false -> Es0 = xar_kt_render_expr(Cur, Env, Stbl),
+                                                                    Es = case (((Mode =:= "ret-typed") orelse (Mode =:= "expr-typed")) andalso
+                                                                        (not (Stbl =:= nil orelse Stbl =:= [])) andalso
+                                                                        al_truthy(maps:get("__kt_ret_long", Stbl, nil)) andalso
+                                                                        al_truthy(xar_t15_kt_len_call_p(Cur))) of
+                                                                        true -> (Es0 ++ ".toLong()");
+                                                                        false -> Es0
+                                                                    end,
+                                                                    bytes_concat(lists:reverse(al_cons(xar_kt_emit_ret_str(Es, Mode, Lvl), Acc)))
                                                                 end
                                                             end
                                                         end
@@ -1534,11 +1554,14 @@ xar_kt_render_defun_env(Form, KindTag, Lvl, Env0, Stbl) ->
     FnName = xar_kt_sanitize_ident(FnRaw, Kw),
     ModCtx = xar_env_to_mod_ctx(Env0),
     {values, Tvars, Tpset0} = xar_disambig_tparams(Tparams, Kw, true),
-    Tpset = xar_t12_tpset_with_lens(Tpset0, Lenvs),
-    Tdecl = case (Tvars =:= nil orelse Tvars =:= []) of
-        true -> "";
-        false -> ("<" ++ string_join(Tvars, ", ") ++ "> ")
-    end,
+    TpsetOwn = xar_t12_tpset_with_lens(Tpset0, Lenvs),
+    Tpset = xar_t15_sk_merge_tpset(
+        case (Stbl =:= nil orelse Stbl =:= []) of
+            true -> nil;
+            false -> maps:get("__cur_tpset", Stbl, nil)
+        end,
+        TpsetOwn
+    ),
     Evset = case (Evars =:= nil orelse Evars =:= []) of
         true -> nil;
         false -> xar_tparam_strs_to_set(Evars, #{})
@@ -1546,29 +1569,41 @@ xar_kt_render_defun_env(Form, KindTag, Lvl, Env0, Stbl) ->
     StblTp = xar_stbl_with_evset(xar_stbl_with_tpset(Stbl, Tpset), Evset),
     Vis = case (KindTag =:= "local") of
         true -> "private ";
-        false -> ""
+        false -> case (KindTag =:= "override") of
+            true -> "override ";
+            false -> ""
+        end
     end,
     case (not ((Params =:= nil orelse Params =:= []) orelse
         (is_list(Params) andalso Params =/= []) orelse
         is_atom(Params))) of
         true -> (Pad ++ Vis ++ "val " ++ FnName ++ " = " ++ xar_kt_render_expr(Params, Env0, Stbl) ++ "\n\n");
         false ->
+            {values, TvarsAll, Wparams, StblW} = xar_t15_kt_prep_where(xar_t15_where(al_car(al_cdr(Form))), Tvars, Params, Tpset, Env0, StblTp),
             {values, HasRet, RawRet, HasCap, CapSpec, Reqs0, Ens0, Decs, Body} = xar_split_defun_parts_ev(Rest, Evset),
             {values, RetTyExpr, HasRpred, Rpred} = case al_truthy(HasRet) of
-                true -> xar_split_ret_refinement_tp(RawRet, StblTp, Tpset, ModCtx);
+                true -> xar_split_ret_refinement_tp(RawRet, StblW, Tpset, ModCtx);
                 false -> {values, nil, nil, nil}
             end,
-            {values, Pnames, Ptypes, HasRest, ParamReqs, UniqPs, Env1} = xar_kt_bind_params(Params, (KindTag =:= "macro"), Env0, StblTp),
-            StblM = al_put(al_put(al_put(StblTp, "__kt_lbools", #{}), "__kt_lstrs", #{}), "__kt_muts", xar_sk_collect_muts(Body, #{})),
-            StblFn = xar_kt_record_param_types(Pnames, Ptypes, StblM),
+            {values, Pnames, Ptypes, HasRest, ParamReqs, UniqPs, Env1} = xar_kt_bind_params(Params, (KindTag =:= "macro"), Env0, StblW),
+            Tdecl = case (TvarsAll =:= nil orelse TvarsAll =:= []) of
+                true -> "";
+                false -> ("<" ++ string_join(TvarsAll, ", ") ++ "> ")
+            end,
+            StblM = al_put(al_put(al_put(StblW, "__kt_lbools", #{}), "__kt_lstrs", #{}), "__kt_muts", xar_sk_collect_muts(Body, #{})),
+            StblFn0 = xar_stbl_with_param_tys(xar_kt_record_param_types(Pnames, Ptypes, StblM), Params),
             Reqs = xar_append_fast(ParamReqs, Reqs0),
             Ens = case al_truthy(HasRpred) of
                 true -> al_cons(Rpred, Ens0);
                 false -> Ens0
             end,
             RetAnn = case al_truthy(HasRet) of
-                true -> xar_kt_render_type_tp(RetTyExpr, Kw, Env1, StblFn, Tpset);
+                true -> xar_kt_render_type_tp(RetTyExpr, Kw, Env1, StblFn0, Tpset);
                 false -> "Any?"
+            end,
+            StblFn = case (RetAnn =:= "Long") of
+                true -> al_put(StblFn0, "__kt_ret_long", true);
+                false -> StblFn0
             end,
             RetMode = case (RetAnn =:= "Any?") of
                 true -> "ret";
@@ -1597,8 +1632,9 @@ xar_kt_render_defun_env(Form, KindTag, Lvl, Env0, Stbl) ->
                 true -> "";
                 false -> (Pad ++ "// !unique: " ++ xar_sanitize_comment(string_join(UAll, ", "), nil) ++ "\n")
             end,
+            Pstr = xar_t15_sk_join_params(Wparams, xar_kt_fmt_fn_params(Pnames, Ptypes, HasRest, nil)),
             Blvl = al_wrap((Lvl + 1)),
-            (MCmt ++ CCmt ++ UCmt ++ Pad ++ Vis ++ "fun " ++ Tdecl ++ FnName ++ "(" ++ xar_kt_fmt_fn_params(Pnames, Ptypes, HasRest, nil) ++ "): " ++ RetAnn ++ " {\n" ++ xar_kt_render_contract_cmts(Decs, "decreases", Blvl, Env1, StblFn, nil) ++ xar_kt_render_contracts(Reqs, "require", "requires", Blvl, Env1, StblFn, nil) ++ xar_kt_render_fn_body(Body, RetMode, RetAnn, Blvl, Ens, Env1, StblFn) ++ Pad ++ "}\n\n")
+            (MCmt ++ CCmt ++ UCmt ++ Pad ++ Vis ++ "fun " ++ Tdecl ++ FnName ++ "(" ++ Pstr ++ "): " ++ RetAnn ++ " {\n" ++ xar_kt_render_contract_cmts(Decs, "decreases", Blvl, Env1, StblFn, nil) ++ xar_kt_render_contracts(Reqs, "require", "requires", Blvl, Env1, StblFn, nil) ++ xar_kt_render_fn_body(Body, RetMode, RetAnn, Blvl, Ens, Env1, StblFn) ++ Pad ++ "}\n\n")
     end.
 
 %% Format Kotlin `data class` constructor properties (`val field: Type`).
@@ -1849,36 +1885,44 @@ xar_kt_trait_methods(Ms, Lvl, Env, Stbl, Kw, Tpset, Acc) ->
             )
     end.
 
-%% Render a `(trait ...)` declaration as a Kotlin `interface`.
+%% Render a `(trait ...)` declaration as a Kotlin `interface` (dispatching Wave-T15 traits to multi-param/assoc interfaces).
 % local
 % -spec xar_kt_render_trait_env(any(), integer(), any(), any()) -> string().
 xar_kt_render_trait_env(F, Lvl, Env, Stbl) ->
-    {values, Traw, Tyvar} = xar_trait_hdr(F),
-    Kw = xar_env_kw(Env),
-    Pad = xar_kt_indent(Lvl),
-    Tname = xar_kt_lookup_pascal(Traw, Env, Stbl, Kw),
-    Tv = case (Tyvar =:= "") of
-        true -> "";
-        false -> xar_kt_pascal_ident(Tyvar, Kw)
-    end,
-    Tpset = case (Tyvar =:= "") of
-        true -> nil;
-        false -> al_put(#{}, Tyvar, Tv)
-    end,
-    StblTp = xar_stbl_with_tpset(Stbl, Tpset),
-    (Pad ++ "interface " ++ Tname ++ case (Tv =:= "") of
+    case al_truthy(xar_t15_trait_p(F)) of
+        true -> xar_t15_kt_render_trait(F, Lvl, Env, Stbl);
+        false ->
+            {values, Traw, Tyvar} = xar_trait_hdr(F),
+            Kw = xar_env_kw(Env),
+            Pad = xar_kt_indent(Lvl),
+            Tname = xar_kt_lookup_pascal(Traw, Env, Stbl, Kw),
+            Tv = case (Tyvar =:= "") of
+                true -> "";
+                false -> xar_kt_pascal_ident(Tyvar, Kw)
+            end,
+            Tpset = case (Tyvar =:= "") of
+                true -> nil;
+                false -> al_put(#{}, Tyvar, Tv)
+            end,
+            StblTp = xar_stbl_with_tpset(Stbl, Tpset),
+            (Pad ++ "interface " ++ Tname ++ case (Tv =:= "") of
     true -> "";
     false -> ("<" ++ Tv ++ ">")
-end ++ " {\n" ++ xar_kt_trait_methods(xar_trait_methods(F), al_wrap((Lvl + 1)), Env, StblTp, Kw, Tpset, nil) ++ Pad ++ "}\n\n").
+end ++ " {\n" ++ xar_kt_trait_methods(xar_trait_methods(F), al_wrap((Lvl + 1)), Env, StblTp, Kw, Tpset, nil) ++ Pad ++ "}\n\n")
+    end.
 
-%% Render an `(impl ...)` block in Kotlin as a commented group of functions implementing the trait.
+%% Render an `(impl ...)` block in Kotlin (dispatching Wave-T15 impls to witness `object` or generic `class` declarations).
 % local
 % -spec xar_kt_render_impl_env(any(), integer(), any(), any()) -> string().
 xar_kt_render_impl_env(F, Lvl, Env, Stbl) ->
-    {values, Traw, Ty} = xar_impl_hdr(F),
-    Pad = xar_kt_indent(Lvl),
-    Hdr = (Pad ++ "// impl (" ++ xar_sanitize_comment((Traw ++ " " ++ xar_ty_expr_label(Ty)), nil) ++ ")\n"),
-    (Hdr ++ xar_kt_render_impl_bodies(xar_impl_members(F), Lvl, Env, Stbl, nil)).
+    case al_truthy(xar_t15_impl_p(F, Env, Stbl)) of
+        true -> xar_t15_kt_render_impl(F, Lvl, Env, Stbl);
+        false ->
+            {values, Traw, Ty} = xar_impl_hdr(F),
+            Pad = xar_kt_indent(Lvl),
+            Hdr = (Pad ++ "// impl (" ++ xar_sanitize_comment((Traw ++ " " ++ xar_ty_expr_label(Ty)), nil) ++ ")\n"),
+            (Hdr ++ xar_kt_render_impl_bodies(xar_impl_members(F), Lvl, Env, Stbl, nil))
+    end.
 
 %% Render each method of an `(impl ...)` block as a Kotlin `fun`.
 % local
@@ -2296,7 +2340,11 @@ xar_kt_prescan_extras(Forms, ModPfx, Kw, Stbl) ->
                                         true -> xar_kt_put_in(S1_3, "__kt_sfns", Fkey, true);
                                         false -> S1_3
                                     end,
-                                    xar_kt_prescan_extras(Rem, ModPfx, Kw, S2);
+                                    S3 = case al_truthy(HasRet) of
+                                        true -> al_put(S2, ("__t15_ret_" ++ Fkey), RawRet);
+                                        false -> S2
+                                    end,
+                                    xar_kt_prescan_extras(Rem, ModPfx, Kw, S3);
                                     false -> case (al_truthy(xar_str_eq2(Hn, "struct", "defstruct")) andalso
                                         (Flen >= 2) andalso
                                         (is_atom(al_car(al_cdr(F))) orelse

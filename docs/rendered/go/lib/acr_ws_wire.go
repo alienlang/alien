@@ -118,15 +118,24 @@ func alInt(x any) int64 {
 	switch v := x.(type) {
 	case int64:
 		return v
+	case int:
+		return int64(v)
 	case float64:
 		return int64(v)
+	case string:
+		var n int64
+		neg := false
+		i := 0
+		if i < len(v) && v[i] == '-' { neg = true; i++ }
+		for ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }
+		if neg { return -n }
+		return n
 	default:
 		return 0
 	}
 }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
-func alGet(m map[any]any, k any) any { return m[k] }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -136,7 +145,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // module acr_ws_wire
 
@@ -642,7 +651,7 @@ func parseHeadersLoop(raw string, pos int64, n int64, acc map[string]string) *ma
 		} else {
 			k := asciiLower(alSub(raw, pos, colon))
 			v := trimOws(alSub(raw, alWrap((colon + 1)), eol))
-			v1 := func() any { if alHas(acc, k) { return alCat(alGet(acc, k), ", ", v) }; return v }()
+			v1 := func() any { if alHas(acc, k) { return alCat(acc[k], ", ", v) }; return v }()
 			return parseHeadersLoop(raw, nextPos, n, alPut(acc, k, v1))
 		}
 	}

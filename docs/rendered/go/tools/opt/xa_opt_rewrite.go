@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 152 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -116,12 +116,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -141,9 +165,31 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Drop laws referencing any lexically shadowed symbol before proof verification.
 func xaoFilterUnshadowedLawsLoop(laws any, shadow any, acc any) any {
@@ -388,7 +434,7 @@ func xaoEgraphOptimizeSingleKCtx(expr any, laws any, maxIters any, nodeCap any, 
 			ares := func() any {
 				// with-arena
 				rootNid, eg1 := xaoAddExpr(expr, xaoEgEmpty(), impureFns, shadow)
-				_iters, eg2 := xaoSatLoopCtx(
+				_, eg2 := xaoSatLoopCtx(
 				eg1,
 				rootNid,
 				lawIdx,
@@ -481,7 +527,7 @@ func xaoOptExprList(exprs any, laws any, maxIters any, nodeCap any, impureFns an
 	if (exprs == nil) {
 		return reverse(acc), allOk, anyChg, reverse(certs)
 	} else {
-		oe, steps, ok, chg, pcert := xaoOptimizeExprRec(
+		oe, _, ok, chg, pcert := xaoOptimizeExprRec(
 	alHead(exprs),
 	laws,
 	maxIters,
@@ -518,7 +564,7 @@ func xaoOptBindings(binds any, laws any, maxIters any, nodeCap any, impureFns an
 	} else {
 		b := alHead(binds)
 		if (pairp(b) && alTruthy(xaoListLenEqFast(b, 2))) {
-			ov, steps, ok, chg, pcert := xaoOptimizeExprRec(
+			ov, _, ok, chg, pcert := xaoOptimizeExprRec(
 	alHead(alTail(b)),
 	laws,
 	maxIters,
@@ -573,7 +619,7 @@ func xaoOptLetstarBindings(binds any, laws any, maxIters any, nodeCap any, impur
 	} else {
 		b := alHead(binds)
 		if (pairp(b) && alTruthy(xaoListLenEqFast(b, 2))) {
-			ov, steps, ok, chg, pcert := xaoOptimizeExprRec(
+			ov, _, ok, chg, pcert := xaoOptimizeExprRec(
 	alHead(alTail(b)),
 	laws,
 	maxIters,
@@ -812,7 +858,7 @@ func xaoOptPatternClause(cl any, scrut any, laws any, maxIters int64, nodeCap in
 	csh := xaoShadowAddSyms(pvars, shadow)
 	civ := xaoMatchClauseIv(pat, scrut, scrutK, shadow, intVars, epset)
 	if alTruthy(hasG) {
-		og, _gs, ok1, chg1, gpc := xaoOptimizeExprRec(guard, laws, maxIters, nodeCap, impureFns, csh, civ, hasSetq, epset)
+		og, _, ok1, chg1, gpc := xaoOptimizeExprRec(guard, laws, maxIters, nodeCap, impureFns, csh, civ, hasSetq, epset)
 		civ1 := xaoDropSetqIv(guard, hasSetq, civ)
 		obody, ok2, chg2, bcerts := xaoOptExprList(
 	body,
@@ -858,7 +904,7 @@ func xaoOptPatternClause(cl any, scrut any, laws any, maxIters int64, nodeCap in
 func xaoOptTimeoutClause(cl any, laws any, maxIters int64, nodeCap int64, impureFns any, shadow any, intVars any, hasSetq bool, epset any) (any, any, any, any) {
 	a0 := alHead(cl)
 	if pairp(alTail(a0)) {
-		oto, _ts, ok1, chg1, tpc := xaoOptimizeExprRec(
+		oto, _, ok1, chg1, tpc := xaoOptimizeExprRec(
 	alHead(alTail(a0)),
 	laws,
 	maxIters,
@@ -1093,7 +1139,7 @@ func xaoOptimizeExprRecK(expr any, laws any, maxIters any, nodeCap any, impureFn
 		} else if alEq(hd, alSym("par-let")) {
 			return expr, nil, true, nil, nil
 		} else if (alEq(hd, alSym("future")) && alTruthy(xaoListLenEqFast(expr, 2))) {
-			obody, _fsteps, ok, chg, fpc := xaoOptimizeExprRec(
+			obody, _, ok, chg, fpc := xaoOptimizeExprRec(
 	alHead(alTail(expr)),
 	laws,
 	maxIters,
@@ -1119,7 +1165,7 @@ func xaoOptimizeExprRecK(expr any, laws any, maxIters any, nodeCap any, impureFn
 				alTruthy(xaoValidTypedBindersWithP(alHead(alTail(expr)), epset)))) {
 				return expr, nil, true, nil, nil
 			} else {
-				orhs, rsteps, ok1, chg1, rpc := xaoOptimizeExprRec(
+				orhs, _, ok1, chg1, rpc := xaoOptimizeExprRec(
 	nth(2, expr),
 	laws,
 	maxIters,
@@ -1169,7 +1215,7 @@ func xaoOptimizeExprRecK(expr any, laws any, maxIters any, nodeCap any, impureFn
 )
 			return func() any { if alTruthy(chg) { return alCons(alSym("cond"), ocl) }; return expr }(), nil, ok, chg, func() any { if alTruthy(chg) { return cpc }; return nil }()
 		} else if (alEq(hd, alSym("case")) && (xaoProperListLen(expr) >= 2)) {
-			oscrut, ssteps, ok1, chg1, spc := xaoOptimizeExprRec(
+			oscrut, _, ok1, chg1, spc := xaoOptimizeExprRec(
 	alHead(alTail(expr)),
 	laws,
 	maxIters,
@@ -1199,7 +1245,7 @@ func xaoOptimizeExprRecK(expr any, laws any, maxIters any, nodeCap any, impureFn
 			anyc := alOr(chg1, func() any { return chg2 })
 			return func() any { if alTruthy(anyc) { return alCons(alSym("case"), alCons(oscrut, ocl)) }; return expr }(), nil, alAnd(ok1, func() any { return ok2 }), anyc, func() any { if alTruthy(anyc) { return []any{alSym("opaque"), []any{spc, cpc}} }; return nil }()
 		} else if (alEq(hd, alSym("match")) && (xaoProperListLen(expr) >= 2)) {
-			oscrut, ssteps, ok1, chg1, spc := xaoOptimizeExprRec(
+			oscrut, _, ok1, chg1, spc := xaoOptimizeExprRec(
 	alHead(alTail(expr)),
 	laws,
 	maxIters,
@@ -1295,7 +1341,7 @@ func xaoOptimizeExprRecK(expr any, laws any, maxIters any, nodeCap any, impureFn
 )
 			return func() any { if alTruthy(chg) { return alCons(hd, oargs) }; return expr }(), nil, ok, chg, func() any { if alTruthy(chg) { return []any{alSym("opaque"), certs} }; return nil }()
 		} else if (alEq(hd, alSym("setq")) && alTruthy(xaoListLenEqFast(expr, 3))) {
-			ov, vsteps, ok, chg, vpc := xaoOptimizeExprRec(
+			ov, _, ok, chg, vpc := xaoOptimizeExprRec(
 	nth(2, expr),
 	laws,
 	maxIters,
@@ -1567,7 +1613,7 @@ func xaoOptRecApp(hd any, expr any, laws any, maxIters any, nodeCap any, impureF
 func xaoOptimizeExpr(expr any, laws any, maxIters any, nodeCap any) (any, any, any) {
 	lawIdx := xaoEnsureLawIndex(laws)
 	hasSetq := (!(xaoCollectSetqVars(expr, nil) == nil))
-	opt, steps, ok, chg, _pc := xaoOptimizeExprRec(
+	opt, steps, ok, _, _ := xaoOptimizeExprRec(
 	expr,
 	lawIdx,
 	maxIters,
@@ -1588,7 +1634,7 @@ func xaoPutSymBoth(acc XaoUniqShadowSet, s any) XaoUniqShadowSet {
 	} else {
 		st := alStr(s)
 		low := stringDowncase(st)
-		return alPut(alPut(acc, s, true), alSym(low), true)
+		return alNarrow[XaoUniqShadowSet](alPut(alPut(acc, s, true), alSym(low), true))
 	}
 }
 
@@ -1605,7 +1651,7 @@ func xaoPutSymType(acc XaoUniqShadowSet, s any) XaoUniqShadowSet {
 		if alEq(lv, true) {
 			return m1
 		} else {
-			return alPut(m1, low, alSym("type"))
+			return alNarrow[XaoUniqShadowSet](alPut(m1, low, alSym("type")))
 		}
 	}
 }
@@ -1845,7 +1891,7 @@ func xaoTaintsPutSym(acc XaoSymAnyMap, s any, k any) XaoSymAnyMap {
 	if ((!symbolp(s)) || (k == nil)) {
 		return acc
 	} else {
-		return alPut(alPut(acc, s, k), alSym(stringDowncase(alStr(s))), k)
+		return alNarrow[XaoSymAnyMap](alPut(alPut(acc, s, k), alSym(stringDowncase(alStr(s))), k))
 	}
 }
 
@@ -2194,6 +2240,12 @@ func xaoCollectTopShadow(forms []any, acc XaoUniqShadowSet) XaoUniqShadowSet {
 			hd := alHead(f)
 			if (alTruthy(xaoDefunHeadP(hd)) && alTruthy(xaoFnHdrValidP(alHead(alTail(f))))) {
 				return xaoCollectTopShadow(alTail(forms), xaoPutSymBoth(acc, xaoFnHdrName(alHead(alTail(f)))))
+			} else if (alTruthy(xaoDefunHeadP(hd)) &&
+				pairp(alHead(alTail(f))) &&
+				alTruthy(xaoNonNilSymP(alHead(alHead(alTail(f)))))) {
+				return xaoCollectTopShadow(alTail(forms), xaoPutSymBoth(acc, alHead(alHead(alTail(f)))))
+			} else if (alTruthy(xaoDefunHeadP(hd)) && alTruthy(xaoNonNilSymP(alHead(alTail(f))))) {
+				return xaoCollectTopShadow(alTail(forms), xaoPutSymBoth(acc, alHead(alTail(f))))
 			} else if (alEq(hd, alSym("defvar")) && symbolp(alHead(alTail(f)))) {
 				return xaoCollectTopShadow(alTail(forms), xaoPutSymBoth(acc, alHead(alTail(f))))
 			} else if (alEq(hd, alSym("defstruct")) || alEq(hd, alSym("struct"))) {
@@ -2303,7 +2355,7 @@ func xaoShadowMergeLoop[K any, V any](ks []K, src map[K]V, dst map[K]V) map[K]V 
 	if (ks == nil) {
 		return dst
 	} else {
-		return xaoShadowMergeLoop(alTail(ks), src, alPut(dst, alHead(ks), alGet(src, alHead(ks))))
+		return xaoShadowMergeLoop(alTail(ks), src, alPut(dst, alHead(ks), src[alHead(ks)]))
 	}
 }
 
@@ -2322,7 +2374,7 @@ func xaoDefunCertifiablePCtx(params any, allowBig any, origBody any, optBody any
 		(!(alTruthy(xaoListLenEq(bodyCerts, 1))))) {
 		return nil
 	} else {
-		pok, _binders, vmap, _pmap := xaoBuildParamCertEnvs(params, allowBig, map[any]any{}, nil, map[any]any{}, map[any]any{})
+		pok, _, vmap, _ := xaoBuildParamCertEnvs(params, allowBig, map[any]any{}, nil, map[any]any{}, map[any]any{})
 		if (pok == nil) {
 			return nil
 		} else {
@@ -2360,7 +2412,7 @@ func xaoDefunCertifiableP(params any, allowBig any, origBody any, optBody any, b
 // Gather explicitly exported symbol names from (export ...) forms inside a module body.
 func xaoCollectModBodyExps(body []any, exps XaoShadowSet, hasExp bool) struct{ Head bool; Tail XaoShadowSet } {
 	if (body == nil) {
-		return alCons(hasExp, exps)
+		return struct{ Head bool; Tail XaoShadowSet }{Head: hasExp, Tail: exps}
 	} else {
 		f := alHead(body)
 		if (pairp(f) && alEq(alHead(f), alSym("export")) && alTruthy(xaoProperListP(f))) {
@@ -2378,7 +2430,7 @@ func xaoPutSymBothShared(acc XaoShadowSet, s any) XaoShadowSet {
 	} else {
 		st := alStr(s)
 		low := stringDowncase(st)
-		return alPut(alPut(acc, s, true), alSym(low), true)
+		return alNarrow[XaoShadowSet](alPut(alPut(acc, s, true), alSym(low), true))
 	}
 }
 
@@ -2519,7 +2571,7 @@ func xaoCollectExtModExports(extForms []any, mname string, modExps XaoModExports
 				)
 			}
 		}()
-		return alPut(me1, mname, emap)
+		return alNarrow[XaoModExports](alPut(me1, mname, emap))
 	}
 }
 
@@ -2729,7 +2781,7 @@ func xaoAnyCustomNameP(names XaoStrList, bmap XaoSymSet) bool {
 
 // Return true if any proof certificate in a function's body used a non-built-in custom law.
 func xaoCertsUseCustomP(certs []any, bmap XaoSymSet) bool {
-	lnames, _snames := xaoPcertListCollectRules(certs, nil, nil)
+	lnames, _ := xaoPcertListCollectRules(certs, nil, nil)
 	return xaoAnyCustomNameP(lnames, bmap)
 }
 
@@ -2859,7 +2911,7 @@ func xaoOptOneDefunFormA(f any, laws any, maxIters any, nodeCap any, impureFns a
 	tctx := xaoMakeTctxFullCtors(epset, xaoEnvAl(aliases), tpset, xaoEnvCtors(aliases))
 	params := nth(2, f)
 	rest := alTail(alTail(alTail(f)))
-	pok, _fps, _rp := xaoParseParamsWith(params, true, true, tpset, tctx)
+	pok, _, _ := xaoParseParamsWith(params, true, true, tpset, tctx)
 	if (pok == nil) {
 		return f, 1, 0, 0, nil
 	} else {
@@ -2896,11 +2948,19 @@ func xaoOptOneDefunFormA(f any, laws any, maxIters any, nodeCap any, impureFns a
 			setqVars := xaoCollectSetqVarsList(body, nil)
 			hasSetq := (!(setqVars == nil))
 			piv := func() any { if alTruthy(hasSetq) { return xaoIntvarsDelMutSyms(setqVars, piv0) }; return piv0 }()
-			obody0, ok, chg0, bodyCerts0 := func() any {
-	rootK := xaoDefRootClass(fhdr, prefix, body)
+			lg := func() any { if ((!alTruthy(hasSetq)) && alTruthy(xaoT15LitgetOnP(requireLeanCert, bmap))) { return xaoT15LitgetBody(body, psh, piv, impureFns) }; return alCons(body, 0) }()
+			lgChg := alAnd(
+				(alTail(lg) > 0),
+				func() any {
+					return xaoLitgetVerifyList(body, alHead(lg), psh, piv, impureFns)
+				},
+			)
+			body1 := func() any { if alTruthy(lgChg) { return alHead(lg) }; return body }()
+			obody00, ok, chg00, bodyCerts0 := func() any {
+	rootK := xaoDefRootClass(fhdr, prefix, body1)
 	if (rootK == nil) {
 		return xaoOptExprList(
-			body,
+			body1,
 			laws,
 			maxIters,
 			nodeCap,
@@ -2915,9 +2975,22 @@ func xaoOptOneDefunFormA(f any, laws any, maxIters any, nodeCap any, impureFns a
 			nil,
 		)
 	} else {
-		return xaoOptRootBody(alHead(body), laws, maxIters, nodeCap, impureFns, psh, piv, hasSetq, tctx, rootK)
+		return xaoOptRootBody(
+			alHead(body1),
+			laws,
+			maxIters,
+			nodeCap,
+			impureFns,
+			psh,
+			piv,
+			hasSetq,
+			tctx,
+			rootK,
+		)
 	}
 }()
+			chg0 := alOr(chg00, func() any { return lgChg })
+			obody0 := func() any { if alTruthy(chg00) { return obody00 }; return body1 }()
 			obody := func() any { if alTruthy(chg0) { return xaoDefBodyKeepHeader(prefix, body, obody0) }; return obody0 }()
 			chg := alAnd(chg0, func() any { return (alEq(obody, obody0) || (!(alEqual(obody, body)))) })
 			bodyCerts := func() any {
@@ -3442,7 +3515,7 @@ func xaoSplit4ChunksBy[A any](items []A, weightFn func(A) int64) [][]A {
 	ch1, rem2, w1 := xaoTakeWeightChunk(rem1, t1, 0, nil)
 	remw2 := alWrap((remw1 - w1))
 	t2 := alDiv(remw2, 2)
-	ch2, rem3, _w2 := xaoTakeWeightChunk(rem2, t2, 0, nil)
+	ch2, rem3, _ := xaoTakeWeightChunk(rem2, t2, 0, nil)
 	ch3 := xaoUnwrapWformsLoop(rem3, nil)
 	return []any{ch0, ch1, ch2, ch3}
 }
@@ -3647,8 +3720,25 @@ func xaoOptProgramLoop(forms []any, laws any, maxIters int64, nodeCap int64, imp
 }
 
 // Optimize a whole program under an initial `top-shadow`, `mod-exps`, and pre-resolved external `mod-tdecls` table.
+// Wave-T15: `litget` enables the literal-get law (callers pass nil under `--equiv-orig`; it never runs under
+// `require-lean-cert` either way).
 // local
-func xaoOptimizeProgramCertWithShadowExT(forms []any, laws any, maxIters int64, nodeCap int64, requireLeanCert bool, topShadow XaoShadowSet, modExps XaoModExports, modTdecls any) (any, any, any) {
+func xaoOptimizeProgramCertWithShadowExT(forms []any, laws any, maxIters int64, nodeCap int64, requireLeanCert bool, topShadow XaoShadowSet, modExps XaoModExports, modTdecls any) any {
+	return xaoOptimizeProgramCertWithShadowExTl(
+		forms,
+		laws,
+		maxIters,
+		nodeCap,
+		requireLeanCert,
+		topShadow,
+		modExps,
+		modTdecls,
+		(!alTruthy(requireLeanCert)),
+	)
+}
+
+// Optimize a whole program under an initial `top-shadow`, `mod-exps`, external `mod-tdecls` and the literal-get switch.
+func xaoOptimizeProgramCertWithShadowExTl(forms []any, laws any, maxIters int64, nodeCap int64, requireLeanCert bool, topShadow XaoShadowSet, modExps XaoModExports, modTdecls any, litget bool) (any, any, any) {
 	origNodes := xaoProgAstSize(forms)
 	ar := xaoCollectAndValidateAliasesWith(
 		forms,
@@ -3665,7 +3755,8 @@ func xaoOptimizeProgramCertWithShadowExT(forms []any, laws any, maxIters int64, 
 		)
 		impureFns := xaoFindImpureDefunsWith(forms, aliases)
 		lawIdx := xaoEnsureLawIndex(laws)
-		bmap := xaoBuiltinLawNamesMap()
+		bmap0 := xaoBuiltinLawNamesMap()
+		bmap := func() any { if (alTruthy(litget) && (!alTruthy(requireLeanCert))) { return alPut(bmap0, xaoT15LitgetFlag(), true) }; return bmap0 }()
 		oforms, cnts, crecs := xaoOptProgramLoopExA(
 	forms,
 	lawIdx,
@@ -3738,7 +3829,7 @@ func xaoOptimizeProgramCert(forms any, laws any, maxIters any, nodeCap any) any 
 
 // Optimize a program without requiring Lean 4 certificate emission, returning forms and summary counts.
 func xaoOptimizeProgram(forms any, laws any, maxIters any, nodeCap any) (any, any, any, any, any, any) {
-	oforms, sv, _crecs := xaoOptimizeProgramCertEx(forms, laws, maxIters, nodeCap, nil)
+	oforms, sv, _ := xaoOptimizeProgramCertEx(forms, laws, maxIters, nodeCap, nil)
 	return oforms, alAt(sv, 0), alAt(sv, 1), alAt(sv, 2), alAt(sv, 3), alAt(sv, 4)
 }
 

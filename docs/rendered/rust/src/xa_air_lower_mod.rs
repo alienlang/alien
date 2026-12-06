@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 228 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -192,6 +194,8 @@ pub fn xa_air_l_cmod_prim_guard_expr(var_sym: Val, pt: Val) -> Val {
 pub fn xa_air_l_cmod_struct_guard_nonopt(var_sym: Val, pt: Val, cmod: Val) -> Val {
     if (!stringp(pt)) {
         None
+    } else if al_truthy(&(xa_typ_rec_code_p(pt))) {
+        xa_rec_pred_call(var_sym, pt, cmod)
     } else if al_truthy(&(xa_sym_lit_p(pt))) {
         xa_sym_guard_ast(var_sym, xa_sym_lit_name(pt))
     } else if (!xa_air_l_vn_spec(pt).is_none()) {
@@ -560,6 +564,10 @@ pub fn xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList {
         "__xa_b_i32-vecp",
         "__xa_b_u8-vecp",
         "__xa_b_len",
+        "__xa_b_map-has",
+        "__xa_b_map-get",
+        "__xa_b_map-len",
+        "__xa_b_fx+",
         "__xa_b_error",
         "and",
         "or",
@@ -568,6 +576,7 @@ pub fn xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList {
         "quote",
         "__air_ret",
         "__air_tag",
+        "__air_rv",
         "__air_pcnt",
         "__air_pshf",
         "__air_proot",
@@ -637,6 +646,7 @@ pub fn xa_air_l_cmod_type_sym_name(tc: Val, allowbig: Val) -> Val {
     } else if stringp(tc) {
         if (((tc.len() >= 7) &&
                 ((&tc[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "struct:")) ||
+            al_truthy(&(xa_typ_rec_code_p(tc))) ||
             ((tc.len() >= 4) &&
                 ((&tc[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "adt:")) ||
             ((tc.len() >= 5) &&
@@ -711,6 +721,8 @@ pub fn xa_air_l_cmod_struct_ret_guard_nonopt(pt: Val, cmod: Val) -> Val {
         None
     } else if al_truthy(&(xa_sym_lit_p(pt))) {
         vec![sym("symlit"), xa_sym_lit_name(pt)]
+    } else if al_truthy(&(xa_typ_rec_code_p(pt))) {
+        vec![sym("rec"), xa_rec_code_canon(pt), xa_rec_pred_name(pt, cmod)]
     } else if (pt == "pvec") {
         vec![sym("pvec")]
     } else if (pt == "future") {
@@ -833,6 +845,12 @@ pub fn xa_air_l_cmod_guard_ret_type(fname: Val, rtype: Val, cmod: Val) -> Val {
         rtype
     } else if al_truthy(&(xa_sym_lit_p(rtype))) {
         "sym"
+    } else if al_truthy(&(xa_typ_rec_code_p(rtype))) {
+        "map"
+    } else if (stringp(rtype) &&
+        (rtype.len() >= 8) &&
+        ((&rtype[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "opt:rec:")) {
+        "opt:map"
     } else if (al_truthy(&(xa_air_l_ty_or_p(rtype))) ||
         al_truthy(&(xa_air_l_ty_opt_p(rtype))) ||
         (stringp(rtype) &&
@@ -1618,6 +1636,8 @@ pub fn xa_air_l_cw_ret_kind(nm: Val, ctx: Val) -> Val {
 pub fn xa_air_l_cw_ret_desc_kind(d: Val) -> Val {
     if al_truthy(&(xa_air_l_gk_symlit_p(d))) {
         "symbol"
+    } else if al_truthy(&(xa_air_l_gk_rec_p(d))) {
+        "map"
     } else if (al_truthy(&(xa_air_l_gk_or_p(d))) && al_truthy(&(xa_air_l_cw_all_symlit_p(tail(d))))) {
         "symbol"
     } else {
@@ -4296,7 +4316,7 @@ pub fn xa_air_l_bce_params(ps: Val, ge0s: Val, lenks: Val, groups: Val, acc: Val
 /// Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 /// and resolve return arities.
 pub fn xa_air_l_scan_cmod(cmod0: Val, top_fn: Val, ext_sigs: Val) -> Val {
-    let cmod = xa_rstl_lower_cmod(cmod0);
+    let cmod = xa_rec_cmod_add_preds(xa_rstl_lower_cmod(cmod0));
     let tfn = (if top_fn.is_none() { "xa_main" } else { (if (stringp(top_fn) && (top_fn.len() > 0)) { top_fn } else { {
         let ts = xa_air_ident_str(top_fn);
         if stringp(ts) {

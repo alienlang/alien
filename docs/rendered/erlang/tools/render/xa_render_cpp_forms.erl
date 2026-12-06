@@ -950,13 +950,16 @@ xar_cpp_emit_let_line(Nm, Rstr, TyS, IsMut, IsU, IsUnused, Pad) ->
         end
     end.
 
-%% Check whether an expression is a call to a prescanned `-> (? T)` function so unannotated `let` bindings track `std::optional<>` for narrowing.
+%% Check whether an expression is a call to a prescanned `-> (? T)` function or a `__xar_t15_call` returning `(? T)` so unannotated `let` bindings track `std::optional<>` for narrowing.
 xar_cpp_expr_is_opt_call_p(E, Env, Stbl) ->
     case ((Stbl =:= nil orelse Stbl =:= []) orelse
         (not ((is_list(E) andalso E =/= []) andalso is_atom(al_car(E))))) of
         true -> nil;
-        false ->
-            Ofns = maps:get("__cpp_fn_opt", Stbl, nil),
+        false -> case ((al_str(al_car(E)) =:= "__xar_t15_call") andalso
+            al_pairp(al_cdr(E)) andalso
+            al_pairp(al_car(al_cdr(E)))) of
+            true -> xar_ty_opt_p(al_nth(5, al_car(al_cdr(E))));
+            false -> Ofns = maps:get("__cpp_fn_opt", Stbl, nil),
             case (Ofns =:= nil orelse Ofns =:= []) of
                 true -> nil;
                 false ->
@@ -966,6 +969,7 @@ xar_cpp_expr_is_opt_call_p(E, Env, Stbl) ->
                     (((not (Cm =:= nil orelse Cm =:= [])) andalso maps:is_key((Cm ++ "/" ++ Low), Ofns)) orelse
                         maps:is_key(Low, Ofns))
             end
+        end
     end.
 
 %% Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh C++20 names.
@@ -2394,15 +2398,18 @@ xar_cpp_render_defun_proto(Form, KindTag, Env0, Stbl) ->
             {values, Tvars, Tpset0} = xar_cpp_disambig_tparams(Tparams, Kw, Env0, Stbl, nil),
             Tpset = xar_t12_tpset_with_lens(Tpset0, Lenvs),
             Bounds = xar_tparam_bounds(Tparams, xar_hdr_constraints(al_car(al_cdr(Form))), nil),
-            Tdecl = case al_truthy(xar_any_bounds_p(Bounds)) of
-                true -> xar_cpp_tparams_decl_b(Tvars, Bounds, Env0, Stbl, Kw, nil, nil);
-                false -> xar_cpp_fmt_tparams_decl_opts(Tvars, true, nil)
-            end,
             Evset = case (Evars =:= nil orelse Evars =:= []) of
                 true -> nil;
                 false -> xar_tparam_strs_to_set(Evars, #{})
             end,
             StblTp = xar_stbl_with_evset(xar_stbl_with_tpset(Stbl, Tpset), Evset),
+            Tdecl = case (not al_null(xar_t15_where(al_car(al_cdr(Form))))) of
+                true -> xar_t15_cpp_tparams_decl(al_car(al_cdr(Form)), Tvars, Bounds, Env0, StblTp, Kw, Tpset);
+                false -> case al_truthy(xar_any_bounds_p(Bounds)) of
+                    true -> xar_cpp_tparams_decl_b(Tvars, Bounds, Env0, Stbl, Kw, nil, nil);
+                    false -> xar_cpp_fmt_tparams_decl_opts(Tvars, true, nil)
+                end
+            end,
             {values, HasRet, RawRet, _Hc, _Cs, _Rq, _En, _Dc, Body} = xar_split_defun_parts_ev(Rest, Evset),
             {values, RetTyExpr, _Hrp, _Rpred} = case al_truthy(HasRet) of
                 true -> xar_split_ret_refinement_tp(RawRet, StblTp, Tpset, ModCtx);
@@ -2710,15 +2717,18 @@ xar_cpp_render_defun_env(Form, KindTag, Env0, Stbl) ->
     {values, Tvars, Tpset0} = xar_cpp_disambig_tparams(Tparams, Kw, Env0, Stbl, nil),
     Tpset = xar_t12_tpset_with_lens(Tpset0, Lenvs),
     Bounds = xar_tparam_bounds(Tparams, xar_hdr_constraints(al_car(al_cdr(Form))), nil),
-    Tdecl = case al_truthy(xar_any_bounds_p(Bounds)) of
-        true -> xar_cpp_tparams_decl_b(Tvars, Bounds, Env0, Stbl, Kw, nil, nil);
-        false -> xar_cpp_fmt_tparams_decl_opts(Tvars, (not al_truthy(WasFwd)), nil)
-    end,
     Evset = case (Evars =:= nil orelse Evars =:= []) of
         true -> nil;
         false -> xar_tparam_strs_to_set(Evars, #{})
     end,
     StblTp = xar_stbl_with_evset(xar_stbl_with_tpset(Stbl, Tpset), Evset),
+    Tdecl = case (not al_null(xar_t15_where(al_car(al_cdr(Form))))) of
+        true -> xar_t15_cpp_tparams_decl(al_car(al_cdr(Form)), Tvars, Bounds, Env0, StblTp, Kw, Tpset);
+        false -> case al_truthy(xar_any_bounds_p(Bounds)) of
+            true -> xar_cpp_tparams_decl_b(Tvars, Bounds, Env0, Stbl, Kw, nil, nil);
+            false -> xar_cpp_fmt_tparams_decl_opts(Tvars, (not al_truthy(WasFwd)), nil)
+        end
+    end,
     case (not ((Params =:= nil orelse Params =:= []) orelse
         (is_list(Params) andalso Params =/= []) orelse
         is_atom(Params))) of
@@ -4257,6 +4267,7 @@ xar_cpp_render_scope(Forms, Env, Stbl, Annotate, Docmap, DocPfx) ->
         DocPfx,
         nil
     ),
+    T15Specs = xar_t15_cpp_collect_impl_decls(Forms, Env1, Stbl, nil),
     {values, FnFwds0, FwdSet} = xar_cpp_collect_fwd_decls_loop(Forms, 0, LastVal, RawVals, #{}, Env1, Stbl, nil, #{}),
     FnFwds = case (al_len(FnFwds0) =:= 0) of
         true -> "";
@@ -4277,7 +4288,7 @@ xar_cpp_render_scope(Forms, Env, Stbl, Annotate, Docmap, DocPfx) ->
         DocPfx,
         nil
     ),
-    (TypeFwds ++ P1Str ++ FnFwds ++ SplitFwds ++ P2Str).
+    (TypeFwds ++ P1Str ++ T15Specs ++ FnFwds ++ SplitFwds ++ P2Str).
 
 %% Render a `(module ...)` block as a C++20 `namespace mod::path { ... }  // namespace mod::path` block.
 xar_cpp_render_module_env(Form, Env, Stbl, Annotate, Docmap, DocPfx) ->
@@ -4336,6 +4347,13 @@ al_len(B) when is_binary(B) -> byte_size(B).
 
 al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
 al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].

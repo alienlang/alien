@@ -85,6 +85,8 @@ function xaRawTypeHasParamLoop(stk) {
         al_equal(hs, "tuple") ||
         al_equal(hs, "pid") ||
         al_equal(hs, "or") ||
+        al_equal(hs, "record") ||
+        al_equal(hs, "!record") ||
         al_truthy(xaVecnPackedHeadP(hs)) ||
         al_equal(hs, "future"))) {
         return true;
@@ -273,6 +275,8 @@ function xaScanPreHasTypedP(stk) {
         const hn = xaBiName(al_str(hd));
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaScanPreHasTypedP(rem);
+        } else if (al_truthy(xaRecKwPutP(hn, args))) {
+          return true;
         } else if ((al_equal(hn, "lambda") && pairp(args))) {
           const lh = xaParseLambdaHdr(args);
           if ((al_truthy(xaPureTypedBinderP(nth(0n, lh))) || al_truthy(nth(2n, lh)))) {
@@ -318,6 +322,8 @@ function xaScanPreHoLoop(stk, best) {
         const hn = xaBiName(al_str(hd));
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaScanPreHoLoop(rem, best);
+        } else if (al_truthy(xaRecKwPutP(hn, args))) {
+          return 3n;
         } else if (al_equal(hn, "xa-try")) {
           if (al_truthy(xaScanPreHasTypedP(args))) {
             return 3n;

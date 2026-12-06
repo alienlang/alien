@@ -1709,12 +1709,12 @@ function xarSanitizeIdent(raw, lang, kw) {
   if (al_equal(raw, "_")) {
     return "_";
   } else {
-    const sc = kw.get(sym("scache"));
-    const hit = ((sc === null) ? null : sc.get(raw));
+    const sc = (kw.get(sym("scache")) ?? null);
+    const hit = ((sc === null) ? null : (sc.get(raw) ?? null));
     if ((!(hit === null))) {
       return hit;
     } else {
-      const mg = kw.get(("mg: " + raw));
+      const mg = (kw.get(("mg: " + raw)) ?? null);
       if ((!(mg === null))) {
         return mg;
       } else {
@@ -1874,11 +1874,11 @@ function xarTsResolveAliasPfx(raw, env, stbl) {
       const pfx = stringDowncase(al_sub(raw, 0n, sl));
       const mem = al_sub(raw, al_wrap((sl + 1n)), n);
       const al = xarEnvAliases(env);
-      const tsAl = ((al === null) ? null : al.get(("__ts_alias_" + pfx)));
+      const tsAl = ((al === null) ? null : (al.get(("__ts_alias_" + pfx)) ?? null));
       if ((!(tsAl === null))) {
         return [tsAl, mem];
       } else {
-        const tm = ((al === null) ? null : al.get(pfx));
+        const tm = ((al === null) ? null : (al.get(pfx) ?? null));
         if (((!(tm === null)) &&
           al_truthy(xarInlineModP(tm, stbl)) &&
           al_truthy(xarInlineModRootP(pfx, stbl)))) {
@@ -1900,7 +1900,7 @@ function xarModHasDefP(mlow, syml, stbl) {
       ? (
         (!(mlow === null))
           ? (() => {
-            const md = stbl.get(("__mod_defs_" + mlow));
+            const md = (stbl.get(("__mod_defs_" + mlow)) ?? null);
             return (al_bool((!(md === null))) && al_bool(md.has(syml)));
           })()
           : null
@@ -1957,7 +1957,7 @@ function xarResolveModSym(raw, isType, env, stbl) {
           return [cm, raw];
         } else {
           const uq = xarEnvUnqual(env);
-          const tm = ((uq === null) ? null : uq.get(low));
+          const tm = ((uq === null) ? null : (uq.get(low) ?? null));
           if (al_truthy(xarInlineModP(tm, stbl))) {
             return [tm, raw];
           } else {
@@ -1975,7 +1975,7 @@ function xarResolveModSym(raw, isType, env, stbl) {
  */
 // local
 function xarCoreMPascalBase(stbl, key, name) {
-  const hit = ((stbl === null) ? null : stbl.get(("__pascal_" + key)));
+  const hit = ((stbl === null) ? null : (stbl.get(("__pascal_" + key)) ?? null));
   if ((hit === null)) {
     return xarPascalLoop(name, 0n, al_len(name), true, null);
   } else {
@@ -1991,7 +1991,7 @@ function xarCoreMPascalBase(stbl, key, name) {
 function xarCoreMCurmodPascal(raw, env, stbl) {
   const cm = ((env === null) ? null : xarEnvCurmod(env));
   if (((!(cm === null)) && (!(stbl === null)))) {
-    return stbl.get(("__pascal_" + cm + "/" + stringDowncase(raw)));
+    return (stbl.get(("__pascal_" + cm + "/" + stringDowncase(raw))) ?? null);
   } else {
     return null;
   }
@@ -2022,7 +2022,7 @@ function xarLookupPascalIn(raw, env, stbl, kw, lang) {
         const al = xarEnvAliases(env);
         const sl = xarLastSlashLoop(raw, 0n, al_len(raw), -1n);
         const pfxLow = stringDowncase(al_sub(raw, 0n, sl));
-        const tm = ((al === null) ? null : al.get(pfxLow));
+        const tm = ((al === null) ? null : (al.get(pfxLow) ?? null));
         const qlow = ((tm === null) ? stringDowncase(mem) : (tm + "/" + stringDowncase(mem)));
         const mbase = xarCoreMPascalBase(stbl, qlow, mem);
         return (tpfx + "." + xarFixIdentHead(mbase, kw));
@@ -2217,7 +2217,7 @@ function xarEnvAllocWild(rawSym, env, lang, dedupAlways) {
  */
 /** @param {boolean} qualBound */
 function xarEnvLookupInOpt(raw, env, stbl, lang, qualBound) {
-  const hit = xarEnvRmap(env).get(raw);
+  const hit = (xarEnvRmap(env).get(raw) ?? null);
   if ((al_truthy(hit) && (!(al_equal(lang, "rust") && al_equal(hit, "_"))))) {
     return hit;
   } else if (al_truthy(xarStrEq2(lang, "py", "js"))) {
@@ -2239,7 +2239,7 @@ function xarEnvLookupInOpt(raw, env, stbl, lang, qualBound) {
       const cm = xarEnvCurmod(env);
       const uq = xarEnvUnqual(env);
       const hasTr = (al_bool((!(stbl === null))) && al_bool(stbl.has("__has_traits")));
-      const tm = (((uq === null) || (!al_truthy(hasTr))) ? null : uq.get(low));
+      const tm = (((uq === null) || (!al_truthy(hasTr))) ? null : (uq.get(low) ?? null));
       const cmTkey = ((al_truthy(hasTr) && (!(cm === null))) ? xarMethodTrait((cm + "/" + low), stbl) : null);
       const cmExtFwd = (
         (!(cmTkey === null))
@@ -2540,8 +2540,11 @@ function xarMangleAssign2(names, lang, kw, bases, bmap, taken, ov, scache, udefs
     return [taken, ov, scache];
   } else {
     const raw = head(names);
-    const b = bmap.get(raw);
-    const ownerOk = (al_equal(taken.get(b), sym("internal")) && al_bool((udefs.get(raw) === null)));
+    const b = (bmap.get(raw) ?? null);
+    const ownerOk = (
+      al_equal((taken.get(b) ?? null), sym("internal")) &&
+      al_bool(((udefs.get(raw) ?? null) === null))
+    );
     const cacheable = al_bool((bytesFindByte(raw, 0n, 47n) < 0n));
     if ((al_equal(raw, "_") || (!taken.has(b)) || al_truthy(ownerOk))) {
       return xarMangleAssign2(tail(names), lang, kw, bases, bmap, mapPut(taken, b, raw), ov, (al_truthy(cacheable) ? mapPut(scache, raw, b) : scache), udefs, inames);
@@ -2612,7 +2615,7 @@ function xarTopSlashMarksLoop(ks, stbl, kw) {
       const kw1 = xarTopSlashMarkOne(base, stbl, kw);
       const kw2 = xarTopSlashMarkOne(("make-" + base), stbl, kw1);
       const kw3 = xarTopSlashMarkOne((base + "-p"), stbl, kw2);
-      return xarTopSlashMarksLoop(tail(ks), stbl, xarTopSlashFieldMarks(base, stbl.get(base), stbl, kw3));
+      return xarTopSlashMarksLoop(tail(ks), stbl, xarTopSlashFieldMarks(base, (stbl.get(base) ?? null), stbl, kw3));
     } else {
       return xarTopSlashMarksLoop(tail(ks), stbl, kw);
     }
@@ -2705,14 +2708,14 @@ function xarMergeKeys(m, extra, ks) {
   if ((ks === null)) {
     return m;
   } else {
-    return xarMergeKeys(mapPut(m, head(ks), extra.get(head(ks))), extra, tail(ks));
+    return xarMergeKeys(mapPut(m, head(ks), (extra.get(head(ks)) ?? null)), extra, tail(ks));
   }
 }
 
 /** Keyword map for LANG that carries the program's mangling table (falls back to plain). */
 /** @param {string} lang @returns {ReadonlyMap<unknown, unknown>} */
 function xarStblKw(stbl, lang) {
-  const k = ((stbl === null) ? null : stbl.get(("__kw_" + lang)));
+  const k = ((stbl === null) ? null : (stbl.get(("__kw_" + lang)) ?? null));
   if ((k === null)) {
     return xarKwMap(lang);
   } else {
@@ -2763,7 +2766,7 @@ function xarPascalCollect(ks, stbl, bases, order) {
     const k = head(ks);
     if ((al_truthy(xarPascalKeyP(k)) && (!(bases.has(("low: " + xarPascalUlow(k, stbl))))))) {
       const ul = xarPascalUlow(k, stbl);
-      return xarPascalCollect(tail(ks), stbl, mapPut(mapPut(bases, ("low: " + ul), stbl.get(k)), ("all: " + stbl.get(k)), true), cons(ul, order));
+      return xarPascalCollect(tail(ks), stbl, mapPut(mapPut(bases, ("low: " + ul), (stbl.get(k) ?? null)), ("all: " + (stbl.get(k) ?? null)), true), cons(ul, order));
     } else {
       return xarPascalCollect(tail(ks), stbl, bases, order);
     }
@@ -2794,7 +2797,7 @@ function xarPascalAssign(lows, bases, taken, final) {
     return final;
   } else {
     const low = head(lows);
-    const b = bases.get(("low: " + low));
+    const b = (bases.get(("low: " + low)) ?? null);
     if (taken.has(b)) {
       const cand = xarPascalFresh(b, 2n, taken, bases);
       return xarPascalAssign(tail(lows), bases, mapPut(taken, cand, true), mapPut(final, low, cand));
@@ -2811,7 +2814,7 @@ function xarPascalApply(ks, stbl, final) {
     return stbl;
   } else {
     const k = head(ks);
-    const hit = (al_truthy(xarPascalKeyP(k)) ? final.get(xarPascalUlow(k, stbl)) : null);
+    const hit = (al_truthy(xarPascalKeyP(k)) ? (final.get(xarPascalUlow(k, stbl)) ?? null) : null);
     return xarPascalApply(tail(ks), ((hit === null) ? stbl : mapPut(stbl, k, hit)), final);
   }
 }

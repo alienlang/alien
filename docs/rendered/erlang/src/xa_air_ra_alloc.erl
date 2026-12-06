@@ -4155,7 +4155,7 @@ xa_air_ra_remat_clones(Vns, Split, Defs, Valtbl, Taken, Acc, Cm) ->
 %% Fresh clone name `vn_rmK` absent from the value table and from names already taken.
 % -spec xa_air_ra_remat_fresh(any(), integer(), any(), any()) -> any().
 xa_air_ra_remat_fresh(Vn, K, Valtbl, Taken) ->
-    Cand = (Vn ++ ("_rm" ++ number_to_string(K))),
+    Cand = (Vn ++ ("_rm" ++ al_str(K))),
     case (maps:is_key(Cand, Valtbl) orelse maps:is_key(Cand, Taken)) of
         true -> xa_air_ra_remat_fresh(Vn, al_wrap((K + 1)), Valtbl, Taken);
         false -> Cand

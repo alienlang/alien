@@ -166,6 +166,8 @@ function xacCompilerModules() {
     "xa_comp_traits.aln",
     "xa_comp_traits_mono.aln",
     "xa_comp_traits_prepass.aln",
+    "xa_comp_traits_mp.aln",
+    "xa_comp_traits_at.aln",
     "xa_comp_types.aln",
     "xa_comp_types_unify.aln",
     "xa_comp_types_join.aln",
@@ -182,6 +184,8 @@ function xacCompilerModules() {
     "xa_comp_sym.aln",
     "xa_comp_vecn.aln",
     "xa_comp_refine.aln",
+    "xa_comp_rec.aln",
+    "xa_comp_rec_ty.aln",
     "xa_comp_mod.aln",
     "xa_comp_mod_xao.aln",
     "xa_comp_mod_iface.aln",
@@ -281,17 +285,17 @@ function xacFmtBadKey(ks, opts) {
 /** Reject formatter-only flags (--fmt-bin, --no-letstar/thread/cond/and) when --fmt is not enabled. */
 /** @param {XacOpts} opts @returns {unknown} */
 function xacFmtOnlyOptErr(opts) {
-  if (al_truthy(opts.get("fmt"))) {
+  if (al_truthy((opts.get("fmt") ?? null))) {
     return null;
-  } else if ((!(opts.get("fmt-bin") === null))) {
+  } else if ((!((opts.get("fmt-bin") ?? null) === null))) {
     return "--fmt-bin is only valid with --fmt/--fmt-in-place/--fmt-check";
-  } else if (al_truthy(opts.get("no-letstar"))) {
+  } else if (al_truthy((opts.get("no-letstar") ?? null))) {
     return "--no-letstar is only valid with --fmt/--fmt-in-place/--fmt-check";
-  } else if (al_truthy(opts.get("no-thread"))) {
+  } else if (al_truthy((opts.get("no-thread") ?? null))) {
     return "--no-thread is only valid with --fmt/--fmt-in-place/--fmt-check";
-  } else if (al_truthy(opts.get("no-cond"))) {
+  } else if (al_truthy((opts.get("no-cond") ?? null))) {
     return "--no-cond is only valid with --fmt/--fmt-in-place/--fmt-check";
-  } else if (al_truthy(opts.get("no-and"))) {
+  } else if (al_truthy((opts.get("no-and") ?? null))) {
     return "--no-and is only valid with --fmt/--fmt-in-place/--fmt-check";
   } else {
     return null;
@@ -301,11 +305,11 @@ function xacFmtOnlyOptErr(opts) {
 /** Reject mutually exclusive or incompatible flag combinations with --fmt mode. */
 /** @param {XacOpts} opts @returns {unknown} */
 function xacFmtConflictErr(opts) {
-  if ((al_truthy(opts.get("fmt-in-place")) && al_truthy(opts.get("fmt-check")))) {
+  if ((al_truthy((opts.get("fmt-in-place") ?? null)) && al_truthy((opts.get("fmt-check") ?? null)))) {
     return "--fmt-in-place and --fmt-check are mutually exclusive";
-  } else if (al_truthy(opts.get("o1-set"))) {
+  } else if (al_truthy((opts.get("o1-set") ?? null))) {
     return "--fmt cannot be combined with -O1";
-  } else if ((!(opts.get("manifest") === null))) {
+  } else if ((!((opts.get("manifest") ?? null) === null))) {
     return "--fmt cannot be combined with --aln-manifest (use --file <path>)";
   } else {
     const badk = xacFmtBadKey(mapKeys(opts), opts);
@@ -321,32 +325,35 @@ function xacFmtConflictErr(opts) {
 /** @param {XacOpts} opts @returns {boolean} */
 function xacNonCompileModeP(opts) {
   return al_or(
-    opts.get("reader-self-test"),
+    (opts.get("reader-self-test") ?? null),
     () => al_or(
-      opts.get("verify"),
+      (opts.get("verify") ?? null),
       () => al_or(
-        opts.get("verify-native"),
+        (opts.get("verify-native") ?? null),
         () => al_or(
-          opts.get("compile-daemon"),
+          (opts.get("compile-daemon") ?? null),
           () => al_or(
-            opts.get("daemon-start"),
+            (opts.get("daemon-start") ?? null),
             () => al_or(
-              opts.get("daemon-stop"),
+              (opts.get("daemon-stop") ?? null),
               () => al_or(
-                opts.get("daemon-status"),
+                (opts.get("daemon-status") ?? null),
                 () => al_or(
-                  opts.get("eval-fast"),
+                  (opts.get("eval-fast") ?? null),
                   () => al_or(
-                    opts.get("setup-git-diff"),
+                    (opts.get("setup-git-diff") ?? null),
                     () => al_or(
-                      opts.get("jit-aln"),
+                      (opts.get("jit-aln") ?? null),
                       () => al_or(
-                        opts.get("lean"),
+                        (opts.get("lean") ?? null),
                         () => al_or(
-                          opts.get("expand-macros"),
+                          (opts.get("expand-macros") ?? null),
                           () => al_or(
-                            opts.get("emit-air"),
-                            () => al_or(opts.get("emit-air-l"), () => al_or(opts.get("render"), () => opts.get("fmt")))
+                            (opts.get("emit-air") ?? null),
+                            () => al_or(
+                              (opts.get("emit-air-l") ?? null),
+                              () => al_or((opts.get("render") ?? null), () => (opts.get("fmt") ?? null))
+                            )
                           )
                         )
                       )
@@ -365,18 +372,21 @@ function xacNonCompileModeP(opts) {
 /** Check whether assembly can chain into another mode or an AOT compile. */
 /** @param {XacOpts} opts @returns {boolean} */
 function xacHasActionAfterAssemble(opts) {
-  return al_or(xacNonCompileModeP(opts), () => al_or(opts.get("file"), () => opts.get("manifest")));
+  return al_or(
+    xacNonCompileModeP(opts),
+    () => al_or((opts.get("file") ?? null), () => (opts.get("manifest") ?? null))
+  );
 }
 
 /** Reject incompatible source inputs before dispatch, stream reads, or other side effects. */
 /** @param {XacOpts} opts @returns {unknown} */
 function xacSourceOutputConflictErr(opts) {
-  const fileP = opts.get("file");
-  const manP = opts.get("manifest");
-  const autoXao = opts.get("auto-xao");
+  const fileP = (opts.get("file") ?? null);
+  const manP = (opts.get("manifest") ?? null);
+  const autoXao = (opts.get("auto-xao") ?? null);
   if ((al_truthy(fileP) && al_truthy(manP))) {
     return "--file and --aln-manifest are mutually exclusive";
-  } else if ((al_truthy(opts.get("jit-aln")) && (al_truthy(fileP) || al_truthy(manP)))) {
+  } else if ((al_truthy((opts.get("jit-aln") ?? null)) && (al_truthy(fileP) || al_truthy(manP)))) {
     return "--jit-aln is mutually exclusive with --file and --aln-manifest";
   } else if ((al_truthy(autoXao) && al_truthy(manP))) {
     return "--auto-xao cannot be combined with --aln-manifest (use --file <path>)";
@@ -389,11 +399,11 @@ function xacSourceOutputConflictErr(opts) {
 // local
 /** @param {XacOpts} opts @param {string} selfDir @param {bigint} t0 @param {unknown} fileSt @caps (!io !fs !net !exec !try) @returns {bigint} */
 function xacDispatchSt(opts, selfDir, t0, fileSt) {
-  if (al_truthy(opts.get("help"))) {
+  if (al_truthy((opts.get("help") ?? null))) {
     return xacPrintHelp();
-  } else if ((al_truthy(opts.get("native")) &&
-    (opts.get("verify") === null) &&
-    (opts.get("verify-native") === null))) {
+  } else if ((al_truthy((opts.get("native") ?? null)) &&
+    ((opts.get("verify") ?? null) === null) &&
+    ((opts.get("verify-native") ?? null) === null))) {
     return xacErrOpts(
       opts,
       "cli",
@@ -401,14 +411,14 @@ function xacDispatchSt(opts, selfDir, t0, fileSt) {
       1n,
       t0
     );
-  } else if ((al_truthy(opts.get("verify-native")) ||
-    (al_truthy(opts.get("verify")) && al_truthy(opts.get("native"))))) {
+  } else if ((al_truthy((opts.get("verify-native") ?? null)) ||
+    (al_truthy((opts.get("verify") ?? null)) && al_truthy((opts.get("native") ?? null))))) {
     return xacDoVerifyNative(opts, selfDir, t0);
   } else {
-    const asmDir = opts.get("assemble");
+    const asmDir = (opts.get("assemble") ?? null);
     if ((!(asmDir === null))) {
       const hasNext = xacHasActionAfterAssemble(opts);
-      const emitAsm = (al_bool((opts.get("json") === null)) || al_bool((!al_truthy(hasNext))));
+      const emitAsm = (al_bool(((opts.get("json") ?? null) === null)) || al_bool((!al_truthy(hasNext))));
       const arc = xacDoAssemble(asmDir, opts, emitAsm, t0);
       if (((!(arc === 0n)) || (!al_truthy(hasNext)))) {
         return arc;
@@ -431,11 +441,11 @@ function xacDispatch(opts, selfDir, t0) {
 // local
 /** @param {XacOpts} opts @param {string} selfDir @param {bigint} t0 @param {unknown} fileSt @caps (!io !fs !net !exec !try) @returns {bigint} */
 function xacDispatchBuildSt(opts, selfDir, t0, fileSt) {
-  if (al_truthy(opts.get("reader-self-test"))) {
+  if (al_truthy((opts.get("reader-self-test") ?? null))) {
     return xacReaderSelfTest();
-  } else if ((al_truthy(opts.get("native")) &&
-    (opts.get("verify") === null) &&
-    (opts.get("verify-native") === null))) {
+  } else if ((al_truthy((opts.get("native") ?? null)) &&
+    ((opts.get("verify") ?? null) === null) &&
+    ((opts.get("verify-native") ?? null) === null))) {
     return xacErrOpts(
       opts,
       "cli",
@@ -443,33 +453,33 @@ function xacDispatchBuildSt(opts, selfDir, t0, fileSt) {
       1n,
       t0
     );
-  } else if (al_truthy(opts.get("verify-native"))) {
+  } else if (al_truthy((opts.get("verify-native") ?? null))) {
     return xacDoVerifyNative(opts, selfDir, t0);
-  } else if (al_truthy(opts.get("verify"))) {
+  } else if (al_truthy((opts.get("verify") ?? null))) {
     return xacDoVerify(opts, selfDir, t0);
-  } else if (al_truthy(opts.get("compile-daemon"))) {
+  } else if (al_truthy((opts.get("compile-daemon") ?? null))) {
     return xacDoDaemon(opts, selfDir, t0);
-  } else if (al_truthy(opts.get("daemon-start"))) {
+  } else if (al_truthy((opts.get("daemon-start") ?? null))) {
     return xacDoDaemonStart(opts, selfDir, t0);
-  } else if (al_truthy(opts.get("daemon-stop"))) {
+  } else if (al_truthy((opts.get("daemon-stop") ?? null))) {
     return xacDoDaemonStop(opts, t0);
-  } else if (al_truthy(opts.get("daemon-status"))) {
+  } else if (al_truthy((opts.get("daemon-status") ?? null))) {
     return xacDoDaemonStatus(opts, t0);
-  } else if ((!(opts.get("eval-fast") === null))) {
+  } else if ((!((opts.get("eval-fast") ?? null) === null))) {
     return xacDoEvalFast(opts, selfDir, t0);
-  } else if ((!(opts.get("setup-git-diff") === null))) {
+  } else if ((!((opts.get("setup-git-diff") ?? null) === null))) {
     return xacDoSetupGitDiff(opts, selfDir, t0);
-  } else if ((!(opts.get("jit-aln") === null))) {
+  } else if ((!((opts.get("jit-aln") ?? null) === null))) {
     return xacDoJit(opts, selfDir, t0);
-  } else if (al_truthy(opts.get("lean"))) {
+  } else if (al_truthy((opts.get("lean") ?? null))) {
     return xacDoLean(opts, selfDir, t0);
-  } else if (al_truthy(opts.get("expand-macros"))) {
+  } else if (al_truthy((opts.get("expand-macros") ?? null))) {
     return xacDoExpandMacros(opts, selfDir, t0);
-  } else if ((al_truthy(opts.get("emit-air")) || al_truthy(opts.get("emit-air-l")))) {
+  } else if ((al_truthy((opts.get("emit-air") ?? null)) || al_truthy((opts.get("emit-air-l") ?? null)))) {
     return xacDoEmitAir(opts, selfDir, t0);
-  } else if ((!(opts.get("render") === null))) {
+  } else if ((!((opts.get("render") ?? null) === null))) {
     return xacDoRender(opts, selfDir, t0);
-  } else if (al_truthy(opts.get("fmt"))) {
+  } else if (al_truthy((opts.get("fmt") ?? null))) {
     return xacDoFmt(opts, selfDir, t0);
   } else {
     return xacDoCompileSt(opts, selfDir, t0, fileSt);
@@ -839,28 +849,28 @@ function xacReaderSelfTest() {
 /** Reject --strict-types when combined with --no-typecheck or with non-compiling modes. */
 /** @param {XacOpts} opts @returns {unknown} */
 function xacStrictTypesConflictErr(opts) {
-  if ((opts.get("strict-types") === null)) {
+  if (((opts.get("strict-types") ?? null) === null)) {
     return null;
-  } else if (al_truthy(opts.get("no-typecheck"))) {
+  } else if (al_truthy((opts.get("no-typecheck") ?? null))) {
     return cons("cli", "--strict-types cannot be combined with --no-typecheck");
-  } else if (al_truthy(opts.get("lean"))) {
+  } else if (al_truthy((opts.get("lean") ?? null))) {
     return cons("lean", "--lean cannot be combined with --strict-types");
-  } else if ((!(opts.get("render") === null))) {
+  } else if ((!((opts.get("render") ?? null) === null))) {
     return cons("render", "--render cannot be combined with --strict-types");
-  } else if (al_truthy(opts.get("daemon-start"))) {
+  } else if (al_truthy((opts.get("daemon-start") ?? null))) {
     return cons(
       "daemon-start",
       "--daemon-start cannot be combined with --strict-types (pass --strict-types per request on --fast or --eval-fast)"
     );
-  } else if (al_truthy(opts.get("daemon-stop"))) {
+  } else if (al_truthy((opts.get("daemon-stop") ?? null))) {
     return cons("daemon-stop", "--daemon-stop cannot be combined with --strict-types");
-  } else if (al_truthy(opts.get("daemon-status"))) {
+  } else if (al_truthy((opts.get("daemon-status") ?? null))) {
     return cons("daemon-status", "--daemon-status cannot be combined with --strict-types");
-  } else if ((!(opts.get("setup-git-diff") === null))) {
+  } else if ((!((opts.get("setup-git-diff") ?? null) === null))) {
     return cons("setup-git-diff", "--setup-git-diff cannot be combined with --strict-types");
-  } else if (al_truthy(opts.get("reader-self-test"))) {
+  } else if (al_truthy((opts.get("reader-self-test") ?? null))) {
     return cons("cli", "--reader-self-test cannot be combined with --strict-types");
-  } else if (((!(opts.get("assemble") === null)) && (!al_truthy(xacHasActionAfterAssemble(opts))))) {
+  } else if (((!((opts.get("assemble") ?? null) === null)) && (!al_truthy(xacHasActionAfterAssemble(opts))))) {
     return cons("assemble", "--assemble cannot be combined with --strict-types");
   } else {
     return null;
@@ -893,14 +903,14 @@ function xacAcrRtQosEntry(base) {
 /** Reject invalid --acr option combinations and ACR-only flags used without --acr. */
 /** @param {XacOpts} opts @returns {unknown} */
 function xacAcrConflictErr(opts) {
-  if ((opts.get("acr") === null)) {
-    if (al_truthy(opts.get("acr-coop"))) {
+  if (((opts.get("acr") ?? null) === null)) {
+    if (al_truthy((opts.get("acr-coop") ?? null))) {
       return cons("cli", "--acr-coop requires --acr (or --runtime acr)");
-    } else if (al_truthy(opts.get("acr-rt-qos"))) {
+    } else if (al_truthy((opts.get("acr-rt-qos") ?? null))) {
       return cons("cli", "--acr-rt-qos requires --acr (or --runtime acr)");
-    } else if ((!(opts.get("acr-workers") === null))) {
+    } else if ((!((opts.get("acr-workers") ?? null) === null))) {
       return cons("cli", "--acr-workers requires --acr (or --runtime acr)");
-    } else if (al_truthy(opts.get("no-actor-fastpath"))) {
+    } else if (al_truthy((opts.get("no-actor-fastpath") ?? null))) {
       return cons("cli", "--no-actor-fastpath requires --acr (or --runtime acr)");
     } else {
       return null;
@@ -908,85 +918,86 @@ function xacAcrConflictErr(opts) {
   } else if ((al_truthy(xacAcrObjTargetP(opts)) && (!al_truthy(xacObjModeP(opts))))) {
     return cons(
       "compile",
-      ("--acr on " + opts.get("target") + " builds " + xacAcrObjKind(opts) + " object: use --out-obj (or --link-*)")
+      ("--acr on " + (opts.get("target") ?? null) + " builds " + xacAcrObjKind(opts) + " object: use --out-obj (or --link-*)")
     );
   } else if ((al_truthy(xacAcrObjTargetP(opts)) &&
-    (al_truthy(opts.get("acr-coop")) || al_truthy(opts.get("acr-rt-qos"))))) {
+    (al_truthy((opts.get("acr-coop") ?? null)) || al_truthy((opts.get("acr-rt-qos") ?? null))))) {
     return cons(
       "compile",
-      ("--acr-coop and --acr-rt-qos are not supported for " + opts.get("target") + " ACR objects")
+      ("--acr-coop and --acr-rt-qos are not supported for " + (opts.get("target") ?? null) + " ACR objects")
     );
   } else if ((al_truthy(xacAcrObjTargetP(opts)) &&
-    ((!(opts.get("acr-workers") === null)) || al_truthy(opts.get("no-actor-fastpath"))))) {
+    ((!((opts.get("acr-workers") ?? null) === null)) ||
+      al_truthy((opts.get("no-actor-fastpath") ?? null))))) {
     return cons(
       "cli",
       "--acr-workers / --no-actor-fastpath apply to --acr runs; set ALIEN_ACR_WORKERS in the host process"
     );
   } else if ((al_truthy(xacAcrObjTargetP(opts)) &&
-    ((!(opts.get("manifest") === null)) ||
-      (!(opts.get("minos") === null)) ||
-      (!(opts.get("sdk-version") === null))))) {
+    ((!((opts.get("manifest") ?? null) === null)) ||
+      (!((opts.get("minos") ?? null) === null)) ||
+      (!((opts.get("sdk-version") ?? null) === null))))) {
     return cons(
       "compile",
-      ("--acr on " + opts.get("target") + " supports only --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size and" + " -O2")
+      ("--acr on " + (opts.get("target") ?? null) + " supports only --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size and" + " -O2")
     );
   } else if ((al_truthy(xacAcrObjTargetP(opts)) &&
-    (al_truthy(opts.get("strict-types")) || al_truthy(opts.get("no-typecheck"))))) {
+    (al_truthy((opts.get("strict-types") ?? null)) || al_truthy((opts.get("no-typecheck") ?? null))))) {
     return cons(
       "compile",
-      ("--acr on " + opts.get("target") + " does not support --strict-types or --no-typecheck")
+      ("--acr on " + (opts.get("target") ?? null) + " does not support --strict-types or --no-typecheck")
     );
   } else if ((al_truthy(xacAcrObjTargetP(opts)) &&
-    (al_truthy(opts.get("check-contracts")) ||
-      al_truthy(opts.get("debug-info")) ||
-      ((!(opts.get("caps") === null)) && (!(al_equal(opts.get("caps"), "all"))))))) {
+    (al_truthy((opts.get("check-contracts") ?? null)) ||
+      al_truthy((opts.get("debug-info") ?? null)) ||
+      ((!((opts.get("caps") ?? null) === null)) && (!(al_equal((opts.get("caps") ?? null), "all"))))))) {
     return cons(
       "compile",
-      ("--acr on " + al_or(opts.get("target"), () => "x86-64-linux") + " does not support --caps (other than all), --check-contracts or -g")
+      ("--acr on " + al_or((opts.get("target") ?? null), () => "x86-64-linux") + " does not support --caps (other than all), --check-contracts or -g")
     );
   } else if (((!al_truthy(xacAcrObjTargetP(opts))) && (!al_truthy(xacElfExeTargetP(opts))))) {
     return cons(
       "compile",
-      ("--acr is not supported on " + opts.get("target") + " (ACR targets: x86-64-linux, aarch64-linux, and Apple / Android --out-obj objects)")
+      ("--acr is not supported on " + (opts.get("target") ?? null) + " (ACR targets: x86-64-linux, aarch64-linux, and Apple / Android --out-obj objects)")
     );
   } else if (((!al_truthy(xacAcrObjTargetP(opts))) &&
-    (al_truthy(xacObjModeP(opts)) || al_truthy(opts.get("lib"))))) {
+    (al_truthy(xacObjModeP(opts)) || al_truthy((opts.get("lib") ?? null))))) {
     return cons("compile", "--acr can only be used with ELF compilation (--file or --aln-manifest)");
-  } else if ((al_truthy(opts.get("acr-coop")) && al_truthy(opts.get("o2")))) {
+  } else if ((al_truthy((opts.get("acr-coop") ?? null)) && al_truthy((opts.get("o2") ?? null)))) {
     return cons("compile", "--acr-coop cannot be combined with -O2");
-  } else if ((!(opts.get("jit-aln") === null))) {
+  } else if ((!((opts.get("jit-aln") ?? null) === null))) {
     return cons("cli", "--acr cannot be combined with --jit-aln");
-  } else if ((al_truthy(opts.get("sandbox")) || al_truthy(opts.get("safe-jit")))) {
+  } else if ((al_truthy((opts.get("sandbox") ?? null)) || al_truthy((opts.get("safe-jit") ?? null)))) {
     return cons("cli", "--acr cannot be combined with --sandbox or --safe-jit");
-  } else if (al_truthy(opts.get("fast"))) {
+  } else if (al_truthy((opts.get("fast") ?? null))) {
     return cons("compile", "--acr cannot be combined with --fast");
-  } else if ((al_truthy(opts.get("xao-cache")) || al_truthy(opts.get("auto-xao")))) {
+  } else if ((al_truthy((opts.get("xao-cache") ?? null)) || al_truthy((opts.get("auto-xao") ?? null)))) {
     return cons("compile", "--acr cannot be combined with --xao-cache or --auto-xao");
-  } else if ((!(opts.get("eval-fast") === null))) {
+  } else if ((!((opts.get("eval-fast") ?? null) === null))) {
     return cons("cli", "--acr cannot be combined with --eval-fast");
-  } else if ((al_truthy(opts.get("compile-daemon")) ||
-    al_truthy(opts.get("daemon-start")) ||
-    al_truthy(opts.get("daemon-stop")) ||
-    al_truthy(opts.get("daemon-status")))) {
+  } else if ((al_truthy((opts.get("compile-daemon") ?? null)) ||
+    al_truthy((opts.get("daemon-start") ?? null)) ||
+    al_truthy((opts.get("daemon-stop") ?? null)) ||
+    al_truthy((opts.get("daemon-status") ?? null)))) {
     return cons("cli", "--acr cannot be combined with daemon modes");
-  } else if ((al_truthy(opts.get("verify")) ||
-    al_truthy(opts.get("verify-native")) ||
-    al_truthy(opts.get("lean")) ||
-    (!(opts.get("render") === null)) ||
-    al_truthy(opts.get("fmt")) ||
-    al_truthy(opts.get("expand-macros")) ||
-    al_truthy(opts.get("emit-air")) ||
-    al_truthy(opts.get("emit-air-l")) ||
-    (!(opts.get("setup-git-diff") === null)) ||
-    al_truthy(opts.get("reader-self-test")))) {
+  } else if ((al_truthy((opts.get("verify") ?? null)) ||
+    al_truthy((opts.get("verify-native") ?? null)) ||
+    al_truthy((opts.get("lean") ?? null)) ||
+    (!((opts.get("render") ?? null) === null)) ||
+    al_truthy((opts.get("fmt") ?? null)) ||
+    al_truthy((opts.get("expand-macros") ?? null)) ||
+    al_truthy((opts.get("emit-air") ?? null)) ||
+    al_truthy((opts.get("emit-air-l") ?? null)) ||
+    (!((opts.get("setup-git-diff") ?? null) === null)) ||
+    al_truthy((opts.get("reader-self-test") ?? null)))) {
     return cons("cli", "--acr can only be used with ELF compilation (--file or --aln-manifest)");
-  } else if ((!(opts.get("trace") === null))) {
+  } else if ((!((opts.get("trace") ?? null) === null))) {
     return cons("compile", "--acr does not support --trace");
-  } else if (al_truthy(opts.get("profile"))) {
+  } else if (al_truthy((opts.get("profile") ?? null))) {
     return cons(
       "compile",
       (
-        al_truthy(opts.get("profile-json"))
+        al_truthy((opts.get("profile-json") ?? null))
           ? "--acr does not support --profile-json"
           : "--acr does not support --profile"
       )
@@ -999,15 +1010,15 @@ function xacAcrConflictErr(opts) {
 /** Name the batch-compile, daemon-control or warm-eval mode selected in opts (the CLI stage label), or nil. */
 /** @param {XacOpts} opts @returns {unknown} */
 function xacDaemonLikeMode(opts) {
-  if (al_truthy(opts.get("compile-daemon"))) {
+  if (al_truthy((opts.get("compile-daemon") ?? null))) {
     return "compile-daemon";
-  } else if (al_truthy(opts.get("daemon-start"))) {
+  } else if (al_truthy((opts.get("daemon-start") ?? null))) {
     return "daemon-start";
-  } else if (al_truthy(opts.get("daemon-stop"))) {
+  } else if (al_truthy((opts.get("daemon-stop") ?? null))) {
     return "daemon-stop";
-  } else if (al_truthy(opts.get("daemon-status"))) {
+  } else if (al_truthy((opts.get("daemon-status") ?? null))) {
     return "daemon-status";
-  } else if ((!(opts.get("eval-fast") === null))) {
+  } else if ((!((opts.get("eval-fast") ?? null) === null))) {
     return "eval-fast";
   } else {
     return null;
@@ -1022,28 +1033,28 @@ function xacDaemonLikeMode(opts) {
  */
 /** @param {XacOpts} opts @param {string} mode @returns {unknown} */
 function xacDaemonDroppedFlag(opts, mode) {
-  const caps = opts.get("caps");
+  const caps = (opts.get("caps") ?? null);
   if (((!(caps === null)) && (!(al_equal(mode, "eval-fast"))) && (!(al_equal(caps, "all"))))) {
     return ("--caps " + caps);
-  } else if (al_truthy(opts.get("check-contracts"))) {
+  } else if (al_truthy((opts.get("check-contracts") ?? null))) {
     return "--check-contracts";
-  } else if ((!(opts.get("trace") === null))) {
+  } else if ((!((opts.get("trace") ?? null) === null))) {
     return "--trace";
-  } else if (al_truthy(opts.get("profile"))) {
-    if (al_truthy(opts.get("profile-json"))) {
+  } else if (al_truthy((opts.get("profile") ?? null))) {
+    if (al_truthy((opts.get("profile-json") ?? null))) {
       return "--profile-json";
     } else {
       return "--profile";
     }
-  } else if (al_truthy(opts.get("o2"))) {
+  } else if (al_truthy((opts.get("o2") ?? null))) {
     return "-O2";
   } else if (al_truthy(xacNonX64TargetP(opts))) {
-    return ("--target " + opts.get("target"));
-  } else if (al_truthy(opts.get("no-shake"))) {
+    return ("--target " + (opts.get("target") ?? null));
+  } else if (al_truthy((opts.get("no-shake") ?? null))) {
     return "--no-shake";
-  } else if ((al_truthy(opts.get("shake")) && (!(al_equal(mode, "compile-daemon"))))) {
+  } else if ((al_truthy((opts.get("shake") ?? null)) && (!(al_equal(mode, "compile-daemon"))))) {
     return "--shake";
-  } else if (al_truthy(opts.get("debug-info"))) {
+  } else if (al_truthy((opts.get("debug-info") ?? null))) {
     return "-g";
   } else {
     return null;
@@ -1075,34 +1086,34 @@ function xacDaemonFlagsConflictErr(opts) {
 /** Reject --no-typecheck in verification, extraction, rendering, daemon-control, and non-compiling modes. */
 /** @param {XacOpts} opts @returns {unknown} */
 function xacNoTypecheckConflictErr(opts) {
-  if ((opts.get("no-typecheck") === null)) {
+  if (((opts.get("no-typecheck") ?? null) === null)) {
     return null;
-  } else if (al_truthy(opts.get("verify"))) {
+  } else if (al_truthy((opts.get("verify") ?? null))) {
     return cons(
       "verify",
       "--verify cannot be combined with --no-typecheck (formal verification requires full static type checking)"
     );
-  } else if (al_truthy(opts.get("lean"))) {
+  } else if (al_truthy((opts.get("lean") ?? null))) {
     return cons(
       "lean",
       "--lean cannot be combined with --no-typecheck (formal verification/extraction requires full static type checking)"
     );
-  } else if ((!(opts.get("render") === null))) {
+  } else if ((!((opts.get("render") ?? null) === null))) {
     return cons("render", "--render cannot be combined with --no-typecheck");
-  } else if (al_truthy(opts.get("daemon-start"))) {
+  } else if (al_truthy((opts.get("daemon-start") ?? null))) {
     return cons(
       "daemon-start",
       "--daemon-start cannot be combined with --no-typecheck (pass --no-typecheck per request on --fast or --eval-fast)"
     );
-  } else if (al_truthy(opts.get("daemon-stop"))) {
+  } else if (al_truthy((opts.get("daemon-stop") ?? null))) {
     return cons("daemon-stop", "--daemon-stop cannot be combined with --no-typecheck");
-  } else if (al_truthy(opts.get("daemon-status"))) {
+  } else if (al_truthy((opts.get("daemon-status") ?? null))) {
     return cons("daemon-status", "--daemon-status cannot be combined with --no-typecheck");
-  } else if ((!(opts.get("setup-git-diff") === null))) {
+  } else if ((!((opts.get("setup-git-diff") ?? null) === null))) {
     return cons("setup-git-diff", "--setup-git-diff cannot be combined with --no-typecheck");
-  } else if (al_truthy(opts.get("reader-self-test"))) {
+  } else if (al_truthy((opts.get("reader-self-test") ?? null))) {
     return cons("cli", "--reader-self-test cannot be combined with --no-typecheck");
-  } else if (((!(opts.get("assemble") === null)) && (!al_truthy(xacHasActionAfterAssemble(opts))))) {
+  } else if (((!((opts.get("assemble") ?? null) === null)) && (!al_truthy(xacHasActionAfterAssemble(opts))))) {
     return cons("assemble", "--assemble cannot be combined with --no-typecheck");
   } else {
     return null;
@@ -1112,37 +1123,37 @@ function xacNoTypecheckConflictErr(opts) {
 /** Count how many mutually exclusive primary build output flags are set in opts. */
 /** @param {XacOpts} opts @returns {bigint} */
 function xacOutputModeCount(opts) {
-  return al_wrap((((!(opts.get("bin") === null)) ? 1n : 0n) + al_wrap((((!(opts.get("out-obj") === null)) ? 1n : 0n) + al_wrap((((!(opts.get("link-exe") === null)) ? 1n : 0n) + al_wrap((((!(opts.get("link-shared") === null)) ? 1n : 0n) + ((!(opts.get("link-staticlib") === null)) ? 1n : 0n)))))))));
+  return al_wrap((((!((opts.get("bin") ?? null) === null)) ? 1n : 0n) + al_wrap((((!((opts.get("out-obj") ?? null) === null)) ? 1n : 0n) + al_wrap((((!((opts.get("link-exe") ?? null) === null)) ? 1n : 0n) + al_wrap((((!((opts.get("link-shared") ?? null) === null)) ? 1n : 0n) + ((!((opts.get("link-staticlib") ?? null) === null)) ? 1n : 0n)))))))));
 }
 
 /** Return the first active multi-target/object/link flag name in opts, or nil if none is set. */
 /** @param {XacOpts} opts @returns {unknown} */
 function xacFirstMtFlag(opts) {
-  if ((!(opts.get("out-obj") === null))) {
+  if ((!((opts.get("out-obj") ?? null) === null))) {
     return "--out-obj";
-  } else if ((!(opts.get("link-exe") === null))) {
+  } else if ((!((opts.get("link-exe") ?? null) === null))) {
     return "--link-exe";
-  } else if ((!(opts.get("link-shared") === null))) {
+  } else if ((!((opts.get("link-shared") ?? null) === null))) {
     return "--link-shared";
-  } else if ((!(opts.get("link-staticlib") === null))) {
+  } else if ((!((opts.get("link-staticlib") ?? null) === null))) {
     return "--link-staticlib";
-  } else if (al_truthy(opts.get("lib"))) {
+  } else if (al_truthy((opts.get("lib") ?? null))) {
     return "--lib";
-  } else if ((!(opts.get("lib-prefix") === null))) {
+  } else if ((!((opts.get("lib-prefix") ?? null) === null))) {
     return "--lib-prefix";
-  } else if ((!(opts.get("emit-header") === null))) {
+  } else if ((!((opts.get("emit-header") ?? null) === null))) {
     return "--emit-header";
-  } else if ((!(opts.get("emit-modulemap") === null))) {
+  } else if ((!((opts.get("emit-modulemap") ?? null) === null))) {
     return "--emit-modulemap";
-  } else if ((!(opts.get("android-api") === null))) {
+  } else if ((!((opts.get("android-api") ?? null) === null))) {
     return "--android-api";
-  } else if ((!(opts.get("minos") === null))) {
+  } else if ((!((opts.get("minos") ?? null) === null))) {
     return "--minos";
-  } else if ((!(opts.get("sdk-version") === null))) {
+  } else if ((!((opts.get("sdk-version") ?? null) === null))) {
     return "--sdk-version";
-  } else if ((!(opts.get("link-libs-rev") === null))) {
+  } else if ((!((opts.get("link-libs-rev") ?? null) === null))) {
     return "--link-lib";
-  } else if ((!(opts.get("link-dirs-rev") === null))) {
+  } else if ((!((opts.get("link-dirs-rev") ?? null) === null))) {
     return "--link-dir";
   } else {
     return null;
@@ -1152,37 +1163,37 @@ function xacFirstMtFlag(opts) {
 /** Return the active non-compile mode flag name for conflict diagnostics, or nil. */
 /** @param {XacOpts} opts @returns {unknown} */
 function xacActiveNonCompileFlag(opts) {
-  if (al_truthy(opts.get("emit-air"))) {
+  if (al_truthy((opts.get("emit-air") ?? null))) {
     return "--emit-air";
-  } else if (al_truthy(opts.get("emit-air-l"))) {
+  } else if (al_truthy((opts.get("emit-air-l") ?? null))) {
     return "--emit-air-l";
-  } else if (al_truthy(opts.get("lean"))) {
+  } else if (al_truthy((opts.get("lean") ?? null))) {
     return "--lean";
-  } else if ((!(opts.get("render") === null))) {
+  } else if ((!((opts.get("render") ?? null) === null))) {
     return "--render";
-  } else if (al_truthy(opts.get("fmt"))) {
+  } else if (al_truthy((opts.get("fmt") ?? null))) {
     return "--fmt";
-  } else if (al_truthy(opts.get("verify"))) {
+  } else if (al_truthy((opts.get("verify") ?? null))) {
     return "--verify";
-  } else if (al_truthy(opts.get("verify-native"))) {
+  } else if (al_truthy((opts.get("verify-native") ?? null))) {
     return "--verify-native";
-  } else if (al_truthy(opts.get("expand-macros"))) {
+  } else if (al_truthy((opts.get("expand-macros") ?? null))) {
     return "--expand-macros";
-  } else if ((!(opts.get("jit-aln") === null))) {
+  } else if ((!((opts.get("jit-aln") ?? null) === null))) {
     return "--jit-aln";
-  } else if (al_truthy(opts.get("compile-daemon"))) {
+  } else if (al_truthy((opts.get("compile-daemon") ?? null))) {
     return "--compile-daemon";
-  } else if (al_truthy(opts.get("daemon-start"))) {
+  } else if (al_truthy((opts.get("daemon-start") ?? null))) {
     return "--daemon-start";
-  } else if (al_truthy(opts.get("daemon-stop"))) {
+  } else if (al_truthy((opts.get("daemon-stop") ?? null))) {
     return "--daemon-stop";
-  } else if (al_truthy(opts.get("daemon-status"))) {
+  } else if (al_truthy((opts.get("daemon-status") ?? null))) {
     return "--daemon-status";
-  } else if ((!(opts.get("eval-fast") === null))) {
+  } else if ((!((opts.get("eval-fast") ?? null) === null))) {
     return "--eval-fast";
-  } else if ((!(opts.get("setup-git-diff") === null))) {
+  } else if ((!((opts.get("setup-git-diff") ?? null) === null))) {
     return "--setup-git-diff";
-  } else if (al_truthy(opts.get("reader-self-test"))) {
+  } else if (al_truthy((opts.get("reader-self-test") ?? null))) {
     return "--reader-self-test";
   } else {
     return null;
@@ -1199,94 +1210,96 @@ function xacMtConflictErr(opts) {
   const mtFlag = xacFirstMtFlag(opts);
   const wasm = xacWasmTargetP(opts);
   const xtgt = al_or(xacAndroidTargetP(opts), () => al_or(xacWindowsTargetP(opts), () => wasm));
-  if ((al_truthy(apple) && al_truthy(opts.get("safe-jit")))) {
+  if ((al_truthy(apple) && al_truthy((opts.get("safe-jit") ?? null)))) {
     return cons("jit", ("--safe-jit is not supported on " + tgt));
-  } else if ((al_truthy(apple) && al_truthy(opts.get("sandbox")))) {
+  } else if ((al_truthy(apple) && al_truthy((opts.get("sandbox") ?? null)))) {
     return cons("jit", ("--sandbox is not supported on " + tgt));
-  } else if ((al_truthy(apple) && (!(opts.get("jit-aln") === null)))) {
+  } else if ((al_truthy(apple) && (!((opts.get("jit-aln") ?? null) === null)))) {
     return cons("jit", ("--jit-aln is not supported on " + tgt));
-  } else if ((al_truthy(xtgt) && al_truthy(opts.get("safe-jit")))) {
+  } else if ((al_truthy(xtgt) && al_truthy((opts.get("safe-jit") ?? null)))) {
     return cons("jit", ("--safe-jit is not supported on " + tgt));
-  } else if ((al_truthy(xtgt) && al_truthy(opts.get("sandbox")))) {
+  } else if ((al_truthy(xtgt) && al_truthy((opts.get("sandbox") ?? null)))) {
     return cons("jit", ("--sandbox is not supported on " + tgt));
-  } else if ((al_truthy(xtgt) && (!(opts.get("jit-aln") === null)))) {
+  } else if ((al_truthy(xtgt) && (!((opts.get("jit-aln") ?? null) === null)))) {
     return cons("jit", ("--jit-aln is not supported on " + tgt));
   } else if (((!(ncFlag === null)) && (!(mtFlag === null)))) {
     return cons("cli", (mtFlag + " cannot be combined with " + ncFlag));
-  } else if (((!al_truthy(xacElfExeTargetP(opts))) && (!(opts.get("bin") === null)))) {
+  } else if (((!al_truthy(xacElfExeTargetP(opts))) && (!((opts.get("bin") ?? null) === null)))) {
     return cons("compile", ("--out-elf is not supported on " + tgt + " (" + xacObjOnlyHint(opts) + ")"));
   } else if ((al_truthy(wasm) && (!(xacLinkMode(opts) === null)))) {
     return cons(
       "compile",
       ("--" + xacLinkMode(opts) + " is not supported on " + tgt + " (wasm32 has no native link step; the --out-obj <path.wasm> module is the final artifact)")
     );
-  } else if ((al_truthy(xtgt) && (!al_truthy(ios)) && (!(opts.get("run") === null)))) {
+  } else if ((al_truthy(xtgt) && (!al_truthy(ios)) && (!((opts.get("run") ?? null) === null)))) {
     return cons(
       "run",
       ("--run is not supported on " + tgt + " (cross-compiled artifact; run it on the target host)")
     );
-  } else if (((!(opts.get("android-api") === null)) && (!al_truthy(xacAndroidTargetP(opts))))) {
+  } else if (((!((opts.get("android-api") ?? null) === null)) && (!al_truthy(xacAndroidTargetP(opts))))) {
     return cons(
       "cli",
       ("--android-api is only supported on Android targets (aarch64-linux-android, x86-64-linux-android); got " + tgt)
     );
-  } else if (((!(opts.get("emit-modulemap") === null)) && (opts.get("emit-header") === null))) {
+  } else if (((!((opts.get("emit-modulemap") ?? null) === null)) &&
+    ((opts.get("emit-header") ?? null) === null))) {
     return cons("cli", "--emit-modulemap requires --emit-header <path>");
-  } else if ((al_truthy(ios) && (!(opts.get("link-exe") === null)))) {
+  } else if ((al_truthy(ios) && (!((opts.get("link-exe") ?? null) === null)))) {
     return cons(
       "compile",
       ("--link-exe is not supported on " + tgt + " (iOS targets are library-only; use --out-obj or --link-staticlib)")
     );
-  } else if ((al_truthy(ios) && (!(opts.get("run") === null)))) {
+  } else if ((al_truthy(ios) && (!((opts.get("run") ?? null) === null)))) {
     return cons("run", ("--run is not supported on " + tgt + " (iOS targets are library-only)"));
   } else if ((al_truthy(xacDarwinTargetP(opts)) &&
-    (!(opts.get("run") === null)) &&
+    (!((opts.get("run") ?? null) === null)) &&
     (!al_truthy(xacHostDarwinP())))) {
     return cons("run", "--run on aarch64-apple-darwin is not supported on a non-Darwin host");
-  } else if (((!(opts.get("minos") === null)) && (!al_truthy(apple)))) {
+  } else if (((!((opts.get("minos") ?? null) === null)) && (!al_truthy(apple)))) {
     return cons(
       "cli",
       ("--minos is only supported on Apple targets (aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim); got " + tgt)
     );
-  } else if (((!(opts.get("sdk-version") === null)) && (!al_truthy(apple)))) {
+  } else if (((!((opts.get("sdk-version") ?? null) === null)) && (!al_truthy(apple)))) {
     return cons(
       "cli",
       ("--sdk-version is only supported on Apple targets (aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim); got " + tgt)
     );
-  } else if (((!(opts.get("out-obj") === null)) && (!(opts.get("bin") === null)))) {
+  } else if (((!((opts.get("out-obj") ?? null) === null)) && (!((opts.get("bin") ?? null) === null)))) {
     return cons("cli", "--out-obj cannot be combined with --out-elf/--bin");
   } else if ((xacOutputModeCount(opts) > 1n)) {
     return cons(
       "cli",
       "--out-elf/--bin, --out-obj, --link-exe, --link-shared, and --link-staticlib are mutually exclusive"
     );
-  } else if ((al_truthy(opts.get("lib")) && (!(opts.get("bin") === null)))) {
+  } else if ((al_truthy((opts.get("lib") ?? null)) && (!((opts.get("bin") ?? null) === null)))) {
     return cons(
       "cli",
       "--lib cannot be combined with --out-elf (use --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>)"
     );
-  } else if ((al_truthy(opts.get("lib")) && (!(opts.get("link-exe") === null)))) {
+  } else if ((al_truthy((opts.get("lib") ?? null)) && (!((opts.get("link-exe") ?? null) === null)))) {
     return cons(
       "cli",
       "--lib cannot be combined with --link-exe (use --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>)"
     );
-  } else if ((al_truthy(opts.get("lib")) && (!al_truthy(xacObjModeP(opts))))) {
+  } else if ((al_truthy((opts.get("lib") ?? null)) && (!al_truthy(xacObjModeP(opts))))) {
     return cons("cli", "--lib requires --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>");
-  } else if (((!(opts.get("lib-prefix") === null)) && (!al_truthy(xacEffectiveLibP(opts))))) {
+  } else if (((!((opts.get("lib-prefix") ?? null) === null)) && (!al_truthy(xacEffectiveLibP(opts))))) {
     return cons("cli", "--lib-prefix requires --lib (or --link-shared/--link-staticlib, or an iOS target)");
-  } else if (((!(opts.get("emit-header") === null)) && (!al_truthy(xacObjModeP(opts))))) {
+  } else if (((!((opts.get("emit-header") ?? null) === null)) && (!al_truthy(xacObjModeP(opts))))) {
     return cons("cli", "--emit-header requires --out-obj, --link-exe, --link-shared, or --link-staticlib");
-  } else if ((((!(opts.get("link-libs-rev") === null)) || (!(opts.get("link-dirs-rev") === null))) &&
-    (opts.get("link-exe") === null) &&
-    (opts.get("link-shared") === null))) {
+  } else if ((((!((opts.get("link-libs-rev") ?? null) === null)) ||
+      (!((opts.get("link-dirs-rev") ?? null) === null))) &&
+    ((opts.get("link-exe") ?? null) === null) &&
+    ((opts.get("link-shared") ?? null) === null))) {
     return cons("cli", "--link-lib and --link-dir require --link-exe or --link-shared");
-  } else if (((!(opts.get("run") === null)) &&
-    ((!(opts.get("out-obj") === null)) ||
-      (!(opts.get("link-shared") === null)) ||
-      (!(opts.get("link-staticlib") === null)) ||
-      al_truthy(opts.get("lib"))))) {
+  } else if (((!((opts.get("run") ?? null) === null)) &&
+    ((!((opts.get("out-obj") ?? null) === null)) ||
+      (!((opts.get("link-shared") ?? null) === null)) ||
+      (!((opts.get("link-staticlib") ?? null) === null)) ||
+      al_truthy((opts.get("lib") ?? null))))) {
     return cons("cli", "--run cannot be combined with --out-obj, --lib, --link-shared, or --link-staticlib");
-  } else if ((((!(opts.get("xao-cache") === null)) || al_truthy(opts.get("auto-xao"))) &&
+  } else if ((((!((opts.get("xao-cache") ?? null) === null)) || al_truthy((opts.get("auto-xao") ?? null))) &&
     (al_truthy(xacObjModeP(opts)) || (!al_truthy(xacElfExeTargetP(opts)))))) {
     return cons(
       "compile",
@@ -1295,7 +1308,7 @@ function xacMtConflictErr(opts) {
   } else if (((!al_truthy(xacElfExeTargetP(opts))) &&
     (ncFlag === null) &&
     (!al_truthy(xacObjModeP(opts))) &&
-    ((!(opts.get("file") === null)) || (!(opts.get("manifest") === null))))) {
+    ((!((opts.get("file") ?? null) === null)) || (!((opts.get("manifest") ?? null) === null))))) {
     return cons("compile", ("--out-elf is not supported on " + tgt + " (" + xacObjOnlyHint(opts) + ")"));
   } else {
     return null;
@@ -1326,41 +1339,42 @@ function xaCliMain() {
   } else {
     return xacLetOkWith(
       e((al_truthy(xacListContainsP(args, "--json")) ? xacEmitJsonErr("cli", e, 1n, t0) : xacErr(e))),
-      (opts00(xacHostDarwinResult(xacParseArgsLoop(args, xacDefaultOpts()))))(_args(xacValidateArgs(opts00.get("args")))),
+      (opts00(xacHostDarwinResult(xacParseArgsLoop(args, xacDefaultOpts()))))(_args(xacValidateArgs((opts00.get("args") ?? null)))),
       (() => {
-        const lseEnv = ((opts00.get("a64-lse") === null) ? xacGetenv("ALIEN_A64_LSE") : null);
+        const lseEnv = (((opts00.get("a64-lse") ?? null) === null) ? xacGetenv("ALIEN_A64_LSE") : null);
         const opts0 = (al_equal(lseEnv, "1") ? mapPut(opts00, "a64-lse", "on") : (al_equal(lseEnv, "0") ? mapPut(opts00, "a64-lse", "off") : opts00));
         const sourceOutputErr = xacSourceOutputConflictErr(opts0);
-        const preErr = (al_truthy(opts0.get("help")) ? null : ((al_truthy(opts0.get("strict-types")) && al_truthy(opts0.get("no-typecheck"))) ? cons("cli", "--strict-types cannot be combined with --no-typecheck") : (al_truthy(sourceOutputErr) ? cons("cli", sourceOutputErr) : ((al_truthy(opts0.get("native")) &&
-          (opts0.get("verify") === null) &&
-          (opts0.get("verify-native") === null)) ? cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") : ((al_truthy(opts0.get("verify-native")) ||
-          (al_truthy(opts0.get("verify")) && al_truthy(opts0.get("native")))) ? (() => {
+        const preErr = (al_truthy((opts0.get("help") ?? null)) ? null : ((al_truthy((opts0.get("strict-types") ?? null)) &&
+          al_truthy((opts0.get("no-typecheck") ?? null))) ? cons("cli", "--strict-types cannot be combined with --no-typecheck") : (al_truthy(sourceOutputErr) ? cons("cli", sourceOutputErr) : ((al_truthy((opts0.get("native") ?? null)) &&
+          ((opts0.get("verify") ?? null) === null) &&
+          ((opts0.get("verify-native") ?? null) === null)) ? cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") : ((al_truthy((opts0.get("verify-native") ?? null)) ||
+          (al_truthy((opts0.get("verify") ?? null)) && al_truthy((opts0.get("native") ?? null)))) ? (() => {
           const ce = xacVerifyNativeConflictErr(opts0);
           if ((ce === null)) {
             return null;
           } else {
             return cons("verify-native", ce);
           }
-        })() : ((!(xacStrictTypesConflictErr(opts0) === null)) ? xacStrictTypesConflictErr(opts0) : ((!(xacAcrConflictErr(opts0) === null)) ? xacAcrConflictErr(opts0) : ((!(xacDebugInfoModeErr(opts0) === null)) ? xacDebugInfoModeErr(opts0) : ((!(xacDaemonFlagsConflictErr(opts0) === null)) ? xacDaemonFlagsConflictErr(opts0) : ((!(xacNoTypecheckConflictErr(opts0) === null)) ? xacNoTypecheckConflictErr(opts0) : ((!(xacFmtOnlyOptErr(opts0) === null)) ? cons("cli", xacFmtOnlyOptErr(opts0)) : (al_truthy(opts0.get("fmt")) ? (() => {
+        })() : ((!(xacStrictTypesConflictErr(opts0) === null)) ? xacStrictTypesConflictErr(opts0) : ((!(xacAcrConflictErr(opts0) === null)) ? xacAcrConflictErr(opts0) : ((!(xacDebugInfoModeErr(opts0) === null)) ? xacDebugInfoModeErr(opts0) : ((!(xacDaemonFlagsConflictErr(opts0) === null)) ? xacDaemonFlagsConflictErr(opts0) : ((!(xacNoTypecheckConflictErr(opts0) === null)) ? xacNoTypecheckConflictErr(opts0) : ((!(xacFmtOnlyOptErr(opts0) === null)) ? cons("cli", xacFmtOnlyOptErr(opts0)) : (al_truthy((opts0.get("fmt") ?? null)) ? (() => {
           const ce = xacFmtConflictErr(opts0);
           if ((ce === null)) {
             return null;
           } else {
             return cons("fmt", ce);
           }
-        })() : (al_truthy(opts0.get("expand-macros")) ? (() => {
+        })() : (al_truthy((opts0.get("expand-macros") ?? null)) ? (() => {
           const ce = xacExpandMacrosConflictErr(opts0);
           if ((ce === null)) {
             return null;
           } else {
             return cons("expand-macros", ce);
           }
-        })() : ((al_truthy(opts0.get("emit-air")) || al_truthy(opts0.get("emit-air-l"))) ? (() => {
+        })() : ((al_truthy((opts0.get("emit-air") ?? null)) || al_truthy((opts0.get("emit-air-l") ?? null))) ? (() => {
           const ce = xacEmitAirConflictErr(opts0);
           if ((ce === null)) {
             return null;
           } else {
-            return cons((al_truthy(opts0.get("emit-air-l")) ? "emit-air-l" : "emit-air"), ce);
+            return cons((al_truthy((opts0.get("emit-air-l") ?? null)) ? "emit-air-l" : "emit-air"), ce);
           }
         })() : ((!(xacMtConflictErr(opts0) === null)) ? xacMtConflictErr(opts0) : null)))))))))))))));
         if ((!(preErr === null))) {
@@ -1368,7 +1382,7 @@ function xaCliMain() {
         } else {
           const mres = xacMatKeys(
             (
-              al_truthy(opts0.get("fmt-in-place"))
+              al_truthy((opts0.get("fmt-in-place") ?? null))
                 ? ["file-arg", "aln-file-arg", "jit-aln"]
                 : ["file", "file-arg", "aln-file-arg", "jit-aln"]
             ),

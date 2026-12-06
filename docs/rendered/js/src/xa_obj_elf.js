@@ -275,7 +275,7 @@ function xaObjLblName(lbl) {
 
 /** Return the section offset recorded for lbl in a label map whose values are offsets or (offset . extra) pairs. */
 function xaObjLblOff(m, lbl) {
-  const info = m.get(lbl);
+  const info = (m.get(lbl) ?? null);
   if (pairp(info)) {
     return head(info);
   } else {
@@ -630,7 +630,7 @@ function xaObjElfCheckExts(exts, gseen) {
 /** Intern a symbol name into the .strtab builder state (off-map . (next-off . rev-bytes)). */
 function xaObjElfStrtabAdd(s, st) {
   const om = head(st);
-  const hit = om.get(s);
+  const hit = (om.get(s) ?? null);
   if ((!(hit === null))) {
     return cons(hit, st);
   } else {
@@ -646,7 +646,7 @@ function xaObjElfStrtabAdd(s, st) {
 /** Intern a symbol name into the chunked .strtab state (off-map next-off blk nblk done). */
 function xaObjElfStrtabAddBlk(s, st) {
   const om = nth(0n, st);
-  const hit = om.get(s);
+  const hit = (om.get(s) ?? null);
   if ((!(hit === null))) {
     return cons(hit, st);
   } else {
@@ -801,7 +801,7 @@ function xaObjElfChkPicAddend(a, ctx) {
 
 /** Resolve an internal relocation target symbol against local-defs, verifying existence and section match. */
 function xaObjElfResolveLocal(skind, sname, localM) {
-  const ldef = localM.get(sname);
+  const ldef = (localM.get(sname) ?? null);
   if ((ldef === null)) {
     throw new Error(("xa-obj-elf-emit: unresolved internal reloc symbol: " + sname));
   } else {
@@ -816,7 +816,7 @@ function xaObjElfResolveLocal(skind, sname, localM) {
 
 /** Resolve an external relocation symbol against the undefined symbol index map. */
 function xaObjElfResolveExt(sname, extIdxM) {
-  const idx = extIdxM.get(sname);
+  const idx = (extIdxM.get(sname) ?? null);
   if ((idx === null)) {
     throw new Error(("xa-obj-elf-emit: unresolved external symbol: " + sname));
   } else {

@@ -111,7 +111,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -132,7 +156,7 @@ func alListHeadOr(xs any, d any) any {
 	}
 }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -152,13 +176,37 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Normalize symbol/string identifier to lowercase string (nil for non-ident)
 func xavAirId(x any) any {
@@ -798,7 +846,7 @@ func xavAirCollectInstBlkRefs(insts []any, acc []struct{ Head string; Tail []any
 // Partition embedded `(blk ...)` operands in non-terminator instructions into `(catch-targets . other-targets)`.
 func xavAirPartitionInstBlkRefs(insts []any, hacc []struct{ Head string; Tail []any }, oacc []struct{ Head string; Tail []any }) struct{ Head []struct{ Head string; Tail []any }; Tail []struct{ Head string; Tail []any } } {
 	if (insts == nil) {
-		return alCons(hacc, oacc)
+		return struct{ Head []struct{ Head string; Tail []any }; Tail []struct{ Head string; Tail []any } }{Head: hacc, Tail: oacc}
 	} else {
 		ins := alHead(insts)
 		op := nth(1, ins)
@@ -821,7 +869,7 @@ func xavAirBuildCfgLoop(blks []any, b2i XaiStrIntMap, b2a XaiStrIntMap, b2h XaiB
 		bname := nth(1, blk)
 		insts := nth(3, blk)
 		term := nth(4, blk)
-		okT, ttgts, _tv, errT := xavAirTermInfo(term)
+		okT, ttgts, _, errT := xavAirTermInfo(term)
 		if (okT == nil) {
 			return nil, succsM, predsM, alCat(fnName, "/", bname, ": ", errT)
 		} else {
@@ -1109,7 +1157,7 @@ func xavAirCheckAllDom(blks []any, reach XaiIntSet, domM XaiDomMap, defBlk XaiSt
 			if (!(e1 == nil)) {
 				return e1
 			} else {
-				_ok, _tgts, tvs, _et := xavAirTermInfo(term)
+				_, _, tvs, _ := xavAirTermInfo(term)
 				e2 := xavAirCheckUsesList(tvs, bid, 1000000, domB, defBlk, defPos, fnName, bname)
 				if (!(e2 == nil)) {
 					return e2
@@ -1217,7 +1265,7 @@ func xavAirP1CheckCallArgs(vars XaiStrList, defd XaiStrSet, op string, fnName st
 // Record newly defined heap `ptr` results (excluding stack `l.alloca`) in `defd` and mark `l.alloc`/`l.alloc.fill` pointers as untagged until `l.tag`.
 func xavAirP1AddDsts(dsts XaiStrPairList, op string, defd XaiStrSet, untag XaiStrSet) struct{ Head XaiStrSet; Tail XaiStrSet } {
 	if (dsts == nil) {
-		return alCons(defd, untag)
+		return struct{ Head XaiStrSet; Tail XaiStrSet }{Head: defd, Tail: untag}
 	} else {
 		d := alHead(dsts)
 		nm := alHead(d)
@@ -1405,7 +1453,7 @@ func xavAirP1WlLoop(wl XaiIntList, blkM XaiInstMap, b2i XaiStrIntMap, fnEffMap X
 		if (okS == nil) {
 			return errS
 		} else {
-			_ok, ttgts, tvs, _et := xavAirTermInfo(term)
+			_, ttgts, tvs, _ := xavAirTermInfo(term)
 			eTv := xavAirP1CheckPoisoned(tvs, nth(1, outSt), fnName, bname)
 			tSp := xavAirTermIsSafepointP(term, fnEffMap)
 			eTc := func() any {
@@ -2214,7 +2262,7 @@ func xavAirTyName(ty any) string {
 // val for nil, t, (sym S), (str S), (data D) and string literals, and nil for non-value forms ((type T), blocks).
 func xavAirOpndTy(x any, valTy XaiStrStrMap) *string {
 	if alTruthy(xavAirVarOpndP(x)) {
-		return alMapGetOr(valTy, alStr(x), nil)
+		return alNarrow[*string](alMapGetOr(valTy, alStr(x), nil))
 	} else if ((x == nil) || alEq(x, true) || stringp(x)) {
 		return "val"
 	} else if f64p(x) {
@@ -3678,7 +3726,7 @@ func xavAirRetGuardKindP(k any) bool {
 // The value of the first `(attr KEY V)` clause as `(found-p . V)`, with V nil when the key is absent.
 func xavAirClauseAttr(cls any, key string) struct{ Head bool; Tail any } {
 	if (!pairp(cls)) {
-		return alCons(nil, nil)
+		return struct{ Head bool; Tail any }{Head: nil, Tail: nil}
 	} else if alTruthy(func() any {
 		c := alHead(cls)
 		return (pairp(c) &&
@@ -3686,7 +3734,7 @@ func xavAirClauseAttr(cls any, key string) struct{ Head bool; Tail any } {
 			pairp(alTail(c)) &&
 			alEqual(xavAirId(nth(1, c)), key))
 	}()) {
-		return alCons(true, func() any { if pairp(alTail(alTail(alHead(cls)))) { return nth(2, alHead(cls)) }; return nil }())
+		return struct{ Head bool; Tail any }{Head: true, Tail: func() any { if pairp(alTail(alTail(alHead(cls)))) { return nth(2, alHead(cls)) }; return nil }()}
 	} else {
 		return xavAirClauseAttr(alTail(cls), key)
 	}
@@ -3768,7 +3816,7 @@ func xavAirRtReturnsValP(cn *string, sigm map[string]any) bool {
 	if (cn == nil) {
 		return nil
 	} else if alHas(sigm, cn) {
-		return xavAirAllValTysP(alTail(alGet(sigm, cn)))
+		return xavAirAllValTysP(alTail(sigm[cn]))
 	} else if (alEqual(cn, "rt_call_clo") || alEqual(cn, "rt_call_clo_vec")) {
 		return true
 	} else {
@@ -3873,7 +3921,7 @@ func xavAirCheckTermTypes(term any, env []any, pfx string) *string {
 	if (!(e == nil)) {
 		return alCat(pfx, e)
 	} else {
-		ok, tgts, _vs, _e := xavAirTermInfo(term)
+		ok, tgts, _, _ := xavAirTermInfo(term)
 		if alTruthy(ok) {
 			return xavAirEdgesTypesErr(tgts, alAt(env, 3), nil, valTy, pfx)
 		} else {
@@ -4027,7 +4075,7 @@ func xavAirCollectSigs(fns []any, m map[string]any) (bool, map[string]any, *stri
 		} else if alHas(m, nm) {
 			return nil, m, alCat("duplicate AIR function '", nm, "'")
 		} else {
-			ok, ps, _e := func() any { if (nth(2, f) == nil) { return alValues(true, nil, nil) }; return xavAirParseParamsLoop(nth(2, f), nil) }()
+			ok, ps, _ := func() any { if (nth(2, f) == nil) { return alValues(true, nil, nil) }; return xavAirParseParamsLoop(nth(2, f), nil) }()
 			if (ok == nil) {
 				return xavAirCollectSigs(alTail(fns), m)
 			} else {
@@ -4168,7 +4216,7 @@ func xavAirVerifyFnForm(fform any, fnEffMap XaiStrSet, menv []any) (any, any) {
 func xavAirP1AddParamPtrsAll(ps XaiStrPairList, m XaiStrSet) XaiStrSet {
 	return xavListFold(
 		func(acc XaiStrSet, p XaiStrPair) XaiStrSet {
-			return alPut(acc, alHead(p), true)
+			return alNarrow[XaiStrSet](alPut(acc, alHead(p), true))
 		},
 		m,
 		ps,
@@ -4179,7 +4227,7 @@ func xavAirP1AddParamPtrsAll(ps XaiStrPairList, m XaiStrSet) XaiStrSet {
 func xavAirInitFpMap[K any, A any, V any](ps []struct{ Head K; Tail A }, val V, m map[K]V) map[K]V {
 	return xavListFold(
 		func(acc map[K]V, p struct{ Head K; Tail A }) map[K]V {
-			return alPut(acc, alHead(p), val)
+			return alNarrow[map[K]V](alPut(acc, alHead(p), val))
 		},
 		m,
 		ps,
@@ -4190,7 +4238,7 @@ func xavAirInitFpMap[K any, A any, V any](ps []struct{ Head K; Tail A }, val V, 
 func xavAirInitFpTy(ps XaiStrPairList, m XaiStrStrMap) XaiStrStrMap {
 	return xavListFold(
 		func(acc XaiStrStrMap, p XaiStrPair) XaiStrStrMap {
-			return alPut(acc, alHead(p), alTail(p))
+			return alNarrow[XaiStrStrMap](alPut(acc, alHead(p), alTail(p)))
 		},
 		m,
 		ps,
@@ -4260,10 +4308,10 @@ func xavAirEffRawInstSpP(form any, fnEffMap XaiStrSet) bool {
 		} else if alTruthy(xavAirOpAlwaysSpP(op)) {
 			return true
 		} else if (alEqual(op, "call") || alEqual(op, "call.u") || alEqual(op, "call.rt")) {
-			ok, ins, _e := xavAirParseInst(form)
+			ok, ins, _ := xavAirParseInst(form)
 			return (alTruthy(ok) && alTruthy(xavAirInstIsSafepointP(ins, fnEffMap)))
 		} else if (alEqual(op, "tailcall") || alEqual(op, "tailcall.u") || alEqual(op, "tailcall.rt")) {
-			ok, ins, _e := xavAirParseInst(form)
+			ok, ins, _ := xavAirParseInst(form)
 			return (alTruthy(ok) && alTruthy(xavAirTermIsSafepointP(ins, fnEffMap)))
 		} else {
 			return nil

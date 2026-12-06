@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 41 fns, 0 structs | 10 effectful]
+// [Alien pure view (rust) | 42 fns, 0 structs | 10 effectful]
 // effects: sys-exec=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -418,7 +418,10 @@ pub fn xal_run_self_test_sigs() -> Option<String> {
                         xal_st_sigs_privacy(),
                         || al_or(
                             xal_st_sigs_cache(),
-                            || al_or(xal_st_sigs_unique(), || al_or(xal_st_sigs_effects(), || xal_run_self_test_t14_tgen()))
+                            || al_or(
+                                xal_st_sigs_unique(),
+                                || al_or(xal_st_sigs_effects(), || al_or(xal_run_self_test_t14_tgen(), || xal_run_self_test_t15()))
+                            )
                         )
                     )
                 )
@@ -476,6 +479,43 @@ pub fn xal_run_self_test_xif() -> Val {
             ),
             (if (!(al_truthy(&(m1)) && al_truthy(&(m2)) && (k1 == k2) && (!(k1 == "fh1")))) { "Self-test failed: xal-iface-header-key changed on body-only edit" } else { (if ((!al_truthy(&(m3))) || (k1 == k3)) { "Self-test failed: xal-iface-header-key missed return-type change" } else { (if al_truthy(&(m4)) { "Self-test failed: xal-iface-header-key false positive on untyped file" } else { (if (!(al_truthy(&(m5)) && (k5 == "fh5"))) { "Self-test failed: xal-iface-header-key did not fail closed on defmacro" } else { (if (!(al_truthy(&(m6)) && (k6 == "fh6"))) { "Self-test failed: xal-iface-header-key did not fail closed on |...|" } else { xal_run_self_test_t7_types() }) }) }) }) })
         )
+    }
+}
+
+/// Wave-T15 Feature B: signature stubs carrying record types must follow the record grammar (keyword keys, one type
+/// or `:opt` plus one type per field, no duplicate keys, `&open [r]` last, nested records too), and the
+/// `(__xa_xif_feat "t15")` marker validates and is never treated as a duplicate across units.
+pub fn xal_run_self_test_t15_records() -> Val {
+    if (!(al_truthy(&(xal_xif_valid_stub_p(
+        "f",
+        "(def f ((c (record (:host str) (:t :opt i64) &open))) -> (record (:x result)) nil)"
+    ))))) {
+        "Self-test failed: xal-xif-valid-stub-p rejected a well-formed record stub"
+    } else if (!(al_truthy(&(xal_xif_valid_stub_p("g", "(def (g r) ((c (!record (:a (record (:b i64))) &open r))) -> i64 nil)"))))) {
+        "Self-test failed: xal-xif-valid-stub-p rejected a row-polymorphic nested record stub"
+    } else if (!(al_truthy(&(xal_xif_valid_stub_p("f", "(def f ((record i64)) -> i64 nil)"))) &&
+        al_truthy(&(xal_xif_valid_stub_p("g", "(def g (record x) -> i64 nil)"))))) {
+        "Self-test failed: xal-xif-valid-stub-p read a parameter named record as a record type"
+    } else if al_truthy(&(xal_xif_valid_stub_p("f", "(def f ((c (record (:a i64) &open t))) -> i64 nil)"))) {
+        "Self-test failed: xal-xif-valid-stub-p accepted t as a row variable"
+    } else if al_truthy(&(xal_xif_valid_stub_p("f", "(def f ((c (record (:k)))) -> i64 nil)"))) {
+        "Self-test failed: xal-xif-valid-stub-p accepted the malformed record field (:k)"
+    } else if al_truthy(&(xal_xif_valid_stub_p("f", "(def f ((c (record (:k i64) (:k str)))) -> i64 nil)"))) {
+        "Self-test failed: xal-xif-valid-stub-p accepted a duplicate record key"
+    } else if al_truthy(&(xal_xif_valid_stub_p("f", "(def f ((c (record &open (:k i64)))) -> i64 nil)"))) {
+        "Self-test failed: xal-xif-valid-stub-p accepted a misplaced &open"
+    } else if al_truthy(&(xal_xif_valid_stub_p("f", "(def f ((c (record (k i64)))) -> i64 nil)"))) {
+        "Self-test failed: xal-xif-valid-stub-p accepted a non-keyword record key"
+    } else if al_truthy(&(xal_xif_valid_stub_p("f", "(def f ((c (list (record (:a (record (:b :maybe i64))))))) -> i64 nil)"))) {
+        "Self-test failed: xal-xif-valid-stub-p accepted a malformed nested record"
+    } else if (!(al_truthy(&(xal_xif_valid_meta_p("(__xa_xif_feat \"t15\")"))))) {
+        "Self-test failed: xal-xif-valid-meta-p rejected the t15 feature marker"
+    } else if al_truthy(&(xal_xif_valid_meta_p("(__xa_xif_feat \"t99\")"))) {
+        "Self-test failed: xal-xif-valid-meta-p accepted an unknown feature marker"
+    } else if (!(xal_xif_meta_dup_key("(__xa_xif_feat \"t15\")")).is_none()) {
+        "Self-test failed: the t15 feature marker got a duplicate-detection key"
+    } else {
+        None
     }
 }
 
@@ -543,7 +583,7 @@ pub fn xal_run_self_test_t7_types() -> Val {
                 kt2(mt2)(xal_iface_header_key(src_t7b, "t2")),
                 kt3(mt3)(xal_iface_header_key(src_t7c, "t3"))
             ),
-            (if (!(al_truthy(&(me1)) && al_truthy(&(me2)) && (ke1 == ke2) && (!(ke1 == "e1")))) { "Self-test failed: xal-iface-header-key failed on effect-poly body-only edit" } else { (if ((!al_truthy(&(me3))) || (ke1 == ke3)) { "Self-test failed: xal-iface-header-key missed !e -> (!io !e) cap change" } else { (if ((!al_truthy(&(me4))) || (ke1 == ke4)) { "Self-test failed: xal-iface-header-key missed fn effect param change" } else { (if ((!al_truthy(&(mc1))) || (!al_truthy(&(mc2))) || (kc1 == kc2)) { "Self-test failed: xal-iface-header-key missed !io -> !net cap change" } else { (if (!(al_truthy(&(mt1)) && al_truthy(&(mt2)) && (kt1 == kt2) && (!(kt1 == "t1")))) { "Self-test failed: xal-iface-header-key changed on (?/tuple/future) body-only edit" } else { (if ((!al_truthy(&(mt3))) || (kt1 == kt3)) { "Self-test failed: xal-iface-header-key missed (? i64) -> (? str) change" } else { xal_run_self_test_t7_multi_unit_eff() }) }) }) }) }) })
+            (if (!(al_truthy(&(me1)) && al_truthy(&(me2)) && (ke1 == ke2) && (!(ke1 == "e1")))) { "Self-test failed: xal-iface-header-key failed on effect-poly body-only edit" } else { (if ((!al_truthy(&(me3))) || (ke1 == ke3)) { "Self-test failed: xal-iface-header-key missed !e -> (!io !e) cap change" } else { (if ((!al_truthy(&(me4))) || (ke1 == ke4)) { "Self-test failed: xal-iface-header-key missed fn effect param change" } else { (if ((!al_truthy(&(mc1))) || (!al_truthy(&(mc2))) || (kc1 == kc2)) { "Self-test failed: xal-iface-header-key missed !io -> !net cap change" } else { (if (!(al_truthy(&(mt1)) && al_truthy(&(mt2)) && (kt1 == kt2) && (!(kt1 == "t1")))) { "Self-test failed: xal-iface-header-key changed on (?/tuple/future) body-only edit" } else { (if ((!al_truthy(&(mt3))) || (kt1 == kt3)) { "Self-test failed: xal-iface-header-key missed (? i64) -> (? str) change" } else { al_or(xal_run_self_test_t15_records(), || xal_run_self_test_t7_multi_unit_eff()) }) }) }) }) }) })
         )
     }
 }
@@ -1636,10 +1676,16 @@ pub fn xal_run_self_test_t14_tgen() -> Option<String> {
         "(__XA_TGEN_RETRY)"
     ];
     let inst = "xfn:m/sort__xat_i64";
-    let o1 = xal_st_dup_obj("o11111111_", vec![inst, "xfn:m/a"], map_put(HashMap::new(), "m/sort__xat_i64", 1));
-    let o2 = xal_st_dup_obj("o22222222_", vec![inst, "xfn:m/b"], map_put(HashMap::new(), "m/sort__xat_i64", 1));
+    let gid = map_put(map_put(HashMap::new(), "m/sort__xat_i64", 1), "__xat_gid:m/sort__xat_i64", 77);
+    let o1 = xal_st_dup_obj("o11111111_", vec![inst, "xfn:m/a"], gid);
+    let o2 = xal_st_dup_obj("o22222222_", vec![inst, "xfn:m/b"], gid);
     let o3 = xal_st_dup_obj("o33333333_", vec![inst], HashMap::new());
     let o4 = xal_st_dup_obj("o44444444_", vec!["xfn:m/a"], HashMap::new());
+    let o5 = xal_st_dup_obj("o55555555_", vec![inst], map_put(gid, "__xat_gid:m/sort__xat_i64", 78));
+    let o6 = xal_st_dup_obj("o66666666_", vec![inst], map_put(HashMap::new(), "m/sort__xat_i64", 1));
+    let clo = "xclo:m/sort__xat_str";
+    let o7 = xal_st_dup_obj("o77777777_", vec![clo], map_put(HashMap::new(), "__xat_gid:m/sort__xat_str", 5));
+    let o8 = xal_st_dup_obj("o88888888_", vec![clo], map_put(HashMap::new(), "__xat_gid:m/sort__xat_str", 6));
     if (!(al_truthy(&(xal_xif_valid_meta_p(rec_ok))) &&
         al_truthy(&(xal_xif_valid_meta_p(rec_caps))) &&
         al_truthy(&(xal_xif_valid_meta_p(none_ok))) &&
@@ -1655,6 +1701,12 @@ pub fn xal_run_self_test_t14_tgen() -> Option<String> {
         "Self-test failed: template instances with different exports were folded"
     } else if (!(al_truthy(&(xal_st_has_p(xal_check_dup_syms(vec![cons(0, o1), cons(1, o4)]), "is defined by both units"))))) {
         "Self-test failed: an ordinary symbol defined by two units was accepted"
+    } else if (!(al_truthy(&(xal_st_has_p(xal_check_dup_syms(vec![cons(0, o1), cons(1, o5)]), "differs between"))))) {
+        "Self-test failed: generated instances with different body identities were folded (t15c_comdat_assoc_mismatch_rej)"
+    } else if (!(al_truthy(&(xal_st_has_p(xal_check_dup_syms(vec![cons(0, o1), cons(1, o6)]), "differs between"))))) {
+        "Self-test failed: a generated instance without a body identity was folded"
+    } else if (!(al_truthy(&(xal_st_has_p(xal_check_dup_syms(vec![cons(0, o7), cons(1, o8)]), "differs between"))))) {
+        "Self-test failed: generated closures with different body identities were folded (t15c_comdat_closure_mismatch_rej)"
     } else if (!(al_truthy(&(xal_comdat_sym_p(inst))) &&
         al_truthy(&(xal_comdat_sym_p("xclo:m/sort__xat_str"))) &&
         (!al_truthy(&(xal_comdat_sym_p("xfn:m/sort")))) &&

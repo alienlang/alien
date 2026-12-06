@@ -1229,11 +1229,11 @@ def acr_quic_wire__ranges_descending(rs: list[tuple[int, int]]) -> bool:
 # ranges-descending step: prev is the range before rs.
 # local
 def acr_quic_wire__ranges_desc_loop(rs: list[tuple[int, int]], prev: tuple[int, int]) -> bool:
-    if (tail(prev) > head(prev)):
+    if (prev[1] > prev[0]):
         return None
     elif (rs is None):
         return True
-    elif (head(head(rs)) >= tail(prev)):
+    elif (head(rs)[0] >= prev[1]):
         return None
     else:
         return acr_quic_wire__ranges_desc_loop(tail(rs), head(rs))

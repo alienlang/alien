@@ -1,4 +1,6 @@
-// [Alien pure view (rust) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 152 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1436,6 +1438,12 @@ pub fn xao_collect_top_shadow(forms: Vec<Val>, acc: XaoUniqShadowSet) -> XaoUniq
             let hd = head(f);
             if (al_truthy(&(xao_defun_head_p(hd))) && al_truthy(&(xao_fn_hdr_valid_p(head(tail(f)))))) {
                 xao_collect_top_shadow(tail(forms), xao_put_sym_both(acc, xao_fn_hdr_name(head(tail(f)))))
+            } else if (al_truthy(&(xao_defun_head_p(hd))) &&
+                pairp(head(tail(f))) &&
+                al_truthy(&(xao_non_nil_sym_p(head(head(tail(f))))))) {
+                xao_collect_top_shadow(tail(forms), xao_put_sym_both(acc, head(head(tail(f)))))
+            } else if (al_truthy(&(xao_defun_head_p(hd))) && al_truthy(&(xao_non_nil_sym_p(head(tail(f)))))) {
+                xao_collect_top_shadow(tail(forms), xao_put_sym_both(acc, head(tail(f))))
             } else if (al_eq(hd, sym("defvar")) && symbolp(head(tail(f)))) {
                 xao_collect_top_shadow(tail(forms), xao_put_sym_both(acc, head(tail(f))))
             } else if (al_eq(hd, sym("defstruct")) || al_eq(hd, sym("struct"))) {
@@ -2110,13 +2118,24 @@ pub fn xao_opt_one_defun_form_a(f: Val, laws: Val, max_iters: Val, node_cap: Val
             let setq_vars = xao_collect_setq_vars_list(body, None);
             let has_setq = (!setq_vars.is_none());
             let piv = (if al_truthy(&(has_setq)) { xao_intvars_del_mut_syms(setq_vars, piv0) } else { piv0 });
-            let (obody0, ok, chg0, body_certs0) = {
-    let root_k = xao_def_root_class(fhdr, prefix, body);
+            let lg = if ((!al_truthy(&(has_setq))) && al_truthy(&(xao_t15_litget_on_p(require_lean_cert, bmap)))) {
+                xao_t15_litget_body(body, psh, piv, impure_fns)
+            } else {
+                cons(body, 0)
+            };
+            let lg_chg = if (tail(lg) > 0) {
+                xao_litget_verify_list(body, head(lg), psh, piv, impure_fns)
+            } else {
+                None
+            };
+            let body1 = (if al_truthy(&(lg_chg)) { head(lg) } else { body });
+            let (obody00, ok, chg00, body_certs0) = {
+    let root_k = xao_def_root_class(fhdr, prefix, body1);
     if root_k.is_none() {
-        xao_opt_expr_list(body, laws, max_iters, node_cap, impure_fns, psh, piv, has_setq, tctx, None, None, true, None)
+        xao_opt_expr_list(body1, laws, max_iters, node_cap, impure_fns, psh, piv, has_setq, tctx, None, None, true, None)
     } else {
         xao_opt_root_body(
-            head(body),
+            head(body1),
             laws,
             max_iters,
             node_cap,
@@ -2129,6 +2148,8 @@ pub fn xao_opt_one_defun_form_a(f: Val, laws: Val, max_iters: Val, node_cap: Val
         )
     }
 };
+            let chg0 = (if al_truthy(&(chg00)) { chg00 } else { lg_chg });
+            let obody0 = (if al_truthy(&(chg00)) { obody00 } else { body1 });
             let obody = (if al_truthy(&(chg0)) { xao_def_body_keep_header(prefix, body, obody0) } else { obody0 });
             let chg = (if al_truthy(&(chg0)) { (al_eq(obody, obody0) || (!(obody == body))) } else { None });
             let body_certs = (if al_eq(obody, obody0) { body_certs0 } else { (if al_eq(obody, body) { None } else { cons(None, tail(body_certs0)) }) });
@@ -2486,8 +2507,15 @@ pub fn xao_opt_program_loop(forms: Vec<Val>, laws: Val, max_iters: i64, node_cap
 }
 
 /// Optimize a whole program under an initial `top-shadow`, `mod-exps`, and pre-resolved external `mod-tdecls` table.
+/// Wave-T15: `litget` enables the literal-get law (callers pass nil under `--equiv-orig`; it never runs under
+/// `require-lean-cert` either way).
 // local
 fn xao_optimize_program_cert_with_shadow_ex_t(forms: Vec<Val>, laws: Val, max_iters: i64, node_cap: i64, require_lean_cert: bool, top_shadow: XaoShadowSet, mod_exps: XaoModExports, mod_tdecls: Val) -> Val {
+    xao_optimize_program_cert_with_shadow_ex_tl(forms, laws, max_iters, node_cap, require_lean_cert, top_shadow, mod_exps, mod_tdecls, (!al_truthy(&(require_lean_cert))))
+}
+
+/// Optimize a whole program under an initial `top-shadow`, `mod-exps`, external `mod-tdecls` and the literal-get switch.
+pub fn xao_optimize_program_cert_with_shadow_ex_tl(forms: Vec<Val>, laws: Val, max_iters: i64, node_cap: i64, require_lean_cert: bool, top_shadow: XaoShadowSet, mod_exps: XaoModExports, mod_tdecls: Val, litget: bool) -> Val {
     let orig_nodes = xao_prog_ast_size(forms);
     let ar = xao_collect_and_validate_aliases_with(
         forms,
@@ -2504,7 +2532,12 @@ fn xao_optimize_program_cert_with_shadow_ex_t(forms: Vec<Val>, laws: Val, max_it
         );
         let impure_fns = xao_find_impure_defuns_with(forms, aliases);
         let law_idx = xao_ensure_law_index(laws);
-        let bmap = xao_builtin_law_names_map();
+        let bmap0 = xao_builtin_law_names_map();
+        let bmap = if (al_truthy(&(litget)) && (!al_truthy(&(require_lean_cert)))) {
+            map_put(bmap0, xao_t15_litget_flag(), true)
+        } else {
+            bmap0
+        };
         let (oforms, cnts, crecs) = xao_opt_program_loop_ex_a(forms, law_idx, max_iters, node_cap, impure_fns, top_shadow, mod_exps, require_lean_cert, bmap, true, aliases);
         let rcnt = al_at(cnts, 1);
         let opt_nodes = (if (rcnt == 0) { orig_nodes } else { xao_prog_ast_size(oforms) });

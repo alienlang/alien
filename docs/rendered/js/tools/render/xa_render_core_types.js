@@ -391,7 +391,7 @@ function xarNpExpr(e, env, ftbl, lang) {
       return [cons(head(e), es), ((ks === null) ? null : xarListLast(ks))];
     } else if (ftbl.has(hn)) {
       const [es, ks] = xarNpList(tail(e), env, ftbl, lang, null, null);
-      const sig = ftbl.get(hn);
+      const sig = (ftbl.get(hn) ?? null);
       return [cons(head(e), xarNpCallArgs(es, ks, al_at(sig, 1n), lang, null)), al_at(sig, 0n)];
     } else if (al_truthy(xarProperListP(e))) {
       const [es, _ks] = xarNpList(tail(e), env, ftbl, lang, null, null);
@@ -534,7 +534,7 @@ function xarNumImplsLast(xs, labelOf) {
 function xarT11Prepare(forms, lang) {
   const norms = xarUserNorms(forms);
   const [ui, un] = xarNumTypeUses(forms);
-  const out = xarT11NumPass(xarT11Desugar(forms, lang), lang);
+  const out = xarT15Prepare(xarT11NumPass(xarT11Desugar(forms, lang), lang), lang);
   return [out, mapPut(mapPut(mapPut(mapPut(new Map(), "norms", norms), "ui", ui), "un", un), "helpers", xarT11HelperUses(out, new Map()))];
 }
 
@@ -576,8 +576,8 @@ function xarT11HelperStem(nm) {
 /** Record the user-name set, the AST facts and the collision-free numeric type names of one target. */
 /** @param {string} lang */
 function xarT11Stbl(stbl, info, lang) {
-  const norms = info.get("norms");
-  const s0 = mapPut(mapPut(mapPut(mapPut(((stbl === null) ? new Map() : stbl), "__user_norms", norms), "__t11_uses_int", info.get("ui")), "__t11_uses_num", info.get("un")), "__t11_helpers", info.get("helpers"));
+  const norms = (info.get("norms") ?? null);
+  const s0 = mapPut(mapPut(mapPut(mapPut(((stbl === null) ? new Map() : stbl), "__user_norms", norms), "__t11_uses_int", (info.get("ui") ?? null)), "__t11_uses_num", (info.get("un") ?? null)), "__t11_helpers", (info.get("helpers") ?? null));
   const intBase = (al_equal(lang, "rust") ? "AlienInt" : "AlInt");
   return mapPut(mapPut(s0, "__t11_int_name", xarFreshName(intBase, norms)), "__t11_num_name", xarFreshName("AlienNum", norms));
 }
@@ -585,7 +585,7 @@ function xarT11Stbl(stbl, info, lang) {
 /** Collision-free spelling of a synthesized top-level name in the target (`OrdDefaults`, `Ord_i64`). */
 /** @param {string} base @returns {string} */
 function xarT11Fresh(base, stbl) {
-  return xarFreshName(base, ((stbl === null) ? null : stbl.get("__user_norms")));
+  return xarFreshName(base, ((stbl === null) ? null : (stbl.get("__user_norms") ?? null)));
 }
 
 /** Rendered name of the exact-integer type alias in Rust, Go and C++20. */
@@ -627,9 +627,17 @@ function xarT11NumPrelude(lang, stbl) {
   const ui = (
     al_truthy(anyInt)
       ? anyInt
-      : (al_truthy(anyNum) ? anyNum : ((!(stbl === null)) ? stbl.get("__t11_uses_int") : null))
+      : (
+        al_truthy(anyNum)
+          ? anyNum
+          : ((!(stbl === null)) ? (stbl.get("__t11_uses_int") ?? null) : null)
+      )
   );
-  const un = (al_truthy(anyNum) ? anyNum : ((!(stbl === null)) ? stbl.get("__t11_uses_num") : null));
+  const un = (
+    al_truthy(anyNum)
+      ? anyNum
+      : ((!(stbl === null)) ? (stbl.get("__t11_uses_num") ?? null) : null)
+  );
   if (al_equal(lang, "rust")) {
     return xarT11RustPrelude(stbl, ui, un, anyInt, anyNum);
   } else if (al_equal(lang, "cpp")) {
@@ -751,7 +759,7 @@ function xarT11PyNumHelpers() {
 /** @returns {string} */
 function xarT11ErlNumHelpers(info) {
   if ((!(al_truthy((() => {
-    const h = info.get("helpers");
+    const h = (info.get("helpers") ?? null);
     return (al_bool(h.has("num_add")) || (al_bool(h.has("num_sub")) || al_bool(h.has("num_mul"))));
   })())))) {
     return "";
@@ -1172,7 +1180,7 @@ function xarAllTparamsHasP(nm, stbl) {
   return (
     (!(stbl === null))
       ? (() => {
-        const atp = stbl.get("__all_tparams");
+        const atp = (stbl.get("__all_tparams") ?? null);
         return (al_bool((!(atp === null))) && al_bool(atp.has(nm)));
       })()
       : null
@@ -1191,31 +1199,31 @@ function xarResolveTypeTparams(hn, stbl, modCtx) {
     if (((sl > 0n) && (al_wrap((sl + 1n)) < al_len(hn)))) {
       const pfx = al_sub(hn, 0n, sl);
       const mem = al_sub(hn, al_wrap((sl + 1n)), al_len(hn));
-      const al = ((modCtx === null) ? null : modCtx.get(("__al_" + pfx)));
+      const al = ((modCtx === null) ? null : (modCtx.get(("__al_" + pfx)) ?? null));
       const tm = ((al === null) ? pfx : al);
-      return stbl.get(("__type_tparams_" + tm + "/" + mem));
+      return (stbl.get(("__type_tparams_" + tm + "/" + mem)) ?? null);
     } else {
       const hitCm = (
         (modCtx === null)
           ? null
           : (() => {
-            const cm = modCtx.get("__curmod");
+            const cm = (modCtx.get("__curmod") ?? null);
             if ((cm === null)) {
               return null;
             } else {
-              return stbl.get(("__type_tparams_" + cm + "/" + hn));
+              return (stbl.get(("__type_tparams_" + cm + "/" + hn)) ?? null);
             }
           })()
       );
       if ((!(hitCm === null))) {
         return hitCm;
       } else {
-        const uq = ((modCtx === null) ? null : modCtx.get(("__uq_" + hn)));
-        const hitUq = ((uq === null) ? null : stbl.get(("__type_tparams_" + uq + "/" + hn)));
+        const uq = ((modCtx === null) ? null : (modCtx.get(("__uq_" + hn)) ?? null));
+        const hitUq = ((uq === null) ? null : (stbl.get(("__type_tparams_" + uq + "/" + hn)) ?? null));
         if ((!(hitUq === null))) {
           return hitUq;
         } else {
-          return stbl.get(("__type_tparams_" + hn));
+          return (stbl.get(("__type_tparams_" + hn)) ?? null);
         }
       }
     }
@@ -1234,23 +1242,23 @@ function xarHasZeroTypeInCtxP(nm, stbl, modCtx) {
     if (((sl > 0n) && (al_wrap((sl + 1n)) < al_len(nm)))) {
       const pfx = al_sub(nm, 0n, sl);
       const mem = al_sub(nm, al_wrap((sl + 1n)), al_len(nm));
-      const al = ((modCtx === null) ? null : modCtx.get(("__al_" + pfx)));
+      const al = ((modCtx === null) ? null : (modCtx.get(("__al_" + pfx)) ?? null));
       const tm = ((al === null) ? pfx : al);
       return (
         al_bool(stbl.has(("__type_" + tm + "/" + mem))) &&
-        al_bool((stbl.get(("__type_tparams_" + tm + "/" + mem)) === null))
+        al_bool(((stbl.get(("__type_tparams_" + tm + "/" + mem)) ?? null) === null))
       );
     } else {
       const hitCm = (
         (modCtx === null)
           ? null
           : (() => {
-            const cm = modCtx.get("__curmod");
+            const cm = (modCtx.get("__curmod") ?? null);
             return (
               al_bool((!(cm === null))) &&
               (
                 al_bool(stbl.has(("__type_" + cm + "/" + nm))) &&
-                al_bool((stbl.get(("__type_tparams_" + cm + "/" + nm)) === null))
+                al_bool(((stbl.get(("__type_tparams_" + cm + "/" + nm)) ?? null) === null))
               )
             );
           })()
@@ -1258,15 +1266,15 @@ function xarHasZeroTypeInCtxP(nm, stbl, modCtx) {
       if (al_truthy(hitCm)) {
         return true;
       } else {
-        const uq = ((modCtx === null) ? null : modCtx.get(("__uq_" + nm)));
+        const uq = ((modCtx === null) ? null : (modCtx.get(("__uq_" + nm)) ?? null));
         if (((!(uq === null)) &&
           stbl.has(("__type_" + uq + "/" + nm)) &&
-          (stbl.get(("__type_tparams_" + uq + "/" + nm)) === null))) {
+          ((stbl.get(("__type_tparams_" + uq + "/" + nm)) ?? null) === null))) {
           return true;
         } else {
           return (
             (al_bool(stbl.has(nm)) || al_bool(stbl.has(("__type_" + nm)))) &&
-            al_bool((stbl.get(("__type_tparams_" + nm)) === null))
+            al_bool(((stbl.get(("__type_tparams_" + nm)) ?? null) === null))
           );
         }
       }
@@ -1293,7 +1301,9 @@ function xarIsTypeExprListCtxP(xs, stbl, tpset, modCtx) {
  * compound, or user type).
  */
 function xarIsTypeExprCtxP(ty, stbl, tpset, modCtx) {
-  if (al_truthy(xarT12SymLitP(ty))) {
+  if ((al_truthy(xarT15RecordP(ty)) || al_truthy(xarT15ProjectionTrait(ty, stbl)))) {
+    return true;
+  } else if (al_truthy(xarT12SymLitP(ty))) {
     return true;
   } else if (al_truthy(xarT12RefineP(ty, stbl, modCtx))) {
     return true;
@@ -1595,21 +1605,21 @@ function xarTypeAliasTarget(ty, env, stbl) {
       const meml = stringDowncase(al_sub(raw, al_wrap((sl + 1n)), n));
       const al = ((env === null) ? null : xarEnvAliases(env));
       const tm = ((al === null) ? pfx : al_map_get_or(al, pfx, pfx));
-      return stbl.get(("__type_target_" + tm + "/" + meml));
+      return (stbl.get(("__type_target_" + tm + "/" + meml)) ?? null);
     } else {
       const low = stringDowncase(raw);
       const cm = ((env === null) ? null : xarEnvCurmod(env));
-      const hitCm = ((cm === null) ? null : stbl.get(("__type_target_" + cm + "/" + low)));
+      const hitCm = ((cm === null) ? null : (stbl.get(("__type_target_" + cm + "/" + low)) ?? null));
       if ((!(hitCm === null))) {
         return hitCm;
       } else {
         const uq = ((env === null) ? null : xarEnvUnqual(env));
-        const tm = ((uq === null) ? null : uq.get(low));
-        const hitUq = ((tm === null) ? null : stbl.get(("__type_target_" + tm + "/" + low)));
+        const tm = ((uq === null) ? null : (uq.get(low) ?? null));
+        const hitUq = ((tm === null) ? null : (stbl.get(("__type_target_" + tm + "/" + low)) ?? null));
         if ((!(hitUq === null))) {
           return hitUq;
         } else {
-          return stbl.get(("__type_target_" + low));
+          return (stbl.get(("__type_target_" + low)) ?? null);
         }
       }
     }
@@ -1713,7 +1723,7 @@ function xarRenderTypeSymbol(ty, lang, kw, env, stbl) {
   const rawSym = (al_truthy(isb) ? al_sub(al_str(ty), 1n, al_len(al_str(ty))) : al_str(ty));
   const effTp = xarEffTpset(null, stbl);
   if (((!(effTp === null)) && effTp.has(nm))) {
-    const hit = effTp.get(nm);
+    const hit = (effTp.get(nm) ?? null);
     if (stringp(hit)) {
       return hit;
     } else {
@@ -1964,7 +1974,11 @@ function xarRenderTypeApplication(ty, lang, kw, env, stbl) {
 /** Normalize Alien type syntax and select the shared target's atomic or applied type renderer. */
 function xarRenderTypeIn(ty0, lang, kw, env, stbl) {
   const ty = xarCanonOrNilTy(ty0);
-  if (al_truthy(xarT12SymLitP(ty))) {
+  if (al_truthy(xarT15RecordP(ty))) {
+    return xarT15RenderRecord(ty, lang, kw, env, stbl, null);
+  } else if (al_truthy(xarT15ProjectionTrait(ty, stbl))) {
+    return xarT15RenderProjection(ty, lang, kw, env, stbl);
+  } else if (al_truthy(xarT12SymLitP(ty))) {
     return xarT12SymUnionStr([xarT12SymLitName(ty)], lang);
   } else if (al_truthy(xarT12RefineP(ty, stbl, xarEnvToModCtx(env)))) {
     return xarT12RefineDecorate(
@@ -2890,7 +2904,7 @@ function xarScanDocblocks(src) {
 function xarPascalBaseFor(raw, cases) {
   const low = stringDowncase(raw);
   const orig = (() => {
-    const c = ((cases === null) ? null : cases.get(low));
+    const c = ((cases === null) ? null : (cases.get(low) ?? null));
     if ((c === null)) {
       return raw;
     } else {
@@ -2907,10 +2921,10 @@ function xarAddTparamsMap(tps, stbl) {
     return stbl;
   } else {
     const [tvars, _tpm] = xarDisambigTparams(vtps, xarKwPy(), null);
-    const old = stbl.get("__all_tparams");
+    const old = (stbl.get("__all_tparams") ?? null);
     const m0 = ((old === null) ? new Map() : old);
     const m1 = xarTparamStrsToSet(vtps, m0);
-    const oldv = stbl.get("__all_tvar_names");
+    const oldv = (stbl.get("__all_tvar_names") ?? null);
     const v0 = ((oldv === null) ? new Map() : oldv);
     const v1 = xarTparamStrsToSet(tvars, v0);
     return mapPut(mapPut(mapPut(stbl, "__all_tparams", m1), "__all_tvar_names", v1), "__has_generics", true);
@@ -2982,7 +2996,7 @@ function xarPrescanModExps(args, stbl, mlow) {
       if (al_truthy(xarStrEq2(low, "*", ":all"))) {
         return xarPrescanModExps(tail(args), mapPut(stbl, ("__mod_exp_all_" + mlow), true), mlow);
       } else {
-        const cur = stbl.get(("__mod_exps_" + mlow));
+        const cur = (stbl.get(("__mod_exps_" + mlow)) ?? null);
         const m1 = mapPut(((cur === null) ? new Map() : cur), low, true);
         return xarPrescanModExps(tail(args), mapPut(stbl, ("__mod_exps_" + mlow), m1), mlow);
       }
@@ -3000,7 +3014,7 @@ function xarModPutDef(stbl, modPfx, symLow) {
   if ((modPfx === null)) {
     return stbl;
   } else {
-    const cur = stbl.get(("__mod_defs_" + modPfx));
+    const cur = (stbl.get(("__mod_defs_" + modPfx)) ?? null);
     return mapPut(stbl, ("__mod_defs_" + modPfx), mapPut(((cur === null) ? new Map() : cur), symLow, true));
   }
 }
@@ -3041,7 +3055,7 @@ function xarPrescanDataVariants(tlow, variants, stbl, cases, modPfx) {
       const pbase = xarPascalBaseFor(vraw, cases);
       const fnames = xarFieldNamesLoop(tail(v), null);
       const tkey = ((modPfx === null) ? tlow : (modPfx + "/" + tlow));
-      const ttps = stbl.get(("__type_tparams_" + tkey));
+      const ttps = (stbl.get(("__type_tparams_" + tkey)) ?? null);
       const ttpset = ((ttps === null) ? null : xarTparamStrsToSet(ttps, new Map()));
       const ftys = xarFieldTysLoop(tail(v), ttpset, null);
       const sflags = xarDataSelfFlags(tail(v), tlow, null);
@@ -3105,7 +3119,7 @@ function xarCtxExtractPfxLoop(ks, modCtx, pfx, plen, acc) {
     const k = head(ks);
     return xarCtxExtractPfxLoop(tail(ks), modCtx, pfx, plen, (
       ((al_len(k) > plen) && al_equal(al_sub(k, 0n, plen), pfx))
-        ? mapPut(acc, al_sub(k, plen, al_len(k)), modCtx.get(k))
+        ? mapPut(acc, al_sub(k, plen, al_len(k)), (modCtx.get(k) ?? null))
         : acc
     ));
   }
@@ -3141,7 +3155,7 @@ function xarResolveTraitKeyRaw(traw, curmod, aliases, unqual, stbl) {
     return (tm + "/" + mem);
   } else {
     const low = stringDowncase(traw);
-    const uqM = ((unqual === null) ? null : unqual.get(low));
+    const uqM = ((unqual === null) ? null : (unqual.get(low) ?? null));
     if (((!(curmod === null)) && (!(stbl === null)) && stbl.has(("__trait_" + curmod + "/" + low)))) {
       return (curmod + "/" + low);
     } else if (((!(uqM === null)) && (!(stbl === null)) && stbl.has(("__trait_" + uqM + "/" + low)))) {
@@ -3181,8 +3195,8 @@ function xarResolveTraitKeyCtx(traw, modCtx, stbl) {
       return (tm + "/" + mem);
     } else {
       const low = stringDowncase(traw);
-      const cm = modCtx.get("__curmod");
-      const uqM = modCtx.get(("__uq_" + low));
+      const cm = (modCtx.get("__curmod") ?? null);
+      const uqM = (modCtx.get(("__uq_" + low)) ?? null);
       if (((!(cm === null)) && (!(stbl === null)) && stbl.has(("__trait_" + cm + "/" + low)))) {
         return (cm + "/" + low);
       } else if (((!(uqM === null)) && (!(stbl === null)) && stbl.has(("__trait_" + uqM + "/" + low)))) {
@@ -3215,20 +3229,20 @@ function xarMethodTraitIn(raw, env, stbl) {
       const mem = stringDowncase(al_sub(raw, al_wrap((sl + 1n)), n));
       const al = ((env === null) ? null : xarEnvAliases(env));
       const tm = ((al === null) ? pfx : al_map_get_or(al, pfx, pfx));
-      return [stbl.get(("__trait_of_" + tm + "/" + mem)), mem];
+      return [(stbl.get(("__trait_of_" + tm + "/" + mem)) ?? null), mem];
     } else {
       const low = stringDowncase(raw);
       const cm = ((env === null) ? null : xarEnvCurmod(env));
       const uq = ((env === null) ? null : xarEnvUnqual(env));
-      const tm = ((uq === null) ? null : uq.get(low));
-      const hitCm = ((cm === null) ? null : stbl.get(("__trait_of_" + cm + "/" + low)));
-      const hitUq = ((tm === null) ? null : stbl.get(("__trait_of_" + tm + "/" + low)));
+      const tm = ((uq === null) ? null : (uq.get(low) ?? null));
+      const hitCm = ((cm === null) ? null : (stbl.get(("__trait_of_" + cm + "/" + low)) ?? null));
+      const hitUq = ((tm === null) ? null : (stbl.get(("__trait_of_" + tm + "/" + low)) ?? null));
       if ((!(hitCm === null))) {
         return [hitCm, low];
       } else if ((!(hitUq === null))) {
         return [hitUq, low];
       } else {
-        return [stbl.get(("__trait_of_" + low)), low];
+        return [(stbl.get(("__trait_of_" + low)) ?? null), low];
       }
     }
   }
@@ -3264,7 +3278,7 @@ function xarPrescanTrait(f, stbl, cases, modPfx) {
       ? s0
       : mapPut(s0, "__synth_defs", xarRevSetAdd(syn, al_map_get_or(s0, "__synth_defs", new Map())))
   );
-  return xarPrescanTraitMethods(tkey, modPfx, xarTraitMethods(f), s1, null);
+  return xarPrescanTraitMethods(tkey, modPfx, xarTraitMethods(f), xarT15RegisterProjections(f, tkey, s1), null);
 }
 
 /** Add every string of a list to a set map, the shape `__synth_defs` keeps its names in. */
@@ -3295,7 +3309,7 @@ function xarPrescanExpandTraitExpsLoop(ks, mpfx, stbl, exps) {
   if ((ks === null)) {
     return exps;
   } else {
-    const ms = stbl.get(("__trait_methods_" + mpfx + "/" + head(ks)));
+    const ms = (stbl.get(("__trait_methods_" + mpfx + "/" + head(ks))) ?? null);
     return xarPrescanExpandTraitExpsLoop(tail(ks), mpfx, stbl, ((ms === null) ? exps : xarPutExpList(ms, exps)));
   }
 }
@@ -3303,7 +3317,7 @@ function xarPrescanExpandTraitExpsLoop(ks, mpfx, stbl, exps) {
 /** Apply trait-method export expansion to `__mod_exps_<mpfx>` after a module body finishes Pass 1. */
 /** @param {string} mpfx */
 function xarPrescanExpandTraitExps(stbl, mpfx) {
-  const exps = stbl.get(("__mod_exps_" + mpfx));
+  const exps = (stbl.get(("__mod_exps_" + mpfx)) ?? null);
   if ((exps === null)) {
     return stbl;
   } else {
@@ -3359,7 +3373,7 @@ function xarTraitFormOf(tkey, stbl) {
   if ((stbl === null)) {
     return null;
   } else {
-    return stbl.get(("__trait_" + tkey));
+    return (stbl.get(("__trait_" + tkey)) ?? null);
   }
 }
 
@@ -3429,7 +3443,7 @@ function xarMethodTrait(mkey, stbl) {
   if ((stbl === null)) {
     return null;
   } else {
-    return stbl.get(("__trait_of_" + mkey));
+    return (stbl.get(("__trait_of_" + mkey)) ?? null);
   }
 }
 
@@ -3461,7 +3475,7 @@ function xarTraitPascalIn(traw, env, stbl, kw, lang) {
   const tkey = xarResolveTraitKeyEnv(traw, env, stbl);
   const tmod = xarKeyMod(tkey);
   const tbase = xarKeyBase(tkey);
-  const hit = ((stbl === null) ? null : stbl.get(("__trait_pascal_" + tkey)));
+  const hit = ((stbl === null) ? null : (stbl.get(("__trait_pascal_" + tkey)) ?? null));
   const pbase = xarFixIdentHead(((hit === null) ? xarPascalLoop(tbase, 0n, al_len(tbase), true, null) : hit), kw);
   const cm = ((env === null) ? null : xarEnvCurmod(env));
   if (((tmod === null) && al_equal(lang, "rust") && (!(cm === null)))) {
@@ -3491,7 +3505,7 @@ function xarTraitPascalIn(traw, env, stbl, kw, lang) {
 /** @returns {string} */
 function xarTraitPascal(traw, stbl, kw) {
   const tlow = stringDowncase(traw);
-  const hit = ((stbl === null) ? null : stbl.get(("__trait_pascal_" + tlow)));
+  const hit = ((stbl === null) ? null : (stbl.get(("__trait_pascal_" + tlow)) ?? null));
   return xarFixIdentHead(((hit === null) ? xarPascalLoop(traw, 0n, al_len(traw), true, null) : hit), kw);
 }
 
@@ -3642,11 +3656,11 @@ function xarModCtxApplyImport(ctx, f, stbl) {
     } else if ((al_truthy(hasOn) && al_truthy(xarProperListP(onlys)))) {
       return xarModCtxAddOnly(c1, tm, onlys);
     } else {
-      const exps = ((stbl === null) ? null : stbl.get(("__mod_exps_" + tm)));
+      const exps = ((stbl === null) ? null : (stbl.get(("__mod_exps_" + tm)) ?? null));
       if ((!(exps === null))) {
         return xarModCtxAddAllMod(c1, tm, exps);
       } else {
-        return xarModCtxAddAllMod(c1, tm, ((stbl === null) ? null : stbl.get(("__mod_defs_" + tm))));
+        return xarModCtxAddAllMod(c1, tm, ((stbl === null) ? null : (stbl.get(("__mod_defs_" + tm)) ?? null)));
       }
     }
   }
@@ -3777,7 +3791,7 @@ function xarPrescanTopLoopMod(forms, df, st, ef, sx, jt, sp, pm, io, stbl, cases
           const allE = (al_truthy(hrp) ? cons(rpred, e0) : e0);
           const isEff = (al_truthy(hc) ? al_bool((!al_truthy(xarCapSpecPureP(cs)))) : null);
           const [nsx, njt, nsp, npm, nio] = xarPrescanExprLoop(allE, sx, jt, sp, pm, io);
-          return xarPrescanTopLoopMod(rem, al_wrap((df + 1n)), st, (al_truthy(isEff) ? al_wrap((ef + 1n)) : ef), nsx, njt, nsp, npm, nio, stbl, cases, modCtx, modPfx);
+          return xarPrescanTopLoopMod(rem, al_wrap((df + 1n)), st, (al_truthy(isEff) ? al_wrap((ef + 1n)) : ef), nsx, njt, nsp, npm, nio, xarT15RegisterRecordReturn(f, rty, stbl), cases, modCtx, modPfx);
         } else if ((al_equal(hn, "type") && pairp(tail(f)) && pairp(tail(tail(f))))) {
           return xarPrescanTopLoopMod(rem, df, st, ef, sx, jt, sp, pm, io, stbl, cases, modCtx, modPfx);
         } else if ((al_equal(hn, "defstruct") || al_equal(hn, "struct") || al_equal(hn, "data"))) {
@@ -3863,7 +3877,7 @@ function xarLambdaRestK(e) {
  */
 function xarPrescanLamvarsPut(stbl, nm, k) {
   const key = ("__lamvar_" + stringDowncase(nm));
-  const prev = stbl.get(key);
+  const prev = (stbl.get(key) ?? null);
   if ((prev === null)) {
     return mapPut(stbl, key, k);
   } else if ((prev === k)) {
@@ -3972,7 +3986,7 @@ function xarLamvarCallK(callee, stbl) {
   } else if (((stbl === null) || (callee === null) || (!symbolp(callee)))) {
     return -1n;
   } else {
-    const hit = stbl.get(("__lamvar_" + stringDowncase(al_str(callee))));
+    const hit = (stbl.get(("__lamvar_" + stringDowncase(al_str(callee)))) ?? null);
     if ((hit === null)) {
       return -1n;
     } else {
@@ -4190,7 +4204,7 @@ function xarRenderBanner(stats, lang) {
   const pyGen = (
     (al_equal(lang, "py") && al_truthy(hasGen))
       ? (() => {
-        const atv = stbl.get("__all_tvar_names");
+        const atv = (stbl.get("__all_tvar_names") ?? null);
         const vs = ((atv === null) ? null : mapKeys(atv));
         return (((st > 0n) ? "" : "from __future__ import annotations\n") + "from typing import Generic, TypeVar\n" + xarRenderPyTvarNames(vs, null));
       })()

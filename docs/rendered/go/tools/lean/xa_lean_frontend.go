@@ -116,13 +116,37 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -132,10 +156,32 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Alien `int` is an exact integer; this Go view spells it as 64-bit AlInt: int arithmetic is checked and
 // panics past the int64 range, and an integer literal beyond it is a compile error.
@@ -228,7 +274,7 @@ type XalPred[A any] = func(A) bool
 
 // Discards an error message and returns the empty failure sentinel (nil . nil).
 func xalFailCons(_msg any) struct{ Head bool; Tail any } {
-	return alCons(nil, nil)
+	return struct{ Head bool; Tail any }{Head: nil, Tail: nil}
 }
 
 // Packs an extraction failure message into a 3-slot result vector for callers expecting a triple.
@@ -622,7 +668,7 @@ func xalHasNonUtf8P(stk []any) bool {
 				return true
 			}
 		} else if symbolp(x) {
-			nm := symbolToString(x)
+			nm := alStr(x)
 			if alTruthy(xalUtf8ValidP(nm, 0, alLen(nm))) {
 				return xalHasNonUtf8P(rest)
 			} else {
@@ -955,12 +1001,12 @@ func xalBuiltinArityRange(op any) any {
 // Formats a compiler-compatible arity mismatch diagnostic from a builtin's (min . max) range.
 func xalArityErrorText(name string, rng struct{ Head int64; Tail int64 }, argc int64) string {
 	return alCat("Arity mismatch: ", name, " expects ", func() any {
-		if (alHead(rng) == alTail(rng)) {
-			return alCat(alStr(alHead(rng)), func() any { if (alHead(rng) == 1) { return " argument" }; return " arguments" }())
-		} else if (alTail(rng) < 0) {
-			return alCat("at least ", alStr(alHead(rng)), func() any { if (alHead(rng) == 1) { return " argument" }; return " arguments" }())
+		if (rng.Head == rng.Tail) {
+			return alCat(alStr(rng.Head), func() any { if (rng.Head == 1) { return " argument" }; return " arguments" }())
+		} else if (rng.Tail < 0) {
+			return alCat("at least ", alStr(rng.Head), func() any { if (rng.Head == 1) { return " argument" }; return " arguments" }())
 		} else {
-			return alCat(alStr(alHead(rng)), " to ", alStr(alTail(rng)), " arguments")
+			return alCat(alStr(rng.Head), " to ", alStr(rng.Tail), " arguments")
 		}
 	}(), ", got ", alStr(argc))
 }
@@ -1520,7 +1566,7 @@ func xalValidClausesP(clauses any) any {
 // Records a bindable symbol in the lexical-scope map while ignoring nil and t constants.
 func xalPureAddSym(s any, bnd XalSymSet) XalSymSet {
 	if (symbolp(s) && (!(s == nil)) && (!(alEq(s, true)))) {
-		return alPut(bnd, s, true)
+		return alNarrow[XalSymSet](alPut(bnd, s, true))
 	} else {
 		return bnd
 	}
@@ -2108,39 +2154,167 @@ func xalKnownTypeSymP(sym any) any {
 		return nil
 	} else {
 		s := xalUnbangTypeStr(sym)
-		return (alEqual(s, "i64") ||
-			alEqual(s, "int") ||
-			alEqual(s, "integer") ||
-			alEqual(s, "fixnum") ||
-			alEqual(s, "num") ||
-			alEqual(s, "number") ||
-			alEqual(s, "f64") ||
-			alEqual(s, "float") ||
-			alEqual(s, "bool") ||
-			alEqual(s, "boolean") ||
-			alEqual(s, "str") ||
-			alEqual(s, "string") ||
-			alEqual(s, "sym") ||
-			alEqual(s, "symbol") ||
-			alEqual(s, "slice") ||
-			alEqual(s, "f64-vec") ||
-			alEqual(s, "i64-vec") ||
-			alEqual(s, "f32-vec") ||
-			alEqual(s, "i32-vec") ||
-			alEqual(s, "u8-vec") ||
-			alEqual(s, "vec") ||
-			alEqual(s, "vector") ||
-			alEqual(s, "pvec") ||
-			alEqual(s, "map") ||
-			alEqual(s, "pid") ||
-			alEqual(s, "any") ||
-			alEqual(s, "val") ||
-			alEqual(s, "strbuf") ||
-			alEqual(s, "list") ||
-			alEqual(s, "pair") ||
-			alEqual(s, "fn") ||
-			alEqual(s, "function") ||
-			alEqual(s, "future"))
+		return alOr(
+			alEqual(s, "i64"),
+			func() any {
+				return alOr(
+					alEqual(s, "int"),
+					func() any {
+						return alOr(
+							alEqual(s, "integer"),
+							func() any {
+								return alOr(
+									alEqual(s, "fixnum"),
+									func() any {
+										return alOr(
+											alEqual(s, "num"),
+											func() any {
+												return alOr(
+													alEqual(s, "number"),
+													func() any {
+														return alOr(
+															alEqual(s, "f64"),
+															func() any {
+																return alOr(
+																	alEqual(s, "float"),
+																	func() any {
+																		return alOr(
+																			alEqual(s, "bool"),
+																			func() any {
+																				return alOr(
+																					alEqual(s, "boolean"),
+																					func() any {
+																						return alOr(
+																							alEqual(s, "str"),
+																							func() any {
+																								return alOr(
+																									alEqual(s, "string"),
+																									func() any {
+																										return alOr(
+																											alEqual(s, "sym"),
+																											func() any {
+																												return alOr(
+																													alEqual(s, "symbol"),
+																													func() any {
+																														return alOr(
+																															alEqual(s, "slice"),
+																															func() any {
+																																return alOr(
+																																	alEqual(s, "f64-vec"),
+																																	func() any {
+																																		return alOr(
+																																			alEqual(s, "i64-vec"),
+																																			func() any {
+																																				return alOr(
+																																					alEqual(s, "f32-vec"),
+																																					func() any {
+																																						return alOr(
+																																							alEqual(s, "i32-vec"),
+																																							func() any {
+																																								return alOr(
+																																									alEqual(s, "u8-vec"),
+																																									func() any {
+																																										return alOr(
+																																											alEqual(s, "vec"),
+																																											func() any {
+																																												return alOr(
+																																													alEqual(s, "vector"),
+																																													func() any {
+																																														return alOr(
+																																															alEqual(s, "pvec"),
+																																															func() any {
+																																																return alOr(
+																																																	alEqual(s, "map"),
+																																																	func() any {
+																																																		return alOr(
+																																																			alEqual(s, "pid"),
+																																																			func() any {
+																																																				return alOr(
+																																																					alEqual(s, "any"),
+																																																					func() any {
+																																																						return alOr(
+																																																							alEqual(s, "val"),
+																																																							func() any {
+																																																								return alOr(
+																																																									alEqual(s, "strbuf"),
+																																																									func() any {
+																																																										return alOr(
+																																																											alEqual(s, "list"),
+																																																											func() any {
+																																																												return alOr(
+																																																													alEqual(s, "pair"),
+																																																													func() any {
+																																																														return alOr(
+																																																															alEqual(s, "fn"),
+																																																															func() any {
+																																																																return alOr(
+																																																																	alEqual(s, "function"),
+																																																																	func() any {
+																																																																		return alOr(alEqual(s, "future"), func() any { return xalT15RecSymOkP(s) })
+																																																																	},
+																																																																)
+																																																															},
+																																																														)
+																																																													},
+																																																												)
+																																																											},
+																																																										)
+																																																									},
+																																																								)
+																																																							},
+																																																						)
+																																																					},
+																																																				)
+																																																			},
+																																																		)
+																																																	},
+																																																)
+																																															},
+																																														)
+																																													},
+																																												)
+																																											},
+																																										)
+																																									},
+																																								)
+																																							},
+																																						)
+																																					},
+																																				)
+																																			},
+																																		)
+																																	},
+																																)
+																															},
+																														)
+																													},
+																												)
+																											},
+																										)
+																									},
+																								)
+																							},
+																						)
+																					},
+																				)
+																			},
+																		)
+																	},
+																)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
 	}
 }
 

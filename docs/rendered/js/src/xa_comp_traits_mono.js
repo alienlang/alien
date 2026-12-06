@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 211 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 216 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -660,13 +660,76 @@ function xaTrBuiltinTy(hn, tys) {
   }
 }
 
+/** Resolves `ty` to a `(record ...)` / `(!record ...)` form, expanding top-level type aliases not shadowed by `tps`. */
+function xaTrRecTy(ty, tps, ctx) {
+  if ((ty === null)) {
+    return null;
+  } else if (al_truthy(xaRecTypeP(ty))) {
+    return ty;
+  } else if ((xaAvlGet(" ?ta", ctx) === null)) {
+    return null;
+  } else {
+    const tvs = ((tps === null) ? null : xaAvlKeysStk([tps], null));
+    const et = xaTrExpTy(ty, tvs, ctx);
+    if (al_truthy(xaRecTypeP(et))) {
+      return et;
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Keyword name `":k"` pinned by a record lookup's literal key argument or its singleton type, else nil. */
+function xaTrRecKey(arg, kt) {
+  if ((pairp(arg) &&
+    symbolp(head(arg)) &&
+    al_equal(stringDowncase(al_str(head(arg))), "quote") &&
+    pairp(tail(arg)))) {
+    return xaRecKwName(nth(1n, arg));
+  } else if ((pairp(kt) &&
+    symbolp(head(kt)) &&
+    al_equal(stringDowncase(al_str(head(kt))), "quote") &&
+    pairp(tail(kt)))) {
+    return xaRecKwName(nth(1n, kt));
+  } else {
+    return null;
+  }
+}
+
 /**
- * Result type of an ordinary call: a declared return type, a constructor, an accessor, a container element read
- * or a builtin. A plain generic's open return type (an ADT accessor's `a`) is instantiated from the argument
- * types at this call site, so reading a field of a `(Box i64)` yields `i64` and a trait method can dispatch on
- * it. `args` carries the call's own arguments, the only place a literal slot index can be read from.
+ * Field type inferred for `(get r k)` / `(map-get r k)` (`is-or` nil) or `(get-or r k d)` / `(map-get-or r k d)`
+ * (`is-or` t) when `r` has a record type (including record aliases) and `k` is a literal or singleton keyword.
  */
-function xaTrCallTy(hn0, tys, args, ctx) {
+function xaTrRecReadTy(isOr, tys, args, tps, ctx) {
+  const rty = (pairp(tys) ? xaTrRecTy(head(tys), tps, ctx) : null);
+  const k = ((rty === null) ? null : xaTrRecKey(xaNthSafe(1n, args), xaNthSafe(1n, tys)));
+  const f = ((k === null) ? null : xaRecFieldOf(xaRecPFields(xaRecParse(rty)), k));
+  if ((f === null)) {
+    return null;
+  } else {
+    const ft = xaTratFixTy(nth(2n, f), tps, ctx);
+    const req = nth(1n, f);
+    const opt = (
+      al_bool((req === null)) &&
+      (al_bool((isOr === null)) || al_bool((xaNthSafe(2n, args) === null)))
+    );
+    if ((al_truthy(opt) &&
+      ((pairp(ft) && (symbolp(head(ft)) && al_equal(stringDowncase(al_str(head(ft))), "?"))) === null))) {
+      return [sym("?"), ft];
+    } else {
+      return ft;
+    }
+  }
+}
+
+/**
+ * Result type of an ordinary call: a declared return type, a constructor, an accessor, a container element read,
+ * a structural record field read or a builtin. A plain generic's open return type (an ADT accessor's `a`) is
+ * instantiated from the argument types at this call site, so reading a field of a `(Box i64)` yields `i64` and a
+ * trait method can dispatch on it. `args` carries the call's own arguments, the only place a literal slot index
+ * or record key can be read from.
+ */
+function xaTrCallTy(hn0, tys, args, tps, ctx) {
   const hn = xaBiName(hn0);
   const fh = xaAvlGet(("f:" + hn0), ctx);
   const mk = xaAvlGet(("mk:" + hn0), ctx);
@@ -691,6 +754,10 @@ function xaTrCallTy(hn0, tys, args, ctx) {
     return xaTrCdrTy(head(tys));
   } else if ((al_truthy(xaTrElemReadHeadP(hn)) && pairp(tys))) {
     return xaTrElemReadTy(head(tys), args);
+  } else if ((al_truthy(xaStrIn(hn, "get", "map-get")) && al_equal(xaListLen(args), 2n))) {
+    return xaTrRecReadTy(null, tys, args, tps, ctx);
+  } else if ((al_truthy(xaStrIn(hn, "get-or", "map-get-or")) && al_equal(xaListLen(args), 3n))) {
+    return xaTrRecReadTy(true, tys, args, tps, ctx);
   } else {
     return xaTrBuiltinTy(hn, tys);
   }
@@ -721,10 +788,21 @@ function xaTrUnify(pat, ty, tpset, tyenv) {
     } else {
       return tyenv;
     }
+  } else if ((al_truthy(xaRecTypeP(pat)) && al_truthy(xaRecTypeP(ty)))) {
+    return xaTrUnifyPairs(xaTrmpRecPairs(pat, ty, null), tpset, tyenv);
   } else if ((pairp(pat) && pairp(ty))) {
     return xaTrUnifyL(tail(pat), tail(ty), tpset, xaTrUnify1(head(pat), head(ty), tpset, tyenv));
   } else {
     return tyenv;
+  }
+}
+
+/** Unifies label-aligned `(pattern . type)` field pairs of two record types (records are order-insensitive). */
+function xaTrUnifyPairs(prs, tpset, tyenv) {
+  if ((prs === null)) {
+    return tyenv;
+  } else {
+    return xaTrUnifyPairs(tail(prs), tpset, xaTrUnify1(head(head(prs)), tail(head(prs)), tpset, tyenv));
   }
 }
 
@@ -974,7 +1052,7 @@ function xaTrSubstParams(ps, tyenv, acc) {
     return xaTrSubstParams(tail(ps), tyenv, cons(
       (
         (pairp(p) && pairp(tail(p)))
-          ? cons(head(p), cons(xaTrSubstEnv(nth(1n, p), tyenv), tail(tail(p))))
+          ? cons(head(p), cons(xaTratSubstSub(nth(1n, p), tyenv), tail(tail(p))))
           : p
       ),
       acc
@@ -1051,11 +1129,11 @@ function xaTrSubstBinder(v, sub) {
   if (((sub === null) || (pairp(v) === null))) {
     return v;
   } else if (pairp(tail(v))) {
-    return cons(head(v), cons(xaTrSubstEnv(nth(1n, v), sub), tail(tail(v))));
+    return cons(head(v), cons(xaTratSubstSub(nth(1n, v), sub), tail(tail(v))));
   } else if ((tail(v) === null)) {
     return v;
   } else {
-    return cons(head(v), xaTrSubstEnv(tail(v), sub));
+    return cons(head(v), xaTratSubstSub(tail(v), sub));
   }
 }
 
@@ -1073,7 +1151,7 @@ function xaTrRwArgs(xs, env, tps, ctx, st, acc, tacc) {
   if ((pairp(xs) === null)) {
     return [reverse(acc), reverse(tacc), st];
   } else {
-    const r = xaTrRwExpr(head(xs), env, tps, ctx, st);
+    const r = xaTrRwExpr(head(xs), env, xaTrmpWantClear(tps), ctx, st);
     return xaTrRwArgs(tail(xs), env, tps, ctx, nth(2n, r), cons(nth(0n, r), acc), cons(nth(1n, r), tacc));
   }
 }
@@ -1083,7 +1161,7 @@ function xaTrRwBody(xs, env, tps, ctx, st, acc) {
   if ((pairp(xs) === null)) {
     return [reverse(acc), null, st];
   } else {
-    const r = xaTrRwExpr(head(xs), env, tps, ctx, st);
+    const r = xaTrRwExpr(head(xs), env, (pairp(tail(xs)) ? xaTrmpWantClear(tps) : tps), ctx, st);
     if (pairp(tail(xs))) {
       return xaTrRwBody(tail(xs), env, tps, ctx, nth(2n, r), cons(nth(0n, r), acc));
     } else {
@@ -1105,7 +1183,7 @@ function xaTrRwBnds(bnds, ienv, benv, seq, tps, ctx, st, acc) {
     const init = ((pairp(b) && pairp(tail(b))) ? nth(1n, b) : null);
     const nm = (symbolp(v) ? xaTrChkLocal(stringDowncase(al_str(v))) : ((pairp(v) && symbolp(head(v))) ? xaTrChkLocal(stringDowncase(al_str(head(v)))) : null));
     const dty = ((pairp(v) === null) ? null : (pairp(tail(v)) ? nth(1n, v) : ((tail(v) === null) ? null : tail(v))));
-    const r = xaTrRwExpr(init, ienv, tps, ctx, st);
+    const r = xaTrRwExpr(init, ienv, xaTrmpWantPut(tps, dty), ctx, st);
     const ity = ((nth(1n, r) === null) ? xaTrAdtFieldTy(init, ienv, ctx) : nth(1n, r));
     const ty = ((dty === null) ? ity : dty);
     const benv2 = ((nm === null) ? benv : xaAvlPut(nm, ty, benv));
@@ -1270,6 +1348,15 @@ function xaTrImplHit(tlow, dty, hn, ctx) {
  * receiver with no impl of its own shape goes to the parameterized impl of its constructor.
  */
 function xaTrRwMethod(hn, args, tys, tps, ctx, st) {
+  if (al_truthy(xaTrmpMpTrecP(xaTrmpTrec(tail(xaAvlGet(("m:" + hn), ctx)), ctx)))) {
+    return xaTrmpRwMethod(hn, args, tys, tps, ctx, st);
+  } else {
+    return xaTrRwMethod1(hn, args, tys, tps, ctx, st);
+  }
+}
+
+/** The Wave-T11 receiver-dispatch path of `xa-tr-rw-method`. */
+function xaTrRwMethod1(hn, args, tys, tps, ctx, st) {
   const tlow = tail(xaAvlGet(("m:" + hn), ctx));
   const trec = tail(xaAvlGet(("t:" + tlow), ctx));
   const tdisp = nth(0n, trec);
@@ -1430,28 +1517,7 @@ function xaTrChkEntail(cps, tys, tps, ctx, fname) {
  * template's type variables are shown to cover the callee's constraints; no instance is queued from there.
  */
 function xaTrRwGeneric(hn, args, tys, tps, ctx, st) {
-  const g = tail(xaAvlGet(("g:" + hn), ctx));
-  const ps = nth(2n, g);
-  const cps = nth(8n, g);
-  const tpset = nth(9n, g);
-  const _ar = (
-    al_equal(xaListLen(args), xaListLen(ps))
-      ? true
-      : (() => { throw new Error(("Type error: constrained generic " + (hn + (" expects " + (al_str(xaListLen(ps)) + " arguments"))))); })()
-  );
-  const tyenv = xaTrUnifyParams(ps, tys, tpset, null);
-  const tyargs = xaTrCpTypes(cps, tyenv, hn, null);
-  const rty = (al_truthy(nth(3n, g)) ? xaTrInstTy(nth(4n, g), tyenv, tpset) : null);
-  if (al_truthy(xaTrAbsP(tps))) {
-    const _en = xaTrChkEntail(cps, tyargs, tps, ctx, hn);
-    return [cons(stringToSymbol(xaTrChkName(hn)), args), rty, st];
-  } else {
-    const idents = xaTrCpIdents(tyargs, cps, hn, null);
-    const _im = xaTrChkImpls(cps, tyargs, ctx);
-    const spec = xaTrSpecName(hn, xaTrCpComps(tyargs, cps, hn, null));
-    const st1 = xaTrEnqueue(hn, spec, idents, tyargs, null, null, st);
-    return [cons(stringToSymbol(spec), args), rty, st1];
-  }
+  return xaTrmpRwGeneric(hn, args, tys, tps, ctx, st);
 }
 
 /** Tests whether a substituted type still mentions an unbound type parameter, making it unusable. */
@@ -1484,11 +1550,11 @@ function xaTrTyOpenLoop(stk, tpset) {
 
 /** Rewrites one call form, resolving trait methods and constrained generics by their argument types. */
 function xaTrRwCall(hn, e, env, tps, ctx, st) {
-  const r = xaTrRwArgs(tail(e), env, tps, ctx, st, null, null);
+  const r = xaTrmpRwCallArgs(hn, tail(e), env, tps, ctx, st);
   if (al_truthy(xaTrEnvHasP(hn, env))) {
     return [cons(head(e), nth(0n, r)), null, nth(2n, r)];
   } else if (al_truthy(xaSbHasP(("f:" + hn), ctx))) {
-    return [cons(head(e), nth(0n, r)), xaTrCallTy(hn, nth(1n, r), nth(0n, r), ctx), nth(2n, r)];
+    return [cons(head(e), nth(0n, r)), xaTrCallTy(hn, nth(1n, r), nth(0n, r), tps, ctx), nth(2n, r)];
   } else if (al_truthy(xaSbHasP(("m:" + hn), ctx))) {
     return xaTrRwMethod(hn, nth(0n, r), nth(1n, r), tps, ctx, nth(2n, r));
   } else if (al_truthy(xaSbHasP(("g:" + hn), ctx))) {
@@ -1496,7 +1562,7 @@ function xaTrRwCall(hn, e, env, tps, ctx, st) {
   } else if ((stringFind(hn, "__xat__chk", 0n) >= 0n)) {
     throw new Error(("Trait error: forbidden internal compiler name " + (hn + ": a template check copy is never callable")));
   } else {
-    return [cons(head(e), nth(0n, r)), xaTrCallTy(hn, nth(1n, r), nth(0n, r), ctx), nth(2n, r)];
+    return [cons(head(e), nth(0n, r)), xaTrCallTy(hn, nth(1n, r), nth(0n, r), tps, ctx), nth(2n, r)];
   }
 }
 
@@ -1508,9 +1574,9 @@ function xaTrRwLambda(hd, args, env, tps, ctx, st) {
   const lh = xaParseLambdaHdr(args);
   const sub = xaTrSubOf(tps);
   const lps = xaTrSubstPlist(nth(0n, lh), sub);
-  const lret = ((sub === null) ? nth(3n, lh) : xaTrSubstEnv(nth(3n, lh), sub));
+  const lret = ((sub === null) ? nth(3n, lh) : xaTratSubstSub(nth(3n, lh), sub));
   const benv = xaTrParamsEnv(lps, env);
-  const r = xaTrRwBody(nth(4n, lh), benv, tps, ctx, st, null);
+  const r = xaTrRwBody(nth(4n, lh), benv, xaTrmpWantPut(tps, (al_truthy(nth(2n, lh)) ? lret : null)), ctx, st, null);
   const pfx = (al_truthy(nth(2n, lh)) ? [hd, lps, sym("->"), lret] : [hd, lps]);
   return [xaAppendFast(pfx, nth(0n, r)), null, nth(2n, r)];
 }
@@ -1524,26 +1590,47 @@ function xaTrRwBind(hd, args, e, env, tps, ctx, st) {
     return [e, null, st];
   } else {
     const bnds = xaTrSubstPlist(head(args), xaTrSubOf(tps));
-    const rp = xaTrRwExpr(nth(1n, args), env, tps, ctx, st);
+    const rp = xaTrRwExpr(nth(1n, args), env, xaTrmpWantPut(tps, xaTrmpValuesWant(bnds)), ctx, st);
     const benv = (al_truthy(xaProperListP(bnds)) ? xaTrParamsEnv(bnds, env) : xaTrPatEnv([bnds], env));
     const r = xaTrRwBody(tail(tail(args)), benv, tps, ctx, nth(2n, rp), null);
     return [cons(hd, cons(bnds, cons(nth(0n, rp), nth(0n, r)))), nth(1n, r), nth(2n, r)];
   }
 }
 
-/** Rewrites `__xa_uniq`, instantiating its quoted type annotation inside a specialization. */
+/**
+ * Rewrites `__xa_uniq`, instantiating its quoted type annotation inside a specialization or normalizing any
+ * associated-type projection it carries, and failing closed if an unresolved projection remains.
+ */
 function xaTrRwUniq(hd, args, env, tps, ctx, st) {
-  const r = xaTrRwArgs(args, env, tps, ctx, st, null, null);
   const q0 = xaNthSafe(2n, args);
   const qq = (pairp(q0) && (symbolp(head(q0)) && (al_equal(al_str(head(q0)), "quote") && pairp(tail(q0)))));
   const sub = xaTrSubOf(tps);
-  const q = ((al_truthy(qq) && al_truthy(sub)) ? [sym("quote"), xaTrSubstEnv(nth(1n, q0), sub)] : q0);
-  const ra = nth(0n, r);
-  const na = (
-    (al_truthy(qq) && al_truthy(sub))
-      ? cons(head(ra), cons(nth(1n, ra), cons(q, tail(tail(tail(ra))))))
-      : ra
+  const qt = (
+    al_truthy(qq)
+      ? (al_truthy(sub) ? xaTratSubstSub(nth(1n, q0), sub) : xaTratFixTy(nth(1n, q0), tps, ctx))
+      : null
   );
+  const _up = (
+    (al_truthy(qq) && al_truthy(xaTratHasProjP(qt, ctx)))
+      ? (() => { throw new Error(("Type error: cannot resolve associated type projection " + formatSexp(qt))); })()
+      : true
+  );
+  const r = xaTrmpRwArgsW(
+    args,
+    [null, (al_truthy(qq) ? xaTratFixTy(qt, tps, ctx) : null)],
+    null,
+    null,
+    env,
+    xaTrmpWantClear(tps),
+    ctx,
+    st,
+    null,
+    null
+  );
+  const chg = (al_truthy(qq) ? (al_truthy(sub) ? sub : xaTratHasProjP(nth(1n, q0), ctx)) : null);
+  const q = (al_truthy(chg) ? [sym("quote"), qt] : q0);
+  const ra = nth(0n, r);
+  const na = (al_truthy(chg) ? cons(head(ra), cons(nth(1n, ra), cons(q, tail(tail(tail(ra)))))) : ra);
   return [cons(hd, na), (al_truthy(qq) ? nth(1n, q) : xaNthSafe(1n, nth(1n, r))), nth(2n, r)];
 }
 
@@ -1553,7 +1640,7 @@ function xaTrRwForm(hd, hn, args, e, env, tps, ctx, st) {
     return [e, (al_equal(hn, "quote") ? xaTrQuoteTy(args) : sym("vec")), st];
   } else if (al_truthy(xaStrIn(hn, "let", "let*", "par-let"))) {
     const seq = al_equal(hn, "let*");
-    const rb = xaTrRwBnds(head(args), env, env, seq, tps, ctx, st, null);
+    const rb = xaTrRwBnds(head(args), env, env, seq, xaTrmpWantClear(tps), ctx, st, null);
     const r = xaTrRwBody(tail(args), nth(1n, rb), tps, ctx, nth(2n, rb), null);
     return [cons(hd, cons(nth(0n, rb), nth(0n, r))), nth(1n, r), nth(2n, r)];
   } else if (al_equal(hn, "lambda")) {
@@ -1561,7 +1648,7 @@ function xaTrRwForm(hd, hn, args, e, env, tps, ctx, st) {
   } else if (al_truthy(xaStrIn(hn, "mv-let", "bind"))) {
     return xaTrRwBind(hd, args, e, env, tps, ctx, st);
   } else if (al_equal(hn, "if")) {
-    const r = xaTrRwArgs(args, env, tps, ctx, st, null, null);
+    const r = xaTrmpRwIfArgs(args, env, tps, ctx, st);
     return [
       cons(hd, nth(0n, r)),
       (al_equal(xaListLen(args), 3n) ? xaTrJoinTy(nth(1n, nth(1n, r)), nth(2n, nth(1n, r))) : null),
@@ -1571,11 +1658,11 @@ function xaTrRwForm(hd, hn, args, e, env, tps, ctx, st) {
     const r = xaTrRwCls(args, env, tps, ctx, st, null, null, true);
     return [cons(hd, nth(0n, r)), nth(1n, r), nth(2n, r)];
   } else if (al_equal(hn, "case")) {
-    const rk = xaTrRwExpr(head(args), env, tps, ctx, st);
+    const rk = xaTrRwExpr(head(args), env, xaTrmpWantClear(tps), ctx, st);
     const r = xaTrRwCaseCls(tail(args), xaTrCaseTagVar(head(args)), env, tps, ctx, nth(2n, rk), null);
     return [cons(hd, cons(nth(0n, rk), nth(0n, r))), null, nth(1n, r)];
   } else if (al_equal(hn, "match")) {
-    const rk = xaTrRwExpr(head(args), env, tps, ctx, st);
+    const rk = xaTrRwExpr(head(args), env, xaTrmpWantClear(tps), ctx, st);
     const r = xaTrRwMatchCls(tail(args), env, tps, ctx, nth(2n, rk), null);
     return [cons(hd, cons(nth(0n, rk), nth(0n, r))), null, nth(1n, r)];
   } else if (al_equal(hn, "recv-match")) {
@@ -1648,7 +1735,7 @@ function xaTrCnames(xs, fname, nm, acc) {
 
 /** Collects the trait-constrained type parameters of one `def` header in declaration order. */
 function xaTrHdrCparams(ps, fname, acc) {
-  if ((pairp(ps) === null)) {
+  if (((pairp(ps) === null) || al_truthy(xaTrmpKwP(head(ps))))) {
     return reverse(acc);
   } else if (pairp(head(ps))) {
     return xaTrHdrCparams(tail(ps), fname, cons(
@@ -1741,14 +1828,20 @@ function xaTrAddSig(f, ctx) {
   const cps0 = (pairp(hdr) ? xaTrHdrCparams(tail(hdr), fname, null) : null);
   const sig = xaSplitDefunSig(tail(tail(tail(f))));
   const ret = (al_truthy(nth(0n, sig)) ? nth(1n, sig) : null);
-  if (((cps0 === null) && (xaTrBimplNameP(fname) === null))) {
+  const _c = xaTrChkCparams(cps0, fname, ctx);
+  const gc = (
+    al_truthy(xaTrBimplNameP(fname))
+      ? [cps0, null, null]
+      : xaTrmpGenericCons(hdr, fname, alltp, cps0, nth(2n, f), ret, ctx)
+  );
+  const cps1 = head(gc);
+  if (((cps1 === null) && (xaTrBimplNameP(fname) === null))) {
     return xaAvlPut(
       ("f:" + fname),
       [nth(2n, f), (al_truthy(xaTrTyOpenP(ret, tpset)) ? null : ret), tpset, ret],
       ctx
     );
   } else {
-    const _c = xaTrChkCparams(cps0, fname, ctx);
     return xaAvlPut(
       ("g:" + fname),
       [
@@ -1760,10 +1853,12 @@ function xaTrAddSig(f, ctx) {
         nth(2n, sig),
         nth(3n, sig),
         nth(4n, sig),
-        xaTrCpsWithSupers(cps0, ctx, null),
+        xaTrCpsWithSupers(cps1, ctx, null),
         tpset,
         alltp,
-        eps
+        eps,
+        nth(1n, gc),
+        nth(2n, gc)
       ],
       ctx
     );
@@ -1830,7 +1925,9 @@ function xaTrMacroHit(forms, mset) {
   } else if ((pairp(head(forms)) && symbolp(head(head(forms))) && pairp(tail(head(forms))))) {
     const f = head(forms);
     const hn = stringDowncase(al_str(head(f)));
-    const hit = ((al_equal(hn, "trait") && pairp(nth(1n, f)) && symbolp(head(nth(1n, f)))) ? xaTrMacroHitMs(tail(tail(f)), stringDowncase(al_str(head(nth(1n, f)))), mset, null) : ((al_equal(hn, "__xa_trait_meta") && pairp(tail(tail(tail(tail(f))))) && stringp(nth(1n, f))) ? xaTrMacroHitMs(nth(4n, f), nth(1n, f), mset, true) : null));
+    const hit = ((al_equal(hn, "trait") && pairp(nth(1n, f)) && symbolp(head(nth(1n, f)))) ? xaTrMacroHitMs(tail(tail(f)), stringDowncase(al_str(head(nth(1n, f)))), mset, null) : ((al_truthy(xaStrIn(hn, "__xa_trait_meta", "__xa_trait_meta2")) &&
+      pairp(tail(tail(tail(tail(f))))) &&
+      stringp(nth(1n, f))) ? xaTrMacroHitMs(xaAppendFast(nth(4n, f), xaNthSafe(6n, f)), nth(1n, f), mset, true) : null));
     if ((hit === null)) {
       return xaTrMacroHit(tail(forms), mset);
     } else {
@@ -1847,7 +1944,7 @@ function xaTrMacroHitMs(ms, tlow, mset, meta) {
     return null;
   } else {
     const m = head(ms);
-    const nm = ((al_truthy(meta) && pairp(m) && stringp(head(m))) ? stringDowncase(head(m)) : (((meta === null) && pairp(m) && symbolp(head(m)) && (!(head(m) === null))) ? stringDowncase(al_str(head(m))) : null));
+    const nm = ((al_truthy(meta) && pairp(m) && stringp(head(m))) ? stringDowncase(head(m)) : (((meta === null) && al_truthy(xaTrmpAssocEntryP(m)) && pairp(tail(m)) && symbolp(nth(1n, m))) ? stringDowncase(al_str(nth(1n, m))) : (((meta === null) && pairp(m) && symbolp(head(m)) && (!(head(m) === null))) ? stringDowncase(al_str(head(m))) : null)));
     if ((al_truthy(nm) && al_truthy(xaSbHasP(nm, mset)))) {
       return cons(nm, tlow);
     } else {
@@ -1993,7 +2090,7 @@ function xaTrRwSigBody(ps, body, env, rty, rpred, tps, ctx, st) {
   const renv = xaAvlPut("result", rty, env);
   const rr = ((rpred === null) ? [null, null, nth(1n, pr)] : xaTrRwExpr(rpred, renv, tps, ctx, nth(1n, pr)));
   const cr = xaTrRwCtrs(body, env, renv, tps, ctx, nth(2n, rr), null);
-  const br = xaTrRwBody(nth(1n, cr), env, tps, ctx, nth(2n, cr), null);
+  const br = xaTrRwBody(nth(1n, cr), env, xaTrmpWantPut(tps, xaTratFixTy(rty, tps, ctx)), ctx, nth(2n, cr), null);
   return [nth(0n, pr), nth(0n, rr), xaAppendFast(nth(0n, cr), nth(0n, br)), nth(2n, br)];
 }
 
@@ -2002,7 +2099,7 @@ function xaTrRwDef(f, hi, ctx, st) {
   const ps = nth(2n, f);
   const sig = xaSplitDefunSig(tail(tail(tail(f))));
   const spl = (al_truthy(nth(0n, sig)) ? xaTrSplitRet(nth(1n, sig)) : cons(null, null));
-  const r = xaTrRwSigBody(ps, nth(4n, sig), xaTrParamsEnv(ps, null), head(spl), tail(spl), xaStrListToAvl(nth(2n, hi), null), ctx, st);
+  const r = xaTrRwSigBody(ps, nth(4n, sig), xaTrParamsEnv(ps, null), head(spl), tail(spl), xaTrmpDefTps(nth(0n, hi), xaStrListToAvl(nth(2n, hi), null), ctx), ctx, st);
   const ret = ((tail(spl) === null) ? nth(1n, sig) : [head(spl), nth(1n, r)]);
   const tail_2 = (al_truthy(nth(2n, sig)) ? cons(nth(3n, sig), nth(2n, r)) : nth(2n, r));
   const full = (al_truthy(nth(0n, sig)) ? cons(sym("->"), cons(ret, tail_2)) : tail_2);
@@ -2023,14 +2120,14 @@ function xaTrMakeSpec(it, ctx, st) {
   const g = tail(xaAvlGet(("g:" + fnlow), ctx));
   const cps = nth(8n, g);
   const benv = xaNthSafe(4n, it);
-  const tyenv = ((benv === null) ? xaTrBindCps(cps, nth(2n, it), null) : benv);
+  const tyenv = xaTrmpSpecEnv(((benv === null) ? xaTrBindCps(cps, nth(2n, it), null) : benv), ctx);
   const rest = ((benv === null) ? xaTrFreeTps(nth(10n, g), cps, null) : null);
   const hps = xaAppendFast(xaTrSyms(rest, null), xaTrEffSyms(nth(11n, g), null));
   const nps = xaTrSubstParams(nth(2n, g), tyenv, null);
   const nhdr = ((hps === null) ? stringToSymbol(nth(1n, it)) : cons(stringToSymbol(nth(1n, it)), hps));
   const spl = (al_truthy(nth(3n, g)) ? xaTrSplitRet(nth(4n, g)) : cons(null, null));
-  const rty = xaTrSubstEnv(head(spl), tyenv);
-  const r = xaTrRwSigBody(nps, nth(7n, g), xaTrParamsEnv(nps, null), rty, tail(spl), xaAvlPut(" ?sub", tyenv, xaStrListToAvl(rest, null)), ctx, [nth(0n, st), nth(1n, st), nth(3n, it)]);
+  const rty = xaTratSubstSub(head(spl), tyenv);
+  const r = xaTrRwSigBody(nps, nth(7n, g), xaTrParamsEnv(nps, null), rty, tail(spl), xaTrmpSpecTps(fnlow, g, tyenv, xaStrListToAvl(rest, null), ctx), ctx, [nth(0n, st), nth(1n, st), nth(3n, it)]);
   const ret = ((tail(spl) === null) ? rty : [rty, nth(1n, r)]);
   const tail_2 = (al_truthy(nth(5n, g)) ? cons(nth(6n, g), nth(2n, r)) : nth(2n, r));
   const full = (al_truthy(nth(3n, g)) ? cons(sym("->"), cons(ret, tail_2)) : tail_2);
@@ -2081,12 +2178,15 @@ function xaTrAbsTps(alltp, cps, acc) {
 function xaTrMakeChk(fnlow, ctx, st) {
   const g = tail(xaAvlGet(("g:" + fnlow), ctx));
   const alltp = nth(10n, g);
-  const tps = xaAvlPut(" ?abs", true, xaTrAbsTps(alltp, nth(8n, g), null));
-  const hps = xaAppendFast(xaTrSyms(alltp, null), xaTrEffSyms(nth(11n, g), null));
+  const ab = xaTrmpChkTps(fnlow, g, xaAvlPut(" ?abs", true, xaTrAbsTps(alltp, nth(8n, g), null)), ctx);
+  const tps = head(ab);
+  const hps = xaAppendFast(xaTrSyms(alltp, null), xaAppendFast(tail(ab), xaTrEffSyms(nth(11n, g), null)));
   const nhdr = cons(stringToSymbol(xaTrChkName(fnlow)), hps);
-  const spl = (al_truthy(nth(3n, g)) ? xaTrSplitRet(nth(4n, g)) : cons(null, null));
-  const r = xaTrRwSigBody(nth(2n, g), nth(7n, g), xaTrParamsEnv(nth(2n, g), null), head(spl), tail(spl), tps, ctx, st);
-  const ret = ((tail(spl) === null) ? nth(4n, g) : [head(spl), nth(1n, r)]);
+  const ps = xaTrmpFixParams(nth(2n, g), tps, ctx, null);
+  const ret0 = xaTratFixTy(nth(4n, g), tps, ctx);
+  const spl = (al_truthy(nth(3n, g)) ? xaTrSplitRet(ret0) : cons(null, null));
+  const r = xaTrRwSigBody(ps, nth(7n, g), xaTrParamsEnv(ps, null), head(spl), tail(spl), tps, ctx, st);
+  const ret = ((tail(spl) === null) ? ret0 : [head(spl), nth(1n, r)]);
   const tail_2 = (al_truthy(nth(5n, g)) ? cons(nth(6n, g), nth(2n, r)) : nth(2n, r));
   const full = (al_truthy(nth(3n, g)) ? cons(sym("->"), cons(ret, tail_2)) : tail_2);
   return [cons(sym("defun-local"), cons(nhdr, cons(nth(0n, r), full))), nth(3n, r)];
@@ -2330,6 +2430,7 @@ function xaTrPassB(forms, ctx0) {
 function xaTrPassBX(forms, extra, ctx0) {
   const ctx = xaTrCollectSigs(((extra === null) ? forms : xaAppendFast(forms, extra)), xaTrCollectDmetas(forms, ctx0));
   const _col = xaTrChkCollisions(xaAvlKeysStk([ctx], null), ctx);
+  const _atc = xaTratChkDefCollisions(xaAvlKeysStk([ctx], null), ctx);
   const r = xaTrRwTop(forms, ctx, [null, null, 0n], null);
   const d = xaTrDrain(nth(1n, r), ctx, null);
   const seen = nth(0n, tail(d));
@@ -2530,7 +2631,11 @@ function xaExpandMacrosSeededX(forms0, ifm, tgen, privmap, planP) {
 function xaExpandSeededPreB(forms0, ifm, force_2) {
   const _pre = xaModChkPrivsPre(forms0);
   const need = (al_truthy(force_2) ? force_2 : al_or(xaTrNeedsP(forms0), () => xaTrIfmNeedsP(ifm)));
-  const pa = (al_truthy(need) ? xaTrPassA(forms0, xaTrSeedCtx(ifm, null)) : null);
+  const pa = (
+    al_truthy(need)
+      ? xaTrPassA(forms0, xaTratRefinedSeedInto(forms0, xaTrSeedCtx(ifm, null)))
+      : null
+  );
   const forms = xaExpandTypeAliasesIf((al_truthy(need) ? head(pa) : forms0), ifm);
   const seed = xaMacSeedMetas(ifm, null, null);
   const alltp = (() => {
@@ -2542,7 +2647,7 @@ function xaExpandSeededPreB(forms0, ifm, force_2) {
     }
   })();
   const st1 = xaMacCollectHdrs(forms, seed, alltp);
-  const stbl = xaMacCollectBodies(forms, st1);
+  const stbl = xaTratMacAssocMap(pa, xaMacCollectBodies(forms, st1));
   return cons(xaMacExpandTopLoop(forms, stbl, cons(1n, xaMacUsedNames(forms, null)), null), pa);
 }
 

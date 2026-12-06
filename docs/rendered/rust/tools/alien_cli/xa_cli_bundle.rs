@@ -1,5 +1,7 @@
 // [Alien pure view (rust) | 159 fns, 0 structs | 57 effectful]
 // effects: sys-exec=6
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1923,7 +1925,7 @@ pub fn xac_format_bad_mod_arg(arg: Val) -> String {
 
 /// Validate one (import <sym>) form against module naming rules and self-import cycles, deduplicating seen imports.
 pub fn xac_check_import_form(form: (Val, Val), cur_mod: Val, seen_imps: XacStrset, imps_rev: XacStrlist) -> XacResult<Val> {
-    if (!pairp(tail(form))) {
+    if (!pairp(form.1)) {
         cons(None, "Security error: invalid module name: ")
     } else {
         let arg = head(tail(form));
