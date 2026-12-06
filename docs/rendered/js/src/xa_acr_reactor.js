@@ -39,7 +39,6 @@ function xaAcrReactorConcatRev(groups, acc) {
 }
 
 /** Flatten a list of Alien-S v2 form groups preserving declaration order. */
-// local
 function xaAcrReactorConcat(groups) {
   return reverse(xaAcrReactorConcatRev(groups, null));
 }

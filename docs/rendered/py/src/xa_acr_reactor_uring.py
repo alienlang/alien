@@ -3595,7 +3595,6 @@ def xa_acr_reactor_uring_entry_routines():
 # +272 spin credit, +288/+296 cancel tickets taken/drained, +304 stalled-owner mark (drained ticket + 1),
 # +312 close drain requested, +320..+376 and +4064..+4088 completion I/O (src/xa_acr_uring_pbuf.aln),
 # +384 first queue block (229 entries, ending at +4064).
-# local
 def xa_acr_reactor_uring_routines():
     return xa_acr_reactor_concat(
         [
@@ -3612,7 +3611,6 @@ def xa_acr_reactor_uring_routines():
     )
 
 # Return the close-release routines: a ring owner's multishot poll pins its socket until that owner runs the cancel.
-# local
 def xa_acr_reactor_close_routines():
     return [
         [

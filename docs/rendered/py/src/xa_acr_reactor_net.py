@@ -1195,7 +1195,6 @@ def xa_acr_reactor_unix_write_routines():
     ]
 
 # Return Alien-S v2 routines for all 8 non-blocking green-actor unix-* builtins.
-# local
 def xa_acr_reactor_unix_routines():
     return xa_acr_reactor_concat(
         [
@@ -3196,7 +3195,6 @@ def xa_acr_reactor_tcp_sendfile_routines():
     ]
 
 # Return Alien-S v2 routines for the owned TCP handle table and all 6 non-blocking IPv4 TCP primitives.
-# local
 def xa_acr_reactor_tcp_routines():
     return xa_acr_reactor_concat(
         [
@@ -4590,7 +4588,6 @@ def xa_acr_reactor_v6_udp_io_routines():
     ]
 
 # Return Alien-S v2 routines for IPv6 parsing/formatting, IPv6 TCP, and non-blocking UDP.
-# local
 def xa_acr_reactor_v6_udp_routines():
     return xa_acr_reactor_concat(
         [

@@ -79,7 +79,6 @@ func xaAcrReactorConcatRev(groups any, acc any) any {
 }
 
 // Flatten a list of Alien-S v2 form groups preserving declaration order.
-// local
 func xaAcrReactorConcat(groups any) any {
 	return reverse(xaAcrReactorConcatRev(groups, nil))
 }

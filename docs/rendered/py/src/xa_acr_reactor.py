@@ -44,7 +44,6 @@ def xa_acr_reactor_concat_rev(groups, acc):
         return xa_acr_reactor_concat_rev(tail(groups), xa_acr_reactor_rev_prepend(head(groups), acc))
 
 # Flatten a list of Alien-S v2 form groups preserving declaration order.
-# local
 def xa_acr_reactor_concat(groups):
     return reverse(xa_acr_reactor_concat_rev(groups, None))
 

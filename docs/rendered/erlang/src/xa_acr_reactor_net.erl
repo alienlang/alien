@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 18 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([]).
+-export([xa_acr_reactor_unix_routines/0, xa_acr_reactor_tcp_routines/0, xa_acr_reactor_v6_udp_routines/0]).
 
 %% Emit the nofollow lstat helper and Unix-domain listen.
 % local
@@ -798,7 +798,6 @@ xa_acr_reactor_unix_write_routines() ->
     ].
 
 %% Return Alien-S v2 routines for all 8 non-blocking green-actor unix-* builtins.
-% local
 xa_acr_reactor_unix_routines() ->
     xa_acr_reactor_concat(
         [
@@ -2168,7 +2167,6 @@ xa_acr_reactor_tcp_sendfile_routines() ->
     ].
 
 %% Return Alien-S v2 routines for the owned TCP handle table and all 6 non-blocking IPv4 TCP primitives.
-% local
 xa_acr_reactor_tcp_routines() ->
     xa_acr_reactor_concat(
         [
@@ -3005,7 +3003,6 @@ xa_acr_reactor_v6_udp_io_routines() ->
     ].
 
 %% Return Alien-S v2 routines for IPv6 parsing/formatting, IPv6 TCP, and non-blocking UDP.
-% local
 xa_acr_reactor_v6_udp_routines() ->
     xa_acr_reactor_concat(
         [

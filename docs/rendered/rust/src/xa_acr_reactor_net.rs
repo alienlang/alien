@@ -1317,8 +1317,7 @@ fn xa_acr_reactor_unix_write_routines() -> Val {
 }
 
 /// Return Alien-S v2 routines for all 8 non-blocking green-actor unix-* builtins.
-// local
-fn xa_acr_reactor_unix_routines() -> Val {
+pub fn xa_acr_reactor_unix_routines() -> Val {
     xa_acr_reactor_concat(
         vec![
             xa_acr_reactor_unix_listen_routines(),
@@ -3744,8 +3743,7 @@ fn xa_acr_reactor_tcp_sendfile_routines() -> Val {
 }
 
 /// Return Alien-S v2 routines for the owned TCP handle table and all 6 non-blocking IPv4 TCP primitives.
-// local
-fn xa_acr_reactor_tcp_routines() -> Val {
+pub fn xa_acr_reactor_tcp_routines() -> Val {
     xa_acr_reactor_concat(
         vec![
             xa_acr_reactor_tcp_table_routines(),
@@ -5422,8 +5420,7 @@ fn xa_acr_reactor_v6_udp_io_routines() -> Val {
 }
 
 /// Return Alien-S v2 routines for IPv6 parsing/formatting, IPv6 TCP, and non-blocking UDP.
-// local
-fn xa_acr_reactor_v6_udp_routines() -> Val {
+pub fn xa_acr_reactor_v6_udp_routines() -> Val {
     xa_acr_reactor_concat(
         vec![
             xa_acr_reactor_v6_parse_routines(),
