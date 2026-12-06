@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 88 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 90 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1705,11 +1705,81 @@ func xaBeA64SimdLaneLoop(opstr any, idx any, lanes any, tmp0 any, tmp1 any, tmp2
 	}
 }
 
-// Lower `v.mul` / `v.fma` on i64 lanes, which NEON lacks: operands staged in `tmp0..tmp2`, lanes multiplied (and
-// accumulated) in x16 and a saved GPR temp, the result reloaded from `tmp0`. Raises for any other element type.
+// Emit scalar emulation for one `v.cmpgt` lane of type `ety` at byte offset `off` in `tmp0`/`tmp1`.
+// local
+func xaBeA64SimdCmpgtStep(ety any, off any, tmp0 any, tmp1 any, t0 any, st any) any {
+	dA := alWrap((tmp0 + off))
+	dB := alWrap((tmp1 + off))
+	if (alEqual(ety, "f32") || alEqual(ety, "f64")) {
+		f32P := alEqual(ety, "f32")
+		fk := func() any { if alTruthy(f32P) { return alSym("s") }; return alSym("d") }()
+		fc := func() any { if alTruthy(f32P) { return alSym("fcmp-s") }; return alSym("fcmp-d") }()
+		sk := func() any { if alTruthy(f32P) { return alSym("w") }; return alSym("x") }()
+		__th_1 := st
+		__th_2 := xaBeA64EmitLoadOff(fk, 30, 29, dA, 17, __th_1)
+		__th_3 := xaBeA64EmitLoadOff(fk, 31, 29, dB, 17, __th_2)
+		__th_4 := xaBeA64Emit([]any{fc, 30, 31}, __th_3)
+		__th_5 := xaBeA64Emit([]any{alSym("csinv"), 16, 31, 31, "le"}, __th_4)
+		return xaBeA64EmitStoreOff(sk, 16, 29, dA, 17, __th_5)
+	} else {
+		lk := func() any {
+			if alEqual(ety, "i8") {
+				return alSym("sb")
+			} else if alEqual(ety, "i16") {
+				return alSym("sh")
+			} else if alEqual(ety, "i32") {
+				return alSym("sw")
+			} else {
+				return alSym("x")
+			}
+		}()
+		sk := func() any {
+			if alEqual(ety, "i8") {
+				return alSym("b")
+			} else if alEqual(ety, "i16") {
+				return alSym("h")
+			} else if alEqual(ety, "i32") {
+				return alSym("w")
+			} else {
+				return alSym("x")
+			}
+		}()
+		__th_1 := st
+		__th_2 := xaBeA64EmitLoadOff(lk, 16, 29, dA, 17, __th_1)
+		__th_3 := xaBeA64EmitLoadOff(lk, t0, 29, dB, 17, __th_2)
+		__th_4 := xaBeA64Emit([]any{alSym("cmp-r"), 16, t0}, __th_3)
+		__th_5 := xaBeA64Emit([]any{alSym("csinv"), 16, 31, 31, "le"}, __th_4)
+		return xaBeA64EmitStoreOff(sk, 16, 29, dA, 17, __th_5)
+	}
+}
+
+// Unroll scalar `v.cmpgt` emulation across lanes `0..lanes-1` of element type `ety` (width `eb`).
+// local
+func xaBeA64SimdCmpgtLoop(ety any, eb any, idx any, lanes any, tmp0 any, tmp1 any, t0 any, st any) any {
+	if (idx >= lanes) {
+		return st
+	} else {
+		return xaBeA64SimdCmpgtLoop(
+			ety,
+			eb,
+			alWrap((idx + 1)),
+			lanes,
+			tmp0,
+			tmp1,
+			t0,
+			xaBeA64SimdCmpgtStep(ety, alWrap((idx * eb)), tmp0, tmp1, t0, st),
+		)
+	}
+}
+
+// Lower `v.mul`/`v.fma` on i64 lanes and `v.cmpgt` across all lane types via staged scalar emulation
+// in `tmp0..tmp2`, keeping every emitted instruction inside the post-emission A64 mnemonic whitelist.
 func xaBeA64EmitVLaneOp(opstr any, d0Xloc any, vty any, opA any, opB any, opC any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	vi := xaBeA64VecInfo(vty)
-	chk := func() any { if alEqual(nth(0, vi), "i64") { return true }; return func() any { panic(alCat("xa_be_a64: no lane emulation for ", opstr, " on ", nth(0, vi))) }() }()
+	ety := nth(0, vi)
+	eb := nth(2, vi)
+	cmpgtP := alEqual(opstr, "v.cmpgt")
+	chk := func() any { if (alTruthy(cmpgtP) || alEqual(ety, "i64")) { return true }; return func() any { panic(alCat("xa_be_a64: no lane emulation for ", opstr, " on ", ety)) }() }()
 	tmp0 := xaBeA64FrTmp0(fr)
 	tmp1 := xaBeA64FrTmp1(fr)
 	tmp2 := xaBeA64FrTmp2(fr)
@@ -1731,12 +1801,9 @@ func xaBeA64EmitVLaneOp(opstr any, d0Xloc any, vty any, opA any, opB any, opC an
 			return xaBeA64EmitStoreOff(alSym("q"), 30, 29, tmp2, 17, __th_2)
 		}
 	}()
-	s2 := func() any {
-		__th_1 := s1
-		__th_2 := xaBeA64EmitStoreOff(alSym("x"), t0, 29, tmp3, 17, __th_1)
-		__th_3 := xaBeA64SimdLaneLoop(opstr, 0, nth(1, vi), tmp0, tmp1, tmp2, t0, __th_2)
-		return xaBeA64EmitLoadOff(alSym("x"), t0, 29, tmp3, 17, __th_3)
-	}()
+	s2a := xaBeA64EmitStoreOff(alSym("x"), t0, 29, tmp3, 17, s1)
+	s2b := func() any { if alTruthy(cmpgtP) { return xaBeA64SimdCmpgtLoop(ety, eb, 0, nth(1, vi), tmp0, tmp1, t0, s2a) }; return xaBeA64SimdLaneLoop(opstr, 0, nth(1, vi), tmp0, tmp1, tmp2, t0, s2a) }()
+	s2 := xaBeA64EmitLoadOff(alSym("x"), t0, 29, tmp3, 17, s2b)
 	dx := xaBeA64OpFprId(d0Xloc)
 	if (dx >= 0) {
 		return xaBeA64EmitLoadOff(alSym("q"), dx, 29, tmp0, 17, s2)
@@ -1818,6 +1885,8 @@ func xaBeA64VNeonMn(opstr any, ety any) any {
 		} else {
 			return alSym("v-cmeq")
 		}
+	} else if alEqual(opstr, "v.cmpgt") {
+		return nil
 	} else if alEqual(opstr, "v.fma") {
 		if alTruthy(fl) {
 			return alSym("v-fmla")
@@ -2904,6 +2973,7 @@ func xaBeA64LowerInstOp(ins any, ipos any, airFn any, ctx any, st any, opstr any
 		} else if (alEqual(opstr, "v.add") ||
 			alEqual(opstr, "v.mul") ||
 			alEqual(opstr, "v.cmpeq") ||
+			alEqual(opstr, "v.cmpgt") ||
 			alEqual(opstr, "v.or")) {
 			opA := nth(0, args)
 			opB := nth(1, args)

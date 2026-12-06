@@ -1636,6 +1636,7 @@ func xavAirOpRows() []any {
 		[]any{"v.fma", 3, 3, nil},
 		[]any{"v.broadcast", 1, 2, nil},
 		[]any{"v.cmpeq", 2, 2, nil},
+		[]any{"v.cmpgt", 2, 2, nil},
 		[]any{"v.movemask", 1, 2, nil},
 		[]any{"v.reduce", 1, 3, nil},
 		[]any{"v.widen", 1, 2, nil},
@@ -1847,6 +1848,7 @@ func xavAirBuiltinCloNames() XaiStrList {
 		"ffi-free-buf",
 		"ffi-memcpy",
 		"ffi-memset",
+		"ffi-parse-f64-to",
 		"ffi-parse-i64-to",
 		"ffi-scan-copy-json-str",
 		"ffi-skip-json-ws",
@@ -3133,6 +3135,7 @@ func xavAirVTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStrStrM
 		alEqual(op, "v.mul") ||
 		alEqual(op, "v.fma") ||
 		alEqual(op, "v.cmpeq") ||
+		alEqual(op, "v.cmpgt") ||
 		alEqual(op, "v.or")) {
 		return alOr(
 			xavAirDst1Err(dsts, "vec", op),

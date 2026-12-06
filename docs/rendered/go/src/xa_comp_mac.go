@@ -1265,6 +1265,8 @@ func xaBuiltinInfoFfi(name any) any {
 		return []any{6, "rt_ffi_scan_copy_json_str", "rt_clo_ffi_scan_copy_json_str"}
 	} else if alEqual(name, "ffi-parse-i64-to") {
 		return []any{5, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"}
+	} else if alEqual(name, "ffi-parse-f64-to") {
+		return []any{5, "rt_ffi_parse_f64_to", "rt_clo_ffi_parse_f64_to"}
 	} else if alEqual(name, "ffi-read-f64-vec") {
 		return []any{2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"}
 	} else if alEqual(name, "ffi-read-f64-vec-into!") {
@@ -3845,7 +3847,8 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 		} else {
 			return 0
 		}
-	} else if (alEqual(argc, 5) && alTruthy(xaStrIn(hname, "ffi-copy-at", "ffi-parse-i64-to"))) {
+	} else if (alEqual(argc, 5) &&
+		alTruthy(xaStrIn(hname, "ffi-copy-at", "ffi-parse-i64-to", "ffi-parse-f64-to"))) {
 		return 1
 	} else if (alEqual(argc, 6) && alEqual(hname, "ffi-scan-copy-json-str")) {
 		return 1
