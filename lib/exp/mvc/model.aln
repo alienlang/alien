@@ -13,7 +13,7 @@
     jobinsert-idempotency-key jobinsert-max-attempts jobinsert-run-at-unix-ms
     RepoWriteOp OpPutRow OpDelRow OpAllocSeq OpInsertOutboxJob OpBumpStreamWatermark OpRevokeSid
     OpBumpUserEpoch OpSetUserRole OpPruneRevokedSids OpJobClaimNext OpJobRenewLease OpJobComplete
-    OpJobFailOrRetry OpCronTick
+    OpJobFailOrRetry OpCronTick MVC-JOB-MAX-LEASE-MS
     WriteBatchResult make-writebatchresult writebatchresult-p writebatchresult-tx-id writebatchresult-lsn
     writebatchresult-allocated-ids writebatchresult-claimed-job writebatchresult-dlq-moved writebatchresult-affected
     ReadSubOp SubGet SubBatchGet SubPkScanAsc SubIndexEq SubIndexRangeAsc SubIndexRangeDesc SubCount SubPreloadByFk
@@ -412,9 +412,12 @@
   ;; Composite per-queue ordered index key "queue|<20-digit-ms>" for _mvc_jobs_q_due and _mvc_jobs_q_exp.
   (def- job-q-key ((queue str) (ts-ms i64)) -> str (cat queue "|" (pad20-nonneg ts-ms)))
 
-  (def- txn-insert-job ((tx st/DbTxn) (j JobInsert)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
-    (let ((q (jobinsert-queue j)) (nm (jobinsert-job-name j)) (pl (jobinsert-payload j))
-          (idem (jobinsert-idempotency-key j)) (ma (jobinsert-max-attempts j)) (rat (jobinsert-run-at-unix-ms j)))
+  ;; Insert a pending job. A run-at before the Writer clock (the immediate-job idiom 0, a negative or a stale time)
+  ;; is stored as the insertion time, so a new job never becomes actionable before a lease that expired earlier.
+  (def- txn-insert-job ((tx st/DbTxn) (j JobInsert) (now-ms i64)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (let* ((q (jobinsert-queue j)) (nm (jobinsert-job-name j)) (pl (jobinsert-payload j))
+           (idem (jobinsert-idempotency-key j)) (ma (jobinsert-max-attempts j)) (rat0 (jobinsert-run-at-unix-ms j))
+           (rat (if (and (fx>= now-ms 0) (fx< rat0 now-ms)) now-ms rat0)))
       (cond
         ((fx= (len q) 0) (res/Err (dbt/DbErrConstraint "job queue must be non-empty")))
         ((fx>= (bytes-find-byte q 0 124) 0) (res/Err (dbt/DbErrConstraint "job queue must not contain '|'")))
@@ -436,6 +439,21 @@
                (res/result-map (st/db-txn-put (car pr) (mig/MVC-TBL-JOBS) row)
                  (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 jid))))))))))
 
+  ;; Longest accepted job lease: 2^40 ms (about 34.8 years). Claim, renew and job pool settings share this bound.
+  (def MVC-JOB-MAX-LEASE-MS () -> i64 1099511627776)
+
+  ;; Shared claim, renew and idle-claim diagnostic, or nil when the lease is valid. The deadline now-ms + lease-ms
+  ;; must also fit 0..DB-I61-MAX: a negative or near-overflow Writer clock would wrap it into an expired lease.
+  (def- lease-error ((now-ms i64) (lease-ms i64)) -> (? str)
+    (cond
+      ((or (fx< lease-ms 1) (fx> lease-ms (MVC-JOB-MAX-LEASE-MS))) "lease-ms must be in 1..1099511627776")
+      ((or (fx< now-ms 0) (fx> lease-ms (fx- (dbt/DB-I61-MAX) now-ms))) "lease-until out of range for the writer clock")
+      (t nil)))
+
+  ;; Deadline now-ms + delta-ms (delta-ms >= 0), saturating at DB-I61-MAX instead of wrapping negative.
+  (def- deadline-ms ((now-ms i64) (delta-ms i64)) -> i64
+    (if (and (fx>= now-ms 0) (fx> delta-ms (fx- (dbt/DB-I61-MAX) now-ms))) (dbt/DB-I61-MAX) (fx+ now-ms delta-ms)))
+
   (def- job-backoff-ms ((base i64) (attempts i64)) -> i64
     (let ((b (if (fx< base 1) 100 base)))
       (if (fx>= attempts 20) 300000
@@ -448,7 +466,14 @@
       (res/result-and-then (st/db-txn-put tx (mig/MVC-TBL-JOB-DLQ) dlq)
         (lambda ((t2 st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (st/db-txn-del t2 (mig/MVC-TBL-JOBS) jid)))))
 
-  ;; O(log N) per-queue composite index lookup for the next due pending or expired running job.
+  ;; Millisecond at which a claimable row became actionable: run-at for a due pending job (col 8), or
+  ;; lease-until + 1 for an expired running job (col 9), clamped like the composite index keys.
+  (def- job-actionable-ms ((row dbt/DbRow) (col i64) (bump i64)) -> i64
+    (let ((v (val-i64 (at (dbt/dbrow-vals row) col)))) (fx+ (if (fx< v 0) 0 v) bump)))
+
+  ;; O(log N) per-queue composite index lookups for the earliest due pending job and the earliest expired lease.
+  ;; Serve whichever became actionable first, so an abandoned lease is reclaimed (or dead-lettered) in order
+  ;; instead of starving behind a continuous backlog of later-due pending work.
   (def- find-actionable-job ((snap st/DbSnap) (queue str) (now-ms i64)) -> (? dbt/DbRow)
     (if (or (fx= (len queue) 0) (fx>= (bytes-find-byte queue 0 124) 0))
       nil
@@ -456,14 +481,16 @@
              (due-rows (if (fx>= now-ms 0)
                          (st/db-index-range snap (mig/MVC-TBL-JOBS) "_mvc_jobs_q_due"
                            lo (dbt/DbText (job-q-key queue now-ms)) 1)
+                         nil))
+             (exp-rows (if (fx> now-ms 0)
+                         (st/db-index-range snap (mig/MVC-TBL-JOBS) "_mvc_jobs_q_exp"
+                           lo (dbt/DbText (job-q-key queue (fx- now-ms 1))) 1)
                          nil)))
         (cond
-          ((not (null due-rows)) (car due-rows))
-          ((fx> now-ms 0)
-           (let ((exp-rows (st/db-index-range snap (mig/MVC-TBL-JOBS) "_mvc_jobs_q_exp"
-                             lo (dbt/DbText (job-q-key queue (fx- now-ms 1))) 1)))
-             (if (null exp-rows) nil (car exp-rows))))
-          (t nil)))))
+          ((null exp-rows) (if (null due-rows) nil (car due-rows)))
+          ((null due-rows) (car exp-rows))
+          ((fx< (job-actionable-ms (car due-rows) 8 0) (job-actionable-ms (car exp-rows) 9 1)) (car due-rows))
+          (t (car exp-rows))))))
 
   ;; Claim next actionable job inside tx, archiving any exhausted expired jobs to DLQ atomically.
   (def- claim-next-loop ((tx st/DbTxn) (queue str) (now-ms i64) (lease-ms i64) (dlq i64))
@@ -571,21 +598,23 @@
           (dlq (batchacc-dlq acc)) (aff (batchacc-affected acc)))
       (match op
         ((OpJobClaimNext q lease-ms)
-         (if (fx<= lease-ms 0)
-           (res/Err (dbt/DbErrConstraint "lease-ms must be > 0"))
-           (res/result-map (claim-next-loop tx q now-ms lease-ms 0)
-             (lambda ((tup (tuple st/DbTxn (? dbt/DbRow) i64))) -> BatchAcc
-               (make-batchacc (vec-ref tup 0) ids (vec-ref tup 1) (fx+ dlq (vec-ref tup 2)) aff)))))
+         (let ((bad (lease-error now-ms lease-ms)))
+           (if (null bad)
+             (res/result-map (claim-next-loop tx q now-ms lease-ms 0)
+               (lambda ((tup (tuple st/DbTxn (? dbt/DbRow) i64))) -> BatchAcc
+                 (make-batchacc (vec-ref tup 0) ids (vec-ref tup 1) (fx+ dlq (vec-ref tup 2)) aff)))
+             (res/Err (dbt/DbErrConstraint bad)))))
         ((OpJobRenewLease jid eep lease-ms)
-         (if (fx<= lease-ms 0)
-           (res/Err (dbt/DbErrConstraint "lease-ms must be > 0"))
-           (res/result-and-then (check-job-fence tx jid eep now-ms)
-             (lambda ((row dbt/DbRow)) -> (res/Result BatchAcc dbt/DbErr)
-               (let* ((vs (dbt/dbrow-vals row))
-                      (q (val-str (at vs 1)))
-                      (until (fx+ now-ms lease-ms))
-                      (vs1 (put (put vs 9 (dbt/DbInt until)) 13 (dbt/DbText (job-q-key q until)))))
-                 (acc-tx acc (st/db-txn-put tx (mig/MVC-TBL-JOBS) (dbt/make-dbrow jid vs1)) 1))))))
+         (let ((bad (lease-error now-ms lease-ms)))
+           (if (null bad)
+             (res/result-and-then (check-job-fence tx jid eep now-ms)
+               (lambda ((row dbt/DbRow)) -> (res/Result BatchAcc dbt/DbErr)
+                 (let* ((vs (dbt/dbrow-vals row))
+                        (q (val-str (at vs 1)))
+                        (until (fx+ now-ms lease-ms))
+                        (vs1 (put (put vs 9 (dbt/DbInt until)) 13 (dbt/DbText (job-q-key q until)))))
+                   (acc-tx acc (st/db-txn-put tx (mig/MVC-TBL-JOBS) (dbt/make-dbrow jid vs1)) 1))))
+             (res/Err (dbt/DbErrConstraint bad)))))
         ((OpJobComplete jid eep)
          (res/result-and-then (check-job-fence tx jid eep now-ms)
            (lambda ((_row dbt/DbRow)) -> (res/Result BatchAcc dbt/DbErr)
@@ -598,7 +627,7 @@
                  (res/result-map (move-job-to-dlq tx row now-ms emsg)
                    (lambda ((t2 st/DbTxn)) -> BatchAcc (make-batchacc t2 ids cl (fx+ dlq 1) (fx+ aff 1))))
                  (let* ((q (val-str (at vs 1)))
-                        (nrun (fx+ now-ms (job-backoff-ms base-ms att)))
+                        (nrun (deadline-ms now-ms (job-backoff-ms base-ms att)))
                         (vs1 (put (put (put (put (put (put vs 8 (dbt/DbInt nrun))
                                                       9 (dbt/DbInt 0))
                                                  10 (dbt/DbText "pending"))
@@ -620,7 +649,7 @@
                               (dbt/make-dbrow (dbt/dbrow-pk (car hits)) (vec (dbt/DbText sname) (dbt/DbInt fire-unix)))))))
                (res/result-and-then put-r
                  (lambda ((t2 st/DbTxn)) -> (res/Result BatchAcc dbt/DbErr)
-                   (res/result-map (txn-insert-job t2 job)
+                   (res/result-map (txn-insert-job t2 job now-ms)
                      (lambda ((pr (pair st/DbTxn i64))) -> BatchAcc
                        (make-batchacc (car pr) (cons (cdr pr) ids) cl dlq (fx+ aff 1))))))))))
         (_ (res/Err (dbt/DbErrUnsupported "unknown job op"))))))
@@ -670,7 +699,7 @@
              (lambda ((pr (pair st/DbTxn i64))) -> BatchAcc
                (make-batchacc (car pr) (cons (cdr pr) ids) (batchacc-claimed acc) (batchacc-dlq acc) (batchacc-affected acc))))))
         ((OpInsertOutboxJob j)
-         (res/result-map (txn-insert-job tx j)
+         (res/result-map (txn-insert-job tx j now-ms)
            (lambda ((pr (pair st/DbTxn i64))) -> BatchAcc
              (make-batchacc (car pr) (cons (cdr pr) ids) (batchacc-claimed acc) (batchacc-dlq acc)
                (fx+ (batchacc-affected acc) 1)))))
@@ -881,15 +910,15 @@
     (if (and (null preconds) (not (null ops)) (null (cdr ops)))
       (match (car ops)
         ((OpJobClaimNext q lease-ms)
-         (cond
-           ((fx<= lease-ms 0)
-            (send rto (RepErr ref (core/RepoErrValidation "lease-ms must be > 0")))
-            t)
-           ((null (find-actionable-job (mig/diskdb-snap (writerstate-ddb ws)) q now-ms))
-            (let ((sn (mig/diskdb-snap (writerstate-ddb ws))))
+         (let ((bad (lease-error now-ms lease-ms)) (sn (mig/diskdb-snap (writerstate-ddb ws))))
+           (cond
+             ((not (null bad))
+              (send rto (RepErr ref (core/RepoErrValidation bad)))
+              t)
+             ((null (find-actionable-job sn q now-ms))
               (send rto (RepWrite ref (make-writebatchresult (st/dbsnap-tx-id sn) (st/dbsnap-lsn sn) nil nil 0 0)))
-              t))
-           (t nil)))
+              t)
+             (t nil))))
         (_ nil))
       nil))
 
