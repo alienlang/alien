@@ -2842,15 +2842,17 @@ pub fn xa_air_opt_l_sc_strip_term(term: Val, drop_m: Val) -> Val {
     }
 }
 
-/// Applies eliminated block params, stripped edge args, and transitive substitutions across reachable blocks.
+/// Applies eliminated block params, stripped edge args, and transitive substitutions (parameter `len-of` facts too)
+/// across reachable blocks.
 pub fn xa_air_opt_l_sc_apply_rpo(rpo: Val, blocks: Val, drop_m: Val, new_bp_m: Val, subst: Val, blks_m: Val) -> Val {
     if rpo.is_none() {
         blks_m
     } else {
         let b = head(rpo);
         let blk = al_vec_ref(blocks, b);
-        let has_nbp = new_bp_m.contains_key(b);
-        let bp1 = (if al_truthy(&(has_nbp)) { new_bp_m.get(b) } else { xa_air_blk_params(blk) });
+        let bp0 = (if new_bp_m.contains_key(b) { new_bp_m.get(b) } else { xa_air_blk_params(blk) });
+        let bp1 = xa_air_opt_subst_params(bp0, subst);
+        let has_nbp = (new_bp_m.contains_key(b) || (!(al_eq(bp1, bp0))));
         let insts0 = xa_air_blk_insts(blk);
         let insts1 = xa_air_opt_subst_insts_if_changed(insts0, 0, insts0.len(), subst);
         let term0 = xa_air_blk_term(blk);

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 93 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 103 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1933,7 +1933,7 @@ def xa_air_opt_selftest():
         )
     )
     fails = append(
-        xa_air_opt_st_collect_fails(checks, None),
+        xa_air_opt_st_collect_fails(append(checks, xa_air_opt_st_loop_rp8c3_checks()), None),
         append(xa_air_opt_licm_selftest(), append(xa_air_opt_kb_selftest(), xa_air_opt_loop_selftest()))
     )
     if (fails is None):
@@ -2056,4 +2056,106 @@ def xa_air_opt_st_collect_fails(xs, acc):
         return reverse(acc)
     else:
         return xa_air_opt_st_collect_fails(tail(xs), (acc if (head(xs) is None) else cons(head(xs), acc)))
+
+# rp8c3 loop-pass fixture: a tagged-IV vector loop with a safepoint (`rt_b_cons`) whose limit `n` is `(fix)` when
+# `nfix` holds and an unproven `val` (possibly a heap pointer) otherwise.
+def xa_air_opt_st_lp_gcb_src(fname, nfix):
+    return ("  (func " + fname + " ((v val ((kind i64-vec))) (i val (fix)) (n val" + (" (fix)" if al_truthy(nfix) else "") + ") (acc val (fix))) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n" + "    (block entry ((v val ((kind i64-vec))) (i val (fix)) (n val" + (" (fix)" if al_truthy(nfix) else "") + ") (acc val (fix)))\n" + "      (jump (hdr i acc)))\n" + "    (block hdr ((bi val (fix)) (ba val (fix))) (attrs loop-header)\n" + "      (= (x i64) (l.val.bits bi))\n" + "      (= (lim i64) (l.val.bits n))\n" + "      (= (c b1) (l.lt x lim))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (x8 i64) (l.add x (i 8)))\n" + "      (= (nx val) (l.fix.word x8) (attr tag0 t))\n" + "      (= (ix i64) (l.sar x (i 3)))\n" + "      (= (ln i64) (l.load (type i64) v (i 3)))\n" + "      (= (ok b1) (l.ult ix ln))\n" + "      (br ok rd oob))\n" + "    (block rd ()\n" + "      (= (w i64) (l.loadx (type i64) v ix (i 8) (i 11)))\n" + "      (= (cc val) (call.rt (sym rt_b_cons) ba ba))\n" + "      (= (ws i64) (l.shl w (i 3)))\n" + "      (= (ab i64) (l.val.bits ba))\n" + "      (= (s i64) (l.add ab ws))\n" + "      (= (na val) (l.fix.word s) (attr tag0 t))\n" + "      (jump (hdr nx na)))\n" + "    (block oob () (attrs cold)\n" + "      (trap (sym bounds)))\n" + "    (block done ()\n" + "      (ret ba)))\n")
+
+# rp8c3 loop-pass fixture: the header carries the vector `hv` and its length `hl` with a `(len-of hv)` fact, both
+# loop invariant, so the versioning dispatch block copies a `len-of` parameter fact.
+def xa_air_opt_st_lp_lenof_src():
+    return ("  (func lp_lenof ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc val (fix))) -> (val)\n" + "    (attrs (effects read trap div noreturn) loop-opt)\n" + "    (block entry ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc val (fix)))\n" + "      (= (l0 i64) (l.load (type i64) v (i 3)) (facts (len-of v)))\n" + "      (jump (hdr i acc v l0)))\n" + "    (block hdr ((bi val (fix)) (ba val (fix)) (hv val ((kind i64-vec))) (hl i64 ((len-of hv))))\n" + "      (attrs loop-header)\n" + "      (= (x i64) (l.val.bits bi))\n" + "      (= (lim i64) (l.val.bits n))\n" + "      (= (c b1) (l.lt x lim))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (x8 i64) (l.add x (i 8)))\n" + "      (= (nx val) (l.fix.word x8) (attr tag0 t))\n" + "      (= (ix i64) (l.sar x (i 3)))\n" + "      (= (ln i64) (l.load (type i64) hv (i 3)))\n" + "      (= (ok b1) (l.ult ix ln))\n" + "      (br ok rd oob))\n" + "    (block rd ()\n" + "      (= (w i64) (l.loadx (type i64) hv ix (i 8) (i 11)))\n" + "      (= (ws i64) (l.shl w (i 3)))\n" + "      (= (ab i64) (l.val.bits ba))\n" + "      (= (s i64) (l.add ab ws))\n" + "      (= (na val) (l.fix.word s) (attr tag0 t))\n" + "      (jump (hdr nx na hv hl)))\n" + "    (block oob () (attrs cold)\n" + "      (trap (sym bounds)))\n" + "    (block done ()\n" + "      (ret ba)))\n")
+
+# First block of `fn` whose name contains `part`, or nil.
+def xa_air_opt_st_blk_named_like(fn, part):
+    return xa_air_opt_st_blk_like_loop(xa_air_fn_blocks(fn), 0, al_len(xa_air_fn_blocks(fn)), part)
+
+# Tail-recursive block loop backing xa-air-opt-st-blk-named-like.
+def xa_air_opt_st_blk_like_loop(blocks, i, n, part):
+    if (i >= n):
+        return None
+    elif (string_find(str(xa_air_blk_name(al_vec_ref(blocks, i))), part, 0) >= 0):
+        return al_vec_ref(blocks, i)
+    else:
+        return xa_air_opt_st_blk_like_loop(blocks, al_wrap((i + 1)), n, part)
+
+# True when the BCE phase versions `lp_lenof` (before any cleanup) with a dispatch block whose length parameter's
+# `len-of` fact names the dispatch block's own vector parameter, not the header's `hv`.
+def xa_air_opt_st_lp_lenof_disp_p(fn0):
+    f1 = (None if (fn0 is None) else nth(0, xa_air_opt_loop_phase(sym("bce"), fn0, {}, 0, 6)))
+    d = (None if (f1 is None) else xa_air_opt_st_blk_named_like(f1, "_lvd"))
+    ps = (None if (d is None) else xa_air_blk_params(d))
+    return (
+        al_bool(al_num_eq(xa_list_len(ps), 4)) and
+        (
+            al_bool((not al_equal(nth(0, nth(2, ps)), "hv"))) and
+            al_equal(nth(2, nth(3, ps)), [["len-of", nth(0, nth(2, ps))]])
+        )
+    )
+
+# True when every block-parameter `len-of` fact of `fn` names a value of its value table (no dangling referent).
+def xa_air_opt_st_param_lenof_ok_p(fn):
+    return xa_air_opt_st_param_lenof_blks(xa_air_fn_blocks(fn), 0, al_len(xa_air_fn_blocks(fn)), xa_air_fn_valtbl(fn))
+
+# Tail-recursive block loop backing xa-air-opt-st-param-lenof-ok-p.
+def xa_air_opt_st_param_lenof_blks(blocks, i, n, vt):
+    if (i >= n):
+        return True
+    elif (not al_truthy(xa_air_opt_st_param_lenof_ps(xa_air_blk_params(al_vec_ref(blocks, i)), vt))):
+        return None
+    else:
+        return xa_air_opt_st_param_lenof_blks(blocks, al_wrap((i + 1)), n, vt)
+
+# True when no parameter of the list has a `len-of` fact naming a value missing from `vt`.
+def xa_air_opt_st_param_lenof_ps(ps, vt):
+    if (ps is None):
+        return True
+    elif al_truthy(xa_air_opt_st_dangling_lenof_p(nth(2, head(ps)), vt)):
+        return None
+    else:
+        return xa_air_opt_st_param_lenof_ps(tail(ps), vt)
+
+# True when a fact list holds a `len-of` fact naming a value missing from `vt`.
+def xa_air_opt_st_dangling_lenof_p(facts, vt):
+    if (not pairp(facts)):
+        return None
+    elif (pairp(head(facts)) and
+        al_equal(head(head(facts)), "len-of") and
+        (not pairp(vt.get(nth(1, head(facts)))))):
+        return True
+    else:
+        return xa_air_opt_st_dangling_lenof_p(tail(facts), vt)
+
+# rp8c3 regressions for the loop pass: no stale pre-GC pointer bits materialized at the loop entry across a loop
+# safepoint (with a `(fix)` positive control), and dispatch parameter `len-of` facts renamed to dispatch names and
+# never left dangling after the cleanup, with the transformed module verifier clean.
+def xa_air_opt_st_loop_rp8c3_checks():
+    src = ("(air-module loop_rp8c3 (attrs privileged)\n" + xa_air_opt_st_lp_gcb_src("lp_gcb_ptr", None) + xa_air_opt_st_lp_gcb_src("lp_gcb_fix", True) + xa_air_opt_st_lp_lenof_src() + ")\n")
+    pr = xa_air_parse_str(src)
+    m0 = (None if al_truthy(xa_air_err_p(pr)) else tail(pr))
+    m = (None if (m0 is None) else xa_air_opt_loop_mod(m0))
+    fp = (None if (m is None) else xa_air_opt_st_find_fn(m, "lp_gcb_ptr"))
+    ff = (None if (m is None) else xa_air_opt_st_find_fn(m, "lp_gcb_fix"))
+    fl = (None if (m is None) else xa_air_opt_st_find_fn(m, "lp_lenof"))
+    return [
+        xa_air_opt_st_check((head(xa_air_verify_mod_opts(m0, True)) if al_truthy(m0) else None), "loop-rp8c3-fixture-verify"),
+        xa_air_opt_st_check((head(xa_air_verify_mod_opts(m, True)) if al_truthy(m) else None), "loop-rp8c3-out-verify"),
+        xa_air_opt_st_check((al_eq(fp, xa_air_opt_st_find_fn(m0, "lp_gcb_ptr")) if al_truthy(fp) else None), "loop-valbits-ptr-not-materialized"),
+        xa_air_opt_st_check((al_bool((not (xa_air_opt_st_blk_named_like(ff, "_lf") is None))) if al_truthy(ff) else None), "loop-valbits-fix-versioned"),
+        xa_air_opt_st_check((
+            xa_air_opt_st_lp_lenof_disp_p(xa_air_opt_st_find_fn(m0, "lp_lenof"))
+            if al_truthy(m0)
+            else None
+        ), "loop-disp-lenof-renamed"),
+        xa_air_opt_st_check((
+            (
+                xa_air_opt_st_param_lenof_ok_p(fl)
+                if (not (xa_air_opt_st_blk_named_like(fl, "_lf") is None))
+                else None
+            )
+            if al_truthy(fl)
+            else None
+        ), "loop-lenof-versioned-no-dangling")
+    ]
 

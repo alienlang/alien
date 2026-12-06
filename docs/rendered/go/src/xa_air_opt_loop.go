@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 144 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 146 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -581,7 +581,44 @@ func xaAirOptLoopMatVar(vn any, lp any, fx any, am any, ms any, d any) any {
 	}
 }
 
-// Instruction case of xa-air-opt-loop-mat (single non-`b1`, non-`ptr` result; total pure op or length word).
+// True unless `(l.val.bits A)` reads a `val` not proven a non-pointer in a loop with a safepoint (or an unknown or
+// region op): the raw bits of a heap pointer taken at the loop entry go stale once the loop moves the object, the
+// same rule as LICM (xa-air-opt-licm-stable-p hoists raw `val` bits out of safepoint loops only for non-pointers).
+func xaAirOptLoopBitsOkP(op any, args any, lp any, fx any) any {
+	return alOr(
+		(!(alEqual(op, "l.val.bits"))),
+		func() any {
+			return alOr(
+				alAnd(
+					pairp(args),
+					func() any {
+						return alAnd(
+							xaAirOptLicmVarP(alHead(args)),
+							func() any {
+								return xaAirOptLicmNonptrFactsP(xaAirOptLicmFactsOf(nth(1, alHead(args)), alVecRef(fx, 2)))
+							},
+						)
+					},
+				),
+				func() any {
+					return func() any {
+						blocks := alVecRef(fx, 0)
+						sum := xaAirOptLicmSummary(
+							alVecRef(lp, 2),
+							xaAirOptLicmBmInit(blocks, 0, alLen(blocks), map[any]any{}),
+							blocks,
+							[]any{nil, nil, nil},
+						)
+						return (!(alTruthy(nth(0, sum)) || alTruthy(nth(2, sum))))
+					}()
+				},
+			)
+		},
+	)
+}
+
+// Instruction case of xa-air-opt-loop-mat (single non-`b1`, non-`ptr` result; total pure op or length word; raw
+// bits only of a proven non-pointer).
 func xaAirOptLoopMatIns(ins any, lp any, fx any, am any, ms any, d any) any {
 	op := xaAirOptLicmOpstr(xaAirInstOp(ins))
 	dsts := xaAirInstDsts(ins)
@@ -590,6 +627,7 @@ func xaAirOptLoopMatIns(ins any, lp any, fx any, am any, ms any, d any) any {
 	if (!(stringp(dty) &&
 		(!(alEqual(dty, "b1"))) &&
 		(!(alEqual(dty, "ptr"))) &&
+		alTruthy(xaAirOptLoopBitsOkP(op, args, lp, fx)) &&
 		(alEq(xaAirOptLicmOpClass(op), alSym("pure")) || alTruthy(xaAirOptLoopLenLoadP(op, args, fx))))) {
 		return nil
 	} else {
@@ -1071,7 +1109,7 @@ func xaAirOptLoopDisp(lp any, fx any, taken any) any {
 	hps := xaAirBlkParams(alVecRef(alVecRef(fx, 0), alVecRef(lp, 0)))
 	dn := xaAirOptLoopFreshBlk(alVecRef(lp, 5), "_lvd", 0, alVecRef(fx, 1), taken)
 	r := xaAirOptLoopNameVals(hps, fx, map[any]any{}, alPut(taken, dn, true))
-	dps := xaAirOptLoopRenDs(hps, alHead(r), nil)
+	dps := xaAirOptLoopRenParams(hps, alHead(r), nil)
 	return []any{
 		dn,
 		dps,
@@ -1416,11 +1454,30 @@ func xaAirOptLoopOutUses(blocks any, b int64, nb int64, body any, defs any, acc 
 				return xaAirOptLoopUsesOps(
 					func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }(),
 					defs,
-					xaAirOptLoopUsesInsts(xaAirBlkInsts(blk), 0, alLen(xaAirBlkInsts(blk)), defs, acc),
+					xaAirOptLoopUsesInsts(
+						xaAirBlkInsts(blk),
+						0,
+						alLen(xaAirBlkInsts(blk)),
+						defs,
+						xaAirOptLoopUsesParams(xaAirBlkParams(blk), defs, acc),
+					),
 				)
 			}
 		}()
 		return xaAirOptLoopOutUses(blocks, alWrap((b + 1)), nb, body, defs, acc1)
+	}
+}
+
+// Adds the uses of `defs` by the `len-of` facts of block parameters to a set.
+func xaAirOptLoopUsesParams(ps any, defs any, acc any) any {
+	if (ps == nil) {
+		return acc
+	} else {
+		return xaAirOptLoopUsesParams(
+			alTail(ps),
+			defs,
+			func() any { if pairp(alTail(alTail(alHead(ps)))) { return xaAirOptLoopUsesOps(nth(2, alHead(ps)), defs, acc) }; return acc }(),
+		)
 	}
 }
 
@@ -2041,27 +2098,32 @@ func xaAirOptLoopNoLh(attrs any, acc any) any {
 }
 
 // Moves the `loop-header` mark of copy 0 from its header `hn` to its guard's true block `tn`: the sandbox fuel tick then runs
-// once per iteration, and a failing guard reaches the original header (which ticks) without a second tick.
+// once per iteration, and a failing guard reaches the original header (which ticks) without a second tick. A header
+// without the mark leaves `blks` unchanged.
 func xaAirOptLoopMoveTick(blks any, hn any, tn any) any {
 	hb := xaAirOptLoopFindNamed(blks, hn)
 	tb := xaAirOptLoopFindNamed(blks, tn)
-	h2 := xaAirMkBlk(
-		-1,
-		xaAirBlkName(hb),
-		xaAirBlkParams(hb),
-		xaAirBlkInsts(hb),
-		xaAirBlkTerm(hb),
-		xaAirOptLoopNoLh(xaAirBlkAttrs(hb), nil),
-	)
-	t2 := xaAirMkBlk(
-		-1,
-		tn,
-		xaAirBlkParams(tb),
-		xaAirBlkInsts(tb),
-		xaAirBlkTerm(tb),
-		alCons("loop-header", xaAirOptLoopNoLh(xaAirBlkAttrs(tb), nil)),
-	)
-	return xaAirOptLoopReplaceNamed(xaAirOptLoopReplaceNamed(blks, hn, h2, nil), tn, t2, nil)
+	if (!(alTruthy(xaAirOptLicmTagP(xaAirBlkAttrs(hb), "loop-header")))) {
+		return blks
+	} else {
+		h2 := xaAirMkBlk(
+			-1,
+			xaAirBlkName(hb),
+			xaAirBlkParams(hb),
+			xaAirBlkInsts(hb),
+			xaAirBlkTerm(hb),
+			xaAirOptLoopNoLh(xaAirBlkAttrs(hb), nil),
+		)
+		t2 := xaAirMkBlk(
+			-1,
+			tn,
+			xaAirBlkParams(tb),
+			xaAirBlkInsts(tb),
+			xaAirBlkTerm(tb),
+			alCons("loop-header", xaAirOptLoopNoLh(xaAirBlkAttrs(tb), nil)),
+		)
+		return xaAirOptLoopReplaceNamed(xaAirOptLoopReplaceNamed(blks, hn, h2, nil), tn, t2, nil)
+	}
 }
 
 // Header of copy 0: appends `(= (cu b1) (l.lt X_0 Lm))` and branches to T_0 or to the original header.

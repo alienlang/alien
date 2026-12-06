@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 144 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 146 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -390,7 +390,40 @@ def xa_air_opt_loop_mat_var(vn, lp, fx, am, ms, d):
     else:
         return None
 
-# Instruction case of xa-air-opt-loop-mat (single non-`b1`, non-`ptr` result; total pure op or length word).
+# True unless `(l.val.bits A)` reads a `val` not proven a non-pointer in a loop with a safepoint (or an unknown or
+# region op): the raw bits of a heap pointer taken at the loop entry go stale once the loop moves the object, the
+# same rule as LICM (xa-air-opt-licm-stable-p hoists raw `val` bits out of safepoint loops only for non-pointers).
+def xa_air_opt_loop_bits_ok_p(op, args, lp, fx):
+    return (
+        True
+        if (not al_equal(op, "l.val.bits"))
+        else al_or(
+            (
+                (
+                    xa_air_opt_licm_nonptr_facts_p(xa_air_opt_licm_facts_of(nth(1, head(args)), fx[2]))
+                    if al_truthy(xa_air_opt_licm_var_p(head(args)))
+                    else None
+                )
+                if pairp(args)
+                else None
+            ),
+            lambda: (
+                lambda blocks:
+                    (
+                        lambda sum_2:
+                            al_bool((not (al_truthy(nth(0, sum_2)) or al_truthy(nth(2, sum_2)))))
+                    )(xa_air_opt_licm_summary(
+                            lp[2],
+                            xa_air_opt_licm_bm_init(blocks, 0, al_len(blocks), {}),
+                            blocks,
+                            [None, None, None]
+                        ))
+            )(fx[0])
+        )
+    )
+
+# Instruction case of xa-air-opt-loop-mat (single non-`b1`, non-`ptr` result; total pure op or length word; raw
+# bits only of a proven non-pointer).
 def xa_air_opt_loop_mat_ins(ins, lp, fx, am, ms, d):
     op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
     dsts = xa_air_inst_dsts(ins)
@@ -399,6 +432,7 @@ def xa_air_opt_loop_mat_ins(ins, lp, fx, am, ms, d):
     if (not (stringp(dty) and
         (not al_equal(dty, "b1")) and
         (not al_equal(dty, "ptr")) and
+        al_truthy(xa_air_opt_loop_bits_ok_p(op, args, lp, fx)) and
         (al_eq(xa_air_opt_licm_op_class(op), sym("pure")) or
             al_truthy(xa_air_opt_loop_len_load_p(op, args, fx))))):
         return None
@@ -758,7 +792,7 @@ def xa_air_opt_loop_disp(lp, fx, taken):
     hps = xa_air_blk_params(al_vec_ref(fx[0], lp[0]))
     dn = xa_air_opt_loop_fresh_blk(lp[5], "_lvd", 0, fx[1], taken)
     r = xa_air_opt_loop_name_vals(hps, fx, {}, map_put(taken, dn, True))
-    dps = xa_air_opt_loop_ren_ds(hps, head(r), None)
+    dps = xa_air_opt_loop_ren_params(hps, head(r), None)
     return [dn, dps, xa_air_opt_loop_am_from(hps, xa_air_opt_loop_param_vars(dps, None), {}), tail(r)]
 
 # New function from the original blocks with replacements `rm` (id -> block) and appended blocks `extra`; the
@@ -970,9 +1004,16 @@ def xa_air_opt_loop_out_uses(blocks, b: int, nb: int, body, defs, acc):
         acc1 = (
             acc
             if (b in body)
-            else xa_air_opt_loop_uses_ops((None if (term is None) else xa_air_term_args(term)), defs, xa_air_opt_loop_uses_insts(xa_air_blk_insts(blk), 0, al_len(xa_air_blk_insts(blk)), defs, acc))
+            else xa_air_opt_loop_uses_ops((None if (term is None) else xa_air_term_args(term)), defs, xa_air_opt_loop_uses_insts(xa_air_blk_insts(blk), 0, al_len(xa_air_blk_insts(blk)), defs, xa_air_opt_loop_uses_params(xa_air_blk_params(blk), defs, acc)))
         )
         return xa_air_opt_loop_out_uses(blocks, al_wrap((b + 1)), nb, body, defs, acc1)
+
+# Adds the uses of `defs` by the `len-of` facts of block parameters to a set.
+def xa_air_opt_loop_uses_params(ps, defs, acc):
+    if (ps is None):
+        return acc
+    else:
+        return xa_air_opt_loop_uses_params(tail(ps), defs, (xa_air_opt_loop_uses_ops(nth(2, head(ps)), defs, acc) if pairp(tail(tail(head(ps)))) else acc))
 
 # Exit parameters for the loop values `us` used after the loop: returns (params subst taken) with fresh names, the
 # values' types and their facts minus `len-of`.
@@ -1442,27 +1483,31 @@ def xa_air_opt_loop_no_lh(attrs, acc):
         return xa_air_opt_loop_no_lh(tail(attrs), cons(head(attrs), acc))
 
 # Moves the `loop-header` mark of copy 0 from its header `hn` to its guard's true block `tn`: the sandbox fuel tick then runs
-# once per iteration, and a failing guard reaches the original header (which ticks) without a second tick.
+# once per iteration, and a failing guard reaches the original header (which ticks) without a second tick. A header
+# without the mark leaves `blks` unchanged.
 def xa_air_opt_loop_move_tick(blks, hn, tn):
     hb = xa_air_opt_loop_find_named(blks, hn)
     tb = xa_air_opt_loop_find_named(blks, tn)
-    h2 = xa_air_mk_blk(
-        -1,
-        xa_air_blk_name(hb),
-        xa_air_blk_params(hb),
-        xa_air_blk_insts(hb),
-        xa_air_blk_term(hb),
-        xa_air_opt_loop_no_lh(xa_air_blk_attrs(hb), None)
-    )
-    t2 = xa_air_mk_blk(
-        -1,
-        tn,
-        xa_air_blk_params(tb),
-        xa_air_blk_insts(tb),
-        xa_air_blk_term(tb),
-        cons("loop-header", xa_air_opt_loop_no_lh(xa_air_blk_attrs(tb), None))
-    )
-    return xa_air_opt_loop_replace_named(xa_air_opt_loop_replace_named(blks, hn, h2, None), tn, t2, None)
+    if (not al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(hb), "loop-header"))):
+        return blks
+    else:
+        h2 = xa_air_mk_blk(
+            -1,
+            xa_air_blk_name(hb),
+            xa_air_blk_params(hb),
+            xa_air_blk_insts(hb),
+            xa_air_blk_term(hb),
+            xa_air_opt_loop_no_lh(xa_air_blk_attrs(hb), None)
+        )
+        t2 = xa_air_mk_blk(
+            -1,
+            tn,
+            xa_air_blk_params(tb),
+            xa_air_blk_insts(tb),
+            xa_air_blk_term(tb),
+            cons("loop-header", xa_air_opt_loop_no_lh(xa_air_blk_attrs(tb), None))
+        )
+        return xa_air_opt_loop_replace_named(xa_air_opt_loop_replace_named(blks, hn, h2, None), tn, t2, None)
 
 # Header of copy 0: appends `(= (cu b1) (l.lt X_0 Lm))` and branches to T_0 or to the original header.
 def xa_air_opt_loop_unroll_head(hb, tref, lp, iv, vmap, lm, cu):

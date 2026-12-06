@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 136 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -740,7 +740,53 @@ function xaAirOptSubstInstsIfChanged(insts, i, n, subst) {
   }
 }
 
-/** Finalizes deferred copy/elision substitutions across every instruction and terminator in a block vector. */
+/** True when some block parameter carries a `len-of` fact naming a substituted value. */
+function xaAirOptSubstParamsNeedP(ps, subst) {
+  if ((ps === null)) {
+    return null;
+  } else if ((pairp(head(ps)) &&
+    pairp(tail(head(ps))) &&
+    pairp(tail(tail(head(ps)))) &&
+    al_truthy(xaAirOptSubstFactsNeedP(nth(2n, head(ps)), subst)))) {
+    return true;
+  } else {
+    return xaAirOptSubstParamsNeedP(tail(ps), subst);
+  }
+}
+
+/**
+ * Block parameters with their `len-of` facts rewritten through subst (the same list when none needs it), so an
+ * eliminated or renamed referent never leaves a dangling parameter fact.
+ */
+function xaAirOptSubstParams(ps, subst) {
+  if ((!(al_truthy(xaAirOptSubstParamsNeedP(ps, subst))))) {
+    return ps;
+  } else {
+    return xaAirOptSubstParamsLoop(ps, subst, null);
+  }
+}
+
+/** Tail-recursive list loop backing xa-air-opt-subst-params. */
+function xaAirOptSubstParamsLoop(ps, subst, acc) {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(ps);
+    return xaAirOptSubstParamsLoop(tail(ps), subst, cons(
+      (
+        (pairp(p) && pairp(tail(p)) && pairp(tail(tail(p))))
+          ? [nth(0n, p), nth(1n, p), xaAirOptSubstFacts(nth(2n, p), subst, null)]
+          : p
+      ),
+      acc
+    ));
+  }
+}
+
+/**
+ * Finalizes deferred copy/elision substitutions across every instruction, terminator and block-parameter `len-of`
+ * fact in a block vector.
+ */
 function xaAirOptApplySubstBlks(blocks, b, nb, subst, acc) {
   if ((b >= nb)) {
     return xaAirListToVec(reverse(acc));
@@ -756,13 +802,15 @@ function xaAirOptApplySubstBlks(blocks, b, nb, subst, acc) {
     const bf = (pairp(be) ? tail(be) : null);
     const ninsts = xaAirOptSubstInstsIfChanged(insts, 0n, al_len(insts), subst);
     const nterm = xaAirOptSubstTerm(term, subst);
+    const params = (pairp(bc) ? head(bc) : null);
+    const nparams = xaAirOptSubstParams(params, subst);
     const nblk = (
-      (al_eq(ninsts, insts) && al_eq(nterm, term))
+      (al_eq(ninsts, insts) && al_eq(nterm, term) && al_eq(nparams, params))
         ? blk
         : xaAirMkBlk(
           (pairp(ba) ? head(ba) : null),
           (pairp(bb) ? head(bb) : null),
-          (pairp(bc) ? head(bc) : null),
+          nparams,
           ninsts,
           nterm,
           (pairp(bf) ? head(bf) : null)
