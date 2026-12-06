@@ -1,0 +1,3551 @@
+// [Alien pure view (go) | 136 fns, 0 structs | 0 effectful]
+package alien
+
+// Alien semantics helpers used below
+type AlSym string
+
+type AlPair struct {
+	Head any
+	Tail any
+}
+
+func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return alEq(a, b)
+	}
+}
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alVecRef(v any, i int64) any { return alAt(v, i) }
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
+func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m map[any]any, k any) any { return m[k] }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alDel(m map[any]any, k any) map[any]any {
+	out := make(map[any]any, len(m))
+	for mk, mv := range m { if mk != k { out[mk] = mv } }
+	return out
+}
+
+// Seed the kind map from function and block parameter facts, in lowering order.
+// local
+func xaAirH2lSeedParams(ps any, kindMap any) any {
+	if (ps == nil) {
+		return kindMap
+	} else {
+		p := alHead(ps)
+		pk := xaAirH2lExtractFactKind(nth(2, p))
+		return xaAirH2lSeedParams(
+			alTail(ps),
+			func() any { if (pk == nil) { return kindMap }; return alPut(kindMap, alHead(p), pk) }(),
+		)
+	}
+}
+
+// Keep function-signature names reserved even in parsed AIR where only block parameters are indexed.
+// local
+func xaAirH2lReserveParams(ps any, used any) any {
+	if (ps == nil) {
+		return used
+	} else {
+		name := alHead(alHead(ps))
+		return xaAirH2lReserveParams(
+			alTail(ps),
+			func() any { if alHas(used, name) { return used }; return xaSbPut(name, true, used) }(),
+		)
+	}
+}
+
+// Shortlist box producers before edge kind propagation. An immediate runtime callee cannot change under SSA substitution.
+// local
+func xaAirH2lF64SiteP(op any, args any) any {
+	return alOr(
+		alEqual(op, "h.f64.box"),
+		func() any {
+			return alAnd(
+				alEqual(op, "call.rt"),
+				func() any {
+					return alAnd(
+						pairp(args),
+						func() any {
+							return alAnd(
+								alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")),
+								func() any {
+									return func() any {
+										callee := alStr(xaAirVOpArg1(alHead(args)))
+										return alOr(
+											alEqual(callee, "rt_b_at"),
+											func() any {
+												return alOr(
+													alEqual(callee, "rt_b_f32_vec_ref"),
+													func() any {
+														return stringEqAt(callee, 0, "rt_b_f64")
+													},
+												)
+											},
+										)
+									}()
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Seed a block's aliases and kinds, and collect only potential box producers and raw unbox definitions.
+// Candidate classification waits until edge kinds and vector-read substitutions are complete.
+// local
+func xaAirH2lSeedInsts(insts any, i any, n any, b any, subst any, kindMap any, sites any, localf any, dataMap any) any {
+	if (i >= n) {
+		return []any{subst, kindMap, sites, localf}
+	} else {
+		ins := alVecRef(insts, i)
+		dsts := xaAirInstDsts(ins)
+		if ((dsts == nil) || (!(alTail(dsts) == nil))) {
+			return xaAirH2lSeedInsts(insts, alWrap((i + 1)), n, b, subst, kindMap, sites, localf, dataMap)
+		} else {
+			dnm := alHead(alHead(dsts))
+			op0 := xaAirInstOp(ins)
+			op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+			args := xaAirInstArgs(ins)
+			ns := func() any {
+				if (alEqual(op, "h.refine") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
+					if alTruthy(xaAirH2lRefineNarrowsP(args, kindMap)) {
+						return subst
+					} else {
+						return alPut(subst, dnm, xaAirVOpArg1(alHead(args)))
+					}
+				} else if (alEqual(op, "h.check") && pairp(alTail(args)) && alEq(xaAirVOpTag(nth(1, args)), alSym("var"))) {
+					return alPut(subst, dnm, xaAirVOpArg1(nth(1, args)))
+				} else {
+					return subst
+				}
+			}()
+			ik := xaAirH2lInstKind(op, args, xaAirInstFacts(ins), kindMap, dataMap)
+			nkm := func() any { if (ik == nil) { return kindMap }; return alPut(kindMap, dnm, ik) }()
+			nl := func() any { if alEqual(op, "h.f64.unbox") { return alPut(localf, dnm, b) }; return localf }()
+			nsites := func() any { if alTruthy(xaAirH2lF64SiteP(op, args)) { return alCons(alCons(b, ins), sites) }; return sites }()
+			return xaAirH2lSeedInsts(insts, alWrap((i + 1)), n, b, ns, nkm, nsites, nl, dataMap)
+		}
+	}
+}
+
+// Seed H-to-L metadata in block order, reusing the AIR function's existing name indices for fresh-name checks.
+// local
+func xaAirH2lSeedBlks(blocks any, b any, nb any, subst any, kindMap any, sites any, localf any, dataMap any) any {
+	if (b >= nb) {
+		return []any{subst, kindMap, sites, localf}
+	} else {
+		blk := alVecRef(blocks, b)
+		km := xaAirH2lSeedParams(xaAirBlkParams(blk), kindMap)
+		insts := xaAirBlkInsts(blk)
+		r := xaAirH2lSeedInsts(insts, 0, alLen(insts), b, subst, km, sites, localf, dataMap)
+		return xaAirH2lSeedBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			alHead(r),
+			nth(1, r),
+			nth(2, r),
+			nth(3, r),
+			dataMap,
+		)
+	}
+}
+
+// Propagate known kinds (fixnum immediates or typed variables) from a single predecessor's branch
+// arguments to target block parameters.
+func xaAirH2lPropParamKinds(params any, args any, kindMap any) any {
+	if ((params == nil) || (args == nil)) {
+		return kindMap
+	} else {
+		pnm := nth(0, alHead(params))
+		a := alHead(args)
+		ak := func() any {
+			if alEq(xaAirVOpTag(a), alSym("imm-i")) {
+				return "fix"
+			} else if alEq(xaAirVOpTag(a), alSym("var")) {
+				return xaSbGetVal(xaAirVOpArg1(a), kindMap)
+			} else {
+				return nil
+			}
+		}()
+		nkm := func() any { if ((!(ak == nil)) && (xaSbHasP(pnm, kindMap) == nil)) { return xaSbPut(pnm, ak, kindMap) }; return kindMap }()
+		return xaAirH2lPropParamKinds(alTail(params), alTail(args), nkm)
+	}
+}
+
+// Propagate kinds along a non-handler block's only forward edge. Instruction-level targets may have extra edges.
+// local
+func xaAirH2lPropSinglePred(blocks any, b any, nb any, emap any, irefs any, kindMap any) any {
+	if (b >= nb) {
+		return kindMap
+	} else {
+		blk := alVecRef(blocks, b)
+		ps := xaAirBlkParams(blk)
+		bname := xaAirBlkName(blk)
+		edges := func() any { if pairp(ps) { return alGet(emap, bname) }; return nil }()
+		edge := func() any { if (pairp(edges) && (alTail(edges) == nil)) { return alHead(edges) }; return nil }()
+		nkm := func() any {
+			if (pairp(edge) &&
+				(alHead(edge) < b) &&
+				(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))) &&
+				(!(alHas(irefs, bname))) &&
+				(xaListLen(ps) == xaListLen(alTail(edge)))) {
+				return xaAirH2lPropParamKinds(ps, alTail(edge), kindMap)
+			} else {
+				return kindMap
+			}
+		}()
+		return xaAirH2lPropSinglePred(blocks, alWrap((b + 1)), nb, emap, irefs, nkm)
+	}
+}
+
+// Record terminator edges as target -> list of (source index . arguments), including repeated switch targets.
+// local
+func xaAirH2lRecEdgeArgs(ops any, b any, emap any) any {
+	if (ops == nil) {
+		return emap
+	} else {
+		opnd := alHead(ops)
+		if alEq(xaAirVOpTag(opnd), alSym("blk-ref")) {
+			tname := nth(1, opnd)
+			return xaAirH2lRecEdgeArgs(
+				alTail(ops),
+				b,
+				alPut(emap, tname, alCons(alCons(b, nth(2, opnd)), alGet(emap, tname))),
+			)
+		} else if (pairp(opnd) && alEq(alHead(opnd), alSym("sw-arm"))) {
+			return xaAirH2lRecEdgeArgs(alCons(nth(2, opnd), alTail(ops)), b, emap)
+		} else {
+			return xaAirH2lRecEdgeArgs(alTail(ops), b, emap)
+		}
+	}
+}
+
+// Add the blocks named by blk-ref operands (bare or inside sw-arm groups) of one non-terminator instruction (catch
+// handlers, h.case arms) to `acc`.
+func xaAirH2lMarkInstBlkrefs(ops any, acc any) any {
+	if (ops == nil) {
+		return acc
+	} else {
+		o := alHead(ops)
+		tag := func() any { if pairp(o) { return alHead(o) }; return nil }()
+		if alEq(tag, alSym("blk-ref")) {
+			return xaAirH2lMarkInstBlkrefs(alTail(ops), xaSbPut(alHead(alTail(o)), true, acc))
+		} else if alEq(tag, alSym("sw-arm")) {
+			return xaAirH2lMarkInstBlkrefs(alCons(nth(2, o), alTail(ops)), acc)
+		} else {
+			return xaAirH2lMarkInstBlkrefs(alTail(ops), acc)
+		}
+	}
+}
+
+// Collect instruction-level edges, region barriers and vector-shape eligibility in one walk.
+// Once an instruction names a block or opens/closes a region, vector analysis is disabled.
+// local
+func xaAirH2lScanInstMeta(insts any, i any, n any, subst any, valtbl any, blocks any, irefs any, region any, cls any) any {
+	if (i >= n) {
+		return []any{irefs, region, cls}
+	} else {
+		ins := alVecRef(insts, i)
+		op0 := xaAirInstOp(ins)
+		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+		args := xaAirInstArgs(ins)
+		nextRefs := xaAirH2lMarkInstBlkrefs(args, irefs)
+		nextRegion := alOr(
+			region,
+			func() any {
+				return (alEqual(op, "h.arena.enter") ||
+					alEqual(op, "h.arena.exit") ||
+					alEqual(op, "h.catch.enter") ||
+					alEqual(op, "h.catch.exit"))
+			},
+		)
+		nextCls := func() any {
+			if (alTruthy(nextRegion) || (!(nextRefs == nil))) {
+				return alSym("none")
+			} else if alEq(cls, alSym("fbip")) {
+				return cls
+			} else if alTruthy(xaAirH2lVsFbipP(op, args)) {
+				return alSym("fbip")
+			} else if (alEq(cls, alSym("none")) && (!(xaAirH2lVsDesc(op, ins, subst, valtbl, blocks) == nil))) {
+				return alSym("ok")
+			} else {
+				return cls
+			}
+		}()
+		return xaAirH2lScanInstMeta(
+			insts,
+			alWrap((i + 1)),
+			n,
+			subst,
+			valtbl,
+			blocks,
+			nextRefs,
+			nextRegion,
+			nextCls,
+		)
+	}
+}
+
+// Compute ((terminator edges . instruction edges) region? vector-class) for one AIR-H function.
+// local
+func xaAirH2lScanMeta(blocks any, b any, nb any, subst any, valtbl any, emap any, irefs any, region any, cls any) any {
+	if (b >= nb) {
+		return []any{
+			alCons(emap, func() any { if (irefs == nil) { return map[any]any{} }; return irefs }()),
+			region,
+			cls,
+		}
+	} else {
+		blk := alVecRef(blocks, b)
+		term := xaAirBlkTerm(blk)
+		insts := xaAirBlkInsts(blk)
+		nemap := func() any { if (term == nil) { return emap }; return xaAirH2lRecEdgeArgs(xaAirTermArgs(term), b, emap) }()
+		meta := xaAirH2lScanInstMeta(
+			insts,
+			0,
+			alLen(insts),
+			subst,
+			valtbl,
+			blocks,
+			irefs,
+			alOr(region, func() any { return xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") }),
+			cls,
+		)
+		return xaAirH2lScanMeta(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			subst,
+			valtbl,
+			nemap,
+			alHead(meta),
+			nth(1, meta),
+			nth(2, meta),
+		)
+	}
+}
+
+// True iff every recorded edge passes exactly np arguments.
+func xaAirH2lMpEdgesArityP(edges any, np any) any {
+	if (edges == nil) {
+		return true
+	} else if (xaListLen(alTail(alHead(edges))) == np) {
+		return xaAirH2lMpEdgesArityP(alTail(edges), np)
+	} else {
+		return nil
+	}
+}
+
+// Param blocks eligible for edge-based kind inference: (bname params edges) for each non-entry, non-handler block
+// that no instruction operand names and whose recorded edges all pass one argument per param.
+func xaAirH2lMpCands(blocks any, b any, nb any, emap any, irefs any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		blk := alVecRef(blocks, b)
+		bname := xaAirBlkName(blk)
+		ps := xaAirBlkParams(blk)
+		edges := xaSbGetVal(bname, emap)
+		ok := alAnd(
+			pairp(ps),
+			func() any {
+				return alAnd(
+					pairp(edges),
+					func() any {
+						return alAnd(
+							(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))),
+							func() any {
+								return alAnd(
+									(xaSbGetVal(bname, irefs) == nil),
+									func() any {
+										return xaAirH2lMpEdgesArityP(edges, xaListLen(ps))
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		return xaAirH2lMpCands(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			emap,
+			irefs,
+			func() any { if alTruthy(ok) { return alCons([]any{bname, ps, edges}, acc) }; return acc }(),
+		)
+	}
+}
+
+// Add the val-typed params of one candidate block that have no kind yet to the candidate set.
+func xaAirH2lMpCsetParams(ps any, kindMap any, acc any) any {
+	if (ps == nil) {
+		return acc
+	} else {
+		pnm := nth(0, alHead(ps))
+		return xaAirH2lMpCsetParams(
+			alTail(ps),
+			kindMap,
+			func() any { if (alTruthy(xaSbHasP(pnm, kindMap)) || (!(alEqual(alStr(nth(1, alHead(ps))), "val")))) { return acc }; return xaSbPut(pnm, true, acc) }(),
+		)
+	}
+}
+
+// Set of all not-yet-kinded params of the candidate blocks.
+func xaAirH2lMpCset(cands any, kindMap any, acc any) any {
+	if (cands == nil) {
+		return acc
+	} else {
+		return xaAirH2lMpCset(
+			alTail(cands),
+			kindMap,
+			xaAirH2lMpCsetParams(nth(1, alHead(cands)), kindMap, acc),
+		)
+	}
+}
+
+// Canonical name of a kind that edge-based param inference propagates (fixnums, the list family, the vector family,
+// strings, symbols, maps and typed vectors; the `str`/`sym` kind aliases of `h.check` canonicalize), else nil. Boxed
+// `f64` stays out: an `f64` param kind selects the unboxed-loop rewrite.
+func xaAirH2lMpKind(k any) any {
+	if alEqual(k, "str") {
+		return "string"
+	} else if alEqual(k, "sym") {
+		return "symbol"
+	} else if (alEqual(k, "fix") ||
+		alEqual(k, "pair") ||
+		alEqual(k, "nil") ||
+		alEqual(k, "list") ||
+		alEqual(k, "vec") ||
+		alEqual(k, "struct") ||
+		alEqual(k, "raw-f64-struct") ||
+		alEqual(k, "raw-i64-struct") ||
+		alEqual(k, "string") ||
+		alEqual(k, "symbol") ||
+		alEqual(k, "map") ||
+		alEqual(k, "future") ||
+		alEqual(k, "i64-vec") ||
+		alEqual(k, "f64-vec") ||
+		alEqual(k, "f32-vec") ||
+		alEqual(k, "i32-vec") ||
+		alEqual(k, "u8-vec")) {
+		return k
+	} else {
+		return nil
+	}
+}
+
+// True for the members of the list family (`pair`, `nil`, `list`).
+func xaAirH2lMpListFamP(k any) any {
+	return (alEqual(k, "pair") || alEqual(k, "nil") || alEqual(k, "list"))
+}
+
+// True for the members of the vector family (every one a tag-5 object with subtag 104, 120 or 152).
+func xaAirH2lMpVecFamP(k any) any {
+	return (alEqual(k, "vec") ||
+		alEqual(k, "struct") ||
+		alEqual(k, "raw-f64-struct") ||
+		alEqual(k, "raw-i64-struct"))
+}
+
+// Kind of one edge argument under the current assumption: a propagated kind (`xa-air-h2l-mp-kind`; fixnum literals
+// count as "fix"), 'top (undecided candidate param) or 'none.
+func xaAirH2lMpArgKind(a any, kindMap any, cset any, pk any) any {
+	tg := xaAirVOpTag(a)
+	if alEq(tg, alSym("imm-i")) {
+		if alTruthy(xaAirLFixnumFits(xaAirVOpArg1(a))) {
+			return "fix"
+		} else {
+			return alSym("none")
+		}
+	} else if alEq(tg, alSym("imm-nil")) {
+		return "nil"
+	} else if alEq(tg, alSym("var")) {
+		vn := xaAirVOpArg1(a)
+		k := xaSbGetVal(vn, kindMap)
+		if (!(k == nil)) {
+			ck := xaAirH2lMpKind(k)
+			if (ck == nil) {
+				return alSym("none")
+			} else {
+				return ck
+			}
+		} else if alTruthy(xaSbHasP(vn, pk)) {
+			return xaSbGetVal(vn, pk)
+		} else if alTruthy(xaSbHasP(vn, cset)) {
+			return alSym("top")
+		} else {
+			return alSym("none")
+		}
+	} else {
+		return alSym("none")
+	}
+}
+
+// Lattice join of edge kinds: 'top is the identity, 'none absorbs, equal kinds stay, two members of the list or vector
+// family widen to `list` or `vec`, and any other pair is 'none.
+func xaAirH2lMpMeet(acc any, k any) any {
+	if alEq(k, alSym("top")) {
+		return acc
+	} else if alEq(acc, alSym("top")) {
+		return k
+	} else if (alEq(acc, alSym("none")) || alEq(k, alSym("none"))) {
+		return alSym("none")
+	} else if alEqual(acc, k) {
+		return acc
+	} else if (alTruthy(xaAirH2lMpListFamP(acc)) && alTruthy(xaAirH2lMpListFamP(k))) {
+		return "list"
+	} else if (alTruthy(xaAirH2lMpVecFamP(acc)) && alTruthy(xaAirH2lMpVecFamP(k))) {
+		return "vec"
+	} else {
+		return alSym("none")
+	}
+}
+
+// Meet of argument j over every edge.
+func xaAirH2lMpEdgesMeet(edges any, j any, kindMap any, cset any, pk any, acc any) any {
+	if ((edges == nil) || alEq(acc, alSym("none"))) {
+		return acc
+	} else {
+		return xaAirH2lMpEdgesMeet(
+			alTail(edges),
+			j,
+			kindMap,
+			cset,
+			pk,
+			xaAirH2lMpMeet(acc, xaAirH2lMpArgKind(nth(j, alTail(alHead(edges))), kindMap, cset, pk)),
+		)
+	}
+}
+
+// Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> family
+// kind -> none).
+func xaAirH2lMpUpdateParams(ps any, j any, edges any, kindMap any, cset any, pk any, changed any) any {
+	if (ps == nil) {
+		return alCons(pk, changed)
+	} else {
+		pnm := nth(0, alHead(ps))
+		if (!(alTruthy(xaSbHasP(pnm, cset)))) {
+			return xaAirH2lMpUpdateParams(alTail(ps), alWrap((j + 1)), edges, kindMap, cset, pk, changed)
+		} else {
+			cur := func() any { if alTruthy(xaSbHasP(pnm, pk)) { return xaSbGetVal(pnm, pk) }; return alSym("top") }()
+			nk := xaAirH2lMpEdgesMeet(edges, j, kindMap, cset, pk, alSym("top"))
+			if (alEq(nk, alSym("top")) || alEqual(nk, cur)) {
+				return xaAirH2lMpUpdateParams(alTail(ps), alWrap((j + 1)), edges, kindMap, cset, pk, changed)
+			} else {
+				return xaAirH2lMpUpdateParams(
+					alTail(ps),
+					alWrap((j + 1)),
+					edges,
+					kindMap,
+					cset,
+					xaSbPut(pnm, nk, pk),
+					true,
+				)
+			}
+		}
+	}
+}
+
+// One pass over all candidate blocks; returns (pk . changed).
+func xaAirH2lMpPass(cands any, kindMap any, cset any, pk any, changed any) any {
+	if (cands == nil) {
+		return alCons(pk, changed)
+	} else {
+		c := alHead(cands)
+		r := xaAirH2lMpUpdateParams(nth(1, c), 0, nth(2, c), kindMap, cset, pk, changed)
+		return xaAirH2lMpPass(alTail(cands), kindMap, cset, alHead(r), alTail(r))
+	}
+}
+
+// Iterate passes to the greatest fixpoint; a run that has not converged within `iters` passes infers nothing.
+func xaAirH2lMpFix(cands any, kindMap any, cset any, pk any, iters any) any {
+	r := xaAirH2lMpPass(cands, kindMap, cset, pk, nil)
+	if (alTail(r) == nil) {
+		return alHead(r)
+	} else if (iters <= 0) {
+		return map[any]any{}
+	} else {
+		return xaAirH2lMpFix(cands, kindMap, cset, alHead(r), alWrap((iters - 1)))
+	}
+}
+
+// Copy the params that settled on a concrete kind into the kind map.
+func xaAirH2lMpMerge(ks any, pk any, kindMap any) any {
+	if (ks == nil) {
+		return kindMap
+	} else {
+		k := xaSbGetVal(alHead(ks), pk)
+		return xaAirH2lMpMerge(
+			alTail(ks),
+			pk,
+			func() any { if stringp(k) { return xaSbPut(alHead(ks), k, kindMap) }; return kindMap }(),
+		)
+	}
+}
+
+// Edge-based kinds for params of multi-predecessor blocks (loop headers, joins): a param gets the join of the kinds
+// every incoming terminator edge passes, with params passed around a cycle optimistically assumed to agree until some
+// edge disagrees (`sc` is the edge pair from xa-air-h2l-scan-meta). Lets h2l drop tag checks on loop-carried typed counters,
+// accumulators and lists (a `list` param tested non-nil is a pair).
+func xaAirH2lPropMultiPred(blocks any, nb any, sc any, kindMap any) any {
+	cands := xaAirH2lMpCands(blocks, 1, nb, alHead(sc), alTail(sc), nil)
+	cset := xaAirH2lMpCset(cands, kindMap, map[any]any{})
+	if (alLen(cset) == 0) {
+		return kindMap
+	} else {
+		pk := xaAirH2lMpFix(cands, kindMap, cset, map[any]any{}, alWrap((alWrap((3 * alLen(cset))) + 3)))
+		return xaAirH2lMpMerge(mapKeys(pk), pk, kindMap)
+	}
+}
+
+// Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt`, `'f64-to-str`, or
+// `'bin`) that can read `f64-unbox-map` directly.
+func xaAirH2lIsF64ConsumerOpP(op any, args any, dsts any, attrs any, valtbl any) any {
+	if (alEqual(op, "h.f64.unbox") &&
+		(xaListLen(args) == 1) &&
+		pairp(dsts) &&
+		(alTail(dsts) == nil) &&
+		alEqual(xaAirVOpType(nth(0, args), valtbl), "val") &&
+		alEqual(xaAirVDstType(alHead(dsts)), "f64")) {
+		return alSym("unbox")
+	} else if (alEqual(op, "call.rt") &&
+		pairp(dsts) &&
+		(alTail(dsts) == nil) &&
+		alTruthy(func() any {
+			d0ty := xaAirVDstType(alHead(dsts))
+			return ((d0ty == nil) || alEqual(d0ty, "val"))
+		}()) &&
+		(xaAirVGetAttr(attrs, "cap") == nil) &&
+		pairp(args) &&
+		alEq(xaAirVOpTag(nth(0, args)), alSym("imm-sym"))) {
+		cname := alStr(xaAirVOpArg1(nth(0, args)))
+		if (alEqual(cname, "rt_b_f64_sqrt") &&
+			(xaListLen(args) == 2) &&
+			alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) {
+			return alSym("sqrt")
+		} else if (alEqual(cname, "rt_b_f64_to_str") &&
+			(xaListLen(args) == 2) &&
+			alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) {
+			return alSym("f64-to-str")
+		} else if ((alEqual(cname, "rt_fbip_f64_vec_set") || alEqual(cname, "rt_fbip_f32_vec_set")) &&
+			(xaListLen(args) == 4) &&
+			(!(nth(0, alHead(dsts)) == nil)) &&
+			alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
+			alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
+			alEqual(xaAirVOpType(nth(2, args), valtbl), "val") &&
+			alEqual(xaAirVOpType(nth(3, args), valtbl), "val")) {
+			return alSym("f64-set")
+		} else if (((!(xaAirH2lF64BinLop(cname) == nil)) || (!(xaAirH2lF64CmpPred(cname) == nil))) &&
+			(xaListLen(args) == 3) &&
+			alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
+			alEqual(xaAirVOpType(nth(2, args), valtbl), "val")) {
+			return alSym("bin")
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Check whether an instruction produces a boxed `f64` (`h.f64.box`, known-f64 `f64` math/sqrt, `rt_b_f64`, or a
+// typed `f64-vec` element read) eligible for box elision.
+func xaAirH2lIsF64BoxCandP(op any, args any, origArgs any, dsts any, attrs any, valtbl any, blocks any, kmap any) any {
+	if (!(pairp(dsts) && (alTail(dsts) == nil))) {
+		return nil
+	} else {
+		d0ty := xaAirVDstType(alHead(dsts))
+		if (alEqual(op, "h.f64.box") &&
+			(xaListLen(args) == 1) &&
+			alEqual(xaAirVOpType(nth(0, args), valtbl), "f64") &&
+			((d0ty == nil) || alEqual(d0ty, "val")) &&
+			alEq(xaAirVOpTag(nth(0, args)), alSym("var"))) {
+			return true
+		} else if (alEqual(op, "call.rt") &&
+			((d0ty == nil) || alEqual(d0ty, "val")) &&
+			(xaAirVGetAttr(attrs, "cap") == nil) &&
+			pairp(args) &&
+			alEq(xaAirVOpTag(nth(0, args)), alSym("imm-sym"))) {
+			cname := alStr(xaAirVOpArg1(nth(0, args)))
+			if ((!(xaAirH2lF64BinLop(cname) == nil)) &&
+				(xaListLen(args) == 3) &&
+				alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
+				alEqual(xaAirVOpType(nth(2, args), valtbl), "val")) {
+				return alAnd(
+					alOr(
+						xaAirH2lOpIsKindP(nth(1, origArgs), kmap, "f64"),
+						func() any {
+							return xaAirH2lOpIsKindP(nth(1, args), kmap, "f64")
+						},
+					),
+					func() any {
+						return alOr(
+							xaAirH2lOpIsKindP(nth(2, origArgs), kmap, "f64"),
+							func() any {
+								return xaAirH2lOpIsKindP(nth(2, args), kmap, "f64")
+							},
+						)
+					},
+				)
+			} else if (alEqual(cname, "rt_b_f64_sqrt") &&
+				(xaListLen(args) == 2) &&
+				alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) {
+				return alOr(
+					xaAirH2lOpIsKindP(nth(1, origArgs), kmap, "f64"),
+					func() any {
+						return xaAirH2lOpIsKindP(nth(1, args), kmap, "f64")
+					},
+				)
+			} else if (alEqual(cname, "rt_b_f64") &&
+				(xaListLen(args) == 2) &&
+				alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) {
+				return true
+			} else if alTruthy(xaAirH2lTvecFloatP(xaAirH2lTvecRefKind(cname, args, origArgs, dsts, attrs, kmap, valtbl))) {
+				return true
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Boxes of raw f64 parameters may unbox from their dominating parameter in every block.
+// local
+func xaAirH2lPboxAdd(op any, dst any, args any, valtbl any, pbox any) any {
+	if (alEqual(op, "h.f64.box") &&
+		pairp(args) &&
+		(alTail(args) == nil) &&
+		alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
+		name := xaAirVOpArg1(alHead(args))
+		ve := xaAirVValEntry(name, valtbl)
+		if ((!(ve == nil)) && alEqual(alStr(nth(1, ve)), "f64") && alEqual(alStr(nth(5, ve)), "param")) {
+			return alPut(pbox, dst, name)
+		} else {
+			return pbox
+		}
+	} else {
+		return pbox
+	}
+}
+
+// Confirm post-propagation box-elision candidates and collect raw parameter boxes from the same shortlist.
+// local
+func xaAirH2lF64Sites(sites any, valtbl any, blocks any, subst any, kmap any, defBlk any, cands any, pbox any) any {
+	if (sites == nil) {
+		return []any{defBlk, cands, pbox}
+	} else {
+		site := alHead(sites)
+		ins := alTail(site)
+		dsts := xaAirInstDsts(ins)
+		dst := alHead(alHead(dsts))
+		op := alStr(xaAirInstOp(ins))
+		origArgs := xaAirInstArgs(ins)
+		args := xaAirH2lSubstOps(origArgs, subst)
+		cand := xaAirH2lIsF64BoxCandP(op, args, origArgs, dsts, xaAirInstAttrs(ins), valtbl, blocks, kmap)
+		return xaAirH2lF64Sites(
+			alTail(sites),
+			valtbl,
+			blocks,
+			subst,
+			kmap,
+			func() any { if alTruthy(cand) { return alPut(defBlk, dst, alHead(site)) }; return defBlk }(),
+			func() any { if alTruthy(cand) { return alCons(dst, cands) }; return cands }(),
+			xaAirH2lPboxAdd(op, dst, origArgs, valtbl, pbox),
+		)
+	}
+}
+
+// Mark every SSA variable (and its substitution root) referenced in arbitrary operands or terminators as
+// requiring a boxed representation.
+func xaAirH2lMarkVarsStk(stk any, subst any, mustBox any) any {
+	if (stk == nil) {
+		return mustBox
+	} else {
+		opnd := alHead(stk)
+		rem := alTail(stk)
+		if (!pairp(opnd)) {
+			return xaAirH2lMarkVarsStk(rem, subst, mustBox)
+		} else {
+			tag := alHead(opnd)
+			if alEq(tag, alSym("var")) {
+				vn := nth(1, opnd)
+				rv := xaAirH2lResolveVar(vn, subst, 0)
+				mb1 := xaSbPut(vn, true, mustBox)
+				return xaAirH2lMarkVarsStk(
+					rem,
+					subst,
+					func() any { if alEqual(rv, vn) { return mb1 }; return xaSbPut(rv, true, mb1) }(),
+				)
+			} else if alEq(tag, alSym("blk-ref")) {
+				return xaAirH2lMarkVarsStk(xaAppendFast(nth(2, opnd), rem), subst, mustBox)
+			} else if alEq(tag, alSym("sw-arm")) {
+				return xaAirH2lMarkVarsStk(alCons(nth(2, opnd), rem), subst, mustBox)
+			} else {
+				return xaAirH2lMarkVarsStk(rem, subst, mustBox)
+			}
+		}
+	}
+}
+
+// Mark an f64 consumer operand as `must-box` if it crosses a basic-block boundary, differs from its
+// substitution alias, or pairs with a non-f64 sibling.
+func xaAirH2lMarkF64Arg(opnd any, origOpnd any, b any, otherOp any, otherOrigOp any, isBin any, defBlk any, kmap any, pbox any, mustBox any) any {
+	mb0 := func() any {
+		if (alEq(xaAirVOpTag(origOpnd), alSym("var")) &&
+			((!(alEq(xaAirVOpTag(opnd), alSym("var")))) ||
+				(!(alEqual(xaAirVOpArg1(origOpnd), xaAirVOpArg1(opnd)))))) {
+			return xaSbPut(xaAirVOpArg1(origOpnd), true, mustBox)
+		} else {
+			return mustBox
+		}
+	}()
+	if (!(alEq(xaAirVOpTag(opnd), alSym("var")))) {
+		return mb0
+	} else {
+		vn := xaAirVOpArg1(opnd)
+		db := xaSbGetVal(vn, defBlk)
+		if (((db == nil) || (!(db == b))) && (!(alTruthy(xaSbHasP(vn, pbox))))) {
+			return xaSbPut(vn, true, mb0)
+		} else if (alTruthy(isBin) &&
+			(!(alTruthy(xaAirH2lOpIsKindP(otherOrigOp, kmap, "f64")) ||
+				alTruthy(xaAirH2lOpIsKindP(otherOp, kmap, "f64"))))) {
+			return xaSbPut(vn, true, mb0)
+		} else {
+			return mb0
+		}
+	}
+}
+
+// Scan a block's instructions to mark every SSA value that escapes an intra-block unboxed f64 consumer
+// as `must-box`.
+func xaAirH2lScanF64UsesInsts(insts any, i any, n any, b any, valtbl any, subst any, defBlk any, kmap any, pbox any, mustBox any) any {
+	if (i >= n) {
+		return mustBox
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		dsts := xaAirInstDsts(ins)
+		origArgs := xaAirInstArgs(ins)
+		args := xaAirH2lSubstOps(origArgs, subst)
+		ckind := xaAirH2lIsF64ConsumerOpP(op, args, dsts, xaAirInstAttrs(ins), valtbl)
+		nmb := func() any {
+			if alEq(ckind, alSym("unbox")) {
+				return xaAirH2lMarkF64Arg(
+					nth(0, args),
+					nth(0, origArgs),
+					b,
+					nil,
+					nil,
+					nil,
+					defBlk,
+					kmap,
+					pbox,
+					mustBox,
+				)
+			} else if alEq(ckind, alSym("sqrt")) {
+				return xaAirH2lMarkF64Arg(
+					nth(1, args),
+					nth(1, origArgs),
+					b,
+					nil,
+					nil,
+					nil,
+					defBlk,
+					kmap,
+					pbox,
+					mustBox,
+				)
+			} else if alEq(ckind, alSym("f64-to-str")) {
+				return xaAirH2lMarkF64Arg(
+					nth(1, args),
+					nth(1, origArgs),
+					b,
+					nil,
+					nil,
+					nil,
+					defBlk,
+					kmap,
+					pbox,
+					mustBox,
+				)
+			} else if alEq(ckind, alSym("f64-set")) {
+				mb1 := xaAirH2lMarkVarsStk([]any{nth(1, origArgs), nth(2, origArgs)}, subst, mustBox)
+				return xaAirH2lMarkF64Arg(nth(3, args), nth(3, origArgs), b, nil, nil, nil, defBlk, kmap, pbox, mb1)
+			} else if alEq(ckind, alSym("bin")) {
+				mb1 := xaAirH2lMarkF64Arg(
+					nth(1, args),
+					nth(1, origArgs),
+					b,
+					nth(2, args),
+					nth(2, origArgs),
+					true,
+					defBlk,
+					kmap,
+					pbox,
+					mustBox,
+				)
+				return xaAirH2lMarkF64Arg(
+					nth(2, args),
+					nth(2, origArgs),
+					b,
+					nth(1, args),
+					nth(1, origArgs),
+					true,
+					defBlk,
+					kmap,
+					pbox,
+					mb1,
+				)
+			} else {
+				return xaAirH2lMarkVarsStk(origArgs, subst, mustBox)
+			}
+		}()
+		return xaAirH2lScanF64UsesInsts(insts, alWrap((i + 1)), n, b, valtbl, subst, defBlk, kmap, pbox, nmb)
+	}
+}
+
+// Mark the edge arguments of one `blk-ref` as `must-box`, except an argument defined in this block `b` that flows into
+// an unboxed f64 parameter (`conv`): its raw value is still in the block's `f64-unbox-map` at the terminator.
+func xaAirH2lFpMarkEdgeArgs(args any, qs any, b any, subst any, defBlk any, conv any, mustBox any) any {
+	if (args == nil) {
+		return mustBox
+	} else {
+		a := alHead(args)
+		q := func() any { if pairp(qs) { return alHead(qs) }; return nil }()
+		rv := func() any { if alEq(xaAirVOpTag(a), alSym("var")) { return xaAirH2lResolveVar(xaAirVOpArg1(a), subst, 0) }; return nil }()
+		keep := alAnd(
+			(!(rv == nil)),
+			func() any {
+				return alAnd(
+					pairp(q),
+					func() any {
+						return alAnd(xaSbHasP(nth(0, q), conv), func() any { return alEqual(xaSbGetVal(rv, defBlk), b) })
+					},
+				)
+			},
+		)
+		return xaAirH2lFpMarkEdgeArgs(
+			alTail(args),
+			func() any { if pairp(qs) { return alTail(qs) }; return nil }(),
+			b,
+			subst,
+			defBlk,
+			conv,
+			func() any { if alTruthy(keep) { return mustBox }; return xaAirH2lMarkVarsStk([]any{a}, subst, mustBox) }(),
+		)
+	}
+}
+
+// Mark terminator operands as `must-box` (see `xa-air-h2l-fp-mark-edge-args` for edges into unboxed f64 params).
+func xaAirH2lFpMarkTerm(ops any, b any, subst any, defBlk any, conv any, bpm any, mustBox any) any {
+	if (ops == nil) {
+		return mustBox
+	} else {
+		o := alHead(ops)
+		if (pairp(o) && alEq(alHead(o), alSym("blk-ref"))) {
+			return xaAirH2lFpMarkTerm(
+				alTail(ops),
+				b,
+				subst,
+				defBlk,
+				conv,
+				bpm,
+				xaAirH2lFpMarkEdgeArgs(nth(2, o), xaSbGetVal(nth(1, o), bpm), b, subst, defBlk, conv, mustBox),
+			)
+		} else if (pairp(o) && alEq(alHead(o), alSym("sw-arm"))) {
+			return xaAirH2lFpMarkTerm(alCons(nth(2, o), alTail(ops)), b, subst, defBlk, conv, bpm, mustBox)
+		} else {
+			return xaAirH2lFpMarkTerm(
+				alTail(ops),
+				b,
+				subst,
+				defBlk,
+				conv,
+				bpm,
+				xaAirH2lMarkVarsStk([]any{o}, subst, mustBox),
+			)
+		}
+	}
+}
+
+// Scan all instructions and terminators of a function to compute the complete `must-box` set for f64
+// box-elision analysis.
+func xaAirH2lScanF64UsesBlks(blocks any, b any, nb any, valtbl any, subst any, defBlk any, kmap any, conv any, bpm any, pbox any, mustBox any) any {
+	if (b >= nb) {
+		return mustBox
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		mb1 := xaAirH2lScanF64UsesInsts(insts, 0, alLen(insts), b, valtbl, subst, defBlk, kmap, pbox, mustBox)
+		term := xaAirBlkTerm(blk)
+		mb2 := func() any {
+			if (term == nil) {
+				return mb1
+			} else if (alLen(conv) == 0) {
+				return xaAirH2lMarkVarsStk(xaAirTermArgs(term), subst, mb1)
+			} else {
+				return xaAirH2lFpMarkTerm(xaAirTermArgs(term), b, subst, defBlk, conv, bpm, mb1)
+			}
+		}()
+		return xaAirH2lScanF64UsesBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			valtbl,
+			subst,
+			defBlk,
+			kmap,
+			conv,
+			bpm,
+			pbox,
+			mb2,
+		)
+	}
+}
+
+// Subtract `must-box` variables from box-elision candidates to form the final `elide-box-set`.
+func xaAirH2lBuildElideSet(cands XaAirLStrList, mustBox XaAirLStrSet, acc XaAirLStrSet) XaAirLStrSet {
+	if (cands == nil) {
+		return acc
+	} else {
+		v := alHead(cands)
+		return xaAirH2lBuildElideSet(
+			alTail(cands),
+			mustBox,
+			func() any { if alHas(mustBox, v) { return acc }; return alPut(acc, v, true) }(),
+		)
+	}
+}
+
+// For converted loop edges, preserve the same-block test even when substitution roots are not box candidates.
+// local
+func xaAirH2lSingleDefBlocks(blocks any, b any, nb any, insts any, i any, n any, acc any) any {
+	if (i < n) {
+		ds := xaAirInstDsts(alVecRef(insts, i))
+		return xaAirH2lSingleDefBlocks(
+			blocks,
+			b,
+			nb,
+			insts,
+			alWrap((i + 1)),
+			n,
+			func() any { if (pairp(ds) && (alTail(ds) == nil)) { return alPut(acc, alHead(alHead(ds)), alWrap((b - 1))) }; return acc }(),
+		)
+	} else if (b >= nb) {
+		return acc
+	} else {
+		v := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaAirH2lSingleDefBlocks(blocks, alWrap((b + 1)), nb, v, 0, alLen(v), acc)
+	}
+}
+
+// Compute the subset of box candidates whose uses can consume their unboxed representations.
+// local
+func xaAirH2lF64ElideSet(blocks any, nb any, valtbl any, subst any, kmap any, conv any, bpm any, info any) any {
+	cands := nth(1, info)
+	if (cands == nil) {
+		return map[any]any{}
+	} else {
+		defs := func() any { if (alLen(conv) == 0) { return alHead(info) }; return xaAirH2lSingleDefBlocks(blocks, 0, nb, nil, 0, 0, map[any]any{}) }()
+		mb := xaAirH2lScanF64UsesBlks(
+			blocks,
+			0,
+			nb,
+			valtbl,
+			subst,
+			defs,
+			kmap,
+			conv,
+			bpm,
+			nth(2, info),
+			map[any]any{},
+		)
+		return xaAirH2lBuildElideSet(cands, mb, map[any]any{})
+	}
+}
+
+// Drop candidates used by an instruction or terminator of another block.
+func xaAirH2lLocalfPrune(blocks any, b any, nb any, cands any) any {
+	if (b >= nb) {
+		return cands
+	} else {
+		blk := alVecRef(blocks, b)
+		term := xaAirBlkTerm(blk)
+		c1 := xaAirH2lLocalfPruneInsts(xaAirBlkInsts(blk), 0, b, cands)
+		return xaAirH2lLocalfPrune(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			func() any { if (term == nil) { return c1 }; return xaAirH2lLocalfPruneOps(xaAirTermArgs(term), b, c1) }(),
+		)
+	}
+}
+
+// Prune over one block's instruction operands.
+func xaAirH2lLocalfPruneInsts(insts any, i any, b any, cands any) any {
+	if (i >= alLen(insts)) {
+		return cands
+	} else {
+		return xaAirH2lLocalfPruneInsts(
+			insts,
+			alWrap((i + 1)),
+			b,
+			xaAirH2lLocalfPruneOps(xaAirInstArgs(alVecRef(insts, i)), b, cands),
+		)
+	}
+}
+
+// Prune over an operand list (nested `blk-ref`/`sw-arm` arguments included).
+func xaAirH2lLocalfPruneOps(ops any, b any, cands any) any {
+	if (ops == nil) {
+		return cands
+	} else {
+		o := alHead(ops)
+		if (!pairp(o)) {
+			return xaAirH2lLocalfPruneOps(alTail(ops), b, cands)
+		} else if alEq(alHead(o), alSym("var")) {
+			db := xaSbGetVal(nth(1, o), cands)
+			return xaAirH2lLocalfPruneOps(
+				alTail(ops),
+				b,
+				func() any { if ((db == nil) || (db == b)) { return cands }; return alDel(cands, nth(1, o)) }(),
+			)
+		} else if alEq(alHead(o), alSym("blk-ref")) {
+			return xaAirH2lLocalfPruneOps(xaAppendFast(nth(2, o), alTail(ops)), b, cands)
+		} else if alEq(alHead(o), alSym("sw-arm")) {
+			return xaAirH2lLocalfPruneOps(alCons(nth(2, o), alTail(ops)), b, cands)
+		} else {
+			return xaAirH2lLocalfPruneOps(alTail(ops), b, cands)
+		}
+	}
+}
+
+// Union of two `name -> raw` maps (entries of `b` win).
+func xaAirH2lMergeMaps(ks any, b any, a any) any {
+	if (ks == nil) {
+		return a
+	} else {
+		return xaAirH2lMergeMaps(alTail(ks), b, xaSbPut(alHead(ks), xaSbGetVal(alHead(ks), b), a))
+	}
+}
+
+// Map block names to their AIR-H parameter lists (edge positions -> target parameters).
+func xaAirH2lFpBparams(blocks any, b any, nb any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		blk := alVecRef(blocks, b)
+		return xaAirH2lFpBparams(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			xaSbPut(xaAirBlkName(blk), xaAirBlkParams(blk), acc),
+		)
+	}
+}
+
+// True when an operand list holds only SSA variables.
+func xaAirH2lFpAllVarsP(ops any) any {
+	if (ops == nil) {
+		return true
+	} else if alEq(xaAirVOpTag(alHead(ops)), alSym("var")) {
+		return xaAirH2lFpAllVarsP(alTail(ops))
+	} else {
+		return nil
+	}
+}
+
+// Unbox only arguments of unconditional jumps; a load on a conditional edge could execute on its untaken path.
+// local
+func xaAirH2lFpEdgesOkP(edges any, nps any, blocks any) any {
+	if (edges == nil) {
+		return true
+	} else {
+		edge := alHead(edges)
+		args := alTail(edge)
+		term := xaAirBlkTerm(alVecRef(blocks, alHead(edge)))
+		return alAnd(
+			alEqual(alStr(xaAirTermOp(term)), "jump"),
+			func() any {
+				return alAnd(
+					(xaListLen(args) == nps),
+					func() any {
+						return alAnd(
+							xaAirH2lFpAllVarsP(args),
+							func() any {
+								return xaAirH2lFpEdgesOkP(alTail(edges), nps, blocks)
+							},
+						)
+					},
+				)
+			},
+		)
+	}
+}
+
+// Add a block's `val` parameters whose kind is `f64` to the candidate set.
+func xaAirH2lFpCandParams(ps any, kmap any, acc any) any {
+	if (ps == nil) {
+		return acc
+	} else {
+		p := alHead(ps)
+		return xaAirH2lFpCandParams(
+			alTail(ps),
+			kmap,
+			func() any { if (alEqual(alStr(nth(1, p)), "val") && alEqual(xaSbGetVal(nth(0, p), kmap), "f64")) { return xaSbPut(nth(0, p), true, acc) }; return acc }(),
+		)
+	}
+}
+
+// Candidate parameters of non-entry, non-handler `loop-header` blocks that no instruction operand names, that only
+// unconditional `jump`s enter, and whose incoming edges all pass one variable per parameter.
+// local
+func xaAirH2lFpCands(blocks any, b any, nb any, emap any, irefs any, kmap any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		blk := alVecRef(blocks, b)
+		bname := xaAirBlkName(blk)
+		ps := xaAirBlkParams(blk)
+		attrs := xaAirBlkAttrs(blk)
+		edges := xaSbGetVal(bname, emap)
+		ok := alAnd(
+			pairp(ps),
+			func() any {
+				return alAnd(
+					pairp(edges),
+					func() any {
+						return alAnd(
+							xaAirVHasAttrP(attrs, "loop-header"),
+							func() any {
+								return alAnd(
+									(!(alTruthy(xaAirVHasAttrP(attrs, "handler")))),
+									func() any {
+										return alAnd(
+											(xaSbGetVal(bname, irefs) == nil),
+											func() any {
+												return xaAirH2lFpEdgesOkP(edges, xaListLen(ps), blocks)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		return xaAirH2lFpCands(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			emap,
+			irefs,
+			kmap,
+			func() any { if alTruthy(ok) { return xaAirH2lFpCandParams(ps, kmap, acc) }; return acc }(),
+		)
+	}
+}
+
+// Mark every candidate variable occurring anywhere in an operand stack (nested `blk-ref`/`sw-arm` included) as bad.
+func xaAirH2lFpBadOps(stk any, cands any, bad any) any {
+	if (stk == nil) {
+		return bad
+	} else {
+		o := alHead(stk)
+		rem := alTail(stk)
+		if (!pairp(o)) {
+			return xaAirH2lFpBadOps(rem, cands, bad)
+		} else if alEq(alHead(o), alSym("var")) {
+			return xaAirH2lFpBadOps(
+				rem,
+				cands,
+				func() any { if alTruthy(xaSbHasP(nth(1, o), cands)) { return xaSbPut(nth(1, o), true, bad) }; return bad }(),
+			)
+		} else if alEq(alHead(o), alSym("blk-ref")) {
+			return xaAirH2lFpBadOps(xaAppendFast(nth(2, o), rem), cands, bad)
+		} else if alEq(alHead(o), alSym("sw-arm")) {
+			return xaAirH2lFpBadOps(alCons(nth(2, o), rem), cands, bad)
+		} else {
+			return xaAirH2lFpBadOps(rem, cands, bad)
+		}
+	}
+}
+
+// A candidate operand of a binary f64 op stays raw only when the other operand is known f64 (else the op's cold
+// runtime fallback would need the box).
+func xaAirH2lFpBinOpnd(opnd any, other any, otherOrig any, cands any, kmap any, bad any) any {
+	if (alEq(xaAirVOpTag(opnd), alSym("var")) &&
+		alTruthy(xaSbHasP(xaAirVOpArg1(opnd), cands)) &&
+		(!(alTruthy(xaAirH2lOpIsKindP(other, kmap, "f64")) ||
+			alTruthy(xaAirH2lOpIsKindP(otherOrig, kmap, "f64"))))) {
+		return xaSbPut(xaAirVOpArg1(opnd), true, bad)
+	} else {
+		return bad
+	}
+}
+
+// Scan one block's instructions: candidates are fine as inline f64 consumer operands, bad anywhere else.
+func xaAirH2lFpScanInsts(insts any, i any, n any, subst any, valtbl any, cands any, kmap any, bad any) any {
+	if (i >= n) {
+		return bad
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		origArgs := xaAirInstArgs(ins)
+		args := xaAirH2lSubstOps(origArgs, subst)
+		ck := func() any { if alEqual(op, "h.refine") { return alSym("skip") }; return xaAirH2lIsF64ConsumerOpP(op, args, xaAirInstDsts(ins), xaAirInstAttrs(ins), valtbl) }()
+		nbad := func() any {
+			if (alEq(ck, alSym("skip")) ||
+				alEq(ck, alSym("unbox")) ||
+				alEq(ck, alSym("sqrt")) ||
+				alEq(ck, alSym("f64-to-str"))) {
+				return bad
+			} else if alEq(ck, alSym("bin")) {
+				return xaAirH2lFpBinOpnd(
+					nth(2, args),
+					nth(1, args),
+					nth(1, origArgs),
+					cands,
+					kmap,
+					xaAirH2lFpBinOpnd(nth(1, args), nth(2, args), nth(2, origArgs), cands, kmap, bad),
+				)
+			} else {
+				return xaAirH2lFpBadOps(args, cands, bad)
+			}
+		}()
+		return xaAirH2lFpScanInsts(insts, alWrap((i + 1)), n, subst, valtbl, cands, kmap, nbad)
+	}
+}
+
+// Record the edge uses of one `blk-ref`: a candidate passed to a candidate parameter depends on it, to anything
+// else it is bad. Returns `(bad . deps)`.
+func xaAirH2lFpEdgeUses(args any, qs any, cands any, bad any, deps any) any {
+	if (args == nil) {
+		return alCons(bad, deps)
+	} else {
+		a := alHead(args)
+		q := func() any { if pairp(qs) { return alHead(qs) }; return nil }()
+		v := func() any { if alEq(xaAirVOpTag(a), alSym("var")) { return xaAirVOpArg1(a) }; return nil }()
+		if ((v == nil) || (!(alTruthy(xaSbHasP(v, cands))))) {
+			return xaAirH2lFpEdgeUses(
+				alTail(args),
+				func() any { if pairp(qs) { return alTail(qs) }; return nil }(),
+				cands,
+				bad,
+				deps,
+			)
+		} else if (pairp(q) && alTruthy(xaSbHasP(nth(0, q), cands))) {
+			return xaAirH2lFpEdgeUses(
+				alTail(args),
+				alTail(qs),
+				cands,
+				bad,
+				xaSbPut(v, alCons(nth(0, q), xaSbGetVal(v, deps)), deps),
+			)
+		} else {
+			return xaAirH2lFpEdgeUses(
+				alTail(args),
+				func() any { if pairp(qs) { return alTail(qs) }; return nil }(),
+				cands,
+				xaSbPut(v, true, bad),
+				deps,
+			)
+		}
+	}
+}
+
+// Scan terminator operands: edges via `xa-air-h2l-fp-edge-uses`, a lone candidate under `ret` is fine, anything else
+// bad. Returns `(bad . deps)`.
+func xaAirH2lFpScanTerm(ops any, cands any, bpm any, bad any, deps any) any {
+	if (ops == nil) {
+		return alCons(bad, deps)
+	} else {
+		o := alHead(ops)
+		if (pairp(o) && alEq(alHead(o), alSym("blk-ref"))) {
+			r := xaAirH2lFpEdgeUses(nth(2, o), xaSbGetVal(nth(1, o), bpm), cands, bad, deps)
+			return xaAirH2lFpScanTerm(alTail(ops), cands, bpm, alHead(r), alTail(r))
+		} else if (pairp(o) && alEq(alHead(o), alSym("sw-arm"))) {
+			return xaAirH2lFpScanTerm(alCons(nth(2, o), alTail(ops)), cands, bpm, bad, deps)
+		} else {
+			return xaAirH2lFpScanTerm(alTail(ops), cands, bpm, xaAirH2lFpBadOps([]any{o}, cands, bad), deps)
+		}
+	}
+}
+
+// Scan every block for candidate uses, returning `((bad . deps) . rets)` where `rets` holds the candidates a
+// single-value `ret` returns.
+func xaAirH2lFpScanBlks(blocks any, b any, nb any, subst any, valtbl any, cands any, kmap any, bpm any, bad any, deps any, rets any) any {
+	if (b >= nb) {
+		return alCons(alCons(bad, deps), rets)
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		bad1 := xaAirH2lFpScanInsts(insts, 0, alLen(insts), subst, valtbl, cands, kmap, bad)
+		term := xaAirBlkTerm(blk)
+		targs := func() any { if (term == nil) { return nil }; return xaAirH2lSubstOps(xaAirTermArgs(term), subst) }()
+		top := func() any { if (term == nil) { return "" }; return alStr(xaAirTermOp(term)) }()
+		ret1 := (alEqual(top, "ret") &&
+			pairp(targs) &&
+			(alTail(targs) == nil) &&
+			alEq(xaAirVOpTag(alHead(targs)), alSym("var")))
+		r := func() any {
+			if (term == nil) {
+				return alCons(bad1, deps)
+			} else if alTruthy(ret1) {
+				return alCons(bad1, deps)
+			} else if (alEqual(top, "jump") || alEqual(top, "br") || alEqual(top, "switch")) {
+				return xaAirH2lFpScanTerm(targs, cands, bpm, bad1, deps)
+			} else {
+				return alCons(xaAirH2lFpBadOps(targs, cands, bad1), deps)
+			}
+		}()
+		return xaAirH2lFpScanBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			subst,
+			valtbl,
+			cands,
+			kmap,
+			bpm,
+			alHead(r),
+			alTail(r),
+			func() any { if alTruthy(ret1) { return xaSbPut(xaAirVOpArg1(alHead(targs)), true, rets) }; return rets }(),
+		)
+	}
+}
+
+// Candidates that are neither bad nor (transitively) passed to a dropped candidate parameter.
+func xaAirH2lFpKeep(names any, bad any, deps any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		return xaAirH2lFpKeep(
+			alTail(names),
+			bad,
+			deps,
+			func() any { if alTruthy(xaSbHasP(alHead(names), bad)) { return acc }; return xaSbPut(alHead(names), true, acc) }(),
+		)
+	}
+}
+
+// Drop every kept candidate with a dependency outside the kept set; returns `(set . changed)`.
+func xaAirH2lFpPrune(names any, deps any, keep any, changed any) any {
+	if (names == nil) {
+		return alCons(keep, changed)
+	} else {
+		v := alHead(names)
+		ds := xaSbGetVal(v, deps)
+		ok := xaAirH2lFpAllInP(ds, keep)
+		if (alTruthy(ok) || (!(alTruthy(xaSbHasP(v, keep))))) {
+			return xaAirH2lFpPrune(alTail(names), deps, keep, changed)
+		} else {
+			return xaAirH2lFpPrune(alTail(names), deps, alDel(keep, v), true)
+		}
+	}
+}
+
+// True when every name of a list is in set `m`.
+func xaAirH2lFpAllInP(xs any, m any) any {
+	if (xs == nil) {
+		return true
+	} else if alTruthy(xaSbHasP(alHead(xs), m)) {
+		return xaAirH2lFpAllInP(alTail(xs), m)
+	} else {
+		return nil
+	}
+}
+
+// Iterate `xa-air-h2l-fp-prune` to its fixpoint (each pass removes at least one name, so it terminates).
+func xaAirH2lFpPruneFix(deps any, keep any) any {
+	r := xaAirH2lFpPrune(mapKeys(keep), deps, keep, nil)
+	if alTruthy(alTail(r)) {
+		return xaAirH2lFpPruneFix(deps, alHead(r))
+	} else {
+		return alHead(r)
+	}
+}
+
+// Selected parameters that need a memo: those returned by a `ret`, and (transitively) those passed to one that does.
+func xaAirH2lFpMemoFix(names any, deps any, keep any, memo any) any {
+	r := xaAirH2lFpMemoPass(names, deps, keep, memo, nil)
+	if alTruthy(alTail(r)) {
+		return xaAirH2lFpMemoFix(names, deps, keep, alHead(r))
+	} else {
+		return alHead(r)
+	}
+}
+
+// One propagation pass of `xa-air-h2l-fp-memo-fix`; returns `(memo . changed)`.
+func xaAirH2lFpMemoPass(names any, deps any, keep any, memo any, changed any) any {
+	if (names == nil) {
+		return alCons(memo, changed)
+	} else {
+		v := alHead(names)
+		if (alTruthy(xaSbHasP(v, memo)) ||
+			(!(alTruthy(xaSbHasP(v, keep)))) ||
+			(!(alTruthy(xaAirH2lFpAnyInP(xaSbGetVal(v, deps), memo))))) {
+			return xaAirH2lFpMemoPass(alTail(names), deps, keep, memo, changed)
+		} else {
+			return xaAirH2lFpMemoPass(alTail(names), deps, keep, xaSbPut(v, true, memo), true)
+		}
+	}
+}
+
+// True when some name of a list is in set `m`.
+func xaAirH2lFpAnyInP(xs any, m any) any {
+	if (xs == nil) {
+		return nil
+	} else if alTruthy(xaSbHasP(alHead(xs), m)) {
+		return true
+	} else {
+		return xaAirH2lFpAnyInP(alTail(xs), m)
+	}
+}
+
+// Kept members of a candidate set.
+func xaAirH2lFpOnlyKept(names any, keep any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		return xaAirH2lFpOnlyKept(
+			alTail(names),
+			keep,
+			func() any { if alTruthy(xaSbHasP(alHead(names), keep)) { return xaSbPut(alHead(names), true, acc) }; return acc }(),
+		)
+	}
+}
+
+// The loop-carried f64 parameters to unbox and the subset needing a memo. Build the block-parameter index only
+// when at least one candidate needs edge-use analysis.
+// local
+func xaAirH2lFpSelect(blocks any, nb any, escan any, kmap any, subst any, valtbl any) any {
+	cands := xaAirH2lFpCands(blocks, 1, nb, alHead(escan), alTail(escan), kmap, map[any]any{})
+	if (alLen(cands) == 0) {
+		return []any{cands, map[any]any{}, nil}
+	} else {
+		bpm := xaAirH2lFpBparams(blocks, 0, nb, map[any]any{})
+		r := xaAirH2lFpScanBlks(
+			blocks,
+			0,
+			nb,
+			subst,
+			valtbl,
+			cands,
+			kmap,
+			bpm,
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+		)
+		deps := alTail(alHead(r))
+		keep := xaAirH2lFpPruneFix(deps, xaAirH2lFpKeep(mapKeys(cands), alHead(alHead(r)), deps, map[any]any{}))
+		names := mapKeys(keep)
+		return []any{
+			keep,
+			xaAirH2lFpMemoFix(
+				names,
+				deps,
+				keep,
+				xaAirH2lFpOnlyKept(mapKeys(alTail(r)), keep, map[any]any{}),
+			),
+			bpm,
+		}
+	}
+}
+
+// Assign fresh raw `f64` names (and memo `val` names where `memo` asks) to each selected parameter: returns
+// `((conv . seed) . st)` with `conv`: name -> (raw . memo-or-nil) and `seed`: name -> raw (the `f64-unbox-map` every
+// block starts with).
+func xaAirH2lFpNames(names any, memo any, conv any, seed any, st any) any {
+	if (names == nil) {
+		return alCons(alCons(conv, seed), st)
+	} else {
+		rr := xaAirH2lFreshVal(st)
+		mr := func() any { if alTruthy(xaSbHasP(alHead(names), memo)) { return xaAirH2lFreshVal(alTail(rr)) }; return alCons(nil, alTail(rr)) }()
+		return xaAirH2lFpNames(
+			alTail(names),
+			memo,
+			xaSbPut(alHead(names), alCons(alHead(rr), alHead(mr)), conv),
+			xaSbPut(alHead(names), alHead(rr), seed),
+			alTail(mr),
+		)
+	}
+}
+
+// Rewrite a block's parameters: each selected one becomes its raw `f64` parameter, and the memo `val` parameters are
+// appended in order.
+func xaAirH2lFpBlockParams(ps any, conv any, pacc any, macc any) any {
+	if (ps == nil) {
+		return xaAppendFast(reverse(pacc), reverse(macc))
+	} else {
+		p := alHead(ps)
+		c := xaSbGetVal(nth(0, p), conv)
+		if (c == nil) {
+			return xaAirH2lFpBlockParams(alTail(ps), conv, alCons(p, pacc), macc)
+		} else {
+			return xaAirH2lFpBlockParams(
+				alTail(ps),
+				conv,
+				alCons([]any{alHead(c), "f64", nil}, pacc),
+				func() any { if (alTail(c) == nil) { return macc }; return alCons([]any{alTail(c), "val", nil}, macc) }(),
+			)
+		}
+	}
+}
+
+// Raw f64 operand and (when `want-memo`) memo operand for edge argument `a` into a selected parameter: a selected
+// parameter forwards its own pair; a value with a live unboxed register passes it (memo `nil` when its box was elided,
+// else the box); any other (known f64) value is loaded. Returns `((raw . memo) . st)`.
+func xaAirH2lFpEdgeArg(a any, conv any, wantMemo any, st any) any {
+	v := xaAirVOpArg1(a)
+	c := xaSbGetVal(v, conv)
+	uv := xaSbGetVal(v, xaAirH2lStF64map(st))
+	if (!(c == nil)) {
+		return alCons(alCons([]any{alSym("var"), alHead(c)}, func() any { if alTruthy(wantMemo) { return []any{alSym("var"), alTail(c)} }; return nil }()), st)
+	} else if ((!(uv == nil)) && alTruthy(xaSbHasP(v, xaAirH2lStElidebox(st)))) {
+		if alTruthy(wantMemo) {
+			nr := xaAirH2lEmitFresh("val", "h.const", []any{[]any{alSym("imm-nil")}}, st)
+			return alCons(alCons([]any{alSym("var"), uv}, []any{alSym("var"), alHead(nr)}), alTail(nr))
+		} else {
+			return alCons(alCons([]any{alSym("var"), uv}, nil), st)
+		}
+	} else if (!(uv == nil)) {
+		return alCons(alCons([]any{alSym("var"), uv}, a), st)
+	} else {
+		lr := xaAirH2lEmitFresh(
+			"f64",
+			"l.load",
+			[]any{[]any{alSym("imm-type"), "f64"}, a, []any{alSym("imm-i"), 3}},
+			st,
+		)
+		return alCons(alCons([]any{alSym("var"), alHead(lr)}, a), alTail(lr))
+	}
+}
+
+// Rewrite the arguments of one edge into a block with selected parameters (memo arguments appended in order).
+// Returns `(args . st)`.
+func xaAirH2lFpEdgeArgs(args any, qs any, conv any, racc any, macc any, st any) any {
+	if (args == nil) {
+		return alCons(xaAppendFast(reverse(racc), reverse(macc)), st)
+	} else {
+		a := alHead(args)
+		q := func() any { if pairp(qs) { return alHead(qs) }; return nil }()
+		if (pairp(q) && alTruthy(xaSbHasP(nth(0, q), conv))) {
+			wm := (!(alTail(xaSbGetVal(nth(0, q), conv)) == nil))
+			r := xaAirH2lFpEdgeArg(a, conv, wm, st)
+			return xaAirH2lFpEdgeArgs(
+				alTail(args),
+				alTail(qs),
+				conv,
+				alCons(alHead(alHead(r)), racc),
+				func() any { if alTruthy(wm) { return alCons(alTail(alHead(r)), macc) }; return macc }(),
+				alTail(r),
+			)
+		} else {
+			return xaAirH2lFpEdgeArgs(
+				alTail(args),
+				func() any { if pairp(qs) { return alTail(qs) }; return nil }(),
+				conv,
+				alCons(a, racc),
+				macc,
+				st,
+			)
+		}
+	}
+}
+
+// Rewrite the `blk-ref`/`sw-arm` operands of a terminator for targets with selected parameters. Returns `(ops . st)`.
+func xaAirH2lFpTermOps(ops any, conv any, bpm any, acc any, st any) any {
+	if (ops == nil) {
+		return alCons(reverse(acc), st)
+	} else {
+		o := alHead(ops)
+		if (pairp(o) && alEq(alHead(o), alSym("blk-ref"))) {
+			r := xaAirH2lFpEdgeArgs(nth(2, o), xaSbGetVal(nth(1, o), bpm), conv, nil, nil, st)
+			return xaAirH2lFpTermOps(
+				alTail(ops),
+				conv,
+				bpm,
+				alCons([]any{alSym("blk-ref"), nth(1, o), alHead(r)}, acc),
+				alTail(r),
+			)
+		} else if (pairp(o) &&
+			alEq(alHead(o), alSym("sw-arm")) &&
+			pairp(nth(2, o)) &&
+			alEq(alHead(nth(2, o)), alSym("blk-ref"))) {
+			b := nth(2, o)
+			r := xaAirH2lFpEdgeArgs(nth(2, b), xaSbGetVal(nth(1, b), bpm), conv, nil, nil, st)
+			return xaAirH2lFpTermOps(
+				alTail(ops),
+				conv,
+				bpm,
+				alCons([]any{alSym("sw-arm"), nth(1, o), []any{alSym("blk-ref"), nth(1, b), alHead(r)}}, acc),
+				alTail(r),
+			)
+		} else {
+			return xaAirH2lFpTermOps(alTail(ops), conv, bpm, alCons(o, acc), st)
+		}
+	}
+}
+
+// Close the current block with a (substituted) terminator, unboxing edges into selected parameters; a `ret` of a
+// selected parameter returns its memo box when present and boxes the raw value otherwise.
+func xaAirH2lFpClose(term any, conv any, bpm any, st any) any {
+	top := alStr(xaAirTermOp(term))
+	targs := xaAirTermArgs(term)
+	src := xaAirTermSrc(term)
+	tattrs := xaAirTermAttrs(term)
+	c := func() any {
+		if (alEqual(top, "ret") &&
+			pairp(targs) &&
+			(alTail(targs) == nil) &&
+			alEq(xaAirVOpTag(alHead(targs)), alSym("var"))) {
+			return xaSbGetVal(xaAirVOpArg1(alHead(targs)), conv)
+		} else {
+			return nil
+		}
+	}()
+	if (!(c == nil)) {
+		wr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{[]any{alSym("var"), alTail(c)}}, st)
+		cr := xaAirH2lEmitFresh(
+			"b1",
+			"l.eq",
+			[]any{[]any{alSym("var"), alHead(wr)}, []any{alSym("imm-i"), 7}},
+			alTail(wr),
+		)
+		brb := xaAirH2lFreshBlk(alTail(cr))
+		brr := xaAirH2lFreshBlk(alTail(brb))
+		st1 := xaAirH2lCloseBlk(
+			xaAirH2lBrTerm(alHead(cr), alHead(brb), nil, alHead(brr), nil, src),
+			alTail(brr),
+		)
+		st2 := xaAirH2lCloseBlk(
+			xaAirMkTerm("ret", []any{[]any{alSym("var"), alTail(c)}}, src, tattrs),
+			xaAirH2lOpenBlk(alHead(brr), nil, nil, st1),
+		)
+		bxr := xaAirH2lBoxF64To(alHead(c), nil, nil, nil, xaAirH2lOpenBlk(alHead(brb), nil, nil, st2))
+		return xaAirH2lCloseBlk(
+			xaAirMkTerm("ret", []any{[]any{alSym("var"), alHead(bxr)}}, src, tattrs),
+			alTail(bxr),
+		)
+	} else if (alEqual(top, "jump") || alEqual(top, "br") || alEqual(top, "switch")) {
+		r := xaAirH2lFpTermOps(targs, conv, bpm, nil, st)
+		return xaAirH2lCloseBlk(xaAirMkTerm(xaAirTermOp(term), alHead(r), src, tattrs), alTail(r))
+	} else {
+		return xaAirH2lCloseBlk(term, st)
+	}
+}
+
+// Lower all AIR-H instructions in a block's instruction vector sequentially into AIR-L.
+func xaAirH2lInstsLoop(insts any, i any, n any, valtbl any, blocks any, st any) any {
+	if (i >= n) {
+		return st
+	} else {
+		return xaAirH2lInstsLoop(
+			insts,
+			alWrap((i + 1)),
+			n,
+			valtbl,
+			blocks,
+			xaAirH2lInst(alVecRef(insts, i), valtbl, blocks, st),
+		)
+	}
+}
+
+// Lower every basic block of a function from AIR-H to AIR-L, resetting `f64-unbox-map` per block (to the raw
+// registers of unboxed f64 parameters, `fp` = `(conv seed bpm)` or nil) and substituting terminator operands.
+func xaAirH2lBlksLoop(blocks any, b any, nb any, valtbl any, fp any, seed any, st any) any {
+	if (b >= nb) {
+		return st
+	} else {
+		blk := alVecRef(blocks, b)
+		bname := xaAirBlkName(blk)
+		bparams0 := xaAirBlkParams(blk)
+		bparams := func() any { if (fp == nil) { return bparams0 }; return xaAirH2lFpBlockParams(bparams0, nth(0, fp), nil, nil) }()
+		battrs := xaAirBlkAttrs(blk)
+		insts := xaAirBlkInsts(blk)
+		term := xaAirBlkTerm(blk)
+		st1 := xaAirH2lStSetF64map(xaAirH2lOpenBlk(bname, bparams, battrs, xaAirH2lVsEnter(b, st)), seed)
+		vs1 := xaAirH2lStVs(st1)
+		fz := func() any { if (vs1 == nil) { return nil }; return xaSbGetVal(b, alVecRef(vs1, 7)) }()
+		if (!(fz == nil)) {
+			return xaAirH2lBlksLoop(
+				blocks,
+				alWrap((b + 1)),
+				nb,
+				valtbl,
+				fp,
+				seed,
+				xaAirH2lStSetSubst(
+					xaAirH2lEmitIsBr(
+						fz,
+						xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0, alWrap((alLen(insts) - 1)), valtbl, blocks, st1)),
+					),
+					xaAirH2lStSubst(st),
+				),
+			)
+		} else {
+			return xaAirH2lBlksLoopTerm(blocks, b, nb, valtbl, fp, seed, insts, term, st1, st)
+		}
+	}
+}
+
+// Lower block `b`'s instructions and its own terminator (the unfused path of `xa-air-h2l-blks-loop`), then continue.
+func xaAirH2lBlksLoopTerm(blocks any, b any, nb any, valtbl any, fp any, seed any, insts any, term any, st1 any, st any) any {
+	st2 := xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0, alLen(insts), valtbl, blocks, st1))
+	nterm := func() any {
+		if (term == nil) {
+			return nil
+		} else {
+			return xaAirMkTerm(
+				xaAirTermOp(term),
+				xaAirH2lSubstOps(xaAirTermArgs(term), xaAirH2lStSubst(st2)),
+				xaAirTermSrc(term),
+				xaAirTermAttrs(term),
+			)
+		}
+	}()
+	return xaAirH2lBlksLoop(
+		blocks,
+		alWrap((b + 1)),
+		nb,
+		valtbl,
+		fp,
+		seed,
+		xaAirH2lStSetSubst(
+			func() any { if ((fp == nil) || (nterm == nil)) { return xaAirH2lCloseBlk(nterm, st2) }; return xaAirH2lFpClose(nterm, nth(0, fp), nth(2, fp), st2) }(),
+			xaAirH2lStSubst(st),
+		),
+	)
+}
+
+// Append all deferred per-function shared cold trap blocks at the end of the lowered function.
+func xaAirH2lEmitSharedTrapBlks(ents any, st any) any {
+	if (ents == nil) {
+		return st
+	} else {
+		e := alHead(ents)
+		return xaAirH2lEmitSharedTrapBlks(
+			alTail(ents),
+			xaAirH2lEmitTrapBlk(alHead(alTail(e)), alHead(e), alTail(alTail(e)), st),
+		)
+	}
+}
+
+// Root SSA name of a `var` operand through the refine/check substitution map, else nil.
+func xaAirH2lVsRoot(op any, subst any) any {
+	if alEq(xaAirVOpTag(op), alSym("var")) {
+		return xaAirH2lResolveVar(xaAirVOpArg1(op), subst, 0)
+	} else {
+		return nil
+	}
+}
+
+// Constant non-negative index `k` of an element-read index operand (a raw `i64` immediate or a constant fixnum).
+func xaAirH2lVsConstIdx(io any, valtbl any, blocks any) any {
+	isI64 := alEqual(xaAirVOpType(io, valtbl), "i64")
+	return xaAirH2lConstNonnegIdx(
+		io,
+		isI64,
+		func() any { if alTruthy(isI64) { return nil }; return xaAirH2lConstFixnum(io, valtbl, blocks) }(),
+		268435454,
+	)
+}
+
+// True for the runtime length routines of a vector family whose result is the element count the header stores at
+// +3: exactly the quantity `vec-len`/`len` return and every element bounds check compares against.
+func xaAirH2lVsTlenRtP(cn any) any {
+	return (alEqual(cn, "rt_b_vec_len") ||
+		alEqual(cn, "rt_b_f64_vec_len") ||
+		alEqual(cn, "rt_b_i64_vec_len") ||
+		alEqual(cn, "rt_b_f32_vec_len") ||
+		alEqual(cn, "rt_b_i32_vec_len") ||
+		alEqual(cn, "rt_b_u8_vec_len"))
+}
+
+// Kind a length routine verifies before returning the count, as the short tag the length keys carry: "gen" for
+// polymorphic `len` (which accepts strings, lists and maps and verifies no vector kind at all) and one tag per
+// vector family. Nil for anything that is not a length routine. Keys are partitioned by this tag so a length a
+// dominating read produced under one kind never stands in for a read that must still verify a different one.
+func xaAirH2lVsLenKt(cn any) any {
+	if alEqual(cn, "rt_b_len") {
+		return "gen"
+	} else if alEqual(cn, "rt_b_vec_len") {
+		return "vec"
+	} else if alEqual(cn, "rt_b_f64_vec_len") {
+		return "f64v"
+	} else if alEqual(cn, "rt_b_i64_vec_len") {
+		return "i64v"
+	} else if alEqual(cn, "rt_b_f32_vec_len") {
+		return "f32v"
+	} else if alEqual(cn, "rt_b_i32_vec_len") {
+		return "i32v"
+	} else if alEqual(cn, "rt_b_u8_vec_len") {
+		return "u8v"
+	} else {
+		return nil
+	}
+}
+
+// Verified kind of a length-read descriptor tag, else nil for the element-read and `h.vec.new` tags. `h.vec.len`
+// ("L") verifies the plain vector kind exactly as `rt_b_vec_len` ("Nvec") does, so both carry "vec".
+func xaAirH2lVsTagKt(tag any) any {
+	if alEqual(tag, "L") {
+		return "vec"
+	} else if alEqual(tag, "Ngen") {
+		return "gen"
+	} else if alEqual(tag, "Nvec") {
+		return "vec"
+	} else if alEqual(tag, "Nf64v") {
+		return "f64v"
+	} else if alEqual(tag, "Ni64v") {
+		return "i64v"
+	} else if alEqual(tag, "Nf32v") {
+		return "f32v"
+	} else if alEqual(tag, "Ni32v") {
+		return "i32v"
+	} else if alEqual(tag, "Nu8v") {
+		return "u8v"
+	} else {
+		return nil
+	}
+}
+
+// Kind tags of the typed length families, in key order: the facts a polymorphic `len` may soundly reuse, since
+// each one was established by a routine that proved its vector kind before returning the element count.
+func xaAirH2lVsKindTags() any {
+	return []any{"vec", "f64v", "i64v", "f32v", "i32v", "u8v"}
+}
+
+// True for the runtime element-read routines of a typed vector: a completed read proves the stored count
+// exceeds the index (unlike `rt_b_at` on a list, which yields nil past the end).
+func xaAirH2lVsTrefRtP(cn any) any {
+	return (alEqual(cn, "rt_b_f64_vec_ref") ||
+		alEqual(cn, "rt_b_i64_vec_ref") ||
+		alEqual(cn, "rt_b_f32_vec_ref") ||
+		alEqual(cn, "rt_b_i32_vec_ref") ||
+		alEqual(cn, "rt_b_u8_vec_ref"))
+}
+
+// Constant negative index `k` (`-1` = last element) of an element-read index operand, else nil. Only `vec-ref`
+// and the typed `*-vec-ref` routines resolve a negative index against the length, so only they use this.
+func xaAirH2lVsNegIdx(io any, valtbl any, blocks any) any {
+	isI64 := alEqual(xaAirVOpType(io, valtbl), "i64")
+	k := func() any {
+		if (alTruthy(isI64) && alEq(xaAirVOpTag(io), alSym("imm-i"))) {
+			return xaAirVOpArg1(io)
+		} else if alTruthy(isI64) {
+			return nil
+		} else {
+			c := xaAirH2lConstFixnum(io, valtbl, blocks)
+			if pairp(c) {
+				return alTail(c)
+			} else {
+				return nil
+			}
+		}
+	}()
+	if (numberp(k) && (f64p(k) == nil) && (k < 0) && (k > -268435454)) {
+		return k
+	} else {
+		return nil
+	}
+}
+
+// Vector-read descriptor `(tag root k)` of a single-destination AIR-H instruction: "L" `h.vec.len`, "N<kind>" a
+// length routine tagged with the kind it verifies ("Ngen" polymorphic `rt_b_len`, "Nvec", "Nf64v", "Ni64v",
+// "Nf32v", "Ni32v", "Nu8v"), "R" constant-index `h.vec.ref`, "A" constant-index `rt_b_at`, "T" constant-index
+// typed `rt_b_*_vec_ref`, "G" negative constant-index `vec-ref` / typed `*-vec-ref`, "V" `h.vec.new`
+// (root = its result, k = its length).
+func xaAirH2lVsDesc(op any, ins any, subst any, valtbl any, blocks any) any {
+	if (!(alEqual(op, "call.rt") || alTruthy(stringEqAt(op, 0, "h.vec.")))) {
+		return nil
+	} else {
+		args := xaAirInstArgs(ins)
+		dsts := xaAirInstDsts(ins)
+		if ((!pairp(dsts)) || pairp(alTail(dsts)) || (!(alEqual(xaAirVDstType(alHead(dsts)), "val")))) {
+			return nil
+		} else if alEqual(op, "h.vec.len") {
+			r := func() any { if pairp(args) { return xaAirH2lVsRoot(alHead(args), subst) }; return nil }()
+			if (r == nil) {
+				return nil
+			} else {
+				return []any{"L", r, nil}
+			}
+		} else if alEqual(op, "h.vec.ref") {
+			if (pairp(args) && pairp(alTail(args))) {
+				r := xaAirH2lVsRoot(alHead(args), subst)
+				k := xaAirH2lVsConstIdx(nth(1, args), valtbl, blocks)
+				if (r == nil) {
+					return nil
+				} else if (!(k == nil)) {
+					return []any{"R", r, k}
+				} else {
+					nk := xaAirH2lVsNegIdx(nth(1, args), valtbl, blocks)
+					if (nk == nil) {
+						return nil
+					} else {
+						return []any{"G", r, nk}
+					}
+				}
+			} else {
+				return nil
+			}
+		} else if alEqual(op, "h.vec.new") {
+			return []any{"V", alHead(alHead(dsts)), xaListLen(args)}
+		} else if (alEqual(op, "call.rt") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) {
+			cn := alStr(xaAirVOpArg1(alHead(args)))
+			if ((!(xaAirH2lVsLenKt(cn) == nil)) && (xaListLen(args) == 2)) {
+				r := xaAirH2lVsRoot(nth(1, args), subst)
+				if (r == nil) {
+					return nil
+				} else {
+					return []any{alCat("N", xaAirH2lVsLenKt(cn)), r, nil}
+				}
+			} else if (alEqual(cn, "rt_b_at") && (xaListLen(args) == 3)) {
+				r := xaAirH2lVsRoot(nth(1, args), subst)
+				k := xaAirH2lVsConstIdx(nth(2, args), valtbl, blocks)
+				if ((r == nil) || (k == nil)) {
+					return nil
+				} else {
+					return []any{"A", r, k}
+				}
+			} else if (alTruthy(xaAirH2lVsTrefRtP(cn)) && (xaListLen(args) == 3)) {
+				r := xaAirH2lVsRoot(nth(1, args), subst)
+				k := xaAirH2lVsConstIdx(nth(2, args), valtbl, blocks)
+				if (r == nil) {
+					return nil
+				} else if (!(k == nil)) {
+					return []any{"T", r, k}
+				} else {
+					nk := xaAirH2lVsNegIdx(nth(2, args), valtbl, blocks)
+					if (nk == nil) {
+						return nil
+					} else {
+						return []any{"G", r, nk}
+					}
+				}
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// In-place FBIP updates disable vector read reuse, but not length facts or header-subtag checks.
+func xaAirH2lVsFbipP(op any, args any) any {
+	return alOr(
+		alAnd((alLen(op) >= 6), func() any { return stringEqAt(op, alWrap((alLen(op) - 6)), ".reuse") }),
+		func() any {
+			return alAnd(
+				alEqual(op, "call.rt"),
+				func() any {
+					return alAnd(
+						pairp(args),
+						func() any {
+							return alAnd(
+								alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")),
+								func() any {
+									return stringEqAt(alStr(xaAirVOpArg1(alHead(args))), 0, "rt_fbip_")
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Read-key string of descriptor tag `tag` on `root` (with constant index `k` for element reads).
+func xaAirH2lVsKey(tag any, root any, k any) any {
+	if (k == nil) {
+		return xaCat3(tag, "|", root)
+	} else {
+		return xaCat5(tag, "|", root, "|", alStr(k))
+	}
+}
+
+// Defining AIR-H instruction of SSA value `vn` (via the value table), or nil for parameters and unknown values.
+func xaAirH2lVsDefInst(vn any, valtbl any, blocks any) any {
+	ve := xaAirVValEntry(vn, valtbl)
+	vb := func() any { if pairp(ve) { return nth(3, ve) }; return nil }()
+	vi := func() any { if pairp(ve) { return alHead(alTail(alTail(alTail(alTail(ve))))) }; return nil }()
+	if ((ve == nil) ||
+		(!numberp(vb)) ||
+		(!numberp(vi)) ||
+		(vb < 0) ||
+		(vi < 0) ||
+		(vb >= alLen(blocks))) {
+		return nil
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, vb))
+		if (vi >= alLen(insts)) {
+			return nil
+		} else {
+			return alVecRef(insts, vi)
+		}
+	}
+}
+
+// Relation of a comparison opcode on fixnums as 'ge/'gt/'le/'lt/'eq, else nil.
+func xaAirH2lVsRel(op any) any {
+	if (alEqual(op, "h.fx.ge") || alEqual(op, "h.ge")) {
+		return alSym("ge")
+	} else if (alEqual(op, "h.fx.gt") || alEqual(op, "h.gt")) {
+		return alSym("gt")
+	} else if (alEqual(op, "h.fx.le") || alEqual(op, "h.le")) {
+		return alSym("le")
+	} else if (alEqual(op, "h.fx.lt") || alEqual(op, "h.lt")) {
+		return alSym("lt")
+	} else if (alEqual(op, "h.fx.eq") || alEqual(op, "h.num.eq") || alEqual(op, "h.eq")) {
+		return alSym("eq")
+	} else {
+		return nil
+	}
+}
+
+// Relation with its operands swapped.
+func xaAirH2lVsFlip(rel any) any {
+	if alEq(rel, alSym("ge")) {
+		return alSym("le")
+	} else if alEq(rel, alSym("gt")) {
+		return alSym("lt")
+	} else if alEq(rel, alSym("le")) {
+		return alSym("ge")
+	} else if alEq(rel, alSym("lt")) {
+		return alSym("gt")
+	} else {
+		return rel
+	}
+}
+
+// Raise the proven minimum length of `root` in `ml` to `n` (bounds below 1 prove nothing).
+func xaAirH2lVsRaise(root any, n any, ml any) any {
+	old := xaSbGetVal(root, ml)
+	if ((n < 1) || ((!(old == nil)) && (old >= n))) {
+		return ml
+	} else {
+		return xaSbPut(root, n, ml)
+	}
+}
+
+// Key of the exact-length fact of `root` under verified kind `kt` in the length-fact map (`E|<kt>|<root>`): the
+// length read of `root` on this edge is exactly `N`, not merely at least `N`, and the routine that proved it
+// verified kind `kt`. Partitioning by kind keeps a fact a polymorphic `len` (or one vector family) established
+// from folding a read that must still verify a different kind. `P|` and `A|` (`at` reads) share the same map.
+func xaAirH2lVsExactKey(root any, kt any) any {
+	return xaCat4("E|", kt, "|", root)
+}
+
+// Record `length(root) == n` as verified under kind `kt` (a `len == N` branch edge, or the exact size of an
+// `h.vec.new`). A later contradictory fact of the same kind simply replaces this one: it dominates, and two
+// different exact lengths of one value make the code holding both unreachable.
+func xaAirH2lVsSetExact(root any, kt any, n any, ml any) any {
+	if ((root == nil) || (kt == nil) || (n < 0)) {
+		return ml
+	} else {
+		return xaSbPut(xaAirH2lVsExactKey(root, kt), n, ml)
+	}
+}
+
+// Exact length proven for `root` under verified kind `kt`, else nil.
+func xaAirH2lVsExactGet(root any, kt any, ml any) any {
+	if ((root == nil) || (kt == nil)) {
+		return nil
+	} else {
+		return xaSbGetVal(xaAirH2lVsExactKey(root, kt), ml)
+	}
+}
+
+// Exact length proven for `root` under any kind in `kts`, else nil. Only a read whose own verification is implied
+// by the fact's kind may use this: a fact of any vector family proves both the kind and the element count a
+// polymorphic `len` would return, and every negative constant index resolves against that same count once the
+// read's own kind check has passed.
+func xaAirH2lVsExactAny(root any, kts any, ml any) any {
+	if ((root == nil) || (kts == nil)) {
+		return nil
+	} else {
+		v := xaAirH2lVsExactGet(root, alHead(kts), ml)
+		if (v == nil) {
+			return xaAirH2lVsExactAny(root, alTail(kts), ml)
+		} else {
+			return v
+		}
+	}
+}
+
+// Exact length of `root` proven under any kind: the polymorphic fact first, then each vector family's. Only a read
+// whose own verification the fact's kind implies may use it: every family's fact proves both the kind and the
+// element count `len` returns, and a negative constant index resolves against that count once the read's own kind
+// check has passed.
+func xaAirH2lVsExactAnyKind(root any, ml any) any {
+	g := xaAirH2lVsExactGet(root, "gen", ml)
+	if (g == nil) {
+		return xaAirH2lVsExactAny(root, xaAirH2lVsKindTags(), ml)
+	} else {
+		return g
+	}
+}
+
+// Minimum length implied by `len REL k` having truth value `truth` (nil when it bounds nothing from below).
+func xaAirH2lVsBound(rel any, truth any, k any) any {
+	if (alTruthy(truth) && (alEq(rel, alSym("ge")) || alEq(rel, alSym("eq")))) {
+		return k
+	} else if (alTruthy(truth) && alEq(rel, alSym("gt"))) {
+		return alWrap((k + 1))
+	} else if ((!alTruthy(truth)) && alEq(rel, alSym("lt"))) {
+		return k
+	} else if ((!alTruthy(truth)) && alEq(rel, alSym("le"))) {
+		return alWrap((k + 1))
+	} else {
+		return nil
+	}
+}
+
+// Add the length facts of branch condition `c-op` taking value `truth`: a comparison of a length read (`lenof` maps
+// length-read results to `(root . kind)`, the value read and the kind that read verified) with a fixnum constant
+// raises the minimum length, and a true `len == N` edge also pins the exact length under that kind (which folds
+// later length reads verifying the same kind, and proves constant indices in bounds).
+func xaAirH2lVsCondFact(cOp any, truth any, valtbl any, blocks any, lenof any, ml any) any {
+	ins := func() any { if alEq(xaAirVOpTag(cOp), alSym("var")) { return xaAirH2lVsDefInst(xaAirVOpArg1(cOp), valtbl, blocks) }; return nil }()
+	if (ins == nil) {
+		return ml
+	} else {
+		rel := xaAirH2lVsRel(alStr(xaAirInstOp(ins)))
+		args := xaAirInstArgs(ins)
+		if ((rel == nil) || (!(xaListLen(args) == 2))) {
+			return ml
+		} else {
+			a := nth(0, args)
+			b := nth(1, args)
+			ra := func() any { if alEq(xaAirVOpTag(a), alSym("var")) { return xaSbGetVal(xaAirVOpArg1(a), lenof) }; return nil }()
+			rb := func() any { if alEq(xaAirVOpTag(b), alSym("var")) { return xaSbGetVal(xaAirVOpArg1(b), lenof) }; return nil }()
+			kb := func() any { if (ra == nil) { return nil }; return xaAirH2lConstFixnum(b, valtbl, blocks) }()
+			ka := func() any { if ((!(ra == nil)) || (rb == nil)) { return nil }; return xaAirH2lConstFixnum(a, valtbl, blocks) }()
+			rp := func() any { if (kb == nil) { return rb }; return ra }()
+			root := func() any { if (rp == nil) { return nil }; return alHead(rp) }()
+			kt := func() any { if (rp == nil) { return nil }; return alTail(rp) }()
+			rel2 := func() any { if (kb == nil) { return xaAirH2lVsFlip(rel) }; return rel }()
+			kc := func() any { if (kb == nil) { return ka }; return kb }()
+			k := func() any { if (kc == nil) { return nil }; return alTail(kc) }()
+			n := func() any { if (k == nil) { return nil }; return xaAirH2lVsBound(rel2, truth, k) }()
+			ml1 := func() any { if ((n == nil) || (root == nil)) { return ml }; return xaAirH2lVsRaise(root, n, ml) }()
+			if (alTruthy(truth) && alEq(rel2, alSym("eq")) && (!(k == nil)) && (k >= 0)) {
+				return xaAirH2lVsSetExact(root, kt, k, ml1)
+			} else {
+				return ml1
+			}
+		}
+	}
+}
+
+// Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator.
+func xaAirH2lVsEdgeFact(p any, b any, blocks any, valtbl any, lenof any, ml any) any {
+	term := xaAirBlkTerm(alVecRef(blocks, p))
+	targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
+	if ((term == nil) ||
+		(!(alEqual(alStr(xaAirTermOp(term)), "br"))) ||
+		(!(xaListLen(targs) == 3)) ||
+		(!(alEq(xaAirVOpTag(nth(1, targs)), alSym("blk-ref")))) ||
+		(!(alEq(xaAirVOpTag(nth(2, targs)), alSym("blk-ref"))))) {
+		return ml
+	} else {
+		bname := xaAirBlkName(alVecRef(blocks, b))
+		tn := nth(1, nth(1, targs))
+		fname := nth(1, nth(2, targs))
+		if (alEqual(tn, bname) && (!(alEqual(fname, bname)))) {
+			return xaAirH2lVsCondFact(nth(0, targs), true, valtbl, blocks, lenof, ml)
+		} else if (alEqual(fname, bname) && (!(alEqual(tn, bname)))) {
+			return xaAirH2lVsCondFact(nth(0, targs), nil, valtbl, blocks, lenof, ml)
+		} else {
+			return ml
+		}
+	}
+}
+
+// Truth of comparison `ins` (a length read against a fixnum constant, either operand order) implied by the proven
+// minimum lengths `ml` (lengths are never negative): 't, 'f, or nil when undecided. Only plain `ml` keys count: the
+// `A|` keys that `at` reads raise do not bound list lengths (`at` past a list's end yields nil).
+func xaAirH2lVsCmpTruth(op any, ins any, valtbl any, blocks any, lenof any, ml any) any {
+	rel := xaAirH2lVsRel(op)
+	args := xaAirInstArgs(ins)
+	dsts := xaAirInstDsts(ins)
+	if ((rel == nil) ||
+		(!(xaListLen(args) == 2)) ||
+		(!pairp(dsts)) ||
+		pairp(alTail(dsts)) ||
+		(!(alEqual(xaAirVDstType(alHead(dsts)), "b1")))) {
+		return nil
+	} else {
+		a := nth(0, args)
+		b := nth(1, args)
+		ra := func() any { if alEq(xaAirVOpTag(a), alSym("var")) { return xaSbGetVal(xaAirVOpArg1(a), lenof) }; return nil }()
+		rb := func() any { if ((ra == nil) && alEq(xaAirVOpTag(b), alSym("var"))) { return xaSbGetVal(xaAirVOpArg1(b), lenof) }; return nil }()
+		kc := func() any {
+			if (!(ra == nil)) {
+				return xaAirH2lConstFixnum(b, valtbl, blocks)
+			} else if (!(rb == nil)) {
+				return xaAirH2lConstFixnum(a, valtbl, blocks)
+			} else {
+				return nil
+			}
+		}()
+		if (kc == nil) {
+			return nil
+		} else {
+			r := func() any { if (ra == nil) { return xaAirH2lVsFlip(rel) }; return rel }()
+			m0 := xaSbGetVal(alHead(func() any { if (ra == nil) { return rb }; return ra }()), ml)
+			m := func() any { if (m0 == nil) { return 0 }; return m0 }()
+			k := alTail(kc)
+			if (alEq(r, alSym("ge")) && (m >= k)) {
+				return true
+			} else if (alEq(r, alSym("gt")) && (m > k)) {
+				return true
+			} else if (alEq(r, alSym("lt")) && (m >= k)) {
+				return alSym("f")
+			} else if (alEq(r, alSym("le")) && (m > k)) {
+				return alSym("f")
+			} else if (alEq(r, alSym("eq")) && (m > k)) {
+				return alSym("f")
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Extract the `var` operand when `c-op` is `l.eq (l.and (l.load i64 v -5) 248) 104`, proving `v` is a plain
+// tag-5 boxed vector (subtag 104); returns its resolved root name or nil.
+func xaAirH2lVsPlainCondRoot(cOp any, subst any, valtbl any, blocks any) any {
+	cins := func() any { if alEq(xaAirVOpTag(cOp), alSym("var")) { return xaAirH2lVsDefInst(xaAirVOpArg1(cOp), valtbl, blocks) }; return nil }()
+	if ((cins == nil) ||
+		(!(alEqual(alStr(xaAirInstOp(cins)), "l.eq"))) ||
+		(!(xaListLen(xaAirInstArgs(cins)) == 2))) {
+		return nil
+	} else {
+		ca := xaAirInstArgs(cins)
+		subOp := func() any {
+			if (alEq(xaAirVOpTag(nth(1, ca)), alSym("imm-i")) && alEqual(xaAirVOpArg1(nth(1, ca)), 104)) {
+				return nth(0, ca)
+			} else if (alEq(xaAirVOpTag(nth(0, ca)), alSym("imm-i")) && alEqual(xaAirVOpArg1(nth(0, ca)), 104)) {
+				return nth(1, ca)
+			} else {
+				return nil
+			}
+		}()
+		sins := func() any { if ((!(subOp == nil)) && alEq(xaAirVOpTag(subOp), alSym("var"))) { return xaAirH2lVsDefInst(xaAirVOpArg1(subOp), valtbl, blocks) }; return nil }()
+		if ((sins == nil) ||
+			(!(alEqual(alStr(xaAirInstOp(sins)), "l.and"))) ||
+			(!(xaListLen(xaAirInstArgs(sins)) == 2))) {
+			return nil
+		} else {
+			sa := xaAirInstArgs(sins)
+			hdrOp := func() any {
+				if (alEq(xaAirVOpTag(nth(1, sa)), alSym("imm-i")) && alEqual(xaAirVOpArg1(nth(1, sa)), 248)) {
+					return nth(0, sa)
+				} else if (alEq(xaAirVOpTag(nth(0, sa)), alSym("imm-i")) && alEqual(xaAirVOpArg1(nth(0, sa)), 248)) {
+					return nth(1, sa)
+				} else {
+					return nil
+				}
+			}()
+			hins := func() any { if ((!(hdrOp == nil)) && alEq(xaAirVOpTag(hdrOp), alSym("var"))) { return xaAirH2lVsDefInst(xaAirVOpArg1(hdrOp), valtbl, blocks) }; return nil }()
+			if ((!(hins == nil)) &&
+				alEqual(alStr(xaAirInstOp(hins)), "l.load") &&
+				(xaListLen(xaAirInstArgs(hins)) == 3) &&
+				alTruthy(func() any {
+					ha := xaAirInstArgs(hins)
+					return (alEq(xaAirVOpTag(nth(0, ha)), alSym("imm-type")) &&
+						alEqual(alStr(xaAirVOpArg1(nth(0, ha))), "i64") &&
+						alEq(xaAirVOpTag(nth(2, ha)), alSym("imm-i")) &&
+						alEqual(xaAirVOpArg1(nth(2, ha)), -5))
+				}())) {
+				return xaAirH2lVsRoot(nth(1, xaAirInstArgs(hins)), subst)
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Plain-vector (`subtag 104`) edge facts on entry to block `b` from its single predecessor `p`'s `br` terminator.
+func xaAirH2lVsEdgePlain(p any, b any, blocks any, subst any, valtbl any, plain any) any {
+	term := xaAirBlkTerm(alVecRef(blocks, p))
+	targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
+	if ((term == nil) ||
+		(!(alEqual(alStr(xaAirTermOp(term)), "br"))) ||
+		(!(xaListLen(targs) == 3)) ||
+		(!(alEq(xaAirVOpTag(nth(1, targs)), alSym("blk-ref")))) ||
+		(!(alEq(xaAirVOpTag(nth(2, targs)), alSym("blk-ref"))))) {
+		return plain
+	} else {
+		bname := xaAirBlkName(alVecRef(blocks, b))
+		tn := nth(1, nth(1, targs))
+		fname := nth(1, nth(2, targs))
+		if (alEqual(tn, bname) && (!(alEqual(fname, bname)))) {
+			pr := xaAirH2lVsPlainCondRoot(nth(0, targs), subst, valtbl, blocks)
+			if (pr == nil) {
+				return plain
+			} else {
+				return xaSbPut(pr, true, plain)
+			}
+		} else {
+			return plain
+		}
+	}
+}
+
+// Extract vector root for dynamic-index `h.vec.ref` / `rt_b_at` (for recording plain-vec reads).
+func xaAirH2lVsDynVecRoot(ins any, subst any) any {
+	op0 := xaAirInstOp(ins)
+	op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+	args := xaAirInstArgs(ins)
+	dsts := xaAirInstDsts(ins)
+	if ((!pairp(dsts)) || pairp(alTail(dsts)) || (!(alEqual(xaAirVDstType(alHead(dsts)), "val")))) {
+		return nil
+	} else if (alEqual(op, "h.vec.ref") && pairp(args)) {
+		return xaAirH2lVsRoot(alHead(args), subst)
+	} else if (alEqual(op, "call.rt") &&
+		(xaListLen(args) == 3) &&
+		alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) &&
+		alEqual(alStr(xaAirVOpArg1(alHead(args))), "rt_b_at")) {
+		return xaAirH2lVsRoot(nth(1, args), subst)
+	} else {
+		return nil
+	}
+}
+
+// Collect resolved SSA variable names of `h.vec.new` arguments (<= 12 elements, all `'var`), or nil.
+func xaAirH2lVsVnArgs(args any, subst any, cse any, acc any) any {
+	if (args == nil) {
+		return xaAirListToVec(reverse(acc))
+	} else if (!(alEq(xaAirVOpTag(alHead(args)), alSym("var")))) {
+		return nil
+	} else {
+		r0 := xaAirH2lResolveVar(xaAirVOpArg1(alHead(args)), subst, 0)
+		r1 := xaAirH2lResolveVar(r0, cse, 0)
+		return xaAirH2lVsVnArgs(alTail(args), subst, cse, alCons(r1, acc))
+	}
+}
+
+// Recognize `(l.load (imm-type "val") v (imm-i off))` at a plain-vector element slot (`off = 11 + 8*k`, `k >= 0`),
+// returning `(root . k)` or nil.
+func xaAirH2lVsVloadSlot(ins any, subst any) any {
+	op0 := xaAirInstOp(ins)
+	op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+	dsts := xaAirInstDsts(ins)
+	args := xaAirInstArgs(ins)
+	if (alEqual(op, "l.load") &&
+		pairp(dsts) &&
+		(alTail(dsts) == nil) &&
+		alEqual(xaAirVDstType(alHead(dsts)), "val") &&
+		(xaListLen(args) == 3) &&
+		alEq(xaAirVOpTag(nth(0, args)), alSym("imm-type")) &&
+		alEqual(alStr(xaAirVOpArg1(nth(0, args))), "val") &&
+		alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
+		alEq(xaAirVOpTag(nth(2, args)), alSym("imm-i"))) {
+		off := xaAirVOpArg1(nth(2, args))
+		if (numberp(off) && (!f64p(off)) && (off >= 11) && ((alWrap((off - 11)) & 7) == 0)) {
+			return alCons(xaAirH2lVsRoot(nth(1, args), subst), alShr(alWrap((off - 11)), 3))
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// True when `ins` is a call or raw store that could potentially mutate a heap vector (all `call`/`call.clo`/`call.u`/
+// `h.mv.call`, `l.store*`, and `call.rt` other than pure read-only accessors), requiring `vne` forwarding to reset.
+func xaAirH2lVsCallClobbersP(ins any) any {
+	op0 := xaAirInstOp(ins)
+	op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+	if (alEqual(op, "call") ||
+		alEqual(op, "call.clo") ||
+		alEqual(op, "call.u") ||
+		alEqual(op, "h.mv.call") ||
+		alEqual(op, "l.store") ||
+		alEqual(op, "l.storex") ||
+		alEqual(op, "l.store.rel") ||
+		alEqual(op, "l.store.sc") ||
+		alEqual(op, "l.store.wb")) {
+		return true
+	} else if alEqual(op, "call.rt") {
+		args := xaAirInstArgs(ins)
+		cn := func() any { if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) { return alStr(xaAirVOpArg1(alHead(args))) }; return "" }()
+		return (!(alEqual(cn, "rt_b_at") ||
+			alEqual(cn, "rt_b_len") ||
+			alEqual(cn, "rt_b_vec_len") ||
+			alEqual(cn, "rt_b_vec_ref") ||
+			alEqual(cn, "rt_b_string_length") ||
+			alEqual(cn, "rt_b_char_code_at")))
+	} else {
+		return nil
+	}
+}
+
+// Look up an intra-block forwarded element variable from `vne` (`root -> elem-vec`) for slot `k`, else nil.
+func xaAirH2lVsVneGet(root any, k any, vne any) any {
+	if ((alLen(vne) == 0) || (root == nil) || (k == nil) || (k < 0)) {
+		return nil
+	} else {
+		ev := xaSbGetVal(root, vne)
+		if ((!(ev == nil)) && (k < alLen(ev))) {
+			return alVecRef(ev, k)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Walk one block's instructions with the reads available (`avail`: key -> result), length bounds (`ml`),
+// proven plain-vector (`subtag 104`) set (`plain`), and intra-block `h.vec.new` elements (`vne`).
+// `acc` is `(vec cse inb lenof cmpk plain-insts)`. Returns `((list avail ml plain) . acc)`.
+// True when element read `tag` on `root` may stand in for a dominated identical read: never for `at` ("A": each read
+// of a packed float or wide i64 element boxes afresh), and for `h.vec.ref` ("R") only on a vector this function built
+// with `h.vec.new` (marked `P|root` in `ml`: its slots hold values, whereas a raw f64 struct field boxes afresh).
+func xaAirH2lVsReuseP(tag any, root any, ml any) any {
+	return (alEqual(tag, "R") && (!(xaSbGetVal(alCat("P|", root), ml) == nil)))
+}
+
+// Result of a dominating length read of `root` that a polymorphic `len` read may stand down for: any typed
+// family's read, which verified its kind and returned the same element count `len` would. The reverse never
+// holds, so a typed read only ever reuses its own kind's key.
+func xaAirH2lVsGenPrev(root any, kts any, avail any) any {
+	if (kts == nil) {
+		return nil
+	} else {
+		v := xaSbGetVal(xaAirH2lVsKey(alCat("N", alHead(kts)), root, nil), avail)
+		if (v == nil) {
+			return xaAirH2lVsGenPrev(root, alTail(kts), avail)
+		} else {
+			return v
+		}
+	}
+}
+
+// Walk block instructions in order, recording verified vector shapes and redundant reads.
+func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any, dataMap any, cseOk any, avail any, ml any, plain any, vne any, acc any) any {
+	if (i >= n) {
+		return alCons([]any{avail, ml, plain}, acc)
+	} else {
+		ins := alVecRef(insts, i)
+		op0 := xaAirInstOp(ins)
+		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+		d := xaAirH2lVsDesc(op, ins, subst, valtbl, blocks)
+		if (d == nil) {
+			vl := func() any { if (alTruthy(cseOk) && (alLen(vne) > 0)) { return xaAirH2lVsVloadSlot(ins, subst) }; return nil }()
+			fwd := func() any { if (vl == nil) { return nil }; return xaAirH2lVsVneGet(alHead(vl), alTail(vl), vne) }()
+			if (!(fwd == nil)) {
+				return xaAirH2lVsInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					subst,
+					valtbl,
+					blocks,
+					dataMap,
+					cseOk,
+					avail,
+					ml,
+					plain,
+					vne,
+					[]any{
+						xaSbPut(alHead(alHead(xaAirInstDsts(ins))), fwd, alVecRef(acc, 0)),
+						alVecRef(acc, 1),
+						alVecRef(acc, 2),
+						alVecRef(acc, 3),
+						alVecRef(acc, 4),
+						alVecRef(acc, 5),
+						alVecRef(acc, 6),
+					},
+				)
+			} else {
+				lenof := alVecRef(acc, 2)
+				ct := func() any { if (alLen(lenof) == 0) { return nil }; return xaAirH2lVsCmpTruth(op, ins, valtbl, blocks, lenof, ml) }()
+				dsts := xaAirInstDsts(ins)
+				args := xaAirInstArgs(ins)
+				isConstVec := (alEqual(op, "h.const") &&
+					pairp(dsts) &&
+					(alTail(dsts) == nil) &&
+					pairp(args) &&
+					alEq(xaAirVOpTag(alHead(args)), alSym("imm-data")) &&
+					alEqual(xaSbGetVal(alStr(xaAirVOpArg1(alHead(args))), dataMap), "vec"))
+				nplain := func() any { if alTruthy(isConstVec) { return xaSbPut(alHead(alHead(dsts)), true, plain) }; return plain }()
+				nvne := func() any { if ((alLen(vne) > 0) && alTruthy(xaAirH2lVsCallClobbersP(ins))) { return map[any]any{} }; return vne }()
+				dr := func() any { if (alLen(nplain) == 0) { return nil }; return xaAirH2lVsDynVecRoot(ins, subst) }()
+				pi := func() any { if ((!(dr == nil)) && alTruthy(xaSbHasP(dr, nplain))) { return xaSbPut(alHead(alHead(dsts)), true, alVecRef(acc, 4)) }; return alVecRef(acc, 4) }()
+				nacc := func() any {
+					if ((ct == nil) && alEq(pi, alVecRef(acc, 4))) {
+						return acc
+					} else {
+						return []any{
+							alVecRef(acc, 0),
+							alVecRef(acc, 1),
+							alVecRef(acc, 2),
+							func() any { if (ct == nil) { return alVecRef(acc, 3) }; return xaSbPut(alHead(alHead(dsts)), ct, alVecRef(acc, 3)) }(),
+							pi,
+							alVecRef(acc, 5),
+							alVecRef(acc, 6),
+						}
+					}
+				}()
+				return xaAirH2lVsInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					subst,
+					valtbl,
+					blocks,
+					dataMap,
+					cseOk,
+					avail,
+					ml,
+					nplain,
+					nvne,
+					nacc,
+				)
+			}
+		} else {
+			tag := nth(0, d)
+			root := nth(1, d)
+			k := nth(2, d)
+			kt := xaAirH2lVsTagKt(tag)
+			dst := alHead(alHead(xaAirInstDsts(ins)))
+			key := xaAirH2lVsKey(tag, root, k)
+			fwd := func() any { if (alTruthy(cseOk) && (alEqual(tag, "R") || alEqual(tag, "A"))) { return xaAirH2lVsVneGet(root, k, vne) }; return nil }()
+			prev := func() any {
+				if (!(fwd == nil)) {
+					return fwd
+				} else if ((!alTruthy(cseOk)) ||
+					alEqual(tag, "V") ||
+					alEqual(tag, "A") ||
+					alEqual(tag, "T") ||
+					alEqual(tag, "G") ||
+					(alEqual(tag, "R") && (!(alTruthy(xaAirH2lVsReuseP(tag, root, ml)))))) {
+					return nil
+				} else if (!(xaSbGetVal(key, avail) == nil)) {
+					return xaSbGetVal(key, avail)
+				} else if alEqual(tag, "Ngen") {
+					return xaAirH2lVsGenPrev(root, xaAirH2lVsKindTags(), avail)
+				} else {
+					return nil
+				}
+			}()
+			lenof := func() any { if (kt == nil) { return alVecRef(acc, 2) }; return xaSbPut(dst, alCons(root, kt), alVecRef(acc, 2)) }()
+			pi := func() any { if ((!(alEqual(tag, "V"))) && alTruthy(xaSbHasP(root, plain))) { return xaSbPut(dst, true, alVecRef(acc, 4)) }; return alVecRef(acc, 4) }()
+			if alEqual(tag, "V") {
+				vargs := xaAirInstArgs(ins)
+				ev := func() any { if (alTruthy(cseOk) && (k <= 12)) { return xaAirH2lVsVnArgs(vargs, subst, alVecRef(acc, 0), nil) }; return nil }()
+				nvne := func() any { if (ev == nil) { return vne }; return xaSbPut(root, ev, vne) }()
+				return xaAirH2lVsInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					subst,
+					valtbl,
+					blocks,
+					dataMap,
+					cseOk,
+					avail,
+					xaSbPut(alCat("P|", root), 1, xaAirH2lVsSetExact(root, "vec", k, xaAirH2lVsRaise(root, k, ml))),
+					xaSbPut(root, true, plain),
+					nvne,
+					acc,
+				)
+			} else if (!(prev == nil)) {
+				return xaAirH2lVsInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					subst,
+					valtbl,
+					blocks,
+					dataMap,
+					cseOk,
+					avail,
+					ml,
+					plain,
+					vne,
+					[]any{
+						xaSbPut(dst, prev, alVecRef(acc, 0)),
+						alVecRef(acc, 1),
+						lenof,
+						alVecRef(acc, 3),
+						pi,
+						alVecRef(acc, 5),
+						alVecRef(acc, 6),
+					},
+				)
+			} else if (!(kt == nil)) {
+				ex := func() any { if alEqual(kt, "gen") { return xaAirH2lVsExactAnyKind(root, ml) }; return xaAirH2lVsExactGet(root, kt, ml) }()
+				lenk := func() any { if (ex == nil) { return alVecRef(acc, 5) }; return xaSbPut(dst, ex, alVecRef(acc, 5)) }()
+				return xaAirH2lVsInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					subst,
+					valtbl,
+					blocks,
+					dataMap,
+					cseOk,
+					func() any { if alTruthy(cseOk) { return xaSbPut(key, dst, avail) }; return avail }(),
+					ml,
+					plain,
+					vne,
+					[]any{alVecRef(acc, 0), alVecRef(acc, 1), lenof, alVecRef(acc, 3), pi, lenk, alVecRef(acc, 6)},
+				)
+			} else if alEqual(tag, "G") {
+				ex := xaAirH2lVsExactAnyKind(root, ml)
+				nk := func() any { if (ex == nil) { return nil }; return alWrap((ex + k)) }()
+				ok := ((!(nk == nil)) && (nk >= 0))
+				inb := func() any { if alTruthy(ok) { return xaSbPut(dst, true, alVecRef(acc, 1)) }; return alVecRef(acc, 1) }()
+				negk := func() any { if alTruthy(ok) { return xaSbPut(dst, nk, alVecRef(acc, 6)) }; return alVecRef(acc, 6) }()
+				return xaAirH2lVsInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					subst,
+					valtbl,
+					blocks,
+					dataMap,
+					cseOk,
+					avail,
+					ml,
+					plain,
+					vne,
+					[]any{alVecRef(acc, 0), inb, lenof, alVecRef(acc, 3), pi, alVecRef(acc, 5), negk},
+				)
+			} else {
+				akey := alCat("A|", root)
+				h0 := xaSbGetVal(root, ml)
+				h1 := xaSbGetVal(akey, ml)
+				have := func() any {
+					if (h1 == nil) {
+						return h0
+					} else if (h0 == nil) {
+						return h1
+					} else if (h1 > h0) {
+						return h1
+					} else {
+						return h0
+					}
+				}()
+				inb := func() any { if ((!(have == nil)) && (have > k)) { return xaSbPut(dst, true, alVecRef(acc, 1)) }; return alVecRef(acc, 1) }()
+				return xaAirH2lVsInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					subst,
+					valtbl,
+					blocks,
+					dataMap,
+					cseOk,
+					func() any { if (alTruthy(cseOk) && alTruthy(xaAirH2lVsReuseP(tag, root, ml))) { return xaSbPut(key, dst, avail) }; return avail }(),
+					xaAirH2lVsRaise(
+						func() any { if alEqual(tag, "A") { return akey }; return root }(),
+						alWrap((k + 1)),
+						ml,
+					),
+					plain,
+					vne,
+					[]any{alVecRef(acc, 0), inb, lenof, alVecRef(acc, 3), pi, alVecRef(acc, 5), alVecRef(acc, 6)},
+				)
+			}
+		}
+	}
+}
+
+// Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
+// plus its single-predecessor edge facts (the entry block starts empty). Returns `acc`.
+func xaAirH2lVsWalk(rpo any, blocks any, idom any, predsM any, subst any, valtbl any, dataMap any, cseOk any, ends any, acc any) any {
+	if (rpo == nil) {
+		return acc
+	} else {
+		b := alHead(rpo)
+		d := func() any { if (b == 0) { return nil }; return xaSbGetVal(b, idom) }()
+		base := func() any { if (d == nil) { return nil }; return xaSbGetVal(d, ends) }()
+		avail0 := func() any { if (base == nil) { return map[any]any{} }; return nth(0, base) }()
+		ml0 := func() any { if (base == nil) { return map[any]any{} }; return nth(1, base) }()
+		plain0 := func() any { if (base == nil) { return map[any]any{} }; return nth(2, base) }()
+		ps := func() any { if (base == nil) { return nil }; return xaSbGetVal(b, predsM) }()
+		singleP := (pairp(ps) && (alTail(ps) == nil) && (alHead(ps) == d))
+		ml1 := func() any { if alTruthy(singleP) { return xaAirH2lVsEdgeFact(d, b, blocks, valtbl, alVecRef(acc, 2), ml0) }; return ml0 }()
+		plain1 := func() any { if alTruthy(singleP) { return xaAirH2lVsEdgePlain(d, b, blocks, subst, valtbl, plain0) }; return plain0 }()
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		r := xaAirH2lVsInsts(
+			insts,
+			0,
+			alLen(insts),
+			subst,
+			valtbl,
+			blocks,
+			dataMap,
+			cseOk,
+			avail0,
+			ml1,
+			plain1,
+			map[any]any{},
+			acc,
+		)
+		return xaAirH2lVsWalk(
+			alTail(rpo),
+			blocks,
+			idom,
+			predsM,
+			subst,
+			valtbl,
+			dataMap,
+			cseOk,
+			xaSbPut(b, alHead(r), ends),
+			alTail(r),
+		)
+	}
+}
+
+// Vector shape facts of a region-free AIR-H function: `(cse . vs)` where `cse` maps each skipped read's result to the
+// reused one (merged into the substitution map) and `vs` is the 9-slot H->L state vector
+// `(vec skip inb hdr-cur hdr-ends idom cmpk edge-hdrs fuse plain-insts)`; nil when the function has no vector reads.
+func xaAirH2lVsAnalyze(fn any, subst any, valtbl any, dataMap any, cls any) any {
+	if alEq(cls, alSym("none")) {
+		return nil
+	} else {
+		blocks := xaAirFnBlocks(fn)
+		cr := xaAirOptBlksPri(blocks, xaAirFnBlkidx(fn))
+		predsM := nth(0, cr)
+		idom := nth(2, cr)
+		acc := xaAirH2lVsWalk(
+			nth(1, cr),
+			blocks,
+			idom,
+			predsM,
+			subst,
+			valtbl,
+			dataMap,
+			alEq(cls, alSym("ok")),
+			map[any]any{},
+			[]any{
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+			},
+		)
+		cse := alVecRef(acc, 0)
+		return alCons(cse, []any{
+			cse,
+			alVecRef(acc, 1),
+			map[any]any{},
+			map[any]any{},
+			idom,
+			alVecRef(acc, 3),
+			map[any]any{},
+			map[any]any{},
+			alVecRef(acc, 4),
+			alVecRef(acc, 5),
+			alVecRef(acc, 6),
+		})
+	}
+}
+
+// True when vector read `dst` operates on a value proven to be a plain subtag-104 boxed vector.
+func xaAirH2lVsPlainP(dst any, st any) any {
+	vs := xaAirH2lStVs(st)
+	return alAnd(
+		(!(vs == nil)),
+		func() any {
+			return alAnd((!(dst == nil)), func() any { return xaSbHasP(dst, alVecRef(vs, 8)) })
+		},
+	)
+}
+
+// Published header subtag of vector root `v-op` visible in the current block, or nil.
+func xaAirH2lVsHdrGet(vOp any, st any) any {
+	vs := xaAirH2lStVs(st)
+	if ((vs == nil) || (!(alEq(xaAirVOpTag(vOp), alSym("var"))))) {
+		return nil
+	} else {
+		return xaSbGetVal(xaAirVOpArg1(vOp), alVecRef(vs, 2))
+	}
+}
+
+// Header subtag of known vector `v-op`: the published subtag, else a fresh header load and mask whose subtag is
+// published for the reads this one dominates (only the masked subtag, so the full header word never stays live
+// across later safepoints). Returns `(sub . st)`.
+func xaAirH2lVsHdr(vOp any, st any) any {
+	hit := xaAirH2lVsHdrGet(vOp, st)
+	if (!(hit == nil)) {
+		return alCons(hit, st)
+	} else {
+		hdrr := xaAirH2lEmitFresh(
+			"i64",
+			"l.load",
+			[]any{[]any{alSym("imm-type"), "i64"}, vOp, []any{alSym("imm-i"), -5}},
+			st,
+		)
+		subr := xaAirH2lEmitFresh(
+			"i64",
+			"l.and",
+			[]any{[]any{alSym("var"), alHead(hdrr)}, []any{alSym("imm-i"), 248}},
+			alTail(hdrr),
+		)
+		vs := xaAirH2lStVs(alTail(subr))
+		return alCons(alHead(subr), func() any {
+			if ((vs == nil) || (!(alEq(xaAirVOpTag(vOp), alSym("var"))))) {
+				return alTail(subr)
+			} else {
+				return xaAirH2lStSetVs(
+					alTail(subr),
+					xaAirH2lVsWith(vs, 2, xaSbPut(xaAirVOpArg1(vOp), alHead(subr), alVecRef(vs, 2))),
+				)
+			}
+		}())
+	}
+}
+
+// Exact constant length a dominating fact proved for the vector whose length read produced `dst`, else nil:
+// the length folds to that constant instead of reloading the header count.
+func xaAirH2lVsLenKnown(dst any, st any) any {
+	vs := xaAirH2lStVs(st)
+	if ((vs == nil) || (dst == nil)) {
+		return nil
+	} else {
+		return xaSbGetVal(dst, alVecRef(vs, 9))
+	}
+}
+
+// Non-negative index a negative constant index normalized to (`E + k` for a value of proven exact length
+// `E`), else nil: the read lowers as that constant index, with no runtime index resolution.
+func xaAirH2lVsNegk(dst any, st any) any {
+	vs := xaAirH2lStVs(st)
+	if ((vs == nil) || (dst == nil)) {
+		return nil
+	} else {
+		return xaSbGetVal(dst, alVecRef(vs, 10))
+	}
+}
+
+// True when element read `dst` was proven in bounds of the plain-vector length.
+func xaAirH2lVsInbP(dst any, st any) any {
+	vs := xaAirH2lStVs(st)
+	return alAnd(
+		(!(vs == nil)),
+		func() any {
+			return alAnd((!(dst == nil)), func() any { return xaSbHasP(dst, alVecRef(vs, 1)) })
+		},
+	)
+}
+
+// Start lowering block `b`: the published headers are those at the end of its immediate dominator when that block
+// was already lowered (blocks lower in index order), else none; plus the subtag a fused vector test published for its
+// true edge into `b` (`xa-air-h2l-emit-is-br`).
+func xaAirH2lVsEnter(b any, st any) any {
+	vs := xaAirH2lStVs(st)
+	if (vs == nil) {
+		return st
+	} else {
+		d := func() any { if (b == 0) { return nil }; return xaSbGetVal(b, alVecRef(vs, 4)) }()
+		cur0 := func() any { if (d == nil) { return nil }; return xaSbGetVal(d, alVecRef(vs, 3)) }()
+		cur1 := func() any { if (cur0 == nil) { return map[any]any{} }; return cur0 }()
+		eh := xaSbGetVal(b, alVecRef(vs, 6))
+		return xaAirH2lStSetVs(
+			st,
+			xaAirH2lVsWith(
+				vs,
+				2,
+				func() any { if (eh == nil) { return cur1 }; return xaSbPut(alHead(eh), alTail(eh), cur1) }(),
+			),
+		)
+	}
+}
+
+// Blocks whose `br` terminator only tests the vector-family `h.is` the block computes last: block index ->
+// `(cvar x-op subtags t-name f-name t-idx src)`. The test result has no other use, neither target takes arguments, and the
+// true target has no other predecessor (nor an instruction operand naming it), so the subtag the fused test loads
+// dominates that target (`xa-air-h2l-emit-is-br`).
+func xaAirH2lFuseBlocks(blocks any, nb any, blkidx any, emap any, irefs any) any {
+	cands := xaAirH2lFuseCands(blocks, 0, nb, blkidx, emap, irefs, map[any]any{})
+	if (alLen(cands) == 0) {
+		return cands
+	} else {
+		ks := mapKeys(cands)
+		uses := xaAirH2lFuseUses(blocks, 0, nb, xaAirH2lFuseCvars(ks, cands, map[any]any{}), map[any]any{})
+		return xaAirH2lFuseKeep(ks, cands, uses, map[any]any{})
+	}
+}
+
+// Collect `xa-air-h2l-fuse-cand` entries of blocks `b..nb-1` into `acc`.
+func xaAirH2lFuseCands(blocks any, b any, nb any, blkidx any, emap any, irefs any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		c := xaAirH2lFuseCand(alVecRef(blocks, b), blkidx, emap, irefs)
+		return xaAirH2lFuseCands(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			blkidx,
+			emap,
+			irefs,
+			func() any { if (c == nil) { return acc }; return xaSbPut(b, c, acc) }(),
+		)
+	}
+}
+
+// Fusion entry of one block (see `xa-air-h2l-fuse-blocks`; the single-use check comes later), else nil.
+func xaAirH2lFuseCand(blk any, blkidx any, emap any, irefs any) any {
+	term := xaAirBlkTerm(blk)
+	insts := xaAirBlkInsts(blk)
+	n := alLen(insts)
+	targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
+	if ((term == nil) ||
+		(n == 0) ||
+		(!(alEqual(alStr(xaAirTermOp(term)), "br"))) ||
+		(!(xaListLen(targs) == 3))) {
+		return nil
+	} else {
+		cop := nth(0, targs)
+		tref := nth(1, targs)
+		fref := nth(2, targs)
+		ins := alVecRef(insts, alWrap((n - 1)))
+		dsts := xaAirInstDsts(ins)
+		iargs := xaAirInstArgs(ins)
+		kd := func() any { if ((xaListLen(iargs) == 2) && alEq(xaAirVOpTag(nth(0, iargs)), alSym("imm-kind"))) { return alStr(xaAirVOpArg1(nth(0, iargs))) }; return nil }()
+		if (alEq(xaAirVOpTag(cop), alSym("var")) &&
+			alEq(xaAirVOpTag(tref), alSym("blk-ref")) &&
+			alEq(xaAirVOpTag(fref), alSym("blk-ref")) &&
+			(nth(2, tref) == nil) &&
+			(nth(2, fref) == nil) &&
+			(!(alEqual(nth(1, tref), nth(1, fref)))) &&
+			pairp(dsts) &&
+			(alTail(dsts) == nil) &&
+			alEqual(alHead(alHead(dsts)), xaAirVOpArg1(cop)) &&
+			alEqual(alStr(xaAirInstOp(ins)), "h.is") &&
+			(!(kd == nil)) &&
+			alTruthy(xaAirH2lMpVecFamP(kd)) &&
+			alEq(xaAirVOpTag(nth(1, iargs)), alSym("var")) &&
+			alTruthy(func() any {
+				edges := alGet(emap, nth(1, tref))
+				return (pairp(edges) && (alTail(edges) == nil))
+			}()) &&
+			(xaSbGetVal(nth(1, tref), irefs) == nil) &&
+			alTruthy(xaSbHasP(nth(1, tref), blkidx))) {
+			return []any{
+				xaAirVOpArg1(cop),
+				nth(1, iargs),
+				alTail(xaAirH2lKindSpec(kd)),
+				nth(1, tref),
+				nth(1, fref),
+				xaSbGetVal(nth(1, tref), blkidx),
+				xaAirInstSrc(ins),
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Set of the candidates' test result names.
+func xaAirH2lFuseCvars(ks any, cands any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		return xaAirH2lFuseCvars(alTail(ks), cands, xaSbPut(alHead(xaSbGetVal(alHead(ks), cands)), true, acc))
+	}
+}
+
+// Count the operand uses of the names in `cset` across every instruction and terminator of blocks `b..nb-1`.
+func xaAirH2lFuseUses(blocks any, b any, nb any, cset any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		term := xaAirBlkTerm(blk)
+		a1 := xaAirH2lFuseUsesInsts(insts, 0, alLen(insts), cset, acc)
+		return xaAirH2lFuseUses(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			cset,
+			func() any { if (term == nil) { return a1 }; return xaAirH2lFuseCountOps(xaAirTermArgs(term), cset, a1) }(),
+		)
+	}
+}
+
+// Count candidate uses in the operands of instructions `i..n-1`.
+func xaAirH2lFuseUsesInsts(insts any, i any, n any, cset any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaAirH2lFuseUsesInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			cset,
+			xaAirH2lFuseCountOps(xaAirInstArgs(alVecRef(insts, i)), cset, acc),
+		)
+	}
+}
+
+// Count candidate `var` operands, including those inside `blk-ref` argument lists and `sw-arm` groups.
+func xaAirH2lFuseCountOps(ops any, cset any, acc any) any {
+	if (ops == nil) {
+		return acc
+	} else {
+		o := alHead(ops)
+		if (!pairp(o)) {
+			return xaAirH2lFuseCountOps(alTail(ops), cset, acc)
+		} else if alEq(alHead(o), alSym("var")) {
+			nm := nth(1, o)
+			return xaAirH2lFuseCountOps(
+				alTail(ops),
+				cset,
+				func() any {
+					if alTruthy(xaSbHasP(nm, cset)) {
+						return xaSbPut(
+							nm,
+							alWrap((1 + func() any { if alTruthy(xaSbHasP(nm, acc)) { return xaSbGetVal(nm, acc) }; return 0 }())),
+							acc,
+						)
+					} else {
+						return acc
+					}
+				}(),
+			)
+		} else if alEq(alHead(o), alSym("blk-ref")) {
+			return xaAirH2lFuseCountOps(xaAppendFast(nth(2, o), alTail(ops)), cset, acc)
+		} else if alEq(alHead(o), alSym("sw-arm")) {
+			return xaAirH2lFuseCountOps(alCons(nth(2, o), alTail(ops)), cset, acc)
+		} else {
+			return xaAirH2lFuseCountOps(alTail(ops), cset, acc)
+		}
+	}
+}
+
+// Keep the candidates whose test result is used exactly once (by their own `br`).
+func xaAirH2lFuseKeep(ks any, cands any, uses any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		c := xaSbGetVal(alHead(ks), cands)
+		return xaAirH2lFuseKeep(
+			alTail(ks),
+			cands,
+			uses,
+			func() any { if alEqual(xaSbGetVal(alHead(c), uses), 1) { return xaSbPut(alHead(ks), c, acc) }; return acc }(),
+		)
+	}
+}
+
+// Lower a fused vector-family test and `br` (`xa-air-h2l-fuse-blocks` entry `fz`) into tag-5 and header-subtag
+// branches straight to the targets, publishing the loaded subtag for the true target, whose only predecessor this
+// test is: its first vector read reuses the subtag instead of reloading the header.
+func xaAirH2lEmitIsBr(fz any, st any) any {
+	xOp := xaAirH2lSubstOp(nth(1, fz), xaAirH2lStSubst(st))
+	subtags := nth(2, fz)
+	tblk := nth(3, fz)
+	fblk := nth(4, fz)
+	src := nth(6, fz)
+	st0 := xaAirH2lStSetSrc(st, src)
+	wr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{xOp}, st0)
+	tr := xaAirH2lEmitFresh(
+		"i64",
+		"l.and",
+		[]any{[]any{alSym("var"), alHead(wr)}, []any{alSym("imm-i"), 7}},
+		alTail(wr),
+	)
+	t5r := xaAirH2lEmitFresh(
+		"b1",
+		"l.eq",
+		[]any{[]any{alSym("var"), alHead(tr)}, []any{alSym("imm-i"), 5}},
+		alTail(tr),
+	)
+	brh := xaAirH2lFreshBlk(alTail(t5r))
+	hblk := alHead(brh)
+	st1 := func() any {
+		__th_1 := alTail(brh)
+		__th_2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(t5r), hblk, nil, fblk, nil, src), __th_1)
+		return xaAirH2lOpenBlk(hblk, nil, nil, __th_2)
+	}()
+	hr := xaAirH2lEmitFresh(
+		"i64",
+		"l.load",
+		[]any{[]any{alSym("imm-type"), "i64"}, xOp, []any{alSym("imm-i"), -5}},
+		st1,
+	)
+	sr := xaAirH2lEmitFresh(
+		"i64",
+		"l.and",
+		[]any{[]any{alSym("var"), alHead(hr)}, []any{alSym("imm-i"), 248}},
+		alTail(hr),
+	)
+	st2 := xaAirH2lEmitSubtagBr(alHead(sr), subtags, tblk, fblk, src, alTail(sr))
+	vs := xaAirH2lStVs(st2)
+	if ((vs == nil) || (!(alEq(xaAirVOpTag(xOp), alSym("var"))))) {
+		return st2
+	} else {
+		return xaAirH2lStSetVs(
+			st2,
+			xaAirH2lVsWith(
+				vs,
+				6,
+				xaSbPut(nth(5, fz), alCons(xaAirVOpArg1(xOp), alHead(sr)), alVecRef(vs, 6)),
+			),
+		)
+	}
+}
+
+// Branch on masked subtag `subv`: each listed subtag jumps to `tblk`, and a mismatch of the last one to `fblk`.
+func xaAirH2lEmitSubtagBr(subv any, subtags any, tblk any, fblk any, src any, st any) any {
+	cr := xaAirH2lEmitFresh(
+		"b1",
+		"l.eq",
+		[]any{[]any{alSym("var"), subv}, []any{alSym("imm-i"), alHead(subtags)}},
+		st,
+	)
+	if (alTail(subtags) == nil) {
+		return xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(cr), tblk, nil, fblk, nil, src), alTail(cr))
+	} else {
+		brn := xaAirH2lFreshBlk(alTail(cr))
+		__th_1 := alTail(brn)
+		__th_2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(cr), tblk, nil, alHead(brn), nil, src), __th_1)
+		__th_3 := xaAirH2lOpenBlk(alHead(brn), nil, nil, __th_2)
+		return xaAirH2lEmitSubtagBr(subv, alTail(subtags), tblk, fblk, src, __th_3)
+	}
+}
+
+// Copy of the 9-slot vector shape state `vs` with slot `i` replaced by `v`.
+func xaAirH2lVsWith(vs any, i any, v any) any {
+	return []any{
+		func() any { if (i == 0) { return v }; return alVecRef(vs, 0) }(),
+		func() any { if (i == 1) { return v }; return alVecRef(vs, 1) }(),
+		func() any { if (i == 2) { return v }; return alVecRef(vs, 2) }(),
+		func() any { if (i == 3) { return v }; return alVecRef(vs, 3) }(),
+		func() any { if (i == 4) { return v }; return alVecRef(vs, 4) }(),
+		func() any { if (i == 5) { return v }; return alVecRef(vs, 5) }(),
+		func() any { if (i == 6) { return v }; return alVecRef(vs, 6) }(),
+		func() any { if (i == 7) { return v }; return alVecRef(vs, 7) }(),
+		func() any { if (i == 8) { return v }; return alVecRef(vs, 8) }(),
+		func() any { if (i == 9) { return v }; return alVecRef(vs, 9) }(),
+		func() any { if (i == 10) { return v }; return alVecRef(vs, 10) }(),
+	}
+}
+
+// Add each skipped read's `result -> reused result` pair to the refine/check substitution map.
+func xaAirH2lVsMergeSubst(ks any, cse any, subst any) any {
+	if (ks == nil) {
+		return subst
+	} else {
+		return xaAirH2lVsMergeSubst(alTail(ks), cse, xaSbPut(alHead(ks), xaSbGetVal(alHead(ks), cse), subst))
+	}
+}
+
+// Finish lowering block `b`: remember its published headers for the blocks it dominates.
+func xaAirH2lVsLeave(b any, st any) any {
+	vs := xaAirH2lStVs(st)
+	if (vs == nil) {
+		return st
+	} else {
+		return xaAirH2lStSetVs(st, xaAirH2lVsWith(vs, 3, xaSbPut(b, alVecRef(vs, 2), alVecRef(vs, 3))))
+	}
+}
+
+// Legalize one AIR-H function into AIR-L using module data kinds: seed kinds/substs, compute f64 box
+// elision, lower all blocks, and rebuild indices.
+func xaAirH2lFnWithData(fn any, dataMap any) any {
+	fparams := xaAirFnParams(fn)
+	blocks := xaAirFnBlocks(fn)
+	nb := alLen(blocks)
+	valtbl := xaAirFnValtbl(fn)
+	blkidx := xaAirFnBlkidx(fn)
+	sr := xaAirH2lSeedBlks(
+		blocks,
+		0,
+		nb,
+		map[any]any{},
+		xaAirH2lSeedParams(fparams, map[any]any{}),
+		nil,
+		map[any]any{},
+		dataMap,
+	)
+	meta := xaAirH2lScanMeta(blocks, 0, nb, alHead(sr), valtbl, map[any]any{}, nil, nil, alSym("none"))
+	escan := alHead(meta)
+	kmap1 := xaAirH2lPropMultiPred(
+		blocks,
+		nb,
+		escan,
+		xaAirH2lPropSinglePred(blocks, 1, nb, alHead(escan), alTail(escan), nth(1, sr)),
+	)
+	hasReg := nth(1, meta)
+	vsr := func() any { if (alTruthy(hasReg) || (alLen(alTail(escan)) > 0)) { return nil }; return xaAirH2lVsAnalyze(fn, alHead(sr), valtbl, dataMap, nth(2, meta)) }()
+	subst0 := func() any { if (vsr == nil) { return alHead(sr) }; return xaAirH2lVsMergeSubst(mapKeys(alHead(vsr)), alHead(vsr), alHead(sr)) }()
+	fsel := func() any { if alTruthy(hasReg) { return []any{map[any]any{}, map[any]any{}, nil} }; return xaAirH2lFpSelect(blocks, nb, escan, kmap1, subst0, valtbl) }()
+	conv0 := alHead(fsel)
+	bpm := nth(2, fsel)
+	finfo := xaAirH2lF64Sites(
+		reverse(nth(2, sr)),
+		valtbl,
+		blocks,
+		subst0,
+		kmap1,
+		map[any]any{},
+		nil,
+		map[any]any{},
+	)
+	pbox := nth(2, finfo)
+	elideM := xaAirH2lF64ElideSet(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo)
+	st0a := xaAirH2lStSetElidebox(
+		xaAirH2lStSetKinds(
+			xaAirH2lMkSt(xaAirH2lReserveParams(fparams, valtbl), blkidx, subst0),
+			kmap1,
+			dataMap,
+		),
+		elideM,
+	)
+	lc := nth(3, sr)
+	st0l := xaAirH2lStSetLocalf(
+		st0a,
+		func() any { if (alLen(lc) == 0) { return lc }; return xaAirH2lLocalfPrune(blocks, 0, nb, lc) }(),
+	)
+	st0v := func() any {
+		if (vsr == nil) {
+			return st0l
+		} else {
+			return xaAirH2lStSetVs(
+				st0l,
+				xaAirH2lVsWith(
+					alTail(vsr),
+					7,
+					xaAirH2lFuseBlocks(blocks, nb, blkidx, alHead(escan), alTail(escan)),
+				),
+			)
+		}
+	}()
+	st0b := func() any { if alTruthy(hasReg) { return xaAirH2lStSetTraptype(st0v, alSym("no-share")) }; return st0v }()
+	fpn := func() any { if (alLen(conv0) == 0) { return nil }; return xaAirH2lFpNames(mapKeys(conv0), nth(1, fsel), map[any]any{}, map[any]any{}, st0b) }()
+	fp := func() any { if (fpn == nil) { return nil }; return []any{alHead(alHead(fpn)), alTail(alHead(fpn)), bpm} }()
+	st0 := func() any { if (fpn == nil) { return st0b }; return alTail(fpn) }()
+	seed := func() any {
+		if (alLen(pbox) == 0) {
+			if (fp == nil) {
+				return map[any]any{}
+			} else {
+				return nth(1, fp)
+			}
+		} else if (fp == nil) {
+			return pbox
+		} else {
+			return xaAirH2lMergeMaps(mapKeys(pbox), pbox, nth(1, fp))
+		}
+	}()
+	st1 := xaAirH2lBlksLoop(blocks, 0, nb, valtbl, fp, seed, st0)
+	tt := xaAirH2lStTraptype(st1)
+	st2 := func() any { if pairp(tt) { return xaAirH2lEmitSharedTrapBlks(tt, st1) }; return st1 }()
+	rawBlks := reverse(xaAirH2lStFblks(st2))
+	bi := xaAirLBuildBlksLoop(rawBlks, 0, nil, nil, nil, map[any]any{}, nil, 0, map[any]any{})
+	return xaAirMkFn(
+		xaAirFnName(fn),
+		fparams,
+		xaAirFnRets(fn),
+		xaAirFnEffects(fn),
+		xaAirFnCaps(fn),
+		xaAirListToVec(nth(0, bi)),
+		nth(1, bi),
+		nth(2, bi),
+		nth(3, bi),
+		xaAirFnAttrs(fn),
+	)
+}
+
+// Legalize a standalone AIR-H function into AIR-L with an empty module data-kind map.
+func xaAirH2lFn(fn any) any {
+	return xaAirH2lFnWithData(fn, map[any]any{})
+}
+
+// Legalize every function in a module from AIR-H to AIR-L in order.
+func xaAirH2lFnsLoop(fns any, dataMap any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirH2lFnsLoop(alTail(fns), dataMap, alCons(xaAirH2lFnWithData(alHead(fns), dataMap), acc))
+	}
+}
+
+// Legalize an entire AIR-H module into AIR-L and recompute exact interprocedural effect summaries on the
+// lowered functions.
+func xaAirH2lMod(hmod any) any {
+	dataMap := xaAirH2lBuildDataKinds(xaAirModData(hmod), map[any]any{})
+	fns1 := xaAirH2lFnsLoop(xaAirModFuncs(hmod), dataMap, nil)
+	privP := xaAirVHasAttrP(xaAirModAttrs(hmod), "privileged")
+	fns := xaAirLFixEffectsOpts(fns1, privP)
+	return xaAirOk(xaAirMkMod(xaAirModName(hmod), xaAirModData(hmod), fns, xaAirModAttrs(hmod)))
+}
+
+// Public API: lower module forms to AIR-H, verify, legalize to AIR-L, and verify the resulting AIR-L module.
+func xaAirLowerToLModForms(modName any, forms any, topFnName any) any {
+	hr := xaAirLowerModForms(modName, forms, topFnName)
+	if alTruthy(xaAirErrP(hr)) {
+		return hr
+	} else {
+		hmod := alTail(hr)
+		privP := xaAirVHasAttrP(xaAirModAttrs(hmod), "privileged")
+		vr1 := xaAirVerifyModOpts(hmod, privP)
+		if (alHead(vr1) == nil) {
+			return xaAirErr(xaAirLJoinErrs(nth(1, vr1), ""))
+		} else {
+			lr := xaAirH2lMod(hmod)
+			if alTruthy(xaAirErrP(lr)) {
+				return lr
+			} else {
+				lmod := alTail(lr)
+				vr2 := xaAirVerifyModOpts(lmod, privP)
+				if (alHead(vr2) == nil) {
+					return xaAirErr(xaAirLJoinErrs(nth(1, vr2), ""))
+				} else {
+					return xaAirOk(lmod)
+				}
+			}
+		}
+	}
+}
+
+// Public API: lower module forms to verified AIR-L using the default `xa_main` entry function name.
+func xaAirLowerToLForms(modName any, forms any) any {
+	return xaAirLowerToLModForms(modName, forms, "xa_main")
+}
+
+// Public API: parse an ALIEN source string, lower and verify to AIR-L, and pretty-print as AIR text.
+func xaAirLowerToLText(modName any, src any) any {
+	if (!stringp(src)) {
+		return xaAirErr("air-lower: expected string source")
+	} else {
+		forms := xaStdParseLisp(src)
+		lr := xaAirLowerToLForms(modName, forms)
+		if alTruthy(xaAirErrP(lr)) {
+			return lr
+		} else {
+			return xaAirOk(xaAirPrintMod(alTail(lr)))
+		}
+	}
+}
+
