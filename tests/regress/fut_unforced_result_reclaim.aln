@@ -1,0 +1,37 @@
+;; regress: modes=o1,o2,gc64k
+;; A future its holder never forces (only worker tasks force it, or it arrives in a task result) must not keep its
+;; large result mapped until some unrelated collection: creating or receiving futures collects once enough of them
+;; are registered, so resident memory stays bounded across many rounds instead of growing by every 4 MiB result.
+
+;; Resident set size in MiB from the second field of /proc/self/statm (4 KiB pages).
+(def- rss-mib () -> i64 !fs-ro
+  (let* ((s (read-file "/proc/self/statm"))
+         (a (+ (string-find s " " 0) 1))
+         (b (string-find s " " a)))
+    (fx/ (string-to-number (sub s a b)) 256)))
+
+;; A fresh future with a 4 MiB result, forced by four pmap tasks, never by this thread.
+(def- forced-elsewhere ((k i64)) -> i64
+  (let* ((f (future (u8-vec-make 4194304 (mod k 250))))
+         (r (pmap-vec (lambda ((i i64)) (at (force f) (* i 1000))) (vec 0 1 2 3))))
+    (+ (at r 0) (at r 3))))
+
+;; Four futures with 4 MiB results created inside pmap tasks and returned here, never forced.
+(def- received ((k i64)) -> i64
+  (let ((r (pmap-vec (lambda ((i i64)) (future (u8-vec-make 4194304 (mod (+ k i) 250)))) (vec 0 1 2 3))))
+    (if (and (futurep (at r 0)) (futurep (at r 3))) 1 0)))
+
+;; Run k rounds of scenario s.
+(def- rounds ((s i64) (k i64) (acc i64)) -> i64
+  (if (= k 0) acc (rounds s (- k 1) (+ acc (if (= s 0) (forced-elsewhere k) (received k))))))
+
+;; Warm the pool up, then compare resident memory before and after each scenario (800 MiB and 1.6 GiB of results).
+(def main () -> list !fs-ro
+  (let* ((warm (+ (rounds 0 8 0) (rounds 1 4 0)))
+         (b0 (rss-mib))
+         (s0 (rounds 0 200 0))
+         (g0 (- (rss-mib) b0))
+         (b1 (rss-mib))
+         (s1 (rounds 1 100 0))
+         (g1 (- (rss-mib) b1)))
+    (list warm s0 (< g0 512) s1 (< g1 512))))
