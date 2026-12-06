@@ -123,9 +123,10 @@
 (def- render-row ((list-id i64) (idx i64)) -> (res/Result ui/VNode i64)
   (res/Ok (ui/v-box 0 (ui/default-style) nil)))
 
-;; Build layout state from the last committed root plus the frame's host sample.
+;; Build layout state under profile from the last committed root plus the frame's host sample.
 ;; The corpus places all scrolling nodes at the main root.
-(def- context ((snap rec/TreeSnapshot) (scale i64) (sample bool) (y i64) (velocity i64)) -> lay/LayoutCtx
+(def- context ((profile i64) (snap rec/TreeSnapshot) (scale i64) (sample bool) (y i64) (velocity i64))
+  -> lay/LayoutCtx
   (let* ((reset (= (rec/treesnapshot-view-epoch snap) 0))
          (root (rec/treesnapshot-root snap))
          (lists (match root
@@ -151,7 +152,7 @@
                                 (rec/mountednode-key rn)
                                 (lay/scrollviewinfo-restore-scroll-y-q4 si)
                                 (lay/scrollviewinfo-jump-seq si)))))))))
-    (lay/make-layoutctx scale reset measure-text (res/Some render-row) lists scrolls)))
+    (lay/make-layoutctx scale reset measure-text (res/Some render-row) lists scrolls profile)))
 
 ;; Return the wire profile a fixture case replays under (the C harness uses the same split).
 (def- case-profile ((id i64)) -> i64
@@ -176,7 +177,7 @@
   (let* ((profile (case-profile (word input 0)))
          (w (word input 8))
          (h (word input 12))
-         (ctx (context snap (word input 16) (not (= (word input 20) 0)) (word input 24) (word input 28)))
+         (ctx (context profile snap (word input 16) (not (= (word input 20) 0)) (word input 24) (word input 28)))
          (root (read-node input 36 0))
          (screens (read-screens input (+ (cdr root) 4) (count-at input (cdr root) 2) nil)))
     (if (not (= (cdr screens) (len input)))
