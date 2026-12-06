@@ -2784,7 +2784,9 @@ function xrtFmtCheckBenchFiles() {
     "bench/geom3d/alien_arm.aln",
     "bench/geom3d/run.aln",
     "bench/cheb/alien_arm.aln",
-    "bench/cheb/run.aln"
+    "bench/cheb/run.aln",
+    "bench/ann/alien_arm.aln",
+    "bench/ann/run.aln"
   ];
 }
 
@@ -2955,6 +2957,8 @@ function xrtFmtCheckTestFiles() {
     "tests/exp_geom3d_test.aln",
     "tests/exp_geom3d_edge_test.aln",
     "tests/exp_geom3d_review_test.aln",
+    "tests/exp_ann_test.aln",
+    "tests/exp_ann_edge_test.aln",
     "tests/exp_binfmt_test.aln",
     "tests/exp_binfmt_hostile_test.aln",
     "tests/exp_binfmt_oracle_test.aln",
@@ -3183,6 +3187,7 @@ function xrtWave1ExpJobs(repo, envS, wd) {
     xrtCmdJob("exp-linalg-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["linalg"]), envS, wd, null),
     xrtCmdJob("exp-autodiff-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["autodiff"]), envS, wd, null),
     xrtCmdJob("exp-geom3d-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["geom3d"]), envS, wd, null),
+    xrtCmdJob("exp-ann-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["ann"]), envS, wd, null),
     xrtCmdJob("exp-binfmt-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["binfmt"]), envS, wd, null),
     xrtCmdJob("exp-bpe-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["bpe"]), envS, wd, null),
     xrtCmdJob("exp-audio-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["audio"]), envS, wd, null),
