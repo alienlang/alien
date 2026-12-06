@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 170 fns, 0 structs | 90 effectful]
+# [Alien pure view (python) | 172 fns, 0 structs | 90 effectful]
 # effects: sys-exec=1, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2304,17 +2304,10 @@ def xrt_tool_shard_files(repo_root):
     else:
         return xrt_tool_shard_files_loop(repo_root, tools_abs, s.sort_strings(sys_readdir(tools_abs)), None)
 
-# Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
-# !caps: !fs-ro
-def xrt_fmt_check_files(repo_root):
-    src_fs = xrt_list_matching_files(repo_root, "src", "xa_", ".aln", "xa_compiler_all.aln")
-    tool_fs = xrt_list_matching_files(repo_root, "tools", "xa_", ".aln", None)
-    tool_shard_fs = xrt_tool_shard_files(repo_root)
-    lib_fs = xrt_list_matching_files(repo_root, "lib", "", ".aln", None)
-    exp_fs = xrt_list_matching_files(repo_root, "lib/exp", "", ".aln", None)
-    ml_fs = xrt_list_matching_files(repo_root, "lib/exp/ml", "", ".aln", None)
-    ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None)
-    bench_fs = [
+# Static benchmark source paths checked by alien-fmt --check.
+# local
+def xrt_fmt_check_bench_files():
+    return [
         "bench/mini_alien.aln",
         "bench/workload_eval.aln",
         "bench/f64_bench_run.aln",
@@ -2362,6 +2355,8 @@ def xrt_fmt_check_files(repo_root):
         "bench/scicomp/bench_scicomp.aln",
         "bench/fem/run.aln",
         "bench/fem/alien.aln",
+        "bench/cfd/run.aln",
+        "bench/cfd/alien.aln",
         "bench/raytrace/run.aln",
         "bench/raytrace/raytrace_alien.aln",
         "bench/vision/vision_alien.aln",
@@ -2384,10 +2379,22 @@ def xrt_fmt_check_files(repo_root):
         "bench/html5/run.aln",
         "bench/jsonschema/run.aln",
         "bench/jsonschema/alien_arm.aln",
-        "bench/jsonschema/fixtures.aln"
+        "bench/jsonschema/fixtures.aln",
+        "bench/datalog/fixtures.aln",
+        "bench/datalog/datalog_alien.aln",
+        "bench/datalog/run.aln",
+        "bench/geom3d/alien_arm.aln",
+        "bench/geom3d/run.aln",
+        "bench/cheb/alien_arm.aln",
+        "bench/cheb/run.aln",
+        "bench/ann/alien_arm.aln",
+        "bench/ann/run.aln"
     ]
-    script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None)
-    test_fs = [
+
+# Static test source paths checked by alien-fmt --check.
+# local
+def xrt_fmt_check_test_files():
+    return [
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",
@@ -2416,6 +2423,9 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_bio_edge_test.aln",
         "tests/exp_smt_test.aln",
         "tests/exp_smt_edge_test.aln",
+        "tests/exp_cfd_test.aln",
+        "tests/exp_cfd_edge_test.aln",
+        "tests/exp_cfd_ns_regress_test.aln",
         "tests/exp_bzip2_xz_test.aln",
         "tests/exp_bzip2_xz_edge_test.aln",
         "tests/run_exp_bzip2_xz_oracle.aln",
@@ -2523,6 +2533,9 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_stats_test.aln",
         "tests/exp_stats_numeric_review_test.aln",
         "tests/exp_trees_test.aln",
+        "tests/exp_cheb_test.aln",
+        "tests/exp_cheb_edge_test.aln",
+        "tests/exp_cheb_review_test.aln",
         "tests/exp_combopt_test.aln",
         "tests/exp_combopt_edge_test.aln",
         "tests/exp_combopt_milp_review_test.aln",
@@ -2542,6 +2555,11 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_autodiff_test.aln",
         "tests/exp_autodiff_edge_test.aln",
         "tests/exp_autodiff_review_test.aln",
+        "tests/exp_geom3d_test.aln",
+        "tests/exp_geom3d_edge_test.aln",
+        "tests/exp_geom3d_review_test.aln",
+        "tests/exp_ann_test.aln",
+        "tests/exp_ann_edge_test.aln",
         "tests/exp_binfmt_test.aln",
         "tests/exp_binfmt_hostile_test.aln",
         "tests/exp_binfmt_oracle_test.aln",
@@ -2622,8 +2640,24 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_html5_regress_test.aln",
         "tests/exp_jsonschema_test.aln",
         "tests/exp_jsonschema_hostile_test.aln",
-        "tests/exp_jsonschema_regress_test.aln"
+        "tests/exp_jsonschema_regress_test.aln",
+        "tests/exp_datalog_test.aln",
+        "tests/exp_datalog_hostile_test.aln"
     ]
+
+# Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
+# !caps: !fs-ro
+def xrt_fmt_check_files(repo_root):
+    src_fs = xrt_list_matching_files(repo_root, "src", "xa_", ".aln", "xa_compiler_all.aln")
+    tool_fs = xrt_list_matching_files(repo_root, "tools", "xa_", ".aln", None)
+    tool_shard_fs = xrt_tool_shard_files(repo_root)
+    lib_fs = xrt_list_matching_files(repo_root, "lib", "", ".aln", None)
+    exp_fs = xrt_list_matching_files(repo_root, "lib/exp", "", ".aln", None)
+    ml_fs = xrt_list_matching_files(repo_root, "lib/exp/ml", "", ".aln", None)
+    ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None)
+    bench_fs = xrt_fmt_check_bench_files()
+    script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None)
+    test_fs = xrt_fmt_check_test_files()
     return append(
         src_fs,
         append(
@@ -2755,13 +2789,17 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-sqlite-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["sqlite"]), env_s, wd, None),
         xrt_cmd_job("exp-git-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["git"]), env_s, wd, None),
         xrt_cmd_job("exp-flatbuffers-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["flatbuffers"]), env_s, wd, None),
+        xrt_cmd_job("exp-cheb-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cheb"]), env_s, wd, None),
         xrt_cmd_job("exp-stats-trees-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["stats", "trees"]), env_s, wd, None),
+        xrt_cmd_job("exp-cfd-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cfd"]), env_s, wd, None),
         xrt_cmd_job("exp-combopt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["combopt"]), env_s, wd, None),
         xrt_cmd_job("exp-arrow-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["arrow"]), env_s, wd, None),
         xrt_cmd_job("exp-pdf-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["pdf"]), env_s, wd, None),
         xrt_cmd_job("exp-fft-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["fft"]), env_s, wd, None),
         xrt_cmd_job("exp-linalg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["linalg"]), env_s, wd, None),
         xrt_cmd_job("exp-autodiff-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["autodiff"]), env_s, wd, None),
+        xrt_cmd_job("exp-geom3d-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["geom3d"]), env_s, wd, None),
+        xrt_cmd_job("exp-ann-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["ann"]), env_s, wd, None),
         xrt_cmd_job("exp-binfmt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["binfmt"]), env_s, wd, None),
         xrt_cmd_job("exp-bpe-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["bpe"]), env_s, wd, None),
         xrt_cmd_job("exp-audio-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["audio"]), env_s, wd, None),
@@ -2797,7 +2835,8 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-html5-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["html5"]), env_s, wd, None),
         xrt_cmd_job("exp-prob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["prob"]), env_s, wd, None),
         xrt_cmd_job("exp-quant-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["quant"]), env_s, wd, None),
-        xrt_cmd_job("exp-jsonschema-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["jsonschema"]), env_s, wd, None)
+        xrt_cmd_job("exp-jsonschema-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["jsonschema"]), env_s, wd, None),
+        xrt_cmd_job("exp-datalog-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["datalog"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.

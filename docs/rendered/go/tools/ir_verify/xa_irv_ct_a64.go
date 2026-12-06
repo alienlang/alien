@@ -134,6 +134,7 @@ func alStr(x any) string {
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
@@ -813,11 +814,12 @@ func xcaStepCmp(c XaiCfgMap, st any, ins any, idx int64) any {
 			xcaLogicSrc(func() any { if alTruthy(same) { return a }; return xctAnd(a, b) }()),
 		), 0, nil)
 	} else {
-		return alValues(c, xcbSetFlagsX(
+		return alValues(c, xcbSetFlagsXk(
 			st,
 			fs,
 			xcbCmpSrc(a, b, same),
 			func() any { if (va == nil) { return nil }; return alCons(va, xctNn(b)) }(),
+			xcbSmallK(b),
 		), 0, nil)
 	}
 }
@@ -1267,12 +1269,15 @@ func xcaPureTailP(c XaiCfgMap, i int64, n int64) bool {
 }
 
 // Control result of a conditional branch given its decision (local edge, noreturn abort, or external tail).
-func xcaCondOut(c XaiCfgMap, st any, idx int64, dec int64, tgt any) any {
+func xcaCondOut(c XaiCfgMap, sts any, idx int64, dec int64, tgt any) any {
 	local := alHas(alGet(c, "lmap"), tgt)
+	st := alHead(sts)
 	if (dec == 0) {
 		return alValues(c, st, 0, nil)
+	} else if (alTruthy(local) && (dec == 1)) {
+		return alValues(c, alTail(sts), 2, alGet(alGet(c, "lmap"), tgt))
 	} else if alTruthy(local) {
-		return alValues(c, st, func() any { if (dec == 1) { return 2 }; return 1 }(), alGet(alGet(c, "lmap"), tgt))
+		return alValues(xcbPropagate(c, alGet(alGet(c, "lmap"), tgt), alTail(sts)), st, 0, nil)
 	} else if (stringp(tgt) && alEqual(xctRtKind(tgt), "abort")) {
 		return alValues(c, st, func() any { if (dec == 1) { return 3 }; return 0 }(), nil)
 	} else if stringp(tgt) {
@@ -1359,8 +1364,8 @@ func xcaStepCond(c XaiCfgMap, st any, ins any, idx int64) any {
 			)
 		}
 	}()
-	st1 := func() any { if alTruthy(bc) { return xcbFallFacts(st, xcaCc(nth(1, ins)), fl) }; return st }()
-	return xcaCondOut(c1, st1, idx, dec, tgt)
+	sts := func() any { if alTruthy(bc) { return xcbEdgeStates(st, xcaCc(nth(1, ins)), fl) }; return alCons(st, st) }()
+	return xcaCondOut(c1, sts, idx, dec, tgt)
 }
 
 // Unconditional and indirect transfers: b (local or tail), ret (balanced sp), br through a public register to every
