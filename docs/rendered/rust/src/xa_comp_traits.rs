@@ -8482,7 +8482,8 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "sys-readdir") ||
                     (nm == "sys-lstat") ||
                     (nm == "sys-readlink") ||
-                    (nm == "sys-getcwd")) {
+                    (nm == "sys-getcwd") ||
+                    (nm == "sys-random-bytes")) {
                     "fs-ro"
                 } else if ((nm == "sys-mkdir") || (nm == "sys-rename") || (nm == "sys-unlink")) {
                     "fs-rw"

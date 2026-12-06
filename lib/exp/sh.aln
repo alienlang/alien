@@ -402,6 +402,11 @@
           (sub buf val-pos end)
           (find-environ-value buf (fx+ end 1) n prefix prefix-n)))))
 
+  ;; BSD env lacks -0; printenv adds exactly one newline even when the value already ends in one.
+  (def- getenv-bsd ((name str)) -> (? str) !exec
+    (let ((ex (sys-exec (list "/usr/bin/printenv" name) "")))
+      (if (fx= (car ex) 0) (chomp-nl (cadr ex)) nil)))
+
   ;; Read an exported environment variable by name, returning its exact string value or nil if unset (names must
   ;; match ^[A-Za-z_][A-Za-z0-9_]*$).
   (def getenv ((name (? str))) -> (? str) !exec
@@ -410,7 +415,7 @@
         (if (fx= (car ex) 0)
           (let ((buf (cadr ex)) (prefix (cat name "=")))
             (find-environ-value buf 0 (len buf) prefix (len prefix)))
-          nil))
+          (getenv-bsd name)))
       nil))
 
   ;; Read an environment variable by name, returning fallback when the variable is unset (the result keeps the
@@ -427,9 +432,19 @@
        (select-env-names (cdr names) env (put acc (car names) (get env (car names)))))
       (t (select-env-names (cdr names) env acc))))
 
-  ;; Read multiple environment variables with one environment read, returning a HAMT map of the present entries.
+  ;; Read only valid names on hosts that cannot produce a NUL-delimited environment.
+  (def- getenv-many-bsd ((names StrList) (acc EnvMap)) -> EnvMap !exec
+    (if (not (pairp names)) acc
+      (let* ((name (car names))
+             (v (if (valid-env-name-p name) (getenv-bsd name) nil)))
+        (getenv-many-bsd (cdr names) (if (null v) acc (put acc name v))))))
+
+  ;; Read the environment in one operation where supported, preserving exact values on BSD too.
   (def getenv-many ((names StrList)) -> EnvMap !exec
-    (select-env-names names (environ-map) (make-map)))
+    (let ((env (environ-map)))
+      (if (fx= (len env) 0)
+        (getenv-many-bsd names (make-map))
+        (select-env-names names env (make-map)))))
 
   ;; -------------------------------------------------------------------------
   ;; Paths & Filesystem
@@ -780,7 +795,7 @@
   ;; Protect /, top-level dirs, $HOME, $TMPDIR, /tmp, cwd and their ancestors, including paths through symlinks.
   (def- rm-rf-unsafe-p ((path (? str))) -> bool (!fs-ro !exec)
     (if (and (stringp path) (valid-nonempty-str-p path))
-      (let* ((env (environ-map))
+      (let* ((env (getenv-many (list "HOME" "TMPDIR")))
              (trimmed (strip-trailing-slashes path))
              (home-raw (env-get env "HOME"))
              (home-trim (if (and (stringp home-raw) (valid-nonempty-str-p home-raw))
@@ -975,14 +990,13 @@
           (if (fx= (car ex) 0) "/usr/bin/time" nil))
         nil)))
 
-  ;; Generate enough 32-byte SHA-256 blocks from kernel CSPRNG UUIDs to cover need-bytes.
-  (def- rand-hex-loop ((need-bytes i64) (ctr i64) (acc StrList)) -> str !fs-ro
+  ;; Encode bounded OS CSPRNG reads without depending on procfs or spawning a utility.
+  (def- rand-hex-loop ((need-bytes i64) (acc StrList)) -> str !fs-ro
     (if (fx<= need-bytes 0)
       (bytes-concat (reverse acc))
-      (let* ((u (read-file "/proc/sys/kernel/random/uuid"))
-             (digest (sha256 (cat u ":" (str ctr))))
-             (chunk (bytes-to-hex-loop digest 0 32 nil)))
-        (rand-hex-loop (fx- need-bytes 32) (fx+ ctr 1) (cons chunk acc)))))
+      (let* ((n (if (fx> need-bytes 256) 256 need-bytes))
+             (chunk (bytes-to-hex-loop (sys-random-bytes n) 0 n nil)))
+        (rand-hex-loop (fx- need-bytes n) (cons chunk acc)))))
 
   ;; Produce a lowercase cryptographic random hex string of 2*n-bytes chars with zero subprocess forks (max 1 MiB).
   (def (rand-hex a) ((n-bytes a)) -> str !fs-ro
@@ -996,9 +1010,7 @@
           ((null n) (error "exp.sh/rand-hex: n-bytes exceeds maximum"))
           ((fx<= n 0) "")
           ((fx> n 1048576) (error "exp.sh/rand-hex: n-bytes exceeds maximum"))
-          (t
-           (let ((raw (rand-hex-loop n 0 nil)))
-             (sub raw 0 (fx* n 2))))))))
+          (t (rand-hex-loop n nil))))))
 
   ;; -------------------------------------------------------------------------
   ;; Process Execution & Native OS-Thread Worker Pool

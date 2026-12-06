@@ -1040,13 +1040,13 @@
   (list "src/xa_ir_asm.aln" "src/xa_ir_asm_enc.aln" "src/xa_obj_elf.aln" "src/xa_obj_macho.aln" "src/xa_obj_coff.aln" "src/xa_obj_wasm.aln" "src/xa_stdlib.aln"
         "src/xa_stdlib_embed.aln" "src/xa_air.aln" "src/xa_air_fmt.aln" "src/xa_air_verify.aln" "src/xa_air_selftest.aln" "src/xa_air_lower.aln" "src/xa_ffi_abi.aln"
         "src/xa_air_rt.aln" "src/xa_air_rt_expand.aln" "src/xa_air_rt_core.aln" "src/xa_air_rt_core_str.aln" "src/xa_air_rt_link.aln" "src/xa_air_rt_pal.aln" "src/xa_air_rt_pal_ffi.aln" "src/xa_air_rt_pal_lib.aln" "src/xa_air_rt_pal_win.aln" "src/xa_air_rt_w1_num.aln" "src/xa_air_rt_w1_num_big.aln" "src/xa_air_rt_w1_data.aln" "src/xa_air_rt_w1_data_hamt_a.aln" "src/xa_air_rt_w1_data_hamt_b.aln" "src/xa_air_rt_w1_data_str.aln" "src/xa_air_rt_w1_data_pvec.aln" "src/xa_air_rt_w1_data_bytes.aln" "src/xa_air_rt_w1_data_poly.aln"
-        "src/xa_air_rt_w1_sys.aln" "src/xa_air_rt_w1_fd.aln" "src/xa_air_rt_w2_sb.aln" "src/xa_air_rt_w2_par.aln" "src/xa_air_rt_w2_par_lock.aln" "src/xa_air_rt_w2_par_pool.aln" "src/xa_air_rt_w2_par_tcp.aln" "src/xa_air_rt_x64_tmpl.aln"
+        "src/xa_air_rt_w1_sys.aln" "src/xa_air_rt_w1_sys_gc.aln" "src/xa_air_rt_w1_sys_gc_b.aln" "src/xa_air_rt_w1_sys_io.aln" "src/xa_air_rt_w1_fd.aln" "src/xa_air_rt_w2_sb.aln" "src/xa_air_rt_w2_sb_iso.aln" "src/xa_air_rt_w2_par.aln" "src/xa_air_rt_w2_par_lock.aln" "src/xa_air_rt_w2_par_pool.aln" "src/xa_air_rt_w2_par_tcp.aln" "src/xa_air_rt_x64_tmpl.aln"
         "src/xa_air_rt_x64_tmpl_core.aln" "src/xa_air_rt_x64_tmpl_num.aln" "src/xa_air_rt_x64_tmpl_data.aln"
         "src/xa_air_rt_x64_tmpl_sys.aln" "src/xa_air_rt_x64_tmpl_sb.aln" "src/xa_air_rt_x64_tmpl_par.aln"
         "src/xa_air_rt_x64_tmpl_pal.aln"
-        "src/xa_air_opt.aln" "src/xa_air_opt_airh.aln" "src/xa_air_opt_airl_a.aln" "src/xa_air_opt_airl_b.aln" "src/xa_air_opt_selftest.aln" "src/xa_air_ra.aln" "src/xa_air_ra_live.aln" "src/xa_air_ra_alloc.aln" "src/xa_air_ra_emit.aln" "src/xa_be_x64.aln" "src/xa_be_a64.aln" "src/xa_be_wasm.aln" "src/xa_be_wasm_isel.aln"
+        "src/xa_air_opt.aln" "src/xa_air_opt_airh.aln" "src/xa_air_opt_airl_a.aln" "src/xa_air_opt_airl_b.aln" "src/xa_air_opt_selftest.aln" "src/xa_air_ra.aln" "src/xa_air_ra_live.aln" "src/xa_air_ra_alloc.aln" "src/xa_air_ra_emit.aln" "src/xa_be_x64.aln" "src/xa_be_a64.aln" "src/xa_be_a64_asm_a.aln" "src/xa_be_a64_asm_b.aln" "src/xa_be_a64_elf.aln" "src/xa_be_a64_abi.aln" "src/xa_be_a64_isel_a.aln" "src/xa_be_a64_isel_b.aln" "src/xa_be_a64_term.aln" "src/xa_be_a64_api_a.aln" "src/xa_be_a64_api_b.aln" "src/xa_be_a64_prog_a.aln" "src/xa_be_a64_prog_b.aln" "src/xa_be_a64_selftest_a.aln" "src/xa_be_a64_selftest_b.aln" "src/xa_be_wasm.aln" "src/xa_be_wasm_isel.aln"
         "src/xa_comp_mac.aln" "src/xa_comp_traits.aln" "src/xa_comp_types.aln" "src/xa_comp_o2.aln" "src/xa_comp_o2_rewrite.aln" "src/xa_comp_o2_fbip.aln" "src/xa_comp_o2_noalloc.aln" "src/xa_comp_caps.aln"
-        "src/xa_comp_mod.aln"
+        "src/xa_comp_mod.aln" "src/xa_comp_modscope.aln"
         "src/xa_acr_driver.aln" "src/xa_acr_x64_switch.aln" "src/xa_acr_a64_switch.aln"
         "src/xa_acr_links.aln" "src/xa_acr_runtime.aln" "src/xa_acr_runtime_core.aln"
         "src/xa_acr_runtime_sched.aln" "src/xa_acr_dirty_io.aln"
@@ -1997,8 +1997,25 @@
       (xrt-cmd-job "alien-fuzz --self-test --ir-verify" ""
         (list "build/alien-fuzz" "--self-test" "--ir-verify" "--jobs" fj-str) env-s wd nil))))
 
+;; Select native Mach-O tests only on the host for which the compiler and tools are built as Mach-O.
+(def- xrt-darwin-arm64-p () -> bool !exec
+  (let ((r (sys-exec (list "/usr/bin/uname" "-sm") "")))
+    (and (fx= (car r) 0) (equal (cadr r) "Darwin arm64\n"))))
+
+;; Run the native phases plus host-independent source hygiene instead of executing Linux ELF test drivers.
+(def- xrt-darwin-test-body ((st xrt-state) cfg) -> xrt-state (!io !fs !exec !try)
+  (let* ((repo (get cfg "repo"))
+         (wd (if (get cfg "need-cd") repo nil))
+         (envp (list (cons "PATH" (get cfg "script-path")))))
+    (xrt-run-serial-list st
+      (list
+        (xrt-cmd-job "alien-test (native Mach-O phases)" "" (list "build/alien-test") envp wd nil)
+        (xrt-mk-job 'fmt-check "alien-fmt --check" "" (vec (xrt-fmt-check-files repo) envp wd))
+        (xrt-cmd-job "sync-doc-links --check" ""
+          (xrt-aln-script repo "tools/scripts/sync-doc-links.aln" (list "--check")) envp wd nil)))))
+
 ;; Run Wave 1 and Wave 2 test suites with CPU partitioning (3-way Wave 2 concurrency when jobs >= 6), returning updated runner state.
-(def xrt-do-test-body (st cfg jobs lean-log irv-log) (!io !fs !exec !actors !try)
+(def xrt-do-linux-test-body (st cfg jobs lean-log irv-log) (!io !fs !exec !actors !try)
   (let ((test-config (sh/mktemp-dir "alien-tcfg")))
     (if (null test-config)
       (xrt-record-step st "test-config" "failed to create temp XDG_CONFIG_HOME dir\n" 1 "" "")
@@ -2024,6 +2041,12 @@
         (progn
           (sh/rm-rf test-config)
           st2)))))
+
+;; Use the native phase dispatcher on Darwin and retain the full Linux suite elsewhere.
+(def xrt-do-test-body (st cfg jobs lean-log irv-log) (!io !fs !exec !actors !try)
+  (if (xrt-darwin-arm64-p)
+    (xrt-darwin-test-body st cfg)
+    (xrt-do-linux-test-body st cfg jobs lean-log irv-log)))
 
 ;; Build and execute the six showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
 (def xrt-run-examples-work (st cfg work jobs) (!io !fs !exec !actors !try)

@@ -11,6 +11,7 @@
     diskdb-snap diskdb-fenced-p
     DiskTxnOut DiskTxnOk DiskTxnErr
     disk-db-create disk-db-open disk-db-open-mode disk-db-exec-txn disk-db-exec-txn-checked
+    disk-db-begin-si disk-db-commit-si-checked disk-db-release-si
     disk-db-exec-batch-checked disk-db-checkpoint disk-db-close)
 
   (import result :as res)
@@ -377,6 +378,28 @@
              (DurableMemory
               (DiskTxnOk (ddb-with ddb eng1 (diskdb-epoch ddb) 0 (NO-FD)) ret))
              (_ (wal-commit-single ddb eng1 ret ops))))))))
+
+  ;; Pin an SI snapshot in the disk handle and return its transaction staging context.
+  (def disk-db-begin-si ((ddb DiskDb) (now-ms i64) (lease-ms i64)) -> (pair DiskDb st/DbTxn)
+    (let* ((pr (st/db-begin-si (diskdb-engine ddb) now-ms lease-ms))
+           (ddb2 (ddb-with ddb (car pr) (diskdb-epoch ddb) (diskdb-wal-bytes ddb) (diskdb-wal-fd ddb))))
+      (cons ddb2 (cdr pr))))
+
+  ;; Commit a pinned SI transaction with the same durability and fencing rules as ordinary writes.
+  (def disk-db-commit-si-checked ((ddb DiskDb) (tx st/DbTxn) (now-ms i64))
+      -> (DiskTxnOut bool) (!fs !try)
+    (match (st/db-commit-si (diskdb-engine ddb) tx now-ms)
+      ((res/Err e) (DiskTxnErr ddb e))
+      ((res/Ok pr)
+       (let ((eng1 (car pr)) (ops (cdr pr)))
+         (match (diskdb-mode ddb)
+           (DurableMemory (DiskTxnOk (ddb-with ddb eng1 (diskdb-epoch ddb) 0 (NO-FD)) t))
+           (_ (wal-commit-single ddb eng1 t ops)))))))
+
+  ;; Release a pinned SI lease after rollback or disconnect.
+  (def disk-db-release-si ((ddb DiskDb) (lease-id i64)) -> DiskDb
+    (ddb-with ddb (st/db-release-lease (diskdb-engine ddb) lease-id)
+              (diskdb-epoch ddb) (diskdb-wal-bytes ddb) (diskdb-wal-fd ddb)))
 
   ;; Convenience wrapper returning Result (pair DiskDb a) DbErr over disk-db-exec-txn-checked.
   (def (disk-db-exec-txn a) ((ddb DiskDb) (body (fn (st/DbTxn) (res/Result (pair st/DbTxn a) dbt/DbErr))))

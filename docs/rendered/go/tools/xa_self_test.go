@@ -1,5 +1,5 @@
 // [Alien pure view (go) | 772 fns, 0 structs | 331 effectful]
-// effects: sys-exec=117, spawn=13, io=2
+// effects: sys-exec=119, spawn=13, io=2
 package alien
 
 // Alien semantics helpers used below
@@ -1191,8 +1191,12 @@ func xatCompilerModules() any {
 		"xa_air_rt_w1_data_bytes",
 		"xa_air_rt_w1_data_poly",
 		"xa_air_rt_w1_sys",
+		"xa_air_rt_w1_sys_gc",
+		"xa_air_rt_w1_sys_gc_b",
+		"xa_air_rt_w1_sys_io",
 		"xa_air_rt_w1_fd",
 		"xa_air_rt_w2_sb",
+		"xa_air_rt_w2_sb_iso",
 		"xa_air_rt_w2_par",
 		"xa_air_rt_w2_par_lock",
 		"xa_air_rt_w2_par_pool",
@@ -1216,6 +1220,19 @@ func xatCompilerModules() any {
 		"xa_air_ra_emit",
 		"xa_be_x64",
 		"xa_be_a64",
+		"xa_be_a64_asm_a",
+		"xa_be_a64_asm_b",
+		"xa_be_a64_elf",
+		"xa_be_a64_abi",
+		"xa_be_a64_isel_a",
+		"xa_be_a64_isel_b",
+		"xa_be_a64_term",
+		"xa_be_a64_api_a",
+		"xa_be_a64_api_b",
+		"xa_be_a64_prog_a",
+		"xa_be_a64_prog_b",
+		"xa_be_a64_selftest_a",
+		"xa_be_a64_selftest_b",
 		"xa_be_wasm",
 		"xa_be_wasm_isel",
 		"xa_comp_mac",
@@ -1227,6 +1244,7 @@ func xatCompilerModules() any {
 		"xa_comp_o2_noalloc",
 		"xa_comp_caps",
 		"xa_comp_mod",
+		"xa_comp_modscope",
 		"xa_acr_driver",
 		"xa_acr_x64_switch",
 		"xa_acr_a64_switch",
@@ -1433,6 +1451,7 @@ func xatStage0NativeOnlyNames() any {
 		"sys-getcwd",
 		"sys-unlink",
 		"sys-exec",
+		"sys-random-bytes",
 		"proc-spawn",
 		"proc-write",
 		"proc-read-line",
@@ -26787,7 +26806,7 @@ func xatMktempDir(parent any) any {
 		[]any{
 			"/bin/sh",
 			"-c",
-			alCat("PATH=/usr/bin:/bin; umask 077; d=$1; ", "if [ -n \"$d\" ]; then mkdir -p -- \"$d\" || exit 1; else d=${TMPDIR:-/tmp}; fi; ", "case $d in /*) ;; *) d=$PWD/$d ;; esac; mktemp -d -- \"$d/xa_self_test.XXXXXXXX\""),
+			alCat("PATH=/usr/bin:/bin; umask 077; d=$1; ", "if [ -n \"$d\" ]; then mkdir -p \"$d\" || exit 1; else d=${TMPDIR:-/tmp}; fi; ", "case $d in /*) ;; *) d=$PWD/$d ;; esac; mktemp -d \"$d/xa_self_test.XXXXXXXX\""),
 			"sh",
 			parent,
 		},
@@ -26802,11 +26821,57 @@ func xatMktempDir(parent any) any {
 	}
 }
 
-// Dispatch phase index 0..23 to its runner, skipping Phase 3 if Phase 1 did not produce parity output.
+// Run the native phase subset and mark Linux-only or otherwise unported coverage separately.
+// !caps: (!io !fs !exec)
+func xatDarwinPhase(n any, cfg any, td any) any {
+	phase := alStr(n)
+	label := alCat("Phase ", phase, ": Linux ELF/kernel or unported fixtures")
+	appendFile(xatPathJoin(td, "skips.log"), alCat("Darwin|", label, "\n"))
+	if (!(alTruthy(xatIntInList(n, []any{1, 6, 7, 8, 9, 17, 18, 19, 21})))) {
+		return alSym("xat-skipped")
+	} else {
+		root := xatSlRoot(alGet(cfg, "dir"))
+		cwd := sysGetcwd()
+		r := sysExec(
+			[]any{
+				"/bin/sh",
+				"-c",
+				"cd \"$1\" || exit; shift; exec \"$@\"",
+				"sh",
+				root,
+				"build/alien-run",
+				"--lib-dir",
+				"lib",
+				"tests/multi_target/darwin_portable_test.aln",
+				"--",
+				phase,
+				td,
+				xatDmAbs(alGet(cfg, "compiler"), cwd),
+				xatDmAbs(alGet(cfg, "eval"), cwd),
+				xatDmAbs(alGet(cfg, "cli"), cwd),
+			},
+			"",
+		)
+		if alEqual(alHead(alTail(r)), "") {
+			_ = nil
+		} else {
+			print(xatRstripNl(alHead(alTail(r))))
+		}
+		if (alHead(r) == 0) {
+			return nil
+		} else {
+			return alCat("Darwin Phase ", phase, " failed (rc=", alStr(alHead(r)), "): ", nth(2, r))
+		}
+	}
+}
+
+// Dispatch phase index 0..23, using the native Mach-O subset instead of executing Linux ELF fixtures on Darwin.
 // !caps: (!io !fs !net !exec !actors !try)
 func xatRunPhaseN(n any, cfg any, td any, pexp any) any {
 	if (n == 0) {
 		return alValues(xatRunPhase0(cfg), pexp)
+	} else if alTruthy(alGet(cfg, "darwin")) {
+		return alValues(xatDarwinPhase(n, cfg, td), pexp)
 	} else if (n == 1) {
 		return xatRunPhase1(cfg, td)
 	} else if (n == 2) {
@@ -26914,7 +26979,9 @@ func xatPrintSkipsLoop(s any, idx any, n any) any {
 		if (bar < 0) {
 			_ = nil
 		} else {
-			print(alCat("  [SKIP] ", alSub(line, alWrap((bar + 1)), alLen(line)), ": ", alSub(line, 0, bar), " not found"))
+			tool := alSub(line, 0, bar)
+			label := alSub(line, alWrap((bar + 1)), alLen(line))
+			print(alCat("  [SKIP] ", label, func() any { if alEqual(tool, "Darwin") { return " on Darwin" }; return alCat(": ", tool, " not found") }()))
 		}
 		return xatPrintSkipsLoop(s, alWrap((end + 1)), n)
 	}
@@ -26953,43 +27020,11 @@ func xatRunPhaseList(phases any, cfg any, td any, pexp any, npass any, fails any
 				nps,
 			)
 		} else if alEq(e, alSym("xat-skipped")) {
-			print(alCat("  [SKIP] Phase ", alStr(n), " executed nothing (prerequisite phase did not pass)"))
+			print(alCat("  [SKIP] Phase ", alStr(n), " executed nothing"))
 			return xatRunPhaseList(alTail(phases), cfg, td, pexp2, npass, fails, nws, alWrap((nps + 1)))
 		} else {
 			print(alCat("  [FAIL] ", e))
 			return xatRunPhaseList(alTail(phases), cfg, td, pexp2, npass, alCons(e, fails), nws, nps)
-		}
-	}
-}
-
-// Sequential 0..23 phase runner honoring `--only` and tracking passed, passed-with-skips, skipped, and failed phases.
-// !caps: (!io !fs !net !exec !actors !try)
-func xatRunAll(n any, cfg any, td any, pexp any, npass any, fails any, nws any, nps any) any {
-	if (n >= xatTotalPhases()) {
-		return []any{npass, reverse(fails), nws, nps}
-	} else if ((alGet(cfg, "only") >= 0) && (!(n == alGet(cfg, "only")))) {
-		return xatRunAll(alWrap((n + 1)), cfg, td, pexp, npass, fails, nws, nps)
-	} else {
-		sk0 := xatSkipCount(td)
-		e, pe2 := xatRunPhaseN(n, cfg, td, pexp)
-		pexp2 := func() any { if (n == 1) { return pe2 }; return pexp }()
-		if (e == nil) {
-			return xatRunAll(
-				alWrap((n + 1)),
-				cfg,
-				td,
-				pexp2,
-				alWrap((npass + 1)),
-				fails,
-				func() any { if (xatSkipCount(td) > sk0) { return alWrap((nws + 1)) }; return nws }(),
-				nps,
-			)
-		} else if alEq(e, alSym("xat-skipped")) {
-			print(alCat("  [SKIP] Phase ", alStr(n), " executed nothing (prerequisite phase did not pass)"))
-			return xatRunAll(alWrap((n + 1)), cfg, td, pexp2, npass, fails, nws, alWrap((nps + 1)))
-		} else {
-			print(alCat("  [FAIL] ", e))
-			return xatRunAll(alWrap((n + 1)), cfg, td, pexp2, npass, alCons(e, fails), nws, nps)
 		}
 	}
 }
@@ -27086,7 +27121,7 @@ func xatCleanupAndFinishCfg(cfg any, td any, t0 any, res any) any {
 	if (!alTruthy(workerP)) {
 		print(alCat("=== SUMMARY: PASS=", alStr(alWrap((npass - nws))), " PASS-WITH-SKIPS=", alStr(nws), " SKIPPED-PHASES=", alStr(nps), " FAIL=", alStr(nfail), " SKIP=", alStr(nskip), " (phases fully passed / phases passed with some sub-checks skipped / phases that executed nothing / phases failed / optional-tool checks skipped) ==="))
 		if (nskip > 0) {
-			print("Skipped checks (optional tool missing; NOT counted as PASS):")
+			print("Skipped checks (NOT counted as PASS):")
 			xatPrintSkipsLoop(skips, 0, alLen(skips))
 		}
 		if (nfail > 0) {
@@ -27104,7 +27139,7 @@ func xatCleanupAndFinishCfg(cfg any, td any, t0 any, res any) any {
 	} else if (nfail == 0) {
 		if (!alTruthy(workerP)) {
 			if ((nskip > 0) || (nps > 0)) {
-				print(alCat("PASSED WITH ", alStr(nskip), " SKIPPED CHECKS: ", alStr(alWrap((npass - nws))), " phases fully passed, ", alStr(nws), " passed with skipped sub-checks, ", alStr(nps), " phases skipped entirely; optional tools missing (see [SKIP] lines; skipped checks are NOT verified) (", alStr(totMs), " ms total)"))
+				print(alCat("PASSED WITH ", alStr(nskip), " SKIPPED CHECKS: ", alStr(alWrap((npass - nws))), " phases fully passed, ", alStr(nws), " passed with skipped sub-checks, ", alStr(nps), " phases skipped entirely (see [SKIP] lines; skipped checks are NOT verified) (", alStr(totMs), " ms total)"))
 			} else {
 				print(alCat("ALL ", alStr(npass), " PURE-LISP ZERO-PYTHON VERIFICATION PHASES PASSED (", alStr(totMs), " ms total, 0 optional-tool checks SKIPPED)!"))
 			}
@@ -27639,6 +27674,7 @@ func xatMainRun(t0 any, cfg any) any {
 			if ((alGet(cfg, "only") < 0) &&
 				(alGet(cfg, "phases") == nil) &&
 				(!alTruthy(workerP)) &&
+				(!(alTruthy(alGet(cfg, "darwin")))) &&
 				(alGet(cfg, "jobs") > 1)) {
 				return xatCleanupAndFinishCfg(cfg, td, t0, xatRunParallelPhases(cfg, td))
 			} else {
@@ -27674,13 +27710,22 @@ func xatRunPhases(td any, t0 any, steps ...any) any {
 	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("td#"), alUnquote(td)), alList(alSym("t0#"), alUnquote(t0))), alList(alSym("xat-run-phases-step"), alSym("td#"), alSym("t0#"), alUnquoteSplice(steps))))
 }
 
-// Directory of the running binary from the kernel (/proc/<our pid>/exe via the helper shell's PPID), "" if unknown.
-// !caps: !exec
+// Find the executable directory via Linux procfs, else argv/PATH and bounded BSD readlink resolution.
+// !caps: (!io !exec)
 func xatSelfDir() any {
-	ex := sysExec([]any{"/bin/sh", "-c", "/bin/readlink -f \"/proc/$PPID/exe\" 2>/dev/null"}, "")
-	out := xatTrim(nth(1, ex))
-	if ((nth(0, ex) == 0) && (alLen(out) > 1) && (alAt(out, 0) == 47)) {
-		return xatDirname(out)
+	ex := sysExec(
+		[]any{
+			"/bin/sh",
+			"-c",
+			alCat("xat_path=$PATH; PATH=/usr/bin:/bin; p=$(readlink \"/proc/$PPID/exe\" 2>/dev/null); xat_proc=$p; ", "if [ -z \"$p\" ]; then p=$1; case $p in */*) ;; *) p=$(PATH=$xat_path command -v \"$p\") || exit 1 ;; esac; fi; case $p in /*) ;; *) p=$PWD/$p ;; esac; ", "i=0; while [ -L \"$p\" ]; do [ \"$i\" -lt 40 ] || exit 1; q=$(readlink \"$p\") || exit 1; case $q in /*) p=$q ;; *) p=${p%/*}/$q ;; esac; i=$((i+1)); done; ", "[ -n \"$xat_proc\" ] || { [ -f \"$p\" ] && [ -x \"$p\" ] || exit 1; }; CDPATH= cd -P \"${p%/*}/.\" && pwd -P"),
+			"_",
+			alHead(sysArgv()),
+		},
+		"",
+	)
+	out := xatRstripNl(nth(1, ex))
+	if ((nth(0, ex) == 0) && (alLen(out) > 0) && (alAt(out, 0) == 47)) {
+		return out
 	} else {
 		return ""
 	}
@@ -27707,7 +27752,7 @@ func xatResolveDefault(cfg any, key any, dflt any, cand any) any {
 }
 
 // Resolve default tool and repo paths relative to the running executable when located inside an Alien checkout.
-// !caps: (!fs-ro !exec)
+// !caps: (!io !fs-ro !exec)
 func xatResolveDefaults(cfg any) any {
 	sd := xatSelfDir()
 	root0 := func() any { if alEqual(sd, "") { return "" }; return xatDirname(sd) }()
@@ -27748,7 +27793,7 @@ func xatSelectedHas6(cfg any) any {
 func xaCliMain() any {
 	t0 := sysTimeNs()
 	cfg0 := xatParseArgs(alTail(sysArgv()))
-	cfg := func() any { if (alGet(cfg0, "bad-arg") == nil) { return xatResolveDefaults(cfg0) }; return cfg0 }()
+	cfg := func() any { if (alGet(cfg0, "bad-arg") == nil) { return alPut(xatResolveDefaults(cfg0), "darwin", alEqual(alHead(alTail(sysExec([]any{"uname", "-sm"}, ""))), "Darwin arm64\n")) }; return cfg0 }()
 	if (!(alGet(cfg, "bad-arg") == nil)) {
 		print(alCat("usage error: ", alGet(cfg, "bad-arg")))
 		print(xatUsageLine())
@@ -27756,7 +27801,10 @@ func xaCliMain() any {
 	} else if (!(alGet(cfg, "help") == nil)) {
 		print(xatUsageLine())
 		return 0
-	} else if ((alGet(cfg, "worker") == nil) && alTruthy(xatSelectedHas6(cfg)) && (!alTruthy(xatCookieOk()))) {
+	} else if ((!(alTruthy(alGet(cfg, "darwin")))) &&
+		(alGet(cfg, "worker") == nil) &&
+		alTruthy(xatSelectedHas6(cfg)) &&
+		(!alTruthy(xatCookieOk()))) {
 		print("[FAIL] Phase 6 (actors/TCP) requires ALIEN_NODE_COOKIE (16..256 bytes) in the environment; it is unset or the wrong length.")
 		print("  Example: ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') build/alien-test ...   (make and build/alien-runner set this automatically; or skip with --phases excluding 6)")
 		return 2

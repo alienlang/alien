@@ -3341,6 +3341,8 @@ func xaAirLRtBuiltinHi(hn any) any {
 		return []any{0, 0, "rt_b_sys_argv", "io"}
 	} else if alEqual(hn, "sys-time-ns") {
 		return []any{0, 0, "rt_b_sys_time_ns", "io"}
+	} else if alEqual(hn, "sys-random-bytes") {
+		return []any{1, 1, "rt_b_sys_random_bytes", "fs-ro"}
 	} else if alEqual(hn, "sys-fd-read-ptr") {
 		return []any{3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"}
 	} else if alEqual(hn, "sys-fd-read-exact-ptr") {

@@ -292,6 +292,25 @@ static void test_crafted(void) {
   need(apply(h, p, w.len, 1, &reset) == AM_ERR_INVALID &&
            m.mutation_calls == mut,
        "cycle rejection");
+
+  am_pw_begin(&w, p, 65536, false);
+  am_pw_list_window(&w, 2, 42, 10000, 6000, 6002, 65536, (int64_t)10000 * 65536,
+                    origin, origin, 5, new_jump);
+  am_pw_finish(&w, 0, 1, 5);
+  need(apply(h, p, w.len, 1, &reset) == AM_OK &&
+           am_ios_host_get_scroll_state(h, 2, NULL, NULL, NULL, &pending_y,
+                                        &has_pending) == AM_OK &&
+           has_pending && pending_y == origin,
+       "same-jump window keeps an unacknowledged drag");
+  am_pw_begin(&w, p, 65536, false);
+  am_pw_list_window(&w, 2, 42, 10000, 6000, 6002, 65536, (int64_t)10000 * 65536,
+                    origin, origin, 6, new_jump + 1U);
+  am_pw_finish(&w, 0, 1, 6);
+  need(apply(h, p, w.len, 1, &reset) == AM_OK &&
+           am_ios_host_get_scroll_state(h, 2, NULL, NULL, NULL, NULL,
+                                        &has_pending) == AM_OK && !has_pending,
+       "window-only jump retires a pre-jump drag");
+
   am_ios_host_destroy(h);
   /* Build a 257-level candidate and reject before native mutation. */
   am_mock_uikit_init(&m);

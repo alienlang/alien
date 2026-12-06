@@ -3126,6 +3126,8 @@ function xaAirLRtBuiltinHi(hn) {
     return [0n, 0n, "rt_b_sys_argv", "io"];
   } else if (al_equal(hn, "sys-time-ns")) {
     return [0n, 0n, "rt_b_sys_time_ns", "io"];
+  } else if (al_equal(hn, "sys-random-bytes")) {
+    return [1n, 1n, "rt_b_sys_random_bytes", "fs-ro"];
   } else if (al_equal(hn, "sys-fd-read-ptr")) {
     return [3n, 3n, "rt_b_sys_fd_read_ptr", "io+ffi"];
   } else if (al_equal(hn, "sys-fd-read-exact-ptr")) {

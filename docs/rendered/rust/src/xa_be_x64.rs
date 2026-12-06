@@ -846,6 +846,7 @@ pub fn xa_be_x64_rt_fixed_arity_b(rt_name: Val) -> Val {
         114 => {
             if ((rt_name == "rt_b_reverse") ||
                 (rt_name == "rt_b_read_file") ||
+                (rt_name == "rt_b_sys_random_bytes") ||
                 (rt_name == "rt_b_recv_timeout") ||
                 (rt_name == "rt_b_recv_deadline") ||
                 (rt_name == "rt_b_recv_mbox_raw") ||
@@ -26450,10 +26451,14 @@ pub fn xa_be_x64_compile_jit_from_cmod(cmod0: Val, symalist: Val, jitvbase: Val)
 /// error is raised before any codegen; returns `(cmod . uforms)` with the user-macro-expanded forms.
 // !caps: (!jit !io !try)
 pub fn xa_be_x64_jit_frontend(forms: Val) -> Val {
-    let uforms = xa_expand_user_macros(forms);
-    let mforms = xa_prep_forms_with(
-        uforms,
-        al_or(xa_forms_use_std_p(vec![uforms]), || xa_air_rest_apply_plp_p(uforms))
+    let upm = xa_expand_user_macros_pm(forms, None, None);
+    let uforms = head(upm);
+    let mforms = xa_mod_localize_gen_privs(
+        xa_prep_forms_with(
+            uforms,
+            al_or(xa_forms_use_std_p(vec![uforms]), || xa_air_rest_apply_plp_p(uforms))
+        ),
+        tail(upm)
     );
     let no_tc = xa_cli_no_typecheck_p();
     let strict_tc = xa_cli_strict_types_p();

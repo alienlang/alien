@@ -24,11 +24,11 @@
     "ext/mobile/android/src/main/java/com/alien/mobile/AmProtocol.java"
     "ext/mobile/android/src/main/java/com/alien/mobile/HeadlessAndroidBackend.java"))
 
-;; All eleven lib/exp/mobile modules are capability-free and are compiled
+;; All thirteen lib/exp/mobile modules are capability-free and are compiled
 ;; independently under strict types.
 (def- pure-mobile-modules () -> (list str)
-  (list "proto_ids" "ui" "layout" "reconcile" "codec" "app" "fe"
-        "bc_emit" "aot_c11" "verify_mobile" "dev_server"))
+  (list "proto_ids" "ui" "layout" "reconcile" "codec" "app" "fe_sexpr"
+        "fe_builtins" "fe" "bc_emit" "aot_c11" "verify_mobile" "dev_server"))
 
 ;; Surface complete child diagnostics and normalize each gate to zero or one failure.
 (def- run ((label str) (argv (list str))) -> i64 (!io !exec)
@@ -133,12 +133,15 @@
     (+ (run "emit pulse_feed.ambc"
          (list "build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln"
                "examples/mobile/pulse_feed.aln" (cat dir "/pulse_feed.ambc")))
-       (+ (run "emit r15_textfield.ambc"
+       (+ (run "emit alienpic.ambc"
             (list "build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln"
-                  "tests/mobile/r15_textfield.aln" (cat dir "/r15_textfield.ambc")))
-          (run "emit r72_mcache_thrash.ambc"
-            (list "build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln"
-                  "tests/mobile/r72_mcache_thrash.aln" (cat dir "/r72_mcache_thrash.ambc")))))))
+                  "examples/mobile/alienpic.aln" (cat dir "/alienpic.ambc")))
+          (+ (run "emit r15_textfield.ambc"
+               (list "build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln"
+                     "tests/mobile/r15_textfield.aln" (cat dir "/r15_textfield.ambc")))
+             (run "emit r72_mcache_thrash.ambc"
+               (list "build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln"
+                     "tests/mobile/r72_mcache_thrash.aln" (cat dir "/r72_mcache_thrash.ambc"))))))))
 
 ;; Execute the frozen Phase 0 Alien and C contract suites. The C11 contract
 ;; compile preflights `clang` via `find-clang` and transparently [SKIP]s
@@ -581,7 +584,7 @@
 
 ;; R15 regression gate: the core suite, the iOS smoke suite and the R15 iOS
 ;; regressions under trapping UBSan and Valgrind, plus a release-mode R15 run.
-(def- r15-sanitizer-suite ((dir str) (assets str)) -> i64 (!io !exec !fs-ro)
+(def- r15-sanitizer-suite ((dir str) (assets str)) -> i64 (!io !exec !fs !fs-ro)
   (let ((clang-opt (find-clang)))
     (if (null clang-opt)
       (progn (print "[SKIP] R15 UBSan/Valgrind suite: clang not found") 0)
@@ -628,7 +631,8 @@
                    (cons "tests/mobile/test_compact_slab.c"
                          (append (core-srcs) adapter))
                    nil
-                   (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc"))))
+                   (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")
+                         (cat assets "/alienpic.ambc"))))
              (cs-rel (cat dir "/compact-slab-release"))
              (f10 (run "feat-compact-slab release compile"
                     (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
@@ -637,9 +641,15 @@
                             (append (core-srcs) (append adapter (list "-o" cs-rel))))))
              (f11 (if (= f10 0)
                     (run "feat-compact-slab release run"
-                      (list cs-rel (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")))
-                    1)))
-        (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 f11))))))))))))))
+                      (list cs-rel (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")
+                            (cat assets "/alienpic.ambc")))
+                    1))
+             (wasm-dir (cat dir "/wasm32"))
+             (_ (sh/mkdir-p wasm-dir))
+             (f12 (cross-loop "core wasm32 freestanding cross-compile"
+                    "wasm32-unknown-unknown" "-DALIEN_MOBILE_RELEASE" nil
+                    (core-srcs) wasm-dir 0 0)))
+        (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 f12)))))))))))))))
 
 ;; Build and run the Round 48 presentation screen-id and nested lazy-row regressions
 ;; (tests/mobile/test_r48_identity_regress.aln) under strict types.

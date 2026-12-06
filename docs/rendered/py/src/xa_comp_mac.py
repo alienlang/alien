@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 890 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 889 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1243,6 +1243,8 @@ def xa_builtin_info_sy(name):
         return [0, "rt_b_sys_argv", "rt_clo_sys_argv"]
     elif al_equal(name, "sys-stat"):
         return [1, "rt_b_sys_stat", "rt_clo_sys_stat"]
+    elif al_equal(name, "sys-random-bytes"):
+        return [1, "rt_b_sys_random_bytes", "rt_clo_sys_random_bytes"]
     elif al_equal(name, "sys-lstat"):
         return [1, "rt_b_sys_lstat", "rt_clo_sys_lstat"]
     elif al_equal(name, "sys-readlink"):
@@ -13856,9 +13858,9 @@ def xa_mod_imp_types_step(impform, modmap, stbl):
                 typmap = nth(2, mrec)
                 return xa_mod_imp_add_types(xa_avl_keys_stk([typmap], None), nth(0, mrec), typmap, nth(1, opts), nth(2, opts), stbl)
 
-# Adds the names a top-level `struct`/`data`/`type` declaration defines (type name, constructor, predicate, field
-# accessors and updaters) to the top-level definition set, tracking unqualified imported types in source order so
-# single-field structs referencing imported types parse accurately before collision checks.
+# Adds the names a top-level `struct`/`data`/`type`/`trait` declaration defines (type or trait name, constructor,
+# predicate, field accessors and updaters) to the top-level definition set, tracking unqualified imported types in
+# source order so single-field structs referencing imported types parse accurately before collision checks.
 def xa_mod_top_decl_defs(forms, modmap, stbl, defs):
     if (forms is None):
         return defs
@@ -13887,6 +13889,11 @@ def xa_mod_top_decl_defs(forms, modmap, stbl, defs):
             elif al_equal(hn, "type"):
                 tname = nth(0, xa_parse_type_hdr(nth(1, f), "Type error"))
                 return xa_mod_top_decl_defs(tail(forms), modmap, stbl, xa_avl_put(tname, True, defs))
+            elif (al_equal(hn, "trait") and
+                pairp(nth(1, f)) and
+                symbolp(head(nth(1, f))) and
+                (not (head(nth(1, f)) is None))):
+                return xa_mod_top_decl_defs(tail(forms), modmap, stbl, xa_avl_put(string_downcase(str(head(nth(1, f)))), True, defs))
             else:
                 return xa_mod_top_decl_defs(tail(forms), modmap, stbl, defs)
         else:
@@ -14086,7 +14093,8 @@ def xa_mod_unit_iface(forms, ifm):
     privmap = xa_mod_build_privmap_loop(tail(ex), modmap, None)
     return cons(head(ex), privmap)
 
-# Rewrites generated `defun`/`def` forms whose names appear in `privmap` to `defun-local` so private module struct/data helpers stay unexported in XAO.
+# Rewrites generated `defun`/`def` forms that `xa-mod-priv-hit` finds private in `privmap` to `defun-local` so private
+# module struct/data helpers, impl helpers of private traits and specializations of private generics stay unexported.
 def xa_mod_localize_priv_defs(forms, privmap, acc):
     if (privmap is None):
         return forms
@@ -14099,7 +14107,7 @@ def xa_mod_localize_priv_defs(forms, privmap, acc):
                 lambda fn0:
                     (
                         cons(sym("defun-local"), tail(f))
-                        if ((not (fn0 is None)) and (not (xa_sb_has_p(string_downcase(str(fn0)), privmap) is None)))
+                        if ((not (fn0 is None)) and (not (xa_mod_priv_hit(string_downcase(str(fn0)), privmap) is None)))
                         else f
                     )
             )(xa_def_hdr_name(nth(1, f)))
@@ -14111,7 +14119,9 @@ def xa_mod_localize_priv_defs(forms, privmap, acc):
         )
         return xa_mod_localize_priv_defs(tail(forms), privmap, cons(nf, acc))
 
-# Filters a list of generated `defun` forms to only those not listed as module-private in `privmap`, returning `(pub-defs . pub-name-set)`.
+# Filters a list of generated `defun` forms to only those `xa-mod-priv-hit` does not find module-private in
+# `privmap` (impl helpers of private traits and specializations of private generics included), returning
+# `(pub-defs . pub-name-set)`.
 def xa_mod_filter_pub_defs(defs, privmap, dacc, nset):
     if (defs is None):
         return cons(reverse(dacc), nset)
@@ -14119,7 +14129,9 @@ def xa_mod_filter_pub_defs(defs, privmap, dacc, nset):
         f = head(defs)
         fn0 = (xa_def_hdr_name(nth(1, f)) if (pairp(f) and pairp(tail(f))) else None)
         low = ("" if (fn0 is None) else string_downcase(str(fn0)))
-        if ((not (privmap is None)) and (not (fn0 is None)) and (not (xa_sb_has_p(low, privmap) is None))):
+        if ((not (privmap is None)) and
+            (not (fn0 is None)) and
+            (not (xa_mod_priv_hit(low, privmap) is None))):
             return xa_mod_filter_pub_defs(tail(defs), privmap, dacc, nset)
         else:
             return xa_mod_filter_pub_defs(tail(defs), privmap, cons(f, dacc), (nset if (fn0 is None) else xa_avl_put(low, True, nset)))
@@ -14218,8 +14230,9 @@ def xa_expand_modules_if_opt(forms, ifm, partial):
 def xa_expand_modules_if(forms, ifm):
     return xa_expand_modules_if_opt(forms, ifm, None)
 
-# Flatten modules with outer types and pre-seeded sibling interfaces, rejecting unqualified imports that collide with
-# trait methods in `forms` or `tr-ifm`; returns `(expanded-forms . top-unqual)` for macro-wave and XAO checks.
+# Flatten modules with outer types and pre-seeded sibling interfaces, rejecting unqualified imports (and module-body
+# bindings, `xa-mod-chk-scope-traits`) that collide with trait methods in `forms` or `tr-ifm`; returns
+# `(expanded-forms . top-unqual)` for macro-wave and XAO checks.
 def xa_expand_modules_with_mods_ext(forms, outer_types, seed_mods, tr_ifm, partial):
     global_types = xa_mod_prescan_types(forms, outer_types)
     global_decls = xa_mod_put_tdecls(xa_avl_keys_stk([global_types], None), global_types, None)
@@ -14255,6 +14268,7 @@ def xa_expand_modules_with_mods_ext(forms, outer_types, seed_mods, tr_ifm, parti
     rws = head(rwp)
     top_unqual = tail(rwp)
     _tic = xa_tr_chk_unqual_imports(forms, tr_ifm, top_unqual)
+    _msc = xa_mod_chk_scope_traits(forms, tr_ifm, modmap)
     out = (
         rws
         if (modmap is None)
@@ -14483,26 +14497,6 @@ def xa_mod_priv_of_fn(fnm):
     else:
         return al_sub(low, 0, sl)
 
-# Checks a symbol against `privmap` and raises a privacy error if referenced from outside its owning module. A
-# reference to an impl helper is checked as the trait it implements (`xa-tr-helper-trait`): the helper of a module
-# trait is one of that trait's methods, so outside the module it is exactly as private as the trait.
-def xa_mod_priv_fail(low, privmap, ownmod):
-    hit = xa_avl_get(low, privmap)
-    if (hit is None):
-        tr = xa_tr_helper_trait(low)
-        if ((tr is None) or (string_find(tr, "/", 0) < 0)):
-            return True
-        else:
-            return xa_mod_priv_fail(tr, privmap, ownmod)
-    else:
-        pmod = tail(hit)
-        if ((ownmod is None) or (not al_equal(pmod, ownmod))):
-            sl = xa_mod_last_slash(low, 0, -1)
-            mem = (low if (sl < 0) else al_sub(low, (sl + 1), al_len(low)))
-            raise RuntimeError(("Module error: symbol " + (mem + (" is not exported by module " + pmod))))
-        else:
-            return True
-
 # Walks quoted/quasiquoted data to ensure macro expansions cannot smuggle private `mod/sym` references across modules.
 def xa_mod_chk_priv_quote(stk, privmap, ownmod):
     if (stk is None):
@@ -14599,7 +14593,8 @@ def xa_mod_chk_priv_loop_ex(stk, privmap, ownmod, chk_types_p):
 def xa_mod_chk_priv_loop(stk, privmap, ownmod):
     return xa_mod_chk_priv_loop_ex(stk, privmap, ownmod, True)
 
-# Rejects top-level `(export ...)` declarations that try to re-export a private module-qualified symbol.
+# Rejects top-level `(export ...)` declarations that try to re-export a private module-qualified symbol (impl helpers
+# and specializations included, through `xa-mod-priv-hit`).
 def xa_mod_chk_export_priv(syms, privmap):
     if (syms is None):
         return True
@@ -14610,7 +14605,7 @@ def xa_mod_chk_export_priv(syms, privmap):
                 lambda low:
                     (
                         raise_err(("Module error: cannot export private module symbol " + str(s)))
-                        if (not (xa_sb_has_p(low, privmap) is None))
+                        if (not (xa_mod_priv_hit(low, privmap) is None))
                         else True
                     )
             )(string_downcase(str(s)))
@@ -14787,7 +14782,8 @@ def xa_mod_enforce_loop(forms, privmap, hasauth, authcounts, chk_types_p, acc):
                     _ok = xa_mod_chk_defun_priv_in_ex(f, privmap, ownmod, chk_types_p)
                     nf = (
                         cons(sym("defun-local"), tail(f))
-                        if ((al_equal(hn, "defun") or al_equal(hn, "def")) and (not (xa_sb_has_p(lowfn, privmap) is None)))
+                        if ((al_equal(hn, "defun") or al_equal(hn, "def")) and
+                            (not (xa_mod_priv_hit(lowfn, privmap) is None)))
                         else f
                     )
                     return xa_mod_enforce_loop(tail(forms), privmap, hasauth, tail(cr), chk_types_p, cons(nf, acc))

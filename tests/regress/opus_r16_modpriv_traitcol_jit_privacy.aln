@@ -1,0 +1,46 @@
+;; regress: modes=o1,noa64
+;; Opus R16 review HIGH-2: the `--jit-aln` front end expands user macros like the AOT compile, so the struct, data and
+;; trait helpers a module keeps private must stay unexported there too (and `--call main` must keep working).
+
+;; Runs `build/alien-compiler --jit-aln <src> --call <fn>`, returning its combined output.
+(def- r16j-run ((src str) (fn str)) -> str !exec
+  (let ((r (sys-exec (list "/usr/bin/timeout" "120" "./build/alien-compiler" "--jit-aln" src "--call" fn) "")))
+    (cat (nth 1 r) (nth 2 r))))
+
+;; Requires that the JIT front end does not expose `name`.
+(def- r16j-private ((src str) (name str)) -> bool !exec
+  (let ((txt (r16j-run src name)))
+    (if (or (fx>= (string-find txt "Function not found" 0) 0)
+            (fx>= (string-find txt "is not exported by module" 0) 0))
+      t
+      (error (cat "r16 jit: " (cat name (cat " is reachable: " txt)))))))
+
+;; Requires every name of `names` to stay unreachable.
+(def- r16j-privs ((src str) (names (list str))) -> bool !exec
+  (if (null names) t (let ((_p (r16j-private src (car names)))) (r16j-privs src (cdr names)))))
+
+;; Writes a module whose macros, struct, data and private constrained generic make the JIT front end expand
+;; user macros, then JIT-compiles it and checks the public result and the private names.
+(def main () -> str (!fs !exec)
+  (let* ((r (sys-exec (list "/usr/bin/mktemp" "-d" "/tmp/r16_jit_XXXXXX") ""))
+         (d0 (nth 1 r))
+         (dir (sub d0 0 (fx- (len d0) 1)))
+         (src (cat dir "/jit_mod.aln"))
+         (_w (write-file src
+               (cat "(module m\n  (export Pt pt-x total rank-sum mid)\n  (defmacro twice (e) (list '+ e e))\n"
+                    "  (struct Pt (x i64) (y i64))\n  (data Sz (Small (n i64)) (Big (n i64)))\n"
+                    "  (trait (Rank a) (rank ((v a)) -> i64))\n"
+                    "  (impl (Rank i64) (def rank ((v i64)) -> i64 (twice v)))\n"
+                    "  (impl (Rank Sz) (def rank ((v Sz)) -> i64 (match v ((Small n) n) ((Big n) (* 100 n)))))\n"
+                    "  (def- (sum-ranks (a Rank)) ((xs (list a))) -> i64"
+                    " (if (null xs) 0 (+ (rank (car xs)) (sum-ranks (cdr xs)))))\n"
+                    "  (def- ints () -> (list i64) (list 1 2 3))\n"
+                    "  (def total ((p Pt)) -> i64 (twice (+ (pt-x p) (pt-y (pt-with-y p 7)))))\n"
+                    "  (def rank-sum () -> i64 (sum-ranks (ints)))\n"
+                    "  (def mid ((a i64) (b i64)) -> Pt (make-pt a b)))\n"
+                    "(import m :as m)\n(def main () -> i64 (+ (m/total (m/mid 2 9)) (m/rank-sum)))\n")))
+         (got (r16j-run src "main"))
+         (_ok (if (fx>= (string-find got "30" 0) 0) t (error (cat "r16 jit: main printed " got))))
+         (_p (r16j-privs src (list "m/make-pt" "m/pt-y" "m/pt-with-x" "m/small-n" "__xat_impl_mz2frank_i64_rank"))))
+    (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+    "ok"))
