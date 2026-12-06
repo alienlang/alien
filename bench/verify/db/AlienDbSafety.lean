@@ -2,8 +2,8 @@
   AlienDbSafety.lean
   Kernel-checked Lean 4 safety proofs for AlienDB (lib/exp/db/).
 
-  Proves core database invariants in sections 1-13 and 16-19 (128 sealed public theorems in this
-  file, plus 10 `--verify` contract proofs = 138 total, 37 private helper lemmas, 0 `sorry`) using only Lean 4
+  Proves core database invariants in sections 1-13 and 16-19 (129 sealed public theorems in this
+  file, plus 10 `--verify` contract proofs = 139 total, 37 private helper lemmas, 0 `sorry`) using only Lean 4
   core Init (zero Mathlib, zero sorry, zero native_decide, standard kernel axioms only):
     1. Secondary Index Coherence (index_coherent_empty, index_coherent_put,
        index_coherent_del, index_coherent_apply_ops)
@@ -1229,7 +1229,7 @@ def predsMatchKey (ps : List SsiPred) (tableId pk : Nat) : Bool :=
 
 /-- Abstract SSI transaction descriptor with predicate locks and sticky summarized conflict flags. -/
 structure SsiTxnRec where
-  id : Nat
+  txid : Nat
   snapVer : Nat
   commitVer : Nat
   committed : Bool
@@ -1240,7 +1240,7 @@ structure SsiTxnRec where
 
 /-- Two distinct transactions are concurrent iff neither committed before the other started. -/
 def ssiConcurrent (t1 t2 : SsiTxnRec) : Prop :=
-  t1.id ≠ t2.id ∧
+  t1.txid ≠ t2.txid ∧
   (t2.committed = false ∨ t1.snapVer < t2.commitVer) ∧
   (t1.committed = false ∨ t2.snapVer < t1.commitVer)
 
@@ -1252,12 +1252,12 @@ def ssiRwEdge (t1 t2 : SsiTxnRec) : Prop :=
 
 /-- Write-write dependency edge `t1 --ww--> t2`: committed `t1` commits before committed `t2` on a shared key. -/
 def ssiWwEdge (t1 t2 : SsiTxnRec) : Prop :=
-  t1.id ≠ t2.id ∧ t1.committed = true ∧ t2.committed = true ∧
+  t1.txid ≠ t2.txid ∧ t1.committed = true ∧ t2.committed = true ∧
   t1.commitVer < t2.commitVer ∧ ∃ tid pk, t1.writeKeys tid pk = true ∧ t2.writeKeys tid pk = true
 
 /-- Write-read dependency edge `t1 --wr--> t2`: `t2` reads from a snapshot at or after `t1`'s commit. -/
 def ssiWrEdge (t1 t2 : SsiTxnRec) : Prop :=
-  t1.id ≠ t2.id ∧ t1.committed = true ∧ t1.commitVer ≤ t2.snapVer ∧
+  t1.txid ≠ t2.txid ∧ t1.committed = true ∧ t1.commitVer ≤ t2.snapVer ∧
   ∃ tid pk, t1.writeKeys tid pk = true ∧ predsMatchKey t2.readPreds tid pk = true
 
 /-- Combined serialization graph edge over `wr`, `ww`, and `rw` dependencies. -/
@@ -1588,7 +1588,7 @@ theorem ssi_gc_preserves_sticky_out_conflict (H : List SsiTxnRec) (minActiveSnap
     (∀ u ∈ ssiGcStep minActiveSnap H, u.committed = true → minActiveSnap < u.commitVer) ∧
     ssiGcPrunable minActiveSnap t3 = true ∧
     ∃ t2' ∈ ssiGcStep minActiveSnap H,
-      t2'.id = t2.id ∧
+      t2'.txid = t2.txid ∧
       t2'.hasOutConflict = true ∧
       ssiIsPivotFlag (ssiRecordInConflict t2') = true := by
   refine ⟨?_, ?_, ?_⟩
@@ -2800,7 +2800,7 @@ theorem left_join_null_padding_exact (L R : List JoinRow) (l r : JoinRow) :
 /-- A distributed SERIALIZABLE transaction: global versions plus a per-shard footprint of SIREAD
     predicate locks and written `(tableId, pk)` keys reported to the coordinator. -/
 structure DistSsiTxn where
-  id : Nat
+  txid : Nat
   snapVer : Nat
   commitVer : Nat
   committed : Bool
@@ -2809,7 +2809,7 @@ structure DistSsiTxn where
 
 /-- Coordinator view of a transaction over shards `shards`: the union of every per-shard footprint. -/
 def distGlobalRec (shards : List Nat) (t : DistSsiTxn) : SsiTxnRec where
-  id := t.id
+  txid := t.txid
   snapVer := t.snapVer
   commitVer := t.commitVer
   committed := t.committed
@@ -2916,12 +2916,12 @@ private theorem dist_no_rw_pivot (G : List SsiTxnRec)
 /-- Witness history: `T1` reads `(0,1)` on shard 0, pivot `T2` writes `(0,1)` on shard 0 and reads
     `(0,2)` on shard 1, and `T3` writes `(0,2)` on shard 1; all three are concurrent. -/
 def distSsiWitness : List DistSsiTxn :=
-  [ { id := 1, snapVer := 0, commitVer := 3, committed := true,
+  [ { txid := 1, snapVer := 0, commitVer := 3, committed := true,
       reads := fun s => if s = 0 then [SsiPred.key 0 1] else [], writes := fun _ _ _ => false },
-    { id := 2, snapVer := 0, commitVer := 2, committed := true,
+    { txid := 2, snapVer := 0, commitVer := 2, committed := true,
       reads := fun s => if s = 1 then [SsiPred.key 0 2] else [],
       writes := fun s tid pk => decide (s = 0 ∧ tid = 0 ∧ pk = 1) },
-    { id := 3, snapVer := 0, commitVer := 1, committed := true,
+    { txid := 3, snapVer := 0, commitVer := 1, committed := true,
       reads := fun _ => [], writes := fun s tid pk => decide (s = 1 ∧ tid = 0 ∧ pk = 2) } ]
 
 /-- 18.5 Coordinator necessity (non-vacuity): each shard's local SIREAD graph is free of dangerous
@@ -3254,6 +3254,7 @@ theorem auto_rebalance_respects_bounds (p : RebalPolicy) :
 #print axioms broadcast_left_join_eq_global
 #print axioms left_join_null_padding_exact
 #print axioms dist_ssi_local_rw_lifts
+#print axioms dist_ssi_path_respects_order
 #print axioms dist_ssi_cross_shard_pivot_aborted
 #print axioms dist_ssi_cross_shard_write_skew_impossible
 #print axioms dist_ssi_disjoint_zero_false_abort
