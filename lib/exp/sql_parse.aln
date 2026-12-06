@@ -8,7 +8,7 @@
           Stmt SSelect SInsert SUpdate SDelete SCreate SDrop SCreateIndex SDropIndex SBegin SCommit SRollback
           Ps make-ps ps-toks ps-src ps-maxdepth tk perr is
           max-compound max-columns max-func-args max-agg-terms check-count p-stmt p-script
-          rc-exprs order-exprs lit-int)
+          rc-exprs order-exprs lit-int all-lit-rows-p)
 
   (import result :as res)
   (import exp.sql_num)
@@ -137,23 +137,30 @@
   (def- span-text ((p Ps) (i i64) (j i64)) -> str
     (if (fx<= j i) "" (sub (ps-src p) (tok-pos (tk p i)) (tok-end (tk p (fx- j 1))))))
 
-  ;; Literal value of a numeric token (integers past the 64-bit range become reals without quadratic BigInt
-  ;; parsing), negated when neg.
+  ;; Decimal integer value of digits s[i..n) added to acc (n - i <= 15, so always a positive fixnum).
+  (def- parse-dec-i64 ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (parse-dec-i64 s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+  ;; Literal value of a numeric token (uses pre-parsed Tok.num for <= 15-digit integers; larger integers fall back to
+  ;; BigInt/real conversion), negated when neg.
   (def- num-lit ((t0 Tok) (neg bool)) -> LitVal
-    (let ((s (tok-text t0)))
-      (if (fx= (tok-kind t0) 4)
-        (let ((r (f64 (fix-num-text s)))) (LReal (if neg (f64* r -1.0) r)))
-        (let* ((n (len s))
-               (iz (skip-zeros s 0 n))
-               (nd (fx- n iz)))
-          (if (fx> nd 19)
-            (let ((r (if (fx> nd 320) (f64-inf) (f64 (sub s iz n)))))
-              (LReal (if neg (f64* r -1.0) r)))
-            (let ((u (if (fx> nd 0) (int (sub s iz n)) 0)))
-              (cond
-                ((and neg (<= u 9223372036854775808)) (LInt (make-box64 (- u))))
-                ((and (not neg) (<= u 9223372036854775807)) (LInt (make-box64 u)))
-                (t (let ((r (f64 (sub s iz n)))) (LReal (if neg (f64* r -1.0) r)))))))))))
+    (if (fx= (tok-kind t0) 4)
+      (let ((r (f64 (fix-num-text (tok-text t0))))) (LReal (if neg (f64* r -1.0) r)))
+      (let ((pre (tok-num t0)))
+        (if (fx>= pre 0)
+          (LInt (make-box64 (if neg (fx- 0 pre) pre)))
+          (let* ((s (tok-text t0))
+                 (n (len s))
+                 (iz (skip-zeros s 0 n))
+                 (nd (fx- n iz)))
+            (if (fx> nd 19)
+              (let ((r (if (fx> nd 320) (f64-inf) (f64 (sub s iz n)))))
+                (LReal (if neg (f64* r -1.0) r)))
+              (let ((u (if (fx> nd 0) (int (sub s iz n)) 0)))
+                (cond
+                  ((and neg (<= u 9223372036854775808)) (LInt (make-box64 (- u))))
+                  ((and (not neg) (<= u 9223372036854775807)) (LInt (make-box64 u)))
+                  (t (let ((r (f64 (sub s iz n)))) (LReal (if neg (f64* r -1.0) r))))))))))))
 
   ;; Most SELECT and VALUES terms in one compound (SQLite's SQLITE_MAX_COMPOUND_SELECT).
   (def max-compound () -> i64 500)
@@ -187,11 +194,30 @@
       (check-depth p (fx+ d 1))
       (fx+ d 1)))
 
-  ;; expr := or-expr
+  ;; True when token t1 ends an expression (',', ')', ';', or EOF), so no binary/postfix operator can follow.
+  (def- expr-stop-p ((t1 Tok)) -> bool
+    (let ((k (tok-kind t1)))
+      (or (fx= k 8) (and (fx= k 6) (let ((c (tok-num t1))) (or (fx= c 1) (fx= c 2) (fx= c 3)))))))
+
+  ;; expr := or-expr (with fast literal shortcut when the next token is ',', ')', ';', or EOF).
   (def- p-expr ((p Ps) (i i64) (d i64)) -> (values Expr i64)
     (progn
       (check-depth p d)
-      (p-or p i (fx+ d 1))))
+      (let* ((t0 (tk p i))
+             (k (tok-kind t0)))
+        (cond
+          ((and (or (fx= k 3) (fx= k 4)) (expr-stop-p (tk p (fx+ i 1))))
+           (values (ELit (num-lit t0 nil)) (fx+ i 1)))
+          ((and (fx= k 5) (expr-stop-p (tk p (fx+ i 1))))
+           (values (ELit (LText (tok-text t0))) (fx+ i 1)))
+          ((and (fx= k 1) (let ((c (tok-num t0))) (and (fx>= c 40) (fx<= c 42))) (expr-stop-p (tk p (fx+ i 1))))
+           (let ((c (tok-num t0)))
+             (values (ELit (cond ((fx= c 40) (LNull)) ((fx= c 41) (LBool t)) (t (LBool nil)))) (fx+ i 1))))
+          ((and (fx= k 6) (fx= (tok-num t0) 11)
+                (let ((k1 (tok-kind (tk p (fx+ i 1))))) (or (fx= k1 3) (fx= k1 4)))
+                (expr-stop-p (tk p (fx+ i 2))))
+           (values (neg-num-expr (tk p (fx+ i 1))) (fx+ i 2)))
+          (t (p-or p i (fx+ d 1)))))))
 
   ;; OR chains.
   (def- p-or ((p Ps) (i i64) (d i64)) -> (values Expr i64)
@@ -200,7 +226,7 @@
 
   ;; Left-associative OR tail.
   (def- p-or-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
-    (if (is p i "or")
+    (if (fx= (tok-code (tk p i)) 30)
       (bind (b j) (p-and p (fx+ i 1) d)
         (p-or-tail p (EBin 14 a b) j (deeper p d)))
       (values a i)))
@@ -212,14 +238,14 @@
 
   ;; Left-associative AND tail.
   (def- p-and-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
-    (if (is p i "and")
+    (if (fx= (tok-code (tk p i)) 31)
       (bind (b j) (p-not p (fx+ i 1) d)
         (p-and-tail p (EBin 13 a b) j (deeper p d)))
       (values a i)))
 
   ;; Prefix NOT.
   (def- p-not ((p Ps) (i i64) (d i64)) -> (values Expr i64)
-    (if (is p i "not")
+    (if (fx= (tok-code (tk p i)) 32)
       (progn
         (check-depth p d)
         (bind (a j) (p-not p (fx+ i 1) (fx+ d 1))
@@ -233,29 +259,30 @@
 
   ;; Left-associative tail of the equality level.
   (def- p-eq-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
-    (cond
-      ((or (is p i "=") (is p i "=="))
-       (bind (b j) (p-cmp p (fx+ i 1) d) (p-eq-tail p (EBin 7 a b) j (deeper p d))))
-      ((or (is p i "<>") (is p i "!="))
-       (bind (b j) (p-cmp p (fx+ i 1) d) (p-eq-tail p (EBin 8 a b) j (deeper p d))))
-      ((is p i "is")
-       (let* ((neg (is p (fx+ i 1) "not"))
-              (k (if neg (fx+ i 2) (fx+ i 1))))
-         (if (and (is p k "distinct") (is p (fx+ k 1) "from"))
-           (bind (b j) (p-cmp p (fx+ k 2) d) (p-eq-tail p (EBin (if neg 23 24) a b) j (deeper p d)))
-           (bind (b j) (p-cmp p k d)
-             (p-eq-tail p (if (null-lit-p b) (EIsNull a neg) (EBin (if neg 16 15) a b)) j (deeper p d))))))
-      ((is p i "isnull") (p-post-isnull p (EIsNull a nil) (fx+ i 1) (deeper p d)))
-      ((is p i "notnull") (p-post-isnull p (EIsNull a t) (fx+ i 1) (deeper p d)))
-      ((and (is p i "not") (is p (fx+ i 1) "null")) (p-post-isnull p (EIsNull a t) (fx+ i 2) (deeper p d)))
-      ((is p i "in") (bind (e j) (p-in p a (fx+ i 1) nil d) (p-eq-tail p e j (deeper p d))))
-      ((and (is p i "not") (is p (fx+ i 1) "in")) (bind (e j) (p-in p a (fx+ i 2) t d) (p-eq-tail p e j (deeper p d))))
-      ((is p i "like") (bind (e j) (p-like p a (fx+ i 1) nil d) (p-eq-tail p e j (deeper p d))))
-      ((and (is p i "not") (is p (fx+ i 1) "like")) (bind (e j) (p-like p a (fx+ i 2) t d) (p-eq-tail p e j (deeper p d))))
-      ((is p i "between") (bind (e j) (p-between p a (fx+ i 1) nil d) (p-eq-tail p e j (deeper p d))))
-      ((and (is p i "not") (is p (fx+ i 1) "between"))
-       (bind (e j) (p-between p a (fx+ i 2) t d) (p-eq-tail p e j (deeper p d))))
-      (t (values a i))))
+    (let ((c (tok-code (tk p i))))
+      (case c
+        ((16 17) (bind (b j) (p-cmp p (fx+ i 1) d) (p-eq-tail p (EBin 7 a b) j (deeper p d))))
+        ((18 19) (bind (b j) (p-cmp p (fx+ i 1) d) (p-eq-tail p (EBin 8 a b) j (deeper p d))))
+        ((33)
+         (let* ((neg (fx= (tok-code (tk p (fx+ i 1))) 32))
+                (k (if neg (fx+ i 2) (fx+ i 1))))
+           (if (and (is p k "distinct") (is p (fx+ k 1) "from"))
+             (bind (b j) (p-cmp p (fx+ k 2) d) (p-eq-tail p (EBin (if neg 23 24) a b) j (deeper p d)))
+             (bind (b j) (p-cmp p k d)
+               (p-eq-tail p (if (null-lit-p b) (EIsNull a neg) (EBin (if neg 16 15) a b)) j (deeper p d))))))
+        ((34) (p-post-isnull p (EIsNull a nil) (fx+ i 1) (deeper p d)))
+        ((35) (p-post-isnull p (EIsNull a t) (fx+ i 1) (deeper p d)))
+        ((36) (bind (e j) (p-in p a (fx+ i 1) nil d) (p-eq-tail p e j (deeper p d))))
+        ((37) (bind (e j) (p-like p a (fx+ i 1) nil d) (p-eq-tail p e j (deeper p d))))
+        ((38) (bind (e j) (p-between p a (fx+ i 1) nil d) (p-eq-tail p e j (deeper p d))))
+        ((32)
+         (case (tok-code (tk p (fx+ i 1)))
+           ((40) (p-post-isnull p (EIsNull a t) (fx+ i 2) (deeper p d)))
+           ((36) (bind (e j) (p-in p a (fx+ i 2) t d) (p-eq-tail p e j (deeper p d))))
+           ((37) (bind (e j) (p-like p a (fx+ i 2) t d) (p-eq-tail p e j (deeper p d))))
+           ((38) (bind (e j) (p-between p a (fx+ i 2) t d) (p-eq-tail p e j (deeper p d))))
+           (else (values a i))))
+        (else (values a i)))))
 
   ;; Continues after postfix ISNULL/NOTNULL/NOT NULL: SQLite's grammar lets the reduced expression start higher-
   ;; precedence binary chains (such as `1 NOT NULL + 1`) as well as equality-level chains.
@@ -287,7 +314,7 @@
   ;; Comma-separated expressions (at least one).
   (def- p-expr-list ((p Ps) (i i64) (d i64) (acc (list Expr))) -> (values (list Expr) i64)
     (bind (e j) (p-expr p i d)
-      (if (is p j ",")
+      (if (fx= (tok-code (tk p j)) 1)
         (p-expr-list p (fx+ j 1) d (cons e acc))
         (values (reverse (cons e acc)) j))))
 
@@ -312,7 +339,7 @@
 
   ;; Left-associative comparison tail.
   (def- p-cmp-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
-    (let ((op (cond ((is p i "<") 9) ((is p i "<=") 10) ((is p i ">") 11) ((is p i ">=") 12) (t 0))))
+    (let ((op (case (tok-code (tk p i)) ((20) 9) ((21) 10) ((22) 11) ((23) 12) (else 0))))
       (if (fx= op 0)
         (values a i)
         (bind (b j) (p-bit p (fx+ i 1) d)
@@ -325,7 +352,7 @@
 
   ;; Left-associative bitwise tail.
   (def- p-bit-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
-    (let ((op (cond ((is p i "&") 17) ((is p i "|") 18) ((is p i "<<") 19) ((is p i ">>") 20) (t 0))))
+    (let ((op (case (tok-code (tk p i)) ((24) 17) ((25) 18) ((26) 19) ((27) 20) (else 0))))
       (if (fx= op 0)
         (values a i)
         (bind (b j) (p-add p (fx+ i 1) d)
@@ -338,7 +365,7 @@
 
   ;; Left-associative additive tail.
   (def- p-add-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
-    (let ((op (cond ((is p i "+") 1) ((is p i "-") 2) (t 0))))
+    (let ((op (case (tok-code (tk p i)) ((10) 1) ((11) 2) (else 0))))
       (if (fx= op 0)
         (values a i)
         (bind (b j) (p-mul p (fx+ i 1) d)
@@ -351,7 +378,7 @@
 
   ;; Left-associative multiplicative tail.
   (def- p-mul-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
-    (let ((op (cond ((is p i "*") 3) ((is p i "/") 4) ((is p i "%") 5) (t 0))))
+    (let ((op (case (tok-code (tk p i)) ((12) 3) ((13) 4) ((14) 5) (else 0))))
       (if (fx= op 0)
         (values a i)
         (bind (b j) (p-cat p (fx+ i 1) d)
@@ -364,7 +391,7 @@
 
   ;; Left-associative || tail.
   (def- p-cat-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
-    (if (is p i "||")
+    (if (fx= (tok-code (tk p i)) 15)
       (bind (b j) (p-unary p (fx+ i 1) d)
         (p-cat-tail p (EBin 6 a b) j (deeper p d)))
       (values a i)))
@@ -372,7 +399,7 @@
   ;; Unary - + ~ (a minus before a number literal folds into the literal, as in SQLite, also through parentheses:
   ;; -(9223372036854775808) is the integer -2^63 and -(0.0) is -0.0; negated integer zero stays unary so AND -0 does not fold).
   (def- p-unary ((p Ps) (i i64) (d i64)) -> (values Expr i64)
-    (let ((op (cond ((is p i "-") 1) ((is p i "+") 2) ((is p i "~") 4) (t 0))))
+    (let ((op (case (tok-code (tk p i)) ((11) 1) ((10) 2) ((28) 4) (else 0))))
       (cond
         ((fx= op 0) (p-postfix p i d))
         ((and (fx= op 1) (or (fx= (tok-kind (tk p (fx+ i 1))) 3) (fx= (tok-kind (tk p (fx+ i 1))) 4)))
@@ -422,7 +449,7 @@
 
   ;; COLLATE clauses after an operand (accepted for BINARY only).
   (def- p-collate ((p Ps) (a Expr) (j i64)) -> (values Expr i64)
-    (if (is p j "collate")
+    (if (fx= (tok-code (tk p j)) 39)
       (let ((c (ident-at p (fx+ j 1))))
         (if (equal c "binary") (p-collate p a (fx+ j 2)) (values (ELit (fail (cat "no such collation sequence: " c))) j)))
       (values a j)))
@@ -646,13 +673,65 @@
     (bind (e j) (p-expr p i d)
       (values (list e) j)))
 
+  ;; Fast literal VALUES row scanner: parses (lit, lit, ...) directly from token vector without p-expr overhead.
+  ;; Returns (values exprs next-idx ok); on any non-literal token returns (values nil 0 nil) for fallback to p-expr-list.
+  (def- p-lit-row ((ts (vec Tok)) (n i64) (i i64) (acc (list Expr))) -> (values (list Expr) i64 bool)
+    (if (fx>= (fx+ i 1) n)
+      (values nil 0 nil)
+      (let* ((t0 (at ts i))
+             (k (tok-kind t0)))
+        (cond
+          ((or (fx= k 3) (fx= k 4) (fx= k 5))
+           (let* ((t1 (at ts (fx+ i 1)))
+                  (c1 (if (fx= (tok-kind t1) 6) (tok-num t1) 0)))
+             (if (or (fx= c1 1) (fx= c1 2))
+               (let ((e (ELit (if (fx= k 5) (LText (tok-text t0)) (num-lit t0 nil)))))
+                 (if (fx= c1 1)
+                   (p-lit-row ts n (fx+ i 2) (cons e acc))
+                   (values (reverse (cons e acc)) (fx+ i 2) t)))
+               (values nil 0 nil))))
+          ((and (fx= k 1) (let ((c0 (tok-num t0))) (and (fx>= c0 40) (fx<= c0 42))))
+           (let* ((t1 (at ts (fx+ i 1)))
+                  (c1 (if (fx= (tok-kind t1) 6) (tok-num t1) 0)))
+             (if (or (fx= c1 1) (fx= c1 2))
+               (let* ((c0 (tok-num t0))
+                      (e (ELit (cond ((fx= c0 40) (LNull)) ((fx= c0 41) (LBool t)) (t (LBool nil))))))
+                 (if (fx= c1 1)
+                   (p-lit-row ts n (fx+ i 2) (cons e acc))
+                   (values (reverse (cons e acc)) (fx+ i 2) t)))
+               (values nil 0 nil))))
+          ((and (fx= k 6) (fx= (tok-num t0) 11) (fx< (fx+ i 2) n)
+                (let ((k1 (tok-kind (at ts (fx+ i 1))))) (or (fx= k1 3) (fx= k1 4))))
+           (let* ((t2 (at ts (fx+ i 2)))
+                  (c2 (if (fx= (tok-kind t2) 6) (tok-num t2) 0)))
+             (if (or (fx= c2 1) (fx= c2 2))
+               (let ((e (neg-num-expr (at ts (fx+ i 1)))))
+                 (if (fx= c2 1)
+                   (p-lit-row ts n (fx+ i 3) (cons e acc))
+                   (values (reverse (cons e acc)) (fx+ i 3) t)))
+               (values nil 0 nil))))
+          (t (values nil 0 nil))))))
+
   ;; VALUES rows: (e, ...), (e, ...)
   (def- p-rows ((p Ps) (i i64) (d i64) (acc (list (list Expr)))) -> (values (list (list Expr)) i64)
-    (bind (xs j) (p-expr-list p (expect p i "(") d nil)
-      (let ((j1 (expect p j ")")))
-        (if (is p j1 ",")
-          (p-rows p (fx+ j1 1) d (cons xs acc))
-          (values (reverse (cons xs acc)) j1)))))
+    (let* ((ts (ps-toks p))
+           (n (len ts)))
+      (if (and (fx< i n) (fx= (tok-code (at ts i)) 4))
+        (bind (xs j1 ok) (p-lit-row ts n (fx+ i 1) nil)
+          (if ok
+            (if (and (fx< j1 n) (fx= (tok-code (at ts j1)) 1))
+              (p-rows p (fx+ j1 1) d (cons xs acc))
+              (values (reverse (cons xs acc)) j1))
+            (bind (xs2 j) (p-expr-list p (fx+ i 1) d nil)
+              (let ((j2 (expect p j ")")))
+                (if (fx= (tok-code (tk p j2)) 1)
+                  (p-rows p (fx+ j2 1) d (cons xs2 acc))
+                  (values (reverse (cons xs2 acc)) j2))))))
+        (bind (xs j) (p-expr-list p (expect p i "(") d nil)
+          (let ((j1 (expect p j ")")))
+            (if (fx= (tok-code (tk p j1)) 1)
+              (p-rows p (fx+ j1 1) d (cons xs acc))
+              (values (reverse (cons xs acc)) j1)))))))
 
   ;; Result columns: *, t.*, or expressions with optional aliases.
   (def- p-rescols ((p Ps) (i i64) (d i64) (acc (list ResCol))) -> (values (list ResCol) i64)
@@ -937,4 +1016,18 @@
        (if (fx= op 1)
          (match x ((ELit v) (match v ((LInt n) (if (= (box64-v n) 0) 0 -1000000000)) (_ -1000000000))) (_ -1000000000))
          -1000000000))
-      (_ -1000000000))))
+      (_ -1000000000)))
+
+  ;; True when one VALUES row consists exclusively of nc literal expressions.
+  (def- lit-exprs-p ((es (list Expr)) (nc i64)) -> bool
+    (cond
+      ((null es) (fx= nc 0))
+      ((fx<= nc 0) nil)
+      (t (match (car es) ((ELit _v) (lit-exprs-p (cdr es) (fx- nc 1))) (_ nil)))))
+
+  ;; True when every VALUES row has nc literal expressions, returning (values ok row-count).
+  (def all-lit-rows-p ((rows (list (list Expr))) (nc i64) (n i64)) -> (values bool i64)
+    (cond
+      ((null rows) (values t n))
+      ((lit-exprs-p (car rows) nc) (all-lit-rows-p (cdr rows) nc (fx+ n 1)))
+      (t (values nil n)))))
