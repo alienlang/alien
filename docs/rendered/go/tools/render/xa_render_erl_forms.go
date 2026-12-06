@@ -1330,6 +1330,11 @@ func xarErlRenderHelpers(body any) any {
 				"    end;\n",
 				"al_map_get_or(_, _, _) -> erlang:error(badarg).\n\n",
 			),
+			"al_map_fold"(
+				"al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->\n",
+				"    maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);\n",
+				"al_map_fold(_, _, _) -> erlang:error(badarg).\n\n",
+			),
 			"al_vec_get_or"(
 				"al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->\n",
 				"    Len = length(L),\n",

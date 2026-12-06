@@ -3515,7 +3515,7 @@ typedef enum {
     B_FUNCALL, B_APPLY, B_FORCE, B_FUTUREP, B_PMAP, B_PMAP_VEC, B_PFOLD,
     B_READ_FILE, B_MMAP_FILE, B_WRITE_FILE, B_READ_LINE, B_CLI_ARGS,
     B_FORMAT_SEXP, B_FORMAT_PROGRAM, B_PRINT, B_PRINT_ERR, B_XA_TRY, B_XA_JIT_SANDBOX, B_ERROR,
-    B_LEN, B_AT, B_PUT, B_STR, B_SYM, B_INT, B_MAP_MERGE,
+    B_LEN, B_AT, B_PUT, B_STR, B_SYM, B_INT, B_MAP_MERGE, B_MAP_FOLD,
     B_COUNT
 } BuiltinId;
 
@@ -5623,6 +5623,25 @@ static inline Val unwrap_mv(Val v) {
     return v;
 }
 
+/* (map-fold fn init m): unordered HAMT traversal invoking (fn acc k v) on every leaf entry.
+   The caller roots fn, m (keeping all HAMT nodes alive in mark-and-sweep GC), and acc at acc_slot. */
+static void map_fold_node(VM *vm, Val node, Val fn, size_t acc_slot) {
+    ObjHdr *o = as_obj(node);
+    if (o->kind == OBJ_HLEAF) {
+        ObjHLeaf *lf = (ObjHLeaf *)o;
+        for (uint32_t i = 0; i < lf->count; i++) {
+            Val call_a[3] = { vm->roots[acc_slot], lf->kv[i * 2u], lf->kv[i * 2u + 1u] };
+            vm->roots[acc_slot] = unwrap_mv(vm_call(vm, fn, call_a, 3));
+        }
+    } else {
+        ObjHBranch *br = (ObjHBranch *)o;
+        int n = __builtin_popcount(br->bitmap);
+        for (int i = 0; i < n; i++) {
+            map_fold_node(vm, br->children[i], fn, acc_slot);
+        }
+    }
+}
+
 /* src heap Val -> clone map for vm_clone_val (open addressing; a heap Val is never 0, the empty marker). */
 typedef struct {
     Val *keys;
@@ -7455,6 +7474,22 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
         if (is_nil(m1->root) || m1->len == 0) return a[1];
         if (is_nil(m2->root) || m2->len == 0) return a[0];
         return map_merge_val(vm, a[0], m2);
+    }
+    case B_MAP_FOLD: {
+        if (argc != 3) vm_errorf(vm, "map-fold expects 3 args");
+        Val fn = a[0], acc = a[1];
+        if (!is_builtin(fn) && !is_obj_kind(fn, OBJ_CLO)) vm_errorf(vm, "Expected function");
+        ObjMap *m = expect_map(vm, a[2], "map-fold");
+        if (is_nil(m->root) || m->len == 0) return acc;
+        size_t rsave = vm->root_top;
+        root_push(vm, fn);
+        root_push(vm, a[2]);
+        size_t acc_slot = vm->root_top;
+        root_push(vm, acc);
+        map_fold_node(vm, m->root, fn, acc_slot);
+        Val res = vm->roots[acc_slot];
+        vm->root_top = rsave;
+        return res;
     }
     case B_MAPP:
         if (argc != 1) vm_errorf(vm, "mapp expects 1 arg");
@@ -9974,6 +10009,7 @@ static void vm_init(VM *vm, bool gc_stress) {
     reg_builtin(vm, "map-len", B_MAP_LEN);
     reg_builtin(vm, "map-keys", B_MAP_KEYS);
     reg_builtin(vm, "map-merge", B_MAP_MERGE);
+    reg_builtin(vm, "map-fold", B_MAP_FOLD);
     reg_builtin(vm, "mapp", B_MAPP);
     reg_builtin(vm, "map", B_MAP);
     reg_builtin(vm, "fx+", B_FX_ADD);
@@ -11686,7 +11722,11 @@ static int run_self_test(bool gc_stress) {
         "  (assert-eq \"map-has\" (list (has m1 \"k42\") (has m2 \"k42\")) '(t nil))\n"
         "  (assert-eq \"map-get\" (get m1 \"k123\") 15129)\n"
         "  (assert-eq \"map-eq\" (equal m1 m3) t)\n"
-        "  (assert-eq \"map-keys\" (len (map-keys m1)) 500))\n"
+        "  (assert-eq \"map-keys\" (len (map-keys m1)) 500)\n"
+        "  (assert-eq \"map-fold-empty\" (map-fold (lambda (a k v) (+ a 1)) 7 (map)) 7)\n"
+        "  (assert-eq \"map-fold-500\" (map-fold (lambda (a k v) (+ a v)) 0 m1) 41541750)\n"
+        "  (assert-eq \"map-fold-ret\" (catch-return (map-fold (lambda (a k v) (if (= v 1764) (return-val v) a)) 0 m1)) 1764)\n"
+        "  (assert-eq \"map-fold-err\" (at (xa-try (lambda () (map-fold 1 0 m1))) 0) 'err))\n"
         "(assert-eq \"str-ops\" (list (sub \"abcdef\" 1 4) (sub \"abcdef\" -2 10) (string-find \"banana\" \"na\" 3) (string-eq-at \"hello\" 1 \"ell\") (string-join '(\"a\" \"b\" \"c\") \"-\")) '(\"bcd\" \"ef\" 4 t \"a-b-c\"))\n"
         "(assert-eq \"vec-ops\" (let ((v (put #(1 2 3) -1 9))) (list (at v 0) (at v -1) (len v))) '(1 9 3))\n"
         "(assert-eq \"vec-make\" (list (vec-make 3 (list 1)) (vec-len (vec-make 0 'a)) (f64-vec-len (f64-vec-make 2 7))) (list (vec '(1) '(1) '(1)) 0 2))\n"

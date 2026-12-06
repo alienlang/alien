@@ -99,6 +99,7 @@
 ;; Check the CLI and environment bypasses before looking at the cache filesystem.
 (def- xac-macro-cache-enabled-p ((opts xac-Opts)) -> bool (!fs-ro !exec !try)
   (and (not (get opts "no-macro-cache"))
+       (not (equal (xac-getenv "NO_CACHE") "1"))
        (not (equal (xac-getenv "ALIEN_NO_MACRO_CACHE") "1"))
        (not (equal (xac-getenv "ALIEN_NO_DERIVED_CACHE") "1"))
        (not (equal (xac-getenv "ALIEN_SCRIPT_NO_CACHE") "1"))))
@@ -108,21 +109,28 @@
   (let ((value (xac-getenv name)))
     (if (and value (fx> (len value) 0)) value nil)))
 
-;; Select an absolute cache path and whether its managed immediate parent may be created.
-(def- xac-macro-cache-root () -> any (!fs-ro !exec !try)
+;; Build the ordered list of `(abs-path . make-parent)` macro-cache directory candidates.
+;; Explicit overrides return at most one candidate (no silent fallback on an unsafe/relative override).
+;; Default discovery prefers `$HOME/.cache/alien-macros`, falling back to `$HOME/.alien-macros` and
+;; `$XDG_RUNTIME_DIR/alien-macros` when `$HOME/.cache` is group/world-writable (e.g., mode 2775).
+(def- xac-macro-cache-roots () -> (list any) (!fs-ro !exec !try)
   (let ((direct (xac-macro-cache-env "ALIEN_MACRO_CACHE")))
     (if direct
-      (if (xac-abs-path-p direct) (cons direct nil) nil)
+      (if (xac-abs-path-p direct) (list (cons direct nil)) nil)
       (let ((derived (xac-macro-cache-env "ALIEN_DERIVED_CACHE")))
         (if derived
-          (if (xac-abs-path-p derived) (cons (xac-path-join derived "macros") t) nil)
+          (if (xac-abs-path-p derived) (list (cons (xac-path-join derived "macros") t)) nil)
           (let ((xdg (xac-macro-cache-env "XDG_CACHE_HOME")))
             (if (xac-abs-path-p xdg)
-              (cons (xac-path-join xdg "alien-macros") nil)
-              (let ((home (xac-macro-cache-env "HOME")))
-                (if (xac-abs-path-p home)
-                  (cons (xac-path-join home ".cache/alien-macros") t)
-                  nil)))))))))
+              (list (cons (xac-path-join xdg "alien-macros") nil))
+              (let* ((home (xac-macro-cache-env "HOME"))
+                     (rt (xac-macro-cache-env "XDG_RUNTIME_DIR"))
+                     (c2 (if (xac-abs-path-p rt) (list (cons (xac-path-join rt "alien-macros") nil)) nil))
+                     (c1 (if (xac-abs-path-p home)
+                           (cons (cons (xac-path-join home ".cache/alien-macros") t)
+                             (cons (cons (xac-path-join home ".alien-macros") nil) c2))
+                           c2)))
+                c1))))))))
 
 ;; Linux only exposes mode through sys-lstat. Without DAC bypass, successful search of
 ;; a mode-0700 directory proves ownership (POSIX ACL masks also exclude group/named users).
@@ -176,17 +184,23 @@
        (xac-macro-ensure-dir dir segs nil))
       (t nil))))
 
+;; Try each `(abs-path . make-parent)` candidate in order until one passes every safety check.
+(def- xac-macro-try-roots ((roots (list any))) -> any (!fs-ro !exec !try)
+  (if (null roots)
+    nil
+    (let* ((root (car roots))
+           (abs (car root))
+           (segs (xac-split-path-segs abs))
+           (ready (if (and segs (not (xac-has-bad-path-ctrl-p abs)) (not (xac-has-dot-seg-p segs)))
+                    (xac-macro-ensure-dir (cat "/" (string-join segs "/")) segs (cdr root))
+                    nil)))
+      (if ready ready (xac-macro-try-roots (cdr roots))))))
+
 ;; Return a private, searchable cache directory or nil. Unsafe and unsupported hosts miss silently.
 (def- xac-macro-cache-dir ((opts xac-Opts)) -> any (!fs-ro !exec !try)
-  (if (not (xac-macro-cache-enabled-p opts))
-    nil
-    (let* ((root (xac-macro-cache-root))
-           (abs (if root (car root) nil))
-           (segs (if abs (xac-split-path-segs abs) nil)))
-      (if (and segs (not (xac-has-bad-path-ctrl-p abs)) (not (xac-has-dot-seg-p segs))
-               (xac-macro-cache-dac-p))
-        (xac-macro-ensure-dir (cat "/" (string-join segs "/")) segs (cdr root))
-        nil))))
+  (if (and (xac-macro-cache-enabled-p opts) (xac-macro-cache-dac-p))
+    (xac-macro-try-roots (xac-macro-cache-roots))
+    nil))
 
 ;; Encode a raw SHA-256 digest as 64 lowercase hexadecimal bytes for filenames and sidecars.
 (def- xac-macro-hex-loop ((raw str) (i i64) (acc xac-StrList)) -> str
@@ -291,14 +305,16 @@
                                    nil))))))))))))
     (if (eq (at r 0) 'ok) (at r 1) nil)))
 
-;; Bind both tiers to the resolved compiler's stat tuple and full content fingerprint. Failed probes bypass caching.
+;; Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`).
+;; Failed probes bypass caching, and ACR vs non-ACR cache entries stay strictly isolated.
 (def- xac-macro-context ((opts xac-Opts) (compiler str)) -> any (!fs !exec !try)
   (let* ((dir (xac-macro-cache-dir opts))
          (path (if dir (xac-realpath compiler) nil))
          (st (if path (xac-try-stat path) nil))
-         (digest (if (xac-stat-regular-p st) (xac-macro-compiler-digest dir path (car st)) nil)))
+         (digest (if (xac-stat-regular-p st) (xac-macro-compiler-digest dir path (car st)) nil))
+         (mode (if (get opts "acr") "acr" "stock")))
     (if (and digest (equal st (xac-try-stat path)))
-      (cons dir (format-sexp (list path st digest)))
+      (cons dir (format-sexp (list path st digest mode)))
       nil)))
 
 ;; Invalidate pre-fix cache entries while keeping whole-program and private-module namespaces distinct.

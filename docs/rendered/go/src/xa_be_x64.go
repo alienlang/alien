@@ -845,7 +845,7 @@ func xaBeX64RtFixedArityBHi(rtName any, c5 any) any {
 			alEqual(rtName, "rt_b_member") ||
 			alEqual(rtName, "rt_b_make_pid")) {
 			return 2
-		} else if alEqual(rtName, "rt_b_map_put") {
+		} else if (alEqual(rtName, "rt_b_map_put") || alEqual(rtName, "rt_b_map_fold")) {
 			return 3
 		} else if (alEqual(rtName, "rt_b_mapp") ||
 			alEqual(rtName, "rt_b_map_len") ||

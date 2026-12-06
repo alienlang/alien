@@ -1291,6 +1291,13 @@ def xar_sw_render_std_builtin(hn: str, args, n: int, env, stbl):
         return (xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)) + ".merging([" + xar_sw_render_expr(head(tail(args)), env, stbl) + ": " + v + "]) { _, new in new }")
     elif (al_truthy(xar_str_eq2(hn, "del", "map-del")) and al_num_eq(n, 2)):
         return (xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)) + ".filter { $0.key != " + xar_sw_render_expr(head(tail(args)), env, stbl) + " }")
+    elif (al_equal(hn, "map-fold") and al_num_eq(n, 3)):
+        fn_nm, e1 = xar_sw_env_alloc(sym("mf_fn"), env)
+        init_nm, e2 = xar_sw_env_alloc(sym("mf_init"), e1)
+        map_nm, e3 = xar_sw_env_alloc(sym("mf_map"), e2)
+        acc_nm, e4 = xar_sw_env_alloc(sym("mf_acc"), e3)
+        kv_nm, _e5 = xar_sw_env_alloc(sym("mf_kv"), e4)
+        return ("({ let " + fn_nm + " = " + xar_sw_render_expr(head(args), env, stbl) + "; let " + init_nm + " = " + xar_sw_render_expr(head(tail(args)), env, stbl) + "; let " + map_nm + " = " + xar_sw_render_expr(head(tail(tail(args))), env, stbl) + "; return " + map_nm + ".reduce(" + init_nm + ") { " + acc_nm + ", " + kv_nm + " in " + fn_nm + "(" + acc_nm + ", " + kv_nm + ".key, " + kv_nm + ".value) } }())")
     elif ((al_equal(hn, "string-length") or
             al_equal(hn, "vec-len") or
             al_equal(hn, "map-len") or

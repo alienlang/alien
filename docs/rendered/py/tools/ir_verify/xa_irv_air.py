@@ -1657,6 +1657,7 @@ def xav_air_builtin_clo_names() -> XaiStrList:
         "make-pid",
         "map",
         "map-del",
+        "map-fold",
         "map-from-pairs",
         "map-get",
         "map-has",

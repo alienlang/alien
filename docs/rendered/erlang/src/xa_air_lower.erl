@@ -3751,29 +3751,32 @@ xa_air_l_rt_builtin_mid(Hn) ->
                                             true -> [1, 1, "rt_b_map_from_pairs", nil];
                                             false -> case (Hn =:= "map-merge") of
                                                 true -> [2, 2, "rt_b_map_merge", nil];
-                                                false -> case (Hn =:= "number-to-string") of
-                                                    true -> [1, 1, "rt_b_number_to_string", nil];
-                                                    false -> case (Hn =:= "numberp") of
-                                                        true -> [1, 1, "rt_b_numberp", nil];
-                                                        false -> case (Hn =:= "parse-lisp") of
-                                                            true -> [1, 1, "rt_b_parse_lisp", nil];
-                                                            false -> case (Hn =:= "print") of
-                                                                true -> [0, -1, "rt_b_print", "io"];
-                                                                false -> case (Hn =:= "print-err") of
-                                                                    true -> [0, -1, "rt_b_print_err", "io"];
-                                                                    false -> case (Hn =:= "read-line") of
-                                                                        true -> [0, 0, "rt_b_read_line", "io"];
-                                                                        false -> case (Hn =:= "proc-spawn") of
-                                                                            true -> [1, 1, "rt_b_proc_spawn", "exec"];
-                                                                            false -> case (Hn =:= "proc-write") of
-                                                                                true -> [2, 2, "rt_b_proc_write", "exec"];
-                                                                                false -> case (Hn =:= "proc-read-line") of
-                                                                                    true -> [1, 1, "rt_b_proc_read_line", "exec"];
-                                                                                    false -> case (Hn =:= "proc-wait") of
-                                                                                        true -> [1, 1, "rt_b_proc_wait", "exec"];
-                                                                                        false -> case (Hn =:= "read-file") of
-                                                                                            true -> [1, 1, "rt_b_read_file", "fs-ro"];
-                                                                                            false -> nil
+                                                false -> case (Hn =:= "map-fold") of
+                                                    true -> [3, 3, "rt_b_map_fold", nil];
+                                                    false -> case (Hn =:= "number-to-string") of
+                                                        true -> [1, 1, "rt_b_number_to_string", nil];
+                                                        false -> case (Hn =:= "numberp") of
+                                                            true -> [1, 1, "rt_b_numberp", nil];
+                                                            false -> case (Hn =:= "parse-lisp") of
+                                                                true -> [1, 1, "rt_b_parse_lisp", nil];
+                                                                false -> case (Hn =:= "print") of
+                                                                    true -> [0, -1, "rt_b_print", "io"];
+                                                                    false -> case (Hn =:= "print-err") of
+                                                                        true -> [0, -1, "rt_b_print_err", "io"];
+                                                                        false -> case (Hn =:= "read-line") of
+                                                                            true -> [0, 0, "rt_b_read_line", "io"];
+                                                                            false -> case (Hn =:= "proc-spawn") of
+                                                                                true -> [1, 1, "rt_b_proc_spawn", "exec"];
+                                                                                false -> case (Hn =:= "proc-write") of
+                                                                                    true -> [2, 2, "rt_b_proc_write", "exec"];
+                                                                                    false -> case (Hn =:= "proc-read-line") of
+                                                                                        true -> [1, 1, "rt_b_proc_read_line", "exec"];
+                                                                                        false -> case (Hn =:= "proc-wait") of
+                                                                                            true -> [1, 1, "rt_b_proc_wait", "exec"];
+                                                                                            false -> case (Hn =:= "read-file") of
+                                                                                                true -> [1, 1, "rt_b_read_file", "fs-ro"];
+                                                                                                false -> nil
+                                                                                            end
                                                                                         end
                                                                                     end
                                                                                 end

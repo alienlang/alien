@@ -523,6 +523,7 @@ function xaAirRtBcloTable() {
     ["slice_eq", 2n],
     ["map_from_pairs", 1n],
     ["map_merge", 2n],
+    ["map_fold", 3n],
     ["f64_vec_from_list", 1n],
     ["f64_vec_len", 1n],
     ["f64_vec_ref", 2n],

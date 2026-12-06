@@ -5,7 +5,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -301,6 +301,7 @@ pub fn xar_go_helper_names() -> XarStrlist {
         "alList",
         "alGet",
         "alMapGetOr",
+        "alMapFold",
         "alPut",
         "alHas",
         "alDel",
@@ -1513,7 +1514,7 @@ pub fn xar_go_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> Val {
         "f32-vec-from-list",
         "i32-vec-from-list",
         "u8-vec-from-list"
-    ), "alVecSum"(1, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"), (if al_truthy(&(xar_str_eq2(hn, "map-get", "get"))) { (n == 2) } else { None })(xar_t15_go_render_map_read(hn, args, env, stbl)), (if al_truthy(&(xar_str_eq2(hn, "map-get-or", "get-or"))) { (n == 3) } else { None })(xar_t15_go_render_map_read(hn, args, env, stbl)), "alVecGetOr"(3, "vec-get-or", "pvec-get-or"), "alListHeadOr"(2, "list-head-or"), "alHas"(2, "map-has", "has"), "alPut"(3, "map-put", "put"), "alDel"(2, "map-del", "del"), "alSub"(3, "slice", "substring", "sub"), "alLen"(
+    ), "alVecSum"(1, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"), (if al_truthy(&(xar_str_eq2(hn, "map-get", "get"))) { (n == 2) } else { None })(xar_t15_go_render_map_read(hn, args, env, stbl)), (if al_truthy(&(xar_str_eq2(hn, "map-get-or", "get-or"))) { (n == 3) } else { None })(xar_t15_go_render_map_read(hn, args, env, stbl)), "alVecGetOr"(3, "vec-get-or", "pvec-get-or"), "alListHeadOr"(2, "list-head-or"), "alHas"(2, "map-has", "has"), "alMapFold"(3, "map-fold"), "alPut"(3, "map-put", "put"), "alDel"(2, "map-del", "del"), "alSub"(3, "slice", "substring", "sub"), "alLen"(
         1,
         "string-length",
         "vec-len",

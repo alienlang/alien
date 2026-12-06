@@ -1526,6 +1526,8 @@ func xaBuiltinInfoM(name any) any {
 		return []any{1, "rt_b_map_from_pairs", "rt_clo_map_from_pairs"}
 	} else if alEqual(name, "map-merge") {
 		return []any{2, "rt_b_map_merge", "rt_clo_map_merge"}
+	} else if alEqual(name, "map-fold") {
+		return []any{3, "rt_b_map_fold", "rt_clo_map_fold"}
 	} else if alEqual(name, "monitor") {
 		return []any{1, "rt_b_monitor", "rt_clo_monitor"}
 	} else if alEqual(name, "mmap-file") {
