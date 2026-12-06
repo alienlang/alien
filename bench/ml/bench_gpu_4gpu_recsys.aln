@@ -361,32 +361,53 @@
                                            "--comm" comm "--warmup" (str warmup) "--iters" (str iters)))))
       (read-group pfx ws 0 "" 0 0))))
 
-;; One scaling row (and its JSON object) relative to the W = 1 reference r1 (nil when W = 1 is not measured).
+;; Formats x with d decimals, or "null" when no W = 1 baseline was measured.
+(def- fmt-rel ((has bool) (x f64) (d i64)) -> str
+  (if has (fmt x d) "null"))
+
+;; One scaling row (and its JSON object) relative to the W = 1 reference r1. When W = 1 was not
+;; measured (r1 nil) every relative metric (speedup, efficiency, loss diff) is omitted: printed
+;; as n/a and written as JSON null, never computed against the row's own timing.
 (def- scaling-row ((ws i64) (g (list any)) (r1 (? str)) (b i64) (note str)) -> str !io
   (let* ((p (nth 0 g))
+         (has (not (null r1)))
          (inf (f64/ (f64 (field p "infer_us")) 1000.0)) (tr (f64/ (f64 (field p "train_us")) 1000.0))
-         (base-inf (if (null r1) inf (f64/ (f64 (field r1 "infer_us")) 1000.0)))
-         (base-tr (if (null r1) tr (f64/ (f64 (field r1 "train_us")) 1000.0)))
-         (sp-i (f64/ base-inf inf)) (sp-t (f64/ base-tr tr))
+         (sp-i (if (null r1) 0.0 (f64/ (f64/ (f64 (field r1 "infer_us")) 1000.0) inf)))
+         (sp-t (if (null r1) 0.0 (f64/ (f64/ (f64 (field r1 "train_us")) 1000.0) tr)))
          (gib (f64/ (f64 (nth 1 g)) 1073741824.0)) (vgib (f64/ (f64 (nth 2 g)) 1073741824.0))
          (egib (f64/ (f64 (field p "emb_bytes")) 1073741824.0))
          (ls (losses-of p)) (l0 (if (null ls) 0.0 (car ls))) (ln (f64/ (f64 (field p "lossn_e9")) 1000000000.0))
          (d0 (if (null r1) 0.0 (max-diff ls (losses-of r1) 0.0)))
-         (dn (if (null r1) 0.0 (fabs64 (f64- ln (f64/ (f64 (field r1 "lossn_e9")) 1000000000.0))))))
-    (print (cat "  W=" (str ws) (if (fx> (len note) 0) (cat " (" note ")") "") " | infer " (fmt inf 3) " ms " (fmt (f64/ (f64* (f64 b) 1000.0) inf) 0) " samples/s x" (fmt sp-i 2)
-                " | train " (fmt tr 3) " ms " (fmt (f64/ (f64* (f64 b) 1000.0) tr) 0) " samples/s x" (fmt sp-t 2)
-                " (eff " (fmt (f64* 100.0 (f64/ sp-t (f64 ws))) 1) "%)"
+         (dn (if (null r1) 0.0 (fabs64 (f64- ln (f64/ (f64 (field r1 "lossn_e9")) 1000000000.0)))))
+         (na "n/a (W=1 not measured)"))
+    (print (cat "  W=" (str ws) (if (fx> (len note) 0) (cat " (" note ")") "") " | infer " (fmt inf 3) " ms "
+                (fmt (f64/ (f64* (f64 b) 1000.0) inf) 0) " samples/s" (if has (cat " x" (fmt sp-i 2)) "")
+                " | train " (fmt tr 3) " ms " (fmt (f64/ (f64* (f64 b) 1000.0) tr) 0) " samples/s"
+                (if has (cat " x" (fmt sp-t 2) " (eff " (fmt (f64* 100.0 (f64/ sp-t (f64 ws))) 1) "%)") (cat " speedup " na))
                 " | VRAM/GPU tracked peak " (fmt gib 3) " GiB, device " (fmt vgib 3) " GiB, emb+adagrad " (fmt egib 3) " GiB"
-                " | loss " (fmt l0 6) " -> " (fmt ln 6) ", loss_diff vs 1-GPU: first 5 steps " (fmt d0 9)
-                ", after the timed steps " (fmt dn 9)))
+                " | loss " (fmt l0 6) " -> " (fmt ln 6)
+                (if has (cat ", loss_diff vs 1-GPU: first 5 steps " (fmt d0 9) ", after the timed steps " (fmt dn 9))
+                  (cat ", loss_diff " na))))
     (cat "{\"gpus\":" (str ws) ",\"note\":\"" note "\",\"infer_ms\":" (fmt inf 4) ",\"train_ms\":" (fmt tr 4)
-         ",\"infer_speedup\":" (fmt sp-i 3) ",\"train_speedup\":" (fmt sp-t 3)
+         ",\"infer_speedup\":" (fmt-rel has sp-i 3) ",\"train_speedup\":" (fmt-rel has sp-t 3)
          ",\"peak_gib_per_gpu\":" (fmt gib 4) ",\"device_gib_per_gpu\":" (fmt vgib 4) ",\"emb_gib_per_gpu\":" (fmt egib 4)
-         ",\"loss1\":" (fmt l0 9) ",\"lossn\":" (fmt ln 9) ",\"loss5_max_diff\":" (fmt d0 9) ",\"lossn_diff\":" (fmt dn 9) "}")))
+         ",\"loss1\":" (fmt l0 9) ",\"lossn\":" (fmt ln 9) ",\"loss5_max_diff\":" (fmt-rel has d0 9)
+         ",\"lossn_diff\":" (fmt-rel has dn 9) "}")))
 
-;; Scaling phase over every usable world size; returns the JSON rows. W = 1 runs twice: the first
-;; (cold) run warms the device and is reported against the second, which is the reference for every
-;; speedup and loss_diff, so the cold row also shows the single-GPU run-to-run loss floor.
+;; True when W = 1 appears anywhere in worlds (the baseline does not depend on --worlds order).
+(def- has-world1 ((worlds (list i64))) -> bool
+  (cond ((null worlds) nil) ((fx= (car worlds) 1) t) (t (has-world1 (cdr worlds)))))
+
+;; worlds without W = 1, in order.
+(def- multi-worlds ((worlds (list i64)) (acc (list i64))) -> (list i64)
+  (cond
+    ((null worlds) (reverse acc))
+    ((fx= (car worlds) 1) (multi-worlds (cdr worlds) acc))
+    (t (multi-worlds (cdr worlds) (cons (car worlds) acc)))))
+
+;; Scaling phase over every usable world size; returns the JSON rows. W = 1 (anywhere in --worlds) runs
+;; first, twice: the cold run is reported against the second, the reference for every speedup and
+;; loss_diff. Without W = 1 the multi-GPU rows carry no relative metrics.
 (def- scaling-phase! ((self str) (rt-bin str) (worlds (list i64)) (cfg-name str) (comm str) (warmup i64) (iters i64) (port i64))
   -> (list str) (!io !fs !fs-ro !net !exec !try)
   (let* ((cfg (cfg-named cfg-name))
@@ -394,12 +415,12 @@
          (_h (print (cat "=== [2/2] Scaling: " cfg-name " DLRM T=" (str (length (rs4/shardeddlrmcfg-table-sizes cfg)))
                          " x " (str (car (rs4/shardeddlrmcfg-table-sizes cfg))) " rows, D=" (str (rs4/shardeddlrmcfg-emb-dim cfg))
                          ", B_global=" (str b) " (strong scaling), " comm ", warmup " (str warmup) ", median of " (str iters) " ===")))
-         (has1 (and (not (null worlds)) (fx= (car worlds) 1)))
+         (has1 (has-world1 worlds))
          (cold (if has1 (bench-world! self rt-bin 1 cfg-name comm warmup iters port) nil))
          (ref (if has1 (bench-world! self rt-bin 1 cfg-name comm warmup iters port) nil))
          (r1 (if has1 (nth 0 ref) nil))
          (rows (if has1 (list (scaling-row 1 ref r1 b "reference") (scaling-row 1 cold r1 b "cold first run, run-to-run floor")) nil)))
-    (append rows (scaling-worlds! self rt-bin (if has1 (cdr worlds) worlds) cfg-name comm warmup iters (fx+ port 1) b r1 nil))))
+    (append rows (scaling-worlds! self rt-bin (multi-worlds worlds nil) cfg-name comm warmup iters (fx+ port 1) b r1 nil))))
 
 ;; Tail loop of scaling-phase! over the multi-GPU world sizes.
 (def- scaling-worlds! ((self str) (rt-bin str) (worlds (list i64)) (cfg-name str) (comm str) (warmup i64) (iters i64)

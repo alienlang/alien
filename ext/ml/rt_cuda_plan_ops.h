@@ -5383,6 +5383,14 @@ static inline uint32_t rt_topk_f32_key(uint32_t u) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
+/* True when the byte ranges [a, a + na) and [b, b + nb) share a byte. Integer addresses with
+ * overflow-free distance tests (no relational comparison of unrelated C pointers); empty ranges
+ * never overlap. */
+static inline bool rt_topk_ranges_overlap(uint64_t a, uint64_t na, uint64_t b, uint64_t nb) {
+    if (na == 0 || nb == 0) return false;
+    return a <= b ? b - a < na : a - b < nb;
+}
+
 /* Rejects stale handles, dtype / shape / backend mismatches and overlapping in/out buffers. */
 static bool rt_topk_check(const RtState *st, const RtSlot *x, int64_t B, int64_t N, int64_t K,
                           const RtSlot *idx, char *errcode, char *errbuf, size_t errsz) {
@@ -5399,9 +5407,9 @@ static bool rt_topk_check(const RtState *st, const RtSlot *x, int64_t B, int64_t
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TOPK_F32 tensors are on another backend");
     if (st->is_cuda && K > RT_TOPK_CUDA_MAX_K)
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CUDA TOPK_F32 supports K <= 1024");
-    const uint8_t *xa = st->is_cuda ? (const uint8_t *)(uintptr_t)x->dev_ptr : (const uint8_t *)x->host_ptr;
-    const uint8_t *ia = st->is_cuda ? (const uint8_t *)(uintptr_t)idx->dev_ptr : (const uint8_t *)idx->host_ptr;
-    if (x == idx || (x->nbytes && idx->nbytes && xa < ia + idx->nbytes && ia < xa + x->nbytes))
+    uint64_t xa = st->is_cuda ? (uint64_t)x->dev_ptr : (uint64_t)(uintptr_t)x->host_ptr;
+    uint64_t ia = st->is_cuda ? (uint64_t)idx->dev_ptr : (uint64_t)(uintptr_t)idx->host_ptr;
+    if (x == idx || rt_topk_ranges_overlap(xa, x->nbytes, ia, idx->nbytes))
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TOPK_F32 indices overlap the scores");
     return true;
 }
@@ -5491,6 +5499,13 @@ static bool rt_op_topk_f32(RtState *st, const RtSlot *x, int64_t B, int64_t N, i
 static bool rt_cuda_topk_f32(RtState *st, const RtSlot *x, int64_t B, int64_t N, int64_t K, RtSlot *idx,
                              uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (!rt_topk_check(st, x, B, N, K, idx, errcode, errbuf, errsz)) return false;
+    /* B*K == 0 writes nothing: an empty values tensor, no kernel and no module load (so a no-op
+     * TOPK stays legal inside a caller's stream capture even before the module is resident). */
+    if (B * K == 0) {
+        if (rt_alloc_slot_ex(st, DT_F32, 0, false, out_h, errbuf, errsz) < 0)
+            return rt_cuda_plan_err(errcode, NULL, 0, "ERR_OOM", "");
+        return true;
+    }
     if (!rt_cuda_ensure_plan_recsys_mod(st, errcode, errbuf, errsz)) return false;
     if (g_rt_topk_fn.mod != st->cu.plan_recsys_mod || !g_rt_topk_fn.fn) {
         CUfunction fn = NULL;
@@ -5501,7 +5516,6 @@ static bool rt_cuda_topk_f32(RtState *st, const RtSlot *x, int64_t B, int64_t N,
     }
     int slot = rt_alloc_slot_ex(st, DT_F32, B * K, false, out_h, errbuf, errsz);
     if (slot < 0) return rt_cuda_plan_err(errcode, NULL, 0, "ERR_OOM", "");
-    if (B * K == 0) return true;
     uint32_t n32 = (uint32_t)N, k32 = (uint32_t)K, s32 = 2;
     while (s32 < k32) s32 <<= 1;
     CUdeviceptr px = x->dev_ptr, pv = st->slots[slot].dev_ptr, pi = idx->dev_ptr;
@@ -5529,8 +5543,10 @@ _Static_assert(sizeof(RtCudaCopy) == 24, "batch-copy parameter table entry must 
 #define RT_CUDA_BCOPY_MAX 128
 #define RT_CUDA_BCOPY_BIG ((uint64_t)1 << 20)
 
-/* One-time correctness probe: 37 bytes (2 vectors + a 5-byte tail) through the kernel, read back. */
-static bool rt_cuda_bcopy_probe(RtState *st) {
+/* One-time correctness probe: 37 bytes (2 vectors + a 5-byte tail) through the kernel, read back.
+ * 1 = the kernel copies correctly, 0 = unsupported (fall back to the copy engine), -1 = the
+ * probe's synchronization failed and poisoned the session (nothing more may be submitted). */
+static int rt_cuda_bcopy_probe(RtState *st) {
     uint8_t pat[37], got[37];
     for (int i = 0; i < 37; ++i) pat[i] = (uint8_t)(i * 7 + 3);
     CUdeviceptr src = 0, dst = 0;
@@ -5548,24 +5564,31 @@ static bool rt_cuda_bcopy_probe(RtState *st) {
          memcmp(got, pat, sizeof(pat)) == 0;
     if (src) rt_cuda_free_dev(st, src, sa);
     if (dst) rt_cuda_free_dev(st, dst, da);
-    return ok;
+    if (st->poisoned) return -1; /* the probe's own sync failed: no verdict, the session is dead */
+    return ok ? 1 : 0;
 }
 
-/* True when the batch-copy kernel is loaded for this session and passed its probe. Never during a
- * stream capture (module loading and the probe's sync are not capturable). */
-static bool rt_cuda_bcopy_ready(RtState *st) {
+/* 1 when the batch-copy kernel is loaded for this session and passed its probe, 0 when copies
+ * must use the copy engine, -1 when the session is poisoned (callers submit nothing more). Never
+ * probes during a stream capture (module loading and the probe's sync are not capturable). */
+static int rt_cuda_bcopy_ready(RtState *st) {
     char ec[64], eb[256];
-    if (st->cu.is_capturing || !rt_cuda_ensure_plan_recsys_mod(st, ec, eb, sizeof(eb))) return false;
+    if (st->poisoned) return -1;
+    if (st->cu.is_capturing || !rt_cuda_ensure_plan_recsys_mod(st, ec, eb, sizeof(eb))) return st->poisoned ? -1 : 0;
     if (g_rt_bcopy.mod != st->cu.plan_recsys_mod || !g_rt_bcopy.fn) {
         CUfunction fn = NULL;
         if (st->cu.cuModuleGetFunction(&fn, st->cu.plan_recsys_mod, "alien_plan_batch_copy") != CUDA_SUCCESS || !fn)
-            return false;
+            return 0;
         g_rt_bcopy.mod = st->cu.plan_recsys_mod;
         g_rt_bcopy.fn = fn;
         g_rt_bcopy.ok = -1;
     }
-    if (g_rt_bcopy.ok < 0) g_rt_bcopy.ok = rt_cuda_bcopy_probe(st) ? 1 : 0;
-    return g_rt_bcopy.ok == 1;
+    if (g_rt_bcopy.ok < 0) {
+        int pr = rt_cuda_bcopy_probe(st);
+        if (pr < 0) return -1; /* poisoned: not a capability verdict, nothing is cached */
+        g_rt_bcopy.ok = pr;
+    }
+    return g_rt_bcopy.ok == 1 ? 1 : 0;
 }
 
 /* Launches one batch of m <= RT_CUDA_BCOPY_MAX table entries. */
@@ -5578,10 +5601,14 @@ static bool rt_cuda_bcopy_launch(RtState *st, RtCudaCopy *tab, uint32_t m, uint6
                                  0, st->cu.stream, params, NULL) == CUDA_SUCCESS;
 }
 
-/* Stream-ordered copies c[0..n); *batches counts batch-kernel launches. False on a CUDA error. */
+/* Stream-ordered copies c[0..n); *batches counts batch-kernel launches. False on a CUDA error or a
+ * poisoned session (then nothing is submitted, not even the copy-engine fallback). */
 static bool rt_cuda_copy_many(RtState *st, const RtCudaCopy *c, int n, bool allow_batch, uint64_t *batches) {
     static RtCudaCopy tab[RT_CUDA_BCOPY_MAX];
-    bool batch = allow_batch && n >= 2 && rt_cuda_bcopy_ready(st);
+    if (st->poisoned) return false;
+    int ready = (allow_batch && n >= 2) ? rt_cuda_bcopy_ready(st) : 0;
+    if (ready < 0) return false;
+    bool batch = ready == 1;
     uint32_t m = 0;
     uint64_t maxb = 0;
     for (int i = 0; i < n; ++i) {
