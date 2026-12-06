@@ -3,6 +3,8 @@
 ;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2] ...
 
 ;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|peg] ...
+
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d] ...
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none), the round-16 JSON writer size
 ;;;         limit, shape-hint budget and bounded parse-range regressions (tests/exp_json_r16_test.aln, --caps io,try),
@@ -230,6 +232,9 @@
 ;;;         zero-caps strict compile checks of all 3 modules, pure unit/self-hosting/JSON-oracle/LR/5k-parens suite
 ;;;         (tests/exp_peg_test.aln, deterministic digest parity across -O1/-O2/GC64K/AArch64), and crafted hostile +
 ;;;         80,000-mutant grammar/input fuzz suite (tests/exp_peg_hostile_test.aln, 0 raises, bounded RSS, all modes + AArch64).
+
+;;;   physics2d   strict pure convex collision and rigid-body world suites, exact state parity across modes and AArch64,
+;;;               four review regressions, and 40,000 rejection and degeneracy trials at -O2 and -O2 GC64K.
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -2930,6 +2935,42 @@
       "tests/exp_peg_hostile_test.aln" (list "--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" (all-modes))
     (run-caps-a64 repo-dir alien tmp-dir "exp_peg_hostile" "tests/exp_peg_hostile_test.aln" "io,fs-ro,try")))
 
+;; Bound the pure edge process externally. GNU time adds peak RSS without giving the test filesystem caps.
+(def- run-physics2d-edges ((repo-dir str) (alien str) (tmp-dir str) (flags (list str)) (tally (pair i64 i64)))
+  -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "physics2d_edge_o2"))
+         (argv (append (list alien "-O2") (append flags (list "--lib-dir" "lib"
+                        "--file" "tests/exp_physics2d_edge_test.aln" "--bin" bin))))
+         (built (run-marker-check repo-dir "exp.physics2d 40k trials edge build" argv nil nil tally)))
+    (if (not (sh/file-p bin)) built
+      (let* ((time (sh/which "time"))
+             (gnu (and (not (null time)) (s/contains (at (sh/exec-cmd (list time "--version") "") 1) "GNU")))
+             ;; Keep a shell parent so wait4 includes child usage; direct fast static ELFs can report zero RSS.
+             (cmd (if gnu (list time "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin)
+                    (list bin)))
+             (bounds (mem-limits 4194304 536870912 (if gnu 32768 0)))
+             (marker "TRIALS=40000 VALID_GEOMETRY=6493 RAISES=0 PHYSICS2D_EDGE_OK"))
+        (if gnu nil (print "[SKIP] exp.physics2d edge RSS: GNU time not found"))
+        (->> built
+          (run-peak-live-case cmd "exp.physics2d 40k trials, zero raises -O2" "main" marker bounds)
+          (run-peak-live-case (append cmd (list "--gc-size" "65536"))
+            "exp.physics2d 40k trials, zero raises -O2 GC64K" "main" marker bounds))))))
+
+;; Keep one bit-exact reference even when a backend's numerical errors would satisfy the physical tolerances.
+(def- run-physics2d ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((file "tests/exp_physics2d_test.aln")
+        (marker "WORLD_SHA256=0a63396720cadad47c112e6334d36a3e264725fef72a66dffbb5d4a543c93242 ALL_TESTS_PASSED")
+        (flags (list "--strict-types" "--caps" "none")))
+    (->> tally
+      (run-pdf-compiles repo-dir alien tmp-dir (list "gjk" "physics2d_solve" "physics2d"))
+      (run-modes repo-dir alien "exp.physics2d exact world-state parity" file flags marker (all-modes))
+      (run-a64-cases repo-dir alien tmp-dir "exp.physics2d exact world-state parity" file (list "main") marker)
+      (run-modes repo-dir alien "exp.physics2d collision and restitution review regressions"
+        "tests/exp_physics2d_review_test.aln" flags "PHYSICS2D_REVIEW_OK" (all-modes))
+      (run-a64-cases repo-dir alien tmp-dir "exp.physics2d collision and restitution review regressions"
+        "tests/exp_physics2d_review_test.aln" (list "main") "PHYSICS2D_REVIEW_OK")
+      (run-physics2d-edges repo-dir alien tmp-dir flags))))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -3008,8 +3049,9 @@
          (t71 (if (or all-p (equal section "raft")) (run-raft repo-dir alien tmp-dir t70) t70))
          (t72 (if (or all-p (equal section "cryptoproto")) (run-cryptoproto repo-dir alien tmp-dir t71) t71))
          (t73 (if (or all-p (equal section "ropecrdt")) (run-ropecrdt repo-dir alien tmp-dir t72) t72))
-         (t74 (if (or all-p (equal section "http2")) (run-http2 repo-dir alien tmp-dir t73) t73)))
-    (if (or all-p (equal section "peg")) (run-peg repo-dir alien tmp-dir t74) t74)))
+         (t74 (if (or all-p (equal section "http2")) (run-http2 repo-dir alien tmp-dir t73) t73))
+         (t75 (if (or all-p (equal section "peg")) (run-peg repo-dir alien tmp-dir t74) t74)))
+    (if (or all-p (equal section "physics2d")) (run-physics2d repo-dir alien tmp-dir t75) t75)))
 
 ;; Runs tests/exp_x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -3280,7 +3322,7 @@
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
-        "ropecrdt" "http2" "peg"))
+        "ropecrdt" "http2" "peg" "physics2d"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -3352,7 +3394,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

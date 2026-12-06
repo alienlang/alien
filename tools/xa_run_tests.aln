@@ -1751,6 +1751,7 @@
                          "bench/search/bm25_alien.aln"
                          "bench/search/hnsw_alien.aln"
                          "bench/raster/scene.aln" "bench/raster/run.aln"
+                         "bench/physics2d/scene.aln" "bench/physics2d/run.aln"
                          "bench/gif_webp/run.aln"
                          "bench/gif_webp/alien_arm.aln"
                          "bench/raft/run.aln" "bench/raft/driver.aln"
@@ -1820,6 +1821,7 @@
                         "tests/exp_xlsx_test.aln" "tests/exp_xlsx_regress_test.aln"
                         "tests/exp_xlsx_hostile_test.aln" "tests/exp_xlsx_oracle_test.aln"
                         "tests/exp_raster_test.aln" "tests/exp_raster_hostile_test.aln"
+                        "tests/exp_physics2d_test.aln" "tests/exp_physics2d_edge_test.aln" "tests/exp_physics2d_review_test.aln"
                         "tests/exp_x509_test.aln" "tests/exp_x509_hostile_test.aln" "tests/exp_x509_oracle_test.aln"
                         "tests/exp_x509_regress_test.aln"
                         "tests/exp_gif_webp_test.aln" "tests/exp_gif_webp_hostile_test.aln"
@@ -2027,6 +2029,7 @@
     (xrt-cmd-job "exp-geo-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geo")) env-s wd nil)
     (xrt-cmd-job "exp-xlsx-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "xlsx")) env-s wd nil)
     (xrt-cmd-job "exp-raster-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "raster")) env-s wd nil)
+    (xrt-cmd-job "exp-physics2d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "physics2d")) env-s wd nil)
     (xrt-cmd-job "exp-x509-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "x509")) env-s wd nil)
     (xrt-cmd-job "exp-gif-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "gif")) env-s wd nil)
     (xrt-cmd-job "exp-automata-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "automata")) env-s wd nil)
