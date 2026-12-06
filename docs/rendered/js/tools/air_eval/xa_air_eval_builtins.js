@@ -4058,6 +4058,7 @@ function xaireExecInst(inst, st) {
     case sym("v.fma"):
     case sym("v.broadcast"):
     case sym("v.cmpeq"):
+    case sym("v.cmpgt"):
     case sym("v.movemask"):
     case sym("v.reduce"):
     case sym("v.or"):

@@ -1981,6 +1981,8 @@ func xaAirOpInfoV(op any) any {
 		return []any{"l", "op", 1, 2, 0, 0}
 	} else if alEqual(op, "v.cmpeq") {
 		return []any{"l", "op", 2, 2, 0, 0}
+	} else if alEqual(op, "v.cmpgt") {
+		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "v.movemask") {
 		return []any{"l", "op", 1, 2, 0, 0}
 	} else if alEqual(op, "v.reduce") {

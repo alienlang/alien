@@ -2811,6 +2811,7 @@ xa_air_v_typing_vec_a_op_p(Opstr) ->
         (Opstr =:= "v.mul") orelse
         (Opstr =:= "v.fma") orelse
         (Opstr =:= "v.cmpeq") orelse
+        (Opstr =:= "v.cmpgt") orelse
         (Opstr =:= "v.or") orelse
         (Opstr =:= "v.broadcast") orelse
         (Opstr =:= "v.widen")).
@@ -2907,6 +2908,7 @@ xa_air_v_check_inst_typing_vec_a(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, Fn
                 (Opstr =:= "v.mul") orelse
                 (Opstr =:= "v.fma") orelse
                 (Opstr =:= "v.cmpeq") orelse
+                (Opstr =:= "v.cmpgt") orelse
                 (Opstr =:= "v.or")) of
                 true -> E1_2 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_vec_type_p(D0ty))) of
                     true -> Errs;
