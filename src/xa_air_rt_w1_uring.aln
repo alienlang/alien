@@ -44,6 +44,8 @@
      (let* ((fd i64 (sar (val->i64 fd_v) 3))
             (mlen i64 (sar (val->i64 len_v) 3))
             (moff i64 (sar (val->i64 off_v) 3)))
+       ;; statx and mmap see only the low 32 bits of fd, so fd + k * 2^32 would map the file behind fd: EBADF.
+       (if (u> fd 2147483647) (ret (fix-word (shl -9 3))))
        (if (or (<= mlen 0) (< moff 0) (!= (and moff 4095) 0))
          (ret (fix-word (shl -22 3))))
        ;; fstat guard: require regular file and verify offset + len <= st_size to prevent SIGBUS past EOF.
@@ -357,6 +359,8 @@
 (def xa-air-rt-w1u-uring-submit-routine ()
   '(routine "rt_w1u_uring_submit" ((fd i64) (n i64) (bufs_arr i64) (offs_arr i64) (lens_arr i64) (do_sync i64) (is_write i64)) -> (i64)
      (attrs noguard)
+     ;; The s32 SQE fd and the kernel's unsigned int fd keep only 32 bits, so fd + k * 2^32 would alias fd: EBADF.
+     (if (u> fd 2147483647) (ret -9))
      (let ((params ptr (alloca 120)))
        (memset params (trunc i8 0) 120)
        (let* ((req_q i64 (if (< n 8) 8 n))
