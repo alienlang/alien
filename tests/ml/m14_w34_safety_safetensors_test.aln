@@ -13,7 +13,10 @@
 ;;; 2. ext/ml/rt_safetensors.h + lib/exp/ml/safetensors.aln: the pure-Alien writer builds valid and deliberately
 ;;;    malformed files and the C loader (rt_st_open_single_into) must accept exactly the valid ones, with the exact
 ;;;    dtype, shape and offsets, and reject bad dtypes, shape/offset mismatches, gaps, overlaps, overflow, truncated or
-;;;    trailing JSON, bad UTF-8 and confinement violations (plain and ASan+UBSan builds).
+;;;    trailing JSON, bad UTF-8 and confinement violations (plain and ASan+UBSan builds). st-encode-raw returns Err,
+;;;    never a raise or an image the loader refuses, for every refused entry set (uint64_t shape prefix overflow before
+;;;    a 0 dim, more than 1048576 tensors, malformed entries, images over the 64 MiB string cap), and st-encoded-size
+;;;    predicts every image length exactly, up to an image of exactly 64 MiB.
 ;;; 3. tests/ml/fuzz/*.c: every harness and the mock driver compile with strict C11, and each fuzzer runs a
 ;;;    deterministic seeded smoke pass under ASan+UBSan through an embedded libFuzzer-compatible driver (no libFuzzer
 ;;;    runtime needed). The IPC harness also drives a SAFETENSORS_* script (save, reopen, info, list, and a shape
@@ -174,6 +177,8 @@
                                        (s/repeat "a" 12)))
           (cons "trailing_data" (st/st-frame (cat "{" w4 "}") (s/repeat "a" 8)))
           (cons "numel_overflow" (st/st-frame (cat "{" (tj "w" "F32" "[4294967296,4294967296,16]" "[0,4]") "}") "aaaa"))
+          (cons "prefix_overflow_zero"
+                (st/st-frame (cat "{" (tj "z" "F32" "[4294967296,4294967296,0]" "[0,0]") "}") ""))
           (cons "dim_u64_overflow" (st/st-frame (cat "{" (tj "w" "U8" "[18446744073709551617]" "[0,1]") "}") "a"))
           (cons "beyond_data" (st/st-frame (cat "{" (tj "w" "U8" "[1000]" "[0,1000]") "}") "aaaa"))
           (cons "reversed_offsets" (st/st-frame (cat "{" (tj "w" "F32" "[1]" "[4,0]") "}") "aaaa"))
@@ -214,7 +219,19 @@
         (cons "encoded_edges"
               (cons (str (cdr (st/st-encode-raw (list (list "r8" "U8" (list 1 1 1 1 1 1 1 1) "a")
                                                       (list (s/repeat "n" 4096) "U8" (list 2) "bc")))))
-                    (cat "r8:U8:1x1x1x1x1x1x1x1:0:1 " (s/repeat "n" 4096) ":U8:2:1:3")))))
+                    (cat "r8:U8:1x1x1x1x1x1x1x1:0:1 " (s/repeat "n" 4096) ":U8:2:1:3")))
+        (cons "encoded_zero_dims"
+              (cons (str (cdr (st/st-encode-raw (list (list "a" "F32" (list 0 4294967296 4294967296) "")
+                                                      (list "b" "F32" (list 4294967296 0 4294967296) "")
+                                                      (list "c" "U8" (list 288230376151711744 8 0) "")))))
+                    (cat "a:F32:0x4294967296x4294967296:0:0 b:F32:4294967296x0x4294967296:0:0 "
+                         "c:U8:288230376151711744x8x0:0:0")))
+        (cons "encoded_escapes" (cons (str (cdr (st/st-encode-raw (list (list (esc-name) "U8" (list 3) "xyz")))))
+                                      (cat (esc-name) ":U8:3:0:3")))))
+
+;; A name with every JSON escape class the writer emits (quote, backslash, control bytes) plus DEL and UTF-8.
+(def- esc-name () -> str
+  (cat "q\"" (bytes-byte 1) "\\" (bytes-byte 31) (bytes-byte 127) "e" (bytes-byte 195) (bytes-byte 169)))
 
 ;; Entry sets the native loader refuses: st-encode-raw must return Err, never a malformed image (R87).
 (def- bad-encodes () -> (list any)
@@ -228,11 +245,108 @@
         (list (list (cat "w" (bytes-byte 255)) "U8" (list 1) "a"))
         (list (list (s/repeat "n" 4097) "U8" (list 1) "a"))
         (list (list "w" "U8" (list "1") "a"))
-        (list (list "w" "U8" (list 1.0) "a"))))
+        (list (list "w" "U8" (list 1.0) "a"))
+        (list (list "z" "F32" (list 4294967296 4294967296 0) ""))
+        (list (list "z" "U8" (list 576460752303423488 32 0) ""))
+        (list (list "w" 123 (list 1) "a"))
+        (list 42)))
 
 ;; True when st-encode-raw returns Err for every entry set.
 (def- all-err ((sets (list any))) -> bool
   (or (null sets) (and (eq (car (st/st-encode-raw (car sets))) 'err) (all-err (cdr sets)))))
+
+;; Entry sets st-encode-raw must refuse, each with (a substring of) the reason it reports (R89).
+(def- reason-encodes () -> (list any)
+  (list (cons (list (list "z" "F32" (list 4294967296 4294967296 0) "")) "entry 0: shape element count or byte size")
+        (cons (list (list "z" "F32" (list 10000000000 10000000000 0) "")) "overflows uint64")
+        (cons (list (list "z" "U8" (list 576460752303423488 32 0) "")) "overflows uint64")
+        (cons (list (list "w" "F64" (list 576460752303423488 16) "")) "overflows uint64")
+        (cons (list (list "w" 123 (list 1) "a")) "entry 0: unknown dtype")
+        (cons (list (list "w" nil (list 1) "a")) "entry 0: unknown dtype")
+        (cons (list 42) "entry 0: not a (name dtype shape raw-bytes) list")
+        (cons (list (list "w" "U8" (list 1) "a") (list "v" "U8" (list 1))) "entry 1: not a (name")
+        (cons (list (list "w" "U8" (list 1) "a" "extra")) "entry 0: not a (name")
+        (cons (list (cons "w" "U8")) "entry 0: not a (name")
+        (cons (list (list 7 "U8" (list 1) "a")) "entry 0: name must be")
+        (cons (list (list "w" "U8" (list 1) 5)) "entry 0: raw bytes must be a string")
+        (cons (list (list "w" "U8" 5 "a")) "entry 0: shape must be")
+        (cons (cons (list "w" "U8" (list 1) "a") 5) "entries must be a proper list")
+        (cons (copies (list "w" "U8" (list 1) "a") 1048577 nil) "more than 1048576 tensors")
+        (cons (copies (list "w" "U8" (list 1) "a") 1048576 nil) "entry 1: name must be")
+        (cons (long-names 0 20000 4000 "n" nil) "the image needs 81020040 bytes, over the 67108864-byte string cap")
+        (cons (long-names 0 2800 4096 (bytes-byte 1) nil) "the image needs 68899640 bytes")
+        (cons (two-payloads (s/repeat "x" 41943040)) "the image needs 83886264 bytes")))
+
+;; Two 40 MiB U8 tensors sharing payload p: an image over the 64 MiB string cap made of payload bytes.
+(def- two-payloads ((p str)) -> (list any)
+  (list (list "a" "U8" (list (len p)) p) (list "b" "U8" (list (len p)) p)))
+
+;; n copies of e (a long list built without walking it).
+(def- copies ((e any) (n i64) (acc (list any))) -> (list any)
+  (if (fx<= n 0) acc (copies e (fx- n 1) (cons e acc))))
+
+;; Entries i..n-1 of shape [0] named by a 4-letter prefix (unique for n <= 456976) padded with fill to w bytes.
+(def- long-names ((i i64) (n i64) (w i64) (fill str) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    acc
+    (let ((pre (cat (bytes-byte (fx+ 97 (fxmod i 26))) (bytes-byte (fx+ 97 (fxmod (fx/ i 26) 26)))
+                    (bytes-byte (fx+ 97 (fxmod (fx/ i 676) 26))) (bytes-byte (fx+ 97 (fx/ i 17576))))))
+      (long-names (fx+ i 1) n w fill (cons (list (cat pre (s/repeat fill (fx- w 4))) "U8" (list 0) "") acc)))))
+
+;; Number of entry sets whose st-encode-raw result is not an Err carrying the expected reason.
+(def- reason-misses ((xs (list any)) (acc i64)) -> i64 !io
+  (if (null xs)
+    acc
+    (let* ((want (str (cdr (car xs))))
+           (r (st/st-encode-raw (car (car xs))))
+           (ok (and (eq (car r) 'err) (s/contains (str (cdr r)) want))))
+      (if ok nil (print (cat "  expected Err containing \"" want "\", got " (str (car r)) " "
+                             (if (eq (car r) 'err) (str (cdr r)) (cat (str (len (str (cdr r)))) " B")))))
+      (reason-misses (cdr xs) (if ok acc (fx+ acc 1))))))
+
+;; Valid entry sets whose image lengths cover every padding residue, escapes, multi-digit dims and offsets.
+(def- size-sets () -> (list any)
+  (list (valid-entries) nil (list (list "" "U8" nil "a")) (list (list (esc-name) "I16" (list 0 123456789 42) ""))
+        (list (list "r8" "U8" (list 1 1 1 1 1 1 1 1) "a") (list (s/repeat "\\" 4096) "U8" (list 2) "bc"))
+        (pad-set 1 nil) (pad-set 2 nil) (pad-set 3 nil) (pad-set 4 nil) (pad-set 5 nil) (pad-set 6 nil) (pad-set 7 nil)
+        (pad-set 8 nil) (span-set 0 300 nil)))
+
+;; One BF16 entry with a k-byte name (k = 1..8 walks the header length through every residue mod 8).
+(def- pad-set ((k i64) (acc (list any))) -> (list any)
+  (cons (list (s/repeat "p" k) "BF16" (list k) (s/repeat "v" (fx* 2 k))) acc))
+
+;; Entries i..n-1 named by their index with payloads of i mod 37 bytes (offsets of 1 to 5 digits).
+(def- span-set ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    (reverse acc)
+    (span-set (fx+ i 1) n (cons (list (str i) "U8" (list (fxmod i 37)) (s/repeat "d" (fxmod i 37))) acc))))
+
+;; Number of valid sets whose st-encoded-size differs from the length of the image st-encode-raw builds.
+(def- size-misses ((xs (list any)) (acc i64)) -> i64 !io
+  (if (null xs)
+    acc
+    (let* ((sz (st/st-encoded-size (car xs))) (enc (st/st-encode-raw (car xs)))
+           (ok (and (eq (car sz) 'ok) (eq (car enc) 'ok) (= (cdr sz) (len (str (cdr enc)))))))
+      (if ok nil (print (cat "  st-encoded-size " (str (cdr sz)) " vs image " (str (car enc)) " "
+                             (if (eq (car enc) 'ok) (str (len (str (cdr enc)))) (str (cdr enc))))))
+      (size-misses (cdr xs) (if ok acc (fx+ acc 1))))))
+
+;; Escape-heavy members followed by one n-byte U8 payload: the image length moves 1:1 with n while n keeps 8 digits.
+(def- cap-entries ((n i64)) -> (list any)
+  (list (list (esc-name) "U8" (list 0 123456789) "") (list "big" "U8" (list n) (s/repeat "x" n))))
+
+;; The 64 MiB cap is exact: calibrated on a 10 MB image, an image of exactly 67108864 bytes encodes (and its size
+;; is predicted) while one byte more is an Err that reports 67108865 bytes, never a String length limit raise.
+(def- cap-boundary () -> bool
+  (let* ((l0 (len (str (cdr (st/st-encode-raw (cap-entries 10000000))))))
+         (n (fx+ 10000000 (fx- 67108864 l0)))
+         (at-cap (st/st-encode-raw (cap-entries n)))
+         (ok-at (and (eq (car at-cap) 'ok) (fx= (len (str (cdr at-cap))) 67108864)))
+         (over-set (cap-entries (fx+ n 1)))
+         (over (st/st-encode-raw over-set))
+         (sz-over (st/st-encoded-size over-set)))
+    (and ok-at (eq (car over) 'err) (s/contains (str (cdr over)) "needs 67108865 bytes")
+         (eq (car sz-over) 'ok) (= (cdr sz-over) 67108865))))
 
 ;; Pure checks of the Alien writer: dtype sizes, shape specs, token encoding, framing and alignment.
 (def- pure-checks () -> i64 !io
@@ -250,6 +364,11 @@
                  (verdict (eq (car bad) 'err) "st-encode-raw rejects a payload that does not match dtype x shape")
                  (verdict (all-err (bad-encodes))
                           "st-encode-raw rejects wrapped/negative shapes, rank 9, non-integer dims and loader-refused names")
+                 (verdict (fx= (reason-misses (reason-encodes) 0) 0)
+                          (cat "st-encode-raw returns the reason for uint64 prefix overflow before a 0 dim, malformed "
+                               "entries, more than 1048576 tensors and images over the 64 MiB string cap"))
+                 (verdict (fx= (size-misses (size-sets) 0) 0) "st-encoded-size predicts every image length exactly")
+                 (verdict (cap-boundary) "st-encode-raw builds an image of exactly 64 MiB and refuses one byte more")
                  (verdict (and (eq (car enc) 'ok) (fx= (fxmod (fx+ 8 hlen) 8) 0) (fx= (len img) (fx+ 8 (fx+ hlen 43)))
                                (s/starts-with (sub img 8 (len img)) "{\"__metadata__\":{\"format\":\"pt\"}"))
                           "st-encode-raw frames an 8-byte aligned image"))
