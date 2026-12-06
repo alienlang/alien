@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 203 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 206 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -709,6 +709,8 @@ pub fn xa_air_l_cmod_caps_mask(dcaps: Val, mask: Val) -> Val {
 pub fn xa_air_l_cmod_struct_ret_guard_nonopt(pt: Val, cmod: Val) -> Val {
     if (!stringp(pt)) {
         None
+    } else if al_truthy(&(xa_sym_lit_p(pt))) {
+        vec![sym("symlit"), xa_sym_lit_name(pt)]
     } else if (pt == "pvec") {
         vec![sym("pvec")]
     } else if (pt == "future") {
@@ -822,6 +824,33 @@ pub fn xa_air_l_cmod_struct_ret_guard(pt: Val, cmod: Val) -> Val {
     }
 }
 
+/// Return type a definition's runtime return guard checks. An unannotated definition's type is only inferred, and
+/// the checker infers a singleton symbol type (or a closed union of them) for a body returning symbol literals; its
+/// guard widens to plain `sym` (`(? sym)` when nullable), the guard such a body got before Wave-T12, so a tail call
+/// to a differently typed callee keeps its constant-space `rt_tail_guard` form. A declared return keeps its exact type.
+pub fn xa_air_l_cmod_guard_ret_type(fname: Val, rtype: Val, cmod: Val) -> Val {
+    if (!(xa_cmod_declared_retcnt(fname, cmod)).is_none()) {
+        rtype
+    } else if al_truthy(&(xa_sym_lit_p(rtype))) {
+        "sym"
+    } else if (al_truthy(&(xa_air_l_ty_or_p(rtype))) ||
+        al_truthy(&(xa_air_l_ty_opt_p(rtype))) ||
+        (stringp(rtype) &&
+            (rtype.len() >= 5) &&
+            ((&rtype[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "opt:"))) {
+        let fl = xa_air_l_ty_flatten(rtype);
+        if (!al_truthy(&(xa_sym_all_lit_p(tail(fl))))) {
+            rtype
+        } else if al_truthy(&(head(fl))) {
+            "opt:sym"
+        } else {
+            "sym"
+        }
+    } else {
+        rtype
+    }
+}
+
 /// Convert one compiled-module (`cmod`) function record into an AIR-lowerable def record with struct/ADT
 /// guards, tracing, and caps.
 pub fn xa_air_l_cmod_build_def(fname: Val, frec: Val, cmod: Val, ftypes: Val, fncaps: Val, tfn: Val) -> Val {
@@ -835,7 +864,7 @@ pub fn xa_air_l_cmod_build_def(fname: Val, frec: Val, cmod: Val, ftypes: Val, fn
         let obody1 = (if body0.is_none() { vec![None] } else { body0 });
         let fthit = (if ftypes.is_none() { None } else { xa_sb_get(fname, ftypes) });
         let ptypes = (if fthit.is_none() { None } else { head(tail(fthit)) });
-        let rtype = (if fthit.is_none() { 0 } else { tail(tail(fthit)) });
+        let rtype = (if fthit.is_none() { 0 } else { xa_air_l_cmod_guard_ret_type(fname, tail(tail(fthit)), cmod) });
         let sguard = xa_air_l_cmod_struct_ret_guard(rtype, cmod);
         let symret = if sguard.is_none() {
             xa_air_l_cmod_struct_guard_expr(sym("__air_ret"), rtype, cmod)
@@ -1563,6 +1592,32 @@ pub fn xa_air_l_cw_ret_kind(nm: Val, ctx: Val) -> Val {
     xa_air_l_cw_ret_kind_rk(xa_sb_get_val(nm, ctx[1]), xa_sb_get_val(nm, ctx[4]))
 }
 
+/// Kind of a call's result when its callee checks return guard descriptor `d`: a singleton symbol guard, or a union
+/// of them, proves `symbol`. `xa-air-l-cw-desc-kind` keeps both unknown, so no such guard is ever proven redundant
+/// from a plain `symbol` body kind.
+pub fn xa_air_l_cw_ret_desc_kind(d: Val) -> Val {
+    if al_truthy(&(xa_air_l_gk_symlit_p(d))) {
+        "symbol"
+    } else if (al_truthy(&(xa_air_l_gk_or_p(d))) && al_truthy(&(xa_air_l_cw_all_symlit_p(tail(d))))) {
+        "symbol"
+    } else {
+        xa_air_l_cw_desc_kind(d)
+    }
+}
+
+/// True when every member of a non-empty union guard member list is a singleton symbol descriptor.
+pub fn xa_air_l_cw_all_symlit_p(ms: Val) -> Val {
+    if (!pairp(ms)) {
+        None
+    } else if (!al_truthy(&(xa_air_l_gk_symlit_p(head(ms))))) {
+        None
+    } else if tail(ms).is_none() {
+        true
+    } else {
+        xa_air_l_cw_all_symlit_p(tail(ms))
+    }
+}
+
 /// xa-air-l-cw-ret-kind for a callee whose signature `sig` and `ret-kinds` entry `rk` (nil when absent) the call site
 /// already read. Signatures are lists and inferred kinds are never nil, so each read decides membership too.
 pub fn xa_air_l_cw_ret_kind_rk(sig: Val, rk: Val) -> Val {
@@ -1577,7 +1632,7 @@ pub fn xa_air_l_cw_ret_kind_rk(sig: Val, rk: Val) -> Val {
         } else if stringp(head(rg)) {
             head(rg)
         } else {
-            xa_air_l_cw_desc_kind(head(rg))
+            xa_air_l_cw_ret_desc_kind(head(rg))
         }
     } else if rk.is_none() {
         sym("none")
