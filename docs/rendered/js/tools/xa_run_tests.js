@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 170 fns, 0 structs | 90 effectful]
+// [Alien pure view (js) | 172 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2702,17 +2702,10 @@ function xrtToolShardFiles(repoRoot) {
   }
 }
 
-/** Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln). */
-/** @caps !fs-ro */
-function xrtFmtCheckFiles(repoRoot) {
-  const srcFs = xrtListMatchingFiles(repoRoot, "src", "xa_", ".aln", "xa_compiler_all.aln");
-  const toolFs = xrtListMatchingFiles(repoRoot, "tools", "xa_", ".aln", null);
-  const toolShardFs = xrtToolShardFiles(repoRoot);
-  const libFs = xrtListMatchingFiles(repoRoot, "lib", "", ".aln", null);
-  const expFs = xrtListMatchingFiles(repoRoot, "lib/exp", "", ".aln", null);
-  const mlFs = xrtListMatchingFiles(repoRoot, "lib/exp/ml", "", ".aln", null);
-  const exFs = xrtListMatchingFiles(repoRoot, "examples", "", ".aln", null);
-  const benchFs = [
+/** Static benchmark source paths checked by alien-fmt --check. */
+// local
+function xrtFmtCheckBenchFiles() {
+  return [
     "bench/mini_alien.aln",
     "bench/workload_eval.aln",
     "bench/f64_bench_run.aln",
@@ -2787,8 +2780,12 @@ function xrtFmtCheckFiles(repoRoot) {
     "bench/datalog/datalog_alien.aln",
     "bench/datalog/run.aln"
   ];
-  const scriptFs = xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", null);
-  const testFs = [
+}
+
+/** Static test source paths checked by alien-fmt --check. */
+// local
+function xrtFmtCheckTestFiles() {
+  return [
     "tests/tooling_harness_check.aln",
     "tests/t2_cli_flags.aln",
     "tests/act2_oom_check.aln",
@@ -3027,6 +3024,21 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_datalog_test.aln",
     "tests/exp_datalog_hostile_test.aln"
   ];
+}
+
+/** Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln). */
+/** @caps !fs-ro */
+function xrtFmtCheckFiles(repoRoot) {
+  const srcFs = xrtListMatchingFiles(repoRoot, "src", "xa_", ".aln", "xa_compiler_all.aln");
+  const toolFs = xrtListMatchingFiles(repoRoot, "tools", "xa_", ".aln", null);
+  const toolShardFs = xrtToolShardFiles(repoRoot);
+  const libFs = xrtListMatchingFiles(repoRoot, "lib", "", ".aln", null);
+  const expFs = xrtListMatchingFiles(repoRoot, "lib/exp", "", ".aln", null);
+  const mlFs = xrtListMatchingFiles(repoRoot, "lib/exp/ml", "", ".aln", null);
+  const exFs = xrtListMatchingFiles(repoRoot, "examples", "", ".aln", null);
+  const benchFs = xrtFmtCheckBenchFiles();
+  const scriptFs = xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", null);
+  const testFs = xrtFmtCheckTestFiles();
   return append(
     srcFs,
     append(

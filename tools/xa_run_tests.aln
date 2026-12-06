@@ -1728,16 +1728,9 @@
       nil
       (xrt-tool-shard-files-loop repo-root tools-abs (s/sort-strings (sys-readdir tools-abs)) nil))))
 
-;; Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
-(def xrt-fmt-check-files (repo-root) !fs-ro
-  (let* ((src-fs (xrt-list-matching-files repo-root "src" "xa_" ".aln" "xa_compiler_all.aln"))
-         (tool-fs (xrt-list-matching-files repo-root "tools" "xa_" ".aln" nil))
-         (tool-shard-fs (xrt-tool-shard-files repo-root))
-         (lib-fs (xrt-list-matching-files repo-root "lib" "" ".aln" nil))
-         (exp-fs (xrt-list-matching-files repo-root "lib/exp" "" ".aln" nil))
-         (ml-fs (xrt-list-matching-files repo-root "lib/exp/ml" "" ".aln" nil))
-         (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
-         (bench-fs (list "bench/mini_alien.aln" "bench/workload_eval.aln"
+;; Static benchmark source paths checked by alien-fmt --check.
+(def- xrt-fmt-check-bench-files ()
+  (list "bench/mini_alien.aln" "bench/workload_eval.aln"
                          "bench/f64_bench_run.aln" "bench/hmac_bench_run.aln"
                          "bench/run_bench.aln"
                          "bench/verify/verif_targets.aln"
@@ -1778,8 +1771,10 @@
                          "bench/html5/alien_arm.aln" "bench/html5/run.aln"
                          "bench/jsonschema/run.aln" "bench/jsonschema/alien_arm.aln" "bench/jsonschema/fixtures.aln"
                          "bench/datalog/fixtures.aln" "bench/datalog/datalog_alien.aln" "bench/datalog/run.aln"))
-         (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
-         (test-fs (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
+
+;; Static test source paths checked by alien-fmt --check.
+(def- xrt-fmt-check-test-files ()
+  (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln" "tests/dwarf_debuginfo_test.aln"
                         "tests/run_alien_s_selftest.aln" "tests/run_alien_s_num_selftest.aln"
                         "tests/run_alien_s_s2_mmio_test.aln" "tests/alien_s_s2_mmio_test.aln"
@@ -1870,7 +1865,20 @@
                         "tests/exp_html5_test.aln" "tests/exp_html5_hostile_test.aln" "tests/exp_html5_regress_test.aln"
                         "tests/exp_jsonschema_test.aln" "tests/exp_jsonschema_hostile_test.aln"
                         "tests/exp_jsonschema_regress_test.aln"
-                        "tests/exp_datalog_test.aln" "tests/exp_datalog_hostile_test.aln")))
+                        "tests/exp_datalog_test.aln" "tests/exp_datalog_hostile_test.aln"))
+
+;; Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
+(def xrt-fmt-check-files (repo-root) !fs-ro
+  (let* ((src-fs (xrt-list-matching-files repo-root "src" "xa_" ".aln" "xa_compiler_all.aln"))
+         (tool-fs (xrt-list-matching-files repo-root "tools" "xa_" ".aln" nil))
+         (tool-shard-fs (xrt-tool-shard-files repo-root))
+         (lib-fs (xrt-list-matching-files repo-root "lib" "" ".aln" nil))
+         (exp-fs (xrt-list-matching-files repo-root "lib/exp" "" ".aln" nil))
+         (ml-fs (xrt-list-matching-files repo-root "lib/exp/ml" "" ".aln" nil))
+         (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
+         (bench-fs (xrt-fmt-check-bench-files))
+         (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
+         (test-fs (xrt-fmt-check-test-files)))
     (append src-fs
       (append tool-fs
         (append tool-shard-fs
