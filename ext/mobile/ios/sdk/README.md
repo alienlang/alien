@@ -1,4 +1,4 @@
-# Alien-Mobile UIKit SDK App
+# AlienTouch UIKit SDK App
 
 This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKit widgets. It loads `pulse_feed.ambc` from the app bundle by default, falls back to `counter.ambc`, or registers `alien_mobile_aot_vtable` when the target defines `ALIEN_MOBILE_EMBED_AOT`.
 

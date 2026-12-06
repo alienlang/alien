@@ -3,7 +3,7 @@
 **Status:** Approved v2.14 (Contract v1.0, unanimously converged across 3 independent adversarial reviews: 0 Critical, 0 High, 0 Medium)  
 **Owner:** Unified UI Architecture (`docs/ALIEN-UI-DESIGN.md`, `examples/alienpic/`, cross-platform integration)  
 **Companion Specifications:**
-- [`docs/EXP-MOBILE.md`](./EXP-MOBILE.md) (Alien-Mobile Wave 1–2 frozen wire contracts)
+- [`docs/EXP-MOBILE.md`](./EXP-MOBILE.md) (AlienTouch Wave 1–2 frozen wire contracts)
 - `docs/EXP-MOBILE-WAVE3.md` (Wave 3 widgets, platform services, direct ARM64 AOT; companion draft)
 - [`docs/ALIEN-WEB-DESIGN.md`](./ALIEN-WEB-DESIGN.md) (AlienWeb pure-Alien HTTP/SSR/RPC/live-views server)
 - [`docs/MULTI-TARGET.md`](./MULTI-TARGET.md) (Multi-target `wasm32-web` compilation)
@@ -13,7 +13,7 @@
 ## 1. Executive Summary & Three-Engine Lane Split
 
 Alien has two complementary UI/Web subsystems:
-1. **Alien-Mobile (`lib/exp/mobile/`, `ext/mobile/`)**: a deterministic, freestanding C11 UI engine (`am_vm`, `am_layout`, `am_reconcile`, `am_codec`, `am_runtime`, `am_reload`) plus AOT C11 and direct ARM64 backends driving real native **UIKit** (iOS) and **Android Views** over frozen binary wire protocols (`AMBC v1`, `AMBP v1`, `AMEV v1`, `AMEF v1`, `AMMQ/AMMR v1`, `AMST v1`).
+1. **AlienTouch (`lib/exp/mobile/`, `ext/mobile/`)**: a deterministic, freestanding C11 UI engine (`am_vm`, `am_layout`, `am_reconcile`, `am_codec`, `am_runtime`, `am_reload`) plus AOT C11 and direct ARM64 backends driving real native **UIKit** (iOS) and **Android Views** over frozen binary wire protocols (`AMBC v1`, `AMBP v1`, `AMEV v1`, `AMEF v1`, `AMMQ/AMMR v1`, `AMST v1`).
 2. **AlienWeb (`lib/exp/web/`)**: a pure-Alien HTTP/1.1 + TLS 1.3 + `ALNR v1` RPC + SSR HTML + `exp.web.live` server with strict CSP/CSRF/cookie hardening and `--target wasm32-web` typed browser RPC clients (see `docs/ALIEN-WEB-DESIGN.md` for server benchmarks).
 
 ### 1.1 Reproducible Measured Baselines vs. v1 Release Budgets
