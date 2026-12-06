@@ -709,44 +709,48 @@ def xa_air_rt_w2s_guard_part_03():
             sym("->"),
             None,
             [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("call-void"), "rt_restore_heap_regs"],
             [
                 sym("let"),
-                [[sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]],
+                [[sym("av"), sym("i64"), [sym("ptr->i64"), sym("argv")]]],
+                [sym("call-void"), "rt_restore_heap_regs"],
                 [
-                    sym("if"),
-                    [sym("=="), sym("sb"), 0],
-                    [sym("tailcall"), "rt_w2s_error_uncaught", sym("argc"), sym("argv")]
-                ],
-                [
-                    sym("if"),
-                    [sym("<="), sym("argc"), 0],
-                    [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_error"]]
-                ],
-                [
-                    sym("if"),
-                    [sym(">"), sym("argc"), 1],
-                    [sym("tailcall"), "rt_w2s_error_join_fatal", sym("argc"), sym("argv")]
-                ],
-                [
-                    sym("let*"),
-                    [
-                        [sym("msg"), sym("val"), [sym("load"), sym("val"), sym("argv"), 0]],
-                        [sym("tg"), sym("i64"), [sym("and"), [sym("val->i64"), sym("msg")], 7]]
-                    ],
-                    [sym("if"), [sym("=="), sym("tg"), 2], [sym("tailcall"), "rt_fatal_str", sym("msg")]],
+                    sym("let"),
+                    [[sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]],
                     [
                         sym("if"),
-                        [
-                            sym("and"),
-                            [sym("=="), sym("sb"), 2],
-                            [sym("!="), sym("tg"), 0],
-                            [sym("!="), sym("tg"), 3],
-                            [sym("!="), sym("tg"), 7]
-                        ],
-                        [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_sb_err"]]
+                        [sym("=="), sym("sb"), 0],
+                        [sym("tailcall"), "rt_w2s_error_uncaught", sym("argc"), [sym("i64->ptr"), sym("av")]]
                     ],
-                    [sym("tailcall"), "rt_w2s_error_format", sym("msg")]
+                    [
+                        sym("if"),
+                        [sym("<="), sym("argc"), 0],
+                        [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_error"]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym(">"), sym("argc"), 1],
+                        [sym("tailcall"), "rt_w2s_error_join_fatal", sym("argc"), [sym("i64->ptr"), sym("av")]]
+                    ],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("msg"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("av")], 0]],
+                            [sym("tg"), sym("i64"), [sym("and"), [sym("val->i64"), sym("msg")], 7]]
+                        ],
+                        [sym("if"), [sym("=="), sym("tg"), 2], [sym("tailcall"), "rt_fatal_str", sym("msg")]],
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym("=="), sym("sb"), 2],
+                                [sym("!="), sym("tg"), 0],
+                                [sym("!="), sym("tg"), 3],
+                                [sym("!="), sym("tg"), 7]
+                            ],
+                            [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_sb_err"]]
+                        ],
+                        [sym("tailcall"), "rt_w2s_error_format", sym("msg")]
+                    ]
                 ]
             ]
         ],
