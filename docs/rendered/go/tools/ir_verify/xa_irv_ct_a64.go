@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 69 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 70 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -618,13 +618,28 @@ func xcaStepBits(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 	return c, xcaWz(st, nth(1, ins), r, xcbFresh(idx)), 0, nil
 }
 
+// Record block-local fixnum*k (0..8) multiply tag so smulh+mul+cmp-r-asr63 proves no signed 64-bit overflow.
+func xcaMulFixTag(st any, rn int64, a any, rm int64, b any) any {
+	vn := func() any { if (rn == 31) { return nil }; return xcbVn(st, rn) }()
+	vm := func() any { if (rm == 31) { return nil }; return xcbVn(st, rm) }()
+	if ((!(vn == nil)) && alTruthy(xctFixMulNoOvfP(a, b))) {
+		return []any{vn, xctKo(b)}
+	} else if ((!(vm == nil)) && alTruthy(xctFixMulNoOvfP(b, a))) {
+		return []any{vm, xctKo(a)}
+	} else {
+		return nil
+	}
+}
+
 // Multiply, multiply-add/sub, high multiplies (constant time on AArch64), divisions (a sink on secrets), variable
 // shifts and rotates (a secret count is a sink, matching the x86-64 cl rule) and CRC32C (data flow).
 func xcaStepMul(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 	op := alHead(ins)
 	d := nth(1, ins)
-	a := xcaRz(st, nth(2, ins))
-	b := xcaRz(st, nth(3, ins))
+	rn := nth(2, ins)
+	rm := nth(3, ins)
+	a := xcaRz(st, rn)
+	b := xcaRz(st, rm)
 	acc := func() any { if (alEq(op, alSym("madd")) || alEq(op, alSym("msub"))) { return xcaRz(st, nth(4, ins)) }; return nil }()
 	div := (alEq(op, alSym("sdiv")) || alEq(op, alSym("udiv")))
 	vsh := (alEq(op, alSym("lslv")) ||
@@ -641,9 +656,16 @@ func xcaStepMul(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 			return c
 		}
 	}()
+	ftag := func() any { if (alEq(op, alSym("mul")) || alEq(op, alSym("smulh"))) { return xcaMulFixTag(st, rn, a, rm, b) }; return nil }()
 	r := func() any {
 		if alEq(op, alSym("mul")) {
-			return xctMul(a, b)
+			if (alTruthy(xctKnownP(b)) && (xctKo(b) == 8)) {
+				return xctShlK(a, 3)
+			} else if (alTruthy(xctKnownP(a)) && (xctKo(a) == 8)) {
+				return xctShlK(b, 3)
+			} else {
+				return xctMul(a, b)
+			}
 		} else if alEq(op, alSym("madd")) {
 			return xctAddsub(acc, xctMul(a, b), nil)
 		} else if alEq(op, alSym("msub")) {
@@ -660,7 +682,21 @@ func xcaStepMul(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 			return xctData([]any{a, b})
 		}
 	}()
-	return c1, xcaWz(st, d, r, xcbFresh(idx)), 0, nil
+	nvn := xcbFresh(idx)
+	st1 := xcaWz(st, d, r, nvn)
+	st2 := func() any {
+		if ((!(ftag == nil)) && (!(d == 31))) {
+			return []any{
+				alAt(st1, 0),
+				alAt(st1, 1),
+				alAt(st1, 2),
+				alPut(alAt(st1, 3), alCat(func() any { if alEq(op, alSym("smulh")) { return "mh" }; return "ml" }(), alStr(nvn)), ftag),
+			}
+		} else {
+			return st1
+		}
+	}()
+	return c1, st2, 0, nil
 }
 
 // A variable shift whose count is a known constant k.
@@ -750,11 +786,19 @@ func xcaStepCmp(c XaiCfgMap, st any, ins any, idx int64) any {
 		(!(vm == nil)) &&
 		(!(va == nil)) &&
 		alEqual(alGet(alAt(st, 3), alCat("h", alStr(vm))), va))
+	mh := func() any { if (alEq(op, alSym("cmp-r-asr63")) && (!(va == nil))) { return alGet(alAt(st, 3), alCat("mh", alStr(va))) }; return nil }()
+	ml := func() any { if (alEq(op, alSym("cmp-r-asr63")) && (!(vm == nil))) { return alGet(alAt(st, 3), alCat("ml", alStr(vm))) }; return nil }()
+	movf := ((!(mh == nil)) && alEqual(mh, ml))
 	same := alOr(
 		sh3,
 		func() any {
-			return (((!alTruthy(immP)) && (!alTruthy(bmP)) && (kind == nil) && (n == nth(2, ins)) && (!(n == 31))) ||
-				((kind == nil) && (!(va == nil)) && alEqual(va, vm)))
+			return alOr(
+				movf,
+				func() any {
+					return (((!alTruthy(immP)) && (!alTruthy(bmP)) && (kind == nil) && (n == nth(2, ins)) && (!(n == 31))) ||
+						((kind == nil) && (!(va == nil)) && alEqual(va, vm)))
+				},
+			)
 		},
 	)
 	fs := alOr(xctS(a), func() any { return xctS(b) })
