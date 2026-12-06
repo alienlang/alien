@@ -210,9 +210,102 @@
                 (equal (up/multipartpart-content-type (car ps)) "application/octet-stream")))
           (_ nil))))))
 
+;; The single part of a one-part parse result, or nil.
+(def- one-part ((r (res/Result (list up/MultipartPart) up/MultipartErr))) -> (? up/MultipartPart)
+  (match r
+    ((res/Ok ps) (if (fx= (len ps) 1) (car ps) nil))
+    (_ nil)))
+
+;; Opus-Rev1 R85: Content-Type and Content-Disposition parameters split at every ';', so a quoted value holding one
+;; (filename="a;b.txt", as browsers send for such a file) was cut mid-string and rejected with 400.
+(def- test-quoted-semicolons () -> bool
+  (let* ((cfg (up/multipart-default-cfg))
+         (pre "--B\r\nContent-Disposition: form-data; ")
+         (post "\r\n\r\nhello\r\n--B--\r\n")
+         (p-fn (one-part (up/multipart-parse cfg "B" (cat pre "name=\"f\"; filename=\"a;b.txt\"" post))))
+         (p-name (one-part (up/multipart-parse cfg "B" (cat pre "name=\"x;y\"" post))))
+         (p-esc (one-part (up/multipart-parse cfg "B" (cat pre "name=\"f\"; filename=\"q\\\";r.txt\"" post))))
+         (p-smug (one-part (up/multipart-parse cfg "B" (cat pre "name=\"f\"; filename=\"x;filename=evil.exe\"" post))))
+         (r-open (up/multipart-parse cfg "B" (cat pre "name=\"f\"; filename=\"a;b.txt" post))))
+    (and
+      (chk "quoted-semicolon-filename"
+        (and (not (null p-fn)) (equal (up/multipartpart-filename p-fn) "ab.txt")
+             (equal (up/multipartpart-data p-fn) "hello")))
+      (chk "quoted-semicolon-name" (and (not (null p-name)) (equal (up/multipartpart-name p-name) "x;y")))
+      (chk "escaped-quote-then-semicolon"
+        (and (not (null p-esc)) (equal (up/multipartpart-filename p-esc) "qr.txt")))
+      (chk "quoted-semicolon-no-param-smuggling"
+        (and (not (null p-smug)) (equal (up/multipartpart-filename p-smug) "xfilename=evil.exe")))
+      (chk "unclosed-quote-still-400"
+        (match r-open ((res/Err e) (fx= (up/multiparterr-status e) 400)) (_ nil)))
+      (chk "boundary-after-quoted-semicolon"
+        (match (up/multipart-extract-boundary "multipart/form-data; note=\"a;b\"; boundary=XyZ")
+          ((res/Ok b) (equal b "XyZ")) (_ nil))))))
+
+;; True iff Content-Type ct is rejected with a 400.
+(def- ct-400 ((ct str)) -> bool
+  (match (up/multipart-extract-boundary ct)
+    ((res/Err e) (fx= (up/multiparterr-status e) 400))
+    (_ nil)))
+
+;; A one-part body whose Content-Disposition header value is disp.
+(def- disp-body ((disp str)) -> str
+  (cat "--B\r\nContent-Disposition: " disp "\r\n\r\nhello\r\n--B--\r\n"))
+
+;; True iff r is a 400 MultipartErr.
+(def- parts-400 ((r (res/Result (list up/MultipartPart) up/MultipartErr))) -> bool
+  (match r ((res/Err e) (fx= (up/multiparterr-status e) 400)) (_ nil)))
+
+;; True iff a body with Content-Disposition disp is rejected with a 400, both in one shot and in 1-byte feeds.
+(def- disp-400 ((disp str)) -> bool
+  (let ((cfg (up/multipart-default-cfg)))
+    (and (parts-400 (up/multipart-parse cfg "B" (disp-body disp)))
+         (parts-400 (stream-parse-step cfg "B" (disp-body disp) 1)))))
+
+;; s repeated n times after acc.
+(def- rep-str ((s str) (n i64) (acc str)) -> str
+  (if (fx= n 0) acc (rep-str s (fx- n 1) (cat acc s))))
+
+;; Opus-Rev1 R87 (R86 HIGH-1): parameters other than boundary, name and filename were skipped unchecked, so an unclosed
+;; or mid-token quote in one swallowed the rest of the header: the parser answered boundary GOOD, or no filename, while
+;; a ';'-splitting proxy saw boundary=EVIL or filename="evil.exe". Every parameter must now be a token name with a
+;; token or quoted-string value, and a quoted-string still open at the end of the header is a 400.
+(def- test-param-smuggling () -> bool
+  (let* ((cfg (up/multipart-default-cfg))
+         (std-disp (cat "form-data; name=\"f\"; note=\"a;b\"; x=\"\"; charset=utf-8; y=\"q\\\"; z\"; "
+                        "filename*=UTF-8''foo%20bar.txt; filename=\"r.txt\""))
+         (long-disp (cat "form-data; name=\"f\"; filename*=UTF-8''" (rep-str "%E6%96%87" 40 "") ".txt"))
+         (p-std (one-part (up/multipart-parse cfg "B" (disp-body std-disp))))
+         (p-long (one-part (up/multipart-parse cfg "B" (disp-body long-disp)))))
+    (and
+      (chk "smuggle-ct-unclosed-quote-hides-boundary"
+        (ct-400 "multipart/form-data; boundary=GOOD; x=\"unclosed; boundary=EVIL"))
+      (chk "smuggle-ct-unclosed-quote-at-end" (ct-400 "multipart/form-data; boundary=GOOD; x=\"unclosed"))
+      (chk "smuggle-ct-mid-token-quote" (ct-400 "multipart/form-data; boundary=GOOD; x=foo\"bar; boundary=EVIL\"baz"))
+      (chk "smuggle-ct-quote-in-name" (ct-400 "multipart/form-data; boundary=GOOD; a\"b=c; boundary=EVIL\"d"))
+      (chk "smuggle-cd-unclosed-quote-hides-name" (disp-400 "form-data; name=\"a\"; x=\"unclosed; name=\"b\""))
+      (chk "smuggle-cd-unclosed-quote-hides-filename"
+        (disp-400 "form-data; name=\"a\"; x=\"unclosed; filename=\"evil.exe\""))
+      (chk "smuggle-cd-mid-token-quote" (disp-400 "form-data; name=\"a\"; x=foo\"bar; filename=\"evil.exe\"baz"))
+      (chk "smuggle-cd-garbage-after-quote" (disp-400 "form-data; name=\"f\"; x=\"1\"garbage; filename=\"ok.txt\""))
+      (chk "ct-unknown-escape-at-end-400" (ct-400 "multipart/form-data; boundary=XyZ; x=\"a\\"))
+      (chk "ct-unknown-empty-value-400" (ct-400 "multipart/form-data; x=; boundary=XyZ"))
+      (chk "ct-unknown-space-in-token-400" (ct-400 "multipart/form-data; x=a b; boundary=XyZ"))
+      (chk "cd-unknown-ctl-in-quotes-400" (disp-400 (cat "form-data; name=\"f\"; x=\"a" (bytes-byte 1) "b\"")))
+      (chk "cd-unknown-no-equals-400" (disp-400 "form-data; name=\"f\"; flag"))
+      (chk "ct-valid-unknown-params-pass"
+        (match (up/multipart-extract-boundary
+                 "multipart/form-data; note=\"a;b\"; x=\"\"; charset=utf-8; boundary=XyZ; y=\"utf-8\";")
+          ((res/Ok b) (equal b "XyZ")) (_ nil)))
+      (chk "cd-valid-unknown-params-pass"
+        (and (not (null p-std)) (equal (up/multipartpart-name p-std) "f")
+             (equal (up/multipartpart-filename p-std) "r.txt") (equal (up/multipartpart-data p-std) "hello")))
+      (chk "cd-rfc8187-token-over-256-bytes-pass"
+        (and (not (null p-long)) (equal (up/multipartpart-name p-long) "f"))))))
+
 ;; Run all exp.web.upload tests.
 (def main () -> i64
   (if (and (test-extract-boundary) (test-sanitize-filename)
-           (test-streaming-parity) (test-limits-and-errors))
+           (test-streaming-parity) (test-limits-and-errors) (test-quoted-semicolons) (test-param-smuggling))
     0
     1))

@@ -2086,20 +2086,16 @@ xae_def_b_cap(xae_b_sys_time_ns, "sys-time-ns", _bangio, sys_time_ns)
 
 xae_def_b_cap(xae_b_sys_readdir, "sys-readdir", _bangfs_ro, sys_readdir, str)
 
-# Builtin handler for sys-exec validating a non-empty string argv list and string stdin before executing.
+# Builtin handler for sys-exec delegating stdin and argv validation to the host runtime so every error message
+# (Expected string, Expected pair, NUL byte, argv over 1048576 entries or 16 MiB) is byte-identical to the compiled
+# backends, which check stdin first; it also walks a long argv once instead of twice.
 # !caps: !exec
 def xae_b_sys_exec(args, genv):
     xae_arity2(args, "sys-exec")
-    argv = head(args)
-    stdin_s = xae_expect_str(head(tail(args)), "sys-exec")
-    if (not pairp(argv)):
-        return xae_raise("sys-exec expects non-empty argv list")
-    else:
-        xae_check_str_list(argv, "sys-exec")
-        return sys_exec(argv, stdin_s)
+    return sys_exec(head(args), head(tail(args)))
 
 # Builtin handler for proc-spawn delegating argv validation to the host runtime so every error message (Expected pair,
-# Expected string, NUL byte, >256 args) is byte-identical to the compiled backends.
+# Expected string, NUL byte, argv over 1048576 entries or 16 MiB) is byte-identical to the compiled backends.
 # !caps: !exec
 def xae_b_proc_spawn(args, genv):
     return proc_spawn(xae_arity1(args, "proc-spawn"))
