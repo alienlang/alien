@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 82 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -323,10 +323,55 @@ pub fn xa_macho_sort_reloc_runs(runs: Val) -> Val {
     }
 }
 
+/// Return true when relocation pairs (r_address . r_word1) are already in non-increasing r_address order.
+pub fn xa_macho_relocs_desc_p(xs: Val, prev_k: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (head(head(xs)) > prev_k) {
+        None
+    } else {
+        xa_macho_relocs_desc_p(tail(xs), head(head(xs)))
+    }
+}
+
+/// Take all leading relocation entries whose r_address equals k, preserving their original relative order.
+pub fn xa_macho_take_eq_relocs(xs: Val, k: Val, acc: Val) -> Val {
+    if ((!xs.is_none()) && (head(head(xs)) == k)) {
+        xa_macho_take_eq_relocs(tail(xs), k, cons(head(xs), acc))
+    } else {
+        cons(reverse(acc), xs)
+    }
+}
+
+/// Split relocation entries into maximal stable descending runs (one linear pass on ascending compiler output).
+pub fn xa_macho_reloc_runs_loop(xs: Val, prev_k: Val, cur_run: Val, runs: Val) -> Val {
+    if xs.is_none() {
+        reverse((if cur_run.is_none() { runs } else { cons(cur_run, runs) }))
+    } else {
+        let k = head(head(xs));
+        let gr = xa_macho_take_eq_relocs(xs, k, None);
+        let grp = head(gr);
+        let rest = tail(gr);
+        if cur_run.is_none() {
+            xa_macho_reloc_runs_loop(rest, k, grp, runs)
+        } else if (k > prev_k) {
+            xa_macho_reloc_runs_loop(rest, k, xa_append_fast(grp, cur_run), runs)
+        } else {
+            xa_macho_reloc_runs_loop(rest, k, grp, cons(cur_run, runs))
+        }
+    }
+}
+
 /// Sort relocation entries (list of (r_address . r_word1)) in descending r_address order,
 /// preserving ADDEND-before-target ordering at identical r_address.
 pub fn xa_macho_sort_relocs_desc(rels: Val) -> Val {
-    xa_macho_sort_reloc_runs(xa_macho_wrap_runs(rels, None))
+    if (rels.is_none() || tail(rels).is_none()) {
+        rels
+    } else if al_truthy(&(xa_macho_relocs_desc_p(tail(rels), head(head(rels))))) {
+        rels
+    } else {
+        xa_macho_sort_reloc_runs(xa_macho_reloc_runs_loop(rels, 0, None, None))
+    }
 }
 
 /// Merge two ascending integer lists, dropping duplicates.
