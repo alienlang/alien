@@ -5,19 +5,26 @@
 ;;; ten later HSTU kernel changes. A test that only defaults to one fails out of the box when it is absent
 ;;; (m12_recsys_perf_c2_test: "rt-start: failed to read READY line: EOF"). CPU tests must take an explicit override
 ;;; (env var or flag) or resolve the daemon through rt/rt-build-daemon, whose cache is keyed by a SHA-256 of every
-;;; ext/ml source, the build mode and the host ISA. GPU and CUDA tests (gpu_*.aln, *_cuda_*.aln) run on a CUDA host
-;;; with a daemon built for it and are out of scope.
+;;; ext/ml source, the build mode and the host ISA. That cache's binary, ext/ml/build/alien-ml-rt, is only verified
+;;; when rt-build-daemon hands it out: seven tests that opened it directly ran a daemon left over from older ext/ml
+;;; sources after any edit (and m12_opt3_bf16_recsys_test failed outright when it was absent), so naming it counts too.
+;;; GPU and CUDA tests (gpu_*.aln, *_cuda_*.aln) run on a CUDA host with a daemon built for it and are out of scope.
 ;;;
 ;;; Run from repo root: build/alien -O1 --lib-dir lib --file tests/ml/m12_rt_daemon_freshness_test.aln --run main
 
 (import exp.str :as s)
 
-;; Quoted daemon paths under build/ that no build step refreshes or verifies.
+;; Quoted daemon paths that no build step refreshes or verifies when a test opens them itself (the
+;; rt-build-daemon cache binaries included: only rt-build-daemon checks them against the sources).
 (def- stale-paths () -> (list str)
   (list (cat (bytes-byte 34) "build/alien_ml_rt" (bytes-byte 34))
         (cat (bytes-byte 34) "./build/alien_ml_rt" (bytes-byte 34))
         (cat (bytes-byte 34) "build/alien-ml-rt" (bytes-byte 34))
-        (cat (bytes-byte 34) "./build/alien-ml-rt" (bytes-byte 34))))
+        (cat (bytes-byte 34) "./build/alien-ml-rt" (bytes-byte 34))
+        (cat (bytes-byte 34) "ext/ml/build/alien-ml-rt" (bytes-byte 34))
+        (cat (bytes-byte 34) "./ext/ml/build/alien-ml-rt" (bytes-byte 34))
+        (cat (bytes-byte 34) "ext/ml/build/alien-ml-rt-asan" (bytes-byte 34))
+        (cat (bytes-byte 34) "./ext/ml/build/alien-ml-rt-asan" (bytes-byte 34))))
 
 ;; True when some needle occurs in line.
 (def- has-any-p ((line str) (needles (list str))) -> bool
@@ -60,7 +67,11 @@
     (check "detects a prebuilt shortcut" (offending-line-p (cat "((sh/exec-p " q "./build/alien_ml_rt" q ") x)")))
     (check "detects a flag default" (offending-line-p (cat "(cli-flag-or argv " q "--rt" q " " q "build/alien_ml_rt" q ")")))
     (check "ignores comment lines" (not (offending-line-p (cat "  ;; default " q "build/alien-ml-rt" q))))
-    (check "ignores the verified cache" (not (offending-line-p (cat q "ext/ml/build/alien-ml-rt" q))))
+    (check "detects the rt-build-daemon cache opened directly" (offending-line-p (cat "(sh/exec-p " q "ext/ml/build/alien-ml-rt" q ")")))
+    (check "detects the ASan cache opened directly" (offending-line-p (cat q "ext/ml/build/alien-ml-rt-asan" q)))
+    (check "detects the ./ ASan cache opened directly"
+           (offending-line-p (cat "(sh/exec-p " q "./ext/ml/build/alien-ml-rt-asan" q ")")))
+    (check "ignores rt-build-daemon itself" (not (offending-line-p (cat "(rt/rt-build-daemon " q "." q " nil)"))))
     (let ((bad (reverse (scan-files "tests/ml" (s/sort-strings (sys-readdir "tests/ml")) nil))))
       (check (cat "CPU ML tests resolve the daemon from an unverified build/ path: " (string-join bad ", ")) (null bad))
       (print "M12_RT_DAEMON_FRESHNESS_OK")
