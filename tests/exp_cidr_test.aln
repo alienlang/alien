@@ -226,7 +226,44 @@
     (check "mapped link-local" (c/ip-is-link-local? (ip "::ffff:169.254.0.1")))
     (check "multicast is not globally reachable unicast" (and (c/ip-is-multicast? (ip "ff0e::1")) (not (c/ip-is-global? (ip "ff0e::1")))))))
 
+;; Exhaustive bare-key case over the closed c/IpClass union (no catch-all arm), grouping into coarse policy buckets.
+(def- ip-class-bucket ((cls c/IpClass)) -> str
+  (case cls
+    ((global protocol-global nat64) "routable")
+    ((private shared site-local) "private")
+    ((loopback) "loopback")
+    ((link-local) "link-local")
+    ((multicast) "multicast")
+    ((unspecified this-network broadcast) "host-special")
+    ((documentation benchmarking discard dummy) "test-only")
+    ((protocol nat64-non-global nat64-local nat64-discovery deprecated-relay
+      reserved teredo six-to-four segment-routing) "special")))
+
+;; Checks that Wave-T12 refined IpWidth, U32Limb, PrefixLen aliases and exhaustive IpClass case hold across families.
+(def- t12-type-tests ((fails (list str))) -> (list str)
+  (let* ((a4 (ip "10.0.0.1"))
+         (a6 (ip "2001:db8::1"))
+         (n4 (net "10.0.0.0/8"))
+         (n6 (net "2001:db8::/32"))
+         ((w4 c/IpWidth) (c/ipaddr-width a4))
+         ((w6 c/IpWidth) (c/ipaddr-width a6))
+         ((limb c/U32Limb) (c/ipaddr-w0 a4))
+         ((p4 c/PrefixLen) (c/cidr-prefix n4))
+         ((p6 c/PrefixLen) (c/cidr-prefix n6)))
+    (->> fails
+      (check "Wave-T12 IpWidth/U32Limb/PrefixLen bindings"
+        (and (fx= w4 32) (fx= w6 128) (fx= limb 167772161) (fx= p4 8) (fx= p6 32)))
+      (check "Wave-T12 exhaustive IpClass case buckets"
+        (and (equal (ip-class-bucket (c/ip-classify (ip "8.8.8.8"))) "routable")
+             (equal (ip-class-bucket (c/ip-classify a4)) "private")
+             (equal (ip-class-bucket (c/ip-classify (ip "::1"))) "loopback")
+             (equal (ip-class-bucket (c/ip-classify (ip "fe80::1"))) "link-local")
+             (equal (ip-class-bucket (c/ip-classify (ip "ff02::1"))) "multicast")
+             (equal (ip-class-bucket (c/ip-classify (ip "0.0.0.0"))) "host-special")
+             (equal (ip-class-bucket (c/ip-classify a6)) "test-only")
+             (equal (ip-class-bucket (c/ip-classify (ip "2001::1"))) "special"))))))
+
 ;; Return a unique success marker or all failing assertion labels to the runner.
 (def main () -> str
-  (let ((failures (->> nil (address-tests) (numeric-tests) (prefix-tests) (trie-tests) (policy-tests))))
+  (let ((failures (->> nil (address-tests) (numeric-tests) (prefix-tests) (trie-tests) (policy-tests) (t12-type-tests))))
     (if (null failures) "ALL_TESTS_PASSED" (string-join (reverse failures) "\n"))))
