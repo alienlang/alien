@@ -34,7 +34,7 @@
           style-with-flex style-with-pad style-with-gap
           style-with-align style-with-justify style-with-align-self
           v-box v-vstack v-hstack v-zstack v-text v-button v-text-field
-          v-image v-scroll-view v-lazy-list v-toggle v-spacer
+          v-image v-scroll-view v-lazy-list v-toggle v-spacer v-native
           vnode-set-i32 vnode-set-str vnode-bind
           vnode-with-props-i32 vnode-with-props-str vnode-with-binds
           vnode-with-children vnode-with-scroll-spec
@@ -467,6 +467,14 @@
                 (style-with-flex style 1 0 -1)
                 style)))
       (make-VNode (p/AM-VIEW-SPACER) key st nil nil nil nil (res/None) (res/None))))
+
+  ;; Construct an AM_VIEW_NATIVE leaf VNode (AM_PROFILE_UI_V1) with mandatory kind and optional config.
+  (def v-native ((key i64) (style Style) (kind str) (config str)) -> VNode
+    (let ((ps (if (= (len config) 0)
+                (list (make-PropStr (p/AM-PROP-NATIVE-KIND) kind))
+                (list (make-PropStr (p/AM-PROP-NATIVE-KIND) kind)
+                      (make-PropStr (p/AM-PROP-NATIVE-CONFIG) config)))))
+      (make-VNode (p/AM-VIEW-NATIVE) key style nil ps nil nil (res/None) (res/None))))
 
   ;; Insert or replace a scalar i32 property in sorted ascending prop-id order.
   (def- upsert-prop-i32 ((ps (list PropI32)) (pid i64) (val i64)) -> (list PropI32)

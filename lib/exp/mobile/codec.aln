@@ -24,7 +24,8 @@
           AmevPacket make-amevpacket amevpacket-p
           amevpacket-flags amevpacket-view-epoch amevpacket-last-applied-frame-seq
           amevpacket-events
-          encode-amev decode-amev
+          encode-amev decode-amev encode-amev-profile decode-amev-profile
+          ascii-id-valid? bytes-have-nul? validate-eff-native-payload
           AmefRecord make-amefrecord amefrecord-p
           amefrecord-effect-id amefrecord-kind amefrecord-payload
           AmefPacket make-amefpacket amefpacket-p
@@ -714,55 +715,133 @@
     (let ((u (u32-bits x)))
       (if (>= u 2147483648) (- u 4294967296) u)))
 
-  ;; True iff AMEV kind k may carry a UTF-8 payload (TEXT_CHANGE, EFFECT_RESULT).
+  ;; True iff AMEV kind k may carry a UTF-8 payload.
   (def- amev-kind-has-str? ((k i64)) -> bool
-    (or (= k (p/AM-EV-TEXT-CHANGE)) (= k (p/AM-EV-EFFECT-RESULT))))
+    (or (= k (p/AM-EV-TEXT-CHANGE))
+      (= k (p/AM-EV-EFFECT-RESULT))
+      (= k (p/AM-EV-DEEP-LINK))
+      (= k (p/AM-EV-NATIVE-EVENT))))
 
-  ;; Validate per-kind AMEV record slots exactly like am_codec.c am_amev_decode,
-  ;; with the same error codes: payloads only on TEXT_CHANGE/EFFECT_RESULT,
-  ;; aux_seq only on SCROLL/VIEWPORT, and for VIEWPORT the scale range, the q4
-  ;; size envelope on every dimension AND inset, measure_env_gen in [1, rollover)
-  ;; and a zero target/handler. Range checks use the signed 32-bit view of the
-  ;; raw slots, as C does (R15 M-3 + H-1).
-  (def- validate-amev-rec ((ev AmevRecord)) -> (res/Result i64 i64)
+  ;; Check whether every byte of s in [i, n) matches ASCII [a-z0-9._-].
+  (def- ascii-id-loop ((s str) (i i64) (n i64)) -> bool
+    (if (>= i n)
+      t
+      (let ((c (byte s i)))
+        (if (or (and (>= c 97) (<= c 122))
+              (and (>= c 48) (<= c 57))
+              (= c 46)
+              (= c 95)
+              (= c 45))
+          (ascii-id-loop s (+ i 1) n)
+          nil))))
+
+  ;; Return true iff s is 1..max-len bytes matching ASCII [a-z0-9._-]+.
+  (def ascii-id-valid? ((s str) (max-len i64)) -> bool
+    (let ((n (len s)))
+      (and (>= n 1) (<= n max-len) (ascii-id-loop s 0 n))))
+
+  ;; Scan s for any NUL (0x00) byte starting at index i.
+  (def- has-nul-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((>= i n) nil)
+      ((= (byte s i) 0) t)
+      (t (has-nul-loop s (+ i 1) n))))
+
+  ;; Return true iff string s contains an embedded NUL (0x00) byte.
+  (def bytes-have-nul? ((s str)) -> bool
+    (has-nul-loop s 0 (len s)))
+
+  ;; Find the index of the first 0x0A (LF) byte in s, or -1 if absent.
+  (def- find-lf-loop ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((>= i n) -1)
+      ((= (byte s i) 10) i)
+      (t (find-lf-loop s (+ i 1) n))))
+
+  ;; Validate AM_EFF_NATIVE first-LF payload framing (ALIEN-UI-DESIGN §2.2.E.1).
+  (def validate-eff-native-payload ((payload str)) -> (res/Result i64 i64)
+    (let* ((n (len payload))
+           (lf (find-lf-loop payload 0 n)))
+      (if (< lf 0)
+        (res/Err (p/AM-ERR-INVALID))
+        (let ((svc (sub payload 0 lf))
+              (body (sub payload (+ lf 1) n)))
+          (cond
+            ((not (ascii-id-valid? svc (p/AM-NATIVE-EFF-SVC-MAX))) (res/Err (p/AM-ERR-INVALID)))
+            ((> (len body) (p/AM-NATIVE-EFF-BODY-MAX)) (res/Err (p/AM-ERR-INVALID)))
+            ((bytes-have-nul? body) (res/Err (p/AM-ERR-INVALID)))
+            ((not (utf8-valid? body)) (res/Err (p/AM-ERR-UTF8)))
+            (t (res/Ok 0)))))))
+
+  ;; Validate per-kind AMEV record slots under profile, mirroring am_amev_decode_profile.
+  (def- validate-amev-rec-profile ((profile i64) (ev AmevRecord)) -> (res/Result i64 i64)
     (let ((k (amevrecord-kind ev))
+          (tid (amevrecord-target-node-id ev))
+          (hid (amevrecord-handler-id ev))
           (a0 (amevrecord-arg0 ev))
           (a1 (i32-view (amevrecord-arg1 ev)))
+          (a1u (amevrecord-arg1 ev))
           (a2 (i32-view (amevrecord-arg2 ev)))
           (a3 (i32-view (amevrecord-arg3 ev)))
           (a4 (i32-view (amevrecord-arg4 ev)))
+          (a4u (amevrecord-arg4 ev))
           (ax (amevrecord-aux-seq ev))
           (txt (amevrecord-text ev))
+          (qmin (p/AM-Q4-COORD-MIN))
           (qmax (p/AM-Q4-COORD-MAX)))
       (cond
-        ((or (< k 1) (> k 9)) (res/Err (p/AM-ERR-INVALID)))
+        ((not (p/am-profile-event-admitted-p profile k)) (res/Err (p/AM-ERR-INVALID)))
         ((not (p/am-i-mob-in-range a0)) (res/Err (p/AM-ERR-INVALID)))
         ((> (len txt) 65535) (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE)))
         ((and (> (len txt) 0) (not (amev-kind-has-str? k))) (res/Err (p/AM-ERR-INVALID)))
         ((not (utf8-valid? txt)) (res/Err (p/AM-ERR-UTF8)))
-        ((and (not (= k (p/AM-EV-SCROLL))) (not (= k (p/AM-EV-VIEWPORT))) (not (= ax 0)))
+        ((and (not (= k (p/AM-EV-SCROLL))) (not (= k (p/AM-EV-VIEWPORT)))
+              (not (= k (p/AM-EV-INSETS))) (not (= ax 0)))
          (res/Err (p/AM-ERR-INVALID)))
         ((= k (p/AM-EV-VIEWPORT))
          (if (or (< a0 (p/AM-SCALE-Q4-MIN)) (> a0 (p/AM-SCALE-Q4-MAX))
                  (< a1 0) (< a2 0) (< a3 0) (< a4 0)
                  (> a1 qmax) (> a2 qmax) (> a3 qmax) (> a4 qmax)
                  (< ax 1) (>= ax (p/AM-ROLLOVER-LIMIT))
-                 (not (= (amevrecord-target-node-id ev) 0))
-                 (not (= (amevrecord-handler-id ev) 0)))
+                 (not (= tid 0)) (not (= hid 0)))
            (res/Err (p/AM-ERR-INVALID))
            (res/Ok 0)))
         ((= k (p/AM-EV-SCROLL))
          (if (< a1 0) (res/Err (p/AM-ERR-INVALID)) (res/Ok 0)))
         ((= k (p/AM-EV-TOGGLE))
          (if (or (= a1 0) (= a1 1)) (res/Ok 0) (res/Err (p/AM-ERR-INVALID))))
+        ((= k (p/AM-EV-PINCH))
+         (if (or (= tid 0) (= hid 0) (< a0 16) (> a0 4096)
+                 (< a1 qmin) (> a1 qmax) (< a2 qmin) (> a2 qmax)
+                 (< a4u 0) (> a4u 3))
+           (res/Err (p/AM-ERR-INVALID))
+           (res/Ok 0)))
+        ((= k (p/AM-EV-PAN))
+         (if (or (= tid 0) (= hid 0)
+                 (< a0 qmin) (> a0 qmax) (< a2 qmin) (> a2 qmax)
+                 (< a4u 0) (> a4u 3))
+           (res/Err (p/AM-ERR-INVALID))
+           (res/Ok 0)))
+        ((= k (p/AM-EV-DOUBLE-TAP))
+         (if (or (= tid 0) (= hid 0) (not (= a1u 0)) (not (= a4u 0))
+                 (< a0 qmin) (> a0 qmax) (< a2 qmin) (> a2 qmax))
+           (res/Err (p/AM-ERR-INVALID))
+           (res/Ok 0)))
+        ((= k (p/AM-EV-NATIVE-EVENT))
+         (if (or (= tid 0) (= hid 0) (not (= a4u 0))
+                 (< a0 -2147483648) (> a0 2147483647)
+                 (> (len txt) (p/AM-NATIVE-EVENT-STR-MAX))
+                 (bytes-have-nul? txt))
+           (res/Err (p/AM-ERR-INVALID))
+           (res/Ok 0)))
         (t (res/Ok 0)))))
 
-  ;; Encode a list of AMEV records enforcing the 1 MiB batch size cap.
-  (def- enc-amev-recs ((evs (list AmevRecord)) (acc (list str)) (tot i64)) -> (res/Result (list str) i64)
+  ;; Encode a list of AMEV records under profile enforcing the 1 MiB batch size cap.
+  (def- enc-amev-recs-profile ((profile i64) (evs (list AmevRecord)) (acc (list str)) (tot i64)) -> (res/Result (list str) i64)
     (if (null evs)
       (res/Ok (reverse acc))
       (let ((ev (car evs)))
-        (match (validate-amev-rec ev)
+        (match (validate-amev-rec-profile profile ev)
           ((res/Err e) (res/Err e))
           ((res/Ok _)
            (let* ((txt (amevrecord-text ev))
@@ -783,14 +862,15 @@
                   (nb (+ tot (len rec))))
              (if (> nb 1048576)
                (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE))
-               (enc-amev-recs (cdr evs) (cons rec acc) nb))))))))
+               (enc-amev-recs-profile profile (cdr evs) (cons rec acc) nb))))))))
 
-  ;; Encode an AmevPacket into a byte-exact AMEV v1 buffer.
-  (def encode-amev ((pkt AmevPacket)) -> (res/Result str i64)
+  ;; Encode an AmevPacket under profile into a byte-exact AMEV v1 buffer.
+  (def encode-amev-profile ((profile i64) (pkt AmevPacket)) -> (res/Result str i64)
     (let* ((flags (amevpacket-flags pkt))
            (evs (amevpacket-events pkt))
            (n (len evs)))
       (cond
+        ((not (p/am-profile-valid-p profile)) (res/Err (p/AM-ERR-INVALID)))
         ((not (= (fxand flags (fx- 0 4)) 0)) (res/Err (p/AM-ERR-INVALID)))
         ((> n (p/AM-MAX-EVENTS-PER-BATCH)) (res/Err (p/AM-ERR-INVALID)))
         (t
@@ -800,13 +880,17 @@
                                         (wr-u32 (amevpacket-view-epoch pkt))
                                         (wr-u32 (amevpacket-last-applied-frame-seq pkt))
                                         (wr-u32 n)))))
-           (match (enc-amev-recs evs nil (p/AM-AMEV-HDR-SIZE))
+           (match (enc-amev-recs-profile profile evs nil (p/AM-AMEV-HDR-SIZE))
              ((res/Err e) (res/Err e))
              ((res/Ok parts) (res/Ok (bytes-concat (cons hdr parts))))))))))
 
-  ;; Decode rem AMEV records from buf and enforce exact consumption.
-  (def- dec-amev-recs ((buf str) (pos i64) (blen i64) (rem i64)
-                       (acc (list AmevRecord))) -> (res/Result (list AmevRecord) i64)
+  ;; Encode an AmevPacket under AM_PROFILE_LEGACY_V1 into a byte-exact AMEV v1 buffer.
+  (def encode-amev ((pkt AmevPacket)) -> (res/Result str i64)
+    (encode-amev-profile (p/AM-PROFILE-LEGACY-V1) pkt))
+
+  ;; Decode rem AMEV records from buf under profile and enforce exact consumption.
+  (def- dec-amev-recs-profile ((profile i64) (buf str) (pos i64) (blen i64) (rem i64)
+                               (acc (list AmevRecord))) -> (res/Result (list AmevRecord) i64)
     (cond
       ((<= rem 0)
        (if (= pos blen)
@@ -822,10 +906,6 @@
            ((not (= rsv 0)) (res/Err (p/AM-ERR-INVALID)))
            ((> end blen) (res/Err (p/AM-ERR-INVALID)))
            (t
-            ;; arg1/arg3/arg4 are raw u32 slots (host_text_rev, effect_id,
-            ;; timer_id, origin epochs, origin_scroll_gen) decoded as unsigned
-            ;; bits in all 3 decoders; arg2 (velocity / status) stays signed
-            ;; (EXP-MOBILE 3.2, R15 M-6).
             (let* ((txt (sub buf (+ pos (p/AM-AMEV-REC-HDR-SIZE)) end))
                    (rec (make-amevrecord kind
                                          (rd-u32 buf (+ pos 4))
@@ -838,14 +918,15 @@
                                          (rd-u32 buf (+ pos 36))
                                          (rd-u32 buf (+ pos 40))
                                          txt)))
-              (match (validate-amev-rec rec)
+              (match (validate-amev-rec-profile profile rec)
                 ((res/Err e) (res/Err e))
-                ((res/Ok _) (dec-amev-recs buf end blen (- rem 1) (cons rec acc)))))))))))
+                ((res/Ok _) (dec-amev-recs-profile profile buf end blen (- rem 1) (cons rec acc)))))))))))
 
-  ;; Decode and strictly validate an AMEV v1 wire buffer.
-  (def decode-amev ((buf str)) -> (res/Result AmevPacket i64)
+  ;; Decode and strictly validate an AMEV v1 wire buffer under profile.
+  (def decode-amev-profile ((profile i64) (buf str)) -> (res/Result AmevPacket i64)
     (let ((blen (len buf)))
-      (if (or (< blen (p/AM-AMEV-HDR-SIZE)) (> blen 1048576))
+      (if (or (not (p/am-profile-valid-p profile))
+              (< blen (p/AM-AMEV-HDR-SIZE)) (> blen 1048576))
         (res/Err (p/AM-ERR-INVALID))
         (let ((magic (rd-u32 buf 0))
               (ver (rd-u16 buf 4))
@@ -859,9 +940,13 @@
             ((not (= (fxand flags (fx- 0 4)) 0)) (res/Err (p/AM-ERR-INVALID)))
             ((> cnt (p/AM-MAX-EVENTS-PER-BATCH)) (res/Err (p/AM-ERR-INVALID)))
             (t
-             (match (dec-amev-recs buf (p/AM-AMEV-HDR-SIZE) blen cnt nil)
+             (match (dec-amev-recs-profile profile buf (p/AM-AMEV-HDR-SIZE) blen cnt nil)
                ((res/Err e) (res/Err e))
                ((res/Ok evs) (res/Ok (make-amevpacket flags vep fseq evs))))))))))
+
+  ;; Decode and strictly validate an AMEV v1 wire buffer under AM_PROFILE_LEGACY_V1.
+  (def decode-amev ((buf str)) -> (res/Result AmevPacket i64)
+    (decode-amev-profile (p/AM-PROFILE-LEGACY-V1) buf))
 
   ;; ---------------------------------------------------------------------------
   ;; AMEF v1 wire types, encoder, and decoder (16-byte header + effect records)
