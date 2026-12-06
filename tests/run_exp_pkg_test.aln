@@ -287,6 +287,8 @@
 (def run-pure (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
     (run-modes repo-dir alien "exp_script_pure --caps none" "tests/exp_script_pure_test.aln" (list "--caps" "none") "wave1-cli-ok)" (all-modes))
+    (run-modes repo-dir alien "exp_script_pure --caps none --check-contracts" "tests/exp_script_pure_test.aln"
+      (list "--caps" "none" "--check-contracts") "wave1-cli-ok)" (list 'o1))
     (run-modes repo-dir alien "exp_xlang compact JSON, crypto, DEFLATE and CSV parity" "tests/exp_xlang_lib_regression_test.aln"
       (list "--caps" "none") "EXP_XLANG_LIB_REGRESSION_OK" (all-modes))
     (run-modes repo-dir alien "exp_xlang 64 MiB output limits and error parity" "tests/exp_xlang_limits_test.aln"
@@ -294,6 +296,8 @@
     (run-xlang-base64-alloc repo-dir alien tmp-dir)
     (run-modes repo-dir alien "exp_script_raises" "tests/exp_script_raises_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "exp_r24_typed_surface" "tests/exp_r24_typed_surface_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "exp_r24_typed_surface --check-contracts" "tests/exp_r24_typed_surface_test.aln"
+      (list "--check-contracts") "ALL_TESTS_PASSED" (list 'o1))
     (run-modes repo-dir alien "stdlib_result_recovery --caps none" "tests/stdlib_result_recovery_test.aln" (list "--caps" "none") "(t t t t t t)" (all-modes))
     (run-modes repo-dir alien "stdlib_macros --strict-types --caps none" "tests/stdlib_macros_strict_test.aln"
       (list "--strict-types" "--caps" "none") "(t t t t t t t t t t)" (all-modes))
@@ -313,6 +317,18 @@
       "exp.bench/median-i64 rejects (list f64)"
       "(import exp.bench :as b)\n(def main () (b/median-i64 (list 1.5 2.5)))\n"
       "expected (list int), got (list f64)")
+    (run-reject-check repo-dir alien tmp-dir "rej_t12_bench_vecn_mismatch.aln"
+      "Wave-T12: exp.bench/paired-delta-f64 rejects mismatched vector lengths"
+      "(import exp.bench :as b)\n(def main () -> (f64-vec 3) (b/paired-delta-f64 (f64-vec-from-list (list 1.0 2.0 3.0)) (f64-vec-from-list (list 1.0 2.0 3.0 4.0))))\n"
+      "vector length mismatch: expected 3, got 4")
+    (run-reject-check repo-dir alien tmp-dir "rej_t12_cli_nonexh_case.aln"
+      "Wave-T12: exp.cli/CliTag rejects non-exhaustive case"
+      "(import exp.cli :as cli)\n(def f ((t cli/CliTag)) -> i64 (case t ((ok) 1)))\n(def main () -> i64 (f 'ok))\n"
+      "non-exhaustive case on (or 'ok 'err): missing 'err")
+    (run-reject-check repo-dir alien tmp-dir "rej_t12_cli_quoted_key.aln"
+      "Wave-T12: exp.cli/CliTag rejects quoted case key"
+      "(import exp.cli :as cli)\n(def f ((t cli/CliTag)) -> i64 (case t (('ok) 1) ((err) 0)))\n(def main () -> i64 (f 'ok))\n"
+      "quoted case key 'ok cannot match symbol scrutinee")
     (run-reject-check repo-dir alien tmp-dir "rej_newtype_or.aln"
       "macros/newtype rejects Wave-T9A builtin name 'or'"
       "(import macros)\n(newtype or i64)\n(def main () -> i64 0)\n"
@@ -1229,7 +1245,7 @@
       (list 'o1 'o2))))
 
 ;; Section semver: zero-caps compile check of exp.semver and its pure suite in every mode and on AArch64.
-(def run-semver (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+(def run-semver (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
     (run-marker-check repo-dir "exp.semver compiles with --caps none --strict-types -O2"
       (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/semver.aln"
@@ -1237,6 +1253,12 @@
       nil nil)
     (run-modes repo-dir alien "exp_semver --strict-types --caps none" "tests/exp_semver_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "exp_semver --strict-types --caps none --check-contracts" "tests/exp_semver_test.aln"
+      (list "--strict-types" "--caps" "none" "--check-contracts") "ALL_TESTS_PASSED" (list 'o1))
+    (run-reject-check repo-dir alien tmp-dir "rej_t12_semver_seal.aln"
+      "Wave-T12: exp.semver/SemVer encapsulation seal rejects put mutation"
+      "(import exp.semver :as sv)\n(def bad ((v sv/SemVer)) -> sv/SemVer (put v 1 -1))\n(def main () -> i64 0)\n"
+      "put cannot mutate or forge struct/ADT value of type exp.semver/semver")
     (run-pure-a64 repo-dir alien tmp-dir "exp_semver" "tests/exp_semver_test.aln")))
 
 ;; Section http1: zero-caps compile check of exp.http1, its pure RFC 9110/9112 suite in every mode and on AArch64, and
@@ -1339,13 +1361,23 @@
       (list "--strict-types" "--caps" "io") "XML_SCALE_OK" (list 'o2))))
 
 ;; Section cidr: strict address and route conformance plus mixed-family native LPM throughput.
-(def run-cidr ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+(def run-cidr ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
     (run-marker-check repo-dir "exp.cidr compiles with --caps none --strict-types -O2"
       (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/cidr.aln"
             "--bin" (sh/path-join tmp-dir "cidr_core")) nil nil)
     (run-modes repo-dir alien "exp_cidr --strict-types --caps none" "tests/exp_cidr_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "exp_cidr --strict-types --caps none --check-contracts" "tests/exp_cidr_test.aln"
+      (list "--strict-types" "--caps" "none" "--check-contracts") "ALL_TESTS_PASSED" (list 'o1))
+    (run-reject-check repo-dir alien tmp-dir "rej_t12_cidr_case_typo.aln"
+      "Wave-T12: exp.cidr/IpClass rejects unknown case key"
+      "(import exp.cidr :as c)\n(def f ((k c/IpClass)) -> bool (case k ((globall) t) (else nil)))\n(def main () -> bool (f 'global))\n"
+      "unreachable case arm 'globall not in")
+    (run-reject-check repo-dir alien tmp-dir "rej_t12_cidr_ipaddr_seal.aln"
+      "Wave-T12: exp.cidr/IpAddr encapsulation seal rejects vec-set mutation"
+      "(import exp.cidr :as c)\n(def bad ((a c/IpAddr)) -> c/IpAddr (vec-set a 1 99))\n(def main () -> i64 0)\n"
+      "vec-set cannot mutate or forge struct/ADT value of type exp.cidr/ipaddr")
     (run-pure-a64 repo-dir alien tmp-dir "exp_cidr" "tests/exp_cidr_test.aln")
     (run-modes repo-dir alien "exp_cidr 100k LPM lookups in <30 ms" "tests/exp_cidr_scale_test.aln"
       (list "--strict-types" "--caps" "io") "CIDR_LPM_SCALE_OK" (list 'o2))))

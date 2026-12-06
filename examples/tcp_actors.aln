@@ -1,7 +1,8 @@
 ;;; examples/tcp_actors.aln -- Two local processes exchange typed ADT messages over authenticated TCP.
-;;; Showcases: typed actor handles (pid M) with statically checked sends, the closed union
-;;; (or i64 str) for sys-exec result lists, (values Port Port) + typed bind, (? i64) nullable narrowing,
-;;; heterogeneous (tuple ...), typed lambda, and effect-annotated (fn ... (!actors !net)) callbacks.
+;;; Showcases: typed actor handles (pid M) with statically checked sends, refined (type Port ...) alias,
+;;; closed singleton symbol tag on TcpOk, the closed union (or i64 str) for sys-exec result lists,
+;;; (values Port Port) + typed bind, (? i64) nullable narrowing, heterogeneous (tuple ...), typed lambda,
+;;; and effect-annotated (fn ... (!actors !net)) callbacks.
 ;;; Run: build/alien --file examples/tcp_actors.aln --out-elf build/ex_tcp_actors
 ;;;      ALIEN_NODE_COOKIE="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" build/ex_tcp_actors --call demo
 ;;; Both evaluator endpoints inherit the same fresh cookie when launched this way:
@@ -10,8 +11,11 @@
 ;;;        --args '(("build/alien-eval" "--eval-file" "examples/tcp_actors.aln"))'
 ;;; The wire payload uses arbitrary-precision integers beyond i64, carried by the exact `int` type.
 
-;; TCP port number used for local loopback actor node communication.
-(type Port i64)
+;; Valid TCP port number (1..65535) used for local loopback actor node communication.
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+
+;; Closed singleton reply tag carried by verified TcpOk messages.
+(type TcpOkTag 'tcp-actors-ok)
 
 ;; Integer vector payload transmitted inside TCP actor request messages.
 (type PayloadVec (vec i64))
@@ -28,7 +32,7 @@
 ;; i64 guard, and therefore any closed union over i64, would reject.
 (data TcpMsg
   (TcpReq (n int) (values PayloadVec))
-  (TcpOk (tag sym) (doubled int) (count i64)))
+  (TcpOk (tag TcpOkTag) (doubled int) (count i64)))
 
 ;; Handle to a peer actor node speaking the TcpMsg protocol, making every send statically checked.
 (type TcpPid (pid TcpMsg))

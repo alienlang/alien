@@ -1,9 +1,9 @@
 ;;; examples/hello_pure.aln -- Pure-by-default Alien v2 showcase
-;;; Showcases: (module)/(import :as), generic (data)/(struct), (type ...) aliases,
-;;; nullable (? T) with flow-sensitive narrowing, heterogeneous (tuple ...),
-;;; typed bind over (values ...), typed lambda, effect-polymorphic (!e) helpers,
-;;; inline refinements, verified recursion (decreases), scoped (with-arena ...),
-;;; deep match with :when, linear length-indexed !i32-vec + u8-vec SIMD ops, and full certification
+;;; Showcases: (module)/(import :as), generic (data)/(struct), refined (type ...) aliases,
+;;; singleton symbol unions + exhaustive bare-key case, nullable (? T) with flow-sensitive narrowing,
+;;; heterogeneous (tuple ...), typed bind over (values ...), typed lambda, effect-polymorphic (!e) helpers,
+;;; inline refinements, verified recursion (decreases), scoped (with-arena ...), deep match with :when,
+;;; polymorphic length-indexed (i32-vec N) + linear !i32-vec + u8-vec SIMD ops, and full certification
 ;;; under --strict-types, --verify (Lean 4), and --verify-native (alien-verify).
 ;;; Run: build/alien --strict-types --file examples/hello_pure.aln --run demo
 
@@ -41,6 +41,15 @@
 
 (import adt.core :as adt)
 
+;; Non-negative 61-bit integer refinement alias.
+(type NonNegI64 (i64 n (>= n 0)))
+
+;; Strictly positive 61-bit integer refinement alias.
+(type PosI64 (i64 n (> n 0)))
+
+;; Closed singleton symbol union tagging the outcome of demo.
+(type PureStatus (or 'pure-ok 'pure-degraded))
+
 ;; Optional integer score returning nil outside the supported tier range.
 (type OptScore (? i64))
 
@@ -62,7 +71,7 @@
 ;; Fixed 3-tuple packing magic tag, version number, and payload value.
 (type HeaderInfo (tuple str i64 i64))
 
-;; Top-level result tuple returned by demo combining arena, ADT, SIMD, and header summaries.
+;; Top-level result tuple returned by demo combining status, arena, ADT, SIMD, and header summaries.
 (type DemoResult (tuple sym ArenaStats AdtStats SimdStats HeaderInfo))
 
 ;; Generic polymorphic tuple swap demonstrating explicit function-level type parameters.
@@ -84,8 +93,14 @@
   x)
 
 ;; Caps a refined positive integer at 100 while preserving the >= 0 postcondition.
-(def- clamp-pos ((x i64 (> x 0))) -> (i64 (>= result 0))
+(def- clamp-pos ((x PosI64)) -> NonNegI64
   (if (> x 100) 100 x))
+
+;; Maps a closed PureStatus tag to its status code via exhaustive bare-key case (no catch-all arm).
+(def- status-code ((st PureStatus)) -> i64
+  (case st
+    ((pure-ok) 1)
+    ((pure-degraded) 0)))
 
 ;; Computes a boxed, clamped, and scored ADT value from a seed integer with verified refinements.
 (def- compute-adt-score ((seed i64)) -> i64
@@ -98,7 +113,7 @@
   (adt/unwrap-or (adt/None) (if (>= fallback 0) fallback 0)))
 
 ;; Increments elements [0, rem) of a linear 4-lane !i32-vec in place with verified bounds and termination.
-(def- bump-i32 ((iv (!i32-vec 4)) (rem i64 (>= rem 0))) -> (!i32-vec 4)
+(def- bump-i32 ((iv (!i32-vec 4)) (rem NonNegI64)) -> (!i32-vec 4)
   (decreases rem)
   (if (<= rem 0)
     iv
@@ -108,6 +123,11 @@
           (bump-i32 (i32-vec-set iv idx (if (and (>= cur -1000000) (<= cur 1000000)) (+ cur 1) cur))
                     idx))
         iv))))
+
+;; Polymorphic bounded dot product requiring both packed i32 vectors to share the same static length N.
+(def- (dot-i32 N) ((a (i32-vec N)) (b (i32-vec N))) -> NonNegI64
+  (let ((raw (i32-vec-dot a b)))
+    (if (and (>= raw 0) (<= raw 1000000)) raw 0)))
 
 ;; Allocates a 4-element !i32-vec initialized to 10 and increments every slot in place.
 (def- make-bumped-i32 () -> (!i32-vec 4)
@@ -125,8 +145,7 @@
 (def- simd-summary () -> SimdStats
   (let* ((w0 (make-weights-i32))
          (iv1 (make-bumped-i32))
-         (idot-raw (if (= (i32-vec-len w0) (i32-vec-len iv1)) (i32-vec-dot w0 iv1) 0))
-         (idot (if (and (>= idot-raw 0) (<= idot-raw 1000000)) idot-raw 0))
+         (idot (dot-i32 w0 iv1))
          (isum-raw (i32-vec-sum iv1))
          (isum (if (and (>= isum-raw 0) (<= isum-raw 1000000)) isum-raw 0))
          (uv1 (make-tags-u8))
@@ -184,8 +203,9 @@
          (fallback (score-or (lookup-bonus 1) 0))
          (arena-res (run-arena-pass seed-val fallback))
          (simd (simd-summary))
-         (hdr (make-header "ALIEN" 2 (vec-ref arena-res 2))))
-    (vec 'pure-ok
+         (hdr (make-header "ALIEN" 2 (vec-ref arena-res 2)))
+         (st (if (= (status-code 'pure-ok) 1) 'pure-ok 'pure-degraded)))
+    (vec st
          (vec (vec-ref arena-res 0) (vec-ref arena-res 1) (vec-ref arena-res 2) (vec-ref arena-res 3))
          (vec (vec-ref arena-res 4) (vec-ref arena-res 5))
          simd
