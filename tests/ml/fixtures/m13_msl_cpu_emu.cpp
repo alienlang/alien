@@ -3,12 +3,12 @@
  * ext/ml/rt_metal_ops.h, so their logic is executed and checked on hosts
  * without an Apple GPU.
  *
- * The exact rt_metal_msl_source() text is compiled as C++17 against a small
- * MSL shim (address-space qualifiers, uint/ulong/uchar/half, simd_sum,
- * threadgroup_barrier). Every threadgroup runs on real threads with real
- * barriers, and the host-side dispatch geometry of ext/ml/rt_metal_ops.m is
- * mirrored (tests/ml/m13_metal_msl_emu_test.aln checks it statically). Each
- * kernel is compared with an FP64 reference twice: once with IEEE-754
+ * The rt_metal_msl_source() text is compiled as C++17 against a small MSL
+ * shim (threadgroup arrays lowered to static storage, scalar and SIMD matrix types,
+ * barriers). The exercised kernels run on real threads with real barriers
+ * and mirror the dispatch geometry of ext/ml/rt_metal_ops.m (checked in
+ * tests/ml/m13_metal_msl_emu_test.aln). The elementwise, embedding and copy
+ * additions are compile-only. The numerical checks run once with IEEE-754
  * denormals and once with flush-to-zero + denormals-are-zero, because the MSL
  * specification allows GPUs to flush single-precision denormals, so no
  * kernel may depend on a subnormal intermediate. A threadgroup barrier or
@@ -17,7 +17,7 @@
  * Built in two steps by tests/ml/m13_metal_msl_emu_test.aln:
  *   c++ -std=c++17 -DM13_EMU_DUMP -I. m13_msl_cpu_emu.cpp -o dump && ./dump k.metal
  *   c++ -std=c++17 -O1 -fsigned-char -ffp-contract=off -fno-fast-math -pthread
- *       -Wno-attributes -I<dir with an empty metal_stdlib> -DMSL_FILE='"k.metal"'
+ *       -Wno-attributes -I<dir with both Metal stub headers> -DMSL_FILE='"k.metal"'
  *       m13_msl_cpu_emu.cpp -o emu
  * Prints M13_MSL_CPU_EMU_PASSED on success; exits 1 on any mismatch.
  * ------------------------------------------------------------------------- */
@@ -25,14 +25,22 @@
 #ifdef M13_EMU_DUMP
 
 #include <cstdio>
+#include <regex>
+#include <string>
 
 #include "ext/ml/rt_metal_ops.h"
 
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
+    /* Arrays are shared by CPU lanes, while pointers need no qualifier.
+     * Leave unrecognized declarations alone so the C++ build fails closed. */
+    const std::regex array_decl(R"((^|\n)([ \t]*)threadgroup([ \t]+[a-zA-Z_]\w*[ \t]+[a-zA-Z_]\w*[ \t]*\[))");
+    const std::regex pointer_decl(R"(\bthreadgroup[ \t]+([a-zA-Z_]\w*[ \t]*\*))");
+    const std::string arrays = std::regex_replace(std::string(rt_metal_msl_source()), array_decl, "$1$2static$3");
+    const std::string msl = std::regex_replace(arrays, pointer_decl, "$1");
     FILE *f = std::fopen(argv[1], "wb");
     if (!f) return 1;
-    int rc = std::fputs(rt_metal_msl_source(), f) < 0 ? 1 : 0;
+    int rc = std::fputs(msl.c_str(), f) < 0 ? 1 : 0;
     if (std::fclose(f) != 0) rc = 1;
     return rc;
 }
@@ -111,7 +119,10 @@ class Barrier {
     void drop() {
         std::lock_guard<std::mutex> lk(mu_);
         if (expected_ > 0) expected_--;
-        if (arrived_ > 0 && arrived_ >= expected_) release();
+        if (arrived_ > 0 && arrived_ >= expected_) {
+            g_nonuniform++;
+            release();
+        }
     }
 
   private:
@@ -159,6 +170,7 @@ static float simd_sum(float x) {
 }
 
 static void tg_barrier() { t_group->tg.wait(); }
+static void sg_barrier() { t_group->sg[t_tid / 32u]->wait(); }
 
 using Job = std::function<void(unsigned tid)>;
 
@@ -265,6 +277,21 @@ struct uint2 {
     uint y;
 };
 
+struct uint3 {
+    uint x;
+    uint y;
+    uint z;
+};
+
+/* MSL bit reinterpretation, not numeric conversion. */
+template <class To, class From>
+inline To as_type(From value) {
+    static_assert(sizeof(To) == sizeof(From), "as_type requires equal sizes");
+    To bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
 /* IEEE-754 binary32 -> binary16, round to nearest even (subnormals, Inf, NaN). */
 static inline uint16_t f32_to_f16_bits(float f) {
     uint32_t x;
@@ -324,6 +351,51 @@ template <class T> inline T max(T a, T b) { return a < b ? b : a; }
 template <class T> inline T clamp(T x, T lo, T hi) { return min(max(x, lo), hi); }
 inline float simd_sum(float x) { return emu::simd_sum(x); }
 inline void threadgroup_barrier(int) { emu::tg_barrier(); }
+inline void simdgroup_barrier(int) { emu::sg_barrier(); }
+
+/* Model the numerical operation, not Metal's hardware lane layout. Each lane
+ * reads the staged input tiles and owns two accumulator elements. Rotate the
+ * owner relative to the kernel's scratch reader to exercise cross-lane synchronization. */
+inline unsigned simdgroup_matrix_slot() { return (emu::t_tid + 1u) % 32u; }
+template <class T, unsigned Rows, unsigned Cols>
+struct simdgroup_matrix {
+    T cells[Rows][Cols];
+};
+
+using simdgroup_float8x8 = simdgroup_matrix<float, 8, 8>;
+using simdgroup_half8x8 = simdgroup_matrix<half, 8, 8>;
+
+template <class T, unsigned Rows, unsigned Cols>
+inline simdgroup_matrix<T, Rows, Cols> make_filled_simdgroup_matrix(T value) {
+    simdgroup_matrix<T, Rows, Cols> tile;
+    for (auto &row : tile.cells) std::fill_n(row, Cols, value);
+    return tile;
+}
+
+template <class T>
+inline void simdgroup_load(simdgroup_matrix<T, 8, 8> &tile, const T *src, ulong stride) {
+    for (unsigned r = 0; r < 8; ++r) std::copy_n(src + r * stride, 8, tile.cells[r]);
+}
+
+template <class T>
+inline void simdgroup_store(const simdgroup_matrix<T, 8, 8> &tile, T *dst, ulong stride) {
+    for (unsigned e = simdgroup_matrix_slot(); e < 64u; e += 32u) {
+        dst[(e / 8u) * stride + e % 8u] = tile.cells[e / 8u][e % 8u];
+    }
+}
+
+template <class T>
+inline void simdgroup_multiply_accumulate(simdgroup_float8x8 &out,
+                                         const simdgroup_matrix<T, 8, 8> &a,
+                                         const simdgroup_matrix<T, 8, 8> &b,
+                                         const simdgroup_float8x8 &acc) {
+    for (unsigned e = simdgroup_matrix_slot(); e < 64u; e += 32u) {
+        unsigned r = e / 8u, c = e % 8u;
+        float sum = acc.cells[r][c];
+        for (unsigned k = 0; k < 8; ++k) sum = std::fma(float(a.cells[r][k]), float(b.cells[k][c]), sum);
+        out.cells[r][c] = sum;
+    }
+}
 
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
@@ -332,9 +404,7 @@ inline void threadgroup_barrier(int) { emu::tg_barrier(); }
 #define kernel
 #define device
 #define constant const
-#define threadgroup static
 #include MSL_FILE
-#undef threadgroup
 #undef constant
 #undef device
 #undef kernel
@@ -354,11 +424,19 @@ using mslk::uint2;
 static emu::FpMode g_mode = emu::FP_IEEE;
 
 static void run_gemm(bool f16, const void *A, const void *B, void *C, uint32_t M, uint32_t N, uint32_t K,
-                     bool ta, bool tb) {
+                     bool ta, bool tb, bool use_sg) {
     mslk::GemmParams p = {M, N, K, ta ? 1u : 0u, tb ? 1u : 0u};
-    emu::dispatch((N - 1u) / 16u + 1u, (M - 1u) / 16u + 1u, 16, 16, g_mode,
+    unsigned tile = use_sg ? 64u : 16u;
+    emu::dispatch((N - 1u) / tile + 1u, (M - 1u) / tile + 1u, use_sg ? 128 : 16, use_sg ? 1 : 16, g_mode,
                   [&](unsigned gx, unsigned gy, unsigned lx, unsigned ly) {
-        if (f16) {
+        if (use_sg) {
+            unsigned sid = lx / 32u, lane = lx % 32u;
+            if (f16) {
+                mslk::alien_gemm_f16_sg((const half *)A, (const half *)B, (half *)C, p, uint2{gx, gy}, lx, sid, lane);
+            } else {
+                mslk::alien_gemm_f32_sg((const float *)A, (const float *)B, (float *)C, p, uint2{gx, gy}, lx, sid, lane);
+            }
+        } else if (f16) {
             mslk::alien_gemm_f16((const half *)A, (const half *)B, (half *)C, p, uint2{lx, ly}, uint2{gx, gy});
         } else {
             mslk::alien_gemm_f32((const float *)A, (const float *)B, (float *)C, p, uint2{lx, ly}, uint2{gx, gy});
@@ -395,7 +473,7 @@ static void run_rmsnorm(const float *X, const float *W, float *Y, uint32_t rows,
 
 static void run_rope(const float *X, const float *Cs, const float *Sn, float *Y, uint32_t rows, uint32_t S,
                      uint32_t D, bool bwd) {
-    mslk::RopeParams p = {rows, S, D, bwd ? 1u : 0u};
+    mslk::RopeParams p = {rows, S, D, bwd ? 1u : 0u, 0u};
     uint64_t total = (uint64_t)rows * (D / 2u);
     emu::dispatch((unsigned)((total - 1u) / 256u + 1u), 1, 256, 1, g_mode,
                   [&](unsigned gx, unsigned, unsigned lx, unsigned) {
@@ -412,7 +490,7 @@ static void run_softmax(const float *X, float *Y, uint32_t rows, uint32_t D) {
 
 static void run_sdpa(const float *Q, const float *K, const float *V, float *O, uint32_t B, uint32_t H,
                      uint32_t Hkv, uint32_t Sq, uint32_t Sk, uint32_t D, float scale, bool causal) {
-    mslk::SdpaParams p = {B, H, Hkv, Sq, Sk, D, scale, causal ? 1u : 0u};
+    mslk::SdpaParams p = {B, H, Hkv, Sq, Sk, D, scale, causal ? 1u : 0u, Sk};
     emu::dispatch(Sq, B * H, 32, 1, g_mode, [&](unsigned gx, unsigned gy, unsigned lx, unsigned) {
         mslk::alien_causal_sdpa_f32(Q, K, V, O, p, uint2{gx, gy}, lx);
     });
@@ -498,10 +576,11 @@ static void ref_gemm(const float *A, const float *B, size_t M, size_t N, size_t 
  * ------------------------------------------------------------------------- */
 
 /* specials puts +Inf in the first and NaN in the last element of A (propagation through the tiles). */
-static void test_gemm(size_t M, size_t N, size_t K, bool ta, bool tb, bool f16, bool specials = false) {
+static void test_gemm(size_t M, size_t N, size_t K, bool ta, bool tb, bool f16, bool specials = false,
+                      bool use_sg = false) {
     char tag[96];
     std::vector<float> A(M * K), B(K * N), C(M * N, NAN);
-    std::vector<half> Ah(M * K), Bh(K * N), Ch(M * N);
+    std::vector<half> Ah(M * K), Bh(K * N), Ch(M * N, half(NAN));
     std::vector<double> ref, bnd;
     fill(A, 2.0f);
     fill(B, 2.0f);
@@ -516,13 +595,13 @@ static void test_gemm(size_t M, size_t N, size_t K, bool ta, bool tb, bool f16, 
     ref_gemm(A.data(), B.data(), M, N, K, ta, tb, ref, bnd);
     if (f16) {
         for (size_t i = 0; i < M * N; ++i) bnd[i] += std::fabs(ref[i]) * 4.8828125e-4 + 6.103515625e-5;
-        run_gemm(true, Ah.data(), Bh.data(), Ch.data(), (uint32_t)M, (uint32_t)N, (uint32_t)K, ta, tb);
+        run_gemm(true, Ah.data(), Bh.data(), Ch.data(), (uint32_t)M, (uint32_t)N, (uint32_t)K, ta, tb, use_sg);
         for (size_t i = 0; i < M * N; ++i) C[i] = (float)Ch[i];
     } else {
-        run_gemm(false, A.data(), B.data(), C.data(), (uint32_t)M, (uint32_t)N, (uint32_t)K, ta, tb);
+        run_gemm(false, A.data(), B.data(), C.data(), (uint32_t)M, (uint32_t)N, (uint32_t)K, ta, tb, use_sg);
     }
-    std::snprintf(tag, sizeof(tag), "gemm_%s %zux%zux%zu ta=%d tb=%d%s", f16 ? "f16" : "f32", M, N, K, ta, tb,
-                  specials ? " Inf/NaN" : "");
+    std::snprintf(tag, sizeof(tag), "gemm_%s%s %zux%zux%zu ta=%d tb=%d%s", f16 ? "f16" : "f32",
+                  use_sg ? "_sg" : "", M, N, K, ta, tb, specials ? " Inf/NaN" : "");
     check(tag, C.data(), ref.data(), bnd.data(), M * N, 1e-6, 0.0);
 }
 
@@ -786,6 +865,15 @@ static void run_matmul_suite() {
     test_quant(33, 160, 32);
     test_quant(17, 192, 64);
     test_quant(3, 64, 2);
+    /* All four SIMD quadrants, a second output tile and a partial K tile.
+     * Preserve the input sequence of the pre-existing numerical suites. */
+    uint64_t saved_rng = g_rng;
+    for (int t = 0; t < 4; ++t) {
+        test_gemm(33, 65, 19, (t & 1) != 0, (t & 2) != 0, false, false, true);
+        test_gemm(33, 65, 19, (t & 1) != 0, (t & 2) != 0, true, false, true);
+    }
+    test_gemm(17, 33, 19, false, true, false, true, true);
+    g_rng = saved_rng;
 }
 
 static void run_norm_suite() {
@@ -835,8 +923,8 @@ int main() {
         }
         long mark = g_failures;
         run_matmul_suite();
-        std::printf("%s gemm f32/f16, gemv f32/f16, q8_0, q4_g32 [%s]\n", g_failures == mark ? "[PASS]" : "[FAIL]",
-                    mode_name());
+        std::printf("%s gemm f32/f16 (scalar and simdgroup), gemv f32/f16, q8_0, q4_g32 [%s]\n",
+                    g_failures == mark ? "[PASS]" : "[FAIL]", mode_name());
         mark = g_failures;
         run_norm_suite();
         std::printf("%s rmsnorm (incl. |x| up to FLT_MAX), rope, softmax, swiglu [%s]\n",
