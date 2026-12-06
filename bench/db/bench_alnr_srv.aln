@@ -1,0 +1,89 @@
+;;; Standalone ALNR benchmark binary: seed DIRECTORY | serve DIRECTORY | client PORT ID TXNS.
+;;; Serve prints the ephemeral port and drains on stdin EOF or newline. Clients connect
+;;; before printing ready, then wait for a line before starting and report raw ns samples.
+(import acr_net :as net)
+(import exp.db.acr_alnr_srv :as rpc)
+(import exp.db.storage :as disk)
+(import exp.db.store :as st)
+(import exp.db.types :as dbt)
+(import result :as res)
+
+;; Propagate the embedded storage diagnostic to the benchmark harness.
+(def- (db-ok a) ((r (res/Result a dbt/DbErr))) -> a
+  (match r ((res/Ok a) a) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+;; Use integer columns corresponding exactly to the companion PostgreSQL tables.
+(def- col ((name str)) -> dbt/ColDef (dbt/make-coldef name 'i64 nil ""))
+
+;; Table ids and column order agree with TRANSFER on the wire.
+(def- schema ((id i64) (name str)) -> dbt/TableSchema
+  (dbt/make-tableschema id name 1 "id"
+    (if (fx= id 4) (list (col "id") (col "aid") (col "bid") (col "tid") (col "delta"))
+      (list (col "id") (col "balance"))) nil 'full))
+
+;; Populate a private snapshot with exactly N rows, each starting at zero.
+(def- rows ((snap st/DbSnap) (tid i64) (i i64) (n i64)) -> st/DbSnap
+  (if (fx> i n) snap
+    (rows (db-ok (st/db-snap-put-direct snap tid (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt 0))) 0) ) tid (fx+ i 1) n)))
+
+;; Publish the untimed seed snapshot as a durable checkpoint, not as measured transactions.
+(def- seed ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* ((d (db-ok (disk/disk-db-create dir "ALNR-bench-seed1" (disk/DurableTier2Sync) 0 0)))
+         (s0 (disk/diskdb-snap d))
+         (s1 (db-ok (st/db-create-table s0 (schema 1 "accounts"))))
+         (s2 (db-ok (st/db-create-table s1 (schema 2 "branches"))))
+         (s3 (db-ok (st/db-create-table s2 (schema 3 "tellers"))))
+         (s4 (db-ok (st/db-create-table s3 (schema 4 "history"))))
+         (snap (rows (rows (rows s4 1 1 100000) 2 1 10) 3 1 100))
+         (eng (st/make-dbengine snap nil 0 (map) 1 nil 0))
+         (staged (disk/make-diskdb dir (disk/diskdb-mode d) (disk/diskdb-epoch d) (disk/diskdb-wal-bytes d) 0 eng
+                   (disk/diskdb-crc-tbl d) (disk/diskdb-wal-fd d) (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) 0))
+         (saved (db-ok (disk/disk-db-checkpoint staged)))
+         (_ (disk/disk-db-close saved))) (if (disk/diskdb-fenced-p saved) 1 0)))
+
+;; Advertise readiness and gracefully flush on the harness's stdin signal.
+(def- serve ((dir str)) -> i64 (!fs !fs-ro !try !io !actors)
+  (match (rpc/alnr-srv-start dir nil 0 0)
+    ((res/Err e) (error e))
+    ((res/Ok srv)
+     (let* ((_ (print (rpc/alnrserver-port srv))) (_ (read-line))) (if (rpc/alnr-srv-stop srv) 0 1)))))
+
+;; Mirror the pgbench arithmetic: run both engines with the same keys and deltas.
+(def- transfer ((fd i64) (worker i64) (n i64) (i i64)) -> bool !io
+  (let* ((x (fx+ (fx* worker 1009) (fx* i 7919)))
+         (payload (rpc/alnr-transfer-body (fx+ 1 (fxmod x 100000)) (fx+ 1 (fxmod x 10))
+                    (fx+ 1 (fxmod x 100)) (if (fx= (fxmod i 2) 0) -1 1) (fx+ (fx* worker n) i)))
+         (r (rpc/alnr-client-call fd 7 i payload)))
+    (and (not (null r)) (fx= (len r) 1) (fx= (byte r 0) 0))))
+
+;; Capture raw RTTs in memory; reporting happens outside the timed interval.
+(def- drive ((fd i64) (worker i64) (n i64) (i i64) (acc (list i64))) -> (list i64) !io
+  (if (fx> i n) acc
+    (let* ((begin (net/acr-monotonic-ns)) (ok (transfer fd worker n i)) (end (net/acr-monotonic-ns)))
+      (if ok (drive fd worker n (fx+ i 1) (cons (fx- end begin) acc)) (error "ALNR transfer failed")))))
+
+;; Stream one sample per line after the run has ended.
+(def- report ((samples (list i64))) -> i64 !io
+  (if (null samples) 0 (let ((_ (print (car samples)))) (report (cdr samples)))))
+
+;; One persistent loopback connection, primed before synchronization with other clients.
+(def- client ((port i64) (id i64) (n i64)) -> i64 (!io !try)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+    (if (null fd) (error "ALNR benchmark connect failed")
+      (let* ((result (xa-try (lambda ()
+                       (let* ((ping (rpc/alnr-client-call fd 1 0 ""))
+                              (_ (if (equal ping (bytes-byte 0)) (print "ready") (error "ALNR benchmark PING failed")))
+                              (_ (read-line)) (begin (net/acr-monotonic-ns)) (samples (drive fd id n 1 nil))
+                              (end (net/acr-monotonic-ns)) (_ (print (cat (str begin) " " (str end)))))
+                         (report samples)))))
+             (_ (net/acr-tcp-close fd)))
+        (if (and (vecp result) (eq (at result 0) 'ok)) 0 (error (str result)))))))
+
+;; Mode-specific argv keeps the measured server and client independent processes.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try !actors)
+  (let* ((args (cdr (sys-argv))) (mode (nth 0 args)))
+    (cond
+      ((and (equal mode "seed") (fx= (len args) 2)) (seed (nth 1 args)))
+      ((and (equal mode "serve") (fx= (len args) 2)) (serve (nth 1 args)))
+      ((and (equal mode "client") (fx= (len args) 4)) (client (int (nth 1 args)) (int (nth 2 args)) (int (nth 3 args))))
+      (t (error "usage: bench_alnr_srv seed|serve DIRECTORY | client PORT ID TXNS")))))
