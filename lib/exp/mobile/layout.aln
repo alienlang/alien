@@ -213,11 +213,12 @@
       (fn-measure txt 0 (ui/vnode-get-i32 n (p/AM-PROP-FONT-WEIGHT))
                   (ui/vnode-get-i32 n (p/AM-PROP-FONT-SIZE-Q4)) w)))
 
-  ;; Plan intrinsic widths bottom-up; height measurement does not participate in this pass. A LAZY_LIST at or
-  ;; below a materialized lazy row (in-row) is INVALID, as in am_layout.c lay_fill, so rows never nest lists.
+  ;; Plan intrinsic widths bottom-up; height measurement does not participate in this pass. A node below
+  ;; depth AM_MAX_TREE_DEPTH (roots are depth 1) and a LAZY_LIST at or below a materialized lazy row (in-row)
+  ;; are INVALID, as in am_layout.c lay_fill, so rows never nest lists.
   (def- width-plan ((n ui/VNode) (ctx LayoutCtx) (depth i64) (in-row bool)) -> (res/Result WidthPlan i64)
     (cond
-      ((> depth (p/AM-MAX-TREE-DEPTH)) (res/Err (p/AM-ERR-STACK)))
+      ((> depth (p/AM-MAX-TREE-DEPTH)) (res/Err (p/AM-ERR-INVALID)))
       ((and in-row (or (= (ui/vnode-kind n) (p/AM-VIEW-LAZY-LIST))
                        (= (ui/vnode-kind n) (p/AM-VIEW-NATIVE))))
        (res/Err (p/AM-ERR-INVALID)))
@@ -909,7 +910,7 @@
     (let ((w (nodeplan-width plan))
           (node (widthplan-node (nodeplan-width-plan plan))))
     (cond
-      ((> depth (p/AM-MAX-TREE-DEPTH)) (res/Err (p/AM-ERR-STACK)))
+      ((> depth (p/AM-MAX-TREE-DEPTH)) (res/Err (p/AM-ERR-INVALID)))
       ((or (< w 0) (< h 0)
            (< x (p/AM-Q4-COORD-MIN)) (> x (p/AM-Q4-COORD-MAX))
            (< y (p/AM-Q4-COORD-MIN)) (> y (p/AM-Q4-COORD-MAX))
@@ -948,10 +949,11 @@
       (p/am-clamp-i64 (- vp-h-q4 (p/AM-SHEET-TOP-MARGIN-Q4)) 0 (p/AM-Q4-COORD-MAX))
       vp-h-q4))
 
-  ;; Roots fill the host viewport. Explicit dimensions and constraints apply to children.
+  ;; Roots fill the host viewport at depth 1, as lay_build_roots passes them to lay_fill, so a tree deeper than
+  ;; AM_MAX_TREE_DEPTH levels is INVALID like on every host. Explicit dimensions and constraints apply to children.
   (def layout-tree ((root ui/VNode) (vp-w-q4 i64) (vp-h-q4 i64) (ctx LayoutCtx)) -> (res/Result LayoutNode i64)
     (let ((scale (layoutctx-display-scale-q4 ctx)))
       (if (or (< scale (p/AM-SCALE-Q4-MIN)) (> scale (p/AM-SCALE-Q4-MAX))
               (< vp-w-q4 0) (< vp-h-q4 0))
         (res/Err (p/AM-ERR-INVALID))
-        (layout-node root 0 0 vp-w-q4 vp-h-q4 ctx 0 nil)))))
+        (layout-node root 0 0 vp-w-q4 vp-h-q4 ctx 1 nil)))))

@@ -508,6 +508,7 @@
       "tests/mobile/test_wave2a_fe_bc.aln"
       "tests/mobile/test_wave2_aot_reload.aln"
       "tests/mobile/test_r48_identity_regress.aln"
+      "tests/mobile/test_r57_layout_order_regress.aln"
       "tests/mobile/test_r79_aot_branch_work.aln"
       "tests/mobile/test_ui_v1_dsl.aln"
       "tests/mobile/test_r79_aot_const_str.aln"
@@ -791,8 +792,10 @@
                 (list "build/alien-run" "--no-cache"
                       "tests/mobile/test_r79_aot_const_str.aln" (cat root "/r79str"))))
          ;; R75: the pure Alien mirror keeps the C core's 8-screen and text-revision rollover rules.
-         (f18 (alien-regress r48 "R75 exp.mobile/C parity regressions" "test_r75_parity_regress")))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 f18)))))))))))))))))))
+         (f18 (alien-regress r48 "R75 exp.mobile/C parity regressions" "test_r75_parity_regress"))
+         ;; R57: lay_fill's 256-level cap (root = depth 1, INVALID) and lay_build_roots entry/OOM order.
+         (f19 (alien-regress r48 "R57 layout depth and presentation order regressions" "test_r57_layout_order_regress")))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 f19))))))))))))))))))))
 
 ;; Create a missing caller-owned scratch directory, then fail closed on any gate.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
