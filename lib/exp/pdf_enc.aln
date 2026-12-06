@@ -14,7 +14,7 @@
 
 (module exp.pdf_enc
   (export enc-table enc-cp glyph-cp utf8-push utf8-of-cp utf8-next utf8-cps winansi-of-cp utf8-to-winansi
-          bytes-to-utf8 decode-text-string encode-text-string pdfdoc-of-cp)
+          bytes-to-utf8 decode-text-string encode-text-string text-string-utf16? pdfdoc-of-cp)
 
   ;; StandardEncoding (the Type 1 default), 256 code points.
   (def- std-table () -> str "0000000100020003000400050006000700080009000A000B000C000D000E000F0010001100120013001400150016001700180019001A001B001C001D001E001F0020002100220023002400250026201900280029002A002B002C002D002E002F0030003100320033003400350036003700380039003A003B003C003D003E003F0040004100420043004400450046004700480049004A004B004C004D004E004F0050005100520053005400550056005700580059005A005B005C005D005E005F2018006100620063006400650066006700680069006A006B006C006D006E006F0070007100720073007400750076007700780079007A007B007C007D007E007F0080008100820083008400850086008700880089008A008B008C008D008E008F0090009100920093009400950096009700980099009A009B009C009D009E009F00A000A100A200A3204400A5019200A700A40027201C00AB2039203AFB01FB0200B020132020202100B700B500B62022201A201E201D00BB2026203000BE00BF00C0006000B402C602DC00AF02D802D900A800C902DA00B800CC02DD02DB02C7201400D100D200D300D400D500D600D700D800D900DA00DB00DC00DD00DE00DF00E000C600E200AA00E400E500E600E7014100D8015200BA00EC00ED00EE00EF00F000E600F200F300F4013100F600F7014200F8015300DF00FC00FD00FE00FF")
@@ -186,9 +186,9 @@
                     (t (if (pdfdoc-ok? s 0) (bytes-to-utf8 s (pdfdoc-table)) nil)))))
       (if (null u) (values s nil) (values u t))))
 
-  ;; True when every code point is representable in PDFDocEncoding (and the text is not empty-prefixed by NUL).
-  (def- all-pdfdoc? ((cps (list i64))) -> bool
-    (or (null cps) (and (fx>= (pdfdoc-of-cp (car cps)) 0) (all-pdfdoc? (cdr cps)))))
+  ;; True when every character of s from offset i is representable in PDFDocEncoding (NUL is not).
+  (def- all-pdfdoc? ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (bind ((cp i64) (j i64)) (utf8-next s i) (and (fx>= (pdfdoc-of-cp cp) 0) (all-pdfdoc? s j)))))
 
   ;; Writes code points as PDFDocEncoding bytes.
   (def- pdfdoc-into ((sb !strbuf) (cps (list i64))) -> !strbuf
@@ -206,9 +206,22 @@
   ;; Byte-swaps a 16-bit value (strbuf-push-u16! writes little-endian).
   (def- swap16 ((v i64)) -> i64 (fxor (fxshl (fxand v 255) 8) (fxand (fxshr v 8) 255)))
 
-  ;; Encodes UTF-8 text as a PDF text string: PDFDocEncoding when every character fits, else UTF-16BE with a BOM.
+  ;; True when text starts with U+00FE U+00FF or U+00FF U+00FE (a UTF-16 byte-order mark in PDFDocEncoding), or with
+  ;; U+00EF U+00BB U+00BF, whose bytes EF BB BF are the UTF-8 mark of PDF 2.0 that pypdf 7 strips.
+  (def- bom-prefix? ((s str)) -> bool
+    (bind ((a i64) (i i64)) (if (fx> (len s) 0) (utf8-next s 0) (values -1 0))
+      (bind ((b i64) (j i64)) (if (fx< i (len s)) (utf8-next s i) (values -1 i))
+        (or (and (fx= a 254) (fx= b 255)) (and (fx= a 255) (fx= b 254))
+            (and (fx= a 239) (fx= b 187) (fx< j (len s)) (bind ((c i64) (_k i64)) (utf8-next s j) (fx= c 191)))))))
+
+  ;; True when encode-text-string writes s as UTF-16BE: some character has no PDFDocEncoding byte, or the
+  ;; PDFDocEncoding bytes would read back as a byte-order mark.
+  (def text-string-utf16? ((s str)) -> bool (or (not (all-pdfdoc? s 0)) (bom-prefix? s)))
+
+  ;; Encodes UTF-8 text as a PDF text string: PDFDocEncoding when every character fits and the bytes cannot be taken
+  ;; for a byte-order mark, else UTF-16BE with a BOM.
   (def encode-text-string ((s str)) -> str
     (let ((cps (utf8-cps s)))
-      (if (all-pdfdoc? cps) (strbuf-to-str (pdfdoc-into (strbuf-new (len s)) cps))
+      (if (not (text-string-utf16? s)) (strbuf-to-str (pdfdoc-into (strbuf-new (len s)) cps))
         (strbuf-to-str (utf16be-into (strbuf-push-u16! (strbuf-new (fx+ (fx* 2 (len s)) 2)) (swap16 65279)) cps)))))
   )
