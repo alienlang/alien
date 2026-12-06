@@ -6,6 +6,7 @@
 
 (import exp.crypto :as c)
 (import acr_tls :as tls)
+(import exp.crypto_aes_ct :as aes)
 (import result :as res)
 
 ;; Decode a hex token where "-" represents the empty byte string.
@@ -87,6 +88,13 @@
     ((equal op "aes128_gcm_decrypt")
      (fmt-opt (tls/aes128-gcm-decrypt (dec-hex (nth 0 args)) (dec-hex (nth 1 args))
                 (dec-hex (nth 2 args)) (dec-hex (nth 3 args)))))
+    ((equal op "aes_ct_ecb")
+     (cat "OK " (enc-hex (aes/aes-ct-encrypt-block (aes/aes-ct-key-schedule (dec-hex (nth 0 args)))
+                           (dec-hex (nth 1 args))))))
+    ((equal op "aes_ct_ctr")
+     (let ((data (dec-hex (nth 3 args))))
+       (cat "OK " (enc-hex (aes/aes-ct-gcm-ctr (aes/aes-ct-key-schedule (dec-hex (nth 0 args))) (dec-hex (nth 1 args))
+                             (int (nth 2 args)) data 0 (len data))))))
     (t nil)))
 
 ;; Dispatch asymmetric Curve25519, NIST P-256, and RSA operations.
@@ -102,6 +110,10 @@
      (fmt-res (c/ed25519-sign (dec-hex (nth 0 args)) (dec-hex (nth 1 args)))))
     ((equal op "ed25519_verify")
      (fmt-bool (c/ed25519-verify (dec-hex (nth 0 args)) (dec-hex (nth 1 args)) (dec-hex (nth 2 args)))))
+    ((equal op "tls_ed25519_sign")
+     (cat "OK " (enc-hex (tls/ed25519-sign (dec-hex (nth 0 args)) (dec-hex (nth 1 args))))))
+    ((equal op "tls_ed25519_verify")
+     (fmt-bool (tls/ed25519-verify (dec-hex (nth 0 args)) (dec-hex (nth 1 args)) (dec-hex (nth 2 args)))))
     ((equal op "ecdsa_p256_pub")
      (fmt-opt (tls/ecdsa-p256-public-key (dec-hex (nth 0 args)))))
     ((equal op "ecdsa_p256_sign")

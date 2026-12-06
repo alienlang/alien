@@ -77,6 +77,8 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // import exp.crypto_field25519
 
+// import exp.crypto_scalar25519
+
 /** Accumulate differences in four lanes where possible; the trip count depends only on length. */
 // local
 /** @param {string} a @param {string} b @param {bigint} i @param {bigint} n @param {bigint} diff @returns {boolean} */
@@ -175,8 +177,8 @@ function acr_tls_crypto__u24BeAt(s, i) {
 }
 
 /**
- * Encode the exact integer written in decimal text as 32 little-endian bytes. Ed25519 scalar reduction uses exact
- * local arithmetic and crosses function boundaries as decimal text or bytes (strict typing has no BigInt type).
+ * Encode the exact integer written in decimal text as 32 little-endian bytes, for public constants in self-checks
+ * (strict typing has no BigInt type; secret Ed25519 scalars use exp.crypto_scalar25519 instead).
  */
 /** @param {string} dec @returns {string} */
 function acr_tls_crypto__decimalToLe32(dec) {
@@ -582,10 +584,13 @@ function acr_tls_crypto__edExpandSecret(seed) {
   return cons(a, al_sub(h, 32n, 64n));
 }
 
-/** Reduce the 64-byte little-endian hash modulo the group order. */
+/**
+ * Reduce the 64-byte little-endian hash modulo the group order with the constant-time fixed-limb
+ * exp.crypto_scalar25519 reduction (no BigInt or decimal-string conversion of secret nonces).
+ */
 /** @param {string} h @returns {string} */
 function acr_tls_crypto__edHashToScalar(h) {
-  return acr_tls_crypto__decimalToLe32(al_str(al_mod((al_int(acr_tls_crypto__le32Decimal(al_sub(h, 0n, 32n))) + (115792089237316195423570985008687907853269984665640564039457584007913129639936n * al_int(acr_tls_crypto__le32Decimal(al_sub(h, 32n, 64n))))), 7237005577332262213973186563042994240857116359379907606001950938285454250989n)));
+  return edReduce64Ct(h);
 }
 
 /** Multiply a nonnegative decimal string by 256 and add one byte using fixnum digits. */

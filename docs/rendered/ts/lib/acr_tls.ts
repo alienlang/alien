@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 159 fns, 3 structs | 57 effectful]
+// [Alien pure view (ts) | 149 fns, 3 structs | 57 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -56,18 +56,6 @@ function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values wh
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
 }
-function al_int(x: any): any { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
-  if (typeof x === "bigint") return x;
-  if (typeof x === "number") { if (!Number.isFinite(x)) throw new RangeError("int of a non-finite float"); return BigInt(Math.trunc(x)); }
-  if (typeof x === "string") { const m = /^[ \t\n\r]*([+-]?[0-9]+)/.exec(x); return m ? BigInt(m[1]) : 0n; }
-  throw new TypeError("int: unsupported operand");
-}
-function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
-  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
-  if (b === 0n) throw new Error("division by zero");
-  const m = a % b;
-  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
-}
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 import * as acr_net from "./acr_net";
@@ -75,6 +63,10 @@ import * as acr_net from "./acr_net";
 import * as acr_tls_crypto from "./acr_tls_crypto";
 
 import * as expDotcrypto_field25519 from "./exp/crypto_field25519";
+
+import * as expDotcrypto_scalar25519 from "./exp/crypto_scalar25519";
+
+import * as expDotcrypto_aes_ct from "./exp/crypto_aes_ct";
 
 import * as acr_tls_asn1 from "./acr_tls_asn1";
 
@@ -442,200 +434,6 @@ export namespace acr_tls {
     }
   }
 
-  /** Concatenate 16 byte values into one S-box row. */
-  // local
-  function bytes16(a: bigint, b: bigint, c: bigint, d: bigint, e: bigint, f: bigint, g: bigint, h: bigint, i: bigint, j: bigint, k: bigint, l: bigint, m: bigint, n: bigint, o: bigint, p: bigint): string {
-    return (bytesByte(a) + bytesByte(b) + bytesByte(c) + bytesByte(d) + bytesByte(e) + bytesByte(f) + bytesByte(g) + bytesByte(h) + bytesByte(i) + bytesByte(j) + bytesByte(k) + bytesByte(l) + bytesByte(m) + bytesByte(n) + bytesByte(o) + bytesByte(p));
-  }
-
-  /** FIPS 197 forward S-box (SubBytes lookup table), indexed by the input byte. */
-  // local
-  function aesSbox(): string {
-    return bytesConcat(
-      [
-        bytes16(99n, 124n, 119n, 123n, 242n, 107n, 111n, 197n, 48n, 1n, 103n, 43n, 254n, 215n, 171n, 118n),
-        bytes16(202n, 130n, 201n, 125n, 250n, 89n, 71n, 240n, 173n, 212n, 162n, 175n, 156n, 164n, 114n, 192n),
-        bytes16(183n, 253n, 147n, 38n, 54n, 63n, 247n, 204n, 52n, 165n, 229n, 241n, 113n, 216n, 49n, 21n),
-        bytes16(4n, 199n, 35n, 195n, 24n, 150n, 5n, 154n, 7n, 18n, 128n, 226n, 235n, 39n, 178n, 117n),
-        bytes16(9n, 131n, 44n, 26n, 27n, 110n, 90n, 160n, 82n, 59n, 214n, 179n, 41n, 227n, 47n, 132n),
-        bytes16(83n, 209n, 0n, 237n, 32n, 252n, 177n, 91n, 106n, 203n, 190n, 57n, 74n, 76n, 88n, 207n),
-        bytes16(208n, 239n, 170n, 251n, 67n, 77n, 51n, 133n, 69n, 249n, 2n, 127n, 80n, 60n, 159n, 168n),
-        bytes16(81n, 163n, 64n, 143n, 146n, 157n, 56n, 245n, 188n, 182n, 218n, 33n, 16n, 255n, 243n, 210n),
-        bytes16(205n, 12n, 19n, 236n, 95n, 151n, 68n, 23n, 196n, 167n, 126n, 61n, 100n, 93n, 25n, 115n),
-        bytes16(96n, 129n, 79n, 220n, 34n, 42n, 144n, 136n, 70n, 238n, 184n, 20n, 222n, 94n, 11n, 219n),
-        bytes16(224n, 50n, 58n, 10n, 73n, 6n, 36n, 92n, 194n, 211n, 172n, 98n, 145n, 149n, 228n, 121n),
-        bytes16(231n, 200n, 55n, 109n, 141n, 213n, 78n, 169n, 108n, 86n, 244n, 234n, 101n, 122n, 174n, 8n),
-        bytes16(186n, 120n, 37n, 46n, 28n, 166n, 180n, 198n, 232n, 221n, 116n, 31n, 75n, 189n, 139n, 138n),
-        bytes16(112n, 62n, 181n, 102n, 72n, 3n, 246n, 14n, 97n, 53n, 87n, 185n, 134n, 193n, 29n, 158n),
-        bytes16(225n, 248n, 152n, 17n, 105n, 217n, 142n, 148n, 155n, 30n, 135n, 233n, 206n, 85n, 40n, 223n),
-        bytes16(140n, 161n, 137n, 13n, 191n, 230n, 66n, 104n, 65n, 153n, 45n, 15n, 176n, 84n, 187n, 22n)
-      ]
-    );
-  }
-
-  /** GF(2^8) doubling modulo the AES polynomial x^8+x^4+x^3+x+1, branch-free in the input byte. */
-  // local
-  function aesXtime(a: bigint): bigint {
-    return ((al_wrap((a << 1n)) & 255n) ^ (27n & al_wrap((0n - (a >> 7n)))));
-  }
-
-  /** Eleven AES-128 round keys as 44 little-endian 32-bit words. */
-  export type AesKeys = bigint[];
-
-  /** S-box lookup of byte (w >> sh), placed back at bit sh. Bounds-checked byte indexing into the table. */
-  // local
-  function aesSubShift(sbox: string, a: bigint, b: bigint, c: bigint, d: bigint): bigint {
-    return ((al_at(sbox, (a & 255n)) | al_wrap((al_at(sbox, ((b >> 8n) & 255n)) << 8n))) | (al_wrap((al_at(sbox, ((c >> 16n) & 255n)) << 16n)) | al_wrap((al_at(sbox, (d >> 24n)) << 24n))));
-  }
-
-  /** MixColumns of one little-endian packed column u, then AddRoundKey rk. */
-  // local
-  function aesMixColumn(u: bigint, rk: bigint): bigint {
-    const r1 = (((u >> 8n) | al_wrap((u << 24n))) & 4294967295n);
-    const t0 = (u ^ r1);
-    const xt = (al_wrap(((t0 & 2139062143n) << 1n)) ^ al_wrap((((t0 >> 7n) & 16843009n) * 27n)));
-    const r2 = (((t0 >> 16n) | al_wrap((t0 << 16n))) & 4294967295n);
-    return ((xt ^ r1) ^ (r2 ^ rk));
-  }
-
-  /**
-   * FIPS 197 5.2 key expansion in little-endian words, carrying the previous four words: RotWord is a
-   * one-byte right rotation and Rcon lands in the low byte. Branches depend only on the public index.
-   */
-  // local
-  function aes128Expand(sbox: string, i: bigint, rcon: bigint, w0: bigint, w1: bigint, w2: bigint, w3: bigint, acc: readonly bigint[]): readonly bigint[] {
-    if ((i === 44n)) {
-      return reverse(acc);
-    } else {
-      const word0 = al_bool(((i & 3n) === 0n));
-      const rot = ((w3 >> 8n) | al_wrap(((w3 & 255n) << 24n)));
-      const w = (al_truthy(word0) ? ((w0 ^ rcon) ^ aesSubShift(sbox, rot, rot, rot, rot)) : (w0 ^ w3));
-      return aes128Expand(sbox, al_wrap((i + 1n)), (al_truthy(word0) ? aesXtime(rcon) : rcon), w1, w2, w3, w, cons(w, acc));
-    }
-  }
-
-  /** Load the 16-byte key as round key 0 and expand the remaining ten round keys into one packed vector. */
-  // local
-  function aes128KeySchedule(sbox: string, key: string): AesKeys {
-    const k0 = bytesU32At(key, 0n);
-    const k1 = bytesU32At(key, 4n);
-    const k2 = bytesU32At(key, 8n);
-    const k3 = bytesU32At(key, 12n);
-    const ks = [...aes128Expand(sbox, 4n, 1n, k0, k1, k2, k3, [k3, k2, k1, k0])];
-    return ks;
-  }
-
-  /** Emit 10-round unrolled AES-128 encryption and XOR with data[off..off+16) in flat let* locals. */
-  // macro
-  export function aes128UnrolledXor(sbox: unknown, ks: unknown, w0: unknown, w1: unknown, w2: unknown, w3: unknown, data: unknown, off: unknown): unknown {
-    const addRound = ((r, acc) => {
-      const base = (r * 4n);
-      return cons(
-        [sym("s3"), sym("t3")],
-        cons(
-          [sym("s2"), sym("t2")],
-          cons(
-            [sym("s1"), sym("t1")],
-            cons(
-              [sym("s0"), sym("t0")],
-              cons(
-                [
-                  sym("t3"),
-                  [
-                    sym("aes-mix-column"),
-                    [sym("aes-sub-shift"), sbox, sym("s3"), sym("s0"), sym("s1"), sym("s2")],
-                    [sym("i64-vec-ref"), ks, (base + 3n)]
-                  ]
-                ],
-                cons(
-                  [
-                    sym("t2"),
-                    [
-                      sym("aes-mix-column"),
-                      [sym("aes-sub-shift"), sbox, sym("s2"), sym("s3"), sym("s0"), sym("s1")],
-                      [sym("i64-vec-ref"), ks, (base + 2n)]
-                    ]
-                  ],
-                  cons(
-                    [
-                      sym("t1"),
-                      [
-                        sym("aes-mix-column"),
-                        [sym("aes-sub-shift"), sbox, sym("s1"), sym("s2"), sym("s3"), sym("s0")],
-                        [sym("i64-vec-ref"), ks, (base + 1n)]
-                      ]
-                    ],
-                    cons(
-                      [
-                        sym("t0"),
-                        [
-                          sym("aes-mix-column"),
-                          [sym("aes-sub-shift"), sbox, sym("s0"), sym("s1"), sym("s2"), sym("s3")],
-                          [sym("i64-vec-ref"), ks, base]
-                        ]
-                      ],
-                      acc
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      );
-    });
-    const rounds = ((self, r, acc) => {
-      if ((r >= 10n)) {
-        return acc;
-      } else {
-        return self(self, (r + 1n), addRound(r, acc));
-      }
-    });
-    const init = [
-      [sym("s3"), [sym("fxxor"), w3, [sym("i64-vec-ref"), ks, 3n]]],
-      [sym("s2"), [sym("fxxor"), w2, [sym("i64-vec-ref"), ks, 2n]]],
-      [sym("s1"), [sym("fxxor"), w1, [sym("i64-vec-ref"), ks, 1n]]],
-      [sym("s0"), [sym("fxxor"), w0, [sym("i64-vec-ref"), ks, 0n]]]
-    ];
-    const finalWord = ((a, b, c, d, ki, byteOff) => {
-      const pos = ((byteOff === 0n) ? off : [sym("fx+"), off, byteOff]);
-      return [
-        sym("bytes-u32"),
-        [
-          sym("fxxor"),
-          [sym("fxxor"), [sym("aes-sub-shift"), sbox, a, b, c, d], [sym("i64-vec-ref"), ks, ki]],
-          [sym("bytes-u32-at"), data, pos]
-        ]
-      ];
-    });
-    return [
-      sym("let*"),
-      reverse(rounds(rounds, 1n, init)),
-      [
-        sym("cat"),
-        finalWord(sym("s0"), sym("s1"), sym("s2"), sym("s3"), 40n, 0n),
-        finalWord(sym("s1"), sym("s2"), sym("s3"), sym("s0"), 41n, 4n),
-        finalWord(sym("s2"), sym("s3"), sym("s0"), sym("s1"), 42n, 8n),
-        finalWord(sym("s3"), sym("s0"), sym("s1"), sym("s2"), 43n, 12n)
-      ]
-    ];
-  }
-
-  /**
-   * Encrypt the little-endian input words w0..w3 under ks and XOR the result with data[off..off+16).
-   * All ten rounds are unrolled at compile time into flat locals so state stays in registers.
-   */
-  // local
-  function aesXorBlock(sbox: string, ks: AesKeys, w0: bigint, w1: bigint, w2: bigint, w3: bigint, data: string, off: bigint): string {
-    return aes128UnrolledXor(sbox, ks, w0, w1, w2, w3, data, off);
-  }
-
-  /** Encrypt one 16-byte block. */
-  // local
-  function aes128Block(sbox: string, ks: AesKeys, input: string): string {
-    return aesXorBlock(sbox, ks, bytesU32At(input, 0n), bytesU32At(input, 4n), bytesU32At(input, 8n), bytesU32At(input, 12n), zeroBytes(16n), 0n);
-  }
-
   /** Reverse the byte order of a 32-bit word, converting between little-endian loads and GHASH lanes. */
   // local
   function bswap32(v: bigint): bigint {
@@ -900,35 +698,13 @@ export namespace acr_tls {
   }
 
   /**
-   * CTR keystream XOR over data[off..end) from counter block nonce||ctr (n0..n2 are the nonce words),
-   * incrementing only the low 32 bits (inc32). Only a final partial block slices its input.
+   * Tag for ciphertext ct[0..ct-len): GHASH_H xor E(K, J0) with H = E(K, 0^128) and J0 = nonce||1 for
+   * 96-bit nonces. Both blocks come from the table-free bitsliced cipher (exp.crypto_aes_ct).
    */
   // local
-  function aesGcmCtr(sbox: string, ks: AesKeys, n0: bigint, n1: bigint, n2: bigint, data: string, off: bigint, end: bigint, ctr: bigint, acc: readonly string[]): string {
-    const rem = al_wrap((end - off));
-    if ((rem <= 0n)) {
-      return bytesConcat(reverse(acc));
-    } else if ((rem >= 16n)) {
-      return aesGcmCtr(sbox, ks, n0, n1, n2, data, al_wrap((off + 16n)), end, (al_wrap((ctr + 1n)) & 4294967295n), cons(aesXorBlock(sbox, ks, n0, n1, n2, bswap32(ctr), data, off), acc));
-    } else {
-      return bytesConcat(
-        reverse(
-          cons(
-            bytesXor(
-              al_sub(data, off, end),
-              al_sub((aesXorBlock(sbox, ks, n0, n1, n2, bswap32(ctr), zeroBytes(16n), 0n)), 0n, rem)
-            ),
-            acc
-          )
-        )
-      );
-    }
-  }
-
-  /** Tag for ciphertext ct[0..ct-len): GHASH xor E(K, J0) with J0 = nonce||1 for 96-bit nonces. */
-  // local
-  function aesGcmTag(sbox: string, ks: AesKeys, nonce: string, aad: string, ct: string, ctLen: bigint): string {
-    return block16Xor(ghash(aes128Block(sbox, ks, zeroBytes(16n)), aad, ct, ctLen), aes128Block(sbox, ks, (al_sub(nonce, 0n, 12n) + bytesU32Be(1n))));
+  function aesGcmTag(ks: bigint[], nonce: string, aad: string, ct: string, ctLen: bigint): string {
+    const z = zeroBytes(16n);
+    return block16Xor(ghash(aesCtEncryptBlock(ks, z), aad, ct, ctLen), aesCtGcmCtr(ks, nonce, 1n, z, 0n, 16n));
   }
 
   /** Inputs inside SP 800-38D limits: 16-byte key, 12-byte nonce, plaintext under 2^32-2 blocks. */
@@ -945,10 +721,9 @@ export namespace acr_tls {
     if ((!(al_truthy(aesGcmInputsOk(key, nonce, al_len(plaintext)))))) {
       throw new Error("AES-128-GCM requires a 16-byte key and a 12-byte nonce");
     } else {
-      const sbox = aesSbox();
-      const ks = aes128KeySchedule(sbox, key);
-      const ct = aesGcmCtr(sbox, ks, bytesU32At(nonce, 0n), bytesU32At(nonce, 4n), bytesU32At(nonce, 8n), plaintext, 0n, al_len(plaintext), 2n, null);
-      return (ct + aesGcmTag(sbox, ks, nonce, aad, ct, al_len(ct)));
+      const ks = aesCtKeySchedule(key);
+      const ct = aesCtGcmCtr(ks, nonce, 2n, plaintext, 0n, al_len(plaintext));
+      return (ct + aesGcmTag(ks, nonce, aad, ct, al_len(ct)));
     }
   }
 
@@ -962,13 +737,9 @@ export namespace acr_tls {
       return null;
     } else {
       const ctLen = al_wrap((total - 16n));
-      const sbox = aesSbox();
-      const ks = aes128KeySchedule(sbox, key);
-      if (al_truthy(bytesCtEq(
-        al_sub(ciphertextTag, ctLen, total),
-        aesGcmTag(sbox, ks, nonce, aad, ciphertextTag, ctLen)
-      ))) {
-        return aesGcmCtr(sbox, ks, bytesU32At(nonce, 0n), bytesU32At(nonce, 4n), bytesU32At(nonce, 8n), ciphertextTag, 0n, ctLen, 2n, null);
+      const ks = aesCtKeySchedule(key);
+      if (al_truthy(bytesCtEq(al_sub(ciphertextTag, ctLen, total), aesGcmTag(ks, nonce, aad, ciphertextTag, ctLen)))) {
+        return aesCtGcmCtr(ks, nonce, 2n, ciphertextTag, 0n, ctLen);
       } else {
         return null;
       }
@@ -1272,7 +1043,8 @@ export namespace acr_tls {
   /**
    * Ed25519 signature with the public key derived from seed here (pub nil) or once per server configuration
    * (pub given), which saves one of the two secret scalar multiplications per signature. Both use one base-point
-   * table and the masked fixed-window lookup, so no table read depends on a key bit.
+   * table and the masked fixed-window lookup, so no table read depends on a key bit; S = r + k*a mod L uses the
+   * constant-time fixed-limb exp.crypto_scalar25519 arithmetic (no BigInt, no secret branches).
    */
   // local
   function edSignCore(seed: string, pub: string | null, msg: string): string {
@@ -1285,7 +1057,7 @@ export namespace acr_tls {
     const rEnc = edEncodePoint(edScalarmultBase(rSc));
     const kHash = sha512((rEnc + pub_2 + msg));
     const k = edHashToScalar(kHash);
-    const sv = decimalToLe32(al_str(al_mod((al_int(le32Decimal(rSc)) + (al_int(le32Decimal(k)) * al_int(le32Decimal(a)))), 7237005577332262213973186563042994240857116359379907606001950938285454250989n)));
+    const sv = edScalarMuladdCt(rSc, k, a);
     return (rEnc + sv);
   }
 
@@ -1316,7 +1088,7 @@ export namespace acr_tls {
       return null;
     } else {
       const sv = al_sub(sig, 32n, 64n);
-      if ((al_int(le32Decimal(sv)) >= 7237005577332262213973186563042994240857116359379907606001950938285454250989n)) {
+      if ((!al_truthy(edScalarLtLCt(sv)))) {
         return null;
       } else {
         const rBytes = al_sub(sig, 0n, 32n);

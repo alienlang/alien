@@ -16,6 +16,7 @@
     ecdsa-p256-sign-impl rsa-pss-sha256-verify-impl rsa-pkcs1-sha256-verify-impl der-wrap der-seq
     der-bitstring ed25519-oid P256Point)
   (import exp.crypto_field25519)
+  (import exp.crypto_scalar25519)
 
   ;; ============================================================
   ;; 1. Byte helpers and constant-time comparison
@@ -81,8 +82,8 @@
   (def u24-be-at ((s str) (i i64)) -> i64
     (fxor (fxshl (byte s i) 16) (fxor (fxshl (byte s (fx+ i 1)) 8) (byte s (fx+ i 2)))))
 
-  ;; Encode the exact integer written in decimal text as 32 little-endian bytes. Ed25519 scalar reduction uses exact
-  ;; local arithmetic and crosses function boundaries as decimal text or bytes (strict typing has no BigInt type).
+  ;; Encode the exact integer written in decimal text as 32 little-endian bytes, for public constants in self-checks
+  ;; (strict typing has no BigInt type; secret Ed25519 scalars use exp.crypto_scalar25519 instead).
   (def decimal-to-le32 ((dec str)) -> str
     (let* ((number (int dec))
            (radix 18446744073709551616)
@@ -367,13 +368,10 @@
            (a (cat (bytes-byte b0) (sub a-bytes 1 31) (bytes-byte b31))))
       (cons a (sub h 32 64))))
 
-  ;; Reduce the 64-byte little-endian hash modulo the group order.
+  ;; Reduce the 64-byte little-endian hash modulo the group order with the constant-time fixed-limb
+  ;; exp.crypto_scalar25519 reduction (no BigInt or decimal-string conversion of secret nonces).
   (def ed-hash-to-scalar ((h str)) -> str
-    (decimal-to-le32
-      (str (mod (+ (int (le32-decimal (sub h 0 32)))
-                   (* 115792089237316195423570985008687907853269984665640564039457584007913129639936
-                      (int (le32-decimal (sub h 32 64)))))
-                7237005577332262213973186563042994240857116359379907606001950938285454250989))))
+    (ed-reduce64-ct h))
 
   ;; ============================================================
   ;; 6. Public-key verification: NIST P-256 and RSA
