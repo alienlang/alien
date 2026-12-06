@@ -3320,9 +3320,10 @@ func xaNormOptTypeIn(inner any, stbl any, isstypes any, tpset any, allow_alltp a
 	}
 }
 
-// Tests whether a normalized runtime type descriptor is the closed-union form `(or m1 m2 ...)`.
+// Tests whether a normalized runtime type descriptor is the closed-union form `(or m1 m2 ...)`
+// (or the flow-narrowed `(or-inf m1 m2 ...)` variant the mono pass builds on false branches).
 func xaNormOrDescP(c any) any {
-	return (pairp(c) && alEq(alHead(c), alSym("or")))
+	return (pairp(c) && (alEq(alHead(c), alSym("or")) || alEq(alHead(c), alSym("or-inf"))))
 }
 
 // Tests whether a normalized runtime type descriptor carries no runtime information (`any`-like), so a
@@ -3564,9 +3565,9 @@ func xaTypName(typ any) any {
 	}
 }
 
-// Formats a compound runtime type descriptor (`(or m ...)`, `(opt . inner)`) for diagnostics.
+// Formats a compound runtime type descriptor (`(or m ...)`, `(or-inf m ...)`, `(opt . inner)`) for diagnostics.
 func xaTypDescName(typ any) any {
-	if alEq(alHead(typ), alSym("or")) {
+	if (alEq(alHead(typ), alSym("or")) || alEq(alHead(typ), alSym("or-inf"))) {
 		return alCat("(or", alCat(xaTypNameJoin(alTail(typ), ""), ")"))
 	} else if alEq(alHead(typ), alSym("opt")) {
 		return alCat("(? ", alCat(xaTypName(alTail(typ)), ")"))

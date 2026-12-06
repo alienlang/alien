@@ -748,6 +748,7 @@ function xaInternalOpNameP(hn) {
     "__xa_mod_top",
     "__xa_contract_fail",
     "__xa_contract_nonnegative",
+    "__xa_contract_assert",
     "__xa_str_range_eq",
     "__xa_str_range_to_str",
     "__xa_slice_chk",

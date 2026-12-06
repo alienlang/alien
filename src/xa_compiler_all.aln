@@ -182011,9 +182011,10 @@ zE U2 ^ !zE0 #AA
         ((xa-norm-or-desc-p c) (cons 'opt c))
         (t 0)))))
 
-;; Tests whether a normalized runtime type descriptor is the closed-union form `(or m1 m2 ...)`.
+;; Tests whether a normalized runtime type descriptor is the closed-union form `(or m1 m2 ...)`
+;; (or the flow-narrowed `(or-inf m1 m2 ...)` variant the mono pass builds on false branches).
 (def xa-norm-or-desc-p (c)
-  (and (pairp c) (eq (car c) 'or)))
+  (and (pairp c) (or (eq (car c) 'or) (eq (car c) 'or-inf))))
 
 ;; Tests whether a normalized runtime type descriptor carries no runtime information (`any`-like), so a
 ;; union containing it degrades to the unguarded `0` descriptor.
@@ -182167,10 +182168,10 @@ zE U2 ^ !zE0 #AA
     ((pairp typ) (xa-typ-desc-name typ))
     (t "any")))
 
-;; Formats a compound runtime type descriptor (`(or m ...)`, `(opt . inner)`) for diagnostics.
+;; Formats a compound runtime type descriptor (`(or m ...)`, `(or-inf m ...)`, `(opt . inner)`) for diagnostics.
 (def xa-typ-desc-name (typ)
   (cond
-    ((eq (car typ) 'or) (cat "(or" (cat (xa-typ-name-join (cdr typ) "") ")")))
+    ((or (eq (car typ) 'or) (eq (car typ) 'or-inf)) (cat "(or" (cat (xa-typ-name-join (cdr typ) "") ")")))
     ((eq (car typ) 'opt) (cat "(? " (cat (xa-typ-name (cdr typ)) ")")))
     (t "any")))
 
@@ -186583,6 +186584,7 @@ zE U2 ^ !zE0 #AA
     "__xa_recv_stash_take" "__xa_recv_stash_put" "__xa_recv_deadline" "__xa_recv_mbox_raw"
     "__xa_uniq" "__xa_while" "__xa_setq" "__xa_str_range_to_sym" "__xa_map_get_str_range"
     "__xa_mod_priv_meta" "__xa_mod_meta" "__xa_mod_top" "__xa_contract_fail" "__xa_contract_nonnegative"
+    "__xa_contract_assert"
     "__xa_str_range_eq" "__xa_str_range_to_str" "__xa_slice_chk" "__xa_struct_meta"
     "__xa_data_meta" "__xa_type_meta" "__xa_par_run" "__xa_future" "__xa_par_vec" "__xa_par_ref"
     "__xa_ffi_cb"))
@@ -197584,8 +197586,9 @@ zE U2 ^ !zE0 #AA
          (xa-scan-export-c f rem mod))
         ((and (pairp f) (equal (car f) 'defvar)) (xa-scan-defvar f rem mod))
         (t
-         (let* ((v (cdr (cdr (cdr mod))))
-                (mod2 (xa-cmod-with-v mod (put v 4 (cons f (at v 4))))))
+         (let* ((f1 (xa-ref-lower-asserts f (xa-cmod-contracts-p mod)))
+                (v (cdr (cdr (cdr mod))))
+                (mod2 (xa-cmod-with-v mod (put v 4 (cons f1 (at v 4))))))
            (xa-scan-top-raw rem mod2)))))))))
 
 ;; Zero-allocation spine-walking step for `xa-scan-has-ffi-cb-p`, pushing only nested compound subforms.
@@ -198081,7 +198084,7 @@ zE U2 ^ !zE0 #AA
          (reqs (xa-append-fast preqs (car cr)))
          (enss (if (null retpred) (nth 1 cr) (cons retpred (nth 1 cr))))
          (decs (nth 2 cr))
-         (real-body (nth 3 cr))
+         (real-body (xa-ref-lower-asserts (nth 3 cr) (xa-cmod-contracts-p mod)))
          (hascon (or (not (null reqs)) (not (null enss)) (not (null decs))))
          (decl-rc (if (car sig) (xa-air-l-ret-count-from-type rawret) nil))
          (puniq (if (cdr pu) (car pu) nil))
@@ -199447,9 +199450,9 @@ zE U2 ^ !zE0 #AA
           (cond
             ((or (and truth (equal hn "and")) (and (null truth) (equal hn "or")))
              (xa-typ-f64-test-vars (xa-typ-f64-push-tests args truth rem) env funs mset acc))
-            ((and truth (not (null (xa-sym-mono-eq-fact hn args env funs mset))))
+            ((not (null (xa-sym-mono-eq-fact hn args env funs mset truth)))
              (xa-typ-f64-test-vars rem env funs mset
-               (cons (xa-sym-mono-eq-fact hn args env funs mset) acc)))
+               (cons (xa-sym-mono-eq-fact hn args env funs mset truth) acc)))
             ((and (pairp args) (null (cdr args)))
              (let* ((name (xa-bi-name hn))
                     (isnot (equal name "not"))
@@ -199476,7 +199479,7 @@ zE U2 ^ !zE0 #AA
 ;; narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
 (def xa-typ-pred-refine-one (tp tgt)
   (cond
-    ((xa-sym-lit-p tgt) (if (or (null tp) (equal tp 0) (equal tp "sym") (equal tp "__err__")) tgt tp))
+    ((or (xa-sym-lit-p tgt) (and (pairp tgt) (eq (car tgt) 'sym-not))) (xa-sym-mono-refine tp tgt))
     ((equal tgt "f64")
      (if (or (equal tp 1)
            (and (stringp tp) (not (xa-str-in tp "f64" "opt:f64" "float" "any" "__err__" "num" "opt:num"))))
@@ -201036,27 +201039,37 @@ zE U2 ^ !zE0 #AA
     acc
     (xa-gtyp-or-add-list (cdr ms) (xa-gtyp-or-add (car ms) acc))))
 
-;; Finalizes canonicalized union members into `T`, `("or" ms)`, or their nullable `("?" ...)` wrapper.
-(def xa-gtyp-mk-or-fin (rs optp)
+;; Finalizes canonicalized union members into `T`, `("or" ms)` (or `("or" ms 'inf)` when `inf` is non-nil),
+;; or their nullable `("?" ...)` wrapper.
+(def xa-gtyp-mk-or-fin-k (rs optp inf)
   (cond
     ((null rs) (if optp "nil" nil))
     ((null (cdr rs)) (if optp (xa-gtyp-mk-opt (car rs)) (car rs)))
-    (t (let ((u (list "or" rs))) (if optp (xa-gtyp-mk-opt u) u)))))
+    (t (let ((u (if inf (list "or" rs 'inf) (list "or" rs)))) (if optp (xa-gtyp-mk-opt u) u)))))
+
+;; Finalizes canonicalized declared union members into `T`, `("or" ms)`, or their nullable `("?" ...)` wrapper.
+(def xa-gtyp-mk-or-fin (rs optp)
+  (xa-gtyp-mk-or-fin-k rs optp nil))
 
 ;; Maximum member count of one canonical closed union; it bounds the member-by-member search the unifier
 ;; runs for union subtyping.
 (def xa-gtyp-or-lim () 32)
 
-;; Constructs the canonical closed-union type of `ms`: flattened, deduplicated, `any`-absorbing, with
-;; `"nil"` members hoisted into a surrounding `("?" ...)`.
-(def xa-gtyp-mk-or (ms)
+;; Constructs the canonical closed-union type of `ms`, carrying the optional `'inf` provenance marker when
+;; `inf` is non-nil (for inferred branch joins and narrowed symbol unions).
+(def xa-gtyp-mk-or-k (ms inf)
   (let ((acc (xa-gtyp-or-add-list ms (cons nil nil))))
     (if (eq acc 'any)
       nil
       (let ((rs (reverse (car acc))))
         (if (> (xa-list-len rs) (xa-gtyp-or-lim))
           (error "Type error: closed union exceeds the member type budget")
-          (xa-gtyp-mk-or-fin rs (cdr acc)))))))
+          (xa-gtyp-mk-or-fin-k rs (cdr acc) inf))))))
+
+;; Constructs the canonical closed-union type of `ms`: flattened, deduplicated, `any`-absorbing, with
+;; `"nil"` members hoisted into a surrounding `("?" ...)`.
+(def xa-gtyp-mk-or (ms)
+  (xa-gtyp-mk-or-k ms nil))
 
 ;; Tests whether `nil` is a value of some member of a closed union (`"nil"`, `"bool"`, a `list` of any
 ;; shape, or a nullable `(? T)` member), so `nil` may flow into `(or (list i64) str)` and `(or bool i64)`.
@@ -201555,7 +201568,7 @@ zE U2 ^ !zE0 #AA
          (xa-gtyp-resolve-ev (car ts) subst (cons (list 5 nil (cdr ts) expl) kstk) (+ n 1))))
       ((xa-gtyp-or-p d)
        (let ((ms (nth 1 d)))
-         (xa-gtyp-resolve-ev (car ms) subst (cons (list 9 nil (cdr ms)) kstk) (+ n 1))))
+         (xa-gtyp-resolve-ev (car ms) subst (cons (list 9 nil (cdr ms) (xa-nth-safe 2 d)) kstk) (+ n 1))))
       ((and (pairp d) (equal (car d) "?"))
        (xa-gtyp-resolve-ev (nth 1 d) subst (cons (list 6 (xa-nth-safe 2 d)) kstk) (+ n 1)))
       ((and (pairp d) (equal (car d) "fn"))
@@ -201621,10 +201634,11 @@ zE U2 ^ !zE0 #AA
              (xa-gtyp-resolve-ev (car todo) subst (cons (list 7 (nth 1 fr) (nth 2 fr) (nth 3 fr) ndone (cdr todo)) rem) n))))
         ((equal kind 9)
          (let ((ndone (cons val (nth 1 fr)))
-               (todo (nth 2 fr)))
+               (todo (nth 2 fr))
+               (inf (nth 3 fr)))
            (if (null todo)
-             (xa-gtyp-resolve-cont (xa-gtyp-mk-or (reverse ndone)) subst rem n)
-             (xa-gtyp-resolve-ev (car todo) subst (cons (list 9 ndone (cdr todo)) rem) n))))
+             (xa-gtyp-resolve-cont (xa-gtyp-mk-or-k (reverse ndone) inf) subst rem n)
+             (xa-gtyp-resolve-ev (car todo) subst (cons (list 9 ndone (cdr todo) inf) rem) n))))
         ((equal kind 10)
          (xa-gtyp-resolve-cont (xa-gtyp-mk-vn-k (nth 1 fr) val (nth 2 fr) (nth 3 fr)) subst rem n))
         (t
@@ -202750,7 +202764,7 @@ zE U2 ^ !zE0 #AA
        (xa-gtyp-strip-vec-tp-ev (car ts) (cons (list 5 nil (cdr ts) expl) kstk))))
     ((xa-gtyp-or-p t0)
      (let ((ms (nth 1 t0)))
-       (xa-gtyp-strip-vec-tp-ev (car ms) (cons (list 9 nil (cdr ms)) kstk))))
+       (xa-gtyp-strip-vec-tp-ev (car ms) (cons (list 9 nil (cdr ms) (xa-nth-safe 2 t0)) kstk))))
     ((equal (car t0) "?")
      (xa-gtyp-strip-vec-tp-ev (nth 1 t0) (cons (list 6 (xa-nth-safe 2 t0)) kstk)))
     ((equal (car t0) "fn")
@@ -202816,10 +202830,11 @@ zE U2 ^ !zE0 #AA
              (xa-gtyp-strip-vec-tp-ev (car rest) (cons (list 7 (nth 1 fr) (nth 2 fr) (nth 3 fr) ndone (cdr rest)) rem)))))
         ((equal kind 9)
          (let ((ndone (cons val (nth 1 fr)))
-               (rest (nth 2 fr)))
+               (rest (nth 2 fr))
+               (inf (nth 3 fr)))
            (if (null rest)
-             (xa-gtyp-strip-vec-tp-cont (xa-gtyp-mk-or (reverse ndone)) rem)
-             (xa-gtyp-strip-vec-tp-ev (car rest) (cons (list 9 ndone (cdr rest)) rem)))))
+             (xa-gtyp-strip-vec-tp-cont (xa-gtyp-mk-or-k (reverse ndone) inf) rem)
+             (xa-gtyp-strip-vec-tp-ev (car rest) (cons (list 9 ndone (cdr rest) inf) rem)))))
         ((equal kind 10)
          (xa-gtyp-strip-vec-tp-cont (xa-gtyp-mk-vn-k (nth 1 fr) val (nth 2 fr) (nth 3 fr)) rem))
         (t
@@ -207266,10 +207281,11 @@ zE U2 ^ !zE0 #AA
              (xa-gtyp-fresh-uvs-eval (car todo) tmap uvmap (cons (list 5 ndone (cdr todo) expl) rem) gid))))
         ((equal kind 9)
          (let ((ndone (cons val (nth 1 fr)))
-               (todo (nth 2 fr)))
+               (todo (nth 2 fr))
+               (inf (nth 3 fr)))
            (if (null todo)
-             (xa-gtyp-fresh-uvs-cont (xa-gtyp-mk-or (reverse ndone)) tmap uvmap rem gid)
-             (xa-gtyp-fresh-uvs-eval (car todo) tmap uvmap (cons (list 9 ndone (cdr todo)) rem) gid))))
+             (xa-gtyp-fresh-uvs-cont (xa-gtyp-mk-or-k (reverse ndone) inf) tmap uvmap rem gid)
+             (xa-gtyp-fresh-uvs-eval (car todo) tmap uvmap (cons (list 9 ndone (cdr todo) inf) rem) gid))))
         ((equal kind 10)
          (xa-gtyp-fresh-uvs-cont (xa-gtyp-mk-vn-k (nth 1 fr) val (nth 2 fr) (nth 3 fr)) tmap uvmap rem gid))
         (t
@@ -207296,7 +207312,7 @@ zE U2 ^ !zE0 #AA
        (xa-gtyp-fresh-uvs-eval (car ts) tmap uvmap (cons (list 5 nil (cdr ts) (xa-nth-safe 2 tp)) kstk) gid)))
     ((xa-gtyp-or-p tp)
      (let ((ms (nth 1 tp)))
-       (xa-gtyp-fresh-uvs-eval (car ms) tmap uvmap (cons (list 9 nil (cdr ms)) kstk) gid)))
+       (xa-gtyp-fresh-uvs-eval (car ms) tmap uvmap (cons (list 9 nil (cdr ms) (xa-nth-safe 2 tp)) kstk) gid)))
     ((and (pairp tp) (equal (car tp) "?"))
      (xa-gtyp-fresh-uvs-eval (nth 1 tp) tmap uvmap (cons (list 6) kstk) gid))
     ((and (pairp tp) (equal (car tp) "fn"))
@@ -207349,10 +207365,11 @@ zE U2 ^ !zE0 #AA
              (xa-gtyp-inst-poly-eval (car todo) min_gid uvmap (cons (list 5 ndone (cdr todo) expl) rem) gid))))
         ((equal kind 9)
          (let ((ndone (cons val (nth 1 fr)))
-               (todo (nth 2 fr)))
+               (todo (nth 2 fr))
+               (inf (nth 3 fr)))
            (if (null todo)
-             (xa-gtyp-inst-poly-cont (xa-gtyp-mk-or (reverse ndone)) min_gid uvmap rem gid)
-             (xa-gtyp-inst-poly-eval (car todo) min_gid uvmap (cons (list 9 ndone (cdr todo)) rem) gid))))
+             (xa-gtyp-inst-poly-cont (xa-gtyp-mk-or-k (reverse ndone) inf) min_gid uvmap rem gid)
+             (xa-gtyp-inst-poly-eval (car todo) min_gid uvmap (cons (list 9 ndone (cdr todo) inf) rem) gid))))
         ((equal kind 10)
          (xa-gtyp-inst-poly-cont (xa-gtyp-mk-vn-k (nth 1 fr) val (nth 2 fr) (nth 3 fr)) min_gid uvmap rem gid))
         (t
@@ -207376,7 +207393,7 @@ zE U2 ^ !zE0 #AA
        (xa-gtyp-inst-poly-eval (car ts) min_gid uvmap (cons (list 5 nil (cdr ts) (xa-nth-safe 2 tp)) kstk) gid)))
     ((xa-gtyp-or-p tp)
      (let ((ms (nth 1 tp)))
-       (xa-gtyp-inst-poly-eval (car ms) min_gid uvmap (cons (list 9 nil (cdr ms)) kstk) gid)))
+       (xa-gtyp-inst-poly-eval (car ms) min_gid uvmap (cons (list 9 nil (cdr ms) (xa-nth-safe 2 tp)) kstk) gid)))
     ((and (pairp tp) (equal (car tp) "?"))
      (xa-gtyp-inst-poly-eval (nth 1 tp) min_gid uvmap (cons (list 6) kstk) gid))
     ((and (pairp tp) (equal (car tp) "fn"))
@@ -207659,7 +207676,7 @@ zE U2 ^ !zE0 #AA
          (let ((ms (nth 1 ty)))
            (if (null (pairp ms))
              (xa-gtyp-rw-eff-cont ty fneff emap mode kstk)
-             (xa-gtyp-rw-eff-eval (car ms) fneff emap mode (cons (list 5 nil (cdr ms)) kstk)))))
+             (xa-gtyp-rw-eff-eval (car ms) fneff emap mode (cons (list 5 nil (cdr ms) (xa-nth-safe 2 ty)) kstk)))))
         ((equal tg "u")
          (xa-gtyp-rw-eff-eval (nth 1 ty) fneff emap mode (cons (list 6 (nth 2 ty)) kstk)))
         ((equal tg "eff")
@@ -207696,10 +207713,11 @@ zE U2 ^ !zE0 #AA
              (xa-gtyp-rw-eff-eval (car todo) fneff emap mode (cons (list 3 ndone (cdr todo) (nth 3 fr)) rem)))))
         ((equal k 5)
          (let ((ndone (cons val (nth 1 fr)))
-               (todo (nth 2 fr)))
+               (todo (nth 2 fr))
+               (inf (nth 3 fr)))
            (if (null todo)
-             (xa-gtyp-rw-eff-cont (xa-gtyp-mk-or (reverse ndone)) fneff emap mode rem)
-             (xa-gtyp-rw-eff-eval (car todo) fneff emap mode (cons (list 5 ndone (cdr todo)) rem)))))
+             (xa-gtyp-rw-eff-cont (xa-gtyp-mk-or-k (reverse ndone) inf) fneff emap mode rem)
+             (xa-gtyp-rw-eff-eval (car todo) fneff emap mode (cons (list 5 ndone (cdr todo) inf) rem)))))
         ((equal k 6)
          (xa-gtyp-rw-eff-eval (nth 1 fr) fneff emap mode (cons (list 7 val) rem)))
         ((equal k 7)
@@ -209392,7 +209410,7 @@ zE U2 ^ !zE0 #AA
      (xa-gtyp-erase-uvset-eval (nth 1 t0) uvset (cons (list 6) kstk)))
     ((xa-gtyp-or-p t0)
      (let ((ms (nth 1 t0)))
-       (xa-gtyp-erase-uvset-eval (car ms) uvset (cons (list 9 nil (cdr ms)) kstk))))
+       (xa-gtyp-erase-uvset-eval (car ms) uvset (cons (list 9 nil (cdr ms) (xa-nth-safe 2 t0)) kstk))))
     ((equal (car t0) "u")
      (xa-gtyp-erase-uvset-eval (nth 1 t0) uvset (cons (list 3 (nth 2 t0)) kstk)))
     ((equal (car t0) "vn")
@@ -209434,10 +209452,11 @@ zE U2 ^ !zE0 #AA
              (xa-gtyp-erase-uvset-eval (car rest) uvset (cons (list 5 ndone (cdr rest) expl) rem)))))
         ((equal kind 9)
          (let ((ndone (cons val (nth 1 fr)))
-               (rest (nth 2 fr)))
+               (rest (nth 2 fr))
+               (inf (nth 3 fr)))
            (if (null rest)
-             (xa-gtyp-erase-uvset-cont (xa-gtyp-mk-or (reverse ndone)) uvset rem)
-             (xa-gtyp-erase-uvset-eval (car rest) uvset (cons (list 9 ndone (cdr rest)) rem)))))
+             (xa-gtyp-erase-uvset-cont (xa-gtyp-mk-or-k (reverse ndone) inf) uvset rem)
+             (xa-gtyp-erase-uvset-eval (car rest) uvset (cons (list 9 ndone (cdr rest) inf) rem)))))
         ((equal kind 10)
          (xa-gtyp-erase-uvset-cont (xa-gtyp-mk-vn-k (nth 1 fr) val (nth 2 fr) (nth 3 fr)) uvset rem))
         (t (xa-gtyp-erase-uvset-cont (xa-gtyp-mk-opt val) uvset rem))))))
@@ -226463,12 +226482,17 @@ zE U2 ^ !zE0 #AA
     ((and (pairp tp) (equal (car tp) "or") (xa-sym-all-lit-p (nth 1 tp))) (nth 1 tp))
     (t nil)))
 
-;; Closed singleton symbol members of a MONO-pass type (`"sym:x"` or `(or m ...)`), else `nil`.
+;; Closed singleton symbol members of a MONO-pass type (`"sym:x"`, `(or m ...)`, or narrowed `(or-inf m ...)`), else `nil`.
 (def xa-sym-members-mono (tp)
   (cond
     ((xa-sym-lit-p tp) (list tp))
-    ((and (pairp tp) (eq (car tp) 'or) (xa-sym-all-lit-p (cdr tp))) (cdr tp))
+    ((and (pairp tp) (or (eq (car tp) 'or) (eq (car tp) 'or-inf)) (xa-sym-all-lit-p (cdr tp))) (cdr tp))
     (t nil)))
+
+;; Tests whether a generic closed-union descriptor carries the `'inf` provenance marker added by branch joins
+;; and flow-sensitive narrowing, distinguishing inferred unions from declared annotations.
+(def xa-sym-or-inf-p (tp)
+  (and (pairp tp) (equal (car tp) "or") (not (null (xa-nth-safe 2 tp)))))
 
 ;; Maximum number of members a joined closed symbol union keeps before widening to plain `sym`, bounding the
 ;; descriptors a long chain of symbol-returning branches can build.
@@ -226491,12 +226515,17 @@ zE U2 ^ !zE0 #AA
   (or (equal tp "sym") (not (null (xa-sym-members-gen tp)))))
 
 ;; Branch join of two generic-pass singleton symbol types or closed symbol unions: `(if c 'get 'post)` joins
-;; to `(or 'get 'post)`, mixing with non-singleton `sym` (or overflowing the union budget) widens cleanly to
-;; `sym`, and any non-symbol side returns `nil` so the caller keeps its ordinary join.
+;; to `("or" ("sym:get" "sym:post") 'inf)`, mixing with non-singleton `sym` (or overflowing the union budget)
+;; widens cleanly to `sym`, and joining two identical DECLARED closed unions preserves declared provenance.
 (def xa-sym-join-gen (d1 d2)
   (cond
     ((and (equal d1 "sym") (xa-sym-symish-p d2)) "sym")
     ((and (equal d2 "sym") (xa-sym-symish-p d1)) "sym")
+    ((and (xa-gtyp-or-p d1) (xa-gtyp-or-p d2)
+          (null (xa-sym-or-inf-p d1)) (null (xa-sym-or-inf-p d2))
+          (xa-sym-all-lit-p (nth 1 d1)) (xa-sym-all-lit-p (nth 1 d2))
+          (xa-gtyp-or-set-eq-p (nth 1 d1) (nth 1 d2)))
+     d1)
     (t
      (let ((a (xa-sym-members-gen d1))
            (b (xa-sym-members-gen d2)))
@@ -226506,7 +226535,7 @@ zE U2 ^ !zE0 #AA
            (cond
              ((> (xa-list-len ms) (xa-sym-join-lim)) "sym")
              ((null (cdr ms)) (car ms))
-             (t (list "or" ms)))))))))
+             (t (list "or" ms 'inf)))))))))
 
 ;; Branch-join result for the generic join's union arm: the exact closed symbol union when both sides are
 ;; symbol types, else the ordinary `(or d1 d2)` descriptor.
@@ -226608,7 +226637,8 @@ zE U2 ^ !zE0 #AA
     nil))
 
 ;; Narrowing of a non-nullable type through `(eq x 'nm)`: the true branch keeps the single member and the
-;; false branch drops it (`"__err__"` when nothing survives, which marks the branch unreachable).
+;; false branch drops it (`"__err__"` when nothing survives, which marks the branch unreachable). A multi-member
+;; narrowed remainder carries the `'inf` provenance marker so a catch-all `case` in that branch stays open.
 (def xa-sym-narrow-in (cur nm truth)
   (let ((ms (xa-sym-members-gen cur)))
     (cond
@@ -226621,7 +226651,7 @@ zE U2 ^ !zE0 #AA
            ((equal (xa-list-len rest) (xa-list-len ms)) nil)
            ((null rest) (cons t "__err__"))
            ((null (cdr rest)) (cons t (car rest)))
-           (t (cons t (list "or" rest)))))))))
+           (t (cons t (list "or" rest 'inf)))))))))
 
 ;; Flow-sensitive narrowing of a local's generic type through a symbol equality test, carrying a nullable
 ;; `(? T)` wrapper into the false branch (the test says nothing about `nil` there).
@@ -226651,8 +226681,9 @@ zE U2 ^ !zE0 #AA
       (cons (str v) nm))))
 
 ;; Mono-pass fact an unshadowed 2-argument `eq`/`equal` test against a quoted symbol literal proves about an
-;; unmutated local on its TRUE branch: `(local . "sym:<name>")`, or `nil` when the test proves nothing.
-(def xa-sym-mono-eq-fact (hn args env funs mset)
+;; unmutated local: `(local . "sym:<name>")` on its TRUE branch and `(local . (sym-not . <name>))` on its FALSE
+;; branch, or `nil` when the test proves nothing.
+(def xa-sym-mono-eq-fact (hn args env funs mset truth)
   (cond
     ((null (xa-str-in (xa-bi-name hn) "eq" "equal")) nil)
     ((and (null (xa-bi-alias-p hn)) (or (xa-sb-has-p hn env) (xa-sb-has-p hn funs))) nil)
@@ -226661,7 +226692,32 @@ zE U2 ^ !zE0 #AA
      (let ((pr (xa-sym-eq-test-pair args mset)))
        (if (or (null pr) (null (xa-sb-has-p (car pr) env)))
          nil
-         (cons (car pr) (xa-sym-mk (cdr pr))))))))
+         (cons (car pr) (if truth (xa-sym-mk (cdr pr)) (cons 'sym-not (cdr pr)))))))))
+
+;; Narrowing of a mono-pass local descriptor through a positive singleton equality (`"sym:<name>"`) or negative
+;; subtraction (`(sym-not . <name>)`), preserving an outer `(opt ...)` wrapper on the false branch.
+(def xa-sym-mono-refine (tp tgt)
+  (let* ((isopt (and (pairp tp) (eq (car tp) 'opt)))
+         (isopt-s (and (stringp tp) (xa-typ-is-opt-p tp)))
+         (inner (cond (isopt (cdr tp)) (isopt-s (xa-typ-opt-inner tp)) (t tp)))
+         (ms (xa-sym-members-mono inner)))
+    (if (and (pairp tgt) (eq (car tgt) 'sym-not))
+      (if (null ms)
+        tp
+        (let ((rest (xa-sym-drop-name ms (cdr tgt) nil)))
+          (cond
+            ((equal (xa-list-len rest) (xa-list-len ms)) tp)
+            ((null rest) (if (or isopt isopt-s) "nil" 'dead))
+            ((null (cdr rest))
+             (if (or isopt isopt-s) (cat "opt:" (car rest)) (car rest)))
+            (t
+             (let ((u (cons 'or-inf rest)))
+               (if (or isopt isopt-s) (cons 'opt u) u))))))
+      (let ((nm (xa-sym-lit-name tgt)))
+        (cond
+          ((not (null ms)) (if (xa-sym-name-member-p nm ms) tgt 'dead))
+          ((or (null inner) (equal inner 0) (equal inner "sym") (equal inner "__err__")) tgt)
+          (t tp))))))
 
 ;; Refines the flow environment of one branch of an `(eq x 'name)` / `(equal x 'name)` test, leaving it
 ;; untouched when the test names no unmutated local or the local's type learns nothing.
@@ -226820,15 +226876,16 @@ zE U2 ^ !zE0 #AA
     (or (not (null (cdr sc))) (null (xa-sym-case-missing ms (car sc))))))
 
 ;; Generic-pass entry: verifies a `case` whose scrutinee has a closed singleton symbol type and reports
-;; whether the form is total; every other scrutinee keeps the caller's `hasdef`. The generic pass also INFERS
-;; closed types (branch joins, `(eq x 'a)` narrowing) and its type terms carry no provenance (every resolve
-;; rebuilds a union canonically), so it cannot tell an annotation from an inference and gives a `case` with a
-;; catch-all only the open scan; the mono pass owns the declared-union check there (`xa-sym-case-exh-mono`).
+;; whether the form is total; every other scrutinee keeps the caller's `hasdef`. Declared closed unions of
+;; two or more members (`("or" ms)` without `'inf`) keep the unreachable-arm typo check even under a catch-all,
+;; while inferred branch joins and narrowed unions (`("or" ms 'inf)`) and lone singletons keep the open scan.
 (def xa-sym-case-chk-gen (scrut vt cls hasdef)
   (if (null (xa-sym-case-scrut-ok-p scrut))
     hasdef
     (let ((ms (xa-sym-members-gen vt)))
-      (if (null ms) hasdef (or (xa-sym-case-verify ms cls nil) hasdef)))))
+      (if (null ms)
+        hasdef
+        (or (xa-sym-case-verify ms cls (and (pairp (cdr ms)) (null (xa-sym-or-inf-p vt)))) hasdef)))))
 
 ;; Generic-pass inference entry: the non-raising exhaustiveness probe behind the exact `case` join.
 (def xa-sym-case-exh-gen (scrut vt cls hasdef)
@@ -226848,15 +226905,16 @@ zE U2 ^ !zE0 #AA
     (xa-sym-case-exh-gen scrut vt cls hasdef)))
 
 ;; Mono-pass entry: raises the Wave-T12 `case` diagnostics (the legacy pass runs first, so it owns the
-;; message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check. The mono
-;; pass joins branches to plain `sym`, so a closed union of two or more members reaches it only through an
-;; annotation and keeps the unreachable-arm check under a catch-all; a lone singleton may be a literal
-;; (`(let ((m 'get)) ...)`, `(def g () 'get)`) or an `(eq x 'get)` narrowing, so it gets the open scan.
+;; message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check. Declared
+;; multi-member unions `(or ...)` keep the unreachable-arm check under a catch-all, while false-branch narrowed
+;; `(or-inf ...)` unions and lone singletons get the open scan.
 (def xa-sym-case-exh-mono (scrut cls env state)
   (if (null (xa-sym-case-scrut-ok-p scrut))
     nil
-    (let ((ms (xa-sym-members-mono (xa-typ-infer-val scrut env state))))
-      (if (null ms) nil (xa-sym-case-verify ms cls (pairp (cdr ms)))))))
+    (let* ((vt (xa-typ-infer-val scrut env state))
+           (ms (xa-sym-members-mono vt))
+           (isinf (and (pairp vt) (eq (car vt) 'or-inf))))
+      (if (null ms) nil (xa-sym-case-verify ms cls (and (pairp (cdr ms)) (null isinf)))))))
 
 ;;; ============================================================================
 ;;; 6. Mono-Pass Compatibility Helpers (relocated from `xa_comp_mac.aln`)
@@ -228032,9 +228090,22 @@ zE U2 ^ !zE0 #AA
 ;;; Parameter, return, field and alias rewriting
 ;;; ---------------------------------------------------------------------------
 
-;; Splits a type annotation into `(base-type . predicate-for-target)`, handling a refined alias name, an inline
-;; refinement spec, and an inline spec stacked on a refined alias; nil when nothing is refined.
-(def xa-ref-type-pred (rawt to rtab tnames tpset ctx)
+;; Peels outer nullable `(? ...)` wrappers off `rawt`, returning `(inner . depth)` tail-recursively.
+(def xa-ref-unwrap-opt (rawt depth)
+  (if (and (pairp rawt) (xa-proper-list-p rawt) (equal (xa-list-len rawt) 2)
+           (symbolp (car rawt)) (equal (xa-ref-low (car rawt)) "?"))
+    (xa-ref-unwrap-opt (nth 1 rawt) (+ depth 1))
+    (cons rawt depth)))
+
+;; Re-applies `depth` nullable `(? ...)` type wrappers around `base` tail-recursively.
+(def xa-ref-rewrap-opt (base depth)
+  (if (<= depth 0)
+    base
+    (xa-ref-rewrap-opt (list '? base) (- depth 1))))
+
+;; Splits a non-nullable type annotation into `(base-type . predicate-for-target)`, handling a refined alias
+;; name, an inline refinement spec, and an inline spec stacked on a refined alias; nil when unrefined.
+(def xa-ref-type-pred-base (rawt to rtab tnames tpset ctx)
   (cond
     ((and (symbolp rawt) (not (null rawt)))
      (let ((p (xa-ref-alias-pred (xa-ref-low rawt) to rtab)))
@@ -228048,6 +228119,16 @@ zE U2 ^ !zE0 #AA
                 (inner (xa-ref-bind-pred (xa-ref-conj-list (cdr (cdr rawt))) (nth 1 rawt) to))
                 (outer (if (symbolp base) (xa-ref-alias-pred (xa-ref-low base) to rtab) nil)))
            (cons base (xa-ref-conj outer inner))))))))
+
+;; Splits a type annotation into `(base-type . predicate-for-target)`, including nullable `(? T)` wrappers
+;; whose predicate is guarded by `(if (null to) t <pred>)`; nil when unrefined.
+(def xa-ref-type-pred (rawt to rtab tnames tpset ctx)
+  (let* ((uw (xa-ref-unwrap-opt rawt 0))
+         (r (xa-ref-type-pred-base (car uw) to rtab tnames tpset ctx)))
+    (cond
+      ((null r) nil)
+      ((> (cdr uw) 0) (cons (xa-ref-rewrap-opt (car r) (cdr uw)) (list 'if (list 'null to) t (cdr r))))
+      (t r))))
 
 ;; Rewrites one `(x T)` / `(x T pred)` binder spec so a refined type contributes its predicate to the inline
 ;; refinement slot; every other shape is kept verbatim for the existing parameter validation.
@@ -228070,16 +228151,18 @@ zE U2 ^ !zE0 #AA
     (t (xa-ref-rw-binders (cdr ps) rtab tnames tpset ctx
          (cons (xa-ref-rw-binder (car ps) rtab tnames tpset ctx) acc)))))
 
-;; Rewrites a `->` return annotation so a refined return type becomes the `(T pred)` refinement the contract
-;; lowering already turns into an `ensures` over `result`.
+;; Rewrites a `->` return annotation so a refined return type (including nullable `(? Port)`) becomes the
+;; `(T pred)` refinement the contract lowering already turns into an `ensures` over `result`.
 (def xa-ref-rw-ret (rawret rtab tnames tpset ctx)
   (cond
     ((and (symbolp rawret) (not (null rawret)))
      (let ((p (xa-ref-alias-pred (xa-ref-low rawret) 'result rtab)))
        (if (null p) rawret (list rawret p))))
-    ((and (pairp rawret) (xa-proper-list-p rawret) (equal (xa-list-len rawret) 2) (symbolp (car rawret)))
-     (let ((p (xa-ref-alias-pred (xa-ref-low (car rawret)) 'result rtab)))
-       (if (null p) (xa-ref-rw-ret-spec rawret rtab tnames tpset ctx) (list (car rawret) (xa-ref-conj p (nth 1 rawret))))))
+    ((and (pairp rawret) (xa-proper-list-p rawret) (equal (xa-list-len rawret) 2))
+     (let ((r (xa-ref-type-pred (car rawret) 'result rtab tnames tpset ctx)))
+       (if (null r)
+         (xa-ref-rw-ret-spec rawret rtab tnames tpset ctx)
+         (list (car r) (xa-ref-conj (cdr r) (nth 1 rawret))))))
     (t (xa-ref-rw-ret-spec rawret rtab tnames tpset ctx))))
 
 ;; Return-position half of `xa-ref-type-pred`: rewrites an inline refinement spec in a `->` annotation.
@@ -228087,8 +228170,25 @@ zE U2 ^ !zE0 #AA
   (let ((r (xa-ref-type-pred rawret 'result rtab tnames tpset ctx)))
     (if (null r) rawret (list (car r) (cdr r)))))
 
-;; Rewrites one `def` / `def-` / `defun` / `defun-local`: parameter refinements and the return refinement, with
-;; the capability annotation and body left exactly as written.
+;; Rewrites each slot of a `-> (values T0 T1 ...)` return type into `(base-values . ensures-forms)`, binding
+;; slot `idx` to `result` / `__xa_cr<idx>` to match `xa-contract-result-names`.
+(def xa-ref-rw-values-slots (slots idx rtab tnames tpset ctx bacc eacc)
+  (if (null (pairp slots))
+    (cons (cons 'values (reverse bacc)) (reverse eacc))
+    (let* ((rsym (if (equal idx 0) 'result (sym (cat "__xa_cr" (str idx)))))
+           (r (xa-ref-type-pred (car slots) rsym rtab tnames tpset ctx)))
+      (if (null r)
+        (xa-ref-rw-values-slots (cdr slots) (+ idx 1) rtab tnames tpset ctx (cons (car slots) bacc) eacc)
+        (xa-ref-rw-values-slots (cdr slots) (+ idx 1) rtab tnames tpset ctx
+          (cons (car r) bacc) (cons (list 'ensures (cdr r)) eacc))))))
+
+;; True when `rawret` is a multi-value `(values T0 ...)` return annotation.
+(def xa-ref-values-ret-p (rawret)
+  (and (pairp rawret) (xa-proper-list-p rawret) (>= (xa-list-len rawret) 2)
+    (symbolp (car rawret)) (equal (xa-ref-low (car rawret)) "values")))
+
+;; Rewrites one `def` / `def-` / `defun` / `defun-local`: parameter refinements and the return refinement
+;; (including `(? Port)` and multi-value `(values Port ...)` slots), leaving capabilities and body intact.
 (def xa-ref-rw-def (f rtab tnames)
   (let* ((hdr (nth 1 f))
          (tps (if (pairp hdr) (nth 2 (xa-parse-fn-hdr hdr "Function error")) nil))
@@ -228097,8 +228197,12 @@ zE U2 ^ !zE0 #AA
          (nps (xa-ref-rw-binders (nth 2 f) rtab tnames tpset ctx nil))
          (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
          (hasret (nth 0 sig))
-         (nret (if hasret (xa-ref-rw-ret (nth 1 sig) rtab tnames tpset ctx) nil))
-         (withcap (if (nth 2 sig) (cons (nth 3 sig) (nth 4 sig)) (nth 4 sig)))
+         (rawret (if hasret (nth 1 sig) nil))
+         (isvals (and hasret (xa-ref-values-ret-p rawret)))
+         (vr (if isvals (xa-ref-rw-values-slots (cdr rawret) 0 rtab tnames tpset ctx nil nil) nil))
+         (nret (cond (isvals (car vr)) (hasret (xa-ref-rw-ret rawret rtab tnames tpset ctx)) (t nil)))
+         (body (if (and isvals (not (null (cdr vr)))) (xa-append-fast (cdr vr) (nth 4 sig)) (nth 4 sig)))
+         (withcap (if (nth 2 sig) (cons (nth 3 sig) body) body))
          (nrest (if hasret (cons '-> (cons nret withcap)) withcap)))
     (cons (car f) (cons hdr (cons nps nrest)))))
 
@@ -228222,16 +228326,109 @@ zE U2 ^ !zE0 #AA
              (tail (if (nth 0 sig) (cons '-> (cons rett withcap)) withcap)))
         (cons (car x) (cons (car r) tail))))))
 
-;; Rewrites a rebuilt node when it turned out to be a `lambda`, after its own children are done, so a guard
-;; this pass synthesizes is never walked again.
-(def xa-ref-lam-fix (node rtab tnames)
-  (if (xa-ref-lam-form-p node) (xa-ref-rw-lam node rtab tnames) node))
+;; Builds one contract-assertion marker for a refined `let`/`let*`/`bind` binder, lowered to an `if`/`__xa_contract_fail`
+;; check under `--check-contracts` and erased to `nil` otherwise.
+(def xa-ref-mk-assert (pred who nm)
+  (list '__xa_contract_assert pred
+    (cat "Contract violation: " (cat who (cat " binder " (cat (str nm) " failed refinement check"))))))
 
-;; Explicit-stack post-order walk rewriting every `lambda` reachable in an expression tree, skipping quoted data.
+;; Rewrites one parallel `let`/`par-let` binding list, checking each refined binding inside its own initializer
+;; expression `(let (((nm Base) init)) (__xa_contract_assert ...) nm)` so parallel sibling bindings cannot
+;; capture top-level function calls in the refinement predicate. Returns `(rewritten-bnds . changed-p)`.
+(def xa-ref-rw-let-bnds (bnds who rtab tnames bacc chg)
+  (if (null (pairp bnds))
+    (cons (reverse bacc) chg)
+    (let ((b (car bnds)))
+      (if (and (pairp b) (xa-proper-list-p b) (equal (xa-list-len b) 2)
+               (pairp (car b)) (xa-proper-list-p (car b)) (equal (xa-list-len (car b)) 2)
+               (symbolp (car (car b))) (not (null (car (car b)))))
+        (let* ((nm (car (car b)))
+               (r (xa-ref-type-pred (nth 1 (car b)) nm rtab tnames nil who)))
+          (if (null r)
+            (xa-ref-rw-let-bnds (cdr bnds) who rtab tnames (cons b bacc) chg)
+            (let ((wrapped (list 'let (list (list (list nm (car r)) (nth 1 b)))
+                             (xa-ref-mk-assert (cdr r) who nm) nm)))
+              (xa-ref-rw-let-bnds (cdr bnds) who rtab tnames
+                (cons (list (list nm (car r)) wrapped) bacc) t))))
+        (xa-ref-rw-let-bnds (cdr bnds) who rtab tnames (cons b bacc) chg)))))
+
+;; Wraps sequential `let*` bindings from right to left so each refined binder's assertion runs immediately after
+;; its own binding, before any subsequent initializer can read it.
+(def xa-ref-fold-letstar (rbnds body rtab tnames)
+  (if (null rbnds)
+    body
+    (let* ((b (car rbnds))
+           (g (if (and (pairp b) (xa-proper-list-p b) (equal (xa-list-len b) 2)
+                       (pairp (car b)) (xa-proper-list-p (car b)) (equal (xa-list-len (car b)) 2)
+                       (symbolp (car (car b))) (not (null (car (car b)))))
+                (let* ((nm (car (car b)))
+                       (r (xa-ref-type-pred (nth 1 (car b)) nm rtab tnames nil "let*")))
+                  (if (null r) nil (cons (list (list nm (car r)) (nth 1 b)) (xa-ref-mk-assert (cdr r) "let*" nm))))
+                nil))
+           (nb (if (null g) b (car g)))
+           (nbody (if (null g)
+                    (list (cons 'let (cons (list nb) body)))
+                    (list (cons 'let (cons (list nb) (cons (cdr g) body)))))))
+      (xa-ref-fold-letstar (cdr rbnds) nbody rtab tnames))))
+
+;; Rewrites a `let`, `let*`, or `par-let` form whose typed binders carry refinements, leaving unrefined forms verbatim.
+(def xa-ref-rw-let-form (node hn rtab tnames)
+  (if (or (null (xa-proper-list-p node)) (< (xa-list-len node) 3)
+          (null (pairp (nth 1 node))) (null (xa-proper-list-p (nth 1 node))))
+    node
+    (let ((r (xa-ref-rw-let-bnds (nth 1 node) hn rtab tnames nil nil)))
+      (cond
+        ((null (cdr r)) node)
+        ((equal hn "let*")
+         (car (xa-ref-fold-letstar (reverse (nth 1 node)) (cdr (cdr node)) rtab tnames)))
+        (t (cons (car node) (cons (car r) (cdr (cdr node)))))))))
+
+;; Rewrites a `bind`/`mv-let` binder list, returning `(rewritten-vars . guards)`.
+(def xa-ref-rw-bind-vars (vars who rtab tnames vacc gacc)
+  (if (null (pairp vars))
+    (cons (reverse vacc) (reverse gacc))
+    (let ((v (car vars)))
+      (if (and (pairp v) (xa-proper-list-p v) (equal (xa-list-len v) 2)
+               (symbolp (car v)) (not (null (car v))))
+        (let* ((nm (car v))
+               (r (xa-ref-type-pred (nth 1 v) nm rtab tnames nil who)))
+          (if (null r)
+            (xa-ref-rw-bind-vars (cdr vars) who rtab tnames (cons v vacc) gacc)
+            (xa-ref-rw-bind-vars (cdr vars) who rtab tnames
+              (cons (list nm (car r)) vacc)
+              (cons (xa-ref-mk-assert (cdr r) who nm) gacc))))
+        (xa-ref-rw-bind-vars (cdr vars) who rtab tnames (cons v vacc) gacc)))))
+
+;; Rewrites a `bind` or `mv-let` form whose typed binders carry refinements, leaving unrefined forms verbatim.
+(def xa-ref-rw-bind-form (node hn rtab tnames)
+  (if (or (null (xa-proper-list-p node)) (< (xa-list-len node) 4)
+          (null (pairp (nth 1 node))) (null (xa-proper-list-p (nth 1 node))))
+    node
+    (let ((r (xa-ref-rw-bind-vars (nth 1 node) hn rtab tnames nil nil)))
+      (if (null (cdr r))
+        node
+        (cons (car node) (cons (car r) (cons (nth 2 node) (xa-append-fast (cdr r) (cdr (cdr (cdr node)))))))))))
+
+;; Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`bind`/`mv-let`, after its
+;; own children are done, so guards this pass synthesizes are never walked again.
+(def xa-ref-lam-fix (node rtab tnames)
+  (cond
+    ((xa-ref-lam-form-p node) (xa-ref-rw-lam node rtab tnames))
+    ((and (pairp node) (symbolp (car node)))
+     (let ((hn (xa-ref-low (car node))))
+       (cond
+         ((xa-str-in hn "let" "let*" "par-let") (xa-ref-rw-let-form node hn rtab tnames))
+         ((xa-str-in hn "bind" "mv-let") (xa-ref-rw-bind-form node hn rtab tnames))
+         (t node))))
+    (t node)))
+
+;; Explicit-stack post-order walk rewriting every `lambda` and refined `let`/`bind` reachable in an expression
+;; tree, skipping quoted and quasiquoted data/templates.
 (def xa-ref-lam-eval (x rtab tnames kstk)
   (cond
     ((null (pairp x)) (xa-ref-lam-cont x rtab tnames kstk))
-    ((and (symbolp (car x)) (equal (xa-ref-low (car x)) "quote")) (xa-ref-lam-cont x rtab tnames kstk))
+    ((and (symbolp (car x)) (xa-str-in (xa-ref-low (car x)) "quote" "quasiquote"))
+     (xa-ref-lam-cont x rtab tnames kstk))
     (t (xa-ref-lam-eval (car x) rtab tnames (cons (list 0 (cdr x)) kstk)))))
 
 ;; Continuation machine of `xa-ref-lam-eval` rebuilding each visited cons cell and rewriting completed lambdas.
@@ -228313,7 +228510,7 @@ zE U2 ^ !zE0 #AA
             (rem (cdr stk))
             (hs (xa-ref-low2 (car x))))
        (cond
-         ((equal hs "quote") (xa-ref-lam-refined-p rem))
+         ((xa-str-in hs "quote" "quasiquote") (xa-ref-lam-refined-p rem))
          ((and (equal hs "lambda") (pairp (cdr x))
             (or (xa-ref-binders-refined-p (nth 1 x))
                 (and (pairp (cdr (cdr x))) (xa-ref-ret-refined-p (cdr (cdr x))))))
@@ -228383,7 +228580,6 @@ zE U2 ^ !zE0 #AA
         (xa-ref-chk-no-self (cdr names) rtab)
         (error (cat "Type error: refinement predicate of " (cat nm (cat " may not name the refined type alias " hit))))))))
 
-
 ;; Rewrites one `trait` or `impl` member definition. Parameter refinements are desugared exactly as on a
 ;; top-level definition. A refined RETURN becomes a leading `ensures` instead of the `(T pred)` return slot:
 ;; the slot changes the member's declared return type, which both the trait/impl signature comparison and
@@ -228398,13 +228594,20 @@ zE U2 ^ !zE0 #AA
          (ctx (cat (xa-ref-low (car f)) (cat " " (str (xa-def-hdr-name hdr)))))
          (nps (xa-ref-rw-binders (nth 2 f) rtab tnames tpset ctx nil))
          (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
-         (rawret (if (nth 0 sig) (nth 1 sig) nil))
-         (nr (if (nth 0 sig) (xa-ref-rw-ret rawret rtab tnames tpset ctx) nil))
-         (refined (and (nth 0 sig) (null (equal nr rawret))
+         (hasret (nth 0 sig))
+         (rawret (if hasret (nth 1 sig) nil))
+         (isvals (and hasret (xa-ref-values-ret-p rawret)))
+         (vr (if isvals (xa-ref-rw-values-slots (cdr rawret) 0 rtab tnames tpset ctx nil nil) nil))
+         (nr (if (and hasret (null isvals)) (xa-ref-rw-ret rawret rtab tnames tpset ctx) nil))
+         (refined (and hasret (null isvals) (null (equal nr rawret))
                     (pairp nr) (xa-proper-list-p nr) (equal (xa-list-len nr) 2)))
-         (body (if refined (cons (list 'ensures (nth 1 nr)) (nth 4 sig)) (nth 4 sig)))
+         (body (cond
+                 ((and isvals (not (null (cdr vr)))) (xa-append-fast (cdr vr) (nth 4 sig)))
+                 (refined (cons (list 'ensures (nth 1 nr)) (nth 4 sig)))
+                 (t (nth 4 sig))))
          (withcap (if (nth 2 sig) (cons (nth 3 sig) body) body))
-         (nrest (if (nth 0 sig) (cons '-> (cons (if refined (car nr) rawret) withcap)) withcap)))
+         (nret (cond (isvals (car vr)) (refined (car nr)) (t rawret)))
+         (nrest (if hasret (cons '-> (cons nret withcap)) withcap)))
     (cons (car f) (cons hdr (cons nps nrest)))))
 
 ;; Rewrites the member definitions of a `trait` or `impl` body, so an `impl` method and a trait default method
@@ -228589,6 +228792,51 @@ zE U2 ^ !zE0 #AA
       (if (xa-fn-eff-syntax-p r)
         r
         (error "Type error: a type alias effect parameter needs an effect argument")))))
+
+;; Fast pre-scan checking whether an expression tree contains any `__xa_contract_assert` marker.
+(def xa-ref-has-assert-p (stk)
+  (cond
+    ((null stk) nil)
+    ((null (pairp (car stk))) (xa-ref-has-assert-p (cdr stk)))
+    (t
+     (let ((x (car stk))
+           (rem (cdr stk)))
+       (cond
+         ((and (symbolp (car x)) (xa-str-in (xa-ref-low (car x)) "quote" "quasiquote")) (xa-ref-has-assert-p rem))
+         ((and (symbolp (car x)) (equal (str (car x)) "__xa_contract_assert")) t)
+         (t (xa-ref-has-assert-p (cons (car x) (cons (cdr x) rem)))))))))
+
+;; Explicit-stack post-order walk lowering every `(__xa_contract_assert pred msg)` marker to an active
+;; `(if pred nil (__xa_contract_fail msg))` check when `check-p` is non-nil, or erasing it to `nil` otherwise.
+(def xa-ref-lower-assert-ev (x check-p kstk)
+  (cond
+    ((null (pairp x)) (xa-ref-lower-assert-cont x check-p kstk))
+    ((and (symbolp (car x)) (xa-str-in (xa-ref-low (car x)) "quote" "quasiquote"))
+     (xa-ref-lower-assert-cont x check-p kstk))
+    (t (xa-ref-lower-assert-ev (car x) check-p (cons (list 0 (cdr x)) kstk)))))
+
+;; Continuation machine of `xa-ref-lower-assert-ev`, rewriting completed `__xa_contract_assert` nodes.
+(def xa-ref-lower-assert-cont (val check-p kstk)
+  (if (null kstk)
+    val
+    (let* ((fr (car kstk))
+           (rem (cdr kstk)))
+      (if (equal (car fr) 0)
+        (xa-ref-lower-assert-ev (nth 1 fr) check-p (cons (list 1 val) rem))
+        (let* ((node (cons (nth 1 fr) val))
+               (out (if (and (symbolp (car node)) (equal (str (car node)) "__xa_contract_assert")
+                             (pairp (cdr node)) (pairp (cdr (cdr node))))
+                      (if check-p
+                        (list 'if (nth 1 node) nil (list '__xa_contract_fail (nth 2 node)))
+                        nil)
+                      node)))
+          (xa-ref-lower-assert-cont out check-p rem))))))
+
+;; Entry point lowering `__xa_contract_assert` markers inside `x` only when the fast pre-scan finds one.
+(def xa-ref-lower-asserts (x check-p)
+  (if (xa-ref-has-assert-p (list x))
+    (xa-ref-lower-assert-ev x check-p nil)
+    x))
 
 ;; Parses a decimal non-negative integer string `s` starting at `idx`, returning the integer value.
 (def xa-parse-uint-str (s idx acc)
