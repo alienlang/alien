@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 137 fns, 19 structs | 81 effectful]
+% [Alien pure view (erlang) | 138 fns, 19 structs | 81 effectful]
 % effects: spawn=12
 -module(acr_h2).
 -export([make_h2frame/4, h2frame_ftype/1, h2frame_flags/1, h2frame_stream_id/1, h2frame_payload/1, hpackctx_entries/1, hpackctx_size/1, hpackctx_max_size/1, acr_h2_preface/0, acr_h2_encode_frame/4, acr_h2_decode_frame/2, acr_h2_frame_settings/1, acr_h2_frame_settings_ack/0, acr_h2_frame_ping/2, acr_h2_frame_goaway/3, acr_h2_frame_rst_stream/2, acr_h2_frame_window_update/2, acr_h2_hpack_int_encode/3, acr_h2_huffman_encode/1, acr_h2_huffman_decode/1, acr_h2_hpack_new/1, acr_h2_hpack_set_max_size/2, acr_h2_hpack_set_proto_max/2, acr_h2_hpack_encode/3, acr_h2_max_header_list/0, acr_h2_hpack_int_decode/3, acr_h2_hpack_decode/2, acr_h2_tcp_transport/1, acr_h2_make_transport/3, acr_h2_response/3, acr_h2_req_method/1, acr_h2_req_path/1, acr_h2_req_scheme/1, acr_h2_req_authority/1, acr_h2_req_headers/1, acr_h2_req_body/1, acr_h2_resp_status/1, acr_h2_resp_headers/1, acr_h2_resp_body/1, acr_h2_req_trailers/1, acr_h2_default_max_body/0, acr_h2_max_conn_buffer/0, acr_h2_max_pending_ctl/0, acr_h2_max_ctl_frames/0, acr_h2_reader_window/0, acr_h2_serve_transport_opts/4, acr_h2_serve_transport/2, acr_h2_start_opts/4, acr_h2_start/2, acr_h2_serve/2, acr_h2_port/1, acr_h2_stop/1, acr_h2_connect_transport_opts/4, acr_h2_connect_transport/3, acr_h2_connect_opts/3, acr_h2_connect/2, acr_h2_request_async/5, acr_h2_request_async_within/6, acr_h2_await/2, acr_h2_request_timeout/6, acr_h2_request/5, acr_h2_reset_stream/3, acr_h2_cancel_stream/2, acr_h2_ping/3, acr_h2_close/1]).
@@ -2310,15 +2310,41 @@ cli_cancel_stream(Cs, Sid, ErrCode) ->
         false -> h2clistate_with_queue(Cs, cli_queue_remove(h2clistate_queue(Cs), Sid, nil))
     end.
 
-%% Register a PING waiter; a payload already outstanding (live or stale) or more than 64
-%% outstanding pings are refused so ACKs always correlate with exactly one waiter.
+%% Find the payload key of the oldest stale (timed-out, reply-to=nil) PING entry, or nil if none.
+% local
+% -spec cli_oldest_stale_ping(#{string() => h2pingwait()}, list(string()), string() | nil, integer()) -> string() | nil.
+cli_oldest_stale_ping(Pings, Ks, BestK, BestTok) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> BestK;
+        false ->
+            K = al_car(Ks),
+            W = maps:get(K, Pings, nil),
+            Tok = h2pingwait_token(W),
+            case (al_null(h2pingwait_reply_to(W)) andalso
+                ((BestK =:= nil orelse BestK =:= []) orelse (Tok < BestTok))) of
+                true -> cli_oldest_stale_ping(Pings, al_cdr(Ks), K, Tok);
+                false -> cli_oldest_stale_ping(Pings, al_cdr(Ks), BestK, BestTok)
+            end
+    end.
+
+%% Register a PING waiter; refuses any payload already in the 64-slot table (live or stale) to
+%% prevent ACK aliasing, and refuses when all 64 slots hold live waiters. When full for a distinct
+%% fresh payload, evicts the oldest stale timed-out entry so transient timeouts cannot wedge PINGs.
 % local
 % !caps: !actors
 % -spec cli_on_ping_req(h2clistate(), pid(), string()) -> h2clistate().
 cli_on_ping_req(Cs, ReplyTo, Opaque8) ->
-    Pings = h2clistate_pings(Cs),
+    Pings0 = h2clistate_pings(Cs),
     Cself = self(),
     Tok = h2clistate_ping_seq(Cs),
+    Evict = case ((not maps:is_key(Opaque8, Pings0)) andalso (al_len(Pings0) >= 64)) of
+        true -> cli_oldest_stale_ping(Pings0, maps:keys(Pings0), nil, 0);
+        false -> nil
+    end,
+    Pings = case (Evict =:= nil orelse Evict =:= []) of
+        true -> Pings0;
+        false -> maps:remove(Evict, Pings0)
+    end,
     case (maps:is_key(Opaque8, Pings) orelse (al_len(Pings) >= 64)) of
         true ->
             (ReplyTo ! {h2pingstarted, Cself, -1}),
@@ -2558,8 +2584,9 @@ acr_h2_cancel_stream(Client, StreamId) ->
     true.
 
 %% Send an HTTP/2 PING with an 8-byte opaque payload and wait up to timeout-ms for its ACK; returns
-%% nil on timeout (the waiter is then marked stale), when the same payload is still outstanding, or
-%% when 64 pings are already outstanding.
+%% nil on timeout (the waiter is marked stale), when the same payload is still present in the 64-slot
+%% table (live or stale), or when 64 live pings are already outstanding. Callers should use distinct
+%% payloads when keepalives may time out.
 % !caps: !actors
 % -spec acr_h2_ping(h2client(), string(), integer()) -> string() | nil.
 acr_h2_ping(Client, Opaque8, TimeoutMs) ->

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 540 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 541 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4778,7 +4778,8 @@ def xa_nvl_pk3(rev, i, ma, mb, mc, stk):
     if (rev is None):
         return stk
     else:
-        return xa_nvl_pk3(tail(rev), (i - 1), ma, mb, mc, cons(cons((ma if al_equal(i, 0) else (mb if al_equal(i, 1) else mc)), head(rev)), stk))
+        m = (ma if al_equal(i, 0) else (mb if al_equal(i, 1) else mc))
+        return xa_nvl_pk3(tail(rev), (i - 1), ma, mb, mc, cons(cons(m, head(rev)), stk))
 
 # Counts the proper prefix length of a possibly dotted list during literal normalization.
 def xa_nvl_list_len(x, n):
@@ -4800,6 +4801,15 @@ def xa_nvl_pop_n(n, vals, acc):
         return cons(acc, vals)
     else:
         return xa_nvl_pop_n((n - 1), tail(vals), cons(head(vals), acc))
+
+# True when rebuilt spine `a` has every element and its terminal tail `eq` to `b` (for O(n) copy-on-write).
+def xa_nvl_same_p(a, b):
+    if al_eq(a, b):
+        return True
+    elif (pairp(a) and pairp(b) and al_eq(head(a), head(b))):
+        return xa_nvl_same_p(tail(a), tail(b))
+    else:
+        return None
 
 # Normalizes an f64 atom: stays bare inside quotes and quasiquote templates, errors as a `case` key,
 # and wraps in `(quote <f64>)` in code.
@@ -4850,20 +4860,20 @@ def xa_nvl_visit_qq_pair(kind, x, stk, vals):
         n = xa_nvl_list_len(x, 0)
         dtl = xa_nvl_list_tail(x)
         stk1 = (
-            cons(cons(kind, dtl), cons(cons(7, n), stk))
+            cons(cons(kind, dtl), cons(cons(7, cons(n, x)), stk))
             if (not (dtl is None))
-            else cons(cons(2, cons(n, None)), stk)
+            else cons(cons(2, [n, None, x]), stk)
         )
         return xa_nvl_loop(xa_nvl_pk3(xa_nvl_rev_kids(x, None), (n - 1), kind, kind, kind, stk1), vals)
     elif ((al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")) and
         pairp(tl) and
         (tail(tl) is None)):
         nk = (1 if al_equal(kind, 10) else (kind - 1))
-        return xa_nvl_loop(cons(cons(1, hd), cons(cons(nk, head(tl)), cons(cons(2, cons(2, None)), stk))), vals)
+        return xa_nvl_loop(cons(cons(1, hd), cons(cons(nk, head(tl)), cons(cons(2, [2, None, x]), stk))), vals)
     elif (al_equal(hn, "quasiquote") and pairp(tl) and (tail(tl) is None)):
-        return xa_nvl_loop(cons(cons(1, hd), cons(cons((kind + 1), head(tl)), cons(cons(2, cons(2, None)), stk))), vals)
+        return xa_nvl_loop(cons(cons(1, hd), cons(cons((kind + 1), head(tl)), cons(cons(2, [2, None, x]), stk))), vals)
     else:
-        return xa_nvl_loop(cons(cons(kind, hd), cons(cons(kind, tl), cons(cons(8, None), stk))), vals)
+        return xa_nvl_loop(cons(cons(kind, hd), cons(cons(kind, tl), cons(cons(8, x), stk))), vals)
 
 # Schedules child normalization for a cons list according to `xa-nvl-modes` and handles improper dotted tails.
 def xa_nvl_visit_pair(kind, x, stk, vals):
@@ -4875,9 +4885,9 @@ def xa_nvl_visit_pair(kind, x, stk, vals):
         hn = (string_downcase(str(head(x))) if symbolp(head(x)) else "")
         md = xa_nvl_modes(kind, hn)
         stk1 = (
-            cons(cons(nth(2, md), tl), cons(cons(7, n), stk))
+            cons(cons(nth(2, md), tl), cons(cons(7, cons(n, x)), stk))
             if ((not (tl is None)) and (al_equal(kind, 4) or (al_equal(kind, 6) and f64p(tl))))
-            else cons(cons(2, cons(n, tl)), stk)
+            else cons(cons(2, [n, tl, x]), stk)
         )
         return xa_nvl_loop(xa_nvl_pk3(xa_nvl_rev_kids(x, None), (n - 1), head(md), nth(1, md), nth(2, md), stk1), vals)
 
@@ -4894,7 +4904,7 @@ def xa_nvl_visit(kind, x, stk, vals):
         return xa_nvl_loop(stk, cons(x, vals))
 
 # Explicit-stack driver normalizing raw `#(...)` vectors and f64 literals identically across file and
-# data-reader paths.
+# data-reader paths, reusing unchanged pairs by identity (`eq`) so shared datums never split.
 def xa_nvl_loop(stk, vals):
     if (stk is None):
         return head(vals)
@@ -4903,16 +4913,18 @@ def xa_nvl_loop(stk, vals):
         kind = head(fr)
         x = tail(fr)
         if al_equal(kind, 2):
-            pr = xa_nvl_pop_n(head(x), vals, tail(x))
-            return xa_nvl_loop(tail(stk), cons(head(pr), tail(pr)))
+            pr = xa_nvl_pop_n(head(x), vals, nth(1, x))
+            return xa_nvl_loop(tail(stk), cons((nth(2, x) if al_truthy(xa_nvl_same_p(head(pr), nth(2, x))) else head(pr)), tail(pr)))
         elif al_equal(kind, 3):
             pr = xa_nvl_pop_n(x, vals, None)
             return xa_nvl_loop(tail(stk), cons(cons(sym("__xa_vec_lit"), head(pr)), tail(pr)))
         elif al_equal(kind, 7):
-            pr = xa_nvl_pop_n(x, tail(vals), head(vals))
-            return xa_nvl_loop(tail(stk), cons(head(pr), tail(pr)))
+            pr = xa_nvl_pop_n(head(x), tail(vals), head(vals))
+            return xa_nvl_loop(tail(stk), cons((tail(x) if al_truthy(xa_nvl_same_p(head(pr), tail(x))) else head(pr)), tail(pr)))
         elif al_equal(kind, 8):
-            return xa_nvl_loop(tail(stk), cons(cons(head(tail(vals)), head(vals)), tail(tail(vals))))
+            a = head(tail(vals))
+            d = head(vals)
+            return xa_nvl_loop(tail(stk), cons((x if (al_eq(a, head(x)) and al_eq(d, tail(x))) else cons(a, d)), tail(tail(vals))))
         else:
             return xa_nvl_visit(kind, x, tail(stk), vals)
 

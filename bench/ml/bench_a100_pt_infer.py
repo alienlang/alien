@@ -25,8 +25,9 @@ Usage:
   python3 bench/ml/bench_a100_pt_infer.py --mode bench --out-json pt_a100.json
   python3 bench/ml/bench_a100_pt_infer.py --mode dump-parity --parity-dir ./parity_tmp
   python3 bench/ml/bench_a100_pt_infer.py --mode check-parity --parity-dir ./parity_tmp
-  python3 bench/ml/bench_a100_pt_infer.py --mode merge --aln-json aln.json --pt-jsons pt.json \\
-      --parity-json parity.json --out-json bench/ml/results_a100_infer.json
+  python3 bench/ml/bench_a100_pt_infer.py --mode merge --aln-run-groups 'aln_r0.json;aln_r1.json;aln_r2.json' \\
+      --pt-run-groups 'pt_r0.json;pt_r1.json;pt_r2.json' --parity-json parity.json \\
+      --out-json bench/ml/results_a100_infer.json
 """
 
 from __future__ import annotations
@@ -1092,11 +1093,28 @@ def _normalize_gpu_name(name: Any, compute_cap: str = "8.0", vram_gib: int = 80)
     return s
 
 
+_PT_META_KEYS = (
+    "gpu", "torch_version", "triton_version", "cuda_runtime_version",
+    "cudnn_version", "cuda_driver_version", "pt_cublas_version",
+    "cublas_version", "hbm_peak_gbs", "tc_bf16_peak_tflops", "fp32_peak_tflops",
+)
+
+
 def _load_pt_run_group(paths: List[str]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     runs: Dict[str, Any] = {}
     meta: Dict[str, Any] = {}
+    raw_meta: Dict[str, Any] = {}
     for path in paths:
-        d = json.load(open(path))
+        with open(path) as f:
+            d = json.load(f)
+        this_meta = {k: d.get(k, "unknown") for k in _PT_META_KEYS}
+        if raw_meta and this_meta != raw_meta:
+            raise SystemExit(f"merge: PyTorch run metadata in {path} differs from the rest of its process group")
+        raw_meta = this_meta
+        for m, dts in d["runs"].items():
+            dup = set(dts) & set(runs.get(m, {}))
+            if dup:
+                raise SystemExit(f"merge: duplicate PyTorch cells {m}/{sorted(dup)} within one process group ({path})")
         if not meta:
             meta = {
                 k: d.get(k, "unknown")
@@ -1114,8 +1132,132 @@ def _load_pt_run_group(paths: List[str]) -> Tuple[Dict[str, Any], Dict[str, Any]
     return meta, runs
 
 
+def _check_distinct_inputs(groups: List[List[str]], label: str) -> None:
+    """Rejects any input file (by path or by content) reused across process groups or within one."""
+    seen: Dict[str, str] = {}
+    for grp in groups:
+        for path in grp:
+            digest = _file_sha256(path)
+            key = os.path.realpath(path)
+            if key in seen.values() or digest in seen:
+                raise SystemExit(f"merge: {label} input {path} is reused; each process must contribute its own file")
+            seen[digest] = key
+
+
+def _load_aln_run_group(paths: List[str]) -> Dict[str, Any]:
+    """Merges per-model Alien-ML JSON files from one independent process group into one run."""
+    merged: Dict[str, Any] = {}
+    handles: List[int] = []
+    for path in paths:
+        with open(path) as f:
+            d = json.load(f)
+        handles.append(int(d.get("active_handles_end", -1)))
+        meta = {k: v for k, v in d.items() if k not in ("runs", "active_handles_end")}
+        if not merged:
+            merged = dict(meta)
+            merged["runs"] = {}
+        elif meta != {k: v for k, v in merged.items() if k not in ("runs", "active_handles_end")}:
+            raise SystemExit(f"merge: Alien-ML run metadata in {path} differs from the rest of its process group")
+        for m, dts in d["runs"].items():
+            dup = set(dts) & set(merged["runs"].get(m, {}))
+            if dup:
+                raise SystemExit(f"merge: duplicate Alien-ML cells {m}/{sorted(dup)} within one process group ({path})")
+            merged["runs"].setdefault(m, {}).update(dts)
+    # A missing or negative count is a failure marker that must not be hidden by a clean sibling file.
+    merged["active_handles_end"] = -1 if any(h < 0 for h in handles) else max(handles, default=-1)
+    return merged
+
+
+def _cell_verdicts(h2h: Dict[str, Any], want: str) -> List[Dict[str, Any]]:
+    """Lists every cell whose winner is `want`; aln_minus_pt_pct < 0 means Alien-ML is faster."""
+    rows: List[Dict[str, Any]] = []
+    for m, dts in h2h.items():
+        for dt, phases in dts.items():
+            for ph, cells in phases.items():
+                for ck, c in cells.items():
+                    if c.get("winner") != want:
+                        continue
+                    a = c.get("aln_gpu_mean_ms", c.get("aln_step_ms"))
+                    pt = c.get("pt_best_gpu_mean_ms", c.get("pt_best_step_ms"))
+                    rows.append({
+                        "model": m, "dtype": dt, "phase": ph, "cell": ck, "aln_ms": a, "pt_best_ms": pt,
+                        "pt_best_mode": c.get("pt_best_mode"),
+                        "aln_minus_pt_pct": round(100.0 * (a - pt) / pt, 2) if pt else None,
+                    })
+    return rows
+
+
+def _diag_classic_cublas(paths: List[str], h2h: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Compares a classic-cuBLAS diagnostic Alien run (ALIEN_ML_NO_CUBLASLT_GEMM=1) with the headline cells."""
+    if not paths:
+        return []
+    diag = _load_aln_run_group(paths)
+    if int(diag.get("active_handles_end", -1)) != 0:
+        raise SystemExit("merge: classic-cuBLAS diagnostic run did not end with active_handles == 0")
+    rows: List[Dict[str, Any]] = []
+    for m, dts in diag["runs"].items():
+        for dt, phases in dts.items():
+            for ck, c in phases.get("prefill", {}).items():
+                head = h2h.get(m, {}).get(dt, {}).get("prefill", {}).get(ck)
+                if not head:
+                    continue
+                rows.append({
+                    "model": m, "dtype": dt, "cell": ck,
+                    "aln_cublaslt_ms": head["aln_gpu_mean_ms"],
+                    "aln_classic_cublas_ms": c["cudagraph_gpu_ms"],
+                    "pt_best_ms": head["pt_best_gpu_mean_ms"],
+                })
+    return rows
+
+
+def _wiring_ab(base_groups: List[List[str]], new_groups: List[List[str]]) -> Dict[str, Any]:
+    """Medians of interleaved before/after bench-binary processes (BHSD + 3-launch vs BSHD + fused)."""
+    if not base_groups or not new_groups:
+        return {}
+    _check_distinct_inputs(base_groups + new_groups, "wiring A/B")
+    base = [_load_aln_run_group(g) for g in base_groups]
+    new = [_load_aln_run_group(g) for g in new_groups]
+    if any("attn_path" in r for r in base) or not all("attn_path" in r for r in new):
+        raise SystemExit("merge: wiring A/B arms mislabeled (before arm must lack attn_path, after arm must record it)")
+    if any(int(r.get("active_handles_end", -1)) != 0 for r in base + new):
+        raise SystemExit("merge: a wiring A/B process did not end with active_handles == 0")
+    out: Dict[str, Any] = {}
+    for m, dts in new[0]["runs"].items():
+        for dt, phases in dts.items():
+            for ph, key in (("prefill", "cudagraph_gpu_ms"), ("decode", "step_ms")):
+                for ck in phases.get(ph, {}):
+                    try:
+                        b = float(statistics.median([r["runs"][m][dt][ph][ck][key] for r in base]))
+                        n = float(statistics.median([r["runs"][m][dt][ph][ck][key] for r in new]))
+                    except KeyError as exc:
+                        raise SystemExit(f"merge: wiring A/B cell {m}/{dt}/{ph}/{ck} missing in an arm ({exc})")
+                    out[f"{m}/{dt}/{ck}"] = {"before_ms": round(b, 4), "after_ms": round(n, 4),
+                                             "speedup": round(b / n, 3)}
+    return {"processes_before": len(base), "processes_after": len(new), "cells": out}
+
+
+def _sources_match_commit(commit: str) -> bool:
+    """True when the bench/test sources on disk are byte-identical to the measured commit."""
+    if not re.fullmatch(r"[0-9a-f]{40}", commit or ""):
+        return False
+    for path in ("bench/ml/bench_a100_pt_vs_aln_infer.aln", "tests/ml/m13_a100_infer_parity_test.aln",
+                 "bench/ml/bench_a100_pt_infer.py"):
+        try:
+            blob = subprocess.check_output(["git", "show", f"{commit}:{path}"], stderr=subprocess.DEVNULL)
+        except Exception:
+            return False
+        if hashlib.sha256(blob).hexdigest() != _file_sha256(path):
+            return False
+    return True
+
+
+def _git_head_commit() -> str:
+    out = _cmd_out(["git", "rev-parse", "HEAD"])
+    return out if re.fullmatch(r"[0-9a-f]{40}", out) else "unknown"
+
+
 def merge_scorecard(
-    aln_json_paths: List[str],
+    aln_run_groups: List[List[str]],
     pt_run_groups: List[List[str]],
     parity_json_path: str,
     out_json_path: str,
@@ -1124,9 +1266,21 @@ def merge_scorecard(
     pt_cublas_ver: str,
     aln_cublas_ver: str,
     clocks_locked: bool,
+    git_commit: str = "",
+    diag_nolt_paths: Optional[List[str]] = None,
+    ab_base_groups: Optional[List[List[str]]] = None,
+    ab_new_groups: Optional[List[List[str]]] = None,
+    allow_partial: bool = False,
 ) -> None:
-    aln_runs = [json.load(open(p)) for p in aln_json_paths]
-    parity = json.load(open(parity_json_path))
+    _check_distinct_inputs(aln_run_groups, "Alien-ML")
+    _check_distinct_inputs(pt_run_groups, "PyTorch")
+    aln_runs = [_load_aln_run_group(grp) for grp in aln_run_groups]
+    for i, a in enumerate(aln_runs[1:], start=1):
+        if {k: v for k, v in a.items() if k not in ("runs", "active_handles_end")} != \
+                {k: v for k, v in aln_runs[0].items() if k not in ("runs", "active_handles_end")}:
+            raise SystemExit(f"merge: Alien-ML process group {i} metadata (e.g. attn_path) differs from group 0")
+    with open(parity_json_path) as f:
+        parity = json.load(f)
     pt_loaded = [_load_pt_run_group(grp) for grp in pt_run_groups]
     pt_meta = pt_loaded[0][0]
     pt_run_dicts = [r for _, r in pt_loaded]
@@ -1282,9 +1436,16 @@ def merge_scorecard(
                 }
             h2h[m][dt] = {"prefill": pref, "decode": dec}
 
-    # Programmatic bottleneck diagnosis derived directly from measured 8B 3-process medians
+    n_cells = sum(len(c) for dts in h2h.values() for ph in dts.values() for c in ph.values())
+    if n_cells != 60 and not allow_partial:
+        raise SystemExit(f"merge: expected 60 head-to-head cells (3 models x 4 dtypes x 5), got {n_cells}; "
+                         "pass --allow-partial for a partial scorecard")
+
+    # Programmatic bottleneck diagnosis derived directly from measured 3-process medians
     m8 = h2h.get("llama3_8b", {})
     bf8_b1 = m8.get("bf16", {}).get("decode", {}).get("b1", {})
+    bf8_b8 = m8.get("bf16", {}).get("decode", {}).get("b8", {})
+    bf8_s128 = m8.get("bf16", {}).get("prefill", {}).get("s128", {})
     bf8_s512 = m8.get("bf16", {}).get("prefill", {}).get("s512", {})
     w4_8_b1 = m8.get("w4a16", {}).get("decode", {}).get("b1", {})
     w4_8_b32 = m8.get("w4a16", {}).get("decode", {}).get("b32", {})
@@ -1292,6 +1453,10 @@ def merge_scorecard(
     w8_8_b1 = m8.get("w8a16", {}).get("decode", {}).get("b1", {})
     w8_8_b32 = m8.get("w8a16", {}).get("decode", {}).get("b32", {})
     w8_8_s512 = m8.get("w8a16", {}).get("prefill", {}).get("s512", {})
+    pt_cells = _cell_verdicts(h2h, "pt")
+    tie_cells = _cell_verdicts(h2h, "tie")
+    classic_rows = _diag_classic_cublas(diag_nolt_paths or [], h2h)
+    wiring = _wiring_ab(ab_base_groups or [], ab_new_groups or [])
 
     # Determine git cleanliness ignoring results_a100_infer.json itself (the output being written)
     porcelain = _cmd_out(["git", "status", "--porcelain"])
@@ -1310,9 +1475,10 @@ def merge_scorecard(
         "provenance": {
             "generated_by": "bench/ml/bench_a100_pt_infer.py --mode merge",
             "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "git_commit": "head",
+            "git_commit": git_commit or _git_head_commit(),
             "git_branch": _cmd_out(["git", "rev-parse", "--abbrev-ref", "HEAD"]),
             "git_dirty": git_dirty,
+            "sources_match_git_commit": _sources_match_commit(git_commit or _git_head_commit()),
             "script_sha256": {
                 "bench_a100_pt_infer.py": _file_sha256("bench/ml/bench_a100_pt_infer.py"),
                 "bench_a100_pt_vs_aln_infer.aln": _file_sha256("bench/ml/bench_a100_pt_vs_aln_infer.aln"),
@@ -1329,16 +1495,18 @@ def merge_scorecard(
                 "identical_on_both_sides": True,
             },
             "pt_headline_baseline": "gpt-fast style: module-buffer KV caches + torch.compile(mode=default) captured inside manual CUDA Graph; W8A16 uses autotuned Triton Tensor-Core (M<=64) + explicit cast/cuBLAS BF16 (M>64); W4A16 uses non-zero 0x99 weights",
-            "ld_library_path_note": "On CUDA hosts where libcublas.so/libcuda.so live outside default loader paths, export LD_LIBRARY_PATH=<cuda_lib_dir>:$LD_LIBRARY_PATH before running alien-ml-rt and PyTorch.",
+            "ld_library_path_note": "On CUDA hosts where libcublas.so/libcuda.so live outside default loader paths, export LD_LIBRARY_PATH=<cuda_lib_dir>:$LD_LIBRARY_PATH for alien-ml-rt only (never for PyTorch, whose own RUNPATH libraries must win). Point it at the cuBLAS/cuBLASLt build PyTorch loads so aln_cublas_version == pt_cublas_version.",
             "reproduce_commands": {
-                "build_rt": "gcc -O3 -std=c11 -Iext/ml -o build/alien-ml-rt ext/ml/alien_ml_rt.c -ldl -lm -lpthread",
+                "build_rt": "gcc -std=c11 -O3 -march=native -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -Iext/ml -o build/alien-ml-rt ext/ml/alien_ml_rt.c -lm -lpthread -ldl",
                 "build_aln_bench": "./build/alien --file bench/ml/bench_a100_pt_vs_aln_infer.aln --lib-dir lib --bin build/bench_a100_aln -O2",
-                "parity_dump": "python3 bench/ml/bench_a100_pt_infer.py --mode dump-parity --parity-dir $TMPDIR/a100_parity",
+                "parity_dump": "${ALIEN_TORCH_PYTHON:-python3} bench/ml/bench_a100_pt_infer.py --mode dump-parity --parity-dir $TMPDIR/a100_parity",
                 "parity_aln": "./build/bench_a100_aln --call main -- --mode parity --parity-dir $TMPDIR/a100_parity --rt build/alien-ml-rt",
-                "parity_check": "python3 bench/ml/bench_a100_pt_infer.py --mode check-parity --parity-dir $TMPDIR/a100_parity --out-json $TMPDIR/parity.json",
-                "bench_aln_3x": "for r in 0 1 2; do ./build/bench_a100_aln --call main -- --mode bench --models llama3_1b,llama3_3b,llama3_8b --dtypes bf16,f32,w8a16,w4a16 --ctx-len 128 --iters 12 --rt build/alien-ml-rt --out-json $TMPDIR/aln_r$r.json; done",
-                "bench_pt_3x": "for r in 0 1 2; do python3 bench/ml/bench_a100_pt_infer.py --mode bench --models llama3_1b,llama3_3b,llama3_8b --dtypes bf16,f16,f32,w8a16,w4a16 --ctx-len 128 --iters 10 --out-json $TMPDIR/pt_r$r.json; done",
-                "merge": "python3 bench/ml/bench_a100_pt_infer.py --mode merge --aln-jsons $TMPDIR/aln_r0.json,$TMPDIR/aln_r1.json,$TMPDIR/aln_r2.json --pt-run-groups '$TMPDIR/pt_r0.json;$TMPDIR/pt_r1.json;$TMPDIR/pt_r2.json' --parity-json $TMPDIR/parity.json --out-json bench/ml/results_a100_infer.json",
+                "parity_check": "${ALIEN_TORCH_PYTHON:-python3} bench/ml/bench_a100_pt_infer.py --mode check-parity --parity-dir $TMPDIR/a100_parity --out-json $TMPDIR/parity.json",
+                "bench_aln_3x": "for r in 0 1 2; do for m in llama3_1b llama3_3b llama3_8b; do ./build/bench_a100_aln --call main -- --mode bench --models $m --dtypes bf16,f32,w8a16,w4a16 --ctx-len 128 --iters 12 --rt build/alien-ml-rt --out-json $TMPDIR/aln_r${r}_$m.json; done; done",
+                "bench_pt_3x": "for r in 0 1 2; do for m in llama3_1b llama3_3b llama3_8b; do for dt in bf16 f32 w8a16 w4a16; do ${ALIEN_TORCH_PYTHON:-python3} bench/ml/bench_a100_pt_infer.py --mode bench --models $m --dtypes $dt --ctx-len 128 --iters 12 --seed 0 --out-json $TMPDIR/pt_r${r}_${m}_$dt.json; done; done; done",
+                "diag_classic_cublas": "for m in llama3_1b llama3_3b llama3_8b; do ALIEN_ML_NO_CUBLASLT_GEMM=1 ./build/bench_a100_aln --call main -- --mode bench --models $m --dtypes f32,bf16 --ctx-len 128 --iters 12 --rt build/alien-ml-rt --out-json $TMPDIR/diag_nolt_$m.json; done",
+                "wiring_ab": "build the pre-wiring bench from the parent commit as build/bench_a100_aln_base, then for i in 0 1 2; do for b in base new; do run --dtypes bf16 for llama3_1b and llama3_8b into $TMPDIR/ab_${b}_${i}_<model>.json; done; done",
+                "merge": "${ALIEN_TORCH_PYTHON:-python3} bench/ml/bench_a100_pt_infer.py --mode merge --aln-run-groups '<r0 per-model files>;<r1 ...>;<r2 ...>' --pt-run-groups '<r0 per-(model,dtype) files>;<r1 ...>;<r2 ...>' --parity-json $TMPDIR/parity.json --diag-nolt-jsons <diag files> --ab-base-groups <...> --ab-new-groups <...> --git-commit <measured commit> --out-json bench/ml/results_a100_infer.json",
             },
         },
         "hardware": {
@@ -1358,6 +1526,9 @@ def merge_scorecard(
             "cudnn_version": pt_meta.get("cudnn_version", "unknown"),
             "pt_cublas_version": pt_cublas_final,
             "aln_cublas_version": aln_cublas_final,
+            "aln_cublas_version_method": "alien-ml-rt does not self-report a cuBLAS version; the value is the "
+                                         "version of the libcublas/libcublasLt build mapped into the measured "
+                                         "alien-ml-rt processes (checked in the process memory map)",
             "alien_backend": aln0.get("backend", "cuda"),
             "tf32_enabled": False,
         },
@@ -1377,44 +1548,81 @@ def merge_scorecard(
         "head_to_head": h2h,
         "bottleneck_diagnosis": {
             "measurement_variance_note": "On unlocked-clock A100 GPUs, PyTorch compile_cg at B=8 can exhibit bimodal cross-process modes (e.g., 1B W4A16 B=8 can drop to ~2.10 ms in some processes vs ~2.51 ms in others, and 3B W4A16 B=8 spans 4.77-5.76 ms across processes). 3-process medians with [min, max] intervals and overlap/3% tie classification prevent single-run noise from skewing verdicts.",
-            "alien_ml_highest_roi_wins": [
+            "remaining_pt_win_cells": pt_cells,
+            "tie_cells": tie_cells,
+            "landed_and_wired": [
                 {
-                    "rank": 1,
-                    "area": "W4A16 & W8A16 Large-M GEMM (M > 8: decode B=32 and prefill S=128/512)",
+                    "id": "GAP-1",
+                    "area": "W8A16/W4A16 tensor-core MMA GEMMs for M > 8 and batched W4T GEMV",
                     "measured_8b": {
+                        "w4_s512_aln_ms": w4_8_s512.get("aln_gpu_mean_ms"),
+                        "w4_s512_pt_ms": w4_8_s512.get("pt_best_gpu_mean_ms"),
                         "w4_b32_aln_ms": w4_8_b32.get("aln_step_ms"),
                         "w4_b32_pt_ms": w4_8_b32.get("pt_best_step_ms"),
-                        "w4_s512_aln_ms": w4_8_s512.get("aln_gpu_mean_ms"),
-                        "w8_b32_aln_ms": w8_8_b32.get("aln_step_ms"),
                         "w8_s512_aln_ms": w8_8_s512.get("aln_gpu_mean_ms"),
+                        "w8_s512_pt_ms": w8_8_s512.get("pt_best_gpu_mean_ms"),
+                        "w8_b32_aln_ms": w8_8_b32.get("aln_step_ms"),
+                        "w8_b32_pt_ms": w8_8_b32.get("pt_best_step_ms"),
                     },
-                    "root_cause": "QUANT_W4A16_GEMM and QUANT_W8A16_GEMM fall back to scalar non-Tensor-Core FMA for M > 8 (~4.5 TF/s, ~1.5% A100 TC peak).",
-                    "fix": "Extend RT_QUANT_W4_MMA/RT_QUANT_W8_MMA (mma.sync.aligned.m16n8k16) to tiled M>=16 GEMM (or fused dequant + cuBLASLt for prefill).",
+                    "wiring": "automatic in the runtime (QUANT_W8A16_GEMM / QUANT_W4A16_GEMM / W4T_GEMV)",
                 },
                 {
-                    "rank": 2,
-                    "area": "BF16 & W4A16 Single/Small-Batch Decode HBM Ceiling vs gpt-fast PT",
+                    "id": "GAP-2",
+                    "area": "Native-BSHD FLASH_ATTN_FWD and cuBLAS 13.5 with bounded cached cuBLASLt",
+                    "measured_8b": {
+                        "bf16_s128_aln_ms": bf8_s128.get("aln_gpu_mean_ms"),
+                        "bf16_s128_pt_ms": bf8_s128.get("pt_best_gpu_mean_ms"),
+                        "bf16_s512_aln_ms": bf8_s512.get("aln_gpu_mean_ms"),
+                        "bf16_s512_pt_ms": bf8_s512.get("pt_best_gpu_mean_ms"),
+                        "bf16_s512_aln_tc_pct": bf8_s512.get("aln_tc_pct"),
+                    },
+                    "wiring": "prefill RoPE writes token-major Q/K/V heads and FLASH_ATTN_FWD ... bshd writes O "
+                              "straight into the Wo input rows (no Q/K/V/O layout permutes, one launch less per layer)",
+                },
+                {
+                    "id": "GAP-3",
+                    "area": "Fused ROPE_PAGED_KV_WRITE, 128-bit BF16 GEMV, fused residual RMSNorm and SwiGLU",
                     "measured_8b": {
                         "bf16_b1_aln_ms": bf8_b1.get("aln_step_ms"),
                         "bf16_b1_pt_ms": bf8_b1.get("pt_best_step_ms"),
                         "bf16_b1_aln_hbm_pct": bf8_b1.get("aln_hbm_pct"),
                         "w4_b1_aln_ms": w4_8_b1.get("aln_step_ms"),
                         "w4_b1_pt_ms": w4_8_b1.get("pt_best_step_ms"),
-                        "w4_b1_aln_hbm_pct": w4_8_b1.get("aln_hbm_pct"),
                     },
-                    "root_cause": "Separate Q/K RoPE + PAGED_KV_WRITE launches (3 launches/layer) and cuBLAS split-K overhead on M=1..8 projections leave ~20-35% HBM headroom vs A100 85% practical ceiling.",
-                    "fix": "Fuse Q/K/V RoPE + PAGED_KV_WRITE into one GQA kernel and add persistent L2-streaming split-K BF16/W4A16 GEMV for M=1..8.",
+                    "wiring": "decode replaces 2x XFORM_ROPE + PAGED_KV_WRITE with one ROPE_PAGED_KV_WRITE reading "
+                              "per-sequence device RoPE positions (f32 projection outputs are cast to the bf16 "
+                              "cache dtype first)",
+                },
+            ],
+            "wiring_ab_bf16": wiring,
+            "alien_ml_open_work": [
+                {
+                    "rank": 1,
+                    "area": "Strict-FP32 prefill GEMMs (cuBLASLt plain-GEMM tuning budget)",
+                    "classic_cublas_diagnostic": classic_rows,
+                    "diagnostic_env": "ALIEN_ML_NO_CUBLASLT_GEMM=1 (one process, same binary and runtime)",
+                    "root_cause": "rt_lt_tune_plain spends its fixed 15 ms budget on one warmup + two timed launches of "
+                                  "heuristic #0; large FP32 GEMMs (about 2-5 ms each) exhaust it before the classic "
+                                  "cublasSgemm comparison (the routine PyTorch aten::mm uses), so heuristic #0 sticks "
+                                  "even where classic cuBLAS is faster. This explains most of the 1B S=512 and 8B "
+                                  "S=128 FP32 gaps (classic cuBLAS lands within 3% of PyTorch there). It does NOT "
+                                  "explain 3B S=512, where classic cuBLAS gives no gain; that residual FP32 prefill "
+                                  "gap (about 2-3%, also left at 1B S=512 and 8B S=512) lies outside GEMM routing and "
+                                  "is not yet profiled.",
+                    "fix": "Scale RT_LT_PLAIN_BUDGET_NS with the first measured launch time (or always time classic "
+                           "once for FP32) so prefer_classic is decided for large FP32 shapes.",
                 },
                 {
-                    "rank": 3,
-                    "area": "Prefill BSHD<->BHSD Permutes & cuBLASLt Heuristic Autotuning",
+                    "rank": 2,
+                    "area": "BF16 B=8 decode weight streaming",
                     "measured_8b": {
-                        "bf16_s512_aln_ms": bf8_s512.get("aln_gpu_mean_ms"),
-                        "bf16_s512_pt_ms": bf8_s512.get("pt_best_gpu_mean_ms"),
-                        "bf16_s512_aln_tc_pct": bf8_s512.get("aln_tc_pct"),
+                        "bf16_b8_aln_ms": bf8_b8.get("aln_step_ms"),
+                        "bf16_b8_pt_ms": bf8_b8.get("pt_best_step_ms"),
+                        "bf16_b8_aln_hbm_pct": bf8_b8.get("aln_hbm_pct"),
                     },
-                    "root_cause": "3 memory-bound layout permute kernels per layer around FLASH_ATTN_FWD plus non-autotuned cublasGemmEx.",
-                    "fix": "Support native BSHD strides in FLASH_ATTN_FWD and cuBLASLt autotuned prefill heuristics.",
+                    "root_cause": "The 128-bit BF16 GEMV covers M=1; M=2..8 projections route to cuBLAS, which "
+                                  "streams the weights below the M=1 GEMV bandwidth.",
+                    "fix": "Extend the warp-specialized BF16 GEMV to M <= 8 (one weight pass, M accumulators).",
                 },
             ],
             "pytorch_highest_roi_wins": [
@@ -1464,6 +1672,10 @@ def merge_scorecard(
     print(f"Wrote programmatic 3-process scorecard to {out_json_path} ({os.path.getsize(out_json_path)} bytes)")
 
 
+def _split_groups(raw: str) -> List[List[str]]:
+    return [[p.strip() for p in grp.split(",") if p.strip()] for grp in raw.split(";") if grp.strip()]
+
+
 def main() -> None:
     default_pdir = os.path.join(tempfile.gettempdir(), "a100_pt_aln_parity")
     ap = argparse.ArgumentParser(description="A100-80GB PyTorch Inference Benchmark, Parity & Scorecard (STRAT-4)")
@@ -1481,6 +1693,15 @@ def main() -> None:
     ap.add_argument("--aln-jsons", default="")
     ap.add_argument("--pt-jsons", default="")
     ap.add_argument("--pt-run-groups", default="")
+    ap.add_argument("--aln-run-groups", default="",
+                    help="';'-separated independent Alien-ML processes, each a ','-separated list of per-model JSONs")
+    ap.add_argument("--git-commit", default="", help="commit that produced the measurements (default: git HEAD)")
+    ap.add_argument("--seed", type=int, default=0, help="deterministic torch seed for bench mode")
+    ap.add_argument("--diag-nolt-jsons", default="",
+                    help="','-separated per-model Alien-ML JSONs from one ALIEN_ML_NO_CUBLASLT_GEMM=1 process")
+    ap.add_argument("--ab-base-groups", default="", help="';'-separated before-wiring processes (','-separated files)")
+    ap.add_argument("--ab-new-groups", default="", help="';'-separated after-wiring processes (','-separated files)")
+    ap.add_argument("--allow-partial", action="store_true", help="allow a scorecard with fewer than 60 cells")
     ap.add_argument("--parity-json", default="")
     ap.add_argument("--host", default="a100-80gb")
     ap.add_argument("--driver-version", default="")
@@ -1490,8 +1711,23 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.mode == "merge":
-        aln_raw = args.aln_jsons or args.aln_json
-        aln_list = [p.strip() for p in aln_raw.split(",") if p.strip()]
+        if args.aln_run_groups and (args.aln_jsons or args.aln_json):
+            ap.error("--aln-run-groups is mutually exclusive with --aln-jsons/--aln-json")
+        if args.git_commit and not re.fullmatch(r"[0-9a-f]{40}", args.git_commit):
+            ap.error("--git-commit must be a full 40-character lowercase hex commit id")
+        if args.git_commit and _cmd_out(["git", "cat-file", "-t", args.git_commit]) != "commit":
+            ap.error(f"--git-commit {args.git_commit} is not a commit in this repository")
+        if args.aln_run_groups:
+            aln_groups = [
+                [p.strip() for p in grp.split(",") if p.strip()]
+                for grp in args.aln_run_groups.split(";")
+                if grp.strip()
+            ]
+        else:
+            aln_raw = args.aln_jsons or args.aln_json
+            aln_groups = [[p.strip()] for p in aln_raw.split(",") if p.strip()]
+        if not aln_groups or not args.parity_json or not args.out_json:
+            ap.error("--mode merge needs --aln-run-groups (or --aln-jsons), --parity-json and --out-json")
         if args.pt_run_groups:
             pt_groups = [
                 [p.strip() for p in grp.split(",") if p.strip()]
@@ -1501,9 +1737,12 @@ def main() -> None:
         else:
             pt_groups = [[p.strip() for p in args.pt_jsons.split(",") if p.strip()]]
         merge_scorecard(
-            aln_list, pt_groups, args.parity_json, args.out_json,
+            aln_groups, pt_groups, args.parity_json, args.out_json,
             args.host, args.driver_version, args.pt_cublas_version, args.aln_cublas_version,
-            args.clocks_locked,
+            args.clocks_locked, args.git_commit,
+            [p.strip() for p in args.diag_nolt_jsons.split(",") if p.strip()],
+            _split_groups(args.ab_base_groups), _split_groups(args.ab_new_groups),
+            args.allow_partial,
         )
         return
 
@@ -1522,6 +1761,10 @@ def main() -> None:
     if args.mode == "dump-parity":
         dump_parity(args.parity_dir)
         return
+
+    # Benchmark weights are constant fills; seeding keeps any stochastic default (e.g. autotune ties) reproducible.
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
 
     gpu_name = _normalize_gpu_name(torch.cuda.get_device_name(0))
     torch_ver = _sanitize_version(torch.__version__)

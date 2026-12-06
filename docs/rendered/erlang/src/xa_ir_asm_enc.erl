@@ -3156,6 +3156,7 @@ xa_rt_bss_buffer_p(Lbl) ->
         (Lbl =:= "rt_unix_fd_tab") orelse
         (Lbl =:= "rt_shm_tab") orelse
         (Lbl =:= "rt_proc_tab") orelse
+        (Lbl =:= "rt_mmap_tab") orelse
         (Lbl =:= "rt_pal_futex_table") orelse
         (Lbl =:= "rt_lib_init_errbuf")).
 
