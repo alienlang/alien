@@ -410,7 +410,7 @@ pub fn xac_str_lt_p(a: String, b: String, i: i64) -> bool {
 }
 
 /// Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
-/// shards, plus `xa_comp_mod.aln` (trampolines).
+/// shards, plus `xa_comp_mod.aln` and its `xa_comp_mod_*.aln` shards (trampolines, init program, runtime data labels).
 pub fn xac_debug_rt_names(names: Val, acc: XacStrlist) -> XacStrlist {
     if names.is_none() {
         acc
@@ -419,6 +419,7 @@ pub fn xac_debug_rt_names(names: Val, acc: XacStrlist) -> XacStrlist {
         xac_debug_rt_names(tail(names), if (stringp(n) &&
                 al_truthy(&(xac_str_ends_with_p(n, ".aln"))) &&
                 ((n == "xa_comp_mod.aln") ||
+                    al_truthy(&(xac_starts_with_p(n, "xa_comp_mod_"))) ||
                     (al_truthy(&(xac_starts_with_p(n, "xa_air_rt"))) && (string_find(n, "_tmpl", 0) < 0)))) {
             xac_str_insert(n, acc)
         } else {

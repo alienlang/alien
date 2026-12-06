@@ -1,0 +1,3105 @@
+// [Alien pure view (go) | 140 fns, 0 structs | 23 effectful]
+package alien
+
+// Alien semantics helpers used below
+type AlSym string
+
+type AlPair struct {
+	Head any
+	Tail any
+}
+
+func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return alEq(a, b)
+	}
+}
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
+	}
+}
+func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m map[any]any, k any) any { return m[k] }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+
+// Record `<mod>/<sym>` entries from a module `(export ...)` clause into the unit's exported-symbol AVL set.
+func xaXaoAddModExps(mname any, syms any, acc any) any {
+	if (pairp(syms) == nil) {
+		return acc
+	} else {
+		s := alHead(syms)
+		if symbolp(s) {
+			return xaXaoAddModExps(
+				mname,
+				alTail(syms),
+				xaAvlPut(alCat(mname, alCat("/", stringDowncase(alStr(s)))), true, acc),
+			)
+		} else {
+			return xaXaoAddModExps(mname, alTail(syms), acc)
+		}
+	}
+}
+
+// Scan a `(module <name> ...)` body for `(export ...)` clauses to determine which macros are exported.
+func xaXaoScanModExps(mname any, body any, acc any) any {
+	if (pairp(body) == nil) {
+		return acc
+	} else {
+		f := alHead(body)
+		if (pairp(f) && symbolp(alHead(f)) && alEqual(stringDowncase(alStr(alHead(f))), "export")) {
+			return xaXaoScanModExps(mname, alTail(body), xaXaoAddModExps(mname, alTail(f), acc))
+		} else {
+			return xaXaoScanModExps(mname, alTail(body), acc)
+		}
+	}
+}
+
+// Collect all exported `<mod>/<sym>` names across every `(module ...)` block in a compilation unit.
+func xaXaoUnitModExports(forms any, acc any) any {
+	if (pairp(forms) == nil) {
+		return acc
+	} else {
+		f := alHead(forms)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			alEqual(stringDowncase(alStr(alHead(f))), "module") &&
+			pairp(alTail(f)) &&
+			symbolp(nth(1, f))) {
+			return xaXaoUnitModExports(
+				alTail(forms),
+				xaXaoScanModExps(stringDowncase(alStr(nth(1, f))), alTail(alTail(f)), acc),
+			)
+		} else {
+			return xaXaoUnitModExports(alTail(forms), acc)
+		}
+	}
+}
+
+// Build the per-unit mangling map (`name -> __xam_p<uid>_<name>`) for pure private helpers (`def-`/`defun-local`).
+func xaXaoCollectPrivRmap(forms any, uid any, rmap any) any {
+	if (pairp(forms) == nil) {
+		return rmap
+	} else {
+		f := alHead(forms)
+		fn := func() any { if (pairp(f) && alTruthy(xaProperListP(f)) && symbolp(alHead(f)) && (xaListLen(f) >= 4)) { return xaDefHdrName(nth(1, f)) }; return nil }()
+		if (!(fn == nil)) {
+			hn := stringDowncase(alStr(alHead(f)))
+			if (alEqual(hn, "def-") || alEqual(hn, "defun-local")) {
+				sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
+				nm := stringDowncase(alStr(fn))
+				if alTruthy(nth(2, sig)) {
+					return xaXaoCollectPrivRmap(alTail(forms), uid, rmap)
+				} else {
+					mangled := alSym(alCat("__xam_p", alCat(alStr(uid), alCat("_", nm))))
+					return xaXaoCollectPrivRmap(alTail(forms), uid, xaAvlPut(nm, mangled, rmap))
+				}
+			} else {
+				return xaXaoCollectPrivRmap(alTail(forms), uid, rmap)
+			}
+		} else {
+			return xaXaoCollectPrivRmap(alTail(forms), uid, rmap)
+		}
+	}
+}
+
+// CPS helper alpha-renaming elements of a proper or dotted list during cross-unit XAO macro prelude mangling.
+func xaXaoArwList(xs any, rmap any, lex any, kstk any) any {
+	if (xs == nil) {
+		return xaXaoArwCo(nil, kstk)
+	} else if pairp(xs) {
+		return xaXaoArwEv(alHead(xs), rmap, lex, alCons([]any{0, nil, alTail(xs), rmap, lex}, kstk))
+	} else {
+		return xaXaoArwEv(xs, rmap, lex, kstk)
+	}
+}
+
+// Element-by-element XAO alpha-renamer for `__xa_vec_lit` inside quasiquote templates.
+func xaXaoArwQqVec(xs any, depth any, rmap any, lex any, kstk any) any {
+	if (pairp(xs) == nil) {
+		return xaXaoArwCo(xs, kstk)
+	} else {
+		return xaXaoArwQq(alHead(xs), depth, rmap, lex, alCons([]any{14, alTail(xs), depth, rmap, lex}, kstk))
+	}
+}
+
+// CPS helper alpha-renaming only unquoted expressions inside `quasiquote` templates for XAO macro preludes.
+func xaXaoArwQq(form any, depth any, rmap any, lex any, kstk any) any {
+	if (pairp(form) == nil) {
+		return xaXaoArwCo(form, kstk)
+	} else {
+		hd := alHead(form)
+		tl := alTail(form)
+		if (symbolp(hd) && alEqual(stringDowncase(alStr(hd)), "__xa_vec_lit")) {
+			return xaXaoArwQqVec(tl, depth, rmap, lex, alCons([]any{4, hd}, kstk))
+		} else if (symbolp(hd) &&
+			(alEqual(stringDowncase(alStr(hd)), "unquote") ||
+				alEqual(stringDowncase(alStr(hd)), "unquote-splicing")) &&
+			pairp(tl) &&
+			(alTail(tl) == nil)) {
+			if alEqual(depth, 0) {
+				return xaXaoArwEv(alHead(tl), rmap, lex, alCons([]any{5, hd}, kstk))
+			} else {
+				return xaXaoArwQq(alHead(tl), (depth - 1), rmap, lex, alCons([]any{5, hd}, kstk))
+			}
+		} else if (symbolp(hd) &&
+			alEqual(stringDowncase(alStr(hd)), "quasiquote") &&
+			pairp(tl) &&
+			(alTail(tl) == nil)) {
+			return xaXaoArwQq(alHead(tl), (depth + 1), rmap, lex, alCons([]any{5, hd}, kstk))
+		} else {
+			return xaXaoArwQq(hd, depth, rmap, lex, alCons([]any{3, tl, depth, rmap, lex}, kstk))
+		}
+	}
+}
+
+// CPS helper alpha-renaming `let`/`let*`/`par-let` binding RHSs and bodies while respecting lexical shadowing.
+func xaXaoArwLetStep(hd any, nd any, td any, body any, blex any, isSt any, olex any, rmap any, kstk any) any {
+	if (td == nil) {
+		return xaXaoArwList(body, rmap, blex, alCons([]any{1, []any{hd, reverse(nd)}}, kstk))
+	} else {
+		b0 := alHead(td)
+		nlex := func() any { if alTruthy(isSt) { return blex }; return olex }()
+		if (pairp(b0) && pairp(alTail(b0)) && (alTail(alTail(b0)) == nil)) {
+			return xaXaoArwEv(
+				nth(1, b0),
+				rmap,
+				nlex,
+				alCons([]any{
+					2,
+					hd,
+					nd,
+					alTail(td),
+					body,
+					alHead(b0),
+					xaUmacBindOneAvl(alHead(b0), blex),
+					isSt,
+					olex,
+					rmap,
+				}, kstk),
+			)
+		} else if (pairp(b0) && (alTail(b0) == nil)) {
+			return xaXaoArwLetStep(
+				hd,
+				alCons(b0, nd),
+				alTail(td),
+				body,
+				xaUmacBindOneAvl(alHead(b0), blex),
+				isSt,
+				olex,
+				rmap,
+				kstk,
+			)
+		} else if symbolp(b0) {
+			return xaXaoArwLetStep(
+				hd,
+				alCons(b0, nd),
+				alTail(td),
+				body,
+				xaUmacBindOneAvl(b0, blex),
+				isSt,
+				olex,
+				rmap,
+				kstk,
+			)
+		} else {
+			return xaXaoArwList(body, rmap, blex, alCons([]any{1, []any{hd, xaAppendFast(reverse(nd), td)}}, kstk))
+		}
+	}
+}
+
+// CPS helper alpha-renaming `case` clause bodies while leaving datum heads untouched.
+func xaXaoArwCase(cls any, rmap any, lex any, kstk any) any {
+	if (pairp(cls) == nil) {
+		return xaXaoArwCo(cls, kstk)
+	} else {
+		cl := alHead(cls)
+		if pairp(cl) {
+			return xaXaoArwList(
+				alTail(cl),
+				rmap,
+				lex,
+				alCons([]any{6, nil, alTail(cls), alHead(cl), rmap, lex}, kstk),
+			)
+		} else {
+			return xaXaoArwCo(cls, kstk)
+		}
+	}
+}
+
+// CPS helper alpha-renaming `match`/`recv-match` clauses while shadowing pattern-bound variables.
+func xaXaoArwMatchCl(cl any, done any, rest any, isrecv any, rmap any, lex any, kstk any) any {
+	if ((pairp(cl) == nil) || (pairp(alTail(cl)) == nil)) {
+		return xaXaoArwCo(cl, alCons([]any{8, done, rest, isrecv, rmap, lex}, kstk))
+	} else {
+		pat := alHead(cl)
+		crem := alTail(cl)
+		if (alTruthy(isrecv) &&
+			pairp(pat) &&
+			symbolp(alHead(pat)) &&
+			alEqual(stringDowncase(alStr(alHead(pat))), ":after") &&
+			pairp(alTail(pat))) {
+			return xaXaoArwEv(
+				nth(1, pat),
+				rmap,
+				lex,
+				alCons([]any{9, done, rest, alHead(pat), crem, isrecv, rmap, lex}, kstk),
+			)
+		} else {
+			nlex := xaUmacClausePatLexAvl(pat, lex)
+			return xaXaoArwList(crem, rmap, nlex, alCons([]any{7, done, rest, pat, isrecv, rmap, lex}, kstk))
+		}
+	}
+}
+
+// CPS-style AST alpha-renamer substituting unit-mangled `__xam_p<uid>_<name>` helper names across macro/helper bodies.
+func xaXaoArwEv(expr any, rmap any, lex any, kstk any) any {
+	if symbolp(expr) {
+		sn := stringDowncase(alStr(expr))
+		if (xaAvlGet(sn, lex) == nil) {
+			hit := xaAvlGet(sn, rmap)
+			return xaXaoArwCo(func() any { if (hit == nil) { return expr }; return alTail(hit) }(), kstk)
+		} else {
+			return xaXaoArwCo(expr, kstk)
+		}
+	} else if (pairp(expr) == nil) {
+		return xaXaoArwCo(expr, kstk)
+	} else if (symbolp(alHead(expr)) == nil) {
+		return xaXaoArwList(expr, rmap, lex, kstk)
+	} else {
+		hd := alHead(expr)
+		args := alTail(expr)
+		hn := stringDowncase(alStr(alHead(expr)))
+		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+			return xaXaoArwCo(expr, kstk)
+		} else if (alEqual(hn, "quasiquote") && pairp(args) && (alTail(args) == nil)) {
+			return xaXaoArwQq(alHead(args), 0, rmap, lex, alCons([]any{5, hd}, kstk))
+		} else if ((alEqual(hn, "let") || alEqual(hn, "par-let") || alEqual(hn, "let*")) && pairp(args)) {
+			if pairp(alHead(args)) {
+				return xaXaoArwLetStep(hd, nil, alHead(args), alTail(args), lex, alEqual(hn, "let*"), lex, rmap, kstk)
+			} else {
+				return xaXaoArwList(alTail(args), rmap, lex, alCons([]any{1, []any{hd, alHead(args)}}, kstk))
+			}
+		} else if ((alEqual(hn, "bind") || alEqual(hn, "mv-let")) && pairp(args) && pairp(alTail(args))) {
+			nlex := xaUmacBindPsAvl(alHead(args), lex)
+			return xaXaoArwEv(
+				nth(1, args),
+				rmap,
+				lex,
+				alCons([]any{10, hd, alHead(args), alTail(alTail(args)), rmap, nlex}, kstk),
+			)
+		} else if (alEqual(hn, "lambda") && pairp(args)) {
+			nlex := xaUmacBindPsAvl(alHead(args), lex)
+			return xaXaoArwList(alTail(args), rmap, nlex, alCons([]any{1, []any{hd, alHead(args)}}, kstk))
+		} else if (alEqual(hn, "case") && pairp(args)) {
+			return xaXaoArwEv(alHead(args), rmap, lex, alCons([]any{11, hd, alTail(args), rmap, lex}, kstk))
+		} else if (alEqual(hn, "match") && pairp(args)) {
+			return xaXaoArwEv(alHead(args), rmap, lex, alCons([]any{12, hd, alTail(args), rmap, lex}, kstk))
+		} else if alEqual(hn, "recv-match") {
+			if pairp(args) {
+				return xaXaoArwMatchCl(
+					alHead(args),
+					nil,
+					alTail(args),
+					true,
+					rmap,
+					lex,
+					alCons([]any{1, []any{hd}}, kstk),
+				)
+			} else {
+				return xaXaoArwCo(expr, kstk)
+			}
+		} else {
+			hit := func() any { if (xaAvlGet(hn, lex) == nil) { return xaAvlGet(hn, rmap) }; return nil }()
+			nhd := func() any { if (hit == nil) { return hd }; return alTail(hit) }()
+			return xaXaoArwList(args, rmap, lex, alCons([]any{1, []any{nhd}}, kstk))
+		}
+	}
+}
+
+// Continuation dispatcher for the CPS XAO macro-prelude alpha-renamer.
+func xaXaoArwCo(val any, kstk any) any {
+	if (kstk == nil) {
+		return val
+	} else {
+		fr := alHead(kstk)
+		rem := alTail(kstk)
+		k := alHead(fr)
+		if alEqual(k, 0) {
+			nd := alCons(val, nth(1, fr))
+			td := nth(2, fr)
+			if (td == nil) {
+				return xaXaoArwCo(reverse(nd), rem)
+			} else if pairp(td) {
+				return xaXaoArwEv(
+					alHead(td),
+					nth(3, fr),
+					nth(4, fr),
+					alCons([]any{0, nd, alTail(td), nth(3, fr), nth(4, fr)}, rem),
+				)
+			} else {
+				return xaXaoArwEv(td, nth(3, fr), nth(4, fr), alCons([]any{13, reverse(nd)}, rem))
+			}
+		} else if alEqual(k, 1) {
+			return xaXaoArwCo(xaAppendFast(nth(1, fr), val), rem)
+		} else if alEqual(k, 2) {
+			return xaXaoArwLetStep(
+				nth(1, fr),
+				alCons([]any{nth(5, fr), val}, nth(2, fr)),
+				nth(3, fr),
+				nth(4, fr),
+				nth(6, fr),
+				nth(7, fr),
+				nth(8, fr),
+				nth(9, fr),
+				rem,
+			)
+		} else if alEqual(k, 3) {
+			return xaXaoArwQq(nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), alCons([]any{4, val}, rem))
+		} else if alEqual(k, 4) {
+			return xaXaoArwCo(alCons(nth(1, fr), val), rem)
+		} else if alEqual(k, 5) {
+			return xaXaoArwCo([]any{nth(1, fr), val}, rem)
+		} else if alEqual(k, 6) {
+			nd := alCons(alCons(nth(3, fr), val), nth(1, fr))
+			td := nth(2, fr)
+			if (pairp(td) == nil) {
+				return xaXaoArwCo(reverse(nd), rem)
+			} else {
+				cl := alHead(td)
+				if pairp(cl) {
+					return xaXaoArwList(
+						alTail(cl),
+						nth(4, fr),
+						nth(5, fr),
+						alCons([]any{6, nd, alTail(td), alHead(cl), nth(4, fr), nth(5, fr)}, rem),
+					)
+				} else {
+					return xaXaoArwCo(xaAppendFast(reverse(nd), td), rem)
+				}
+			}
+		} else if alEqual(k, 7) {
+			nd := alCons(alCons(nth(3, fr), val), nth(1, fr))
+			td := nth(2, fr)
+			if (pairp(td) == nil) {
+				return xaXaoArwCo(reverse(nd), rem)
+			} else {
+				return xaXaoArwMatchCl(alHead(td), nd, alTail(td), nth(4, fr), nth(5, fr), nth(6, fr), rem)
+			}
+		} else if alEqual(k, 8) {
+			nd := alCons(val, nth(1, fr))
+			td := nth(2, fr)
+			if (pairp(td) == nil) {
+				return xaXaoArwCo(reverse(nd), rem)
+			} else {
+				return xaXaoArwMatchCl(alHead(td), nd, alTail(td), nth(3, fr), nth(4, fr), nth(5, fr), rem)
+			}
+		} else if alEqual(k, 9) {
+			return xaXaoArwList(
+				nth(4, fr),
+				nth(6, fr),
+				nth(7, fr),
+				alCons([]any{7, nth(1, fr), nth(2, fr), []any{nth(3, fr), val}, nth(5, fr), nth(6, fr), nth(7, fr)}, rem),
+			)
+		} else if alEqual(k, 10) {
+			return xaXaoArwList(
+				nth(3, fr),
+				nth(4, fr),
+				nth(5, fr),
+				alCons([]any{1, []any{nth(1, fr), nth(2, fr), val}}, rem),
+			)
+		} else if alEqual(k, 11) {
+			return xaXaoArwCase(nth(2, fr), nth(3, fr), nth(4, fr), alCons([]any{1, []any{nth(1, fr), val}}, rem))
+		} else if alEqual(k, 12) {
+			cls := nth(2, fr)
+			if pairp(cls) {
+				return xaXaoArwMatchCl(
+					alHead(cls),
+					nil,
+					alTail(cls),
+					nil,
+					nth(3, fr),
+					nth(4, fr),
+					alCons([]any{1, []any{nth(1, fr), val}}, rem),
+				)
+			} else {
+				return xaXaoArwCo([]any{nth(1, fr), val}, rem)
+			}
+		} else if alEqual(k, 14) {
+			return xaXaoArwQqVec(nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), alCons([]any{4, val}, rem))
+		} else {
+			return xaXaoArwCo(xaXaoAppendDotted(nth(1, fr), val), rem)
+		}
+	}
+}
+
+// Prepend a proper list prefix onto an arbitrary (possibly dotted) tail.
+func xaXaoAppendDotted(xs any, tl any) any {
+	return xaXaoRevDotted(reverse(xs), tl)
+}
+
+// Tail-recursive helper reversing a prefix onto a possibly improper tail.
+func xaXaoRevDotted(rxs any, acc any) any {
+	if (rxs == nil) {
+		return acc
+	} else {
+		return xaXaoRevDotted(alTail(rxs), alCons(alHead(rxs), acc))
+	}
+}
+
+// Alpha-rename a sequence of expressions under a unit's mangling map and lexical scope.
+func xaXaoArwExprs(exprs any, rmap any, lex any, acc any) any {
+	if (exprs == nil) {
+		return reverse(acc)
+	} else {
+		return xaXaoArwExprs(alTail(exprs), rmap, lex, alCons(xaXaoArwEv(alHead(exprs), rmap, lex, nil), acc))
+	}
+}
+
+// Alpha-rename refinement-predicate expressions inside a parameter list while preserving dotted tails.
+func xaXaoArwParamsLoop(ps any, rmap any, lex any, acc any) any {
+	if (pairp(ps) == nil) {
+		if (ps == nil) {
+			return reverse(acc)
+		} else {
+			return xaXaoAppendDotted(reverse(acc), ps)
+		}
+	} else {
+		p := alHead(ps)
+		if (pairp(p) && pairp(alTail(p)) && pairp(alTail(alTail(p)))) {
+			np := []any{alHead(p), nth(1, p), xaXaoArwEv(nth(2, p), rmap, lex, nil)}
+			return xaXaoArwParamsLoop(alTail(ps), rmap, lex, alCons(np, acc))
+		} else {
+			return xaXaoArwParamsLoop(alTail(ps), rmap, lex, alCons(p, acc))
+		}
+	}
+}
+
+// Alpha-rename a return-type refinement predicate (with `result` shadowed).
+func xaXaoArwRet(rt any, rmap any, lex any) any {
+	if alTruthy(xaUmacRetRefP(rt)) {
+		return []any{alHead(rt), xaXaoArwEv(nth(1, rt), rmap, xaAvlPut("result", true, lex), nil)}
+	} else {
+		return rt
+	}
+}
+
+// Rewrite a unit helper function definition to its mangled `__xam_p<uid>_<name>` symbol and alpha-rename its body.
+func xaXaoArwDefForm(f any, rmap any) any {
+	if (rmap == nil) {
+		return f
+	} else {
+		hdr := nth(1, f)
+		fn := xaDefHdrName(hdr)
+		nm := stringDowncase(alStr(fn))
+		hit := xaAvlGet(nm, rmap)
+		outHd := func() any { if (hit == nil) { return alHead(f) }; return alSym("def") }()
+		outHdr := func() any {
+			if (hit == nil) {
+				return hdr
+			} else if pairp(hdr) {
+				return alCons(alTail(hit), alTail(hdr))
+			} else {
+				return alTail(hit)
+			}
+		}()
+		ps := nth(2, f)
+		lex := xaUmacBindPsAvl(ps, nil)
+		nps := xaXaoArwParamsLoop(ps, rmap, lex, nil)
+		sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
+		nret := func() any { if alTruthy(alHead(sig)) { return xaXaoArwRet(nth(1, sig), rmap, lex) }; return nil }()
+		nbody := xaXaoArwExprs(nth(4, sig), rmap, lex, nil)
+		withcap := func() any { if alTruthy(nth(2, sig)) { return alCons(nth(3, sig), nbody) }; return nbody }()
+		nrest := func() any { if alTruthy(alHead(sig)) { return alCons(alSym("->"), alCons(nret, withcap)) }; return withcap }()
+		return alCons(outHd, alCons(outHdr, alCons(nps, nrest)))
+	}
+}
+
+// Alpha-rename a `defmacro` body so references to unit helpers target their mangled prelude copies.
+func xaXaoArwMacForm(mf any, rmap any) any {
+	if (rmap == nil) {
+		return mf
+	} else {
+		ps := nth(2, mf)
+		lex := xaUmacBindPsAvl(ps, nil)
+		nbody := xaXaoArwExprs(alTail(alTail(alTail(mf))), rmap, lex, nil)
+		return alCons(alSym("defmacro"), alCons(nth(1, mf), alCons(ps, nbody)))
+	}
+}
+
+// Check whether a `defmacro` is globally visible (top-level or explicitly exported from its `module`).
+func xaXaoMacExportedP(mf any, modExps any) any {
+	mnm := stringDowncase(alStr(nth(1, mf)))
+	sl := stringFind(mnm, "/", 0)
+	if (sl < 0) {
+		return true
+	} else {
+		return (!(xaAvlGet(mnm, modExps) == nil))
+	}
+}
+
+// Build the mangling map (`name -> __xam_p<uid>_<name>`) for pure public functions across XAO units.
+func xaXaoCollectPubRmap(forms any, uid any, rmap any) any {
+	if (pairp(forms) == nil) {
+		return rmap
+	} else {
+		f := alHead(forms)
+		fn := func() any { if (pairp(f) && alTruthy(xaProperListP(f)) && symbolp(alHead(f)) && (xaListLen(f) >= 4)) { return xaDefHdrName(nth(1, f)) }; return nil }()
+		if (!(fn == nil)) {
+			hn := stringDowncase(alStr(alHead(f)))
+			if (alEqual(hn, "def") || alEqual(hn, "defun")) {
+				sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
+				nm := stringDowncase(alStr(fn))
+				if alTruthy(nth(2, sig)) {
+					return xaXaoCollectPubRmap(alTail(forms), uid, rmap)
+				} else {
+					mangled := alSym(alCat("__xam_p", alCat(alStr(uid), alCat("_", nm))))
+					return xaXaoCollectPubRmap(alTail(forms), uid, xaAvlPut(nm, mangled, rmap))
+				}
+			} else {
+				return xaXaoCollectPubRmap(alTail(forms), uid, rmap)
+			}
+		} else {
+			return xaXaoCollectPubRmap(alTail(forms), uid, rmap)
+		}
+	}
+}
+
+// Copy entries for `ks` from one AVL map into another.
+func xaXaoMergeAvlKeys(ks any, src any, dst any) any {
+	if (ks == nil) {
+		return dst
+	} else {
+		k := alHead(ks)
+		hit := xaAvlGet(k, src)
+		return xaXaoMergeAvlKeys(
+			alTail(ks),
+			src,
+			func() any { if (hit == nil) { return dst }; return xaAvlPut(k, alTail(hit), dst) }(),
+		)
+	}
+}
+
+// Overlay a unit's private mangling map on top of the shared public mangling map.
+func xaXaoMergeAvl(over any, base any) any {
+	if (over == nil) {
+		return base
+	} else {
+		return xaXaoMergeAvlKeys(xaAvlKeysStk([]any{over}, nil), over, base)
+	}
+}
+
+// Partition a unit's forms into module-private macros, exported macros, and non-macro forms.
+func xaXaoSplitUnitMacs(forms any, modExps any, privMacs any, expMacs any, otherForms any) any {
+	if (forms == nil) {
+		return []any{reverse(privMacs), reverse(expMacs), reverse(otherForms)}
+	} else {
+		f := alHead(forms)
+		if (alTruthy(xaUmacFormIsDefmacroP(f)) &&
+			alTruthy(xaProperListP(f)) &&
+			(xaListLen(f) >= 4) &&
+			symbolp(nth(1, f))) {
+			if alTruthy(xaXaoMacExportedP(f, modExps)) {
+				return xaXaoSplitUnitMacs(alTail(forms), modExps, privMacs, alCons(f, expMacs), otherForms)
+			} else {
+				return xaXaoSplitUnitMacs(alTail(forms), modExps, alCons(f, privMacs), expMacs, otherForms)
+			}
+		} else {
+			return xaXaoSplitUnitMacs(alTail(forms), modExps, privMacs, expMacs, alCons(f, otherForms))
+		}
+	}
+}
+
+// Filter a form list down to `defmacro` forms whose names appear in `mset`.
+func xaXaoPickMsetMacs(forms any, mset any, acc any) any {
+	if (forms == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(forms)
+		if (alTruthy(xaUmacFormIsDefmacroP(f)) &&
+			pairp(alTail(f)) &&
+			symbolp(nth(1, f)) &&
+			(!(xaAvlGet(stringDowncase(alStr(nth(1, f))), mset) == nil))) {
+			return xaXaoPickMsetMacs(alTail(forms), mset, alCons(f, acc))
+		} else {
+			return xaXaoPickMsetMacs(alTail(forms), mset, acc)
+		}
+	}
+}
+
+// Iteratively expand a fixed subset (`base-mset`) of macros in sandbox waves until none of them remain active.
+// !caps: !jit
+func xaXaoRunBaseWaves(forms any, baseMset any, startId any, passNum any, allowPre any, left any) any {
+	actMacs := xaXaoPickMsetMacs(forms, baseMset, nil)
+	if (actMacs == nil) {
+		return alCons(true, forms)
+	} else if (passNum >= 16) {
+		return alCons(nil, "Macro expansion meta-pass limit exceeded (max 16)")
+	} else {
+		col := xaUmacCollectMacros(actMacs, nil, nil)
+		allMset := alHead(col)
+		macs := alTail(col)
+		hm := xaUmacIndexHelpersIn(forms, nil, nil, allowPre)
+		sp := xaUmacSplitReady(macs, allMset, alHead(hm), alTail(hm), nil, nil, alCons(nil, nil), nil)
+		ready := nth(0, sp)
+		helpers := nth(2, sp)
+		if (ready == nil) {
+			return alCons(nil, "Macro dependency cycle: no defmacro can compile without expanding another active defmacro")
+		} else {
+			_xchk1 := xaUmacChkNoXamIn(ready, allowPre)
+			_xchk2 := xaUmacChkNoXamIn(helpers, allowPre)
+			pmInfo := xaModFindPrivmeta(forms, nil, nil, nil, nil)
+			privmap := nth(1, pmInfo)
+			hasauth := nth(2, pmInfo)
+			authcounts := func() any { if alTruthy(hasauth) { return nth(3, pmInfo) }; return nil }()
+			preMset := func() any { if alTruthy(allowPre) { return xaXaoBeforeSepMacs(forms, nil) }; return nil }()
+			crMacs := xaUmacCompileReady(ready, 0, nil, nil, nil, nil, privmap, hasauth, authcounts, preMset, nil)
+			macFns := alHead(crMacs)
+			forms2 := func() any { if alTruthy(hasauth) { return xaModUpdatePrivmeta(forms, alTail(crMacs), nil) }; return forms }()
+			walker := xaStdParseLisp(xaUmacWalkerSrc())
+			bundle := xaAppendFast(helpers, xaAppendFast(macFns, walker))
+			rset := xaUmacReadySet(ready, nil)
+			part := xaUmacPartition(forms2, rset, 0, nil, nil)
+			smgs := xaUmacMgUniqLoop([]any{forms}, nil, nil)
+			bres := xaUmacExecBatches(bundle, alTail(part), startId, 0, nil, true, 512, left, rset, smgs)
+			if (alHead(bres) == nil) {
+				return bres
+			} else {
+				bo := alTail(bres)
+				nforms := xaUmacSpliceSkel(alHead(part), nth(0, bo), nil)
+				nid := nth(1, bo)
+				return xaXaoRunBaseWaves(nforms, baseMset, nid, (passNum + 1), allowPre, nth(3, bo))
+			}
+		}
+	}
+}
+
+// Expand module-private macros inside their defining XAO unit before exporting the unit's macros to sibling units.
+// !caps: !jit
+func xaXaoExpandPrivModMacs(um any, modExps any) any {
+	sp := xaXaoSplitUnitMacs(um, modExps, nil, nil, nil)
+	pmacs := nth(0, sp)
+	emacs := nth(1, sp)
+	others := nth(2, sp)
+	if (pmacs == nil) {
+		return um
+	} else {
+		pmset := alHead(xaUmacCollectMacros(pmacs, nil, nil))
+		if (alOr(xaUmacMentionsAny(emacs, pmset), func() any { return xaUmacMentionsAny(others, pmset) }) == nil) {
+			return um
+		} else {
+			startId := (xaUmacMaxMgLoop([]any{um}, 0) + 1)
+			comb := xaAppendFast(pmacs, alCons([]any{alSym("__xa_xao_unit_sep__")}, xaAppendFast(others, emacs)))
+			res := xaXaoRunBaseWaves(comb, pmset, startId, 0, nil, xaUmacTotalFuel())
+			if (alHead(res) == nil) {
+				panic(alCat("Macro expansion error: ", alTail(res)))
+			} else {
+				newAfter := xaXaoAfterSep(alTail(res))
+				return xaAppendFast(pmacs, newAfter)
+			}
+		}
+	}
+}
+
+// Index one XAO unit's mangled `def`/`struct`/`data` helpers and raw alias metadata for cross-unit macro prelude construction.
+func xaXaoIndexUnitHelpers(forms any, uid any, rmap any, hmap any, tmap any, privRaw any, pubRaw any) any {
+	if (forms == nil) {
+		return []any{hmap, tmap, alCons(privRaw, pubRaw)}
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && alTruthy(xaProperListP(f)) && symbolp(alHead(f)) && pairp(alTail(f))) {
+			hn := stringDowncase(alStr(alHead(f)))
+			if ((alEqual(hn, "def") ||
+					alEqual(hn, "defun") ||
+					alEqual(hn, "def-") ||
+					alEqual(hn, "defun-local")) &&
+				(xaListLen(f) >= 4) &&
+				(!(xaDefHdrName(nth(1, f)) == nil))) {
+				sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
+				if alTruthy(nth(2, sig)) {
+					return xaXaoIndexUnitHelpers(alTail(forms), uid, rmap, hmap, tmap, privRaw, pubRaw)
+				} else {
+					origNm := stringDowncase(alStr(xaDefHdrName(nth(1, f))))
+					isPub := (alEqual(hn, "def") || alEqual(hn, "defun"))
+					isModPriv := ((isPub == nil) && (stringFind(origNm, "/", 0) >= 0))
+					nf := xaXaoArwDefForm(f, rmap)
+					nfn := xaDefHdrName(nth(1, nf))
+					nm := stringDowncase(alStr(nfn))
+					entry := []any{uid, origNm, nth(2, f), nfn}
+					pr1 := func() any { if (alTruthy(isPub) || alTruthy(isModPriv)) { return privRaw }; return xaAvlPut(alCat(alStr(uid), alCat(":", origNm)), entry, privRaw) }()
+					pu1 := func() any { if alTruthy(isPub) { return xaAvlPut(origNm, entry, pubRaw) }; return pubRaw }()
+					return xaXaoIndexUnitHelpers(
+						alTail(forms),
+						uid,
+						rmap,
+						xaAvlPut(nm, alCons(uid, nf), hmap),
+						tmap,
+						pr1,
+						pu1,
+					)
+				}
+			} else if ((alEqual(hn, "struct") || alEqual(hn, "defstruct")) &&
+				(symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(alHead(nth(1, f)))))) {
+				hinfo := xaParseTypeHdr(nth(1, f), "Struct error")
+				sn := nth(0, hinfo)
+				tpset := xaStrListToAvl(nth(2, hinfo), nil)
+				fields := xaMacStructFieldsInWith(f, nil, tpset)
+				tagf := alCons(uid, f)
+				h1 := xaAvlPut(alCat("make-", sn), tagf, xaAvlPut(alCat(sn, "-p"), tagf, hmap))
+				h2 := xaUmacAddStructOps(sn, fields, tagf, h1)
+				t1 := xaAvlPut(sn, tagf, tmap)
+				return xaXaoIndexUnitHelpers(alTail(forms), uid, rmap, h2, t1, privRaw, pubRaw)
+			} else if (alEqual(hn, "data") &&
+				(xaListLen(f) >= 3) &&
+				(symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(alHead(nth(1, f)))))) {
+				hinfo := xaParseTypeHdr(nth(1, f), "Data error")
+				tn := nth(0, hinfo)
+				tagf := alCons(uid, f)
+				h1 := xaAvlPut(alCat(tn, "-p"), tagf, hmap)
+				h2 := xaUmacAddDataOps(alTail(alTail(f)), tagf, h1)
+				t1 := xaAvlPut(tn, tagf, tmap)
+				return xaXaoIndexUnitHelpers(alTail(forms), uid, rmap, h2, t1, privRaw, pubRaw)
+			} else if (alEqual(hn, "type") &&
+				alEqual(xaListLen(f), 3) &&
+				(symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(alHead(nth(1, f)))))) {
+				hinfo := xaParseTypeHdr(nth(1, f), "Type error")
+				tn := nth(0, hinfo)
+				tagf := alCons(uid, f)
+				t1 := xaAvlPut(tn, tagf, tmap)
+				return xaXaoIndexUnitHelpers(alTail(forms), uid, rmap, hmap, t1, privRaw, pubRaw)
+			} else {
+				return xaXaoIndexUnitHelpers(alTail(forms), uid, rmap, hmap, tmap, privRaw, pubRaw)
+			}
+		} else {
+			return xaXaoIndexUnitHelpers(alTail(forms), uid, rmap, hmap, tmap, privRaw, pubRaw)
+		}
+	}
+}
+
+// Validate and collect exported `defmacro` definitions from one XAO unit with their bodies alpha-renamed.
+func xaXaoCollectUnitMacs(forms any, uid any, modExps any, rmap any, mset any, macsAcc any) any {
+	if (forms == nil) {
+		return alCons(mset, macsAcc)
+	} else {
+		f := alHead(forms)
+		if alTruthy(xaUmacFormIsDefmacroP(f)) {
+			if ((xaProperListP(f) == nil) || (xaListLen(f) < 4) || (symbolp(nth(1, f)) == nil)) {
+				panic("Malformed defmacro: expected (defmacro name (params...) body...)")
+			} else {
+				mnm := stringDowncase(alStr(nth(1, f)))
+				body := alTail(alTail(alTail(f)))
+				if alTruthy(xaUmacReservedP(mnm)) {
+					panic(alCat("Cannot define defmacro with reserved name: ", mnm))
+				} else if (!(xaAvlGet(mnm, mset) == nil)) {
+					panic(alCat("Duplicate defmacro: ", mnm))
+				} else if (pairp(alTail(body)) && alTruthy(xaUmacCapSpecP(alHead(body)))) {
+					panic(alCat("defmacro must be pure; capability annotations are not allowed on ", mnm))
+				} else {
+					_pchk := xaUmacParseParamsLoop(nth(2, f), nil, nil, mnm)
+					if alTruthy(xaXaoMacExportedP(f, modExps)) {
+						nf := xaXaoArwMacForm(f, rmap)
+						return xaXaoCollectUnitMacs(
+							alTail(forms),
+							uid,
+							modExps,
+							rmap,
+							xaAvlPut(mnm, true, mset),
+							alCons(alCons(uid, nf), macsAcc),
+						)
+					} else {
+						return xaXaoCollectUnitMacs(alTail(forms), uid, modExps, rmap, mset, macsAcc)
+					}
+				}
+			}
+		} else {
+			return xaXaoCollectUnitMacs(alTail(forms), uid, modExps, rmap, mset, macsAcc)
+		}
+	}
+}
+
+// Collect global type headers before the macro pass flattens any unit's modules.
+func xaXaoPrescanTypes(units any, acc any) any {
+	if (units == nil) {
+		return acc
+	} else {
+		return xaXaoPrescanTypes(alTail(units), xaModPrescanTypes(alHead(units), acc))
+	}
+}
+
+// Convert a list of `(__xa_mod_meta mname exps typs nullaries macs)` records into prelude-safe tuples without internal symbols.
+func xaXaoModMetasToEntries(ms any, acc any) any {
+	if (ms == nil) {
+		return reverse(acc)
+	} else {
+		m := alHead(ms)
+		return xaXaoModMetasToEntries(alTail(ms), alCons(alTail(m), acc))
+	}
+}
+
+// Merge one unit's extracted module interfaces into the manifest-wide `seed-mods` AVL map, rejecting duplicate module names.
+func xaXaoMergeUnitMods(ms any, seen any, acc any) any {
+	if (ms == nil) {
+		return alCons(seen, acc)
+	} else {
+		m := alHead(ms)
+		mnm := stringDowncase(nth(1, m))
+		if (!(xaSbHasP(mnm, seen) == nil)) {
+			panic(alCat("Module error: duplicate module ", mnm))
+		} else {
+			return xaXaoMergeUnitMods(alTail(ms), xaAvlPut(mnm, true, seen), alCons(m, acc))
+		}
+	}
+}
+
+// Prescan every unit in a macro-prelude manifest to collect all `(module ...)` interfaces for cross-unit `(import ...)`.
+func xaXaoPrescanMods(units any, seen any, acc any) any {
+	if (units == nil) {
+		return reverse(acc)
+	} else {
+		u := alHead(units)
+		if alTruthy(xaModHasFormsP(u)) {
+			uif := xaModUnitIface(u, nil)
+			mr := xaXaoMergeUnitMods(alHead(uif), seen, acc)
+			return xaXaoPrescanMods(alTail(units), alHead(mr), alTail(mr))
+		} else {
+			return xaXaoPrescanMods(alTail(units), seen, acc)
+		}
+	}
+}
+
+// Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
+func xaXaoOtherModsForUnit(forms any, allMods any, acc any) any {
+	if (allMods == nil) {
+		return xaModIfmMods(reverse(acc), nil)
+	} else {
+		m := alHead(allMods)
+		mnm := stringDowncase(nth(1, m))
+		if alTruthy(xaXaoUnitDefinesModP(forms, mnm)) {
+			return xaXaoOtherModsForUnit(forms, alTail(allMods), acc)
+		} else {
+			return xaXaoOtherModsForUnit(forms, alTail(allMods), alCons(m, acc))
+		}
+	}
+}
+
+// Check whether `forms` directly declares a top-level `(module <mnm> ...)`.
+func xaXaoUnitDefinesModP(forms any, mnm any) any {
+	if (forms == nil) {
+		return nil
+	} else {
+		f := alHead(forms)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			alEqual(stringDowncase(alStr(alHead(f))), "module") &&
+			pairp(alTail(f)) &&
+			symbolp(nth(1, f)) &&
+			alEqual(stringDowncase(alStr(nth(1, f))), mnm)) {
+			return true
+		} else {
+			return xaXaoUnitDefinesModP(alTail(forms), mnm)
+		}
+	}
+}
+
+// Pass 1 of XAO macro-prelude extraction: normalize, expand modules and private macros, and collect per-unit/public mangling maps.
+// !caps: !jit
+func xaXaoPass1Units(units any, uid any, pubRmap any, uinfoAcc any, outerTypes any, outerMods any) any {
+	if (units == nil) {
+		return alCons(pubRmap, reverse(uinfoAcc))
+	} else {
+		u0 := xaNormVecLits(alHead(units))
+		_chk1 := xaCheckNoInternalSymsOnly(u0)
+		_chk2 := xaModChkNestedModimp(u0)
+		_chk3 := xaUmacChkNoXamPreOnly(u0)
+		hasm := xaModHasFormsP(u0)
+		modExps := func() any { if alTruthy(hasm) { return xaXaoUnitModExports(u0, nil) }; return nil }()
+		seedMods := func() any { if (alTruthy(hasm) && (!(outerMods == nil))) { return xaXaoOtherModsForUnit(u0, outerMods, nil) }; return nil }()
+		um0 := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(xaExpandModulesWithModsOpt(u0, outerTypes, seedMods, nil)) }; return u0 }()
+		um := func() any { if alTruthy(hasm) { return xaXaoExpandPrivModMacs(um0, modExps) }; return um0 }()
+		privRmap := xaXaoCollectPrivRmap(um, uid, nil)
+		pubRmap1 := xaXaoCollectPubRmap(um, uid, pubRmap)
+		return xaXaoPass1Units(
+			alTail(units),
+			(uid + 1),
+			pubRmap1,
+			alCons([]any{uid, modExps, um, privRmap}, uinfoAcc),
+			outerTypes,
+			outerMods,
+		)
+	}
+}
+
+// Pass 2 of XAO macro-prelude extraction: index all unit helpers and collect all alpha-renamed exported macros.
+func xaXaoPass2Units(uinfos any, pubRmap any, mset any, macsAcc any, hmap any, tmap any, rawPair any, rmapsAcc any) any {
+	if (uinfos == nil) {
+		return []any{reverse(macsAcc), hmap, tmap, rawPair, rmapsAcc}
+	} else {
+		ui := alHead(uinfos)
+		uid := nth(0, ui)
+		modExps := nth(1, ui)
+		um := nth(2, ui)
+		privRmap := nth(3, ui)
+		rmap := xaXaoMergeAvl(privRmap, pubRmap)
+		hr := xaXaoIndexUnitHelpers(um, uid, rmap, hmap, tmap, alHead(rawPair), alTail(rawPair))
+		mr := xaXaoCollectUnitMacs(um, uid, modExps, rmap, mset, macsAcc)
+		return xaXaoPass2Units(
+			alTail(uinfos),
+			pubRmap,
+			alHead(mr),
+			alTail(mr),
+			nth(0, hr),
+			nth(1, hr),
+			nth(2, hr),
+			xaAvlPut(alStr(uid), rmap, rmapsAcc),
+		)
+	}
+}
+
+// Index tagged `(uid . defmacro)` entries by lowercase macro name into an AVL map.
+func xaXaoIndexMacMap(tmacs any, acc any) any {
+	if (tmacs == nil) {
+		return acc
+	} else {
+		mf := alTail(alHead(tmacs))
+		mnm := stringDowncase(alStr(nth(1, mf)))
+		return xaXaoIndexMacMap(alTail(tmacs), xaAvlPut(mnm, mf, acc))
+	}
+}
+
+// Linear membership test checking whether `target` occurs in a list of lowercase symbol strings.
+func xaXaoSymInListP(target string, xs XaCompStrList) bool {
+	if (xs == nil) {
+		return nil
+	} else if alEqual(alHead(xs), target) {
+		return true
+	} else {
+		return xaXaoSymInListP(target, alTail(xs))
+	}
+}
+
+// Filter symbols down to ADT constructors registered in the unit-tagged helper map.
+func xaXaoFilterTaggedDataSyms(syms any, hmap any, acc any) any {
+	if (syms == nil) {
+		return acc
+	} else {
+		nm := alHead(syms)
+		hit := xaAvlGet(nm, hmap)
+		if ((!(hit == nil)) &&
+			pairp(alTail(hit)) &&
+			pairp(alTail(alTail(hit))) &&
+			symbolp(alHead(alTail(alTail(hit)))) &&
+			alEqual(stringDowncase(alStr(alHead(alTail(alTail(hit))))), "data")) {
+			return xaXaoFilterTaggedDataSyms(alTail(syms), hmap, alCons(alCons(nil, nm), acc))
+		} else {
+			return xaXaoFilterTaggedDataSyms(alTail(syms), hmap, acc)
+		}
+	}
+}
+
+// Gather initial helper and type-alias dependency symbols from all exported macros (pulling all symbols if a macro generates `defmacro`).
+func xaXaoSeedMacSyms(tmacs any, hmap any, tmap any, acc any) any {
+	if (tmacs == nil) {
+		return acc
+	} else {
+		mf := alTail(alHead(tmacs))
+		body := alTail(alTail(alTail(mf)))
+		mlex := xaUmacBindPsAvl(nth(2, mf), nil)
+		bsyms := xaUmacScanEvalSyms(xaUmacPushLexList(body, mlex, nil), nil)
+		allS := xaUmacAllSymsLoop([]any{body}, nil)
+		acc0 := xaUmacTagValSyms(bsyms, acc)
+		acc1 := xaXaoFilterTaggedDataSyms(allS, hmap, acc0)
+		acc1b := xaUmacFilterTypeSyms(allS, tmap, acc1)
+		acc2 := func() any { if alTruthy(xaXaoSymInListP("defmacro", allS)) { return xaUmacTagValSyms(allS, acc1b) }; return acc1b }()
+		return xaXaoSeedMacSyms(alTail(tmacs), hmap, tmap, acc2)
+	}
+}
+
+// Collect type, refinement, and ADT-constructor dependencies for a unit-tagged helper form.
+func xaXaoTaggedExtraSyms(hf any, hmap any) any {
+	hhd := stringDowncase(alStr(alHead(hf)))
+	if (alEqual(hhd, "struct") || alEqual(hhd, "defstruct")) {
+		return xaUmacStructFieldTypeSyms(alTail(alTail(hf)), nil)
+	} else if alEqual(hhd, "data") {
+		return xaUmacDataVarTypeSyms(alTail(alTail(hf)), nil)
+	} else if alEqual(hhd, "type") {
+		return xaUmacTagTypeSyms(xaUmacAllSymsLoop([]any{nth(2, hf)}, nil), nil)
+	} else if (alEqual(hhd, "def") ||
+		alEqual(hhd, "defun") ||
+		alEqual(hhd, "def-") ||
+		alEqual(hhd, "defun-local")) {
+		sig := xaSplitDefunSig(alTail(alTail(alTail(hf))))
+		hlex := xaUmacBindPsAvl(nth(2, hf), nil)
+		ts1 := xaUmacParamTypeSyms(nth(2, hf), nil)
+		ts2 := func() any { if alTruthy(alHead(sig)) { return xaUmacRetTypeSyms(nth(1, sig), ts1) }; return ts1 }()
+		rstk0 := xaUmacParamRefEvals(nth(2, hf), hlex, nil)
+		rstk := func() any { if alTruthy(alHead(sig)) { return xaUmacRetRefEvals(nth(1, sig), hlex, rstk0) }; return rstk0 }()
+		rsyms := xaUmacTagValSyms(xaUmacScanEvalSyms(rstk, nil), ts2)
+		hbody := nth(4, sig)
+		return xaXaoFilterTaggedDataSyms(xaUmacAllSymsLoop([]any{hbody}, nil), hmap, rsyms)
+	} else {
+		return nil
+	}
+}
+
+// Transitive reachability closure across all XAO units collecting every helper and type needed by exported macros.
+func xaXaoReachAll(todo any, hmap any, tmap any, mmap any, vseen any, tseen any, mseen any, facc any) any {
+	if (todo == nil) {
+		return reverse(facc)
+	} else {
+		it := alHead(todo)
+		isTreq := alHead(it)
+		nm := alTail(it)
+		rem := alTail(todo)
+		if alTruthy(isTreq) {
+			tvis := alHead(tseen)
+			temit := alTail(tseen)
+			if (!(xaAvlGet(nm, tvis) == nil)) {
+				return xaXaoReachAll(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc)
+			} else {
+				hit := xaAvlGet(nm, tmap)
+				if (hit == nil) {
+					return xaXaoReachAll(
+						rem,
+						hmap,
+						tmap,
+						mmap,
+						vseen,
+						alCons(xaAvlPut(nm, true, tvis), temit),
+						mseen,
+						facc,
+					)
+				} else {
+					tagf := alTail(hit)
+					uid := alHead(tagf)
+					hf := alTail(tagf)
+					hnm0 := stringDowncase(alStr(func() any { if pairp(nth(1, hf)) { return alHead(nth(1, hf)) }; return nth(1, hf) }()))
+					tkey := alCat(alStr(uid), alCat(":", hnm0))
+					already := (!(xaAvlGet(tkey, temit) == nil))
+					tseen1 := alCons(xaAvlPut(nm, true, tvis), xaAvlPut(tkey, true, temit))
+					facc1 := func() any { if alTruthy(already) { return facc }; return alCons(tagf, facc) }()
+					hsyms := func() any { if alTruthy(already) { return nil }; return xaXaoTaggedExtraSyms(hf, hmap) }()
+					return xaXaoReachAll(xaRevPrepend(hsyms, rem), hmap, tmap, mmap, vseen, tseen1, mseen, facc1)
+				}
+			}
+		} else {
+			vvis := alHead(vseen)
+			vemit := alTail(vseen)
+			if (!(xaAvlGet(nm, vvis) == nil)) {
+				return xaXaoReachAll(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc)
+			} else {
+				mhit := xaAvlGet(nm, mmap)
+				if ((!(mhit == nil)) && (xaAvlGet(nm, mseen) == nil)) {
+					mf := alTail(mhit)
+					msyms := xaUmacTagValSyms(xaUmacAllSymsLoop([]any{alTail(alTail(alTail(mf)))}, nil), nil)
+					return xaXaoReachAll(
+						xaRevPrepend(msyms, rem),
+						hmap,
+						tmap,
+						mmap,
+						alCons(xaAvlPut(nm, true, vvis), vemit),
+						tseen,
+						xaAvlPut(nm, true, mseen),
+						facc,
+					)
+				} else {
+					hit := xaAvlGet(nm, hmap)
+					if (hit == nil) {
+						return xaXaoReachAll(
+							rem,
+							hmap,
+							tmap,
+							mmap,
+							alCons(xaAvlPut(nm, true, vvis), vemit),
+							tseen,
+							mseen,
+							facc,
+						)
+					} else {
+						tagf := alTail(hit)
+						uid := alHead(tagf)
+						hf := alTail(tagf)
+						hhd := stringDowncase(alStr(alHead(hf)))
+						isType := (alEqual(hhd, "struct") ||
+							alEqual(hhd, "defstruct") ||
+							alEqual(hhd, "data") ||
+							alEqual(hhd, "type"))
+						hnm0 := stringDowncase(alStr(func() any { if pairp(nth(1, hf)) { return alHead(nth(1, hf)) }; return nth(1, hf) }()))
+						fkey := alCat(alStr(uid), alCat(":", hnm0))
+						if alTruthy(isType) {
+							tvis := alHead(tseen)
+							temit := alTail(tseen)
+							already := (!(xaAvlGet(fkey, temit) == nil))
+							vseen1 := alCons(xaAvlPut(nm, true, vvis), vemit)
+							tseen1 := alCons(tvis, xaAvlPut(fkey, true, temit))
+							facc1 := func() any { if alTruthy(already) { return facc }; return alCons(tagf, facc) }()
+							hsyms := func() any { if alTruthy(already) { return nil }; return xaXaoTaggedExtraSyms(hf, hmap) }()
+							return xaXaoReachAll(xaRevPrepend(hsyms, rem), hmap, tmap, mmap, vseen1, tseen1, mseen, facc1)
+						} else {
+							already := (!(xaAvlGet(fkey, vemit) == nil))
+							vseen1 := alCons(xaAvlPut(nm, true, vvis), xaAvlPut(fkey, true, vemit))
+							facc1 := func() any { if alTruthy(already) { return facc }; return alCons(tagf, facc) }()
+							isDef := (alEqual(hhd, "def") ||
+								alEqual(hhd, "defun") ||
+								alEqual(hhd, "def-") ||
+								alEqual(hhd, "defun-local"))
+							hbody := func() any { if (alTruthy(isDef) && (already == nil)) { return nth(4, xaSplitDefunSig(alTail(alTail(alTail(hf))))) }; return nil }()
+							hlex := func() any { if (alTruthy(isDef) && (already == nil)) { return xaUmacBindPsAvl(nth(2, hf), nil) }; return nil }()
+							hsyms0 := func() any { if alTruthy(already) { return nil }; return xaUmacTagValSyms(xaUmacScanEvalSyms(xaUmacPushLexList(hbody, hlex, nil), nil), nil) }()
+							hsyms := func() any { if alTruthy(already) { return nil }; return xaRevPrepend(xaXaoTaggedExtraSyms(hf, hmap), hsyms0) }()
+							return xaXaoReachAll(xaRevPrepend(hsyms, rem), hmap, tmap, mmap, vseen1, tseen, mseen, facc1)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Identify macro-generating macros (macros whose bodies mention `defmacro`) requiring pre-harvesting across units.
+func xaXaoMacgenSet(tmacs any, acc any) any {
+	if (tmacs == nil) {
+		return acc
+	} else {
+		mf := alTail(alHead(tmacs))
+		mnm := stringDowncase(alStr(nth(1, mf)))
+		allS := xaUmacAllSymsLoop([]any{alTail(alTail(alTail(mf)))}, nil)
+		if alTruthy(xaXaoSymInListP("defmacro", allS)) {
+			return xaXaoMacgenSet(alTail(tmacs), xaAvlPut(mnm, true, acc))
+		} else {
+			return xaXaoMacgenSet(alTail(tmacs), acc)
+		}
+	}
+}
+
+// Find top-level calls to macro-generating macros in a unit so their generated `defmacro`s can be harvested.
+func xaXaoPickTopCalls(forms any, mgset any, acc any) any {
+	if (forms == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(forms)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			(!(xaAvlGet(stringDowncase(alStr(alHead(f))), mgset) == nil))) {
+			return xaXaoPickTopCalls(alTail(forms), mgset, alCons(f, acc))
+		} else {
+			return xaXaoPickTopCalls(alTail(forms), mgset, acc)
+		}
+	}
+}
+
+// Strip leading unit-id tags from `(uid . form)` pairs.
+func xaXaoStripTags(tforms any, acc any) any {
+	if (tforms == nil) {
+		return reverse(acc)
+	} else {
+		return xaXaoStripTags(alTail(tforms), alCons(alTail(alHead(tforms)), acc))
+	}
+}
+
+// Validate and collect exported `defmacro` forms produced by expanding macro-generating calls in a unit.
+func xaXaoPickGenMacs(forms any, uid any, modExps any, rmap any, mset any, acc any) any {
+	if (forms == nil) {
+		return alCons(mset, acc)
+	} else {
+		f := alHead(forms)
+		if alTruthy(xaUmacFormIsDefmacroP(f)) {
+			if ((xaProperListP(f) == nil) || (xaListLen(f) < 4) || (symbolp(nth(1, f)) == nil)) {
+				panic("Malformed defmacro: expected (defmacro name (params...) body...)")
+			} else {
+				mnm := stringDowncase(alStr(nth(1, f)))
+				body := alTail(alTail(alTail(f)))
+				if alTruthy(xaUmacReservedP(mnm)) {
+					panic(alCat("Cannot define defmacro with reserved name: ", mnm))
+				} else if (!(xaAvlGet(mnm, mset) == nil)) {
+					panic(alCat("Duplicate defmacro: ", mnm))
+				} else if (pairp(alTail(body)) && alTruthy(xaUmacCapSpecP(alHead(body)))) {
+					panic(alCat("defmacro must be pure; capability annotations are not allowed on ", mnm))
+				} else {
+					_pchk := xaUmacParseParamsLoop(nth(2, f), nil, nil, mnm)
+					if alTruthy(xaXaoMacExportedP(f, modExps)) {
+						nf := xaXaoArwMacForm(f, rmap)
+						return xaXaoPickGenMacs(
+							alTail(forms),
+							uid,
+							modExps,
+							rmap,
+							xaAvlPut(mnm, true, mset),
+							alCons(alCons(uid, nf), acc),
+						)
+					} else {
+						return xaXaoPickGenMacs(alTail(forms), uid, modExps, rmap, mset, acc)
+					}
+				}
+			}
+		} else {
+			return xaXaoPickGenMacs(alTail(forms), uid, modExps, rmap, mset, acc)
+		}
+	}
+}
+
+// Expand top-level macro-generating calls across all XAO units to harvest dynamically generated cross-unit `defmacro`s.
+// !caps: !jit
+func xaXaoHarvestMacgenUnits(uinfos any, mgset any, baseForms any, baseMset any, rmaps any, mset any, acc any) any {
+	if (uinfos == nil) {
+		return acc
+	} else {
+		ui := alHead(uinfos)
+		uid := nth(0, ui)
+		modExps := nth(1, ui)
+		uforms := nth(2, ui)
+		calls := xaXaoPickTopCalls(uforms, mgset, nil)
+		if (calls == nil) {
+			return xaXaoHarvestMacgenUnits(alTail(uinfos), mgset, baseForms, baseMset, rmaps, mset, acc)
+		} else {
+			startId := (xaUmacMaxMgLoop([]any{baseForms, calls}, 0) + 1)
+			combined := xaAppendFast(baseForms, alCons([]any{alSym("__xa_xao_unit_sep__")}, calls))
+			res := xaXaoRunBaseWaves(combined, baseMset, startId, 0, true, xaUmacTotalFuel())
+			if (alHead(res) == nil) {
+				panic(alCat("Macro expansion error: ", alTail(res)))
+			} else {
+				out := xaXaoAfterSep(alTail(res))
+				rhit := xaAvlGet(alStr(uid), rmaps)
+				urmap := func() any { if (rhit == nil) { return nil }; return alTail(rhit) }()
+				pk := xaXaoPickGenMacs(out, uid, modExps, urmap, mset, acc)
+				return xaXaoHarvestMacgenUnits(
+					alTail(uinfos),
+					mgset,
+					baseForms,
+					baseMset,
+					rmaps,
+					alHead(pk),
+					alTail(pk),
+				)
+			}
+		}
+	}
+}
+
+// Strip type/refinement wrappers from a parameter list to build forwarding alias definitions.
+func xaXaoParamNamesOnly(ps any, acc any) any {
+	if (pairp(ps) == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(ps)
+		return xaXaoParamNamesOnly(
+			alTail(ps),
+			alCons(func() any { if pairp(p) { return alHead(p) }; return p }(), acc),
+		)
+	}
+}
+
+// Argument list a forwarding alias passes on: the bound parameter names only. The `&rest` marker names no
+// value, so it is dropped here while the alias keeps it in its own parameter list, and the rest parameter
+// (`&rest (xs (list T))` -> `xs`) forwards as the one positional slot that holds its list.
+func xaXaoParamArgsOnly(ps any, acc any) any {
+	if (pairp(ps) == nil) {
+		return reverse(acc)
+	} else if alTruthy(xaXifRestMarkerP(alHead(ps))) {
+		return xaXaoParamArgsOnly(alTail(ps), acc)
+	} else {
+		p := alHead(ps)
+		return xaXaoParamArgsOnly(
+			alTail(ps),
+			alCons(func() any { if pairp(p) { return alHead(p) }; return p }(), acc),
+		)
+	}
+}
+
+// Body a forwarding alias calls its target with. A variadic alias forwards through `apply` so the rest
+// list it received is spread back into the target's rest slot; a plain call would hand that list on as
+// one more extra argument and the variadic lowering would pack it a second time.
+func xaXaoAliasCall(msym any, ps any, pargs any) any {
+	if (xaRestMarkerIdx(ps, 0) < 0) {
+		return alCons(msym, pargs)
+	} else {
+		return alCons(alSym("apply"), alCons(msym, pargs))
+	}
+}
+
+// Generate `xao-pre-alias` forwarding stubs for public helpers referenced by macro-generating macros.
+func xaXaoCollectMgPubSyms(syms any, pubRaw any, seen any, extraTodo any, aliases any) any {
+	if (syms == nil) {
+		return []any{seen, extraTodo, aliases}
+	} else {
+		nm := alHead(syms)
+		if (!(xaAvlGet(nm, seen) == nil)) {
+			return xaXaoCollectMgPubSyms(alTail(syms), pubRaw, seen, extraTodo, aliases)
+		} else {
+			hit := xaAvlGet(nm, pubRaw)
+			if (hit == nil) {
+				return xaXaoCollectMgPubSyms(alTail(syms), pubRaw, seen, extraTodo, aliases)
+			} else {
+				info := alTail(hit)
+				huid := nth(0, info)
+				onm := nth(1, info)
+				ps := xaXaoParamNamesOnly(nth(2, info), nil)
+				pargs := xaXaoParamArgsOnly(nth(2, info), nil)
+				msym := nth(3, info)
+				fdef := []any{alSym("def"), alSym(onm), ps, xaXaoAliasCall(msym, ps, pargs)}
+				aitem := []any{alSym("xao-pre-alias"), huid, onm, fdef}
+				return xaXaoCollectMgPubSyms(
+					alTail(syms),
+					pubRaw,
+					xaAvlPut(nm, true, seen),
+					alCons(alCons(nil, stringDowncase(alStr(msym))), extraTodo),
+					alCons(aitem, aliases),
+				)
+			}
+		}
+	}
+}
+
+// Collect public helper forwarding aliases across all macro-generating macros.
+func xaXaoCollectMgPub(tmacs any, mgset any, pubRaw any, seen any, extraTodo any, aliases any) any {
+	if (tmacs == nil) {
+		return []any{seen, extraTodo, aliases}
+	} else {
+		tm := alHead(tmacs)
+		mf := alTail(tm)
+		mnm := stringDowncase(alStr(nth(1, mf)))
+		if (xaAvlGet(mnm, mgset) == nil) {
+			return xaXaoCollectMgPub(alTail(tmacs), mgset, pubRaw, seen, extraTodo, aliases)
+		} else {
+			allS := xaUmacAllSymsLoop([]any{alTail(alTail(alTail(mf)))}, nil)
+			r := xaXaoCollectMgPubSyms(allS, pubRaw, seen, extraTodo, aliases)
+			return xaXaoCollectMgPub(alTail(tmacs), mgset, pubRaw, nth(0, r), nth(1, r), nth(2, r))
+		}
+	}
+}
+
+// Generate `xao-pre-alias` forwarding stubs for unambiguous unit-private helpers referenced by macro-generating macros.
+func xaXaoCollectMgPrivSyms(syms any, muid any, privRaw any, pubRaw any, seen any, privOwners any, extraTodo any, aliases any) any {
+	if (syms == nil) {
+		return []any{seen, privOwners, extraTodo, aliases}
+	} else {
+		nm := alHead(syms)
+		phit := xaAvlGet(alCat(alStr(muid), alCat(":", nm)), privRaw)
+		if ((phit == nil) || (!(xaAvlGet(nm, pubRaw) == nil))) {
+			return xaXaoCollectMgPrivSyms(
+				alTail(syms),
+				muid,
+				privRaw,
+				pubRaw,
+				seen,
+				privOwners,
+				extraTodo,
+				aliases,
+			)
+		} else {
+			info := alTail(phit)
+			huid := nth(0, info)
+			ohit := xaAvlGet(nm, privOwners)
+			if ((!(ohit == nil)) && (!(alEqual(alTail(ohit), huid)))) {
+				panic(alCat("Ambiguous cross-unit private macro-generator helper: ", nm))
+			} else if (!(xaAvlGet(nm, seen) == nil)) {
+				return xaXaoCollectMgPrivSyms(
+					alTail(syms),
+					muid,
+					privRaw,
+					pubRaw,
+					seen,
+					privOwners,
+					extraTodo,
+					aliases,
+				)
+			} else {
+				onm := nth(1, info)
+				ps := xaXaoParamNamesOnly(nth(2, info), nil)
+				pargs := xaXaoParamArgsOnly(nth(2, info), nil)
+				msym := nth(3, info)
+				fdef := []any{alSym("def"), alSym(onm), ps, xaXaoAliasCall(msym, ps, pargs)}
+				aitem := []any{alSym("xao-pre-alias"), huid, onm, fdef}
+				return xaXaoCollectMgPrivSyms(
+					alTail(syms),
+					muid,
+					privRaw,
+					pubRaw,
+					xaAvlPut(nm, true, seen),
+					xaAvlPut(nm, huid, privOwners),
+					alCons(alCons(nil, stringDowncase(alStr(msym))), extraTodo),
+					alCons(aitem, aliases),
+				)
+			}
+		}
+	}
+}
+
+// Collect private helper forwarding aliases across all macro-generating macros.
+func xaXaoCollectMgPriv(tmacs any, mgset any, privRaw any, pubRaw any, seen any, privOwners any, extraTodo any, aliases any) any {
+	if (tmacs == nil) {
+		return alCons(extraTodo, reverse(aliases))
+	} else {
+		tm := alHead(tmacs)
+		muid := alHead(tm)
+		mf := alTail(tm)
+		mnm := stringDowncase(alStr(nth(1, mf)))
+		if (xaAvlGet(mnm, mgset) == nil) {
+			return xaXaoCollectMgPriv(alTail(tmacs), mgset, privRaw, pubRaw, seen, privOwners, extraTodo, aliases)
+		} else {
+			allS := xaUmacAllSymsLoop([]any{alTail(alTail(alTail(mf)))}, nil)
+			r := xaXaoCollectMgPrivSyms(allS, muid, privRaw, pubRaw, seen, privOwners, extraTodo, aliases)
+			return xaXaoCollectMgPriv(
+				alTail(tmacs),
+				mgset,
+				privRaw,
+				pubRaw,
+				nth(0, r),
+				nth(1, r),
+				nth(2, r),
+				nth(3, r),
+			)
+		}
+	}
+}
+
+// Collect both public and private forwarding aliases needed by macro-generating macros.
+func xaXaoCollectMgAliases(tmacs any, mgset any, privRaw any, pubRaw any) any {
+	pr := xaXaoCollectMgPub(tmacs, mgset, pubRaw, nil, nil, nil)
+	return xaXaoCollectMgPriv(tmacs, mgset, privRaw, pubRaw, nth(0, pr), nil, nth(1, pr), nth(2, pr))
+}
+
+// Wrap unit-tagged prelude forms as `(xao-pre-item uid form)` records for per-unit filtering.
+func xaXaoWrapPreItems(tforms any, acc any) any {
+	if (tforms == nil) {
+		return reverse(acc)
+	} else {
+		it := alHead(tforms)
+		return xaXaoWrapPreItems(
+			alTail(tforms),
+			alCons([]any{alSym("xao-pre-item"), alHead(it), alTail(it)}, acc),
+		)
+	}
+}
+
+// Build an AVL set of lowercase macro names from unit-tagged macro records.
+func xaXaoMacNamesSet(tmacs any, acc any) any {
+	if (tmacs == nil) {
+		return acc
+	} else {
+		mnm := stringDowncase(alStr(nth(1, alTail(alHead(tmacs)))))
+		return xaXaoMacNamesSet(alTail(tmacs), xaAvlPut(mnm, true, acc))
+	}
+}
+
+// Recover the original unmangled function name from a `__xam_p<uid>_<name>` prelude helper symbol.
+func xaXaoMangledOrigName(s any) any {
+	low := stringDowncase(s)
+	n := alLen(low)
+	if alTruthy(xaUmacXamPreP(low)) {
+		us := stringFind(low, "_", 7)
+		if ((us > 7) && ((us + 1) < n)) {
+			return alSub(low, (us + 1), n)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Build `xao-pre-alias` stubs so unmangled public helper names remain callable in macro-expanded code across units.
+func xaXaoCollectPubAliases(helpers any, pubRaw any, seen any, acc any) any {
+	if (helpers == nil) {
+		return alCons(seen, reverse(acc))
+	} else {
+		it := alHead(helpers)
+		hf := alTail(it)
+		if alTruthy(xaXaoIsMangledHelperP(hf)) {
+			onm := xaXaoMangledOrigName(alStr(xaDefHdrName(nth(1, hf))))
+			if ((onm == nil) || (!(xaAvlGet(onm, seen) == nil))) {
+				return xaXaoCollectPubAliases(alTail(helpers), pubRaw, seen, acc)
+			} else {
+				hit := xaAvlGet(onm, pubRaw)
+				if ((hit == nil) || (!(alEqual(nth(0, alTail(hit)), alHead(it))))) {
+					return xaXaoCollectPubAliases(alTail(helpers), pubRaw, seen, acc)
+				} else {
+					info := alTail(hit)
+					huid := nth(0, info)
+					ps := xaXaoParamNamesOnly(nth(2, info), nil)
+					pargs := xaXaoParamArgsOnly(nth(2, info), nil)
+					msym := nth(3, info)
+					fdef := []any{alSym("def"), alSym(onm), ps, xaXaoAliasCall(msym, ps, pargs)}
+					aitem := []any{alSym("xao-pre-alias"), huid, onm, fdef}
+					return xaXaoCollectPubAliases(alTail(helpers), pubRaw, xaAvlPut(onm, true, seen), alCons(aitem, acc))
+				}
+			}
+		} else {
+			return xaXaoCollectPubAliases(alTail(helpers), pubRaw, seen, acc)
+		}
+	}
+}
+
+// Encode the outer namespace as plain reader data: module flattening needs names/arities, not an AVL object.
+func xaXaoPreTypeEntries(keys any, types any, acc any) any {
+	if (keys == nil) {
+		return reverse(acc)
+	} else {
+		key := alHead(keys)
+		return xaXaoPreTypeEntries(alTail(keys), types, alCons([]any{key, alTail(xaAvlGet(key, types))}, acc))
+	}
+}
+
+// Include the outer type and module headers in the prelude so consumers use the same struct field syntax and cross-unit imports as prelude extraction.
+// !caps: !jit
+func xaXaoMacroPrelude(units any) any {
+	outerTypes := xaXaoPrescanTypes(units, nil)
+	outerMods := xaXaoPrescanMods(units, nil, nil)
+	items0 := xaXaoMacroPreludeWithTypes(units, outerTypes, outerMods)
+	items1 := func() any { if (alTruthy(items0) && alTruthy(outerMods)) { return alCons([]any{alSym("xao-pre-mods"), xaXaoModMetasToEntries(outerMods, nil)}, items0) }; return items0 }()
+	if (alTruthy(items1) && alTruthy(outerTypes)) {
+		return alCons([]any{
+			alSym("xao-pre-types"),
+			xaXaoPreTypeEntries(xaAvlKeysStk([]any{outerTypes}, nil), outerTypes, nil),
+		}, items1)
+	} else {
+		return items1
+	}
+}
+
+// Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds.
+// !caps: !jit
+func xaXaoMacroPreludeWithTypes(units any, outerTypes any, outerMods any) any {
+	p1 := xaXaoPass1Units(units, 0, nil, nil, outerTypes, outerMods)
+	pubRmap := alHead(p1)
+	uinfos := alTail(p1)
+	p2 := xaXaoPass2Units(uinfos, pubRmap, nil, nil, nil, nil, alCons(nil, nil), nil)
+	tmacs0 := nth(0, p2)
+	hmap := nth(1, p2)
+	tmap := nth(2, p2)
+	rawPair := nth(3, p2)
+	privRaw := alHead(rawPair)
+	pubRaw := alTail(rawPair)
+	rmaps := nth(4, p2)
+	if (tmacs0 == nil) {
+		return nil
+	} else {
+		mmap0 := xaXaoIndexMacMap(tmacs0, nil)
+		todo0 := xaXaoSeedMacSyms(tmacs0, hmap, tmap, nil)
+		helpers0 := xaXaoReachAll(todo0, hmap, tmap, mmap0, alCons(nil, nil), alCons(nil, nil), nil, nil)
+		mgset := xaXaoMacgenSet(tmacs0, nil)
+		if (mgset == nil) {
+			pal := xaXaoCollectPubAliases(helpers0, pubRaw, nil, nil)
+			items := xaXaoWrapPreItems(xaAppendFast(helpers0, tmacs0), nil)
+			return xaAppendFast(items, alTail(pal))
+		} else {
+			alr := xaXaoCollectMgAliases(tmacs0, mgset, privRaw, pubRaw)
+			alTodo := alHead(alr)
+			mgAliases := alTail(alr)
+			baseForms := xaAppendFast(xaXaoStripTags(helpers0, nil), xaXaoStripTags(tmacs0, nil))
+			mset0 := xaXaoMacNamesSet(tmacs0, nil)
+			extraTmacs := xaXaoHarvestMacgenUnits(uinfos, mgset, baseForms, mset0, rmaps, mset0, nil)
+			tmacs1 := func() any { if (extraTmacs == nil) { return tmacs0 }; return xaAppendFast(tmacs0, reverse(extraTmacs)) }()
+			mmap1 := xaXaoIndexMacMap(tmacs1, nil)
+			todo1 := xaRevPrepend(alTodo, xaXaoSeedMacSyms(tmacs1, hmap, tmap, nil))
+			helpers1 := xaXaoReachAll(todo1, hmap, tmap, mmap1, alCons(nil, nil), alCons(nil, nil), nil, nil)
+			mgSeen := xaXaoAliasNamesSet(mgAliases, nil)
+			pal := xaXaoCollectPubAliases(helpers1, pubRaw, mgSeen, nil)
+			items := xaXaoWrapPreItems(xaAppendFast(helpers1, tmacs1), nil)
+			return xaAppendFast(items, xaAppendFast(mgAliases, alTail(pal)))
+		}
+	}
+}
+
+// Validate that every entry in `srcs` is a string and count the list length before parallel parsing.
+func xaXaoCheckUnitSrcs(srcs any, n any) any {
+	if (srcs == nil) {
+		return n
+	} else if (pairp(srcs) == nil) {
+		panic("Malformed XAO unit source entry")
+	} else if (stringp(alHead(srcs)) == nil) {
+		panic("Malformed XAO unit source entry")
+	} else {
+		return xaXaoCheckUnitSrcs(alTail(srcs), alWrap((n + 1)))
+	}
+}
+
+// Worker parsing one XAO unit source string, returning sentinel `'__xa_deep_unit` when AST nesting exceeds safe IPC depth 200.
+func xaXaoParseUnitWorker(s any) any {
+	parsed := xaStdParseLisp(s)
+	if alTruthy(xaAstExceedsDepthP(parsed, 200)) {
+		return alSym("__xa_deep_unit")
+	} else {
+		return parsed
+	}
+}
+
+// Reconstruct parsed unit list from worker results, sequentially re-parsing any unit flagged `'__xa_deep_unit` on the main thread.
+func xaXaoVecToListRev(v any, srcv any, i any, acc any) any {
+	if (i < 0) {
+		return acc
+	} else {
+		it := alAt(v, i)
+		val := func() any { if alEq(it, alSym("__xa_deep_unit")) { return xaStdParseLisp(alAt(srcv, i)) }; return it }()
+		return xaXaoVecToListRev(v, srcv, alWrap((i - 1)), alCons(val, acc))
+	}
+}
+
+// Parse a list of unit source strings into S-expression lists for `xa-xao-macro-prelude-srcs`, using `pmap-vec` for >=4 units.
+func xaXaoParseUnitSrcs(srcs any, acc any) any {
+	if ((acc == nil) && pairp(srcs)) {
+		n := xaXaoCheckUnitSrcs(srcs, 0)
+		if (n >= 4) {
+			srcv := xaAirListToVec(srcs)
+			pv := pmapVec(xaXaoParseUnitWorker, srcv)
+			return xaXaoVecToListRev(pv, srcv, alWrap((alLen(pv) - 1)), nil)
+		} else {
+			return xaXaoParseUnitSrcsSeq(srcs, nil)
+		}
+	} else {
+		return xaXaoParseUnitSrcsSeq(srcs, acc)
+	}
+}
+
+// Sequential fallback parsing unit source strings into S-expression lists.
+func xaXaoParseUnitSrcsSeq(srcs any, acc any) any {
+	if (srcs == nil) {
+		return reverse(acc)
+	} else if (pairp(srcs) == nil) {
+		panic("Malformed XAO unit source entry")
+	} else {
+		s := alHead(srcs)
+		if (stringp(s) == nil) {
+			panic("Malformed XAO unit source entry")
+		} else {
+			return xaXaoParseUnitSrcsSeq(alTail(srcs), alCons(xaStdParseLisp(s), acc))
+		}
+	}
+}
+
+// Convenience entrypoint building the cross-unit XAO macro prelude directly from raw source strings.
+// !caps: !jit
+func xaXaoMacroPreludeSrcs(unitSrcs any) any {
+	return xaXaoMacroPrelude(xaXaoParseUnitSrcs(unitSrcs, nil))
+}
+
+// Build an AVL set of original function names covered by a list of `xao-pre-alias` items.
+func xaXaoAliasNamesSet(aliases any, acc any) any {
+	if (aliases == nil) {
+		return acc
+	} else {
+		return xaXaoAliasNamesSet(alTail(aliases), xaAvlPut(nth(2, alHead(aliases)), true, acc))
+	}
+}
+
+// Slice a combined prelude+unit form list to return only the expanded forms following `__xa_xao_unit_sep__`.
+func xaXaoAfterSep(forms any) any {
+	if (forms == nil) {
+		panic("Internal error: XAO macro unit separator missing")
+	} else {
+		f := alHead(forms)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			alEqual(stringDowncase(alStr(alHead(f))), "__xa_xao_unit_sep__")) {
+			return alTail(forms)
+		} else {
+			return xaXaoAfterSep(alTail(forms))
+		}
+	}
+}
+
+// Collect all function, struct-op, and data-op names locally defined in a unit to avoid colliding with prelude aliases.
+func xaXaoUnitFnNames(forms any, acc any) any {
+	if (forms == nil) {
+		return acc
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && alTruthy(xaProperListP(f)) && symbolp(alHead(f)) && pairp(alTail(f))) {
+			hn := stringDowncase(alStr(alHead(f)))
+			if ((alEqual(hn, "def") ||
+					alEqual(hn, "defun") ||
+					alEqual(hn, "def-") ||
+					alEqual(hn, "defun-local")) &&
+				(!(xaDefHdrName(nth(1, f)) == nil))) {
+				return xaXaoUnitFnNames(
+					alTail(forms),
+					xaAvlPut(stringDowncase(alStr(xaDefHdrName(nth(1, f)))), true, acc),
+				)
+			} else if ((alEqual(hn, "struct") || alEqual(hn, "defstruct")) &&
+				(symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(alHead(nth(1, f)))))) {
+				hinfo := xaParseTypeHdr(nth(1, f), "Struct error")
+				sn := nth(0, hinfo)
+				tpset := xaStrListToAvl(nth(2, hinfo), nil)
+				fields := xaMacStructFieldsInWith(f, nil, tpset)
+				__th_1 := xaAvlPut(alCat("make-", sn), true, xaAvlPut(alCat(sn, "-p"), true, acc))
+				__th_2 := xaUmacAddStructOps(sn, fields, true, __th_1)
+				return xaXaoUnitFnNames(alTail(forms), __th_2)
+			} else if (alEqual(hn, "data") &&
+				(xaListLen(f) >= 3) &&
+				(symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(alHead(nth(1, f)))))) {
+				hinfo := xaParseTypeHdr(nth(1, f), "Data error")
+				tn := nth(0, hinfo)
+				__th_1 := acc
+				__th_2 := xaAvlPut(alCat(tn, "-p"), true, __th_1)
+				__th_3 := xaUmacAddDataOps(alTail(alTail(f)), true, __th_2)
+				return xaXaoUnitFnNames(alTail(forms), __th_3)
+			} else {
+				return xaXaoUnitFnNames(alTail(forms), acc)
+			}
+		} else {
+			return xaXaoUnitFnNames(alTail(forms), acc)
+		}
+	}
+}
+
+// Check whether a form is a mangled `(def __xam_p<uid>_<name> ...)` prelude helper definition.
+func xaXaoIsMangledHelperP(f any) any {
+	fn := func() any {
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			pairp(alTail(f)) &&
+			alEqual(stringDowncase(alStr(alHead(f))), "def")) {
+			return xaDefHdrName(nth(1, f))
+		} else {
+			return nil
+		}
+	}()
+	return alAnd((!(fn == nil)), func() any { return xaUmacXamPreP(alStr(fn)) })
+}
+
+// Filter cross-unit prelude items for a specific unit, dropping its own non-mangled items and any shadowed aliases.
+func xaXaoExtractOtherPrelude(pitems any, uidStr any, ufnNames any, acc any) any {
+	if (pitems == nil) {
+		return reverse(acc)
+	} else {
+		it := alHead(pitems)
+		if (pairp(it) && alTruthy(xaProperListP(it)) && symbolp(alHead(it))) {
+			tag := stringDowncase(alStr(alHead(it)))
+			if (alEqual(tag, "xao-pre-item") && alEqual(xaListLen(it), 3)) {
+				form := nth(2, it)
+				if (alEqual(alStr(nth(1, it)), uidStr) && (xaXaoIsMangledHelperP(form) == nil)) {
+					return xaXaoExtractOtherPrelude(alTail(pitems), uidStr, ufnNames, acc)
+				} else {
+					return xaXaoExtractOtherPrelude(alTail(pitems), uidStr, ufnNames, alCons(form, acc))
+				}
+			} else if (alEqual(tag, "xao-pre-alias") && alEqual(xaListLen(it), 4)) {
+				if (alEqual(alStr(nth(1, it)), uidStr) ||
+					(!(xaAvlGet(stringDowncase(alStr(nth(2, it))), ufnNames) == nil))) {
+					return xaXaoExtractOtherPrelude(alTail(pitems), uidStr, ufnNames, acc)
+				} else {
+					return xaXaoExtractOtherPrelude(alTail(pitems), uidStr, ufnNames, alCons(nth(3, it), acc))
+				}
+			} else {
+				panic("Malformed XAO macro prelude item")
+			}
+		} else {
+			panic("Malformed XAO macro prelude item")
+		}
+	}
+}
+
+// Decode only well-formed (name arity) headers before the macro pass uses them for field disambiguation.
+func xaXaoReadPreTypes(entries any, acc any) any {
+	if (entries == nil) {
+		return acc
+	} else if (!pairp(entries)) {
+		panic("Malformed XAO macro prelude type headers")
+	} else {
+		e := alHead(entries)
+		if (pairp(e) &&
+			stringp(alHead(e)) &&
+			pairp(alTail(e)) &&
+			(alTail(alTail(e)) == nil) &&
+			numberp(nth(1, e)) &&
+			alTruthy(xaFixnumFits(nth(1, e))) &&
+			(nth(1, e) >= 0)) {
+			return xaXaoReadPreTypes(alTail(entries), xaAvlPut(stringDowncase(alHead(e)), nth(1, e), acc))
+		} else {
+			panic("Malformed XAO macro prelude type header")
+		}
+	}
+}
+
+// Decode validated `(mname exps typs nullaries macs)` entries from `xao-pre-mods` back into `__xa_mod_meta` records.
+func xaXaoReadPreMods(entries any, acc any) any {
+	if (entries == nil) {
+		return reverse(acc)
+	} else if (!pairp(entries)) {
+		panic("Malformed XAO macro prelude module headers")
+	} else {
+		m := alCons(alSym("__xa_mod_meta"), alHead(entries))
+		if alTruthy(xaModValidMetaP(m)) {
+			return xaXaoReadPreMods(alTail(entries), alCons(m, acc))
+		} else {
+			panic("Malformed XAO macro prelude module header")
+		}
+	}
+}
+
+// Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude, checking per-wave and
+// post-wave trait collisions against all active macros and unqualified imports; returns `(forms mac-names imp-names)`.
+// !caps: !jit
+func xaXaoExpandUnitCore(unitForms any, preludeItems any, unitIdxStr any) any {
+	uforms := xaNormVecLits(unitForms)
+	prelude := xaNormVecLits(preludeItems)
+	_chk1 := xaCheckNoInternalSymsOnly(uforms)
+	_chk2 := xaCheckNoInternalSymsOnly(prelude)
+	hasTypes := (pairp(prelude) &&
+		pairp(alHead(prelude)) &&
+		alEqual(alHead(alHead(prelude)), alSym("xao-pre-types")))
+	_thdr := func() any {
+		if (alTruthy(hasTypes) &&
+			(!(pairp(alTail(alHead(prelude))) && (alTail(alTail(alHead(prelude))) == nil)))) {
+			panic("Malformed XAO macro prelude type headers")
+		} else {
+			return true
+		}
+	}()
+	outerTypes := func() any { if alTruthy(hasTypes) { return xaXaoReadPreTypes(nth(1, alHead(prelude)), nil) }; return nil }()
+	pitems0 := func() any { if alTruthy(hasTypes) { return alTail(prelude) }; return prelude }()
+	hasMods := (pairp(pitems0) &&
+		pairp(alHead(pitems0)) &&
+		alEqual(alHead(alHead(pitems0)), alSym("xao-pre-mods")))
+	_mhdr := func() any {
+		if (alTruthy(hasMods) &&
+			(!(pairp(alTail(alHead(pitems0))) && (alTail(alTail(alHead(pitems0))) == nil)))) {
+			panic("Malformed XAO macro prelude module headers")
+		} else {
+			return true
+		}
+	}()
+	outerMods := func() any { if alTruthy(hasMods) { return xaXaoReadPreMods(nth(1, alHead(pitems0)), nil) }; return nil }()
+	pitems := func() any { if alTruthy(hasMods) { return alTail(pitems0) }; return pitems0 }()
+	_chk3 := xaUmacChkNoXamPreOnly(uforms)
+	_chk3b := xaUmacChkNoXamDefs(uforms)
+	_chk3p := xaUmacChkNoXamIn(pitems, true)
+	_nchk := xaModChkNestedModimp(uforms)
+	hasm := xaModHasFormsP(uforms)
+	seedMods := func() any { if (alTruthy(hasm) && (!(outerMods == nil))) { return xaXaoOtherModsForUnit(uforms, outerMods, nil) }; return nil }()
+	mres := func() any { if alTruthy(hasm) { return xaExpandModulesWithModsExt(uforms, outerTypes, seedMods, nil, nil) }; return alCons(uforms, nil) }()
+	umforms := alHead(mres)
+	topUnqual := alTail(mres)
+	impNames := func() any { if (topUnqual == nil) { return nil }; return xaAvlKeysStk([]any{topUnqual}, nil) }()
+	umchk := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(umforms) }; return umforms }()
+	ufnNames := xaXaoUnitFnNames(umchk, nil)
+	otherP := xaXaoExtractOtherPrelude(pitems, unitIdxStr, ufnNames, nil)
+	pcol := xaUmacCollectMacros(otherP, nil, nil)
+	pmset := alHead(pcol)
+	if ((xaUmacHasDefmacroP(uforms) == nil) &&
+		(hasm == nil) &&
+		(xaUmacMentionsAny(uforms, pmset) == nil)) {
+		return []any{
+			uforms,
+			nil,
+			nil,
+			func() any { if alTruthy(hasm) { return alTail(xaModUnitIface(uforms, nil)) }; return nil }(),
+		}
+	} else {
+		_clash0 := xaUmacChkFnMacroClash(umforms, xaUmacTopMacroNames(umforms, nil))
+		startId := (xaUmacMaxMgLoop([]any{otherP, umforms}, 0) + 1)
+		combined := xaAppendFast(otherP, alCons([]any{alSym("__xa_xao_unit_sep__")}, umforms))
+		res := xaUmacRunPassCore(combined, startId, 0, true, nil, xaUmacTotalFuel(), nil, nil, topUnqual)
+		if (alHead(res) == nil) {
+			panic(alCat("Macro expansion error: ", alTail(res)))
+		} else {
+			uout0 := xaXaoAfterSep(nth(0, alTail(res)))
+			hset := nth(1, alTail(res))
+			seenUnit := nth(2, alTail(res))
+			macNames := func() any { if (seenUnit == nil) { return nil }; return xaAvlKeysStk([]any{seenUnit}, nil) }()
+			uout1 := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(xaMhStrip(uout0)) }; return uout0 }()
+			_chk4 := xaCheckNoInternalOps(uout1)
+			return []any{xaUmacPruneDeadHelpers(uout1, hset), macNames, impNames, xaUmacOutPrivmap(hasm, uout0)}
+		}
+	}
+}
+
+// Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
+// !caps: !jit
+func xaXaoExpandUnit(unitForms any, preludeItems any, unitIdxStr any) any {
+	return nth(0, xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr))
+}
+
+// Concatenate a list or single AIR verification/lowering error into a semicolon-separated diagnostic string.
+func xaAirDrvJoinErrs(errs any, acc any) any {
+	if (errs == nil) {
+		return acc
+	} else if pairp(errs) {
+		hd := alHead(errs)
+		s := func() any { if stringp(hd) { return hd }; return alStr(hd) }()
+		nxt := func() any { if alEqual(acc, "") { return s }; return xaCat3(acc, "; ", s) }()
+		return xaAirDrvJoinErrs(alTail(errs), nxt)
+	} else {
+		s := func() any { if stringp(errs) { return errs }; return alStr(errs) }()
+		if alEqual(acc, "") {
+			return s
+		} else {
+			return xaCat3(acc, "; ", s)
+		}
+	}
+}
+
+// Pick a collision-free synthetic top-level init function name (`__air_top_init[_N]`) not present in `funs`.
+func xaAirPickTopFn(funs any, idx any) any {
+	cand := func() any { if (idx == 0) { return "__air_top_init" }; return alCat("__air_top_init_", alStr(idx)) }()
+	if (xaSbGet(cand, funs) == nil) {
+		return cand
+	} else {
+		return xaAirPickTopFn(funs, alWrap((idx + 1)))
+	}
+}
+
+// Pick a collision-free XAO top-level init name (`pfx`, then `pfx_N`) absent from both the module's own `funs`
+// and the external-label map, so a user def or import named like the synthetic `xa_top_<obj>` never aliases it.
+func xaAirPickTopFnPfx(funs any, extMap any, pfx any, idx any) any {
+	cand := func() any { if (idx == 0) { return pfx }; return alCat(pfx, alCat("_", alStr(idx))) }()
+	if ((xaSbGet(cand, funs) == nil) && ((extMap == nil) || (xaSbGet(cand, extMap) == nil))) {
+		return cand
+	} else {
+		return xaAirPickTopFnPfx(funs, extMap, pfx, alWrap((idx + 1)))
+	}
+}
+
+// Build a map from function name to `(fn-label clo-label arity)` for AIR code generation.
+func xaAirBuildFnLblMapLoop(names any, cmod any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		fname := alHead(names)
+		fhit := xaSbGet(fname, xaCmodXcmfuns(cmod))
+		if (fhit == nil) {
+			return xaAirBuildFnLblMapLoop(alTail(names), cmod, acc)
+		} else {
+			frec := alTail(fhit)
+			fid := alHead(frec)
+			arity := nth(1, frec)
+			flbl := xaFnLblOf(fid, fname, cmod)
+			clbl := xaCloLblOf(fid, fname, cmod)
+			return xaAirBuildFnLblMapLoop(alTail(names), cmod, xaSbPut(fname, []any{flbl, clbl, arity, fid}, acc))
+		}
+	}
+}
+
+// Build the complete AIR function-label map, adding the synthetic top-level init function when top-level forms exist.
+func xaAirBuildFnLblMap(cmod any, topFn any) any {
+	m0 := xaAirBuildFnLblMapLoop(xaCmodXcmfunord(cmod), cmod, map[any]any{})
+	if (xaCmodXcmtops(cmod) == nil) {
+		return m0
+	} else {
+		return xaSbPut(topFn, []any{alCat("xfn_", topFn), alCat("xclo_", topFn), 0, nil}, m0)
+	}
+}
+
+// Index AIR module data items by label into `(kind payload)` entries for backend data lowering.
+func xaAirBuildDataMapLoop(items any, acc any) any {
+	if (items == nil) {
+		return acc
+	} else {
+		it := alHead(items)
+		lbl := nth(0, it)
+		kind := nth(1, it)
+		payload := nth(2, it)
+		return xaAirBuildDataMapLoop(alTail(items), xaSbPut(lbl, []any{kind, payload}, acc))
+	}
+}
+
+// Identify the six additional public stdlib result/lookup helpers retained when referenced in AIR builds.
+func xaAirExtraPubStdP(nm any) any {
+	return (alEqual(nm, "map-get-or") ||
+		alEqual(nm, "get-or") ||
+		alEqual(nm, "vec-get-or") ||
+		alEqual(nm, "pvec-get-or") ||
+		alEqual(nm, "list-head-or") ||
+		alEqual(nm, "try-parse-lisp"))
+}
+
+// Identify embedded stdlib (`xa-std-*`, private `xa-pvec-*` locals or library entry points, or public stdlib)
+// functions vs user-defined roots.
+func xaAirEmbeddedStdFnP(nm any, locals any) any {
+	n := alLen(nm)
+	return alOr(
+		((n >= 7) && alEqual(alSub(nm, 0, 7), "xa-std-")),
+		func() any {
+			return alOr(
+				alAnd(
+					(n >= 8),
+					func() any {
+						return alAnd(alEqual(alSub(nm, 0, 8), "xa-pvec-"), func() any { return xaSbGetVal(nm, locals) })
+					},
+				),
+				func() any {
+					return alOr(
+						xaStdTwinNameP(nm),
+						func() any {
+							return alOr(xaPubStdNameP(nm), func() any { return xaAirExtraPubStdP(nm) })
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Collect non-stdlib user function names as reachability roots for AIR dead-function shaking.
+func xaAirCollectUserRoots(names any, locals any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else {
+		nm := alHead(names)
+		return xaAirCollectUserRoots(
+			alTail(names),
+			locals,
+			func() any { if alTruthy(xaAirEmbeddedStdFnP(nm, locals)) { return acc }; return alCons(nm, acc) }(),
+		)
+	}
+}
+
+// Set bit flags indicating which runtime-to-stdlib hooks (`parse-lisp`, `format-program`, `map-keys`, `eval`/`xa-jit-*`, `pvec`) a
+// symbol needs; 64 marks a direct reference to an embedded stdlib function (`xa-std-*`), which needs the stdlib embedded.
+func xaAirHookMaskSym(sn0 any, mask any) any {
+	sn := xaBiName(sn0)
+	if alEqual(sn, "parse-lisp") {
+		return (mask | 1)
+	} else if alEqual(sn, "format-program") {
+		return (mask | 2)
+	} else if alEqual(sn, "map-keys") {
+		return (mask | 4)
+	} else if (alEqual(sn, "eval") || ((alLen(sn) >= 7) && alEqual(alSub(sn, 0, 7), "xa-jit-"))) {
+		return (mask | 16)
+	} else if (alEqual(sn, "try-parse-lisp") || alEqual(sn, "xa-std-parse-lisp-try")) {
+		return (mask | 33)
+	} else if alTruthy(xaStdTwinNameP(sn)) {
+		return (mask | 32)
+	} else if (alTruthy(xaPubStdNameP(sn)) ||
+		alTruthy(xaAirExtraPubStdP(sn)) ||
+		alEqual(sn, "unquote-splicing")) {
+		return (mask | 32)
+	} else if ((alLen(sn) >= 7) && alEqual(alSub(sn, 0, 7), "xa-std-")) {
+		return (mask | 64)
+	} else {
+		return mask
+	}
+}
+
+// Walk expanded forms until all requested hooks are found, caching each symbol's name-only bits in `memo`.
+func xaAirHookMaskWalk(x any, stk any, mask any, want any, memo any) any {
+	if ((mask & want) == want) {
+		return mask
+	} else if pairp(x) {
+		return xaAirHookMaskWalk(alHead(x), alCons(alTail(x), stk), mask, want, memo)
+	} else {
+		hit := func() any { if (symbolp(x) && (!(x == nil))) { return alGet(memo, x) }; return 0 }()
+		bits := func() any { if (hit == nil) { return xaAirHookMaskSym(alStr(x), 0) }; return hit }()
+		if (stk == nil) {
+			return (mask | bits)
+		} else {
+			return xaAirHookMaskWalk(
+				alHead(stk),
+				alTail(stk),
+				(mask | bits),
+				want,
+				func() any { if (hit == nil) { return alPut(memo, x, bits) }; return memo }(),
+			)
+		}
+	}
+}
+
+// Scan just the hooks this backend can use; explicit stdlib definitions make the scan unnecessary.
+func xaAirNeededHookMask(forms any, noStdHooksP any, hasUserStd any) any {
+	if alTruthy(hasUserStd) {
+		return 0
+	} else {
+		return xaAirHookMaskWalk(
+			forms,
+			nil,
+			0,
+			func() any { if alTruthy(noStdHooksP) { return 96 }; return 117 }(),
+			map[any]any{},
+		)
+	}
+}
+
+// Walks forms for a reference to `apply`, the only head whose variadic lowering can emit a runtime
+// proper-list guard. Raw `#(...)` vectors are searched too: forms built as data (such as `xa-jit-call`
+// input) reach this pre-check before vector literal normalization, and a quasiquoted vector template
+// evaluates its unquoted elements.
+func xaAirHasApplyLoop(stk any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		e := alHead(stk)
+		rem := alTail(stk)
+		if alEq(e, alSym("apply")) {
+			return true
+		} else if pairp(e) {
+			return xaAirHasApplyLoop(alCons(alHead(e), alCons(alTail(e), rem)))
+		} else if vecp(e) {
+			return xaAirHasApplyLoop(alCons(xaQqVecToList(e, (alLen(e) - 1), nil), rem))
+		} else {
+			return xaAirHasApplyLoop(rem)
+		}
+	}
+}
+
+// True when a program can make the variadic lowering emit its runtime proper-list guard, which calls the
+// embedded `xa-std-proper-list-p`: that happens only for an `apply` whose callee is a `&rest` function or
+// lambda, so a program carrying both a `&rest` marker and an `apply` has to keep the prelude alive.
+func xaAirRestApplyPlpP(forms any) any {
+	return alAnd(xaRstlHasRestLoop([]any{forms}), func() any { return xaAirHasApplyLoop([]any{forms}) })
+}
+
+// Derive the minimal list of embedded stdlib root functions to keep alive during AIR tree-shaking.
+func xaAirStdRoots(noStdHooksP any, mask any, tfn any) any {
+	r0 := func() any { if ((!(tfn == nil)) && (alLen(tfn) > 0)) { return []any{"xa-std-json-str"} }; return nil }()
+	r1 := func() any { if ((noStdHooksP == nil) && ((!((mask & 4) == 0)) || (!((mask & 16) == 0)))) { return alCons("xa-std-sort-keys", r0) }; return r0 }()
+	r2 := func() any { if (noStdHooksP == nil) { return alCons("xa-std-format-program", r1) }; return r1 }()
+	r3 := func() any { if ((noStdHooksP == nil) && ((!((mask & 1) == 0)) || (!((mask & 16) == 0)))) { return alCons("xa-std-parse-lisp", r2) }; return r2 }()
+	r4 := func() any { if (noStdHooksP == nil) { return alCons("xa-std-f64-parse", alCons("xa-std-format-sexp", r3)) }; return r3 }()
+	if (!((mask & 32) == 0)) {
+		return alCons("pvec-empty", alCons("pvecp", alCons("pvec-len", alCons("pvec-ref", alCons("pvec-set", alCons("pvec-push", alCons("map-get-or", alCons("get-or", alCons("vec-get-or", alCons("pvec-get-or", alCons("list-head-or", alCons("try-parse-lisp", r4))))))))))))
+	} else {
+		return r4
+	}
+}
+
+// Seed and visit public roots, stopping when every definition is already proven reachable.
+func xaAirShakeAllLoop(work any, funs any, vis any, remaining any) any {
+	if (alLen(vis) == remaining) {
+		return nil
+	} else if (work == nil) {
+		return vis
+	} else {
+		frec := xaSbGetVal(alHead(work), funs)
+		res := xaRefScanLoop(nth(3, frec), funs, vis, alTail(work))
+		return xaAirShakeAllLoop(alTail(res), funs, alHead(res), remaining)
+	}
+}
+
+// Use a saturated reachable set to retain the original function order without walking every public body.
+func xaAirShakeAllStd(mod any) any {
+	names := xaCmodXcmfunord(mod)
+	funs := xaCmodXcmfuns(mod)
+	pubs := xaAppendFast(xaShakeCollectPub(names, xaCmodXcmlocals(mod), nil), xaTrmImplRoots(names, nil))
+	stds := []any{
+		"xa-std-parse-lisp",
+		"xa-std-format-sexp",
+		"xa-std-format-program",
+		"xa-std-sort-keys",
+		"xa-std-f64-parse",
+	}
+	tfn := xaCmodTraceFn(mod)
+	roots := func() any { if ((!(tfn == nil)) && (alLen(tfn) > 0)) { return alCons("xa-std-json-str", stds) }; return stds }()
+	seeds := xaShakeSeedNames(roots, funs, map[any]any{}, nil)
+	r1 := xaShakeSeedNames(pubs, funs, alHead(seeds), alTail(seeds))
+	r2 := xaRefScanLoop(xaCmodXcmtops(mod), funs, alHead(r1), alTail(r1))
+	vis := xaAirShakeAllLoop(alTail(r2), funs, alHead(r2), alLen(funs))
+	if (vis == nil) {
+		return mod
+	} else {
+		kept := xaShakeFilterOrd(names, vis, nil)
+		v := alTail(alTail(alTail(mod)))
+		return xaCmodWithV(mod, alPut(v, 1, kept))
+	}
+}
+
+// Root user exports and implicit trait dispatch, but not compiler-injected stdlib helpers merely because
+// their definitions are public. A user override of a public stdlib name remains a normal export.
+func xaAirShakePubRoots(names any, locals any, st any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else {
+		nm := alHead(names)
+		localP := xaSbGetVal(nm, locals)
+		keep := alOr(
+			xaTrmImplFnP(nm),
+			func() any {
+				return alAnd(
+					(localP == nil),
+					func() any {
+						return alOr(
+							(!(alTruthy(xaAirEmbeddedStdFnP(nm, locals)))),
+							func() any {
+								return alAnd(xaPubStdNameP(nm), func() any { return xaSbGetVal(alCat(" ?user_std:", nm), st) })
+							},
+						)
+					},
+				)
+			},
+		)
+		return xaAirShakePubRoots(
+			alTail(names),
+			locals,
+			st,
+			func() any { if alTruthy(keep) { return alCons(nm, acc) }; return acc }(),
+		)
+	}
+}
+
+// Tree-shake a scanned module for AIR compilation, retaining user roots (or explicit exports) plus required
+// stdlib hook roots, and every lowered Wave-T9C impl method the unit defines.
+func xaAirShakeMod(mod any, force any, stdRoots any, keepAllStdP any) any {
+	mod1 := xaTrmKeepImpls(mod)
+	if alTruthy(keepAllStdP) {
+		if (alTruthy(force) && (xaCmodXcmexports(mod1) == nil) && (!(xaCmodXcmfuns(mod1) == nil))) {
+			return xaAirShakeAllStd(mod1)
+		} else {
+			return xaShakeModOpts(mod1, force, true)
+		}
+	} else {
+		exps := xaCmodXcmexports(mod1)
+		funs := xaCmodXcmfuns(mod1)
+		r0 := xaShakeSeedNames(stdRoots, funs, nil, nil)
+		if ((exps == nil) && (force == nil)) {
+			return xaShakeModFinish(
+				mod1,
+				xaAirCollectUserRoots(xaCmodXcmfunord(mod1), xaCmodXcmlocals(mod1), nil),
+				r0,
+			)
+		} else if (exps == nil) {
+			tt := xaCmodTyptbl(mod1)
+			st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+			pubs := xaAirShakePubRoots(xaCmodXcmfunord(mod1), xaCmodXcmlocals(mod1), st, nil)
+			return xaShakeModFinish(mod1, pubs, r0)
+		} else {
+			return xaShakeModFinish(mod1, exps, r0)
+		}
+	}
+}
+
+// Collect, in source order, user functions missing from the retained subsequence. A user override of a
+// prelude name is still user code and must go through the same dead-definition checking.
+func xaAirDroppedUserFns(names any, kept any, locals any, st any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else if (pairp(kept) && alEqual(alHead(names), alHead(kept))) {
+		return xaAirDroppedUserFns(alTail(names), alTail(kept), locals, st, acc)
+	} else if (alTruthy(xaAirEmbeddedStdFnP(alHead(names), locals)) &&
+		(!(alTruthy(xaSbGetVal(alCat(" ?user_std:", alHead(names)), st))))) {
+		return xaAirDroppedUserFns(alTail(names), kept, locals, st, acc)
+	} else {
+		return xaAirDroppedUserFns(alTail(names), kept, locals, st, alCons(alHead(names), acc))
+	}
+}
+
+// Check user defs the reachability shake dropped (`-O1` name/arity checks, static types, `--strict-types`) like
+// `--no-shake` and `--jit-aln`; an explicit `(export ...)` list drops unexported defs in every mode, so it is skipped.
+func xaAirCheckDroppedUserFns(mod1u any, mod1s any) any {
+	names := xaCmodXcmfunord(mod1u)
+	kept := xaCmodXcmfunord(mod1s)
+	if (alEq(names, kept) || (!(xaCmodXcmexports(mod1u) == nil))) {
+		return true
+	} else {
+		tt := xaCmodTyptbl(mod1u)
+		st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+		dead := xaAirDroppedUserFns(names, kept, xaCmodXcmlocals(mod1u), st, nil)
+		if (dead == nil) {
+			return true
+		} else {
+			_pre := xaO2PreCheckDefunsWith(dead, xaCmodXcmfuns(mod1u), xaCmodXcmglobs(mod1u), nil, map[any]any{})
+			v := alTail(alTail(alTail(mod1u)))
+			_ty := xaInferTypesModOpts(xaCmodWithV(mod1u, alPut(alPut(v, 1, dead), 4, nil)), true, nil)
+			return true
+		}
+	}
+}
+
+// Typecheck mode from process argv: `nil`, `t` (`--no-typecheck`) or `'strict` (`--strict-types`), rejecting both.
+// !caps: (!io !try)
+func xaAirCliTcMode() any {
+	noTc := xaCliNoTypecheckP()
+	strictTc := xaCliStrictTypesP()
+	if (alTruthy(noTc) && alTruthy(strictTc)) {
+		panic("CLI error: --strict-types cannot be combined with --no-typecheck")
+	} else if alTruthy(noTc) {
+		return true
+	} else if alTruthy(strictTc) {
+		return alSym("strict")
+	} else {
+		return nil
+	}
+}
+
+// Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
+// !caps: (!jit !io !try)
+func xaAirPrepCmodOpts(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any, noStdHooksP any) any {
+	return xaAirPrepCmodTc(
+		forms,
+		capsStr,
+		shk,
+		prof,
+		pure,
+		o2,
+		contracts,
+		traceFn,
+		noStdHooksP,
+		xaAirCliTcMode(),
+		nil,
+	)
+}
+
+// `xa-air-prep-cmod-opts` with an explicit typecheck mode (`nil`, `t` for `--no-typecheck`, or `'strict` for `--strict-types`)
+// instead of reading process argv (so it needs no `!io`), and a non-nil `pre-p` for pre-macro-expanded forms: `t`, or
+// the module privacy map their expansion enforced (`xa-expand-user-macros-try`).
+// !caps: (!jit !try)
+func xaAirPrepCmodTc(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any, noStdHooksP any, tcMode any, preP any) any {
+	return xaAirPrepCmodCore(
+		forms,
+		capsStr,
+		shk,
+		prof,
+		pure,
+		o2,
+		contracts,
+		traceFn,
+		noStdHooksP,
+		tcMode,
+		preP,
+		nil,
+		nil,
+	)
+}
+
+// AIR frontend preparation shared by every x86-64 / AArch64 build; `allow-stash` admits the host actor stash ops
+// (`__xa_recv_stash_take` / `__xa_recv_stash_put`) for the trusted `tools/xa_eval_ext.aln` evaluator build only;
+// `mt-opts` (xa-mt-opts-mk, or nil for a stock static ELF64) selects a multi-target object build.
+// !caps: (!jit !try)
+func xaAirPrepCmodCore(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any, noStdHooksP any, tcMode any, preP any, allowStash any, mtOpts any) any {
+	hd := xaAirPrepCmodHead(
+		forms,
+		capsStr,
+		shk,
+		prof,
+		pure,
+		o2,
+		contracts,
+		traceFn,
+		noStdHooksP,
+		tcMode,
+		preP,
+		allowStash,
+		mtOpts,
+	)
+	return xaAirPrepCmodCanonTail(alAt(hd, 0), alAt(hd, 1), o2)
+}
+
+// Canonical frontend after `xa-air-prep-cmod-head`: the `-O2` declared-type precheck, then `-O2` precheck/transforms and
+// the final type pass with every check inline, in sequential order. Besides `xa-air-prep-cmod-core`, it is the fallback
+// that gives `xa-compile-air-m4b-elf-full-prof` its canonical errors.
+// !caps: (!jit !try)
+func xaAirPrepCmodCanonTail(mod1c any, mres0 any, o2 any) any {
+	prety := func() any { if alTruthy(o2) { return xaO2PrecheckTypesWith(mod1c, mres0) }; return nil }()
+	return alHead(xaAirPrepCmodTail(mod1c, mres0, o2, (!(prety == nil)), nil))
+}
+
+// Frontend through the caps check (plus the `-O2` `mres` table), returning `#(mod1c mres0)` for `xa-air-prep-cmod-tail`;
+// the declared-type `-O2` precheck sits between the two halves so a caller may run it later. A non-nil `mt-opts` records
+// the object target (FFI validation, target capability denials) and roots export-c / ffi-callback functions like
+// `xa-air-prep-cmod-mt`.
+// !caps: (!jit !try)
+func xaAirPrepCmodHead(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any, noStdHooksP any, tcMode any, preP any, allowStash any, mtOpts any) any {
+	cspec := xaParseCapsSpec(capsStr)
+	tfn := func() any { if (stringp(traceFn) && (alLen(traceFn) > 0)) { return traceFn }; return nil }()
+	cflags0 := func() any { if (alTruthy(contracts) || (!(cspec == nil)) || (!(tfn == nil))) { return []any{contracts, cspec, nil, tfn} }; return nil }()
+	strictTc := alEq(tcMode, alSym("strict"))
+	noTc := ((!alTruthy(strictTc)) && (!(tcMode == nil)))
+	cflags := xaCflagsWithMt(xaCflagsWithTc(cflags0, noTc, strictTc), mtOpts)
+	upm := func() any { if alTruthy(preP) { return alCons(forms, func() any { if alEq(preP, true) { return nil }; return preP }()) }; return xaExpandUserMacrosPm(forms, allowStash, nil) }()
+	uforms := alHead(upm)
+	hasUserStd := (!(xaPrepUserStdDefs(uforms, nil) == nil))
+	hmask := xaAirNeededHookMask(uforms, noStdHooksP, hasUserStd)
+	needsPlp := xaAirRestApplyPlpP(uforms)
+	needEmbed := alOr(
+		(noStdHooksP == nil),
+		func() any {
+			return alOr(
+				hasUserStd,
+				func() any {
+					return alOr(needsPlp, func() any { return ((!(tfn == nil)) || (!((hmask & 96) == 0))) })
+				},
+			)
+		},
+	)
+	pforms := xaModLocalizeGenPrivs(xaPrepFormsOpts(uforms, needEmbed, allowStash), alTail(upm))
+	stdRoots0 := xaAirStdRoots(
+		noStdHooksP,
+		func() any { if (alTruthy(shk) && alTruthy(noStdHooksP)) { return 0 }; return hmask }(),
+		tfn,
+	)
+	stdRoots := func() any { if alTruthy(needsPlp) { return alCons("xa-std-proper-list-p", stdRoots0) }; return stdRoots0 }()
+	mod0a := xaCmodNew()
+	xcmo2 := func() any { if (alTruthy(o2) || (!(cflags == nil))) { return []any{o2, nil, nil, cflags} }; return nil }()
+	mod0 := xaCmodUpd(
+		mod0a,
+		_prof,
+		prof,
+		_pure,
+		func() any { if alTruthy(pure) { return true }; return true }(),
+		_o2,
+		xcmo2,
+	)
+	mod1r := xaScanTopLoopPre(pforms, mod0)
+	mod1 := xaRstlLowerCmod(mod1r)
+	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, (shk == nil)))
+	mod1s := xaAirShakeMod(mod1u, shk, xaAirMtStdRoots(mtOpts, mod1, stdRoots), hasUserStd)
+	_dead := xaAirCheckDroppedUserFns(mod1u, mod1s)
+	mod1c := xaCheckCapsMod(func() any { if ((shk == nil) || (xaCmodCaps(mod1s) == nil)) { return mod1s }; return xaCheckFnCapsMod(mod1s, true) }())
+	mres0 := func() any { if alTruthy(o2) { return xaO2MresBuild(xaCmodXcmfunord(mod1c), xaCmodXcmfuns(mod1c), nil) }; return nil }()
+	return []any{mod1c, mres0}
+}
+
+// Shake roots for a multi-target object frontend: export-c and ffi-callback functions (plus the CLI entry points for
+// non-library objects), as in `xa-air-prep-cmod-mt`; a stock build (nil mt-opts) keeps std-roots.
+func xaAirMtStdRoots(mtOpts any, mod any, stdRoots any) any {
+	if (mtOpts == nil) {
+		return stdRoots
+	} else {
+		ffi := xaCmodFfi(mod)
+		exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
+		expRoots := xaObjExportFnNames(exps, nil)
+		cbRoots := xaObjCbFnNames(xaFfiCollectCallbacks(mod), nil)
+		entRoots := func() any { if (nth(2, mtOpts) == nil) { return []any{"xa-cli-main", "main"} }; return nil }()
+		return xaAppendFast(entRoots, xaAppendFast(cbRoots, xaAppendFast(expRoots, stdRoots)))
+	}
+}
+
+// Frontend after the `-O2` declared-type precheck (`pre-done` tells whether it ran or is deferred): `-O2` precheck and
+// transforms, then the final type pass; returns `(module . deferred-check)`, where `defer-gtyp` hands back the
+// final pass's generic checker (see `xa-infer-types-mod-core`). A deferred check has not run yet when the annotation
+// strip and later steps here raise, so only a caller that falls back to the canonical order may defer.
+// !caps: (!jit !try)
+func xaAirPrepCmodTail(mod1c any, mres0 any, o2 any, preDone any, deferGtyp any) any {
+	mod1pre := func() any { if alTruthy(o2) { return xaO2PrecheckModWith(mod1c, mres0) }; return mod1c }()
+	mod1t := func() any { if alTruthy(o2) { return nth(0, xaO2TransformModMresOpts(mod1pre, mres0, preDone)) }; return mod1pre }()
+	tr := xaInferTypesModCore(mod1t, (!alTruthy(preDone)), true, deferGtyp)
+	return alCons(xaTraceCacheRetcounts(alHead(tr)), alTail(tr))
+}
+
+// Standard AIR frontend preparation wrapper with stdlib hooks enabled.
+// !caps: (!jit !io !try)
+func xaAirPrepCmod(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any) any {
+	return xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, nil)
+}
+
+// Fused per-function AIR-H opt -> H-to-L -> AIR-L opt over a module's functions (module order), so only one
+// function's intermediate forms are live at a time (no materialized H-opt or H2L module).
+func xaAirOptHlFnsLoop(fns any, dataKinds any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirOptHlFnsLoop(
+			alTail(fns),
+			dataKinds,
+			alCons(xaAirOptLFn(xaAirH2lFnWithData(xaAirOptHFn(alHead(fns)), dataKinds)), acc),
+		)
+	}
+}
+
+// Parallel worker running fused AIR-H opt -> H-to-L -> AIR-L opt over one contiguous slice of functions.
+func xaAirOptHlParChunk(task any) any {
+	return xaAirOptHlFnsLoop(alHead(task), alTail(task), nil)
+}
+
+// Build contiguous order-preserving chunks of functions paired with shared `data-kinds` for `pmap-vec`.
+func xaAirOptHlSplitLoop(fns any, k any, nworkers any, q any, r any, dataKinds any, acc any) any {
+	if (k >= nworkers) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		ck := alWrap((q + func() any { if (k < r) { return 1 }; return 0 }()))
+		pr := xaTakeDrop(fns, ck, nil)
+		return xaAirOptHlSplitLoop(
+			alTail(pr),
+			alWrap((k + 1)),
+			nworkers,
+			q,
+			r,
+			dataKinds,
+			alCons(alCons(alHead(pr), dataKinds), acc),
+		)
+	}
+}
+
+// Flatten ordered chunk result lists back into module function order.
+func xaAirOptHlMergeLoop(resVec any, idx any, n any, accRev any) any {
+	if (idx >= n) {
+		return reverse(accRev)
+	} else {
+		return xaAirOptHlMergeLoop(resVec, alWrap((idx + 1)), n, xaRevPrepend(alAt(resVec, idx), accRev))
+	}
+}
+
+// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions.
+func xaAirOptHlFns(fns any, dataKinds any) any {
+	n := xaListLen(fns)
+	if (n >= 24) {
+		nw := 8
+		tasks := xaAirOptHlSplitLoop(fns, 0, nw, alWrap(alDiv(n, nw)), alMod(n, nw), dataKinds, nil)
+		resVec := pmapVec(xaAirOptHlParChunk, tasks)
+		return xaAirOptHlMergeLoop(resVec, 0, alLen(resVec), nil)
+	} else {
+		return xaAirOptHlFnsLoop(fns, dataKinds, nil)
+	}
+}
+
+// Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set).
+// The optimizing path fuses the per-function passes and runs the interprocedural effect fixpoint once on the
+// final AIR-L functions: the intermediate H/H2L fixpoints only rewrite function effect masks, which no pass
+// before the final fixpoint reads and which the fixpoint recomputes from instructions alone.
+func xaAirOptCompileHmodOpts(fastP any, hmod any, noInlineP any) any {
+	if alTruthy(fastP) {
+		hlr := xaAirH2lMod(hmod)
+		if alTruthy(xaAirErrP(hlr)) {
+			panic(alTail(hlr))
+		} else {
+			return alTail(hlr)
+		}
+	} else if (!(pairp(hmod) && alEq(alHead(hmod), alSym("air-mod")))) {
+		panic("xa-air-opt-h-mod: expected air-mod record")
+	} else {
+		hmod1 := func() any { if alTruthy(noInlineP) { return hmod }; return xaAirOptHInlineMod(hmod) }()
+		dataKinds := xaAirH2lBuildDataKinds(xaAirModData(hmod1), map[any]any{})
+		privP := xaAirVHasAttrP(xaAirModAttrs(hmod1), "privileged")
+		lfns := xaAirLFixEffectsOpts(xaAirOptHlFns(xaAirModFuncs(hmod1), dataKinds), privP)
+		return xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), lfns, xaAirModAttrs(hmod1))
+	}
+}
+
+// Optimize and lower an AIR-H module to AIR-L with inlining enabled.
+func xaAirOptCompileHmod(fastP any, hmod any) any {
+	return xaAirOptCompileHmodOpts(fastP, hmod, nil)
+}
+
+// Optimize, verify AIR-H, lower H-to-L, optimize AIR-L, and verify AIR-L (enforcing verifier checks for sandbox/caps builds).
+func xaAirOptVerifyHmodOpts(sb any, hmod any, noInlineP any) any {
+	hor := func() any { if alTruthy(sb) { return xaAirOk(hmod) }; return xaAirOptHModOpts(hmod, noInlineP) }()
+	if alTruthy(xaAirErrP(hor)) {
+		panic(alTail(hor))
+	} else {
+		hmod1 := alTail(hor)
+		vr1 := xaAirVerifyMod(hmod1)
+		if (alHead(vr1) == nil) {
+			panic(xaAirDrvJoinErrs(nth(1, vr1), ""))
+		} else {
+			hlr := xaAirH2lMod(hmod1)
+			if alTruthy(xaAirErrP(hlr)) {
+				panic(alTail(hlr))
+			} else {
+				lor := func() any { if alTruthy(sb) { return hlr }; return xaAirOptLMod(alTail(hlr)) }()
+				if alTruthy(xaAirErrP(lor)) {
+					panic(alTail(lor))
+				} else {
+					lmod := alTail(lor)
+					vr2 := xaAirVerifyMod(lmod)
+					if (alHead(vr2) == nil) {
+						panic(xaAirDrvJoinErrs(nth(1, vr2), ""))
+					} else {
+						return lmod
+					}
+				}
+			}
+		}
+	}
+}
+
+// Optimize, lower, and verify an AIR-H module with inlining enabled.
+func xaAirOptVerifyHmod(sb any, hmod any) any {
+	return xaAirOptVerifyHmodOpts(sb, hmod, nil)
+}
+
+// Find the last index `<= i` in `s` whose byte equals `ch`, returning `-1` if absent.
+func xaStrLastByte(s any, ch any, i any) any {
+	if (i < 0) {
+		return -1
+	} else if alEqual(alAt(s, i), ch) {
+		return i
+	} else {
+		return xaStrLastByte(s, ch, (i - 1))
+	}
+}
+
+// Extract the enclosing owner function name from a lifted-lambda symbol `__air_lam_<owner>_<id>`, or `nil`.
+func xaAirLamOwner(fname any) any {
+	n := alLen(fname)
+	if ((n > 10) && alEqual(alSub(fname, 0, 10), "__air_lam_")) {
+		us := xaStrLastByte(fname, 95, alWrap((n - 1)))
+		if (us > 10) {
+			return alSub(fname, 10, us)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Assign `(xfn_lam_*, xclo_lam_*, arity)` entries in `fn-lbl-map` for lambda functions lifted by AIR lowering.
+func xaAirRegLiftedLamsPfxLoop(funcs any, fnLblMap any, objpfx any, idx any) any {
+	if (funcs == nil) {
+		return fnLblMap
+	} else {
+		afn := alHead(funcs)
+		fname := xaAirFnName(afn)
+		if (xaSbGet(fname, fnLblMap) == nil) {
+			owner := xaAirLamOwner(fname)
+			ohit := func() any { if (owner == nil) { return nil }; return xaSbGet(owner, fnLblMap) }()
+			ofid := func() any { if ((!(ohit == nil)) && pairp(alTail(alTail(alTail(alTail(ohit)))))) { return nth(3, alTail(ohit)) }; return nil }()
+			flbl := xaCat3(objpfx, "xfn_lam_", alStr(idx))
+			clbl := func() any { if (ofid == nil) { return xaCat3(objpfx, "xclo_lam_t_", alStr(idx)) }; return xaCat4(objpfx, "xclo_lam_f", alStr(ofid), alCat("_", alStr(idx))) }()
+			arity := xaListLen(xaAirFnParams(afn))
+			return xaAirRegLiftedLamsPfxLoop(
+				alTail(funcs),
+				xaSbPut(fname, []any{flbl, clbl, arity}, fnLblMap),
+				objpfx,
+				(idx + 1),
+			)
+		} else {
+			return xaAirRegLiftedLamsPfxLoop(alTail(funcs), fnLblMap, objpfx, idx)
+		}
+	}
+}
+
+// Register lifted AIR lambda labels with an empty object prefix.
+func xaAirRegLiftedLamsLoop(funcs any, fnLblMap any, idx any) any {
+	return xaAirRegLiftedLamsPfxLoop(funcs, fnLblMap, "", idx)
+}
+
+// Emit static closure records (`xclo_lam_*`) in `.data` for lifted AIR lambda functions.
+func xaAirEmitLamClosLoop(funcs any, fnLblMap any, topFn any, funs any, dacc any) any {
+	if (funcs == nil) {
+		return dacc
+	} else {
+		afn := alHead(funcs)
+		fname := xaAirFnName(afn)
+		if ((xaSbGet(fname, funs) == nil) && (!(alEqual(fname, topFn)))) {
+			hit := xaSbGet(fname, fnLblMap)
+			if (hit == nil) {
+				return xaAirEmitLamClosLoop(alTail(funcs), fnLblMap, topFn, funs, dacc)
+			} else {
+				spec := alTail(hit)
+				flbl := nth(0, spec)
+				clbl := nth(1, spec)
+				arity := nth(2, spec)
+				return xaAirEmitLamClosLoop(
+					alTail(funcs),
+					fnLblMap,
+					topFn,
+					funs,
+					xaRtDataBclo(clbl, flbl, arity, dacc),
+				)
+			}
+		} else {
+			return xaAirEmitLamClosLoop(alTail(funcs), fnLblMap, topFn, funs, dacc)
+		}
+	}
+}
+
+// Append static closure records for all lifted AIR lambdas onto `cmod`'s data section.
+func xaAirEmitLamClos(funcs any, fnLblMap any, topFn any, cmod any) any {
+	dacc := xaAirEmitLamClosLoop(funcs, fnLblMap, topFn, xaCmodXcmfuns(cmod), xaCmodXcmdata(cmod))
+	return xaCmodUpd(cmod, _data, dacc)
+}
+
+// Attach a `("prof-fid" fid)` attribute to an AIR function so the x86-64 AIR backend emits `--profile` counters.
+func xaAirAttachProfFidOne(afn any, funs any, topFn any) any {
+	fname := xaAirFnName(afn)
+	fhit := func() any { if alEqual(fname, topFn) { return nil }; return xaSbGet(fname, funs) }()
+	if (fhit == nil) {
+		return afn
+	} else {
+		return xaAirMkFn(
+			xaAirFnName(afn),
+			xaAirFnParams(afn),
+			xaAirFnRets(afn),
+			xaAirFnEffects(afn),
+			xaAirFnCaps(afn),
+			xaAirFnBlocks(afn),
+			xaAirFnValtbl(afn),
+			xaAirFnValord(afn),
+			xaAirFnBlkidx(afn),
+			alCons([]any{"prof-fid", alHead(alTail(fhit))}, xaAirFnAttrs(afn)),
+		)
+	}
+}
+
+// Attach profiling function IDs across a list of AIR functions.
+func xaAirAttachProfFidsLoop(funcs any, funs any, topFn any, acc any) any {
+	if (funcs == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirAttachProfFidsLoop(
+			alTail(funcs),
+			funs,
+			topFn,
+			alCons(xaAirAttachProfFidOne(alHead(funcs), funs, topFn), acc),
+		)
+	}
+}
+
+// Pre-intern AIR module strings, symbols, bignums and quoted vectors (one quote per `vec` label) before workers fork.
+func xaAirPreinternDataLoop(items any, mod any) any {
+	if (items == nil) {
+		return mod
+	} else {
+		it := alHead(items)
+		kind := nth(1, it)
+		payload := nth(2, it)
+		if (alEqual(kind, "string") || (alEqual(kind, "bytes") && stringp(payload))) {
+			if (alLen(payload) > 0) {
+				return xaAirPreinternDataLoop(alTail(items), alTail(xaCmodInternStr(payload, mod)))
+			} else {
+				return xaAirPreinternDataLoop(alTail(items), mod)
+			}
+		} else if alEqual(kind, "symbol") {
+			low := stringDowncase(alStr(payload))
+			if alEqual(low, "t") {
+				return xaAirPreinternDataLoop(alTail(items), mod)
+			} else {
+				return xaAirPreinternDataLoop(alTail(items), alTail(xaCmodInternSym(low, mod)))
+			}
+		} else if alEqual(kind, "bigint") {
+			dec := func() any { if stringp(payload) { return payload }; return numberToString(payload) }()
+			return xaAirPreinternDataLoop(alTail(items), alTail(xaCmodInternBig(dec, mod)))
+		} else {
+			return xaAirPreinternDataLoop(alTail(items), xaCmodPreregQuoteItem(it, mod))
+		}
+	}
+}
+
+// Compile forms through the AIR frontend, verify AIR-H, and print the textual AIR-H module (`--emit-air`).
+// !caps: (!jit !io !try)
+func xaEmitAirText(forms any, capsStr any, shk any, o2 any) any {
+	cmod := xaAirPrepCmod(forms, capsStr, shk, nil, true, o2, nil, nil)
+	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod), 0)
+	lr := xaAirLLowerModCmodOpts(cmod, topFn, []any{"module", true, nil})
+	if alTruthy(xaAirErrP(lr)) {
+		panic(alTail(lr))
+	} else {
+		hmod := alTail(lr)
+		vr := xaAirVerifyMod(hmod)
+		if (alHead(vr) == nil) {
+			panic(xaAirDrvJoinErrs(nth(1, vr), ""))
+		} else {
+			return xaAirPrintMod(hmod)
+		}
+	}
+}
+
+// Compile forms through AIR-H, H-to-L lowering, optimization, and verification, printing textual AIR-L (`--emit-air-l`).
+// !caps: (!jit !io !try)
+func xaEmitAirLText(forms any, capsStr any, shk any, o2 any) any {
+	cmod := xaAirPrepCmod(forms, capsStr, shk, nil, true, o2, nil, nil)
+	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod), 0)
+	lr := xaAirLLowerModCmodOpts(cmod, topFn, []any{"module", true, nil})
+	if alTruthy(xaAirErrP(lr)) {
+		panic(alTail(lr))
+	} else {
+		lmod := xaAirOptVerifyHmod(xaCmodSandboxP(cmod), alTail(lr))
+		return xaAirPrintMod(lmod)
+	}
+}
+
+// Parse textual AIR-H, verify it, lower to AIR-L, verify AIR-L, and print the resulting AIR-L text.
+func xaAirH2lText(src any) any {
+	pr := xaAirParseStr(src)
+	if (alHead(pr) == nil) {
+		panic(alTail(pr))
+	} else {
+		hmod := alTail(pr)
+		vr1 := xaAirVerifyMod(hmod)
+		if (alHead(vr1) == nil) {
+			panic(xaAirDrvJoinErrs(nth(1, vr1), ""))
+		} else {
+			lr := xaAirH2lMod(hmod)
+			if alTruthy(xaAirErrP(lr)) {
+				panic(alTail(lr))
+			} else {
+				lmod := alTail(lr)
+				vr2 := xaAirVerifyMod(lmod)
+				if (alHead(vr2) == nil) {
+					panic(xaAirDrvJoinErrs(nth(1, vr2), ""))
+				} else {
+					return xaAirPrintMod(lmod)
+				}
+			}
+		}
+	}
+}
+
+// Convenience wrapper lowering raw Alien source text directly to textual AIR-H.
+func xaAirLowerSrcHText(src any) any {
+	r := xaAirLowerToText("src_mod", src)
+	if alTruthy(xaAirErrP(r)) {
+		panic(alTail(r))
+	} else {
+		return alTail(r)
+	}
+}
+
+// Convenience wrapper lowering raw Alien source text directly to textual AIR-L.
+func xaAirLowerSrcLText(src any) any {
+	r := xaAirLowerToLText("src_mod", src)
+	if alTruthy(xaAirErrP(r)) {
+		panic(alTail(r))
+	} else {
+		return alTail(r)
+	}
+}
+
+// Walk newly prepended cmod .data entries (from cur down to stop-tail) and extract each emitted `xjtbl_*`
+// jump table as `(jtbl-lbl tgt1 tgt2 ...)` with deduplicated target labels in emission order.
+func xaDumpAirMirExtractJtbls(cur any, stopTail any, tgts any, tseen any, acc any) any {
+	if ((cur == nil) || alEq(cur, stopTail)) {
+		return acc
+	} else {
+		it := alHead(cur)
+		op := func() any { if (pairp(it) && numberp(alHead(it))) { return alHead(it) }; return -1 }()
+		if ((op == 47) && pairp(alTail(it)) && stringp(nth(1, it))) {
+			tgt := nth(1, it)
+			if alHas(tseen, tgt) {
+				return xaDumpAirMirExtractJtbls(alTail(cur), stopTail, tgts, tseen, acc)
+			} else {
+				return xaDumpAirMirExtractJtbls(alTail(cur), stopTail, alCons(tgt, tgts), alPut(tseen, tgt, true), acc)
+			}
+		} else if ((op == 0) &&
+			pairp(alTail(it)) &&
+			stringp(nth(1, it)) &&
+			alTruthy(func() any {
+				s := nth(1, it)
+				return ((alLen(s) >= 6) && alEqual(alSub(s, 0, 6), "xjtbl_"))
+			}())) {
+			return xaDumpAirMirExtractJtbls(
+				alTail(cur),
+				stopTail,
+				nil,
+				map[any]any{},
+				alCons(alCons(nth(1, it), tgts), acc),
+			)
+		} else {
+			return xaDumpAirMirExtractJtbls(alTail(cur), stopTail, nil, map[any]any{}, acc)
+		}
+	}
+}
+
+// Serialize a list of escaped string labels as space-separated S-expression elements, closing with `)`.
+func xaDumpAirMirJtblStrs(xs any, acc any) any {
+	if (xs == nil) {
+		return xaJoinRev(alCons(")", acc))
+	} else {
+		return xaDumpAirMirJtblStrs(alTail(xs), alCons(xaIrSexpEsc(alHead(xs)), alCons(" ", acc)))
+	}
+}
+
+// Serialize extracted jump-table entries `((jtbl-lbl tgt ...) ...)` for one MIR function entry.
+func xaDumpAirMirJtblsSexpLoop(jtbls any, acc any) any {
+	if (jtbls == nil) {
+		return xaJoinRev(alCons(")", acc))
+	} else {
+		jt := alHead(jtbls)
+		item := xaCat3("(", xaIrSexpEsc(alHead(jt)), xaDumpAirMirJtblStrs(alTail(jt), nil))
+		return xaDumpAirMirJtblsSexpLoop(
+			alTail(jtbls),
+			alCons(item, func() any { if (alTail(acc) == nil) { return acc }; return alCons(" ", acc) }()),
+		)
+	}
+}
+
+// Serialize a function's emitted jump-table target lists (`nil` when none) for `(xa-air-mir-dump ...)`.
+func xaDumpAirMirJtblsSexp(jtbls any) any {
+	if (jtbls == nil) {
+		return "nil"
+	} else {
+		return xaDumpAirMirJtblsSexpLoop(jtbls, []any{"("})
+	}
+}
+
+// Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify --file).
+// Format:
+//   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts> <jtbls>) ...))
+func xaDumpAirMirFnsLoop(funcs any, fnLblMap any, dataMap any, cmod any, acc any) any {
+	if (funcs == nil) {
+		return xaJoinRev(alCons(")", acc))
+	} else {
+		afn := alHead(funcs)
+		oldData := xaCmodXcmdata(cmod)
+		res := xaBeX64CompileFnOpts(afn, fnLblMap, dataMap, cmod, nil, true)
+		if alTruthy(xaAirErrP(res)) {
+			panic(alTail(res))
+		} else {
+			payload := alTail(res)
+			irList := nth(0, payload)
+			newCmod := nth(1, payload)
+			meta := nth(2, payload)
+			nGcSlots := nth(1, meta)
+			totBytes := nth(2, meta)
+			noguardP := xaAirVHasAttrP(xaAirFnAttrs(afn), "noguard")
+			opt := xaPeepholeForMod(irList, newCmod)
+			ninsts := xaNormInsts(opt)
+			flbl := xaBeX64FnLbl(xaAirFnName(afn), fnLblMap)
+			jtbls := xaDumpAirMirExtractJtbls(xaCmodXcmdata(newCmod), oldData, nil, map[any]any{}, nil)
+			entry := xaCat5(
+				xaCat5("(", xaIrSexpEsc(flbl), " ", alStr(nGcSlots), " "),
+				alStr(totBytes),
+				func() any { if alTruthy(noguardP) { return " t\n" }; return " nil\n" }(),
+				xaIrSexpList(ninsts),
+				xaCat3(" ", xaDumpAirMirJtblsSexp(jtbls), ")\n"),
+			)
+			return xaDumpAirMirFnsLoop(alTail(funcs), fnLblMap, dataMap, newCmod, alCons(entry, acc))
+		}
+	}
+}
+
+// Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing all three
+// stages into one `(xa-air-mir-dump ...)` S-expression for the IR verifier.
+// !caps: (!jit !io !try)
+func xaDumpAirMirSexpCore(forms any, m4bP any, o2 any) any {
+	cmod0 := func() any { if alTruthy(m4bP) { return xaAirPrepCmodOpts(forms, "all", true, nil, true, o2, nil, nil, true) }; return xaAirPrepCmod(forms, "all", nil, nil, true, o2, nil, nil) }()
+	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
+	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
+	lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})
+	hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
+	hfuncs0 := xaAirModFuncs(hmod)
+	modData := xaAirModData(hmod)
+	fnLblMap := xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0)
+	cmod0b := xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0)
+	dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
+	lmod := xaAirOptCompileHmod(nil, hmod)
+	sh := xaAirPrintMod(hmod)
+	sl := xaAirPrintMod(lmod)
+	smir := xaDumpAirMirFnsLoop(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod0b, alCons("(\n", nil))
+	modeStr := func() any {
+		if alTruthy(m4bP) {
+			if alTruthy(o2) {
+				return "\"air-m4b-o2\""
+			} else {
+				return "\"air-m4b\""
+			}
+		} else if alTruthy(o2) {
+			return "\"air-o2\""
+		} else {
+			return "\"air\""
+		}
+	}()
+	return xaCat5(xaCat4("(xa-air-mir-dump ", modeStr, "\n", sh), "\n", sl, "\n", alCat(smir, ")\n"))
+}
+
+// Dump default `-O1` AIR-H/AIR-L/MIR verification S-expressions to `out-path` (used by `alien-ir-verify`).
+// !caps: (!fs-rw !jit !io !try)
+func xaDumpAirMirTo(forms any, outPath any) any {
+	src := xaDumpAirMirSexpCore(forms, nil, nil)
+	_ = writeFile(outPath, src)
+	return "OK"
+}
+
+// Dump `-O2` AIR-H/AIR-L/MIR verification S-expressions to `out-path` for independent `-O2` auditing.
+// !caps: (!fs-rw !jit !io !try)
+func xaDumpAirMirO2To(forms any, outPath any) any {
+	src := xaDumpAirMirSexpCore(forms, nil, true)
+	_ = writeFile(outPath, src)
+	return "OK"
+}
+
+// Dump M4b-enabled AIR-H/AIR-L/MIR verification S-expressions to `out-path` for M4b backend checks.
+// !caps: (!fs-rw !jit !io !try)
+func xaDumpAirM4bMirTo(forms any, outPath any) any {
+	src := xaDumpAirMirSexpCore(forms, true, nil)
+	_ = writeFile(outPath, src)
+	return "OK"
+}
+

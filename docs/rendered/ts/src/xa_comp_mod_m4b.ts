@@ -1,0 +1,3261 @@
+// [Alien pure view (ts) | 141 fns, 0 structs | 15 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
+}
+const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+/** Smallest cons-cell count shipped as a static image, below the 250..1,000-cell AST parts of 150-line functions. */
+export function xaQsMinCells(): unknown {
+  return 128n;
+}
+
+/** Whether images `imgs` (`(qid bytes ncells)`) total 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves. */
+export function xaQsPrefaultP(imgs: unknown, n: unknown): unknown {
+  if ((imgs === null)) {
+    return al_bool((n >= 65536n));
+  } else {
+    return xaQsPrefaultP(tail(imgs), al_wrap((n + nth(2n, head(imgs)))));
+  }
+}
+
+/** True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal. */
+export function xaQsMarkerP(hd: unknown): unknown {
+  return (
+    symbolp(hd)
+      ? (
+        (!(hd === null))
+          ? (() => {
+            const s = al_str(hd);
+            return (al_equal(s, "__xa_vec_lit") || al_equal(s, "__xa_map_lit"));
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Count the cons cells of the quoted data on the work stack `stk` while every atom has a static encoding (nil,
+ * numbers, strings, symbols); -1 at the first vector or map literal or other value.
+ */
+export function xaQsCellsLoop(stk: unknown, n: unknown): unknown {
+  if ((stk === null)) {
+    return n;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if ((x === null)) {
+      return xaQsCellsLoop(rem, n);
+    } else if (pairp(x)) {
+      if (al_truthy(xaQsMarkerP(head(x)))) {
+        return -1n;
+      } else {
+        return xaQsCellsLoop(cons(head(x), cons(tail(x), rem)), al_wrap((n + 1n)));
+      }
+    } else if ((numberp(x) || f64p(x) || stringp(x) || symbolp(x))) {
+      return xaQsCellsLoop(rem, n);
+    } else {
+      return -1n;
+    }
+  }
+}
+
+/**
+ * True when quoted datum `qv` ships as a lazily fixed static image: an encodable pair of at least
+ * `xa-qs-min-cells` cells.
+ */
+export function xaQsStaticP(qv: unknown): unknown {
+  return (pairp(qv) && al_bool((xaQsCellsLoop([qv], 0n) >= xaQsMinCells())));
+}
+
+/**
+ * `(slot-label . descriptor-label)` pairs for the static quotes one function compile added to the quote list `qs`
+ * (its entries in front of the pre-compile list `old`).
+ */
+export function xaQsNewLbls(qs: unknown, old: unknown, mod: unknown, acc: unknown): unknown {
+  if (((qs === null) || al_eq(qs, old))) {
+    return acc;
+  } else {
+    const ent = head(qs);
+    return xaQsNewLbls(tail(qs), old, mod, (
+      al_truthy(xaQsStaticP(tail(ent)))
+        ? cons(cons(xaObjSym("xq_", head(ent), mod), xaObjSym("xqd_", head(ent), mod)), acc)
+        : acc
+    ));
+  }
+}
+
+/** Descriptor label paired with static quote slot label `s` in `lbls`, else nil. */
+export function xaQsLblDesc(s: unknown, lbls: unknown): unknown {
+  if ((lbls === null)) {
+    return null;
+  } else if (al_equal(s, head(head(lbls)))) {
+    return tail(head(lbls));
+  } else {
+    return xaQsLblDesc(s, tail(lbls));
+  }
+}
+
+/** Descriptor label of the first static quote slot among an instruction's operands `ops`, else nil. */
+export function xaQsInsDesc(ops: unknown, lbls: unknown): unknown {
+  if ((!pairp(ops))) {
+    return null;
+  } else if (stringp(head(ops))) {
+    const d = xaQsLblDesc(head(ops), lbls);
+    if ((d === null)) {
+      return xaQsInsDesc(tail(ops), lbls);
+    } else {
+      return d;
+    }
+  } else {
+    return xaQsInsDesc(tail(ops), lbls);
+  }
+}
+
+/**
+ * Rewrite one function's final IR so every instruction touching a static quote slot first runs
+ * `push rdi; lea rdi, [descriptor]; call xa_qs_chk; pop rdi`, which leaves the flags and all registers intact.
+ */
+export function xaQsRewriteIr(ir: unknown, lbls: unknown, acc: unknown): unknown {
+  if ((ir === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(ir);
+    const d = (pairp(ins) ? xaQsInsDesc(tail(ins), lbls) : null);
+    return xaQsRewriteIr(tail(ir), lbls, cons(
+      ins,
+      (
+        (d === null)
+          ? acc
+          : cons([19n, 7n], cons([9n, "xa_qs_chk"], cons([15n, 7n, d], cons([18n, 7n], acc))))
+      )
+    ));
+  }
+}
+
+/**
+ * Shared source-table index for `lbl`, returning #(word nidx back st) with the field word `(index << 3) | tag`;
+ * `st` is #(mod src-map src-rev nsrc header-word).
+ */
+export function xaQsSrcWord(lbl: unknown, tag: unknown, nidx: unknown, back: unknown, st: unknown): unknown {
+  const hit = xaSbGetVal(lbl, al_at(st, 1n));
+  if ((hit === null)) {
+    const idx = al_at(st, 3n);
+    return [
+      (al_wrap((idx << 3n)) | tag),
+      nidx,
+      back,
+      [
+        al_at(st, 0n),
+        xaSbPut(lbl, idx, al_at(st, 1n)),
+        cons(lbl, al_at(st, 2n)),
+        al_wrap((idx + 1n)),
+        al_at(st, 4n)
+      ]
+    ];
+  } else {
+    return [(al_wrap((hit << 3n)) | tag), nidx, back, st];
+  }
+}
+
+/**
+ * Encode one image field: a pair takes the next cell index (queued on `back`), nil and fixnums are literal words,
+ * and other atoms become source placeholders (interning symbols, strings and bignums exactly like
+ * `xa-init-preintern-qval`, and adding one eager quote per f64 atom). Returns #(word nidx back st).
+ */
+export function xaQsEnc(x: unknown, nidx: unknown, back: unknown, st: unknown): unknown {
+  if ((x === null)) {
+    return [7n, nidx, back, st];
+  } else if (pairp(x)) {
+    return [al_wrap((al_wrap((nidx * 24n)) + 1n)), al_wrap((nidx + 1n)), cons(x, back), st];
+  } else if (f64p(x)) {
+    const pr = xaCmodAddQuote(x, al_at(st, 0n));
+    return xaQsSrcWord(xaObjSym("xq_", head(pr), tail(pr)), 2n, nidx, back, mapPut(st, 0n, tail(pr)));
+  } else if (numberp(x)) {
+    if (al_truthy(xaFixnumFits(x))) {
+      return [(x * 8n), nidx, back, st];
+    } else {
+      const pr = xaCmodInternBig(al_str(x), al_at(st, 0n));
+      return xaQsSrcWord(xaObjSym("xbig_", head(pr), tail(pr)), 2n, nidx, back, mapPut(st, 0n, tail(pr)));
+    }
+  } else if (stringp(x)) {
+    if ((al_len(x) === 0n)) {
+      return xaQsSrcWord("rt_val_empty_str", 2n, nidx, back, st);
+    } else {
+      const pr = xaCmodInternStr(x, al_at(st, 0n));
+      return xaQsSrcWord(xaObjSym("xstr_", head(pr), tail(pr)), 4n, nidx, back, mapPut(st, 0n, tail(pr)));
+    }
+  } else {
+    const low = stringDowncase(al_str(x));
+    if (al_equal(low, "t")) {
+      return xaQsSrcWord("rt_val_t", 2n, nidx, back, st);
+    } else {
+      const pr = xaCmodInternSym(low, al_at(st, 0n));
+      return xaQsSrcWord(xaObjSym("xsym_", head(pr), tail(pr)), 2n, nidx, back, mapPut(st, 0n, tail(pr)));
+    }
+  }
+}
+
+/**
+ * Little-endian 8-byte image word for `w`; a tagged fixnum word may leave the fixnum range, so wide values are
+ * split into two's-complement 32-bit halves exactly like `xa-push-u64-raw`.
+ */
+export function xaQsWordBytes(w: unknown): unknown {
+  if (((w >= -1152921504606846976n) && (w <= 1152921504606846975n))) {
+    return bytesU64(w);
+  } else {
+    const lo = al_mod(w, 4294967296n);
+    const hi = al_mod(al_div((w - lo), 4294967296n), 4294967296n);
+    return bytesConcat([bytesU32(lo), bytesU32(hi)]);
+  }
+}
+
+/**
+ * Emit image cells in index order from the FIFO `front` / `back` (back reversed) of queued pairs, returning
+ * #(reversed-8-byte-words next-cell-index st); each cell is the pair header word, its car and its cdr.
+ */
+export function xaQsImgLoop(front: unknown, back: unknown, nidx: unknown, acc: unknown, st: unknown): unknown {
+  if (pairp(front)) {
+    const p = head(front);
+    const rc = xaQsEnc(head(p), nidx, back, st);
+    const rd = xaQsEnc(tail(p), al_at(rc, 1n), al_at(rc, 2n), al_at(rc, 3n));
+    const st2 = al_at(rd, 3n);
+    return xaQsImgLoop(tail(front), al_at(rd, 2n), al_at(rd, 1n), cons(xaQsWordBytes(al_at(rd, 0n)), cons(xaQsWordBytes(al_at(rc, 0n)), cons(al_at(st2, 4n), acc))), st2);
+  } else if (pairp(back)) {
+    return xaQsImgLoop(reverse(back), null, nidx, acc, st);
+  } else {
+    return [acc, nidx, st];
+  }
+}
+
+/**
+ * Encode every static quote of `sq` (`(qid . datum)` entries in emission order, root pair at cell 0), returning
+ * #(image-records st) with forward `(qid bytes ncells)` records.
+ */
+export function xaQsImagesLoop(sq: unknown, acc: unknown, st: unknown): unknown {
+  if ((sq === null)) {
+    return [reverse(acc), st];
+  } else {
+    const ent = head(sq);
+    const r = xaQsImgLoop([tail(ent)], null, 1n, null, st);
+    return xaQsImagesLoop(tail(sq), cons([head(ent), bytesConcat(reverse(al_at(r, 0n))), al_at(r, 1n)], acc), al_at(r, 2n));
+  }
+}
+
+/** Static quote entries of the emission-ordered quote list `rquos`, kept in order. */
+export function xaQsStaticQuos(rquos: unknown, acc: unknown): unknown {
+  if ((rquos === null)) {
+    return reverse(acc);
+  } else if (al_truthy(xaQsStaticP(tail(head(rquos))))) {
+    return xaQsStaticQuos(tail(rquos), cons(head(rquos), acc));
+  } else {
+    return xaQsStaticQuos(tail(rquos), acc);
+  }
+}
+
+/** True when quote id `qid` belongs to one of the static entries `sq`. */
+export function xaQsQidInP(qid: unknown, sq: unknown): unknown {
+  if ((sq === null)) {
+    return null;
+  } else if (al_equal(qid, head(head(sq)))) {
+    return true;
+  } else {
+    return xaQsQidInP(qid, tail(sq));
+  }
+}
+
+/** The emission-ordered quote list `rquos` without the static entries `sq`: the quotes `xa_init_program` builds. */
+export function xaQsEagerQuos(rquos: unknown, sq: unknown, acc: unknown): unknown {
+  if ((rquos === null)) {
+    return reverse(acc);
+  } else if (al_truthy(xaQsQidInP(head(head(rquos)), sq))) {
+    return xaQsEagerQuos(tail(rquos), sq, acc);
+  } else {
+    return xaQsEagerQuos(tail(rquos), sq, cons(head(rquos), acc));
+  }
+}
+
+/** Prepend the 8-aligned image records of `imgs` onto the reversed data accumulator `acc`. */
+export function xaQsImgItems(imgs: unknown, mod: unknown, acc: unknown): unknown {
+  if ((imgs === null)) {
+    return acc;
+  } else {
+    const im = head(imgs);
+    return xaQsImgItems(tail(imgs), mod, cons([48n, nth(1n, im)], cons([0n, xaObjSym("xqi_", head(im), mod)], cons([50n], acc))));
+  }
+}
+
+/** Prepend one 40-byte descriptor per image (flag, spin lock, image address, cell count, quote slot address). */
+export function xaQsDescItems(imgs: unknown, mod: unknown, acc: unknown): unknown {
+  if ((imgs === null)) {
+    return acc;
+  } else {
+    const qid = head(head(imgs));
+    return xaQsDescItems(tail(imgs), mod, (() => {
+      const __th_1 = acc;
+      const __th_2 = cons([0n, xaObjSym("xqd_", qid, mod)], __th_1);
+      const __th_3 = cons([46n, 0n], __th_2);
+      const __th_4 = cons([46n, 0n], __th_3);
+      const __th_5 = cons([47n, xaObjSym("xqi_", qid, mod)], __th_4);
+      const __th_6 = cons([46n, nth(2n, head(imgs))], __th_5);
+      return cons([47n, xaObjSym("xq_", qid, mod)], __th_6);
+    })());
+  }
+}
+
+/** Prepend the source table entries (labels in index order) onto `acc`. */
+export function xaQsSrcItems(lbls: unknown, acc: unknown): unknown {
+  if ((lbls === null)) {
+    return acc;
+  } else {
+    return xaQsSrcItems(tail(lbls), cons([47n, head(lbls)], acc));
+  }
+}
+
+/**
+ * User-data records of the static images (images, descriptors, source table) inside the `xa_qs_lo` / `xa_qs_hi`
+ * range the pre-COW helper write-faults, then the helper's state word `xa_qs_pf` (0 off, 1 armed, 2 started).
+ */
+export function xaQsData(imgs: unknown, srcs: unknown, mod: unknown): unknown {
+  return reverse(
+    (() => {
+      const __th_1 = [[0n, "xa_qs_lo"], [50n]];
+      const __th_2 = xaQsImgItems(imgs, mod, __th_1);
+      const __th_3 = cons([50n], __th_2);
+      const __th_4 = xaQsDescItems(imgs, mod, __th_3);
+      const __th_5 = cons([0n, "xa_qs_src"], __th_4);
+      const __th_6 = xaQsSrcItems(srcs, __th_5);
+      const __th_7 = cons([0n, "xa_qs_hi"], __th_6);
+      const __th_8 = cons([50n], __th_7);
+      const __th_9 = cons([0n, "xa_qs_pf"], __th_8);
+      return cons([46n, 0n], __th_9);
+    })()
+  );
+}
+
+/**
+ * Append one field fix of `xa_qs_fix` for the word at `[rdx+off]` (rsi = image base, r8 = source table): tag 1
+ * relocates a cell pointer, tag 2 loads the source slot, tag 4 tags the source string address; other words stay.
+ */
+export function xaQsFixFieldIr(off: unknown, sfx: unknown, acc: unknown): unknown {
+  const la = (".Lxa_qs_fa" + sfx);
+  const lb = (".Lxa_qs_fb" + sfx);
+  const le = (".Lxa_qs_fe" + sfx);
+  return xaAsm(
+    acc,
+    movRm(0n, 2n, off),
+    movRr(9n, 0n),
+    andRi(9n, 7n),
+    cmpRi(9n, 1n),
+    jcc("ne", la),
+    addRr(0n, 6n),
+    movMr(2n, off, 0n),
+    jmp(le),
+    label(la),
+    cmpRi(9n, 2n),
+    jcc("ne", lb),
+    shrRi(0n, 3n),
+    movRx64(0n, 8n, 0n),
+    movRm(0n, 0n, 0n),
+    movMr(2n, off, 0n),
+    jmp(le),
+    label(lb),
+    cmpRi(9n, 4n),
+    jcc("ne", le),
+    shrRi(0n, 3n),
+    movRx64(0n, 8n, 0n),
+    addRi(0n, 2n),
+    movMr(2n, off, 0n),
+    label(le)
+  );
+}
+
+/**
+ * Raw `xa_qs_chk` / `xa_qs_fix` routines (forward IR). `xa_qs_chk` (rdi = descriptor) returns at once when the
+ * descriptor flag is set; otherwise it takes the descriptor's spin lock, runs `xa_qs_fix` unless another thread
+ * already did, publishes the flag and unlocks, saving the flags and every register it touches; a slow path that finds
+ * the image pre-COW helper armed (`xa_qs_pf` 1) calls rt_w2s_qs_pf_kick, which starts it once (1 -> 2), keeping the
+ * thread's multiple-value marker (TC+224) the runtime call resets. `xa_qs_fix` fixes every car and cdr of the image,
+ * then stores the tagged root (image + 1) into the quote slot.
+ */
+export function xaQsRoutinesIr(): unknown {
+  const pushfq = bytesByte(156n);
+  const popfq = bytesByte(157n);
+  const a0 = xaAsm(
+    null,
+    label("xa_qs_chk"),
+    ascii(pushfq),
+    push(0n),
+    movRm(0n, 7n, 0n),
+    testRr(0n, 0n),
+    jcc("e", ".Lxa_qs_slow"),
+    pop(0n),
+    ascii(popfq),
+    ret(),
+    label(".Lxa_qs_slow"),
+    push(1n),
+    push(2n),
+    push(6n),
+    push(8n),
+    push(9n),
+    push(10n),
+    push(11n),
+    movRrip(0n, "xa_qs_pf"),
+    cmpRi(0n, 1n),
+    jcc("ne", ".Lxa_qs_retry"),
+    push(7n),
+    movRgs(0n, 224n),
+    push(0n),
+    leaRip(7n, "xa_qs_pf"),
+    leaRip(6n, "xa_qs_lo"),
+    leaRip(2n, "xa_qs_hi"),
+    call("rt_w2s_qs_pf_kick"),
+    pop(0n),
+    movGsr(224n, 0n),
+    pop(7n),
+    label(".Lxa_qs_retry"),
+    movRm(0n, 7n, 0n),
+    testRr(0n, 0n),
+    jcc("ne", ".Lxa_qs_out"),
+    movRi(0n, 0n),
+    movRi(1n, 1n),
+    lockCmpxchgMr(7n, 8n, 1n),
+    jcc("ne", ".Lxa_qs_spin"),
+    movRm(0n, 7n, 0n),
+    testRr(0n, 0n),
+    jcc("ne", ".Lxa_qs_unlock"),
+    call("xa_qs_fix"),
+    movRi(0n, 1n),
+    movMr(7n, 0n, 0n),
+    label(".Lxa_qs_unlock"),
+    movRi(0n, 0n),
+    movMr(7n, 8n, 0n),
+    jmp(".Lxa_qs_out"),
+    label(".Lxa_qs_spin"),
+    pause(),
+    jmp(".Lxa_qs_retry"),
+    label(".Lxa_qs_out"),
+    pop(11n),
+    pop(10n),
+    pop(9n),
+    pop(8n),
+    pop(6n),
+    pop(2n),
+    pop(1n),
+    pop(0n),
+    ascii(popfq),
+    ret(),
+    label("xa_qs_fix"),
+    movRm(6n, 7n, 16n),
+    movRm(1n, 7n, 24n),
+    leaRm(2n, 6n, 8n),
+    leaRip(8n, "xa_qs_src"),
+    label(".Lxa_qs_cell"),
+    testRr(1n, 1n),
+    jcc("e", ".Lxa_qs_done")
+  );
+  const a1 = xaQsFixFieldIr(8n, "d", xaQsFixFieldIr(0n, "a", a0));
+  return reverse(
+    xaAsm(
+      a1,
+      addRi(2n, 24n),
+      subRi(1n, 1n),
+      jmp(".Lxa_qs_cell"),
+      label(".Lxa_qs_done"),
+      movRm(0n, 7n, 32n),
+      leaRm(9n, 6n, 1n),
+      movMr(0n, 0n, 9n),
+      ret()
+    )
+  );
+}
+
+/**
+ * Startup IR run first in `xa_init_program` when static images total 64Ki+ cells (`xa-qs-prefault-p`): it calls
+ * rt_w2s_qs_prefault, which prefaults the nursery the small init program first allocates into and arms the image
+ * pre-COW helper (`xa_qs_pf`, started at once for a compile run) for the first `xa_qs_chk` slow path, neither for
+ * sandbox workers nor under ALIEN_NO_PREFAULT=1.
+ */
+export function xaQsPrefaultIr(): unknown {
+  return reverse(
+    xaAsm(
+      null,
+      leaRip(7n, "xa_qs_pf"),
+      leaRip(6n, "xa_qs_lo"),
+      leaRip(2n, "xa_qs_hi"),
+      call("rt_w2s_qs_prefault")
+    )
+  );
+}
+
+/**
+ * `xa-air-m4b-compile-init-program` for the par-fused M4b paths, whose workers rewrote every static quote slot load
+ * (`xa-qs-rewrite-ir`). Returns `((cmod . sst) . qs-data)`: static quotes are left out of `xa_init_program` (their
+ * atoms are interned and each f64 atom gets an eager quote), the startup prefault IR and the `xa_qs_*` routines are
+ * added, and `qs-data` holds the image records for `xa-air-m4b-user-data-qs`. Without static quotes the result is
+ * exactly the plain init program with nil data.
+ */
+export function xaAirM4bCompileInitProgramQs(cmod: unknown, topFn: unknown, sst: unknown): unknown {
+  const qmod0 = xaCmodUpd(cmod, _code, null, _cold, null);
+  const sq = xaQsStaticQuos(reverse(xaCmodXcmquos(qmod0)), null);
+  if ((sq === null)) {
+    return cons(xaAirM4bInitProgramCore(qmod0, reverse(xaCmodXcmquos(qmod0)), topFn, sst, null), null);
+  } else {
+    const st0 = [qmod0, new Map(), null, 0n, bytesU64(6152n)];
+    const ir = xaQsImagesLoop(sq, null, st0);
+    const st1 = al_at(ir, 1n);
+    const qmod1 = al_at(st1, 0n);
+    const preIr = (al_truthy(xaQsPrefaultP(al_at(ir, 0n), 0n)) ? xaQsPrefaultIr() : null);
+    const eager = xaQsEagerQuos(reverse(xaCmodXcmquos(qmod1)), sq, null);
+    const ipr = xaAirM4bInitProgramCore(qmod1, eager, topFn, sst, preIr);
+    const sst2 = xaStreamAddIr(xaQsRoutinesIr(), 4194304n, tail(ipr));
+    return cons(cons(head(ipr), sst2), xaQsData(al_at(ir, 0n), reverse(al_at(st1, 2n)), qmod1));
+  }
+}
+
+/** Build pooled AOT data, then append the separately laid-out static quote images when present. */
+export function xaAirM4bUserDataQs(mod: unknown, qsd: unknown): unknown {
+  const data = xaBuildUserDataPooled(mod);
+  if ((qsd === null)) {
+    return data;
+  } else {
+    return xaAppendFast(data, qsd);
+  }
+}
+
+/** Compile `xa_init_program` for M4b ELF binaries, honoring `rt_opt_sbworker` skip and 16-byte stack alignment. */
+export function xaAirM4bCompileInitProgram(cmod: unknown, topFn: unknown, sst: unknown): unknown {
+  const qmod0 = xaCmodUpd(cmod, _code, null, _cold, null);
+  return xaAirM4bInitProgramCore(qmod0, reverse(xaCmodXcmquos(qmod0)), topFn, sst, null);
+}
+
+/**
+ * Init program body over the code-reset module `qmod0`, building the emission-ordered quotes `rquos`; the forward
+ * IR `pre-ir` runs right after the prologue, before symbol interning.
+ */
+export function xaAirM4bInitProgramCore(qmod0: unknown, rquos: unknown, topFn: unknown, sst: unknown, preIr: unknown): unknown {
+  const initregs = [3n, 14n, 15n];
+  const ctx0 = makeXaFnctx("", "", null, null, 0n, 0n, null, null, null, null, null, initregs, 0n, null);
+  if ((xaListLen(rquos) >= 16n)) {
+    const pi = xaInitPreinternQuotes(rquos, 0n, 0n, 0n, null, qmod0);
+    const maxs = nth(0n, pi);
+    const totw = nth(1n, pi);
+    const wquos = nth(2n, pi);
+    const smod2 = nth(3n, pi);
+    const nslots0 = (3n + maxs);
+    const nslots = (((nslots0 & 1n) === 0n) ? al_wrap((nslots0 + 1n)) : nslots0);
+    const objpfx = xaCmodXcmobjpfx(smod2);
+    const pbuf0 = xaAsm(null, label("xa_init_program"));
+    const pbuf1 = xaRtProWith(nslots, 0n, pbuf0);
+    const pbuf2 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, xaRevPrepend(preIr, pbuf1));
+    const pbuf3 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, pbuf2);
+    const sst1 = xaStreamAddIr(xaPeepholeForMod(reverse(pbuf3), smod2), 4194304n, sst);
+    const sst2 = xaInitStreamParQuotes(wquos, rquos, totw, 0n, xaCmodO2P(smod2), smod2, 4194304n, sst1);
+    const fbuf = xaAsm(null, call("rt_freeze_const_globals"));
+    const topcode = ((xaCmodXcmtops(smod2) === null) ? null : xaAsm(null, call(("xfn_" + topFn))));
+    const tpr = xaEmitInitTopcode(topcode, true, smod2, fbuf);
+    const smod2b = tail(tpr);
+    const tbuf = xaRtEpiOnto(head(tpr));
+    const sst3 = xaStreamAddIr(xaPeepholeForMod(reverse(tbuf), smod2b), 4194304n, sst2);
+    const smod3 = xaCmodUpd(smod2b, _code, null);
+    return cons(smod3, sst3);
+  } else {
+    const rq = xaInitQuotesLoop(rquos, ctx0, qmod0);
+    const ctx2 = head(rq);
+    const qmod1 = tail(rq);
+    const quocode = reverse(xaCmodXcmcode(qmod1));
+    const smod2 = xaCmodUpd(qmod1, _code, null);
+    const objpfx = xaCmodXcmobjpfx(smod2);
+    const nslots0 = (3n + xaFnctxXfcmaxslot(ctx2));
+    const nslots = (((nslots0 & 1n) === 0n) ? al_wrap((nslots0 + 1n)) : nslots0);
+    const buf = xaAsm(null, label("xa_init_program"));
+    const buf_2 = xaRtProWith(nslots, 0n, buf);
+    const buf_3 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, xaRevPrepend(preIr, buf_2));
+    const buf_4 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, buf_3);
+    const buf_5 = xaRevPrepend(quocode, buf_4);
+    const buf_6 = xaAsm(buf_5, call("rt_freeze_const_globals"));
+    const topcode = ((xaCmodXcmtops(smod2) === null) ? null : xaAsm(null, call(("xfn_" + topFn))));
+    const tpr = xaEmitInitTopcode(topcode, true, smod2, buf_6);
+    const smod2b = tail(tpr);
+    const buf_7 = xaRtEpiOnto(head(tpr));
+    const opt = xaPeepholeForMod(reverse(buf_7), smod2b);
+    const sst2 = xaStreamAddIr(opt, 4194304n, sst);
+    const smod3 = xaCmodUpd(smod2b, _code, null);
+    return cons(smod3, sst2);
+  }
+}
+
+/** Resolve referenced builtin closure labels (`rt_clo_*`) to their underlying runtime function names as tree-shaking roots. */
+export function xaAirM4bBcloTargetFns(refs: unknown, tbl: unknown, acc: unknown): unknown {
+  if ((refs === null)) {
+    return acc;
+  } else {
+    const hit = xaSbGet(head(refs), tbl);
+    if ((hit === null)) {
+      return xaAirM4bBcloTargetFns(tail(refs), tbl, acc);
+    } else {
+      return xaAirM4bBcloTargetFns(tail(refs), tbl, cons(nth(0n, tail(hit)), acc));
+    }
+  }
+}
+
+/** Deduplicate a concatenated list of builtin closure label names while preserving first-seen order. */
+export function xaAirM4bMergeBclosLoop(xs: unknown, seen: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const x = head(xs);
+    if ((xaSbGet(x, seen) === null)) {
+      return xaAirM4bMergeBclosLoop(tail(xs), xaSbPut(x, true, seen), cons(x, acc));
+    } else {
+      return xaAirM4bMergeBclosLoop(tail(xs), seen, acc);
+    }
+  }
+}
+
+/** Merge two builtin-closure reference lists without duplicates. */
+export function xaAirM4bMergeBclos(a: unknown, b: unknown): unknown {
+  return xaAirM4bMergeBclosLoop(xaAppendFast(a, b), new Map(), null);
+}
+
+/**
+ * Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program
+ * (`rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging in place).
+ */
+export function xaAirM4bStaticRtRoots(): unknown {
+  return [
+    "rt_gc_run",
+    "rt_intern_buf",
+    "rt_err_notfn",
+    "rt_err_arity",
+    "rt_err_arity_clo",
+    "rt_err_type",
+    "rt_err_i64_val",
+    "rt_err_catch_depth",
+    "rt_fatal_str",
+    "rt_b_vec",
+    "rt_arena_unwind_to",
+    "rt_arena_unwind_to_depth",
+    "rt_sigaction_ign_pipe",
+    "rt_init_main_stk",
+    "rt_w1s_init_heap",
+    "rt_freeze_const_globals",
+    "rt_find_export",
+    "rt_write_cstr",
+    "rt_write_all",
+    "rt_w1s_str_from_cstr",
+    "rt_b_cons",
+    "rt_b_reverse",
+    "rt_cstr_to_num",
+    "rt_b_f64",
+    "rt_prim_oob",
+    "rt_sb_stack_err",
+    "rt_alloc",
+    "rt_alloc_slow",
+    "rt_rem_slot",
+    "rt_w2p_alloc_vec_nil",
+    "rt_cli_env_telemetry",
+    "rt_print_profile"
+  ];
+}
+
+/** Runtime calls only the generic startup dispatcher emits; an exported xa-cli-main already owns argument handling. */
+export function xaAirM4bGenericCliRoots(): unknown {
+  return [
+    "rt_b_format_sexp",
+    "rt_b_string_to_number",
+    "rt_b_number_to_string",
+    "rt_b_parse_lisp",
+    "rt_cli_args_list",
+    "rt_b_car",
+    "rt_apply_list",
+    "rt_w2s_cstr_len",
+    "rt_cli_file_arg",
+    "rt_cli_aln_file_arg",
+    "rt_cli_aln_manifest",
+    "rt_cli_validate_flags",
+    "rt_cli_run_repl",
+    "rt_cli_run_comp_daemon",
+    "rt_cli_emit_result"
+  ];
+}
+
+/** Prove the startup lookup succeeds using the same export rules as xa-build-user-data, not mere name presence. */
+export function xaAirM4bMainExportP(cmod: unknown): unknown {
+  const nm = "xa-cli-main";
+  return (
+    al_truthy(xaSbHasP(nm, xaCmodXcmfuns(cmod)))
+      ? (
+        al_truthy(xaStrInListP(nm, xaCmodXcmfunord(cmod)))
+          ? (() => {
+            const exps = xaCmodXcmexports(cmod);
+            if ((exps === null)) {
+              return al_bool((xaSbGetVal(nm, xaCmodXcmlocals(cmod)) === null));
+            } else {
+              return xaStrInListP(nm, exps);
+            }
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/** Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking. */
+export function xaAirM4bExtraRootsOpts(cmod: unknown, bcloRefs: unknown, bcloTbl: unknown, usesJitP: unknown): unknown {
+  const base = xaAirM4bStaticRtRoots();
+  const r0a = (al_truthy(xaAirM4bMainExportP(cmod)) ? base : xaRevPrepend(xaAirM4bGenericCliRoots(), base));
+  const r0 = (
+    al_truthy(usesJitP)
+      ? cons("rt_sandbox_worker_main", cons("rt_w2s_jit_cli_exec", cons("rt_w2s_jit_cli_cleanup", r0a)))
+      : r0a
+  );
+  const r1 = ((xaCmodXcmbigord(cmod) === null) ? r0 : cons("rt_cstr_to_num", r0));
+  const r2 = (
+    (xaCmodXcmquos(cmod) === null)
+      ? r1
+      : cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", r1))))
+  );
+  return xaAirM4bBcloTargetFns(bcloRefs, bcloTbl, r2);
+}
+
+/**
+ * Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.
+ * `rt-names` is the name -> t membership map of the kept runtime routines.
+ */
+export function xaAirM4bNonjitStubsIr(rtNames: unknown): unknown {
+  const a0 = null;
+  const a1 = (
+    (xaSbHasP("rt_sandbox_worker_main", rtNames) === null)
+      ? xaAsm(a0, label("rt_sandbox_worker_main"), movRi(7n, 1n), movRi(0n, 231n), syscall())
+      : a0
+  );
+  const a2 = (
+    (!(al_truthy(xaSbHasP("rt_w2s_jit_cli_exec", rtNames)) ||
+      al_truthy(xaSbHasP("rt_aot_jit_cli_exec", rtNames))))
+      ? xaAsm(a1, label("rt_w2s_jit_cli_exec"), movRi(7n, 1n), movRi(0n, 231n), syscall())
+      : a1
+  );
+  const a3 = (
+    (xaSbHasP("rt_w2s_jit_cli_cleanup", rtNames) === null)
+      ? xaAsm(a2, label("rt_w2s_jit_cli_cleanup"), ret())
+      : a2
+  );
+  return reverse(xaAirM4bStandaloneJitStubs(xaAirRtStandaloneJitAlts(), rtNames, a3));
+}
+
+/** Emit the 16 `rt_err_i64_r0..15` compatibility stubs jumping to `rt_err_not_num` for JIT-emitted code in M4b binaries. */
+export function xaAirM4bJitErrI64Stubs(i: unknown, acc: unknown): unknown {
+  if ((i > 15n)) {
+    return acc;
+  } else {
+    return xaAirM4bJitErrI64Stubs((i + 1n), xaAsm(acc, label(("rt_err_i64_r" + al_str(i))), jmp("rt_err_not_num")));
+  }
+}
+
+/** Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) for M4b. */
+export function xaAirM4bJitCompatIr(): unknown {
+  return reverse(
+    xaAirM4bJitErrI64Stubs(0n, xaAsm(
+      null,
+      label("rt_bytes_notstr"),
+      jmp("rt_err_not_str"),
+      label("rt_f64_xmm0_to_int"),
+      movqRx(1n, 0n),
+      shrRi(1n, 52n),
+      andRi(1n, 2047n),
+      cmpRi(1n, 2047n),
+      jcc("e", "rt_err_type"),
+      cvttsd2siRx(7n, 0n),
+      movRi(1n, 1n),
+      shlRi(1n, 63n),
+      cmpRr(7n, 1n),
+      jcc("ne", "rt_i64_to_val"),
+      movqRx(1n, 0n),
+      movRi(2n, 50144n),
+      shlRi(2n, 48n),
+      cmpRr(1n, 2n),
+      jcc("ne", "rt_err_type"),
+      jmp("rt_i64_to_val")
+    ))
+  );
+}
+
+/** Append unseen string references from `xs` into `acc` while updating the deduplication map `seen`. */
+export function xaAirM4bDedupRefsLoop(xs: unknown, seen: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return cons(seen, acc);
+  } else {
+    const x = head(xs);
+    if ((stringp(x) && (xaSbGet(x, seen) === null))) {
+      return xaAirM4bDedupRefsLoop(tail(xs), xaSbPut(x, true, seen), cons(x, acc));
+    } else {
+      return xaAirM4bDedupRefsLoop(tail(xs), seen, acc);
+    }
+  }
+}
+
+/**
+ * Fused M4b worker inner loop: H-opt -> H2L -> L-opt -> optional `--profile` fid tag (`pctx` = `(funs . top-fn)`)
+ * -> x86-64 codegen -> peephole -> stream, collecting runtime-shaker refs, builtin-closure refs, and JIT use.
+ */
+export function xaAirM4bParFusedChunkLoop(hfuncs: unknown, dataKinds: unknown, fnLblMap: unknown, dataMap: unknown, bcloTbl: unknown, mod: unknown, sst: unknown, sdefs: unknown, target: unknown, jitP: unknown, bcloSeen: unknown, bcloAcc: unknown, rtSeen: unknown, rtAcc: unknown, pctx: unknown): unknown {
+  if ((hfuncs === null)) {
+    return [mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc];
+  } else {
+    const afn1 = xaAirOptHFn(head(hfuncs));
+    const afn2 = xaAirH2lFnWithData(afn1, dataKinds);
+    const afn3 = xaAirOptLFn(afn2);
+    const afn4 = ((pctx === null) ? afn3 : xaAirAttachProfFidOne(afn3, head(pctx), tail(pctx)));
+    const blks = xaAirFnBlocks(afn3);
+    const nb = xaAirVNblks(blks);
+    const fnRefs = (al_truthy(jitP) ? null : xaAirRtShakeScanBlks(blks, 0n, nb, null));
+    const br = (
+      al_truthy(jitP)
+        ? cons(bcloSeen, bcloAcc)
+        : xaAirRtCollectBlksBclos(blks, 0n, nb, bcloTbl, bcloSeen, bcloAcc)
+    );
+    const nbSeen = head(br);
+    const nbAcc = tail(br);
+    const jit1 = (
+      al_truthy(jitP)
+        ? jitP
+        : al_or(
+          xaAirRtJitFnNameP(xaAirFnName(afn3)),
+          () => al_or(xaAirM4bAnyFullRuntimeRefP(fnRefs), () => xaAirM4bAnyFullRuntimeRefP(nbAcc))
+        )
+    );
+    const rr = (al_truthy(jit1) ? cons(rtSeen, rtAcc) : xaAirM4bDedupRefsLoop(fnRefs, rtSeen, rtAcc));
+    const res = xaBeX64CompileFnWithTgt(afn4, fnLblMap, dataMap, mod, null, null, target);
+    if (al_truthy(xaAirErrP(res))) {
+      throw new Error(tail(res));
+    } else {
+      const payload = tail(res);
+      const irList = nth(0n, payload);
+      const newMod = nth(1n, payload);
+      const opt0 = xaPeepholeO2(irList);
+      const qsl = xaQsNewLbls(xaCmodXcmquos(newMod), xaCmodXcmquos(mod), newMod, null);
+      const opt = ((qsl === null) ? opt0 : xaQsRewriteIr(opt0, qsl, null));
+      const streamed = xaParStreamFn(opt, sst, sdefs);
+      const nsst = head(streamed);
+      const nsdefs = tail(streamed);
+      return xaAirM4bParFusedChunkLoop(tail(hfuncs), dataKinds, fnLblMap, dataMap, bcloTbl, xaParResetCode(newMod), nsst, nsdefs, target, jit1, nbSeen, nbAcc, head(rr), tail(rr), pctx);
+    }
+  }
+}
+
+/** Whether source-level instrumentation requires preserving M4b calls as written. */
+export function xaAirM4bNoInlineP(cmod: unknown, prof: unknown): unknown {
+  return (al_truthy(prof) ? prof : al_or(xaCmodTraceFn(cmod), () => xaCmodContractsP(cmod)));
+}
+
+/** Find private inlinees using the -O2 inliner's 95-node AST screen, without admitting a self-recursive peel. */
+export function xaAirM4bInlineCandidates(names: unknown, funs: unknown, counts: unknown, utbl: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const name = head(names);
+    const count = xaO2CcGet(name, counts);
+    const rec = xaSbGetVal(name, funs);
+    const body = nth(3n, rec);
+    const uniq = tail(xaUqUtblGet(name, utbl));
+    const cost = (
+      ((count > 0n) &&
+        (count <= 3n) &&
+        (nth(1n, rec) <= 6n) &&
+        pairp(body) &&
+        (tail(body) === null) &&
+        (uniq === null))
+        ? xaO2InlineAstLoop(body, name, funs, 0n, 0n, 0n)
+        : null
+    );
+    return xaAirM4bInlineCandidates(tail(names), funs, counts, utbl, (
+      (al_truthy(cost) && (nth(1n, cost) === 0n) && ((count === 1n) || (head(cost) <= 35n)))
+        ? mapPut(acc, name, count)
+        : acc
+    ));
+  }
+}
+
+/** Reuse the -O2 inliner's call-site cost estimate. Dead-definition removal separately proves there are no references. */
+export function xaAirM4bInlinePlan(cmod: unknown): unknown {
+  const locals = xaCmodXcmlocals(cmod);
+  const names = xaCmodXcmfunord(cmod);
+  const exports = xaBuildNameSet(xaCmodXcmexports(cmod), null);
+  const private_ = xaAirM4bInlinePrivate(names, locals, exports, null);
+  if ((private_ === null)) {
+    return new Map();
+  } else {
+    const funs = xaCmodXcmfuns(cmod);
+    const counts = xaO2CcDefuns(names, funs, xaO2CcScan(xaCmodXcmtops(cmod), "", funs, new Map()));
+    return xaAirM4bInlineCandidates(private_, funs, counts, xaCmodUtbl(cmod), new Map());
+  }
+}
+
+/** Collect only private definitions which are not named in an explicit export list. */
+export function xaAirM4bInlinePrivate(names: unknown, locals: unknown, exports: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    const name = head(names);
+    return xaAirM4bInlinePrivate(tail(names), locals, exports, (
+      (al_truthy(xaSbGetVal(name, locals)) && (!(al_truthy(xaSbHasP(name, exports)))))
+        ? cons(name, acc)
+        : acc
+    ));
+  }
+}
+
+/** Reject context-sensitive ops and ownership facts before reusing the AIR-H instruction cloner. */
+export function xaAirM4bInlineSafeInsts(insts: unknown, i: unknown, n: unknown, vt: unknown, kinds: unknown): unknown {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const ins = al_at(insts, i);
+    const op = xaAirInstOp(ins);
+    return (
+      (!(al_equal(op, "h.catch.enter") ||
+        al_equal(op, "h.catch.exit") ||
+        al_equal(op, "h.arena.enter") ||
+        al_equal(op, "h.arena.exit") ||
+        al_equal(op, "h.clo.new") ||
+        al_equal(op, "h.case") ||
+        al_equal(op, "call.clo") ||
+        al_equal(op, "h.mv.call") ||
+        (al_equal(op, "call.rt") && al_truthy(xaAirVFbipRtP(xaAirVCalleeName(xaAirInstArgs(ins)))))))
+        ? (
+          (!al_truthy(xaAirVIsConsumingP(ins)))
+            ? (
+              (!(al_truthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique"))))
+                ? (
+                  (!(al_truthy(xaAirOptHInlineDstsUniqueP(xaAirInstDsts(ins), vt))))
+                    ? (
+                      al_truthy(xaAirOptHInlineDataOkP(xaAirInstArgs(ins), kinds))
+                        ? xaAirM4bInlineSafeInsts(insts, al_wrap((i + 1n)), n, vt, kinds)
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/** Normalize a fixed-width forwarding tail call so each cloned exit can jump to the caller's continuation. */
+export function xaAirM4bInlineReturningBlock(blk: unknown, sigs: unknown, nrets: unknown, rets: unknown, used: unknown, next: unknown): unknown {
+  const term = xaAirBlkTerm(blk);
+  const args = xaAirTermArgs(term);
+  const op = xaAirTermOp(term);
+  const sig = (al_equal(op, "tailcall") ? xaSbGetVal(xaAirVCalleeName(args), sigs) : null);
+  const tret = ((al_truthy(sig) && (xaListLen(sig) > 5n) && pairp(nth(5n, sig))) ? tail(nth(5n, sig)) : "val");
+  if ((!al_truthy(xaAirVTailcallOpP(op)))) {
+    return cons(blk, next);
+  } else if ((al_truthy(sig) &&
+    (xaAirTermAttrs(term) === null) &&
+    (nth(1n, sig) === nrets) &&
+    (((nrets === 1n) && al_equal(tret, head(rets))) || ((nrets > 1n) && al_truthy(nth(4n, sig)))))) {
+    const fr = xaAirM4bInlineResults(rets, used, next, null);
+    const dsts = head(fr);
+    const c = xaAirMkInst(
+      dsts,
+      "call",
+      args,
+      null,
+      xaAirTermSrc(term),
+      ((nrets > 1n) ? [["mv-exact", true]] : null)
+    );
+    const insts = xaAirBlkInsts(blk);
+    const ni = xaAirListToVec(reverse(cons(c, xaAirOptVecToRevList(insts, 0n, al_len(insts), null))));
+    const ret = xaAirMkTerm("ret", xaAirM4bInlineResultOps(dsts, null), xaAirTermSrc(term), null);
+    return cons(
+      xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), xaAirBlkParams(blk), ni, ret, xaAirBlkAttrs(blk)),
+      tail(fr)
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Make collision-free AIR destinations preserving exact return types for a fixed-width tail call. */
+export function xaAirM4bInlineResults(rets: unknown, used: unknown, next: unknown, acc: unknown): unknown {
+  if ((rets === null)) {
+    return cons(reverse(acc), next);
+  } else {
+    const fr = xaAirOptFreshVar("inlret", next, used);
+    return xaAirM4bInlineResults(tail(rets), used, tail(fr), cons([head(fr), head(rets)], acc));
+  }
+}
+
+/** Project SSA variables from a fixed-width result list. */
+export function xaAirM4bInlineResultOps(dsts: unknown, acc: unknown): unknown {
+  if ((dsts === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirM4bInlineResultOps(tail(dsts), cons([sym("var"), head(head(dsts))], acc));
+  }
+}
+
+/** Validate an acyclic lowered body and normalize its fixed-width exits for the existing AIR cloner. */
+export function xaAirM4bInlineCalleeBlocks(blocks: unknown, i: unknown, n: unknown, vt: unknown, kinds: unknown, sigs: unknown, nrets: unknown, rets: unknown, next: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return reverse(acc);
+  } else {
+    const blk = al_at(blocks, i);
+    const ins = xaAirBlkInsts(blk);
+    const term = xaAirBlkTerm(blk);
+    const op = xaAirTermOp(term);
+    if (((!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))) &&
+      al_truthy(xaAirOptHInlineParamsOkP(xaAirBlkParams(blk), vt)) &&
+      al_truthy(xaAirM4bInlineSafeInsts(ins, 0n, al_len(ins), vt, kinds)) &&
+      al_truthy((
+        al_equal(op, "ret")
+          ? (
+            al_bool((xaAirTermAttrs(term) === null)) &&
+            al_bool((xaListLen(xaAirTermArgs(term)) === nrets))
+          )
+          : (
+            al_equal(op, "jump")
+              ? true
+              : (
+                al_equal(op, "br")
+                  ? true
+                  : (al_equal(op, "switch") ? true : (al_equal(op, "trap") ? true : xaAirVTailcallOpP(op)))
+              )
+          )
+      )))) {
+      const r = xaAirM4bInlineReturningBlock(blk, sigs, nrets, rets, vt, next);
+      if (al_truthy(r)) {
+        return xaAirM4bInlineCalleeBlocks(blocks, al_wrap((i + 1n)), n, vt, kinds, sigs, nrets, rets, tail(r), cons(head(r), acc));
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Index private fixed-width callees with bounded, acyclic AIR bodies; keep all of their lowered type checks. */
+export function xaAirM4bInlineAirCandidates(fns: unknown, plan: unknown, sigs: unknown, kinds: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const fn = head(fns);
+    const name = xaAirFnName(fn);
+    const sig = (plan.has(name) ? xaSbGetVal(name, sigs) : null);
+    const blocks = xaAirFnBlocks(fn);
+    const nb = al_len(blocks);
+    const rets = xaAirFnRets(fn);
+    const nrets = (al_truthy(sig) ? nth(1n, sig) : 0n);
+    const new_ = (
+      (al_truthy(sig) &&
+        (nrets > 0n) &&
+        (xaListLen(rets) === nrets) &&
+        ((nrets === 1n) || al_truthy(nth(4n, sig))) &&
+        (nb <= 16n) &&
+        (xaAirFnCaps(fn) === 0n) &&
+        (!al_truthy(xaAirOptHInlineFnForbiddenAttrP(fn))) &&
+        al_truthy(xaAirOptHInlineAcyclicP(blocks, xaAirFnBlkidx(fn))))
+        ? xaAirM4bInlineCalleeBlocks(blocks, 0n, nb, xaAirFnValtbl(fn), kinds, sigs, nrets, rets, 0n, null)
+        : null
+    );
+    return xaAirM4bInlineAirCandidates(tail(fns), plan, sigs, kinds, (al_truthy(new_) ? mapPut(acc, name, xaAirOptRebuildFn(fn, xaAirListToVec(new_))) : acc));
+  }
+}
+
+/** Pick an ordinary direct call whose result ABI agrees exactly with the normalized inlinee. */
+export function xaAirM4bInlineCallCandidate(ins: unknown, caller: unknown, candidates: unknown): unknown {
+  const args = xaAirInstArgs(ins);
+  const name = (al_equal(xaAirInstOp(ins), "call") ? xaAirVCalleeName(args) : null);
+  const cand = ((al_truthy(name) && (!(al_equal(name, xaAirFnName(caller))))) ? candidates.get(name) : null);
+  const attrs = xaAirInstAttrs(ins);
+  const dsts = xaAirInstDsts(ins);
+  const vt = xaAirFnValtbl(caller);
+  if ((al_truthy(cand) &&
+    ((attrs === null) || al_equal(attrs, [["mv-exact", true]])) &&
+    (!(al_truthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique")))) &&
+    (!(al_truthy(xaAirOptHInlineDstsUniqueP(dsts, vt)))) &&
+    al_truthy(xaAirOptHInlineDstsMatchP(dsts, xaAirFnRets(cand))) &&
+    al_truthy(xaAirOptHInlineArgsMatchP(tail(args), xaAirFnParams(cand), vt)))) {
+    return cand;
+  } else {
+    return null;
+  }
+}
+
+/** Split the original block once per selected call. Never rescan a cloned body, including mutual recursion. */
+export function xaAirM4bInlineBlock(ins: unknown, i: unknown, n: unknown, curName: unknown, params: unknown, attrs: unknown, term: unknown, caller: unknown, candidates: unknown, acc: unknown, ctx: unknown): unknown {
+  if ((i >= n)) {
+    return [
+      cons(xaAirMkBlk(0n, curName, params, xaAirListToVec(reverse(acc)), term, attrs), nth(4n, ctx)),
+      nth(0n, ctx),
+      nth(1n, ctx),
+      nth(2n, ctx),
+      nth(3n, ctx),
+      nth(5n, ctx)
+    ];
+  } else {
+    const site = al_at(ins, i);
+    const cand = ((nth(5n, ctx) < 3n) ? xaAirM4bInlineCallCandidate(site, caller, candidates) : null);
+    if ((cand === null)) {
+      return xaAirM4bInlineBlock(ins, al_wrap((i + 1n)), n, curName, params, attrs, term, caller, candidates, cons(site, acc), ctx);
+    } else {
+      const blocks = xaAirFnBlocks(cand);
+      const src = xaAirInstSrc(site);
+      const abn = xaAirOptHInlineAllocBnames(blocks, 0n, al_len(blocks), nth(2n, ctx), nth(3n, ctx), new Map());
+      const bmap = nth(2n, abn);
+      const post = xaAirOptFreshVar("inljoin", nth(1n, abn), nth(0n, abn));
+      const entry = bmap.get(xaAirBlkName(al_at(blocks, 0n)));
+      const args = tail(xaAirInstArgs(site));
+      const bp = xaAirOptHInlineBindParams(
+        xaAirFnParams(cand),
+        args,
+        src,
+        nth(0n, ctx),
+        xaAirFnValtbl(caller),
+        nth(1n, ctx),
+        new Map(),
+        acc,
+        0n
+      );
+      const jmp = xaAirMkTerm("jump", [[sym("blk-ref"), entry, null]], src, null);
+      const pre = xaAirMkBlk(0n, curName, params, xaAirListToVec(reverse(nth(4n, bp))), jmp, attrs);
+      const crpo = head(xaAirOptBlksRpo(blocks, xaAirFnBlkidx(cand)));
+      const cl = xaAirOptHInlineCloneBlksRpo(
+        crpo,
+        blocks,
+        bmap,
+        head(post),
+        src,
+        nth(0n, bp),
+        nth(1n, bp),
+        nth(2n, bp),
+        nth(3n, bp),
+        0n,
+        new Map()
+      );
+      const out = xaAirM4bInlineClones(nth(5n, cl), 0n, nth(4n, cl), cons(pre, nth(4n, ctx)));
+      const postParams = xaAirM4bInlinePostParams(xaAirInstDsts(site), xaAirInstFacts(site), null);
+      const next = [
+        nth(0n, cl),
+        nth(2n, cl),
+        mapPut(nth(0n, abn), head(post), true),
+        tail(post),
+        out,
+        al_wrap((nth(5n, ctx) + 1n))
+      ];
+      return xaAirM4bInlineBlock(ins, al_wrap((i + 1n)), n, head(post), postParams, null, term, caller, candidates, null, next);
+    }
+  }
+}
+
+/** Append cloned CFG blocks in RPO to the reversed output; rebuild assigns the final block IDs. */
+export function xaAirM4bInlineClones(blks: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaAirM4bInlineClones(blks, al_wrap((i + 1n)), n, cons(blks.get(i), acc));
+  }
+}
+
+/** Bind the original call result names, including all MV slots, on the continuation block. */
+export function xaAirM4bInlinePostParams(dsts: unknown, facts: unknown, acc: unknown): unknown {
+  if ((dsts === null)) {
+    return reverse(acc);
+  } else {
+    const d = head(dsts);
+    return xaAirM4bInlinePostParams(tail(dsts), facts, cons([xaAirVDstName(d), xaAirVDstType(d), facts], acc));
+  }
+}
+
+/** Walk only original blocks and preserve the original function when no call was changed. */
+export function xaAirM4bInlineBlocks(blocks: unknown, i: unknown, n: unknown, caller: unknown, candidates: unknown, ctx: unknown): unknown {
+  if ((i >= n)) {
+    if ((nth(5n, ctx) === 0n)) {
+      return caller;
+    } else {
+      return xaAirOptRebuildFn(caller, xaAirListToVec(reverse(nth(4n, ctx))));
+    }
+  } else {
+    const blk = al_at(blocks, i);
+    const ins = xaAirBlkInsts(blk);
+    const r = xaAirM4bInlineBlock(ins, 0n, al_len(ins), xaAirBlkName(blk), xaAirBlkParams(blk), xaAirBlkAttrs(blk), xaAirBlkTerm(blk), caller, candidates, null, ctx);
+    return xaAirM4bInlineBlocks(blocks, al_wrap((i + 1n)), n, caller, candidates, [nth(1n, r), nth(2n, r), nth(3n, r), nth(4n, r), nth(0n, r), nth(5n, r)]);
+  }
+}
+
+/** Rewrite callers with a small per-function expansion budget, retaining original exported definitions. */
+export function xaAirM4bInlineAirFns(fns: unknown, candidates: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    const fn = head(fns);
+    const blocks = xaAirFnBlocks(fn);
+    const nb = al_len(blocks);
+    const nf = xaAirM4bInlineBlocks(blocks, 0n, nb, fn, candidates, [xaAirFnValtbl(fn), 0n, xaAirOptHInlineSeedBnames(blocks, 0n, nb, new Map()), 0n, null, 0n]);
+    return xaAirM4bInlineAirFns(tail(fns), candidates, cons(nf, acc));
+  }
+}
+
+/** Estimate unquoted AST node weight of an expression, skipping inside `(quote ...)` and capping at `lim`. */
+export function xaAirExprWeightLoop(stk: unknown, w: unknown, lim: unknown): unknown {
+  if (((stk === null) || (w >= lim))) {
+    return w;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (pairp(x)) {
+      const hd = head(x);
+      if (al_eq(hd, sym("quote"))) {
+        return xaAirExprWeightLoop(rem, al_wrap((w + 2n)), lim);
+      } else {
+        return xaAirExprWeightLoop(cons(hd, cons(tail(x), rem)), al_wrap((w + 1n)), lim);
+      }
+    } else {
+      return xaAirExprWeightLoop(rem, w, lim);
+    }
+  }
+}
+
+/** Compute unquoted AST compilation weight for a scanned definition record `(fname params retcnt caps body ...)`. */
+export function xaAirDefWeight(d: unknown): unknown {
+  return xaAirExprWeightLoop([nth(4n, d)], 1n, 2500n);
+}
+
+/** Sum AIR block instruction counts across a function's block vector to weight parallel compilation chunks. */
+export function xaAirHfnBlksWeight(blks: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaAirHfnBlksWeight(blks, al_wrap((i + 1n)), n, al_wrap((acc + al_wrap((2n + al_len(xaAirBlkInsts(al_at(blks, i))))))));
+  }
+}
+
+/** Compute total AIR instruction weight for an already-lowered AIR-H function. */
+export function xaAirHfnWeight(afn: unknown): unknown {
+  const blks = xaAirFnBlocks(afn);
+  return xaAirHfnBlksWeight(blks, 0n, al_len(blks), 1n);
+}
+
+/** Sum total AIR-H instruction counts across a list of lowered functions for O(n) inline size guarding. */
+export function xaAirM4bCountFnsInsts(fns: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    return xaAirM4bCountFnsInsts(tail(fns), al_wrap((acc + xaAirHfnWeight(head(fns)))));
+  }
+}
+
+/** Stable descending merge of two `(weight . item)` lists sorted by non-increasing fixnum weight. */
+export function xaAirWmergeDesc(a: unknown, b: unknown, acc: unknown): unknown {
+  if ((a === null)) {
+    return xaRevPrepend(acc, b);
+  } else if ((b === null)) {
+    return xaRevPrepend(acc, a);
+  } else if ((head(head(a)) >= head(head(b)))) {
+    return xaAirWmergeDesc(tail(a), b, cons(head(a), acc));
+  } else {
+    return xaAirWmergeDesc(a, tail(b), cons(head(b), acc));
+  }
+}
+
+/** Merge adjacent pairs of descending sorted runs into a single pass of bottom-up merge sort. */
+export function xaAirWmergePassDesc(runs: unknown, acc: unknown): unknown {
+  if ((runs === null)) {
+    return reverse(acc);
+  } else if ((tail(runs) === null)) {
+    return reverse(cons(head(runs), acc));
+  } else {
+    return xaAirWmergePassDesc(tail(tail(runs)), cons(xaAirWmergeDesc(head(runs), nth(1n, runs), null), acc));
+  }
+}
+
+/** Split `(weight . item)` pairs into maximal non-increasing runs for bottom-up natural merge sort. */
+export function xaAirWrunsDesc(xs: unknown, curRev: unknown, runs: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(((curRev === null) ? runs : cons(reverse(curRev), runs)));
+  } else if (((curRev === null) || (head(head(curRev)) >= head(head(xs))))) {
+    return xaAirWrunsDesc(tail(xs), cons(head(xs), curRev), runs);
+  } else {
+    return xaAirWrunsDesc(tail(xs), [head(xs)], cons(reverse(curRev), runs));
+  }
+}
+
+/** Repeatedly merge descending run lists until a single globally sorted list remains. */
+export function xaAirWmsortRunsDesc(runs: unknown): unknown {
+  if ((runs === null)) {
+    return null;
+  } else if ((tail(runs) === null)) {
+    return head(runs);
+  } else {
+    return xaAirWmsortRunsDesc(xaAirWmergePassDesc(runs, null));
+  }
+}
+
+/** Deterministically sort `(weight . item)` pairs by non-increasing fixnum weight (preserving input order on ties). */
+export function xaAirWsortDesc(xs: unknown): unknown {
+  return xaAirWmsortRunsDesc(xaAirWrunsDesc(xs, null, null));
+}
+
+/** Attach unquoted AST weights to scanned defs in module order. */
+export function xaAirWeightDefsLoop(defs: unknown, acc: unknown): unknown {
+  if ((defs === null)) {
+    return reverse(acc);
+  } else {
+    const d = head(defs);
+    return xaAirWeightDefsLoop(tail(defs), cons(cons(xaAirDefWeight(d), d), acc));
+  }
+}
+
+/** Attach AIR instruction weights to lowered AIR-H functions in module order. */
+export function xaAirWeightHfnsLoop(hfns: unknown, acc: unknown): unknown {
+  if ((hfns === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(hfns);
+    return xaAirWeightHfnsLoop(tail(hfns), cons(cons(xaAirHfnWeight(f), f), acc));
+  }
+}
+
+/** Find the bucket index in `[0, k)` with minimum current load (breaking ties by smallest index). */
+export function xaAirLptMinIdx(loads: unknown, i: unknown, k: unknown, bestI: unknown, bestV: unknown): unknown {
+  if ((i >= k)) {
+    return bestI;
+  } else {
+    const v = al_vec_ref(loads, i);
+    if ((v < bestV)) {
+      return xaAirLptMinIdx(loads, al_wrap((i + 1n)), k, i, v);
+    } else {
+      return xaAirLptMinIdx(loads, al_wrap((i + 1n)), k, bestI, bestV);
+    }
+  }
+}
+
+/** Greedily assign descending weighted items to the lightest of `k` buckets (deterministic LPT scheduling). */
+export function xaAirLptAssign(witems: unknown, loads: unknown, bmap: unknown, k: unknown): unknown {
+  if ((witems === null)) {
+    return cons(loads, bmap);
+  } else {
+    const wi = head(witems);
+    const w = head(wi);
+    const it = tail(wi);
+    const bi = xaAirLptMinIdx(loads, 1n, k, 0n, al_vec_ref(loads, 0n));
+    const nloads = i64VecSet(loads, bi, al_wrap((al_vec_ref(loads, bi) + w)));
+    const cur = xaSbGetVal(bi, bmap);
+    const nbmap = xaSbPut(bi, cons(it, cur), bmap);
+    return xaAirLptAssign(tail(witems), nloads, nbmap, k);
+  }
+}
+
+/** Collect non-empty LPT buckets as `(load . forward-items)` pairs for heaviest-first work-stealing ordering. */
+export function xaAirLptCollect(loads: unknown, bmap: unknown, i: unknown, k: unknown, acc: unknown): unknown {
+  if ((i >= k)) {
+    return reverse(acc);
+  } else {
+    const rev = xaSbGetVal(i, bmap);
+    if ((rev === null)) {
+      return xaAirLptCollect(loads, bmap, al_wrap((i + 1n)), k, acc);
+    } else {
+      return xaAirLptCollect(loads, bmap, al_wrap((i + 1n)), k, cons(cons(al_vec_ref(loads, i), reverse(rev)), acc));
+    }
+  }
+}
+
+/** Strip total-load keys from sorted LPT buckets to produce the final chunk list (heaviest chunk first). */
+export function xaAirLptStripLoads(wbuckets: unknown, acc: unknown): unknown {
+  if ((wbuckets === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirLptStripLoads(tail(wbuckets), cons(tail(head(wbuckets)), acc));
+  }
+}
+
+/** Partition weighted items into up to `nchunks` deterministic LPT buckets ordered heaviest-first for `pmap-vec`. */
+export function xaAirLptPartition(witems: unknown, nchunks: unknown): unknown {
+  if ((witems === null)) {
+    return null;
+  } else {
+    const n = xaListLen(witems);
+    const k = ((n < nchunks) ? n : nchunks);
+    const sorted = xaAirWsortDesc(witems);
+    const res = xaAirLptAssign(sorted, new Array(al_idx(k)).fill(0n), new Map(), k);
+    const rawB = xaAirLptCollect(head(res), tail(res), 0n, k, null);
+    return xaAirLptStripLoads(xaAirWsortDesc(rawB), null);
+  }
+}
+
+/** Choose deterministic user chunk count fitting per-chunk allocations inside the 16 MiB worker nursery. */
+export function xaAirChooseNchunks(n: unknown, unifiedJitP: unknown): unknown {
+  if ((n >= 256n)) {
+    return 16n;
+  } else if ((n >= 48n)) {
+    if (al_truthy(unifiedJitP)) {
+      return 11n;
+    } else {
+      return 12n;
+    }
+  } else if (al_truthy(unifiedJitP)) {
+    return 7n;
+  } else {
+    return 8n;
+  }
+}
+
+/** Lower a list of scanned definitions to AIR-H, using LPT-balanced parallel chunks only when `>= 160` defs justify CFG marshaling. */
+export function xaAirM4bLowerDefsPar(defs: unknown, sigs: unknown, topFn: unknown, pureClo: unknown): unknown {
+  const n = xaListLen(defs);
+  if ((n >= 160n)) {
+    const k = 16n;
+    const chunks = xaAirLptPartition(xaAirWeightDefsLoop(defs, null), k);
+    const tasks = xaAirMkLowerTasks(chunks, 0n, sigs, topFn, pureClo, null);
+    return xaAirMergeLowerChunks(pmapVec(xaAirParLowerChunk, tasks), 0n, null, null);
+  } else {
+    const r = xaAirParLowerChunk([0n, defs, sigs, topFn, pureClo]);
+    if (al_truthy(xaAirErrP(r))) {
+      throw new Error(tail(r));
+    } else {
+      return tail(r);
+    }
+  }
+}
+
+/** Pack LPT def chunks into a vector of `xa-air-par-lower-chunk` tasks with disjoint data-label base IDs. */
+export function xaAirMkLowerTasks(chunks: unknown, idx: unknown, sigs: unknown, topFn: unknown, pureClo: unknown, acc: unknown): unknown {
+  if ((chunks === null)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    return xaAirMkLowerTasks(tail(chunks), al_wrap((idx + 1n)), sigs, topFn, pureClo, cons([(al_wrap((idx + 1n)) * 1000000n), head(chunks), sigs, topFn, pureClo], acc));
+  }
+}
+
+/** Prove a private definition has no remaining direct call, tail call, or closure reference. */
+export function xaAirM4bInlineLiveName(op: unknown, args: unknown, candidates: unknown, live: unknown): unknown {
+  if ((al_truthy(xaAirVCallOpP(op)) || al_equal(op, "h.clo.new"))) {
+    const name = xaAirVCalleeName(args);
+    if (candidates.has(name)) {
+      return mapPut(live, name, true);
+    } else {
+      return live;
+    }
+  } else {
+    return live;
+  }
+}
+
+/** Accumulate candidate references in one lowered instruction vector. */
+export function xaAirM4bInlineLiveInsts(ins: unknown, i: unknown, n: unknown, candidates: unknown, live: unknown): unknown {
+  if ((i >= n)) {
+    return live;
+  } else {
+    const in_ = al_at(ins, i);
+    return xaAirM4bInlineLiveInsts(ins, al_wrap((i + 1n)), n, candidates, xaAirM4bInlineLiveName(xaAirInstOp(in_), xaAirInstArgs(in_), candidates, live));
+  }
+}
+
+/** Include terminators so a surviving tail call keeps its target and closure metadata. */
+export function xaAirM4bInlineLiveBlocks(blocks: unknown, i: unknown, n: unknown, candidates: unknown, live: unknown): unknown {
+  if ((i >= n)) {
+    return live;
+  } else {
+    const b = al_at(blocks, i);
+    const ins = xaAirBlkInsts(b);
+    const term = xaAirBlkTerm(b);
+    const next = xaAirM4bInlineLiveName(xaAirTermOp(term), xaAirTermArgs(term), candidates, live);
+    return xaAirM4bInlineLiveBlocks(blocks, al_wrap((i + 1n)), n, candidates, xaAirM4bInlineLiveInsts(ins, 0n, al_len(ins), candidates, next));
+  }
+}
+
+/** Scan all rewritten functions, including top-level and lifted closures, before filtering any definitions. */
+export function xaAirM4bInlineLiveFns(fns: unknown, candidates: unknown, live: unknown): unknown {
+  if ((fns === null)) {
+    return live;
+  } else {
+    const blocks = xaAirFnBlocks(head(fns));
+    return xaAirM4bInlineLiveFns(tail(fns), candidates, xaAirM4bInlineLiveBlocks(blocks, 0n, al_len(blocks), candidates, live));
+  }
+}
+
+/** Keep emitted code in order; retain runtime hooks even when they have no source-level callers. */
+export function xaAirM4bInlineShakeFns(fns: unknown, candidates: unknown, live: unknown, dead: unknown, kept: unknown): unknown {
+  if ((fns === null)) {
+    return cons(reverse(kept), dead);
+  } else {
+    const fn = head(fns);
+    const name = xaAirFnName(fn);
+    if ((candidates.has(name) &&
+      (!live.has(name)) &&
+      (!al_truthy(xaFpStdHookP(name))) &&
+      (!al_truthy(xaAirRtJitFnNameP(name))))) {
+      return xaAirM4bInlineShakeFns(tail(fns), candidates, live, mapPut(dead, name, true), kept);
+    } else {
+      return xaAirM4bInlineShakeFns(tail(fns), candidates, live, dead, cons(fn, kept));
+    }
+  }
+}
+
+/** Drop closure and backtrace data for the private definitions removed from codegen. */
+export function xaAirM4bInlineKeepOrd(names: unknown, dead: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirM4bInlineKeepOrd(tail(names), dead, (dead.has(head(names)) ? acc : cons(head(names), acc)));
+  }
+}
+
+/** Keep just the codegen flags and literal IDs that M4b fused workers consume; the parent retains analysis state. */
+export function xaAirM4bWorkerCmod(mod: unknown, prof: unknown): unknown {
+  return makeXaCmod(
+    null,
+    null,
+    xaCmodXcmid(mod),
+    (al_truthy(prof) ? xaCmodXcmfuns(mod) : null),
+    null,
+    null,
+    null,
+    null,
+    null,
+    xaCmodXcmsyms(mod),
+    null,
+    xaCmodXcmstrs(mod),
+    null,
+    xaCmodXcmbigs(mod),
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    xaCmodXcmprof(mod),
+    xaCmodXcmobjpfx(mod),
+    xaCmodXcmpure(mod),
+    xaCmodO2P(mod),
+    xaCmodXcmqlbls(mod),
+    xaCmodXcmdbg(mod)
+  );
+}
+
+/**
+ * Fused M4b parallel worker: lowers a slice of defs to AIR, specializes known local closures when inline-p is set,
+ * registers lifted lambdas, and compiles each function into a packed x86-64 chunk.
+ */
+export function xaAirM4bParFusedChunk(task: unknown): unknown {
+  const k = nth(0n, task);
+  const baseId = nth(1n, task);
+  const baseDid = nth(2n, task);
+  const chunkDefs = nth(3n, task);
+  const cmodp = nth(4n, task);
+  const fnSigs = nth(5n, task);
+  const fnLblMap0 = nth(6n, task);
+  const topFn = nth(7n, task);
+  const wopts = nth(8n, task);
+  const initJitP = nth(0n, wopts);
+  const prof = nth(1n, wopts);
+  const inlineP = nth(2n, wopts);
+  const pureClo = nth(3n, wopts);
+  const st0 = xaAirLMkSt(fnSigs, new Map(), null, baseDid);
+  const st0a = xaAirLStSetOpts(st0, pureClo, null, null, topFn);
+  const lr = xaAirLLowerDefsLoop(chunkDefs, st0a, null);
+  if (al_truthy(xaAirErrP(lr))) {
+    throw new Error(tail(lr));
+  } else {
+    const hfuncs = head(tail(lr));
+    const chunkData = tail(tail(lr));
+    const dataMap = xaAirBuildDataMapLoop(chunkData, new Map());
+    const dataKinds = xaAirH2lBuildDataKinds(chunkData, new Map());
+    const hfuncs1 = (al_truthy(inlineP) ? xaAirOptHKnownCloLocal(hfuncs) : hfuncs);
+    const objpfx = xaCat3("_c", al_str(k), "_");
+    const fnLblMap = xaAirRegLiftedLamsPfxLoop(hfuncs1, fnLblMap0, objpfx, 0n);
+    const m0a = xaCmodUpd(
+      cmodp,
+      _code,
+      null,
+      _cold,
+      null,
+      _id,
+      baseId,
+      _lams,
+      null,
+      _symord,
+      null,
+      _strord,
+      null,
+      _bigord,
+      null,
+      _quos,
+      null,
+      _data,
+      null
+    );
+    const m0 = xaCmodUpd(m0a, _data, xaAirEmitLamClosLoop(hfuncs1, fnLblMap, topFn, fnLblMap0, xaCmodXcmdata(m0a)));
+    const bcloTbl = (al_truthy(initJitP) ? new Map() : xaAirRtBcloTable());
+    const target = xaAirRaTargetX64();
+    const pctx = ((prof === null) ? null : cons(xaCmodXcmfuns(m0), topFn));
+    const res = xaAirM4bParFusedChunkLoop(hfuncs1, dataKinds, fnLblMap, dataMap, bcloTbl, m0, xaStreamNew(0n, null), null, target, initJitP, new Map(), null, new Map(), null, pctx);
+    const mf = nth(0n, res);
+    const csst = nth(1n, res);
+    const sdefs = nth(2n, res);
+    const jit0 = nth(3n, res);
+    const bseen0 = nth(4n, res);
+    const bacc0 = nth(5n, res);
+    const rtRefs = nth(6n, res);
+    const b1 = (
+      al_truthy(jit0)
+        ? cons(bseen0, bacc0)
+        : xaAirRtScanSexpBclos(chunkData, bcloTbl, bseen0, bacc0)
+    );
+    const b2 = (al_truthy(jit0) ? b1 : xaAirRtScanSexpBclos(xaCmodXcmdata(mf), bcloTbl, head(b1), tail(b1)));
+    const b3 = (al_truthy(jit0) ? b2 : xaAirRtScanSexpBclos(xaCmodXcmquos(mf), bcloTbl, head(b2), tail(b2)));
+    const bclos = (al_truthy(jit0) ? null : reverse(tail(b3)));
+    const jitF = (al_truthy(jit0) ? jit0 : xaAirM4bAnyFullRuntimeRefP(bclos));
+    const cpos0 = head(csst);
+    const cpad = xaAlign16Pad(cpos0);
+    const cpos = al_wrap((cpos0 + cpad));
+    const cacc = xaPushNops(cpad, nth(2n, csst));
+    const packed = xaParPackCacc(cacc, 0n, null, null);
+    const pchunk = [
+      cpos,
+      nth(0n, packed),
+      nth(1n, packed),
+      nth(2n, packed),
+      sdefs,
+      xaCmodXcmcold(mf),
+      xaCmodXcmsymord(mf),
+      xaCmodXcmstrord(mf),
+      xaCmodXcmbigord(mf),
+      xaCmodXcmquos(mf),
+      xaCmodXcmdata(mf)
+    ];
+    return [pchunk, jitF, bclos, (al_truthy(jitF) ? null : rtRefs)];
+  }
+}
+
+/** Unpack parallel fused M4b worker results into chunks while merging JIT flags, quoted-data flags, and deduplicated refs. */
+export function xaAirM4bUnpackFusedLoop(rawVec: unknown, idx: unknown, n: unknown, chunksRev: unknown, jitP: unknown, bseen: unknown, bacc: unknown, rseen: unknown, racc: unknown, hasQuosP: unknown): unknown {
+  if ((idx >= n)) {
+    return [xaAirListToVec(reverse(chunksRev)), jitP, reverse(bacc), racc, hasQuosP];
+  } else {
+    const it = al_at(rawVec, idx);
+    const pch = nth(0n, it);
+    const cjit = nth(1n, it);
+    const cbclos = nth(2n, it);
+    const crefs = nth(3n, it);
+    const njit = (al_truthy(jitP) ? jitP : cjit);
+    const nhq = (al_truthy(hasQuosP) ? hasQuosP : al_bool((!(nth(9n, pch) === null))));
+    const br = (al_truthy(njit) ? cons(bseen, bacc) : xaAirM4bDedupRefsLoop(cbclos, bseen, bacc));
+    const rr = (al_truthy(njit) ? cons(rseen, racc) : xaAirM4bDedupRefsLoop(crefs, rseen, racc));
+    return xaAirM4bUnpackFusedLoop(rawVec, al_wrap((idx + 1n)), n, cons(pch, chunksRev), njit, head(br), tail(br), head(rr), tail(rr), nhq);
+  }
+}
+
+/**
+ * Select the raw (unlowered) portable runtime for an air-m4b x86-64 compile: (data rforms sigs lbl-map), the full
+ * runtime when the program can JIT (using single-pass fast loading when templates exist), else shaken routines plus kept-name set.
+ */
+export function xaAirM4bSelectRtRaw(uRefs: unknown, cmod0b: unknown, usesJitP: unknown, bcloRefs0: unknown, hasQuosP: unknown, bcloTbl: unknown): unknown {
+  return xaAirM4bSelectRtRawIndexed(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, bcloTbl, null);
+}
+
+/**
+ * Use dependency prefixes from the same index used by the linker, falling back to the raw graph for missing records.
+ * With a complete index (every shard has its link line and every reached routine a record) a non-sandbox compile
+ * selects, orders and filters the runtime from the tables alone (`xa-air-m4b-select-rt-tmpl`).
+ */
+export function xaAirM4bSelectRtRawIndexed(uRefs: unknown, cmod0b: unknown, usesJitP: unknown, bcloRefs0: unknown, hasQuosP: unknown, bcloTbl: unknown, index: unknown): unknown {
+  return xaAirM4bSelectRtRawPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, bcloTbl, index, null, al_bool((!al_truthy(xaCmodO2P(cmod0b)))));
+}
+
+/** Select the runtime using the fused wave's preparation `prep` when available. */
+export function xaAirM4bSelectRtRawPrep(uRefs: unknown, cmod0b: unknown, usesJitP: unknown, bcloRefs0: unknown, hasQuosP: unknown, bcloTbl: unknown, index: unknown, prep: unknown, compactP: unknown): unknown {
+  if (al_truthy(usesJitP)) {
+    if (al_truthy(xaAirM4bTmplHaveP())) {
+      return xaCompRtFullFast();
+    } else {
+      return xaAirRtFullRawAndLblMap();
+    }
+  } else {
+    const linkMode = (al_truthy(compactP) ? sym("compact") : true);
+    const er0 = xaAirM4bExtraRootsOpts(cmod0b, bcloRefs0, bcloTbl, null);
+    const extraRoots = (
+      al_truthy(hasQuosP)
+        ? cons(
+          "rt_w2s_qs_prefault",
+          cons(
+            "rt_w2s_qs_pf_kick",
+            cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er0))))
+          )
+        )
+        : er0
+    );
+    const roots = (
+      al_truthy(xaAirM4bMainExportP(cmod0b))
+        ? extraRoots
+        : xaAirM4bUnbackedJitRoots(uRefs, bcloRefs0, extraRoots, compactP)
+    );
+    const fast = (
+      ((index === null) || al_truthy(xaCmodSandboxP(cmod0b)))
+        ? null
+        : xaAirM4bSelectRtTmpl(index, uRefs, roots, bcloTbl, prep, compactP)
+    );
+    if ((!(fast === null))) {
+      return fast;
+    } else {
+      const r1 = xaAirRtShakenRawFromRefsOpts("x86-64", uRefs, roots, linkMode, index);
+      const nm1 = xaAirRtRformNamesMap(nth(1n, r1), new Map());
+      if ((al_truthy(xaSbHasP("rt_b_xa_jit_sandbox_isolated", nm1)) &&
+        (!(al_truthy(xaSbHasP("rt_sandbox_worker_main", nm1)))))) {
+        const r2 = xaAirRtShakenRawFromRefsOpts(
+          "x86-64",
+          uRefs,
+          cons("rt_sandbox_worker_main", roots),
+          linkMode,
+          index
+        );
+        return xaAppendFast(r2, [xaAirRtRformNamesMap(nth(1n, r2), new Map())]);
+      } else {
+        return xaAppendFast(r1, [nm1]);
+      }
+    }
+  }
+}
+
+/**
+ * Template-only runtime selection for a static x86-64 compile: walk the dependency prefixes, order the reached routines
+ * by the shards' link lines and keep only the portable data they reference, never loading the raw routine forms (their
+ * lazily fixed quote images, merge and per-routine maps cost the critical path milliseconds and megabytes). Returns
+ * (data routine-names nil nil visited), the shape of `xa-air-m4b-select-rt-raw-indexed` with names in place of forms
+ * and the visited set (a superset that agrees on every routine name) as the kept-name set, or nil when a shard lacks
+ * its link line, a reached routine lacks a record, or the template workers would not link the whole runtime. With the
+ * wave's preparation `prep` the walk starts from its closed set, the data records come pre-parsed and a sixth element
+ * holds (per-record-closure-lists) for the closure merge.
+ */
+export function xaAirM4bSelectRtTmpl(index: unknown, uRefs: unknown, roots: unknown, bcloTbl: unknown, prep: unknown, compactP: unknown): unknown {
+  const li = xaAirM4bTmplStandaloneLinkInfo(index, compactP);
+  if ((li === null)) {
+    return null;
+  } else {
+    const rnames = head(li);
+    const recs = nth(2n, li);
+    const wl0 = xaAirM4bTmplErrRoots(rnames, xaRevPrepend(xaAirRtShakeCoreRoots(), xaRevPrepend(roots, uRefs)));
+    const v0 = xaAirM4bTmplReach(
+      wl0,
+      (
+        ((prep === null) || (al_at(prep, 4n) === null) || (!(al_eq(compactP, al_at(prep, 7n)))))
+          ? new Map()
+          : al_at(prep, 4n)
+      ),
+      recs,
+      head(tail(li)),
+      bcloTbl,
+      index
+    );
+    const v1 = (
+      ((!(v0 === null)) &&
+        al_truthy(xaSbHasP("rt_b_xa_jit_sandbox_isolated", v0)) &&
+        (!(al_truthy(xaSbHasP("rt_sandbox_worker_main", v0)))))
+        ? xaAirM4bTmplReach(["rt_sandbox_worker_main"], v0, recs, head(tail(li)), bcloTbl, index)
+        : v0
+    );
+    const kept = ((v1 === null) ? null : xaAirM4bTmplKept(rnames, v1, recs, null));
+    if ((xaListLen(kept) < 48n)) {
+      return null;
+    } else if ((prep === null)) {
+      const pal = xaAirRtPalData();
+      return [
+        xaAirRtLiveDataForms(xaAirRtFullDataFormsPal(pal), xaAirM4bStaticPalLabels(pal), v1, null),
+        kept,
+        null,
+        null,
+        v1
+      ];
+    } else {
+      const live = xaAirRtLiveDataItems(al_at(prep, 1n), v1, null, null);
+      return [head(live), kept, null, null, v1, [tail(live)]];
+    }
+  }
+}
+
+/**
+ * M4b Stage 2 from pre-scanned user runtime refs: shake (or keep whole for JIT hosts) and lower-compile the runtime,
+ * stream trampolines + compat/stubs from offset 176 (or 272 when `jit-note-p` reserves the AIR JIT ELF note), and
+ * collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms).
+ */
+export function xaAirM4bStage2RtFromRefs(uRefs: unknown, cmod0b: unknown, usesJitP: unknown, bcloRefs0: unknown, hasQuosP: unknown, jitNoteP: unknown, compactP: unknown): unknown {
+  return xaAirM4bStage2RtPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, jitNoteP, null, compactP);
+}
+
+/**
+ * Link the selected runtime, reusing the fused wave's prepared index, trampolines, roots and data when available.
+ * A JIT ELF note moves the code offset, so its link must rebuild the trampoline stream.
+ */
+export function xaAirM4bStage2RtPrep(uRefs: unknown, cmod0b: unknown, usesJitP: unknown, bcloRefs0: unknown, hasQuosP: unknown, jitNoteP: unknown, prep: unknown, compactP: unknown): unknown {
+  const bcloTbl = xaAirRtBcloTable();
+  const index = ((prep === null) ? xaCompTmplIndex(xaAirM4bTmplTexts()) : al_at(prep, 5n));
+  const raw = xaAirM4bSelectRtRawPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, bcloTbl, index, prep, compactP);
+  const rtData = nth(0n, raw);
+  const rtRforms = nth(1n, raw);
+  const rtFnLblMap = nth(3n, raw);
+  const cliMainP = ((!al_truthy(usesJitP)) ? xaAirM4bMainExportP(cmod0b) : null);
+  const sst1a = (
+    ((!(prep === null)) && (!al_truthy(jitNoteP)) && al_equal(cliMainP, al_at(prep, 6n)))
+      ? al_at(prep, 0n)
+      : xaStreamAddIr(
+        xaAirM4bTrampolineIrOpts(cliMainP),
+        4194304n,
+        xaStreamNew((al_truthy(jitNoteP) ? xaElfAirJitCodeOff() : 176n), null)
+      )
+  );
+  const sst1 = (
+    al_truthy(usesJitP)
+      ? xaStreamAddIr(xaAirM4bJitCompatIr(), 4194304n, sst1a)
+      : (() => {
+        const stubs = xaAirM4bNonjitStubsIr(nth(4n, raw));
+        if ((stubs === null)) {
+          return sst1a;
+        } else {
+          return xaStreamAddIr(stubs, 4194304n, sst1a);
+        }
+      })()
+  );
+  const rpr = xaAirParLowerCompileRt(
+    rtRforms,
+    "x86-64",
+    nth(2n, raw),
+    (al_truthy(usesJitP) ? null : bcloTbl),
+    rtData,
+    rtFnLblMap,
+    null,
+    cmod0b,
+    sst1,
+    index
+  );
+  const cmod0d = nth(0n, rpr);
+  const sst2 = nth(1n, rpr);
+  const bcloRefs = (al_truthy(usesJitP) ? mapKeys(bcloTbl) : (pairp(nth(5n, raw)) ? xaAirM4bMergeBclos(bcloRefs0, xaAirRtBcloRefsFromLists(nth(2n, rpr), head(nth(5n, raw)))) : xaAirM4bMergeBclos(bcloRefs0, xaAirRtBcloRefsFromFnLists(nth(2n, rpr), rtData, null, bcloTbl))));
+  const jitSyms = (
+    al_truthy(usesJitP)
+      ? (() => {
+        const rtData0 = xaAirM4bRtDataOpts(bcloRefs, null);
+        const defLbls = xaAirM4bCollectDataLbls(rtData0, xaLblPut("xa_bss_base", true, nth(1n, sst2)));
+        return xaAirRtFilterDefinedSyms(xaAirRtJitSymsFrom(rtFnLblMap), defLbls, null);
+      })()
+      : null
+  );
+  return [cmod0d, sst2, bcloRefs, jitSyms];
+}
+
+/** Parallel worker lowering one slice of user defs to AIR-H and running H-opt -> H2L -> L-opt for M4b Stage 1. */
+export function xaAirM4bParVhlChunk(task: unknown): unknown {
+  const baseDid = nth(0n, task);
+  const chunkDefs = nth(1n, task);
+  const fnSigs = nth(2n, task);
+  const topFn = nth(3n, task);
+  const pureClo = nth(4n, task);
+  const st0 = xaAirLMkSt(fnSigs, new Map(), null, baseDid);
+  const st0a = xaAirLStSetOpts(st0, pureClo, null, null, topFn);
+  const lr = xaAirLLowerDefsLoop(chunkDefs, st0a, null);
+  if (al_truthy(xaAirErrP(lr))) {
+    return lr;
+  } else {
+    const hfuncs = head(tail(lr));
+    const chunkData = tail(tail(lr));
+    const dataKinds = xaAirH2lBuildDataKinds(chunkData, new Map());
+    const lfuncs = xaAirParVhlList(hfuncs, dataKinds, null, null);
+    return xaAirOk(cons(lfuncs, chunkData));
+  }
+}
+
+/** M4b Stage 1: prepare user module, lower & optimize user functions to AIR-L (parallel when large), and detect JIT/bclo usage. */
+/** @caps (!jit !io !try) */
+export function xaAirM4bStage1User(forms: unknown, capsStr: unknown, shk: unknown, pure: unknown, o2: unknown): unknown {
+  return xaAirM4bStage1UserMt(forms, capsStr, shk, pure, o2, null);
+}
+
+/** `xa-air-m4b-stage1-user` for a multi-target object build (`mt-opts` from xa-mt-opts-mk; nil = stock ELF64). */
+/** @caps (!jit !io !try) */
+export function xaAirM4bStage1UserMt(forms: unknown, capsStr: unknown, shk: unknown, pure: unknown, o2: unknown, mtOpts: unknown): unknown {
+  const cmod0 = (
+    (mtOpts === null)
+      ? xaAirPrepCmodOpts(forms, capsStr, shk, null, pure, o2, null, null, true)
+      : xaAirPrepCmodCore(
+        forms,
+        capsStr,
+        shk,
+        null,
+        pure,
+        o2,
+        null,
+        null,
+        true,
+        xaAirCliTcMode(),
+        null,
+        null,
+        mtOpts
+      )
+  );
+  const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
+  const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
+  const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
+  const sb = xaCmodSandboxP(cmod0);
+  const verifyP = (al_truthy(sb) ? sb : al_bool((!(xaCmodCaps(cmod0) === null))));
+  const parP = (al_bool((sb === null)) && (al_bool((verifyP === null)) && al_bool((nF0 >= 160n))));
+  const resPr = (
+    al_truthy(parP)
+      ? (() => {
+        const sr = xaAirLScanCmod(cmod0, topFn, null);
+        if (al_truthy(xaAirErrP(sr))) {
+          throw new Error(tail(sr));
+        } else {
+          const fnSigs = nth(0n, tail(sr));
+          const defs = nth(1n, tail(sr));
+          const pureClo = xaAirLCmodPureCloP(cmod0, true);
+          const nDefs = xaListLen(defs);
+          const nworkers = 8n;
+          const qd = al_div(nDefs, nworkers);
+          const rd = al_mod(nDefs, nworkers);
+          const tasks = xaAirSplitChunksLoop(
+            defs,
+            0n,
+            nworkers,
+            qd,
+            rd,
+            0n,
+            1000000n,
+            fnSigs,
+            topFn,
+            pureClo,
+            null,
+            null,
+            null
+          );
+          const resVec = pmapVec(xaAirM4bParVhlChunk, tasks);
+          const mpr = xaAirMergeLowerChunks(resVec, 0n, null, null);
+          const lfuncs = head(mpr);
+          const modData = tail(mpr);
+          const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0n);
+          const cmod0b = xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0);
+          const dataMap = xaAirBuildDataMapLoop(modData, new Map());
+          const lmod = xaAirMkMod("module", modData, lfuncs, ["target-independent"]);
+          return [fnLblMap, cmod0b, dataMap, lmod];
+        }
+      })()
+      : (() => {
+        const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
+        const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
+        const hfuncs0 = xaAirModFuncs(hmod);
+        const modData = xaAirModData(hmod);
+        const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
+        const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0);
+        const dataMap = xaAirBuildDataMapLoop(modData, new Map());
+        const lmod = xaAirOptCompileHmod(null, hmod);
+        return [fnLblMap, cmod0b, dataMap, lmod];
+      })()
+  );
+  const fnLblMap = nth(0n, resPr);
+  const cmod0b = nth(1n, resPr);
+  const dataMap = nth(2n, resPr);
+  const lmod = nth(3n, resPr);
+  const bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0b);
+  const usesJitP = xaAirM4bModUsesJitP(lmod, bcloRefs0);
+  return [topFn, fnLblMap, cmod0b, dataMap, lmod, usesJitP, bcloRefs0];
+}
+
+/**
+ * M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
+ * compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
+ */
+export function xaAirM4bStage2RtOpts(lmod: unknown, cmod0b: unknown, usesJitP: unknown, bcloRefs0: unknown, jitNoteP: unknown): unknown {
+  const uRefs = (
+    (al_truthy(usesJitP) || (lmod === null))
+      ? null
+      : xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null)
+  );
+  return xaAirM4bStage2RtFromRefs(uRefs, cmod0b, usesJitP, bcloRefs0, null, jitNoteP, al_bool((!al_truthy(xaCmodO2P(cmod0b)))));
+}
+
+/**
+ * True iff an M4b x86-64 binary is a JIT-capable compiler host (it links the JIT runtime and exports `xa-jit-compile`),
+ * so it carries the `M4B_X64_JIT_V01` ELF note that `alien --jit-aln` requires.
+ * Get the named export's membership without rebuilding the full ordered exports list.
+ */
+export function xaAirM4bJitNoteP(usesJitP: unknown, cmod: unknown): unknown {
+  return (
+    al_truthy(usesJitP)
+      ? (
+        al_truthy(xaSbHasP("xa-jit-compile", xaCmodXcmfuns(cmod)))
+          ? (
+            al_truthy(xaStrInListP("xa-jit-compile", xaCmodXcmfunord(cmod)))
+              ? (() => {
+                const exports = xaCmodXcmexports(cmod);
+                if ((exports === null)) {
+                  return al_bool((xaSbGetVal("xa-jit-compile", xaCmodXcmlocals(cmod)) === null));
+                } else {
+                  return xaStrInListP("xa-jit-compile", exports);
+                }
+              })()
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** M4b Stage 3: compile user AIR-L functions in parallel and append `xa_init_program`. */
+export function xaAirM4bStage3Compile(lfuncs: unknown, fnLblMap: unknown, dataMap: unknown, cmod0d: unknown, topFn: unknown, sst2: unknown): unknown {
+  const fSp = xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0d), null, null);
+  const fpr = xaAirParCompileFns(head(fSp), null, fnLblMap, dataMap, cmod0d, null, sst2);
+  const cmod1 = xaCmodUpd(head(fpr), _code, null);
+  const sst3 = tail(fpr);
+  const tpr = xaAirCompileTopIrs(tail(fSp), fnLblMap, dataMap, cmod1, null, null);
+  const ipr = xaAirM4bCompileInitProgram(head(tpr), topFn, sst3);
+  const modf = head(ipr);
+  const sstf = xaAirStreamIrs(tail(tpr), tail(ipr));
+  return cons(modf, sstf);
+}
+
+/**
+ * Compile forms into a full-featured M4b x86-64 ELF64 binary backed completely by the AIR-compiled runtime, honoring
+ * `--profile` (per-function fids; the sequential path also disables inlining), `--check-contracts`, and `--trace`.
+ * It first tries the overlapped pipeline (`xa-air-m4b-overlap-elf`). If that raises anything, the canonical sequential
+ * pipeline runs instead, outside the trap, so every error (and which error wins) is exactly the canonical one.
+ */
+/** @caps (!jit !io !try) */
+export function xaCompileAirM4bElfFullProf(forms: unknown, capsStr: unknown, shk: unknown, prof: unknown, pure: unknown, o2: unknown, contracts: unknown, traceFn: unknown): unknown {
+  const hd = xaAirPrepCmodHead(
+    forms,
+    capsStr,
+    shk,
+    prof,
+    pure,
+    o2,
+    contracts,
+    traceFn,
+    true,
+    xaAirCliTcMode(),
+    null,
+    null,
+    null
+  );
+  const mod1c = al_at(hd, 0n);
+  const mres0 = al_at(hd, 1n);
+  const r = xaTry(
+    (() => {
+      return xaAirM4bOverlapElf(mod1c, mres0, o2, prof);
+    })
+  );
+  if (al_equal(al_at(r, 0n), sym("ok"))) {
+    return al_at(r, 1n);
+  } else {
+    return xaCompileAirM4bCmodElf(xaAirPrepCmodCanonTail(mod1c, mres0, o2), prof);
+  }
+}
+
+/**
+ * Overlapped back half of `xa-compile-air-m4b-elf-full-prof`: the pure validating type check (the `-O2` declared-type
+ * precheck when it applies, else the final pass's generic checker) is deferred into the parallel codegen wave as one
+ * more task. Every path runs a pending check before returning, and deferring changes no module, so a returned ELF is
+ * byte-identical to the canonical one; on any raise the caller falls back to the canonical pipeline.
+ */
+/** @caps (!jit !try) */
+export function xaAirM4bOverlapElf(mod1c: unknown, mres0: unknown, o2: unknown, prof: unknown): unknown {
+  const chk0 = (
+    (al_truthy(o2) && al_truthy(xaO2PrecheckAppliesP(mod1c)))
+      ? [sym("o2pre"), mod1c, mres0]
+      : null
+  );
+  const tl = xaAirPrepCmodTail(mod1c, mres0, o2, al_bool((!(chk0 === null))), al_bool((chk0 === null)));
+  const chk = ((chk0 === null) ? tail(tl) : chk0);
+  return xaCompileAirM4bCmodElfChk(head(tl), prof, chk);
+}
+
+/** Test whether a lowercased symbol name is one of the four JIT/sandbox builtins requiring the full runtime. */
+export function xaAirM4bJitBiNameP(nm: unknown): unknown {
+  return (
+    al_equal(nm, "xa-jit-call") ||
+    (
+      al_equal(nm, "xa-jit-sandbox") ||
+      (al_equal(nm, "xa-jit-sandbox-stats") || al_equal(nm, "xa-jit-sandbox-isolated"))
+    )
+  );
+}
+
+/** Check whether any symbol inside an S-expression binder/pattern tree matches a JIT builtin name. */
+export function xaAirM4bSexpHasJitBiP(stk: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (symbolp(x)) {
+      if (al_truthy(xaAirM4bJitBiNameP(al_str(x)))) {
+        return true;
+      } else {
+        return xaAirM4bSexpHasJitBiP(rem);
+      }
+    } else if (pairp(x)) {
+      return xaAirM4bSexpHasJitBiP(cons(head(x), cons(tail(x), rem)));
+    } else {
+      return xaAirM4bSexpHasJitBiP(rem);
+    }
+  }
+}
+
+/** Push each element of a proper or dotted expression list onto the scan worklist `stk`. */
+export function xaAirM4bPushElems(xs: unknown, stk: unknown): unknown {
+  if (pairp(xs)) {
+    return xaAirM4bPushElems(tail(xs), cons(head(xs), stk));
+  } else {
+    return stk;
+  }
+}
+
+/** Check whether any binder LHS in a `let`/`let*`/`par-let` binding list shadows a JIT builtin name, pushing RHS expressions onto `stk`. */
+export function xaAirM4bScanLetBnds(bnds: unknown, stk: unknown): unknown {
+  if ((pairp(bnds) === null)) {
+    return cons(null, stk);
+  } else if (pairp(head(bnds))) {
+    const b = head(bnds);
+    if (al_truthy(xaAirM4bSexpHasJitBiP([head(b)]))) {
+      return cons(true, null);
+    } else {
+      return xaAirM4bScanLetBnds(tail(bnds), xaAirM4bPushElems(tail(b), stk));
+    }
+  } else {
+    return xaAirM4bScanLetBnds(tail(bnds), stk);
+  }
+}
+
+/** Check whether any `match` arm pattern shadows a JIT builtin name, pushing arm body expressions onto `stk`. */
+export function xaAirM4bScanMatchArms(arms: unknown, stk: unknown): unknown {
+  if ((pairp(arms) === null)) {
+    return cons(null, stk);
+  } else if (pairp(head(arms))) {
+    const arm = head(arms);
+    if (al_truthy(xaAirM4bSexpHasJitBiP([head(arm)]))) {
+      return cons(true, null);
+    } else {
+      return xaAirM4bScanMatchArms(tail(arms), xaAirM4bPushElems(tail(arm), stk));
+    }
+  } else {
+    return xaAirM4bScanMatchArms(tail(arms), stk);
+  }
+}
+
+/** Push test and body expressions of every `cond` clause onto `stk` without treating clauses as call forms. */
+export function xaAirM4bPushCondCls(cls: unknown, stk: unknown): unknown {
+  if ((pairp(cls) === null)) {
+    return stk;
+  } else if (pairp(head(cls))) {
+    return xaAirM4bPushCondCls(tail(cls), xaAirM4bPushElems(head(cls), stk));
+  } else {
+    return xaAirM4bPushCondCls(tail(cls), stk);
+  }
+}
+
+/** Push body expressions of every `case` clause onto `stk`, skipping quoted datum key heads. */
+export function xaAirM4bPushCaseCls(cls: unknown, stk: unknown): unknown {
+  if ((pairp(cls) === null)) {
+    return stk;
+  } else if (pairp(head(cls))) {
+    return xaAirM4bPushCaseCls(tail(cls), xaAirM4bPushElems(tail(head(cls)), stk));
+  } else {
+    return xaAirM4bPushCaseCls(tail(cls), stk);
+  }
+}
+
+/** Scan an unquoted expression worklist for unshadowed `(xa-jit-call ...)` / `(xa-jit-sandbox* ...)` calls. */
+export function xaAirM4bExprJitScan(stk: unknown, found: unknown): unknown {
+  if ((stk === null)) {
+    return found;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if ((!pairp(x))) {
+      return xaAirM4bExprJitScan(rem, found);
+    } else {
+      const hd = head(x);
+      const tl = tail(x);
+      if ((!symbolp(hd))) {
+        return xaAirM4bExprJitScan(cons(hd, xaAirM4bPushElems(tl, rem)), found);
+      } else if (al_eq(hd, sym("quote"))) {
+        return xaAirM4bExprJitScan(rem, found);
+      } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("let*")) || al_eq(hd, sym("par-let"))) && pairp(tl))) {
+        const br = xaAirM4bScanLetBnds(head(tl), xaAirM4bPushElems(tail(tl), rem));
+        if (al_truthy(head(br))) {
+          return null;
+        } else {
+          return xaAirM4bExprJitScan(tail(br), found);
+        }
+      } else if (((al_eq(hd, sym("lambda")) || al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind"))) && pairp(tl))) {
+        if (al_truthy(xaAirM4bSexpHasJitBiP([head(tl)]))) {
+          return null;
+        } else {
+          return xaAirM4bExprJitScan(xaAirM4bPushElems(tail(tl), rem), found);
+        }
+      } else if ((al_eq(hd, sym("match")) && pairp(tl))) {
+        const mr = xaAirM4bScanMatchArms(tail(tl), cons(head(tl), rem));
+        if (al_truthy(head(mr))) {
+          return null;
+        } else {
+          return xaAirM4bExprJitScan(tail(mr), found);
+        }
+      } else if (al_eq(hd, sym("cond"))) {
+        return xaAirM4bExprJitScan(xaAirM4bPushCondCls(tl, rem), found);
+      } else if ((al_eq(hd, sym("case")) && pairp(tl))) {
+        return xaAirM4bExprJitScan(xaAirM4bPushCaseCls(tail(tl), cons(head(tl), rem)), found);
+      } else {
+        const hn = al_str(hd);
+        if (al_equal(hn, "__xa_vec_lit")) {
+          return xaAirM4bExprJitScan(rem, found);
+        } else if (((!(al_equal(hn, "xa-jit-call"))) && al_truthy(xaAirM4bJitBiNameP(hn)))) {
+          return xaAirM4bExprJitScan(xaAirM4bPushElems(tl, rem), true);
+        } else {
+          return xaAirM4bExprJitScan(xaAirM4bPushElems(tl, rem), found);
+        }
+      }
+    }
+  }
+}
+
+/** Scan reachable module functions for any unshadowed call to a JIT builtin so full RT linking can overlap user codegen. */
+export function xaAirM4bDefunsJitCallP(names: unknown, funs: unknown): unknown {
+  if ((names === null)) {
+    return null;
+  } else {
+    const frec = tail(xaSbGet(head(names), funs));
+    const pnames = xaParamNamesList(nth(2n, frec), null);
+    if (((!al_truthy(xaAirM4bSexpHasJitBiP(pnames))) &&
+      al_truthy(xaAirM4bExprJitScan(nth(3n, frec), null)))) {
+      return true;
+    } else {
+      return xaAirM4bDefunsJitCallP(tail(names), funs);
+    }
+  }
+}
+
+/** Conservative zero-false-positive pre-JIT check on `cmod0`: true if a JIT host entrypoint is defined or an unshadowed JIT builtin call exists. */
+export function xaAirM4bPreJitP(cmod0: unknown): unknown {
+  const funs0 = xaCmodXcmfuns(cmod0);
+  if (((!(xaSbGet("xa-jit-compile", funs0) === null)) ||
+    (!(xaSbGet("xa-jit-compile-sandbox", funs0) === null)) ||
+    (!(xaSbGet("xa_jit_compile", funs0) === null)) ||
+    (!(xaSbGet("xa_jit_compile_sandbox", funs0) === null)))) {
+    return true;
+  } else if (((!(xaSbGet("xa-jit-call", funs0) === null)) ||
+    (!(xaSbGet("xa-jit-sandbox", funs0) === null)) ||
+    (!(xaSbGet("xa-jit-sandbox-stats", funs0) === null)) ||
+    (!(xaSbGet("xa-jit-sandbox-isolated", funs0) === null)))) {
+    return null;
+  } else if (al_truthy(xaAirM4bExprJitScan(xaCmodXcmtops(cmod0), null))) {
+    return true;
+  } else {
+    return xaAirM4bDefunsJitCallP(xaCmodXcmfunord(cmod0), funs0);
+  }
+}
+
+/** Check whether an AIR operand list contains an `imm-sym` referencing any JIT/sandbox runtime routine or closure. */
+export function xaAirM4bOpsJitP(ops: unknown): unknown {
+  if ((ops === null)) {
+    return null;
+  } else {
+    const o = head(ops);
+    if ((pairp(o) &&
+      al_eq(head(o), sym("imm-sym")) &&
+      al_truthy(xaAirM4bFullRuntimeRefP(al_str(nth(1n, o)))))) {
+      return true;
+    } else {
+      return xaAirM4bOpsJitP(tail(ops));
+    }
+  }
+}
+
+/** Check whether any instruction in a block instruction vector references a JIT runtime symbol. */
+export function xaAirM4bInstsJitP(insts: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy(xaAirM4bOpsJitP(xaAirInstArgs(al_at(insts, i))))) {
+    return true;
+  } else {
+    return xaAirM4bInstsJitP(insts, al_wrap((i + 1n)), n);
+  }
+}
+
+/** Check whether any block of a lowered AIR function references a JIT runtime symbol. */
+export function xaAirM4bBlksJitP(blks: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const b = al_at(blks, i);
+    const ins = xaAirBlkInsts(b);
+    if ((al_truthy(xaAirM4bInstsJitP(ins, 0n, al_len(ins))) ||
+      al_truthy(xaAirM4bOpsJitP(xaAirTermArgs(xaAirBlkTerm(b)))))) {
+      return true;
+    } else {
+      return xaAirM4bBlksJitP(blks, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Exact JIT-requirement check over already-lowered AIR-H functions (exits on first JIT reference). */
+export function xaAirM4bHfuncsJitP(fns: unknown): unknown {
+  if ((fns === null)) {
+    return null;
+  } else {
+    const fn = head(fns);
+    const blks = xaAirFnBlocks(fn);
+    if ((al_truthy(xaAirRtJitFnNameP(xaAirFnName(fn))) ||
+      al_truthy(xaAirM4bBlksJitP(blks, 0n, al_len(blks))))) {
+      return true;
+    } else {
+      return xaAirM4bHfuncsJitP(tail(fns));
+    }
+  }
+}
+
+/** Parallel fused worker compiling a slice of already-lowered AIR-H functions (H-opt -> H2L -> L-opt -> BE -> stream). */
+export function xaAirM4bParFusedHfuncChunk(task: unknown): unknown {
+  const baseId = nth(0n, task);
+  const chunkHfuncs = nth(1n, task);
+  const cmodw = nth(2n, task);
+  const dataKinds = nth(3n, task);
+  const fnLblMap = nth(4n, task);
+  const dataMap = nth(5n, task);
+  const topFn = nth(6n, task);
+  const wopts = nth(7n, task);
+  const initJitP = nth(0n, wopts);
+  const prof = nth(1n, wopts);
+  const m0 = xaCmodUpd(
+    cmodw,
+    _code,
+    null,
+    _cold,
+    null,
+    _id,
+    baseId,
+    _lams,
+    null,
+    _symord,
+    null,
+    _strord,
+    null,
+    _bigord,
+    null,
+    _quos,
+    null,
+    _data,
+    null
+  );
+  const bcloTbl = (al_truthy(initJitP) ? new Map() : xaAirRtBcloTable());
+  const target = xaAirRaTargetX64();
+  const pctx = ((prof === null) ? null : cons(xaCmodXcmfuns(m0), topFn));
+  const res = xaAirM4bParFusedChunkLoop(chunkHfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, m0, xaStreamNew(0n, null), null, target, initJitP, new Map(), null, new Map(), null, pctx);
+  const mf = nth(0n, res);
+  const csst = nth(1n, res);
+  const sdefs = nth(2n, res);
+  const jit0 = nth(3n, res);
+  const bseen0 = nth(4n, res);
+  const bacc0 = nth(5n, res);
+  const rtRefs = nth(6n, res);
+  const b2 = (
+    al_truthy(jit0)
+      ? cons(bseen0, bacc0)
+      : xaAirRtScanSexpBclos(xaCmodXcmdata(mf), bcloTbl, bseen0, bacc0)
+  );
+  const b3 = (al_truthy(jit0) ? b2 : xaAirRtScanSexpBclos(xaCmodXcmquos(mf), bcloTbl, head(b2), tail(b2)));
+  const bclos = (al_truthy(jit0) ? null : reverse(tail(b3)));
+  const jitF = (al_truthy(jit0) ? jit0 : xaAirM4bAnyFullRuntimeRefP(bclos));
+  const cpos0 = head(csst);
+  const cpad = xaAlign16Pad(cpos0);
+  const cpos = al_wrap((cpos0 + cpad));
+  const cacc = xaPushNops(cpad, nth(2n, csst));
+  const packed = xaParPackCacc(cacc, 0n, null, null);
+  const pchunk = [
+    cpos,
+    nth(0n, packed),
+    nth(1n, packed),
+    nth(2n, packed),
+    sdefs,
+    xaCmodXcmcold(mf),
+    xaCmodXcmsymord(mf),
+    xaCmodXcmstrord(mf),
+    xaCmodXcmbigord(mf),
+    xaCmodXcmquos(mf),
+    xaCmodXcmdata(mf)
+  ];
+  return [pchunk, jitF, bclos, (al_truthy(jitF) ? null : rtRefs)];
+}
+
+/**
+ * Single-worker full-JIT RT compiler running inside the unified `pmap-vec` wave: loads raw RT forms, pre-interns
+ * RT data, parses the template table, links all routines (with live fallback), packs bytes, and builds JIT sym candidates.
+ */
+export function xaCompRtParFullWorker(task: unknown): unknown {
+  const baseId = nth(0n, task);
+  const mod1b = nth(1n, task);
+  const rtFast = xaCompRtFullFast();
+  const rtData = nth(0n, rtFast);
+  const rtRforms = nth(1n, rtFast);
+  const rtFnLblMap = nth(3n, rtFast);
+  const m0a = xaCmodUpd(
+    mod1b,
+    _code,
+    null,
+    _cold,
+    null,
+    _id,
+    baseId,
+    _lams,
+    null,
+    _symord,
+    null,
+    _strord,
+    null,
+    _bigord,
+    null,
+    _quos,
+    null,
+    _data,
+    null
+  );
+  const m0 = xaAirPreinternDataLoop(rtData, m0a);
+  const tmpl = xaCompTmplIndex(xaAirM4bTmplTexts());
+  const starts = xaCompRtTmplStarts(rtRforms, tmpl, m0, null);
+  const res = (
+    (!(starts === null))
+      ? xaCompRtTmplChunkLoop(starts, xaCmodXcmid(m0), m0, 0n, null, null, null, null, tmpl)
+      : (() => {
+        const fullForms = xaAirRtFullMergedForms();
+        const sigs = xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs());
+        const fullLblMap = xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, new Map()));
+        const rtDm = xaBeX64BuildDataMapLoop(rtData, new Map());
+        const target = xaAirRaTargetX64();
+        return xaAirParRtLowerCompileLoop(
+          rtRforms,
+          "x86-64",
+          sigs,
+          null,
+          fullLblMap,
+          rtDm,
+          m0,
+          xaStreamNew(0n, null),
+          null,
+          target,
+          null,
+          tmpl
+        );
+      })()
+  );
+  const mf = nth(0n, res);
+  const csst = nth(1n, res);
+  const cpos0 = head(csst);
+  const cpad = xaAlign16Pad(cpos0);
+  const cpos = al_wrap((cpos0 + cpad));
+  const cacc = xaPushNops(cpad, nth(2n, csst));
+  const packed = xaParPackCacc(cacc, 0n, null, null);
+  return [
+    cpos,
+    nth(0n, packed),
+    nth(1n, packed),
+    nth(2n, packed),
+    nth(2n, res),
+    xaCmodXcmcold(mf),
+    xaCmodXcmsymord(mf),
+    xaCmodXcmstrord(mf),
+    xaCmodXcmbigord(mf),
+    xaCmodXcmquos(mf),
+    xaCmodXcmdata(mf),
+    xaAirRtJitSymsFrom(rtFnLblMap)
+  ];
+}
+
+/**
+ * Unified single-wave worker dispatching user def chunks, user AIR-H chunks, the full RT worker, and a deferred
+ * frontend type check (`tychk`, see `xa-air-run-deferred-chk`) in one `pmap-vec`.
+ */
+export function xaAirM4bUnifiedWorker(task: unknown): unknown {
+  const tag = head(task);
+  if (al_eq(tag, sym("tychk"))) {
+    return xaAirRunDeferredChk(tail(task));
+  } else if (al_eq(tag, sym("rt-full"))) {
+    return xaCompRtParFullWorker(tail(task));
+  } else if (al_eq(tag, sym("rt"))) {
+    return xaCompRtParTmplChunk(tail(task));
+  } else if (al_eq(tag, sym("hfn"))) {
+    return head(xaAirM4bParFusedHfuncChunk(tail(task)));
+  } else {
+    return head(xaAirM4bParFusedChunk(tail(task)));
+  }
+}
+
+/** Pack LPT def chunks into a list of `xa-air-m4b-par-fused-chunk` tasks (tagged with `tag` when non-nil). */
+export function xaAirM4bMkDefTasks(chunks: unknown, k: unknown, id0: unknown, cmodw: unknown, fnSigs: unknown, fnLblMap0: unknown, topFn: unknown, wopts: unknown, tag: unknown, acc: unknown): unknown {
+  if ((chunks === null)) {
+    return reverse(acc);
+  } else {
+    const raw = [
+      k,
+      (id0 + ((k + 1n) * 10000000n)),
+      ((k + 1n) * 1000000n),
+      head(chunks),
+      cmodw,
+      fnSigs,
+      fnLblMap0,
+      topFn,
+      wopts
+    ];
+    const item = ((tag === null) ? raw : cons(tag, raw));
+    return xaAirM4bMkDefTasks(tail(chunks), al_wrap((k + 1n)), id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, tag, cons(item, acc));
+  }
+}
+
+/** Pack LPT AIR-H function chunks into a list of `xa-air-m4b-par-fused-hfunc-chunk` tasks (tagged with `tag` when non-nil). */
+export function xaAirM4bMkHfnTasks(chunks: unknown, k: unknown, id0: unknown, cmodw: unknown, dataKinds: unknown, fnLblMap: unknown, dataMap: unknown, topFn: unknown, wopts: unknown, tag: unknown, acc: unknown): unknown {
+  if ((chunks === null)) {
+    return reverse(acc);
+  } else {
+    const raw = [(id0 + ((k + 1n) * 10000000n)), head(chunks), cmodw, dataKinds, fnLblMap, dataMap, topFn, wopts];
+    const item = ((tag === null) ? raw : cons(tag, raw));
+    return xaAirM4bMkHfnTasks(tail(chunks), al_wrap((k + 1n)), id0, cmodw, dataKinds, fnLblMap, dataMap, topFn, wopts, tag, cons(item, acc));
+  }
+}
+
+/**
+ * `pmap-vec` worker for a non-JIT fused wave: `(tychk . chk)` runs a deferred type check, `(rtprep . task)` the runtime
+ * preparation (`xa-air-m4b-rt-prep`), and `(hfn . task)` and `(def . task)` return the complete fused AIR-H / def chunk
+ * results.
+ */
+export function xaAirM4bChkWaveWorker(task: unknown): unknown {
+  const tag = head(task);
+  if (al_eq(tag, sym("tychk"))) {
+    return xaAirRunDeferredChk(tail(task));
+  } else if (al_eq(tag, sym("rtprep"))) {
+    return xaAirM4bRtPrep(tail(task));
+  } else if (al_eq(tag, sym("hfn"))) {
+    return xaAirM4bParFusedHfuncChunk(tail(task));
+  } else {
+    return xaAirM4bParFusedChunk(tail(task));
+  }
+}
+
+/**
+ * Runtime work a shaken static M4b compile needs from no user runtime reference, run as one more task of the fused user
+ * wave (a worker that finished its chunks takes it while the slowest chunk finishes) instead of on the critical path
+ * after the wave: the trampoline stream at the static code offset, the parsed non-PAL portable data records with their
+ * builtin closures, the builtin closures of a module's data and quotes and of AIR data, the template index and the
+ * template reachability closure of the roots every static ELF keeps (nil without complete templates). Transferring
+ * them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil cli-main-p o2-p).
+ * Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index cli-main-p compact-p).
+ */
+export function xaAirM4bRtPrep(task: unknown): unknown {
+  return xaAirM4bRtPrepIndex(task, xaCompTmplIndex(xaAirM4bTmplTexts()));
+}
+
+/** `xa-air-m4b-rt-prep` over a given template index (the template generator checks freshly built tables with it). */
+export function xaAirM4bRtPrepIndex(task: unknown, index: unknown): unknown {
+  const cmodp = nth(0n, task);
+  const md = nth(1n, task);
+  const cliMainP = nth(2n, task);
+  const bcloTbl = xaAirRtBcloTable();
+  const pal = xaAirRtPalData();
+  const compactP = al_bool((!(al_truthy(nth(3n, task)))));
+  const li = xaAirM4bTmplStandaloneLinkInfo(index, compactP);
+  return [
+    xaStreamAddIr(xaAirM4bTrampolineIrOpts(cliMainP), 4194304n, xaStreamNew(176n, null)),
+    xaAirRtStaticDataItems(xaAirRtFullDataFormsPal(pal), xaAirM4bStaticPalLabels(pal), bcloTbl, null),
+    ((cmodp === null) ? null : xaAirRtCollectBcloRefs(null, cmodp)),
+    ((md === null) ? null : reverse(tail(xaAirRtScanSexpBclos(md, bcloTbl, new Map(), null)))),
+    (
+      (li === null)
+        ? null
+        : xaAirM4bTmplReach(
+          xaAirM4bTmplErrRoots(head(li), xaRevPrepend(xaAirRtShakeCoreRoots(), xaAirM4bStaticRtRoots())),
+          new Map(),
+          nth(2n, li),
+          head(tail(li)),
+          bcloTbl,
+          index
+        )
+    ),
+    index,
+    cliMainP,
+    compactP
+  ];
+}
+
+/** The PAL-only data labels a static x86-64 ELF drops unconditionally (keeping `rt_d_ffi_*` gated by `rt_ffi_trap_msg`). */
+export function xaAirM4bStaticPalLabels(pal: unknown): unknown {
+  if (al_truthy(xaAirRtStaticTargetP("x86-64"))) {
+    return xaAirRtPalNonffiLabelSet(pal, new Map());
+  } else {
+    return new Map();
+  }
+}
+
+/** Collect `v[i..k)` into a fresh vector, walking `k` down (used to drop the deferred-check slot from wave results). */
+export function xaAirVecFromLoop(v: unknown, i: unknown, k: unknown, acc: unknown): unknown {
+  if ((k <= i)) {
+    return xaAirListToVec(acc);
+  } else {
+    return xaAirVecFromLoop(v, i, al_wrap((k - 1n)), cons(al_at(v, al_wrap((k - 1n))), acc));
+  }
+}
+
+/**
+ * Results of a fused wave `tasks` (`hfn` or `def` chunk tasks) plus the runtime preparation task `prep`
+ * ((cmodp ir-data), see `xa-air-m4b-rt-prep`) queued after the chunks. A pending deferred type check `chk` runs as the
+ * last task, so the heaviest (first) chunk still starts at once on the calling thread; any wave error sends
+ * `xa-compile-air-m4b-elf-full-prof` to its canonical fallback, so a type error still outranks every codegen trap.
+ * Returns (chunk-results . preparation).
+ */
+export function xaAirM4bPmapFused(tasks: unknown, tag: unknown, chk: unknown, prep: unknown): unknown {
+  const n = al_len(tasks);
+  const tail_2 = cons(cons(sym("rtprep"), prep), ((chk === null) ? null : [cons(sym("tychk"), chk)]));
+  const rv = pmapVec(
+    xaAirM4bChkWaveWorker,
+    xaAirListToVec(xaAirM4bTagTasksLoop(tasks, tag, al_wrap((n - 1n)), tail_2))
+  );
+  return cons(xaAirVecFromLoop(rv, 0n, n, null), al_at(rv, n));
+}
+
+/** Tag every task of `tasks[0..i]` with `tag`, preserving order. */
+export function xaAirM4bTagTasksLoop(tasks: unknown, tag: unknown, i: unknown, acc: unknown): unknown {
+  if ((i < 0n)) {
+    return acc;
+  } else {
+    return xaAirM4bTagTasksLoop(tasks, tag, al_wrap((i - 1n)), cons(cons(tag, al_at(tasks, i)), acc));
+  }
+}
+
+/**
+ * Execute User chunks, optional Top chunk, and the single full RT worker in ONE `pmap-vec` wave for full-JIT builds,
+ * hiding all RT loading, template indexing, and linking completely behind user codegen, then emit the deterministic ELF64.
+ * A pending deferred type check `chk` rides the same wave as its last task (see `xa-air-m4b-pmap-fused`).
+ */
+export function xaAirM4bFinishUnifiedJit(cmodp: unknown, topFn: unknown, userTasks: unknown, topTask: unknown, kUser: unknown, idBase: unknown, chk: unknown): unknown {
+  const hasTop = al_bool((!(topTask === null)));
+  const rtOff = (al_truthy(hasTop) ? al_wrap((kUser + 1n)) : kUser);
+  const cmodwRt = xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp));
+  const idRt = (idBase + ((rtOff + 3n) * 10000000n));
+  const rtTask = cons(sym("rt-full"), [idRt, cmodwRt]);
+  const tailTasks = (al_truthy(hasTop) ? [topTask, rtTask] : [rtTask]);
+  const allList = xaAppendFast(userTasks, tailTasks);
+  const resVec = (
+    (chk === null)
+      ? pmapVec(xaAirM4bUnifiedWorker, xaAirListToVec(allList))
+      : (() => {
+        const rv = pmapVec(xaAirM4bUnifiedWorker, xaAirListToVec(xaAppendFast(allList, [cons(sym("tychk"), chk)])));
+        return xaAirVecFromLoop(rv, 0n, al_wrap((al_len(rv) - 1n)), null);
+      })()
+  );
+  const jitNoteP = xaAirM4bJitNoteP(true, cmodp);
+  const sst0 = xaStreamNew((al_truthy(jitNoteP) ? xaElfAirJitCodeOff() : 176n), null);
+  const sst1a = xaStreamAddIr(xaAirM4bTrampolineIr(), 4194304n, sst0);
+  const sst1 = xaStreamAddIr(xaAirM4bJitCompatIr(), 4194304n, sst1a);
+  const rpos0 = head(sst1);
+  const rpad0 = xaAlign16Pad(rpos0);
+  const rpr = xaParMergeChunksRange(
+    resVec,
+    rtOff,
+    al_wrap((rtOff + 1n)),
+    cmodp,
+    4194304n,
+    al_wrap((rpos0 + rpad0)),
+    nth(1n, sst1),
+    xaPushNops(rpad0, nth(2n, sst1)),
+    xaCmodXcmcold(cmodp),
+    xaCmodXcmsyms(cmodp),
+    xaCmodXcmsymord(cmodp),
+    xaCmodXcmstrs(cmodp),
+    xaCmodXcmstrord(cmodp),
+    xaCmodXcmbigs(cmodp),
+    xaCmodXcmbigord(cmodp),
+    xaCmodXcmquos(cmodp),
+    xaCmodXcmdata(cmodp),
+    true
+  );
+  const cmod0d = head(rpr);
+  const sst2 = tail(rpr);
+  const rtJitCands = nth(11n, al_at(resVec, rtOff));
+  const bcloRefs = mapKeys(xaAirRtBcloTable());
+  const rtData0 = xaAirM4bRtDataOpts(bcloRefs, null);
+  const defLbls = xaAirM4bCollectDataLbls(rtData0, xaLblPut("xa_bss_base", true, nth(1n, sst2)));
+  const jitSyms = xaAirRtFilterDefinedSyms(rtJitCands, defLbls, null);
+  const upos0 = head(sst2);
+  const upad0 = xaAlign16Pad(upos0);
+  const fpr = xaParMergeChunksRange(
+    resVec,
+    0n,
+    kUser,
+    cmod0d,
+    4194304n,
+    al_wrap((upos0 + upad0)),
+    nth(1n, sst2),
+    xaPushNops(upad0, nth(2n, sst2)),
+    xaCmodXcmcold(cmod0d),
+    xaCmodXcmsyms(cmod0d),
+    xaCmodXcmsymord(cmod0d),
+    xaCmodXcmstrs(cmod0d),
+    xaCmodXcmstrord(cmod0d),
+    xaCmodXcmbigs(cmod0d),
+    xaCmodXcmbigord(cmod0d),
+    xaCmodXcmquos(cmod0d),
+    xaCmodXcmdata(cmod0d),
+    true
+  );
+  const topCres = (al_truthy(hasTop) ? al_at(resVec, kUser) : null);
+  const cmod1a = xaCmodUpd(head(fpr), _code, null);
+  const cmod1b = ((topCres === null) ? cmod1a : xaAirMergeChunkCmod(topCres, cmod1a));
+  const cmod1 = xaCmodUpd(cmod1b, _id, (idBase + ((rtOff + 5n) * 10000000n)));
+  const sst3 = tail(fpr);
+  const iq = xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3);
+  const ipr = head(iq);
+  const modf = head(ipr);
+  const sstf0 = tail(ipr);
+  const sstf = ((topCres === null) ? sstf0 : xaAirAppendChunkCode(topCres, 4194304n, sstf0));
+  const rtdata = xaAirM4bRtDataOpts(bcloRefs, jitSyms);
+  const udata = xaAirM4bUserDataQs(modf, tail(iq));
+  return xaDwarfFinishElf(modf, sstf, rtdata, udata, (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null));
+}
+
+/**
+ * Compile already-lowered AIR-H functions in a parallel fused pipeline (LPT chunks + single-wave RT overlap when JIT),
+ * running a pending deferred type check `chk` inside the codegen wave.
+ */
+export function xaAirM4bFinishHmodPar(cmod0: unknown, topFn: unknown, prof: unknown, hfuncs: unknown, modData: unknown, chk: unknown): unknown {
+  const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
+  const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs, fnLblMap0, 0n);
+  const cmod0b = xaAirEmitLamClos(hfuncs, fnLblMap, topFn, cmod0);
+  const dataMap = xaAirBuildDataMapLoop(modData, new Map());
+  const dataKinds = xaAirH2lBuildDataKinds(modData, new Map());
+  const cmodp = xaAirPreinternDataLoop(modData, cmod0b);
+  const fSp = xaAirSplitTopFn(hfuncs, topFn, xaCmodXcmfuns(cmodp), null, null);
+  const uHfns = head(fSp);
+  const topHfns = tail(fSp);
+  const hjit = xaAirM4bHfuncsJitP(hfuncs);
+  const cmodBclos0 = (al_truthy(hjit) ? null : xaAirRtCollectBcloRefs(null, cmodp));
+  const preJitP = (al_truthy(hjit) ? hjit : xaAirM4bAnyFullRuntimeRefP(cmodBclos0));
+  const cmodw = xaAirM4bWorkerCmod(cmodp, prof);
+  const id0 = xaCmodXcmid(cmodp);
+  const nU = xaListLen(uHfns);
+  const nchunks = xaAirChooseNchunks(nU, preJitP);
+  const uChunks = xaAirLptPartition(xaAirWeightHfnsLoop(uHfns, null), nchunks);
+  const kUser = xaListLen(uChunks);
+  const wopts = [preJitP, prof];
+  if (al_truthy(preJitP)) {
+    const uTasks = xaAirM4bMkHfnTasks(uChunks, 0n, id0, cmodw, dataKinds, fnLblMap, dataMap, topFn, wopts, sym("hfn"), null);
+    const topTask = (
+      (topHfns === null)
+        ? null
+        : cons(
+          sym("hfn"),
+          [(id0 + ((kUser + 1n) * 10000000n)), topHfns, cmodw, dataKinds, fnLblMap, dataMap, topFn, wopts]
+        )
+    );
+    return xaAirM4bFinishUnifiedJit(cmodp, topFn, uTasks, topTask, kUser, id0, chk);
+  } else {
+    const uTasks = xaAirM4bMkHfnTasks(uChunks, 0n, id0, cmodw, dataKinds, fnLblMap, dataMap, topFn, wopts, null, null);
+    const hasTop = al_bool((!(topHfns === null)));
+    const allTasks = xaAirListToVec(
+      (
+        al_truthy(hasTop)
+          ? xaAppendFast(
+            uTasks,
+            [[(id0 + ((kUser + 1n) * 10000000n)), topHfns, cmodw, dataKinds, fnLblMap, dataMap, topFn, wopts]]
+          )
+          : uTasks
+      )
+    );
+    const wave = xaAirM4bPmapFused(allTasks, sym("hfn"), chk, [null, modData, xaAirM4bMainExportP(cmodp), xaCmodO2P(cmodp)]);
+    const rawVec = head(wave);
+    const prep = tail(wave);
+    const topRaw = (al_truthy(hasTop) ? al_at(rawVec, kUser) : null);
+    const unp0 = xaAirM4bUnpackFusedLoop(rawVec, 0n, kUser, null, preJitP, new Map(), null, new Map(), null, null);
+    const unp = (
+      (topRaw === null)
+        ? unp0
+        : (() => {
+          const tUnp = xaAirM4bUnpackFusedLoop([topRaw], 0n, 1n, null, nth(1n, unp0), new Map(), null, new Map(), null, nth(4n, unp0));
+          const tj = nth(1n, tUnp);
+          const tb = (al_truthy(tj) ? null : xaAirM4bMergeBclos(nth(2n, tUnp), nth(2n, unp0)));
+          const tr = (al_truthy(tj) ? null : xaAppendFast(nth(3n, tUnp), nth(3n, unp0)));
+          return [nth(0n, unp0), tj, tb, tr, nth(4n, tUnp)];
+        })()
+    );
+    const userResVec = nth(0n, unp);
+    const topCres = ((topRaw === null) ? null : nth(0n, topRaw));
+    const jitChunks = nth(1n, unp);
+    const chunkBclos = nth(2n, unp);
+    const uRefs = nth(3n, unp);
+    const hasQuosP = nth(4n, unp);
+    const mdBclos = (al_truthy(jitChunks) ? null : al_at(prep, 3n));
+    const cmodBclos = (al_truthy(jitChunks) ? null : cmodBclos0);
+    const bcloRefs0 = (
+      al_truthy(jitChunks)
+        ? null
+        : xaAirM4bMergeBclos(chunkBclos, xaAirM4bMergeBclos(mdBclos, cmodBclos))
+    );
+    const usesJitP = (al_truthy(jitChunks) ? jitChunks : xaAirM4bAnyFullRuntimeRefP(bcloRefs0));
+    const jitNoteP = xaAirM4bJitNoteP(usesJitP, cmodp);
+    const cmodRt0 = xaCmodUpd(cmodp, _id, (id0 + ((kUser + 3n) * 10000000n)));
+    const s2 = xaAirM4bStage2RtPrep(uRefs, cmodRt0, usesJitP, bcloRefs0, hasQuosP, jitNoteP, prep, al_bool((!al_truthy(xaCmodO2P(cmodRt0)))));
+    const cmod0d = nth(0n, s2);
+    const sst2 = nth(1n, s2);
+    const bcloRefs = nth(2n, s2);
+    const jitSyms = nth(3n, s2);
+    const pos0 = head(sst2);
+    const pad0 = xaAlign16Pad(pos0);
+    const pos0a = al_wrap((pos0 + pad0));
+    const acc0a = xaPushNops(pad0, nth(2n, sst2));
+    const fpr = xaParMergeChunksOpts(
+      userResVec,
+      0n,
+      cmod0d,
+      4194304n,
+      pos0a,
+      nth(1n, sst2),
+      acc0a,
+      xaCmodXcmcold(cmod0d),
+      xaCmodXcmsyms(cmod0d),
+      xaCmodXcmsymord(cmod0d),
+      xaCmodXcmstrs(cmod0d),
+      xaCmodXcmstrord(cmod0d),
+      xaCmodXcmbigs(cmod0d),
+      xaCmodXcmbigord(cmod0d),
+      xaCmodXcmquos(cmod0d),
+      xaCmodXcmdata(cmod0d),
+      true
+    );
+    const cmod1a = xaCmodUpd(head(fpr), _code, null);
+    const cmod1 = ((topCres === null) ? cmod1a : xaAirMergeChunkCmod(topCres, cmod1a));
+    const sst3 = tail(fpr);
+    const iq = xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3);
+    const ipr = head(iq);
+    const modf = head(ipr);
+    const sstf0 = tail(ipr);
+    const sstf = ((topCres === null) ? sstf0 : xaAirAppendChunkCode(topCres, 4194304n, sstf0));
+    const bcloRefsF = (
+      al_truthy(usesJitP)
+        ? bcloRefs
+        : xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf))
+    );
+    const rtdata = xaAirM4bRtDataOpts(bcloRefsF, jitSyms);
+    const udata = xaAirM4bUserDataQs(modf, tail(iq));
+    return xaDwarfFinishElf(modf, sstf, rtdata, udata, (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null));
+  }
+}
+
+/**
+ * Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
+ * (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
+ */
+export function xaAirM4bO2InlineSinglePass(cmod: unknown, plan: unknown, chk: unknown): unknown {
+  const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod), 0n);
+  const sr = xaAirLScanCmod(cmod, topFn, null);
+  const sigs = (al_truthy(xaAirErrP(sr)) ? (() => { throw new Error(tail(sr)); })() : nth(0n, tail(sr)));
+  const defs = nth(1n, tail(sr));
+  const pureClo = xaAirLCmodPureCloP(cmod, true);
+  const hd = xaAirM4bLowerDefsPar(defs, sigs, topFn, pureClo);
+  const fns = head(hd);
+  const data = tail(hd);
+  const kinds = xaAirOptHInlineBuildDataKinds(data, new Map());
+  const cands = xaAirM4bInlineAirCandidates(fns, plan, sigs, kinds, new Map());
+  const picked = (
+    (al_len(cands) === 0n)
+      ? cons(cmod, xaAirOptHInlineM4bFns(fns, kinds))
+      : (() => {
+        const origInsts = xaAirM4bCountFnsInsts(fns, 0n);
+        const rw = xaAirM4bInlineAirFns(fns, cands, null);
+        const live = xaAirM4bInlineLiveFns(rw, cands, new Map());
+        const shaken = xaAirM4bInlineShakeFns(rw, cands, live, new Map(), null);
+        const hfuncsInl = xaAirOptHInlineM4bFns(head(shaken), kinds);
+        const inlInsts = xaAirM4bCountFnsInsts(hfuncsInl, 0n);
+        const delta = al_wrap((inlInsts - origInsts));
+        const rtEst = (al_truthy(xaAirM4bHfuncsJitP(fns)) ? 18000n : 6000n);
+        if (((delta <= 0n) || ((delta * 100n) <= al_wrap((origInsts + rtEst))))) {
+          const ord = xaAirM4bInlineKeepOrd(xaCmodXcmfunord(cmod), tail(shaken), null);
+          return cons(xaCmodUpd(cmod, _funord, ord), hfuncsInl);
+        } else {
+          return cons(cmod, xaAirOptHInlineM4bFns(fns, kinds));
+        }
+      })()
+  );
+  const finalCmod = head(picked);
+  const finalFns = tail(picked);
+  if ((xaListLen(finalFns) >= 16n)) {
+    return xaAirM4bFinishHmodPar(finalCmod, topFn, null, finalFns, data, chk);
+  } else {
+    const _c = xaAirRunDeferredChk(chk);
+    return xaAirM4bFinishHmod(finalCmod, topFn, null, null, true, xaAirMkMod("module", data, finalFns, ["target-independent"]));
+  }
+}
+
+/**
+ * Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares
+ * it with a per-request `--no-typecheck`), returning the packed ELF64; `prof` enables per-function profiler fids.
+ * Uses single-pass AIR-H inlining + parallel fused codegen at `-O2` when private inline candidates exist.
+ */
+/** @caps (!jit !try) */
+export function xaCompileAirM4bCmodElf(cmod: unknown, prof: unknown): unknown {
+  return xaCompileAirM4bCmodElfChk(cmod, prof, null);
+}
+
+/**
+ * `xa-compile-air-m4b-cmod-elf` with a pending deferred frontend type check `chk` (or `nil`), which runs as a task of
+ * the parallel codegen wave, or before codegen on the sequential paths.
+ */
+/** @caps (!jit !try) */
+export function xaCompileAirM4bCmodElfChk(cmod: unknown, prof: unknown, chk: unknown): unknown {
+  const verifyP = al_or(xaCmodSandboxP(cmod), () => al_bool((!(xaCmodCaps(cmod) === null))));
+  const enabled = (
+    al_truthy(xaCmodO2P(cmod))
+      ? (al_bool((!al_truthy(verifyP))) && al_bool((!(al_truthy(xaAirM4bNoInlineP(cmod, prof))))))
+      : null
+  );
+  const plan = (al_truthy(enabled) ? xaAirM4bInlinePlan(cmod) : new Map());
+  if ((al_len(plan) > 0n)) {
+    return xaAirM4bO2InlineSinglePass(cmod, plan, chk);
+  } else {
+    return xaCompileAirM4bCmodElfPlan(cmod, prof, chk);
+  }
+}
+
+/**
+ * Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected; a
+ * pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen.
+ */
+/** @caps (!jit !try) */
+export function xaCompileAirM4bCmodElfPlan(cmod0: unknown, prof: unknown, chk: unknown): unknown {
+  const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
+  const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
+  const sb = xaCmodSandboxP(cmod0);
+  const verifyP = (al_truthy(sb) ? sb : al_bool((!(xaCmodCaps(cmod0) === null))));
+  const noInl = xaAirM4bNoInlineP(cmod0, prof);
+  const inlineP = (
+    al_truthy(xaCmodO2P(cmod0))
+      ? (al_bool((noInl === null)) && al_bool((verifyP === null)))
+      : null
+  );
+  const parFusedP = (al_bool((sb === null)) && (al_bool((verifyP === null)) && al_bool((nF0 >= 64n))));
+  if (al_truthy(parFusedP)) {
+    const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
+    const sr = xaAirLScanCmod(cmod0, topFn, null);
+    if (al_truthy(xaAirErrP(sr))) {
+      throw new Error(tail(sr));
+    } else {
+      const fnSigs = nth(0n, tail(sr));
+      const dSp = xaAirSplitTopDefs(nth(1n, tail(sr)), topFn, null, null);
+      const defs = head(dSp);
+      const topDefs = tail(dSp);
+      const preJitP = xaAirM4bPreJitP(cmod0);
+      const cmodp = xaParPreinternLoop(xaCmodXcmtops(cmod0), xaParPreinternDefuns(xaCmodXcmfunord(cmod0), cmod0));
+      const cmodw = xaAirM4bWorkerCmod(cmodp, prof);
+      const id0 = xaCmodXcmid(cmodp);
+      const wopts = [preJitP, prof, inlineP, xaAirLCmodPureCloP(cmod0, true)];
+      const nchunks = xaAirChooseNchunks(xaListLen(defs), preJitP);
+      const uChunks = xaAirLptPartition(xaAirWeightDefsLoop(defs, null), nchunks);
+      const kUser = xaListLen(uChunks);
+      if (al_truthy(preJitP)) {
+        const uTasks = xaAirM4bMkDefTasks(uChunks, 0n, id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, sym("def"), null);
+        const topTask = (
+          (topDefs === null)
+            ? null
+            : cons(
+              sym("def"),
+              [
+                kUser,
+                (id0 + ((kUser + 1n) * 10000000n)),
+                ((kUser + 1n) * 1000000n),
+                topDefs,
+                cmodw,
+                fnSigs,
+                fnLblMap0,
+                topFn,
+                wopts
+              ]
+            )
+        );
+        return xaAirM4bFinishUnifiedJit(cmodp, topFn, uTasks, topTask, kUser, id0, chk);
+      } else {
+        const uTasks = xaAirM4bMkDefTasks(uChunks, 0n, id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, null, null);
+        const hasTop = al_bool((!(topDefs === null)));
+        const allTasks = xaAirListToVec(
+          (
+            al_truthy(hasTop)
+              ? xaAppendFast(
+                uTasks,
+                [
+                  [
+                    kUser,
+                    (id0 + ((kUser + 1n) * 10000000n)),
+                    ((kUser + 1n) * 1000000n),
+                    topDefs,
+                    cmodw,
+                    fnSigs,
+                    fnLblMap0,
+                    topFn,
+                    wopts
+                  ]
+                ]
+              )
+              : uTasks
+          )
+        );
+        const wave = xaAirM4bPmapFused(allTasks, sym("def"), chk, [cmodp, null, xaAirM4bMainExportP(cmodp), xaCmodO2P(cmodp)]);
+        const rawVec = head(wave);
+        const prep = tail(wave);
+        const topRaw = (al_truthy(hasTop) ? al_at(rawVec, kUser) : null);
+        const unp0 = xaAirM4bUnpackFusedLoop(rawVec, 0n, kUser, null, preJitP, new Map(), null, new Map(), null, null);
+        const unp = (
+          (topRaw === null)
+            ? unp0
+            : (() => {
+              const tUnp = xaAirM4bUnpackFusedLoop([topRaw], 0n, 1n, null, nth(1n, unp0), new Map(), null, new Map(), null, nth(4n, unp0));
+              const tj = nth(1n, tUnp);
+              const tb = (al_truthy(tj) ? null : xaAirM4bMergeBclos(nth(2n, tUnp), nth(2n, unp0)));
+              const tr = (al_truthy(tj) ? null : xaAppendFast(nth(3n, tUnp), nth(3n, unp0)));
+              return [nth(0n, unp0), tj, tb, tr, nth(4n, tUnp)];
+            })()
+        );
+        const userResVec = nth(0n, unp);
+        const topCres = ((topRaw === null) ? null : nth(0n, topRaw));
+        const jitChunks = nth(1n, unp);
+        const chunkBclos = nth(2n, unp);
+        const uRefs = nth(3n, unp);
+        const hasQuosP = nth(4n, unp);
+        const cmodBclos = (al_truthy(jitChunks) ? null : al_at(prep, 2n));
+        const bcloRefs0 = (al_truthy(jitChunks) ? null : xaAirM4bMergeBclos(chunkBclos, cmodBclos));
+        const usesJitP = (al_truthy(jitChunks) ? jitChunks : xaAirM4bAnyFullRuntimeRefP(bcloRefs0));
+        const jitNoteP = xaAirM4bJitNoteP(usesJitP, cmodp);
+        const cmodRt0 = xaCmodUpd(cmodp, _id, (id0 + ((kUser + 3n) * 10000000n)));
+        const s2 = xaAirM4bStage2RtPrep(uRefs, cmodRt0, usesJitP, bcloRefs0, hasQuosP, jitNoteP, prep, al_bool((!al_truthy(xaCmodO2P(cmodRt0)))));
+        const cmod0d = nth(0n, s2);
+        const sst2 = nth(1n, s2);
+        const bcloRefs = nth(2n, s2);
+        const jitSyms = nth(3n, s2);
+        const pos0 = head(sst2);
+        const pad0 = xaAlign16Pad(pos0);
+        const pos0a = al_wrap((pos0 + pad0));
+        const acc0a = xaPushNops(pad0, nth(2n, sst2));
+        const fpr = xaParMergeChunksOpts(
+          userResVec,
+          0n,
+          cmod0d,
+          4194304n,
+          pos0a,
+          nth(1n, sst2),
+          acc0a,
+          xaCmodXcmcold(cmod0d),
+          xaCmodXcmsyms(cmod0d),
+          xaCmodXcmsymord(cmod0d),
+          xaCmodXcmstrs(cmod0d),
+          xaCmodXcmstrord(cmod0d),
+          xaCmodXcmbigs(cmod0d),
+          xaCmodXcmbigord(cmod0d),
+          xaCmodXcmquos(cmod0d),
+          xaCmodXcmdata(cmod0d),
+          true
+        );
+        const cmod1a = xaCmodUpd(head(fpr), _code, null);
+        const cmod1 = ((topCres === null) ? cmod1a : xaAirMergeChunkCmod(topCres, cmod1a));
+        const sst3 = tail(fpr);
+        const iq = xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3);
+        const ipr = head(iq);
+        const modf = head(ipr);
+        const sstf0 = tail(ipr);
+        const sstf = ((topCres === null) ? sstf0 : xaAirAppendChunkCode(topCres, 4194304n, sstf0));
+        const bcloRefsF = (
+          al_truthy(usesJitP)
+            ? bcloRefs
+            : xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf))
+        );
+        const rtdata = xaAirM4bRtDataOpts(bcloRefsF, jitSyms);
+        const udata = xaAirM4bUserDataQs(modf, tail(iq));
+        return xaDwarfFinishElf(modf, sstf, rtdata, udata, (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null));
+      }
+    }
+  } else {
+    const _c = xaAirRunDeferredChk(chk);
+    const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
+    const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
+    return xaAirM4bFinishHmod(cmod0, topFn, prof, inlineP, noInl, hmod);
+  }
+}
+
+/** Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data. */
+export function xaAirM4bFinishHmod(cmod0: unknown, topFn: unknown, prof: unknown, inlineP: unknown, noInl: unknown, hmod: unknown): unknown {
+  const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
+  const hfuncs0 = xaAirModFuncs(hmod);
+  const modData = xaAirModData(hmod);
+  const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
+  const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0);
+  const dataMap = xaAirBuildDataMapLoop(modData, new Map());
+  const hfuncs1 = (
+    al_truthy(inlineP)
+      ? xaAirOptHInlineM4bFns(hfuncs0, xaAirOptHInlineBuildDataKinds(modData, new Map()))
+      : hfuncs0
+  );
+  const hmod1 = (
+    al_truthy(inlineP)
+      ? xaAirMkMod(xaAirModName(hmod), modData, hfuncs1, xaAirModAttrs(hmod))
+      : hmod
+  );
+  const lmod0 = xaAirOptCompileHmodOpts(null, hmod1, (al_truthy(inlineP) ? inlineP : noInl));
+  const lmod = (
+    (prof === null)
+      ? lmod0
+      : xaAirMkMod(
+        xaAirModName(lmod0),
+        xaAirModData(lmod0),
+        xaAirAttachProfFidsLoop(xaAirModFuncs(lmod0), xaCmodXcmfuns(cmod0b), topFn, null),
+        xaAirModAttrs(lmod0)
+      )
+  );
+  const bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0b);
+  const usesJitP = xaAirM4bModUsesJitP(lmod, bcloRefs0);
+  const jitNoteP = xaAirM4bJitNoteP(usesJitP, cmod0b);
+  const s2 = xaAirM4bStage2RtOpts(lmod, cmod0b, usesJitP, bcloRefs0, jitNoteP);
+  const cmod0d = nth(0n, s2);
+  const sst2 = nth(1n, s2);
+  const bcloRefs = nth(2n, s2);
+  const jitSyms = nth(3n, s2);
+  const ipr = xaAirM4bStage3Compile(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod0d, topFn, sst2);
+  const modf = head(ipr);
+  const sstf = tail(ipr);
+  const bcloRefsF = (
+    al_truthy(usesJitP)
+      ? bcloRefs
+      : xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf))
+  );
+  const rtdata = xaAirM4bRtDataOpts(bcloRefsF, jitSyms);
+  const udata = xaBuildUserDataPooled(modf);
+  return xaDwarfFinishElf(modf, sstf, rtdata, udata, (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null));
+}
+
+/** Default-option M4b build (no profiling, contracts, or tracing). */
+/** @caps (!jit !io !try) */
+export function xaCompileAirM4bElfFull(forms: unknown, capsStr: unknown, shk: unknown, pure: unknown, o2: unknown): unknown {
+  return xaCompileAirM4bElfFullProf(forms, capsStr, shk, null, pure, o2, null, null);
+}
+
+/** Compile forms into a packed shaken M4b AIR-runtime ELF64 binary. */
+/** @caps (!jit !io !try) */
+export function xaCompileAirM4bElfPacked(forms: unknown): unknown {
+  return xaCompileAirM4bElfFull(forms, "all", true, true, null);
+}
+
+/** Compile forms at `-O2` into a packed shaken M4b AIR-runtime ELF64 binary (the `alien -O2` build). */
+/** @caps (!jit !io !try) */
+export function xaCompileAirM4bElfO2(forms: unknown): unknown {
+  return xaCompileAirM4bElfFull(forms, "all", true, true, true);
+}
+
+/** Compile forms into a packed shaken M4b AIR-runtime ELF64 binary with runtime `requires`/`ensures` checks enabled. */
+/** @caps (!jit !io !try) */
+export function xaCompileAirM4bElfContracts(forms: unknown): unknown {
+  return xaCompileAirM4bElfFullProf(forms, "all", true, null, true, null, true, null);
+}
+
+/** `-O2` twin of `xa-compile-air-m4b-elf-contracts` (runtime contract checks on the `-O2` build). */
+/** @caps (!jit !io !try) */
+export function xaCompileAirM4bElfContractsO2(forms: unknown): unknown {
+  return xaCompileAirM4bElfFullProf(forms, "all", true, null, true, true, true, null);
+}
+
+/**
+ * Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed M4b ELF64 binary with the host actor stash ops
+ * (`__xa_recv_stash_take` / `__xa_recv_stash_put`) admitted; every other source keeps rejecting them.
+ */
+/** @caps (!jit !io !try) */
+export function xaCompileAirM4bElfEval(forms: unknown): unknown {
+  const tcMode = (al_truthy(xaCliNoTypecheckP()) ? true : (al_truthy(xaCliStrictTypesP()) ? sym("strict") : null));
+  return xaCompileAirM4bCmodElf(xaAirPrepCmodCore(forms, "all", true, null, true, null, null, null, true, tcMode, null, true, null), null);
+}
+
+/** Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary. */
+/** @caps (!jit !io !try) */
+export function xaCompileAirM4bElf(forms: unknown): unknown {
+  const packed = xaCompileAirM4bElfPacked(forms);
+  return xaChunksToHexLoop(tail(packed), null);
+}
+
+/**
+ * Portable `--compile-daemon` prefix hook (looked up by name by `rt_cli_run_comp_daemon`): M4b builds need
+ * no prebuilt runtime prefix, so the cached per-daemon prefix is nil.
+ */
+export function xaDaemonPrefix(): unknown {
+  return null;
+}
+
+/**
+ * Portable `--compile-daemon` compile hook: build one packed, shaken M4b x86-64 ELF64 per request (the
+ * prefix is unused).
+ */
+/** @caps (!jit !io !try) */
+export function xaDaemonCompile(forms: unknown, _pfx: unknown): unknown {
+  return xaCompileAirM4bElfPacked(forms);
+}
+

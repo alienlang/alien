@@ -1579,7 +1579,7 @@ def xat_phase0_init_prefix(comp):
         if ((not al_num_eq(head(res), 0)) or (ab < 0)):
             return ("probe `" + comp + " --gc-stats --call xa-qs-min-cells` failed (rc " + str(head(res)) + "): " + xat_trunc(xat_trim(nth(2, res)), 200))
         elif (ab > xat_phase0_init_prefix_budget()):
-            return ("compiler init prefix " + str(ab) + " B exceeds the " + str(xat_phase0_init_prefix_budget()) + " B budget; quoted data or symbols built at startup grew (see xa-qs-min-cells in src/xa_comp_mod.aln)")
+            return ("compiler init prefix " + str(ab) + " B exceeds the " + str(xat_phase0_init_prefix_budget()) + " B budget; quoted data or symbols built at startup grew (see xa-qs-min-cells in src/xa_comp_mod_m4b.aln)")
         else:
             return ab
 

@@ -1849,7 +1849,7 @@ function xatPhase0InitPrefix(comp) {
     if (((!(head(res) === 0n)) || (ab < 0n))) {
       return ("probe `" + comp + " --gc-stats --call xa-qs-min-cells` failed (rc " + al_str(head(res)) + "): " + xatTrunc(xatTrim(nth(2n, res)), 200n));
     } else if ((ab > xatPhase0InitPrefixBudget())) {
-      return ("compiler init prefix " + al_str(ab) + " B exceeds the " + al_str(xatPhase0InitPrefixBudget()) + " B budget; quoted data or symbols built at startup grew (see xa-qs-min-cells in src/xa_comp_mod.aln)");
+      return ("compiler init prefix " + al_str(ab) + " B exceeds the " + al_str(xatPhase0InitPrefixBudget()) + " B budget; quoted data or symbols built at startup grew (see xa-qs-min-cells in src/xa_comp_mod_m4b.aln)");
     } else {
       return ab;
     }
