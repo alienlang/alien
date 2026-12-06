@@ -3200,7 +3200,7 @@ function xaBeA64PeepFoldAddrRx(ins, ins1, rest) {
       al_truthy((
         al_truthy(xaBeA64PeepFpRxOpP(head(li)))
           ? xaBeA64PeepGprDeadInP(rest, rd, 4n)
-          : al_equal(nth(1n, ins1), rd)
+          : (al_equal(nth(1n, ins1), rd) ? true : xaBeA64PeepGprDeadInP(rest, rd, 4n))
       )))) {
       if ((sh === 0n)) {
         return [head(li), nth(1n, ins1), rn, rm, 0n];
@@ -3833,15 +3833,22 @@ function xaBeA64PeepFpdStep(ins, fpd, env, ssm) {
     case sym("v-mul"):
     case sym("v-mla"):
     case sym("v-cmeq"):
+    case sym("v-cmgt"):
     case sym("v-fadd"):
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
+    case sym("v-fcmgt"):
     case sym("v-orr"):
     case sym("v-mov"):
     case sym("v-fcvtl"):
     case sym("v-fcvtl2"):
     case sym("v-sxtl"):
+    case sym("v-rev32"):
+    case sym("v-sha256h"):
+    case sym("v-sha256h2"):
+    case sym("v-sha256su0"):
+    case sym("v-sha256su1"):
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-addv"):
@@ -4321,15 +4328,22 @@ function xaBeA64PeepFpdMayDeriveP(xs, ssm) {
       case sym("v-mul"):
       case sym("v-mla"):
       case sym("v-cmeq"):
+      case sym("v-cmgt"):
       case sym("v-fadd"):
       case sym("v-fmul"):
       case sym("v-fmla"):
       case sym("v-fcmeq"):
+      case sym("v-fcmgt"):
       case sym("v-orr"):
       case sym("v-mov"):
       case sym("v-fcvtl"):
       case sym("v-fcvtl2"):
       case sym("v-sxtl"):
+      case sym("v-rev32"):
+      case sym("v-sha256h"):
+      case sym("v-sha256h2"):
+      case sym("v-sha256su0"):
+      case sym("v-sha256su1"):
       case sym("v-ushr"):
       case sym("v-usra"):
       case sym("v-addv"):
