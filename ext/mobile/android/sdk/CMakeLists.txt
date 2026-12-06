@@ -6,6 +6,8 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 
 option(ALIEN_MOBILE_RELEASE "Exclude dev hot-reload protocol and nativeHotReload symbols" OFF)
 option(ALIEN_MOBILE_EMBED_AOT "Link a compile-time generated AOT C11 module" OFF)
+option(ALIEN_MOBILE_WAVE3_SHELL "Exclude mutable AOT vtable registry in Wave 3 shell builds" OFF)
+option(ALIEN_MOBILE_AOT_ONLY "Exclude bytecode loading and mutable AOT registry" OFF)
 set(ALIEN_MOBILE_AOT_SRC "" CACHE FILEPATH "Optional generated AOT C11 source file")
 
 set(AM_ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
@@ -41,10 +43,19 @@ if(ALIEN_MOBILE_EMBED_AOT)
     target_compile_definitions(alien_mobile_jni PRIVATE ALIEN_MOBILE_ANDROID_EMBED_AOT)
 endif()
 
+if(ALIEN_MOBILE_WAVE3_SHELL)
+    target_compile_definitions(alien_mobile_jni PRIVATE ALIEN_MOBILE_WAVE3_SHELL)
+endif()
+
+if(ALIEN_MOBILE_AOT_ONLY)
+    target_compile_definitions(alien_mobile_jni PRIVATE ALIEN_MOBILE_AOT_ONLY)
+endif()
+
 target_compile_options(alien_mobile_jni PRIVATE
     -Wall
     -Wextra
     -Werror
+    -fvisibility=hidden
 )
 
 if(ANDROID AND CMAKE_SIZEOF_VOID_P EQUAL 8)
