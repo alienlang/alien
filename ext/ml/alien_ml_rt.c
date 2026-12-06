@@ -33,6 +33,8 @@
 #include "rt_cuda_optim.h"
 #include "rt_cuda_quant.h"
 #include "rt_cuda_paged_attn.h"
+#include "rt_cuda_kv_quant.h"
+#include "rt_cuda_lora.h"
 #include "rt_cuda_sampling.h"
 #include "rt_cuda_quant_w4_turbo.h"
 #include "rt_shm.h"
@@ -861,6 +863,16 @@ static void rt_plans_free_all(RtState *st);
 
 static void pq_cleanup(void);
 
+/* Chain the existing late PTX teardown hook, after the graph and stream drain. */
+static void rt_cuda_kvq_lora_teardown(void *opaque) {
+    RtState *st = opaque;
+    st->cu.sampling_teardown = st->cu.kvq_lora_prior_teardown;
+    st->cu.kvq_lora_prior_teardown = NULL;
+    rt_cuda_kv_quant_teardown(st);
+    rt_cuda_lora_teardown(st);
+    if (st->cu.sampling_teardown) st->cu.sampling_teardown(st);
+}
+
 static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     pq_cleanup();
     rt_shm_cleanup(st);
@@ -894,6 +906,14 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     rt_dyn_emb_release_all();
     rt_kernels_cleanup(st);
     rt_bulk_cleanup(st);
+    if (!st->cu.loaded) {
+        /* An abandoned FFI context still owns host KV metadata, but no live driver calls. */
+        rt_cuda_kv_quant_teardown(st);
+        rt_cuda_lora_teardown(st);
+    } else if (st->cu.kv_quant || st->cu.lora_mod[0] || st->cu.lora_scratch_done) {
+        st->cu.kvq_lora_prior_teardown = st->cu.sampling_teardown;
+        st->cu.sampling_teardown = rt_cuda_kvq_lora_teardown;
+    }
     rt_cuda_shutdown(st);
     rt_mtl_shutdown(st);
     rt_close_vulkan(st);
@@ -4974,6 +4994,12 @@ static bool handle_line(RtState *st, int fd, char *line) {
                                                      errcode, errbuf, sizeof(errbuf));
         if (dr == 0) dr = rt_cuda_paged_attn_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
                                                           errcode, errbuf, sizeof(errbuf));
+        if (dr == 0) {
+            dr = rt_cuda_kv_quant_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
+                                               errcode, errbuf, sizeof(errbuf));
+            if (dr == 0) dr = rt_cuda_lora_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, sizeof(errbuf));
+            if (dr < 0) rt_cgraph_mark_failed(st);
+        }
         if (dr == 0) dr = rt_cuda_quant_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, sizeof(errbuf));
         if (dr == 0) dr = rt_cuda_ext_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
                                                    errcode, errbuf, sizeof(errbuf));
