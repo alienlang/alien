@@ -424,8 +424,10 @@ func runVerify(port int) {
 			v.failf("/json: body %q", r.body)
 		}
 	}
+	// Sampling is with replacement. Allow bounded retries for natural collisions.
+	const distinctDBIDs, maxDBProbes = 64, 96
 	seen := map[int]bool{}
-	for i := 0; i < 64; i++ {
+	for i := 0; i < maxDBProbes && len(seen) < distinctDBIDs; i++ {
 		r = v.get("/db")
 		if !v.expect200("/db", r, "application/json") {
 			break
@@ -441,8 +443,8 @@ func runVerify(port int) {
 			v.failf("/db: unexpected seed for id %d", w.ID)
 		}
 	}
-	if len(seen) < 32 {
-		v.failf("/db: only %d distinct ids in 64 requests (not random)", len(seen))
+	if len(seen) != distinctDBIDs {
+		v.failf("/db: only %d distinct ids after at most %d requests (want %d)", len(seen), maxDBProbes, distinctDBIDs)
 	}
 	for _, c := range []struct {
 		q    string
@@ -554,6 +556,8 @@ type sample struct {
 type series struct {
 	Samples []sample `json:"samples"`
 	Rate    float64  `json:"median_req_per_sec"`
+	MinRate float64  `json:"min_req_per_sec"`
+	MaxRate float64  `json:"max_req_per_sec"`
 	P50     float64  `json:"median_p50_us"`
 	P99     float64  `json:"median_p99_us"`
 }
@@ -568,6 +572,7 @@ func median(samples []sample, metric func(sample) float64) float64 {
 }
 
 const suiteClients, suiteRequests, suiteWarmup = 64, 500, 100
+const alienNurseryKiB = 256
 
 type arm struct {
 	name string
@@ -591,7 +596,7 @@ func serverRun(ctx context.Context, work string, a arm, use func(string) error) 
 	argv := pinned(os.Getenv("SERVER_CPUS"), a.argv)
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Env = append(os.Environ(), "GOMAXPROCS=4", "ALIEN_ACR_WORKERS=4", "ALIEN_ACR_NURSERY_KB=64", "TMPDIR="+work)
+	cmd.Env = append(os.Environ(), "GOMAXPROCS=4", "ALIEN_ACR_WORKERS=4", "ALIEN_ACR_NURSERY_KB="+strconv.Itoa(alienNurseryKiB), "TMPDIR="+work)
 	cmd.Stdout, cmd.Stderr = log, log
 	if err := cmd.Start(); err != nil {
 		return err
@@ -719,6 +724,11 @@ func runSuite(ctx context.Context, args []string) error {
 	for _, byArm := range results {
 		for _, s := range byArm {
 			s.Rate = median(s.Samples, func(v sample) float64 { return v.Rate })
+			s.MinRate, s.MaxRate = s.Samples[0].Rate, s.Samples[0].Rate
+			for _, v := range s.Samples[1:] {
+				s.MinRate = min(s.MinRate, v.Rate)
+				s.MaxRate = max(s.MaxRate, v.Rate)
+			}
 			s.P50 = median(s.Samples, func(v sample) float64 { return v.P50 })
 			s.P99 = median(s.Samples, func(v sample) float64 { return v.P99 })
 		}
@@ -744,7 +754,7 @@ func runSuite(ctx context.Context, args []string) error {
 			"logical_cpus": runtime.NumCPU(), "loadavg_start": loadStart, "loadavg_end": loadAverage(),
 			"server_cpus": os.Getenv("SERVER_CPUS"), "client_cpus": os.Getenv("CLIENT_CPUS"),
 			"workers": 4, "clients": suiteClients, "runs": runs, "world_rows": 10000, "fortune_rows": 12,
-			"alien_nursery_kib": 64, "temp_filesystem_dir": filepath.Dir(work),
+			"alien_nursery_kib": alienNurseryKiB, "temp_filesystem_dir": filepath.Dir(work),
 			"requests_per_client": suiteRequests, "warmup_per_client": suiteWarmup, "query_batch": queriesN,
 			"versions": versions, "conformance": verified,
 		}, "workloads": results,
