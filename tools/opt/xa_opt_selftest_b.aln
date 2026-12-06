@@ -1317,7 +1317,7 @@
                     "(impl (Ord i64) \"doc\" (def c4 ((x i64)) -> i64 (fx+ x 0)))\n")
                '((impl (ord) (def c1 ((x i64)) -> i64 (fx+ x 0)))
                  (impl (i64 i64) (def c2 ((x i64)) -> i64 (fx+ x 0)))
-                 (impl (ord i64 extra) (def c3 ((x i64)) -> i64 (fx+ x 0)))
+                 (impl (ord i64 extra) (def c3 ((x i64)) -> i64 x))
                  (impl (ord i64) "doc" (def c4 ((x i64)) -> i64 x))) laws))
          ;; 5. A constrained generic header is reprinted verbatim while its body is optimized
          (r5 (xao-st-check-prog "t9c-constrained-generic-body-optimized"
@@ -2033,6 +2033,7 @@
                  (print (cat "  [" (if (null bad-ver) "PASS" "FAIL") "] thread-last-verify-reject"))
                  (null bad-ver)))
              (xao-st-test-t12 laws tmp-dir)
+             (xao-st-test-t15 laws)
              (xao-st-finish-lean-chain chain certs)))
          (ms (xao-format-ms (- (sys-time-ns) t0))))
     (progn

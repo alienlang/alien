@@ -1,0 +1,199 @@
+;;; xa_verify_t15_selftest.aln -- the Wave-T15 self-test suite for alien-verify: multi-parameter traits, associated
+;;; types and constrained generics (monomorphized and kernel-checked per instance) and typed structural records
+;;; (struct-encoded, with presence, value kind and refinement facts tracked separately). Registered from
+;;; xan-run-self-test in tools/xa_verify.aln.
+
+;; Shared trait prelude: a two-parameter trait with two concrete impls in both directions.
+(def- xan-st-t15-conv () -> str
+  (cat "(trait (Convert a b) (convert ((x a)) -> b))"
+       " (impl (Convert i64 bool) (def convert ((x i64)) -> bool (> x 0)))"
+       " (impl (Convert bool i64) (def convert ((x bool)) -> i64 (if x 1 0)))"))
+
+;; Shared associated-type prelude: a parameterized impl over lists and a concrete impl, each binding Elem.
+(def- xan-st-t15-seq () -> str
+  (cat "(trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64) (seq-nil ((xs c)) -> (? Elem)))"
+       " (impl (a) (Seq (list a)) (:type Elem a) (def seq-len ((xs (list a))) -> i64 (len xs))"
+       " (def seq-nil ((xs (list a))) -> (? a) nil))"
+       " (impl (Seq i64) (:type Elem i64) (def seq-len ((xs i64)) -> i64 1) (def seq-nil ((xs i64)) -> (? i64) nil))"))
+
+;; Shared record prelude: a refined port, a closed record with required, nullable and optional keys.
+(def- xan-st-t15-cfg () -> str
+  (cat "(type Port (i64 p (and (>= p 1) (<= p 65535))))"
+       " (type Config (record (:host i64) (:port Port) (:tls (? bool)) (:timeout :opt i64)))"))
+
+;; Wave-T15 positives: every program must verify.
+(def- xan-st-t15-good ()
+  (let ((c (xan-st-t15-conv)) (s (xan-st-t15-seq)) (r (xan-st-t15-cfg)))
+    (list
+      ;; Multi-parameter traits: a return-only parameter fixed by a typed let, an argument-determined call with a
+      ;; contract proved through the instance, and a :where generic instantiated per impl tuple.
+      (cat c " (def demo () -> bool (let (((s bool) (convert 42))) s))")
+      ;; Wave-T15 and legacy Wave-T9C traits in one program (generated names never collide with __xat_).
+      (cat c " (trait (Show a) (shw ((x a)) -> i64)) (impl (Show i64) (def shw ((x i64)) -> i64 x))"
+           " (def demo ((x i64)) -> bool (if (> (shw x) 0) (convert x) nil))")
+      (cat c " (def demo ((b bool)) -> i64 (ensures (>= result 0)) (convert b))")
+      (cat c " (def (to2 a b :where (Convert a b)) ((x a)) -> b (convert x)) (def demo () -> bool (to2 5))")
+      (cat c " (def demo () -> bool (convert 7))")
+      ;; Index-mapped supertraits with a default method instantiated per impl: its inner calls resolve through
+      ;; the typed binders against the supertrait instances.
+      (cat c " (trait (Bij a b) :super ((Convert a b) (Convert b a)) (def back ((x a) (y b)) -> b (let (((z b) (convert x))) z)))"
+           " (impl (Bij i64 bool)) (def u () -> bool (back 3 t))")
+      ;; Associated types: a parameterized impl instance, a projection-typed parameter, an equality constraint.
+      (cat s " (def u ((xs (list i64))) -> i64 (ensures (>= result 0)) (seq-len xs))")
+      (cat s " (def (sum-seq c :where (Seq c) (= (Elem c) i64)) ((xs c)) -> i64 (seq-len xs))"
+           " (def u ((xs (list i64))) -> i64 (sum-seq xs))")
+      (cat s " (def (first-or c :where (Seq c)) ((xs c) (d (Elem c))) -> (Elem c) (let ((h (seq-nil xs))) (if (null h) d h)))"
+           " (def u ((xs (list i64))) -> i64 (first-or xs 0))")
+      ;; A legacy single-parameter :where is handed to the Wave-T9C pass as shorthand.
+      (cat "(trait (Sz a) (sz ((x a)) -> i64)) (impl (Sz i64) (def sz ((x i64)) -> i64 1))"
+           " (def (g a :where (Sz a)) ((x a)) -> i64 (sz x)) (def u () -> i64 (g 3))")
+      ;; Records: required reads, refinement facts at the boundary, presence-based get-or, has, put of a declared
+      ;; key, delete of an optional key, len of a closed record, and a checked literal construction.
+      (cat r " (def h ((c Config)) -> i64 (get c ':host))")
+      (cat r " (def p ((c Config)) -> i64 (ensures (>= result 1)) (get c ':port))")
+      (cat r " (def tm ((c Config)) -> i64 (get-or c ':timeout 5000))")
+      (cat r " (def tm ((c Config)) -> bool (has c ':timeout))")
+      (cat r " (def s ((c Config)) -> Config (put c ':port 443))")
+      (cat r " (def s ((c Config)) -> Config (put c ':timeout 9))")
+      (cat r " (def s ((c Config)) -> Config (del c ':timeout))")
+      (cat r " (def n ((c Config)) -> i64 (ensures (>= result 3)) (len c))")
+      (cat r " (def mk () -> Config (map ':host 1 ':port 8080 ':tls nil))"
+           " (def u () -> i64 (ensures (= result 8080)) (get (mk) ':port))")
+      ;; Merge: a right required key wins, a left-only key is kept; the result is a declared shape.
+      (cat "(type A (record (:x i64) (:y i64))) (type B (record (:y i64)))"
+           " (def m ((a A) (b B)) -> A (map-merge a b))")
+      ;; A nested record field read stays a validated record.
+      (cat "(type In (record (:z i64))) (type Out (record (:i In)))"
+           " (def z ((o Out)) -> In (get o ':i))"))))
+
+;; Wave-T15 negatives: each must be rejected, and for the expected reason (`(source . message-substring)`).
+(def- xan-st-t15-bad ()
+  (let ((c (xan-st-t15-conv)) (s (xan-st-t15-seq)) (r (xan-st-t15-cfg)))
+    (list
+      (cons (cat c " (def demo () -> any (convert 42))") "cannot determine type parameter b")
+      (cons (cat c " (def demo () -> i64 (convert \"s\"))") "do not implement trait convert")
+      (cons (cat c " (trait (Bij a b) :super ((Convert a b) (Convert b a)) (def ok ((x a) (y b)) -> bool t)) (impl (Bij i64 str))")
+            "required by the impl of bij")
+      (cons "(trait (D a b) (def dd ((x a) (y b)) -> i64 1))" "default method dd of trait d has zero checked instances")
+      ;; Adversarial-review regressions (T15-VLO red team): each previously verified or slipped through.
+      (cons (cat "(type Flags (record (:flag :opt bool))) (def ub ((f Flags)) -> i64 (requires (has f ':flag))"
+                 " (requires (null (get f ':flag))) (ensures (= result 1)) (if (null (get-or f ':flag t)) 0 1))")
+            "could not prove ensures in ub")
+      (cons "(type Cfg (record (:timeout :opt i64))) (def bad-put ((c Cfg)) -> Cfg (put c ':timeout nil))" "Type mismatch in let binding __xan_ov")
+      (cons "(type Cfg (record (:timeout :opt i64))) (def bad-lit () -> Cfg (map ':timeout nil))" "Type mismatch in let binding __xan_ov")
+      (cons (cat "(type R (record (:x i64))) (def bad-bind () -> i64 (ensures (= result 10)) (let (((r R) (map ':x 10)))"
+                 " (bind (get y) (values (lambda (m k) 999) 1) (get r ':x))))")
+            "record value passed to get")
+      (cons (cat "(trait (T a b) (def m ((x a) (y b)) -> i64 (ensures (= result 999)) 0))"
+                 " (impl (T i64 bool) (def m ((x i64) (y bool)) -> i64 (ensures (= result 999)) 999)) (def demo () -> i64 (m 1 t))")
+            "default method m of trait t has zero checked instances")
+      (cons "(type Port (i64 p (>= p 1))) (type Inner (record (:port Port))) (type Outer (record (:in Inner))) (def mk () -> Outer (map ':in (map ':port 0)))"
+            "record with refined fields nested in record field :in")
+      (cons (cat "(type I i64) (trait (C a b) (cv ((x a) (y b)) -> i64)) (impl (C i64 bool) (def cv ((x i64) (y bool)) -> i64 1))"
+                 " (impl (C I bool) (def cv ((x I) (y bool)) -> i64 2)) (def demo ((x I)) -> i64 (ensures (= result 2)) (cv x t))")
+            "names a type alias")
+      (cons (cat "(trait (T1 a b) (:type Elem) (foo ((x a) (y b)) -> i64)) (trait (T2 a b) (:type Elem) (foo ((x a) (y b)) -> i64))"
+                 " (impl (T1 i64 bool) (:type Elem i64) (def foo ((x i64) (y bool)) -> i64 1))"
+                 " (impl (T2 i64 bool) (:type Elem bool) (def foo ((x i64) (y bool)) -> i64 2)) (def demo () -> i64 (foo 1 t))")
+            "method foo is declared by traits t1 and t2")
+      (cons (cat "(trait (Show a) (shw ((x a)) -> i64)) (impl ((a Show)) (Show (list a)) (def shw ((x (list a))) -> i64 1))"
+                 " (struct Unshow (v i64)) (trait (Wrap a b) (wrp ((x a)) -> b)) (impl ((a Show)) (Wrap a i64) (def wrp ((x a)) -> i64 42))"
+                 " (def demo ((xs (list Unshow))) -> i64 (wrp xs))")
+            "do not implement trait wrap")
+      (cons "(type Cfg (record (:host i64))) (def del-missing ((c Cfg)) -> Cfg (del c ':nonexistent))" "record has no key :nonexistent to delete")
+      (cons "(trait (C a b) (f ((x a)) -> i64))" "does not mention type parameter b")
+      (cons "(trait (C a a) (f ((x a)) -> a))" "declares type parameter a twice")
+      (cons "(trait (C a :b) (f ((x a)) -> a))" "keyword :b is not a type parameter")
+      (cons "(trait (C a b) (f ((x a) (y b)) -> i64)) (impl (C i64 bool) (def f ((x i64) (y bool)) -> i64 1)) (impl (a) (C i64 a) (def f ((x i64) (y a)) -> i64 2))"
+            "overlapping impls of trait c")
+      (cons "(trait (C a b) (f ((x a) (y b)) -> i64)) (impl (a b) (C a b) (def f ((x a) (y b)) -> i64 1))" "must anchor at least one position")
+      (cons "(trait (C a b) (f ((x a) (y b)) -> i64)) (impl (a) (C (pair a a) i64) (def f ((x (pair a a)) (y i64)) -> i64 1))"
+            "occurs twice in the target")
+      (cons "(trait (C a b) (f ((x a) (y b)) -> i64)) (impl (C i64) (def f ((x i64) (y i64)) -> i64 1))" "expects 2 type arguments, got 1")
+      ;; Per-target zero-instance failure: one generic checks instances, the other has none, and the file fails.
+      (cons (cat c " (trait (D a b) (dd ((x a)) -> b)) (def (ok1 a b :where (Convert a b)) ((x a)) -> b (convert x))"
+                 " (def (zero a b :where (D a b)) ((x a)) -> b (dd x))")
+            "zero has zero checked instances")
+      (cons "(trait (Seq c) (:type Elem) (n ((xs c)) -> i64)) (impl (a) (Seq (vec a)) (:type Elem a) (def n ((xs (vec a))) -> i64 0))"
+            "has zero checked instances")
+      ;; Associated types: missing, unknown and unmodelled bindings; equality mismatch at a call; header ambiguity;
+      ;; an unentailed projection; an empty :where.
+      (cons "(trait (Seq c) (:type Elem) (n ((xs c)) -> i64)) (impl (Seq i64) (def n ((xs i64)) -> i64 0))" "does not bind associated type elem")
+      (cons "(trait (Seq c) (:type Elem) (n ((xs c)) -> i64)) (impl (Seq i64) (:type Elem bool) (:type Foo i64) (def n ((xs i64)) -> i64 0))"
+            "foo is not an associated type")
+      (cons "(trait (Seq c) (:type Elem) (n ((xs c)) -> i64)) (impl (Seq i64) (:type Elem (fn (i64) i64)) (def n ((xs i64)) -> i64 0))"
+            "Unmodelled associated type binding")
+      (cons (cat s " (def (sum-seq c :where (Seq c) (= (Elem c) i64)) ((xs c)) -> i64 (seq-len xs))"
+                 " (def u ((xs (list bool))) -> i64 (sum-seq xs))")
+            "is bool, but sum-seq requires i64")
+      (cons (cat s " (def (g c :where (Seq c)) ((e (Elem c))) -> i64 1)") "type parameter c of g is not determined")
+      (cons (cat s " (trait (Sz a) (sz ((x a)) -> i64)) (def (g c :where (Sz c)) ((xs c) (e (Elem c))) -> i64 1)")
+            "requires a (seq c) constraint")
+      (cons (cat c " (def (g a :where) ((x a)) -> i64 1)") ":where needs at least one constraint")
+      ;; Reserved space-led names.
+      (cons "(trait (| c| a) (f ((x a)) -> a))" "names may not start with a space")
+      (cons "(trait (C a) (:type | e|) (f ((x a)) -> a))" "names may not start with a space")
+      ;; Records: unknown key, deleting a required key, dynamic key, missing / extra key in a checked literal,
+      ;; duplicate and malformed fields, nested records in containers, nested Wave-T12 features, closure results,
+      ;; untyped casts at a let binder, escapes, open-record reads of undeclared keys and refinement fact dropping.
+      (cons (cat r " (def g ((c Config)) -> any (get c ':prot))") "record has no key :prot")
+      (cons (cat r " (def g ((c Config)) -> Config (del c ':host))") "cannot delete required record key :host")
+      (cons (cat r " (def g ((c Config) (k sym)) -> any (get c k))") "dynamic key")
+      (cons (cat r " (def g () -> Config (map ':host 1 ':tls nil))") "missing required key :port")
+      (cons (cat r " (def g () -> Config (map ':host 1 ':port 80 ':tls nil ':x 1))") "closed record does not accept key :x")
+      (cons "(def g ((c (record (:a i64) (:a i64)))) -> i64 1)" "duplicate record key :a")
+      (cons "(def g ((c (record (a i64)))) -> i64 1)" "record key must be a keyword symbol")
+      (cons "(def g ((c (record (:a)))) -> i64 1)" "malformed record field")
+      (cons "(def g ((c (record (:a (list (record (:b i64))))))) -> i64 1)" "nested inside a container")
+      (cons "(type Port (i64 p (> p 0))) (def g ((c (record (:a (list Port))))) -> i64 1)" "Wave-T12 type nested inside record field")
+      (cons (cat r " (def g ((f (fn () any))) -> any (get (funcall f) ':host))") "closure result")
+      (cons "(def g ((x any)) -> i64 (let (((c (record (:a i64))) x)) (get c ':a)))" "cannot cast an untyped value")
+      (cons (cat r " (def g ((c Config)) -> any (print c))") "record value passed to print")
+      (cons "(def g ((c (record (:a i64) &open))) -> any (get c ':b))" "undeclared key :b of an open record")
+      (cons "(def g ((c (record (:a i64) &open r))) -> i64 1)" "row variable")
+      (cons (cat r " (def g ((c Config)) -> i64 (ensures (>= result 1)) (get (put c ':port 0) ':port))") "could not prove")
+      (cons (cat r " (def g ((c Config)) -> Config (put c ':port 0))") "could not prove")
+      (cons (cat "(type A (record (:x i64) (:y :opt i64))) (type B (record (:y :opt bool)))"
+                 " (def m ((a A) (b B)) -> A (map-merge a b))")
+            "map-merge joins key :y at two types")
+      (cons "(type D (record (:z i64) &open)) (def g ((d D)) -> i64 (len d))" "len of an open record")
+      (cons "(def __xan_rec_x () -> i64 (let ((c 1)) c)) (def g ((c (record (:a i64)))) -> i64 1)" "Reserved verifier name"))))
+
+;; Every negative is rejected with a message containing its expected substring; returns `(cons ok count-or-detail)`.
+(def- xan-st-t15-all-bad (cases (n i64)) (!try)
+  (if (null cases)
+    (cons t n)
+    (let ((r (xan-verify-source (car (car cases)))))
+      (cond
+        ((car r) (cons nil (cat "accepted: " (car (car cases)))))
+        ((not (xan-str-contains-p (cdr r) (cdr (car cases))))
+         (cons nil (cat "wrong reason (" (cdr r) ") for: " (car (car cases)))))
+        (t (xan-st-t15-all-bad (cdr cases) (fx+ n 1)))))))
+
+;; Every positive verifies; returns `(cons ok count-or-detail)`.
+(def- xan-st-t15-all-good (srcs (n i64)) (!try)
+  (if (null srcs)
+    (cons t n)
+    (let ((r (xan-verify-source (car srcs))))
+      (if (car r) (xan-st-t15-all-good (cdr srcs) (fx+ n 1)) (cons nil (cat (cdr r) " in: " (car srcs)))))))
+
+;; Wave-T15 suite: positives verify, negatives fail for their own reason, counted proofs ran, and the equivalence
+;; checker never certifies an unsound literal-get fold.
+(def xan-st-t15-traits-records () (!io !try)
+  (let* ((gr (xan-st-t15-all-good (xan-st-t15-good) 0))
+         (br (xan-st-t15-all-bad (xan-st-t15-bad) 0))
+         (cnt (xan-verify-source (cat (xan-st-t15-cfg) " (def p ((c Config)) -> i64 (ensures (>= result 1)) (get c ':port))")))
+         (cnt2 (xan-verify-source (cat (xan-st-t15-conv) " (def demo ((b bool)) -> i64 (ensures (>= result 0)) (convert b))")))
+         (eqb (xan-verify-opt-equiv "(def f ((x any)) -> any (get (map ':a 1 ':b (car x)) ':a))" "(def f ((x any)) -> any 1)"))
+         (ok (and (car gr) (car br) (car cnt) (car cnt2) (null (car eqb)))))
+    (xan-st-report "t15-traits-records" ok
+      (cond
+        ((not (car gr)) (cat "positive suite failed: " (str (cdr gr))))
+        ((not (car br)) (cat "negative suite failed: " (str (cdr br))))
+        ((not (car cnt)) (cat "counted record positive failed: " (str (cdr cnt))))
+        ((not (car cnt2)) (cat "counted trait positive failed: " (str (cdr cnt2))))
+        ((car eqb) "an unsound literal-get fold was certified as equivalent")
+        (t (cat "positive=" (str (cdr gr)) " rejected=" (str (cdr br)) "/" (str (cdr br))
+                " record_vcs=" (str (at (cdr cnt) 3)) " record_kernel_certs=" (str (at (cdr cnt) 4))
+                " trait_vcs=" (str (at (cdr cnt2) 3)) " trait_kernel_certs=" (str (at (cdr cnt2) 4))
+                " equiv_unsound_rejected=1/1"))))))
