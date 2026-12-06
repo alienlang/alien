@@ -4,10 +4,13 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Insets;
+import android.graphics.Rect;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Looper;
 import android.util.Log;
+import android.view.DisplayCutout;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -17,6 +20,7 @@ import android.widget.FrameLayout;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
+import com.alien.mobile.AlienInsetsTracker;
 import com.alien.mobile.AlienJniBridge;
 import com.alien.mobile.AlienMobileHost;
 import com.alien.mobile.AlienViewReconciler;
@@ -26,7 +30,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Android Activity hosting the 10,000-row virtualized pulse_feed Alien-Mobile app.
@@ -46,6 +53,10 @@ public final class AlienPulseFeedActivity extends Activity {
     private static final String BENCH_LABEL = "synchronous-android-host-turn-microbench";
     private static final String EXTRA_BENCH_SCROLL = "bench_scroll";
     private static final String EXTRA_USE_AOT = "use_aot";
+    private static final Set<String> DEEP_LINK_ALLOWED_HOSTS = Collections.unmodifiableSet(
+        new HashSet<String>(Arrays.asList("alien.example.com", "pulse.example.com")));
+    private static final Set<String> DEEP_LINK_ALLOWED_ROUTES = Collections.unmodifiableSet(
+        new HashSet<String>(Arrays.asList("/", "/feed", "/settings")));
     private static final int BENCH_WARMUP = 32;
     private static final int BENCH_RUNS = 3;
     private static final int BENCH_FRAMES = 500;
@@ -62,10 +73,16 @@ public final class AlienPulseFeedActivity extends Activity {
     private int pendingHeightPx = -1;
     private int pendingSafeTopPx = 0;
     private int pendingSafeBotPx = 0;
+    private int pendingSafeLeftPx = 0;
+    private int pendingSafeRightPx = 0;
+    private int pendingImeBotPx = 0;
     private int lastWidthPx = -1;
     private int lastHeightPx = -1;
     private int lastSafeTopPx = -1;
     private int lastSafeBotPx = -1;
+    private int lastSafeLeftPx = -1;
+    private int lastSafeRightPx = -1;
+    private int lastImeBotPx = -1;
     private String modeName = "vm";
     private OnBackInvokedCallback backCallback;
     private Runnable activeBenchStep;
@@ -104,19 +121,67 @@ public final class AlienPulseFeedActivity extends Activity {
         if (insets == null) {
             return;
         }
+        int containerW = (pendingWidthPx > 0) ? pendingWidthPx
+            : (rootContainer != null ? rootContainer.getWidth() : 0);
+        int containerH = (pendingHeightPx > 0) ? pendingHeightPx
+            : (rootContainer != null ? rootContainer.getHeight() : 0);
         int topPx;
         int botPx;
+        int leftPx;
+        int rightPx;
+        int imeBotPx = 0;
         if (Build.VERSION.SDK_INT >= 30) {
-            Insets bars = insets.getInsets(
-                WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            topPx = Math.max(0, bars.top);
-            botPx = Math.max(0, bars.bottom);
+            Insets sys = insets.getInsets(WindowInsets.Type.systemBars());
+            Insets cut = insets.getInsets(WindowInsets.Type.displayCutout());
+            topPx = AlienInsetsTracker.maxMergeEdgePx(Math.max(0, sys.top), Math.max(0, cut.top));
+            botPx = AlienInsetsTracker.maxMergeEdgePx(Math.max(0, sys.bottom), Math.max(0, cut.bottom));
+            leftPx = AlienInsetsTracker.maxMergeEdgePx(Math.max(0, sys.left), Math.max(0, cut.left));
+            rightPx = AlienInsetsTracker.maxMergeEdgePx(Math.max(0, sys.right), Math.max(0, cut.right));
+            if (containerW > 0 && containerH > 0) {
+                Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                imeBotPx = AlienInsetsTracker.dockedImeBottomPxFromInsets(
+                    Math.max(0, ime.left), Math.max(0, ime.top),
+                    Math.max(0, ime.right), Math.min(containerH, Math.max(0, ime.bottom)),
+                    containerW, containerH);
+            }
         } else {
-            topPx = Math.max(0, insets.getSystemWindowInsetTop());
-            botPx = Math.max(0, insets.getSystemWindowInsetBottom());
+            DisplayCutout dc = insets.getDisplayCutout();
+            int cutTop = (dc != null) ? Math.max(0, dc.getSafeInsetTop()) : 0;
+            int cutBot = (dc != null) ? Math.max(0, dc.getSafeInsetBottom()) : 0;
+            int cutLeft = (dc != null) ? Math.max(0, dc.getSafeInsetLeft()) : 0;
+            int cutRight = (dc != null) ? Math.max(0, dc.getSafeInsetRight()) : 0;
+            topPx = AlienInsetsTracker.maxMergeEdgePx(Math.max(0, insets.getSystemWindowInsetTop()), cutTop);
+            botPx = AlienInsetsTracker.maxMergeEdgePx(Math.max(0, insets.getSystemWindowInsetBottom()), cutBot);
+            leftPx = AlienInsetsTracker.maxMergeEdgePx(Math.max(0, insets.getSystemWindowInsetLeft()), cutLeft);
+            rightPx = AlienInsetsTracker.maxMergeEdgePx(Math.max(0, insets.getSystemWindowInsetRight()), cutRight);
+            if (containerW > 0 && containerH > 0 && rootContainer != null) {
+                Rect vis = new Rect();
+                rootContainer.getWindowVisibleDisplayFrame(vis);
+                int occluded = Math.max(0, containerH - Math.max(0, vis.bottom));
+                if (occluded > botPx) {
+                    imeBotPx = AlienInsetsTracker.dockedImeBottomPxFromRect(
+                        0, containerH - occluded, containerW, containerH, containerW, containerH);
+                }
+            }
         }
         pendingSafeTopPx = topPx;
         pendingSafeBotPx = botPx;
+        pendingSafeLeftPx = leftPx;
+        pendingSafeRightPx = rightPx;
+        pendingImeBotPx = imeBotPx;
+    }
+
+    private void routeIncomingDeepLinkIntent(Intent intent) {
+        if (intent == null || host == null || host.isClosed()) return;
+        if (!Intent.ACTION_VIEW.equals(intent.getAction())) return;
+        Uri data = intent.getData();
+        if (data == null) return;
+        String rawUrl = data.toString();
+        long ingressId = host.enqueueVerifiedDeepLinkUrl(
+            rawUrl, DEEP_LINK_ALLOWED_HOSTS, DEEP_LINK_ALLOWED_ROUTES);
+        if (ingressId != 0L && host.getDeepLinkQueue().isMounted()) {
+            host.drainNextDeepLink();
+        }
     }
 
     private void scheduleViewportUpdate(boolean forceEnvInvalidate) {
@@ -147,21 +212,39 @@ public final class AlienPulseFeedActivity extends Activity {
         }
         int topPx = Math.min(pendingSafeTopPx, h);
         int botPx = Math.min(pendingSafeBotPx, Math.max(0, h - topPx));
+        int leftPx = Math.min(pendingSafeLeftPx, w);
+        int rightPx = Math.min(pendingSafeRightPx, Math.max(0, w - leftPx));
+        int imeBotPx = Math.min(pendingImeBotPx, h);
         boolean geomChanged = (w != lastWidthPx || h != lastHeightPx
-            || topPx != lastSafeTopPx || botPx != lastSafeBotPx);
+            || topPx != lastSafeTopPx || botPx != lastSafeBotPx
+            || leftPx != lastSafeLeftPx || rightPx != lastSafeRightPx
+            || imeBotPx != lastImeBotPx);
         boolean doInvalidate = pendingEnvInvalidate;
         pendingEnvInvalidate = false;
         if (!geomChanged && !doInvalidate) {
             return;
         }
-        int scale = backend.scaleQ4();
-        int vpW = backend.pxToQ4(w);
-        int vpH = backend.pxToQ4(h);
-        int safeTopQ4 = backend.pxToQ4(topPx);
-        int safeBotQ4 = backend.pxToQ4(botPx);
-        int rc = doInvalidate
-            ? host.invalidateMeasureEnv(scale, vpW, vpH, safeTopQ4, safeBotQ4)
-            : host.sendViewport(scale, vpW, vpH, safeTopQ4, safeBotQ4);
+        float dmDensity = getResources().getDisplayMetrics().density;
+        int scale = AlienInsetsTracker.computeScaleQ4FromPxPerDp(dmDensity > 0f ? dmDensity : 1.0f);
+        int vpW = AlienInsetsTracker.pxToQ4Android(w, scale);
+        int vpH = AlienInsetsTracker.pxToQ4Android(h, scale);
+        int safeTopQ4 = AlienInsetsTracker.pxToQ4Android(topPx, scale);
+        int safeBotQ4 = AlienInsetsTracker.pxToQ4Android(botPx, scale);
+        int safeLeftQ4 = AlienInsetsTracker.pxToQ4Android(leftPx, scale);
+        int safeRightQ4 = AlienInsetsTracker.pxToQ4Android(rightPx, scale);
+        int imeBotQ4 = AlienInsetsTracker.pxToQ4Android(imeBotPx, scale);
+        int rc;
+        if (host.getProfile() == AmProtocol.PROFILE_WAVE3_V1) {
+            if (doInvalidate) {
+                host.getInsetsTracker().bumpGenerationForFontChange();
+            }
+            rc = host.sendViewportAndInsets(scale, vpW, vpH, safeTopQ4, safeBotQ4,
+                safeLeftQ4, safeRightQ4, imeBotQ4);
+        } else {
+            rc = doInvalidate
+                ? host.invalidateMeasureEnv(scale, vpW, vpH, safeTopQ4, safeBotQ4)
+                : host.sendViewport(scale, vpW, vpH, safeTopQ4, safeBotQ4);
+        }
         if (rc != AmProtocol.AM_OK) {
             throw new IllegalStateException("PulseFeed viewport failed: " + rc);
         }
@@ -169,6 +252,13 @@ public final class AlienPulseFeedActivity extends Activity {
         lastHeightPx = h;
         lastSafeTopPx = topPx;
         lastSafeBotPx = botPx;
+        lastSafeLeftPx = leftPx;
+        lastSafeRightPx = rightPx;
+        lastImeBotPx = imeBotPx;
+        if (host.getProfile() == AmProtocol.PROFILE_WAVE3_V1
+                && host.getDeepLinkQueue().peekDrainable() != null) {
+            host.drainNextDeepLink();
+        }
         if (runBench && !benchExecuted) {
             benchExecuted = true;
             startScrollBenchmark();
@@ -220,6 +310,7 @@ public final class AlienPulseFeedActivity extends Activity {
             + " embeddedAot=" + hasEmbeddedAot);
 
         runBench = intent != null && intent.getBooleanExtra(EXTRA_BENCH_SCROLL, false);
+        routeIncomingDeepLinkIntent(intent);
         rootContainer.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
             @Override
             public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
@@ -257,6 +348,23 @@ public final class AlienPulseFeedActivity extends Activity {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                 OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
         }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        checkUiThread();
+        super.onNewIntent(intent);
+        setIntent(intent);
+        routeIncomingDeepLinkIntent(intent);
+    }
+
+    @Override
+    protected void onStop() {
+        checkUiThread();
+        if (backend != null) {
+            backend.cancelNavTransitionOverlay();
+        }
+        super.onStop();
     }
 
     @Override
@@ -461,7 +569,10 @@ public final class AlienPulseFeedActivity extends Activity {
             host.close();
             host = null;
         }
-        backend = null;
+        if (backend != null) {
+            backend.destroy();
+            backend = null;
+        }
         super.onDestroy();
     }
 

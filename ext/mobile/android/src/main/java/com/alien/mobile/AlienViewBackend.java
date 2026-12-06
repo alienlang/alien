@@ -38,6 +38,22 @@ public interface AlienViewBackend {
         void onDismissModal(long nodeId, long handlerId, int resultingDepth, long viewEpoch);
     }
 
+    /** Wave 3 long-press event sink installed by AlienMobileHost. */
+    interface LongPressListener {
+        void onLongPress(long nodeId, long handlerId, long viewEpoch);
+    }
+
+    /** Wave 3 directional swipe event sink installed by AlienMobileHost. */
+    interface SwipeListener {
+        void onSwipe(long nodeId, long handlerId, int direction, int dxQ4, int dyQ4,
+                     int elapsedMs, long viewEpoch);
+    }
+
+    /** Wave 3 pull-to-refresh event sink installed by AlienMobileHost for scroll containers. */
+    interface RefreshListener {
+        void onRefresh(long nodeId, long handlerId, int pullQ4, long viewEpoch);
+    }
+
     /** Entry describing one screen in OP_PRESENT_STACK. */
     final class PresentationEntry {
         public final long screenId;
@@ -70,6 +86,12 @@ public interface AlienViewBackend {
     default void setTextSubmitListener(TextSubmitListener listener) {}
     default void setToggleListener(ToggleListener listener) {}
     default void setDismissModalListener(DismissModalListener listener) {}
+    default void setLongPressListener(LongPressListener listener) {}
+    default void setSwipeListener(SwipeListener listener) {}
+    default void setRefreshListener(RefreshListener listener) {}
+
+    /** Inform backend of immutable host profile (0=LEGACY, 1=WAVE3, 2=UI_V1). */
+    default void setProfile(int profile) {}
 
     void clearAll();
     void createView(long nodeId, int viewKind);
@@ -95,6 +117,18 @@ public interface AlienViewBackend {
         }
         presentStack(ids);
     }
+
+    /** Wave 3 presentation callback supplying structural transition plan alongside entries. */
+    default void presentStackWithTransition(PresentationEntry[] entries,
+                                            AlienNavTransition.TransitionPlan transition) {
+        presentStackEntries(entries);
+    }
+
+    /** Notify backend after core commits a Pass-2 frame so async image work & a11y focus run post-commit. */
+    default void onCommitPublished(long codeEpoch, long viewEpoch, long frameSeq) {}
+
+    /** Notify backend when an uncommitted Pass-2 candidate is aborted (launches zero async jobs). */
+    default void onCandidateAborted() {}
 
     /** Update LAZY_LIST virtualized window, rebased physical surface anchor, offset, and jump watermark. */
     default void setListWindow(long nodeId, long listId, long totalItems, int itemHQ4,
