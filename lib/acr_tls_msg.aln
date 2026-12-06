@@ -8,14 +8,15 @@
     number-to-string TLSRecord TLSMeta make-tlsmeta tlsmeta-update-owed tlsmeta-cipher tlsmeta-alpn
     tlsmeta-peer-cert TLSClientCfg make-tlsclientcfg tlsclientcfg-sni tlsclientcfg-pin tlsclientcfg-ca-pem
     tlsclientcfg-require-ca tlsclientcfg-ciphers tlsclientcfg-alpn tlsclientcfg-cert-chain tlsclientcfg-key
-    tlsclientcfg-key-kind tlsclientcfg-groups tlsclientcfg-insecure tlsclientcfg-with-insecure TLSHello TLSHandshake tls-header tls-write-record tls-seq-ok tls-seq-next
+    tlsclientcfg-key-kind tlsclientcfg-groups tlsclientcfg-insecure tlsclientcfg-with-insecure TLSHello TLSHandshake tls-header tls-plain-record tls-write-record tls-seq-ok tls-seq-next
     tls-seq-zero tls-nonce tls-deadline tls-ms-left tls-record-header-ok tls-read-record tls-strip-inner
     tls-dummy-ccs tls-hs-type-ok tls-chunk-end tls-abort tls-alpn-csv-ok tls-alpn-csv tls-alpn-wire
     tls-alpn-parse tls-alpn-select tls-build-client-hello tls-build-server-hello tls-build-server-hello-psk
     tls-ext-at tls-id-offered i64-member tls-parse-client-hello tls-ch-psk-info tls-key-scheme tls-hrr-random
     tls-build-hrr tls-parse-server-hello tls-parse-server-hello-psk
     be-words tls-negotiation-self-check tls-cert-msg-self-check tls-build-ee tls-build-cert
-    tls-build-cert-request tls-build-finished tls-client-cfg tls-opt-ms tls-client-suites tls-server-suite
+    tls-build-cert-request tls-build-finished tls-ee-cache tls-ee-cache-get
+    tls-client-cfg tls-opt-ms tls-client-suites tls-server-suite
     tls-client-identity tls-cv-context tls-ee-alpn tls-parse-cert-request tls-finished-ok tls-opt-flag
     tls-empty-cert-msg tls-max-client-chain tls-max-peer-chain tls-ticket-ok tls-ph-split HttpsWorkerMsg
     TlsHttpsReaperMsg acr-https-accept-loop HttpAcc httpacc-total httpacc-want http-acc-new http-acc-bytes
@@ -67,10 +68,15 @@
   (def tls-header ((ct i64) (n i64)) -> str
     (cat (bytes-byte ct) (bytes-byte 3) (bytes-byte 3) (bytes-u16-be n)))
 
+  ;; Frame a nonempty TLSPlaintext record, or return nil if its length is out of range.
+  (def tls-plain-record ((ct i64) (body str)) -> (? str)
+    (let ((n (len body)))
+      (if (and (fx> n 0) (fx<= n 16384)) (cat (tls-header ct n) body) nil)))
+
   ;; Write a bounded nonempty TLSPlaintext record.
   (def tls-write-record ((fd i64) (ct i64) (body str)) -> (? i64) !io
-    (if (or (fx= (len body) 0) (fx> (len body) 16384)) nil
-      (acr-tcp-write fd (cat (tls-header ct (len body)) body) 10000)))
+    (let ((wire (tls-plain-record ct body)))
+      (if (null wire) nil (acr-tcp-write fd wire 10000))))
 
   ;; Leave the final sequence number unused, so a direction that reaches it fails closed instead of wrapping.
   (def tls-seq-ok ((seq Word64)) -> bool
@@ -403,7 +409,6 @@
                             (tls-kex-mode-dhe-loop modes 1 mn))))
           (cons dhe-ok (get ext 41))))))
 
-
   ;; Require the offered TLS version, one of the offered suites and groups, and valid random; when psk-offered is
   ;; true, also accept pre_shared_key (41) selecting identity 0. Returns #(suite group server-share psk-selected).
   (def tls-parse-server-hello-psk ((sh str) (offered (list i64)) (groups (list i64)) (psk-offered bool))
@@ -466,6 +471,24 @@
       (and (equal (tls-extract-leaf-cert (tls-cert-msg-fixture der "")) der)
            (null (tls-extract-leaf-cert (tls-cert-msg-fixture der (cat (bytes-u16-be 18) (bytes-u16-be 0)))))
            (null (tls-extract-cert-chain (tls-cert-msg-fixture der (cat (bytes-u16-be 5) (bytes-u16-be 0))))))))
+
+  ;; Prebuild the EncryptedExtensions message for every ALPN the server may select ("" included),
+  ;; so a handshake reuses the cached bytes instead of rebuilding the same extension per connection.
+  (def- tls-ee-cache-loop ((names (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null names) (reverse acc)
+      (tls-ee-cache-loop (cdr names) (cons (cons (car names) (tls-build-ee (car names))) acc))))
+
+  ;; Cache the no-ALPN message as well as the server's configured ALPN choices.
+  (def tls-ee-cache ((names (list str))) -> (list (pair str str))
+    (cons (cons "" (tls-build-ee "")) (tls-ee-cache-loop names nil)))
+
+  ;; Cached EncryptedExtensions for alpn, falling back to building it when the cache predates the
+  ;; selection (never happens for configs built through acr-tls-server-cfg-opts, kept defensive).
+  (def tls-ee-cache-get ((cache (list (pair str str))) (alpn str)) -> str
+    (cond
+      ((null cache) (tls-build-ee alpn))
+      ((equal (car (car cache)) alpn) (cdr (car cache)))
+      (t (tls-ee-cache-get (cdr cache) alpn))))
 
   ;; Build EncryptedExtensions carrying only the selected ALPN protocol, if any.
   (def tls-build-ee ((alpn str)) -> str

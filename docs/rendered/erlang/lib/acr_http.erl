@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 110 fns, 7 structs | 80 effectful]
+% [Alien pure view (erlang) | 111 fns, 7 structs | 80 effectful]
 % effects: spawn=7
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_send_file/4, acr_http_route/3, acr_http_route_prefix/3, acr_http_router_typed/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1, acr_http_serve_multi/4, acr_http_pool_start/2, acr_http_pool_request/8, acr_http_pool_stats/1, acr_http_pool_stop/1]).
@@ -85,9 +85,9 @@
 %% table is instantiated at !dyn and only the legacy adapter below pays for dynamic dispatch.
 %% -type legacyroute() :: route().
 
-%% Last canonical keep-alive response of a repeated request: #(status body content-type wire), where body and
-%% content-type are the exact string objects the handler returned and wire their framed bytes ("" = none).
--type wirecache() :: {integer(), string(), string(), string()}.
+%% Last canonical response on this connection: #(status body content-type wire head-p headers).
+%% The cached header map is immutable and has one canonical content-type; nil marks an unused cache.
+-type wirecache() :: {integer(), string(), string() | nil, string(), boolean(), httprespheaders() | nil}.
 
 %% Each origin has a bounded list of truly idle sockets with monotonic expiries.
 -type httppoolidle() :: #{string() => list({integer(), integer()})}.
@@ -1325,19 +1325,38 @@ serve_response(Fd, Resp, Ka, HeadP, WrTmo) ->
         end
     end.
 
-%% Placeholder cache that never matches: an empty wire marks it unused.
+%% Start each connection with no response to reuse.
 % local
 % -spec empty_wire_cache() -> wirecache().
 empty_wire_cache() ->
-    al_vec([0, "", "", ""]).
+    al_vec([0, "", nil, "", nil, nil]).
 
-%% Runs the handler for a repeated keep-alive request (every request still reaches it) and writes the response.
-%% A response with the identical status, body string and content-type objects as the cached one reuses its wire
-%% bytes: strings are immutable, so the framing is byte-identical. Returns the next cache, or nil to stop.
+%% Inspect a fresh response header map only when it is not the cached single-entry map.
+% local
+% -spec repeat_content_type(H, wirecache()) -> string() | nil.
+repeat_content_type(Headers0, Cache) ->
+    Headers = case (0 =:= 1) of
+        true -> headers;
+        false -> Headers0
+    end,
+    case ((not al_null(al_at(Cache, 5))) andalso (Headers =:= al_at(Cache, 5))) of
+        true -> al_at(Cache, 2);
+        false -> case (is_map(Headers) andalso (al_len(Headers) =:= 1)) of
+            true -> Ct = maps:get("content-type", Headers, nil),
+            case is_list(Ct) of
+                true -> Ct;
+                false -> nil
+            end;
+            false -> nil
+        end
+    end.
+
+%% Always run the handler. Only reuse response framing when status, body and content-type objects
+%% match and both requests agree on HEAD. Returns the next cache, or nil to stop.
 % local
 % !caps: (!io !actors !e)
-% -spec serve_repeat_request(integer(), fun((httpreq()) -> #{atom() => V}), httpreq(), boolean(), integer(), wirecache()) -> wirecache() | nil.
-serve_repeat_request(Fd, Handler, Req, HeadP, WrTmo, Cache) ->
+% -spec serve_keep_alive(integer(), fun((httpreq()) -> #{atom() => V}), httpreq(), boolean(), integer(), wirecache()) -> wirecache() | nil.
+serve_keep_alive(Fd, Handler, Req, HeadP, WrTmo, Cache) ->
     Resp = Handler(Req),
     case ((not is_map(Resp)) orelse
         (maps:is_key(':streamed', Resp) andalso (not al_null(maps:get(':streamed', Resp, nil))))) of
@@ -1355,13 +1374,9 @@ serve_repeat_request(Fd, Handler, Req, HeadP, WrTmo, Cache) ->
                 true -> al_int(S0);
                 false -> 200
             end,
-            H0 = case maps:is_key(':headers', Resp) of
+            Hdrs0 = case maps:is_key(':headers', Resp) of
                 true -> maps:get(':headers', Resp, nil);
                 false -> nil
-            end,
-            Hdrs = case is_map(H0) of
-                true -> coerce_resp_hdrs(H0);
-                false -> #{}
             end,
             B0 = case maps:is_key(':body', Resp) of
                 true -> maps:get(':body', Resp, nil);
@@ -1371,14 +1386,12 @@ serve_repeat_request(Fd, Handler, Req, HeadP, WrTmo, Cache) ->
                 true -> B0;
                 false -> ""
             end,
-            Ct = case (al_len(Hdrs) =:= 1) of
-                true -> maps:get("content-type", Hdrs, nil);
-                false -> nil
-            end,
-            case ((al_len(al_at(Cache, 3)) > 0) andalso
+            Ct = repeat_content_type(Hdrs0, Cache),
+            case ((not (Ct =:= nil orelse Ct =:= [])) andalso
                 (Status =:= al_at(Cache, 0)) andalso
                 (Body0 =:= al_at(Cache, 1)) andalso
-                (Ct =:= al_at(Cache, 2))) of
+                (Ct =:= al_at(Cache, 2)) andalso
+                (HeadP =:= al_at(Cache, 4))) of
                 true ->
                     case al_truthy(write_http_wire(Fd, al_at(Cache, 3), WrTmo)) of
                         true -> Cache;
@@ -1419,7 +1432,12 @@ serve_repeat_request(Fd, Handler, Req, HeadP, WrTmo, Cache) ->
                                     end,
                                     Body0,
                                     Ct,
-                                    Wire
+                                    Wire,
+                                    HeadP,
+                                    case is_map(Hdrs0) of
+                                        true -> coerce_resp_hdrs(Hdrs0);
+                                        false -> nil
+                                    end
                                 ]);
                             false -> nil
                         end;
@@ -1431,8 +1449,8 @@ serve_repeat_request(Fd, Handler, Req, HeadP, WrTmo, Cache) ->
             end
     end.
 
-%% Byte-identical, standalone GET/HEAD heads need no reparsing. On a miss the entire read falls
-%% back to the cursor loop, including pipelined requests and partial headers, without discarding bytes.
+%% Only byte-identical, standalone GET/HEAD heads reuse a parse. A miss passes the complete read to
+%% the strict parser, including partial heads and pipeline suffixes. The response cache is independent.
 % local
 % !caps: (!io !actors !e)
 % -spec conn_serve_repeated(integer(), fun((httpreq()) -> #{atom() => V}), httpcfg(), integer(), string(), httpreq(), boolean(), integer(), integer(), integer(), wirecache()) -> atom().
@@ -1443,7 +1461,7 @@ conn_serve_repeated(Fd, Handler, Cfg, RemReqs, Wire, Req, HeadP, Want, RdTmo, Wr
         false -> case (al_len(Chunk) =:= 0) of
             true -> eof;
             false -> case ((RemReqs > 1) andalso (Chunk =:= Wire)) of
-                true -> Next = serve_repeat_request(Fd, Handler, Req, HeadP, WrTmo, Cache),
+                true -> Next = serve_keep_alive(Fd, Handler, Req, HeadP, WrTmo, Cache),
                 case (Next =:= nil orelse Next =:= []) of
                     true -> done;
                     false ->
@@ -1461,7 +1479,7 @@ conn_serve_repeated(Fd, Handler, Cfg, RemReqs, Wire, Req, HeadP, Want, RdTmo, Wr
                             Next
                         )
                 end;
-                false -> conn_serve_loop(Fd, Chunk, 0, Handler, Cfg, RemReqs)
+                false -> conn_serve_loop(Fd, Chunk, 0, Handler, Cfg, RemReqs, Cache)
             end
         end
     end.
@@ -1469,8 +1487,8 @@ conn_serve_repeated(Fd, Handler, Cfg, RemReqs, Wire, Req, HeadP, Want, RdTmo, Wr
 %% Serves sequential requests, retaining an unread pipeline suffix via its cursor.
 % local
 % !caps: (!io !actors !e)
-% -spec conn_serve_loop(integer(), string(), integer(), fun((httpreq()) -> #{atom() => V}), httpcfg(), integer()) -> atom().
-conn_serve_loop(Fd, Buf, Start, Handler, Cfg, RemReqs) ->
+% -spec conn_serve_loop(integer(), string(), integer(), fun((httpreq()) -> #{atom() => V}), httpcfg(), integer(), wirecache()) -> atom().
+conn_serve_loop(Fd, Buf, Start, Handler, Cfg, RemReqs, Cache) ->
     case (RemReqs =< 0) of
         true -> 'max-requests';
         false ->
@@ -1502,28 +1520,35 @@ conn_serve_loop(Fd, Buf, Start, Handler, Cfg, RemReqs) ->
                     end,
                     WrTmo_1 = maps:get(':write-timeout-ms', Cfg, nil),
                     HeadP = (maps:get(':method', Req, nil) =:= "HEAD"),
-                    case (not al_truthy(serve_tcp_request(Fd, Handler, Req, Ka, HeadP, WrTmo_1))) of
-                        true -> done;
-                        false -> case al_truthy(al_at(Rr, 5)) of
-                            true -> Lim = al_wrap((maps:get(':max-header-bytes', Cfg, nil) + 4)),
-                            conn_serve_repeated(
-                                Fd,
-                                Handler,
-                                Cfg,
-                                al_wrap((RemReqs - 1)),
-                                NextBuf,
-                                Req,
-                                HeadP,
-                                case (Lim < 4096) of
-                                    true -> Lim;
-                                    false -> 4096
-                                end,
-                                maps:get(':read-timeout-ms', Cfg, nil),
-                                WrTmo_1,
-                                empty_wire_cache()
-                            );
-                            false -> conn_serve_loop(Fd, NextBuf, NextStart, Handler, Cfg, al_wrap((RemReqs - 1)))
-                        end
+                    case (not al_truthy(Ka)) of
+                        true ->
+                            serve_tcp_request(Fd, Handler, Req, nil, HeadP, WrTmo_1),
+                            done;
+                        false ->
+                            Next = serve_keep_alive(Fd, Handler, Req, HeadP, WrTmo_1, Cache),
+                            case (Next =:= nil orelse Next =:= []) of
+                                true -> done;
+                                false -> case al_truthy(al_at(Rr, 5)) of
+                                    true -> Lim = al_wrap((maps:get(':max-header-bytes', Cfg, nil) + 4)),
+                                    conn_serve_repeated(
+                                        Fd,
+                                        Handler,
+                                        Cfg,
+                                        al_wrap((RemReqs - 1)),
+                                        NextBuf,
+                                        Req,
+                                        HeadP,
+                                        case (Lim < 4096) of
+                                            true -> Lim;
+                                            false -> 4096
+                                        end,
+                                        maps:get(':read-timeout-ms', Cfg, nil),
+                                        WrTmo_1,
+                                        Next
+                                    );
+                                    false -> conn_serve_loop(Fd, NextBuf, NextStart, Handler, Cfg, al_wrap((RemReqs - 1)), Next)
+                                end
+                            end
                     end
             end
     end.
@@ -1572,7 +1597,15 @@ linger_drain_loop(Fd, DeadlineNs) ->
 % -spec conn_actor(integer(), fun((httpreq()) -> #{atom() => V}), httpcfg(), pid()) -> atom().
 conn_actor(Fd, Handler, Cfg, Reaper) ->
     begin
-        Tag = conn_serve_loop(Fd, "", 0, Handler, Cfg, maps:get(':max-keep-alive-requests', Cfg, nil)),
+        Tag = conn_serve_loop(
+            Fd,
+            "",
+            0,
+            Handler,
+            Cfg,
+            maps:get(':max-keep-alive-requests', Cfg, nil),
+            empty_wire_cache()
+        ),
         case ((Tag =:= eof) orelse (Tag =:= 'eof-partial')) of
             true -> nil;
             false -> linger_drain(Fd, 0)

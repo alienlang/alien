@@ -42,57 +42,11 @@
 ows_byte_p(B) ->
     ((B =:= 32) orelse (B =:= 9) orelse (B =:= 13) orelse (B =:= 10)).
 
-%% Scans forward from i to find the first uppercase ASCII letter 'A'..'Z', or returns n.
-% local
-% -spec find_upper_loop(string(), integer(), integer()) -> integer().
-find_upper_loop(S, I, N) ->
-    case (I >= N) of
-        true -> N;
-        false -> case al_truthy(begin
-            B = al_at(S, I),
-            ((B >= 65) andalso (B =< 90))
-        end) of
-            true -> I;
-            false -> find_upper_loop(S, al_wrap((I + 1)), N)
-        end
-    end.
-
-%% Builds lowercased byte chunks for s[i..n), copying unchanged runs as slices.
-% local
-% -spec lower_chunks_loop(string(), integer(), integer(), list(string())) -> string().
-lower_chunks_loop(S, I, N, Acc) ->
-    case (I >= N) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false ->
-            U = find_upper_loop(S, I, N),
-            case (U >= N) of
-                true ->
-                    bytes_concat(
-                        lists:reverse(case (N > I) of
-                            true -> al_cons(al_sub(S, I, N), Acc);
-                            false -> Acc
-                        end)
-                    );
-                false ->
-                    Acc1 = case (U > I) of
-                        true -> al_cons(al_sub(S, I, U), Acc);
-                        false -> Acc
-                    end,
-                    Lb = bytes_byte(al_wrap((al_at(S, U) + 32))),
-                    lower_chunks_loop(S, al_wrap((U + 1)), N, al_cons(Lb, Acc1))
-            end
-    end.
-
-%% Converts ASCII uppercase letters in s to lowercase, returning s zero-copy if already lowercase.
+%% Lowercase field bytes without building and concatenating intermediate lists of chunks.
 % local
 % -spec ascii_lower(string()) -> string().
 ascii_lower(S) ->
-    N = al_len(S),
-    U = find_upper_loop(S, 0, N),
-    case (U >= N) of
-        true -> S;
-        false -> lower_chunks_loop(S, 0, N, nil)
-    end.
+    bytes_ascii_downcase(S).
 
 %% Advances index i past leading HTTP optional whitespace.
 % local
@@ -379,59 +333,46 @@ eq_ci_slice_p(Raw, Lo, Hi, Target) ->
         false -> nil
     end.
 
-%% Canonicalizes common HTTP header names from raw[lo..hi) without allocating lowercase copies.
+%% Recognizes common field-name tokens in place, avoiding a token scan or a lowercase copy.
 % local
-% -spec intern_header_name(string(), integer(), integer()) -> string().
-intern_header_name(Raw, Lo, Hi) ->
-    N = al_wrap((Hi - Lo)),
-    case (N =:= 4) of
-        true -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "host")) of
+% -spec common_header_name(string(), integer(), integer()) -> string() | nil.
+common_header_name(Raw, Lo, Hi) ->
+    case al_wrap((Hi - Lo)) of
+        4 -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "host")) of
             true -> "host";
-            false -> ascii_lower(al_sub(Raw, Lo, Hi))
+            false -> nil
         end;
-        false -> case (N =:= 6) of
-            true -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "accept")) of
-                true -> "accept";
-                false -> ascii_lower(al_sub(Raw, Lo, Hi))
-            end;
-            false -> case (N =:= 10) of
-                true -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "connection")) of
-                    true -> "connection";
-                    false -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "user-agent")) of
-                        true -> "user-agent";
-                        false -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "set-cookie")) of
-                            true -> "set-cookie";
-                            false -> ascii_lower(al_sub(Raw, Lo, Hi))
-                        end
-                    end
-                end;
-                false -> case (N =:= 12) of
-                    true -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "content-type")) of
-                        true -> "content-type";
-                        false -> ascii_lower(al_sub(Raw, Lo, Hi))
-                    end;
-                    false -> case (N =:= 14) of
-                        true -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "content-length")) of
-                            true -> "content-length";
-                            false -> ascii_lower(al_sub(Raw, Lo, Hi))
-                        end;
-                        false -> case (N =:= 15) of
-                            true -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "accept-encoding")) of
-                                true -> "accept-encoding";
-                                false -> ascii_lower(al_sub(Raw, Lo, Hi))
-                            end;
-                            false -> case (N =:= 17) of
-                                true -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "transfer-encoding")) of
-                                    true -> "transfer-encoding";
-                                    false -> ascii_lower(al_sub(Raw, Lo, Hi))
-                                end;
-                                false -> ascii_lower(al_sub(Raw, Lo, Hi))
-                            end
-                        end
-                    end
+        6 -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "accept")) of
+            true -> "accept";
+            false -> nil
+        end;
+        10 -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "user-agent")) of
+            true -> "user-agent";
+            false -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "connection")) of
+                true -> "connection";
+                false -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "set-cookie")) of
+                    true -> "set-cookie";
+                    false -> nil
                 end
             end
-        end
+        end;
+        12 -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "content-type")) of
+            true -> "content-type";
+            false -> nil
+        end;
+        14 -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "content-length")) of
+            true -> "content-length";
+            false -> nil
+        end;
+        15 -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "accept-encoding")) of
+            true -> "accept-encoding";
+            false -> nil
+        end;
+        17 -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "transfer-encoding")) of
+            true -> "transfer-encoding";
+            false -> nil
+        end;
+        _ -> nil
     end.
 
 %% Returns t if byte b is an RFC 9110 tchar (field-name and method token constituent).
@@ -474,6 +415,19 @@ token_loop(S, I, N) ->
 % -spec token_range_p(string(), integer(), integer()) -> boolean().
 token_range_p(S, Lo, Hi) ->
     case (Lo < Hi) of true -> token_loop(S, Lo, Hi); false -> nil end.
+
+%% Validate unknown field names before normalizing; a known name already proves token syntax.
+% local
+% -spec parse_header_name(string(), integer(), integer()) -> string() | nil.
+parse_header_name(Raw, Lo, Hi) ->
+    Known = common_header_name(Raw, Lo, Hi),
+    case al_truthy(Known) of
+        true -> Known;
+        false -> case al_truthy(token_range_p(Raw, Lo, Hi)) of
+            true -> ascii_lower(al_sub(Raw, Lo, Hi));
+            false -> nil
+        end
+    end.
 
 %% Returns t if s[i..n) has no byte that could split a request line (SP, HTAB, CTL, or DEL).
 % local
@@ -571,67 +525,65 @@ merge_dups_loop(Acc, Dups, Keys) ->
     end.
 
 %% Parses header lines from raw[pos..n) into a map keyed by interned lowercase names, joining repeated
-%% fields as merge-dups-loop does (repeats are buffered newest-first in dups so joining stays linear).
-%% Enforces strict RFC 9112 5.1 syntax for both requests and responses (rejecting obs-fold, missing colons,
-%% non-token names including whitespace before ':', and CTL bytes in values); reject-dup-host additionally
-%% rejects duplicate Host fields on requests.
+%% fields as merge-dups-loop does. Allocate the duplicate buffer only when a field repeats.
+%% The first CR must be followed by LF within the range; token and value checks reject bare LF and
+%% obs-fold. The final field line ends at n because the caller has already found the head delimiter.
 % local
-% -spec parse_headers_loop(string(), integer(), integer(), httpheaders(), #{string() => list(string())}, integer(), boolean()) -> httpheaders() | nil.
-parse_headers_loop(Raw, Pos, N, Acc, Dups, Ndups, RejectDupHost) ->
+% -spec parse_headers_loop(string(), integer(), integer(), httpheaders(), #{string() => list(string())} | nil, boolean()) -> httpheaders() | nil.
+parse_headers_loop(Raw, Pos, N, Acc, Dups, RejectDupHost) ->
     case (Pos >= N) of
         true ->
-            case (Ndups =:= 0) of
+            case (Dups =:= nil orelse Dups =:= []) of
                 true -> Acc;
                 false -> merge_dups_loop(Acc, Dups, maps:keys(Dups))
             end;
         false ->
-            Crlf = string_find(Raw, "\r\n", Pos),
-            Eol = case (Crlf >= 0) of
-                true -> Crlf;
+            Cr = bytes_find_byte(Raw, Pos, 13),
+            Eol = case ((Cr >= 0) andalso (Cr < N)) of
+                true -> Cr;
                 false -> N
             end,
-            NextPos = case (Crlf >= 0) of
-                true -> al_wrap((Crlf + 2));
-                false -> N
-            end,
-            case (Eol =:= Pos) of
-                true -> parse_headers_loop(Raw, NextPos, N, Acc, Dups, Ndups, RejectDupHost);
-                false ->
-                    Colon = bytes_find_byte(Raw, Pos, 58),
-                    case ((Colon < 0) orelse
-                        (Colon >= Eol) orelse
-                        (not al_truthy(token_range_p(Raw, Pos, Colon))) orelse
+            NextPos = al_wrap((Eol + 2)),
+            case ((Eol < N) andalso
+                ((al_wrap((Eol + 1)) >= N) orelse (not (al_at(Raw, al_wrap((Eol + 1))) =:= 10)))) of
+                true -> nil;
+                false -> case (Eol =:= Pos) of
+                    true -> parse_headers_loop(Raw, NextPos, N, Acc, Dups, RejectDupHost);
+                    false -> Colon = bytes_find_byte(Raw, Pos, 58),
+                    K = case ((Colon > Pos) andalso (Colon < Eol)) of
+                        true -> parse_header_name(Raw, Pos, Colon);
+                        false -> nil
+                    end,
+                    case ((K =:= nil orelse K =:= []) orelse
                         (not al_truthy(no_ctl_loop(Raw, al_wrap((Colon + 1)), Eol)))) of
                         true -> nil;
                         false ->
-                            K = intern_header_name(Raw, Pos, Colon),
                             Vlo = trim_left_idx(Raw, al_wrap((Colon + 1)), Eol),
                             Vhi = trim_right_idx(Raw, Vlo, Eol),
                             V = case (Vlo < Vhi) of
                                 true -> al_sub(Raw, Vlo, Vhi);
                                 false -> ""
                             end,
-                            case maps:is_key(K, Acc) of
-                                true ->
-                                    case (al_truthy(RejectDupHost) andalso (K =:= "host")) of
-                                        true -> nil;
-                                        false ->
-                                            parse_headers_loop(
-                                                Raw,
-                                                NextPos,
-                                                N,
-                                                Acc,
-                                                al_put(Dups, K, al_cons(V, case maps:is_key(K, Dups) of
-                                                    true -> maps:get(K, Dups, nil);
-                                                    false -> nil
-                                                end)),
-                                                al_wrap((Ndups + 1)),
-                                                RejectDupHost
-                                            )
-                                    end;
-                                false -> parse_headers_loop(Raw, NextPos, N, al_put(Acc, K, V), Dups, Ndups, RejectDupHost)
+                            case al_null(maps:get(K, Acc, nil)) of
+                                true -> parse_headers_loop(Raw, NextPos, N, al_put(Acc, K, V), Dups, RejectDupHost);
+                                false -> case (al_truthy(RejectDupHost) andalso (K =:= "host")) of
+                                    true -> nil;
+                                    false -> Extras = case (Dups =:= nil orelse Dups =:= []) of
+                                        true -> #{};
+                                        false -> Dups
+                                    end,
+                                    parse_headers_loop(
+                                        Raw,
+                                        NextPos,
+                                        N,
+                                        Acc,
+                                        al_put(Extras, K, al_cons(V, maps:get(K, Extras, nil))),
+                                        RejectDupHost
+                                    )
+                                end
                             end
                     end
+                end
             end
     end.
 
@@ -687,8 +639,28 @@ http1_version_range_p(Raw, Lo, Hi) ->
         false -> nil
     end.
 
-%% Parses a request line in place, recognizing literal GET/HEAD without scanning their method token.
-%% Other methods still require a token, and all targets and versions receive the same checks.
+%% Validate the bounded request target while finding its first '?'. Return end when there is no query.
+% local
+% -spec request_query_offset(string(), integer(), integer()) -> integer().
+request_query_offset(Raw, Pos, End) ->
+    case (Pos >= End) of
+        true -> End;
+        false ->
+            B = al_at(Raw, Pos),
+            case ((B =< 32) orelse (B =:= 127)) of
+                true -> -1;
+                false -> case (B =:= 63) of
+                    true -> case al_truthy(atom_loop(Raw, al_wrap((Pos + 1)), End)) of
+                        true -> Pos;
+                        false -> -1
+                    end;
+                    false -> request_query_offset(Raw, al_wrap((Pos + 1)), End)
+                end
+            end
+    end.
+
+%% The fixed-width HTTP version places the second space without scanning the target twice.
+%% GET/HEAD prove their method token by matching the literal; other methods still need validation.
 % local
 % -spec parse_request_line_range(string(), integer(), integer()) -> reqline().
 parse_request_line_range(Raw, Start, N) ->
@@ -703,36 +675,32 @@ parse_request_line_range(Raw, Start, N) ->
         true -> bytes_find_byte(Raw, Start, 32);
         false -> al_wrap((Start + al_len(Known)))
     end,
-    case ((Sp1 =< Start) orelse (Sp1 >= N)) of
+    Tlo = al_wrap((Sp1 + 1)),
+    Sp2 = al_wrap((N - 9)),
+    case (not ((Sp1 > Start) andalso
+        (Tlo < Sp2) andalso
+        (al_at(Raw, Sp2) =:= 32) andalso
+        (al_truthy(Known) orelse al_truthy(token_range_p(Raw, Start, Sp1))) andalso
+        al_truthy(http1_version_range_p(Raw, al_wrap((Sp2 + 1)), N)))) of
         true -> al_vec([err, "bad request line", "", "", ""]);
         false ->
-            Sp2 = bytes_find_byte(Raw, al_wrap((Sp1 + 1)), 32),
-            case ((Sp2 =< al_wrap((Sp1 + 1))) orelse (al_wrap((Sp2 + 1)) >= N)) of
+            Qidx = request_query_offset(Raw, Tlo, Sp2),
+            case (Qidx < 0) of
                 true -> al_vec([err, "bad request line", "", "", ""]);
                 false ->
-                    Tlo = al_wrap((Sp1 + 1)),
-                    case (not (((not (Known =:= nil orelse Known =:= [])) orelse al_truthy(token_range_p(Raw, Start, Sp1))) andalso
-                        al_truthy(atom_loop(Raw, Tlo, Sp2)) andalso
-                        al_truthy(http1_version_range_p(Raw, al_wrap((Sp2 + 1)), N)))) of
-                        true -> al_vec([err, "bad request line", "", "", ""]);
-                        false ->
-                            Method = case (Known =:= nil orelse Known =:= []) of
-                                true -> intern_method(Raw, Start, Sp1);
-                                false -> Known
-                            end,
-                            Qidx = bytes_find_byte(Raw, Tlo, 63),
-                            HasQ = ((Qidx >= Tlo) andalso (Qidx < Sp2)),
-                            Path = case al_truthy(HasQ) of
-                                true -> al_sub(Raw, Tlo, Qidx);
-                                false -> al_sub(Raw, Tlo, Sp2)
-                            end,
-                            Query = case al_truthy(HasQ) of
-                                true -> al_sub(Raw, al_wrap((Qidx + 1)), Sp2);
-                                false -> ""
-                            end,
-                            Version = intern_version(Raw, al_wrap((Sp2 + 1)), N),
-                            al_vec([ok, Method, Path, Query, Version])
-                    end
+                    al_vec([
+                        ok,
+                        case (Known =:= nil orelse Known =:= []) of
+                            true -> intern_method(Raw, Start, Sp1);
+                            false -> Known
+                        end,
+                        al_sub(Raw, Tlo, Qidx),
+                        case (Qidx =:= Sp2) of
+                            true -> "";
+                            false -> al_sub(Raw, al_wrap((Qidx + 1)), Sp2)
+                        end,
+                        intern_version(Raw, al_wrap((Sp2 + 1)), N)
+                    ])
             end
     end.
 
@@ -824,15 +792,12 @@ header_has_token_ci_p(Val, TargetLower) ->
 % local
 % -spec should_keep_alive_p(string(), httpheaders()) -> boolean().
 should_keep_alive_p(Version, Headers) ->
-    Conn0 = case maps:is_key("connection", Headers) of
-        true -> maps:get("connection", Headers, nil);
-        false -> ""
-    end,
+    Conn0 = maps:get("connection", Headers, nil),
     Conn = case is_list(Conn0) of
         true -> Conn0;
         false -> ""
     end,
-    case (al_len(Conn) =:= 0) of
+    case ((Conn =:= nil orelse Conn =:= []) orelse (al_len(Conn) =:= 0)) of
         true -> (not (Version =:= "HTTP/1.0"));
         false -> case ((Conn =:= "keep-alive") orelse (Conn =:= "Keep-Alive")) of
             true -> true;
@@ -1722,7 +1687,7 @@ http_head_framing_ok_p(Blk) ->
 %% Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers.
 % -spec http_parse_headers(string(), integer(), integer()) -> httpheaders() | nil.
 http_parse_headers(Raw, Pos, N) ->
-    parse_headers_loop(Raw, Pos, N, #{}, #{}, 0, nil).
+    parse_headers_loop(Raw, Pos, N, #{}, nil, nil).
 
 %% Reads exactly want body bytes starting from buf then fd (exported read-exact-body).
 % !caps: !io
@@ -1776,7 +1741,7 @@ parse_tcp_request(Fd, Raw, Base, End, RdTmo, Cfg) ->
     RlineEnd = string_find(Raw, "\r\n", Base),
     Rl = parse_request_line_range(Raw, Base, RlineEnd),
     Headers = case (al_at(Rl, 0) =:= ok) of
-        true -> parse_headers_loop(Raw, al_wrap((RlineEnd + 2)), End, #{}, #{}, 0, true);
+        true -> parse_headers_loop(Raw, al_wrap((RlineEnd + 2)), End, #{}, nil, true);
         false -> nil
     end,
     case (not (al_at(Rl, 0) =:= ok)) of
@@ -1901,7 +1866,7 @@ tls_read_http_request(Conn, Buf, Cfg) ->
             false -> al_vec([err, "invalid header framing", "", "", ""])
         end,
         Headers = case (al_at(Rl, 0) =:= ok) of
-            true -> parse_headers_loop(HdrBlock, HdrStart, Hblen, #{}, #{}, 0, true);
+            true -> parse_headers_loop(HdrBlock, HdrStart, Hblen, #{}, nil, true);
             false -> nil
         end,
         case (not (al_at(Rl, 0) =:= ok)) of
@@ -2054,4 +2019,8 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
 

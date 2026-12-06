@@ -115,7 +115,7 @@
          (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
     (vec (at res 0) (at res 1) (at res 2) ms)))
 
-;; Stage 1: Verify build/alien --help + end-to-end --acr compile & run on t01, and xa-acr-selftest-all.
+;; Stage 1: Verify the CLI, runtime/verifier self-tests, and the module-importing jump-table regression.
 (def- run-stage-selftests ((tly Tally) (acr-comp str) (alien-cli str) (work-dir str) (verbose bool)) -> Tally (!io !fs-ro !exec)
   (let* ((tly1 (cond
                  ((or (null alien-cli) (not (sh/exec-p alien-cli)))
@@ -150,13 +150,14 @@
          (t0 (sys-time-ns))
          (sr (sh/exec-timeout 90 nil (list acr-comp "--call" "xa-acr-selftest-all") ""))
          (t1 (sys-time-ns))
-         (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
-    (if (fx= (at sr 0) 0)
-      (progn
-        (if verbose (print (cat "       selftest stdout: " (s/rstrip-nl (at sr 1)))) nil)
-        (record-pass tly1 (cat "ACR selftest (xa-acr-selftest-all) [" (str ms) " ms]")))
-      (record-fail tly1 "ACR selftest (xa-acr-selftest-all)"
-        (cat "rc=" (str (at sr 0)) " " (short-diag (at sr 1) (at sr 2)))))))
+         (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
+         (tly2 (if (fx= (at sr 0) 0)
+                 (progn
+                   (if verbose (print (cat "       selftest stdout: " (s/rstrip-nl (at sr 1)))) nil)
+                   (record-pass tly1 (cat "ACR selftest (xa-acr-selftest-all) [" (str ms) " ms]")))
+                 (record-fail tly1 "ACR selftest (xa-acr-selftest-all)"
+                   (cat "rc=" (str (at sr 0)) " " (short-diag (at sr 1) (at sr 2)))))))
+    (run-one-lib-fixture-matrix tly2 acr-comp alien-cli work-dir "t_w11a_cfg_http_tls" verbose t)))
 
 ;; Run scheduler-model-test.aln under alien-run for one optimization tier (O1 or O2).
 (def- run-one-model-tier ((tly Tally) (alien-run str) (stock-comp str) (stock-cli str) (o2-p bool)) -> Tally (!io !fs-ro !exec)
