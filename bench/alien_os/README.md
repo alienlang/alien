@@ -4,7 +4,7 @@
 
 Among the in-process schedulers on this x86-64 host, **Alien ACR beat Go channels**: 140 vs 371 ns per IPC round-trip, and 10.32 vs 6.92 million completed requests/s on four CPUs. Linux pipes, `fork`/`waitpid`, and Node Workers measure different IPC or isolation layers, not interchangeable implementations. ACR's supervised actor recovery took 3.61 µs. The matched C controls still had lower medians on all three local Layer-0 primitives.
 
-[Raw timings and tool versions](results.json) · [AlienOS design](../../docs/ALIEN-OS-DESIGN.md) · [App SDK](../../docs/ALIEN-OS-API.md)
+[Raw timings and tool versions](results.json) · [Bare-Metal `/dev/kvm` Ring-0 Suite](kvm/README.md) · [K4 1,000-Domain Density, RPC & Fault-Storm Suite](density/README.md) · [AlienOS design](../../docs/ALIEN-OS-DESIGN.md) · [App SDK](../../docs/ALIEN-OS-API.md)
 
 ## Reproduce
 
