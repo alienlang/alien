@@ -4366,7 +4366,12 @@ pub fn xa_air_l_scan_cmod(cmod0: Val, top_fn: Val, ext_sigs: Val) -> Val {
         if al_truthy(&(xa_air_err_p(sr))) {
             sr
         } else {
-            xa_air_ok(xa_air_l_loop_opt_apply(xa_air_l_sacc_apply(xa_air_l_bce_apply(xa_air_l_cw_apply(tail(sr), cmod, tfn), cmod), cmod), cmod))
+            xa_air_ok(
+                xa_air_l_loop_opt_apply(xa_air_l_std_getor_apply(
+                    xa_air_l_sacc_apply(xa_air_l_bce_apply(xa_air_l_cw_apply(tail(sr), cmod, tfn), cmod), cmod),
+                    cmod
+                ), cmod)
+            )
         }
     }
 }

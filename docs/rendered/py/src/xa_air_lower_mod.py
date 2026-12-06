@@ -3812,7 +3812,12 @@ def xa_air_l_scan_cmod(cmod0, top_fn, ext_sigs):
         if al_truthy(xa_air_err_p(sr)):
             return sr
         else:
-            return xa_air_ok(xa_air_l_loop_opt_apply(xa_air_l_sacc_apply(xa_air_l_bce_apply(xa_air_l_cw_apply(tail(sr), cmod, tfn), cmod), cmod), cmod))
+            return xa_air_ok(
+                xa_air_l_loop_opt_apply(xa_air_l_std_getor_apply(
+                    xa_air_l_sacc_apply(xa_air_l_bce_apply(xa_air_l_cw_apply(tail(sr), cmod, tfn), cmod), cmod),
+                    cmod
+                ), cmod)
+            )
 
 # Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set (fields
 # up to 13 nil-padded, the debug field kept), and lowering turns it into the `loop-opt` function attribute.

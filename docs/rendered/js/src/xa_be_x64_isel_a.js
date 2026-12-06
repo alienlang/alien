@@ -770,25 +770,36 @@ function xaBeX64EmitAluOvfCore(rrOp, cc, dRes, dFlag, matFlagP, opA, opB, locMap
   const rRes = ((dg >= 0n) ? dg : t0);
   const rFlg = ((al_truthy(matFlagP) && (fg >= 0n)) ? fg : t0);
   const st0 = (al_truthy(needT0) ? xaBeX64Emit([3n, 5n, tmp0, t0], st) : st);
-  const st1 = (
-    ((bg === rRes) && (!(al_equal(aXloc, bXloc))))
-      ? (() => {
-        const __th_1 = st0;
-        const __th_2 = xaBeX64Emit([1n, 11n, bg], __th_1);
-        const __th_3 = xaBeX64LoadOpGpr(opA, rRes, locMap, vmap, fr, null, dataMap, __th_2);
-        return xaBeX64Emit([rrOp, rRes, 11n], __th_3);
-      })()
-      : (() => {
-        const s1 = xaBeX64LoadOpGpr(opA, rRes, locMap, vmap, fr, null, dataMap, st0);
-        if ((bg >= 0n)) {
-          return xaBeX64Emit([rrOp, rRes, bg], s1);
-        } else {
-          const __th_1 = s1;
-          const __th_2 = xaBeX64LoadOpGpr(opB, 11n, locMap, vmap, fr, null, dataMap, __th_1);
-          return xaBeX64Emit([rrOp, rRes, 11n], __th_2);
-        }
-      })()
+  const bImm = (
+    ((rrOp === 37n) &&
+      al_eq(xaAirVOpTag(opB), sym("imm-i")) &&
+      al_truthy(xaBeX64I32Fits(xaAirVOpArg1(opB))))
+      ? xaAirVOpArg1(opB)
+      : null
   );
+  const st1 = ((!(bImm === null)) ? (
+    (ag >= 0n)
+      ? xaBeX64Emit([77n, rRes, ag, bImm], st0)
+      : (() => {
+        const __th_1 = st0;
+        const __th_2 = xaBeX64LoadOpGpr(opA, rRes, locMap, vmap, fr, null, dataMap, __th_1);
+        return xaBeX64Emit([77n, rRes, rRes, bImm], __th_2);
+      })()
+  ) : (((bg === rRes) && (!(al_equal(aXloc, bXloc)))) ? (() => {
+    const __th_1 = st0;
+    const __th_2 = xaBeX64Emit([1n, 11n, bg], __th_1);
+    const __th_3 = xaBeX64LoadOpGpr(opA, rRes, locMap, vmap, fr, null, dataMap, __th_2);
+    return xaBeX64Emit([rrOp, rRes, 11n], __th_3);
+  })() : (() => {
+    const s1 = xaBeX64LoadOpGpr(opA, rRes, locMap, vmap, fr, null, dataMap, st0);
+    if ((bg >= 0n)) {
+      return xaBeX64Emit([rrOp, rRes, bg], s1);
+    } else {
+      const __th_1 = s1;
+      const __th_2 = xaBeX64LoadOpGpr(opB, 11n, locMap, vmap, fr, null, dataMap, __th_1);
+      return xaBeX64Emit([rrOp, rRes, 11n], __th_2);
+    }
+  })()));
   const st2 = ((dg < 0n) ? xaBeX64StoreGpr(dRes, rRes, st1) : st1);
   const st4 = (
     (!al_truthy(matFlagP))
