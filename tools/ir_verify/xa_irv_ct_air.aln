@@ -369,6 +369,14 @@
       (idx-p (list (fx+ (xct-po-lb p) disp)))
       (t (xct-po-add p disp)))))
 
+;; Widen an exact object-relative offset of a w-byte access that straddles a header/content boundary (16 for
+;; strings and i64 vectors, 24 for strbufs) to the lower bound (lb), so it touches both header and content.
+(def xct-orel-w (objrel (w i64))
+  (cond
+    ((not (numberp objrel)) objrel)
+    ((or (and (fx< objrel 16) (fx> (fx+ objrel w) 16)) (and (fx< objrel 24) (fx> (fx+ objrel w) 24))) (list objrel))
+    (t objrel)))
+
 ;; True when [base + objrel] is a header/length word of every region base may point into (a bounded public length).
 (def xct-meta-load-p ((c xai-cfg-map) base objrel) -> bool
   (and (numberp objrel) (not (null (xct-rs base)))
@@ -532,7 +540,8 @@
       ((equal kind "meta0")
        (values (xct-need-pub c (xct-arg args 0) (cat "pointer passed to " name) where) (xct-mk nil 65534 0 t t nil nil) t))
       ((equal kind "mulhi")
-       (values c (xct-fixnum-av (or (xct-s (xct-arg args 0)) (xct-s (xct-arg args 1)))) t))
+       (values (xct-need-fixnum (xct-need-fixnum c (xct-arg args 0) name where) (xct-arg args 1) name where)
+               (xct-fixnum-av (or (xct-s (xct-arg args 0)) (xct-s (xct-arg args 1)))) t))
       (t (bind (c2 r) (xct-rt-write c kind name args site where) (values c2 r t))))))
 
 ;;; ---------------------------------------------------------------------------
@@ -778,18 +787,45 @@
       ((fx< w 64) (xct-zext (xct-mk s 0 0 nil nil nil nil) w))
       (t (xct-mk s 0 0 nil fx nil nil)))))
 
+;; Operand forms of a memory op as (base idx scale disp val) following xa_irv_air.aln: l.load* / l.store* are
+;; ((type T) base off [val]) with off an immediate or a dynamic SSA offset, l.loadx is ((type T) base idx scale
+;; [disp]), l.storex is ((type T) base idx scale [disp] val) and l.store.wb is ([(type val)] base off val).
+(def xct-mem-shape ((op str) (args list)) -> list
+  (let* ((typed (and (pairp (car args)) (equal (xav-air-id (car (car args))) "type")))
+         (rem (if (and (equal op "l.store.wb") (not typed)) args (cdr args)))
+         (n (xav-list-len rem)))
+    (cond
+      ((equal op "l.loadx") (list (nth 0 rem) (nth 1 rem) (nth 2 rem) (nth 3 rem) nil))
+      ((equal op "l.storex") (list (nth 0 rem) (nth 1 rem) (nth 2 rem) (if (fx> n 4) (nth 3 rem) nil) (nth (fx- n 1) rem)))
+      (t (list (nth 0 rem) nil nil (nth 1 rem) (nth 2 rem))))))
+
+;; Displacement of a memory operand: 0 when absent, the immediate, or nil for a dynamic offset (unknown position).
+(def xct-disp-of (x)
+  (cond ((null x) 0) ((xct-imm x) (xct-imm x)) (t nil)))
+
+;; Abstract value of a memory op's dynamic offset/displacement operand (public constant when absent or immediate).
+(def xct-disp-av ((c xai-cfg-map) x)
+  (if (or (null x) (xct-imm x)) (xct-const 0) (xct-opnd c x)))
+
+;; Address sink checks shared by loads and stores: secret base, index or dynamic offset leak the address.
+(def xct-addr-check ((c xai-cfg-map) (op str) base idx dav) -> xai-cfg-map
+  (let* ((c1 (if (xct-s base) (xct-viol c (cat (xct-where c) ": secret base address in " op)) c))
+         (c2 (if (xct-s idx) (xct-viol c1 (cat (xct-where c) ": secret index in " op " (secret table lookup)")) c1)))
+    (if (xct-s dav) (xct-viol c2 (cat (xct-where c) ": secret address offset in " op " (secret table lookup)")) c2)))
+
 ;; Transfer and sink checks for l.load / l.loadx and their ordered variants.
 (def xct-eval-load ((c xai-cfg-map) (op str) (dsts list) (args list))
-  (let* ((indexed (equal op "l.loadx"))
+  (let* ((sh (xct-mem-shape op args))
+         (indexed (equal op "l.loadx"))
          (ty (xct-type-of (nth 0 args)))
-         (base (xct-opnd c (nth 1 args)))
-         (idx (if indexed (xct-opnd c (nth 2 args)) (xct-const 0)))
-         (disp (if indexed (xct-imm (nth 4 args)) (xct-imm (nth 2 args)))))
-    (if (not (xct-all-p (list base idx)))
+         (base (xct-opnd c (nth 0 sh)))
+         (idx (if indexed (xct-opnd c (nth 1 sh)) (xct-const 0)))
+         (dav (xct-disp-av c (nth 3 sh))))
+    (if (not (xct-all-p (list base idx dav)))
       c
-      (let* ((c1 (if (xct-s base) (xct-viol c (cat (xct-where c) ": secret base address in " op)) c))
-             (c2 (if (xct-s idx) (xct-viol c1 (cat (xct-where c) ": secret index in " op " (secret table lookup)")) c1))
-             (orel (xct-objrel base (if (null disp) 0 disp) indexed (xct-idx-nn-p c (nth 2 args) idx))))
+      (let* ((c2 (xct-addr-check c op base idx dav))
+             (orel (xct-orel-w (xct-objrel base (xct-disp-of (nth 3 sh)) indexed (xct-idx-nn-p c (nth 1 sh) idx))
+                               (fxshr (fx+ (xct-ty-width ty) 7) 3))))
         (bind (s fx) (xct-rg-read-loop c2 (xct-base-ids base) orel nil t)
           (let ((v (xct-loaded ty s fx)))
             (xct-def-dsts c2 dsts (if (and (not indexed) (xct-meta-load-p c2 base orel)) (xct-with-nn v) v))))))))
@@ -800,21 +836,23 @@
 
 ;; Transfer and sink checks for l.store / l.storex / l.store.wb and ordered variants.
 (def xct-eval-store ((c xai-cfg-map) (op str) (args list))
-  (let* ((indexed (equal op "l.storex"))
-         (wb (equal op "l.store.wb"))
-         (ty (if wb "val" (xct-type-of (nth 0 args))))
-         (base (xct-opnd c (nth (if wb 0 1) args)))
-         (idx (if indexed (xct-opnd c (nth 2 args)) (xct-const 0)))
-         (disp (cond (indexed (xct-imm (nth 4 args))) (wb (xct-imm (nth 1 args))) (t (xct-imm (nth 2 args)))))
-         (val (xct-opnd c (cond (indexed (nth 5 args)) (wb (nth (fx- (xav-list-len args) 1) args)) (t (nth 3 args))))))
-    (if (not (xct-all-p (list base idx val)))
-      c
-      (let* ((c1 (if (xct-s base) (xct-viol c (cat (xct-where c) ": secret base address in " op)) c))
-             (c2 (if (xct-s idx) (xct-viol c1 (cat (xct-where c) ": secret index in " op " (secret table store)")) c1))
+  (let* ((sh (xct-mem-shape op args))
+         (indexed (equal op "l.storex"))
+         (ty (if (equal op "l.store.wb") "val" (xct-type-of (nth 0 args))))
+         (base (xct-opnd c (nth 0 sh)))
+         (idx (if indexed (xct-opnd c (nth 1 sh)) (xct-const 0)))
+         (dav (xct-disp-av c (nth 3 sh)))
+         (val (if (null (nth 4 sh)) nil (xct-opnd c (nth 4 sh)))))
+    (cond
+      ((null (nth 4 sh)) (xct-viol c (cat (xct-where c) ": malformed " op " (no stored value)")))
+      ((not (xct-all-p (list base idx dav val))) c)
+      (t
+       (let ((c2 (xct-addr-check c op base idx dav))
              (fx (and (equal ty "i64") (xct-fx val))))
-        (xct-rg-write-loop c2 (xct-base-ids base)
-                           (xct-objrel base (if (null disp) 0 disp) indexed (and indexed (xct-idx-nn-p c (nth 2 args) idx)))
-                           (xct-store-taint c2 val) fx)))))
+         (xct-rg-write-loop c2 (xct-base-ids base)
+                            (xct-orel-w (xct-objrel base (xct-disp-of (nth 3 sh)) indexed (and indexed (xct-idx-nn-p c (nth 1 sh) idx)))
+                                        (fxshr (fx+ (xct-ty-width ty) 7) 3))
+                            (xct-store-taint c2 val) fx))))))
 
 ;; Taint a store joins into the target regions: the value's own taint, or secret when it is a pointer to anything
 ;; secret (pointees of stored pointers are not tracked, so loads through the reloaded pointer must stay secret).
@@ -906,7 +944,18 @@
     (if (null sz)
       c
       (let ((c1 (if (xct-s sz) (xct-viol c (cat (xct-where c) ": secret allocation size in " op)) c)))
-        (xct-def (xct-rg-put c1 site nil nil nil "obj") dst (xct-with-po (xct-mk nil 7 0 nil nil (put (map) site t) nil) 0))))))
+        (if (equal op "l.alloc.fill")
+          (xct-eval-alloc-fill c1 dst site args)
+          (xct-def (xct-rg-put c1 site nil nil nil "obj") dst (xct-with-po (xct-mk nil 7 0 nil nil (put (map) site t) nil) 0)))))))
+
+;; l.alloc.fill N HDR v: the header word carries HDR's taint and every content word holds v.
+(def xct-eval-alloc-fill ((c xai-cfg-map) (dst str) (site str) (args list)) -> xai-cfg-map
+  (let ((hdr (xct-opnd c (nth 1 args)))
+        (v (xct-opnd c (nth 2 args))))
+    (if (not (xct-all-p (list hdr v)))
+      c
+      (xct-def (xct-rg-put c site (xct-s hdr) (xct-store-taint c v) nil "obj") dst
+               (xct-with-po (xct-mk nil 7 0 nil nil (put (map) site t) nil) 0)))))
 
 ;; Floating-point and conversion ops: data flow on public operands, a sink on secret ones (variable latency).
 (def xct-eval-float ((c xai-cfg-map) (op str) (dsts list) (args list))
