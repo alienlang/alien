@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 159 fns, 2 structs | 50 effectful]
+// [Alien pure view (rust) | 166 fns, 3 structs | 54 effectful]
 // effects: spawn=3
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -504,10 +504,17 @@ pub mod acr_tls {
         }
     }
 
-    /// X25519 base-point multiplication (u = 9).
+    /// X25519 base-point multiplication (u = 9) through the birationally equivalent Ed25519 base point: the fixed-base
+    /// comb gives [k]B and u = (1 + y) / (1 - y) = (Z + Y) / (Z - Y), byte-identical to the ladder on u = 9.
     pub fn x25519_base(k: String) -> String {
-        let base9 = concat(bytes_byte(9), zero_bytes(31));
-        x25519_scalarmult(k, base9)
+        if (!(k.len() == 32)) {
+            panic!("{}", "X25519 requires 32-byte inputs");
+        } else {
+            let pt = ed_scalarmult_base(x25519_clamp_scalar(k));
+            let y = nth(1, pt);
+            let z = nth(2, pt);
+            fp_to_bytes(fp_mul(fp_add(z, y), fp_inv(fp_sub(z, y))))
+        }
     }
 
     /// Emit 20-round unrolled ChaCha20 keystream XOR into flat let* locals so state stays in registers.
@@ -1499,15 +1506,72 @@ pub mod acr_tls {
         ed_window_loop(scalar, tbl, secret, 63, ed_identity())
     }
 
-    /// The masked and direct table walks must agree, including the all-ones digit and [L]B = identity.
+    /// Add a comb entry (Niels y+x, y-x, 2dxy with z = 1) to an extended point in seven products. A negative digit
+    /// swaps y+x with y-x and negates 2dxy under masks, so the sign never selects a branch.
+    // local
+    fn ed_comb_madd(p: Vec<Field>, entry: (Vec<Field>, i64)) -> Vec<Field> {
+        let n = head(entry);
+        let neg = tail(entry);
+        let ypx = nth(0, n);
+        let ymx = nth(1, n);
+        let t2d = nth(2, n);
+        let qp = fp_select(ypx, ymx, neg);
+        let qm = fp_select(ymx, ypx, neg);
+        let qt = fp_select(t2d, fp_sub(fp_small(0), t2d), neg);
+        let x1 = nth(0, p);
+        let y1 = nth(1, p);
+        let z1 = nth(2, p);
+        let a = fp_mul(fp_sub(y1, x1), qm);
+        let b = fp_mul(fp_add(y1, x1), qp);
+        let c = fp_mul(nth(3, p), qt);
+        let dd = fp_add(z1, z1);
+        let e = fp_sub(b, a);
+        let f = fp_sub(dd, c);
+        let g = fp_add(dd, c);
+        let h = fp_add(b, a);
+        vec![fp_mul(e, f), fp_mul(g, h), fp_mul(f, g), fp_mul(e, h)]
+    }
+
+    /// Add the comb entries of digits i, i+2, .. 63 (row i/2 each) to acc.
+    // local
+    fn ed_comb_loop(e: [i64; 64], i: i64, acc: Vec<Field>) -> Vec<Field> {
+        if (i > 63) {
+            acc
+        } else {
+            ed_comb_loop(e, al_wrap((i + 2)), ed_comb_madd(acc, ed_comb_entry((i >> 1), al_vec_ref(e, i))))
+        }
+    }
+
+    /// Fixed-base [s]B for a 32-byte scalar below 2^255 from the precomputed comb: the odd digits, four doublings,
+    /// then the even digits (64 masked lookups and mixed additions, no secret-dependent branch or index).
+    // local
+    fn ed_scalarmult_base(s: String) -> Vec<Field> {
+        let e = ed_comb_digits(s);
+        let odd = ed_comb_loop(e, 1, ed_identity());
+        ed_comb_loop(e, 0, ed_point_double(ed_point_double(ed_point_double(ed_point_double(odd)))))
+    }
+
+    /// The masked and direct table walks and the fixed-base comb must agree, including the all-ones digit and
+    /// [L]B = identity.
     // local
     fn ed_window_self_check() -> bool {
         let tbl = ed_table(ed_b());
         let k = concat(bytes_u64(-1), bytes_u64(81985529216486895), zero_bytes(15), bytes_byte(15));
+        let k2 = concat(bytes_u64(-1), bytes_u64(-1), bytes_u64(-1), bytes_u64(9223372036854775807));
         let lb = decimal_to_le32("7237005577332262213973186563042994240857116359379907606001950938285454250989");
+        let kb = ed_encode_point(ed_scalarmult(k, tbl, true));
         (
-            (ed_encode_point(ed_scalarmult(k, tbl, true)) == ed_encode_point(ed_scalarmult(k, tbl, None))) &&
-            (ed_encode_point(ed_scalarmult(lb, tbl, true)) == ed_encode_point(ed_identity()))
+            (kb == ed_encode_point(ed_scalarmult(k, tbl, None))) &&
+            (
+                (kb == ed_encode_point(ed_scalarmult_base(k))) &&
+                (
+                    (ed_encode_point(ed_scalarmult(k2, tbl, None)) == ed_encode_point(ed_scalarmult_base(k2))) &&
+                    (
+                        (ed_encode_point(ed_scalarmult(lb, tbl, true)) == ed_encode_point(ed_identity())) &&
+                        (ed_encode_point(ed_scalarmult_base(lb)) == ed_encode_point(ed_identity()))
+                    )
+                )
+            )
         )
     }
 
@@ -1577,7 +1641,7 @@ pub mod acr_tls {
     fn ed25519_pubkey(seed: String) -> String {
         let expanded = ed_expand_secret(seed);
         let a = head(expanded);
-        ed_encode_point(ed_scalarmult(a, ed_table(ed_b()), true))
+        ed_encode_point(ed_scalarmult_base(a))
     }
 
     /// Sign a message with Ed25519 (returns 64-byte signature) from a 32-byte seed.
@@ -1597,11 +1661,10 @@ pub mod acr_tls {
         let expanded = ed_expand_secret(seed);
         let a = head(expanded);
         let prefix = tail(expanded);
-        let btbl = ed_table(ed_b());
-        let pub__2 = (if pub_.is_none() { ed_encode_point(ed_scalarmult(a, btbl, true)) } else { pub_ });
+        let pub__2 = (if pub_.is_none() { ed_encode_point(ed_scalarmult_base(a)) } else { pub_ });
         let r_hash = sha512(concat(prefix, msg));
         let r_sc = ed_hash_to_scalar(r_hash);
-        let r_enc = ed_encode_point(ed_scalarmult(r_sc, btbl, true));
+        let r_enc = ed_encode_point(ed_scalarmult_base(r_sc));
         let k_hash = sha512(concat(r_enc, pub__2, msg));
         let k = ed_hash_to_scalar(k_hash);
         let sv = decimal_to_le32((al_mod(((le32_decimal(r_sc) as i64) + ((le32_decimal(k) as i64) * (le32_decimal(a) as i64))), compile_error!("Alien integer literal 7237005577332262213973186563042994240857116359379907606001950938285454250989 exceeds the Rust view's i128 range"))).to_string());
@@ -1652,7 +1715,7 @@ pub mod acr_tls {
                     None
                 } else {
                     let k = ed_hash_to_scalar(sha512(concat(r_bytes, pub_, msg)));
-                    let sb = ed_scalarmult(sv, ed_table(ed_b()), None);
+                    let sb = ed_scalarmult_base(sv);
                     let ka = ed_scalarmult(k, ed_table(a), None);
                     ed_point_eq(sb, ed_point_add(r, ka))
                 }
@@ -1710,9 +1773,28 @@ pub mod acr_tls {
         cons(cert, seed)
     }
 
+    /// Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite, the ALPN protocol
+    /// ("" for none), the authenticated peer leaf DER ("" when none), and ciphertext read ahead past the last record
+    /// (unread bytes of rbuf from offset roff).
+    pub struct TLSConnMeta {
+        pub update_owed: bool,
+        pub cipher: i64,
+        pub alpn: String,
+        pub peer_cert: String,
+        pub rbuf: String,
+        pub roff: i64,
+    }
+
+    pub fn make_tlsconnmeta(update_owed: bool, cipher: i64, alpn: String, peer_cert: String, rbuf: String, roff: i64) -> TLSConnMeta {
+        TLSConnMeta { update_owed, cipher, alpn, peer_cert, rbuf, roff }
+    }
+
     /// Opaque application traffic state; use only the latest returned state for each socket. It keeps
     /// both traffic secrets for KeyUpdate and per-connection metadata. The field count is a stable
-    /// interface: lib/acr_http.aln and tests match all 11 positions to read fd.
+    /// interface: lib/acr_http.aln, lib/acr_grpc*.aln and tests match all 11 positions to read fd.
+    /// The handshake reads exact records, so a fresh connection holds no read-ahead; acr-tls-read keeps what it reads
+    /// ahead in the metadata. lib/acr_grpc_tls.aln splits a connection without its metadata, which lib/acr_grpc.aln does
+    /// right after the handshake; a split after acr-tls-read would drop read-ahead and fail closed on the next record.
     pub struct TLSConnection {
         pub fd: i64,
         pub client: bool,
@@ -1724,10 +1806,10 @@ pub mod acr_tls {
         pub s_seq: Word64,
         pub c_secret: String,
         pub s_secret: String,
-        pub meta: Tlsmeta,
+        pub meta: TLSConnMeta,
     }
 
-    pub fn make_tlsconnection(fd: i64, client: bool, c_key: String, c_iv: String, s_key: String, s_iv: String, c_seq: Word64, s_seq: Word64, c_secret: String, s_secret: String, meta: Tlsmeta) -> TLSConnection {
+    pub fn make_tlsconnection(fd: i64, client: bool, c_key: String, c_iv: String, s_key: String, s_iv: String, c_seq: Word64, s_seq: Word64, c_secret: String, s_secret: String, meta: TLSConnMeta) -> TLSConnection {
         TLSConnection { fd, client, c_key, c_iv, s_key, s_iv, c_seq, s_seq, c_secret, s_secret, meta }
     }
 
@@ -2117,10 +2199,11 @@ pub mod acr_tls {
             if fd.is_none() {
                 None
             } else {
-                let priv_ = random32();
+                let rnd = random32_pair();
+                let priv_ = head(rnd);
                 let pub_ = x25519_base(priv_);
                 let ch = tls_build_client_hello(
-                    random32(),
+                    tail(rnd),
                     pub_,
                     tlsclientcfg_sni(cfg),
                     tlsclientcfg_ciphers(cfg),
@@ -2537,7 +2620,7 @@ pub mod acr_tls {
             tls_seq_zero(),
             ak.get(sym("c-ap")),
             ak.get(sym("s-ap")),
-            make_tlsmeta(None, cipher, alpn, peer)
+            make_tlsconnmeta(None, cipher, alpn, peer, "", 0)
         )
     }
 
@@ -2773,13 +2856,14 @@ pub mod acr_tls {
     // local
     // !caps: (!io !fs-ro)
     fn tls_server_hello(fd: i64, cfg: TLSServerCfg, deadline: i64, prefix: String, hello: Tlshello, cipher: i64, ccs_sent: bool) -> Option<TLSConnection> {
-        let priv_ = random32();
+        let rnd = random32_pair();
+        let priv_ = head(rnd);
         let shared = tls_shared_secret(priv_, al_at(hello, 0));
         let sid = al_at(hello, 1);
         if shared.is_none() {
             tls_abort(fd)
         } else {
-            let sh = tls_build_server_hello(random32(), x25519_base(priv_), sid, cipher);
+            let sh = tls_build_server_hello(tail(rnd), x25519_base(priv_), sid, cipher);
             let tr = concat(prefix, sh);
             let hk = tls13_derive_hs_secrets(shared, sha256(tr), tls_cipher_key_len(cipher));
             if ((tls_write_record(fd, 22, sh)).is_none() ||
@@ -2896,7 +2980,7 @@ pub mod acr_tls {
     /// Whether this side still owes the peer its own KeyUpdate.
     // local
     fn tls_update_owed(c: TLSConnection) -> bool {
-        tlsmeta_update_owed(tlsconnection_meta(c))
+        tlsconnmeta_update_owed(tlsconnection_meta(c))
     }
 
     /// Copy the state with one direction's traffic secret, key, IV and sequence replaced.
@@ -2913,10 +2997,7 @@ pub mod acr_tls {
             (if al_truthy(&(client_dir)) { tlsconnection_s_seq(c) } else { seq }),
             (if al_truthy(&(client_dir)) { secret } else { tlsconnection_c_secret(c) }),
             (if al_truthy(&(client_dir)) { tlsconnection_s_secret(c) } else { secret }),
-            {
-                let m = tlsconnection_meta(c);
-                make_tlsmeta(owed, tlsmeta_cipher(m), tlsmeta_alpn(m), tlsmeta_peer_cert(m))
-            }
+            tlsconnmeta_with_update_owed(tlsconnection_meta(c), owed)
         )
     }
 
@@ -2931,7 +3012,7 @@ pub mod acr_tls {
     // local
     fn tls_rotate(c: TLSConnection, client_dir: bool, owed: bool) -> TLSConnection {
         let next = hkdf_expand_label((if al_truthy(&(client_dir)) { tlsconnection_c_secret(c) } else { tlsconnection_s_secret(c) }), "traffic upd", "", 32);
-        tls_set_dir(c, client_dir, next, hkdf_expand_label(next, "key", "", tls_cipher_key_len(tlsmeta_cipher(tlsconnection_meta(c)))), hkdf_expand_label(next, "iv", "", 12), tls_seq_zero(), owed)
+        tls_set_dir(c, client_dir, next, hkdf_expand_label(next, "key", "", tls_cipher_key_len(acr_tls_cipher(c))), hkdf_expand_label(next, "iv", "", 12), tls_seq_zero(), owed)
     }
 
     /// This endpoint's write sequence (the client direction for a client).
@@ -3035,7 +3116,9 @@ pub mod acr_tls {
         if ((budget <= 0) || (!al_truthy(&(tls_seq_ok(seq))))) {
             None
         } else {
-            let rec = tls_read_record(tlsconnection_fd(conn), deadline);
+            let m = tlsconnection_meta(conn);
+            let rr = tls_buf_record(tlsconnection_fd(conn), tlsconnmeta_rbuf(m), tlsconnmeta_roff(m), deadline);
+            let rec = (if rr.is_none() { None } else { al_at(rr, 0) });
             let dec = if rec.is_none() {
                 None
             } else {
@@ -3046,7 +3129,12 @@ pub mod acr_tls {
             } else {
                 let ct = head(dec);
                 let body = tail(dec);
-                let next = tls_update_seq(conn, (!al_truthy(&(client))), tls_seq_next(seq));
+                let c1 = tls_update_seq(conn, (!al_truthy(&(client))), tls_seq_next(seq));
+                let m1 = tlsconnmeta_with_rbuf(tlsconnection_meta(c1), (if rr.is_none() { "" } else { al_at(rr, 1) }));
+                let next = tlsconnection_with_meta(
+                    c1,
+                    tlsconnmeta_with_roff(m1, (if rr.is_none() { 0 } else { al_at(rr, 2) }))
+                );
                 if (ct == 22) {
                     let sp = tls_ph_split(body, 0, pend, have, want, None, client);
                     if sp.is_none() {
@@ -3071,6 +3159,110 @@ pub mod acr_tls {
         }
     }
 
+    /// Join socket reads (newest first in acc) until have reaches need, sharing one deadline; nil on EOF, error or
+    /// timeout (acr-tls-read's nil is terminal, so bytes read before it are dropped as the exact reader dropped them).
+    /// A read asks for 4 KiB, the runtime's stack-buffer size, or for the missing bytes plus 4 KiB.
+    // local
+    // !caps: !io
+    fn tls_fill_loop(fd: i64, have: i64, need: i64, deadline: i64, acc: Vec<String>) -> Option<String> {
+        if (have >= need) {
+            if tail(acc).is_none() {
+                head(acc)
+            } else {
+                bytes_concat(reverse(acc))
+            }
+        } else {
+            let miss = al_wrap((need - have));
+            let c = acr_tcp_read_opt(
+                fd,
+                (if (miss > 4096) { al_wrap((miss + 4096)) } else { 4096 }),
+                tls_ms_left(deadline)
+            );
+            if (c.is_none() || (c.len() == 0)) {
+                None
+            } else {
+                tls_fill_loop(fd, al_wrap((have + c.len())), need, deadline, cons(c, acc))
+            }
+        }
+    }
+
+    /// Read-ahead buffer buf extended to at least need bytes.
+    // local
+    // !caps: !io
+    fn tls_fill(fd: i64, buf: String, need: i64, deadline: i64) -> Option<String> {
+        if (buf.len() >= need) {
+            buf
+        } else if (buf.len() == 0) {
+            tls_fill_loop(fd, 0, need, deadline, None)
+        } else {
+            tls_fill_loop(fd, buf.len(), need, deadline, vec![buf])
+        }
+    }
+
+    /// The read-ahead bytes buf[off..] extended to at least need bytes (from offset 0 once anything is read).
+    // local
+    // !caps: !io
+    fn tls_fill_at(fd: i64, buf: String, off: i64, need: i64, deadline: i64) -> Option<String> {
+        tls_fill(fd, if (off == 0) {
+            buf
+        } else {
+            (&buf[off..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        }, need, deadline)
+    }
+
+    /// Slice one bounded record out of the read-ahead bytes buf[off..], reading only what is missing, and return it with
+    /// the buffer and offset of the bytes after it: queued small records cost one socket read between them instead of
+    /// two per record, and slicing never copies the unread tail.
+    // local
+    // !caps: !io
+    fn tls_buf_record(fd: i64, buf: String, off: i64, deadline: i64) -> P {
+        let result = {
+            let ok5 = (al_wrap((buf.len() - off)) >= 5);
+            let b0 = (if al_truthy(&(ok5)) { buf } else { tls_fill_at(fd, buf, off, 5, deadline) });
+            let b: String = (if b0.is_none() { "" } else { b0 });
+            let o = (if al_truthy(&(ok5)) { off } else { 0 });
+            let hdr = if b0.is_none() {
+                ""
+            } else {
+                (&b[o..al_wrap((o + 5))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            };
+            if (!al_truthy(&(tls_record_header_ok(hdr)))) {
+                None
+            } else {
+                let n = al_wrap((5 + u16_be_at(hdr, 3)));
+                let okb = (al_wrap((b.len() - o)) >= n);
+                let all = (if al_truthy(&(okb)) { b } else { tls_fill_at(fd, b, o, n, deadline) });
+                let o2 = (if al_truthy(&(okb)) { o } else { 0 });
+                let end = al_wrap((o2 + n));
+                if all.is_none() {
+                    None
+                } else if (end == all.len()) {
+                    vec![
+                        vec![
+                            al_at(hdr, 0),
+                            hdr,
+                            (&all[al_wrap((o2 + 5))..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                        ],
+                        "",
+                        0
+                    ]
+                } else {
+                    vec![
+                        vec![
+                            al_at(hdr, 0),
+                            hdr,
+                            (&all[al_wrap((o2 + 5))..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                        ],
+                        all,
+                        end
+                    ]
+                }
+            }
+        };
+        debug_assert!(al_truthy(&(tuple(tlsrecord, str, i64))));
+        result
+    }
+
     /// Coalesced and fragmented NewSessionTicket/KeyUpdate records reassemble; a KeyUpdate that is not last in
     /// its record, an unknown request value, a server-bound ticket or an unexpected type are all rejected.
     // local
@@ -3088,7 +3280,7 @@ pub mod acr_tls {
             make_word64(0, 7),
             sec,
             sec,
-            make_tlsmeta(None, 4867, "", "")
+            make_tlsconnmeta(None, 4867, "", "", "", 0)
         );
         let ku = concat(bytes_byte(24), bytes_u24_be(1), bytes_byte(1));
         let nst = concat(bytes_byte(4), bytes_u24_be(15), bytes_u32_be(3600), bytes_u32_be(0), bytes_byte(1), "a", bytes_u16_be(1), "b", bytes_u16_be(0));
@@ -3195,23 +3387,23 @@ pub mod acr_tls {
 
     /// Negotiated cipher suite code: 4865 (TLS_AES_128_GCM_SHA256) or 4867 (TLS_CHACHA20_POLY1305_SHA256).
     pub fn acr_tls_cipher(conn: TLSConnection) -> i64 {
-        tlsmeta_cipher(tlsconnection_meta(conn))
+        tlsconnmeta_cipher(tlsconnection_meta(conn))
     }
 
     /// Negotiated ALPN protocol, or "" when none was agreed.
     pub fn acr_tls_alpn(conn: TLSConnection) -> String {
-        tlsmeta_alpn(tlsconnection_meta(conn))
+        tlsconnmeta_alpn(tlsconnection_meta(conn))
     }
 
     /// Whether this endpoint owes the peer a TLS 1.3 KeyUpdate response.
     pub fn acr_tls_update_owed(conn: TLSConnection) -> bool {
-        tlsmeta_update_owed(tlsconnection_meta(conn))
+        tls_update_owed(conn)
     }
 
     /// DER leaf certificate the peer authenticated with: the server certificate on a client connection, the
     /// verified client certificate on an mTLS server connection, or "" when the peer sent none.
     pub fn acr_tls_peer_cert(conn: TLSConnection) -> String {
-        tlsmeta_peer_cert(tlsconnection_meta(conn))
+        tlsconnmeta_peer_cert(tlsconnection_meta(conn))
     }
 
     /// Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper.

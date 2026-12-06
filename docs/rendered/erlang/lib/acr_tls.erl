@@ -1,12 +1,20 @@
-% [Alien pure view (erlang) | 159 fns, 2 structs | 50 effectful]
+% [Alien pure view (erlang) | 166 fns, 3 structs | 54 effectful]
 % effects: spawn=3
 -module(acr_tls).
 -export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_read/2, acr_tls_close_notify/1, acr_tls_close/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
 -export_type([aeskeys/0]).
 
+%% Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite, the ALPN protocol
+%% ("" for none), the authenticated peer leaf DER ("" when none), and ciphertext read ahead past the last record
+%% (unread bytes of rbuf from offset roff).
+-record(tlsconnmeta, {update_owed, cipher, alpn, peer_cert, rbuf, roff}).
+
 %% Opaque application traffic state; use only the latest returned state for each socket. It keeps
 %% both traffic secrets for KeyUpdate and per-connection metadata. The field count is a stable
-%% interface: lib/acr_http.aln and tests match all 11 positions to read fd.
+%% interface: lib/acr_http.aln, lib/acr_grpc*.aln and tests match all 11 positions to read fd.
+%% The handshake reads exact records, so a fresh connection holds no read-ahead; acr-tls-read keeps what it reads
+%% ahead in the metadata. lib/acr_grpc_tls.aln splits a connection without its metadata, which lib/acr_grpc.aln does
+%% right after the handshake; a split after acr-tls-read would drop read-ahead and fail closed on the next record.
 -record(tlsconnection, {fd, client, c_key, c_iv, s_key, s_iv, c_seq, s_seq, c_secret, s_secret, meta}).
 
 %% Server handshake profile: certificate chain, signing key and kind ('ed25519 or 'p256), ALPN protocols in
@@ -341,11 +349,18 @@ x25519_scalarmult(K, U) ->
             x25519_ladder(x25519_clamp_scalar(K), Coord, 254, fp_small(1), fp_small(0), Coord, fp_small(1), 0)
     end.
 
-%% X25519 base-point multiplication (u = 9).
+%% X25519 base-point multiplication (u = 9) through the birationally equivalent Ed25519 base point: the fixed-base
+%% comb gives [k]B and u = (1 + y) / (1 - y) = (Z + Y) / (Z - Y), byte-identical to the ladder on u = 9.
 % -spec x25519_base(string()) -> string().
 x25519_base(K) ->
-    Base9 = (bytes_byte(9) ++ zero_bytes(31)),
-    x25519_scalarmult(K, Base9).
+    case (not (al_len(K) =:= 32)) of
+        true -> error("X25519 requires 32-byte inputs");
+        false ->
+            Pt = ed_scalarmult_base(x25519_clamp_scalar(K)),
+            Y = al_nth(1, Pt),
+            Z = al_nth(2, Pt),
+            fp_to_bytes(fp_mul(fp_add(Z, Y), fp_inv(fp_sub(Z, Y))))
+    end.
 
 %% Emit 20-round unrolled ChaCha20 keystream XOR into flat let* locals so state stays in registers.
 % @macro
@@ -1220,15 +1235,65 @@ ed_window_loop(Scalar, Tbl, Secret, W, Acc) ->
 ed_scalarmult(Scalar, Tbl, Secret) ->
     ed_window_loop(Scalar, Tbl, Secret, 63, ed_identity()).
 
-%% The masked and direct table walks must agree, including the all-ones digit and [L]B = identity.
+%% Add a comb entry (Niels y+x, y-x, 2dxy with z = 1) to an extended point in seven products. A negative digit
+%% swaps y+x with y-x and negates 2dxy under masks, so the sign never selects a branch.
+% local
+% -spec ed_comb_madd(list(field()), {list(field()), integer()}) -> list(field()).
+ed_comb_madd(P, Entry) ->
+    N = al_car(Entry),
+    Neg = al_cdr(Entry),
+    Ypx = al_nth(0, N),
+    Ymx = al_nth(1, N),
+    T2d = al_nth(2, N),
+    Qp = fp_select(Ypx, Ymx, Neg),
+    Qm = fp_select(Ymx, Ypx, Neg),
+    Qt = fp_select(T2d, fp_sub(fp_small(0), T2d), Neg),
+    X1 = al_nth(0, P),
+    Y1 = al_nth(1, P),
+    Z1 = al_nth(2, P),
+    A = fp_mul(fp_sub(Y1, X1), Qm),
+    B = fp_mul(fp_add(Y1, X1), Qp),
+    C = fp_mul(al_nth(3, P), Qt),
+    Dd = fp_add(Z1, Z1),
+    E = fp_sub(B, A),
+    F = fp_sub(Dd, C),
+    G = fp_add(Dd, C),
+    H = fp_add(B, A),
+    [fp_mul(E, F), fp_mul(G, H), fp_mul(F, G), fp_mul(E, H)].
+
+%% Add the comb entries of digits i, i+2, .. 63 (row i/2 each) to acc.
+% local
+% -spec ed_comb_loop(list(integer()), integer(), list(field())) -> list(field()).
+ed_comb_loop(E, I, Acc) ->
+    case (I > 63) of
+        true -> Acc;
+        false -> ed_comb_loop(E, al_wrap((I + 2)), ed_comb_madd(Acc, ed_comb_entry((I bsr 1), al_at(E, I))))
+    end.
+
+%% Fixed-base [s]B for a 32-byte scalar below 2^255 from the precomputed comb: the odd digits, four doublings,
+%% then the even digits (64 masked lookups and mixed additions, no secret-dependent branch or index).
+% local
+% -spec ed_scalarmult_base(string()) -> list(field()).
+ed_scalarmult_base(S) ->
+    E = ed_comb_digits(S),
+    Odd = ed_comb_loop(E, 1, ed_identity()),
+    ed_comb_loop(E, 0, ed_point_double(ed_point_double(ed_point_double(ed_point_double(Odd))))).
+
+%% The masked and direct table walks and the fixed-base comb must agree, including the all-ones digit and
+%% [L]B = identity.
 % local
 % -spec ed_window_self_check() -> boolean().
 ed_window_self_check() ->
     Tbl = ed_table(ed_b()),
     K = (bytes_u64(-1) ++ bytes_u64(81985529216486895) ++ zero_bytes(15) ++ bytes_byte(15)),
+    K2 = (bytes_u64(-1) ++ bytes_u64(-1) ++ bytes_u64(-1) ++ bytes_u64(9223372036854775807)),
     Lb = decimal_to_le32("7237005577332262213973186563042994240857116359379907606001950938285454250989"),
-    ((ed_encode_point(ed_scalarmult(K, Tbl, true)) =:= ed_encode_point(ed_scalarmult(K, Tbl, nil))) andalso
-        (ed_encode_point(ed_scalarmult(Lb, Tbl, true)) =:= ed_encode_point(ed_identity()))).
+    Kb = ed_encode_point(ed_scalarmult(K, Tbl, true)),
+    ((Kb =:= ed_encode_point(ed_scalarmult(K, Tbl, nil))) andalso
+        (Kb =:= ed_encode_point(ed_scalarmult_base(K))) andalso
+        (ed_encode_point(ed_scalarmult(K2, Tbl, nil)) =:= ed_encode_point(ed_scalarmult_base(K2))) andalso
+        (ed_encode_point(ed_scalarmult(Lb, Tbl, true)) =:= ed_encode_point(ed_identity())) andalso
+        (ed_encode_point(ed_scalarmult_base(Lb)) =:= ed_encode_point(ed_identity()))).
 
 %% ed-decode-point accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
 %% y = p + 3 is rejected. No signature can expose a decoder that reduces y mod p (every point with y < 19 is torsion
@@ -1306,7 +1371,7 @@ ed_decode_point(S) ->
 ed25519_pubkey(Seed) ->
     Expanded = ed_expand_secret(Seed),
     A = al_car(Expanded),
-    ed_encode_point(ed_scalarmult(A, ed_table(ed_b()), true)).
+    ed_encode_point(ed_scalarmult_base(A)).
 
 %% Sign a message with Ed25519 (returns 64-byte signature) from a 32-byte seed.
 % -spec ed25519_sign(string(), string()) -> string().
@@ -1325,14 +1390,13 @@ ed_sign_core(Seed, Pub, Msg) ->
     Expanded = ed_expand_secret(Seed),
     A = al_car(Expanded),
     Prefix = al_cdr(Expanded),
-    Btbl = ed_table(ed_b()),
     Pub_1 = case (Pub =:= nil orelse Pub =:= []) of
-        true -> ed_encode_point(ed_scalarmult(A, Btbl, true));
+        true -> ed_encode_point(ed_scalarmult_base(A));
         false -> Pub
     end,
     RHash = sha512((Prefix ++ Msg)),
     RSc = ed_hash_to_scalar(RHash),
-    REnc = ed_encode_point(ed_scalarmult(RSc, Btbl, true)),
+    REnc = ed_encode_point(ed_scalarmult_base(RSc)),
     KHash = sha512((REnc ++ Pub_1 ++ Msg)),
     K = ed_hash_to_scalar(KHash),
     Sv = decimal_to_le32(al_str(al_mod((al_int(le32_decimal(RSc)) + (al_int(le32_decimal(K)) * al_int(le32_decimal(A)))), 7237005577332262213973186563042994240857116359379907606001950938285454250989))),
@@ -1383,7 +1447,7 @@ ed25519_verify(Pub, Msg, Sig) ->
                         true -> nil;
                         false ->
                             K = ed_hash_to_scalar(sha512((RBytes ++ Pub ++ Msg))),
-                            Sb = ed_scalarmult(Sv, ed_table(ed_b()), nil),
+                            Sb = ed_scalarmult_base(Sv),
                             Ka = ed_scalarmult(K, ed_table(A), nil),
                             ed_point_eq(Sb, ed_point_add(R, Ka))
                     end
@@ -1439,6 +1503,21 @@ acr_tls_self_signed_cert() ->
     Sig = ed25519_sign(Seed, Tbs),
     Cert = der_seq((Tbs ++ SigAlg ++ der_bitstring(Sig))),
     al_cons(Cert, Seed).
+
+make_tlsconnmeta(UpdateOwed, Cipher, Alpn, PeerCert, Rbuf, Roff) -> #tlsconnmeta{update_owed = UpdateOwed, cipher = Cipher, alpn = Alpn, peer_cert = PeerCert, rbuf = Rbuf, roff = Roff}.
+tlsconnmeta_p(X) -> is_record(X, tlsconnmeta).
+tlsconnmeta_update_owed(#tlsconnmeta{update_owed = Val}) -> Val.
+tlsconnmeta_with_update_owed(Rec, Val) -> Rec#tlsconnmeta{update_owed = Val}.
+tlsconnmeta_cipher(#tlsconnmeta{cipher = Val}) -> Val.
+tlsconnmeta_with_cipher(Rec, Val) -> Rec#tlsconnmeta{cipher = Val}.
+tlsconnmeta_alpn(#tlsconnmeta{alpn = Val}) -> Val.
+tlsconnmeta_with_alpn(Rec, Val) -> Rec#tlsconnmeta{alpn = Val}.
+tlsconnmeta_peer_cert(#tlsconnmeta{peer_cert = Val}) -> Val.
+tlsconnmeta_with_peer_cert(Rec, Val) -> Rec#tlsconnmeta{peer_cert = Val}.
+tlsconnmeta_rbuf(#tlsconnmeta{rbuf = Val}) -> Val.
+tlsconnmeta_with_rbuf(Rec, Val) -> Rec#tlsconnmeta{rbuf = Val}.
+tlsconnmeta_roff(#tlsconnmeta{roff = Val}) -> Val.
+tlsconnmeta_with_roff(Rec, Val) -> Rec#tlsconnmeta{roff = Val}.
 
 make_tlsconnection(Fd, Client, CKey, CIv, SKey, SIv, CSeq, SSeq, CSecret, SSecret, Meta) -> #tlsconnection{fd = Fd, client = Client, c_key = CKey, c_iv = CIv, s_key = SKey, s_iv = SIv, c_seq = CSeq, s_seq = SSeq, c_secret = CSecret, s_secret = SSecret, meta = Meta}.
 tlsconnection_p(X) -> is_record(X, tlsconnection).
@@ -1859,10 +1938,11 @@ tls_connect_impl(Host, Port, Cfg, TimeoutMs) ->
             case (Fd =:= nil orelse Fd =:= []) of
                 true -> nil;
                 false ->
-                    Priv = random32(),
+                    Rnd = random32_pair(),
+                    Priv = al_car(Rnd),
                     Pub = x25519_base(Priv),
                     Ch = tls_build_client_hello(
-                        random32(),
+                        al_cdr(Rnd),
                         Pub,
                         tlsclientcfg_sni(Cfg),
                         tlsclientcfg_ciphers(Cfg),
@@ -2424,7 +2504,7 @@ tls_app_connection(Fd, Ak, Client, Cipher, Alpn, Peer) ->
         tls_seq_zero(),
         maps:get('c-ap', Ak, nil),
         maps:get('s-ap', Ak, nil),
-        make_tlsmeta(nil, Cipher, Alpn, Peer)
+        make_tlsconnmeta(nil, Cipher, Alpn, Peer, "", 0)
     ).
 
 %% Send the client's second flight, then install application keys derived from the transcript through
@@ -2697,13 +2777,14 @@ tls_server_retry(Fd, Cfg, Deadline, Ch1, Hello1, Cipher) ->
 % !caps: (!io !fs-ro)
 % -spec tls_server_hello(integer(), tlsservercfg(), integer(), string(), tlshello(), integer(), boolean()) -> tlsconnection() | nil.
 tls_server_hello(Fd, Cfg, Deadline, Prefix, Hello, Cipher, CcsSent) ->
-    Priv = random32(),
+    Rnd = random32_pair(),
+    Priv = al_car(Rnd),
     Shared = tls_shared_secret(Priv, al_at(Hello, 0)),
     Sid = al_at(Hello, 1),
     case (Shared =:= nil orelse Shared =:= []) of
         true -> tls_abort(Fd);
         false ->
-            Sh = tls_build_server_hello(random32(), x25519_base(Priv), Sid, Cipher),
+            Sh = tls_build_server_hello(al_cdr(Rnd), x25519_base(Priv), Sid, Cipher),
             Tr = (Prefix ++ Sh),
             Hk = tls13_derive_hs_secrets(Shared, sha256(Tr), tls_cipher_key_len(Cipher)),
             case (al_null(tls_write_record(Fd, 22, Sh)) orelse
@@ -2899,7 +2980,7 @@ tls_server_client_fin(Fd, Hk, Tr, Ftr, Deadline, Seq, Buf, AllowCcs, Cipher, Alp
 % local
 % -spec tls_update_owed(tlsconnection()) -> boolean().
 tls_update_owed(C) ->
-    tlsmeta_update_owed(tlsconnection_meta(C)).
+    tlsconnmeta_update_owed(tlsconnection_meta(C)).
 
 %% Copy the state with one direction's traffic secret, key, IV and sequence replaced.
 % local
@@ -2940,10 +3021,7 @@ tls_set_dir(C, ClientDir, Secret, Key, Iv, Seq, Owed) ->
             true -> tlsconnection_s_secret(C);
             false -> Secret
         end,
-        begin
-            M = tlsconnection_meta(C),
-            make_tlsmeta(Owed, tlsmeta_cipher(M), tlsmeta_alpn(M), tlsmeta_peer_cert(M))
-        end
+        tlsconnmeta_with_update_owed(tlsconnection_meta(C), Owed)
     ).
 
 %% Copy the state with one current direction's record sequence advanced.
@@ -2987,7 +3065,7 @@ tls_rotate(C, ClientDir, Owed) ->
         C,
         ClientDir,
         Next,
-        hkdf_expand_label(Next, "key", "", tls_cipher_key_len(tlsmeta_cipher(tlsconnection_meta(C)))),
+        hkdf_expand_label(Next, "key", "", tls_cipher_key_len(acr_tls_cipher(C))),
         hkdf_expand_label(Next, "iv", "", 12),
         tls_seq_zero(),
         Owed
@@ -3138,7 +3216,12 @@ tls_read_loop(Conn, Deadline, Pend, Have, Want, Budget) ->
     case ((Budget =< 0) orelse (not al_truthy(tls_seq_ok(Seq)))) of
         true -> nil;
         false ->
-            Rec = tls_read_record(tlsconnection_fd(Conn), Deadline),
+            M = tlsconnection_meta(Conn),
+            Rr = tls_buf_record(tlsconnection_fd(Conn), tlsconnmeta_rbuf(M), tlsconnmeta_roff(M), Deadline),
+            Rec = case (Rr =:= nil orelse Rr =:= []) of
+                true -> nil;
+                false -> al_at(Rr, 0)
+            end,
             Dec = case (Rec =:= nil orelse Rec =:= []) of
                 true -> nil;
                 false ->
@@ -3160,7 +3243,24 @@ tls_read_loop(Conn, Deadline, Pend, Have, Want, Budget) ->
                 false ->
                     Ct = al_car(Dec),
                     Body = al_cdr(Dec),
-                    Next = tls_update_seq(Conn, (not al_truthy(Client)), tls_seq_next(Seq)),
+                    C1 = tls_update_seq(Conn, (not al_truthy(Client)), tls_seq_next(Seq)),
+                    M1 = tlsconnmeta_with_rbuf(
+                        tlsconnection_meta(C1),
+                        case (Rr =:= nil orelse Rr =:= []) of
+                            true -> "";
+                            false -> al_at(Rr, 1)
+                        end
+                    ),
+                    Next = tlsconnection_with_meta(
+                        C1,
+                        tlsconnmeta_with_roff(
+                            M1,
+                            case (Rr =:= nil orelse Rr =:= []) of
+                                true -> 0;
+                                false -> al_at(Rr, 2)
+                            end
+                        )
+                    ),
                     case (Ct =:= 22) of
                         true -> Sp = tls_ph_split(Body, 0, Pend, Have, Want, nil, Client),
                         case (Sp =:= nil orelse Sp =:= []) of
@@ -3190,6 +3290,114 @@ end);
             end
     end.
 
+%% Join socket reads (newest first in acc) until have reaches need, sharing one deadline; nil on EOF, error or
+%% timeout (acr-tls-read's nil is terminal, so bytes read before it are dropped as the exact reader dropped them).
+%% A read asks for 4 KiB, the runtime's stack-buffer size, or for the missing bytes plus 4 KiB.
+% local
+% !caps: !io
+% -spec tls_fill_loop(integer(), integer(), integer(), integer(), list(string())) -> string() | nil.
+tls_fill_loop(Fd, Have, Need, Deadline, Acc) ->
+    case (Have >= Need) of
+        true ->
+            case al_null(al_cdr(Acc)) of
+                true -> al_car(Acc);
+                false -> bytes_concat(lists:reverse(Acc))
+            end;
+        false ->
+            Miss = al_wrap((Need - Have)),
+            C = acr_tcp_read_opt(
+                Fd,
+                case (Miss > 4096) of
+                    true -> al_wrap((Miss + 4096));
+                    false -> 4096
+                end,
+                tls_ms_left(Deadline)
+            ),
+            case ((C =:= nil orelse C =:= []) orelse (al_len(C) =:= 0)) of
+                true -> nil;
+                false -> tls_fill_loop(Fd, al_wrap((Have + al_len(C))), Need, Deadline, al_cons(C, Acc))
+            end
+    end.
+
+%% Read-ahead buffer buf extended to at least need bytes.
+% local
+% !caps: !io
+% -spec tls_fill(integer(), string(), integer(), integer()) -> string() | nil.
+tls_fill(Fd, Buf, Need, Deadline) ->
+    case (al_len(Buf) >= Need) of
+        true -> Buf;
+        false -> case (al_len(Buf) =:= 0) of
+            true -> tls_fill_loop(Fd, 0, Need, Deadline, nil);
+            false -> tls_fill_loop(Fd, al_len(Buf), Need, Deadline, [Buf])
+        end
+    end.
+
+%% The read-ahead bytes buf[off..] extended to at least need bytes (from offset 0 once anything is read).
+% local
+% !caps: !io
+% -spec tls_fill_at(integer(), string(), integer(), integer(), integer()) -> string() | nil.
+tls_fill_at(Fd, Buf, Off, Need, Deadline) ->
+    tls_fill(
+        Fd,
+        case (Off =:= 0) of
+            true -> Buf;
+            false -> al_sub(Buf, Off, al_len(Buf))
+        end,
+        Need,
+        Deadline
+    ).
+
+%% Slice one bounded record out of the read-ahead bytes buf[off..], reading only what is missing, and return it with
+%% the buffer and offset of the bytes after it: queued small records cost one socket read between them instead of
+%% two per record, and slicing never copies the unread tail.
+% local
+% !caps: !io
+% -spec tls_buf_record(integer(), string(), integer(), integer()) -> a__p().
+tls_buf_record(Fd, Buf, Off, Deadline) ->
+    Result_1 = begin
+        Ok5 = (al_wrap((al_len(Buf) - Off)) >= 5),
+        B0 = case al_truthy(Ok5) of
+            true -> Buf;
+            false -> tls_fill_at(Fd, Buf, Off, 5, Deadline)
+        end,
+        B = case (B0 =:= nil orelse B0 =:= []) of
+            true -> "";
+            false -> B0
+        end,
+        O = case al_truthy(Ok5) of
+            true -> Off;
+            false -> 0
+        end,
+        Hdr = case (B0 =:= nil orelse B0 =:= []) of
+            true -> "";
+            false -> al_sub(B, O, al_wrap((O + 5)))
+        end,
+        case (not al_truthy(tls_record_header_ok(Hdr))) of
+            true -> nil;
+            false ->
+                N = al_wrap((5 + u16_be_at(Hdr, 3))),
+                Okb = (al_wrap((al_len(B) - O)) >= N),
+                All = case al_truthy(Okb) of
+                    true -> B;
+                    false -> tls_fill_at(Fd, B, O, N, Deadline)
+                end,
+                O2 = case al_truthy(Okb) of
+                    true -> O;
+                    false -> 0
+                end,
+                End = al_wrap((O2 + N)),
+                case (All =:= nil orelse All =:= []) of
+                    true -> nil;
+                    false -> case (End =:= al_len(All)) of
+                        true -> al_vec([al_vec([al_at(Hdr, 0), Hdr, al_sub(All, al_wrap((O2 + 5)), End)]), "", 0]);
+                        false -> al_vec([al_vec([al_at(Hdr, 0), Hdr, al_sub(All, al_wrap((O2 + 5)), End)]), All, End])
+                    end
+                end
+        end
+    end,
+    al_assert(al_truthy(tuple(tlsrecord, str, i64)), "ensures"),
+    Result_1.
+
 %% Coalesced and fragmented NewSessionTicket/KeyUpdate records reassemble; a KeyUpdate that is not last in
 %% its record, an unknown request value, a server-bound ticket or an unexpected type are all rejected.
 % local
@@ -3208,7 +3416,7 @@ tls_post_hs_self_check() ->
         make_word64(0, 7),
         Sec,
         Sec,
-        make_tlsmeta(nil, 4867, "", "")
+        make_tlsconnmeta(nil, 4867, "", "", "", 0)
     ),
     Ku = (bytes_byte(24) ++ bytes_u24_be(1) ++ bytes_byte(1)),
     Nst = (bytes_byte(4) ++ bytes_u24_be(15) ++ bytes_u32_be(3600) ++ bytes_u32_be(0) ++ bytes_byte(1) ++ "a" ++ bytes_u16_be(1) ++ "b" ++ bytes_u16_be(0)),
@@ -3286,23 +3494,23 @@ acr_tls_close(Conn) ->
 %% Negotiated cipher suite code: 4865 (TLS_AES_128_GCM_SHA256) or 4867 (TLS_CHACHA20_POLY1305_SHA256).
 % -spec acr_tls_cipher(tlsconnection()) -> integer().
 acr_tls_cipher(Conn) ->
-    tlsmeta_cipher(tlsconnection_meta(Conn)).
+    tlsconnmeta_cipher(tlsconnection_meta(Conn)).
 
 %% Negotiated ALPN protocol, or "" when none was agreed.
 % -spec acr_tls_alpn(tlsconnection()) -> string().
 acr_tls_alpn(Conn) ->
-    tlsmeta_alpn(tlsconnection_meta(Conn)).
+    tlsconnmeta_alpn(tlsconnection_meta(Conn)).
 
 %% Whether this endpoint owes the peer a TLS 1.3 KeyUpdate response.
 % -spec acr_tls_update_owed(tlsconnection()) -> boolean().
 acr_tls_update_owed(Conn) ->
-    tlsmeta_update_owed(tlsconnection_meta(Conn)).
+    tls_update_owed(Conn).
 
 %% DER leaf certificate the peer authenticated with: the server certificate on a client connection, the
 %% verified client certificate on an mTLS server connection, or "" when the peer sent none.
 % -spec acr_tls_peer_cert(tlsconnection()) -> string().
 acr_tls_peer_cert(Conn) ->
-    tlsmeta_peer_cert(tlsconnection_meta(Conn)).
+    tlsconnmeta_peer_cert(tlsconnection_meta(Conn)).
 
 %% Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper.
 % local
