@@ -264,7 +264,9 @@
                                    (xa-gtrec-field-types (xa-gtrec-f-fields fa) nil)) subst)))
 
 ;; Record-against-record subtyping (Section 4.3): width rules for closed / open / row-polymorphic expected
-;; records, optional-key rules, row binding (a rigid row absorbs no label), then covariant field pairs.
+;; records, optional-key rules, row binding (a rigid row absorbs no label), then covariant field pairs. An extra
+;; actual field owing a negative effect claim is never forgotten: neither an anonymous `&open` tail nor a row
+;; variable (whose generic body may widen it to a map) may absorb it, so the tail of every open record owes none.
 (def xa-gtrec-unify-rr (fa fe rem subst n)
   (let* ((c (xa-gtrec-cmp (xa-gtrec-f-fields fa) (xa-gtrec-f-fields fe) t nil nil nil))
          (extra (nth 2 c))
@@ -277,6 +279,7 @@
       ((null (xa-gtrec-all-opt-p missing)) (cons nil subst))
       ((and (not (null missing)) a-open) (cons nil subst))
       ((and (null (xa-gtrec-f-open fe)) (or a-open (not (null extra)))) (cons nil subst))
+      ((xa-gtrec-neg-claim-p extra subst) (cons nil subst))
       ((null erow) (xa-gtyp-unify-loop-n (xa-gtrec-push-pairs (nth 1 c) rem) subst n))
       ((equal (car erow) "uv")
        (if (xa-gtrec-row-occurs-p erow fa subst)
@@ -911,7 +914,16 @@
         (if (and (pairp (xa-gtrec-f-row fe)) (equal (car (xa-gtrec-f-row fe)) "tp") (pairp (nth 2 c)))
           (cat "row " (cat (xa-gtrec-row-name (xa-gtrec-f-row fe)) (cat " is rigid and absorbs no key; got " (car (car (nth 2 c))))))
           nil)
+        (xa-gtrec-why-neg-extra (nth 2 c) subst)
         (xa-gtrec-why-pairs (xa-gtrec-f-fields fa) (xa-gtrec-f-fields fe) subst))))
+
+;; First extra actual field owing a negative effect claim, which an open expected record or row would forget.
+(def xa-gtrec-why-neg-extra (extra subst)
+  (cond
+    ((null extra) nil)
+    ((xa-gtyp-eff-claim-neg-p (nth 2 (car extra)) subst)
+     (cat "record key " (cat (car (car extra)) " carries a negative effect claim and cannot be forgotten by an open record or row")))
+    (t (xa-gtrec-why-neg-extra (cdr extra) subst))))
 
 ;; Explanation of a record-related mismatch between an actual and an expected type (or nil when neither side is a
 ;; record): missing / extra / optional keys, wrong field types, and maps that prove no record key.
