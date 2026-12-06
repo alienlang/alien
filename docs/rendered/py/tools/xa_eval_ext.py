@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1457 fns, 0 structs | 161 effectful]
+# [Alien pure view (python) | 1459 fns, 0 structs | 161 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -19376,7 +19376,8 @@ def xae_nfl_pk3(rev, i, ma, mb, mc, stk):
     if (rev is None):
         return stk
     else:
-        return xae_nfl_pk3(tail(rev), al_wrap((i - 1)), ma, mb, mc, cons(cons((ma if al_num_eq(i, 0) else (mb if al_num_eq(i, 1) else mc)), head(rev)), stk))
+        m = (ma if al_num_eq(i, 0) else (mb if al_num_eq(i, 1) else mc))
+        return xae_nfl_pk3(tail(rev), al_wrap((i - 1)), ma, mb, mc, cons(cons(m, head(rev)), stk))
 
 # Counts cons cells along the spine of a possibly improper list for iterative f64-literal reconstruction.
 def xae_nfl_list_len(x, n):
@@ -19398,6 +19399,22 @@ def xae_nfl_pop_n(n: int, vals: list[Any], acc) -> tuple[Any, Any]:
         return cons(acc, vals)
     else:
         return xae_nfl_pop_n(al_wrap((n - 1)), tail(vals), cons(head(vals), acc))
+
+# True when rebuilt spine `a` has every element and its terminal tail `eq` to `b` (for O(n) copy-on-write).
+def xae_nfl_same_p(a, b):
+    if al_eq(a, b):
+        return True
+    elif (pairp(a) and pairp(b) and al_eq(head(a), head(b))):
+        return xae_nfl_same_p(tail(a), tail(b))
+    else:
+        return None
+
+# True when rebuilt element list `xs` matches vector `v` from index `i` elementwise by `eq`.
+def xae_nfl_vec_same_p(xs, v, i):
+    if (xs is None):
+        return True
+    else:
+        return (xae_nfl_vec_same_p(tail(xs), v, al_wrap((i + 1))) if al_eq(head(xs), al_at(v, i)) else None)
 
 # Wraps an f64 literal as (quote x) in code position, leaves it bare in quoted data and quasiquote templates, and rejects it as a case key.
 def xae_nfl_f64_atom(kind, x):
@@ -19446,20 +19463,20 @@ def xae_nfl_visit_qq_pair(kind, x, stk, vals):
         n = xae_nfl_list_len(x, 0)
         dtl = xae_nfl_list_tail(x)
         stk1 = (
-            cons(cons(kind, dtl), cons(cons(7, n), stk))
+            cons(cons(kind, dtl), cons(cons(7, cons(n, x)), stk))
             if (not (dtl is None))
-            else cons(cons(2, cons(n, None)), stk)
+            else cons(cons(2, [n, None, x]), stk)
         )
         return xae_nfl_loop(xae_nfl_pk3(xae_nfl_rev_kids(x, None), al_wrap((n - 1)), kind, kind, kind, stk1), vals)
     elif ((al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")) and
         pairp(tl) and
         (tail(tl) is None)):
         nk = (1 if al_num_eq(kind, 10) else al_wrap((kind - 1)))
-        return xae_nfl_loop(cons(cons(1, hd), cons(cons(nk, head(tl)), cons(cons(2, cons(2, None)), stk))), vals)
+        return xae_nfl_loop(cons(cons(1, hd), cons(cons(nk, head(tl)), cons(cons(2, [2, None, x]), stk))), vals)
     elif (al_equal(hn, "quasiquote") and pairp(tl) and (tail(tl) is None)):
-        return xae_nfl_loop(cons(cons(1, hd), cons(cons(al_wrap((kind + 1)), head(tl)), cons(cons(2, cons(2, None)), stk))), vals)
+        return xae_nfl_loop(cons(cons(1, hd), cons(cons(al_wrap((kind + 1)), head(tl)), cons(cons(2, [2, None, x]), stk))), vals)
     else:
-        return xae_nfl_loop(cons(cons(kind, hd), cons(cons(kind, tl), cons(cons(8, None), stk))), vals)
+        return xae_nfl_loop(cons(cons(kind, hd), cons(cons(kind, tl), cons(cons(8, x), stk))), vals)
 
 # Expands a pair node into child work items and a reconstruction frame on the iterative f64-literal normalizer stack.
 def xae_nfl_visit_pair(kind, x, stk, vals):
@@ -19471,9 +19488,9 @@ def xae_nfl_visit_pair(kind, x, stk, vals):
         hn = (string_downcase(str(head(x))) if symbolp(head(x)) else "")
         md = xae_nfl_modes(kind, hn)
         stk1 = (
-            cons(cons(nth(2, md), tl), cons(cons(7, n), stk))
+            cons(cons(nth(2, md), tl), cons(cons(7, cons(n, x)), stk))
             if ((not (tl is None)) and (al_num_eq(kind, 4) or (al_num_eq(kind, 6) and f64p(tl))))
-            else cons(cons(2, cons(n, tl)), stk)
+            else cons(cons(2, [n, tl, x]), stk)
         )
         return xae_nfl_loop(xae_nfl_pk3(xae_nfl_rev_kids(x, None), al_wrap((n - 1)), head(md), nth(1, md), nth(2, md), stk1), vals)
 
@@ -19483,13 +19500,14 @@ def xae_nfl_visit(kind, x, stk, vals):
         return xae_nfl_visit_pair(kind, x, stk, vals)
     elif vecp(x):
         n = al_len(x)
-        return xae_nfl_loop(xae_nfl_push_vec_elems(x, al_wrap((n - 1)), xae_nfl_vec_mode(kind), cons(cons(3, n), stk)), vals)
+        return xae_nfl_loop(xae_nfl_push_vec_elems(x, al_wrap((n - 1)), xae_nfl_vec_mode(kind), cons(cons(3, cons(n, x)), stk)), vals)
     elif f64p(x):
         return xae_nfl_loop(stk, cons(xae_nfl_f64_atom(kind, x), vals))
     else:
         return xae_nfl_loop(stk, cons(x, vals))
 
-# Iterative stack machine normalizing code-position f64 literals to (quote <f64>) and rejecting float case keys.
+# Iterative stack machine normalizing code-position f64 literals to (quote <f64>) and rejecting float case keys,
+# reusing unchanged pairs and vectors by identity (`eq`) so shared datums never split.
 def xae_nfl_loop(stk, vals):
     if (stk is None):
         return head(vals)
@@ -19498,16 +19516,18 @@ def xae_nfl_loop(stk, vals):
         kind = head(fr)
         x = tail(fr)
         if al_num_eq(kind, 2):
-            pr = xae_nfl_pop_n(head(x), vals, tail(x))
-            return xae_nfl_loop(tail(stk), cons(head(pr), tail(pr)))
+            pr = xae_nfl_pop_n(head(x), vals, nth(1, x))
+            return xae_nfl_loop(tail(stk), cons((nth(2, x) if al_truthy(xae_nfl_same_p(head(pr), nth(2, x))) else head(pr)), tail(pr)))
         elif al_num_eq(kind, 3):
-            pr = xae_nfl_pop_n(x, vals, None)
-            return xae_nfl_loop(tail(stk), cons(vec(*head(pr)), tail(pr)))
+            pr = xae_nfl_pop_n(head(x), vals, None)
+            return xae_nfl_loop(tail(stk), cons((tail(x) if al_truthy(xae_nfl_vec_same_p(head(pr), tail(x), 0)) else vec(*head(pr))), tail(pr)))
         elif al_num_eq(kind, 7):
-            pr = xae_nfl_pop_n(x, tail(vals), head(vals))
-            return xae_nfl_loop(tail(stk), cons(head(pr), tail(pr)))
+            pr = xae_nfl_pop_n(head(x), tail(vals), head(vals))
+            return xae_nfl_loop(tail(stk), cons((tail(x) if al_truthy(xae_nfl_same_p(head(pr), tail(x))) else head(pr)), tail(pr)))
         elif al_num_eq(kind, 8):
-            return xae_nfl_loop(tail(stk), cons(cons(head(tail(vals)), head(vals)), tail(tail(vals))))
+            a = head(tail(vals))
+            d = head(vals)
+            return xae_nfl_loop(tail(stk), cons((x if (al_eq(a, head(x)) and al_eq(d, tail(x))) else cons(a, d)), tail(tail(vals))))
         else:
             return xae_nfl_visit(kind, x, tail(stk), vals)
 

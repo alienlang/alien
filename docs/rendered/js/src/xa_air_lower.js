@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 931 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 934 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -833,15 +833,6 @@ function xaAirLInternData(pfx, kind, key, payload, st) {
   }
 }
 
-/** Allocate a fresh deterministic module data label without string-key deduplication (for huge literal tables). */
-function xaAirLAllocData(pfx, kind, payload, st) {
-  const did = xaAirLStDataid(st);
-  const lbl = (pfx + numberToString(did));
-  const ndata = cons([lbl, kind, payload], xaAirLStDatarev(st));
-  const st1 = xaAirLStSetData(st, xaAirLStDatatbl(st), ndata, al_wrap((did + 1n)));
-  return cons(lbl, st1);
-}
-
 /** Push vector elements `i..n-1` onto the bounded-size traversal stack `stk` tail-recursively. */
 function xaAirLSmallVecPush(v, i, n, stk) {
   if ((i >= n)) {
@@ -1123,33 +1114,30 @@ function xaAirLMaterializeVecLits(x) {
 }
 
 /**
- * Intern a quoted cons-list constant in module data (deduplicating compact lists; avoiding megabyte key
- * formatting on giant literal tables) and emit an `h.const` referencing its label. No `(kind pair)` fact is
- * attached: speculative tag-5 header reads (`rt_b_at`, `vecp`) inside a branch the optimizer has not yet proven
- * dead would then be bounds-checked against the pair window `[-1..15]` and rejected by `xa-air-verify-mod`.
+ * Emit a quoted cons-list constant keyed by source datum identity `src` (distinct source literals never alias under
+ * `eq`, while copies sharing one source datum share its label). No `(kind pair)` fact is attached: speculative tag-5
+ * header reads (`rt_b_at`, `vecp`) inside a branch the optimizer has not yet proven dead would then be bounds-checked
+ * against the pair window `[-1..15]` and rejected by `xa-air-verify-mod`.
  */
-function xaAirLEmitPairData(p0, st) {
+function xaAirLEmitPairDataSrc(src, p0, st) {
   const p = xaAirLMaterializeVecLits(p0);
-  const dr = (
-    al_truthy(xaAirLSmallSexpP(p, null, 128n))
-      ? xaAirLInternData("pair_", "pair", ("P:" + xaStdFormatSexp(p)), p, st)
-      : xaAirLAllocData("pair_", "pair", p, st)
-  );
+  const dr = xaAirLIdentData("pair_", "pair", src, p, st);
   return xaAirLEmit1("v", "val", "h.const", [[sym("imm-data"), head(dr)]], tail(dr));
 }
 
 /**
- * Intern a constant vector literal in module data (deduplicating compact vectors) and emit an `h.const`
- * referencing its label with `(kind vec)` fact.
+ * Emit a constant vector literal keyed by source datum identity `src` (distinct source literals never alias under
+ * `eq`, while copies sharing one source datum share its label) with `(kind vec)` fact.
  */
-function xaAirLEmitVecData(v0, st) {
+function xaAirLEmitVecDataSrc(src, v0, st) {
   const v = xaAirLMaterializeVecLits(v0);
-  const dr = (
-    al_truthy(xaAirLSmallSexpP(v, null, 128n))
-      ? xaAirLInternData("vec_", "vec", ("V:" + xaStdFormatSexp(v)), v, st)
-      : xaAirLAllocData("vec_", "vec", v, st)
-  );
+  const dr = xaAirLIdentData("vec_", "vec", src, v, st);
   return xaAirLEmit1Facts("v", "val", "h.const", [[sym("imm-data"), head(dr)]], [["kind", "vec"]], tail(dr));
+}
+
+/** Emit a constant vector literal keyed by `v0`'s own object identity. */
+function xaAirLEmitVecData(v0, st) {
+  return xaAirLEmitVecDataSrc(v0, v0, st);
 }
 
 /** Emit an `h.const` producing an immediate symbol value. */
@@ -2718,14 +2706,14 @@ function xaAirLQuoteEval(qval, st) {
   } else if (symbolp(qval)) {
     return xaAirLEmitSym(symbolToString(qval), st);
   } else if (vecp(qval)) {
-    return xaAirLEmitVecData(qval, st);
+    return xaAirLEmitVecDataSrc(qval, qval, st);
   } else if (pairp(qval)) {
     if ((al_truthy(xaAirProperListP(qval)) &&
       symbolp(head(qval)) &&
       al_truthy(xaAirLSymEq(head(qval), "__xa_vec_lit")))) {
-      return xaAirLEmitVecData(xaAirListToVec(tail(qval)), st);
+      return xaAirLEmitVecDataSrc(qval, xaAirListToVec(tail(qval)), st);
     } else {
-      return xaAirLEmitPairData(qval, st);
+      return xaAirLEmitPairDataSrc(qval, qval, st);
     }
   } else {
     return xaAirLEmitNil(st);
@@ -7381,10 +7369,7 @@ function xaAirLWideCallForm(fexpr, args) {
   return [stringToSymbol("__xa_b_apply"), fexpr, cons(stringToSymbol("__xa_b_list"), args)];
 }
 
-/**
- * Lower list expressions by dispatching all special forms (`quote`, `lambda`, bindings,
- * control flow, regions, raw structs, `while`/`setq`) and function/builtin/tail-apply calls.
- */
+/** Lower list expressions, sending special forms and ordinary calls through separate dispatchers. */
 function xaAirLEvalCall(expr, env, inTail, wantMv, kstk, st) {
   if ((!al_truthy(xaAirProperListP(expr)))) {
     return xaAirLCont([sym("err"), "air-lower: improper list in call"], kstk, st);
@@ -7402,307 +7387,328 @@ function xaAirLEvalCall(expr, env, inTail, wantMv, kstk, st) {
       const argc = xaListLen(args);
       const fnSigs = xaAirLStFnsigs(st);
       const c0 = ((al_len(hn) > 0n) ? al_at(hn, 0n) : 0n);
-      if ((!al_truthy(xaAirLSpecialC0P(c0)))) {
-        return xaAirLEvalCallPlanned(hd, hn, argc, args, env, fnSigs, inTail, wantMv, kstk, st);
-      } else if (al_equal(hn, "quote")) {
-        if ((!(argc === 1n))) {
-          return xaAirLCont([sym("err"), "air-lower: quote expects 1 arg"], kstk, st);
-        } else {
-          const qr = xaAirLQuoteEval(head(args), st);
-          return xaAirLReturn([sym("ok"), head(qr)], inTail, wantMv, kstk, tail(qr));
-        }
-      } else if (((c0 === 95n) && al_equal(hn, "__xa_vec_lit"))) {
-        const r = xaAirLEmitVecData(xaAirListToVec(args), st);
-        return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
-      } else if (((c0 === 95n) && al_equal(hn, "__xa_ffi_cb"))) {
-        return xaAirLLowerFfiCb(expr, inTail, wantMv, kstk, st);
-      } else if (((c0 === 95n) && al_equal(hn, "__xa_uniq"))) {
-        if ((argc < 2n)) {
-          return xaAirLCont([sym("err"), "air-lower: malformed __xa_uniq"], kstk, st);
-        } else if ((al_truthy(inTail) || (!(al_equal(wantMv, 1n))) || (!stringp(head(args))))) {
-          return xaAirLEval(nth(1n, args), env, inTail, wantMv, kstk, st);
-        } else {
-          return xaAirLEval(nth(1n, args), env, null, 1n, cons([sym("uniq-mark"), head(args)], kstk), st);
-        }
-      } else if (al_equal(hn, "lambda")) {
-        if ((argc < 2n)) {
-          return xaAirLCont([sym("err"), "air-lower: lambda requires params and body"], kstk, st);
-        } else {
-          const lr = xaAirLLowerLambda(head(args), tail(args), env, st);
-          if (al_truthy(xaAirErrP(head(lr)))) {
-            return xaAirLCont([sym("err"), tail(head(lr))], kstk, tail(lr));
-          } else {
-            return xaAirLReturn([sym("ok"), tail(head(lr))], inTail, wantMv, kstk, tail(lr));
-          }
-        }
-      } else if (((c0 === 95n) && al_equal(hn, "__xa_while"))) {
-        if ((argc < 1n)) {
-          return xaAirLCont([sym("err"), "air-lower: __xa_while requires condition"], kstk, st);
-        } else {
-          const brh = xaAirLFreshBlk("wh_", st);
-          const hdrB = head(brh);
-          const brb = xaAirLFreshBlk("wb_", tail(brh));
-          const bodyB = head(brb);
-          const brx = xaAirLFreshBlk("wx_", tail(brb));
-          const exitB = head(brx);
-          const st1 = tail(brx);
-          const __th_1 = st1;
-          const __th_2 = xaAirLCloseBlk(xaAirLJumpTerm(hdrB, null, st1), __th_1);
-          const __th_3 = xaAirLOpenBlkMut(hdrB, null, ["loop-header"], __th_2);
-          return xaAirLEvalCond(head(args), env, bodyB, exitB, true, true, cons([sym("while-after-cond"), bodyB, exitB, tail(args), env, inTail, wantMv, hdrB], kstk), __th_3);
-        }
-      } else if (((c0 === 95n) && al_equal(hn, "__xa_setq"))) {
-        if ((!((argc === 2n) && symbolp(head(args))))) {
-          return xaAirLCont([sym("err"), "air-lower: __xa_setq requires var and expr"], kstk, st);
-        } else {
-          const nm = symbolToString(head(args));
-          const vh = xaSbGetVal(nm, env);
-          if ((!(pairp(vh) && al_eq(head(vh), sym("mut"))))) {
-            return xaAirLCont([sym("err"), ("air-lower: __xa_setq on non-mutable or unbound var " + nm)], kstk, st);
-          } else {
-            return xaAirLEval(nth(1n, args), env, null, 1n, cons([sym("setq-val"), nth(1n, vh), inTail, wantMv], kstk), st);
-          }
-        }
-      } else if (((c0 === 95n) && al_equal(hn, "__xa_raw_f64_struct"))) {
-        if ((argc < 1n)) {
-          return xaAirLCont([sym("err"), "air-lower: __xa_raw_f64_struct expects tag"], kstk, st);
-        } else {
-          return xaAirLEvalArgs(tail(args), env, sym("raw-f64-struct"), [head(args), inTail, wantMv], kstk, st);
-        }
-      } else if (((c0 === 95n) && al_equal(hn, "__xa_raw_i64_struct"))) {
-        if ((argc < 1n)) {
-          return xaAirLCont([sym("err"), "air-lower: __xa_raw_i64_struct expects tag"], kstk, st);
-        } else {
-          return xaAirLEvalArgs(tail(args), env, sym("raw-i64-struct"), [head(args), inTail, wantMv], kstk, st);
-        }
-      } else if (((c0 === 95n) && al_equal(hn, "__xa_raw_f64_ref"))) {
-        if ((!(argc === 2n))) {
-          return xaAirLCont([sym("err"), "air-lower: __xa_raw_f64_ref expects 2 args"], kstk, st);
-        } else {
-          const idxE = nth(1n, args);
-          const ci = ((numberp(idxE) && (idxE >= 1n) && (idxE <= 6n)) ? idxE : null);
-          const knf = ((ci === null) ? null : xaAirLKnownRawStructNf(120n, head(args), env, st));
-          const evalList = ((ci === null) ? args : [head(args)]);
-          return xaAirLEvalArgs(evalList, env, sym("raw-f64-ref"), [ci, inTail, wantMv, (numberp(knf) && al_bool((ci <= knf)))], kstk, st);
-        }
-      } else if (((c0 === 95n) && al_equal(hn, "__xa_raw_i64_ref"))) {
-        if ((!(argc === 2n))) {
-          return xaAirLCont([sym("err"), "air-lower: __xa_raw_i64_ref expects 2 args"], kstk, st);
-        } else {
-          const idxE = nth(1n, args);
-          const ci = ((numberp(idxE) && (idxE >= 1n) && (idxE <= 6n)) ? idxE : null);
-          const knf = ((ci === null) ? null : xaAirLKnownRawStructNf(152n, head(args), env, st));
-          const evalList = ((ci === null) ? args : [head(args)]);
-          return xaAirLEvalArgs(evalList, env, sym("raw-i64-ref"), [ci, inTail, wantMv, (numberp(knf) && al_bool((ci <= knf)))], kstk, st);
-        }
-      } else if (((c0 === 95n) && al_equal(hn, "__xa_lam_ret"))) {
-        const nr = xaAirLEmitNil(st);
-        return xaAirLReturn([sym("ok"), head(nr)], inTail, wantMv, kstk, tail(nr));
-      } else if (((c0 === 95n) && al_equal(hn, "__xa_plain_vec_p"))) {
-        if ((!(argc === 1n))) {
-          return xaAirLCont([sym("err"), "air-lower: __xa_plain_vec_p expects 1 arg"], kstk, st);
-        } else {
-          return xaAirLEval(nth(0n, args), env, null, 1n, cons([sym("plain-vec-p"), inTail, wantMv], kstk), st);
-        }
-      } else if (((c0 === 95n) &&
-        (al_equal(hn, "__xa_raw_f64_struct_p") || al_equal(hn, "__xa_raw_i64_struct_p")))) {
-        const sub = (al_equal(hn, "__xa_raw_f64_struct_p") ? 120n : 152n);
-        if ((!(argc === 3n))) {
-          return xaAirLCont([sym("err"), ("air-lower: " + (hn + " expects 3 args"))], kstk, st);
-        } else {
-          const nf = nth(1n, args);
-          const tagSym = xaAirLUnwrapTagSym(nth(2n, args));
-          if (((!numberp(nf)) || f64p(nf) || (nf < 0n) || (!(al_truthy(xaAirLFixnumFits((nf + 1n))))))) {
-            return xaAirLCont([sym("err"), ("air-lower: " + (hn + " expects valid field count"))], kstk, st);
-          } else if ((!symbolp(tagSym))) {
-            return xaAirLCont([sym("err"), ("air-lower: " + (hn + " expects quoted symbol tag"))], kstk, st);
-          } else {
-            return xaAirLEval(nth(0n, args), env, null, 1n, cons([sym("raw-struct-p"), sub, nf, tagSym, inTail, wantMv], kstk), st);
-          }
-        }
-      } else if (al_equal(hn, "->>")) {
-        if ((argc < 1n)) {
-          return xaAirLCont([sym("err"), "air-lower: ->> requires at least 1 argument"], kstk, st);
-        } else {
-          const vr = xaAirLValidateThreadSteps(tail(args));
-          if (al_truthy(xaAirErrP(vr))) {
-            return xaAirLCont([sym("err"), tail(vr)], kstk, st);
-          } else if ((tail(args) === null)) {
-            return xaAirLEval(head(args), env, inTail, wantMv, kstk, st);
-          } else {
-            return xaAirLEval(head(args), env, null, 1n, cons([sym("thread-step"), tail(args), env, inTail, wantMv], kstk), st);
-          }
-        }
-      } else if (al_equal(hn, "progn")) {
-        return xaAirLEvalSeq(args, env, inTail, wantMv, kstk, st);
-      } else if (al_equal(hn, "let")) {
-        if ((argc < 1n)) {
-          return xaAirLCont([sym("err"), "air-lower: let requires bindings"], kstk, st);
-        } else if ((!al_truthy(xaAirProperListP(head(args))))) {
-          return xaAirLCont([sym("err"), "air-lower: let bindings must be proper list"], kstk, st);
-        } else {
-          const cr = xaAirLCheckLetBinds(head(args), new Map());
-          if (al_truthy(xaAirErrP(cr))) {
-            return xaAirLCont([sym("err"), tail(cr)], kstk, st);
-          } else if ((head(args) === null)) {
-            return xaAirLEvalSeq(tail(args), env, inTail, wantMv, kstk, st);
-          } else {
-            const b0 = xaAirLLetBindName(head(head(args)));
-            return xaAirLEval(nth(1n, b0), env, null, 1n, cons([sym("let-rhs"), head(b0), tail(head(args)), null, tail(args), env, inTail, wantMv], kstk), st);
-          }
-        }
-      } else if (al_equal(hn, "let*")) {
-        if ((argc < 1n)) {
-          return xaAirLCont([sym("err"), "air-lower: let* requires bindings"], kstk, st);
-        } else if ((!al_truthy(xaAirProperListP(head(args))))) {
-          return xaAirLCont([sym("err"), "air-lower: let* bindings must be proper list"], kstk, st);
-        } else if ((head(args) === null)) {
-          return xaAirLEvalSeq(tail(args), env, inTail, wantMv, kstk, st);
-        } else {
-          const b0 = xaAirLLetBindName(head(head(args)));
-          if ((b0 === null)) {
-            return xaAirLCont([sym("err"), "air-lower: malformed let* binding"], kstk, st);
-          } else {
-            const k1 = (
-              (xaAirLStSetqnames(st) === null)
-                ? kstk
-                : cons([sym("restore-mkeys"), xaAirLStMutkeys(st)], kstk)
-            );
-            return xaAirLEval(nth(1n, b0), env, null, 1n, cons([sym("letstar-rhs"), head(b0), tail(head(args)), tail(args), env, inTail, wantMv], k1), st);
-          }
-        }
-      } else if (al_equal(hn, "if")) {
-        if (((argc < 2n) || (argc > 3n))) {
-          return xaAirLCont([sym("err"), "air-lower: if expects 2 or 3 arguments"], kstk, st);
-        } else {
-          const tst = nth(0n, args);
-          const thn = nth(1n, args);
-          const els = ((argc === 3n) ? nth(2n, args) : null);
-          const brt = xaAirLFreshBlk("thn_", st);
-          const thnB = head(brt);
-          const bre = xaAirLFreshBlk("els_", tail(brt));
-          const elsB = head(bre);
-          const st1 = tail(bre);
-          return xaAirLEvalCond(tst, env, thnB, elsB, true, true, cons([sym("if-after-test"), thnB, elsB, thn, els, env, inTail, wantMv], kstk), st1);
-        }
-      } else if (al_equal(hn, "cond")) {
-        if ((args === null)) {
-          const nr = xaAirLEmitNil(st);
-          return xaAirLReturn([sym("ok"), head(nr)], inTail, wantMv, kstk, tail(nr));
-        } else {
-          const brj = xaAirLFreshBlk("cdj_", st);
-          const jblk = head(brj);
-          const st1 = tail(brj);
-          return xaAirLStepCondClause(args, env, inTail, wantMv, jblk, 0n, kstk, st1);
-        }
-      } else if (al_equal(hn, "case")) {
-        if ((argc < 1n)) {
-          return xaAirLCont([sym("err"), "air-lower: case expects subject"], kstk, st);
-        } else {
-          return xaAirLEval(head(args), env, null, 1n, cons([sym("case-subj"), tail(args), env, inTail, wantMv], kstk), st);
-        }
-      } else if (al_equal(hn, "and")) {
-        if ((args === null)) {
-          const tr = xaAirLEmitT(st);
-          return xaAirLReturn([sym("ok"), head(tr)], inTail, wantMv, kstk, tail(tr));
-        } else if ((tail(args) === null)) {
-          return xaAirLEval(head(args), env, inTail, wantMv, kstk, st);
-        } else {
-          const brj = xaAirLFreshBlk("anj_", st);
-          const jblk = head(brj);
-          const st1 = tail(brj);
-          return xaAirLEval(head(args), env, null, 1n, cons([sym("and-next"), tail(args), env, inTail, wantMv, jblk, 0n], kstk), st1);
-        }
-      } else if (al_equal(hn, "or")) {
-        if ((args === null)) {
-          const nr = xaAirLEmitNil(st);
-          return xaAirLReturn([sym("ok"), head(nr)], inTail, wantMv, kstk, tail(nr));
-        } else if ((tail(args) === null)) {
-          return xaAirLEval(head(args), env, inTail, wantMv, kstk, st);
-        } else {
-          const brj = xaAirLFreshBlk("orj_", st);
-          const jblk = head(brj);
-          const st1 = tail(brj);
-          return xaAirLEval(head(args), env, null, 1n, cons([sym("or-next"), tail(args), env, inTail, wantMv, jblk, 0n], kstk), st1);
-        }
-      } else if (al_equal(hn, "values")) {
-        if ((argc > 8n)) {
-          return xaAirLCont([sym("err"), "values: more than 8 return values not supported"], kstk, st);
-        } else {
-          return xaAirLEvalArgs(args, env, sym("values"), [inTail, wantMv], kstk, st);
-        }
-      } else if ((al_equal(hn, "mv-let") || al_equal(hn, "bind"))) {
-        if (((argc < 2n) || (!al_truthy(xaAirProperListP(head(args)))))) {
-          return xaAirLCont([sym("err"), "air-lower: mv-let requires var list and producer"], kstk, st);
-        } else {
-          const vars = head(args);
-          const vr = xaAirLCheckMvVars(vars, new Map());
-          if (al_truthy(xaAirErrP(vr))) {
-            return xaAirLCont([sym("err"), tail(vr)], kstk, st);
-          } else {
-            const nv = xaListLen(vars);
-            const prod = nth(1n, args);
-            const body = tail(tail(args));
-            return xaAirLEval(prod, env, null, ((nv > 8n) ? 8n : ((nv > 0n) ? nv : 1n)), cons([sym("mvlet-prod"), vars, nv, body, env, inTail, wantMv], kstk), st);
-          }
-        }
-      } else if (al_equal(hn, "with-arena")) {
-        if ((args === null)) {
-          const nr = xaAirLEmitNil(st);
-          return xaAirLReturn([sym("ok"), head(nr)], inTail, wantMv, kstk, tail(nr));
-        } else {
-          const oldAd = xaAirLStAdepth(st);
-          const st1 = xaAirLEmit0("h.arena.enter", null, st);
-          const st2 = xaAirLStSetAdepth(st1, al_wrap((oldAd + 1n)));
-          const bmv = (al_truthy(inTail) ? xaAirLRetcntCapacity(xaAirLStRetcnt(st2)) : wantMv);
-          return xaAirLEvalSeq(args, env, null, bmv, cons([sym("arena-end"), oldAd, inTail, wantMv], kstk), st2);
-        }
-      } else if (al_equal(hn, "catch-return")) {
-        if ((args === null)) {
-          const nr = xaAirLEmitNil(st);
-          return xaAirLReturn([sym("ok"), head(nr)], inTail, wantMv, kstk, tail(nr));
-        } else {
-          const bmv = (al_truthy(inTail) ? xaAirLRetcntCapacity(xaAirLStRetcnt(st)) : wantMv);
-          if ((bmv > 8n)) {
-            return xaAirLCont([sym("err"), "air-lower: catch-return exceeds max 8 values"], kstk, st);
-          } else {
-            const brh = xaAirLFreshBlk("ch_", st);
-            const hblk = head(brh);
-            const brj = xaAirLFreshBlk("cj_", tail(brh));
-            const jblk = head(brj);
-            const st1 = tail(brj);
-            const oldCs = xaAirLStCstack(st1);
-            const curAd = xaAirLStAdepth(st1);
-            const catchMkeys = xaAirLStMutkeys(st1);
-            const preMvals = xaAirLStMutvals(st1);
-            const st2 = xaAirLEmit0("h.catch.enter", [[sym("blk-ref"), hblk, null]], st1);
-            const handler = ((bmv > 1n) ? hblk : null);
-            const st3 = xaAirLStSetCstack(st2, cons([jblk, curAd, bmv, catchMkeys, handler], oldCs));
-            return xaAirLEvalSeq(args, env, null, bmv, cons([sym("catch-end"), hblk, jblk, bmv, oldCs, inTail, wantMv, catchMkeys, preMvals], kstk), st3);
-          }
-        }
-      } else if (al_equal(hn, "return-val")) {
-        const cs = xaAirLStCstack(st);
-        if ((argc > 1n)) {
-          return xaAirLCont([sym("err"), "air-lower: return-val expects at most 1 arg"], kstk, st);
-        } else if ((args === null)) {
-          const nr = xaAirLEmitNil(st);
-          return xaAirLCont([sym("ok"), head(nr)], cons([sym("ret-val-done")], kstk), tail(nr));
-        } else if ((!(cs === null))) {
-          const cmv = nth(2n, head(cs));
-          return xaAirLEval(head(args), env, null, cmv, cons([sym("ret-val-done")], kstk), st);
-        } else {
-          const rmv = xaAirLRetcntCapacity(xaAirLInferExprRetcnt(head(args), env, cons(fnSigs, true)));
-          if ((rmv > 8n)) {
-            return xaAirLCont([sym("err"), "air-lower: return-val exceeds max 8 return values"], kstk, st);
-          } else {
-            return xaAirLEval(head(args), env, null, rmv, cons([sym("ret-val-done")], kstk), st);
-          }
-        }
+      if (al_truthy(xaAirLSpecialC0P(c0))) {
+        return xaAirLEvalCallLiteral(expr, hd, hn, argc, c0, args, env, fnSigs, inTail, wantMv, kstk, st);
       } else {
         return xaAirLEvalCallPlanned(hd, hn, argc, args, env, fnSigs, inTail, wantMv, kstk, st);
       }
     }
+  }
+}
+
+/** Lower literals, lambdas and internal forms before dispatching surface control forms. */
+function xaAirLEvalCallLiteral(expr, hd, hn, argc, c0, args, env, fnSigs, inTail, wantMv, kstk, st) {
+  if (al_equal(hn, "quote")) {
+    if ((!(argc === 1n))) {
+      return xaAirLCont([sym("err"), "air-lower: quote expects 1 arg"], kstk, st);
+    } else {
+      const qr = xaAirLQuoteEval(head(args), st);
+      return xaAirLReturn([sym("ok"), head(qr)], inTail, wantMv, kstk, tail(qr));
+    }
+  } else if (((c0 === 95n) && al_equal(hn, "__xa_vec_lit"))) {
+    const r = xaAirLEmitVecDataSrc(expr, xaAirListToVec(args), st);
+    return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
+  } else if (((c0 === 95n) && al_equal(hn, "__xa_ffi_cb"))) {
+    return xaAirLLowerFfiCb(expr, inTail, wantMv, kstk, st);
+  } else if (((c0 === 95n) && al_equal(hn, "__xa_uniq"))) {
+    if ((argc < 2n)) {
+      return xaAirLCont([sym("err"), "air-lower: malformed __xa_uniq"], kstk, st);
+    } else if ((al_truthy(inTail) || (!(al_equal(wantMv, 1n))) || (!stringp(head(args))))) {
+      return xaAirLEval(nth(1n, args), env, inTail, wantMv, kstk, st);
+    } else {
+      return xaAirLEval(nth(1n, args), env, null, 1n, cons([sym("uniq-mark"), head(args)], kstk), st);
+    }
+  } else if (al_equal(hn, "lambda")) {
+    if ((argc < 2n)) {
+      return xaAirLCont([sym("err"), "air-lower: lambda requires params and body"], kstk, st);
+    } else {
+      const lr = xaAirLLowerLambda(head(args), tail(args), env, st);
+      if (al_truthy(xaAirErrP(head(lr)))) {
+        return xaAirLCont([sym("err"), tail(head(lr))], kstk, tail(lr));
+      } else {
+        return xaAirLReturn([sym("ok"), tail(head(lr))], inTail, wantMv, kstk, tail(lr));
+      }
+    }
+  } else if (((c0 === 95n) && al_equal(hn, "__xa_while"))) {
+    if ((argc < 1n)) {
+      return xaAirLCont([sym("err"), "air-lower: __xa_while requires condition"], kstk, st);
+    } else {
+      const brh = xaAirLFreshBlk("wh_", st);
+      const hdrB = head(brh);
+      const brb = xaAirLFreshBlk("wb_", tail(brh));
+      const bodyB = head(brb);
+      const brx = xaAirLFreshBlk("wx_", tail(brb));
+      const exitB = head(brx);
+      const st1 = tail(brx);
+      const __th_1 = st1;
+      const __th_2 = xaAirLCloseBlk(xaAirLJumpTerm(hdrB, null, st1), __th_1);
+      const __th_3 = xaAirLOpenBlkMut(hdrB, null, ["loop-header"], __th_2);
+      return xaAirLEvalCond(head(args), env, bodyB, exitB, true, true, cons([sym("while-after-cond"), bodyB, exitB, tail(args), env, inTail, wantMv, hdrB], kstk), __th_3);
+    }
+  } else if (((c0 === 95n) && al_equal(hn, "__xa_setq"))) {
+    if ((!((argc === 2n) && symbolp(head(args))))) {
+      return xaAirLCont([sym("err"), "air-lower: __xa_setq requires var and expr"], kstk, st);
+    } else {
+      const nm = symbolToString(head(args));
+      const vh = xaSbGetVal(nm, env);
+      if ((!(pairp(vh) && al_eq(head(vh), sym("mut"))))) {
+        return xaAirLCont([sym("err"), ("air-lower: __xa_setq on non-mutable or unbound var " + nm)], kstk, st);
+      } else {
+        return xaAirLEval(nth(1n, args), env, null, 1n, cons([sym("setq-val"), nth(1n, vh), inTail, wantMv], kstk), st);
+      }
+    }
+  } else if (((c0 === 95n) && al_equal(hn, "__xa_raw_f64_struct"))) {
+    if ((argc < 1n)) {
+      return xaAirLCont([sym("err"), "air-lower: __xa_raw_f64_struct expects tag"], kstk, st);
+    } else {
+      return xaAirLEvalArgs(tail(args), env, sym("raw-f64-struct"), [head(args), inTail, wantMv], kstk, st);
+    }
+  } else if (((c0 === 95n) && al_equal(hn, "__xa_raw_i64_struct"))) {
+    if ((argc < 1n)) {
+      return xaAirLCont([sym("err"), "air-lower: __xa_raw_i64_struct expects tag"], kstk, st);
+    } else {
+      return xaAirLEvalArgs(tail(args), env, sym("raw-i64-struct"), [head(args), inTail, wantMv], kstk, st);
+    }
+  } else if (((c0 === 95n) && al_equal(hn, "__xa_raw_f64_ref"))) {
+    if ((!(argc === 2n))) {
+      return xaAirLCont([sym("err"), "air-lower: __xa_raw_f64_ref expects 2 args"], kstk, st);
+    } else {
+      const idxE = nth(1n, args);
+      const ci = ((numberp(idxE) && (idxE >= 1n) && (idxE <= 6n)) ? idxE : null);
+      const knf = ((ci === null) ? null : xaAirLKnownRawStructNf(120n, head(args), env, st));
+      const evalList = ((ci === null) ? args : [head(args)]);
+      return xaAirLEvalArgs(evalList, env, sym("raw-f64-ref"), [ci, inTail, wantMv, (numberp(knf) && al_bool((ci <= knf)))], kstk, st);
+    }
+  } else if (((c0 === 95n) && al_equal(hn, "__xa_raw_i64_ref"))) {
+    if ((!(argc === 2n))) {
+      return xaAirLCont([sym("err"), "air-lower: __xa_raw_i64_ref expects 2 args"], kstk, st);
+    } else {
+      const idxE = nth(1n, args);
+      const ci = ((numberp(idxE) && (idxE >= 1n) && (idxE <= 6n)) ? idxE : null);
+      const knf = ((ci === null) ? null : xaAirLKnownRawStructNf(152n, head(args), env, st));
+      const evalList = ((ci === null) ? args : [head(args)]);
+      return xaAirLEvalArgs(evalList, env, sym("raw-i64-ref"), [ci, inTail, wantMv, (numberp(knf) && al_bool((ci <= knf)))], kstk, st);
+    }
+  } else if (((c0 === 95n) && al_equal(hn, "__xa_lam_ret"))) {
+    const nr = xaAirLEmitNil(st);
+    return xaAirLReturn([sym("ok"), head(nr)], inTail, wantMv, kstk, tail(nr));
+  } else if (((c0 === 95n) && al_equal(hn, "__xa_plain_vec_p"))) {
+    if ((!(argc === 1n))) {
+      return xaAirLCont([sym("err"), "air-lower: __xa_plain_vec_p expects 1 arg"], kstk, st);
+    } else {
+      return xaAirLEval(nth(0n, args), env, null, 1n, cons([sym("plain-vec-p"), inTail, wantMv], kstk), st);
+    }
+  } else if (((c0 === 95n) &&
+    (al_equal(hn, "__xa_raw_f64_struct_p") || al_equal(hn, "__xa_raw_i64_struct_p")))) {
+    const sub = (al_equal(hn, "__xa_raw_f64_struct_p") ? 120n : 152n);
+    if ((!(argc === 3n))) {
+      return xaAirLCont([sym("err"), ("air-lower: " + (hn + " expects 3 args"))], kstk, st);
+    } else {
+      const nf = nth(1n, args);
+      const tagSym = xaAirLUnwrapTagSym(nth(2n, args));
+      if (((!numberp(nf)) || f64p(nf) || (nf < 0n) || (!(al_truthy(xaAirLFixnumFits((nf + 1n))))))) {
+        return xaAirLCont([sym("err"), ("air-lower: " + (hn + " expects valid field count"))], kstk, st);
+      } else if ((!symbolp(tagSym))) {
+        return xaAirLCont([sym("err"), ("air-lower: " + (hn + " expects quoted symbol tag"))], kstk, st);
+      } else {
+        return xaAirLEval(nth(0n, args), env, null, 1n, cons([sym("raw-struct-p"), sub, nf, tagSym, inTail, wantMv], kstk), st);
+      }
+    }
+  } else {
+    return xaAirLEvalCallControl(hd, hn, argc, args, env, fnSigs, inTail, wantMv, kstk, st);
+  }
+}
+
+/** Lower lexical bindings, branches, sequencing and multiple-value forms. */
+function xaAirLEvalCallControl(hd, hn, argc, args, env, fnSigs, inTail, wantMv, kstk, st) {
+  if (al_equal(hn, "->>")) {
+    if ((argc < 1n)) {
+      return xaAirLCont([sym("err"), "air-lower: ->> requires at least 1 argument"], kstk, st);
+    } else {
+      const vr = xaAirLValidateThreadSteps(tail(args));
+      if (al_truthy(xaAirErrP(vr))) {
+        return xaAirLCont([sym("err"), tail(vr)], kstk, st);
+      } else if ((tail(args) === null)) {
+        return xaAirLEval(head(args), env, inTail, wantMv, kstk, st);
+      } else {
+        return xaAirLEval(head(args), env, null, 1n, cons([sym("thread-step"), tail(args), env, inTail, wantMv], kstk), st);
+      }
+    }
+  } else if (al_equal(hn, "progn")) {
+    return xaAirLEvalSeq(args, env, inTail, wantMv, kstk, st);
+  } else if (al_equal(hn, "let")) {
+    if ((argc < 1n)) {
+      return xaAirLCont([sym("err"), "air-lower: let requires bindings"], kstk, st);
+    } else if ((!al_truthy(xaAirProperListP(head(args))))) {
+      return xaAirLCont([sym("err"), "air-lower: let bindings must be proper list"], kstk, st);
+    } else {
+      const cr = xaAirLCheckLetBinds(head(args), new Map());
+      if (al_truthy(xaAirErrP(cr))) {
+        return xaAirLCont([sym("err"), tail(cr)], kstk, st);
+      } else if ((head(args) === null)) {
+        return xaAirLEvalSeq(tail(args), env, inTail, wantMv, kstk, st);
+      } else {
+        const b0 = xaAirLLetBindName(head(head(args)));
+        return xaAirLEval(nth(1n, b0), env, null, 1n, cons([sym("let-rhs"), head(b0), tail(head(args)), null, tail(args), env, inTail, wantMv], kstk), st);
+      }
+    }
+  } else if (al_equal(hn, "let*")) {
+    if ((argc < 1n)) {
+      return xaAirLCont([sym("err"), "air-lower: let* requires bindings"], kstk, st);
+    } else if ((!al_truthy(xaAirProperListP(head(args))))) {
+      return xaAirLCont([sym("err"), "air-lower: let* bindings must be proper list"], kstk, st);
+    } else if ((head(args) === null)) {
+      return xaAirLEvalSeq(tail(args), env, inTail, wantMv, kstk, st);
+    } else {
+      const b0 = xaAirLLetBindName(head(head(args)));
+      if ((b0 === null)) {
+        return xaAirLCont([sym("err"), "air-lower: malformed let* binding"], kstk, st);
+      } else {
+        const k1 = (
+          (xaAirLStSetqnames(st) === null)
+            ? kstk
+            : cons([sym("restore-mkeys"), xaAirLStMutkeys(st)], kstk)
+        );
+        return xaAirLEval(nth(1n, b0), env, null, 1n, cons([sym("letstar-rhs"), head(b0), tail(head(args)), tail(args), env, inTail, wantMv], k1), st);
+      }
+    }
+  } else if (al_equal(hn, "if")) {
+    if (((argc < 2n) || (argc > 3n))) {
+      return xaAirLCont([sym("err"), "air-lower: if expects 2 or 3 arguments"], kstk, st);
+    } else {
+      const tst = nth(0n, args);
+      const thn = nth(1n, args);
+      const els = ((argc === 3n) ? nth(2n, args) : null);
+      const brt = xaAirLFreshBlk("thn_", st);
+      const thnB = head(brt);
+      const bre = xaAirLFreshBlk("els_", tail(brt));
+      const elsB = head(bre);
+      const st1 = tail(bre);
+      return xaAirLEvalCond(tst, env, thnB, elsB, true, true, cons([sym("if-after-test"), thnB, elsB, thn, els, env, inTail, wantMv], kstk), st1);
+    }
+  } else if (al_equal(hn, "cond")) {
+    if ((args === null)) {
+      const nr = xaAirLEmitNil(st);
+      return xaAirLReturn([sym("ok"), head(nr)], inTail, wantMv, kstk, tail(nr));
+    } else {
+      const brj = xaAirLFreshBlk("cdj_", st);
+      const jblk = head(brj);
+      const st1 = tail(brj);
+      return xaAirLStepCondClause(args, env, inTail, wantMv, jblk, 0n, kstk, st1);
+    }
+  } else if (al_equal(hn, "case")) {
+    if ((argc < 1n)) {
+      return xaAirLCont([sym("err"), "air-lower: case expects subject"], kstk, st);
+    } else {
+      return xaAirLEval(head(args), env, null, 1n, cons([sym("case-subj"), tail(args), env, inTail, wantMv], kstk), st);
+    }
+  } else if (al_equal(hn, "and")) {
+    if ((args === null)) {
+      const tr = xaAirLEmitT(st);
+      return xaAirLReturn([sym("ok"), head(tr)], inTail, wantMv, kstk, tail(tr));
+    } else if ((tail(args) === null)) {
+      return xaAirLEval(head(args), env, inTail, wantMv, kstk, st);
+    } else {
+      const brj = xaAirLFreshBlk("anj_", st);
+      const jblk = head(brj);
+      const st1 = tail(brj);
+      return xaAirLEval(head(args), env, null, 1n, cons([sym("and-next"), tail(args), env, inTail, wantMv, jblk, 0n], kstk), st1);
+    }
+  } else if (al_equal(hn, "or")) {
+    if ((args === null)) {
+      const nr = xaAirLEmitNil(st);
+      return xaAirLReturn([sym("ok"), head(nr)], inTail, wantMv, kstk, tail(nr));
+    } else if ((tail(args) === null)) {
+      return xaAirLEval(head(args), env, inTail, wantMv, kstk, st);
+    } else {
+      const brj = xaAirLFreshBlk("orj_", st);
+      const jblk = head(brj);
+      const st1 = tail(brj);
+      return xaAirLEval(head(args), env, null, 1n, cons([sym("or-next"), tail(args), env, inTail, wantMv, jblk, 0n], kstk), st1);
+    }
+  } else if (al_equal(hn, "values")) {
+    if ((argc > 8n)) {
+      return xaAirLCont([sym("err"), "values: more than 8 return values not supported"], kstk, st);
+    } else {
+      return xaAirLEvalArgs(args, env, sym("values"), [inTail, wantMv], kstk, st);
+    }
+  } else if ((al_equal(hn, "mv-let") || al_equal(hn, "bind"))) {
+    if (((argc < 2n) || (!al_truthy(xaAirProperListP(head(args)))))) {
+      return xaAirLCont([sym("err"), "air-lower: mv-let requires var list and producer"], kstk, st);
+    } else {
+      const vars = head(args);
+      const vr = xaAirLCheckMvVars(vars, new Map());
+      if (al_truthy(xaAirErrP(vr))) {
+        return xaAirLCont([sym("err"), tail(vr)], kstk, st);
+      } else {
+        const nv = xaListLen(vars);
+        const prod = nth(1n, args);
+        const body = tail(tail(args));
+        return xaAirLEval(prod, env, null, ((nv > 8n) ? 8n : ((nv > 0n) ? nv : 1n)), cons([sym("mvlet-prod"), vars, nv, body, env, inTail, wantMv], kstk), st);
+      }
+    }
+  } else {
+    return xaAirLEvalCallRegion(hd, hn, argc, args, env, fnSigs, inTail, wantMv, kstk, st);
+  }
+}
+
+/** Lower regions and nonlocal returns, preserving ordinary call precedence when no special form matches. */
+function xaAirLEvalCallRegion(hd, hn, argc, args, env, fnSigs, inTail, wantMv, kstk, st) {
+  if (al_equal(hn, "with-arena")) {
+    if ((args === null)) {
+      const nr = xaAirLEmitNil(st);
+      return xaAirLReturn([sym("ok"), head(nr)], inTail, wantMv, kstk, tail(nr));
+    } else {
+      const oldAd = xaAirLStAdepth(st);
+      const st1 = xaAirLEmit0("h.arena.enter", null, st);
+      const st2 = xaAirLStSetAdepth(st1, al_wrap((oldAd + 1n)));
+      const bmv = (al_truthy(inTail) ? xaAirLRetcntCapacity(xaAirLStRetcnt(st2)) : wantMv);
+      return xaAirLEvalSeq(args, env, null, bmv, cons([sym("arena-end"), oldAd, inTail, wantMv], kstk), st2);
+    }
+  } else if (al_equal(hn, "catch-return")) {
+    if ((args === null)) {
+      const nr = xaAirLEmitNil(st);
+      return xaAirLReturn([sym("ok"), head(nr)], inTail, wantMv, kstk, tail(nr));
+    } else {
+      const bmv = (al_truthy(inTail) ? xaAirLRetcntCapacity(xaAirLStRetcnt(st)) : wantMv);
+      if ((bmv > 8n)) {
+        return xaAirLCont([sym("err"), "air-lower: catch-return exceeds max 8 values"], kstk, st);
+      } else {
+        const brh = xaAirLFreshBlk("ch_", st);
+        const hblk = head(brh);
+        const brj = xaAirLFreshBlk("cj_", tail(brh));
+        const jblk = head(brj);
+        const st1 = tail(brj);
+        const oldCs = xaAirLStCstack(st1);
+        const curAd = xaAirLStAdepth(st1);
+        const catchMkeys = xaAirLStMutkeys(st1);
+        const preMvals = xaAirLStMutvals(st1);
+        const st2 = xaAirLEmit0("h.catch.enter", [[sym("blk-ref"), hblk, null]], st1);
+        const handler = ((bmv > 1n) ? hblk : null);
+        const st3 = xaAirLStSetCstack(st2, cons([jblk, curAd, bmv, catchMkeys, handler], oldCs));
+        return xaAirLEvalSeq(args, env, null, bmv, cons([sym("catch-end"), hblk, jblk, bmv, oldCs, inTail, wantMv, catchMkeys, preMvals], kstk), st3);
+      }
+    }
+  } else if (al_equal(hn, "return-val")) {
+    const cs = xaAirLStCstack(st);
+    if ((argc > 1n)) {
+      return xaAirLCont([sym("err"), "air-lower: return-val expects at most 1 arg"], kstk, st);
+    } else if ((args === null)) {
+      const nr = xaAirLEmitNil(st);
+      return xaAirLCont([sym("ok"), head(nr)], cons([sym("ret-val-done")], kstk), tail(nr));
+    } else if ((!(cs === null))) {
+      const cmv = nth(2n, head(cs));
+      return xaAirLEval(head(args), env, null, cmv, cons([sym("ret-val-done")], kstk), st);
+    } else {
+      const rmv = xaAirLRetcntCapacity(xaAirLInferExprRetcnt(head(args), env, cons(fnSigs, true)));
+      if ((rmv > 8n)) {
+        return xaAirLCont([sym("err"), "air-lower: return-val exceeds max 8 return values"], kstk, st);
+      } else {
+        return xaAirLEval(head(args), env, null, rmv, cons([sym("ret-val-done")], kstk), st);
+      }
+    }
+  } else {
+    return xaAirLEvalCallPlanned(hd, hn, argc, args, env, fnSigs, inTail, wantMv, kstk, st);
   }
 }
 

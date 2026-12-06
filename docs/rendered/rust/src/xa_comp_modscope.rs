@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 74 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 93 fns, 0 structs | 16 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -12,6 +12,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Lowercase method names of the `(trait ...)` forms in a module body, as an AVL set.
 pub fn xa_mod_own_trait_methods(body: Val, acc: Val) -> Val {
@@ -535,17 +536,13 @@ pub fn xa_mod_trait_forms(forms: Val, acc: Val) -> Val {
     }
 }
 
-/// Privacy map of one XAO compilation unit: what its own `(module ...)` forms declare, plus, for a unit the linker
-/// compiles from its authenticated `.xme` expansion (`xme-p`), the entries the record of that expansion adds for the
-/// modules it already flattened away. The union is additive and this unit's own module ownership always wins, so a
-/// record can only make more names private; every other path never reads one, and the frontend rejects it there.
-pub fn xa_mod_unit_privmap(forms0: Val, ifm: Val, xme_p: Val) -> Val {
-    let own = if al_truthy(&(xa_mod_has_forms_p(forms0))) {
-        tail(xa_mod_unit_iface(forms0, ifm))
+/// Union the unit's written module privacy with its authenticated expansion metadata; written ownership wins.
+pub fn xa_mod_unit_privmap(forms: Val, ifm: Val, xme: Val) -> Val {
+    let own = if al_truthy(&(xa_mod_has_forms_p(forms))) {
+        tail(xa_mod_unit_iface(forms, ifm))
     } else {
         None
     };
-    let xme = (if al_truthy(&(xme_p)) { tail(xa_mod_xao_privmeta(forms0)) } else { None });
     if xme.is_none() {
         own
     } else {
@@ -566,18 +563,17 @@ pub fn xa_mod_priv_union(ks: Val, src: Val, dst: Val) -> Val {
     }
 }
 
-/// Prints the privacy map of an expansion as the `(__xa_mod_priv_meta ...)` record of a cross-unit `.xme` body, the
-/// only carrier of module privacy past flattening. The record is compiler-written into the linker's authenticated
-/// cache and is read back only by the XAO compile and interface entry points (`xa-mod-xao-privmeta`): every other
-/// frontend rejects it as an internal op, so user source can never supply one.
-pub fn xa_mod_privmeta_src(privmap: Val) -> Val {
-    if privmap.is_none() {
+/// Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
+pub fn xa_mod_privmeta_src(privmap: Val, aliases: Val) -> Val {
+    if (privmap.is_none() && aliases.is_none()) {
         None
     } else {
-        vec![
-            sym("__xa_mod_priv_meta"),
-            vec![sym("quote"), xa_mod_priv_alist(xa_avl_keys_stk(vec![privmap], None), privmap, None)]
-        ]
+        let pm = vec![sym("quote"), xa_mod_priv_alist(xa_avl_keys_stk(vec![privmap], None), privmap, None)];
+        if aliases.is_none() {
+            vec![sym("__xa_mod_priv_meta"), pm]
+        } else {
+            vec![sym("__xa_mod_priv_meta"), pm, vec![sym("quote"), aliases]]
+        }
     }
 }
 
@@ -601,26 +597,26 @@ pub fn xa_mod_has_privmeta_p(forms: Val) -> Val {
     }
 }
 
-/// Strips the privacy records of an XAO unit body, returning `(forms . privmap)`. Only the XAO entry points call
-/// this: everywhere else the record stays forbidden user input.
+/// Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored.
 pub fn xa_mod_xao_privmeta(forms: Val) -> Val {
     if xa_mod_has_privmeta_p(forms).is_none() {
         cons(forms, None)
     } else {
-        xa_mod_xao_privmeta_loop(forms, None, None)
+        xa_mod_xao_privmeta_loop(forms, None, None, None)
     }
 }
 
-/// Accumulating half of `xa-mod-xao-privmeta`.
-pub fn xa_mod_xao_privmeta_loop(forms: Val, pm: Val, acc: Val) -> Val {
+/// Separate metadata from code before restoring aliases; ordinary compiler entry points reject the record.
+pub fn xa_mod_xao_privmeta_loop(forms: Val, pm: Val, aliases: Val, acc: Val) -> Val {
     if pairp(forms).is_none() {
-        cons(reverse(acc), pm)
+        cons(xa_xme_restore_aliases(reverse(acc), aliases), pm)
     } else {
         let f = head(forms);
         if (xa_mpm_head(f) == "__xa_mod_priv_meta") {
-            xa_mod_xao_privmeta_loop(tail(forms), xa_mod_priv_from_src(xa_list_nth_safe(f, 1), pm), acc)
+            let a = xa_list_nth_safe(f, 2);
+            xa_mod_xao_privmeta_loop(tail(forms), xa_mod_priv_from_src(xa_list_nth_safe(f, 1), pm), (if (pairp(a) && al_eq(head(a), sym("quote"))) { xa_list_nth_safe(a, 1) } else { aliases }), acc)
         } else {
-            xa_mod_xao_privmeta_loop(tail(forms), pm, cons(f, acc))
+            xa_mod_xao_privmeta_loop(tail(forms), pm, aliases, cons(f, acc))
         }
     }
 }
@@ -920,26 +916,38 @@ pub fn xa_xif_pub_trait_metas(metas: Val, privmap: Val, sig_types: Val, acc: Val
     }
 }
 
-/// Expand macros and modules in `forms0` and print the resulting canonical Alien source program, module-preserving
-/// (`xa-mpp-source`) when that provably matches the flattened expansion. Flattened text cannot express which struct,
-/// data and trait helpers a module keeps private, so a module program that falls back to it is printed behind the
-/// `xa-mod-nocache-marker` line and the CLI compiles it directly instead of caching that text.
+/// Print the canonical macro expansion for tooling, preserving module structure when possible.
 // !caps: (!try !jit)
 pub fn xa_expand_program_source(forms0: Val) -> Val {
+    xa_expand_program_source_mode(forms0, None)
+}
+
+/// Return only the nocache marker when the expansion cannot be safely read back for compilation.
+// !caps: (!try !jit)
+pub fn xa_expand_program_source_cacheable(forms0: Val) -> Val {
+    xa_expand_program_source_mode(forms0, true)
+}
+
+/// Share the source printer, but let tooling request text even when flattening loses privacy or vector identity.
+// !caps: (!try !jit)
+pub fn xa_expand_program_source_mode(forms0: Val, cacheable: Val) -> Val {
     let fp = xa_expand_program_pm(forms0, None);
     let forms = head(fp);
     if forms.is_none() {
         ""
+    } else if (al_truthy(&(cacheable)) && al_truthy(&(xa_esq_loop(forms, HashMap::new())))) {
+        ";; xa-nocache: shared vector literal\n"
     } else {
         let mp = xa_mpp_source(forms0, forms);
         if stringp(mp) {
             mp
         } else {
-            concat(if al_truthy(&(xa_mod_flat_drops_privacy_p(forms, tail(fp)))) {
-                xa_mod_nocache_marker()
+            let loses_p = xa_mod_flat_drops_privacy_p(forms, tail(fp));
+            if (al_truthy(&(cacheable)) && al_truthy(&(loses_p))) {
+                ";; xa-nocache: flattened module privacy\n"
             } else {
-                ""
-            }, xa_fmt_src_prog_loop(forms, None, xa_std_lparen(), xa_std_rparen()))
+                concat((if al_truthy(&(loses_p)) { xa_mod_nocache_marker() } else { "" }), xa_fmt_src_prog_loop(forms, None, xa_std_lparen(), xa_std_rparen()))
+            }
         }
     }
 }
@@ -1120,5 +1128,269 @@ pub fn xa_xao_iface_with_xme(forms0: Val, extforms: Val) -> Val {
 // !caps: !jit
 pub fn xa_xao_iface_xme(forms0: Val) -> Val {
     xa_xao_iface_core(forms0, None, None, true, true)
+}
+
+/// Expanded source contains every vector in print order, plus a sparse list of `(use prior)` aliases for source
+/// objects seen twice. Do not intern equal contents: they only select a bounded identity-lookup bucket.
+pub fn xa_xme_vec_aliases(forms: Val) -> Val {
+    xa_xme_alias_scan(vec![forms], HashMap::new(), 0, None)
+}
+
+/// Match the source printer's raw and normalized vector forms, including quoted and nested data.
+pub fn xa_xme_vec_p(x: Val) -> Val {
+    (if vecp(x) { true } else { xa_fmt_src_is_veclit_p(x) })
+}
+
+/// Return the vector's elements in source order regardless of its representation.
+pub fn xa_xme_vec_elems(x: Val) -> Val {
+    if vecp(x) {
+        xa_xme_raw_elems(x, al_wrap((x.len() - 1)), None)
+    } else {
+        tail(x)
+    }
+}
+
+/// Build the sequence of children without recursion on vector depth.
+pub fn xa_xme_raw_elems(x: Val, i: Val, acc: Val) -> Val {
+    if (i < 0) {
+        acc
+    } else {
+        xa_xme_raw_elems(x, al_wrap((i - 1)), cons(al_vec_ref(x, i), acc))
+    }
+}
+
+/// Search only as far as AIR's identity bucket window, keeping the cost bounded even for identical contents.
+pub fn xa_xme_alias_find(entries: Val, x: Val, fuel: Val) -> Val {
+    if (entries.is_none() || (fuel == 0)) {
+        None
+    } else if al_eq(head(head(entries)), x) {
+        tail(head(entries))
+    } else {
+        xa_xme_alias_find(tail(entries), x, al_wrap((fuel - 1)))
+    }
+}
+
+/// Walk the syntax in the same preorder as the source printer: vector before its children, then left to right.
+pub fn xa_xme_alias_scan(stk: Val, seen: Val, i: Val, aliases: Val) -> Val {
+    if stk.is_none() {
+        reverse(aliases)
+    } else {
+        let x = head(stk);
+        let rest = tail(stk);
+        if al_truthy(&(xa_xme_vec_p(x))) {
+            let key = xa_esq_key(x);
+            let ents = seen.get(key);
+            let hit = xa_xme_alias_find(ents, x, 256);
+            let kids = xa_append_fast(xa_xme_vec_elems(x), rest);
+            if hit.is_none() {
+                xa_xme_alias_scan(kids, map_put(seen, key, cons(cons(x, i), ents)), al_wrap((i + 1)), aliases)
+            } else {
+                xa_xme_alias_scan(kids, seen, al_wrap((i + 1)), cons(vec![i, hit], aliases))
+            }
+        } else if pairp(x) {
+            xa_xme_alias_scan(cons(head(x), cons(tail(x), rest)), seen, i, aliases)
+        } else {
+            xa_xme_alias_scan(rest, seen, i, aliases)
+        }
+    }
+}
+
+/// Index the sparse alias records and mark their referenced ordinals as canonical values to retain during re-read.
+pub fn xa_xme_alias_index(aliases: Val, idx: Val, prev: Val) -> Val {
+    if aliases.is_none() {
+        idx
+    } else {
+        let a = (if pairp(aliases) { head(aliases) } else { None });
+        if (pairp(a) &&
+            pairp(tail(a)) &&
+            tail(tail(a)).is_none() &&
+            numberp(head(a)) &&
+            (!f64p(head(a))) &&
+            numberp(nth(1, a)) &&
+            (!(f64p(nth(1, a)))) &&
+            (head(a) > prev) &&
+            (nth(1, a) >= 0) &&
+            (nth(1, a) < head(a))) {
+            let prior = nth(1, a);
+            xa_xme_alias_index(tail(aliases), map_put(map_put(idx, prior, prior), head(a), prior), head(a))
+        } else {
+            panic!("{}", "Malformed XME vector identity metadata");
+        }
+    }
+}
+
+/// Normalize first: normalizing two shared raw vectors separately would rebuild two distinct literal forms again.
+pub fn xa_xme_restore_aliases(forms: Val, aliases: Val) -> Val {
+    if aliases.is_none() {
+        forms
+    } else {
+        xa_xme_restore_loop(vec![cons(0, xa_norm_vec_lits(forms))], None, 0, xa_xme_alias_index(aliases, HashMap::new(), -1), HashMap::new())
+    }
+}
+
+/// Schedule vector children from right to left so the explicit worklist visits them in source order.
+pub fn xa_xme_restore_kids(rev: Val, stk: Val) -> Val {
+    if rev.is_none() {
+        stk
+    } else {
+        xa_xme_restore_kids(tail(rev), cons(cons(0, head(rev)), stk))
+    }
+}
+
+/// Rebuild just the paths to aliases, retaining the first vector object for each referenced ordinal.
+pub fn xa_xme_restore_loop(stk: Val, vals: Val, i: Val, pending: Val, saved: Val) -> Val {
+    if stk.is_none() {
+        if (pending.len() == 0) {
+            head(vals)
+        } else {
+            panic!("{}", "Unresolved XME vector identity metadata");
+        }
+    } else {
+        let fr = head(stk);
+        let kind = head(fr);
+        let x = tail(fr);
+        let rest = tail(stk);
+        if al_eq(kind, 1) {
+            let a = nth(1, vals);
+            let d = head(vals);
+            xa_xme_restore_loop(rest, cons((if (al_eq(a, head(x)) && al_eq(d, tail(x))) { x } else { cons(a, d) }), tail(tail(vals))), i, pending, saved)
+        } else if al_eq(kind, 2) {
+            let ord = nth(0, x);
+            let orig = nth(1, x);
+            let kids = nth(2, x);
+            let p = xa_nvl_pop_n(xa_list_len(kids), vals, None);
+            let elems = head(p);
+            let prior = pending.get(ord);
+            if ((!prior.is_none()) && (!(al_eq(ord, prior)))) {
+                let v = saved.get(prior);
+                if v.is_none() {
+                    panic!("{}", "Missing XME vector identity target");
+                } else {
+                    xa_xme_restore_loop(rest, cons(v, tail(p)), i, map_del(pending, ord), saved)
+                }
+            } else {
+                let v = (if al_truthy(&(xa_nvl_same_p(elems, kids))) { orig } else { (if vecp(orig) { apply(vec, elems) } else { cons(sym("__xa_vec_lit"), elems) }) });
+                if prior.is_none() {
+                    xa_xme_restore_loop(rest, cons(v, tail(p)), i, pending, saved)
+                } else {
+                    xa_xme_restore_loop(rest, cons(v, tail(p)), i, map_del(pending, ord), map_put(saved, ord, v))
+                }
+            }
+        } else if al_truthy(&(xa_xme_vec_p(x))) {
+            let kids = xa_xme_vec_elems(x);
+            let resume = cons(cons(2, vec![i, x, kids]), rest);
+            xa_xme_restore_loop(xa_xme_restore_kids(reverse(kids), resume), vals, al_wrap((i + 1)), pending, saved)
+        } else if pairp(x) {
+            xa_xme_restore_loop(cons(cons(0, head(x)), cons(cons(0, tail(x)), cons(cons(1, x), rest))), vals, i, pending, saved)
+        } else {
+            xa_xme_restore_loop(rest, cons(x, vals), i, pending, saved)
+        }
+    }
+}
+
+/// Expand one XAO unit. Attach literal aliases alongside privacy metadata, leaving its source readable by the linker.
+// !caps: !jit
+pub fn xa_xao_expand_unit_xme(unit_forms: Val, prelude_items: Val, unit_idx_str: Val) -> Val {
+    let res = xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str);
+    let forms = xa_norm_vec_lits(nth(0, res));
+    let hdr = concat(";; xao-xme-meta: ", concat(xa_std_format_sexp(vec![nth(1, res), nth(2, res)]), "\n"));
+    let meta = xa_mod_privmeta_src(nth(3, res), xa_xme_vec_aliases(forms));
+    let out = (if meta.is_none() { forms } else { xa_append_fast(forms, vec![meta]) });
+    let body = if out.is_none() {
+        ""
+    } else {
+        xa_fmt_src_prog_loop(out, None, xa_std_lparen(), xa_std_rparen())
+    };
+    concat(hdr, body)
+}
+
+/// Find identical vector datum `d` in bucket `ents`, returning `'hit`, `'miss`, or `'full` after `lim` entries.
+pub fn xa_esq_find(ents: Val, d: Val, lim: Val) -> Val {
+    if ents.is_none() {
+        sym("miss")
+    } else if (lim <= 0) {
+        sym("full")
+    } else if al_eq(head(ents), d) {
+        sym("hit")
+    } else {
+        xa_esq_find(tail(ents), d, al_wrap((lim - 1)))
+    }
+}
+
+/// Count the pairs on `x`'s spine (improper tails allowed) for large-vector bucket keys.
+pub fn xa_esq_plen(x: Val, n: Val) -> Val {
+    if pairp(x) {
+        xa_esq_plen(tail(x), al_wrap((n + 1)))
+    } else {
+        n
+    }
+}
+
+/// Bucket key for a vector datum: compact printed text when <=128 nodes, else element count or spine length.
+pub fn xa_esq_key(d: Val) -> Val {
+    if al_truthy(&(xa_air_l_small_sexp_p(d, None, 128))) {
+        concat("C:", xa_std_format_sexp(d))
+    } else if vecp(d) {
+        concat("V:", number_to_string(d.len()))
+    } else {
+        concat("L:", number_to_string(xa_esq_plen(d, 0)))
+    }
+}
+
+/// Check whether `d` is a vector datum (raw vector or `(__xa_vec_lit ...)` form).
+pub fn xa_esq_vec_p(d: Val) -> Val {
+    (vecp(d) || (pairp(d) && (symbolp(head(d)) && (symbol_to_string(head(d)) == "__xa_vec_lit"))))
+}
+
+/// Record vector datum `d` in `seen`, failing closed (nil) on a duplicate object or a >256-entry equal-content bucket.
+pub fn xa_esq_note(d: Val, seen: Val) -> Val {
+    let k = xa_esq_key(d);
+    let ents = seen.get(k);
+    if al_eq(xa_esq_find(ents, d, 256), sym("miss")) {
+        map_put(seen, k, cons(d, ents))
+    } else {
+        None
+    }
+}
+
+/// Walk worklist `stk`; t when one quoted or code-position vector datum object is reached from two sites (or hits cap).
+pub fn xa_esq_loop(stk: Val, seen: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let x = head(stk);
+        let rest = tail(stk);
+        if vecp(x) {
+            let s1 = xa_esq_note(x, seen);
+            if s1.is_none() {
+                true
+            } else {
+                xa_esq_loop(rest, s1)
+            }
+        } else if (!pairp(x)) {
+            xa_esq_loop(rest, seen)
+        } else if (symbolp(head(x)) && (symbol_to_string(head(x)) == "quote") && pairp(tail(x))) {
+            let d = head(tail(x));
+            if al_truthy(&(xa_esq_vec_p(d))) {
+                let s1 = xa_esq_note(d, seen);
+                if s1.is_none() {
+                    true
+                } else {
+                    xa_esq_loop(rest, s1)
+                }
+            } else {
+                xa_esq_loop(rest, seen)
+            }
+        } else if al_truthy(&(xa_esq_vec_p(x))) {
+            let s1 = xa_esq_note(x, seen);
+            if s1.is_none() {
+                true
+            } else {
+                xa_esq_loop(rest, s1)
+            }
+        } else {
+            xa_esq_loop(cons(head(x), cons(tail(x), rest)), seen)
+        }
+    }
 }
 
