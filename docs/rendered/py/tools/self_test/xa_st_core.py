@@ -1092,6 +1092,7 @@ def xat_stage0_vm_names():
         "map-del",
         "map-len",
         "map-keys",
+        "map-merge",
         "mapp",
         "fx+",
         "fx-",

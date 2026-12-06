@@ -237,7 +237,7 @@ xa_word_rt_kind(Rtn) ->
         true -> "f64";
         false -> case (Rtn =:= "rt_b_f64_vec_make") of
             true -> "f64-vec";
-            false -> case (Rtn =:= "rt_b_vec_make") of
+            false -> case ((Rtn =:= "rt_b_vec_make") orelse (Rtn =:= "rt_b_list_to_vec")) of
                 true -> "vec";
                 false -> case al_truthy(xa_str_in(
                     Rtn,
@@ -359,6 +359,7 @@ xa_word_rt_arity1_p(Rtn) ->
                 Rtn,
                 "rt_b_bytes_ascii_upcase",
                 "rt_b_bytes_ascii_downcase",
+                "rt_b_list_to_vec",
                 "rt_w1d_strbuf_writable",
                 "rt_w1d_vec_writable",
                 "rt_w1d_in_nursery",
