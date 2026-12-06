@@ -774,7 +774,8 @@ def xa_tgt_lookup(raw_name):
             ]
         elif (al_equal(s, "aarch64-apple-darwin") or
             al_equal(s, "arm64-apple-darwin") or
-            al_equal(s, "arm64-macos")):
+            al_equal(s, "arm64-macos") or
+            al_equal(s, "aarch64-darwin")):
             return [
                 "aarch64-apple-darwin",
                 "aarch64",
@@ -808,6 +809,7 @@ def xa_tgt_lookup(raw_name):
                 ["aarch64-apple-ios-sim", "ios-sim", "ios", "apple", "aarch64", "portable"]
             ]
         elif (al_equal(s, "aarch64-linux-android") or
+            al_equal(s, "aarch64-android") or
             al_equal(s, "arm64-android") or
             al_equal(s, "android-arm64")):
             return [

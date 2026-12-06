@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 139 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 140 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -120,9 +120,84 @@ def xa_be_a64_rt_variadic_p(rt_name: str) -> bool:
     else:
         return None
 
+# Whitelist non-allocating FFI runtime helpers matching `xa-be-x64-ffi-nogc-p` so AArch64 and wasm32 call.rt sites
+# omit safepoint flags and avoid forcing counted GC frames.
+# local
+def xa_be_a64_ffi_nogc_p(nm):
+    return (
+        al_equal(nm, "rt_ffi_find_json_special") or
+        (
+            al_equal(nm, "rt_ffi_skip_json_ws") or
+            (
+                al_equal(nm, "rt_ffi_span_eq") or
+                (
+                    al_equal(nm, "rt_ffi_memeq") or
+                    (
+                        al_equal(nm, "rt_ffi_copy_at") or
+                        (
+                            al_equal(nm, "rt_ffi_memcpy") or
+                            (
+                                al_equal(nm, "rt_ffi_memset") or
+                                (
+                                    al_equal(nm, "rt_ffi_read_u8") or
+                                    (
+                                        al_equal(nm, "rt_ffi_write_u8") or
+                                        (
+                                            al_equal(nm, "rt_ffi_read_i64_fx") or
+                                            (
+                                                al_equal(nm, "rt_ffi_read_i32") or
+                                                (
+                                                    al_equal(nm, "rt_ffi_read_u32") or
+                                                    (
+                                                        al_equal(nm, "rt_ffi_write_i32") or
+                                                        (
+                                                            al_equal(nm, "rt_ffi_write_i64") or
+                                                            (
+                                                                al_equal(nm, "rt_ffi_write_f64") or
+                                                                (
+                                                                    al_equal(nm, "rt_ffi_scan_copy_json_str") or
+                                                                    (
+                                                                        al_equal(nm, "rt_ffi_parse_i64_to") or
+                                                                        (
+                                                                            al_equal(nm, "rt_ffi_parse_f64_to") or
+                                                                            (
+                                                                                al_equal(nm, "rt_ffi_read_leb128_to") or
+                                                                                (
+                                                                                    al_equal(nm, "rt_ffi_read_zigzag_to") or
+                                                                                    (
+                                                                                        al_equal(nm, "rt_ffi_read_zigzag_array") or
+                                                                                        (
+                                                                                            al_equal(nm, "rt_ffi_write_leb128") or
+                                                                                            (
+                                                                                                al_equal(nm, "rt_ffi_write_zigzag") or
+                                                                                                (al_equal(nm, "rt_ffi_write_zigzag_from") or al_equal(nm, "rt_ffi_write_zigzag_array"))
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
 # Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
-    if al_truthy(xa_word_rt_nogc_p(rt_name)):
+    if (al_truthy(xa_word_rt_nogc_p(rt_name)) or al_truthy(xa_be_a64_ffi_nogc_p(rt_name))):
         return True
     else:
         __xar_case_k = al_len(rt_name)
