@@ -312,6 +312,8 @@ function xaAcrRtDataSharedIr(acc) {
     quadData(0n),
     label("acr_idle_nappers"),
     quadData(0n),
+    label("acr_idle_spinner"),
+    quadData(0n),
     label("acr_lib_stopping"),
     quadData(0n),
     quadData(0n),
@@ -425,6 +427,7 @@ function xaAcrRtDataLabels() {
     "acr_sim_tc_oom",
     "acr_idle_sleepers",
     "acr_idle_nappers",
+    "acr_idle_spinner",
     "acr_rmon_lock",
     "acr_rmon_head",
     "acr_rmon_next_ref",
@@ -1734,6 +1737,7 @@ function xaAcrRtAbiMailboxEmpty() {
                   [sym("<"), sym("sp"), 4096n],
                   [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 168n], 0n]
                 ],
+                [sym("spin-hint")],
                 [sym("set!"), sym("sp"), [sym("+"), sym("sp"), 1n]]
               ],
               [

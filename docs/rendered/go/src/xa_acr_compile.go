@@ -2422,6 +2422,13 @@ func xaAcrLibGateRoutines() any {
 			[]any{
 				alSym("store-rel"),
 				alSym("i64"),
+				[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_idle_spinner"}},
+				0,
+				0,
+			},
+			[]any{
+				alSym("store-rel"),
+				alSym("i64"),
 				[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_cap_free"}},
 				0,
 				0,

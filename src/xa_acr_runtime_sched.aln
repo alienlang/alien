@@ -201,8 +201,8 @@
         (let ((timed i64 (if (or (!= (load i64 (i64->ptr act) 144) 0)
                                  (== (load i64 (i64->ptr act) 128) -2)) 1 0)))
           ;; Unlink exactly, but keep timed recipients (heap members, or unarmed relative recv deadlines with
-          ;; act+128 = -2) on the owner's FIFO: immediate handoff can resume a timed collector between each
-          ;; sender's reply and exit notice, starving queued senders and rebuilding a timer per message.
+          ;; act+128 = -2) on a FIFO while cur_w queues anything: immediate handoff could resume a timed collector
+          ;; between each sender's reply and exit notice, starving queued senders and rebuilding a timer per message.
           (if (and (!= timed 0) (== (load i64 (i64->ptr act) 16) 4))
             (call-void "rt_acr_timer_remove_locked" w act))
           (if (== (load i64 (i64->ptr act) 16) 4)
@@ -222,7 +222,11 @@
                       (store i64 (i64->ptr act) 168 0)))))
               ;; The seeded simulator picks only from the FIFO, so every delivery there (send, exit signal,
               ;; down notice) takes the queued path below instead of the runnext handoff.
-              (if (and (!= cur_act 0) (!= cur_w 0) (== timed 0)
+              ;; A timed recipient (a call awaiting its reply under a deadline) takes the handoff too once both its
+              ;; owner's runq and cur_w's (an unlocked hint) are empty: no queued sender on either can starve behind it.
+              (if (and (!= cur_act 0) (!= cur_w 0)
+                       (or (== timed 0)
+                           (and (== (load i64 (i64->ptr w) 8) 0) (== (load-acq i64 (i64->ptr cur_w) 8) 0)))
                        (== (load i64 (i64->ptr cur_w) 80) 0)
                        (== (load-acq i64 (i64->ptr (sym-addr "acr_sim_seed")) 0) 0))
                 (progn
@@ -255,10 +259,24 @@
                   (set! handoff 1))
                 (progn
                   (store i64 (i64->ptr act) 128 0)
-                  ;; A busy green producer waking an untimed actor parked on its own worker would queue it
-                  ;; ahead of the producer's next slice; hand it to a peer chosen by the recipient id.
+                  ;; With runnext taken, a green producer whose runq is shallow (under 64, as for spawn placement)
+                  ;; still pulls an untimed recipient parked on another worker onto its own FIFO: the chain stays on
+                  ;; one warm core with no futex wake, and once the burst outgrows the worker, peers steal it.
+                  (if (and (!= w cur_w) (!= cur_act 0) (!= cur_w 0) (== timed 0)
+                           (< (load-acq i64 (i64->ptr cur_w) 152) 64)
+                           (== (load-acq i64 (i64->ptr (sym-addr "acr_sim_seed")) 0) 0))
+                    (progn
+                      (store-rel i64 (i64->ptr act) 8 (load i64 (i64->ptr cur_w) 72))
+                      (xadd i64 (i64->ptr w) 56 -1)
+                      (xadd i64 (i64->ptr cur_w) 56 1)
+                      (call-void "rt_spin_unlock" w)
+                      (set! w cur_w)
+                      (call-void "rt_spin_lock" w)))
+                  ;; A busy green producer with a deep runq waking an untimed actor parked on its own worker would
+                  ;; queue it behind that backlog; hand it to a peer chosen by the recipient id.
                   (let ((nwk i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0)))
-                    (if (and (== w cur_w) (!= cur_act 0) (> nwk 1) (== timed 0))
+                    (if (and (== w cur_w) (!= cur_act 0) (> nwk 1) (== timed 0)
+                             (>= (load i64 (i64->ptr cur_w) 152) 64))
                       (let* ((cidx i64 (load i64 (i64->ptr cur_w) 72))
                              (oidx i64 (urem (+ (+ cidx 1) (urem (load i64 (i64->ptr act) 0) (- nwk 1))) nwk))
                              (ow i64 (+ warr (* oidx 192))))
@@ -1017,6 +1035,34 @@
                   (call-void "rt_acr_wake_sleeping_peer" w)))
               (sys-void exit_group 125))))))))
 
+;; Build the adaptive post-run spin of an idle worker (W=1 too: native main is its own thread).
+(def- xa-acr-rt-sched-worker-spin ()
+  ;; Only after running an actor and with no epoll shard active here: re-spinning after every timed nap made each idle
+  ;; prober burn a third of a core. At most one worker spins: each newly idle one takes over acr_idle_spinner and an
+  ;; older spinner stops at once, since the worker that ran last most likely owns the next message's recipient. Several
+  ;; spinners would only hold CPUs (and native main, an OS thread outside the pool) off the one serial critical path.
+  '(if (and (== act 0) (!= ran 0) (== sim 0)
+            (== (call "rt_acr_reactor_shard_has_waiters" w) 0)
+            (== (load i64 (i64->ptr pdl_i) 0) 0))
+    (let ((sp i64 0)
+          (spa i64 (sym-addr "acr_idle_spinner")))
+      (xchg i64 (i64->ptr spa) 0 w)
+      (while (< sp 4096)
+        (if (or (!= (load-acq i64 (i64->ptr w) 80) 0)
+                (!= (load-acq i64 (i64->ptr w) 8) 0)
+                (!= (load-acq i64 (i64->ptr spa) 0) w)) (break))
+        (spin-hint)
+        (if (== (and sp 255) 255)
+          (progn
+            (set! act (call "rt_acr_try_steal" w))
+            (if (!= act 0) (break))))
+        (set! sp (+ sp 1)))
+      (let-mv ((_sp_old i64) (_sp_ok b1)) (cas i64 (i64->ptr spa) 0 w 0)
+        (if (and (== act 0)
+                 (or (!= (load-acq i64 (i64->ptr w) 80) 0)
+                     (!= (load-acq i64 (i64->ptr w) 8) 0)))
+          (continue))))))
+
 ;; Assemble the worker loop with the original lexical scopes.
 (def- xa-acr-rt-sched-worker-loop ()
   `(
@@ -1063,25 +1109,7 @@
             ;; Work-stealing: when local runq is empty, probe victims (rt_acr_try_steal gates on depth and progress).
             (if (== act 0)
               (set! act (call "rt_acr_try_steal" w)))
-            ;; Adaptive spin (W=1 too: native main is its own thread) when no epoll shard is active on this worker.
-            ;; Only after running an actor: re-spinning after every timed nap made each idle prober burn a third of a core.
-            (if (and (== act 0) (!= ran 0) (== sim 0)
-                     (== (call "rt_acr_reactor_shard_has_waiters" w) 0)
-                     (== (load i64 (i64->ptr pdl_i) 0) 0))
-              (let ((sp i64 0))
-                (while (< sp 4096)
-                  (if (or (!= (load-acq i64 (i64->ptr w) 80) 0)
-                          (!= (load-acq i64 (i64->ptr w) 8) 0)) (break))
-                  (spin-hint)
-                  (if (== (and sp 255) 255)
-                    (progn
-                      (set! act (call "rt_acr_try_steal" w))
-                      (if (!= act 0) (break))))
-                  (set! sp (+ sp 1)))
-                (if (and (== act 0)
-                         (or (!= (load-acq i64 (i64->ptr w) 80) 0)
-                             (!= (load-acq i64 (i64->ptr w) 8) 0)))
-                  (continue))))
+            ,(xa-acr-rt-sched-worker-spin)
             ,(xa-acr-rt-sched-worker-idle)
             (set! ran 1)
             ;; Leaving the probing role to run an actor. If no other idle worker probes while some peer sleeps without

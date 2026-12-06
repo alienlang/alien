@@ -254,6 +254,8 @@
     ;; an unbounded sleeper only while this is zero.
     (label "acr_idle_nappers")
     (quad-data 0)
+    ;; The one worker in its post-run spin (0 = none); a newly idle worker swaps itself in, superseding the old one.
+    (label "acr_idle_spinner") (quad-data 0)
     ;; --acr --lib shutdown stop flag (rt_acr_lib_stop_threads), read only on idle paths.
     (label "acr_lib_stopping") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
     ;; Pooled small closure-capture blocks (4 KiB x86-64 / 16 KiB AArch64) for zero-mmap spawn/reap.
@@ -298,7 +300,7 @@
     "acr_cblk_lock" "acr_cblk_ptr" "acr_cblk_end" "acr_cblk_free" "acr_cblk_batches"
     "acr_msg_lock" "acr_msg_head" "acr_msg_cnt" "acr_msg_cap"
     "acr_sim_seed" "acr_sim_rng" "acr_sim_started" "acr_sim_tc_oom" "acr_idle_sleepers" "acr_idle_nappers"
-    "acr_rmon_lock" "acr_rmon_head" "acr_rmon_next_ref"
+    "acr_idle_spinner" "acr_rmon_lock" "acr_rmon_head" "acr_rmon_next_ref"
     "acr_rmon_fl_lock" "acr_rmon_fl_head"
     "acr_rwatch_lock" "acr_rwatch_head" "acr_rwatch_cnt"
     "acr_rwatch_fl_lock" "acr_rwatch_fl_head"
@@ -858,13 +860,14 @@
             ;; The deterministic simulator batches initial main-thread spawns. Its first blocking
             ;; wait releases the sole scheduler worker after the whole ready set exists.
             (call-void "rt_acr_sim_release")
-            ;; Native main first spins briefly for mail, so a reply that lands within microseconds is
-            ;; taken without a futex sleep/wake pair. Only then does it publish its sleeping flag (act+120,
-            ;; which only the worker park paths of green actors otherwise touch) with a full barrier;
+            ;; Native main first spins for mail (pausing per probe, as long as a worker's post-run spin), so a
+            ;; reply served by a chain of actor hops is taken without a futex sleep/wake pair. Only then does it
+            ;; publish its sleeping flag (act+120, which only green park paths otherwise touch) with a full barrier;
             ;; rt_acr_deliver_msg bumps the wake sequence with xadd and issues FUTEX_WAKE only when the
             ;; flag is set, so a busy main never costs its senders a syscall.
             (let ((sp i64 0))
               (while (and (< sp 4096) (== (load-acq i64 (i64->ptr act) 168) 0))
+                (spin-hint)
                 (set! sp (+ sp 1)))
               (if (>= sp 4096)
                 (progn
