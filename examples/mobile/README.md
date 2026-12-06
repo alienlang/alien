@@ -85,7 +85,7 @@ clang -std=c11 -O2 -Wall -Wextra -Werror examples/mobile/alienpic_gen_assets.c \
 /tmp/alien-mobile-artifacts/alienpic_gen_assets /tmp/alien-mobile-artifacts
 ```
 
-Slab footprint presets in `ext/mobile/core/am_runtime.h` (`AM_SLAB_WIDGET` <= 512 KiB for widgets/App Clips/`wasm32`, `AM_SLAB_COMPACT` < 4 MiB, `AM_SLAB_FEED` < 8 MiB for 10K-row feeds like `alienpic.aln`, `AM_SLAB_MAX` ~114 MiB) produce byte-identical AMBP output and compile freestanding to `wasm32-unknown-unknown`.
+Slab footprint presets in `ext/mobile/core/am_runtime.h` (`AM_SLAB_WIDGET` < 1 MiB for widgets/App Clips/`wasm32`, `AM_SLAB_COMPACT` < 4 MiB, `AM_SLAB_FEED` < 8 MiB for 10K-row feeds like `alienpic.aln`, `AM_SLAB_MAX` ~114 MiB) produce byte-identical AMBP output and compile freestanding to `wasm32-unknown-unknown`.
 
 Emit a freestanding C11 AOT module. The final argument is the generated symbol prefix:
 
