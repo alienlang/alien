@@ -17,21 +17,31 @@ mkdir -p "$OUT_DIR"
 echo "==> Compiling $APP_SRC -> $OUT_DIR/alienpic.ambc"
 "$ROOT/build/alien-run" --lib-dir "$ROOT/lib" "$ROOT/examples/mobile/emit_bytecode.aln" "$APP_SRC" "$OUT_DIR/alienpic.ambc"
 
-echo "==> Generating deterministic AlienPic photo assets (photo_0..5.png) & 1024x1024 AppIcon"
+echo "==> Packaging AlienPic photo_0..11.jpg imagesets & 1024x1024 AppIcon"
 TMP_BIN="$(mktemp -d)"
 trap 'rm -rf "$TMP_BIN"' EXIT
-cc -O2 "$ROOT/examples/mobile/alienpic_gen_assets.c" -lm -lz -o "$TMP_BIN/gen_assets"
-"$TMP_BIN/gen_assets" "$OUT_DIR"
-ICON_SET="$OUT_DIR/Assets.xcassets/AppIcon.appiconset"
+ASSETS_SRC="$ROOT/examples/alienpic/assets"
+XC_DIR="$OUT_DIR/Assets.xcassets"
+ICON_SET="$XC_DIR/AppIcon.appiconset"
+rm -f "$OUT_DIR"/photo_*.png
+rm -rf "$XC_DIR"/photo_*.imageset
 mkdir -p "$ICON_SET"
-cc -O2 "$ROOT/examples/alienpic/gen_icons.c" -lm -lz -o "$TMP_BIN/gen_icons"
-"$TMP_BIN/gen_icons" "$ICON_SET" --ios
-cat > "$OUT_DIR/Assets.xcassets/Contents.json" <<'JSON'
+cat > "$XC_DIR/Contents.json" <<'JSON'
 {"info":{"author":"xcode","version":1}}
 JSON
+for i in $(seq 0 11); do
+  IMG_SET="$XC_DIR/photo_${i}.imageset"
+  mkdir -p "$IMG_SET"
+  cp "$ASSETS_SRC/photo_${i}.jpg" "$IMG_SET/photo_${i}.jpg"
+  cat > "$IMG_SET/Contents.json" <<JSON
+{"images":[{"filename":"photo_${i}.jpg","idiom":"universal","scale":"2x"}],"info":{"author":"xcode","version":1}}
+JSON
+done
+cc -O2 "$ROOT/examples/alienpic/gen_icons.c" -lm -lz -o "$TMP_BIN/gen_icons"
+"$TMP_BIN/gen_icons" "$ICON_SET" --ios
 cat > "$ICON_SET/Contents.json" <<'JSON'
 {"images":[{"filename":"icon-1024.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}
 JSON
 
-ls -lh "$OUT_DIR/alienpic.ambc" "$OUT_DIR"/photo_*.png "$ICON_SET/icon-1024.png"
+ls -lh "$OUT_DIR/alienpic.ambc" "$ICON_SET/icon-1024.png" "$XC_DIR"/photo_*.imageset/*.jpg
 echo "==> Done: $OUT_DIR"
