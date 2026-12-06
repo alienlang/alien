@@ -193,7 +193,7 @@
   ;; Words of a validated clause list (literals plus terminators), or -1 when a value is not a clause of
   ;; nonzero literals within -nv..nv, or -2 past the size limits.
   (def- (list-words a) ((xs a) (nv i64) (words i64) (k i64)) -> i64
-    (let ((ys (vec-ref (vec 0 xs) 1)))
+    (let ((ys (let ((k__ 1)) (vec-ref (vec 0 xs) k__))))
       (cond
         ((null ys) words)
         ((not (pairp ys)) -1)
@@ -205,7 +205,7 @@
 
   ;; Words of one clause (its literals plus the terminator), or -1 when malformed.
   (def- (clause-words a) ((xs a) (nv i64) (acc i64)) -> i64
-    (let ((ys (vec-ref (vec 0 xs) 1)))
+    (let ((ys (let ((k__ 1)) (vec-ref (vec 0 xs) k__))))
       (cond
         ((null ys) (fx+ acc 1))
         ((not (pairp ys)) -1)
@@ -224,7 +224,7 @@
 
   ;; Converts an untrusted variable count and clause list into a FlatCnf, validating every value.
   (def (flat-from-lists a b) ((raw-n a) (raw-cnf b)) -> (r/Result FlatCnf str)
-    (let ((nv (if (integerp raw-n) raw-n -1)) (clauses (vec-ref (vec 0 raw-cnf) 1)))
+    (let ((nv (if (integerp raw-n) raw-n -1)) (clauses (let ((k__ 1)) (vec-ref (vec 0 raw-cnf) k__))))
       (if (or (< nv 0) (> nv (flat-max-vars))) (r/Err "sat: invalid variable count")
         (let ((words (list-words clauses nv 0 0)))
           (cond

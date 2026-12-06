@@ -37,7 +37,7 @@
   (struct AdjCsr (head i32-vec) (to i32-vec))
 
   ;; Restore static type after an explicit runtime representation check.
-  (def- (narrow a b) ((x a)) -> b (at (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
 
   ;; True iff x is a finite binary64 (rejects NaN, +Inf, -Inf).
   (def- finite-f64? ((x f64)) -> bool (f64= (f64- x x) 0.0))

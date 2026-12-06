@@ -17,7 +17,7 @@
   (struct McCsr (head i32-vec) (to i32-vec) (rev i32-vec) (fwd-arc i32-vec) (arc-cost i64-vec))
 
   ;; Restore static type after an explicit runtime representation check.
-  (def- (narrow a b) ((x a)) -> b (at (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
 
   ;; Maximum allowed sum of absolute edge costs (2^56) leaving ample fixnum headroom.
   (def- cost-sum-bound () -> i64 72057594037927936)
