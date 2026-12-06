@@ -1,8 +1,7 @@
-// [Alien pure view (ts) | 60 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 59 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
-const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -311,37 +310,19 @@ export namespace acr_ws_wire {
     }
   }
 
-  /** Read one fresh Linux kernel CSPRNG UUID via ACR dirty I/O pool (fails closed on error). */
+  /** Accumulate rem OS CSPRNG bytes in chunks of at most 256 (the sys-random-bytes limit); fails closed on error. */
   // local
   /** @caps !fs-ro */
-  function kernelRandomUuid(): string {
-    const u = readFile("/proc/sys/kernel/random/uuid");
-    if ((al_len(u) === 37n)) {
-      return u;
-    } else {
-      throw new Error("acr_ws: could not read kernel CSPRNG UUID");
-    }
-  }
-
-  /** Accumulate n cryptographic random bytes in 32-byte SHA-256 blocks from fresh kernel UUIDs. */
-  // local
-  /** @caps !fs-ro */
-  function randBytesLoop(rem: bigint, ctr: bigint, acc: readonly string[]): string {
+  function randBytesLoop(rem: bigint, acc: readonly string[]): string {
     if ((rem <= 0n)) {
       return bytesConcat(reverse(acc));
     } else {
-      const u0 = kernelRandomUuid();
-      const u1 = ((rem > 16n) ? kernelRandomUuid() : "");
-      const blk = sha256((u0 + ":" + u1 + ":" + al_str(ctr)));
-      if ((rem <= 32n)) {
-        return bytesConcat(reverse(cons(al_sub(blk, 0n, rem), acc)));
-      } else {
-        return randBytesLoop(al_wrap((rem - 32n)), al_wrap((ctr + 1n)), cons(blk, acc));
-      }
+      const k = ((rem > 256n) ? 256n : rem);
+      return randBytesLoop(al_wrap((rem - k)), cons(sysRandomBytes(k), acc));
     }
   }
 
-  /** Generate n cryptographic random bytes using Linux kernel CSPRNG entropy (0 <= n <= 1048576). */
+  /** Generate n cryptographic random bytes from the OS CSPRNG (0 <= n <= 1048576). */
   /** @caps !fs-ro */
   export function acrWsRandBytes(n: bigint): string {
     if ((n <= 0n)) {
@@ -349,7 +330,7 @@ export namespace acr_ws_wire {
     } else if ((n > 1048576n)) {
       throw new Error("acr_ws: acr-ws-rand-bytes n exceeds maximum");
     } else {
-      return randBytesLoop(n, 0n, null);
+      return randBytesLoop(n, null);
     }
   }
 
