@@ -1,6 +1,8 @@
 ;;; Regressions for exact-zero contours and scale-safe closed-mesh processing.
 (import exp.geom3d_core :as g)
+(import exp.geom3d_cube :as cube)
 (import exp.geom3d_mesh :as p)
+(import exp.geom3d_orient :as o)
 (import exp.geom3d_sdf :as s)
 (import exp.mesh :as m)
 (import result :as r)
@@ -70,7 +72,42 @@
   (let* ((a (decimated-ratio 0.0)) (b (decimated-ratio 1.0e11)))
     (if (f64< (g/absf (f64- a b)) 0.015) t (error (cat "QEM volume ratios " (str a) " vs " (str b))))))
 
+;; Sphere centered on the y=lo face of an interior z-plane to exercise the y=0 boundary check.
+(def- yface-sdf ((pt g/Point3)) -> f64
+  (let ((x (g/point3-x pt)) (y (f64+ (g/point3-y pt) 1.0)) (z (g/point3-z pt)))
+    (f64- (f64sqrt (f64+ (f64+ (f64* x x) (f64* y y)) (f64* z z))) 0.3)))
+
+;; Negative samples on the y=lo face of interior z-planes must fail with the boundary error.
+(def review-cube-yface () -> bool
+  (let ((lo (g/make-point3 -1.0 -1.0 -1.0)) (hi (g/make-point3 1.0 1.0 1.0)) (l (g/geom3d-default-limits)))
+    (match (cube/extract yface-sdf 1 lo hi 5 5 5 l)
+      ((r/Ok _) (error "expected boundary rejection on y=lo face"))
+      ((r/Err e) (if (equal e "geom3d: SDF crosses the grid boundary") t (error e))))))
+
+;; Exported low-level index/sample helpers must validate indices, lengths, finiteness, and boundaries cleanly.
+(def review-validated-exports () -> bool
+  (let* ((lo (g/make-point3 -1.0 -1.0 -1.0)) (hi (g/make-point3 1.0 1.0 1.0)) (l (g/geom3d-default-limits))
+         (g0 (cube/grid-prepare lo hi 3 3 3 1 l))
+         (pts (f64-vec-from-list (list 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0)))
+         (pts-nan (f64-vec-from-list (list (f64/ 0.0 0.0) 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0)))
+         (big (* 1000000000000 1000000000000)))
+    (if (null g0) (error "grid-prepare failed")
+      (and (match (o/sign3-at pts 0 1 2 3) ((r/Ok v) (= v 1)) ((r/Err _) nil))
+           (match (o/sign3-at pts 0 1 2 99) ((r/Err _) t) ((r/Ok _) nil))
+           (match (o/sign3-at pts -1 1 2 3) ((r/Err _) t) ((r/Ok _) nil))
+           (match (o/sign3-at pts big 1 2 3) ((r/Err _) t) ((r/Ok _) nil))
+           (match (o/sign3-at pts-nan 0 1 2 3) ((r/Err _) t) ((r/Ok _) nil))
+           (match (o/collinear-at? pts 0 1 2) ((r/Ok b) (not b)) ((r/Err _) nil))
+           (match (o/collinear-at? pts 0 1 99) ((r/Err _) t) ((r/Ok _) nil))
+           (match (o/collinear-at? pts -1 1 2) ((r/Err _) t) ((r/Ok _) nil))
+           (match (o/collinear-at? pts big 1 2) ((r/Err _) t) ((r/Ok _) nil))
+           (match (o/collinear-at? pts-nan 0 1 2) ((r/Err _) t) ((r/Ok _) nil))
+           (match (cube/extract-samples (f64-vec-make 5 1.0) g0 l) ((r/Err _) t) ((r/Ok _) nil))
+           (match (cube/extract-samples (f64-vec-make 27 (f64/ 0.0 0.0)) g0 l) ((r/Err _) t) ((r/Ok _) nil))
+           (match (cube/extract-samples (f64-vec-make 27 -1.0) g0 l) ((r/Err _) t) ((r/Ok _) nil))))))
+
 ;; The package gate runs the same regression entry on both native and AArch64 binaries.
 (def main () -> str
-  (if (and (review-corner) (review-orphan) (review-tiny-taubin) (review-tiny-qem) (review-qem-offset))
+  (if (and (review-corner) (review-orphan) (review-tiny-taubin) (review-tiny-qem) (review-qem-offset)
+           (review-cube-yface) (review-validated-exports))
     "GEOM3D_REVIEW_OK ALL_TESTS_PASSED" (error "geometry review regression")))
