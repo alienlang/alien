@@ -293325,7 +293325,7 @@ oF U2 ^ !oF0 xA8w
 ;; Declare the trailing uring-only data for manifest validation.
 (def xa-acr-uring-data-labels ()
   (list "acr_uring_eexist" "acr_uring_pbuf_on" "acr_uring_batch_on" "acr_uring_accept_ok"
-    "acr_upb_stg_cap" "acr_upb_stg_miss" "acr_upb_stg_slots"))
+    "acr_upb_stg_cap" "acr_upb_stg_miss" "acr_upb_stg_slots" "acr_uring_p3_ok" "acr_uring_p3_stats"))
 
 ;; Drop the reversed tail rtail (instruction by instruction) from rev, or return nil on a mismatch.
 (def- xa-acr-uring-drop-tail (rev rtail)
@@ -293911,6 +293911,8 @@ oF U2 ^ !oF0 xA8w
   (xa-acr-reactor-concat
     (list (xa-acr-reactor-data-forms)
       (xa-acr-reactor-uring-routines)
+      (xa-acr-p3-probe-routines) (xa-acr-udp-ring-routines) (xa-acr-udp-probe-routines)
+      (xa-acr-p3-retire-routines) (xa-acr-reactor-udp-fifo-routines) (xa-acr-reactor-udp-mshot-routines)
       (xa-acr-reactor-close-routines)
       (xa-acr-reactor-core-routines)
       (xa-acr-reactor-wait-routines)
@@ -294118,10 +294120,38 @@ oF U2 ^ !oF0 xA8w
     (list "rt_acr_node_listen" (list "val" "val") (list "val"))
     (list "rt_acr_node_connect" (list "val" "val" "val") (list "val"))))
 
+;; Return the Phase 3 helpers' signatures for both native emitters.
+(def- xa-acr-reactor-p3-sigs ()
+  (list
+    (list "rt_acr_p3_stat" (list "i64" "i64" "i64") nil)
+    (list "rt_acr_p3_stat_retire" (list "i64") nil)
+    (list "rt_acr_p3_stat_read" (list "i64") (list "i64"))
+    (list "rt_acr_p3_probe" nil (list "i64"))
+    (list "rt_acr_p3_probe_requested" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_ring_setup" (list "i64") (list "i64"))
+    (list "rt_acr_udp_recycle" (list "i64" "i64") nil)
+    (list "rt_acr_udp_sqe" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_ring_dispose" (list "i64") nil)
+    (list "rt_acr_udp_probe" (list "i64") (list "i64"))
+    (list "rt_acr_udp_probe_fd" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_probe_cq" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_p3_discard_sq" (list "i64") nil)
+    (list "rt_acr_p3_cancel" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_p3_cancel_writes" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_p3_retire" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_copy_msg" (list "ptr" "ptr" "i64") nil)
+    (list "rt_acr_udp_reclaim" (list "i64") nil)
+    (list "rt_acr_udp_pop" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_mshot_recv" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64" "i64"))
+    (list "rt_acr_udp_spill_take" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_arm" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_mshot_one" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64" "i64"))))
+
 ;; Return the exact signature allowlist matching every (routine ...) in xa-acr-reactor-forms.
 (def xa-acr-reactor-expected-sigs ()
-  (xa-append-fast (xa-acr-upb-expected-sigs)
-    (xa-append-fast (xa-acr-reactor-core-sigs) (xa-acr-reactor-net-sigs))))
+  (xa-acr-reactor-concat
+    (list (xa-acr-upb-expected-sigs) (xa-acr-reactor-core-sigs)
+      (xa-acr-reactor-net-sigs) (xa-acr-reactor-p3-sigs))))
 
 ;; Extend fn-lbl-map with first-class ACR non-blocking unix-*, and node-* builtin closure mappings.
 (def xa-acr-reactor-bclo-fn-lbls (fn-lbl-map)
@@ -294270,6 +294300,306 @@ oF U2 ^ !oF0 xA8w
 ;;; Stage-0 Alien-S form builders for xa-acr-reactor-forms in xa_acr_reactor.aln:
 ;;; the dedicated oneshot and worker-integrated multishot rings plus the close-release
 ;;; cancel tickets. Splices only assemble forms in their original declaration order.
+
+;; Emit the Phase 3 feature probe and counters. Masks 2 and 4 are active capabilities.
+(def xa-acr-p3-probe-routines ()
+  '(
+    ;; All hot-path updates are under the ring's shard lock, with no shared atomic writes.
+    (routine "rt_acr_p3_stat" ((r i64) (which i64) (delta i64)) -> ()
+      (attrs noguard)
+      (let ((p ptr (i64->ptr (+ (+ r 4352) (shl (- which 43) 3)))))
+        (store i64 p 0 (+ (load i64 p 0) delta))))
+
+    ;; Preserve totals and unresolved ownership after the ring mapping goes away.
+    (routine "rt_acr_p3_stat_retire" ((r i64)) -> ()
+      (attrs noguard)
+      (let ((i i64 0) (base i64 (sym-addr "acr_uring_p3_stats")))
+        (while (< i 14)
+          (let ((n i64 (load i64 (i64->ptr (+ r 4352)) (shl i 3))))
+            (if (!= n 0) (xadd i64 (i64->ptr base) (shl i 3) n)))
+          (set! i (+ i 1)))))
+
+    ;; Sum live worker rings plus disposed totals. Retry if a ring contributed to both
+    ;; during the scan; each disposed total is monotone and published under its shard lock.
+    (routine "rt_acr_p3_stat_read" ((which i64)) -> (i64)
+      (attrs noguard)
+      (if (== (load-acq i64 (i64->ptr (sym-addr "acr_uring_p3_ok")) 0) 0) (ret 0))
+      (let* ((off i64 (shl (- which 43) 3))
+             (p i64 (+ (sym-addr "acr_uring_p3_stats") off))
+             (ws i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0))
+             (nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
+        (while (== 1 1)
+          (let* ((retired i64 (load-acq i64 (i64->ptr p) 0)) (n i64 retired) (i i64 0))
+            (while (and (!= ws 0) (< i nw))
+              (let ((sb i64 (+ ws (shl i 7))))
+                (call-void "rt_spin_lock" sb)
+                (let ((r i64 (load i64 (i64->ptr sb) 48)))
+                  (if (!= r 0) (set! n (+ n (load i64 (i64->ptr (+ r 4352)) off)))))
+                (call-void "rt_spin_unlock" sb))
+              (set! i (+ i 1)))
+            (if (== retired (load-acq i64 (i64->ptr p) 0)) (ret n))))
+        (ret 0)))
+
+    ;; REGISTER_PROBE reports RECVMSG and SEND_ZC opcodes. The UDP live probe separately
+    ;; checks that RECVMSG really accepts BUFFER_SELECT | RECV_MULTISHOT.
+    (routine "rt_acr_p3_probe" () -> (i64)
+      (attrs noguard)
+      (impl
+        (apple (ret 0))
+        (android (ret 0))
+        ;; Integrated library worker rings lack an issuer-exit drain hook.
+        (acr-lib (ret 0))
+        (portable
+          (let* ((zc i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_uring_send_zc")) 24 0 0 1))
+                 (udp i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_uring_udp_mshot")) 26 0 0 1)))
+            (if (== (or zc udp) 0) (ret 0))
+            (tailcall "rt_acr_p3_probe_requested" zc udp)))))
+
+    ;; Open a private probe ring only when there is a requested Phase 3 feature.
+    (routine "rt_acr_p3_probe_requested" ((zc i64) (udp i64)) -> (i64)
+      (attrs noguard)
+      (let* ((r i64 (call "rt_acr_uring_open" 1 12800))
+             (probe i64 (ptr->i64 (alloca 400))) (bits i64 0))
+        (if (== r 0) (ret 0))
+        (memset (i64->ptr probe) 0 400)
+        (if (>= (call "rt_acr_sys_io_uring_register" (load i64 (i64->ptr r) 0) 8 probe 48) 0)
+          (progn
+            (if (and (!= zc 0) (!= (and (zext i64 (load i16 (i64->ptr probe) 394)) 1) 0))
+              (set! bits 4))
+            (if (and (!= udp 0) (!= (and (zext i64 (load i16 (i64->ptr probe) 98)) 1) 0)
+                     (!= (call "rt_acr_uring_enable_locked" r) 0) (!= (call "rt_acr_udp_probe" r) 0))
+              (set! bits (or bits 2)))))
+        (call-void "rt_acr_uring_dispose" r)
+        (ret bits)))
+    ))
+
+;; Emit the UDP provided-buffer group, separate from the TCP group's 4 KiB buffers.
+(def xa-acr-udp-ring-routines ()
+  '(
+    ;; Register group 2 once on the issuer. Each of its 256 buffers fits a whole UDP datagram.
+    (routine "rt_acr_udp_ring_setup" ((r i64)) -> (i64)
+      (attrs noguard)
+      (let ((old i64 (load i64 (i64->ptr r) 4280)))
+        (if (!= old 0) (ret (if (< old 0) 0 1))))
+      (store i64 (i64->ptr r) 4280 -1)
+      (let ((br i64 (sys mmap 0 4096 3 34 -1 0)))
+        (if (<= br 0) (ret 0))
+        (let ((base i64 (sys mmap 0 17825792 3 34 -1 0))
+              (reg ptr (alloca 40)) (i i64 0))
+          (if (<= base 0) (progn (sys-void munmap br 4096) (ret 0)))
+          (while (< i 256)
+            (let ((p ptr (i64->ptr (+ br (shl i 4)))))
+              (store i64 p 0 (+ base (* i 69632)))
+              (store i32 p 8 (trunc i32 69632))
+              (store i16 p 12 (trunc i16 i)))
+            (set! i (+ i 1)))
+          (store-rel i16 (i64->ptr br) 14 (trunc i16 256))
+          (memset reg 0 40)
+          (store i64 reg 0 br)
+          (store i32 reg 8 (trunc i32 256))
+          (store i16 reg 12 (trunc i16 2))
+          (if (< (call "rt_acr_sys_io_uring_register" (load i64 (i64->ptr r) 0) 22 (ptr->i64 reg) 1) 0)
+            (progn (sys-void munmap base 17825792) (sys-void munmap br 4096) (ret 0)))
+          (store i64 (i64->ptr r) 4288 base)
+          (store i64 (i64->ptr r) 4296 256)
+          (store i64 (i64->ptr r) 4280 br)
+          (ret 1))))
+
+    ;; Return the selected buffer immediately after the bounded FIFO takes its copy.
+    (routine "rt_acr_udp_recycle" ((r i64) (bid i64)) -> ()
+      (attrs noguard)
+      (let* ((br ptr (i64->ptr (load i64 (i64->ptr r) 4280)))
+             (tail i64 (load i64 (i64->ptr r) 4296))
+             (p ptr (i64->ptr (+ (ptr->i64 br) (shl (and tail 255) 4)))))
+        (store i64 p 0 (+ (load i64 (i64->ptr r) 4288) (* bid 69632)))
+        (store i32 p 8 (trunc i32 69632))
+        (store i16 p 12 (trunc i16 bid))
+        (store i64 (i64->ptr r) 4296 (and (+ tail 1) 65535))
+        (store-rel i16 br 14 (trunc i16 (+ tail 1)))))
+
+    ;; Publish an owned msghdr (fixed name capacity 28, no control data).
+    (routine "rt_acr_udp_sqe" ((r i64) (fd i64) (msg i64) (id i64)) -> (i64)
+      (attrs noguard)
+      (if (and (>= (call "rt_acr_uring_pending" r) (call "rt_acr_uring_batch_limit" r))
+               (== (call "rt_acr_uring_flush_locked" r) 0)) (ret 0))
+      (let* ((st ptr (i64->ptr (load i64 (i64->ptr r) 64)))
+             (seq i64 (zext i64 (load i32 st 0)))
+             (slot i64 (and seq (load i64 (i64->ptr r) 80)))
+             (p ptr (i64->ptr (+ (load i64 (i64->ptr r) 24) (shl slot 6)))))
+        (memset p 0 64)
+        ;; RECVMSG(10) | IOSQE_BUFFER_SELECT << 8 | IORING_RECV_MULTISHOT << 16.
+        (store i64 p 0 (or 139274 (shl fd 32)))
+        (store i64 p 16 msg)
+        (store i32 p 24 (trunc i32 1))
+        (store i64 p 32 id)
+        (store i16 p 40 (trunc i16 2))
+        (store i32 (i64->ptr (+ (load i64 (i64->ptr r) 72) (shl slot 2))) 0 (trunc i32 slot))
+        (store-rel i32 st 0 (trunc i32 (+ seq 1)))
+        (ret 1)))
+
+    ;; Dispose after closing the ring. If unobservable kernel ownership remains,
+    ;; keep those mappings reserved instead of permitting address reuse.
+    (routine "rt_acr_udp_ring_dispose" ((r i64)) -> ()
+      (attrs noguard)
+      (let ((a i64 (load i64 (i64->ptr r) 4256))
+            (br i64 (load i64 (i64->ptr r) 4280))
+            (idx i64 (load i64 (i64->ptr r) 4272)))
+        (while (!= a 0)
+          (let ((next i64 (load i64 (i64->ptr a) 0)))
+            (call-void "rt_acr_udp_release_msg" a)
+            (call-void "rt_acr_udp_free_fifo" a)
+            (set! a next)))
+        (if (!= idx 0) (sys-void munmap idx 524288))
+        (if (and (> br 0) (== (load i64 (i64->ptr r) 4264) 0))
+          (progn (sys-void munmap (load i64 (i64->ptr r) 4288) 17825792) (sys-void munmap br 4096)))))
+    ))
+
+;; Emit a live loopback probe so kernels with only single-shot RECVMSG retain readiness I/O.
+(def xa-acr-udp-probe-routines ()
+  '(
+    (routine "rt_acr_udp_probe" ((r i64)) -> (i64)
+      (attrs noguard)
+      (let ((fd i64 (sys socket 2 526338 0)))
+        (if (< fd 0) (ret 0))
+        (let ((ok i64 (call "rt_acr_udp_probe_fd" r fd)))
+          (sys-void close fd)
+          (ret ok))))
+
+    ;; Send to the private socket before arming, so a bounded GETEVENTS can test F_MORE.
+    (routine "rt_acr_udp_probe_fd" ((r i64) (fd i64)) -> (i64)
+      (attrs noguard)
+      (let ((sa i64 (ptr->i64 (alloca 16))) (alen i64 (ptr->i64 (alloca 8))))
+        (store i64 (i64->ptr sa) 0 (or 2 (shl 16777343 32)))
+        (store i64 (i64->ptr sa) 8 0)
+        (store i32 (i64->ptr alen) 0 (trunc i32 16))
+        (if (or (< (sys bind fd sa 16) 0)
+                (< (call "rt_acr_sys_getsockname" fd sa alen) 0)
+                (!= (sys sendto fd sa 1 16448 sa 16) 1)
+                (== (call "rt_acr_udp_ring_setup" r) 0)) (ret 0))
+        (let ((m i64 (sys mmap 0 4096 3 34 -1 0)))
+          (if (<= m 0) (ret 0))
+          (store i32 (i64->ptr m) 8 (trunc i32 28))
+          (let ((bits i64 0) (i i64 0))
+            (if (!= (call "rt_acr_udp_sqe" r fd m 1) 0)
+              (progn
+                (call-void "rt_acr_uring_submit_wait" r 1 100000000)
+                (set! bits (call "rt_acr_udp_probe_cq" r 0))
+                (if (== (and bits 2) 0)
+                  (if (!= (call "rt_acr_uring_put_locked" r 14 -1 1 2) 0)
+                    (while (and (< i 3) (== (and bits 2) 0))
+                      (call-void "rt_acr_uring_submit_wait" r (call "rt_acr_uring_pending" r) 10000000)
+                      (set! bits (call "rt_acr_udp_probe_cq" r bits))
+                      (set! i (+ i 1)))))))
+            (if (!= (and bits 2) 0) (sys-void munmap m 4096) (store i64 (i64->ptr r) 4264 1))
+            (ret (if (== bits 3) 1 0))))))
+
+    ;; Consume the private ring's CQEs; bit 0 records a selected datagram with F_MORE, bit 1 the terminal CQE.
+    (routine "rt_acr_udp_probe_cq" ((r i64) (bits0 i64)) -> (i64)
+      (attrs noguard)
+      (let* ((ch ptr (i64->ptr (load i64 (i64->ptr r) 96)))
+             (h i64 (zext i64 (load i32 ch 0)))
+             (end i64 (zext i64 (load-acq i32 (i64->ptr (load i64 (i64->ptr r) 104)) 0)))
+             (cq i64 (load i64 (i64->ptr r) 112)) (bits i64 bits0))
+        (while (!= h end)
+          (let ((p ptr (i64->ptr (+ cq (shl (and h (load i64 (i64->ptr r) 120)) 4)))))
+            (if (== (load i64 p 0) 1)
+              (let ((flags i64 (zext i64 (load i32 p 12))))
+                (if (== (and flags 2) 0) (set! bits (or bits 2)))
+                (if (and (== (and flags 3) 3) (>= (sext i64 (load i32 p 8)) 45))
+                  (set! bits (or bits 1))))))
+          (set! h (and (+ h 1) 4294967295)))
+        (store-rel i32 ch 0 (trunc i32 h))
+        (ret bits)))
+    ))
+
+;; Emit the issuer's bounded drain before it destroys a Phase 3 ring.
+(def xa-acr-p3-retire-routines ()
+  '(
+    ;; Drop raw SQEs never acquired by the kernel. No SQPOLL and the poll lock held
+    ;; guarantee that the kernel cannot race this head snapshot.
+    (routine "rt_acr_p3_discard_sq" ((r i64)) -> ()
+      (attrs noguard)
+      (if (and (== (load i64 (i64->ptr r) 4240) 0) (== (load i64 (i64->ptr r) 4256) 0)) (ret))
+      (let* ((head ptr (i64->ptr (load i64 (i64->ptr r) 56)))
+             (tail ptr (i64->ptr (load i64 (i64->ptr r) 64)))
+             (i i64 (zext i64 (load-acq i32 head 0)))
+             (end i64 (zext i64 (load i32 tail 0))))
+        (while (!= i end)
+          (let* ((slot i64 (and i (load i64 (i64->ptr r) 80)))
+                 (p ptr (i64->ptr (+ (load i64 (i64->ptr r) 24) (shl slot 6))))
+                 (op i64 (zext i64 (load i8 p 0))) (id i64 (load i64 p 32)))
+            (if (== op 47) (call "rt_acr_zc_cqe" r id -125 0))
+            (if (== op 10)
+              (let ((a i64 (call "rt_acr_udp_cqe_record" r (- (and id 131071) 1) id)))
+                (if (!= a 0)
+                  (progn
+                    (store i64 (i64->ptr a) 32 (and (load i64 (i64->ptr a) 32) 12))
+                    (store i64 (i64->ptr a) 24 0)
+                    (store i64 (i64->ptr r) 4264 (- (load i64 (i64->ptr r) 4264) 1))
+                    (call-void "rt_acr_p3_stat" r 46 -1))))))
+          (set! i (and (+ i 1) 4294967295)))
+        (store-rel i32 tail 0 (load-acq i32 head 0))))
+
+    ;; Cancel an acquired op by token, never by fd. Drain overflow before retrying a short enter.
+    (routine "rt_acr_p3_cancel" ((sb i64) (r i64) (id i64) (wake0 i64)) -> (i64)
+      (attrs noguard)
+      (let* ((head i64 (load i64 (i64->ptr r) 56))
+             (tail i64 (load i64 (i64->ptr r) 64))
+             (seq i64 (zext i64 (load-acq i32 (i64->ptr head) 0)))
+             (wake i64 wake0) (retry i64 0))
+        (call-void "rt_acr_uring_sqe" r seq 14 -1 id (xor id -1))
+        (store i64 (i64->ptr r) 256 (+ (load i64 (i64->ptr r) 256) 1))
+        (store-rel i32 (i64->ptr tail) 0 (trunc i32 (+ seq 1)))
+        (while (and (< retry 4) (!= (call "rt_acr_uring_pending" r) 0))
+          (call "rt_acr_uring_enter" r 1 0 1 0 0)
+          (set! wake (call "rt_acr_uring_harvest_locked" sb r wake))
+          (set! retry (+ retry 1)))
+        (store-rel i32 (i64->ptr tail) 0 (load-acq i32 (i64->ptr head) 0))
+        (ret wake)))
+
+    ;; A SEND_ZC still waiting for its result may be blocked on socket writability.
+    ;; Cancel it, but do not cancel a send whose only outstanding reference is its NOTIF.
+    (routine "rt_acr_p3_cancel_writes" ((sb i64) (r i64) (wake0 i64)) -> (i64)
+      (attrs noguard)
+      (let ((p i64 (load i64 (i64->ptr r) 4240)) (wake i64 wake0))
+        (while (!= p 0)
+          (if (and (!= (and (load i64 (i64->ptr p) 16) 1) 0) (== (load i64 (i64->ptr p) 24) 0))
+            (progn
+              (store i64 (i64->ptr p) 24 1)
+              (set! wake (call "rt_acr_p3_cancel" sb r (load i64 (i64->ptr p) 8) wake))
+              ;; Harvest may have released any node; restart from the current head.
+              (set! p (load i64 (i64->ptr r) 4240)))
+            (set! p (load i64 (i64->ptr p) 0))))
+        (ret wake)))
+
+    ;; Stop multishot UDP and harvest terminal events and SEND_ZC notifications before dispose.
+    ;; A fatal or stalled enter leaves unresolved kernel ownership quarantined, never recycled.
+    (routine "rt_acr_p3_retire" ((sb i64) (r i64) (wake0 i64)) -> (i64)
+      (attrs noguard)
+      (if (and (== (load i64 (i64->ptr r) 4240) 0) (== (load i64 (i64->ptr r) 4264) 0))
+        (progn (call-void "rt_acr_udp_spill_all" r) (ret wake0)))
+      (store i64 (i64->ptr r) 4304 1)
+      (if (!= (load i64 (i64->ptr r) 4312) 0)
+        (progn (call-void "rt_acr_udp_spill_all" r) (ret wake0)))
+      (let ((a i64 (load i64 (i64->ptr r) 4256)) (wake i64 wake0) (i i64 0))
+        (if (!= (call "rt_acr_uring_cq_ready" r) 0)
+          (set! wake (call "rt_acr_uring_harvest_locked" sb r wake)))
+        (set! wake (call "rt_acr_p3_cancel_writes" sb r wake))
+        (while (!= a 0)
+          (if (!= (and (load i64 (i64->ptr a) 32) 1) 0)
+            (set! wake (call "rt_acr_p3_cancel" sb r (load i64 (i64->ptr a) 24) wake)))
+          (set! a (load i64 (i64->ptr a) 0)))
+        (while (< i 8)
+          (if (!= (call "rt_acr_uring_cq_ready" r) 0)
+            (set! wake (call "rt_acr_uring_harvest_locked" sb r wake)))
+          (if (and (== (load i64 (i64->ptr r) 4240) 0) (== (load i64 (i64->ptr r) 4264) 0)) (break))
+          (call-void "rt_acr_uring_wait" r 10000000)
+          (set! i (+ i 1)))
+        (if (!= (call "rt_acr_uring_cq_ready" r) 0)
+          (set! wake (call "rt_acr_uring_harvest_locked" sb r wake)))
+        (call-void "rt_acr_udp_spill_all" r)
+        (ret wake)))
+    ))
 
 ;; Emit ring creation, per-shard ring setup, queue reset and deferred ring enable.
 (def- xa-acr-reactor-uring-setup-routines ()
@@ -294625,7 +294955,9 @@ oF U2 ^ !oF0 xA8w
         (if (or (== r 0) (== sp 0)) (ret 0))
         (let ((id i64 (load i64 (i64->ptr sp) 24)) (armed i64 (load i64 (i64->ptr sp) 48))
               (q i64 (call "rt_acr_upb_forget_locked" sb r fd)))
-          (if (== q 2) (ret 1))
+          (if (!= (load i64 (i64->ptr r) 4272) 0)
+            (set! q (or q (call "rt_acr_udp_forget" sb r fd))))
+          (if (!= (and q 2) 0) (ret 1))
           ;; A RECV cancel queued on the owner is flushed now even when no readiness watch exists.
           (if (== id 0)
             (progn
@@ -294661,8 +294993,8 @@ oF U2 ^ !oF0 xA8w
                      (== (call "rt_acr_uring_cancel_token_locked" r old_id) 0)) (ret 0)))))
       (let* ((gen i64 (+ (load i64 (i64->ptr r) 128) 1))
              (id i64 (or (shl gen 17) (+ fd 1))))
-        ;; Stay below 2^44 like rt_acr_upb_token_locked: bit 62 of a token marks a completion op.
-        (if (>= gen 17592186044416) (progn (store-rel i64 (i64->ptr r) 216 1) (ret 0)))
+        ;; Stay below 2^43 like rt_acr_upb_token_locked; bit 60 is reserved for UDP RECVMSG.
+        (if (>= gen 8796093022208) (progn (store-rel i64 (i64->ptr r) 216 1) (ret 0)))
         (if (== (call "rt_acr_uring_enqueue_locked" r id out) 0) (ret 0))
         (let ((st i64 (zext i64 (load i32 (i64->ptr sp) 0))))
           (if (== (load i64 (i64->ptr sp) 24) 0)
@@ -294719,8 +295051,9 @@ oF U2 ^ !oF0 xA8w
     ;; the ring cancels every watch, then epoll ADD samples current readiness for live waits.
     (routine "rt_acr_uring_migrate_locked" ((sb i64) (r i64) (wake0 i64)) -> (i64)
       (attrs noguard)
-      ;; Installed accept fds can be in the overflow CQ; only the issuer can drain it.
-      (if (and (!= (load i64 (i64->ptr r) 4104) 0) (== (call "rt_acr_uring_local_p" sb) 0))
+      ;; Only the issuer can drain accept fds, UDP terminal CQEs and SEND_ZC notifications.
+      (if (and (or (!= (load i64 (i64->ptr r) 4104) 0) (!= (load i64 (i64->ptr r) 4240) 0)
+                   (!= (load i64 (i64->ptr r) 4256) 0)) (== (call "rt_acr_uring_local_p" sb) 0))
         (progn (call-void "rt_acr_uring_kick" sb) (ret wake0)))
       (let ((wake i64 wake0) (whd i64 (+ sb 24)) (sp i64 (load i64 (i64->ptr r) 184)))
         (while (!= sp 0)
@@ -294823,6 +295156,8 @@ oF U2 ^ !oF0 xA8w
         ;; Flush runs on every exit from the snapshot loop, including the readiness-error
         ;; break, so stashed bytes are never left undelivered behind a dirty link.
         (set! wake (call "rt_acr_upb_flush_dirty_locked" sb r wake))
+        (if (!= (load i64 (i64->ptr r) 4328) 0)
+          (set! wake (call "rt_acr_udp_flush" sb r wake)))
         (if (!= more_count 0)
           (progn
             (store i64 (i64->ptr r) 200 (+ (load i64 (i64->ptr r) 200) more_count))
@@ -294928,6 +295263,7 @@ oF U2 ^ !oF0 xA8w
       (if (!= (call "rt_acr_uring_pending" r) 0)
         (progn
           (store-rel i64 (i64->ptr r) 216 1)
+          (call-void "rt_acr_p3_discard_sq" r)
           (store-rel i32 (i64->ptr (load i64 (i64->ptr r) 64)) 0
             (load-acq i32 (i64->ptr (load i64 (i64->ptr r) 56)) 0))))
       (store i64 (i64->ptr r) 4112 0))
@@ -294957,8 +295293,9 @@ oF U2 ^ !oF0 xA8w
                (ts i64 (ptr->i64 (alloca 16))) (n i64 0) (visited i64 0))
           (while (and (!= w 0) (< visited 64))
             (let ((kind i64 (load i64 (i64->ptr w) 112)))
-              (if (or (== kind 2) (== kind 6))
-                (let ((off i64 (shl n 3)) (em i64 (if (== kind 6) 1 (and (load i64 (i64->ptr w) 24) 65535))))
+              (if (or (== kind 2) (== kind 6)
+                      (and (== kind 8) (!= (call "rt_acr_udp_peer_p" r (load i64 (i64->ptr w) 16)) 0)))
+                (let ((off i64 (shl n 3)) (em i64 (if (== kind 2) (and (load i64 (i64->ptr w) 24) 65535) 1)))
                   (store i64 (i64->ptr waiters) off w)
                   ;; Sample RDHUP only for stream readers, not writers or listeners.
                   (store i64 (i64->ptr pfds) off
@@ -294978,8 +295315,11 @@ oF U2 ^ !oF0 xA8w
                     (let ((ready i64 (load i64 (i64->ptr waiters) (shl i 3))))
                       (call-void "rt_acr_reactor_unlink_locked" whd ready)
                       (call-void "rt_acr_uring_writer_left_locked" sb ready)
+                      (if (== (load i64 (i64->ptr ready) 112) 8)
+                        (call-void "rt_acr_udp_peer_fallback" sb r (load i64 (i64->ptr ready) 16)
+                          (- (load i64 (i64->ptr ready) 64) 1)))
                       (store i64 (i64->ptr ready) 48
-                        (if (== (load i64 (i64->ptr ready) 112) 6)
+                        (if (or (== (load i64 (i64->ptr ready) 112) 6) (== (load i64 (i64->ptr ready) 112) 8))
                           (if (!= (and rev 1) 0) -1000 -9)
                           (if (!= (and rev 32) 0) -9 rev)))
                       (store i64 (i64->ptr ready) 0 wake)
@@ -295048,7 +295388,8 @@ oF U2 ^ !oF0 xA8w
                     (call-void "rt_acr_uring_batch_wait_locked" sb r n (if (== wake 0) may_wait 0))
                     (set! may_wait 0)
                     (set! pass 1))))
-              (if (!= (call "rt_acr_uring_cq_ready" r) 0)
+              ;; Leave posted CQEs for issuer retirement once submission poisons the ring.
+              (if (and (!= (call "rt_acr_uring_cq_ready" r) 0) (== (load-acq i64 (i64->ptr r) 216) 0))
                 (progn
                   (set! wake (call "rt_acr_uring_harvest_locked" sb r wake))
                   (if (== (load i64 (i64->ptr r) 176) 2) (set! may_wait 0))
@@ -295172,6 +295513,8 @@ oF U2 ^ !oF0 xA8w
                 (continue)))
             (call-void "rt_acr_reactor_unlink_locked" whd w)
             (if (== (load i64 (i64->ptr w) 112) 2) (call-void "rt_acr_uring_writer_left_locked" sb w))
+            (if (== (load i64 (i64->ptr w) 112) 8)
+              (call-void "rt_acr_udp_wait_cancelled" sb (load i64 (i64->ptr w) 16)))
             (if (!= (and (load i64 (i64->ptr w) 112) 1) 0)
               (call-void "rt_acr_uring_cancel_locked" sb w 0)
               (let ((fd i64 (load i64 (i64->ptr w) 16)))
@@ -296268,6 +296611,8 @@ oF U2 ^ !oF0 xA8w
                               (if (and (== off 40) (== (load i64 (i64->ptr sp) 8) 0) (== (call "rt_acr_upb_pinned" sh fd) 0))
                                 (set! retire (or retire (call "rt_acr_uring_forget_locked" sh fd)))
                                 (call-void "rt_acr_uring_writer_left_locked" sh cur))))
+                          (if (== (load i64 (i64->ptr cur) 112) 8)
+                            (call-void "rt_acr_udp_wait_cancelled" sh (load i64 (i64->ptr cur) 16)))
                           (if (== (load i64 (i64->ptr cur) 112) 3) (call-void "rt_acr_upb_cancel_locked" sh cur res)
                             (progn (store i64 (i64->ptr cur) 48 res) (store i64 (i64->ptr cur) 0 wh2) (set! wh2 cur)))))
                       (set! cur nxt))))
@@ -297587,8 +297932,8 @@ oF U2 ^ !oF0 xA8w
                   (let ((gen i64 (and (+ (load i64 (i64->ptr ep) 0) 1) 281474976710655)))
                     (if (== gen 0) (set! gen 1))
                     (store i64 (i64->ptr ep) 0 gen)
-                    ;; +16: drain token of rt_acr_tcp_read (none for a fresh handle); +24: socket kind; +32/+40:
-                    ;; retired-ring listener FIFO (kind 0) or stream spill (kind 1) and SEND ops in flight (src/xa_acr_uring_pbuf.aln).
+                    ;; +16: TCP drain token or UDP backend seal; +24: socket kind; +32/+40:
+                    ;; retired-ring FIFO/spill and SEND ops in flight (src/xa_acr_uring_pbuf.aln).
                     (call-void "rt_acr_upb_spill_drop" ep)
                     (store i64 (i64->ptr ep) 16 0)
                     (store i64 (i64->ptr ep) 24 kind)
@@ -297689,6 +298034,8 @@ oF U2 ^ !oF0 xA8w
                 (cas i64 (i64->ptr ep) 8 st (+ (or st 131072) 1048576))
                 (if ok
                   (progn
+                    ;; The stripe excludes both UDP spill readers and ring retirement publishing here.
+                    (if (== (load i64 (i64->ptr ep) 24) 2) (call-void "rt_acr_upb_spill_drop" ep))
                     (set! fd_res (- (and st 131071) 1))
                     (set! done 1))))))
           (call-void "rt_spin_unlock" lk)
@@ -298333,7 +298680,8 @@ oF U2 ^ !oF0 xA8w
             (let ((rfd i64 (call "rt_acr_sys_io_uring_setup" 4 params)))
               (if (< rfd 0) (ret rfd))
               (sys-void close rfd)
-              (ret 1))))))
+              (ret (or 1 (if (== (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0) 0
+                            (load-acq i64 (i64->ptr (sym-addr "acr_uring_p3_ok")) 0)))))))))
 
     ;; Close an owned TCP/UDP handle: mark it CLOSING, wake reactor waiters parked under it, and shut
     ;; the socket down so every in-flight syscall on it completes (EOF/EPIPE/EINVAL); whoever drops the
@@ -298702,6 +299050,164 @@ oF U2 ^ !oF0 xA8w
                 (tailcall "rt_b_cons" pub (fix-word (shl bport 3)))))))))
     ))
 
+;; Emit the UDP FIFO copy, drain and page reclaim shared by recvfrom and recvmmsg.
+(def xa-acr-reactor-udp-fifo-routines ()
+  '(
+    ;; Fill one batch destination from validated recvmsg_out, clipping to the caller's byte limit.
+    (routine "rt_acr_udp_copy_msg" ((src ptr) (p ptr) (maxb i64)) -> ()
+      (attrs noguard)
+      (let* ((iov ptr (i64->ptr (load i64 p 16)))
+             (n i64 (zext i64 (load i32 src 8)))
+             (k i64 (if (< n maxb) n maxb)))
+        (memcpy (i64->ptr (load i64 p 0)) (i64->ptr (+ (ptr->i64 src) 16))
+          (zext i64 (load i32 src 0)))
+        (if (> k 0) (memcpy (i64->ptr (load i64 iov 0)) (i64->ptr (+ (ptr->i64 src) 44)) k))
+        (store i32 p 56 (trunc i32 k))))
+
+    ;; Discard only drained data pages. On larger-page Linux hosts, the first data bytes
+    ;; can share a page with the record, so round the start up and let Linux round the end up.
+    (routine "rt_acr_udp_reclaim" ((a i64)) -> ()
+      (attrs noguard)
+      (let* ((hi i64 (+ (+ a 4096) (load i64 (i64->ptr a) 88)))
+             (pg i64 (call "rt_acr_pagesz")))
+        (if (== pg 0) (ret))
+        (let ((lo i64 (and (+ (+ a 4096) (- pg 1)) (- 0 pg))))
+          (if (or (<= hi lo) (== (call "rt_acr_madvise" lo (- hi lo) 4) 0))
+            (store i64 (i64->ptr a) 88 0)))))
+
+    ;; Copy whole FIFO entries before reclaiming their pages, under the shard lock or
+    ;; the handle stripe after retirement. The caller's limit still clips the payload.
+    (routine "rt_acr_udp_pop" ((a i64) (mvec i64) (cnt i64) (maxb i64)) -> (i64)
+      (attrs noguard)
+      (let ((head i64 (load i64 (i64->ptr a) 40))
+            (tail i64 (load i64 (i64->ptr a) 48)) (i i64 0))
+        (while (and (< i cnt) (!= head tail))
+          (let* ((src ptr (i64->ptr (+ (+ a 4096) (* (and head 63) 69632))))
+                 (p ptr (i64->ptr (+ mvec (shl i 6)))))
+            (call-void "rt_acr_udp_copy_msg" src p maxb))
+          (set! i (+ i 1))
+          (set! head (+ head 1)))
+        (if (and (> i 0) (== head tail))
+          (progn
+            (call-void "rt_acr_udp_reclaim" a)
+            ;; Restart at slot zero to keep future short bursts near the start of the mapping.
+            (store i64 (i64->ptr a) 40 0)
+            (store i64 (i64->ptr a) 48 0))
+          (store i64 (i64->ptr a) 40 head))
+        (ret i)))
+    ))
+
+;; Emit UDP multishot receive routing, parking and retirement handoff.
+(def xa-acr-reactor-udp-mshot-routines ()
+  '(
+    ;; Select a backend under the shard lock. Return datagram count, -errno or a
+    ;; readiness handoff (-1000), together with the original absolute deadline.
+    (routine "rt_acr_udp_mshot_recv" ((th i64) (fd i64) (mvec i64) (cnt i64) (maxb i64) (tmo i64)) -> (i64 i64)
+      (attrs noguard)
+      (let ((ep i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 4095) 6))))
+        (if (!= (load i64 (i64->ptr ep) 24) 2) (ret -1000 -1))
+        (if (!= (load-acq i64 (i64->ptr ep) 16) 0)
+          (ret (call "rt_acr_udp_spill_take" th ep mvec cnt maxb) -1))
+        (if (== (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0)
+          (if (== (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_uring")) 19 0 0 1) 0)
+            (ret -1000 -1)
+            (call-void "rt_acr_reactor_ensure")))
+        (if (== (and (load-acq i64 (i64->ptr (sym-addr "acr_uring_p3_ok")) 0) 2) 0) (ret -1000 -1))
+        (let ((deadline i64 -1) (w i64 (ptr->i64 (alloca 208))) (polled i64 0))
+          (while (== 1 1)
+            (let* ((sb i64 (call "rt_acr_reactor_lock_route" fd 1))
+                   (r i64 (if (== (load i64 (i64->ptr sb) 64) 0) 0 (load i64 (i64->ptr sb) 48)))
+                   (a i64 (if (== r 0) 0 (call "rt_acr_udp_state" r fd))))
+              (if (== (call "rt_acr_tcp_fd_live_p" th) 0) (progn (call-void "rt_spin_unlock" sb) (ret -9 deadline)))
+              (if (or (!= (load-acq i64 (i64->ptr ep) 16) 0) (== r 0)
+                      (== (and (load i64 (i64->ptr r) 240) 8192) 0))
+                (progn
+                  (store-rel i64 (i64->ptr ep) 16 1)
+                  (call-void "rt_spin_unlock" sb)
+                  (ret (call "rt_acr_udp_spill_take" th ep mvec cnt maxb) deadline)))
+              (if (and (== a 0) (!= tmo 0))
+                (progn
+                  (set! a (call "rt_acr_udp_new" r fd th))
+                  (if (== a 0)
+                    (progn (store-rel i64 (i64->ptr ep) 16 1) (call-void "rt_spin_unlock" sb) (ret -1000 deadline)))))
+              (if (and (!= a 0) (!= (load i64 (i64->ptr a) 40) (load i64 (i64->ptr a) 48)))
+                (let ((n i64 (call "rt_acr_udp_pop" a mvec cnt maxb)))
+                  (call-void "rt_spin_unlock" sb)
+                  (ret n deadline)))
+              (if (or (== a 0) (== (load i64 (i64->ptr a) 24) 0))
+                (let ((f i64 (if (== a 0) 0 (load i64 (i64->ptr a) 32))))
+                  (if (!= (and f 8) 0)
+                    (progn (store-rel i64 (i64->ptr ep) 16 1) (call-void "rt_spin_unlock" sb) (ret -1000 deadline)))
+                  ;; A zero-timeout poll must never create a passive shot. Also read any
+                  ;; kernel backlog directly before rearming a paused shot.
+                  (if (or (== tmo 0) (!= (and f 16) 0))
+                    (let ((n i64 (call "rt_acr_sys_recvmmsg" fd mvec cnt 64 0)))
+                      (if (== n -4) (progn (call-void "rt_spin_unlock" sb) (continue)))
+                      (if (or (== tmo 0) (!= n -11))
+                        (progn (call-void "rt_spin_unlock" sb)
+                          (ret (if (or (> n 0) (== n -11)) n -1000) deadline)))))))
+              (if (== tmo 0)
+                (progn
+                  (call-void "rt_spin_unlock" sb)
+                  (if (or (!= polled 0) (== (call "rt_acr_uring_local_p" sb) 0)) (ret -11 deadline))
+                  (set! polled 1)
+                  (call-void "rt_acr_reactor_poll_shard" (load i64 (i64->ptr (+ (tc-load base) 122896)) 0) 0 0 0 0)
+                  (continue)))
+              (if (== (call "rt_acr_udp_arm" sb r a fd) 0)
+                (progn (call-void "rt_spin_unlock" sb) (ret -1000 deadline)))
+              (let ((dl i64 0))
+                (if (> tmo 0)
+                  (let-mv ((d2 i64) (w2 i64)) (call "rt_acr_net_wait_dl" deadline tmo)
+                    (set! deadline d2) (set! dl w2)))
+                (if (< dl 0)
+                  (progn (call-void "rt_acr_udp_wait_cancelled" sb fd) (call-void "rt_spin_unlock" sb) (ret -11 deadline)))
+                (call-void "rt_acr_upb_fill" w fd th 27 0 dl)
+                (store i64 (i64->ptr w) 112 8)
+                (store i64 (i64->ptr w) 168 maxb)
+                (store i64 (i64->ptr w) 184 mvec)
+                (store i64 (i64->ptr w) 192 cnt)
+                (let* ((rc i64 (call "rt_acr_upb_park" sb w 0)) (filled i64 (load i64 (i64->ptr w) 176)))
+                  (if (> filled 0) (ret filled deadline))
+                  (if (and (<= rc 0) (!= rc -1000)) (ret rc deadline))))))
+          (ret -11 deadline))))
+
+    ;; Drain a retired ring's FIFO under the handle stripe before returning readiness.
+    (routine "rt_acr_udp_spill_take" ((th i64) (ep i64) (mvec i64) (cnt i64) (maxb i64)) -> (i64)
+      (attrs noguard)
+      (if (== (load-acq i64 (i64->ptr ep) 32) 0) (ret -1000))
+      (let* ((lk i64 (call "rt_acr_tcp_fd_lock_ptr" th)) (n i64 0))
+        (call-void "rt_spin_lock" lk)
+        (let ((a i64 (load i64 (i64->ptr ep) 32)))
+          (if (!= a 0) (set! n (call "rt_acr_udp_pop" a mvec cnt maxb))))
+        (call-void "rt_spin_unlock" lk)
+        (ret (if (== n 0) -1000 n))))
+
+    ;; Queue one arm per socket generation; a foreign caller only publishes logical work.
+    (routine "rt_acr_udp_arm" ((sb i64) (r i64) (a i64) (fd i64)) -> (i64)
+      (attrs noguard)
+      (if (!= (load i64 (i64->ptr a) 24) 0) (ret 1))
+      (let ((id i64 (call "rt_acr_upb_token_locked" r fd 1)))
+        (if (== id 0) (ret 0))
+        (if (== (call "rt_acr_uring_enqueue_locked" r id 0) 0) (ret 0))
+        (store i64 (i64->ptr a) 24 id)
+        (if (== (call "rt_acr_uring_local_p" sb) 0) (call-void "rt_acr_uring_kick" sb))
+        (ret 1)))
+
+    ;; Represent the single receive as a one-element batch and return its byte count.
+    (routine "rt_acr_udp_mshot_one" ((th i64) (fd i64) (buf i64) (sa i64) (maxb i64) (tmo i64)) -> (i64 i64)
+      (attrs noguard)
+      (let ((m i64 (ptr->i64 (alloca 64))) (iov i64 (ptr->i64 (alloca 16))))
+        (memset (i64->ptr m) 0 64)
+        (store i64 (i64->ptr m) 0 sa)
+        (store i32 (i64->ptr m) 8 (trunc i32 32))
+        (store i64 (i64->ptr m) 16 iov)
+        (store i64 (i64->ptr m) 24 1)
+        (store i64 (i64->ptr iov) 0 buf)
+        (store i64 (i64->ptr iov) 8 maxb)
+        (let-mv ((rc i64) (dl i64)) (call "rt_acr_udp_mshot_recv" th fd m 1 maxb tmo)
+          (ret (if (> rc 0) (zext i64 (load i32 (i64->ptr m) 56)) (if (== rc 0) -11 rc)) dl))))
+    ))
+
 ;; Emit UDP send, receive and close.
 (def- xa-acr-reactor-v6-udp-io-routines ()
   '(
@@ -298785,6 +299291,7 @@ oF U2 ^ !oF0 xA8w
                   (mcap i64 0)
                   (deadline i64 -1)
                   (rc i64 -1))
+              (memset (i64->ptr sa_i) 0 128)
               (if (<= max_b 4096)
                 (set! buf sbuf)
                 (let* ((cap i64 (and (+ max_b 4095) -4096))
@@ -298793,11 +299300,14 @@ oF U2 ^ !oF0 xA8w
                     (progn (call-void "rt_acr_tcp_fd_put" th) (ret (nil))))
                   (set! buf m)
                   (set! mcap cap)))
-              (while (== 1 1)
+              (let-mv ((nr i64) (dl i64)) (call "rt_acr_udp_mshot_one" th fd buf sa_i max_b tmo_ms)
+                (set! rc nr)
+                (set! deadline dl))
+              (while (== rc -1000)
                 (memset (i64->ptr sa_i) 0 128)
                 (store i32 (i64->ptr alen_i) 0 (trunc i32 128))
                 (set! rc (sys recvfrom fd buf max_b 64 sa_i alen_i))
-                (if (== rc -4) (continue))
+                (if (== rc -4) (progn (set! rc -1000) (continue)))
                 (if (!= rc -11) (break))
                 (if (== tmo_ms 0) (break))
                 (let ((wdl i64 -1))
@@ -298806,7 +299316,8 @@ oF U2 ^ !oF0 xA8w
                       (set! deadline d2)
                       (set! wdl w2)))
                   (if (and (> tmo_ms 0) (< wdl 0)) (break))
-                  (if (<= (call "rt_acr_reactor_wait_fd_dl" fd 1 wdl (+ th 1)) 0) (break))))
+                  (if (<= (call "rt_acr_reactor_wait_fd_dl" fd 1 wdl (+ th 1)) 0) (break)))
+                (set! rc -1000))
               ;; Drop the fd reference before allocating the result so an OOM unwind cannot leak it.
               (call-void "rt_acr_tcp_fd_put" th)
               (if (< rc 0)
@@ -298882,7 +299393,8 @@ oF U2 ^ !oF0 xA8w
                     (alen_i i64 (ptr->i64 (alloca 8)))
                     (deadline i64 -1)
                     (rc i64 -1)
-                    (i i64 0))
+                    (i i64 0)
+                    (try_mshot i64 1))
                 (while (== 1 1)
                   (memset (i64->ptr mvec) 0 mvec_sz)
                   (memset (i64->ptr sas) 0 sa_sz)
@@ -298897,6 +299409,12 @@ oF U2 ^ !oF0 xA8w
                       (store i64 (i64->ptr mp) 16 ip)
                       (store i64 (i64->ptr mp) 24 1))
                     (set! i (+ i 1)))
+                  (if (!= try_mshot 0)
+                    (progn
+                      (set! try_mshot 0)
+                      (let-mv ((nr i64) (dl i64)) (call "rt_acr_udp_mshot_recv" th fd mvec cnt max_b tmo_ms)
+                        (set! rc nr) (set! deadline dl))
+                      (if (!= rc -1000) (break))))
                   (set! rc (call "rt_acr_sys_recvmmsg" fd mvec cnt 64 0))
                   (if (== rc -38)
                     (let ((k i64 0))
@@ -300624,7 +301142,7 @@ oF U2 ^ !oF0 xA8w
                    ;; the epoch or will wake the parked waiter, so a blocking read skips its EAGAIN recvfrom.
                    (tslot i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 4095) 6)))
                    (epp i64 (call "rt_acr_reactor_fdep_ptr" fd))
-                   (dtok i64 (load i64 (i64->ptr tslot) 16))
+                   (dtok i64 (if (== (load i64 (i64->ptr tslot) 24) 1) (load i64 (i64->ptr tslot) 16) 0))
                    (wtok i64 (if (and (!= dtok 0) (!= epp 0) (!= tmo_ms 0)) dtok 0))
                    (dlp i64 (ptr->i64 (alloca 8)))
                    (rel_used i64 0))
@@ -300766,7 +301284,9 @@ oF U2 ^ !oF0 xA8w
     (data "acr_d_env_uring_send_all" "raw" "ALIEN_ACR_URING_SEND_ALL=")
     (data "acr_d_env_uring_accept" "raw" "ALIEN_ACR_URING_ACCEPT=")
     (data "acr_d_env_uring_batch" "raw" "ALIEN_ACR_URING_BATCH=")
-    (data "acr_d_env_uring_send_pool_cap" "raw" "ALIEN_ACR_URING_SEND_POOL_CAP=")))
+    (data "acr_d_env_uring_send_pool_cap" "raw" "ALIEN_ACR_URING_SEND_POOL_CAP=")
+    (data "acr_d_env_uring_udp_mshot" "raw" "ALIEN_ACR_URING_UDP_MSHOT=")
+    (data "acr_d_env_uring_send_zc" "raw" "ALIEN_ACR_URING_SEND_ZC=")))
 
 ;; Return the provided-buffer-ring lifecycle routines: mode choice, setup, teardown and
 ;; buffer return. Setup runs on the enabled ring owner under the shard lock.
@@ -300790,6 +301310,9 @@ oF U2 ^ !oF0 xA8w
         ;; Staging slab pool: ALIEN_ACR_URING_SEND_POOL_CAP bytes (default 4 MiB, at most 8 MiB) in 64 KiB slots.
         (let ((pc i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_uring_send_pool_cap")) 30 4194304 0 8388608)))
           (store-rel i64 (i64->ptr (sym-addr "acr_upb_stg_cap")) 0 (+ (shr pc 16) 1)))
+        (let ((p3 i64 (call "rt_acr_p3_probe")))
+          ;; UDP has its own buffer group; SEND_ZC uses the stream completion path.
+          (store-rel i64 (i64->ptr (sym-addr "acr_uring_p3_ok")) 0 (and p3 (if (< v 2) 2 6))))
         (ret 12801)))
 
     ;; Map the state region and buffers and register the ring as group 1. Only the enabled owner
@@ -300852,6 +301375,9 @@ oF U2 ^ !oF0 xA8w
         (call-void "rt_acr_uring_clear_queue" r)
         (let ((m i64 (load i64 (i64->ptr r) 4096)))
           (if (!= m 0) (sys-void munmap m 524288)))
+        (call-void "rt_acr_udp_ring_dispose" r)
+        (call-void "rt_acr_zc_abandon" r)
+        (call-void "rt_acr_p3_stat_retire" r)
         (call-void "rt_acr_upb_stg_drain")
         (sys-void munmap r 8192)))
 
@@ -300883,10 +301409,13 @@ oF U2 ^ !oF0 xA8w
       (let ((r i64 (load i64 (i64->ptr sb) 48)))
         (if (== r 0) (ret 0))
         (if (!= (call "rt_acr_upb_accept_state" r fd) 0) (ret 1))
-        (if (== (load i64 (i64->ptr r) 4064) 0) (ret 0))
-        (let ((e i64 (call "rt_acr_upb_ent" r fd)))
-          (ret (if (== (or (or (load i64 (i64->ptr e) 0) (load i64 (i64->ptr e) 8)) (load i64 (i64->ptr e) 24)) 0)
-                 0 1)))))
+        (if (!= (load i64 (i64->ptr r) 4064) 0)
+          (let ((e i64 (call "rt_acr_upb_ent" r fd)))
+            (if (!= (or (or (load i64 (i64->ptr e) 0) (load i64 (i64->ptr e) 8)) (load i64 (i64->ptr e) 24)) 0)
+              (ret 1))))
+        ;; Only look up a UDP record when this ring has ever allocated its UDP index.
+        (let ((idx i64 (load i64 (i64->ptr r) 4272)))
+          (ret (if (and (!= idx 0) (!= (load i64 (i64->ptr (+ idx (shl fd 3))) 0) 0)) 1 0)))))
    ))
 
 ;; Emit the private live ACCEPT probe; no listener state is installed on its test ring.
@@ -301294,7 +301823,7 @@ oF U2 ^ !oF0 xA8w
           (store-rel i64 (i64->ptr r) 4200 1)
           (call-void "rt_acr_upb_fill" w fd h 13 0 dl)
           (store i64 (i64->ptr w) 112 6)
-          (let ((rc i64 (call "rt_acr_upb_park" sb w)))
+          (let ((rc i64 (call "rt_acr_upb_park" sb w 0)))
             (if (== rc -1000) (ret -1001))
             (tailcall "rt_acr_upb_accept_result" act h fd rc)))))
 
@@ -301478,47 +302007,62 @@ oF U2 ^ !oF0 xA8w
         (ret wake)))
     ))
 
-;; Return the SQE and stash routines: SQE construction for both op kinds, ordered stash
-;; append/drain, and the forget hook that discards a closing fd's state.
+;; Emit ordinary SEND/RECV SQE staging without touching SEND_ZC ownership or test state.
+;; The zero-copy variant shares the same SQ layout but publishes an independent slab.
+(def- xa-acr-upb-put-sqe-form (zc)
+  `(routine ,(if zc "rt_acr_upb_put_zc_sqe" "rt_acr_upb_put_sqe") ((r i64) (id i64) (w i64) (ms i64)) -> (i64)
+     (attrs noguard)
+     (if (and (>= (call "rt_acr_uring_pending" r) (call "rt_acr_uring_batch_limit" r))
+              (== (call "rt_acr_uring_flush_locked" r) 0)) (ret 0))
+     (let* ((st ptr (i64->ptr (load i64 (i64->ptr r) 64)))
+            (tail i64 (zext i64 (load i32 st 0)))
+            (slot i64 (and tail (load i64 (i64->ptr r) 80)))
+            (p ptr (i64->ptr (+ (load i64 (i64->ptr r) 24) (shl slot 6)))))
+       ,@(if zc '((call-void "rt_acr_zc_publish" r id w)) nil)
+       ;; Multishot RECV carries BUFFER_SELECT and POLL_FIRST, SEND_ZC reports usage.
+       (store i64 p 0 (or ,(if zc 524335 '(if (!= ms 0) 204827 26)) (shl (- (and id 131071) 1) 32)))
+       (store i64 p 8 0)
+       (store i64 p 16 (if (!= ms 0) 0 (load i64 (i64->ptr w) 184)))
+       (store i64 p 24 (if (!= ms 0) 0 (or (load i64 (i64->ptr w) 192) (shl 16384 32))))
+       (store i64 p 32 id)
+       (store i64 p 40 ms)
+       (store i64 p 48 0)
+       (store i64 p 56 0)
+       (store i32 (i64->ptr (+ (load i64 (i64->ptr r) 72) (shl slot 2))) 0 (trunc i32 slot))
+       (store-rel i32 st 0 (trunc i32 (+ tail 1)))
+       (let ((off i64 (if (!= ms 0) 320 328)))
+         (store i64 (i64->ptr r) off (+ (load i64 (i64->ptr r) off) 1)))
+       ,@(if zc
+         '((if (!= (load i64 (i64->ptr r) 4320) 0)
+             (progn
+               ;; Test only: either submit a real SQE or leave it unconsumed for retirement.
+               (if (!= (load i64 (i64->ptr r) 4320) 3) (call "rt_acr_uring_flush_locked" r))
+               (store-rel i64 (i64->ptr r) 216 1)
+               (ret 0)))) nil)
+       (ret 1))))
+
+;; Return the SQE and stash routines, including the forget hook for a closing fd.
 (def- xa-acr-upb-stash-routines ()
-  '(
+  `(
     ;; Turn queued work into an SQE on the owner (rt_acr_uring_submit_locked hook). A multishot RECV is
     ;; skipped if forgotten before submission; its arm counts as a multishot ADD (ring +192).
     (routine "rt_acr_upb_sqe_locked" ((r i64) (id i64) (w i64)) -> (i64)
       (attrs noguard)
       (if (!= (load-acq i64 (i64->ptr r) 216) 0) (ret 0))
-      (if (u> (and id 131071) 65536) (tailcall "rt_acr_upb_accept_sqe_locked" r id))
-      (if (!= (and id 2305843009213693952) 0)
-        (progn
-          (if (!= (load i64 (i64->ptr (call "rt_acr_upb_ent" r (- (and id 131071) 1))) 0) id) (ret 1))
-          (store i64 (i64->ptr r) 192 (+ (load i64 (i64->ptr r) 192) 1))))
-      (tailcall "rt_acr_upb_put_sqe" r id w))
+      (let ((kind i64 (shr id 60)))
+        (if (== kind 6)
+          (progn
+            (if (!= (load i64 (i64->ptr (call "rt_acr_upb_ent" r (- (and id 131071) 1))) 0) id) (ret 1))
+            (store i64 (i64->ptr r) 192 (+ (load i64 (i64->ptr r) 192) 1))
+            (tailcall "rt_acr_upb_put_sqe" r id w 1)))
+        (if (== kind 4)
+          (if (u> (and id 131071) 65536) (tailcall "rt_acr_upb_accept_sqe_locked" r id)
+            (tailcall "rt_acr_upb_put_sqe" r id w 0)))
+        (if (== kind 5) (tailcall "rt_acr_udp_stage" r id))
+        (tailcall "rt_acr_upb_put_zc_sqe" r id w 0)))
 
-    ;; Write one SQE for token id (owner only; SQ space is made by flushing). RECV: opcode 27 |
-    ;; IOSQE_BUFFER_SELECT (32 << 8) | ioprio (RECV_MULTISHOT | RECVSEND_POLL_FIRST) << 16 | fd << 32,
-    ;; len 0 (whole buffer), buf_group 1 at +40. SEND: opcode 26 on w's staging copy, MSG_NOSIGNAL.
-    (routine "rt_acr_upb_put_sqe" ((r i64) (id i64) (w i64)) -> (i64)
-      (attrs noguard)
-      (if (and (>= (call "rt_acr_uring_pending" r) (call "rt_acr_uring_batch_limit" r))
-               (== (call "rt_acr_uring_flush_locked" r) 0)) (ret 0))
-      (let* ((ms i64 (if (!= (and id 2305843009213693952) 0) 1 0))
-             (st ptr (i64->ptr (load i64 (i64->ptr r) 64)))
-             (tail i64 (zext i64 (load i32 st 0)))
-             (slot i64 (and tail (load i64 (i64->ptr r) 80)))
-             (p ptr (i64->ptr (+ (load i64 (i64->ptr r) 24) (shl slot 6)))))
-        (store i64 p 0 (or (if (!= ms 0) 204827 26) (shl (- (and id 131071) 1) 32)))
-        (store i64 p 8 0)
-        (store i64 p 16 (if (!= ms 0) 0 (load i64 (i64->ptr w) 184)))
-        (store i64 p 24 (if (!= ms 0) 0 (or (load i64 (i64->ptr w) 192) (shl 16384 32))))
-        (store i64 p 32 id)
-        (store i64 p 40 ms)
-        (store i64 p 48 0)
-        (store i64 p 56 0)
-        (store i32 (i64->ptr (+ (load i64 (i64->ptr r) 72) (shl slot 2))) 0 (trunc i32 slot))
-        (store-rel i32 st 0 (trunc i32 (+ tail 1)))
-        (let ((off i64 (if (!= ms 0) 320 328)))
-          (store i64 (i64->ptr r) off (+ (load i64 (i64->ptr r) off) 1)))
-        (ret 1)))
+    ,(xa-acr-upb-put-sqe-form nil)
+    ,(xa-acr-upb-put-sqe-form t)
 
     ;; Append received buffer bid holding n bytes at the tail of fd entry e's stash.
     (routine "rt_acr_upb_push_locked" ((r i64) (e i64) (bid i64) (n i64)) -> ()
@@ -301693,24 +302237,29 @@ oF U2 ^ !oF0 xA8w
             (set! slot w))))
       (ret 0))
 
-    ;; Deliver one op CQE (harvest hook). Multishot RECV tokens carry bit 61. A SEND result
-    ;; completes its waiter; a cancelled SEND that sent nothing reports -ECANCELED.
+    ;; Deliver an op result to its waiter. Detached sends keep cancellation semantics;
+    ;; a still-linked SEND_ZC may retry if the retire drain cancelled it before any bytes were sent.
     (routine "rt_acr_upb_cqe_locked" ((sb i64) (r i64) (id i64) (res i64) (flags i64) (wake0 i64)) -> (i64)
       (attrs noguard)
-      (if (u> (and id 131071) 65536) (tailcall "rt_acr_upb_accept_cqe_locked" sb r id res flags wake0))
-      (if (== (load i64 (i64->ptr r) 4064) 0) (ret wake0))
-      (if (!= (and id 2305843009213693952) 0)
-        (tailcall "rt_acr_upb_ms_cqe_locked" sb r id res flags wake0))
-      (store i64 (i64->ptr r) 368 (- (load i64 (i64->ptr r) 368) 1))
-      (let* ((whd i64 (+ sb 24))
-             (w0 i64 (call "rt_acr_upb_find_locked" whd r (- (and id 131071) 1) id))
-             (w i64 (if (< w0 0) (- 0 w0) w0)))
-        (if (== w 0) (ret wake0))
-        (if (> w0 0) (call-void "rt_acr_reactor_unlink_locked" whd w))
-        (store i64 (i64->ptr w) 48 (if (and (< w0 0) (<= res 0)) -125 res))
-        (store i64 (i64->ptr w) 176 flags)
-        (store i64 (i64->ptr w) 0 wake0)
-        (ret w)))
+      ;; Ordinary TCP RECV never loads Phase 3 state or looks at SEND notification flags.
+      (let ((kind i64 (shr id 60)) (rc i64 res))
+        (if (== kind 6) (tailcall "rt_acr_upb_ms_cqe_locked" sb r id res flags wake0))
+        (if (== kind 4)
+          (if (u> (and id 131071) 65536) (tailcall "rt_acr_upb_accept_cqe_locked" sb r id res flags wake0))
+          (if (== kind 5) (tailcall "rt_acr_udp_cqe" sb r id res flags wake0)
+            (progn
+              (set! rc (call "rt_acr_zc_cqe" r id res flags))
+              (if (!= (and flags 8) 0) (ret wake0)))))
+        (store i64 (i64->ptr r) 368 (- (load i64 (i64->ptr r) 368) 1))
+        (let* ((whd i64 (+ sb 24))
+               (w0 i64 (call "rt_acr_upb_find_locked" whd r (- (and id 131071) 1) id))
+               (w i64 (if (< w0 0) (- 0 w0) w0)))
+          (if (== w 0) (ret wake0))
+          (if (> w0 0) (call-void "rt_acr_reactor_unlink_locked" whd w))
+          (store i64 (i64->ptr w) 48 (if (and (< w0 0) (<= rc 0)) -125 rc))
+          (store i64 (i64->ptr w) 176 flags)
+          (store i64 (i64->ptr w) 0 wake0)
+          (ret w))))
 
    ))
 
@@ -301757,8 +302306,10 @@ oF U2 ^ !oF0 xA8w
     ;; on epoll, after the spill); linked SENDs report -1000 and cancelled SENDs -ECANCELED.
     (routine "rt_acr_upb_retire_locked" ((sb i64) (r i64) (wake0 i64)) -> (i64)
       (attrs noguard)
+      (store i64 (i64->ptr r) 4304 1)
+      (call-void "rt_acr_p3_discard_sq" r)
       (let* ((wake1 i64 (call "rt_acr_upb_accept_retire_locked" sb r wake0)))
-      (if (== (load i64 (i64->ptr r) 4064) 0) (ret wake1))
+      (set! wake1 (call "rt_acr_p3_retire" sb r wake1))
       (let* ((whd i64 (+ sb 24))
              (wake i64 (call "rt_acr_uring_harvest_locked" sb r wake1))
              (w i64 (load i64 (i64->ptr whd) 0)))
@@ -301766,12 +302317,18 @@ oF U2 ^ !oF0 xA8w
           (let ((n i64 (load i64 (i64->ptr w) 0)))
             (if (>= (load i64 (i64->ptr w) 112) 3)
               (let* ((e i64 (call "rt_acr_upb_ent" r (load i64 (i64->ptr w) 16)))
-                     (got i64 (if (== (load i64 (i64->ptr w) 112) 3) 0
+                     (kind i64 (load i64 (i64->ptr w) 112))
+                     (got i64 (if (!= kind 4) 0
                                 (call "rt_acr_upb_take_locked" r e (load i64 (i64->ptr w) 184) (load i64 (i64->ptr w) 192))))
-                     (end i64 (if (or (> got 0) (== (load i64 (i64->ptr w) 112) 3)) 0 (load i64 (i64->ptr e) 24))))
+                     (end i64 (if (or (> got 0) (!= kind 4)) 0 (load i64 (i64->ptr e) 24))))
                 (if (!= end 0) (store i64 (i64->ptr e) 24 0))
                 (call-void "rt_acr_reactor_unlink_locked" whd w)
-                (store i64 (i64->ptr w) 48 (if (> got 0) got (if (== end 1) -2000 (if (!= end 0) end -1000))))
+                ;; Retry only if no bytes could have been written. Discarded raw SQEs have
+                ;; already left the ring-owned list, but w+200 still prevents a double free.
+                (store i64 (i64->ptr w) 48
+                  (if (and (== kind 3) (== (load i64 (i64->ptr w) 152) 47)
+                           (!= (call "rt_acr_zc_owned_p" r (load i64 (i64->ptr w) 104)) 0)) -5
+                    (if (> got 0) got (if (== end 1) -2000 (if (!= end 0) end -1000)))))
                 (store i64 (i64->ptr w) 0 wake)
                 (set! wake w)))
             (set! w n)))
@@ -301790,7 +302347,10 @@ oF U2 ^ !oF0 xA8w
     ;; Snapshot ring counters for regression tests (rt_acr_tcp_xfer op 5): selectors below 16 are the
     ;; multishot ones (rt_acr_uring_test_stat); 16 counts rings with a buffer ring, 17..24 sum the ring
     ;; +320..+376 fields over shards, 25 is the requested buffer count, and 26 requests retirement of
-    ;; every ring opened with ALIEN_ACR_TEST_URING_FAIL_AFTER (test only), returning how many; 40 counts cached
+    ;; every ring opened with ALIEN_ACR_TEST_URING_FAIL_AFTER (test only), returning how many. Selector
+    ;; 53 skips the final drain, 54 retires on the next SEND_ZC submission, and 55/56 count NOTIF/F_MORE
+    ;; during issuer retirement. Selector 57 hides NOTIF to test quarantine; 58 retires before the
+    ;; kernel acquires the SQE to test the safe retry. Selector 40 counts cached
     ;; staging slabs, 41 the staging slabs ever mapped, and 42 the nodes in the global message-node pool.
     (routine "rt_acr_upb_test_stat" ((which i64)) -> (i64)
       (attrs noguard)
@@ -301800,7 +302360,10 @@ oF U2 ^ !oF0 xA8w
       (if (== which 40) (tailcall "rt_acr_upb_stg_cached"))
       (if (== which 41) (ret (load-acq i64 (i64->ptr (sym-addr "acr_upb_stg_miss")) 0)))
       (if (== which 42) (ret (load-acq i64 (i64->ptr (sym-addr "acr_msg_cnt")) 0)))
-      (if (or (u> which 39) (== (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0)) (ret 0))
+      (if (or (and (>= which 43) (<= which 52)) (== which 55) (== which 56))
+        (tailcall "rt_acr_p3_stat_read" which))
+      (if (or (u> which 58) (and (u> which 39) (u< which 53))
+              (== (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0)) (ret 0))
       (let ((ws i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0))
             (nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0))
             (i i64 0) (n i64 0))
@@ -301808,11 +302371,17 @@ oF U2 ^ !oF0 xA8w
           (let ((sb i64 (+ ws (shl i 7))))
             (call-void "rt_spin_lock" sb)
             (let ((r i64 (load i64 (i64->ptr sb) 48)))
-              (if (and (== which 26) (!= r 0) (> (load i64 (i64->ptr r) 160) 0))
-                (progn (store-rel i64 (i64->ptr r) 216 1) (call-void "rt_acr_uring_kick" sb) (set! n (+ n 1))))
+              (if (and (or (== which 54) (== which 57) (== which 58)) (!= r 0) (> (load i64 (i64->ptr r) 160) 0))
+                (progn (store i64 (i64->ptr r) 4320 (if (== which 54) 1 (- which 55))) (set! n (+ n 1))))
+              (if (and (or (== which 26) (== which 53)) (!= r 0) (> (load i64 (i64->ptr r) 160) 0))
+                (progn
+                  (if (== which 53) (store i64 (i64->ptr r) 4312 1))
+                  (store-rel i64 (i64->ptr r) 216 1)
+                  (call-void "rt_acr_uring_kick" sb)
+                  (set! n (+ n 1))))
               (if (and (< which 26) (!= r 0) (!= (load i64 (i64->ptr r) 4064) 0))
                 (set! n (+ n (if (== which 16) 1 (load i64 (i64->ptr r) (+ 320 (shl (- which 17) 3)))))))
-              (if (and (>= which 27) (!= r 0))
+              (if (and (>= which 27) (< which 40) (!= r 0))
                 (if (or (== which 37) (== which 39))
                   (progn (store i64 (i64->ptr r) 4232 (if (== which 39) 2 1)) (set! n (+ n 1)))
                   (set! n (+ n (call "rt_acr_upb_accept_stat_locked" r which))))))
@@ -301857,15 +302426,15 @@ oF U2 ^ !oF0 xA8w
     ;; Link the filled waiter w (backend preset at +112) on locked shard sb, queue a SEND op for
     ;; the owner, and park until completion. Returns the result, -4 on forced exit, -9 for a
     ;; closed handle, -12 when the deadline heap cannot grow, or -1000 (retry on epoll).
-    (routine "rt_acr_upb_park" ((sb i64) (w i64)) -> (i64)
+    (routine "rt_acr_upb_park" ((sb i64) (w i64) (subtype i64)) -> (i64)
       (attrs noguard)
       (let* ((r i64 (load i64 (i64->ptr sb) 48))
              (act i64 (load i64 (i64->ptr w) 40))
              (dl i64 (load i64 (i64->ptr w) 32))
              (op i64 (if (== (load i64 (i64->ptr w) 112) 3) 1 0)))
-        (if (== (load-acq i64 (i64->ptr act) 192) 2) (progn (call-void "rt_spin_unlock" sb) (ret -4)))
+        (if (== (load-acq i64 (i64->ptr act) 192) 2) (tailcall "rt_acr_upb_abort_park" sb w -4))
         (if (== (call "rt_acr_tcp_fd_live_p" (- (load i64 (i64->ptr w) 64) 1)) 0)
-          (progn (call-void "rt_spin_unlock" sb) (ret -9)))
+          (tailcall "rt_acr_upb_abort_park" sb w -9))
         (store i64 (i64->ptr w) 48 0)
         (store i64 (i64->ptr w) 56 0)
         (store i64 (i64->ptr w) 72 0)
@@ -301874,12 +302443,12 @@ oF U2 ^ !oF0 xA8w
         (store i64 (i64->ptr w) 104 0)
         (store i64 (i64->ptr w) 160 0)
         (if (!= op 0)
-          (let ((tok i64 (call "rt_acr_upb_token_locked" r (load i64 (i64->ptr w) 16) 0)))
+          (let ((tok i64 (call "rt_acr_upb_token_locked" r (load i64 (i64->ptr w) 16) subtype)))
             (if (== tok 0) (progn (call-void "rt_spin_unlock" sb) (ret -1000)))
             (store i64 (i64->ptr w) 104 tok)))
         (store-rel i64 (i64->ptr act) 216 0)
         (if (and (!= dl 0) (< (call "rt_acr_reactor_heap_push" sb w) 0))
-          (progn (call-void "rt_spin_unlock" sb) (ret -12)))
+          (tailcall "rt_acr_upb_abort_park" sb w -12))
         (if (and (!= op 0) (== (call "rt_acr_uring_enqueue_locked" r (load i64 (i64->ptr w) 104) w) 0))
           (progn (call-void "rt_acr_reactor_heap_remove" sb w) (call-void "rt_spin_unlock" sb) (ret -1000)))
         (call-void "rt_acr_reactor_link_locked" (+ sb 24) w)
@@ -301891,14 +302460,22 @@ oF U2 ^ !oF0 xA8w
           (call-void "rt_acr_park_wait_io" act))
         (ret (load i64 (i64->ptr w) 48))))
 
-    ;; Allocate the next op token for fd (bit 61 set for a multishot RECV), or 0 once the shared
-    ;; generation counter is exhausted (the ring is then poisoned so it migrates to epoll).
-    (routine "rt_acr_upb_token_locked" ((r i64) (fd i64) (ms i64)) -> (i64)
+    ;; Roll back an arm if the waiter could not be linked and there is no other reader.
+    (routine "rt_acr_upb_abort_park" ((sb i64) (w i64) (rc i64)) -> (i64)
+      (attrs noguard)
+      (if (== (load i64 (i64->ptr w) 112) 8)
+        (call-void "rt_acr_udp_wait_cancelled" sb (load i64 (i64->ptr w) 16)))
+      (call-void "rt_spin_unlock" sb)
+      (ret rc))
+
+    ;; Allocate an op token: bits 61..60 distinguish SEND/ACCEPT, UDP RECVMSG, TCP RECV and SEND_ZC.
+    ;; Exhausting the shared generation counter poisons the ring so it migrates to epoll.
+    (routine "rt_acr_upb_token_locked" ((r i64) (fd i64) (kind i64)) -> (i64)
       (attrs noguard)
       (let ((gen i64 (+ (load i64 (i64->ptr r) 128) 1)))
-        (if (>= gen 17592186044416) (progn (store-rel i64 (i64->ptr r) 216 1) (ret 0)))
+        (if (>= gen 8796093022208) (progn (store-rel i64 (i64->ptr r) 216 1) (ret 0)))
         (store i64 (i64->ptr r) 128 gen)
-        (ret (or (or (or 4611686018427387904 (if (!= ms 0) 2305843009213693952 0)) (shl gen 17)) (+ fd 1)))))
+        (ret (or (or (shl (+ 4 kind) 60) (shl gen 17)) (+ fd 1)))))
 
     ;; True for a connected stream handle (slot +24 kind 1): datagram and listener handles keep the
     ;; readiness path, whose recvfrom preserves message boundaries.
@@ -301964,7 +302541,7 @@ oF U2 ^ !oF0 xA8w
         (if (and (!= detach 0) (== (load i64 (i64->ptr e) 0) 0))
           (progn (call-void "rt_spin_unlock" sb) (ret -1000)))
         (if (== (load i64 (i64->ptr e) 0) 0)
-          (let ((tok i64 (if (== local 0) 0 (call "rt_acr_upb_token_locked" r fd 1)))
+          (let ((tok i64 (if (== local 0) 0 (call "rt_acr_upb_token_locked" r fd 2)))
                 (sp i64 (call "rt_acr_reactor_fdst_ptr" fd)))
             (if (or (== tok 0) (== (call "rt_acr_uring_enqueue_locked" r tok 0) 0))
               (progn (call-void "rt_spin_unlock" sb) (ret -1000)))
@@ -301981,7 +302558,7 @@ oF U2 ^ !oF0 xA8w
           (progn
             (call "rt_acr_uring_cancel_token_locked" r (load i64 (i64->ptr e) 0))
             (if (== local 0) (call-void "rt_acr_uring_kick" sb))))
-        (tailcall "rt_acr_upb_park" sb w)))
+        (tailcall "rt_acr_upb_park" sb w 0)))
 
     ;; Read handle th through its home ring's stash or RECV into stg (sbl from rt_acr_upb_begin, never
     ;; 0). Returns rt_acr_upb_recv_locked's result after the shared waiter setup.
@@ -302135,7 +302712,7 @@ oF U2 ^ !oF0 xA8w
           (if (!= dead 0) (sys-void munmap dead (load i64 (i64->ptr dead) 0)))
           (ret rc))))
 
-    ;; Reset slot ep's retired-ring state (+32: listener accept FIFO for kind 0, stream spill for kind 1)
+    ;; Reset slot ep's retired-ring state (+32: accept FIFO, stream spill, or UDP FIFO for kinds 0/1/2)
     ;; and SEND count (+40) without touching TLS owner epochs (+48/+56). Also runs from rt_acr_lib_free_reactor with TC=0.
     (routine "rt_acr_upb_spill_drop" ((ep i64)) -> ()
       (attrs noguard no-tc)
@@ -302148,7 +302725,9 @@ oF U2 ^ !oF0 xA8w
             (progn
               (call-void "rt_acr_upb_accept_clear_locked" 0 p)
               (sys-void munmap p 266240)))
-          (if (u> p 1) (sys-void munmap p (load i64 (i64->ptr p) 0))))))
+          (if (u> p 1)
+            (if (== kind 2) (call-void "rt_acr_udp_free_fifo" p)
+              (sys-void munmap p (load i64 (i64->ptr p) 0)))))))
    ))
 
 ;; Return the splice routines: rt_acr_tcp_xfer op 2's relay, which first hands the source's
@@ -302389,7 +302968,7 @@ oF U2 ^ !oF0 xA8w
                 (call-void "rt_acr_upb_fill" w fd th 26 rel dl)
                 (store i64 (i64->ptr w) 184 (+ stg sent))
                 (store i64 (i64->ptr w) 192 (- chunk sent))
-                (let ((rc i64 (call "rt_acr_upb_park" lk w)))
+                (let ((rc i64 (call "rt_acr_upb_park" lk w 0)))
                   (set! lk 0)
                   (if (and (!= rel 0) (== (load i64 (i64->ptr w) 144) 0)) (set! deadline (load i64 (i64->ptr w) 32)))
                   (if (== rc -1000) (ret (+ off sent) 2))
@@ -302475,9 +303054,11 @@ oF U2 ^ !oF0 xA8w
       (let* ((on i64 (load-acq i64 (i64->ptr (sym-addr "acr_uring_pbuf_on")) 0))
              (slen i64 (load i64 (i64->ptr (- (val->i64 data) 2)) 8))
              (tslot i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 4095) 6))))
-        ;; Writes above 1 MiB stream straight from the string through sendto + readiness backpressure.
+        ;; Bulk writes above 1 MiB keep the existing direct sendto/readiness path.
         (if (or (== on 0) (== tmo_ms 0) (== slen 0) (> slen 1048576) (!= (load i64 (i64->ptr tslot) 24) 1))
           (ret (fix-word -8)))
+        (if (and (>= slen 16384) (!= (and (load-acq i64 (i64->ptr (sym-addr "acr_uring_p3_ok")) 0) 4) 0))
+          (tailcall "rt_acr_zc_write" th fd data tmo_ms))
         (if (or (> slen 65536) (!= (and on 65536) 0) (!= (load-acq i64 (i64->ptr tslot) 40) 0)
                 (and (<= slen 4096) (== (call "rt_acr_upb_alone_p") 0)))
           (tailcall "rt_acr_upb_write_ops" th fd data tmo_ms 0))
@@ -302488,6 +303069,446 @@ oF U2 ^ !oF0 xA8w
           (ret (if (> rc 0) (fix-word (shl rc 3)) (nil))))))
    ))
 
+;; Emit ring-owned SEND_ZC slab accounting. The first 32 bytes are reactor-only metadata.
+(def- xa-acr-upb-zc-cqe-routines ()
+  '(
+    ;; Transfer the actor's slab to the ring before the release store publishes its SQE.
+    ;; References at +16: bit 0 owes the result, bit 1 owes NOTIF, bit 2 has seen NOTIF.
+    (routine "rt_acr_zc_publish" ((r i64) (id i64) (w i64)) -> ()
+      (attrs noguard)
+      (let ((p i64 (- (load i64 (i64->ptr w) 184) 32)))
+        (store i64 (i64->ptr p) 0 (load i64 (i64->ptr r) 4240))
+        (store i64 (i64->ptr p) 8 id)
+        (store i64 (i64->ptr p) 16 1)
+        (store i64 (i64->ptr p) 24 0)
+        (store i64 (i64->ptr r) 4240 p)
+        (store i64 (i64->ptr r) 4248 (+ (load i64 (i64->ptr r) 4248) 1))
+        (store i64 (i64->ptr w) 200 1)
+        (call-void "rt_acr_p3_stat" r 48 1)
+        (call-void "rt_acr_p3_stat" r 51 1)))
+
+    ;; Retire exactly the references proved by this CQE. Return the result or a safe retry;
+    ;; the caller ignores the return on NOTIF, where res is usage rather than a byte count.
+    (routine "rt_acr_zc_cqe" ((r i64) (id i64) (res i64) (flags i64)) -> (i64)
+      (attrs noguard)
+      (let ((link i64 (+ r 4240)) (rc i64 res))
+        (while (!= (load i64 (i64->ptr link) 0) 0)
+          (let* ((p i64 (load i64 (i64->ptr link) 0)) (refs i64 (load i64 (i64->ptr p) 16)))
+            (if (!= (load i64 (i64->ptr p) 8) id) (progn (set! link p) (continue)))
+            (if (!= (and flags 8) 0)
+              (progn
+                (if (and (!= (load i64 (i64->ptr r) 4304) 0) (== (load i64 (i64->ptr r) 4320) 2)) (ret res))
+                (call-void "rt_acr_p3_stat" r 49 1)
+                (if (!= (and res 2147483648) 0) (call-void "rt_acr_p3_stat" r 50 1))
+                (if (!= (load i64 (i64->ptr r) 4304) 0) (call-void "rt_acr_p3_stat" r 55 1))
+                (set! refs (or (and refs 1) 4)))
+              (progn
+                (if (!= (load i64 (i64->ptr r) 4304) 0)
+                  (progn
+                    (if (!= (and flags 2) 0) (call-void "rt_acr_p3_stat" r 56 1))
+                    ;; No MSG_WAITALL: a partial send would have returned a positive byte count.
+                    (if (and (== res -125) (== (load i64 (i64->ptr p) 24) 1)) (set! rc -1000))))
+                (if (and (!= (and flags 2) 0) (== (and refs 4) 0)) (set! refs 2) (set! refs 0))))
+            (if (!= (and refs 3) 0)
+              (store i64 (i64->ptr p) 16 refs)
+              (progn
+                (store i64 (i64->ptr link) 0 (load i64 (i64->ptr p) 0))
+                (store i64 (i64->ptr r) 4248 (- (load i64 (i64->ptr r) 4248) 1))
+                (call-void "rt_acr_p3_stat" r 51 -1)
+                (call-void "rt_acr_upb_stg_put" p)))
+            (ret rc)))
+        (ret rc)))
+
+    ;; Check retirement state after discarding raw SQEs. A remaining SEND waiter with a
+    ;; ring-owned slab may have written bytes even when its result was not observable.
+    (routine "rt_acr_zc_owned_p" ((r i64) (id i64)) -> (i64)
+      (attrs noguard)
+      (let ((p i64 (load i64 (i64->ptr r) 4240)))
+        (while (!= p 0)
+          (if (== (load i64 (i64->ptr p) 8) id) (ret (and (load i64 (i64->ptr p) 16) 1)))
+          (set! p (load i64 (i64->ptr p) 0)))
+        (ret 0)))
+
+    ;; If enter became unavailable, close is not a notification barrier. Intentionally leave
+    ;; any unresolved kernel-owned mapping reserved for the life of the process.
+    (routine "rt_acr_zc_abandon" ((r i64)) -> ()
+      (attrs noguard)
+      (let ((n i64 (load i64 (i64->ptr r) 4248)))
+        (if (!= n 0) (call-void "rt_acr_p3_stat" r 52 n))))
+    ))
+
+;; Emit the TCP write path that stages a different slab for each SEND_ZC attempt.
+(def- xa-acr-upb-zc-write-routines ()
+  '(
+    ;; Queue bytes without lending heap pointers to the kernel. A partial result advances
+    ;; the cursor immediately; only harvest can recycle the old slab after publication.
+    (routine "rt_acr_zc_write" ((th i64) (fd i64) (data val) (tmo i64)) -> (val)
+      (let ((total i64 (load i64 (i64->ptr (- (val->i64 data) 2)) 8))
+            (off i64 0) (deadline i64 -1) (dl i64 0) (result i64 -1)
+            (w i64 (ptr->i64 (alloca 208)))
+            (tslot i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 4095) 6))))
+        (xadd i64 (i64->ptr tslot) 40 1)
+        (while (< off total)
+          (if (> tmo 0)
+            (let-mv ((next i64) (wdl i64)) (call "rt_acr_net_wait_dl" deadline tmo)
+              (set! deadline next)
+              (set! dl wdl)))
+          (if (< dl 0) (break))
+          (let* ((n i64 (if (> (- total off) 65504) 65504 (- total off)))
+                 (p i64 (if (< n 16384) 0 (call "rt_acr_upb_stg_get")))
+                 (rc i64 -1000))
+            (if (!= p 0)
+              (progn
+                (memcpy (i64->ptr (+ p 32)) (i64->ptr (+ (+ (- (val->i64 data) 2) 16) off)) n)
+                (let ((sb i64 (call "rt_acr_upb_begin" fd)))
+                  (if (!= sb 0)
+                    (if (and (!= (and sb 1) 0) (< (call "rt_acr_zc_pressure" (and sb -2)) 128))
+                      (progn
+                        (call-void "rt_acr_upb_fill" w fd th 47 0 dl)
+                        (store i64 (i64->ptr w) 184 (+ p 32))
+                        (store i64 (i64->ptr w) 192 n)
+                        (store i64 (i64->ptr w) 200 0)
+                        (set! rc (call "rt_acr_upb_park" (and sb -2) w 3))
+                        (if (!= (load i64 (i64->ptr w) 200) 0) (set! p 0)))
+                      (call-void "rt_spin_unlock" (and sb -2)))))
+                (call-void "rt_acr_upb_stg_put" p)))
+            (if (or (== rc -1000) (== rc -11) (== rc -22) (== rc -95))
+              (progn
+                (set! result (call "rt_acr_zc_sync" th fd data off deadline))
+                (break)))
+            (if (or (<= rc 0) (> rc n)) (break))
+            (set! off (+ off rc))))
+        (xadd i64 (i64->ptr tslot) 40 -1)
+        (call-void "rt_acr_tcp_fd_put" th)
+        (if (== off total) (set! result off))
+        (ret (if (>= result 0) (fix-word (shl result 3)) (nil)))))
+
+    ;; Count the ring-owned slabs and queued results before staging more memory.
+    (routine "rt_acr_zc_pressure" ((sb i64)) -> (i64)
+      (attrs noguard)
+      (let ((r i64 (load i64 (i64->ptr sb) 48)))
+        (ret (+ (load i64 (i64->ptr r) 4248) (load i64 (i64->ptr r) 368)))))
+
+    ;; Finish an untouched suffix using normal send, preserving the first attempt's deadline.
+    (routine "rt_acr_zc_sync" ((th i64) (fd i64) (data val) (off i64) (deadline i64)) -> (i64)
+      (attrs noguard)
+      (if (< deadline 0) (tailcall "rt_acr_upb_send_sync" th fd data off -1))
+      (let ((now i64 (call "rt_acr_now_ns")))
+        (if (or (< now 0) (>= now deadline)) (ret -1))
+        (tailcall "rt_acr_upb_send_sync" th fd data off (sdiv (+ (- deadline now) 999999) 1000000))))
+    ))
+
+;; Emit UDP socket records and cancellation transitions under the shard lock.
+(def- xa-acr-upb-udp-state-routines ()
+  '(
+    ;; Ring +4256 is the record list (including detached closes); +4272 indexes live fds.
+    ;; Records hold next/prev/fd/token, then flags (staged, cancelling, closed, fallback, paused),
+    ;; FIFO head/tail, handle, separate msghdr pointer at +64, snapshot scratch at +72/+80,
+    ;; and the FIFO's high-water byte count at +88. The 64 demand-paged slots start at +4096.
+    (routine "rt_acr_udp_state" ((r i64) (fd i64)) -> (i64)
+      (attrs noguard)
+      (let ((idx i64 (load i64 (i64->ptr r) 4272)))
+        (ret (if (or (== idx 0) (u>= fd 65536)) 0 (load i64 (i64->ptr (+ idx (shl fd 3))) 0)))))
+
+    ;; Install the record before the first logical arm; allocating metadata does not touch payload pages.
+    (routine "rt_acr_udp_new" ((r i64) (fd i64) (th i64)) -> (i64)
+      (attrs noguard)
+      (if (u>= fd 65536) (ret 0))
+      (let ((idx i64 (load i64 (i64->ptr r) 4272)))
+        (if (== idx 0)
+          (progn
+            (set! idx (sys mmap 0 524288 3 34 -1 0))
+            (if (<= idx 0) (ret 0))
+            (store i64 (i64->ptr r) 4272 idx)))
+        (let ((a i64 (sys mmap 0 4460544 3 34 -1 0)) (first i64 (load i64 (i64->ptr r) 4256)))
+          (if (<= a 0) (ret 0))
+          (let ((m i64 (sys mmap 0 4096 3 34 -1 0)))
+            (if (<= m 0) (progn (call-void "rt_acr_udp_free_fifo" a) (ret 0)))
+            (store i32 (i64->ptr m) 8 (trunc i32 28))
+            (store i64 (i64->ptr a) 64 m))
+          (store i64 (i64->ptr a) 0 first)
+          (if (!= first 0) (store i64 (i64->ptr first) 8 a))
+          (store i64 (i64->ptr a) 16 fd)
+          (store i64 (i64->ptr a) 56 th)
+          (store i64 (i64->ptr r) 4256 a)
+          (store i64 (i64->ptr (+ idx (shl fd 3))) 0 a)
+          (ret a))))
+
+    ;; Unlink a record whose fd index has already been cleared.
+    (routine "rt_acr_udp_unlink" ((r i64) (a i64)) -> ()
+      (attrs noguard)
+      (let ((next i64 (load i64 (i64->ptr a) 0)) (prev i64 (load i64 (i64->ptr a) 8)))
+        (if (== prev 0) (store i64 (i64->ptr r) 4256 next) (store i64 (i64->ptr prev) 0 next))
+        (if (!= next 0) (store i64 (i64->ptr next) 8 prev))))
+
+    ;; A detached record is released only when it is quiescent (terminal CQE or no raw SQE).
+    (routine "rt_acr_udp_drop" ((r i64) (a i64)) -> ()
+      (attrs noguard)
+      (call-void "rt_acr_udp_unlink" r a)
+      (call-void "rt_acr_udp_release_msg" a)
+      (call-void "rt_acr_udp_free_fifo" a))
+
+    ;; The userspace FIFO is separate from the kernel-owned msghdr. Also used at handle teardown.
+    (routine "rt_acr_udp_free_fifo" ((a i64)) -> ()
+      (attrs noguard no-tc)
+      (sys-void munmap a 4460544))
+
+    ;; Only an acquired arm can hold a kernel reference to the separate msghdr page.
+    (routine "rt_acr_udp_release_msg" ((a i64)) -> ()
+      (attrs noguard)
+      (if (== (and (load i64 (i64->ptr a) 32) 1) 0)
+        (sys-void munmap (load i64 (i64->ptr a) 64) 4096)))
+
+    ;; Keep a staged request pinned while ASYNC_CANCEL runs; invalidate a logical arm now.
+    ;; Returns a local flush request (1), a retirement request (2), or 0.
+    (routine "rt_acr_udp_cancel" ((sb i64) (r i64) (a i64)) -> (i64)
+      (attrs noguard)
+      (let ((id i64 (load i64 (i64->ptr a) 24)) (f i64 (load i64 (i64->ptr a) 32)))
+        (if (or (== id 0) (!= (and f 2) 0)) (ret 0))
+        (if (== (and f 1) 0) (progn (store i64 (i64->ptr a) 24 0) (ret 0)))
+        (if (== (call "rt_acr_uring_cancel_token_locked" r id) 0)
+          (progn (call-void "rt_acr_uring_kick" sb) (ret 2)))
+        (store i64 (i64->ptr a) 32 (or f 2))
+        ;; Preserve the aggregate multishot counters used by pre-Phase 3 regressions.
+        (store i64 (i64->ptr r) 208 (+ (load i64 (i64->ptr r) 208) 1))
+        (if (!= (call "rt_acr_uring_local_p" sb) 0) (ret 1))
+        (store i64 (i64->ptr r) 248 (+ (load i64 (i64->ptr r) 248) 1))
+        (call-void "rt_acr_uring_kick" sb)
+        (ret 0)))
+
+    ;; Close unindexes the socket but keeps its detached record until the terminal CQE.
+    (routine "rt_acr_udp_forget" ((sb i64) (r i64) (fd i64)) -> (i64)
+      (attrs noguard)
+      (let ((a i64 (call "rt_acr_udp_state" r fd)))
+        (if (== a 0) (ret 0))
+        (store i64 (i64->ptr (+ (load i64 (i64->ptr r) 4272) (shl fd 3))) 0 0)
+        (store i64 (i64->ptr a) 32 (or (load i64 (i64->ptr a) 32) 4))
+        (let ((q i64 (call "rt_acr_udp_cancel" sb r a)))
+          (if (== (load i64 (i64->ptr a) 24) 0) (call-void "rt_acr_udp_drop" r a))
+          (ret q))))
+
+    ;; Stop a passive receive after its last parked reader times out or is killed.
+    (routine "rt_acr_udp_wait_cancelled" ((sb i64) (fd i64)) -> ()
+      (attrs noguard)
+      (let ((r i64 (load i64 (i64->ptr sb) 48)))
+        (if (== r 0) (ret))
+        (let ((a i64 (call "rt_acr_udp_state" r fd)))
+          (if (and (!= a 0) (== (call "rt_acr_upb_accept_has_waiter" fd 8) 0))
+            (call "rt_acr_udp_cancel" sb r a)))))
+
+    ;; Revalidate an arm on the issuer. Post a terminal NOP if registration failed.
+    (routine "rt_acr_udp_stage" ((r i64) (id i64)) -> (i64)
+      (attrs noguard)
+      (let* ((fd i64 (- (and id 131071) 1)) (a i64 (call "rt_acr_udp_state" r fd)))
+        (if (or (== a 0) (!= (load i64 (i64->ptr a) 24) id)) (ret 1))
+        (if (== (call "rt_acr_udp_ring_setup" r) 0)
+          (progn
+            (store i64 (i64->ptr a) 32 8)
+            (ret (if (== (call "rt_acr_uring_put_locked" r 0 -1 0 id) 0) 0 1))))
+        (if (== (call "rt_acr_udp_sqe" r fd (load i64 (i64->ptr a) 64) id) 0) (ret 0))
+        (store i64 (i64->ptr a) 32 1)
+        (store i64 (i64->ptr r) 4264 (+ (load i64 (i64->ptr r) 4264) 1))
+        (store i64 (i64->ptr r) 192 (+ (load i64 (i64->ptr r) 192) 1))
+        (call-void "rt_acr_p3_stat" r 43 1)
+        (call-void "rt_acr_p3_stat" r 46 1)
+        (ret 1)))
+    ))
+
+;; Emit UDP completion handlers that validate bounds and preserve whole datagrams in FIFO order.
+(def- xa-acr-upb-udp-cqe-routines ()
+  '(
+    ;; Validate io_uring_recvmsg_out, then copy straight to a parked batch if possible.
+    ;; Payload starts after the reserved name space (28), not the actual sockaddr length.
+    (routine "rt_acr_udp_stash" ((sb i64) (r i64) (a i64) (src ptr) (res i64)) -> (i64)
+      (attrs noguard)
+      (if (or (< res 44) (> res 69632)) (ret 0))
+      (let* ((name i64 (zext i64 (load i32 src 0)))
+             (control i64 (zext i64 (load i32 src 4)))
+             (payload i64 (zext i64 (load i32 src 8)))
+             (flags i64 (zext i64 (load i32 src 12)))
+             (family i64 (zext i64 (load i16 src 16)))
+             (tail i64 (load i64 (i64->ptr a) 48)))
+        (if (or (and (not (and (== name 16) (== family 2))) (not (and (== name 28) (== family 10))))
+                (!= control 0) (!= (and flags 40) 0) (> payload (- res 44))) (ret 0))
+        (call-void "rt_acr_udp_mark" sb r a)
+        (let ((w i64 (load i64 (i64->ptr a) 80)))
+          (if (!= w 0)
+            (let ((n i64 (load i64 (i64->ptr w) 176)))
+              (if (< n (load i64 (i64->ptr w) 192))
+                (progn
+                  (call-void "rt_acr_udp_copy_msg" src
+                    (i64->ptr (+ (load i64 (i64->ptr w) 184) (shl n 6)))
+                    (load i64 (i64->ptr w) 168))
+                  (store i64 (i64->ptr w) 176 (+ n 1))
+                  (ret 1))))))
+        (if (>= (- tail (load i64 (i64->ptr a) 40)) 64) (ret 0))
+        (let* ((off i64 (* (and tail 63) 69632)) (bytes i64 (+ 44 payload)) (hi i64 (+ off bytes)))
+          (memcpy (i64->ptr (+ (+ a 4096) off)) src bytes)
+          (if (> hi (load i64 (i64->ptr a) 88)) (store i64 (i64->ptr a) 88 hi)))
+        (store i64 (i64->ptr a) 48 (+ tail 1))
+        (ret 1)))
+
+    ;; Late CQEs may belong to a detached record even if the numeric fd is reused.
+    (routine "rt_acr_udp_cqe_record" ((r i64) (fd i64) (id i64)) -> (i64)
+      (attrs noguard)
+      (let ((a i64 (call "rt_acr_udp_state" r fd)))
+        (if (and (!= a 0) (== (load i64 (i64->ptr a) 24) id)) (ret a))
+        (set! a (load i64 (i64->ptr r) 4256))
+        (while (!= a 0)
+          (if (== (load i64 (i64->ptr a) 24) id) (ret a))
+          (set! a (load i64 (i64->ptr a) 0)))
+        (ret 0)))
+
+    ;; Link one dirty record per snapshot, caching its first parked reader. Only harvest can
+    ;; set these links and it flushes before releasing the shard, so cancellation never sees them.
+    (routine "rt_acr_udp_mark" ((sb i64) (r i64) (a i64)) -> ()
+      (attrs noguard)
+      (if (!= (load i64 (i64->ptr a) 72) 0) (ret))
+      (store i64 (i64->ptr a) 72 (or (load i64 (i64->ptr r) 4328) 1))
+      (store i64 (i64->ptr r) 4328 a)
+      (if (!= (load i64 (i64->ptr a) 40) (load i64 (i64->ptr a) 48)) (ret))
+      (let-mv ((first i64) (noff i64)) (call "rt_acr_reactor_fd_iter" (+ sb 24) (load i64 (i64->ptr a) 16))
+        (let ((w i64 first))
+          (while (!= w 0)
+            (if (== (load i64 (i64->ptr w) 112) 8)
+              (progn (store i64 (i64->ptr a) 80 w) (ret)))
+            (set! w (load i64 (i64->ptr (+ w noff)) 0))))))
+
+    ;; Publish parked batches only at the end of the CQ snapshot, before peer polling,
+    ;; timeout or close can remove a waiter. No GC allocation occurs under the lock.
+    (routine "rt_acr_udp_flush" ((sb i64) (r i64) (wake0 i64)) -> (i64)
+      (attrs noguard)
+      (let ((a i64 (load i64 (i64->ptr r) 4328)) (wake i64 wake0))
+        (store i64 (i64->ptr r) 4328 0)
+        (while (!= a 0)
+          (let ((next i64 (and (load i64 (i64->ptr a) 72) -2))
+                (w i64 (load i64 (i64->ptr a) 80)))
+            (store i64 (i64->ptr a) 72 0)
+            (store i64 (i64->ptr a) 80 0)
+            (if (and (!= w 0) (> (load i64 (i64->ptr w) 176) 0))
+              (progn
+                (call-void "rt_acr_reactor_unlink_locked" (+ sb 24) w)
+                (store i64 (i64->ptr w) 48 1)
+                (store i64 (i64->ptr w) 0 wake)
+                (set! wake w)))
+            (let ((queued i64 (- (load i64 (i64->ptr a) 48) (load i64 (i64->ptr a) 40))))
+              ;; Wake all readers to drain FIFO data. With no waiter left, leave future
+              ;; traffic in SO_RCVBUF rather than keeping an idle arm on a populated FIFO.
+              (if (and (> queued 0) (== (load i64 (i64->ptr r) 4304) 0)
+                       (== (load-acq i64 (i64->ptr r) 216) 0))
+                (progn
+                  (store i64 (i64->ptr a) 32 (or (load i64 (i64->ptr a) 32) 16))
+                  (call "rt_acr_udp_cancel" sb r a)))
+              (if (or (> queued 0) (== (load i64 (i64->ptr a) 24) 0))
+                (set! wake (call "rt_acr_udp_wake" sb (load i64 (i64->ptr a) 16) wake))))
+            (set! a next)))
+        (ret wake)))
+
+    ;; Wake the remaining readers when FIFO data or a terminal arm is available.
+    (routine "rt_acr_udp_wake" ((sb i64) (fd i64) (wake0 i64)) -> (i64)
+      (attrs noguard)
+      (let-mv ((first i64) (noff i64)) (call "rt_acr_reactor_fd_iter" (+ sb 24) fd)
+        (let ((w i64 first) (wake i64 wake0))
+          (while (!= w 0)
+            (let ((next i64 (load i64 (i64->ptr (+ w noff)) 0)))
+              (if (== (load i64 (i64->ptr w) 112) 8)
+                (progn
+                  (call-void "rt_acr_reactor_unlink_locked" (+ sb 24) w)
+                  (store i64 (i64->ptr w) 48 1)
+                  (store i64 (i64->ptr w) 0 wake)
+                  (set! wake w)))
+              (set! w next)))
+          (ret wake))))
+
+    ;; Recycle even after close, truncation or overflow. ENOBUFS and cancellation only disarm.
+    (routine "rt_acr_udp_cqe" ((sb i64) (r i64) (id i64) (res i64) (flags i64) (wake i64)) -> (i64)
+      (attrs noguard)
+      (let* ((fd i64 (- (and id 131071) 1)) (a i64 (call "rt_acr_udp_cqe_record" r fd id))
+             (f i64 (if (== a 0) 0 (load i64 (i64->ptr a) 32)))
+             (bid i64 (shr flags 16)))
+        (if (and (!= (and flags 1) 0) (u< bid 256) (!= res -105))
+          (progn
+            (call-void "rt_acr_p3_stat" r 47 1)
+            ;; A detached record is never marked for snapshot flush: its terminal CQE can free it here.
+            (if (and (!= a 0) (== (and f 4) 0))
+              (let* ((src ptr (i64->ptr (+ (load i64 (i64->ptr r) 4288) (* bid 69632))))
+                     (taken i64 (call "rt_acr_udp_stash" sb r a src res)))
+                (call-void "rt_acr_p3_stat" r (if (== taken 0) 45 44) 1)))
+            (call-void "rt_acr_udp_recycle" r bid)
+            (call-void "rt_acr_p3_stat" r 47 -1)))
+        (if (== a 0) (ret wake))
+        (if (!= (and flags 2) 0)
+          (store i64 (i64->ptr r) 200 (+ (load i64 (i64->ptr r) 200) 1)))
+        (if (== (and flags 2) 0)
+          (progn
+            (store i64 (i64->ptr a) 24 0)
+            (if (!= (and f 1) 0)
+              (progn
+                (store i64 (i64->ptr r) 4264 (- (load i64 (i64->ptr r) 4264) 1))
+                (call-void "rt_acr_p3_stat" r 46 -1)))
+            (store i64 (i64->ptr a) 32
+              (or (and f 28) (if (and (< res 0) (!= res -105) (!= res -125)) 8 0)))
+            (if (!= (and f 4) 0)
+              (progn
+                (if (== (load i64 (i64->ptr r) 4304) 0) (call-void "rt_acr_udp_drop" r a))
+                (ret wake)))
+            ;; Do not re-arm on a terminal CQE. Flush wakes any parked readers, which
+            ;; first drain the FIFO and only re-arm when they need more datagrams.
+            (call-void "rt_acr_udp_mark" sb r a)))
+        (ret wake)))
+    ))
+
+;; Emit the UDP FIFO transfer to a live handle and safe stalled-owner fallback.
+(def- xa-acr-upb-udp-spill-routines ()
+  '(
+    ;; The FIFO belongs to userspace even when the terminal CQE is missing. Move it to
+    ;; the handle's kind-discriminated +32 before allowing raw receives. The separate
+    ;; msghdr page is either quiescent and released, or still pinned and quarantined.
+    (routine "rt_acr_udp_spill_all" ((r i64)) -> ()
+      (attrs noguard)
+      (let ((a i64 (load i64 (i64->ptr r) 4256)))
+        (while (!= a 0)
+          (let ((next i64 (load i64 (i64->ptr a) 0)))
+            (if (and (== (and (load i64 (i64->ptr a) 32) 4) 0)
+                     (!= (load i64 (i64->ptr a) 40) (load i64 (i64->ptr a) 48)))
+              (let* ((th i64 (load i64 (i64->ptr a) 56)) (lk i64 (call "rt_acr_tcp_fd_lock_ptr" th)))
+                (call-void "rt_spin_lock" lk)
+                (let ((ep i64 (call "rt_acr_tcp_fd_slot_locked" th)))
+                  (if (and (!= ep 0) (== (load i64 (i64->ptr ep) 24) 2))
+                    (progn
+                      (call-void "rt_acr_udp_unlink" r a)
+                      (call-void "rt_acr_udp_release_msg" a)
+                      (store i64 (i64->ptr a) 64 0)
+                      (store i64 (i64->ptr (+ (load i64 (i64->ptr r) 4272) (shl (load i64 (i64->ptr a) 16) 3))) 0 0)
+                      (store-rel i64 (i64->ptr ep) 32 a)
+                      (store-rel i64 (i64->ptr ep) 16 1))))
+                (call-void "rt_spin_unlock" lk)))
+            (set! a next)))))
+
+    ;; Peer polling can switch an unpublished logical arm to readiness. It cannot
+    ;; steal the kernel's active arm (only the original issuer can cancel it).
+    (routine "rt_acr_udp_peer_p" ((r i64) (fd i64)) -> (i64)
+      (attrs noguard)
+      (let ((a i64 (call "rt_acr_udp_state" r fd)))
+        (if (or (== a 0) (!= (and (load i64 (i64->ptr a) 32) 1) 0)
+                (!= (load i64 (i64->ptr a) 40) (load i64 (i64->ptr a) 48))) (ret 0))
+        ;; A snapshot can contain several waiters for one fd. Do not invalidate
+        ;; the other waiters' arm when only one of them is eligible to retry.
+        (let ((w i64 (load i64 (i64->ptr (call "rt_acr_reactor_fdwt_ptr" fd)) 0)) (n i64 0))
+          (while (!= w 0)
+            (if (== (load i64 (i64->ptr w) 112) 8) (set! n (+ n 1)))
+            (if (> n 1) (ret 0))
+            (set! w (load i64 (i64->ptr w) 120)))
+          (ret (if (== n 1) 1 0)))))
+
+    ;; Seal the backend switch under the old home lock before waking its readers.
+    (routine "rt_acr_udp_peer_fallback" ((sb i64) (r i64) (fd i64) (th i64)) -> ()
+      (attrs noguard)
+      (let ((ep i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 4095) 6))))
+        (store-rel i64 (i64->ptr ep) 16 1)
+        (call "rt_acr_udp_forget" sb r fd)))
+    ))
+
 ;; Return every completion I/O Alien-S v2 form, appended to the reactor's form list.
 (def xa-acr-upb-routines ()
   (xa-acr-reactor-concat
@@ -302497,7 +303518,8 @@ oF U2 ^ !oF0 xA8w
       (xa-acr-upb-stash-routines) (xa-acr-upb-cqe-routines) (xa-acr-upb-cancel-routines)
       (xa-acr-upb-op-routines) (xa-acr-upb-read-routines) (xa-acr-upb-spill-routines)
       (xa-acr-upb-splice-routines) (xa-acr-upb-stg-routines)
-      (xa-acr-upb-send-routines))))
+      (xa-acr-upb-send-routines) (xa-acr-upb-zc-cqe-routines) (xa-acr-upb-zc-write-routines)
+      (xa-acr-upb-udp-state-routines) (xa-acr-upb-udp-cqe-routines) (xa-acr-upb-udp-spill-routines))))
 
 ;; Return the exact signature allowlist for every routine in xa-acr-upb-routines.
 (def xa-acr-upb-expected-sigs ()
@@ -302542,7 +303564,8 @@ oF U2 ^ !oF0 xA8w
     (list "rt_acr_upb_accept_retire_cancel_locked" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_upb_accept_drain_locked" (list "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_upb_sqe_locked" (list "i64" "i64" "i64") (list "i64"))
-    (list "rt_acr_upb_put_sqe" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_upb_put_sqe" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_upb_put_zc_sqe" (list "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_upb_push_locked" (list "i64" "i64" "i64" "i64") nil)
     (list "rt_acr_upb_take_locked" (list "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_upb_forget_locked" (list "i64" "i64" "i64") (list "i64"))
@@ -302556,7 +303579,8 @@ oF U2 ^ !oF0 xA8w
     (list "rt_acr_upb_retire_locked" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_upb_test_stat" (list "i64") (list "i64"))
     (list "rt_acr_upb_begin" (list "i64") (list "i64"))
-    (list "rt_acr_upb_park" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_upb_park" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_upb_abort_park" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_upb_token_locked" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_upb_stream_p" (list "i64") (list "i64"))
     (list "rt_acr_upb_fill" (list "i64" "i64" "i64" "i64" "i64" "i64") nil)
@@ -302585,7 +303609,33 @@ oF U2 ^ !oF0 xA8w
     (list "rt_acr_upb_write_sync" (list "i64" "i64" "val" "i64" "i64") (list "val"))
     (list "rt_acr_upb_write_ops" (list "i64" "i64" "val" "i64" "i64") (list "val"))
     (list "rt_acr_upb_alone_p" nil (list "i64"))
-    (list "rt_acr_upb_write" (list "i64" "i64" "val" "i64") (list "val"))))
+    (list "rt_acr_upb_write" (list "i64" "i64" "val" "i64") (list "val"))
+    (list "rt_acr_zc_publish" (list "i64" "i64" "i64") nil)
+    (list "rt_acr_zc_cqe" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_zc_owned_p" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_zc_abandon" (list "i64") nil)
+    (list "rt_acr_zc_write" (list "i64" "i64" "val" "i64") (list "val"))
+    (list "rt_acr_zc_pressure" (list "i64") (list "i64"))
+    (list "rt_acr_zc_sync" (list "i64" "i64" "val" "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_state" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_new" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_unlink" (list "i64" "i64") nil)
+    (list "rt_acr_udp_drop" (list "i64" "i64") nil)
+    (list "rt_acr_udp_free_fifo" (list "i64") nil)
+    (list "rt_acr_udp_release_msg" (list "i64") nil)
+    (list "rt_acr_udp_cancel" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_forget" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_wait_cancelled" (list "i64" "i64") nil)
+    (list "rt_acr_udp_stage" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_stash" (list "i64" "i64" "i64" "ptr" "i64") (list "i64"))
+    (list "rt_acr_udp_mark" (list "i64" "i64" "i64") nil)
+    (list "rt_acr_udp_flush" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_cqe_record" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_wake" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_cqe" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_spill_all" (list "i64") nil)
+    (list "rt_acr_udp_peer_p" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_peer_fallback" (list "i64" "i64" "i64" "i64") nil)))
 
 ;; Prepend n zero quads to the reversed data IR acc (the staging slab pool slots).
 (def- xa-acr-upb-zero-quads (acc n)
@@ -302605,6 +303655,11 @@ oF U2 ^ !oF0 xA8w
       (label "acr_uring_accept_ok") (quad-data 0)
       (label "acr_upb_stg_cap") (quad-data 0)
       (label "acr_upb_stg_miss") (quad-data 0)
+      (label "acr_uring_p3_ok") (quad-data 0)
+      (label "acr_uring_p3_stats")
+      (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+      (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+      (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
       (label "acr_upb_stg_slots"))
     128)))
 

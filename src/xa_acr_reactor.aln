@@ -162,7 +162,7 @@
 ;; Declare the trailing uring-only data for manifest validation.
 (def xa-acr-uring-data-labels ()
   (list "acr_uring_eexist" "acr_uring_pbuf_on" "acr_uring_batch_on" "acr_uring_accept_ok"
-    "acr_upb_stg_cap" "acr_upb_stg_miss" "acr_upb_stg_slots"))
+    "acr_upb_stg_cap" "acr_upb_stg_miss" "acr_upb_stg_slots" "acr_uring_p3_ok" "acr_uring_p3_stats"))
 
 ;; Drop the reversed tail rtail (instruction by instruction) from rev, or return nil on a mismatch.
 (def- xa-acr-uring-drop-tail (rev rtail)
@@ -748,6 +748,8 @@
   (xa-acr-reactor-concat
     (list (xa-acr-reactor-data-forms)
       (xa-acr-reactor-uring-routines)
+      (xa-acr-p3-probe-routines) (xa-acr-udp-ring-routines) (xa-acr-udp-probe-routines)
+      (xa-acr-p3-retire-routines) (xa-acr-reactor-udp-fifo-routines) (xa-acr-reactor-udp-mshot-routines)
       (xa-acr-reactor-close-routines)
       (xa-acr-reactor-core-routines)
       (xa-acr-reactor-wait-routines)
@@ -955,10 +957,38 @@
     (list "rt_acr_node_listen" (list "val" "val") (list "val"))
     (list "rt_acr_node_connect" (list "val" "val" "val") (list "val"))))
 
+;; Return the Phase 3 helpers' signatures for both native emitters.
+(def- xa-acr-reactor-p3-sigs ()
+  (list
+    (list "rt_acr_p3_stat" (list "i64" "i64" "i64") nil)
+    (list "rt_acr_p3_stat_retire" (list "i64") nil)
+    (list "rt_acr_p3_stat_read" (list "i64") (list "i64"))
+    (list "rt_acr_p3_probe" nil (list "i64"))
+    (list "rt_acr_p3_probe_requested" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_ring_setup" (list "i64") (list "i64"))
+    (list "rt_acr_udp_recycle" (list "i64" "i64") nil)
+    (list "rt_acr_udp_sqe" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_ring_dispose" (list "i64") nil)
+    (list "rt_acr_udp_probe" (list "i64") (list "i64"))
+    (list "rt_acr_udp_probe_fd" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_probe_cq" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_p3_discard_sq" (list "i64") nil)
+    (list "rt_acr_p3_cancel" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_p3_cancel_writes" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_p3_retire" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_copy_msg" (list "ptr" "ptr" "i64") nil)
+    (list "rt_acr_udp_reclaim" (list "i64") nil)
+    (list "rt_acr_udp_pop" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_mshot_recv" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64" "i64"))
+    (list "rt_acr_udp_spill_take" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_arm" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_udp_mshot_one" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64" "i64"))))
+
 ;; Return the exact signature allowlist matching every (routine ...) in xa-acr-reactor-forms.
 (def xa-acr-reactor-expected-sigs ()
-  (xa-append-fast (xa-acr-upb-expected-sigs)
-    (xa-append-fast (xa-acr-reactor-core-sigs) (xa-acr-reactor-net-sigs))))
+  (xa-acr-reactor-concat
+    (list (xa-acr-upb-expected-sigs) (xa-acr-reactor-core-sigs)
+      (xa-acr-reactor-net-sigs) (xa-acr-reactor-p3-sigs))))
 
 ;; Extend fn-lbl-map with first-class ACR non-blocking unix-*, and node-* builtin closure mappings.
 (def xa-acr-reactor-bclo-fn-lbls (fn-lbl-map)

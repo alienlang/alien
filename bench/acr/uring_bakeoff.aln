@@ -6,11 +6,16 @@
 ;;; Modes (first CLI arg):
 ;;;   http       keep-alive HTTP/1.1 GET /bench, one persistent socket per client
 ;;;   http-fresh fresh-connection HTTP GET /bench per request (acr-http-get)
+;;;   echo64     TCP echo, 64 KiB payload per request, one socket per client
 ;;;   echo256    TCP echo, 256 KiB payload per request, one socket per client
 ;;;   echo1024   TCP echo, 1 MiB payload per request, one socket per client
+;;;   udp_mshot  UDP echo, 16 x 1024-byte datagrams per burst, batched receive
+;;;              on both ends, one socket pair per client; requests count bursts
 ;;; Usage (set $SCRATCH to a private output directory):
 ;;;   build/alien --acr -O2 --lib-dir lib --file bench/acr/uring_bakeoff.aln --bin "$SCRATCH/uring-bakeoff"
 ;;;   timeout -k 5 90 "$SCRATCH/uring-bakeoff" -- http 32 150 10
+;;;   timeout -k 5 90 "$SCRATCH/uring-bakeoff" -- echo64 8 20 2
+;;;   timeout -k 5 90 "$SCRATCH/uring-bakeoff" -- udp_mshot 8 100 5
 ;;; User arguments follow `--` (cli-args returns arguments after `--`).
 ;;; Defaults: http 32 100 5. Warmup requests are run in a separate untimed
 ;;; phase and are excluded from the reported elapsed time and latencies.
@@ -46,16 +51,19 @@
     "http"
     (nth 0 args)))
 
-;; Return t iff mode names one of the four supported benchmark modes.
+;; Return t iff mode names a supported benchmark mode.
 (def- valid-mode-p ((mode str)) -> bool
   (or (equal mode "http")
       (equal mode "http-fresh")
+      (equal mode "echo64")
       (equal mode "echo256")
-      (equal mode "echo1024")))
+      (equal mode "echo1024")
+      (equal mode "udp_mshot")))
 
 ;; Return the echo payload size in bytes for an echo mode, or 0 otherwise.
 (def- echo-size-for ((mode str)) -> i64
   (cond
+    ((equal mode "echo64") 65536)
     ((equal mode "echo256") 262144)
     ((equal mode "echo1024") 1048576)
     (t 0)))
@@ -138,7 +146,8 @@
                 " max_us=" (str max-us)
                 " bytes_per_req=" (str bytes-per-req)
                 " total_bytes=" (str (fx* total bytes-per-req))
-                " acceptors=" (str acceptors)))))
+                " acceptors=" (str acceptors)
+                (if (equal mode "udp_mshot") " datagrams_per_req=16 bytes_per_datagram=1024" "")))))
 
 ;; ---------------------------------------------------------------------------
 ;; HTTP modes (adapted from bench/acr/acr_http_bench.aln)
@@ -305,7 +314,8 @@
       (spawn echo-accept-loop (list lfd quota))
       (spawn-echo-acceptors lfd (fx+ i 1) n base extra))))
 
-;; Execute rem echo round trips on one socket, recording us latencies.
+;; Send each full payload in one write so large modes exercise large SEND_ZC
+;; submissions when enabled; server reply chunking does not shrink client sends.
 (def- echo-client-loop ((fd i64) (cid i64) (size i64) (pattern str) (round i64) (rem i64) (lats (list i64))) -> (list i64) !io
   (if (fx<= rem 0)
     lats
@@ -336,12 +346,106 @@
       (spawn-echo-clients port (fx+ i 1) n size pattern nreqs parent))))
 
 ;; ---------------------------------------------------------------------------
+;; UDP burst mode
+;; ---------------------------------------------------------------------------
+
+;; Build unique exact-size packets so duplicates and stale/cross-client echoes fail.
+(def- udp-packets ((cid i64) (round i64) (idx i64) (pattern str) (acc (list str))) -> (list str)
+  (if (fx>= idx 16)
+    (reverse acc)
+    (let* ((hdr (cat "udp-c" (str cid) "-r" (str round) "-p" (str idx) "-"))
+           (payload (cat hdr (sub pattern 0 (fx- 1024 (len hdr))))))
+      (udp-packets cid round (fx+ idx 1) pattern (cons payload acc)))))
+
+;; Index expected payloads; deleting each receipt rejects duplicates without ordering assumptions.
+(def- udp-expected ((pkts (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null pkts)
+    acc
+    (udp-expected (cdr pkts) (put acc (car pkts) t))))
+
+;; Validate every datagram's exact source and payload, optionally echoing it back.
+(def- udp-check-batch ((batch (list (pair str (pair str (list i64))))) (pending (map str bool)) (fd i64) (peer-port i64) (echo-p bool)) -> (map str bool) !io
+  (if (null batch)
+    pending
+    (let* ((pkt (car batch))
+           (payload (nth 0 pkt)))
+      (assert-ok "udp-source-ip" (equal (nth 1 pkt) "127.0.0.1"))
+      (assert-ok "udp-source-port" (fx= (nth 2 pkt) peer-port))
+      (assert-ok "udp-exact-unique-payload" (has pending payload))
+      (if echo-p
+        (let ((nw (net/acr-udp-send-to-opt fd "127.0.0.1" peer-port payload 15000)))
+          (assert-ok "udp-echo-write" (and (not (null nw)) (fx= nw 1024))))
+        t)
+      (udp-check-batch (cdr batch) (del pending payload) fd peer-port echo-p))))
+
+;; Drain partial receive batches until all burst packets are validated, failing on timeout.
+(def- udp-receive-burst ((fd i64) (peer-port i64) (pending (map str bool)) (echo-p bool)) -> bool !io
+  (if (fx= (len pending) 0)
+    t
+    (let ((batch (net/udp-recv-batch fd 2048 16 15000)))
+      (assert-ok "udp-batch-receive" (not (null batch)))
+      (udp-receive-burst fd peer-port (udp-check-batch batch pending fd peer-port echo-p) echo-p))))
+
+;; Echo a fixed number of bursts, validating the client's source and each round's packets.
+(def- udp-server-loop ((fd i64) (peer-port i64) (cid i64) (round i64) (reqs i64) (pattern str)) -> bool !io
+  (if (fx>= round reqs)
+    t
+    (let ((pkts (udp-packets cid round 0 pattern nil)))
+      (udp-receive-burst fd peer-port (udp-expected pkts (map)) t)
+      (udp-server-loop fd peer-port cid (fx+ round 1) reqs pattern))))
+
+;; Close the server socket before acknowledging completion to its owning client actor.
+(def- udp-server-actor ((fd i64) (peer-port i64) (cid i64) (reqs i64) (pattern str) (parent pid)) (!io !actors)
+  (udp-server-loop fd peer-port cid 0 reqs pattern)
+  (assert-ok "udp-server-close" (net/acr-udp-close fd))
+  (send parent 'udp-server-done))
+
+;; Measure complete burst round trips; one latency and 16 KiB of payload per request.
+(def- udp-client-loop ((fd i64) (port i64) (cid i64) (round i64) (reqs i64) (pattern str) (lats (list i64))) -> (list i64) !io
+  (if (fx>= round reqs)
+    lats
+    (let* ((pkts (udp-packets cid round 0 pattern nil))
+           (pending (udp-expected pkts (map)))
+           (t0 (sys-time-ns))
+           (sent (net/udp-send-batch fd "127.0.0.1" port pkts 15000))
+           (_cs (assert-ok "udp-burst-send" (fx= sent 16)))
+           (_cr (udp-receive-burst fd port pending nil))
+           (t1 (sys-time-ns))
+           (us (if (> t1 t0) (/ (- t1 t0) 1000) 0)))
+      (udp-client-loop fd port cid (fx+ round 1) reqs pattern (cons us lats)))))
+
+;; Give each client a bounded socket pair to avoid aggregate burst queue overflow.
+(def- udp-client-actor ((cid i64) (reqs i64) (pattern str) (parent pid)) (!io !actors)
+  (let* ((sb (net/acr-udp-bind "127.0.0.1" 0))
+         (_sb (assert-ok "udp-server-bind" (pairp sb)))
+         (cb (net/acr-udp-bind "127.0.0.1" 0))
+         (_cb (assert-ok "udp-client-bind" (pairp cb)))
+         (_server (spawn udp-server-actor (list (car sb) (cdr cb) cid reqs pattern (self))))
+         (lats (udp-client-loop (car cb) (cdr sb) cid 0 reqs pattern nil))
+         (done (recv-timeout 15000)))
+    (assert-ok "udp-server-done" (and (pairp done) (eq (car done) 'ok) (eq (cdr done) 'udp-server-done)))
+    (assert-ok "udp-client-close" (net/acr-udp-close (car cb)))
+    (send parent (list 'bench-lats lats))))
+
+;; Spawn independent UDP burst clients reporting the same latency envelope as TCP modes.
+(def- spawn-udp-clients ((i i64) (n i64) (reqs i64) (pattern str) (parent pid)) (!io !actors)
+  (if (fx>= i n)
+    t
+    (progn
+      (spawn udp-client-actor (list i reqs pattern parent))
+      (spawn-udp-clients (fx+ i 1) n reqs pattern parent))))
+
+;; ---------------------------------------------------------------------------
 ;; Phase dispatch: one untimed or timed phase for any mode
 ;; ---------------------------------------------------------------------------
 
 ;; Run one phase (warmup or timed) and return all client latency samples.
 (def- run-phase ((mode str) (port i64) (lfd i64) (clients i64) (reqs i64) (size i64) (pattern str) (parent pid)) -> (list i64) (!io !actors)
   (cond
+    ((equal mode "udp_mshot")
+     (progn
+       (spawn-udp-clients 0 clients reqs pattern parent)
+       (collect-lats clients nil)))
     ((equal mode "http")
      (progn
        (spawn-ka-clients port 0 clients reqs parent)
@@ -359,7 +463,7 @@
 ;; Number of accept actors used for the mode (HTTP acceptors live in the server).
 (def- acceptors-for ((mode str) (clients i64)) -> i64
   (cond
-    ((or (equal mode "http") (equal mode "http-fresh")) 0)
+    ((or (equal mode "http") (equal mode "http-fresh") (equal mode "udp_mshot")) 0)
     ((fx< clients 4) clients)
     (t 4)))
 
@@ -372,17 +476,19 @@
          (reqs (parse-pos-or args 2 100))
          (warmup (parse-nonneg-or args 3 5))
          (size (echo-size-for mode))
-         (pattern (if (fx> size 0) (build-pattern "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!@#$%^&*()_+-=[]{};:" 1048576) ""))
+         (is-udp (equal mode "udp_mshot"))
+         (pattern (if (or (fx> size 0) is-udp) (build-pattern "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!@#$%^&*()_+-=[]{};:" (if is-udp 1024 size)) ""))
          (me (self))
          (is-echo (fx> size 0))
+         (is-http (not (or is-echo is-udp)))
          (lp (if is-echo (net/acr-tcp-listen 0) nil))
          (_le (assert-ok "echo-listen" (or (not is-echo) (pairp lp))))
          (lfd (if is-echo (car lp) -1))
          (echo-port (if is-echo (cdr lp) 0))
-         (handler (if is-echo nil (make-bench-handler)))
-         (srv (if is-echo nil (http/acr-http-start 0 handler (map ':max-keep-alive-requests (fx+ reqs 10)))))
-         (_se (assert-ok "http-server-started" (or is-echo (mapp srv))))
-         (port (if is-echo echo-port (http/acr-http-port srv)))
+         (handler (if is-http (make-bench-handler) nil))
+         (srv (if is-http (http/acr-http-start 0 handler (map ':max-keep-alive-requests (fx+ reqs 10))) nil))
+         (_se (assert-ok "http-server-started" (or (not is-http) (mapp srv))))
+         (port (if is-http (http/acr-http-port srv) echo-port))
          (_wp (if (fx> warmup 0)
                 (let ((wlats (run-phase mode port lfd clients warmup size pattern me)))
                   (print (cat "WARMUP uring-bakeoff [" mode "]: clients=" (str clients)
@@ -392,6 +498,6 @@
          (t0 (sys-time-ns))
          (lats (run-phase mode port lfd clients reqs size pattern me))
          (t1 (sys-time-ns))
-         (_rp (report-bench mode clients reqs (- t1 t0) lats size (acceptors-for mode clients)))
-         (_stop (if is-echo (net/acr-tcp-close lfd) (http/acr-http-stop srv))))
+         (_rp (report-bench mode clients reqs (- t1 t0) lats (if is-udp 16384 size) (acceptors-for mode clients)))
+         (_stop (cond (is-echo (net/acr-tcp-close lfd)) (is-http (http/acr-http-stop srv)) (t t))))
     0))
