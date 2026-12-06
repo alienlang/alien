@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R63 (R62 MED-3) negative space: a generic struct's parameter `E` is no type parameter of a non-generic
+;; definition, so `(i64 E (> E 0))` there is a refinement in the compiler; alien-eval's implicit `__all_tparams` scope
+;; rejected it as an arity error, and a typed `let` binder and return the same way.
+(struct (Box E) (v E))
+(type Pos (i64 q (> q 0)))
+(def f ((x (i64 E (> E 0)))) -> (i64 E (> E 0)) (let (((y (i64 E (> E 0))) x)) y))
+(def main () -> i64 (+ (box-v (make-box 1)) (f 4)))

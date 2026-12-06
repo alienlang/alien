@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R63 (R62 MED-3 parity): a refinement spec in a `lambda` return `values` slot is no refinement the desugaring reads, so every
+;; compiled build reports the type application it spells, while alien-eval accepted it and dropped its predicate.
+(def f ((x i64)) -> i64
+  (bind (a b)
+    (funcall
+      (lambda ((y i64)) -> (values (i64 r (> r 0)) i64)
+        (values y 1))
+      x)
+    (+ a b)))
+(def main () -> i64 (f 5))

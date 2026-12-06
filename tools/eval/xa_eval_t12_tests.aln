@@ -7,7 +7,7 @@
 (def xae-test-t12 () (!io !fs !net !exec !actors !jit !try)
   (and (xae-test-t12-sing) (xae-test-t12-sing-pos) (xae-test-t12-case) (xae-test-t12-case-bad)
        (xae-test-t12-len) (xae-test-t12-len-bad) (xae-test-t12-refine) (xae-test-t12-refine-bad)
-       (xae-test-t12-fields) (xae-test-t12-vecset) (xae-test-t12-binder)))
+       (xae-test-t12-fields) (xae-test-t12-vecset) (xae-test-t12-binder) (xae-test-t12-r63)))
 
 ;; Suite 18 part 1: a singleton symbol literal type guards its one inhabitant, widens into `sym`, and never
 ;; accepts a different symbol or a non-symbol (`sym` does not narrow into a singleton).
@@ -494,3 +494,48 @@
     (xae-assert-err-msg "t14-ref-bind-violation"
       "(type Port (i64 p (and (>= p 1) (<= p 65535)))) (def f ((x i64)) -> i64 (bind ((p Port) (q Port)) (values x 0) (+ p q))) (f 80)"
       "Contract violation (bind) in bind" (xae-make-env-ct))))
+
+;; Suite 18 part 12 (Opus-2 R63): a vector template's holes are code to every static check, only element forms are read
+;; as forms, a carried trait contract may not read an impl parameter's name by value, a refinement binder naming a type
+;; parameter of its scope is the compiler's arity error at any depth, an impl return keeps the trait's signature
+;; predicate, and a typed `let` / `bind` binder's check may not call a local.
+(def xae-test-t12-r63 () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-assert-err-msg "t12-r63-qq-vec-free-var"
+      "(type Big (i64 p (> p (at `#(,y) 0)))) 1" "references free variable y" (xae-make-env))
+    (xae-assert-err-msg "t12-r63-qq-vec-capture"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (at `#(,(even-p p)) 0))) (def f ((x Even) (even-p i64)) -> i64 x) 1"
+      "calls even-p, which a local binding of the same name shadows there" (xae-make-env))
+    (xae-assert-err-msg "t12-r63-qq-vec-self"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (and (even-p p) (> (len `(a #(,(lambda ((z Even)) -> i64 z)))) 0)))) 1"
+      "may not name the refined type alias even" (xae-make-env))
+    (xae-assert-err-msg "t12-r63-qq-vec-trait"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (trait (C a) (mk ((x a) (y i64)) -> i64 (requires (at `#(,(even-p y)) 0))))
+       (impl (C i64) (def mk ((x i64) (even-p i64)) -> i64 even-p)) 1"
+      "calls even-p, which an impl parameter of the same name shadows there" (xae-make-env))
+    (xae-assert-err-msg "t12-r63-spine-tail"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (and (even-p p) (let ((quasiquote 1)) (> (len (list quasiquote (lambda ((z Even)) z))) 0))))) 1"
+      "may not name the refined type alias even" (xae-make-env))
+    (xae-assert-err-msg "t12-r63-trait-value-ref"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (trait (C a) (mk ((x a) (g (fn (i64) bool))) -> i64 (requires (funcall even-p 3))))
+       (impl (C i64) (def mk ((x i64) (even-p (fn (i64) bool))) -> i64 1)) 1"
+      "references even-p, which an impl parameter of the same name shadows there" (xae-make-env))
+    (xae-assert-err-msg "t12-r63-tp-ret"
+      "(def (f E) ((x E)) -> (i64 E (> E 0)) 1) 1" "Type i64 expects 0 type arguments, got 2" (xae-make-env))
+    (xae-assert-err-msg "t12-r63-tp-nested"
+      "(def (f E) ((x E) (ys (list (? (i64 E (> E 0)))))) -> i64 1) 1" "Type i64 expects 0 type arguments, got 2" (xae-make-env))
+    (xae-assert-err-msg "t12-r63-tp-let"
+      "(def (f E) ((x E)) -> i64 (let (((y (list (i64 E (> E 0)))) (list 5))) 1)) 1"
+      "Type i64 expects 0 type arguments, got 2" (xae-make-env))
+    (xae-assert-run "t12-r63-tp-implicit-ok"
+      "(struct (Box E) (v E)) (def f ((x (i64 E (> E 0)))) -> i64 x) (f 4)" 4 (xae-make-env-ct))
+    (xae-assert-err-msg "t12-r63-nested-spec"
+      "(def f ((x i64)) -> (list (i64 p (> p 0))) (list x)) 1" "Type i64 expects 0 type arguments, got 2" (xae-make-env))
+    (xae-assert-run "t12-r63-nested-spec-ok"
+      "(def g ((x i64)) -> (values (? (i64 r (> r 0))) i64) (values x 1)) (bind (a b) (g 2) (+ a b))" 3 (xae-make-env-ct))
+    (xae-assert-err-msg "t12-r63-impl-sig-pred"
+      "(trait (C a) (mk ((x a)) -> i64)) (impl (C i64) (def mk ((x i64)) -> (i64 (> result 0)) x)) (mk 1)"
+      "Impl error: method mk of trait c for i64 must return i64" (xae-make-env))
+    (xae-assert-err-msg "t12-r63-let-hygiene"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p))) (def f ((even-p i64)) -> i64 (let (((x Even) 4)) x)) 1"
+      "let binder x calls even-p, which a local binding of the same name shadows there" (xae-make-env))))

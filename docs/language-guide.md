@@ -1147,25 +1147,37 @@ to its base type, and every binder annotated with it gains the predicate as a co
 - **Generic scopes**: a type parameter of the enclosing generic `def`, `struct` or `data`, `trait` or parameterized
   `impl` always names that parameter, even where a refined alias shares its spelling: beside
   `(type E (i64 p (even-p p)))`, `(def (id E) ((x E)) -> E x)` gets no `even-p` contract, and a type parameter is
-  never a refinement `Base`. A generic alias `(type (W a) ...)` carries no refinement, so `(W i64)` is its plain
-  expansion.
+  never a refinement `Base` or binder. Under `(def (f E) ...)` the spec `(i64 E (> E 0))` is the type application it
+  spells and is rejected for its arity wherever it is written: a return, a `list` / `fn` / `?` / `values` argument,
+  a field, an alias body or a typed `let` / `bind` binder alike. A generic struct's parameter is no type parameter of
+  a plain `def`, where the same spec is a refinement. A generic alias `(type (W a) ...)` carries no refinement, so
+  `(W i64)` is its plain expansion.
 - **Validation**: a cyclic refined alias, a non-variable binder, and a predicate that names a refined alias (it
   would re-enter the alias being expanded) are all rejected. Predicates are ordinary pure expressions, so an
   effectful call inside one fails the capability check instead of smuggling an effect into a contract.
+- **Use-site hygiene**: an alias predicate runs where its contract is checked, so no local binding there may share
+  the name of a function it calls: a parameter, a field, a `lambda` binder, or a typed `let` / `let*` / `par-let` /
+  `bind` / `mv-let` binder named `even-p` beside an `Even` annotation is rejected ("rename that local"). Each binder is
+  checked under the names its check sees: a parallel `let` binder under the outer scope and itself, a `let*` binder
+  under the binders before it, and a `bind` variable under all of the variables.
 - **Where a refinement is carried**: `def` / `def-` / `defun` / `defun-local` parameters and returns (including
   nullable `(? Port)` and multi-value returns `-> (values Port Port)`), `impl` method parameters and returns,
   `trait` method parameters and returns, `lambda` parameters and returns, typed `let` / `let*` / `bind` /
   `mv-let` binders, and `struct` / `data` fields. Nullable `(? Port)` is also proved in `alien-verify` and
-  `alien-lean`. Container element positions (`(vec Port)`) keep the base type only; see
+  `alien-lean`. An inline spec written inside a type constructor (`(list (i64 p (> p 0)))`, a `lambda` return's
+  `values` slot) is no refinement and fails as the type application it spells. Container element positions
+  (`(vec Port)`) keep the base type only; see
   [Known Issues](internals.md#known-issues--open-work).
 - **Trait methods**: a refinement on a required `(m ((x T) ...) -> R)` or default `(def m ...)` trait method
   becomes a `requires` / `ensures` clause the trait carries onto every impl of the method, written or inherited,
   whose signature is compared with the base types. The clause runs inside the impl, so an impl parameter may not
   share the name of a function a carried clause calls (`(even-p i64)` beside a trait parameter typed `Even` is
-  rejected); a trait parameter's own name may, since the clause rebinds it to the impl argument in its slot.
+  rejected) or of any other free name it reads, a function passed by value as in `(funcall even-p y)` included; a
+  trait parameter's own name may, since the clause rebinds it to the impl argument in its slot. A plain two-element
+  `-> (T pred)` return is part of the signature, so an impl restates it exactly and may not add one.
 - **Data is not code**: quoted data, vector literals and the template part of a `quasiquote` are data inside a
   predicate and inside the code a refinement guards, never a reference, a call or a `lambda`; only a quasiquote's
-  `,` / `,@` holes are code.
+  `,` / `,@` holes are code, the holes of a vector template `` `#(a ,x) `` included.
 - **Cost**: predicates are contracts, so they are erased unless `--check-contracts` is passed; the alias itself is
   always zero cost. A `lambda` binder is the one exception: its refinement rides the lambda's always-on parameter
   type guard, so it is checked in every build.
