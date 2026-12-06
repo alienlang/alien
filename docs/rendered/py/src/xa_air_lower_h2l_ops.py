@@ -901,8 +901,12 @@ def xa_air_h2l_box_i64_idx(idx_op, st):
 # checks when `known-vec`, trapping `bounds` directly for known-nonneg constant OOB, and omitting cold
 # `rt_b_vec_ref` when unreachable).
 def xa_air_h2l_emit_vec_ref(v_op, idx_op, is_i64_idx, known_fix_idx, known_vec_new, known_vec, const_k, dst, st):
-    inb = (xa_air_h2l_vs_inb_p(dst, st) if (not (const_k is None)) else None)
-    if (al_truthy(known_vec_new) and al_truthy(inb)):
+    inb = (
+        xa_air_h2l_vs_inb_p(dst, st)
+        if ((not (const_k is None)) or (not al_truthy(is_i64_idx)))
+        else None
+    )
+    if (al_truthy(known_vec_new) and al_truthy(inb) and (not (const_k is None))):
         return xa_air_h2l_emit_dst(
             dst,
             "val",
@@ -2551,7 +2555,8 @@ def xa_air_h2l_lower_rt_tvec_ref(orig_args, args, facts, attrs, valtbl, blocks, 
         if al_equal(cname, "rt_b_at")
         else xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, xa_air_h2l_tvec_kind_str(tvk))
     )
-    inb = (xa_air_h2l_vs_inb_p(dst, st0) if (not (ck is None)) else None)
+    vinb = xa_air_h2l_vs_inb_p(dst, st0)
+    inb = (vinb if (not (ck is None)) else (sym("var") if al_truthy(vinb) else None))
     return xa_air_h2l_emit_tvec_ref(tvk, cname, nth(1, args), a1, known, ck, kf2, inb, dst, facts, attrs, st0)
 
 # Dispatch polymorphic len using known string, vector, or typed-vector facts.

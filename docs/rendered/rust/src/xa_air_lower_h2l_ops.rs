@@ -1162,8 +1162,12 @@ pub fn xa_air_h2l_box_i64_idx(idx_op: Val, st: Val) -> Val {
 /// checks when `known-vec`, trapping `bounds` directly for known-nonneg constant OOB, and omitting cold
 /// `rt_b_vec_ref` when unreachable).
 pub fn xa_air_h2l_emit_vec_ref(v_op: Val, idx_op: Val, is_i64_idx: Val, known_fix_idx: Val, known_vec_new: Val, known_vec: Val, const_k: Val, dst: Val, st: Val) -> Val {
-    let inb = (if (!const_k.is_none()) { xa_air_h2l_vs_inb_p(dst, st) } else { None });
-    if (al_truthy(&(known_vec_new)) && al_truthy(&(inb))) {
+    let inb = if ((!const_k.is_none()) || (!al_truthy(&(is_i64_idx)))) {
+        xa_air_h2l_vs_inb_p(dst, st)
+    } else {
+        None
+    };
+    if (al_truthy(&(known_vec_new)) && al_truthy(&(inb)) && (!const_k.is_none())) {
         xa_air_h2l_emit_dst(
             dst,
             "val",
@@ -3085,7 +3089,8 @@ fn xa_air_h2l_lower_rt_tvec_ref(orig_args: Val, args: Val, facts: Val, attrs: Va
     } else {
         xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, xa_air_h2l_tvec_kind_str(tvk))
     };
-    let inb = (if (!ck.is_none()) { xa_air_h2l_vs_inb_p(dst, st0) } else { None });
+    let vinb = xa_air_h2l_vs_inb_p(dst, st0);
+    let inb = (if (!ck.is_none()) { vinb } else { (if al_truthy(&(vinb)) { sym("var") } else { None }) });
     xa_air_h2l_emit_tvec_ref(tvk, cname, nth(1, args), a1, known, ck, kf2, inb, dst, facts, attrs, st0)
 }
 

@@ -1432,7 +1432,7 @@ function xaAirTcSlotQwords(slot) {
   }
 }
 
-/** Validates an atomic or structured AIR refinement fact (fix, kind, tag, range, len-of, etc.). */
+/** Validates an atomic or structured AIR refinement fact (fix, kind, tag, range, len-of, len-is, len-class, etc.). */
 function xaAirFactValidP(f) {
   if (stringp(f)) {
     return (
@@ -1459,6 +1459,14 @@ function xaAirFactValidP(f) {
       return (numberp(lo) && (numberp(hi) && al_bool((lo <= hi))));
     } else if ((al_equal(hd, "len-of") && al_equal(n, 2n))) {
       return (stringp(nth(1n, f)) && al_bool((al_len(nth(1n, f)) > 0n)));
+    } else if ((al_equal(hd, "len-is") && al_equal(n, 2n))) {
+      const k = nth(1n, f);
+      return (
+        numberp(k) &&
+        (al_bool((f64p(k) === null)) && (al_bool((k >= 0n)) && al_bool((k <= 1048576n))))
+      );
+    } else if ((al_equal(hd, "len-class") && al_equal(n, 2n))) {
+      return (stringp(nth(1n, f)) && al_bool((al_len(nth(1n, f)) > 0n)));
     } else {
       return null;
     }
@@ -1473,6 +1481,8 @@ function xaAirFactDynP(f) {
     return null;
   } else if (stringp(f)) {
     return (al_equal(f, "fix") || al_equal(f, "nonzero"));
+  } else if ((al_equal(head(f), "len-is") || al_equal(head(f), "len-class"))) {
+    return null;
   } else {
     return true;
   }

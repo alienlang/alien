@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 22 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 23 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_h2l_tvec_kind_str/1, xa_air_h2l_tvec_subtag/1, xa_air_h2l_tvec_scale/1, xa_air_h2l_tvec_ety/1, xa_air_h2l_tvec_float_p/1, xa_air_h2l_packed_set_kind/1, xa_air_h2l_tvec_len_kind/1, xa_air_h2l_tvec_ref_kind/7, xa_air_h2l_emit_tvec_ref/12, xa_air_h2l_emit_tvec_ref_chk/12, xa_air_h2l_emit_tvec_ref_trap/12, xa_air_h2l_close_trap_call/5, xa_air_h2l_emit_tvec_ref_join/12, xa_air_h2l_emit_packed_set/7]).
 
@@ -323,11 +323,17 @@ xa_air_h2l_tvec_trap_p(Ek, Rtn, Known) ->
 
 %% Typed element read whose slow path only raises: a bad index reaches the shared `bounds` trap (the readers' own
 %% error), a negative one is rebased in a cold block, and a wrong receiver re-runs `rtn` in a never-returning block.
+%% An `inb` of `'var` (a variable index the vector shape facts proved within `[0, count)`) drops only the bounds
+%% comparison: the receiver and fixnum index checks stay.
 xa_air_h2l_emit_tvec_ref_trap(Ek, Rtn, XOp, IOp, Known, ConstK, KnownFix, Inb, Dst, Facts, Attrs, St) ->
     Src = xa_air_h2l_st_src(St),
     Brg = xa_air_h2l_fresh_blk(St),
     Gblk = al_car(Brg),
-    Bce = case al_truthy(Inb) of true -> (not (ConstK =:= nil orelse ConstK =:= [])); false -> nil end,
+    Bce = case case al_truthy(Inb) of true -> (not (ConstK =:= nil orelse ConstK =:= [])); false -> nil end of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (Inb =:= var) of true -> KnownFix; false -> nil end
+    end,
     Brt = case al_truthy(Bce) of
         true -> al_cons(nil, al_cdr(Brg));
         false -> xa_air_h2l_ensure_type_trap_blk("bounds", Src, al_cdr(Brg))
@@ -341,14 +347,17 @@ xa_air_h2l_emit_tvec_ref_trap(Ek, Rtn, XOp, IOp, Known, ConstK, KnownFix, Inb, D
         true -> St1;
         false -> xa_air_h2l_emit_fix_guard(IOp, Tblk, Src, St1)
     end,
-    Cr = case (ConstK =:= nil orelse ConstK =:= []) of
-        true -> xa_air_h2l_tvec_vidx_chk(XOp, IOp, Tblk, Src, St2);
-        false -> case (not al_truthy(Inb)) of
-            true -> xa_air_h2l_tvec_cidx_chk(ConstK, XOp, Tblk, Src, St2);
-            false -> case al_truthy(Known) of
-                true -> nil;
-                false -> Brl = xa_air_h2l_fresh_blk(St2),
-                [al_car(Brl) | al_cons(nil, xa_air_h2l_close_blk(xa_air_h2l_jump_term(al_car(Brl), nil, Src), al_cdr(Brl)))]
+    Cr = case ((ConstK =:= nil orelse ConstK =:= []) andalso (Inb =:= var)) of
+        true -> xa_air_h2l_tvec_vidx_inb(IOp, Src, St2);
+        false -> case (ConstK =:= nil orelse ConstK =:= []) of
+            true -> xa_air_h2l_tvec_vidx_chk(XOp, IOp, Tblk, Src, St2);
+            false -> case (not al_truthy(Inb)) of
+                true -> xa_air_h2l_tvec_cidx_chk(ConstK, XOp, Tblk, Src, St2);
+                false -> case al_truthy(Known) of
+                    true -> nil;
+                    false -> Brl = xa_air_h2l_fresh_blk(St2),
+                    [al_car(Brl) | al_cons(nil, xa_air_h2l_close_blk(xa_air_h2l_jump_term(al_car(Brl), nil, Src), al_cdr(Brl)))]
+                end
             end
         end
     end,
@@ -405,6 +414,17 @@ xa_air_h2l_tvec_vidx_chk(XOp, IOp, Tblk, Src, St) ->
         al_cdr(C2r)
     ),
     Pr = xa_air_h2l_fresh_val(St2),
+    [al_car(Brl) | al_cons(al_car(Pr), al_cdr(Pr))].
+
+%% Variable fixnum index proven within `[0, count)`: untag it and enter the load block with no comparison. Leaves no
+%% block open; returns `(load-blk index-param . st)` like `xa-air-h2l-tvec-vidx-chk`.
+% local
+xa_air_h2l_tvec_vidx_inb(IOp, Src, St) ->
+    Wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", [IOp], St),
+    Sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Wir)], ['imm-i', 3]], al_cdr(Wir)),
+    Brl = xa_air_h2l_fresh_blk(al_cdr(Sr)),
+    St1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(al_car(Brl), [al_car(Sr)], Src), al_cdr(Brl)),
+    Pr = xa_air_h2l_fresh_val(St1),
     [al_car(Brl) | al_cons(al_car(Pr), al_cdr(Pr))].
 
 %% Bounds check of a constant non-negative index (past the count it branches to `tblk`). Leaves no block open;
@@ -474,7 +494,11 @@ xa_air_h2l_emit_tvec_ref_join(Ek, Rtn, XOp, IOp, Known, ConstK, KnownFix, Inb, D
             al_cons([var, al_car(Sr)], al_cdr(Sr))
     end,
     UiOp = al_car(Uir),
-    Bce = case al_truthy(Inb) of true -> (not (ConstK =:= nil orelse ConstK =:= [])); false -> nil end,
+    Bce = case case al_truthy(Inb) of true -> (not (ConstK =:= nil orelse ConstK =:= [])); false -> nil end of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            (Inb =:= var)
+    end,
     St3 = case al_truthy(Bce) of
         true -> al_cdr(Uir);
         false ->

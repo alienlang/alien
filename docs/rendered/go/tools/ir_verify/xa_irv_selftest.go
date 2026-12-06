@@ -2878,6 +2878,7 @@ func xavAirO2SelfTestTargets() XaiStrPairList {
 		alCons("verif_targets", "bench/verify/verif_targets.aln"),
 		alCons("mini_alien", "bench/mini_alien.aln"),
 		alCons("funcall_mv", xavAirFuncallMvPath()),
+		alCons("vecn_bce", "tests/regress/t14_vecn_bce_dot_ok.aln"),
 	}
 }
 
@@ -3521,6 +3522,12 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 		[]any{alSym("air"), "air:funcall_mv:air", xavAirFuncallMvPath(), "funcall_mv_air", nil},
 		[]any{alSym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true},
 		[]any{alSym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"},
+		[]any{
+			alSym("air-o2"),
+			"air:vecn_bce:o2",
+			"tests/regress/t14_vecn_bce_dot_ok.aln",
+			"vecn_bce_air_o2",
+		},
 		[]any{alSym("gcd"), "gcd"},
 		[]any{alSym("sh"), "sh"},
 		[]any{alSym("neg-air"), "neg:air"},
@@ -3557,7 +3564,7 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 							return xavStGcdSummary(
 								alGet(rmap, "gcd"),
 								alGet(rmap, "sh"),
-								alCat("targets=5x2+5xO2 air_fns=", alStr(af), " mir_fns=", alStr(mf), " mir_insts=", alStr(mi), " neg_rejected=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2))),
+								alCat("targets=5x2+6xO2 air_fns=", alStr(af), " mir_fns=", alStr(mf), " mir_insts=", alStr(mi), " neg_rejected=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2))),
 								alAt(renc, 1),
 							)
 						}

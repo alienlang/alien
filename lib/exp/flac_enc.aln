@@ -181,13 +181,17 @@
   ;; Residual analysis
   ;; ---------------------------------------------------------------------------
 
-  ;; FIXED predictors are LPC predictors with these exact integer coefficients and no right shift.
-  (def- fixed-coefs ((order i64)) -> i64-vec
-    (case order
-      ((1) (i64-vec-from-list '(1)))
-      ((2) (i64-vec-from-list '(2 -1)))
-      ((3) (i64-vec-from-list '(3 -3 1)))
-      (else (i64-vec-from-list '(4 -6 4 -1)))))
+  ;; FIXED residuals of order o into res[o .. n), reading x[off ..).
+  (def- fixed-res ((x i64-vec) (off i64) (res !i64-vec) (i i64) (n i64) (o i64)) -> !i64-vec
+    (if (fx>= i n) res
+      (let* ((p (fx+ off i)) (a (i64-vec-ref x p))
+             (e (cond ((fx= o 0) a)
+                      ((fx= o 1) (fx- a (i64-vec-ref x (fx- p 1))))
+                      ((fx= o 2) (fx- a (fx- (fx* 2 (i64-vec-ref x (fx- p 1))) (i64-vec-ref x (fx- p 2)))))
+                      ((fx= o 3) (fx- a (fx+ (fx* 3 (fx- (i64-vec-ref x (fx- p 1)) (i64-vec-ref x (fx- p 2)))) (i64-vec-ref x (fx- p 3)))))
+                      (t (fx- a (fx- (fx- (fx* 4 (fx+ (i64-vec-ref x (fx- p 1)) (i64-vec-ref x (fx- p 3)))) (fx* 6 (i64-vec-ref x (fx- p 2))))
+                                     (i64-vec-ref x (fx- p 4))))))))
+        (fixed-res x off (i64-vec-set res i e) (fx+ i 1) n o))))
 
   ;; LPC residuals into res[o .. n): x[p] minus the shifted prediction from the o previous samples.
   (def- lpc-res ((x i64-vec) (off i64) (res !i64-vec) (i i64) (n i64) (cf i64-vec) (o i64) (sh i64) (j i64) (acc i64)) -> !i64-vec
@@ -261,30 +265,20 @@
   (def- lpc-residual ((x i64-vec) (n i64) (cf i64-vec) (o i64) (sh i64)) -> i64-vec
     (if (fx<= o 12) (lpcres-fast x (i64-vec-make n 0) n cf o sh) (lpc-res x 0 (i64-vec-make n 0) o n cf o sh 0 0)))
 
-  ;; One finite-difference step, binding the updated history and five magnitudes for the next sample.
-  (defmacro fixed-step (x i a0 d0 dd0 ddd0 a d dd ddd s0 s1 s2 s3 s4 body)
-    `(let* ((,a (i64-vec-ref ,x ,i)) (,d (fx- ,a ,a0)) (,dd (fx- ,d ,d0))
-            (,ddd (fx- ,dd ,dd0)) (dddd# (fx- ,ddd ,ddd0))
-            (,s0 (fx+ ,s0 (absx ,a))) (,s1 (fx+ ,s1 (absx ,d))) (,s2 (fx+ ,s2 (absx ,dd)))
-            (,s3 (fx+ ,s3 (absx ,ddd))) (,s4 (fx+ ,s4 (absx dddd#))))
-       ,body))
-
-  ;; Sum of |e| for the five FIXED orders over samples [4, n), two steps per backedge.
-  (def- fixed-sums ((x i64-vec) (i i64) (n i64) (a1 i64) (d1 i64) (dd1 i64) (ddd1 i64)
+  ;; Sum of |e| for the five FIXED orders over samples [4, n), as (s0 s1 s2 s3 s4) in one pass of differences.
+  (def- fixed-sums ((x i64-vec) (off i64) (i i64) (n i64) (a1 i64) (d1 i64) (dd1 i64) (ddd1 i64)
                     (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)) -> i64-vec
     (if (fx>= i n) (i64-vec-from-list (list s0 s1 s2 s3 s4))
-      (fixed-step x i a1 d1 dd1 ddd1 a d dd ddd s0 s1 s2 s3 s4
-        (let ((j (fx+ i 1)))
-          (if (fx>= j n) (i64-vec-from-list (list s0 s1 s2 s3 s4))
-            (fixed-step x j a d dd ddd a2 d2 dd2 ddd2 s0 s1 s2 s3 s4
-              (fixed-sums x (fx+ j 1) n a2 d2 dd2 ddd2 s0 s1 s2 s3 s4)))))))
+      (let* ((a (i64-vec-ref x (fx+ off i))) (d (fx- a a1)) (dd (fx- d d1)) (ddd (fx- dd dd1)) (dddd (fx- ddd ddd1)))
+        (fixed-sums x off (fx+ i 1) n a d dd ddd (fx+ s0 (absx a)) (fx+ s1 (absx d)) (fx+ s2 (absx dd)) (fx+ s3 (absx ddd))
+                    (fx+ s4 (absx dddd))))))
 
   ;; The FIXED order with the smallest residual magnitude (at most max-o) and that magnitude.
-  (def- best-fixed ((x i64-vec) (n i64) (max-o i64)) -> (pair i64 i64)
+  (def- best-fixed ((x i64-vec) (off i64) (n i64) (max-o i64)) -> (pair i64 i64)
     (if (fx< n 5) (cons 0 (max-abs x 0 n 0))
-      (let* ((a3 (i64-vec-ref x 3)) (a2 (i64-vec-ref x 2)) (a1 (i64-vec-ref x 1)) (a0 (i64-vec-ref x 0))
+      (let* ((a3 (i64-vec-ref x (fx+ off 3))) (a2 (i64-vec-ref x (fx+ off 2))) (a1 (i64-vec-ref x (fx+ off 1))) (a0 (i64-vec-ref x off))
              (d3 (fx- a3 a2)) (d2 (fx- a2 a1)) (d1 (fx- a1 a0)) (dd3 (fx- d3 d2)) (dd2 (fx- d2 d1)) (ddd3 (fx- dd3 dd2))
-             (s (fixed-sums x 4 n a3 d3 dd3 ddd3 0 0 0 0 0)))
+             (s (fixed-sums x off 4 n a3 d3 dd3 ddd3 0 0 0 0 0)))
         (pick-min s 0 (fx+ max-o 1) 0 (i64-vec-ref s 0)))))
 
   ;; Index of the minimum of s[0 .. k), preferring the lower order on ties.
@@ -413,8 +407,8 @@
 
   ;; Plans the FIXED subframe of best order, or nil-like (bits max) when its residual leaves the 32-bit range.
   (def- plan-fixed ((x i64-vec) (bs i64) (sbps i64) (w i64) (o EncCtx) (fo i64)) -> Plan
-    (let* ((bf (if (fx>= fo 0) fo (car (best-fixed x bs 4)))) (ord (if (fx>= bf bs) 0 bf))
-           (r (if (fx= ord 0) x (lpcres-fast x (i64-vec-make bs 0) bs (fixed-coefs ord) ord 0)))
+    (let* ((bf (if (fx>= fo 0) fo (car (best-fixed x 0 bs 4)))) (ord (if (fx>= bf bs) 0 bf))
+           (r (fixed-res x 0 (i64-vec-make bs 0) ord bs ord))
            (rp (rice-plan r bs ord (encctx-pmax o) (fx> sbps 16) (encctx-escape o))))
       (make-plan 2 ord w sbps (if (fx>= (riceplan-bits rp) 1152921504606846975) 1152921504606846975
                                 (fx+ (fx+ (head-bits w) (fx* ord sbps)) (riceplan-bits rp)))
@@ -560,7 +554,7 @@
 
   ;; Rough bits of a channel block from its best FIXED residual magnitude, with that order: (bits . order).
   (def- est-bits ((x i64-vec) (bs i64)) -> (pair i64 i64)
-    (let ((bf (best-fixed x bs 4))) (cons (fx* bs (fx+ 1 (bitlen (fx/ (cdr bf) (if (fx> bs 4) (fx- bs 4) 1)) 0))) (car bf))))
+    (let ((bf (best-fixed x 0 bs 4))) (cons (fx* bs (fx+ 1 (bitlen (fx/ (cdr bf) (if (fx> bs 4) (fx- bs 4) 1)) 0))) (car bf))))
 
   ;; Channel assignment code for a stereo frame (the forced mode, or the cheapest by FIXED estimates) and the best
   ;; FIXED orders of its two coded channels: (assign order0 order1).

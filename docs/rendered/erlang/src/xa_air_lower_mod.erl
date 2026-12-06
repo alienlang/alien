@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 214 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 224 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_l_cmod_in_str_list_p/2, xa_air_l_cmod_tag_sym_name/1, xa_air_l_cmod_body_expr/1, xa_air_l_parse_uint_loop/4, xa_air_l_parse_uint/1, xa_air_l_strip_opt_pfx/1, xa_air_l_vn_pfx_p/2, xa_air_l_vn_mk/2, xa_air_l_vn_spec/1, xa_air_l_gk_tvec_p/1, xa_air_l_cmod_prim_guard_expr/2, xa_air_l_cmod_struct_guard_nonopt/3, xa_air_l_ty_or_p/1, xa_air_l_ty_opt_p/1, xa_air_l_ty_opt_inner/1, xa_air_l_ty_flatten_loop/3, xa_air_l_ty_flatten/1, xa_air_l_cmod_member_guard_expr/3, xa_air_l_cmod_or_guard_loop/4, xa_air_l_cmod_str_guard_expr/3, xa_air_l_cmod_struct_guard_expr/3, xa_air_l_cmod_wrap_ret_guard/3, xa_air_l_cmod_has_struct_param_p/2, xa_air_l_cmod_rev_param_types/4, xa_air_l_cmod_wrap_param_guards_rev/4, xa_air_l_cmod_guard_reserved_names/0, xa_air_l_cmod_any_reserved_param_p/1, xa_air_l_cmod_guard_fresh_params/3, xa_air_l_cmod_raw_i64_ref_p/3, xa_air_l_cmod_raw_i64_ctor_p/4, xa_air_l_cmod_type_sym_name/2, xa_air_l_cmod_guard_kind_str/1, xa_air_l_cmod_collect_params/5, xa_air_l_cmod_caps_mask/2, xa_air_l_cmod_struct_ret_guard_nonopt/2, xa_air_l_cmod_member_ret_guard/2, xa_air_l_cmod_or_ret_guard_loop/3, xa_air_l_cmod_struct_ret_guard/2, xa_air_l_cmod_guard_ret_type/3, xa_air_l_cmod_build_def/6, xa_air_l_cmod_fbip_slot/3, xa_air_l_cmod_uniq_params/3, xa_air_l_cmod_uniq_params_loop/3, xa_air_l_cmod_param_descs/4, xa_air_l_cmod_raw_struct_params/4, xa_air_l_cmod_scan_defs_loop/8, xa_air_l_cmod_parse_plist/4, xa_air_l_cmod_parse_opts/1, xa_air_l_cw_list_k_p/1, xa_air_l_cw_num_k_p/1, xa_air_l_cw_st_p/1, xa_air_l_cw_opt_p/1, xa_air_l_cw_st_plain_len/1, xa_air_l_cw_st_base/1, xa_air_l_cw_desc_kind_nonopt/1, xa_air_l_cw_desc_kind/1, xa_air_l_cw_st_sat_p/2, xa_air_l_cw_st_join/2, xa_air_l_cw_vec_k_p/1, xa_air_l_cw_mv_p/1, xa_air_l_cw_k1/1, xa_air_l_cw_nonnil/1, xa_air_l_cw_join_slots/3, xa_air_l_cw_wrap_opt/1, xa_air_l_cw_join_nonopt/2, xa_air_l_cw_join/2, xa_air_l_cw_sat_p/2, xa_air_l_cw_datum_kind/1, xa_air_l_cw_fact_kind/1, xa_air_l_cw_bi_kind/3, xa_air_l_cw_raw_ctor_kind/3, xa_air_l_cw_vec_lit_kind/2, xa_air_l_cw_ret_kind/2, xa_air_l_cw_ret_desc_kind/1, xa_air_l_cw_all_symlit_p/1, xa_air_l_cw_ret_kind_rk/2, xa_air_l_cw_ctx_set/3, xa_air_l_cw_ctx_set_logged/4, xa_air_l_cw_escape/2, xa_air_l_cw_note_call/2, xa_air_l_cw_note_call_rk/3, xa_air_l_cw_bind/4, xa_air_l_cw_bind_all/4, xa_air_l_cw_bind_unknown/3, xa_air_l_cw_bind_mv/4, xa_air_l_cw_forget/2, xa_air_l_cw_sym_kind/3, xa_air_l_cw_push_args/3, xa_air_l_cw_push_seq/3, xa_air_l_cw_push_seq_rev/4, xa_air_l_cw_take/3, xa_air_l_cw_drop/2, xa_air_l_cw_pop_join/3, xa_air_l_cw_bi_head/3, xa_air_l_cw_narrow/3, xa_air_l_cw_refine_atom/3, xa_air_l_cw_refine_and/3, xa_air_l_cw_refine/3, xa_air_l_cw_and_scopes/4, xa_air_l_cw_push_scoped_rev/3, xa_air_l_cw_push_or_rev/4, xa_air_l_cw_cond_has_def/3, xa_air_l_cw_push_cond_rev/4, xa_air_l_cw_push_case_rev/3, xa_air_l_cw_case_has_def/1, xa_air_l_cw_let_pairs/2, xa_air_l_cw_pair_col/3, xa_air_l_cw_lets_step/6, xa_air_l_cw_thread/5, xa_air_l_cw_ev_call/7, xa_air_l_cw_special_c0_p/1, xa_air_l_cw_plen/2, xa_air_l_cw_ev_list/5, xa_air_l_cw_ev_form/6, xa_air_l_cw_ev/5, xa_air_l_cw_and_proofs/4, xa_air_l_cw_record/3, xa_air_l_cw_k1_all/2, xa_air_l_cw_bi_dep_p/1, xa_air_l_cw_bi_memo/2, xa_air_l_cw_run/3, xa_air_l_cw_param_env/4, xa_air_l_cw_mark_names/2, xa_air_l_cw_walk_def_sq/3, xa_air_l_cw_scan_defs/4, xa_air_l_cw_setq_sets/2, xa_air_l_cw_strip_defs/2, xa_air_l_cw_infer_defs/4, xa_air_l_cw_bot_kinds/2, xa_air_l_cw_tself_seq/3, xa_air_l_cw_tself_all/2, xa_air_l_cw_tself_cond/3, xa_air_l_cw_tself_case/3, xa_air_l_cw_tself_loop/2, xa_air_l_cw_tself_binds/2, xa_air_l_cw_tself_seq_all/3, xa_air_l_cw_tail_self_p/2, xa_air_l_cw_drop_name/3, xa_air_l_cw_enqueue/3, xa_air_l_cw_fix/6, xa_air_l_cw_replay/2, xa_air_l_cw_scan_logged/6, xa_air_l_cw_none_kinds/2, xa_air_l_cw_hook_name_p/1, xa_air_l_cw_guards/1, xa_air_l_cw_guards_loop/3, xa_air_l_cw_cands/5, xa_air_l_cw_export_set/2, xa_air_l_cw_init_proofs/3, xa_air_l_cw_trues/2, xa_air_l_cw_kind_fact/1, xa_air_l_cw_rewrite_params/6, xa_air_l_cw_st_drops/3, xa_air_l_cw_opt_refine_kind/1, xa_air_l_cw_dropped_kst/4, xa_air_l_cw_rewrap_body/3, xa_air_l_cw_ret_proven_p/3, xa_air_l_cw_first_n/3, xa_air_l_cw_append_kst/2, xa_air_l_cw_rewrite_defs/6, xa_air_l_rcc_body_bad_p/1, xa_air_l_rcc_push_items/2, xa_air_l_rcc_push_last/2, xa_air_l_rcc_push_clauses/2, xa_air_l_rcc_tails/3, xa_air_l_rcc_lambdas/2, xa_air_l_rcc_tail_map/3, xa_air_l_rcc_lam_tails/3, xa_air_l_rcc_add_callers/3, xa_air_l_rcc_bad_caller_p/3, xa_air_l_rcc_ret_pass/4, xa_air_l_rcc_ret_fix/3, xa_air_l_rcc_ptys/5, xa_air_l_rcc_any_f64_p/1, xa_air_l_rcc_seed/4, xa_air_l_rcc_head/1, xa_air_l_rcc_f64_op_class/2, xa_air_l_rcc_known_f64_p/3, xa_air_l_rcc_push_body/3, xa_air_l_rcc_push_none/2, xa_air_l_rcc_push_clauses_ctx/4, xa_air_l_rcc_push_f64_args/6, xa_air_l_rcc_push_call_args/4, xa_air_l_rcc_uses_ok_p/6, xa_air_l_rcc_fset_p/3, xa_air_l_rcc_push_set_args/3, xa_air_l_rcc_push_none_ctx/3, xa_air_l_rcc_fpar/3, xa_air_l_rcc_recheck/8, xa_air_l_rcc_param_pass/7, xa_air_l_rcc_param_fix/6, xa_air_l_rcc_fpars/3, xa_air_l_rcc_attach/5, xa_air_l_rcc_arities/2, xa_air_l_rcc_apply/3, xa_air_l_rcc_union/2, xa_air_l_rcc_name_set/2, xa_air_l_rcc_union_loop/3, xa_air_l_rcc_of/2, xa_air_l_cw_any_retguard_p/2, xa_air_l_cw_apply/3, xa_air_l_sacc_rg_ok_p/1, xa_air_l_sacc_body_slot/3, xa_air_l_sacc_entry/3, xa_air_l_sacc_sigs/3, xa_air_l_sacc_apply/2, xa_air_l_scan_cmod/3, xa_air_l_cmod_pure_clo_p/2, xa_air_l_lower_mod_cmod_opts/3, xa_air_lower_mod_forms_opts/4, xa_air_lower_mod_forms/3, xa_air_lower_forms/2, xa_air_lower_str/2, xa_air_lower_to_text/2]).
+-export([xa_air_l_cmod_in_str_list_p/2, xa_air_l_cmod_tag_sym_name/1, xa_air_l_cmod_body_expr/1, xa_air_l_parse_uint_loop/4, xa_air_l_parse_uint/1, xa_air_l_strip_opt_pfx/1, xa_air_l_vn_pfx_p/2, xa_air_l_vn_mk/2, xa_air_l_vn_spec/1, xa_air_l_gk_tvec_p/1, xa_air_l_cmod_prim_guard_expr/2, xa_air_l_cmod_struct_guard_nonopt/3, xa_air_l_ty_or_p/1, xa_air_l_ty_opt_p/1, xa_air_l_ty_opt_inner/1, xa_air_l_ty_flatten_loop/3, xa_air_l_ty_flatten/1, xa_air_l_cmod_member_guard_expr/3, xa_air_l_cmod_or_guard_loop/4, xa_air_l_cmod_str_guard_expr/3, xa_air_l_cmod_struct_guard_expr/3, xa_air_l_cmod_wrap_ret_guard/3, xa_air_l_cmod_has_struct_param_p/2, xa_air_l_cmod_rev_param_types/4, xa_air_l_cmod_wrap_param_guards_rev/4, xa_air_l_cmod_guard_reserved_names/0, xa_air_l_cmod_any_reserved_param_p/1, xa_air_l_cmod_guard_fresh_params/3, xa_air_l_cmod_raw_i64_ref_p/3, xa_air_l_cmod_raw_i64_ctor_p/4, xa_air_l_cmod_type_sym_name/2, xa_air_l_cmod_guard_kind_str/1, xa_air_l_cmod_collect_params/5, xa_air_l_cmod_caps_mask/2, xa_air_l_cmod_struct_ret_guard_nonopt/2, xa_air_l_cmod_member_ret_guard/2, xa_air_l_cmod_or_ret_guard_loop/3, xa_air_l_cmod_struct_ret_guard/2, xa_air_l_cmod_guard_ret_type/3, xa_air_l_cmod_build_def/6, xa_air_l_cmod_fbip_slot/3, xa_air_l_cmod_uniq_params/3, xa_air_l_cmod_uniq_params_loop/3, xa_air_l_cmod_param_descs/4, xa_air_l_cmod_raw_struct_params/4, xa_air_l_cmod_scan_defs_loop/8, xa_air_l_cmod_parse_plist/4, xa_air_l_cmod_parse_opts/1, xa_air_l_cw_list_k_p/1, xa_air_l_cw_num_k_p/1, xa_air_l_cw_st_p/1, xa_air_l_cw_opt_p/1, xa_air_l_cw_st_plain_len/1, xa_air_l_cw_st_base/1, xa_air_l_cw_desc_kind_nonopt/1, xa_air_l_cw_desc_kind/1, xa_air_l_cw_st_sat_p/2, xa_air_l_cw_st_join/2, xa_air_l_cw_vec_k_p/1, xa_air_l_cw_mv_p/1, xa_air_l_cw_k1/1, xa_air_l_cw_nonnil/1, xa_air_l_cw_join_slots/3, xa_air_l_cw_wrap_opt/1, xa_air_l_cw_join_nonopt/2, xa_air_l_cw_join/2, xa_air_l_cw_sat_p/2, xa_air_l_cw_datum_kind/1, xa_air_l_cw_fact_kind/1, xa_air_l_cw_bi_kind/3, xa_air_l_cw_raw_ctor_kind/3, xa_air_l_cw_vec_lit_kind/2, xa_air_l_cw_ret_kind/2, xa_air_l_cw_ret_desc_kind/1, xa_air_l_cw_all_symlit_p/1, xa_air_l_cw_ret_kind_rk/2, xa_air_l_cw_ctx_set/3, xa_air_l_cw_ctx_set_logged/4, xa_air_l_cw_escape/2, xa_air_l_cw_note_call/2, xa_air_l_cw_note_call_rk/3, xa_air_l_cw_bind/4, xa_air_l_cw_bind_all/4, xa_air_l_cw_bind_unknown/3, xa_air_l_cw_bind_mv/4, xa_air_l_cw_forget/2, xa_air_l_cw_sym_kind/3, xa_air_l_cw_push_args/3, xa_air_l_cw_push_seq/3, xa_air_l_cw_push_seq_rev/4, xa_air_l_cw_take/3, xa_air_l_cw_drop/2, xa_air_l_cw_pop_join/3, xa_air_l_cw_bi_head/3, xa_air_l_cw_narrow/3, xa_air_l_cw_refine_atom/3, xa_air_l_cw_refine_and/3, xa_air_l_cw_refine/3, xa_air_l_cw_and_scopes/4, xa_air_l_cw_push_scoped_rev/3, xa_air_l_cw_push_or_rev/4, xa_air_l_cw_cond_has_def/3, xa_air_l_cw_push_cond_rev/4, xa_air_l_cw_push_case_rev/3, xa_air_l_cw_case_has_def/1, xa_air_l_cw_let_pairs/2, xa_air_l_cw_pair_col/3, xa_air_l_cw_lets_step/6, xa_air_l_cw_thread/5, xa_air_l_cw_ev_call/7, xa_air_l_cw_special_c0_p/1, xa_air_l_cw_plen/2, xa_air_l_cw_ev_list/5, xa_air_l_cw_ev_form/6, xa_air_l_cw_ev/5, xa_air_l_cw_and_proofs/4, xa_air_l_cw_record/3, xa_air_l_cw_k1_all/2, xa_air_l_cw_bi_dep_p/1, xa_air_l_cw_bi_memo/2, xa_air_l_cw_run/3, xa_air_l_cw_param_env/4, xa_air_l_cw_mark_names/2, xa_air_l_cw_walk_def_sq/3, xa_air_l_cw_scan_defs/4, xa_air_l_cw_setq_sets/2, xa_air_l_cw_strip_defs/2, xa_air_l_cw_infer_defs/4, xa_air_l_cw_bot_kinds/2, xa_air_l_cw_tself_seq/3, xa_air_l_cw_tself_all/2, xa_air_l_cw_tself_cond/3, xa_air_l_cw_tself_case/3, xa_air_l_cw_tself_loop/2, xa_air_l_cw_tself_binds/2, xa_air_l_cw_tself_seq_all/3, xa_air_l_cw_tail_self_p/2, xa_air_l_cw_drop_name/3, xa_air_l_cw_enqueue/3, xa_air_l_cw_fix/6, xa_air_l_cw_replay/2, xa_air_l_cw_scan_logged/6, xa_air_l_cw_none_kinds/2, xa_air_l_cw_hook_name_p/1, xa_air_l_cw_guards/1, xa_air_l_cw_guards_loop/3, xa_air_l_cw_cands/5, xa_air_l_cw_export_set/2, xa_air_l_cw_init_proofs/3, xa_air_l_cw_trues/2, xa_air_l_cw_kind_fact/1, xa_air_l_cw_rewrite_params/6, xa_air_l_cw_st_drops/3, xa_air_l_cw_opt_refine_kind/1, xa_air_l_cw_dropped_kst/4, xa_air_l_cw_rewrap_body/3, xa_air_l_cw_ret_proven_p/3, xa_air_l_cw_first_n/3, xa_air_l_cw_append_kst/2, xa_air_l_cw_rewrite_defs/6, xa_air_l_rcc_body_bad_p/1, xa_air_l_rcc_push_items/2, xa_air_l_rcc_push_last/2, xa_air_l_rcc_push_clauses/2, xa_air_l_rcc_tails/3, xa_air_l_rcc_lambdas/2, xa_air_l_rcc_tail_map/3, xa_air_l_rcc_lam_tails/3, xa_air_l_rcc_add_callers/3, xa_air_l_rcc_bad_caller_p/3, xa_air_l_rcc_ret_pass/4, xa_air_l_rcc_ret_fix/3, xa_air_l_rcc_ptys/5, xa_air_l_rcc_any_f64_p/1, xa_air_l_rcc_seed/4, xa_air_l_rcc_head/1, xa_air_l_rcc_f64_op_class/2, xa_air_l_rcc_known_f64_p/3, xa_air_l_rcc_push_body/3, xa_air_l_rcc_push_none/2, xa_air_l_rcc_push_clauses_ctx/4, xa_air_l_rcc_push_f64_args/6, xa_air_l_rcc_push_call_args/4, xa_air_l_rcc_uses_ok_p/6, xa_air_l_rcc_fset_p/3, xa_air_l_rcc_push_set_args/3, xa_air_l_rcc_push_none_ctx/3, xa_air_l_rcc_fpar/3, xa_air_l_rcc_recheck/8, xa_air_l_rcc_param_pass/7, xa_air_l_rcc_param_fix/6, xa_air_l_rcc_fpars/3, xa_air_l_rcc_attach/5, xa_air_l_rcc_arities/2, xa_air_l_rcc_apply/3, xa_air_l_rcc_union/2, xa_air_l_rcc_name_set/2, xa_air_l_rcc_union_loop/3, xa_air_l_rcc_of/2, xa_air_l_cw_any_retguard_p/2, xa_air_l_cw_apply/3, xa_air_l_sacc_rg_ok_p/1, xa_air_l_sacc_body_slot/3, xa_air_l_sacc_entry/3, xa_air_l_sacc_sigs/3, xa_air_l_sacc_apply/2, xa_air_l_bce_apply/2, xa_air_l_bce_defs/3, xa_air_l_bce_def/2, xa_air_l_bce_classes/2, xa_air_l_bce_link/3, xa_air_l_bce_group_of/2, xa_air_l_bce_drop_groups/4, xa_air_l_bce_group_idx/3, xa_air_l_bce_assoc/2, xa_air_l_bce_params/5, xa_air_l_scan_cmod/3, xa_air_l_cmod_pure_clo_p/2, xa_air_l_lower_mod_cmod_opts/3, xa_air_lower_mod_forms_opts/4, xa_air_lower_mod_forms/3, xa_air_lower_forms/2, xa_air_lower_str/2, xa_air_lower_to_text/2]).
 
 %% Test whether a string appears in a list of strings (used for reserved-name and capability-list checks).
 % -spec xa_air_l_cmod_in_str_list_p(string(), xa_air_l_str_list()) -> boolean().
@@ -4925,6 +4925,162 @@ xa_air_l_sacc_apply(Sd, Cmod) ->
         false -> [xa_air_l_sacc_sigs(al_nth(1, Sd), al_nth(0, Sd), Cmod), al_nth(1, Sd)]
     end.
 
+%% Attach the `-O2` inter-procedural length facts (`bcetbl`, see `xa-o2-bce-rel-merge`) to the parameters of each
+%% `def-` definition they hold for: `(range 0 MAX-FIXNUM)` on a parameter every call passes a non-negative fixnum,
+%% `(len-is K)` on one every call passes exactly `K` elements, and one `(len-class "cI")` per group of parameters
+%% every call passes equally long values. The facts reach the entry parameters and their `body_0` copies, and every
+%% self call (the back edge into either) is one of the calls the analysis checked, so they hold on every entry.
+xa_air_l_bce_apply(Sd, Cmod) ->
+    Bt = case al_truthy(xa_cmod_o2_p(Cmod)) of
+        true -> xa_lintbl_bce(xa_cmod_lintbl(Cmod));
+        false -> nil
+    end,
+    case (Bt =:= nil orelse Bt =:= []) of
+        true -> Sd;
+        false -> [al_nth(0, Sd), xa_air_l_bce_defs(al_nth(1, Sd), Bt, nil)]
+    end.
+
+%% Rebuild every definition record that has a `bcetbl` entry.
+xa_air_l_bce_defs(Defs, Bt, Acc) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            D = al_car(Defs),
+            Ent = case ((is_list(D) andalso D =/= []) andalso is_list(al_nth(0, D))) of
+                true -> xa_sb_get_val(al_nth(0, D), Bt);
+                false -> nil
+            end,
+            xa_air_l_bce_defs(
+                al_cdr(Defs),
+                Bt,
+                al_cons(case (is_list(Ent) andalso Ent =/= []) of
+                    true -> xa_air_l_bce_def(D, Ent);
+                    false -> D
+                end, Acc)
+            )
+    end.
+
+%% One definition record with its parameter specs (slot 1) extended by entry `(ge0s lelens eqls lenks)`.
+xa_air_l_bce_def(D, Ent) ->
+    Groups = xa_air_l_bce_classes(al_nth(2, Ent), nil),
+    [al_nth(0, D) | al_cons(xa_air_l_bce_params(al_nth(1, D), al_nth(0, Ent), al_nth(3, Ent), Groups, nil), al_cdr(al_cdr(D)))].
+
+%% Group the parameter names linked by equal-length pairs `prs` into disjoint, transitively closed classes.
+xa_air_l_bce_classes(Prs, Groups) ->
+    case (Prs =:= nil orelse Prs =:= []) of
+        true -> Groups;
+        false ->
+            xa_air_l_bce_classes(
+                al_cdr(Prs),
+                xa_air_l_bce_link(al_car(al_car(Prs)), al_cdr(al_car(Prs)), Groups)
+            )
+    end.
+
+%% Merge the classes of names `a` and `b`.
+xa_air_l_bce_link(A, B, Groups) ->
+    Ga = xa_air_l_bce_group_of(A, Groups),
+    Gb = xa_air_l_bce_group_of(B, Groups),
+    case ((not (Ga =:= nil orelse Ga =:= [])) andalso (Ga =:= Gb)) of
+        true -> Groups;
+        false ->
+            al_cons(xa_air_h2l_bce_union(
+    case (Ga =:= nil orelse Ga =:= []) of
+        true -> [A];
+        false -> Ga
+    end,
+    case (Gb =:= nil orelse Gb =:= []) of
+        true -> [B];
+        false -> Gb
+    end
+), xa_air_l_bce_drop_groups(Groups, Ga, Gb, nil))
+    end.
+
+%% The class containing `nm`, else nil.
+xa_air_l_bce_group_of(Nm, Groups) ->
+    case (Groups =:= nil orelse Groups =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_h2l_bce_mem_p(Nm, al_car(Groups))) of
+            true -> al_car(Groups);
+            false -> xa_air_l_bce_group_of(Nm, al_cdr(Groups))
+        end
+    end.
+
+%% `groups` without classes `ga` and `gb`.
+xa_air_l_bce_drop_groups(Groups, Ga, Gb, Acc) ->
+    case (Groups =:= nil orelse Groups =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case ((al_car(Groups) =:= Ga) orelse (al_car(Groups) =:= Gb)) of
+            true -> xa_air_l_bce_drop_groups(al_cdr(Groups), Ga, Gb, Acc);
+            false -> xa_air_l_bce_drop_groups(al_cdr(Groups), Ga, Gb, al_cons(al_car(Groups), Acc))
+        end
+    end.
+
+%% Index of the class containing `nm` in `groups`, else nil.
+xa_air_l_bce_group_idx(Nm, Groups, I) ->
+    case (Groups =:= nil orelse Groups =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_h2l_bce_mem_p(Nm, al_car(Groups))) of
+            true -> I;
+            false -> xa_air_l_bce_group_idx(Nm, al_cdr(Groups), al_wrap((I + 1)))
+        end
+    end.
+
+%% Value paired with name `nm` in an association list of `(name . value)` cells, else nil.
+xa_air_l_bce_assoc(Nm, Al) ->
+    case (Al =:= nil orelse Al =:= []) of
+        true -> nil;
+        false -> case (al_car(al_car(Al)) =:= Nm) of
+            true -> al_cdr(al_car(Al));
+            false -> xa_air_l_bce_assoc(Nm, al_cdr(Al))
+        end
+    end.
+
+%% Parameter specs `(name type facts)` with the facts of each name added.
+xa_air_l_bce_params(Ps, Ge0s, Lenks, Groups, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Ps),
+            Pn = case (is_list(P) andalso P =/= []) of
+                true -> xa_air_ident_str(al_nth(0, P));
+                false -> nil
+            end,
+            F0 = case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P)) andalso al_pairp(al_cdr(al_cdr(P)))) of
+                true -> al_nth(2, P);
+                false -> nil
+            end,
+            Lk = case is_list(Pn) of
+                true -> xa_air_l_bce_assoc(Pn, Lenks);
+                false -> nil
+            end,
+            Gi = case is_list(Pn) of
+                true -> xa_air_l_bce_group_idx(Pn, Groups, 0);
+                false -> nil
+            end,
+            F1 = case (is_list(Pn) andalso al_truthy(xa_air_h2l_bce_mem_p(Pn, Ge0s))) of
+                true -> al_cons(["range", 0, 1152921504606846975], F0);
+                false -> F0
+            end,
+            F2 = case is_number(Lk) of
+                true -> al_cons(["len-is", Lk], F1);
+                false -> F1
+            end,
+            F3 = case is_number(Gi) of
+                true -> al_cons(["len-class", ("c" ++ number_to_string(Gi))], F2);
+                false -> F2
+            end,
+            xa_air_l_bce_params(
+                al_cdr(Ps),
+                Ge0s,
+                Lenks,
+                Groups,
+                al_cons(case ((F3 =:= F0) orelse (not al_pairp(al_cdr(P)))) of
+                    true -> P;
+                    false -> [al_nth(0, P), al_nth(1, P), F3]
+                end, Acc)
+            )
+    end.
+
 %% Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 %% and resolve return arities.
 xa_air_l_scan_cmod(Cmod0, TopFn, ExtSigs) ->
@@ -4979,7 +5135,7 @@ xa_air_l_scan_cmod(Cmod0, TopFn, ExtSigs) ->
             end,
             case al_truthy(xa_air_err_p(Sr)) of
                 true -> Sr;
-                false -> xa_air_ok(xa_air_l_sacc_apply(xa_air_l_cw_apply(al_cdr(Sr), Cmod, Tfn), Cmod))
+                false -> xa_air_ok(xa_air_l_sacc_apply(xa_air_l_bce_apply(xa_air_l_cw_apply(al_cdr(Sr), Cmod, Tfn), Cmod), Cmod))
             end
     end.
 

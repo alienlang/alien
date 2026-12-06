@@ -144,7 +144,7 @@ func xaAirParseType(form any) any {
 	}
 }
 
-// Parses an S-expression refinement fact (fix, kind, tag, range, len-of, etc.) with domain validation.
+// Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, etc.) with domain validation.
 func xaAirParseFact(form any) any {
 	if symbolp(form) {
 		s := symbolToString(form)
@@ -190,6 +190,16 @@ func xaAirParseFact(form any) any {
 				return xaAirOk([]any{"len-of", vn})
 			} else {
 				return xaAirErr("air-parse: invalid len-of in fact")
+			}
+		} else if ((alEqual(hd, "len-is") || alEqual(hd, "len-class")) && alEqual(n, 2)) {
+			f := []any{
+				hd,
+				func() any { if alEqual(hd, "len-is") { return nth(1, form) }; return xaAirIdentStr(nth(1, form)) }(),
+			}
+			if alTruthy(xaAirFactValidP(f)) {
+				return xaAirOk(f)
+			} else {
+				return xaAirErr(alCat("air-parse: invalid ", alCat(hd, " in fact")))
 			}
 		} else {
 			return xaAirErr("air-parse: invalid fact form")
@@ -2063,7 +2073,7 @@ func xaAirFmtType(ty any) string {
 	}
 }
 
-// Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of) to canonical text.
+// Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of, len-is, len-class) to canonical text.
 func xaAirFmtFact(f any) string {
 	if stringp(f) {
 		return xaAirSymRepr(f)
@@ -2077,6 +2087,10 @@ func xaAirFmtFact(f any) string {
 			return xaCat5("(range ", numberToString(nth(1, f)), " ", numberToString(nth(2, f)), ")")
 		} else if alEqual(hd, "len-of") {
 			return alCat("(len-of ", alCat(xaAirSymRepr(nth(1, f)), ")"))
+		} else if alEqual(hd, "len-is") {
+			return alCat("(len-is ", alCat(numberToString(nth(1, f)), ")"))
+		} else if alEqual(hd, "len-class") {
+			return alCat("(len-class ", alCat(xaAirSymRepr(nth(1, f)), ")"))
 		} else {
 			return xaStdFormatSexp(f)
 		}

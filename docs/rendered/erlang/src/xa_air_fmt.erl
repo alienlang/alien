@@ -35,7 +35,7 @@ xa_air_parse_type(Form) ->
         end
     end.
 
-%% Parses an S-expression refinement fact (fix, kind, tag, range, len-of, etc.) with domain validation.
+%% Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, etc.) with domain validation.
 xa_air_parse_fact(Form) ->
     case is_atom(Form) of
         true -> S = symbol_to_string(Form),
@@ -76,7 +76,20 @@ xa_air_parse_fact(Form) ->
                                     true -> xa_air_ok(["len-of", Vn]);
                                     false -> xa_air_err("air-parse: invalid len-of in fact")
                                 end;
-                                false -> xa_air_err("air-parse: invalid fact form")
+                                false -> case (((Hd =:= "len-is") orelse (Hd =:= "len-class")) andalso (N =:= 2)) of
+                                    true -> F = [
+                                        Hd,
+                                        case (Hd =:= "len-is") of
+                                            true -> al_nth(1, Form);
+                                            false -> xa_air_ident_str(al_nth(1, Form))
+                                        end
+                                    ],
+                                    case al_truthy(xa_air_fact_valid_p(F)) of
+                                        true -> xa_air_ok(F);
+                                        false -> xa_air_err(("air-parse: invalid " ++ (Hd ++ " in fact")))
+                                    end;
+                                    false -> xa_air_err("air-parse: invalid fact form")
+                                end
                             end
                         end
                     end
@@ -1983,7 +1996,7 @@ xa_air_fmt_type(Ty) ->
         end
     end.
 
-%% Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of) to canonical text.
+%% Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of, len-is, len-class) to canonical text.
 % -spec xa_air_fmt_fact(any()) -> string().
 xa_air_fmt_fact(F) ->
     case is_list(F) of
@@ -1998,7 +2011,13 @@ xa_air_fmt_fact(F) ->
                         true -> xa_cat5("(range ", number_to_string(al_nth(1, F)), " ", number_to_string(al_nth(2, F)), ")");
                         false -> case (Hd =:= "len-of") of
                             true -> ("(len-of " ++ (xa_air_sym_repr(al_nth(1, F)) ++ ")"));
-                            false -> xa_std_format_sexp(F)
+                            false -> case (Hd =:= "len-is") of
+                                true -> ("(len-is " ++ (number_to_string(al_nth(1, F)) ++ ")"));
+                                false -> case (Hd =:= "len-class") of
+                                    true -> ("(len-class " ++ (xa_air_sym_repr(al_nth(1, F)) ++ ")"));
+                                    false -> xa_std_format_sexp(F)
+                                end
+                            end
                         end
                     end
                 end

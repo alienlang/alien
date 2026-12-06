@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 224 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4760,6 +4760,131 @@ func xaAirLSaccApply(sd any, cmod any) any {
 	}
 }
 
+// Attach the `-O2` inter-procedural length facts (`bcetbl`, see `xa-o2-bce-rel-merge`) to the parameters of each
+// `def-` definition they hold for: `(range 0 MAX-FIXNUM)` on a parameter every call passes a non-negative fixnum,
+// `(len-is K)` on one every call passes exactly `K` elements, and one `(len-class "cI")` per group of parameters
+// every call passes equally long values. The facts reach the entry parameters and their `body_0` copies, and every
+// self call (the back edge into either) is one of the calls the analysis checked, so they hold on every entry.
+func xaAirLBceApply(sd any, cmod any) any {
+	bt := func() any { if alTruthy(xaCmodO2P(cmod)) { return xaLintblBce(xaCmodLintbl(cmod)) }; return nil }()
+	if (bt == nil) {
+		return sd
+	} else {
+		return []any{nth(0, sd), xaAirLBceDefs(nth(1, sd), bt, nil)}
+	}
+}
+
+// Rebuild every definition record that has a `bcetbl` entry.
+func xaAirLBceDefs(defs any, bt any, acc any) any {
+	if (defs == nil) {
+		return reverse(acc)
+	} else {
+		d := alHead(defs)
+		ent := func() any { if (pairp(d) && stringp(nth(0, d))) { return xaSbGetVal(nth(0, d), bt) }; return nil }()
+		return xaAirLBceDefs(
+			alTail(defs),
+			bt,
+			alCons(func() any { if pairp(ent) { return xaAirLBceDef(d, ent) }; return d }(), acc),
+		)
+	}
+}
+
+// One definition record with its parameter specs (slot 1) extended by entry `(ge0s lelens eqls lenks)`.
+func xaAirLBceDef(d any, ent any) any {
+	groups := xaAirLBceClasses(nth(2, ent), nil)
+	return alCons(nth(0, d), alCons(xaAirLBceParams(nth(1, d), nth(0, ent), nth(3, ent), groups, nil), alTail(alTail(d))))
+}
+
+// Group the parameter names linked by equal-length pairs `prs` into disjoint, transitively closed classes.
+func xaAirLBceClasses(prs any, groups any) any {
+	if (prs == nil) {
+		return groups
+	} else {
+		return xaAirLBceClasses(alTail(prs), xaAirLBceLink(alHead(alHead(prs)), alTail(alHead(prs)), groups))
+	}
+}
+
+// Merge the classes of names `a` and `b`.
+func xaAirLBceLink(a any, b any, groups any) any {
+	ga := xaAirLBceGroupOf(a, groups)
+	gb := xaAirLBceGroupOf(b, groups)
+	if ((!(ga == nil)) && alEqual(ga, gb)) {
+		return groups
+	} else {
+		return alCons(xaAirH2lBceUnion(
+			func() any { if (ga == nil) { return []any{a} }; return ga }(),
+			func() any { if (gb == nil) { return []any{b} }; return gb }(),
+		), xaAirLBceDropGroups(groups, ga, gb, nil))
+	}
+}
+
+// The class containing `nm`, else nil.
+func xaAirLBceGroupOf(nm any, groups any) any {
+	if (groups == nil) {
+		return nil
+	} else if alTruthy(xaAirH2lBceMemP(nm, alHead(groups))) {
+		return alHead(groups)
+	} else {
+		return xaAirLBceGroupOf(nm, alTail(groups))
+	}
+}
+
+// `groups` without classes `ga` and `gb`.
+func xaAirLBceDropGroups(groups any, ga any, gb any, acc any) any {
+	if (groups == nil) {
+		return reverse(acc)
+	} else if (alEqual(alHead(groups), ga) || alEqual(alHead(groups), gb)) {
+		return xaAirLBceDropGroups(alTail(groups), ga, gb, acc)
+	} else {
+		return xaAirLBceDropGroups(alTail(groups), ga, gb, alCons(alHead(groups), acc))
+	}
+}
+
+// Index of the class containing `nm` in `groups`, else nil.
+func xaAirLBceGroupIdx(nm any, groups any, i any) any {
+	if (groups == nil) {
+		return nil
+	} else if alTruthy(xaAirH2lBceMemP(nm, alHead(groups))) {
+		return i
+	} else {
+		return xaAirLBceGroupIdx(nm, alTail(groups), alWrap((i + 1)))
+	}
+}
+
+// Value paired with name `nm` in an association list of `(name . value)` cells, else nil.
+func xaAirLBceAssoc(nm any, al any) any {
+	if (al == nil) {
+		return nil
+	} else if alEqual(alHead(alHead(al)), nm) {
+		return alTail(alHead(al))
+	} else {
+		return xaAirLBceAssoc(nm, alTail(al))
+	}
+}
+
+// Parameter specs `(name type facts)` with the facts of each name added.
+func xaAirLBceParams(ps any, ge0s any, lenks any, groups any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(ps)
+		pn := func() any { if pairp(p) { return xaAirIdentStr(nth(0, p)) }; return nil }()
+		f0 := func() any { if (pairp(p) && pairp(alTail(p)) && pairp(alTail(alTail(p)))) { return nth(2, p) }; return nil }()
+		lk := func() any { if stringp(pn) { return xaAirLBceAssoc(pn, lenks) }; return nil }()
+		gi := func() any { if stringp(pn) { return xaAirLBceGroupIdx(pn, groups, 0) }; return nil }()
+		f1 := func() any { if (stringp(pn) && alTruthy(xaAirH2lBceMemP(pn, ge0s))) { return alCons([]any{"range", 0, 1152921504606846975}, f0) }; return f0 }()
+		f2 := func() any { if numberp(lk) { return alCons([]any{"len-is", lk}, f1) }; return f1 }()
+		f3 := func() any { if numberp(gi) { return alCons([]any{"len-class", alCat("c", numberToString(gi))}, f2) }; return f2 }()
+		return xaAirLBceParams(
+			alTail(ps),
+			ge0s,
+			lenks,
+			groups,
+			alCons(func() any { if (alEq(f3, f0) || (!pairp(alTail(p)))) { return p }; return []any{nth(0, p), nth(1, p), f3} }(), acc),
+		)
+	}
+}
+
 // Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 // and resolve return arities.
 func xaAirLScanCmod(cmod0 any, topFn any, extSigs any) any {
@@ -4806,7 +4931,7 @@ func xaAirLScanCmod(cmod0 any, topFn any, extSigs any) any {
 		if alTruthy(xaAirErrP(sr)) {
 			return sr
 		} else {
-			return xaAirOk(xaAirLSaccApply(xaAirLCwApply(alTail(sr), cmod, tfn), cmod))
+			return xaAirOk(xaAirLSaccApply(xaAirLBceApply(xaAirLCwApply(alTail(sr), cmod, tfn), cmod), cmod))
 		}
 	}
 }

@@ -1,0 +1,36 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T14: `-O2` drops every inner-loop bounds check of a shared-length dot product in all six vector families.
+;; The public `(def (dot N) ...)` entry guard proves `len b == len a`; the `def-` loop helper imports that relation
+;; (`len-class`) and `i >= 0` (`range`) from its only call sites, so `i < len a` covers both `a[i]` and `b[i]`.
+;; A self-recursive generic loop with an explicit `i >= 0` test gets the same result from its own entry guard.
+(def- f64-loop ((a f64-vec) (b f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx< i (f64-vec-len a)) (f64-loop a b (fx+ i 1) (f64+ acc (f64* (f64-vec-ref a i) (f64-vec-ref b i)))) acc))
+(def (dot-f64 N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 (f64-loop a b 0 0.0))
+(def- i64-loop ((a i64-vec) (b i64-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len b)) acc (i64-loop a b (fx+ i 1) (fx+ acc (fx* (i64-vec-ref a i) (i64-vec-ref b i))))))
+(def (dot-i64 N) ((a (i64-vec N)) (b (i64-vec N))) -> i64 (i64-loop a b 0 0))
+(def- f32-loop ((a f32-vec) (b f32-vec) (i i64) (acc f64)) -> f64
+  (if (fx< i (len a)) (f32-loop a b (fx+ i 1) (f64+ acc (f64* (f32-vec-ref a i) (f32-vec-ref b i)))) acc))
+(def (dot-f32 N) ((a (f32-vec N)) (b (f32-vec N))) -> f64 (f32-loop a b 0 0.0))
+(def- i32-loop ((a i32-vec) (b i32-vec) (i i64) (acc i64)) -> i64
+  (if (fx< i (i32-vec-len a)) (i32-loop a b (fx+ i 1) (fx+ acc (fx* (i32-vec-ref a i) (i32-vec-ref b i)))) acc))
+(def (dot-i32 N) ((a (i32-vec N)) (b (i32-vec N))) -> i64 (i32-loop a b 0 0))
+(def- u8-loop ((a u8-vec) (b u8-vec) (i i64) (acc i64)) -> i64
+  (if (fx< i (u8-vec-len b)) (u8-loop a b (fx+ i 1) (fx+ acc (fx* (u8-vec-ref a i) (u8-vec-ref b i)))) acc))
+(def (dot-u8 N) ((a (u8-vec N)) (b (u8-vec N))) -> i64 (u8-loop a b 0 0))
+(def- vec-loop ((a (vec i64)) (b (vec i64)) (i i64) (acc i64)) -> i64
+  (if (fx< i (len a)) (vec-loop a b (fx+ i 1) (fx+ acc (fx* (vec-ref a i) (vec-ref b i)))) acc))
+(def (dot-vec N) ((a (vec i64 N)) (b (vec i64 N))) -> i64 (vec-loop a b 0 0))
+(def (dot-self N) ((a (f64-vec N)) (b (f64-vec N)) (i i64) (acc f64)) -> f64
+  (if (and (fx>= i 0) (fx< i (len a)))
+    (dot-self a b (fx+ i 1) (f64+ acc (f64* (f64-vec-ref a i) (f64-vec-ref b i))))
+    acc))
+(def main ()
+  (list (dot-f64 (f64-vec-from-list (list 1.0 2.0 3.0)) (f64-vec-from-list (list 4.0 5.0 6.0)))
+        (dot-i64 (i64-vec-from-list (list 1 2 3)) (i64-vec-from-list (list 4 5 6)))
+        (dot-f32 (f32-vec-from-list (list 1.5 2.0)) (f32-vec-from-list (list 2.0 4.0)))
+        (dot-i32 (i32-vec-from-list (list -1 2 3)) (i32-vec-from-list (list 4 5 -6)))
+        (dot-u8 (u8-vec-from-list (list 1 255 3)) (u8-vec-from-list (list 2 2 2)))
+        (dot-vec (vec 1 2 3 4) (vec 5 6 7 8))
+        (dot-self (f64-vec-from-list (list 1.0 2.0)) (f64-vec-from-list (list 3.0 4.0)) 0 0.0)
+        (dot-f64 (f64-vec-from-list nil) (f64-vec-from-list nil))))

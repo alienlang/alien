@@ -772,7 +772,7 @@
     ((not (null (xa-air-tc-slot-info slot))) 1)
     (t 0)))
 
-;; Validates an atomic or structured AIR refinement fact (fix, kind, tag, range, len-of, etc.).
+;; Validates an atomic or structured AIR refinement fact (fix, kind, tag, range, len-of, len-is, len-class, etc.).
 (def xa-air-fact-valid-p (f)
   (cond
     ((stringp f)
@@ -797,6 +797,10 @@
             (and (numberp lo) (numberp hi) (<= lo hi))))
          ((and (equal hd "len-of") (equal n 2))
           (and (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)))
+         ((and (equal hd "len-is") (equal n 2))
+          (let ((k (nth 1 f))) (and (numberp k) (null (f64p k)) (>= k 0) (<= k 1048576))))
+         ((and (equal hd "len-class") (equal n 2))
+          (and (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)))
          (t nil))))
     (t nil)))
 
@@ -805,6 +809,7 @@
   (cond
     ((not (xa-air-fact-valid-p f)) nil)
     ((stringp f) (or (equal f "fix") (equal f "nonzero")))
+    ((or (equal (car f) "len-is") (equal (car f) "len-class")) nil)
     (t t)))
 
 ;;; ============================================================================

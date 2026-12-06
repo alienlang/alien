@@ -345,10 +345,9 @@
               (let* ((filt (qstate-filt qs))
                      (in-res (or (null filt) (funcall filt nb)))
                      (ccap (i32-vec-len cids))
-                     (grow (fx>= clen ccap))
-                     (ncap (if grow (lim/grow-cap-clamped ccap (fx+ clen 1) (lim/i32-vec-limit)) ccap))
-                     ((cids1 !i32-vec) (if grow (lim/grow-i32-vec cids clen ncap 0) cids))
-                     ((cdists1 !f64-vec) (if grow (lim/grow-f64-vec cdists clen ncap 0.0) cdists)))
+                     (ncap (lim/grow-cap-clamped ccap (fx+ clen 1) (lim/i32-vec-limit)))
+                     ((cids1 !i32-vec) (if (fx>= clen ccap) (lim/grow-i32-vec cids clen ncap 0) cids))
+                     ((cdists1 !f64-vec) (if (fx>= clen ccap) (lim/grow-f64-vec cdists clen ncap 0.0) cdists)))
                 (q-cand-up qs base j deg nb nd in-res clen
                            vis1 cids1 cdists1 (fx+ clen 1) rids rdists rlen))))))))
 
