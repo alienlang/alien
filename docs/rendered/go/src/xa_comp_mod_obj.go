@@ -1045,7 +1045,7 @@ func xaObjA64JitSyms(usesJitP any, rtLblMap any, trampIr any, rtIrs any, rtData0
 
 // Compile AArch64 user/runtime IR and validate label/extern invariants, returning (code data bss-sz gdefs bss-lbls)
 // so `lmod`, `cmod`, `u-irs`, and `rt-irs` become unreachable before object assembly and serialization.
-func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any, nurseryBytes any) any {
+func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, minos any, exps any, exts any, tgtDesc any, nurseryBytes any) any {
 	appleP := xaTgtAppleP(tgtDesc)
 	bcloTbl := xaAirRtBcloTable()
 	bcloRefs0 := xaAirRtCollectBcloRefs(lmod, cmod0)
@@ -1138,10 +1138,10 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 		rtLblMap,
 		trampIr,
 		rtIrs,
-		xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, nil), rtDataPal),
+		xaAppendFast(xaBeA64RtDataForOptsTgt(bcloRefs, nil, tgtDesc, minos), rtDataPal),
 	)
 	rtSplit := xaRtBssSplit(
-		xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, jitSyms), rtDataPal),
+		xaAppendFast(xaBeA64RtDataForOptsTgt(bcloRefs, jitSyms, tgtDesc, minos), rtDataPal),
 		alSym("lbl"),
 		alSym("zeros"),
 	)
@@ -1185,6 +1185,7 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 			dataMap,
 			libP,
 			libPfx,
+			minos,
 			exps,
 			exts,
 			tgtDesc,
