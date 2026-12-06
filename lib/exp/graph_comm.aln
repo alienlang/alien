@@ -1,0 +1,552 @@
+;;; Packed sparse graph construction, community detection, triangles and cores.
+(module exp.graph_comm
+  (import result :as r)
+  (export GraphAnalyticsLimits graph-analytics-limits graph-default-limits
+    graphanalyticslimits-max-vertices graphanalyticslimits-max-arcs graphanalyticslimits-max-cells
+    AnalyticsGraph graph-build graph-validate graph-valid? graph-size graph-offsets graph-neighbors graph-weights graph-undirected? graph-simple?
+    graph-limits graph-strengths graph-modularity graph-louvain graph-leiden-refine
+    Community community-labels community-count community-modularity
+    Triangles triangles-total triangles-per-vertex graph-triangles
+    Clustering clustering-local clustering-transitivity graph-clustering graph-kcore)
+
+  ;; Policies bound vertex and arc storage, and separately bound dense workspaces.
+  (struct GraphAnalyticsLimits (max-vertices int) (max-arcs int) (max-cells int))
+
+  ;; Constructed only by checked builders and the private quotient builder.
+  (struct AnalyticsGraph (size int) (off i32-vec) (adj i32-vec) (weights f64-vec)
+    (undirected bool) (simple bool) (limits GraphAnalyticsLimits) (mates i32-vec))
+
+  ;; The final score is recomputed on the original graph, not the quotient.
+  (struct Community (labels i32-vec) (count int) (modularity f64))
+
+  ;; A triangle is counted once globally and once at each incident vertex.
+  (struct Triangles (total int) (per-vertex i64-vec))
+
+  ;; Local and global clustering use unweighted closed wedges.
+  (struct Clustering (local f64-vec) (transitivity f64))
+
+  ;; Tests the hard bounds on both constructed and deserialized limits.
+  (def- capacity? ((vertices int) (arcs int) (cells int)) -> bool
+    (and (fixnump vertices) (fixnump arcs) (fixnump cells)
+         (fx>= vertices 0) (fx< vertices 33554432) (fx>= arcs 0) (fx<= arcs 33554432)
+         (fx>= cells 0) (fx<= cells 33554432)))
+
+  ;; Narrows only after testing the dynamic representation and the packed lane domains.
+  (def- (narrow a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+
+  ;; Rejects a truncated or forged policy before reading its fields or allocating.
+  (def- (limits-ok? a) ((raw a)) -> bool
+    (and (graphanalyticslimits-p raw)
+         (let (((v (vec a)) (narrow raw)))
+           (and (fx= (len v) 4) (fixnump (at v 1)) (fixnump (at v 2)) (fixnump (at v 3))
+                (capacity? (narrow (at v 1)) (narrow (at v 2)) (narrow (at v 3)))))))
+
+  ;; Rejects wide integers and policies that cannot fit the runtime's packed-vector ceiling.
+  (def graph-analytics-limits ((vertices int) (arcs int) (cells int)) -> (r/Result GraphAnalyticsLimits str)
+    (if (capacity? vertices arcs cells)
+      (r/Ok (make-graphanalyticslimits vertices arcs cells))
+      (r/Err "graph: invalid allocation limits")))
+
+  ;; Defaults cover million-vertex sparse graphs without granting unbounded workspace.
+  (def graph-default-limits () -> GraphAnalyticsLimits
+    (make-graphanalyticslimits 1048576 8388608 16777216))
+
+  ;; Number of vertices in the immutable CSR.
+  (def graph-size ((g AnalyticsGraph)) -> int (analyticsgraph-size g))
+
+  ;; Row boundaries, including the final arc count.
+  (def graph-offsets ((g AnalyticsGraph)) -> i32-vec (analyticsgraph-off g))
+
+  ;; Destinations in input order within each row.
+  (def graph-neighbors ((g AnalyticsGraph)) -> i32-vec (analyticsgraph-adj g))
+
+  ;; An empty weight vector denotes unit weights.
+  (def graph-weights ((g AnalyticsGraph)) -> f64-vec (analyticsgraph-weights g))
+
+  ;; Undirected edges are stored as two arcs, including loops.
+  (def graph-undirected? ((g AnalyticsGraph)) -> bool (analyticsgraph-undirected g))
+
+  ;; Topological algorithms require no loops or repeated arcs.
+  (def graph-simple? ((g AnalyticsGraph)) -> bool (analyticsgraph-simple g))
+
+  ;; Carries the checked policy into downstream solvers.
+  (def graph-limits ((g AnalyticsGraph)) -> GraphAnalyticsLimits (analyticsgraph-limits g))
+
+  ;; Verifies endpoints and positive finite weights before allocating CSR.
+  (def- edges-ok? ((src i32-vec) (dst i32-vec) (w f64-vec) (n i64) (p i64) (m i64) (weighted bool)) -> bool
+    (if (fx= p m) t
+      (let ((u (i32-vec-ref src p)) (v (i32-vec-ref dst p)) (x (if weighted (f64-vec-ref w p) 1.0)))
+        (and (fx>= u 0) (fx< u n) (fx>= v 0) (fx< v n)
+             (f64< 1e-100 x) (f64< x 1e100)
+             (edges-ok? src dst w n (fx+ p 1) m weighted)))))
+
+  ;; Counts stored arcs per row.
+  (def- degrees ((src i32-vec) (dst i32-vec) (both bool) (p i64) (m i64) (d !i32-vec)) -> !i32-vec
+    (if (fx= p m) d
+      (let* ((u (i32-vec-ref src p)) (v (i32-vec-ref dst p))
+             ((d !i32-vec) (put d u (fx+ 1 (i32-vec-ref d u))))
+             ((d !i32-vec) (if both (put d v (fx+ 1 (i32-vec-ref d v))) d)))
+        (degrees src dst both (fx+ p 1) m d))))
+
+  ;; Replaces degree counts with exclusive CSR starts.
+  (def- starts ((d !i32-vec) (u i64) (n i64) (s i64)) -> !i32-vec
+    (if (fx= u n) (put d n s)
+      (let ((next (fx+ s (i32-vec-ref d u)))) (starts (put d u s) (fx+ u 1) n next))))
+
+  ;; Restores row boundaries after scattering advanced every cursor.
+  (def- restore ((d !i32-vec) (u i64)) -> !i32-vec
+    (if (fx= u 0) (put d 0 0) (restore (put d u (i32-vec-ref d (fx- u 1))) (fx- u 1))))
+
+  ;; Stable forward scatter builds outgoing CSR in one pass.
+  (def- scatter ((src i32-vec) (dst i32-vec) (w f64-vec) (has-w bool) (both bool) (p i64) (m i64)
+                  (d !i32-vec) (a !i32-vec) (ws !f64-vec) (mates !i32-vec)) -> (values i32-vec i32-vec f64-vec i32-vec)
+    (if (fx= p m) (let ((n (fx- (len d) 1))) (values (restore d n) a ws mates))
+      (let* ((u (i32-vec-ref src p)) (v (i32-vec-ref dst p)) (x (if has-w (f64-vec-ref w p) 1.0))
+             (i (i32-vec-ref d u))
+             ((d !i32-vec) (put d u (fx+ i 1))) ((a !i32-vec) (put a i v))
+             ((ws !f64-vec) (if has-w (put ws i x) ws)))
+        (if both
+          (let ((j (i32-vec-ref d v)))
+            (scatter src dst w has-w both (fx+ p 1) m (put d v (fx+ j 1)) (put a j u) (if has-w (put ws j x) ws) (put (put mates i j) j i)))
+          (scatter src dst w has-w both (fx+ p 1) m d a ws mates)))))
+
+  ;; Row stamps detect loops and duplicate destinations without sorting.
+  (def- check-simple ((off i32-vec) (a i32-vec) (n i64) (u i64) (p i64) (end i64) (seen !i32-vec)) -> bool
+    (cond ((fx= u n) t)
+          ((fx= p end) (check-simple off a n (fx+ u 1) end (i32-vec-ref off (fx+ u (if (fx= u (fx- n 1)) 1 2))) seen))
+          (t (let ((v (i32-vec-ref a p)))
+               (and (not (fx= v u)) (not (fx= (i32-vec-ref seen v) u))
+                    (check-simple off a n u (fx+ p 1) end (put seen v u)))))))
+
+  ;; Validates packed input and builds directed or undirected weighted or unweighted CSR.
+  (def (graph-build a) ((vertices int) (src i32-vec) (dst i32-vec) (w f64-vec) (both bool) (lim a))
+    -> (r/Result AnalyticsGraph str)
+    (if (limits-ok? lim) (build-checked vertices src dst w both (narrow lim)) (r/Err "graph: invalid allocation limits")))
+
+  ;; Bounds the CSR allocation using a policy that passed its structural and numeric checks.
+  (def- build-checked ((vertices int) (src i32-vec) (dst i32-vec) (w f64-vec) (both bool) (lim GraphAnalyticsLimits))
+    -> (r/Result AnalyticsGraph str)
+    (let* ((n (if (fixnump vertices) vertices -1)) (m (len src)) (weighted (fx> (len w) 0))
+           (arcs (fx* m (if both 2 1))))
+      (cond ((or (fx< n 0) (> n (graphanalyticslimits-max-vertices lim)) (> arcs (graphanalyticslimits-max-arcs lim)))
+             (r/Err "graph: vertex or arc limit exceeded"))
+            ((or (not (fx= m (len dst))) (and weighted (not (fx= (len w) m)))) (r/Err "graph: mismatched edge vectors"))
+            ((not (edges-ok? src dst w n 0 m weighted)) (r/Err "graph: invalid endpoint or weight"))
+            (t (let (((d !i32-vec) (starts (degrees src dst both 0 m (i32-vec-make (fx+ n 1) 0)) 0 n 0)))
+                 (bind ((d i32-vec) (a i32-vec) (ws f64-vec) (mates i32-vec))
+                   (scatter src dst w weighted both 0 m d (i32-vec-make arcs 0) (f64-vec-make (if weighted arcs 0) 0.0)
+                     (i32-vec-make (if both arcs 0) 0))
+                   (let ((simple (or (fx= n 0) (check-simple d a n 0 0 (i32-vec-ref d 1) (i32-vec-make n -1)))))
+                     (r/Ok (make-analyticsgraph n d a ws both simple lim mates)))))))))
+
+  ;; Validates all row boundaries before any arc dereferences a destination's row.
+  (def- offsets-ok? ((off i32-vec) (n i64) (m i64) (u i64) (prev i64)) -> bool
+    (if (fx> u n) (fx= prev m)
+      (let ((x (i32-vec-ref off u)))
+        (and (fx>= x prev) (fx<= x m) (offsets-ok? off n m (fx+ u 1) x)))))
+
+  ;; Every undirected arc carries its reciprocal slot, including the two incidences of a loop.
+  (def- reciprocal? ((off i32-vec) (adj i32-vec) (w f64-vec) (mates i32-vec) (u i64) (v i64) (p i64) (x f64)) -> bool
+    (let ((q (i32-vec-ref mates p)))
+      (and (fx>= q (i32-vec-ref off v)) (fx< q (i32-vec-ref off (fx+ v 1))) (not (fx= p q))
+           (fx= (i32-vec-ref adj q) u) (fx= (i32-vec-ref mates q) p) (f64= (weight w q) x))))
+
+  ;; Checks lane domains and the reciprocal witness in linear time and no scratch allocation.
+  (def- arcs-ok? ((off i32-vec) (a i32-vec) (w f64-vec) (mates i32-vec) (n i64) (u i64) (p i64) (end i64) (both bool)) -> bool
+    (cond ((fx< p end)
+           (let ((v (i32-vec-ref a p)) (x (weight w p)))
+             (and (fx>= v 0) (fx< v n) (f64< 1e-100 x) (f64< x 1e100)
+                  (or (not both) (reciprocal? off a w mates (fx- u 1) v p x))
+                  (arcs-ok? off a w mates n u (fx+ p 1) end both))))
+          ((fx= u n) t)
+          (t (arcs-ok? off a w mates n (fx+ u 1) end (i32-vec-ref off (fx+ u 1)) both))))
+
+  ;; A typed tag is not provenance: check arity, field types and the nested policy first.
+  (def- (graph-shape? a) ((raw a)) -> bool
+    (and (analyticsgraph-p raw)
+         (let (((v (vec a)) (narrow raw)))
+           (and (fx= (len v) 9) (fixnump (at v 1)) (i32-vecp (at v 2)) (i32-vecp (at v 3)) (f64-vecp (at v 4))
+                (or (eq (at v 5) t) (null (at v 5))) (or (eq (at v 6) t) (null (at v 6)))
+                (limits-ok? (at v 7)) (i32-vecp (at v 8))))))
+
+  ;; Checks every invariant needed for packed indexing on an already checked shape.
+  (def- csr-ok? ((g AnalyticsGraph)) -> bool
+    (let* ((lim (graph-limits g)) (n (graph-size g)) (off (graph-offsets g)) (a (graph-neighbors g))
+           (m (len a)) (w (graph-weights g)) (mates (analyticsgraph-mates g)) (both (graph-undirected? g)))
+      (and (fixnump n) (fx>= n 0) (<= n (graphanalyticslimits-max-vertices lim))
+           (<= m (graphanalyticslimits-max-arcs lim)) (fx= (len off) (fx+ n 1))
+           (or (fx= (len w) 0) (fx= (len w) m)) (fx= (len mates) (if both m 0))
+           (fx= (i32-vec-ref off 0) 0) (offsets-ok? off n m 1 0)
+           (arcs-ok? off a w mates n 0 0 0 both))))
+
+  ;; All solver entrypoints accept serialized inputs here, before a typed runtime guard can raise.
+  (def (graph-validate a) ((raw a)) -> (r/Result AnalyticsGraph str)
+    (if (graph-shape? raw)
+      (let (((g AnalyticsGraph) (narrow raw))) (if (csr-ok? g) (r/Ok g) (r/Err "graph: malformed CSR")))
+      (r/Err "graph: malformed CSR shape or limits")))
+
+  ;; Allows callers to test a graph without using its representation accessors.
+  (def (graph-valid? a) ((raw a)) -> bool
+    (and (graph-shape? raw) (csr-ok? (narrow raw))))
+
+  ;; Rechecks the simplicity claim only where the topology algorithms rely on it.
+  (def- simple-checked? ((g AnalyticsGraph)) -> bool
+    (and (graph-undirected? g) (graph-simple? g)
+         (let* ((off (graph-offsets g)) (n (fx- (len off) 1)))
+           (or (fx= n 0) (check-simple off (graph-neighbors g) n 0 0 (i32-vec-ref off 1) (i32-vec-make n -1))))))
+
+  ;; Reads a weight without constructing a materialized unit-weight vector.
+  (def- weight ((w f64-vec) (p i64)) -> f64
+    (if (fx= (len w) 0) 1.0 (f64-vec-ref w p)))
+
+  ;; Sums one row in its stored order.
+  (def- row-weight ((w f64-vec) (p i64) (end i64) (s f64)) -> f64
+    (if (fx= p end) s (row-weight w (fx+ p 1) end (f64+ s (f64-vec-ref w p)))))
+
+  ;; Builds out-strengths, using row lengths on unweighted graphs.
+  (def- strengths ((off i32-vec) (w f64-vec) (n i64) (u i64) (d !f64-vec)) -> f64-vec
+    (if (fx= u n) d
+      (let* ((lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1)))
+             (s (if (fx= (len w) 0) (f64 (fx- hi lo)) (row-weight w lo hi 0.0))))
+        (strengths off w n (fx+ u 1) (put d u s)))))
+
+  ;; Outgoing weighted degree, including both incidences of undirected loops.
+  (def- strengths-of ((g AnalyticsGraph)) -> f64-vec
+    (let ((off (graph-offsets g)))
+      (strengths off (graph-weights g) (fx- (len off) 1) 0 (f64-vec-make (fx- (len off) 1) 0.0))))
+
+  ;; Returns no lanes for an invalid serialized graph instead of indexing it.
+  (def (graph-strengths a) ((raw a)) -> f64-vec
+    (match (graph-validate raw) ((r/Ok g) (strengths-of g)) ((r/Err _) (f64-vec-make 0 0.0))))
+
+  ;; Sums in a fixed order on all architectures and core counts.
+  (def- sum-strengths ((d f64-vec) (u i64) (n i64) (s f64)) -> f64
+    (if (fx= u n) s (sum-strengths d (fx+ u 1) n (f64+ s (f64-vec-ref d u)))))
+
+  ;; Orders vertices by ascending degree and ID, so every forward list is short.
+  (def- forward? ((off i32-vec) (u i64) (v i64)) -> bool
+    (let ((du (fx- (i32-vec-ref off (fx+ u 1)) (i32-vec-ref off u)))
+          (dv (fx- (i32-vec-ref off (fx+ v 1)) (i32-vec-ref off v))))
+      (or (fx< du dv) (and (fx= du dv) (fx< u v)))))
+
+  ;; Compresses the degree-oriented half of the undirected adjacency.
+  (def- orient ((off i32-vec) (adj i32-vec) (n i64) (u i64) (p i64) (q i64) (d !i32-vec) (a !i32-vec))
+    -> (values i32-vec i32-vec)
+    (cond ((fx= u n) (values (put d n q) a))
+          ((fx= p (i32-vec-ref off (fx+ u 1))) (orient off adj n (fx+ u 1) p q (put d (fx+ u 1) q) a))
+          (t (let ((v (i32-vec-ref adj p)))
+               (if (forward? off u v) (orient off adj n u (fx+ p 1) (fx+ q 1) d (put a q v))
+                 (orient off adj n u (fx+ p 1) q d a))))))
+
+  ;; Marks the forward neighbors of one source using a row stamp.
+  (def- mark-neighbors ((a i32-vec) (u i64) (p i64) (end i64) (seen !i32-vec)) -> !i32-vec
+    (if (fx= p end) seen (mark-neighbors a u (fx+ p 1) end (put seen (i32-vec-ref a p) u))))
+
+  ;; Adds one incidence to a packed 64-bit counter.
+  (def- increment ((cnt !i64-vec) (v i64)) -> !i64-vec
+    (put cnt v (fx+ 1 (i64-vec-ref cnt v))))
+
+  ;; Intersects forward out-lists against a stamped row, counting each triangle once.
+  (def- triangle-rows ((off i32-vec) (a i32-vec) (n i64) (u i64) (j i64) (end i64)
+                       (v i64) (p i64) (stop i64) (seen !i32-vec) (cnt !i64-vec)) -> i64-vec
+    (cond
+      ((fx< p stop)
+       (let* ((w (i32-vec-ref a p))
+              ((cnt !i64-vec) (if (fx= (fx- u 1) (i32-vec-ref seen w)) (increment (increment (increment cnt (fx- u 1)) v) w) cnt)))
+         (triangle-rows off a n u j end v (fx+ p 1) stop seen cnt)))
+      ((fx< j end)
+       (let ((v (i32-vec-ref a j)))
+         (triangle-rows off a n u (fx+ j 1) end v (i32-vec-ref off v) (i32-vec-ref off (fx+ v 1)) seen cnt)))
+      ((fx= u n) cnt)
+      (t (let ((lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1))))
+           (triangle-rows off a n (fx+ u 1) lo hi 0 0 0 (mark-neighbors a u lo hi seen) cnt)))))
+
+  ;; Sums triangle incidences exactly before dividing by three.
+  (def- sum-counts ((a i64-vec) (u i64) (n i64) (s i64)) -> i64
+    (if (fx= u n) s (sum-counts a (fx+ u 1) n (fx+ s (i64-vec-ref a u)))))
+
+  ;; Triangle counts use topology only and require a simple undirected graph.
+  (def (graph-triangles a) ((raw a)) -> (r/Result Triangles str)
+    (match (graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (triangles-checked g))))
+
+  ;; Runs on the validated packed representation without checking it again.
+  (def- triangles-checked ((g AnalyticsGraph)) -> (r/Result Triangles str)
+    (if (not (simple-checked? g)) (r/Err "graph: triangles require a simple undirected graph")
+      (let* ((off (graph-offsets g)) (a (graph-neighbors g)) (n (fx- (len off) 1)))
+        (bind ((fo i32-vec) (fa i32-vec)) (orient off a n 0 0 0 (i32-vec-make (len off) 0) (i32-vec-make (fxshr (len a) 1) 0))
+          (let ((cnt (triangle-rows fo fa n 0 0 0 0 0 0 (i32-vec-make n -1) (i64-vec-make n 0))))
+            (r/Ok (make-triangles (fx/ (sum-counts cnt 0 n 0) 3) cnt)))))))
+
+  ;; Computes local coefficients and the exact wedge denominator for transitivity.
+  (def- cluster-rows ((off i32-vec) (cnt i64-vec) (n i64) (u i64) (wedges i64) (a !f64-vec)) -> (values f64-vec i64)
+    (if (fx= u n) (values a wedges)
+      (let* ((d (fx- (i32-vec-ref off (fx+ u 1)) (i32-vec-ref off u))) (w (fxshr (fx* d (fx- d 1)) 1)))
+        (cluster-rows off cnt n (fx+ u 1) (fx+ wedges w)
+          (put a u (if (fx= w 0) 0.0 (f64/ (f64 (i64-vec-ref cnt u)) (f64 w))))))))
+
+  ;; Returns the local coefficients and global transitivity, with zero for no wedges.
+  (def (graph-clustering a) ((raw a)) -> (r/Result Clustering str)
+    (match (graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (clustering-checked g))))
+
+  ;; Runs on the validated packed representation without checking it again.
+  (def- clustering-checked ((g AnalyticsGraph)) -> (r/Result Clustering str)
+    (match (triangles-checked g)
+      ((r/Err e) (r/Err e))
+      ((r/Ok tri)
+       (let* ((off (graph-offsets g)) (n (fx- (len off) 1)))
+         (bind ((a f64-vec) (w i64)) (cluster-rows off (triangles-per-vertex tri) n 0 0 (f64-vec-make n 0.0))
+           (r/Ok (make-clustering a (if (fx= w 0) 0.0 (f64/ (f64 (* 3 (triangles-total tri))) (f64 w))))))))))
+
+  ;; Histograms degrees to initialize the degree bins without comparisons.
+  (def- core-hist ((off i32-vec) (adj i32-vec) (n i64) (u i64) (bin !i32-vec) (deg !i32-vec)) -> i32-vec
+    (if (fx= u n) (core-order off adj n 0 (starts bin 0 n 0) deg (i32-vec-make n 0) (i32-vec-make n 0))
+      (let ((d (fx- (i32-vec-ref off (fx+ u 1)) (i32-vec-ref off u))))
+        (core-hist off adj n (fx+ u 1) (put bin d (fx+ (i32-vec-ref bin d) 1)) (put deg u d)))))
+
+  ;; Places each vertex into its degree bin and records its inverse position.
+  (def- core-order ((off i32-vec) (adj i32-vec) (n i64) (u i64) (bin !i32-vec) (deg !i32-vec)
+                   (pos !i32-vec) (vert !i32-vec)) -> i32-vec
+    (if (fx= u n) (peel off adj n 0 0 0 0 (restore bin n) pos vert deg)
+      (let* ((d (i32-vec-ref deg u)) (p (i32-vec-ref bin d)))
+        (core-order off adj n (fx+ u 1) (put bin d (fx+ p 1)) deg (put pos u p) (put vert p u)))))
+
+  ;; Sweeps in nondecreasing core bound, swapping neighbors to the front of their old bin.
+  (def- peel ((off i32-vec) (adj i32-vec) (n i64) (i i64) (du i64) (p i64) (end i64)
+              (bin !i32-vec) (pos !i32-vec) (vert !i32-vec) (deg !i32-vec)) -> i32-vec
+    (cond
+      ((fx= p end)
+       (if (fx= i n) deg
+         (let ((u (i32-vec-ref vert i)))
+           (peel off adj n (fx+ i 1) (i32-vec-ref deg u) (i32-vec-ref off u) (i32-vec-ref off (fx+ u 1)) bin pos vert deg))))
+      (t (let* ((v (i32-vec-ref adj p)) (d (i32-vec-ref deg v)))
+           (if (fx<= d du) (peel off adj n i du (fx+ p 1) end bin pos vert deg)
+             (let* ((j (i32-vec-ref pos v)) (s (i32-vec-ref bin d)) (w (i32-vec-ref vert s))
+                    ((vert !i32-vec) (if (fx= j s) vert (put (put vert j w) s v)))
+                    ((pos !i32-vec) (if (fx= j s) pos (put (put pos w j) v s))))
+               (peel off adj n i du (fx+ p 1) end (put bin d (fx+ s 1)) pos vert (put deg v (fx- d 1)))))))))
+
+  ;; Computes exact Batagelj-Zaversnik core numbers for simple undirected graphs.
+  (def (graph-kcore a) ((raw a)) -> (r/Result i32-vec str)
+    (match (graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (kcore-checked g))))
+
+  ;; Runs on the validated packed representation without checking it again.
+  (def- kcore-checked ((g AnalyticsGraph)) -> (r/Result i32-vec str)
+    (if (not (simple-checked? g)) (r/Err "graph: cores require a simple undirected graph")
+      (let* ((off (graph-offsets g)) (n (fx- (len off) 1)))
+        (r/Ok (core-hist off (graph-neighbors g) n 0 (i32-vec-make (fx+ n 1) 0) (i32-vec-make n 0))))))
+
+  ;; Arbitrary sparse community IDs in [0,n) are accepted for certification and refinement.
+  (def- labels-ok? ((a i32-vec) (u i64) (n i64)) -> bool
+    (or (fx= u n) (let ((c (i32-vec-ref a u))) (and (fx>= c 0) (fx< c n) (labels-ok? a (fx+ u 1) n)))))
+
+  ;; Creates singleton labels for optimization and quotient membership.
+  (def- ids ((a !i32-vec) (u i64) (n i64)) -> !i32-vec
+    (if (fx= u n) a (ids (put a u u) (fx+ u 1) n)))
+
+  ;; Adds each vertex's normalized strength to its community volume.
+  (def- volumes ((d f64-vec) (labels i32-vec) (u i64) (n i64) (total f64) (a !f64-vec)) -> !f64-vec
+    (if (fx= u n) a
+      (let* ((c (i32-vec-ref labels u)) (x (f64/ (f64-vec-ref d u) total)))
+        (volumes d labels (fx+ u 1) n total (put a c (f64+ (f64-vec-ref a c) x))))))
+
+  ;; Accumulates the weight of arcs whose endpoints have the same label.
+  (def- internal-arcs ((off i32-vec) (adj i32-vec) (w f64-vec) (labels i32-vec) (u i64) (n i64) (p i64) (s f64)) -> f64
+    (cond ((fx= u n) s)
+          ((fx= p (i32-vec-ref off (fx+ u 1))) (internal-arcs off adj w labels (fx+ u 1) n p s))
+          (t (let ((v (i32-vec-ref adj p)))
+               (internal-arcs off adj w labels u n (fx+ p 1)
+                 (if (fx= (i32-vec-ref labels u) (i32-vec-ref labels v)) (f64+ s (weight w p)) s))))))
+
+  ;; The null model subtracts the sum of squared normalized community volumes.
+  (def- squares ((a f64-vec) (i i64) (n i64) (s f64)) -> f64
+    (if (fx= i n) s
+      (let ((x (f64-vec-ref a i))) (squares a (fx+ i 1) n (f64+ s (f64* x x))))))
+
+  ;; Recomputes Newman-Girvan modularity over the original arc sequence.
+  (def (graph-modularity a) ((raw a) (labels i32-vec)) -> (r/Result f64 str)
+    (match (graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (modularity-checked g labels))))
+
+  ;; Scores an already checked graph, including private quotient inputs.
+  (def- modularity-checked ((g AnalyticsGraph) (labels i32-vec)) -> (r/Result f64 str)
+    (let* ((off (graph-offsets g)) (n (fx- (len off) 1)))
+      (cond ((not (graph-undirected? g)) (r/Err "graph: modularity requires an undirected graph"))
+            ((not (and (fx= n (len labels)) (labels-ok? labels 0 n))) (r/Err "graph: invalid community labels"))
+            ((fx= 0 (len (graph-neighbors g))) (r/Ok 0.0))
+            (t (let* ((d (strengths-of g)) (total (sum-strengths d 0 n 0.0))
+                      (a (volumes d labels 0 n total (f64-vec-make n 0.0)))
+                      (internal (internal-arcs off (graph-neighbors g) (graph-weights g) labels 0 n 0 0.0)))
+                 (r/Ok (f64- (f64/ internal total) (squares a 0 n 0.0))))))))
+
+  ;; Splits disconnected label groups with a reusable FIFO, assigning labels in vertex order.
+  (def- connect-loop ((off i32-vec) (a i32-vec) (old i32-vec) (scan i64) (n i64) (id i64)
+                      (c i64) (head i64) (tail i64) (p i64) (end i64) (out !i32-vec) (queue !i32-vec))
+    -> (values i32-vec i64)
+    (cond
+      ((fx< p end)
+       (let ((v (i32-vec-ref a p)))
+         (if (and (fx= c (i32-vec-ref old v)) (fx< (i32-vec-ref out v) 0))
+           (connect-loop off a old scan n id c head (fx+ tail 1) (fx+ p 1) end (put out v (fx- id 1)) (put queue tail v))
+           (connect-loop off a old scan n id c head tail (fx+ p 1) end out queue))))
+      ((fx< head tail)
+       (let ((u (i32-vec-ref queue head)))
+         (connect-loop off a old scan n id c (fx+ head 1) tail (i32-vec-ref off u) (i32-vec-ref off (fx+ u 1)) out queue)))
+      ((fx= scan n) (values out id))
+      ((fx>= (i32-vec-ref out scan) 0) (connect-loop off a old (fx+ scan 1) n id 0 0 0 0 0 out queue))
+      (t (connect-loop off a old (fx+ scan 1) n (fx+ id 1) (i32-vec-ref old scan) 0 1 0 0
+           (put out scan id) (put queue 0 scan)))))
+
+  ;; Starts the connected refinement with no visited vertices or pending work.
+  (def- connect ((off i32-vec) (a i32-vec) (old i32-vec) (n i64)) -> (values i32-vec i64)
+    (connect-loop off a old 0 n 0 0 0 0 0 0 (i32-vec-make n -1) (i32-vec-make n 0)))
+
+  ;; Compacts arbitrary IDs without splitting groups, in first-vertex order.
+  (def- compact ((old i32-vec) (u i64) (n i64) (id i64) (out !i32-vec) (seen !i32-vec)) -> (values i32-vec i64)
+    (if (fx= u n) (values out id)
+      (let* ((c (i32-vec-ref old u)) (x (i32-vec-ref seen c)))
+        (if (fx< x 0) (compact old (fx+ u 1) n (fx+ id 1) (put out u id) (put seen c id))
+          (compact old (fx+ u 1) n id (put out u x) seen)))))
+
+  ;; Certifies a partition using the original graph rather than optimization gains.
+  (def- certified ((g AnalyticsGraph) (labels i32-vec) (k i64)) -> (r/Result Community str)
+    (match (modularity-checked g labels)
+      ((r/Ok q) (r/Ok (make-community labels k q)))
+      ((r/Err e) (r/Err e))))
+
+  ;; Leiden-style connectivity refinement only; this does not implement full Leiden optimization.
+  (def (graph-leiden-refine a) ((raw a) (labels i32-vec)) -> (r/Result Community str)
+    (match (graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (refine-checked g labels))))
+
+  ;; Runs on the validated packed representation without checking it again.
+  (def- refine-checked ((g AnalyticsGraph) (labels i32-vec)) -> (r/Result Community str)
+    (let ((n (fx- (len (graph-offsets g)) 1)))
+      (if (and (graph-undirected? g) (fx= n (len labels)) (labels-ok? labels 0 n))
+        (bind ((a i32-vec) (k i64))
+          (connect (graph-offsets g) (graph-neighbors g) labels n)
+          (certified g a k))
+        (r/Err "graph: refinement requires valid labels and an undirected graph"))))
+
+  ;; Applies one selected move and resumes the same sweep.
+  (def- apply-move ((g AnalyticsGraph) (d f64-vec) (total f64) (u i64) (n i64) (sweeps i64) (moved bool)
+                    (own i64) (best i64) (out f64) (du f64) (labels !i32-vec) (vol !f64-vec) (tmp !f64-vec)) -> i32-vec
+    (if (fx= best own) (move-sweeps g d total (fx+ u 1) n sweeps moved labels vol tmp)
+      (let (((vol !f64-vec) (put vol own out)))
+        (move-sweeps g d total (fx+ u 1) n sweeps t (put labels u best) (put vol best (f64+ (f64-vec-ref vol best) du)) tmp))))
+
+  ;; Finds the best strict increase, resetting row-local scratch as candidates are evaluated.
+  (def- choose ((g AnalyticsGraph) (d f64-vec) (total f64) (u i64) (n i64) (sweeps i64) (moved bool)
+                (own i64) (out f64) (du f64) (p i64) (end i64) (best i64) (score f64)
+                (labels !i32-vec) (vol !f64-vec) (tmp !f64-vec)) -> i32-vec
+    (if (fx= p end) (apply-move g d total u n sweeps moved own best out du labels vol tmp)
+      (let* ((v (i32-vec-ref (graph-neighbors g) p)) (c (i32-vec-ref labels v)) (seen (f64-vec-ref tmp c)))
+        (if (or (fx= v u) (fx= c own) (f64= seen 0.0))
+          (choose g d total u n sweeps moved own out du (fx+ p 1) end best score labels vol tmp)
+          (let* ((s (f64- (f64/ seen total) (f64* du (f64-vec-ref vol c))))
+                 (improves (f64> s (f64+ score 1e-15))))
+            (choose g d total u n sweeps moved own out du (fx+ p 1) end (if improves c best) (if improves s score)
+              labels vol (put tmp c 0.0)))))))
+
+  ;; Collects weights from a vertex to incident communities, omitting its loop arcs.
+  (def- incident ((g AnalyticsGraph) (d f64-vec) (total f64) (u i64) (n i64) (sweeps i64) (moved bool)
+                  (start i64) (p i64) (end i64) (labels !i32-vec) (vol !f64-vec) (tmp !f64-vec)) -> i32-vec
+    (if (fx= p end)
+      (let* ((du (f64/ (f64-vec-ref d u) total)) (own (i32-vec-ref labels u))
+             (out (f64- (f64-vec-ref vol own) du))
+             (base (f64- (f64/ (f64-vec-ref tmp own) total) (f64* du out))))
+        (choose g d total u n sweeps moved own out du start end own base labels vol (put tmp own 0.0)))
+      (let* ((v (i32-vec-ref (graph-neighbors g) p)) (c (i32-vec-ref labels v))
+             ((tmp !f64-vec) (if (fx= u v) tmp (put tmp c (f64+ (f64-vec-ref tmp c) (weight (graph-weights g) p))))))
+        (incident g d total u n sweeps moved start (fx+ p 1) end labels vol tmp))))
+
+  ;; Visits nodes in ID order, reusing the workspaces across sweeps.
+  (def- move-sweeps ((g AnalyticsGraph) (d f64-vec) (total f64) (u i64) (n i64) (sweeps i64) (moved bool)
+                     (labels !i32-vec) (vol !f64-vec) (tmp !f64-vec)) -> i32-vec
+    (if (fx= u n)
+      (if (and moved (fx> sweeps 1)) (move-sweeps g d total 0 n (fx- sweeps 1) nil labels vol tmp) labels)
+      (let* ((off (graph-offsets g)) (p (i32-vec-ref off u)) (end (i32-vec-ref off (fx+ u 1))))
+        (if (fx= p end) (move-sweeps g d total (fx+ u 1) n sweeps moved labels vol tmp)
+          (incident g d total u n sweeps moved p p end labels vol tmp)))))
+
+  ;; Initial singleton volumes can be filled independently, retaining unique membership labels.
+  (def- seed-vol ((d f64-vec) (u i64) (n i64) (total f64) (out !f64-vec)) -> !f64-vec
+    (if (fx= u n) out (seed-vol d (fx+ u 1) n total (put out u (f64/ (f64-vec-ref d u) total)))))
+
+  ;; Builds a linked membership list per community, in ascending vertex order.
+  (def- members ((labels i32-vec) (u i64) (heads !i32-vec) (next !i32-vec)) -> (values i32-vec i32-vec)
+    (if (fx< u 0) (values heads next)
+      (let* ((c (i32-vec-ref labels u)) (h (i32-vec-ref heads c)))
+        (members labels (fx- u 1) (put heads c u) (put next u h)))))
+
+  ;; Aggregates parallel community arcs using the output index as a per-row stamp.
+  (def- aggregate ((g AnalyticsGraph) (labels i32-vec) (heads i32-vec) (next i32-vec) (k i64) (c i64)
+                   (u i64) (p i64) (end i64) (q i64) (start i64) (off !i32-vec)
+                   (a !i32-vec) (w !f64-vec) (idx !i32-vec)) -> (values i32-vec i32-vec f64-vec i64)
+    (cond
+      ((fx= c k) (values (put off k q) a w q))
+      ((fx< u 0)
+       (let* ((c1 (fx+ c 1)) (v (i32-vec-ref heads c1)) (d (graph-offsets g)))
+         (aggregate g labels heads next k c1 v (if (fx< v 0) 0 (i32-vec-ref d v))
+           (if (fx< v 0) 0 (i32-vec-ref d (fx+ v 1))) q q (put off c1 q) a w idx)))
+      ((fx= p end)
+       (let* ((v (i32-vec-ref next u)) (d (graph-offsets g)))
+         (aggregate g labels heads next k c v (if (fx< v 0) 0 (i32-vec-ref d v))
+           (if (fx< v 0) 0 (i32-vec-ref d (fx+ v 1))) q start off a w idx)))
+      (t (let* ((j (i32-vec-ref labels (i32-vec-ref (graph-neighbors g) p)))
+                (i (i32-vec-ref idx j)) (x (weight (graph-weights g) p)))
+           (if (fx>= i start)
+             (aggregate g labels heads next k c u (fx+ p 1) end q start off a (put w i (f64+ (f64-vec-ref w i) x)) idx)
+             (aggregate g labels heads next k c u (fx+ p 1) end (fx+ q 1) start off (put a q j) (put w q x) (put idx j q)))))))
+
+  ;; Trims the quotient to its aggregated arc count.
+  (def- trim-arcs ((a i32-vec) (w f64-vec) (u i64) (n i64) (aa !i32-vec) (ww !f64-vec)) -> (values i32-vec f64-vec)
+    (if (fx= u n) (values aa ww)
+      (trim-arcs a w (fx+ u 1) n (put aa u (i32-vec-ref a u)) (put ww u (f64-vec-ref w u)))))
+
+  ;; Builds a smaller weighted CSR including internal arcs as supervertex loops.
+  (def- quotient ((g AnalyticsGraph) (labels i32-vec) (k i64)) -> AnalyticsGraph
+    (let* ((n (len labels)) (m (len (graph-neighbors g))))
+      (bind ((heads i32-vec) (next i32-vec)) (members labels (fx- n 1) (i32-vec-make (fx+ k 1) -1) (i32-vec-make n -1))
+        (let ((u (i32-vec-ref heads 0)) (d (graph-offsets g)))
+          (bind ((off i32-vec) (a i32-vec) (w f64-vec) (cnt i64))
+            (aggregate g labels heads next k 0 u (i32-vec-ref d u) (i32-vec-ref d (fx+ u 1)) 0 0
+              (i32-vec-make (fx+ k 1) 0) (i32-vec-make m 0) (f64-vec-make m 0.0) (i32-vec-make k -1))
+            (bind ((aa i32-vec) (ww f64-vec)) (trim-arcs a w 0 cnt (i32-vec-make cnt 0) (f64-vec-make cnt 0.0))
+              (make-analyticsgraph k off aa ww t nil (graph-limits g) (i32-vec-make 0 0))))))))
+
+  ;; Composes original-vertex labels with the new supervertex mapping.
+  (def- compose ((old i32-vec) (small i32-vec) (u i64) (n i64) (out !i32-vec)) -> i32-vec
+    (if (fx= u n) out
+      (compose old small (fx+ u 1) n (put out u (i32-vec-ref small (i32-vec-ref old u))))))
+
+  ;; Alternates local moves and contraction, accepting levels against the original graph's score.
+  (def- levels ((root AnalyticsGraph) (g AnalyticsGraph) (prev Community) (remaining i64) (sweeps i64) (refine bool))
+    -> (r/Result Community str)
+    (if (or (fx= remaining 0) (fx= 0 (len (graph-neighbors g)))) (r/Ok prev)
+      (let* ((n (fx- (len (graph-offsets g)) 1)) (d (strengths-of g)) (total (sum-strengths d 0 n 0.0))
+             ((l !i32-vec) (ids (i32-vec-make n 0) 0 n))
+             ((vol !f64-vec) (seed-vol d 0 n total (f64-vec-make n 0.0)))
+             (labels (move-sweeps g d total 0 n sweeps nil l vol (f64-vec-make n 0.0))))
+        (bind ((a i32-vec) (k i64))
+          (if refine (connect (graph-offsets g) (graph-neighbors g) labels n)
+            (compact labels 0 n 0 (i32-vec-make n 0) (i32-vec-make n -1)))
+          (let* ((old (community-labels prev)) (all (compose old a 0 (len old) (i32-vec-make (len old) 0))))
+            (match (certified root all k)
+              ((r/Err e) (r/Err e))
+              ((r/Ok cur)
+               (cond ((f64< (community-modularity cur) (community-modularity prev)) (r/Ok prev))
+                     ((or (fx>= k n) (fx<= k 1) (fx= remaining 1)) (r/Ok cur))
+                     (t (levels root (quotient g a k) cur (fx- remaining 1) sweeps refine))))))))))
+
+  ;; Runs bounded deterministic Louvain and returns the independently certified partition.
+  (def (graph-louvain a) ((raw a) (max-levels int) (max-sweeps int) (refine bool)) -> (r/Result Community str)
+    (match (graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (louvain-checked g max-levels max-sweeps refine))))
+
+  ;; Runs on the validated packed representation without checking it again.
+  (def- louvain-checked ((g AnalyticsGraph) (max-levels int) (max-sweeps int) (refine bool)) -> (r/Result Community str)
+    (let ((nl (if (fixnump max-levels) max-levels 0)) (ns (if (fixnump max-sweeps) max-sweeps 0)))
+      (if (not (and (graph-undirected? g) (fx>= nl 1) (fx<= nl 64) (fx>= ns 1) (fx<= ns 1024)))
+        (r/Err "graph: Louvain requires an undirected graph and bounded positive iteration counts")
+        (let* ((n (fx- (len (graph-offsets g)) 1)) (labels (ids (i32-vec-make n 0) 0 n)))
+          (match (certified g labels n)
+            ((r/Err e) (r/Err e))
+            ((r/Ok initial) (levels g g initial nl ns refine)))))))
+)
