@@ -231,7 +231,7 @@
 
 (def btn ((k i64) (bg i64) (fg i64) (lbl str) (hid i64))
   (v-node 5 k (vec (make-prop 1 bg) (make-prop 2 fg) (make-prop 3 208) (make-prop 4 700)
-                   (make-prop 5 160) (make-prop 100 lbl))
+                   (make-prop 5 160) (make-prop 27 200) (make-prop 28 3) (make-prop 100 lbl))
           (vec (make-bind 2 hid)) nil
           (make-style -1 480 0 536870911 0 536870911 64 96 64 96 0 0 1 -1 1 1 255) nil))
 
@@ -249,7 +249,7 @@
 
 (def sm-btn ((k i64) (bg i64) (fg i64) (lbl str) (hid i64))
   (v-node 5 k (vec (make-prop 1 bg) (make-prop 2 fg) (make-prop 3 176) (make-prop 4 700)
-                   (make-prop 5 144) (make-prop 100 lbl))
+                   (make-prop 5 144) (make-prop 27 200) (make-prop 28 3) (make-prop 100 lbl))
           (vec (make-bind 2 hid)) nil
           (make-style -1 448 0 536870911 0 536870911 48 64 48 64 0 0 1 -1 1 1 255) nil))
 
@@ -274,7 +274,7 @@
             (if (< w 0) "All" (w-name w)) (+ w 4))))
 
 (def nav-tab ((k i64) (nm str) (act bool) (fg i64) (hid i64))
-  (v-node 7 k (vec (make-prop 2 fg) (make-prop 102 nm)
+  (v-node 7 k (vec (make-prop 2 fg) (make-prop 27 200) (make-prop 28 3) (make-prop 102 nm)
                    (make-prop 104 (if act "chrome:tab_active" "")))
     (vec (make-bind 2 hid)) nil (rs 448 80) nil))
 
@@ -340,9 +340,11 @@
                     (str-cat "\",\"likes\":\"" (str-cat (int->str (likes-of (State-lk s) pid))
                       (str-cat "\",\"bookmarked\":\"" (str-cat (int->str (has-id (State-sv s) pid))
                         (str-cat "\",\"post_id\":\"" (str-cat (int->str pid) "\"}"))))))))))))))
-    (v-node 1 90 (vec (make-prop 1 (vec-get pl 0)) (make-prop 12 1)) nil
+    (v-node 1 90 (vec (make-prop 1 (vec-get pl 0)) (make-prop 12 1) (make-prop 21 2)
+                      (make-prop 27 240) (make-prop 28 1)) nil
       (vec
-        (v-node 2 1 (vec (make-prop 1 (vec-get pl 1)) (make-prop 104 "chrome:nav")) nil
+        (v-node 2 1 (vec (make-prop 1 (vec-get pl 1)) (make-prop 27 240) (make-prop 28 1)
+                         (make-prop 104 "chrome:nav")) nil
           (vec (btn 1 (vec-get pl 5) fg "Back" 20)
                (av-img 2 u 480)
                (btn 3 card fg (str-cat (u-name u) (str-cat " " (u-handle u))) (+ 50 u))
@@ -378,9 +380,11 @@
          (fg (vec-get pl 3)) (sub (vec-get pl 4)) (card (vec-get pl 2))
          (fol (= (has-id rx (- -1 u)) 1))
          (fcnt (+ (+ 1240 (* u 187)) (if fol 1 0))))
-    (v-node 1 95 (vec (make-prop 1 (vec-get pl 0)) (make-prop 12 1)) nil
+    (v-node 1 95 (vec (make-prop 1 (vec-get pl 0)) (make-prop 12 1) (make-prop 21 2)
+                      (make-prop 27 240) (make-prop 28 1)) nil
       (vec
-        (v-node 2 1 (vec (make-prop 1 (vec-get pl 1)) (make-prop 104 "chrome:nav")) nil
+        (v-node 2 1 (vec (make-prop 1 (vec-get pl 1)) (make-prop 27 240) (make-prop 28 1)
+                         (make-prop 104 "chrome:nav")) nil
           (vec (btn 1 (vec-get pl 5) fg "Back" 20)
                (tx 2 fg 288 (str-cat (u-name u) (str-cat " · " (w-name w))))
                (btn 3 (if fol (vec-get pl 5) 9828095) (if fol fg -1) (if fol "Following" "Follow") 40))
@@ -401,21 +405,24 @@
          (sp (vec-get m 6)) (pr (vec-get m 7)) (nm (vec-get m 8)) (pl (pal dk))
          (fg (vec-get pl 3)) (mu (vec-get pl 4))
          (root
-           (v-node 1 1 (vec (make-prop 1 (vec-get pl 0)) (make-prop 12 1) (make-prop 104 "chrome:root")) nil
+           (v-node 1 1 (vec (make-prop 1 (vec-get pl 0)) (make-prop 12 1)
+                            (make-prop 27 240) (make-prop 28 1) (make-prop 104 "chrome:root")) nil
              (vec
-               (v-node 2 2 (vec (make-prop 1 (vec-get pl 1)) (make-prop 104 "chrome:nav")) nil
+               (v-node 2 2 (vec (make-prop 1 (vec-get pl 1)) (make-prop 27 240) (make-prop 28 1)
+                                (make-prop 104 "chrome:nav")) nil
                  (vec (tx 1 fg 320 "AlienPic")
                       (btn 2 9828095 -1 (if (= (vec-get m 2) 1) "Syncing" "Refresh") 2)
                       (btn 3 (vec-get pl 5) fg (if (= dk 1) "Light" "Dark") 1))
                  (make-style -1 832 0 536870911 0 536870911 112 160 112 160 112 0 1 -1 1 3 255) nil)
-               (v-node 2 3 (vec (make-prop 1 (vec-get pl 0))) nil
+               (v-node 2 3 (vec (make-prop 1 (vec-get pl 0)) (make-prop 27 240) (make-prop 28 1)) nil
                  (vec (chip fw pl -1) (chip fw pl 0) (chip fw pl 1) (chip fw pl 2)
                       (chip fw pl 3) (chip fw pl 4) (chip fw pl 5))
                  (make-style -1 608 0 536870911 0 536870911 64 80 64 80 64 0 1 -1 1 0 255) nil)
                (v-node 9 4 (vec (make-prop 20 (vec-get m 2)))
                  (vec (make-bind 12 2))
                  nil (vs -1 0 1) (vec 42 (if (< fw 0) 10000 (/ (+ (- 10000 fw) 5) 6)) 5600 1 4 0 (vec-get m 3)))
-               (v-node 2 5 (vec (make-prop 1 (vec-get pl 1)) (make-prop 104 "chrome:tabbar")) nil
+               (v-node 2 5 (vec (make-prop 1 (vec-get pl 1)) (make-prop 27 240) (make-prop 28 1)
+                                (make-prop 104 "chrome:tabbar")) nil
                  (vec (nav-tab 1 "icon:feed" (< fw 0) (if (< fw 0) fg mu) 3)
                       (nav-tab 2 "icon:worlds" (>= fw 0) (if (>= fw 0) fg mu) 5)
                       (nav-tab 3 "icon:studio" nil mu 1))
@@ -452,7 +459,7 @@
     (v-node 1
       pid
       (vec (make-prop 1 (vec-get pl 2)) (make-prop 5 288) (make-prop 12 1)
-           (make-prop 104 "chrome:card"))
+           (make-prop 27 240) (make-prop 28 1) (make-prop 104 "chrome:card"))
       nil
       (vec
         ;; Photo-first rounded hero frame
