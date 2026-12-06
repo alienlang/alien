@@ -2,7 +2,7 @@
 """Differential fuzzer: Alien exp.crypto + acr_tls vs OpenSSL 3.5.9 (libcrypto) & Python stdlib.
 
 Python is used solely to call OpenSSL 3.x libcrypto via ctypes as an independent external oracle.
-Generates 6,070 deterministic seeded test cases across 22 cryptographic operations and
+Generates 7,020 deterministic seeded test cases across 26 cryptographic operations and
 verifies 0 mismatches across -O1, -O2, --gc-size 65536, and aarch64-linux (qemu-aarch64).
 """
 
@@ -42,6 +42,8 @@ c_uint = ctypes.c_uint
 libcrypto.EVP_CIPHER_CTX_new.restype = c_void_p
 libcrypto.EVP_CIPHER_CTX_free.argtypes = [c_void_p]
 libcrypto.EVP_aes_128_gcm.restype = c_void_p
+libcrypto.EVP_aes_128_ecb.restype = c_void_p
+libcrypto.EVP_aes_256_ecb.restype = c_void_p
 libcrypto.EVP_chacha20.restype = c_void_p
 libcrypto.EVP_chacha20_poly1305.restype = c_void_p
 libcrypto.EVP_EncryptInit_ex.argtypes = [c_void_p, c_void_p, c_void_p, c_char_p, c_char_p]
@@ -164,6 +166,30 @@ def ossl_aead_seal(cipher_fn, key: bytes, nonce: bytes, aad: bytes, pt: bytes) -
         return ct + tag.raw
     finally:
         libcrypto.EVP_CIPHER_CTX_free(ctx)
+
+
+def ossl_aes_ecb(key: bytes, block: bytes) -> bytes:
+    cipher = libcrypto.EVP_aes_128_ecb() if len(key) == 16 else libcrypto.EVP_aes_256_ecb()
+    ctx = libcrypto.EVP_CIPHER_CTX_new()
+    try:
+        assert libcrypto.EVP_EncryptInit_ex(ctx, cipher, None, key, None) == 1
+        outbuf = ctypes.create_string_buffer(len(block) + 32)
+        outlen = c_int(0)
+        assert libcrypto.EVP_EncryptUpdate(ctx, outbuf, ctypes.byref(outlen), block, len(block)) == 1
+        return outbuf.raw[:outlen.value]
+    finally:
+        libcrypto.EVP_CIPHER_CTX_free(ctx)
+
+
+def ossl_aes_ctr32(key: bytes, nonce: bytes, ctr: int, data: bytes) -> bytes:
+    """GCM-style GCTR keystream (inc32 on the low counter word) built from OpenSSL AES-ECB blocks."""
+    out = bytearray()
+    for off in range(0, len(data), 16):
+        ks = ossl_aes_ecb(key, nonce + ctr.to_bytes(4, "big"))
+        chunk = data[off:off + 16]
+        out += bytes(a ^ b for a, b in zip(chunk, ks))
+        ctr = (ctr + 1) & 0xFFFFFFFF
+    return bytes(out)
 
 
 def ossl_aead_open(cipher_fn, key: bytes, nonce: bytes, aad: bytes, ct_tag: bytes):
@@ -878,6 +904,32 @@ def build_corpus(tmpdir: str):
             add("rsa_pkcs1_verify", [hex_tok(mod_bytes), str(exp), hex_tok(msg), hex_tok(flip_bit(sig, rng))], ("EXACT", "BOOL 0"))
             add("rsa_pkcs1_verify", [hex_tok(mod_bytes), str(exp), hex_tok(msg), hex_tok(sig[:-1])], ("EXACT", "BOOL 0"))
             add("rsa_pkcs1_verify", [hex_tok(mod_bytes), "3", hex_tok(msg), hex_tok(sig)], ("EXACT", "BOOL 0"))
+
+    # 23, 24, 25, 26. Bitsliced AES (exp.crypto_aes_ct) ECB & inc32 CTR, acr_tls Ed25519 sign/verify (CT scalar
+    # mod L). A separate RNG keeps the earlier corpus byte-identical.
+    rng2 = random.Random(0xAE5C7)
+    for i in range(400):
+        key = rand_bytes(rng2, 16 if i % 2 == 0 else 32)
+        blk = rng2.choice([b"\x00" * 16, b"\xff" * 16]) if i < 8 else rand_bytes(rng2, 16)
+        add("aes_ct_ecb", [hex_tok(key), hex_tok(blk)], ("EXACT", "OK " + ossl_aes_ecb(key, blk).hex()))
+    for i in range(200):
+        key = rand_bytes(rng2, 16 if i % 2 == 0 else 32)
+        nonce = rand_bytes(rng2, 12)
+        ctr = rng2.choice([0, 1, 2, 0xFFFFFFFE, 0xFFFFFFFF]) if i % 4 == 3 else rng2.randint(0, 1 << 20)
+        data = rand_bytes(rng2, BOUNDARY_LENS[i % len(BOUNDARY_LENS)] if i < 42 else rng2.randint(0, 300))
+        add("aes_ct_ctr", [hex_tok(key), hex_tok(nonce), str(ctr), hex_tok(data)],
+            ("EXACT", "OK " + hex_tok(ossl_aes_ctr32(key, nonce, ctr, data))))
+    for i in range(150):
+        seed = stress_seeds[i] if i < len(stress_seeds) else rand_bytes(rng2, 32)
+        msg = rand_bytes(rng2, BOUNDARY_LENS[i % len(BOUNDARY_LENS)] if i < 21 else rng2.randint(0, 200))
+        sig = ossl_ed25519_sign(seed, msg)
+        pub = ossl_ed25519_pub(seed)
+        add("tls_ed25519_sign", [hex_tok(seed), hex_tok(msg)], ("EXACT", "OK " + sig.hex()))
+        add("tls_ed25519_verify", [hex_tok(pub), hex_tok(msg), hex_tok(sig)], ("EXACT", "BOOL 1"))
+        if i % 3 == 0:
+            s_val = int.from_bytes(sig[32:], "little") + ED25519_L
+            bad = sig[:32] + (s_val if s_val < (1 << 256) else ED25519_L).to_bytes(32, "little")
+            add("tls_ed25519_verify", [hex_tok(pub), hex_tok(msg), hex_tok(bad)], ("EXACT", "BOOL 0"))
 
     return lines, expected, counts
 

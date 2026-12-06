@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 159 fns, 3 structs | 57 effectful]
+// [Alien pure view (go) | 149 fns, 3 structs | 57 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -57,7 +57,6 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
-func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
@@ -89,19 +88,6 @@ func alAt(v any, i int64) any {
 	}
 }
 func alVecRef(v any, i int64) any { return alAt(v, i) }
-func alVecFromList(xs any) []any {
-	if s, ok := xs.([]any); ok {
-		out := make([]any, len(s))
-		copy(out, s)
-		return out
-	}
-	var out []any
-	for p, ok := xs.(AlPair); ok; p, ok = xs.(AlPair) {
-		out = append(out, p.Head)
-		xs = p.Tail
-	}
-	return out
-}
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -132,16 +118,6 @@ func alSub(s any, i, j int64) any {
 		return x[i:j]
 	default:
 		return nil
-	}
-}
-func alInt(x any) int64 {
-	switch v := x.(type) {
-	case int64:
-		return v
-	case float64:
-		return int64(v)
-	default:
-		return 0
 	}
 }
 func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
@@ -177,7 +153,6 @@ func alDel(m map[any]any, k any) map[any]any {
 	return out
 }
 func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
-func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_tls
@@ -189,6 +164,10 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 // import acr_tls_crypto
 
 // import exp.crypto_field25519
+
+// import exp.crypto_scalar25519
+
+// import exp.crypto_aes_ct
 
 // import acr_tls_asn1
 
@@ -647,194 +626,6 @@ func aeadDecrypt(key string, nonce string, aad string, ciphertextTag string) *st
 	}
 }
 
-// Concatenate 16 byte values into one S-box row.
-// local
-func bytes16(a int64, b int64, c int64, d int64, e int64, f int64, g int64, h int64, i int64, j int64, k int64, l int64, m int64, n int64, o int64, p int64) string {
-	return alCat(bytesByte(a), bytesByte(b), bytesByte(c), bytesByte(d), bytesByte(e), bytesByte(f), bytesByte(g), bytesByte(h), bytesByte(i), bytesByte(j), bytesByte(k), bytesByte(l), bytesByte(m), bytesByte(n), bytesByte(o), bytesByte(p))
-}
-
-// FIPS 197 forward S-box (SubBytes lookup table), indexed by the input byte.
-// local
-func aesSbox() string {
-	return bytesConcat(
-		[]any{
-			bytes16(99, 124, 119, 123, 242, 107, 111, 197, 48, 1, 103, 43, 254, 215, 171, 118),
-			bytes16(202, 130, 201, 125, 250, 89, 71, 240, 173, 212, 162, 175, 156, 164, 114, 192),
-			bytes16(183, 253, 147, 38, 54, 63, 247, 204, 52, 165, 229, 241, 113, 216, 49, 21),
-			bytes16(4, 199, 35, 195, 24, 150, 5, 154, 7, 18, 128, 226, 235, 39, 178, 117),
-			bytes16(9, 131, 44, 26, 27, 110, 90, 160, 82, 59, 214, 179, 41, 227, 47, 132),
-			bytes16(83, 209, 0, 237, 32, 252, 177, 91, 106, 203, 190, 57, 74, 76, 88, 207),
-			bytes16(208, 239, 170, 251, 67, 77, 51, 133, 69, 249, 2, 127, 80, 60, 159, 168),
-			bytes16(81, 163, 64, 143, 146, 157, 56, 245, 188, 182, 218, 33, 16, 255, 243, 210),
-			bytes16(205, 12, 19, 236, 95, 151, 68, 23, 196, 167, 126, 61, 100, 93, 25, 115),
-			bytes16(96, 129, 79, 220, 34, 42, 144, 136, 70, 238, 184, 20, 222, 94, 11, 219),
-			bytes16(224, 50, 58, 10, 73, 6, 36, 92, 194, 211, 172, 98, 145, 149, 228, 121),
-			bytes16(231, 200, 55, 109, 141, 213, 78, 169, 108, 86, 244, 234, 101, 122, 174, 8),
-			bytes16(186, 120, 37, 46, 28, 166, 180, 198, 232, 221, 116, 31, 75, 189, 139, 138),
-			bytes16(112, 62, 181, 102, 72, 3, 246, 14, 97, 53, 87, 185, 134, 193, 29, 158),
-			bytes16(225, 248, 152, 17, 105, 217, 142, 148, 155, 30, 135, 233, 206, 85, 40, 223),
-			bytes16(140, 161, 137, 13, 191, 230, 66, 104, 65, 153, 45, 15, 176, 84, 187, 22),
-		},
-	)
-}
-
-// GF(2^8) doubling modulo the AES polynomial x^8+x^4+x^3+x+1, branch-free in the input byte.
-// local
-func aesXtime(a int64) int64 {
-	return ((alWrap(alShl(a, 1)) & 255) ^ (27 & alWrap((0 - alShr(a, 7)))))
-}
-
-// Eleven AES-128 round keys as 44 little-endian 32-bit words.
-type AesKeys = []int64
-
-// S-box lookup of byte (w >> sh), placed back at bit sh. Bounds-checked byte indexing into the table.
-// local
-func aesSubShift(sbox string, a int64, b int64, c int64, d int64) int64 {
-	return ((alAt(sbox, (a & 255)) | alWrap(alShl(alAt(sbox, (alShr(b, 8) & 255)), 8))) | (alWrap(alShl(alAt(sbox, (alShr(c, 16) & 255)), 16)) | alWrap(alShl(alAt(sbox, alShr(d, 24)), 24))))
-}
-
-// MixColumns of one little-endian packed column u, then AddRoundKey rk.
-// local
-func aesMixColumn(u int64, rk int64) int64 {
-	r1 := ((alShr(u, 8) | alWrap(alShl(u, 24))) & 4294967295)
-	t0 := (u ^ r1)
-	xt := (alWrap(alShl((t0 & 2139062143), 1)) ^ alWrap(((alShr(t0, 7) & 16843009) * 27)))
-	r2 := ((alShr(t0, 16) | alWrap(alShl(t0, 16))) & 4294967295)
-	return ((xt ^ r1) ^ (r2 ^ rk))
-}
-
-// FIPS 197 5.2 key expansion in little-endian words, carrying the previous four words: RotWord is a
-// one-byte right rotation and Rcon lands in the low byte. Branches depend only on the public index.
-// local
-func aes128Expand(sbox string, i int64, rcon int64, w0 int64, w1 int64, w2 int64, w3 int64, acc []int64) []int64 {
-	if (i == 44) {
-		return reverse(acc)
-	} else {
-		word0 := ((i & 3) == 0)
-		rot := (alShr(w3, 8) | alWrap(alShl((w3 & 255), 24)))
-		w := func() any { if alTruthy(word0) { return ((w0 ^ rcon) ^ aesSubShift(sbox, rot, rot, rot, rot)) }; return (w0 ^ w3) }()
-		return aes128Expand(
-			sbox,
-			alWrap((i + 1)),
-			func() any { if alTruthy(word0) { return aesXtime(rcon) }; return rcon }(),
-			w1,
-			w2,
-			w3,
-			w,
-			alCons(w, acc),
-		)
-	}
-}
-
-// Load the 16-byte key as round key 0 and expand the remaining ten round keys into one packed vector.
-// local
-func aes128KeySchedule(sbox string, key string) AesKeys {
-	k0 := bytesU32At(key, 0)
-	k1 := bytesU32At(key, 4)
-	k2 := bytesU32At(key, 8)
-	k3 := bytesU32At(key, 12)
-	ks := alVecFromList(aes128Expand(sbox, 4, 1, k0, k1, k2, k3, []any{k3, k2, k1, k0}))
-	return ks
-}
-
-// Emit 10-round unrolled AES-128 encryption and XOR with data[off..off+16) in flat let* locals.
-// macro
-func aes128UnrolledXor(sbox any, ks any, w0 any, w1 any, w2 any, w3 any, data any, off any) any {
-	addRound := func(r any, acc any) any {
-		base := (r * 4)
-		return alCons([]any{alSym("s3"), alSym("t3")}, alCons([]any{alSym("s2"), alSym("t2")}, alCons([]any{alSym("s1"), alSym("t1")}, alCons([]any{alSym("s0"), alSym("t0")}, alCons([]any{
-			alSym("t3"),
-			[]any{
-				alSym("aes-mix-column"),
-				[]any{alSym("aes-sub-shift"), sbox, alSym("s3"), alSym("s0"), alSym("s1"), alSym("s2")},
-				[]any{alSym("i64-vec-ref"), ks, (base + 3)},
-			},
-		}, alCons([]any{
-			alSym("t2"),
-			[]any{
-				alSym("aes-mix-column"),
-				[]any{alSym("aes-sub-shift"), sbox, alSym("s2"), alSym("s3"), alSym("s0"), alSym("s1")},
-				[]any{alSym("i64-vec-ref"), ks, (base + 2)},
-			},
-		}, alCons([]any{
-			alSym("t1"),
-			[]any{
-				alSym("aes-mix-column"),
-				[]any{alSym("aes-sub-shift"), sbox, alSym("s1"), alSym("s2"), alSym("s3"), alSym("s0")},
-				[]any{alSym("i64-vec-ref"), ks, (base + 1)},
-			},
-		}, alCons([]any{
-			alSym("t0"),
-			[]any{
-				alSym("aes-mix-column"),
-				[]any{alSym("aes-sub-shift"), sbox, alSym("s0"), alSym("s1"), alSym("s2"), alSym("s3")},
-				[]any{alSym("i64-vec-ref"), ks, base},
-			},
-		}, acc))))))))
-	}
-	rounds := func(self any, r any, acc any) any {
-		if (r >= 10) {
-			return acc
-		} else {
-			return self(self, (r + 1), addRound(r, acc))
-		}
-	}
-	init := []any{
-		[]any{alSym("s3"), []any{alSym("fxxor"), w3, []any{alSym("i64-vec-ref"), ks, 3}}},
-		[]any{alSym("s2"), []any{alSym("fxxor"), w2, []any{alSym("i64-vec-ref"), ks, 2}}},
-		[]any{alSym("s1"), []any{alSym("fxxor"), w1, []any{alSym("i64-vec-ref"), ks, 1}}},
-		[]any{alSym("s0"), []any{alSym("fxxor"), w0, []any{alSym("i64-vec-ref"), ks, 0}}},
-	}
-	finalWord := func(a any, b any, c any, d any, ki any, byteOff any) any {
-		pos := func() any { if (byteOff == 0) { return off }; return []any{alSym("fx+"), off, byteOff} }()
-		return []any{
-			alSym("bytes-u32"),
-			[]any{
-				alSym("fxxor"),
-				[]any{
-					alSym("fxxor"),
-					[]any{alSym("aes-sub-shift"), sbox, a, b, c, d},
-					[]any{alSym("i64-vec-ref"), ks, ki},
-				},
-				[]any{alSym("bytes-u32-at"), data, pos},
-			},
-		}
-	}
-	return []any{
-		alSym("let*"),
-		reverse(rounds(rounds, 1, init)),
-		[]any{
-			alSym("cat"),
-			finalWord(alSym("s0"), alSym("s1"), alSym("s2"), alSym("s3"), 40, 0),
-			finalWord(alSym("s1"), alSym("s2"), alSym("s3"), alSym("s0"), 41, 4),
-			finalWord(alSym("s2"), alSym("s3"), alSym("s0"), alSym("s1"), 42, 8),
-			finalWord(alSym("s3"), alSym("s0"), alSym("s1"), alSym("s2"), 43, 12),
-		},
-	}
-}
-
-// Encrypt the little-endian input words w0..w3 under ks and XOR the result with data[off..off+16).
-// All ten rounds are unrolled at compile time into flat locals so state stays in registers.
-// local
-func aesXorBlock(sbox string, ks AesKeys, w0 int64, w1 int64, w2 int64, w3 int64, data string, off int64) string {
-	return aes128UnrolledXor(sbox, ks, w0, w1, w2, w3, data, off)
-}
-
-// Encrypt one 16-byte block.
-// local
-func aes128Block(sbox string, ks AesKeys, input string) string {
-	return aesXorBlock(
-		sbox,
-		ks,
-		bytesU32At(input, 0),
-		bytesU32At(input, 4),
-		bytesU32At(input, 8),
-		bytesU32At(input, 12),
-		zeroBytes(16),
-		0,
-	)
-}
-
 // Reverse the byte order of a 32-bit word, converting between little-endian loads and GHASH lanes.
 // local
 func bswap32(v int64) int64 {
@@ -1212,45 +1003,12 @@ func ghash(h string, aad string, ct string, ctLen int64) string {
 	)
 }
 
-// CTR keystream XOR over data[off..end) from counter block nonce||ctr (n0..n2 are the nonce words),
-// incrementing only the low 32 bits (inc32). Only a final partial block slices its input.
+// Tag for ciphertext ct[0..ct-len): GHASH_H xor E(K, J0) with H = E(K, 0^128) and J0 = nonce||1 for
+// 96-bit nonces. Both blocks come from the table-free bitsliced cipher (exp.crypto_aes_ct).
 // local
-func aesGcmCtr(sbox string, ks AesKeys, n0 int64, n1 int64, n2 int64, data string, off int64, end int64, ctr int64, acc []string) string {
-	rem := alWrap((end - off))
-	if (rem <= 0) {
-		return bytesConcat(reverse(acc))
-	} else if (rem >= 16) {
-		return aesGcmCtr(
-			sbox,
-			ks,
-			n0,
-			n1,
-			n2,
-			data,
-			alWrap((off + 16)),
-			end,
-			(alWrap((ctr + 1)) & 4294967295),
-			alCons(aesXorBlock(sbox, ks, n0, n1, n2, bswap32(ctr), data, off), acc),
-		)
-	} else {
-		return bytesConcat(
-			reverse(
-				alCons(bytesXor(
-					alSub(data, off, end),
-					alSub(aesXorBlock(sbox, ks, n0, n1, n2, bswap32(ctr), zeroBytes(16), 0), 0, rem),
-				), acc),
-			),
-		)
-	}
-}
-
-// Tag for ciphertext ct[0..ct-len): GHASH xor E(K, J0) with J0 = nonce||1 for 96-bit nonces.
-// local
-func aesGcmTag(sbox string, ks AesKeys, nonce string, aad string, ct string, ctLen int64) string {
-	return block16Xor(
-		ghash(aes128Block(sbox, ks, zeroBytes(16)), aad, ct, ctLen),
-		aes128Block(sbox, ks, alCat(alSub(nonce, 0, 12), bytesU32Be(1))),
-	)
+func aesGcmTag(ks []int64, nonce string, aad string, ct string, ctLen int64) string {
+	z := zeroBytes(16)
+	return block16Xor(ghash(aesCtEncryptBlock(ks, z), aad, ct, ctLen), aesCtGcmCtr(ks, nonce, 1, z, 0, 16))
 }
 
 // Inputs inside SP 800-38D limits: 16-byte key, 12-byte nonce, plaintext under 2^32-2 blocks.
@@ -1264,21 +1022,9 @@ func aes128GcmEncrypt(key string, nonce string, aad string, plaintext string) st
 	if (!(alTruthy(aesGcmInputsOk(key, nonce, alLen(plaintext))))) {
 		panic("AES-128-GCM requires a 16-byte key and a 12-byte nonce")
 	} else {
-		sbox := aesSbox()
-		ks := aes128KeySchedule(sbox, key)
-		ct := aesGcmCtr(
-			sbox,
-			ks,
-			bytesU32At(nonce, 0),
-			bytesU32At(nonce, 4),
-			bytesU32At(nonce, 8),
-			plaintext,
-			0,
-			alLen(plaintext),
-			2,
-			nil,
-		)
-		return alCat(ct, aesGcmTag(sbox, ks, nonce, aad, ct, alLen(ct)))
+		ks := aesCtKeySchedule(key)
+		ct := aesCtGcmCtr(ks, nonce, 2, plaintext, 0, alLen(plaintext))
+		return alCat(ct, aesGcmTag(ks, nonce, aad, ct, alLen(ct)))
 	}
 }
 
@@ -1290,24 +1036,9 @@ func aes128GcmDecrypt(key string, nonce string, aad string, ciphertextTag string
 		return nil
 	} else {
 		ctLen := alWrap((total - 16))
-		sbox := aesSbox()
-		ks := aes128KeySchedule(sbox, key)
-		if alTruthy(bytesCtEq(
-			alSub(ciphertextTag, ctLen, total),
-			aesGcmTag(sbox, ks, nonce, aad, ciphertextTag, ctLen),
-		)) {
-			return aesGcmCtr(
-				sbox,
-				ks,
-				bytesU32At(nonce, 0),
-				bytesU32At(nonce, 4),
-				bytesU32At(nonce, 8),
-				ciphertextTag,
-				0,
-				ctLen,
-				2,
-				nil,
-			)
+		ks := aesCtKeySchedule(key)
+		if alTruthy(bytesCtEq(alSub(ciphertextTag, ctLen, total), aesGcmTag(ks, nonce, aad, ciphertextTag, ctLen))) {
+			return aesCtGcmCtr(ks, nonce, 2, ciphertextTag, 0, ctLen)
 		} else {
 			panic("non-exhaustive")
 		}
@@ -1617,7 +1348,8 @@ func ed25519Sign(seed string, msg string) string {
 
 // Ed25519 signature with the public key derived from seed here (pub nil) or once per server configuration
 // (pub given), which saves one of the two secret scalar multiplications per signature. Both use one base-point
-// table and the masked fixed-window lookup, so no table read depends on a key bit.
+// table and the masked fixed-window lookup, so no table read depends on a key bit; S = r + k*a mod L uses the
+// constant-time fixed-limb exp.crypto_scalar25519 arithmetic (no BigInt, no secret branches).
 // local
 func edSignCore(seed string, pub *string, msg string) string {
 	expanded := edExpandSecret(seed)
@@ -1629,7 +1361,7 @@ func edSignCore(seed string, pub *string, msg string) string {
 	rEnc := edEncodePoint(edScalarmultBase(rSc))
 	kHash := sha512(alCat(rEnc, pub_2, msg))
 	k := edHashToScalar(kHash)
-	sv := decimalToLe32(alStr(alMod((alInt(le32Decimal(rSc)) + (alInt(le32Decimal(k)) * alInt(le32Decimal(a)))), alBigInt("7237005577332262213973186563042994240857116359379907606001950938285454250989"))))
+	sv := edScalarMuladdCt(rSc, k, a)
 	return alCat(rEnc, sv)
 }
 
@@ -1657,7 +1389,7 @@ func ed25519Verify(pub string, msg string, sig string) bool {
 		return nil
 	} else {
 		sv := alSub(sig, 32, 64)
-		if (alInt(le32Decimal(sv)) >= alBigInt("7237005577332262213973186563042994240857116359379907606001950938285454250989")) {
+		if (!alTruthy(edScalarLtLCt(sv))) {
 			return nil
 		} else {
 			rBytes := alSub(sig, 0, 32)
