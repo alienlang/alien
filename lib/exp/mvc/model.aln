@@ -1,0 +1,1099 @@
+;;; lib/exp/mvc/model.aln -- AlienMVC data-only delta-replicated MvcRepo + defmodel macro
+;;; Effects: !fs !io !actors !try. ZERO closures ever cross ACR send: all reads, writes,
+;;; preconditions, outbox jobs, revocations, and job fencing execute via pure data ADTs.
+;;; Writer owns DiskDb, checks diskdb-fenced-p on BOTH DiskTxnOk and DiskTxnErr, and pushes
+;;; O(|ops|) incremental deltas to R=0..4 Reader Actors (each owning an AmortizedLease).
+
+(module exp.mvc.model
+  (export
+    TableMeta make-tablemeta tablemeta-p tablemeta-schema tablemeta-unique-cols
+    RowPrecondition make-rowprecondition rowprecondition-p rowprecondition-table-id rowprecondition-pk
+    rowprecondition-expected-ver rowprecondition-owner-col-idx rowprecondition-owner-val
+    JobInsert make-jobinsert jobinsert-p jobinsert-queue jobinsert-job-name jobinsert-payload
+    jobinsert-idempotency-key jobinsert-max-attempts jobinsert-run-at-unix-ms
+    RepoWriteOp OpPutRow OpDelRow OpAllocSeq OpInsertOutboxJob OpBumpStreamWatermark OpRevokeSid
+    OpBumpUserEpoch OpSetUserRole OpPruneRevokedSids OpJobClaimNext OpJobRenewLease OpJobComplete
+    OpJobFailOrRetry OpCronTick
+    WriteBatchResult make-writebatchresult writebatchresult-p writebatchresult-tx-id writebatchresult-lsn
+    writebatchresult-allocated-ids writebatchresult-claimed-job writebatchresult-dlq-moved writebatchresult-affected
+    ReadSubOp SubGet SubBatchGet SubPkScanAsc SubIndexEq SubIndexRangeAsc SubIndexRangeDesc SubCount SubPreloadByFk
+    ReadSubVal ValOptRow ValRows ValCount ValGroupedRows
+    SessionAuthOk make-sessionauthok sessionauthok-p sessionauthok-uid sessionauthok-epoch sessionauthok-role
+    StreamRevokeReq make-streamrevokereq streamrevokereq-p streamrevokereq-ref streamrevokereq-uid
+    streamrevokereq-min-valid-epoch streamrevokereq-revoked-sid streamrevokereq-reply-to
+    StreamRevokeAck make-streamrevokeack streamrevokeack-p streamrevokeack-ref streamrevokeack-ok
+    ReaderStat make-readerstat readerstat-p readerstat-tx-id readerstat-deltas readerstat-full-snaps
+    readerstat-lease-hits readerstat-lease-refreshes
+    MvcRepo mvcrepo-p mvcrepo-num-readers mvc-repo-start mvc-repo-stop
+    repo-get repo-get-at repo-batch-get repo-pk-scan-asc repo-index-eq repo-index-range-asc repo-index-range-desc
+    repo-count repo-compound-read repo-compound-read-at repo-write-batch repo-write-batch-sync
+    repo-revoke-sid! repo-bump-user-epoch! repo-set-user-role! repo-check-session-auth repo-prune-revoked-sids!
+    repo-verify-fk-index snap-verify-fk-index repo-reader-stats repo-inject-fence-for-test!
+    defmodel mvc__decode-opt mvc__decode-list mvc__decode-groups mvc__decode-map
+    mvc__create! mvc__update! mvc__destroy! mvc__collect-pks)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import exp.db.types :as dbt)
+  (import exp.db.store :as st)
+  (import exp.web.data :as wdata)
+  (import exp.mvc.core :as core)
+  (import exp.mvc.changeset :as chg)
+  (import exp.mvc.schema :as schema)
+  (import exp.mvc.migrate :as mig)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Pure Data-Only ADTs (Zero Closures Across ACR send)
+  ;; ---------------------------------------------------------------------------
+
+  (struct TableMeta (schema dbt/TableSchema) (unique-cols (list str)))
+  (struct ResolvedMeta (schema dbt/TableSchema) (row-ver-idx i64) (unique-specs (list (pair i64 str))))
+
+  ;; expected-ver > 0: row must exist with row-ver == expected-ver; 0: must not exist; < 0: skip ver check.
+  (struct RowPrecondition
+    (table-id i64) (pk i64) (expected-ver i64) (owner-col-idx i64) (owner-val dbt/DbVal))
+
+  (struct JobInsert
+    (queue str) (job-name str) (payload str) (idempotency-key str) (max-attempts i64) (run-at-unix-ms i64))
+
+  (data RepoWriteOp
+    (OpPutRow (table-id i64) (row dbt/DbRow) (alloc-pk-seq i64))
+    (OpDelRow (table-id i64) (pk i64))
+    (OpAllocSeq (seq-id i64))
+    (OpInsertOutboxJob (job JobInsert))
+    (OpBumpStreamWatermark (channel str))
+    (OpRevokeSid (sid str) (abs-exp i64))
+    (OpBumpUserEpoch (uid i64) (role str))
+    (OpSetUserRole (uid i64) (role str))
+    (OpPruneRevokedSids (now-unix i64) (limit i64))
+    (OpJobClaimNext (queue str) (now-unix-ms i64) (lease-ms i64))
+    (OpJobRenewLease (job-id i64) (expected-epoch i64) (now-unix-ms i64) (lease-ms i64))
+    (OpJobComplete (job-id i64) (expected-epoch i64) (now-unix-ms i64))
+    (OpJobFailOrRetry (job-id i64) (expected-epoch i64) (now-unix-ms i64) (err-msg str) (base-backoff-ms i64))
+    (OpCronTick (schedule-name str) (fire-unix i64) (job JobInsert)))
+
+  (struct WriteBatchResult
+    (tx-id i64) (lsn i64) (allocated-ids (list i64)) (claimed-job (? dbt/DbRow)) (dlq-moved i64) (affected i64))
+
+  (data ReadSubOp
+    (SubGet (table-id i64) (pk i64))
+    (SubBatchGet (table-id i64) (pks (list i64)))
+    (SubPkScanAsc (table-id i64) (after-pk i64) (limit i64))
+    (SubIndexEq (table-id i64) (idx-name str) (val dbt/DbVal) (limit i64))
+    (SubIndexRangeAsc (table-id i64) (idx-name str) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64))
+    (SubIndexRangeDesc (table-id i64) (idx-name str) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64))
+    (SubCount (table-id i64))
+    (SubPreloadByFk (child-table-id i64) (fk-idx-name str) (parent-pks (list i64)) (per-parent-limit i64)))
+
+  (data ReadSubVal (ValOptRow (row (? dbt/DbRow))) (ValRows (rows (list dbt/DbRow)))
+    (ValCount (cnt i64)) (ValGroupedRows (groups (map i64 (list dbt/DbRow)))))
+
+  (struct SessionAuthOk (uid i64) (epoch i64) (role str))
+  (struct StreamRevokeAck (ref i64) (ok bool))
+  (struct StreamRevokeReq (ref i64) (uid i64) (min-valid-epoch i64) (revoked-sid (? str)) (reply-to (pid StreamRevokeAck)))
+  (struct ReaderStat (tx-id i64) (deltas i64) (full-snaps i64) (lease-hits i64) (lease-refreshes i64))
+
+  (data RepoReply
+    (RepSubVal (ref i64) (v ReadSubVal)) (RepCompound (ref i64) (vs (list ReadSubVal)))
+    (RepWrite (ref i64) (v WriteBatchResult)) (RepAuth (ref i64) (v SessionAuthOk))
+    (RepStr (ref i64) (s str)) (RepStat (ref i64) (st ReaderStat))
+    (RepBool (ref i64) (b bool)) (RepErr (ref i64) (err core/RepoErr)))
+
+  (struct ReaderAck (ref i64) (ok bool))
+
+  (data ReaderCmd
+    (ReaderApplyDelta (tx-id i64) (lsn i64) (ops (list st/TxnOp)))
+    (ReaderBarrier (ref i64) (tx-id i64) (lsn i64) (ops (list st/TxnOp)) (ack-to (pid ReaderAck)))
+    (ReaderFullSnap (snap st/DbSnap))
+    (ReaderExec (ref i64) (min-tx i64) (op ReadSubOp) (reply-to (pid RepoReply)))
+    (ReaderExecCompound (ref i64) (min-tx i64) (ops (list ReadSubOp)) (reply-to (pid RepoReply)))
+    (ReaderCheckAuth (ref i64) (min-tx i64) (uid i64) (cookie-ep i64) (sid str) (now-unix i64) (reply-to (pid RepoReply)))
+    (ReaderGetStat (ref i64) (reply-to (pid RepoReply)))
+    (ReaderStop (ref i64) (ack-to (pid ReaderAck))))
+
+  (data WriterCmd
+    (WriterWriteBatch (ref i64) (preconds (list RowPrecondition)) (ops (list RepoWriteOp))
+                      (sync-mode sym) (rev-uid i64) (rev-sid (? str)) (reply-to (pid RepoReply)))
+    (WriterRead (ref i64) (op ReadSubOp) (reply-to (pid RepoReply)))
+    (WriterCompoundRead (ref i64) (ops (list ReadSubOp)) (reply-to (pid RepoReply)))
+    (WriterCheckAuth (ref i64) (uid i64) (cookie-ep i64) (sid str) (now-unix i64) (reply-to (pid RepoReply)))
+    (WriterVerifyFk (ref i64) (child-tid i64) (fk-col str) (reply-to (pid RepoReply)))
+    (WriterNeedFullSnap (reader-idx i64) (rpid (pid ReaderCmd)))
+    (WriterInitReaders (readers (vec (pid ReaderCmd))))
+    (WriterInjectFence (ref i64) (reply-to (pid RepoReply)))
+    (WriterStop (ref i64) (reply-to (pid RepoReply))))
+
+  (struct MvcRepo
+    (writer (pid WriterCmd)) (readers (vec (pid ReaderCmd))) (num-readers i64) (lease-auth (? (pid wdata/LeaseCmd))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Pure Metadata Resolution & Read Execution over DbSnap
+  ;; ---------------------------------------------------------------------------
+
+  (def- clamp-limit ((lim i64)) -> i64 (cond ((fx< lim 1) 1) ((fx> lim 200) 200) (t lim)))
+  (def- val-i64 ((v dbt/DbVal)) -> i64 (match v ((dbt/DbInt n) n) (_ 0)))
+  (def- val-str ((v dbt/DbVal)) -> str (match v ((dbt/DbText s) s) (_ "")))
+
+  (def- find-col-idx ((cols (list dbt/ColDef)) (name str) (i i64)) -> i64
+    (cond ((null cols) -1) ((equal (dbt/coldef-name (car cols)) name) i) (t (find-col-idx (cdr cols) name (fx+ i 1)))))
+
+  (def- find-idx-for-col ((idxs (list dbt/IndexDef)) (cname str)) -> (? str)
+    (cond ((null idxs) nil) ((equal (dbt/indexdef-col (car idxs)) cname) (dbt/indexdef-name (car idxs))) (t (find-idx-for-col (cdr idxs) cname))))
+
+  (def- resolve-uniques ((cols (list dbt/ColDef)) (idxs (list dbt/IndexDef)) (ucols (list str))
+                          (acc (list (pair i64 str)))) -> (res/Result (list (pair i64 str)) core/RepoErr)
+    (if (null ucols)
+      (res/Ok (reverse acc))
+      (let* ((cn (car ucols)) (ci (find-col-idx cols cn 0)) (ix (find-idx-for-col idxs cn)))
+        (cond
+          ((fx< ci 0) (res/Err (core/RepoErrValidation (cat "unique column not in schema: " cn))))
+          ((null ix) (res/Err (core/RepoErrValidation (cat "unique column missing index: " cn))))
+          (t (resolve-uniques cols idxs (cdr ucols) (cons (cons ci ix) acc)))))))
+
+  (def- build-meta-map ((metas (list TableMeta)) (acc (map i64 ResolvedMeta)))
+      -> (res/Result (map i64 ResolvedMeta) core/RepoErr)
+    (if (null metas)
+      (res/Ok acc)
+      (let* ((tm (car metas)) (sc (tablemeta-schema tm)) (cols (dbt/tableschema-cols sc)))
+        (match (resolve-uniques cols (dbt/tableschema-indexes sc) (tablemeta-unique-cols tm) nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok us)
+           (build-meta-map (cdr metas)
+             (put acc (dbt/tableschema-id sc) (make-resolvedmeta sc (find-col-idx cols "row-ver" 0) us))))))))
+
+  (def- find-ord-fk-idx ((idxs (list dbt/IndexDef)) (fk-col str)) -> (? str)
+    (cond
+      ((null idxs) nil)
+      ((and (equal (dbt/indexdef-col (car idxs)) fk-col) (dbt/indexdef-ordered (car idxs))) (dbt/indexdef-name (car idxs)))
+      (t (find-ord-fk-idx (cdr idxs) fk-col))))
+
+  (def snap-verify-fk-index ((snap st/DbSnap) (child-tid i64) (fk-col str)) -> (res/Result str core/RepoErr)
+    (match (st/db-table-by-id snap child-tid)
+      ((res/Err _) (res/Err (core/RepoErrNotFound (cat "child table missing: " (str child-tid)))))
+      ((res/Ok td)
+       (let ((ix (find-ord-fk-idx (dbt/tableschema-indexes (st/tabledata-schema td)) fk-col)))
+         (if (null ix)
+           (res/Err (core/RepoErrValidation (cat "missing ordered FK index on table " (str child-tid) " col " fk-col)))
+           (res/Ok ix))))))
+
+  (def- take-rows ((xs (list dbt/DbRow)) (n i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+    (if (or (null xs) (fx<= n 0)) (reverse acc) (take-rows (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  (def- batch-get-loop ((snap st/DbSnap) (tid i64) (pks (list i64)) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+    (if (null pks)
+      (reverse acc)
+      (match (st/db-snap-get snap tid (car pks))
+        ((res/Ok r) (batch-get-loop snap tid (cdr pks) (cons r acc)))
+        ((res/Err _) (batch-get-loop snap tid (cdr pks) acc)))))
+
+  (def- preload-fk-loop ((snap st/DbSnap) (ctid i64) (ix str) (pks (list i64)) (lim i64)
+                         (acc (map i64 (list dbt/DbRow)))) -> (map i64 (list dbt/DbRow))
+    (if (null pks) acc
+      (let* ((pk (car pks)) (v (dbt/DbInt pk)))
+        (preload-fk-loop snap ctid ix (cdr pks) lim (put acc pk (st/db-index-range snap ctid ix v v lim))))))
+
+  (def- exec-read-subop ((snap st/DbSnap) (op ReadSubOp)) -> ReadSubVal
+    (match op
+      ((SubGet tid pk) (match (st/db-snap-get snap tid pk) ((res/Ok r) (ValOptRow r)) ((res/Err _) (ValOptRow nil))))
+      ((SubBatchGet tid pks) (ValRows (batch-get-loop snap tid pks nil)))
+      ((SubPkScanAsc tid after-pk lim)
+       (if (fx>= after-pk (dbt/DB-I61-MAX)) (ValRows nil)
+         (ValRows (st/db-pk-range snap tid (fx+ after-pk 1) (dbt/DB-I61-MAX) (clamp-limit lim)))))
+      ((SubIndexEq tid ix val lim) (ValRows (take-rows (st/db-index-eq snap tid ix val) (clamp-limit lim) nil)))
+      ((SubIndexRangeAsc tid ix lo hi lim) (ValRows (st/db-index-range snap tid ix lo hi (clamp-limit lim))))
+      ((SubIndexRangeDesc tid ix lo hi lim) (ValRows (st/db-index-range-desc snap tid ix lo hi (clamp-limit lim))))
+      ((SubCount tid) (ValCount (st/db-snap-count snap tid)))
+      ((SubPreloadByFk ctid ix pks lim) (ValGroupedRows (preload-fk-loop snap ctid ix pks (clamp-limit lim) (map))))))
+
+  (def- exec-compound-loop ((snap st/DbSnap) (ops (list ReadSubOp)) (acc (list ReadSubVal))) -> (list ReadSubVal)
+    (if (null ops) (reverse acc) (exec-compound-loop snap (cdr ops) (cons (exec-read-subop snap (car ops)) acc))))
+
+  (def- snap-check-session-auth ((snap st/DbSnap) (uid i64) (cookie-ep i64) (sid str) (now-unix i64))
+      -> (res/Result SessionAuthOk core/RepoErr)
+    (let ((rev (st/db-index-eq snap (mig/MVC-TBL-REVOKED-SIDS) "_mvc_revoked_sids_sid" (dbt/DbText sid))))
+      (cond
+        ((not (null rev)) (res/Err (core/RepoErrConflict "session revoked")))
+        ((fx<= uid 0) (res/Err (core/RepoErrValidation "invalid uid")))
+        (t
+         (match (st/db-snap-get snap (mig/MVC-TBL-USER-EPOCHS) uid)
+           ((res/Err _) (res/Err (core/RepoErrNotFound "user epoch not found")))
+           ((res/Ok row)
+            (let* ((vs (dbt/dbrow-vals row))
+                   (ep (if (fx>= (len vs) 3) (val-i64 (at vs 1)) -1))
+                   (role (if (fx>= (len vs) 3) (val-str (at vs 2)) "")))
+              (if (fx= ep cookie-ep)
+                (res/Ok (make-sessionauthok uid ep role))
+                (res/Err (core/RepoErrConflict "session epoch mismatch"))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Pure DbTxn Write Execution (Preconditions, Uniqueness, Sys & Job Ops)
+  ;; ---------------------------------------------------------------------------
+
+  (def- check-preconds ((tx st/DbTxn) (metas (map i64 ResolvedMeta)) (ps (list RowPrecondition))) -> (res/Result bool dbt/DbErr)
+    (if (null ps)
+      (res/Ok t)
+      (let* ((p (car ps)) (tid (rowprecondition-table-id p)) (pk (rowprecondition-pk p))
+             (ever (rowprecondition-expected-ver p)) (ocol (rowprecondition-owner-col-idx p))
+             (oval (rowprecondition-owner-val p)) (rm (get metas tid))
+             (got (st/db-snap-get (st/dbtxn-staging-snap tx) tid pk)))
+        (if (fx= ever 0)
+          (match got
+            ((res/Ok _) (res/Err (dbt/DbErrConflict (cat "row already exists pk=" (str pk)))))
+            ((res/Err _) (check-preconds tx metas (cdr ps))))
+          (match got
+            ((res/Err _) (res/Err (dbt/DbErrNotFound (cat "row not found pk=" (str pk)))))
+            ((res/Ok row)
+             (let* ((vs (dbt/dbrow-vals row)) (vidx (if (null rm) -1 (resolvedmeta-row-ver-idx rm)))
+                    (vok (or (fx< ever 0) (and (fx>= vidx 0) (fx< vidx (len vs)) (fx= (val-i64 (at vs vidx)) ever))))
+                    (ook (or (fx< ocol 0) (and (fx< ocol (len vs)) (dbt/dbval-eq (at vs ocol) oval)))))
+               (cond
+                 ((not vok) (res/Err (dbt/DbErrConflict (cat "stale row-ver on pk=" (str pk)))))
+                 ((not ook) (res/Err (dbt/DbErrConflict (cat "ownership precondition failed on pk=" (str pk)))))
+                 (t (check-preconds tx metas (cdr ps)))))))))))
+
+  (def- other-pk-in-rows-p ((rows (list dbt/DbRow)) (pk i64)) -> bool
+    (cond ((null rows) nil) ((not (fx= (dbt/dbrow-pk (car rows)) pk)) t) (t (other-pk-in-rows-p (cdr rows) pk))))
+
+  (def- check-uniques-staged ((snap st/DbSnap) (tid i64) (pk i64) (vs (vec dbt/DbVal))
+                              (specs (list (pair i64 str)))) -> (res/Result bool dbt/DbErr)
+    (if (null specs)
+      (res/Ok t)
+      (let* ((ci (car (car specs))) (ix (cdr (car specs))))
+        (if (and (fx>= ci 0) (fx< ci (len vs)) (other-pk-in-rows-p (st/db-index-eq snap tid ix (at vs ci)) pk))
+          (res/Err (dbt/DbErrConflict (cat "unique constraint violated on index " ix)))
+          (check-uniques-staged snap tid pk vs (cdr specs))))))
+
+  (def- txn-alloc-seq ((tx st/DbTxn) (seq-id i64)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (let* ((cur (match (st/db-snap-get (st/dbtxn-staging-snap tx) (mig/MVC-TBL-SEQ) seq-id)
+                  ((res/Err _) 0) ((res/Ok r) (val-i64 (at (dbt/dbrow-vals r) 1)))))
+           (nxt (fx+ cur 1))
+           (row (dbt/make-dbrow seq-id (vec (dbt/DbInt seq-id) (dbt/DbInt nxt)))))
+      (res/result-map (st/db-txn-put tx (mig/MVC-TBL-SEQ) row) (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 nxt)))))
+
+  (def- stamp-row-pk ((row dbt/DbRow) (pk i64)) -> dbt/DbRow
+    (dbt/make-dbrow pk (put (dbt/dbrow-vals row) 0 (dbt/DbInt pk))))
+
+  (def- txn-insert-job ((tx st/DbTxn) (j JobInsert)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (let ((q (jobinsert-queue j)) (nm (jobinsert-job-name j)) (pl (jobinsert-payload j))
+          (idem (jobinsert-idempotency-key j)) (ma (jobinsert-max-attempts j)) (rat (jobinsert-run-at-unix-ms j)))
+      (cond
+        ((fx= (len q) 0) (res/Err (dbt/DbErrConstraint "job queue must be non-empty")))
+        ((fx= (len nm) 0) (res/Err (dbt/DbErrConstraint "job name must be non-empty")))
+        ((fx> (len pl) 65536) (res/Err (dbt/DbErrConstraint "job payload exceeds 65536 bytes")))
+        ((fx< ma 1) (res/Err (dbt/DbErrConstraint "job max-attempts must be >= 1")))
+        ((and (fx> (len idem) 0)
+              (not (null (st/db-index-eq (st/dbtxn-staging-snap tx) (mig/MVC-TBL-JOBS) "_mvc_jobs_idem" (dbt/DbText idem)))))
+         (res/Err (dbt/DbErrConflict (cat "duplicate job idempotency-key: " idem))))
+        (t
+         (res/result-and-then (txn-alloc-seq tx (mig/MVC-TBL-JOBS))
+           (lambda ((pr (pair st/DbTxn i64))) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+             (let* ((jid (cdr pr))
+                    (row (dbt/make-dbrow jid
+                           (vec (dbt/DbInt jid) (dbt/DbText q) (dbt/DbText nm) (dbt/DbText pl)
+                                (dbt/DbText idem) (dbt/DbInt 0) (dbt/DbInt ma) (dbt/DbInt 0)
+                                (dbt/DbInt rat) (dbt/DbInt 0) (dbt/DbText "pending") (dbt/DbText "")))))
+               (res/result-map (st/db-txn-put (car pr) (mig/MVC-TBL-JOBS) row)
+                 (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 jid))))))))))
+
+  (def- job-backoff-ms ((base i64) (attempts i64)) -> i64
+    (let ((b (if (fx< base 1) 100 base)))
+      (if (fx>= attempts 20) 300000
+        (let ((d (fx* b (fxshl 1 attempts)))) (if (or (fx<= d 0) (fx> d 300000)) 300000 d)))))
+
+  (def- move-job-to-dlq ((tx st/DbTxn) (row dbt/DbRow) (now-ms i64) (err-msg str)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let* ((vs (dbt/dbrow-vals row)) (jid (dbt/dbrow-pk row))
+           (dlq (dbt/make-dbrow jid (vec (dbt/DbInt jid) (at vs 1) (at vs 2) (at vs 3)
+                                      (at vs 5) (dbt/DbInt now-ms) (dbt/DbText err-msg)))))
+      (res/result-and-then (st/db-txn-put tx (mig/MVC-TBL-JOB-DLQ) dlq)
+        (lambda ((t2 st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (st/db-txn-del t2 (mig/MVC-TBL-JOBS) jid)))))
+
+  (def- claim-scan-loop ((tx st/DbTxn) (rows (list dbt/DbRow)) (now-ms i64) (lease-ms i64) (dlq i64))
+      -> (res/Result (tuple st/DbTxn (? dbt/DbRow) i64) dbt/DbErr)
+    (if (null rows)
+      (res/Ok (vec tx nil dlq))
+      (let* ((r (car rows)) (vs (dbt/dbrow-vals r)) (status (val-str (at vs 10)))
+             (att (val-i64 (at vs 5))) (ma (val-i64 (at vs 6))) (ep (val-i64 (at vs 7)))
+             (lerr (val-str (at vs 11)))
+             (claimable (or (and (equal status "pending") (fx<= (val-i64 (at vs 8)) now-ms))
+                            (and (equal status "running") (fx> now-ms (val-i64 (at vs 9)))))))
+        (cond
+          ((not claimable) (claim-scan-loop tx (cdr rows) now-ms lease-ms dlq))
+          ((fx>= att ma)
+           (let ((why (if (equal lerr "") "lease expired at max-attempts" lerr)))
+             (res/result-and-then (move-job-to-dlq tx r now-ms why)
+               (lambda ((t2 st/DbTxn)) -> (res/Result (tuple st/DbTxn (? dbt/DbRow) i64) dbt/DbErr)
+                 (claim-scan-loop t2 (cdr rows) now-ms lease-ms (fx+ dlq 1))))))
+          (t
+           (let* ((vs1 (put (put (put (put vs 5 (dbt/DbInt (fx+ att 1))) 7 (dbt/DbInt (fx+ ep 1)))
+                                 9 (dbt/DbInt (fx+ now-ms lease-ms))) 10 (dbt/DbText "running")))
+                  (nr (dbt/make-dbrow (dbt/dbrow-pk r) vs1)))
+             (res/result-map (st/db-txn-put tx (mig/MVC-TBL-JOBS) nr)
+               (lambda ((t2 st/DbTxn)) -> (tuple st/DbTxn (? dbt/DbRow) i64) (vec t2 nr dlq)))))))))
+
+  (def- check-job-fence ((tx st/DbTxn) (jid i64) (expected-ep i64) (now-ms i64)) -> (res/Result dbt/DbRow dbt/DbErr)
+    (match (st/db-snap-get (st/dbtxn-staging-snap tx) (mig/MVC-TBL-JOBS) jid)
+      ((res/Err _) (res/Err (dbt/DbErrNotFound (cat "job not found: " (str jid)))))
+      ((res/Ok row)
+       (let ((vs (dbt/dbrow-vals row)))
+         (if (and (equal (val-str (at vs 10)) "running") (fx= (val-i64 (at vs 7)) expected-ep)
+                  (fx<= now-ms (val-i64 (at vs 9))))
+           (res/Ok row)
+           (res/Err (dbt/DbErrConflict "job lease fenced or expired")))))))
+
+  (def- del-rows-loop ((tx st/DbTxn) (tid i64) (rows (list dbt/DbRow)) (cnt i64)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (if (null rows)
+      (res/Ok (cons tx cnt))
+      (res/result-and-then (st/db-txn-del tx tid (dbt/dbrow-pk (car rows)))
+        (lambda ((t2 st/DbTxn)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr) (del-rows-loop t2 tid (cdr rows) (fx+ cnt 1))))))
+
+  (struct BatchAcc (tx st/DbTxn) (ids (list i64)) (claimed (? dbt/DbRow)) (dlq i64) (affected i64))
+
+  (def- acc-tx ((acc BatchAcc) (r (res/Result st/DbTxn dbt/DbErr)) (add-aff i64)) -> (res/Result BatchAcc dbt/DbErr)
+    (res/result-map r (lambda ((t2 st/DbTxn)) -> BatchAcc
+                        (make-batchacc t2 (batchacc-ids acc) (batchacc-claimed acc) (batchacc-dlq acc)
+                          (fx+ (batchacc-affected acc) add-aff)))))
+
+  (def- acc-tx-id ((acc BatchAcc) (r (res/Result st/DbTxn dbt/DbErr)) (id i64) (add-aff i64)) -> (res/Result BatchAcc dbt/DbErr)
+    (res/result-map r (lambda ((t2 st/DbTxn)) -> BatchAcc
+                        (make-batchacc t2 (cons id (batchacc-ids acc)) (batchacc-claimed acc) (batchacc-dlq acc)
+                          (fx+ (batchacc-affected acc) add-aff)))))
+
+  ;; Execute system-table write ops (stream watermark, revoke sid, user epochs, prune).
+  (def- exec-sys-op ((acc BatchAcc) (op RepoWriteOp)) -> (res/Result BatchAcc dbt/DbErr)
+    (let ((tx (batchacc-tx acc)) (snap (st/dbtxn-staging-snap (batchacc-tx acc))))
+      (match op
+        ((OpBumpStreamWatermark ch)
+         (let ((hits (st/db-index-eq snap (mig/MVC-TBL-STREAM-WATERMARKS) "_mvc_stream_watermarks_ch" (dbt/DbText ch))))
+           (if (null hits)
+             (res/result-and-then (txn-alloc-seq tx (mig/MVC-TBL-STREAM-WATERMARKS))
+               (lambda ((pr (pair st/DbTxn i64))) -> (res/Result BatchAcc dbt/DbErr)
+                 (acc-tx-id acc (st/db-txn-put (car pr) (mig/MVC-TBL-STREAM-WATERMARKS)
+                   (dbt/make-dbrow (cdr pr) (vec (dbt/DbInt (cdr pr)) (dbt/DbText ch) (dbt/DbInt 1)))) 1 1)))
+             (let* ((old (car hits)) (pk (dbt/dbrow-pk old)) (ns (fx+ (val-i64 (at (dbt/dbrow-vals old) 2)) 1)))
+               (acc-tx-id acc (st/db-txn-put tx (mig/MVC-TBL-STREAM-WATERMARKS)
+                 (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText ch) (dbt/DbInt ns)))) ns 1)))))
+        ((OpRevokeSid sid abs-exp)
+         (let ((hits (st/db-index-eq snap (mig/MVC-TBL-REVOKED-SIDS) "_mvc_revoked_sids_sid" (dbt/DbText sid))))
+           (if (null hits)
+             (res/result-and-then (txn-alloc-seq tx (mig/MVC-TBL-REVOKED-SIDS))
+               (lambda ((pr (pair st/DbTxn i64))) -> (res/Result BatchAcc dbt/DbErr)
+                 (acc-tx acc (st/db-txn-put (car pr) (mig/MVC-TBL-REVOKED-SIDS)
+                   (dbt/make-dbrow (cdr pr) (vec (dbt/DbInt (cdr pr)) (dbt/DbText sid) (dbt/DbInt abs-exp)))) 1)))
+             (let* ((old (car hits)) (pk (dbt/dbrow-pk old)) (oexp (val-i64 (at (dbt/dbrow-vals old) 2)))
+                    (nexp (if (fx> abs-exp oexp) abs-exp oexp)))
+               (acc-tx acc (st/db-txn-put tx (mig/MVC-TBL-REVOKED-SIDS)
+                 (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText sid) (dbt/DbInt nexp)))) 1)))))
+        ((OpBumpUserEpoch uid role)
+         (let* ((old (st/db-snap-get snap (mig/MVC-TBL-USER-EPOCHS) uid))
+                (nep (match old ((res/Err _) 1) ((res/Ok r) (fx+ (val-i64 (at (dbt/dbrow-vals r) 1)) 1))))
+                (nr (match old ((res/Err _) role) ((res/Ok r) (if (fx> (len role) 0) role (val-str (at (dbt/dbrow-vals r) 2)))))))
+           (acc-tx-id acc (st/db-txn-put tx (mig/MVC-TBL-USER-EPOCHS)
+             (dbt/make-dbrow uid (vec (dbt/DbInt uid) (dbt/DbInt nep) (dbt/DbText nr)))) nep 1)))
+        ((OpSetUserRole uid role)
+         (let* ((old (st/db-snap-get snap (mig/MVC-TBL-USER-EPOCHS) uid))
+                (ep (match old ((res/Err _) 1) ((res/Ok r) (val-i64 (at (dbt/dbrow-vals r) 1))))))
+           (acc-tx-id acc (st/db-txn-put tx (mig/MVC-TBL-USER-EPOCHS)
+             (dbt/make-dbrow uid (vec (dbt/DbInt uid) (dbt/DbInt ep) (dbt/DbText role)))) ep 1)))
+        ((OpPruneRevokedSids now-unix lim)
+         (let* ((cap (cond ((fx< lim 1) 1) ((fx> lim 500) 500) (t lim)))
+                (hi (if (fx> now-unix (dbt/DB-I61-MIN)) (fx- now-unix 1) (dbt/DB-I61-MIN)))
+                (rows (st/db-index-range snap (mig/MVC-TBL-REVOKED-SIDS) "_mvc_revoked_sids_exp"
+                        (dbt/DbInt (dbt/DB-I61-MIN)) (dbt/DbInt hi) cap)))
+           (res/result-map (del-rows-loop tx (mig/MVC-TBL-REVOKED-SIDS) rows 0)
+             (lambda ((pr (pair st/DbTxn i64))) -> BatchAcc
+               (make-batchacc (car pr) (batchacc-ids acc) (batchacc-claimed acc) (batchacc-dlq acc)
+                 (fx+ (batchacc-affected acc) (cdr pr)))))))
+        (_ (res/Err (dbt/DbErrUnsupported "unknown sys op"))))))
+
+  ;; Execute job queue & atomic cron-tick write ops with immediate expiry-checked lease-epoch fencing.
+  (def- exec-job-op ((acc BatchAcc) (op RepoWriteOp)) -> (res/Result BatchAcc dbt/DbErr)
+    (let ((tx (batchacc-tx acc)) (ids (batchacc-ids acc)) (cl (batchacc-claimed acc))
+          (dlq (batchacc-dlq acc)) (aff (batchacc-affected acc)))
+      (match op
+        ((OpJobClaimNext q now-ms lease-ms)
+         (if (fx<= lease-ms 0)
+           (res/Err (dbt/DbErrConstraint "lease-ms must be > 0"))
+           (let ((cands (st/db-index-range (st/dbtxn-staging-snap tx) (mig/MVC-TBL-JOBS)
+                          "_mvc_jobs_queue" (dbt/DbText q) (dbt/DbText q) 200)))
+             (res/result-map (claim-scan-loop tx cands now-ms lease-ms 0)
+               (lambda ((tup (tuple st/DbTxn (? dbt/DbRow) i64))) -> BatchAcc
+                 (make-batchacc (vec-ref tup 0) ids (vec-ref tup 1) (fx+ dlq (vec-ref tup 2)) aff))))))
+        ((OpJobRenewLease jid eep now-ms lease-ms)
+         (if (fx<= lease-ms 0)
+           (res/Err (dbt/DbErrConstraint "lease-ms must be > 0"))
+           (res/result-and-then (check-job-fence tx jid eep now-ms)
+             (lambda ((row dbt/DbRow)) -> (res/Result BatchAcc dbt/DbErr)
+               (acc-tx acc (st/db-txn-put tx (mig/MVC-TBL-JOBS)
+                 (dbt/make-dbrow jid (put (dbt/dbrow-vals row) 9 (dbt/DbInt (fx+ now-ms lease-ms))))) 1)))))
+        ((OpJobComplete jid eep now-ms)
+         (res/result-and-then (check-job-fence tx jid eep now-ms)
+           (lambda ((row dbt/DbRow)) -> (res/Result BatchAcc dbt/DbErr)
+             (let ((vs (put (put (put (dbt/dbrow-vals row) 9 (dbt/DbInt 0)) 10 (dbt/DbText "done")) 11 (dbt/DbText ""))))
+               (acc-tx acc (st/db-txn-put tx (mig/MVC-TBL-JOBS) (dbt/make-dbrow jid vs)) 1)))))
+        ((OpJobFailOrRetry jid eep now-ms emsg base-ms)
+         (res/result-and-then (check-job-fence tx jid eep now-ms)
+           (lambda ((row dbt/DbRow)) -> (res/Result BatchAcc dbt/DbErr)
+             (let* ((vs (dbt/dbrow-vals row)) (att (val-i64 (at vs 5))) (ma (val-i64 (at vs 6))))
+               (if (fx>= att ma)
+                 (res/result-map (move-job-to-dlq tx row now-ms emsg)
+                   (lambda ((t2 st/DbTxn)) -> BatchAcc (make-batchacc t2 ids cl (fx+ dlq 1) (fx+ aff 1))))
+                 (let* ((nrun (fx+ now-ms (job-backoff-ms base-ms att)))
+                        (vs1 (put (put (put (put vs 8 (dbt/DbInt nrun)) 9 (dbt/DbInt 0))
+                                       10 (dbt/DbText "pending")) 11 (dbt/DbText emsg))))
+                   (acc-tx acc (st/db-txn-put tx (mig/MVC-TBL-JOBS) (dbt/make-dbrow jid vs1)) 1)))))))
+        ((OpCronTick sname fire-unix job)
+         (let ((hits (st/db-index-eq (st/dbtxn-staging-snap tx) (mig/MVC-TBL-CRON-STATE)
+                       "_mvc_cron_state_name" (dbt/DbText sname))))
+           (if (and (not (null hits)) (fx>= (val-i64 (at (dbt/dbrow-vals (car hits)) 1)) fire-unix))
+             (res/Ok acc)
+             (let ((put-r (if (null hits)
+                            (res/result-and-then (txn-alloc-seq tx (mig/MVC-TBL-CRON-STATE))
+                              (lambda ((pr (pair st/DbTxn i64))) -> (res/Result st/DbTxn dbt/DbErr)
+                                (st/db-txn-put (car pr) (mig/MVC-TBL-CRON-STATE)
+                                  (dbt/make-dbrow (cdr pr) (vec (dbt/DbText sname) (dbt/DbInt fire-unix))))))
+                            (st/db-txn-put tx (mig/MVC-TBL-CRON-STATE)
+                              (dbt/make-dbrow (dbt/dbrow-pk (car hits)) (vec (dbt/DbText sname) (dbt/DbInt fire-unix)))))))
+               (res/result-and-then put-r
+                 (lambda ((t2 st/DbTxn)) -> (res/Result BatchAcc dbt/DbErr)
+                   (res/result-map (txn-insert-job t2 job)
+                     (lambda ((pr (pair st/DbTxn i64))) -> BatchAcc
+                       (make-batchacc (car pr) (cons (cdr pr) ids) cl dlq (fx+ aff 1))))))))))
+        (_ (res/Err (dbt/DbErrUnsupported "unknown job op"))))))
+
+  ;; Dispatch one RepoWriteOp inside tx.
+  (def- exec-write-op ((acc BatchAcc) (metas (map i64 ResolvedMeta)) (op RepoWriteOp)) -> (res/Result BatchAcc dbt/DbErr)
+    (let ((tx (batchacc-tx acc)) (ids (batchacc-ids acc)))
+      (match op
+        ((OpPutRow tid row0 alloc-seq)
+         (let ((prep (if (fx> alloc-seq 0)
+                       (res/result-map (txn-alloc-seq tx alloc-seq)
+                         (lambda ((pr (pair st/DbTxn i64))) -> (tuple st/DbTxn dbt/DbRow (list i64))
+                           (vec (car pr) (stamp-row-pk row0 (cdr pr)) (cons (cdr pr) ids))))
+                       (res/Ok (vec tx row0 ids)))))
+           (res/result-and-then prep
+             (lambda ((tup (tuple st/DbTxn dbt/DbRow (list i64)))) -> (res/Result BatchAcc dbt/DbErr)
+               (let* ((tx1 (vec-ref tup 0)) (r1 (vec-ref tup 1)) (ids1 (vec-ref tup 2))
+                      (rm (get metas tid)) (us (if (null rm) nil (resolvedmeta-unique-specs rm))))
+                 (res/result-and-then (check-uniques-staged (st/dbtxn-staging-snap tx1) tid (dbt/dbrow-pk r1) (dbt/dbrow-vals r1) us)
+                   (lambda ((_ bool)) -> (res/Result BatchAcc dbt/DbErr)
+                     (res/result-map (st/db-txn-put tx1 tid r1)
+                       (lambda ((tx2 st/DbTxn)) -> BatchAcc
+                         (make-batchacc tx2 ids1 (batchacc-claimed acc) (batchacc-dlq acc)
+                           (fx+ (batchacc-affected acc) 1)))))))))))
+        ((OpDelRow tid pk) (acc-tx acc (st/db-txn-del tx tid pk) 1))
+        ((OpAllocSeq sid)
+         (res/result-map (txn-alloc-seq tx sid)
+           (lambda ((pr (pair st/DbTxn i64))) -> BatchAcc
+             (make-batchacc (car pr) (cons (cdr pr) ids) (batchacc-claimed acc) (batchacc-dlq acc) (batchacc-affected acc)))))
+        ((OpInsertOutboxJob j)
+         (res/result-map (txn-insert-job tx j)
+           (lambda ((pr (pair st/DbTxn i64))) -> BatchAcc
+             (make-batchacc (car pr) (cons (cdr pr) ids) (batchacc-claimed acc) (batchacc-dlq acc)
+               (fx+ (batchacc-affected acc) 1)))))
+        ((OpBumpStreamWatermark _) (exec-sys-op acc op))
+        ((OpRevokeSid _ _) (exec-sys-op acc op))
+        ((OpBumpUserEpoch _ _) (exec-sys-op acc op))
+        ((OpSetUserRole _ _) (exec-sys-op acc op))
+        ((OpPruneRevokedSids _ _) (exec-sys-op acc op))
+        (_ (exec-job-op acc op)))))
+
+  (def- exec-write-ops-loop ((acc BatchAcc) (metas (map i64 ResolvedMeta)) (ops (list RepoWriteOp)))
+      -> (res/Result BatchAcc dbt/DbErr)
+    (if (null ops)
+      (res/Ok acc)
+      (res/result-and-then (exec-write-op acc metas (car ops))
+        (lambda ((acc2 BatchAcc)) -> (res/Result BatchAcc dbt/DbErr) (exec-write-ops-loop acc2 metas (cdr ops))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Delta-Replicated Reader Actor (O(|ops|) Delta Sync + AmortizedLease)
+  ;; ---------------------------------------------------------------------------
+
+  (def- apply-txn-ops ((tx st/DbTxn) (ops (list st/TxnOp))) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null ops)
+      (res/Ok tx)
+      (let ((step (match (car ops)
+                    ((st/TxnPut tid _ row) (st/db-txn-put tx tid row))
+                    ((st/TxnDel tid pk) (st/db-txn-del tx tid pk))
+                    ((st/TxnSchemaReg sc) (st/db-txn-create-table tx sc)))))
+        (res/result-and-then step (lambda ((t2 st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (apply-txn-ops t2 (cdr ops)))))))
+
+  (def- apply-delta-to-snap ((cached st/DbSnap) (txid i64) (lsn i64) (ops (list st/TxnOp))) -> (? st/DbSnap)
+    (if (null ops)
+      (st/make-dbsnap (st/dbsnap-db-uuid cached) txid lsn (st/dbsnap-tables cached) (st/dbsnap-name-to-id cached))
+      (match (apply-txn-ops (st/make-dbtxn cached cached nil nil nil 0 0) ops)
+        ((res/Err _) nil)
+        ((res/Ok tx2)
+         (let ((s (st/dbtxn-staging-snap tx2)))
+           (st/make-dbsnap (st/dbsnap-db-uuid s) txid lsn (st/dbsnap-tables s) (st/dbsnap-name-to-id s)))))))
+
+  (data PendingKind (PendOne (op ReadSubOp)) (PendMany (ops (list ReadSubOp)))
+    (PendAuth (uid i64) (cookie-ep i64) (sid str) (now-unix i64)))
+  (struct PendingRead (ref i64) (min-tx i64) (deadline-ms i64) (kind PendingKind) (reply-to (pid RepoReply)))
+  (struct ReaderState (idx i64) (writer (pid WriterCmd)) (snap st/DbSnap) (al wdata/AmortizedLease)
+    (deltas i64) (full-snaps i64) (waiters (list PendingRead)))
+
+  (def- reader-serve-kind ((rs ReaderState) (ref i64) (k PendingKind) (rto (pid RepoReply))) -> ReaderState (!io !actors)
+    (let ((snap (readerstate-snap rs)))
+      (match (wdata/amortized-lease-ensure (readerstate-al rs) (st/dbsnap-tx-id snap))
+        ((res/Err pr)
+         (send rto (RepErr ref (core/RepoErrInternal (cdr pr))))
+         (readerstate-with-al rs (car pr)))
+        ((res/Ok pr)
+         (match k
+           ((PendOne op) (send rto (RepSubVal ref (exec-read-subop snap op))))
+           ((PendMany ops) (send rto (RepCompound ref (exec-compound-loop snap ops nil))))
+           ((PendAuth uid cep sid now)
+            (match (snap-check-session-auth snap uid cep sid now)
+              ((res/Ok ok) (send rto (RepAuth ref ok)))
+              ((res/Err e) (send rto (RepErr ref e))))))
+         (readerstate-with-al rs (car pr))))))
+
+  (def- wake-waiters ((rs ReaderState) (ws (list PendingRead)) (now-ms i64) (rem (list PendingRead))) -> ReaderState (!io !actors)
+    (if (null ws)
+      (readerstate-with-waiters rs (reverse rem))
+      (let* ((w (car ws)) (cur-tx (st/dbsnap-tx-id (readerstate-snap rs))))
+        (cond
+          ((fx<= (pendingread-min-tx w) cur-tx)
+           (wake-waiters (reader-serve-kind rs (pendingread-ref w) (pendingread-kind w) (pendingread-reply-to w))
+             (cdr ws) now-ms rem))
+          ((fx> now-ms (pendingread-deadline-ms w))
+           (send (pendingread-reply-to w) (RepErr (pendingread-ref w) (core/RepoErrTimeout "read-your-writes timeout")))
+           (wake-waiters rs (cdr ws) now-ms rem))
+          (t (wake-waiters rs (cdr ws) now-ms (cons w rem)))))))
+
+  (def- reader-handle-read ((rs ReaderState) (ref i64) (min-tx i64) (k PendingKind) (rto (pid RepoReply))) -> ReaderState (!io !actors)
+    (if (fx<= min-tx (st/dbsnap-tx-id (readerstate-snap rs)))
+      (reader-serve-kind rs ref k rto)
+      (let ((dl (fx+ (fx/ (net/acr-monotonic-ns) 1000000) 2000)))
+        (readerstate-with-waiters rs (cons (make-pendingread ref min-tx dl k rto) (readerstate-waiters rs))))))
+
+  (def- reader-apply-delta ((rs ReaderState) (txid i64) (lsn i64) (ops (list st/TxnOp))) -> (pair ReaderState bool) (!io !actors)
+    (let* ((snap (readerstate-snap rs)) (cur-tx (st/dbsnap-tx-id snap)))
+      (cond
+        ((fx<= txid cur-tx) (cons rs t))
+        ((fx= txid (fx+ cur-tx 1))
+         (let ((ns (apply-delta-to-snap snap txid lsn ops)))
+           (if (null ns)
+             (let (((me (pid ReaderCmd)) (self)))
+               (send (readerstate-writer rs) (WriterNeedFullSnap (readerstate-idx rs) me))
+               (cons rs nil))
+             (let* ((rs1 (make-readerstate (readerstate-idx rs) (readerstate-writer rs) ns (readerstate-al rs)
+                           (fx+ (readerstate-deltas rs) 1) (readerstate-full-snaps rs) (readerstate-waiters rs))))
+               (cons (wake-waiters rs1 (readerstate-waiters rs1) (fx/ (net/acr-monotonic-ns) 1000000) nil) t)))))
+        (t
+         (let (((me (pid ReaderCmd)) (self)))
+           (send (readerstate-writer rs) (WriterNeedFullSnap (readerstate-idx rs) me))
+           (cons rs nil))))))
+
+  (def- reader-loop ((rs ReaderState)) -> bool (!io !actors)
+    (recv-match
+      ((ReaderApplyDelta txid lsn ops) (reader-loop (car (reader-apply-delta rs txid lsn ops))))
+      ((ReaderBarrier ref txid lsn ops ack-to)
+       (let ((pr (reader-apply-delta rs txid lsn ops)))
+         (send ack-to (make-readerack ref (cdr pr)))
+         (reader-loop (car pr))))
+      ((ReaderFullSnap ns)
+       (let ((rs1 (make-readerstate (readerstate-idx rs) (readerstate-writer rs) ns (readerstate-al rs)
+                    (readerstate-deltas rs) (fx+ (readerstate-full-snaps rs) 1) (readerstate-waiters rs))))
+         (reader-loop (wake-waiters rs1 (readerstate-waiters rs1) (fx/ (net/acr-monotonic-ns) 1000000) nil))))
+      ((ReaderExec ref mtx op rto) (reader-loop (reader-handle-read rs ref mtx (PendOne op) rto)))
+      ((ReaderExecCompound ref mtx ops rto) (reader-loop (reader-handle-read rs ref mtx (PendMany ops) rto)))
+      ((ReaderCheckAuth ref mtx uid cep sid now rto) (reader-loop (reader-handle-read rs ref mtx (PendAuth uid cep sid now) rto)))
+      ((ReaderGetStat ref rto)
+       (let ((al (readerstate-al rs)))
+         (send rto (RepStat ref (make-readerstat (st/dbsnap-tx-id (readerstate-snap rs)) (readerstate-deltas rs)
+                                  (readerstate-full-snaps rs) (wdata/amortizedlease-local-hits al)
+                                  (wdata/amortizedlease-refreshes al))))
+         (reader-loop rs)))
+      ((ReaderStop ref ack-to)
+       (let ((_ (wdata/amortized-lease-release (readerstate-al rs))))
+         (send ack-to (make-readerack ref t))
+         t))
+      ((:after 200)
+       (let* ((rs1 (wake-waiters rs (readerstate-waiters rs) (fx/ (net/acr-monotonic-ns) 1000000) nil))
+              (al1 (match (wdata/amortized-lease-ensure (readerstate-al rs1) (st/dbsnap-tx-id (readerstate-snap rs1)))
+                     ((res/Ok pr) (car pr)) ((res/Err pr) (car pr)))))
+         (reader-loop (readerstate-with-al rs1 al1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Serialized Writer Actor (Both-Branch Fence Check + Delta & RevokeBarrier)
+  ;; ---------------------------------------------------------------------------
+
+  (struct WriterState
+    (ddb mig/DiskDb) (fenced bool) (metas (map i64 ResolvedMeta))
+    (readers (vec (pid ReaderCmd))) (nreaders i64) (stream-revoke (? (pid StreamRevokeReq))))
+
+  (def- bcast-delta ((rs (vec (pid ReaderCmd))) (i i64) (n i64) (txid i64) (lsn i64) (ops (list st/TxnOp))) -> bool !actors
+    (if (fx>= i n) t (progn (send (at rs i) (ReaderApplyDelta txid lsn ops)) (bcast-delta rs (fx+ i 1) n txid lsn ops))))
+
+  (def- send-reader-barriers ((rs (vec (pid ReaderCmd))) (i i64) (n i64) (ref i64)
+                              (txid i64) (lsn i64) (ops (list st/TxnOp)) (ack (pid ReaderAck))) -> bool !actors
+    (if (fx>= i n) t
+      (progn (send (at rs i) (ReaderBarrier ref txid lsn ops ack)) (send-reader-barriers rs (fx+ i 1) n ref txid lsn ops ack))))
+
+  (def- await-barriers ((ref i64) (rem-r i64) (need-s bool) (dl-ms i64) (all-ok bool)) -> bool (!io !actors)
+    (if (and (fx<= rem-r 0) (not need-s))
+      all-ok
+      (let ((left (fx- dl-ms (fx/ (net/acr-monotonic-ns) 1000000))))
+        (if (fx<= left 0) nil
+          (recv-match
+            ((ReaderAck r ok) :when (fx= r ref) (await-barriers ref (fx- rem-r 1) need-s dl-ms (and all-ok ok)))
+            ((StreamRevokeAck r ok) :when (and need-s (fx= r ref)) (await-barriers ref rem-r nil dl-ms (and all-ok ok)))
+            ((:after left) nil))))))
+
+  (def- stop-readers ((rs (vec (pid ReaderCmd))) (i i64) (n i64) (ref i64) (ack (pid ReaderAck))) -> bool !actors
+    (if (fx>= i n) t (progn (send (at rs i) (ReaderStop ref ack)) (stop-readers rs (fx+ i 1) n ref ack))))
+
+  (def- writer-exec-batch ((ws WriterState) (ref i64) (preconds (list RowPrecondition)) (ops (list RepoWriteOp))
+                           (sync-mode sym) (rev-uid i64) (rev-sid (? str)) (rto (pid RepoReply)))
+      -> WriterState (!fs !io !actors !try)
+    (let ((ddb0 (writerstate-ddb ws)) (metas (writerstate-metas ws)))
+      (if (or (writerstate-fenced ws) (mig/diskdb-fenced-p ddb0))
+        (progn (send rto (RepErr ref (core/RepoErrFenced "writer fenced until recovery"))) (writerstate-with-fenced ws t))
+        (match (mig/disk-db-exec-txn-checked ddb0
+                 (lambda ((tx0 st/DbTxn)) -> (res/Result (pair st/DbTxn (pair WriteBatchResult (list st/TxnOp))) dbt/DbErr)
+                   (res/result-and-then (check-preconds tx0 metas preconds)
+                     (lambda ((_ bool)) -> (res/Result (pair st/DbTxn (pair WriteBatchResult (list st/TxnOp))) dbt/DbErr)
+                       (res/result-map (exec-write-ops-loop (make-batchacc tx0 nil nil 0 0) metas ops)
+                         (lambda ((acc BatchAcc)) -> (pair st/DbTxn (pair WriteBatchResult (list st/TxnOp)))
+                           (let* ((tx1 (batchacc-tx acc))
+                                  (wres (make-writebatchresult 0 0 (reverse (batchacc-ids acc))
+                                          (batchacc-claimed acc) (batchacc-dlq acc) (batchacc-affected acc))))
+                             (cons tx1 (cons wres (reverse (st/dbtxn-ops tx1)))))))))))
+          ((mig/DiskTxnOk db1 out)
+           (let* ((sn1 (mig/diskdb-snap db1)) (ntx (st/dbsnap-tx-id sn1)) (nlsn (st/dbsnap-lsn sn1))
+                  (w0 (car out)) (tx-ops (cdr out))
+                  (w1 (make-writebatchresult ntx nlsn (writebatchresult-allocated-ids w0)
+                        (writebatchresult-claimed-job w0) (writebatchresult-dlq-moved w0) (writebatchresult-affected w0)))
+                  (f1 (mig/diskdb-fenced-p db1))
+                  (ws1 (make-writerstate db1 f1 metas (writerstate-readers ws) (writerstate-nreaders ws)
+                         (writerstate-stream-revoke ws))))
+             (cond
+               (f1
+                (bcast-delta (writerstate-readers ws1) 0 (writerstate-nreaders ws1) ntx nlsn tx-ops)
+                (send rto (RepErr ref (core/RepoErrFenced "write committed then fenced; reopen to recover")))
+                ws1)
+               ((eq sync-mode 'revoke-barrier)
+                (let* ((bref (net/acr-monotonic-ns)) ((rack (pid ReaderAck)) (self)) ((sack (pid StreamRevokeAck)) (self))
+                       (sr (writerstate-stream-revoke ws1)) (nr (writerstate-nreaders ws1))
+                       (min-ep (if (null (writebatchresult-allocated-ids w1)) 0 (car (writebatchresult-allocated-ids w1))))
+                       (dl (fx+ (fx/ bref 1000000) 500)))
+                  (send-reader-barriers (writerstate-readers ws1) 0 nr bref ntx nlsn tx-ops rack)
+                  (if (not (null sr)) (send sr (make-streamrevokereq bref rev-uid min-ep rev-sid sack)) nil)
+                  (if (await-barriers bref nr (not (null sr)) dl t)
+                    (send rto (RepWrite ref w1))
+                    (send rto (RepErr ref (core/RepoErrTimeout "revoke barrier timeout"))))
+                  ws1))
+               ((and (eq sync-mode 'best-effort-sync) (fx> (writerstate-nreaders ws1) 0))
+                (let* ((bref (net/acr-monotonic-ns)) ((rack (pid ReaderAck)) (self)) (nr (writerstate-nreaders ws1)))
+                  (send-reader-barriers (writerstate-readers ws1) 0 nr bref ntx nlsn tx-ops rack)
+                  (await-barriers bref nr nil (fx+ (fx/ bref 1000000) 50) t)
+                  (send rto (RepWrite ref w1))
+                  ws1))
+               (t
+                (bcast-delta (writerstate-readers ws1) 0 (writerstate-nreaders ws1) ntx nlsn tx-ops)
+                (send rto (RepWrite ref w1))
+                ws1))))
+          ((mig/DiskTxnErr db1 e)
+           (let* ((f1 (mig/diskdb-fenced-p db1))
+                  (ws1 (make-writerstate db1 f1 metas (writerstate-readers ws) (writerstate-nreaders ws)
+                         (writerstate-stream-revoke ws))))
+             (send rto (RepErr ref (if f1 (core/RepoErrFenced (dbt/db-err-msg e)) (mig/db-err->repo-err e))))
+             ws1))))))
+
+  (def- writer-loop ((ws WriterState)) -> bool (!fs !io !actors !try)
+    (recv-match
+      ((WriterWriteBatch ref pre ops sm ruid rsid rto) (writer-loop (writer-exec-batch ws ref pre ops sm ruid rsid rto)))
+      ((WriterRead ref op rto)
+       (send rto (RepSubVal ref (exec-read-subop (mig/diskdb-snap (writerstate-ddb ws)) op)))
+       (writer-loop ws))
+      ((WriterCompoundRead ref ops rto)
+       (send rto (RepCompound ref (exec-compound-loop (mig/diskdb-snap (writerstate-ddb ws)) ops nil)))
+       (writer-loop ws))
+      ((WriterCheckAuth ref uid cep sid now rto)
+       (match (snap-check-session-auth (mig/diskdb-snap (writerstate-ddb ws)) uid cep sid now)
+         ((res/Ok ok) (send rto (RepAuth ref ok))) ((res/Err e) (send rto (RepErr ref e))))
+       (writer-loop ws))
+      ((WriterVerifyFk ref ctid fk rto)
+       (match (snap-verify-fk-index (mig/diskdb-snap (writerstate-ddb ws)) ctid fk)
+         ((res/Ok ix) (send rto (RepStr ref ix))) ((res/Err e) (send rto (RepErr ref e))))
+       (writer-loop ws))
+      ((WriterNeedFullSnap _ rpid) (send rpid (ReaderFullSnap (mig/diskdb-snap (writerstate-ddb ws)))) (writer-loop ws))
+      ((WriterInjectFence ref rto)
+       (let ((ddb1 (mig/disk-db-fence (writerstate-ddb ws))))
+         (send rto (RepBool ref t))
+         (writer-loop (writerstate-with-fenced (writerstate-with-ddb ws ddb1) t))))
+      ((WriterStop ref rto)
+       (let* ((nr (writerstate-nreaders ws)) (sref (net/acr-monotonic-ns)) ((rack (pid ReaderAck)) (self)))
+         (stop-readers (writerstate-readers ws) 0 nr sref rack)
+         (await-barriers sref nr nil (fx+ (fx/ sref 1000000) 2000) t)
+         (mig/disk-db-close (writerstate-ddb ws))
+         (send rto (RepBool ref t))
+         t))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. MvcRepo Lifecycle & Client API
+  ;; ---------------------------------------------------------------------------
+
+  (def- spawn-readers ((i i64) (n i64) (wpid (pid WriterCmd)) (snap st/DbSnap)
+                       (auth (pid wdata/LeaseCmd)) (acc (list (pid ReaderCmd)))) -> (vec (pid ReaderCmd)) (!io !actors)
+    (if (fx>= i n)
+      (apply vec (reverse acc))
+      (let* ((al (wdata/amortized-lease-new auth "mvc" (cat "reader-" (str i)) 2000 500))
+             (rpid (spawn (lambda () -> bool (reader-loop (make-readerstate i wpid snap al 0 1 nil))) nil)))
+        (spawn-readers (fx+ i 1) n wpid snap auth (cons rpid acc)))))
+
+  (def mvc-repo-start ((ddb mig/DiskDb) (metas (list TableMeta)) (num-readers i64)
+                       (stream-revoke (? (pid StreamRevokeReq)))) -> (res/Result MvcRepo core/RepoErr) (!fs !io !actors !try)
+    (match (build-meta-map metas (map))
+      ((res/Err e) (res/Err e))
+      ((res/Ok mmap)
+       (let* ((nr (cond ((fx< num-readers 0) 0) ((fx> num-readers 4) 4) (t num-readers)))
+              (snap0 (mig/diskdb-snap ddb))
+              (wpid (spawn (lambda () -> bool
+                             (recv-match
+                               ((WriterInitReaders rvec)
+                                (writer-loop (make-writerstate ddb (mig/diskdb-fenced-p ddb) mmap rvec nr stream-revoke))))) nil)))
+         (if (fx> nr 0)
+           (let* ((auth (wdata/lease-authority-start))
+                  (rvec (spawn-readers 0 nr wpid snap0 auth nil)))
+             (send wpid (WriterInitReaders rvec))
+             (res/Ok (make-mvcrepo wpid rvec nr auth)))
+           (progn
+             (send wpid (WriterInitReaders (vec)))
+             (res/Ok (make-mvcrepo wpid (vec) 0 nil))))))))
+
+  (def mvc-repo-stop ((repo MvcRepo)) -> bool (!io !actors)
+    (let* ((ref (net/acr-monotonic-ns)) ((rep (pid RepoReply)) (self)))
+      (send (mvcrepo-writer repo) (WriterStop ref rep))
+      (let ((ok (recv-match ((RepBool r b) :when (fx= r ref) b) ((:after 5000) nil)))
+            (auth (mvcrepo-lease-auth repo)))
+        (if (not (null auth)) (wdata/lease-stop auth) nil)
+        ok)))
+
+  (def- await-repo-reply ((ref i64) (timeout-ms i64)) -> RepoReply !actors
+    (recv-match
+      ((RepSubVal r v) :when (fx= r ref) (RepSubVal r v)) ((RepCompound r vs) :when (fx= r ref) (RepCompound r vs))
+      ((RepWrite r v) :when (fx= r ref) (RepWrite r v)) ((RepAuth r v) :when (fx= r ref) (RepAuth r v))
+      ((RepStr r s) :when (fx= r ref) (RepStr r s)) ((RepStat r s) :when (fx= r ref) (RepStat r s))
+      ((RepBool r b) :when (fx= r ref) (RepBool r b)) ((RepErr r e) :when (fx= r ref) (RepErr r e))
+      ((:after timeout-ms) (RepErr ref (core/RepoErrTimeout "repo request timeout")))))
+
+  (def- pick-reader ((repo MvcRepo) (ref i64)) -> (pid ReaderCmd)
+    (at (mvcrepo-readers repo) (fxmod (fxand ref 1073741823) (mvcrepo-num-readers repo))))
+
+  (def- repo-exec-read ((repo MvcRepo) (min-tx i64) (op ReadSubOp)) -> (res/Result ReadSubVal core/RepoErr) (!io !actors)
+    (let ((ref (net/acr-monotonic-ns)) ((rep (pid RepoReply)) (self)))
+      (if (fx= (mvcrepo-num-readers repo) 0)
+        (send (mvcrepo-writer repo) (WriterRead ref op rep))
+        (send (pick-reader repo ref) (ReaderExec ref min-tx op rep)))
+      (match (await-repo-reply ref 5000)
+        ((RepSubVal _ v) (res/Ok v)) ((RepErr _ e) (res/Err e)) (_ (res/Err (core/RepoErrInternal "bad read"))))))
+
+  (def- unwrap-rows ((r (res/Result ReadSubVal core/RepoErr))) -> (res/Result (list dbt/DbRow) core/RepoErr)
+    (res/result-and-then r (lambda ((v ReadSubVal)) -> (res/Result (list dbt/DbRow) core/RepoErr)
+                             (match v ((ValRows rs) (res/Ok rs)) (_ (res/Err (core/RepoErrInternal "bad rows")))))))
+
+  (def repo-get-at ((repo MvcRepo) (tid i64) (pk i64) (min-tx i64)) -> (res/Result (? dbt/DbRow) core/RepoErr) (!io !actors)
+    (res/result-and-then (repo-exec-read repo min-tx (SubGet tid pk))
+      (lambda ((v ReadSubVal)) -> (res/Result (? dbt/DbRow) core/RepoErr)
+        (match v ((ValOptRow r) (res/Ok r)) (_ (res/Err (core/RepoErrInternal "bad opt row")))))))
+  (def repo-get ((repo MvcRepo) (tid i64) (pk i64)) -> (res/Result (? dbt/DbRow) core/RepoErr) (!io !actors) (repo-get-at repo tid pk 0))
+  (def repo-batch-get ((repo MvcRepo) (tid i64) (pks (list i64))) -> (res/Result (list dbt/DbRow) core/RepoErr) (!io !actors)
+    (unwrap-rows (repo-exec-read repo 0 (SubBatchGet tid pks))))
+  (def repo-pk-scan-asc ((repo MvcRepo) (tid i64) (after-pk i64) (limit i64)) -> (res/Result (list dbt/DbRow) core/RepoErr) (!io !actors)
+    (unwrap-rows (repo-exec-read repo 0 (SubPkScanAsc tid after-pk limit))))
+  (def repo-index-eq ((repo MvcRepo) (tid i64) (idx-name str) (val dbt/DbVal) (limit i64)) -> (res/Result (list dbt/DbRow) core/RepoErr) (!io !actors)
+    (unwrap-rows (repo-exec-read repo 0 (SubIndexEq tid idx-name val limit))))
+  (def repo-index-range-asc ((repo MvcRepo) (tid i64) (idx-name str) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64)) -> (res/Result (list dbt/DbRow) core/RepoErr) (!io !actors)
+    (unwrap-rows (repo-exec-read repo 0 (SubIndexRangeAsc tid idx-name lo hi limit))))
+  (def repo-index-range-desc ((repo MvcRepo) (tid i64) (idx-name str) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64)) -> (res/Result (list dbt/DbRow) core/RepoErr) (!io !actors)
+    (unwrap-rows (repo-exec-read repo 0 (SubIndexRangeDesc tid idx-name lo hi limit))))
+  (def repo-count ((repo MvcRepo) (tid i64)) -> (res/Result i64 core/RepoErr) (!io !actors)
+    (res/result-and-then (repo-exec-read repo 0 (SubCount tid))
+      (lambda ((v ReadSubVal)) -> (res/Result i64 core/RepoErr) (match v ((ValCount c) (res/Ok c)) (_ (res/Err (core/RepoErrInternal "bad count")))))))
+
+  (def repo-compound-read-at ((repo MvcRepo) (ops (list ReadSubOp)) (min-tx i64)) -> (res/Result (list ReadSubVal) core/RepoErr) (!io !actors)
+    (let ((ref (net/acr-monotonic-ns)) ((rep (pid RepoReply)) (self)))
+      (if (fx= (mvcrepo-num-readers repo) 0)
+        (send (mvcrepo-writer repo) (WriterCompoundRead ref ops rep))
+        (send (pick-reader repo ref) (ReaderExecCompound ref min-tx ops rep)))
+      (match (await-repo-reply ref 5000)
+        ((RepCompound _ vs) (res/Ok vs)) ((RepErr _ e) (res/Err e)) (_ (res/Err (core/RepoErrInternal "bad compound"))))))
+
+  (def repo-compound-read ((repo MvcRepo) (ops (list ReadSubOp))) -> (res/Result (list ReadSubVal) core/RepoErr) (!io !actors)
+    (repo-compound-read-at repo ops 0))
+  (def- repo-write-mode ((repo MvcRepo) (preconds (list RowPrecondition)) (ops (list RepoWriteOp))
+                         (sync-mode sym) (ruid i64) (rsid (? str))) -> (res/Result WriteBatchResult core/RepoErr) (!io !actors)
+    (let ((ref (net/acr-monotonic-ns)) ((rep (pid RepoReply)) (self)))
+      (send (mvcrepo-writer repo) (WriterWriteBatch ref preconds ops sync-mode ruid rsid rep))
+      (match (await-repo-reply ref 5000)
+        ((RepWrite _ w) (res/Ok w)) ((RepErr _ e) (res/Err e)) (_ (res/Err (core/RepoErrInternal "bad write"))))))
+  (def repo-write-batch ((repo MvcRepo) (preconds (list RowPrecondition)) (ops (list RepoWriteOp))) -> (res/Result WriteBatchResult core/RepoErr) (!io !actors)
+    (repo-write-mode repo preconds ops 'async 0 nil))
+  (def repo-write-batch-sync ((repo MvcRepo) (preconds (list RowPrecondition)) (ops (list RepoWriteOp))) -> (res/Result WriteBatchResult core/RepoErr) (!io !actors)
+    (repo-write-mode repo preconds ops 'best-effort-sync 0 nil))
+  (def repo-revoke-sid! ((repo MvcRepo) (uid i64) (sid str) (abs-exp i64)) -> (res/Result WriteBatchResult core/RepoErr) (!io !actors)
+    (repo-write-mode repo nil (list (OpRevokeSid sid abs-exp)) 'revoke-barrier uid sid))
+  (def repo-bump-user-epoch! ((repo MvcRepo) (uid i64) (role str)) -> (res/Result WriteBatchResult core/RepoErr) (!io !actors)
+    (repo-write-mode repo nil (list (OpBumpUserEpoch uid role)) 'revoke-barrier uid nil))
+  (def repo-set-user-role! ((repo MvcRepo) (uid i64) (role str)) -> (res/Result WriteBatchResult core/RepoErr) (!io !actors)
+    (repo-write-mode repo nil (list (OpSetUserRole uid role)) 'best-effort-sync 0 nil))
+  (def repo-check-session-auth ((repo MvcRepo) (uid i64) (cookie-ep i64) (sid str) (now-unix i64)) -> (res/Result SessionAuthOk core/RepoErr) (!io !actors)
+    (let ((ref (net/acr-monotonic-ns)) ((rep (pid RepoReply)) (self)))
+      (if (fx= (mvcrepo-num-readers repo) 0)
+        (send (mvcrepo-writer repo) (WriterCheckAuth ref uid cookie-ep sid now-unix rep))
+        (send (pick-reader repo ref) (ReaderCheckAuth ref 0 uid cookie-ep sid now-unix rep)))
+      (match (await-repo-reply ref 5000)
+        ((RepAuth _ ok) (res/Ok ok)) ((RepErr _ e) (res/Err e)) (_ (res/Err (core/RepoErrInternal "bad auth"))))))
+  (def repo-prune-revoked-sids! ((repo MvcRepo) (now-unix i64) (limit i64)) -> (res/Result i64 core/RepoErr) (!io !actors)
+    (res/result-map (repo-write-batch-sync repo nil (list (OpPruneRevokedSids now-unix limit)))
+      (lambda ((w WriteBatchResult)) -> i64 (writebatchresult-affected w))))
+  (def repo-verify-fk-index ((repo MvcRepo) (child-tid i64) (fk-col str)) -> (res/Result str core/RepoErr) (!io !actors)
+    (let ((ref (net/acr-monotonic-ns)) ((rep (pid RepoReply)) (self)))
+      (send (mvcrepo-writer repo) (WriterVerifyFk ref child-tid fk-col rep))
+      (match (await-repo-reply ref 5000)
+        ((RepStr _ ix) (res/Ok ix)) ((RepErr _ e) (res/Err e)) (_ (res/Err (core/RepoErrInternal "bad verify-fk"))))))
+  (def- stats-loop ((rs (vec (pid ReaderCmd))) (i i64) (n i64) (acc (list ReaderStat))) -> (list ReaderStat) (!io !actors)
+    (if (fx>= i n) (reverse acc)
+      (let ((ref (net/acr-monotonic-ns)) ((rep (pid RepoReply)) (self)))
+        (send (at rs i) (ReaderGetStat ref rep))
+        (match (await-repo-reply ref 2000)
+          ((RepStat _ st0) (stats-loop rs (fx+ i 1) n (cons st0 acc)))
+          (_ (stats-loop rs (fx+ i 1) n acc))))))
+  (def repo-reader-stats ((repo MvcRepo)) -> (list ReaderStat) (!io !actors)
+    (stats-loop (mvcrepo-readers repo) 0 (mvcrepo-num-readers repo) nil))
+  (def repo-inject-fence-for-test! ((repo MvcRepo)) -> bool (!io !actors)
+    (let ((ref (net/acr-monotonic-ns)) ((rep (pid RepoReply)) (self)))
+      (send (mvcrepo-writer repo) (WriterInjectFence ref rep))
+      (match (await-repo-reply ref 2000) ((RepBool _ b) b) (_ nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Checked mvc__ Runtime Support for defmodel Expansions
+  ;; ---------------------------------------------------------------------------
+
+  (def (mvc__decode-opt a !e) ((r (res/Result (? dbt/DbRow) core/RepoErr)) (dec (fn (dbt/DbRow) (res/Result a str) !e)) (name str))
+      -> (res/Result a core/RepoErr) !e
+    (res/result-and-then r (lambda ((opt (? dbt/DbRow))) -> (res/Result a core/RepoErr)
+                             (if (null opt) (res/Err (core/RepoErrNotFound (cat name " not found")))
+                               (match (funcall dec opt) ((res/Ok v) (res/Ok v)) ((res/Err m) (res/Err (core/RepoErrDecode m))))))))
+
+  (def- (dec-rows-loop a !e) ((rows (list dbt/DbRow)) (dec (fn (dbt/DbRow) (res/Result a str) !e)) (acc (list a)))
+      -> (res/Result (list a) core/RepoErr) !e
+    (if (null rows) (res/Ok (reverse acc))
+      (match (funcall dec (car rows))
+        ((res/Err m) (res/Err (core/RepoErrDecode m)))
+        ((res/Ok v) (dec-rows-loop (cdr rows) dec (cons v acc))))))
+
+  (def (mvc__decode-list a !e) ((r (res/Result (list dbt/DbRow) core/RepoErr)) (dec (fn (dbt/DbRow) (res/Result a str) !e)))
+      -> (res/Result (list a) core/RepoErr) !e
+    (res/result-and-then r (lambda ((rows (list dbt/DbRow))) -> (res/Result (list a) core/RepoErr) (dec-rows-loop rows dec nil))))
+
+  (def- (dec-groups-loop a !e) ((ks (list i64)) (gm (map i64 (list dbt/DbRow))) (dec (fn (dbt/DbRow) (res/Result a str) !e))
+                                (acc (map i64 (list a)))) -> (res/Result (map i64 (list a)) core/RepoErr) !e
+    (if (null ks) (res/Ok acc)
+      (res/result-and-then (dec-rows-loop (get-or gm (car ks) nil) dec nil)
+        (lambda ((vs (list a))) -> (res/Result (map i64 (list a)) core/RepoErr)
+          (dec-groups-loop (cdr ks) gm dec (put acc (car ks) vs))))))
+
+  (def (mvc__decode-groups a !e) ((r (res/Result (list ReadSubVal) core/RepoErr)) (dec (fn (dbt/DbRow) (res/Result a str) !e)))
+      -> (res/Result (map i64 (list a)) core/RepoErr) !e
+    (res/result-and-then r (lambda ((vs (list ReadSubVal))) -> (res/Result (map i64 (list a)) core/RepoErr)
+                             (if (null vs) (res/Ok (map))
+                               (match (car vs)
+                                 ((ValGroupedRows gm) (dec-groups-loop (map-keys gm) gm dec (map)))
+                                 (_ (res/Err (core/RepoErrInternal "expected grouped rows"))))))))
+
+  (def- (dec-map-loop a !e) ((rows (list dbt/DbRow)) (dec (fn (dbt/DbRow) (res/Result a str) !e)) (acc (map i64 a)))
+      -> (res/Result (map i64 a) core/RepoErr) !e
+    (if (null rows) (res/Ok acc)
+      (let ((r (car rows)))
+        (match (funcall dec r)
+          ((res/Err m) (res/Err (core/RepoErrDecode m)))
+          ((res/Ok v) (dec-map-loop (cdr rows) dec (put acc (dbt/dbrow-pk r) v)))))))
+
+  (def (mvc__decode-map a !e) ((r (res/Result (list dbt/DbRow) core/RepoErr)) (dec (fn (dbt/DbRow) (res/Result a str) !e)))
+      -> (res/Result (map i64 a) core/RepoErr) !e
+    (res/result-and-then r (lambda ((rows (list dbt/DbRow))) -> (res/Result (map i64 a) core/RepoErr) (dec-map-loop rows dec (map)))))
+
+  (def (mvc__create! a !e) ((repo MvcRepo) (tid i64) (tag sym) (auto-p bool) (cs (core/Changeset a))
+                            (enc (fn (a) dbt/DbRow !e)) (get-pk (fn (a) i64 !e)) (set-pk (fn (a i64) a !e)) (set-ver (fn (a i64) a !e)))
+      -> (res/Result a core/RepoErr) (!io !actors !e)
+    (cond
+      ((not (chg/cs-valid-p cs)) (res/Err (core/RepoErrValidation "invalid changeset")))
+      ((not (eq (chg/cs-model-tag cs) tag)) (res/Err (core/RepoErrValidation "changeset model mismatch")))
+      ((not (eq (chg/cs-op-kind cs) 'create)) (res/Err (core/RepoErrValidation "expected create changeset")))
+      (t
+       (let* ((d1 (funcall set-ver (chg/cs-data cs) 1))
+              (pre (if auto-p nil (list (make-rowprecondition tid (funcall get-pk d1) 0 -1 (dbt/DbNull))))))
+         (res/result-map (repo-write-batch-sync repo pre (list (OpPutRow tid (funcall enc d1) (if auto-p tid 0))))
+           (lambda ((w WriteBatchResult)) -> a
+             (if auto-p
+               (let ((ids (writebatchresult-allocated-ids w))) (funcall set-pk d1 (if (null ids) 0 (car ids))))
+               d1)))))))
+
+  (def (mvc__update! a !e) ((repo MvcRepo) (tid i64) (tag sym) (id i64) (cs (core/Changeset a))
+                            (enc (fn (a) dbt/DbRow !e)) (get-pk (fn (a) i64 !e)) (set-ver (fn (a i64) a !e)))
+      -> (res/Result a core/RepoErr) (!io !actors !e)
+    (let ((d0 (chg/cs-data cs)) (ev (chg/cs-expected-ver cs)))
+      (cond
+        ((not (chg/cs-valid-p cs)) (res/Err (core/RepoErrValidation "invalid changeset")))
+        ((not (eq (chg/cs-model-tag cs) tag)) (res/Err (core/RepoErrValidation "changeset model mismatch")))
+        ((not (eq (chg/cs-op-kind cs) 'update)) (res/Err (core/RepoErrValidation "expected update changeset")))
+        ((fx<= ev 0) (res/Err (core/RepoErrValidation "missing expected row-ver")))
+        ((not (fx= id (funcall get-pk d0))) (res/Err (core/RepoErrValidation "changeset pk disagrees with target id")))
+        (t
+         (let ((d1 (funcall set-ver d0 (fx+ ev 1))))
+           (res/result-map (repo-write-batch-sync repo (list (make-rowprecondition tid id ev -1 (dbt/DbNull)))
+                             (list (OpPutRow tid (funcall enc d1) 0)))
+             (lambda ((_ WriteBatchResult)) -> a d1)))))))
+
+  (def mvc__destroy! ((repo MvcRepo) (tid i64) (id i64) (ev i64)) -> (res/Result bool core/RepoErr) (!io !actors)
+    (if (fx<= ev 0)
+      (res/Err (core/RepoErrValidation "expected-ver must be > 0"))
+      (res/result-map (repo-write-batch-sync repo (list (make-rowprecondition tid id ev -1 (dbt/DbNull))) (list (OpDelRow tid id)))
+        (lambda ((_ WriteBatchResult)) -> bool t))))
+
+  (def- (collect-pks-loop a !e) ((xs (list a)) (f (fn (a) i64 !e)) (seen (map i64 bool)) (acc (list i64))) -> (list i64) !e
+    (if (null xs) (reverse acc)
+      (let ((k (funcall f (car xs))))
+        (if (has seen k) (collect-pks-loop (cdr xs) f seen acc)
+          (collect-pks-loop (cdr xs) f (put seen k t) (cons k acc))))))
+
+  (def (mvc__collect-pks a !e) ((xs (list a)) (f (fn (a) i64 !e))) -> (list i64) !e (collect-pks-loop xs f (map) nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Hygienic defmodel Macro (Fully-Qualified Expansion, Zero Generated Imports)
+  ;; ---------------------------------------------------------------------------
+
+  (def- mksym (&rest parts) (sym (apply cat parts)))
+  (def- find-opt (opts key)
+    (cond ((or (null opts) (null (cdr opts))) nil) ((eq (car opts) key) (cons t (car (cdr opts)))) (t (find-opt (cdr (cdr opts)) key))))
+
+  (def- split-model-clauses (cls scls pk idxs uniq hm bt)
+    (if (null cls)
+      (list (reverse scls) pk (reverse idxs) uniq (reverse hm) (reverse bt))
+      (let* ((cl (car cls))
+             (tag (if (pairp cl) (car cl) nil)))
+        (cond
+          ((eq tag ':has-many)
+           (if (not (and (= (len cl) 5) (eq (nth 3 cl) ':fk))) (error (cat "defmodel: bad :has-many " (format-sexp cl)))
+             (split-model-clauses (cdr cls) scls pk idxs uniq (cons (list (nth 1 cl) (nth 2 cl) (nth 4 cl)) hm) bt)))
+          ((eq tag ':belongs-to)
+           (if (not (and (= (len cl) 5) (eq (nth 3 cl) ':fk))) (error (cat "defmodel: bad :belongs-to " (format-sexp cl)))
+             (split-model-clauses (cdr cls) scls pk idxs uniq hm (cons (list (nth 1 cl) (nth 2 cl) (nth 4 cl)) bt))))
+          ((eq tag ':pk)
+           (let* ((au (find-opt (cdr (cdr (cdr cl))) ':auto)) (ap (and (not (null au)) (eq (cdr au) 't))))
+             (split-model-clauses (cdr cls) (cons cl scls) (list (nth 1 cl) ap) idxs uniq hm bt)))
+          ((eq tag ':col)
+           (let* ((ix (find-opt (cdr (cdr (cdr cl))) ':index))
+                  (kind
+                    (cond
+                      ((null ix) nil)
+                      ((eq (cdr ix) ':ordered) 'ordered)
+                      (t 'hash))))
+             (split-model-clauses (cdr cls) (cons cl scls) pk (cons (list (nth 1 cl) (nth 2 cl) kind) idxs) uniq hm bt)))
+          ((eq tag ':unique-index) (split-model-clauses (cdr cls) (cons cl scls) pk idxs (append uniq (cdr cl)) hm bt))
+          (t (split-model-clauses (cdr cls) (cons cl scls) pk idxs uniq hm bt))))))
+
+  (def- dbval-ctor (ty) (cond ((eq ty 'i64) 'exp.db.types/DbInt) ((eq ty 'str) 'exp.db.types/DbText) (t 'exp.db.types/DbBool)))
+
+  (def- gen-index-fns (name n cols uniq)
+    (if (null cols) nil
+      (let* ((c (car cols)) (csym (nth 0 c)) (cstr (str csym)) (ty (nth 1 c)) (ik (nth 2 c))
+             (kind (cond ((not (null ik)) ik) ((not (null (member csym uniq))) 'hash) (t nil)))
+             (ctor (dbval-ctor ty)) (ixname (cat n "_" cstr)) (dec (mksym "dbrow->" n)) (tid (mksym n "-table-id"))
+             (rest (gen-index-fns name n (cdr cols) uniq)))
+        (cond
+          ((null kind) rest)
+          ((eq kind 'ordered)
+           (append
+             `((def ,(mksym n "-find-by-" cstr) ((mvc_r exp.mvc.model/MvcRepo) (mvc_v ,ty) (mvc_lim i64))
+                   -> (result/Result (list ,name) exp.mvc.core/RepoErr) (!io !actors)
+                 (let ((mvc_dv (,ctor mvc_v)))
+                   (exp.mvc.model/mvc__decode-list (exp.mvc.model/repo-index-range-asc mvc_r (,tid) ,ixname mvc_dv mvc_dv mvc_lim) ,dec)))
+               (def ,(mksym n "-range-" cstr) ((mvc_r exp.mvc.model/MvcRepo) (mvc_lo ,ty) (mvc_hi ,ty) (mvc_lim i64))
+                   -> (result/Result (list ,name) exp.mvc.core/RepoErr) (!io !actors)
+                 (exp.mvc.model/mvc__decode-list (exp.mvc.model/repo-index-range-asc mvc_r (,tid) ,ixname (,ctor mvc_lo) (,ctor mvc_hi) mvc_lim) ,dec))
+               (def ,(mksym n "-range-" cstr "-desc") ((mvc_r exp.mvc.model/MvcRepo) (mvc_lo ,ty) (mvc_hi ,ty) (mvc_lim i64))
+                   -> (result/Result (list ,name) exp.mvc.core/RepoErr) (!io !actors)
+                 (exp.mvc.model/mvc__decode-list (exp.mvc.model/repo-index-range-desc mvc_r (,tid) ,ixname (,ctor mvc_lo) (,ctor mvc_hi) mvc_lim) ,dec)))
+             rest))
+          (t
+           (cons `(def ,(mksym n "-find-by-" cstr) ((mvc_r exp.mvc.model/MvcRepo) (mvc_v ,ty) (mvc_lim i64))
+                      -> (result/Result (list ,name) exp.mvc.core/RepoErr) (!io !actors)
+                    (exp.mvc.model/mvc__decode-list (exp.mvc.model/repo-index-eq mvc_r (,tid) ,ixname (,ctor mvc_v) mvc_lim) ,dec))
+                 rest))))))
+
+  (def- gen-has-many (name n pk-sym hm)
+    (if (null hm) nil
+      (let* ((h (car hm)) (aname (str (nth 0 h))) (cty (nth 1 h)) (cn (str cty)) (fk (str (nth 2 h)))
+             (pkget (mksym n "-" (str pk-sym))) (ctid (mksym cn "-table-id")) (cdec (mksym "dbrow->" cn)) (ixname (cat cn "_" fk)))
+        (append
+          `((def ,(mksym n "-preload-" aname) ((mvc_r exp.mvc.model/MvcRepo) (mvc_ps (list ,name)))
+                -> (result/Result (map i64 (list ,cty)) exp.mvc.core/RepoErr) (!io !actors)
+              (let ((mvc_pks (exp.mvc.model/mvc__collect-pks mvc_ps ,pkget)))
+                (if (null mvc_pks) (result/Ok (map))
+                  (exp.mvc.model/mvc__decode-groups
+                    (exp.mvc.model/repo-compound-read mvc_r (list (exp.mvc.model/SubPreloadByFk (,ctid) ,ixname mvc_pks 200)))
+                    ,cdec))))
+            (def ,(mksym n "-verify-" aname "-fk-index") ((mvc_r exp.mvc.model/MvcRepo))
+                -> (result/Result str exp.mvc.core/RepoErr) (!io !actors)
+              (exp.mvc.model/repo-verify-fk-index mvc_r (,ctid) ,fk)))
+          (gen-has-many name n pk-sym (cdr hm))))))
+
+  (def- gen-belongs-to (name n bt)
+    (if (null bt) nil
+      (let* ((b (car bt)) (aname (str (nth 0 b))) (pty (nth 1 b)) (pn (str pty)) (fk (str (nth 2 b)))
+             (fkget (mksym n "-" fk)) (ptid (mksym pn "-table-id")) (pdec (mksym "dbrow->" pn)))
+        (cons `(def ,(mksym n "-preload-" aname) ((mvc_r exp.mvc.model/MvcRepo) (mvc_cs (list ,name)))
+                   -> (result/Result (map i64 ,pty) exp.mvc.core/RepoErr) (!io !actors)
+                 (let ((mvc_pks (exp.mvc.model/mvc__collect-pks mvc_cs ,fkget)))
+                   (if (null mvc_pks) (result/Ok (map))
+                     (exp.mvc.model/mvc__decode-map (exp.mvc.model/repo-batch-get mvc_r (,ptid) mvc_pks) ,pdec))))
+              (gen-belongs-to name n (cdr bt))))))
+
+  (def- gen-crud-fns (name n pk-sym auto-p)
+    (let* ((tid (mksym n "-table-id")) (sc (mksym n "-schema")) (uc (mksym n "-unique-cols"))
+           (enc (mksym n "->dbrow")) (dec (mksym "dbrow->" n))
+           (pkget (mksym n "-" (str pk-sym))) (pkset (mksym n "-with-" (str pk-sym))) (rvset (mksym n "-with-row-ver")))
+      `((def ,(mksym n "-table-meta") () -> exp.mvc.model/TableMeta (exp.mvc.model/make-tablemeta (,sc) (,uc)))
+        (def ,(mksym n "-find-at") ((mvc_r exp.mvc.model/MvcRepo) (mvc_id i64) (mvc_mtx i64)) -> (result/Result ,name exp.mvc.core/RepoErr) (!io !actors)
+          (exp.mvc.model/mvc__decode-opt (exp.mvc.model/repo-get-at mvc_r (,tid) mvc_id mvc_mtx) ,dec ,n))
+        (def ,(mksym n "-find") ((mvc_r exp.mvc.model/MvcRepo) (mvc_id i64)) -> (result/Result ,name exp.mvc.core/RepoErr) (!io !actors)
+          (,(mksym n "-find-at") mvc_r mvc_id 0))
+        (def ,(mksym n "-paginate-after") ((mvc_r exp.mvc.model/MvcRepo) (mvc_after i64) (mvc_lim i64)) -> (result/Result (list ,name) exp.mvc.core/RepoErr) (!io !actors)
+          (exp.mvc.model/mvc__decode-list (exp.mvc.model/repo-pk-scan-asc mvc_r (,tid) mvc_after mvc_lim) ,dec))
+        (def ,(mksym n "-count") ((mvc_r exp.mvc.model/MvcRepo)) -> (result/Result i64 exp.mvc.core/RepoErr) (!io !actors)
+          (exp.mvc.model/repo-count mvc_r (,tid)))
+        (def ,(mksym n "-create!") ((mvc_r exp.mvc.model/MvcRepo) (mvc_cs (exp.mvc.core/Changeset ,name))) -> (result/Result ,name exp.mvc.core/RepoErr) (!io !actors)
+          (exp.mvc.model/mvc__create! mvc_r (,tid) (quote ,(sym n)) ,auto-p mvc_cs ,enc ,pkget ,pkset ,rvset))
+        (def ,(mksym n "-update!") ((mvc_r exp.mvc.model/MvcRepo) (mvc_id i64) (mvc_cs (exp.mvc.core/Changeset ,name))) -> (result/Result ,name exp.mvc.core/RepoErr) (!io !actors)
+          (exp.mvc.model/mvc__update! mvc_r (,tid) (quote ,(sym n)) mvc_id mvc_cs ,enc ,pkget ,rvset))
+        (def ,(mksym n "-destroy!") ((mvc_r exp.mvc.model/MvcRepo) (mvc_id i64) (mvc_ev i64)) -> (result/Result bool exp.mvc.core/RepoErr) (!io !actors)
+          (exp.mvc.model/mvc__destroy! mvc_r (,tid) mvc_id mvc_ev)))))
+
+  (def- def-names (defs)
+    (if (null defs) nil (cons (str (nth 1 (car defs))) (def-names (cdr defs)))))
+
+  (def- col-names-mac (cols)
+    (if (null cols) nil (cons (str (nth 0 (car cols))) (col-names-mac (cdr cols)))))
+
+  (def- schema-sym-names (n fs acc)
+    (if (null fs) (cons (cat "make-" n) (cons (cat n "-p") acc))
+      (schema-sym-names n (cdr fs) (cons (cat n "-" (car fs)) (cons (cat n "-with-" (car fs)) acc)))))
+
+  (def- check-dup-names (xs)
+    (cond ((null xs) t) ((not (null (member (car xs) (cdr xs)))) (error (cat "defmodel: symbol collision on " (car xs)))) (t (check-dup-names (cdr xs)))))
+
+  (defmacro defmodel (name &rest clauses)
+    (let* ((sp (split-model-clauses clauses nil nil nil nil nil nil))
+           (scls (nth 0 sp)) (pk (nth 1 sp)) (cols (nth 2 sp)) (uniq (nth 3 sp)) (hm (nth 4 sp)) (bt (nth 5 sp)) (n (str name)))
+      (if (null pk)
+        (error "defmodel: missing (:pk name i64 ...) clause")
+        (let* ((mdefs (append (gen-crud-fns name n (nth 0 pk) (nth 1 pk))
+                        (append (gen-index-fns name n cols uniq)
+                          (append (gen-has-many name n (nth 0 pk) hm) (gen-belongs-to name n bt)))))
+               (cnames (cons (str (nth 0 pk)) (append (col-names-mac cols) (list "row-ver")))))
+          (check-dup-names (append (schema-sym-names n cnames (list (cat n "-table-id") (cat n "-schema") (cat n "-unique-cols"))) (def-names mdefs)))
+          `(progn (exp.mvc.schema/defschema ,name ,@scls) ,@mdefs))))))
