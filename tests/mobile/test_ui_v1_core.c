@@ -19,6 +19,9 @@
  *   7. The writer-derived FULL_RESET bound covers AM_BP_SCROLL_RESTORE: a reset exactly one
  *      byte over patch_buf_bytes is AM_ERR_OOM (never AM_ERR_FRAME_LIMIT) with 1..12 scroll
  *      views, bound boxes and a titled sheet, and an exact fit still commits.
+ *   8. The count_only AMBP writer measures exact op and byte totals past an overflow, so the
+ *      §3.1 guard keeps a reset over AM_MAX_PATCH_OPS at AM_ERR_FRAME_LIMIT; a buffer writer
+ *      still stops at its first overflow.
  */
 #define _POSIX_C_SOURCE 200809L
 #include "am_runtime.h"
@@ -162,6 +165,30 @@ static void test_amev_overcount_precedence(void) {
     need(am_amev_decode_profile(AM_PROFILE_UI_V1, pkt, (size_t)(h + b), &hdr, recs, 2U) == AM_ERR_UTF8,
          "exact-count batch reports the record's UTF-8 error");
     puts("[PASS] AMEV over-count precedence: INVALID before record UTF-8 (matches pure Alien decoder)");
+}
+
+/* §3.1 guard 2 classifies the count_only FULL_RESET totals: the writer keeps counting past an overflow, so
+ * w.ops <= AM_MAX_PATCH_OPS really means the reset fits the op limit and a reset over it stays
+ * AM_ERR_FRAME_LIMIT even when its bytes overflow too (pure run-reconcile-pass rule). A buffer writer still
+ * stops at the first overflow and never writes past its capacity. */
+static void test_count_only_exact_totals(void) {
+    AmPw w;
+    am_pw_begin(&w, NULL, 64U, true);
+    for (uint32_t i = 0; i <= AM_MAX_PATCH_OPS; ++i) am_pw_create(&w, i + 1U, AM_VIEW_BOX);
+    need(w.overflow, "count_only overflow is flagged");
+    need(w.ops == AM_MAX_PATCH_OPS + 1U, "count_only counts every op past the byte and op overflows");
+    need(w.len == AM_AMBP_HDR_SIZE + 6U * (AM_MAX_PATCH_OPS + 1U), "count_only measures every byte past an overflow");
+    am_pw_begin(&w, NULL, 1U << 22, true);
+    for (uint32_t i = 0; i < AM_MAX_PATCH_OPS; ++i) am_pw_create(&w, i + 1U, AM_VIEW_BOX);
+    need(!w.overflow && w.ops == AM_MAX_PATCH_OPS, "exactly AM_MAX_PATCH_OPS ops fit");
+    am_pw_create(&w, 1U, AM_VIEW_BOX);
+    need(w.overflow && w.ops == AM_MAX_PATCH_OPS + 1U, "op AM_MAX_PATCH_OPS + 1 overflows");
+    uint8_t buf[64];
+    am_pw_begin(&w, buf, sizeof(buf), false);
+    for (uint32_t i = 0; i < 16U; ++i) am_pw_create(&w, i + 1U, AM_VIEW_BOX);
+    need(w.overflow && w.len <= sizeof(buf) && w.ops == (sizeof(buf) - AM_AMBP_HDR_SIZE) / 6U,
+         "buffer writer stops at its first overflow");
+    puts("[PASS] count_only AMBP writer measures exact FULL_RESET op/byte totals past an overflow");
 }
 
 /* ========================================================================= */
@@ -721,6 +748,7 @@ static void test_live_ui_v1_runtime(void) {
 int main(void) {
     test_golden_amev_vectors();
     test_amev_overcount_precedence();
+    test_count_only_exact_totals();
     test_golden_eff_native_framing();
     test_live_ui_v1_runtime();
     puts("\n[PASS] Slice M1 AM_PROFILE_UI_V1 Core Acceptance Suite");
