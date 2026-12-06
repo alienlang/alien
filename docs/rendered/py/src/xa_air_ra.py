@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 183 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 191 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -661,7 +661,7 @@ def xa_air_ra_vec_has_p(v, x: int) -> bool:
 
 # Constructs a target register descriptor with pre-indexed class maps and combined unprotected pools, plus the
 # register numbering the linear scan works in (slots 23..27: index -> name vector, name -> index map, caller-saved
-# mask, and the nine candidate pools as index lists with their masks, see xa-air-ra-lx-cand-code).
+# mask, and the ten candidate pools as index lists with their masks, see xa-air-ra-lx-cand-code).
 def xa_air_ra_mk_target(name: str, root: XaAirRaRegList, rawsave: XaAirRaRegList, scratch: XaAirRaRegList, fp: XaAirRaRegList, fpsave: XaAirRaRegList, pinned: XaAirRaRegList, reserved: XaAirRaRegList, stack_align: int, args: XaAirRaRegList, rets: XaAirRaRegList) -> list[Any]:
     names = xa_append_fast(root, xa_append_fast(rawsave, xa_append_fast(scratch, xa_append_fast(fp, fpsave))))
     _lim = (
@@ -679,7 +679,8 @@ def xa_air_ra_mk_target(name: str, root: XaAirRaRegList, rawsave: XaAirRaRegList
         xa_append_fast(xa_append_fast(scratch, rawsave), root),
         fpsave,
         xa_append_fast(fp, fpsave),
-        fp
+        fp,
+        xa_append_fast(root, scratch)
     ]
     ipools = xa_air_ra_tgt_idx_pools(pools, idx_m, None)
     return [
@@ -806,11 +807,11 @@ def xa_air_ra_tgt_reg_idx_map(tgt: list[Any]):
 def xa_air_ra_tgt_caller_mask(tgt: list[Any]) -> int:
     return tgt[25]
 
-# Accessor for the nine candidate pools as register index lists (see xa-air-ra-lx-cand-code for the numbering).
+# Accessor for the ten candidate pools as register index lists (see xa-air-ra-lx-cand-code for the numbering).
 def xa_air_ra_tgt_idx_pools_vec(tgt: list[Any]) -> list[Any]:
     return tgt[26]
 
-# Accessor for the fixnum masks of the nine candidate pools.
+# Accessor for the fixnum masks of the ten candidate pools.
 def xa_air_ra_tgt_pool_mask_vec(tgt: list[Any]) -> list[Any]:
     return tgt[27]
 
@@ -2288,4 +2289,90 @@ def xa_air_ra_rpo_order_cv(mfn, cold_v):
         reach_rpo = tail(res0)
         all_rpo = xa_air_ra_rpo_unreached_loop(1, nblks, blks, cold_v, heads, head(res0), reach_rpo)
         return all_rpo
+
+# Fills `pv[b]` with the position of block `b` in the order `ord` (from position `k`); ids outside `pv` are skipped.
+# local
+# !unique: pv: !i64-vec, -> !i64-vec
+def xa_air_ra_ld_pos_fill(ord, k: int, pv: list[int]) -> list[int]:
+    if (ord is None):
+        return pv
+    else:
+        b = head(ord)
+        return xa_air_ra_ld_pos_fill(tail(ord), al_wrap((k + 1)), (i64_vec_set(pv, b, k) if ((b >= 0) and (b < al_len(pv))) else pv))
+
+# Conses the retreating edges `(h . b)` of block `b` (position `bp`) to its successors `succs` onto `acc`.
+def xa_air_ra_ld_edges_succs(succs, b, bp, posv, n, acc):
+    if (succs is None):
+        return acc
+    else:
+        s = head(succs)
+        return xa_air_ra_ld_edges_succs(tail(succs), b, bp, posv, n, (
+            cons(cons(s, b), acc)
+            if ((s >= 0) and (s < n) and (al_vec_ref(posv, s) >= 0) and (al_vec_ref(posv, s) <= bp))
+            else acc
+        ))
+
+# Retreating edges `(header . latch)` of the blocks of `ord`, consed onto `acc`.
+def xa_air_ra_ld_edges(ord, blks, posv, n, acc):
+    if (ord is None):
+        return acc
+    else:
+        b = head(ord)
+        return xa_air_ra_ld_edges(tail(ord), blks, posv, n, xa_air_ra_ld_edges_succs((al_vec_ref(blks, b))[5], b, al_vec_ref(posv, b), posv, n, acc))
+
+# Conses the predecessor entries `pv[base + k]` for `k` in [k, e) (xa-air-ra-liv-preds-pv) onto `stk`.
+def xa_air_ra_ld_preds(pv, base, k, e, stk):
+    if (k >= e):
+        return stk
+    else:
+        return xa_air_ra_ld_preds(pv, base, al_wrap((k + 1)), e, cons(al_vec_ref(pv, al_wrap((base + k))), stk))
+
+# Natural-loop walk of header `h` (position `hp`) over the vector `dm` (`dm[b]`: depth, `dm[n + b]`: the last
+# header walk that reached b, plus one): pops `stk`, and a block first reached in this walk, not above h in the
+# order, gains one depth level and, unless it is h, pushes its predecessors (table `pv`).
+# local
+# !unique: dm: !i64-vec, -> !i64-vec
+def xa_air_ra_ld_walk(stk, h: int, hp: int, posv, pv, n: int, dm: list[int]) -> list[int]:
+    if (stk is None):
+        return dm
+    else:
+        b = head(stk)
+        if (al_num_eq(al_vec_ref(dm, al_wrap((n + b))), al_wrap((h + 1))) or (al_vec_ref(posv, b) < hp)):
+            return xa_air_ra_ld_walk(tail(stk), h, hp, posv, pv, n, dm)
+        else:
+            d = al_vec_ref(dm, b)
+            return xa_air_ra_ld_walk((
+                tail(stk)
+                if al_num_eq(b, h)
+                else xa_air_ra_ld_preds(pv, al_wrap((2 * n)), xa_air_ra_lp_start(pv, b), al_vec_ref(pv, b), tail(stk))
+            ), h, hp, posv, pv, n, i64_vec_set(i64_vec_set(dm, al_wrap((n + b)), al_wrap((h + 1))), b, al_wrap((d + 1))))
+
+# The leading latches of header `h` in the header-sorted edges `hl`, consed onto `acc`: `(latches . rest)`.
+def xa_air_ra_ld_latches(hl, h, acc):
+    if (pairp(hl) and al_num_eq(head(head(hl)), h)):
+        return xa_air_ra_ld_latches(tail(hl), h, cons(tail(head(hl)), acc))
+    else:
+        return cons(acc, hl)
+
+# One natural-loop walk per header of the header-sorted retreating edges `hl`, started from its latches.
+# local
+# !unique: dm: !i64-vec, -> !i64-vec
+def xa_air_ra_ld_groups(hl, posv, pv, n: int, dm: list[int]) -> list[int]:
+    if (hl is None):
+        return dm
+    else:
+        h = head(head(hl))
+        g = xa_air_ra_ld_latches(hl, h, [h])
+        return xa_air_ra_ld_groups(tail(g), posv, pv, n, xa_air_ra_ld_walk(head(g), h, al_vec_ref(posv, h), posv, pv, n, dm))
+
+# Natural-loop nesting depth of every block of `blks` laid out in `ord`: an i64-vec whose slot b is block b's depth
+# (the slots past the block count are walk scratch), or nil when the order has no retreating edge (no loop).
+def xa_air_ra_loop_depths(ord, blks):
+    n = al_len(blks)
+    posv = xa_air_ra_ld_pos_fill(ord, 0, ([-1] * n))
+    hl = xa_air_ra_ld_edges(ord, blks, posv, n, None)
+    if (hl is None):
+        return None
+    else:
+        return xa_air_ra_ld_groups(xa_air_ra_sort_car(hl), posv, xa_air_ra_liv_preds_pv(blks, n), n, ([0] * (al_wrap((2 * n)))))
 
