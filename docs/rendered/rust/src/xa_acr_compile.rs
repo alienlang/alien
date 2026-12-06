@@ -1609,7 +1609,7 @@ fn xa_acr_lib_free_routines() -> Val {
                             vec![
                                 sym("if"),
                                 vec![sym("!="), sym("up"), 0],
-                                vec![sym("call-void"), "rt_pal_munmap_raw", sym("up"), 65536]
+                                vec![sym("call-void"), "rt_pal_munmap_raw", sym("up"), 69632]
                             ]
                         ],
                         vec![sym("set!"), sym("us"), vec![sym("+"), sym("us"), 1]]

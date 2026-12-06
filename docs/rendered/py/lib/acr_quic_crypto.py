@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 78 fns, 1 structs | 0 effectful]
+# [Alien pure view (python) | 83 fns, 2 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -36,7 +36,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_quic_crypto
 
-# export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv
+# export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv
 
 import acr_tls as tls
 
@@ -245,6 +245,61 @@ def acr_quic_crypto__quic_packet_keys(cipher: int, secret: str) -> list[str]:
 def acr_quic_crypto__quic_ku_secret(secret: str) -> str:
     return tls.hkdf_expand_label(secret, "quic ku", "", 32)
 
+# Alias of quic-ku-secret: RFC 9001 Section 6.1 next-generation 1-RTT application traffic secret.
+def acr_quic_crypto__quic_next_app_secret(secret: str) -> str:
+    return acr_quic_crypto__quic_ku_secret(secret)
+
+# RFC 9001 Section 6.6 AEAD confidentiality packet-count limit per key phase (2^23 for AES-GCM, 2^53 cap for ChaCha20).
+def acr_quic_crypto__quic_aead_conf_limit(cipher: int) -> int:
+    if al_num_eq(cipher, acr_quic_crypto__cipher_chacha20_poly1305()):
+        return 9007199254740991
+    else:
+        return 8388608
+
+# RFC 9001 Section 6.6 AEAD integrity failed-packet limit per connection (2^52 for AES-GCM, 2^36 for ChaCha20).
+def acr_quic_crypto__quic_aead_integ_limit(cipher: int) -> int:
+    if al_num_eq(cipher, acr_quic_crypto__cipher_chacha20_poly1305()):
+        return 68719476736
+    else:
+        return 4503599627370496
+
+# Unmasked 1-RTT short header ready for AEAD verification under current, previous, or next-generation keys.
+@dataclass(frozen=True)
+class AcrQuicCrypto__UnmaskedShort:
+    pn: int
+    hdr: str
+    ct_off: int
+    b0: int
+
+# Remove RFC 9001 header protection from a 1-RTT short header once (hp key never rotates across key updates).
+def acr_quic_crypto__unmask_short_cipher(cipher: int, pkt: str, pnoff: int, end: int, hp: str, largest: int) -> AcrQuicCrypto__UnmaskedShort | None:
+    klen = acr_quic_crypto__quic_key_len(cipher)
+    if ((not (al_num_eq(cipher, acr_quic_crypto__cipher_aes_128_gcm()) or
+            al_num_eq(cipher, acr_quic_crypto__cipher_aes_256_gcm()) or
+            al_num_eq(cipher, acr_quic_crypto__cipher_chacha20_poly1305()))) or
+        (not al_num_eq(al_len(hp), klen)) or
+        (pnoff < 1) or
+        (al_wrap((pnoff + 20)) > end) or
+        (end > al_len(pkt)) or
+        (not al_num_eq((al_at(pkt, 0) & 128), 0))):
+        return None
+    else:
+        mask = acr_quic_crypto__quic_hp_mask_for(cipher, hp, al_sub(pkt, al_wrap((pnoff + 4)), al_wrap((pnoff + 20))))
+        b0 = (al_at(pkt, 0) ^ (al_at(mask, 0) & 31))
+        pnlen = al_wrap(((b0 & 3) + 1))
+        pnraw = w.xor_bytes(al_sub(pkt, pnoff, al_wrap((pnoff + pnlen))), al_sub(mask, 1, al_wrap((1 + pnlen))))
+        pn = w.pn_decode(largest, w.be_int(pnraw, 0, al_len(pnraw), 0), al_wrap((8 * pnlen)))
+        hdr = (w.b1(b0) + al_sub(pkt, 1, pnoff) + pnraw)
+        return acr_quic_crypto__make_unmaskedshort(pn, hdr, al_wrap((pnoff + pnlen)), b0)
+
+# Authenticate and decrypt a previously unmasked 1-RTT short header packet with candidate (key, iv).
+def acr_quic_crypto__open_short_unmasked(cipher: int, pkt: str, u: AcrQuicCrypto__UnmaskedShort, end: int, key: str, iv: str) -> str | None:
+    klen = acr_quic_crypto__quic_key_len(cipher)
+    if ((not al_num_eq(al_len(key), klen)) or (not al_num_eq(al_len(iv), 12))):
+        return None
+    else:
+        return acr_quic_crypto__quic_aead_open(cipher, key, w.pn_nonce(iv, acr_quic_crypto__unmaskedshort_pn(u)), acr_quic_crypto__unmaskedshort_hdr(u), al_sub(pkt, acr_quic_crypto__unmaskedshort_ct_off(u), end))
+
 # Encrypt payload under hdr and apply RFC 9001 header protection with an explicit suite.
 # local
 def acr_quic_crypto__protect_raw(cipher: int, hdr: str, pnoff: int, pnlen: int, pn: int, payload: str, key: str, iv: str, hp: str, long: bool) -> str:
@@ -452,10 +507,10 @@ def acr_quic_crypto__pick_cipher(s: str, p: int, end: int, pref: int, has_aes: b
                 return acr_quic_crypto__cipher_chacha20_poly1305()
             else:
                 return 0
-        elif al_truthy(has_cc):
-            return acr_quic_crypto__cipher_chacha20_poly1305()
         elif al_truthy(has_aes):
             return acr_quic_crypto__cipher_aes_128_gcm()
+        elif al_truthy(has_cc):
+            return acr_quic_crypto__cipher_chacha20_poly1305()
         else:
             return 0
     else:

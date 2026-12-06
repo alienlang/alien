@@ -1877,14 +1877,16 @@ fn xav_amir_rt_arity_acr(nm: String) -> i64 {
     } else if al_truthy(&(string_eq_at(nm, 7, "udp_"))) {
         if (nm == "rt_acr_udp_close") {
             1
-        } else if (nm == "rt_acr_udp_bind") {
+        } else if ((nm == "rt_acr_udp_bind") || (nm == "rt_acr_udp_set_gro")) {
             2
-        } else if (nm == "rt_acr_udp_recv_from") {
+        } else if ((nm == "rt_acr_udp_recv_from") || (nm == "rt_acr_udp_recv_gro")) {
             3
-        } else if (nm == "rt_acr_udp_recv_batch") {
+        } else if ((nm == "rt_acr_udp_recv_batch") || (nm == "rt_acr_udp_gro_split")) {
             4
         } else if ((nm == "rt_acr_udp_send_batch") || (nm == "rt_acr_udp_send_to")) {
             5
+        } else if (nm == "rt_acr_udp_send_gso") {
+            6
         } else {
             -1
         }
