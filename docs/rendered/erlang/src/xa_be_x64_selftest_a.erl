@@ -10060,7 +10060,7 @@ xa_be_x64_air_elf_cli() ->
         [4, 0, 231],
         [53]
     ],
-    Sst = xa_stream_add_ir(xa_append_fast(StartIr, FnIr), 4194304, xa_stream_new(176, nil)),
+    Sst = xa_stream_add_ir(xa_append_fast(StartIr, FnIr), 4194304, xa_stream_new(xa_elf_code_off(), nil)),
     Udata = xa_append_fast(lists:reverse(xa_cmod_xcmdata(CmodOut)), [[50], [0, "tc_stub"], [49, 4096]]),
     Elf = xa_stream_finish_elf_opts(Sst, nil, Udata, 0, nil),
     xa_obj_write_file(OutPath, xa_chunks_to_bytes(al_cdr(Elf))),

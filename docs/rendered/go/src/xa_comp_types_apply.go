@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 63 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 64 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -149,13 +149,102 @@ func xaGtypEvalHoBi(hn any, argc any, args_orig any, arg_vals any, env any, stat
 	)
 }
 
+// Type-checks `(map-fold fn init m)`: unifies `m`'s key/value types into `fn`'s `(acc k v)` parameters,
+// enforces callback effect bounds, checks the second fold step with `fn`'s return type, and joins `init` with it.
+// local
+func xaGtypApplyMapFold(hn any, args_orig any, arg_vals any, env any, state any, dyn any) any {
+	gid := alTail(dyn)
+	uk := []any{"uv", gid}
+	uv := []any{"uv", (gid + 1)}
+	uacc := []any{"uv", (gid + 2)}
+	uret := []any{"uv", (gid + 3)}
+	fexp := []any{"fn", []any{uacc, uk, uv}, uret}
+	dyn0 := alCons(alHead(dyn), (gid + 4))
+	tm := xaGtypVnUnindex(xaGtypDeref(nth(2, arg_vals), alHead(dyn0)))
+	isGmap := (pairp(tm) &&
+		(alEqual(alHead(tm), "g") || alEqual(alHead(tm), "m")) &&
+		alEqual(nth(1, tm), "map"))
+	isUnkM := alOr(
+		(tm == nil),
+		func() any {
+			return alOr(
+				alEqual(tm, "map"),
+				func() any {
+					return alOr((pairp(tm) && alEqual(alHead(tm), "uv")), func() any { return xaGtrecTermP(tm) })
+				},
+			)
+		},
+	)
+	dyn1 := func() any {
+		if alTruthy(isUnkM) {
+			return alCons(xaGtypAbsorbUnkDeep(uv, xaGtypAbsorbUnkDeep(uk, alHead(dyn0))), alTail(dyn0))
+		} else if (alTruthy(isGmap) || alEqual(tm, "__err__")) {
+			return dyn0
+		} else {
+			panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to map-fold expected map, got ", xaGtypFmtEval(tm, alHead(dyn0), nil)))))
+		}
+	}()
+	mexp := func() any { if alTruthy(isGmap) { return []any{"g", "map", []any{uk, uv}} }; return nil }()
+	exps := []any{fexp, uacc, mexp}
+	dyn2 := xaGtypChkArgPairs(hn, arg_vals, exps, state, dyn1)
+	_sl := xaGtypChkStrictLamArgs(args_orig, exps, state, dyn2)
+	dyn3 := xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, exps, env, state, dyn2)
+	ft := xaGtypDeref(nth(0, arg_vals), alHead(dyn3))
+	_efok := func() any { if (pairp(ft) && alEqual(alHead(ft), "fn")) { return xaGtypChkCallEffAllowed(hn, xaGtypFnEff(ft), state) }; return true }()
+	tinit := xaGtypOwnUvOrNil(xaGtypResolveEval(uacc, alHead(dyn3), nil), (gid + 2))
+	tret := xaGtypOwnUvOrNil(xaGtypResolveEval(uret, alHead(dyn3), nil), (gid + 3))
+	dyn4 := func() any {
+		if ((!(tret == nil)) && (!(alEqual(tret, "__err__")))) {
+			gid4 := alTail(dyn3)
+			uret2 := []any{"uv", gid4}
+			rk := xaGtypResolveEval(uk, alHead(dyn3), nil)
+			rv := xaGtypResolveEval(uv, alHead(dyn3), nil)
+			fexp2 := []any{"fn", []any{tret, rk, rv}, uret2}
+			f0 := nth(0, args_orig)
+			dyn4a := alCons(alHead(dyn3), (gid4 + 1))
+			if (pairp(f0) && symbolp(alHead(f0)) && alEqual(alStr(alHead(f0)), "lambda")) {
+				return xaGtypRefineLambdaArgs(hn, []any{f0}, []any{nth(0, arg_vals)}, []any{fexp2}, env, state, dyn4a)
+			} else {
+				return xaGtypChkArgPairs(hn, []any{nth(0, arg_vals)}, []any{fexp2}, state, dyn4a)
+			}
+		} else {
+			return dyn3
+		}
+	}()
+	if alEqual(tinit, "__err__") {
+		return alCons(tret, dyn4)
+	} else if alEqual(tret, "__err__") {
+		return alCons(tinit, dyn4)
+	} else if (tinit == nil) {
+		return alCons(func() any { if alTruthy(xaGtypClaimBotP([]any{tret}, alHead(dyn4))) { return nil }; return tret }(), dyn4)
+	} else if (tret == nil) {
+		return alCons(func() any { if alTruthy(xaGtypClaimBotP([]any{tinit}, alHead(dyn4))) { return nil }; return tinit }(), dyn4)
+	} else {
+		ur := xaGtypUnifyOne(tinit, tret, dyn4)
+		if alTruthy(alHead(ur)) {
+			dyn5 := alTail(ur)
+			return alCons(xaGtypBotKeep(tinit, tret, alHead(dyn5)), dyn5)
+		} else {
+			ur2 := xaGtypUnifyOne(tret, tinit, dyn4)
+			if alTruthy(alHead(ur2)) {
+				dyn5 := alTail(ur2)
+				return alCons(xaGtypBotKeep(tret, tinit, alHead(dyn5)), dyn5)
+			} else {
+				return alCons([]any{"u", tinit, tret}, dyn4)
+			}
+		}
+	}
+}
+
 // Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
-// `pmap`, `pfold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
+// `pmap`, `pfold`, `map-fold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
 // `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
 // effectful callback extracted from a container still demands its capability instead of escaping unchecked;
 // its arguments meet the parameters they fill first (`xa-gtyp-chk-apply-claims`).
 func xaGtypEvalHoBiCore(hn any, argc any, args_orig any, arg_vals any, env any, state any, dyn any) any {
-	if (alEqual(hn, "funcall") && pairp(arg_vals)) {
+	if (alEqual(hn, "map-fold") && alEqual(argc, 3)) {
+		return xaGtypApplyMapFold(hn, args_orig, arg_vals, env, state, dyn)
+	} else if (alEqual(hn, "funcall") && pairp(arg_vals)) {
 		_sl0 := func() any { if pairp(args_orig) { return xaGtypChkStrictLamArgs([]any{alHead(args_orig)}, nil, state, dyn) }; return true }()
 		return xaGtypCallFnType(
 			"funcall",

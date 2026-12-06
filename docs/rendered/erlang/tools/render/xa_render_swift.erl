@@ -1712,21 +1712,29 @@ xar_sw_render_std_builtin(Hn, Args, N, Env, Stbl) ->
                                                                                     (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ ".merging([" ++ xar_sw_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ": " ++ V ++ "]) { _, new in new }");
                                                                                     false -> case (al_truthy(xar_str_eq2(Hn, "del", "map-del")) andalso (N =:= 2)) of
                                                                                         true -> (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ ".filter { $0.key != " ++ xar_sw_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ " }");
-                                                                                        false -> case (((Hn =:= "string-length") orelse
-                                                                                                (Hn =:= "vec-len") orelse
-                                                                                                (Hn =:= "map-len") orelse
-                                                                                                (Hn =:= "length") orelse
-                                                                                                (Hn =:= "i64-vec-len") orelse
-                                                                                                (Hn =:= "f64-vec-len") orelse
-                                                                                                (Hn =:= "i32-vec-len") orelse
-                                                                                                (Hn =:= "f32-vec-len") orelse
-                                                                                                (Hn =:= "u8-vec-len") orelse
-                                                                                                (Hn =:= "len")) andalso
-                                                                                            (N =:= 1)) of
-                                                                                            true -> ("Int64(" ++ xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ ".count)");
-                                                                                            false -> case ((Hn =:= "print") andalso (N >= 1)) of
-                                                                                                true -> ("print(" ++ string_join(xar_sw_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                false -> nil
+                                                                                        false -> case ((Hn =:= "map-fold") andalso (N =:= 3)) of
+                                                                                            true -> {values, FnNm, E1} = xar_sw_env_alloc(mf_fn, Env),
+                                                                                            {values, InitNm, E2} = xar_sw_env_alloc(mf_init, E1),
+                                                                                            {values, MapNm, E3} = xar_sw_env_alloc(mf_map, E2),
+                                                                                            {values, AccNm, E4} = xar_sw_env_alloc(mf_acc, E3),
+                                                                                            {values, KvNm, _E5} = xar_sw_env_alloc(mf_kv, E4),
+                                                                                            ("({ let " ++ FnNm ++ " = " ++ xar_sw_render_expr(al_car(Args), Env, Stbl) ++ "; let " ++ InitNm ++ " = " ++ xar_sw_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ "; let " ++ MapNm ++ " = " ++ xar_sw_render_expr(al_car(al_cdr(al_cdr(Args))), Env, Stbl) ++ "; return " ++ MapNm ++ ".reduce(" ++ InitNm ++ ") { " ++ AccNm ++ ", " ++ KvNm ++ " in " ++ FnNm ++ "(" ++ AccNm ++ ", " ++ KvNm ++ ".key, " ++ KvNm ++ ".value) } }())");
+                                                                                            false -> case (((Hn =:= "string-length") orelse
+                                                                                                    (Hn =:= "vec-len") orelse
+                                                                                                    (Hn =:= "map-len") orelse
+                                                                                                    (Hn =:= "length") orelse
+                                                                                                    (Hn =:= "i64-vec-len") orelse
+                                                                                                    (Hn =:= "f64-vec-len") orelse
+                                                                                                    (Hn =:= "i32-vec-len") orelse
+                                                                                                    (Hn =:= "f32-vec-len") orelse
+                                                                                                    (Hn =:= "u8-vec-len") orelse
+                                                                                                    (Hn =:= "len")) andalso
+                                                                                                (N =:= 1)) of
+                                                                                                true -> ("Int64(" ++ xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ ".count)");
+                                                                                                false -> case ((Hn =:= "print") andalso (N >= 1)) of
+                                                                                                    true -> ("print(" ++ string_join(xar_sw_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
+                                                                                                    false -> nil
+                                                                                                end
                                                                                             end
                                                                                         end
                                                                                     end

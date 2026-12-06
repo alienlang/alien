@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 82 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 86 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -707,6 +707,7 @@ function xavA64ChkInstG1(ins: readonly unknown[], fnName: string, idx: bigint, o
     case sym("csinc"):
     case sym("csinv"):
     case sym("csneg"):
+    case sym("fcsel-d"):
     {
       if (((n === 5n) &&
         al_truthy(xavA64Reg31P(nth(1n, ins))) &&
@@ -999,6 +1000,14 @@ function xavA64ChkInstG2(ins: readonly unknown[], fnName: string, idx: bigint, o
         return (fnName + "@" + al_str(idx) + ": unexpected operand on nullary op");
       }
     }
+    case sym("align32"):
+    {
+      if (((n === 1n) && (idx === 0n))) {
+        return "";
+      } else {
+        return (fnName + "@" + al_str(idx) + ": align32 is only allowed at function entry (index 0)");
+      }
+    }
     case sym("brk"):
     {
       if (((n === 2n) && al_truthy(xavA64FxP(nth(1n, ins))) && (nth(1n, ins) === 0n))) {
@@ -1134,6 +1143,18 @@ function xavA64ChkInstG2(ins: readonly unknown[], fnName: string, idx: bigint, o
         return "";
       } else {
         return (fnName + "@" + al_str(idx) + ": invalid NEON movi0 operand");
+      }
+    }
+    case sym("fmov-di"):
+    {
+      if (((n === 3n) &&
+        al_truthy(xavA64Reg31P(nth(1n, ins))) &&
+        al_truthy(xavA64FxP(nth(2n, ins))) &&
+        (nth(2n, ins) >= 0n) &&
+        (nth(2n, ins) <= 255n))) {
+        return "";
+      } else {
+        return (fnName + "@" + al_str(idx) + ": invalid fmov immediate operand");
       }
     }
     default:
@@ -1330,6 +1351,7 @@ function xavA64GprWriteMask(ins: readonly unknown[]): bigint {
     case sym("br"):
     case sym("ret"):
     case sym("nop"):
+    case sym("align32"):
     case sym("dmb-ish"):
     case sym("dmb-oshld"):
     case sym("dmb-osh"):
@@ -1403,6 +1425,7 @@ function xavA64GprWriteMask(ins: readonly unknown[]): bigint {
     case sym("fmadd-d"):
     case sym("fmsub-d"):
     case sym("fcmp-d"):
+    case sym("fcsel-d"):
     case sym("fmov-dd"):
     case sym("fmov-dx"):
     case sym("scvtf-dx"):
@@ -1447,6 +1470,7 @@ function xavA64GprWriteMask(ins: readonly unknown[]): bigint {
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
+    case sym("fmov-di"):
     case sym("v-rev32"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
@@ -1565,6 +1589,7 @@ function xavA64GprValReadMask(ins: readonly unknown[]): bigint {
     case sym("bcond"):
     case sym("ret"):
     case sym("nop"):
+    case sym("align32"):
     case sym("dmb-ish"):
     case sym("dmb-oshld"):
     case sym("dmb-osh"):
@@ -1630,6 +1655,7 @@ function xavA64GprValReadMask(ins: readonly unknown[]): bigint {
     case sym("fmadd-d"):
     case sym("fmsub-d"):
     case sym("fcmp-d"):
+    case sym("fcsel-d"):
     case sym("fmov-dd"):
     case sym("fmov-xd"):
     case sym("fcvtzs-xd"):
@@ -1673,6 +1699,7 @@ function xavA64GprValReadMask(ins: readonly unknown[]): bigint {
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
+    case sym("fmov-di"):
     case sym("v-umov-b"):
     case sym("v-umov-h"):
     case sym("v-umov-s"):
@@ -2468,6 +2495,12 @@ function xavA64CheckPtrEscape(ins: readonly unknown[], st: readonly unknown[], b
         ((lo === 8n) && (nth(1n, ins) === 29n)) ||
         ((lo === 16n) && (al_at(st, 15n)).has(nth(1n, ins)))))) {
       return "";
+    } else if ((al_eq(op, sym("stp-off")) &&
+      al_truthy(isCrec) &&
+      (lo === 0n) &&
+      (nth(2n, ins) === 29n) &&
+      (!((al_at(st, 17n) & xavBit(nth(1n, ins))) === 0n)))) {
+      return "";
     } else {
       return (fnName + "@" + al_str(idx) + ": forbidden store escaping TC/frame/stack pointer to memory");
     }
@@ -2486,6 +2519,79 @@ function xavA64StkBaseOff(base: bigint, st: readonly unknown[]): [boolean, bigin
   } else {
     return [null, 0n];
   }
+}
+
+/**
+ * Marker value in `consts` (slot 13) of a register holding a local code label address from `adr-lbl` (a catch
+ * handler); a far-negative fixnum, so arithmetic with it never yields an accepted offset or size.
+ */
+// local
+function xavA64CodeLblMark(): bigint {
+  return -1152921504606846975n;
+}
+
+/**
+ * True when register rt may be stored into catch record field f (byte offset): 0 the previous catch top (catch-top
+ * provenance), 8 the frame pointer x29, 16 a stack pointer, 24 a local code label (the handler).
+ */
+// local
+function xavA64CrecFieldOkP(rt: bigint, f: bigint, st: readonly unknown[]): boolean {
+  if ((f === 0n)) {
+    return (al_bool((rt < 31n)) && al_bool((!((al_at(st, 17n) & xavBit(rt)) === 0n))));
+  } else if ((f === 8n)) {
+    return al_bool((rt === 29n));
+  } else if ((f === 16n)) {
+    return al_bool((al_at(st, 15n)).has(rt));
+  } else if ((f === 24n)) {
+    return (
+      al_bool((al_at(st, 13n)).has(rt)) &&
+      al_bool((((al_at(st, 13n)).get(rt) ?? null) === xavA64CodeLblMark()))
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when store ins writes catch record fields from field offset f only with verified values: one `str-x` field,
+ * or the `stp-off` {previous top, x29} head at field 0.
+ */
+// local
+function xavA64CrecStoreOkP(ins: readonly unknown[], f: bigint, st: readonly unknown[]): boolean {
+  if (al_eq(head(ins), sym("str-x"))) {
+    return xavA64CrecFieldOkP(nth(1n, ins), f, st);
+  } else if (al_eq(head(ins), sym("stp-off"))) {
+    return (
+      (f === 0n)
+        ? (
+          al_truthy(xavA64CrecFieldOkP(nth(1n, ins), 0n, st))
+            ? xavA64CrecFieldOkP(nth(2n, ins), 8n, st)
+            : null
+        )
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when a store to the catch top [x28 + 208] installs a verified catch record, restores a previous catch top or
+ * installs the TC initial catch frame (x28 + 8704).
+ */
+// local
+function xavA64CatchTopSrcOkP(ins: readonly unknown[], st: readonly unknown[]): boolean {
+  const rt = nth(1n, ins);
+  return (
+    al_eq(head(ins), sym("str-x")) &&
+    (
+      al_bool((rt < 31n)) &&
+      (
+        al_bool((!(((al_at(st, 17n) | al_at(st, 19n)) & xavBit(rt)) === 0n))) ||
+        (al_bool((al_at(st, 14n)).has(rt)) && al_bool((((al_at(st, 14n)).get(rt) ?? null) === 8704n)))
+      )
+    )
+  );
 }
 
 /**
@@ -2524,7 +2630,7 @@ function xavA64CheckStore(ins: readonly unknown[], st: readonly unknown[], stric
         return "";
       } else if ((al_eq(op, sym("stp-pre")) && (base === 31n))) {
         const nsp = al_wrap((al_at(st, 0n) + lo));
-        const lim = (al_truthy(al_at(st, 1n)) ? al_at(st, 3n) : 0n);
+        const lim = ((al_truthy(al_at(st, 1n)) || al_truthy(al_at(st, 2n))) ? al_at(st, 3n) : 0n);
         if (((lo < 0n) && ((nsp & 15n) === 0n) && (al_wrap((nsp + 16n)) <= lim))) {
           return "";
         } else {
@@ -2537,7 +2643,7 @@ function xavA64CheckStore(ins: readonly unknown[], st: readonly unknown[], stric
           const [okb, boff] = xavA64StkBaseOff(base, st);
           const elo = al_wrap((boff + lo));
           const ehi = al_wrap((boff + hi));
-          const lim = (al_truthy(al_at(st, 1n)) ? al_at(st, 3n) : 0n);
+          const lim = ((al_truthy(al_at(st, 1n)) || al_truthy(al_at(st, 2n))) ? al_at(st, 3n) : 0n);
           if (((base === 31n) && (!((al_at(st, 0n) & 15n) === 0n)))) {
             return (fnName + "@" + al_str(idx) + ": unaligned stack pointer sp on sp-relative store");
           } else if ((elo < al_at(st, 0n))) {
@@ -2552,16 +2658,24 @@ function xavA64CheckStore(ins: readonly unknown[], st: readonly unknown[], stric
         const boff = ((base === 28n) ? 0n : (tcPtrs.get(base) ?? null));
         const elo = al_wrap((boff + lo));
         const ehi = al_wrap((boff + hi));
-        if (al_truthy(xavA64TcStoreSpanOkP(elo, ehi, strictP))) {
-          return "";
-        } else {
+        if ((!(al_truthy(xavA64TcStoreSpanOkP(elo, ehi, strictP))))) {
           return (fnName + "@" + al_str(idx) + ": forbidden write to private TC slot [x28 + " + al_str(elo) + "]");
+        } else if (((elo < 8736n) &&
+          (ehi > 8704n) &&
+          (!(al_truthy(xavA64CrecStoreOkP(ins, al_wrap((elo - 8704n)), st)))))) {
+          return (fnName + "@" + al_str(idx) + ": unverified catch record field store at [x28 + " + al_str(elo) + "]");
+        } else if (((elo < 216n) &&
+          (ehi > 208n) &&
+          ((!(elo === 208n)) || (!(ehi === 216n)) || (!(al_truthy(xavA64CatchTopSrcOkP(ins, st))))))) {
+          return (fnName + "@" + al_str(idx) + ": catch top [x28 + 208] set to an unverified catch record");
+        } else {
+          return "";
         }
       } else if (((base < 31n) && (!((crecM & xavBit(base)) === 0n)))) {
-        if ((al_eq(op, sym("str-x")) && ((lo === 0n) || (lo === 8n) || (lo === 16n) || (lo === 24n)))) {
+        if (al_truthy(xavA64CrecStoreOkP(ins, lo, st))) {
           return "";
         } else {
-          return (fnName + "@" + al_str(idx) + ": out-of-bounds store to catch record at offset " + al_str(lo));
+          return (fnName + "@" + al_str(idx) + ": unverified catch record field store at offset " + al_str(lo));
         }
       } else if (((base < 31n) && (!(((unkM | (al_at(st, 17n) | al_at(st, 18n))) & xavBit(base)) === 0n)))) {
         return (fnName + "@" + al_str(idx) + ": store through unknown-offset frame/TC pointer x" + al_str(base));
@@ -2831,7 +2945,6 @@ function xavA64StepUbnds(ins: readonly unknown[], ubnds: XaiIntIntMap, um: bigin
       }
     }
     case sym("and-bm"):
-    case sym("and-bm0"):
     {
       const rd = nth(1n, ins);
       const immr = nth(3n, ins);
@@ -2897,7 +3010,9 @@ function xavA64StepUbnds(ins: readonly unknown[], ubnds: XaiIntIntMap, um: bigin
 // local
 function xavA64StepConsts(ins: readonly unknown[], consts: XaiIntIntMap, wmask: bigint): XaiIntIntMap {
   const op = head(ins);
-  if ((al_eq(op, sym("movz")) && (nth(1n, ins) < 31n))) {
+  if ((al_eq(op, sym("adr-lbl")) && (nth(1n, ins) < 31n) && al_truthy(xavA64LocalLblP(nth(2n, ins))))) {
+    return mapPut(consts, nth(1n, ins), xavA64CodeLblMark());
+  } else if ((al_eq(op, sym("movz")) && (nth(1n, ins) < 31n))) {
     const rd = nth(1n, ins);
     const imm = nth(2n, ins);
     const hw = nth(3n, ins);
@@ -2957,7 +3072,13 @@ function xavA64StepFrame(ins: readonly unknown[], st: readonly unknown[], wmask:
   } else if ((al_eq(op, sym("ldp-post")) && (nth(3n, ins) === 31n))) {
     const d = al_wrap((8n * nth(4n, ins)));
     const nsp = al_wrap((sp + d));
-    if (((d > 0n) && ((d & 15n) === 0n) && (nsp <= (al_truthy(fr) ? fpo : 0n)))) {
+    if (((!((wmask & (xavBit(29n) | xavBit(30n))) === 0n)) &&
+      (!(al_equal(ins, [sym("ldp-post"), 9n, 30n, 31n, 2n]) &&
+        (!((al_at(st, 20n) & 4n) === 0n)) &&
+        (al_at(st, 21n) < 0n) &&
+        (sp === al_at(st, 21n)))))) {
+      return [null, sp, fr, fps, fpo, (fnName + "@" + al_str(idx) + ": ldp-post reloads x29/x30 from an unverified stack slot")];
+    } else if (((d > 0n) && ((d & 15n) === 0n) && (nsp <= ((al_truthy(fr) || al_truthy(fps)) ? fpo : 0n)))) {
       return [true, nsp, fr, fps, fpo, ""];
     } else {
       return [null, sp, fr, fps, fpo, (fnName + "@" + al_str(idx) + ": unbalanced ldp-post on sp")];
@@ -2996,7 +3117,7 @@ function xavA64StepFrame(ins: readonly unknown[], st: readonly unknown[], wmask:
       );
       if ((!((nsp & 15n) === 0n))) {
         return [null, sp, fr, fps, fpo, (fnName + "@" + al_str(idx) + ": unaligned stack pointer sp (" + al_str(nsp) + ")")];
-      } else if ((nsp > (al_truthy(fr) ? fpo : 0n))) {
+      } else if ((nsp > ((al_truthy(fr) || al_truthy(fps)) ? fpo : 0n))) {
         return [null, sp, fr, fps, fpo, (fnName + "@" + al_str(idx) + ": stack pointer sp raised above frame base")];
       } else {
         return [true, nsp, fr, fps, fpo, ""];
@@ -3006,7 +3127,7 @@ function xavA64StepFrame(ins: readonly unknown[], st: readonly unknown[], wmask:
     if (((nth(2n, ins) === 31n) && consts.has(nth(3n, ins)))) {
       const mag = (consts.get(nth(3n, ins)) ?? null);
       const nsp = (al_eq(op, sym("sub-ext")) ? al_wrap((sp - mag)) : al_wrap((sp + mag)));
-      if (((mag > 0n) && ((nsp & 15n) === 0n) && (nsp <= (al_truthy(fr) ? fpo : 0n)))) {
+      if (((mag > 0n) && ((nsp & 15n) === 0n) && (nsp <= ((al_truthy(fr) || al_truthy(fps)) ? fpo : 0n)))) {
         return [true, nsp, fr, fps, fpo, ""];
       } else {
         return [null, sp, fr, fps, fpo, (fnName + "@" + al_str(idx) + ": unaligned or out-of-range sp ext adjustment")];
@@ -3091,7 +3212,13 @@ function xavA64StepPtrs(ins: readonly unknown[], st: readonly unknown[], wmask: 
       al_eq(op, sym("ldursb-x"))) &&
     (rbit > 0n))) {
     const [isTc, toff] = xavA64TcBaseOff(nth(2n, ins), tcIn);
-    if ((!al_truthy(isTc))) {
+    if (((!al_truthy(isTc)) &&
+      al_eq(op, sym("ldr-x")) &&
+      (nth(3n, ins) === 0n) &&
+      (nth(2n, ins) < 31n) &&
+      (!(((ctopIn | crecIn) & xavBit(nth(2n, ins))) === 0n)))) {
+      return [tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0];
+    } else if ((!al_truthy(isTc))) {
       return [tc0, stk0, unk0, ctop0, ccand0, crec0];
     } else if ((al_eq(op, sym("ldr-x")) && (al_wrap((toff + nth(3n, ins))) === 208n))) {
       return [tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0];
@@ -3939,7 +4066,9 @@ export function xavA64VerifyFn(fent: readonly unknown[], fnEntries: XaiStrSet, s
     } else {
       const imap = vec(...insts);
       const i0 = al_at(imap, 0n);
-      if ((!(pairp(i0) && al_eq(head(i0), sym("lbl")) && al_equal(nth(1n, i0), fnName)))) {
+      const hasAlign = (pairp(i0) && (al_eq(head(i0), sym("align32")) && al_bool((n > 1n))));
+      const entryIns = (al_truthy(hasAlign) ? al_at(imap, 1n) : i0);
+      if ((!(pairp(entryIns) && al_eq(head(entryIns), sym("lbl")) && al_equal(nth(1n, entryIns), fnName)))) {
         return [null, (fnName + ": AArch64 function must start with (lbl \"" + fnName + "\")"), 0n];
       } else {
         const pe = xavA64PrecheckLoop(imap, 0n, n, null, fnName);

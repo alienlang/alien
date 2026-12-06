@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 228 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 230 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xan_t9c_lc/1, xan_t9c_ty_key/1, xan_t9c_ty_mem_p/2, xan_t9c_scalar_type_p/1, xan_t9c_modeled_type_p/2, xan_t9c_type_expr_p/1, xan_t9c_type_exprs_p/1, xan_t9c_ty_head/1, xan_t9c_car_ty/1, xan_t9c_cdr_ty/1, xan_t9c_vec_elem_ty/1, xan_t9c_env_type_p/2, xan_t9c_mts_sfields/2, xan_t9c_mts_dfields/2, xan_t9c_mts_cands/2, xan_t9c_mts_seed/2, xan_t9c_mts_fields_ok_p/2, xan_t9c_mts_round/4, xan_t9c_mts_fix/3, xan_t9c_mts/1, xan_t9c_sop_fields/4, xan_t9c_sop_struct/3, xan_t9c_sop_var/3, xan_t9c_sop_vfields/3, xan_t9c_sop_data/3, xan_t9c_sops/2, xan_t9c_hex/1, xan_t9c_zenc_loop/4, xan_t9c_zenc/1, xan_t9c_last_uu/3, xan_t9c_meth_base/2, xan_t9c_impl_name/3, xan_t9c_inst_sfx/2, xan_t9c_inst_name/2, xan_t9c_impl_key/2, xan_t9c_meth_key/3, xan_t9c_gt_traits/1, xan_t9c_gt_mmap/1, xan_t9c_gt_implset/1, xan_t9c_gt_implmeth/1, xan_t9c_gt_impltypes/1, xan_t9c_gt_gmap/1, xan_t9c_gt_rmap/1, xan_t9c_gt_imap/1, xan_t9c_gt_mts/1, xan_t9c_gt_smap/1, xan_t9c_hdr_name/1, xan_t9c_any_constraint_p/1, xan_t9c_constrained_hdr_p/1, xan_t9c_present_p/1, xan_t9c_push_vec/3, xan_t9c_scan_reserved/1, xan_t9c_has_letter_p/2, xan_t9c_syntax_name_p/1, xan_t9c_reserved_name_p/1, xan_t9c_refined_ty_p/1, xan_t9c_ty_base/1, xan_t9c_mtype_ok_p/3, xan_t9c_parse_mparams/6, xan_t9c_parse_contracts/3, xan_t9c_trec_supers/1, xan_t9c_mrec_default/1, xan_t9c_parse_method/4, xan_t9c_parse_default_method/4, xan_t9c_parse_method_sig/5, xan_t9c_parse_trait_item/4, xan_t9c_parse_methods/6, xan_t9c_reg_methods/3, xan_t9c_parse_super/4, xan_t9c_parse_supers_loop/6, xan_t9c_parse_supers/4, xan_t9c_super_add/4, xan_t9c_super_list/4, xan_t9c_super_closure/2, xan_t9c_check_super_types/4, xan_t9c_check_super_impls/4, xan_t9c_add_trait/4, xan_t9c_find_method/2, xan_t9c_params_match_p/4, xan_t9c_split_impl_tail/3, xan_t9c_binds_result_p/1, xan_t9c_parse_impl_def/5, xan_t9c_parse_impl_defs/7, xan_t9c_check_complete/4, xan_t9c_fill_defaults/8, xan_t9c_add_impl_type/3, xan_t9c_add_impl/6, xan_t9c_ty_depth/1, xan_t9c_ty_depth_list/2, xan_t9c_pimpl_depth_cap/0, xan_t9c_pimpl_cap/0, xan_t9c_pimpl_form_p/1, xan_t9c_tvs_all_used_p/2, xan_t9c_parse_pimpl/2, xan_t9c_pimpl_key/1, xan_t9c_check_pimpl_overlap/2, xan_t9c_bm_complete_p/2, xan_t9c_bounds_ok_p/4, xan_t9c_subst_def/4, xan_t9c_subst_defs/5, xan_t9c_pimpl_try/8, xan_t9c_pimpl_tys/5, xan_t9c_pimpl_round/5, xan_t9c_pimpl_fix/6, xan_t9c_demand_add/2, xan_t9c_demand_add_list/2, xan_t9c_collect_demand/2, xan_t9c_container_ty_p/1, xan_t9c_rest_param_p/1, xan_t9c_parse_trait_bounds/5, xan_t9c_parse_bounds_closed/3, xan_t9c_parse_ghdr/7, xan_t9c_parse_generic/2, xan_t9c_ret_ref_p/3, xan_t9c_ret_base/3, xan_t9c_def_ret/2, xan_t9c_fieldspecs_ok_p/1, xan_t9c_var_field_names/3, xan_t9c_data_names/2, xan_t9c_decl_names/1, xan_t9c_module_names/2, xan_t9c_add_decl_names/2, xan_t9c_collect_loop/10, xan_t9c_collect_pimpls/3, xan_t9c_emit_geninsts/3, xan_t9c_hdr_tvs/2, xan_t9c_add_sig/3, xan_t9c_check_name_clashes/3, xan_t9c_tuple_cons/3, xan_t9c_tuple_join/3, xan_t9c_filter_types/3, xan_t9c_intersect_types_loop/3, xan_t9c_intersect_types/2, xan_t9c_tuples/2, xan_t9c_check_constraints/3, xan_t9c_bind_tymap/3, xan_t9c_subst_ty/2, xan_t9c_subst_ty_list/3, xan_t9c_subst_params/4, xan_t9c_subst_binds/4, xan_t9c_subst_body/3, xan_t9c_subst_body_list/4, xan_t9c_subst_tail/4, xan_t9c_gret/2, xan_t9c_bool_op_p/1, xan_t9c_int_op_p/1, xan_t9c_str_op_p/1, xan_t9c_member_lc_p/2, xan_t9c_ring_op_p/1, xan_t9c_all_i64_p/3, xan_t9c_typeof/3, xan_t9c_ftypeof/3, xan_t9c_ftypeof_call/3, xan_t9c_sig_ret/4, xan_t9c_ty_tvs/3, xan_t9c_ty_tvs_list/3, xan_t9c_unify_ty/4, xan_t9c_unify_ty_list/4, xan_t9c_unify_params/6, xan_t9c_param_type/1, xan_t9c_solve_loop/7, xan_t9c_has_all_impls/3, xan_t9c_order_sol/6, xan_t9c_solve/4, xan_t9c_param_env/3, xan_t9c_param_tvenv/3, xan_t9c_cmap/3, xan_t9c_drop_params/2, xan_t9c_drop_pat/2, xan_t9c_tag_pat/3, xan_t9c_check_shadow/3, xan_t9c_param_names/2, xan_t9c_pat_syms/2, xan_t9c_rw_atom/4, xan_t9c_rw_items/7, xan_t9c_str_mem_p/2, xan_t9c_tvs_union/2, xan_t9c_last_expr/1, xan_t9c_tvs_binds/5, xan_t9c_tvs_bind_all/3, xan_t9c_tvs_bind_vals/5, xan_t9c_tvs_items/4, xan_t9c_tvs_tree/4, xan_t9c_tvs_cond/4, xan_t9c_tvs_case/4, xan_t9c_tvs_match/5, xan_t9c_tvs_gen_ret/6, xan_t9c_tvs_of/3, xan_t9c_poly_scalar_builtin_p/1, xan_t9c_tvs_have_trait_p/3, xan_t9c_tvs_have_all_p/3, xan_t9c_tvs_bounds/3, xan_t9c_check_gen_args/7, xan_t9c_rw_binds/10, xan_t9c_rw_let/6, xan_t9c_rw_bind/6, xan_t9c_rw_lambda/6, xan_t9c_rw_clauses/8, xan_t9c_rw_case_clauses/7, xan_t9c_rw_case/6, xan_t9c_rw_match/6, xan_t9c_rw_trait_call/6, xan_t9c_check_recv_args/10, xan_t9c_rw_generic_call/6, xan_t9c_rw/6, xan_t9c_rw_params/7, xan_t9c_rw_def_body/9, xan_t9c_rw_tail/7, xan_t9c_emit_impl/6, xan_t9c_emit_inst/3, xan_t9c_emit_insts/4, xan_t9c_emit_def/2, xan_t9c_mask_mts/2, xan_t9c_mask_gt/2, xan_t9c_emit_loop/3, xan_t9c_rmap_defs/3, xan_t9c_rmap_impls/3, xan_t9c_rmap_insts/4, xan_t9c_build_imap/7, xan_t9c_tuple_count/4, xan_t9c_has_module_p/1, xan_t9c_traits_first/1, xan_t9c_pick_traits/3, xan_t9c_desugar/1, xan_t9c_rmap_sops/3, xan_prepare_forms/1, xan_verify_forms/1, xan_verify_source/1]).
+-export([xan_t9c_lc/1, xan_t9c_ty_key/1, xan_t9c_ty_mem_p/2, xan_t9c_scalar_type_p/1, xan_t9c_modeled_type_p/2, xan_t9c_type_expr_p/1, xan_t9c_type_exprs_p/1, xan_t9c_ty_head/1, xan_t9c_car_ty/1, xan_t9c_cdr_ty/1, xan_t9c_vec_elem_ty/1, xan_t9c_env_type_p/2, xan_t9c_mts_sfields/2, xan_t9c_mts_dfields/2, xan_t9c_mts_cands/2, xan_t9c_mts_seed/2, xan_t9c_mts_fields_ok_p/2, xan_t9c_mts_round/4, xan_t9c_mts_fix/3, xan_t9c_mts/1, xan_t9c_sop_fields/4, xan_t9c_sop_struct/3, xan_t9c_sop_var/3, xan_t9c_sop_vfields/3, xan_t9c_sop_data/3, xan_t9c_sops/2, xan_t9c_hex/1, xan_t9c_zenc_loop/4, xan_t9c_zenc/1, xan_t9c_last_uu/3, xan_t9c_meth_base/2, xan_t9c_impl_name/3, xan_t9c_inst_sfx/2, xan_t9c_inst_name/2, xan_t9c_impl_key/2, xan_t9c_meth_key/3, xan_t9c_gt_traits/1, xan_t9c_gt_mmap/1, xan_t9c_gt_implset/1, xan_t9c_gt_implmeth/1, xan_t9c_gt_impltypes/1, xan_t9c_gt_gmap/1, xan_t9c_gt_rmap/1, xan_t9c_gt_imap/1, xan_t9c_gt_mts/1, xan_t9c_gt_smap/1, xan_t9c_hdr_name/1, xan_t9c_any_constraint_p/1, xan_t9c_constrained_hdr_p/1, xan_t9c_present_p/1, xan_t9c_push_vec/3, xan_t9c_scan_reserved/1, xan_t9c_has_letter_p/2, xan_t9c_syntax_name_p/1, xan_t9c_reserved_name_p/1, xan_t9c_refined_ty_p/1, xan_t9c_ty_base/1, xan_t9c_mtype_ok_p/3, xan_t9c_parse_mparams/6, xan_t9c_parse_contracts/3, xan_t9c_trec_supers/1, xan_t9c_mrec_default/1, xan_t9c_parse_method/4, xan_t9c_parse_default_method/4, xan_t9c_parse_method_sig/5, xan_t9c_parse_trait_item/4, xan_t9c_parse_methods/6, xan_t9c_reg_methods/3, xan_t9c_parse_super/4, xan_t9c_parse_supers_loop/6, xan_t9c_parse_supers/4, xan_t9c_super_add/4, xan_t9c_super_list/4, xan_t9c_super_closure/2, xan_t9c_check_super_types/4, xan_t9c_check_super_impls/4, xan_t9c_add_trait/4, xan_t9c_find_method/2, xan_t9c_params_match_p/4, xan_t9c_split_impl_tail/3, xan_t9c_binds_result_p/1, xan_t9c_parse_impl_def/5, xan_t9c_parse_impl_defs/7, xan_t9c_check_complete/4, xan_t9c_fill_defaults/8, xan_t9c_add_impl_type/3, xan_t9c_add_impl/6, xan_t9c_ty_depth/1, xan_t9c_ty_depth_list/2, xan_t9c_pimpl_depth_cap/0, xan_t9c_pimpl_cap/0, xan_t9c_pimpl_form_p/1, xan_t9c_tvs_all_used_p/2, xan_t9c_parse_pimpl/2, xan_t9c_pimpl_key/1, xan_t9c_check_pimpl_overlap/2, xan_t9c_bm_complete_p/2, xan_t9c_bounds_ok_p/4, xan_t9c_subst_def/4, xan_t9c_subst_defs/5, xan_t9c_pimpl_try/8, xan_t9c_pimpl_tys/5, xan_t9c_pimpl_round/5, xan_t9c_pimpl_fix/6, xan_t9c_demand_add/2, xan_t9c_demand_add_list/2, xan_t9c_collect_demand/2, xan_t9c_container_ty_p/1, xan_t9c_rest_param_p/1, xan_t9c_parse_trait_bounds/5, xan_t9c_parse_bounds_closed/3, xan_t9c_parse_ghdr/7, xan_t9c_parse_generic/2, xan_t9c_ret_ref_p/3, xan_t9c_ret_base/3, xan_t9c_def_ret/2, xan_t9c_fieldspecs_ok_p/1, xan_t9c_var_field_names/3, xan_t9c_data_names/2, xan_t9c_decl_names/1, xan_t9c_module_names/2, xan_t9c_add_decl_names/2, xan_t9c_collect_loop/10, xan_t9c_collect_pimpls/3, xan_t9c_emit_geninsts/3, xan_t9c_hdr_tvs/2, xan_t9c_add_sig/3, xan_t9c_check_name_clashes/3, xan_t9c_tuple_cons/3, xan_t9c_tuple_join/3, xan_t9c_filter_types/3, xan_t9c_intersect_types_loop/3, xan_t9c_intersect_types/2, xan_t9c_tuples/2, xan_t9c_check_constraints/3, xan_t9c_bind_tymap/3, xan_t9c_subst_ty/2, xan_t9c_subst_ty_list/3, xan_t9c_subst_params/4, xan_t9c_subst_binds/4, xan_t9c_subst_body/3, xan_t9c_subst_body_list/4, xan_t9c_subst_tail/4, xan_t9c_gret/2, xan_t9c_bool_op_p/1, xan_t9c_int_op_p/1, xan_t9c_str_op_p/1, xan_t9c_member_lc_p/2, xan_t9c_ring_op_p/1, xan_t9c_all_i64_p/3, xan_t9c_typeof/3, xan_t9c_ftypeof/3, xan_t9c_list_elements/4, xan_t9c_ftypeof_call/3, xan_t9c_sig_ret/4, xan_t9c_ty_tvs/3, xan_t9c_ty_tvs_list/3, xan_t9c_unify_ty/4, xan_t9c_unify_ty_list/4, xan_t9c_unify_params/6, xan_t9c_param_type/1, xan_t9c_solve_loop/7, xan_t9c_has_all_impls/3, xan_t9c_order_sol/6, xan_t9c_solve/4, xan_t9c_param_evidence_p/2, xan_t9c_param_env/3, xan_t9c_param_tvenv/3, xan_t9c_cmap/3, xan_t9c_drop_params/2, xan_t9c_drop_pat/2, xan_t9c_tag_pat/3, xan_t9c_check_shadow/3, xan_t9c_param_names/2, xan_t9c_pat_syms/2, xan_t9c_rw_atom/4, xan_t9c_rw_items/7, xan_t9c_str_mem_p/2, xan_t9c_tvs_union/2, xan_t9c_last_expr/1, xan_t9c_tvs_binds/5, xan_t9c_tvs_bind_all/3, xan_t9c_tvs_bind_vals/5, xan_t9c_tvs_items/4, xan_t9c_tvs_tree/4, xan_t9c_tvs_cond/4, xan_t9c_tvs_case/4, xan_t9c_tvs_match/5, xan_t9c_tvs_gen_ret/6, xan_t9c_tvs_of/3, xan_t9c_poly_scalar_builtin_p/1, xan_t9c_tvs_have_trait_p/3, xan_t9c_tvs_have_all_p/3, xan_t9c_tvs_bounds/3, xan_t9c_check_gen_args/7, xan_t9c_rw_binds/10, xan_t9c_rw_let/6, xan_t9c_rw_bind/6, xan_t9c_rw_lambda/6, xan_t9c_rw_clauses/8, xan_t9c_rw_case_clauses/7, xan_t9c_rw_case/6, xan_t9c_rw_match/6, xan_t9c_rw_trait_call/6, xan_t9c_check_recv_args/10, xan_t9c_rw_generic_call/6, xan_t9c_rw/6, xan_t9c_rw_params/7, xan_t9c_rw_def_body/9, xan_t9c_rw_tail/7, xan_t9c_emit_impl/6, xan_t9c_emit_inst/3, xan_t9c_emit_insts/4, xan_t9c_emit_def/2, xan_t9c_mask_mts/2, xan_t9c_mask_gt/2, xan_t9c_emit_loop/3, xan_t9c_rmap_defs/3, xan_t9c_rmap_impls/3, xan_t9c_rmap_insts/4, xan_t9c_build_imap/7, xan_t9c_tuple_count/4, xan_t9c_has_module_p/1, xan_t9c_traits_first/1, xan_t9c_pick_traits/3, xan_t9c_desugar/1, xan_t9c_rmap_sops/3, xan_prepare_forms/1, xan_verify_forms/1, xan_verify_source/1]).
 
 %% Canonical lowercase spelling of a trait, type, method, or binder symbol, used as the key of every T9C table.
 xan_t9c_lc(X) ->
@@ -299,7 +299,12 @@ xan_t9c_sop_fields(Nstr, Nm, Fs, Acc) ->
 %% freshly constructed record resolves at the type the compiler gives it.
 xan_t9c_sop_struct(Nm, Fs, Acc) ->
     Nstr = xan_t9c_lc(Nm),
-    xan_t9c_sop_fields(Nstr, Nm, Fs, al_put(al_put(Acc, ("make-" ++ Nstr), Nm), (Nstr ++ "-p"), bool)).
+    xan_t9c_sop_fields(
+        Nstr,
+        Nm,
+        Fs,
+        xan_t9c_put_sym_keys(xan_struct_make_syms(Nm), Nm, al_put(Acc, (Nstr ++ "-p"), bool))
+    ).
 
 %% Result types of the constructor, predicate and accessors of one data variant.
 xan_t9c_sop_var(Dnm, V, Acc) ->
@@ -2625,6 +2630,19 @@ xan_t9c_ftypeof(E, Env, Gt) ->
         end
     end.
 
+%% Homogeneous list literals supply the element type for a generic parameter `(list T)`.
+xan_t9c_list_elements(Xs, Ty, Env, Gt) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> [list, Ty];
+        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+            true -> nil;
+            false -> case (not (Ty =:= xan_t9c_ftypeof(al_car(Xs), Env, Gt))) of
+                true -> nil;
+                false -> xan_t9c_list_elements(al_cdr(Xs), Ty, Env, Gt)
+            end
+        end
+    end.
+
 %% Return type of a call: trait methods and generics resolve through their records, known functions through their
 %% declared return type or signature, container reads through their receiver, and total builtins through a table.
 xan_t9c_ftypeof_call(E, Env, Gt) ->
@@ -2662,34 +2680,41 @@ xan_t9c_ftypeof_call(E, Env, Gt) ->
                 true -> xan_t9c_sig_ret(maps:get(Hlc, xan_t9c_gt_smap(Gt), nil), al_cdr(E), Env, Gt);
                 false -> case maps:is_key(Hlc, xan_t9c_gt_rmap(Gt)) of
                     true -> maps:get(Hlc, xan_t9c_gt_rmap(Gt), nil);
-                    false -> case al_truthy(xan_t9c_bool_op_p(Hlc)) of
-                        true -> bool;
-                        false -> case al_truthy(xan_t9c_int_op_p(Hlc)) of
-                            true -> i64;
-                            false -> case al_truthy(xan_t9c_str_op_p(Hlc)) of
-                                true -> str;
-                                false -> case (al_truthy(xan_t9c_ring_op_p(Hlc)) andalso
-                                    al_pairp(al_cdr(E)) andalso
-                                    al_truthy(xan_t9c_all_i64_p(al_cdr(E), Env, Gt))) of
-                                    true -> i64;
-                                    false -> case ((xan_proper_list_len(E) =:= 2) andalso ((Hlc =:= "car") orelse (Hlc =:= "cdr"))) of
-                                        true -> Rty = xan_t9c_ftypeof(al_car(al_cdr(E)), Env, Gt),
-                                        case (Hlc =:= "car") of
-                                            true -> xan_t9c_car_ty(Rty);
-                                            false -> xan_t9c_cdr_ty(Rty)
-                                        end;
-                                        false -> case ((xan_proper_list_len(E) =:= 3) andalso ((Hlc =:= "at") orelse (Hlc =:= "vec-ref"))) of
-                                            true -> xan_t9c_vec_elem_ty(xan_t9c_ftypeof(al_car(al_cdr(E)), Env, Gt));
-                                            false -> case ((Hd =:= 'if') andalso (xan_proper_list_len(E) =:= 4)) of
-                                                true -> A = xan_t9c_ftypeof(al_nth(2, E), Env, Gt),
-                                                B = xan_t9c_ftypeof(al_nth(3, E), Env, Gt),
-                                                case ((not (A =:= nil orelse A =:= [])) andalso
-                                                    (not (B =:= nil orelse B =:= [])) andalso
-                                                    (xan_t9c_lc(A) =:= xan_t9c_lc(B))) of
-                                                    true -> A;
+                    false -> case ((Hd =:= list) andalso al_pairp(al_cdr(E))) of
+                        true -> Ty = xan_t9c_ftypeof(al_car(al_cdr(E)), Env, Gt),
+                        case al_truthy(Ty) of
+                            true -> xan_t9c_list_elements(al_cdr(al_cdr(E)), Ty, Env, Gt);
+                            false -> nil
+                        end;
+                        false -> case al_truthy(xan_t9c_bool_op_p(Hlc)) of
+                            true -> bool;
+                            false -> case al_truthy(xan_t9c_int_op_p(Hlc)) of
+                                true -> i64;
+                                false -> case al_truthy(xan_t9c_str_op_p(Hlc)) of
+                                    true -> str;
+                                    false -> case (al_truthy(xan_t9c_ring_op_p(Hlc)) andalso
+                                        al_pairp(al_cdr(E)) andalso
+                                        al_truthy(xan_t9c_all_i64_p(al_cdr(E), Env, Gt))) of
+                                        true -> i64;
+                                        false -> case ((xan_proper_list_len(E) =:= 2) andalso ((Hlc =:= "car") orelse (Hlc =:= "cdr"))) of
+                                            true -> Rty = xan_t9c_ftypeof(al_car(al_cdr(E)), Env, Gt),
+                                            case (Hlc =:= "car") of
+                                                true -> xan_t9c_car_ty(Rty);
+                                                false -> xan_t9c_cdr_ty(Rty)
+                                            end;
+                                            false -> case ((xan_proper_list_len(E) =:= 3) andalso ((Hlc =:= "at") orelse (Hlc =:= "vec-ref"))) of
+                                                true -> xan_t9c_vec_elem_ty(xan_t9c_ftypeof(al_car(al_cdr(E)), Env, Gt));
+                                                false -> case ((Hd =:= 'if') andalso (xan_proper_list_len(E) =:= 4)) of
+                                                    true -> A = xan_t9c_ftypeof(al_nth(2, E), Env, Gt),
+                                                    B = xan_t9c_ftypeof(al_nth(3, E), Env, Gt),
+                                                    case ((not (A =:= nil orelse A =:= [])) andalso
+                                                        (not (B =:= nil orelse B =:= [])) andalso
+                                                        (xan_t9c_lc(A) =:= xan_t9c_lc(B))) of
+                                                        true -> A;
+                                                        false -> nil
+                                                    end;
                                                     false -> nil
-                                                end;
-                                                false -> nil
+                                                end
                                             end
                                         end
                                     end
@@ -2890,6 +2915,26 @@ xan_t9c_solve(G, Args, Env, Gt) ->
             )
     end.
 
+%% A map's annotation can solve a type argument without making a map a supported trait receiver.
+xan_t9c_param_evidence_p(Ty, Mts) ->
+    case xan_t9c_env_type_p(Ty, Mts) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (xan_t9c_ty_head(Ty) =:= "map") of
+                true ->
+                    case (xan_proper_list_len(Ty) =:= 3) of
+                        true ->
+                            case al_truthy(xan_t9c_env_type_p(al_nth(1, Ty), Mts)) of
+                                true ->
+                                    xan_t9c_env_type_p(al_nth(2, Ty), Mts);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
 %% Type environment of a typed or refined parameter list, holding the modelled types and the containers of
 %% modelled types resolution can read an element back out of.
 xan_t9c_param_env(Ps, Env, Mts) ->
@@ -2900,7 +2945,7 @@ xan_t9c_param_env(Ps, Env, Mts) ->
             Pty = xan_t9c_param_type(P),
             xan_t9c_param_env(
                 al_cdr(Ps),
-                case ((not (Pty =:= nil orelse Pty =:= [])) andalso al_truthy(xan_t9c_env_type_p(Pty, Mts))) of
+                case ((not (Pty =:= nil orelse Pty =:= [])) andalso al_truthy(xan_t9c_param_evidence_p(Pty, Mts))) of
                     true -> al_put(Env, xan_t9c_lc(al_car(P)), Pty);
                     false -> case ((is_list(P) andalso P =/= []) andalso is_atom(al_car(P))) of
                         true -> maps:remove(xan_t9c_lc(al_car(P)), Env);
@@ -3389,11 +3434,24 @@ xan_t9c_tvs_of(E, Tvenv, Gt) ->
                                                                                 true -> nil;
                                                                                 false -> xan_t9c_tvs_gen_ret(al_at(Sig, 1), al_cdr(E), Rtvs_1, Tvenv, Gt, nil)
                                                                             end;
-                                                                            false -> case (al_truthy(xan_t9c_poly_scalar_builtin_p(Hlc)) andalso
-                                                                                (not maps:is_key(Hlc, Tvenv)) andalso
-                                                                                (not maps:is_key(Hlc, xan_t9c_gt_rmap(Gt)))) of
+                                                                            false -> case ((not maps:is_key(Hlc, Tvenv)) andalso
+                                                                                maps:is_key(Hlc, xan_t9c_gt_rmap(Gt)) andalso
+                                                                                al_truthy(begin
+                                                                                    Rty = maps:get(Hlc, xan_t9c_gt_rmap(Gt), nil),
+                                                                                    ((not (Rty =:= nil orelse Rty =:= [])) andalso (not al_truthy(xan_t9c_dynamic_ann_p(Rty))))
+                                                                                end)) of
                                                                                 true -> nil;
-                                                                                false -> xan_t9c_tvs_items(E, Tvenv, Gt, nil)
+                                                                                false -> case (((Hlc =:= "get") orelse (Hlc =:= "map-get")) andalso
+                                                                                    (not maps:is_key(Hlc, Tvenv)) andalso
+                                                                                    (not maps:is_key(Hlc, xan_t9c_gt_rmap(Gt)))) of
+                                                                                    true -> nil;
+                                                                                    false -> case (al_truthy(xan_t9c_poly_scalar_builtin_p(Hlc)) andalso
+                                                                                        (not maps:is_key(Hlc, Tvenv)) andalso
+                                                                                        (not maps:is_key(Hlc, xan_t9c_gt_rmap(Gt)))) of
+                                                                                        true -> nil;
+                                                                                        false -> xan_t9c_tvs_items(E, Tvenv, Gt, nil)
+                                                                                    end
+                                                                                end
                                                                             end
                                                                         end
                                                                     end
@@ -3417,12 +3475,15 @@ xan_t9c_tvs_of(E, Tvenv, Gt) ->
 %% Total builtins that accept a value of any type and return a fixed scalar type, so their result never carries a
 %% caller type variable.
 xan_t9c_poly_scalar_builtin_p(Hlc) ->
-    ((Hlc =:= "len") orelse
-        (Hlc =:= "null") orelse
-        (Hlc =:= "not") orelse
-        (Hlc =:= "equal") orelse
-        (Hlc =:= "eq") orelse
-        (Hlc =:= "str")).
+    case xat9_length_p(Hlc) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xat9_predicate_p(Hlc) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    (Hlc =:= "str")
+            end
+    end.
 
 %% True when every caller type variable in `tvs` declares trait `trlc` in `cmap`.
 xan_t9c_tvs_have_trait_p(Tvs, Trlc, Cmap) ->
@@ -3458,8 +3519,8 @@ xan_t9c_tvs_bounds(Ptvs, GCmap, Acc) ->
     end.
 
 %% Verify that every argument carrying a caller type variable satisfies all trait bounds of the callee generic,
-%% at a bare type-variable parameter and at a container of them alike: passing `(list a)` where the callee
-%% declares `(list b)` with a bound demands that bound of `a`, which is what the compiler's template copy checks.
+%% at a bare type-variable parameter and at a container of them alike, and reject a caller type variable passed
+%% at a concrete (non-`any`) parameter that mentions no callee type variable.
 xan_t9c_check_gen_args(Ps, Args, G, Tvenv, Cmap, Gt, Ctx) ->
     case ((Ps =:= nil orelse Ps =:= []) orelse (Args =:= nil orelse Args =:= [])) of
         true -> [true];
@@ -3467,7 +3528,19 @@ xan_t9c_check_gen_args(Ps, Args, G, Tvenv, Cmap, Gt, Ctx) ->
             Pty = xan_t9c_param_type(al_car(Ps)),
             Ptvs = xan_t9c_ty_tvs(Pty, al_at(G, 2), nil),
             case (Ptvs =:= nil orelse Ptvs =:= []) of
-                true -> xan_t9c_check_gen_args(al_cdr(Ps), al_cdr(Args), G, Tvenv, Cmap, Gt, Ctx);
+                true ->
+                    Epty = xat9_expand_ann(Pty, al_at(Gt, 11), #{}),
+                    case ((not (Pty =:= nil orelse Pty =:= [])) andalso
+                        (not al_truthy(xan_t9c_dynamic_ann_p(Epty))) andalso
+                        (not al_null(xan_t9c_tvs_of(al_car(Args), Tvenv, Gt))) andalso
+                        (not al_truthy(xan_t9c_arg_mixed_ok_p(Epty, al_car(Args), Tvenv, Gt)))) of
+                        true ->
+                            xan_err_cat(
+                                "Unconstrained call to constrained generic ",
+                                (al_str(al_at(G, 1)) ++ (" (caller type variable at concrete parameter) in " ++ Ctx))
+                            );
+                        false -> xan_t9c_check_gen_args(al_cdr(Ps), al_cdr(Args), G, Tvenv, Cmap, Gt, Ctx)
+                    end;
                 false ->
                     ArgTvs = xan_t9c_tvs_of(al_car(Args), Tvenv, Gt),
                     GCmap = xan_t9c_cmap(al_at(G, 2), al_at(G, 3), #{}),
@@ -3753,13 +3826,32 @@ xan_t9c_rw_trait_call(E, Env, Tvenv, Cmap, Gt, Ctx) ->
 
 %% Every argument at a parameter the trait declares at its own type variable is a receiver: each must carry
 %% the same modelled type and the same trait constraint, so one impl is selected for all of them exactly as
-%% the compiler's own check copy demands.
+%% the compiler's own check copy demands. Non-receiver parameters declaring a concrete (non-`any`) type reject
+%% arguments carrying a caller type variable.
 xan_t9c_check_recv_args(Ps, Args, Tvlc, Rty, Trlc, Env, Tvenv, Cmap, Gt, What) ->
     case ((Ps =:= nil orelse Ps =:= []) orelse (Args =:= nil orelse Args =:= [])) of
         true -> [true];
         false -> case (not (is_atom(xan_t9c_param_type(al_car(Ps))) andalso
             (xan_t9c_lc(xan_t9c_param_type(al_car(Ps))) =:= Tvlc))) of
-            true -> xan_t9c_check_recv_args(al_cdr(Ps), al_cdr(Args), Tvlc, Rty, Trlc, Env, Tvenv, Cmap, Gt, What);
+            true -> Pty = xan_t9c_param_type(al_car(Ps)),
+            ArgTvs = xan_t9c_tvs_of(al_car(Args), Tvenv, Gt),
+            case ((not (Pty =:= nil orelse Pty =:= [])) andalso
+                (not al_null(xan_t9c_ty_tvs(Pty, [al_sym(Tvlc)], nil)))) of
+                true -> case (not al_truthy(xan_t9c_tvs_have_trait_p(ArgTvs, Trlc, Cmap))) of
+                    true -> xan_err_cat("Unconstrained trait method call: ", What);
+                    false -> xan_t9c_check_recv_args(al_cdr(Ps), al_cdr(Args), Tvlc, Rty, Trlc, Env, Tvenv, Cmap, Gt, What)
+                end;
+                false -> case ((not (Pty =:= nil orelse Pty =:= [])) andalso
+                    al_truthy(begin
+                        Epty = xat9_expand_ann(Pty, al_at(Gt, 11), #{}),
+                        ((not al_truthy(xan_t9c_dynamic_ann_p(Epty))) andalso
+                            (not (ArgTvs =:= nil orelse ArgTvs =:= [])) andalso
+                            (not al_truthy(xan_t9c_arg_mixed_ok_p(Epty, al_car(Args), Tvenv, Gt))))
+                    end)) of
+                    true -> xan_err_cat("Unconstrained trait method call (caller type variable at concrete parameter): ", What);
+                    false -> xan_t9c_check_recv_args(al_cdr(Ps), al_cdr(Args), Tvlc, Rty, Trlc, Env, Tvenv, Cmap, Gt, What)
+                end
+            end;
             false -> case (not al_truthy(xan_t9c_tvs_have_trait_p(xan_t9c_tvs_of(al_car(Args), Tvenv, Gt), Trlc, Cmap))) of
                 true -> xan_err_cat("Unconstrained trait method call: ", What);
                 false -> case (not al_truthy(begin
@@ -4038,7 +4130,9 @@ xan_t9c_mask_gt(Gt, Hdr) ->
                 al_at(Gt, 6),
                 al_at(Gt, 7),
                 xan_t9c_mask_mts(al_cdr(Hdr), xan_t9c_gt_mts(Gt)),
-                al_at(Gt, 9)
+                al_at(Gt, 9),
+                al_at(Gt, 10),
+                al_at(Gt, 11)
             ])
     end.
 
@@ -4069,7 +4163,7 @@ xan_t9c_emit_loop(Forms, Gt, Acc) ->
                                 al_truthy(xan_t9c_constrained_hdr_p(al_car(al_cdr(F))))) of
                                 true -> G = maps:get(xan_t9c_lc(xan_t9c_hdr_name(al_car(al_cdr(F)))), xan_t9c_gt_gmap(Gt), nil),
                                 xan_let_ok(
-                                    (is(xan_t9c_emit_insts(G, maps:get(xan_t9c_lc(al_at(G, 1)), xan_t9c_gt_imap(Gt), nil), Gt, nil)))(),
+                                    (a__raw(xan_t9c_check_generic_raw(G, Gt)))(is(xan_t9c_emit_insts(G, maps:get(xan_t9c_lc(al_at(G, 1)), xan_t9c_gt_imap(Gt), nil), Gt, nil))),
                                     xan_t9c_emit_loop(al_cdr(Forms), Gt, xan_rev_append(is, Acc))
                                 );
                                 false -> case (al_truthy(xan_def_head_p(al_car(F))) andalso
@@ -4282,11 +4376,30 @@ xan_t9c_desugar(Forms0) ->
                                                     )
                                                 )),
                                                 begin
-                                                    Gt = al_vec([Traits, Mmap, Implset, Implmeth, Impltypes, Gmap, al_cdr(im), al_car(im), Mts, Smap]),
-                                                    xan_let_ok(
-                                                        (main(xan_t9c_emit_loop(Forms, Gt, nil)))(gen(xan_t9c_emit_geninsts(Geninsts, Gt, nil))),
-                                                        al_cons(true, xan_append_fast(gen, main))
-                                                    )
+                                                    Tsigs = xat9_signatures(Forms, #{}),
+                                                    Aerr = xat9_alias_error(Tsigs),
+                                                    case al_truthy(Aerr) of
+                                                        true -> al_cons(nil, Aerr);
+                                                        false ->
+                                                            Gt = al_vec([
+                                                                Traits,
+                                                                Mmap,
+                                                                Implset,
+                                                                Implmeth,
+                                                                Impltypes,
+                                                                Gmap,
+                                                                al_cdr(im),
+                                                                al_car(im),
+                                                                Mts,
+                                                                Smap,
+                                                                xan_t9c_pmap(Forms, #{}),
+                                                                Tsigs
+                                                            ]),
+                                                            xan_let_ok(
+                                                                (main(xan_t9c_emit_loop(Forms, Gt, nil)))(gen(xan_t9c_emit_geninsts(Geninsts, Gt, nil))),
+                                                                al_cons(true, xan_append_fast(gen, main))
+                                                            )
+                                                    end
                                                 end
                                             )
                                         end

@@ -524,9 +524,9 @@ function xaAirH2lPropMultiPred(blocks, nb, sc, kindMap) {
 }
 
 /**
- * Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt` or
- * `f64->bits`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append) or `'bin`) that can read
- * `f64-unbox-map` directly.
+ * Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt`,
+ * `f64->bits`, `f64->int` or `int`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append) or `'bin`) that
+ * can read `f64-unbox-map` directly.
  */
 function xaAirH2lIsF64ConsumerOpP(op, args, dsts, attrs, valtbl) {
   if ((al_equal(op, "h.f64.unbox") &&
@@ -566,6 +566,8 @@ function xaAirH2lIsF64ConsumerOpP(op, args, dsts, attrs, valtbl) {
     } else if (al_truthy(xaAirH2lWordPushfP(cname, args, valtbl, nth(0n, head(dsts))))) {
       return sym("f64-push");
     } else if (al_truthy(xaAirH2lWordF2bP(cname, args, valtbl, nth(0n, head(dsts))))) {
+      return sym("sqrt");
+    } else if (al_truthy(xaAirH2lF2iP(cname, args, valtbl, nth(0n, head(dsts))))) {
       return sym("sqrt");
     } else if ((((!(xaAirH2lF64BinLop(cname) === null)) || (!(xaAirH2lF64CmpPred(cname) === null))) &&
       (xaListLen(args) === 3n) &&
@@ -755,8 +757,13 @@ function xaAirH2lScanF64UsesInsts(insts, i, n, b, valtbl, subst, defBlk, kmap, p
     const dsts = xaAirInstDsts(ins);
     const origArgs = xaAirInstArgs(ins);
     const args = xaAirH2lSubstOps(origArgs, subst);
-    const ckind = xaAirH2lIsF64ConsumerOpP(op, args, dsts, xaAirInstAttrs(ins), valtbl);
-    const nmb = (al_eq(ckind, sym("unbox")) ? xaAirH2lMarkF64Arg(nth(0n, args), nth(0n, origArgs), b, null, null, null, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("sqrt")) ? xaAirH2lMarkF64Arg(nth(1n, args), nth(1n, origArgs), b, null, null, null, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("f64-to-str")) ? xaAirH2lMarkF64Arg(nth(1n, args), nth(1n, origArgs), b, null, null, null, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("f64-set")) ? (() => {
+    const ckind = (
+      (al_equal(op, "h.check") &&
+        al_truthy(xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0n, args)), nth(1n, args), kmap)))
+        ? sym("skip")
+        : xaAirH2lIsF64ConsumerOpP(op, args, dsts, xaAirInstAttrs(ins), valtbl)
+    );
+    const nmb = (al_eq(ckind, sym("skip")) ? mustBox : (al_eq(ckind, sym("unbox")) ? xaAirH2lMarkF64Arg(nth(0n, args), nth(0n, origArgs), b, null, null, null, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("sqrt")) ? xaAirH2lMarkF64Arg(nth(1n, args), nth(1n, origArgs), b, null, null, null, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("f64-to-str")) ? xaAirH2lMarkF64Arg(nth(1n, args), nth(1n, origArgs), b, null, null, null, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("f64-set")) ? (() => {
       const mb1 = xaAirH2lMarkVarsStk([nth(1n, origArgs), nth(2n, origArgs)], subst, mustBox);
       return xaAirH2lMarkF64Arg(nth(3n, args), nth(3n, origArgs), b, null, null, null, defBlk, kmap, pbox, mb1);
     })() : (al_eq(ckind, sym("f64-push")) ? (() => {
@@ -765,7 +772,7 @@ function xaAirH2lScanF64UsesInsts(insts, i, n, b, valtbl, subst, defBlk, kmap, p
     })() : (al_eq(ckind, sym("bin")) ? (() => {
       const mb1 = xaAirH2lMarkF64Arg(nth(1n, args), nth(1n, origArgs), b, nth(2n, args), nth(2n, origArgs), true, defBlk, kmap, pbox, mustBox);
       return xaAirH2lMarkF64Arg(nth(2n, args), nth(2n, origArgs), b, nth(1n, args), nth(1n, origArgs), true, defBlk, kmap, pbox, mb1);
-    })() : xaAirH2lMarkVarsStk(origArgs, subst, mustBox)))))));
+    })() : xaAirH2lMarkVarsStk(origArgs, subst, mustBox))))))));
     return xaAirH2lScanF64UsesInsts(insts, al_wrap((i + 1n)), n, b, valtbl, subst, defBlk, kmap, pbox, nmb);
   }
 }
@@ -1089,7 +1096,8 @@ function xaAirH2lFpScanInsts(insts, i, n, subst, valtbl, cands, kmap, bad) {
     const op = al_str(xaAirInstOp(ins));
     const origArgs = xaAirInstArgs(ins);
     const args = xaAirH2lSubstOps(origArgs, subst);
-    const ck = ((!(al_equal(op, "h.refine"))) ? xaAirH2lIsF64ConsumerOpP(op, args, xaAirInstDsts(ins), xaAirInstAttrs(ins), valtbl) : (al_truthy(xaAirH2lRefineNarrowsP(origArgs, kmap)) ? null : sym("skip")));
+    const ck = ((al_equal(op, "h.check") &&
+      al_truthy(xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0n, args)), nth(1n, args), kmap))) ? sym("skip") : ((!(al_equal(op, "h.refine"))) ? xaAirH2lIsF64ConsumerOpP(op, args, xaAirInstDsts(ins), xaAirInstAttrs(ins), valtbl) : (al_truthy(xaAirH2lRefineNarrowsP(origArgs, kmap)) ? null : sym("skip"))));
     const nbad = ((al_eq(ck, sym("skip")) ||
       al_eq(ck, sym("unbox")) ||
       al_eq(ck, sym("sqrt")) ||
@@ -3577,18 +3585,21 @@ function xaAirH2lBceDenyAdd(ks, deny) {
   }
 }
 
-/** True when block `x` is dominated by block `b` (an `idom` chain walk bounded by `n` steps). */
-function xaAirH2lVsDomByP(x, b, idom, n) {
+/**
+ * True when block `x`, which `d` (the immediate dominator of `b`) dominates, is dominated by `b`: `b` then lies on the
+ * `idom` chain from `x` below `d`, so the walk stops at `d` instead of climbing to the entry (bounded by `n` steps).
+ */
+function xaAirH2lVsDomBelowP(x, b, d, idom, n) {
   if ((x === b)) {
     return true;
-  } else if ((n <= 0n)) {
+  } else if (((x === d) || (n <= 0n))) {
     return null;
   } else {
-    const d = xaSbGetVal(x, idom);
-    if ((d === null)) {
+    const i = xaSbGetVal(x, idom);
+    if ((i === null)) {
       return null;
     } else {
-      return xaAirH2lVsDomByP(d, b, idom, al_wrap((n - 1n)));
+      return xaAirH2lVsDomBelowP(i, b, d, idom, al_wrap((n - 1n)));
     }
   }
 }
@@ -3596,7 +3607,8 @@ function xaAirH2lVsDomByP(x, b, idom, n) {
 /**
  * True when the predecessor list `ps` of block `b` is one edge from its immediate dominator `d` plus back edges from
  * blocks `b` dominates. Every path into `b` then crosses that edge first, and back edges change no value defined
- * before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block.
+ * before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block. `d`
+ * dominates every predecessor, so each dominance walk ends at `d` (`xa-air-h2l-vs-dom-below-p`), never at the entry.
  */
 function xaAirH2lVsFwdEdgeP(ps, d, b, idom, seenD) {
   if ((ps === null)) {
@@ -3607,7 +3619,7 @@ function xaAirH2lVsFwdEdgeP(ps, d, b, idom, seenD) {
     } else {
       return xaAirH2lVsFwdEdgeP(tail(ps), d, b, idom, true);
     }
-  } else if (al_truthy(xaAirH2lVsDomByP(head(ps), b, idom, 100000n))) {
+  } else if (al_truthy(xaAirH2lVsDomBelowP(head(ps), b, d, idom, 100000n))) {
     return xaAirH2lVsFwdEdgeP(tail(ps), d, b, idom, seenD);
   } else {
     return null;

@@ -3,7 +3,7 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -3388,15 +3388,8 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
         let op = head(ins);
         if (!numberp(op)) {
             cons(concat("non-integer opcode at #", idx.to_string()), errs)
-        } else if ((op < 0) ||
-            (op > 191) ||
-            (op == 146) ||
-            (op == 147) ||
-            (op == 149) ||
-            (op == 182) ||
-            (op == 184) ||
-            (op == 185)) {
-            cons(concat("opcode out of range 0..191 at #", idx.to_string()), errs)
+        } else if ((op < 0) || (op > 195) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
+            cons(concat("opcode out of range 0..195 at #", idx.to_string()), errs)
         } else if (op == 191) {
             if (tail(ins).is_none() ||
                 (tail(tail(ins)).is_none() &&
@@ -3595,7 +3588,13 @@ pub fn xa_be_x64_chk_one_inst_ext(ins: Val, op: Val, idx: Val, errs: Val) -> Val
         (op == 170) ||
         (op == 173) ||
         (op == 179) ||
-        (op == 181)) {
+        (op == 181) ||
+        (op == 184) ||
+        (op == 185) ||
+        (op == 192) ||
+        (op == 193) ||
+        (op == 194) ||
+        (op == 195)) {
         if (al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) &&
             al_truthy(&(xa_be_x64_chk_reg_p(nth(2, ins))))) {
             errs

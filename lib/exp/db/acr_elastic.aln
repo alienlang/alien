@@ -4,7 +4,7 @@
 ;;; only after all writes are quorum committed, even when they span two shards.
 (module exp.db.acr_elastic
   (export ElasticCluster elastic-start elastic-stop elastic-route-ver elastic-phase
-    elastic-put-at elastic-put elastic-transfer elastic-split-shard
+    elastic-put-at elastic-put elastic-transfer elastic-split-shard elastic-merge-at
     elastic-read-linearizable elastic-read-bounded elastic-read-many)
   (import result :as res)
   (import acr_raft :as raft)
@@ -15,7 +15,8 @@
   (struct Row (key str) (value i64))
   (struct Barrier (index i64) (started i64))
   (struct Split (source Range) (mid i64) (target raft/RaftCluster)
-    (phase sym) (rounds i64) (deltas (map i64 Row)) (copied (map i64 Row)))
+    (phase sym) (rounds i64) (deltas (map i64 Row)) (copied (map i64 Row)) (merge-left (? Range))
+    (staged (map str bool)))
   (struct State (ranges (list Range)) (route-ver i64) (serial i64)
     (rows (map i64 Row)) (debris (map i64 (list str)))
     (barriers (map i64 Barrier)) (targets (list raft/RaftCluster)) (split (? Split)) (phase sym))
@@ -28,13 +29,15 @@
     (Transfer (epoch i64) (from i64) (to i64) (amount i64))
     (Read (epoch i64) (keys (list i64)) (follower i64) (lag-ms i64))
     (StartSplit (mid i64) (target raft/RaftCluster))
+    (StartMerge (mid i64))
     (Stop))
   (data Payload (Done) (EpochValue (value i64)) (PhaseValue (value sym)) (Rows (values (list (? i64)))))
   (type Reply (res/Result Payload str))
   (data Message
     (Call (req Request) (reply-to (pid Reply)))
-    (Copied (installed (? (map i64 Row))))
-    (Pruned (ok bool)))
+    (Copied (installed (? (map i64 Row))) (staged (map str bool)))
+    (Pruned (ok bool))
+    (Discarded (remaining (list str))))
   (struct Envelope (proxy (pid Reply)) (reply Reply))
   (struct (RaftEnvelope a) (proxy (pid (RaftEnvelope a))) (value a))
 
@@ -253,12 +256,17 @@
                  (or (null old) (equal (row-key old) (row-key r)) (erase g (row-key old) 12)))
           (copy-batch g batch (cdr keys) (put installed pk r)) nil))))
 
+  ;; Record even ambiguous copy attempts: a timed-out Raft put may have committed.
+  (def- staged-versions ((rows (map i64 Row)) (ids (list i64)) (staged (map str bool))) -> (map str bool)
+    (if (null ids) staged (staged-versions rows (cdr ids) (put staged (row-key (get rows (car ids))) t))))
+
   ;; The snapshot worker runs independently of OLTP and initializes the target read probe.
   (def- copy-worker ((to (pid Message)) (sp Split) (rows (map i64 Row)) (initial bool)) -> bool !actors
     (let* ((g (split-target sp))
-           (b (if initial (upper rows (map-keys rows) (split-mid sp) (range-hi (split-source sp)) (map)) rows)))
+           (b (if initial (upper rows (map-keys rows) (split-mid sp) (range-hi (split-source sp)) (map)) rows))
+           (ids (map-keys b)) (staged (if (null (split-merge-left sp)) (map) (staged-versions b ids (split-staged sp)))))
       (send to (Copied (if (or (not initial) (install g (marker) "ready" 12))
-                        (copy-batch g b (map-keys b) (split-copied sp)) nil)))))
+                        (copy-batch g b ids (split-copied sp)) nil) staged))))
 
   ;; Only one move can be active. Its target must be a fresh, dedicated empty Raft group.
   (def- split-start ((s State) (mid i64) (g raft/RaftCluster)) -> (pair State Reply) !actors
@@ -267,10 +275,24 @@
               (fx= (state-route-ver s) 1152921504606846975) (has-group (state-ranges s) g)
               (attempted (state-targets s) g))
         (cons s (res/Err "invalid split or split already in progress"))
-        (let* ((sp (make-split r mid g 'SnapshotCopy 0 (map) (map)))
+        (let* ((sp (make-split r mid g 'SnapshotCopy 0 (map) (map) nil (map)))
                (_ (spawn copy-worker (list (self) sp (state-rows s) t))))
           (cons (state-with-phase (state-with-split (state-with-targets s (cons g (state-targets s))) sp) 'SnapshotCopy)
             (res/Ok (Done)))))))
+
+  ;; Find the left neighbor by its upper boundary without doing key arithmetic.
+  (def- left-of ((rs (list Range)) (mid i64)) -> (? Range)
+    (cond ((null rs) nil) ((fx= (range-hi (car rs)) mid) (car rs)) (t (left-of (cdr rs) mid))))
+
+  ;; Keep the two routes live while copying the complete right side into the left Raft group.
+  (def- merge-start ((s State) (mid i64)) -> (pair State Reply) !actors
+    (let* ((rs (state-ranges s)) (a (left-of rs mid)) (b (owner rs mid)))
+      (cond ((not (null (state-split s))) (cons s (res/Err "rebalance already in progress")))
+            ((or (null a) (null b) (not (fx= (range-lo b) mid))) (cons s (res/Err "invalid merge boundary")))
+            ((fx= (state-route-ver s) 1152921504606846975) (cons s (res/Err "route epoch exhausted")))
+            (t (let* ((sp (make-split b mid (range-group a) 'SnapshotCopy 0 (map) (map) a (map)))
+                      (_ (spawn copy-worker (list (self) sp (state-rows s) t))))
+                 (cons (state-with-phase (state-with-split s sp) 'SnapshotCopy) (res/Ok (Done))))))))
 
   ;; A failed target can still contain hidden copies and must not be reused by this router.
   (def- attempted ((xs (list raft/RaftCluster)) (g raft/RaftCluster)) -> bool
@@ -279,6 +301,13 @@
   ;; Reject accidental reuse of a published group as a migration target.
   (def- has-group ((xs (list Range)) (g raft/RaftCluster)) -> bool
     (and (not (null xs)) (or (equal (range-group (car xs)) g) (has-group (cdr xs) g))))
+
+  ;; Collapse adjacent routes only at cutover, leaving both routes untouched until the copy is complete.
+  (def- combine-ranges ((xs (list Range)) (a Range) (b Range) (acc (list Range))) -> (list Range)
+    (let ((r (car xs)))
+      (if (fx= (range-lo r) (range-lo a))
+        (append (reverse acc) (cons (range-with-hi a (range-hi b)) (cdr (cdr xs))))
+        (combine-ranges (cdr xs) a b (cons r acc)))))
 
   ;; Replace exactly one route with two nonoverlapping ranges at a single epoch boundary.
   (def- replace-range ((xs (list Range)) (sp Split) (acc (list Range))) -> (list Range)
@@ -311,24 +340,49 @@
     (let ((b (upper rows (map-keys rows) (split-mid sp) (range-hi (split-source sp)) (map))))
       (send to (Pruned (prune (range-group (split-source sp)) (live-keys b (map-keys b) extra) t)))))
 
+  ;; Delete only unreachable right-range physical versions, preserving failed erases for retry.
+  (def- discard-versions ((g raft/RaftCluster) (ks (list str)) (failed (list str))) -> (list str) !actors
+    (if (null ks) failed (discard-versions g (cdr ks) (if (erase g (car ks) 12) failed (cons (car ks) failed)))))
+
+  ;; Clean the failed merge target without pausing reads or writes on the original owners.
+  (def- discard-worker ((to (pid Message)) (g raft/RaftCluster) (ks (list str))) -> bool !actors
+    (let ((_ (pause 50))) (send to (Discarded (discard-versions g ks nil)))))
+
+  ;; A fresh split target belongs to its caller; an in-use merge target needs rollback before reuse.
+  (def- discard-copy ((s State) (sp Split)) -> State !actors
+    (if (or (null (split-merge-left sp)) (fx= (len (split-staged sp)) 0))
+      (state-with-phase (state-with-split s nil) 'SplitFailed)
+      (let ((_ (spawn discard-worker (list (self) (split-target sp) (map-keys (split-staged sp))))))
+        (state-with-phase (state-with-split s (split-with-phase sp 'Discarding)) 'Discarding))))
+
+  ;; Retry only erases that could not finish before the previous cleanup deadline.
+  (def- after-discard ((s State) (ks (list str))) -> State !actors
+    (let ((sp (state-split s)))
+      (cond ((or (null sp) (not (eq (split-phase sp) 'Discarding))) s)
+            ((null ks) (state-with-phase (state-with-split s nil) 'SplitFailed))
+            (t (let ((_ (spawn discard-worker (list (self) (split-target sp) ks)))) s)))))
+
   ;; Drain the final coalesced delta batch while the router fences new writes, then publish both ranges together.
   (def- cutover ((s State) (sp Split)) -> State !actors
     (let ((tail (split-deltas sp)))
       (if (null (copy-batch (split-target sp) tail (map-keys tail) (split-copied sp)))
-        (state-with-phase (state-with-split s nil) 'SplitFailed)
+        (discard-copy s (split-with-staged sp (staged-versions tail (map-keys tail) (split-staged sp))))
         (state-with-phase
           (state-with-split
             (state-with-barriers
-              (state-with-route-ver (state-with-ranges s (replace-range (state-ranges s) sp nil))
+              (state-with-route-ver (state-with-ranges s
+                (let ((a (split-merge-left sp)))
+                  (if (null a) (replace-range (state-ranges s) sp nil)
+                    (combine-ranges (state-ranges s) a (split-source sp) nil))))
                 (fx+ 1 (state-route-ver s))) (map))
             (split-with-phase (split-with-deltas sp (map)) 'AtomicCutover)) 'AtomicCutover))))
 
   ;; Fence after at most four background catch-up rounds, even if writes keep refilling the delta map.
-  (def- advance-split ((s State) (installed (? (map i64 Row)))) -> State !actors
-    (let ((sp (state-split s)))
+  (def- advance-split ((s State) (installed (? (map i64 Row))) (staged (map str bool))) -> State !actors
+    (let* ((current (state-split s)) (sp (if (null current) nil (split-with-staged current staged))))
       (cond
         ((null sp) s)
-        ((null installed) (state-with-phase (state-with-split s nil) 'SplitFailed))
+        ((null installed) (discard-copy s sp))
         ((and (eq (split-phase sp) 'DualWriteCatchup)
               (or (fx>= (split-rounds sp) 4) (fx<= (len (map-keys (split-deltas sp))) 8)))
          (cutover s (split-with-copied sp installed)))
@@ -361,6 +415,7 @@
       ((Read ver keys id lag)
        (if (fx= ver (state-route-ver s)) (read-many s keys id lag nil) (cons s (res/Err "WrongEpoch"))))
       ((StartSplit mid target) (split-start s mid target))
+      ((StartMerge mid) (merge-start s mid))
       (_ (cons s (res/Err "unknown elastic request")))))
 
   ;; One authority linearizes publishes and cutovers while migration I/O uses separate mailboxes.
@@ -371,7 +426,8 @@
          (let ((_ (send to (res/Err "split still active")))) (loop-router s))))
       ((Call req to)
        (let* ((x (dispatch s req)) (_ (send to (cdr x)))) (loop-router (car x))))
-      ((Copied installed) (loop-router (start-prune (advance-split s installed))))
+      ((Copied installed staged) (loop-router (start-prune (advance-split s installed staged))))
+      ((Discarded remaining) (loop-router (after-discard s remaining)))
       ((Pruned ok) (loop-router (state-with-phase (state-with-split s nil) (if ok 'Idle 'PruneFailed))))
       ((RaftEnvelope _ _) (loop-router s))))
 
@@ -403,6 +459,10 @@
   ;; Start migration asynchronously; completion is signalled by Idle at a higher epoch.
   (def elastic-split-shard ((cl ElasticCluster) (mid i64) (target raft/RaftCluster)) -> (res/Result bool str) !actors
     (command-result (rpc cl (StartSplit mid target))))
+
+  ;; Merge at an interior boundary; Idle at a higher epoch signals completion.
+  (def elastic-merge-at ((cl ElasticCluster) (mid i64)) -> (res/Result bool str) !actors
+    (command-result (rpc cl (StartMerge mid))))
 
   ;; Send a put with an explicit epoch for caches that want to manage their own refresh.
   (def elastic-put-at ((cl ElasticCluster) (epoch i64) (pk i64) (value i64)) -> (res/Result bool str) !actors

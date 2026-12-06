@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 56 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 59 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -81,10 +81,20 @@ def xa_word_builtin_info(name):
         return [4, "rt_b_bytes_aes128_gcm_seal", "rt_clo_bytes_aes128_gcm_seal"]
     elif al_equal(name, "bytes-aes128-gcm-open"):
         return [4, "rt_b_bytes_aes128_gcm_open", "rt_clo_bytes_aes128_gcm_open"]
+    elif al_equal(name, "bytes-aes256-gcm-seal"):
+        return [4, "rt_b_bytes_aes256_gcm_seal", "rt_clo_bytes_aes256_gcm_seal"]
+    elif al_equal(name, "bytes-aes256-gcm-open"):
+        return [4, "rt_b_bytes_aes256_gcm_open", "rt_clo_bytes_aes256_gcm_open"]
     elif al_equal(name, "bytes-chacha20-poly1305-seal"):
         return [4, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"]
     elif al_equal(name, "bytes-chacha20-poly1305-open"):
         return [4, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"]
+    elif al_equal(name, "bytes-keccak-f1600"):
+        return [1, "rt_b_bytes_keccak_f1600", "rt_clo_bytes_keccak_f1600"]
+    elif al_equal(name, "bytes-keccak-absorb"):
+        return [3, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"]
+    elif al_equal(name, "bytes-keccak-sponge"):
+        return [4, "rt_b_bytes_keccak_sponge", "rt_clo_bytes_keccak_sponge"]
     elif al_equal(name, "f64->bits"):
         return [1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"]
     elif al_equal(name, "bits->f64"):
@@ -132,9 +142,23 @@ def xa_word_aead4_p(hn):
         hn,
         "bytes-aes128-gcm-seal",
         "bytes-aes128-gcm-open",
+        "bytes-aes256-gcm-seal",
+        "bytes-aes256-gcm-open",
         "bytes-chacha20-poly1305-seal",
         "bytes-chacha20-poly1305-open"
     )
+
+# The Keccak builtins `(bytes-keccak-f1600 st)`, `(bytes-keccak-absorb msg rate ds)` and
+# `(bytes-keccak-sponge msg rate ds outlen)`, keyed by their exact arity.
+def xa_word_keccak_p(hn, argc):
+    if al_equal(hn, "bytes-keccak-f1600"):
+        return al_equal(argc, 1)
+    elif al_equal(hn, "bytes-keccak-absorb"):
+        return al_equal(argc, 3)
+    elif al_equal(hn, "bytes-keccak-sponge"):
+        return al_equal(argc, 4)
+    else:
+        return None
 
 # Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 # f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
@@ -157,12 +181,16 @@ def xa_word_ret_type(hn, argc):
         else:
             return 1
     elif (al_equal(argc, 4) and
-        al_truthy(xa_str_in(hn, "bytes-aes128-gcm-seal", "bytes-chacha20-poly1305-seal"))):
+        al_truthy(xa_str_in(hn, "bytes-aes128-gcm-seal", "bytes-aes256-gcm-seal", "bytes-chacha20-poly1305-seal"))):
         return "str"
     elif (al_equal(argc, 1) and al_equal(hn, "f64->bits")):
         return "int"
     elif (al_equal(argc, 1) and al_equal(hn, "bits->f64")):
         return "f64"
+    elif al_truthy(xa_word_keccak_p(hn, argc)):
+        return "str"
+    elif (al_equal(argc, 4) and al_equal(hn, "i64-vec-ntt")):
+        return "i64-vec"
     else:
         return 0
 
@@ -196,6 +224,16 @@ def xa_word_arg_type(hn, argc, idx):
         return "str"
     elif (al_equal(argc, 1) and al_equal(hn, "bits->f64")):
         return "int"
+    elif al_truthy(xa_word_keccak_p(hn, argc)):
+        if al_equal(idx, 0):
+            return "str"
+        else:
+            return 1
+    elif (al_equal(argc, 4) and al_equal(hn, "i64-vec-ntt")):
+        if al_equal(idx, 0):
+            return "i64-vec"
+        else:
+            return 1
     else:
         return 0
 
@@ -223,9 +261,13 @@ def xa_word_rt_kind(rtn):
         "rt_b_bytes_ascii_downcase",
         "rt_b_bytes_aes128_ecb_block",
         "rt_b_bytes_aes128_gcm_seal",
+        "rt_b_bytes_aes256_gcm_seal",
         "rt_b_bytes_chacha20_poly1305_seal",
         "rt_b_strbuf_to_str",
-        "rt_fbip_strbuf_to_str"
+        "rt_fbip_strbuf_to_str",
+        "rt_b_bytes_keccak_f1600",
+        "rt_b_bytes_keccak_absorb",
+        "rt_b_bytes_keccak_sponge"
     )):
         return "string"
     elif al_truthy(xa_str_in(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")):
@@ -287,6 +329,7 @@ def xa_word_rt_nogc_p(rtn):
             "rt_aead_hw_probe",
             "rt_aead_aes128_ecb_hw",
             "rt_aead_aes128_gcm_hw",
+            "rt_aead_aes256_gcm_hw",
             "rt_aead_chacha20_avx2"
         )
     )
@@ -327,9 +370,20 @@ def xa_word_rt_arity1_p(rtn):
             "rt_aead_hw_probe",
             "rt_aead_aes128_ecb_hw",
             "rt_aead_aes128_gcm_hw",
-            "rt_aead_chacha20_avx2"
+            "rt_aead_aes256_gcm_hw",
+            "rt_aead_chacha20_avx2",
+            "rt_b_bytes_keccak_f1600"
         )
     )
+
+# The `i64-vec-ntt` runtime labels: the copying `rt_b_` form and the in-place `rt_fbip_` form, each returning an
+# i64-vec or raising.
+def xa_word_ntt_rt_p(rtn):
+    return xa_str_in(rtn, "rt_b_i64_vec_ntt", "rt_fbip_i64_vec_ntt")
+
+# Runtime labels taking exactly three arguments for the backend ABI descriptors: the Keccak absorb builtin.
+def xa_word_rt_arity3_p(rtn):
+    return al_equal(rtn, "rt_b_bytes_keccak_absorb")
 
 # Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes and AEAD seal/open.
 def xa_word_rt_arity4_p(rtn):
@@ -340,8 +394,13 @@ def xa_word_rt_arity4_p(rtn):
         "rt_b_bytes_xxh64_low",
         "rt_b_bytes_aes128_gcm_seal",
         "rt_b_bytes_aes128_gcm_open",
+        "rt_b_bytes_aes256_gcm_seal",
+        "rt_b_bytes_aes256_gcm_open",
         "rt_b_bytes_chacha20_poly1305_seal",
-        "rt_b_bytes_chacha20_poly1305_open"
+        "rt_b_bytes_chacha20_poly1305_open",
+        "rt_b_bytes_keccak_sponge",
+        "rt_b_i64_vec_ntt",
+        "rt_fbip_i64_vec_ntt"
     )
 
 # True when both backend kits give runtime label `rtn` the fixed arity `n`.

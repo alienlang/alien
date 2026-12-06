@@ -3,7 +3,7 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -1159,14 +1159,15 @@ pub fn xa_be_a64_build_elf_from_cmod(cmod0: Val, prof: Val) -> Val {
             xa_air_attach_prof_fids_loop(lfuncs0, xa_cmod_xcmfuns(cmod0p), top_fn, None)
         };
         let f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0p), None, None);
-        let u_res = xa_be_a64_compile_mod_packed_par(head(f_sp), fn_lbl_map, data_map, cmod0p, None, None);
+        let u_nhr = xa_be_a64_user_nhr_fns(head(f_sp), cmod0p);
+        let u_res = xa_be_a64_compile_mod_packed_par_nhr(head(f_sp), fn_lbl_map, data_map, cmod0p, None, None, u_nhr);
         let u_pl = (if al_truthy(&(xa_air_err_p(u_res))) { panic!("{}", tail(u_res)) } else { tail(u_res) });
         let u_chunks = nth(0, u_pl);
         let cmod0c1 = nth(1, u_pl);
         let t_res = if tail(f_sp).is_none() {
             xa_air_ok(vec![None, cmod0c1])
         } else {
-            xa_be_a64_compile_mod_packed_par(tail(f_sp), fn_lbl_map, data_map, cmod0c1, None, None)
+            xa_be_a64_compile_mod_packed_par_nhr(tail(f_sp), fn_lbl_map, data_map, cmod0c1, None, None, u_nhr)
         };
         let t_pl = (if al_truthy(&(xa_air_err_p(t_res))) { panic!("{}", tail(t_res)) } else { tail(t_res) });
         let top_chunks = nth(0, t_pl);
@@ -1349,7 +1350,7 @@ pub fn xa_be_a64_emit_jit(code_forms: Val, data_forms: Val, ext_tbl: Val, jitvba
     let r1 = xa_be_a64_encode_loop(wcode, 0, jitvbase, tbl2, None);
     let padlen = (dataoff - codeend);
     let r2 = xa_push_zeros_raw(padlen, r1);
-    let r3 = xa_be_a64_encode_loop(data_forms2, 0, datavaddr, tbl2, r2);
+    let r3 = xa_be_a64_encode_loop_ex(data_forms2, 0, datavaddr, tbl2, None, r2);
     let chunks = reverse(r3);
     let totbytes = (dataoff + datasz);
     vec![totbytes, dataoff, initaddr, expaddr, gsaddr, geaddr, chunks]
@@ -1670,8 +1671,11 @@ pub fn xa_be_a64_enc_data_xao_loop(forms: Val, pos: Val, chs: Val, defs: Val, re
         if __xar_case_k == sym("lbl") {
             let nm = nth(1, form);
             xa_be_a64_enc_data_xao_loop(rem, pos, chs, (if stringp(nm) { cons(cons(nm, pos), defs) } else { defs }), rel64s)
-        } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") {
-            let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align16")) { 16 } else { 8 }));
+        } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") {
+            let pad = xa_be_a64_align_pad(
+                pos,
+                (if al_eq(op, sym("align32")) { 32 } else { (if al_eq(op, sym("align16")) { 16 } else { 8 }) })
+            );
             xa_be_a64_enc_data_xao_loop(rem, (pos + pad), xa_push_zeros_raw(pad, chs), defs, rel64s)
         } else if __xar_case_k == sym("zeros") {
             let cnt = nth(1, form);

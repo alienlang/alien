@@ -582,3 +582,8 @@ Reproducible quiet-window benchmarks comparing:
    - Coordinate with `exp.web` owners, implement `lib/exp/web/aml.aln` (`SafeAml`, RFC 9110 `Accept` negotiation, `Vary: Accept`) and live dual-serve demo; pass gates and land.
 4. **Phase 3 (Tier-2 Legacy Engine & Competitive Benchmarks)**:
    - Implement CSS parser/cascade, `legacy_bridge` over `exp.html5` + `exp.css_selector`, fuel-bounded ES VM + mediated DOM, Safe Reader Mode, and `bench/browser/`; profile and optimize until #1 or measured architectural ceiling; pass all gates and land.
+
+## Runnable Implementation & Verification
+
+- Examples & WebAssembly quickstart: [`examples/alien_browser/README.md`](../examples/alien_browser/README.md)
+- Unified test & Lean 4 proof runner: `./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln`

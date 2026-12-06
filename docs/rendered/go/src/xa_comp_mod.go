@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 189 fns, 0 structs | 15 effectful]
+// [Alien pure view (go) | 191 fns, 0 structs | 15 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -384,12 +384,27 @@ func xaCliStrictTypesP() any {
 	}
 }
 
-// Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), and slot 9 (`mt-opts`).
+// Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), and slot 10 (`acr-preempt`).
 func xaCflagsWithTc(cflags any, noTc any, strictTc any) any {
 	pend := xaNthSafe(7, cflags)
 	mt := xaNthSafe(9, cflags)
+	acr := xaNthSafe(10, cflags)
 	if ((noTc == nil) && (strictTc == nil)) {
 		return cflags
+	} else if (!(acr == nil)) {
+		return []any{
+			xaNthSafe(0, cflags),
+			xaNthSafe(1, cflags),
+			xaNthSafe(2, cflags),
+			xaNthSafe(3, cflags),
+			xaNthSafe(4, cflags),
+			xaNthSafe(5, cflags),
+			(!(noTc == nil)),
+			pend,
+			(!(strictTc == nil)),
+			mt,
+			acr,
+		}
 	} else if (!(mt == nil)) {
 		return []any{
 			xaNthSafe(0, cflags),
@@ -514,24 +529,67 @@ func xaCmodSdkVer(mod any) any {
 	}
 }
 
-// Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8.
+// Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8 and slot 10 (`acr-preempt`).
 func xaCflagsWithMt(cflags any, mtOpts any) any {
 	if (mtOpts == nil) {
 		return cflags
 	} else {
-		return []any{
-			xaNthSafe(0, cflags),
-			xaNthSafe(1, cflags),
-			xaNthSafe(2, cflags),
-			xaNthSafe(3, cflags),
-			xaNthSafe(4, cflags),
-			xaNthSafe(5, cflags),
-			xaNthSafe(6, cflags),
-			xaNthSafe(7, cflags),
-			xaNthSafe(8, cflags),
-			mtOpts,
+		acr := xaNthSafe(10, cflags)
+		if (!(acr == nil)) {
+			return []any{
+				xaNthSafe(0, cflags),
+				xaNthSafe(1, cflags),
+				xaNthSafe(2, cflags),
+				xaNthSafe(3, cflags),
+				xaNthSafe(4, cflags),
+				xaNthSafe(5, cflags),
+				xaNthSafe(6, cflags),
+				xaNthSafe(7, cflags),
+				xaNthSafe(8, cflags),
+				mtOpts,
+				acr,
+			}
+		} else {
+			return []any{
+				xaNthSafe(0, cflags),
+				xaNthSafe(1, cflags),
+				xaNthSafe(2, cflags),
+				xaNthSafe(3, cflags),
+				xaNthSafe(4, cflags),
+				xaNthSafe(5, cflags),
+				xaNthSafe(6, cflags),
+				xaNthSafe(7, cflags),
+				xaNthSafe(8, cflags),
+				mtOpts,
+			}
 		}
 	}
+}
+
+// Report whether ACR preemption is active on `mod` (`cflags` slot 10).
+func xaCmodAcrPreemptP(mod any) any {
+	return (!(xaNthSafe(10, xaCmodCflags(mod)) == nil))
+}
+
+// Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9.
+func xaCmodWithAcrPreempt(mod any) any {
+	cf := xaCmodCflags(mod)
+	return xaCmodSetCflags(
+		mod,
+		[]any{
+			xaNthSafe(0, cf),
+			xaNthSafe(1, cf),
+			xaNthSafe(2, cf),
+			xaNthSafe(3, cf),
+			xaNthSafe(4, cf),
+			xaNthSafe(5, cf),
+			xaNthSafe(6, cf),
+			xaNthSafe(7, cf),
+			xaNthSafe(8, cf),
+			xaNthSafe(9, cf),
+			true,
+		},
+	)
 }
 
 // Compute and cache per-function return-value counts in `cflags` once when `--trace` is active.

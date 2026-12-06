@@ -1,0 +1,217 @@
+;;; lib/exp/mobile/aot_arm64_enc.aln -- ARMv8-A (A64) 32-bit machine-code
+;;; instruction encoders shared by lib/exp/mobile/aot_arm64_mir.aln.
+;;;
+;;; 100% pure (--caps none), --strict-types, 0 !dyn.
+
+(module exp.mobile.aot_arm64_enc
+  (export cc-eq cc-ne cc-vs cc-hi cc-ge cc-lt cc-gt cc-le cc-invert
+          ins-ret ins-nop ins-movz ins-movn ins-movk ins-mov
+          ins-add-imm ins-sub-imm ins-adds-imm ins-subs-imm
+          ins-add-w-imm ins-sub-w-imm ins-cmp-w-imm
+          ins-add-reg ins-adds-reg ins-subs-reg ins-add-ext ins-sub-ext
+          ins-and-reg ins-orr-reg ins-eor-reg ins-and-7 ins-and-1 ins-tst-7
+          ins-lsl3 ins-asr3 ins-asr61
+          ins-cmp-reg ins-cmp-imm ins-ccmp-imm ins-cset
+          ins-ldr-x ins-str-x ins-ldr-w ins-str-w ins-ldrsw
+          ins-stp ins-ldp ins-b ins-bl ins-bcond ins-cbz ins-cbnz ins-adrp0
+          encode-u64-words encode-imm64-words encode-fixnum-words)
+
+  ;; Condition codes for B.cond / CSET / CCMP.
+  (def cc-eq () -> i64 0)
+  (def cc-ne () -> i64 1)
+  (def cc-vs () -> i64 6)
+  (def cc-hi () -> i64 8)
+  (def cc-ge () -> i64 10)
+  (def cc-lt () -> i64 11)
+  (def cc-gt () -> i64 12)
+  (def cc-le () -> i64 13)
+
+  ;; Invert any A64 condition code (low bit flip).
+  (def cc-invert ((cc i64)) -> i64 (fxxor cc 1))
+
+  ;; RET Xn (default x30).
+  (def ins-ret ((rn i64)) -> i64 (fxor 3596550144 (fxshl rn 5)))
+
+  ;; NOP.
+  (def ins-nop () -> i64 3573751839)
+
+  ;; MOVZ Xd, #imm16, LSL #(hw*16).
+  (def ins-movz ((rd i64) (imm16 i64) (hw i64)) -> i64
+    (fxor 3531603968 (fxor (fxshl hw 21) (fxor (fxshl (fxand imm16 65535) 5) rd))))
+
+  ;; MOVN Xd, #imm16, LSL #(hw*16).
+  (def ins-movn ((rd i64) (imm16 i64) (hw i64)) -> i64
+    (fxor 2457862144 (fxor (fxshl hw 21) (fxor (fxshl (fxand imm16 65535) 5) rd))))
+
+  ;; MOVK Xd, #imm16, LSL #(hw*16).
+  (def ins-movk ((rd i64) (imm16 i64) (hw i64)) -> i64
+    (fxor 4068474880 (fxor (fxshl hw 21) (fxor (fxshl (fxand imm16 65535) 5) rd))))
+
+  ;; MOV Xd, Xm (non-SP registers: ORR Xd, XZR, Xm).
+  (def ins-mov ((rd i64) (rm i64)) -> i64
+    (fxor 2852127712 (fxor (fxshl rm 16) rd)))
+
+  ;; ADD / SUB Xd, Xn, #imm12 (SP-safe; supports MOV Xd, SP via imm12=0).
+  (def ins-add-imm ((rd i64) (rn i64) (imm12 i64)) -> i64
+    (fxor 2432696320 (fxor (fxshl (fxand imm12 4095) 10) (fxor (fxshl rn 5) rd))))
+
+  (def ins-sub-imm ((rd i64) (rn i64) (imm12 i64)) -> i64
+    (fxor 3506438144 (fxor (fxshl (fxand imm12 4095) 10) (fxor (fxshl rn 5) rd))))
+
+  ;; ADDS / SUBS Xd, Xn, #imm12 (64-bit, sets NZCV flags).
+  (def ins-adds-imm ((rd i64) (rn i64) (imm12 i64)) -> i64
+    (fxor 2969567232 (fxor (fxshl (fxand imm12 4095) 10) (fxor (fxshl rn 5) rd))))
+
+  (def ins-subs-imm ((rd i64) (rn i64) (imm12 i64)) -> i64
+    (fxor 4043309056 (fxor (fxshl (fxand imm12 4095) 10) (fxor (fxshl rn 5) rd))))
+
+  ;; 32-bit ADD / SUB / CMP Wd, Wn, #imm12 (for uint32_t ctx->depth metering).
+  (def ins-add-w-imm ((rd i64) (rn i64) (imm12 i64)) -> i64
+    (fxor 285212672 (fxor (fxshl (fxand imm12 4095) 10) (fxor (fxshl rn 5) rd))))
+
+  (def ins-sub-w-imm ((rd i64) (rn i64) (imm12 i64)) -> i64
+    (fxor 1358954496 (fxor (fxshl (fxand imm12 4095) 10) (fxor (fxshl rn 5) rd))))
+
+  (def ins-cmp-w-imm ((rn i64) (imm12 i64)) -> i64
+    (fxor 1895825439 (fxor (fxshl (fxand imm12 4095) 10) (fxshl rn 5))))
+
+  ;; ADD / ADDS / SUBS Xd, Xn, Xm (64-bit general regs).
+  (def ins-add-reg ((rd i64) (rn i64) (rm i64)) -> i64
+    (fxor 2332033024 (fxor (fxshl rm 16) (fxor (fxshl rn 5) rd))))
+
+  (def ins-adds-reg ((rd i64) (rn i64) (rm i64)) -> i64
+    (fxor 2868903936 (fxor (fxshl rm 16) (fxor (fxshl rn 5) rd))))
+
+  (def ins-subs-reg ((rd i64) (rn i64) (rm i64)) -> i64
+    (fxor 3942645760 (fxor (fxshl rm 16) (fxor (fxshl rn 5) rd))))
+
+  ;; ADD / SUB Xd, Xn, Xm UXTX (SP-safe for dynamic frame adjust).
+  (def ins-add-ext ((rd i64) (rn i64) (rm i64)) -> i64
+    (fxor 2334154752 (fxor (fxshl rm 16) (fxor (fxshl rn 5) rd))))
+
+  (def ins-sub-ext ((rd i64) (rn i64) (rm i64)) -> i64
+    (fxor 3407896576 (fxor (fxshl rm 16) (fxor (fxshl rn 5) rd))))
+
+  ;; AND / ORR / EOR Xd, Xn, Xm.
+  (def ins-and-reg ((rd i64) (rn i64) (rm i64)) -> i64
+    (fxor 2315255808 (fxor (fxshl rm 16) (fxor (fxshl rn 5) rd))))
+
+  (def ins-orr-reg ((rd i64) (rn i64) (rm i64)) -> i64
+    (fxor 2852126720 (fxor (fxshl rm 16) (fxor (fxshl rn 5) rd))))
+
+  (def ins-eor-reg ((rd i64) (rn i64) (rm i64)) -> i64
+    (fxor 3388997632 (fxor (fxshl rm 16) (fxor (fxshl rn 5) rd))))
+
+  ;; AND Xd, Xn, #7 (tag extraction: N=1 immr=0 imms=2).
+  (def ins-and-7 ((rd i64) (rn i64)) -> i64
+    (fxor 2453669888 (fxor (fxshl rn 5) rd)))
+
+  ;; AND Xd, Xn, #1 (N=1 immr=0 imms=0).
+  (def ins-and-1 ((rd i64) (rn i64)) -> i64
+    (fxor 2453667840 (fxor (fxshl rn 5) rd)))
+
+  ;; TST Xn, #7 (ANDS XZR, Xn, #7).
+  (def ins-tst-7 ((rn i64)) -> i64
+    (fxor 4064282655 (fxshl rn 5)))
+
+  ;; LSL Xd, Xn, #3 (UBFM Xd, Xn, #61, #60).
+  (def ins-lsl3 ((rd i64) (rn i64)) -> i64
+    (fxor 3548246016 (fxor (fxshl rn 5) rd)))
+
+  ;; ASR Xd, Xn, #3 (SBFM Xd, Xn, #3, #63).
+  (def ins-asr3 ((rd i64) (rn i64)) -> i64
+    (fxor 2470706176 (fxor (fxshl rn 5) rd)))
+
+  ;; ASR Xd, Xn, #61 (SBFM Xd, Xn, #61, #63) for exact 59-bit overflow check.
+  (def ins-asr61 ((rd i64) (rn i64)) -> i64
+    (fxor 2474507264 (fxor (fxshl rn 5) rd)))
+
+  ;; CMP Xn, Xm (SUBS XZR, Xn, Xm).
+  (def ins-cmp-reg ((rn i64) (rm i64)) -> i64
+    (fxor 3942645791 (fxor (fxshl rm 16) (fxshl rn 5))))
+
+  ;; CMP Xn, #imm12 (SUBS XZR, Xn, #imm12).
+  (def ins-cmp-imm ((rn i64) (imm12 i64)) -> i64
+    (fxor 4043309087 (fxor (fxshl (fxand imm12 4095) 10) (fxshl rn 5))))
+
+  ;; CCMP Xn, #uimm5, #nzcv, cond (64-bit conditional compare immediate: 0xFA400800).
+  (def ins-ccmp-imm ((rn i64) (uimm5 i64) (nzcv i64) (cond-code i64)) -> i64
+    (fxor 4198500352
+          (fxor (fxshl (fxand uimm5 31) 16)
+                (fxor (fxshl (fxand cond-code 15) 12)
+                      (fxor (fxshl rn 5) (fxand nzcv 15))))))
+
+  ;; CSET Xd, cond (CSINC Xd, XZR, XZR, cond^1).
+  (def ins-cset ((rd i64) (cond-code i64)) -> i64
+    (fxor 2594113504 (fxor (fxshl (fxxor cond-code 1) 12) rd)))
+
+  ;; LDR / STR Xt, [Xn, #uimm12*8].
+  (def ins-ldr-x ((rt i64) (rn i64) (uimm12 i64)) -> i64
+    (fxor 4181721088 (fxor (fxshl (fxand uimm12 4095) 10) (fxor (fxshl rn 5) rt))))
+
+  (def ins-str-x ((rt i64) (rn i64) (uimm12 i64)) -> i64
+    (fxor 4177526784 (fxor (fxshl (fxand uimm12 4095) 10) (fxor (fxshl rn 5) rt))))
+
+  ;; LDR / STR Wt, [Xn, #uimm12*4].
+  (def ins-ldr-w ((rt i64) (rn i64) (uimm12 i64)) -> i64
+    (fxor 3107979264 (fxor (fxshl (fxand uimm12 4095) 10) (fxor (fxshl rn 5) rt))))
+
+  (def ins-str-w ((rt i64) (rn i64) (uimm12 i64)) -> i64
+    (fxor 3103784960 (fxor (fxshl (fxand uimm12 4095) 10) (fxor (fxshl rn 5) rt))))
+
+  ;; LDRSW Xt, [Xn, #uimm12*4].
+  (def ins-ldrsw ((rt i64) (rn i64) (uimm12 i64)) -> i64
+    (fxor 3112173568 (fxor (fxshl (fxand uimm12 4095) 10) (fxor (fxshl rn 5) rt))))
+
+  ;; STP / LDP Xt1, Xt2, [Xn, #simm7*8].
+  (def ins-stp ((rt1 i64) (rt2 i64) (rn i64) (simm7 i64)) -> i64
+    (fxor 2835349504 (fxor (fxshl (fxand simm7 127) 15) (fxor (fxshl rt2 10) (fxor (fxshl rn 5) rt1)))))
+
+  (def ins-ldp ((rt1 i64) (rt2 i64) (rn i64) (simm7 i64)) -> i64
+    (fxor 2839543808 (fxor (fxshl (fxand simm7 127) 15) (fxor (fxshl rt2 10) (fxor (fxshl rn 5) rt1)))))
+
+  ;; B / BL #simm26 (word offset).
+  (def ins-b ((simm26 i64)) -> i64 (fxor 335544320 (fxand simm26 67108863)))
+  (def ins-bl ((simm26 i64)) -> i64 (fxor 2483027968 (fxand simm26 67108863)))
+
+  ;; B.cond #simm19.
+  (def ins-bcond ((cond-code i64) (simm19 i64)) -> i64
+    (fxor 1409286144 (fxor (fxshl (fxand simm19 524287) 5) (fxand cond-code 15))))
+
+  ;; CBZ / CBNZ Xt/Wt, #simm19.
+  (def ins-cbz ((reg i64) (is64 bool) (simm19 i64)) -> i64
+    (fxor (if is64 3019898880 872415232) (fxor (fxshl (fxand simm19 524287) 5) reg)))
+
+  (def ins-cbnz ((reg i64) (is64 bool) (simm19 i64)) -> i64
+    (fxor (if is64 3036676096 889192448) (fxor (fxshl (fxand simm19 524287) 5) reg)))
+
+  ;; ADRP Xd, #0 (placeholder filled by linker relocation).
+  (def ins-adrp0 ((rd i64)) -> i64 (fxor 2415919104 rd))
+
+  ;; Build minimal MOVZ/MOVN + MOVK instruction list for 4 unsigned 16-bit halfwords.
+  (def encode-u64-words ((rd i64) (h0 i64) (h1 i64) (h2 i64) (h3 i64)) -> (list i64)
+    (let* ((neg (and (= h3 65535) (= h2 65535)))
+           (skip (if neg 65535 0))
+           (w0 (if neg (ins-movn rd (fxxor h0 65535) 0) (ins-movz rd h0 0)))
+           (r3 (if (= h3 skip) nil (list (ins-movk rd h3 3))))
+           (r2 (if (= h2 skip) r3 (cons (ins-movk rd h2 2) r3)))
+           (r1 (if (= h1 skip) r2 (cons (ins-movk rd h1 1) r2))))
+      (cons w0 r1)))
+
+  ;; Materialize signed 61-bit Alien integer v (unshifted) into rd.
+  (def encode-imm64-words ((rd i64) (v i64)) -> (list i64)
+    (encode-u64-words rd
+                      (fxand v 65535)
+                      (fxand (fxshr v 16) 65535)
+                      (fxand (fxshr v 32) 65535)
+                      (fxand (fxshr v 48) 65535)))
+
+  ;; Materialize tagged I_MOB fixnum (v << 3) into rd without 61-bit overflow.
+  (def encode-fixnum-words ((rd i64) (v i64)) -> (list i64)
+    (let* ((h0 (* (fxand v 8191) 8))
+           (v1 (fxshr v 13)))
+      (encode-u64-words rd
+                        h0
+                        (fxand v1 65535)
+                        (fxand (fxshr v1 16) 65535)
+                        (fxand (fxshr v1 32) 65535)))))

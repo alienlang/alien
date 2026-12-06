@@ -300,6 +300,8 @@ func xaAirPwfSafeOpP(op any) any {
 		alEqual(op, "l.fsqrt") ||
 		alEqual(op, "l.fma") ||
 		alEqual(op, "l.fmsub") ||
+		alEqual(op, "l.fmin") ||
+		alEqual(op, "l.fmax") ||
 		alEqual(op, "l.fcmp") ||
 		alEqual(op, "l.cvt.i64.f64") ||
 		alEqual(op, "l.cvt.f64.i64") ||

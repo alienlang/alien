@@ -1,10 +1,10 @@
-// [Alien pure view (rust) | 113 fns, 15 structs | 60 effectful]
+// [Alien pure view (rust) | 112 fns, 15 structs | 60 effectful]
 // effects: spawn=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -134,22 +134,19 @@ pub mod acr_observer {
         ObsInternals { dead_queue_len, sup_dead_count, sup_dead_queue_len, monitored_count }
     }
 
-    /// Opaque HTTP server handle map returned by lib/acr_http.aln.
-    pub type HttpSrvHandle = HashMap<Symbol, AlienVal<(i64, ObsTargetPid)>>;
-
     /// Running observer instance handle returned by observer-start / observer-start-opts. router is the
     /// stable, crash-free forwarder that owns the engine supervisor and always targets the live engine.
     pub struct Observer {
         pub router: Pid<ObsCmd>,
         pub http_port: i64,
         pub ws_port: i64,
-        pub http_srv: HttpSrvHandle,
+        pub http_srv: http::Httpserverhandle,
         pub ws_srv: Option<ws::Wsserver>,
         pub opts: ObsOpts,
         pub kill_token: String,
     }
 
-    pub fn make_observer(router: Pid<ObsCmd>, http_port: i64, ws_port: i64, http_srv: HttpSrvHandle, ws_srv: Option<ws::Wsserver>, opts: ObsOpts, kill_token: String) -> Observer {
+    pub fn make_observer(router: Pid<ObsCmd>, http_port: i64, ws_port: i64, http_srv: http::Httpserverhandle, ws_srv: Option<ws::Wsserver>, opts: ObsOpts, kill_token: String) -> Observer {
         Observer { router, http_port, ws_port, http_srv, ws_srv, opts, kill_token }
     }
 
@@ -2190,9 +2187,9 @@ pub mod acr_observer {
         )
     }
 
-    /// Build an HTTP response map with standard security headers and JSON content-type.
+    /// Build an HTTP response record with standard security headers and JSON content-type.
     // local
-    fn http_json_resp<W>(status: i64, body: String) -> HashMap<Symbol, W> {
+    fn http_json_resp(status: i64, body: String) -> http::Httpresp {
         http::acr_http_response(
             status,
             HashMap::from([
@@ -2203,9 +2200,9 @@ pub mod acr_observer {
         )
     }
 
-    /// Build an HTML HTTP response map with XSS-safe headers.
+    /// Build an HTML HTTP response record with XSS-safe headers.
     // local
-    fn http_html_resp<W>(status: i64, body: String) -> HashMap<Symbol, W> {
+    fn http_html_resp(status: i64, body: String) -> http::Httpresp {
         http::acr_http_response(
             status,
             HashMap::from([("content-type", "text/html; charset=utf-8"), ("cache-control", "no-store")]),
@@ -2213,12 +2210,12 @@ pub mod acr_observer {
         )
     }
 
-    /// Extract string field k from an HTTP request map with "" fallback.
+    /// Extract lowercase HTTP header hname from request record req, returning "" if absent.
     // local
-    fn req_str<V>(req0: HashMap<Symbol, V>, k: Symbol) -> String {
-        let req = (if (0 == 1) { sym("req") } else { req0 });
-        if req.contains_key(k) {
-            let val = req.get(k);
+    fn req_header(req: http::Httpreq, hname: String) -> String {
+        let hdrs = req.get(sym(":headers"));
+        if hdrs.contains_key(hname) {
+            let val = hdrs.get(hname);
             if stringp(val) {
                 val
             } else {
@@ -2229,45 +2226,16 @@ pub mod acr_observer {
         }
     }
 
-    /// Extract lowercase HTTP header hname from request map req0, returning "" if absent.
+    /// Report whether request record req carries header hname at all, so an empty value is told apart from absence.
     // local
-    fn req_header<V>(req0: HashMap<Symbol, V>, hname: String) -> String {
-        let req = (if (0 == 1) { sym("req") } else { req0 });
-        if req.contains_key(sym(":headers")) {
-            let hdrs = req.get(sym(":headers"));
-            if (mapp(hdrs) && hdrs.contains_key(hname)) {
-                let val = hdrs.get(hname);
-                if stringp(val) {
-                    val
-                } else {
-                    ""
-                }
-            } else {
-                ""
-            }
-        } else {
-            ""
-        }
-    }
-
-    /// Report whether request map req0 carries header hname at all, so an empty value is told apart from absence.
-    // local
-    fn req_has_header<V>(req0: HashMap<Symbol, V>, hname: String) -> bool {
-        let req = (if (0 == 1) { sym("req") } else { req0 });
-        if req.contains_key(sym(":headers")) {
-            {
-                let hdrs = req.get(sym(":headers"));
-                (mapp(hdrs) && hdrs.contains_key(hname))
-            }
-        } else {
-            None
-        }
+    fn req_has_header(req: http::Httpreq, hname: String) -> bool {
+        req.get(sym(":headers")).contains_key(hname)
     }
 
     /// Dispatch a read-only JSON RPC to engine, returning 503 cleanly if the engine is stopped/unavailable.
     // local
     // !caps: (!actors !try)
-    fn http_json_rpc_resp<W>(engine: Pid<ObsCmd>, ref_: i64, cmd: ObsCmd) -> HashMap<Symbol, W> {
+    fn http_json_rpc_resp(engine: Pid<ObsCmd>, ref_: i64, cmd: ObsCmd) -> http::Httpresp {
         let body = rpc_json_opt(engine, ref_, cmd, 1500);
         if body.is_none() {
             http_json_resp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}")
@@ -2279,7 +2247,7 @@ pub mod acr_observer {
     /// Handle POST /api/kill?pid=<id> enforcing allow-kill, Origin check, constant-time token, and safe PID parsing.
     // local
     // !caps: (!io !actors !try)
-    fn handle_http_kill<W>(engine: Pid<ObsCmd>, opts: ObsOpts, kill_token: String, query: String, origin: String, req_tok: String) -> HashMap<Symbol, W> {
+    fn handle_http_kill(engine: Pid<ObsCmd>, opts: ObsOpts, kill_token: String, query: String, origin: String, req_tok: String) -> http::Httpresp {
         if (!al_truthy(&(obsopts_allow_kill(opts)))) {
             http_json_resp(403, "{\"ok\":false,\"error\":\"kill_disabled\"}")
         } else if (!al_truthy(&(origin_loopback_syntax_p(origin)))) {
@@ -2326,10 +2294,10 @@ pub mod acr_observer {
     /// A top-level dispatcher keeps the server's handler a statically effect-checked call, not a dynamic one.
     // local
     // !caps: (!io !actors !try)
-    fn obs_http_dispatch<V, W>(engine: Pid<ObsCmd>, opts: ObsOpts, kill_token: String, html_body: String, req: HashMap<Symbol, V>) -> HashMap<Symbol, W> {
-        let method = req_str(req, sym(":method"));
-        let path = req_str(req, sym(":path"));
-        let query = req_str(req, sym(":query"));
+    fn obs_http_dispatch(engine: Pid<ObsCmd>, opts: ObsOpts, kill_token: String, html_body: String, req: http::Httpreq) -> http::Httpresp {
+        let method = req.get(sym(":method"));
+        let path = req.get(sym(":path"));
+        let query = req.get(sym(":query"));
         if (!(al_truthy(&(host_header_ok_p(req_has_header(req, "host"), req_header(req, "host")))))) {
             http_json_resp(403, "{\"ok\":false,\"error\":\"forbidden_host\"}")
         } else if ((method == "GET") && (path == "/")) {
@@ -2627,10 +2595,13 @@ pub mod acr_observer {
                 let html_body = render_dashboard_html(opts, wport, active_token);
                 let http_srv = http::acr_http_start(
                     port,
-                    (|req| {
+                    (|req: http::Httpreq| -> http::Httpresp {
                         obs_http_dispatch(router, opts, active_token, html_body, req)
                     }),
-                    HashMap::from([(sym(":read-timeout-ms"), obsopts_read_timeout_ms(opts))])
+                    {
+                        let hopts: http::Httpstartopts = HashMap::from([(sym(":read-timeout-ms"), obsopts_read_timeout_ms(opts))]);
+                        hopts
+                    }
                 );
                 if http_srv.is_none() {
                     let sref = next_rpc_ref();
@@ -2677,9 +2648,8 @@ pub mod acr_observer {
         let me = self_();
         let ws_srv = observer_ws_srv(o);
         let router = observer_router(o);
-        let hs = (if (0 == 1) { sym("hs") } else { observer_http_srv(o) });
         let sref = next_rpc_ref();
-        http::acr_http_stop(hs);
+        http::acr_http_stop(observer_http_srv(o));
         if ws_srv.is_none() {
             None;
         } else {

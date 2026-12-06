@@ -1,9 +1,9 @@
-// [Alien pure view (rust) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 236 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -2508,6 +2508,129 @@ pub fn xa_air_l_resolve_retcnts(defs0: Val, sigs0: Val) -> Val {
     xa_air_l_apply_retcnt_defs(defs0, rm1, ex1, sigs0, None)
 }
 
+/// Add the stdlib `get-or`/`map-get-or` markers (`xa-air-l-std-getor-mark`) to the `(fn-sigs defs)` scan result;
+/// unchanged in instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
+pub fn xa_air_l_std_getor_apply(sd: Val, cmod: Val) -> Val {
+    if ((!xa_cmod_trace_fn(cmod).is_none()) ||
+        (!xa_cmod_xcmprof(cmod).is_none()) ||
+        al_truthy(&(xa_cmod_contracts_p(cmod)))) {
+        sd
+    } else {
+        vec![xa_air_l_std_getor_mark(nth(1, sd), nth(0, sd), nth(0, sd)), nth(1, sd)]
+    }
+}
+
+/// True when `body` is the embedded stdlib `get-or`/`map-get-or` body (`src/xa_stdlib_embed.aln`), as written or with
+/// the front end's `(if (null c) a b)` -> `(if c b a)` normalization applied.
+pub fn xa_air_l_std_getor_body_p(body: Val) -> Val {
+    (
+        (body == vec![
+            vec![
+                sym("if"),
+                vec![sym("mapp"), sym("m")],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("v"), vec![sym("map-get"), sym("m"), sym("k")]]],
+                    vec![
+                        sym("if"),
+                        sym("v"),
+                        sym("v"),
+                        vec![sym("if"), vec![sym("map-has"), sym("m"), sym("k")], None, sym("default")]
+                    ]
+                ],
+                vec![sym("error"), "map-get-or: expected map"]
+            ]
+        ]) ||
+        (body == vec![
+            vec![
+                sym("if"),
+                vec![sym("null"), vec![sym("mapp"), sym("m")]],
+                vec![sym("error"), "map-get-or: expected map"],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("v"), vec![sym("map-get"), sym("m"), sym("k")]]],
+                    vec![
+                        sym("if"),
+                        vec![sym("null"), sym("v")],
+                        vec![sym("if"), vec![sym("map-has"), sym("m"), sym("k")], None, sym("default")],
+                        sym("v")
+                    ]
+                ]
+            ]
+        ])
+    )
+}
+
+/// True when def record `d` is the unmodified stdlib `get-or`/`map-get-or` and no module function shadows a name its
+/// body depends on, so a call to it may take the inline HAMT lookup (`xa-air-h2l-emit-get-or`).
+pub fn xa_air_l_std_getor_p(d: Val, fn_sigs: Val) -> Val {
+    let nm = nth(0, d);
+    if ((nm == "get-or") || (nm == "map-get-or")) {
+        if (nth(9, d) == vec!["m", "k", "default"]) {
+            if (nth(6, d) == vec![None, None, None]) {
+                if (nth(7, d)).is_none() {
+                    if (nth(8, d)).is_none() {
+                        if (nth(3, d) == 0) {
+                            if al_truthy(&(xa_air_l_std_getor_body_p(nth(4, d)))) {
+                                (!(al_truthy(&(xa_sb_has_p("if", fn_sigs))) ||
+                                    al_truthy(&(xa_sb_has_p("let", fn_sigs))) ||
+                                    al_truthy(&(xa_sb_has_p("null", fn_sigs))) ||
+                                    al_truthy(&(xa_sb_has_p("mapp", fn_sigs))) ||
+                                    al_truthy(&(xa_sb_has_p("map-get", fn_sigs))) ||
+                                    al_truthy(&(xa_sb_has_p("map-has", fn_sigs))) ||
+                                    al_truthy(&(xa_sb_has_p("error", fn_sigs)))))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Signature-table key of the stdlib marker for function `nm` (see `xa-air-l-std-getor-mark`).
+pub fn xa_air_l_std_getor_key(nm: Val) -> Val {
+    concat("(std ", concat(nm, ")"))
+}
+
+/// True when `fn-sigs` carries the stdlib `get-or` marker for callee `fname`.
+pub fn xa_air_l_std_getor_call_p(fname: Val, fn_sigs: Val) -> Val {
+    let sig = xa_sb_get_val(xa_air_l_std_getor_key(fname), fn_sigs);
+    (pairp(sig) && ((xa_list_len(sig) == 7) && al_eq(nth(6, sig), sym("std-getor"))))
+}
+
+/// Record a marker entry `"(std <name>)"` in `fn-sigs` for each stdlib `get-or`/`map-get-or` def
+/// `xa-air-l-std-getor-p` accepts. The entry is shaped like a signature (arity -1, one result, tag `std-getor` at
+/// index 6) so whole-table scans stay valid; an existing entry of that name (a function literally named so) is kept.
+pub fn xa_air_l_std_getor_mark(defs: Val, sigs0: Val, acc: Val) -> Val {
+    if defs.is_none() {
+        acc
+    } else if (al_truthy(&(xa_air_l_std_getor_p(head(defs), sigs0))) &&
+        (!(al_truthy(&(xa_sb_has_p(xa_air_l_std_getor_key(nth(0, head(defs))), acc)))))) {
+        xa_air_l_std_getor_mark(tail(defs), sigs0, xa_sb_put(
+            xa_air_l_std_getor_key(nth(0, head(defs))),
+            vec![-1, 1, 0, None, None, None, sym("std-getor")],
+            acc
+        ))
+    } else {
+        xa_air_l_std_getor_mark(tail(defs), sigs0, acc)
+    }
+}
+
 /// Tail-position worklist: t when every path returns exactly `n` values (non-call tails pad to `n`; tail calls must hit an
 /// exact local function of count `n`); nil for other user/imported, closure, funcall/apply, `->>` or catch tails.
 pub fn xa_air_l_exact_mv_loop(stk: Val, n: Val, fn_ret_map: Val, sigs: Val, exact_m: Val) -> Val {
@@ -3202,6 +3325,8 @@ pub fn xa_air_l_rt_builtin_mid(hn: Val) -> Val {
         vec![1, 1, "rt_b_map_from_pairs", None]
     } else if (hn == "map-merge") {
         vec![2, 2, "rt_b_map_merge", None]
+    } else if (hn == "map-fold") {
+        vec![3, 3, "rt_b_map_fold", None]
     } else if (hn == "number-to-string") {
         vec![1, 1, "rt_b_number_to_string", None]
     } else if (hn == "numberp") {

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 130 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 131 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -569,12 +569,25 @@ export function xaObjWasmEncCode(fs: unknown, acc: unknown): unknown {
   }
 }
 
-/** Encode the function-name subsection entries (index, name). */
+/** Encode the function-name subsection entries (index, name); a nil name leaves that function unnamed. */
 export function xaObjWasmEncFnames(ns: unknown, i: unknown, acc: unknown): unknown {
   if ((ns === null)) {
     return acc;
+  } else if ((head(ns) === null)) {
+    return xaObjWasmEncFnames(tail(ns), al_wrap((i + 1n)), acc);
   } else {
     return xaObjWasmEncFnames(tail(ns), al_wrap((i + 1n)), xaObjWasmName(head(ns), xaObjWasmUleb(i, acc)));
+  }
+}
+
+/** Number of non-nil names in ns. */
+export function xaObjWasmNamedCount(ns: unknown, n: unknown): unknown {
+  if ((ns === null)) {
+    return n;
+  } else if ((head(ns) === null)) {
+    return xaObjWasmNamedCount(tail(ns), n);
+  } else {
+    return xaObjWasmNamedCount(tail(ns), al_wrap((n + 1n)));
   }
 }
 
@@ -620,7 +633,7 @@ export function xaObjWasmEmit(spec: unknown): unknown {
     (names === null)
       ? a11
       : (() => {
-        const sub = xaObjWasmEncFnames(names, 0n, xaObjWasmUleb(xaObjWasmLen(names), null));
+        const sub = xaObjWasmEncFnames(names, 0n, xaObjWasmUleb(xaObjWasmNamedCount(names, 0n), null));
         const sub1 = xaObjWasmBs(reverse(sub), xaObjWasmUleb(xaObjWasmLen(sub), [1n]));
         const content = xaObjWasmName("name", null);
         return xaObjWasmSection(0n, xaObjWasmBs(reverse(sub1), content), true, a11);

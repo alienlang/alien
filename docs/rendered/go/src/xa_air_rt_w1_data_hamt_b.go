@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 22 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 23 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11706,6 +11706,165 @@ func xaAirRtW1dHamtPart35() any {
 	}
 }
 
+// Part 36 of the Group B HAMT map routine bundle assembled by xa-air-rt-w1d-map-routines:
+// `rt_w1d_hnode_fold` and `rt_b_map_fold` (unordered zero-allocation HAMT traversal).
+// local
+func xaAirRtW1dHamtPart36() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_w1d_hnode_fold",
+			[]any{
+				[]any{alSym("hn"), alSym("val")},
+				[]any{alSym("fn"), alSym("val")},
+				[]any{alSym("acc"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{
+						alSym("ns"),
+						alSym("i64"),
+						[]any{
+							alSym("shr"),
+							[]any{
+								alSym("-"),
+								[]any{
+									alSym("shr"),
+									[]any{
+										alSym("load"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("hn")}, 5}},
+										0,
+									},
+									8,
+								},
+								16,
+							},
+							3,
+						},
+					},
+					[]any{alSym("cur"), alSym("val"), alSym("acc")},
+					[]any{alSym("i"), alSym("i64"), 0},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+					[]any{alSym("call-void"), "rt_w1d_sb_charge", []any{alSym("+"), alSym("ns"), 1}},
+				},
+				[]any{
+					alSym("while"),
+					[]any{alSym("<"), alSym("i"), alSym("ns")},
+					[]any{
+						alSym("let*"),
+						[]any{
+							[]any{
+								alSym("el"),
+								alSym("val"),
+								[]any{
+									alSym("loadx"),
+									alSym("val"),
+									[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("hn")}, 5}},
+									alSym("i"),
+									8,
+									16,
+								},
+							},
+							[]any{alSym("ew"), alSym("i64"), []any{alSym("val->i64"), alSym("el")}},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), []any{alSym("and"), alSym("ew"), 7}, 1},
+							[]any{
+								alSym("let*"),
+								[]any{
+									[]any{alSym("pp"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("ew"), 1}}},
+									[]any{alSym("k"), alSym("val"), []any{alSym("load"), alSym("val"), alSym("pp"), 8}},
+									[]any{alSym("v"), alSym("val"), []any{alSym("load"), alSym("val"), alSym("pp"), 16}},
+								},
+								[]any{
+									alSym("set!"),
+									alSym("cur"),
+									[]any{alSym("call-clo"), alSym("fn"), alSym("cur"), alSym("k"), alSym("v")},
+								},
+							},
+							[]any{
+								alSym("set!"),
+								alSym("cur"),
+								[]any{alSym("call"), "rt_w1d_hnode_fold", alSym("el"), alSym("fn"), alSym("cur")},
+							},
+						},
+					},
+					[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
+				},
+				[]any{alSym("ret"), alSym("cur")},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_b_map_fold",
+			[]any{
+				[]any{alSym("fn"), alSym("val")},
+				[]any{alSym("init"), alSym("val")},
+				[]any{alSym("m"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("fn")}, 7}, 4},
+				[]any{
+					alSym("progn"),
+					[]any{alSym("call-void"), "rt_err_notfn"},
+					[]any{alSym("ret"), []any{nil}},
+				},
+			},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("wm"), alSym("i64"), []any{alSym("val->i64"), alSym("m")}}},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), []any{alSym("and"), alSym("wm"), 7}, 5},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_err_not_map"},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("mp"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("wm"), 5}}}},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("!="),
+							[]any{alSym("and"), []any{alSym("load"), alSym("i64"), alSym("mp"), 0}, 248},
+							168,
+						},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("call-void"), "rt_err_not_map"},
+							[]any{alSym("ret"), []any{nil}},
+						},
+					},
+					[]any{
+						alSym("let"),
+						[]any{[]any{alSym("root"), alSym("val"), []any{alSym("load"), alSym("val"), alSym("mp"), 16}}},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), []any{alSym("val->i64"), alSym("root")}, 7},
+							[]any{alSym("ret"), alSym("init")},
+						},
+						[]any{alSym("tailcall"), "rt_w1d_hnode_fold", alSym("root"), alSym("fn"), alSym("init")},
+					},
+				},
+			},
+		},
+	}
+}
+
 // Returns Wave 1 Data persistent 32-way HAMT map routines, structural hashing,
 // FBIP in-place map updates, and total-order key sorting/range-lookup primitives.
 func xaAirRtW1dMapRoutines() any {
@@ -11733,6 +11892,7 @@ func xaAirRtW1dMapRoutines() any {
 			xaAirRtW1dHamtPart33(),
 			xaAirRtW1dHamtPart34(),
 			xaAirRtW1dHamtPart35(),
+			xaAirRtW1dHamtPart36(),
 		},
 	)
 }

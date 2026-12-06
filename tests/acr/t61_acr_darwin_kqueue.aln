@@ -223,8 +223,8 @@
       (slab-waves (fx- rounds 1)))))
 
 ;; Route each request through the real HTTP server and reflect its body.
-(def- echo-handler ((req map)) -> map
-  (http/acr-http-text 200 (get-or req ':body "")))
+(def- echo-handler ((req http/HttpReq)) -> http/HttpHandlerOut
+  (http/acr-http-text 200 (get req ':body)))
 
 ;; Check status and exact content per request rather than trusting the pool hit counter alone.
 (def- http-requests ((pool (pid http/HttpPoolCmd)) (port i64) (left i64)) -> bool (!io !actors)

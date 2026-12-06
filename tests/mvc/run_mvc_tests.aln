@@ -18,6 +18,7 @@
           (cat "(import exp.mvc.controller :as c)\n(import exp.mvc.types :as m)\n"
                "(def deny ((ctx m/MvcCtx)) -> m/MvcBeforeOutcome (m/mvc-halt (c/render-status 403 \"Denied\")))\n"))
         (action "(:action destroy ((ctx m/MvcCtx)) -> m/MvcResp (c/render-status 200 \"OK\"))")
+        (app "(import exp.mvc.app :as app)\n(app/defapp Boot (:routes routes dispatch) ")
         (schema "(import exp.mvc.schema :as s)\n(s/defschema Entry (:table-id 10) (:pk id i64) (:col title str :permit (create) "))
     (list
       (vec "defview disallowed tag" "(import exp.mvc.view :as v)\n(v/defview probe () (:script \"text\"))"
@@ -37,7 +38,12 @@
                 " (:get \"/items\" (Probe index) :as items :auth :session)))")
            "auth disagrees with bearer scope")
       (vec "defschema rejects :expose false" (cat schema ":expose false))") "must be t or nil (got false)")
-      (vec "defschema rejects duplicate :expose" (cat schema ":expose t :expose nil))") "defschema: duplicate option :expose"))))
+      (vec "defschema rejects duplicate :expose" (cat schema ":expose t :expose nil))") "defschema: duplicate option :expose")
+      (vec "defapp unknown key" (cat app "(:bogus 1))") "defapp: unknown clause :bogus")
+      (vec "defapp duplicate key" (cat app "(:routes routes dispatch))") "defapp: duplicate clause :routes")
+      (vec "defapp :secret with :secret-env"
+           (cat app "(:secret \"0123456789abcdef0123456789abcdef\") (:secret-env \"ALIEN_MVC_SECRET\"))")
+           "defapp: :secret and :secret-env are mutually exclusive"))))
 
 ;; Exercise aliased imports, all four public macro families, and local names that could capture expansions.
 (def- smoke-source () -> str
@@ -81,6 +87,29 @@
 (def- run-suite ((env runner) (name str) (opt str) (failed i64)) -> i64 (!io !exec)
   (let ((r (alien env nil (list "--caps" "none" "--strict-types" opt "--file" (cat "tests/mvc/" name) "--run" "main"))))
     (report (cat name " " opt) (success-42 r) r failed)))
+
+;; Run one live ACR suite sequentially. Disk fullstack fixtures get a private root through ALIEN_MVC_TEST_DIR.
+(def- run-acr ((env runner) (dir str) (name str) (opt str) (failed i64)) -> i64 (!io !fs !exec !try)
+  (let* ((root (sh/path-join dir (cat "acr-" opt "-" name))) (made (sys-mkdir root))
+         (r (alien env (list (cons "ALIEN_MVC_TEST_DIR" root)
+                             (cons "ALIEN_MVC_TEST_SECRET" "fullstack-env-fixture-not-for-production"))
+              (list "--acr" "--strict-types" opt "--file" (cat "tests/mvc/" name ".aln") "--run" "main"))))
+    (report (cat name " --acr " opt) (and made (success-42 r)) r failed)))
+
+;; Compile the board example and run its real HTTP/SSE self-test.
+(def- run-board ((env runner) (dir str) (failed i64)) -> i64 (!io !fs !exec !try)
+  (let* ((root (sh/path-join dir "board")) (made (sys-mkdir root)) (exe (sh/path-join root "board"))
+         (built (alien env nil (list "--acr" "--strict-types" "-O2" "--file" "examples/mvc/alienmvc_board.aln" "--out-elf" exe)))
+         (r (if (fx= (at built 0) 0)
+              (timed env nil (list exe "--" "--self-test"))
+              built))
+         (ok (and made (fx= (at r 0) 0) (tk/has-output-line (at r 1) "alienmvc_board self-test: PASS"))))
+    (report "board -- --self-test" ok r failed)))
+
+;; Use the same bounded entrypoint for the CLI's generated-project and preview tests.
+(def- run-cli ((env runner) (failed i64)) -> i64 (!io !exec)
+  (let ((r (timed env nil (list (sh/path-join (at env 0) "build/alien-run") "--lib-dir" "lib" "tests/mvc/mvc_cli_test.aln"))))
+    (report "mvc_cli_test" (and (fx= (at r 0) 0) (tk/has-output-line (at r 1) "AlienMVC CLI: all checks passed")) r failed)))
 
 ;; Stage a fixture only in the runner's private temp directory.
 (def- stage-source ((path str) (text str)) -> str (!fs !try)
@@ -130,8 +159,14 @@
              (neg (negative-cases)) (wasm (list "core" "changeset" "schema" "router"))
              (e (run-negatives env dir neg d))
              (f (run-wasm env dir wasm e))
-             (failed (run-smoke env dir find f))
-             (total (fx+ 6 (fx+ (len neg) (len wasm)))))
+             (g (run-smoke env dir find f))
+             (h (run-acr env dir "mvc_p2a_test" "-O2" g))
+             (i (run-acr env dir "mvc_stream_test" "-O2" h))
+             (j (run-acr env dir "mvc_fullstack_test" "-O2" i))
+             (k (run-acr env dir "mvc_fullstack_test" "-O1" j))
+             (l (run-board env dir k))
+             (failed (run-cli env l))
+             (total (fx+ 12 (fx+ (len neg) (len wasm)))))
         (print (cat "AlienMVC: " (str (fx- total failed)) " passed, " (str failed) " failed"))
         (if (fx= failed 0) 0 1)))))
 
@@ -148,13 +183,14 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (sh/cwd))
          (tools (list "sh" "timeout" "find" "mktemp" "rm" "stat" "mkdir" "touch" "sha256sum" "realpath" "id" "getent"
-                  "cat" "grep" "sed" "awk" "sort" "chmod" "mv" "cp" "tr" "cmp" "head" "od"))
+                  "cat" "grep" "sed" "awk" "sort" "chmod" "mv" "cp" "tr" "cmp" "head" "od" "env"))
          (missing (missing-tools tools 0))
          (timeout (sh/sys-which "timeout")) (find (sh/sys-which "find")))
     (cond
       ((or (null root) (not (sh/file-p (sh/path-join root "tests/mvc/run_mvc_tests.aln"))))
        (print-err "[FAIL] AlienMVC: run from the checkout root") 1)
-      ((not (and (sh/exec-p "build/alien") (sh/exec-p "build/alien-compiler") (sh/exec-p "build/alien-link")))
-       (print-err "[FAIL] AlienMVC: build/alien, build/alien-compiler and build/alien-link are required") 1)
+      ((not (and (sh/exec-p "build/alien") (sh/exec-p "build/alien-compiler") (sh/exec-p "build/alien-link")
+                 (sh/exec-p "build/alien-run") (sh/exec-p "build/alien-mvc")))
+       (print-err "[FAIL] AlienMVC: build/alien, build/alien-compiler, build/alien-link, build/alien-run and build/alien-mvc are required") 1)
       ((or (fx> missing 0) (null timeout) (null find)) 1)
       (t (run-tests (vec root timeout) find)))))

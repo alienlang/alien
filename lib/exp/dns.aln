@@ -206,12 +206,26 @@
       0))
   ;; Returns v as i64 when it is an exact integer in [lo, hi] (0 <= lo <= hi < 2^53), else -1.
   (def- (check-u a) ((v a) (lo i64) (hi i64)) -> i64
-    (if (numberp v)
-      (let (((n int) (cast v))) (if (and (>= n lo) (<= n hi)) (cast n) -1))
-      -1))
+    (cond
+      ((fixnump v)
+       (let (((n i64) (cast v))) (if (and (fx>= n lo) (fx<= n hi)) n -1)))
+      ((numberp v)
+       (let (((n int) (cast v))) (if (and (>= n lo) (<= n hi)) (cast n) -1)))
+      (t -1)))
+  ;; Appends a big-endian uint16 to sb inline (caller has checked room).
+  (defmacro put-be16 (sb v)
+    `(let ((pb16--v ,v)) (strbuf-push-u16! ,sb (fxor (fxand (fxshr pb16--v 8) 255) (fxshl (fxand pb16--v 255) 8)))))
+  ;; Appends a big-endian uint32 to sb inline (caller has checked room).
+  (defmacro put-be32 (sb v)
+    `(let ((pb32--v ,v))
+       (strbuf-push-u32! ,sb (fxor (fxor (fxand (fxshr pb32--v 24) 255) (fxand (fxshr pb32--v 8) 65280))
+                                   (fxor (fxand (fxshl pb32--v 8) 16711680) (fxshl (fxand pb32--v 255) 24))))))
   ;; Fast boolean exact-integer range check [lo, hi] without calling rt_int (BigInt-safe).
   (def- (in-u? a) ((v a) (lo i64) (hi i64)) -> bool
-    (if (numberp v) (let (((n int) (cast v))) (and (>= n lo) (<= n hi))) nil))
+    (cond
+      ((fixnump v) (let (((n i64) (cast v))) (and (fx>= n lo) (fx<= n hi))))
+      ((numberp v) (let (((n int) (cast v))) (and (>= n lo) (<= n hi))))
+      (t nil)))
   ;; True when rt is one of the 14 RR types modeled by typed DnsRData variants (forbidden in DnsRaw).
   (def- modeled-rtype? ((rt i64)) -> bool
     (or (fx= rt 1) (fx= rt 2) (fx= rt 5) (fx= rt 6) (fx= rt 12) (fx= rt 15) (fx= rt 16)
@@ -1198,13 +1212,6 @@
   ;; Checks that k additional bytes fit in sb within cap before writing.
   (def- room ((sb !strbuf) (k i64) (cap i64)) -> !strbuf
     (if (fx> (fx+ (strbuf-len sb) k) cap) (fail-sb "encoded message exceeds max-bytes") sb))
-  ;; Appends a big-endian uint16 to sb (caller has checked room).
-  (def- put-be16 ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-u16! sb (fxor (fxand (fxshr v 8) 255) (fxshl (fxand v 255) 8))))
-  ;; Appends a big-endian uint32 to sb (caller has checked room).
-  (def- put-be32 ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-u32! sb (fxor (fxor (fxand (fxshr v 24) 255) (fxand (fxshr v 8) 65280))
-                              (fxor (fxand (fxshl v 8) 16711680) (fxshl (fxand v 255) 24)))))
 
   ;; === Hardened RFC 1035 / RFC 6891 wire-format decoder (O(1) visited map) ===
   ;; Multi-hop compressed name decoder using an O(1) visited map for cycle, hop-limit, reserved-bit, and byte guards.

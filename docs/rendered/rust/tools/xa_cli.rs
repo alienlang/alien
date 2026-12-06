@@ -3,7 +3,7 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -84,6 +84,7 @@ pub fn xac_compiler_modules() -> XacStrlist {
         "xa_air_opt_airl_a.aln",
         "xa_air_opt_licm.aln",
         "xa_air_opt_loop.aln",
+        "xa_air_opt_loop_vec.aln",
         "xa_air_opt_kb.aln",
         "xa_air_opt_airl_b.aln",
         "xa_air_opt_pwf.aln",
@@ -113,6 +114,7 @@ pub fn xac_compiler_modules() -> XacStrlist {
         "xa_be_a64_term.aln",
         "xa_be_a64_api_a.aln",
         "xa_be_a64_api_b.aln",
+        "xa_be_a64_peep.aln",
         "xa_be_a64_prog_a.aln",
         "xa_be_a64_prog_b.aln",
         "xa_be_a64_selftest_a.aln",
@@ -160,6 +162,7 @@ pub fn xac_compiler_modules() -> XacStrlist {
         "xa_comp_modscope.aln",
         "xa_comp_word.aln",
         "xa_comp_aead_x64.aln",
+        "xa_comp_aead_a64.aln",
         "xa_dwarf_cfi.aln",
         "xa_dwarf.aln",
         "xa_dwarf_obj.aln",

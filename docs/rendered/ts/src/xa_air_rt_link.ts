@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 124 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -205,10 +205,11 @@ export function xaAirRtAddTrampLbls(m: unknown): unknown {
   const __th_14 = xaSbPut("rt_aead_hw_probe", ["rt_aead_hw_probe", null, 1n], __th_13);
   const __th_15 = xaSbPut("rt_aead_aes128_ecb_hw", ["rt_aead_aes128_ecb_hw", null, 1n], __th_14);
   const __th_16 = xaSbPut("rt_aead_aes128_gcm_hw", ["rt_aead_aes128_gcm_hw", null, 1n], __th_15);
-  const __th_17 = xaSbPut("rt_aead_chacha20_avx2", ["rt_aead_chacha20_avx2", null, 1n], __th_16);
-  const __th_18 = xaSbPut("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", null, 1n], __th_17);
-  const __th_19 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", null, 5n], __th_18);
-  return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", null, 5n], __th_19);
+  const __th_17 = xaSbPut("rt_aead_aes256_gcm_hw", ["rt_aead_aes256_gcm_hw", null, 1n], __th_16);
+  const __th_18 = xaSbPut("rt_aead_chacha20_avx2", ["rt_aead_chacha20_avx2", null, 1n], __th_17);
+  const __th_19 = xaSbPut("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", null, 1n], __th_18);
+  const __th_20 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", null, 5n], __th_19);
+  return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", null, 5n], __th_20);
 }
 
 /** True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`). */
@@ -221,6 +222,21 @@ export function xaAirRtTargetX64SysvP(target: unknown): unknown {
           : null
       )
       : null
+  );
+}
+
+/**
+ * True when `target` is a non-Apple, non-Windows AArch64 target whose backend substitutes the hand-written
+ * AESE/PMULL AEAD leaves (`xa_comp_aead_a64.aln`) for the `a64-aead-hw` stubs.
+ */
+export function xaAirRtTargetA64HwAeadP(target: unknown): unknown {
+  const ch = xaAirRtTargetChain(target);
+  return (
+    al_bool((!(xaAirRtInListP("aarch64", ch) === null))) &&
+    (
+      al_bool((xaAirRtInListP("windows", ch) === null)) &&
+      al_bool((!al_truthy(xaAirRtTargetAppleP(target))))
+    )
   );
 }
 
@@ -267,7 +283,7 @@ export function xaAirRtFullMergedFormsFor(target: unknown): unknown {
     return xaAppendFast(dlist, routines);
   } else {
     const f0 = xaAirRtFullMergedForms();
-    const f1 = (al_truthy(xaAirRtTargetX64SysvP(target)) ? f0 : xaAppendFast(f0, xaAirRtW1dAeadNonx64Stubs()));
+    const f1 = (al_truthy(xaAirRtTargetX64SysvP(target)) ? f0 : (al_truthy(xaAirRtTargetA64HwAeadP(target)) ? xaAppendFast(f0, xaAirRtW1dAeadA64Stubs()) : xaAppendFast(f0, xaAirRtW1dAeadNonx64Stubs())));
     if (al_truthy(xaAirRtTargetX64SysvBmi2P(target))) {
       return f1;
     } else {
@@ -507,6 +523,7 @@ export function xaAirRtBcloTable(): unknown {
     ["slice_eq", 2n],
     ["map_from_pairs", 1n],
     ["map_merge", 2n],
+    ["map_fold", 3n],
     ["f64_vec_from_list", 1n],
     ["f64_vec_len", 1n],
     ["f64_vec_ref", 2n],
@@ -724,8 +741,14 @@ export function xaAirRtBcloTable(): unknown {
     ["bytes_aes128_ecb_block", 2n],
     ["bytes_aes128_gcm_seal", 4n],
     ["bytes_aes128_gcm_open", 4n],
+    ["bytes_aes256_gcm_seal", 4n],
+    ["bytes_aes256_gcm_open", 4n],
     ["bytes_chacha20_poly1305_seal", 4n],
     ["bytes_chacha20_poly1305_open", 4n],
+    ["bytes_keccak_f1600", 1n],
+    ["bytes_keccak_absorb", 3n],
+    ["bytes_keccak_sponge", 4n],
+    ["i64_vec_ntt", 4n],
     ["strbuf_push_f64", 2n],
     ["strbuf_push_f32", 2n],
     ["f64_to_bits", 1n],
@@ -2059,6 +2082,7 @@ export function xaAirRtJitSymsFrom(lmap: unknown): unknown {
     "rt_aead_hw_probe",
     "rt_aead_aes128_ecb_hw",
     "rt_aead_aes128_gcm_hw",
+    "rt_aead_aes256_gcm_hw",
     "rt_aead_chacha20_avx2",
     "rt_cons_slow",
     "rt_f64_xmm0_to_int",
@@ -2412,6 +2436,7 @@ export function xaAirRtM4bSelftest(): unknown {
       al_equal(tail(xaSbGet("rt_aead_hw_probe", lmap)), ["rt_aead_hw_probe", null, 1n]) &&
       al_equal(tail(xaSbGet("rt_aead_aes128_ecb_hw", lmap)), ["rt_aead_aes128_ecb_hw", null, 1n]) &&
       al_equal(tail(xaSbGet("rt_aead_aes128_gcm_hw", lmap)), ["rt_aead_aes128_gcm_hw", null, 1n]) &&
+      al_equal(tail(xaSbGet("rt_aead_aes256_gcm_hw", lmap)), ["rt_aead_aes256_gcm_hw", null, 1n]) &&
       al_equal(tail(xaSbGet("rt_aead_chacha20_avx2", lmap)), ["rt_aead_chacha20_avx2", null, 1n]))
       ? e1
       : cons("full fn-lbl-map check failed", e1)

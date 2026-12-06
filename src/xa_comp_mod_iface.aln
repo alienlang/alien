@@ -1694,7 +1694,7 @@
              acc
              (xa-lean-push-invalid 191 acc)))
       (47 (if (not (xa-sb-has-p (nth 1 ins) tbl)) (xa-lean-push-invalid 47 acc) acc))
-      ((1 22 23 24 25 26 27 28 29 30 37 56 69 78 189 139 79 80 82 83 84 85 86 87 88 89 90 91 92 93 94 99 100 101 102 116 117 118 119 132 133 152 153 154 156 158 159 160 163 168)
+      ((1 22 23 24 25 26 27 28 29 30 37 56 69 78 189 139 79 80 82 83 84 85 86 87 88 89 90 91 92 93 94 99 100 101 102 116 117 118 119 132 133 152 153 154 156 158 159 160 163 168 184 185)
         (xa-lean-push-regreg op (nth 1 ins) (nth 2 ins) acc))
       ((2 14 38 81 95 97 106 111 114 121 126 127 134 135 143)
         (xa-lean-push-regmem op (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
@@ -1924,8 +1924,9 @@
 ;; Self-check that relaxation size predictions match exact emitted machine-code sizes for an IR sequence.
 (def xa-check-enc-sizes (codeinsts)
   (let* ((ninsts (xa-norm-insts codeinsts))
-         (rel (xa-relax-code-chunk ninsts 176 4194304 nil))
+         (codeoff (xa-elf-code-off))
+         (rel (xa-relax-code-chunk ninsts codeoff 4194304 nil))
          (codeend (car rel))
          (tbl1 (nth 1 rel))
          (rcode (nth 2 rel)))
-    (xa-check-enc-sizes-loop rcode 176 codeend tbl1 0)))
+    (xa-check-enc-sizes-loop rcode codeoff codeend tbl1 0)))

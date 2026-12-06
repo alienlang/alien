@@ -1578,7 +1578,7 @@ def xa_dw_elf_sections(lay, dw, fs, frames):
     st = xa_dw_symtab(syms, 1, 1, [xa_dw_zeros(24)], [xa_dw_u8(0)])
     return [
         xa_dw_sec("", 0, 0, 0, 0, 0, 0, 0, 0, 0, None),
-        xa_dw_sec(".text", 1, 6, al_wrap((vb + codeoff)), codeoff, al_wrap((al_at(lay, 1) - codeoff)), 0, 0, 16, 0, None),
+        xa_dw_sec(".text", 1, 6, al_wrap((vb + codeoff)), codeoff, al_wrap((al_at(lay, 1) - codeoff)), 0, 0, 32, 0, None),
         xa_dw_sec(".data", 1, 3, dva, dataoff, datasz, 0, 0, 16, 0, None),
         xa_dw_sec(".bss", 8, 3, al_wrap((dva + datasz)), al_wrap((dataoff + datasz)), al_wrap((al_at(lay, 4) - datasz)), 0, 0, 16, 0, None),
         xa_dw_sec(".debug_abbrev", 1, 0, 0, 0, 0, 0, 0, 1, 0, xa_dw_abbrev()),
@@ -1604,7 +1604,7 @@ def xa_dwarf_elf_from_capture(cap, dbg, a64):
     rsrcs = nth(2, dbg)
     img = xa_dw_flatten(tail(al_at(parts, 0)), None, 0, None)
     tbl = al_at(parts, 1)
-    codeoff = (xa_elf_air_jit_code_off() if al_truthy(al_at(parts, 6)) else 176)
+    codeoff = (xa_elf_air_jit_code_off() if al_truthy(al_at(parts, 6)) else xa_elf_code_off())
     lo = al_wrap((4194304 + codeoff))
     hi = al_wrap((4194304 + al_at(parts, 2)))
     lmap = xa_dw_code_labels(map_keys(tbl), tbl, lo, hi, {})

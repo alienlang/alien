@@ -142,7 +142,8 @@ xar_cpp_prelude_maps(Used) ->
         ("al_has")("template <typename M, typename K> inline bool al_has(const M& m, const K& k) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; m.find(static_cast<typename DM::key_type>(k)); }) {\n", "    return m.find(static_cast<typename DM::key_type>(k)) != m.end();\n", "  } else if constexpr (std::is_same_v<DM, AlVal>) {\n", "    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);\n", "    return false;\n", "  } else { (void)m; (void)k; return false; }\n", "}\n"),
         ("al_del")("template <typename M, typename K> inline auto al_del(const M& m, const K& k) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n", "    DM r = m; r.erase(static_cast<typename DM::key_type>(k)); return r;\n", "  } else if constexpr (std::is_same_v<DM, AlVal>) {\n", "    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_del(*mp, k);\n", "    return AlMap{};\n", "  } else { (void)m; (void)k; return AlMap{}; }\n", "}\n"),
         ("al_map_keys")("template <typename M> inline auto al_map_keys(const M& m) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; }) {\n", "    std::vector<typename DM::key_type> out; out.reserve(m.size());\n", "    for (const auto& kv : m) out.push_back(kv.first);\n", "    return out;\n", "  } else { (void)m; return std::vector<AlVal>{}; }\n", "}\n"),
-        ("al_map_vals")("template <typename M> inline auto al_map_vals(const M& m) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::mapped_type; }) {\n", "    std::vector<typename DM::mapped_type> out; out.reserve(m.size());\n", "    for (const auto& kv : m) out.push_back(kv.second);\n", "    return out;\n", "  } else { (void)m; return std::vector<AlVal>{}; }\n", "}\n")
+        ("al_map_vals")("template <typename M> inline auto al_map_vals(const M& m) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::mapped_type; }) {\n", "    std::vector<typename DM::mapped_type> out; out.reserve(m.size());\n", "    for (const auto& kv : m) out.push_back(kv.second);\n", "    return out;\n", "  } else { (void)m; return std::vector<AlVal>{}; }\n", "}\n"),
+        ("al_map_fold")("template <typename F, typename A, typename M> inline auto al_map_fold(F&& fn, A acc, const M& m) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n", "    for (const auto& kv : m) acc = fn(acc, kv.first, kv.second);\n", "    return acc;\n", "  } else if constexpr (std::is_same_v<DM, AlVal>) {\n", "    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_fold(std::forward<F>(fn), std::move(acc), *mp);\n", "    throw std::runtime_error(\"Expected map\");\n", "  } else { (void)fn; (void)acc; (void)m; throw std::runtime_error(\"Expected map\"); }\n", "}\n")
     ).
 
 %% Emit call, contract, future and return helpers.
@@ -433,6 +434,7 @@ xar_cpp_render_prelude(Body) ->
         maps:is_key("al_str", U7) orelse
         maps:is_key("al_get", U7) orelse
         maps:is_key("al_map_get_or", U7) orelse
+        maps:is_key("al_map_fold", U7) orelse
         maps:is_key("al_map_keys", U7) orelse
         maps:is_key("al_map_vals", U7) orelse
         maps:is_key("al_apply", U7) orelse
@@ -1053,6 +1055,10 @@ al_map_get_or(M, K, D) when is_map(M) ->
         error -> D
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->
+    maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);
+al_map_fold(_, _, _) -> erlang:error(badarg).
 
 al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->
     Len = length(L),

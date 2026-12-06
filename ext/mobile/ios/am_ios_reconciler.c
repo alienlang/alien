@@ -1517,6 +1517,22 @@ int am_ios_host_hot_reload(AmIosHost *h, const uint8_t *b, size_t n,
   return finish_turn(h, am_app_hot_reload(h->app, b, n, vp, vn, &p, &m), &p,
                      &m, NULL);
 }
+int am_ios_host_hot_reload_diff(AmIosHost *h, const uint8_t *b, size_t n,
+                                const uint8_t *vp, size_t vn) {
+  int guard = owner_status(h);
+  if (guard != AM_OK)
+    return guard;
+  if (!h->app || !b)
+    return AM_ERR_INVALID;
+  if (h->apply_in_progress)
+    return AM_ERR_BUSY;
+  AmPatchEnvelope p;
+  AmMeasureEnvelope m;
+  am_memset(&p, 0, sizeof(p));
+  am_memset(&m, 0, sizeof(m));
+  return finish_turn(h, am_app_hot_reload_diff(h->app, b, n, vp, vn, &p, &m), &p,
+                     &m, NULL);
+}
 int am_ios_host_hot_reload_authenticated(AmIosHost *h, AmReloadAuth *a,
                                          const uint8_t *r, size_t rn,
                                          const uint8_t *vp, size_t vn,

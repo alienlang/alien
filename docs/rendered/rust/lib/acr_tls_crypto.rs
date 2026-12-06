@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 81 fns, 2 structs | 0 effectful]
+// [Alien pure view (rust) | 90 fns, 2 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -99,7 +99,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -113,11 +113,15 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_tls_crypto {
-    // export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+    // export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
     use exp::crypto_field25519::*;
 
     use exp::crypto_scalar25519::*;
+
+    use result as r;
+
+    use exp::x509_crypto as x509c;
 
     /// Accumulate differences in four lanes where possible; the trip count depends only on length.
     // local
@@ -242,13 +246,79 @@ pub mod acr_tls_crypto {
         zero_bytes_run(n)
     }
 
-    /// AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32.
+    /// AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32
+    /// (TLS_AES_256_GCM_SHA384 0x1302 and TLS_CHACHA20_POLY1305_SHA256 0x1303).
     pub fn tls_cipher_key_len(cipher: i64) -> i64 {
         if (cipher == 4865) {
             16
         } else {
             32
         }
+    }
+
+    /// Hash.length of a suite's transcript hash and HKDF: 48 for TLS_AES_256_GCM_SHA384 (0x1302), else 32.
+    pub fn tls_cipher_hash_len(cipher: i64) -> i64 {
+        if (cipher == 4866) {
+            48
+        } else {
+            32
+        }
+    }
+
+    /// Hash msg with SHA-384 when hl is 48 and SHA-256 otherwise.
+    pub fn tls_hash(hl: i64, msg: String) -> String {
+        if (hl == 48) {
+            sha384_impl(msg)
+        } else {
+            sha256(msg)
+        }
+    }
+
+    /// Transcript-Hash(msgs) under the negotiated suite's hash.
+    pub fn tls_th(cipher: i64, msgs: String) -> String {
+        tls_hash(tls_cipher_hash_len(cipher), msgs)
+    }
+
+    /// HMAC with SHA-384 when hl is 48 and SHA-256 otherwise.
+    pub fn tls_hmac(hl: i64, key: String, msg: String) -> String {
+        if (hl == 48) {
+            hmac_sha384_impl(key, msg)
+        } else {
+            hmac_sha256(key, msg)
+        }
+    }
+
+    /// Record protection key from a traffic secret. An AES-256-GCM key carries one trailing 0x02 suite byte
+    /// (33 bytes), so record sealing and the RFC 8446 5.5 budget dispatch on key length alone:
+    /// 16 AES-128-GCM, 32 ChaCha20-Poly1305, 33 AES-256-GCM.
+    pub fn tls_traffic_key(cipher: i64, secret: String) -> String {
+        let k = hkdf_expand_label_h(tls_cipher_hash_len(cipher), secret, "key", "", tls_cipher_key_len(cipher));
+        if (cipher == 4866) {
+            concat(k, bytes_byte(2))
+        } else {
+            k
+        }
+    }
+
+    /// Record protection IV (12 bytes) from a traffic secret under the suite's hash.
+    pub fn tls_traffic_iv(cipher: i64, secret: String) -> String {
+        hkdf_expand_label_h(tls_cipher_hash_len(cipher), secret, "iv", "", 12)
+    }
+
+    /// Suite of a record key as tls-traffic-key builds it: 16 bytes 0x1301, 33 bytes 0x1302, else 0x1303.
+    pub fn tls_key_cipher(key: String) -> i64 {
+        if (key.len() == 16) {
+            4865
+        } else if (key.len() == 33) {
+            4866
+        } else {
+            4867
+        }
+    }
+
+    /// HKDF-Extract(salt, ikm) = HMAC-Hash(salt, ikm) with the hl-byte hash.
+    pub fn hkdf_extract_h(hl: i64, salt: String, ikm: String) -> String {
+        tls_hmac(hl, salt, ikm)
     }
 
     /// HKDF-Extract(salt, ikm) = HMAC-SHA256(salt, ikm).
@@ -258,41 +328,57 @@ pub mod acr_tls_crypto {
 
     /// Derive HKDF blocks with a one-byte counter that terminates before it can wrap.
     // local
-    fn hkdf_expand_loop(prk: String, info: String, n: i64, i: i64, prev: String, acc: String) -> String {
+    fn hkdf_expand_loop(hl: i64, prk: String, info: String, n: i64, i: i64, prev: String, acc: String) -> String {
         if (acc.len() >= n) {
             (&acc[0..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
         } else {
-            let block = hmac_sha256(prk, concat(prev, info, bytes_byte(i)));
-            hkdf_expand_loop(prk, info, n, al_wrap((i + 1)), block, concat(acc, block))
+            let block = tls_hmac(hl, prk, concat(prev, info, bytes_byte(i)));
+            hkdf_expand_loop(hl, prk, info, n, al_wrap((i + 1)), block, concat(acc, block))
+        }
+    }
+
+    /// Expand up to 255 hash blocks as required by RFC 5869.
+    // local
+    fn hkdf_expand_h(hl: i64, prk: String, info: String, length: i64) -> String {
+        if ((length < 0) || (length > al_wrap((255 * hl)))) {
+            panic!("{}", "Invalid HKDF output length");
+        } else {
+            hkdf_expand_loop(hl, prk, info, length, 1, "", "")
         }
     }
 
     /// Expand up to 255 SHA-256 blocks as required by RFC 5869.
     pub fn hkdf_expand_impl(prk: String, info: String, length: i64) -> String {
-        if ((length < 0) || (length > 8160)) {
-            panic!("{}", "Invalid HKDF output length");
-        } else {
-            hkdf_expand_loop(prk, info, length, 1, "", "")
-        }
+        hkdf_expand_h(32, prk, info, length)
     }
 
-    /// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding.
-    pub fn hkdf_expand_label_impl(secret: String, label: String, context: String, length: i64) -> String {
+    /// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash.
+    pub fn hkdf_expand_label_h(hl: i64, secret: String, label: String, context: String, length: i64) -> String {
         let tls_label = concat("tls13 ", label);
         if ((label == "") ||
             (tls_label.len() > 255) ||
             (context.len() > 255) ||
             (length < 0) ||
-            (length > 8160)) {
+            (length > al_wrap((255 * hl)))) {
             panic!("{}", "Invalid TLS HKDF label or length");
         } else {
-            hkdf_expand_impl(secret, concat(bytes_u16_be(length), bytes_byte(tls_label.len()), tls_label, bytes_byte(context.len()), context), length)
+            hkdf_expand_h(hl, secret, concat(bytes_u16_be(length), bytes_byte(tls_label.len()), tls_label, bytes_byte(context.len()), context), length)
         }
+    }
+
+    /// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256).
+    pub fn hkdf_expand_label_impl(secret: String, label: String, context: String, length: i64) -> String {
+        hkdf_expand_label_h(32, secret, label, context, length)
+    }
+
+    /// Derive-Secret(secret, label, messages) for the hl-byte hash.
+    pub fn derive_secret_h(hl: i64, secret: String, label: String, messages: String) -> String {
+        hkdf_expand_label_h(hl, secret, label, tls_hash(hl, messages), hl)
     }
 
     /// Derive-Secret for TLS 1.3 key schedule.
     pub fn derive_secret_impl(secret: String, label: String, messages: String) -> String {
-        hkdf_expand_label_impl(secret, label, sha256(messages), 32)
+        derive_secret_h(32, secret, label, messages)
     }
 
     /// 32 zero bytes for HKDF inputs.
@@ -322,30 +408,28 @@ pub mod acr_tls_crypto {
         ])
     }
 
-    /// Derive TLS 1.3 application secrets from the hash through server Finished, with suite key-len.
-    pub fn tls13_derive_app_secrets(hs_secret: String, full_hash: String, key_len: i64) -> HashMap<Symbol, String> {
-        let derived = derive_secret_impl(hs_secret, "derived", "");
-        let master = hkdf_extract_impl(derived, zero_key());
-        let c_ap = hkdf_expand_label_impl(master, "c ap traffic", full_hash, 32);
-        let s_ap = hkdf_expand_label_impl(master, "s ap traffic", full_hash, 32);
-        let c_key = hkdf_expand_label_impl(c_ap, "key", "", key_len);
-        let c_iv = hkdf_expand_label_impl(c_ap, "iv", "", 12);
-        let s_key = hkdf_expand_label_impl(s_ap, "key", "", key_len);
-        let s_iv = hkdf_expand_label_impl(s_ap, "iv", "", 12);
+    /// Derive TLS 1.3 application secrets and record keys of cipher from the hash through server Finished.
+    pub fn tls13_derive_app_secrets(hs_secret: String, full_hash: String, cipher: i64) -> HashMap<Symbol, String> {
+        let hl = tls_cipher_hash_len(cipher);
+        let derived = derive_secret_h(hl, hs_secret, "derived", "");
+        let master = hkdf_extract_h(hl, derived, zero_bytes(hl));
+        let c_ap = hkdf_expand_label_h(hl, master, "c ap traffic", full_hash, hl);
+        let s_ap = hkdf_expand_label_h(hl, master, "s ap traffic", full_hash, hl);
         HashMap::from([
-            (sym("c-key"), c_key),
-            (sym("c-iv"), c_iv),
-            (sym("s-key"), s_key),
-            (sym("s-iv"), s_iv),
+            (sym("c-key"), tls_traffic_key(cipher, c_ap)),
+            (sym("c-iv"), tls_traffic_iv(cipher, c_ap)),
+            (sym("s-key"), tls_traffic_key(cipher, s_ap)),
+            (sym("s-iv"), tls_traffic_iv(cipher, s_ap)),
             (sym("c-ap"), c_ap),
             (sym("s-ap"), s_ap)
         ])
     }
 
-    /// Compute finished verify data.
+    /// Compute Finished verify_data; a 48-byte base key is a SHA-384 traffic secret, any other a SHA-256 one.
     pub fn tls13_finished_verify(base_key: String, th: String) -> String {
-        let fk = hkdf_expand_label_impl(base_key, "finished", "", 32);
-        hmac_sha256(fk, th)
+        let hl = (if (base_key.len() == 48) { 48 } else { 32 });
+        let fk = hkdf_expand_label_h(hl, base_key, "finished", "", hl);
+        tls_hmac(hl, fk, th)
     }
 
     /// Add two SHA-512 words, propagating the low-lane carry before truncating.
@@ -556,6 +640,34 @@ pub mod acr_tls_crypto {
         sha512_loop(sha512_pad(msg), 0, sha512_k(), sha512_init(sha512_h0(), 0, vec![0; (16) as usize]))
     }
 
+    /// SHA-384 initial hash values (FIPS 180-4 5.3.4) as (high, low) 32-bit word pairs.
+    // local
+    fn sha384_h0() -> String {
+        u32_table_lit(3418070365, 3238371032, 1654270250, 914150663, 2438529370, 812702999, 355462360, 4144912697, 1731405415, 4290775857, 2394180231, 1750603025, 3675008525, 1694076839, 1203062813, 3204075428)
+    }
+
+    /// Compute the raw, 48-byte SHA-384 digest: SHA-512 compression from the SHA-384 IV, truncated.
+    pub fn sha384_impl(msg: String) -> String {
+        (&(sha512_loop(sha512_pad(msg), 0, sha512_k(), sha512_init(sha384_h0(), 0, vec![0; (16) as usize])))[0..48] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+
+    /// XOR every byte of s with the constant c.
+    // local
+    fn xor_const_bytes(s: String, c: i64, i: i64, acc: Vec<String>) -> String {
+        if (i < 0) {
+            bytes_concat(acc)
+        } else {
+            xor_const_bytes(s, c, al_wrap((i - 1)), cons(bytes_byte((al_at(s, i) ^ c)), acc))
+        }
+    }
+
+    /// RFC 2104 / RFC 4231 HMAC-SHA384 (128-byte block; longer keys are hashed first).
+    pub fn hmac_sha384_impl(key: String, msg: String) -> String {
+        let k = (if (key.len() > 128) { sha384_impl(key) } else { key });
+        let kb = concat(k, zero_bytes(al_wrap((128 - k.len()))));
+        sha384_impl(concat(xor_const_bytes(kb, 92, 127, None), sha384_impl(concat(xor_const_bytes(kb, 54, 127, None), msg))))
+    }
+
     /// Ed25519 identity point.
     pub fn ed_identity() -> Vec<Field> {
         vec![fp_small(0), fp_small(1), fp_small(1), fp_small(0)]
@@ -723,12 +835,12 @@ pub mod acr_tls_crypto {
                 }
             } else {
                 let h = al_mod((u2 - u1), pp);
-                let r = al_mod((s2 - s1), pp);
+                let r_2 = al_mod((s2 - s1), pp);
                 let hh = al_mod((h * h), pp);
                 let hhh = al_mod((h * hh), pp);
                 let v = al_mod((u1 * hh), pp);
-                let nx = al_mod((((r * r) - hhh) - (2 * v)), pp);
-                let ny = al_mod(((r * al_mod((v - nx), pp)) - (s1 * hhh)), pp);
+                let nx = al_mod((((r_2 * r_2) - hhh) - (2 * v)), pp);
+                let ny = al_mod(((r_2 * al_mod((v - nx), pp)) - (s1 * hhh)), pp);
                 let nz = al_mod((h * (pz * qz)), pp);
                 make_p256point(nx.to_string(), ny.to_string(), nz.to_string())
             }
@@ -806,15 +918,15 @@ pub mod acr_tls_crypto {
             (sig.len() >= 128)) {
             None
         } else {
-            let r = der_positive_integer(sig, 2, sig.len());
-            if r.is_none() {
+            let r_2 = der_positive_integer(sig, 2, sig.len());
+            if r_2.is_none() {
                 None
             } else {
-                let s = der_positive_integer(sig, tail(r), sig.len());
+                let s = der_positive_integer(sig, tail(r_2), sig.len());
                 if (s.is_none() || (!(tail(s) == sig.len()))) {
                     None
                 } else {
-                    cons(head(r), head(s))
+                    cons(head(r_2), head(s))
                 }
             }
         }
@@ -828,103 +940,46 @@ pub mod acr_tls_crypto {
             None
         } else {
             let pn = compile_error!("Alien integer literal 115792089210356248762697446949407573529996955224135760342422259061068512044369 exceeds the Rust view's i128 range");
-            let r = (head(rs) as i64);
+            let r_2 = (head(rs) as i64);
             let s = (tail(rs) as i64);
-            if ((r <= 0) || (r >= pn) || (s <= 0) || (s >= pn)) {
+            if ((r_2 <= 0) || (r_2 >= pn) || (s <= 0) || (s >= pn)) {
                 None
             } else {
                 let w = ((mod_pow_loop((al_mod(s, pn)).to_string(), (pn - 2).to_string(), pn.to_string(), "1")) as i64);
                 let z = ((be_to_decimal_loop(sha256(msg), 0, "0")) as i64);
                 let u1 = al_mod((z * w), pn);
-                let u2 = al_mod((r * w), pn);
+                let u2 = al_mod((r_2 * w), pn);
                 let g = make_p256point(
                     "48439561293906451759052585252797914202762949526041747995844080717082404635286",
                     "36134250956749795798585127919587881956611106672985015071877198253568414405109",
                     "1"
                 );
                 let rpoint = p256_add(p256_mul_loop(u1.to_string(), g, p256_infinity()), p256_mul_loop(u2.to_string(), q, p256_infinity()));
-                ((!((p256point_z(rpoint) as i64) == 0)) && (al_mod((p256_affine_x(rpoint) as i64), pn) == r))
+                ((!((p256point_z(rpoint) as i64) == 0)) && (al_mod((p256_affine_x(rpoint) as i64), pn) == r_2))
             }
         }
     }
 
-    /// The NIST P-256 base point G in Jacobian form.
-    // local
-    fn p256_generator() -> P256Point {
-        make_p256point(
-            "48439561293906451759052585252797914202762949526041747995844080717082404635286",
-            "36134250956749795798585127919587881956611106672985015071877198253568414405109",
-            "1"
-        )
-    }
-
-    /// Montgomery ladder over the 33-byte big-endian scalar kb from bit i down to 0, keeping r1 = r0 + G.
-    /// Each step performs exactly one add and one double whatever the bit, so the step sequence is fixed.
-    // local
-    fn p256_ladder(kb: String, i: i64, r0: P256Point, r1: P256Point) -> P256Point {
-        if (i < 0) {
-            r0
-        } else {
-            let bit = ((al_at(kb, al_wrap((32 - (i >> 3)))) >> ((i & 7) & 63)) & 1);
-            let sum_2 = p256_add(r0, r1);
-            let dbl = p256_double((if (bit == 1) { r1 } else { r0 }));
-            if (bit == 1) {
-                p256_ladder(kb, al_wrap((i - 1)), sum_2, dbl)
-            } else {
-                p256_ladder(kb, al_wrap((i - 1)), dbl, sum_2)
-            }
-        }
-    }
-
-    /// Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) lies in [2^256, 2^257) and is
-    /// congruent to k, so every signature runs 257 ladder steps whatever the leading zero bits of k (n is the order).
-    // local
-    fn p256_mul_base_secret(kb: String) -> P256Point {
-        let pn = compile_error!("Alien integer literal 115792089210356248762697446949407573529996955224135760342422259061068512044369 exceeds the Rust view's i128 range");
-        let k1 = (((be_to_decimal_loop(kb, 0, "0")) as i64) + pn);
-        let k2 = if (k1 < compile_error!("Alien integer literal 115792089237316195423570985008687907853269984665640564039457584007913129639936 exceeds the Rust view's i128 range")) {
-            (k1 + pn)
-        } else {
-            k1
-        };
-        p256_ladder(int_string_to_be_loop(k2.to_string(), 33, None), 255, p256_generator(), p256_double(p256_generator()))
-    }
-
-    /// Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point (p is the field prime).
-    // local
-    fn p256_encode_affine(p: P256Point) -> String {
-        let pp = compile_error!("Alien integer literal 115792089210356248762697446949407573530086143415290314195533631308867097853951 exceeds the Rust view's i128 range");
-        let zi = ((mod_pow_loop((al_mod((p256point_z(p) as i64), pp)).to_string(), (pp - 2).to_string(), pp.to_string(), "1")) as i64);
-        let zi2 = al_mod((zi * zi), pp);
-        let zi3 = al_mod((zi2 * zi), pp);
-        concat(bytes_byte(4), int_string_to_be_loop((al_mod(((p256point_x(p) as i64) * zi2), pp)).to_string(), 32, None), int_string_to_be_loop((al_mod(((p256point_y(p) as i64) * zi3), pp)).to_string(), 32, None))
-    }
-
-    /// A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n.
+    /// A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n, checked branch-free on fixed
+    /// radix-2^52 limbs by exp.x509_crypto (no BigInt conversion of the secret; only the accept bit is released).
     pub fn p256_scalar_ok(d: String) -> bool {
-        if (d.len() == 32) {
-            {
-                let v = ((be_to_decimal_loop(d, 0, "0")) as i64);
-                (
-                    (v > 0) &&
-                    (v < compile_error!("Alien integer literal 115792089210356248762697446949407573529996955224135760342422259061068512044369 exceeds the Rust view's i128 range"))
-                )
-            }
-        } else {
-            None
-        }
+        x509c::p256_scalar_ok_p(d)
     }
 
-    /// Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range.
+    /// Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range,
+    /// with the constant-time fixed-window Montgomery ladder of exp.x509_crypto.
     pub fn ecdsa_p256_public_key_impl(private_key: String) -> Option<String> {
-        if (!al_truthy(&(p256_scalar_ok(private_key)))) {
+        let __xar_m = x509c::p256_public_key(private_key);
+        if false {
+            pub_
+        } else if false {
             None
         } else {
-            p256_encode_affine(p256_mul_base_secret(private_key))
+            None
         }
     }
 
-    /// Minimal positive DER INTEGER for a 32-byte unsigned big-endian value (zero bytes stripped from i).
+    /// Minimal positive DER INTEGER for a 32-byte unsigned big-endian public value (zero bytes stripped from i).
     // local
     fn der_uint32_bytes(v: String, i: i64) -> String {
         if ((i < 31) && (al_at(v, i) == 0)) {
@@ -936,53 +991,16 @@ pub mod acr_tls_crypto {
         }
     }
 
-    /// One ECDSA attempt with nonce bytes kb (1 <= k < n): DER ECDSA-Sig-Value, or nil if r or s is zero.
-    // local
-    fn ecdsa_p256_sign_with(d_bytes: String, z_bytes: String, kb: String) -> Option<String> {
-        let pn = compile_error!("Alien integer literal 115792089210356248762697446949407573529996955224135760342422259061068512044369 exceeds the Rust view's i128 range");
-        let d = ((be_to_decimal_loop(d_bytes, 0, "0")) as i64);
-        let z = ((be_to_decimal_loop(z_bytes, 0, "0")) as i64);
-        let k = ((be_to_decimal_loop(kb, 0, "0")) as i64);
-        let r = al_mod((p256_affine_x(p256_mul_base_secret(kb)) as i64), pn);
-        let s = al_mod((((mod_pow_loop((al_mod(k, pn)).to_string(), (pn - 2).to_string(), pn.to_string(), "1")) as i64) * (z + (r * d))), pn);
-        if ((r == 0) || (s == 0)) {
-            None
-        } else {
-            der_seq(concat(der_uint32_bytes(int_string_to_be_loop(r.to_string(), 32, None), 0), der_uint32_bytes(int_string_to_be_loop(s.to_string(), 32, None), 0)))
-        }
-    }
-
-    /// RFC 6979 3.2 step h for qlen = hlen = 256: T = V = HMAC_K(V); sign when 1 <= T < n and r, s are
-    /// nonzero, else K = HMAC_K(V || 0x00), V = HMAC_K(V) and retry (bounded; failure is astronomically rare).
-    // local
-    fn ecdsa_rfc6979_loop(d: String, z: String, kk: String, v0: String, tries: i64) -> Option<String> {
-        if (tries <= 0) {
-            None
-        } else {
-            let v = hmac_sha256(kk, v0);
-            let sig = (if al_truthy(&(p256_scalar_ok(v))) { ecdsa_p256_sign_with(d, z, v) } else { None });
-            if (!sig.is_none()) {
-                sig
-            } else {
-                let kk2 = hmac_sha256(kk, concat(v, bytes_byte(0)));
-                ecdsa_rfc6979_loop(d, z, kk2, hmac_sha256(kk2, v), al_wrap((tries - 1)))
-            }
-        }
-    }
-
-    /// Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key
-    /// outside 1 <= d < n. The hash is reduced mod n (bits2octets) before seeding HMAC-DRBG.
+    /// Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key outside
+    /// 1 <= d < n. The secret scalars d, k, k^-1 and s stay in exp.x509_crypto fixed-limb Montgomery arithmetic.
     pub fn ecdsa_p256_sign_impl(private_key: String, msg: String) -> Option<String> {
-        if (!al_truthy(&(p256_scalar_ok(private_key)))) {
+        let __xar_m = x509c::p256_sign(private_key, msg);
+        if false {
+            der_seq(concat(der_uint32_bytes(head(rs), 0), der_uint32_bytes(tail(rs), 0)))
+        } else if false {
             None
         } else {
-            let h1 = int_string_to_be_loop((al_mod(((be_to_decimal_loop(sha256(msg), 0, "0")) as i64), compile_error!("Alien integer literal 115792089210356248762697446949407573529996955224135760342422259061068512044369 exceeds the Rust view's i128 range"))).to_string(), 32, None);
-            let one = bytes_u64(72340172838076673);
-            let v0 = concat(one, one, one, one);
-            let k1 = hmac_sha256(zero_bytes(32), concat(v0, bytes_byte(0), private_key, h1));
-            let v1 = hmac_sha256(k1, v0);
-            let k2 = hmac_sha256(k1, concat(v1, bytes_byte(1), private_key, h1));
-            ecdsa_rfc6979_loop(private_key, h1, k2, hmac_sha256(k2, v1), 64)
+            None
         }
     }
 

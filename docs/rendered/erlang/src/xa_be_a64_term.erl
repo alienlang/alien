@@ -1971,6 +1971,82 @@ end, La1);
                 end
             end
         end,
+        Uinfo = case ((not (Zarg =:= nil orelse Zarg =:= [])) orelse (not (Sinfo =:= nil orelse Sinfo =:= []))) of
+            true -> nil;
+            false -> case (((Lop =:= "l.ugt") orelse (Lop =:= "l.ule")) andalso
+                (xa_air_v_op_tag(La1) =:= 'imm-i') andalso
+                (al_str(xa_air_v_op_type(La0, Valtbl)) =:= "i64")) of
+                true -> K = xa_air_v_op_arg1(La1),
+                case (K =:= 4294967295) of
+                    true -> [
+                        case (Lop =:= "l.ugt") of
+                            true -> "ne";
+                            false -> "eq"
+                        end,
+                        La0,
+                        32
+                    ];
+                    false -> case (K =:= 65535) of
+                        true -> [
+                            case (Lop =:= "l.ugt") of
+                                true -> "ne";
+                                false -> "eq"
+                            end,
+                            La0,
+                            16
+                        ];
+                        false -> case (K =:= 255) of
+                            true -> [
+                                case (Lop =:= "l.ugt") of
+                                    true -> "ne";
+                                    false -> "eq"
+                                end,
+                                La0,
+                                8
+                            ];
+                            false -> nil
+                        end
+                    end
+                end;
+                false -> case (((Lop =:= "l.ult") orelse (Lop =:= "l.uge")) andalso
+                    (xa_air_v_op_tag(La0) =:= 'imm-i') andalso
+                    (al_str(xa_air_v_op_type(La1, Valtbl)) =:= "i64")) of
+                    true -> K_1 = xa_air_v_op_arg1(La0),
+                    case (K_1 =:= 4294967295) of
+                        true -> [
+                            case (Lop =:= "l.ult") of
+                                true -> "ne";
+                                false -> "eq"
+                            end,
+                            La1,
+                            32
+                        ];
+                        false -> case (K_1 =:= 65535) of
+                            true -> [
+                                case (Lop =:= "l.ult") of
+                                    true -> "ne";
+                                    false -> "eq"
+                                end,
+                                La1,
+                                16
+                            ];
+                            false -> case (K_1 =:= 255) of
+                                true -> [
+                                    case (Lop =:= "l.ult") of
+                                        true -> "ne";
+                                        false -> "eq"
+                                    end,
+                                    La1,
+                                    8
+                                ];
+                                false -> nil
+                            end
+                        end
+                    end;
+                    false -> nil
+                end
+            end
+        end,
         case (not (Zarg =:= nil orelse Zarg =:= [])) of
             true -> Zcc = al_car(Zarg),
             Zop = al_cdr(Zarg),
@@ -2002,18 +2078,39 @@ end, La1);
                     false -> xa_be_a64_load_op_gpr(Sarg, 16, LocMap, Vmap, Fr, nil, DataMap, St)
                 end,
                 xa_be_a64_emit_z_br(al_car(Sinfo), al_cons(Sreg, 63), Bid, Tbref, Fbref, NextBid, AirFn, Ctx, St1_1);
-                false -> Cres = xa_be_a64_emit_cmp_flags_cc(xa_be_a64_cmp_op_cc(Lop), nil, La0, La1, LocMap, Vmap, Fr, DataMap, St),
-                xa_be_a64_emit_cc_br(al_car(Cres), Bid, Tbref, Fbref, NextBid, AirFn, Ctx, al_cdr(Cres))
+                false -> case (not (Uinfo =:= nil orelse Uinfo =:= [])) of
+                    true -> Ucc = al_nth(0, Uinfo),
+                    Uop = al_nth(1, Uinfo),
+                    Ush = al_nth(2, Uinfo),
+                    Ug = case (xa_air_v_op_tag(Uop) =:= var) of
+                        true -> xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(Uop), LocMap, Vmap, Fr));
+                        false -> -1
+                    end,
+                    Ureg = case (Ug >= 0) of
+                        true -> Ug;
+                        false -> 16
+                    end,
+                    St1_2 = begin
+                        _Th1 = case (Ug >= 0) of
+                            true -> St;
+                            false -> xa_be_a64_load_op_gpr(Uop, 16, LocMap, Vmap, Fr, nil, DataMap, St)
+                        end,
+                        xa_be_a64_emit([ubfm, 16, Ureg, Ush, 63], _Th1)
+                    end,
+                    xa_be_a64_emit_z_br(Ucc, 16, Bid, Tbref, Fbref, NextBid, AirFn, Ctx, St1_2);
+                    false -> Cres = xa_be_a64_emit_cmp_flags_cc(xa_be_a64_cmp_op_cc(Lop), nil, La0, La1, LocMap, Vmap, Fr, DataMap, St),
+                    xa_be_a64_emit_cc_br(al_car(Cres), Bid, Tbref, Fbref, NextBid, AirFn, Ctx, al_cdr(Cres))
+                end
             end
         end;
         false -> case (Lop =:= "l.fcmp") of
             true -> Fres = xa_be_a64_emit_fcmp_flags(Largs, Valtbl, LocMap, Vmap, Fr, DataMap, St),
             Pred = al_car(Fres),
-            St1_2 = al_cdr(Fres),
+            St1_3 = al_cdr(Fres),
             Cc1 = xa_be_a64_fcmp_single_cc(Pred),
             case (not (Cc1 =:= nil orelse Cc1 =:= [])) of
-                true -> xa_be_a64_emit_cc_br(Cc1, Bid, Tbref, Fbref, NextBid, AirFn, Ctx, St1_2);
-                false -> xa_be_a64_emit_fcmp2_br(Pred, Bid, Tbref, Fbref, NextBid, AirFn, Ctx, St1_2)
+                true -> xa_be_a64_emit_cc_br(Cc1, Bid, Tbref, Fbref, NextBid, AirFn, Ctx, St1_3);
+                false -> xa_be_a64_emit_fcmp2_br(Pred, Bid, Tbref, Fbref, NextBid, AirFn, Ctx, St1_3)
             end;
             false -> D0Xloc = xa_be_a64_vreg_loc(xa_air_v_dst_name(al_car(Ldsts)), LocMap, Vmap, Fr),
             Kind = case (Lop =:= "l.add.ovf") of
@@ -3977,7 +4074,7 @@ xa_be_a64_chk_one_inst(Ins, Idx, Errs) ->
                     true -> Errs;
                     false -> al_cons(("invalid tst-bm operand at #" ++ al_str(Idx)), Errs)
                 end;
-                AlCase_12 when AlCase_12 =:= csel; AlCase_12 =:= csinc; AlCase_12 =:= csinv; AlCase_12 =:= csneg -> case (al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) andalso
+                AlCase_12 when AlCase_12 =:= csel; AlCase_12 =:= csinc; AlCase_12 =:= csinv; AlCase_12 =:= csneg; AlCase_12 =:= 'fcsel-d' -> case (al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) andalso
                     al_truthy(xa_be_a64_chk_reg31_p(al_nth(2, Ins))) andalso
                     al_truthy(xa_be_a64_chk_reg31_p(al_nth(3, Ins))) andalso
                     al_truthy(xa_be_a64_chk_cc_p(al_nth(4, Ins)))) of
@@ -4106,14 +4203,14 @@ xa_be_a64_chk_one_inst_g2(Ins, Idx, Errs, Op) ->
             true -> Errs;
             false -> al_cons(("invalid single-reg operand at #" ++ al_str(Idx)), Errs)
         end;
-        AlCase_7 when AlCase_7 =:= ret; AlCase_7 =:= nop; AlCase_7 =:= 'dmb-oshld'; AlCase_7 =:= 'dmb-osh'; AlCase_7 =:= 'dmb-ishld'; AlCase_7 =:= 'dmb-ish'; AlCase_7 =:= 'dsb-ish'; AlCase_7 =:= 'dsb-sy'; AlCase_7 =:= isb; AlCase_7 =:= yield; AlCase_7 =:= clrex -> Errs;
+        AlCase_7 when AlCase_7 =:= ret; AlCase_7 =:= nop; AlCase_7 =:= align8; AlCase_7 =:= align16; AlCase_7 =:= align32; AlCase_7 =:= 'dmb-oshld'; AlCase_7 =:= 'dmb-osh'; AlCase_7 =:= 'dmb-ishld'; AlCase_7 =:= 'dmb-ish'; AlCase_7 =:= 'dsb-ish'; AlCase_7 =:= 'dsb-sy'; AlCase_7 =:= isb; AlCase_7 =:= yield; AlCase_7 =:= clrex -> Errs;
         AlCase_8 when AlCase_8 =:= svc; AlCase_8 =:= brk -> case (al_truthy(xa_be_a64_chk_fx_p(al_nth(1, Ins))) andalso
             (al_nth(1, Ins) >= 0) andalso
             (al_nth(1, Ins) =< 65535)) of
             true -> Errs;
             false -> al_cons(("invalid svc/brk imm at #" ++ al_str(Idx)), Errs)
         end;
-        AlCase_9 when AlCase_9 =:= 'v-add'; AlCase_9 =:= 'v-mul'; AlCase_9 =:= 'v-mla'; AlCase_9 =:= 'v-cmeq'; AlCase_9 =:= 'v-cmgt'; AlCase_9 =:= 'v-fadd'; AlCase_9 =:= 'v-fmul'; AlCase_9 =:= 'v-fmla'; AlCase_9 =:= 'v-fcmeq'; AlCase_9 =:= 'v-fcmgt'; AlCase_9 =:= 'v-orr' -> case (al_truthy(xa_be_a64_chk_v_arr_p(Op, al_nth(1, Ins))) andalso
+        AlCase_9 when AlCase_9 =:= 'v-add'; AlCase_9 =:= 'v-sub'; AlCase_9 =:= 'v-mul'; AlCase_9 =:= 'v-mla'; AlCase_9 =:= 'v-cmeq'; AlCase_9 =:= 'v-cmgt'; AlCase_9 =:= 'v-fadd'; AlCase_9 =:= 'v-fsub'; AlCase_9 =:= 'v-fmul'; AlCase_9 =:= 'v-fmla'; AlCase_9 =:= 'v-fcmeq'; AlCase_9 =:= 'v-fcmgt'; AlCase_9 =:= 'v-orr'; AlCase_9 =:= 'v-and'; AlCase_9 =:= 'v-eor' -> case (al_truthy(xa_be_a64_chk_v_arr_p(Op, al_nth(1, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(2, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(3, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(4, Ins)))) of
@@ -4165,6 +4262,13 @@ xa_be_a64_chk_one_inst_g2(Ins, Idx, Errs, Op) ->
             true -> Errs;
             false -> al_cons(("invalid NEON movi operand at #" ++ al_str(Idx)), Errs)
         end;
+        'fmov-di' -> case (al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) andalso
+            al_truthy(xa_be_a64_chk_fx_p(al_nth(2, Ins))) andalso
+            (al_nth(2, Ins) >= 0) andalso
+            (al_nth(2, Ins) =< 255)) of
+            true -> Errs;
+            false -> al_cons(("invalid fmov immediate operand at #" ++ al_str(Idx)), Errs)
+        end;
         _ -> al_cons(("unknown A64 mnemonic at #" ++ al_str(Idx) ++ ": " ++ al_str(Op)), Errs)
     end.
 
@@ -4172,7 +4276,7 @@ xa_be_a64_chk_one_inst_g2(Ins, Idx, Errs, Op) ->
 %% xa-be-a64-inst-word: FP ops s2/s4/d2, MUL/MLA no d2, across-lanes no s2/d2, ORR b8/b16).
 xa_be_a64_chk_v_arr_p(Op, Arr) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= 'v-fadd'; AlCase_1 =:= 'v-fmul'; AlCase_1 =:= 'v-fmla'; AlCase_1 =:= 'v-fcmeq'; AlCase_1 =:= 'v-fcmgt' -> ((Arr =:= s2) orelse (Arr =:= s4) orelse (Arr =:= d2));
+        AlCase_1 when AlCase_1 =:= 'v-fadd'; AlCase_1 =:= 'v-fsub'; AlCase_1 =:= 'v-fmul'; AlCase_1 =:= 'v-fmla'; AlCase_1 =:= 'v-fcmeq'; AlCase_1 =:= 'v-fcmgt' -> ((Arr =:= s2) orelse (Arr =:= s4) orelse (Arr =:= d2));
         AlCase_2 when AlCase_2 =:= 'v-mul'; AlCase_2 =:= 'v-mla' -> ((Arr =:= b8) orelse
             (Arr =:= b16) orelse
             (Arr =:= h4) orelse
@@ -4180,7 +4284,7 @@ xa_be_a64_chk_v_arr_p(Op, Arr) ->
             (Arr =:= s2) orelse
             (Arr =:= s4));
         AlCase_3 when AlCase_3 =:= 'v-addv'; AlCase_3 =:= 'v-sminv'; AlCase_3 =:= 'v-smaxv' -> ((Arr =:= b8) orelse (Arr =:= b16) orelse (Arr =:= h4) orelse (Arr =:= h8) orelse (Arr =:= s4));
-        'v-orr' -> ((Arr =:= b8) orelse (Arr =:= b16));
+        AlCase_4 when AlCase_4 =:= 'v-orr'; AlCase_4 =:= 'v-and'; AlCase_4 =:= 'v-eor' -> ((Arr =:= b8) orelse (Arr =:= b16));
         _ -> ((Arr =:= b8) orelse
             (Arr =:= b16) orelse
             (Arr =:= h4) orelse

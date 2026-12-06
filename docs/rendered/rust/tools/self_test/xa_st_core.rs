@@ -6,7 +6,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -1064,6 +1064,7 @@ pub fn xat_compiler_modules() -> Val {
         "xa_air_opt_airl_a",
         "xa_air_opt_licm",
         "xa_air_opt_loop",
+        "xa_air_opt_loop_vec",
         "xa_air_opt_kb",
         "xa_air_opt_airl_b",
         "xa_air_opt_pwf",
@@ -1093,6 +1094,7 @@ pub fn xat_compiler_modules() -> Val {
         "xa_be_a64_term",
         "xa_be_a64_api_a",
         "xa_be_a64_api_b",
+        "xa_be_a64_peep",
         "xa_be_a64_prog_a",
         "xa_be_a64_prog_b",
         "xa_be_a64_selftest_a",
@@ -1140,6 +1142,7 @@ pub fn xat_compiler_modules() -> Val {
         "xa_comp_modscope",
         "xa_comp_word",
         "xa_comp_aead_x64",
+        "xa_comp_aead_a64",
         "xa_dwarf_cfi",
         "xa_dwarf",
         "xa_dwarf_obj",
@@ -1259,6 +1262,7 @@ pub fn xat_stage0_vm_names() -> Val {
         "map-len",
         "map-keys",
         "map-merge",
+        "map-fold",
         "mapp",
         "fx+",
         "fx-",

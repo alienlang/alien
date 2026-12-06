@@ -4,7 +4,7 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -2021,10 +2021,10 @@ pub fn xac_target_table() -> Val {
     vec![
         vec!["x86-64-linux", "x86_64-linux", "x86-64"],
         vec!["aarch64-linux", "arm64-linux", "aarch64"],
-        vec!["aarch64-apple-darwin", "arm64-apple-darwin", "arm64-macos"],
+        vec!["aarch64-apple-darwin", "arm64-apple-darwin", "arm64-macos", "aarch64-darwin"],
         vec!["aarch64-apple-ios", "arm64-ios"],
         vec!["aarch64-apple-ios-sim", "arm64-ios-sim"],
-        vec!["aarch64-linux-android", "arm64-android", "android-arm64"],
+        vec!["aarch64-linux-android", "aarch64-android", "arm64-android", "android-arm64"],
         vec!["x86-64-linux-android", "x86_64-linux-android", "android-x64"],
         vec!["x86-64-pc-windows-msvc", "x86_64-pc-windows-msvc", "x86-64-windows", "win64"],
         vec!["wasm32-unknown-unknown", "wasm32", "wasm32-web"],

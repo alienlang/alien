@@ -1,9 +1,9 @@
-// [Alien pure view (rust) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 124 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -174,10 +174,11 @@ pub fn xa_air_rt_add_tramp_lbls(m: Val) -> Val {
     let __th_14 = xa_sb_put("rt_aead_hw_probe", vec!["rt_aead_hw_probe", None, 1], __th_13);
     let __th_15 = xa_sb_put("rt_aead_aes128_ecb_hw", vec!["rt_aead_aes128_ecb_hw", None, 1], __th_14);
     let __th_16 = xa_sb_put("rt_aead_aes128_gcm_hw", vec!["rt_aead_aes128_gcm_hw", None, 1], __th_15);
-    let __th_17 = xa_sb_put("rt_aead_chacha20_avx2", vec!["rt_aead_chacha20_avx2", None, 1], __th_16);
-    let __th_18 = xa_sb_put("rt_ffi_bmi2_probe", vec!["rt_ffi_bmi2_probe", None, 1], __th_17);
-    let __th_19 = xa_sb_put("rt_ffi_leb128_dec_bmi2", vec!["rt_ffi_leb128_dec_bmi2", None, 5], __th_18);
-    xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["rt_ffi_leb128_enc_bmi2", None, 5], __th_19)
+    let __th_17 = xa_sb_put("rt_aead_aes256_gcm_hw", vec!["rt_aead_aes256_gcm_hw", None, 1], __th_16);
+    let __th_18 = xa_sb_put("rt_aead_chacha20_avx2", vec!["rt_aead_chacha20_avx2", None, 1], __th_17);
+    let __th_19 = xa_sb_put("rt_ffi_bmi2_probe", vec!["rt_ffi_bmi2_probe", None, 1], __th_18);
+    let __th_20 = xa_sb_put("rt_ffi_leb128_dec_bmi2", vec!["rt_ffi_leb128_dec_bmi2", None, 5], __th_19);
+    xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["rt_ffi_leb128_enc_bmi2", None, 5], __th_20)
 }
 
 /// True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
@@ -191,6 +192,19 @@ pub fn xa_air_rt_target_x64_sysv_p(target: Val) -> Val {
     } else {
         None
     }
+}
+
+/// True when `target` is a non-Apple, non-Windows AArch64 target whose backend substitutes the hand-written
+/// AESE/PMULL AEAD leaves (`xa_comp_aead_a64.aln`) for the `a64-aead-hw` stubs.
+pub fn xa_air_rt_target_a64_hw_aead_p(target: Val) -> Val {
+    let ch = xa_air_rt_target_chain(target);
+    (
+        (!(xa_air_rt_in_list_p("aarch64", ch)).is_none()) &&
+        (
+            (xa_air_rt_in_list_p("windows", ch)).is_none() &&
+            (!al_truthy(&(xa_air_rt_target_apple_p(target))))
+        )
+    )
 }
 
 /// True when `target` (string or target descriptor) uses x86-64 SysV ABI for BMI2 LEB128 HW leaves.
@@ -236,11 +250,7 @@ pub fn xa_air_rt_full_merged_forms_for(target: Val) -> Val {
         xa_append_fast(dlist, routines)
     } else {
         let f0 = xa_air_rt_full_merged_forms();
-        let f1 = if al_truthy(&(xa_air_rt_target_x64_sysv_p(target))) {
-            f0
-        } else {
-            xa_append_fast(f0, xa_air_rt_w1d_aead_nonx64_stubs())
-        };
+        let f1 = (if al_truthy(&(xa_air_rt_target_x64_sysv_p(target))) { f0 } else { (if al_truthy(&(xa_air_rt_target_a64_hw_aead_p(target))) { xa_append_fast(f0, xa_air_rt_w1d_aead_a64_stubs()) } else { xa_append_fast(f0, xa_air_rt_w1d_aead_nonx64_stubs()) }) });
         if al_truthy(&(xa_air_rt_target_x64_sysv_bmi2_p(target))) {
             f1
         } else {
@@ -480,6 +490,7 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["slice_eq", 2],
         vec!["map_from_pairs", 1],
         vec!["map_merge", 2],
+        vec!["map_fold", 3],
         vec!["f64_vec_from_list", 1],
         vec!["f64_vec_len", 1],
         vec!["f64_vec_ref", 2],
@@ -697,8 +708,14 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["bytes_aes128_ecb_block", 2],
         vec!["bytes_aes128_gcm_seal", 4],
         vec!["bytes_aes128_gcm_open", 4],
+        vec!["bytes_aes256_gcm_seal", 4],
+        vec!["bytes_aes256_gcm_open", 4],
         vec!["bytes_chacha20_poly1305_seal", 4],
         vec!["bytes_chacha20_poly1305_open", 4],
+        vec!["bytes_keccak_f1600", 1],
+        vec!["bytes_keccak_absorb", 3],
+        vec!["bytes_keccak_sponge", 4],
+        vec!["i64_vec_ntt", 4],
         vec!["strbuf_push_f64", 2],
         vec!["strbuf_push_f32", 2],
         vec!["f64_to_bits", 1],
@@ -2067,6 +2084,7 @@ pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
         "rt_aead_hw_probe",
         "rt_aead_aes128_ecb_hw",
         "rt_aead_aes128_gcm_hw",
+        "rt_aead_aes256_gcm_hw",
         "rt_aead_chacha20_avx2",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
@@ -2403,6 +2421,7 @@ pub fn xa_air_rt_m4b_selftest() -> Val {
             (tail(xa_sb_get("rt_aead_hw_probe", lmap)) == vec!["rt_aead_hw_probe", None, 1]) &&
             (tail(xa_sb_get("rt_aead_aes128_ecb_hw", lmap)) == vec!["rt_aead_aes128_ecb_hw", None, 1]) &&
             (tail(xa_sb_get("rt_aead_aes128_gcm_hw", lmap)) == vec!["rt_aead_aes128_gcm_hw", None, 1]) &&
+            (tail(xa_sb_get("rt_aead_aes256_gcm_hw", lmap)) == vec!["rt_aead_aes256_gcm_hw", None, 1]) &&
             (tail(xa_sb_get("rt_aead_chacha20_avx2", lmap)) == vec!["rt_aead_chacha20_avx2", None, 1])) {
         e1
     } else {

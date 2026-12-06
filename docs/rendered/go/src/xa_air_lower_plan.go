@@ -1974,6 +1974,19 @@ func xaAirLFinishArgsCallFn(data any, vnames any, kstk any, st any) any {
 	} else if (pairp(xaAirLNthOrNil(data, 8)) && (retcnt == 1) && (rcc == nil) && (xaListLen(vnames) == 1)) {
 		r := xaAirLEmitSaccInline(fname, xaAirLNthOrNil(data, 8), alHead(vnames), st0)
 		return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
+	} else if ((retcnt == 1) &&
+		(rcc == nil) &&
+		(xaListLen(vnames) == 3) &&
+		alTruthy(xaAirLStdGetorCallP(fname, xaAirLStFnsigs(st0)))) {
+		r := xaAirLEmit1Attrs(
+			"r",
+			"val",
+			"call",
+			alCons([]any{alSym("imm-sym"), fname}, vargs),
+			[]any{[]any{"std-getor", true}},
+			st0,
+		)
+		return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
 	} else if (alTruthy(effTail) &&
 		(!alTruthy(hasRg)) &&
 		alTruthy(rtyOk) &&

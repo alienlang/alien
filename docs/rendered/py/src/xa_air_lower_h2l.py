@@ -547,6 +547,8 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
             al_equal(rtn, "rt_b_i64_vec_from_list") or
             al_equal(rtn, "rt_b_i64_vec_set") or
             al_equal(rtn, "rt_fbip_i64_vec_set") or
+            al_equal(rtn, "rt_b_i64_vec_ntt") or
+            al_equal(rtn, "rt_fbip_i64_vec_ntt") or
             al_equal(rtn, "rt_b_fd_mmap_read_i64_vec") or
             al_equal(rtn, "rt_b_bytes_to_i64_vec") or
             al_equal(rtn, "rt_b_i32_vec_hist")):

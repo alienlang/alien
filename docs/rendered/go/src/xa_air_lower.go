@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 236 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2731,6 +2731,138 @@ func xaAirLResolveRetcnts(defs0 any, sigs0 any) any {
 	return xaAirLApplyRetcntDefs(defs0, rm1, ex1, sigs0, nil)
 }
 
+// Add the stdlib `get-or`/`map-get-or` markers (`xa-air-l-std-getor-mark`) to the `(fn-sigs defs)` scan result;
+// unchanged in instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
+func xaAirLStdGetorApply(sd any, cmod any) any {
+	if ((!(xaCmodTraceFn(cmod) == nil)) ||
+		(!(xaCmodXcmprof(cmod) == nil)) ||
+		alTruthy(xaCmodContractsP(cmod))) {
+		return sd
+	} else {
+		return []any{xaAirLStdGetorMark(nth(1, sd), nth(0, sd), nth(0, sd)), nth(1, sd)}
+	}
+}
+
+// True when `body` is the embedded stdlib `get-or`/`map-get-or` body (`src/xa_stdlib_embed.aln`), as written or with
+// the front end's `(if (null c) a b)` -> `(if c b a)` normalization applied.
+func xaAirLStdGetorBodyP(body any) any {
+	return (alEqual(body, []any{
+			[]any{
+				alSym("if"),
+				[]any{alSym("mapp"), alSym("m")},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("v"), []any{alSym("map-get"), alSym("m"), alSym("k")}}},
+					[]any{
+						alSym("if"),
+						alSym("v"),
+						alSym("v"),
+						[]any{alSym("if"), []any{alSym("map-has"), alSym("m"), alSym("k")}, nil, alSym("default")},
+					},
+				},
+				[]any{alSym("error"), "map-get-or: expected map"},
+			},
+		}) ||
+		alEqual(body, []any{
+			[]any{
+				alSym("if"),
+				[]any{alSym("null"), []any{alSym("mapp"), alSym("m")}},
+				[]any{alSym("error"), "map-get-or: expected map"},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("v"), []any{alSym("map-get"), alSym("m"), alSym("k")}}},
+					[]any{
+						alSym("if"),
+						[]any{alSym("null"), alSym("v")},
+						[]any{alSym("if"), []any{alSym("map-has"), alSym("m"), alSym("k")}, nil, alSym("default")},
+						alSym("v"),
+					},
+				},
+			},
+		}))
+}
+
+// True when def record `d` is the unmodified stdlib `get-or`/`map-get-or` and no module function shadows a name its
+// body depends on, so a call to it may take the inline HAMT lookup (`xa-air-h2l-emit-get-or`).
+func xaAirLStdGetorP(d any, fnSigs any) any {
+	nm := nth(0, d)
+	return alAnd(
+		(alEqual(nm, "get-or") || alEqual(nm, "map-get-or")),
+		func() any {
+			return alAnd(
+				alEqual(nth(9, d), []any{"m", "k", "default"}),
+				func() any {
+					return alAnd(
+						alEqual(nth(6, d), []any{nil, nil, nil}),
+						func() any {
+							return alAnd(
+								(nth(7, d) == nil),
+								func() any {
+									return alAnd(
+										(nth(8, d) == nil),
+										func() any {
+											return alAnd(
+												alEqual(nth(3, d), 0),
+												func() any {
+													return alAnd(
+														xaAirLStdGetorBodyP(nth(4, d)),
+														func() any {
+															return (!(alTruthy(xaSbHasP("if", fnSigs)) ||
+																alTruthy(xaSbHasP("let", fnSigs)) ||
+																alTruthy(xaSbHasP("null", fnSigs)) ||
+																alTruthy(xaSbHasP("mapp", fnSigs)) ||
+																alTruthy(xaSbHasP("map-get", fnSigs)) ||
+																alTruthy(xaSbHasP("map-has", fnSigs)) ||
+																alTruthy(xaSbHasP("error", fnSigs))))
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Signature-table key of the stdlib marker for function `nm` (see `xa-air-l-std-getor-mark`).
+func xaAirLStdGetorKey(nm any) any {
+	return alCat("(std ", alCat(nm, ")"))
+}
+
+// True when `fn-sigs` carries the stdlib `get-or` marker for callee `fname`.
+func xaAirLStdGetorCallP(fname any, fnSigs any) any {
+	sig := xaSbGetVal(xaAirLStdGetorKey(fname), fnSigs)
+	return (pairp(sig) && (xaListLen(sig) == 7) && alEq(nth(6, sig), alSym("std-getor")))
+}
+
+// Record a marker entry `"(std <name>)"` in `fn-sigs` for each stdlib `get-or`/`map-get-or` def
+// `xa-air-l-std-getor-p` accepts. The entry is shaped like a signature (arity -1, one result, tag `std-getor` at
+// index 6) so whole-table scans stay valid; an existing entry of that name (a function literally named so) is kept.
+func xaAirLStdGetorMark(defs any, sigs0 any, acc any) any {
+	if (defs == nil) {
+		return acc
+	} else if (alTruthy(xaAirLStdGetorP(alHead(defs), sigs0)) &&
+		(!(alTruthy(xaSbHasP(xaAirLStdGetorKey(nth(0, alHead(defs))), acc))))) {
+		return xaAirLStdGetorMark(
+			alTail(defs),
+			sigs0,
+			xaSbPut(
+				xaAirLStdGetorKey(nth(0, alHead(defs))),
+				[]any{-1, 1, 0, nil, nil, nil, alSym("std-getor")},
+				acc,
+			),
+		)
+	} else {
+		return xaAirLStdGetorMark(alTail(defs), sigs0, acc)
+	}
+}
+
 // Tail-position worklist: t when every path returns exactly `n` values (non-call tails pad to `n`; tail calls must hit an
 // exact local function of count `n`); nil for other user/imported, closure, funcall/apply, `->>` or catch tails.
 func xaAirLExactMvLoop(stk any, n any, fnRetMap any, sigs any, exactM any) any {
@@ -3477,6 +3609,8 @@ func xaAirLRtBuiltinMid(hn any) any {
 		return []any{1, 1, "rt_b_map_from_pairs", nil}
 	} else if alEqual(hn, "map-merge") {
 		return []any{2, 2, "rt_b_map_merge", nil}
+	} else if alEqual(hn, "map-fold") {
+		return []any{3, 3, "rt_b_map_fold", nil}
 	} else if alEqual(hn, "number-to-string") {
 		return []any{1, 1, "rt_b_number_to_string", nil}
 	} else if alEqual(hn, "numberp") {

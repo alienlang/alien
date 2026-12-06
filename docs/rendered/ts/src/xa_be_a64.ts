@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 121 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1810,6 +1810,10 @@ function xaBeA64InstWordG2(pcVaddr: unknown, lbls: unknown, op: unknown, a1: unk
     {
       return xaBeA64Dproc2Word(509616128n, 0n, a1, a2);
     }
+    case sym("fcsel-d"):
+    {
+      return xaBeA64U32((xaBeA64Dproc2Word(509611008n, a1, a2, a3) | al_wrap((xaBeA64CcCode(a4) << 12n))));
+    }
     case sym("fmov-dd"):
     {
       return xaBeA64Dproc2Word(509624320n, a1, a2, 0n);
@@ -1890,6 +1894,10 @@ function xaBeA64InstWordG2(pcVaddr: unknown, lbls: unknown, op: unknown, a1: unk
     {
       return xaBeA64Dproc2Word((237011968n | xaBeA64VArrBits(a1, true)), a2, a3, a4);
     }
+    case sym("v-sub"):
+    {
+      return xaBeA64Dproc2Word((773882880n | xaBeA64VArrBits(a1, true)), a2, a3, a4);
+    }
     case sym("v-mul"):
     {
       return xaBeA64Dproc2Word((237018112n | xaBeA64VArrBits(a1, null)), a2, a3, a4);
@@ -1905,6 +1913,10 @@ function xaBeA64InstWordG2(pcVaddr: unknown, lbls: unknown, op: unknown, a1: unk
     case sym("v-fadd"):
     {
       return xaBeA64Dproc2Word((237032448n | xaBeA64VFpArrBits(a1)), a2, a3, a4);
+    }
+    case sym("v-fsub"):
+    {
+      return xaBeA64Dproc2Word((245421056n | xaBeA64VFpArrBits(a1)), a2, a3, a4);
     }
     case sym("v-fmul"):
     {
@@ -1958,6 +1970,48 @@ function xaBeA64InstWordG3(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
           }
         }
       })()), a2, a3, a4);
+    }
+    case sym("v-and"):
+    {
+      return xaBeA64Dproc2Word((236985344n | (() => {
+        switch (a1) {
+          case sym("b8"):
+          {
+            return 0n;
+          }
+          case sym("b16"):
+          {
+            return 1073741824n;
+          }
+          default:
+          {
+            throw new Error("Invalid AArch64 NEON and arrangement");
+          }
+        }
+      })()), a2, a3, a4);
+    }
+    case sym("v-eor"):
+    {
+      if (numberp(a1)) {
+        return xaBeA64Dproc2Word(1847598080n, a1, a2, a3);
+      } else {
+        return xaBeA64Dproc2Word((773856256n | (() => {
+          switch (a1) {
+            case sym("b8"):
+            {
+              return 0n;
+            }
+            case sym("b16"):
+            {
+              return 1073741824n;
+            }
+            default:
+            {
+              throw new Error("Invalid AArch64 NEON eor arrangement");
+            }
+          }
+        })()), a2, a3, a4);
+      }
     }
     case sym("v-mov"):
     {
@@ -2052,6 +2106,10 @@ function xaBeA64InstWordG3(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
     case sym("v-movi0"):
     {
       return xaBeA64U32((1862329344n | xaBeA64ChkReg31(a1, "rd")));
+    }
+    case sym("fmov-di"):
+    {
+      return xaBeA64U32((509612032n | (al_wrap((xaBeA64ChkU(a2, 255n, "fmov imm8") << 13n)) | xaBeA64ChkReg31(a1, "rd"))));
     }
     case sym("ldr-rq"):
     {
@@ -2168,6 +2226,38 @@ function xaBeA64InstWordG3(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
     case sym("v-sha256su1"):
     {
       return xaBeA64Dproc2Word(1577082880n, a1, a2, a3);
+    }
+    case sym("v-aese"):
+    {
+      return xaBeA64Dproc2Word(1311262720n, a1, a2, 0n);
+    }
+    case sym("v-aesmc"):
+    {
+      return xaBeA64Dproc2Word(1311270912n, a1, a2, 0n);
+    }
+    case sym("v-pmull"):
+    {
+      return xaBeA64Dproc2Word(249618432n, a1, a2, a3);
+    }
+    case sym("v-pmull2"):
+    {
+      return xaBeA64Dproc2Word(1323360256n, a1, a2, a3);
+    }
+    case sym("v-ext"):
+    {
+      return xaBeA64Dproc2Word((1845493760n | al_wrap((xaBeA64ChkU(a4, 15n, "ext imm4") << 11n))), a1, a2, a3);
+    }
+    case sym("v-rbit"):
+    {
+      return xaBeA64Dproc2Word(1851807744n, a1, a2, 0n);
+    }
+    case sym("v-zip1-d"):
+    {
+      return xaBeA64Dproc2Word(1321220096n, a1, a2, a3);
+    }
+    case sym("v-ins-s"):
+    {
+      return xaBeA64VCopyWord(1308630016n, 32n, a1, a2, a3);
     }
     default:
     {
@@ -2926,15 +3016,28 @@ export function xaBeA64DataFormP(op: unknown): unknown {
       (
         al_eq(op, sym("align16")) ||
         (
-          al_eq(op, sym("u64")) ||
+          al_eq(op, sym("align32")) ||
           (
-            al_eq(op, sym("u64-lbl")) ||
-            (al_eq(op, sym("addr")) || (al_eq(op, sym("bytes")) || al_eq(op, sym("zeros"))))
+            al_eq(op, sym("u64")) ||
+            (
+              al_eq(op, sym("u64-lbl")) ||
+              (al_eq(op, sym("addr")) || (al_eq(op, sym("bytes")) || al_eq(op, sym("zeros"))))
+            )
           )
         )
       )
     )
   );
+}
+
+/** Push `n` AArch64 `nop` (`0xd503201f`) 4-byte chunks onto `acc` (in reverse order). */
+// local
+function xaBeA64PushNopsEnc(n: unknown, acc: unknown): unknown {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xaBeA64PushNopsEnc(al_wrap((n - 1n)), cons(xaPkU32(3573751839n), acc));
+  }
 }
 
 /** Bind queued label names to a virtual address and code/data flag, rejecting duplicate definitions. */
@@ -2966,6 +3069,10 @@ export function xaBeA64FormSize(form: unknown, pos: unknown): unknown {
     case sym("align16"):
     {
       return xaBeA64AlignPad(pos, 16n);
+    }
+    case sym("align32"):
+    {
+      return xaBeA64AlignPad(pos, 32n);
     }
     case sym("u64"):
     case sym("u64-lbl"):
@@ -3029,8 +3136,9 @@ export function xaBeA64LayoutLoop(forms: unknown, pos: unknown, vbase: unknown, 
       }
       case sym("align8"):
       case sym("align16"):
+      case sym("align32"):
       {
-        const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align16")) ? 16n : 8n));
+        const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
         return xaBeA64LayoutLoop(tail(forms), al_wrap((pos + pad)), vbase, pending, lbls);
       }
       case sym("u64"):
@@ -3169,8 +3277,11 @@ export function xaBeA64LayoutCodeFixpoint(forms: unknown, startPos: unknown, vba
   }
 }
 
-/** Pass-2 encoder converting laid-out code or data forms into packed little-endian byte chunks. */
-export function xaBeA64EncodeLoop(forms: unknown, pos: unknown, vbase: unknown, lbls: unknown, acc: unknown): unknown {
+/**
+ * Pass-2 encoder converting laid-out code (`code-p = t`) or data (`code-p = nil`) forms into little-endian chunks.
+ * Emits AArch64 `nop` (`0xd503201f`) padding for `align32` in code, and zero bytes in data.
+ */
+export function xaBeA64EncodeLoopEx(forms: unknown, pos: unknown, vbase: unknown, lbls: unknown, codeP: unknown, acc: unknown): unknown {
   if ((forms === null)) {
     return acc;
   } else {
@@ -3179,83 +3290,93 @@ export function xaBeA64EncodeLoop(forms: unknown, pos: unknown, vbase: unknown, 
     switch (op) {
       case sym("lbl"):
       {
-        return xaBeA64EncodeLoop(tail(forms), pos, vbase, lbls, acc);
+        return xaBeA64EncodeLoopEx(tail(forms), pos, vbase, lbls, codeP, acc);
       }
       case sym("align8"):
       case sym("align16"):
+      case sym("align32"):
       {
-        const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align16")) ? 16n : 8n));
-        return xaBeA64EncodeLoop(tail(forms), (pos + pad), vbase, lbls, xaPushZerosRaw(pad, acc));
+        const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
+        return xaBeA64EncodeLoopEx(tail(forms), (pos + pad), vbase, lbls, codeP, (
+          (al_truthy(codeP) && al_eq(op, sym("align32")) && ((pad & 3n) === 0n))
+            ? xaBeA64PushNopsEnc((pad >> 2n), acc)
+            : xaPushZerosRaw(pad, acc)
+        ));
       }
       case sym("zeros"):
       {
         const cnt = nth(1n, form);
         if ((cnt > 0n)) {
-          return xaBeA64EncodeLoop(tail(forms), (pos + cnt), vbase, lbls, xaPushZerosRaw(cnt, acc));
+          return xaBeA64EncodeLoopEx(tail(forms), (pos + cnt), vbase, lbls, codeP, xaPushZerosRaw(cnt, acc));
         } else {
-          return xaBeA64EncodeLoop(tail(forms), pos, vbase, lbls, acc);
+          return xaBeA64EncodeLoopEx(tail(forms), pos, vbase, lbls, codeP, acc);
         }
       }
       case sym("bytes"):
       {
         const s = nth(1n, form);
-        return xaBeA64EncodeLoop(tail(forms), (pos + al_len(s)), vbase, lbls, xaPushAsciiRaw(s, acc));
+        return xaBeA64EncodeLoopEx(tail(forms), (pos + al_len(s)), vbase, lbls, codeP, xaPushAsciiRaw(s, acc));
       }
       case sym("u64"):
       {
-        return xaBeA64EncodeLoop(tail(forms), (pos + 8n), vbase, lbls, xaPushU64Raw(nth(1n, form), acc));
+        return xaBeA64EncodeLoopEx(tail(forms), (pos + 8n), vbase, lbls, codeP, xaPushU64Raw(nth(1n, form), acc));
       }
       case sym("u64-lbl"):
       case sym("addr"):
       {
         const tgt = xaBeA64LookupLbl(nth(1n, form), lbls, null);
         const addend = ((xaListLen(form) >= 3n) ? nth(2n, form) : 0n);
-        return xaBeA64EncodeLoop(tail(forms), (pos + 8n), vbase, lbls, xaPushU64Raw((tgt + addend), acc));
+        return xaBeA64EncodeLoopEx(tail(forms), (pos + 8n), vbase, lbls, codeP, xaPushU64Raw((tgt + addend), acc));
       }
       case sym("adr-lbl"):
       {
         const ws = xaBeA64AdrpWords(nth(1n, form), nth(2n, form), (vbase + pos), lbls);
-        return xaBeA64EncodeLoop(tail(forms), (pos + 8n), vbase, lbls, cons(xaPkU32(tail(ws)), cons(xaPkU32(head(ws)), acc)));
+        return xaBeA64EncodeLoopEx(tail(forms), (pos + 8n), vbase, lbls, codeP, cons(xaPkU32(tail(ws)), cons(xaPkU32(head(ws)), acc)));
       }
       case sym("adr-lbl-add"):
       {
         const ws = xaBeA64AdrpAddWords(nth(1n, form), nth(2n, form), nth(3n, form), (vbase + pos), lbls);
-        return xaBeA64EncodeLoop(tail(forms), (pos + 8n), vbase, lbls, cons(xaPkU32(tail(ws)), cons(xaPkU32(head(ws)), acc)));
+        return xaBeA64EncodeLoopEx(tail(forms), (pos + 8n), vbase, lbls, codeP, cons(xaPkU32(tail(ws)), cons(xaPkU32(head(ws)), acc)));
       }
       case sym("adr-ldr-x"):
       {
         const ws = xaBeA64AdrpLdrWords(nth(1n, form), nth(2n, form), (vbase + pos), lbls);
-        return xaBeA64EncodeLoop(tail(forms), (pos + 8n), vbase, lbls, cons(xaPkU32(tail(ws)), cons(xaPkU32(head(ws)), acc)));
+        return xaBeA64EncodeLoopEx(tail(forms), (pos + 8n), vbase, lbls, codeP, cons(xaPkU32(tail(ws)), cons(xaPkU32(head(ws)), acc)));
       }
       case sym("adr-str-x"):
       {
         const ws = xaBeA64AdrpStrWords(nth(1n, form), nth(2n, form), nth(3n, form), (vbase + pos), lbls);
-        return xaBeA64EncodeLoop(tail(forms), (pos + 8n), vbase, lbls, cons(xaPkU32(tail(ws)), cons(xaPkU32(head(ws)), acc)));
+        return xaBeA64EncodeLoopEx(tail(forms), (pos + 8n), vbase, lbls, codeP, cons(xaPkU32(tail(ws)), cons(xaPkU32(head(ws)), acc)));
       }
       case sym("bcond-far"):
       {
         const ws = xaBeA64BcondFarWords(nth(1n, form), nth(2n, form), (vbase + pos), lbls);
-        return xaBeA64EncodeLoop(tail(forms), (pos + 8n), vbase, lbls, cons(xaPkU32(tail(ws)), cons(xaPkU32(head(ws)), acc)));
+        return xaBeA64EncodeLoopEx(tail(forms), (pos + 8n), vbase, lbls, codeP, cons(xaPkU32(tail(ws)), cons(xaPkU32(head(ws)), acc)));
       }
       case sym("cbz-far"):
       case sym("cbnz-far"):
       {
         const ws = xaBeA64CbzFarWords(al_eq(op, sym("cbnz-far")), nth(1n, form), nth(2n, form), (vbase + pos), lbls);
-        return xaBeA64EncodeLoop(tail(forms), (pos + 8n), vbase, lbls, cons(xaPkU32(tail(ws)), cons(xaPkU32(head(ws)), acc)));
+        return xaBeA64EncodeLoopEx(tail(forms), (pos + 8n), vbase, lbls, codeP, cons(xaPkU32(tail(ws)), cons(xaPkU32(head(ws)), acc)));
       }
       case sym("tbz-far"):
       case sym("tbnz-far"):
       {
         const ws = xaBeA64TbzFarWords(al_eq(op, sym("tbnz-far")), nth(1n, form), nth(2n, form), nth(3n, form), (vbase + pos), lbls);
-        return xaBeA64EncodeLoop(tail(forms), (pos + 8n), vbase, lbls, cons(xaPkU32(tail(ws)), cons(xaPkU32(head(ws)), acc)));
+        return xaBeA64EncodeLoopEx(tail(forms), (pos + 8n), vbase, lbls, codeP, cons(xaPkU32(tail(ws)), cons(xaPkU32(head(ws)), acc)));
       }
       default:
       {
         const w = xaBeA64InstWord(form, (vbase + pos), lbls);
-        return xaBeA64EncodeLoop(tail(forms), (pos + 4n), vbase, lbls, cons(xaPkU32(w), acc));
+        return xaBeA64EncodeLoopEx(tail(forms), (pos + 4n), vbase, lbls, codeP, cons(xaPkU32(w), acc));
       }
     }
   }
+}
+
+/** Pass-2 code encoder converting laid-out code forms into packed little-endian byte chunks. */
+export function xaBeA64EncodeLoop(forms: unknown, pos: unknown, vbase: unknown, lbls: unknown, acc: unknown): unknown {
+  return xaBeA64EncodeLoopEx(forms, pos, vbase, lbls, true, acc);
 }
 
 /** Emit the 64-byte ELF64 executable header for Linux AArch64 (`e_machine = EM_AARCH64 = 183`). */
@@ -3300,12 +3421,12 @@ export function xaBeA64DataSegLayout(codeEnd: bigint, vbase: bigint): unknown {
 
 /**
  * Two-segment static Linux AArch64 ELF64 writer:
- * Segment 0 (RX): ELF header + 2 Phdrs (176B) + code-forms
+ * Segment 0 (RX): ELF header + 2 Phdrs (176B) + 16B zero pad (32B aligned, 0x4000c0) + code-forms
  * Segment 1 (RW): data-forms + bss, unpadded in the file and 64 KiB page-congruent in memory
  */
 export function xaBeA64EmitElf(codeForms: unknown, dataForms: unknown, bssSize: unknown): unknown {
   const vbase = 4194304n;
-  const codeOff = 176n;
+  const codeOff = xaElfCodeOff();
   const cinfo = xaBeA64LayoutCodeFixpoint(codeForms, codeOff, vbase);
   const codeEnd = nth(0n, cinfo);
   const tbl1 = nth(1n, cinfo);
@@ -3324,10 +3445,11 @@ export function xaBeA64EmitElf(codeForms: unknown, dataForms: unknown, bssSize: 
   const r0 = xaBeA64PushEhdr(entry, 2n, null);
   const r1 = xaBeA64PushPhdr(5n, 0n, vbase, codeEnd, codeEnd, 65536n, r0);
   const r2 = xaBeA64PushPhdr(6n, dataOff, dataVaddr, dataSz, dmemsz, 65536n, r1);
-  const r3 = xaBeA64EncodeLoop(wcode, codeOff, vbase, tbl3, r2);
+  const r2p = xaPushZerosRaw(xaElfHdrPad(codeOff, 176n), r2);
+  const r3 = xaBeA64EncodeLoop(wcode, codeOff, vbase, tbl3, r2p);
   const gap = (dataOff - codeEnd);
   const r4 = xaPushZerosRaw(gap, r3);
-  const r5 = xaBeA64EncodeLoop(dataForms, 0n, dataVaddr, tbl3, r4);
+  const r5 = xaBeA64EncodeLoopEx(dataForms, 0n, dataVaddr, tbl3, null, r4);
   const totBytes = (dataOff + dataSz);
   return cons(totBytes, reverse(r5));
 }
@@ -3505,9 +3627,14 @@ function xaBeA64ObjEncodeCodeLoop(forms: unknown, pos: unknown, oenv: unknown, b
         }
         case sym("align8"):
         case sym("align16"):
+        case sym("align32"):
         {
-          const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align16")) ? 16n : 8n));
-          return xaBeA64ObjEncodeCodeLoop(tail(forms), al_wrap((pos + pad)), oenv, xaPushZerosRaw(pad, bytesAcc), trelsAcc, extSt);
+          const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
+          return xaBeA64ObjEncodeCodeLoop(tail(forms), al_wrap((pos + pad)), oenv, (
+            (al_eq(op, sym("align32")) && ((pad & 3n) === 0n))
+              ? xaBeA64PushNopsEnc((pad >> 2n), bytesAcc)
+              : xaPushZerosRaw(pad, bytesAcc)
+          ), trelsAcc, extSt);
         }
         case sym("zeros"):
         {
@@ -3642,8 +3769,9 @@ export function xaBeA64ObjEncodeData(forms: unknown, pos: unknown, textLbls: unk
       }
       case sym("align8"):
       case sym("align16"):
+      case sym("align32"):
       {
-        const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align16")) ? 16n : 8n));
+        const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
         return xaBeA64ObjEncodeData(tail(forms), al_wrap((pos + pad)), textLbls, dataLbls, bssLbls, extSet, xaPushZerosRaw(pad, bytesAcc), drelsAcc);
       }
       case sym("zeros"):

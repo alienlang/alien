@@ -1,9 +1,9 @@
-// [Alien pure view (rust) | 130 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 131 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -531,12 +531,25 @@ pub fn xa_obj_wasm_enc_code(fs: Val, acc: Val) -> Val {
     }
 }
 
-/// Encode the function-name subsection entries (index, name).
+/// Encode the function-name subsection entries (index, name); a nil name leaves that function unnamed.
 pub fn xa_obj_wasm_enc_fnames(ns: Val, i: Val, acc: Val) -> Val {
     if ns.is_none() {
         acc
+    } else if head(ns).is_none() {
+        xa_obj_wasm_enc_fnames(tail(ns), al_wrap((i + 1)), acc)
     } else {
         xa_obj_wasm_enc_fnames(tail(ns), al_wrap((i + 1)), xa_obj_wasm_name(head(ns), xa_obj_wasm_uleb(i, acc)))
+    }
+}
+
+/// Number of non-nil names in ns.
+pub fn xa_obj_wasm_named_count(ns: Val, n: Val) -> Val {
+    if ns.is_none() {
+        n
+    } else if head(ns).is_none() {
+        xa_obj_wasm_named_count(tail(ns), n)
+    } else {
+        xa_obj_wasm_named_count(tail(ns), al_wrap((n + 1)))
     }
 }
 
@@ -590,7 +603,7 @@ pub fn xa_obj_wasm_emit(spec: Val) -> Val {
         a11
     } else {
         {
-            let sub = xa_obj_wasm_enc_fnames(names, 0, xa_obj_wasm_uleb(xa_obj_wasm_len(names), None));
+            let sub = xa_obj_wasm_enc_fnames(names, 0, xa_obj_wasm_uleb(xa_obj_wasm_named_count(names, 0), None));
             let sub1 = xa_obj_wasm_bs(reverse(sub), xa_obj_wasm_uleb(xa_obj_wasm_len(sub), vec![1]));
             let content = xa_obj_wasm_name("name", None);
             xa_obj_wasm_section(0, xa_obj_wasm_bs(reverse(sub1), content), true, a11)

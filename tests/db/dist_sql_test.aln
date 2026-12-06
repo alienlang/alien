@@ -176,11 +176,15 @@
          (f (check "DISTINCT + ORDER BY merges and dedupes across shards"
                    (equal (rows cl "SELECT DISTINCT region FROM accounts ORDER BY region DESC")
                           (list (list (dbt/DbText "west")) (list (dbt/DbText "south")) (list (dbt/DbText "north")) (list (dbt/DbText "east"))))))
-         (g (check "cross-shard subqueries and joins are refused instead of answered per shard"
+         (g (check "cross-shard subqueries are refused instead of answered per shard"
                    (and (not (ok-p (ds/dist-sql-run cl "SELECT COUNT(*) FROM accounts WHERE id IN (SELECT src FROM events)")))
-                        (not (ok-p (ds/dist-sql-run cl "SELECT a.id FROM accounts a JOIN events e ON a.id = e.src WHERE a.id = 10")))
-                        (not (ok-p (ds/dist-sql-run cl "DELETE FROM events WHERE src IN (SELECT id FROM accounts)")))))))
-    (and a b b2 c d e f g)))
+                        (not (ok-p (ds/dist-sql-run cl "DELETE FROM events WHERE src IN (SELECT id FROM accounts)"))))))
+         (h (check "broadcast equijoin returns both matching rows from remote shards"
+                   (and (ok-p (ds/dist-sql-run cl "INSERT INTO events VALUES (5010,10,'a'),(9010,10,'b')"))
+                        (equal (rows cl "SELECT a.id,e.id FROM accounts a JOIN events e ON a.id = e.src WHERE a.id = 10 ORDER BY e.id")
+                               (list (list (dbt/DbInt 10) (dbt/DbInt 5010)) (list (dbt/DbInt 10) (dbt/DbInt 9010))))
+                        (ok-p (ds/dist-sql-run cl "DELETE FROM events WHERE id IN (5010,9010)"))))))
+    (and a b b2 c d e f g h)))
 
 ;; Error text of a one-shot statement ("" on success).
 (def- err-of ((cl ds/DistSqlCluster) (q str)) -> str (!actors !io)

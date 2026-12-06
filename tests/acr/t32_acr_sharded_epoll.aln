@@ -12,11 +12,10 @@
 (import acr_supervisor :as sup)
 
 ;; Simple echo server handler for connection pool testing.
-(def- echo-handler ((req (map sym str))) -> (map sym str) !io
-  (let ((body (if (has req ':body) (get req ':body) "")))
-    (http/acr-http-response 200
-      (map "content-type" "text/plain" "connection" "keep-alive")
-      (cat "echo:" body))))
+(def- echo-handler ((req http/HttpReq)) -> http/HttpHandlerOut !io
+  (http/acr-http-response 200
+    (map "content-type" "text/plain" "connection" "keep-alive")
+    (cat "echo:" (get req ':body))))
 
 ;; TCP echo actor: reads one message, echoes it back, closes.
 (def- tcp-echo-actor ((lfd i64)) -> sym (!io !actors)
@@ -252,7 +251,7 @@
     (framing-case "HTTP/1.1 304 Not Modified\r\n\r\n" "forbidden" 0)))
 
 ;; Each slow request announces entry so the test measures fast requests during real pending I/O.
-(def- slow-handler ((parent (pid sym)) (req (map sym str))) -> (map sym str) (!io !actors)
+(def- slow-handler ((parent (pid sym)) (req http/HttpReq)) -> http/HttpHandlerOut (!io !actors)
   (if (equal (get req ':path) "/slow")
     (progn (send parent 'entered) (recv-timeout 1500)) nil)
   (http/acr-http-response 200 (map) "parallel"))

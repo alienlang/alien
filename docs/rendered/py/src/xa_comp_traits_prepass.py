@@ -266,7 +266,8 @@ def xa_scan_pre_ho_loop(stk, best):
                 elif (al_equal(hn, "funcall") or
                     al_equal(hn, "pfold") or
                     al_equal(hn, "pmap") or
-                    al_equal(hn, "pmap-vec")):
+                    al_equal(hn, "pmap-vec") or
+                    al_equal(hn, "map-fold")):
                     return xa_scan_pre_ho_loop(xa_scan_pre_push_lex(args, lex, rem), (2 if (best < 2) else best))
                 elif (not (xa_sb_has_p(str(hd), lex) is None)):
                     return xa_scan_pre_ho_loop(xa_scan_pre_push_lex(args, lex, rem), (2 if (best < 2) else best))
@@ -535,18 +536,48 @@ def xa_scan_pre_metas(forms, mod00):
     mod0 = (xa_scan_pre_mark_gen(mod) if al_truthy(strict_p) else mod)
     return xa_scan_pre_metas_loop(forms, mod0, None, 0, strict_p)
 
-# Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 (`no-tc` and `pend` included).
+# Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..10 (`mt-opts`, `acr-preempt`).
 def xa_cflags_drop_strict(cf):
-    return [
-        xa_nth_safe(0, cf),
-        xa_nth_safe(1, cf),
-        xa_nth_safe(2, cf),
-        xa_nth_safe(3, cf),
-        xa_nth_safe(4, cf),
-        xa_nth_safe(5, cf),
-        xa_nth_safe(6, cf),
-        xa_nth_safe(7, cf)
-    ]
+    mt = xa_nth_safe(9, cf)
+    acr = xa_nth_safe(10, cf)
+    if (not (acr is None)):
+        return [
+            xa_nth_safe(0, cf),
+            xa_nth_safe(1, cf),
+            xa_nth_safe(2, cf),
+            xa_nth_safe(3, cf),
+            xa_nth_safe(4, cf),
+            xa_nth_safe(5, cf),
+            xa_nth_safe(6, cf),
+            xa_nth_safe(7, cf),
+            None,
+            mt,
+            acr
+        ]
+    elif (not (mt is None)):
+        return [
+            xa_nth_safe(0, cf),
+            xa_nth_safe(1, cf),
+            xa_nth_safe(2, cf),
+            xa_nth_safe(3, cf),
+            xa_nth_safe(4, cf),
+            xa_nth_safe(5, cf),
+            xa_nth_safe(6, cf),
+            xa_nth_safe(7, cf),
+            None,
+            mt
+        ]
+    else:
+        return [
+            xa_nth_safe(0, cf),
+            xa_nth_safe(1, cf),
+            xa_nth_safe(2, cf),
+            xa_nth_safe(3, cf),
+            xa_nth_safe(4, cf),
+            xa_nth_safe(5, cf),
+            xa_nth_safe(6, cf),
+            xa_nth_safe(7, cf)
+        ]
 
 # Full compiler scan entry point running pure/module/seeded-macro expansion before collecting functions and metadata.
 def xa_scan_top_loop_if(forms, mod, ifm):

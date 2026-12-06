@@ -341,7 +341,7 @@
              (res/Err (dbt/DbErrConstraint "non-finite float rejected on row write")))
             ((and chk-u60 (not (and (fx>= ntx 0) (fx<= ntx 1152921504606846975) (fx>= nlsn 0) (fx<= nlsn 1152921504606846975))))
              (res/Err (dbt/DbErrRange "tx_id or lsn u60 exhausted")))
-            ((and (fx> max-r 0) (not had-old) (fx>= (total-rows-loop tables (map-keys tables) 0) max-r))
+            ((and (fx> max-r 0) (not had-old) (fx>= (total-rows-map tables) max-r))
              (res/Err (dbt/DbErrMemLimit "engine exceeded max_mem_rows")))
             ((and had-old (idx-cols-same-p (tabledata-idx-cols td) (dbt/dbrow-vals old-row) vs))
              (res/Ok (snap-put-hot snap tables td tid pk row ntx nlsn)))
@@ -681,15 +681,14 @@
            ((res/Err e) (res/Err e))
            ((res/Ok s2) (apply-ops-loop s2 (cdr ops))))))))
 
-  ;; Count total rows across all tables in snap for soft memory budget checks.
-  (def- total-rows-loop ((tables (map i64 TableData)) (tids (list i64)) (acc i64)) -> i64
-    (if (null tids)
-      acc
-      (total-rows-loop tables (cdr tids) (fx+ acc (len (tabledata-rows (get tables (car tids))))))))
+  ;; Count total rows across all tables in tables via unordered map-fold.
+  (def- total-rows-map ((tables (map i64 TableData))) -> i64
+    (map-fold (lambda ((acc i64) (_tid i64) (td TableData)) -> i64 (fx+ acc (len (tabledata-rows td))))
+              0 tables))
 
-  ;; Count total rows across all tables in a snap (wraps internal total-rows-loop).
+  ;; Count total rows across all tables in a snap.
   (def total-snap-rows ((snap DbSnap)) -> i64
-    (total-rows-loop (dbsnap-tables snap) (map-keys (dbsnap-tables snap)) 0))
+    (total-rows-map (dbsnap-tables snap)))
 
   ;; True when a single-op overwrite did not increase row count, skipping full-table scan.
   (def single-overwrite-p ((old-snap DbSnap) (new-snap DbSnap) (ops (list TxnOp))) -> bool
@@ -718,7 +717,7 @@
         ((not (dbt/db-u60-valid-p new-lsn)) (res/Err (dbt/DbErrRange "lsn u60 exhausted")))
         ((and (fx> max-r 0)
               (not (single-overwrite-p old-snap new-snap-body ops-ordered))
-              (fx> (total-rows-loop (dbsnap-tables new-snap-body) (map-keys (dbsnap-tables new-snap-body)) 0) max-r))
+              (fx> (total-rows-map (dbsnap-tables new-snap-body)) max-r))
          (res/Err (dbt/DbErrMemLimit "engine exceeded max_mem_rows")))
         (t
          (let* ((pub-snap (make-dbsnap (dbsnap-db-uuid old-snap) new-tx new-lsn
@@ -872,13 +871,6 @@
                                (dbengine-fenced eng) (dbengine-max-mem-rows eng))))
       (db-prune-history eng1)))
 
-  ;; Compute the minimum snap_tx pinned by any live lease, or current snap tx_id when none exist.
-  (def- min-lease-tx-loop ((leases (map i64 SnapLease)) (lids (list i64)) (cur-min i64)) -> i64
-    (if (null lids)
-      cur-min
-      (let ((stx (snaplease-snap-tx (get leases (car lids)))))
-        (min-lease-tx-loop leases (cdr lids) (if (fx< stx cur-min) stx cur-min)))))
-
   ;; Retain only conflict history entries strictly newer than min-tx.
   (def- keep-hist-above ((hist (list CommitHistEntry)) (min-tx i64) (acc (list CommitHistEntry)))
       -> (list CommitHistEntry)
@@ -893,26 +885,20 @@
   (def db-prune-history ((eng DbEngine)) -> DbEngine
     (let* ((leases (dbengine-leases eng))
            (cur-tx (dbsnap-tx-id (dbengine-snap eng)))
-           (watermark (min-lease-tx-loop leases (map-keys leases) cur-tx))
+           (watermark (map-fold (lambda ((acc i64) (_id i64) (ls SnapLease)) -> i64
+                                  (let ((stx (snaplease-snap-tx ls))) (if (fx< stx acc) stx acc)))
+                                cur-tx leases))
            (new-min (if (fx> watermark (dbengine-min-retained-tx eng)) watermark (dbengine-min-retained-tx eng)))
            (hist1 (keep-hist-above (dbengine-history eng) new-min nil)))
       (make-dbengine (dbengine-snap eng) hist1 new-min leases (dbengine-next-lease-id eng)
                      (dbengine-fenced eng) (dbengine-max-mem-rows eng))))
 
-  ;; Remove all leases whose deadline-ms < now-ms.
-  (def- sweep-expired-leases ((leases (map i64 SnapLease)) (lids (list i64)) (now-ms i64))
-      -> (map i64 SnapLease)
-    (if (null lids)
-      leases
-      (let* ((id (car lids))
-             (ls (get leases id)))
-        (sweep-expired-leases (if (fx< (snaplease-deadline-ms ls) now-ms) (del leases id) leases)
-                              (cdr lids) now-ms))))
-
   ;; Evict expired SI leases as of now-ms and prune now-unpinned conflict history.
   (def db-prune-expired ((eng DbEngine) (now-ms i64)) -> DbEngine
     (let* ((ls0 (dbengine-leases eng))
-           (ls1 (sweep-expired-leases ls0 (map-keys ls0) now-ms)))
+           (ls1 (map-fold (lambda ((acc (map i64 SnapLease)) (id i64) (ls SnapLease)) -> (map i64 SnapLease)
+                            (if (fx< (snaplease-deadline-ms ls) now-ms) (del acc id) acc))
+                          ls0 ls0)))
       (db-prune-history (make-dbengine (dbengine-snap eng) (dbengine-history eng) (dbengine-min-retained-tx eng)
                                        ls1 (dbengine-next-lease-id eng) (dbengine-fenced eng)
                                        (dbengine-max-mem-rows eng))))))

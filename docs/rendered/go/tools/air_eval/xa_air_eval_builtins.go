@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 85 fns, 0 structs | 34 effectful]
+// [Alien pure view (go) | 88 fns, 0 structs | 39 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -715,6 +715,8 @@ func xaireBuiltinRtAlias(bname string) *string {
 		return "rt_b_map_from_pairs"
 	case "map-merge":
 		return "rt_b_map_merge"
+	case "map-fold":
+		return "rt_b_map_fold"
 	case "str":
 		return "rt_b_str"
 	case "format-sexp":
@@ -1025,6 +1027,7 @@ func xaireRestoreTrySt(tf XaaeAnyList, outerCstk XaaeAnyList, nastk XaaeArenaSta
 }
 
 // Unwinds arenas to a specific `'try-frame`'s saved depth and delivers `#(err msg)` to its continuation.
+// !caps: (!io !try)
 func xaireUnwindTrapFrame(trapRes XaaeAnyList, tf XaaeAnyList, outerCstk XaaeAnyList, st XaaeState) any {
 	ua := xaireUnwindArenasTo(xaireStAstk(st), nth(11, tf), xaireStDgen(st))
 	nastk := alHead(ua)
@@ -1035,6 +1038,7 @@ func xaireUnwindTrapFrame(trapRes XaaeAnyList, tf XaaeAnyList, outerCstk XaaeAny
 }
 
 // Catches non-fuel `'trap` outcomes into the nearest enclosing `'try-frame`; passes through `'done`, `'fact-fail`, `"fuel"`, and uncaught traps.
+// !caps: (!io !try)
 func xaireUnwindTrap(res XaaeAnyList, st XaaeState) (any, any) {
 	if (pairp(res) && alEq(alHead(res), alSym("trap")) && (!(alEqual(nth(1, res), "fuel")))) {
 		tf, outerCstk := xaireFindTryFrame(xaireStCstk(st))
@@ -1050,6 +1054,7 @@ func xaireUnwindTrap(res XaaeAnyList, st XaaeState) (any, any) {
 
 // Delivers runtime/builtin return values to the current call's destinations, or directly
 // to the caller frame (popping stale catches and unwinding `'try-frame` boundaries) on tail calls.
+// !caps: (!io !try)
 func xaireReturnRvals(rvals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeState) (any, any) {
 	fn := xaireStFn(st)
 	blk := xaireStBlk(st)
@@ -1095,6 +1100,15 @@ func xaireReturnRvals(rvals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeS
 					v0 := func() any { if pairp(rvals1) { return alHead(rvals1) }; return nil }()
 					okVec := xaireWrapArena([]any{alSym("ok"), v0}, nastk)
 					return xaireReturnRvals([]any{okVec}, nth(7, fr), nth(9, fr), stOut)
+				}
+			} else if alEq(alHead(fr), alSym("fold-frame")) {
+				stOut := xaireRestoreTrySt(fr, alTail(cstk), xaireStAstk(st), dgen, st)
+				accV := func() any { if pairp(rvals1) { return alHead(rvals1) }; return nil }()
+				remEs := nth(13, fr)
+				if (remEs == nil) {
+					return xaireReturnRvals([]any{accV}, nth(7, fr), nth(9, fr), stOut)
+				} else {
+					return xaireStepMapFold(nth(12, fr), accV, remEs, nth(7, fr), nth(9, fr), stOut)
 				}
 			} else if (okrg == nil) {
 				return xaireUnwindTrap(rvals1, st)
@@ -1214,7 +1228,7 @@ func xaireRawStructSet(addr any, hk int64, idxV any, repV any, opname string, st
 
 // Executes rt_b_vec_set / rt_fbip_vec_set / rt_b_put with virtual-heap state updates for raw-struct hrefs,
 // delegating all other receivers to xaire-call-rt.
-// !caps: !try
+// !caps: (!io !try)
 func xaireExecVecSetOrPut(rname string, vals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeState) (any, any) {
 	if (xaireListLen(vals) == 3) {
 		okd, dv := xaireDerefLiveHref(nth(0, vals), xaireStDgen(st), xaireStAgen(st))
@@ -1259,7 +1273,7 @@ func xaireExecVecSetOrPut(rname string, vals XaaeAnyList, dsts XaaeAnyList, isTa
 }
 
 // Executes `rt_b_write_stdout` / `__xa_b_write-stdout`, emitting raw bytes to stdout (or capturing into TC slot -3 in self-tests) and returning `t`.
-// !caps: !io
+// !caps: (!io !try)
 func xaireExecWriteStdout(vals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeState) (any, any) {
 	if (!(xaireListLen(vals) == 1)) {
 		return nil, []any{alSym("trap"), "arity", "rt_b_write_stdout expects 1 arg"}
@@ -1349,6 +1363,102 @@ func xaireExecXaTry(vals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeStat
 				return true, res
 			} else {
 				return xaireUnwindTrap(res, stTry)
+			}
+		}
+	}
+}
+
+// Unboxes `(orig-key . val)` entry pairs from a host map for `rt_b_map_fold`.
+// local
+func xaireMapFoldOrigPairs(es XaaePairList[any, any], acc XaaePairList[any, any]) XaaePairList[any, any] {
+	if (es == nil) {
+		return reverse(acc)
+	} else {
+		e := alHead(es)
+		return xaireMapFoldOrigPairs(
+			alTail(es),
+			alCons(alCons(xaireMkvKey(alHead(e), alTail(e)), xaireMkvVal(alTail(e))), acc),
+		)
+	}
+}
+
+// Pushes a `'fold-frame` continuation for remaining entries and invokes `(fn acc k v)` on the head entry.
+// local
+// !caps: (!io !try)
+func xaireStepMapFold(cloV any, accV any, entries XaaePairList[any, any], dsts XaaeAnyList, isTail bool, st XaaeState) any {
+	e := alHead(entries)
+	nfid := xaireStNfid(st)
+	astk := xaireStAstk(st)
+	ff := []any{
+		alSym("fold-frame"),
+		xaireStFn(st),
+		xaireStBlk(st),
+		xaireStPc(st),
+		xaireStEnv(st),
+		xaireStCfid(st),
+		xaireStCurClo(st),
+		dsts,
+		nil,
+		isTail,
+		xaireStKstk(st),
+		xaireListLen(astk),
+		cloV,
+		alTail(entries),
+	}
+	stFold := []any{
+		xaireStFn(st),
+		xaireStBlk(st),
+		xaireStPc(st),
+		xaireStEnv(st),
+		alCons(ff, xaireStCstk(st)),
+		xaireStKstk(st),
+		astk,
+		xaireStNgen(st),
+		xaireStDgen(st),
+		xaireStAgen(st),
+		xaireStMem(st),
+		xaireStHp(st),
+		xaireStTc(st),
+		xaireStFuel(st),
+		xaireStCyc(st),
+		xaireStData(st),
+		xaireStFmap(st),
+		xaireStChkf(st),
+		(nfid + 1),
+		nfid,
+		xaireStAsize(st),
+		xaireStCurClo(st),
+	}
+	return xaireExecCloCall(cloV, []any{accV, alHead(e), alTail(e)}, nil, true, stFold)
+}
+
+// Executes `rt_b_map_fold` / `__xa_b_map-fold`: validates closure and map before folding entries via `'fold-frame`.
+// !caps: (!io !try)
+func xaireExecMapFold(vals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeState) (any, any) {
+	if (!(xaireListLen(vals) == 3)) {
+		return nil, []any{alSym("trap"), "arity", "rt_b_map_fold expects 3 args"}
+	} else {
+		cloV := nth(0, vals)
+		initV := nth(1, vals)
+		mapV := nth(2, vals)
+		okc, dc := xaireDeref(cloV, xaireStDgen(st))
+		if (okc == nil) {
+			return nil, dc
+		} else if (!(alTruthy(xaireTagHeadP(dc, alSym("xaire-clo"))))) {
+			return nil, []any{alSym("trap"), "type", "Expected function"}
+		} else {
+			okm, dm := xaireDerefMem(mapV, xaireStDgen(st), xaireStMem(st))
+			if (okm == nil) {
+				return nil, dm
+			} else if (!mapp(dm)) {
+				return nil, []any{alSym("trap"), "type", "Expected map\n"}
+			} else {
+				entries := xaireMapFoldOrigPairs(xaireMapEntries(dm), nil)
+				if (entries == nil) {
+					return xaireReturnRvals([]any{initV}, dsts, isTail, st)
+				} else {
+					return xaireStepMapFold(cloV, initV, entries, dsts, isTail, st)
+				}
 			}
 		}
 	}
@@ -1485,6 +1595,8 @@ func xaireExecCloCall(cloV any, callArgs XaaeAnyList, dsts XaaeAnyList, isTail b
 				return xaireExecWriteStdout(bargs, dsts, isTail, st)
 			} else if alEqual(cname, "xa-try") {
 				return xaireExecXaTry(bargs, dsts, isTail, st)
+			} else if alEqual(cname, "map-fold") {
+				return xaireExecMapFold(bargs, dsts, isTail, st)
 			} else if alEqual(cname, "force") {
 				return xaireExecForce(bargs, dsts, isTail, st)
 			} else if alEqual(cname, "vec-set") {
@@ -2809,6 +2921,8 @@ func xaireExecHCalls(inst XaaeAnyList, st XaaeState) any {
 						return xaireExecWriteStdout(vals, dsts, nil, st)
 					} else if alEqual(rname, "rt_b_xa_try") {
 						return xaireExecXaTry(vals, dsts, nil, st)
+					} else if alEqual(rname, "rt_b_map_fold") {
+						return xaireExecMapFold(vals, dsts, nil, st)
 					} else if alEqual(rname, "rt_b_force") {
 						return xaireExecForce(vals, dsts, nil, st)
 					} else if (alEqual(rname, "rt_b_vec_set") ||
@@ -3243,7 +3357,7 @@ func xaireExecLConv(inst XaaeAnyList, st XaaeState) any {
 						}
 					}
 				}
-			case alSym("l.fadd"), alSym("l.fsub"), alSym("l.fmul"), alSym("l.fdiv"), alSym("l.fsqrt"), alSym("l.fma"), alSym("l.fmsub"), alSym("l.cvt.i64.f64"), alSym("l.cvt.f64.i64"), alSym("l.cvt.f32.f64"), alSym("l.cvt.f64.f32"):
+			case alSym("l.fadd"), alSym("l.fsub"), alSym("l.fmul"), alSym("l.fdiv"), alSym("l.fsqrt"), alSym("l.fma"), alSym("l.fmsub"), alSym("l.fmin"), alSym("l.fmax"), alSym("l.cvt.i64.f64"), alSym("l.cvt.f64.i64"), alSym("l.cvt.f32.f64"), alSym("l.cvt.f64.f32"):
 				d0ty := func() any { if pairp(dsts) { return nth(1, alHead(dsts)) }; return "f64" }()
 				ok, vals := xaireEvalOps(args, env, mdata, vt)
 				if (ok == nil) {
@@ -3678,7 +3792,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 		return xaireExecHCalls(inst, st)
 	case alSym("l.add"), alSym("l.sub"), alSym("l.mul"), alSym("l.and"), alSym("l.or"), alSym("l.xor"), alSym("l.shl"), alSym("l.shr"), alSym("l.sar"), alSym("l.sdiv"), alSym("l.udiv"), alSym("l.srem"), alSym("l.urem"), alSym("l.mulh"), alSym("l.umulh"), alSym("l.rotr32"), alSym("l.add.ovf"), alSym("l.sub.ovf"), alSym("l.mul.ovf"), alSym("l.add.c"), alSym("l.sub.c"), alSym("l.not"), alSym("l.neg"), alSym("l.popcnt"), alSym("l.clz"), alSym("l.ctz"), alSym("l.bswap"), alSym("l.eq"), alSym("l.ne"), alSym("l.lt"), alSym("l.le"), alSym("l.gt"), alSym("l.ge"), alSym("l.ult"), alSym("l.ule"), alSym("l.ugt"), alSym("l.uge"), alSym("l.select"), alSym("l.zext"), alSym("l.sext"), alSym("l.trunc"):
 		return xaireExecLInt(inst, st)
-	case alSym("l.bitcast"), alSym("l.val.bits"), alSym("l.fix.word"), alSym("l.fadd"), alSym("l.fsub"), alSym("l.fmul"), alSym("l.fdiv"), alSym("l.fsqrt"), alSym("l.fma"), alSym("l.fmsub"), alSym("l.cvt.i64.f64"), alSym("l.cvt.f64.i64"), alSym("l.cvt.f32.f64"), alSym("l.cvt.f64.f32"):
+	case alSym("l.bitcast"), alSym("l.val.bits"), alSym("l.fix.word"), alSym("l.fadd"), alSym("l.fsub"), alSym("l.fmul"), alSym("l.fdiv"), alSym("l.fsqrt"), alSym("l.fma"), alSym("l.fmsub"), alSym("l.fmin"), alSym("l.fmax"), alSym("l.cvt.i64.f64"), alSym("l.cvt.f64.i64"), alSym("l.cvt.f32.f64"), alSym("l.cvt.f64.f32"):
 		return xaireExecLConv(inst, st)
 	case alSym("l.fcmp"), alSym("l.cycles"), alSym("l.clo.self"), alSym("l.cpu.has"), alSym("l.ptr.to.i64"), alSym("l.i64.to.ptr"), alSym("l.ptr.add"), alSym("l.val.from.i64"):
 		return xaireExecLWord(inst, st)
@@ -3803,7 +3917,7 @@ func xaireTermRet(term XaaeAnyList, st XaaeState) any {
 				} else {
 					fr := alHead(cstk)
 					rgs := nth(8, fr)
-					if alEq(alHead(fr), alSym("try-frame")) {
+					if (alEq(alHead(fr), alSym("try-frame")) || alEq(alHead(fr), alSym("fold-frame"))) {
 						return xaireReturnRvals(rvals, nil, true, st)
 					} else {
 						okrg, rvals1 := xaireApplyFrameRgs(rgs, rvals, dgen, mem)
@@ -3924,6 +4038,8 @@ func xaireTermTailcallRt(term XaaeAnyList, st XaaeState) any {
 						return xaireExecWriteStdout(vals, nil, true, st1)
 					} else if alEqual(rname, "rt_b_xa_try") {
 						return xaireExecXaTry(vals, nil, true, st1)
+					} else if alEqual(rname, "rt_b_map_fold") {
+						return xaireExecMapFold(vals, nil, true, st1)
 					} else if alEqual(rname, "rt_b_force") {
 						return xaireExecForce(vals, nil, true, st1)
 					} else if (alEqual(rname, "rt_b_vec_set") ||

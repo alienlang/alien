@@ -3,7 +3,7 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -2373,14 +2373,20 @@ pub fn xa_air_v_typing_cmp_op_p(opstr: Val) -> bool {
                                                                             (
                                                                                 (opstr == "l.fmsub") ||
                                                                                 (
-                                                                                    (opstr == "l.cvt.i64.f64") ||
+                                                                                    (opstr == "l.fmin") ||
                                                                                     (
-                                                                                        (opstr == "l.cvt.f64.i64") ||
+                                                                                        (opstr == "l.fmax") ||
                                                                                         (
-                                                                                            (opstr == "l.cvt.f32.f64") ||
+                                                                                            (opstr == "l.cvt.i64.f64") ||
                                                                                             (
-                                                                                                (opstr == "l.cvt.f64.f32") ||
-                                                                                                ((opstr == "l.cas") || ((opstr == "l.xchg") || (opstr == "l.xadd")))
+                                                                                                (opstr == "l.cvt.f64.i64") ||
+                                                                                                (
+                                                                                                    (opstr == "l.cvt.f32.f64") ||
+                                                                                                    (
+                                                                                                        (opstr == "l.cvt.f64.f32") ||
+                                                                                                        ((opstr == "l.cas") || ((opstr == "l.xchg") || (opstr == "l.xadd")))
+                                                                                                    )
+                                                                                                )
                                                                                             )
                                                                                         )
                                                                                     )
@@ -2490,6 +2496,13 @@ pub fn xa_air_v_check_inst_typing_cmp(inst: Val, valtbl: Val, blocks: Val, data_
             xa_air_v_push_err(errs, fn_name, blk_name, src, concat(opstr, " must produce 1 float dst"))
         };
         xa_air_v_check_all_args_type(args, d0ty, valtbl, fn_name, blk_name, src, opstr, e1)
+    } else if ((opstr == "l.fmin") || (opstr == "l.fmax")) {
+        let e1 = if ((ndsts == 1) && al_truthy(&(xa_air_v_type_is_p(d0ty, "f64")))) {
+            errs
+        } else {
+            xa_air_v_push_err(errs, fn_name, blk_name, src, concat(opstr, " must produce 1 f64 dst"))
+        };
+        xa_air_v_check_all_args_type(args, "f64", valtbl, fn_name, blk_name, src, opstr, e1)
     } else if (opstr == "l.cvt.i64.f64") {
         let e1 = if ((ndsts == 1) && al_truthy(&(xa_air_v_type_is_p(d0ty, "i64")))) {
             errs
@@ -2932,14 +2945,23 @@ pub fn xa_air_v_typing_vec_a_op_p(opstr: Val) -> bool {
             (
                 (opstr == "v.add") ||
                 (
-                    (opstr == "v.mul") ||
+                    (opstr == "v.sub") ||
                     (
-                        (opstr == "v.fma") ||
+                        (opstr == "v.mul") ||
                         (
-                            (opstr == "v.cmpeq") ||
+                            (opstr == "v.fma") ||
                             (
-                                (opstr == "v.cmpgt") ||
-                                ((opstr == "v.or") || ((opstr == "v.broadcast") || (opstr == "v.widen")))
+                                (opstr == "v.cmpeq") ||
+                                (
+                                    (opstr == "v.cmpgt") ||
+                                    (
+                                        (opstr == "v.or") ||
+                                        (
+                                            (opstr == "v.and") ||
+                                            ((opstr == "v.xor") || ((opstr == "v.broadcast") || (opstr == "v.widen")))
+                                        )
+                                    )
+                                )
                             )
                         )
                     )
@@ -3018,11 +3040,14 @@ pub fn xa_air_v_check_inst_typing_vec_a(inst: Val, valtbl: Val, blocks: Val, dat
             xa_air_v_push_err(e3, fn_name, blk_name, src, "v.store value must be vec matching imm-type")
         }
     } else if ((opstr == "v.add") ||
+        (opstr == "v.sub") ||
         (opstr == "v.mul") ||
         (opstr == "v.fma") ||
         (opstr == "v.cmpeq") ||
         (opstr == "v.cmpgt") ||
-        (opstr == "v.or")) {
+        (opstr == "v.or") ||
+        (opstr == "v.and") ||
+        (opstr == "v.xor")) {
         let e1 = if ((ndsts == 1) && al_truthy(&(xa_air_v_vec_type_p(d0ty)))) {
             errs
         } else {

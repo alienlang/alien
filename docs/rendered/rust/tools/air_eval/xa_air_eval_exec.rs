@@ -1,9 +1,9 @@
-// [Alien pure view (rust) | 51 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 52 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -1441,6 +1441,23 @@ pub fn xaire_eval_l_float(op: String, args: XaaeAnyList, d0ty: Val) -> Val {
                 )
             )
         }
+        "l.fmin" | "l.fmax" => {
+            xaire_req_min_arity(
+                2,
+                op,
+                args,
+                xaire_ok_star_(
+                    (a(xaire_req_f64(nth(0, args), op)))(b(xaire_req_f64(nth(1, args), op))),
+                    (true, xaire_mk_f64(
+                        if al_truthy(&(xaire_fcmp((if (op == "l.fmin") { "olt" } else { "ogt" }), a, b))) {
+                            a
+                        } else {
+                            b
+                        }
+                    ))
+                )
+            )
+        }
         "l.fsqrt" => {
             xaire_req_min_arity(
                 1,
@@ -1564,6 +1581,24 @@ pub fn xaire_simd_lane_add(ety: String, a: Val, b: Val) -> Val {
     }
 }
 
+/// Computes single-lane SIMD subtraction with binary32/binary64 float rounding or width-masked integer wrap.
+pub fn xaire_simd_lane_sub(ety: String, a: Val, b: Val) -> Val {
+    if ((ety == "f64") || (ety == "f32")) {
+        let fa = xaire_simd_lane_to_f64(ety, a);
+        let fb = xaire_simd_lane_to_f64(ety, b);
+        xaire_simd_f64_to_lane(ety, {
+            let r = (fa - fb);
+            if (ety == "f32") {
+                xaire_round_f32(r)
+            } else {
+                r
+            }
+        })
+    } else {
+        xaire_int_wrap((a - b), xaire_type_bits(ety))
+    }
+}
+
 /// Computes single-lane SIMD multiplication with binary32/binary64 float rounding or width-masked integer wrap.
 pub fn xaire_simd_lane_mul(ety: String, a: Val, b: Val) -> Val {
     if ((ety == "f64") || (ety == "f32")) {
@@ -1645,25 +1680,26 @@ pub fn xaire_simd_map2(op: String, ety: String, xs: XaaeAnyList, ys: XaaeAnyList
     } else {
         let a = head(xs);
         let b = head(ys);
-        let r = (if (op == "v.add") { xaire_simd_lane_add(ety, a, b) } else { (if (op == "v.mul") { xaire_simd_lane_mul(ety, a, b) } else { (if (op == "v.cmpgt") { xaire_simd_lane_cmpgt(ety, a, b) } else { xaire_simd_lane_cmpeq(ety, a, b) }) }) });
+        let r = (if (op == "v.add") { xaire_simd_lane_add(ety, a, b) } else { (if (op == "v.sub") { xaire_simd_lane_sub(ety, a, b) } else { (if (op == "v.mul") { xaire_simd_lane_mul(ety, a, b) } else { (if (op == "v.cmpgt") { xaire_simd_lane_cmpgt(ety, a, b) } else { xaire_simd_lane_cmpeq(ety, a, b) }) }) }) });
         xaire_simd_map2(op, ety, tail(xs), tail(ys), cons(r, acc))
     }
 }
 
-/// Applies `v.or` lane-wise: integer lanes OR their width-wrapped bits, float lanes OR their raw bit patterns.
-pub fn xaire_simd_or_loop(ety: Val, xs: Val, ys: Val, acc: Val) -> Val {
+/// Applies bitwise `v.or`/`v.and`/`v.xor` lane-wise on integer or raw float bit patterns.
+pub fn xaire_simd_bit_loop(op: Val, ety: Val, xs: Val, ys: Val, acc: Val) -> Val {
     if (xs.is_none() || ys.is_none()) {
         reverse(acc)
     } else {
+        let k = (if (op == "v.and") { 0 } else { (if (op == "v.or") { 1 } else { 2 }) });
         let r = if ((ety == "f64") || (ety == "f32")) {
-            xaire_u64_or(head(xs), head(ys))
+            xaire_u64_binop(head(xs), head(ys), k)
         } else {
             {
                 let w = xaire_type_bits(ety);
-                xaire_int_wrap(xaire_u64_or(xaire_uwrap(head(xs), w), xaire_uwrap(head(ys), w)), w)
+                xaire_int_wrap(xaire_u64_binop(xaire_uwrap(head(xs), w), xaire_uwrap(head(ys), w), k), w)
             }
         };
-        xaire_simd_or_loop(ety, tail(xs), tail(ys), cons(r, acc))
+        xaire_simd_bit_loop(op, ety, tail(xs), tail(ys), cons(r, acc))
     }
 }
 
@@ -2391,7 +2427,7 @@ pub fn xaire_eval_simd(inst: XaaeAnyList, st: XaaeState) -> Val {
                     )
                 }
             }
-            "v.add" | "v.mul" | "v.cmpeq" | "v.cmpgt" | "v.or" => {
+            "v.add" | "v.sub" | "v.mul" | "v.cmpeq" | "v.cmpgt" | "v.or" | "v.and" | "v.xor" => {
                 if (xaire_list_len(args) < 2) {
                     xaire_trap("arity", concat(op, " expects 2 vectors"))
                 } else {
@@ -2407,8 +2443,8 @@ pub fn xaire_eval_simd(inst: XaaeAnyList, st: XaaeState) -> Val {
                                 xaire_trap("type", concat(op, " expects matching xaire-vec operands"))
                             } else {
                                 let ety = nth(1, v0);
-                                let lanes = if (op == "v.or") {
-                                    xaire_simd_or_loop(ety, nth(2, v0), nth(2, v1), None)
+                                let lanes = if ((op == "v.or") || (op == "v.and") || (op == "v.xor")) {
+                                    xaire_simd_bit_loop(op, ety, nth(2, v0), nth(2, v1), None)
                                 } else {
                                     xaire_simd_map2(op, ety, nth(2, v0), nth(2, v1), None)
                                 };

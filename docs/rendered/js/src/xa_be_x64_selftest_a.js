@@ -10461,7 +10461,7 @@ function xaBeX64AirElfCli() {
     [4n, 0n, 231n],
     [53n]
   ];
-  const sst = xaStreamAddIr(xaAppendFast(startIr, fnIr), 4194304n, xaStreamNew(176n, null));
+  const sst = xaStreamAddIr(xaAppendFast(startIr, fnIr), 4194304n, xaStreamNew(xaElfCodeOff(), null));
   const udata = xaAppendFast(reverse(xaCmodXcmdata(cmodOut)), [[50n], [0n, "tc_stub"], [49n, 4096n]]);
   const elf = xaStreamFinishElfOpts(sst, null, udata, 0n, null);
   xaObjWriteFile(outPath, xaChunksToBytes(tail(elf)));

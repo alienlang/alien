@@ -631,6 +631,8 @@ def xae_dispatch_builtin(bname, arg_vals, genv):
         return xae_b_pmap_vec(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("pfold")):
         return xae_b_pfold(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("map-fold")):
+        return xae_b_map_fold(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("force")):
         return xae_b_force(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("strbuf-new")) or al_equal(__xar_case_k, sym("strbuf-len")) or al_equal(__xar_case_k, sym("strbuf-push-byte!")) or al_equal(__xar_case_k, sym("strbuf-push-str!")) or al_equal(__xar_case_k, sym("strbuf-push-slice!")) or al_equal(__xar_case_k, sym("strbuf-push-i64!")) or al_equal(__xar_case_k, sym("strbuf-push-backref!")) or al_equal(__xar_case_k, sym("strbuf-to-str")) or al_equal(__xar_case_k, sym("strbuf-clear!")) or al_equal(__xar_case_k, sym("strbuf-push-u16!")) or al_equal(__xar_case_k, sym("strbuf-push-u32!")) or al_equal(__xar_case_k, sym("strbuf-push-u56!")) or al_equal(__xar_case_k, sym("strbuf-push-u64!")) or al_equal(__xar_case_k, sym("strbuf-push-f64!")) or al_equal(__xar_case_k, sym("strbuf-push-f32!")):
@@ -819,6 +821,7 @@ def xae_make_env_ex(is_child: bool) -> list[Any]:
         sym("slice-eq"),
         sym("map-from-pairs"),
         sym("map-merge"),
+        sym("map-fold"),
         sym("f64-vec-from-list"),
         sym("f64-vec-len"),
         sym("f64-vec-ref"),

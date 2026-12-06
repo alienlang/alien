@@ -511,3 +511,7 @@
           (test-recall 500 20 16 10 8 50 32 0.80 "HNSW-500x16d") (test-ivfsq8) (test-avec-codec) (test-determinism)
           (test-batch-build) (test-metrics) (test-simd-dots) (test-simd-beam) (test-simd-select) (test-flat-batch) (test-batch-dist))
     1))
+
+;; Runner entry: the VECTOR_SUITE_OK marker when every group passes, else the first failing group.
+(def suite () -> str
+  (let ((r (main))) (if (= r 0) "VECTOR_SUITE_OK" (cat "FAIL group " (str r)))))

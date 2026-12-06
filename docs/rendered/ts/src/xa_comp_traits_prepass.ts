@@ -333,7 +333,8 @@ export function xaScanPreHoLoop(stk: unknown, best: unknown): unknown {
         } else if ((al_equal(hn, "funcall") ||
           al_equal(hn, "pfold") ||
           al_equal(hn, "pmap") ||
-          al_equal(hn, "pmap-vec"))) {
+          al_equal(hn, "pmap-vec") ||
+          al_equal(hn, "map-fold"))) {
           return xaScanPreHoLoop(xaScanPrePushLex(args, lex, rem), ((best < 2n) ? 2n : best));
         } else if ((!(xaSbHasP(al_str(hd), lex) === null))) {
           return xaScanPreHoLoop(xaScanPrePushLex(args, lex, rem), ((best < 2n) ? 2n : best));
@@ -647,18 +648,49 @@ export function xaScanPreMetas(forms: unknown, mod00: unknown): unknown {
   return xaScanPreMetasLoop(forms, mod0, null, 0n, strictP);
 }
 
-/** Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 (`no-tc` and `pend` included). */
+/** Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..10 (`mt-opts`, `acr-preempt`). */
 export function xaCflagsDropStrict(cf: unknown): unknown {
-  return [
-    xaNthSafe(0n, cf),
-    xaNthSafe(1n, cf),
-    xaNthSafe(2n, cf),
-    xaNthSafe(3n, cf),
-    xaNthSafe(4n, cf),
-    xaNthSafe(5n, cf),
-    xaNthSafe(6n, cf),
-    xaNthSafe(7n, cf)
-  ];
+  const mt = xaNthSafe(9n, cf);
+  const acr = xaNthSafe(10n, cf);
+  if ((!(acr === null))) {
+    return [
+      xaNthSafe(0n, cf),
+      xaNthSafe(1n, cf),
+      xaNthSafe(2n, cf),
+      xaNthSafe(3n, cf),
+      xaNthSafe(4n, cf),
+      xaNthSafe(5n, cf),
+      xaNthSafe(6n, cf),
+      xaNthSafe(7n, cf),
+      null,
+      mt,
+      acr
+    ];
+  } else if ((!(mt === null))) {
+    return [
+      xaNthSafe(0n, cf),
+      xaNthSafe(1n, cf),
+      xaNthSafe(2n, cf),
+      xaNthSafe(3n, cf),
+      xaNthSafe(4n, cf),
+      xaNthSafe(5n, cf),
+      xaNthSafe(6n, cf),
+      xaNthSafe(7n, cf),
+      null,
+      mt
+    ];
+  } else {
+    return [
+      xaNthSafe(0n, cf),
+      xaNthSafe(1n, cf),
+      xaNthSafe(2n, cf),
+      xaNthSafe(3n, cf),
+      xaNthSafe(4n, cf),
+      xaNthSafe(5n, cf),
+      xaNthSafe(6n, cf),
+      xaNthSafe(7n, cf)
+    ];
+  }
 }
 
 /** Full compiler scan entry point running pure/module/seeded-macro expansion before collecting functions and metadata. */

@@ -284,6 +284,10 @@ export function xaOpIdM2(op: string): bigint {
     return 81n;
   } else if (al_equal(op, "mulsd-xx")) {
     return 88n;
+  } else if (al_equal(op, "minsd-xx")) {
+    return 184n;
+  } else if (al_equal(op, "maxsd-xx")) {
+    return 185n;
   } else if (al_equal(op, "mulpd-xx")) {
     return 100n;
   } else if (al_equal(op, "movsd-xx")) {
@@ -361,6 +365,12 @@ export function xaOpIdP(op: string): bigint {
     return 179n;
   } else if (al_equal(op, "pcmpgtb-xx")) {
     return 181n;
+  } else if (al_equal(op, "paddq-xx")) {
+    return 192n;
+  } else if (al_equal(op, "psubq-xx")) {
+    return 193n;
+  } else if (al_equal(op, "pand-xx")) {
+    return 195n;
   } else if (al_equal(op, "pshufd-xxi")) {
     return 155n;
   } else if (al_equal(op, "pshufb-xx")) {
@@ -398,6 +408,8 @@ export function xaOpIdS(op: string): bigint {
     return 67n;
   } else if (al_equal(op, "subsd-xx")) {
     return 87n;
+  } else if (al_equal(op, "subpd-xx")) {
+    return 194n;
   } else if (al_equal(op, "sqrtsd-xx")) {
     return 90n;
   } else if (al_equal(op, "setcc")) {
@@ -2590,6 +2602,12 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 179n:
     case 180n:
     case 181n:
+    case 184n:
+    case 185n:
+    case 192n:
+    case 193n:
+    case 194n:
+    case 195n:
     {
       return null;
     }
@@ -3974,6 +3992,12 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 179n:
     case 180n:
     case 181n:
+    case 184n:
+    case 185n:
+    case 192n:
+    case 193n:
+    case 194n:
+    case 195n:
     {
       return null;
     }
@@ -5719,6 +5743,30 @@ function xaGasInstHigh(op: unknown, ins: unknown): unknown {
     case 181n:
     {
       return xaGasXx("  pcmpgtb ", nth(1n, ins), nth(2n, ins));
+    }
+    case 184n:
+    {
+      return xaGasXx("  minsd ", nth(1n, ins), nth(2n, ins));
+    }
+    case 185n:
+    {
+      return xaGasXx("  maxsd ", nth(1n, ins), nth(2n, ins));
+    }
+    case 192n:
+    {
+      return xaGasXx("  paddq ", nth(1n, ins), nth(2n, ins));
+    }
+    case 193n:
+    {
+      return xaGasXx("  psubq ", nth(1n, ins), nth(2n, ins));
+    }
+    case 194n:
+    {
+      return xaGasXx("  subpd ", nth(1n, ins), nth(2n, ins));
+    }
+    case 195n:
+    {
+      return xaGasXx("  pand ", nth(1n, ins), nth(2n, ins));
     }
     case 186n:
     {

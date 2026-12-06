@@ -1,11 +1,11 @@
-// [Alien pure view (rust) | 189 fns, 0 structs | 15 effectful]
+// [Alien pure view (rust) | 191 fns, 0 structs | 15 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -228,12 +228,27 @@ pub fn xa_cli_strict_types_p() -> Val {
     }
 }
 
-/// Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), and slot 9 (`mt-opts`).
+/// Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), and slot 10 (`acr-preempt`).
 pub fn xa_cflags_with_tc(cflags: Val, no_tc: Val, strict_tc: Val) -> Val {
     let pend = xa_nth_safe(7, cflags);
     let mt = xa_nth_safe(9, cflags);
+    let acr = xa_nth_safe(10, cflags);
     if (no_tc.is_none() && strict_tc.is_none()) {
         cflags
+    } else if (!acr.is_none()) {
+        vec![
+            xa_nth_safe(0, cflags),
+            xa_nth_safe(1, cflags),
+            xa_nth_safe(2, cflags),
+            xa_nth_safe(3, cflags),
+            xa_nth_safe(4, cflags),
+            xa_nth_safe(5, cflags),
+            (!no_tc.is_none()),
+            pend,
+            (!strict_tc.is_none()),
+            mt,
+            acr
+        ]
     } else if (!mt.is_none()) {
         vec![
             xa_nth_safe(0, cflags),
@@ -358,24 +373,67 @@ pub fn xa_cmod_sdk_ver(mod_: Val) -> Val {
     }
 }
 
-/// Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8.
+/// Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8 and slot 10 (`acr-preempt`).
 pub fn xa_cflags_with_mt(cflags: Val, mt_opts: Val) -> Val {
     if mt_opts.is_none() {
         cflags
     } else {
-        vec![
-            xa_nth_safe(0, cflags),
-            xa_nth_safe(1, cflags),
-            xa_nth_safe(2, cflags),
-            xa_nth_safe(3, cflags),
-            xa_nth_safe(4, cflags),
-            xa_nth_safe(5, cflags),
-            xa_nth_safe(6, cflags),
-            xa_nth_safe(7, cflags),
-            xa_nth_safe(8, cflags),
-            mt_opts
-        ]
+        let acr = xa_nth_safe(10, cflags);
+        if (!acr.is_none()) {
+            vec![
+                xa_nth_safe(0, cflags),
+                xa_nth_safe(1, cflags),
+                xa_nth_safe(2, cflags),
+                xa_nth_safe(3, cflags),
+                xa_nth_safe(4, cflags),
+                xa_nth_safe(5, cflags),
+                xa_nth_safe(6, cflags),
+                xa_nth_safe(7, cflags),
+                xa_nth_safe(8, cflags),
+                mt_opts,
+                acr
+            ]
+        } else {
+            vec![
+                xa_nth_safe(0, cflags),
+                xa_nth_safe(1, cflags),
+                xa_nth_safe(2, cflags),
+                xa_nth_safe(3, cflags),
+                xa_nth_safe(4, cflags),
+                xa_nth_safe(5, cflags),
+                xa_nth_safe(6, cflags),
+                xa_nth_safe(7, cflags),
+                xa_nth_safe(8, cflags),
+                mt_opts
+            ]
+        }
     }
+}
+
+/// Report whether ACR preemption is active on `mod` (`cflags` slot 10).
+pub fn xa_cmod_acr_preempt_p(mod_: Val) -> Val {
+    (!(xa_nth_safe(10, xa_cmod_cflags(mod_))).is_none())
+}
+
+/// Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9.
+pub fn xa_cmod_with_acr_preempt(mod_: Val) -> Val {
+    let cf = xa_cmod_cflags(mod_);
+    xa_cmod_set_cflags(
+        mod_,
+        vec![
+            xa_nth_safe(0, cf),
+            xa_nth_safe(1, cf),
+            xa_nth_safe(2, cf),
+            xa_nth_safe(3, cf),
+            xa_nth_safe(4, cf),
+            xa_nth_safe(5, cf),
+            xa_nth_safe(6, cf),
+            xa_nth_safe(7, cf),
+            xa_nth_safe(8, cf),
+            xa_nth_safe(9, cf),
+            true
+        ]
+    )
 }
 
 /// Compute and cache per-function return-value counts in `cflags` once when `--trace` is active.

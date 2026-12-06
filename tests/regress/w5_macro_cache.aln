@@ -2,7 +2,7 @@
 
 ;; Run Alien with isolated cache controls so the developer's environment cannot mask a hit.
 (def- w5-cli ((dir str) (env (list str)) (args (list str))) -> any !exec
-  (sys-exec (append (list "env" "-u" "ALIEN_NO_MACRO_CACHE" "-u" "ALIEN_NO_DERIVED_CACHE"
+  (sys-exec (append (list "env" "-u" "NO_CACHE" "-u" "ALIEN_NO_MACRO_CACHE" "-u" "ALIEN_NO_DERIVED_CACHE"
                           "-u" "ALIEN_SCRIPT_NO_CACHE" (cat "ALIEN_MACRO_CACHE=" dir))
                     (append env (cons "build/alien" args))) ""))
 
@@ -108,6 +108,7 @@
       (w5-value warm "42\n")
       (w5-build cache src warm (list "--acr"))
       (w5-value warm "42\n")
+      (w5-check (fx= (len (w5-entries (sys-readdir cache) "prog_" nil)) 2) "acr build must isolate cache key from stock")
       (w5-build cache src warm (list "--opt"))
       (w5-value warm "42\n")
       (let ((args (list "--expand-macros" "--file" src)))
@@ -117,7 +118,7 @@
       (write-file src (cat before "\n(def next () (twice 22))\n"))
       (w5-build cache src warm nil)
       (w5-check (equal (w5-ok (sys-exec (list warm "--call" "next") "")) "44\n") "source edit did not invalidate")
-      (w5-check (fx= (len (w5-entries (sys-readdir cache) "prog_" nil)) 2) "source edit reused old key"))))
+      (w5-check (fx= (len (w5-entries (sys-readdir cache) "prog_" nil)) 3) "source edit reused old key"))))
 
 ;; Ensure a symlinked parent cannot redirect cache creation or writes.
 (def- w5-symlink ((dir str)) -> nil (!fs !exec !io)
@@ -135,7 +136,7 @@
   (let* ((cli (cat (sys-getcwd) "/build/alien"))
          (cmd "cd \"$1\" || exit; shift; exec \"$@\""))
     (w5-ok (sys-exec (list "sh" "-c" cmd "_" dir "env" "-u" "ALIEN_MACRO_CACHE"
-                          "-u" "ALIEN_NO_MACRO_CACHE" "-u" "ALIEN_NO_DERIVED_CACHE" "-u" "ALIEN_SCRIPT_NO_CACHE"
+                          "-u" "NO_CACHE" "-u" "ALIEN_NO_MACRO_CACHE" "-u" "ALIEN_NO_DERIVED_CACHE" "-u" "ALIEN_SCRIPT_NO_CACHE"
                           (cat "ALIEN_DERIVED_CACHE=" derived) (cat "XDG_CACHE_HOME=" xdg) (cat "HOME=" dir)
                           cli "--file" "path.aln" "--bin" "path-bin") ""))
     (w5-value (cat dir "/path-bin") "42\n")))

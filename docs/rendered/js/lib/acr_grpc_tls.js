@@ -57,6 +57,8 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // import acr_tls as tls
 
+// import acr_tls_pqc as tpq
+
 // import acr_grpc_codec as gc
 
 // import acr_supervisor as sup
@@ -147,17 +149,14 @@ function acr_grpc_tls__tlsDirNext(d) {
   }
 }
 
-/** KeyUpdate installs the next traffic secret and restarts this direction at sequence zero. */
+/**
+ * KeyUpdate installs the next traffic secret (under the suite hash of the direction's key) and restarts this
+ * direction at sequence zero.
+ */
 /** @param {AcrGrpcTls__GrpcTlsDir} d @returns {AcrGrpcTls__GrpcTlsDir} */
 function acr_grpc_tls__tlsDirRotate(d) {
-  const sec = tls.hkdfExpandLabel(acr_grpc_tls__grpctlsdirSecret(d), "traffic upd", "", 32n);
-  return acr_grpc_tls__makeGrpctlsdir(
-    sec,
-    tls.hkdfExpandLabel(sec, "key", "", al_len(acr_grpc_tls__grpctlsdirKey(d))),
-    tls.hkdfExpandLabel(sec, "iv", "", 12n),
-    0n,
-    0n
-  );
+  const nx = tpq.tlsNextTraffic(acr_grpc_tls__grpctlsdirSecret(d), acr_grpc_tls__grpctlsdirKey(d));
+  return acr_grpc_tls__makeGrpctlsdir(al_at(nx, 0n), al_at(nx, 1n), al_at(nx, 2n), 0n, 0n);
 }
 
 /** XOR the TLS static IV and padded sequence number, both exactly twelve bytes. */
@@ -189,11 +188,7 @@ function acr_grpc_tls__tlsRecordWrite(fd, d, typ, body, until) {
     const nonce = acr_grpc_tls__tlsDirNonce(d);
     const header = (bytesByte(23n) + gc.u16Be(771n) + gc.u16Be(al_wrap((al_len(body) + 17n))));
     const inner = (body + bytesByte(typ));
-    const wire = (header + (
-      (al_len(key) === 16n)
-        ? tls.aes128GcmEncrypt(key, nonce, header, inner)
-        : tls.aeadEncrypt(key, nonce, header, inner)
-    ));
+    const wire = (header + tpq.tlsRecordSeal(key, nonce, header, inner));
     const left = acr_grpc_tls__tlsLeft(until);
     return (al_bool((!(left === 0n))) && al_equal(net.acrTcpWriteOpt(fd, wire, left), al_len(wire)));
   }
@@ -299,11 +294,7 @@ function acr_grpc_tls__tlsRecordRead(fd, d, raw, until) {
       const wire = al_sub(all, 5n, al_wrap((5n + n)));
       const key = acr_grpc_tls__grpctlsdirKey(d);
       const nonce = acr_grpc_tls__tlsDirNonce(d);
-      const inner = (
-        (al_len(key) === 16n)
-          ? tls.aes128GcmDecrypt(key, nonce, header, wire)
-          : tls.aeadDecrypt(key, nonce, header, wire)
-      );
+      const inner = tpq.tlsRecordOpen(key, nonce, header, wire);
       const rec = ((inner === null) ? null : acr_grpc_tls__tlsInner(inner, al_wrap((al_len(inner) - 1n))));
       if ((rec === null)) {
         return null;

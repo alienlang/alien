@@ -1,0 +1,985 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_boot_test.aln -- End-to-end build, ELF/PVH/Multiboot2, KVM boot, and boot-bench test for AlienOS x86-64
+;;; Usage: PATH=$PWD/build:$PATH build/alien-run --lib-dir lib tests/run_os_boot_test.aln [--no-bench] [WORKDIR [RESULTS_JSON]]
+
+(import result :as r)
+(import exp.elf :as elf)
+(import exp.sh :as sh)
+(import exp.sjson :as j)
+(import exp.str :as s)
+(import exp.testkit :as tk)
+
+;; ===========================================================================
+;; Pure Binary, ELF/PVH, Multiboot2, and Readelf Validators
+;; ===========================================================================
+
+;; Read an unsigned 16-bit little-endian integer from buf at off.
+(def- u16-le ((buf str) (off i64)) -> i64
+  (fx+ (byte buf off) (fxshl (byte buf (fx+ off 1)) 8)))
+
+;; Read an unsigned 32-bit little-endian integer from buf at off.
+(def- u32-le ((buf str) (off i64)) -> i64
+  (fx+ (byte buf off)
+       (fx+ (fxshl (byte buf (fx+ off 1)) 8)
+            (fx+ (fxshl (byte buf (fx+ off 2)) 16)
+                 (fxshl (byte buf (fx+ off 3)) 24)))))
+
+;; Round a non-negative byte length up to a multiple of a power-of-two alignment (4 or 8).
+(def- align-up ((n i64) (al i64)) -> i64
+  (let ((mask (fx- al 1)))
+    (fxand (fx+ n mask) (fx- -1 mask))))
+
+;; Convert a single ASCII hex digit byte into 0..15, or -1 if invalid.
+(def- hex-digit ((b i64)) -> i64
+  (cond
+    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+    (t -1)))
+
+;; Accumulate hexadecimal digits in s[i..n) into an exact unsigned integer, returning None on bad input.
+(def- parse-hex-loop ((s str) (i i64) (n i64) (acc int)) -> (r/Option int)
+  (if (fx>= i n)
+    (r/Some acc)
+    (let ((d (hex-digit (byte s i))))
+      (if (fx< d 0)
+        (r/None)
+        (parse-hex-loop s (fx+ i 1) n (+ (* acc 16) d))))))
+
+;; Parse a non-empty hexadecimal integer string (with optional 0x/0X prefix) into an exact int.
+(def- parse-hex-int ((raw str)) -> (r/Option int)
+  (let* ((t0 (s/trim raw))
+         (body (if (or (s/starts-with t0 "0x") (s/starts-with t0 "0X"))
+                 (sub t0 2 (len t0))
+                 t0)))
+    (if (fx= (len body) 0)
+      (r/None)
+      (parse-hex-loop body 0 (len body) 0))))
+
+;; Check whether an executable PT_LOAD segment covers entry within its file-backed bytes.
+(def- has-exec-load-entry-p ((phdrs (vec elf/ElfPhdr)) (entry int) (i i64)) -> bool
+  (if (fx>= i (len phdrs))
+    nil
+    (let* ((ph (at phdrs i))
+           (va (elf/elfphdr-vaddr ph))
+           (fsz (elf/elfphdr-filesz ph)))
+      (if (and (fx= (elf/elfphdr-type ph) 1)
+               (not (fx= (fxand (elf/elfphdr-flags ph) 1) 0))
+               (fx> fsz 0)
+               (>= (elf/elfphdr-memsz ph) fsz)
+               (>= entry va)
+               (< entry (+ va fsz)))
+        t
+        (has-exec-load-entry-p phdrs entry (fx+ i 1))))))
+
+;; Strip a single trailing NUL byte from an ELF note owner string when present.
+(def- note-owner-str ((buf str) (off i64) (namesz i64)) -> str
+  (let ((nlen (if (and (fx> namesz 0) (fx= (byte buf (fx- (fx+ off namesz) 1)) 0))
+                (fx- namesz 1)
+                namesz)))
+    (sub buf off (fx+ off nlen))))
+
+;; Scan raw bytes of one PT_NOTE span [pos, end) for Xen type 18 notes matching entry; returns match count.
+(def- scan-pt-note-span ((buf str) (pos i64) (end i64) (al i64) (entry int) (hits i64)) -> (r/Result i64 str)
+  (cond
+    ((fx>= pos end) (r/Ok hits))
+    ((fx> (fx+ pos 12) end) (r/Err "PT_NOTE truncated note header"))
+    (t
+     (let* ((namesz (u32-le buf pos))
+            (descsz (u32-le buf (fx+ pos 4)))
+            (ntype (u32-le buf (fx+ pos 8)))
+            (name-off (fx+ pos 12))
+            (name-end (fx+ name-off namesz))
+            (desc-off (fx+ name-off (align-up namesz al)))
+            (desc-end (fx+ desc-off descsz))
+            (next-pos (fx+ desc-off (align-up descsz al))))
+       (cond
+         ((or (fx< namesz 0) (fx< descsz 0) (fx> name-end end) (fx> desc-end end))
+          (r/Err "PT_NOTE note payload exceeds segment bounds"))
+         ((and (equal (note-owner-str buf name-off namesz) "Xen") (fx= ntype 18))
+          (if (not (fx= descsz 4))
+            (r/Err (cat "PVH Xen note type 18 has descsz=" (str descsz) ", expected 4"))
+            (let ((pvh-entry (u32-le buf desc-off)))
+              (if (= pvh-entry entry)
+                (scan-pt-note-span buf next-pos end al entry (fx+ hits 1))
+                (r/Err (cat "PVH Xen note type 18 entry " (str pvh-entry)
+                            " != ELF entry " (str entry)))))))
+         (t (scan-pt-note-span buf next-pos end al entry hits)))))))
+
+;; Walk all PT_NOTE program headers and verify at least one Xen type 18 note equals entry.
+(def- scan-pt-notes ((buf str) (phdrs (vec elf/ElfPhdr)) (entry int) (i i64) (seg-cnt i64) (hits i64))
+  -> (r/Result i64 str)
+  (if (fx>= i (len phdrs))
+    (cond
+      ((fx= seg-cnt 0) (r/Err "ELF is missing a PT_NOTE program header"))
+      ((fx= hits 0) (r/Err "PT_NOTE contains no Xen PVH type 18 entry note"))
+      (t (r/Ok hits)))
+    (let ((ph (at phdrs i)))
+      (if (fx= (elf/elfphdr-type ph) 4)
+        (let* ((off (elf/elfphdr-offset ph))
+               (sz (elf/elfphdr-filesz ph))
+               (al (if (= (elf/elfphdr-align ph) 8) 8 4)))
+          (if (or (fx< off 0) (fx<= sz 0) (fx> (fx+ off sz) (len buf)))
+            (r/Err "PT_NOTE segment offset/size out of file bounds")
+            (match (scan-pt-note-span buf off (fx+ off sz) al entry hits)
+              ((r/Err e) (r/Err e))
+              ((r/Ok h2) (scan-pt-notes buf phdrs entry (fx+ i 1) (fx+ seg-cnt 1) h2)))))
+        (scan-pt-notes buf phdrs entry (fx+ i 1) seg-cnt hits)))))
+
+;; Cross-check exp.elf's parsed notes vector for a Xen type 18 note whose 4-byte LE descriptor equals entry.
+(def- check-parsed-pvh-notes ((buf str) (notes (vec elf/ElfNote)) (entry int) (i i64) (hits i64))
+  -> (r/Result i64 str)
+  (if (fx>= i (len notes))
+    (if (fx> hits 0) (r/Ok hits) (r/Err "exp.elf notes missing Xen type 18 PVH entry"))
+    (let ((nt (at notes i)))
+      (if (and (equal (elf/elfnote-name nt) "Xen") (fx= (elf/elfnote-type nt) 18))
+        (let ((desc (elf/elf-note-desc buf nt)))
+          (cond
+            ((not (fx= (len desc) 4))
+             (r/Err (cat "exp.elf Xen type 18 desc len=" (str (len desc)) ", expected 4")))
+            ((not (= (u32-le desc 0) entry))
+             (r/Err (cat "exp.elf Xen type 18 entry " (str (u32-le desc 0))
+                         " != ELF entry " (str entry))))
+            (t (check-parsed-pvh-notes buf notes entry (fx+ i 1) (fx+ hits 1)))))
+        (check-parsed-pvh-notes buf notes entry (fx+ i 1) hits)))))
+
+;; Scan 8-byte aligned offsets in the first 32 KiB for Multiboot2 magic 0xE85250D6, returning offset or -1.
+(def- find-mb2-offset ((buf str) (off i64) (limit i64)) -> i64
+  (cond
+    ((fx> (fx+ off 16) limit) -1)
+    ((fx= (u32-le buf off) 3897708758) off)
+    (t (find-mb2-offset buf (fx+ off 8) limit))))
+
+;; Walk 8-byte aligned Multiboot2 tags in [pos, end), checking optional entry tag and exact end tag.
+(def- walk-mb2-tags ((buf str) (pos i64) (end i64) (entry int)) -> (r/Result bool str)
+  (cond
+    ((fx>= pos end) (r/Err "Multiboot2 header missing terminating end tag (type=0, flags=0, size=8)"))
+    ((not (fx= (fxand pos 7) 0)) (r/Err "Multiboot2 tag is not 8-byte aligned"))
+    ((fx> (fx+ pos 8) end) (r/Err "Multiboot2 tag header truncated before header_length"))
+    (t
+     (let ((ttype (u16-le buf pos))
+           (tflags (u16-le buf (fx+ pos 2)))
+           (tsize (u32-le buf (fx+ pos 4))))
+       (cond
+         ((or (fx< tsize 8) (fx> (fx+ pos tsize) end))
+          (r/Err (cat "Multiboot2 tag type=" (str ttype) " has out-of-bounds size=" (str tsize))))
+         ((fx= ttype 0)
+          (cond
+            ((not (fx= tflags 0)) (r/Err (cat "Multiboot2 end tag has non-zero flags=" (str tflags))))
+            ((not (fx= tsize 8)) (r/Err (cat "Multiboot2 end tag has size=" (str tsize) ", expected 8")))
+            ((not (fx= (fx+ pos 8) end)) (r/Err "Multiboot2 end tag does not terminate at header_length"))
+            (t (r/Ok t))))
+         ((fx= ttype 3)
+          (if (not (fx= tsize 12))
+            (r/Err (cat "Multiboot2 entry tag has size=" (str tsize) ", expected 12"))
+            (let ((mb2-entry (u32-le buf (fx+ pos 8))))
+              (if (= mb2-entry entry)
+                (walk-mb2-tags buf (fx+ pos (align-up tsize 8)) end entry)
+                (r/Err (cat "Multiboot2 entry tag " (str mb2-entry)
+                            " != ELF entry " (str entry)))))))
+         (t (walk-mb2-tags buf (fx+ pos (align-up tsize 8)) end entry)))))))
+
+;; Validate Multiboot2 header alignment, 32 KiB window, architecture, 32-bit checksum, and end tag.
+(def- validate-mb2-bytes ((buf str) (entry int)) -> (r/Result bool str)
+  (let* ((n (len buf))
+         (win (if (fx< n 32768) n 32768))
+         (off (find-mb2-offset buf 0 win)))
+    (if (fx< off 0)
+      (r/Err "Multiboot2 magic 0xE85250D6 not found at an 8-byte aligned offset in first 32 KiB")
+      (let* ((magic (u32-le buf off))
+             (arch (u32-le buf (fx+ off 4)))
+             (hlen (u32-le buf (fx+ off 8)))
+             (csum (u32-le buf (fx+ off 12)))
+             (end (fx+ off hlen))
+             (sum32 (fxand (fx+ magic (fx+ arch (fx+ hlen csum))) 4294967295)))
+        (cond
+          ((not (fx= arch 0)) (r/Err (cat "Multiboot2 architecture=" (str arch) ", expected 0 (i386)")))
+          ((fx< hlen 24) (r/Err (cat "Multiboot2 header_length=" (str hlen) " < 24")))
+          ((not (fx= (fxand hlen 7) 0)) (r/Err (cat "Multiboot2 header_length=" (str hlen) " not 8-byte aligned")))
+          ((fx> end win) (r/Err "Multiboot2 header extends past first 32 KiB or EOF"))
+          ((not (fx= sum32 0)) (r/Err (cat "Multiboot2 checksum mismatch (sum32=" (str sum32) ")")))
+          (t (walk-mb2-tags buf (fx+ off 16) end entry)))))))
+
+;; Validate ELF64 headers, executable PT_LOAD, PVH Xen type 18 entry, and Multiboot2 header; returns e_entry.
+(def- validate-elf-bytes ((buf str)) -> (r/Result int str)
+  (match (elf/elf-parse buf)
+    ((r/Err e) (r/Err (cat "exp.elf parse failed: " e)))
+    ((r/Ok ef)
+     (let* ((eh (elf/elffile-ehdr ef))
+            (phdrs (elf/elffile-phdrs ef))
+            (notes (elf/elffile-notes ef))
+            (entry (elf/elfehdr-entry eh)))
+       (cond
+         ((not (fx= (elf/elfehdr-class eh) 2)) (r/Err "ELF is not ELF64"))
+         ((not (fx= (elf/elfehdr-data eh) 1)) (r/Err "ELF is not little-endian"))
+         ((not (fx= (elf/elfehdr-type eh) 2)) (r/Err "ELF is not ET_EXEC"))
+         ((not (fx= (elf/elfehdr-machine eh) 62)) (r/Err "ELF is not EM_X86_64"))
+         ((or (<= entry 0) (>= entry 4294967296))
+          (r/Err (cat "ELF entry out of 32-bit physical range: " (str entry))))
+         ((not (has-exec-load-entry-p phdrs entry 0))
+          (r/Err "ELF entry is not covered by an executable PT_LOAD segment"))
+         (t
+          (match (scan-pt-notes buf phdrs entry 0 0 0)
+            ((r/Err e) (r/Err e))
+            ((r/Ok _)
+             (match (check-parsed-pvh-notes buf notes entry 0 0)
+               ((r/Err e) (r/Err e))
+               ((r/Ok _)
+                (match (validate-mb2-bytes buf entry)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok _) (r/Ok entry)))))))))))))
+
+;; Find the parsed entry point integer on the `Entry point address:` line of readelf output.
+(def- extract-readelf-entry ((lines (list str))) -> (r/Option int)
+  (if (null lines)
+    (r/None)
+    (let ((ln (s/trim (car lines))))
+      (if (s/starts-with ln "Entry point address:")
+        (parse-hex-int (sub ln 20 (len ln)))
+        (extract-readelf-entry (cdr lines))))))
+
+;; True when any readelf line reports a Xen note of size 4 and type 0x12 (or PHYS32_ENTRY).
+(def- readelf-has-xen-pvh-p ((lines (list str))) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (s/trim (car lines))))
+      (if (and (s/starts-with ln "Xen")
+               (or (s/contains ln "0x00000012") (s/contains ln "PHYS32_ENTRY"))
+               (or (s/contains ln "0x00000004") (s/contains ln "0x4")))
+        t
+        (readelf-has-xen-pvh-p (cdr lines))))))
+
+;; True when readelf program headers include a line starting with seg-name (LOAD or NOTE).
+(def- readelf-has-phdr-p ((lines (list str)) (seg-name str)) -> bool
+  (if (null lines)
+    nil
+    (let ((w (s/split-ws (car lines))))
+      (if (and (pairp w) (equal (car w) seg-name))
+        t
+        (readelf-has-phdr-p (cdr lines) seg-name)))))
+
+;; Validate `readelf -W -h -l -n` output against expected ELF64 x86-64 metadata and entry address.
+(def- validate-readelf-text ((out str) (entry int)) -> (r/Result bool str)
+  (let ((lines (s/split-lines out)))
+    (cond
+      ((not (s/contains out "ELF64")) (r/Err "readelf output missing ELF64"))
+      ((not (s/contains out "EXEC")) (r/Err "readelf output missing EXEC type"))
+      ((not (s/contains out "X86-64")) (r/Err "readelf output missing X86-64 machine"))
+      ((not (readelf-has-phdr-p lines "LOAD")) (r/Err "readelf program headers missing LOAD"))
+      ((not (readelf-has-phdr-p lines "NOTE")) (r/Err "readelf program headers missing NOTE"))
+      ((not (readelf-has-xen-pvh-p lines))
+       (r/Err "readelf notes missing Xen 4-byte PVH type 0x12 entry"))
+      (t
+       (match (extract-readelf-entry lines)
+         ((r/None) (r/Err "readelf output missing Entry point address"))
+         ((r/Some re-entry)
+          (if (= re-entry entry)
+            (r/Ok t)
+            (r/Err (cat "readelf entry " (str re-entry) " != ELF entry " (str entry))))))))))
+
+;; ===========================================================================
+;; Golden Transcript Builders & Line Diff Diagnostics
+;; ===========================================================================
+
+;; Build an exact n-byte all-zero string via repeated doubling for fresh disk image creation.
+(def- zero-bytes-loop ((chunk str) (need i64) (acc (list str))) -> str
+  (cond
+    ((fx<= need 0) (bytes-concat acc))
+    ((fx= (fxand need 1) 1) (zero-bytes-loop (cat chunk chunk) (fxshr need 1) (cons chunk acc)))
+    (t (zero-bytes-loop (cat chunk chunk) (fxshr need 1) acc))))
+
+;; Allocate an n-byte string of NUL bytes for clean virtio-blk disk initialization.
+(def- zero-bytes ((n i64)) -> str
+  (zero-bytes-loop (bytes-byte 0) n nil))
+
+;; Build the command script text from a list of (cmd . expected-output) interaction pairs.
+(def- pairs-to-script ((steps (list (pair str str))) (acc (list str))) -> str
+  (if (null steps)
+    (bytes-concat (reverse acc))
+    (pairs-to-script (cdr steps) (cons "\n" (cons (car (car steps)) acc)))))
+
+;; Build the exact golden stdout transcript: banner plus "os> " before each command output.
+(def- pairs-to-golden ((steps (list (pair str str))) (acc (list str))) -> str
+  (if (null steps)
+    (bytes-concat (cons "AlienOS x86-64 blk=ok\n" (reverse acc)))
+    (pairs-to-golden (cdr steps) (cons (cdr (car steps)) (cons "os> " acc)))))
+
+;; VM #1 interaction pairs covering uname, PVH bootinfo, spawn, ps, IPC, 512B/4K/OOB blk I/O, revoke/reuse,
+;; #PF/#GP/#UD, and mem.
+(def- vm1-steps () -> (list (pair str str))
+  (list
+    (cons "uname" "AlienOS x86-64\n")
+    (cons "bootinfo" "bootinfo proto=pvh memmap=2 ram=8388608\n")
+    (cons "spawn alpha" "spawn slot=0 frame=0 name=alpha\n")
+    (cons "spawn beta" "spawn slot=1 frame=1 name=beta\n")
+    (cons "ps"
+          (cat "ps active=2\n"
+               "slot=0 frame=0 cap=1 name=alpha\n"
+               "slot=1 frame=1 cap=1 name=beta\n"))
+    (cons "send 0 1 ping" "ipc 0 -> 1: ping\n")
+    (cons "blk-write 3 hello-sector-3" "blk-write ok\n")
+    (cons "blk-read 3" "blk-read: hello-sector-3\n")
+    (cons "blk-read 999999" "error: block I/O failed\n")
+    (cons "blk-write4k 8 hello-4k-block" "blk-write ok\n")
+    (cons "blk-read4k 8" "blk-read: hello-4k-block\n")
+    (cons "blk-read 127" "blk-read: \n")
+    (cons "blk-read 128" "error: block I/O failed\n")
+    (cons "blk-write 128 oob" "error: block I/O failed\n")
+    (cons "blk-read4k 120" "blk-read: \n")
+    (cons "blk-read4k 121" "error: block I/O failed\n")
+    (cons "blk-write4k 121 oob" "error: block I/O failed\n")
+    (cons "revoke 0" "revoke slot=0 epoch=2 root=0 child=0\n")
+    (cons "send 0 1 stale" "error: usage: send <active-src> <active-dst> <message>\n")
+    (cons "fault 1" "fault #PF slot=1 reclaimed frame=1\n")
+    (cons "mem" "mem used=0 free=8\n")
+    (cons "spawn gamma" "spawn slot=0 frame=0 name=gamma\n")
+    (cons "revoke 0" "revoke slot=0 epoch=3 root=0 child=0\n")
+    (cons "spawn delta" "spawn slot=0 frame=0 name=delta\n")
+    (cons "fault 0 gp" "fault #GP slot=0 reclaimed frame=0\n")
+    (cons "spawn epsilon" "spawn slot=0 frame=0 name=epsilon\n")
+    (cons "fault 0 ud" "fault #UD slot=0 reclaimed frame=0\n")
+    (cons "mem" "mem used=0 free=8\n")
+    (cons "ps" "ps active=0\n")
+    (cons "halt" "halt\n")))
+
+;; VM #2 interaction pairs verifying clean reboot (empty ps/mem) and persisted 512B + 4K disk blocks.
+(def- vm2-steps () -> (list (pair str str))
+  (list
+    (cons "ps" "ps active=0\n")
+    (cons "mem" "mem used=0 free=8\n")
+    (cons "blk-read 3" "blk-read: hello-sector-3\n")
+    (cons "blk-read4k 8" "blk-read: hello-4k-block\n")
+    (cons "halt" "halt\n")))
+
+;; Commands exercising a relocated block device with legacy used.len, on its own scratch disk.
+(def- quirk-blk-steps () -> (list (pair str str))
+  (list
+    (cons "blk-write 3 slot-3" "blk-write ok\n")
+    (cons "blk-read 3" "blk-read: slot-3\n")
+    (cons "blk-write4k 8 slot-3-4k" "blk-write ok\n")
+    (cons "blk-read4k 8" "blk-read: slot-3-4k\n")
+    (cons "blk-read 128" "error: block I/O failed\n")
+    (cons "halt" "halt\n")))
+
+;; A device that never completes: the request times out, the queue dies, and the shell keeps running.
+(def- quirk-stall-steps () -> (list (pair str str))
+  (list
+    (cons "blk-read 0" "error: virtio queue stopped\n")
+    (cons "blk-read 0" "error: no virtio-mmio block device\n")
+    (cons "halt" "halt\n")))
+
+;; Regression VMs as #(label vmm-flags script want-stdout want-rc stderr-needle); rc 1 cases end in a panic HLT.
+(def- quirk-cases () -> (list (vec any))
+  (let ((boot "AlienOS x86-64 blk=ok\nos> ")
+        (hlt "unexpected guest HLT without ACPI 0x604 shutdown"))
+    (list
+      (vec "kfault pf (IST1)" nil "kfault pf\nhalt\n"
+           (cat boot "kernel panic: kernel trap vector=14 error=2 addr=1073750008\n") 1 hlt)
+      (vec "kfault df (IST2)" nil "kfault df\nhalt\n" (cat boot "kernel panic: double fault\n") 1 hlt)
+      (vec "PVH entry without start_info" (list "--no-start-info") "halt\n" "AlienOS: bad boot info\n" 1 hlt)
+      (vec "virtio slot 3 + legacy used.len" (list "--blk-slot" "3" "--blk-legacy-used")
+           (pairs-to-script (quirk-blk-steps) nil) (pairs-to-golden (quirk-blk-steps) nil) 0 "")
+      (vec "virtio stall + reset" (list "--blk-stall") (pairs-to-script (quirk-stall-steps) nil)
+           (pairs-to-golden (quirk-stall-steps) nil) 0 "blk-stall: 1 stalled request(s) reset by the guest"))))
+
+;; The disk after VM1: zero except the 512-byte payload at sector 3 and the 4 KiB payload at sector 8.
+(def- expected-vm1-disk () -> str
+  (bytes-concat (list (zero-bytes 1536) "hello-sector-3" (zero-bytes (fx- 4096 1550))
+                      "hello-4k-block" (zero-bytes (fx- 65536 4110)))))
+
+;; Index of the first differing byte in [i, n) of a and b, or -1 when they agree.
+(def- first-diff ((a str) (b str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((not (fx= (byte a i) (byte b i))) i)
+    (t (first-diff a b (fx+ i 1) n))))
+
+;; Locate and format the first differing line between expected and actual golden transcripts.
+(def- diff-lines-loop ((want (list str)) (got (list str)) (idx i64)) -> str
+  (cond
+    ((and (null want) (null got)) "outputs differ in trailing newline or raw bytes")
+    ((null want) (cat "extra output at line " (str idx) ": got " (format-sexp (car got))))
+    ((null got) (cat "missing output at line " (str idx) ": expected " (format-sexp (car want))))
+    ((not (equal (car want) (car got)))
+     (cat "line " (str idx) " mismatch: expected " (format-sexp (car want))
+          ", got " (format-sexp (car got))))
+    (t (diff-lines-loop (cdr want) (cdr got) (fx+ idx 1)))))
+
+;; Describe a golden transcript mismatch with exact byte counts and first differing line.
+(def- describe-diff ((label str) (want str) (got str)) -> str
+  (cat "FAIL: " label " golden stdout mismatch (expected " (str (len want)) " B, got "
+       (str (len got)) " B): " (diff-lines-loop (s/split-lines want) (s/split-lines got) 1)))
+
+;; ===========================================================================
+;; Pure Boot-Benchmark JSON Schema Validator (alien-os-kvm-boot-bench/1)
+;; ===========================================================================
+
+;; Verify all sample elements are exact integers in [lo, hi] and observe both extrema.
+(def- check-samples-loop ((xs (vec any)) (i i64) (lo int) (hi int) (saw-lo bool) (saw-hi bool)) -> (r/Result bool str)
+  (if (fx>= i (len xs))
+    (cond
+      ((not saw-lo) (r/Err "samples_ns never achieves min_ns"))
+      ((not saw-hi) (r/Err "samples_ns never achieves max_ns"))
+      (t (r/Ok t)))
+    (let ((v (at xs i)))
+      (cond
+        ((not (numberp v)) (r/Err (cat "samples_ns[" (str i) "] is not an integer")))
+        ((or (< v lo) (> v hi))
+         (r/Err (cat "samples_ns[" (str i) "]=" (str v) " outside [" (str lo) ", " (str hi) "]")))
+        (t (check-samples-loop xs (fx+ i 1) lo hi (or saw-lo (= v lo)) (or saw-hi (= v hi))))))))
+
+;; Verify every alienos_kvm_ps sample equals alienos_kvm_banner + alienos_kvm_ps_delta.
+(def- check-ps-delta-loop ((bs (vec any)) (ps (vec any)) (ds (vec any)) (i i64)) -> (r/Result bool str)
+  (if (fx>= i (len bs))
+    (r/Ok t)
+    (let ((bv (at bs i))
+          (pv (at ps i))
+          (dv (at ds i)))
+      (if (and (>= pv bv) (= (- pv bv) dv))
+        (check-ps-delta-loop bs ps ds (fx+ i 1))
+        (r/Err (cat "alienos_kvm_ps[" (str i) "] - banner != ps_delta"))))))
+
+;; Validate one ok-status benchmark arm's run count, ordered percentiles, mean, and samples_ns array.
+(def- validate-ok-arm ((name str) (arm (map str any)) (want-runs int)) -> (r/Result bool str)
+  (let ((aruns (j/jget-int arm "runs" -1))
+        (mn (j/jget-int arm "min_ns" -1))
+        (med (j/jget-int arm "median_ns" -1))
+        (p95 (j/jget-int arm "p95_ns" -1))
+        (p99 (j/jget-int arm "p99_ns" -1))
+        (mx (j/jget-int arm "max_ns" -1))
+        (mean (j/jget-f64 arm "mean_ns" nil))
+        (smps (j/jget-vec arm "samples_ns" nil)))
+    (cond
+      ((not (= aruns want-runs))
+       (r/Err (cat name ": runs=" (str aruns) " != expected " (str want-runs))))
+      ((or (< mn 0) (< med mn) (< p95 med) (< p99 p95) (< mx p99) (<= mx 0))
+       (r/Err (cat name ": invalid/unordered latency stats")))
+      ((or (null mean)
+           (f64< mean (f64- (f64 mn) 1.0))
+           (f64> mean (f64+ (f64 mx) 1.0)))
+       (r/Err (cat name ": mean_ns out of [min_ns, max_ns] range")))
+      ((or (null smps) (not (= (len smps) want-runs)))
+       (r/Err (cat name ": samples_ns length != runs")))
+      (t
+       (match (check-samples-loop smps 0 mn mx nil nil)
+         ((r/Err e) (r/Err (cat name ": " e)))
+         ((r/Ok _) (r/Ok t)))))))
+
+;; Validate one arm in results; returns (Ok t) for ok status, (Ok nil) for allowed skipped status, or Err.
+(def- validate-bench-arm ((results (map str any)) (name str) (want-runs int) (allow-skip bool)) -> (r/Result bool str)
+  (let ((arm (j/jget-map results name nil)))
+    (if (null arm)
+      (r/Err (cat "results missing arm " name))
+      (let ((st (j/jget-str arm "status" "")))
+        (cond
+          ((equal st "ok") (validate-ok-arm name arm want-runs))
+          ((and allow-skip (equal st "skipped"))
+           (let ((why (j/jget-str arm "skip_reason" "")))
+             (if (fx> (len why) 0)
+               (r/Ok nil)
+               (r/Err (cat name ": skipped arm missing non-empty skip_reason")))))
+          (t (r/Err (cat name ": unexpected status " (format-sexp st)))))))))
+
+;; Check meta.cpu_set: [28, 29] unless meta.cpu_set_fallback is true; returns an error message or nil.
+(def- cpu-set-error ((cpus (? (vec any))) (fb-raw any)) -> (? str)
+  (cond
+    ((not (j/json-bool-p fb-raw)) "meta.cpu_set_fallback must be a JSON boolean")
+    ((or (null cpus) (not (fx= (len cpus) 2)) (not (numberp (at cpus 0))) (not (numberp (at cpus 1))))
+     "meta.cpu_set must hold exactly two CPU numbers")
+    ((or (< (at cpus 0) 0) (>= (at cpus 0) (at cpus 1)))
+     "meta.cpu_set must be two distinct non-negative CPUs in ascending order")
+    ((and (j/json-false-p fb-raw) (not (equal cpus (vec 28 29))))
+     "meta.cpu_set must be [28, 29] unless cpu_set_fallback is true")
+    ((and (j/json-true-p fb-raw) (equal cpus (vec 28 29)))
+     "meta.cpu_set_fallback is true but cpu_set is the preferred [28, 29]")
+    (t nil)))
+
+;; Validate the meta object of alien-os-kvm-boot-bench/1 (requires strict CPU pinning on emitted JSON).
+(def- validate-bench-meta ((meta (map str any))) -> (r/Result bool str)
+  (let* ((kern (j/jget-str meta "kernel" ""))
+         (cpu (j/jget-str meta "cpu_model" ""))
+         (pin-raw (get-or meta "pinned" nil))
+         (pinned (j/json-true-p pin-raw))
+         (cpus (j/jget-vec meta "cpu_set" nil))
+         (cpu-err (cpu-set-error cpus (get-or meta "cpu_set_fallback" nil)))
+         (pin-skip (get-or meta "pin_skip_reason" nil))
+         (ram (j/jget-int meta "guest_ram_bytes" 0))
+         (dsk (j/jget-int meta "disk_bytes" 0))
+         (banner (j/jget-str meta "banner" ""))
+         (ps-rep (j/jget-str meta "ps_reply" ""))
+         (base-rep (j/jget-str meta "baseline_reply" "")))
+    (cond
+      ((fx= (len kern) 0) (r/Err "meta.kernel missing or empty"))
+      ((fx= (len cpu) 0) (r/Err "meta.cpu_model missing or empty"))
+      ((not pinned) (r/Err "meta.pinned must be JSON true (unpinned runs must exit 77 without JSON)"))
+      ((not (null cpu-err)) (r/Err cpu-err))
+      ((not (j/json-null-p pin-skip)) (r/Err "meta.pin_skip_reason must be null when pinned"))
+      ((<= ram 0) (r/Err "meta.guest_ram_bytes must be positive"))
+      ((not (= dsk 65536)) (r/Err (cat "meta.disk_bytes=" (str dsk) ", expected the 65536-byte bench.img")))
+      ((not (equal banner "AlienOS x86-64 blk=ok\nos> "))
+       (r/Err (cat "meta.banner unexpected: " (format-sexp banner))))
+      ((not (equal ps-rep "ps active=0\nos> "))
+       (r/Err (cat "meta.ps_reply unexpected: " (format-sexp ps-rep))))
+      ((not (equal base-rep "ready\n"))
+       (r/Err (cat "meta.baseline_reply unexpected: " (format-sexp base-rep))))
+      (t (r/Ok t)))))
+
+;; Validate every mandatory arm name in names against want-runs with skips disallowed.
+(def- validate-req-arms-loop ((res (map str any)) (names (list str)) (want-runs int)) -> (r/Result bool str)
+  (if (null names)
+    (r/Ok t)
+    (match (validate-bench-arm res (car names) want-runs nil)
+      ((r/Err e) (r/Err e))
+      ((r/Ok _) (validate-req-arms-loop res (cdr names) want-runs)))))
+
+;; True when string x appears in xs.
+(def- str-in-list-p ((x str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (str-in-list-p x (cdr xs)))))
+
+;; Validate every optional arm key in results; returns (Ok all-optional-ok) or Err.
+(def- validate-opt-arms-loop ((res (map str any)) (keys (list str)) (reqs (list str)) (runs int) (all-ok bool))
+  -> (r/Result bool str)
+  (if (null keys)
+    (r/Ok all-ok)
+    (let ((k (car keys)))
+      (if (str-in-list-p k reqs)
+        (validate-opt-arms-loop res (cdr keys) reqs runs all-ok)
+        (match (validate-bench-arm res k runs t)
+          ((r/Err e) (r/Err e))
+          ((r/Ok arm-ok) (validate-opt-arms-loop res (cdr keys) reqs runs (and all-ok arm-ok))))))))
+
+;; Validate all 7 required/optional arms in results; returns (Ok all-optional-ok) or Err.
+(def- validate-bench-results ((res (map str any)) (runs int)) -> (r/Result bool str)
+  (let ((reqs (list "alienos_kvm_banner" "alienos_kvm_ps" "alienos_kvm_ps_delta"
+                    "linux_posix_spawn" "linux_fork_exec")))
+    (match (validate-req-arms-loop res reqs runs)
+      ((r/Err e) (r/Err e))
+      ((r/Ok _)
+       (let ((bs (j/jget-vec (j/jget-map res "alienos_kvm_banner" (map)) "samples_ns" (vec)))
+             (ps (j/jget-vec (j/jget-map res "alienos_kvm_ps" (map)) "samples_ns" (vec)))
+             (ds (j/jget-vec (j/jget-map res "alienos_kvm_ps_delta" (map)) "samples_ns" (vec))))
+         (match (check-ps-delta-loop bs ps ds 0)
+           ((r/Err e) (r/Err e))
+           ((r/Ok _)
+            (cond
+              ((null (j/jget-map res "linux_unshare_user_mnt_pid" nil))
+               (r/Err "results missing arm linux_unshare_user_mnt_pid"))
+              ((null (j/jget-map res "linux_clone_user_mnt_pid" nil))
+               (r/Err "results missing arm linux_clone_user_mnt_pid"))
+              (t (validate-opt-arms-loop res (map-keys res) reqs runs t))))))))))
+
+;; Validate the complete alien-os-kvm-boot-bench/1 JSON payload; returns (Ok #(pinned all-opt-ok)) or Err.
+(def- validate-bench-json ((raw str)) -> (r/Result (vec bool) str)
+  (let ((dec (j/decode raw)))
+    (if (or (not (eq (car dec) 'ok)) (not (mapp (cdr dec))))
+      (r/Err (cat "invalid JSON object: " (str dec)))
+      (let* ((root (cdr dec))
+             (schema (j/jget-str root "schema" ""))
+             (runs (j/jget-int root "runs" -1))
+             (warmup (j/jget-int root "warmup" -1))
+             (pmeth (j/jget-str root "percentile_method" ""))
+             (units (j/jget-str root "units" ""))
+             (clock (j/jget-str root "clock" ""))
+             (meta (j/jget-map root "meta" nil))
+             (res (j/jget-map root "results" nil)))
+        (cond
+          ((not (equal schema "alien-os-kvm-boot-bench/1"))
+           (r/Err (cat "unexpected schema: " (format-sexp schema))))
+          ((< runs 25) (r/Err (cat "runs=" (str runs) " < 25 minimum")))
+          ((< warmup 0) (r/Err (cat "warmup=" (str warmup) " < 0")))
+          ((not (equal pmeth "nearest-rank"))
+           (r/Err (cat "unexpected percentile_method: " (format-sexp pmeth))))
+          ((not (equal units "ns")) (r/Err (cat "unexpected units: " (format-sexp units))))
+          ((not (equal clock "CLOCK_MONOTONIC_RAW"))
+           (r/Err (cat "unexpected clock: " (format-sexp clock))))
+          ((null meta) (r/Err "missing meta object"))
+          ((null res) (r/Err "missing results object"))
+          (t
+           (match (validate-bench-meta meta)
+             ((r/Err e) (r/Err e))
+             ((r/Ok pinned)
+              (match (validate-bench-results res runs)
+                ((r/Err e) (r/Err e))
+                ((r/Ok unshare-ok) (r/Ok (vec pinned unshare-ok))))))))))))
+
+;; ===========================================================================
+;; Imperative Shell: Build, Preflight, Binary Checks, KVM Boot & Bench JSON
+;; ===========================================================================
+
+;; Resolve an absolute path relative to the current directory when raw is relative.
+(def- to-abs-path ((raw str)) -> str !fs-ro
+  (if (s/starts-with raw "/")
+    raw
+    (cat (sys-getcwd) "/" raw)))
+
+;; Resolve alien-run from ALIEN_RUN env, local build/alien-run, or PATH.
+(def- find-alien-run () -> (? str) (!fs-ro !exec)
+  (let ((env-r (sh/getenv "ALIEN_RUN")))
+    (cond
+      ((and (stringp env-r) (fx> (len env-r) 0) (sh/exec-p env-r)) env-r)
+      ((sh/exec-p "build/alien-run") "build/alien-run")
+      (t (sh/which "alien-run")))))
+
+;; Run build_boot.aln into work, returning "ok", "skip", or "fail".
+(def- run-boot-build ((work str)) -> str (!fs-ro !io !exec)
+  (let ((script "examples/alien_os/boot_x64/build_boot.aln")
+        (arun (find-alien-run)))
+    (cond
+      ((not (sh/file-p script))
+       (print-err (cat "FAIL: missing build script " script))
+       "fail")
+      ((null arun)
+       (print-err "FAIL: alien-run not found in build/ or PATH")
+       "fail")
+      (t
+       (let* ((res (sh/exec-timeout 600 nil (list arun "--lib-dir" "lib" script work) ""))
+              (rc (at res 0))
+              (out (at res 1))
+              (err (at res 2)))
+         (cond
+           ((fx= rc 0) "ok")
+           ((fx= rc 77)
+            (if (fx> (len (s/trim out)) 0)
+              (print (s/rstrip-nl out))
+              (print "[SKIP] AlienOS x86-64 boot build: prerequisite not found"))
+            (tk/skip-suite! "AlienOS x86-64 boot E2E" "build prerequisite missing")
+            "skip")
+           (t
+            (print-err (cat "FAIL: build_boot.aln exited " (str rc) "\n" out err))
+            "fail")))))))
+
+;; Verify emitted build artifacts exist and boot_probe emits "ready\n" cleanly.
+(def- check-build-artifacts ((work str)) -> bool (!fs-ro !io !exec)
+  (let ((elf-p (cat work "/alienos-x64.elf"))
+        (vmm-p (cat work "/kvm_boot"))
+        (probe-p (cat work "/boot_probe")))
+    (cond
+      ((or (not (sh/file-p elf-p)) (<= (sh/file-size elf-p) 64))
+       (print-err (cat "FAIL: missing or empty kernel ELF " elf-p)) nil)
+      ((not (sh/exec-p vmm-p))
+       (print-err (cat "FAIL: missing or non-executable VMM " vmm-p)) nil)
+      ((not (sh/exec-p probe-p))
+       (print-err (cat "FAIL: missing or non-executable probe " probe-p)) nil)
+      (t
+       (let ((pr (sh/exec-timeout 15 nil (list probe-p) "")))
+         (if (and (fx= (at pr 0) 0) (equal (at pr 1) "ready\n"))
+           t
+           (progn
+             (print-err (cat "FAIL: boot_probe rc=" (str (at pr 0))
+                             " stdout=" (format-sexp (at pr 1))
+                             " stderr=" (format-sexp (at pr 2))))
+             nil)))))))
+
+;; Run binary ELF/PVH/Multiboot2 validation plus optional readelf cross-check; returns "ok", "ok-skip", or "fail".
+(def- check-kernel-elf ((elf-path str)) -> str (!fs-ro !io !exec)
+  (let ((buf (read-file elf-path)))
+    (match (validate-elf-bytes buf)
+      ((r/Err e)
+       (print-err (cat "FAIL: " elf-path ": " e))
+       "fail")
+      ((r/Ok entry)
+       (let ((re-bin (sh/which "readelf")))
+         (if (null re-bin)
+           (progn
+             (print "[SKIP] AlienOS x86-64 readelf check: readelf not found")
+             "ok-skip")
+           (let ((res (sh/exec-timeout 30 nil (list re-bin "-W" "-h" "-l" "-n" elf-path) "")))
+             (if (not (fx= (at res 0) 0))
+               (progn
+                 (print-err (cat "FAIL: readelf exited " (str (at res 0)) ": " (at res 2)))
+                 "fail")
+               (match (validate-readelf-text (at res 1) entry)
+                 ((r/Err e) (print-err (cat "FAIL: " e)) "fail")
+                 ((r/Ok _) "ok"))))))))))
+
+;; Print skip diagnostics from a child that exited 77 without fabricating a misleading reason.
+(def- report-rc77-skip ((label str) (out str) (err str) (fallback str)) -> bool !io
+  (let* ((combined (s/trim (cat out (if (and (fx> (len out) 0) (fx> (len err) 0)) "\n" "") err))))
+    (cond
+      ((s/contains combined "[SKIP]")
+       (print combined)
+       t)
+      ((fx> (len combined) 0)
+       (print (cat "[SKIP] " label ": " combined))
+       t)
+      (t
+       (print (cat "[SKIP] " label ": " fallback))
+       t))))
+
+;; True only when /dev/kvm is missing or cannot be opened read-write: the one valid KVM skip.
+(def- kvm-unavailable-p () -> bool (!fs-ro !exec)
+  (or (not (sh/exists-p "/dev/kvm"))
+      (not (fx= (at (sh/exec-timeout 10 nil (list "sh" "-c" "[ -c /dev/kvm ] && exec 3<>/dev/kvm") "") 0) 0))))
+
+;; Write script-txt and boot one fresh VM with extra VMM flags, returning #(rc stdout stderr).
+(def- exec-kvm ((vmm str) (elf-path str) (disk str) (script-path str) (flags (list str)) (script-txt str))
+  -> (tuple i64 str str) (!fs-ro !fs !exec)
+  (let ((_ (write-file script-path script-txt)))
+    (sh/exec-timeout 30 nil
+      (append (list vmm "--kernel" elf-path "--disk" disk "--script" script-path) flags) "")))
+
+;; Format a VM failure with its exit status and both (truncated) output streams.
+(def- vm-fail-detail ((rc i64) (out str) (err str)) -> str
+  (cat " kvm_boot exited " (str rc)
+       (if (fx> (len err) 0) (cat " stderr=" (s/rstrip-nl err)) "")
+       (if (fx> (len out) 0) (cat " stdout=" (format-sexp (s/trunc out 200 "..."))) "")))
+
+;; Run one scripted KVM VM boot and verify exact golden stdout; returns "ok", "skip-kvm", or "fail".
+(def- run-kvm-script ((vmm str) (elf-path str) (disk str) (script-path str)
+                      (label str) (steps (list (pair str str))) (allow-skip bool)) -> str (!fs-ro !fs !io !exec)
+  (let* ((res (exec-kvm vmm elf-path disk script-path nil (pairs-to-script steps nil)))
+         (want (pairs-to-golden steps nil))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2)))
+    (cond
+      ((and allow-skip (fx= rc 77) (kvm-unavailable-p))
+       (report-rc77-skip "AlienOS x86-64 KVM boot" out err "/dev/kvm unavailable")
+       "skip-kvm")
+      ((fx= rc 77)
+       (print-err (cat "FAIL: " label " exited 77 (skip) although /dev/kvm opens read-write here"
+                       (vm-fail-detail rc out err)))
+       "fail")
+      ((not (fx= rc 0))
+       (print-err (cat "FAIL: " label (vm-fail-detail rc out err)))
+       "fail")
+      ((not (equal out want))
+       (print-err (describe-diff label want out))
+       "fail")
+      (t "ok"))))
+
+;; Read VM1's backing file directly: exactly 64 KiB, zero except the two payloads it wrote.
+(def- check-vm1-disk ((disk str)) -> bool (!fs-ro !io)
+  (let ((got (read-file disk))
+        (want (expected-vm1-disk)))
+    (cond
+      ((not (fx= (len got) 65536))
+       (print-err (cat "FAIL: " disk " is " (str (len got)) " bytes, expected 65536"))
+       nil)
+      ((equal got want) t)
+      (t
+       (print-err (cat "FAIL: " disk " differs from the expected image at byte "
+                       (str (first-diff got want 0 65536))))
+       nil))))
+
+;; Boot one regression VM on its own zeroed disk and require its stdout, exit status and stderr note.
+(def- run-quirk-case ((vmm str) (elf-path str) (work str) (i i64) (c (vec any))) -> bool (!fs-ro !fs !io !exec)
+  (let* ((label (at c 0))
+         (want (at c 3))
+         (want-rc (at c 4))
+         (needle (at c 5))
+         (disk (cat work "/quirk" (str i) ".img"))
+         (_ (write-file disk (zero-bytes 65536)))
+         (res (exec-kvm vmm elf-path disk (cat work "/quirk" (str i) ".script") (at c 1) (at c 2)))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2)))
+    (cond
+      ((not (fx= rc want-rc))
+       (print-err (cat "FAIL: " label ": expected exit " (str want-rc) "," (vm-fail-detail rc out err)))
+       nil)
+      ((not (equal out want))
+       (print-err (describe-diff label want out))
+       nil)
+      ((or (s/contains err "triple-fault") (and (fx> (len needle) 0) (not (s/contains err needle))))
+       (print-err (cat "FAIL: " label ": stderr " (format-sexp err) " lacks " (format-sexp needle)))
+       nil)
+      (t t))))
+
+;; Run every regression VM in order, stopping at the first failure.
+(def- run-quirk-cases ((vmm str) (elf-path str) (work str) (cases (list (vec any))) (i i64)) -> bool
+  (!fs-ro !fs !io !exec)
+  (cond
+    ((null cases) t)
+    ((run-quirk-case vmm elf-path work i (car cases))
+     (run-quirk-cases vmm elf-path work (cdr cases) (fx+ i 1)))
+    (t nil)))
+
+;; Return the value of a `Key:\tvalue` line from a /proc status listing, or nil.
+(def- status-field ((lines (list str)) (key str)) -> (? str)
+  (cond
+    ((null lines) nil)
+    ((s/starts-with (car lines) key) (s/trim (sub (car lines) (len key) (len (car lines)))))
+    (t (status-field (cdr lines) key))))
+
+;; Return the Cpus_allowed_list this test and the VMM it spawns inherit, or nil when unreadable.
+(def- allowed-cpu-list () -> (? str) (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 10 nil (list "cat" "/proc/self/status") "")))
+    (if (fx= (at r 0) 0) (status-field (s/split-lines (at r 1)) "Cpus_allowed_list:") nil)))
+
+;; True when cpu is in a Linux CPU list split on commas, such as ("0-3" "8" "10-11").
+(def- cpu-in-list-p ((cpu any) (parts (list str))) -> bool
+  (if (null parts)
+    nil
+    (let* ((p (s/trim (car parts)))
+           (dash (s/index-of p "-"))
+           (lo (s/parse-uint (if (fx< dash 0) p (sub p 0 dash))))
+           (hi (s/parse-uint (if (fx< dash 0) p (sub p (fx+ dash 1) (len p))))))
+      (if (and (numberp cpu) (numberp lo) (numberp hi) (<= lo cpu) (<= cpu hi))
+        t
+        (cpu-in-list-p cpu (cdr parts))))))
+
+;; Require CPUs 28,29 whenever this host allows both, and otherwise two allowed fallback CPUs.
+(def- host-cpu-error ((raw str) (allowed str)) -> (? str)
+  (let* ((meta (j/jget-map (cdr (j/decode raw)) "meta" (map)))
+         (cpus (j/jget-vec meta "cpu_set" (vec -1 -1)))
+         (fallback (j/json-true-p (get-or meta "cpu_set_fallback" nil)))
+         (parts (s/split-char allowed ","))
+         (both (and (cpu-in-list-p 28 parts) (cpu-in-list-p 29 parts))))
+    (cond
+      ((and both fallback) (cat "host allows CPUs 28,29 (" allowed ") but the benchmark fell back"))
+      ((and (not both) (not fallback)) (cat "benchmark claims CPUs 28,29 outside the allowed set " allowed))
+      ((not (and (cpu-in-list-p (at cpus 0) parts) (cpu-in-list-p (at cpus 1) parts)))
+       (cat "benchmark pinned CPUs outside the allowed set " allowed))
+      (t nil))))
+
+;; Validate a freshly written bench JSON, including its CPU choice against this host's affinity.
+(def- bench-json-verdict ((json-out str) (out str) (err str)) -> str (!fs-ro !io !exec)
+  (let* ((raw (read-file json-out))
+         (_ (if (fx> (len (s/trim out)) 0) (print (s/rstrip-nl out)) t))
+         (_ (if (and (fx> (len (s/trim err)) 0) (s/contains err "[SKIP]")) (print (s/rstrip-nl err)) t)))
+    (match (validate-bench-json raw)
+      ((r/Err e)
+       (print-err (cat "FAIL: bench JSON schema violation in " json-out ": " e))
+       "fail")
+      ((r/Ok flags)
+       (let* ((allowed (allowed-cpu-list))
+              (cpu-err (if (null allowed) nil (host-cpu-error raw allowed)))
+              (opt-ok (at flags 1)))
+         (cond
+           ((not (null cpu-err))
+            (print-err (cat "FAIL: " cpu-err))
+            "fail")
+           (t
+            (if (null allowed)
+              (print "[SKIP] AlienOS x86-64 boot benchmark CPU-choice check: Cpus_allowed_list unreadable"))
+            (if (and (not opt-ok) (not (s/contains (cat out err) "[SKIP]")))
+              (print "[SKIP] AlienOS x86-64 boot benchmark optional arm: skipped by host"))
+            (if (and opt-ok (not (null allowed))) "ok" "ok-skip"))))))))
+
+;; Run --bench-boot on a fresh 64 KiB bench.img with no pre-existing json-out, then validate the JSON.
+(def- run-bench-json ((vmm str) (elf-path str) (disk str) (probe str) (json-out str)) -> str (!fs-ro !fs !io !exec)
+  (let* ((parent (sh/dirname json-out))
+         (_ (if (and (stringp parent) (fx> (len parent) 0) (not (equal parent ".")))
+              (sh/mkdir-p parent)
+              t))
+         (_ (if (sh/exists-p json-out) (sys-unlink json-out) t))
+         (stale (sh/exists-p json-out))
+         (_ (write-file disk (zero-bytes 65536)))
+         (res (if stale
+                (vec 1 "" "")
+                (sh/exec-timeout 180 nil
+                  (list vmm "--kernel" elf-path "--disk" disk
+                        "--bench-boot" "--baseline" probe "--json" json-out) "")))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2)))
+    (cond
+      (stale
+       (print-err (cat "FAIL: cannot remove pre-existing " json-out))
+       "fail")
+      ((and (fx= rc 77) (sh/exists-p json-out))
+       (print-err (cat "FAIL: --bench-boot exited 77 but still wrote " json-out))
+       "fail")
+      ((and (fx= rc 77) (s/contains out "[SKIP] bench-boot: "))
+       (report-rc77-skip "AlienOS x86-64 boot benchmark" out err "CPU pinning unavailable (exit 77)")
+       "skip-bench")
+      ((not (fx= rc 0))
+       (print-err (cat "FAIL: kvm_boot --bench-boot exited " (str rc) "\n" out err))
+       "fail")
+      ((not (sh/file-p json-out))
+       (print-err (cat "FAIL: --bench-boot did not create " json-out))
+       "fail")
+      (t (bench-json-verdict json-out out err)))))
+
+;; Emit final verdict, reporting [PASS-WITH-SKIPS] whenever any optional check was skipped.
+(def- print-final-pass ((readelf-skipped bool) (bench-status str)) -> i64 !io
+  (let ((any-skip (or readelf-skipped (not (equal bench-status "ok")))))
+    (cond
+      ((not any-skip)
+       (print "[PASS] AlienOS x86-64 boot E2E + bench-boot ok") 0)
+      ((equal bench-status "disabled")
+       (print "[PASS-WITH-SKIPS] AlienOS x86-64 boot E2E (VM1/VM2 + ELF/PVH/MB2 ok; bench-boot disabled)") 0)
+      (t
+       (print "[PASS-WITH-SKIPS] AlienOS x86-64 boot E2E (core checks ok; see [SKIP] lines for optional items)") 0))))
+
+;; Boot VM1, check its disk bytes, cold-boot VM2 on the same file, then run the regression VMs.
+(def- run-functional-vms ((work str) (elf-path str) (vmm str)) -> str (!fs-ro !fs !io !exec)
+  (let* ((disk (cat work "/disk.img"))
+         (_ (write-file disk (zero-bytes 65536)))
+         (v1 (run-kvm-script vmm elf-path disk (cat work "/vm1.script") "VM1" (vm1-steps) t)))
+    (cond
+      ((not (equal v1 "ok")) v1)
+      ((not (check-vm1-disk disk)) "fail")
+      ((not (equal (run-kvm-script vmm elf-path disk (cat work "/vm2.script") "VM2" (vm2-steps) nil) "ok"))
+       "fail")
+      ((not (run-quirk-cases vmm elf-path work (quirk-cases) 0)) "fail")
+      (t "ok"))))
+
+;; Execute all E2E stages inside prepared work directory and return process exit status.
+(def- run-e2e-in-work ((work str) (results-json (? str)) (no-bench bool)) -> i64 (!fs-ro !fs !io !exec)
+  (let ((bstat (run-boot-build work)))
+    (cond
+      ((equal bstat "skip") 0)
+      ((not (equal bstat "ok")) 1)
+      ((not (check-build-artifacts work)) 1)
+      (t
+       (let* ((elf-path (cat work "/alienos-x64.elf"))
+              (vmm (cat work "/kvm_boot"))
+              (probe (cat work "/boot_probe"))
+              (estat (check-kernel-elf elf-path))
+              (vstat (if (equal estat "fail") "fail" (run-functional-vms work elf-path vmm))))
+         (cond
+           ((equal vstat "skip-kvm")
+            (if (not no-bench)
+              (print "[SKIP] AlienOS x86-64 boot benchmark: skipped because KVM boot is unavailable"))
+            0)
+           ((not (equal vstat "ok")) 1)
+           (no-bench
+            (print "[SKIP] AlienOS x86-64 boot benchmark: disabled by --no-bench / ALIEN_OS_BOOT_NO_BENCH")
+            (print-final-pass (equal estat "ok-skip") "disabled"))
+           (t
+            (let* ((json-path (if (null results-json) (cat work "/boot_bench.json") results-json))
+                   (bs (run-bench-json vmm elf-path (cat work "/bench.img") probe json-path)))
+              (cond
+                ((equal bs "skip-bench") 0)
+                ((equal bs "fail") 1)
+                (t (print-final-pass (equal estat "ok-skip") bs)))))))))))
+
+;; Strip optional leading --no-bench flag from CLI argv, returning #(flag-seen remaining-args).
+(def- strip-no-bench-flag ((args (list str))) -> (vec any)
+  (if (and (pairp args) (equal (car args) "--no-bench"))
+    (vec t (cdr args))
+    (vec nil args)))
+
+;; Parse optional [--no-bench] [WORKDIR [RESULTS_JSON]] arguments, run the full E2E boot suite, and clean temp dirs.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((raw-args (cdr (sys-argv)))
+         (parsed (strip-no-bench-flag raw-args))
+         (flag-nb (at parsed 0))
+         (args (at parsed 1))
+         (argc (length args))
+         (env-nb (equal (sh/getenv-or "ALIEN_OS_BOOT_NO_BENCH" "") "1"))
+         (no-bench (or flag-nb env-nb)))
+    (cond
+      ((and (fx= (length raw-args) 1)
+            (or (equal (car raw-args) "-h") (equal (car raw-args) "--help")))
+       (print "Usage: tests/run_os_boot_test.aln [--no-bench] [WORKDIR [RESULTS_JSON]]")
+       0)
+      ((fx> argc 2)
+       (print-err "Usage: tests/run_os_boot_test.aln [--no-bench] [WORKDIR [RESULTS_JSON]]")
+       2)
+      (t
+       (let* ((own-work (fx= argc 0))
+              (raw-work (if own-work (sh/mktemp-dir "alien-os-boot-e2e") (car args)))
+              (raw-json (if (and (fx= argc 2) (fx> (len (cadr args)) 0)) (cadr args) nil)))
+         (if (or (null raw-work) (fx= (len raw-work) 0) (not (sh/mkdir-p raw-work)))
+           (progn (print-err (cat "FAIL: cannot create work directory " (str raw-work))) 1)
+           (let* ((work (to-abs-path raw-work))
+                  (json-out (if (null raw-json) nil (to-abs-path raw-json)))
+                  (rc (run-e2e-in-work work json-out no-bench)))
+             (if own-work (sh/rm-rf work))
+             rc)))))))

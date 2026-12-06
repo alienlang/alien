@@ -539,6 +539,35 @@
       (t (rpc-kem op ws)))))
 
 ;; ---------------------------------------------------------------------------
+;; i64-vec-ntt on transferred vectors
+;; ---------------------------------------------------------------------------
+
+;; A 1.1 MiB i64-vec filled with k; built in a pmap-vec worker it returns as a shared transfer leaf.
+(def- big-leaf ((k i64)) -> i64-vec
+  (i64-vec-make 140000 k))
+
+;; Worker that returns the copied ML-KEM NTT of a transferred leaf (the copy must clear the leaf header flag).
+(def- leaf-ntt ((lv i64-vec)) -> i64-vec
+  (i64-vec-ntt lv 2 0 1))
+
+;; True when worker NTT lanes of leaf i match a fresh constant-polynomial NTT and the shared leaf is unchanged.
+(def- leaf-ok ((vs (vec i64-vec)) (rs (vec i64-vec)) (i i64)) -> bool
+  (let* (((want i64-vec) (i64-vec-ntt (i64-vec-make 256 (fx+ i 1)) 2 0 1))
+         ((got i64-vec) (vec-ref rs i)))
+    (and (fx= (i64-vec-ref got 0) (i64-vec-ref want 0))
+         (fx= (i64-vec-ref got 255) (i64-vec-ref want 255))
+         (fx= (i64-vec-ref got 139999) (fx+ i 1))
+         (fx= (i64-vec-ref (vec-ref vs i) 0) (fx+ i 1)))))
+
+;; Regression: i64-vec-ntt of a pmap-vec transfer leaf inside another worker must not leak the leaf flag.
+(def- t-ntt-leaf ((tl Tally)) -> Tally
+  (let* (((vs (vec i64-vec)) (pmap-vec big-leaf (vec 1 2 3 4 5 6 7 8)))
+         ((rs (vec i64-vec)) (pmap-vec leaf-ntt vs)))
+    (->> tl
+      (ckb "ntt transfer leaf 0" (leaf-ok vs rs 0))
+      (ckb "ntt transfer leaf 7" (leaf-ok vs rs 7)))))
+
+;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
@@ -548,6 +577,7 @@
               (t-sha3-kat)
               (t-sha3-stream)
               (t-ntt)
+              (t-ntt-leaf)
               (t-reduce)
               (t-encode)
               (t-sample)

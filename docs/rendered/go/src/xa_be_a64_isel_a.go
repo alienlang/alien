@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 98 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 99 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3461,5 +3461,33 @@ func xaBeA64SplitRecvDstsEx(dsts any, locMap any, vmap any, fr any, useCntM any,
 // Partition call return destinations into GPR return lanes and `d0..d7` FP/SIMD parcopy pairs.
 func xaBeA64SplitRecvDsts(dsts any, locMap any, vmap any, fr any, fidx any, gprRa any, gprXl any, gprLive any, fpPairs any) any {
 	return xaBeA64SplitRecvDstsEx(dsts, locMap, vmap, fr, nil, fidx, gprRa, gprXl, gprLive, fpPairs)
+}
+
+// `l.fmin` / `l.fmax` (exact `(a < b) ? a : b` / `(a > b) ? a : b`, the select xa-air-opt-l-fminmax-fn fuses) as
+// `fcmp a, b` + `fcsel d, a, b, mi|gt`: an unordered compare sets NZCV to 0011, so `mi` (N) is the ordered less-than
+// and `gt` (Z=0 and N=V) the ordered greater-than, each picking `b` on NaN and on equal (signed-zero) operands
+// exactly as x86-64 minsd/maxsd. Operands outside an FPR use the d30/d31 scratch pair.
+func xaBeA64EmitFminmax(opstr any, dstXloc any, opA any, opB any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	dx := xaBeA64OpFprId(dstXloc)
+	ax := xaBeA64OpFprReg(opA, locMap, vmap, fr)
+	bx := xaBeA64OpFprReg(opB, locMap, vmap, fr)
+	rD := func() any { if (dx >= 0) { return dx }; return 30 }()
+	ra := func() any { if (ax >= 0) { return ax }; return 30 }()
+	rb := func() any { if (bx >= 0) { return bx }; return 31 }()
+	s0 := func() any { if (ax >= 0) { return st }; return xaBeA64LoadOpFprTyped(opA, "f64", ra, locMap, vmap, fr, dataMap, st) }()
+	s1 := func() any { if (bx >= 0) { return s0 }; return xaBeA64LoadOpFprTyped(opB, "f64", rb, locMap, vmap, fr, dataMap, s0) }()
+	__th_1 := s1
+	__th_2 := xaBeA64Emit([]any{alSym("fcmp-d"), ra, rb}, __th_1)
+	__th_3 := xaBeA64Emit(
+		[]any{
+			alSym("fcsel-d"),
+			rD,
+			ra,
+			rb,
+			func() any { if alEqual(opstr, "l.fmin") { return "mi" }; return "gt" }(),
+		},
+		__th_2,
+	)
+	return xaBeA64StoreFpr(dstXloc, rD, fr, __th_3)
 }
 

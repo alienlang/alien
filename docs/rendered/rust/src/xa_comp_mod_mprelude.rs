@@ -5,7 +5,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -2836,14 +2836,15 @@ pub fn xa_dump_air_a64_insts(insts: Val) -> Val {
     }
 }
 
-/// Compile each AIR-L function to symbolic AArch64 MIR and serialize `(fn-lbl n-gc tot-bytes noguard insts jtbls)`.
-pub fn xa_dump_air_a64_fns_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, target: Val, sv_m: Val, acc: Val) -> Val {
+/// Compile each AIR-L function to symbolic AArch64 MIR (with module no-heap-regs facts `nhr`, nil to disable) and
+/// serialize `(fn-lbl n-gc tot-bytes noguard insts jtbls)`.
+pub fn xa_dump_air_a64_fns_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, target: Val, sv_m: Val, nhr: Val, acc: Val) -> Val {
     if funcs.is_none() {
         xa_join_rev(cons(")", acc))
     } else {
         let afn = head(funcs);
         let old_data = xa_cmod_xcmdata(cmod);
-        let res = xa_be_a64_compile_fn_with_tgt_sv(afn, fn_lbl_map, data_map, cmod, None, true, target, sv_m);
+        let res = xa_be_a64_compile_fn_with_tgt_sv_nhr(afn, fn_lbl_map, data_map, cmod, None, true, target, sv_m, nhr);
         if al_truthy(&(xa_air_err_p(res))) {
             panic!("{}", tail(res));
         } else {
@@ -2863,7 +2864,7 @@ pub fn xa_dump_air_a64_fns_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod
                 xa_dump_air_a64_insts(ir_list),
                 xa_cat3(" ", xa_dump_air_mir_jtbls_sexp(jtbls), ")\n")
             );
-            xa_dump_air_a64_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, target, sv_m, cons(entry, acc))
+            xa_dump_air_a64_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, target, sv_m, nhr, cons(entry, acc))
         }
     }
 }
@@ -2887,7 +2888,7 @@ pub fn xa_dump_air_a64_mir_sexp_core(forms: Val, o2: Val) -> Val {
     let sv_m = xa_be_a64_compute_sv_lbls(lfuncs, fn_lbl_map);
     let sh = xa_air_print_mod(hmod);
     let sl = xa_air_print_mod(lmod);
-    let smir = xa_dump_air_a64_fns_loop(lfuncs, fn_lbl_map, data_map, cmod0b, xa_air_ra_target_a64(), sv_m, cons("(\n", None));
+    let smir = xa_dump_air_a64_fns_loop(lfuncs, fn_lbl_map, data_map, cmod0b, xa_air_ra_target_a64(), sv_m, xa_be_a64_user_nhr_fns(lfuncs, cmod0b), cons("(\n", None));
     let mode_str = (if al_truthy(&(o2)) { "\"a64-o2\"" } else { "\"a64\"" });
     xa_cat5(xa_cat4("(xa-air-a64-mir-dump ", mode_str, "\n", sh), "\n", sl, "\n", concat(smir, ")\n"))
 }
@@ -2931,7 +2932,7 @@ pub fn xa_dump_air_a64_s_mir_to(s_forms: Val, out_path: Val) -> Val {
     let _chk = (if head(vr).is_none() { panic!("{}", xa_air_drv_join_errs(nth(1, vr), "")) } else { true });
     let lfuncs = xa_air_mod_funcs(lmod);
     let fn_lbl_map = xa_dump_air_a64_s_lbls(routines, HashMap::new());
-    let smir = xa_dump_air_a64_fns_loop(lfuncs, fn_lbl_map, HashMap::new(), xa_cmod_new(), xa_air_ra_target_a64(), None, cons("(\n", None));
+    let smir = xa_dump_air_a64_fns_loop(lfuncs, fn_lbl_map, HashMap::new(), xa_cmod_new(), xa_air_ra_target_a64(), None, None, cons("(\n", None));
     let src = xa_cat3("(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n", smir, ")\n");
     let _ = write_file(out_path, src);
     "OK"

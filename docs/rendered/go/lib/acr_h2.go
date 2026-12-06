@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 145 fns, 19 structs | 84 effectful]
+// [Alien pure view (go) | 142 fns, 18 structs | 84 effectful]
 // effects: spawn=11
 package acr_h2
 
@@ -148,7 +148,6 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
-func alList(xs ...any) []any { return xs }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
@@ -169,8 +168,6 @@ func alDel(m any, k any) map[any]any {
 }
 func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
-func alQuasiquote(x any) any { return x }
-func alUnquote(x any) any { return x }
 func alNarrow[T any](x any) T {
 	var zero T
 	if x == nil { return zero }
@@ -196,7 +193,7 @@ func alNarrow[T any](x any) T {
 
 // module acr_h2
 
-// export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-max-conn-buffer, acr-h2-max-pending-ctl, acr-h2-max-ctl-frames, acr-h2-reader-window, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-request-async-within, acr-h2-await, acr-h2-reset-stream, acr-h2-cancel-stream, acr-h2-ping, acr-h2-close
+// export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-max-conn-buffer, acr-h2-max-pending-ctl, acr-h2-max-ctl-frames, acr-h2-reader-window, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-request-async-within, acr-h2-await, acr-h2-reset-stream, acr-h2-cancel-stream, acr-h2-ping, acr-h2-close
 
 // import acr_net as net
 
@@ -380,34 +377,11 @@ type HpackErr struct {
 
 func (HpackErr) isHpackDecodeRes() {}
 
-// Tagged union of values stored in HTTP/2 request and response maps.
-type H2Val interface {
-	isH2Val()
-}
+// HTTP/2 request record containing :method, :path, :scheme, :authority, :headers, :trailers, :body.
+type H2ReqMap = map[any]any /* record {:authority string; :body string; :headers map[string]string; :method string; :path string; :scheme string; :trailers map[string]string} */
 
-type H2VInt struct {
-	V int64
-}
-
-func (H2VInt) isH2Val() {}
-
-type H2VStr struct {
-	V string
-}
-
-func (H2VStr) isH2Val() {}
-
-type H2VHdrs struct {
-	V map[string]string
-}
-
-func (H2VHdrs) isH2Val() {}
-
-// HTTP/2 request map containing :method, :path, :scheme, :authority, :headers, :trailers, :body.
-type H2ReqMap = map[AlSym]H2Val
-
-// HTTP/2 response map containing :status, :headers, :body.
-type H2RespMap = map[AlSym]H2Val
+// HTTP/2 response record containing :status, :headers, :body.
+type H2RespMap = map[any]any /* record {:body string; :headers map[string]string; :status int64} */
 
 // Outcome of an HTTP/2 client request; trailers are kept apart from the initial response headers.
 type H2Result interface {
@@ -1139,99 +1113,73 @@ func transportReadExact(tr H2Transport, buf string, need int64, timeoutMs int64)
 	}
 }
 
-// Build a typed HTTP/2 response map with :status, :headers, and :body.
+// Build a typed HTTP/2 response record with :status, :headers, and :body.
 func acrH2Response(status int64, headers map[string]string, body string) H2RespMap {
-	m0 := map[any]any{alSym(":status"): H2VInt{V: status}}
-	m1 := alPut(m0, alSym(":headers"), H2VHdrs{V: headers})
-	m2 := alPut(m1, alSym(":body"), H2VStr{V: body})
-	return m2
+	return map[any]any{alSym(":status"): status, alSym(":headers"): headers, alSym(":body"): body}
 }
 
-// Preserve the typed H2Val patterns while sharing absent-key and wrong-tag handling.
-// macro
-func h2MapField(m any, k any, tag any, fallback any) any {
-	return alQuasiquote(alList(alSym("if"), alList(alSym("has"), alUnquote(m), alUnquote(k)), alList(alSym("match"), alList(alSym("get"), alUnquote(m), alUnquote(k)), alList(alList(alUnquote(tag), alSym("v")), alSym("v")), alList(alSym("_"), alUnquote(fallback))), alUnquote(fallback)))
-}
-
-// Extract a string field from an H2Val map, returning fallback if missing or wrong tag.
-// local
-func h2MapStr(m map[AlSym]H2Val, k AlSym, fallback string) string {
-	return h2MapField(m, k, h2vstr, fallback)
-}
-
-// Extract an integer field from an H2Val map, returning fallback if missing or wrong tag.
-// local
-func h2MapI64(m map[AlSym]H2Val, k AlSym, fallback int64) int64 {
-	return h2MapField(m, k, h2vint, fallback)
-}
-
-// Extract a string-to-string header map from an H2Val map, returning empty map if missing.
-// local
-func h2MapHdrs(m map[AlSym]H2Val, k AlSym) map[string]string {
-	return h2MapField(m, k, h2vhdrs, map[any]any{})
-}
-
-// Return the :method string from an HTTP/2 request map.
+// Return the :method string from an HTTP/2 request record.
 func acrH2ReqMethod(req H2ReqMap) string {
-	return h2MapStr(req, alSym(":method"), "")
+	return alNarrow[string](alGet(req, alSym(":method")))
 }
 
-// Return the :path string from an HTTP/2 request map.
+// Return the :path string from an HTTP/2 request record.
 func acrH2ReqPath(req H2ReqMap) string {
-	return h2MapStr(req, alSym(":path"), "/")
+	return alNarrow[string](alGet(req, alSym(":path")))
 }
 
-// Return the :scheme string from an HTTP/2 request map.
+// Return the :scheme string from an HTTP/2 request record.
 func acrH2ReqScheme(req H2ReqMap) string {
-	return h2MapStr(req, alSym(":scheme"), "http")
+	return alNarrow[string](alGet(req, alSym(":scheme")))
 }
 
-// Return the :authority string from an HTTP/2 request map.
+// Return the :authority string from an HTTP/2 request record.
 func acrH2ReqAuthority(req H2ReqMap) string {
-	return h2MapStr(req, alSym(":authority"), "")
+	return alNarrow[string](alGet(req, alSym(":authority")))
 }
 
-// Return the :headers map from an HTTP/2 request map.
+// Return the :headers map from an HTTP/2 request record.
 func acrH2ReqHeaders(req H2ReqMap) map[string]string {
-	return h2MapHdrs(req, alSym(":headers"))
+	return alNarrow[map[string]string](alGet(req, alSym(":headers")))
 }
 
-// Return the :body string from an HTTP/2 request map.
+// Return the :body string from an HTTP/2 request record.
 func acrH2ReqBody(req H2ReqMap) string {
-	return h2MapStr(req, alSym(":body"), "")
+	return alNarrow[string](alGet(req, alSym(":body")))
 }
 
-// Return the :status code from an HTTP/2 response map.
+// Return the :status code from an HTTP/2 response record.
 func acrH2RespStatus(resp H2RespMap) int64 {
-	return h2MapI64(resp, alSym(":status"), 200)
+	return alNarrow[int64](alGet(resp, alSym(":status")))
 }
 
-// Return the :headers map from an HTTP/2 response map.
+// Return the :headers map from an HTTP/2 response record.
 func acrH2RespHeaders(resp H2RespMap) map[string]string {
-	return h2MapHdrs(resp, alSym(":headers"))
+	return alNarrow[map[string]string](alGet(resp, alSym(":headers")))
 }
 
-// Return the :body string from an HTTP/2 response map.
+// Return the :body string from an HTTP/2 response record.
 func acrH2RespBody(resp H2RespMap) string {
-	return h2MapStr(resp, alSym(":body"), "")
+	return alNarrow[string](alGet(resp, alSym(":body")))
 }
 
 // Return the request trailer fields (kept apart from :headers so trailers never override them).
 func acrH2ReqTrailers(req H2ReqMap) map[string]string {
-	return h2MapHdrs(req, alSym(":trailers"))
+	return alNarrow[map[string]string](alGet(req, alSym(":trailers")))
 }
 
-// Build an HTTP/2 request map from decoded pseudo-headers, regular headers, trailers, and body.
+// Build an HTTP/2 request record from decoded pseudo-headers, regular headers, trailers, and body.
 // local
 func makeReqMap(method string, path string, scheme string, authority string, headers map[string]string, trailers map[string]string, body string) H2ReqMap {
-	m0 := map[any]any{alSym(":method"): H2VStr{V: method}}
-	m1 := alPut(m0, alSym(":path"), H2VStr{V: path})
-	m2 := alPut(m1, alSym(":scheme"), H2VStr{V: scheme})
-	m3 := alPut(m2, alSym(":authority"), H2VStr{V: authority})
-	m4 := alPut(m3, alSym(":headers"), H2VHdrs{V: headers})
-	m5 := alPut(m4, alSym(":trailers"), H2VHdrs{V: trailers})
-	m6 := alPut(m5, alSym(":body"), H2VStr{V: body})
-	return m6
+	return map[any]any{
+		alSym(":method"): method,
+		alSym(":path"): path,
+		alSym(":scheme"): scheme,
+		alSym(":authority"): authority,
+		alSym(":headers"): headers,
+		alSym(":trailers"): trailers,
+		alSym(":body"): body,
+	}
 }
 
 // Return the default receive body bound (16 MiB) applied by servers and clients.
@@ -1771,9 +1719,15 @@ func h2SrvReaderLoop(tr H2Transport, buf string, maxFrame int64, coord AlPid[H2s
 // !caps: (!io !actors !e)
 func srvWorkerRun(handler func(H2ReqMap) H2RespMap, writer AlPid[H2writercmd], coord AlPid[H2srvcoordmsg], sid int64, req H2ReqMap) bool {
 	resp := handler(req)
-	body := acrH2RespBody(resp)
-	send(writer, h2wsendresp(sid, acrH2RespStatus(resp), acrH2RespHeaders(resp), body))
-	send(coord, h2srvworkerdone(sid, self(), srvSmallJobP(acrH2ReqBody(req), body)))
+	body := alGet(resp, alSym(":body"))
+	send(
+		writer,
+		h2wsendresp(sid, alGet(resp, alSym(":status")), alGet(resp, alSym(":headers")), body),
+	)
+	send(
+		coord,
+		h2srvworkerdone(sid, self(), srvSmallJobP(alNarrow[string](alGet(req, alSym(":body"))), body)),
+	)
 	return true
 }
 

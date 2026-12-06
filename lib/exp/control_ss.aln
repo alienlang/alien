@@ -1,0 +1,962 @@
+;;; lib/exp/control_ss.aln -- Pure state-space systems, ZOH c2d expm, ctrb/obsv, Bode margins & anti-windup PID.
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero raises on invalid or wide-int inputs.
+;;; Every exported integer struct field and parameter takes `int` and validates fixnum bounds and `ControlLimits`
+;;; before allocation. Provides StateSpace validation, scaling-and-squaring [6/6] Pade matrix exponential
+;;; (`ctrl-expm`, `ctrl-c2d`), controllability/observability/SVD rank, native complex LU MIMO Bode sweeps,
+;;; DC + eigenvalue-guided stability margins, and trapezoidal back-calculation anti-windup PID.
+
+(module exp.control_ss
+  (export ControlLimits make-controllimits controllimits-max-states controllimits-max-inputs
+          controllimits-max-outputs controllimits-max-cells controllimits-max-horizon
+          controllimits-max-iters controllimits-max-freqs
+          ctrl-default-limits ctrl-check-limits
+          StateSpace make-statespace statespace-a statespace-b statespace-c statespace-d
+          statespace-n statespace-m statespace-p
+          ctrl-ss-new ctrl-ss-validate ctrl-expm ctrl-c2d
+          ctrl-ctrb ctrl-obsv ctrl-rank ctrl-rank-tol ctrl-controllable? ctrl-observable?
+          BodePoint make-bodepoint bodepoint-omega bodepoint-real bodepoint-imag
+          bodepoint-mag-db bodepoint-phase-deg bodepoint-p bodepoint-m
+          StabilityMargins make-stabilitymargins stabilitymargins-gain-margin
+          stabilitymargins-gain-margin-db stabilitymargins-phase-margin-deg
+          stabilitymargins-w-pc stabilitymargins-w-gc
+          ctrl-bode-point ctrl-bode ctrl-margins ctrl-margins-io
+          PidConfig make-pidconfig pidconfig-kp pidconfig-ki pidconfig-kd pidconfig-n-filter
+          pidconfig-kb pidconfig-u-min pidconfig-u-max pidconfig-dt
+          PidState make-pidstate pidstate-integrator pidstate-deriv-state
+          pidstate-prev-error pidstate-initialized
+          PidStepResult make-pidstepresult pidstepresult-u pidstepresult-u-unsat pidstepresult-state
+          ctrl-pid-init ctrl-pid-step)
+
+  (import result :as r)
+  (import exp.control_num :as cn)
+  (import exp.linalg :as la)
+  (import exp.ml.math_pure :as math)
+  (import exp.ml.num :as num)
+
+  ;; Hard resource budgets validated before every matrix, horizon, or frequency allocation.
+  (struct ControlLimits
+    (max-states int)
+    (max-inputs int)
+    (max-outputs int)
+    (max-cells int)
+    (max-horizon int)
+    (max-iters int)
+    (max-freqs int))
+
+  ;; Row-major linear time-invariant state-space system (A: n*n, B: n*m, C: p*n, D: p*m).
+  (struct StateSpace
+    (a f64-vec)
+    (b f64-vec)
+    (c f64-vec)
+    (d f64-vec)
+    (n int)
+    (m int)
+    (p int))
+
+  ;; MIMO frequency-response sample G(j*omega) in row-major p x m layout.
+  (struct BodePoint
+    (omega f64)
+    (real f64-vec)
+    (imag f64-vec)
+    (mag-db f64-vec)
+    (phase-deg f64-vec)
+    (p int)
+    (m int))
+
+  ;; Classical SISO gain and phase stability margins; -1.0 frequency means no crossover found.
+  (struct StabilityMargins
+    (gain-margin f64)
+    (gain-margin-db f64)
+    (phase-margin-deg f64)
+    (w-pc f64)
+    (w-gc f64))
+
+  ;; Discrete PID controller configuration with filtered derivative N and back-calculation gain Kb.
+  (struct PidConfig
+    (kp f64)
+    (ki f64)
+    (kd f64)
+    (n-filter f64)
+    (kb f64)
+    (u-min f64)
+    (u-max f64)
+    (dt f64))
+
+  ;; Immutable discrete PID internal state carried between sample steps.
+  (struct PidState
+    (integrator f64)
+    (deriv-state f64)
+    (prev-error f64)
+    (initialized bool))
+
+  ;; Output of one discrete PID update: saturated control, unsaturated control, and next state.
+  (struct PidStepResult
+    (u f64)
+    (u-unsat f64)
+    (state PidState))
+
+  ;; Holds a refined frequency crossover together with its complex transfer value G(j*w).
+  (struct RootEval
+    (w f64)
+    (re f64)
+    (im f64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Module-private unboxed scalar helpers & ControlLimits validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Module-private unboxed finiteness predicate.
+  (def- ffin? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Module-private unboxed absolute value.
+  (def- fabs ((x f64)) -> f64
+    (cond
+      ((f64< x 0.0) (f64- 0.0 x))
+      ((f64= x 0.0) 0.0)
+      (t x)))
+
+  ;; Module-private unboxed max.
+  (def- fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+  ;; Module-private unboxed min.
+  (def- fmin ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+
+  ;; Module-private unboxed overflow-safe hypot.
+  (def- fhypot ((a f64) (b f64)) -> f64
+    (let* ((aa (fabs a)) (bb (fabs b)) (hi (fmax aa bb)) (lo (fmin aa bb)))
+      (if (f64= hi 0.0)
+        0.0
+        (let ((q (f64/ lo hi)))
+          (f64* hi (f64sqrt (f64+ 1.0 (f64* q q))))))))
+
+  ;; 4x-unrolled unit-stride dot product (6 params -> raw unboxed f64 ABI, zero boxing).
+  (def- dot-rr ((a f64-vec) (b f64-vec) (ia i64) (ib i64) (left i64) (acc f64)) -> f64
+    (cond
+      ((fx>= left 4)
+       (let* ((a0 (f64+ acc (f64* (f64-vec-ref a ia) (f64-vec-ref b ib))))
+              (a1 (f64+ a0 (f64* (f64-vec-ref a (fx+ ia 1)) (f64-vec-ref b (fx+ ib 1)))))
+              (a2 (f64+ a1 (f64* (f64-vec-ref a (fx+ ia 2)) (f64-vec-ref b (fx+ ib 2)))))
+              (a3 (f64+ a2 (f64* (f64-vec-ref a (fx+ ia 3)) (f64-vec-ref b (fx+ ib 3))))))
+         (dot-rr a b (fx+ ia 4) (fx+ ib 4) (fx- left 4) a3)))
+      ((fx<= left 0) acc)
+      (t (dot-rr a b (fx+ ia 1) (fx+ ib 1) (fx- left 1)
+           (f64+ acc (f64* (f64-vec-ref a ia) (f64-vec-ref b ib)))))))
+
+  ;; Returns conservative default caps well within Alien's 33,554,432 vector lane ceiling.
+  (def ctrl-default-limits () -> ControlLimits
+    (make-controllimits 256 128 128 4194304 512 10000 100000))
+
+  ;; Validates all ControlLimits ceilings before any scratch or result allocation.
+  (def ctrl-check-limits ((l ControlLimits)) -> bool
+    (and (cn/ctrl-bounded-int? (controllimits-max-states l) 1 2048)
+         (cn/ctrl-bounded-int? (controllimits-max-inputs l) 1 2048)
+         (cn/ctrl-bounded-int? (controllimits-max-outputs l) 1 2048)
+         (cn/ctrl-bounded-int? (controllimits-max-cells l) 1 33554432)
+         (cn/ctrl-bounded-int? (controllimits-max-horizon l) 1 4096)
+         (cn/ctrl-bounded-int? (controllimits-max-iters l) 1 1000000)
+         (cn/ctrl-bounded-int? (controllimits-max-freqs l) 1 33554432)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; StateSpace validation, [6/6] Pade matrix exponential, and ZOH c2d
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates StateSpace dimensions, cell budgets, buffer lengths, and finiteness.
+  (def ctrl-ss-new ((a f64-vec) (b f64-vec) (c f64-vec) (d f64-vec)
+                    (n int) (m int) (p int) (limits ControlLimits)) -> (r/Result StateSpace str)
+    (if (not (ctrl-check-limits limits))
+      (r/Err "control: invalid ControlLimits")
+      (let ((ms (cn/ctrl-lane (controllimits-max-states limits)))
+            (mi (cn/ctrl-lane (controllimits-max-inputs limits)))
+            (mo (cn/ctrl-lane (controllimits-max-outputs limits)))
+            (mc (cn/ctrl-lane (controllimits-max-cells limits))))
+        (cond
+          ((not (cn/ctrl-bounded-int? n 1 ms)) (r/Err "control: state dimension n out of bounds"))
+          ((not (cn/ctrl-bounded-int? m 1 mi)) (r/Err "control: input dimension m out of bounds"))
+          ((not (cn/ctrl-bounded-int? p 1 mo)) (r/Err "control: output dimension p out of bounds"))
+          (t (let* ((ni (cn/ctrl-lane n)) (mi0 (cn/ctrl-lane m)) (pi0 (cn/ctrl-lane p))
+                    (nn (cn/ctrl-checked-mul ni ni mc))
+                    (nm (cn/ctrl-checked-mul ni mi0 mc))
+                    (pn (cn/ctrl-checked-mul pi0 ni mc))
+                    (pm (cn/ctrl-checked-mul pi0 mi0 mc)))
+               (cond
+                 ((or (fx< nn 0) (fx< nm 0) (fx< pn 0) (fx< pm 0))
+                  (r/Err "control: state-space matrix exceeds max-cells"))
+                 ((not (and (fx= (f64-vec-len a) nn) (fx= (f64-vec-len b) nm)
+                            (fx= (f64-vec-len c) pn) (fx= (f64-vec-len d) pm)))
+                  (r/Err "control: state-space matrix buffer length mismatch"))
+                 ((not (and (cn/ctrl-vec-finite? a) (cn/ctrl-vec-finite? b)
+                            (cn/ctrl-vec-finite? c) (cn/ctrl-vec-finite? d)))
+                  (r/Err "control: state-space contains NaN or Inf"))
+                 (t (r/Ok (make-statespace a b c d ni mi0 pi0))))))))))
+
+  ;; Re-validates an existing StateSpace record (guards raw make-statespace callers).
+  (def ctrl-ss-validate ((ss StateSpace) (limits ControlLimits)) -> (r/Result StateSpace str)
+    (ctrl-ss-new (statespace-a ss) (statespace-b ss) (statespace-c ss) (statespace-d ss)
+      (statespace-n ss) (statespace-m ss) (statespace-p ss) limits))
+
+  ;; Finds smallest non-negative integer s such that norm1 / 2^s <= 0.25 (capped at s = 60).
+  (def- expm-scale-pow ((norm1 f64) (s i64) (pow2 f64)) -> (pair i64 f64)
+    (if (or (not (f64> norm1 (f64* 0.25 pow2))) (fx>= s 60))
+      (cons s pow2)
+      (expm-scale-pow norm1 (fx+ s 1) (f64* pow2 2.0))))
+
+  ;; Builds linear combination c0 * I + c2 * X2 + c4 * X4 + c6 * X6 for [6/6] Pade polynomials.
+  (def- pade-poly-loop ((x2 f64-vec) (x4 f64-vec) (x6 f64-vec) (out !f64-vec)
+                        (n i64) (c0 f64) (c2 f64) (c4 f64) (c6 f64) (i i64) (j i64) (idx i64)) -> f64-vec
+    (cond
+      ((fx>= i n) out)
+      ((fx>= j n) (pade-poly-loop x2 x4 x6 out n c0 c2 c4 c6 (fx+ i 1) 0 idx))
+      (t (let* ((diag (if (fx= i j) c0 0.0))
+                (v (f64+ diag
+                     (f64+ (f64* c2 (f64-vec-ref x2 idx))
+                       (f64+ (f64* c4 (f64-vec-ref x4 idx))
+                         (if (f64= c6 0.0) 0.0 (f64* c6 (f64-vec-ref x6 idx))))))))
+           (pade-poly-loop x2 x4 x6 (f64-vec-set out idx v) n c0 c2 c4 c6 i (fx+ j 1) (fx+ idx 1))))))
+
+  ;; Repeatedly squares matrix E exactly s times, checking finiteness on every step.
+  (def- expm-square ((e f64-vec) (n i64) (s i64)) -> (r/Result f64-vec str)
+    (if (fx<= s 0)
+      (if (cn/ctrl-vec-finite? e) (r/Ok e) (r/Err "control: matrix exponential overflowed"))
+      (let ((e2 (cn/mat-mul e e n n n)))
+        (if (cn/ctrl-vec-finite? e2)
+          (expm-square e2 n (fx- s 1))
+          (r/Err "control: matrix exponential overflowed")))))
+
+  ;; Computes matrix exponential exp(M) via scaling-and-squaring with [6/6] Pade approximant.
+  (def ctrl-expm ((a f64-vec) (n int) (limits ControlLimits)) -> (r/Result f64-vec str)
+    (if (not (ctrl-check-limits limits))
+      (r/Err "control: invalid ControlLimits")
+      (let ((mc (cn/ctrl-lane (controllimits-max-cells limits)))
+            (ms (fx+ (cn/ctrl-lane (controllimits-max-states limits))
+                     (cn/ctrl-lane (controllimits-max-inputs limits)))))
+        (if (not (cn/ctrl-bounded-int? n 1 ms))
+          (r/Err "control: expm dimension out of bounds")
+          (let* ((ni (cn/ctrl-lane n))
+                 (nn (cn/ctrl-checked-mul ni ni mc))
+                 (aug (cn/ctrl-checked-mul ni (fx* 2 ni) mc)))
+            (cond
+              ((or (fx< nn 0) (fx< aug 0)) (r/Err "control: expm matrix exceeds max-cells"))
+              ((not (fx= (f64-vec-len a) nn)) (r/Err "control: expm buffer length mismatch"))
+              ((not (cn/ctrl-vec-finite? a)) (r/Err "control: expm matrix contains NaN or Inf"))
+              (t (let ((n1 (cn/mat-norm-1 a ni ni)))
+                   (cond
+                     ((not (ffin? n1)) (r/Err "control: expm matrix norm overflow"))
+                     ((f64= n1 0.0) (r/Ok (cn/mat-eye ni)))
+                     (t (let* ((sp (expm-scale-pow n1 0 1.0))
+                               (s (car sp))
+                               (pow2 (cdr sp)))
+                          (if (f64> n1 (f64* 0.25 pow2))
+                            (r/Err "control: expm matrix norm exceeds scaling ceiling")
+                            (let* ((x (cn/mat-scale a (f64/ 1.0 pow2)))
+                                   (x2 (cn/mat-mul x x ni ni ni))
+                                   (x4 (cn/mat-mul x2 x2 ni ni ni))
+                                   (x6 (cn/mat-mul x2 x4 ni ni ni))
+                                   (tmat (pade-poly-loop x2 x4 x6 (f64-vec-make nn 0.0)
+                                           ni 332640.0 10080.0 42.0 0.0 0 0 0))
+                                   (u (cn/mat-mul x tmat ni ni ni))
+                                   (v (pade-poly-loop x2 x4 x6 (f64-vec-make nn 0.0)
+                                        ni 665280.0 75600.0 840.0 1.0 0 0 0))
+                                   (d6 (cn/mat-sub v u))
+                                   (u2 (cn/mat-scale u 2.0)))
+                              (match (cn/lu-solve-mat d6 u2 ni ni)
+                                ((r/Err e) (r/Err e))
+                                ((r/Ok rdiff)
+                                 (expm-square (cn/mat-add (cn/mat-eye ni) rdiff) ni s))))))))))))))))
+
+  ;; Packs augmented ZOH matrix [[A*dt, B*dt], [0, 0]] of size (n + m) x (n + m).
+  (def- zoh-pack ((a f64-vec) (b f64-vec) (dt f64) (out !f64-vec) (n i64) (m i64) (q i64) (r i64) (c i64)) -> f64-vec
+    (cond
+      ((fx>= r n) out)
+      ((fx>= c q) (zoh-pack a b dt out n m q (fx+ r 1) 0))
+      ((fx< c n)
+       (zoh-pack a b dt (f64-vec-set out (fx+ (fx* r q) c) (f64* dt (f64-vec-ref a (fx+ (fx* r n) c))))
+         n m q r (fx+ c 1)))
+      (t (zoh-pack a b dt (f64-vec-set out (fx+ (fx* r q) c) (f64* dt (f64-vec-ref b (fx+ (fx* r m) (fx- c n)))))
+           n m q r (fx+ c 1)))))
+
+  ;; Extracts top-left n x n block Ad and top-right n x m block Bd from exp(M).
+  (def- zoh-extract ((e f64-vec) (ad !f64-vec) (bd !f64-vec) (n i64) (m i64) (q i64) (r i64) (c i64))
+      -> (pair f64-vec f64-vec)
+    (cond
+      ((fx>= r n) (cons ad bd))
+      ((fx>= c q) (zoh-extract e ad bd n m q (fx+ r 1) 0))
+      ((fx< c n)
+       (zoh-extract e (f64-vec-set ad (fx+ (fx* r n) c) (f64-vec-ref e (fx+ (fx* r q) c))) bd n m q r (fx+ c 1)))
+      (t (zoh-extract e ad (f64-vec-set bd (fx+ (fx* r m) (fx- c n)) (f64-vec-ref e (fx+ (fx* r q) c)))
+           n m q r (fx+ c 1)))))
+
+  ;; Exact zero-order-hold continuous-to-discrete conversion via augmented [6/6] Pade expm.
+  (def ctrl-c2d ((ss StateSpace) (dt f64) (limits ControlLimits)) -> (r/Result StateSpace str)
+    (if (not (and (ffin? dt) (f64> dt 0.0)))
+      (r/Err "control: c2d sample time dt must be finite and positive")
+      (match (ctrl-ss-validate ss limits)
+        ((r/Err e) (r/Err e))
+        ((r/Ok vss)
+         (let* ((n (cn/ctrl-lane (statespace-n vss)))
+                (m (cn/ctrl-lane (statespace-m vss)))
+                (p (cn/ctrl-lane (statespace-p vss)))
+                (q (fx+ n m))
+                (mc (cn/ctrl-lane (controllimits-max-cells limits)))
+                (qq (cn/ctrl-checked-mul q q mc))
+                (aug2 (cn/ctrl-checked-mul q (fx* 2 q) mc)))
+           (if (or (fx< qq 0) (fx< aug2 0))
+             (r/Err "control: c2d augmented matrix exceeds max-cells")
+             (let ((mat (zoh-pack (statespace-a vss) (statespace-b vss) dt (f64-vec-make qq 0.0) n m q 0 0)))
+               (if (not (cn/ctrl-vec-finite? mat))
+                 (r/Err "control: c2d dt scaling overflowed")
+                 (match (ctrl-expm mat q limits)
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok em)
+                    (let ((ab (zoh-extract em (f64-vec-make (fx* n n) 0.0) (f64-vec-make (fx* n m) 0.0) n m q 0 0)))
+                      (r/Ok (make-statespace (car ab) (cdr ab) (statespace-c vss) (statespace-d vss) n m p)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Controllability, observability, and SVD-based numerical matrix rank
+  ;; ---------------------------------------------------------------------------
+
+  ;; Copies block T (n x m) into columns [col0, col0+m) of controllability matrix C (n x (n*m)).
+  (def- ctrb-copy ((blk f64-vec) (out !f64-vec) (n i64) (m i64) (nm i64) (col0 i64) (r i64) (c i64)) -> !f64-vec
+    (cond
+      ((fx>= r n) out)
+      ((fx>= c m) (ctrb-copy blk out n m nm col0 (fx+ r 1) 0))
+      (t (ctrb-copy blk
+           (f64-vec-set out (fx+ (fx* r nm) (fx+ col0 c)) (f64-vec-ref blk (fx+ (fx* r m) c)))
+           n m nm col0 r (fx+ c 1)))))
+
+  ;; Iteratively fills [B, A*B, ..., A^(n-1)*B] while checking for overflow.
+  (def- ctrb-loop ((a f64-vec) (blk f64-vec) (out !f64-vec) (n i64) (m i64) (nm i64) (k i64)) -> (r/Result f64-vec str)
+    (if (not (cn/ctrl-vec-finite? blk))
+      (r/Err "control: controllability matrix overflowed")
+      (let (((o1 !f64-vec) (ctrb-copy blk out n m nm (fx* k m) 0 0)))
+        (if (fx>= (fx+ k 1) n)
+          (r/Ok o1)
+          (ctrb-loop a (cn/mat-mul a blk n n m) o1 n m nm (fx+ k 1))))))
+
+  ;; Builds the n x (n*m) controllability matrix [B, AB, ..., A^(n-1)B].
+  (def ctrl-ctrb ((ss StateSpace) (limits ControlLimits)) -> (r/Result f64-vec str)
+    (match (ctrl-ss-validate ss limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok vss)
+       (let* ((n (cn/ctrl-lane (statespace-n vss)))
+              (m (cn/ctrl-lane (statespace-m vss)))
+              (mc (cn/ctrl-lane (controllimits-max-cells limits)))
+              (nm (cn/ctrl-checked-mul n m mc))
+              (tot (cn/ctrl-checked-mul n nm mc)))
+         (if (or (fx< nm 0) (fx< tot 0))
+           (r/Err "control: controllability matrix exceeds max-cells")
+           (ctrb-loop (statespace-a vss) (statespace-b vss) (f64-vec-make tot 0.0) n m nm 0))))))
+
+  ;; Copies block T (p x n) into rows [k*p, (k+1)*p) of observability matrix O ((n*p) x n).
+  (def- obsv-copy ((blk f64-vec) (out !f64-vec) (off i64) (i i64) (cnt i64)) -> !f64-vec
+    (if (fx>= i cnt)
+      out
+      (obsv-copy blk (f64-vec-set out (fx+ off i) (f64-vec-ref blk i)) off (fx+ i 1) cnt)))
+
+  ;; Iteratively fills [C; C*A; ...; C*A^(n-1)] while checking for overflow.
+  (def- obsv-loop ((a f64-vec) (blk f64-vec) (out !f64-vec) (n i64) (p i64) (pn i64) (k i64)) -> (r/Result f64-vec str)
+    (if (not (cn/ctrl-vec-finite? blk))
+      (r/Err "control: observability matrix overflowed")
+      (let (((o1 !f64-vec) (obsv-copy blk out (fx* k pn) 0 pn)))
+        (if (fx>= (fx+ k 1) n)
+          (r/Ok o1)
+          (obsv-loop a (cn/mat-mul blk a p n n) o1 n p pn (fx+ k 1))))))
+
+  ;; Builds the (n*p) x n observability matrix [C; CA; ...; CA^(n-1)].
+  (def ctrl-obsv ((ss StateSpace) (limits ControlLimits)) -> (r/Result f64-vec str)
+    (match (ctrl-ss-validate ss limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok vss)
+       (let* ((n (cn/ctrl-lane (statespace-n vss)))
+              (p (cn/ctrl-lane (statespace-p vss)))
+              (mc (cn/ctrl-lane (controllimits-max-cells limits)))
+              (pn (cn/ctrl-checked-mul p n mc))
+              (tot (cn/ctrl-checked-mul n pn mc)))
+         (if (or (fx< pn 0) (fx< tot 0))
+           (r/Err "control: observability matrix exceeds max-cells")
+           (obsv-loop (statespace-a vss) (statespace-c vss) (f64-vec-make tot 0.0) n p pn 0))))))
+
+  ;; Computes exact numerical matrix rank using scale-invariant thin SVD (automatic threshold).
+  (def ctrl-rank ((mat f64-vec) (rows int) (cols int) (limits ControlLimits)) -> (r/Result int str)
+    (if (not (ctrl-check-limits limits))
+      (r/Err "control: invalid ControlLimits")
+      (let ((mc (cn/ctrl-lane (controllimits-max-cells limits))))
+        (if (not (and (cn/ctrl-bounded-int? rows 1 mc) (cn/ctrl-bounded-int? cols 1 mc)))
+          (r/Err "control: rank dimensions out of bounds")
+          (let* ((r0 (cn/ctrl-lane rows)) (c0 (cn/ctrl-lane cols))
+                 (tot (cn/ctrl-checked-mul r0 c0 mc)))
+            (cond
+              ((or (fx< tot 0) (fx> tot (la/mat-max-elems)))
+               (r/Err "control: matrix exceeds rank cell limit"))
+              ((not (fx= (f64-vec-len mat) tot)) (r/Err "control: rank matrix buffer length mismatch"))
+              ((not (cn/ctrl-vec-finite? mat)) (r/Err "control: rank matrix contains NaN or Inf"))
+              (t (match (la/mat-new r0 c0 mat)
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok m) (match (la/mat-rank m) ((r/Err e) (r/Err e)) ((r/Ok rk) (r/Ok rk))))))))))))
+
+  ;; Computes numerical matrix rank counting singular values strictly above tol >= 0.
+  (def ctrl-rank-tol ((mat f64-vec) (rows int) (cols int) (tol f64) (limits ControlLimits)) -> (r/Result int str)
+    (if (or (not (ctrl-check-limits limits)) (not (ffin? tol)) (f64< tol 0.0))
+      (r/Err "control: invalid limits or negative rank tolerance")
+      (let ((mc (cn/ctrl-lane (controllimits-max-cells limits))))
+        (if (not (and (cn/ctrl-bounded-int? rows 1 mc) (cn/ctrl-bounded-int? cols 1 mc)))
+          (r/Err "control: rank dimensions out of bounds")
+          (let* ((r0 (cn/ctrl-lane rows)) (c0 (cn/ctrl-lane cols))
+                 (tot (cn/ctrl-checked-mul r0 c0 mc)))
+            (cond
+              ((or (fx< tot 0) (fx> tot (la/mat-max-elems)))
+               (r/Err "control: matrix exceeds rank cell limit"))
+              ((not (fx= (f64-vec-len mat) tot)) (r/Err "control: rank matrix buffer length mismatch"))
+              ((not (cn/ctrl-vec-finite? mat)) (r/Err "control: rank matrix contains NaN or Inf"))
+              (t (match (la/mat-new r0 c0 mat)
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok m) (match (la/mat-rank-tol m tol) ((r/Err e) (r/Err e)) ((r/Ok rk) (r/Ok rk))))))))))))
+
+  ;; Returns t iff the state-space pair (A, B) has full controllability rank n.
+  (def ctrl-controllable? ((ss StateSpace) (limits ControlLimits)) -> (r/Result bool str)
+    (match (ctrl-ctrb ss limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok cm)
+       (let ((n (cn/ctrl-lane (statespace-n ss))) (m (cn/ctrl-lane (statespace-m ss))))
+         (match (ctrl-rank cm n (fx* n m) limits)
+           ((r/Err e) (r/Err e))
+           ((r/Ok rk) (r/Ok (= rk n))))))))
+
+  ;; Returns t iff the state-space pair (A, C) has full observability rank n.
+  (def ctrl-observable? ((ss StateSpace) (limits ControlLimits)) -> (r/Result bool str)
+    (match (ctrl-obsv ss limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok om)
+       (let ((n (cn/ctrl-lane (statespace-n ss))) (p (cn/ctrl-lane (statespace-p ss))))
+         (match (ctrl-rank om (fx* n p) n limits)
+           ((r/Err e) (r/Err e))
+           ((r/Ok rk) (r/Ok (= rk n))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Native complex LU solver for (j*omega*I - A) X = B, MIMO Bode & margins
+  ;; ---------------------------------------------------------------------------
+
+  ;; Packs interleaved complex augmented system [(j*omega*I - A) | B] into 2 * n * (n + m) lanes.
+  (def- pack-caug ((a f64-vec) (b f64-vec) (aug !f64-vec) (omega f64)
+                   (n i64) (m i64) (s i64) (r i64) (c i64)) -> !f64-vec
+    (cond
+      ((fx>= r n) aug)
+      ((fx>= c s) (pack-caug a b aug omega n m s (fx+ r 1) 0))
+      ((fx< c n)
+       (let* ((dst (fxshl (fx+ (fx* r s) c) 1))
+              ((w1 !f64-vec) (f64-vec-set aug dst (f64- 0.0 (f64-vec-ref a (fx+ (fx* r n) c))))))
+         (pack-caug a b (if (fx= r c) (f64-vec-set w1 (fx+ dst 1) omega) w1) omega n m s r (fx+ c 1))))
+      (t (let ((dst (fxshl (fx+ (fx* r s) c) 1)))
+           (pack-caug a b (f64-vec-set aug dst (f64-vec-ref b (fx+ (fx* r m) (fx- c n))))
+             omega n m s r (fx+ c 1))))))
+
+  ;; Finds row p in [k, n) maximizing |aug[p, k]| and continues complex forward elimination.
+  (def- clu-pivot ((aug !f64-vec) (n i64) (s i64) (tol f64) (k i64) (i i64) (best-r i64) (best-m f64))
+      -> (r/Result f64-vec str)
+    (if (fx>= i n)
+      (if (or (not (ffin? best-m)) (not (f64> best-m tol)))
+        (r/Err "control: pole on jw axis (singular jwI - A)")
+        (let* (((w1 !f64-vec) (cswap-rows aug s k best-r k))
+               (s2 (fxshl s 1)) (k2 (fxshl k 1)) (kb (fx* k s2))
+               (kk (fx+ kb k2))
+               (pr (f64-vec-ref w1 kk)) (pi (f64-vec-ref w1 (fx+ kk 1))))
+          (clu-fwd (clu-elim-col w1 n s2 k2 kb pr pi (fx+ k 1) (fx+ kb s2)) n s tol (fx+ k 1))))
+      (let* ((idx (fxshl (fx+ (fx* i s) k) 1))
+             (mag (fhypot (f64-vec-ref aug idx) (f64-vec-ref aug (fx+ idx 1)))))
+        (if (f64> mag best-m)
+          (clu-pivot aug n s tol k (fx+ i 1) i mag)
+          (clu-pivot aug n s tol k (fx+ i 1) best-r best-m)))))
+
+  ;; Swaps two complex rows across columns [c, s) in the interleaved augmented buffer.
+  (def- cswap-rows ((aug !f64-vec) (s i64) (r1 i64) (r2 i64) (c i64)) -> !f64-vec
+    (if (or (fx= r1 r2) (fx>= c s))
+      aug
+      (let* ((i1 (fxshl (fx+ (fx* r1 s) c) 1)) (i2 (fxshl (fx+ (fx* r2 s) c) 1))
+             (tr1 (f64-vec-ref aug i1)) (ti1 (f64-vec-ref aug (fx+ i1 1)))
+             (tr2 (f64-vec-ref aug i2)) (ti2 (f64-vec-ref aug (fx+ i2 1)))
+             ((w1 !f64-vec) (f64-vec-set (f64-vec-set aug i1 tr2) (fx+ i1 1) ti2)))
+        (cswap-rows (f64-vec-set (f64-vec-set w1 i2 tr1) (fx+ i2 1) ti1) s r1 r2 (fx+ c 1)))))
+
+  ;; Subtracts (qr + j*qi) * row(k) from row(i) across remaining complex lanes (6 params -> unboxed qr, qi).
+  (def- celim-row ((aug !f64-vec) (ip i64) (kp i64) (rem i64) (qr f64) (qi f64)) -> !f64-vec
+    (if (fx<= rem 0)
+      aug
+      (let* ((kr (f64-vec-ref aug kp)) (ki (f64-vec-ref aug (fx+ kp 1)))
+             (nr (f64- (f64-vec-ref aug ip) (f64- (f64* qr kr) (f64* qi ki))))
+             (ni (f64- (f64-vec-ref aug (fx+ ip 1)) (f64+ (f64* qr ki) (f64* qi kr)))))
+        (celim-row (f64-vec-set (f64-vec-set aug ip nr) (fx+ ip 1) ni)
+          (fx+ ip 2) (fx+ kp 2) (fx- rem 2) qr qi))))
+
+  ;; Eliminates all rows below pivot k in the complex augmented matrix using inline Smith division.
+  (def- clu-elim-col ((aug !f64-vec) (n i64) (s2 i64) (k2 i64) (kb i64) (pr f64) (pi f64) (i i64) (ib i64)) -> !f64-vec
+    (if (fx>= i n)
+      aug
+      (let* ((ik (fx+ ib k2))
+             (ar (f64-vec-ref aug ik))
+             (ai (f64-vec-ref aug (fx+ ik 1)))
+             (rem (fx- s2 (fx+ k2 2))))
+        (cond
+          ((and (f64= ar 0.0) (f64= ai 0.0))
+           (clu-elim-col aug n s2 k2 kb pr pi (fx+ i 1) (fx+ ib s2)))
+          ((not (f64< (fabs pr) (fabs pi)))
+           (let* ((q (f64/ pi pr)) (den (f64+ pr (f64* pi q)))
+                  (qr (f64/ (f64+ ar (f64* ai q)) den)) (qi (f64/ (f64- ai (f64* ar q)) den)))
+             (clu-elim-col (celim-row aug (fx+ ik 2) (fx+ kb (fx+ k2 2)) rem qr qi)
+               n s2 k2 kb pr pi (fx+ i 1) (fx+ ib s2))))
+          (t
+           (let* ((q (f64/ pr pi)) (den (f64+ pi (f64* pr q)))
+                  (qr (f64/ (f64+ (f64* ar q) ai) den)) (qi (f64/ (f64- (f64* ai q) ar) den)))
+             (clu-elim-col (celim-row aug (fx+ ik 2) (fx+ kb (fx+ k2 2)) rem qr qi)
+               n s2 k2 kb pr pi (fx+ i 1) (fx+ ib s2))))))))
+
+  ;; Complex LU forward elimination rejecting poles directly on the j*omega axis.
+  (def- clu-fwd ((aug !f64-vec) (n i64) (s i64) (tol f64) (k i64)) -> (r/Result f64-vec str)
+    (if (fx>= k n) (r/Ok aug) (clu-pivot aug n s tol k k k -1.0)))
+
+  ;; Accumulates complex upper-triangle dot product and writes X[i, col] linearly via inline Smith division.
+  (def- cback-dot ((aug f64-vec) (xr !f64-vec) (xi !f64-vec)
+                   (n i64) (m i64) (s i64) (i i64) (col i64) (j i64) (sr f64) (si f64))
+      -> (r/Result (pair f64-vec f64-vec) str)
+    (if (fx>= j n)
+      (let* ((rb (fxshl (fx+ (fx* i s) (fx+ n col)) 1))
+             (ii (fxshl (fx+ (fx* i s) i) 1))
+             (ic (fx+ (fx* i m) col))
+             (ar (f64- (f64-vec-ref aug rb) sr)) (ai (f64- (f64-vec-ref aug (fx+ rb 1)) si))
+             (br (f64-vec-ref aug ii)) (bi (f64-vec-ref aug (fx+ ii 1))))
+        (if (not (f64< (fabs br) (fabs bi)))
+          (let* ((q (f64/ bi br)) (den (f64+ br (f64* bi q)))
+                 (vr (f64/ (f64+ ar (f64* ai q)) den)) (vi (f64/ (f64- ai (f64* ar q)) den)))
+            (if (and (ffin? vr) (ffin? vi))
+              (clu-back aug (f64-vec-set xr ic vr) (f64-vec-set xi ic vi) n m s i (fx+ col 1))
+              (r/Err "control: pole on jw axis (non-finite frequency solve)")))
+          (let* ((q (f64/ br bi)) (den (f64+ bi (f64* br q)))
+                 (vr (f64/ (f64+ (f64* ar q) ai) den)) (vi (f64/ (f64- (f64* ai q) ar) den)))
+            (if (and (ffin? vr) (ffin? vi))
+              (clu-back aug (f64-vec-set xr ic vr) (f64-vec-set xi ic vi) n m s i (fx+ col 1))
+              (r/Err "control: pole on jw axis (non-finite frequency solve)")))))
+      (let* ((ij (fxshl (fx+ (fx* i s) j) 1)) (jc (fx+ (fx* j m) col))
+             (ar (f64-vec-ref aug ij)) (ai (f64-vec-ref aug (fx+ ij 1)))
+             (br (f64-vec-ref xr jc)) (bi (f64-vec-ref xi jc)))
+        (cback-dot aug xr xi n m s i col (fx+ j 1)
+          (f64+ sr (f64- (f64* ar br) (f64* ai bi)))
+          (f64+ si (f64+ (f64* ar bi) (f64* ai br)))))))
+
+  ;; Complex back-substitution solving U * X = B for all m columns.
+  (def- clu-back ((aug f64-vec) (xr !f64-vec) (xi !f64-vec)
+                  (n i64) (m i64) (s i64) (i i64) (col i64)) -> (r/Result (pair f64-vec f64-vec) str)
+    (cond
+      ((fx< i 0) (r/Ok (cons xr xi)))
+      ((fx>= col m) (clu-back aug xr xi n m s (fx- i 1) 0))
+      (t (cback-dot aug xr xi n m s i col (fx+ i 1) 0.0 0.0))))
+
+  ;; Computes real/imag residual of (j*omega*I - A) X - B using unboxed 6-param dot-rr on column-major X.
+  (def- bode-res-check ((a f64-vec) (b f64-vec) (xrt f64-vec) (xit f64-vec) (omega f64)
+                        (n i64) (m i64) (i i64) (col i64) (mx f64)) -> f64
+    (cond
+      ((fx>= i n) mx)
+      ((fx>= col m) (bode-res-check a b xrt xit omega n m (fx+ i 1) 0 mx))
+      (t (let* ((roff (fx* i n)) (coff (fx* col n))
+                (axr (dot-rr a xrt roff coff n 0.0))
+                (axi (dot-rr a xit roff coff n 0.0))
+                (rr (f64- (f64- (f64- 0.0 (f64* omega (f64-vec-ref xit (fx+ coff i)))) axr)
+                          (f64-vec-ref b (fx+ (fx* i m) col))))
+                (ri (f64- (f64* omega (f64-vec-ref xrt (fx+ coff i))) axi))
+                (e (fmax (fabs rr) (fabs ri))))
+           (bode-res-check a b xrt xit omega n m i (fx+ col 1) (fmax e mx))))))
+
+  ;; Unrolled degree-23 Horner polynomial for atan(x)/x on |x| <= 2 - sqrt(3) (zero divisions, < 1 ULP).
+  (def- atan-poly ((s f64)) -> f64
+    (f64+ 1.0
+      (f64* s (f64+ -0.3333333333333333
+        (f64* s (f64+ 0.2
+          (f64* s (f64+ -0.14285714285714285
+            (f64* s (f64+ 0.1111111111111111
+              (f64* s (f64+ -0.09090909090909091
+                (f64* s (f64+ 0.07692307692307693
+                  (f64* s (f64+ -0.06666666666666667
+                    (f64* s (f64+ 0.058823529411764705
+                      (f64* s (f64+ -0.05263157894736842
+                        (f64* s (f64+ 0.047619047619047616
+                          (f64* s -0.043478260869565216)))))))))))))))))))))))
+
+  ;; Evaluates atan(z) for z in [0, 1] using pi/6 argument reduction onto |x| <= 2 - sqrt(3).
+  (def- atan-unit ((z f64)) -> f64
+    (if (f64> z 0.2679491924311227)
+      (let ((x (f64/ (f64- (f64* 1.7320508075688772 z) 1.0) (f64+ z 1.7320508075688772))))
+        (f64+ 0.5235987755982989 (f64* x (atan-poly (f64* x x)))))
+      (f64* z (atan-poly (f64* z z)))))
+
+  ;; Computes atan2(y, x) in degrees within (-180, 180], returning 0.0 at the origin.
+  (def- phase-deg ((x f64) (y f64)) -> f64
+    (if (and (f64= x 0.0) (f64= y 0.0))
+      0.0
+      (let* ((a (fabs x)) (b (fabs y))
+             (p (if (f64> b a) (f64- 1.5707963267948966 (atan-unit (f64/ a b))) (atan-unit (f64/ b a))))
+             (q (if (f64< x 0.0) (f64- 3.141592653589793 p) p)))
+        (f64* 57.29577951308232 (if (f64< y 0.0) (f64- 0.0 q) q)))))
+
+  ;; Computes 20 * log10(|re + j*im|) using zero-alloc fast-log (overflow-safe across full f64 range).
+  (def- mag-db ((re f64) (im f64)) -> f64
+    (let* ((a (fabs re)) (b (fabs im)) (hi (fmax a b)) (lo (fmin a b)))
+      (cond
+        ((f64= hi 0.0) (f64/ -1.0 0.0))
+        ((and (f64> hi 1e-140) (f64< hi 1e140))
+         (f64* 4.342944819032518 (cn/ctrl-fast-log (f64+ (f64* re re) (f64* im im)))))
+        (t (let ((q (f64/ lo hi)))
+             (f64* 8.685889638065037
+               (f64+ (cn/ctrl-fast-log hi) (f64* 0.5 (cn/ctrl-fast-log (f64+ 1.0 (f64* q q)))))))))))
+
+  ;; Populates magnitude (dB) and phase (deg) vectors from rectangular transfer matrix G(j*omega).
+  (def- bode-polar-loop ((gre f64-vec) (gim f64-vec) (mdb !f64-vec) (ph !f64-vec) (i i64) (cnt i64))
+      -> (pair f64-vec f64-vec)
+    (if (fx>= i cnt)
+      (cons mdb ph)
+      (let ((re (f64-vec-ref gre i)) (im (f64-vec-ref gim i)))
+        (bode-polar-loop gre gim (f64-vec-set mdb i (mag-db re im)) (f64-vec-set ph i (phase-deg re im))
+          (fx+ i 1) cnt))))
+
+  ;; Evaluates G(j*omega) = C * (j*omega*I - A)^-1 * B + D on an already-validated StateSpace.
+  (def- bode-eval-fast ((vss StateSpace) (omega f64) (anorm f64) (bnorm f64) (mc i64)) -> (r/Result BodePoint str)
+    (if (not (and (ffin? omega) (num/f64-ge omega 0.0)))
+      (r/Err "control: frequency omega must be finite and >= 0")
+      (let* ((n (cn/ctrl-lane (statespace-n vss)))
+             (m (cn/ctrl-lane (statespace-m vss)))
+             (p (cn/ctrl-lane (statespace-p vss)))
+             (scale (fmax anorm omega)))
+        (if (not (and (ffin? scale) (f64> scale 0.0)))
+          (r/Err "control: pole on jw axis (zero A at omega = 0)")
+          (let* ((s (fx+ n m))
+                 (tot (cn/ctrl-checked-mul (fx* 2 n) s mc)))
+            (if (fx< tot 0)
+              (r/Err "control: complex Bode workspace exceeds max-cells")
+              (let (((caug !f64-vec) (pack-caug (statespace-a vss) (statespace-b vss)
+                                       (f64-vec-make tot 0.0) omega n m s 0 0)))
+                (match (clu-fwd caug n s (f64* 1e-12 scale) 0)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok u)
+                   (match (clu-back u (f64-vec-make (fx* n m) 0.0) (f64-vec-make (fx* n m) 0.0) n m s (fx- n 1) 0)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok sol)
+                      (let* ((xr (car sol)) (xi (cdr sol))
+                             (xrt (cn/mat-trans xr n m)) (xit (cn/mat-trans xi n m))
+                             (xnorm (fmax (cn/mat-max-abs xr) (cn/mat-max-abs xi)))
+                             (res (bode-res-check (statespace-a vss) (statespace-b vss) xrt xit omega n m 0 0 0.0))
+                             (rtol (f64* 1e-9 (f64+ (f64* scale xnorm) (f64+ bnorm 1e-15)))))
+                        (if (or (not (ffin? res)) (f64> res rtol))
+                          (r/Err "control: pole on jw axis (frequency response residual exceeded)")
+                          (let* ((gre (cn/mat-add (cn/mat-mul-t (statespace-c vss) xrt p n m) (statespace-d vss)))
+                                 (gim (cn/mat-mul-t (statespace-c vss) xit p n m))
+                                 (pm (fx* p m)))
+                            (if (not (and (cn/ctrl-vec-finite? gre) (cn/ctrl-vec-finite? gim)))
+                              (r/Err "control: non-finite frequency response")
+                              (let ((pol (bode-polar-loop gre gim (f64-vec-make pm 0.0) (f64-vec-make pm 0.0) 0 pm)))
+                                (r/Ok (make-bodepoint omega gre gim (car pol) (cdr pol) p m))))))))))))))))))
+
+  ;; Computes MIMO Bode response G(j*omega) at one angular frequency omega >= 0.
+  (def ctrl-bode-point ((ss StateSpace) (omega f64) (limits ControlLimits)) -> (r/Result BodePoint str)
+    (match (ctrl-ss-validate ss limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok vss)
+       (let ((n (cn/ctrl-lane (statespace-n vss)))
+             (mc (cn/ctrl-lane (controllimits-max-cells limits))))
+         (bode-eval-fast vss omega (cn/mat-norm-inf (statespace-a vss) n n)
+           (cn/mat-max-abs (statespace-b vss)) mc)))))
+
+  ;; Sweeps every frequency in omegas into a vector of BodePoint values.
+  (def- bode-sweep-loop ((vss StateSpace) (omegas f64-vec) (anorm f64) (bnorm f64) (mc i64)
+                         (out (!vec BodePoint)) (i i64) (nf i64)) -> (r/Result (vec BodePoint) str)
+    (if (fx>= i nf)
+      (r/Ok out)
+      (match (bode-eval-fast vss (f64-vec-ref omegas i) anorm bnorm mc)
+        ((r/Err e) (r/Err e))
+        ((r/Ok pt) (bode-sweep-loop vss omegas anorm bnorm mc (put out i pt) (fx+ i 1) nf)))))
+
+  ;; Computes MIMO Bode frequency response across all angular frequencies in omegas.
+  (def ctrl-bode ((ss StateSpace) (omegas f64-vec) (limits ControlLimits)) -> (r/Result (vec BodePoint) str)
+    (match (ctrl-ss-validate ss limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok vss)
+       (let* ((nf (f64-vec-len omegas))
+              (mf (cn/ctrl-lane (controllimits-max-freqs limits)))
+              (mc (cn/ctrl-lane (controllimits-max-cells limits)))
+              (n (cn/ctrl-lane (statespace-n vss)))
+              (m (cn/ctrl-lane (statespace-m vss)))
+              (p (cn/ctrl-lane (statespace-p vss)))
+              (pm (fx* p m))
+              (tot (cn/ctrl-checked-mul nf pm mc)))
+         (cond
+           ((or (fx<= nf 0) (fx> nf mf)) (r/Err "control: frequency count out of bounds"))
+           ((fx< tot 0) (r/Err "control: Bode output exceeds max-cells"))
+           (t (let ((anorm (cn/mat-norm-inf (statespace-a vss) n n))
+                    (bnorm (cn/mat-max-abs (statespace-b vss)))
+                    (z (f64-vec-make 0 0.0)))
+                (bode-sweep-loop vss omegas anorm bnorm mc
+                  (vec-make nf (make-bodepoint 0.0 z z z z p m)) 0 nf))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; DC + eigenvalue-guided resonance sweep & bisection-refined stability margins
+  ;; ---------------------------------------------------------------------------
+
+  ;; Evaluates scalar channel (out-idx, in-idx) of G(j*omega) as (re . im).
+  (def- eval-ch ((vss StateSpace) (omega f64) (anorm f64) (bnorm f64) (mc i64) (idx i64)) -> (r/Result (pair f64 f64) str)
+    (match (bode-eval-fast vss omega anorm bnorm mc)
+      ((r/Err e) (r/Err e))
+      ((r/Ok pt) (r/Ok (cons (f64-vec-ref (bodepoint-real pt) idx) (f64-vec-ref (bodepoint-imag pt) idx))))))
+
+  ;; Computes ln(|re + j*im|) for gain-crossover root finding (-Inf at zero).
+  (def- log-mag ((re f64) (im f64)) -> f64
+    (let* ((a (fabs re)) (b (fabs im)) (hi (fmax a b)) (lo (fmin a b)))
+      (if (f64= hi 0.0)
+        (f64/ -1.0 0.0)
+        (let ((q (f64/ lo hi)))
+          (f64+ (cn/ctrl-fast-log hi) (f64* 0.5 (cn/ctrl-fast-log (f64+ 1.0 (f64* q q)))))))))
+
+  ;; Refines a sign-changing root of either ln|G(jw)| (gain?) or Im(G(jw)) via bisection.
+  (def- refine-root ((vss StateSpace) (anorm f64) (bnorm f64) (mc i64) (idx i64) (gain? bool)
+                     (lo f64) (flo f64) (hi f64) (fhi f64) (iter i64)) -> (r/Result RootEval str)
+    (let ((mid (f64* 0.5 (f64+ lo hi))))
+      (match (eval-ch vss mid anorm bnorm mc idx)
+        ((r/Err e) (r/Err e))
+        ((r/Ok z)
+          (let* ((re (car z))
+                 (im (cdr z))
+                 (fmid (if gain? (log-mag re im) im)))
+            (cond
+              ((or (fx>= iter 64)
+                   (not (f64> (f64- hi lo) (f64* 1e-14 (fmax 1.0 mid))))
+                   (f64= fmid 0.0))
+               (r/Ok (make-rooteval mid re im)))
+              ((or (and (f64< flo 0.0) (f64< fmid 0.0)) (and (f64> flo 0.0) (f64> fmid 0.0)))
+               (refine-root vss anorm bnorm mc idx gain? mid fmid hi fhi (fx+ iter 1)))
+              (t
+               (refine-root vss anorm bnorm mc idx gain? lo flo mid fmid (fx+ iter 1)))))))))
+
+  ;; Updates best (minimum) gain margin when a refined phase crossover hits the negative real axis.
+  (def- check-pc ((vss StateSpace) (anorm f64) (bnorm f64) (mc i64) (idx i64)
+                  (w0 f64) (im0 f64) (w1 f64) (im1 f64) (gm f64) (wpc f64)) -> (r/Result (pair f64 f64) str)
+    (match (refine-root vss anorm bnorm mc idx nil w0 im0 w1 im1 0)
+      ((r/Err e) (r/Err e))
+      ((r/Ok r0)
+       (let ((w (rooteval-w r0)) (re (rooteval-re r0)) (im (rooteval-im r0)))
+         (if (and (f64< re -1e-15) (not (f64> (fabs im) (f64* 1e-8 (fabs re)))))
+           (let ((cand (f64/ 1.0 (f64- 0.0 re))))
+             (if (f64< cand gm) (r/Ok (cons cand w)) (r/Ok (cons gm wpc))))
+           (r/Ok (cons gm wpc)))))))
+
+  ;; Updates best (minimum) phase margin at a refined gain crossover |G(jw)| = 1.
+  (def- check-gc ((vss StateSpace) (anorm f64) (bnorm f64) (mc i64) (idx i64)
+                  (w0 f64) (lm0 f64) (w1 f64) (lm1 f64) (pm f64) (wgc f64)) -> (r/Result (pair f64 f64) str)
+    (match (refine-root vss anorm bnorm mc idx t w0 lm0 w1 lm1 0)
+      ((r/Err e) (r/Err e))
+      ((r/Ok r0)
+       (let* ((w (rooteval-w r0)) (re (rooteval-re r0)) (im (rooteval-im r0)) (lm (log-mag re im)))
+         (if (not (f64> (fabs lm) 1e-8))
+           (let ((cand (phase-deg (f64- 0.0 re) (f64- 0.0 im))))
+             (if (f64< cand pm) (r/Ok (cons cand w)) (r/Ok (cons pm wgc))))
+           (r/Ok (cons pm wgc)))))))
+
+  ;; Appends w to acc if it is finite and lies strictly inside [w-min, w-max].
+  (def- push-w ((w f64) (w-min f64) (w-max f64) (acc (list f64))) -> (list f64)
+    (if (and (ffin? w) (num/f64-ge w w-min) (num/f64-le w w-max)) (cons w acc) acc))
+
+  ;; Adds a dense cluster of sample points around modal frequency wk with damping half-width dk.
+  (def- add-cluster ((wk f64) (dk f64) (cs (list f64)) (w-min f64) (w-max f64) (acc (list f64))) -> (list f64)
+    (if (null cs)
+      acc
+      (add-cluster wk dk (cdr cs) w-min w-max (push-w (f64+ wk (f64* (car cs) dk)) w-min w-max acc))))
+
+  ;; Collects resonance clusters around every eigenvalue of A (|Im lambda| and |lambda|) into a frequency list.
+  (def- eig-freq-list ((re f64-vec) (im f64-vec) (i i64) (n i64) (w-min f64) (w-max f64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n)
+      acc
+      (let* ((ar (f64-vec-ref re i)) (ai (fabs (f64-vec-ref im i)))
+             (mag (fhypot ar ai))
+             (a1 (push-w (f64* 2.0 mag) w-min w-max (push-w (f64* 0.5 mag) w-min w-max (push-w mag w-min w-max acc))))
+             (a2 (if (f64> ai 0.0)
+                   (let* ((dk (fmax (fabs ar) (f64* 1e-7 ai)))
+                          (cs (if (f64> (fabs ar) (f64* 1e-12 ai))
+                                (list -12.0 -5.0 -2.5 -1.2 -0.6 -0.25 -0.05 0.0 0.05 0.25 0.6 1.2 2.5 5.0 12.0)
+                                (list -12.0 -5.0 -2.5 -1.2 -0.6 -0.25 -0.05 0.05 0.25 0.6 1.2 2.5 5.0 12.0))))
+                     (add-cluster ai dk cs w-min w-max a1))
+                   a1)))
+        (eig-freq-list re im (fx+ i 1) n w-min w-max a2))))
+
+  ;; Builds n-pts log-spaced frequencies across [w-min, w-max] prepended onto acc.
+  (def- log-grid-list ((lw0 f64) (dlw f64) (i i64) (npts i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i npts)
+      acc
+      (log-grid-list lw0 dlw (fx+ i 1) npts (cons (math/exp (f64+ lw0 (f64* (f64 i) dlw))) acc))))
+
+  ;; Splits a list into alternating halves for pure O(K log K) merge sort.
+  (def- split-f64 ((xs (list f64)) (a (list f64)) (b (list f64))) -> (pair (list f64) (list f64))
+    (if (null xs) (cons a b) (split-f64 (cdr xs) b (cons (car xs) a))))
+
+  ;; Merges two ascending f64 lists while dropping duplicate frequencies.
+  (def- merge-f64 ((a (list f64)) (b (list f64)) (acc (list f64))) -> (list f64)
+    (cond
+      ((null a) (if (null b) (reverse acc) (merge-f64 nil (cdr b) (cons (car b) acc))))
+      ((null b) (merge-f64 (cdr a) nil (cons (car a) acc)))
+      ((f64< (car a) (car b)) (merge-f64 (cdr a) b (cons (car a) acc)))
+      ((f64< (car b) (car a)) (merge-f64 a (cdr b) (cons (car b) acc)))
+      (t (merge-f64 (cdr a) (cdr b) (cons (car a) acc)))))
+
+  ;; Sorts and deduplicates an f64 frequency list in ascending order.
+  (def- sort-f64 ((xs (list f64))) -> (list f64)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((p (split-f64 xs nil nil)))
+        (merge-f64 (sort-f64 (car p)) (sort-f64 (cdr p)) nil))))
+
+  ;; Scans sorted frequency samples detecting exact point hits and sign-change crossovers, refining via bisection.
+  (def- margins-grid-loop ((vss StateSpace) (anorm f64) (bnorm f64) (mc i64) (idx i64)
+                           (ws (list f64)) (has-prev bool) (pw f64) (pre f64) (pim f64) (plm f64)
+                           (gm f64) (wpc f64) (pm f64) (wgc f64)) -> (r/Result StabilityMargins str)
+    (if (null ws)
+      (let ((gmdb (if (num/f64-inf-p gm) gm (f64* 8.685889638065037 (cn/ctrl-fast-log gm)))))
+        (r/Ok (make-stabilitymargins gm gmdb pm wpc wgc)))
+      (let ((w (car ws)))
+        (match (eval-ch vss w anorm bnorm mc idx)
+          ((r/Err e) (r/Err e))
+          ((r/Ok z)
+           (let* ((re (car z)) (im (cdr z)) (lm (log-mag re im))
+                  ;; Exact point hits at w (handles DC w=0 and exact phase/gain touches).
+                  (gm0 (if (and (f64< re -1e-15) (not (f64> (fabs im) (f64* 1e-12 (fabs re)))))
+                         (let ((cand (f64/ 1.0 (f64- 0.0 re)))) (if (f64< cand gm) (cons cand w) (cons gm wpc)))
+                         (cons gm wpc)))
+                  (pm0 (if (and (ffin? lm) (not (f64> (fabs lm) 1e-12)))
+                         (let ((cand (phase-deg (f64- 0.0 re) (f64- 0.0 im))))
+                           (if (f64< cand pm) (cons cand w) (cons pm wgc)))
+                         (cons pm wgc)))
+                  (has-gc (and has-prev (ffin? plm) (ffin? lm) (f64< (f64* plm lm) 0.0)))
+                  (has-pc (and has-prev (or (f64< pre 0.0) (f64< re 0.0)) (f64< (f64* pim im) 0.0))))
+             (match (if has-pc (check-pc vss anorm bnorm mc idx pw pim w im (car gm0) (cdr gm0)) (r/Ok gm0))
+               ((r/Err e) (r/Err e))
+               ((r/Ok pc)
+                (match (if has-gc (check-gc vss anorm bnorm mc idx pw plm w lm (car pm0) (cdr pm0)) (r/Ok pm0))
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok gc)
+                   (margins-grid-loop vss anorm bnorm mc idx (cdr ws) t w re im lm
+                     (car pc) (cdr pc) (car gc) (cdr gc))))))))))))
+
+  ;; Shared eigenvalue-guided margin engine with optional DC (w = 0) evaluation.
+  (def- margins-core ((vss StateSpace) (out-idx i64) (in-idx i64) (w-min f64) (w-max f64)
+                      (n-pts i64) (check-dc? bool) (mc i64)) -> (r/Result StabilityMargins str)
+    (let* ((n (cn/ctrl-lane (statespace-n vss))) (m (cn/ctrl-lane (statespace-m vss)))
+           (anorm (cn/mat-norm-inf (statespace-a vss) n n))
+           (bnorm (cn/mat-max-abs (statespace-b vss)))
+           (idx (fx+ (fx* out-idx m) in-idx))
+           (lw0 (math/log w-min))
+           (dlw (f64/ (f64- (math/log w-max) lw0) (f64 (fx- n-pts 1))))
+           (eigs (cn/mat-eig-parts (statespace-a vss) n))
+           (ew (eig-freq-list (car eigs) (cdr eigs) 0 n w-min w-max nil))
+           (grid (sort-f64 (log-grid-list lw0 dlw 0 n-pts ew)))
+           (inf (f64/ 1.0 0.0)))
+      (if (not check-dc?)
+        (margins-grid-loop vss anorm bnorm mc idx grid nil 0.0 0.0 0.0 0.0 inf -1.0 inf -1.0)
+        ;; Evaluate DC w = 0.0 cleanly (skip if A has an integrator pole at s = 0).
+        (match (eval-ch vss 0.0 anorm bnorm mc idx)
+          ((r/Err _) (margins-grid-loop vss anorm bnorm mc idx grid nil 0.0 0.0 0.0 0.0 inf -1.0 inf -1.0))
+          ((r/Ok z0)
+           (let* ((re0 (car z0)) (lm0 (log-mag re0 0.0))
+                  (gm0 (if (f64< re0 -1e-15) (f64/ 1.0 (f64- 0.0 re0)) inf))
+                  (wpc0 (if (f64< re0 -1e-15) 0.0 -1.0))
+                  (pm0 (if (and (ffin? lm0) (not (f64> (fabs lm0) 1e-12))) (phase-deg (f64- 0.0 re0) 0.0) inf))
+                  (wgc0 (if (and (ffin? lm0) (not (f64> (fabs lm0) 1e-12))) 0.0 -1.0)))
+             (margins-grid-loop vss anorm bnorm mc idx grid t 0.0 re0 0.0 lm0 gm0 wpc0 pm0 wgc0)))))))
+
+  ;; Finds min and max nonzero eigenvalue magnitudes to extend ctrl-margins default frequency span dynamically.
+  (def- eig-span ((re f64-vec) (im f64-vec) (i i64) (n i64) (lo f64) (hi f64)) -> (pair f64 f64)
+    (if (fx>= i n)
+      (cons lo hi)
+      (let ((mag (fhypot (f64-vec-ref re i) (f64-vec-ref im i))))
+        (if (and (ffin? mag) (f64> mag 1e-12))
+          (eig-span re im (fx+ i 1) n (fmin lo (f64* 0.01 mag)) (fmax hi (f64* 100.0 mag)))
+          (eig-span re im (fx+ i 1) n lo hi)))))
+
+  ;; Computes gain and phase margins for channel (out-idx, in-idx) over [w-min, w-max] via eigenvalue-guided sweep + bisection.
+  (def ctrl-margins-io ((ss StateSpace) (out-idx int) (in-idx int) (w-min f64) (w-max f64)
+                        (n-pts int) (limits ControlLimits)) -> (r/Result StabilityMargins str)
+    (match (ctrl-ss-validate ss limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok vss)
+       (let ((m (cn/ctrl-lane (statespace-m vss))) (p (cn/ctrl-lane (statespace-p vss)))
+             (mf (cn/ctrl-lane (controllimits-max-freqs limits)))
+             (mc (cn/ctrl-lane (controllimits-max-cells limits))))
+         (cond
+           ((not (cn/ctrl-bounded-int? out-idx 0 (fx- p 1))) (r/Err "control: out-idx out of bounds"))
+           ((not (cn/ctrl-bounded-int? in-idx 0 (fx- m 1))) (r/Err "control: in-idx out of bounds"))
+           ((not (and (ffin? w-min) (ffin? w-max) (f64> w-min 0.0) (f64> w-max w-min)))
+            (r/Err "control: margin frequency range must satisfy 0 < w-min < w-max"))
+           ((not (cn/ctrl-bounded-int? n-pts 2 mf)) (r/Err "control: margin sweep point count out of bounds"))
+           (t (margins-core vss (cn/ctrl-lane out-idx) (cn/ctrl-lane in-idx) w-min w-max (cn/ctrl-lane n-pts) nil mc)))))))
+
+  ;; Computes SISO stability margins checking DC w = 0 plus an eigenvalue-guided sweep refined by bisection.
+  (def ctrl-margins ((ss StateSpace) (limits ControlLimits)) -> (r/Result StabilityMargins str)
+    (match (ctrl-ss-validate ss limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok vss)
+       (let ((n (cn/ctrl-lane (statespace-n vss)))
+             (mc (cn/ctrl-lane (controllimits-max-cells limits))))
+         (if (not (and (fx= (cn/ctrl-lane (statespace-p vss)) 1) (fx= (cn/ctrl-lane (statespace-m vss)) 1)))
+           (r/Err "control: ctrl-margins requires a SISO system (use ctrl-margins-io for MIMO)")
+           (let* ((eigs (cn/mat-eig-parts (statespace-a vss) n))
+                  (sp (eig-span (car eigs) (cdr eigs) 0 n 1e-5 1e6)))
+             (margins-core vss 0 0 (fmax 1e-12 (car sp)) (fmin 1e12 (cdr sp)) 1100 t mc)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Discrete PID controller with trapezoidal integral, filtered derivative & anti-windup
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns a clean zero-initialized discrete PID state.
+  (def ctrl-pid-init () -> PidState
+    (make-pidstate 0.0 0.0 0.0 nil))
+
+  ;; Validates PID configuration bounds including half-bounded -Inf/+Inf saturation limits.
+  (def- pid-config-ok? ((cfg PidConfig)) -> bool
+    (let ((kp (pidconfig-kp cfg)) (ki (pidconfig-ki cfg)) (kd (pidconfig-kd cfg))
+          (nf (pidconfig-n-filter cfg)) (kb (pidconfig-kb cfg))
+          (umin (pidconfig-u-min cfg)) (umax (pidconfig-u-max cfg)) (dt (pidconfig-dt cfg)))
+      (and (ffin? kp) (ffin? ki) (ffin? kd)
+           (ffin? nf) (num/f64-ge nf 0.0) (or (f64= kd 0.0) (f64> nf 0.0))
+           (ffin? kb) (num/f64-ge kb 0.0)
+           (ffin? dt) (f64> dt 0.0)
+           (not (num/f64-nan-p umin)) (not (num/f64-nan-p umax))
+           (not (f64= umin (f64/ 1.0 0.0))) (not (f64= umax (f64/ -1.0 0.0)))
+           (num/f64-le umin umax))))
+
+  ;; Clamps x into [lo, hi] where lo may be -Inf and hi may be +Inf.
+  (def- clamp-f64 ((x f64) (lo f64) (hi f64)) -> f64
+    (cond
+      ((f64< x lo) lo)
+      ((f64> x hi) hi)
+      (t x)))
+
+  ;; Executes one discrete PID sample with trapezoidal integration, L-stable filtered derivative, and anti-windup.
+  (def ctrl-pid-step ((cfg PidConfig) (st PidState) (setpoint f64) (measurement f64)) -> (r/Result PidStepResult str)
+    (cond
+      ((not (pid-config-ok? cfg)) (r/Err "control: invalid PidConfig"))
+      ((not (and (ffin? setpoint) (ffin? measurement)
+                 (ffin? (pidstate-integrator st))
+                 (ffin? (pidstate-deriv-state st))
+                 (ffin? (pidstate-prev-error st))))
+       (r/Err "control: non-finite PID input or state"))
+      (t (let* ((e (f64- setpoint measurement))
+                (ep (if (pidstate-initialized st) (pidstate-prev-error st) e))
+                (dt (pidconfig-dt cfg))
+                (p-term (f64* (pidconfig-kp cfg) e))
+                (i-pred (f64+ (pidstate-integrator st)
+                          (f64* (f64* 0.5 (f64* (pidconfig-ki cfg) dt)) (f64+ e ep))))
+                (nf (pidconfig-n-filter cfg))
+                ;; Backward-Euler filtered derivative is strictly L-stable (0 ringing for any N*dt > 0).
+                (d-term (if (or (f64= (pidconfig-kd cfg) 0.0) (f64= nf 0.0))
+                          0.0
+                          (let ((den (f64+ 1.0 (f64* nf dt))))
+                            (f64/ (f64+ (pidstate-deriv-state st)
+                                    (f64* (f64* (pidconfig-kd cfg) nf) (f64- e ep)))
+                                  den))))
+                (u-unsat (f64+ (f64+ p-term i-pred) d-term))
+                (u (clamp-f64 u-unsat (pidconfig-u-min cfg) (pidconfig-u-max cfg)))
+                (i-next (f64+ i-pred (f64* (f64* (pidconfig-kb cfg) dt) (f64- u u-unsat)))))
+           (if (and (ffin? u-unsat) (ffin? u) (ffin? i-next) (ffin? d-term))
+             (r/Ok (make-pidstepresult u u-unsat (make-pidstate i-next d-term e t)))
+             (r/Err "control: PID arithmetic overflow")))))))

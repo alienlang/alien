@@ -24,27 +24,31 @@
              ((next !f64-vec) (f64-vec-set (f64-vec-set out j s2) (fx+ j 1) q2)))
         (prefix xs x0 (fx+ i 1) s2 (f64- (f64- s2 s) v) q2 (f64- (f64- q2 q) w) next))))
 
-  ;; Uses the fast prefix only when it is separated from cancellation at the scale of the
-  ;; accumulated squares. Otherwise use the same segment's independently centered Welford M2.
+  ;; Uses the fast prefix difference only when it agrees with the segment's independently centered Welford M2 within
+  ;; 1e-14 relative, otherwise that M2. Prefix rounding grows with the accumulated squares q and with |s| (up to
+  ;; sqrt(b q)), so no cutoff in q bounds it; agreement keeps segment costs well inside the 1e-12 pruning slack.
   (def- segment ((p Problem) (a i64) (b i64) (n f64) (centered f64)) -> f64
     (let* ((v (problem-prefix p)) (i (fx* a 2)) (j (fx* b 2))
            (s (f64- (f64-vec-ref v j) (f64-vec-ref v i)))
            (q (f64-vec-ref v (fx+ j 1)))
            (direct (f64- (f64- q (f64-vec-ref v (fx+ i 1))) (f64* (f64/ s n) s)))
+           (e (f64- direct centered)) (tol (f64* 1e-14 centered))
            (sse (cond ((fx= (fx- b a) 1) 0.0)
-                  ((f64> direct (f64* 1e-12 q)) direct)
-                  (t centered)))
+                  ((or (f64> e tol) (f64< e (f64- 0.0 tol))) centered)
+                  (t direct)))
            (loss (if (problem-gaussian p)
                    (let ((variance (num/max-f (problem-floor p) (f64/ sse n))))
                      (f64+ (f64* n (math/log variance)) (f64/ sse variance))) sse)))
       (if (problem-mbic p) (f64+ loss (math/log n)) loss)))
 
-  ;; Bounds pruning roundoff by the competing costs, not by an unrelated global variance scale.
+  ;; Bounds pruning roundoff by the competing costs, not by an unrelated global variance scale. Runs once per candidate
+  ;; evaluation, so finiteness and magnitudes are tested inline (exactly as num/finite? and num/abs) without calls.
   (def- prunable? ((raw f64) (best f64) (k f64)) -> bool
     (let ((bound (f64+ raw k)))
       (and (f64> bound best)
-        (or (not (num/finite? bound))
-          (f64> (f64- bound best) (f64+ (f64* 1e-12 (num/abs best)) (f64* 1e-12 (f64+ 1.0 (num/abs raw)))))))))
+        (or (not (f64= (f64- bound bound) 0.0))
+          (f64> (f64- bound best) (f64+ (f64* 1e-12 (if (f64< best 0.0) (f64- 0.0 best) best))
+                                    (f64* 1e-12 (f64+ 1.0 (if (f64< raw 0.0) (f64- 0.0 raw) raw)))))))))
 
   ;; Follows the predecessor chain once to determine the exact result length.
   (def- count-cuts ((prev i64-vec) (i i64) (k i64)) -> i64

@@ -1470,6 +1470,8 @@ export function xavAirOpRows(): readonly unknown[] {
     ["l.fsqrt", 1n, 1n, null],
     ["l.fma", 3n, 3n, null],
     ["l.fmsub", 3n, 3n, null],
+    ["l.fmin", 2n, 2n, null],
+    ["l.fmax", 2n, 2n, null],
     ["l.fcmp", 2n, 3n, null],
     ["l.fence", 0n, 1n, null],
     ["l.fp.get", 0n, 0n, true],
@@ -1542,8 +1544,11 @@ export function xavAirOpRows(): readonly unknown[] {
     ["v.load", 3n, 3n, null],
     ["v.store", 4n, 4n, null],
     ["v.add", 2n, 2n, null],
+    ["v.sub", 2n, 2n, null],
     ["v.mul", 2n, 2n, null],
     ["v.or", 2n, 2n, null],
+    ["v.and", 2n, 2n, null],
+    ["v.xor", 2n, 2n, null],
     ["v.fma", 3n, 3n, null],
     ["v.broadcast", 1n, 2n, null],
     ["v.cmpeq", 2n, 2n, null],
@@ -1893,6 +1898,7 @@ export function xavAirBuiltinCloNames(): XaiStrList {
     "make-pid",
     "map",
     "map-del",
+    "map-fold",
     "map-from-pairs",
     "map-get",
     "map-has",
@@ -2920,6 +2926,8 @@ export function xavAirLMiscTypingErr(dsts: XaiStrPairList, op: string, args: unk
     al_equal(op, "l.fma") ||
     al_equal(op, "l.fmsub"))) {
     return al_or(xavAirDst1Err(dsts, "float", op), () => xavAirOpndsInErr(args, d0, valTy, op, 0n));
+  } else if ((al_equal(op, "l.fmin") || al_equal(op, "l.fmax"))) {
+    return al_or(xavAirDst1Err(dsts, "f64", op), () => xavAirOpndsInErr(args, "f64", valTy, op, 0n));
   } else if (al_equal(op, "l.cvt.i64.f64")) {
     return al_or(xavAirDst1Err(dsts, "i64", op), () => xavAirOpndsInErr(args, "f64", valTy, op, 0n));
   } else if (al_equal(op, "l.cvt.f64.i64")) {
@@ -3170,11 +3178,14 @@ export function xavAirVTypingErr(dsts: XaiStrPairList, op: string, args: unknown
   const rem = xavAirAfterTy(args);
   const d0 = (pairp(dsts) ? tail(head(dsts)) : null);
   if ((al_equal(op, "v.add") ||
+    al_equal(op, "v.sub") ||
     al_equal(op, "v.mul") ||
     al_equal(op, "v.fma") ||
     al_equal(op, "v.cmpeq") ||
     al_equal(op, "v.cmpgt") ||
-    al_equal(op, "v.or"))) {
+    al_equal(op, "v.or") ||
+    al_equal(op, "v.and") ||
+    al_equal(op, "v.xor"))) {
     return al_or(xavAirDst1Err(dsts, "vec", op), () => xavAirOpndsInErr(args, "vec", valTy, op, 0n));
   } else if (al_equal(op, "v.broadcast")) {
     return al_or(

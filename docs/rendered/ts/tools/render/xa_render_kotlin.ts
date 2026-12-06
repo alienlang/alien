@@ -1490,6 +1490,13 @@ function xarKtRenderStdBuiltin(hn: string, args: unknown, n: bigint, env: unknow
     return ("(" + xarKtWrapRecv(xarKtRenderExpr(head(args), env, stbl)) + " + (" + xarKtRenderExpr(head(tail(args)), env, stbl) + " to " + xarKtRenderExpr(head(tail(tail(args))), env, stbl) + "))");
   } else if ((al_truthy(xarStrEq2(hn, "del", "map-del")) && (n === 2n))) {
     return ("(" + xarKtWrapRecv(xarKtRenderExpr(head(args), env, stbl)) + " - " + xarKtRenderExpr(head(tail(args)), env, stbl) + ")");
+  } else if ((al_equal(hn, "map-fold") && (n === 3n))) {
+    const [fnNm, e1] = xarKtEnvAlloc(sym("mf_fn"), env);
+    const [initNm, e2] = xarKtEnvAlloc(sym("mf_init"), e1);
+    const [mapNm, e3] = xarKtEnvAlloc(sym("mf_map"), e2);
+    const [accNm, e4] = xarKtEnvAlloc(sym("mf_acc"), e3);
+    const [kvNm, _e5] = xarKtEnvAlloc(sym("mf_kv"), e4);
+    return ("run { val " + fnNm + " = " + xarKtRenderExpr(head(args), env, stbl) + "; val " + initNm + " = " + xarKtRenderExpr(head(tail(args)), env, stbl) + "; val " + mapNm + " = " + xarKtRenderExpr(head(tail(tail(args))), env, stbl) + "; " + mapNm + ".entries.fold(" + initNm + ") { " + accNm + ", " + kvNm + " -> " + fnNm + "(" + accNm + ", " + kvNm + ".key, " + kvNm + ".value) } }");
   } else if ((al_equal(hn, "string-length") && (n === 1n))) {
     return (xarKtWrapRecv(xarKtRenderExpr(head(args), env, stbl)) + ".length");
   } else if ((al_equal(hn, "len") && (n === 1n))) {

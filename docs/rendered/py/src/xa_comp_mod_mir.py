@@ -113,10 +113,10 @@ def xa_dump_air_lean_core(forms, o2):
     code = xa_air_lean_concat_rev(xa_air_lean_code_loop(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0b, None), None)
     sets = xa_air_lean_label_sets(code, {}, {})
     seed = xa_air_lean_seed_ext(map_keys(head(sets)), tail(sets), 71303168, None)
-    rel = xa_relax_code_chunk(code, 176, 4194304, seed)
+    rel = xa_relax_code_chunk(code, xa_elf_code_off(), 4194304, seed)
     tbl = nth(1, rel)
     __th_1 = None
-    __th_2 = xa_lean_collect_ir_raw(nth(2, rel), 176, 4194304, tbl, __th_1)
+    __th_2 = xa_lean_collect_ir_raw(nth(2, rel), xa_elf_code_off(), 4194304, tbl, __th_1)
     __th_3 = reverse(__th_2)
     return xa_lean_format_live_ir(__th_3)
 

@@ -1403,6 +1403,8 @@ export function xaBuiltinInfoM(name: unknown): unknown {
     return [1n, "rt_b_map_from_pairs", "rt_clo_map_from_pairs"];
   } else if (al_equal(name, "map-merge")) {
     return [2n, "rt_b_map_merge", "rt_clo_map_merge"];
+  } else if (al_equal(name, "map-fold")) {
+    return [3n, "rt_b_map_fold", "rt_clo_map_fold"];
   } else if (al_equal(name, "monitor")) {
     return [1n, "rt_b_monitor", "rt_clo_monitor"];
   } else if (al_equal(name, "mmap-file")) {
@@ -1744,6 +1746,8 @@ export function xaBuiltinInfoI(name: unknown): unknown {
     return [2n, "rt_b_i64_vec_count_distinct_sel", "rt_clo_i64_vec_count_distinct_sel"];
   } else if (al_equal(name, "i64-vec-hash-sum")) {
     return [4n, "rt_b_i64_vec_hash_sum", "rt_clo_i64_vec_hash_sum"];
+  } else if (al_equal(name, "i64-vec-ntt")) {
+    return [4n, "rt_b_i64_vec_ntt", "rt_clo_i64_vec_ntt"];
   } else {
     return xaBuiltinInfoI32(name);
   }
@@ -3934,7 +3938,7 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
         (al_equal(argc, 2n) && al_equal(hname, "ffi-read-i64-vec")) ||
         (al_equal(argc, 3n) &&
           al_truthy(xaStrIn(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec"))) ||
-        (al_equal(argc, 4n) && al_equal(hname, "i32-vec-hist")))) {
+        (al_equal(argc, 4n) && al_truthy(xaStrIn(hname, "i32-vec-hist", "i64-vec-ntt"))))) {
         return "i64-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "i32-vec-from-list")) ||
         (al_equal(argc, 2n) && al_truthy(xaStrIn(hname, "i32-vec-make", "i32-vec-add"))) ||

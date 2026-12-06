@@ -1769,6 +1769,7 @@ function xaBeA64PeepRunR6G6(cfg: unknown, safeSlotMin: unknown, fpdEnv: unknown,
     case sym("fsqrt-d"):
     case sym("fmadd-d"):
     case sym("fmsub-d"):
+    case sym("fcsel-d"):
     case sym("fmov-dd"):
     case sym("fmov-dx"):
     case sym("scvtf-dx"):
@@ -1794,6 +1795,7 @@ function xaBeA64PeepRunR6G6(cfg: unknown, safeSlotMin: unknown, fpdEnv: unknown,
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
+    case sym("fmov-di"):
     case sym("v-rev32"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
@@ -1804,16 +1806,20 @@ function xaBeA64PeepRunR6G6(cfg: unknown, safeSlotMin: unknown, fpdEnv: unknown,
       return xaBeA64PeepRunR6(r1, cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, qsm1, extM, kt, cmpSig, mvclrP, edgeM, cons(ins, acc));
     }
     case sym("v-add"):
+    case sym("v-sub"):
     case sym("v-mul"):
     case sym("v-mla"):
     case sym("v-cmeq"):
     case sym("v-cmgt"):
     case sym("v-fadd"):
+    case sym("v-fsub"):
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
+    case sym("v-and"):
+    case sym("v-eor"):
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-addv"):
@@ -2727,7 +2733,8 @@ export function xaBeA64PeepBlUse(lbl: unknown, blUse: unknown, trapLive: unknown
   if (al_truthy(xaBeA64PeepNoreturnTrapP(lbl))) {
     return trapLive;
   } else if (((!(callUseM === null)) && callUseM.has(lbl))) {
-    return ((blUse & 536346624n) | (callUseM.get(lbl) ?? null));
+    const v = (callUseM.get(lbl) ?? null);
+    return ((blUse & 536346624n) | (pairp(v) ? head(v) : v));
   } else if (al_equal(lbl, "rt_tail_guard_chk")) {
     return (trapLive | 2048n);
   } else {
@@ -2755,6 +2762,9 @@ export function xaBeA64PeepLiveUd(ins: unknown, blUse: unknown, trapLive: unknow
     case sym("yield"):
     case sym("clrex"):
     case sym("nop"):
+    case sym("align8"):
+    case sym("align16"):
+    case sym("align32"):
     case sym("brk"):
     case sym("fadd-d"):
     case sym("fsub-d"):
@@ -2764,6 +2774,7 @@ export function xaBeA64PeepLiveUd(ins: unknown, blUse: unknown, trapLive: unknow
     case sym("fmadd-d"):
     case sym("fmsub-d"):
     case sym("fcmp-d"):
+    case sym("fcsel-d"):
     case sym("fmov-dd"):
     case sym("fadd-s"):
     case sym("fsub-s"):
@@ -2787,17 +2798,22 @@ export function xaBeA64PeepLiveUd(ins: unknown, blUse: unknown, trapLive: unknow
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
+    case sym("fmov-di"):
     case sym("v-add"):
+    case sym("v-sub"):
     case sym("v-mul"):
     case sym("v-mla"):
     case sym("v-cmeq"):
     case sym("v-cmgt"):
     case sym("v-fadd"):
+    case sym("v-fsub"):
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
+    case sym("v-and"):
+    case sym("v-eor"):
     case sym("v-rev32"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
@@ -3077,7 +3093,10 @@ export function xaBeA64PeepLiveUd(ins: unknown, blUse: unknown, trapLive: unknow
     }
     case sym("bl"):
     {
-      return (xaBeA64PeepBlUse(head(tail(ins)), blUse, trapLive, callUseM) | 140736951484416n);
+      const lbl = head(tail(ins));
+      const v = (((!(callUseM === null)) && callUseM.has(lbl)) ? (callUseM.get(lbl) ?? null) : null);
+      const dmask = (pairp(v) ? al_wrap((tail(v) << 29n)) : 140736951484416n);
+      return (xaBeA64PeepBlUse(lbl, blUse, trapLive, callUseM) | dmask);
     }
     case sym("blr"):
     {

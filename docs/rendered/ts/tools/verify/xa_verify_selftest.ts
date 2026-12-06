@@ -692,9 +692,12 @@ export function xanStT9cTraitsConstrainedGenerics(): unknown {
   const sink = (ordPlain + shPlain + " (def (fl (a Ord)) ((xs (list a)) (n a)) -> i64 (cmp n n))" + " (def (fv (a Ord)) ((xs (vec a)) (n a)) -> i64 (cmp n n))" + " (def (fp (a Ord)) ((xs (pvec a)) (n a)) -> i64 (cmp n n))");
   const lstTop = " (def top ((w (list i64))) -> i64 (bad w))";
   const ordb2 = (ordPlain + " (impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 (if x 1 0)))" + shPlain);
-  const launderSrcs = xanStT9cTraitsConstrainedGenericsLaunderSrcs(sink, lstTop);
+  const launderSrcs = xanAppendFast(
+    xanStT9cTraitsConstrainedGenericsLaunderSrcs(sink, lstTop),
+    xanStT9cR55LaunderSrcs(sink)
+  );
   const launderR = xanStAllRejectedWith(launderSrcs, "Unconstrained", 0n);
-  const launderOkR = xanStAllRejectedNot(
+  const launderOkSrcs = xanAppendFast(
     [
       (sink + " (def (good (b Ord)) ((x b)) -> i64 (fl (list x) x)) (def top () -> i64 (good 5))"),
       (sink + " (def (good (b Ord Sh)) ((x b) (v (list b))) -> i64 (+ (fl (cons x v) x) (shw x)))" + " (def top ((w (list i64))) -> i64 (good 5 w))"),
@@ -703,15 +706,26 @@ export function xanStT9cTraitsConstrainedGenerics(): unknown {
       (ordb2 + " (def (good (b Sh)) ((x b) (y b)) -> i64 (+ (cmp (equal x y) t) (cmp (eq x y) t)))" + " (def top () -> i64 (good 1 2))"),
       (ordb2 + " (def (good (b Sh)) ((xs (list b))) -> i64 (cmp (null xs) nil))" + " (def top ((w (list i64))) -> i64 (good w))")
     ],
-    0n
+    xanStT9cR55OkSrcs(sink)
   );
+  const launderOkR = xanStAllRejectedNot(launderOkSrcs, 0n);
+  const bombR = xanStAllRejectedWith(xanStT9cR63BombSrcs(sink), "size limit exceeded", 0n);
+  const csBombR = xanStAllRejectedWith(xanStT9cR65CallsubBombSrcs(sink), "type size budget", 0n);
   const ok = (
     al_truthy(head(okR))
       ? (
         al_truthy(head(strR))
           ? (
             al_truthy(head(badR))
-              ? ((eqFail === null) ? (al_truthy(head(launderR)) ? head(launderOkR) : null) : null)
+              ? (
+                (eqFail === null)
+                  ? (
+                    al_truthy(head(launderR))
+                      ? (al_truthy(head(launderOkR)) ? (al_truthy(head(bombR)) ? head(csBombR) : null) : null)
+                      : null
+                  )
+                  : null
+              )
               : null
           )
           : null
@@ -721,7 +735,7 @@ export function xanStT9cTraitsConstrainedGenerics(): unknown {
   return xanStReport(
     "t9c-traits-constrained-generics",
     ok,
-    (al_truthy(ok) ? ("positive=ok defuns=" + al_str(al_at(tail(okR), 0n)) + " kernel_certs=" + al_str(al_at(tail(okR), 4n)) + " struct_adt_container_positive=ok defuns=" + al_str(al_at(tail(strR), 0n)) + " kernel_certs=" + al_str(al_at(tail(strR), 4n)) + " " + xanStRejCount(badR, badSrcs) + xanStEquivCounts(eqGood, eqBad) + " launder_rejected=" + al_str(tail(launderR)) + "/" + al_str(xanProperListLen(launderSrcs)) + " launder_controls_ok=" + al_str(tail(launderOkR)) + "/6") : ((head(okR) === null) ? ("positive suite failed: " + al_str(tail(okR))) : ((head(strR) === null) ? ("struct/ADT/container suite failed: " + al_str(tail(strR))) : ((head(badR) === null) ? tail(badR) : ((head(launderR) === null) ? tail(launderR) : ((head(launderOkR) === null) ? tail(launderOkR) : eqFail))))))
+    (al_truthy(ok) ? ("positive=ok defuns=" + al_str(al_at(tail(okR), 0n)) + " kernel_certs=" + al_str(al_at(tail(okR), 4n)) + " struct_adt_container_positive=ok defuns=" + al_str(al_at(tail(strR), 0n)) + " kernel_certs=" + al_str(al_at(tail(strR), 4n)) + " " + xanStRejCount(badR, badSrcs) + xanStEquivCounts(eqGood, eqBad) + " launder_rejected=" + al_str(tail(launderR)) + "/" + al_str(xanProperListLen(launderSrcs)) + " launder_controls_ok=" + al_str(tail(launderOkR)) + "/" + al_str(xanProperListLen(launderOkSrcs))) : ((head(okR) === null) ? ("positive suite failed: " + al_str(tail(okR))) : ((head(strR) === null) ? ("struct/ADT/container suite failed: " + al_str(tail(strR))) : ((head(badR) === null) ? tail(badR) : ((head(launderR) === null) ? tail(launderR) : ((head(launderOkR) === null) ? tail(launderOkR) : ((head(bombR) === null) ? tail(bombR) : ((head(csBombR) === null) ? tail(csBombR) : eqFail))))))))
   );
 }
 

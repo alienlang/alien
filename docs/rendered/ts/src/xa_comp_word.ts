@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 56 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 59 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -73,10 +73,20 @@ export function xaWordBuiltinInfo(name: unknown): unknown {
     return [4n, "rt_b_bytes_aes128_gcm_seal", "rt_clo_bytes_aes128_gcm_seal"];
   } else if (al_equal(name, "bytes-aes128-gcm-open")) {
     return [4n, "rt_b_bytes_aes128_gcm_open", "rt_clo_bytes_aes128_gcm_open"];
+  } else if (al_equal(name, "bytes-aes256-gcm-seal")) {
+    return [4n, "rt_b_bytes_aes256_gcm_seal", "rt_clo_bytes_aes256_gcm_seal"];
+  } else if (al_equal(name, "bytes-aes256-gcm-open")) {
+    return [4n, "rt_b_bytes_aes256_gcm_open", "rt_clo_bytes_aes256_gcm_open"];
   } else if (al_equal(name, "bytes-chacha20-poly1305-seal")) {
     return [4n, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"];
   } else if (al_equal(name, "bytes-chacha20-poly1305-open")) {
     return [4n, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"];
+  } else if (al_equal(name, "bytes-keccak-f1600")) {
+    return [1n, "rt_b_bytes_keccak_f1600", "rt_clo_bytes_keccak_f1600"];
+  } else if (al_equal(name, "bytes-keccak-absorb")) {
+    return [3n, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"];
+  } else if (al_equal(name, "bytes-keccak-sponge")) {
+    return [4n, "rt_b_bytes_keccak_sponge", "rt_clo_bytes_keccak_sponge"];
   } else if (al_equal(name, "f64->bits")) {
     return [1n, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"];
   } else if (al_equal(name, "bits->f64")) {
@@ -136,9 +146,27 @@ export function xaWordAead4P(hn: unknown): unknown {
     hn,
     "bytes-aes128-gcm-seal",
     "bytes-aes128-gcm-open",
+    "bytes-aes256-gcm-seal",
+    "bytes-aes256-gcm-open",
     "bytes-chacha20-poly1305-seal",
     "bytes-chacha20-poly1305-open"
   );
+}
+
+/**
+ * The Keccak builtins `(bytes-keccak-f1600 st)`, `(bytes-keccak-absorb msg rate ds)` and
+ * `(bytes-keccak-sponge msg rate ds outlen)`, keyed by their exact arity.
+ */
+export function xaWordKeccakP(hn: unknown, argc: unknown): unknown {
+  if (al_equal(hn, "bytes-keccak-f1600")) {
+    return al_equal(argc, 1n);
+  } else if (al_equal(hn, "bytes-keccak-absorb")) {
+    return al_equal(argc, 3n);
+  } else if (al_equal(hn, "bytes-keccak-sponge")) {
+    return al_equal(argc, 4n);
+  } else {
+    return null;
+  }
 }
 
 /**
@@ -165,12 +193,16 @@ export function xaWordRetType(hn: unknown, argc: unknown): unknown {
       return 1n;
     }
   } else if ((al_equal(argc, 4n) &&
-    al_truthy(xaStrIn(hn, "bytes-aes128-gcm-seal", "bytes-chacha20-poly1305-seal")))) {
+    al_truthy(xaStrIn(hn, "bytes-aes128-gcm-seal", "bytes-aes256-gcm-seal", "bytes-chacha20-poly1305-seal")))) {
     return "str";
   } else if ((al_equal(argc, 1n) && al_equal(hn, "f64->bits"))) {
     return "int";
   } else if ((al_equal(argc, 1n) && al_equal(hn, "bits->f64"))) {
     return "f64";
+  } else if (al_truthy(xaWordKeccakP(hn, argc))) {
+    return "str";
+  } else if ((al_equal(argc, 4n) && al_equal(hn, "i64-vec-ntt"))) {
+    return "i64-vec";
   } else {
     return 0n;
   }
@@ -211,6 +243,18 @@ export function xaWordArgType(hn: unknown, argc: unknown, idx: unknown): unknown
     return "str";
   } else if ((al_equal(argc, 1n) && al_equal(hn, "bits->f64"))) {
     return "int";
+  } else if (al_truthy(xaWordKeccakP(hn, argc))) {
+    if (al_equal(idx, 0n)) {
+      return "str";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 4n) && al_equal(hn, "i64-vec-ntt"))) {
+    if (al_equal(idx, 0n)) {
+      return "i64-vec";
+    } else {
+      return 1n;
+    }
   } else {
     return 0n;
   }
@@ -244,9 +288,13 @@ export function xaWordRtKind(rtn: unknown): unknown {
     "rt_b_bytes_ascii_downcase",
     "rt_b_bytes_aes128_ecb_block",
     "rt_b_bytes_aes128_gcm_seal",
+    "rt_b_bytes_aes256_gcm_seal",
     "rt_b_bytes_chacha20_poly1305_seal",
     "rt_b_strbuf_to_str",
-    "rt_fbip_strbuf_to_str"
+    "rt_fbip_strbuf_to_str",
+    "rt_b_bytes_keccak_f1600",
+    "rt_b_bytes_keccak_absorb",
+    "rt_b_bytes_keccak_sponge"
   ))) {
     return "string";
   } else if (al_truthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))) {
@@ -323,6 +371,7 @@ export function xaWordRtNogcP(rtn: unknown): unknown {
       "rt_aead_hw_probe",
       "rt_aead_aes128_ecb_hw",
       "rt_aead_aes128_gcm_hw",
+      "rt_aead_aes256_gcm_hw",
       "rt_aead_chacha20_avx2"
     )
   );
@@ -369,9 +418,24 @@ export function xaWordRtArity1P(rtn: unknown): unknown {
       "rt_aead_hw_probe",
       "rt_aead_aes128_ecb_hw",
       "rt_aead_aes128_gcm_hw",
-      "rt_aead_chacha20_avx2"
+      "rt_aead_aes256_gcm_hw",
+      "rt_aead_chacha20_avx2",
+      "rt_b_bytes_keccak_f1600"
     )
   );
+}
+
+/**
+ * The `i64-vec-ntt` runtime labels: the copying `rt_b_` form and the in-place `rt_fbip_` form, each returning an
+ * i64-vec or raising.
+ */
+export function xaWordNttRtP(rtn: unknown): unknown {
+  return xaStrIn(rtn, "rt_b_i64_vec_ntt", "rt_fbip_i64_vec_ntt");
+}
+
+/** Runtime labels taking exactly three arguments for the backend ABI descriptors: the Keccak absorb builtin. */
+export function xaWordRtArity3P(rtn: unknown): unknown {
+  return al_equal(rtn, "rt_b_bytes_keccak_absorb");
 }
 
 /** Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes and AEAD seal/open. */
@@ -383,8 +447,13 @@ export function xaWordRtArity4P(rtn: unknown): unknown {
     "rt_b_bytes_xxh64_low",
     "rt_b_bytes_aes128_gcm_seal",
     "rt_b_bytes_aes128_gcm_open",
+    "rt_b_bytes_aes256_gcm_seal",
+    "rt_b_bytes_aes256_gcm_open",
     "rt_b_bytes_chacha20_poly1305_seal",
-    "rt_b_bytes_chacha20_poly1305_open"
+    "rt_b_bytes_chacha20_poly1305_open",
+    "rt_b_bytes_keccak_sponge",
+    "rt_b_i64_vec_ntt",
+    "rt_fbip_i64_vec_ntt"
   );
 }
 

@@ -36,7 +36,7 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
   - [Core String Builder (`strbuf-*`, `9`)](#core-string-builder-strbuf--9)
   - [String Builder Integer Appends (`4`)](#string-builder-integer-appends-4)
   - [String Builder Float Appends (`2`)](#string-builder-float-appends-2)
-- [6. Cryptography (`7`)](#6-cryptography-7)
+- [6. Cryptography (`13`)](#6-cryptography-13)
 - [7. Unchecked 61-Bit Fixnum & Bitwise Operations (`16`)](#7-unchecked-61-bit-fixnum--bitwise-operations-16)
 - [8. Pure Concurrency, Actors & TCP Nodes (`15` Builtins + `3` Forms)](#8-pure-concurrency-actors--tcp-nodes-15-builtins--3-forms)
 - [9. Live W^X JIT & Hardened Sandboxes (`4`)](#9-live-wx-jit--hardened-sandboxes-4)
@@ -143,8 +143,8 @@ These **12** 1-token defaults are statically specialized when operand types are 
 | [`cat`](../src/xa_air_rt_core_str.aln#L212) | `(cat s ...)` | `pure` | Concatenate 0 or more strings (unbounded via `apply`). |
 | [`sub`](../src/xa_air_rt_core_str.aln#L515) | `(sub s start end)` | `pure` | Byte substring `[start, end)` of string `s`. |
 | [`byte`](../src/xa_air_rt_core_str.aln#L63) | `(byte s idx)` | `pure` | Unsigned byte value (`0..255`) at byte offset `idx` in string `s` without allocating a 1-char string. |
-| [`get`](../src/xa_air_rt_w1_data_hamt_a.aln#L1644) | `(get m key)` | `pure` | HAMT map lookup returning value or `nil`. |
-| [`has`](../src/xa_air_rt_w1_data_hamt_a.aln#L1729) | `(has m key)` | `pure` | HAMT map membership test returning `t` or `nil`, even when the stored value is `nil`. |
+| [`get`](../src/xa_air_rt_w1_data_hamt_a.aln#L1827) | `(get m key)` | `pure` | HAMT map lookup returning value or `nil`. |
+| [`has`](../src/xa_air_rt_w1_data_hamt_a.aln#L1912) | `(has m key)` | `pure` | HAMT map membership test returning `t` or `nil`, even when the stored value is `nil`. |
 | [`del`](../src/xa_air_rt_w1_data_hamt_b.aln#L1342) | `(del m key)` | `pure` | Functional HAMT key removal (in-place FBIP on `!map`). |
 
 **Arithmetic & comparison overloading on `f64`**:
@@ -234,7 +234,7 @@ Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, 
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`funcall`](../src/xa_air_rt_w1_sys.aln#L156) | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1135)); see [Tail Calls](language-guide.md#tail-calls). |
+| [`funcall`](../src/xa_air_rt_w1_sys.aln#L156) | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1149)); see [Tail Calls](language-guide.md#tail-calls). |
 | [`apply`](../src/xa_air_rt_w1_sys.aln#L164) | `(apply f a ... xs)` | `pure` *(or `!dyn`)* | Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `cat`; all other callees capped at **1,030 arguments** with named arity diagnostics. |
 | [`parse-lisp`](../src/xa_air_rt_w1_sys_gc_b.aln#L2351) | `(parse-lisp src)` | `pure` | Parse string `src` into a list of S-expressions (supports `#(...)`, `\|...\|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated \|symbol\|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib-6). |
 | [`format-sexp`](../src/xa_air_rt_core_str.aln#L1202) | `(format-sexp x)` | `pure` | Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `\|...\|` escaping for special symbols). |
@@ -278,17 +278,18 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`map`](../src/xa_air_lower_plan.aln#L1171) *(form)* | `(map k1 v1 ...)` | `pure` | Special-form constructor for a HAMT map (`(map)` for empty). Non-empty literals whose keys are all distinct quoted keywords (`':k`) infer a closed literal-mode [`record`](language-guide.md#typed-structural-records-record) type (checked bidirectionally against an expected record type); `(map)` / `make-map` never infer a record. As a first-class value (`(apply map kvs)`, `(funcall map k v)`) it is the variadic constructor, raising `map expects even number of key/value arguments` on an odd argument count. |
-| [`make-map`](../src/xa_air_rt_w1_data_hamt_a.aln#L1514) | `(make-map)` | `pure` | Construct an empty HAMT map. |
-| [`map-get`](../src/xa_air_rt_w1_data_hamt_a.aln#L1644) | `(map-get m key)` | `pure` | HAMT map lookup returning value or `nil` (explicit equivalent of `get`). On a typed `record` with literal key `':k`: required key yields `T`, optional key yields `(? T)` (or `T` after `(has r ':k)` narrowing), unknown key on a rigid record is a static error. |
+| [`map`](../src/xa_air_lower_plan.aln#L1177) *(form)* | `(map k1 v1 ...)` | `pure` | Special-form constructor for a HAMT map (`(map)` for empty). Non-empty literals whose keys are all distinct quoted keywords (`':k`) infer a closed literal-mode [`record`](language-guide.md#typed-structural-records-record) type (checked bidirectionally against an expected record type); `(map)` / `make-map` never infer a record. As a first-class value (`(apply map kvs)`, `(funcall map k v)`) it is the variadic constructor, raising `map expects even number of key/value arguments` on an odd argument count. |
+| [`make-map`](../src/xa_air_rt_w1_data_hamt_a.aln#L1492) | `(make-map)` | `pure` | Construct an empty HAMT map. |
+| [`map-get`](../src/xa_air_rt_w1_data_hamt_a.aln#L1827) | `(map-get m key)` | `pure` | HAMT map lookup returning value or `nil` (explicit equivalent of `get`). On a typed `record` with literal key `':k`: required key yields `T`, optional key yields `(? T)` (or `T` after `(has r ':k)` narrowing), unknown key on a rigid record is a static error. |
 | [`map-put`](../src/xa_air_rt_w1_data_hamt_b.aln#L809) | `(map-put m key val)` | `pure` | Functional HAMT insert/update (in-place FBIP via `rt_fbip_map_put` on `(!map K V)` and `(!record ...)`). On a rigid `record`, `val` must satisfy the declared field type (unknown keys are rejected); on a literal record, functionally extends or replaces the field. |
-| [`map-has`](../src/xa_air_rt_w1_data_hamt_a.aln#L1729) | `(map-has m key)` | `pure` | HAMT membership test returning `t` or `nil`, even when the stored value is `nil` (explicit equivalent of `has`). On a local record binder `r`, `(has r ':k)` narrows an optional key `:k` to required in the true branch. |
+| [`map-has`](../src/xa_air_rt_w1_data_hamt_a.aln#L1912) | `(map-has m key)` | `pure` | HAMT membership test returning `t` or `nil`, even when the stored value is `nil` (explicit equivalent of `has`). On a local record binder `r`, `(has r ':k)` narrows an optional key `:k` to required in the true branch. |
 | [`map-del`](../src/xa_air_rt_w1_data_hamt_b.aln#L1342) | `(map-del m key)` | `pure` | Functional HAMT key removal (explicit equivalent of `del`). Always lowers to persistent `rt_b_map_del` (no FBIP delete routine); on `(!record ...)` or `(!map K V)` it transfers ownership of the unique handle. On a rigid `record`, deleting a required or undeclared key is a static error while deleting an optional key preserves the record type. |
-| [`map-len`](../src/xa_air_rt_w1_data_hamt_a.aln#L1525) | `(map-len m)` | `pure` | Number of entries in HAMT map `m` (`i64` on records too; explicit equivalent of `len`). |
+| [`map-len`](../src/xa_air_rt_w1_data_hamt_a.aln#L1503) | `(map-len m)` | `pure` | Number of entries in HAMT map `m` (`i64` on records too; explicit equivalent of `len`). |
 | [`map-keys`](../src/xa_air_rt_w1_data_hamt_b.aln#L2079) | `(map-keys m)` | `pure` | Return all keys in **canonical deterministic order** (`O(n log n)` via [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1528); 4 fuel/key in sandbox). On a closed rigid `record`, typed as `(list (or ':k1 ...))` (usable in exhaustive `case`); on an open record, `(list any)`. See [Canonical `map-keys` Order](language-guide.md#canonical-map-keys-order). |
+| [`map-fold`](../src/xa_air_rt_w1_data_hamt_b.aln#L2257) | `(map-fold fn init m)` | `pure` (or `fn`'s effects) | Unordered zero-allocation HAMT traversal: calls `(fn acc k v)` on every entry of `m` starting from `init` without allocating or sorting a key list (1 fuel/slot in sandbox). Traversal order varies per process run (and across native/`alien-eval`/`alien-air-eval`) and must not be relied on (use [`map-keys`](language-guide.md#canonical-map-keys-order) when deterministic order is needed); `alien-lean` and `alien-verify` fail closed on it. |
 | [`map-from-pairs`](../src/xa_air_rt_w1_data_hamt_b.aln#L2103) | `(map-from-pairs ps)` | `pure` | Build a map from a list of `(k . v)` pairs (last duplicate key wins). |
 | [`map-merge`](../src/xa_air_rt_w1_data_hamt_b.aln#L2138) | `(map-merge m1 m2)` | `pure` | Merge two maps (right operand `m2` wins on key collisions). On two closed records, computes the merged field map (required `m2` keys override; optional `m2` keys join field types and remain required if required in `m1`). |
-| [`mapp`](../src/xa_air_rt_w1_data_hamt_a.aln#L1518) | `(mapp x)` | `pure` | `t` iff `x` is a HAMT map. |
+| [`mapp`](../src/xa_air_rt_w1_data_hamt_a.aln#L1496) | `(mapp x)` | `pure` | `t` iff `x` is a HAMT map. |
 
 ### Persistent 32-Way Vectors (`pvec*`, Embedded Stdlib)
 
@@ -368,14 +369,14 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 | [`f64->int`](../src/xa_air_rt_w1_num.aln#L752) | `(f64->int x)` | `pure` | Convert `f64` to exact integer (truncation toward zero). |
 | [`f64->str`](../src/xa_air_rt_w1_num.aln#L1055) | `(f64->str x)` | `pure` | Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L1892)). |
 | [`f64p`](../src/xa_air_rt_w1_num.aln#L739) | `(f64p x)` | `pure` | `t` iff `x` is an `f64`. |
-| [`f64+`](../src/xa_air_lower.aln#L1803) | `(f64+ a b)` | `pure` | IEEE-754 addition. |
-| [`f64-`](../src/xa_air_lower.aln#L1804) | `(f64- a b)` | `pure` | IEEE-754 subtraction. |
-| [`f64*`](../src/xa_air_lower.aln#L1805) | `(f64* a b)` | `pure` | IEEE-754 multiplication. |
-| [`f64/`](../src/xa_air_lower.aln#L1806) | `(f64/ a b)` | `pure` | IEEE-754 division. |
+| [`f64+`](../src/xa_air_lower.aln#L1859) | `(f64+ a b)` | `pure` | IEEE-754 addition. |
+| [`f64-`](../src/xa_air_lower.aln#L1860) | `(f64- a b)` | `pure` | IEEE-754 subtraction. |
+| [`f64*`](../src/xa_air_lower.aln#L1861) | `(f64* a b)` | `pure` | IEEE-754 multiplication. |
+| [`f64/`](../src/xa_air_lower.aln#L1862) | `(f64/ a b)` | `pure` | IEEE-754 division. |
 | [`f64sqrt`](../src/xa_air_rt_w1_num.aln#L747) | `(f64sqrt x)` | `pure` | IEEE-754 square root (`sqrtsd`). |
-| [`f64<`](../src/xa_air_lower.aln#L1808) | `(f64< a b)` | `pure` | IEEE-754 less-than (`nil` if either operand is `NaN`). |
-| [`f64>`](../src/xa_air_lower.aln#L1809) | `(f64> a b)` | `pure` | IEEE-754 greater-than (`nil` if either operand is `NaN`). |
-| [`f64=`](../src/xa_air_lower.aln#L1810) | `(f64= a b)` | `pure` | IEEE-754 equality (`0.0 = -0.0` is `t`; `NaN = NaN` is `nil`). |
+| [`f64<`](../src/xa_air_lower.aln#L1864) | `(f64< a b)` | `pure` | IEEE-754 less-than (`nil` if either operand is `NaN`). |
+| [`f64>`](../src/xa_air_lower.aln#L1865) | `(f64> a b)` | `pure` | IEEE-754 greater-than (`nil` if either operand is `NaN`). |
+| [`f64=`](../src/xa_air_lower.aln#L1866) | `(f64= a b)` | `pure` | IEEE-754 equality (`0.0 = -0.0` is `t`; `NaN = NaN` is `nil`). |
 
 
 **4-Wide 256-Bit AVX2+FMA3 `f64-vec` (`12`)**:
@@ -399,8 +400,8 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`ffi-f64-dot-ptr`](../src/xa_air_lower.aln#L1855) | `(ffi-f64-dot-ptr a-ptr b-ptr n)` | `!ffi` | Zero-copy 4-accumulator AVX2+FMA3 (x86-64, SSE2 fallback) / NEON (AArch64) dot product of two raw `double*` buffers (`0 <= n <= 268435456`; `n == 0` returns `0.0` without dereferencing; traps on NULL, meaning literal `0`, when `n > 0`). |
-| [`ffi-f64-dot-norm-ptr`](../src/xa_air_lower.aln#L1856) | `(ffi-f64-dot-norm-ptr a-ptr b-ptr n)` | `!ffi` | Single-pass 4-accumulator AVX2+FMA3 (x86-64, SSE2 fallback) / NEON (AArch64) fused `dot(a, b)` and `norm2(b)` over two raw `double*` buffers returning `(values dot norm2)` (`0 <= n <= 268435456`; `n == 0` returns `(values 0.0 0.0)` without dereferencing; traps on NULL, meaning literal `0`, when `n > 0`). |
+| [`ffi-f64-dot-ptr`](../src/xa_air_lower.aln#L1911) | `(ffi-f64-dot-ptr a-ptr b-ptr n)` | `!ffi` | Zero-copy 4-accumulator AVX2+FMA3 (x86-64, SSE2 fallback) / NEON (AArch64) dot product of two raw `double*` buffers (`0 <= n <= 268435456`; `n == 0` returns `0.0` without dereferencing; traps on NULL, meaning literal `0`, when `n > 0`). |
+| [`ffi-f64-dot-norm-ptr`](../src/xa_air_lower.aln#L1912) | `(ffi-f64-dot-norm-ptr a-ptr b-ptr n)` | `!ffi` | Single-pass 4-accumulator AVX2+FMA3 (x86-64, SSE2 fallback) / NEON (AArch64) fused `dot(a, b)` and `norm2(b)` over two raw `double*` buffers returning `(values dot norm2)` (`0 <= n <= 268435456`; `n == 0` returns `(values 0.0 0.0)` without dereferencing; traps on NULL, meaning literal `0`, when `n > 0`). |
 
 > **Coercion & numerical rules for `f64-vec`**:
 > - Element writes (`f64-vec-from-list`, `f64-vec-set`, `put`) accept integers and convert them to `f64`; scalar operands (`f64-vec-scale`, `f64-vec-axpy`) **must** be `f64`.
@@ -448,15 +449,15 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
 | Op | Signature | Cap | Description |
 |---|---|---|---|
 | [`f32-vec-dot-batch`](../src/xa_air_rt_w1_data_bytes.aln#L2658) | `(f32-vec-dot-batch q fl dim stride ids off cnt out)` | `pure` | `out[i]` = dot of `q[0..dim)` with row `ids[off+i]` of `fl`, for `i < cnt` (other lanes kept); returns `out`. |
-| [`f32-vec-dot-rows`](../src/xa_air_rt_w1_data_bytes.aln#L2686) | `(f32-vec-dot-rows q fl dim stride start cnt out)` | `pure` | As `f32-vec-dot-batch` over the consecutive rows `start..start+cnt-1`. |
-| [`f32-vec-dot-at`](../src/xa_air_rt_w1_data_bytes.aln#L2711) | `(f32-vec-dot-at a ao b bo dim)` | `pure` | Canonical-order dot of `a[ao..ao+dim)` and `b[bo..bo+dim)` as an `f64`. |
-| [`f64-beam-reset`](../src/xa_air_rt_w1_data.aln#L2715) | `(f64-beam-reset s b k ccap)` | `pure` | Empty beam block at lane `b`: `k` result slots, `ccap` candidate slots. |
-| [`f64-beam-merge`](../src/xa_air_rt_w1_data.aln#L2730) | `(f64-beam-merge s ko ids io cnt b skip)` | `pure` | Merge keys `s[ko..ko+cnt)` (payloads `ids[io+i]`, or `io+i` for an empty `ids`): a key below the worst result (or any key while results are missing) joins the candidates and, unless `skip[payload]` is set, the results. `ccap = 0` gives a bounded k-smallest selection. |
-| [`f64-beam-pop`](../src/xa_air_rt_w1_data.aln#L2747) | `(f64-beam-pop s b)` | `pure` | Remove the best candidate. |
-| [`f64-beam-sort`](../src/xa_air_rt_w1_data.aln#L2761) | `(f64-beam-sort s b m)` | `pure` | Put the `m` best results first in ascending key order (all when `m >= k`); ends the search. |
-| [`f32-beam-step`](../src/xa_air_rt_w1_data.aln#L2866) | `(f32-beam-step s b q fl stride ids off cnt skip sl)` | `pure` | One best-first expansion: stamp the listed rows not yet visited (generation in `s[sl-1]`, `i32` stamps from lane `sl`), score them with one gather-dot over `stride` lanes, merge them, then pop the best candidate into `s[b-1]` (`-1` when the search is over). |
+| [`f32-vec-dot-rows`](../src/xa_air_rt_w1_data_bytes.aln#L2687) | `(f32-vec-dot-rows q fl dim stride start cnt out)` | `pure` | As `f32-vec-dot-batch` over the consecutive rows `start..start+cnt-1`. |
+| [`f32-vec-dot-at`](../src/xa_air_rt_w1_data_bytes.aln#L2713) | `(f32-vec-dot-at a ao b bo dim)` | `pure` | Canonical-order dot of `a[ao..ao+dim)` and `b[bo..bo+dim)` as an `f64`. |
+| [`f64-beam-reset`](../src/xa_air_rt_w1_data.aln#L2800) | `(f64-beam-reset s b k ccap)` | `pure` | Empty beam block at lane `b`: `k` result slots, `ccap` candidate slots. |
+| [`f64-beam-merge`](../src/xa_air_rt_w1_data.aln#L2815) | `(f64-beam-merge s ko ids io cnt b skip)` | `pure` | Merge keys `s[ko..ko+cnt)` (payloads `ids[io+i]`, or `io+i` for an empty `ids`): a key below the worst result (or any key while results are missing) joins the candidates and, unless `skip[payload]` is set, the results. `ccap = 0` gives a bounded k-smallest selection. |
+| [`f64-beam-pop`](../src/xa_air_rt_w1_data.aln#L2832) | `(f64-beam-pop s b)` | `pure` | Remove the best candidate. |
+| [`f64-beam-sort`](../src/xa_air_rt_w1_data.aln#L2846) | `(f64-beam-sort s b m)` | `pure` | Put the `m` best results first in ascending order: key, then payload (`-0.0` before `0.0`, NaN last), then raw bits, so every `m` agrees (all when `m >= k`); ends the search. |
+| [`f32-beam-step`](../src/xa_air_rt_w1_data.aln#L2951) | `(f32-beam-step s b q fl stride ids off cnt skip sl)` | `pure` | One best-first expansion: stamp the listed rows not yet visited (generation in `s[sl-1]`, `i32` stamps from lane `sl`), score them with one gather-dot over `stride` lanes, merge them, then pop the best candidate into `s[b-1]` (`-1` when the search is over). |
 | [`f32-vec-rng-select`](../src/xa_air_rt_w1_data_str.aln#L1855) | `(f32-vec-rng-select g ob mt s b qadd fl dim stride mc)` | `pure` | Diversity (relative-neighborhood) pruning: walk the sorted results of beam `b` (key + `qadd` = distance to the query) and keep up to `mt` rows of the augmented slab `fl` (vector lanes then a weighted norm lane) unless a kept row is closer to the candidate than the query (`mc` 0 = L2, 1 = cosine, 2 = inner product); writes the count to `g[ob]` and the ids after it. |
-| [`f32-beam-search`](../src/xa_air_rt_w1_data_str.aln#L1573) | `(f32-beam-search s b q fl stride g gb gs skip sl)` | `pure` | A whole best-first graph walk in one call: from the candidate in `s[b-1]`, repeat `f32-beam-step` over slot `u`'s adjacency block `[cnt, ids...]` at `g[gb + u*gs]` (every slot, count and id checked per hop) until the search is over. Without a skip mask and with no pending candidate the frontier is kept as one sorted pool in the result entries, and the walk ends with a descending (max-heap) result block, no candidates and `-1` in `s[b-1]`; it expands exactly the slots of the stepwise walk (ties aside) as long as the stepwise candidate heap never overflows (the pool never drops a frontier entry that stays among the `k` best). |
+| [`f32-beam-search`](../src/xa_air_rt_w1_data_str.aln#L1573) | `(f32-beam-search s b q fl stride g gb gs skip sl)` | `pure` | A whole best-first graph walk in one call: from the candidate in `s[b-1]`, repeat `f32-beam-step` over slot `u`'s adjacency block `[cnt, ids...]` at `g[gb + u*gs]` (every slot, count and id checked per hop) until the search is over. Without a skip mask and with no pending candidate the frontier is kept as one sorted pool in the result entries, and the walk ends with a descending (max-heap) result block, no candidates and `-1` in `s[b-1]`. |
 | [`u8-vec-hamming-rows`](../src/xa_air_rt_w1_data_str.aln#L1709) | `(u8-vec-hamming-rows q codes nb start cnt out)` | `pure` | `out[i]` = Hamming distance (XOR + popcount) of `q[0..nb)` and code row `start+i` (bytes `[r*nb, r*nb+nb)`) as an `f64`, for `i < cnt`; returns `out`. |
 | [`u8-vec-adc-rows`](../src/xa_air_rt_w1_data_str.aln#L1725) | `(u8-vec-adc-rows codes m lut start cnt out)` | `pure` | Product-quantization ADC: `out[i]` = sum over `j < m` of `lut[256*j + row[j]]` for code row `start+i` (`m` bytes), in four interleaved partial sums; an `out` that is `lut` itself is copied first. |
 
@@ -582,9 +583,9 @@ Upstream xxHash (v0.8) XXH32 and XXH64 of bytes `start` to `end - 1` of a string
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`bytes-xxh32`](../src/xa_air_rt_w1_data_bytes.aln#L2827) | `(bytes-xxh32 s start end seed)` | `pure` | XXH32 with `seed` modulo `2^32`: a fixnum in `[0, 2^32)`. |
-| [`bytes-xxh64`](../src/xa_air_rt_w1_data_bytes.aln#L2832) | `(bytes-xxh64 s start end seed)` | `pure` | XXH64 with `seed` modulo `2^64`: the exact unsigned value in `[0, 2^64)`, a BigInt from `2^60` up. |
-| [`bytes-xxh64-low`](../src/xa_air_rt_w1_data_bytes.aln#L2837) | `(bytes-xxh64-low s start end seed)` | `pure` | The low 32 bits of the XXH64 (the Zstandard content checksum): always a fixnum, never an allocation. |
+| [`bytes-xxh32`](../src/xa_air_rt_w1_data_bytes.aln#L2829) | `(bytes-xxh32 s start end seed)` | `pure` | XXH32 with `seed` modulo `2^32`: a fixnum in `[0, 2^32)`. |
+| [`bytes-xxh64`](../src/xa_air_rt_w1_data_bytes.aln#L2834) | `(bytes-xxh64 s start end seed)` | `pure` | XXH64 with `seed` modulo `2^64`: the exact unsigned value in `[0, 2^64)`, a BigInt from `2^60` up. |
+| [`bytes-xxh64-low`](../src/xa_air_rt_w1_data_bytes.aln#L2839) | `(bytes-xxh64-low s start end seed)` | `pure` | The low 32 bits of the XXH64 (the Zstandard content checksum): always a fixnum, never an allocation. |
 
 ### Core String Builder (`strbuf-*`, `9`)
 
@@ -626,7 +627,7 @@ The pure `strbuf-push-backref!` byte-builder operation takes `(builder distance 
 
 ---
 
-## 6. Cryptography (`7`)
+## 6. Cryptography (`13`)
 
 These cryptographic primitives are implemented in Alien-S runtime IR, verified in `make test` against FIPS 180-4 and RFC 4231 test vectors, fuel-metered inside `xa-jit-sandbox`, and power Alien's authenticated TCP actor transport.
 
@@ -634,13 +635,19 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
 |---|---|---|---|
 | [`sha256`](../src/xa_air_rt_w1_data_str.aln#L961) | `(sha256 s)` | `pure` | Return the 32-byte raw SHA-256 digest of byte string `s` as an immutable string (FIPS 180-4). Available in `xa-jit-sandbox`. |
 | [`hmac-sha256`](../src/xa_air_rt_w1_data_str.aln#L1190) | `(hmac-sha256 key msg)` | `pure` | Return the 32-byte raw HMAC-SHA256 digest as an immutable string; accepts keys of any length per RFC 2104 / RFC 4231. Available in `xa-jit-sandbox`. |
-| [`bytes-aes128-ecb-block`](../src/xa_air_rt_w1_data_aead.aln#L525) | `(bytes-aes128-ecb-block key block)` | `pure` | Encrypt one 16-byte block under a 16-byte AES-128 key (FIPS 197), for QUIC header protection. Uses AES-NI when available, otherwise a portable arithmetic S-box without secret-indexed table lookups. Other lengths are fatal. |
-| [`bytes-aes128-gcm-seal`](../src/xa_air_rt_w1_data_aead.aln#L553) | `(bytes-aes128-gcm-seal key nonce aad pt)` | `pure` | AES-128-GCM (NIST SP 800-38D) with a 16-byte key and 12-byte nonce: returns `ciphertext || tag(16)`. AES-NI + PCLMULQDQ 4-block path on x86-64, bit-identical portable path elsewhere or under `ALIEN_NO_HW_AEAD=1`. Bad key/nonce lengths and `pt` over `2^36 - 32` bytes are fatal. |
-| [`bytes-aes128-gcm-open`](../src/xa_air_rt_w1_data_aead.aln#L582) | `(bytes-aes128-gcm-open key nonce aad ct-tag)` | `pure` | Compare the full tag before decrypting. Returns plaintext on success, or `nil` on authentication failure or short input. |
-| [`bytes-chacha20-poly1305-seal`](../src/xa_air_rt_w1_data_aead.aln#L634) | `(bytes-chacha20-poly1305-seal key nonce aad pt)` | `pure` | ChaCha20-Poly1305 (RFC 8439) with a 32-byte key and 12-byte nonce: returns `ciphertext || tag(16)`. AVX2 4-block keystream on x86-64 when available. `pt` over `2^38 - 64` bytes (32-bit block counter exhaustion) is fatal. |
-| [`bytes-chacha20-poly1305-open`](../src/xa_air_rt_w1_data_aead.aln#L662) | `(bytes-chacha20-poly1305-open key nonce aad ct-tag)` | `pure` | Verify the Poly1305 tag in constant time before decrypting; returns the plaintext or `nil` on authentication failure or short input. |
+| [`bytes-aes128-ecb-block`](../src/xa_air_rt_w1_data_aead.aln#L552) | `(bytes-aes128-ecb-block key block)` | `pure` | Encrypt one 16-byte block under a 16-byte AES-128 key (FIPS 197), for QUIC header protection. Uses AES-NI when available, otherwise a portable arithmetic S-box without secret-indexed table lookups. Other lengths are fatal. |
+| [`bytes-aes128-gcm-seal`](../src/xa_air_rt_w1_data_aead.aln#L639) | `(bytes-aes128-gcm-seal key nonce aad pt)` | `pure` | AES-128-GCM (NIST SP 800-38D) with a 16-byte key and 12-byte nonce: returns `ciphertext || tag(16)`. 4-block pipelined AES-NI with aggregated Karatsuba PCLMULQDQ GHASH on x86-64, AESE + PMULL on AArch64 Linux (`AT_HWCAP` AES and PMULL), bit-identical portable path elsewhere or under `ALIEN_NO_HW_AEAD=1`. Bad key/nonce lengths and `pt` over `2^36 - 32` bytes are fatal. |
+| [`bytes-aes128-gcm-open`](../src/xa_air_rt_w1_data_aead.aln#L643) | `(bytes-aes128-gcm-open key nonce aad ct-tag)` | `pure` | Compare the full tag before decrypting. Returns plaintext on success, or `nil` on authentication failure or short input. |
+| [`bytes-aes256-gcm-seal`](../src/xa_air_rt_w1_data_aead.aln#L647) | `(bytes-aes256-gcm-seal key nonce aad pt)` | `pure` | AES-256-GCM (FIPS 197 14 rounds, NIST SP 800-38D) with a 32-byte key and 12-byte nonce: returns `ciphertext || tag(16)`. Same hardware dispatch, portable fallback and limits as `bytes-aes128-gcm-seal`. |
+| [`bytes-aes256-gcm-open`](../src/xa_air_rt_w1_data_aead.aln#L651) | `(bytes-aes256-gcm-open key nonce aad ct-tag)` | `pure` | AES-256-GCM open with a 32-byte key: compares the full tag before decrypting and returns the plaintext, or `nil` on authentication failure or short input. |
+| [`bytes-chacha20-poly1305-seal`](../src/xa_air_rt_w1_data_aead.aln#L677) | `(bytes-chacha20-poly1305-seal key nonce aad pt)` | `pure` | ChaCha20-Poly1305 (RFC 8439) with a 32-byte key and 12-byte nonce: returns `ciphertext || tag(16)`. AVX2 4-block keystream on x86-64 when available. `pt` over `2^38 - 64` bytes (32-bit block counter exhaustion) is fatal. |
+| [`bytes-chacha20-poly1305-open`](../src/xa_air_rt_w1_data_aead.aln#L705) | `(bytes-chacha20-poly1305-open key nonce aad ct-tag)` | `pure` | Verify the Poly1305 tag in constant time before decrypting; returns the plaintext or `nil` on authentication failure or short input. |
+| [`bytes-keccak-f1600`](../src/xa_air_rt_w1_data_aead.aln#L897) | `(bytes-keccak-f1600 state)` | `pure` | Return a Keccak-f[1600] permuted copy of a 200-byte state (25 little-endian 64-bit lanes, FIPS 202 lane order). Constant-time portable runtime code (64-bit rotates fuse to `ror` on x86-64 and AArch64). Any other length is fatal. |
+| [`bytes-keccak-absorb`](../src/xa_air_rt_w1_data_aead.aln#L911) | `(bytes-keccak-absorb msg rate ds)` | `pure` | FIPS 202 sponge absorb: XOR `msg` into a zero state in `rate`-byte blocks, pad with domain byte `ds` and the closing `0x80`, permute, and return the 200-byte state, whose first `rate` bytes are the first output block (streaming SHAKE). `rate` must be a multiple of 8 in `8..192` and `ds` in `1..255`; otherwise fatal. |
+| [`bytes-keccak-sponge`](../src/xa_air_rt_w1_data_aead.aln#L930) | `(bytes-keccak-sponge msg rate ds outlen)` | `pure` | One-shot FIPS 202 sponge returning `outlen` bytes: SHA3-256 is `(bytes-keccak-sponge m 136 6 32)`, SHAKE128 is rate 168 with `ds` 31. Same parameter rules as `bytes-keccak-absorb`; `outlen` must be in `0..2^32`. Used by [`lib/exp/crypto_sha3.aln`](../lib/exp/crypto_sha3.aln). |
+| [`i64-vec-ntt`](../src/xa_air_rt_w1_data_aead.aln#L1189) | `(i64-vec-ntt v mode o n)` | `pure` | Transform the `n` consecutive 256-coefficient polynomials at offset `o` of i64-vec `v`: mode `0` FIPS 204 NTT, `1` FIPS 204 inverse NTT (scaled by `R`), `2` FIPS 203 NTT, `3` FIPS 203 inverse NTT (with the Montgomery factor). Bit-identical to `ntt-at` / `invntt-at` of [`exp.crypto_mldsa_ntt`](../lib/exp/crypto_mldsa_ntt.aln) and [`exp.crypto_mlkem_ntt`](../lib/exp/crypto_mlkem_ntt.aln) on in-range coefficients, constant time (public loop bounds, indices and twiddles), and every output lane is sign-extended from bit 60 so it reads back as a fixnum. Updates a uniquely owned `!i64-vec` in place and copies a shared one. A mode outside `0..3` or a range past the end is fatal. |
 
-The five AEAD builtins are not modeled by the proof tools (`alien-verify` and `alien-lean` reject them in verified code) and are not yet implemented by `alien-eval`, which reports them as unbound; both behaviors fail closed. The TLS 1.3 stack in `lib/acr_tls.aln` uses them for record protection and `lib/acr_tls_psk.aln` for RFC 8446 session tickets.
+The seven AEAD builtins, the three Keccak builtins and `i64-vec-ntt` are not modeled by the proof tools (`alien-verify` and `alien-lean` reject them in verified code) and are not yet implemented by `alien-eval`, which reports them as unbound; both behaviors fail closed. The TLS 1.3 stack in `lib/acr_tls.aln` uses the AEAD builtins for record protection and `lib/acr_tls_psk.aln` for RFC 8446 session tickets.
 
 ---
 

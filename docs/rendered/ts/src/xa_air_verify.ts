@@ -2313,14 +2313,20 @@ export function xaAirVTypingCmpOpP(opstr: unknown): boolean {
                                       (
                                         al_equal(opstr, "l.fmsub") ||
                                         (
-                                          al_equal(opstr, "l.cvt.i64.f64") ||
+                                          al_equal(opstr, "l.fmin") ||
                                           (
-                                            al_equal(opstr, "l.cvt.f64.i64") ||
+                                            al_equal(opstr, "l.fmax") ||
                                             (
-                                              al_equal(opstr, "l.cvt.f32.f64") ||
+                                              al_equal(opstr, "l.cvt.i64.f64") ||
                                               (
-                                                al_equal(opstr, "l.cvt.f64.f32") ||
-                                                (al_equal(opstr, "l.cas") || (al_equal(opstr, "l.xchg") || al_equal(opstr, "l.xadd")))
+                                                al_equal(opstr, "l.cvt.f64.i64") ||
+                                                (
+                                                  al_equal(opstr, "l.cvt.f32.f64") ||
+                                                  (
+                                                    al_equal(opstr, "l.cvt.f64.f32") ||
+                                                    (al_equal(opstr, "l.cas") || (al_equal(opstr, "l.xchg") || al_equal(opstr, "l.xadd")))
+                                                  )
+                                                )
                                               )
                                             )
                                           )
@@ -2418,6 +2424,13 @@ export function xaAirVCheckInstTypingCmp(inst: unknown, valtbl: unknown, blocks:
         : xaAirVPushErr(errs, fnName, blkName, src, (opstr + " must produce 1 float dst"))
     );
     return xaAirVCheckAllArgsType(args, d0ty, valtbl, fnName, blkName, src, opstr, e1);
+  } else if ((al_equal(opstr, "l.fmin") || al_equal(opstr, "l.fmax"))) {
+    const e1 = (
+      ((ndsts === 1n) && al_truthy(xaAirVTypeIsP(d0ty, "f64")))
+        ? errs
+        : xaAirVPushErr(errs, fnName, blkName, src, (opstr + " must produce 1 f64 dst"))
+    );
+    return xaAirVCheckAllArgsType(args, "f64", valtbl, fnName, blkName, src, opstr, e1);
   } else if (al_equal(opstr, "l.cvt.i64.f64")) {
     const e1 = (
       ((ndsts === 1n) && al_truthy(xaAirVTypeIsP(d0ty, "i64")))
@@ -2840,14 +2853,23 @@ export function xaAirVTypingVecAOpP(opstr: unknown): boolean {
       (
         al_equal(opstr, "v.add") ||
         (
-          al_equal(opstr, "v.mul") ||
+          al_equal(opstr, "v.sub") ||
           (
-            al_equal(opstr, "v.fma") ||
+            al_equal(opstr, "v.mul") ||
             (
-              al_equal(opstr, "v.cmpeq") ||
+              al_equal(opstr, "v.fma") ||
               (
-                al_equal(opstr, "v.cmpgt") ||
-                (al_equal(opstr, "v.or") || (al_equal(opstr, "v.broadcast") || al_equal(opstr, "v.widen")))
+                al_equal(opstr, "v.cmpeq") ||
+                (
+                  al_equal(opstr, "v.cmpgt") ||
+                  (
+                    al_equal(opstr, "v.or") ||
+                    (
+                      al_equal(opstr, "v.and") ||
+                      (al_equal(opstr, "v.xor") || (al_equal(opstr, "v.broadcast") || al_equal(opstr, "v.widen")))
+                    )
+                  )
+                )
               )
             )
           )
@@ -2917,11 +2939,14 @@ export function xaAirVCheckInstTypingVecA(inst: unknown, valtbl: unknown, blocks
       return xaAirVPushErr(e3, fnName, blkName, src, "v.store value must be vec matching imm-type");
     }
   } else if ((al_equal(opstr, "v.add") ||
+    al_equal(opstr, "v.sub") ||
     al_equal(opstr, "v.mul") ||
     al_equal(opstr, "v.fma") ||
     al_equal(opstr, "v.cmpeq") ||
     al_equal(opstr, "v.cmpgt") ||
-    al_equal(opstr, "v.or"))) {
+    al_equal(opstr, "v.or") ||
+    al_equal(opstr, "v.and") ||
+    al_equal(opstr, "v.xor"))) {
     const e1 = (
       ((ndsts === 1n) && al_truthy(xaAirVVecTypeP(d0ty)))
         ? errs

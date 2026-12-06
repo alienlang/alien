@@ -1047,9 +1047,9 @@
         "src/xa_air_rt_x64_tmpl_core.aln" "src/xa_air_rt_x64_tmpl_num.aln" "src/xa_air_rt_x64_tmpl_data.aln"
         "src/xa_air_rt_x64_tmpl_sys.aln" "src/xa_air_rt_x64_tmpl_sb.aln" "src/xa_air_rt_x64_tmpl_par.aln"
         "src/xa_air_rt_x64_tmpl_pal.aln"
-        "src/xa_air_opt.aln" "src/xa_air_opt_airh.aln" "src/xa_air_opt_sroa.aln" "src/xa_air_opt_airl_a.aln" "src/xa_air_opt_licm.aln" "src/xa_air_opt_loop.aln" "src/xa_air_opt_kb.aln" "src/xa_air_opt_airl_b.aln" "src/xa_air_opt_pwf.aln" "src/xa_air_opt_selftest.aln" "src/xa_air_ra.aln" "src/xa_air_ra_live.aln" "src/xa_air_ra_alloc.aln" "src/xa_air_ra_emit.aln" "src/xa_be_x64.aln" "src/xa_be_x64_isel_a.aln" "src/xa_be_x64_isel_b.aln" "src/xa_be_x64_term.aln" "src/xa_be_x64_peep.aln" "src/xa_be_x64_opts_a.aln" "src/xa_be_x64_opts_b.aln" "src/xa_be_x64_api.aln" "src/xa_be_x64_selftest_a.aln" "src/xa_be_x64_selftest_b.aln" "src/xa_be_x64_leaf.aln" "src/xa_be_a64.aln" "src/xa_be_a64_asm_a.aln" "src/xa_be_a64_asm_b.aln" "src/xa_be_a64_elf.aln" "src/xa_be_a64_abi.aln" "src/xa_be_a64_isel_a.aln" "src/xa_be_a64_isel_b.aln" "src/xa_be_a64_term.aln" "src/xa_be_a64_api_a.aln" "src/xa_be_a64_api_b.aln" "src/xa_be_a64_prog_a.aln" "src/xa_be_a64_prog_b.aln" "src/xa_be_a64_selftest_a.aln" "src/xa_be_a64_selftest_b.aln" "src/xa_be_wasm.aln" "src/xa_be_wasm_isel.aln"
+        "src/xa_air_opt.aln" "src/xa_air_opt_airh.aln" "src/xa_air_opt_sroa.aln" "src/xa_air_opt_airl_a.aln" "src/xa_air_opt_licm.aln" "src/xa_air_opt_loop.aln" "src/xa_air_opt_loop_vec.aln" "src/xa_air_opt_kb.aln" "src/xa_air_opt_airl_b.aln" "src/xa_air_opt_pwf.aln" "src/xa_air_opt_selftest.aln" "src/xa_air_ra.aln" "src/xa_air_ra_live.aln" "src/xa_air_ra_alloc.aln" "src/xa_air_ra_emit.aln" "src/xa_be_x64.aln" "src/xa_be_x64_isel_a.aln" "src/xa_be_x64_isel_b.aln" "src/xa_be_x64_term.aln" "src/xa_be_x64_peep.aln" "src/xa_be_x64_opts_a.aln" "src/xa_be_x64_opts_b.aln" "src/xa_be_x64_api.aln" "src/xa_be_x64_selftest_a.aln" "src/xa_be_x64_selftest_b.aln" "src/xa_be_x64_leaf.aln" "src/xa_be_a64.aln" "src/xa_be_a64_asm_a.aln" "src/xa_be_a64_asm_b.aln" "src/xa_be_a64_elf.aln" "src/xa_be_a64_abi.aln" "src/xa_be_a64_isel_a.aln" "src/xa_be_a64_isel_b.aln" "src/xa_be_a64_term.aln" "src/xa_be_a64_api_a.aln" "src/xa_be_a64_api_b.aln" "src/xa_be_a64_peep.aln" "src/xa_be_a64_prog_a.aln" "src/xa_be_a64_prog_b.aln" "src/xa_be_a64_selftest_a.aln" "src/xa_be_a64_selftest_b.aln" "src/xa_be_wasm.aln" "src/xa_be_wasm_isel.aln"
         "src/xa_comp_mac.aln" "src/xa_comp_mac_struct.aln" "src/xa_comp_mac_match.aln" "src/xa_comp_mac_expand.aln" "src/xa_comp_mac_hygiene.aln" "src/xa_comp_mac_module.aln" "src/xa_comp_traits.aln" "src/xa_comp_traits_mono.aln" "src/xa_comp_traits_prepass.aln" "src/xa_comp_traits_mp.aln" "src/xa_comp_traits_at.aln" "src/xa_comp_types.aln" "src/xa_comp_types_unify.aln" "src/xa_comp_types_join.aln" "src/xa_comp_types_bipoly.aln" "src/xa_comp_types_apply.aln" "src/xa_comp_types_chk.aln" "src/xa_comp_o2.aln" "src/xa_comp_o2_rewrite.aln" "src/xa_comp_o2_fbip.aln" "src/xa_comp_o2_noalloc.aln" "src/xa_comp_caps.aln" "src/xa_comp_caps_check.aln" "src/xa_comp_effclaim.aln" "src/xa_comp_sym.aln" "src/xa_comp_vecn.aln" "src/xa_comp_refine.aln" "src/xa_comp_rec.aln" "src/xa_comp_rec_ty.aln"
-        "src/xa_comp_mod.aln" "src/xa_comp_mod_xao.aln" "src/xa_comp_mod_iface.aln" "src/xa_comp_mod_macro.aln" "src/xa_comp_mod_mprelude.aln" "src/xa_comp_mod_mir.aln" "src/xa_comp_mod_tramp.aln" "src/xa_comp_mod_m4b.aln" "src/xa_comp_mod_obj.aln" "src/xa_comp_modscope.aln" "src/xa_comp_word.aln" "src/xa_comp_aead_x64.aln" "src/xa_dwarf_cfi.aln" "src/xa_dwarf.aln" "src/xa_dwarf_obj.aln" "src/xa_dwarf_stmt.aln" "src/xa_dwarf_a64.aln" "src/xa_dwarf_loc.aln"
+        "src/xa_comp_mod.aln" "src/xa_comp_mod_xao.aln" "src/xa_comp_mod_iface.aln" "src/xa_comp_mod_macro.aln" "src/xa_comp_mod_mprelude.aln" "src/xa_comp_mod_mir.aln" "src/xa_comp_mod_tramp.aln" "src/xa_comp_mod_m4b.aln" "src/xa_comp_mod_obj.aln" "src/xa_comp_modscope.aln" "src/xa_comp_word.aln" "src/xa_comp_aead_x64.aln" "src/xa_comp_aead_a64.aln" "src/xa_dwarf_cfi.aln" "src/xa_dwarf.aln" "src/xa_dwarf_obj.aln" "src/xa_dwarf_stmt.aln" "src/xa_dwarf_a64.aln" "src/xa_dwarf_loc.aln"
         "src/xa_acr_driver.aln" "src/xa_acr_x64_switch.aln" "src/xa_acr_a64_switch.aln"
         "src/xa_acr_links.aln" "src/xa_acr_runtime.aln" "src/xa_acr_runtime_core.aln"
         "src/xa_acr_runtime_sched.aln" "src/xa_acr_dirty_io.aln"
@@ -1728,16 +1728,9 @@
       nil
       (xrt-tool-shard-files-loop repo-root tools-abs (s/sort-strings (sys-readdir tools-abs)) nil))))
 
-;; Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
-(def xrt-fmt-check-files (repo-root) !fs-ro
-  (let* ((src-fs (xrt-list-matching-files repo-root "src" "xa_" ".aln" "xa_compiler_all.aln"))
-         (tool-fs (xrt-list-matching-files repo-root "tools" "xa_" ".aln" nil))
-         (tool-shard-fs (xrt-tool-shard-files repo-root))
-         (lib-fs (xrt-list-matching-files repo-root "lib" "" ".aln" nil))
-         (exp-fs (xrt-list-matching-files repo-root "lib/exp" "" ".aln" nil))
-         (ml-fs (xrt-list-matching-files repo-root "lib/exp/ml" "" ".aln" nil))
-         (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
-         (bench-fs (list "bench/mini_alien.aln" "bench/workload_eval.aln"
+;; Static benchmark source paths checked by alien-fmt --check.
+(def- xrt-fmt-check-bench-files ()
+  (list "bench/mini_alien.aln" "bench/workload_eval.aln"
                          "bench/f64_bench_run.aln" "bench/hmac_bench_run.aln"
                          "bench/run_bench.aln"
                          "bench/verify/verif_targets.aln"
@@ -1755,6 +1748,7 @@
                          "bench/search/hnsw_alien.aln"
                          "bench/raster/scene.aln" "bench/raster/run.aln"
                          "bench/physics2d/scene.aln" "bench/physics2d/run.aln"
+                         "bench/physics3d/scene.aln" "bench/physics3d/run.aln"
                          "bench/gif_webp/run.aln"
                          "bench/gif_webp/alien_arm.aln"
                          "bench/raft/run.aln" "bench/raft/driver.aln"
@@ -1765,7 +1759,7 @@
                          "bench/h2_ws/run.aln" "bench/h2_ws/driver.aln" "bench/h2_ws/fixtures.aln"
                          "bench/peg/fixtures.aln" "bench/peg/peg_alien.aln" "bench/peg/run.aln"
                          "bench/scicomp/run.aln" "bench/scicomp/bench_scicomp.aln"
-                         "bench/fem/run.aln" "bench/fem/alien.aln"
+                         "bench/fem/run.aln" "bench/fem/alien.aln" "bench/cfd/run.aln" "bench/cfd/alien.aln"
                          "bench/raytrace/run.aln" "bench/raytrace/raytrace_alien.aln"
                          "bench/vision/vision_alien.aln" "bench/vision/run.aln"
                          "bench/bio/alien_arm.aln" "bench/bio/run.aln"
@@ -1774,9 +1768,24 @@
                          "bench/dsp/run.aln" "bench/dsp/alien_arm.aln"
                          "bench/prob/alien_arm.aln" "bench/prob/run.aln"
                          "bench/spice/alien_arm.aln" "bench/spice/run.aln"
-                         "bench/quant/alien_arm.aln" "bench/quant/run.aln"))
-         (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
-         (test-fs (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
+                         "bench/quant/alien_arm.aln" "bench/quant/run.aln"
+                         "bench/html5/alien_arm.aln" "bench/html5/run.aln"
+                         "bench/jsonschema/run.aln" "bench/jsonschema/alien_arm.aln" "bench/jsonschema/fixtures.aln"
+                         "bench/datalog/fixtures.aln" "bench/datalog/datalog_alien.aln" "bench/datalog/run.aln"
+                         "bench/geom3d/alien_arm.aln" "bench/geom3d/run.aln"
+                         "bench/delaunay/alien_arm.aln" "bench/delaunay/run.aln"
+                         "bench/nbody/alien_arm.aln" "bench/nbody/run.aln"
+                         "bench/cheb/alien_arm.aln" "bench/cheb/run.aln"
+                         "bench/ann/alien_arm.aln" "bench/ann/run.aln"
+                         "bench/cone/alien_arm.aln" "bench/cone/run.aln"
+                         "bench/ddg/alien_arm.aln" "bench/ddg/run.aln"
+                         "bench/slam/alien_arm.aln" "bench/slam/run.aln"
+                         "bench/control/alien_arm.aln" "bench/control/run.aln"
+                         "bench/wavelet/alien_arm.aln" "bench/wavelet/run.aln"))
+
+;; Static test source paths checked by alien-fmt --check.
+(def- xrt-fmt-check-test-files ()
+  (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln" "tests/dwarf_debuginfo_test.aln"
                         "tests/run_alien_s_selftest.aln" "tests/run_alien_s_num_selftest.aln"
                         "tests/run_alien_s_s2_mmio_test.aln" "tests/alien_s_s2_mmio_test.aln"
@@ -1789,7 +1798,9 @@
                         "tests/air_m6_features_test.aln" "tests/air_m6_selfhost.aln"
                         "tests/run_exp_pkg_test.aln" "tests/run_exp_fs_safe_test.aln"
                         "tests/exp_bio_test.aln" "tests/exp_bio_edge_test.aln"
-                        "tests/exp_smt_test.aln" "tests/exp_smt_edge_test.aln"
+                        "tests/exp_cone_test.aln" "tests/exp_cone_edge_test.aln" "tests/exp_cone_review_test.aln"
+                        "tests/exp_smt_test.aln" "tests/exp_smt_edge_test.aln" "tests/exp_cfd_test.aln" "tests/exp_cfd_edge_test.aln"
+                        "tests/exp_cfd_ns_regress_test.aln"
                         "tests/exp_bzip2_xz_test.aln" "tests/exp_bzip2_xz_edge_test.aln" "tests/run_exp_bzip2_xz_oracle.aln"
                         "tests/exp_script_pure_test.aln" "tests/exp_script_os_test.aln"
                         "tests/exp_script_raises_test.aln" "tests/exp_pkg_test.aln"
@@ -1825,12 +1836,19 @@
                         "tests/exp_sqlite_test.aln" "tests/exp_sqlite_scale_test.aln" "tests/exp_sqlite_oracle_test.aln"
                         "tests/exp_git_test.aln" "tests/exp_git_scale_test.aln" "tests/exp_git_oracle_test.aln"
                         "tests/exp_stats_test.aln" "tests/exp_stats_numeric_review_test.aln" "tests/exp_trees_test.aln"
+                        "tests/exp_cheb_test.aln" "tests/exp_cheb_edge_test.aln" "tests/exp_cheb_review_test.aln"
                         "tests/exp_combopt_test.aln" "tests/exp_combopt_edge_test.aln" "tests/exp_combopt_milp_review_test.aln"
                         "tests/exp_flatbuffers_test.aln" "tests/exp_arrow_ipc_test.aln" "tests/exp_arrow_ipc_hostile_test.aln"
                         "tests/exp_arrow_ipc_oracle_test.aln" "tests/exp_arrow_ipc_scale_test.aln" "tests/exp_arrow_ipc_regress_test.aln"
                         "tests/exp_pdf_test.aln" "tests/exp_pdf_hostile_test.aln" "tests/exp_pdf_oracle_test.aln" "tests/exp_pdf_scale_test.aln"
                         "tests/exp_fft_test.aln" "tests/exp_linalg_test.aln" "tests/exp_linalg_fft_oracle_test.aln"
                         "tests/exp_autodiff_test.aln" "tests/exp_autodiff_edge_test.aln" "tests/exp_autodiff_review_test.aln"
+        "tests/exp_geom3d_test.aln" "tests/exp_geom3d_edge_test.aln" "tests/exp_geom3d_review_test.aln" "tests/exp_ddg_test.aln" "tests/exp_ddg_edge_test.aln" "tests/exp_ddg_review_test.aln"
+        "tests/exp_slam_test.aln" "tests/exp_slam_edge_test.aln" "tests/exp_slam_review_test.aln"
+        "tests/exp_geom3d_test.aln" "tests/exp_geom3d_edge_test.aln" "tests/exp_geom3d_review_test.aln"
+        "tests/exp_delaunay_test.aln" "tests/exp_delaunay_edge_test.aln" "tests/exp_delaunay_review_test.aln"
+                         "tests/exp_nbody_test.aln" "tests/exp_nbody_edge_test.aln"
+                        "tests/exp_ann_test.aln" "tests/exp_ann_edge_test.aln"
                         "tests/exp_binfmt_test.aln" "tests/exp_binfmt_hostile_test.aln" "tests/exp_binfmt_oracle_test.aln"
                         "tests/exp_audio_test.aln" "tests/exp_audio_hostile_test.aln" "tests/exp_audio_oracle_test.aln"
                         "tests/exp_audio_regress_test.aln" "tests/exp_audio_mem_test.aln"
@@ -1841,6 +1859,7 @@
                         "tests/exp_xlsx_hostile_test.aln" "tests/exp_xlsx_oracle_test.aln"
                         "tests/exp_raster_test.aln" "tests/exp_raster_hostile_test.aln"
                         "tests/exp_physics2d_test.aln" "tests/exp_physics2d_edge_test.aln" "tests/exp_physics2d_review_test.aln"
+                        "tests/exp_physics3d_test.aln" "tests/exp_physics3d_edge_test.aln" "tests/exp_physics3d_review_test.aln"
                         "tests/exp_x509_test.aln" "tests/exp_x509_hostile_test.aln" "tests/exp_x509_oracle_test.aln"
                         "tests/exp_x509_regress_test.aln"
                         "tests/exp_gif_webp_test.aln" "tests/exp_gif_webp_hostile_test.aln"
@@ -1863,7 +1882,26 @@
                         "tests/exp_dsp_test.aln" "tests/exp_dsp_hostile_test.aln" "tests/exp_dsp_oracle_test.aln"
                         "tests/exp_prob_test.aln" "tests/exp_prob_edge_test.aln"
                         "tests/exp_spice_test.aln" "tests/exp_spice_edge_test.aln" "tests/exp_spice_review_test.aln"
-                        "tests/exp_quant_test.aln" "tests/exp_quant_hostile_test.aln" "tests/exp_quant_regress_test.aln")))
+                        "tests/exp_quant_test.aln" "tests/exp_quant_hostile_test.aln" "tests/exp_quant_regress_test.aln"
+                        "tests/exp_html5_test.aln" "tests/exp_html5_hostile_test.aln" "tests/exp_html5_regress_test.aln"
+                        "tests/exp_jsonschema_test.aln" "tests/exp_jsonschema_hostile_test.aln"
+                        "tests/exp_jsonschema_regress_test.aln"
+                        "tests/exp_datalog_test.aln" "tests/exp_datalog_hostile_test.aln"
+                        "tests/exp_control_test.aln" "tests/exp_control_edge_test.aln"
+                        "tests/exp_wavelet_test.aln" "tests/exp_wavelet_edge_test.aln"))
+
+;; Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
+(def xrt-fmt-check-files (repo-root) !fs-ro
+  (let* ((src-fs (xrt-list-matching-files repo-root "src" "xa_" ".aln" "xa_compiler_all.aln"))
+         (tool-fs (xrt-list-matching-files repo-root "tools" "xa_" ".aln" nil))
+         (tool-shard-fs (xrt-tool-shard-files repo-root))
+         (lib-fs (xrt-list-matching-files repo-root "lib" "" ".aln" nil))
+         (exp-fs (xrt-list-matching-files repo-root "lib/exp" "" ".aln" nil))
+         (ml-fs (xrt-list-matching-files repo-root "lib/exp/ml" "" ".aln" nil))
+         (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
+         (bench-fs (xrt-fmt-check-bench-files))
+         (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
+         (test-fs (xrt-fmt-check-test-files)))
     (append src-fs
       (append tool-fs
         (append tool-shard-fs
@@ -1955,8 +1993,8 @@
       (vec repo need-cd "air-m6s"
            (xrt-aln-script repo "tests/air_m6_selfhost.aln" nil) env-s))))
 
-;; Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
-(def- xrt-wave1-exp-jobs (repo env-s wd)
+;; Build Wave 1 exp-* jobs (first half) to stay under the 150-LOC function cap.
+(def- xrt-wave1-exp-jobs-a (repo env-s wd)
   (list
     (xrt-cmd-job "exp-pkg-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pkg")) env-s wd nil)
@@ -2049,8 +2087,16 @@
     (xrt-cmd-job "exp-git-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "git")) env-s wd nil)
     (xrt-cmd-job "exp-flatbuffers-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "flatbuffers")) env-s wd nil)
+    (xrt-cmd-job "exp-cheb-test" ""
+      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cheb")) env-s wd nil)))
+
+;; Build Wave 1 exp-* jobs (second half) to stay under the 150-LOC function cap.
+(def- xrt-wave1-exp-jobs-b (repo env-s wd)
+  (list
     (xrt-cmd-job "exp-stats-trees-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "stats" "trees")) env-s wd nil)
+    (xrt-cmd-job "exp-cfd-test" ""
+      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cfd")) env-s wd nil)
     (xrt-cmd-job "exp-combopt-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "combopt")) env-s wd nil)
     (xrt-cmd-job "exp-arrow-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "arrow")) env-s wd nil)
@@ -2058,6 +2104,12 @@
     (xrt-cmd-job "exp-fft-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "fft")) env-s wd nil)
     (xrt-cmd-job "exp-linalg-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "linalg")) env-s wd nil)
     (xrt-cmd-job "exp-autodiff-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "autodiff")) env-s wd nil)
+    (xrt-cmd-job "exp-geom3d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geom3d")) env-s wd nil)
+    (xrt-cmd-job "exp-delaunay-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "delaunay")) env-s wd nil)
+    (xrt-cmd-job "exp-nbody-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "nbody")) env-s wd nil)
+    (xrt-cmd-job "exp-cone-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cone")) env-s wd nil)
+    (xrt-cmd-job "exp-ann-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ann")) env-s wd nil)
+    (xrt-cmd-job "exp-ddg-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ddg")) env-s wd nil)
     (xrt-cmd-job "exp-binfmt-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "binfmt")) env-s wd nil)
     (xrt-cmd-job "exp-bpe-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "bpe")) env-s wd nil)
@@ -2071,6 +2123,7 @@
     (xrt-cmd-job "exp-xlsx-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "xlsx")) env-s wd nil)
     (xrt-cmd-job "exp-raster-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "raster")) env-s wd nil)
     (xrt-cmd-job "exp-physics2d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "physics2d")) env-s wd nil)
+    (xrt-cmd-job "exp-physics3d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "physics3d")) env-s wd nil)
     (xrt-cmd-job "exp-x509-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "x509")) env-s wd nil)
     (xrt-cmd-job "exp-gif-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "gif")) env-s wd nil)
     (xrt-cmd-job "exp-automata-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "automata")) env-s wd nil)
@@ -2090,8 +2143,18 @@
     (xrt-cmd-job "exp-dsp-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "dsp")) env-s wd nil)
     (xrt-cmd-job "exp-spice-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "spice")) env-s wd nil)
     (xrt-cmd-job "exp-prob-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "prob")) env-s wd nil)
-    (xrt-cmd-job "exp-prob-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "prob")) env-s wd nil)
-    (xrt-cmd-job "exp-quant-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "quant")) env-s wd nil)))
+    (xrt-cmd-job "exp-quant-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "quant")) env-s wd nil)
+    (xrt-cmd-job "exp-html5-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "html5")) env-s wd nil)
+    (xrt-cmd-job "exp-jsonschema-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "jsonschema")) env-s wd nil)
+    (xrt-cmd-job "exp-datalog-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "datalog")) env-s wd nil)
+    (xrt-cmd-job "exp-slam-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "slam")) env-s wd nil)
+    (xrt-cmd-job "exp-control-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "control")) env-s wd nil)
+    (xrt-cmd-job "exp-wavelet-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "wavelet")) env-s wd nil)))
+
+;; Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
+(def- xrt-wave1-exp-jobs (repo env-s wd)
+  (append (xrt-wave1-exp-jobs-a repo env-s wd)
+          (xrt-wave1-exp-jobs-b repo env-s wd)))
 
 ;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)

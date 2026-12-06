@@ -227,7 +227,7 @@
         (fx+ (fx+ (check-fn air "vsum" "_lf0 (" 1 1 "vsum bounds check versioned away")
                   (fx+ (check-fn air "vsumov" "_lf0 (" 1 1 "vsumov (overflow-checked +) versioned")
                        (check-fn air "vfind" "_lf0 (" 1 1 "vfind early-exit loop versioned")))
-             (fx+ (fx+ (check-fn air "bscan" "_lu0 (" 1 -1 "bscan fast loop unrolled 4x")
+             (fx+ (fx+ (check-fn air "bscan" "_vec0 (" 1 -1 "bscan fast loop 16-wide SIMD vectorized")
                        (check-fn air "sumsq" "_lu3 (" 1 0 "sumsq unrolled 4x"))
                   (fx+ (fx+ (check-fn air "strided" "lv_q_" 1 1 "strided index strength-reduced")
                             (check-fn air "wrapmul" "lv_q_" 1 0 "wrapping product strength-reduced"))

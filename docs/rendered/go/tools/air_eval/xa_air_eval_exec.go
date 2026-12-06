@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 51 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 52 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1607,6 +1607,16 @@ func xaireEvalLFloat(op string, args XaaeAnyList, d0ty any) any {
 				}(),
 			),
 		)
+	case "l.fmin", "l.fmax":
+		return xaireReqMinArity(
+			2,
+			op,
+			args,
+			xaireOkStar(
+				(a(xaireReqF64(nth(0, args), op)))(b(xaireReqF64(nth(1, args), op))),
+				alValues(true, xaireMkF64(func() any { if alTruthy(xaireFcmp(func() any { if alEqual(op, "l.fmin") { return "olt" }; return "ogt" }(), a, b)) { return a }; return b }())),
+			),
+		)
 	case "l.fsqrt":
 		return xaireReqMinArity(
 			1,
@@ -1728,6 +1738,27 @@ func xaireSimdLaneAdd(ety string, a any, b any) any {
 	}
 }
 
+// Computes single-lane SIMD subtraction with binary32/binary64 float rounding or width-masked integer wrap.
+func xaireSimdLaneSub(ety string, a any, b any) any {
+	if (alEqual(ety, "f64") || alEqual(ety, "f32")) {
+		fa := xaireSimdLaneToF64(ety, a)
+		fb := xaireSimdLaneToF64(ety, b)
+		return xaireSimdF64ToLane(
+			ety,
+			func() any {
+				r := (fa - fb)
+				if alEqual(ety, "f32") {
+					return xaireRoundF32(r)
+				} else {
+					return r
+				}
+			}(),
+		)
+	} else {
+		return xaireIntWrap((a - b), xaireTypeBits(ety))
+	}
+}
+
 // Computes single-lane SIMD multiplication with binary32/binary64 float rounding or width-masked integer wrap.
 func xaireSimdLaneMul(ety string, a any, b any) any {
 	if (alEqual(ety, "f64") || alEqual(ety, "f32")) {
@@ -1818,6 +1849,8 @@ func xaireSimdMap2(op string, ety string, xs XaaeAnyList, ys XaaeAnyList, acc Xa
 		r := func() any {
 			if alEqual(op, "v.add") {
 				return xaireSimdLaneAdd(ety, a, b)
+			} else if alEqual(op, "v.sub") {
+				return xaireSimdLaneSub(ety, a, b)
 			} else if alEqual(op, "v.mul") {
 				return xaireSimdLaneMul(ety, a, b)
 			} else if alEqual(op, "v.cmpgt") {
@@ -1830,20 +1863,29 @@ func xaireSimdMap2(op string, ety string, xs XaaeAnyList, ys XaaeAnyList, acc Xa
 	}
 }
 
-// Applies `v.or` lane-wise: integer lanes OR their width-wrapped bits, float lanes OR their raw bit patterns.
-func xaireSimdOrLoop(ety any, xs any, ys any, acc any) any {
+// Applies bitwise `v.or`/`v.and`/`v.xor` lane-wise on integer or raw float bit patterns.
+func xaireSimdBitLoop(op any, ety any, xs any, ys any, acc any) any {
 	if ((xs == nil) || (ys == nil)) {
 		return reverse(acc)
 	} else {
-		r := func() any {
-			if (alEqual(ety, "f64") || alEqual(ety, "f32")) {
-				return xaireU64Or(alHead(xs), alHead(ys))
+		k := func() any {
+			if alEqual(op, "v.and") {
+				return 0
+			} else if alEqual(op, "v.or") {
+				return 1
 			} else {
-				w := xaireTypeBits(ety)
-				return xaireIntWrap(xaireU64Or(xaireUwrap(alHead(xs), w), xaireUwrap(alHead(ys), w)), w)
+				return 2
 			}
 		}()
-		return xaireSimdOrLoop(ety, alTail(xs), alTail(ys), alCons(r, acc))
+		r := func() any {
+			if (alEqual(ety, "f64") || alEqual(ety, "f32")) {
+				return xaireU64Binop(alHead(xs), alHead(ys), k)
+			} else {
+				w := xaireTypeBits(ety)
+				return xaireIntWrap(xaireU64Binop(xaireUwrap(alHead(xs), w), xaireUwrap(alHead(ys), w), k), w)
+			}
+		}()
+		return xaireSimdBitLoop(op, ety, alTail(xs), alTail(ys), alCons(r, acc))
 	}
 }
 
@@ -2653,7 +2695,7 @@ func xaireEvalSimd(inst XaaeAnyList, st XaaeState) any {
 						xaireFinish1(st, dsts, xaireMkVec(ety, xaireSimdBcastLoop(lanes, sv, nil)), facts),
 					)
 				}
-			case "v.add", "v.mul", "v.cmpeq", "v.cmpgt", "v.or":
+			case "v.add", "v.sub", "v.mul", "v.cmpeq", "v.cmpgt", "v.or", "v.and", "v.xor":
 				if (xaireListLen(args) < 2) {
 					return xaireTrap("arity", alCat(op, " expects 2 vectors"))
 				} else {
@@ -2669,7 +2711,7 @@ func xaireEvalSimd(inst XaaeAnyList, st XaaeState) any {
 								return xaireTrap("type", alCat(op, " expects matching xaire-vec operands"))
 							} else {
 								ety := nth(1, v0)
-								lanes := func() any { if alEqual(op, "v.or") { return xaireSimdOrLoop(ety, nth(2, v0), nth(2, v1), nil) }; return xaireSimdMap2(op, ety, nth(2, v0), nth(2, v1), nil) }()
+								lanes := func() any { if (alEqual(op, "v.or") || alEqual(op, "v.and") || alEqual(op, "v.xor")) { return xaireSimdBitLoop(op, ety, nth(2, v0), nth(2, v1), nil) }; return xaireSimdMap2(op, ety, nth(2, v0), nth(2, v1), nil) }()
 								return xaireFinish1(st, dsts, xaireMkVec(ety, lanes), facts)
 							}
 						}(),

@@ -7,13 +7,77 @@
   (xa-gtyp-eval-ho-bi-core hn argc args_orig arg_vals env state
     (xa-gtyp-chk-apply-unk-callee hn arg_vals args_orig env state dyn)))
 
+;; Type-checks `(map-fold fn init m)`: unifies `m`'s key/value types into `fn`'s `(acc k v)` parameters,
+;; enforces callback effect bounds, checks the second fold step with `fn`'s return type, and joins `init` with it.
+(def- xa-gtyp-apply-map-fold (hn args_orig arg_vals env state dyn)
+  (let* ((gid (cdr dyn))
+         (uk (list "uv" gid))
+         (uv (list "uv" (+ gid 1)))
+         (uacc (list "uv" (+ gid 2)))
+         (uret (list "uv" (+ gid 3)))
+         (fexp (list "fn" (list uacc uk uv) uret))
+         (dyn0 (cons (car dyn) (+ gid 4)))
+         (tm (xa-gtyp-vn-unindex (xa-gtyp-deref (nth 2 arg_vals) (car dyn0))))
+         (is-gmap (and (pairp tm) (or (equal (car tm) "g") (equal (car tm) "m")) (equal (nth 1 tm) "map")))
+         (is-unk-m (or (null tm) (equal tm "map") (and (pairp tm) (equal (car tm) "uv")) (xa-gtrec-term-p tm)))
+         (dyn1
+           (cond
+             (is-unk-m
+              (cons (xa-gtyp-absorb-unk-deep uv (xa-gtyp-absorb-unk-deep uk (car dyn0))) (cdr dyn0)))
+             ((or is-gmap (equal tm "__err__")) dyn0)
+             (t
+              (error
+                (cat "Type error in "
+                  (cat (vec-ref state 0)
+                    (cat ": argument to map-fold expected map, got "
+                      (xa-gtyp-fmt-eval tm (car dyn0) nil))))))))
+         (mexp (if is-gmap (list "g" "map" (list uk uv)) nil))
+         (exps (list fexp uacc mexp))
+         (dyn2 (xa-gtyp-chk-arg-pairs hn arg_vals exps state dyn1))
+         (_sl (xa-gtyp-chk-strict-lam-args args_orig exps state dyn2))
+         (dyn3 (xa-gtyp-refine-lambda-args hn args_orig arg_vals exps env state dyn2))
+         (ft (xa-gtyp-deref (nth 0 arg_vals) (car dyn3)))
+         (_efok (if (and (pairp ft) (equal (car ft) "fn"))
+                  (xa-gtyp-chk-call-eff-allowed hn (xa-gtyp-fn-eff ft) state)
+                  t))
+         (tinit (xa-gtyp-own-uv-or-nil (xa-gtyp-resolve-eval uacc (car dyn3) nil) (+ gid 2)))
+         (tret (xa-gtyp-own-uv-or-nil (xa-gtyp-resolve-eval uret (car dyn3) nil) (+ gid 3)))
+         (dyn4
+           (if (and (not (null tret)) (not (equal tret "__err__")))
+             (let* ((gid4 (cdr dyn3))
+                    (uret2 (list "uv" gid4))
+                    (rk (xa-gtyp-resolve-eval uk (car dyn3) nil))
+                    (rv (xa-gtyp-resolve-eval uv (car dyn3) nil))
+                    (fexp2 (list "fn" (list tret rk rv) uret2))
+                    (f0 (nth 0 args_orig))
+                    (dyn4a (cons (car dyn3) (+ gid4 1))))
+               (if (and (pairp f0) (symbolp (car f0)) (equal (str (car f0)) "lambda"))
+                 (xa-gtyp-refine-lambda-args hn (list f0) (list (nth 0 arg_vals)) (list fexp2) env state dyn4a)
+                 (xa-gtyp-chk-arg-pairs hn (list (nth 0 arg_vals)) (list fexp2) state dyn4a)))
+             dyn3)))
+    (cond
+      ((equal tinit "__err__") (cons tret dyn4))
+      ((equal tret "__err__") (cons tinit dyn4))
+      ((null tinit) (cons (if (xa-gtyp-claim-bot-p (list tret) (car dyn4)) nil tret) dyn4))
+      ((null tret) (cons (if (xa-gtyp-claim-bot-p (list tinit) (car dyn4)) nil tinit) dyn4))
+      (t
+       (let ((ur (xa-gtyp-unify-one tinit tret dyn4)))
+         (if (car ur)
+           (let ((dyn5 (cdr ur))) (cons (xa-gtyp-bot-keep tinit tret (car dyn5)) dyn5))
+           (let ((ur2 (xa-gtyp-unify-one tret tinit dyn4)))
+             (if (car ur2)
+               (let ((dyn5 (cdr ur2))) (cons (xa-gtyp-bot-keep tret tinit (car dyn5)) dyn5))
+               (cons (list "u" tinit tret) dyn4)))))))))
+
 ;; Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
-;; `pmap`, `pfold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
+;; `pmap`, `pfold`, `map-fold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
 ;; `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
 ;; effectful callback extracted from a container still demands its capability instead of escaping unchecked;
 ;; its arguments meet the parameters they fill first (`xa-gtyp-chk-apply-claims`).
 (def xa-gtyp-eval-ho-bi-core (hn argc args_orig arg_vals env state dyn)
   (cond
+    ((and (equal hn "map-fold") (equal argc 3))
+     (xa-gtyp-apply-map-fold hn args_orig arg_vals env state dyn))
     ((and (equal hn "funcall") (pairp arg_vals))
      (let ((_sl0 (if (pairp args_orig) (xa-gtyp-chk-strict-lam-args (list (car args_orig)) nil state dyn) t)))
        (xa-gtyp-call-fn-type "funcall" (car arg_vals) (cdr arg_vals) (if (pairp args_orig) (cdr args_orig) nil) env state dyn)))

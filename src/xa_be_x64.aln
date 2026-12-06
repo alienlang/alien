@@ -223,21 +223,9 @@
                (equal rt-name "rt_b_xa_jit_sandbox_isolated")))
       (else nil))))
 
-;; Classify FFI scalar writes and bounded scans/copies. Unboxing and trap cleanup
-;; do not allocate on return; even the generic fill returns a fixnum (at most 256 MiB).
+;; Classify x86-64 non-allocating FFI runtime helpers: shared portable FFI nogc leaves plus the 3 x86-64 BMI2 leaves.
 (def- xa-be-x64-ffi-nogc-p (nm)
-  (or (equal nm "rt_ffi_find_json_special") (equal nm "rt_ffi_skip_json_ws")
-      (equal nm "rt_ffi_span_eq") (equal nm "rt_ffi_memeq") (equal nm "rt_ffi_copy_at")
-      (equal nm "rt_ffi_memcpy") (equal nm "rt_ffi_memset")
-      (equal nm "rt_ffi_read_u8") (equal nm "rt_ffi_write_u8")
-      (equal nm "rt_ffi_read_i64_fx") (equal nm "rt_ffi_read_i32")
-      (equal nm "rt_ffi_read_u32") (equal nm "rt_ffi_write_i32")
-      (equal nm "rt_ffi_write_i64") (equal nm "rt_ffi_write_f64")
-      (equal nm "rt_ffi_scan_copy_json_str") (equal nm "rt_ffi_parse_i64_to")
-      (equal nm "rt_ffi_parse_f64_to")
-      (equal nm "rt_ffi_read_leb128_to") (equal nm "rt_ffi_read_zigzag_to") (equal nm "rt_ffi_read_zigzag_array")
-      (equal nm "rt_ffi_write_leb128") (equal nm "rt_ffi_write_zigzag")
-      (equal nm "rt_ffi_write_zigzag_from") (equal nm "rt_ffi_write_zigzag_array")
+  (or (xa-air-ffi-nogc-p nm)
       (equal nm "rt_ffi_bmi2_probe") (equal nm "rt_ffi_leb128_dec_bmi2") (equal nm "rt_ffi_leb128_enc_bmi2")))
 
 ;; Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
@@ -396,7 +384,7 @@
                 (equal rt-name "rt_b_map_has_raw") (equal rt-name "rt_b_map_get_sym_raw")
                 (equal rt-name "rt_b_map_has_sym_raw") (equal rt-name "rt_b_map_merge")
                 (equal rt-name "rt_b_member") (equal rt-name "rt_b_make_pid")) 2)
-           ((equal rt-name "rt_b_map_put") 3)
+           ((or (equal rt-name "rt_b_map_put") (equal rt-name "rt_b_map_fold")) 3)
            ((or (equal rt-name "rt_b_mapp") (equal rt-name "rt_b_map_len")
                 (equal rt-name "rt_b_map_keys") (equal rt-name "rt_b_map_from_pairs")
                 (equal rt-name "rt_b_mmap_file") (equal rt-name "rt_b_monitor")) 1)
@@ -492,6 +480,7 @@
     ((xa-word-rt-arity2-p rt-name) 2)
     ((xa-word-rt-arity1-p rt-name) 1)
     ((xa-word-rt-arity4-p rt-name) 4)
+    ((xa-word-rt-arity3-p rt-name) 3)
     ((and (fx= (char-code-at rt-name 3) 98) (fx= (char-code-at rt-name 4) 95))
      (xa-be-x64-rt-fixed-arity-b rt-name))
     (t (xa-be-x64-rt-fixed-arity-2 rt-name))))
@@ -974,6 +963,7 @@
         (equal op "l.xchg") (equal op "l.xadd") (equal op "l.cas")
         (equal op "l.fma") (equal op "l.fmsub") (equal op "l.fsqrt")
         (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv")
+        (equal op "l.fmin") (equal op "l.fmax")
         (equal op "l.fcmp") (equal op "l.cvt.i64.f64") (equal op "l.cvt.f64.i64")
         (equal op "l.cvt.f32.f64") (equal op "l.cvt.f64.f32")
         (equal op "l.add.ovf") (equal op "l.sub.ovf") (equal op "l.mul.ovf")
@@ -1935,7 +1925,10 @@
     (99 (cond ((equal op "l.cas") 19) ((equal op "l.cycles") 16) (t 0)))
     (111 (if (equal op "l.or") 8 0))
     (120 (if (equal op "l.xor") 8 0))
-    (102 (if (or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv")) 8 0))
+    (102 (if (or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv") (equal op "l.fmin")
+                 (equal op "l.fmax"))
+           8
+           0))
     (112 (if (equal op "l.ptr.add") 8 0))
     (else 0)))
 
@@ -2046,7 +2039,8 @@
               (eq (xa-air-v-op-tag (nth 1 raw-args)) 'var)
               (eq (xa-air-v-op-tag (nth 2 raw-args)) 'var))
        2 nil))
-    ((or (equal opstr "v.add") (equal opstr "v.mul") (equal opstr "v.cmpeq") (equal opstr "v.cmpgt") (equal opstr "v.or"))
+    ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.cmpeq")
+         (equal opstr "v.cmpgt") (equal opstr "v.or") (equal opstr "v.and") (equal opstr "v.xor"))
      (if (and (pairp raw-args) (eq (xa-air-v-op-tag (car raw-args)) 'var)
               (pairp dsts) (fx<= (xa-air-type-bytes (xa-air-v-dst-type (car dsts))) 16))
        0 nil))
@@ -2216,8 +2210,9 @@
                                (and (fx= c0 104) (xa-air-ra-bridge-is-h-gc-op-p opstr))))
               (f0 (if safepoint-p 1 0))
               (f1 (if call-p (fxor f0 2) f0))
-              (f2 (if in-nurs-p (fxor f1 4) f1))
-              (f4 (if arena-enter-p (fxor f2 16) f2))
+              ;; The inline nursery/ownership probe materializes a 0/1 result and only clobbers RFLAGS (its branch-fused
+              ;; form belongs to the `br`), so it defines no flags (bit 4) and lists "flags" among its clobbers below.
+              (f4 (if arena-enter-p (fxor f1 16) f1))
               (f5 (if arena-exit-p (fxor f4 32) f4))
               (f6 (if catch-enter-p (fxor f5 64) f5))
               (flags (if catch-exit-p (fxor f6 128) f6))
@@ -2225,7 +2220,7 @@
                 (cond
                   (ext-call-p (append all-caller-clobs (xa-air-ra-tgt-root target)))
                   ((or call-p arena-exit-p safepoint-p arena-enter-p) all-caller-clobs)
-                  (in-nurs-p (list "r10"))
+                  (in-nurs-p (list "r10" "flags"))
                   (t nil)))
               (var-rt-p (and rt-call-p (not (null rt-callee)) (xa-be-x64-rt-variadic-p rt-callee)))
               (fixed-call-p (and call-p (not clo-call-p) (not var-rt-p)))

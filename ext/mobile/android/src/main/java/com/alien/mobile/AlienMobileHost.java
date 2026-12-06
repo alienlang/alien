@@ -340,6 +340,26 @@ public final class AlienMobileHost implements AutoCloseable {
         }
     }
 
+    /** Dev-only differential hot reload (preserves live views when State schema is unchanged). */
+    public int hotReloadDiff(byte[] ambc) {
+        return hotReloadDiff(ambc, null);
+    }
+
+    public int hotReloadDiff(byte[] ambc, byte[] optViewportAmev) {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        turnInProgress = true;
+        try {
+            byte[] payload = AlienJniBridge.nativeHotReloadDiff(
+                handle, ambc, optViewportAmev, scratchMeta, scratchReceipts);
+            int payloadLen = (payload != null) ? payload.length : 0;
+            scratchMeta[AlienJniBridge.META_PAYLOAD_LEN] = payloadLen;
+            return finishTransactionScratch(payload, payloadLen, committedScaleQ4, hostMeasureEnvGen);
+        } finally {
+            finishTurnCleanup();
+        }
+    }
+
     /**
      * Bump hostMeasureEnvGen without sending EV_VIEWPORT immediately.
      * Any subsequent non-viewport turn whose response carries an older measureEnvGen
