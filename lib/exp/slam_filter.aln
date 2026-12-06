@@ -1,0 +1,631 @@
+;;; Pure dense Gaussian and particle estimation. All matrices are flat row-major f64 vectors.
+(module exp.slam_filter
+  (import result :as r)
+  (import exp.ml.math_pure :as m)
+  (export SlamLimits make-slamlimits slam-limits slam-default-limits slamlimits-max-lanes slamlimits-max-dim
+          slamlimits-max-particles slamlimits-max-poses slamlimits-max-edges slamlimits-max-steps limits?
+          EkfState make-ekfstate ekfstate-mean ekfstate-cov
+          UkfState make-ukfstate ukfstate-mean ukfstate-cov
+          MerweParams make-merweparams ObserveFn ParticleMove ParticleLogLike
+          Innovation innovation-residual innovation-cov innovation-mahalanobis2 innovation-log-likelihood
+          EkfUpdate ekfupdate-state ekfupdate-innovation UkfUpdate ukfupdate-state ukfupdate-innovation
+          RtsLink make-rtslink rts-smooth ekf-predict ekf-update ukf-predict ukf-update
+          PfState make-pfstate pfstate-particles pfstate-dim pfstate-weights pfstate-seed
+          PfStats pfstats-mean pfstats-cov pfstats-ess pf-step pf-ess pf-stats pf-resample-systematic
+          finite? lanes-finite? wrap-angle spd3?)
+
+  ;; Bounds individual buffers and externally controlled dimensions before any allocation.
+  (struct SlamLimits (max-lanes int) (max-dim int) (max-particles int) (max-poses int) (max-edges int) (max-steps int))
+
+  ;; Stores a filtered Gaussian in Euclidean coordinates (one optional angle lane).
+  (struct EkfState (mean f64-vec) (cov f64-vec))
+
+  ;; Stores the Gaussian reconstructed from transformed sigma points.
+  (struct UkfState (mean f64-vec) (cov f64-vec))
+
+  ;; Defines Merwe's spread and covariance correction independently of state dimension.
+  (struct MerweParams (alpha f64) (beta f64) (kappa f64))
+
+  ;; Models a nonlinear state transition or observation, with size checked after each call.
+  (type ObserveFn (fn (f64-vec) f64-vec))
+
+  ;; Carries the innovation and its Gaussian log density (natural logarithm).
+  (struct Innovation (residual f64-vec) (cov f64-vec) (mahalanobis2 f64) (log-likelihood f64))
+
+  ;; Keeps the EKF posterior paired with diagnostics for the same observation.
+  (struct EkfUpdate (state EkfState) (innovation Innovation))
+
+  ;; Keeps the UKF posterior paired with diagnostics for the same observation.
+  (struct UkfUpdate (state UkfState) (innovation Innovation))
+
+  ;; Links filtered frame k to the stored prediction and transition Jacobian for frame k+1.
+  (struct RtsLink (prediction EkfState) (jacobian f64-vec))
+
+  ;; Stores packed particle rows, proportional nonnegative weights and a 32-bit RNG seed.
+  (struct PfState (particles f64-vec) (dim int) (weights f64-vec) (seed int))
+
+  ;; Describes weighted population moments and the effective sample count.
+  (struct PfStats (mean f64-vec) (cov f64-vec) (ess f64))
+
+  ;; Transitions one particle with a deterministic uniform draw in [0,1).
+  (type ParticleMove (fn (f64-vec f64) f64-vec))
+
+  ;; Computes log p(observation | particle); negative infinity means impossible.
+  (type ParticleLogLike (fn (f64-vec) f64))
+
+  ;; Checks range only after excluding wide integers.
+  (def- cap? ((x int) (hi i64)) -> bool (and (fixnump x) (fx> x 0) (fx<= x hi)))
+
+  ;; Bridges a separately validated public integer to private fixnum kernels.
+  (def- narrow ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
+
+  ;; Verifies both the runtime lane ceiling and derived limits for packed arrays.
+  (def limits? ((l SlamLimits)) -> bool
+    (and (cap? (slamlimits-max-lanes l) 33554432) (cap? (slamlimits-max-dim l) 5792)
+         (cap? (slamlimits-max-particles l) 33554432) (cap? (slamlimits-max-poses l) 11184810)
+         (cap? (slamlimits-max-edges l) 932067) (cap? (slamlimits-max-steps l) 33554432)))
+
+  ;; Builds a policy that can safely be supplied to any estimation operation.
+  (def slam-limits ((lanes int) (dim int) (particles int) (poses int) (edges int) (steps int)) -> (r/Result SlamLimits str)
+    (let ((l (make-slamlimits lanes dim particles poses edges steps)))
+      (if (limits? l) (r/Ok l) (r/Err "slam: invalid limits"))))
+
+  ;; Gives small dense filters and moderate sparse graphs a bounded default workspace.
+  (def slam-default-limits () -> SlamLimits (make-slamlimits 4194304 64 65536 32768 65536 65536))
+
+  ;; Reject IEEE non-finite values without converting to an integer.
+  (def finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Scan every input lane without depending on architecture-specific vector reduction order.
+  (def- finite-from ((x f64-vec) (k i64)) -> bool
+    (cond
+      ((fx= k (f64-vec-len x)) t)
+      ((finite? (f64-vec-ref x k)) (finite-from x (fx+ k 1)))
+      (t nil)))
+
+  ;; Detect invalid callback or intermediate buffers before use.
+  (def lanes-finite? ((x f64-vec)) -> bool (finite-from x 0))
+
+  ;; Start at the largest whole binary multiple of 2pi no greater than the magnitude.
+  (def- period-up ((v f64) (p f64)) -> f64
+    (if (f64> p (f64* 0.5 v)) p (period-up v (f64+ p p))))
+
+  ;; Reduce even huge finite arguments in at most one subtraction per exponent bit.
+  (def- period-down ((v f64) (p f64)) -> f64
+    (if (f64< p 6.283185307179586) v
+      (period-down (if (f64< v p) v (f64- v p)) (f64* p 0.5))))
+
+  ;; Reduce to (-pi, pi] using the nearest f64 representation of 2pi as the period.
+  (def wrap-angle ((a f64)) -> f64
+    (cond
+      ((not (finite? a)) (f64/ 0.0 0.0))
+      ((and (f64> a -3.141592653589793) (not (f64> a 3.141592653589793))) a)
+      (t
+       (let* ((v (if (f64< a 0.0) (f64- 0.0 a) a))
+              (rem (period-down v (period-up v 6.283185307179586)))
+              (x (if (f64< a 0.0) (f64- 0.0 rem) rem)))
+         (cond ((not (f64> x -3.141592653589793)) (f64+ x 6.283185307179586))
+               ((f64> x 3.141592653589793) (f64- x 6.283185307179586))
+               (t x))))))
+
+  ;; Validates a dense dimension against both the policy and the square buffer cap.
+  (def- dim? ((l SlamLimits) (n i64)) -> bool
+    (and (fx> n 0) (fx<= n (narrow (slamlimits-max-dim l))) (fx<= (fx* n n) (narrow (slamlimits-max-lanes l)))))
+
+  ;; Validates the optional angle lane, without narrowing a public integer.
+  (def- angle? ((a int) (n i64)) -> bool (and (fixnump a) (fx>= a -1) (fx< a n)))
+
+  ;; Calculates a checked angle or Euclidean difference using reduced operands for angular lanes.
+  (def- difference ((a f64) (b f64) (angle bool)) -> f64
+    (if angle (wrap-angle (f64- (wrap-angle a) (wrap-angle b))) (f64- a b)))
+
+  ;; Confirms exact symmetry and finite values before computing square roots.
+  (def- symmetric-from ((a f64-vec) (n i64) (i i64) (j i64)) -> bool
+    (cond ((fx= i n) t)
+          ((fx> j i) (symmetric-from a n (fx+ i 1) 0))
+          ((f64= (f64-vec-ref a (fx+ (fx* i n) j)) (f64-vec-ref a (fx+ (fx* j n) i)))
+           (symmetric-from a n i (fx+ j 1)))
+          (t nil)))
+
+  ;; Dense multiply inner product, with caller-selected strides and deterministic scalar accumulation.
+  (def- dot ((a f64-vec) (b f64-vec) (i i64) (j i64) (di i64) (dj i64) (left i64) (acc f64)) -> f64
+    (if (fx= left 0) acc
+      (dot a b (fx+ i di) (fx+ j dj) di dj (fx- left 1)
+           (f64+ acc (f64* (f64-vec-ref a i) (f64-vec-ref b j))))))
+
+  ;; Fills the lower triangle; an empty buffer is the internal failed-factor sentinel.
+  (def- factor-from ((a f64-vec) (n i64) (i i64) (j i64) (k i64) (sum f64) (l !f64-vec)) -> f64-vec
+    (cond ((fx= i n) l)
+          ((fx> j i) (factor-from a n (fx+ i 1) 0 0 0.0 l))
+          ((fx< k j)
+           (let ((v (f64* (f64-vec-ref l (fx+ (fx* i n) k)) (f64-vec-ref l (fx+ (fx* j n) k)))))
+             (factor-from a n i j (fx+ k 1) (f64+ sum v) l)))
+          (t (let* ((nj (fx* n j)) (off (fx+ (fx* n i) j)) (x (f64- (f64-vec-ref a off) sum))
+                    (z (if (fx= i j) (f64sqrt x) (f64/ x (f64-vec-ref l (fx+ nj j))))))
+               (if (and (finite? z) (or (fx> i j) (f64> z 0.0)))
+                 (factor-from a n i (fx+ j 1) 0 0.0 (f64-vec-set l off z))
+                 (f64-vec-make 0 0.0))))))
+
+  ;; Factor an SPD covariance without accepting an asymmetric, singular or non-finite input.
+  (def- chol ((a f64-vec) (n i64)) -> f64-vec
+    (if (and (fx= (f64-vec-len a) (fx* n n)) (lanes-finite? a) (symmetric-from a n 0 0))
+      (factor-from a n 0 0 0 0.0 (f64-vec-make (fx* n n) 0.0)) (f64-vec-make 0 0.0)))
+
+  ;; Checks a graph information block with the same SPD contract as a covariance.
+  (def spd3? ((a f64-vec)) -> bool (fx= (f64-vec-len (chol a 3)) 9))
+
+  ;; Multiplies A by B or B^T without materializing the transpose.
+  (def- mul-from ((a f64-vec) (b f64-vec) (inner i64) (cols i64) (bt bool) (k i64) (out !f64-vec)) -> f64-vec
+    (if (fx= k (f64-vec-len out)) out
+      (let* ((i (fx/ k cols)) (j (fx- k (fx* i cols)))
+             (z (dot a b (fx* i inner) (if bt (fx* j inner) j) 1 (if bt 1 cols) inner 0.0)))
+        (mul-from a b inner cols bt (fx+ k 1) (f64-vec-set out k z)))))
+
+  ;; Allocate exactly one product buffer after dimensions have been validated.
+  (def- mul ((a f64-vec) (b f64-vec) (rows i64) (inner i64) (cols i64) (bt bool)) -> f64-vec
+    (mul-from a b inner cols bt 0 (f64-vec-make (fx* rows cols) 0.0)))
+
+  ;; Symmetrizes while adding a scaled covariance term, using halves to avoid intermediate overflow.
+  (def- sym-from ((a f64-vec) (b f64-vec) (s f64) (n i64) (k i64) (out !f64-vec)) -> f64-vec
+    (if (fx= k (f64-vec-len out)) out
+      (let* ((i (fx/ k n)) (j (fx- k (fx* i n))) (p (fx+ (fx* j n) i))
+             (x (f64+ (f64-vec-ref a k) (f64* s (f64-vec-ref b k))))
+             (y (f64+ (f64-vec-ref a p) (f64* s (f64-vec-ref b p))))
+             (z (if (f64= x y) x (f64+ (f64* 0.5 x) (f64* 0.5 y)))))
+        (sym-from a b s n (fx+ k 1) (f64-vec-set out k z)))))
+
+  ;; Produces a bitwise mirrored covariance after arithmetic on independently accumulated lanes.
+  (def- sym-add ((a f64-vec) (b f64-vec) (s f64) (n i64)) -> f64-vec
+    (sym-from a b s n 0 (f64-vec-make (fx* n n) 0.0)))
+
+  ;; Generates I - M for Joseph's covariance update.
+  (def- complement-from ((a f64-vec) (n i64) (i i64) (diag i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len a)) out
+      (complement-from a n (fx+ i 1) (if (fx= i diag) (fx+ diag (fx+ n 1)) diag)
+                       (f64-vec-set out i (f64- (if (fx= i diag) 1.0 0.0) (f64-vec-ref a i))))))
+
+  ;; Solves each row of B against L L^T, doing both substitutions in one output buffer.
+  (def- solve-from ((l f64-vec) (b f64-vec) (n i64) (base i64) (j i64) (k i64) (back bool)
+                    (sum f64) (out !f64-vec)) -> f64-vec
+    (cond ((fx= base (f64-vec-len b)) out)
+          ((and back (fx< j 0)) (solve-from l b n (fx+ base n) 0 0 nil 0.0 out))
+          ((fx= j n) (solve-from l b n base (fx- n 1) n t 0.0 out))
+          ((fx< k (if back n j))
+           (let* ((a (f64-vec-ref l (if back (fx+ (fx* k n) j) (fx+ (fx* j n) k))))
+                  (v (f64* (f64-vec-ref out (fx+ base k)) a)))
+             (solve-from l b n base j (fx+ k 1) back (f64+ sum v) out)))
+          (t (let* ((p (fx+ base j)) (rhs (if back (f64-vec-ref out p) (f64-vec-ref b p)))
+                    (x (f64/ (f64- rhs sum) (f64-vec-ref l (fx+ (fx* j n) j)))))
+               (solve-from l b n base (if back (fx- j 1) (fx+ j 1)) (if back j 0) back 0.0
+                           (f64-vec-set out p x))))))
+
+  ;; Right-solves X S = B using the Cholesky factor of S rather than inverting S.
+  (def- right-solve ((l f64-vec) (b f64-vec) (n i64)) -> f64-vec
+    (solve-from l b n 0 0 0 nil 0.0 (f64-vec-make (f64-vec-len b) 0.0)))
+
+  ;; Builds signed differences or sums, with an optional angular chart.
+  (def- state-from ((a f64-vec) (b f64-vec) (angle int) (sub bool) (k i64) (out !f64-vec)) -> f64-vec
+    (if (fx= k (f64-vec-len out))
+      out
+      (let* ((x (f64-vec-ref a k))
+             (y (f64-vec-ref b k))
+             (ang (= k angle))
+             (z
+               (cond
+                 (sub (difference x y ang))
+                 (ang (wrap-angle (f64+ (wrap-angle x) (wrap-angle y))))
+                 (t (f64+ x y)))))
+        (state-from a b angle sub (fx+ k 1) (f64-vec-set out k z)))))
+
+  ;; Allocates a correction or difference in the relevant state chart.
+  (def- state-add ((a f64-vec) (b f64-vec) (angle int) (subtract bool)) -> f64-vec
+    (state-from a b angle subtract 0 (f64-vec-make (f64-vec-len a) 0.0)))
+
+  ;; Accumulates log(det(S))/2 without forming the determinant.
+  (def- log-diag ((l f64-vec) (stride i64) (i i64) (sum f64)) -> f64
+    (if (fx>= i (f64-vec-len l)) sum
+      (log-diag l stride (fx+ i stride) (f64+ sum (m/log (f64-vec-ref l i))))))
+
+  ;; Accumulates ||L^-1 v||^2 during forward substitution, avoiding a potentially overflowing L^-T solve.
+  (def- whitened-norm ((l f64-vec) (v f64-vec) (n i64) (i i64) (k i64) (sum f64) (norm f64) (out !f64-vec)) -> f64
+    (cond ((fx= i n) norm)
+          ((fx= k i)
+           (let ((z (f64/ (f64- (f64-vec-ref v i) sum) (f64-vec-ref l (fx+ (fx* i n) i)))))
+             (whitened-norm l v n (fx+ i 1) 0 0.0 (f64+ norm (f64* z z)) (f64-vec-set out i z))))
+          (t (let ((z (f64* (f64-vec-ref l (fx+ (fx* i n) k)) (f64-vec-ref out k))))
+               (whitened-norm l v n i (fx+ k 1) (f64+ sum z) norm out)))))
+
+  ;; Computes innovation likelihood and squared Mahalanobis magnitude without an explicit inverse.
+  (def- innovation ((v f64-vec) (s f64-vec) (l f64-vec) (n i64)) -> (r/Result Innovation str)
+    (let* ((d2 (whitened-norm l v n 0 0 0.0 0.0 (f64-vec-make n 0.0)))
+           (ll (f64- (f64- 0.0 (f64* 0.5 (f64+ d2 (f64* (f64 n) 1.8378770664093453))))
+                     (log-diag l (fx+ n 1) 0 0.0))))
+      (if (and (finite? d2) (finite? ll)) (r/Ok (make-innovation v s d2 ll))
+        (r/Err "slam: non-finite innovation"))))
+
+  ;; Tests vector and covariance after caller-validated dimensions.
+  (def- gaussian? ((x f64-vec) (p f64-vec) (n i64)) -> bool
+    (and (fx= (f64-vec-len x) n) (lanes-finite? x) (fx> (f64-vec-len (chol p n)) 0)))
+
+  ;; Evaluates a nonlinear transition and propagates its covariance using the supplied Jacobian.
+  (def ekf-predict ((opts SlamLimits) (st EkfState) (fnx ObserveFn) (f f64-vec) (q f64-vec)) -> (r/Result EkfState str)
+    (let* ((x (ekfstate-mean st)) (p (ekfstate-cov st)) (n (f64-vec-len x)))
+      (cond ((not (and (limits? opts) (dim? opts n))) (r/Err "slam: invalid EKF dimension or limits"))
+            ((not (and (fx= (f64-vec-len f) (fx* n n)) (lanes-finite? f) (gaussian? x p n)
+                       (fx> (f64-vec-len (chol q n)) 0))) (r/Err "slam: invalid EKF prediction input"))
+            (t (let* ((y (fnx x)) (fp (mul f p n n n nil)) (s (sym-add (mul fp f n n n t) q 1.0 n)))
+                 (if (gaussian? y s n) (r/Ok (make-ekfstate y s)) (r/Err "slam: invalid EKF prediction")))))))
+
+  ;; Performs the Joseph update after validating the state, Jacobian, and noise.
+  (def- ekf-correct ((x f64-vec) (p f64-vec) (h f64-vec) (noise f64-vec) (v f64-vec) (xa int)) -> (r/Result EkfUpdate str)
+    (let* ((n (f64-vec-len x)) (d (f64-vec-len v)) (pht (mul p h n n d t))
+           (s (sym-add (mul h pht d n d nil) noise 1.0 d)) (l (chol s d)))
+      (if (fx= (f64-vec-len l) 0) (r/Err "slam: invalid EKF innovation covariance")
+        (match (innovation v s l d)
+          ((r/Err e) (r/Err e))
+          ((r/Ok diag)
+           (let* ((k (right-solve l pht d)) (a (complement-from (mul k h n d n nil) n 0 0 (f64-vec-make (fx* n n) 0.0)))
+                  (ap (mul a p n n n nil)) (kr (mul k noise n d d nil))
+                  (pc (sym-add (mul ap a n n n t) (mul kr k n d n t) 1.0 n))
+                  (y (state-add x (mul k v n d 1 nil) xa nil)))
+             (if (gaussian? y pc n) (r/Ok (make-ekfupdate (make-ekfstate y pc) diag))
+               (r/Err "slam: invalid EKF posterior"))))))))
+
+  ;; Evaluates the expected observation before applying the Joseph covariance update.
+  (def ekf-update ((opts SlamLimits) (st EkfState) (hfn ObserveFn) (h f64-vec) (z f64-vec) (noise f64-vec)
+                   (state-angle int) (obs-angle int)) -> (r/Result EkfUpdate str)
+    (let* ((x (ekfstate-mean st)) (p (ekfstate-cov st)) (n (f64-vec-len x)) (d (f64-vec-len z)))
+      (cond ((not (and (limits? opts) (dim? opts n) (dim? opts d) (angle? state-angle n) (angle? obs-angle d)))
+             (r/Err "slam: invalid EKF update dimensions, angles or limits"))
+            ((not (and (fx= (f64-vec-len h) (fx* n d)) (lanes-finite? h) (lanes-finite? z) (gaussian? x p n)
+                       (fx> (f64-vec-len (chol noise d)) 0))) (r/Err "slam: invalid EKF update input"))
+            (t (let ((y (hfn x)))
+                 (if (and (fx= (f64-vec-len y) d) (lanes-finite? y))
+                   (ekf-correct x p h noise (state-add z y obs-angle t) state-angle)
+                   (r/Err "slam: invalid EKF observation")))))))
+
+  ;; Takes one backward smoothing step using the predicted covariance at k+1.
+  (def- smooth-one ((filt EkfState) (link RtsLink) (next EkfState) (n i64) (angle int)) -> (r/Result EkfState str)
+    (let* ((xp (rtslink-prediction link)) (f (rtslink-jacobian link)) (p (ekfstate-cov filt))
+           (pm (ekfstate-cov xp)) (l (chol pm n)))
+      (if (not (and (fx> (f64-vec-len l) 0) (fx= (f64-vec-len (ekfstate-mean xp)) n) (lanes-finite? (ekfstate-mean xp))
+                    (gaussian? (ekfstate-mean filt) p n) (fx= (f64-vec-len f) (fx* n n)) (lanes-finite? f)))
+        (r/Err "slam: invalid RTS frame or link")
+        (let* ((g (right-solve l (mul p f n n n t) n))
+               (err (state-add (ekfstate-mean next) (ekfstate-mean xp) angle t))
+               (x (state-add (ekfstate-mean filt) (mul g err n n 1 nil) angle nil))
+               (diff (sym-add (ekfstate-cov next) pm -1.0 n))
+               (ps (sym-add p (mul (mul g diff n n n nil) g n n n t) 1.0 n)))
+          (if (gaussian? x ps n) (r/Ok (make-ekfstate x ps)) (r/Err "slam: invalid RTS posterior"))))))
+
+  ;; Walks backward in constant stack space, emitting results in chronological order.
+  (def- smooth-from ((xs (vec EkfState)) (links (vec RtsLink)) (i i64) (n i64) (angle int)
+                     (next EkfState) (out (list EkfState))) -> (r/Result (list EkfState) str)
+    (if (fx< i 0) (r/Ok out)
+      (match (smooth-one (at xs i) (at links i) next n angle)
+        ((r/Err e) (r/Err e))
+        ((r/Ok st) (smooth-from xs links (fx- i 1) n angle st (cons st out))))))
+
+  ;; Smooths a fixed-dimension trajectory. links[k] describes the transition from k to k+1.
+  (def rts-smooth ((opts SlamLimits) (xs (vec EkfState)) (links (vec RtsLink)) (angle int)) -> (r/Result (list EkfState) str)
+    (let ((steps (len xs)))
+      (if (not (and (limits? opts) (fx> steps 0) (fx<= steps (narrow (slamlimits-max-steps opts))) (fx= (len links) (fx- steps 1))))
+        (r/Err "slam: invalid RTS trajectory length or limits")
+        (let* ((last (at xs (fx- steps 1))) (x (ekfstate-mean last)) (n (f64-vec-len x)))
+          (if (and (dim? opts n) (angle? angle n) (fx<= steps (fx/ (narrow (slamlimits-max-lanes opts)) (fx* n n)))
+                   (gaussian? x (ekfstate-cov last) n))
+            (smooth-from xs links (fx- steps 2) n angle last (list last))
+            (r/Err "slam: invalid RTS terminal state or dimension"))))))
+
+  ;; Carries the central point and paired off-center points, with covariance and mean weights.
+  (struct Sigma (center f64-vec) (others (list f64-vec)) (off f64) (central f64))
+
+  ;; Finds n + lambda without subtractive cancellation for small alpha.
+  (def- merwe-spread ((p MerweParams) (n i64)) -> f64
+    (let* ((a (merweparams-alpha p)) (b (merweparams-beta p)) (k (merweparams-kappa p))
+           (v (f64* (f64* a a) (f64+ (f64 n) k))))
+      (if (and (f64> a 0.0) (finite? b) (finite? v) (f64> v 0.0)) v 0.0)))
+
+  ;; Builds one column perturbation from the lower Cholesky square root.
+  (def- sigma-point ((x f64-vec) (l f64-vec) (n i64) (col i64) (scale f64) (angle int) (i i64)
+                      (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let* ((base (f64-vec-ref x i)) (off (f64* scale (f64-vec-ref l (fx+ (fx* i n) col))))
+             (v (if (= i angle) (wrap-angle (f64+ (wrap-angle base) (wrap-angle off))) (f64+ base off))))
+        (sigma-point x l n col scale angle (fx+ i 1) (f64-vec-set out i v)))))
+
+  ;; Emits (+column, -column) pairs in increasing column order for stable reductions.
+  (def- sigma-pairs ((x f64-vec) (l f64-vec) (n i64) (c i64) (s f64) (angle int) (out (list f64-vec))) -> (list f64-vec)
+    (if (fx< c 0) out
+      (let* ((a (sigma-point x l n c s angle 0 (f64-vec-make n 0.0)))
+             (b (sigma-point x l n c (f64- 0.0 s) angle 0 (f64-vec-make n 0.0))))
+        (if (and (lanes-finite? a) (lanes-finite? b)) (sigma-pairs x l n (fx- c 1) s angle (cons a (cons b out))) nil))))
+
+  ;; Bounds both sigma point spaces before factoring any covariance.
+  (def- sigma-space? ((o SlamLimits) (n i64) (d i64)) -> bool
+    (and (dim? o n) (dim? o d)
+         (fx<= (fx* (fx+ 1 (fx* 2 n)) (if (fx> n d) n d)) (narrow (slamlimits-max-lanes o)))))
+
+  ;; Builds an exact Cholesky-based Merwe point set after checking all allocation bounds.
+  (def- make-points ((o SlamLimits) (p MerweParams) (x f64-vec) (cov f64-vec) (angle int)) -> (r/Result Sigma str)
+    (let* ((n (f64-vec-len x)) (c (merwe-spread p n)) (off (f64/ 0.5 c))
+           (wc (f64+ (f64- 1.0 (f64/ (f64 n) c))
+                     (f64+ (f64- 1.0 (f64* (merweparams-alpha p) (merweparams-alpha p))) (merweparams-beta p)))))
+      (if (not (and (dim? o n) (angle? angle n) (fx<= (fx* n (fx+ 1 (fx* 2 n))) (narrow (slamlimits-max-lanes o)))
+                    (lanes-finite? x) (finite? off) (finite? wc))) (r/Err "slam: invalid UKF state or spread")
+        (let ((l (chol cov n)))
+          (if (fx= (f64-vec-len l) 0) (r/Err "slam: invalid UKF covariance")
+            (let* ((a (narrow angle))
+                   (x0 (if (fx< a 0) x
+                         (let* ((v (f64-vec-ref x a)) (w (wrap-angle v)))
+                           (if (f64= v w) x (f64-vec-set x a w)))))
+                   (xs (sigma-pairs x0 l n (fx- n 1) (f64sqrt c) angle nil)))
+              (if (null xs) (r/Err "slam: non-finite sigma point") (r/Ok (make-sigma x0 xs off wc)))))))))
+
+  ;; Maps a pure measurement or transition over the sigma points, stopping on malformed output.
+  (def- map-sigmas ((f ObserveFn) (xs (list f64-vec)) (n i64) (out (list f64-vec))) -> (r/Result (list f64-vec) str)
+    (if (null xs) (r/Ok (reverse out))
+      (let ((y (f (car xs))))
+        (if (and (fx= n (f64-vec-len y)) (lanes-finite? y)) (map-sigmas f (cdr xs) n (cons y out))
+          (r/Err "slam: invalid transformed sigma point")))))
+
+  ;; Preserves weights when changing coordinate spaces, with each transformed lane checked.
+  (def- transform ((s Sigma) (f ObserveFn) (n i64)) -> (r/Result Sigma str)
+    (let ((x (f (sigma-center s))))
+      (if (not (and (fx= n (f64-vec-len x)) (lanes-finite? x))) (r/Err "slam: invalid central sigma point")
+        (match (map-sigmas f (sigma-others s) n nil)
+          ((r/Err e) (r/Err e))
+          ((r/Ok ys) (r/Ok (make-sigma x ys (sigma-off s) (sigma-central s))))))))
+
+  ;; Uses paired differences relative to the central chart, avoiding large canceling absolute sums.
+  (def- mean-lane ((xs (list f64-vec)) (i i64) (mid f64) (angle bool) (weight f64) (sum f64)) -> f64
+    (if (null xs) sum
+      (let* ((a (difference (f64-vec-ref (car xs) i) mid angle))
+             (b (difference (f64-vec-ref (car (cdr xs)) i) mid angle)))
+        (mean-lane (cdr (cdr xs)) i mid angle weight (f64+ sum (f64* weight (f64+ a b)))))))
+
+  ;; Reconstructs the Gaussian center, normalizing the optional angle lane.
+  (def- sigma-mean ((s Sigma) (angle int) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len out)) out
+      (let* ((mid (f64-vec-ref (sigma-center s) i)) (ang (= i angle))
+             (d (mean-lane (sigma-others s) i mid ang (sigma-off s) 0.0))
+             (v (if ang (wrap-angle (f64+ (wrap-angle mid) (wrap-angle d))) (f64+ mid d))))
+        (sigma-mean s angle (fx+ i 1) (f64-vec-set out i v)))))
+
+  ;; Subtracts the reconstructed mean once per point before repeated outer products.
+  (def- deviations ((xs (list f64-vec)) (avg f64-vec) (angle int) (out (list f64-vec))) -> (list f64-vec)
+    (if (null xs) (reverse out)
+      (deviations (cdr xs) avg angle (cons (state-add (car xs) avg angle t) out))))
+
+  ;; Carries centered sigma residuals for covariance or cross-covariance reconstruction.
+  (def- centered ((s Sigma) (avg f64-vec) (angle int)) -> Sigma
+    (make-sigma (state-add (sigma-center s) avg angle t) (deviations (sigma-others s) avg angle nil)
+                (sigma-off s) (sigma-central s)))
+
+  ;; Accumulates the off-center part of one cross-covariance lane.
+  (def- outer-lane ((xs (list f64-vec)) (ys (list f64-vec)) (i i64) (j i64) (w f64) (sum f64)) -> f64
+    (if (null xs) sum
+      (outer-lane (cdr xs) (cdr ys) i j w (f64+ sum (f64* w (f64* (f64-vec-ref (car xs) i) (f64-vec-ref (car ys) j)))))))
+
+  ;; Builds a cross moment in row-major order; symmetry follows for like input buffers.
+  (def- moment-from ((x Sigma) (y Sigma) (cols i64) (k i64) (out !f64-vec)) -> f64-vec
+    (if (fx= k (f64-vec-len out)) out
+      (let* ((i (fx/ k cols)) (j (fx- k (fx* i cols)))
+             (base (f64* (sigma-central x) (f64* (f64-vec-ref (sigma-center x) i) (f64-vec-ref (sigma-center y) j))))
+             (z (outer-lane (sigma-others x) (sigma-others y) i j (sigma-off x) base)))
+        (moment-from x y cols (fx+ k 1) (f64-vec-set out k z)))))
+
+  ;; Allocates a cross moment for validated sigma arrays.
+  (def- moment ((x Sigma) (y Sigma) (n i64) (d i64)) -> f64-vec
+    (moment-from x y d 0 (f64-vec-make (fx* n d) 0.0)))
+
+  ;; Predicts under an additive process model, reconstructing moments after the nonlinear transition.
+  (def ukf-predict ((o SlamLimits) (u UkfState) (p MerweParams) (f ObserveFn) (q f64-vec) (angle int)) -> (r/Result UkfState str)
+    (let* ((x (ukfstate-mean u)) (n (f64-vec-len x)))
+      (if (not (and (limits? o) (sigma-space? o n n) (angle? angle n) (fx> (f64-vec-len (chol q n)) 0)))
+        (r/Err "slam: invalid UKF process noise, dimension, angle or limits")
+        (match (make-points o p x (ukfstate-cov u) angle)
+          ((r/Err e) (r/Err e))
+          ((r/Ok s)
+           (match (transform s f n)
+             ((r/Err e) (r/Err e))
+             ((r/Ok tform)
+              (let* ((y (sigma-mean tform angle 0 (f64-vec-make n 0.0))) (d (centered tform y angle))
+                     (c (sym-add (moment d d n n) q 1.0 n)))
+                (if (gaussian? y c n) (r/Ok (make-ukfstate y c)) (r/Err "slam: invalid UKF prediction"))))))))))
+
+  ;; Applies a statistically linearized observation using a Cholesky gain solve.
+  (def- ukf-correct ((u UkfState) (s Sigma) (ys Sigma) (z f64-vec) (noise f64-vec) (xa int) (za int)) -> (r/Result UkfUpdate str)
+    (let* ((x (ukfstate-mean u)) (n (f64-vec-len x)) (d (f64-vec-len z))
+           (y (sigma-mean ys za 0 (f64-vec-make d 0.0))) (dy (centered ys y za))
+           (cov (sym-add (moment dy dy d d) noise 1.0 d)) (l (chol cov d)))
+      (if (fx= (f64-vec-len l) 0) (r/Err "slam: invalid UKF innovation covariance")
+        (let ((v (state-add z y za t)))
+          (match (innovation v cov l d)
+            ((r/Err e) (r/Err e))
+            ((r/Ok diag)
+             (let* ((cross (moment (centered s x xa) dy n d)) (k (right-solve l cross d))
+                    (pc (sym-add (ukfstate-cov u) (mul k cross n d n t) -1.0 n))
+                    (x1 (state-add x (mul k v n d 1 nil) xa nil)))
+               (if (gaussian? x1 pc n) (r/Ok (make-ukfupdate (make-ukfstate x1 pc) diag))
+                 (r/Err "slam: invalid UKF posterior")))))))))
+
+  ;; Regenerates sigma points from the predicted covariance, so the observation sees additive Q too.
+  (def ukf-update ((o SlamLimits) (u UkfState) (p MerweParams) (h ObserveFn) (z f64-vec) (noise f64-vec)
+                   (state-angle int) (obs-angle int)) -> (r/Result UkfUpdate str)
+    (let* ((x (ukfstate-mean u)) (n (f64-vec-len x)) (d (f64-vec-len z)))
+      (if (not (and (limits? o) (sigma-space? o n d) (angle? state-angle n) (angle? obs-angle d)
+                    (lanes-finite? z) (fx> (f64-vec-len (chol noise d)) 0))) (r/Err "slam: invalid UKF observation, noise or limits")
+        (match (make-points o p x (ukfstate-cov u) state-angle)
+          ((r/Err e) (r/Err e))
+          ((r/Ok s)
+           (match (transform s h d)
+             ((r/Err e) (r/Err e))
+             ((r/Ok y) (ukf-correct u s y z noise state-angle obs-angle))))))))
+
+  ;; Checks the supplied packed layout and random seed before any allocation or callbacks.
+  (def- pf-layout? ((o SlamLimits) (s PfState)) -> bool
+    (let ((d (pfstate-dim s)) (n (f64-vec-len (pfstate-weights s))) (seed (pfstate-seed s)))
+      (and (limits? o) (fixnump d) (fixnump seed) (fx>= seed 0) (fx<= seed 4294967295)
+           (fx> n 0) (fx<= n (narrow (slamlimits-max-particles o))) (dim? o (narrow d))
+           (fx<= n (fx/ (narrow (slamlimits-max-lanes o)) (narrow d))) (fx= (f64-vec-len (pfstate-particles s)) (fx* n (narrow d)))
+           (lanes-finite? (pfstate-particles s)))))
+
+  ;; Finds the largest proportional weight, rejecting invalid lanes without summing them.
+  (def- weight-max ((w f64-vec) (i i64) (mx f64)) -> f64
+    (if (fx= i (f64-vec-len w)) mx
+      (let ((v (f64-vec-ref w i)))
+        (if (or (not (finite? v)) (f64< v 0.0)) -1.0
+          (weight-max w (fx+ i 1) (if (f64> v mx) v mx))))))
+
+  ;; Prescales proportional weights to avoid overflow and then normalizes their sum.
+  (def- scale-weights ((w f64-vec) (div f64) (i i64) (total f64) (out !f64-vec)) -> (pair f64 f64-vec)
+    (if (fx= i (f64-vec-len w)) (cons total out)
+      (let ((p (f64/ (f64-vec-ref w i) div)))
+        (scale-weights w div (fx+ i 1) (f64+ total p) (f64-vec-set out i p)))))
+
+  ;; Accepts any positive finite total mass, including very small proportional weights.
+  (def- normalize ((w f64-vec)) -> (r/Result f64-vec str)
+    (let* ((mx (weight-max w 0 0.0)) (n (f64-vec-len w)))
+      (if (not (f64> mx 0.0)) (r/Err "slam: invalid or all-zero particle weights")
+        (let ((p (scale-weights w mx 0 0.0 (f64-vec-make n 0.0))))
+          (r/Ok (cdr (scale-weights (cdr p) (car p) 0 0.0 (f64-vec-make n 0.0))))))))
+
+  ;; Exact, portable 32-bit LCG transition. A zero seed is valid.
+  (def- next-seed ((s int)) -> i64 (fxand (fx+ (fx* (narrow s) 1664525) 1013904223) 4294967295))
+
+  ;; Converts the seed to the exactly representable uniform variate in [0, 1).
+  (def- uniform ((s int)) -> f64 (f64* (f64 s) 2.3283064365386963e-10))
+
+  ;; Extracts one particle for a user-supplied transition.
+  (def- row-from ((x f64-vec) (base i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len out)) out
+      (row-from x base (fx+ i 1) (f64-vec-set out i (f64-vec-ref x (fx+ base i))))))
+
+  ;; Writes a transitioned particle into its packed output slot.
+  (def- row-into ((x f64-vec) (base i64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i (f64-vec-len x)) out
+      (row-into x base (fx+ i 1) (f64-vec-set out (fx+ base i) (f64-vec-ref x i)))))
+
+  ;; Stabilizes log weights against the largest finite value, including impossible observations.
+  (def- exp-weights ((w f64-vec) (maximum f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len w)) out
+      (let* ((v (f64-vec-ref w i)) (p (if (finite? v) (m/exp (f64- v maximum)) 0.0)))
+        (exp-weights w maximum (fx+ i 1) (f64-vec-set out i p)))))
+
+  ;; Tests whether a common positive prior can be canceled before log weighting.
+  (def- uniform-prior? ((w f64-vec) (x f64) (i i64)) -> bool
+    (if (fx= i (f64-vec-len w)) t
+      (and (f64= (f64-vec-ref w i) x) (uniform-prior? w x (fx+ i 1)))))
+
+  ;; Adds the log prior only after subtracting the largest log likelihood. This preserves
+  ;; proportional priors even when the shared likelihood is far below -2^53 in log space.
+  (def- posterior-from ((w f64-vec) (prior f64-vec) (mx f64) (i i64) (best f64) (out !f64-vec)) -> (pair f64 f64-vec)
+    (if (fx= i (f64-vec-len w)) (cons best out)
+      (let* ((ll (f64-vec-ref w i))
+             (v (if (finite? ll) (f64+ (f64- ll mx) (m/log (f64-vec-ref prior i))) ll)))
+        (posterior-from w prior mx (fx+ i 1) (if (f64> v best) v best) (f64-vec-set out i v)))))
+
+  ;; Forms a finite normalized posterior while canceling a constant prior exactly.
+  (def- finish-weights ((prior f64-vec) (w f64-vec) (mx f64)) -> (r/Result f64-vec str)
+    (let* ((n (f64-vec-len w)) (first (f64-vec-ref prior 0)))
+      (if (and (f64> first 0.0) (uniform-prior? prior first 1))
+        (normalize (exp-weights w mx 0 (f64-vec-make n 0.0)))
+        (let ((p (posterior-from w prior mx 0 (f64/ -1.0 0.0) (f64-vec-make n 0.0))))
+          (normalize (exp-weights (cdr p) (car p) 0 (f64-vec-make n 0.0)))))))
+
+  ;; Advances particles in index order and stores raw log likelihoods on the support of the prior.
+  (def- move-from ((s PfState) (move ParticleMove) (ll ParticleLogLike) (d i64) (i i64) (seed int)
+                    (mx f64) (x !f64-vec) (w !f64-vec)) -> (r/Result PfState str)
+    (if (fx= i (f64-vec-len w))
+      (if (not (finite? mx)) (r/Err "slam: all particles impossible")
+        (match (finish-weights (pfstate-weights s) w mx)
+          ((r/Err e) (r/Err e))
+          ((r/Ok norm) (r/Ok (make-pfstate x d norm seed)))))
+      (let* ((ns (next-seed seed)) (base (fx* i d))
+             (p (move (row-from (pfstate-particles s) base 0 (f64-vec-make d 0.0)) (uniform ns))))
+        (if (not (and (fx= (f64-vec-len p) d) (lanes-finite? p))) (r/Err "slam: invalid particle transition")
+          (let* ((value (ll p)) (neg-inf (f64/ -1.0 0.0)) (prior (f64-vec-ref (pfstate-weights s) i)))
+            (if (not (or (finite? value) (f64= value neg-inf))) (r/Err "slam: invalid particle log likelihood")
+              (let ((post (if (f64> prior 0.0) value neg-inf)))
+                (move-from s move ll d (fx+ i 1) ns (if (f64> post mx) post mx) (row-into p base 0 x)
+                           (f64-vec-set w i post)))))))))
+
+  ;; Propagates and reweights the cloud. Resampling is explicit so callers can decide using ESS.
+  (def pf-step ((o SlamLimits) (s PfState) (move ParticleMove) (like ParticleLogLike)) -> (r/Result PfState str)
+    (if (not (and (pf-layout? o s) (f64> (weight-max (pfstate-weights s) 0 0.0) 0.0))) (r/Err "slam: invalid particle state")
+      (move-from s move like (narrow (pfstate-dim s)) 0 (pfstate-seed s) (f64/ -1.0 0.0)
+                 (f64-vec-make (f64-vec-len (pfstate-particles s)) 0.0) (f64-vec-make (f64-vec-len (pfstate-weights s)) 0.0))))
+
+  ;; Uses scalar order and clamps rounding error to the physical range of a nonempty cloud.
+  (def- ess ((w f64-vec)) -> f64
+    (let* ((n (f64-vec-len w)) (hi (f64 n)) (value (f64/ 1.0 (dot w w 0 0 1 1 n 0.0))))
+      (cond ((f64< value 1.0) 1.0) ((f64> value hi) hi) (t value))))
+
+  ;; Reports the effective sample size of valid proportional weights.
+  (def pf-ess ((o SlamLimits) (s PfState)) -> (r/Result f64 str)
+    (if (not (pf-layout? o s)) (r/Err "slam: invalid particle layout")
+      (match (normalize (pfstate-weights s)) ((r/Ok w) (r/Ok (ess w))) ((r/Err e) (r/Err e)))))
+
+  ;; Computes one weighted covariance lane while ignoring zero-weight outliers.
+  (def- pf-cov-lane ((x f64-vec) (w f64-vec) (d i64) (i i64) (j i64) (mi f64) (mj f64) (k i64) (sum f64)) -> f64
+    (if (fx= k (f64-vec-len w)) sum
+      (let* ((base (fx* k d)) (p (f64-vec-ref w k))
+             (v (if (f64= p 0.0) 0.0
+                  (f64* p (f64* (f64- (f64-vec-ref x (fx+ base i)) mi) (f64- (f64-vec-ref x (fx+ base j)) mj))))))
+        (pf-cov-lane x w d i j mi mj (fx+ k 1) (f64+ sum v)))))
+
+  ;; Mirrors each lower-triangular weighted covariance entry exactly.
+  (def- pf-cov-from ((x f64-vec) (w f64-vec) (mu f64-vec) (d i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (cond ((fx= i d) out)
+          ((fx> j i) (pf-cov-from x w mu d (fx+ i 1) 0 out))
+          (t (let* ((v (pf-cov-lane x w d i j (f64-vec-ref mu i) (f64-vec-ref mu j) 0 0.0))
+                    ((a !f64-vec) (f64-vec-set out (fx+ (fx* i d) j) v)))
+               (pf-cov-from x w mu d i (fx+ j 1) (f64-vec-set a (fx+ (fx* j d) i) v))))))
+
+  ;; Forms a weighted Euclidean mean directly from the packed cloud.
+  (def- pf-mean-from ((x f64-vec) (w f64-vec) (d i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i d) out
+      (pf-mean-from x w d (fx+ i 1) (f64-vec-set out i (dot x w i 0 d 1 (f64-vec-len w) 0.0)))))
+
+  ;; Describes the population moments; a collapsed cloud has valid semidefinite covariance.
+  (def pf-stats ((o SlamLimits) (s PfState)) -> (r/Result PfStats str)
+    (if (not (and (pf-layout? o s)
+                  (let ((d (narrow (pfstate-dim s))))
+                    (fx<= (f64-vec-len (pfstate-weights s)) (fx/ (narrow (slamlimits-max-lanes o)) (fx* d d))))))
+      (r/Err "slam: invalid particle layout or moment work limit")
+      (match (normalize (pfstate-weights s))
+        ((r/Err e) (r/Err e))
+        ((r/Ok w)
+         (let* ((x (pfstate-particles s)) (d (narrow (pfstate-dim s))) (mu (pf-mean-from x w d 0 (f64-vec-make d 0.0)))
+                (cov (pf-cov-from x w mu d 0 0 (f64-vec-make (fx* d d) 0.0))))
+           (if (and (lanes-finite? mu) (lanes-finite? cov)) (r/Ok (make-pfstats mu cov (ess w)))
+             (r/Err "slam: non-finite particle moments")))))))
+
+  ;; Locates the last positive lane, ensuring roundoff never selects a trailing zero weight.
+  (def- last-positive ((w f64-vec) (i i64)) -> i64
+    (if (f64> (f64-vec-ref w i) 0.0) i (last-positive w (fx- i 1))))
+
+  ;; Copies one packed row without allocating a temporary particle.
+  (def- copy-particle ((x f64-vec) (src i64) (dst i64) (left i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= left 0) out
+      (copy-particle x (fx+ src 1) (fx+ dst 1) (fx- left 1) (f64-vec-set out dst (f64-vec-ref x src)))))
+
+  ;; Sweeps the empirical CDF once, producing systematic samples in order in O(n d).
+  (def- resample-from ((x f64-vec) (w f64-vec) (d i64) (n i64) (limit i64) (u f64) (total f64)
+                       (i i64) (j i64) (cdf f64) (out !f64-vec)) -> f64-vec
+    (cond ((fx= j n) out)
+          ((and (fx< i limit) (not (f64< (f64* total (f64/ (f64+ (f64 j) u) (f64 n))) cdf)))
+           (resample-from x w d n limit u total (fx+ i 1) j (f64+ cdf (f64-vec-ref w (fx+ i 1))) out))
+          (t (resample-from x w d n limit u total i (fx+ j 1) cdf (copy-particle x (fx* i d) (fx* j d) d out)))))
+
+  ;; Resamples with one seeded draw and replaces the weights with equal probability.
+  (def pf-resample-systematic ((o SlamLimits) (s PfState)) -> (r/Result PfState str)
+    (if (not (pf-layout? o s)) (r/Err "slam: invalid particle layout")
+      (match (normalize (pfstate-weights s))
+        ((r/Err e) (r/Err e))
+        ((r/Ok w)
+         (let* ((n (f64-vec-len w)) (x (pfstate-particles s)) (d (narrow (pfstate-dim s))) (seed (next-seed (pfstate-seed s)))
+                (last (last-positive w (fx- n 1))) (total (car (scale-weights w 1.0 0 0.0 (f64-vec-make n 0.0))))
+                (out (resample-from x w d n last (uniform seed) total 0 0 (f64-vec-ref w 0) (f64-vec-make (f64-vec-len x) 0.0))))
+           (r/Ok (make-pfstate out d (f64-vec-make n (f64/ 1.0 (f64 n))) seed))))))))
