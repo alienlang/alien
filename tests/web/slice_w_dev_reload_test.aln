@@ -35,10 +35,6 @@
 (def- mk-env ((nonce str)) -> wt/ReqEnv
   (wt/make-reqenv 1700000000 1700000000000 nonce nil "" ""))
 
-;; Build a string of n copies of byte b.
-(def- make-rep-byte ((b i64) (n i64) (sb-buf !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb-buf) (make-rep-byte b (fx- n 1) (strbuf-push-byte! sb-buf b))))
-
 ;; ---------------------------------------------------------------------------
 ;; 1. Profile A CSP Tests (exp.web.mw)
 ;; ---------------------------------------------------------------------------
@@ -118,6 +114,7 @@
          (r-304-w (sb/static-bundle-handle-req b (mk-req "GET" "/sw.js" (list (cons "if-none-match" "W/\"sw-1\""))) env))
          (r-trav (sb/static-bundle-handle-req b (mk-req "GET" "/../etc/passwd" nil) env))
          (r-405 (sb/static-bundle-handle-req b (mk-req "POST" "/sw.js" nil) env))
+         (root-csp (resp-hdr-get r-root "content-security-policy"))
          (wasm-csp (resp-hdr-get r-wasm "content-security-policy")))
     (and
       (chk "sb-reject-raw-svg" (match svg-rej ((res/Err _) t) (_ nil)))
@@ -125,6 +122,11 @@
       (chk "sb-root-serves-html" (and (fx= (wt/webresp-status r-root) 200)
                                       (equal (resp-hdr-get r-root "content-type") "text/html; charset=utf-8")
                                       (match (wt/validate-resp-headers r-root) ((res/Ok _) t) (_ nil))))
+      (chk "sb-root-csp-self-no-strict-dynamic"
+           (and (not (null root-csp))
+                (fx>= (string-find root-csp "script-src 'self' 'wasm-unsafe-eval'" 0) 0)
+                (fx< (string-find root-csp "'strict-dynamic'" 0) 0)
+                (fx< (string-find root-csp "'nonce-" 0) 0)))
       (chk "sb-wasm-mime-immutable" (and (equal (resp-hdr-get r-wasm "content-type") "application/wasm")
                                          (equal (resp-hdr-get r-wasm "cache-control") "public, max-age=31536000, immutable")
                                          (equal (resp-hdr-get r-wasm "x-content-type-options") "nosniff")
@@ -251,7 +253,7 @@
     (if (fx< (len pl) 2) 0 (fxor (fxshl (byte pl 0) 8) (byte pl 1)))))
 
 ;; Test rejected upgrade requests (negative port, missing/wrong subproto, evil Origin/Host, unknown path).
-(def- test-dev-reload-rejections ((port i64)) -> bool (!io !actors)
+(def- test-dev-reload-rejections ((port i64)) -> bool (!io !fs-ro !actors)
   (let* ((ps (str port))
          (good-host (cat "127.0.0.1:" ps))
          (good-orig (cat "http://127.0.0.1:" ps))
@@ -271,29 +273,40 @@
       (chk "dr-reject-evil-host" (fx>= (string-find r-evil-host "403" 0) 0))
       (chk "dr-reject-bad-path" (fx>= (string-find r-bad-path "404" 0) 0)))))
 
-;; Test > 1,024 cumulative client-to-server bytes triggering Close 1009 and disconnect.
-(def- test-dev-reload-rx-cap ((port i64)) -> bool !io
+;; Repeat string s n times via a list accumulator.
+(def- repeat-str ((s str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (repeat-str s (fx- n 1) (cons s acc))))
+
+;; Connect a client, drain hello + initial snapshot, send wire, and assert Close with want-code.
+(def- expect-client-close-code ((label str) (port i64) (wire str) (want-code i64)) -> bool !io
   (let* ((c (connect-valid-client port))
          (fd (at c 0))
          (b0 (at c 2))
-         ;; Drain hello + initial rev snapshot first.
          (b1 (match (read-ws-frame fd b0 (fx+ (net/acr-monotonic-ns) 2000000000))
-               ((res/Ok fr) (cdr fr)) ((res/Err e) (error (cat "FAIL: cap hello: " e)))))
+               ((res/Ok fr) (cdr fr)) ((res/Err e) (error (cat "FAIL: " label " hello: " e)))))
          (b2 (match (read-ws-frame fd b1 (fx+ (net/acr-monotonic-ns) 2000000000))
-               ((res/Ok fr) (cdr fr)) ((res/Err e) (error (cat "FAIL: cap snap: " e)))))
-         (chunk400 (make-rep-byte 65 400 (strbuf-new 400)))
-         (f1 (match (ws/ws-encode-masked-frame t (ws/WS-OP-TEXT) "1234" chunk400) ((res/Ok s) s) (_ "")))
-         (f2 (match (ws/ws-encode-masked-frame t (ws/WS-OP-TEXT) "5678" chunk400) ((res/Ok s) s) (_ "")))
-         (f3 (match (ws/ws-encode-masked-frame t (ws/WS-OP-TEXT) "90ab" chunk400) ((res/Ok s) s) (_ "")))
-         (_w (tcp-write-all fd (cat f1 f2 f3) 0 (fx+ (len f1) (fx+ (len f2) (len f3))) 2000))
+               ((res/Ok fr) (cdr fr)) ((res/Err e) (error (cat "FAIL: " label " snap: " e)))))
+         (_w (tcp-write-all fd wire 0 (len wire) 2000))
          (cf (read-ws-frame fd b2 (fx+ (net/acr-monotonic-ns) 2000000000))))
     (net/acr-tcp-close fd)
     (match cf
-      ((res/Err e) (chk (cat "dr-cap-close-1009: " e) nil))
+      ((res/Err e) (chk (cat label ": " e) nil))
       ((res/Ok fr)
        (let ((f (car fr)))
-         (and (chk "dr-cap-is-close" (fx= (ws/wsframedata-opcode f) (ws/WS-OP-CLOSE)))
-              (chk "dr-cap-code-1009" (fx= (close-code-of f) 1009))))))))
+         (and (chk (cat label "-is-close") (fx= (ws/wsframedata-opcode f) (ws/WS-OP-CLOSE)))
+              (chk (cat label "-code") (fx= (close-code-of f) want-code))))))))
+
+;; Test > 1,024 cumulative raw frame bytes (171 x 6-byte empty masked Pong = 1,026 raw bytes) -> Close 1009,
+;; and client application text/binary data frames -> Close 1008.
+(def- test-dev-reload-rx-cap ((port i64)) -> bool !io
+  (let* ((empty-pong (match (ws/ws-encode-masked-frame t (ws/WS-OP-PONG) "1234" "") ((res/Ok s) s) (_ "")))
+         (flood-wire (repeat-str empty-pong 171 nil))
+         (txt-frame (match (ws/ws-encode-masked-frame t (ws/WS-OP-TEXT) "1234" "hi") ((res/Ok s) s) (_ "")))
+         (bin-frame (match (ws/ws-encode-masked-frame t (ws/WS-OP-BIN) "5678" "hi") ((res/Ok s) s) (_ ""))))
+    (and
+      (expect-client-close-code "dr-raw-cap-1009" port flood-wire 1009)
+      (expect-client-close-code "dr-client-text-1008" port txt-frame 1008)
+      (expect-client-close-code "dr-client-bin-1008" port bin-frame 1008))))
 
 ;; Poll until hub client count reaches want, or fail after retries.
 (def- wait-client-count ((srv dr/DevReloadServer) (want i64) (tries i64)) -> bool (!io !actors)
@@ -305,8 +318,8 @@
        (recv-match ((:after 10) nil))
        (wait-client-count srv want (fx- tries 1))))))
 
-;; End-to-end live TCP test for dev_reload.aln (handshake, atomic snapshot, monotonic rev 2/3, 1 KiB cap, clean stop).
-(def- test-dev-reload-live () -> bool (!io !actors)
+;; End-to-end live TCP test for dev_reload.aln (handshake, atomic snapshot, monotonic rev 2/3, 1 KiB cap, clean stop + immediate rebind).
+(def- test-dev-reload-live () -> bool (!io !fs-ro !actors)
   (let ((ambc1 (cat "AMBC" (bytes-byte 1) "init-v1"))
         (ambc2 (cat "AMBC" (bytes-byte 2) "reload-v2"))
         (ambc3 (cat "AMBC" (bytes-byte 3) "reload-v3")))
@@ -347,9 +360,9 @@
               (b1d (expect-bin-rev "c1-rev3" fd1 b1c 3 ambc3))
               (b2c (expect-bin-rev "c2-rev2" fd2 b2b 2 ambc2))
               (b2d (expect-bin-rev "c2-rev3" fd2 b2c 3 ambc3))
-              ;; Test > 1 KiB cumulative client payload cap -> Close 1009.
+              ;; Test > 1 KiB cumulative raw client frame cap (1009) & client data frame rejection (1008).
               (cap-ok (test-dev-reload-rx-cap port))
-              ;; Clean stop -> clients receive Close 1000 and listener closes.
+              ;; Clean stop -> clients receive Close 1000 and listener closes synchronously before return.
               (_st (dr/dev-reload-stop srv))
               (cls1 (read-ws-frame fd1 b1d (fx+ (net/acr-monotonic-ns) 2000000000)))
               (cls2 (read-ws-frame fd2 b2d (fx+ (net/acr-monotonic-ns) 2000000000)))
@@ -362,8 +375,17 @@
               (stop-c2-ok (match cls2
                             ((res/Ok fr) (and (fx= (ws/wsframedata-opcode (car fr)) (ws/WS-OP-CLOSE))
                                               (fx= (close-code-of (car fr)) 1000)))
-                            ((res/Err _) nil))))
+                            ((res/Err _) nil)))
+              ;; Immediate rebind on the exact same port verifies synchronous acceptor close (no EADDRINUSE)
+              ;; and fresh CSPRNG 128-bit hex sessionId.
+              (rebind-ok (match (dr/dev-reload-start port "alienpic")
+                           ((res/Err _) nil)
+                           ((res/Ok srv2)
+                            (let ((sid2 (dr/dev-reload-session-id srv2)))
+                              (dr/dev-reload-stop srv2)
+                              (and (fx= (len sid2) 32) (not (equal sid sid2))))))))
          (and rej-ok
+              (chk "dr-sid-csprng-32hex" (fx= (len sid) 32))
               (chk "dr-101-subproto-echo" c1-101-ok)
               (chk "dr-hello-session-rev1" hello1-ok)
               (chk "dr-two-clients-registered" cnt2-ok)
@@ -371,10 +393,11 @@
                                                (fx= (car p3) 3) (fx= (cdr p3) 2)))
               cap-ok
               (chk "dr-stop-close-1000-c1" stop-c1-ok)
-              (chk "dr-stop-close-1000-c2" stop-c2-ok)))))))
+              (chk "dr-stop-close-1000-c2" stop-c2-ok)
+              (chk "dr-immediate-rebind-fresh-sid" rebind-ok)))))))
 
 ;; Run all Slice W Part 3 unit and live TCP integration tests.
-(def main () -> i64 (!io !actors)
+(def main () -> i64 (!io !fs-ro !actors)
   (and (test-profile-a-csp)
        (test-static-bundle)
        (test-dev-reload-live))
