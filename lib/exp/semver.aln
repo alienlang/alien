@@ -1,7 +1,7 @@
 ;;; Strict SemVer 2.0.0 versions, Cargo/npm range requirements and a deterministic dependency resolver.
 (module exp.semver
   (import result :as r)
-  (export SemVer semver-major semver-minor semver-patch semver-pre semver-build semver-max-component
+  (export SemVerComp SemVer semver-major semver-minor semver-patch semver-pre semver-build semver-max-component
           semver-parse semver-valid? semver-format semver-cmp semver-eq? semver-lt?
           semver-bump-major semver-bump-minor semver-bump-patch
           Bound Unb Incl Excl ReqSet reqset-lo reqset-hi SemVerReq semverreq-sets
@@ -11,6 +11,9 @@
           DepPackage make-deppackage deppackage-name deppackage-versions
           DepOpts make-depopts depopts-max-steps depopts-max-packages depopts-max-versions depopts-cargo
           dep-default-opts dep-resolve dep-resolve-opts dep-verify-solution dep-verify-solution-opts)
+
+  ;; Non-negative SemVer numeric component bounded by Alien's 61-bit fixnum ceiling.
+  (type SemVerComp (i64 n (and (>= n 0) (<= n 1152921504606846975))))
 
   ;; Sequential Result binder: binds each (var expr) to the r/Ok payload of expr in order and returns the first
   ;; r/Err unchanged; expands to the nested match forms it replaces.
@@ -24,7 +27,7 @@
       (go go bnds)))
 
   ;; A parsed version; build metadata is kept for formatting but never affects precedence.
-  (struct SemVer (major i64) (minor i64) (patch i64) (pre (list str)) (build (list str)))
+  (struct SemVer (major SemVerComp) (minor SemVerComp) (patch SemVerComp) (pre (list str)) (build (list str)))
 
   ;; One end of a precedence interval: unbounded, inclusive or exclusive.
   (data Bound (Unb) (Incl (v SemVer)) (Excl (v SemVer)))
@@ -58,7 +61,7 @@
   (struct SetAcc (lo Bound) (hi Bound) (ms (list SemVer)) (count i64) (err str))
 
   ;; Largest accepted component: Alien's i64 is a 61-bit fixnum, so larger numbers are rejected, never wrapped.
-  (def semver-max-component () -> i64 1152921504606846975)
+  (def semver-max-component () -> SemVerComp 1152921504606846975)
 
   ;; Version text cap, as in node-semver.
   (def- max-version-len () -> i64 256)
@@ -168,7 +171,7 @@
       (part-step s i n aw 0 0 0 0 0 nil)))
 
   ;; Release version with optional pre-release and no build metadata.
-  (def- v3 ((ma i64) (mi i64) (pa i64) (pre (list str))) -> SemVer (make-semver ma mi pa pre nil))
+  (def- v3 ((ma SemVerComp) (mi SemVerComp) (pa SemVerComp) (pre (list str))) -> SemVer (make-semver ma mi pa pre nil))
 
   ;; Parses one strict SemVer 2.0.0 version (no leading v, no surrounding space).
   (def semver-parse ((s str)) -> (r/Result SemVer str)
