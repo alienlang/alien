@@ -37,7 +37,7 @@
           bfpe-file bfpe-sym-idx
           binfmt-detect binfmt-inspect binfmt-inspect-opts
           binfmt-kind binfmt-arch binfmt-entry binfmt-warnings
-          binfmt-symbols binfmt-resolve-addr binfmt-format-summary)
+          binfmt-symbols binfmt-symbols-opts binfmt-resolve-addr binfmt-format-summary)
 
   ;; Re-exported resource limits type and constructors.
   (type BinfmtLimits w/BinfmtLimits)
@@ -434,25 +434,29 @@
                   (if is-fwd 'forwarder 'export) 'global ".edata")
                 acc)))))
 
-  ;; Append PE imported symbols from one DLL onto acc.
-  (def- norm-pe-imp-fns ((dll str) (fns (vec pe/PeImportFn)) (j i64) (acc (list BinfmtSymbol)))
-    -> (list BinfmtSymbol)
+  ;; Append PE imported symbols from one DLL onto acc as (remaining-budget . acc). A "dll!name" (or "dll!#ordinal")
+  ;; name is synthesized only while its bytes fit rem; later imports keep the bare name and report the DLL in section.
+  (def- norm-pe-imp-fns ((dll str) (fns (vec pe/PeImportFn)) (j i64) (rem i64) (acc (list BinfmtSymbol)))
+    -> (pair i64 (list BinfmtSymbol))
     (if (fx>= j (len fns))
-      acc
+      (cons rem acc)
       (let* ((f (at fns j))
-             (nm (if (pe/peimportfn-is-ordinal f)
-                   (cat dll "!#" (str (pe/peimportfn-ordinal f)))
-                   (cat dll "!" (pe/peimportfn-name f)))))
-        (norm-pe-imp-fns dll fns (fx+ j 1)
-          (cons (make-binfmtsymbol nm 0 0 'import 'extern ".idata") acc)))))
+             (bare (if (pe/peimportfn-is-ordinal f)
+                     (cat "#" (str (pe/peimportfn-ordinal f)))
+                     (pe/peimportfn-name f)))
+             (need (fx+ (fx+ (len dll) 1) (len bare)))
+             (fits (fx<= need rem)))
+        (norm-pe-imp-fns dll fns (fx+ j 1) (if fits (fx- rem need) rem)
+          (cons (make-binfmtsymbol (if fits (cat dll "!" bare) bare) 0 0 'import 'extern (if fits ".idata" dll))
+                acc)))))
 
-  ;; Append PE imported symbols from all DLLs onto acc.
-  (def- norm-pe-imports ((dlls (vec pe/PeImportDll)) (i i64) (acc (list BinfmtSymbol))) -> (list BinfmtSymbol)
+  ;; Append PE imported symbols from all DLLs onto acc, sharing one synthesized-name byte budget rem.
+  (def- norm-pe-imports ((dlls (vec pe/PeImportDll)) (i i64) (rem i64) (acc (list BinfmtSymbol))) -> (list BinfmtSymbol)
     (if (fx>= i (len dlls))
       acc
-      (let ((d (at dlls i)))
-        (norm-pe-imports dlls (fx+ i 1)
-          (norm-pe-imp-fns (pe/peimportdll-name d) (pe/peimportdll-functions d) 0 acc)))))
+      (let* ((d (at dlls i))
+             (r (norm-pe-imp-fns (pe/peimportdll-name d) (pe/peimportdll-functions d) 0 rem acc)))
+        (norm-pe-imports dlls (fx+ i 1) (car r) (cdr r)))))
 
   ;; Append COFF symbols onto acc.
   (def- norm-coff-syms ((syms (vec pe/PeCoffSym)) (secs (vec pe/PeSection)) (base int)
@@ -477,8 +481,13 @@
             (cons (make-binfmtsymbol (pe/pecoffsym-name sym) addr 0 kind bind sec) acc)
             acc)))))
 
-  ;; Return normalized symbols across any supported binary format.
+  ;; Return normalized symbols across any supported binary format with default limits (see binfmt-symbols-opts).
   (def binfmt-symbols ((doc BinfmtDoc)) -> (vec BinfmtSymbol)
+    (binfmt-symbols-opts doc (w/binfmt-default-limits)))
+
+  ;; Return normalized symbols; synthesized PE import names ("dll!name") share lim's max-str-bytes budget, so
+  ;; many imports of one long DLL name stay bounded (over budget, imports keep the bare name with section = DLL).
+  (def binfmt-symbols-opts ((doc BinfmtDoc) (lim w/BinfmtLimits)) -> (vec BinfmtSymbol)
     (match doc
       ((BfElf ef _ _ _)
        (let* ((shdrs (elf/elffile-shdrs ef))
@@ -502,7 +511,7 @@
               (a2 (match (pe/pefile-exports pf)
                     ((r/None) a1)
                     ((r/Some ed) (norm-pe-exports (pe/peexportdir-exports ed) base 0 a1))))
-              (a3 (norm-pe-imports (pe/pefile-imports pf) 0 a2)))
+              (a3 (norm-pe-imports (pe/pefile-imports pf) 0 (w/binfmtlimits-max-str-bytes lim) a2)))
          (w/list-to-vec (reverse a3))))))
 
   ;; ---------------------------------------------------------------------------
