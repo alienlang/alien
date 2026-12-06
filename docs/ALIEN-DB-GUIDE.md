@@ -508,3 +508,16 @@ AlienDB (AlienQL) `pager-put-batch` beats RocksDB on load in this window (777 vs
 - **Android 15 AArch64 (`arm64-v8a`, static zero-libc ELF64, `425 KiB` AlienGraph / `679 KiB` Vector / `902 KiB` FTS binaries)**:
   - `W3` 1M SIMD col agg **0.96 ms**, `W4b` 2k single-txn WAL **2.91 ms** (Tier 2 `fdatasync` **4.09 ms**, group-commit `gc50` **2.26 ms**), `W7` AlienGraph load **22.03 ms**, 2-hop **3.77 ms**.
   - **Live Android 15 Wave 6-8 Pager + PITR + FTS + JSONB + Vector (`460 KiB` pager ELF)**: 1M-row 16 MiB pool random Load **1,178 ms**, Point Get **695.9 ms (1.44M/s)**, Range Scan **16.19 ms** (beats desktop LMDB!), Update 200k **256.2 ms**, 1M WAL-logged sorted bulk load **47.02 ms (21.3M rows/s)** + `25.0 ms` ckpt; 36/36 `pitr_test` PASS; 20k-doc FTS build **109.28 ms**, 1-term BM25 **1.92 ms (260,630 QPS)**, 2-term AND **3.14 ms (159,275 QPS)**, 3-term OR **15.62 ms (32,010 QPS)**, JSONB GIN `@>` **27.41 ms (36,489 QPS)**, Hybrid HNSW+BM25 RRF **58.03 ms (8,616 QPS)**, IVF-SQ8 (Recall 1.0) **19,735 QPS**, filtered HNSW **10,500 QPS**.
+
+---
+
+## Using AlienDB with Universal AlienMVC (Web, AlienTouch, Desktop & AlienOS)
+
+**[Universal AlienMVC (`exp.mvc`)](ALIEN-MVC-GUIDE.md)** uses AlienDB (`exp.db.types`, `exp.db.store`, `exp.db.storage/DiskDb`, and typed AQL/MVCC queries) as its single storage layer across all four application targets:
+
+- **Web servers (`exp.mvc.model`)**: single-writer `DiskDb` (`MvcRepo`) with `O(|ops|)` delta-replicated reader actors, `AmortizedLease`, optimistic `row-ver` CAS, and forward-only migrations (`exp.mvc.migrate`).
+- **AlienTouch & WebAssembly**: direct `--caps none --strict-types` import of pure `exp.db.store` repositories and `defschema`/`Changeset` codecs for AOT and `wasm32-web` builds (or `alien-mvc gen touch-schema` for `.ambc`).
+- **Native Desktop (`exp.mvc.desktop`)**: one authoritative local `DiskDb` opened explicitly via `disk-db-open-mode` / empty-dir-only `disk-db-create`, executing app writes and local sync metadata (reserved table `65500`) in one atomic `disk-db-exec-txn-checked` transaction.
+- **AlienOS (`exp.mvc.os`)**: pure `exp.db.store` MVCC tables persisted as compact versioned JSON snapshots (`<= 65,536 B`) through an injected `/app` `FileCap`.
+
+See the **[AlienMVC User Guide](ALIEN-MVC-GUIDE.md)**, **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, and the 4-platform **[Universal AlienPic](../examples/alienpic/mvc/README.md)** sample sharing [`alienpic_store.aln`](../examples/alienpic/mvc/alienpic_store.aln) across every platform.

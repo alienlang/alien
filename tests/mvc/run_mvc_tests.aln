@@ -149,6 +149,42 @@
     (report "multi-module .xao build and run" (and (success-42 xao) linked built) xao next)))
 
 ;; Keep fixtures, objects and the test signing key private, then remove them.
+
+;; Run one examples/alienpic/mvc/ platform target and check expected output line or 42 exit token.
+(def- run-ap-target ((env runner) (label str) (flags (list str)) (file str) (expect str) (failed i64)) -> i64 (!io !exec)
+  (let* ((r (alien env nil (append flags (list "--file" file "--run" "main"))))
+         (ok (if (equal expect "42") (success-42 r) (and (fx= (at r 0) 0) (s/contains (at r 1) expect)))))
+    (report label ok r failed)))
+
+;; Exercise all 4 Universal AlienPic platforms (Web, AlienTouch, Desktop, AlienOS) + 4-platform sync E2E.
+(def- run-alienpic-universal ((env runner) (failed i64)) -> i64 (!io !exec)
+  (->> failed
+    (run-ap-target env
+      "alienpic/mvc/web_app"
+      (list "--acr" "--strict-types" "-O2")
+      "examples/alienpic/mvc/web_app.aln"
+      "[PASS] alienpic/mvc/web_app")
+    (run-ap-target env
+      "alienpic/mvc/touch_app"
+      (list "--strict-types" "-O2")
+      "examples/alienpic/mvc/touch_app.aln"
+      "[PASS] alienpic/mvc/touch_app")
+    (run-ap-target env
+      "alienpic/mvc/desktop_app"
+      (list "--strict-types" "-O2")
+      "examples/alienpic/mvc/desktop_app.aln"
+      "[PASS] alienpic/mvc/desktop_app")
+    (run-ap-target env
+      "alienpic/mvc/alienos_app"
+      (list "-O2")
+      "examples/alienpic/mvc/alienos_app.aln"
+      "[PASS] alienpic/mvc/alienos_app")
+    (run-ap-target env
+      "alienpic/mvc/test_universal_alienpic"
+      (list "-O2")
+      "examples/alienpic/mvc/test_universal_alienpic.aln"
+      "42")))
+
 (def- run-tests ((env runner) (find str)) -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "alien-mvc"
     (lambda ((dir str)) -> i64
@@ -156,7 +192,7 @@
              (b (run-suite env "mvc_p1a_test.aln" "-O1" a))
              (c (run-suite env "mvc_core_test.aln" "-O2" b))
              (d (run-suite env "mvc_core_test.aln" "-O1" c))
-             (neg (negative-cases)) (wasm (list "core" "changeset" "schema" "router"))
+             (neg (negative-cases)) (wasm (list "core" "changeset" "schema" "router" "universal" "sync"))
              (e (run-negatives env dir neg d))
              (f (run-wasm env dir wasm e))
              (g (run-smoke env dir find f))
@@ -165,8 +201,10 @@
              (j (run-acr env dir "mvc_fullstack_test" "-O2" i))
              (k (run-acr env dir "mvc_fullstack_test" "-O1" j))
              (l (run-board env dir k))
-             (failed (run-cli env l))
-             (total (fx+ 12 (fx+ (len neg) (len wasm)))))
+             (m (run-acr env dir "mvc_universal_test" "-O2" l))
+             (n (run-alienpic-universal env m))
+             (failed (run-cli env n))
+             (total (fx+ 18 (fx+ (len neg) (len wasm)))))
         (print (cat "AlienMVC: " (str (fx- total failed)) " passed, " (str failed) " failed"))
         (if (fx= failed 0) 0 1)))))
 

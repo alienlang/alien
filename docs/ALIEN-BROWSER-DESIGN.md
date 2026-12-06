@@ -595,3 +595,14 @@ Reproducible quiet-window benchmarks comparing:
 
 - Examples & WebAssembly quickstart: [`examples/alien_browser/README.md`](../examples/alien_browser/README.md)
 - Unified test & Lean 4 proof runner: `./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln`
+
+---
+
+## Using Universal AlienMVC with AlienBrowser & the Compositor
+
+**[Universal AlienMVC](ALIEN-MVC-GUIDE.md)** integrates with AlienBrowser at two clean boundaries without modifying `lib/exp/browser/*`:
+
+1. **Web dual-serve**: AlienMVC web controllers can pair `defview` `SafeHtml` responses with explicit `exp.web.aml/safe-aml-seal` + `web-negotiate-aml` for native `.aml`/`.amlb` clients.
+2. **Compositor `DisplayList` presentation**: [`lib/exp/mvc/display.aln`](../lib/exp/mvc/display.aln) lowers `defui-view` `VNode` trees into `exp.browser.paint/DisplayCmd` frames validated through `compositor-validate-display-list` (`HIT-ACTION` bounds-checked for every hit region), powering both Native Desktop apps ([`exp.mvc.desktop`](../lib/exp/mvc/desktop.aln)) and 2-domain AlienOS GUI apps ([`exp.mvc.os`](../lib/exp/mvc/os.aln)).
+
+See the **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, **[AlienMVC User Guide](ALIEN-MVC-GUIDE.md)**, and **[Universal AlienMVC Design](ALIEN-MVC-UNIVERSAL-DESIGN.md)**.

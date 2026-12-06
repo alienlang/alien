@@ -670,3 +670,13 @@ RUNS=3 ./bench/web/run_extended_bench.sh  # W2, W5, W6, W7
 ```
 
 You need Go for the shared load generator and the W2, W5 and W6 baselines; every other stack is optional and a missing tool prints `[SKIP] <stack>: <tool> not found`. Compare throughput together with p50/p99 latency and peak memory, using the same worker and request budgets. Tune `ALIEN_ACR_WORKERS` for the standalone binary and measure `ALIEN_ACR_NURSERY_KB` on allocation-heavy pages rather than assuming a bigger nursery always wins (W4 gains 28% from 64 KiB; other workloads may not). For plain HTTP, set body, socket and timeout budgets through `WebServerOpts`; do not increase them solely to meet a throughput target. The TLS entry point does not expose those options. See [ACR runtime tuning](ACR.md) for the worker and nursery controls.
+
+---
+
+## Building Full-Stack Web Apps with AlienMVC (`exp.mvc`)
+
+`exp.web` gives you direct control over HTTP/1.1, TLS 1.3 + HTTP/2, `SafeHtml`, `ALNR` RPC, and live streams. When you are building a full-stack web application (models, forms, sessions, CSRF, migrations, background jobs, and real-time updates) or sharing domain schemas and live sync across Web, AlienTouch, Native Desktop, and AlienOS, use **[AlienMVC (`exp.mvc`)](ALIEN-MVC-GUIDE.md)** on top of `exp.web`:
+
+- **Compile-time MVC macros**: `defschema`/`defmodel` (`exp.db` MVCC + delta-replicated `MvcRepo`), `defview`/`deflayout` (single-pass `SafeHtmlBuilder` with zero raw-HTML escape hatch), `defroutes` (path-first `BearerScopeTable`), `defcontroller` (inlined `before-action` chains), `defjob`, and `defapp`.
+- **Multi-platform live sync**: pair `exp.mvc.stream` (HTML DOM patches for browsers) with `exp.mvc.sync_broker` (`mvc-delta-v1` SSE with session `sid` or Bearer `"jwt:" + jti` grants) so one AlienWeb server synchronizes AlienTouch, Native Desktop, and AlienOS clients from the same AlienDB store.
+- **Next steps**: see the **[AlienMVC User Guide](ALIEN-MVC-GUIDE.md)**, the **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, and the runnable **[Universal AlienPic Web Server](../examples/alienpic/mvc/web_app.aln)**.
