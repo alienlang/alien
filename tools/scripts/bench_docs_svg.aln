@@ -7,7 +7,12 @@
           emit-two-panel-badge emit-ml-panel-badge emit-track-bar emit-verbal-track-row
           exact-bar-width vis-select-window vis-in-window-p vis-partition-rows
           vis-verbal-note vis-panel-subtitle vis-short-label vis-pick-fitting
-          conc-legend-label emit-ml-paired-panel build-ml-p1-badge build-ml-p2-badge)
+          conc-legend-label emit-ml-paired-panel build-ml-p1-badge build-ml-p2-badge
+          emit-verif-panel1 emit-verif-panel2 emit-haz-rows
+          collect-token-metrics metric-row-le emit-token-panel-rows
+          bin-arm-label emit-code-size-rows emit-bin-size-rows
+          conc-collect-rows conc-wl-lower-badge conc-http-badge emit-conc-panel
+          emit-ml-panel3-decode emit-ml-panel4-inf)
   (import exp.str :as s)
   (import exp.sjson :as j)
   (import bench_docs_common)
@@ -906,7 +911,7 @@
       (badge-bg) (badge-border) (badge-text) text acc))
 
   ;; Emits all 7 language static-hazard rows (zero tick for 0, bars inside win, verbal note outside win) into Panel 3.
-  (def- emit-haz-rows (rows idx p3 panel-y panel-w win drawn-refs acc)
+  (def emit-haz-rows (rows idx p3 panel-y panel-w win drawn-refs acc)
     (if (null rows)
       acc
       (let* ((r (car rows))
@@ -981,7 +986,7 @@
                 acc2)))))
 
   ;; Emits Chart 3 Panel 1 (Handwritten Lean 4 Proof LOC) and its comparison badge.
-  (def- emit-verif-panel1 (p1 panel-y panel-w panel-h al-total alien-l alien-proof-loc alien-ext-loc alien-ext-ms c-proof-loc acc)
+  (def emit-verif-panel1 (p1 panel-y panel-w panel-h al-total alien-l alien-proof-loc alien-ext-loc alien-ext-ms c-proof-loc acc)
     (let* ((fits (verif-pair-fits-p alien-proof-loc c-proof-loc (f64- panel-w 28.0)))
            (p1-sub (cond
                      ((not fits) (cat "Gap too large " (u-mdot) " shown as text"))
@@ -1016,7 +1021,7 @@
         acc3)))
 
   ;; Emits Chart 3 Panel 2 (Manual Proof Hypotheses) and its comparison badge.
-  (def- emit-verif-panel2 (p2 panel-y panel-w panel-h al-total alien-hyps c-hyps acc)
+  (def emit-verif-panel2 (p2 panel-y panel-w panel-h al-total alien-hyps c-hyps acc)
     (let* ((fits (verif-pair-fits-p alien-hyps c-hyps (f64- panel-w 28.0)))
            (p2-sub (cond
                      ((not fits) (cat "Gap too large " (u-mdot) " shown as text"))
@@ -1209,7 +1214,7 @@
       (badge-bg) (badge-border) (badge-text) text acc))
 
   ;; Collects token rows, LOC rows, gzip notes, and lex notes across the 7 languages.
-  (def- collect-token-metrics (specs results tok-rev loc-rev gz-rev lex-rev)
+  (def collect-token-metrics (specs results tok-rev loc-rev gz-rev lex-rev)
     (if (null specs)
       (vec (reverse tok-rev) (reverse loc-rev) (reverse gz-rev) (reverse lex-rev))
       (let* ((sp (car specs))
@@ -1233,7 +1238,7 @@
           gz2 lex2))))
 
   ;; Comparator sorting metric rows #(lkey label val col bold) ascending, nil last, Alien first on tie.
-  (def- metric-row-le (a b)
+  (def metric-row-le (a b)
     (let ((va (at a 2))
           (vb (at b 2)))
       (cond
@@ -1250,7 +1255,7 @@
     (<= (car a) (car b)))
 
   ;; Emits all 7 metric rows (bars inside win, verbal note outside win, 1px zero tick for 0) into one Chart 4 panel.
-  (def- emit-token-panel-rows (rows idx px panel-y panel-w win drawn-refs unit acc)
+  (def emit-token-panel-rows (rows idx px panel-y panel-w win drawn-refs unit acc)
     (if (null rows)
       acc
       (let* ((r (car rows))
@@ -1391,7 +1396,7 @@
   ;; ===========================================================================
 
   ;; Formats a binary-panel row label with optional Go version and formatted ldd tag.
-  (def- bin-arm-label (results base arm extra)
+  (def bin-arm-label (results base arm extra)
     (let ((tag (fmt-ldd-tag results arm)))
       (cond
         ((and (fx> (len extra) 0) (fx> (len tag) 0)) (cat base " (" extra ", " tag ")"))
@@ -1399,7 +1404,7 @@
         (t base))))
 
   ;; Emits all 7 source-size rows (bars inside win, verbal note outside win, 1px tick for 0) into Panel 1 of Chart 5.
-  (def- emit-code-size-rows (rows idx p1 panel-y panel-w win drawn-refs acc)
+  (def emit-code-size-rows (rows idx p1 panel-y panel-w win drawn-refs acc)
     (if (null rows)
       acc
       (let* ((r (car rows))
@@ -1429,7 +1434,7 @@
         (emit-code-size-rows (cdr rows) (fx+ idx 1) p1 panel-y panel-w win drawn-refs acc1))))
 
   ;; Emits all binary/bytecode size rows (bars inside win, verbal note outside win, interpreted n/a) into Panel 2 of Chart 5.
-  (def- emit-bin-size-rows (rows idx p2 panel-y panel-w win drawn-refs acc)
+  (def emit-bin-size-rows (rows idx p2 panel-y panel-w win drawn-refs acc)
     (if (null rows)
       acc
       (let* ((r (car rows))
@@ -1572,7 +1577,7 @@
       base))
 
   ;; Collects 6-language rows #(lkey label val color bold) for one concurrency benchmark panel.
-  (def- conc-collect-rows (conc wkey fkey specs acc)
+  (def conc-collect-rows (conc wkey fkey specs acc)
     (if (null specs)
       (reverse acc)
       (let* ((sp (car specs))
@@ -1646,7 +1651,7 @@
           (t (format-faster-pairs pairs " faster than " " vs " t nil))))))
 
   ;; Builds a lower-is-better concurrency badge directly from conc, workload key, and metric field key.
-  (def- conc-wl-lower-badge (conc wkey fkey)
+  (def conc-wl-lower-badge (conc wkey fkey)
     (conc-lower-badge
       (get-conc-float conc wkey "alien" fkey)
       (get-conc-float conc wkey "go" fkey)
@@ -1656,7 +1661,7 @@
       (get-conc-float conc wkey "rust" fkey)))
 
   ;; Builds a dynamic multiplier callout badge for the higher-is-better HTTP keep-alive panel, or nil.
-  (def- conc-http-badge (al node go erl)
+  (def conc-http-badge (al node go erl)
     (if (not (pos-f64-p al))
       nil
       (let ((parts (lfilter-map
@@ -1673,7 +1678,7 @@
               base))))))
 
   ;; Emits one complete concurrency panel card with visibility window, verbal outliers, and optional bottom badge.
-  (def- emit-conc-panel (px py panel-w panel-h title subtitle rows higher-better fmt-fn badge acc)
+  (def emit-conc-panel (px py panel-w panel-h title subtitle rows higher-better fmt-fn badge acc)
     (let* ((bw-max (f64- panel-w 28.0))
            (mdot-sep (cat " " (u-mdot) " "))
            (vis-items (lfilter-map
@@ -2298,7 +2303,7 @@
       (t "n/a")))
 
   ;; Emits Chart 8 Panel 1 (Quantized Decode by Mode) with visibility window and comparison badge.
-  (def- emit-ml-panel3-decode (p1 y1 panel-w panel-h mdot-sep tps-fp32 tps-q8 tps-vnni tps-q4 b-fp32 b-q4 acc)
+  (def emit-ml-panel3-decode (p1 y1 panel-w panel-h mdot-sep tps-fp32 tps-q8 tps-vnni tps-q4 b-fp32 b-q4 acc)
     (let* ((bw-max (f64- panel-w 28.0))
            (tps-max (conc-max-pos (list tps-fp32 tps-q8 tps-vnni tps-q4)))
            (p3-rows (list
@@ -2324,7 +2329,7 @@
         (emit-ml-panel-badge p1 y1 panel-w panel-h "9.0" (cdr p3-badge) (car p3-badge) acc1))))
 
   ;; Emits Chart 8 Panel 2 (Quantized Weights, Prefix Cache & CoW Fork) with visibility windows and unclamped scales.
-  (def- emit-ml-panel4-inf (p2 y1 panel-w panel-h mdot-sep m-fp32 m-q8 m-vnni m-q4 b-fp32 b-q8 b-vnni b-q4 rc-cold rc-warm fk-indep fk-fork acc)
+  (def emit-ml-panel4-inf (p2 y1 panel-w panel-h mdot-sep m-fp32 m-q8 m-vnni m-q4 b-fp32 b-q8 b-vnni b-q4 rc-cold rc-warm fk-indep fk-fork acc)
     (let* ((bw-max (f64- panel-w 28.0))
            (fp32-f (if (pos-int-p b-fp32) (int->finite-f64-opt b-fp32) nil))
            (q8-f (if (pos-int-p b-q8) (int->finite-f64-opt b-q8) nil))

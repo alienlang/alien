@@ -1,6 +1,11 @@
 # AlienOS density, RPC and fault recovery
 
-![AlienOS benchmark medians, grouped by isolation tier](../../../docs/assets/bench-os-density.svg)
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../../docs/assets/bench/os-den-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../../docs/assets/bench/os-den-1-light.svg"><img src="../../../docs/assets/bench/os-den-1-light.svg" alt="AlienOS: 1,000 Domains Launch Time" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../../docs/assets/bench/os-den-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../../docs/assets/bench/os-den-2-light.svg"><img src="../../../docs/assets/bench/os-den-2-light.svg" alt="AlienOS: 1,000 Domains Live PSS Footprint" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../../docs/assets/bench/os-den-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../../docs/assets/bench/os-den-3-light.svg"><img src="../../../docs/assets/bench/os-den-3-light.svg" alt="AlienOS: 50k 4-Stage RPC Throughput" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../../docs/assets/bench/os-den-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../../docs/assets/bench/os-den-4-light.svg"><img src="../../../docs/assets/bench/os-den-4-light.svg" alt="AlienOS: 100-Domain Fault Storm Recovery" width="390"></picture>
+</p>
 
 [Raw rounds and measurements](../density_results.json) · [Runner](../run_density_bench.aln) · [AlienOS design](../../../docs/ALIEN-OS-DESIGN.md)
 
