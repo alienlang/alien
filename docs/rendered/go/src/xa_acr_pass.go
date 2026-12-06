@@ -427,7 +427,7 @@ func xaAcrPForbiddenSymP(nm any) any {
 	)
 }
 
-// Map a stock actor or dirty-I/O call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
+// Map a stock actor, dirty-I/O or clock (vDSO) call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
 // local
 func xaAcrPRewriteActorRt(nm any) any {
 	if alEqual(nm, "rt_b_self") {
@@ -440,6 +440,8 @@ func xaAcrPRewriteActorRt(nm any) any {
 		return "rt_acr_recv"
 	} else if alEqual(nm, "rt_b_recv_timeout") {
 		return "rt_acr_recv_timeout"
+	} else if alEqual(nm, "rt_b_recv_deadline") {
+		return "rt_acr_recv_deadline"
 	} else if alEqual(nm, "rt_b_recv_mbox_raw") {
 		return "rt_acr_recv_mbox_raw"
 	} else if alEqual(nm, "rt_b_monitor") {
@@ -514,6 +516,8 @@ func xaAcrPRewriteActorRt(nm any) any {
 		return "rt_acr_node_connect"
 	} else if alEqual(nm, "rt_b_shm_ring_call") {
 		return "rt_acr_io_shm_ring_call"
+	} else if alEqual(nm, "rt_b_sys_time_ns") {
+		return "rt_acr_sys_time_ns"
 	} else {
 		return nil
 	}

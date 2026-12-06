@@ -1528,7 +1528,12 @@ xa_acr_rt_sched_worker_idle() ->
                                         ['and', ['==', short, 0], ['==', watch, 0]],
                                         ['call-void', "rt_acr_cap_reclaim_idle", w, wseq_s, min_dl]
                                     ],
-                                    ['call-void', "rt_acr_slab_reclaim_idle", w, wseq_s, min_dl]
+                                    ['call-void', "rt_acr_slab_reclaim_idle", w, wseq_s, min_dl],
+                                    [
+                                        'let',
+                                        [[td, i64, [call, "rt_acr_msg_trim_due"]]],
+                                        ['if', ['and', ['>', td, 0], ['or', ['==', min_dl, 0], ['<', td, min_dl]]], ['set!', min_dl, td]]
+                                    ]
                                 ]
                             ],
                             ['set!', ran, 0],
@@ -3342,6 +3347,21 @@ xa_acr_rt_sched_vdso_clock() ->
                         [tailcall, "rt_w1s_now_ns"]
                     ]
                 ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_sys_time_ns",
+            nil,
+            '->',
+            [val],
+            ['call-void', "rt_w1s_chk_cap", 1],
+            [
+                'let',
+                [[now, i64, [call, "rt_acr_now_ns"]]],
+                ['if', ['<', now, 0], [ret, ['fix-word', 0]]],
+                ['if', ['==', [sar, [shl, now, 3], 3], now], [ret, ['fix-word', [shl, now, 3]]]],
+                [ret, ['call-rt', "rt_u64_to_val", now]]
             ]
         ]
     ].

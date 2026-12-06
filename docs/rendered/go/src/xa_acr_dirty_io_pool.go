@@ -5879,7 +5879,7 @@ func xaAcrDioDispatchRingAndStreams() any {
 					[]any{
 						alSym("let*"),
 						[]any{
-							[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_w1s_now_ns"}},
+							[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_acr_now_ns"}},
 							[]any{
 								alSym("slice_dl"),
 								alSym("i64"),
@@ -5904,7 +5904,7 @@ func xaAcrDioDispatchRingAndStreams() any {
 						[]any{alSym("if"), []any{alSym("!="), alSym("wst"), 0}, []any{alSym("break")}},
 						[]any{
 							alSym("let"),
-							[]any{[]any{alSym("now2"), alSym("i64"), []any{alSym("call"), "rt_w1s_now_ns"}}},
+							[]any{[]any{alSym("now2"), alSym("i64"), []any{alSym("call"), "rt_acr_now_ns"}}},
 							[]any{
 								alSym("if"),
 								[]any{
