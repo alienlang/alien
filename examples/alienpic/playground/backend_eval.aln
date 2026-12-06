@@ -8,6 +8,7 @@
     BackendCfg make-backendcfg backendcfg-site-title backendcfg-like-step
     backendcfg-default-sort backendcfg-feed-limit backendcfg-caption-prefix
     backendcfg-rate-limit-cap backendcfg-require-auth backendcfg-ssr-banner
+    backendcfg-ml-rank-mode
     UserRoute make-userroute userroute-method userroute-path userroute-is-html userroute-body
     UserFn make-userfn userfn-name userfn-params userfn-body
     BackendProg make-backendprog backendprog-cfg backendprog-fns backendprog-routes
@@ -28,7 +29,8 @@
     (caption-prefix str)
     (rate-limit-cap i64)
     (require-auth bool)
-    (ssr-banner str))
+    (ssr-banner str)
+    (ml-rank-mode str))
 
   ;; User-defined custom HTTP route declared via (route METHOD PATH EXPR) or (html-route PATH EXPR).
   (struct UserRoute
@@ -68,7 +70,7 @@
 
   ;; Default AlienPic playground configuration matching the starter backend_default.aln.
   (def default-backend-cfg () -> BackendCfg
-    (make-backendcfg "AlienPic Full-Stack Wasm" 1 "newest" 24 "" 120 nil "Served by AlienWeb + AlienDB in Wasm"))
+    (make-backendcfg "AlienPic Full-Stack Wasm" 1 "newest" 24 "" 120 nil "Served by AlienWeb + AlienDB in Wasm" "off"))
 
   ;; Convert a symbol or string AST atom into its printable string name, or "".
   (def- atom-name ((x any)) -> str
@@ -87,60 +89,72 @@
   (def- valid-sort-p ((s str)) -> bool
     (or (equal s "newest") (equal s "top-likes") (equal s "oldest")))
 
+  ;; Validate ML online ranking mode, accepting off, engagement, or virality.
+  (def- valid-ml-rank-p ((s str)) -> bool
+    (or (equal s "off") (equal s "engagement") (equal s "virality")))
+
   ;; Apply one (config :key val) directive to cfg with strict bounds and type validation.
   (def- apply-config-form ((cfg BackendCfg) (k any) (v any)) -> (res/Result BackendCfg str)
-    (let ((key (strip-colon (atom-name k))))
+    (let ((key (strip-colon (atom-name k)))
+          (mlm (backendcfg-ml-rank-mode cfg)))
       (cond
         ((equal key "site-title")
          (if (and (stringp v) (fx<= (len v) 120))
            (res/Ok (make-backendcfg v (backendcfg-like-step cfg) (backendcfg-default-sort cfg)
                      (backendcfg-feed-limit cfg) (backendcfg-caption-prefix cfg)
-                     (backendcfg-rate-limit-cap cfg) (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg)))
+                     (backendcfg-rate-limit-cap cfg) (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg) mlm))
            (res/Err "config :site-title expects string <= 120 chars")))
         ((equal key "like-step")
          (if (and (fixnump v) (fx>= v 1) (fx<= v 1000))
            (res/Ok (make-backendcfg (backendcfg-site-title cfg) v (backendcfg-default-sort cfg)
                      (backendcfg-feed-limit cfg) (backendcfg-caption-prefix cfg)
-                     (backendcfg-rate-limit-cap cfg) (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg)))
+                     (backendcfg-rate-limit-cap cfg) (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg) mlm))
            (res/Err "config :like-step expects integer in 1..1000")))
         ((equal key "default-sort")
          (if (and (stringp v) (valid-sort-p v))
            (res/Ok (make-backendcfg (backendcfg-site-title cfg) (backendcfg-like-step cfg) v
                      (backendcfg-feed-limit cfg) (backendcfg-caption-prefix cfg)
-                     (backendcfg-rate-limit-cap cfg) (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg)))
+                     (backendcfg-rate-limit-cap cfg) (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg) mlm))
            (res/Err "config :default-sort expects \"newest\", \"top-likes\", or \"oldest\"")))
         ((equal key "feed-limit")
          (if (and (fixnump v) (fx>= v 1) (fx<= v 100))
            (res/Ok (make-backendcfg (backendcfg-site-title cfg) (backendcfg-like-step cfg)
                      (backendcfg-default-sort cfg) v (backendcfg-caption-prefix cfg)
-                     (backendcfg-rate-limit-cap cfg) (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg)))
+                     (backendcfg-rate-limit-cap cfg) (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg) mlm))
            (res/Err "config :feed-limit expects integer in 1..100")))
         ((equal key "caption-prefix")
          (if (and (stringp v) (fx<= (len v) 64))
            (res/Ok (make-backendcfg (backendcfg-site-title cfg) (backendcfg-like-step cfg)
                      (backendcfg-default-sort cfg) (backendcfg-feed-limit cfg) v
-                     (backendcfg-rate-limit-cap cfg) (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg)))
+                     (backendcfg-rate-limit-cap cfg) (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg) mlm))
            (res/Err "config :caption-prefix expects string <= 64 chars")))
         ((equal key "rate-limit-cap")
          (if (and (fixnump v) (fx>= v 1) (fx<= v 10000))
            (res/Ok (make-backendcfg (backendcfg-site-title cfg) (backendcfg-like-step cfg)
                      (backendcfg-default-sort cfg) (backendcfg-feed-limit cfg)
-                     (backendcfg-caption-prefix cfg) v (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg)))
+                     (backendcfg-caption-prefix cfg) v (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg) mlm))
            (res/Err "config :rate-limit-cap expects integer in 1..10000")))
         ((equal key "require-auth")
          (if (or (eq v t) (null v))
            (res/Ok (make-backendcfg (backendcfg-site-title cfg) (backendcfg-like-step cfg)
                      (backendcfg-default-sort cfg) (backendcfg-feed-limit cfg)
                      (backendcfg-caption-prefix cfg) (backendcfg-rate-limit-cap cfg) (if v t nil)
-                     (backendcfg-ssr-banner cfg)))
+                     (backendcfg-ssr-banner cfg) mlm))
            (res/Err "config :require-auth expects t or nil")))
         ((equal key "ssr-banner")
          (if (and (stringp v) (fx<= (len v) 160))
            (res/Ok (make-backendcfg (backendcfg-site-title cfg) (backendcfg-like-step cfg)
                      (backendcfg-default-sort cfg) (backendcfg-feed-limit cfg)
                      (backendcfg-caption-prefix cfg) (backendcfg-rate-limit-cap cfg)
-                     (backendcfg-require-auth cfg) v))
+                     (backendcfg-require-auth cfg) v mlm))
            (res/Err "config :ssr-banner expects string <= 160 chars")))
+        ((equal key "ml-rank-mode")
+         (if (and (stringp v) (valid-ml-rank-p v))
+           (res/Ok (make-backendcfg (backendcfg-site-title cfg) (backendcfg-like-step cfg)
+                     (backendcfg-default-sort cfg) (backendcfg-feed-limit cfg)
+                     (backendcfg-caption-prefix cfg) (backendcfg-rate-limit-cap cfg)
+                     (backendcfg-require-auth cfg) (backendcfg-ssr-banner cfg) v))
+           (res/Err "config :ml-rank-mode expects \"off\", \"engagement\", or \"virality\"")))
         (t (res/Err (cat "unknown config key: :" key))))))
 
   ;; Extract a list of parameter symbol names from a (def name (a b ...) body) form.
