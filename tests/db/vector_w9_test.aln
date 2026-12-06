@@ -1,6 +1,6 @@
 ;;; tests/db/vector_w9_test.aln -- Wave 9 Track 2 vector tests:
 ;;;   1. Selectivity-aware filtered HNSW planner & Recall@10 at 1%, 5%, 20%, 50% + tombstones + skewed fallback
-;;;   2. vector_sql.aln filtered WHERE + ORDER BY <-> LIMIT k (narrow, medium, and broad filters)
+;;;   2. AlienQL filtered k-NN (exp.db.aql aql-vec-knn-where: narrow, medium, and broad predicates)
 ;;;   3. Pure CompactVecIndex: SQ2, SQ8, and BQ1 across ALL 3 metrics (L2, Cosine, Inner Product)
 ;;;   4. Fail-closed compact-build validation (mismatched ids length, dim mismatch) + AV1M v1 codec &
 ;;;      corrupted header with recomputed valid CRC32C
@@ -12,7 +12,7 @@
 (import exp.db.types :as dbt)
 (import exp.db.store :as st)
 (import exp.db.vector :as vec)
-(import exp.db.vector_sql :as vsql)
+(import exp.db.aql :as aq)
 (import exp.db.vector_1m :as v1m)
 (import exp.db.vector_1m_io :as v1mio)
 
@@ -164,45 +164,56 @@
          (_ (assert-true (not (in-pairs 0 res-del50)) "tombstoned slot 0 excluded in regime 3")))
     0))
 
-;; Insert n rows into table tid with (pk=i, cat=i mod 50, emb=data[i]).
-(def- insert-sql-rows ((snap st/DbSnap) (tid i64) (data (vec f32-vec)) (i i64)) -> st/DbSnap
-  (if (fx>= i (len data)) snap
-    (let* ((row (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt (fxmod i 50))
-                                    (dbt/DbBytes (bytes-from-tvec (vec-ref data i) 0 (f32-vec-len (vec-ref data i)))))))
+;; Insert n rows into table tid with (pk=i, cat=i mod 50).
+(def- insert-rows ((snap st/DbSnap) (tid i64) (n i64) (i i64)) -> st/DbSnap
+  (if (fx>= i n) snap
+    (let* ((row (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt (fxmod i 50)))))
            (next (match (st/db-snap-put snap tid row) ((res/Ok s) s) ((res/Err _e) snap))))
-      (insert-sql-rows next tid data (fx+ i 1)))))
+      (insert-rows next tid n (fx+ i 1)))))
 
-;; Test 3: vector_sql.aln WHERE + ORDER BY <-> LIMIT k (2%, 10%, and 50% broad filter).
-(def- test-vector-sql-filtered () -> i64 !io
+;; Ids 0..n-1 as the HNSW slot -> pk map.
+(def- iota ((n i64)) -> i64-vec
+  (i64-vec-from-list (iota-loop (fx- n 1) nil)))
+
+;; Accumulator loop behind iota.
+(def- iota-loop ((i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (iota-loop (fx- i 1) (cons i acc))))
+
+;; Test 3: AlienQL filtered k-NN (aql-vec-knn-where) at 2%, 10%, and 50% predicate selectivity.
+(def- test-vector-aql-filtered () -> i64 !io
   (let* ((n 400)
          (dim 8)
          (dp (gen-vecs n dim 123 nil))
          (data (apply vec (car dp)))
          (sch (dbt/make-tableschema 1 "docs" 1 "id"
-                (list (dbt/make-coldef "id" 'i64 nil "")
-                      (dbt/make-coldef "cat" 'i64 nil "")
-                      (dbt/make-coldef "emb" 'bytes t ""))
+                (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "cat" 'i64 nil ""))
                 nil 'none))
          (s0 (match (st/db-create-table (st/db-empty-snap "vec-w9") sch)
                ((res/Ok s) s) ((res/Err _e) (st/db-empty-snap "vec-w9"))))
-         (s1 (insert-sql-rows s0 1 data 0))
-         (b (match (vsql/vec-sql-create-index s1 "CREATE INDEX idx_emb ON docs USING hnsw (emb vector_l2_ops) WITH (m = 16, ef_construction = 64, ef_search = 24)")
-              ((res/Ok x) x) ((res/Err e) (error e))))
+         (s1 (insert-rows s0 1 n 0))
+         (ix (vec/hnsw-build-batch (vec/VecDistL2) dim 16 64 data))
+         (ids (iota n))
          (qv (vec-ref data 0))
-         (qlit (vsql/vec-sql-format-vector qv))
-         (sql1 (cat "SELECT id, cat FROM docs WHERE cat = 0 ORDER BY emb <-> '" qlit "' LIMIT 5"))
-         (r1 (match (vsql/vec-sql-query s1 (list b) sql1) ((res/Ok xs) xs) ((res/Err e) (error e))))
-         (_ (assert-true (fx= (length r1) 5) "SQL 2% filtered returns 5 rows"))
-         (_ (assert-true (fx= (vsql/vecresult-pk (car r1)) 0) "SQL 2% filtered top-1 is pk 0"))
-         (sql2 (cat "SELECT id FROM docs WHERE cat < 5 ORDER BY emb <-> '" qlit "' LIMIT 5"))
-         (r2 (match (vsql/vec-sql-query s1 (list b) sql2) ((res/Ok xs) xs) ((res/Err e) (error e))))
-         (_ (assert-true (fx= (length r2) 5) "SQL 10% filtered returns 5 rows"))
-         (_ (assert-true (fx= (vsql/vecresult-pk (car r2)) 0) "SQL 10% filtered top-1 is pk 0"))
-         (sql3 (cat "SELECT id FROM docs WHERE cat < 25 ORDER BY emb <-> '" qlit "' LIMIT 5"))
-         (r3 (match (vsql/vec-sql-query s1 (list b) sql3) ((res/Ok xs) xs) ((res/Err e) (error e))))
-         (_ (assert-true (fx= (length r3) 5) "SQL 50% broad filtered returns 5 rows"))
-         (_ (assert-true (fx= (vsql/vecresult-pk (car r3)) 0) "SQL 50% broad filtered top-1 is pk 0")))
+         (r1 (aq/aql-vec-knn-where s1 1 ix ids qv 5 24 (aq/AqlEq 1 (dbt/DbInt 0))))
+         (_ (assert-true (fx= (length r1) 5) "AQL 2% filtered returns 5 rows"))
+         (_ (assert-true (fx= (car (car r1)) 0) "AQL 2% filtered top-1 is pk 0"))
+         (_ (assert-true (all-cat-lt s1 r1 1) "AQL 2% filtered rows satisfy the predicate"))
+         (r2 (aq/aql-vec-knn-where s1 1 ix ids qv 5 24 (aq/AqlLt 1 (dbt/DbInt 5))))
+         (_ (assert-true (fx= (length r2) 5) "AQL 10% filtered returns 5 rows"))
+         (_ (assert-true (fx= (car (car r2)) 0) "AQL 10% filtered top-1 is pk 0"))
+         (_ (assert-true (all-cat-lt s1 r2 5) "AQL 10% filtered rows satisfy the predicate"))
+         (r3 (aq/aql-vec-knn-where s1 1 ix ids qv 5 24 (aq/AqlLt 1 (dbt/DbInt 25))))
+         (_ (assert-true (fx= (length r3) 5) "AQL 50% broad filtered returns 5 rows"))
+         (_ (assert-true (fx= (car (car r3)) 0) "AQL 50% broad filtered top-1 is pk 0"))
+         (_ (assert-true (all-cat-lt s1 r3 25) "AQL 50% broad filtered rows satisfy the predicate")))
     0))
+
+;; True when every hit's row has cat < lim.
+(def- all-cat-lt ((snap st/DbSnap) (xs (list (pair i64 f64))) (lim i64)) -> bool
+  (or (null xs)
+      (and (let ((r (aq/aql-pk snap 1 (car (car xs)))))
+             (and (not (null r)) (match (at r 1) ((dbt/DbInt c) (fx< c lim)) (_ nil))))
+           (all-cat-lt snap (cdr xs) lim))))
 
 ;; Reseal an AV1M body (without CRC trailer) with a recomputed valid CRC32C trailer.
 (def- reseal-av1m ((body str)) -> str
@@ -463,7 +474,7 @@
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((_ (test-filter-planner))
          (_ (test-filtered-hnsw-selectivities))
-         (_ (test-vector-sql-filtered))
+         (_ (test-vector-aql-filtered))
          (_ (test-compact-pure-metrics-and-codec))
          (_ (test-compact-large-nlist))
          (_ (test-compact-disk-and-mmap-rerank))
