@@ -10,6 +10,7 @@
 
   (import result :as res)
   (import exp.sql :as sql)
+  (import exp.sql_lex :as sl)
   (import exp.db.types :as dbt)
   (import exp.db.store :as st)
   (import exp.db.sql_render :as sr)
@@ -547,15 +548,176 @@
       (img-map-loop (cdr rows) pk-pos
                     (match (raw-pk (car rows) pk-pos) ((res/Ok pk) (put acc pk (car rows))) ((res/Err _) acc)))))
 
-  ;; Per-table reconciliation inputs: the table, its key position and columns, the stored rows before the statement,
-  ;; and, when the table holds a mistyped stored value (read-back), every stored row's projected image by key.
+  ;; True when token tk is the bare word w (an unquoted identifier or keyword, which the lexer lowercases).
+  (def- word-p ((tk sl/Tok) (w str)) -> bool
+    (and (fx= (sl/tok-kind tk) 1) (equal (sl/tok-text tk) w)))
+
+  ;; True when token tk is the operator op.
+  (def- op-p ((tk sl/Tok) (op str)) -> bool
+    (and (fx= (sl/tok-kind tk) 6) (equal (sl/tok-text tk) op)))
+
+  ;; True when token tk can name a table or column: a quoted identifier or an unquoted non-reserved word.
+  (def- ident-tok-p ((tk sl/Tok)) -> bool
+    (or (fx= (sl/tok-kind tk) 2) (and (fx= (sl/tok-kind tk) 1) (not (sl/reserved-p (sl/tok-text tk))))))
+
+  ;; Index of the first token at or after i outside parentheses that ends a clause: ";" or the end token, and also ","
+  ;; or WHERE inside a SET list (in-set); -1 on an unbalanced ")".
+  (def- clause-end ((ts (vec sl/Tok)) (i i64) (depth i64) (in-set bool)) -> i64
+    (let ((tk (at ts i)))
+      (cond
+        ((fx= (sl/tok-kind tk) 8) i)
+        ((op-p tk "(") (clause-end ts (fx+ i 1) (fx+ depth 1) in-set))
+        ((op-p tk ")") (if (fx= depth 0) -1 (clause-end ts (fx+ i 1) (fx- depth 1) in-set)))
+        ((and (fx= depth 0) (or (op-p tk ";") (and in-set (or (op-p tk ",") (word-p tk "where"))))) i)
+        (t (clause-end ts (fx+ i 1) depth in-set)))))
+
+  ;; Lowercase names assigned by the SET list starting at token i ("name = expr" items) and the index of the token
+  ;; ending the list (WHERE, ";" or the end), or nil when an item has another shape.
+  (def- set-names ((ts (vec sl/Tok)) (i i64) (acc (list str))) -> (? (pair (list str) i64))
+    (let ((tk (at ts i)))
+      (if (and (ident-tok-p tk) (op-p (at ts (fx+ i 1)) "="))
+        (let ((j (clause-end ts (fx+ i 2) 0 t))
+              (acc2 (cons (string-downcase (sl/tok-text tk)) acc)))
+          (cond
+            ((fx< j 0) nil)
+            ((op-p (at ts j) ",") (set-names ts (fx+ j 1) acc2))
+            (t (cons (reverse acc2) j))))
+        nil)))
+
+  ;; True when only ";" tokens remain from token i to the end token (one statement, optionally terminated).
+  (def- only-semis-p ((ts (vec sl/Tok)) (i i64)) -> bool
+    (let ((tk (at ts i)))
+      (cond ((fx= (sl/tok-kind tk) 8) t) ((op-p tk ";") (only-semis-p ts (fx+ i 1))) (t nil))))
+
+  ;; Source spelling of token tk, quotes included.
+  (def- tok-src ((sql str) (tk sl/Tok)) -> str
+    (sub sql (sl/tok-pos tk) (sl/tok-end tk)))
+
+  ;; Source text of tokens [i, j) (j > i) with every parameter written ?N, its number in the whole statement (the
+  ;; lexer numbers bare ? already), so the text keeps its bindings inside another statement; pos is the next byte.
+  (def- span-renumbered ((sql str) (ts (vec sl/Tok)) (i i64) (j i64) (pos i64) (acc (list str))) -> str
+    (if (fx>= i j)
+      (bytes-concat (reverse (cons (sub sql pos (sl/tok-end (at ts (fx- j 1)))) acc)))
+      (let ((tk (at ts i)))
+        (if (fx= (sl/tok-kind tk) 7)
+          (span-renumbered sql ts (fx+ i 1) j (sl/tok-end tk)
+                           (cons (cat "?" (str (sl/tok-num tk))) (cons (sub sql pos (sl/tok-pos tk)) acc)))
+          (span-renumbered sql ts (fx+ i 1) j pos acc)))))
+
+  ;; The one UPDATE a statement holds (exp.sql grammar: UPDATE t [AS a] SET c = e, ... [WHERE e], then only ";"):
+  ;; its target table and assigned columns (lowercase) and the " FROM ... [WHERE ...]" text of a SELECT over the rows
+  ;; it matches, so reconciliation can tell an assigned column from an untouched one that reads back the same.
+  (struct UpdShape
+    (table str)
+    (sets (list str))
+    (from-where str))
+
+  ;; Tokens of sql from the exp.sql lexer, or Err when it does not lex (catch-return is the whole body, as in exp.sql).
+  (def- lex-safe ((sql str)) -> (res/Result (vec sl/Tok) str)
+    (catch-return (res/Ok (sl/lex sql))))
+
+  ;; UpdShape of sql, or nil for anything but one plain UPDATE (another statement, a script, text that does not lex).
+  (def- update-shape ((sql str)) -> (? UpdShape)
+    (match (lex-safe sql)
+      ((res/Err _) nil)
+      ((res/Ok ts)
+       (if (or (fx< (len ts) 6) (not (word-p (at ts 0) "update")) (not (ident-tok-p (at ts 1))))
+         nil
+         (let* ((aliased (word-p (at ts 2) "as"))
+                (si (if aliased 4 2)))
+           (if (or (and aliased (not (ident-tok-p (at ts 3)))) (not (word-p (at ts si) "set")))
+             nil
+             (update-shape-tail sql ts aliased (set-names ts (fx+ si 1) nil))))))))
+
+  ;; The rest of update-shape after the SET list sn (names . index of its end): an optional WHERE that runs to the
+  ;; statement end, after which only ";" may follow.
+  (def- update-shape-tail ((sql str) (ts (vec sl/Tok)) (aliased bool) (sn (? (pair (list str) i64)))) -> (? UpdShape)
+    (if (null sn)
+      nil
+      (let* ((j (cdr sn))
+             (has-where (word-p (at ts j) "where"))
+             (k (if has-where (clause-end ts (fx+ j 1) 0 nil) j))
+             (tq (tok-src sql (at ts 1)))
+             (from (if aliased (cat " FROM " tq " AS " (tok-src sql (at ts 3))) (cat " FROM " tq)))
+             (tname (string-downcase (sl/tok-text (at ts 1)))))
+        (cond
+          ((or (fx< k 0) (and has-where (fx<= k (fx+ j 1))) (not (only-semis-p ts k))) nil)
+          (has-where
+           (make-updshape tname (car sn)
+                          (cat from " WHERE " (span-renumbered sql ts (fx+ j 1) k (sl/tok-pos (at ts (fx+ j 1))) nil))))
+          (t (make-updshape tname (car sn) from))))))
+
+  ;; Key set of single-column probe rows, or nil when a key is not a 61-bit integer.
+  (def- pk-set ((rows (list (vec sql/SqlValue))) (acc (map i64 bool))) -> (? (map i64 bool))
+    (if (null rows)
+      acc
+      (match (raw-pk (car rows) 0)
+        ((res/Err _) nil)
+        ((res/Ok pk) (pk-set (cdr rows) (put acc pk t))))))
+
+  ;; Keys of the rows an UPDATE matched: probe (its target's key column over the same FROM and WHERE) runs on the
+  ;; pre-statement projection with the statement's parameters. nil when the probe fails or its row count differs
+  ;; from the UPDATE's own change count, so a doubtful probe never repairs anything.
+  (def- matched-pks ((sdb-pre sql/SqlDb) (probe str) (params (vec sql/SqlValue)) (changes i64)) -> (? (map i64 bool))
+    (match (sql/sql-exec-params sdb-pre probe params)
+      ((res/Err _) nil)
+      ((res/Ok run)
+       (let ((rl (sql/sqlrun-results run)))
+         (if (null rl)
+           nil
+           (let* ((rows (sql/sqlresult-rows (car rl)))
+                  (m (pk-set rows (map))))
+             (if (and (not (null m)) (fx= (length rows) changes) (fx= (len m) changes)) m nil)))))))
+
+  ;; The statement being reconciled: its text, bound parameters and change count (an UPDATE's matched rows).
+  (struct StmtInfo
+    (sql str)
+    (params (vec sql/SqlValue))
+    (changes i64))
+
+  ;; True when s is an element of xs.
+  (def- str-in-p ((s str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal s (car xs)) t) (t (str-in-p s (cdr xs)))))
+
+  ;; True when n is an element of xs.
+  (def- i64-in-p ((n i64) (xs (list i64))) -> bool
+    (cond ((null xs) nil) ((fx= n (car xs)) t) (t (i64-in-p n (cdr xs)))))
+
+  ;; Positions of the columns of cols named in names (lowercase), counting from i.
+  (def- col-positions ((cols (list dbt/ColDef)) (names (list str)) (i i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((null cols) (reverse acc))
+      ((str-in-p (string-downcase (dbt/coldef-name (car cols))) names)
+       (col-positions (cdr cols) names (fx+ i 1) (cons i acc)))
+      (t (col-positions (cdr cols) names (fx+ i 1) acc))))
+
+  ;; For a table holding mistyped stored values (tname, key column pk-col): when the statement is one UPDATE of it,
+  ;; the positions of its assigned columns and the keys of the rows it matched, whose assigned cells then take their
+  ;; SQL value even when it reads back like the stored one (DbInt 42 in a str column set to '42' becomes DbText "42").
+  (def- update-repair ((sdb-pre sql/SqlDb) (si StmtInfo) (tname str) (pk-col str) (cols (list dbt/ColDef)))
+      -> (? (pair (list i64) (map i64 bool)))
+    (let ((shape (update-shape (stmtinfo-sql si))))
+      (if (or (null shape) (not (equal (updshape-table shape) (string-downcase tname))))
+        nil
+        (match (sr/sql-quote-ident pk-col)
+          ((res/Err _) nil)
+          ((res/Ok pkq)
+           (let ((m (matched-pks sdb-pre (cat "SELECT " pkq (updshape-from-where shape)) (stmtinfo-params si)
+                                 (stmtinfo-changes si))))
+             (if (null m) nil (cons (col-positions cols (updshape-sets shape) 0 nil) m))))))))
+
+  ;; Per-table reconciliation inputs: the table, its key position and columns, the stored rows before the statement;
+  ;; when the table holds a mistyped stored value (read-back), every stored row's projected image by key, and when the
+  ;; statement is one UPDATE of it, its assigned column positions and the keys of the rows it matched.
   (struct SyncCtx
     (tid i64)
     (pk-pos i64)
     (cols (list dbt/ColDef))
     (old-rows (map i64 dbt/DbRow))
     (read-back bool)
-    (pre (map i64 (vec sql/SqlValue))))
+    (pre (map i64 (vec sql/SqlValue)))
+    (assigned (list i64))
+    (matched (map i64 bool)))
 
   ;; True when column i of a SQL-written row still holds the projected image of stored row old (empty when the key is
   ;; new): typed-img-eq-p for a well-typed table, the exact image read back from the projection otherwise.
@@ -577,42 +739,56 @@
       (t nil)))
 
   ;; Native values of one inserted or changed SQL-written row: a column still holding its pre-statement image keeps
-  ;; the stored value (a bool, or a pre-existing value of another type, is never rewritten), a changed one is
-  ;; converted and coerced to the column type, failing closed.
+  ;; the stored value (a bool, or a pre-existing value of another type, is never rewritten) unless the statement
+  ;; assigned it (position in asg); a changed or assigned one is converted and coerced to its column type, failing
+  ;; closed.
   (def- merge-row-loop ((cols (list dbt/ColDef)) (svs (vec sql/SqlValue)) (old (vec dbt/DbVal))
-                        (pre (vec sql/SqlValue)) (read-back bool) (i i64) (acc (list dbt/DbVal)))
+                        (pre (vec sql/SqlValue)) (read-back bool) (asg (list i64)) (i i64) (acc (list dbt/DbVal)))
       -> (res/Result (vec dbt/DbVal) dbt/DbErr)
     (cond
       ((and (null cols) (fx= i (len svs))) (res/Ok (apply vec (reverse acc))))
       ((or (null cols) (fx>= i (len svs)))
        (res/Err (dbt/DbErrConstraint "SQL write row arity does not match table schema")))
-      ((col-unchanged-p (at svs i) old pre read-back i)
-       (merge-row-loop (cdr cols) svs old pre read-back (fx+ i 1) (cons (at old i) acc)))
+      ((and (not (i64-in-p i asg)) (col-unchanged-p (at svs i) old pre read-back i))
+       (merge-row-loop (cdr cols) svs old pre read-back asg (fx+ i 1) (cons (at old i) acc)))
       (t
        (match (sqlval->dbval (at svs i))
          ((res/Err e) (res/Err e))
          ((res/Ok v)
           (match (coerce-col-val (car cols) v)
             ((res/Err e) (res/Err e))
-            ((res/Ok cv) (merge-row-loop (cdr cols) svs old pre read-back (fx+ i 1) (cons cv acc)))))))))
+            ((res/Ok cv) (merge-row-loop (cdr cols) svs old pre read-back asg (fx+ i 1) (cons cv acc)))))))))
 
-  ;; Stages the put for one SQL-written row with key pk unless it is a stored row the statement left untouched; an
-  ;; inserted or changed row must pass every column CHECK first.
+  ;; True when value vectors a and b have equal lengths and dbval-eq elements from index i on.
+  (def- vals-eq-p ((a (vec dbt/DbVal)) (b (vec dbt/DbVal)) (i i64)) -> bool
+    (cond
+      ((not (fx= (len a) (len b))) nil)
+      ((fx>= i (len a)) t)
+      ((dbt/dbval-eq (at a i) (at b i)) (vals-eq-p a b (fx+ i 1)))
+      (t nil)))
+
+  ;; Stages the put for one SQL-written row with key pk unless it is a stored row the statement left untouched (a row
+  ;; an UPDATE matched counts as untouched when merging its assigned columns changes no stored value); an inserted
+  ;; or changed row must pass every column CHECK first.
   (def- sync-row ((tx st/DbTxn) (ctx SyncCtx) (svs (vec sql/SqlValue)) (pk i64)) -> (res/Result st/DbTxn dbt/DbErr)
     (let* ((cols (syncctx-cols ctx))
            (rb (syncctx-read-back ctx))
            (old-row (get (syncctx-old-rows ctx) pk))
            (old (if (null old-row) (vec) (dbt/dbrow-vals old-row)))
            (img (if rb (get (syncctx-pre ctx) pk) nil))
-           (pre (if (null img) (vec) img)))
-      (if (and (not (null old-row)) (row-untouched-p cols svs old pre rb 0))
+           (pre (if (null img) (vec) img))
+           (matched (and (not (null old-row)) (has (syncctx-matched ctx) pk)))
+           (asg (if matched (syncctx-assigned ctx) nil)))
+      (if (and (not (null old-row)) (not matched) (row-untouched-p cols svs old pre rb 0))
         (res/Ok tx)
-        (match (merge-row-loop cols svs old pre rb 0 nil)
+        (match (merge-row-loop cols svs old pre rb asg 0 nil)
           ((res/Err e) (res/Err e))
           ((res/Ok vs)
-           (match (check-row-loop cols cols vs)
-             ((res/Err e) (res/Err e))
-             ((res/Ok _) (st/db-txn-put tx (syncctx-tid ctx) (dbt/make-dbrow pk vs)))))))))
+           (if (and matched (vals-eq-p vs old 0))
+             (res/Ok tx)
+             (match (check-row-loop cols cols vs)
+               ((res/Err e) (res/Err e))
+               ((res/Ok _) (st/db-txn-put tx (syncctx-tid ctx) (dbt/make-dbrow pk vs))))))))))
 
   ;; Stage puts ONLY for inserted or modified rows (an untouched row, whose bools and pre-existing values exp.sql
   ;; reads back in another type, is never rewritten to the WAL), recording every key the statement left in the table.
@@ -639,9 +815,11 @@
             ((res/Err e) (res/Err e))
             ((res/Ok tx2) (sync-table-dels tx2 tid (cdr old-pks) seen)))))))
 
-  ;; Reconcile one table's rows after the statement (sdb) back into pure DbTxn staging ops; sdb-pre, the projection
-  ;; before the statement, is read back only when the table holds a mistyped stored value.
-  (def- sync-one-table ((tx st/DbTxn) (sdb-pre sql/SqlDb) (sdb sql/SqlDb) (tid i64)) -> (res/Result st/DbTxn dbt/DbErr)
+  ;; Reconcile one table's rows after the statement si (sdb) back into pure DbTxn staging ops; sdb-pre, the projection
+  ;; before the statement, is read back (and probed for an UPDATE's matched rows) only when the table holds a
+  ;; mistyped stored value.
+  (def- sync-one-table ((tx st/DbTxn) (sdb-pre sql/SqlDb) (sdb sql/SqlDb) (si StmtInfo) (tid i64))
+      -> (res/Result st/DbTxn dbt/DbErr)
     (match (st/db-table-by-id (st/dbtxn-staging-snap tx) tid)
       ((res/Err e) (res/Err e))
       ((res/Ok td)
@@ -662,36 +840,42 @@
                  (match (select-raw sdb tq)
                    ((res/Err e) (res/Err e))
                    ((res/Ok rows)
-                    (let ((ctx (make-syncctx tid pk-pos cols old-rows read-back (img-map-loop pre-rows pk-pos (map)))))
+                    (let* ((upd (if read-back
+                                  (update-repair sdb-pre si (dbt/tableschema-name sc) (dbt/tableschema-pk-col sc) cols)
+                                  nil))
+                           (ctx (make-syncctx tid pk-pos cols old-rows read-back (img-map-loop pre-rows pk-pos (map))
+                                              (if (null upd) nil (car upd)) (if (null upd) (map) (cdr upd)))))
                       (match (sync-table-puts tx ctx rows (map))
                         ((res/Err e) (res/Err e))
                         ((res/Ok pr) (sync-table-dels (car pr) tid old-pks (cdr pr))))))))))))))))
 
   ;; Reconcile all tables from post-DML SqlDb back into pure DbTxn ops.
-  (def- sync-all-tables ((tx st/DbTxn) (sdb-pre sql/SqlDb) (sdb sql/SqlDb) (tids (list i64)))
+  (def- sync-all-tables ((tx st/DbTxn) (sdb-pre sql/SqlDb) (sdb sql/SqlDb) (si StmtInfo) (tids (list i64)))
       -> (res/Result st/DbTxn dbt/DbErr)
     (if (null tids)
       (res/Ok tx)
-      (match (sync-one-table tx sdb-pre sdb (car tids))
+      (match (sync-one-table tx sdb-pre sdb si (car tids))
         ((res/Err e) (res/Err e))
-        ((res/Ok tx2) (sync-all-tables tx2 sdb-pre sdb (cdr tids))))))
+        ((res/Ok tx2) (sync-all-tables tx2 sdb-pre sdb si (cdr tids))))))
 
   ;; Stage one SQL statement in an existing transaction, preserving prior uncommitted mutations.
   (def db-sql-stage ((tx st/DbTxn) (stmt-sql str) (params (list dbt/DbVal)))
       -> (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr)
     (let* ((snap (st/dbtxn-staging-snap tx))
            (tids (map-keys (st/dbsnap-tables snap)))
-           (sdb0 (sql/sql-open-limits 10000 32)))
+           (sdb0 (sql/sql-open-limits 10000 32))
+           (pvec (apply vec (params-to-sql params nil))))
       (match (project-snap-loop sdb0 snap tids)
         ((res/Err e) (res/Err e))
         ((res/Ok sdb1)
-         (match (sql/sql-exec-params sdb1 stmt-sql (apply vec (params-to-sql params nil)))
+         (match (sql/sql-exec-params sdb1 stmt-sql pvec)
            ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
            ((res/Ok run)
             (let* ((sdb2 (sql/sqlrun-db run))
                    (results (sql/sqlrun-results run))
-                   (last-r (if (null results) nil (car (reverse results)))))
-              (match (sync-all-tables tx sdb1 sdb2 tids)
+                   (last-r (if (null results) nil (car (reverse results))))
+                   (si (make-stmtinfo stmt-sql pvec (if (null last-r) 0 (sql/sqlresult-changes last-r)))))
+              (match (sync-all-tables tx sdb1 sdb2 si tids)
                 ((res/Err e) (res/Err e))
                 ((res/Ok tx2)
                  (if (null last-r)

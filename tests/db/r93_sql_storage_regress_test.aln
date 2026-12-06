@@ -14,6 +14,8 @@
 ;;;     if and raise went unquoted; and CHECK string, f64 and t/nil literals rendered and evaluated differently.
 ;;; (4) Round 97: db-render-ddl emitted a bare CHECK atom without parentheses (CHECK active, CHECK TRUE), which sqlite3
 ;;;     and PostgreSQL reject.
+;;; (5) Round 97: UPDATE mix SET s = '42' on a str column storing DbInt 42 read back like the untouched value, so the
+;;;     mistyped value was never repaired (ops = 0).
 
 (import result :as res)
 (import exp.db.types :as dbt)
@@ -423,6 +425,57 @@
             (chk "bare bool column CHECK rejects false"
                  (constraint-err-p (exec-sql e0 "INSERT INTO bc VALUES (1, false, 0)") "CHECK constraint failed on active"))))))
 
+;; Table mix(pk, s str, n i64 with CHECK (>= n 0)) with table id 20.
+(def- mix-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 20 "mix" 1 "pk"
+    (list (dbt/make-coldef "pk" 'i64 nil "") (dbt/make-coldef "s" 'str nil "") (dbt/make-coldef "n" 'i64 nil "(>= n 0)"))
+    nil 'raft))
+
+;; Engine over mix: row 1 well typed, rows 2 and 3 store DbInt 42 in str column s, row 4 stores text in i64 column n.
+(def- mix-engine () -> st/DbEngine
+  (st/make-dbengine
+    (snap-with (mix-schema) (list (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "a") (dbt/DbInt 1)))
+                                  (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 42) (dbt/DbInt 2)))
+                                  (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbInt 42) (dbt/DbInt 3)))
+                                  (dbt/make-dbrow 4 (vec (dbt/DbInt 4) (dbt/DbText "d") (dbt/DbText "abc")))))
+    nil 0 (map) 1 nil 0))
+
+;; db-sql-exec of q with bind parameters ps.
+(def- exec-params ((eng st/DbEngine) (q str) (ps (list dbt/DbVal)))
+    -> (res/Result (tuple st/DbEngine sc/SqlCompatResult (list st/TxnOp)) dbt/DbErr)
+  (sc/db-sql-exec eng q ps))
+
+;; Section 10: an UPDATE that assigns a mistyped stored column repairs it even when the assigned value reads back like
+;; the stored one, while unmatched rows and unassigned columns keep their stored values.
+(def- test-mistyped-repair () -> bool !io
+  (let* ((e0 (mix-engine))
+         (fix (exec-sql e0 "UPDATE mix SET s = '42' WHERE pk = 2"))
+         (other (exec-sql e0 "UPDATE mix SET n = 9 WHERE pk = 2"))
+         (same (exec-sql e0 "UPDATE mix SET n = n WHERE pk = 1"))
+         (alias (exec-params e0 "UPDATE mix AS m SET s = ?1 WHERE m.pk = $2" (list (dbt/DbText "42") (dbt/DbInt 3))))
+         (bare (exec-params e0 "UPDATE mix SET s = ? WHERE pk = ?" (list (dbt/DbText "42") (dbt/DbInt 2))))
+         (subq (exec-sql e0 "UPDATE mix SET s = substr('420', 1, 2), n = n WHERE pk IN (SELECT pk FROM mix WHERE n = 3);"))
+         (txt (exec-sql e0 "UPDATE mix SET n = n WHERE pk = 4")))
+    (all-ok
+      (list (chk "SET s = '42' repairs the matched row's DbInt 42 to DbText \"42\" (one op)"
+                 (and (fx= (ops-of fix) 1) (row-is-p (engine-or fix e0) 20 2 (vec (dbt/DbInt 2) (dbt/DbText "42") (dbt/DbInt 2)))))
+            (chk "the unmatched row with the same mistyped value is untouched"
+                 (row-is-p (engine-or fix e0) 20 3 (vec (dbt/DbInt 3) (dbt/DbInt 42) (dbt/DbInt 3))))
+            (chk "an UPDATE of another column keeps the matched row's unassigned mistyped value"
+                 (row-is-p (engine-or other e0) 20 2 (vec (dbt/DbInt 2) (dbt/DbInt 42) (dbt/DbInt 9))))
+            (chk "a no-op UPDATE of a well-typed row stages no op" (and (ok-p same) (fx= (ops-of same) 0)))
+            (chk "aliased UPDATE with ?1 and $2 parameters repairs its matched row"
+                 (and (fx= (ops-of alias) 1)
+                      (row-is-p (engine-or alias e0) 20 3 (vec (dbt/DbInt 3) (dbt/DbText "42") (dbt/DbInt 3)))))
+            (chk "bare ? parameters keep their numbering in the matched-row probe"
+                 (row-is-p (engine-or bare e0) 20 2 (vec (dbt/DbInt 2) (dbt/DbText "42") (dbt/DbInt 2))))
+            (chk "a subquery WHERE and a comma inside SET still repair only the matched row"
+                 (and (fx= (ops-of subq) 1)
+                      (row-is-p (engine-or subq e0) 20 3 (vec (dbt/DbInt 3) (dbt/DbText "42") (dbt/DbInt 3)))
+                      (row-is-p (engine-or subq e0) 20 2 (vec (dbt/DbInt 2) (dbt/DbInt 42) (dbt/DbInt 2)))))
+            (chk "assigning a stored text to its own i64 column fails closed like any text write"
+                 (constraint-err-p txt "text in i64 column n"))))))
+
 ;; Runs every section and returns 0 only when all pass.
 (def main () -> i64 !io
   (let* ((t1 (test-reserved-identifiers))
@@ -434,7 +487,8 @@
          (t6 (test-sql-check-nan))
          (t7 (test-sql-check-mixed-order))
          (t8 (test-check-literals))
-         (t9 (test-check-atoms)))
-    (if (and t1 t2 t3 t3b t4 t5 t6 t7 t8 t9)
+         (t9 (test-check-atoms))
+         (t10 (test-mistyped-repair)))
+    (if (and t1 t2 t3 t3b t4 t5 t6 t7 t8 t9 t10)
       (progn (print "[PASS] AlienDB r93 SQL render/write validation regressions ALL PASSED") 0)
       (progn (print "[FAIL] AlienDB r93 regressions had failures") 1))))
