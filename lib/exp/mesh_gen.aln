@@ -36,7 +36,7 @@
   (def mesh-quad ((c f64-vec) (mat i64)) -> mc/Mesh
     (mc/make-mesh (if (fx= (f64-vec-len c) 12) c (f64-vec-make 12 0.0)) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)
                   (i32-vec-from-list (list 0 1 2 0 2 3)) (i32-vec-make 0 0) (i32-vec-make 0 0)
-                  (i32-vec-make 2 (if (fx< mat 0) 0 mat))))
+                  (i32-vec-make 2 (cond ((fx< mat 0) 0) ((fx> mat 2147483647) 2147483647) (t mat)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Icosphere
