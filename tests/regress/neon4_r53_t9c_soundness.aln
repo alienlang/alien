@@ -497,6 +497,44 @@
       (cat fnpre "(def (good (b Sh)) ((x b) d) -> i64 (let (((m (map str (fn (i64) i64))) (put (map) \"a\" (lambda ((q i64)) 0)))) (hmf (put m \"k\" d)))) (def top () -> i64 (good 5 0))")
       (cat fnpre "(def (good (b Sh)) ((x b) d) -> i64 (let (((m (map str (fn (i64) i64))) (put (map) \"a\" (lambda ((q i64)) 0)))) (hf (get-or m \"k\" d)))) (def top () -> i64 (good 5 0))"))))
 
+;; R73 negatives rejected by both tools: Opus R72 MED-1 (parameterized functionp defs/ctors) and LOW-1 (map value-level aliases + statement vec order).
+(def- r73-negs () -> (list str)
+  (let ((mp (cat (pre) "(def hm ((m (map str i64))) -> i64 0) (def (pk a) ((m (map str a)) (v a)) -> i64 0) (struct (Bx a) (v a)) (data (Op a) (Sm (v a)) (Nn)) ")))
+    (list
+      ;; MED-1: parameterized data constructors and generic defs named `functionp` must never fold to nil.
+      (cat (pre) "(data (D a) (functionp (v a)) (Nn)) (def h ((n i64)) -> i64 (ensures (= result 0)) (if (functionp n) 1 0)) (def top () -> i64 (h 3))")
+      (cat (pre) "(def (functionp a) ((v a)) -> bool t) (def h ((n i64)) -> i64 (ensures (= result 0)) (if (functionp n) 1 0)) (def top () -> i64 (h 3))")
+      (cat (pre) "(def- (functionp a) ((v a)) -> bool t) (def h ((n i64)) -> i64 (ensures (= result 0)) (if (functionp n) 1 0)) (def top () -> i64 (h 3))")
+      (cat (pre) "(defun-local (functionp a) ((v a)) -> bool t) (def h ((n i64)) -> i64 (ensures (= result 0)) (if (functionp n) 1 0)) (def top () -> i64 (h 3))")
+      (cat (pre) "(data (D a) (functionp (v a)) (Nn)) (def (g (b Sh)) ((x b) (n i64)) -> i64 (ensures (= result 0)) (if (functionp n) 1 0)) (def top () -> i64 (g 5 3))")
+      ;; LOW-1: value-level inferred-map aliases across joins, containers, structs, ADTs, literal initializers, and statement vec order.
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (m2 (if (null x) m m))) (let (((mb (map str b)) m2)) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (m2 (if (null x) m m))) (progn (pk m2 x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (m2 (if (null x) m (map)))) (progn (pk m2 x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (m2 (or m m))) (progn (pk m2 x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (m2 (cond ((null x) m) (t m)))) (progn (pk m2 x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (m2 (match (Sm 1) ((Sm y) m) (Nn m)))) (progn (pk m2 x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (vv (vec m))) (let (((mb (map str b)) (vec-ref vv 0))) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (ll (list m))) (progn (pk (car ll) x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (vv (vec m))) (progn (pk (vec-get-or vv 0 m) x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (bx (make-Bx m))) (progn (pk (Bx-v bx) x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (o (Sm m))) (progn (match o ((Sm mm) (pk mm x)) (Nn 0)) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let ((m (if (null x) (map) (map)))) (progn (pk m x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let ((m (or nil (map)))) (progn (pk m x) (hm m)))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let ((m (map))) (progn (vec (hm m) (put m \"k\" x)) 0))) (def top () -> i64 (bad 5))")
+      (cat mp "(def (bad (b Sh)) ((x b)) -> i64 (let* ((m (map)) (vv (vec m))) (let (((v2 (vec (map str b))) vv)) (hm m)))) (def top () -> i64 (bad 5))"))))
+
+;; R73 controls accepted by alien-lean: Opus R72 LOW-2 reversed statement vec/list order, generic idm, self-put, and un-folded functionp models.
+(def- r73-lean-poss () -> (list str)
+  (let ((mp (cat (pre) "(def hm ((m (map str i64))) -> i64 0) (def (pk a) ((m (map str a)) (v a)) -> i64 0) (def (idm a) ((m (map str a))) -> (map str a) m) ")))
+    (list
+      (cat mp "(def (good (b Sh)) ((x b)) -> i64 (let ((m (map))) (progn (vec (put m \"k\" x) (hm m)) 0))) (def top () -> i64 (good 5))")
+      (cat mp "(def (good (b Sh)) ((x b)) -> i64 (let ((m (map))) (progn (list (put m \"k\" x) (hm m)) 0))) (def top () -> i64 (good 5))")
+      (cat mp "(def (good (b Sh)) ((x b)) -> i64 (let* ((m (map)) (m2 (idm m))) (progn (pk m2 x) (hm m)))) (def top () -> i64 (good 5))")
+      (cat mp "(def (good (b Sh)) ((x b)) -> i64 (let ((m (map))) (progn (put m \"k\" m) 0))) (def top () -> i64 (good 5))")
+      (cat (pre) "(data (D a) (functionp (v a)) (Nn)) (def h ((n i64)) -> i64 (if (functionp n) 1 0)) (def top () -> i64 (h 3))")
+      (cat (pre) "(def (functionp a) ((v a)) -> bool t) (def h ((n i64)) -> i64 (if (functionp n) 1 0)) (def top () -> i64 (h 3))"))))
+
 ;; Trims trailing LF/CR whitespace from a command's stdout without importing `exp.sh`.
 (def- trim-nl ((s str)) -> str
   (let ((n (len s)))
@@ -531,9 +569,9 @@
   (let* ((mk (sys-exec (list "mktemp" "-d" "-t" "alien-r53-t9c.XXXXXX") ""))
          (dir (if (fx= (car mk) 0) (trim-nl (cadr mk)) "/tmp"))
          (stem (cat dir "/case"))
-         (negs (append (both-negs) (r58-negs) (r60-negs) (r63-negs) (r65-negs) (r67-negs) (r69-negs) (r71-negs)))
+         (negs (append (both-negs) (r58-negs) (r60-negs) (r63-negs) (r65-negs) (r67-negs) (r69-negs) (r71-negs) (r73-negs)))
          (poss (append (both-poss) (r58-poss) (r60-poss) (r63-poss) (r65-poss) (r67-poss) (r69-poss) (r71-poss)))
-         (lposs (append (lean-poss) (r63-lean-poss) (r65-lean-poss) (r67-lean-poss) (r69-lean-poss) (r71-lean-poss)))
+         (lposs (append (lean-poss) (r63-lean-poss) (r65-lean-poss) (r67-lean-poss) (r69-lean-poss) (r71-lean-poss) (r73-lean-poss)))
          (ln (count-tool stem negs t nil 0))
          (vn (count-tool stem negs nil nil 0))
          (lp (count-tool stem poss t t 0))
