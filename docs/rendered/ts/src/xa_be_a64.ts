@@ -1314,6 +1314,11 @@ export function xaBeA64InstWord(ins: unknown, pcVaddr: unknown, lbls: unknown): 
       const sh = xaBeA64ChkU(a3, 31n, "ror-i32");
       return xaBeA64U32((327155712n | (al_wrap((xaBeA64ChkReg31(a2, "rn") << 16n)) | (al_wrap((sh << 10n)) | (al_wrap((a2 << 5n)) | xaBeA64ChkReg31(a1, "rd"))))));
     }
+    case sym("ror-i64"):
+    {
+      const sh = xaBeA64ChkU(a3, 63n, "ror-i64");
+      return xaBeA64U32((2478833664n | (al_wrap((xaBeA64ChkReg31(a2, "rn") << 16n)) | (al_wrap((sh << 10n)) | (al_wrap((a2 << 5n)) | xaBeA64ChkReg31(a1, "rd"))))));
+    }
     case sym("ubfm"):
     {
       return xaBeA64BitmWord(3544186880n, a1, a2, 1n, a3, a4);

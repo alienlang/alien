@@ -317,6 +317,7 @@
            ((equal op "rep-movsq") 55)
            ((equal op "rdtsc") 68)
            ((equal op "ror-ri32") 137)
+           ((equal op "ror-ri64") 183)
            ((equal op "rdgsbase") 177)
            (t (xa-op-id-bad op))))
        (115 (xa-op-id-s op))
@@ -1390,7 +1391,7 @@
         164 165 166 167 168 169 170 171 172 173 174 175 176 178 179 180 181)
        nil)
       ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44
-        56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 138 139 141 143 148 163 177)
+        56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 183 138 139 141 143 148 163 177)
        (fx= (nth 1 ins) reg))
       ((76 140 145)
        (fx= (nth 2 ins) reg))
@@ -1890,7 +1891,7 @@
   (case op
     ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 52 53 54 55 68 75 103 104 105 142 150) nil)
     ((1 22 23 24 25 26 27 28 29 30 37 56 69 77 78 139 163) '(1 2))
-    ((4 10 11 12 13 31 32 33 34 35 36 15 16 18 19 57 58 59 60 61 62 63 64 65 66 67 70 80 84 93 132 137 138 141 177 178)
+    ((4 10 11 12 13 31 32 33 34 35 36 15 16 18 19 57 58 59 60 61 62 63 64 65 66 67 70 80 84 93 132 137 183 138 141 177 178)
      '(1))
     ((2 14 38 135 143) '(1))
     ((3 39 136 144 72 73 74) '(3))
@@ -2104,7 +2105,7 @@
     (let* ((ins (car xs))
            (op (car ins)))
       (case op
-        ((10 11 12 13 31 32 33 34 35 36 4 61 62 63 64 65 66 57 58 67 18 20 70 137 138)
+        ((10 11 12 13 31 32 33 34 35 36 4 61 62 63 64 65 66 57 58 67 18 20 70 137 183 138)
          (if (or (eq (car (cdr ins)) 5) (not (null (vec-ref st 5))))
            (xa-gcd-fwd-gen xs i gen kill evs st)
            (xa-gcd-fwd (cdr xs) (fx+ i 1) gen kill evs st)))
@@ -2564,6 +2565,7 @@
     (135 (xa-cat5 "  mov " (xa-reg32-name (nth 1 ins)) ", dword ptr " (xa-gas-mem (nth 2 ins) (nth 3 ins)) "\n"))
     (136 (xa-cat5 "  mov dword ptr " (xa-gas-mem (nth 1 ins) (nth 2 ins)) ", " (xa-reg32-name (nth 3 ins)) "\n"))
     (137 (xa-cat5 "  ror " (xa-reg32-name (nth 1 ins)) ", " (str (nth 2 ins)) "\n"))
+    (183 (xa-cat5 "  ror " (xa-reg-name (nth 1 ins)) ", " (str (nth 2 ins)) "\n"))
     (138 (xa-cat3 "  bswap " (xa-reg32-name (nth 1 ins)) "\n"))
     (139 (xa-cat5 "  bsr " (xa-reg-name (nth 1 ins)) ", " (xa-reg-name (nth 2 ins)) "\n"))
     (120 (xa-gas-rx-disp "  movsxd " (xa-reg-name (nth 1 ins)) ", dword ptr " (nth 2 ins) (nth 3 ins) 4 (xa-idx-disp ins)))

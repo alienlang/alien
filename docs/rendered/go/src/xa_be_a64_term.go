@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 116 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3071,9 +3071,21 @@ func xaBeA64EmitFusedMulAddsub(m any, ctx any, st any) any {
 	return xaBeA64StoreGpr(dstXloc, rd, __th_2)
 }
 
-// Sequentially lower a block's non-fused instructions, decoding each opcode string once and gating 2-op isel fusions on leading bytes.
+// Per-instruction entry of the block lowering loop: the 3-instruction 64-bit rotate idiom first
+// (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
 // local
 func xaBeA64LowerBlkInstsOp(insts any, i any, n any, bstart any, airFn any, ctx any, st any, ins any, op0 any, c0 any) any {
+	rot := func() any { if ((c0 == 108) && (alLen(op0) > 2) && (alAt(op0, 2) == 115)) { return xaBeA64TryRotate(insts, i, n, airFn, ctx, st) }; return nil }()
+	if (rot == nil) {
+		return xaBeA64LowerBlkInstsFuse(insts, i, n, bstart, airFn, ctx, st, ins, op0, c0)
+	} else {
+		return xaBeA64LowerBlkInsts(insts, alWrap((i + 3)), n, bstart, airFn, ctx, rot)
+	}
+}
+
+// Sequentially lower a block's non-fused instructions, decoding each opcode string once and gating 2-op isel fusions on leading bytes.
+// local
+func xaBeA64LowerBlkInstsFuse(insts any, i any, n any, bstart any, airFn any, ctx any, st any, ins any, op0 any, c0 any) any {
 	if (i >= n) {
 		return st
 	} else if (alWrap((i + 1)) < n) {
@@ -3269,6 +3281,31 @@ func xaBeA64LowerBlkInsts(insts any, i any, n any, bstart any, airFn any, ctx an
 		op0 := xaBeA64OpStr(xaAirInstOp(ins))
 		c0 := func() any { if (alLen(op0) > 0) { return alAt(op0, 0) }; return 0 }()
 		return xaBeA64LowerBlkInstsOp(insts, i, n, bstart, airFn, ctx, st, ins, op0, c0)
+	}
+}
+
+// Lower the 64-bit rotate idiom at index i (`xa-air-rotl-match`, both shift halves used only by the combine) as
+// one `ror xd, xn, #(64-k)` (EXTR) from x's register into the destination's (x16 when spilled). Returns the new
+// state, or nil. Writing d two instructions early is safe: only x and the dead halves end their lives in the window.
+func xaBeA64TryRotate(insts any, i any, n any, airFn any, ctx any, st any) any {
+	m := xaAirRotlMatch(insts, i, n, xaAirFnValtbl(airFn))
+	if ((m == nil) ||
+		(!(alEqual(xaBeA64UseCntGet(alAt(ctx, 8), nth(3, m)), 1))) ||
+		(!(alEqual(xaBeA64UseCntGet(alAt(ctx, 8), nth(4, m)), 1)))) {
+		return nil
+	} else {
+		locMap := alAt(ctx, 2)
+		vmap := alAt(ctx, 3)
+		fr := alAt(ctx, 4)
+		dXloc := xaBeA64VregLoc(nth(2, m), locMap, vmap, fr)
+		dg := xaBeA64OpGprId(dXloc)
+		rd := func() any { if (dg >= 0) { return dg }; return 16 }()
+		xg := xaBeA64OpGprId(xaBeA64VregLoc(alHead(m), locMap, vmap, fr))
+		rn := func() any { if (xg >= 0) { return xg }; return rd }()
+		st1 := func() any { if (xg >= 0) { return st }; return xaBeA64LoadOpGpr([]any{alSym("var"), alHead(m)}, rd, locMap, vmap, fr, nil, alAt(ctx, 1), st) }()
+		__th_1 := st1
+		__th_2 := xaBeA64Emit([]any{alSym("ror-i64"), rd, rn, alWrap((64 - nth(1, m)))}, __th_1)
+		return xaBeA64StoreGpr(dXloc, rd, __th_2)
 	}
 }
 
@@ -3658,6 +3695,16 @@ func xaBeA64ChkOneInst(ins any, idx any, errs any) any {
 				return errs
 			} else {
 				return alCons(alCat("invalid ror-i32 operand at #", alStr(idx)), errs)
+			}
+		case alSym("ror-i64"):
+			if (alTruthy(xaBeA64ChkReg31P(nth(1, ins))) &&
+				alTruthy(xaBeA64ChkReg31P(nth(2, ins))) &&
+				alTruthy(xaBeA64ChkFxP(nth(3, ins))) &&
+				(nth(3, ins) >= 0) &&
+				(nth(3, ins) <= 63)) {
+				return errs
+			} else {
+				return alCons(alCat("invalid ror-i64 operand at #", alStr(idx)), errs)
 			}
 		case alSym("and-bm"), alSym("orr-bm"), alSym("eor-bm"), alSym("and-bm0"), alSym("orr-bm0"), alSym("eor-bm0"), alSym("ubfm"), alSym("sbfm"):
 			if (alTruthy(xaBeA64ChkReg31P(nth(1, ins))) &&

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 106 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1571,7 +1571,8 @@ pub fn xa_be_x64_and_test_info(prev_ins: Val, last_ins: Val, use_cnt_m: Val, loc
     }
 }
 
-/// Returns 0 (not fusible), 1 (1-insn cmp/fcmp/ovf+br), or 2 (2-insn l.and + l.eq/ne 0 + br)
+/// Returns 0 (not fusible), 1 (1-insn cmp/fcmp/ovf+br), 2 (2-insn l.and + l.eq/ne 0 + br) or 3 (2-insn inline TC-window
+/// probe `call.rt rt_w1d_vec_writable|rt_w1d_in_nursery` + l.eq/ne 0 + br, `xa-be-x64-wr-test-info`).
 /// When from-bjoin-p is true, tbref/fbref came from a bool-join block J (not exclusively this block),
 /// so edge-arg substitution is disallowed and uc == 1 is required strictly.
 pub fn xa_be_x64_fusible_br_kind(insts: Val, ni: Val, term: Val, use_cnt_m: Val, air_fn: Val, ctx: Val, from_bjoin_p: Val) -> Val {
@@ -1613,7 +1614,15 @@ pub fn xa_be_x64_fusible_br_kind(insts: Val, ni: Val, term: Val, use_cnt_m: Val,
                 let lop0 = xa_air_inst_op(last_ins);
                 let lop = (if stringp(lop0) { lop0 } else { lop0.to_string() });
                 let ldsts = xa_air_inst_dsts(last_ins);
-                if (al_truthy(&(xa_be_x64_cmp_op_p(lop))) || (lop == "l.fcmp")) {
+                if ((ni >= 2) &&
+                    ((lop == "l.ne") || (lop == "l.eq")) &&
+                    (!(xa_air_v_op_arg1(tbref) == xa_air_v_op_arg1(fbref))) &&
+                    pairp(ldsts) &&
+                    tail(ldsts).is_none() &&
+                    (xa_air_v_dst_name(head(ldsts)) == cname) &&
+                    (!(xa_be_x64_wr_test_info(xa_air_v_inst_at(insts, al_wrap((ni - 2))), last_ins, use_cnt_m)).is_none())) {
+                    3
+                } else if (al_truthy(&(xa_be_x64_cmp_op_p(lop))) || (lop == "l.fcmp")) {
                     if (pairp(ldsts) && tail(ldsts).is_none() && (xa_air_v_dst_name(head(ldsts)) == cname)) {
                         if ((ni >= 2) &&
                             (!(xa_be_x64_and_test_info(xa_air_v_inst_at(insts, al_wrap((ni - 2))), last_ins, use_cnt_m, al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4))).is_none())) {
@@ -1751,6 +1760,102 @@ pub fn xa_be_x64_lower_fused_and_br(bid: Val, prev_ins: Val, last_ins: Val, term
         xa_be_x64_emit(vec![28, nth(2, tinfo), 11], __th_2)
     } } else { xa_be_x64_emit(vec![28, nth(2, tinfo), nth(3, tinfo)], st) }) }) });
     xa_be_x64_emit_cc_br(cc, bid, tbref, fbref, next_bid, air_fn, ctx, st1)
+}
+
+/// Recognize the inline TC-window probe `w = call.rt rt_w1d_vec_writable|rt_w1d_in_nursery(obj)` (single use) tested
+/// by `l.ne w 0` / `l.eq w 0` (either operand order) as the last two instructions of a block, so its `br` lowers to
+/// direct jumps (`xa-be-x64-lower-fused-wr-br`). Returns `(list vw-p eq-p obj-op)` or nil.
+pub fn xa_be_x64_wr_test_info(prev_ins: Val, last_ins: Val, use_cnt_m: Val) -> Val {
+    let lop0 = xa_air_inst_op(last_ins);
+    let lop = (if stringp(lop0) { lop0 } else { lop0.to_string() });
+    let pop0 = xa_air_inst_op(prev_ins);
+    let pop = (if stringp(pop0) { pop0 } else { pop0.to_string() });
+    if (!(((lop == "l.eq") || (lop == "l.ne")) && (pop == "call.rt"))) {
+        None
+    } else {
+        let largs = xa_air_inst_args(last_ins);
+        let la0 = nth(0, largs);
+        let la1 = nth(1, largs);
+        let wname = (if (al_eq(xa_air_v_op_tag(la0), sym("var")) &&
+            al_eq(xa_air_v_op_tag(la1), sym("imm-i")) &&
+            (xa_air_v_op_arg1(la1) == 0)) { xa_air_v_op_arg1(la0) } else { (if (al_eq(xa_air_v_op_tag(la1), sym("var")) &&
+            al_eq(xa_air_v_op_tag(la0), sym("imm-i")) &&
+            (xa_air_v_op_arg1(la0) == 0)) { xa_air_v_op_arg1(la1) } else { None }) });
+        let pargs = xa_air_inst_args(prev_ins);
+        let pdsts = xa_air_inst_dsts(prev_ins);
+        let rtn = xa_air_v_callee_name(pargs);
+        if ((!wname.is_none()) &&
+            (xa_list_len(largs) == 2) &&
+            ((rtn == "rt_w1d_vec_writable") || (rtn == "rt_w1d_in_nursery")) &&
+            (xa_list_len(pargs) == 2) &&
+            pairp(pdsts) &&
+            tail(pdsts).is_none() &&
+            (xa_air_v_dst_name(head(pdsts)) == wname) &&
+            (xa_be_x64_use_cnt(use_cnt_m, wname) == 1)) {
+            vec![(rtn == "rt_w1d_vec_writable"), (lop == "l.eq"), nth(1, pargs)]
+        } else {
+            None
+        }
+    }
+}
+
+/// Lower a fused TC-window probe + `l.eq`/`l.ne 0` + `br` (fusible kind 3) as direct jumps: the probe's miss edge
+/// (an out-of-line copy stub when the edge carries block arguments) and its writable edge (copies inline after the hot
+/// nursery window), so neither the probe's 0/1 result nor the b1 compare is materialized.
+pub fn xa_be_x64_lower_fused_wr_br(bid: Val, prev_ins: Val, last_ins: Val, term: Val, next_bid: Val, air_fn: Val, ctx: Val, st: Val) -> Val {
+    let targs = xa_air_term_args(term);
+    let cname = xa_air_v_op_arg1(head(targs));
+    let tbref0 = xa_be_x64_bref_subst(cname, 1, nth(1, targs));
+    let fbref0 = xa_be_x64_bref_subst(cname, 0, nth(2, targs));
+    let info = xa_be_x64_wr_test_info(prev_ins, last_ins, al_at(ctx, 8));
+    let eq_p = nth(1, info);
+    let bjoin_m = al_at(ctx, 9);
+    let wbref1 = (if al_truthy(&(eq_p)) { fbref0 } else { tbref0 });
+    let nbref1 = (if al_truthy(&(eq_p)) { tbref0 } else { fbref0 });
+    let wbref = (if bjoin_m.is_none() { wbref1 } else { xa_be_x64_resolve_bref(wbref1, bjoin_m, 6) });
+    let nbref = (if bjoin_m.is_none() { nbref1 } else { xa_be_x64_resolve_bref(nbref1, bjoin_m, 6) });
+    let wbid = (al_at(ctx, 7)).get(xa_air_v_op_arg1(wbref));
+    let nbid = (al_at(ctx, 7)).get(xa_air_v_op_arg1(nbref));
+    let wlbl = xa_be_x64_block_label(al_at(ctx, 6), wbid);
+    let nlbl = xa_be_x64_block_label(al_at(ctx, 6), nbid);
+    let wmovs = xa_be_x64_bref_edge_movs(wbref, air_fn, ctx);
+    let nmovs = xa_be_x64_bref_edge_movs(nbref, air_fn, ctx);
+    let wec_p = al_or(xa_be_x64_edge_has_const_p(xa_air_v_op_arg2(wbref)), || pairp(wmovs));
+    let nec_p = al_or(xa_be_x64_edge_has_const_p(xa_air_v_op_arg2(nbref)), || pairp(nmovs));
+    let nr = (if al_truthy(&(nec_p)) { xa_be_x64_new_lbl(".Lvwn_", st) } else { cons(nlbl, st) });
+    let st1 = if al_truthy(&(nec_p)) {
+        xa_be_x64_emit_cold_edge_stub(head(nr), nmovs, nbref, nlbl, air_fn, ctx, tail(nr))
+    } else {
+        tail(nr)
+    };
+    let wr = (if al_truthy(&(wec_p)) { xa_be_x64_new_lbl(".Lvww_", st1) } else { cons(wlbl, st1) });
+    let w_next_p = ((!next_bid.is_none()) && (wbid == next_bid));
+    let st2 = xa_be_x64_emit_wr_probe_br(
+        nth(0, info),
+        nth(2, info),
+        head(wr),
+        head(nr),
+        (if al_truthy(&(wec_p)) { wec_p } else { w_next_p }),
+        al_at(ctx, 2),
+        al_at(ctx, 3),
+        al_at(ctx, 4),
+        al_at(ctx, 1),
+        tail(wr)
+    );
+    if al_truthy(&(wec_p)) {
+        let st3 = {
+            let __th_1 = st2;
+            let __th_2 = xa_be_x64_emit(vec![0, head(wr)], __th_1);
+            xa_be_x64_emit_edge_copies_movs(wmovs, wbref, air_fn, ctx, __th_2)
+        };
+        if al_truthy(&(w_next_p)) {
+            st3
+        } else {
+            xa_be_x64_emit(vec![7, wlbl], st3)
+        }
+    } else {
+        st2
+    }
 }
 
 /// Lower a fused compare/fcmp/ovf + `br` pair directly from RFLAGS without materializing a b1 boolean.
@@ -2713,12 +2818,19 @@ pub fn xa_be_x64_lower_blk_insts(insts: Val, i: Val, n: Val, bstart: Val, air_fn
         } else {
             None
         };
+        let rot = if ((c0 == 108) && (c2 == 115)) {
+            xa_be_x64_try_rotate(insts, i, n, air_fn, ctx, st)
+        } else {
+            None
+        };
         let lek = if (al_truthy(&(has_next)) && (c0 == 108) && (c2 == 108)) {
             xa_be_x64_fusible_load_ext_kind(ins, ins1, al_at(ctx, 8))
         } else {
             None
         };
-        if (!vfused.is_none()) {
+        if (!rot.is_none()) {
+            xa_be_x64_lower_blk_insts(insts, al_wrap((i + 3)), n, bstart, air_fn, ctx, rot)
+        } else if (!vfused.is_none()) {
             xa_be_x64_lower_blk_insts(insts, al_wrap((i + 2)), n, bstart, air_fn, ctx, vfused)
         } else if (!lek.is_none()) {
             let zd0 = head(xa_air_inst_dsts(ins1));
@@ -2826,6 +2938,35 @@ pub fn xa_be_x64_lower_blk_insts(insts: Val, i: Val, n: Val, bstart: Val, air_fn
                 }
             }
         }
+    }
+}
+
+/// Lower the 64-bit rotate idiom at index i (`xa-air-rotl-match`, both shift halves used only by the combine) as
+/// one `ror r64, 64-k` in the destination's register (r11 when it is spilled). Returns the new state, or nil. The
+/// rotate writes d two instructions early, which is safe: only x and the dead halves end their lives in the window.
+pub fn xa_be_x64_try_rotate(insts: Val, i: Val, n: Val, air_fn: Val, ctx: Val, st: Val) -> Val {
+    let m = xa_air_rotl_match(insts, i, n, xa_air_fn_valtbl(air_fn));
+    if (m.is_none() ||
+        (!(xa_be_x64_use_cnt(al_at(ctx, 8), nth(3, m)) == 1)) ||
+        (!(xa_be_x64_use_cnt(al_at(ctx, 8), nth(4, m)) == 1))) {
+        None
+    } else {
+        let d_xloc = xa_be_x64_vreg_loc(nth(2, m), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4));
+        let dg = xa_be_x64_op_gpr_id(d_xloc);
+        let rd = (if (dg >= 0) { dg } else { 11 });
+        let __th_1 = st;
+        let __th_2 = xa_be_x64_load_op_gpr(
+            vec![sym("var"), head(m)],
+            rd,
+            al_at(ctx, 2),
+            al_at(ctx, 3),
+            al_at(ctx, 4),
+            None,
+            al_at(ctx, 1),
+            __th_1
+        );
+        let __th_3 = xa_be_x64_emit(vec![183, rd, al_wrap((64 - nth(1, m)))], __th_2);
+        xa_be_x64_store_gpr(d_xloc, rd, __th_3)
     }
 }
 
@@ -3127,9 +3268,9 @@ pub fn xa_be_x64_lower_blks_loop(ord: Val, air_fn: Val, ctx: Val, st: Val) -> Va
         let term = xa_be_x64_norm_term_bjoin(orig_term, al_at(ctx, 9));
         let from_bjoin_p = (!(al_eq(term, orig_term)));
         let fkind = xa_be_x64_fusible_br_kind(insts, ni, term, al_at(ctx, 8), air_fn, ctx, from_bjoin_p);
-        let emit_n = (if (fkind == 2) { al_wrap((ni - 2)) } else { (if (fkind == 1) { al_wrap((ni - 1)) } else { ni }) });
+        let emit_n = (if ((fkind == 2) || (fkind == 3)) { al_wrap((ni - 2)) } else { (if (fkind == 1) { al_wrap((ni - 1)) } else { ni }) });
         let st2 = xa_be_x64_lower_blk_insts(insts, 0, emit_n, bstart, air_fn, ctx, st1);
-        let st3 = (if (fkind == 2) { xa_be_x64_lower_fused_and_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 2))), xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) } else { (if (fkind == 1) { xa_be_x64_lower_fused_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) } else { xa_be_x64_lower_term(bid, term, next_bid, air_fn, ctx, st2) }) });
+        let st3 = (if (fkind == 3) { xa_be_x64_lower_fused_wr_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 2))), xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) } else { (if (fkind == 2) { xa_be_x64_lower_fused_and_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 2))), xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) } else { (if (fkind == 1) { xa_be_x64_lower_fused_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) } else { xa_be_x64_lower_term(bid, term, next_bid, air_fn, ctx, st2) }) }) });
         xa_be_x64_lower_blks_loop(tail(ord), air_fn, ctx, st3)
     }
 }
@@ -3236,8 +3377,8 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
         let op = head(ins);
         if (!numberp(op)) {
             cons(concat("non-integer opcode at #", idx.to_string()), errs)
-        } else if ((op < 0) || (op > 181) || (op == 146) || (op == 147) || (op == 149)) {
-            cons(concat("opcode out of range 0..181 at #", idx.to_string()), errs)
+        } else if ((op < 0) || (op > 183) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
+            cons(concat("opcode out of range 0..183 at #", idx.to_string()), errs)
         } else if ((op == 177) || (op == 178)) {
             if al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) {
                 errs
@@ -3276,7 +3417,7 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
             } else {
                 cons(concat("invalid reg-imm32 operand at #", idx.to_string()), errs)
             }
-        } else if ((op == 34) || (op == 35) || (op == 36) || (op == 137)) {
+        } else if ((op == 34) || (op == 35) || (op == 36) || (op == 137) || (op == 183)) {
             if (al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) &&
                 numberp(nth(2, ins)) &&
                 (nth(2, ins) >= 0) &&

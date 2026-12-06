@@ -1685,6 +1685,7 @@ export function xrtCompilerModules(): unknown {
     "src/xa_air_opt_licm.aln",
     "src/xa_air_opt_kb.aln",
     "src/xa_air_opt_airl_b.aln",
+    "src/xa_air_opt_pwf.aln",
     "src/xa_air_opt_selftest.aln",
     "src/xa_air_ra.aln",
     "src/xa_air_ra_live.aln",
