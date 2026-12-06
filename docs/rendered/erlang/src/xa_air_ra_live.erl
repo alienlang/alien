@@ -2883,7 +2883,8 @@ xa_air_ra_iv_walk_inst_full(Minsts, I, N, BlkStart, Bid, IdMap, Astk, StP, Spans
         false -> xa_air_v_tailcall_op_p(al_at(Mi, 0))
     end,
     SpP = ((not al_truthy(TcallP)) andalso (not ((Fl band 1) =:= 0)) andalso ((Fl band 256) =:= 0)),
-    CallP = ((not al_truthy(TcallP)) andalso (not ((Fl band 2) =:= 0))),
+    RcallP = ((not al_truthy(TcallP)) andalso (not ((Fl band 2) =:= 0))),
+    CallP = case al_truthy(RcallP) of true -> ((Fl band 256) =:= 0); false -> nil end,
     FdefP = (not ((Fl band 4) =:= 0)),
     FuseP = (not ((Fl band 8) =:= 0)),
     AenterP = (not ((Fl band 16) =:= 0)),
@@ -2891,7 +2892,7 @@ xa_air_ra_iv_walk_inst_full(Minsts, I, N, BlkStart, Bid, IdMap, Astk, StP, Spans
     FclobAcc1 = case ((not (FlagOpen =:= nil orelse FlagOpen =:= [])) andalso
         (not al_truthy(FuseP)) andalso
         (al_truthy(FdefP) orelse
-            al_truthy(CallP) orelse
+            al_truthy(RcallP) orelse
             ((is_list(Clobs) andalso Clobs =/= []) andalso al_truthy(xa_air_ra_in_list_p("flags", Clobs))))) of
         true -> al_cons(Ipos, FclobAcc);
         false -> FclobAcc

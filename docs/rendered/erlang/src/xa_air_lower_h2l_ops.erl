@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 81 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 82 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_resolve_var/3, xa_air_h2l_subst_blkref/2, xa_air_h2l_subst_op/2, xa_air_h2l_subst_ops/2, xa_air_h2l_rt_op_name/2, xa_air_h2l_emit_cons/6, xa_air_h2l_emit_car_cdr/6, xa_air_h2l_emit_list_field/4, xa_air_h2l_lower_car_cdr/8, xa_air_h2l_emit_at_fast/6, xa_air_h2l_emit_subtag_guard/5, xa_air_h2l_emit_fix_guard/4, xa_air_h2l_guard/5, xa_air_h2l_emit_const_len/3, xa_air_h2l_emit_tvec_len/6, xa_air_h2l_arg_kind_p/6, xa_air_h2l_tlen_subtag/1, xa_air_h2l_arg_tlen_kind/5, xa_air_h2l_emit_nth/4, xa_air_h2l_nth_steps/5, xa_air_h2l_store_vec_elems/4, xa_air_h2l_emit_vec_new/5, xa_air_h2l_emit_numberp/3, xa_air_h2l_emit_vec_len/5, xa_air_h2l_box_i64_idx/2, xa_air_h2l_emit_vec_ref/9, xa_air_h2l_emit_str_len/4, xa_air_h2l_emit_str_byte/8, xa_air_h2l_eqv_imm_bits/3, xa_air_h2l_short_str_const/4, xa_air_h2l_ascii_p/3, xa_air_h2l_str_word/6, xa_air_h2l_emit_equal_str/4, xa_air_h2l_equal_str_words/8, xa_air_h2l_emit_skip_ws/6, xa_air_h2l_emit_map_get_raw/4, xa_air_h2l_emit_map_get/5, xa_air_h2l_f64_bin_lop/1, xa_air_h2l_f64_cmp_pred/1, xa_air_h2l_lookup_unboxed_f64/2, xa_air_h2l_unbox_f64_chk/5, xa_air_h2l_box_f64_to/5, xa_air_h2l_emit_f64_from_fix/6, xa_air_h2l_emit_f64_to_int/3, xa_air_h2l_emit_f64_dyn_unboxed/3, xa_air_h2l_emit_f64_bin/10, xa_air_h2l_emit_f64_sqrt/6, xa_air_h2l_emit_f64_cmp/8, xa_air_h2l_emit_f64_unbox/4, xa_air_h2l_box_i64_idx_op/4, xa_air_h2l_reuse_attrs/2, xa_air_h2l_const_nonneg_idx/4, xa_air_h2l_emit_f64_to_str/11, xa_air_h2l_inst/4, xa_air_h2l_arg_fix_p/7, xa_air_h2l_f64v_red_p/4, xa_air_h2l_emit_f64v_red/6, xa_air_h2l_inst_slow/11]).
+-export([xa_air_h2l_resolve_var/3, xa_air_h2l_subst_blkref/2, xa_air_h2l_subst_op/2, xa_air_h2l_subst_ops/2, xa_air_h2l_rt_op_name/2, xa_air_h2l_emit_cons/6, xa_air_h2l_emit_car_cdr/6, xa_air_h2l_emit_list_field/4, xa_air_h2l_lower_car_cdr/8, xa_air_h2l_emit_at_fast/6, xa_air_h2l_emit_subtag_guard/5, xa_air_h2l_emit_fix_guard/4, xa_air_h2l_guard/5, xa_air_h2l_emit_const_len/3, xa_air_h2l_emit_tvec_len/6, xa_air_h2l_arg_kind_p/6, xa_air_h2l_tlen_subtag/1, xa_air_h2l_arg_tlen_kind/5, xa_air_h2l_emit_nth/4, xa_air_h2l_nth_steps/5, xa_air_h2l_store_vec_elems/4, xa_air_h2l_emit_vec_new/5, xa_air_h2l_emit_numberp/3, xa_air_h2l_emit_vec_len/5, xa_air_h2l_box_i64_idx/2, xa_air_h2l_emit_vec_ref/9, xa_air_h2l_emit_str_len/4, xa_air_h2l_emit_str_byte/8, xa_air_h2l_eqv_imm_bits/3, xa_air_h2l_short_str_const/4, xa_air_h2l_ascii_p/3, xa_air_h2l_str_word/6, xa_air_h2l_emit_equal_str/4, xa_air_h2l_equal_str_words/8, xa_air_h2l_emit_skip_ws/6, xa_air_h2l_emit_map_get_raw/4, xa_air_h2l_emit_map_get/5, xa_air_h2l_f64_bin_lop/1, xa_air_h2l_f64_cmp_pred/1, xa_air_h2l_lookup_unboxed_f64/2, xa_air_h2l_unbox_f64_chk/5, xa_air_h2l_box_f64_to/5, xa_air_h2l_emit_f64_from_fix/6, xa_air_h2l_emit_f64_to_int/3, xa_air_h2l_emit_f64_dyn_unboxed/3, xa_air_h2l_emit_f64_bin/10, xa_air_h2l_emit_f64_sqrt/6, xa_air_h2l_emit_f64_cmp/8, xa_air_h2l_emit_f64_unbox/4, xa_air_h2l_box_i64_idx_op/4, xa_air_h2l_reuse_attrs/2, xa_air_h2l_const_nonneg_idx/4, xa_air_h2l_emit_f64_to_str/11, xa_air_h2l_inst/4, xa_air_h2l_f64_const_raw/3, xa_air_h2l_arg_fix_p/7, xa_air_h2l_f64v_red_p/4, xa_air_h2l_emit_f64v_red/6, xa_air_h2l_inst_slow/11]).
 
 %% Chase the `h.refine`/`h.check` substitution map up to 64 hops to find the underlying SSA value name.
 xa_air_h2l_resolve_var(Vn, Subst, Steps) ->
@@ -1944,20 +1944,17 @@ xa_air_h2l_inst(Ins, Valtbl, Blocks, St) ->
                 true -> OrigArgs;
                 false -> xa_air_h2l_subst_scan(OrigArgs, OrigArgs, Subst)
             end,
-            case (al_truthy(string_eq_at(Op, 0, "l.")) orelse
-                (Op =:= "h.const") orelse
-                (Op =:= "call") orelse
-                (Op =:= "call.clo")) of
-                true ->
-                    xa_air_h2l_emit_inst(
+            case (Op =:= "h.const") of
+                true -> xa_air_h2l_f64_const_raw(Dsts, Args, xa_air_h2l_emit_inst(Ins, St0));
+                false -> case (al_truthy(string_eq_at(Op, 0, "l.")) orelse (Op =:= "call") orelse (Op =:= "call.clo")) of
+                    true -> xa_air_h2l_emit_inst(
                         case (Args =:= OrigArgs) of
                             true -> Ins;
                             false -> xa_air_mk_inst(Dsts, Op0, Args, al_car(Meta), Src, al_nth(2, Meta))
                         end,
                         St0
                     );
-                false ->
-                    xa_air_h2l_inst_h(
+                    false -> xa_air_h2l_inst_h(
                         Ins,
                         Op0,
                         Op,
@@ -1972,8 +1969,39 @@ xa_air_h2l_inst(Ins, Valtbl, Blocks, St) ->
                         Blocks,
                         St0
                     )
+                end
             end
         end
+    end.
+
+%% After an `h.const` of an interned `f64` datum, materialize its raw IEEE-754 bits once with an `l.bitcast` of the
+%% exact pattern (`-0.0` keeps its sign bit; a NaN keeps the load) and record them in `f64-unbox-map`: every inline f64
+%% consumer the definition dominates uses that register instead of loading through the boxed constant, which DCE then
+%% drops when nothing needs the box.
+xa_air_h2l_f64_const_raw(Dsts, Args, St) ->
+    A = case (is_list(Args) andalso Args =/= []) of
+        true -> al_car(Args);
+        false -> nil
+    end,
+    Fv = case ((xa_air_v_op_tag(A) =:= 'imm-data') andalso
+        (is_list(Dsts) andalso Dsts =/= []) andalso
+        al_null(al_cdr(Dsts))) of
+        true -> xa_sb_get_val(("$f:" ++ al_str(xa_air_v_op_arg1(A))), xa_air_h2l_st_dkmap(St));
+        false -> nil
+    end,
+    case ((not is_float(Fv)) orelse (not (Fv == Fv))) of
+        true -> St;
+        false ->
+            R = xa_air_h2l_emit_fresh(
+                "f64",
+                "l.bitcast",
+                [['imm-type', "f64"], ['imm-i', xa_be_a64_f64_to_bits(Fv)]],
+                St
+            ),
+            xa_air_h2l_st_set_f64map(
+                al_cdr(R),
+                xa_sb_put(al_car(al_car(Dsts)), al_car(R), xa_air_h2l_st_f64map(al_cdr(R)))
+            )
     end.
 
 %% Lower simple H-ops before handing arithmetic and runtime specializations to the slow dispatch.

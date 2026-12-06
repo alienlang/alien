@@ -2350,34 +2350,61 @@
             (s1 (if case-p stk (cons (cons (car c) 'none) stk))))
        (xa-air-l-rcc-push-clauses-ctx (cdr cls) ctx case-p (xa-air-l-rcc-push-body (cdr c) ctx s1))))))
 
-;; Push the arguments of a binary/unary f64 builtin, skipping a `p` operand the builtin consumes unboxed (a binary
-;; operand needs the other operand statically f64).
-(def xa-air-l-rcc-push-f64-args (args p cls fpar fn-sigs stk)
+;; True when every value `stk` can produce is statically an f64: the arms of `if`/`cond` and the last form of a
+;; `let`/`let*`/`progn` are followed (worklist walk), each leaf passing `xa-air-l-rcc-known-f64-p`.
+(def xa-air-l-rcc-known-f64-tails-p (stk fpar fn-sigs)
+  (if (null stk)
+    t
+    (let* ((e (car stk))
+           (hn0 (if (and (pairp e) (symbolp (car e))) (symbol-to-string (car e)) "")))
+      (cond
+        ((and (equal hn0 "if") (pairp (cdr e)) (pairp (cdr (cdr e))) (pairp (cdr (cdr (cdr e)))))
+         (xa-air-l-rcc-known-f64-tails-p (cons (nth 2 e) (cons (nth 3 e) (cdr stk))) fpar fn-sigs))
+        ((equal hn0 "cond")
+         (xa-air-l-rcc-known-f64-tails-p (xa-air-l-rcc-cond-tails (cdr e) (cdr stk)) fpar fn-sigs))
+        ((and (or (equal hn0 "let") (equal hn0 "let*")) (pairp (cdr e)) (pairp (cdr (cdr e))))
+         (xa-air-l-rcc-known-f64-tails-p (xa-air-l-rcc-push-last (cdr (cdr e)) (cdr stk)) fpar fn-sigs))
+        ((xa-air-l-rcc-known-f64-p e fpar fn-sigs) (xa-air-l-rcc-known-f64-tails-p (cdr stk) fpar fn-sigs))
+        (t nil)))))
+
+;; The last body form of every `cond` clause pushed onto `stk`; a clause without a body or a final clause other than
+;; `t`/`else` makes the `cond` able to yield nil, so it pushes nil (never an f64).
+(def xa-air-l-rcc-cond-tails (cls stk)
+  (cond
+    ((not (pairp cls)) (cons nil stk))
+    ((not (and (pairp (car cls)) (pairp (cdr (car cls))))) (cons nil stk))
+    ((and (null (cdr cls)) (symbolp (car (car cls)))
+          (or (equal (symbol-to-string (car (car cls))) "t") (equal (symbol-to-string (car (car cls))) "else")))
+     (xa-air-l-rcc-push-last (cdr (car cls)) stk))
+    (t (xa-air-l-rcc-cond-tails (cdr cls) (xa-air-l-rcc-push-last (cdr (car cls)) stk)))))
+
+;; Push the operands of a binary/unary f64 builtin: an operand H->L lowering consumes unboxed gets context 'f64 (a
+;; binary operand needs every value of the other operand statically f64, else the cold runtime fallback reads the box),
+;; the others 'none.
+(def xa-air-l-rcc-push-f64-args (args cls fpar fn-sigs stk)
   (cond
     ((and (fx= cls 2) (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))
-     (let* ((a (car args))
-            (b (car (cdr args)))
-            (ap (and (symbolp a) (equal (symbol-to-string a) p)))
-            (bp (and (symbolp b) (equal (symbol-to-string b) p)))
-            (s1 (if (and ap (xa-air-l-rcc-known-f64-p b fpar fn-sigs)) stk (cons (cons a 'none) stk))))
-       (if (and bp (xa-air-l-rcc-known-f64-p a fpar fn-sigs)) s1 (cons (cons b 'none) s1))))
-    ((and (fx= cls 1) (pairp args) (null (cdr args)) (symbolp (car args)) (equal (symbol-to-string (car args)) p))
-     stk)
+     (let ((a (car args))
+           (b (car (cdr args))))
+       (cons (cons b (if (xa-air-l-rcc-known-f64-tails-p (list a) fpar fn-sigs) 'f64 'none))
+             (cons (cons a (if (xa-air-l-rcc-known-f64-tails-p (list b) fpar fn-sigs) 'f64 'none)) stk))))
+    ((and (fx= cls 1) (pairp args) (null (cdr args))) (cons (cons (car args) 'f64) stk))
     (t (xa-air-l-rcc-push-none args stk))))
 
-;; Push the arguments of a raw-convention call, skipping a `p` argument at a raw-`f64` position.
-(def xa-air-l-rcc-push-call-args (args ptys p stk)
+;; Push the arguments of a raw-convention call: one at a raw-`f64` position gets context 'f64 (the caller unboxes it),
+;; the others 'none.
+(def xa-air-l-rcc-push-call-args (args ptys stk)
   (if (not (pairp args))
     stk
-    (xa-air-l-rcc-push-call-args (cdr args) (if (pairp ptys) (cdr ptys) nil) p
-      (if (and (pairp ptys) (equal (car ptys) "f64") (symbolp (car args)) (equal (symbol-to-string (car args)) p))
-        stk
-        (cons (cons (car args) 'none) stk)))))
+    (xa-air-l-rcc-push-call-args (cdr args) (if (pairp ptys) (cdr ptys) nil)
+      (cons (cons (car args) (if (and (pairp ptys) (equal (car ptys) "f64")) 'f64 'none)) stk))))
 
 ;; Profitability check for a raw `f64` parameter `p`: true when every occurrence in the body is consumed unboxed (an f64
-;; builtin operand, a raw-position argument of a raw-convention call in `pm`, or a tail result of a raw-return
-;; function when `rraw`), so the callee never needs to box it. Worklist items are `(expr . ctx)`, ctx 'tail or 'none.
-;; Correctness does not depend on this (H->L lowering boxes whenever a use needs the box).
+;; builtin operand, a raw-position argument of a raw-convention call in `pm`, a packed setter lane, or a tail result of
+;; a raw-return function when `rraw`, also through the arms of an `if`/`cond` and the tail of a `let` in such a
+;; position: H->L lowering keeps that join unboxed), so the callee never needs to box it. Worklist items are
+;; `(expr . ctx)`, ctx 'tail, 'f64 (consumed unboxed) or 'none. Correctness does not depend on this (H->L lowering
+;; boxes whenever a use needs the box).
 (def xa-air-l-rcc-uses-ok-p (stk p rraw fpar pm fn-sigs)
   (if (null stk)
     t
@@ -2387,7 +2414,7 @@
            (rem (cdr stk)))
       (cond
         ((symbolp e)
-         (if (and (equal (symbol-to-string e) p) (not (and rraw (eq tl 'tail))))
+         (if (and (equal (symbol-to-string e) p) (not (eq tl 'f64)) (not (and rraw (eq tl 'tail))))
            nil
            (xa-air-l-rcc-uses-ok-p rem p rraw fpar pm fn-sigs)))
         ((not (pairp e)) (xa-air-l-rcc-uses-ok-p rem p rraw fpar pm fn-sigs))
@@ -2409,11 +2436,12 @@
                 (if (pairp args) (cons (cons (car args) 'none) (xa-air-l-rcc-push-clauses-ctx (cdr args) tl t rem)) rem))
                ((or (equal hn0 "let") (equal hn0 "let*") (equal hn0 "bind") (equal hn0 "mv-let"))
                 (if (pairp args) (cons (cons (car args) 'none) (xa-air-l-rcc-push-body (cdr args) tl rem)) rem))
-               ((or (equal hn0 "progn") (equal hn0 "and") (equal hn0 "or")) (xa-air-l-rcc-push-body args tl rem))
+               ((equal hn0 "progn") (xa-air-l-rcc-push-body args tl rem))
+               ((or (equal hn0 "and") (equal hn0 "or")) (xa-air-l-rcc-push-body args (if (eq tl 'f64) 'none tl) rem))
                ((equal hn0 "lambda") (xa-air-l-rcc-push-none args rem))
-               ((fx> cls 0) (xa-air-l-rcc-push-f64-args args p cls fpar fn-sigs rem))
-               ((xa-air-l-rcc-fset-p hn args fn-sigs) (xa-air-l-rcc-push-set-args args p rem))
-               ((xa-sb-has-p hn0 pm) (xa-air-l-rcc-push-call-args args (xa-sb-get-val hn0 pm) p rem))
+               ((fx> cls 0) (xa-air-l-rcc-push-f64-args args cls fpar fn-sigs rem))
+               ((xa-air-l-rcc-fset-p hn args fn-sigs) (xa-air-l-rcc-push-set-args args rem))
+               ((xa-sb-has-p hn0 pm) (xa-air-l-rcc-push-call-args args (xa-sb-get-val hn0 pm) rem))
                (t (xa-air-l-rcc-push-none args rem)))
              p rraw fpar pm fn-sigs)))))))
 
@@ -2423,11 +2451,9 @@
   (and (or (equal hn "f64-vec-set") (equal hn "f32-vec-set")) (not (xa-sb-has-p hn fn-sigs))
        (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))) (null (cdr (cdr (cdr args))))))
 
-;; Push the vector and index operands of a packed f64/f32 setter, skipping a lane value that is exactly `p`.
-(def xa-air-l-rcc-push-set-args (args p stk)
-  (let* ((x (nth 2 args))
-         (s1 (cons (cons (car args) 'none) (cons (cons (nth 1 args) 'none) stk))))
-    (if (and (symbolp x) (equal (symbol-to-string x) p)) s1 (cons (cons x 'none) s1))))
+;; Push the operands of a packed f64/f32 setter: the vector and index with context 'none, the lane value 'f64.
+(def xa-air-l-rcc-push-set-args (args stk)
+  (cons (cons (nth 2 args) 'f64) (cons (cons (car args) 'none) (cons (cons (nth 1 args) 'none) stk))))
 
 ;; Push every element of a list with context `ctx` (the branches of an `if`).
 (def xa-air-l-rcc-push-none-ctx (xs ctx stk)
