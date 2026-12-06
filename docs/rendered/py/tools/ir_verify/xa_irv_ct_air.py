@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 158 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1602,13 +1602,36 @@ def xct_eval_inst(c: XaiCfgMap, ins) -> XaiCfgMap:
     else:
         return xct_viol(c_2, (xct_where(c_2) + ": unmodeled AIR-L opcode " + op + " (fail closed)"))
 
-# Multi-destination arithmetic (overflow/carry pairs): every result carries the joined operand taint.
+# True when multiplying signed 61-bit fixnum a by small non-negative constant b (0..8) cannot overflow signed i64.
+def xct_fix_mul_no_ovf_p(a, b) -> bool:
+    return (
+        (
+            (al_bool((xct_ko(b) >= 0)) and al_bool((xct_ko(b) <= 8)))
+            if al_truthy(xct_known_p(b))
+            else None
+        )
+        if al_truthy(xct_fx(a))
+        else None
+    )
+
+# Multi-destination arithmetic (overflow/carry pairs): l.mul.ovf of a proven fixnum by 0..8 cannot overflow signed i64
+# (the RT-4 i64-vec lane tag check `l.mul.ovf lane 8`), so its overflow flag is public 0; other pairs join taint.
 def xct_eval_multi(c: XaiCfgMap, op: str, dsts: list[Any], args: list[Any]):
     avs = xct_opnds(c, args)
-    if al_truthy(xct_all_p(avs)):
-        return xct_def_dsts(c, dsts, xct_data(avs))
-    else:
+    if (not al_truthy(xct_all_p(avs))):
         return c
+    elif (al_equal(op, "l.mul.ovf") and
+        al_num_eq(xav_list_len(dsts), 2) and
+        al_num_eq(xav_list_len(avs), 2) and
+        (al_truthy(xct_fix_mul_no_ovf_p(nth(0, avs), nth(1, avs))) or
+            al_truthy(xct_fix_mul_no_ovf_p(nth(1, avs), nth(0, avs))))):
+        a = nth(0, avs)
+        b = nth(1, avs)
+        prod = (xct_shl_k(a, 3) if (al_truthy(xct_known_p(b)) and al_num_eq(xct_ko(b), 8)) else (xct_shl_k(b, 3) if (al_truthy(xct_known_p(a)) and al_num_eq(xct_ko(a), 8)) else xct_mul(a, b)))
+        c1 = xct_def(c, head(nth(0, dsts)), prod)
+        return xct_def(c1, head(nth(1, dsts)), xct_const(0))
+    else:
+        return xct_def_dsts(c, dsts, xct_data(avs))
 
 # A secret store into the thread control block would make later runtime decisions secret: fail closed.
 def xct_eval_tcstore(c: XaiCfgMap, args: list[Any]):

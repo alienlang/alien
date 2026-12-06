@@ -229,6 +229,14 @@ pub fn xcb_decide(cc0: String, src: Val) -> i64 {
         } else {
             -1
         }
+    } else if (k == "no-ovf") {
+        if (cc == "o") {
+            0
+        } else if (cc == "no") {
+            1
+        } else {
+            -1
+        }
     } else if (k == "vals") {
         xcb_decide_vals(cc, nth(1, src), nth(2, src))
     } else {
@@ -747,7 +755,11 @@ pub fn xcb_step_unary(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     } else if (op == 52) {
         (c, xcb_set(st, 2, xct_mk(xct_s(xcb_reg(st, 0)), 0, 0, None, true, None, None)), 0, None)
     } else if (op == 77) {
-        (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mul(xcb_reg(st, nth(2, ins)), xct_const(nth(3, ins)))), al_or(al_at(xcb_flags(st), 0), || xct_s(xcb_reg(st, nth(2, ins)))), None), 0, None)
+        let a = xcb_reg(st, nth(2, ins));
+        let imm = nth(3, ins);
+        let no_ovf = (if al_truthy(&(xct_fx(a))) { ((imm >= 0) && (imm <= 8)) } else { None });
+        let res = (if (imm == 8) { xct_shl_k(a, 3) } else { xct_mul(a, xct_const(imm)) });
+        (c, xcb_set_flags(xcb_set(st, nth(1, ins), res), al_or(al_at(xcb_flags(st), 0), || xct_s(a)), (if al_truthy(&(no_ovf)) { vec!["no-ovf"] } else { None })), 0, None)
     } else if (op == 69) {
         let a = xcb_reg(st, nth(2, ins));
         (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 65408, 0, true, true, None, None)), xct_s(a), None), 0, None)

@@ -1038,10 +1038,27 @@
       ((or (equal op "call") (equal op "call.rt")) (xct-eval-call c op dsts args))
       (t (xct-viol c (cat (xct-where c) ": unmodeled AIR-L opcode " op " (fail closed)"))))))
 
-;; Multi-destination arithmetic (overflow/carry pairs): every result carries the joined operand taint.
+;; True when multiplying signed 61-bit fixnum a by small non-negative constant b (0..8) cannot overflow signed i64.
+(def xct-fix-mul-no-ovf-p (a b) -> bool
+  (and (xct-fx a) (xct-known-p b) (fx>= (xct-ko b) 0) (fx<= (xct-ko b) 8)))
+
+;; Multi-destination arithmetic (overflow/carry pairs): l.mul.ovf of a proven fixnum by 0..8 cannot overflow signed i64
+;; (the RT-4 i64-vec lane tag check `l.mul.ovf lane 8`), so its overflow flag is public 0; other pairs join taint.
 (def xct-eval-multi ((c xai-cfg-map) (op str) (dsts list) (args list))
   (let ((avs (xct-opnds c args)))
-    (if (xct-all-p avs) (xct-def-dsts c dsts (xct-data avs)) c)))
+    (cond
+      ((not (xct-all-p avs)) c)
+      ((and (equal op "l.mul.ovf") (fx= (xav-list-len dsts) 2) (fx= (xav-list-len avs) 2)
+            (or (xct-fix-mul-no-ovf-p (nth 0 avs) (nth 1 avs))
+                (xct-fix-mul-no-ovf-p (nth 1 avs) (nth 0 avs))))
+       (let* ((a (nth 0 avs))
+              (b (nth 1 avs))
+              (prod (cond ((and (xct-known-p b) (fx= (xct-ko b) 8)) (xct-shl-k a 3))
+                          ((and (xct-known-p a) (fx= (xct-ko a) 8)) (xct-shl-k b 3))
+                          (t (xct-mul a b))))
+              (c1 (xct-def c (car (nth 0 dsts)) prod)))
+         (xct-def c1 (car (nth 1 dsts)) (xct-const 0))))
+      (t (xct-def-dsts c dsts (xct-data avs))))))
 
 ;; A secret store into the thread control block would make later runtime decisions secret: fail closed.
 (def xct-eval-tcstore ((c xai-cfg-map) (args list))
