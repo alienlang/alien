@@ -443,23 +443,27 @@ xa_air_rt_w2s_guard_part_03() ->
             '->',
             nil,
             [attrs, noguard, noreturn],
-            ['call-void', "rt_restore_heap_regs"],
             [
                 'let',
-                [[sb, i64, ['tc-load', sandbox]]],
-                ['if', ['==', sb, 0], [tailcall, "rt_w2s_error_uncaught", argc, argv]],
-                ['if', ['<=', argc, 0], [tailcall, "rt_fatal_str", [data, "rt_d_msg_error"]]],
-                ['if', ['>', argc, 1], [tailcall, "rt_w2s_error_join_fatal", argc, argv]],
+                [[av, i64, ['ptr->i64', argv]]],
+                ['call-void', "rt_restore_heap_regs"],
                 [
-                    'let*',
-                    [[msg, val, [load, val, argv, 0]], [tg, i64, ['and', ['val->i64', msg], 7]]],
-                    ['if', ['==', tg, 2], [tailcall, "rt_fatal_str", msg]],
+                    'let',
+                    [[sb, i64, ['tc-load', sandbox]]],
+                    ['if', ['==', sb, 0], [tailcall, "rt_w2s_error_uncaught", argc, ['i64->ptr', av]]],
+                    ['if', ['<=', argc, 0], [tailcall, "rt_fatal_str", [data, "rt_d_msg_error"]]],
+                    ['if', ['>', argc, 1], [tailcall, "rt_w2s_error_join_fatal", argc, ['i64->ptr', av]]],
                     [
-                        'if',
-                        ['and', ['==', sb, 2], ['!=', tg, 0], ['!=', tg, 3], ['!=', tg, 7]],
-                        [tailcall, "rt_fatal_str", [data, "rt_d_w2s_msg_sb_err"]]
-                    ],
-                    [tailcall, "rt_w2s_error_format", msg]
+                        'let*',
+                        [[msg, val, [load, val, ['i64->ptr', av], 0]], [tg, i64, ['and', ['val->i64', msg], 7]]],
+                        ['if', ['==', tg, 2], [tailcall, "rt_fatal_str", msg]],
+                        [
+                            'if',
+                            ['and', ['==', sb, 2], ['!=', tg, 0], ['!=', tg, 3], ['!=', tg, 7]],
+                            [tailcall, "rt_fatal_str", [data, "rt_d_w2s_msg_sb_err"]]
+                        ],
+                        [tailcall, "rt_w2s_error_format", msg]
+                    ]
                 ]
             ]
         ],
