@@ -151,6 +151,36 @@
     (if (and (or (= nm 2) (= nm 4)) (= u (vec-get m 7))) s
       (sm s (vec-set (vec-set m 7 u) 8 next-nm) (ix) "" ""))))
 
+;; Parse positive integer suffix after prefix length in canonical deep-link route, or -1.
+(def- dl-int ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (>= i n)
+    acc
+    (let ((ch (str-slice-bytes s i (+ i 1))))
+      (cond
+        ((str-eq ch "0") (dl-int s (+ i 1) n (+ (* acc 10) 0)))
+        ((str-eq ch "1") (dl-int s (+ i 1) n (+ (* acc 10) 1)))
+        ((str-eq ch "2") (dl-int s (+ i 1) n (+ (* acc 10) 2)))
+        ((str-eq ch "3") (dl-int s (+ i 1) n (+ (* acc 10) 3)))
+        ((str-eq ch "4") (dl-int s (+ i 1) n (+ (* acc 10) 4)))
+        ((str-eq ch "5") (dl-int s (+ i 1) n (+ (* acc 10) 5)))
+        ((str-eq ch "6") (dl-int s (+ i 1) n (+ (* acc 10) 6)))
+        ((str-eq ch "7") (dl-int s (+ i 1) n (+ (* acc 10) 7)))
+        ((str-eq ch "8") (dl-int s (+ i 1) n (+ (* acc 10) 8)))
+        ((str-eq ch "9") (dl-int s (+ i 1) n (+ (* acc 10) 9)))
+        (t -1)))))
+
+;; Handle Wave 3 AM_EV_DEEP_LINK canonical routes (/photo/<id>, /profile/<uid>).
+(def- handle-deep-link ((s State) (route str)) -> State
+  (let ((n (str-byte-len route)))
+    (cond
+      ((and (> n 7) (str-eq (str-slice-bytes route 0 7) "/photo/"))
+       (let ((id (dl-int route 7 n 0)))
+         (if (and (>= id 0) (< id 240)) (open-photo s id) s)))
+      ((and (> n 9) (str-eq (str-slice-bytes route 0 9) "/profile/"))
+       (let ((uid (dl-int route 9 n 0)))
+         (if (and (>= uid 0) (< uid 12)) (open-prof s uid) s)))
+      (t s))))
+
 (def update ((s State) (ev Event))
   (let* ((m (State-m s)) (lk (State-lk s)) (sv (State-sv s)) (rx (State-rx s))
          (cp (State-cp s)) (ct (State-ct s)) (xf (State-xf s))
@@ -159,6 +189,13 @@
          (hap (vec (make-effect 3 "light"))))
     (match ev
       ((EvNavPop _ _ _ _ _ _ _ _) (cons (pop-nav s) nil))
+      ((EvSwipe _ _ dir _ _ _ _ _)
+       (cons (if (and (= dir 2) (or (>= sp 0) (>= pr 0))) (pop-nav s) s) nil))
+      ((EvRefresh _ _ _ _ _ _ _ _)
+       (cons (sm s (vec-set m 2 1) (ix) (State-dr s) "Syncing...")
+             (vec (make-effect 3 "light") (make-effect 1 "650"))))
+      ((EvDeepLink _ _ _ _ _ _ _ route)
+       (cons (handle-deep-link s route) hap))
       ((EvTextChange _ _ _ _ _ _ _ txt) (cons (sm s m xf txt (State-ts s)) nil))
       ((EvTimer _ _ _ _ _ _ _ _)
        (let ((rf (= (vec-get m 2) 1)))
