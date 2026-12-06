@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; T17 RT-3: scale-1 tagged-index reads keep the exact bounds and type errors of 8-byte lane readers.
+(def- msg (e) (if (and (vecp e) (eq (at e 0) 'err)) (at e 1) e))
+(def- try-s (th) (!try) (msg (xa-try th)))
+(def- id (x) x)
+(def- fr ((v f64-vec) (i i64)) -> f64 (f64-vec-ref v i))
+(def- ir ((v i64-vec) i) (i64-vec-ref v i))
+(def- vr (v i) (vec-ref v i))
+(def main () (!try)
+  (let ((f (f64-vec-from-list (list 1.0 2.0 3.0)))
+        (n (i64-vec-from-list (list 4 5 9223372036854775807)))
+        (v (vec 7 8 9)))
+    (list
+      (try-s (lambda () (fr f 3))) (try-s (lambda () (fr f -4))) (try-s (lambda () (fr f (id 1))))
+      (try-s (lambda () (ir n 3))) (try-s (lambda () (ir n -4))) (try-s (lambda () (ir n (id 1.5))))
+      (try-s (lambda () (ir (id v) 0))) (try-s (lambda () (ir n -1)))
+      (try-s (lambda () (vr v 3))) (try-s (lambda () (vr v -4))) (try-s (lambda () (vr (id n) 0)))
+      (try-s (lambda () (vr v (id "x")))) (try-s (lambda () (vr v -3))))))

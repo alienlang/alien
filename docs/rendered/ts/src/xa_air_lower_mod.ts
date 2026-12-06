@@ -4484,7 +4484,12 @@ export function xaAirLScanCmod(cmod0: unknown, topFn: unknown, extSigs: unknown)
     if (al_truthy(xaAirErrP(sr))) {
       return sr;
     } else {
-      return xaAirOk(xaAirLLoopOptApply(xaAirLSaccApply(xaAirLBceApply(xaAirLCwApply(tail(sr), cmod, tfn), cmod), cmod), cmod));
+      return xaAirOk(
+        xaAirLLoopOptApply(xaAirLStdGetorApply(
+          xaAirLSaccApply(xaAirLBceApply(xaAirLCwApply(tail(sr), cmod, tfn), cmod), cmod),
+          cmod
+        ), cmod)
+      );
     }
   }
 }
