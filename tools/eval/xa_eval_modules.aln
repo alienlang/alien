@@ -526,7 +526,7 @@
                       (t (list (xae-mtp-rw-type t0 mlex env) (xae-mtp-sub p0 sc mlex env)))))))))
             (t
              (list (xae-mtp-rw-type t0 mlex env) (xae-mtp-sub p0 sc mlex env)))))
-        (xae-mtp-rw-type rawret mlex env)))))
+        (xae-mtp-rw-rtype rawret mlex env (put sc "result" t))))))
 
 ;; Collects literal parameter names before rewriting refinements, leaving unquote holes opaque.
 (def xae-mtp-params-scope (ps sc)
@@ -548,8 +548,8 @@
              ((xae-mtp-hole-p p) (xae-mtp-hole p mlex env))
              ((pairp p)
               (if (pairp (cdr (cdr p)))
-                (list (car p) (xae-mtp-rw-type (nth 1 p) mlex env) (xae-mtp-sub (nth 2 p) sc mlex env))
-                (list (car p) (xae-mtp-rw-type (nth 1 p) mlex env))))
+                (list (car p) (xae-mtp-rw-rtype (nth 1 p) mlex env sc) (xae-mtp-sub (nth 2 p) sc mlex env))
+                (list (car p) (xae-mtp-rw-rtype (nth 1 p) mlex env sc))))
              (t p))
            acc))))))
 
@@ -568,7 +568,7 @@
                         (pairp (cdr after)) (pairp (cddr after)))))
       (if hasret
         (cons (car f) (cons (car pr) (cons (car after)
-          (cons (xae-mtp-rw-type (cadr after) mlex env)
+          (cons (xae-mtp-rw-ret (cadr after) (cdr pr) mlex env)
                 (xae-mtp-list (cddr after) (cdr pr) mlex env)))))
         (cons (car f) (cons (car pr) (xae-mtp-list after (cdr pr) mlex env)))))
     (xae-mtp-opaque f mlex env)))
@@ -661,7 +661,7 @@
                  (init (xae-mtp-sub (nth 1 b) (if isstar nsc sc) mlex env))
                  (nlhs (cond
                          ((xae-mtp-hole-p lhs) (xae-mtp-hole lhs mlex env))
-                         ((pairp lhs) (list (car lhs) (xae-mtp-rw-type (nth 1 lhs) mlex env)))
+                         ((pairp lhs) (list (car lhs) (xae-mtp-rw-rtype (nth 1 lhs) mlex env (if isstar nsc sc))))
                          (t lhs))))
             (xae-mtp-bnds-loop (cdr bnds) sc isstar (xae-mtp-bind lhs nsc) mlex env (cons (list nlhs init) acc))))
          (t (xae-mtp-bnds-loop (cdr bnds) sc isstar (xae-mtp-bind b nsc) mlex env (cons b acc))))))))
@@ -955,7 +955,7 @@
                                   (equal (string-downcase (str (car after))) "->")
                                   (pairp (cdr after)))))
                 (if hasret
-                  (let ((nret (xae-mod-rw-type (cadr after) (xae-mod-env-tpset env) env)))
+                  (let ((nret (xae-mod-rw-ret-sig (cadr after) nlex env)))
                     (cons hd (cons nparams (cons (car after) (cons nret (xae-mod-rw-exprs (cddr after) nlex env))))))
                   (cons hd (cons nparams (xae-mod-rw-exprs after nlex env))))))
              ((and (equal hn "case") (pairp args) (xae-mod-all-proper-pairs-p (cdr args)))
@@ -1129,7 +1129,7 @@
                     (t (list (xae-mod-rw-type t0 tpset env) (xae-mod-rw-expr p0 (put lex "result" t) env)))))))))
           (t
            (list (xae-mod-rw-type t0 tpset env) (xae-mod-rw-expr p0 (put lex "result" t) env)))))
-      (xae-mod-rw-type rawret tpset env))))
+      (xae-mod-rw-type-lex rawret tpset env (put lex "result" t)))))
 
 ;; Rewrites leading requires/decreases/ensures contract clauses (binding result in ensures) followed by body forms.
 (def xae-mod-rw-contracts-body (xs lex env acc)
@@ -1151,7 +1151,7 @@
 ;; the same environment in macro-time mode: templates are qualified and flowing helpers are called through their copies
 (def xae-mod-env-mt (env)
   (vec (at env 0) (at env 1) (at env 2) (at env 3) (at env 4) (at env 5)
-       (at env 6) t (at env 8) (at env 9) (at env 10) (xae-mod-env-tpset env)))
+       (at env 6) t (at env 8) (at env 9) (at env 10) (xae-mod-env-tpset env) (vec-get-or env 12 (map))))
 
 ;; names of the module's function definitions that some flowing position names (they get a macro-time copy)
 (def xae-mfl-copyset (forms fv acc)
@@ -1205,7 +1205,9 @@
      (let ((sp (car fields)))
        (if (and (pairp sp) (pairp (cdr sp)))
          (xae-mod-rw-struct-fields (cdr fields) tpset env
-           (cons (cons (car sp) (cons (xae-mod-rw-type (cadr sp) tpset env) (cddr sp))) acc))
+           (cons (cons (car sp) (cons (xae-mod-rw-type-lex (cadr sp) tpset env (xae-t12-field-lex sp))
+                                      (xae-t12-mod-rw-field-tail sp env)))
+                 acc))
          (xae-mod-rw-struct-fields (cdr fields) tpset env (cons sp acc)))))))
 
 ;; Prepends the reversed accumulator onto tail (restoring source order before an improper tail).
@@ -1282,7 +1284,7 @@
   (if (not (and (pairp rest) (symbolp (car rest)) (not (null (car rest)))
              (equal (string-downcase (str (car rest))) "->") (pairp (cdr rest))))
     rest
-    (let* ((nret (xae-mod-rw-type (cadr rest) tpset env))
+    (let* ((nret (xae-mod-rw-type-lex (cadr rest) tpset env (put lex "result" t)))
            (tail (cddr rest))
            (has (and (pairp tail) (xae-trait-cap-form-p (car tail))))
            (ctrs (xae-mod-rw-trait-ctrs (if has (cdr tail) tail) lex env nil))
@@ -1482,11 +1484,13 @@
                     (mrec (get (at env 6) mname))
                     (mfl (xae-mfl-module (cddr f)))
                     (menv (vec mname (at mrec 1) (at mrec 2) (at mrec 3) (map) (map) (at env 6) nil (cdr mfl) (car mfl)
-                            (if (fx= (len (car mfl)) 0) (map) (xae-mfl-copyset (cddr f) (car mfl) (map))))))
+                            (if (fx= (len (car mfl)) 0) (map) (xae-mfl-copyset (cddr f) (car mfl) (map))) (map)
+                            outer-types)))
                (xae-mod-rw-top-list-u outer-types (cddr f) menv (cons (cons env (cdr forms)) stk) acc)))
             ((equal hn "import")
              (let* ((res (xae-mod-process-import f curmod (at env 1) (at env 4) (at env 5) (at env 6)))
-                    (nenv (vec curmod (at env 1) (at env 2) (at env 3) (car res) (cdr res) (at env 6) nil (at env 8) (at env 9) (at env 10))))
+                    (nenv (vec curmod (at env 1) (at env 2) (at env 3) (car res) (cdr res) (at env 6) nil (at env 8) (at env 9)
+                            (at env 10) (vec-get-or env 11 (map)) (vec-get-or env 12 (map)))))
                (xae-mod-rw-top-list-u outer-types (cdr forms) nenv stk acc)))
             ((equal hn "export")
              (if (null curmod)
@@ -1813,7 +1817,8 @@
          (privmap (xae-mod-build-privmap-loop (map-keys modmap) modmap (map)))
          (topdefs (xae-mod-top-decl-defs forms modmap (at col 2) (at col 1)))
          (topmfl (if (fx= (len modmap) 0) (cons (map) nil) (xae-mfl-module forms)))
-         (env0 (vec nil topdefs (at col 2) (at col 3) (map) (map) modmap nil (cdr topmfl) (car topmfl) (map)))
+         (env0 (vec nil topdefs (at col 2) (at col 3) (map) (map) modmap nil (cdr topmfl) (car topmfl) (map) (map)
+                 outer-types))
          (rwp (xae-mod-rw-top-list-u outer-types forms env0 nil nil))
          (authcounts (if (fx= (len modmap) 0) (map) (xae-mod-build-authcounts (car rwp) (map)))))
     (vec (car rwp) privmap (cdr rwp) authcounts modmap)))
