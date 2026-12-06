@@ -1004,18 +1004,14 @@
 (def- exe-path-p ((bin any)) -> bool !fs-ro
   (and (stringp bin) (sh/file-p bin) (sh/exec-p bin)))
 
-;; Resolve prebuilt ext/ml/build/alien-ml-rt or compile a scratch copy in tmpdir.
+;; Resolves ALIEN_ML_RT_BIN or the source-hash verified rt-build-daemon cache, never an unchecked prebuilt
+;; binary that may predate the current ext/ml sources (tmpdir is kept for the call sites).
 (def ensure-rt-bin ((tmpdir str)) -> str (!fs !fs-ro !exec)
-  (let ((prebuilt "ext/ml/build/alien-ml-rt"))
-    (if (exe-path-p prebuilt)
-      prebuilt
-      (let* ((out-bin (sh/path-join tmpdir "alien-ml-rt"))
-             (cc (let ((c1 (sh/which "cc"))) (if (exe-path-p c1) c1 "gcc")))
-             (res (sh/exec-cmd (list cc "-O2" "-std=c11" "-pthread" "-Iext/ml"
-                                     "ext/ml/alien_ml_rt.c" "-o" out-bin "-lm" "-ldl") "")))
-        (if (not (fx= (at res 0) 0))
-          (error (cat "Failed to build alien-ml-rt: " (at res 1) "\n" (at res 2)))
-          out-bin)))))
+  (let ((env-bin (sh/getenv "ALIEN_ML_RT_BIN")))
+    (if (and (stringp env-bin) (fx> (len env-bin) 0))
+      (str env-bin)
+      (let ((r (rt/rt-build-daemon "." nil)))
+        (if (eq (car r) 'ok) (str (cdr r)) (error (cat "rt-build-daemon failed: " (str (cdr r)))))))))
 
 ;; Convert a list of f64 into an f32-vec.
 (def- list->f32-vec-loop ((xs (list f64)) (out !f32-vec) (i i64)) -> f32-vec
