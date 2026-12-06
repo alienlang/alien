@@ -182,9 +182,12 @@ xa_mod_trait_method_names(Ms, Mname, Acc) ->
             _Pv = xa_tr_chk_trait_entry(M, ("in module " ++ Mname)),
             Mh = case al_truthy(xa_mod_trait_def_entry_p(M)) of
                 true -> al_nth(1, M);
-                false -> case (is_list(M) andalso M =/= []) of
-                    true -> al_car(M);
-                    false -> nil
+                false -> case al_truthy(xa_trmp_assoc_entry_p(M)) of
+                    true -> xa_nth_safe(1, M);
+                    false -> case (is_list(M) andalso M =/= []) of
+                        true -> al_car(M);
+                        false -> nil
+                    end
                 end
             end,
             xa_mod_trait_method_names(
@@ -697,7 +700,7 @@ xa_mod_scan_body(Body, Mname, Exps, Defmap, Typmap, Adtset, FieldDecls, ModExpty
                                                                 al_cons(xa_mod_trait_decl_name(F, Mname), xa_mod_trait_method_names(al_cdr(al_cdr(F)), Mname, nil)),
                                                                 Defmap
                                                             ),
-                                                            Typmap,
+                                                            xa_trat_mod_assoc_types(F, Typmap),
                                                             Adtset,
                                                             FieldDecls,
                                                             ModExptyps

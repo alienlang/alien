@@ -1832,7 +1832,7 @@ xa_be_x64_scan_blk_frame(Insts, I, N, Mx, Fl) ->
             Op = case is_list(Op0) of
                 true -> Op0;
                 false -> case is_atom(Op0) of
-                    true -> symbol_to_string(Op0);
+                    true -> al_str(Op0);
                     false -> al_str(Op0)
                 end
             end,
@@ -1928,7 +1928,7 @@ xa_be_x64_scan_fn_frame(Blks, I, N, Mx, Fl) ->
                     TmOp = case is_list(TmOp0) of
                         true -> TmOp0;
                         false -> case is_atom(TmOp0) of
-                            true -> symbol_to_string(TmOp0);
+                            true -> al_str(TmOp0);
                             false -> al_str(TmOp0)
                         end
                     end,
@@ -2831,7 +2831,7 @@ xa_be_x64_load_const_reg(Op, Reg, BoxIntP, DataMap, St) ->
                         case al_truthy(xa_be_x64_fixnum_fits(A1)) of
                             true -> xa_be_x64_emit([4, Reg, (A1 * 8)], St);
                             false ->
-                                Pair = xa_cmod_intern_big(number_to_string(A1), al_nth(2, St)),
+                                Pair = xa_cmod_intern_big(al_str(A1), al_nth(2, St)),
                                 Lbl = xa_obj_sym("xbig_", al_car(Pair), al_cdr(Pair)),
                                 St1 = [al_nth(0, St), al_nth(1, St), al_cdr(Pair)],
                                 xa_be_x64_emit([16, Reg, Lbl], St1)
@@ -2953,7 +2953,7 @@ xa_be_x64_load_const_reg(Op, Reg, BoxIntP, DataMap, St) ->
                                                         false -> case (Kind =:= "bigint") of
                                                             true -> Dec = case is_list(Payload) of
                                                                 true -> Payload;
-                                                                false -> number_to_string(Payload)
+                                                                false -> al_str(Payload)
                                                             end,
                                                             Pair_4 = xa_cmod_intern_big(Dec, al_nth(2, St)),
                                                             Lbl_7 = xa_obj_sym("xbig_", al_car(Pair_4), al_cdr(Pair_4)),

@@ -395,6 +395,11 @@ pub fn xa_gtyp_cont_at(val: Val, env: Val, kstk: Val, state: Val, dyn_: Val) -> 
                 let vnm = fr[1];
                 let vexp = fr[2];
                 let oenv = fr[3];
+                let _bc = if (val == "__err__") {
+                    true
+                } else {
+                    xa_gtrec_chk_binder_cast(val, vexp, head(dyn_), "setq")
+                };
                 if ((val == "__err__") || (val.is_none() && (xa_gtyp_eff_cast_bad_p(vexp, head(dyn_))).is_none())) {
                     xa_gtyp_cont(val, oenv, rem, state, dyn_)
                 } else {
@@ -598,6 +603,7 @@ fn xa_gtyp_cont_at_11(val: Val, fr: Val, rem: Val, state: Val, dyn_: Val) -> Val
     } else if (cval == "__err__") {
         xa_gtyp_cont(declt, oenv, rem, state, dyn_)
     } else {
+        let _bc = xa_gtrec_chk_binder_cast(cval, declt, head(dyn_), "let binder");
         let ur0 = xa_gtyp_compat_one(cval, declt, dyn_);
         let ur = if al_truthy(&(head(ur0))) {
             ur0
@@ -622,6 +628,7 @@ fn xa_gtyp_cont_at_11(val: Val, fr: Val, rem: Val, state: Val, dyn_: Val) -> Val
                 (!(al_truthy(&(xa_gtyp_eff_sub_p(xa_gtyp_fn_eff(da), xa_gtyp_fn_eff(dk))))))) {
                 panic!("{}", concat("Capability error in ", concat(state[0], concat(": function effect ", concat(xa_gtyp_fmt_eff(xa_gtyp_fn_eff(da)), concat(" exceeds expected ", xa_gtyp_fmt_eff(xa_gtyp_fn_eff(dk))))))));
             } else {
+                let _w = xa_gtrec_raise_why(state, cval, declt, head(dyn_));
                 panic!("{}", concat("Type error in ", concat(state[0], concat(": let binding expected ", concat(xa_gtyp_fmt_eval(declt, head(dyn_), None), concat(", got ", xa_gtyp_fmt_eval(cval, head(dyn_), None)))))));
             }
         }
@@ -665,6 +672,7 @@ pub fn xa_gtyp_chk_ret(expr: Val, env: Val, exp: Val, state: Val, dyn_: Val) -> 
             (!(al_truthy(&(xa_gtyp_eff_sub_p(xa_gtyp_fn_eff(dtr), xa_gtyp_fn_eff(dexp))))))) {
             panic!("{}", concat("Capability error in ", concat(state[0], concat(": function effect ", concat(xa_gtyp_fmt_eff(xa_gtyp_fn_eff(dtr)), concat(" exceeds expected ", xa_gtyp_fmt_eff(xa_gtyp_fn_eff(dexp))))))));
         } else {
+            let _w = xa_gtrec_raise_why(state, tr, exp, head(dyn1));
             panic!("{}", concat("Type error in ", concat(state[0], concat(": return expected ", concat(xa_gtyp_fmt_eval(exp, head(dyn1), None), concat(", got ", xa_gtyp_fmt_eval(tr, head(dyn1), None)))))));
         }
     }
@@ -1880,6 +1888,8 @@ pub fn xa_inline_type_guard_base(vsym: Val, pt: Val, st0: Val) -> Val {
         vec![sym("__xa_b_vecp"), vsym]
     } else if (pt == "map") {
         vec![sym("__xa_b_mapp"), vsym]
+    } else if al_truthy(&(xa_typ_rec_code_p(pt))) {
+        xa_rec_guard_ast(vsym, pt, sym("inline"), st0)
     } else if (pt == "slice") {
         vec![sym("__xa_b_slicep"), vsym]
     } else if (pt == "strbuf") {

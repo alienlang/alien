@@ -2,6 +2,8 @@
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
@@ -330,8 +332,8 @@ function xafTimShadowedP(sym_2: unknown, bound: unknown): unknown {
   if (((sym_2 === null) || (bound === null))) {
     return null;
   } else {
-    const m = bound.get("__xaf_tim_defs__");
-    return (al_bool((!(m === null))) && al_bool((!(m.get(sym_2) === null))));
+    const m = (bound.get("__xaf_tim_defs__") ?? null);
+    return (al_bool((!(m === null))) && al_bool((!((m.get(sym_2) ?? null) === null))));
   }
 }
 
@@ -340,11 +342,11 @@ export function xafCoreUnshadowedP(sym_2: unknown, bound: unknown, fctx: unknown
   const topdefs = al_at(fctx, 2n);
   const mcnts = al_at(fctx, 3n);
   return (
-    al_bool((bound.get(sym_2) === null)) &&
+    al_bool(((bound.get(sym_2) ?? null) === null)) &&
     (
-      al_bool((topdefs.get(sym_2) === null)) &&
+      al_bool(((topdefs.get(sym_2) ?? null) === null)) &&
       (
-        al_bool((mcnts.get(sym_2) === null)) &&
+        al_bool(((mcnts.get(sym_2) ?? null) === null)) &&
         (
           al_bool((!(al_truthy(xafTimShadowedP(sym_2, bound))))) &&
           al_bool((!(al_truthy(xafHasMacP(sym_2, bound)))))
@@ -881,9 +883,9 @@ function xafTparamName(pn: unknown): unknown {
   }
 }
 
-/** Collect value type parameter names from a header list, skipping `!`-prefixed effect variables. */
+/** Collect value type parameter names from a header list, stopping at `:where` and skipping `!`-prefixed effect variables. */
 export function xafBindTparamsMap(pitems: unknown, bmap: unknown): unknown {
-  if ((pitems === null)) {
+  if (((pitems === null) || al_equal(xafSymLow(xafItemNode(head(pitems))), ":where"))) {
     return bmap;
   } else {
     const nm = xafTparamName(xafItemNode(head(pitems)));
@@ -1246,7 +1248,7 @@ export function xafCollectAliasConflicts(items: unknown, mmods: unknown, amap: u
         } else {
           const al0 = xafFindImpAlias(tail(tail(xs)));
           const al = ((al0 === null) ? modn : al0);
-          const prev = amap.get(al);
+          const prev = (amap.get(al) ?? null);
           const val = ((mmods.has(al) && (!(al_equal(al, modn)))) ? "__conflict__" : (((!(prev === null)) && (!(al_equal(prev, modn)))) ? "__conflict__" : modn));
           return xafCollectAliasConflicts(tail(items), mmods, mapPut(amap, al, val));
         }
@@ -1263,7 +1265,7 @@ export function xafCollectAliasConflicts(items: unknown, mmods: unknown, amap: u
 export function xafT1PutIfAllowed(t1Map: XafStrmap, cname: string, pfx: string, onlymap: unknown, hasOnly: unknown, impSyms: XafStrset, alias: unknown): XafStrmap {
   if ((t1Map.has(cname) ||
     ((alias === null) && impSyms.has(cname)) ||
-    (al_truthy(hasOnly) && (onlymap.get(cname) === null)))) {
+    (al_truthy(hasOnly) && ((onlymap.get(cname) ?? null) === null)))) {
     return t1Map;
   } else {
     return mapPut(t1Map, cname, (pfx + cname));
@@ -1307,7 +1309,7 @@ export function xafApplyImportToFctx(nd: unknown, fctx: unknown, mmods: unknown,
             (al_bool((!mmods.has("macros"))) && al_bool((!al_truthy(isLocalMod))))
           );
           const t1New = (
-            (al_truthy(isStdMacros) && ((alias === null) || al_equal(aconf.get(alias), "macros")))
+            (al_truthy(isStdMacros) && ((alias === null) || al_equal((aconf.get(alias) ?? null), "macros")))
               ? (() => {
                 const pfx = ((alias === null) ? "" : (alias + "/"));
                 const m1 = xafT1PutIfAllowed(t1Map, "when", pfx, onlymap, hasOnly, impSyms, alias);
@@ -1339,7 +1341,7 @@ export function xafApplyImportToFctx(nd: unknown, fctx: unknown, mmods: unknown,
               topdefs,
               mcnts,
               modLocals,
-              xafPutStrList(modExports.get(modn), impSyms),
+              xafPutStrList((modExports.get(modn) ?? null), impSyms),
               aliases2,
               hasOpaque,
               fileTopdefs
@@ -1368,17 +1370,17 @@ export function xafApplyImportToFctx(nd: unknown, fctx: unknown, mmods: unknown,
 /** Check whether a head symbol matches any currently active Tier 1 macro name (bare or aliased). */
 export function xafT1UsesNameP(t1Map: XafStrmap, nm: string): boolean {
   return (
-    al_equal(t1Map.get("when"), nm) ||
+    al_equal((t1Map.get("when") ?? null), nm) ||
     (
-      al_equal(t1Map.get("unless"), nm) ||
-      (al_equal(t1Map.get("when-let"), nm) || al_equal(t1Map.get("if-let"), nm))
+      al_equal((t1Map.get("unless") ?? null), nm) ||
+      (al_equal((t1Map.get("when-let") ?? null), nm) || al_equal((t1Map.get("if-let") ?? null), nm))
     )
   );
 }
 
 /** Test whether a list head is an active Tier 1 macro in the current lexical scope. */
 export function xafIsT1ActiveHeadP(hn: unknown, bound: unknown): unknown {
-  const fctx = bound.get("__xaf_fold_ctx__");
+  const fctx = (bound.get("__xaf_fold_ctx__") ?? null);
   if (((fctx === null) || (hn === null))) {
     return null;
   } else {
@@ -1388,7 +1390,7 @@ export function xafIsT1ActiveHeadP(hn: unknown, bound: unknown): unknown {
 
 /** Resolve the emitted name for a Tier 1 macro if imported and unshadowed in the current scope. */
 export function xafT1Target(cname: unknown, bound: unknown, fctx: unknown): unknown {
-  const target = (al_at(fctx, 0n)).get(cname);
+  const target = ((al_at(fctx, 0n)).get(cname) ?? null);
   if ((target === null)) {
     return null;
   } else if (al_truthy(xafCoreUnshadowedP(target, bound, fctx))) {
@@ -1997,26 +1999,7 @@ function xafSplitTraitImplHdr(hn: string, args: readonly (readonly unknown[])[])
       return [[a0, head(rest), head(tail(rest))], tail(tail(rest))];
     } else if ((al_equal(hn, "impl") &&
       pairp(rest) &&
-      al_truthy(xafImplConsShapeP(xafItemNode(a0))) &&
-      al_truthy((() => {
-        const a1Nd = xafItemNode(head(rest));
-        return (
-          al_eq(al_at(a1Nd, 0n), sym("list"))
-            ? (
-              pairp(al_at(a1Nd, 1n))
-                ? (
-                  pairp(tail(al_at(a1Nd, 1n)))
-                    ? (() => {
-                      const h1 = xafSymLow(xafItemNode(head(al_at(a1Nd, 1n))));
-                      return (al_bool((!(h1 === null))) && al_bool((!al_truthy(xafDefunHeadP(h1)))));
-                    })()
-                    : null
-                )
-                : null
-            )
-            : null
-        );
-      })()))) {
+      al_truthy(xafT15PimplHdrP(xafItemNode(a0), xafItemNode(head(rest)))))) {
       return [[a0, head(rest)], tail(rest)];
     } else {
       return [[a0], rest];
@@ -2025,8 +2008,8 @@ function xafSplitTraitImplHdr(hn: string, args: readonly (readonly unknown[])[])
 }
 
 /**
- * Name bound by one `trait` or `impl` member: the head of a bodyless method declaration, or the
- * defined name of a `def`/`def-`/`defun`/`defun-local` member (plain or parameterized header).
+ * Name bound by one `trait` or `impl` member: the head of a bodyless method declaration, an associated
+ * type `(:type Name ...)`, or the defined name of a `def`/`def-`/`defun`/`defun-local` member.
  */
 // local
 function xafTraitImplMemberName(nd: unknown): unknown {
@@ -2037,6 +2020,8 @@ function xafTraitImplMemberName(nd: unknown): unknown {
     const hn = xafSymLow(xafItemNode(head(xs)));
     if ((hn === null)) {
       return null;
+    } else if (al_equal(hn, ":type")) {
+      return xafT15AssocMemberName(nd);
     } else if (al_truthy(xafDefunHeadP(hn))) {
       if (pairp(tail(xs))) {
         return xafTypeHdrName(xafItemNode(head(tail(xs))));
@@ -2196,8 +2181,8 @@ export function xafCollectT2Macros(items: unknown, topdefs: unknown, mcnts: unkn
       if (((!(mlow === null)) &&
         al_truthy(xafValidMacroBinderP(mlow)) &&
         (!al_truthy(xafT2ReservedNameP(mlow))) &&
-        (mcnts.get(mlow) === 1n) &&
-        (topdefs.get(mlow) === null) &&
+        ((mcnts.get(mlow) ?? null) === 1n) &&
+        ((topdefs.get(mlow) ?? null) === null) &&
         al_eq(al_at(pnd, 0n), sym("list")))) {
         const [okp, params, pset] = xafT2ParseParams(al_at(pnd, 1n), new Map(), null);
         const tmpl = (al_truthy(okp) ? xafQqInner(bnd) : null);
@@ -2266,7 +2251,7 @@ export function xafPrognUnwrapOkP(nd: unknown, it: unknown, nb: unknown, fctx: u
 
 /** Tier 1 fold: rewrite `(if c body nil)` to `when` and `(if c nil body)` to `unless` with shrinkage/comment checks. */
 export function xafTryFoldIfT1(nd: unknown, bound: unknown): unknown {
-  const fctx = bound.get("__xaf_fold_ctx__");
+  const fctx = (bound.get("__xaf_fold_ctx__") ?? null);
   if (((fctx === null) ||
     (!(al_eq(al_at(nd, 0n), sym("list")))) ||
     (!(xafListLen(al_at(nd, 1n)) === 4n)))) {
@@ -2346,7 +2331,7 @@ export function xafTryFoldIfT1(nd: unknown, bound: unknown): unknown {
 
 /** Tier 1 fold: rewrite `(let ((v expr)) (if v then else))` to `when-let` or `if-let` when hygiene and comments hold. */
 export function xafTryFoldLetT1(nd: unknown, bound: unknown, flags: unknown): unknown {
-  const fctx = bound.get("__xaf_fold_ctx__");
+  const fctx = (bound.get("__xaf_fold_ctx__") ?? null);
   if (((fctx === null) ||
     (!(al_eq(al_at(nd, 0n), sym("list")))) ||
     (!(xafListLen(al_at(nd, 1n)) === 3n)))) {
@@ -2483,7 +2468,7 @@ export function xafTryFoldLetT1(nd: unknown, bound: unknown, flags: unknown): un
 export function xafGsScopeCollidesSymP(sym_2: unknown, gsScope: unknown, gsmap: unknown): unknown {
   if ((gsScope === null)) {
     return null;
-  } else if (al_equal(gsmap.get(head(gsScope)), sym_2)) {
+  } else if (al_equal((gsmap.get(head(gsScope)) ?? null), sym_2)) {
     return true;
   } else {
     return xafGsScopeCollidesSymP(sym_2, tail(gsScope), gsmap);
@@ -2495,7 +2480,7 @@ export function xafGsScopeCapturedByArgP(argNd: unknown, gsScope: unknown, gsmap
   if ((gsScope === null)) {
     return null;
   } else if (al_truthy((() => {
-    const mapped = gsmap.get(head(gsScope));
+    const mapped = (gsmap.get(head(gsScope)) ?? null);
     return ((!(mapped === null)) ? xafMentionsSym(argNd, mapped) : null);
   })())) {
     return true;
@@ -2513,7 +2498,7 @@ export function xafMatchGsBinder(gs: unknown, candNd: unknown, gsmap: unknown, r
     if ((!al_truthy(xafValidMacroBinderP(sym_2)))) {
       return [null, null, null, null];
     } else {
-      const prev = gsmap.get(gs);
+      const prev = (gsmap.get(gs) ?? null);
       if ((!(prev === null))) {
         if (al_equal(prev, sym_2)) {
           return [true, gsmap, revgs, cons(gs, newGs)];
@@ -2841,7 +2826,7 @@ function xafMatchTmplAtom(tnd: unknown, nd: unknown, menv: unknown, mst: unknown
     if ((al_truthy(xafListMemStr(gsScope, gs)) &&
       al_truthy(xafIsSymNode(nd)) &&
       ((!al_truthy(isHead)) || (!(al_truthy(xafIsCoreSymP(al_at(nd, 2n)))))) &&
-      al_equal(al_at(nd, 2n), gsmap.get(gs)))) {
+      al_equal(al_at(nd, 2n), (gsmap.get(gs) ?? null)))) {
       return mst;
     } else {
       return null;
@@ -2853,7 +2838,7 @@ function xafMatchTmplAtom(tnd: unknown, nd: unknown, menv: unknown, mst: unknown
     if ((al_truthy(xafIsSymNode(nd)) &&
       al_equal(sym_2, al_at(nd, 2n)) &&
       (!(al_truthy(xafGsScopeCollidesSymP(sym_2, gsScope, gsmap)))) &&
-      ((!al_truthy(isHead)) || (bound.get(sym_2) === null) || tloc.has(sym_2)) &&
+      ((!al_truthy(isHead)) || ((bound.get(sym_2) ?? null) === null) || tloc.has(sym_2)) &&
       (tloc.has(sym_2) || (!(al_truthy(xafTmplSymModUnsafeP(sym_2, fctx))))))) {
       return mst;
     } else {
@@ -2990,7 +2975,7 @@ export function xafMatchTmpl(tnd: unknown, nd: unknown, menv: unknown, mst: unkn
       ((!(gsScope === null)) && al_truthy(xafHasUserMacCallP(nd, bound))))) {
       return null;
     } else if (pmap.has(p)) {
-      const prev = pmap.get(p);
+      const prev = (pmap.get(p) ?? null);
       if ((al_truthy(xafNodeStructEq(head(prev), nd)) &&
         al_truthy(xafExprPureP(head(prev), tail(prev), fctx)) &&
         al_truthy(xafExprPureP(nd, bound, fctx)))) {
@@ -3038,12 +3023,12 @@ export function xafInstTmplItems(titems: unknown, pmap: unknown, gsmap: unknown,
 export function xafInstTmpl(tnd: unknown, pmap: unknown, gsmap: unknown): unknown {
   const unq = xafUnqInner(tnd);
   if ((!(unq === null))) {
-    return head(pmap.get(al_at(unq, 2n)));
+    return head((pmap.get(al_at(unq, 2n)) ?? null));
   } else {
     const k = al_at(tnd, 0n);
     if (al_eq(k, sym("atom"))) {
       if (al_truthy(xafIsGsNodeP(tnd))) {
-        const mapped = gsmap.get(al_at(tnd, 2n));
+        const mapped = (gsmap.get(al_at(tnd, 2n)) ?? null);
         return [sym("atom"), mapped, mapped, -1n, -1n, -1n, true];
       } else {
         return tnd;
@@ -3071,7 +3056,7 @@ export function xafBuildT2Args(params: unknown, pmap: unknown, acc: unknown): un
     if ((!pmap.has(p))) {
       return [null, null];
     } else {
-      return xafBuildT2Args(tail(params), pmap, cons(xafMkItem(null, head(pmap.get(p)), ""), acc));
+      return xafBuildT2Args(tail(params), pmap, cons(xafMkItem(null, head((pmap.get(p) ?? null)), ""), acc));
     }
   }
 }
@@ -3082,7 +3067,7 @@ export function xafTryOneT2Core(spec: unknown, nd: unknown, bound: unknown, fctx
   const mLow = al_at(spec, 1n);
   const params = al_at(spec, 2n);
   const tmpl = al_at(spec, 3n);
-  if (((!(bound.get(mLow) === null)) ||
+  if (((!((bound.get(mLow) ?? null) === null)) ||
     al_truthy(xafTimShadowedP(mLow, bound)) ||
     al_truthy(al_at(fctx, 7n)) ||
     al_truthy(xafT1UsesNameP(al_at(fctx, 0n), mLow)) ||
@@ -3158,7 +3143,7 @@ export function xafTryFoldT2Loop(specs: unknown, nd: unknown, bound: unknown, fc
 
 /** Entry point attempting Tier 2 macro folding on a list node when a fold context is active. */
 export function xafTryFoldT2(nd: unknown, bound: unknown, discoveryP: unknown): unknown {
-  const fctx = bound.get("__xaf_fold_ctx__");
+  const fctx = (bound.get("__xaf_fold_ctx__") ?? null);
   if (((fctx === null) || (!(al_eq(al_at(nd, 0n), sym("list")))) || (al_at(fctx, 1n) === null))) {
     return [null, nd];
   } else {
@@ -3376,8 +3361,8 @@ function xafXformTypeNode(nd: unknown, bound: unknown, flags: unknown): unknown 
     if ((items === null)) {
       return [null, nd];
     } else {
-      const tmap = bound.get("__xaf_types__");
-      const src = bound.get("__xaf_src__");
+      const tmap = (bound.get("__xaf_types__") ?? null);
+      const src = (bound.get("__xaf_src__") ?? null);
       const hdIt = head(items);
       const hn = xafSymLow(xafItemNode(hdIt));
       if (al_truthy(xafIsRefinementTypeP(nd, tmap))) {
@@ -3400,6 +3385,8 @@ function xafXformTypeNode(nd: unknown, bound: unknown, flags: unknown): unknown 
         } else {
           return [null, nd];
         }
+      } else if (al_truthy(xafT15RecordHeadP(hn))) {
+        return xafT15XformRecordType(nd, items, bound, flags, src);
       } else if (((al_equal(hn, "fn") || al_equal(hn, "function")) && pairp(tail(items)))) {
         return xafXformFnType(nd, items, bound, flags);
       } else if (al_equal(hn, "quote")) {
@@ -3501,6 +3488,8 @@ function xafTypeHasWrapP(nd: unknown, tmap: unknown): unknown {
         return true;
       } else if (al_truthy(xafIsRefinementTypeP(nd, tmap))) {
         return true;
+      } else if (al_truthy(xafT15RecordHeadP(hn))) {
+        return true;
       } else {
         return xafAnyP(
           tail(items),
@@ -3542,10 +3531,10 @@ function xafTagT12RetHdr(hdr: unknown, tmap: unknown): unknown {
 // local
 function xafDeclShadowedP(hn: string, bound: ReadonlyMap<unknown, unknown>): boolean {
   return (
-    (!(bound.get(hn) === null))
+    (!((bound.get(hn) ?? null) === null))
       ? true
       : (() => {
-        const ls = bound.get("__xaf_ldef_set__");
+        const ls = (bound.get("__xaf_ldef_set__") ?? null);
         return (al_bool((!(ls === null))) && al_bool(ls.has(hn)));
       })()
   );
@@ -3683,7 +3672,7 @@ export function xafXformScopeItems(items: unknown, bound: unknown, flags: unknow
     const nd = xafItemNode(it);
     const name = xafListHeadLow(nd);
     if (al_equal(name, "import")) {
-      const fctx2 = xafApplyImportToFctx(nd, bound.get("__xaf_fold_ctx__"), mmods, mexports, aconf);
+      const fctx2 = xafApplyImportToFctx(nd, (bound.get("__xaf_fold_ctx__") ?? null), mmods, mexports, aconf);
       const b2 = mapPut(bound, "__xaf_fold_ctx__", fctx2);
       return xafXformScopeItems(tail(items), b2, flags, mmods, mexports, aconf, cons(it, acc), anyChg);
     } else if (al_equal(name, "type")) {
@@ -4067,7 +4056,9 @@ function xafXformTraitMembers(items: unknown, isTrait: unknown, bound: unknown, 
         )
         : null
     );
-    if (al_truthy(defp)) {
+    if (al_truthy(xafT15AssocEntryP(nd))) {
+      return xafXformTraitMembers(tail(items), isTrait, bound, flags, cons(it, acc), anyChg);
+    } else if (al_truthy(defp)) {
       const [chg, nd2] = xafXformNode(nd, bound, flags);
       const it2 = (al_truthy(chg) ? xafItemWithNode(it, nd2) : it);
       return xafXformTraitMembers(tail(items), isTrait, bound, flags, cons(it2, acc), (al_truthy(anyChg) ? anyChg : chg));
@@ -4096,7 +4087,7 @@ function xafXformTraitImplForm(nd: unknown, hn: unknown, items: unknown, bound: 
     pairp(tail(hdr)) &&
     al_eq(al_at(h0, 0n), sym("list")) &&
     pairp(al_at(h0, 1n))) ? mapPut(bound, "__xaf_fn_tparams__", xafBindTparamsMap(al_at(h0, 1n), al_map_get_or(bound, "__xaf_fn_tparams__", new Map()))) : bound));
-  const [chg, ms] = xafXformTraitMembers(members, al_equal(hn, "trait"), b0, flags, null, null);
+  const [chg, ms] = xafXformTraitMembers(members, al_equal(hn, "trait"), b0, (al_truthy(xafT15NoFoldTraitImplP(hn, hdr, members)) ? xafT15FlagsNoFold(flags) : flags), null, null);
   return xafRetListIf(chg, cons(head(items), xafAppend(hdr, ms)), al_at(nd, 2n), nd);
 }
 
@@ -4223,20 +4214,21 @@ function xafXformDefunForm(nd: unknown, items: unknown, bound: unknown, flags: u
       : bound
   );
   const b2 = xafBindParamSpec(pNd, b1);
+  const [wchg, hdrNd2] = xafT15XformWhereHdr(hdrNd, bound);
   const [pchg, pNd2] = xafXformTypedBindersNode(pNd, b1, flags);
   const [hdr, rest1] = xafSkipDefunHeader(tail(tail(tail(items))));
   const [hchg, hdr2] = xafXformRetHdr(hdr, b1, flags);
   const [ctrs, body] = xafSkipDefunContracts(rest1, null);
   const [bchg, body2] = xafXformItems(body, b2, flags);
   return xafRetListIf(
-    (al_truthy(pchg) ? pchg : (al_truthy(hchg) ? hchg : bchg)),
+    (al_truthy(wchg) ? wchg : (al_truthy(pchg) ? pchg : (al_truthy(hchg) ? hchg : bchg))),
     cons(
       head(items),
       cons(
-        head(tail(items)),
+        (al_truthy(wchg) ? xafItemWithNode(head(tail(items)), hdrNd2) : head(tail(items))),
         cons(
           (al_truthy(pchg) ? xafItemWithNode(pIt, pNd2) : pIt),
-          xafAppend(xafTagT12RetHdr(hdr2, b1.get("__xaf_types__")), xafAppend(ctrs, body2))
+          xafAppend(xafTagT12RetHdr(hdr2, (b1.get("__xaf_types__") ?? null)), xafAppend(ctrs, body2))
         )
       )
     ),
@@ -4250,17 +4242,17 @@ function xafXformDefunForm(nd: unknown, items: unknown, bound: unknown, flags: u
 function xafXformModuleForm(nd: unknown, items: unknown, bound: unknown, flags: unknown): unknown {
   const modn = xafSymLow(xafItemNode(head(tail(items))));
   const mmacs = xafCollectModMacs(tail(tail(items)), null);
-  const mtypes = bound.get("__xaf_mtypes__");
+  const mtypes = (bound.get("__xaf_mtypes__") ?? null);
   const mb00 = xafAddMacNames(null, mmacs, bound);
   const mb0 = (
     ((!(modn === null)) && (!(mtypes === null)) && mtypes.has(modn))
-      ? mapPut(mb00, "__xaf_types__", mtypes.get(modn))
+      ? mapPut(mb00, "__xaf_types__", (mtypes.get(modn) ?? null))
       : mb00
   );
   if (al_truthy(al_at(flags, 4n))) {
-    const mmods = bound.get("__xaf_mmods__");
-    const mexports = bound.get("__xaf_mexports__");
-    const ftd = bound.get("__xaf_file_topdefs__");
+    const mmods = (bound.get("__xaf_mmods__") ?? null);
+    const mexports = (bound.get("__xaf_mexports__") ?? null);
+    const ftd = (bound.get("__xaf_file_topdefs__") ?? null);
     const mfctx = xafBuildFoldCtxInit(tail(tail(items)), true, ftd);
     const maconf = xafCollectAliasConflicts(tail(tail(items)), mmods, new Map());
     const mb = mapPut(mb0, "__xaf_fold_ctx__", mfctx);
@@ -4385,7 +4377,10 @@ export function xafXformNodeInner(nd: unknown, bound: unknown, flags: unknown): 
                   head(items),
                   cons(
                     (al_truthy(pchg) ? xafItemWithNode(pIt, pNd2) : pIt),
-                    xafAppend((al_truthy(any) ? xafTagT12RetHdr(lhdr2, bound.get("__xaf_types__")) : lhdr2), bd2)
+                    xafAppend(
+                      (al_truthy(any) ? xafTagT12RetHdr(lhdr2, (bound.get("__xaf_types__") ?? null)) : lhdr2),
+                      bd2
+                    )
                   )
                 ), al_at(nd, 2n), nd, bound, flags);
               } else {
@@ -4414,7 +4409,7 @@ export function xafXformNodeInner(nd: unknown, bound: unknown, flags: unknown): 
             {
               if (al_equal(hn, "if")) {
                 return xafXformIfForm(nd, bound, flags);
-              } else if ((al_equal(hn, "impl") && (bound.get(hn) === null) && (xafListLen(items) >= 2n))) {
+              } else if ((al_equal(hn, "impl") && ((bound.get(hn) ?? null) === null) && (xafListLen(items) >= 2n))) {
                 return xafXformTraitImplForm(nd, hn, items, bound, flags);
               } else {
                 return xafXformCallDefault(nd, items, bound, flags);
@@ -4422,7 +4417,7 @@ export function xafXformNodeInner(nd: unknown, bound: unknown, flags: unknown): 
             }
             case 116n:
             {
-              if ((al_equal(hn, "trait") && (bound.get(hn) === null) && (xafListLen(items) >= 2n))) {
+              if ((al_equal(hn, "trait") && ((bound.get(hn) ?? null) === null) && (xafListLen(items) >= 2n))) {
                 return xafXformTraitImplForm(nd, hn, items, bound, flags);
               } else {
                 return xafXformCallDefault(nd, items, bound, flags);

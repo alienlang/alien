@@ -107,12 +107,36 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // Write tagged nil into RA-scheduled dead GC slots before arena exit so stale arena pointers are not evacuated.

@@ -784,7 +784,7 @@ function xaMacAvlValsCollect(ks, tr, acc) {
   if ((ks === null)) {
     return acc;
   } else {
-    return xaMacAvlValsCollect(tail(ks), tr, cons(tr.get(head(ks)), acc));
+    return xaMacAvlValsCollect(tail(ks), tr, cons((tr.get(head(ks)) ?? null), acc));
   }
 }
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 142 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -707,13 +707,13 @@ def xar_cpp_fn_name_for(raw, _curmod, kw):
 
 # Resolve a type or ADT variant name to its C++20 PascalCase identifier, qualifying cross-namespace inline modules with `::`.
 def xar_cpp_lookup_pascal(raw, env, stbl, kw):
-    cm = xar_env_curmod(env)
+    cm = (None if (env is None) else xar_env_curmod(env))
     tmod, mem = xar_resolve_mod_sym(raw, True, env, stbl)
     if (not (tmod is None)):
         qlow = (tmod + "/" + string_downcase(mem))
         hit = (None if (stbl is None) else stbl.get(("__pascal_" + qlow)))
         mbase = xar_cpp_fix_head((xar_pascal_loop(mem, 0, al_len(mem), True, None) if (hit is None) else hit), kw)
-        if ((not (cm is None)) and al_equal(cm, tmod)):
+        if (al_equal(cm, tmod) and (not al_truthy(stbl.get("__cpp_erasure")))):
             return mbase
         else:
             return (xar_cpp_fmt_mod_path(tmod, kw) + "::" + mbase)
@@ -859,9 +859,62 @@ def xar_cpp_disambig_tparams(tps, kw, env, stbl, extra_names):
         taken = xar_cpp_add_str_set(extra_names, t2)
         return xar_cpp_disambig_tparams_loop(vtps, kw, taken, None, {})
 
+# Resolve explicitly qualified projection owners through module import aliases.
+# local
+def xar_cpp_projection_owner(ty, env, stbl):
+    if (al_truthy(stbl) and pairp(ty) and symbolp(head(ty))):
+        raw = string_downcase(str(head(ty)))
+        home = xar_key_mod(raw)
+        if al_truthy(home):
+            aliases = (xar_env_aliases(env) if al_truthy(env) else None)
+            return stbl.get(("__t15_assoc_" + (al_map_get_or(aliases, home, home) if al_truthy(aliases) else home) + "/" + xar_key_base(raw)))
+        else:
+            return xar_t15_projection_trait(ty, stbl)
+    else:
+        return None
+
+# Spell a projection as a member of its owning trait specialization.
+# local
+def xar_cpp_render_projection(ty, owner, kw, env, stbl, tpset) -> str:
+    tname = xar_cpp_trait_name_in(str(owner), env, stbl, kw)
+    aname = xar_cpp_pascal_ident(xar_key_base(str(head(ty))), kw)
+    targs = xar_strip_blk_cmts_list(xar_cpp_render_type_list(tail(ty), kw, env, stbl, tpset, None), None)
+    return ("typename " + tname + "<" + string_join(targs, ", ") + ">::" + aname)
+
+# Compare specialization arguments after resolving source aliases in the impl's scope.
+def xar_cpp_erased_t15_impl_key(rec, owner: str, st) -> str:
+    f = xar_impl_rec_form(rec)
+    kw = xar_cpp_kw_map()
+    env = xar_impl_rec_env(rec, [{}, {}, kw])
+    inner = map_put(map_put(map_put(st, "scope", al_or(xar_impl_rec_mod(rec), lambda: "")), "imports", xar_env_to_mod_ctx(env)), "match-impl", True)
+    stbl = map_put(map_put(st.get("renderer-stbl"), "__cpp_erasure", True), "__t11_int_name", "int64_t")
+    vars = xar_t15_binding_set(xar_impl_cons(f))
+    types = xar_map_list(xar_t15_impl_types(f), (lambda ty: xar_t15_resolve_type(ty, inner, 0)))
+    return (owner + "/" + string_join(
+        xar_strip_blk_cmts_list(xar_cpp_render_type_list(types, kw, env, stbl, vars, None), None),
+        ","
+    ))
+
+# Compare unjoined constructor names to distinguish a label clash from shared generic heads.
+# local
+def xar_cpp_t15_label_heads(types):
+    return xar_map_list(types, (lambda ty: string_downcase(str((head(ty) if pairp(ty) else ty)))))
+
+# Reject different impl labels that collapse to the same shared witness name.
+def xar_cpp_check_t15_labels(f, owner: str, st, seen):
+    types = xar_t15_impl_types(f)
+    key = ("witness/" + owner + "/" + xar_t15_witness_raw(owner, types))
+    old = seen.get(key)
+    if (al_truthy(old) and
+        (not al_equal(xar_cpp_t15_label_heads(types), xar_cpp_t15_label_heads(xar_t15_impl_types(old))))):
+        return xar_t15_erasure_error(f, old, owner, st)
+    else:
+        return map_put(seen, key, f)
+
 # Translate an Alien gradual type into idiomatic C++20 type syntax (`int64_t`, `double`, `std::vector`, `std::optional`, `AlBox`, etc.).
 def xar_cpp_render_type_tp(ty0, kw, env, stbl, tpset):
     ty = xar_canon_or_nil_ty(ty0)
+    owner = xar_cpp_projection_owner(ty, env, stbl)
     eff_tp = xar_eff_tpset(tpset, stbl)
     box_set = (None if (stbl is None) else stbl.get("__cpp_box_types"))
     if al_truthy(xar_t12_sym_lit_p(ty)):
@@ -872,6 +925,10 @@ def xar_cpp_render_type_tp(ty0, kw, env, stbl, tpset):
             xar_t12_refine_note(ty),
             "cpp"
         )
+    elif al_truthy(xar_t15_record_p(ty)):
+        return xar_t15_render_record(ty, "cpp", kw, env, stbl, eff_tp)
+    elif al_truthy(owner):
+        return xar_cpp_render_projection(ty, owner, kw, env, stbl, eff_tp)
     elif symbolp(ty):
         isb, nm = xar_strip_bang(string_downcase(str(ty)))
         raw_sym = (al_sub(str(ty), 1, al_len(str(ty))) if al_truthy(isb) else str(ty))
@@ -1346,37 +1403,40 @@ def xar_cpp_impl_protos(ds, env, stbl, acc: XarStrlist) -> str:
 # Render a Wave-T9C trait as a C++20 concept conjoined with its `:super` concepts: the impls provide
 # plain overloads, so the concept states exactly the call expressions a conforming type must support.
 def xar_cpp_render_trait_env(f, env, stbl):
-    traw, tyvar = xar_trait_hdr(f)
-    kw = xar_env_kw(env)
-    cm = xar_env_curmod(env)
-    tkey = xar_resolve_trait_key_env(traw, env, stbl)
-    cname = xar_cpp_trait_name_in(traw, env, stbl, kw)
-    tvlow = ("a" if al_equal(tyvar, "") else tyvar)
-    tv = xar_pascal_ident(tvlow, kw)
-    tpset = map_put({}, tvlow, tv)
-    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
-    ms = xar_trait_methods(f)
-    protos = xar_cpp_trait_impl_protos(xar_trait_impl_recs(tkey, stbl), tkey, cm, env, stbl, None)
-    ps = xar_cpp_concept_params(ms, env, stbl_tp, kw, tpset, {}, None)
-    reqs = xar_cpp_concept_reqs(ms, tkey, env, stbl_tp, kw, tpset, None)
-    sups = xar_map_list(
-        xar_trait_super_raws(f),
-        (lambda r: (xar_cpp_trait_name_in(r, env, stbl, kw) + "<" + tv + ">"))
-    )
-    sup_pfx = (
-        ""
-        if (sups is None)
-        else (string_join(sups, " && ") + ("" if al_num_eq(al_len(reqs), 0) else " && "))
-    )
-    return (("" if al_num_eq(al_len(protos), 0) else (protos + "\n")) + "// " + xar_cpp_sanitize_comment(xar_trait_note(cname), None) + "\n" + (
-        ""
-        if (sups is None)
-        else ("// Supertraits: every " + cname + " type also satisfies " + string_join(sups, ", ") + ".\n")
-    ) + "template <typename " + tv + ">\n" + (("concept " + cname + " = true;\n\n") if (al_num_eq(al_len(reqs), 0) and (sups is None)) else (("concept " + cname + " = " + sup_pfx + ";\n\n") if al_num_eq(al_len(reqs), 0) else ("concept " + cname + " = " + sup_pfx + "requires" + ("" if al_num_eq(al_len(ps), 0) else ("(" + ps + ")")) + " {\n" + reqs + "};\n\n"))) + (
-        ""
-        if (xar_trait_defaults(f) is None)
-        else ("// Default methods " + string_join(xar_trait_default_lows(f), ", ") + ": an impl omitting one forwards to its shared constrained template.\n\n")
-    ))
+    if al_truthy(xar_t15_trait_p(f)):
+        return xar_t15_cpp_render_trait(f, env, stbl)
+    else:
+        traw, tyvar = xar_trait_hdr(f)
+        kw = xar_env_kw(env)
+        cm = xar_env_curmod(env)
+        tkey = xar_resolve_trait_key_env(traw, env, stbl)
+        cname = xar_cpp_trait_name_in(traw, env, stbl, kw)
+        tvlow = ("a" if al_equal(tyvar, "") else tyvar)
+        tv = xar_pascal_ident(tvlow, kw)
+        tpset = map_put({}, tvlow, tv)
+        stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+        ms = xar_trait_methods(f)
+        protos = xar_cpp_trait_impl_protos(xar_trait_impl_recs(tkey, stbl), tkey, cm, env, stbl, None)
+        ps = xar_cpp_concept_params(ms, env, stbl_tp, kw, tpset, {}, None)
+        reqs = xar_cpp_concept_reqs(ms, tkey, env, stbl_tp, kw, tpset, None)
+        sups = xar_map_list(
+            xar_trait_super_raws(f),
+            (lambda r: (xar_cpp_trait_name_in(r, env, stbl, kw) + "<" + tv + ">"))
+        )
+        sup_pfx = (
+            ""
+            if (sups is None)
+            else (string_join(sups, " && ") + ("" if al_num_eq(al_len(reqs), 0) else " && "))
+        )
+        return (("" if al_num_eq(al_len(protos), 0) else (protos + "\n")) + "// " + xar_cpp_sanitize_comment(xar_trait_note(cname), None) + "\n" + (
+            ""
+            if (sups is None)
+            else ("// Supertraits: every " + cname + " type also satisfies " + string_join(sups, ", ") + ".\n")
+        ) + "template <typename " + tv + ">\n" + (("concept " + cname + " = true;\n\n") if (al_num_eq(al_len(reqs), 0) and (sups is None)) else (("concept " + cname + " = " + sup_pfx + ";\n\n") if al_num_eq(al_len(reqs), 0) else ("concept " + cname + " = " + sup_pfx + "requires" + ("" if al_num_eq(al_len(ps), 0) else ("(" + ps + ")")) + " {\n" + reqs + "};\n\n"))) + (
+            ""
+            if (xar_trait_defaults(f) is None)
+            else ("// Default methods " + string_join(xar_trait_default_lows(f), ", ") + ": an impl omitting one forwards to its shared constrained template.\n\n")
+        ))
 
 # Spell a parameterized impl's constraints as `Eq<A> && Show<B>` for its requires note.
 def xar_cpp_cons_note(cs, stbl, kw) -> str:
@@ -1400,28 +1460,31 @@ def xar_cpp_cons_note(cs, stbl, kw) -> str:
 # Render a Wave-T9C impl in C++20: each member becomes a plain overload of the trait method; a
 # top-level impl for an inline module's trait reopens that namespace so `m::cmp` finds the overload.
 def xar_cpp_render_impl_env(f, env, stbl):
-    traw, ty = xar_impl_hdr(f)
-    kw = xar_env_kw(env)
-    cm = xar_env_curmod(env)
-    tkey = xar_resolve_trait_key_env(traw, env, stbl)
-    tmod = xar_key_mod(tkey)
-    cname = xar_cpp_trait_name_in(traw, env, stbl, kw)
-    wraps = (
-        xar_cpp_impl_bool_wraps(f, xar_impl_members(f), tkey, env, stbl, None)
-        if (xar_trait_form_of(tkey, stbl) is None)
-        else ""
-    )
-    defs = xar_cpp_render_impl_defs(xar_cpp_impl_members_named(f, tkey, env, stbl), env, stbl, None)
-    body = ("// " + xar_cpp_sanitize_comment(("Alien impl (" + cname + " " + xar_ty_expr_label(ty) + ")"), None) + "\n" + (
-        ("// requires: " + xar_cpp_sanitize_comment(xar_cpp_cons_note(xar_impl_cons(f), stbl, kw), None) + " (checked by Alien; these overloads are declared unconstrained above the concept so it can see them)\n")
-        if al_truthy(xar_impl_param_p(f))
-        else ""
-    ) + defs + wraps)
-    if ((cm is None) and (not (tmod is None))):
-        ns = xar_cpp_fmt_mod_path(tmod, kw)
-        return ("namespace " + ns + " {\n\n" + body + "}  // namespace " + ns + "\n\n")
+    if al_truthy(xar_t15_impl_p(f, env, stbl)):
+        return xar_t15_cpp_render_impl(f, env, stbl)
     else:
-        return body
+        traw, ty = xar_impl_hdr(f)
+        kw = xar_env_kw(env)
+        cm = xar_env_curmod(env)
+        tkey = xar_resolve_trait_key_env(traw, env, stbl)
+        tmod = xar_key_mod(tkey)
+        cname = xar_cpp_trait_name_in(traw, env, stbl, kw)
+        wraps = (
+            xar_cpp_impl_bool_wraps(f, xar_impl_members(f), tkey, env, stbl, None)
+            if (xar_trait_form_of(tkey, stbl) is None)
+            else ""
+        )
+        defs = xar_cpp_render_impl_defs(xar_cpp_impl_members_named(f, tkey, env, stbl), env, stbl, None)
+        body = ("// " + xar_cpp_sanitize_comment(("Alien impl (" + cname + " " + xar_ty_expr_label(ty) + ")"), None) + "\n" + (
+            ("// requires: " + xar_cpp_sanitize_comment(xar_cpp_cons_note(xar_impl_cons(f), stbl, kw), None) + " (checked by Alien; these overloads are declared unconstrained above the concept so it can see them)\n")
+            if al_truthy(xar_impl_param_p(f))
+            else ""
+        ) + defs + wraps)
+        if ((cm is None) and (not (tmod is None))):
+            ns = xar_cpp_fmt_mod_path(tmod, kw)
+            return ("namespace " + ns + " {\n\n" + body + "}  // namespace " + ns + "\n\n")
+        else:
+            return body
 
 # Render the member definitions of a C++20 impl as overloads of the trait method name.
 def xar_cpp_render_impl_defs(ds, env, stbl, acc: XarStrlist) -> str:
@@ -2204,6 +2267,11 @@ def xar_cpp_render_call_args(xs, ptys, callee_tpset, env, ty_env, stbl, acc):
             if (a is None)
             else None
         )
+        str_to_tparam = (
+            (xar_cpp_ty_mentions_tpset_p(et0, callee_tpset) if (not (et0 is None)) else None)
+            if stringp(a)
+            else None
+        )
         et = (
             None
             if ((not (et0 is None)) and
@@ -2212,7 +2280,7 @@ def xar_cpp_render_call_args(xs, ptys, callee_tpset, env, ty_env, stbl, acc):
             else et0
         )
         et_str = (None if (et is None) else xar_cpp_render_type(et, xar_env_kw(env), ty_env, stbl))
-        s = (nil_generic if stringp(nil_generic) else (xar_cpp_render_typed_expr(a, et_str, env, stbl) if (stringp(et_str) and (al_len(et_str) > 0)) else xar_cpp_render_expr(a, env, stbl)))
+        s = (nil_generic if stringp(nil_generic) else (("std::string(" + xar_cpp_escape_str(a) + ")") if al_truthy(str_to_tparam) else (xar_cpp_render_typed_expr(a, et_str, env, stbl) if (stringp(et_str) and (al_len(et_str) > 0)) else xar_cpp_render_expr(a, env, stbl))))
         return xar_cpp_render_call_args(tail(xs), rem_pt, callee_tpset, env, ty_env, stbl, cons(s, acc))
     else:
         return reverse(cons(xar_cpp_render_expr(xs, env, stbl), acc))
@@ -2578,6 +2646,32 @@ def xar_cpp_render_typed_expr(expr, rty, env, stbl):
         (xar_env_rmap(env).get(str(expr)) is None) and
         al_truthy(xar_adt_zero_field_in_p(expr, env, stbl))):
         return xar_cpp_render_adt_lit_ty(str(expr), None, env, stbl, rty_res)
+    elif (stringp(rty_res) and
+        (al_len(rty_res) > 0) and
+        pairp(expr) and
+        symbolp(head(expr)) and
+        (not (xar_t15_cpp_generic_targs(str(head(expr)), rty_res, env, stbl) is None))):
+        hn = str(head(expr))
+        targs = xar_t15_cpp_generic_targs(hn, rty_res, env, stbl)
+        fn = xar_cpp_env_lookup(hn, env, stbl)
+        vals = xar_cpp_render_expr_list(tail(expr), env, stbl, None)
+        return xar_fmt_delim((fn + targs + "("), ")", vals, "  ", None, 88)
+    elif (stringp(rty_res) and
+        (al_len(rty_res) > 0) and
+        pairp(expr) and
+        symbolp(head(expr)) and
+        al_truthy((
+            lambda hn, rc:
+                (
+                    (
+                        al_bool((not al_equal(rc, "AlVal"))) and
+                        (al_bool((not al_equal(rc, "auto"))) and al_bool((not al_equal(rc, "void"))))
+                    )
+                    if al_truthy(al_or(xar_str_eq2(hn, "get", "map-get"), lambda: xar_str_eq2(hn, "get-or", "map-get-or")))
+                    else None
+                )
+        )(str(head(expr)), xar_strip_blk_cmts(rty_res)))):
+        return ("al_narrow<" + xar_strip_blk_cmts(rty_res) + ">(" + xar_cpp_render_expr(expr, env, stbl) + ")")
     elif (symbolp(expr) and stringp(rty_res) and (al_len(rty_res) > 0) and (not (stbl is None))):
         v = xar_cpp_render_expr(expr, env, stbl)
         lt0 = xar_cpp_binding_ty(v, stbl)
@@ -3132,6 +3226,7 @@ def xar_cpp_render_builtin_expr(expr, env, stbl):
         hn,
         n,
         xar_cpp_m_call(args, env, stbl),
+        (al_equal(hn, "__xar_t15_call"))(xar_t15_cpp_render_call(args, env, stbl)),
         (
             al_bool((not al_truthy(xar_cpp_special_head_p(hn)))) and
             al_bool((not (xar_env_rmap(env).get(hn) is None)))

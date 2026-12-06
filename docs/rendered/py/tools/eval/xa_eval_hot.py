@@ -39,6 +39,11 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
+def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default
+    if not isinstance(v, list): raise TypeError("vec-get-or: expected vec")
+    if type(i) is not int: raise TypeError("index must be an integer")
+    k = i + len(v) if i < 0 else i
+    return v[k] if 0 <= k < len(v) else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_traits.aln.
@@ -320,7 +325,10 @@ def xae_xat_audit_top_def(f, smap):
         decs = al_at(cinfo, 2)
         body = al_at(cinfo, 3)
         sh0 = xae_xat_shadow_params(params, {}, tpset, smap)
-        xae_tcall_chk_body(body, params, tpset, al_at(hinfo, 5), smap)
+        if (al_vec_get_or(hinfo, 6, None) is None):
+            xae_tcall_chk_body(body, params, tpset, al_at(hinfo, 5), smap)
+        else:
+            True
         xae_xat_audit_def_parts(body, reqs, ens, decs, sh0, rty, smap, True)
         if (not (smap.get(sym("__xat_any_gen")) is None)):
             return xae_xat_roots(xae_xat_heads_all(body), {}, smap, None)
@@ -699,7 +707,9 @@ def xae_eval_def_form(args, lenv, genv):
         smap = xae_genv_structs(genv)
         _trm = xae_chk_not_trait_method(fname, smap)
         cns = al_at(hinfo, 5)
+        wcons = al_vec_get_or(hinfo, 6, None)
         _cns = xae_validate_constraints(cns, str(fname), smap)
+        _wcns = xae_t15_validate_where_cons(wcons, str(fname), al_at(hinfo, 2), smap)
         tpset = (al_at(hinfo, 2) if pairp(head(args)) else al_map_get_or(smap, sym("__all_tparams"), {}))
         effset = al_at(hinfo, 4)
         pinfo = xae_parse_params_with_reqs(head(tail(args)), "defun", smap, tpset, effset)
@@ -728,7 +738,21 @@ def xae_eval_def_form(args, lenv, genv):
         _qchk = xae_validate_exprs_types(reqs, smap, tpset, effset)
         _echk = xae_validate_exprs_types(ens, smap, tpset, effset)
         _dchk = xae_validate_exprs_types(decs, smap, tpset, effset)
-        _tcall = xae_tcall_chk_body(body, head(tail(args)), tpset, cns, smap)
+        _tcall = (
+            xae_tcall_chk_body(body, head(tail(args)), tpset, cns, smap)
+            if (wcons is None)
+            else xae_t15_chk_def_hdr_and_body(
+                str(fname),
+                al_at(hinfo, 1),
+                cns,
+                wcons,
+                head(tail(args)),
+                has_ret,
+                head(rpair),
+                body,
+                smap
+            )
+        )
         cbody = xae_tcon_wrap_body(body, xae_tcon_spec(cns, head(tail(args)), None))
         clenv = (
             cons(cons(sym("__xa_tscope"), cons(tpset, effset)), lenv)

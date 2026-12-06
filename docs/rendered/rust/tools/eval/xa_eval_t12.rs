@@ -220,7 +220,10 @@ pub fn xae_t12_rt_lenvar(rt: Val, pts: Val, vals: Val) -> Val {
 
 /// Heads that already spell a parameterized constructor or a quoted singleton, so they never base a refinement.
 pub fn xae_t12_refine_bad_head_p(s: String) -> bool {
-    al_or(xae_builtin_type_ctor_p(s), || al_or(xae_typed_vec_head_p(s), || (s == "quote")))
+    al_or(
+        xae_builtin_type_ctor_p(s),
+        || al_or(xae_typed_vec_head_p(s), || ((s == "quote") || ((s == "record") || (s == "!record"))))
+    )
 }
 
 /// True when every element of a proper list is a pair, the shape each refinement predicate must have.
@@ -450,7 +453,7 @@ pub fn xae_t12_preds_for(texpr: Val, smap: Val, tpset: Val, to: Val) -> Val {
     } else {
         let r = xae_t12_refine_of(texpr, smap, tpset);
         if r.is_none() {
-            None
+            xae_t15_rec_refine_preds(texpr, smap, tpset, to)
         } else {
             xae_t12_subst_preds(tail(r), head(r), to, None)
         }

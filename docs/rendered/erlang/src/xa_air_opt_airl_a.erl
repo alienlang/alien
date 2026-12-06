@@ -61,7 +61,7 @@ xa_air_opt_i64_wrap(N) ->
 
 %% Allocates a fresh suffixed SSA or block name that does not collide with existing keys in valtbl.
 xa_air_opt_fresh_var(Pfx, Id, Valtbl) ->
-    Cand = (Pfx ++ number_to_string(Id)),
+    Cand = (Pfx ++ al_str(Id)),
     case ((not (Valtbl =:= nil orelse Valtbl =:= [])) andalso maps:is_key(Cand, Valtbl)) of
         true -> xa_air_opt_fresh_var(Pfx, al_wrap((Id + 1)), Valtbl);
         false -> al_cons(Cand, al_wrap((Id + 1)))

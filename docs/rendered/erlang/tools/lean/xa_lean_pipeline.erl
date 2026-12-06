@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 213 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xal_thread_bad_head_p/1, xal_has_thread_loop/1, xal_thread_used_loop/2, xal_thread_fresh/2, xal_thread_apply_step/2, xal_thread_build_letstar/5, xal_thread_expand_list/4, xal_thread_expand_bnds/4, xal_thread_expand_cond/4, xal_thread_expand_case/4, xal_thread_expand_match/4, xal_thread_expand_expr/3, xal_thread_expand_params/4, xal_thread_expand_rest/3, xal_thread_expand_top_loop/4, xal_expand_thread_forms/1, xal_fail_mv4/1, xal_pat_has_or_p/1, xal_pats_have_or_p/1, xal_pat_disj_count/1, xal_pat_disj_count_sum/2, xal_pat_disj_count_prod/2, xal_pat_disjuncts/1, xal_pat_disjuncts_alts/2, xal_pat_combos/1, xal_pat_combos_each/3, xal_cons_each/2, xal_mnorm_pat/1, xal_mnorm_clauses/2, xal_mnorm_match_form/1, xal_mnorm_eval/2, xal_mnorm_cont/2, xal_fail_vec4/1, xal_collect_stk_from_defuns/2, xal_collect_stk_from_laws/2, xal_translate_validate/5, xal_collect_req_names/3, xal_find_req_mention/2, xal_check_untyped_req_calls/3, xal_translate_emit_opts/7, xal_translate_emit/6, xal_roots_prune/2, xal_translate_program_opts/3, xal_translate_program_roots/4, xal_translate_program/2, xal_t9c_precheck_raw/1]).
+-export([xal_thread_bad_head_p/1, xal_has_thread_loop/1, xal_thread_used_loop/2, xal_thread_fresh/2, xal_thread_apply_step/2, xal_thread_build_letstar/5, xal_thread_expand_list/4, xal_thread_expand_bnds/4, xal_thread_expand_cond/4, xal_thread_expand_case/4, xal_thread_expand_match/4, xal_thread_expand_expr/3, xal_thread_expand_params/4, xal_thread_expand_rest/3, xal_thread_expand_top_loop/4, xal_expand_thread_forms/1, xal_fail_mv4/1, xal_pat_has_or_p/1, xal_pats_have_or_p/1, xal_pat_disj_count/1, xal_pat_disj_count_sum/2, xal_pat_disj_count_prod/2, xal_pat_disjuncts/1, xal_pat_disjuncts_alts/2, xal_pat_combos/1, xal_pat_combos_each/3, xal_cons_each/2, xal_mnorm_pat/1, xal_mnorm_clauses/2, xal_mnorm_match_form/1, xal_mnorm_eval/2, xal_mnorm_cont/2, xal_fail_vec4/1, xal_collect_stk_from_defuns/2, xal_collect_stk_from_laws/2, xal_translate_validate/5, xal_collect_req_names/3, xal_find_req_mention/2, xal_check_untyped_req_calls/3, xal_translate_emit_opts/8, xal_translate_emit/6, xal_roots_prune/2, xal_translate_program_opts/3, xal_translate_program_roots/4, xal_translate_program/2, xal_t9c_precheck_raw/1]).
 
 %% Rejects special forms and declarations from being used as thread-last (`->>`) pipeline steps.
 xal_thread_bad_head_p(Hn) ->
@@ -897,8 +897,9 @@ xal_prelude_axiom_audits(SPre, Body, UsePre) ->
             end
     end.
 
-%% Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import.
-xal_translate_emit_opts(ModName, Defuns, TdeclsOrd, Laws, DefMap, Tenv, UsePre) ->
+%% Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import;
+%% `rec-preds` is the Lean text of the Wave-T15 record shape predicates, emitted after the type declarations.
+xal_translate_emit_opts(ModName, Defuns, TdeclsOrd, Laws, DefMap, Tenv, UsePre, RecPreds) ->
     Cg = xal_build_callgraph_loop(Defuns, DefMap, #{}),
     Cyc = xal_find_cycles(Defuns, Cg),
     {values, Nf, Mut} = xal_fuel_closures(Cg, Cyc),
@@ -951,7 +952,7 @@ xal_translate_emit_opts(ModName, Defuns, TdeclsOrd, Laws, DefMap, Tenv, UsePre) 
                                 false ->
                                     SRecT = (al_at(MutTRes, 1) ++ al_at(WrapTRes, 1)),
                                     SLaws = xal_emit_laws_loop(Laws, Nf, DefMap, Cg, Tenv, nil),
-                                    Body = bytes_concat([STypes, SNonf, SMut, SWrap, SRecT, SLaws]),
+                                    Body = bytes_concat([STypes, RecPreds, SNonf, SMut, SWrap, SRecT, SLaws]),
                                     Out = bytes_concat([SPre, Body, xal_prelude_axiom_audits(SPre, Body, UsePre), "end ", ModName, "\n"]),
                                     Dcnt = xal_proper_list_len(Defuns),
                                     Lcnt = xal_count_lines(Out),
@@ -963,7 +964,7 @@ xal_translate_emit_opts(ModName, Defuns, TdeclsOrd, Laws, DefMap, Tenv, UsePre) 
 
 %% Runs call-graph/SCC/fuel analysis and emits the standalone Lean 4 namespace with inline prelude.
 xal_translate_emit(ModName, Defuns, TdeclsOrd, Laws, DefMap, Tenv) ->
-    xal_translate_emit_opts(ModName, Defuns, TdeclsOrd, Laws, DefMap, Tenv, nil).
+    xal_translate_emit_opts(ModName, Defuns, TdeclsOrd, Laws, DefMap, Tenv, nil, "").
 
 %% Test for a possible normalizer target before rebuilding ordinary programs. Dotted and quoted data can
 %% trigger the slow path, but no match/recv-match head that the rewriter could visit is missed.
@@ -1151,7 +1152,7 @@ xal_translate_program_roots(Forms0, ModName, UsePre, Roots) ->
                 true -> xal_mnorm_eval(Forms0, nil);
                 false -> al_cons(true, Forms0)
             end
-        ), a__pc(xal_t9c_precheck_raw(nforms)), mforms(xal_expand_modules(nforms)), tforms(xal_t9c_desugar(mforms)), forms1(xal_expand_thread_forms(tforms)), forms(
+        ), a__pc(xal_t9c_precheck_raw(nforms)), mforms(xal_expand_modules(nforms)), t15(xal_t15_desugar(mforms)), tforms(xal_t9c_desugar(al_car(t15))), forms1(xal_expand_thread_forms(tforms)), forms(
             case (Roots =:= nil orelse Roots =:= []) of
                 true -> al_cons(true, forms1);
                 false -> xal_roots_prune(forms1, Roots)
@@ -1171,7 +1172,7 @@ xal_translate_program_roots(Forms0, ModName, UsePre, Roots) ->
                     case al_null(al_car(T14)) of
                         true -> {values, nil, al_cdr(T14), 0, 0};
                         false ->
-                            R = xal_translate_emit_opts(ModName, Defuns, al_cdr(Vres), Laws, DefMap, Tenv, UsePre),
+                            R = xal_translate_emit_opts(ModName, Defuns, al_cdr(Vres), Laws, DefMap, Tenv, UsePre, al_cdr(t15)),
                             {values, al_at(R, 0), al_at(R, 1), al_at(R, 2), al_at(R, 3)}
                     end
             end
@@ -1873,12 +1874,14 @@ xal_t9c_precheck_trait_body(Xs) ->
                 true -> M = al_car(Xs),
                 H = string:lowercase(al_str(al_car(M))),
                 Nm = case ((H =:= "def") orelse (H =:= "defun")) of
-                    true ->
-                        case al_pairp(al_car(al_cdr(M))) of
-                            true -> al_car(al_car(al_cdr(M)));
-                            false -> al_car(al_cdr(M))
-                        end;
-                    false -> al_car(M)
+                    true -> case al_pairp(al_car(al_cdr(M))) of
+                        true -> al_car(al_car(al_cdr(M)));
+                        false -> al_car(al_cdr(M))
+                    end;
+                    false -> case (H =:= ":type") of
+                        true -> al_car(al_cdr(M));
+                        false -> al_car(M)
+                    end
                 end,
                 case al_truthy(xal_t9c_slash_sym_p(Nm)) of
                     true -> al_cons(nil, ("Trait error: invalid trait method name " ++ al_str(Nm)));

@@ -268,7 +268,7 @@ export namespace acr_tls_crypto {
     const cIv = hkdfExpandLabelImpl(cHs, "iv", "", 12n);
     const sKey = hkdfExpandLabelImpl(sHs, "key", "", keyLen);
     const sIv = hkdfExpandLabelImpl(sHs, "iv", "", 12n);
-    return new Map([
+    return new Map<any, any>([
       [sym("hs-secret"), hsSecret],
       [sym("c-hs"), cHs],
       [sym("s-hs"), sHs],
@@ -289,7 +289,7 @@ export namespace acr_tls_crypto {
     const cIv = hkdfExpandLabelImpl(cAp, "iv", "", 12n);
     const sKey = hkdfExpandLabelImpl(sAp, "key", "", keyLen);
     const sIv = hkdfExpandLabelImpl(sAp, "iv", "", 12n);
-    return new Map([
+    return new Map<any, any>([
       [sym("c-key"), cKey],
       [sym("c-iv"), cIv],
       [sym("s-key"), sKey],

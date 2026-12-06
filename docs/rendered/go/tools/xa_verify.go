@@ -77,12 +77,36 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -103,11 +127,12 @@ func alPut(m any, k, v any) any {
 	return m
 }
 
-// Execute all 27 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
+// Execute all 28 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
 // or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, T7 types/effects, R6, typed lets, W8
 // fixes, T9A unions/pid/&rest, trap model, contract guards, R29 contract-mode exploits, R32 and R34 contract/trap-model gaps,
 // T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2,
-// T12 singleton symbol unions & exhaustive case, polymorphic length-indexed vectors, refinement aliases).
+// T12 singleton symbol unions & exhaustive case, polymorphic length-indexed vectors, refinement aliases,
+// T15 multi-parameter traits, associated types and typed structural records).
 // !caps: (!io !try)
 func xanRunSelfTest() any {
 	t0 := sysTimeNs()
@@ -138,6 +163,7 @@ func xanRunSelfTest() any {
 	p25 := xanStT9cTraitsConstrainedGenerics()
 	p26 := xanStT11IntNumModtraitsV2()
 	p27 := xanStT12SymPolyvecRefine()
+	p28 := xanStT15TraitsRecords()
 	ok := alAnd(
 		p1,
 		func() any {
@@ -210,7 +236,12 @@ func xanRunSelfTest() any {
 																																															return alAnd(
 																																																p24,
 																																																func() any {
-																																																	return alAnd(p25, func() any { return alAnd(p26, func() any { return p27 }) })
+																																																	return alAnd(
+																																																		p25,
+																																																		func() any {
+																																																			return alAnd(p26, func() any { return alAnd(p27, func() any { return p28 }) })
+																																																		},
+																																																	)
 																																																},
 																																															)
 																																														},

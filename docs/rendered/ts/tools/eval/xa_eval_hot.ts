@@ -49,6 +49,12 @@ function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values wh
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
 }
+function al_vec_get_or(v: any, i: any, d: any): any { // negative i counts from the end; out of range returns default
+  if (!Array.isArray(v)) throw new TypeError("vec-get-or: expected vec");
+  const idx = al_idx(i);
+  const k = idx < 0 ? v.length + idx : idx;
+  return (k >= 0 && k < v.length) ? v[k] : d;
+}
 function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
   if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
   if (b === 0n) throw new Error("division by zero");
@@ -68,7 +74,7 @@ export function xaeXatExpandOne(calls: unknown, seen: unknown, smap: unknown, ac
     return [acc, seen];
   } else {
     const nm = head(calls);
-    if ((seen.has(nm) || (smap.get(stringToSymbol(("__xat_gcons:" + nm))) === null))) {
+    if ((seen.has(nm) || ((smap.get(stringToSymbol(("__xat_gcons:" + nm))) ?? null) === null))) {
       return xaeXatExpandOne(tail(calls), seen, smap, acc);
     } else {
       return xaeXatExpandOne(tail(calls), mapPut(seen, nm, true), smap, cons(nm, acc));
@@ -81,7 +87,7 @@ export function xaeXatExpand(frontier: unknown, seen: unknown, smap: unknown, ac
   if ((!pairp(frontier))) {
     return [acc, seen];
   } else {
-    const [a2, s2] = xaeXatExpandOne(smap.get(stringToSymbol(("__xat_gcalls:" + head(frontier)))), seen, smap, acc);
+    const [a2, s2] = xaeXatExpandOne((smap.get(stringToSymbol(("__xat_gcalls:" + head(frontier)))) ?? null), seen, smap, acc);
     return xaeXatExpand(tail(frontier), s2, smap, a2);
   }
 }
@@ -107,7 +113,7 @@ export function xaeXatRoots(calls: unknown, seen: unknown, smap: unknown, acc: u
     return xaeXatBfs(acc, 1n, seen, smap);
   } else {
     const nm = head(calls);
-    if ((seen.has(nm) || (smap.get(stringToSymbol(("__xat_gcons:" + nm))) === null))) {
+    if ((seen.has(nm) || ((smap.get(stringToSymbol(("__xat_gcons:" + nm))) ?? null) === null))) {
       return xaeXatRoots(tail(calls), seen, smap, acc);
     } else {
       return xaeXatRoots(tail(calls), mapPut(seen, nm, true), smap, cons(nm, acc));
@@ -293,8 +299,8 @@ export function xaeXatRegisterDef(fname: string, cns: unknown, params: unknown, 
   const low = stringDowncase(al_str(fname));
   const smap = xaeGenvStructs(genv);
   const gen = al_bool((!(cns === null)));
-  const anyGen = al_bool((!(smap.get(sym("__xat_any_gen")) === null)));
-  const anyTr = al_bool((!(smap.get(sym("__xat_any_trait")) === null)));
+  const anyGen = al_bool((!((smap.get(sym("__xat_any_gen")) ?? null) === null)));
+  const anyTr = al_bool((!((smap.get(sym("__xat_any_trait")) ?? null) === null)));
   const need = (al_truthy(gen) ? gen : anyGen);
   const rty = (al_truthy(hasRet) ? xaeXatDeclTyname(rawret, tpset, smap) : "");
   const heads = (al_truthy(need) ? xaeXatHeadsAll(body) : null);
@@ -364,9 +370,13 @@ export function xaeXatAuditTopDef(f: unknown, smap: unknown): unknown {
     const decs = al_at(cinfo, 2n);
     const body = al_at(cinfo, 3n);
     const sh0 = xaeXatShadowParams(params, new Map(), tpset, smap);
-    xaeTcallChkBody(body, params, tpset, al_at(hinfo, 5n), smap);
+    if ((al_vec_get_or(hinfo, 6n, null) === null)) {
+      xaeTcallChkBody(body, params, tpset, al_at(hinfo, 5n), smap);
+    } else {
+      true;
+    }
     xaeXatAuditDefParts(body, reqs, ens, decs, sh0, rty, smap, true);
-    if ((!(smap.get(sym("__xat_any_gen")) === null))) {
+    if ((!((smap.get(sym("__xat_any_gen")) ?? null) === null))) {
       return xaeXatRoots(xaeXatHeadsAll(body), new Map(), smap, null);
     } else {
       return true;
@@ -842,7 +852,9 @@ function xaeEvalDefForm(args: unknown, lenv: unknown, genv: unknown): unknown {
     const smap = xaeGenvStructs(genv);
     const _trm = xaeChkNotTraitMethod(fname, smap);
     const cns = al_at(hinfo, 5n);
+    const wcons = al_vec_get_or(hinfo, 6n, null);
     const _cns = xaeValidateConstraints(cns, al_str(fname), smap);
+    const _wcns = xaeT15ValidateWhereCons(wcons, al_str(fname), al_at(hinfo, 2n), smap);
     const tpset = (pairp(head(args)) ? al_at(hinfo, 2n) : al_map_get_or(smap, sym("__all_tparams"), new Map()));
     const effset = al_at(hinfo, 4n);
     const pinfo = xaeParseParamsWithReqs(head(tail(args)), "defun", smap, tpset, effset);
@@ -867,7 +879,21 @@ function xaeEvalDefForm(args: unknown, lenv: unknown, genv: unknown): unknown {
     const _qchk = xaeValidateExprsTypes(reqs, smap, tpset, effset);
     const _echk = xaeValidateExprsTypes(ens, smap, tpset, effset);
     const _dchk = xaeValidateExprsTypes(decs, smap, tpset, effset);
-    const _tcall = xaeTcallChkBody(body, head(tail(args)), tpset, cns, smap);
+    const _tcall = (
+      (wcons === null)
+        ? xaeTcallChkBody(body, head(tail(args)), tpset, cns, smap)
+        : xaeT15ChkDefHdrAndBody(
+          al_str(fname),
+          al_at(hinfo, 1n),
+          cns,
+          wcons,
+          head(tail(args)),
+          hasRet,
+          head(rpair),
+          body,
+          smap
+        )
+    );
     const cbody = xaeTconWrapBody(body, xaeTconSpec(cns, head(tail(args)), null));
     const clenv = (
       ((!(al_len(tpset) === 0n)) || (!(al_len(effset) === 0n)))
@@ -2115,7 +2141,8 @@ export function xaeEval(expr: unknown, genv: unknown): unknown {
   } else {
     const smap = xaeGenvStructs(genv);
     if (((!al_truthy(xaeXatDeclHeadP(expr))) &&
-      ((!(smap.get(sym("__xat_any_gen")) === null)) || (!(smap.get(sym("__xat_any_trait")) === null))))) {
+      ((!((smap.get(sym("__xat_any_gen")) ?? null) === null)) ||
+        (!((smap.get(sym("__xat_any_trait")) ?? null) === null))))) {
       xaeXatAuditForm(expr, new Map(), smap, null);
     } else {
       "";

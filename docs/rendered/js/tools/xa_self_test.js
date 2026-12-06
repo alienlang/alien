@@ -138,7 +138,7 @@ function xatParsePhases(cfg, v) {
 
 /** Parse all CLI flags (`--dir`, `--compiler`, `--eval`, `--linker`, `--cli`, `--only`, `--phases`, `--jobs`, `--worker`, etc.). */
 function xatParseArgsLoop(args, cfg) {
-  if (((args === null) || al_truthy(cfg.get("bad-arg")))) {
+  if (((args === null) || al_truthy((cfg.get("bad-arg") ?? null)))) {
     return cfg;
   } else {
     const a = head(args);
@@ -206,7 +206,9 @@ function xatParseArgsLoop(args, cfg) {
 /** Parse CLI arguments into a config map and reject mutually exclusive `--only` + `--phases`. */
 function xatParseArgs(args) {
   const cfg = xatParseArgsLoop(args, xatDefaultCfg());
-  if (((cfg.get("bad-arg") === null) && (cfg.get("only") >= 0n) && (!(cfg.get("phases") === null)))) {
+  if ((((cfg.get("bad-arg") ?? null) === null) &&
+    ((cfg.get("only") ?? null) >= 0n) &&
+    (!((cfg.get("phases") ?? null) === null)))) {
     return mapPut(cfg, "bad-arg", "--only and --phases cannot be combined");
   } else {
     return cfg;
@@ -244,7 +246,7 @@ function xatDarwinPhase(n, cfg, td) {
   if ((!(al_truthy(xatIntInList(n, [1n, 6n, 7n, 8n, 9n, 17n, 18n, 19n, 21n]))))) {
     return sym("xat-skipped");
   } else {
-    const root = xatSlRoot(cfg.get("dir"));
+    const root = xatSlRoot((cfg.get("dir") ?? null));
     const cwd = sysGetcwd();
     const r = sysExec(
       [
@@ -260,9 +262,9 @@ function xatDarwinPhase(n, cfg, td) {
         "--",
         phase,
         td,
-        xatDmAbs(cfg.get("compiler"), cwd),
-        xatDmAbs(cfg.get("eval"), cwd),
-        xatDmAbs(cfg.get("cli"), cwd)
+        xatDmAbs((cfg.get("compiler") ?? null), cwd),
+        xatDmAbs((cfg.get("eval") ?? null), cwd),
+        xatDmAbs((cfg.get("cli") ?? null), cwd)
       ],
       ""
     );
@@ -284,7 +286,7 @@ function xatDarwinPhase(n, cfg, td) {
 function xatRunPhaseN(n, cfg, td, pexp) {
   if ((n === 0n)) {
     return [xatRunPhase0(cfg), pexp];
-  } else if (al_truthy(cfg.get("darwin"))) {
+  } else if (al_truthy((cfg.get("darwin") ?? null))) {
     return [xatDarwinPhase(n, cfg, td), pexp];
   } else if ((n === 1n)) {
     return xatRunPhase1(cfg, td);
@@ -396,10 +398,10 @@ function xatOrderPhaseDeps(phases, defer3) {
 
 /** Determine the phase list to run from `--only`, `--phases`, or all 24 phases by default. */
 function xatSelectedPhases(cfg) {
-  if ((cfg.get("only") >= 0n)) {
-    return [cfg.get("only")];
-  } else if ((!(cfg.get("phases") === null))) {
-    return xatOrderPhaseDeps(cfg.get("phases"), null);
+  if (((cfg.get("only") ?? null) >= 0n)) {
+    return [(cfg.get("only") ?? null)];
+  } else if ((!((cfg.get("phases") ?? null) === null))) {
+    return xatOrderPhaseDeps((cfg.get("phases") ?? null), null);
   } else {
     return xatAllPhaseNums();
   }
@@ -526,8 +528,8 @@ function xatMapFlattenFails(fails, acc) {
 /** Persist a parallel phase worker's skips and pass/skip/fail summary to `--skip-out` and `--summary-out`. */
 /** @caps !fs */
 function xatWriteWorkerOuts(cfg, skips, npass, nws, nps, fails) {
-  const skipOut = cfg.get("skip-out");
-  const sumOut = cfg.get("summary-out");
+  const skipOut = (cfg.get("skip-out") ?? null);
+  const sumOut = (cfg.get("summary-out") ?? null);
   if (((!(skipOut === null)) && (!(al_equal(skipOut, ""))))) {
     writeFile(skipOut, skips);
   }
@@ -551,7 +553,7 @@ function xatCleanupAndFinishCfg(cfg, td, t0, res) {
   const nps = nth(3n, res);
   const nfail = xatListLen(fails);
   const totMs = xatMsSince(t0);
-  const workerP = al_bool((!(cfg.get("worker") === null)));
+  const workerP = al_bool((!((cfg.get("worker") ?? null) === null)));
   xatWriteWorkerOuts(cfg, skips, npass, nws, nps, fails);
   if ((!al_truthy(workerP))) {
     print(("=== SUMMARY: PASS=" + al_str(al_wrap((npass - nws))) + " PASS-WITH-SKIPS=" + al_str(nws) + " SKIPPED-PHASES=" + al_str(nps) + " FAIL=" + al_str(nfail) + " SKIP=" + al_str(nskip) + " (phases fully passed / phases passed with some sub-checks skipped / phases that executed nothing / phases failed / optional-tool checks skipped) ==="));
@@ -604,17 +606,17 @@ function xatCleanupAndFinish(td, t0, res) {
 function xatBuildWorkerBaseArgs(cfg) {
   const base = [
     "--dir",
-    cfg.get("dir"),
+    (cfg.get("dir") ?? null),
     "--compiler",
-    cfg.get("compiler"),
+    (cfg.get("compiler") ?? null),
     "--eval",
-    cfg.get("eval"),
+    (cfg.get("eval") ?? null),
     "--linker",
-    cfg.get("linker"),
+    (cfg.get("linker") ?? null),
     "--cli",
-    cfg.get("cli"),
+    (cfg.get("cli") ?? null),
     "--regress-dir",
-    cfg.get("regress-dir")
+    (cfg.get("regress-dir") ?? null)
   ];
   return base;
 }
@@ -807,7 +809,7 @@ function xatUnifiedPoolLoop(remJobs, pending, alive, phMap, rgMap, active) {
     if ((pairp(msg) && al_eq(head(msg), sym("down")))) {
       const wpid = nth(1n, msg);
       const reason = nth(2n, msg);
-      const cur = active.get(wpid);
+      const cur = (active.get(wpid) ?? null);
       const nalive = al_wrap((alive - 1n));
       if ((cur === null)) {
         return xatUnifiedPoolLoop(remJobs, pending, nalive, phMap, rgMap, active);
@@ -953,7 +955,7 @@ function xatAggregateBuckets(idx, specs, td, resMap, npass, failsRev, nws, nps) 
     return [npass, reverse(failsRev), nws, nps];
   } else {
     const spec = head(specs);
-    const msg = resMap.get(idx);
+    const msg = (resMap.get(idx) ?? null);
     if ((msg === null)) {
       const syn = ("Phase bucket " + spec + " failed unexpectedly (rc=-1)");
       print(("  [FAIL] " + syn));
@@ -1003,9 +1005,9 @@ function xatRunParallelPhases(cfg, td) {
   const argv0 = head(sysArgv());
   const selfExe = ((stringp(argv0) && (stringFind(argv0, "/", 0n) >= 0n)) ? argv0 : "/proc/self/exe");
   const baseArgs = xatBuildWorkerBaseArgs(cfg);
-  const comp = cfg.get("compiler");
-  const evalBin = cfg.get("eval");
-  const jobs = cfg.get("jobs");
+  const comp = (cfg.get("compiler") ?? null);
+  const evalBin = (cfg.get("eval") ?? null);
+  const jobs = (cfg.get("jobs") ?? null);
   const prep = xatRgPrepare(cfg, td);
   const rgOk = al_eq(al_at(prep, 0n), sym("ok"));
   const rgUnits = (al_truthy(rgOk) ? al_at(prep, 2n) : null);
@@ -1039,27 +1041,27 @@ function xatUsageLine() {
 /** Print the banner/preflight, create the scratch workspace, run phases (parallel or sequential), and finish. */
 /** @caps (!io !fs !net !exec !actors !try) */
 function xatMainRun(t0, cfg) {
-  const workerP = al_bool((!(cfg.get("worker") === null)));
+  const workerP = al_bool((!((cfg.get("worker") ?? null) === null)));
   if ((!al_truthy(workerP))) {
-    print(("=== Alien Pure-Lisp Zero-Python Self-Test Suite (compiler=" + cfg.get("compiler") + ") ==="));
+    print(("=== Alien Pure-Lisp Zero-Python Self-Test Suite (compiler=" + (cfg.get("compiler") ?? null) + ") ==="));
     xatPreflight();
   }
-  if ((!(cfg.get("bad-arg") === null))) {
-    print(("usage error: " + cfg.get("bad-arg")));
+  if ((!((cfg.get("bad-arg") ?? null) === null))) {
+    print(("usage error: " + (cfg.get("bad-arg") ?? null)));
     print(xatUsageLine());
     return 2n;
   } else {
-    const tdRes = xatMktempDir(cfg.get("work-dir"));
+    const tdRes = xatMktempDir((cfg.get("work-dir") ?? null));
     if ((head(tdRes) === null)) {
       print(("[FAIL] " + tail(tdRes)));
       return 1n;
     } else {
       const td = tail(tdRes);
-      if (((cfg.get("only") < 0n) &&
-        (cfg.get("phases") === null) &&
+      if ((((cfg.get("only") ?? null) < 0n) &&
+        ((cfg.get("phases") ?? null) === null) &&
         (!al_truthy(workerP)) &&
-        (!al_truthy(cfg.get("darwin"))) &&
-        (cfg.get("jobs") > 1n))) {
+        (!(al_truthy((cfg.get("darwin") ?? null)))) &&
+        ((cfg.get("jobs") ?? null) > 1n))) {
         return xatCleanupAndFinishCfg(cfg, td, t0, xatRunParallelPhases(cfg, td));
       } else {
         return xatCleanupAndFinishCfg(cfg, td, t0, xatRunPhaseList(xatSelectedPhases(cfg), cfg, td, "", 0n, null, 0n, 0n));
@@ -1125,7 +1127,9 @@ function xatJoinOrEmpty(base, n) {
  */
 /** @caps (!fs-ro) */
 function xatResolveDefault(cfg, key, dflt, cand) {
-  if ((al_equal(cfg.get(key), dflt) && (!(al_equal(cand, ""))) && al_truthy(xatStatExists(cand)))) {
+  if ((al_equal((cfg.get(key) ?? null), dflt) &&
+    (!(al_equal(cand, ""))) &&
+    al_truthy(xatStatExists(cand)))) {
     return mapPut(cfg, key, cand);
   } else {
     return cfg;
@@ -1170,19 +1174,19 @@ function xaCliMain() {
   const t0 = sysTimeNs();
   const cfg0 = xatParseArgs(tail(sysArgv()));
   const cfg = (
-    (cfg0.get("bad-arg") === null)
+    ((cfg0.get("bad-arg") ?? null) === null)
       ? mapPut(xatResolveDefaults(cfg0), "darwin", al_equal(head(tail(sysExec(["uname", "-sm"], ""))), "Darwin arm64\n"))
       : cfg0
   );
-  if ((!(cfg.get("bad-arg") === null))) {
-    print(("usage error: " + cfg.get("bad-arg")));
+  if ((!((cfg.get("bad-arg") ?? null) === null))) {
+    print(("usage error: " + (cfg.get("bad-arg") ?? null)));
     print(xatUsageLine());
     return 2n;
-  } else if ((!(cfg.get("help") === null))) {
+  } else if ((!((cfg.get("help") ?? null) === null))) {
     print(xatUsageLine());
     return 0n;
-  } else if (((!al_truthy(cfg.get("darwin"))) &&
-    (cfg.get("worker") === null) &&
+  } else if (((!(al_truthy((cfg.get("darwin") ?? null)))) &&
+    ((cfg.get("worker") ?? null) === null) &&
     al_truthy(xatSelectedHas6(cfg)) &&
     (!al_truthy(xatCookieOk())))) {
     print("[FAIL] Phase 6 (actors/TCP) requires ALIEN_NODE_COOKIE (16..256 bytes) in the environment; it is unset or the wrong length.");

@@ -543,7 +543,7 @@ function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
       } else {
         const tp = xavTcCanonFpm(fpm, xavTcProvAdd(xavFpmTcProv(fpm, d), delta));
         const f0 = xavFpmDelReg(fpm, d);
-        const f1 = (fpm.has(d) ? mapPut(f0, d, xavFpmAddOff(fpm.get(d), delta)) : f0);
+        const f1 = (fpm.has(d) ? mapPut(f0, d, xavFpmAddOff((fpm.get(d) ?? null), delta)) : f0);
         if ((tp === null)) {
           return f1;
         } else {
@@ -558,7 +558,7 @@ function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
       if (((d === 4n) || (d === 5n))) {
         return xavFpmDelMask(fpm, wmask);
       } else {
-        const da = (fpm.has(d) ? fpm.get(d) : null);
+        const da = (fpm.has(d) ? (fpm.get(d) ?? null) : null);
         const sa = xavFpBaseEa(s, rsp, framed, fpm);
         const tp = xavTcJoin(xavFpmTcProv(fpm, d), xavFpmTcProv(fpm, s));
         const f0 = xavFpmDelReg(fpm, d);
@@ -776,7 +776,7 @@ function xavFpmMergeLeft(ks, a, b) {
     return a;
   } else {
     const k = head(ks);
-    const va = a.get(k);
+    const va = (a.get(k) ?? null);
     const a1 = (((k === 36n) || (k === 37n) || (k === 39n)) ? (() => {
       const m = (va | al_map_get_or(b, k, 0n));
       if ((m === va)) {
@@ -786,7 +786,7 @@ function xavFpmMergeLeft(ks, a, b) {
       } else {
         return mapPut(a, k, m);
       }
-    })() : ((b.has(k) && al_equal(va, b.get(k))) ? a : ((k >= 32n) ? mapDel(a, k) : (al_eq(va, sym("raw")) ? a : mapPut(a, k, sym("raw"))))));
+    })() : ((b.has(k) && al_equal(va, (b.get(k) ?? null))) ? a : ((k >= 32n) ? mapDel(a, k) : (al_eq(va, sym("raw")) ? a : mapPut(a, k, sym("raw"))))));
     return xavFpmMergeLeft(tail(ks), a1, b);
   }
 }
@@ -803,7 +803,7 @@ function xavFpmMergeRight(ks, origA, b, acc) {
       return xavFpmMergeRight(tail(ks), origA, b, acc);
     } else {
       const acc1 = (((k === 36n) || (k === 37n) || (k === 39n)) ? (() => {
-        const vb = b.get(k);
+        const vb = (b.get(k) ?? null);
         if ((vb === 0n)) {
           return acc;
         } else {
@@ -842,8 +842,8 @@ function xavFpmEqLoop(ks, a, b) {
     return (
       b.has(k)
         ? (() => {
-          const va = a.get(k);
-          const vb = b.get(k);
+          const va = (a.get(k) ?? null);
+          const vb = (b.get(k) ?? null);
           return (al_eq(va, vb) || al_equal(va, vb));
         })()
         : null
@@ -2473,7 +2473,7 @@ function xavEqCanon(vids, r, first, acc) {
     return reverse(acc);
   } else {
     const id = al_map_get_or(vids, r, r);
-    const f = first.get(id);
+    const f = (first.get(id) ?? null);
     if ((f === null)) {
       return xavEqCanon(vids, al_wrap((r + 1n)), mapPut(first, id, r), cons(r, acc));
     } else {
@@ -2492,7 +2492,7 @@ function xavEqMeetLoop(a, b, r, first, acc) {
     return reverse(acc);
   } else {
     const k = al_wrap((al_wrap((head(a) * 16n)) + head(b)));
-    const f = first.get(k);
+    const f = (first.get(k) ?? null);
     if ((f === null)) {
       return xavEqMeetLoop(tail(a), tail(b), al_wrap((r + 1n)), mapPut(first, k, r), cons(r, acc));
     } else {
@@ -2674,10 +2674,10 @@ function xavImplGuardEdge(imap, s, e, l2b, fallBlk, impl0) {
       const tgt = nth(2n, ins0);
       const tk = xavLblKey(tgt);
       const blk = (al_equal(cc, "e") ? (
-        (al_truthy(xavTrapLabelP(tgt)) || (l2b.has(tk) && (!(l2b.get(tk) === fallBlk))))
+        (al_truthy(xavTrapLabelP(tgt)) || (l2b.has(tk) && (!((l2b.get(tk) ?? null) === fallBlk))))
           ? fallBlk
           : -1n
-      ) : (al_equal(cc, "ne") ? ((l2b.has(tk) && (!(l2b.get(tk) === fallBlk))) ? l2b.get(tk) : -1n) : -1n));
+      ) : (al_equal(cc, "ne") ? ((l2b.has(tk) && (!((l2b.get(tk) ?? null) === fallBlk))) ? (l2b.get(tk) ?? null) : -1n) : -1n));
       if ((blk < 0n)) {
         return [-1n, 0n];
       } else {
@@ -2705,7 +2705,7 @@ function xavEqAddrBlks(imap, i, n, l2b, acc) {
     const ins = al_at(imap, i);
     return xavEqAddrBlks(imap, al_wrap((i + 1n)), n, l2b, (
       ((head(ins) === 15n) && l2b.has(xavLblKey(nth(2n, ins))))
-        ? mapPut(acc, l2b.get(xavLblKey(nth(2n, ins))), true)
+        ? mapPut(acc, (l2b.get(xavLblKey(nth(2n, ins))) ?? null), true)
         : acc
     ));
   }
@@ -2736,7 +2736,7 @@ function xavEqProp(succs, out, addr, inM, wl) {
     return [inM, wl];
   } else {
     const sb = head(succs);
-    const old = inM.get(sb);
+    const old = (inM.get(sb) ?? null);
     const new_ = (addr.has(sb) ? xavEqiIdentity() : ((old === null) ? out : xavEqiMeet(old, out)));
     if (al_equal(new_, old)) {
       return xavEqProp(tail(succs), out, addr, inM, wl);
@@ -2756,7 +2756,7 @@ function xavEqWl(wl, nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, jtblMap, a
   } else {
     const b = head(wl);
     const br = al_at(bmap, b);
-    const out = xavEqiTransfer(imap, head(br), tail(br), inM.get(b));
+    const out = xavEqiTransfer(imap, head(br), tail(br), (inM.get(b) ?? null));
     const [succs, _isJtbl, err, _disp] = xavAmirBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, jtblMap);
     if ((!(err === null))) {
       return xavEqWl(tail(wl), nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, jtblMap, addr, inM, al_wrap((steps - 1n)));
@@ -2847,7 +2847,7 @@ function xavFxGuardEdge(imap, s, e, l2b, fallBlk, eq0) {
             if ((al_truthy(xavTrapLabelP(tgt)) ||
               al_truthy((() => {
                 const tk = xavLblKey(tgt);
-                return (al_bool(l2b.has(tk)) && al_bool((!(l2b.get(tk) === fallBlk))));
+                return (al_bool(l2b.has(tk)) && al_bool((!((l2b.get(tk) ?? null) === fallBlk))));
               })()))) {
               return fallBlk;
             } else {
@@ -2855,8 +2855,8 @@ function xavFxGuardEdge(imap, s, e, l2b, fallBlk, eq0) {
             }
           } else if (al_equal(cc, "e")) {
             const tk = xavLblKey(tgt);
-            if ((l2b.has(tk) && (!(l2b.get(tk) === fallBlk)))) {
-              return l2b.get(tk);
+            if ((l2b.has(tk) && (!((l2b.get(tk) ?? null) === fallBlk)))) {
+              return (l2b.get(tk) ?? null);
             } else {
               return -1n;
             }
@@ -2950,10 +2950,10 @@ function xavZeroGuardEdge(imap, s, e, l2b, fallBlk, eq0) {
       const tgt = nth(2n, ins0);
       const tk = xavLblKey(tgt);
       const zBlk = (al_equal(cc, "ne") ? (
-        (al_truthy(xavTrapLabelP(tgt)) || (l2b.has(tk) && (!(l2b.get(tk) === fallBlk))))
+        (al_truthy(xavTrapLabelP(tgt)) || (l2b.has(tk) && (!((l2b.get(tk) ?? null) === fallBlk))))
           ? fallBlk
           : -1n
-      ) : (al_equal(cc, "e") ? ((l2b.has(tk) && (!(l2b.get(tk) === fallBlk))) ? l2b.get(tk) : -1n) : -1n));
+      ) : (al_equal(cc, "e") ? ((l2b.has(tk) && (!((l2b.get(tk) ?? null) === fallBlk))) ? (l2b.get(tk) ?? null) : -1n) : -1n));
       if ((zBlk < 0n)) {
         return [-1n, 0n];
       } else {

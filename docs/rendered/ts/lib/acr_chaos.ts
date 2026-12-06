@@ -146,18 +146,18 @@ export namespace acr_chaos {
   /** Advance the full 64-bit stream; return its top 60 bits as a guarded fixnum sample plus next state. */
   export function chaosRngNext(rng: ChaosRng): [bigint, ChaosRng] {
     const p = chaosRngNext64(rng);
-    const out = head(p);
-    return cons((al_wrap((chaosrngHi(out) << 28n)) | (chaosrngLo(out) >> 4n)), tail(p));
+    const out = p[0];
+    return cons((al_wrap((chaosrngHi(out) << 28n)) | (chaosrngLo(out) >> 4n)), p[1]);
   }
 
   /** Reject the short modulo tail so bounded fixnum samples are unbiased. */
   // local
   function rangeLoop(rng: ChaosRng, lo: bigint, span: bigint, limit: bigint): [bigint, ChaosRng] {
     const p = chaosRngNext(rng);
-    if ((head(p) <= limit)) {
-      return cons((lo + al_mod(head(p), span)), tail(p));
+    if ((p[0] <= limit)) {
+      return cons((lo + al_mod(p[0], span)), p[1]);
     } else {
-      return rangeLoop(tail(p), lo, span, limit);
+      return rangeLoop(p[1], lo, span, limit);
     }
   }
 
@@ -183,7 +183,7 @@ export namespace acr_chaos {
       return cons(true, rng);
     } else {
       const p = chaosRngRange(rng, 0n, 99n);
-      return cons(al_bool((head(p) < pct)), tail(p));
+      return cons(al_bool((p[0] < pct)), p[1]);
     }
   }
 
@@ -195,7 +195,7 @@ export namespace acr_chaos {
       return cons(true, rng);
     } else {
       const p = chaosRngRange(rng, 0n, 999n);
-      return cons(al_bool((head(p) < permille)), tail(p));
+      return cons(al_bool((p[0] < permille)), p[1]);
     }
   }
 
@@ -594,14 +594,14 @@ export namespace acr_chaos {
     const hi0 = faultconfigMaxDelayMs(cfg);
     const hi = ((al_wrap((hi0 - lo)) >= 1152921504606846975n) ? al_wrap((hi0 - 1n)) : hi0);
     const p = chaosRngRange(rng, lo, hi);
-    const r = chaosRngProb(tail(p), faultconfigReorderPct(cfg));
-    if (al_truthy(head(r))) {
+    const r = chaosRngProb(p[1], faultconfigReorderPct(cfg));
+    if (al_truthy(r[0])) {
       const span = al_wrap((al_wrap((hi - lo)) + 1n));
       const extraHi = ((span > 288230376151711743n) ? 1152921504606846975n : al_wrap((span * 4n)));
-      const extra = chaosRngRange(tail(r), span, extraHi);
-      return cons(satAddNonneg(head(p), head(extra)), tail(extra));
+      const extra = chaosRngRange(r[1], span, extraHi);
+      return cons(satAddNonneg(p[0], extra[0]), extra[1]);
     } else {
-      return cons(head(p), tail(r));
+      return cons(p[0], r[1]);
     }
   }
 
@@ -623,15 +623,15 @@ export namespace acr_chaos {
     } else {
       const cfg = simworldCfg(w);
       const drop = chaosRngProb(simworldRng(w), faultconfigDropPct(cfg));
-      if (al_truthy(head(drop))) {
-        return record(setQueue(w, simworldQueue(w), tail(drop), simworldNextSeq(w)), sym("drop"), a, b, payload);
+      if (al_truthy(drop[0])) {
+        return record(setQueue(w, simworldQueue(w), drop[1], simworldNextSeq(w)), sym("drop"), a, b, payload);
       } else {
-        const delay = sampleDelay(tail(drop), cfg);
-        const dup = chaosRngProb(tail(delay), faultconfigDupPct(cfg));
-        const w1 = enqueueEvent(w, sym("msg"), a, b, payload, head(delay), tail(dup));
-        if (al_truthy(head(dup))) {
-          const d2 = sampleDelay(tail(dup), cfg);
-          return record(enqueueEvent(w1, sym("msg"), a, b, payload, head(d2), tail(d2)), sym("dup"), a, b, payload);
+        const delay = sampleDelay(drop[1], cfg);
+        const dup = chaosRngProb(delay[1], faultconfigDupPct(cfg));
+        const w1 = enqueueEvent(w, sym("msg"), a, b, payload, delay[0], dup[1]);
+        if (al_truthy(dup[0])) {
+          const d2 = sampleDelay(dup[1], cfg);
+          return record(enqueueEvent(w1, sym("msg"), a, b, payload, d2[0], d2[1]), sym("dup"), a, b, payload);
         } else {
           return w1;
         }
@@ -697,8 +697,8 @@ export namespace acr_chaos {
       return null;
     } else {
       const p = simWorldStep(w);
-      const ev = head(p);
-      const w1 = tail(p);
+      const ev = p[0];
+      const w1 = p[1];
       if ((ev === null)) {
         return runSeed(seed, (rem - 1n), state, w1, stepFn, inv);
       } else {
@@ -889,16 +889,16 @@ export namespace acr_chaos {
     } else {
       const gran = ((n > total) ? total : n);
       const sub = tryChunks(xs, gran, 0n, true, evals, pred);
-      if ((!(head(sub) === null))) {
-        return ddmin(head(sub), 2n, orig, tail(sub), pred);
+      if ((!(sub[0] === null))) {
+        return ddmin(sub[0], 2n, orig, sub[1], pred);
       } else {
-        const comp = ((gran === 2n) ? cons(null, tail(sub)) : tryChunks(xs, gran, 0n, null, tail(sub), pred));
-        if ((!(head(comp) === null))) {
-          return ddmin(head(comp), ((gran > 2n) ? (gran - 1n) : 2n), orig, tail(comp), pred);
+        const comp = ((gran === 2n) ? cons(null, sub[1]) : tryChunks(xs, gran, 0n, null, sub[1], pred));
+        if ((!(comp[0] === null))) {
+          return ddmin(comp[0], ((gran > 2n) ? (gran - 1n) : 2n), orig, comp[1], pred);
         } else if ((gran < total)) {
-          return ddmin(xs, (gran * 2n), orig, tail(comp), pred);
+          return ddmin(xs, (gran * 2n), orig, comp[1], pred);
         } else {
-          return makeShrinkresult(true, orig, total, tail(comp), xs);
+          return makeShrinkresult(true, orig, total, comp[1], xs);
         }
       }
     }
@@ -1014,7 +1014,7 @@ export namespace acr_chaos {
       return cons(nodes, dead);
     } else {
       const k = head(ks);
-      if (al_equal(nodes.get(k), deadPid)) {
+      if (al_equal((nodes.get(k) ?? null), deadPid)) {
         return evictDeadKeys(tail(ks), deadPid, mapDel(nodes, k), mapPut(dead, k, true));
       } else {
         return evictDeadKeys(tail(ks), deadPid, nodes, dead);
@@ -1036,7 +1036,7 @@ export namespace acr_chaos {
         const _reason = head(tail(tail(__xar_m)));
         if (al_truthy(pidp(p))) {
           const next = evictDeadKeys(mapKeys(nodes), p, nodes, dead);
-          return drainDowns(head(next), tail(next));
+          return drainDowns(next[0], next[1]);
         }
       }
       if ((isPair(__xar_m) && (head(__xar_m) === sym(":down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (isPair(tail(tail(tail(__xar_m)))) && true && (tail(tail(tail(tail(__xar_m)))) === null)))))) {
@@ -1045,7 +1045,7 @@ export namespace acr_chaos {
         const _reason = head(tail(tail(tail(__xar_m))));
         if (al_truthy(pidp(p))) {
           const next = evictDeadKeys(mapKeys(nodes), p, nodes, dead);
-          return drainDowns(head(next), tail(next));
+          return drainDowns(next[0], next[1]);
         }
       }
       return null;
@@ -1072,7 +1072,7 @@ export namespace acr_chaos {
     } else {
       const res = xaTry(
         (() => {
-          return send(nodes.get(b), makeChaosenvelope(a, b, payload));
+          return send((nodes.get(b) ?? null), makeChaosenvelope(a, b, payload));
         })
       );
       if (al_eq(al_at(res, 0n), sym("ok"))) {
@@ -1100,12 +1100,12 @@ export namespace acr_chaos {
   /** @caps (!io !actors !try) */
   function proxyLoop(rng: ChaosRng, cfg: FaultConfig, nodes: ReadonlyMap<string, ChaosNodePid>, dead: ReadonlyMap<string, boolean>, parts: ReadonlyMap<string, boolean>, q: readonly ProxyPending[], seq: bigint, stats: ChaosProxyStats): string {
     const drained = drainDowns(nodes, dead);
-    const liveNodes = head(drained);
-    const deadNodes = tail(drained);
+    const liveNodes = drained[0];
+    const deadNodes = drained[1];
     const now = wallMs();
     const f = flush(now, q, liveNodes, deadNodes, parts, stats);
-    const pending = head(f);
-    const st = tail(f);
+    const pending = f[0];
+    const st = f[1];
     const wait = (
       (pending === null)
         ? 5000n
@@ -1130,7 +1130,7 @@ export namespace acr_chaos {
         const _reason = head(tail(tail(__xar_m)));
         if (al_truthy(pidp(p))) {
           const next = evictDeadKeys(mapKeys(liveNodes), p, liveNodes, deadNodes);
-          return proxyLoop(rng, cfg, head(next), tail(next), parts, pending, seq, st);
+          return proxyLoop(rng, cfg, next[0], next[1], parts, pending, seq, st);
         }
       }
       if ((isPair(__xar_m) && (head(__xar_m) === sym(":down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (isPair(tail(tail(tail(__xar_m)))) && true && (tail(tail(tail(tail(__xar_m)))) === null)))))) {
@@ -1139,7 +1139,7 @@ export namespace acr_chaos {
         const _reason = head(tail(tail(tail(__xar_m))));
         if (al_truthy(pidp(p))) {
           const next = evictDeadKeys(mapKeys(liveNodes), p, liveNodes, deadNodes);
-          return proxyLoop(rng, cfg, head(next), tail(next), parts, pending, seq, st);
+          return proxyLoop(rng, cfg, next[0], next[1], parts, pending, seq, st);
         }
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "ProxyRegister")) {
@@ -1147,14 +1147,14 @@ export namespace acr_chaos {
         const target = __xar_m.target;
         const ref = __xar_m.ref;
         const reply = __xar_m.replyTo;
-        if ((liveNodes.has(name) && al_equal(liveNodes.get(name), target))) {
+        if ((liveNodes.has(name) && al_equal((liveNodes.get(name) ?? null), target))) {
           null;
         } else {
           monitor(target);
         }
         const next = drainDowns(mapPut(liveNodes, name, target), mapDel(deadNodes, name));
         send(reply, makeChaosproxyack(ref, sym("ok")));
-        return proxyLoop(rng, cfg, head(next), tail(next), parts, pending, seq, st);
+        return proxyLoop(rng, cfg, next[0], next[1], parts, pending, seq, st);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "ProxyPartition")) {
         const a = __xar_m.a;
@@ -1214,8 +1214,8 @@ export namespace acr_chaos {
           ));
         } else {
           const dr = chaosRngProb(rng, faultconfigDropPct(cfg));
-          if (al_truthy(head(dr))) {
-            return proxyLoop(tail(dr), cfg, liveNodes, deadNodes, parts, pending, seq, makeChaosproxystats(
+          if (al_truthy(dr[0])) {
+            return proxyLoop(dr[1], cfg, liveNodes, deadNodes, parts, pending, seq, makeChaosproxystats(
               chaosproxystatsDelivered(st),
               (chaosproxystatsDropped(st) + 1n),
               chaosproxystatsPartitioned(st),
@@ -1223,11 +1223,11 @@ export namespace acr_chaos {
               chaosproxystatsDroppedDead(st)
             ));
           } else {
-            const delay = sampleDelay(tail(dr), cfg);
-            if ((head(delay) <= 0n)) {
-              return proxyLoop(tail(delay), cfg, liveNodes, deadNodes, parts, pending, seq, deliver(liveNodes, deadNodes, parts, st, a, b, payload));
+            const delay = sampleDelay(dr[1], cfg);
+            if ((delay[0] <= 0n)) {
+              return proxyLoop(delay[1], cfg, liveNodes, deadNodes, parts, pending, seq, deliver(liveNodes, deadNodes, parts, st, a, b, payload));
             } else {
-              return proxyLoop(tail(delay), cfg, liveNodes, deadNodes, parts, pendingInsert(makeProxypending(satAddNonneg(wallMs(), head(delay)), seq, a, b, payload), pending, null), (seq + 1n), makeChaosproxystats(
+              return proxyLoop(delay[1], cfg, liveNodes, deadNodes, parts, pendingInsert(makeProxypending(satAddNonneg(wallMs(), delay[0]), seq, a, b, payload), pending, null), (seq + 1n), makeChaosproxystats(
                 chaosproxystatsDelivered(st),
                 chaosproxystatsDropped(st),
                 chaosproxystatsPartitioned(st),

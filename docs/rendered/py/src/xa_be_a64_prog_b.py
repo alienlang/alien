@@ -1065,6 +1065,7 @@ def xa_be_a64_build_elf_from_cmod(cmod0, prof):
         if al_truthy(xa_air_err_p(sr)):
             raise RuntimeError(tail(sr))
         else:
+            fn_lbl_mapp = xa_air_add_scan_def_lbls(sr, fn_lbl_map0)
             fn_sigs = nth(0, tail(sr))
             d_sp = xa_air_split_top_defs(nth(1, tail(sr)), top_fn, None, None)
             defs = head(d_sp)
@@ -1079,7 +1080,7 @@ def xa_be_a64_build_elf_from_cmod(cmod0, prof):
             )
             cmodw = xa_be_a64_cmod_chunk_init(cmodp, 0)
             id0 = xa_cmod_xcmid(cmodp)
-            sv_m = xa_be_a64_compute_ast_sv_lbls(defs, fn_sigs, fn_lbl_map0)
+            sv_m = xa_be_a64_compute_ast_sv_lbls(defs, fn_sigs, fn_lbl_mapp)
             tasks = xa_be_a64_split_fused_chunks_loop(
                 defs,
                 0,
@@ -1089,7 +1090,7 @@ def xa_be_a64_build_elf_from_cmod(cmod0, prof):
                 id0,
                 cmodw,
                 fn_sigs,
-                fn_lbl_map0,
+                fn_lbl_mapp,
                 top_fn,
                 prof,
                 sv_m,
@@ -1107,7 +1108,7 @@ def xa_be_a64_build_elf_from_cmod(cmod0, prof):
                         top_defs,
                         cmodw,
                         fn_sigs,
-                        fn_lbl_map0,
+                        fn_lbl_mapp,
                         top_fn,
                         prof,
                         sv_m
@@ -1145,7 +1146,7 @@ def xa_be_a64_build_elf_from_cmod(cmod0, prof):
             bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None)
             extra_roots = xa_be_a64_extra_roots_opts(cmod0c, bclo_flbls, uses_jit_p, xa_air_m4b_main_export_p(cmod0c))
             rt_pr = xa_be_a64_elf_rt_plan(uses_jit_p, u_refs, extra_roots, bclo_refs0)
-            return xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p, bclo_refs0, rt_pr, top_fn, fn_lbl_map0)
+            return xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p, bclo_refs0, rt_pr, top_fn, fn_lbl_mapp)
     else:
         lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])
         hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))

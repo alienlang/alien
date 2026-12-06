@@ -120,7 +120,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -904,9 +928,9 @@ func pgEncodeReady(status int64) Result[string, string] {
 // local
 func colDescsMeasure(cols []PgColDesc, cnt int64, blen int64) struct{ Head int64; Tail int64 } {
 	if (cnt > 4096) {
-		return alCons(-2, 0)
+		return struct{ Head int64; Tail int64 }{Head: -2, Tail: 0}
 	} else if (cols == nil) {
-		return alCons(cnt, blen)
+		return struct{ Head int64; Tail int64 }{Head: cnt, Tail: blen}
 	} else {
 		c := alHead(cols)
 		if ((!alTruthy(hasNul(pgcoldescName(c)))) &&
@@ -923,7 +947,7 @@ func colDescsMeasure(cols []PgColDesc, cnt int64, blen int64) struct{ Head int64
 				func() any { if ((blen > 16777212) || (nlen > 16777212)) { return 16777213 }; return alWrap((blen + alWrap((nlen + 19)))) }(),
 			)
 		} else {
-			return alCons(-1, 0)
+			return struct{ Head int64; Tail int64 }{Head: -1, Tail: 0}
 		}
 	}
 }
@@ -969,9 +993,9 @@ func pgEncodeRowDesc(cols []PgColDesc) Result[string, string] {
 // local
 func dataRowMeasure(fields []*string, cnt int64, blen int64) struct{ Head int64; Tail int64 } {
 	if (cnt > 4096) {
-		return alCons(-2, 0)
+		return struct{ Head int64; Tail int64 }{Head: -2, Tail: 0}
 	} else if (fields == nil) {
-		return alCons(cnt, blen)
+		return struct{ Head int64; Tail int64 }{Head: cnt, Tail: blen}
 	} else {
 		f := alHead(fields)
 		flen := func() any { if (f == nil) { return 0 }; return alLen(f) }()
@@ -1532,8 +1556,8 @@ func pgFill(fd int64, chunks []string, total int64, need int64, deadline int64) 
 // local
 // !caps: !io
 func readOnePgMsg(fd int64, cur struct{ Head string; Tail int64 }, deadline int64) Result[struct{ Head PgMsg; Tail struct{ Head string; Tail int64 } }, string] {
-	buf := alHead(cur)
-	pos := alTail(cur)
+	buf := cur.Head
+	pos := cur.Tail
 	_ = pgDecodeMsgAt(buf, pos)
 	if false {
 		return ok(alCons(alHead(p), alCons(buf, alTail(p))))
@@ -1552,8 +1576,8 @@ func readOnePgMsg(fd int64, cur struct{ Head string; Tail int64 }, deadline int6
 // Compact a cursor to its unread tail, copying at most once per request.
 // local
 func curRest(cur struct{ Head string; Tail int64 }) string {
-	buf := alHead(cur)
-	pos := alTail(cur)
+	buf := cur.Head
+	pos := cur.Tail
 	if (pos == 0) {
 		return buf
 	} else if (pos >= alLen(buf)) {

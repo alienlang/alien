@@ -118,7 +118,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -596,7 +620,7 @@ func xaTrmHdrTp(p any) any {
 
 // Drop the trait constraints from a generic header tail, keeping the bare type and effect parameters in order.
 func xaTrmHdrBareTail(ps any, acc any) any {
-	if (pairp(ps) == nil) {
+	if ((pairp(ps) == nil) || alTruthy(xaTrmpKwP(alHead(ps)))) {
 		return reverse(acc)
 	} else {
 		return xaTrmHdrBareTail(alTail(ps), alCons(xaTrmHdrTp(alHead(ps)), acc))
@@ -635,7 +659,7 @@ func xaTrmImplFormP(f any) any {
 // whose first form is a constraint list rather than the `(Trait Type)` header: a constraint list's first entry is
 // itself a pair `(a Ord)`, while an unparameterized header `(Ord i64)` starts with the bare trait symbol.
 func xaTrmImplConstrainedP(f any) any {
-	return (pairp(f) && pairp(alTail(f)) && pairp(nth(1, f)) && pairp(alHead(nth(1, f))))
+	return alAnd(pairp(f), func() any { return xaTrmpPimplFormP(f) })
 }
 
 // The `(Trait Type)` header form of an `(impl ...)` block, skipping a Wave-T11 leading constraint list, or nil
@@ -697,18 +721,9 @@ func xaTrmTraitSuperNames(ms any, acc any) any {
 		return acc
 	} else if alTruthy(xaTrmSuperKwP(alHead(ms))) {
 		sp := func() any { if pairp(alTail(ms)) { return nth(1, ms) }; return nil }()
-		sn := func() any {
-			if (symbolp(sp) && (!(sp == nil))) {
-				return sp
-			} else if (pairp(sp) && symbolp(alHead(sp)) && (!(alHead(sp) == nil))) {
-				return alHead(sp)
-			} else {
-				return nil
-			}
-		}()
 		return xaTrmTraitSuperNames(
 			func() any { if pairp(alTail(ms)) { return alTail(alTail(ms)) }; return nil }(),
-			func() any { if (sn == nil) { return acc }; return alCons(stringDowncase(alStr(sn)), acc) }(),
+			xaTrmpSuperSpecNames(sp, acc),
 		)
 	} else {
 		return xaTrmTraitSuperNames(alTail(ms), acc)
@@ -731,6 +746,12 @@ func xaTrmTraitMemberName(m any) any {
 		}
 	} else if (alHead(m) == nil) {
 		return nil
+	} else if alTruthy(xaTrmpAssocEntryP(m)) {
+		if (pairp(alTail(m)) && symbolp(nth(1, m))) {
+			return nth(1, m)
+		} else {
+			return nil
+		}
 	} else if (alTruthy(xaTrTraitDefHeadP(stringDowncase(alStr(alHead(m))))) && pairp(alTail(m))) {
 		h := nth(1, m)
 		if (symbolp(h) && (!(h == nil))) {
@@ -825,15 +846,17 @@ func xaTrmLowerImpls(forms any, acc any) any {
 		return xaTrmLowerImpls(
 			alTail(forms),
 			func() any {
-				if alTruthy(xaTrmImplFormP(f)) {
+				if (xaTrmImplFormP(f) == nil) {
+					return acc
+				} else if alTruthy(xaTrmpIfaceMpImplP(f)) {
+					return xaRevPrepend(xaTrmpIfaceLowerImpl(f), acc)
+				} else {
 					hd := xaTrmImplHead(f)
 					if (hd == nil) {
 						return acc
 					} else {
 						return xaRevPrepend(xaTrmLowerImplMethods(xaTrmImplMethodForms(f), alHead(hd), alTail(hd), nil), acc)
 					}
-				} else {
-					return acc
 				}
 			}(),
 		)
@@ -887,7 +910,10 @@ func xaTrmFormTriggers(forms any, acc any) any {
 			hd := xaTrmImplHead(f)
 			return xaTrmFormTriggers(
 				alTail(forms),
-				func() any { if (hd == nil) { return acc }; return alCons(alHead(hd), alCons(alTail(hd), acc)) }(),
+				xaTrmpIfaceImplTrigs(
+					f,
+					func() any { if (hd == nil) { return acc }; return alCons(alHead(hd), alCons(alTail(hd), acc)) }(),
+				),
 			)
 		} else {
 			return xaTrmFormTriggers(alTail(forms), acc)
@@ -1057,7 +1083,9 @@ func xaXifStripRetRef(rawret any, fntpset any) any {
 				alEqual(stringDowncase(alStr(t0)), "?") ||
 				alEqual(stringDowncase(alStr(t0)), "or") ||
 				alEqual(stringDowncase(alStr(t0)), "tuple") ||
-				alEqual(stringDowncase(alStr(t0)), "future"))) {
+				alEqual(stringDowncase(alStr(t0)), "future") ||
+				alEqual(stringDowncase(alStr(t0)), "record") ||
+				alEqual(stringDowncase(alStr(t0)), "!record"))) {
 			return rawret
 		} else if alTruthy(xaXifUnionTypeArgP(p0, mentRes)) {
 			return rawret
@@ -1083,7 +1111,7 @@ func xaXifUnionTypeArgP(p0 any, mentRes any) any {
 // Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect
 // vars and reading the bare parameter out of a Wave-T9C constrained pair `(a Ord ...)`.
 func xaXifHdrTpset(ps any, acc any) any {
-	if (pairp(ps) == nil) {
+	if ((pairp(ps) == nil) || alTruthy(xaTrmpKwP(alHead(ps)))) {
 		return acc
 	} else {
 		p := xaTrmHdrTp(alHead(ps))
@@ -1256,7 +1284,7 @@ func xaXifSigLine(f any, stypes any, isgen any) any {
 	params := nth(2, f)
 	sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
 	hasret := alHead(sig)
-	rawret := func() any { if alTruthy(hasret) { return xaXifStripRetRef(nth(1, sig), fntpset) }; return nil }()
+	rawret := func() any { if alTruthy(hasret) { return xaRecSortRaw(xaXifStripRetRef(nth(1, sig), fntpset)) }; return nil }()
 	hascap := nth(2, sig)
 	rawcap := nth(3, sig)
 	mvCnt := func() any { if alTruthy(hasret) { return 1 }; return xaXifBodyMvCount(nth(4, sig)) }()
@@ -1265,7 +1293,7 @@ func xaXifSigLine(f any, stypes any, isgen any) any {
 		alTruthy(hasret) ||
 		alTruthy(xaXifParamsTypedP(params)) ||
 		(xaRestMarkerIdx(params, 0) >= 0)) {
-		sp := xaXifStripParams(params, nil)
+		sp := xaRecSortRawParams(xaXifStripParams(params, nil), nil)
 		pts := xaXifParamRawTypes(sp, nil)
 		rawtypes := func() any { if alTruthy(hasret) { return alCons(rawret, pts) }; return pts }()
 		keepCap := alAnd(
@@ -1624,21 +1652,29 @@ func xaXaoIfaceCore(forms0 any, ifm any, pins any, partial any, xmeP any) any {
 	gpubSet := alTail(gpub)
 	gpubKeys := func() any { if (privmap == nil) { return nil }; return xaAvlKeysStk([]any{gpubSet}, nil) }()
 	udefs0 := xaXifPick(mforms, []any{"def", "defun"}, nil)
-	implDefs0 := xaXifPick(xaTrmLowerImpls(mforms, nil), []any{"def", "defun"}, nil)
+	implDefs0 := xaXifPick(
+		xaTrmpIfaceAddInherited(mforms, xaTrmLowerImpls(mforms, nil)),
+		[]any{"def", "defun"},
+		nil,
+	)
 	implDefs := func() any { if (privmap == nil) { return implDefs0 }; return alHead(xaModFilterPubDefs(implDefs0, privmap, nil, nil)) }()
 	udefs := func() any { if (implDefs == nil) { return udefs0 }; return xaAppendFast(udefs0, implDefs) }()
 	tgen := xaTgxIfaceRecords(forms0b, ifm, pins, privmap, partial)
 	sigTypes := func() any { if (privmap == nil) { return nil }; return xaXifCollectTypeSyms([]any{tgen}, xaXifUdefsSigTypes(udefs, nil)) }()
 	pubMetas := xaModFilterPubMetas(xaAppendFast(tmetas, sdmetas), privmap, gpubSet, gpubKeys, sigTypes, nil)
-	metas := xaAppendFast(
-		modMetas,
-		xaAppendFast(
-			pubMetas,
-			xaAppendFast(xaXifPubTraitMetas(xaTrMetas(mforms), privmap, sigTypes, nil), tgen),
-		),
+	trmetas := xaXifPubTraitMetas(xaTrMetas(mforms), privmap, sigTypes, nil)
+	metas0 := xaAppendFast(modMetas, xaAppendFast(pubMetas, xaAppendFast(trmetas, tgen)))
+	feat := func() any { if (alTruthy(xaTrmpHasMeta2P(trmetas)) || alTruthy(xaRecFormsUseP([]any{udefs, gdefs, metas0}))) { return []any{[]any{alSym("__xa_xif_feat"), "t15"}} }; return nil }()
+	metas := xaAppendFast(modMetas, xaAppendFast(pubMetas, xaAppendFast(xaAppendFast(feat, trmetas), tgen)))
+	atset := xaTratIfaceNames(xaAppendFast(mforms, ifm), nil)
+	r1 := xaXifSigLines(reverse(xaTratIfaceStrip(udefs, atset, nil)), stypes, nil, nil, nil)
+	r2 := xaXifSigLines(
+		reverse(xaTratIfaceStrip(gdefs, atset, nil)),
+		stypes,
+		true,
+		alTail(r1),
+		alHead(r1),
 	)
-	r1 := xaXifSigLines(reverse(udefs), stypes, nil, nil, nil)
-	r2 := xaXifSigLines(reverse(gdefs), stypes, true, alTail(r1), alHead(r1))
 	trigs0 := xaTgxTriggerNames(
 		tgen,
 		xaTrmFormTriggers(mforms, xaXifDefTriggers(gdefs, xaXifMetaTriggers(pubMetas, nil))),

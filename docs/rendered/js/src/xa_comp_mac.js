@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 188 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 193 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2124,7 +2124,9 @@ function xaTypeUniqueBase(typ) {
       const s = al_str(head(typ));
       const base = ((al_len(s) > 1n) ? stringDowncase(al_sub(s, 1n, al_len(s))) : "");
       const argc = xaListLen(tail(typ));
-      if (al_equal(base, "vec")) {
+      if (al_equal(base, "record")) {
+        return "map";
+      } else if (al_equal(base, "vec")) {
         if (al_equal(argc, 1n)) {
           return "vec";
         } else if ((al_equal(argc, 2n) && (!(xaVecnParse(typ) === null)))) {
@@ -2192,7 +2194,7 @@ function xaNumericTypeNameP(s) {
 
 /** Recognizes reserved built-in type names so generic declarations reject them as type parameter names. */
 function xaBuiltinTypeNameP(s) {
-  return xaStrIn(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or");
+  return xaStrIn(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or", "record");
 }
 
 /**
@@ -2335,8 +2337,10 @@ function xaParseTparamsOrdLoop(ps, nstr, seen_tp, seen_eff, acc) {
     } else {
       const raw = al_str(p);
       const low = stringDowncase(raw);
-      if ((al_equal(al_len(raw), 0n) || (stringFind(raw, "/", 0n) >= 0n))) {
+      if ((al_equal(al_len(raw), 0n) || (stringFind(raw, "/", 0n) >= 0n) || al_equal(al_at(raw, 0n), 32n))) {
         throw new Error(("Type error: invalid type parameter " + (raw + (" in " + nstr))));
+      } else if (al_equal(al_at(raw, 0n), 58n)) {
+        throw new Error(("Type error: keyword " + (raw + " is not a type parameter")));
       } else if (al_equal(al_at(raw, 0n), 33n)) {
         const ename = ((al_len(low) > 1n) ? al_sub(low, 1n, al_len(low)) : "");
         if ((al_equal(al_len(ename), 0n) ||
@@ -2384,12 +2388,34 @@ function xaHdrEffparamsOnly(ps, acc) {
 }
 
 /**
- * Parses a plain or generic `(Name T1 ... !e ...)` type header into
+ * Wave-T15 hardening of a declared type, trait or associated type name: a keyword (`:foo`) or a name starting
+ * with a space (spellable only as `| x|`) is rejected, so no declaration can collide with a keyword marker or with
+ * the reserved space-led encodings of the checker.
+ */
+function xaDeclNameBadP(x) {
+  return (
+    symbolp(x) &&
+    (
+      al_bool((!(x === null))) &&
+      (
+        al_bool((al_len(al_str(x)) > 0n)) &&
+        (al_equal(al_at(al_str(x), 0n), 58n) || al_equal(al_at(al_str(x), 0n), 32n))
+      )
+    )
+  );
+}
+
+/**
+ * Parses a plain or generic `(Name T1 ... !e ...)` type header (a space-led name fails with the reserved-name
+ * diagnostic of `xa-rec-chk-decl-name`, a keyword name as an invalid type name) into
  * `(name arity ordered-params effparams)`; `ordered-params` keeps declaration order with effect parameters
  * marked by their `!` prefix, so arity checks and positional type-argument binding stay uniform.
  */
 function xaParseTypeHdr(hdr, errpfx) {
-  if (symbolp(hdr)) {
+  if (al_truthy(xaDeclNameBadP((pairp(hdr) ? head(hdr) : hdr)))) {
+    const _sp = xaRecChkDeclName(al_str((pairp(hdr) ? head(hdr) : hdr)));
+    throw new Error(("Type error: invalid type name " + al_str((pairp(hdr) ? head(hdr) : hdr))));
+  } else if (symbolp(hdr)) {
     return [stringDowncase(al_str(hdr)), 0n, null, null];
   } else if ((pairp(hdr) && al_truthy(xaProperListP(hdr)) && symbolp(head(hdr)))) {
     const nstr = stringDowncase(al_str(head(hdr)));
@@ -2438,9 +2464,36 @@ function xaTrHdrParamSym(p, nstr) {
   }
 }
 
-/** Validates generic type parameters and `!e` effect parameters on a `def`/`defun` header, separating them into `(tparams effparams)`. */
+/**
+ * Wave-T15 keyword hardening of one header element: nil for an ordinary element, `'where` for the `:where` marker
+ * that starts a non-empty constraint tail, and an error for an empty `:where` or any other keyword, which is never a
+ * type parameter (zero uses in the repository).
+ */
+function xaHdrKwClass(ps) {
+  const p = head(ps);
+  if (((
+    symbolp(p) &&
+    (
+      al_bool((!(p === null))) &&
+      (al_bool((al_len(al_str(p)) > 0n)) && al_equal(al_at(al_str(p), 0n), 58n))
+    )
+  ) === null)) {
+    return null;
+  } else if ((al_equal(stringDowncase(al_str(p)), ":where") === null)) {
+    throw new Error(("Type error: keyword " + (al_str(p) + " is not a type parameter")));
+  } else if ((pairp(tail(ps)) === null)) {
+    throw new Error("Type error: :where needs at least one constraint");
+  } else {
+    return sym("where");
+  }
+}
+
+/**
+ * Validates generic type parameters and `!e` effect parameters on a `def`/`defun` header, separating them into `(tparams effparams)`.
+ * A Wave-T15 `:where` tail ends the parameter list; its constraints are read by the trait passes.
+ */
 function xaParseFnTparamsLoop(ps, nstr, seen_tp, seen_eff, tp_acc, eff_acc) {
-  if ((ps === null)) {
+  if (((ps === null) || (pairp(ps) && al_truthy(xaHdrKwClass(ps))))) {
     return [reverse(tp_acc), reverse(eff_acc)];
   } else {
     const p = xaTrHdrParamSym(head(ps), nstr);
@@ -2449,7 +2502,7 @@ function xaParseFnTparamsLoop(ps, nstr, seen_tp, seen_eff, tp_acc, eff_acc) {
     } else {
       const raw = al_str(p);
       const low = stringDowncase(raw);
-      if ((al_equal(al_len(raw), 0n) || (stringFind(raw, "/", 0n) >= 0n))) {
+      if ((al_equal(al_len(raw), 0n) || (stringFind(raw, "/", 0n) >= 0n) || al_equal(al_at(raw, 0n), 32n))) {
         throw new Error(("Type error: invalid type parameter " + (raw + (" in " + nstr))));
       } else if (al_equal(al_at(raw, 0n), 33n)) {
         const ename = ((al_len(low) > 1n) ? al_sub(low, 1n, al_len(low)) : "");
@@ -2635,6 +2688,28 @@ function xaParseFnTypeEff(eff, effset, checkScope) {
     return xaParseFnTypeEffList(eff, effset, checkScope, 0n, null, null);
   } else {
     throw new Error(("Type error: invalid fn effect specifier " + al_str(eff)));
+  }
+}
+
+/**
+ * Trait arity of an associated type name `hs` in macro-expansion `stbl` (before Pass B), or nil.
+ * Always nil when `isstypes` is true so post-Pass-B typechecking never defers unnormalized projections.
+ */
+function xaMacAssocArity(hs, stbl, isstypes) {
+  if ((al_truthy(isstypes) || (stbl === null))) {
+    return null;
+  } else {
+    const at = xaAvlGet("__assoc_types", stbl);
+    if ((at === null)) {
+      return null;
+    } else {
+      const h = xaAvlGet(hs, tail(at));
+      if ((h === null)) {
+        return null;
+      } else {
+        return tail(h);
+      }
+    }
   }
 }
 
@@ -2828,7 +2903,13 @@ function xaIsTypeExprLoop(stk, stbl, isstypes, tpset, allow_alltp, strict) {
       const args = tail(expr);
       const argc = xaListLen(args);
       const td = xaLookupTdeclInfo(s, stbl, isstypes);
-      if (al_truthy(xaSymTypeQuoteP(expr))) {
+      if (al_truthy(xaRecTypeP(expr))) {
+        if (((!(intarg === null)) && al_truthy(xaRecUniqueP(expr)))) {
+          return null;
+        } else {
+          return xaIsTypeExprLoop(xaPushTargsTag(reverse(xaRecRawFieldTypes(expr)), true, rem), stbl, isstypes, tpset, allow_alltp, strict);
+        }
+      } else if (al_truthy(xaSymTypeQuoteP(expr))) {
         if ((xaSymQuoteExprName(expr) === null)) {
           return null;
         } else {
@@ -2908,6 +2989,11 @@ function xaIsTypeExprLoop(stk, stbl, isstypes, tpset, allow_alltp, strict) {
         } else {
           return null;
         }
+      } else if (al_truthy((() => {
+        const aar = xaMacAssocArity(s, stbl, isstypes);
+        return (al_truthy(aar) ? al_equal(aar, argc) : null);
+      })())) {
+        return xaIsTypeExprLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, strict);
       } else {
         return null;
       }
@@ -2998,115 +3084,153 @@ function xaNormTypeValidateCore(stk, stbl, isstypes, tpset, allow_alltp, partial
         }
       }
     } else if ((pairp(expr) && al_truthy(xaProperListP(expr)) && symbolp(head(expr)))) {
-      const hs = stringDowncase(al_str(head(expr)));
-      const args = tail(expr);
-      const td = xaLookupTdeclInfo(hs, stbl, isstypes);
-      const got = xaListLen(args);
-      if (al_truthy(xaSymTypeQuoteP(expr))) {
-        const _qn = xaSymTypeQuoteName(expr);
-        return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
-      } else if ((!(xaVecnParse(expr) === null))) {
-        const pr = xaVecnParse(expr);
-        const _n = xaVecnNormLen(pr, expr, stbl, isstypes, tpset, allow_alltp);
-        if ((al_equal(al_at(hs, 0n), 33n) && (!(intarg === null)))) {
-          throw new Error("Type error: uniqueness annotation ! is only allowed at top level");
-        } else if (al_equal(nth(0n, pr), "vec")) {
-          return xaNormTypeValidateCore(cons(cons(nth(1n, pr), true), rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
-        } else {
-          return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
-        }
-      } else if (((al_len(hs) > 0n) && al_equal(al_at(hs, 0n), 33n))) {
-        if (((!(intarg === null)) && al_truthy(xaEffListTargP(expr)))) {
-          return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
-        } else if (al_truthy(intarg)) {
-          throw new Error("Type error: uniqueness annotation ! is only allowed at top level");
-        } else {
-          const _ub = xaTypeUniqueBase(expr);
-          return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
-        }
-      } else if (((!(td === null)) && (nth(1n, td) > 0n))) {
-        const want = nth(1n, td);
-        if ((!(al_equal(want, got)))) {
-          throw new Error(("Type error: Type " + (hs + (" expects " + (al_str(want) + ((al_equal(want, 1n) ? " type argument, got " : " type arguments, got ") + al_str(got)))))));
-        } else {
-          return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
-        }
-      } else if (al_truthy(xaBuiltinTypeCtorP(hs))) {
-        if (al_equal(hs, "struct")) {
-          if (((!(al_equal(got, 1n))) || (symbolp(head(args)) === null))) {
-            throw new Error("Type error: invalid struct type specifier");
-          } else {
-            return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
-          }
-        } else if ((al_equal(hs, "vec") ||
-          al_equal(hs, "list") ||
-          al_equal(hs, "pvec") ||
-          al_equal(hs, "?") ||
-          al_equal(hs, "future") ||
-          al_equal(hs, "pid"))) {
-          if ((!(al_equal(got, 1n)))) {
-            throw new Error(("Type error: Type " + (hs + (" expects 1 type argument, got " + al_str(got)))));
-          } else {
-            return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
-          }
-        } else if (al_equal(hs, "or")) {
-          const nn = xaOrNonnilArgs(args, null);
-          if ((got < 2n)) {
-            throw new Error(("Type error: Type or expects at least 2 type arguments, got " + al_str(got)));
-          } else if ((nn === null)) {
-            throw new Error("Type error: union type or cannot contain only nil");
-          } else {
-            return xaNormTypeValidateCore(xaPushTargsTag(reverse(nn), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
-          }
-        } else if ((al_equal(hs, "map") || al_equal(hs, "pair"))) {
-          if ((!(al_equal(got, 2n)))) {
-            throw new Error(("Type error: Type " + (hs + (" expects 2 type arguments, got " + al_str(got)))));
-          } else {
-            return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
-          }
-        } else if (al_equal(hs, "values")) {
-          if ((got < 1n)) {
-            throw new Error("Type error: Type values expects at least 1 type argument, got 0");
-          } else if ((al_truthy(intarg) && (!(al_eq(intarg, sym("fnret")))))) {
-            throw new Error(("Type error: (values ...) is only allowed as a return type, got " + formatSexp(expr)));
-          } else {
-            return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
-          }
-        } else if (al_equal(hs, "tuple")) {
-          if ((got < 1n)) {
-            throw new Error("Type error: tuple expects at least 1 type argument");
-          } else {
-            return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
-          }
-        } else if (al_equal(hs, "fn")) {
-          if ((((!(al_equal(got, 2n))) && (!(al_equal(got, 3n)))) || (xaProperListP(head(args)) === null))) {
-            throw new Error("Type error: invalid fn type specifier");
-          } else {
-            const _eff = (al_equal(got, 3n) ? xaParseFnTypeEff(nth(2n, args), null, null) : null);
-            return xaNormTypeValidateCore(xaPushTargsTag(reverse(head(args)), true, cons(cons(nth(1n, args), sym("fnret")), rem)), stbl, isstypes, tpset, allow_alltp, partial, pending);
-          }
-        } else {
-          throw new Error(("Type error: invalid type expression " + al_str(expr)));
-        }
-      } else if ((td === null)) {
-        if (al_truthy(xaPrimTypeNameP(hs))) {
-          throw new Error(("Type error: Type " + (hs + (" expects 0 type arguments, got " + al_str(got)))));
-        } else if (al_truthy(partial)) {
-          return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, true);
-        } else {
-          throw new Error(("Type error: unknown parameterized type " + hs));
-        }
+      return xaNormTypeValidateApp(expr, intarg, rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
+    } else {
+      throw new Error(("Type error: invalid type expression " + al_str(expr)));
+    }
+  }
+}
+
+/**
+ * Pair arm of `xa-norm-type-validate-core`: validates one parameterized application `(head args ...)` (records,
+ * singleton quotes, length-indexed vectors, unique containers, declared generics and builtin constructors) and
+ * continues the worklist. Split out so the core walker stays under the function size cap.
+ */
+function xaNormTypeValidateApp(expr, intarg, rem, stbl, isstypes, tpset, allow_alltp, partial, pending) {
+  const hs = stringDowncase(al_str(head(expr)));
+  const args = tail(expr);
+  const td = xaLookupTdeclInfo(hs, stbl, isstypes);
+  const got = xaListLen(args);
+  if (al_truthy(xaRecTypeP(expr))) {
+    return xaNormTypeValidateRec(expr, intarg, rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
+  } else if (al_truthy(xaSymTypeQuoteP(expr))) {
+    const _qn = xaSymTypeQuoteName(expr);
+    return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
+  } else if ((!(xaVecnParse(expr) === null))) {
+    const pr = xaVecnParse(expr);
+    const _n = xaVecnNormLen(pr, expr, stbl, isstypes, tpset, allow_alltp);
+    if ((al_equal(al_at(hs, 0n), 33n) && (!(intarg === null)))) {
+      throw new Error("Type error: uniqueness annotation ! is only allowed at top level");
+    } else if (al_equal(nth(0n, pr), "vec")) {
+      return xaNormTypeValidateCore(cons(cons(nth(1n, pr), true), rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
+    } else {
+      return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
+    }
+  } else if (((al_len(hs) > 0n) && al_equal(al_at(hs, 0n), 33n))) {
+    if (((!(intarg === null)) && al_truthy(xaEffListTargP(expr)))) {
+      return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
+    } else if (al_truthy(intarg)) {
+      throw new Error("Type error: uniqueness annotation ! is only allowed at top level");
+    } else {
+      const _ub = xaTypeUniqueBase(expr);
+      return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
+    }
+  } else if (((!(td === null)) && (nth(1n, td) > 0n))) {
+    const want = nth(1n, td);
+    if ((!(al_equal(want, got)))) {
+      throw new Error(("Type error: Type " + (hs + (" expects " + (al_str(want) + ((al_equal(want, 1n) ? " type argument, got " : " type arguments, got ") + al_str(got)))))));
+    } else {
+      return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
+    }
+  } else if (al_truthy(xaBuiltinTypeCtorP(hs))) {
+    if (al_equal(hs, "struct")) {
+      if (((!(al_equal(got, 1n))) || (symbolp(head(args)) === null))) {
+        throw new Error("Type error: invalid struct type specifier");
       } else {
-        const want = nth(1n, td);
-        if ((!(al_equal(want, got)))) {
-          throw new Error(("Type error: Type " + (hs + (" expects " + (al_str(want) + ((al_equal(want, 1n) ? " type argument, got " : " type arguments, got ") + al_str(got)))))));
-        } else {
-          return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
-        }
+        return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
+      }
+    } else if ((al_equal(hs, "vec") ||
+      al_equal(hs, "list") ||
+      al_equal(hs, "pvec") ||
+      al_equal(hs, "?") ||
+      al_equal(hs, "future") ||
+      al_equal(hs, "pid"))) {
+      if ((!(al_equal(got, 1n)))) {
+        throw new Error(("Type error: Type " + (hs + (" expects 1 type argument, got " + al_str(got)))));
+      } else {
+        return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
+      }
+    } else if (al_equal(hs, "or")) {
+      const nn = xaOrNonnilArgs(args, null);
+      if ((got < 2n)) {
+        throw new Error(("Type error: Type or expects at least 2 type arguments, got " + al_str(got)));
+      } else if ((nn === null)) {
+        throw new Error("Type error: union type or cannot contain only nil");
+      } else {
+        return xaNormTypeValidateCore(xaPushTargsTag(reverse(nn), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
+      }
+    } else if ((al_equal(hs, "map") || al_equal(hs, "pair"))) {
+      if ((!(al_equal(got, 2n)))) {
+        throw new Error(("Type error: Type " + (hs + (" expects 2 type arguments, got " + al_str(got)))));
+      } else {
+        return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
+      }
+    } else if (al_equal(hs, "values")) {
+      if ((got < 1n)) {
+        throw new Error("Type error: Type values expects at least 1 type argument, got 0");
+      } else if ((al_truthy(intarg) && (!(al_eq(intarg, sym("fnret")))))) {
+        throw new Error(("Type error: (values ...) is only allowed as a return type, got " + formatSexp(expr)));
+      } else {
+        return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
+      }
+    } else if (al_equal(hs, "tuple")) {
+      if ((got < 1n)) {
+        throw new Error("Type error: tuple expects at least 1 type argument");
+      } else {
+        return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
+      }
+    } else if (al_equal(hs, "fn")) {
+      if ((((!(al_equal(got, 2n))) && (!(al_equal(got, 3n)))) || (xaProperListP(head(args)) === null))) {
+        throw new Error("Type error: invalid fn type specifier");
+      } else {
+        const _eff = (al_equal(got, 3n) ? xaParseFnTypeEff(nth(2n, args), null, null) : null);
+        return xaNormTypeValidateCore(xaPushTargsTag(reverse(head(args)), true, cons(cons(nth(1n, args), sym("fnret")), rem)), stbl, isstypes, tpset, allow_alltp, partial, pending);
       }
     } else {
       throw new Error(("Type error: invalid type expression " + al_str(expr)));
     }
+  } else if ((td === null)) {
+    const aar = xaMacAssocArity(hs, stbl, isstypes);
+    if ((!(aar === null))) {
+      if ((!(al_equal(aar, got)))) {
+        throw new Error(("Type error: associated type " + (hs + (" expects " + (al_str(aar) + ((al_equal(aar, 1n) ? " type argument, got " : " type arguments, got ") + al_str(got)))))));
+      } else {
+        return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
+      }
+    } else if (al_truthy(xaPrimTypeNameP(hs))) {
+      throw new Error(("Type error: Type " + (hs + (" expects 0 type arguments, got " + al_str(got)))));
+    } else if (al_truthy(partial)) {
+      return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, true);
+    } else {
+      throw new Error(("Type error: unknown parameterized type " + hs));
+    }
+  } else {
+    const want = nth(1n, td);
+    if ((!(al_equal(want, got)))) {
+      throw new Error(("Type error: Type " + (hs + (" expects " + (al_str(want) + ((al_equal(want, 1n) ? " type argument, got " : " type arguments, got ") + al_str(got)))))));
+    } else {
+      return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
+    }
+  }
+}
+
+/**
+ * Record arm of `xa-norm-type-validate-app`: parses the field grammar (keys, duplicates, `&open` placement),
+ * rejects `!record` below the top level and an undeclared row variable, and queues every field type as a type
+ * argument.
+ */
+function xaNormTypeValidateRec(expr, intarg, rem, stbl, isstypes, tpset, allow_alltp, partial, pending) {
+  const pr = xaRecParse(expr);
+  const rv = xaRecPRow(pr);
+  if (((!(intarg === null)) && al_truthy(xaRecUniqueP(expr)))) {
+    throw new Error("Type error: uniqueness annotation ! is only allowed at top level");
+  } else if (((!(rv === null)) &&
+    (!(stbl === null)) &&
+    (((!(tpset === null)) ? xaSbHasP(rv, tpset) : null) === null) &&
+    ((al_truthy(allow_alltp) ? xaAllTparamsHasP(rv, stbl, isstypes) : null) === null))) {
+    throw new Error(("Type error: row variable " + (rv + " is not declared in the header")));
+  } else {
+    return xaNormTypeValidateCore(xaPushTargsTag(reverse(xaRecRawFieldTypes(expr)), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
   }
 }
 
@@ -3265,6 +3389,8 @@ function xaNormTypeIn(typ, stbl, isstypes, tpset, allow_alltp) {
   } else if ((!(xaVecnParse(typ) === null))) {
     const pr = xaVecnParse(typ);
     return xaVecnDesc(nth(0n, pr), xaVecnNormLen(pr, typ, stbl, isstypes, tpset, allow_alltp));
+  } else if (al_truthy(xaRecTypeP(typ))) {
+    return xaRecCode(typ, [stbl, isstypes, tpset, allow_alltp]);
   } else if (al_truthy(xaTypeIsUniqueP(typ))) {
     return xaTypeUniqueBase(typ);
   } else if (stringp(typ)) {
@@ -3469,6 +3595,8 @@ function xaTypCompatCoreP(t1, t2) {
     return true;
   } else if (al_truthy(xaSymWidenOkP(t1, t2))) {
     return true;
+  } else if ((al_truthy(xaTypRecCodeP(t1)) || al_truthy(xaTypRecCodeP(t2)))) {
+    return (al_truthy(xaTypMapLikeP(t1)) ? xaTypMapLikeP(t2) : null);
   } else if ((al_truthy(xaTypIsVecnP(t1)) || al_truthy(xaTypIsVecnP(t2)))) {
     return xaTypVecnCompatP(t1, t2);
   } else if ((al_truthy(xaTypIsStructP(t1)) && al_equal(t2, "vec"))) {

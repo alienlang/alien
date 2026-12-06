@@ -1725,7 +1725,7 @@ export function xaBeA64RaLoc(locs: unknown, vid: unknown): unknown {
       return al_vec_ref(locs, vid);
     }
   } else {
-    return locs.get(vid);
+    return (locs.get(vid) ?? null);
   }
 }
 
@@ -1813,8 +1813,8 @@ export function xaBeA64BuildFrameWithScan(airFn: unknown, mfn: unknown, raRes: u
       : null
   );
   const rsplit = (al_truthy(hasRaw) ? xaBeA64SplitRawSlots(0n, maxRawIdx, simdM, null, null) : cons(null, null));
-  const s16 = head(rsplit);
-  const s8 = tail(rsplit);
+  const s16 = rsplit[0];
+  const s8 = rsplit[1];
   const n16 = xaListLen(s16);
   const n8 = xaListLen(s8);
   const topUsed = al_wrap((8n * al_wrap((1n + nTot))));
@@ -1910,14 +1910,14 @@ export function xaBeA64ResolveLocTyped(loc: unknown, simdP: unknown, fr: unknown
     if (al_eq(tag, sym("gc-slot"))) {
       return cons(sym("mem"), al_wrap((-16n - al_wrap((8n * nth(1n, loc))))));
     } else if (al_eq(tag, sym("raw-slot"))) {
-      const off = xaBeA64FrRawMap(fr).get(nth(1n, loc));
+      const off = (xaBeA64FrRawMap(fr).get(nth(1n, loc)) ?? null);
       if ((off === null)) {
         throw new Error(("Missing raw-slot offset: " + al_str(nth(1n, loc))));
       } else {
         return cons((al_truthy(simdP) ? sym("mem-simd") : sym("mem")), off);
       }
     } else if (al_eq(tag, sym("simd-slot"))) {
-      const off = xaBeA64FrRawMap(fr).get(nth(1n, loc));
+      const off = (xaBeA64FrRawMap(fr).get(nth(1n, loc)) ?? null);
       if ((off === null)) {
         throw new Error(("Missing simd-slot offset: " + al_str(nth(1n, loc))));
       } else {
@@ -2440,7 +2440,7 @@ export function xaBeA64LoadConstReg(op: unknown, reg: unknown, boxIntP: unknown,
       }
     }
   } else if (al_eq(tag, sym("imm-data"))) {
-    const entry = ((dataMap === null) ? null : dataMap.get(a1));
+    const entry = ((dataMap === null) ? null : (dataMap.get(a1) ?? null));
     if ((entry === null)) {
       return xaBeA64Emit([sym("movz"), reg, 7n, 0n], st);
     } else {
@@ -2542,7 +2542,7 @@ export function xaBeA64VregLoc(vname: unknown, locMap: unknown, vmap: unknown, f
     throw new Error(("Unknown AIR vreg: " + vname));
   } else {
     const tbl = al_at(fr, 25n);
-    const xloc = (vecp(tbl) ? al_vec_ref(tbl, vid) : tbl.get(vname));
+    const xloc = (vecp(tbl) ? al_vec_ref(tbl, vid) : (tbl.get(vname) ?? null));
     if ((!(xloc === null))) {
       return xloc;
     } else {
@@ -3126,7 +3126,7 @@ function xaBeA64MirBlocksLoopCs(blocks: unknown, i: unknown, n: unknown, bmap: u
         : xaAirRaBridgeHcaseRefsInsts(insts, 0n, ni, bmap, bpvids, vmap, null, null)
     );
     const trefs = xaAirRaBridgeBlkRefsLoop(tmArgs, bmap, bpvids, vmap, null, null);
-    const abnSuccs = abnEdgesM.get(i);
+    const abnSuccs = (abnEdgesM.get(i) ?? null);
     const normSuccs = xaAirRaIsetFromList(((head(hcaseRefs) === null) ? head(trefs) : xaAppendFast(head(hcaseRefs), head(trefs))));
     const succs = ((abnSuccs === null) ? normSuccs : xaAirRaIsetUnion(abnSuccs, normSuccs));
     const ecs = ((tail(hcaseRefs) === null) ? tail(trefs) : xaAppendFast(tail(hcaseRefs), tail(trefs)));
@@ -3178,7 +3178,7 @@ export function xaBeA64AnyHandlerBlkP(blocks: unknown, i: unknown, n: unknown): 
 /** Read vreg use count from either a dense `(vmap . i64-vec)` pair or a legacy HAMT map (nil when 0/absent). */
 export function xaBeA64UseCntGet(useCnt: unknown, vname: unknown): unknown {
   if (mapp(useCnt)) {
-    return useCnt.get(vname);
+    return (useCnt.get(vname) ?? null);
   } else {
     const vid = xaAirRaVmapGet(head(useCnt), vname);
     if ((vid === null)) {
@@ -3509,7 +3509,7 @@ function xaBeA64MirBlocksLoopScan(i: unknown, n: unknown, menv: unknown, blkAcc:
         ? xaAirRaBridgeBlkRefsLoop(tmArgs, bmap, bpvids, vmap, null, null)
         : cons(null, null)
     );
-    const abnSuccs = abnEdgesM.get(i);
+    const abnSuccs = (abnEdgesM.get(i) ?? null);
     const normSuccs = xaAirRaIsetFromList(((head(hcaseRefs) === null) ? head(trefs) : xaAppendFast(head(hcaseRefs), head(trefs))));
     const succs = ((abnSuccs === null) ? normSuccs : xaAirRaIsetUnion(abnSuccs, normSuccs));
     const ecs = ((tail(hcaseRefs) === null) ? tail(trefs) : xaAppendFast(tail(hcaseRefs), tail(trefs)));

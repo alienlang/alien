@@ -57,7 +57,31 @@ func alEqual(a, b any) bool { // structural equality
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -89,7 +113,7 @@ func xaeAssertRunEx(label any, src any, exp any, genv any) (any, any) {
 // Self-test helper evaluating Alien source in genv and asserting the resulting value equals expected.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeAssertRun(label any, src any, exp any, genv any) any {
-	ok, _ng := xaeAssertRunEx(label, src, exp, genv)
+	ok, _ := xaeAssertRunEx(label, src, exp, genv)
 	return ok
 }
 

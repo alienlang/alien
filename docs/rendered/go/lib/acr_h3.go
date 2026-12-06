@@ -121,14 +121,38 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -148,16 +172,40 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // module acr_h3
 
@@ -469,7 +517,7 @@ func qpackStaticCount() int64 {
 
 // Static table entry i as (name . value); i must be 0..98.
 func qpackStaticEntry(i int64) struct{ Head string; Tail string } {
-	return alCons(alAt(stNames(), i), alAt(stValues(), i))
+	return struct{ Head string; Tail string }{Head: alAt(stNames(), i), Tail: alAt(stValues(), i)}
 }
 
 // Index of the first entry matching name (and value when want-value), or -1.
@@ -731,39 +779,39 @@ func frameParts(f H3Frame) struct{ Head int64; Tail string } {
 	if __xar_v, ok := __xar_m.(H3Data); ok {
 		d := __xar_v.Data
 		_ = d
-		return alCons(0, d)
+		return struct{ Head int64; Tail string }{Head: 0, Tail: d}
 	}
 	if __xar_v, ok := __xar_m.(H3Headers); ok {
 		b := __xar_v.Block
 		_ = b
-		return alCons(1, b)
+		return struct{ Head int64; Tail string }{Head: 1, Tail: b}
 	}
 	if __xar_v, ok := __xar_m.(H3Settings); ok {
 		ps := __xar_v.Pairs
 		_ = ps
-		return alCons(4, encSettings(ps, nil))
+		return struct{ Head int64; Tail string }{Head: 4, Tail: encSettings(ps, nil)}
 	}
 	if __xar_v, ok := __xar_m.(H3Goaway); ok {
 		id := __xar_v.Id
 		_ = id
-		return alCons(7, vlq(id))
+		return struct{ Head int64; Tail string }{Head: 7, Tail: vlq(id)}
 	}
 	if __xar_v, ok := __xar_m.(H3CancelPush); ok {
 		id := __xar_v.Id
 		_ = id
-		return alCons(3, vlq(id))
+		return struct{ Head int64; Tail string }{Head: 3, Tail: vlq(id)}
 	}
 	if __xar_v, ok := __xar_m.(H3MaxPushId); ok {
 		id := __xar_v.Id
 		_ = id
-		return alCons(13, vlq(id))
+		return struct{ Head int64; Tail string }{Head: 13, Tail: vlq(id)}
 	}
 	if __xar_v, ok := __xar_m.(H3Unknown); ok {
 		ft := __xar_v.Ftype
 		_ = ft
 		p := __xar_v.Payload
 		_ = p
-		return alCons(ft, p)
+		return struct{ Head int64; Tail string }{Head: ft, Tail: p}
 	}
 	panic("non-exhaustive")
 }
@@ -2174,7 +2222,7 @@ func budgetStep(b H3Budget, r AlPid[H3Ack], n int64) struct{ Head int64; Tail H3
 		}
 	}()
 	left := alWrap((have + d))
-	return alCons(func() any { if ((n <= 0) || (d > 0)) { return 1 }; return 0 }(), makeH3budget(
+	return struct{ Head int64; Tail H3Budget }{Head: func() any { if ((n <= 0) || (d > 0)) { return 1 }; return 0 }(), Tail: makeH3budget(
 		h3budgetCap(b),
 		alWrap((held + d)),
 		func() any {
@@ -2186,7 +2234,7 @@ func budgetStep(b H3Budget, r AlPid[H3Ack], n int64) struct{ Head int64; Tail H3
 				return charged
 			}
 		}(),
-	))
+	)}
 }
 
 // Release whatever an exited request actor p still held.
@@ -2204,7 +2252,7 @@ func budgetDrop(b H3Budget, p AlPid[H3Ack]) H3Budget {
 // local
 func untrack(active map[AlPid[H3Ctl]]int64, p AlPid[H3Ctl]) map[AlPid[H3Ctl]]int64 {
 	if alHas(active, p) {
-		return alDel(active, p)
+		return alNarrow[map[AlPid[H3Ctl]]int64](alDel(active, p))
 	} else {
 		return active
 	}
@@ -2346,7 +2394,7 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 			reason := alHead(alTail(alTail(__xar_m)))
 			_ = reason
 			if (alHas(active, p) && (!(alEq(reason, alSym("normal"))))) {
-				q.quicStreamReset(c, alGet(active, p), 258)
+				q.quicStreamReset(c, active[p], 258)
 			}
 			return serverConn(c, handler, ctlSid, tag, untrack(active, p), maxBidi, claimed, budgetDrop(bud, p))
 		}

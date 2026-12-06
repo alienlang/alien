@@ -114,7 +114,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -135,7 +159,7 @@ func alListHeadOr(xs any, d any) any {
 	}
 }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -145,9 +169,31 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alReturnVal(v any) any { panic(v) }
 func alUnquoteSplice(x any) any { return x }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Return 4-space indentation for a Kotlin nesting level, fast-pathing depths 0..6.
 func xarKtIndent(lvl int64) string {
@@ -412,7 +458,7 @@ func xarKtBuildMangle(forms any, stbl any) map[any]any {
 	taken0 := alPut(map[any]any{}, "_", true)
 	bases, bmap := xarKtMangleBases(names, kw0, map[any]any{}, map[any]any{})
 	taken, ov, scache := xarKtMangleAssign(names, kw0, bases, bmap, taken0, map[any]any{}, map[any]any{})
-	return alPut(xarMangleMarks(mapKeys(taken), xarMergeMap(kw0, ov)), alSym("scache"), scache)
+	return alNarrow[map[any]any](alPut(xarMangleMarks(mapKeys(taken), xarMergeMap(kw0, ov)), alSym("scache"), scache))
 }
 
 // Fetch the prebuilt Kotlin mangling/keyword table from `stbl`, falling back to the base keyword set.
@@ -523,7 +569,7 @@ func xarKtSeedDefNames(forms any, rmap any, kw any) any {
 						alEq(alHead(f), alSym("defun-local"))) &&
 					alTruthy(xarFnHdrP(alHead(alTail(f))))) ||
 				(alEq(alHead(f), alSym("defmacro")) && symbolp(alHead(alTail(f)))))) {
-			_fsym, raw, _tps := xarSplitFnHdr(alHead(alTail(f)))
+			_, raw, _ := xarSplitFnHdr(alHead(alTail(f)))
 			return xarKtSeedDefNames(alTail(forms), alPut(rmap, raw, xarKtSanitizeIdent(raw, kw)), kw)
 		} else {
 			return xarKtSeedDefNames(alTail(forms), rmap, kw)
@@ -714,7 +760,7 @@ func xarKtRenderTupleType(ts any) string {
 // Translate a compound Alien type form (nullable, List, Map, Pair/Triple, function, union, generic) into Kotlin.
 // local
 func xarKtRenderCompoundType(ty any, kw any, env any, stbl any, tpset any, effTp any) string {
-	_isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
+	_, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
 	args := xarStripEffTypeArgs(alTail(ty), hn, stbl, xarEnvToModCtx(env))
 	if alEqual(hn, "?") {
 		inner := func() any { if pairp(args) { return xarKtRenderTypeTp(alHead(args), kw, env, stbl, tpset) }; return "Any?" }()
@@ -795,11 +841,15 @@ func xarKtRenderCompoundType(ty any, kw any, env any, stbl any, tpset any, effTp
 	}
 }
 
-// Translate any Alien gradual type expression into Kotlin type syntax, preserving Wave-T12 refinements and singletons.
+// Translate any Alien gradual type expression into Kotlin type syntax, preserving Wave-T12/T15 refinements, singletons, records, and projections.
 func xarKtRenderTypeTp(ty0 any, kw any, env any, stbl any, tpset any) string {
 	ty := xarCanonOrNilTy(ty0)
 	effTp := xarEffTpset(tpset, stbl)
-	if alTruthy(xarT12SymLitP(ty)) {
+	if alTruthy(xarT15RecordP(ty)) {
+		return xarT15RenderRecord(ty, "kotlin", kw, env, stbl, effTp)
+	} else if alTruthy(xarT15ProjectionTrait(ty, stbl)) {
+		return xarT15KtRenderProjection(ty, kw, env, stbl, effTp)
+	} else if alTruthy(xarT12SymLitP(ty)) {
 		return alCat("String", xarSkSymCmt([]any{xarT12SymLitName(ty)}))
 	} else if alTruthy(xarT12RefineP(ty, stbl, xarEnvToModCtx(env))) {
 		return alCat(xarKtRenderTypeTp(xarT12RefineBase(ty), kw, env, stbl, tpset), " /* ", xarSkSanitizeBlkCmt(xarT12RefineNote(ty)), " */")
@@ -943,7 +993,12 @@ func xarKtBoolExprP(expr any, env any, stbl any) bool {
 	} else if (pairp(expr) && symbolp(alHead(expr))) {
 		hn := alStr(alHead(expr))
 		args := alTail(expr)
-		if (alEqual(hn, "progn") || alEqual(hn, "with-arena")) {
+		if (alEqual(hn, "__xar_t15_call") && pairp(args)) {
+			rt := nth(5, alHead(args))
+			return (symbolp(rt) && alTruthy(xarStrEq2(stringDowncase(alStr(rt)), "bool", "boolean")))
+		} else if (alTruthy(xarStrEq2(hn, "has", "map-has")) && (xarProperListLen(args) == 2)) {
+			return true
+		} else if (alEqual(hn, "progn") || alEqual(hn, "with-arena")) {
 			return (pairp(args) && alTruthy(xarKtBoolExprP(xarListLast(args), env, stbl)))
 		} else if ((alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) &&
 			pairp(args) &&
@@ -991,6 +1046,7 @@ func xarKtStrBuiltinP(hn string) bool {
 		alEqual(hn, "int->str") ||
 		alEqual(hn, "f64->str") ||
 		alEqual(hn, "sym->str") ||
+		alEqual(hn, "number-to-string") ||
 		alEqual(hn, "string-join") ||
 		alEqual(hn, "bytes-concat") ||
 		alEqual(hn, "string-trim") ||
@@ -1014,7 +1070,17 @@ func xarKtStrExprP(expr any, env any, stbl any) bool {
 	} else if (pairp(expr) && symbolp(alHead(expr))) {
 		hn := alStr(alHead(expr))
 		args := alTail(expr)
-		if ((alGet(xarEnvRmap(env), hn) == nil) && alTruthy(xarKtStrBuiltinP(hn))) {
+		if (alEqual(hn, "__xar_t15_call") && pairp(args)) {
+			return xarKtAlienStrTyP(nth(5, alHead(args)))
+		} else if ((alEqual(hn, "get") ||
+				alEqual(hn, "map-get") ||
+				alEqual(hn, "get-or") ||
+				alEqual(hn, "map-get-or")) &&
+			pairp(args) &&
+			pairp(alTail(args))) {
+			fld := xarT15SkRecordFieldFor(alHead(args), alHead(alTail(args)), env, stbl)
+			return ((!(fld == nil)) && alTruthy(xarKtAlienStrTyP(xarT15RecordFieldType(fld))))
+		} else if ((alGet(xarEnvRmap(env), hn) == nil) && alTruthy(xarKtStrBuiltinP(hn))) {
 			return true
 		} else if (alEqual(hn, "quote") && pairp(args)) {
 			return (stringp(alHead(args)) || symbolp(alHead(args)))
@@ -1339,8 +1405,8 @@ func xarKtFmtLambdaParams(pnames any, ptypes any, acc any) string {
 // Render a Kotlin lambda expression `{ x -> ... }`, keeping simple 1-expression lambdas inline.
 // local
 func xarKtRenderLambdaExpr(params any, rest any, env any, stbl any) string {
-	_hasRet, _rawRet, body := xarSplitDefunBody(rest)
-	pnames, ptypes, _hr, _preqs, _uniqs, env2 := xarKtBindParams(params, nil, env, stbl)
+	_, _, body := xarSplitDefunBody(rest)
+	pnames, ptypes, _, _, _, env2 := xarKtBindParams(params, nil, env, stbl)
 	stbl2 := xarKtRecordParamTypes(pnames, ptypes, stbl)
 	pstr := xarKtFmtLambdaParams(pnames, ptypes, nil)
 	hdr := func() any { if (pnames == nil) { return "" }; return alCat(pstr, " ->") }()
@@ -1482,8 +1548,10 @@ func xarKtRenderStdBuiltin(hn string, args any, n int64, env any, stbl any) any 
 		} else {
 			return stringJoin(xarKtRenderInfixArgs(args, env, stbl, nil), " + ")
 		}
-	} else if (alTruthy(xarStrEq2(hn, "str", "int->str")) && (n == 1)) {
+	} else if ((alEqual(hn, "str") || alEqual(hn, "int->str") || alEqual(hn, "number-to-string")) && (n == 1)) {
 		return alCat(xarKtWrapRecv(xarKtRenderExpr(alHead(args), env, stbl)), ".toString()")
+	} else if (alEqual(hn, "string-to-number") && (n == 1)) {
+		return alCat(xarKtWrapRecv(xarKtRenderExpr(alHead(args), env, stbl)), ".toLong()")
 	} else if (alEqual(hn, "int") && (n == 1)) {
 		return alCat(xarKtWrapRecv(xarKtRenderExpr(alHead(args), env, stbl)), ".toLong()")
 	} else if (alEqual(hn, "f64") && (n == 1)) {
@@ -1512,9 +1580,25 @@ func xarKtRenderStdBuiltin(hn string, args any, n int64, env any, stbl any) any 
 		(n == 2)) {
 		return alCat(xarKtWrapRecv(xarKtRenderExpr(alHead(args), env, stbl)), "[", xarKtRenderIdxExpr(alHead(alTail(args)), env, stbl), "]")
 	} else if ((alEqual(hn, "map-get") || alEqual(hn, "get")) && (n == 2)) {
-		return alCat(xarKtWrapRecv(xarKtRenderExpr(alHead(args), env, stbl)), "[", xarKtRenderExpr(alHead(alTail(args)), env, stbl), "]")
+		return alOr(
+			xarT15KtRecordGet(alHead(args), alHead(alTail(args)), env, stbl),
+			func() any {
+				return alCat(xarKtWrapRecv(xarKtRenderExpr(alHead(args), env, stbl)), "[", xarKtRenderExpr(alHead(alTail(args)), env, stbl), "]")
+			},
+		)
 	} else if ((alEqual(hn, "map-get-or") || alEqual(hn, "get-or")) && (n == 3)) {
-		return alCat(xarKtWrapRecv(xarKtRenderExpr(alHead(args), env, stbl)), ".getOrDefault(", xarKtRenderExpr(alHead(alTail(args)), env, stbl), ", ", xarKtRenderExpr(alHead(alTail(alTail(args))), env, stbl), ")")
+		return alOr(
+			xarT15KtRecordGetOr(alHead(args), alHead(alTail(args)), alHead(alTail(alTail(args))), env, stbl),
+			func() any {
+				return alCat(xarKtWrapRecv(xarKtRenderExpr(alHead(args), env, stbl)), ".getOrDefault(", xarKtRenderExpr(alHead(alTail(args)), env, stbl), ", ", xarKtRenderExpr(alHead(alTail(alTail(args))), env, stbl), ")")
+			},
+		)
+	} else if (alTruthy(xarStrEq2(hn, "has", "map-has")) && (n == 2)) {
+		return alCat(xarKtWrapRecv(xarKtRenderExpr(alHead(args), env, stbl)), ".containsKey(", xarKtRenderExpr(alHead(alTail(args)), env, stbl), ")")
+	} else if (alTruthy(xarStrEq2(hn, "put", "map-put")) && (n == 3)) {
+		return alCat("(", xarKtWrapRecv(xarKtRenderExpr(alHead(args), env, stbl)), " + (", xarKtRenderExpr(alHead(alTail(args)), env, stbl), " to ", xarKtRenderExpr(alHead(alTail(alTail(args))), env, stbl), "))")
+	} else if (alTruthy(xarStrEq2(hn, "del", "map-del")) && (n == 2)) {
+		return alCat("(", xarKtWrapRecv(xarKtRenderExpr(alHead(args), env, stbl)), " - ", xarKtRenderExpr(alHead(alTail(args)), env, stbl), ")")
 	} else if (alEqual(hn, "string-length") && (n == 1)) {
 		return alCat(xarKtWrapRecv(xarKtRenderExpr(alHead(args), env, stbl)), ".length")
 	} else if (alEqual(hn, "len") && (n == 1)) {
@@ -1546,7 +1630,11 @@ func xarKtRenderBuiltinExpr(expr any, env any, stbl any) string {
 	args := alTail(expr)
 	hn := alStr(hd)
 	n := xarProperListLen(args)
-	if ((!alTruthy(xarGoSpecialHeadP(hn))) && (!(alGet(xarEnvRmap(env), hn) == nil))) {
+	if alEqual(hn, "__xar_t15_call") {
+		return xarT15KtRenderCall(args, env, stbl)
+	} else if alEqual(hn, "__xar_t15_generic") {
+		return xarT15KtRenderGenericCall(args, env, stbl)
+	} else if ((!alTruthy(xarGoSpecialHeadP(hn))) && (!(alGet(xarEnvRmap(env), hn) == nil))) {
 		return xarFmtDelim(
 			alCat(xarKtEnvLookup(hn, env, stbl), "("),
 			")",

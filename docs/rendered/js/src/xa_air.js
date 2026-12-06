@@ -2508,18 +2508,18 @@ function xaAirVValEntry(vname, valtbl) {
   if ((valtbl === null)) {
     return null;
   } else {
-    return valtbl.get(vname);
+    return (valtbl.get(vname) ?? null);
   }
 }
 
 /** Looks up an SSA variable's declared AIR type from valtbl; nth already handles an absent entry. */
 function xaAirVValType(vname, valtbl) {
-  return nth(1n, ((valtbl === null) ? null : valtbl.get(vname)));
+  return nth(1n, ((valtbl === null) ? null : (valtbl.get(vname) ?? null)));
 }
 
 /** Looks up an SSA variable's declared refinement facts from valtbl. */
 function xaAirVValFacts(vname, valtbl) {
-  return nth(2n, ((valtbl === null) ? null : valtbl.get(vname)));
+  return nth(2n, ((valtbl === null) ? null : (valtbl.get(vname) ?? null)));
 }
 
 /** Infers an operand's AIR type from valtbl for SSA vars or from immediate literal tags. */
@@ -3718,7 +3718,7 @@ function xaAirLIdentBkey(kind, payload) {
 function xaAirLIdentData(pfx, kind, src, payload, st) {
   const tbl = xaAirLStDatatbl(st);
   const bkey = xaAirLIdentBkey(kind, payload);
-  const ents = tbl.get(bkey);
+  const ents = (tbl.get(bkey) ?? null);
   const hit = xaAirLIdentFind(ents, src, 256n);
   if ((!(hit === null))) {
     return cons(hit, st);

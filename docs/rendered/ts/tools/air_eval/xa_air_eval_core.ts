@@ -1,6 +1,8 @@
 // [Alien pure view (ts) | 172 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -1441,7 +1443,7 @@ export function xairePushMapWl<Kt, Vt>(ks: readonly Kt[], m: ReadonlyMap<Kt, Vt>
     return wl;
   } else {
     const k = head(ks);
-    return xairePushMapWl(tail(ks), m, cons(k, cons(m.get(k), wl)));
+    return xairePushMapWl(tail(ks), m, cons(k, cons((m.get(k) ?? null), wl)));
   }
 }
 
@@ -1457,7 +1459,7 @@ export function xaireCheckNoDeadWl(wl: XaaeAnyList, deadGens: XaaeGenSet, agen: 
       return [null, dv];
     } else if (al_truthy(xaireTagHeadP(dv, sym("xaire-href")))) {
       const addr = nth(1n, dv);
-      const g = agen.get(addr);
+      const g = (agen.get(addr) ?? null);
       if ((numberp(g) && deadGens.has(g))) {
         return [null, [sym("trap"), "arena-use-after-free", ("dead arena href 0x" + xaireToHex(addr))]];
       } else {
@@ -1504,7 +1506,7 @@ export function xairePushMapCmpWl<Kt, Vt>(ks: readonly Kt[], m1: ReadonlyMap<Kt,
     if ((!m2.has(k))) {
       return [null, null];
     } else {
-      return xairePushMapCmpWl(tail(ks), m1, m2, cons(cons(m1.get(k), m2.get(k)), wl));
+      return xairePushMapCmpWl(tail(ks), m1, m2, cons(cons((m1.get(k) ?? null), (m2.get(k) ?? null)), wl));
     }
   }
 }
@@ -1857,7 +1859,7 @@ export function xaireMapPutKey(m: XaaeEnvMap, k: unknown, v: unknown, mem: XaaeM
 
 /** Look up KEY with structural key semantics, unboxing canonical-key entries (nil when absent). */
 export function xaireMapGetKey(m: XaaeEnvMap, k: unknown, mem: XaaeMemMap): unknown {
-  return xaireMkvVal(m.get(xaireMapKey(k, mem)));
+  return xaireMkvVal((m.get(xaireMapKey(k, mem)) ?? null));
 }
 
 /** Number of program entries of a host map (the NaN-key registry is not one). */
@@ -1965,7 +1967,7 @@ export function xaireMapEntriesLoop(ks: XaaeAnyList, m: XaaeEnvMap, reg: XaaeAny
   } else if (al_truthy(xaireNanregKeyP(head(ks)))) {
     return xaireMapEntriesLoop(tail(ks), m, reg, acc);
   } else if (al_equal(head(ks), head(ks))) {
-    return xaireMapEntriesLoop(tail(ks), m, reg, cons(cons(head(ks), m.get(head(ks))), acc));
+    return xaireMapEntriesLoop(tail(ks), m, reg, cons(cons(head(ks), (m.get(head(ks)) ?? null)), acc));
   } else {
     const [box, reg1] = xaireNanregTake(reg, head(ks), null);
     return xaireMapEntriesLoop(tail(ks), m, reg1, cons(cons(head(ks), box), acc));
@@ -1995,7 +1997,7 @@ export function xaireEntriesOrigKeys(es: XaaePairList<unknown, unknown>, acc: Xa
 export function xaireMapHasMkvP(ks: XaaeAnyList, m: XaaeEnvMap): boolean {
   if ((ks === null)) {
     return null;
-  } else if (al_truthy(xaireMkvP(m.get(head(ks))))) {
+  } else if (al_truthy(xaireMkvP((m.get(head(ks)) ?? null)))) {
     return true;
   } else {
     return xaireMapHasMkvP(tail(ks), m);
@@ -2311,7 +2313,7 @@ export function xaireEvacHrefStep(srcAddr: unknown, dstBase: unknown, off: bigin
     return xaireEvacFinish(xaireMkHref(dstBase, tag), stk, deadGens, outerGen, evst);
   } else {
     const mem = nth(0n, evst);
-    const sw = mem.get((srcAddr + off));
+    const sw = (mem.get((srcAddr + off)) ?? null);
     if (al_truthy(xaireTagHeadP(sw, sym("wval")))) {
       return xaireEvacPush(nth(1n, sw), cons([sym("ev-href-slot"), srcAddr, dstBase, off, limit, tag], stk), deadGens, outerGen, evst);
     } else if ((sw === null)) {
@@ -2397,7 +2399,7 @@ export function xaireEvacMapPairs<Kt, Vt>(ks: readonly Kt[], m: ReadonlyMap<Kt, 
     return reverse(acc);
   } else {
     const k = head(ks);
-    return xaireEvacMapPairs(tail(ks), m, cons(cons(k, m.get(k)), acc));
+    return xaireEvacMapPairs(tail(ks), m, cons(cons(k, (m.get(k) ?? null)), acc));
   }
 }
 
@@ -2419,7 +2421,7 @@ export function xaireEvacPush(v: unknown, stk: XaaeAnyList, deadGens: XaaeGenSet
     const addr = nth(1n, v);
     const htag = nth(2n, v);
     const agen = nth(2n, evst);
-    const g = agen.get(addr);
+    const g = (agen.get(addr) ?? null);
     if ((numberp(g) && deadGens.has(g))) {
       return [null, [sym("trap"), "arena-use-after-free", ("evacuate dead arena href 0x" + xaireToHex(addr))]];
     } else if ((numberp(g) && (g > outerGen))) {
@@ -2583,13 +2585,13 @@ export function xaireFmtLoop(stk: XaaeFmtStk, out: XaaeStrList): string {
       return xaireFmtLoop(xairePushSepItems(es, cons(cons(0n, ")"), rem)), cons("#(", out));
     } else if (pairp(item)) {
       const col = xaireCollectPair(item, null);
-      if (((tail(col) === null) && al_truthy(xaireQuoteFormRevP(head(col))))) {
-        return xaireFmtLoop(cons(cons(1n, head(head(col))), rem), cons("'", out));
+      if (((col[1] === null) && al_truthy(xaireQuoteFormRevP(col[0])))) {
+        return xaireFmtLoop(cons(cons(1n, head(col[0])), rem), cons("'", out));
       } else {
-        return xaireFmtLoop(xairePushSepItems(reverse(head(col)), (
-          (tail(col) === null)
+        return xaireFmtLoop(xairePushSepItems(reverse(col[0]), (
+          (col[1] === null)
             ? cons(cons(0n, ")"), rem)
-            : cons(cons(0n, " . "), cons(cons(1n, tail(col)), cons(cons(0n, ")"), rem)))
+            : cons(cons(0n, " . "), cons(cons(1n, col[1]), cons(cons(0n, ")"), rem)))
         )), cons("(", out));
       }
     } else if (vecp(item)) {
@@ -2865,7 +2867,7 @@ export function xaireValTag(v: unknown, deadGens: XaaeGenSet, mem: XaaeMemMap): 
 
 /** Reads the masked object-kind subtag (bits 3..7) from an AIR-L heap object's header word at its base address. */
 export function xaireHrefHdrKind(addr: unknown, mem: XaaeMemMap): unknown {
-  const w = mem.get(addr);
+  const w = (mem.get(addr) ?? null);
   if ((w === null)) {
     return null;
   } else if (al_truthy(xaireTagHeadP(w, sym("wraw")))) {
@@ -3089,7 +3091,7 @@ export function xaireCheckFact(v: unknown, fact: unknown, env: XaaeEnvMap, deadG
       if ((!al_truthy(th))) {
         return [null, [sym("fact-fail"), (ctx + ": len-of target not in scope: " + tname)]];
       } else {
-        const [ok, tlen] = xaireValLen(env.get(tname), deadGens, mem);
+        const [ok, tlen] = xaireValLen((env.get(tname) ?? null), deadGens, mem);
         if ((ok === null)) {
           return [null, tlen];
         } else if ((numberp(nv) && numberp(tlen) && (nv === tlen))) {

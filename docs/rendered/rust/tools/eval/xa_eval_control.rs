@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 108 fns, 0 structs | 25 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -830,23 +832,28 @@ fn xae_apply_desc_d(desc: Val, arg_vals: Val, genv: Val, d: i64) -> Val {
             xae_raise(concat("Type error: trait method ", m, " expects ", ar.to_string(), " arguments"))
         } else {
             let smap = xae_genv_structs(genv);
-            let sv = nth(self_, arg_vals);
-            let rty = xae_trait_disp_key(tr, m, self_, arg_vals, smap);
-            let ty = (if rty.is_none() { xae_trait_val_tyname(sv, smap) } else { rty });
-            let impl_ = (if rty.is_none() { None } else { xae_lookup_impl(tr, ty, smap) });
-            if impl_.is_none() {
-                xae_raise(concat("Type error: type ", ty, " does not implement trait ", tr, " (calling trait method ", m, ")"))
+            let trec = xae_lookup_trait(tr, smap);
+            if ((!trec.is_none()) && al_truthy(&(xae_t15_mp_trait_p(trec)))) {
+                xae_t15_disp_mp(trec, tr, m, arg_vals, smap, genv, d)
             } else {
-                let fn_ = if impl_.get(string_to_symbol(m)).is_none() {
-                    None
+                let sv = nth(self_, arg_vals);
+                let rty = xae_trait_disp_key(tr, m, self_, arg_vals, smap);
+                let ty = (if rty.is_none() { xae_trait_val_tyname(sv, smap) } else { rty });
+                let impl_ = (if rty.is_none() { None } else { xae_lookup_impl(tr, ty, smap) });
+                if impl_.is_none() {
+                    xae_raise(concat("Type error: type ", ty, " does not implement trait ", tr, " (calling trait method ", m, ")"))
                 } else {
-                    xae_genv_bindings(genv).get(xae_impl_fn_sym(tr, ty, m))
-                };
-                if (!al_truthy(&(functionp(fn_)))) {
-                    xae_raise(concat("Type error: impl of trait ", tr, " for type ", ty, " defines no method ", m))
-                } else {
-                    let _at = xae_trait_chk_arg_tys(tr, m, ty, arg_vals, smap);
-                    xae_apply_tail_d(fn_, arg_vals, genv, d)
+                    let fn_ = if impl_.get(string_to_symbol(m)).is_none() {
+                        None
+                    } else {
+                        xae_genv_bindings(genv).get(xae_impl_fn_sym(tr, ty, m))
+                    };
+                    if (!al_truthy(&(functionp(fn_)))) {
+                        xae_raise(concat("Type error: impl of trait ", tr, " for type ", ty, " defines no method ", m))
+                    } else {
+                        let _at = xae_trait_chk_arg_tys(tr, m, ty, arg_vals, smap);
+                        xae_apply_tail_d(fn_, arg_vals, genv, d)
+                    }
                 }
             }
         }
@@ -1526,32 +1533,35 @@ pub fn xae_known_type_sym_p(sym_2: Val) -> Val {
                                                                                                     (
                                                                                                         (s == "map") ||
                                                                                                         (
-                                                                                                            (s == "pid") ||
+                                                                                                            (s == "record") ||
                                                                                                             (
-                                                                                                                (s == "any") ||
+                                                                                                                (s == "pid") ||
                                                                                                                 (
-                                                                                                                    (s == "t") ||
+                                                                                                                    (s == "any") ||
                                                                                                                     (
-                                                                                                                        (s == "nil") ||
+                                                                                                                        (s == "t") ||
                                                                                                                         (
-                                                                                                                            (s == "_") ||
+                                                                                                                            (s == "nil") ||
                                                                                                                             (
-                                                                                                                                (s == "list") ||
+                                                                                                                                (s == "_") ||
                                                                                                                                 (
-                                                                                                                                    (s == "pair") ||
+                                                                                                                                    (s == "list") ||
                                                                                                                                     (
-                                                                                                                                        (s == "fn") ||
+                                                                                                                                        (s == "pair") ||
                                                                                                                                         (
-                                                                                                                                            (s == "function") ||
+                                                                                                                                            (s == "fn") ||
                                                                                                                                             (
-                                                                                                                                                (s == "values") ||
+                                                                                                                                                (s == "function") ||
                                                                                                                                                 (
-                                                                                                                                                    (s == "future") ||
+                                                                                                                                                    (s == "values") ||
                                                                                                                                                     (
-                                                                                                                                                        (s == "tuple") ||
+                                                                                                                                                        (s == "future") ||
                                                                                                                                                         (
-                                                                                                                                                            (s == "?") ||
-                                                                                                                                                            ((s == "struct") || ((s == "data") || ((s == "type") || ((s == "module") || (s == "import")))))
+                                                                                                                                                            (s == "tuple") ||
+                                                                                                                                                            (
+                                                                                                                                                                (s == "?") ||
+                                                                                                                                                                ((s == "struct") || ((s == "data") || ((s == "type") || ((s == "module") || (s == "import")))))
+                                                                                                                                                            )
                                                                                                                                                         )
                                                                                                                                                     )
                                                                                                                                                 )
@@ -1711,10 +1721,13 @@ pub fn xae_type_fbip_base_p(s: Val) -> Val {
         (
             (s == "map") ||
             (
-                (s == "strbuf") ||
+                (s == "record") ||
                 (
-                    (s == "i64-vec") ||
-                    ((s == "f64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || (s == "u8-vec"))))
+                    (s == "strbuf") ||
+                    (
+                        (s == "i64-vec") ||
+                        ((s == "f64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || (s == "u8-vec"))))
+                    )
                 )
             )
         )
@@ -2272,7 +2285,9 @@ pub fn xae_parse_tparams_loop(ps: Val, nstr: Val, seen: Val, acc: Val) -> Val {
         } else {
             let raw = p.to_string();
             let low = string_downcase(raw);
-            if ((raw.len() == 0) || (string_find(raw, "/", 0) >= 0)) {
+            if al_truthy(&(xae_t15_kw_sym_p(low))) {
+                xae_raise(concat("Type error: keyword ", low, " is not a type parameter"))
+            } else if ((raw.len() == 0) || (string_find(raw, "/", 0) >= 0)) {
                 xae_raise(concat("Type error: invalid type parameter ", raw, " in ", nstr))
             } else if (al_at(raw, 0) == 33) {
                 let base = if (low.len() > 1) {
@@ -2346,11 +2361,11 @@ pub fn xae_parse_tcon_entry(p: Val, nstr: String, seen: Val) -> Val {
     }
 }
 
-/// Validates generic type parameters, `(a Trait ...)` trait constraints, and !-prefixed effect parameters in a
-/// def/defun header, returning (values tparams eparams constraints).
+/// Validates generic type parameters, `(a Trait ...)` trait constraints, `:where` constraints, and `!`-prefixed effect
+/// parameters in a def/defun header, returning (values tparams eparams constraints where-constraints).
 pub fn xae_parse_fn_tparams_loop(ps: Val, nstr: Val, seen: Val, tpacc: Val, epacc: Val, cacc: Val) -> Val {
     if ps.is_none() {
-        (reverse(tpacc), reverse(epacc), reverse(cacc))
+        (reverse(tpacc), reverse(epacc), reverse(cacc), None)
     } else {
         let p = head(ps);
         if pairp(p) {
@@ -2361,7 +2376,12 @@ pub fn xae_parse_fn_tparams_loop(ps: Val, nstr: Val, seen: Val, tpacc: Val, epac
         } else {
             let raw = p.to_string();
             let low = string_downcase(raw);
-            if ((raw.len() == 0) || (string_find(raw, "/", 0) >= 0)) {
+            if (low == ":where") {
+                let wc = xae_t15_parse_where_tail(tail(ps), nstr, seen);
+                (reverse(tpacc), reverse(epacc), reverse(cacc), wc)
+            } else if al_truthy(&(xae_t15_kw_sym_p(low))) {
+                xae_raise(concat("Type error: keyword ", low, " is not a type parameter"))
+            } else if ((raw.len() == 0) || (string_find(raw, "/", 0) >= 0)) {
                 xae_raise(concat("Type error: invalid type parameter ", raw, " in ", nstr))
             } else if (al_at(raw, 0) == 33) {
                 let base = if (low.len() > 1) {
@@ -2394,12 +2414,16 @@ pub fn xae_parse_fn_tparams_loop(ps: Val, nstr: Val, seen: Val, tpacc: Val, epac
 /// Parses a struct or data type header (bare name or generic (Name T ...)) into #(name arity tparams).
 pub fn xae_parse_type_hdr(hdr: Val, errpfx: Val) -> Val {
     if (symbolp(hdr) && (!hdr.is_none())) {
-        vec![string_downcase(hdr.to_string()), 0, None]
+        let raw = hdr.to_string();
+        let _chk = xae_t15_chk_decl_type_name(raw, errpfx);
+        vec![string_downcase(raw), 0, None]
     } else if (pairp(hdr) &&
         (xae_proper_list_len_loop(hdr, 0) >= 0) &&
         symbolp(head(hdr)) &&
         (!head(hdr).is_none())) {
-        let nstr = string_downcase(head(hdr).to_string());
+        let raw = head(hdr).to_string();
+        let _chk = xae_t15_chk_decl_type_name(raw, errpfx);
+        let nstr = string_downcase(raw);
         if (!pairp(tail(hdr))) {
             xae_raise(concat("Type error: generic ", nstr, " expects at least 1 type parameter"))
         } else {
@@ -2422,11 +2446,11 @@ pub fn xae_def_hdr_name(hdr: Val) -> Val {
     }
 }
 
-/// Parses a def/def-/defun/defun-local header (name or (name tp1 (tp2 Trait ...) ... !e ...)) into
-/// #(name-sym tparams tpset eparams effset constraints).
+/// Parses a def/def-/defun/defun-local header (name or (name tp1 (tp2 Trait ...) ... !e ... [:where ...])) into
+/// #(name-sym tparams tpset eparams effset constraints where-constraints).
 pub fn xae_parse_fn_hdr(hdr: Val) -> Val {
     if (symbolp(hdr) && (!hdr.is_none())) {
-        vec![hdr, None, HashMap::new(), None, HashMap::new(), None]
+        vec![hdr, None, HashMap::new(), None, HashMap::new(), None, None]
     } else if pairp(hdr) {
         if (xae_proper_list_len_loop(hdr, 0) < 0) {
             xae_raise("Type error: malformed generic function header")
@@ -2436,15 +2460,10 @@ pub fn xae_parse_fn_hdr(hdr: Val) -> Val {
             xae_raise(concat("Type error: generic ", string_downcase(head(hdr).to_string()), " expects at least 1 type parameter"))
         } else {
             let nstr = string_downcase(head(hdr).to_string());
-            let (tps, eps, cns) = xae_parse_fn_tparams_loop(tail(hdr), nstr, HashMap::new(), None, None, None);
-            vec![
-                head(hdr),
-                tps,
-                xae_tparam_set(tps, HashMap::new()),
-                eps,
-                xae_tparam_set(eps, HashMap::new()),
-                cns
-            ]
+            let (tps, eps, cns, wcons) = xae_parse_fn_tparams_loop(tail(hdr), nstr, HashMap::new(), None, None, None);
+            let tpset = xae_tparam_set(tps, HashMap::new());
+            let cns2 = xae_t15_merge_unary_wcons(wcons, tpset, cns);
+            vec![head(hdr), tps, tpset, eps, xae_tparam_set(eps, HashMap::new()), cns2, wcons]
         }
     } else {
         xae_raise("defun requires name, params, and body")

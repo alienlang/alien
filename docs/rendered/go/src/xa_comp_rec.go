@@ -1,0 +1,1596 @@
+// [Alien pure view (go) | 108 fns, 0 structs | 0 effectful]
+package alien
+
+// Alien semantics helpers used below
+type AlSym string
+
+type AlPair struct {
+	Head any
+	Tail any
+}
+
+func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return alEq(a, b)
+	}
+}
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
+	}
+}
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+
+// Lowercased head name of a record type form (`"record"` or `"!record"`), else nil, so callers can test a raw
+// annotation without parsing it.
+func xaRecHeadName(typ any) any {
+	if (pairp(typ) && symbolp(alHead(typ)) && (!(alHead(typ) == nil))) {
+		s := stringDowncase(alStr(alHead(typ)))
+		if (alEqual(s, "record") || alEqual(s, "!record")) {
+			return s
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// True when a raw type annotation is a `(record ...)` or `(!record ...)` form.
+func xaRecTypeP(typ any) any {
+	return (!(xaRecHeadName(typ) == nil))
+}
+
+// True when a raw type annotation is the unique (FBIP) record form `(!record ...)`.
+func xaRecUniqueP(typ any) any {
+	return alEqual(xaRecHeadName(typ), "!record")
+}
+
+// True for every byte a record key may carry: printable, and none of the reader's delimiters, so a key always
+// survives the canonical `format-sexp` round trip unchanged.
+func xaRecKeyByteOkP(c any) any {
+	return ((c > 32) &&
+		(c < 127) &&
+		(!(alEqual(c, 40))) &&
+		(!(alEqual(c, 41))) &&
+		(!(alEqual(c, 124))) &&
+		(!(alEqual(c, 34))) &&
+		(!(alEqual(c, 39))) &&
+		(!(alEqual(c, 59))) &&
+		(!(alEqual(c, 96))) &&
+		(!(alEqual(c, 92))))
+}
+
+// Scans the bytes of a key name from index `i`, failing on the first byte `xa-rec-key-byte-ok-p` rejects.
+func xaRecKeyCharsOkP(s any, i any) any {
+	if (i >= alLen(s)) {
+		return true
+	} else if alTruthy(xaRecKeyByteOkP(alAt(s, i))) {
+		return xaRecKeyCharsOkP(s, (i + 1))
+	} else {
+		return nil
+	}
+}
+
+// Print name of a keyword symbol usable as a record key (`:host`), else nil. The reader already folded the
+// case, so the name is the exact runtime key.
+func xaRecKwName(x any) any {
+	if (symbolp(x) && (!(x == nil)) && (!(alEq(x, true)))) {
+		s := alStr(x)
+		if ((alLen(s) >= 2) && alEqual(alAt(s, 0), 58) && alTruthy(xaRecKeyCharsOkP(s, 1))) {
+			return s
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// True when symbol `x` is spelled `nm` (case-insensitively), used for the `&open` and `:opt` markers.
+func xaRecSymIsP(x any, nm any) any {
+	return (symbolp(x) && (!(x == nil)) && alEqual(stringDowncase(alStr(x)), nm))
+}
+
+// Byte-wise lexicographic `<` on strings, the canonical field order (no string comparison builtin exists in
+// Stage-0).
+func xaRecStrLt(a any, b any) any {
+	return xaRecStrLtAt(a, b, 0)
+}
+
+// Worker of `xa-rec-str-lt` comparing from byte `i`.
+func xaRecStrLtAt(a any, b any, i any) any {
+	if (i >= alLen(b)) {
+		return nil
+	} else if (i >= alLen(a)) {
+		return true
+	} else if (alAt(a, i) < alAt(b, i)) {
+		return true
+	} else if (alAt(a, i) > alAt(b, i)) {
+		return nil
+	} else {
+		return xaRecStrLtAt(a, b, (i + 1))
+	}
+}
+
+// Inserts field `f` (`(key req rawT)`) into the key-sorted field list `xs`, rebuilding the prefix in `pre`.
+func xaRecInsertField(f any, xs any, pre any) any {
+	if (xs == nil) {
+		return xaRevPrepend(pre, []any{f})
+	} else if alTruthy(xaRecStrLt(alHead(f), alHead(alHead(xs)))) {
+		return xaRevPrepend(pre, alCons(f, xs))
+	} else {
+		return xaRecInsertField(f, alTail(xs), alCons(alHead(xs), pre))
+	}
+}
+
+// Raises the malformed-field diagnostic of Section 4.8 for record field item `it`.
+func xaRecMalformed(it any) any {
+	panic(alCat("Type error: malformed record field ", alCat(formatSexp(it), ", expected (:key T) or (:key :opt T)")))
+}
+
+// Parses one field item into `(key req rawT)`, rejecting malformed shapes and non-keyword keys.
+func xaRecParseField(it any) any {
+	if ((pairp(it) == nil) || (xaProperListP(it) == nil)) {
+		return xaRecMalformed(it)
+	} else {
+		n := xaListLen(it)
+		k := alHead(it)
+		if ((!(alEqual(n, 2))) && (!(alEqual(n, 3) && alTruthy(xaRecSymIsP(nth(1, it), ":opt"))))) {
+			return xaRecMalformed(it)
+		} else if (xaRecKwName(k) == nil) {
+			panic(alCat("Type error: record key must be a keyword symbol, got ", formatSexp(k)))
+		} else if alEqual(n, 2) {
+			return []any{xaRecKwName(k), true, nth(1, it)}
+		} else {
+			return []any{xaRecKwName(k), nil, nth(2, it)}
+		}
+	}
+}
+
+// Validates the tail after `&open`: nothing, or one plain row-variable symbol, and nothing after it.
+func xaRecParseOpenTail(rest any) any {
+	if (rest == nil) {
+		return nil
+	} else if ((alTail(rest) == nil) &&
+		symbolp(alHead(rest)) &&
+		(!(alHead(rest) == nil)) &&
+		(!(alEq(alHead(rest), true))) &&
+		(xaRecKwName(alHead(rest)) == nil) &&
+		(alLen(alStr(alHead(rest))) > 0) &&
+		(!(alEqual(alAt(alStr(alHead(rest)), 0), 38))) &&
+		(!(alEqual(alAt(alStr(alHead(rest)), 0), 33)))) {
+		return stringDowncase(alStr(alHead(rest)))
+	} else {
+		panic("Type error: &open must end a record type")
+	}
+}
+
+// Walks the items of a record form into sorted fields, rejecting duplicate keys and a misplaced `&open`;
+// returns `(fields open-p rowvar)`.
+func xaRecParseItems(items any, fields any, seen any) any {
+	if (items == nil) {
+		return []any{fields, nil, nil}
+	} else if (pairp(items) == nil) {
+		panic("Type error: malformed record type")
+	} else if alTruthy(xaRecSymIsP(alHead(items), "&open")) {
+		return []any{fields, true, xaRecParseOpenTail(alTail(items))}
+	} else {
+		f := xaRecParseField(alHead(items))
+		k := alHead(f)
+		if (!(xaSbHasP(k, seen) == nil)) {
+			panic(alCat("Type error: duplicate record key ", k))
+		} else {
+			return xaRecParseItems(alTail(items), xaRecInsertField(f, fields, nil), xaAvlPut(k, true, seen))
+		}
+	}
+}
+
+// Parses a record type form into `(fields open-p rowvar unique-p)`; `fields` is sorted by key and each field is
+// `(key required-p raw-type)`.
+func xaRecParse(typ any) any {
+	r := xaRecParseItems(alTail(typ), nil, nil)
+	return []any{nth(0, r), nth(1, r), nth(2, r), xaRecUniqueP(typ)}
+}
+
+// Field list of a parsed record.
+func xaRecPFields(pr any) any {
+	return nth(0, pr)
+}
+
+// Open flag of a parsed record.
+func xaRecPOpen(pr any) any {
+	return nth(1, pr)
+}
+
+// Row variable name (lowercase) of a parsed record, or nil.
+func xaRecPRow(pr any) any {
+	return nth(2, pr)
+}
+
+// Maximum record nesting depth (Section 4.1).
+func xaRecDepthLim() any {
+	return 16
+}
+
+// Raises the nesting-depth diagnostic once `depth` exceeds the limit.
+func xaRecChkDepth(depth any) any {
+	if (depth > xaRecDepthLim()) {
+		panic("Type error: record type nests deeper than 16 levels")
+	} else {
+		return true
+	}
+}
+
+// Key names of a field list, in order.
+func xaRecFieldKeys(fields any, acc any) any {
+	if (fields == nil) {
+		return reverse(acc)
+	} else {
+		return xaRecFieldKeys(alTail(fields), alCons(alHead(alHead(fields)), acc))
+	}
+}
+
+// Joins key names with `", "` for diagnostics (`:host, :port`).
+func xaRecJoinKeys(ks any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else if alEqual(acc, "") {
+		return xaRecJoinKeys(alTail(ks), alHead(ks))
+	} else {
+		return xaRecJoinKeys(alTail(ks), alCat(acc, alCat(", ", alHead(ks))))
+	}
+}
+
+// Lowercased symbol of `x` (nil and `t` kept), the spelling every declaration table is keyed by.
+func xaRecLowSym(x any) any {
+	if (x == nil) {
+		return nil
+	} else if alEq(x, true) {
+		return true
+	} else {
+		return alSym(stringDowncase(alStr(x)))
+	}
+}
+
+// True when a lowercase type name is a type parameter in the normalization context `tpctx`
+// (`(stbl isstypes tpset allow_alltp)`), so the canonical form erases it to `any`.
+func xaRecTparamP(low any, tpctx any) any {
+	return alAnd(
+		(!(tpctx == nil)),
+		func() any {
+			return alOr(
+				((!(nth(2, tpctx) == nil)) && (!(xaSbHasP(low, nth(2, tpctx)) == nil))),
+				func() any {
+					return alAnd(nth(3, tpctx), func() any { return xaAllTparamsHasP(low, nth(0, tpctx), nth(1, tpctx)) })
+				},
+			)
+		},
+	)
+}
+
+// Canonical form of a type symbol: lowercased, a type parameter erased to `any`.
+func xaRecCanonSym(x any, tpctx any) any {
+	if ((x == nil) || alEq(x, true)) {
+		return x
+	} else {
+		low := stringDowncase(alStr(x))
+		if alTruthy(xaRecTparamP(low, tpctx)) {
+			return alSym("any")
+		} else {
+			return alSym(low)
+		}
+	}
+}
+
+// Canonical form of any type expression: records canonicalized (sorted fields, row erased to `&open`),
+// symbols lowercased, `(struct X)` unwrapped, quoted singletons kept, other applications mapped.
+func xaRecCanon(typ any, tpctx any, depth any) any {
+	if alTruthy(xaRecTypeP(typ)) {
+		return xaRecCanonRec(typ, tpctx, (depth + 1))
+	} else if symbolp(typ) {
+		return xaRecCanonSym(typ, tpctx)
+	} else if (pairp(typ) &&
+		symbolp(alHead(typ)) &&
+		alTruthy(xaRecSymIsP(alHead(typ), "quote")) &&
+		pairp(alTail(typ))) {
+		return []any{alSym("quote"), xaRecLowSym(nth(1, typ))}
+	} else if (pairp(typ) &&
+		alTruthy(xaRecSymIsP(alHead(typ), "struct")) &&
+		pairp(alTail(typ)) &&
+		symbolp(nth(1, typ))) {
+		return xaRecCanonSym(nth(1, typ), tpctx)
+	} else if (!(xaVecnParse(typ) == nil)) {
+		pr := xaVecnParse(typ)
+		if alEqual(nth(0, pr), "vec") {
+			return []any{
+				xaRecLowSym(alHead(typ)),
+				alHead(xaRecCanonList([]any{nth(1, pr)}, tpctx, depth, nil)),
+				xaRecLowSymOr(nth(2, pr)),
+			}
+		} else {
+			return []any{xaRecLowSym(alHead(typ)), xaRecLowSymOr(nth(2, pr))}
+		}
+	} else if (pairp(typ) && alTruthy(xaProperListP(typ))) {
+		return xaRecCanonList(typ, tpctx, depth, nil)
+	} else {
+		return typ
+	}
+}
+
+// A length argument kept verbatim (lowercased when it is a symbolic length parameter, never erased: the shared
+// length guard needs its name).
+func xaRecLowSymOr(x any) any {
+	if symbolp(x) {
+		return xaRecLowSym(x)
+	} else {
+		return x
+	}
+}
+
+// Maps `xa-rec-canon` over the elements of a type application.
+func xaRecCanonList(xs any, tpctx any, depth any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return xaRecCanonList(alTail(xs), tpctx, depth, alCons(xaRecCanon(alHead(xs), tpctx, depth), acc))
+	}
+}
+
+// Canonical field entries `(:k T)` / `(:k :opt T)` of a sorted field list.
+func xaRecCanonFields(fields any, tpctx any, depth any, acc any) any {
+	if (fields == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(fields)
+		k := alSym(alHead(f))
+		ct := xaRecCanon(nth(2, f), tpctx, depth)
+		return xaRecCanonFields(
+			alTail(fields),
+			tpctx,
+			depth,
+			alCons(func() any { if alTruthy(nth(1, f)) { return []any{k, ct} }; return []any{k, alSym(":opt"), ct} }(), acc),
+		)
+	}
+}
+
+// Canonical form of one record type at nesting `depth`: `(record <sorted fields> [&open])`, uniqueness dropped
+// (ownership is tracked separately) and the row variable erased.
+func xaRecCanonRec(typ any, tpctx any, depth any) any {
+	_d := xaRecChkDepth(depth)
+	pr := xaRecParse(typ)
+	fs := xaRecCanonFields(xaRecPFields(pr), tpctx, depth, nil)
+	return alCons(alSym("record"), func() any { if alTruthy(xaRecPOpen(pr)) { return xaAppendFast(fs, []any{alSym("&open")}) }; return fs }())
+}
+
+// Mono code `"rec:<canon>"` of a record type under normalization context `tpctx`.
+func xaRecCode(typ any, tpctx any) any {
+	return alCat("rec:", formatSexp(xaRecCanonRec(typ, tpctx, 1)))
+}
+
+// True for a mono code naming a record (`"rec:<canon>"`).
+func xaTypRecCodeP(c any) any {
+	return alAnd(
+		stringp(c),
+		func() any {
+			return alAnd((alLen(c) >= 4), func() any { return stringEqAt(c, 0, "rec:") })
+		},
+	)
+}
+
+// True for mono codes every map operation accepts: plain `"map"` and any record code (records are maps).
+func xaTypMapLikeP(c any) any {
+	return alOr(alEqual(c, "map"), func() any { return xaTypRecCodeP(c) })
+}
+
+// Canonical text of a record code (the part after `"rec:"`).
+func xaRecCodeCanon(c any) any {
+	return alSub(c, 4, alLen(c))
+}
+
+// True for a byte that ends a canonical token.
+func xaRecRdDelimP(c any) any {
+	return (alEqual(c, 32) || alEqual(c, 40) || alEqual(c, 41) || alEqual(c, 10) || alEqual(c, 9))
+}
+
+// Index just past the token starting at `i` (a `|...|` token runs to its closing bar).
+func xaRecRdTokEnd(s any, i any, n any) any {
+	if (i >= n) {
+		return n
+	} else if alTruthy(xaRecRdDelimP(alAt(s, i))) {
+		return i
+	} else {
+		return xaRecRdTokEnd(s, (i + 1), n)
+	}
+}
+
+// Index just past the closing `|` of a barred symbol whose opening bar is at `i - 1`.
+func xaRecRdBarEnd(s any, i any, n any) any {
+	if (i >= n) {
+		return n
+	} else if alEqual(alAt(s, i), 124) {
+		return (i + 1)
+	} else {
+		return xaRecRdBarEnd(s, (i + 1), n)
+	}
+}
+
+// True when token text is an optionally signed decimal integer.
+func xaRecRdIntP(tk any, i any) any {
+	if (i >= alLen(tk)) {
+		return (i > func() any { if alEqual(alAt(tk, 0), 45) { return 1 }; return 0 }())
+	} else if (alEqual(i, 0) && alEqual(alAt(tk, 0), 45)) {
+		return xaRecRdIntP(tk, 1)
+	} else if ((alAt(tk, i) >= 48) && (alAt(tk, i) <= 57)) {
+		return xaRecRdIntP(tk, (i + 1))
+	} else {
+		return nil
+	}
+}
+
+// Datum of one canonical token: an integer, `nil`, `t`, or a symbol.
+func xaRecRdAtom(tk any) any {
+	if alEqual(tk, "nil") {
+		return nil
+	} else if alEqual(tk, "t") {
+		return true
+	} else if alTruthy(xaRecRdIntP(tk, 0)) {
+		if alEqual(alAt(tk, 0), 45) {
+			return (0 - xaParseUintStr(alSub(tk, 1, alLen(tk)), 0, 0))
+		} else {
+			return xaParseUintStr(tk, 0, 0)
+		}
+	} else {
+		return alSym(tk)
+	}
+}
+
+// Reads the token at `i` into `(datum . next-index)`, handling `|...|` symbols.
+func xaRecRdToken(s any, i any, n any) any {
+	if alEqual(alAt(s, i), 124) {
+		e := xaRecRdBarEnd(s, (i + 1), n)
+		return alCons(alSym(alSub(s, (i + 1), (e - 1))), e)
+	} else {
+		e := xaRecRdTokEnd(s, i, n)
+		return alCons(xaRecRdAtom(alSub(s, i, e)), e)
+	}
+}
+
+// Explicit-stack reader of a canonical type string printed by `format-sexp` (lists, symbols, integers and
+// `'sym` singletons): `cur` is the reversed current list and `stk` the enclosing ones.
+func xaRecRdLoop(s any, i any, n any, cur any, stk any) any {
+	if (i >= n) {
+		return alHead(cur)
+	} else if alTruthy(xaRecRdDelimP(alAt(s, i))) {
+		if alEqual(alAt(s, i), 40) {
+			return xaRecRdLoop(s, (i + 1), n, nil, alCons(cur, stk))
+		} else if alEqual(alAt(s, i), 41) {
+			return xaRecRdLoop(s, (i + 1), n, alCons(reverse(cur), alHead(stk)), alTail(stk))
+		} else {
+			return xaRecRdLoop(s, (i + 1), n, cur, stk)
+		}
+	} else if alEqual(alAt(s, i), 39) {
+		tr := xaRecRdToken(s, (i + 1), n)
+		return xaRecRdLoop(s, alTail(tr), n, alCons([]any{alSym("quote"), alHead(tr)}, cur), stk)
+	} else {
+		tr := xaRecRdToken(s, i, n)
+		return xaRecRdLoop(s, alTail(tr), n, alCons(alHead(tr), cur), stk)
+	}
+}
+
+// Canonical record tree `(record ...)` of a record mono code.
+func xaRecCodeTree(c any) any {
+	s := xaRecCodeCanon(c)
+	return xaRecRdLoop(s, 0, alLen(s), nil, nil)
+}
+
+// Mono code of a canonical field type: records become their own `"rec:"` code, everything else normalizes
+// through `xa-norm-type-in` without a declaration table (canonical types carry no aliases or parameters).
+func xaRecFieldCode(ct any) any {
+	return xaNormTypeIn(ct, nil, nil, xaRecLenNames([]any{ct}, nil), nil)
+}
+
+// Set of the symbolic length names a canonical type mentions (every length slot of a length-indexed vector),
+// declared for `xa-norm-type-in` so a field's `(f64-vec n)` keeps its shared-length descriptor.
+func xaRecLenNames(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else if (pairp(alHead(stk)) == nil) {
+		return xaRecLenNames(alTail(stk), acc)
+	} else {
+		x := alHead(stk)
+		pr := xaVecnParse(x)
+		nm := func() any { if (pr == nil) { return nil }; return xaVecnLenSymName(nth(2, pr)) }()
+		return xaRecLenNames(
+			xaRevPrependSafe(x, alTail(stk)),
+			func() any { if (nm == nil) { return acc }; return xaAvlPut(nm, true, acc) }(),
+		)
+	}
+}
+
+// FNV-1a 32-bit hash of string `s` from byte `i`, in pure fixnum arithmetic (no runtime hash builtin is
+// involved, so cold bootstrap is unaffected).
+func xaRecFnv32Loop(s any, i any, h any) any {
+	if (i >= alLen(s)) {
+		return h
+	} else {
+		return xaRecFnv32Loop(s, (i + 1), (((h ^ alAt(s, i)) * 16777619) & 4294967295))
+	}
+}
+
+// FNV-1a 32 of `s`.
+func xaRecFnv32(s any) any {
+	return xaRecFnv32Loop(s, 0, 2166136261)
+}
+
+// Lowercase hex digit of nibble `d`.
+func xaRecHexDigit(d any) any {
+	if (d < 10) {
+		return alStr(d)
+	} else {
+		return alSub("abcdef", (d - 10), (d - 9))
+	}
+}
+
+// Eight lowercase hex digits of a 32-bit value.
+func xaRecHex8(h any, i any, acc any) any {
+	if (i >= 8) {
+		return acc
+	} else {
+		return xaRecHex8(alShr(h, 4), (i + 1), alCat(xaRecHexDigit((h & 15)), acc))
+	}
+}
+
+// Default unit-local predicate name `__xa_recg_<8 hex FNV-1a of canon>` of a record code.
+func xaRecDefaultPredName(c any) any {
+	return alCat("__xa_recg_", xaRecHex8(xaRecFnv32(xaRecCodeCanon(c)), 0, ""))
+}
+
+// Predicate name of record code `c` in this unit: the collision-resolved name `xa-rec-cmod-add-preds` recorded in
+// the struct-type table, else the default name.
+func xaRecPredName(c any, cmod any) any {
+	tt := func() any { if (cmod == nil) { return nil }; return xaCmodTyptbl(cmod) }()
+	st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+	hit := func() any { if (st == nil) { return nil }; return xaSbGetVal(alCat(" ?recg:", c), st) }()
+	if stringp(hit) {
+		return hit
+	} else {
+		return xaRecDefaultPredName(c)
+	}
+}
+
+// Guard of one field value bound to `__air_rv`, or nil when the field type carries no runtime check. Mode
+// `'inline` (lambda guards, built before module lowering) expands nested records inline; mode `'cmod` calls the
+// unit's predicates for nested records.
+func xaRecFieldGuard(fc any, mode any, ctx any) any {
+	if (alEqual(fc, 0) || (fc == nil) || alEqual(fc, "bool")) {
+		return nil
+	} else if alEq(mode, alSym("inline")) {
+		return xaInlineTypeGuardCore(alSym("__air_rv"), fc, ctx)
+	} else {
+		return alOr(
+			xaAirLCmodStructGuardExpr(alSym("__air_rv"), fc, ctx),
+			func() any {
+				return xaAirLCmodMemberGuardExpr(alSym("__air_rv"), fc, ctx)
+			},
+		)
+	}
+}
+
+// `(let ((__air_rv (__xa_b_map-get v 'k))) g)`: reads field `k` once for its value guard.
+func xaRecFieldRead(v any, qk any, g any) any {
+	return []any{alSym("let"), []any{[]any{alSym("__air_rv"), []any{alSym("__xa_b_map-get"), v, qk}}}, g}
+}
+
+// Builds the conjuncts of a record guard over `v` for the sorted canonical fields, then the closed-record
+// exactness test; `nreq` counts required keys and `opts` collects optional quoted keys.
+func xaRecGuardFields(fields any, v any, mode any, ctx any, acc any, nreq any, opts any, openP any) any {
+	if (fields == nil) {
+		return reverse(func() any { if alTruthy(openP) { return acc }; return alCons(xaRecExactGuard(v, nreq, opts), acc) }())
+	} else {
+		f := alHead(fields)
+		qk := []any{alSym("quote"), alSym(alHead(f))}
+		req := nth(1, f)
+		g := xaRecFieldGuard(xaRecFieldCode(nth(2, f)), mode, ctx)
+		if alTruthy(req) {
+			return xaRecGuardFields(
+				alTail(fields),
+				v,
+				mode,
+				ctx,
+				func() any { if (g == nil) { return alCons([]any{alSym("__xa_b_map-has"), v, qk}, acc) }; return alCons(xaRecFieldRead(v, qk, g), alCons([]any{alSym("__xa_b_map-has"), v, qk}, acc)) }(),
+				(nreq + 1),
+				opts,
+				openP,
+			)
+		} else {
+			return xaRecGuardFields(
+				alTail(fields),
+				v,
+				mode,
+				ctx,
+				func() any { if (g == nil) { return acc }; return alCons([]any{alSym("if"), []any{alSym("__xa_b_map-has"), v, qk}, xaRecFieldRead(v, qk, g), true}, acc) }(),
+				nreq,
+				alCons(qk, opts),
+				openP,
+			)
+		}
+	}
+}
+
+// Exactness conjunct of a closed record: the map holds exactly the required keys plus the present optional ones.
+func xaRecExactGuard(v any, nreq any, opts any) any {
+	return []any{alSym("__xa_b_fx="), []any{alSym("__xa_b_map-len"), v}, xaRecExactCount(v, nreq, opts)}
+}
+
+// Expected `map-len` expression: `nreq` plus one for every present optional key.
+func xaRecExactCount(v any, acc any, opts any) any {
+	if (opts == nil) {
+		return acc
+	} else {
+		return xaRecExactCount(
+			v,
+			[]any{
+				alSym("__xa_b_fx+"),
+				acc,
+				[]any{alSym("if"), []any{alSym("__xa_b_map-has"), v, alHead(opts)}, 1, 0},
+			},
+			alTail(opts),
+		)
+	}
+}
+
+// Mono-pass type of `(get r ':k)` on a record-coded `r`: the field's code when it is a required singleton symbol
+// or closed symbol union (what Wave-T12 exhaustive `case` reads), else `0`. Other field codes are not trusted
+// here, since `-O2` reads mono types and an unguarded binder could hold an unvalidated map under
+// `--no-typecheck`; symbol types enable no unchecked operation.
+func xaRecMonoGet(c any, k any) any {
+	if (xaTypRecCodeP(c) == nil) {
+		return 0
+	} else {
+		f := xaRecFieldOf(xaRecCodeFields(c), k)
+		if ((f == nil) || (nth(1, f) == nil)) {
+			return 0
+		} else {
+			fc := xaRecFieldCode(nth(2, f))
+			if (xaSymMembersMono(fc) == nil) {
+				return 0
+			} else {
+				return fc
+			}
+		}
+	}
+}
+
+// Field of key `k` in a parsed field list, or nil.
+func xaRecFieldOf(fields any, k any) any {
+	if (fields == nil) {
+		return nil
+	} else if alEqual(alHead(alHead(fields)), k) {
+		return alHead(fields)
+	} else {
+		return xaRecFieldOf(alTail(fields), k)
+	}
+}
+
+// Parsed field list `((key req canonT) ...)` of a record code (already sorted canonically).
+func xaRecCodeFields(c any) any {
+	return xaRecPFields(xaRecParse(xaRecCodeTree(c)))
+}
+
+// Open flag of a record code.
+func xaRecCodeOpenP(c any) any {
+	return xaRecPOpen(xaRecParse(xaRecCodeTree(c)))
+}
+
+// Runtime guard AST of record code `c` over variable `v` (Section 4.6): `mapp`, each required key present with
+// a valid value, each present optional key valid, and exactness for closed records. Only shadow-proof
+// `__xa_b_*` aliases and the reserved `__air_rv` temporary are referenced.
+func xaRecGuardAst(v any, c any, mode any, ctx any) any {
+	pr := xaRecParse(xaRecCodeTree(c))
+	return alCons(alSym("and"), alCons([]any{alSym("__xa_b_mapp"), v}, xaRecGuardFields(xaRecPFields(pr), v, mode, ctx, nil, 0, nil, xaRecPOpen(pr))))
+}
+
+// Parameter or field guard of record code `c` in a lowered unit: one call to the unit's predicate.
+func xaRecPredCall(v any, c any, cmod any) any {
+	return []any{alSym(xaRecPredName(c, cmod)), v}
+}
+
+// Pushes every record code reachable inside a mono code (`"rec:"`, `"opt:rec:"`, unions, nullable descriptors)
+// onto worklist `stk`.
+func xaRecCodesPush(c any, stk any) any {
+	if alTruthy(xaTypRecCodeP(c)) {
+		return alCons(c, stk)
+	} else if (stringp(c) && (alLen(c) >= 8) && alTruthy(stringEqAt(c, 0, "opt:rec:"))) {
+		return alCons(alSub(c, 4, alLen(c)), stk)
+	} else if (pairp(c) && (alEq(alHead(c), alSym("or")) || alEq(alHead(c), alSym("or-inf")))) {
+		if alTruthy(xaProperListP(alTail(c))) {
+			return xaRecCodesPushList(alTail(c), stk)
+		} else {
+			return stk
+		}
+	} else if (pairp(c) && alEq(alHead(c), alSym("opt"))) {
+		d := alTail(c)
+		if (pairp(d) && (alTail(d) == nil) && (!symbolp(alHead(d)))) {
+			return xaRecCodesPush(alHead(d), stk)
+		} else {
+			return xaRecCodesPush(d, stk)
+		}
+	} else {
+		return stk
+	}
+}
+
+// `xa-rec-codes-push` over a list of mono codes.
+func xaRecCodesPushList(cs any, stk any) any {
+	if (cs == nil) {
+		return stk
+	} else {
+		return xaRecCodesPushList(alTail(cs), xaRecCodesPush(alHead(cs), stk))
+	}
+}
+
+// Pushes the record codes of every field type of record code `c`.
+func xaRecCodesPushFields(fields any, stk any) any {
+	if (fields == nil) {
+		return stk
+	} else {
+		return xaRecCodesPushFields(
+			alTail(fields),
+			xaRecCodesPush(xaRecFieldCode(nth(2, alHead(fields))), stk),
+		)
+	}
+}
+
+// Closes a worklist of record codes under nested field records, returning the distinct codes in a set.
+func xaRecCodesClose(stk any, seen any) any {
+	if (stk == nil) {
+		return seen
+	} else if (!(xaSbHasP(alHead(stk), seen) == nil)) {
+		return xaRecCodesClose(alTail(stk), seen)
+	} else {
+		return xaRecCodesClose(
+			xaRecCodesPushFields(xaRecCodeFields(alHead(stk)), alTail(stk)),
+			xaAvlPut(alHead(stk), true, seen),
+		)
+	}
+}
+
+// Pushes the record codes of every signature `(ptypes . rtype)` of the named functions.
+func xaRecSigCodes(names any, ft any, stk any) any {
+	if (names == nil) {
+		return stk
+	} else {
+		hit := xaSbGetVal(alHead(names), ft)
+		return xaRecSigCodes(
+			alTail(names),
+			ft,
+			func() any {
+				if pairp(hit) {
+					return xaRecCodesPush(
+						alTail(hit),
+						func() any { if alTruthy(xaProperListP(alHead(hit))) { return xaRecCodesPushList(alHead(hit), stk) }; return stk }(),
+					)
+				} else {
+					return stk
+				}
+			}(),
+		)
+	}
+}
+
+// Inserts string `s` into sorted list `xs`.
+func xaRecInsertStr(s any, xs any, pre any) any {
+	if (xs == nil) {
+		return xaRevPrepend(pre, []any{s})
+	} else if alTruthy(xaRecStrLt(s, alHead(xs))) {
+		return xaRevPrepend(pre, alCons(s, xs))
+	} else {
+		return xaRecInsertStr(s, alTail(xs), alCons(alHead(xs), pre))
+	}
+}
+
+// Sorts a list of strings.
+func xaRecSortStrs(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xaRecSortStrs(alTail(xs), xaRecInsertStr(alHead(xs), acc, nil))
+	}
+}
+
+// Assigns unit-local predicate names to sorted codes: the default FNV name, with a `_2`, `_3` ... suffix when an
+// earlier code (in sorted order) already took it. Returns `(name-table . names-in-order)`.
+func xaRecAssignNames(codes any, used any, st any, acc any) any {
+	if (codes == nil) {
+		return alCons(st, reverse(acc))
+	} else {
+		base := xaRecDefaultPredName(alHead(codes))
+		nm := xaRecUniqueName(base, used, 2)
+		return xaRecAssignNames(
+			alTail(codes),
+			xaAvlPut(nm, true, used),
+			xaSbPut(alCat(" ?recg:", alHead(codes)), nm, st),
+			alCons(nm, acc),
+		)
+	}
+}
+
+// First of `base`, `base_2`, `base_3` ... not yet in `used`.
+func xaRecUniqueName(base any, used any, i any) any {
+	nm := func() any { if alEqual(i, 2) { return base }; return alCat(base, alCat("_", alStr((i - 1)))) }()
+	if (xaSbHasP(nm, used) == nil) {
+		return nm
+	} else {
+		return xaRecUniqueName(base, used, (i + 1))
+	}
+}
+
+// Builds the predicate function records `(id arity (v) (guard))` of the codes, keyed by name into `funs`.
+func xaRecPredFrecs(codes any, names any, cmod any, funs any, locs any) any {
+	if (codes == nil) {
+		return alCons(funs, locs)
+	} else {
+		frec := []any{
+			0,
+			1,
+			[]any{alSym("v")},
+			[]any{xaRecGuardAst(alSym("v"), alHead(codes), alSym("cmod"), cmod)},
+		}
+		return xaRecPredFrecs(
+			alTail(codes),
+			alTail(names),
+			cmod,
+			xaSbPut(alHead(names), frec, funs),
+			xaSbPut(alHead(names), true, locs),
+		)
+	}
+}
+
+// Adds one pure, unit-local predicate definition `__xa_recg_<h>` per distinct record code reachable from the
+// unit's function signatures (struct constructors included), so record parameter, return and nested field
+// guards are single calls. Predicates take one untyped parameter, carry no capability and are never exported.
+func xaRecCmodAddPreds(cmod any) any {
+	tt := xaCmodTyptbl(cmod)
+	ft := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
+	names := xaCmodXcmfunord(cmod)
+	stk := func() any { if (ft == nil) { return nil }; return xaRecSigCodes(names, ft, nil) }()
+	if (stk == nil) {
+		return cmod
+	} else {
+		set := xaRecCodesClose(stk, nil)
+		codes := xaRecSortStrs(mapKeys(set), nil)
+		st0 := func() any { if (tt == nil) { return map[any]any{} }; return alHead(alTail(tt)) }()
+		an := xaRecAssignNames(
+			codes,
+			nil,
+			func() any { if (st0 == nil) { return map[any]any{} }; return st0 }(),
+			nil,
+		)
+		cmod1 := xaCmodSetTyptbl(cmod, []any{ft, alHead(an)})
+		fr := xaRecPredFrecs(codes, alTail(an), cmod1, xaCmodXcmfuns(cmod1), xaCmodXcmlocals(cmod1))
+		v := alTail(alTail(alTail(cmod1)))
+		return xaCmodWithV(
+			cmod1,
+			alPut(alPut(alPut(v, 0, alHead(fr)), 1, xaAppendFast(names, alTail(an))), 15, alTail(fr)),
+		)
+	}
+}
+
+// Symbolic-length occurrences `(expr name nullable)` of the fields of record code `pt` read from `base` (Wave-T12
+// shared lengths across parameters and record fields). Nested records are walked with an explicit worklist; a
+// field below an optional key or a nullable record is read nil-tolerantly and is itself nullable.
+func xaRecLenOccs(base any, pt any) any {
+	if alTruthy(xaTypRecCodeP(pt)) {
+		return xaRecLenOccsLoop([]any{[]any{xaRecCodeFields(pt), base, nil}}, nil)
+	} else if (stringp(pt) && (alLen(pt) >= 8) && alTruthy(stringEqAt(pt, 0, "opt:rec:"))) {
+		return xaRecLenOccsLoop([]any{[]any{xaRecCodeFields(alSub(pt, 4, alLen(pt))), base, true}}, nil)
+	} else {
+		return nil
+	}
+}
+
+// Worker of `xa-rec-len-occs` over `(fields base ancestor-optional)` items.
+func xaRecLenOccsLoop(stk any, acc any) any {
+	if (stk == nil) {
+		return reverse(acc)
+	} else if (nth(0, alHead(stk)) == nil) {
+		return xaRecLenOccsLoop(alTail(stk), acc)
+	} else {
+		it := alHead(stk)
+		f := alHead(nth(0, it))
+		base := nth(1, it)
+		anc := nth(2, it)
+		qk := []any{alSym("quote"), alSym(alHead(f))}
+		rd := func() any {
+			if alTruthy(anc) {
+				return []any{
+					alSym("if"),
+					[]any{alSym("__xa_b_null"), base},
+					nil,
+					[]any{alSym("__xa_b_map-get"), base, qk},
+				}
+			} else {
+				return []any{alSym("__xa_b_map-get"), base, qk}
+			}
+		}()
+		fc := xaRecFieldCode(nth(2, f))
+		opt := alOr(
+			anc,
+			func() any {
+				return alOr(
+					(nth(1, f) == nil),
+					func() any {
+						return alAnd(
+							stringp(fc),
+							func() any {
+								return alAnd((alLen(fc) >= 4), func() any { return stringEqAt(fc, 0, "opt:") })
+							},
+						)
+					},
+				)
+			},
+		)
+		rest := alCons([]any{alTail(nth(0, it)), base, anc}, alTail(stk))
+		nm := xaVecnPtypeSym(fc)
+		if (!(nm == nil)) {
+			return xaRecLenOccsLoop(rest, alCons([]any{rd, nm, opt}, acc))
+		} else if alTruthy(xaTypRecCodeP(fc)) {
+			return xaRecLenOccsLoop(alCons([]any{xaRecCodeFields(fc), rd, opt}, rest), acc)
+		} else if (stringp(fc) && (alLen(fc) >= 8) && alTruthy(stringEqAt(fc, 0, "opt:rec:"))) {
+			return xaRecLenOccsLoop(alCons([]any{xaRecCodeFields(alSub(fc, 4, alLen(fc))), rd, true}, rest), acc)
+		} else {
+			return xaRecLenOccsLoop(rest, acc)
+		}
+	}
+}
+
+// Pushes a record form's items onto the vecn role-scan worklist: field types as value types, the row variable after
+// `&open` tagged `'row`, so one signature cannot use a header name both as a row variable and as a type.
+func xaRecRolesPush(items any, rem any) any {
+	if (pairp(items) == nil) {
+		return rem
+	} else if (symbolp(alHead(items)) &&
+		(!(alHead(items) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(items))), "&open")) {
+		if (pairp(alTail(items)) && symbolp(alHead(alTail(items)))) {
+			return alCons(alCons(alHead(alTail(items)), alSym("row")), rem)
+		} else {
+			return rem
+		}
+	} else if (pairp(alHead(items)) && alTruthy(xaProperListP(alHead(items))) && pairp(alTail(alHead(items)))) {
+		return xaRecRolesPush(alTail(items), alCons(alCons(xaRecListLast(alHead(items)), nil), rem))
+	} else {
+		return xaRecRolesPush(alTail(items), rem)
+	}
+}
+
+// Last element of a non-empty proper list.
+func xaRecListLast(xs any) any {
+	if (alTail(xs) == nil) {
+		return alHead(xs)
+	} else {
+		return xaRecListLast(alTail(xs))
+	}
+}
+
+// Raises when a header name is used both as a row variable (`" row:<n>"` entries of the role scan) and as a value
+// type or a vector length in one signature.
+func xaRecChkRowRoles(keys any, lens any, vals any, fname any) any {
+	if (keys == nil) {
+		return true
+	} else if ((alLen(alHead(keys)) >= 5) && alTruthy(stringEqAt(alHead(keys), 0, " row:"))) {
+		nm := alSub(alHead(keys), 5, alLen(alHead(keys)))
+		if (alTruthy(xaSbHasP(nm, vals)) || alTruthy(xaSbHasP(nm, lens))) {
+			panic(alCat("Type error in ", alCat(alStr(fname), alCat(": ", alCat(nm, " cannot be both a row variable and a type")))))
+		} else {
+			return xaRecChkRowRoles(alTail(keys), lens, vals, fname)
+		}
+	} else {
+		return xaRecChkRowRoles(alTail(keys), lens, vals, fname)
+	}
+}
+
+// Bounded scan for a `record` / `!record` head anywhere in the forms, the fast-path gate of the record hooks
+// (like `xa-ta-has-alias-p` for aliases); past the node budget it answers t, which only costs speed.
+func xaRecFormsUseP(forms any) any {
+	return xaRecFormsUseLoop([]any{forms}, 0)
+}
+
+// Worker of `xa-rec-forms-use-p`.
+func xaRecFormsUseLoop(stk any, n any) any {
+	if (stk == nil) {
+		return nil
+	} else if (n > 2000000) {
+		return true
+	} else {
+		x := alHead(stk)
+		if (symbolp(x) && (!(x == nil))) {
+			if alTruthy(xaStrIn(stringDowncase(alStr(x)), "record", "!record")) {
+				return true
+			} else {
+				return xaRecFormsUseLoop(alTail(stk), (n + 1))
+			}
+		} else if pairp(x) {
+			return xaRecFormsUseLoop(alCons(alHead(x), alCons(alTail(x), alTail(stk))), (n + 1))
+		} else {
+			return xaRecFormsUseLoop(alTail(stk), (n + 1))
+		}
+	}
+}
+
+// True for a quoted keyword literal `':k`, the only key spelling record literal inference accepts.
+func xaRecKwLitP(x any) any {
+	return alAnd(
+		pairp(x),
+		func() any {
+			return alAnd(
+				xaRecSymIsP(alHead(x), "quote"),
+				func() any {
+					return (pairp(alTail(x)) && (alTail(alTail(x)) == nil) && (!(xaRecKwName(nth(1, x)) == nil)))
+				},
+			)
+		},
+	)
+}
+
+// True for an expanded keyword-key map literal step `(map-put m ':k v)` (the reader expands `(map ':k v ...)` into
+// a `map-put` chain), so the pre-scans route the unit through the generic checker that infers literal records.
+func xaRecKwPutP(hn any, args any) any {
+	return alAnd(
+		alEqual(hn, "map-put"),
+		func() any {
+			return alAnd(
+				pairp(args),
+				func() any {
+					return alAnd(pairp(alTail(args)), func() any { return xaRecKwLitP(nth(1, args)) })
+				},
+			)
+		},
+	)
+}
+
+// Rejects a declared type name that starts with a space: `|...|` symbols can spell one, and names starting with
+// `" rec"` are reserved for the checker's record encoding.
+func xaRecChkDeclName(nm any) any {
+	if (stringp(nm) && (alLen(nm) > 0) && alEqual(alAt(nm, 0), 32)) {
+		panic(alCat("Type error: type name |", alCat(nm, "| is reserved: names may not start with a space")))
+	} else {
+		return true
+	}
+}
+
+// Raw field types of a record form, in canonical order (used by the surface walkers).
+func xaRecRawFieldTypes(typ any) any {
+	return xaRecRawFieldTypesLoop(xaRecPFields(xaRecParse(typ)), nil)
+}
+
+// Worker of `xa-rec-raw-field-types`.
+func xaRecRawFieldTypesLoop(fields any, acc any) any {
+	if (fields == nil) {
+		return reverse(acc)
+	} else {
+		return xaRecRawFieldTypesLoop(alTail(fields), alCons(nth(2, alHead(fields)), acc))
+	}
+}
+
+// Interface spelling of a raw type: every record form inside it gets its fields sorted by key (row variable and
+// field spellings kept), so reordering a record's fields in the source leaves the export interface text unchanged.
+func xaRecSortRaw(typ any) any {
+	if alTruthy(xaRecTypeP(typ)) {
+		pr := xaRecParse(typ)
+		return alCons(alHead(typ), xaAppendFast(
+			xaRecSortRawFields(xaRecPFields(pr), nil),
+			func() any {
+				if (!(xaRecPRow(pr) == nil)) {
+					return []any{alSym("&open"), alSym(xaRecPRow(pr))}
+				} else if alTruthy(xaRecPOpen(pr)) {
+					return []any{alSym("&open")}
+				} else {
+					return nil
+				}
+			}(),
+		))
+	} else if (pairp(typ) && alTruthy(xaProperListP(typ)) && (!(alTruthy(xaRecSymIsP(alHead(typ), "quote"))))) {
+		return xaRecSortRawList(typ, nil)
+	} else {
+		return typ
+	}
+}
+
+// Maps `xa-rec-sort-raw` over a type application.
+func xaRecSortRawList(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return xaRecSortRawList(alTail(xs), alCons(xaRecSortRaw(alHead(xs)), acc))
+	}
+}
+
+// Sorted raw field entries of a parsed record.
+func xaRecSortRawFields(fields any, acc any) any {
+	if (fields == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(fields)
+		k := alSym(alHead(f))
+		rt := xaRecSortRaw(nth(2, f))
+		return xaRecSortRawFields(
+			alTail(fields),
+			alCons(func() any { if alTruthy(nth(1, f)) { return []any{k, rt} }; return []any{k, alSym(":opt"), rt} }(), acc),
+		)
+	}
+}
+
+// Interface parameter list with record types in sorted spelling (`xa-rec-sort-raw`); markers kept verbatim.
+func xaRecSortRawParams(ps any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else if (pairp(ps) == nil) {
+		return xaRevPrepend(acc, ps)
+	} else if (pairp(alHead(ps)) && pairp(alTail(alHead(ps)))) {
+		return xaRecSortRawParams(
+			alTail(ps),
+			alCons(alCons(alHead(alHead(ps)), alCons(xaRecSortRaw(nth(1, alHead(ps))), alTail(alTail(alHead(ps))))), acc),
+		)
+	} else {
+		return xaRecSortRawParams(alTail(ps), alCons(alHead(ps), acc))
+	}
+}
+
+// Collects the unit's record-valued aliases `(type Name (record ...))` (and plain aliases of them) into a table
+// name -> record form, so the refinement desugar can read a parameter typed `Config` as its record. A
+// parameterized alias `(type (Cfg a) T)` records `(" ?palias" params T)`, instantiated at each `(Cfg X)` use.
+func xaRecCollectAliases(forms any, acc any) any {
+	if (forms == nil) {
+		return acc
+	} else {
+		f := alHead(forms)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			alEqual(stringDowncase(alStr(alHead(f))), "type") &&
+			alTruthy(xaProperListP(f)) &&
+			alEqual(xaListLen(f), 3)) {
+			return xaRecCollectAliases(alTail(forms), xaRecAliasEntry(nth(1, f), nth(2, f), acc))
+		} else {
+			return xaRecCollectAliases(alTail(forms), acc)
+		}
+	}
+}
+
+// Adds one `type` declaration (header `hdr`, target `tgt`) to the record alias table when it can denote a
+// record: a plain alias of a record form or a name, or a parameterized alias of a record form, name or application.
+func xaRecAliasEntry(hdr any, tgt any, acc any) any {
+	if (symbolp(hdr) &&
+		(!(hdr == nil)) &&
+		(alTruthy(xaRecTypeP(tgt)) || (symbolp(tgt) && (!(tgt == nil))))) {
+		return xaAvlPut(stringDowncase(alStr(hdr)), tgt, acc)
+	} else if (pairp(hdr) &&
+		alTruthy(xaProperListP(hdr)) &&
+		symbolp(alHead(hdr)) &&
+		(!(alHead(hdr) == nil)) &&
+		pairp(alTail(hdr)) &&
+		(alTruthy(xaRecTypeP(tgt)) ||
+			(symbolp(tgt) && (!(tgt == nil))) ||
+			(pairp(tgt) && alTruthy(xaProperListP(tgt))))) {
+		return xaAvlPut(
+			stringDowncase(alStr(alHead(hdr))),
+			[]any{" ?palias", xaRecHdrParams(alTail(hdr), nil), tgt},
+			acc,
+		)
+	} else {
+		return acc
+	}
+}
+
+// Lowercased parameter names of a parameterized alias header (a constrained `(a Trait)` parameter by its name).
+func xaRecHdrParams(ps any, acc any) any {
+	if (pairp(ps) == nil) {
+		return reverse(acc)
+	} else if (pairp(alHead(ps)) && symbolp(alHead(alHead(ps)))) {
+		return xaRecHdrParams(alTail(ps), alCons(stringDowncase(alStr(alHead(alHead(ps)))), acc))
+	} else if symbolp(alHead(ps)) {
+		return xaRecHdrParams(alTail(ps), alCons(stringDowncase(alStr(alHead(ps))), acc))
+	} else {
+		return xaRecHdrParams(alTail(ps), alCons("", acc))
+	}
+}
+
+// Record form a raw annotation denotes for refinement purposes: the form itself, or the target of a
+// record-valued alias; nil otherwise.
+func xaRecRefineTarget(rawt any, ratab any) any {
+	return xaRecRefineTargetLoop(rawt, ratab, 0)
+}
+
+// Follows plain alias chains (`(type Cfg2 Cfg1)`) and parameterized alias applications (`(Cfg str)`, its
+// parameters substituted) up to 16 hops to the record form they name, else nil.
+func xaRecRefineTargetLoop(x any, ratab any, n any) any {
+	if alTruthy(xaRecTypeP(x)) {
+		return x
+	} else if ((ratab == nil) || (n >= 16)) {
+		return nil
+	} else if (symbolp(x) && (!(x == nil))) {
+		e := xaSbGetVal(stringDowncase(alStr(x)), ratab)
+		if alTruthy(xaRecPaliasP(e)) {
+			return nil
+		} else {
+			return xaRecRefineTargetLoop(e, ratab, (n + 1))
+		}
+	} else if (pairp(x) && alTruthy(xaProperListP(x)) && symbolp(alHead(x)) && (!(alHead(x) == nil))) {
+		return xaRecRefineTargetLoop(
+			xaRecPaliasApp(xaSbGetVal(stringDowncase(alStr(alHead(x))), ratab), alTail(x)),
+			ratab,
+			(n + 1),
+		)
+	} else {
+		return nil
+	}
+}
+
+// True for a parameterized alias entry of the record alias table.
+func xaRecPaliasP(e any) any {
+	return (pairp(e) && alEqual(alHead(e), " ?palias"))
+}
+
+// Body of parameterized alias entry `e` instantiated with type arguments `args`, or nil when `e` is no such
+// entry or the arity differs.
+func xaRecPaliasApp(e any, args any) any {
+	if (alTruthy(xaRecPaliasP(e)) && alEqual(xaListLen(nth(1, e)), xaListLen(args))) {
+		return xaRecPsubst(nth(2, e), xaRecZipEnv(nth(1, e), args, nil))
+	} else {
+		return nil
+	}
+}
+
+// Lookup table parameter name -> type argument.
+func xaRecZipEnv(ps any, args any, acc any) any {
+	if ((ps == nil) || (args == nil)) {
+		return acc
+	} else {
+		return xaRecZipEnv(alTail(ps), alTail(args), xaAvlPut(alHead(ps), alHead(args), acc))
+	}
+}
+
+// Raw type `x` with every parameter symbol bound in `env` replaced by its argument (a row name after `&open`
+// stays verbatim, so the record form always parses).
+func xaRecPsubst(x any, env any) any {
+	if (symbolp(x) &&
+		(!(x == nil)) &&
+		(!(alEq(x, true))) &&
+		(!(xaSbHasP(stringDowncase(alStr(x)), env) == nil))) {
+		return xaSbGetVal(stringDowncase(alStr(x)), env)
+	} else if (pairp(x) && alTruthy(xaProperListP(x))) {
+		return xaRecPsubstList(x, env, nil)
+	} else {
+		return x
+	}
+}
+
+// Maps `xa-rec-psubst` over the elements of a raw type application.
+func xaRecPsubstList(xs any, env any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if alTruthy(xaRecSymIsP(alHead(xs), "&open")) {
+		return xaRevPrepend(acc, xs)
+	} else {
+		return xaRecPsubstList(alTail(xs), env, alCons(xaRecPsubst(alHead(xs), env), acc))
+	}
+}
+
+// Base spelling of a raw type for the record refinement lowering: an inline refinement `(i64 p (> p 0))` on a
+// record field (at any record depth, also under `(? ...)`) is replaced by its base, its predicate going to the
+// synthesized contract; every other type is kept verbatim.
+func xaRecStripRef(typ any, tnames any, tpset any) any {
+	uw := xaRefUnwrapOpt(typ, 0)
+	if alEqual(alTail(uw), 0) {
+		return xaRecStripRefCore(typ, tnames, tpset)
+	} else {
+		return xaRefRewrapOpt(xaRecStripRefCore(alHead(uw), tnames, tpset), alTail(uw))
+	}
+}
+
+// `xa-rec-strip-ref` of a type with its `(? ...)` wrappers already peeled.
+func xaRecStripRefCore(typ any, tnames any, tpset any) any {
+	if alTruthy(xaRecTypeP(typ)) {
+		return alCons(alHead(typ), xaRecStripRefItems(alTail(typ), tnames, tpset, nil))
+	} else if alEqual(xaRefSpecKind(typ, tnames, tpset), 2) {
+		return alHead(typ)
+	} else {
+		return typ
+	}
+}
+
+// Strips the field types of a record form's items (`(:k T)`, `(:k :opt T)`), keeping `&open` and its row.
+func xaRecStripRefItems(items any, tnames any, tpset any, acc any) any {
+	if (pairp(items) == nil) {
+		return xaRevPrepend(acc, items)
+	} else if alTruthy(xaRecSymIsP(alHead(items), "&open")) {
+		return xaRevPrepend(acc, items)
+	} else if (pairp(alHead(items)) &&
+		alTruthy(xaProperListP(alHead(items))) &&
+		alEqual(xaListLen(alHead(items)), 2)) {
+		return xaRecStripRefItems(
+			alTail(items),
+			tnames,
+			tpset,
+			alCons([]any{alHead(alHead(items)), xaRecStripRef(nth(1, alHead(items)), tnames, tpset)}, acc),
+		)
+	} else if (pairp(alHead(items)) &&
+		alTruthy(xaProperListP(alHead(items))) &&
+		alEqual(xaListLen(alHead(items)), 3)) {
+		return xaRecStripRefItems(
+			alTail(items),
+			tnames,
+			tpset,
+			alCons([]any{
+				alHead(alHead(items)),
+				nth(1, alHead(items)),
+				xaRecStripRef(nth(2, alHead(items)), tnames, tpset),
+			}, acc),
+		)
+	} else {
+		return xaRecStripRefItems(alTail(items), tnames, tpset, alCons(alHead(items), acc))
+	}
+}
+
+// Fresh local naming a field read below value `to`: distinct from every enclosing one (it extends `to`'s own
+// name), so a nested `null` / `has` test narrows a variable, never a `map-get` expression.
+func xaRecRfVar(to any) any {
+	if (symbolp(to) && (!(to == nil)) && alTruthy(xaRefPrefixP(alStr(to), "__xa_rf"))) {
+		return alSym(alCat(alStr(to), "_"))
+	} else {
+		return alSym("__xa_rf")
+	}
+}
+
+// Conjoins the field predicates of a record over local `to`. Each field is read with the shadow-proof
+// `__xa_b_map-get` into a fresh `let` local the field predicate tests; an optional field only checks when its
+// key is present (`(or (not (__xa_b_map-has to ...)) pred)`, which narrows `to`), so an absent field never traps.
+func xaRecRefineFields(fields any, to any, rtab any, tnames any, tpset any, ctx any, ratab any, depth any, acc any) any {
+	if (fields == nil) {
+		return acc
+	} else {
+		f := alHead(fields)
+		qk := []any{alSym("quote"), alSym(alHead(f))}
+		v := xaRecRfVar(to)
+		p0 := xaRecRefineOne(nth(2, f), v, rtab, tnames, tpset, ctx, ratab, depth)
+		p := func() any { if (p0 == nil) { return nil }; return []any{alSym("let"), []any{[]any{v, []any{alSym("__xa_b_map-get"), to, qk}}}, p0} }()
+		gp := func() any {
+			if (p == nil) {
+				return nil
+			} else if alTruthy(nth(1, f)) {
+				return p
+			} else {
+				return []any{alSym("or"), []any{alSym("__xa_b_not"), []any{alSym("__xa_b_map-has"), to, qk}}, p}
+			}
+		}()
+		return xaRecRefineFields(
+			alTail(fields),
+			to,
+			rtab,
+			tnames,
+			tpset,
+			ctx,
+			ratab,
+			depth,
+			xaRefConj(acc, gp),
+		)
+	}
+}
+
+// Predicate a field type contributes over `to`: a nested record recurses (bounded by the depth limit), any
+// other type goes through the ordinary refinement split `xa-ref-type-pred`.
+func xaRecRefineOne(ftype any, to any, rtab any, tnames any, tpset any, ctx any, ratab any, depth any) any {
+	rt := xaRecRefineTarget(ftype, ratab)
+	if (!(rt == nil)) {
+		_d := xaRecChkDepth((depth + 1))
+		return xaRecRefineFields(
+			xaRecPFields(xaRecParse(rt)),
+			to,
+			rtab,
+			tnames,
+			tpset,
+			ctx,
+			ratab,
+			(depth + 1),
+			nil,
+		)
+	} else {
+		r := xaRefTypePred(ftype, to, rtab, tnames, tpset, ctx)
+		if (r == nil) {
+			return nil
+		} else {
+			return alTail(r)
+		}
+	}
+}
+
+// Binder contract of a record-typed parameter or return (`(base . pred)`), or nil when no field is refined;
+// the base type keeps its spelling with inline field refinements stripped (`xa-rec-strip-ref`), and alias
+// expansion reduces refined field aliases to their base later.
+func xaRecRefinePred(rawt any, to any, rtab any, tnames any, tpset any, ctx any, ratab any) any {
+	rt := xaRecRefineTarget(rawt, ratab)
+	if (rt == nil) {
+		return nil
+	} else {
+		p := xaRecRefineFields(xaRecPFields(xaRecParse(rt)), to, rtab, tnames, tpset, ctx, ratab, 1, nil)
+		if (p == nil) {
+			return nil
+		} else {
+			return alCons(xaRecStripRef(rawt, tnames, tpset), p)
+		}
+	}
+}
+
+// True when a record type (directly, under `(? ...)`, or nested in a field) has a field type that may be an
+// inline refinement spec (a list of 3+ items), so the refinement desugar's shallow scan runs on its unit.
+func xaRecRefScanP(typ any) any {
+	return xaRecRefScanLoop([]any{typ}, 0)
+}
+
+// Worklist worker of `xa-rec-ref-scan-p`, bounded by a node budget.
+func xaRecRefScanLoop(stk any, n any) any {
+	if ((stk == nil) || (n > 4096)) {
+		return nil
+	} else {
+		x := alHead(stk)
+		if alTruthy(xaRecTypeP(x)) {
+			return xaRecRefScanLoop(xaRecRefScanItems(alTail(x), alTail(stk)), (n + 1))
+		} else if (pairp(x) &&
+			alTruthy(xaProperListP(x)) &&
+			alEqual(xaListLen(x), 2) &&
+			alTruthy(xaRecSymIsP(alHead(x), "?"))) {
+			return xaRecRefScanLoop(alCons(nth(1, x), alTail(stk)), (n + 1))
+		} else if (pairp(x) && alTruthy(xaProperListP(x)) && (xaListLen(x) >= 3) && (n > 0)) {
+			return true
+		} else {
+			return xaRecRefScanLoop(alTail(stk), (n + 1))
+		}
+	}
+}
+
+// Pushes the field type of every `(:k T)` / `(:k :opt T)` item of a record form onto `stk`.
+func xaRecRefScanItems(items any, stk any) any {
+	if (pairp(items) == nil) {
+		return stk
+	} else if (pairp(alHead(items)) &&
+		alTruthy(xaProperListP(alHead(items))) &&
+		(xaListLen(alHead(items)) >= 2)) {
+		return xaRecRefScanItems(alTail(items), alCons(alHead(reverse(alHead(items))), stk))
+	} else {
+		return xaRecRefScanItems(alTail(items), stk)
+	}
+}
+

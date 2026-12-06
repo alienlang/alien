@@ -136,12 +136,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -161,7 +185,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alApply(fn any, args any) any { _ = args; return fn }
 func alCatchReturn(fn func() any) (res any) {
 	defer func() {
@@ -170,6 +194,28 @@ func alCatchReturn(fn func() any) (res any) {
 		}
 	}()
 	return fn()
+}
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
 }
 
 // ---- flow analysis: which quasiquote nodes / quoted symbols of a module's macros (and of the helper functions
@@ -1874,9 +1920,9 @@ func xaeModCollectTypsUnqual(ks XaeStrList, unqual map[string]XaeStrPair, modmap
 		return acc
 	} else {
 		k := alHead(ks)
-		tmod := alHead(alGet(unqual, k))
+		tmod := alHead(unqual[k])
 		if alTruthy(xaeModIsExportedTypeP(tmod, k, modmap)) {
-			mrec := alGet(modmap, tmod)
+			mrec := modmap[tmod]
 			ar0 := func() any { if (mrec == nil) { return 0 }; return alGet(alAt(mrec, 2), k) }()
 			ar := func() any { if numberp(ar0) { return ar0 }; return 0 }()
 			return xaeModCollectTypsUnqual(alTail(ks), unqual, modmap, alPut(acc, k, ar))
@@ -1955,7 +2001,9 @@ func xaeModTypeExprP(expr any, typs any, aliases any, modmap any, tpset any) any
 		isBang := xaeSymBangP(hd)
 		s := xaeUnbangTypeStr(hd)
 		n := xaeProperListLenLoop(args, 0)
-		if (alTruthy(isBang) && alEqual(s, "vec")) {
+		if alTruthy(xaeT15RecordHeadP(s)) {
+			return true
+		} else if (alTruthy(isBang) && alEqual(s, "vec")) {
 			return alAnd(
 				(n == 1),
 				func() any {
@@ -2390,7 +2438,9 @@ func xaeModRwTraitMsig(rest any, lex any, tpset any, env any) any {
 // module and every type and contract expression is resolved in the module's scope. A default `(def m ...)` method
 // is qualified like an impl method, with the trait's type parameter kept unqualified.
 func xaeModRwTraitMethod(m any, curmod any, tpset any, env any, tdisp string) any {
-	if (pairp(m) && alTruthy(xaeImplDefHeadP(alHead(m)))) {
+	if alTruthy(xaeT15AssocFormP(m)) {
+		return xaeT15ModRwAssocDecl(m, curmod, env, tdisp)
+	} else if (pairp(m) && alTruthy(xaeImplDefHeadP(alHead(m)))) {
 		return xaeModRwImplMethod(m, curmod, xaeModEnvWithTpset(env, tpset), tdisp)
 	} else if (!(pairp(m) &&
 		symbolp(alHead(m)) &&
@@ -2499,7 +2549,9 @@ func xaeModTpSet(ps any, acc XaeStrSet) XaeStrSet {
 // Qualifies one `(def method ((x T) ...) -> R body)` of an impl block: the method name is qualified by the
 // module writing the impl, and its signature, contracts and body are resolved in that module's scope.
 func xaeModRwImplMethod(d any, curmod any, env any, tdisp string) any {
-	if (!(pairp(d) &&
+	if alTruthy(xaeT15AssocFormP(d)) {
+		return xaeT15ModRwAssocBind(d, env)
+	} else if (!(pairp(d) &&
 		symbolp(alHead(d)) &&
 		alTruthy(xaeProperListP(d)) &&
 		alTruthy(xaeImplDefHeadP(alHead(d))) &&
@@ -2592,27 +2644,27 @@ func xaeModRwImplParForm(f any, env any) any {
 	env1 := xaeModEnvWithTpset(env, tpset)
 	ncs := xaeModRwHdrTcons(cs, env, nil)
 	ntr := xaeModRwSym(alHead(h), map[any]any{}, nil, env)
-	nty := xaeModRwType(alHead(alTail(h)), tpset, env1)
+	ntys := xaeModRwTypeList(alTail(h), tpset, env1, nil)
 	nds := xaeModRwImplMethods(alTail(alTail(alTail(f))), curmod, env1, tdisp, nil)
-	return alCons(alHead(f), alCons(ncs, alCons([]any{ntr, nty}, nds)))
+	return alCons(alHead(f), alCons(ncs, alCons(alCons(ntr, ntys), nds)))
 }
 
-// Qualifies a plain `(impl (Trait Type) defs ...)` (see xae-mod-rw-impl-form).
+// Qualifies a plain `(impl (Trait Type ...) defs ...)` (see xae-mod-rw-impl-form).
 func xaeModRwImplPlainForm(f any, env any) any {
 	curmod := alAt(env, 0)
 	hdr := func() any { if pairp(alTail(f)) { return alHead(alTail(f)) }; return nil }()
 	if (!(alTruthy(xaeProperListP(f)) &&
 		pairp(hdr) &&
-		(xaeProperListLenLoop(hdr, 0) == 2) &&
+		(xaeProperListLenLoop(hdr, 0) >= 2) &&
 		symbolp(alHead(hdr)) &&
 		(!(alHead(hdr) == nil)))) {
 		return xaeRaise("Impl error: expected (impl (Trait Type) (def method ((x Type) ...) -> R body ...) ...)")
 	} else {
 		tdisp := stringDowncase(alStr(alHead(hdr)))
 		ntr := xaeModRwSym(alHead(hdr), map[any]any{}, nil, env)
-		nty := xaeModRwType(alHead(alTail(hdr)), map[any]any{}, env)
+		ntys := xaeModRwTypeList(alTail(hdr), map[any]any{}, env, nil)
 		nds := xaeModRwImplMethods(alTail(alTail(f)), curmod, env, tdisp, nil)
-		return alCons(alHead(f), alCons([]any{ntr, nty}, nds))
+		return alCons(alHead(f), alCons(alCons(ntr, ntys), nds))
 	}
 }
 
@@ -2651,6 +2703,10 @@ func xaeModRwHdrTcons(ps any, env any, acc any) any {
 		return reverse(acc)
 	} else if (!pairp(ps)) {
 		return xaeRevOnto(acc, ps)
+	} else if (symbolp(alHead(ps)) &&
+		(!(alHead(ps) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(ps))), ":where")) {
+		return append(reverse(acc), alCons(alHead(ps), xaeT15ModRwWhereList(alTail(ps), env, nil)))
 	} else {
 		return xaeModRwHdrTcons(alTail(ps), env, alCons(xaeModRwHdrTcon(alHead(ps), env), acc))
 	}
@@ -2828,7 +2884,7 @@ func xaeModRwTopListU(outerTypes any, forms any, env any, stk any, acc any) any 
 
 // Increments an authorization count for one legitimate module-flattened qualified declaration.
 func xaeModAcInc(k string, acc XaeStrIntMap) XaeStrIntMap {
-	return alPut(acc, k, alWrap((alMapGetOr(acc, k, 0) + 1)))
+	return alNarrow[XaeStrIntMap](alPut(acc, k, alWrap((alMapGetOr(acc, k, 0) + 1))))
 }
 
 // Consumes one authorization count for a qualified declaration, returning `(ok . updated-counts)`.
@@ -2963,7 +3019,7 @@ func xaeModBuildPrivmapLoop(mns XaeStrList, modmap map[string][]any, acc XaeStrM
 		return acc
 	} else {
 		mn := alHead(mns)
-		mrec := alGet(modmap, mn)
+		mrec := modmap[mn]
 		expmap := alAt(mrec, 0)
 		defmap := alAt(mrec, 1)
 		return xaeModBuildPrivmapLoop(alTail(mns), modmap, xaeModAddPrivsFor(mn, mapKeys(defmap), expmap, acc))

@@ -293,7 +293,7 @@ function xaBeX64LeafZipSrcs(pnames, args, srcs) {
   if (((pnames === null) || (args === null))) {
     return srcs;
   } else {
-    return xaBeX64LeafZipSrcs(tail(pnames), tail(args), mapPut(srcs, head(pnames), cons(head(args), srcs.get(head(pnames)))));
+    return xaBeX64LeafZipSrcs(tail(pnames), tail(args), mapPut(srcs, head(pnames), cons(head(args), (srcs.get(head(pnames)) ?? null))));
   }
 }
 
@@ -306,7 +306,7 @@ function xaBeX64LeafEdgeSrcs(edges, bpm, srcs) {
     return srcs;
   } else {
     const e = head(edges);
-    const pnames = bpm.get(head(e));
+    const pnames = (bpm.get(head(e)) ?? null);
     if ((bpm.has(head(e)) && (xaListLen(pnames) === xaListLen(tail(e))))) {
       return xaBeX64LeafEdgeSrcs(tail(edges), bpm, xaBeX64LeafZipSrcs(pnames, tail(e), srcs));
     } else {
@@ -323,7 +323,7 @@ function xaBeX64LeafBparamRules(pnames, srcs, rules) {
   if ((pnames === null)) {
     return rules;
   } else {
-    const ss = srcs.get(head(pnames));
+    const ss = (srcs.get(head(pnames)) ?? null);
     return xaBeX64LeafBparamRules(tail(pnames), srcs, ((ss === null) ? rules : cons(cons(head(pnames), ss), rules)));
   }
 }
@@ -346,7 +346,10 @@ function xaBeX64LeafParamRules(fps, params, rules) {
  * is a raw i64 word, never a tagged val, so only SSA names count.
  */
 function xaBeX64LeafFixOpndP(o, fm) {
-  return (pairp(o) && (al_eq(head(o), sym("var")) && al_bool((!(fm.get(nth(1n, o)) === null)))));
+  return (
+    pairp(o) &&
+    (al_eq(head(o), sym("var")) && al_bool((!((fm.get(nth(1n, o)) ?? null) === null))))
+  );
 }
 
 /** Report whether every operand of os is a tagged fixnum under fm. */
@@ -378,7 +381,7 @@ function xaBeX64LeafFmSweep(rules, fm, changed) {
     return cons(fm, changed);
   } else {
     const r = head(rules);
-    if ((al_truthy(fm.get(head(r))) && (!(al_truthy(xaBeX64LeafAllFixP(tail(r), fm)))))) {
+    if ((al_truthy((fm.get(head(r)) ?? null)) && (!(al_truthy(xaBeX64LeafAllFixP(tail(r), fm)))))) {
       return xaBeX64LeafFmSweep(tail(rules), mapPut(fm, head(r), null), true);
     } else {
       return xaBeX64LeafFmSweep(tail(rules), fm, changed);
@@ -624,7 +627,7 @@ function xaBeX64LeafFlagsDeadP(xs, live, tails, seen) {
     if (((!(tails.has(nth(1n, head(xs))))) || seen.has(nth(1n, head(xs))))) {
       return null;
     } else {
-      return xaBeX64LeafFlagsDeadP(tails.get(nth(1n, head(xs))), live, tails, mapPut(seen, nth(1n, head(xs)), true));
+      return xaBeX64LeafFlagsDeadP((tails.get(nth(1n, head(xs))) ?? null), live, tails, mapPut(seen, nth(1n, head(xs)), true));
     }
   } else if (al_truthy(xaBeX64LeafFlagsUseP(head(xs)))) {
     return null;
@@ -920,16 +923,19 @@ function xaBeX64LeafBlkSuccs(xs, lm, acc) {
 function xaBeX64LeafReach(wl, bm, nxt, lm, seen) {
   if ((wl === null)) {
     return seen;
-  } else if (al_truthy(seen.get(head(wl)))) {
+  } else if (al_truthy((seen.get(head(wl)) ?? null))) {
     return xaBeX64LeafReach(tail(wl), bm, nxt, lm, seen);
   } else {
-    const sr = xaBeX64LeafBlkSuccs(bm.get(head(wl)), lm, null);
+    const sr = xaBeX64LeafBlkSuccs((bm.get(head(wl)) ?? null), lm, null);
     if (al_eq(sr, sym("fail"))) {
       return sym("fail");
     } else if ((al_truthy(tail(sr)) && (!nxt.has(head(wl))))) {
       return sym("fail");
     } else {
-      return xaBeX64LeafReach(xaRevPrepend(head(sr), (al_truthy(tail(sr)) ? cons(nxt.get(head(wl)), tail(wl)) : tail(wl))), bm, nxt, lm, mapPut(seen, head(wl), true));
+      return xaBeX64LeafReach(xaRevPrepend(
+        head(sr),
+        (al_truthy(tail(sr)) ? cons((nxt.get(head(wl)) ?? null), tail(wl)) : tail(wl))
+      ), bm, nxt, lm, mapPut(seen, head(wl), true));
     }
   }
 }
@@ -966,9 +972,9 @@ function xaBeX64LeafEmitInsts(xs, lm, conv, dead, acc) {
     } else if (al_equal(op, 21n)) {
       return xaBeX64LeafEmitInsts(tail(xs), lm, conv, true, cons(ins, xaRevPrepend(conv, acc)));
     } else if ((al_equal(op, 7n) || al_equal(op, 8n))) {
-      return xaBeX64LeafEmitInsts(tail(xs), lm, conv, true, cons([7n, lm.get(nth(1n, ins))], acc));
+      return xaBeX64LeafEmitInsts(tail(xs), lm, conv, true, cons([7n, (lm.get(nth(1n, ins)) ?? null)], acc));
     } else if ((al_equal(op, 5n) || al_equal(op, 6n))) {
-      return xaBeX64LeafEmitInsts(tail(xs), lm, conv, null, cons([5n, nth(1n, ins), lm.get(nth(2n, ins))], acc));
+      return xaBeX64LeafEmitInsts(tail(xs), lm, conv, null, cons([5n, nth(1n, ins), (lm.get(nth(2n, ins)) ?? null)], acc));
     } else {
       return xaBeX64LeafEmitInsts(tail(xs), lm, conv, null, cons(ins, acc));
     }
@@ -982,10 +988,10 @@ function xaBeX64LeafEmitInsts(xs, lm, conv, dead, acc) {
 function xaBeX64LeafEmitBlks(blks, seen, lm, conv, acc) {
   if ((blks === null)) {
     return acc;
-  } else if ((seen.get(head(head(blks))) === null)) {
+  } else if (((seen.get(head(head(blks))) ?? null) === null)) {
     return xaBeX64LeafEmitBlks(tail(blks), seen, lm, conv, acc);
   } else {
-    const r = xaBeX64LeafEmitInsts(tail(head(blks)), lm, conv, null, cons([0n, lm.get(head(head(blks)))], acc));
+    const r = xaBeX64LeafEmitInsts(tail(head(blks)), lm, conv, null, cons([0n, (lm.get(head(head(blks))) ?? null)], acc));
     if (al_eq(r, sym("fail"))) {
       return sym("fail");
     } else {
@@ -1117,7 +1123,7 @@ function xaBeX64LeafTrampTry(d, flbl, idx) {
   const params = xaFfiExpParams(d);
   const retTy = al_str(xaFfiExpRet(d));
   const cSym = xaFfiExpCSym(d);
-  const hit = idx.get(flbl);
+  const hit = (idx.get(flbl) ?? null);
   const ok = (
     pairp(hit)
       ? (

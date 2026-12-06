@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 42 fns, 0 structs | 9 effectful]
+// [Alien pure view (rust) | 40 fns, 0 structs | 9 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -29,6 +29,7 @@ pub fn xao_print_help() -> Val {
     print("  --iters <N>                     Max e-graph saturation iterations (default: 4)");
     print("  --node-cap <N>                  Max e-nodes per expression (default: 250)");
     print("  --stats                         Print OPT stats line");
+    print("  --equiv-orig                    Output will be checked by alien-verify --equiv-orig: defer laws it does not model (literal map get)");
     print("  --list-builtin-laws             List built-in rewrite law names (one per line)");
     print("  --list-builtin-law-definitions  List exact built-in law definitions");
     print("  --self-test                     Run built-in verification & parity test suite");
@@ -141,6 +142,8 @@ pub fn xao_parse_args_loop(args: XaoStrList, opts: XaoOptsMap) -> (bool, Val) {
             xao_take_uint(a, rest, opts, "node-cap")
         } else if (a == "--stats") {
             xao_parse_args_loop(rest, map_put(opts, "stats", true))
+        } else if (a == "--equiv-orig") {
+            xao_parse_args_loop(rest, map_put(opts, "equiv-orig", true))
         } else if (a == "--list-builtin-laws") {
             xao_parse_args_loop(rest, map_put(opts, "list-builtin-laws", true))
         } else if (a == "--list-builtin-law-definitions") {
@@ -460,57 +463,19 @@ pub fn xao_opt_module_form_p(f: Val) -> bool {
     )
 }
 
-/// Wave-T9C trait declaration shape `(trait (TraitName tyvar) member-spec ...)`: recognized only so the form is kept
-/// verbatim and its method names shadow same-named builtins; anything else is an ordinary opaque top-level form.
+/// Trait declaration shape `(trait (TraitName tyvar ...) member-spec ...)` (Wave-T9C, and the Wave-T15 N-ary and
+/// associated-type forms): recognized only so the form is kept verbatim and its method names shadow same-named
+/// builtins. Any other `trait` form makes the guarded entry keep the whole program verbatim.
 pub fn xao_opt_trait_form_p(f: Val) -> bool {
-    if pairp(f) {
-        if al_eq(head(f), sym("trait")) {
-            if (xao_proper_list_len(f) >= 2) {
-                if al_truthy(&(xao_list_len_eq(head(tail(f)), 2))) {
-                    if al_truthy(&(xao_trait_name_p(head(head(tail(f)))))) {
-                        xao_trait_name_p(head(tail(head(tail(f)))))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
+    xao_t15_trait_form_p(f)
 }
 
-/// Wave-T9C impl shape `(impl (TraitName Type) def ...)` the optimizer recurses into (shared by the optimizer,
-/// defun counting, the protect pass and the restore pass); the implemented type may be any type name, builtins
-/// included, or a container application such as `(list i64)`, which Wave-T11 alien-verify also accepts.
+/// Concrete impl shape `(impl (TraitName T1 ... Tn) member ...)` the optimizer recurses into (shared by the optimizer,
+/// defun counting, the protect pass and the restore pass); each implemented type may be any type name, builtins
+/// included, or a container application such as `(list i64)`. The Wave-T15 shared rule keeps it apart from the
+/// parameterized shape.
 pub fn xao_opt_impl_form_p(f: Val) -> bool {
-    if pairp(f) {
-        if al_eq(head(f), sym("impl")) {
-            if (xao_proper_list_len(f) >= 2) {
-                if al_truthy(&(xao_list_len_eq(head(tail(f)), 2))) {
-                    if al_truthy(&(xao_trait_name_p(head(head(tail(f)))))) {
-                        xao_impl_type_expr_ok_p(head(tail(head(tail(f)))))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
+    xao_t15_cimpl_form_p(f)
 }
 
 /// Recognize an implemented type in an impl header: a plain type name or a container application such as
@@ -530,71 +495,11 @@ pub fn xao_impl_type_expr_ok_p(ty: Val) -> bool {
     )
 }
 
-/// Validate a Traits v2 parameterized impl constraint list: a non-empty proper list of `(tyvar Trait ...)` binders
-/// with distinct tyvars, exactly the binder shape a constrained generic header accepts.
-// local
-fn xao_param_impl_constraints_loop(cs: Val, seen: XaoStrSet, n: i64) -> bool {
-    if cs.is_none() {
-        (n > 0)
-    } else if (!pairp(cs)) {
-        None
-    } else if (!al_truthy(&(xao_fn_hdr_constraint_p(head(cs))))) {
-        None
-    } else {
-        let low = string_downcase(head(head(cs)).to_string());
-        if seen.contains_key(low) {
-            None
-        } else {
-            xao_param_impl_constraints_loop(tail(cs), map_put(seen, low, true), al_wrap((n + 1)))
-        }
-    }
-}
-
-/// Validate a parameterized impl head `(TraitName TypeExpr)`, where the implemented type may be a plain name or a
-/// type application such as `(list a)` or `(pair a b)`.
-// local
-fn xao_param_impl_head_ok_p(h: Val) -> bool {
-    if pairp(h) {
-        if al_truthy(&(xao_list_len_eq(h, 2))) {
-            if al_truthy(&(xao_trait_name_p(head(h)))) {
-                xao_impl_type_expr_ok_p(head(tail(h)))
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Traits v2 parameterized impl shape `(impl ((a Trait ...) ...) (TraitName TypeExpr) def ...)`: the constraint list
-/// binds tyvars with trait bounds before the applied head type. Recognized so its members optimize like a plain
-/// impl's while the constraint list and head type are reprinted verbatim; never overlaps the plain impl shape, whose
-/// header is always a 2-element `(Trait Type)` list.
+/// Parameterized impl shape `(impl (a (b Trait ...) ...) (TraitName P1 ... Pn) member ...)`: the variable list (bare
+/// or trait-bounded) precedes the applied head. Recognized so its members optimize like a plain impl's while the
+/// variable list and head are reprinted verbatim; the Wave-T15 shared rule keeps it apart from the concrete shape.
 pub fn xao_opt_param_impl_form_p(f: Val) -> bool {
-    if pairp(f) {
-        if al_eq(head(f), sym("impl")) {
-            if (xao_proper_list_len(f) >= 3) {
-                if (!al_truthy(&(xao_opt_impl_form_p(f)))) {
-                    if al_truthy(&(xao_param_impl_constraints_loop(head(tail(f)), HashMap::new(), 0))) {
-                        xao_param_impl_head_ok_p(nth(2, f))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
+    xao_t15_pimpl_form_p(f)
 }
 
 /// Member forms of a recognized impl block: a parameterized impl carries its constraint list and applied head type
@@ -827,7 +732,7 @@ pub fn xao_mg_scan_toplevel(forms: Vec<Val>, strict: bool, m: XaoSymSet) -> (boo
             al_eq(head(f), sym("impl")) &&
             (!m.contains_key(head(f))) &&
             al_truthy(&(xao_proper_list_p(f)))) {
-            let r = xao_mg_scan_toplevel(xao_impl_member_forms(f), strict, m);
+            let r = xao_mg_scan_toplevel(xao_t15_drop_assoc_bindings(xao_impl_member_forms(f)), strict, m);
             xao_mg_scan_toplevel(tail(forms), head(r), tail(r))
         } else if (symbolp(head(f)) && al_truthy(&(xao_mg_decl_head_p(head(f)))) && (!m.contains_key(head(f)))) {
             xao_mg_scan_toplevel(tail(forms), if al_truthy(&(strict)) {

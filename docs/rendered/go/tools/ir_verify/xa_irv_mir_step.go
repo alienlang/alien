@@ -107,12 +107,36 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -132,13 +156,37 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Compute updated `fpm` across one instruction, bypassing all 5 provenance/label helpers in O(1) when `fpm` is empty
 // and `ins` cannot introduce a frame, TC, code-label, or no-heap-regs entry.
@@ -187,9 +235,9 @@ func xavAmirStepFpmFast(ins []any, prevIns any, rsp int64, framed bool, fpm XaiF
 			codeLbls,
 		)
 		if (!(nhrCs3 == 0)) {
-			return alPut(fpm0, 39, nhrCs3)
+			return alNarrow[XaiFpMap](alPut(fpm0, 39, nhrCs3))
 		} else if ((alLen(fpm0) > 0) && alHas(fpm0, 39)) {
-			return alDel(fpm0, 39)
+			return alNarrow[XaiFpMap](alDel(fpm0, 39))
 		} else {
 			return fpm0
 		}
@@ -208,7 +256,7 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 	framed := xavFlagPm(flags, 1)
 	hasPushi := xavFlagPm(flags, 2)
 	rbpSaved := xavFlagPm(flags, 4)
-	rmask, wmask, _xrm, _xwm := xavAmirRwMasks(ins)
+	rmask, wmask, _, _ := xavAmirRwMasks(ins)
 	mkind, base, disp, width := xavAmirMemInfo(ins)
 	isWr := ((mkind == 3) || (mkind == 4) || (mkind == 5))
 	isFlt := (mkind == 5)
@@ -1256,7 +1304,7 @@ func xavAmirStepCall(ins []any, st XaiAmirSt, fnName string, idx int64, metaNgc 
 	} else if (!(alEqual(perr, ""))) {
 		return alValues(nil, st, perr)
 	} else {
-		gset, gclr, _xset, _xclr := xavCallClobberMasks(
+		gset, gclr, _, _ := xavCallClobberMasks(
 	tgt,
 	rtTbls,
 	func() any { if (xavListLen(rtTbls) >= 9) { return nth(8, rtTbls) }; return map[any]any{} }(),
@@ -2341,7 +2389,7 @@ func xavAmirBlockSuccsSite(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, l
 // Compute CFG successors for a MIR basic block, resolving validated `xjtbl_*` jump-table indirect jumps (`op 60`).
 // Returns (values succs is-jtbl err disp-tlbl).
 func xavAmirBlockSuccs(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []any, l2b XaiStrIntMap, fnName string, hasJtblMeta bool, jtblMap XaiJtblMap) (any, any, any, any) {
-	succs, isJtbl, err, disp, _jlidx := xavAmirBlockSuccsSite(b, nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, jtblMap)
+	succs, isJtbl, err, disp, _ := xavAmirBlockSuccsSite(b, nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, jtblMap)
 	return succs, isJtbl, err, disp
 }
 
@@ -2480,7 +2528,7 @@ func xavAmirCemptyBlk(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallB
 					return -1
 				}
 			} else if (alEqual(cc, "e") && alHas(l2b, tk) && (!(alGet(l2b, tk) == fallBlk))) {
-				return alGet(l2b, tk)
+				return alNarrow[int64](alGet(l2b, tk))
 			} else {
 				return -1
 			}
@@ -2499,7 +2547,7 @@ func xavAmirCnonemptyBlkFrom(imap XaiInstVec, e int64, l2b XaiStrIntMap, fallBlk
 		if alEqual(xavI1(i0), "e") {
 			return fallBlk
 		} else if alHas(l2b, tk) {
-			return alGet(l2b, tk)
+			return alNarrow[int64](alGet(l2b, tk))
 		} else {
 			return -1
 		}
@@ -3127,7 +3175,7 @@ func xavAmirDupLblErr(fents []any) *string {
 	if (!(err1 == nil)) {
 		return err1
 	} else {
-		_o2, err2 := xavAmirDupLblFns(fents, o1)
+		_, err2 := xavAmirDupLblFns(fents, o1)
 		return err2
 	}
 }

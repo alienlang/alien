@@ -114,12 +114,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -139,10 +163,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alValues(xs ...any) []any { return xs }
@@ -414,7 +440,7 @@ func xaoDeclaredTypeKind(ty any) any {
 	} else if alTruthy(xaoNumTypeP(base)) {
 		return alSym("num")
 	} else {
-		return nil
+		return xaoT15DeclKind(base, nil, nil)
 	}
 }
 
@@ -428,6 +454,8 @@ func xaoDeclKindResolve(ty any, subst any, aliases any, visiting any, depth int6
 	if alTruthy(xaoExactIntTypeP(base)) {
 		return alSym("exact-int")
 	} else if alTruthy(xaoNumTypeP(base)) {
+		return alSym("num")
+	} else if (!(xaoT15DeclKind(base, subst, aliases) == nil)) {
 		return alSym("num")
 	} else if (depth >= 24) {
 		return nil
@@ -1911,7 +1939,9 @@ func xaoReservedTypeAliasNameP(s string) bool {
 		alEqual(s, "data") ||
 		alEqual(s, "module") ||
 		alEqual(s, "import") ||
-		alEqual(s, "type"))
+		alEqual(s, "type") ||
+		alEqual(s, "record") ||
+		alTruthy(xaoT15SpaceNameP(s)))
 }
 
 // Explicit-stack validator checking well-formedness, arity, effect specs, length-indexed vectors, and declaration-aware expansion.
@@ -2052,6 +2082,8 @@ func xaoTypeExprSymStep(expr any, intarg any, subst any, visiting any, depth any
 		(alLen(s) > 0) &&
 		(!alTruthy(xaoStrHasSlash(s))) &&
 		(!(alEqual(s, "_"))) &&
+		(!(alEqual(s, "record"))) &&
+		(!alTruthy(xaoT15SpaceNameP(s))) &&
 		(!(alEqual(s, "data"))) &&
 		(!(alEqual(s, "module"))) &&
 		(!(alEqual(s, "import"))) &&
@@ -2084,6 +2116,19 @@ func xaoTypeExprAppStep(expr any, intarg any, subst any, visiting any, depth any
 			return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases)
 		} else {
 			return nil
+		}
+	} else if alTruthy(xaoT15RecHeadP(hd)) {
+		fts := xaoT15RecAppFields(expr, intarg, tpset)
+		if alEq(fts, alSym("bad")) {
+			return nil
+		} else {
+			return xaoTypeExprLoopEffCtx(
+				xaoPushTargsCtxAl(reverse(fts), alSym("field"), subst, visiting, depth, curAl, rem),
+				tpset,
+				epset,
+				allowUser,
+				aliases,
+			)
 		}
 	} else if (alTruthy(xaoRefineTypePosP(intarg)) &&
 		alTruthy(xaoBuiltinTypeCtorP(s)) &&
@@ -2339,6 +2384,7 @@ func xaoTypeExprAppStep(expr any, intarg any, subst any, visiting any, depth any
 		(alLen(s) > 0) &&
 		(!alTruthy(xaoStrHasSlash(s))) &&
 		(!(alAt(s, 0) == 33)) &&
+		(!alTruthy(xaoT15SpaceNameP(s))) &&
 		(!alTruthy(xaoBuiltinTypeNameP(s))) &&
 		(!(alEqual(s, "_"))) &&
 		(!(alEqual(s, "data"))) &&
@@ -2831,10 +2877,15 @@ func xaoCollectInFileModTdeclsLoop(forms any, baseAliases any, modTdecls any) an
 	}
 }
 
-// Collect and validate all `(type ...)`, `(struct ...)`, `(defstruct ...)`, `(data ...)`, and module-exported declarations over `base-aliases` and `mod-tdecls`.
+// Collect and validate all `(type ...)`, `(struct ...)`, `(defstruct ...)`, `(data ...)`, and module-exported declarations over `base-aliases` and `mod-tdecls`,
+// with every Wave-T15 associated type name registered first so projections taint.
 // local
 func xaoCollectAndValidateAliasesWith(forms any, baseAliases any, modTdecls any) any {
-	baseAl := func() any { if (baseAliases == nil) { return map[any]any{} }; return baseAliases }()
+	baseAl := xaoT15RegAssoc(
+		forms,
+		"",
+		func() any { if (baseAliases == nil) { return map[any]any{} }; return baseAliases }(),
+	)
 	mt0 := func() any { if (modTdecls == nil) { return map[any]any{} }; return modTdecls }()
 	mr := xaoCollectInFileModTdeclsLoop(forms, baseAl, mt0)
 	if (alHead(mr) == nil) {
@@ -3160,7 +3211,8 @@ func xaoSplitRetRefinementWithCtx(rawret any, tpset any, epset any, valEnv any) 
 				alEqual(ts, "struct") ||
 				alEqual(ts, "?") ||
 				alEqual(ts, "tuple") ||
-				alEqual(ts, "or")) {
+				alEqual(ts, "or") ||
+				alTruthy(xaoT15RecHeadP(t0))) {
 				return alCons(rawret, nil)
 			} else if (alEqual(ts, "list") ||
 				alEqual(ts, "vec") ||
@@ -3294,7 +3346,7 @@ func xaoDefRootClass(fhdr any, prefix any, body any) any {
 // Optimize a single-form def body as the return-position root with declared class root-k; same result shape as
 // xao-opt-expr-list.
 func xaoOptRootBody(e any, laws any, maxIters any, nodeCap any, impureFns any, shadow any, intVars any, hasSetq any, epset any, rootK any) (any, any, any, any) {
-	oe, _steps, ok, chg, pcert := xaoOptimizeExprRecK(
+	oe, _, ok, chg, pcert := xaoOptimizeExprRecK(
 	e,
 	laws,
 	maxIters,
@@ -3528,12 +3580,12 @@ func xaoHdrLikeP(x any) bool {
 func xaoDefBodyKeepHeader(prefix any, body any, obody any) any {
 	n0 := xaoProperListLen(prefix)
 	ob1 := func() any { if (pairp(obody) && alTruthy(xaoHdrLikeP(alHead(obody))) && (!alTruthy(xaoHdrLikeP(alHead(body))))) { return alCons(alHead(body), alTail(obody)) }; return obody }()
-	p1, _b1 := xaoSplitDefParts(xaoAppendFast(prefix, ob1))
+	p1, _ := xaoSplitDefParts(xaoAppendFast(prefix, ob1))
 	if (xaoProperListLen(p1) == n0) {
 		return ob1
 	} else {
 		ob2 := alCons(alHead(body), alTail(obody))
-		p2, _b2 := xaoSplitDefParts(xaoAppendFast(prefix, ob2))
+		p2, _ := xaoSplitDefParts(xaoAppendFast(prefix, ob2))
 		if (xaoProperListLen(p2) == n0) {
 			return ob2
 		} else {
@@ -3624,15 +3676,15 @@ func xaoValidDefParamWithP(p any, tpset any, epset any) bool {
 func xaoParamSeenAdd(p any, seen XaoStrSet) struct{ Head bool; Tail XaoStrSet } {
 	ps := xaoParamSym(p)
 	if (ps == nil) {
-		return alCons(nil, seen)
+		return struct{ Head bool; Tail XaoStrSet }{Head: nil, Tail: seen}
 	} else {
 		low := stringDowncase(alStr(ps))
 		if alEqual(low, "_") {
-			return alCons(true, seen)
+			return struct{ Head bool; Tail XaoStrSet }{Head: true, Tail: seen}
 		} else if alHas(seen, low) {
-			return alCons(nil, seen)
+			return struct{ Head bool; Tail XaoStrSet }{Head: nil, Tail: seen}
 		} else {
-			return alCons(true, alPut(seen, low, true))
+			return struct{ Head bool; Tail XaoStrSet }{Head: true, Tail: alPut(seen, low, true)}
 		}
 	}
 }
@@ -3686,7 +3738,7 @@ func xaoParseParams(params any) any {
 
 // Validate a lambda parameter list under effect scope `epset`, accepting typed binders and optional trailing `&rest (xs (list T))`.
 func xaoValidLambdaParamsWithP(params any, epset any) bool {
-	ok, _fps, _rp := xaoParseParamsWith(params, nil, nil, nil, epset)
+	ok, _, _ := xaoParseParamsWith(params, nil, nil, nil, epset)
 	return ok
 }
 
@@ -3722,7 +3774,7 @@ func xaoSplitLambdaParts(expr any) any {
 
 // Return true if a lambda form has valid (non-unique) typed/bare params and optional -> RetType under `epset`.
 func xaoValidLambdaFormWithP(expr any, epset any) bool {
-	ok, _ps, _rp, _body := xaoSplitLambdaPartsWith(expr, epset)
+	ok, _, _, _ := xaoSplitLambdaPartsWith(expr, epset)
 	return ok
 }
 
@@ -3930,7 +3982,7 @@ func xaoPushMatchClausesSh(clauses any, sh any, stk any) any {
 		return stk
 	} else {
 		cl := alHead(clauses)
-		pat, hasG, guard, body, _wkw := xaoSplitMatchClause(cl)
+		pat, hasG, guard, body, _ := xaoSplitMatchClause(cl)
 		pvars := xaoCollectMatchPatVars(pat, nil)
 		csh := xaoShadowAddSyms(pvars, sh)
 		stk1 := xaoPushExprsSh(body, csh, stk)
@@ -4260,7 +4312,7 @@ func xaoPackTdecls(al any, mt any, taints any) any {
 // Inter-procedural impurity fixpoint across top-level def/defun forms with `(type ...)` alias scope `aliases`.
 func xaoScanDefunsImpurePassModA(forms []any, modPfx any, imp XaoSymSet, chg bool, aliases any) struct{ Head bool; Tail XaoSymSet } {
 	if (forms == nil) {
-		return alCons(chg, imp)
+		return struct{ Head bool; Tail XaoSymSet }{Head: chg, Tail: imp}
 	} else {
 		f := alHead(forms)
 		if (pairp(f) &&
@@ -4295,7 +4347,7 @@ func xaoScanDefunsImpurePassModA(forms []any, modPfx any, imp XaoSymSet, chg boo
 			} else {
 				pre, body := xaoSplitDefPartsWith(alTail(alTail(alTail(f))), epset)
 				pok := func() any {
-					ok, _fps, _rp := xaoParseParamsWith(params, true, true, tpset, tctx)
+					ok, _, _ := xaoParseParamsWith(params, true, true, tpset, tctx)
 					return ok
 				}()
 				sh := func() any { if alTruthy(pok) { return xaoShadowAddParams(params, map[any]any{}) }; return map[any]any{} }()

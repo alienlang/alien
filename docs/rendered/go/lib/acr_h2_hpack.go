@@ -137,6 +137,33 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
+func alSliceHeadOpt[T any](xs []T) *T {
+	if len(xs) == 0 { return nil }
+	v := xs[0]
+	return &v
+}
 
 // module acr_h2_hpack
 
@@ -1329,7 +1356,7 @@ func acrH2HpackNew(maxTableSize int64) HpackCtx {
 // local
 func dropLastEntry(xs []struct{ Head string; Tail string }, acc []struct{ Head string; Tail string }) struct{ Head []struct{ Head string; Tail string }; Tail struct{ Head string; Tail string } } {
 	if (alTail(xs) == nil) {
-		return alCons(reverse(acc), alHead(xs))
+		return struct{ Head []struct{ Head string; Tail string }; Tail struct{ Head string; Tail string } }{Head: reverse(acc), Tail: alHead(xs)}
 	} else {
 		return dropLastEntry(alTail(xs), alCons(alHead(xs), acc))
 	}
@@ -1339,7 +1366,7 @@ func dropLastEntry(xs []struct{ Head string; Tail string }, acc []struct{ Head s
 // local
 func hpackEvict(entries []struct{ Head string; Tail string }, sz int64, targetMax int64) struct{ Head []struct{ Head string; Tail string }; Tail int64 } {
 	if ((sz <= targetMax) || (entries == nil)) {
-		return alCons(entries, sz)
+		return struct{ Head []struct{ Head string; Tail string }; Tail int64 }{Head: entries, Tail: sz}
 	} else {
 		dropped := dropLastEntry(entries, nil)
 		rest := alHead(dropped)
@@ -1410,7 +1437,7 @@ func listNthEntry(xs []struct{ Head string; Tail string }, k int64) *struct{ Hea
 	if (xs == nil) {
 		return nil
 	} else if (k == 0) {
-		return alHead(xs)
+		return alSliceHeadOpt(xs)
 	} else {
 		return listNthEntry(alTail(xs), alWrap((k - 1)))
 	}
@@ -1422,7 +1449,7 @@ func hpackTableGet(ctx HpackCtx, idx int64) *struct{ Head string; Tail string } 
 	if (idx <= 0) {
 		return nil
 	} else if (idx <= 61) {
-		return alAt(hpackStaticEntries(), idx)
+		return alNarrow[*struct{ Head string; Tail string }](alAt(hpackStaticEntries(), idx))
 	} else {
 		return listNthEntry(hpackctxEntries(ctx), alWrap((idx - 62)))
 	}
@@ -1449,12 +1476,12 @@ func hpackStaticExact(name string, val string, idx int64) int64 {
 // local
 func hpackFindDynamic(xs []struct{ Head string; Tail string }, name string, val string, idx int64, nameIdx int64) struct{ Head int64; Tail bool } {
 	if (xs == nil) {
-		return alCons(nameIdx, nil)
+		return struct{ Head int64; Tail bool }{Head: nameIdx, Tail: nil}
 	} else {
 		e := alHead(xs)
 		if alEqual(alHead(e), name) {
 			if alEqual(alTail(e), val) {
-				return alCons(idx, true)
+				return struct{ Head int64; Tail bool }{Head: idx, Tail: true}
 			} else {
 				return hpackFindDynamic(
 					alTail(xs),
@@ -1476,7 +1503,7 @@ func hpackFind(ctx HpackCtx, name string, val string) struct{ Head int64; Tail b
 	first := alMapGetOr(hpackctxStaticNames(ctx), name, 0)
 	exact := func() any { if (first == 0) { return 0 }; return hpackStaticExact(name, val, first) }()
 	if (exact > 0) {
-		return alCons(exact, true)
+		return struct{ Head int64; Tail bool }{Head: exact, Tail: true}
 	} else {
 		return hpackFindDynamic(hpackctxEntries(ctx), name, val, 62, first)
 	}
@@ -1497,7 +1524,7 @@ func hpackEncodeStr(ht H2HuffTable, s string, useHuffman bool, acc []string) []s
 // local
 func hpackEncodeLoop(ctx HpackCtx, hdrs []struct{ Head string; Tail string }, useHuffman bool, acc []string) struct{ Head string; Tail HpackCtx } {
 	if (hdrs == nil) {
-		return alCons(bytesConcat(reverse(acc)), ctx)
+		return struct{ Head string; Tail HpackCtx }{Head: bytesConcat(reverse(acc)), Tail: ctx}
 	} else {
 		h := alHead(hdrs)
 		name := alHead(h)

@@ -112,7 +112,7 @@ function xarSwEmitLetLine(nm, rstr, tyS, isMut, isU, pad) {
 // local
 function xarSwLetPrepLoop(bnds, body, outerEnv, env, stbl, acc) {
   if ((bnds === null)) {
-    return [reverse(acc), env];
+    return [reverse(acc), env, stbl];
   } else {
     const b = head(bnds);
     const lhs = (pairp(b) ? head(b) : b);
@@ -123,7 +123,8 @@ function xarSwLetPrepLoop(bnds, body, outerEnv, env, stbl, acc) {
     const tyS = (al_truthy(hasTy) ? xarSwRenderType(ty, xarEnvKw(env), outerEnv, stbl) : null);
     const isMut = xarSkSymMutP(sym_2, body, "__sw_muts", stbl);
     const isU = (al_truthy(hasTy) ? xarTyIsUniqueP(ty) : null);
-    return xarSwLetPrepLoop(tail(bnds), body, outerEnv, env2, stbl, cons([nm, rstr, tyS, isMut, isU], acc));
+    const stbl2 = xarT15SkBindVarTy(stbl, sym_2, hasTy, ty, rhs);
+    return xarSwLetPrepLoop(tail(bnds), body, outerEnv, env2, stbl2, cons([nm, rstr, tyS, isMut, isU], acc));
   }
 }
 
@@ -145,7 +146,7 @@ function xarSwEmitLetBnds(pbnds, lvl, acc) {
 /** @param {bigint} lvl */
 function xarSwLetstarEmitLoop(bnds, body, lvl, env, stbl, acc) {
   if ((bnds === null)) {
-    return [env, bytesConcat(reverse(acc))];
+    return [env, stbl, bytesConcat(reverse(acc))];
   } else {
     const b = head(bnds);
     const lhs = (pairp(b) ? head(b) : b);
@@ -155,9 +156,10 @@ function xarSwLetstarEmitLoop(bnds, body, lvl, env, stbl, acc) {
     const tyS = (al_truthy(hasTy) ? xarSwRenderType(ty, xarEnvKw(env), env, stbl) : null);
     const isMut = xarSkSymMutP(sym_2, cons(tail(bnds), body), "__sw_muts", stbl);
     const isU = (al_truthy(hasTy) ? xarTyIsUniqueP(ty) : null);
+    const stbl2 = xarT15SkBindVarTy(stbl, sym_2, hasTy, ty, rhs);
     const [nm, env2] = xarSwEnvAllocWild(sym_2, env);
     const line = xarSwEmitLetLine(nm, rstr, tyS, isMut, isU, xarSwIndent(lvl));
-    return xarSwLetstarEmitLoop(tail(bnds), body, lvl, env2, stbl, cons(line, acc));
+    return xarSwLetstarEmitLoop(tail(bnds), body, lvl, env2, stbl2, cons(line, acc));
   }
 }
 
@@ -258,7 +260,7 @@ function xarSwRenderCondChain(clauses, mode, lvl, env, stbl, isFirst, acc) {
       const tst = head(cl);
       const body = ((tail(cl) === null) ? [tst] : tail(cl));
       const isElse = (
-        (al_eq(tst, true) && al_bool((xarEnvRmap(env).get("t") === null))) ||
+        (al_eq(tst, true) && al_bool(((xarEnvRmap(env).get("t") ?? null) === null))) ||
         (pairp(tst) && (al_eq(head(tst), sym("quote")) && al_eq(head(tail(tst)), true)))
       );
       const pad = xarSwIndent(lvl);
@@ -478,7 +480,7 @@ function xarSwAdtExhaustiveP(clauses, env, stbl) {
   if (((okey === null) || (stbl === null))) {
     return null;
   } else {
-    const vraws = stbl.get(("__adt_vraws_" + okey));
+    const vraws = (stbl.get(("__adt_vraws_" + okey)) ?? null);
     return (
       pairp(vraws)
         ? xarAllP(
@@ -1170,10 +1172,10 @@ function xarSwRenderOneStmt(cur, mode, lvl, env, stbl, acc) {
         if ((!al_truthy(xarProperListP(bnds)))) {
           return xarSwRenderStmts(body, mode, lvl, env, stbl, acc);
         } else {
-          const [pbnds, env2] = xarSwLetPrepLoop(bnds, body, env, env, stbl, null);
+          const [pbnds, env2, stbl2] = xarSwLetPrepLoop(bnds, body, env, env, stbl, null);
           const cmt = (al_equal(hn, "par-let") ? (xarSwIndent(lvl) + "// par-let\n") : "");
           const bstr = (cmt + xarSwEmitLetBnds(pbnds, lvl, null));
-          return xarSwRenderStmts(body, mode, lvl, env2, stbl, cons(bstr, acc));
+          return xarSwRenderStmts(body, mode, lvl, env2, stbl2, cons(bstr, acc));
         }
       }
     } else if (al_equal(hn, "let*")) {
@@ -1185,8 +1187,8 @@ function xarSwRenderOneStmt(cur, mode, lvl, env, stbl, acc) {
         if ((!al_truthy(xarProperListP(bnds)))) {
           return xarSwRenderStmts(body, mode, lvl, env, stbl, acc);
         } else {
-          const [env2, bstr] = xarSwLetstarEmitLoop(bnds, body, lvl, env, stbl, null);
-          return xarSwRenderStmts(body, mode, lvl, env2, stbl, cons(bstr, acc));
+          const [env2, stbl2, bstr] = xarSwLetstarEmitLoop(bnds, body, lvl, env, stbl, null);
+          return xarSwRenderStmts(body, mode, lvl, env2, stbl2, cons(bstr, acc));
         }
       }
     } else if (al_truthy(xarStrEq2(hn, "mv-let", "bind"))) {
@@ -1394,23 +1396,21 @@ function xarSwRenderDefunEnv(form, kindTag, lvl, inMod, env0, stbl) {
   const fnName = xarSwSanitizeIdent(fnRaw, kw);
   const modCtx = xarEnvToModCtx(env0);
   const [tvars, tpset0] = xarDisambigTparams(tparams, kw, true);
-  const tpset = xarT12TpsetWithLens(tpset0, lenvs);
-  const tdecl = ((tvars === null) ? "" : ("<" + stringJoin(tvars, ", ") + ">"));
+  const tpsetOwn = xarT12TpsetWithLens(tpset0, lenvs);
+  const tpset = xarT15SkMergeTpset(((stbl === null) ? null : (stbl.get("__cur_tpset") ?? null)), tpsetOwn);
   const evset = ((evars === null) ? null : xarTparamStrsToSet(evars, new Map()));
   const stblTp = xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset);
   const vis = ((al_equal(kindTag, "local") && al_truthy(inMod)) ? "private static " : (al_equal(kindTag, "local") ? "private " : (al_truthy(inMod) ? "static " : "")));
   if ((!((params === null) || pairp(params) || symbolp(params)))) {
     return (pad + vis + "let " + fnName + " = " + xarSwRenderExpr(params, env0, stbl) + "\n\n");
   } else {
+    const [tvarsAll, wparams, wstr, stblW] = xarT15SwPrepWhere(xarT15Where(head(tail(form))), tvars, params, tpset, env0, stblTp);
     const [hasRet, rawRet, hasCap, capSpec, reqs0, ens0, decs, body] = xarSplitDefunPartsEv(rest, evset);
-    const [retTyExpr, hasRpred, rpred] = (
-  al_truthy(hasRet)
-    ? xarSplitRetRefinementTp(rawRet, stblTp, tpset, modCtx)
-    : [null, null, null]
-);
-    const [pnames, ptypes, hasRest, paramReqs, uniqPs, env1] = xarSwBindParams(params, al_equal(kindTag, "macro"), env0, stblTp);
-    const stblM = mapPut(mapPut(stblTp, "__sw_lbools", new Map()), "__sw_muts", xarSkCollectMuts(body, new Map()));
-    const stblFn = xarSwRecordBoolParams(pnames, ptypes, stblM);
+    const [retTyExpr, hasRpred, rpred] = (al_truthy(hasRet) ? xarSplitRetRefinementTp(rawRet, stblW, tpset, modCtx) : [null, null, null]);
+    const [pnames, ptypes, hasRest, paramReqs, uniqPs, env1] = xarSwBindParams(params, al_equal(kindTag, "macro"), env0, stblW);
+    const tdecl = ((tvarsAll === null) ? "" : ("<" + stringJoin(tvarsAll, ", ") + ">"));
+    const stblM = mapPut(mapPut(stblW, "__sw_lbools", new Map()), "__sw_muts", xarSkCollectMuts(body, new Map()));
+    const stblFn = xarStblWithParamTys(xarSwRecordBoolParams(pnames, ptypes, stblM), params);
     const reqs = xarAppendFast(paramReqs, reqs0);
     const ens = (al_truthy(hasRpred) ? cons(rpred, ens0) : ens0);
     const retAnn = (al_truthy(hasRet) ? xarSwRenderTypeTp(retTyExpr, kw, env1, stblFn, tpset) : "Any?");
@@ -1428,8 +1428,9 @@ function xarSwRenderDefunEnv(form, kindTag, lvl, inMod, env0, stbl) {
         ? ""
         : (pad + "// !unique: " + xarSanitizeComment(stringJoin(uAll, ", "), null) + "\n")
     );
+    const pstr = xarT15SkJoinParams(wparams, xarSwFmtFnParams(pnames, ptypes, hasRest, null));
     const blvl = al_wrap((lvl + 1n));
-    return (mCmt + cCmt + uCmt + pad + vis + "func " + fnName + tdecl + "(" + xarSwFmtFnParams(pnames, ptypes, hasRest, null) + ") -> " + retAnn + " {\n" + xarSwRenderContractCmts(decs, "decreases", blvl, env1, stblFn, null) + xarSwRenderPreconds(reqs, "requires", blvl, env1, stblFn, null) + xarSwRenderFnBody(body, retMode, retAnn, blvl, ens, env1, stblFn) + pad + "}\n\n");
+    return (mCmt + cCmt + uCmt + pad + vis + "func " + fnName + tdecl + "(" + pstr + ") -> " + retAnn + wstr + " {\n" + xarSwRenderContractCmts(decs, "decreases", blvl, env1, stblFn, null) + xarSwRenderPreconds(reqs, "requires", blvl, env1, stblFn, null) + xarSwRenderFnBody(body, retMode, retAnn, blvl, ens, env1, stblFn) + pad + "}\n\n");
   }
 }
 
@@ -1577,28 +1578,36 @@ function xarSwTraitMethods(ms, lvl, env, stbl, kw, tpset, acc) {
   }
 }
 
-/** Render a `(trait ...)` declaration as a Swift `protocol`. */
+/** Render a `(trait ...)` declaration as a Swift `protocol` (dispatching Wave-T15 traits to witness protocols). */
 // local
 /** @param {bigint} lvl @returns {string} */
 function xarSwRenderTraitEnv(f, lvl, env, stbl) {
-  const [traw, tyvar] = xarTraitHdr(f);
-  const kw = xarEnvKw(env);
-  const pad = xarSwIndent(lvl);
-  const tname = xarSwLookupPascal(traw, env, stbl, kw);
-  const tpset = (al_equal(tyvar, "") ? null : mapPut(new Map(), tyvar, "Self"));
-  const stblTp = xarStblWithTpset(stbl, tpset);
-  return (pad + "protocol " + tname + " {\n" + xarSwTraitMethods(xarTraitMethods(f), al_wrap((lvl + 1n)), env, stblTp, kw, tpset, null) + pad + "}\n\n");
+  if (al_truthy(xarT15TraitP(f))) {
+    return xarT15SwRenderTrait(f, lvl, env, stbl);
+  } else {
+    const [traw, tyvar] = xarTraitHdr(f);
+    const kw = xarEnvKw(env);
+    const pad = xarSwIndent(lvl);
+    const tname = xarSwLookupPascal(traw, env, stbl, kw);
+    const tpset = (al_equal(tyvar, "") ? null : mapPut(new Map(), tyvar, "Self"));
+    const stblTp = xarStblWithTpset(stbl, tpset);
+    return (pad + "protocol " + tname + " {\n" + xarSwTraitMethods(xarTraitMethods(f), al_wrap((lvl + 1n)), env, stblTp, kw, tpset, null) + pad + "}\n\n");
+  }
 }
 
-/** Render an `(impl ...)` block in Swift as a commented group of functions implementing the trait. */
+/** Render an `(impl ...)` block in Swift (dispatching Wave-T15 impls to concrete `enum` or generic `struct` witnesses). */
 // local
 /** @param {bigint} lvl @param {boolean} inMod @returns {string} */
 function xarSwRenderImplEnv(f, lvl, inMod, env, stbl) {
-  const [traw, ty] = xarImplHdr(f);
-  const pad = xarSwIndent(lvl);
-  const hdr = (pad + "// impl (" + xarSanitizeComment((traw + " " + xarTyExprLabel(ty)), null) + ")\n");
-  const ds = xarImplMembers(f);
-  return (hdr + xarSwRenderImplBodies(ds, lvl, inMod, env, stbl, null));
+  if (al_truthy(xarT15ImplP(f, env, stbl))) {
+    return xarT15SwRenderImpl(f, lvl, env, stbl);
+  } else {
+    const [traw, ty] = xarImplHdr(f);
+    const pad = xarSwIndent(lvl);
+    const hdr = (pad + "// impl (" + xarSanitizeComment((traw + " " + xarTyExprLabel(ty)), null) + ")\n");
+    const ds = xarImplMembers(f);
+    return (hdr + xarSwRenderImplBodies(ds, lvl, inMod, env, stbl, null));
+  }
 }
 
 /** Render each method of an `(impl ...)` block as a Swift function. */
@@ -1760,7 +1769,7 @@ function xarSwRenderTopLoop(forms, stbl, annotate, env, docmap, docPfx, lvl, inM
 // local
 /** @param {string} tbl @param {string} key */
 function xarSwPutIn(stbl, tbl, key, val) {
-  const m0 = stbl.get(tbl);
+  const m0 = (stbl.get(tbl) ?? null);
   return mapPut(stbl, tbl, mapPut(((m0 === null) ? new Map() : m0), key, val));
 }
 
@@ -1842,7 +1851,8 @@ function xarSwPrescanExtras(forms, modPfx, kw, stbl) {
         );
         const fkey = ((modPfx === null) ? stringDowncase(fraw) : (modPfx + "/" + stringDowncase(fraw)));
         const s1 = (al_truthy(isB) ? xarSwPutIn(stbl, "__sw_bfns", fkey, true) : stbl);
-        return xarSwPrescanExtras(rem, modPfx, kw, s1);
+        const s2 = (al_truthy(hasRet) ? mapPut(s1, ("__t15_ret_" + fkey), rawRet) : s1);
+        return xarSwPrescanExtras(rem, modPfx, kw, s2);
       } else if ((al_truthy(xarStrEq2(hn, "struct", "defstruct")) &&
         (flen >= 2n) &&
         (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f)))))))) {

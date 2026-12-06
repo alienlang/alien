@@ -121,13 +121,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
-func alGet(m map[any]any, k any) any { return m[k] }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -147,14 +170,43 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
+func alSliceHeadOpt[T any](xs []T) *T {
+	if len(xs) == 0 { return nil }
+	v := xs[0]
+	return &v
+}
 
 // module acr_tls
 
@@ -790,8 +842,8 @@ func edScalarmult(scalar string, tbl []int64 /* len=320 */, secret bool) []Field
 // swaps y+x with y-x and negates 2dxy under masks, so the sign never selects a branch.
 // local
 func edCombMadd(p []Field, entry struct{ Head []Field; Tail int64 }) []Field {
-	n := alHead(entry)
-	neg := alTail(entry)
+	n := entry.Head
+	neg := entry.Tail
 	ypx := nth(0, n)
 	ymx := nth(1, n)
 	t2d := nth(2, n)
@@ -1049,7 +1101,7 @@ func acrTlsSelfSignedCert() struct{ Head string; Tail string } {
 	tbs := derSeq(alCat(version, serial, sigAlg, issuer, validity, issuer, spki))
 	sig := ed25519Sign(seed, tbs)
 	cert := derSeq(alCat(tbs, sigAlg, derBitstring(sig)))
-	return alCons(cert, seed)
+	return struct{ Head string; Tail string }{Head: cert, Tail: seed}
 }
 
 // Per-connection metadata: KeyUpdate owed, negotiated suite, ALPN, peer leaf DER, read-ahead buffer/offset,
@@ -1831,16 +1883,7 @@ func tlsVerifyCv(msg string, certPub X509publickey, transcript string, client bo
 // !caps: (!io !fs-ro)
 func tlsClientFlight(fd int64, hk map[AlSym]string, tr string, cfg Tlsclientcfg, deadline int64, expected int64, seq Word64, buf string, pub X509publickey, cipher int64, alpn string, creq string, peer string, resumed bool) *TLSConnection {
 	allowCcs := ((expected == 8) && (word64Hi(seq) == 0) && (word64Lo(seq) == 0) && alEqual(buf, ""))
-	part := tlsReadHs(
-		fd,
-		deadline,
-		alGet(hk, alSym("s-key")),
-		alGet(hk, alSym("s-iv")),
-		seq,
-		buf,
-		expected,
-		allowCcs,
-	)
+	part := tlsReadHs(fd, deadline, hk[alSym("s-key")], hk[alSym("s-iv")], seq, buf, expected, allowCcs)
 	if (part == nil) {
 		return tlsAbort(fd)
 	} else {
@@ -1973,7 +2016,7 @@ func tlsClientFlight(fd int64, hk map[AlSym]string, tr string, cfg Tlsclientcfg,
 				return tlsAbort(fd)
 			}
 		} else if (expected == 20) {
-			if (alEqual(rest, "") && alTruthy(tlsFinishedOk(msg, alGet(hk, alSym("s-hs")), sha256(tr)))) {
+			if (alEqual(rest, "") && alTruthy(tlsFinishedOk(msg, hk[alSym("s-hs")], sha256(tr)))) {
 				return tlsClientSendFinished(fd, hk, cfg, alCat(tr, msg), cipher, alpn, creq, peer, resumed)
 			} else {
 				return tlsAbort(fd)
@@ -2012,14 +2055,14 @@ func tlsAppConnection(fd int64, ak map[AlSym]string, client bool, cipher int64, 
 	return makeTlsconnection(
 		fd,
 		client,
-		alGet(ak, alSym("c-key")),
-		alGet(ak, alSym("c-iv")),
-		alGet(ak, alSym("s-key")),
-		alGet(ak, alSym("s-iv")),
+		ak[alSym("c-key")],
+		ak[alSym("c-iv")],
+		ak[alSym("s-key")],
+		ak[alSym("s-iv")],
 		tlsSeqZero(),
 		tlsSeqZero(),
-		alGet(ak, alSym("c-ap")),
-		alGet(ak, alSym("s-ap")),
+		ak[alSym("c-ap")],
+		ak[alSym("s-ap")],
 		makeTlsconnmeta(nil, cipher, alpn, peer, "", 0, 0, 0, resumed, resSecret, "", "", 0),
 	)
 }
@@ -2056,16 +2099,16 @@ func tlsClientSendFinished(fd int64, hk map[AlSym]string, cfg Tlsclientcfg, tr s
 	if (cv == nil) {
 		return tlsAbort(fd)
 	} else {
-		ck := alGet(hk, alSym("c-key"))
-		civ := alGet(hk, alSym("c-iv"))
-		fin := tlsBuildFinished(alGet(hk, alSym("c-hs")), sha256(alCat(tr2, cv)))
+		ck := hk[alSym("c-key")]
+		civ := hk[alSym("c-iv")]
+		fin := tlsBuildFinished(hk[alSym("c-hs")], sha256(alCat(tr2, cv)))
 		s1 := tlsWriteHs(fd, ck, civ, tlsSeqZero(), certMsg, 0)
 		s2 := func() any { if (s1 == nil) { return nil }; return tlsWriteHs(fd, ck, civ, s1, cv, 0) }()
 		s3 := func() any { if (s2 == nil) { return nil }; return tlsWriteHs(fd, ck, civ, s2, fin, 0) }()
 		if (s3 == nil) {
 			return tlsAbort(fd)
 		} else {
-			hs := alGet(hk, alSym("hs-secret"))
+			hs := hk[alSym("hs-secret")]
 			ak := tls13DeriveAppSecrets(hs, sha256(tr), tlsCipherKeyLen(cipher))
 			rms := tlsPskResumptionMaster(hs, sha256(alCat(alCat(tr2, cv), fin)))
 			return tlsAppConnection(fd, ak, true, cipher, alpn, peer, resumed, rms)
@@ -2319,10 +2362,10 @@ func tlsServerRetry(fd int64, cfg TLSServerCfg, deadline int64, ch1 string, hell
 // Server (share . shared-secret) for (group . client-share): X25519 or X25519MLKEM768; nil on invalid share.
 // local
 func tlsServerKex(kx struct{ Head int64; Tail string }, priv string, kemRnd string) *struct{ Head string; Tail string } {
-	if (alHead(kx) == tlsGroupHybrid()) {
-		return tlsKemServerEncaps(alTail(kx), alSub(kemRnd, 0, 32), priv)
+	if (kx.Head == tlsGroupHybrid()) {
+		return tlsKemServerEncaps(kx.Tail, alSub(kemRnd, 0, 32), priv)
 	} else {
-		shared := tlsSharedSecret(priv, alTail(kx))
+		shared := tlsSharedSecret(priv, kx.Tail)
 		if (shared == nil) {
 			return nil
 		} else {
@@ -2384,7 +2427,7 @@ func tlsServerHello(fd int64, cfg TLSServerCfg, deadline int64, hrrPfx string, c
 		psk := func() any { if (pskSel == nil) { return zeroKey() }; return tlsserverticketPsk(alTail(pskSel)) }()
 		resumed := (!(pskSel == nil))
 		peer0 := func() any { if (pskSel == nil) { return "" }; return tlsserverticketPeerCert(alTail(pskSel)) }()
-		sh := tlsBuildServerHelloPsk(alAt(rnd, 1), alHead(kx), alHead(ks), sid, cipher, pskIdx)
+		sh := tlsBuildServerHelloPsk(alAt(rnd, 1), kx.Head, alHead(ks), sid, cipher, pskIdx)
 		tr := alCat(alCat(hrrPfx, ch), sh)
 		hk := tlsPskDeriveHsSecrets(psk, alTail(ks), sha256(tr), tlsCipherKeyLen(cipher))
 		if alTruthy(badBinder) {
@@ -2404,11 +2447,11 @@ func tlsServerHello(fd int64, cfg TLSServerCfg, deadline int64, hrrPfx string, c
 // local
 // !caps: (!io !fs-ro)
 func tlsServerSendResumedFlight(fd int64, cfg TLSServerCfg, hk map[AlSym]string, tr string, deadline int64, cipher int64, alpn string, peer string) *TLSConnection {
-	sk := alGet(hk, alSym("s-key"))
-	iv := alGet(hk, alSym("s-iv"))
+	sk := hk[alSym("s-key")]
+	iv := hk[alSym("s-iv")]
 	ee := tlsBuildEe(alpn)
 	tr1 := alCat(tr, ee)
-	fin := tlsBuildFinished(alGet(hk, alSym("s-hs")), sha256(tr1))
+	fin := tlsBuildFinished(hk[alSym("s-hs")], sha256(tr1))
 	s1 := tlsWriteHs(fd, sk, iv, tlsSeqZero(), ee, 0)
 	s2 := func() any { if (s1 == nil) { return nil }; return tlsWriteHs(fd, sk, iv, s1, fin, 0) }()
 	if (s2 == nil) {
@@ -2438,8 +2481,8 @@ func tlsServerSendResumedFlight(fd int64, cfg TLSServerCfg, hk map[AlSym]string,
 // local
 // !caps: (!io !fs-ro)
 func tlsServerSendFlight(fd int64, cfg TLSServerCfg, hk map[AlSym]string, tr string, deadline int64, cipher int64, alpn string) *TLSConnection {
-	sk := alGet(hk, alSym("s-key"))
-	iv := alGet(hk, alSym("s-iv"))
+	sk := hk[alSym("s-key")]
+	iv := hk[alSym("s-iv")]
 	ee := tlsBuildEe(alpn)
 	cr := func() any { if (tlsservercfgClientRoots(cfg) == nil) { return "" }; return tlsBuildCertRequest() }()
 	cert := tlsBuildCert(tlsservercfgChain(cfg))
@@ -2449,7 +2492,7 @@ func tlsServerSendFlight(fd int64, cfg TLSServerCfg, hk map[AlSym]string, tr str
 		return tlsAbort(fd)
 	} else {
 		tr_3 := alCat(tr_2, cv)
-		fin := tlsBuildFinished(alGet(hk, alSym("s-hs")), sha256(tr_3))
+		fin := tlsBuildFinished(hk[alSym("s-hs")], sha256(tr_3))
 		seq := tlsWriteHs(fd, sk, iv, tlsSeqZero(), ee, 0)
 		seq_2 := func() any { if (seq == nil) { return nil }; return tlsWriteHs(fd, sk, iv, seq, cr, 0) }()
 		seq_3 := func() any { if (seq_2 == nil) { return nil }; return tlsWriteHs(fd, sk, iv, seq_2, cert, 0) }()
@@ -2472,16 +2515,7 @@ func tlsServerReadFin(fd int64, cfg TLSServerCfg, hk map[AlSym]string, tr string
 	if (tlsservercfgClientRoots(cfg) == nil) {
 		return tlsServerClientFin(fd, cfg, hk, tr, tr, deadline, tlsSeqZero(), "", true, cipher, alpn, "", nil)
 	} else {
-		cm := tlsReadHs(
-			fd,
-			deadline,
-			alGet(hk, alSym("c-key")),
-			alGet(hk, alSym("c-iv")),
-			tlsSeqZero(),
-			"",
-			11,
-			true,
-		)
+		cm := tlsReadHs(fd, deadline, hk[alSym("c-key")], hk[alSym("c-iv")], tlsSeqZero(), "", 11, true)
 		if (cm == nil) {
 			return tlsAbort(fd)
 		} else if alTruthy(tlsEmptyCertMsg(alAt(cm, 0))) {
@@ -2531,8 +2565,8 @@ func tlsServerClientCert(fd int64, cfg TLSServerCfg, hk map[AlSym]string, tr str
 		cv := tlsReadHs(
 			fd,
 			deadline,
-			alGet(hk, alSym("c-key")),
-			alGet(hk, alSym("c-iv")),
+			hk[alSym("c-key")],
+			hk[alSym("c-iv")],
 			alAt(cm, 2),
 			alAt(cm, 1),
 			15,
@@ -2599,20 +2633,11 @@ func tlsServerEmitTicket(conn TLSConnection, cfg TLSServerCfg, rms string, ciphe
 // local
 // !caps: (!io !fs-ro)
 func tlsServerClientFin(fd int64, cfg TLSServerCfg, hk map[AlSym]string, tr string, ftr string, deadline int64, seq Word64, buf string, allowCcs bool, cipher int64, alpn string, peer string, resumed bool) *TLSConnection {
-	fin := tlsReadHs(
-		fd,
-		deadline,
-		alGet(hk, alSym("c-key")),
-		alGet(hk, alSym("c-iv")),
-		seq,
-		buf,
-		20,
-		allowCcs,
-	)
+	fin := tlsReadHs(fd, deadline, hk[alSym("c-key")], hk[alSym("c-iv")], seq, buf, 20, allowCcs)
 	if ((!(fin == nil)) &&
 		alEqual(alAt(fin, 1), "") &&
-		alTruthy(tlsFinishedOk(alAt(fin, 0), alGet(hk, alSym("c-hs")), sha256(ftr)))) {
-		hs := alGet(hk, alSym("hs-secret"))
+		alTruthy(tlsFinishedOk(alAt(fin, 0), hk[alSym("c-hs")], sha256(ftr)))) {
+		hs := hk[alSym("hs-secret")]
 		ak := tls13DeriveAppSecrets(hs, sha256(tr), tlsCipherKeyLen(cipher))
 		rms := tlsPskResumptionMaster(hs, sha256(alCat(ftr, alAt(fin, 0))))
 		conn := tlsAppConnection(fd, ak, nil, cipher, alpn, peer, resumed, rms)
@@ -2814,7 +2839,7 @@ func tlsWriteLoop(c TLSConnection, data string, off int64) *TLSConnection {
 	if ((b == nil) || (!(alTruthy(tlsFlush(c, alAt(b, 2)))))) {
 		return tlsAbort(tlsconnectionFd(c))
 	} else if (alAt(b, 1) >= alLen(data)) {
-		return alAt(b, 0)
+		return alNarrow[*TLSConnection](alAt(b, 0))
 	} else {
 		return tlsWriteLoop(alAt(b, 0), data, alAt(b, 1))
 	}
@@ -3108,7 +3133,7 @@ func tlsReadLoop[R any](conn TLSConnection, deadline int64, pend []string, have 
 func tlsFillLoop(fd int64, have int64, need int64, deadline int64, acc []string) *string {
 	if (have >= need) {
 		if (alTail(acc) == nil) {
-			return alHead(acc)
+			return alSliceHeadOpt(acc)
 		} else {
 			return bytesConcat(reverse(acc))
 		}
@@ -3376,7 +3401,7 @@ func httpsReaper[R any](certDer string, privSeed string, handler func(map[AlSym]
 			(alEq(alHead(msg), alSym("closed")) || alEq(alHead(msg), alSym("down"))) &&
 			alHas(active, nth(1, msg))) {
 			if alEq(alHead(msg), alSym("down")) {
-				acrTcpClose(alGet(active, nth(1, msg)))
+				acrTcpClose(active[nth(1, msg)])
 			}
 			return httpsReaper(certDer, privSeed, handler, alDel(active, nth(1, msg)), stopping)
 		} else if alEq(msg, alSym("stop")) {
@@ -3421,7 +3446,7 @@ func acrHttpsStart[R any](port int64, handler func(map[AlSym]string) map[AlSym]R
 				(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) {
 				p := alHead(alTail(__xar_m))
 				_ = p
-				return map[any]any{alSym("lfd"): lfd, alSym("port"): p}
+				return map[AlSym]int64{alSym("lfd"): lfd, alSym("port"): p}
 			}
 			panic("non-exhaustive")
 		}
@@ -3430,13 +3455,13 @@ func acrHttpsStart[R any](port int64, handler func(map[AlSym]string) map[AlSym]R
 
 // Get HTTPS server port.
 func acrHttpsPort(handle map[AlSym]int64) int64 {
-	return alGet(handle, alSym("port"))
+	return handle[alSym("port")]
 }
 
 // Stop HTTPS server: closing the listener wakes the accept loop, which then retires the reaper.
 // !caps: (!io !actors)
 func acrHttpsStop(handle map[AlSym]int64) bool {
-	acrTcpClose(alGet(handle, alSym("lfd")))
+	acrTcpClose(handle[alSym("lfd")])
 	return true
 }
 
@@ -3580,7 +3605,7 @@ func acrHttpsRequestConnection(conn *TLSConnection, host string, method string, 
 			return nil
 		}
 	} else {
-		req := alCat(method, " ", reqPath, " HTTP/1.1\r\n", "Host: ", host, "\r\n", "Content-Length: ", numberToString(alLen(body)), "\r\n", "Connection: close\r\n\r\n", body)
+		req := alCat(method, " ", reqPath, " HTTP/1.1\r\n", "Host: ", host, "\r\n", "Content-Length: ", alStr(alLen(body)), "\r\n", "Connection: close\r\n\r\n", body)
 		conn2 := acrTlsWrite(conn, req)
 		if (conn2 == nil) {
 			return nil

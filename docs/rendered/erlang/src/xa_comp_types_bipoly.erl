@@ -3570,6 +3570,7 @@ xa_gtyp_bind_mvlet_slots(Vars, Ts, Env, State, Dyn) ->
                     case ((Declt =:= nil orelse Declt =:= []) orelse (St =:= "__err__")) of
                         true -> xa_gtyp_bind_mvlet_slots(al_cdr(Vars), Rts, xa_gtyp_env_put(Nm, Declt, Env), State, Dyn);
                         false ->
+                            _Bc = xa_gtrec_chk_binder_cast(St, Declt, al_car(Dyn), "bind binder"),
                             Ur = xa_gtyp_unify_one(St, Declt, Dyn),
                             case al_truthy(al_car(Ur)) of
                                 true ->
@@ -3617,6 +3618,10 @@ xa_gtyp_bind_mvlet_any(Vars, Prod, Env, State, Dyn) ->
                     Rawt = al_nth(1, V),
                     _V = xa_gtyp_validate_binder_type(Rawt, State),
                     Declt = xa_gtyp_raw_eval(Rawt, al_at(State, 7), St0, nil),
+                    _Rc = case (Prod =:= "__err__") of
+                        true -> true;
+                        false -> xa_gtrec_chk_binder_cast(nil, Declt, al_car(Dyn), "bind binder")
+                    end,
                     _C = case ((not (Prod =:= "__err__")) andalso al_truthy(xa_gtyp_eff_cast_bad_p(Declt, al_car(Dyn)))) of
                         true -> error(("Type error in " ++ (al_at(State, 0) ++ (": bind/mv-let binder " ++ (Nm ++ (" expected " ++ (xa_gtyp_fmt_eval(Declt, al_car(Dyn), nil) ++ ", got any")))))));
                         false -> true

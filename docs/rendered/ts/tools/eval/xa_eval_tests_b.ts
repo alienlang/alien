@@ -66,6 +66,8 @@ export function xaeRunSuiteByName(nm: unknown): unknown {
     return xaeTestT11();
   } else if (al_equal(nm, "t12")) {
     return xaeTestT12();
+  } else if (al_equal(nm, "t15")) {
+    return xaeTestT15();
   } else if (al_equal(nm, "parity")) {
     return xaeTestParity();
   } else {
@@ -1082,7 +1084,7 @@ function xaeParityWave2TypingTypeAliases(): unknown {
       ? (
         al_truthy(xaeCheckEval(
           "w2-type-aliases-core",
-          "(type Score i64)\n       (type Env (map str Score))\n       (type (Table v) (map str v))\n       (type (Pair2 a) (pair a a))\n       (type Quad (Pair2 (Pair2 Score)))\n       (type (Multi a b) (values a b))\n       (struct Record (hi Score) (env Env))\n       (data Entry (EScore (s Score)) (EEmpty))\n       (def add-score ((a Score) (b Score)) -> Score (+ a b))\n       (def (tbl-get v) ((t (Table v)) (k str)) -> v (map-get t k))\n       (def (mk-pair2 a) ((x a)) -> (Pair2 a) (cons x x))\n       (def (dup2 a) ((x a)) -> (Multi a a) (values x x))\n       (let* (((e Env) (map \"x\" 10))\n              ((q Quad) (cons (cons 1 2) (cons 3 4)))\n              (r (make-record 99 e))\n              (en (EScore 7)))\n         (bind (u v) (dup2 5)\n           (list (add-score 3 4)\n                 (tbl-get e \"x\")\n                 (mk-pair2 8)\n                 (car (car q))\n                 (record-hi r)\n                 (escore-s en)\n                 (+ u v))))",
+          "(type Score i64)\n       (type Env (map str Score))\n       (type (Table v) (map str v))\n       (type (Pair2 a) (pair a a))\n       (type Quad (Pair2 (Pair2 Score)))\n       (type (Multi a b) (values a b))\n       (struct RecordT (hi Score) (env Env))\n       (data Entry (EScore (s Score)) (EEmpty))\n       (def add-score ((a Score) (b Score)) -> Score (+ a b))\n       (def (tbl-get v) ((t (Table v)) (k str)) -> v (map-get t k))\n       (def (mk-pair2 a) ((x a)) -> (Pair2 a) (cons x x))\n       (def (dup2 a) ((x a)) -> (Multi a a) (values x x))\n       (let* (((e Env) (map \"x\" 10))\n              ((q Quad) (cons (cons 1 2) (cons 3 4)))\n              (r (make-recordt 99 e))\n              (en (EScore 7)))\n         (bind (u v) (dup2 5)\n           (list (add-score 3 4)\n                 (tbl-get e \"x\")\n                 (mk-pair2 8)\n                 (car (car q))\n                 (recordt-hi r)\n                 (escore-s en)\n                 (+ u v))))",
           [7n, 10n, cons(8n, 8n), 1n, 99n, 7n, 10n]
         ))
           ? (
@@ -2984,7 +2986,7 @@ export function xaeRunAllSuites(suites: XaeStrList, passed: XaeStrList, failed: 
   }
 }
 
-/** Runs all 18 built-in reference-evaluator verification suites for CLI --self-test (parity last). */
+/** Runs all 19 built-in reference-evaluator verification suites for CLI --self-test (parity last). */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeRunSelfTest(): bigint {
   return xaeRunAllSuites([
@@ -3005,6 +3007,7 @@ export function xaeRunSelfTest(): bigint {
     "t9c",
     "t11",
     "t12",
+    "t15",
     "parity"
   ], null, null);
 }

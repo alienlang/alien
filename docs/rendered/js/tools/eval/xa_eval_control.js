@@ -965,23 +965,28 @@ function xaeApplyDescD(desc, argVals, genv, d) {
       return xaeRaise(("Type error: trait method " + m + " expects " + al_str(ar) + " arguments"));
     } else {
       const smap = xaeGenvStructs(genv);
-      const sv = nth(self, argVals);
-      const rty = xaeTraitDispKey(tr, m, self, argVals, smap);
-      const ty = ((rty === null) ? xaeTraitValTyname(sv, smap) : rty);
-      const impl = ((rty === null) ? null : xaeLookupImpl(tr, ty, smap));
-      if ((impl === null)) {
-        return xaeRaise(("Type error: type " + ty + " does not implement trait " + tr + " (calling trait method " + m + ")"));
+      const trec = xaeLookupTrait(tr, smap);
+      if (((!(trec === null)) && al_truthy(xaeT15MpTraitP(trec)))) {
+        return xaeT15DispMp(trec, tr, m, argVals, smap, genv, d);
       } else {
-        const fn = (
-          (impl.get(stringToSymbol(m)) === null)
-            ? null
-            : xaeGenvBindings(genv).get(xaeImplFnSym(tr, ty, m))
-        );
-        if ((!al_truthy(functionp(fn)))) {
-          return xaeRaise(("Type error: impl of trait " + tr + " for type " + ty + " defines no method " + m));
+        const sv = nth(self, argVals);
+        const rty = xaeTraitDispKey(tr, m, self, argVals, smap);
+        const ty = ((rty === null) ? xaeTraitValTyname(sv, smap) : rty);
+        const impl = ((rty === null) ? null : xaeLookupImpl(tr, ty, smap));
+        if ((impl === null)) {
+          return xaeRaise(("Type error: type " + ty + " does not implement trait " + tr + " (calling trait method " + m + ")"));
         } else {
-          const _at = xaeTraitChkArgTys(tr, m, ty, argVals, smap);
-          return xaeApplyTailD(fn, argVals, genv, d);
+          const fn = (
+            ((impl.get(stringToSymbol(m)) ?? null) === null)
+              ? null
+              : (xaeGenvBindings(genv).get(xaeImplFnSym(tr, ty, m)) ?? null)
+          );
+          if ((!al_truthy(functionp(fn)))) {
+            return xaeRaise(("Type error: impl of trait " + tr + " for type " + ty + " defines no method " + m));
+          } else {
+            const _at = xaeTraitChkArgTys(tr, m, ty, argVals, smap);
+            return xaeApplyTailD(fn, argVals, genv, d);
+          }
         }
       }
     }
@@ -1145,8 +1150,8 @@ function xaeMatchOrPats(pats, val, lenv, genv) {
 /** @param {XaeSymMap} smap */
 function xaeStructLookup(s, smap) {
   return al_or(
-    smap.get(s),
-    () => (symbolp(s) ? smap.get(stringToSymbol(stringDowncase(al_str(s)))) : null)
+    (smap.get(s) ?? null),
+    () => (symbolp(s) ? (smap.get(stringToSymbol(stringDowncase(al_str(s)))) ?? null) : null)
   );
 }
 
@@ -1154,7 +1159,7 @@ function xaeStructLookup(s, smap) {
 /** @param {XaeSymMap} smap */
 function xaeDvarLookup(s, smap) {
   if (symbolp(s)) {
-    return smap.get(stringToSymbol(("__dvar:" + stringDowncase(al_str(s)))));
+    return (smap.get(stringToSymbol(("__dvar:" + stringDowncase(al_str(s))))) ?? null);
   } else {
     return null;
   }
@@ -1669,36 +1674,39 @@ function xaeKnownTypeSymP(sym_2) {
                                                   (
                                                     al_equal(s, "map") ||
                                                     (
-                                                      al_equal(s, "pid") ||
+                                                      al_equal(s, "record") ||
                                                       (
-                                                        al_equal(s, "any") ||
+                                                        al_equal(s, "pid") ||
                                                         (
-                                                          al_equal(s, "t") ||
+                                                          al_equal(s, "any") ||
                                                           (
-                                                            al_equal(s, "nil") ||
+                                                            al_equal(s, "t") ||
                                                             (
-                                                              al_equal(s, "_") ||
+                                                              al_equal(s, "nil") ||
                                                               (
-                                                                al_equal(s, "list") ||
+                                                                al_equal(s, "_") ||
                                                                 (
-                                                                  al_equal(s, "pair") ||
+                                                                  al_equal(s, "list") ||
                                                                   (
-                                                                    al_equal(s, "fn") ||
+                                                                    al_equal(s, "pair") ||
                                                                     (
-                                                                      al_equal(s, "function") ||
+                                                                      al_equal(s, "fn") ||
                                                                       (
-                                                                        al_equal(s, "values") ||
+                                                                        al_equal(s, "function") ||
                                                                         (
-                                                                          al_equal(s, "future") ||
+                                                                          al_equal(s, "values") ||
                                                                           (
-                                                                            al_equal(s, "tuple") ||
+                                                                            al_equal(s, "future") ||
                                                                             (
-                                                                              al_equal(s, "?") ||
+                                                                              al_equal(s, "tuple") ||
                                                                               (
-                                                                                al_equal(s, "struct") ||
+                                                                                al_equal(s, "?") ||
                                                                                 (
-                                                                                  al_equal(s, "data") ||
-                                                                                  (al_equal(s, "type") || (al_equal(s, "module") || al_equal(s, "import")))
+                                                                                  al_equal(s, "struct") ||
+                                                                                  (
+                                                                                    al_equal(s, "data") ||
+                                                                                    (al_equal(s, "type") || (al_equal(s, "module") || al_equal(s, "import")))
+                                                                                  )
                                                                                 )
                                                                               )
                                                                             )
@@ -1869,12 +1877,15 @@ function xaeTypeFbipBaseP(s) {
     (
       al_equal(s, "map") ||
       (
-        al_equal(s, "strbuf") ||
+        al_equal(s, "record") ||
         (
-          al_equal(s, "i64-vec") ||
+          al_equal(s, "strbuf") ||
           (
-            al_equal(s, "f64-vec") ||
-            (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
+            al_equal(s, "i64-vec") ||
+            (
+              al_equal(s, "f64-vec") ||
+              (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
+            )
           )
         )
       )
@@ -2457,7 +2468,9 @@ function xaeParseTparamsLoop(ps, nstr, seen, acc) {
     } else {
       const raw = al_str(p);
       const low = stringDowncase(raw);
-      if (((al_len(raw) === 0n) || (stringFind(raw, "/", 0n) >= 0n))) {
+      if (al_truthy(xaeT15KwSymP(low))) {
+        return xaeRaise(("Type error: keyword " + low + " is not a type parameter"));
+      } else if (((al_len(raw) === 0n) || (stringFind(raw, "/", 0n) >= 0n))) {
         return xaeRaise(("Type error: invalid type parameter " + raw + " in " + nstr));
       } else if ((al_at(raw, 0n) === 33n)) {
         const base = ((al_len(low) > 1n) ? al_sub(low, 1n, al_len(low)) : "");
@@ -2532,12 +2545,12 @@ function xaeParseTconEntry(p, nstr, seen) {
 }
 
 /**
- * Validates generic type parameters, `(a Trait ...)` trait constraints, and !-prefixed effect parameters in a
- * def/defun header, returning (values tparams eparams constraints).
+ * Validates generic type parameters, `(a Trait ...)` trait constraints, `:where` constraints, and `!`-prefixed effect
+ * parameters in a def/defun header, returning (values tparams eparams constraints where-constraints).
  */
 function xaeParseFnTparamsLoop(ps, nstr, seen, tpacc, epacc, cacc) {
   if ((ps === null)) {
-    return [reverse(tpacc), reverse(epacc), reverse(cacc)];
+    return [reverse(tpacc), reverse(epacc), reverse(cacc), null];
   } else {
     const p = head(ps);
     if (pairp(p)) {
@@ -2548,7 +2561,12 @@ function xaeParseFnTparamsLoop(ps, nstr, seen, tpacc, epacc, cacc) {
     } else {
       const raw = al_str(p);
       const low = stringDowncase(raw);
-      if (((al_len(raw) === 0n) || (stringFind(raw, "/", 0n) >= 0n))) {
+      if (al_equal(low, ":where")) {
+        const wc = xaeT15ParseWhereTail(tail(ps), nstr, seen);
+        return [reverse(tpacc), reverse(epacc), reverse(cacc), wc];
+      } else if (al_truthy(xaeT15KwSymP(low))) {
+        return xaeRaise(("Type error: keyword " + low + " is not a type parameter"));
+      } else if (((al_len(raw) === 0n) || (stringFind(raw, "/", 0n) >= 0n))) {
         return xaeRaise(("Type error: invalid type parameter " + raw + " in " + nstr));
       } else if ((al_at(raw, 0n) === 33n)) {
         const base = ((al_len(low) > 1n) ? al_sub(low, 1n, al_len(low)) : "");
@@ -2577,12 +2595,16 @@ function xaeParseFnTparamsLoop(ps, nstr, seen, tpacc, epacc, cacc) {
 /** Parses a struct or data type header (bare name or generic (Name T ...)) into #(name arity tparams). */
 function xaeParseTypeHdr(hdr, errpfx) {
   if ((symbolp(hdr) && (!(hdr === null)))) {
-    return [stringDowncase(al_str(hdr)), 0n, null];
+    const raw = al_str(hdr);
+    const _chk = xaeT15ChkDeclTypeName(raw, errpfx);
+    return [stringDowncase(raw), 0n, null];
   } else if ((pairp(hdr) &&
     (xaeProperListLenLoop(hdr, 0n) >= 0n) &&
     symbolp(head(hdr)) &&
     (!(head(hdr) === null)))) {
-    const nstr = stringDowncase(al_str(head(hdr)));
+    const raw = al_str(head(hdr));
+    const _chk = xaeT15ChkDeclTypeName(raw, errpfx);
+    const nstr = stringDowncase(raw);
     if ((!pairp(tail(hdr)))) {
       return xaeRaise(("Type error: generic " + nstr + " expects at least 1 type parameter"));
     } else {
@@ -2606,12 +2628,12 @@ function xaeDefHdrName(hdr) {
 }
 
 /**
- * Parses a def/def-/defun/defun-local header (name or (name tp1 (tp2 Trait ...) ... !e ...)) into
- * #(name-sym tparams tpset eparams effset constraints).
+ * Parses a def/def-/defun/defun-local header (name or (name tp1 (tp2 Trait ...) ... !e ... [:where ...])) into
+ * #(name-sym tparams tpset eparams effset constraints where-constraints).
  */
 function xaeParseFnHdr(hdr) {
   if ((symbolp(hdr) && (!(hdr === null)))) {
-    return [hdr, null, new Map(), null, new Map(), null];
+    return [hdr, null, new Map(), null, new Map(), null, null];
   } else if (pairp(hdr)) {
     if ((xaeProperListLenLoop(hdr, 0n) < 0n)) {
       return xaeRaise("Type error: malformed generic function header");
@@ -2621,8 +2643,10 @@ function xaeParseFnHdr(hdr) {
       return xaeRaise(("Type error: generic " + stringDowncase(al_str(head(hdr))) + " expects at least 1 type parameter"));
     } else {
       const nstr = stringDowncase(al_str(head(hdr)));
-      const [tps, eps, cns] = xaeParseFnTparamsLoop(tail(hdr), nstr, new Map(), null, null, null);
-      return [head(hdr), tps, xaeTparamSet(tps, new Map()), eps, xaeTparamSet(eps, new Map()), cns];
+      const [tps, eps, cns, wcons] = xaeParseFnTparamsLoop(tail(hdr), nstr, new Map(), null, null, null);
+      const tpset = xaeTparamSet(tps, new Map());
+      const cns2 = xaeT15MergeUnaryWcons(wcons, tpset, cns);
+      return [head(hdr), tps, tpset, eps, xaeTparamSet(eps, new Map()), cns2, wcons];
     }
   } else {
     return xaeRaise("defun requires name, params, and body");

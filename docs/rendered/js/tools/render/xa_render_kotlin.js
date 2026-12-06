@@ -239,12 +239,12 @@ function xarKtSanitizeIdent(raw, kw) {
   if (al_equal(raw, "_")) {
     return "_";
   } else {
-    const sc = kw.get(sym("scache"));
-    const hit = ((sc === null) ? null : sc.get(raw));
+    const sc = (kw.get(sym("scache")) ?? null);
+    const hit = ((sc === null) ? null : (sc.get(raw) ?? null));
     if ((!(hit === null))) {
       return hit;
     } else {
-      const mg = kw.get(("mg: " + raw));
+      const mg = (kw.get(("mg: " + raw)) ?? null);
       if ((!(mg === null))) {
         return mg;
       } else {
@@ -297,7 +297,7 @@ function xarKtMangleAssign(names, kw, bases, bmap, taken, ov, scache) {
     return [taken, ov, scache];
   } else {
     const raw = head(names);
-    const b = bmap.get(raw);
+    const b = (bmap.get(raw) ?? null);
     const cacheable = al_bool((bytesFindByte(raw, 0n, 47n) < 0n));
     if ((al_equal(raw, "_") || (!taken.has(b)))) {
       return xarKtMangleAssign(tail(names), kw, bases, bmap, mapPut(taken, b, raw), ov, (al_truthy(cacheable) ? mapPut(scache, raw, b) : scache));
@@ -324,7 +324,7 @@ function xarKtBuildMangle(forms, stbl) {
 /** Fetch the prebuilt Kotlin mangling/keyword table from `stbl`, falling back to the base keyword set. */
 /** @returns {ReadonlyMap<unknown, unknown>} */
 function xarKtStblKw(stbl) {
-  const k = ((stbl === null) ? null : stbl.get("__kw_kotlin"));
+  const k = ((stbl === null) ? null : (stbl.get("__kw_kotlin") ?? null));
   if ((k === null)) {
     return xarKtKwMap();
   } else {
@@ -389,12 +389,12 @@ function xarKtEnvApplyImport(env, f, stbl) {
       }
     })();
     const uq1 = ((al_truthy(hasOn) && al_truthy(xarProperListP(onlys))) ? xarEnvAddOnly(uq0, tm, onlys) : (al_truthy(hasAl) ? uq0 : (() => {
-      const expAll = ((stbl === null) ? null : stbl.get(("__mod_exp_all_" + tm)));
-      const exps = ((stbl === null) ? null : stbl.get(("__mod_exps_" + tm)));
+      const expAll = ((stbl === null) ? null : (stbl.get(("__mod_exp_all_" + tm)) ?? null));
+      const exps = ((stbl === null) ? null : (stbl.get(("__mod_exps_" + tm)) ?? null));
       if (((!al_truthy(expAll)) && (!(exps === null)))) {
         return xarEnvAddKeys(uq0, tm, mapKeys(exps));
       } else {
-        const defs = ((stbl === null) ? null : stbl.get(("__mod_defs_" + tm)));
+        const defs = ((stbl === null) ? null : (stbl.get(("__mod_defs_" + tm)) ?? null));
         if ((defs === null)) {
           return uq0;
         } else {
@@ -445,7 +445,7 @@ function xarKtLookupPascal(raw, env, stbl, kw) {
   const [tmod, mem] = xarResolveModSym(raw, true, env, stbl);
   if ((!(tmod === null))) {
     const qlow = (tmod + "/" + stringDowncase(mem));
-    const hit = ((stbl === null) ? null : stbl.get(("__pascal_" + qlow)));
+    const hit = ((stbl === null) ? null : (stbl.get(("__pascal_" + qlow)) ?? null));
     const mbase = xarKtFixHead(((hit === null) ? xarPascalLoop(mem, 0n, al_len(mem), true, null) : hit), kw);
     const cm = xarEnvCurmod(env);
     if (((!(cm === null)) && al_equal(cm, tmod))) {
@@ -466,12 +466,12 @@ function xarKtLookupPascal(raw, env, stbl, kw) {
       (!(al_truthy(xarTopTypeP(raw, stbl)))))) {
       const pfx = al_sub(raw, 0n, sl);
       const mem_2 = al_sub(raw, al_wrap((sl + 1n)), n);
-      const hit = ((stbl === null) ? null : stbl.get(("__pascal_" + stringDowncase(raw))));
+      const hit = ((stbl === null) ? null : (stbl.get(("__pascal_" + stringDowncase(raw))) ?? null));
       const mbase = xarKtFixHead(((hit === null) ? xarPascalLoop(mem_2, 0n, al_len(mem_2), true, null) : hit), kw);
       return (xarKtModNs(stringDowncase(pfx), kw) + "." + mbase);
     } else {
       const low = stringDowncase(raw);
-      const hit = ((stbl === null) ? null : stbl.get(("__pascal_" + low)));
+      const hit = ((stbl === null) ? null : (stbl.get(("__pascal_" + low)) ?? null));
       const base = ((hit === null) ? xarPascalLoop(raw, 0n, al_len(raw), true, null) : hit);
       return xarKtFixHead(base, kw);
     }
@@ -481,7 +481,7 @@ function xarKtLookupPascal(raw, env, stbl, kw) {
 /** Resolve a value/function symbol reference in Kotlin, honoring locals, module qualifiers, and mangling. */
 /** @param {string} raw @returns {string} */
 function xarKtEnvLookup(raw, env, stbl) {
-  const hit = xarEnvRmap(env).get(raw);
+  const hit = (xarEnvRmap(env).get(raw) ?? null);
   if (al_truthy(hit)) {
     return hit;
   } else {
@@ -535,7 +535,7 @@ function xarKtRenderAtomType(ty, kw, env, stbl, effTp) {
   const [isb, nm] = xarStripBang(stringDowncase(al_str(ty)));
   const rawSym = (al_truthy(isb) ? al_sub(al_str(ty), 1n, al_len(al_str(ty))) : al_str(ty));
   if (((!(effTp === null)) && effTp.has(nm))) {
-    const hit = effTp.get(nm);
+    const hit = (effTp.get(nm) ?? null);
     if (stringp(hit)) {
       return hit;
     } else {
@@ -706,12 +706,16 @@ function xarKtRenderCompoundType(ty, kw, env, stbl, tpset, effTp) {
   }
 }
 
-/** Translate any Alien gradual type expression into Kotlin type syntax, preserving Wave-T12 refinements and singletons. */
+/** Translate any Alien gradual type expression into Kotlin type syntax, preserving Wave-T12/T15 refinements, singletons, records, and projections. */
 /** @returns {string} */
 function xarKtRenderTypeTp(ty0, kw, env, stbl, tpset) {
   const ty = xarCanonOrNilTy(ty0);
   const effTp = xarEffTpset(tpset, stbl);
-  if (al_truthy(xarT12SymLitP(ty))) {
+  if (al_truthy(xarT15RecordP(ty))) {
+    return xarT15RenderRecord(ty, "kotlin", kw, env, stbl, effTp);
+  } else if (al_truthy(xarT15ProjectionTrait(ty, stbl))) {
+    return xarT15KtRenderProjection(ty, kw, env, stbl, effTp);
+  } else if (al_truthy(xarT12SymLitP(ty))) {
     return ("String" + xarSkSymCmt([xarT12SymLitName(ty)]));
   } else if (al_truthy(xarT12RefineP(ty, stbl, xarEnvToModCtx(env)))) {
     return (xarKtRenderTypeTp(xarT12RefineBase(ty), kw, env, stbl, tpset) + " /* " + xarSkSanitizeBlkCmt(xarT12RefineNote(ty)) + " */");
@@ -858,7 +862,7 @@ function xarKtBoolExprP(expr, env, stbl) {
     return (
       (!(stbl === null))
         ? (() => {
-          const bm = stbl.get("__kt_lbools");
+          const bm = (stbl.get("__kt_lbools") ?? null);
           return (al_bool((!(bm === null))) && al_bool(bm.has(xarKtEnvLookup(al_str(expr), env, stbl))));
         })()
         : null
@@ -866,7 +870,12 @@ function xarKtBoolExprP(expr, env, stbl) {
   } else if ((pairp(expr) && symbolp(head(expr)))) {
     const hn = al_str(head(expr));
     const args = tail(expr);
-    if ((al_equal(hn, "progn") || al_equal(hn, "with-arena"))) {
+    if ((al_equal(hn, "__xar_t15_call") && pairp(args))) {
+      const rt = nth(5n, head(args));
+      return (symbolp(rt) ? xarStrEq2(stringDowncase(al_str(rt)), "bool", "boolean") : null);
+    } else if ((al_truthy(xarStrEq2(hn, "has", "map-has")) && (xarProperListLen(args) === 2n))) {
+      return true;
+    } else if ((al_equal(hn, "progn") || al_equal(hn, "with-arena"))) {
       return (pairp(args) ? xarKtBoolExprP(xarListLast(args), env, stbl) : null);
     } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) &&
       pairp(args) &&
@@ -939,16 +948,19 @@ function xarKtStrBuiltinP(hn) {
                         (
                           al_equal(hn, "sym->str") ||
                           (
-                            al_equal(hn, "string-join") ||
+                            al_equal(hn, "number-to-string") ||
                             (
-                              al_equal(hn, "bytes-concat") ||
+                              al_equal(hn, "string-join") ||
                               (
-                                al_equal(hn, "string-trim") ||
+                                al_equal(hn, "bytes-concat") ||
                                 (
-                                  al_equal(hn, "string-replace") ||
+                                  al_equal(hn, "string-trim") ||
                                   (
-                                    al_equal(hn, "format-sexp") ||
-                                    (al_equal(hn, "char->str") || (al_equal(hn, "read-file") || al_equal(hn, "read-line")))
+                                    al_equal(hn, "string-replace") ||
+                                    (
+                                      al_equal(hn, "format-sexp") ||
+                                      (al_equal(hn, "char->str") || (al_equal(hn, "read-file") || al_equal(hn, "read-line")))
+                                    )
                                   )
                                 )
                               )
@@ -977,7 +989,7 @@ function xarKtStrExprP(expr, env, stbl) {
     return (
       (!(stbl === null))
         ? (() => {
-          const sm = stbl.get("__kt_lstrs");
+          const sm = (stbl.get("__kt_lstrs") ?? null);
           return (al_bool((!(sm === null))) && al_bool(sm.has(xarKtEnvLookup(al_str(expr), env, stbl))));
         })()
         : null
@@ -985,7 +997,17 @@ function xarKtStrExprP(expr, env, stbl) {
   } else if ((pairp(expr) && symbolp(head(expr)))) {
     const hn = al_str(head(expr));
     const args = tail(expr);
-    if (((xarEnvRmap(env).get(hn) === null) && al_truthy(xarKtStrBuiltinP(hn)))) {
+    if ((al_equal(hn, "__xar_t15_call") && pairp(args))) {
+      return xarKtAlienStrTyP(nth(5n, head(args)));
+    } else if (((al_equal(hn, "get") ||
+        al_equal(hn, "map-get") ||
+        al_equal(hn, "get-or") ||
+        al_equal(hn, "map-get-or")) &&
+      pairp(args) &&
+      pairp(tail(args)))) {
+      const fld = xarT15SkRecordFieldFor(head(args), head(tail(args)), env, stbl);
+      return ((!(fld === null)) ? xarKtAlienStrTyP(xarT15RecordFieldType(fld)) : null);
+    } else if ((((xarEnvRmap(env).get(hn) ?? null) === null) && al_truthy(xarKtStrBuiltinP(hn)))) {
       return true;
     } else if ((al_equal(hn, "quote") && pairp(args))) {
       return (stringp(head(args)) || symbolp(head(args)));
@@ -1023,7 +1045,7 @@ function xarKtStrExprP(expr, env, stbl) {
 /** @returns {string} */
 function xarKtRenderCond(expr, env, stbl) {
   const hn = ((pairp(expr) && symbolp(head(expr))) ? al_str(head(expr)) : "");
-  const local = al_bool((!(xarEnvRmap(env).get(hn) === null)));
+  const local = al_bool((!((xarEnvRmap(env).get(hn) ?? null) === null)));
   const args = (pairp(expr) ? tail(expr) : null);
   const n = xarProperListLen(args);
   if (((!al_truthy(local)) && al_equal(hn, "not") && (n === 1n))) {
@@ -1032,7 +1054,7 @@ function xarKtRenderCond(expr, env, stbl) {
       symbolp(head(inner)) &&
       al_equal(al_str(head(inner)), "null") &&
       (xarProperListLen(tail(inner)) === 1n) &&
-      (xarEnvRmap(env).get("null") === null))) {
+      ((xarEnvRmap(env).get("null") ?? null) === null))) {
       return (xarKtWrapRecv(xarKtRenderExpr(head(tail(inner)), env, stbl)) + " != null");
     } else {
       return ("!" + xarKtWrapRecv(xarKtRenderCond(inner, env, stbl)));
@@ -1223,22 +1245,22 @@ function xarKtPrescanLookup(tbl, hn, env, stbl) {
   if ((stbl === null)) {
     return null;
   } else {
-    const m = stbl.get(tbl);
+    const m = (stbl.get(tbl) ?? null);
     if ((m === null)) {
       return null;
     } else {
       const [tmod, mem] = xarResolveModSym(hn, null, env, stbl);
       const k1 = ((tmod === null) ? stringDowncase(hn) : (tmod + "/" + stringDowncase(mem)));
-      const h1 = m.get(k1);
+      const h1 = (m.get(k1) ?? null);
       if ((!(h1 === null))) {
         return h1;
       } else {
         const cm = xarEnvCurmod(env);
-        const h2 = ((cm === null) ? null : m.get((cm + "/" + stringDowncase(hn))));
+        const h2 = ((cm === null) ? null : (m.get((cm + "/" + stringDowncase(hn))) ?? null));
         if ((!(h2 === null))) {
           return h2;
         } else {
-          return m.get(stringDowncase(hn));
+          return (m.get(stringDowncase(hn)) ?? null);
         }
       }
     }
@@ -1470,8 +1492,11 @@ function xarKtRenderStdBuiltin(hn, args, n, env, stbl) {
     } else {
       return stringJoin(xarKtRenderInfixArgs(args, env, stbl, null), " + ");
     }
-  } else if ((al_truthy(xarStrEq2(hn, "str", "int->str")) && (n === 1n))) {
+  } else if (((al_equal(hn, "str") || al_equal(hn, "int->str") || al_equal(hn, "number-to-string")) &&
+    (n === 1n))) {
     return (xarKtWrapRecv(xarKtRenderExpr(head(args), env, stbl)) + ".toString()");
+  } else if ((al_equal(hn, "string-to-number") && (n === 1n))) {
+    return (xarKtWrapRecv(xarKtRenderExpr(head(args), env, stbl)) + ".toLong()");
   } else if ((al_equal(hn, "int") && (n === 1n))) {
     return (xarKtWrapRecv(xarKtRenderExpr(head(args), env, stbl)) + ".toLong()");
   } else if ((al_equal(hn, "f64") && (n === 1n))) {
@@ -1500,9 +1525,21 @@ function xarKtRenderStdBuiltin(hn, args, n, env, stbl) {
     (n === 2n))) {
     return (xarKtWrapRecv(xarKtRenderExpr(head(args), env, stbl)) + "[" + xarKtRenderIdxExpr(head(tail(args)), env, stbl) + "]");
   } else if (((al_equal(hn, "map-get") || al_equal(hn, "get")) && (n === 2n))) {
-    return (xarKtWrapRecv(xarKtRenderExpr(head(args), env, stbl)) + "[" + xarKtRenderExpr(head(tail(args)), env, stbl) + "]");
+    return al_or(
+      xarT15KtRecordGet(head(args), head(tail(args)), env, stbl),
+      () => (xarKtWrapRecv(xarKtRenderExpr(head(args), env, stbl)) + "[" + xarKtRenderExpr(head(tail(args)), env, stbl) + "]")
+    );
   } else if (((al_equal(hn, "map-get-or") || al_equal(hn, "get-or")) && (n === 3n))) {
-    return (xarKtWrapRecv(xarKtRenderExpr(head(args), env, stbl)) + ".getOrDefault(" + xarKtRenderExpr(head(tail(args)), env, stbl) + ", " + xarKtRenderExpr(head(tail(tail(args))), env, stbl) + ")");
+    return al_or(
+      xarT15KtRecordGetOr(head(args), head(tail(args)), head(tail(tail(args))), env, stbl),
+      () => (xarKtWrapRecv(xarKtRenderExpr(head(args), env, stbl)) + ".getOrDefault(" + xarKtRenderExpr(head(tail(args)), env, stbl) + ", " + xarKtRenderExpr(head(tail(tail(args))), env, stbl) + ")")
+    );
+  } else if ((al_truthy(xarStrEq2(hn, "has", "map-has")) && (n === 2n))) {
+    return (xarKtWrapRecv(xarKtRenderExpr(head(args), env, stbl)) + ".containsKey(" + xarKtRenderExpr(head(tail(args)), env, stbl) + ")");
+  } else if ((al_truthy(xarStrEq2(hn, "put", "map-put")) && (n === 3n))) {
+    return ("(" + xarKtWrapRecv(xarKtRenderExpr(head(args), env, stbl)) + " + (" + xarKtRenderExpr(head(tail(args)), env, stbl) + " to " + xarKtRenderExpr(head(tail(tail(args))), env, stbl) + "))");
+  } else if ((al_truthy(xarStrEq2(hn, "del", "map-del")) && (n === 2n))) {
+    return ("(" + xarKtWrapRecv(xarKtRenderExpr(head(args), env, stbl)) + " - " + xarKtRenderExpr(head(tail(args)), env, stbl) + ")");
   } else if ((al_equal(hn, "string-length") && (n === 1n))) {
     return (xarKtWrapRecv(xarKtRenderExpr(head(args), env, stbl)) + ".length");
   } else if ((al_equal(hn, "len") && (n === 1n))) {
@@ -1535,7 +1572,11 @@ function xarKtRenderBuiltinExpr(expr, env, stbl) {
   const args = tail(expr);
   const hn = al_str(hd);
   const n = xarProperListLen(args);
-  if (((!al_truthy(xarGoSpecialHeadP(hn))) && (!(xarEnvRmap(env).get(hn) === null)))) {
+  if (al_equal(hn, "__xar_t15_call")) {
+    return xarT15KtRenderCall(args, env, stbl);
+  } else if (al_equal(hn, "__xar_t15_generic")) {
+    return xarT15KtRenderGenericCall(args, env, stbl);
+  } else if (((!al_truthy(xarGoSpecialHeadP(hn))) && (!((xarEnvRmap(env).get(hn) ?? null) === null)))) {
     return xarFmtDelim(
       (xarKtEnvLookup(hn, env, stbl) + "("),
       ")",
@@ -1633,7 +1674,7 @@ function xarKtRenderBuiltinExpr(expr, env, stbl) {
 function xarKtRenderExpr(expr, env, stbl) {
   if ((expr === null)) {
     return "null";
-  } else if ((al_eq(expr, true) && (xarEnvRmap(env).get("t") === null))) {
+  } else if ((al_eq(expr, true) && ((xarEnvRmap(env).get("t") ?? null) === null))) {
     return "true";
   } else if (numberp(expr)) {
     return xarKtIntLit(expr);
@@ -1643,7 +1684,7 @@ function xarKtRenderExpr(expr, env, stbl) {
     return xarKtEscapeStr(expr);
   } else if (symbolp(expr)) {
     const raw = al_str(expr);
-    if ((xarEnvRmap(env).get(raw) === null)) {
+    if (((xarEnvRmap(env).get(raw) ?? null) === null)) {
       const vinfo = xarKtPrescanLookup("__kt_adts", raw, env, stbl);
       if (((!(vinfo === null)) && al_truthy(al_at(vinfo, 3n)))) {
         const owner = xarKtQualType(al_at(vinfo, 0n), al_at(vinfo, 1n), env, xarEnvKw(env));

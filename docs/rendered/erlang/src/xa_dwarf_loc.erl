@@ -5,7 +5,7 @@
 %% Name of one parameter spec (a symbol, or `(name type ...)`), or nil for `&`-markers and destructuring patterns.
 xa_dwl_param_name(P) ->
     case is_atom(P) of
-        true -> N = symbol_to_string(P),
+        true -> N = al_str(P),
         case ((al_len(N) =:= 0) orelse (al_at(N, 0) =:= 38)) of
             true -> nil;
             false -> N
@@ -22,7 +22,7 @@ xa_dwl_f64_type_p(Ty) ->
     case is_list(Ty) of
         true -> (Ty =:= "f64");
         false -> case is_atom(Ty) of
-            true -> (symbol_to_string(Ty) =:= "f64");
+            true -> (al_str(Ty) =:= "f64");
             false -> case (is_list(Ty) andalso Ty =/= []) of
                 true -> xa_dwl_f64_type_p(al_car(Ty));
                 false -> nil
@@ -708,6 +708,12 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

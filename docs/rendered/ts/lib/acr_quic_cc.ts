@@ -99,7 +99,7 @@ export namespace acr_quic_cc {
       return pathAddRx(p, rx);
     } else {
       const nt = pathNextToken(p, ip, port);
-      return makeQpath(ip, port, tail(nt), rx, 0n, now, "", qpathSecret(head(nt)), qpathSeq(head(nt)));
+      return makeQpath(ip, port, nt[1], rx, 0n, now, "", qpathSecret(nt[0]), qpathSeq(nt[0]));
     }
   }
 
@@ -409,12 +409,12 @@ export namespace acr_quic_cc {
         qcidsActiveSeq(cs),
         qcidsRetireHi(cs),
         qcidsPeer(cs),
-        head(r),
+        r[0],
         al_wrap((qcidsLocalMax(cs) + count)),
-        head(tail(r)),
+        r[1][0],
         qcidsEpUnreg(cs)
       );
-      return cons(cs1, tail(tail(r)));
+      return cons(cs1, r[1][1]);
     }
   }
 
@@ -438,7 +438,7 @@ export namespace acr_quic_cc {
       return cons(cs, 0n);
     } else {
       const r = dropLocalSeq(qcidsLocal(cs), seq, null, "");
-      const rcid = tail(r);
+      const rcid = r[1];
       if ((al_len(rcid) === 0n)) {
         return cons(cs, 0n);
       } else {
@@ -447,7 +447,7 @@ export namespace acr_quic_cc {
             qcidsActiveSeq(cs),
             qcidsRetireHi(cs),
             qcidsPeer(cs),
-            head(r),
+            r[0],
             qcidsLocalMax(cs),
             qcidsEpReg(cs),
             cons(rcid, qcidsEpUnreg(cs))
@@ -509,8 +509,8 @@ export namespace acr_quic_cc {
       return cons(cs, cons(curDcid, ((seq === aseq) ? null : [seq])));
     } else {
       const pr = peerRetireBelow(qcidsPeer(cs), rhi, null, null);
-      const kept = head(pr);
-      const rseqs = tail(pr);
+      const kept = pr[0];
+      const rseqs = pr[1];
       const add = (
         al_bool((!(seq === aseq))) &&
         (al_bool((!(al_truthy(peerHasSeq(kept, seq))))) && al_bool((al_len(kept) < 8n)))

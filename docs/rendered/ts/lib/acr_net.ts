@@ -1491,8 +1491,8 @@ export namespace acr_net {
           ? dnsParseIpv6Groups(ip, 2n, n, true, null, null)
           : dnsParseIpv6Groups(ip, 0n, n, null, null, null)
       );
-      const head_2 = reverse(head(parsed));
-      const tail_2 = reverse(tail(parsed));
+      const head_2 = reverse(parsed[0]);
+      const tail_2 = reverse(parsed[1]);
       const zcnt = al_wrap((8n - al_wrap((al_len(head_2) + al_len(tail_2)))));
       const ws = append(head_2, dnsPrependZeros(zcnt, tail_2));
       const br = dnsIpv6BestRun(ws, 0n, -1n, 0n, -1n, 0n);

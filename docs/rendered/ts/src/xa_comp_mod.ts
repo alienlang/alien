@@ -770,7 +770,7 @@ export function xaInitEmitStrBuf(s: unknown, reg: unknown, qenv: unknown, acc: u
   if ((al_len(s) === 0n)) {
     return cons([16n, reg, "rt_val_empty_str"], acc);
   } else {
-    const lbl = xaInitQenvLbl("xstr_", (al_at(qenv, 1n)).get(s), al_at(qenv, 3n));
+    const lbl = xaInitQenvLbl("xstr_", ((al_at(qenv, 1n)).get(s) ?? null), al_at(qenv, 3n));
     return cons([11n, reg, 2n], cons([15n, reg, lbl], acc));
   }
 }
@@ -908,7 +908,7 @@ export function xaInitEmitQvalDst(qv: unknown, dst: unknown, slot: unknown, qenv
     if (al_truthy(xaFixnumFits(qv))) {
       return cons([4n, dst, (qv * 8n)], acc);
     } else {
-      const lbl = xaInitQenvLbl("xbig_", (al_at(qenv, 2n)).get(al_str(qv)), al_at(qenv, 3n));
+      const lbl = xaInitQenvLbl("xbig_", ((al_at(qenv, 2n)).get(al_str(qv)) ?? null), al_at(qenv, 3n));
       return cons([16n, dst, lbl], acc);
     }
   } else if (stringp(qv)) {
@@ -918,7 +918,7 @@ export function xaInitEmitQvalDst(qv: unknown, dst: unknown, slot: unknown, qenv
     if (al_equal(low, "t")) {
       return cons([16n, dst, "rt_val_t"], acc);
     } else {
-      const lbl = xaInitQenvLbl("xsym_", (al_at(qenv, 0n)).get(low), al_at(qenv, 3n));
+      const lbl = xaInitQenvLbl("xsym_", ((al_at(qenv, 0n)).get(low) ?? null), al_at(qenv, 3n));
       return cons([16n, dst, lbl], acc);
     }
   } else if (f64p(qv)) {
@@ -1641,12 +1641,12 @@ export function xaAirPoolRawDataLoop(xs: unknown, table: unknown, aliases: unkno
       if (((xaListLen(words) >= 16n) &&
         ((rest === null) || al_eq(caar(rest), 50n) || al_eq(caar(rest), 0n)))) {
         const key = head(tail(head(body)));
-        const bucket = table.get(key);
+        const bucket = (table.get(key) ?? null);
         const canon = xaAirPoolQwordsFind(words, bucket);
         if ((canon === null)) {
           return xaAirPoolRawDataLoop(rest, mapPut(table, key, cons(cons(words, nm), bucket)), aliases, xaAirPoolQwordsCopy(body, rest, acc1));
         } else {
-          return xaAirPoolRawDataLoop(rest, table, mapPut(aliases, canon, cons(lab, aliases.get(canon))), cons(f, acc));
+          return xaAirPoolRawDataLoop(rest, table, mapPut(aliases, canon, cons(lab, (aliases.get(canon) ?? null))), cons(f, acc));
         }
       } else {
         return xaAirPoolRawDataLoop(rest, table, aliases, xaAirPoolQwordsCopy(body, rest, acc1));
@@ -1666,7 +1666,7 @@ export function xaAirPoolRawDataAliases(xs: unknown, aliases: unknown, acc: unkn
     return acc;
   } else {
     const f = head(xs);
-    const more = (al_eq(head(f), 0n) ? aliases.get(head(tail(f))) : null);
+    const more = (al_eq(head(f), 0n) ? (aliases.get(head(tail(f))) ?? null) : null);
     return xaAirPoolRawDataAliases(tail(xs), aliases, xaRevPrepend(more, cons(f, acc)));
   }
 }
@@ -1824,7 +1824,7 @@ export function xaParAddEventDefs(evts: unknown, tbl: unknown, acc: unknown): un
     if ((pairp(ev) && ((head(ev) & 63n) === 0n))) {
       const lbl = tail(tail(ev));
       if (stringp(lbl)) {
-        return xaParAddEventDefs(tail(evts), tbl, cons(cons(lbl, tbl.get(lbl)), acc));
+        return xaParAddEventDefs(tail(evts), tbl, cons(cons(lbl, (tbl.get(lbl) ?? null)), acc));
       } else {
         return xaParAddEventDefs(tail(evts), tbl, acc);
       }

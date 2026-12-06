@@ -1735,7 +1735,7 @@ function xaBeA64RaLoc(locs, vid) {
       return al_vec_ref(locs, vid);
     }
   } else {
-    return locs.get(vid);
+    return (locs.get(vid) ?? null);
   }
 }
 
@@ -1920,14 +1920,14 @@ function xaBeA64ResolveLocTyped(loc, simdP, fr) {
     if (al_eq(tag, sym("gc-slot"))) {
       return cons(sym("mem"), al_wrap((-16n - al_wrap((8n * nth(1n, loc))))));
     } else if (al_eq(tag, sym("raw-slot"))) {
-      const off = xaBeA64FrRawMap(fr).get(nth(1n, loc));
+      const off = (xaBeA64FrRawMap(fr).get(nth(1n, loc)) ?? null);
       if ((off === null)) {
         throw new Error(("Missing raw-slot offset: " + al_str(nth(1n, loc))));
       } else {
         return cons((al_truthy(simdP) ? sym("mem-simd") : sym("mem")), off);
       }
     } else if (al_eq(tag, sym("simd-slot"))) {
-      const off = xaBeA64FrRawMap(fr).get(nth(1n, loc));
+      const off = (xaBeA64FrRawMap(fr).get(nth(1n, loc)) ?? null);
       if ((off === null)) {
         throw new Error(("Missing simd-slot offset: " + al_str(nth(1n, loc))));
       } else {
@@ -2453,7 +2453,7 @@ function xaBeA64LoadConstReg(op, reg, boxIntP, dataMap, st) {
       }
     }
   } else if (al_eq(tag, sym("imm-data"))) {
-    const entry = ((dataMap === null) ? null : dataMap.get(a1));
+    const entry = ((dataMap === null) ? null : (dataMap.get(a1) ?? null));
     if ((entry === null)) {
       return xaBeA64Emit([sym("movz"), reg, 7n, 0n], st);
     } else {
@@ -2555,7 +2555,7 @@ function xaBeA64VregLoc(vname, locMap, vmap, fr) {
     throw new Error(("Unknown AIR vreg: " + vname));
   } else {
     const tbl = al_at(fr, 25n);
-    const xloc = (vecp(tbl) ? al_vec_ref(tbl, vid) : tbl.get(vname));
+    const xloc = (vecp(tbl) ? al_vec_ref(tbl, vid) : (tbl.get(vname) ?? null));
     if ((!(xloc === null))) {
       return xloc;
     } else {
@@ -3139,7 +3139,7 @@ function xaBeA64MirBlocksLoopCs(blocks, i, n, bmap, bpvids, vmap, vrepM, abnEdge
         : xaAirRaBridgeHcaseRefsInsts(insts, 0n, ni, bmap, bpvids, vmap, null, null)
     );
     const trefs = xaAirRaBridgeBlkRefsLoop(tmArgs, bmap, bpvids, vmap, null, null);
-    const abnSuccs = abnEdgesM.get(i);
+    const abnSuccs = (abnEdgesM.get(i) ?? null);
     const normSuccs = xaAirRaIsetFromList(((head(hcaseRefs) === null) ? head(trefs) : xaAppendFast(head(hcaseRefs), head(trefs))));
     const succs = ((abnSuccs === null) ? normSuccs : xaAirRaIsetUnion(abnSuccs, normSuccs));
     const ecs = ((tail(hcaseRefs) === null) ? tail(trefs) : xaAppendFast(tail(hcaseRefs), tail(trefs)));
@@ -3191,7 +3191,7 @@ function xaBeA64AnyHandlerBlkP(blocks, i, n) {
 /** Read vreg use count from either a dense `(vmap . i64-vec)` pair or a legacy HAMT map (nil when 0/absent). */
 function xaBeA64UseCntGet(useCnt, vname) {
   if (mapp(useCnt)) {
-    return useCnt.get(vname);
+    return (useCnt.get(vname) ?? null);
   } else {
     const vid = xaAirRaVmapGet(head(useCnt), vname);
     if ((vid === null)) {
@@ -3522,7 +3522,7 @@ function xaBeA64MirBlocksLoopScan(i, n, menv, blkAcc, bflags, csAcc, sc) {
         ? xaAirRaBridgeBlkRefsLoop(tmArgs, bmap, bpvids, vmap, null, null)
         : cons(null, null)
     );
-    const abnSuccs = abnEdgesM.get(i);
+    const abnSuccs = (abnEdgesM.get(i) ?? null);
     const normSuccs = xaAirRaIsetFromList(((head(hcaseRefs) === null) ? head(trefs) : xaAppendFast(head(hcaseRefs), head(trefs))));
     const succs = ((abnSuccs === null) ? normSuccs : xaAirRaIsetUnion(abnSuccs, normSuccs));
     const ecs = ((tail(hcaseRefs) === null) ? tail(trefs) : xaAppendFast(tail(hcaseRefs), tail(trefs)));

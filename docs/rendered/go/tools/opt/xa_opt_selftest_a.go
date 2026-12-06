@@ -105,12 +105,36 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -120,7 +144,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // Print a [PASS]/[FAIL] line for one self-test check and return its boolean outcome.
@@ -348,7 +372,7 @@ func xaoStCheckProg(name any, src any, expectedForms any, laws any) any {
 	if (alHead(pres) == nil) {
 		return xaoStReport(name, nil, alTail(pres))
 	} else {
-		oforms, dcnt, rcnt, vcnt, _on, _nn := xaoOptimizeProgram(alTail(pres), laws, 4, 250)
+		oforms, _, rcnt, vcnt, _, _ := xaoOptimizeProgram(alTail(pres), laws, 4, 250)
 		pass := (alEqual(oforms, expectedForms) && (rcnt == vcnt))
 		return xaoStReport(
 			name,
@@ -365,7 +389,7 @@ func xaoStCheckText(name any, src any, expectedText any, laws any) any {
 	if (alHead(pres) == nil) {
 		return xaoStReport(name, nil, alTail(pres))
 	} else {
-		oforms, dcnt, rcnt, vcnt, _on, _nn := xaoOptimizeProgram(alTail(pres), laws, 4, 250)
+		oforms, _, rcnt, vcnt, _, _ := xaoOptimizeProgram(alTail(pres), laws, 4, 250)
 		out := xaoFormatOut(oforms)
 		pass := (alEqual(out, expectedText) && (rcnt == vcnt))
 		return xaoStReport(name, pass, alCat(out, " (expected ", expectedText, ")"))
@@ -528,7 +552,7 @@ func xaoStTestSoundness(laws any) any {
 			laws,
 		),
 		func() any {
-			opt, _st, ok := xaoOptimizeExpr([]any{alSym("fx*"), alSym("x"), 8}, laws, 0, 0)
+			opt, _, ok := xaoOptimizeExpr([]any{alSym("fx*"), alSym("x"), 8}, laws, 0, 0)
 			return xaoStReport(
 				"zero-cap-cutoff-safe",
 				alAnd(ok, func() any { return alEqual(opt, []any{alSym("fx*"), alSym("x"), 8}) }),
@@ -1042,7 +1066,7 @@ func xaoStTestMacroGuardAndLaws(laws any) any {
 		if (alHead(p1) == nil) {
 			return nil
 		} else {
-			of, sv, cr := xaoOptimizeProgramGuarded(alTail(p1), laws, 4, 250, nil, ".")
+			of, _, _ := xaoOptimizeProgramGuarded(alTail(p1), laws, 4, 250, nil, ".")
 			return alEqual(of, exp1)
 		}
 	}()
@@ -1109,7 +1133,7 @@ func xaoStTestMacroGuardAndLaws(laws any) any {
 			return nil
 		} else {
 			p4 := xaoParseLisp("(def f ((x i64)) -> i64 (+ (* x 2) (* x 2)))")
-			of, sv, cr := xaoOptimizeProgramGuarded(alTail(p4), xaoAppendFast(laws, alTail(good)), 4, 250, nil, ".")
+			_, sv, _ := xaoOptimizeProgramGuarded(alTail(p4), xaoAppendFast(laws, alTail(good)), 4, 250, nil, ".")
 			return ((alAt(sv, 1) == 1) && (alAt(sv, 2) == 0) && (alAt(sv, 5) == 1))
 		}
 	}()
@@ -1365,9 +1389,9 @@ func xaoStTestEmitLeanProof(laws any) any {
 	if ((alHead(pres) == nil) || (alHead(presCond) == nil)) {
 		return xaoStReport("emit-lean-proof-cert", nil, "parse failed")
 	} else {
-		_oforms, sv, crecs := xaoOptimizeProgramCert(alTail(pres), laws, 4, 250)
-		oformsC, svC, _crecsC := xaoOptimizeProgramCert(alTail(presCond), laws, 4, 250)
-		_oformsNc, _dcNc, rcntNc, _vcNc, _onNc, _nnNc := xaoOptimizeProgram(alTail(presCond), laws, 4, 250)
+		_, sv, crecs := xaoOptimizeProgramCert(alTail(pres), laws, 4, 250)
+		oformsC, svC, _ := xaoOptimizeProgramCert(alTail(presCond), laws, 4, 250)
+		_, _, rcntNc, _, _, _ := xaoOptimizeProgram(alTail(presCond), laws, 4, 250)
 		rcnt := alAt(sv, 1)
 		vcnt := alAt(sv, 2)
 		leanTxt := xaoEmitLeanProofText(crecs, laws)
@@ -1883,7 +1907,7 @@ func xaoStTestParallelParity(laws any) any {
 		seqOf1, seqCnt1, seqCr1 := xaoOptProgramSeqLoop(f1, laws, 4, 250, imp1, sh1, true, bmap, nil, nil, nil, 0, 0, 0)
 		parOf2, parSv2, parCr2 := xaoOptimizeProgramCert(f2, laws, 4, 250)
 		seqOf2, seqCnt2, seqCr2 := xaoOptProgramSeqLoop(f2, laws, 4, 250, imp2, sh2, true, bmap, nil, nil, nil, 0, 0, 0)
-		parOf3, _dc3, rc3, vc3, on3, nn3 := xaoOptimizeProgram(f1, laws, 4, 250)
+		parOf3, _, rc3, vc3, on3, nn3 := xaoOptimizeProgram(f1, laws, 4, 250)
 		leanP1 := xaoEmitLeanProofText(parCr1, laws)
 		leanS1 := xaoEmitLeanProofText(seqCr1, laws)
 		leanP2 := xaoEmitLeanProofText(parCr2, laws)
@@ -2228,7 +2252,7 @@ func xaoStTestR5R4Soundness(laws any, tmpDir any) any {
 	pmac := xaoParseProgram(macSrc)
 	r56Ok := func() any {
 		if alTruthy(alHead(pmac)) {
-			of, _sv, _cr := xaoOptimizeProgramGuarded(alTail(pmac), laws, 4, 250, nil, tmpDir)
+			of, _, _ := xaoOptimizeProgramGuarded(alTail(pmac), laws, 4, 250, nil, tmpDir)
 			return alEqual(of, []any{
 				[]any{
 					alSym("module"),
@@ -2288,9 +2312,9 @@ func xaoStTestR5R4Soundness(laws any, tmpDir any) any {
 						alHead(pcyc),
 						func() any {
 							return func() any {
-								of1, _sv1, _cr1 := xaoOptimizeProgramGuarded(alTail(pext), laws, 4, 250, nil, tmpDir)
-								of2, _sv2, _cr2 := xaoOptimizeProgramGuarded(alTail(pmid), laws, 4, 250, nil, tmpDir)
-								of3, _sv3, _cr3 := xaoOptimizeProgramGuarded(alTail(pcyc), laws, 4, 250, nil, tmpDir)
+								of1, _, _ := xaoOptimizeProgramGuarded(alTail(pext), laws, 4, 250, nil, tmpDir)
+								of2, _, _ := xaoOptimizeProgramGuarded(alTail(pmid), laws, 4, 250, nil, tmpDir)
+								of3, _, _ := xaoOptimizeProgramGuarded(alTail(pcyc), laws, 4, 250, nil, tmpDir)
 								return (alEqual(of1, []any{
 										[]any{alSym("import"), alSym("r5extmod")},
 										[]any{
@@ -2346,7 +2370,7 @@ func xaoStTestR5R4Soundness(laws any, tmpDir any) any {
 	pc1 := xaoParseProgram(c1)
 	r45Ok := func() any {
 		if alTruthy(alHead(pc1)) {
-			of, _sv, _cr := xaoOptimizeProgramGuarded(alTail(pc1), laws, 4, 250, nil, tmpDir)
+			of, _, _ := xaoOptimizeProgramGuarded(alTail(pc1), laws, 4, 250, nil, tmpDir)
 			out := xaoFormatOut(of)
 			re := xaoParseProgram(out)
 			return alAnd(
@@ -2499,7 +2523,7 @@ func xaoStW2cTypeDecls(laws any, tmpDir any) any {
 		func() any {
 			return alAnd(
 				func() any {
-					of, _sv, _cr := xaoOptimizeProgramGuarded(alTail(pt), laws, 4, 250, nil, tmpDir)
+					of, _, _ := xaoOptimizeProgramGuarded(alTail(pt), laws, 4, 250, nil, tmpDir)
 					return alEqual(of, typeExp)
 				}(),
 				func() any {
@@ -2579,7 +2603,7 @@ func xaoStW2cGenHeaders(laws any, tmpDir any) any {
 		alHead(pg),
 		func() any {
 			return func() any {
-				of, _sv, _cr := xaoOptimizeProgramGuarded(alTail(pg), laws, 4, 250, nil, tmpDir)
+				of, _, _ := xaoOptimizeProgramGuarded(alTail(pg), laws, 4, 250, nil, tmpDir)
 				return alEqual(of, genExp)
 			}()
 		},
@@ -2615,7 +2639,7 @@ func xaoStW2cGenHeaders(laws any, tmpDir any) any {
 		alHead(genMacP),
 		func() any {
 			return func() any {
-				of, _sv, _cr := xaoOptimizeProgramGuarded(alTail(genMacP), laws, 4, 250, nil, tmpDir)
+				of, _, _ := xaoOptimizeProgramGuarded(alTail(genMacP), laws, 4, 250, nil, tmpDir)
 				return alEqual(of, []any{
 					[]any{alSym("defmacro"), alSym("mym"), []any{alSym("x")}, alSym("x")},
 					[]any{
@@ -2635,7 +2659,7 @@ func xaoStW2cGenHeaders(laws any, tmpDir any) any {
 		alHead(genCertP),
 		func() any {
 			return func() any {
-				of, _sv, cr := xaoOptimizeProgramCertEx(alTail(genCertP), laws, 4, 250, true)
+				of, _, cr := xaoOptimizeProgramCertEx(alTail(genCertP), laws, 4, 250, true)
 				return alAnd(
 					alEqual(of, []any{
 						[]any{
@@ -2659,7 +2683,7 @@ func xaoStW2cGenHeaders(laws any, tmpDir any) any {
 		alHead(genBadP),
 		func() any {
 			return func() any {
-				of, _sv, _cr := xaoOptimizeProgramGuarded(alTail(genBadP), laws, 4, 250, nil, tmpDir)
+				of, _, _ := xaoOptimizeProgramGuarded(alTail(genBadP), laws, 4, 250, nil, tmpDir)
 				return alEqual(of, []any{
 					[]any{alSym("def"), []any{alSym("bad")}, []any{alSym("x")}, []any{alSym("+"), alSym("x"), 0}},
 					[]any{
@@ -3327,7 +3351,7 @@ func xaoStW2cStdlibHelpers(laws any, tmpDir any) any {
 		alHead(m1AddP),
 		func() any {
 			return func() any {
-				of, sv, _cr := xaoOptimizeProgramGuarded(alTail(m1AddP), dropLaws, 4, 250, nil, tmpDir)
+				of, sv, _ := xaoOptimizeProgramGuarded(alTail(m1AddP), dropLaws, 4, 250, nil, tmpDir)
 				return (alEqual(of, []any{
 						[]any{
 							alSym("def"),
@@ -3418,7 +3442,7 @@ func xaoStTestR16ImportCache(tmpDir string) bool {
 	)
 	pp := xaoParseProgram("(import bmod) (import cmod) (import dmod :as d2) (def f ((x i64)) -> i64 (fx+ x 0))")
 	forms := func() any { if alTruthy(alHead(pp)) { return alTail(pp) }; return nil }()
-	m, unres, _me, _et, _es, vis, _mt, pc := xaoMgImportLoopT(
+	m, unres, _, _, _, vis, _, pc := xaoMgImportLoopT(
 	xaoMgImports(forms, nil),
 	forms,
 	[]any{root},
@@ -3711,7 +3735,7 @@ func xaoStN07AsOnly(laws any, tmpDir any, relRoot any, emptyDir any, bodySrc any
 												func() any {
 													return alAnd(
 														func() any {
-															ofr, svr, _crr := xaoOptimizeProgramGuardedEx(alTail(pAsRes), laws, 4, 250, nil, relRoot, nil)
+															ofr, svr, _ := xaoOptimizeProgramGuardedEx(alTail(pAsRes), laws, 4, 250, nil, relRoot, nil)
 															return (alEqual(ofr, []any{
 																	[]any{alSym("import"), alSym("sub.evil"), alSym(":as"), alSym("e")},
 																	[]any{
@@ -3730,7 +3754,7 @@ func xaoStN07AsOnly(laws any, tmpDir any, relRoot any, emptyDir any, bodySrc any
 														func() any {
 															return alAnd(
 																func() any {
-																	ofs, svs, _crs := xaoOptimizeProgramGuardedEx(alTail(pAsSneak), laws, 4, 250, nil, relRoot, nil)
+																	ofs, svs, _ := xaoOptimizeProgramGuardedEx(alTail(pAsSneak), laws, 4, 250, nil, relRoot, nil)
 																	return (alEqual(ofs, []any{
 																			[]any{alSym("import"), alSym("sub.sneaky"), alSym(":as"), alSym("s")},
 																			[]any{alSym("def"), alSym("g"), nil, alSym("->"), alSym("i64"), []any{alSym("fx+"), 10, 3}},
@@ -3748,7 +3772,7 @@ func xaoStN07AsOnly(laws any, tmpDir any, relRoot any, emptyDir any, bodySrc any
 																func() any {
 																	return alAnd(
 																		func() any {
-																			ofo, svo, _cro := xaoOptimizeProgramGuardedEx(alTail(pOnlyPlus), laws, 4, 250, nil, relRoot, nil)
+																			ofo, svo, _ := xaoOptimizeProgramGuardedEx(alTail(pOnlyPlus), laws, 4, 250, nil, relRoot, nil)
 																			return (alEqual(ofo, []any{
 																					[]any{alSym("import"), alSym("sub.evil"), alSym(":only"), []any{alSym("fx+")}},
 																					[]any{
@@ -3774,7 +3798,7 @@ func xaoStN07AsOnly(laws any, tmpDir any, relRoot any, emptyDir any, bodySrc any
 																		}(),
 																		func() any {
 																			return func() any {
-																				ofe, sve, _cre := xaoOptimizeProgramGuardedEx(alTail(pOnlyEmpty), laws, 4, 250, nil, relRoot, nil)
+																				ofe, sve, _ := xaoOptimizeProgramGuardedEx(alTail(pOnlyEmpty), laws, 4, 250, nil, relRoot, nil)
 																				return (alEqual(ofe, []any{
 																						[]any{alSym("import"), alSym("sub.evil"), alSym(":only"), nil},
 																						[]any{
@@ -4949,7 +4973,7 @@ func xaoStT7EffectHeaders(laws any, tmpDir any, tpA any, epE any) any {
 						func() any {
 							return alAnd(
 								func() any {
-									of, _sv, cr := xaoOptimizeProgramCertEx(alTail(effCertP), laws, 4, 250, true)
+									of, _, cr := xaoOptimizeProgramCertEx(alTail(effCertP), laws, 4, 250, true)
 									return alAnd(
 										alEqual(of, []any{
 											[]any{
@@ -5171,7 +5195,7 @@ func xaoStT7AuditRegressions(laws any, tmpDir any, epE any) any {
 															alHead(pEmp),
 															func() any {
 																return func() any {
-																	of, _sv, _cr := xaoOptimizeProgramGuarded(alTail(pEmp), laws, 4, 250, nil, tmpDir)
+																	of, _, _ := xaoOptimizeProgramGuarded(alTail(pEmp), laws, 4, 250, nil, tmpDir)
 																	return alEqual(of, alTail(pEmp))
 																}()
 															},
@@ -5382,7 +5406,7 @@ func xaoStCheckGuarded(name any, src any, expectedForms any, rcnt int64, dir any
 	if (alHead(pres) == nil) {
 		return xaoStReport(name, nil, alTail(pres))
 	} else {
-		oforms, sv, _cr := xaoOptimizeProgramGuarded(alTail(pres), laws, 4, 250, nil, dir)
+		oforms, sv, _ := xaoOptimizeProgramGuarded(alTail(pres), laws, 4, 250, nil, dir)
 		return xaoStReport(
 			name,
 			(alEqual(oforms, expectedForms) && (alAt(sv, 1) == rcnt) && (alAt(sv, 2) == rcnt)),
@@ -5399,7 +5423,7 @@ func xaoStKeptGuarded(name any, src any, dir any, laws any) any {
 	if (alHead(pres) == nil) {
 		return xaoStReport(name, nil, alTail(pres))
 	} else {
-		of1, sv1, _c1 := xaoOptimizeProgramGuarded(alTail(pres), laws, 4, 250, nil, dir)
+		of1, sv1, _ := xaoOptimizeProgramGuarded(alTail(pres), laws, 4, 250, nil, dir)
 		of2, sv2, cr2 := xaoOptimizeProgramGuarded(alTail(pres), laws, 4, 250, true, dir)
 		return xaoStReport(
 			name,
@@ -5597,7 +5621,7 @@ func xaoStTestMacroGuard2(laws any, tmpDir any) any {
 		alHead(o4P),
 		func() any {
 			return func() any {
-				_of, sv, cr := xaoOptimizeProgramGuarded(alTail(o4P), laws, 4, 250, true, tmpDir)
+				_, sv, cr := xaoOptimizeProgramGuarded(alTail(o4P), laws, 4, 250, true, tmpDir)
 				lean := xaoEmitLeanProofText(cr, laws)
 				return ((alAt(sv, 0) == 2) &&
 					(alAt(sv, 1) == 0) &&
@@ -5612,7 +5636,7 @@ func xaoStTestMacroGuard2(laws any, tmpDir any) any {
 		alHead(o4LibP),
 		func() any {
 			return func() any {
-				of, sv, _cr := xaoOptimizeProgramGuardedEx(alTail(o4LibP), laws, 4, 250, nil, tmpDir, []any{libd})
+				of, sv, _ := xaoOptimizeProgramGuardedEx(alTail(o4LibP), laws, 4, 250, nil, tmpDir, []any{libd})
 				return (alEqual(of, []any{
 						[]any{alSym("import"), alSym("o4ext")},
 						[]any{
@@ -5821,7 +5845,7 @@ func xaoStTestMacroGuard2(laws any, tmpDir any) any {
 						alHead(o9Miss),
 						func() any {
 							return func() any {
-								of, _sv, _cr := xaoOptimizeProgramGuardedRes(
+								of, _, _ := xaoOptimizeProgramGuardedRes(
 								alAt(alTail(o9Miss), 0),
 								laws,
 								4,
@@ -5898,7 +5922,7 @@ func xaoStTestRedteamFixes(laws any, tmpDir any) any {
 				alHead(csP),
 				func() any {
 					return func() any {
-						of, sv, _cr := xaoOptimizeProgramGuarded(alTail(csP), claws, 4, 250, nil, tmpDir)
+						of, sv, _ := xaoOptimizeProgramGuarded(alTail(csP), claws, 4, 250, nil, tmpDir)
 						return (alEqual(of, []any{
 								[]any{
 									alSym("def"),
@@ -6130,7 +6154,7 @@ func xaoStTestR2Fixes(laws any, tmpDir any) any {
 				(alLen(alTail(parP)) >= 8),
 				func() any {
 					return func() any {
-						of, sv, _cr := xaoOptimizeProgramGuarded(alTail(parP), laws, 4, 250, nil, tmpDir)
+						of, sv, _ := xaoOptimizeProgramGuarded(alTail(parP), laws, 4, 250, nil, tmpDir)
 						return (alEqual(of, parExp) && (alAt(sv, 1) == 6) && (alAt(sv, 2) == 6))
 					}()
 				},
@@ -6149,7 +6173,7 @@ func xaoStTestR2Fixes(laws any, tmpDir any) any {
 	}
 	mmMacros := alPut(map[any]any{}, alSym("m"), true)
 	mmOk := func() any {
-		pforms, _n := xaoMgProtectLoop(mmForms, mmMacros, nil, 0)
+		pforms, _ := xaoMgProtectLoop(mmForms, mmMacros, nil, 0)
 		return alAnd(
 			alHead(xaoMgRestoreLoop(mmForms, pforms, mmMacros, nil)),
 			func() any {

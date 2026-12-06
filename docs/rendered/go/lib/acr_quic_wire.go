@@ -117,7 +117,6 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -127,10 +126,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 
@@ -1087,12 +1088,12 @@ func putPieces(ck ChunkTree, ps []struct{ Head int64; Tail string }) ChunkTree {
 func absorb(ck ChunkTree, end int64, tail string) struct{ Head ChunkTree; Tail string } {
 	m := ckMin(ck)
 	if (m == nil) {
-		return alCons(ck, tail)
+		return struct{ Head ChunkTree; Tail string }{Head: ck, Tail: tail}
 	} else {
 		k := alHead(m)
 		x := alTail(m)
 		if (k >= end) {
-			return alCons(ck, tail)
+			return struct{ Head ChunkTree; Tail string }{Head: ck, Tail: tail}
 		} else {
 			return absorb(
 				ckDropMin(ck),
@@ -1194,7 +1195,7 @@ func tpGet(m map[int64]string, id int64, dflt int64) int64 {
 	if (!(alHas(m, id))) {
 		return dflt
 	} else {
-		raw := alGet(m, id)
+		raw := m[id]
 		r := vlqDecode(raw, 0)
 		if ((!(r == nil)) && (alTail(r) == alLen(raw))) {
 			return alHead(r)
@@ -1211,7 +1212,7 @@ func tpStreamCount(m map[int64]string, id int64, dflt int64) int64 {
 	if (!(alHas(m, id))) {
 		return dflt
 	} else {
-		raw := alGet(m, id)
+		raw := m[id]
 		r := streamCountAt(raw, 0, alLen(raw))
 		if ((!(r == nil)) && (alTail(r) == alLen(raw))) {
 			return imin(alHead(r), maxStreamCount())
@@ -1236,9 +1237,9 @@ func peerTpFlow(m map[int64]string, fl QFlow, client bool, dcid string, odcid st
 	ade := tpGet(m, 10, 3)
 	mad := tpGet(m, 11, 25)
 	acl := tpGet(m, 14, 2)
-	migBad := (alHas(m, 12) && (!(alLen(alGet(m, 12)) == 0)))
-	cidOk := (alHas(m, 15) && alEqual(alGet(m, 15), dcid))
-	odcidOk := ((!alTruthy(client)) || (alHas(m, 0) && alEqual(alGet(m, 0), odcid)))
+	migBad := (alHas(m, 12) && (!(alLen(m[12]) == 0)))
+	cidOk := (alHas(m, 15) && alEqual(m[15], dcid))
+	odcidOk := ((!alTruthy(client)) || (alHas(m, 0) && alEqual(m[0], odcid)))
 	roleOk := func() any { if alTruthy(client) { return (!(alHas(m, 16))) }; return (!(alHas(m, 0) || alHas(m, 2) || alHas(m, 13) || alHas(m, 16))) }()
 	bad := alOr(
 		migBad,
@@ -1300,7 +1301,7 @@ func hsSecrets(shared string, th string) []string {
 // TLS 1.3 application secrets (c-ap . s-ap) from the handshake secret and full transcript hash.
 func apSecrets(hs string, th string) struct{ Head string; Tail string } {
 	master := tls.hkdfExtract(tls.deriveSecret(hs, "derived", ""), zeros(32))
-	return alCons(tls.hkdfExpandLabel(master, "c ap traffic", th, 32), tls.hkdfExpandLabel(master, "s ap traffic", th, 32))
+	return struct{ Head string; Tail string }{Head: tls.hkdfExpandLabel(master, "c ap traffic", th, 32), Tail: tls.hkdfExpandLabel(master, "s ap traffic", th, 32)}
 }
 
 // Finished verify_data: HMAC of the transcript hash under the finished key of base.
@@ -1628,11 +1629,11 @@ func rangesDescending(rs []struct{ Head int64; Tail int64 }) bool {
 // ranges-descending step: prev is the range before rs.
 // local
 func rangesDescLoop(rs []struct{ Head int64; Tail int64 }, prev struct{ Head int64; Tail int64 }) bool {
-	if (alTail(prev) > alHead(prev)) {
+	if (prev.Tail > prev.Head) {
 		return nil
 	} else if (rs == nil) {
 		return true
-	} else if (alHead(alHead(rs)) >= alTail(prev)) {
+	} else if (alHead(alHead(rs)) >= prev.Tail) {
 		return nil
 	} else {
 		return rangesDescLoop(alTail(rs), alHead(rs))
@@ -1858,7 +1859,7 @@ func pnDecode(largest int64, truncated int64, nbits int64) int64 {
 func pnWindowAdd(rs []struct{ Head int64; Tail int64 }, floor int64, pn int64) struct{ Head []struct{ Head int64; Tail int64 }; Tail int64 } {
 	all := rangesAddLoop(rs, pn, nil)
 	gone := dropRanges(all, 32)
-	return alCons(takeRanges(all, 32, nil), func() any { if (gone == nil) { return floor }; return imax(floor, alWrap((alHead(alHead(gone)) + 1))) }())
+	return struct{ Head []struct{ Head int64; Tail int64 }; Tail int64 }{Head: takeRanges(all, 32, nil), Tail: func() any { if (gone == nil) { return floor }; return imax(floor, alWrap((alHead(alHead(gone)) + 1))) }()}
 }
 
 // True when pn was already received or lies below the replay floor.
@@ -1945,7 +1946,7 @@ func parseHdrRaw(s string, shortDcidLen int64) *HdrRaw {
 func mapKeysFor[V any](m map[string]V, ks []string, target V, acc []string) []string {
 	if (ks == nil) {
 		return acc
-	} else if alEqual(alGet(m, alHead(ks)), target) {
+	} else if alEqual(m[alHead(ks)], target) {
 		return mapKeysFor(m, alTail(ks), target, alCons(alHead(ks), acc))
 	} else {
 		return mapKeysFor(m, alTail(ks), target, acc)
@@ -2084,7 +2085,7 @@ func streamTotalsMap(m map[int64]QStream, ks []int64, b int64, n int64, off int6
 	if (ks == nil) {
 		return []any{b, n, off}
 	} else {
-		st := alGet(m, alHead(ks))
+		st := m[alHead(ks)]
 		ch := qstreamRxChunks(st)
 		return streamTotalsMap(
 			m,
@@ -2233,10 +2234,10 @@ func flowCreditStreams(fl QFlow, w int64, uni bool) struct{ Head QFlow; Tail int
 	lim := func() any { if alTruthy(uni) { return qflowOurMaxUni(fl) }; return qflowOurMaxBidi(fl) }()
 	fl1 := func() any { if alTruthy(uni) { return qflowWithPeerUniClosed(fl, closed) }; return qflowWithPeerBidiClosed(fl, closed) }()
 	if (alWrap((lim - closed)) >= imax(1, alWrap(alDiv(w, 2)))) {
-		return alCons(fl1, 0)
+		return struct{ Head QFlow; Tail int64 }{Head: fl1, Tail: 0}
 	} else {
 		nl := alWrap((closed + w))
-		return alCons(func() any { if alTruthy(uni) { return qflowWithOurMaxUni(fl1, nl) }; return qflowWithOurMaxBidi(fl1, nl) }(), nl)
+		return struct{ Head QFlow; Tail int64 }{Head: func() any { if alTruthy(uni) { return qflowWithOurMaxUni(fl1, nl) }; return qflowWithOurMaxBidi(fl1, nl) }(), Tail: nl}
 	}
 }
 

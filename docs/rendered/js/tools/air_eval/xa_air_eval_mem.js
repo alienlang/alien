@@ -192,7 +192,7 @@ function xaireWordAsVal(w) {
 function xaireReadByte(mem, addr) {
   const off = al_mod(addr, 8n);
   const waddr = (addr - off);
-  const u = xaireWordAsU64(mem.get(waddr));
+  const u = xaireWordAsU64((mem.get(waddr) ?? null));
   return al_mod(al_div(u, xairePow2((off * 8n))), 256n);
 }
 
@@ -201,7 +201,7 @@ function xaireReadByte(mem, addr) {
 function xaireWriteByte(mem, addr, b) {
   const off = al_mod(addr, 8n);
   const waddr = (addr - off);
-  const u = xaireWordAsU64(mem.get(waddr));
+  const u = xaireWordAsU64((mem.get(waddr) ?? null));
   const sh = xairePow2((off * 8n));
   const oldb = al_mod(al_div(u, sh), 256n);
   const nu = ((u - (oldb * sh)) + (al_mod(b, 256n) * sh));
@@ -233,20 +233,20 @@ function xaireWriteBytesLeLoop(mem, addr, u, i, n) {
 /** @param {XaaeMemMap} mem @param {unknown} addr @param {unknown} ty */
 function xaireMemLoad(mem, addr, ty) {
   if ((al_equal(ty, "val") && (al_mod(addr, 8n) === 0n))) {
-    return xaireWordAsVal(mem.get(addr));
+    return xaireWordAsVal((mem.get(addr) ?? null));
   } else if (al_equal(ty, "val")) {
     return xaireWord64ToVal(xaireReadBytesLeLoop(mem, addr, 0n, 8n, 0n));
   } else if (al_equal(ty, "ptr")) {
     const u = (
       (al_mod(addr, 8n) === 0n)
-        ? xaireWordAsU64(mem.get(addr))
+        ? xaireWordAsU64((mem.get(addr) ?? null))
         : xaireReadBytesLeLoop(mem, addr, 0n, 8n, 0n)
     );
     return xaireMkPtr(u);
   } else if (al_equal(ty, "f64")) {
     const u = (
       (al_mod(addr, 8n) === 0n)
-        ? xaireWordAsU64(mem.get(addr))
+        ? xaireWordAsU64((mem.get(addr) ?? null))
         : xaireReadBytesLeLoop(mem, addr, 0n, 8n, 0n)
     );
     return xaireMkF64(xaireBitsToF64(u));
@@ -259,7 +259,7 @@ function xaireMemLoad(mem, addr, ty) {
   } else if (al_equal(ty, "i64")) {
     const u = (
       (al_mod(addr, 8n) === 0n)
-        ? xaireWordAsU64(mem.get(addr))
+        ? xaireWordAsU64((mem.get(addr) ?? null))
         : xaireReadBytesLeLoop(mem, addr, 0n, 8n, 0n)
     );
     return xaireMkI64(u);
@@ -346,7 +346,7 @@ function xaireMemStoreSafe(mem, addr, ty, v, op) {
 /** @param {unknown} addr @param {XaaeGenSet} deadGens @param {XaaeIntMap} allocGens */
 function xaireCheckAddrLive(addr, deadGens, allocGens) {
   const aligned = (addr - al_mod(addr, 8n));
-  const agen = allocGens.get(aligned);
+  const agen = (allocGens.get(aligned) ?? null);
   if ((numberp(agen) && deadGens.has(agen))) {
     return [null, [sym("trap"), "arena-use-after-free", ("access to dead arena address 0x" + xaireToHex(addr))]];
   } else {
@@ -376,7 +376,7 @@ function xaireMemcpyWordsLoop(mem, dst, src, i, n) {
   if ((i >= n)) {
     return mem;
   } else {
-    const w = mem.get((src + i));
+    const w = (mem.get((src + i)) ?? null);
     const nm = ((w === null) ? mapDel(mem, (dst + i)) : mapPut(mem, (dst + i), w));
     return xaireMemcpyWordsLoop(nm, dst, src, (i + 8n), n);
   }
@@ -398,7 +398,7 @@ function xaireMemcpyWordsRevLoop(mem, dst, src, i) {
   if ((i < 0n)) {
     return mem;
   } else {
-    const w = mem.get((src + i));
+    const w = (mem.get((src + i)) ?? null);
     const nm = ((w === null) ? mapDel(mem, (dst + i)) : mapPut(mem, (dst + i), w));
     return xaireMemcpyWordsRevLoop(nm, dst, src, (i - 8n));
   }
@@ -2646,7 +2646,7 @@ function xaireCheckParamsFacts(params, env, deadGens, mem, ctx) {
     if ((facts === null)) {
       return xaireCheckParamsFacts(tail(params), env, deadGens, mem, ctx);
     } else {
-      const [ok, err] = xaireCheckFactsList(env.get(nm), facts, env, deadGens, mem, (ctx + " param " + nm));
+      const [ok, err] = xaireCheckFactsList((env.get(nm) ?? null), facts, env, deadGens, mem, (ctx + " param " + nm));
       if ((ok === null)) {
         return [null, err];
       } else {
@@ -2709,7 +2709,7 @@ function xaireBindDstsLoop(dsts, vals, env, facts, chkFacts, deadGens, mem, ctx)
 /** @param {XaaeState} st @param {XaaeAnyList} fn @param {string} bname @param {XaaeAnyList} edgeArgOps */
 function xaireJumpToBlk(st, fn, bname, edgeArgOps) {
   const blkMap = nth(4n, fn);
-  const tblk = blkMap.get(bname);
+  const tblk = (blkMap.get(bname) ?? null);
   if ((tblk === null)) {
     return [null, [sym("trap"), "user", ("unknown block: " + bname)]];
   } else {
@@ -2894,7 +2894,7 @@ function xaireCheckStrRange(sOp, iOp, jOp, dgen, opname) {
 /** Extracts total allocation byte size from the upper bits of an AIR-L heap object's header word. */
 /** @param {unknown} addr @param {XaaeMemMap} mem */
 function xaireHrefTotb(addr, mem) {
-  const w = mem.get(addr);
+  const w = (mem.get(addr) ?? null);
   if (al_truthy(xaireTagHeadP(w, sym("wraw")))) {
     return al_div(nth(1n, w), 256n);
   } else if (numberp(w)) {

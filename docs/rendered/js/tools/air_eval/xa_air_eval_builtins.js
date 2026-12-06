@@ -326,7 +326,7 @@ function xaireExecCallClo(calleeFn, argVals, cloV, dsts, isTail, st) {
     const fparams = nth(2n, calleeFn);
     const bmap = nth(4n, calleeFn);
     const entryName = nth(5n, calleeFn);
-    const eblk = bmap.get(entryName);
+    const eblk = (bmap.get(entryName) ?? null);
     const [ok, env1] = xaireBindParamsLoop(
   fparams,
   argVals,
@@ -1024,11 +1024,11 @@ function xaireSaveResultCount(env, kind, name, count) {
 /** Looks up a recorded dynamic multi-value result count from an environment's symbol-keyed table. */
 /** @param {XaaeEnvMap} env @param {string} kind @param {string} name */
 function xaireReadResultCount(env, kind, name) {
-  const counts = env.get(kind);
+  const counts = (env.get(kind) ?? null);
   if ((counts === null)) {
     return null;
   } else {
-    return counts.get(name);
+    return (counts.get(name) ?? null);
   }
 }
 
@@ -1087,7 +1087,7 @@ function xaireInstsHasCloSelfP(insts, i, n) {
 /** Checks whether a parsed AIR function's entry block accesses its closure via `l.clo.self`. */
 /** @param {XaaeAnyList} fn @returns {boolean} */
 function xaireFnUsesCloSelfP(fn) {
-  const eblk = (nth(4n, fn)).get(nth(5n, fn));
+  const eblk = ((nth(4n, fn)).get(nth(5n, fn)) ?? null);
   if ((eblk === null)) {
     return null;
   } else {
@@ -1412,7 +1412,7 @@ function xaireExecWriteStdout(vals, dsts, isTail, st) {
       return [null, [sym("trap"), "type", "rt_b_write_stdout expects string"]];
     } else {
       const tc = xaireStTc(st);
-      const cap = tc.get(-3n);
+      const cap = (tc.get(-3n) ?? null);
       const st1 = (
         (pairp(cap) && al_eq(head(cap), sym("capture")))
           ? xaireStWithTc(st, mapPut(tc, -3n, cons(sym("capture"), cons(dv, tail(cap)))))
@@ -1611,7 +1611,7 @@ function xaireExecCloCall(cloV, callArgs, dsts, isTail, st) {
     const cname = nth(1n, dc);
     const caps = nth(2n, dc);
     const isBclo = (pairp(tail(tail(tail(dc)))) && al_eq(nth(3n, dc), sym("builtin")));
-    const callee = (al_truthy(isBclo) ? null : xaireStFmap(st).get(cname));
+    const callee = (al_truthy(isBclo) ? null : (xaireStFmap(st).get(cname) ?? null));
     if ((!(callee === null))) {
       const nparams = xaireListLen(nth(2n, callee));
       const ncaps = xaireListLen(caps);
@@ -2952,7 +2952,7 @@ function xaireExecHCalls(inst, st) {
           return [null, [sym("trap"), "arity", (op + " expects callee")]];
         } else {
           const cname = nth(1n, nth(0n, args));
-          const callee = fmap.get(cname);
+          const callee = (fmap.get(cname) ?? null);
           if ((callee === null)) {
             return [null, [sym("trap"), "user", ("unknown function: " + cname)]];
           } else {
@@ -2997,7 +2997,7 @@ function xaireExecHCalls(inst, st) {
           return [null, [sym("trap"), "arity", "call.rt expects runtime fn"]];
         } else {
           const rname = nth(1n, nth(0n, args));
-          const cfn = fmap.get(nth(1n, nth(0n, args)));
+          const cfn = (fmap.get(nth(1n, nth(0n, args))) ?? null);
           const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
           if ((ok === null)) {
             return [null, vals];
@@ -3053,7 +3053,7 @@ function xaireExecHCalls(inst, st) {
           const a0 = nth(0n, args);
           if ((al_eq(head(a0), sym("imm-sym")) || al_eq(head(a0), sym("imm-str")))) {
             const cname = nth(1n, a0);
-            const callee = fmap.get(cname);
+            const callee = (fmap.get(cname) ?? null);
             if ((callee === null)) {
               return [null, [sym("trap"), "user", ("h.mv.call unknown fn: " + cname)]];
             } else {
@@ -3741,12 +3741,12 @@ function xaireExecLRt(inst, st) {
       case sym("l.hl.get"):
       {
         const tc = xaireStTc(st);
-        const hl0 = tc.get(-1n);
+        const hl0 = (tc.get(-1n) ?? null);
         const hl = (
           numberp(hl0)
             ? hl0
             : (() => {
-              const ne = tc.get(24n);
+              const ne = (tc.get(24n) ?? null);
               if (numberp(ne)) {
                 return ne;
               } else {
@@ -4335,7 +4335,7 @@ function xaireTermTailcallRt(term, st) {
           return [null, [sym("trap"), "user", "tailcall.rt illegal inside active catch or arena region"]];
         } else {
           const rname = nth(1n, nth(0n, args));
-          const cfn = fmap.get(nth(1n, nth(0n, args)));
+          const cfn = (fmap.get(nth(1n, nth(0n, args))) ?? null);
           const st1 = xairePushTailRg(rg, st);
           const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
           if ((ok === null)) {
@@ -4423,7 +4423,7 @@ function xaireTermCatchRet(term, st) {
             const nhp = nth(1n, nev);
             const nagen = nth(2n, nev);
             const nasize = nth(3n, nev);
-            const hblk = (nth(4n, targetFn)).get(hname);
+            const hblk = ((nth(4n, targetFn)).get(hname) ?? null);
             if ((hblk === null)) {
               return [null, [sym("trap"), "user", ("catch handler block not found: " + hname)]];
             } else {
@@ -4551,7 +4551,7 @@ function xaireExecTerm(term, st) {
           return [null, [sym("trap"), "arity", (op + " expects callee")]];
         } else {
           const cname = nth(1n, nth(0n, args));
-          const callee = fmap.get(cname);
+          const callee = (fmap.get(cname) ?? null);
           const rg = xaireTermRetguard(nth(3n, term));
           if ((callee === null)) {
             return [null, [sym("trap"), "user", ("tailcall unknown fn: " + cname)]];
@@ -5259,7 +5259,7 @@ function xaireStepFastTerm(fn, blk, pc, env, fuel, cyc, st) {
             return xaireStepSlowTerm(term, fn, blk, pc, env, fuel, cyc, st);
           } else {
             const bref = (al_truthy(xaireB1TrueP(cnd)) ? head(tail(targs)) : head(tail(tail(targs))));
-            const tblk = (nth(4n, fn)).get(head(tail(bref)));
+            const tblk = ((nth(4n, fn)).get(head(tail(bref))) ?? null);
             if ((tblk === null)) {
               return xaireStepSlowTerm(term, fn, blk, pc, env, fuel, cyc, st);
             } else {
@@ -5283,7 +5283,7 @@ function xaireStepFastTerm(fn, blk, pc, env, fuel, cyc, st) {
           al_eq(head(head(targs)), sym("blk-ref")) &&
           (al_map_get_or(env, sym("xaire-join-results"), null) === null))) {
           const bref = head(targs);
-          const tblk = (nth(4n, fn)).get(head(tail(bref)));
+          const tblk = ((nth(4n, fn)).get(head(tail(bref))) ?? null);
           if ((tblk === null)) {
             return xaireStepSlowTerm(term, fn, blk, pc, env, fuel, cyc, st);
           } else {
@@ -5307,11 +5307,11 @@ function xaireStepFastTerm(fn, blk, pc, env, fuel, cyc, st) {
           (xaireStAstk(st) === null) &&
           pairp(targs) &&
           (!(head(tail(head(targs))) === null)))) {
-          const callee = xaireStFmap(st).get(head(tail(head(targs))));
+          const callee = (xaireStFmap(st).get(head(tail(head(targs)))) ?? null);
           if ((callee === null)) {
             return xaireStepSlowTerm(term, fn, blk, pc, env, fuel, cyc, st);
           } else {
-            const eblk = (nth(4n, callee)).get(nth(5n, callee));
+            const eblk = ((nth(4n, callee)).get(nth(5n, callee)) ?? null);
             if ((!(eblk === null))) {
               const [ok, env2] = xaireBindCallFast(nth(2n, callee), nth(2n, eblk), tail(targs), env, xaireStData(st), nth(6n, fn));
               if ((ok === null)) {
@@ -5419,7 +5419,7 @@ function xaireMaterializeRawDataLoop(keys, mdata, mem, dptr) {
     return [mdata, mem];
   } else {
     const k = head(keys);
-    const v = mdata.get(k);
+    const v = (mdata.get(k) ?? null);
     if (al_truthy(xaireTagHeadP(v, sym("xaire-raw-bytes")))) {
       const [nmem, nbytes] = xaireWriteRawBytesLoop(mem, dptr, nth(1n, v), 0n);
       const step = ((nbytes <= 0n) ? 8n : (al_div((nbytes + 7n), 8n) * 8n));
@@ -5434,7 +5434,7 @@ function xaireMaterializeRawDataLoop(keys, mdata, mem, dptr) {
 /** Extracts the concatenated stdout string recorded in TC slot -3 when running with I/O capture enabled. */
 /** @param {XaaeMemMap} tc @returns {string} */
 function xaireTcCapturedStdout(tc) {
-  const cap = tc.get(-3n);
+  const cap = (tc.get(-3n) ?? null);
   if ((pairp(cap) && al_eq(head(cap), sym("capture")))) {
     return bytesConcat(reverse(tail(cap)));
   } else {
@@ -5452,7 +5452,7 @@ function xaireEvalModuleOpts(mod, fnNameOpt, cliArgs, fuel, checkFacts, captureI
   const fmap = nth(3n, mod);
   const forder = nth(4n, mod);
   const fname = ((!(fnNameOpt === null)) ? fnNameOpt : (fmap.has("xa_main") ? "xa_main" : (fmap.has("main") ? "main" : al_list_head_or(forder, "xa_main"))));
-  const entryFn = fmap.get(fname);
+  const entryFn = (fmap.get(fname) ?? null);
   if ((entryFn === null)) {
     return [[sym("trap"), "user", ("function not found: " + fname)], ""];
   } else {
@@ -5460,7 +5460,7 @@ function xaireEvalModuleOpts(mod, fnNameOpt, cliArgs, fuel, checkFacts, captureI
     const fparams = nth(2n, entryFn);
     const cargs = xaireCoerceCliArgs(cliArgs, fparams, null);
     const bmap = nth(4n, entryFn);
-    const eblk = bmap.get(nth(5n, entryFn));
+    const eblk = (bmap.get(nth(5n, entryFn)) ?? null);
     const tc0 = xaireTcInit();
     const tc = (al_truthy(captureIo) ? mapPut(tc0, -3n, cons(sym("capture"), null)) : tc0);
     const [ok, env1] = xaireBindParamsLoop(fparams, cargs, new Map(), checkFacts, new Map(), mem, fname);

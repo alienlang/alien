@@ -1,6 +1,7 @@
 // [Alien pure view (js) | 144 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function cons(a, b) { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -294,58 +295,62 @@ function xarTsExtFwdDecls(mlows, tkey, stbl, kw, acc) {
  * TypeScript interface or a Rust trait, carrying Wave-T11 `:super` supertraits and default methods.
  */
 function xarRenderTraitEnv(f, env, stbl, lang) {
-  const [traw, tyvar] = xarTraitHdr(f);
-  const kw = xarEnvKw(env);
-  const cm = xarEnvCurmod(env);
-  const tkey = xarResolveTraitKeyEnv(traw, env, stbl);
-  const tname = xarTraitPascalIn(traw, env, stbl, kw, lang);
-  const ms = xarTraitMethods(f);
-  const note = xarSanitizeComment(xarTraitNote(tname), true);
-  const sups = xarMapList(
-    xarTraitSuperRaws(f),
-    ((r) => {
-      return xarTraitPascalIn(r, env, stbl, kw, lang);
-    })
-  );
-  const [stblTp0, tv] = xarTraitTpStbl(tyvar, lang, kw, stbl);
-  const stblTp = mapPut(((stblTp0 === null) ? new Map() : stblTp0), "__cur_trait_form", f);
-  const body = xarPjtrMTraitMethods(ms, tyvar, env, stblTp, lang, kw, null);
-  const supApp = ((s) => {
-    if (al_equal(tv, "")) {
-      return s;
-    } else {
-      return (s + (al_equal(lang, "py") ? "[" : "<") + tv + (al_equal(lang, "py") ? "]" : ">"));
-    }
-  });
-  const dcomp = xarTraitDefaultsCompanion(f, tname, env, stbl, lang, kw);
-  if (al_equal(lang, "py")) {
-    return ("# " + note + "\n" + "class " + tname + (al_equal(tv, "") ? "" : ("[" + tv + "]")) + "(" + ((sups === null) ? "" : (stringJoin(xarMapList(sups, supApp), ", ") + ", ")) + "Protocol):\n" + ((al_len(body) === 0n) ? "    pass\n" : body) + "\n");
-  } else if (al_equal(lang, "js")) {
-    return ("/**\n * " + note + "\n" + (al_equal(tv, "") ? "" : (" * @template " + tv + "\n")) + " * @typedef {Object} " + tname + "\n" + bytesConcat(
-      xarMapList(
-        sups,
-        ((s) => {
-          return (" * @see " + s + " supertrait: every " + tname + " impl also implements " + supApp(s) + "\n");
-        })
-      )
-    ) + body + " */\n\n" + dcomp);
-  } else if (al_equal(lang, "ts")) {
-    const recs = xarTraitImplRecs(tkey, stbl);
-    const lmod = ((recs === null) ? null : xarImplRecMod(xarListLast(recs)));
-    const extDecls = (
-      ((!(cm === null)) && (!(lmod === null)) && (!(al_equal(lmod, cm))))
-        ? xarTsExtFwdDecls(xarTraitMethodLows(f, xarTraitImpls(tkey, stbl)), tkey, stbl, kw, null)
-        : ""
-    );
-    return ("/** " + note + " */\n" + "export interface " + tname + (al_equal(tv, "") ? "" : ("<" + tv + " = unknown>")) + ((sups === null) ? "" : (" extends " + stringJoin(xarMapList(sups, supApp), ", "))) + " {\n" + body + "}\n\n" + dcomp + ((al_len(extDecls) === 0n) ? "" : (extDecls + "\n")));
+  if (al_truthy(xarT15TraitP(f))) {
+    return xarT15PjtrTrait(f, env, stbl, lang);
   } else {
-    const recs = xarTraitImplRecs(tkey, stbl);
-    const fwd = (
-      ((!(recs === null)) && (!(al_truthy(xarTraitHasImplInModP(cm, recs)))))
-        ? xarRustTraitForwarders(tkey, env, stbl)
-        : ""
+    const [traw, tyvar] = xarTraitHdr(f);
+    const kw = xarEnvKw(env);
+    const cm = xarEnvCurmod(env);
+    const tkey = xarResolveTraitKeyEnv(traw, env, stbl);
+    const tname = xarTraitPascalIn(traw, env, stbl, kw, lang);
+    const ms = xarTraitMethods(f);
+    const note = xarSanitizeComment(xarTraitNote(tname), true);
+    const sups = xarMapList(
+      xarTraitSuperRaws(f),
+      ((r) => {
+        return xarTraitPascalIn(r, env, stbl, kw, lang);
+      })
     );
-    return ("// " + note + "\n" + "pub trait " + tname + ((sups === null) ? "" : (": " + stringJoin(sups, " + "))) + " {\n" + body + "}\n\n" + fwd);
+    const [stblTp0, tv] = xarTraitTpStbl(tyvar, lang, kw, stbl);
+    const stblTp = mapPut(((stblTp0 === null) ? new Map() : stblTp0), "__cur_trait_form", f);
+    const body = xarPjtrMTraitMethods(ms, tyvar, env, stblTp, lang, kw, null);
+    const supApp = ((s) => {
+      if (al_equal(tv, "")) {
+        return s;
+      } else {
+        return (s + (al_equal(lang, "py") ? "[" : "<") + tv + (al_equal(lang, "py") ? "]" : ">"));
+      }
+    });
+    const dcomp = xarTraitDefaultsCompanion(f, tname, env, stbl, lang, kw);
+    if (al_equal(lang, "py")) {
+      return ("# " + note + "\n" + "class " + tname + (al_equal(tv, "") ? "" : ("[" + tv + "]")) + "(" + ((sups === null) ? "" : (stringJoin(xarMapList(sups, supApp), ", ") + ", ")) + "Protocol):\n" + ((al_len(body) === 0n) ? "    pass\n" : body) + "\n");
+    } else if (al_equal(lang, "js")) {
+      return ("/**\n * " + note + "\n" + (al_equal(tv, "") ? "" : (" * @template " + tv + "\n")) + " * @typedef {Object} " + tname + "\n" + bytesConcat(
+        xarMapList(
+          sups,
+          ((s) => {
+            return (" * @see " + s + " supertrait: every " + tname + " impl also implements " + supApp(s) + "\n");
+          })
+        )
+      ) + body + " */\n\n" + dcomp);
+    } else if (al_equal(lang, "ts")) {
+      const recs = xarTraitImplRecs(tkey, stbl);
+      const lmod = ((recs === null) ? null : xarImplRecMod(xarListLast(recs)));
+      const extDecls = (
+        ((!(cm === null)) && (!(lmod === null)) && (!(al_equal(lmod, cm))))
+          ? xarTsExtFwdDecls(xarTraitMethodLows(f, xarTraitImpls(tkey, stbl)), tkey, stbl, kw, null)
+          : ""
+      );
+      return ("/** " + note + " */\n" + "export interface " + tname + (al_equal(tv, "") ? "" : ("<" + tv + " = unknown>")) + ((sups === null) ? "" : (" extends " + stringJoin(xarMapList(sups, supApp), ", "))) + " {\n" + body + "}\n\n" + dcomp + ((al_len(extDecls) === 0n) ? "" : (extDecls + "\n")));
+    } else {
+      const recs = xarTraitImplRecs(tkey, stbl);
+      const fwd = (
+        ((!(recs === null)) && (!(al_truthy(xarTraitHasImplInModP(cm, recs)))))
+          ? xarRustTraitForwarders(tkey, env, stbl)
+          : ""
+      );
+      return ("// " + note + "\n" + "pub trait " + tname + ((sups === null) ? "" : (": " + stringJoin(sups, " + "))) + " {\n" + body + "}\n\n" + fwd);
+    }
   }
 }
 
@@ -360,7 +365,7 @@ function xarImplTyLabelIn(ty, env, stbl) {
 
 /** Default method definition of trait method header `d` in the trait being rendered, or `nil`. */
 function xarTraitDfltOf(d, stbl) {
-  const tf = ((stbl === null) ? null : stbl.get("__cur_trait_form"));
+  const tf = ((stbl === null) ? null : (stbl.get("__cur_trait_form") ?? null));
   if ((tf === null)) {
     return null;
   } else {
@@ -380,7 +385,7 @@ function xarTraitDfltOf(d, stbl) {
  */
 /** @param {string} nm @param {string} ps @param {string} lang @returns {string} */
 function xarTraitDefaultMethodCode(d, dd, nm, ps, rt, env, stbl, lang, kw) {
-  const tf = stbl.get("__cur_trait_form");
+  const tf = (stbl.get("__cur_trait_form") ?? null);
   const params = head(tail(d));
   const args = stringJoin(
     xarMapList(
@@ -482,7 +487,7 @@ function xarImplLabelIn(tkey, tname, ty, env, stbl, kw, lang) {
   const stem = (
     (al_equal(lang, "ts") && (!(tmod === null)) && (!(al_equal(xarEnvCurmod(env), tmod))))
       ? (() => {
-        const hit = ((stbl === null) ? null : stbl.get(("__trait_pascal_" + tkey)));
+        const hit = ((stbl === null) ? null : (stbl.get(("__trait_pascal_" + tkey)) ?? null));
         const pbase = xarFixIdentHead(((hit === null) ? xarPascalLoop(tbase, 0n, al_len(tbase), true, null) : hit), kw);
         return xarFixIdentHead((xarModPascalPfx(tmod, kw) + "__" + pbase), kw);
       })()
@@ -853,7 +858,7 @@ function xarImplResolveTkey(tlab, env, stbl) {
     } else {
       const cm = ((env === null) ? null : xarEnvCurmod(env));
       const uq = ((env === null) ? null : xarEnvUnqual(env));
-      const tm = ((uq === null) ? null : uq.get(tlab));
+      const tm = ((uq === null) ? null : (uq.get(tlab) ?? null));
       const ck = ((cm === null) ? null : (cm + "/" + tlab));
       const uk = ((tm === null) ? null : (tm + "/" + tlab));
       if (((!(ck === null)) && (stbl.has(("__is_struct_" + ck)) || stbl.has(("__adt_vraws_" + ck))))) {
@@ -944,7 +949,7 @@ function xarJsAdtTagChecks(vraws, tmod, vn, dtag, lang, env, stbl, kw, acc) {
       al_equal(lang, "ts")
         ? (() => {
           const qlow = ((tmod === null) ? stringDowncase(vraw) : (tmod + "/" + stringDowncase(vraw)));
-          const hit = ((stbl === null) ? null : stbl.get(("__pascal_" + qlow)));
+          const hit = ((stbl === null) ? null : (stbl.get(("__pascal_" + qlow)) ?? null));
           const base = ((hit === null) ? xarPascalLoop(vraw, 0n, al_len(vraw), true, null) : hit);
           return xarFixIdentHead(base, kw);
         })()
@@ -1005,7 +1010,7 @@ function xarTsEntryStructSig(e, env, stbl) {
   const tkey = xarImplResolveTkey(tlab, eenv, stbl);
   if (((!(tkey === null)) && stbl.has(("__is_struct_" + tkey)))) {
     const kw = ((eenv === null) ? null : xarEnvKw(eenv));
-    const fnames = stbl.get(tkey);
+    const fnames = (stbl.get(tkey) ?? null);
     const sorted = xarTsSortFieldNames(fnames, kw, null);
     return ("S:" + stringJoin(sorted, ","));
   } else {
@@ -1037,7 +1042,7 @@ function xarTsSplitAmbigStructs(entries, sigmap, env, stbl, seen, accOk, accAmb)
   } else {
     const e = head(entries);
     const sig = xarTsEntryStructSig(e, env, stbl);
-    const hit = ((sig === null) ? null : sigmap.get(sig));
+    const hit = ((sig === null) ? null : (sigmap.get(sig) ?? null));
     const isAmb = (pairp(hit) && pairp(tail(hit)));
     if ((!al_truthy(isAmb))) {
       return xarTsSplitAmbigStructs(tail(entries), sigmap, env, stbl, seen, cons(e, accOk), accAmb);
@@ -1086,7 +1091,7 @@ function xarTsStructInChecks(fnames, vn, kw, acc) {
 function xarImplTypeTestEx(tlab, vlen, elem, vn, lang, tystr, env, stbl) {
   const kw = ((env === null) ? null : xarEnvKw(env));
   const tkey = xarImplResolveTkey(tlab, env, stbl);
-  const vraws = ((tkey === null) ? null : stbl.get(("__adt_vraws_" + tkey)));
+  const vraws = ((tkey === null) ? null : (stbl.get(("__adt_vraws_" + tkey)) ?? null));
   const isStruct_2 = (al_bool((!(tkey === null))) && al_bool(stbl.has(("__is_struct_" + tkey))));
   if (al_equal(lang, "py")) {
     if (al_truthy(xarPjtrMStrIn(tlab, "int", "num", "number"))) {
@@ -1165,7 +1170,7 @@ function xarImplTypeTestEx(tlab, vlen, elem, vn, lang, tystr, env, stbl) {
       return ("(" + vn + " !== null && typeof " + vn + " === \"object\" && (" + stringJoin(chks, " || ") + "))");
     }
   } else if ((al_equal(lang, "ts") && al_truthy(isStruct_2))) {
-    const fnames = stbl.get(tkey);
+    const fnames = (stbl.get(tkey) ?? null);
     const inchks = xarTsStructInChecks(fnames, vn, kw, null);
     const nf = xarProperListLen(fnames);
     if ((inchks === null)) {
@@ -1670,53 +1675,57 @@ function xarTrimTrailingBlank(s) {
  * constrained generic classes, factories or `impl<...>` blocks.
  */
 function xarRenderImplEnv(f, env, stbl, lang) {
-  const [traw, ty] = xarImplHdr(f);
-  const kw = xarEnvKw(env);
-  const cm = xarEnvCurmod(env);
-  const tkey = xarResolveTraitKeyEnv(traw, env, stbl);
-  const tmod = xarKeyMod(tkey);
-  const hasTrait = al_bool((!(xarTraitFormOf(tkey, stbl) === null)));
-  const tname = xarTraitPascalIn(traw, env, stbl, kw, lang);
-  const label = xarImplLabelIn(tkey, tname, ty, env, stbl, kw, lang);
-  const ds = xarImplMembers(f);
-  const renamed = xarImplRenamedMembersIn(f, tkey, cm);
-  const nms = xarImplMemberNamesIn(f, tkey, env, lang, kw);
-  const tbl = xarImplMemberTable(ds, nms, lang, kw, null);
-  const note = xarSanitizeComment(("Alien impl (" + tname + " " + xarTyExprLabel(ty) + ")"), true);
-  const recs = xarTraitImplRecs(tkey, stbl);
-  const isLast = xarImplIsLastRecP(f, cm, recs);
-  const rsEmitFwd = (
-    al_truthy(hasTrait)
-      ? (al_equal(cm, tmod) ? xarImplIsLastInModP(f, cm, tmod, recs) : null)
-      : isLast
-  );
-  const fwd = (al_equal(lang, "rust") ? (al_truthy(rsEmitFwd) ? xarRustTraitForwarders(tkey, env, stbl) : "") : ((!al_truthy(isLast)) ? "" : xarRenderTraitForwarders(tkey, env, stbl, lang)));
-  const [tvars, bounds, stblIp] = xarImplTparams(f, stbl, lang, kw);
-  const tystr = xarRenderTypeIn(ty, lang, kw, env, xarStblRustDyn(stblIp, lang));
-  const cnote = (
-    (tvars === null)
-      ? ""
-      : (" requires " + xarBoundsNoteIn(tvars, bounds, env, stbl, kw, lang, null))
-  );
-  if (al_equal(lang, "py")) {
-    const bodies = xarRenderImplBodies(renamed, env, stbl, lang, null);
-    return (bodies + "# " + note + cnote + "\nclass " + label + xarPyTgen(tvars, bounds, env, stbl, kw, null) + ":\n" + ((tbl === null) ? "    pass\n" : xarImplPyBinds(tbl, null)) + "\n" + fwd);
-  } else if (al_equal(lang, "js")) {
-    const bodies = xarRenderImplBodies(renamed, env, stbl, lang, null);
-    return (bodies + "/** " + note + cnote + ((tvars === null) ? "" : (" @template " + stringJoin(tvars, ", "))) + " @type {" + tname + "<" + tystr + ">} */\n" + "const " + label + " = Object.freeze({" + ((tbl === null) ? "" : (" " + xarImplObjEntries(tbl, null) + " ")) + "});\n\n" + fwd);
-  } else if ((al_equal(lang, "ts") && (!(tvars === null)))) {
-    const bodies = xarRenderImplBodies(renamed, env, stbl, lang, null);
-    const ents = xarTsImplEntries(f, ty, tbl, xarImplTpsetOf(tvars, f), env, stbl, kw);
-    return (bodies + "/** " + note + " */\n" + "const " + label + " = " + xarBrTgen(tvars, bounds, env, stbl, kw, "ts", null) + "()" + (al_truthy(hasTrait) ? (": " + tname + "<" + tystr + ">") : "") + " => ({" + ((al_len(ents) === 0n) ? "" : (" " + ents + " ")) + "});\n\n" + fwd);
-  } else if (al_equal(lang, "ts")) {
-    const bodies = xarRenderImplBodies(renamed, env, stbl, lang, null);
-    const tann = (al_truthy(hasTrait) ? (": " + tname + "<" + tystr + ">") : "");
-    const ents = xarTsImplEntries(f, ty, tbl, new Map(), env, stbl, kw);
-    return (bodies + "/** " + note + " */\n" + "const " + label + tann + " = {" + ((al_len(ents) === 0n) ? "" : (" " + ents + " ")) + "};\n\n" + fwd);
-  } else if (al_truthy(hasTrait)) {
-    return ("// " + note + "\nimpl" + xarBrTgen(tvars, bounds, env, stbl, kw, "rust", null) + " " + tname + " for " + tystr + " {\n" + xarTrimTrailingBlank(xarRenderImplRustItemsOf(f, env, stbl)) + "}\n\n" + fwd);
+  if (al_truthy(xarT15ImplP(f, env, stbl))) {
+    return xarT15PjtrImpl(f, env, stbl, lang);
   } else {
-    return ("// " + note + " (trait " + tname + " not declared in this unit)\n" + xarRenderImplBodies(renamed, env, stbl, "rust", null) + fwd);
+    const [traw, ty] = xarImplHdr(f);
+    const kw = xarEnvKw(env);
+    const cm = xarEnvCurmod(env);
+    const tkey = xarResolveTraitKeyEnv(traw, env, stbl);
+    const tmod = xarKeyMod(tkey);
+    const hasTrait = al_bool((!(xarTraitFormOf(tkey, stbl) === null)));
+    const tname = xarTraitPascalIn(traw, env, stbl, kw, lang);
+    const label = xarImplLabelIn(tkey, tname, ty, env, stbl, kw, lang);
+    const ds = xarImplMembers(f);
+    const renamed = xarImplRenamedMembersIn(f, tkey, cm);
+    const nms = xarImplMemberNamesIn(f, tkey, env, lang, kw);
+    const tbl = xarImplMemberTable(ds, nms, lang, kw, null);
+    const note = xarSanitizeComment(("Alien impl (" + tname + " " + xarTyExprLabel(ty) + ")"), true);
+    const recs = xarTraitImplRecs(tkey, stbl);
+    const isLast = xarImplIsLastRecP(f, cm, recs);
+    const rsEmitFwd = (
+      al_truthy(hasTrait)
+        ? (al_equal(cm, tmod) ? xarImplIsLastInModP(f, cm, tmod, recs) : null)
+        : isLast
+    );
+    const fwd = (al_equal(lang, "rust") ? (al_truthy(rsEmitFwd) ? xarRustTraitForwarders(tkey, env, stbl) : "") : ((!al_truthy(isLast)) ? "" : xarRenderTraitForwarders(tkey, env, stbl, lang)));
+    const [tvars, bounds, stblIp] = xarImplTparams(f, stbl, lang, kw);
+    const tystr = xarRenderTypeIn(ty, lang, kw, env, xarStblRustDyn(stblIp, lang));
+    const cnote = (
+      (tvars === null)
+        ? ""
+        : (" requires " + xarBoundsNoteIn(tvars, bounds, env, stbl, kw, lang, null))
+    );
+    if (al_equal(lang, "py")) {
+      const bodies = xarRenderImplBodies(renamed, env, stbl, lang, null);
+      return (bodies + "# " + note + cnote + "\nclass " + label + xarPyTgen(tvars, bounds, env, stbl, kw, null) + ":\n" + ((tbl === null) ? "    pass\n" : xarImplPyBinds(tbl, null)) + "\n" + fwd);
+    } else if (al_equal(lang, "js")) {
+      const bodies = xarRenderImplBodies(renamed, env, stbl, lang, null);
+      return (bodies + "/** " + note + cnote + ((tvars === null) ? "" : (" @template " + stringJoin(tvars, ", "))) + " @type {" + tname + "<" + tystr + ">} */\n" + "const " + label + " = Object.freeze({" + ((tbl === null) ? "" : (" " + xarImplObjEntries(tbl, null) + " ")) + "});\n\n" + fwd);
+    } else if ((al_equal(lang, "ts") && (!(tvars === null)))) {
+      const bodies = xarRenderImplBodies(renamed, env, stbl, lang, null);
+      const ents = xarTsImplEntries(f, ty, tbl, xarImplTpsetOf(tvars, f), env, stbl, kw);
+      return (bodies + "/** " + note + " */\n" + "const " + label + " = " + xarBrTgen(tvars, bounds, env, stbl, kw, "ts", null) + "()" + (al_truthy(hasTrait) ? (": " + tname + "<" + tystr + ">") : "") + " => ({" + ((al_len(ents) === 0n) ? "" : (" " + ents + " ")) + "});\n\n" + fwd);
+    } else if (al_equal(lang, "ts")) {
+      const bodies = xarRenderImplBodies(renamed, env, stbl, lang, null);
+      const tann = (al_truthy(hasTrait) ? (": " + tname + "<" + tystr + ">") : "");
+      const ents = xarTsImplEntries(f, ty, tbl, new Map(), env, stbl, kw);
+      return (bodies + "/** " + note + " */\n" + "const " + label + tann + " = {" + ((al_len(ents) === 0n) ? "" : (" " + ents + " ")) + "};\n\n" + fwd);
+    } else if (al_truthy(hasTrait)) {
+      return ("// " + note + "\nimpl" + xarBrTgen(tvars, bounds, env, stbl, kw, "rust", null) + " " + tname + " for " + tystr + " {\n" + xarTrimTrailingBlank(xarRenderImplRustItemsOf(f, env, stbl)) + "}\n\n" + fwd);
+    } else {
+      return ("// " + note + " (trait " + tname + " not declared in this unit)\n" + xarRenderImplBodies(renamed, env, stbl, "rust", null) + fwd);
+    }
   }
 }
 
@@ -1924,7 +1933,7 @@ function xarRenderDataEnv(form, env, stbl, lang) {
   const variants = tail(tail(form));
   const cm = xarEnvCurmod(env);
   const dkey = ((cm === null) ? tlow : (cm + "/" + tlow));
-  const dt = ((stbl === null) ? null : stbl.get(("__adt_dtag_" + dkey)));
+  const dt = ((stbl === null) ? null : (stbl.get(("__adt_dtag_" + dkey)) ?? null));
   const dtag = ((dt === null) ? "tag" : dt);
   if (al_equal(lang, "py")) {
     return xarRenderDataPyIn(variants, env, tname, tlow, tvars, stblTp, kw, null, null);
@@ -2105,7 +2114,7 @@ function xarRustOnlySyms(xs, mlow, stbl, kw, acc) {
     const nm = (
       ((!(stbl === null)) && stbl.has(("__trait_" + tkey)))
         ? (() => {
-          const hit = stbl.get(("__trait_pascal_" + tkey));
+          const hit = (stbl.get(("__trait_pascal_" + tkey)) ?? null);
           return xarFixIdentHead(((hit === null) ? xarPascalLoop(raw, 0n, al_len(raw), true, null) : hit), kw);
         })()
         : xarSanitizeIdent(raw, "rust", kw)
@@ -2428,7 +2437,7 @@ function xarRenderDocblockFor(f, docmap, docPfx, idx, lang) {
   if (((docmap === null) || (al_len(docPfx) === 0n) || (!al_truthy(xarDocblockFormP(f))))) {
     return "";
   } else {
-    const lines = docmap.get((docPfx + al_str(idx)));
+    const lines = (docmap.get((docPfx + al_str(idx))) ?? null);
     if ((lines === null)) {
       return "";
     } else {
@@ -3217,6 +3226,15 @@ function xarRenderTopLoopEnvSeen(forms, stbl, lang, annotate, env, docmap, docPf
  * `--annotate` comments.
  */
 function xarRenderTopLoopEnv(forms, stbl, lang, annotate, env, docmap, docPfx, idx, acc) {
-  return xarRenderTopLoopEnvSeen(forms, stbl, lang, annotate, env, docmap, docPfx, idx, new Map(), acc);
+  if ((al_equal(lang, "ts") && (xarEnvCurmod(env) === null))) {
+    const stbl2 = xarT15PjtrSeedTsStbl(forms, stbl);
+    const body = xarRenderTopLoopEnvSeen(forms, stbl2, lang, annotate, env, docmap, docPfx, idx, new Map(), acc);
+    const accs = xarT15PjtrTsAccessors(forms, env, stbl2);
+    return (body + accs);
+  } else if ((al_equal(lang, "rust") && (xarEnvCurmod(env) === null))) {
+    return xarRenderTopLoopEnvSeen(forms, xarT15PjtrSeedRustStbl(forms, stbl), lang, annotate, env, docmap, docPfx, idx, new Map(), acc);
+  } else {
+    return xarRenderTopLoopEnvSeen(forms, stbl, lang, annotate, env, docmap, docPfx, idx, new Map(), acc);
+  }
 }
 

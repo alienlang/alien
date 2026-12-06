@@ -1321,7 +1321,7 @@ function xalBuiltinArityRange(op) {
 /** Formats a compiler-compatible arity mismatch diagnostic from a builtin's (min . max) range. */
 /** @param {string} name @param {[bigint, bigint]} rng @param {bigint} argc @returns {string} */
 function xalArityErrorText(name, rng, argc) {
-  return ("Arity mismatch: " + name + " expects " + ((head(rng) === tail(rng)) ? (al_str(head(rng)) + ((head(rng) === 1n) ? " argument" : " arguments")) : ((tail(rng) < 0n) ? ("at least " + al_str(head(rng)) + ((head(rng) === 1n) ? " argument" : " arguments")) : (al_str(head(rng)) + " to " + al_str(tail(rng)) + " arguments"))) + ", got " + al_str(argc));
+  return ("Arity mismatch: " + name + " expects " + ((rng[0] === rng[1]) ? (al_str(rng[0]) + ((rng[0] === 1n) ? " argument" : " arguments")) : ((rng[1] < 0n) ? ("at least " + al_str(rng[0]) + ((rng[0] === 1n) ? " argument" : " arguments")) : (al_str(rng[0]) + " to " + al_str(rng[1]) + " arguments"))) + ", got " + al_str(argc));
 }
 
 /** nil when the call is fine (or not a checked builtin), else the compiler's error text */
@@ -2175,7 +2175,7 @@ function xalPureAddPatVars(pat, bnd, vmap) {
     return bnd;
   } else if (symbolp(pat)) {
     if ((al_eq(pat, sym("_")) ||
-      ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
+      ((!(vmap === null)) && vmap.has(pat) && (al_at((vmap.get(pat) ?? null), 2n) === null)))) {
       return bnd;
     } else {
       return mapPut(bnd, pat, true);
@@ -2239,7 +2239,7 @@ function xalKeySize(expr, bnd, budget) {
       return null;
     }
   } else if (symbolp(expr)) {
-    const n = bnd.get(expr);
+    const n = (bnd.get(expr) ?? null);
     if ((numberp(n) && (n <= budget))) {
       return n;
     } else {
@@ -2559,7 +2559,7 @@ function xalCheckPureRegularCall(hd, expr, bnd, rem, ctx, allowed, effects, vmap
   if (((!(effects === null)) && effects.has(hd))) {
     return cons(
       null,
-      ("purity violation in " + ctx + ": pure code cannot call effectful function " + al_str(hd) + " (" + effects.get(hd) + ")")
+      ("purity violation in " + ctx + ": pure code cannot call effectful function " + al_str(hd) + " (" + (effects.get(hd) ?? null) + ")")
     );
   } else if ((al_truthy(xalUnmodeledBytesP(hd)) && (!bnd.has(hd)))) {
     return cons(null, ("No Lean model for native primitive " + al_str(hd) + " in " + ctx));
@@ -2601,7 +2601,7 @@ function xalCheckExprPureLoop(stk, ctx, allowed, effects, vmap, tmap, epset) {
     } else if ((!pairp(expr))) {
       if (((!symbolp(expr)) || (expr === null) || al_eq(expr, true) || bnd.has(expr))) {
         return xalCheckExprPureLoop(rem, ctx, allowed, effects, vmap, tmap, epset);
-      } else if (((!(vmap === null)) && vmap.has(expr) && (al_at(vmap.get(expr), 2n) === null))) {
+      } else if (((!(vmap === null)) && vmap.has(expr) && (al_at((vmap.get(expr) ?? null), 2n) === null))) {
         return cons(
           null,
           ("Lean verify error: bare nullary constructor " + al_str(expr) + " is a function value at runtime (write (" + al_str(expr) + ") to construct it)")
@@ -2613,7 +2613,7 @@ function xalCheckExprPureLoop(stk, ctx, allowed, effects, vmap, tmap, epset) {
       } else if (al_truthy(xalUnmodeledBytesP(expr))) {
         return cons(null, ("No Lean model for native primitive " + al_str(expr) + " in " + ctx));
       } else if (((((!(allowed === null)) && allowed.has(expr)) || al_truthy(xalPureBuiltinP(expr))) &&
-        (!((!(vmap === null)) && vmap.has(expr) && (al_at(vmap.get(expr), 2n) === null))))) {
+        (!((!(vmap === null)) && vmap.has(expr) && (al_at((vmap.get(expr) ?? null), 2n) === null))))) {
         return cons(null, ("Lean verify error: first-class function value is unsupported: " + al_str(expr)));
       } else if (al_truthy(xalKnownTypeSymP(expr))) {
         return cons(
@@ -2734,95 +2734,129 @@ function xalKnownTypeSymP(sym_2) {
   } else {
     const s = xalUnbangTypeStr(sym_2);
     return (
-      al_equal(s, "i64") ||
-      (
-        al_equal(s, "int") ||
-        (
-          al_equal(s, "integer") ||
-          (
-            al_equal(s, "fixnum") ||
-            (
-              al_equal(s, "num") ||
-              (
-                al_equal(s, "number") ||
-                (
-                  al_equal(s, "f64") ||
-                  (
-                    al_equal(s, "float") ||
-                    (
-                      al_equal(s, "bool") ||
-                      (
-                        al_equal(s, "boolean") ||
-                        (
-                          al_equal(s, "str") ||
-                          (
-                            al_equal(s, "string") ||
-                            (
-                              al_equal(s, "sym") ||
-                              (
-                                al_equal(s, "symbol") ||
-                                (
-                                  al_equal(s, "slice") ||
-                                  (
-                                    al_equal(s, "f64-vec") ||
-                                    (
-                                      al_equal(s, "i64-vec") ||
-                                      (
-                                        al_equal(s, "f32-vec") ||
-                                        (
-                                          al_equal(s, "i32-vec") ||
-                                          (
-                                            al_equal(s, "u8-vec") ||
-                                            (
-                                              al_equal(s, "vec") ||
-                                              (
-                                                al_equal(s, "vector") ||
-                                                (
-                                                  al_equal(s, "pvec") ||
-                                                  (
-                                                    al_equal(s, "map") ||
-                                                    (
-                                                      al_equal(s, "pid") ||
-                                                      (
-                                                        al_equal(s, "any") ||
-                                                        (
-                                                          al_equal(s, "val") ||
-                                                          (
-                                                            al_equal(s, "strbuf") ||
-                                                            (
-                                                              al_equal(s, "list") ||
-                                                              (
-                                                                al_equal(s, "pair") ||
-                                                                (al_equal(s, "fn") || (al_equal(s, "function") || al_equal(s, "future")))
-                                                              )
+      al_equal(s, "i64")
+        ? true
+        : (
+          al_equal(s, "int")
+            ? true
+            : (
+              al_equal(s, "integer")
+                ? true
+                : (
+                  al_equal(s, "fixnum")
+                    ? true
+                    : (
+                      al_equal(s, "num")
+                        ? true
+                        : (
+                          al_equal(s, "number")
+                            ? true
+                            : (
+                              al_equal(s, "f64")
+                                ? true
+                                : (
+                                  al_equal(s, "float")
+                                    ? true
+                                    : (
+                                      al_equal(s, "bool")
+                                        ? true
+                                        : (
+                                          al_equal(s, "boolean")
+                                            ? true
+                                            : (
+                                              al_equal(s, "str")
+                                                ? true
+                                                : (
+                                                  al_equal(s, "string")
+                                                    ? true
+                                                    : (
+                                                      al_equal(s, "sym")
+                                                        ? true
+                                                        : (
+                                                          al_equal(s, "symbol")
+                                                            ? true
+                                                            : (
+                                                              al_equal(s, "slice")
+                                                                ? true
+                                                                : (
+                                                                  al_equal(s, "f64-vec")
+                                                                    ? true
+                                                                    : (
+                                                                      al_equal(s, "i64-vec")
+                                                                        ? true
+                                                                        : (
+                                                                          al_equal(s, "f32-vec")
+                                                                            ? true
+                                                                            : (
+                                                                              al_equal(s, "i32-vec")
+                                                                                ? true
+                                                                                : (
+                                                                                  al_equal(s, "u8-vec")
+                                                                                    ? true
+                                                                                    : (
+                                                                                      al_equal(s, "vec")
+                                                                                        ? true
+                                                                                        : (
+                                                                                          al_equal(s, "vector")
+                                                                                            ? true
+                                                                                            : (
+                                                                                              al_equal(s, "pvec")
+                                                                                                ? true
+                                                                                                : (
+                                                                                                  al_equal(s, "map")
+                                                                                                    ? true
+                                                                                                    : (
+                                                                                                      al_equal(s, "pid")
+                                                                                                        ? true
+                                                                                                        : (
+                                                                                                          al_equal(s, "any")
+                                                                                                            ? true
+                                                                                                            : (
+                                                                                                              al_equal(s, "val")
+                                                                                                                ? true
+                                                                                                                : (
+                                                                                                                  al_equal(s, "strbuf")
+                                                                                                                    ? true
+                                                                                                                    : (
+                                                                                                                      al_equal(s, "list")
+                                                                                                                        ? true
+                                                                                                                        : (
+                                                                                                                          al_equal(s, "pair")
+                                                                                                                            ? true
+                                                                                                                            : (
+                                                                                                                              al_equal(s, "fn")
+                                                                                                                                ? true
+                                                                                                                                : (al_equal(s, "function") ? true : (al_equal(s, "future") ? true : xalT15RecSymOkP(s)))
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
                                                             )
-                                                          )
                                                         )
-                                                      )
                                                     )
-                                                  )
                                                 )
-                                              )
                                             )
-                                          )
                                         )
-                                      )
                                     )
-                                  )
                                 )
-                              )
                             )
-                          )
                         )
-                      )
                     )
-                  )
                 )
-              )
             )
-          )
         )
-      )
     );
   }
 }
@@ -3533,7 +3567,11 @@ function xalTypeExprPWithEff(expr, tmap, epset, allowBang, inArg) {
     } else {
       return al_or(
         xalKnownTypeSymP(expr),
-        () => ((!(tmap === null)) ? (tmap.has(expr) ? xalTmapEntryIsZeroP(tmap.get(expr)) : null) : null)
+        () => (
+          (!(tmap === null))
+            ? (tmap.has(expr) ? xalTmapEntryIsZeroP((tmap.get(expr) ?? null)) : null)
+            : null
+        )
       );
     }
   } else if ((pairp(expr) &&
@@ -3599,7 +3637,7 @@ function xalTypeExprPWithEff(expr, tmap, epset, allowBang, inArg) {
                         (!al_truthy(xalKnownTypeSymP(head(args))))
                           ? (
                             (!(tmap === null))
-                              ? (tmap.has(head(args)) ? xalTmapEntryIsZeroP(tmap.get(head(args))) : null)
+                              ? (tmap.has(head(args)) ? xalTmapEntryIsZeroP((tmap.get(head(args)) ?? null)) : null)
                               : null
                           )
                           : null
@@ -3631,7 +3669,7 @@ function xalTypeExprPWithEff(expr, tmap, epset, allowBang, inArg) {
           : null
       );
     } else {
-      const ent = ((tmap === null) ? null : tmap.get(hd));
+      const ent = ((tmap === null) ? null : (tmap.get(hd) ?? null));
       return (
         pairp(ent)
           ? ((n === xalProperListLen(ent)) ? xalCheckTypeAppArgsEffP(args, ent, tmap, epset) : null)
@@ -3830,7 +3868,7 @@ function xalSplitRetRefinementIn(rawret, tmap, epset, resIsTp) {
       return cons(t0, p0);
     } else {
       const ts = stringDowncase(al_str(t0));
-      const ent = (((tmap === null) || (!tmap.has(t0))) ? null : tmap.get(t0));
+      const ent = (((tmap === null) || (!tmap.has(t0))) ? null : (tmap.get(t0) ?? null));
       const nt = xalTmapEntryArity(ent);
       if ((al_equal(ts, "values") ||
         al_equal(ts, "fn") ||
@@ -4637,7 +4675,7 @@ function xalTaSubstEff(eff, subst) {
   } else if (symbolp(eff)) {
     const low = stringDowncase(al_str(eff));
     if (((!(subst === null)) && subst.has(low))) {
-      return subst.get(low);
+      return (subst.get(low) ?? null);
     } else {
       return eff;
     }

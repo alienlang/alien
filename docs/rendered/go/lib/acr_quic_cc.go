@@ -84,7 +84,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -131,7 +155,7 @@ func pathNextToken(p QPath, ip string, port int64) struct{ Head QPath; Tail stri
 	n := alWrap((qpathSeq(p) + 1))
 	cnt := alCat(w.be32(alShr(n, 32)), w.be32(n))
 	tok := alSub(sha256(alCat(qpathSecret(p), cnt, ip, ":", alStr(port))), 0, 8)
-	return alCons(qpathWithSeq(p, n), tok)
+	return struct{ Head QPath; Tail string }{Head: qpathWithSeq(p, n), Tail: tok}
 }
 
 // Record a client-initiated PATH_CHALLENGE token awaiting matching PATH_RESPONSE (RFC 9000 Section 9.2).
@@ -435,7 +459,7 @@ func cidsLocalList(cs QCids) []string {
 // local
 func issueLocalLoop(secret string, seq int64, rem int64, loc []QLocalCid, reg []string, out []struct{ Head int64; Tail struct{ Head string; Tail string } }) struct{ Head []QLocalCid; Tail struct{ Head []string; Tail []struct{ Head int64; Tail struct{ Head string; Tail string } } } } {
 	if (rem <= 0) {
-		return alCons(loc, alCons(reg, reverse(out)))
+		return struct{ Head []QLocalCid; Tail struct{ Head []string; Tail []struct{ Head int64; Tail struct{ Head string; Tail string } } } }{Head: loc, Tail: alCons(reg, reverse(out))}
 	} else {
 		cid := alSub(sha256(alCat(secret, "cid-id:", alStr(seq))), 0, 8)
 		tok := alSub(sha256(alCat(secret, "cid-rst:", alStr(seq))), 0, 16)
@@ -453,7 +477,7 @@ func issueLocalLoop(secret string, seq int64, rem int64, loc []QLocalCid, reg []
 // Issue count spare local CIDs, recording them in local and ep-reg and returning (cs . ((seq . (cid . tok)) ...)).
 func cidsIssueLocal(cs QCids, secret string, count int64) struct{ Head QCids; Tail []struct{ Head int64; Tail struct{ Head string; Tail string } } } {
 	if (count <= 0) {
-		return alCons(cs, nil)
+		return struct{ Head QCids; Tail []struct{ Head int64; Tail struct{ Head string; Tail string } } }{Head: cs, Tail: nil}
 	} else {
 		start := alWrap((qcidsLocalMax(cs) + 1))
 		r := issueLocalLoop(secret, start, count, qcidsLocal(cs), qcidsEpReg(cs), nil)
@@ -466,7 +490,7 @@ func cidsIssueLocal(cs QCids, secret string, count int64) struct{ Head QCids; Ta
 			alHead(alTail(r)),
 			qcidsEpUnreg(cs),
 		)
-		return alCons(cs1, alTail(alTail(r)))
+		return struct{ Head QCids; Tail []struct{ Head int64; Tail struct{ Head string; Tail string } } }{Head: cs1, Tail: alTail(alTail(r))}
 	}
 }
 
@@ -474,7 +498,7 @@ func cidsIssueLocal(cs QCids, secret string, count int64) struct{ Head QCids; Ta
 // local
 func dropLocalSeq(xs []QLocalCid, seq int64, acc []QLocalCid, found string) struct{ Head []QLocalCid; Tail string } {
 	if (xs == nil) {
-		return alCons(reverse(acc), found)
+		return struct{ Head []QLocalCid; Tail string }{Head: reverse(acc), Tail: found}
 	} else if (qlocalcidSeq(alHead(xs)) == seq) {
 		return dropLocalSeq(alTail(xs), seq, acc, qlocalcidCid(alHead(xs)))
 	} else {
@@ -485,16 +509,16 @@ func dropLocalSeq(xs []QLocalCid, seq int64, acc []QLocalCid, found string) stru
 // Handle RETIRE_CONNECTION_ID(seq): status 1 = PROTOCOL_VIOLATION (unknown seq), 0 = ok (unregisters retired CID).
 func cidsRetireLocal(cs QCids, seq int64) struct{ Head QCids; Tail int64 } {
 	if ((seq < 0) || (seq > qcidsLocalMax(cs))) {
-		return alCons(cs, 1)
+		return struct{ Head QCids; Tail int64 }{Head: cs, Tail: 1}
 	} else if (alLen(qcidsLocal(cs)) <= 1) {
-		return alCons(cs, 0)
+		return struct{ Head QCids; Tail int64 }{Head: cs, Tail: 0}
 	} else {
 		r := dropLocalSeq(qcidsLocal(cs), seq, nil, "")
 		rcid := alTail(r)
 		if (alLen(rcid) == 0) {
-			return alCons(cs, 0)
+			return struct{ Head QCids; Tail int64 }{Head: cs, Tail: 0}
 		} else {
-			return alCons(makeQcids(
+			return struct{ Head QCids; Tail int64 }{Head: makeQcids(
 				qcidsActiveSeq(cs),
 				qcidsRetireHi(cs),
 				qcidsPeer(cs),
@@ -502,7 +526,7 @@ func cidsRetireLocal(cs QCids, seq int64) struct{ Head QCids; Tail int64 } {
 				qcidsLocalMax(cs),
 				qcidsEpReg(cs),
 				alCons(rcid, qcidsEpUnreg(cs)),
-			), 0)
+			), Tail: 0}
 		}
 	}
 }
@@ -536,7 +560,7 @@ func peerHasSeq(xs []QPeerCid, seq int64) bool {
 // local
 func peerRetireBelow(xs []QPeerCid, rhi int64, kept []QPeerCid, rseqs []int64) struct{ Head []QPeerCid; Tail []int64 } {
 	if (xs == nil) {
-		return alCons(reverse(kept), reverse(rseqs))
+		return struct{ Head []QPeerCid; Tail []int64 }{Head: reverse(kept), Tail: reverse(rseqs)}
 	} else {
 		e := alHead(xs)
 		if (qpeercidSeq(e) < rhi) {
@@ -553,7 +577,7 @@ func cidsOnPeerNew(cs QCids, curDcid string, seq int64, ret int64, cid string, t
 	rhi := w.imax(qcidsRetireHi(cs), ret)
 	aseq := qcidsActiveSeq(cs)
 	if (seq < rhi) {
-		return alCons(cs, alCons(curDcid, func() any { if (seq == aseq) { return nil }; return []any{seq} }()))
+		return struct{ Head QCids; Tail struct{ Head string; Tail []int64 } }{Head: cs, Tail: alCons(curDcid, func() any { if (seq == aseq) { return nil }; return []any{seq} }())}
 	} else {
 		pr := peerRetireBelow(qcidsPeer(cs), rhi, nil, nil)
 		kept := alHead(pr)
@@ -562,7 +586,7 @@ func cidsOnPeerNew(cs QCids, curDcid string, seq int64, ret int64, cid string, t
 		kept2 := func() any { if alTruthy(add) { return append(kept, []any{makeQpeercid(seq, cid, tok)}) }; return kept }()
 		if ((aseq < rhi) && (!(kept2 == nil))) {
 			nxt := alHead(kept2)
-			return alCons(makeQcids(
+			return struct{ Head QCids; Tail struct{ Head string; Tail []int64 } }{Head: makeQcids(
 				qpeercidSeq(nxt),
 				rhi,
 				alTail(kept2),
@@ -570,9 +594,9 @@ func cidsOnPeerNew(cs QCids, curDcid string, seq int64, ret int64, cid string, t
 				qcidsLocalMax(cs),
 				qcidsEpReg(cs),
 				qcidsEpUnreg(cs),
-			), alCons(qpeercidCid(nxt), alCons(aseq, rseqs)))
+			), Tail: alCons(qpeercidCid(nxt), alCons(aseq, rseqs))}
 		} else {
-			return alCons(makeQcids(aseq, rhi, kept2, qcidsLocal(cs), qcidsLocalMax(cs), qcidsEpReg(cs), qcidsEpUnreg(cs)), alCons(curDcid, rseqs))
+			return struct{ Head QCids; Tail struct{ Head string; Tail []int64 } }{Head: makeQcids(aseq, rhi, kept2, qcidsLocal(cs), qcidsLocalMax(cs), qcidsEpReg(cs), qcidsEpUnreg(cs)), Tail: alCons(curDcid, rseqs)}
 		}
 	}
 }

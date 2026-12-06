@@ -1,4 +1,6 @@
-// [Alien pure view (rust) | 188 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 193 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2057,7 +2059,9 @@ pub fn xa_type_unique_base(typ: Val) -> Val {
                 ""
             };
             let argc = xa_list_len(tail(typ));
-            if (base == "vec") {
+            if (base == "record") {
+                "map"
+            } else if (base == "vec") {
                 if (argc == 1) {
                     "vec"
                 } else if ((argc == 2) && (!xa_vecn_parse(typ).is_none())) {
@@ -2120,7 +2124,7 @@ pub fn xa_numeric_type_name_p(s: Val) -> Val {
 
 /// Recognizes reserved built-in type names so generic declarations reject them as type parameter names.
 pub fn xa_builtin_type_name_p(s: Val) -> Val {
-    xa_str_in(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or")
+    xa_str_in(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or", "record")
 }
 
 /// True for the two Wave-T11 numeric-tower spellings. They name the `num` primitive in every signature, but a
@@ -2251,8 +2255,10 @@ pub fn xa_parse_tparams_ord_loop(ps: Val, nstr: Val, seen_tp: Val, seen_eff: Val
         } else {
             let raw = p.to_string();
             let low = string_downcase(raw);
-            if ((raw.len() == 0) || (string_find(raw, "/", 0) >= 0)) {
+            if ((raw.len() == 0) || (string_find(raw, "/", 0) >= 0) || (al_at(raw, 0) == 32)) {
                 panic!("{}", concat("Type error: invalid type parameter ", concat(raw, concat(" in ", nstr))));
+            } else if (al_at(raw, 0) == 58) {
+                panic!("{}", concat("Type error: keyword ", concat(raw, " is not a type parameter")));
             } else if (al_at(raw, 0) == 33) {
                 let ename = if (low.len() > 1) {
                     (&low[1..low.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
@@ -2306,11 +2312,31 @@ pub fn xa_hdr_effparams_only(ps: Val, acc: Val) -> Val {
     }
 }
 
-/// Parses a plain or generic `(Name T1 ... !e ...)` type header into
+/// Wave-T15 hardening of a declared type, trait or associated type name: a keyword (`:foo`) or a name starting
+/// with a space (spellable only as `| x|`) is rejected, so no declaration can collide with a keyword marker or with
+/// the reserved space-led encodings of the checker.
+pub fn xa_decl_name_bad_p(x: Val) -> Val {
+    (
+        symbolp(x) &&
+        (
+            (!x.is_none()) &&
+            (
+                (x.to_string().len() > 0) &&
+                ((al_at(x.to_string(), 0) == 58) || (al_at(x.to_string(), 0) == 32))
+            )
+        )
+    )
+}
+
+/// Parses a plain or generic `(Name T1 ... !e ...)` type header (a space-led name fails with the reserved-name
+/// diagnostic of `xa-rec-chk-decl-name`, a keyword name as an invalid type name) into
 /// `(name arity ordered-params effparams)`; `ordered-params` keeps declaration order with effect parameters
 /// marked by their `!` prefix, so arity checks and positional type-argument binding stay uniform.
 pub fn xa_parse_type_hdr(hdr: Val, errpfx: Val) -> Val {
-    if symbolp(hdr) {
+    if al_truthy(&(xa_decl_name_bad_p((if pairp(hdr) { head(hdr) } else { hdr })))) {
+        let _sp = xa_rec_chk_decl_name((if pairp(hdr) { head(hdr) } else { hdr }).to_string());
+        panic!("{}", concat("Type error: invalid type name ", (if pairp(hdr) { head(hdr) } else { hdr }).to_string()));
+    } else if symbolp(hdr) {
         vec![string_downcase(hdr.to_string()), 0, None, None]
     } else if (pairp(hdr) && al_truthy(&(xa_proper_list_p(hdr))) && symbolp(head(hdr))) {
         let nstr = string_downcase(head(hdr).to_string());
@@ -2355,9 +2381,29 @@ pub fn xa_tr_hdr_param_sym(p: Val, nstr: Val) -> Val {
     }
 }
 
+/// Wave-T15 keyword hardening of one header element: nil for an ordinary element, `'where` for the `:where` marker
+/// that starts a non-empty constraint tail, and an error for an empty `:where` or any other keyword, which is never a
+/// type parameter (zero uses in the repository).
+pub fn xa_hdr_kw_class(ps: Val) -> Val {
+    let p = head(ps);
+    if (
+        symbolp(p) &&
+        ((!p.is_none()) && ((p.to_string().len() > 0) && (al_at(p.to_string(), 0) == 58)))
+    ).is_none() {
+        None
+    } else if (string_downcase(p.to_string()) == ":where").is_none() {
+        panic!("{}", concat("Type error: keyword ", concat(p.to_string(), " is not a type parameter")));
+    } else if pairp(tail(ps)).is_none() {
+        panic!("{}", "Type error: :where needs at least one constraint");
+    } else {
+        sym("where")
+    }
+}
+
 /// Validates generic type parameters and `!e` effect parameters on a `def`/`defun` header, separating them into `(tparams effparams)`.
+/// A Wave-T15 `:where` tail ends the parameter list; its constraints are read by the trait passes.
 pub fn xa_parse_fn_tparams_loop(ps: Val, nstr: Val, seen_tp: Val, seen_eff: Val, tp_acc: Val, eff_acc: Val) -> Val {
-    if ps.is_none() {
+    if (ps.is_none() || (pairp(ps) && al_truthy(&(xa_hdr_kw_class(ps))))) {
         vec![reverse(tp_acc), reverse(eff_acc)]
     } else {
         let p = xa_tr_hdr_param_sym(head(ps), nstr);
@@ -2366,7 +2412,7 @@ pub fn xa_parse_fn_tparams_loop(ps: Val, nstr: Val, seen_tp: Val, seen_eff: Val,
         } else {
             let raw = p.to_string();
             let low = string_downcase(raw);
-            if ((raw.len() == 0) || (string_find(raw, "/", 0) >= 0)) {
+            if ((raw.len() == 0) || (string_find(raw, "/", 0) >= 0) || (al_at(raw, 0) == 32)) {
                 panic!("{}", concat("Type error: invalid type parameter ", concat(raw, concat(" in ", nstr))));
             } else if (al_at(raw, 0) == 33) {
                 let ename = if (low.len() > 1) {
@@ -2563,6 +2609,26 @@ pub fn xa_parse_fn_type_eff(eff: Val, effset: Val, check_scope: Val) -> Val {
     }
 }
 
+/// Trait arity of an associated type name `hs` in macro-expansion `stbl` (before Pass B), or nil.
+/// Always nil when `isstypes` is true so post-Pass-B typechecking never defers unnormalized projections.
+pub fn xa_mac_assoc_arity(hs: Val, stbl: Val, isstypes: Val) -> Val {
+    if (al_truthy(&(isstypes)) || stbl.is_none()) {
+        None
+    } else {
+        let at = xa_avl_get("__assoc_types", stbl);
+        if at.is_none() {
+            None
+        } else {
+            let h = xa_avl_get(hs, tail(at));
+            if h.is_none() {
+                None
+            } else {
+                tail(h)
+            }
+        }
+    }
+}
+
 /// Queries declared type existence and generic arity from either the typechecker's `stypes` or macro AVL table.
 pub fn xa_lookup_tdecl_info(nm: Val, stbl: Val, isstypes: Val) -> Val {
     if stbl.is_none() {
@@ -2748,7 +2814,13 @@ pub fn xa_is_type_expr_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val, allo
             let args = tail(expr);
             let argc = xa_list_len(args);
             let td = xa_lookup_tdecl_info(s, stbl, isstypes);
-            if al_truthy(&(xa_sym_type_quote_p(expr))) {
+            if al_truthy(&(xa_rec_type_p(expr))) {
+                if ((!intarg.is_none()) && al_truthy(&(xa_rec_unique_p(expr)))) {
+                    None
+                } else {
+                    xa_is_type_expr_loop(xa_push_targs_tag(reverse(xa_rec_raw_field_types(expr)), true, rem), stbl, isstypes, tpset, allow_alltp, strict)
+                }
+            } else if al_truthy(&(xa_sym_type_quote_p(expr))) {
                 if xa_sym_quote_expr_name(expr).is_none() {
                     None
                 } else {
@@ -2828,6 +2900,11 @@ pub fn xa_is_type_expr_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val, allo
                 } else {
                     None
                 }
+            } else if al_truthy(&({
+                let aar = xa_mac_assoc_arity(s, stbl, isstypes);
+                (if al_truthy(&(aar)) { (aar == argc) } else { None })
+            })) {
+                xa_is_type_expr_loop(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, strict)
             } else {
                 None
             }
@@ -2920,115 +2997,149 @@ pub fn xa_norm_type_validate_core(stk: Val, stbl: Val, isstypes: Val, tpset: Val
                 }
             }
         } else if (pairp(expr) && al_truthy(&(xa_proper_list_p(expr))) && symbolp(head(expr))) {
-            let hs = string_downcase(head(expr).to_string());
-            let args = tail(expr);
-            let td = xa_lookup_tdecl_info(hs, stbl, isstypes);
-            let got = xa_list_len(args);
-            if al_truthy(&(xa_sym_type_quote_p(expr))) {
-                let _qn = xa_sym_type_quote_name(expr);
-                xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
-            } else if (!xa_vecn_parse(expr).is_none()) {
-                let pr = xa_vecn_parse(expr);
-                let _n = xa_vecn_norm_len(pr, expr, stbl, isstypes, tpset, allow_alltp);
-                if ((al_at(hs, 0) == 33) && (!intarg.is_none())) {
-                    panic!("{}", "Type error: uniqueness annotation ! is only allowed at top level");
-                } else if (nth(0, pr) == "vec") {
-                    xa_norm_type_validate_core(cons(cons(nth(1, pr), true), rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
-                } else {
-                    xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
-                }
-            } else if ((hs.len() > 0) && (al_at(hs, 0) == 33)) {
-                if ((!intarg.is_none()) && al_truthy(&(xa_eff_list_targ_p(expr)))) {
-                    xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
-                } else if al_truthy(&(intarg)) {
-                    panic!("{}", "Type error: uniqueness annotation ! is only allowed at top level");
-                } else {
-                    let _ub = xa_type_unique_base(expr);
-                    xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
-                }
-            } else if ((!td.is_none()) && (nth(1, td) > 0)) {
-                let want = nth(1, td);
-                if (!(want == got)) {
-                    panic!("{}", concat("Type error: Type ", concat(hs, concat(" expects ", concat(want.to_string(), concat((if (want == 1) { " type argument, got " } else { " type arguments, got " }), got.to_string()))))));
-                } else {
-                    xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
-                }
-            } else if al_truthy(&(xa_builtin_type_ctor_p(hs))) {
-                if (hs == "struct") {
-                    if ((!(got == 1)) || symbolp(head(args)).is_none()) {
-                        panic!("{}", "Type error: invalid struct type specifier");
-                    } else {
-                        xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
-                    }
-                } else if ((hs == "vec") ||
-                    (hs == "list") ||
-                    (hs == "pvec") ||
-                    (hs == "?") ||
-                    (hs == "future") ||
-                    (hs == "pid")) {
-                    if (!(got == 1)) {
-                        panic!("{}", concat("Type error: Type ", concat(hs, concat(" expects 1 type argument, got ", got.to_string()))));
-                    } else {
-                        xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
-                    }
-                } else if (hs == "or") {
-                    let nn = xa_or_nonnil_args(args, None);
-                    if (got < 2) {
-                        panic!("{}", concat("Type error: Type or expects at least 2 type arguments, got ", got.to_string()));
-                    } else if nn.is_none() {
-                        panic!("{}", "Type error: union type or cannot contain only nil");
-                    } else {
-                        xa_norm_type_validate_core(xa_push_targs_tag(reverse(nn), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
-                    }
-                } else if ((hs == "map") || (hs == "pair")) {
-                    if (!(got == 2)) {
-                        panic!("{}", concat("Type error: Type ", concat(hs, concat(" expects 2 type arguments, got ", got.to_string()))));
-                    } else {
-                        xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
-                    }
-                } else if (hs == "values") {
-                    if (got < 1) {
-                        panic!("{}", "Type error: Type values expects at least 1 type argument, got 0");
-                    } else if (al_truthy(&(intarg)) && (!(al_eq(intarg, sym("fnret"))))) {
-                        panic!("{}", concat("Type error: (values ...) is only allowed as a return type, got ", format_sexp(expr)));
-                    } else {
-                        xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
-                    }
-                } else if (hs == "tuple") {
-                    if (got < 1) {
-                        panic!("{}", "Type error: tuple expects at least 1 type argument");
-                    } else {
-                        xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
-                    }
-                } else if (hs == "fn") {
-                    if (((!(got == 2)) && (!(got == 3))) || xa_proper_list_p(head(args)).is_none()) {
-                        panic!("{}", "Type error: invalid fn type specifier");
-                    } else {
-                        let _eff = (if (got == 3) { xa_parse_fn_type_eff(nth(2, args), None, None) } else { None });
-                        xa_norm_type_validate_core(xa_push_targs_tag(reverse(head(args)), true, cons(cons(nth(1, args), sym("fnret")), rem)), stbl, isstypes, tpset, allow_alltp, partial, pending)
-                    }
-                } else {
-                    panic!("{}", concat("Type error: invalid type expression ", expr.to_string()));
-                }
-            } else if td.is_none() {
-                if al_truthy(&(xa_prim_type_name_p(hs))) {
-                    panic!("{}", concat("Type error: Type ", concat(hs, concat(" expects 0 type arguments, got ", got.to_string()))));
-                } else if al_truthy(&(partial)) {
-                    xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, true)
-                } else {
-                    panic!("{}", concat("Type error: unknown parameterized type ", hs));
-                }
+            xa_norm_type_validate_app(expr, intarg, rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+        } else {
+            panic!("{}", concat("Type error: invalid type expression ", expr.to_string()));
+        }
+    }
+}
+
+/// Pair arm of `xa-norm-type-validate-core`: validates one parameterized application `(head args ...)` (records,
+/// singleton quotes, length-indexed vectors, unique containers, declared generics and builtin constructors) and
+/// continues the worklist. Split out so the core walker stays under the function size cap.
+pub fn xa_norm_type_validate_app(expr: Val, intarg: Val, rem: Val, stbl: Val, isstypes: Val, tpset: Val, allow_alltp: Val, partial: Val, pending: Val) -> Val {
+    let hs = string_downcase(head(expr).to_string());
+    let args = tail(expr);
+    let td = xa_lookup_tdecl_info(hs, stbl, isstypes);
+    let got = xa_list_len(args);
+    if al_truthy(&(xa_rec_type_p(expr))) {
+        xa_norm_type_validate_rec(expr, intarg, rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+    } else if al_truthy(&(xa_sym_type_quote_p(expr))) {
+        let _qn = xa_sym_type_quote_name(expr);
+        xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+    } else if (!xa_vecn_parse(expr).is_none()) {
+        let pr = xa_vecn_parse(expr);
+        let _n = xa_vecn_norm_len(pr, expr, stbl, isstypes, tpset, allow_alltp);
+        if ((al_at(hs, 0) == 33) && (!intarg.is_none())) {
+            panic!("{}", "Type error: uniqueness annotation ! is only allowed at top level");
+        } else if (nth(0, pr) == "vec") {
+            xa_norm_type_validate_core(cons(cons(nth(1, pr), true), rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
+        } else {
+            xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+        }
+    } else if ((hs.len() > 0) && (al_at(hs, 0) == 33)) {
+        if ((!intarg.is_none()) && al_truthy(&(xa_eff_list_targ_p(expr)))) {
+            xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+        } else if al_truthy(&(intarg)) {
+            panic!("{}", "Type error: uniqueness annotation ! is only allowed at top level");
+        } else {
+            let _ub = xa_type_unique_base(expr);
+            xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
+        }
+    } else if ((!td.is_none()) && (nth(1, td) > 0)) {
+        let want = nth(1, td);
+        if (!(want == got)) {
+            panic!("{}", concat("Type error: Type ", concat(hs, concat(" expects ", concat(want.to_string(), concat((if (want == 1) { " type argument, got " } else { " type arguments, got " }), got.to_string()))))));
+        } else {
+            xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
+        }
+    } else if al_truthy(&(xa_builtin_type_ctor_p(hs))) {
+        if (hs == "struct") {
+            if ((!(got == 1)) || symbolp(head(args)).is_none()) {
+                panic!("{}", "Type error: invalid struct type specifier");
             } else {
-                let want = nth(1, td);
-                if (!(want == got)) {
-                    panic!("{}", concat("Type error: Type ", concat(hs, concat(" expects ", concat(want.to_string(), concat((if (want == 1) { " type argument, got " } else { " type arguments, got " }), got.to_string()))))));
-                } else {
-                    xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
-                }
+                xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+            }
+        } else if ((hs == "vec") ||
+            (hs == "list") ||
+            (hs == "pvec") ||
+            (hs == "?") ||
+            (hs == "future") ||
+            (hs == "pid")) {
+            if (!(got == 1)) {
+                panic!("{}", concat("Type error: Type ", concat(hs, concat(" expects 1 type argument, got ", got.to_string()))));
+            } else {
+                xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
+            }
+        } else if (hs == "or") {
+            let nn = xa_or_nonnil_args(args, None);
+            if (got < 2) {
+                panic!("{}", concat("Type error: Type or expects at least 2 type arguments, got ", got.to_string()));
+            } else if nn.is_none() {
+                panic!("{}", "Type error: union type or cannot contain only nil");
+            } else {
+                xa_norm_type_validate_core(xa_push_targs_tag(reverse(nn), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
+            }
+        } else if ((hs == "map") || (hs == "pair")) {
+            if (!(got == 2)) {
+                panic!("{}", concat("Type error: Type ", concat(hs, concat(" expects 2 type arguments, got ", got.to_string()))));
+            } else {
+                xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
+            }
+        } else if (hs == "values") {
+            if (got < 1) {
+                panic!("{}", "Type error: Type values expects at least 1 type argument, got 0");
+            } else if (al_truthy(&(intarg)) && (!(al_eq(intarg, sym("fnret"))))) {
+                panic!("{}", concat("Type error: (values ...) is only allowed as a return type, got ", format_sexp(expr)));
+            } else {
+                xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
+            }
+        } else if (hs == "tuple") {
+            if (got < 1) {
+                panic!("{}", "Type error: tuple expects at least 1 type argument");
+            } else {
+                xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
+            }
+        } else if (hs == "fn") {
+            if (((!(got == 2)) && (!(got == 3))) || xa_proper_list_p(head(args)).is_none()) {
+                panic!("{}", "Type error: invalid fn type specifier");
+            } else {
+                let _eff = (if (got == 3) { xa_parse_fn_type_eff(nth(2, args), None, None) } else { None });
+                xa_norm_type_validate_core(xa_push_targs_tag(reverse(head(args)), true, cons(cons(nth(1, args), sym("fnret")), rem)), stbl, isstypes, tpset, allow_alltp, partial, pending)
             }
         } else {
             panic!("{}", concat("Type error: invalid type expression ", expr.to_string()));
         }
+    } else if td.is_none() {
+        let aar = xa_mac_assoc_arity(hs, stbl, isstypes);
+        if (!aar.is_none()) {
+            if (!(aar == got)) {
+                panic!("{}", concat("Type error: associated type ", concat(hs, concat(" expects ", concat(aar.to_string(), concat((if (aar == 1) { " type argument, got " } else { " type arguments, got " }), got.to_string()))))));
+            } else {
+                xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
+            }
+        } else if al_truthy(&(xa_prim_type_name_p(hs))) {
+            panic!("{}", concat("Type error: Type ", concat(hs, concat(" expects 0 type arguments, got ", got.to_string()))));
+        } else if al_truthy(&(partial)) {
+            xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, true)
+        } else {
+            panic!("{}", concat("Type error: unknown parameterized type ", hs));
+        }
+    } else {
+        let want = nth(1, td);
+        if (!(want == got)) {
+            panic!("{}", concat("Type error: Type ", concat(hs, concat(" expects ", concat(want.to_string(), concat((if (want == 1) { " type argument, got " } else { " type arguments, got " }), got.to_string()))))));
+        } else {
+            xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
+        }
+    }
+}
+
+/// Record arm of `xa-norm-type-validate-app`: parses the field grammar (keys, duplicates, `&open` placement),
+/// rejects `!record` below the top level and an undeclared row variable, and queues every field type as a type
+/// argument.
+pub fn xa_norm_type_validate_rec(expr: Val, intarg: Val, rem: Val, stbl: Val, isstypes: Val, tpset: Val, allow_alltp: Val, partial: Val, pending: Val) -> Val {
+    let pr = xa_rec_parse(expr);
+    let rv = xa_rec_p_row(pr);
+    if ((!intarg.is_none()) && al_truthy(&(xa_rec_unique_p(expr)))) {
+        panic!("{}", "Type error: uniqueness annotation ! is only allowed at top level");
+    } else if ((!rv.is_none()) &&
+        (!stbl.is_none()) &&
+        (if (!tpset.is_none()) { xa_sb_has_p(rv, tpset) } else { None }).is_none() &&
+        (if al_truthy(&(allow_alltp)) { xa_all_tparams_has_p(rv, stbl, isstypes) } else { None }).is_none()) {
+        panic!("{}", concat("Type error: row variable ", concat(rv, " is not declared in the header")));
+    } else {
+        xa_norm_type_validate_core(xa_push_targs_tag(reverse(xa_rec_raw_field_types(expr)), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
     }
 }
 
@@ -3177,6 +3288,8 @@ pub fn xa_norm_type_in(typ: Val, stbl: Val, isstypes: Val, tpset: Val, allow_all
     } else if (!xa_vecn_parse(typ).is_none()) {
         let pr = xa_vecn_parse(typ);
         xa_vecn_desc(nth(0, pr), xa_vecn_norm_len(pr, typ, stbl, isstypes, tpset, allow_alltp))
+    } else if al_truthy(&(xa_rec_type_p(typ))) {
+        xa_rec_code(typ, vec![stbl, isstypes, tpset, allow_alltp])
     } else if al_truthy(&(xa_type_is_unique_p(typ))) {
         xa_type_unique_base(typ)
     } else if stringp(typ) {
@@ -3398,6 +3511,8 @@ pub fn xa_typ_compat_core_p(t1: Val, t2: Val) -> Val {
         true
     } else if al_truthy(&(xa_sym_widen_ok_p(t1, t2))) {
         true
+    } else if (al_truthy(&(xa_typ_rec_code_p(t1))) || al_truthy(&(xa_typ_rec_code_p(t2)))) {
+        (if al_truthy(&(xa_typ_map_like_p(t1))) { xa_typ_map_like_p(t2) } else { None })
     } else if (al_truthy(&(xa_typ_is_vecn_p(t1))) || al_truthy(&(xa_typ_is_vecn_p(t2)))) {
         xa_typ_vecn_compat_p(t1, t2)
     } else if (al_truthy(&(xa_typ_is_struct_p(t1))) && (t2 == "vec")) {

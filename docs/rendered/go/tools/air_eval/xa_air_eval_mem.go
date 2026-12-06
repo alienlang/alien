@@ -123,19 +123,53 @@ func alInt(x any) int64 {
 	switch v := x.(type) {
 	case int64:
 		return v
+	case int:
+		return int64(v)
 	case float64:
 		return int64(v)
+	case string:
+		var n int64
+		neg := false
+		i := 0
+		if i < len(v) && v[i] == '-' { neg = true; i++ }
+		for ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }
+		if neg { return -n }
+		return n
 	default:
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -155,10 +189,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alApply(fn any, args any) any { _ = args; return fn }
@@ -166,6 +202,28 @@ func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Initial virtual heap bump pointer (0x10000000) above the raw data segment.
 func xaireHpInit() int64 {
@@ -289,7 +347,7 @@ func xaireWriteByte(mem XaaeMemMap, addr any, b any) XaaeMemMap {
 	sh := xairePow2((off * 8))
 	oldb := alMod(alDiv(u, sh), 256)
 	nu := ((u - (oldb * sh)) + (alMod(b, 256) * sh))
-	return alPut(mem, waddr, []any{alSym("wraw"), nu})
+	return alNarrow[XaaeMemMap](alPut(mem, waddr, []any{alSym("wraw"), nu}))
 }
 
 // Tail-recursively reads n little-endian bytes from virtual memory into an unsigned integer.
@@ -351,20 +409,20 @@ func xaireMemLoad(mem XaaeMemMap, addr any, ty any) any {
 // Stores a typed AIR value into virtual memory, using wval for aligned val stores and little-endian bytes otherwise.
 func xaireMemStore(mem XaaeMemMap, addr any, ty any, v any) XaaeMemMap {
 	if (alEqual(ty, "val") && (alMod(addr, 8) == 0)) {
-		return alPut(mem, addr, []any{alSym("wval"), v})
+		return alNarrow[XaaeMemMap](alPut(mem, addr, []any{alSym("wval"), v}))
 	} else if alEqual(ty, "val") {
 		return xaireWriteBytesLeLoop(mem, addr, xaireValToWord64(v), 0, 8)
 	} else if alEqual(ty, "ptr") {
 		u := xaireUwrap(xaireUnwrapInt(v), 64)
 		if (alMod(addr, 8) == 0) {
-			return alPut(mem, addr, []any{alSym("wraw"), u})
+			return alNarrow[XaaeMemMap](alPut(mem, addr, []any{alSym("wraw"), u}))
 		} else {
 			return xaireWriteBytesLeLoop(mem, addr, u, 0, 8)
 		}
 	} else if alEqual(ty, "f64") {
 		u := xaireF64ToBits(xaireUnwrapF64(v))
 		if (alMod(addr, 8) == 0) {
-			return alPut(mem, addr, []any{alSym("wraw"), u})
+			return alNarrow[XaaeMemMap](alPut(mem, addr, []any{alSym("wraw"), u}))
 		} else {
 			return xaireWriteBytesLeLoop(mem, addr, u, 0, 8)
 		}
@@ -376,7 +434,7 @@ func xaireMemStore(mem XaaeMemMap, addr any, ty any, v any) XaaeMemMap {
 	} else if alEqual(ty, "i64") {
 		u := xaireUwrap(xaireUnwrapInt(v), 64)
 		if (alMod(addr, 8) == 0) {
-			return alPut(mem, addr, []any{alSym("wraw"), u})
+			return alNarrow[XaaeMemMap](alPut(mem, addr, []any{alSym("wraw"), u}))
 		} else {
 			return xaireWriteBytesLeLoop(mem, addr, u, 0, 8)
 		}
@@ -599,7 +657,7 @@ func xaireVecElemP(ty any) bool {
 // Parses an AIR scalar type name or SIMD vector type form `(v|vec ELEM LANES)`.
 func xaireParseType(form any) XaaeParseRes {
 	if symbolp(form) {
-		s := symbolToString(form)
+		s := alStr(form)
 		if alTruthy(xaireScalarTypeP(s)) {
 			return xaireOk(s)
 		} else {
@@ -643,7 +701,7 @@ func xaireFactValidStrP(s any) bool {
 // Parses a single AIR fact annotation: bare fact name or structured `(kind K)`, `(tag N)`, `(range LO HI)`, `(len-of V)`.
 func xaireParseFact(form any) XaaeParseRes {
 	if symbolp(form) {
-		s := symbolToString(form)
+		s := alStr(form)
 		if alTruthy(xaireFactValidStrP(s)) {
 			return xaireOk(s)
 		} else {
@@ -853,7 +911,7 @@ func xaireParseFOperand(v any) XaaeParseRes {
 	} else if numberp(v) {
 		return xaireOk([]any{alSym("imm-f"), f64(v)})
 	} else if (symbolp(v) || stringp(v)) {
-		s := func() any { if symbolp(v) { return symbolToString(v) }; return v }()
+		s := func() any { if symbolp(v) { return alStr(v) }; return v }()
 		fv := xaireParseF64Str(s)
 		if f64p(fv) {
 			return xaireOk([]any{alSym("imm-f"), fv})
@@ -872,7 +930,7 @@ func xaireParseSimpleOp(form any) XaaeParseRes {
 	} else if alEqual(form, true) {
 		return xaireOk([]any{alSym("imm-t")})
 	} else if symbolp(form) {
-		s := symbolToString(form)
+		s := alStr(form)
 		if (alLen(s) > 0) {
 			return xaireOk([]any{alSym("var"), s})
 		} else {
@@ -896,7 +954,7 @@ func xaireParseSimpleOp(form any) XaaeParseRes {
 		} else if (alEqual(hd, "sym") && (n == 2)) {
 			v := nth(1, form)
 			if symbolp(v) {
-				return xaireOk([]any{alSym("imm-sym"), symbolToString(v)})
+				return xaireOk([]any{alSym("imm-sym"), alStr(v)})
 			} else if stringp(v) {
 				return xaireOk([]any{alSym("imm-sym"), stringDowncase(v)})
 			} else {
@@ -1055,7 +1113,7 @@ func xaireParseTypeArg0(a0 any) XaaeParseRes {
 // Parses a leading bare symbol or string name as an `imm-sym` node, falling back to general operand parsing.
 func xaireParseSymArg0(a0 any) XaaeParseRes {
 	if (symbolp(a0) && (!(alEqual(a0, true)))) {
-		s := symbolToString(a0)
+		s := alStr(a0)
 		if (alLen(s) > 0) {
 			return xaireOk([]any{alSym("imm-sym"), s})
 		} else {
@@ -1109,7 +1167,7 @@ func xaireParseSwKey(k any) XaaeParseRes {
 	} else if numberp(k) {
 		return xaireOk([]any{alSym("k-int"), k})
 	} else if symbolp(k) {
-		return xaireOk([]any{alSym("k-sym"), symbolToString(k)})
+		return xaireOk([]any{alSym("k-sym"), alStr(k)})
 	} else if stringp(k) {
 		return xaireOk([]any{alSym("k-str"), k})
 	} else if (pairp(k) && alTruthy(xaireProperListP(k)) && (xaireListLen(k) == 2)) {
@@ -1438,7 +1496,7 @@ func xaireParseOpArgs(op string, rawArgs XaaeAnyList) XaaeParseRes {
 				(pairp(a0) && alTruthy(xaireProperListP(a0)) && alEqual(xaireIdentStr(alHead(a0)), "sym")))) {
 			return xaireParseSym0Rest(a0, rest)
 		} else if (alEqual(op, "l.fence") && (n == 1) && symbolp(a0)) {
-			return xaireOk([]any{[]any{alSym("imm-sym"), symbolToString(a0)}})
+			return xaireOk([]any{[]any{alSym("imm-sym"), alStr(a0)}})
 		} else if (alEqual(op, "h.struct.new") || (alEqual(op, "h.struct.get") && (n == 3))) {
 			k0 := xaireIdentStr(a0)
 			if (stringp(k0) && (!(xaireKindInfo(k0) == nil))) {
@@ -1488,7 +1546,7 @@ func xaireSplitTailClauses(revXs XaaeAnyList, clauses XaaeAnyList) struct{ Head 
 	if (pairp(revXs) && alTruthy(xaireClauseHeadP(alHead(revXs)))) {
 		return xaireSplitTailClauses(alTail(revXs), alCons(alHead(revXs), clauses))
 	} else {
-		return alCons(reverse(revXs), clauses)
+		return struct{ Head XaaeAnyList; Tail XaaeAnyList }{Head: reverse(revXs), Tail: clauses}
 	}
 }
 
@@ -2680,7 +2738,7 @@ func xaireDropCatchesForFrame(kstk XaaeAnyList, rfid int64) XaaeAnyList {
 // Unwinds the arena stack down to a saved catch depth, marking all unwound arena generations dead.
 func xaireUnwindArenasTo(astk XaaeArenaStack, targetDepth int64, dgen XaaeGenSet) struct{ Head XaaeArenaStack; Tail XaaeGenSet } {
 	if (xaireListLen(astk) <= targetDepth) {
-		return alCons(astk, dgen)
+		return struct{ Head XaaeArenaStack; Tail XaaeGenSet }{Head: astk, Tail: dgen}
 	} else {
 		return xaireUnwindArenasTo(alTail(astk), targetDepth, alPut(dgen, alHead(alHead(astk)), true))
 	}
@@ -3008,7 +3066,7 @@ func xaireRtF64ToInt(fv float64, astk XaaeArenaStack) any {
 			})
 		}
 	} else {
-		iv := f64ToInt(fv)
+		iv := alInt(fv)
 		return alValues(true, []any{func() any { if alTruthy(xaireFixnumP(iv)) { return iv }; return xaireWrapArena(iv, astk) }()})
 	}
 }
@@ -4079,7 +4137,7 @@ func xaireHrefOpaqueSexp(addr any, hk int64, mem XaaeMemMap) string {
 	if (hk == 168) {
 		mlen := xaireUnwrapInt(xaireMemLoad(mem, (addr + 8), "i64"))
 		if (numberp(mlen) && (mlen >= 0)) {
-			return alCat("#<map:", alCat(numberToString(mlen), ">"))
+			return alCat("#<map:", alCat(alStr(mlen), ">"))
 		} else {
 			return "#<obj>"
 		}
@@ -4099,7 +4157,7 @@ func xaireHrefOpaqueSexp(addr any, hk int64, mem XaaeMemMap) string {
 			}
 		}()
 		if (numberp(vlen) && (vlen >= 0)) {
-			return alCat(pfx, alCat(numberToString(vlen), ">"))
+			return alCat(pfx, alCat(alStr(vlen), ">"))
 		} else {
 			return "#<obj>"
 		}
@@ -4111,7 +4169,7 @@ func xaireHrefOpaqueSexp(addr any, hk int64, mem XaaeMemMap) string {
 			u := xaireUwrap(pv, 64)
 			hi := alDiv(u, 4294967296)
 			lo := alMod(u, 4294967296)
-			return alCat("#<pid:", alCat(numberToString(hi), alCat(".", alCat(numberToString(lo), ">"))))
+			return alCat("#<pid:", alCat(alStr(hi), alCat(".", alCat(alStr(lo), ">"))))
 		} else {
 			return "#<obj>"
 		}
@@ -4408,7 +4466,7 @@ func xaireCollectReifiedPair(p any, acc XaaeAnyList) struct{ Head XaaeAnyList; T
 	if (pairp(p) && (!(alEq(alHead(p), xaireFmtRawTag)))) {
 		return xaireCollectReifiedPair(alTail(p), alCons(alHead(p), acc))
 	} else {
-		return alCons(acc, p)
+		return struct{ Head XaaeAnyList; Tail any }{Head: acc, Tail: p}
 	}
 }
 
@@ -4498,7 +4556,7 @@ func xaireApplyRawSubs(text string, subs XaaePairList[string, string]) string {
 func xaireSubstRawLoop(mode AlSym, v any, stk XaaeAnyList, pfx string, idx int64, subs XaaePairList[string, string]) any {
 	if alEq(mode, alSym("enter")) {
 		if (pairp(v) && alEq(alHead(v), xaireFmtRawTag)) {
-			tok := alCat(pfx, alCat(numberToString(idx), "z"))
+			tok := alCat(pfx, alCat(alStr(idx), "z"))
 			return xaireSubstRawLoop(
 				alSym("ret"),
 				alSym(tok),
@@ -4617,13 +4675,13 @@ func xaireRtTextOp(rname string, vals XaaeAnyList, dgen XaaeGenSet, agen XaaeInt
 				return nil, v
 			} else if alEqual(rname, "rt_b_number_to_string") {
 				if numberp(v) {
-					return true, []any{xaireWrapArena(numberToString(v), astk)}
+					return true, []any{xaireWrapArena(alStr(v), astk)}
 				} else {
 					return nil, []any{alSym("trap"), "type", "Expected integer\n"}
 				}
 			} else if alEqual(rname, "rt_b_symbol_to_string") {
 				if ((v == nil) || symbolp(v)) {
-					return true, []any{func() any { if (v == nil) { return "nil" }; return symbolToString(v) }()}
+					return true, []any{func() any { if (v == nil) { return "nil" }; return alStr(v) }()}
 				} else {
 					return nil, []any{alSym("trap"), "type", "Runtime type error\n"}
 				}

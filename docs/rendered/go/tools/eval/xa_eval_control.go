@@ -136,7 +136,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -158,7 +182,7 @@ func alListHeadOr(xs any, d any) any {
 }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -178,7 +202,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alApply(fn any, args any) any { _ = args; return fn }
 func alCatchReturn(fn func() any) (res any) {
 	defer func() {
@@ -312,7 +336,7 @@ func xaeEvalSeqD(forms any, lenv any, genv any, d int64) any {
 	} else if (alTail(forms) == nil) {
 		return xaeEvalRawD(alHead(forms), lenv, genv, d)
 	} else {
-		_v, ng := xaeEvalNtRawD(alHead(forms), lenv, genv, d)
+		_, ng := xaeEvalNtRawD(alHead(forms), lenv, genv, d)
 		return xaeEvalSeqD(alTail(forms), lenv, ng, d)
 	}
 }
@@ -395,7 +419,7 @@ func xaeEvalLetBndsD(bnds any, lenv any, genv any, d int64, bodyEnv XaeLenv, see
 				rest := alTail(bnds)
 				ng1 := xaeGenvMarkHotIf(vsym, ng0)
 				nextEnv := alCons(alCons(vsym, v), bodyEnv)
-				_ok, ng := xaeT12CheckTypedBinder(alHead(b), alCons(alCons(vsym, v), lenv), ng1, who)
+				_, ng := xaeT12CheckTypedBinder(alHead(b), alCons(alCons(vsym, v), lenv), ng1, who)
 				if (rest == nil) {
 					return alValues(nextEnv, ng)
 				} else {
@@ -432,7 +456,7 @@ func xaeEvalLetstarBndsD(bnds any, lenv any, genv any, d int64) any {
 				v, ng0 := xaeEvalNtD(alHead(alTail(b)), lenv, genv, d)
 				nlenv := alCons(alCons(vsym, v), lenv)
 				ng1 := xaeGenvMarkHotIf(vsym, ng0)
-				_ok, ng2 := xaeT12CheckTypedBinder(lhs, nlenv, ng1, "let*")
+				_, ng2 := xaeT12CheckTypedBinder(lhs, nlenv, ng1, "let*")
 				return xaeEvalLetstarBndsD(alTail(bnds), nlenv, ng2, d)
 			} else {
 				return xaeRaise(alCat("Invalid let* binding: ", xaeFormatSexp(b)))
@@ -919,8 +943,8 @@ func xaeApplyDescD(desc any, argVals any, genv any, d int64) any {
 				}
 			} else {
 				gSync := xaeSyncDepth(useGenv, d)
-				_rq, ng1 := func() any { if ((reqs == nil) || (chkCtr == nil)) { return alValues(true, gSync) }; return xaeCheckContractList(reqs, callLenv, gSync, "requires", cname) }()
-				_dc, ng2 := func() any { if ((decs == nil) || (chkCtr == nil)) { return alValues(true, ng1) }; return xaeCheckDecreasesList(decs, callLenv, ng1, cname) }()
+				_, ng1 := func() any { if ((reqs == nil) || (chkCtr == nil)) { return alValues(true, gSync) }; return xaeCheckContractList(reqs, callLenv, gSync, "requires", cname) }()
+				_, ng2 := func() any { if ((decs == nil) || (chkCtr == nil)) { return alValues(true, ng1) }; return xaeCheckDecreasesList(decs, callLenv, ng1, cname) }()
 				if ((ens == nil) || (chkCtr == nil)) {
 					if alTruthy(sameEnv) {
 						ng2u := xaeUnsyncDepth(useGenv, gSync, ng2)
@@ -930,13 +954,13 @@ func xaeApplyDescD(desc any, argVals any, genv any, d int64) any {
 							return xaeEvalSeqD(body, callLenv, ng2u, d)
 						}
 					} else {
-						res, _ng3 := func() any { if alTruthy(hasRt) { return xaeEvalSeqRtD(body, callLenv, ng2, rt, cname, d) }; return xaeEvalSeqD(body, callLenv, ng2, d) }()
+						res, _ := func() any { if alTruthy(hasRt) { return xaeEvalSeqRtD(body, callLenv, ng2, rt, cname, d) }; return xaeEvalSeqD(body, callLenv, ng2, d) }()
 						return alValues(res, genv)
 					}
 				} else {
 					res, ng3 := func() any { if alTruthy(hasRt) { return xaeEvalSeqRtD(body, callLenv, ng2, rt, cname, d) }; return xaeEvalSeqD(body, callLenv, ng2, d) }()
 					ensLenv := xaeT12BindEnsResults(res, callLenv)
-					_en, ng4 := xaeCheckContractList(ens, ensLenv, ng3, "ensures", cname)
+					_, ng4 := xaeCheckContractList(ens, ensLenv, ng3, "ensures", cname)
 					return alValues(res, func() any { if alTruthy(sameEnv) { return xaeUnsyncDepth(useGenv, gSync, ng4) }; return genv }())
 				}
 			}
@@ -977,7 +1001,7 @@ func xaeApplyDescD(desc any, argVals any, genv any, d int64) any {
 		if (!(ptypes == nil)) {
 			xaeCheckPtypes(ptypes, argVals, smap, cname)
 		}
-		_rq, ng := func() any { if ((reqs == nil) || (xaeGenvCtr(genv) == nil)) { return alValues(true, genv) }; return xaeCheckContractList(reqs, clenv, genv, "requires", cname) }()
+		_, ng := func() any { if ((reqs == nil) || (xaeGenvCtr(genv) == nil)) { return alValues(true, genv) }; return xaeCheckContractList(reqs, clenv, genv, "requires", cname) }()
 		return alValues(xaeMakeRawStruct(rkind, alApply(vec, alCons(tag, argVals))), ng)
 	} else if alEq(kind, alSym("xae-trait-disp")) {
 		tr := alAt(desc, 1)
@@ -989,19 +1013,24 @@ func xaeApplyDescD(desc any, argVals any, genv any, d int64) any {
 			return xaeRaise(alCat("Type error: trait method ", m, " expects ", alStr(ar), " arguments"))
 		} else {
 			smap := xaeGenvStructs(genv)
-			sv := nth(self, argVals)
-			rty := xaeTraitDispKey(tr, m, self, argVals, smap)
-			ty := func() any { if (rty == nil) { return xaeTraitValTyname(sv, smap) }; return rty }()
-			impl := func() any { if (rty == nil) { return nil }; return xaeLookupImpl(tr, ty, smap) }()
-			if (impl == nil) {
-				return xaeRaise(alCat("Type error: type ", ty, " does not implement trait ", tr, " (calling trait method ", m, ")"))
+			trec := xaeLookupTrait(tr, smap)
+			if ((!(trec == nil)) && alTruthy(xaeT15MpTraitP(trec))) {
+				return xaeT15DispMp(trec, tr, m, argVals, smap, genv, d)
 			} else {
-				fn := func() any { if (alGet(impl, alSym(m)) == nil) { return nil }; return alGet(xaeGenvBindings(genv), xaeImplFnSym(tr, ty, m)) }()
-				if (!alTruthy(functionp(fn))) {
-					return xaeRaise(alCat("Type error: impl of trait ", tr, " for type ", ty, " defines no method ", m))
+				sv := nth(self, argVals)
+				rty := xaeTraitDispKey(tr, m, self, argVals, smap)
+				ty := func() any { if (rty == nil) { return xaeTraitValTyname(sv, smap) }; return rty }()
+				impl := func() any { if (rty == nil) { return nil }; return xaeLookupImpl(tr, ty, smap) }()
+				if (impl == nil) {
+					return xaeRaise(alCat("Type error: type ", ty, " does not implement trait ", tr, " (calling trait method ", m, ")"))
 				} else {
-					_at := xaeTraitChkArgTys(tr, m, ty, argVals, smap)
-					return xaeApplyTailD(fn, argVals, genv, d)
+					fn := func() any { if (alGet(impl, alSym(m)) == nil) { return nil }; return alGet(xaeGenvBindings(genv), xaeImplFnSym(tr, ty, m)) }()
+					if (!alTruthy(functionp(fn))) {
+						return xaeRaise(alCat("Type error: impl of trait ", tr, " for type ", ty, " defines no method ", m))
+					} else {
+						_at := xaeTraitChkArgTys(tr, m, ty, argVals, smap)
+						return xaeApplyTailD(fn, argVals, genv, d)
+					}
 				}
 			}
 		}
@@ -1105,7 +1134,7 @@ func xaeCallPlainD(desc any, args any, lenv any, genv any, d int64) any {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeCallFnDirectD(fn any, args any, lenv any, genv any, d int64) any {
 	if (!alTruthy(functionp(fn))) {
-		_argVals, _ng := xaeEvalArgsD(args, lenv, genv, d)
+		_, _ = xaeEvalArgsD(args, lenv, genv, d)
 		return xaeRaise("Not callable")
 	} else {
 		desc := fn()
@@ -1681,6 +1710,7 @@ func xaeKnownTypeSymP(sym any) any {
 			alEqual(s, "vector") ||
 			alEqual(s, "pvec") ||
 			alEqual(s, "map") ||
+			alEqual(s, "record") ||
 			alEqual(s, "pid") ||
 			alEqual(s, "any") ||
 			alEqual(s, "t") ||
@@ -1761,6 +1791,7 @@ func xaeUserTypeNameClashP(sym any) bool {
 func xaeTypeFbipBaseP(s any) any {
 	return (alEqual(s, "vec") ||
 		alEqual(s, "map") ||
+		alEqual(s, "record") ||
 		alEqual(s, "strbuf") ||
 		alEqual(s, "i64-vec") ||
 		alEqual(s, "f64-vec") ||
@@ -2298,7 +2329,9 @@ func xaeParseTparamsLoop(ps any, nstr any, seen any, acc any) any {
 		} else {
 			raw := alStr(p)
 			low := stringDowncase(raw)
-			if ((alLen(raw) == 0) || (stringFind(raw, "/", 0) >= 0)) {
+			if alTruthy(xaeT15KwSymP(low)) {
+				return xaeRaise(alCat("Type error: keyword ", low, " is not a type parameter"))
+			} else if ((alLen(raw) == 0) || (stringFind(raw, "/", 0) >= 0)) {
 				return xaeRaise(alCat("Type error: invalid type parameter ", raw, " in ", nstr))
 			} else if (alAt(raw, 0) == 33) {
 				base := func() any { if (alLen(low) > 1) { return alSub(low, 1, alLen(low)) }; return "" }()
@@ -2368,11 +2401,11 @@ func xaeParseTconEntry(p any, nstr string, seen any) any {
 	}
 }
 
-// Validates generic type parameters, `(a Trait ...)` trait constraints, and !-prefixed effect parameters in a
-// def/defun header, returning (values tparams eparams constraints).
-func xaeParseFnTparamsLoop(ps any, nstr any, seen any, tpacc any, epacc any, cacc any) (any, any, any) {
+// Validates generic type parameters, `(a Trait ...)` trait constraints, `:where` constraints, and `!`-prefixed effect
+// parameters in a def/defun header, returning (values tparams eparams constraints where-constraints).
+func xaeParseFnTparamsLoop(ps any, nstr any, seen any, tpacc any, epacc any, cacc any) (any, any, any, any) {
 	if (ps == nil) {
-		return reverse(tpacc), reverse(epacc), reverse(cacc)
+		return reverse(tpacc), reverse(epacc), reverse(cacc), nil
 	} else {
 		p := alHead(ps)
 		if pairp(p) {
@@ -2390,7 +2423,12 @@ func xaeParseFnTparamsLoop(ps any, nstr any, seen any, tpacc any, epacc any, cac
 		} else {
 			raw := alStr(p)
 			low := stringDowncase(raw)
-			if ((alLen(raw) == 0) || (stringFind(raw, "/", 0) >= 0)) {
+			if alEqual(low, ":where") {
+				wc := xaeT15ParseWhereTail(alTail(ps), nstr, seen)
+				return reverse(tpacc), reverse(epacc), reverse(cacc), wc
+			} else if alTruthy(xaeT15KwSymP(low)) {
+				return xaeRaise(alCat("Type error: keyword ", low, " is not a type parameter"))
+			} else if ((alLen(raw) == 0) || (stringFind(raw, "/", 0) >= 0)) {
 				return xaeRaise(alCat("Type error: invalid type parameter ", raw, " in ", nstr))
 			} else if (alAt(raw, 0) == 33) {
 				base := func() any { if (alLen(low) > 1) { return alSub(low, 1, alLen(low)) }; return "" }()
@@ -2419,12 +2457,16 @@ func xaeParseFnTparamsLoop(ps any, nstr any, seen any, tpacc any, epacc any, cac
 // Parses a struct or data type header (bare name or generic (Name T ...)) into #(name arity tparams).
 func xaeParseTypeHdr(hdr any, errpfx any) any {
 	if (symbolp(hdr) && (!(hdr == nil))) {
-		return []any{stringDowncase(alStr(hdr)), 0, nil}
+		raw := alStr(hdr)
+		_chk := xaeT15ChkDeclTypeName(raw, errpfx)
+		return []any{stringDowncase(raw), 0, nil}
 	} else if (pairp(hdr) &&
 		(xaeProperListLenLoop(hdr, 0) >= 0) &&
 		symbolp(alHead(hdr)) &&
 		(!(alHead(hdr) == nil))) {
-		nstr := stringDowncase(alStr(alHead(hdr)))
+		raw := alStr(alHead(hdr))
+		_chk := xaeT15ChkDeclTypeName(raw, errpfx)
+		nstr := stringDowncase(raw)
 		if (!pairp(alTail(hdr))) {
 			return xaeRaise(alCat("Type error: generic ", nstr, " expects at least 1 type parameter"))
 		} else {
@@ -2447,11 +2489,11 @@ func xaeDefHdrName(hdr any) any {
 	}
 }
 
-// Parses a def/def-/defun/defun-local header (name or (name tp1 (tp2 Trait ...) ... !e ...)) into
-// #(name-sym tparams tpset eparams effset constraints).
+// Parses a def/def-/defun/defun-local header (name or (name tp1 (tp2 Trait ...) ... !e ... [:where ...])) into
+// #(name-sym tparams tpset eparams effset constraints where-constraints).
 func xaeParseFnHdr(hdr any) any {
 	if (symbolp(hdr) && (!(hdr == nil))) {
-		return []any{hdr, nil, map[any]any{}, nil, map[any]any{}, nil}
+		return []any{hdr, nil, map[any]any{}, nil, map[any]any{}, nil, nil}
 	} else if pairp(hdr) {
 		if (xaeProperListLenLoop(hdr, 0) < 0) {
 			return xaeRaise("Type error: malformed generic function header")
@@ -2461,15 +2503,10 @@ func xaeParseFnHdr(hdr any) any {
 			return xaeRaise(alCat("Type error: generic ", stringDowncase(alStr(alHead(hdr))), " expects at least 1 type parameter"))
 		} else {
 			nstr := stringDowncase(alStr(alHead(hdr)))
-			tps, eps, cns := xaeParseFnTparamsLoop(alTail(hdr), nstr, map[any]any{}, nil, nil, nil)
-			return []any{
-				alHead(hdr),
-				tps,
-				xaeTparamSet(tps, map[any]any{}),
-				eps,
-				xaeTparamSet(eps, map[any]any{}),
-				cns,
-			}
+			tps, eps, cns, wcons := xaeParseFnTparamsLoop(alTail(hdr), nstr, map[any]any{}, nil, nil, nil)
+			tpset := xaeTparamSet(tps, map[any]any{})
+			cns2 := xaeT15MergeUnaryWcons(wcons, tpset, cns)
+			return []any{alHead(hdr), tps, tpset, eps, xaeTparamSet(eps, map[any]any{}), cns2, wcons}
 		}
 	} else {
 		return xaeRaise("defun requires name, params, and body")

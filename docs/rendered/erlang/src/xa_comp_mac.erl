@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 188 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 193 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([make_xa_cmod/27, xa_cmod_with_v/2, xa_cmod_xcmcode/1, xa_cmod_xcmcold/1, xa_cmod_xcmid/1, xa_cmod_xcmfuns/1, xa_cmod_xcmfunord/1, xa_cmod_xcmglobs/1, xa_cmod_xcmglobord/1, xa_cmod_xcmtops/1, xa_cmod_xcmlams/1, xa_cmod_xcmsyms/1, xa_cmod_xcmsymord/1, xa_cmod_xcmstrs/1, xa_cmod_xcmstrord/1, xa_cmod_xcmbigs/1, xa_cmod_xcmbigord/1, xa_cmod_xcmquos/1, xa_cmod_xcmdata/1, xa_cmod_xcminline/1, xa_cmod_xcmlocals/1, xa_cmod_xcmexports/1, xa_cmod_xcmfixparams/1, xa_cmod_xcmprof/1, xa_cmod_xcmobjpfx/1, xa_cmod_xcmpure/1, xa_cmod_xcmo2/1, xa_cmod_o2_p/1, xa_cmod_lintbl/1, xa_cmod_typtbl/1, xa_cmod_cflags/1, xa_cmod_contracts_p/1, xa_cmod_caps/1, xa_cmod_sandbox_p/1, xa_cmod_trace_fn/1, xa_trace_std_helper_p/1, xa_trace_matches_p/2, xa_nth_safe/2, xa_check_strict_notc_conflict/1, xa_cmod_retguard/1, xa_cmod_extra/1, xa_cmod_set_o2/2, xa_cmod_set_lintbl/2, xa_cmod_set_typtbl/2, xa_cmod_set_cflags/2, xa_cmod_set_extra/2, xa_cmod_utbl/1, xa_cmod_set_utbl/2, xa_cmod_fncaps/1, xa_cmod_set_fncaps/2, xa_cmod_ffi/1, xa_cmod_set_ffi/2, make_xa_fnctx/14, xa_fnctx_xfcfn/1, xa_fnctx_xfcbodylbl/1, xa_fnctx_xfcenv/1, xa_fnctx_xfcparlocs/1, xa_fnctx_xfcslot/1, xa_fnctx_xfcmaxslot/1, xa_fnctx_xfcboxed/1, xa_fnctx_xfccapt/1, xa_fnctx_xfcparams/1, xa_fnctx_xfcmut/1, xa_fnctx_xfcleaf/1, xa_fnctx_xfcfreeregs/1, xa_fnctx_xfcinlinedepth/1, xa_fnctx_xfcfix/1, xa_upd_assoc_get/2, xa_upd_parse_kvs/3, xa_upd_build_args/4, xa_cmod_fields_alist/0, xa_fnctx_fields_alist/0, xa_cmod_new/0, xa_cmod_next_id/1, xa_cmod_label/2, xa_cmod_emit/2, xa_cmod_emit_data/2, xa_cmod_intern_sym/2, xa_cmod_intern_str/2, xa_cmod_intern_big/2, xa_cmod_add_quote/2, xa_fixnum_fits/1, xa_builtin_info_a/1, xa_builtin_info_b/1, xa_builtin_info_c/1, xa_builtin_info_e/1, xa_builtin_info_fx/1, xa_builtin_info_f64/1, xa_builtin_info_f32/1, xa_builtin_info_ffi/1, xa_builtin_info_f/1, xa_builtin_info_fd/1, xa_builtin_info_m/1, xa_builtin_info_n/1, xa_builtin_info_p/1, xa_builtin_info_r/1, xa_builtin_info_st/1, xa_builtin_info_sy/1, xa_builtin_info_sl/1, xa_builtin_info_s/1, xa_builtin_info_v/1, xa_builtin_info_i32/1, xa_builtin_info_i/1, xa_builtin_info_u8/1, xa_builtin_info_u/1, xa_builtin_info_under/1, xa_builtin_info/1, xa_builtin_arity_range/2, xa_arity_error/3, xa_arity_check/3, xa_type_fbip_base_p/1, xa_type_is_unique_p/1, xa_type_unique_base/1, xa_builtin_type_ctor_p/1, xa_numeric_type_name_p/1, xa_builtin_type_name_p/1, xa_num_prim_name_p/1, xa_prim_type_name_p/1, xa_tdecl_any_p/2, xa_prim_type_name_in_p/3, xa_split_mod_prefix_loop/3, xa_split_mod_prefix/1, xa_str_list_to_avl/2, xa_proper_list_p/1, xa_parse_tparams_loop/4, xa_parse_tparams_ord_loop/5, xa_hdr_tparams_only/2, xa_hdr_effparams_only/2, xa_parse_type_hdr/2, xa_tr_cnames_ok_p/1, xa_tr_hdr_param_sym/2, xa_parse_fn_tparams_loop/6, xa_parse_fn_hdr/2, xa_fn_eff_list_syntax_p/1, xa_eff_token_name/1, xa_fn_eff_syntax_p/1, xa_parse_fn_type_eff_list/6, xa_parse_fn_type_eff/3, xa_lookup_tdecl_info/3, xa_or_nonnil_args/2, xa_or_nil_members_as_type/2, xa_all_tparams_has_p/3, xa_push_targs_tag/3, xa_ret_mentions_result_loop/1, xa_ret_mentions_result_p/1, xa_eff_list_targ_p/1, xa_is_type_expr_loop/6, xa_norm_type_validate_loop/5, xa_norm_type_validate_core/7, xa_norm_type_val_in/5, xa_norm_opt_type_in/5, xa_norm_or_desc_p/1, xa_norm_or_trivial_p/1, xa_norm_desc_member_p/2, xa_norm_or_add/2, xa_norm_or_add_list/2, xa_norm_or_fin/2, xa_norm_or_members/6, xa_norm_or_type_in/5, xa_norm_type_in/5, xa_norm_sym_type/1, xa_typ_name/1, xa_typ_desc_name/1, xa_typ_name_join/2, xa_typ_is_struct_p/1, xa_typ_is_opt_p/1, xa_typ_opt_inner/1, xa_typ_is_tup_p/1, xa_typ_num_widen_ok_p/2, xa_typ_compat_core_p/2, xa_typ_compat_p/2, xa_typ_struct_rec/2, xa_typ_data_rec/2, xa_typ_struct_nf/2, xa_typ_all_f64_fields_loop/2, xa_typ_all_f64_fields_p/1, xa_typ_stypes_generic_p/2, xa_typ_struct_generic_p/2, xa_typ_struct_all_f64_p/2, xa_typ_all_i64_fields_loop/2, xa_typ_all_i64_fields_p/1, xa_typ_struct_all_i64_p/2, xa_typ_builtin_ret_fix/2, xa_typ_builtin_ret_bool/2, xa_typ_builtin_ret_str/2, xa_typ_builtin_ret/2]).
+-export([make_xa_cmod/27, xa_cmod_with_v/2, xa_cmod_xcmcode/1, xa_cmod_xcmcold/1, xa_cmod_xcmid/1, xa_cmod_xcmfuns/1, xa_cmod_xcmfunord/1, xa_cmod_xcmglobs/1, xa_cmod_xcmglobord/1, xa_cmod_xcmtops/1, xa_cmod_xcmlams/1, xa_cmod_xcmsyms/1, xa_cmod_xcmsymord/1, xa_cmod_xcmstrs/1, xa_cmod_xcmstrord/1, xa_cmod_xcmbigs/1, xa_cmod_xcmbigord/1, xa_cmod_xcmquos/1, xa_cmod_xcmdata/1, xa_cmod_xcminline/1, xa_cmod_xcmlocals/1, xa_cmod_xcmexports/1, xa_cmod_xcmfixparams/1, xa_cmod_xcmprof/1, xa_cmod_xcmobjpfx/1, xa_cmod_xcmpure/1, xa_cmod_xcmo2/1, xa_cmod_o2_p/1, xa_cmod_lintbl/1, xa_cmod_typtbl/1, xa_cmod_cflags/1, xa_cmod_contracts_p/1, xa_cmod_caps/1, xa_cmod_sandbox_p/1, xa_cmod_trace_fn/1, xa_trace_std_helper_p/1, xa_trace_matches_p/2, xa_nth_safe/2, xa_check_strict_notc_conflict/1, xa_cmod_retguard/1, xa_cmod_extra/1, xa_cmod_set_o2/2, xa_cmod_set_lintbl/2, xa_cmod_set_typtbl/2, xa_cmod_set_cflags/2, xa_cmod_set_extra/2, xa_cmod_utbl/1, xa_cmod_set_utbl/2, xa_cmod_fncaps/1, xa_cmod_set_fncaps/2, xa_cmod_ffi/1, xa_cmod_set_ffi/2, make_xa_fnctx/14, xa_fnctx_xfcfn/1, xa_fnctx_xfcbodylbl/1, xa_fnctx_xfcenv/1, xa_fnctx_xfcparlocs/1, xa_fnctx_xfcslot/1, xa_fnctx_xfcmaxslot/1, xa_fnctx_xfcboxed/1, xa_fnctx_xfccapt/1, xa_fnctx_xfcparams/1, xa_fnctx_xfcmut/1, xa_fnctx_xfcleaf/1, xa_fnctx_xfcfreeregs/1, xa_fnctx_xfcinlinedepth/1, xa_fnctx_xfcfix/1, xa_upd_assoc_get/2, xa_upd_parse_kvs/3, xa_upd_build_args/4, xa_cmod_fields_alist/0, xa_fnctx_fields_alist/0, xa_cmod_new/0, xa_cmod_next_id/1, xa_cmod_label/2, xa_cmod_emit/2, xa_cmod_emit_data/2, xa_cmod_intern_sym/2, xa_cmod_intern_str/2, xa_cmod_intern_big/2, xa_cmod_add_quote/2, xa_fixnum_fits/1, xa_builtin_info_a/1, xa_builtin_info_b/1, xa_builtin_info_c/1, xa_builtin_info_e/1, xa_builtin_info_fx/1, xa_builtin_info_f64/1, xa_builtin_info_f32/1, xa_builtin_info_ffi/1, xa_builtin_info_f/1, xa_builtin_info_fd/1, xa_builtin_info_m/1, xa_builtin_info_n/1, xa_builtin_info_p/1, xa_builtin_info_r/1, xa_builtin_info_st/1, xa_builtin_info_sy/1, xa_builtin_info_sl/1, xa_builtin_info_s/1, xa_builtin_info_v/1, xa_builtin_info_i32/1, xa_builtin_info_i/1, xa_builtin_info_u8/1, xa_builtin_info_u/1, xa_builtin_info_under/1, xa_builtin_info/1, xa_builtin_arity_range/2, xa_arity_error/3, xa_arity_check/3, xa_type_fbip_base_p/1, xa_type_is_unique_p/1, xa_type_unique_base/1, xa_builtin_type_ctor_p/1, xa_numeric_type_name_p/1, xa_builtin_type_name_p/1, xa_num_prim_name_p/1, xa_prim_type_name_p/1, xa_tdecl_any_p/2, xa_prim_type_name_in_p/3, xa_split_mod_prefix_loop/3, xa_split_mod_prefix/1, xa_str_list_to_avl/2, xa_proper_list_p/1, xa_parse_tparams_loop/4, xa_parse_tparams_ord_loop/5, xa_hdr_tparams_only/2, xa_hdr_effparams_only/2, xa_decl_name_bad_p/1, xa_parse_type_hdr/2, xa_tr_cnames_ok_p/1, xa_tr_hdr_param_sym/2, xa_hdr_kw_class/1, xa_parse_fn_tparams_loop/6, xa_parse_fn_hdr/2, xa_fn_eff_list_syntax_p/1, xa_eff_token_name/1, xa_fn_eff_syntax_p/1, xa_parse_fn_type_eff_list/6, xa_parse_fn_type_eff/3, xa_mac_assoc_arity/3, xa_lookup_tdecl_info/3, xa_or_nonnil_args/2, xa_or_nil_members_as_type/2, xa_all_tparams_has_p/3, xa_push_targs_tag/3, xa_ret_mentions_result_loop/1, xa_ret_mentions_result_p/1, xa_eff_list_targ_p/1, xa_is_type_expr_loop/6, xa_norm_type_validate_loop/5, xa_norm_type_validate_core/7, xa_norm_type_validate_app/9, xa_norm_type_validate_rec/9, xa_norm_type_val_in/5, xa_norm_opt_type_in/5, xa_norm_or_desc_p/1, xa_norm_or_trivial_p/1, xa_norm_desc_member_p/2, xa_norm_or_add/2, xa_norm_or_add_list/2, xa_norm_or_fin/2, xa_norm_or_members/6, xa_norm_or_type_in/5, xa_norm_type_in/5, xa_norm_sym_type/1, xa_typ_name/1, xa_typ_desc_name/1, xa_typ_name_join/2, xa_typ_is_struct_p/1, xa_typ_is_opt_p/1, xa_typ_opt_inner/1, xa_typ_is_tup_p/1, xa_typ_num_widen_ok_p/2, xa_typ_compat_core_p/2, xa_typ_compat_p/2, xa_typ_struct_rec/2, xa_typ_data_rec/2, xa_typ_struct_nf/2, xa_typ_all_f64_fields_loop/2, xa_typ_all_f64_fields_p/1, xa_typ_stypes_generic_p/2, xa_typ_struct_generic_p/2, xa_typ_struct_all_f64_p/2, xa_typ_all_i64_fields_loop/2, xa_typ_all_i64_fields_p/1, xa_typ_struct_all_i64_p/2, xa_typ_builtin_ret_fix/2, xa_typ_builtin_ret_bool/2, xa_typ_builtin_ret_str/2, xa_typ_builtin_ret/2]).
 -export_type([xa_comp_ana_str_list/0, xa_comp_ana_str_pair/0, xa_comp_ana_pair_list/2]).
 
 %% List of strings used in compiler-analysis symbol and binding passes.
@@ -2161,24 +2161,27 @@ xa_type_unique_base(Typ) ->
                         false -> ""
                     end,
                     Argc = xa_list_len(al_cdr(Typ)),
-                    case (Base_1 =:= "vec") of
-                        true -> case (Argc =:= 1) of
-                            true -> "vec";
-                            false -> case ((Argc =:= 2) andalso (not al_null(xa_vecn_parse(Typ)))) of
+                    case (Base_1 =:= "record") of
+                        true -> "map";
+                        false -> case (Base_1 =:= "vec") of
+                            true -> case (Argc =:= 1) of
                                 true -> "vec";
-                                false -> error(("Type error: Type !vec expects 1 type argument, got " ++ al_str(Argc)))
-                            end
-                        end;
-                        false -> case (Base_1 =:= "map") of
-                            true -> case (Argc =:= 2) of
-                                true -> "map";
-                                false -> error(("Type error: Type !map expects 2 type arguments, got " ++ al_str(Argc)))
+                                false -> case ((Argc =:= 2) andalso (not al_null(xa_vecn_parse(Typ)))) of
+                                    true -> "vec";
+                                    false -> error(("Type error: Type !vec expects 1 type argument, got " ++ al_str(Argc)))
+                                end
                             end;
-                            false -> case (al_truthy(xa_vecn_packed_kind_p(Base_1)) andalso
-                                (Argc =:= 1) andalso
-                                (not al_null(xa_vecn_parse(Typ)))) of
-                                true -> Base_1;
-                                false -> error(("Uniqueness annotation ! parameterized form only supported on (!vec T), (!vec T N), (!map K V) and (!f64-vec N), got " ++ S_1))
+                            false -> case (Base_1 =:= "map") of
+                                true -> case (Argc =:= 2) of
+                                    true -> "map";
+                                    false -> error(("Type error: Type !map expects 2 type arguments, got " ++ al_str(Argc)))
+                                end;
+                                false -> case (al_truthy(xa_vecn_packed_kind_p(Base_1)) andalso
+                                    (Argc =:= 1) andalso
+                                    (not al_null(xa_vecn_parse(Typ)))) of
+                                    true -> Base_1;
+                                    false -> error(("Uniqueness annotation ! parameterized form only supported on (!vec T), (!vec T N), (!map K V) and (!f64-vec N), got " ++ S_1))
+                                end
                             end
                         end
                     end
@@ -2213,7 +2216,7 @@ xa_numeric_type_name_p(S) ->
 xa_builtin_type_name_p(S) ->
     xa_str_in(
         S,
-        ["any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or"]
+        ["any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or", "record"]
     ).
 
 %% True for the two Wave-T11 numeric-tower spellings. They name the `num` primitive in every signature, but a
@@ -2337,41 +2340,44 @@ xa_parse_tparams_ord_loop(Ps, Nstr, SeenTp, SeenEff, Acc) ->
                 false ->
                     Raw = al_str(P),
                     Low = string:lowercase(Raw),
-                    case ((al_len(Raw) =:= 0) orelse (string_find(Raw, "/", 0) >= 0)) of
+                    case ((al_len(Raw) =:= 0) orelse (string_find(Raw, "/", 0) >= 0) orelse (al_at(Raw, 0) =:= 32)) of
                         true -> error(("Type error: invalid type parameter " ++ (Raw ++ (" in " ++ Nstr))));
-                        false -> case (al_at(Raw, 0) =:= 33) of
-                            true -> Ename = case (al_len(Low) > 1) of
-                                true -> al_sub(Low, 1, al_len(Low));
-                                false -> ""
-                            end,
-                            case ((al_len(Ename) =:= 0) orelse
-                                (Ename =:= "pure") orelse
-                                (Ename =:= "unique") orelse
-                                al_truthy(xa_cap_name_valid_p(Ename)) orelse
-                                al_truthy(xa_type_fbip_base_p(Ename))) of
-                                true -> error(("Type error: invalid effect parameter " ++ (Raw ++ (" in " ++ Nstr))));
-                                false -> case (not al_null(xa_sb_has_p(Ename, SeenEff))) of
-                                    true -> error(("Type error: duplicate effect parameter " ++ (Raw ++ (" in " ++ Nstr))));
-                                    false -> xa_parse_tparams_ord_loop(
-                                        al_cdr(Ps),
-                                        Nstr,
-                                        SeenTp,
-                                        xa_avl_put(Ename, true, SeenEff),
-                                        al_cons(Low, Acc)
-                                    )
-                                end
-                            end;
-                            false -> case al_truthy(xa_prim_type_name_p(Low)) of
-                                true -> error(("Type error: invalid type parameter " ++ (Raw ++ (" in " ++ Nstr))));
-                                false -> case (not al_null(xa_sb_has_p(Low, SeenTp))) of
-                                    true -> error(("Type error: duplicate type parameter " ++ (Low ++ (" in " ++ Nstr))));
-                                    false -> xa_parse_tparams_ord_loop(
-                                        al_cdr(Ps),
-                                        Nstr,
-                                        xa_avl_put(Low, true, SeenTp),
-                                        SeenEff,
-                                        al_cons(Low, Acc)
-                                    )
+                        false -> case (al_at(Raw, 0) =:= 58) of
+                            true -> error(("Type error: keyword " ++ (Raw ++ " is not a type parameter")));
+                            false -> case (al_at(Raw, 0) =:= 33) of
+                                true -> Ename = case (al_len(Low) > 1) of
+                                    true -> al_sub(Low, 1, al_len(Low));
+                                    false -> ""
+                                end,
+                                case ((al_len(Ename) =:= 0) orelse
+                                    (Ename =:= "pure") orelse
+                                    (Ename =:= "unique") orelse
+                                    al_truthy(xa_cap_name_valid_p(Ename)) orelse
+                                    al_truthy(xa_type_fbip_base_p(Ename))) of
+                                    true -> error(("Type error: invalid effect parameter " ++ (Raw ++ (" in " ++ Nstr))));
+                                    false -> case (not al_null(xa_sb_has_p(Ename, SeenEff))) of
+                                        true -> error(("Type error: duplicate effect parameter " ++ (Raw ++ (" in " ++ Nstr))));
+                                        false -> xa_parse_tparams_ord_loop(
+                                            al_cdr(Ps),
+                                            Nstr,
+                                            SeenTp,
+                                            xa_avl_put(Ename, true, SeenEff),
+                                            al_cons(Low, Acc)
+                                        )
+                                    end
+                                end;
+                                false -> case al_truthy(xa_prim_type_name_p(Low)) of
+                                    true -> error(("Type error: invalid type parameter " ++ (Raw ++ (" in " ++ Nstr))));
+                                    false -> case (not al_null(xa_sb_has_p(Low, SeenTp))) of
+                                        true -> error(("Type error: duplicate type parameter " ++ (Low ++ (" in " ++ Nstr))));
+                                        false -> xa_parse_tparams_ord_loop(
+                                            al_cdr(Ps),
+                                            Nstr,
+                                            xa_avl_put(Low, true, SeenTp),
+                                            SeenEff,
+                                            al_cons(Low, Acc)
+                                        )
+                                    end
                                 end
                             end
                         end
@@ -2399,23 +2405,50 @@ xa_hdr_effparams_only(Ps, Acc) ->
         end
     end.
 
-%% Parses a plain or generic `(Name T1 ... !e ...)` type header into
+%% Wave-T15 hardening of a declared type, trait or associated type name: a keyword (`:foo`) or a name starting
+%% with a space (spellable only as `| x|`) is rejected, so no declaration can collide with a keyword marker or with
+%% the reserved space-led encodings of the checker.
+xa_decl_name_bad_p(X) ->
+    (is_atom(X) andalso
+        (not (X =:= nil orelse X =:= [])) andalso
+        (al_len(al_str(X)) > 0) andalso
+        ((al_at(al_str(X), 0) =:= 58) orelse (al_at(al_str(X), 0) =:= 32))).
+
+%% Parses a plain or generic `(Name T1 ... !e ...)` type header (a space-led name fails with the reserved-name
+%% diagnostic of `xa-rec-chk-decl-name`, a keyword name as an invalid type name) into
 %% `(name arity ordered-params effparams)`; `ordered-params` keeps declaration order with effect parameters
 %% marked by their `!` prefix, so arity checks and positional type-argument binding stay uniform.
 xa_parse_type_hdr(Hdr, Errpfx) ->
-    case is_atom(Hdr) of
-        true -> [string:lowercase(al_str(Hdr)), 0, nil, nil];
-        false -> case ((is_list(Hdr) andalso Hdr =/= []) andalso
-            al_truthy(xa_proper_list_p(Hdr)) andalso
-            is_atom(al_car(Hdr))) of
-            true -> Nstr = string:lowercase(al_str(al_car(Hdr))),
-            case al_null(al_pairp(al_cdr(Hdr))) of
-                true -> error(("Type error: generic " ++ (Nstr ++ " expects at least 1 type parameter")));
-                false ->
-                    Tps = xa_parse_tparams_ord_loop(al_cdr(Hdr), Nstr, nil, nil, nil),
-                    [Nstr, xa_list_len(Tps), Tps, xa_hdr_effparams_only(Tps, nil)]
-            end;
-            false -> error((Errpfx ++ ": expected type name"))
+    case al_truthy(xa_decl_name_bad_p(
+        case (is_list(Hdr) andalso Hdr =/= []) of
+            true -> al_car(Hdr);
+            false -> Hdr
+        end
+    )) of
+        true -> _Sp = xa_rec_chk_decl_name(
+            al_str(case (is_list(Hdr) andalso Hdr =/= []) of
+                true -> al_car(Hdr);
+                false -> Hdr
+            end)
+        ),
+        error(("Type error: invalid type name " ++ al_str(case (is_list(Hdr) andalso Hdr =/= []) of
+    true -> al_car(Hdr);
+    false -> Hdr
+end)));
+        false -> case is_atom(Hdr) of
+            true -> [string:lowercase(al_str(Hdr)), 0, nil, nil];
+            false -> case ((is_list(Hdr) andalso Hdr =/= []) andalso
+                al_truthy(xa_proper_list_p(Hdr)) andalso
+                is_atom(al_car(Hdr))) of
+                true -> Nstr = string:lowercase(al_str(al_car(Hdr))),
+                case al_null(al_pairp(al_cdr(Hdr))) of
+                    true -> error(("Type error: generic " ++ (Nstr ++ " expects at least 1 type parameter")));
+                    false ->
+                        Tps = xa_parse_tparams_ord_loop(al_cdr(Hdr), Nstr, nil, nil, nil),
+                        [Nstr, xa_list_len(Tps), Tps, xa_hdr_effparams_only(Tps, nil)]
+                end;
+                false -> error((Errpfx ++ ": expected type name"))
+            end
         end
     end.
 
@@ -2450,9 +2483,30 @@ xa_tr_hdr_param_sym(P, Nstr) ->
         end
     end.
 
+%% Wave-T15 keyword hardening of one header element: nil for an ordinary element, `'where` for the `:where` marker
+%% that starts a non-empty constraint tail, and an error for an empty `:where` or any other keyword, which is never a
+%% type parameter (zero uses in the repository).
+xa_hdr_kw_class(Ps) ->
+    P = al_car(Ps),
+    case al_null((is_atom(P) andalso
+        (not (P =:= nil orelse P =:= [])) andalso
+        (al_len(al_str(P)) > 0) andalso
+        (al_at(al_str(P), 0) =:= 58))) of
+        true -> nil;
+        false -> case al_null((string:lowercase(al_str(P)) =:= ":where")) of
+            true -> error(("Type error: keyword " ++ (al_str(P) ++ " is not a type parameter")));
+            false -> case al_null(al_pairp(al_cdr(Ps))) of
+                true -> error("Type error: :where needs at least one constraint");
+                false -> where
+            end
+        end
+    end.
+
 %% Validates generic type parameters and `!e` effect parameters on a `def`/`defun` header, separating them into `(tparams effparams)`.
+%% A Wave-T15 `:where` tail ends the parameter list; its constraints are read by the trait passes.
 xa_parse_fn_tparams_loop(Ps, Nstr, SeenTp, SeenEff, TpAcc, EffAcc) ->
-    case (Ps =:= nil orelse Ps =:= []) of
+    case ((Ps =:= nil orelse Ps =:= []) orelse
+        ((is_list(Ps) andalso Ps =/= []) andalso al_truthy(xa_hdr_kw_class(Ps)))) of
         true -> [lists:reverse(TpAcc), lists:reverse(EffAcc)];
         false ->
             P = xa_tr_hdr_param_sym(al_car(Ps), Nstr),
@@ -2461,7 +2515,7 @@ xa_parse_fn_tparams_loop(Ps, Nstr, SeenTp, SeenEff, TpAcc, EffAcc) ->
                 false ->
                     Raw = al_str(P),
                     Low = string:lowercase(Raw),
-                    case ((al_len(Raw) =:= 0) orelse (string_find(Raw, "/", 0) >= 0)) of
+                    case ((al_len(Raw) =:= 0) orelse (string_find(Raw, "/", 0) >= 0) orelse (al_at(Raw, 0) =:= 32)) of
                         true -> error(("Type error: invalid type parameter " ++ (Raw ++ (" in " ++ Nstr))));
                         false -> case (al_at(Raw, 0) =:= 33) of
                             true -> Ename = case (al_len(Low) > 1) of
@@ -2696,6 +2750,24 @@ xa_parse_fn_type_eff(Eff, Effset, CheckScope) ->
         end
     end.
 
+%% Trait arity of an associated type name `hs` in macro-expansion `stbl` (before Pass B), or nil.
+%% Always nil when `isstypes` is true so post-Pass-B typechecking never defers unnormalized projections.
+xa_mac_assoc_arity(Hs, Stbl, Isstypes) ->
+    case (al_truthy(Isstypes) orelse (Stbl =:= nil orelse Stbl =:= [])) of
+        true -> nil;
+        false ->
+            At = xa_avl_get("__assoc_types", Stbl),
+            case (At =:= nil orelse At =:= []) of
+                true -> nil;
+                false ->
+                    H = xa_avl_get(Hs, al_cdr(At)),
+                    case (H =:= nil orelse H =:= []) of
+                        true -> nil;
+                        false -> al_cdr(H)
+                    end
+            end
+    end.
+
 %% Queries declared type existence and generic arity from either the typechecker's `stypes` or macro AVL table.
 xa_lookup_tdecl_info(Nm, Stbl, Isstypes) ->
     case (Stbl =:= nil orelse Stbl =:= []) of
@@ -2870,60 +2942,60 @@ xa_is_type_expr_loop(Stk, Stbl, Isstypes, Tpset, AllowAlltp, Strict) ->
                     Args = al_cdr(Expr),
                     Argc = xa_list_len(Args),
                     Td_1 = xa_lookup_tdecl_info(S_1, Stbl, Isstypes),
-                    case al_truthy(xa_sym_type_quote_p(Expr)) of
-                        true -> case al_null(xa_sym_quote_expr_name(Expr)) of
+                    case al_truthy(xa_rec_type_p(Expr)) of
+                        true -> case ((not (Intarg =:= nil orelse Intarg =:= [])) andalso al_truthy(xa_rec_unique_p(Expr))) of
                             true -> nil;
-                            false -> xa_is_type_expr_loop(Rem, Stbl, Isstypes, Tpset, AllowAlltp, Strict)
+                            false ->
+                                xa_is_type_expr_loop(
+                                    xa_push_targs_tag(lists:reverse(xa_rec_raw_field_types(Expr)), true, Rem),
+                                    Stbl,
+                                    Isstypes,
+                                    Tpset,
+                                    AllowAlltp,
+                                    Strict
+                                )
                         end;
-                        false -> case ((not (Intarg =:= nil orelse Intarg =:= [])) andalso al_truthy(xa_eff_list_targ_p(Expr))) of
-                            true -> xa_is_type_expr_loop(Rem, Stbl, Isstypes, Tpset, AllowAlltp, Strict);
-                            false -> case ((not (Td_1 =:= nil orelse Td_1 =:= [])) andalso (al_nth(1, Td_1) > 0)) of
-                                true -> case (al_nth(1, Td_1) =:= Argc) of
-                                    true ->
-                                        xa_is_type_expr_loop(
-                                            xa_push_targs_tag(lists:reverse(Args), true, Rem),
-                                            Stbl,
-                                            Isstypes,
-                                            Tpset,
-                                            AllowAlltp,
-                                            Strict
-                                        );
-                                    false -> nil
-                                end;
-                                false -> case (not al_null(xa_vecn_parse(Expr))) of
-                                    true -> Pr = xa_vecn_parse(Expr),
-                                    case al_null(xa_vecn_len_arg_ok_p(al_nth(2, Pr), Stbl, Isstypes, Tpset, AllowAlltp)) of
-                                        true -> nil;
-                                        false -> case ((al_at(S_1, 0) =:= 33) andalso (not (Intarg =:= nil orelse Intarg =:= []))) of
-                                            true -> nil;
-                                            false -> case (al_nth(0, Pr) =:= "vec") of
-                                                true -> xa_is_type_expr_loop(
-                                                    al_cons(al_cons(al_nth(1, Pr), true), Rem),
-                                                    Stbl,
-                                                    Isstypes,
-                                                    Tpset,
-                                                    AllowAlltp,
-                                                    Strict
-                                                );
-                                                false -> xa_is_type_expr_loop(Rem, Stbl, Isstypes, Tpset, AllowAlltp, Strict)
-                                            end
-                                        end
+                        false -> case al_truthy(xa_sym_type_quote_p(Expr)) of
+                            true -> case al_null(xa_sym_quote_expr_name(Expr)) of
+                                true -> nil;
+                                false -> xa_is_type_expr_loop(Rem, Stbl, Isstypes, Tpset, AllowAlltp, Strict)
+                            end;
+                            false -> case ((not (Intarg =:= nil orelse Intarg =:= [])) andalso al_truthy(xa_eff_list_targ_p(Expr))) of
+                                true -> xa_is_type_expr_loop(Rem, Stbl, Isstypes, Tpset, AllowAlltp, Strict);
+                                false -> case ((not (Td_1 =:= nil orelse Td_1 =:= [])) andalso (al_nth(1, Td_1) > 0)) of
+                                    true -> case (al_nth(1, Td_1) =:= Argc) of
+                                        true ->
+                                            xa_is_type_expr_loop(
+                                                xa_push_targs_tag(lists:reverse(Args), true, Rem),
+                                                Stbl,
+                                                Isstypes,
+                                                Tpset,
+                                                AllowAlltp,
+                                                Strict
+                                            );
+                                        false -> nil
                                     end;
-                                    false -> case (S_1 =:= "!vec") of
-                                        true -> case ((Intarg =:= nil orelse Intarg =:= []) andalso (Argc =:= 1)) of
-                                            true ->
-                                                xa_is_type_expr_loop(
-                                                    xa_push_targs_tag(lists:reverse(Args), true, Rem),
-                                                    Stbl,
-                                                    Isstypes,
-                                                    Tpset,
-                                                    AllowAlltp,
-                                                    Strict
-                                                );
-                                            false -> nil
+                                    false -> case (not al_null(xa_vecn_parse(Expr))) of
+                                        true -> Pr = xa_vecn_parse(Expr),
+                                        case al_null(xa_vecn_len_arg_ok_p(al_nth(2, Pr), Stbl, Isstypes, Tpset, AllowAlltp)) of
+                                            true -> nil;
+                                            false -> case ((al_at(S_1, 0) =:= 33) andalso (not (Intarg =:= nil orelse Intarg =:= []))) of
+                                                true -> nil;
+                                                false -> case (al_nth(0, Pr) =:= "vec") of
+                                                    true -> xa_is_type_expr_loop(
+                                                        al_cons(al_cons(al_nth(1, Pr), true), Rem),
+                                                        Stbl,
+                                                        Isstypes,
+                                                        Tpset,
+                                                        AllowAlltp,
+                                                        Strict
+                                                    );
+                                                    false -> xa_is_type_expr_loop(Rem, Stbl, Isstypes, Tpset, AllowAlltp, Strict)
+                                                end
+                                            end
                                         end;
-                                        false -> case (S_1 =:= "!map") of
-                                            true -> case ((Intarg =:= nil orelse Intarg =:= []) andalso (Argc =:= 2)) of
+                                        false -> case (S_1 =:= "!vec") of
+                                            true -> case ((Intarg =:= nil orelse Intarg =:= []) andalso (Argc =:= 1)) of
                                                 true ->
                                                     xa_is_type_expr_loop(
                                                         xa_push_targs_tag(lists:reverse(Args), true, Rem),
@@ -2935,36 +3007,35 @@ xa_is_type_expr_loop(Stk, Stbl, Isstypes, Tpset, AllowAlltp, Strict) ->
                                                     );
                                                 false -> nil
                                             end;
-                                            false -> case al_truthy(xa_builtin_type_ctor_p(S_1)) of
-                                                true -> case (S_1 =:= "struct") of
-                                                    true -> case ((Argc =:= 1) andalso is_atom(al_car(Args))) of
-                                                        true -> xa_is_type_expr_loop(Rem, Stbl, Isstypes, Tpset, AllowAlltp, Strict);
-                                                        false -> nil
-                                                    end;
-                                                    false -> case ((S_1 =:= "vec") orelse
-                                                        (S_1 =:= "list") orelse
-                                                        (S_1 =:= "pvec") orelse
-                                                        (S_1 =:= "?") orelse
-                                                        (S_1 =:= "future") orelse
-                                                        (S_1 =:= "pid")) of
-                                                        true -> case (Argc =:= 1) of
-                                                            true ->
-                                                                xa_is_type_expr_loop(
-                                                                    xa_push_targs_tag(lists:reverse(Args), true, Rem),
-                                                                    Stbl,
-                                                                    Isstypes,
-                                                                    Tpset,
-                                                                    AllowAlltp,
-                                                                    Strict
-                                                                );
+                                            false -> case (S_1 =:= "!map") of
+                                                true -> case ((Intarg =:= nil orelse Intarg =:= []) andalso (Argc =:= 2)) of
+                                                    true ->
+                                                        xa_is_type_expr_loop(
+                                                            xa_push_targs_tag(lists:reverse(Args), true, Rem),
+                                                            Stbl,
+                                                            Isstypes,
+                                                            Tpset,
+                                                            AllowAlltp,
+                                                            Strict
+                                                        );
+                                                    false -> nil
+                                                end;
+                                                false -> case al_truthy(xa_builtin_type_ctor_p(S_1)) of
+                                                    true -> case (S_1 =:= "struct") of
+                                                        true -> case ((Argc =:= 1) andalso is_atom(al_car(Args))) of
+                                                            true -> xa_is_type_expr_loop(Rem, Stbl, Isstypes, Tpset, AllowAlltp, Strict);
                                                             false -> nil
                                                         end;
-                                                        false -> case (S_1 =:= "or") of
-                                                            true -> Nn = xa_or_nonnil_args(Args, nil),
-                                                            case ((Argc >= 2) andalso (is_list(Nn) andalso Nn =/= [])) of
+                                                        false -> case ((S_1 =:= "vec") orelse
+                                                            (S_1 =:= "list") orelse
+                                                            (S_1 =:= "pvec") orelse
+                                                            (S_1 =:= "?") orelse
+                                                            (S_1 =:= "future") orelse
+                                                            (S_1 =:= "pid")) of
+                                                            true -> case (Argc =:= 1) of
                                                                 true ->
                                                                     xa_is_type_expr_loop(
-                                                                        xa_push_targs_tag(lists:reverse(Nn), true, Rem),
+                                                                        xa_push_targs_tag(lists:reverse(Args), true, Rem),
                                                                         Stbl,
                                                                         Isstypes,
                                                                         Tpset,
@@ -2973,11 +3044,12 @@ xa_is_type_expr_loop(Stk, Stbl, Isstypes, Tpset, AllowAlltp, Strict) ->
                                                                     );
                                                                 false -> nil
                                                             end;
-                                                            false -> case ((S_1 =:= "map") orelse (S_1 =:= "pair")) of
-                                                                true -> case (Argc =:= 2) of
+                                                            false -> case (S_1 =:= "or") of
+                                                                true -> Nn = xa_or_nonnil_args(Args, nil),
+                                                                case ((Argc >= 2) andalso (is_list(Nn) andalso Nn =/= [])) of
                                                                     true ->
                                                                         xa_is_type_expr_loop(
-                                                                            xa_push_targs_tag(lists:reverse(Args), true, Rem),
+                                                                            xa_push_targs_tag(lists:reverse(Nn), true, Rem),
                                                                             Stbl,
                                                                             Isstypes,
                                                                             Tpset,
@@ -2986,8 +3058,8 @@ xa_is_type_expr_loop(Stk, Stbl, Isstypes, Tpset, AllowAlltp, Strict) ->
                                                                         );
                                                                     false -> nil
                                                                 end;
-                                                                false -> case ((S_1 =:= "values") orelse (S_1 =:= "tuple")) of
-                                                                    true -> case (Argc >= 1) of
+                                                                false -> case ((S_1 =:= "map") orelse (S_1 =:= "pair")) of
+                                                                    true -> case (Argc =:= 2) of
                                                                         true ->
                                                                             xa_is_type_expr_loop(
                                                                                 xa_push_targs_tag(lists:reverse(Args), true, Rem),
@@ -2999,24 +3071,51 @@ xa_is_type_expr_loop(Stk, Stbl, Isstypes, Tpset, AllowAlltp, Strict) ->
                                                                             );
                                                                         false -> nil
                                                                     end;
-                                                                    false -> case (((Argc =:= 2) orelse ((Argc =:= 3) andalso al_truthy(xa_fn_eff_syntax_p(al_nth(2, Args))))) andalso
-                                                                        al_truthy(xa_proper_list_p(al_car(Args)))) of
-                                                                        true -> xa_is_type_expr_loop(
-                                                                            xa_push_targs_tag(lists:reverse(al_car(Args)), true, al_cons(al_cons(al_nth(1, Args), true), Rem)),
-                                                                            Stbl,
-                                                                            Isstypes,
-                                                                            Tpset,
-                                                                            AllowAlltp,
-                                                                            Strict
-                                                                        );
-                                                                        false -> nil
+                                                                    false -> case ((S_1 =:= "values") orelse (S_1 =:= "tuple")) of
+                                                                        true -> case (Argc >= 1) of
+                                                                            true ->
+                                                                                xa_is_type_expr_loop(
+                                                                                    xa_push_targs_tag(lists:reverse(Args), true, Rem),
+                                                                                    Stbl,
+                                                                                    Isstypes,
+                                                                                    Tpset,
+                                                                                    AllowAlltp,
+                                                                                    Strict
+                                                                                );
+                                                                            false -> nil
+                                                                        end;
+                                                                        false -> case (((Argc =:= 2) orelse ((Argc =:= 3) andalso al_truthy(xa_fn_eff_syntax_p(al_nth(2, Args))))) andalso
+                                                                            al_truthy(xa_proper_list_p(al_car(Args)))) of
+                                                                            true -> xa_is_type_expr_loop(
+                                                                                xa_push_targs_tag(lists:reverse(al_car(Args)), true, al_cons(al_cons(al_nth(1, Args), true), Rem)),
+                                                                                Stbl,
+                                                                                Isstypes,
+                                                                                Tpset,
+                                                                                AllowAlltp,
+                                                                                Strict
+                                                                            );
+                                                                            false -> nil
+                                                                        end
                                                                     end
                                                                 end
                                                             end
                                                         end
+                                                    end;
+                                                    false -> case al_truthy(begin
+                                                        Aar = xa_mac_assoc_arity(S_1, Stbl, Isstypes),
+                                                        case al_truthy(Aar) of true -> (Aar =:= Argc); false -> nil end
+                                                    end) of
+                                                        true -> xa_is_type_expr_loop(
+                                                            xa_push_targs_tag(lists:reverse(Args), true, Rem),
+                                                            Stbl,
+                                                            Isstypes,
+                                                            Tpset,
+                                                            AllowAlltp,
+                                                            Strict
+                                                        );
+                                                        false -> nil
                                                     end
-                                                end;
-                                                false -> nil
+                                                end
                                             end
                                         end
                                     end
@@ -3129,39 +3228,114 @@ end ++ ", got 0"))))));
                         false -> case ((is_list(Expr) andalso Expr =/= []) andalso
                             al_truthy(xa_proper_list_p(Expr)) andalso
                             is_atom(al_car(Expr))) of
-                            true -> Hs = string:lowercase(al_str(al_car(Expr))),
-                            Args = al_cdr(Expr),
-                            Td_1 = xa_lookup_tdecl_info(Hs, Stbl, Isstypes),
-                            Got = xa_list_len(Args),
-                            case al_truthy(xa_sym_type_quote_p(Expr)) of
-                                true -> _Qn = xa_sym_type_quote_name(Expr),
-                                xa_norm_type_validate_core(Rem, Stbl, Isstypes, Tpset, AllowAlltp, Partial, Pending);
-                                false -> case (not al_null(xa_vecn_parse(Expr))) of
-                                    true -> Pr = xa_vecn_parse(Expr),
-                                    _N = xa_vecn_norm_len(Pr, Expr, Stbl, Isstypes, Tpset, AllowAlltp),
-                                    case ((al_at(Hs, 0) =:= 33) andalso (not (Intarg =:= nil orelse Intarg =:= []))) of
-                                        true -> error("Type error: uniqueness annotation ! is only allowed at top level");
-                                        false -> case (al_nth(0, Pr) =:= "vec") of
-                                            true -> xa_norm_type_validate_core(
-                                                al_cons(al_cons(al_nth(1, Pr), true), Rem),
+                            true -> xa_norm_type_validate_app(Expr, Intarg, Rem, Stbl, Isstypes, Tpset, AllowAlltp, Partial, Pending);
+                            false -> error(("Type error: invalid type expression " ++ al_str(Expr)))
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Pair arm of `xa-norm-type-validate-core`: validates one parameterized application `(head args ...)` (records,
+%% singleton quotes, length-indexed vectors, unique containers, declared generics and builtin constructors) and
+%% continues the worklist. Split out so the core walker stays under the function size cap.
+xa_norm_type_validate_app(Expr, Intarg, Rem, Stbl, Isstypes, Tpset, AllowAlltp, Partial, Pending) ->
+    Hs = string:lowercase(al_str(al_car(Expr))),
+    Args = al_cdr(Expr),
+    Td = xa_lookup_tdecl_info(Hs, Stbl, Isstypes),
+    Got = xa_list_len(Args),
+    case al_truthy(xa_rec_type_p(Expr)) of
+        true -> xa_norm_type_validate_rec(Expr, Intarg, Rem, Stbl, Isstypes, Tpset, AllowAlltp, Partial, Pending);
+        false -> case al_truthy(xa_sym_type_quote_p(Expr)) of
+            true -> _Qn = xa_sym_type_quote_name(Expr),
+            xa_norm_type_validate_core(Rem, Stbl, Isstypes, Tpset, AllowAlltp, Partial, Pending);
+            false -> case (not al_null(xa_vecn_parse(Expr))) of
+                true -> Pr = xa_vecn_parse(Expr),
+                _N = xa_vecn_norm_len(Pr, Expr, Stbl, Isstypes, Tpset, AllowAlltp),
+                case ((al_at(Hs, 0) =:= 33) andalso (not (Intarg =:= nil orelse Intarg =:= []))) of
+                    true -> error("Type error: uniqueness annotation ! is only allowed at top level");
+                    false -> case (al_nth(0, Pr) =:= "vec") of
+                        true -> xa_norm_type_validate_core(
+                            al_cons(al_cons(al_nth(1, Pr), true), Rem),
+                            Stbl,
+                            Isstypes,
+                            Tpset,
+                            AllowAlltp,
+                            Partial,
+                            Pending
+                        );
+                        false -> xa_norm_type_validate_core(Rem, Stbl, Isstypes, Tpset, AllowAlltp, Partial, Pending)
+                    end
+                end;
+                false -> case ((al_len(Hs) > 0) andalso (al_at(Hs, 0) =:= 33)) of
+                    true -> case ((not (Intarg =:= nil orelse Intarg =:= [])) andalso al_truthy(xa_eff_list_targ_p(Expr))) of
+                        true -> xa_norm_type_validate_core(Rem, Stbl, Isstypes, Tpset, AllowAlltp, Partial, Pending);
+                        false -> case al_truthy(Intarg) of
+                            true -> error("Type error: uniqueness annotation ! is only allowed at top level");
+                            false -> _Ub = xa_type_unique_base(Expr),
+                            xa_norm_type_validate_core(
+                                xa_push_targs_tag(lists:reverse(Args), true, Rem),
+                                Stbl,
+                                Isstypes,
+                                Tpset,
+                                AllowAlltp,
+                                Partial,
+                                Pending
+                            )
+                        end
+                    end;
+                    false -> case ((not (Td =:= nil orelse Td =:= [])) andalso (al_nth(1, Td) > 0)) of
+                        true -> Want = al_nth(1, Td),
+                        case (not (Want =:= Got)) of
+                            true ->
+                                error(("Type error: Type " ++ (Hs ++ (" expects " ++ (al_str(Want) ++ (case (Want =:= 1) of
+    true -> " type argument, got ";
+    false -> " type arguments, got "
+end ++ al_str(Got)))))));
+                            false ->
+                                xa_norm_type_validate_core(
+                                    xa_push_targs_tag(lists:reverse(Args), true, Rem),
+                                    Stbl,
+                                    Isstypes,
+                                    Tpset,
+                                    AllowAlltp,
+                                    Partial,
+                                    Pending
+                                )
+                        end;
+                        false -> case al_truthy(xa_builtin_type_ctor_p(Hs)) of
+                            true -> case (Hs =:= "struct") of
+                                true -> case ((not (Got =:= 1)) orelse al_null(is_atom(al_car(Args)))) of
+                                    true -> error("Type error: invalid struct type specifier");
+                                    false -> xa_norm_type_validate_core(Rem, Stbl, Isstypes, Tpset, AllowAlltp, Partial, Pending)
+                                end;
+                                false -> case ((Hs =:= "vec") orelse
+                                    (Hs =:= "list") orelse
+                                    (Hs =:= "pvec") orelse
+                                    (Hs =:= "?") orelse
+                                    (Hs =:= "future") orelse
+                                    (Hs =:= "pid")) of
+                                    true -> case (not (Got =:= 1)) of
+                                        true -> error(("Type error: Type " ++ (Hs ++ (" expects 1 type argument, got " ++ al_str(Got)))));
+                                        false ->
+                                            xa_norm_type_validate_core(
+                                                xa_push_targs_tag(lists:reverse(Args), true, Rem),
                                                 Stbl,
                                                 Isstypes,
                                                 Tpset,
                                                 AllowAlltp,
                                                 Partial,
                                                 Pending
-                                            );
-                                            false -> xa_norm_type_validate_core(Rem, Stbl, Isstypes, Tpset, AllowAlltp, Partial, Pending)
-                                        end
+                                            )
                                     end;
-                                    false -> case ((al_len(Hs) > 0) andalso (al_at(Hs, 0) =:= 33)) of
-                                        true -> case ((not (Intarg =:= nil orelse Intarg =:= [])) andalso al_truthy(xa_eff_list_targ_p(Expr))) of
-                                            true -> xa_norm_type_validate_core(Rem, Stbl, Isstypes, Tpset, AllowAlltp, Partial, Pending);
-                                            false -> case al_truthy(Intarg) of
-                                                true -> error("Type error: uniqueness annotation ! is only allowed at top level");
-                                                false -> _Ub_1 = xa_type_unique_base(Expr),
-                                                xa_norm_type_validate_core(
-                                                    xa_push_targs_tag(lists:reverse(Args), true, Rem),
+                                    false -> case (Hs =:= "or") of
+                                        true -> Nn = xa_or_nonnil_args(Args, nil),
+                                        case (Got < 2) of
+                                            true -> error(("Type error: Type or expects at least 2 type arguments, got " ++ al_str(Got)));
+                                            false -> case (Nn =:= nil orelse Nn =:= []) of
+                                                true -> error("Type error: union type or cannot contain only nil");
+                                                false -> xa_norm_type_validate_core(
+                                                    xa_push_targs_tag(lists:reverse(Nn), true, Rem),
                                                     Stbl,
                                                     Isstypes,
                                                     Tpset,
@@ -3171,14 +3345,9 @@ end ++ ", got 0"))))));
                                                 )
                                             end
                                         end;
-                                        false -> case ((not (Td_1 =:= nil orelse Td_1 =:= [])) andalso (al_nth(1, Td_1) > 0)) of
-                                            true -> Want = al_nth(1, Td_1),
-                                            case (not (Want =:= Got)) of
-                                                true ->
-                                                    error(("Type error: Type " ++ (Hs ++ (" expects " ++ (al_str(Want) ++ (case (Want =:= 1) of
-    true -> " type argument, got ";
-    false -> " type arguments, got "
-end ++ al_str(Got)))))));
+                                        false -> case ((Hs =:= "map") orelse (Hs =:= "pair")) of
+                                            true -> case (not (Got =:= 2)) of
+                                                true -> error(("Type error: Type " ++ (Hs ++ (" expects 2 type arguments, got " ++ al_str(Got)))));
                                                 false ->
                                                     xa_norm_type_validate_core(
                                                         xa_push_targs_tag(lists:reverse(Args), true, Rem),
@@ -3190,141 +3359,25 @@ end ++ al_str(Got)))))));
                                                         Pending
                                                     )
                                             end;
-                                            false -> case al_truthy(xa_builtin_type_ctor_p(Hs)) of
-                                                true -> case (Hs =:= "struct") of
-                                                    true -> case ((not (Got =:= 1)) orelse al_null(is_atom(al_car(Args)))) of
-                                                        true -> error("Type error: invalid struct type specifier");
-                                                        false -> xa_norm_type_validate_core(Rem, Stbl, Isstypes, Tpset, AllowAlltp, Partial, Pending)
-                                                    end;
-                                                    false -> case ((Hs =:= "vec") orelse
-                                                        (Hs =:= "list") orelse
-                                                        (Hs =:= "pvec") orelse
-                                                        (Hs =:= "?") orelse
-                                                        (Hs =:= "future") orelse
-                                                        (Hs =:= "pid")) of
-                                                        true -> case (not (Got =:= 1)) of
-                                                            true -> error(("Type error: Type " ++ (Hs ++ (" expects 1 type argument, got " ++ al_str(Got)))));
-                                                            false ->
-                                                                xa_norm_type_validate_core(
-                                                                    xa_push_targs_tag(lists:reverse(Args), true, Rem),
-                                                                    Stbl,
-                                                                    Isstypes,
-                                                                    Tpset,
-                                                                    AllowAlltp,
-                                                                    Partial,
-                                                                    Pending
-                                                                )
-                                                        end;
-                                                        false -> case (Hs =:= "or") of
-                                                            true -> Nn = xa_or_nonnil_args(Args, nil),
-                                                            case (Got < 2) of
-                                                                true -> error(("Type error: Type or expects at least 2 type arguments, got " ++ al_str(Got)));
-                                                                false -> case (Nn =:= nil orelse Nn =:= []) of
-                                                                    true -> error("Type error: union type or cannot contain only nil");
-                                                                    false -> xa_norm_type_validate_core(
-                                                                        xa_push_targs_tag(lists:reverse(Nn), true, Rem),
-                                                                        Stbl,
-                                                                        Isstypes,
-                                                                        Tpset,
-                                                                        AllowAlltp,
-                                                                        Partial,
-                                                                        Pending
-                                                                    )
-                                                                end
-                                                            end;
-                                                            false -> case ((Hs =:= "map") orelse (Hs =:= "pair")) of
-                                                                true -> case (not (Got =:= 2)) of
-                                                                    true -> error(("Type error: Type " ++ (Hs ++ (" expects 2 type arguments, got " ++ al_str(Got)))));
-                                                                    false ->
-                                                                        xa_norm_type_validate_core(
-                                                                            xa_push_targs_tag(lists:reverse(Args), true, Rem),
-                                                                            Stbl,
-                                                                            Isstypes,
-                                                                            Tpset,
-                                                                            AllowAlltp,
-                                                                            Partial,
-                                                                            Pending
-                                                                        )
-                                                                end;
-                                                                false -> case (Hs =:= "values") of
-                                                                    true -> case (Got < 1) of
-                                                                        true -> error("Type error: Type values expects at least 1 type argument, got 0");
-                                                                        false -> case (al_truthy(Intarg) andalso (not (Intarg =:= fnret))) of
-                                                                            true -> error(("Type error: (values ...) is only allowed as a return type, got " ++ format_sexp(Expr)));
-                                                                            false -> xa_norm_type_validate_core(
-                                                                                xa_push_targs_tag(lists:reverse(Args), true, Rem),
-                                                                                Stbl,
-                                                                                Isstypes,
-                                                                                Tpset,
-                                                                                AllowAlltp,
-                                                                                Partial,
-                                                                                Pending
-                                                                            )
-                                                                        end
-                                                                    end;
-                                                                    false -> case (Hs =:= "tuple") of
-                                                                        true -> case (Got < 1) of
-                                                                            true -> error("Type error: tuple expects at least 1 type argument");
-                                                                            false ->
-                                                                                xa_norm_type_validate_core(
-                                                                                    xa_push_targs_tag(lists:reverse(Args), true, Rem),
-                                                                                    Stbl,
-                                                                                    Isstypes,
-                                                                                    Tpset,
-                                                                                    AllowAlltp,
-                                                                                    Partial,
-                                                                                    Pending
-                                                                                )
-                                                                        end;
-                                                                        false -> case (Hs =:= "fn") of
-                                                                            true -> case (((not (Got =:= 2)) andalso (not (Got =:= 3))) orelse al_null(xa_proper_list_p(al_car(Args)))) of
-                                                                                true -> error("Type error: invalid fn type specifier");
-                                                                                false ->
-                                                                                    _Eff = case (Got =:= 3) of
-                                                                                        true -> xa_parse_fn_type_eff(al_nth(2, Args), nil, nil);
-                                                                                        false -> nil
-                                                                                    end,
-                                                                                    xa_norm_type_validate_core(
-                                                                                        xa_push_targs_tag(lists:reverse(al_car(Args)), true, al_cons(al_cons(al_nth(1, Args), fnret), Rem)),
-                                                                                        Stbl,
-                                                                                        Isstypes,
-                                                                                        Tpset,
-                                                                                        AllowAlltp,
-                                                                                        Partial,
-                                                                                        Pending
-                                                                                    )
-                                                                            end;
-                                                                            false -> error(("Type error: invalid type expression " ++ al_str(Expr)))
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
+                                            false -> case (Hs =:= "values") of
+                                                true -> case (Got < 1) of
+                                                    true -> error("Type error: Type values expects at least 1 type argument, got 0");
+                                                    false -> case (al_truthy(Intarg) andalso (not (Intarg =:= fnret))) of
+                                                        true -> error(("Type error: (values ...) is only allowed as a return type, got " ++ format_sexp(Expr)));
+                                                        false -> xa_norm_type_validate_core(
+                                                            xa_push_targs_tag(lists:reverse(Args), true, Rem),
+                                                            Stbl,
+                                                            Isstypes,
+                                                            Tpset,
+                                                            AllowAlltp,
+                                                            Partial,
+                                                            Pending
+                                                        )
                                                     end
                                                 end;
-                                                false -> case (Td_1 =:= nil orelse Td_1 =:= []) of
-                                                    true -> case al_truthy(xa_prim_type_name_p(Hs)) of
-                                                        true -> error(("Type error: Type " ++ (Hs ++ (" expects 0 type arguments, got " ++ al_str(Got)))));
-                                                        false -> case al_truthy(Partial) of
-                                                            true -> xa_norm_type_validate_core(
-                                                                xa_push_targs_tag(lists:reverse(Args), true, Rem),
-                                                                Stbl,
-                                                                Isstypes,
-                                                                Tpset,
-                                                                AllowAlltp,
-                                                                Partial,
-                                                                true
-                                                            );
-                                                            false -> error(("Type error: unknown parameterized type " ++ Hs))
-                                                        end
-                                                    end;
-                                                    false -> Want_1 = al_nth(1, Td_1),
-                                                    case (not (Want_1 =:= Got)) of
-                                                        true ->
-                                                            error(("Type error: Type " ++ (Hs ++ (" expects " ++ (al_str(Want_1) ++ (case (Want_1 =:= 1) of
-    true -> " type argument, got ";
-    false -> " type arguments, got "
-end ++ al_str(Got)))))));
+                                                false -> case (Hs =:= "tuple") of
+                                                    true -> case (Got < 1) of
+                                                        true -> error("Type error: tuple expects at least 1 type argument");
                                                         false ->
                                                             xa_norm_type_validate_core(
                                                                 xa_push_targs_tag(lists:reverse(Args), true, Rem),
@@ -3335,6 +3388,26 @@ end ++ al_str(Got)))))));
                                                                 Partial,
                                                                 Pending
                                                             )
+                                                    end;
+                                                    false -> case (Hs =:= "fn") of
+                                                        true -> case (((not (Got =:= 2)) andalso (not (Got =:= 3))) orelse al_null(xa_proper_list_p(al_car(Args)))) of
+                                                            true -> error("Type error: invalid fn type specifier");
+                                                            false ->
+                                                                _Eff = case (Got =:= 3) of
+                                                                    true -> xa_parse_fn_type_eff(al_nth(2, Args), nil, nil);
+                                                                    false -> nil
+                                                                end,
+                                                                xa_norm_type_validate_core(
+                                                                    xa_push_targs_tag(lists:reverse(al_car(Args)), true, al_cons(al_cons(al_nth(1, Args), fnret), Rem)),
+                                                                    Stbl,
+                                                                    Isstypes,
+                                                                    Tpset,
+                                                                    AllowAlltp,
+                                                                    Partial,
+                                                                    Pending
+                                                                )
+                                                        end;
+                                                        false -> error(("Type error: invalid type expression " ++ al_str(Expr)))
                                                     end
                                                 end
                                             end
@@ -3342,11 +3415,95 @@ end ++ al_str(Got)))))));
                                     end
                                 end
                             end;
-                            false -> error(("Type error: invalid type expression " ++ al_str(Expr)))
+                            false -> case (Td =:= nil orelse Td =:= []) of
+                                true -> Aar = xa_mac_assoc_arity(Hs, Stbl, Isstypes),
+                                case (not (Aar =:= nil orelse Aar =:= [])) of
+                                    true -> case (not (Aar =:= Got)) of
+                                        true ->
+                                            error(("Type error: associated type " ++ (Hs ++ (" expects " ++ (al_str(Aar) ++ (case (Aar =:= 1) of
+    true -> " type argument, got ";
+    false -> " type arguments, got "
+end ++ al_str(Got)))))));
+                                        false ->
+                                            xa_norm_type_validate_core(
+                                                xa_push_targs_tag(lists:reverse(Args), true, Rem),
+                                                Stbl,
+                                                Isstypes,
+                                                Tpset,
+                                                AllowAlltp,
+                                                Partial,
+                                                Pending
+                                            )
+                                    end;
+                                    false -> case al_truthy(xa_prim_type_name_p(Hs)) of
+                                        true -> error(("Type error: Type " ++ (Hs ++ (" expects 0 type arguments, got " ++ al_str(Got)))));
+                                        false -> case al_truthy(Partial) of
+                                            true -> xa_norm_type_validate_core(
+                                                xa_push_targs_tag(lists:reverse(Args), true, Rem),
+                                                Stbl,
+                                                Isstypes,
+                                                Tpset,
+                                                AllowAlltp,
+                                                Partial,
+                                                true
+                                            );
+                                            false -> error(("Type error: unknown parameterized type " ++ Hs))
+                                        end
+                                    end
+                                end;
+                                false -> Want_1 = al_nth(1, Td),
+                                case (not (Want_1 =:= Got)) of
+                                    true ->
+                                        error(("Type error: Type " ++ (Hs ++ (" expects " ++ (al_str(Want_1) ++ (case (Want_1 =:= 1) of
+    true -> " type argument, got ";
+    false -> " type arguments, got "
+end ++ al_str(Got)))))));
+                                    false ->
+                                        xa_norm_type_validate_core(
+                                            xa_push_targs_tag(lists:reverse(Args), true, Rem),
+                                            Stbl,
+                                            Isstypes,
+                                            Tpset,
+                                            AllowAlltp,
+                                            Partial,
+                                            Pending
+                                        )
+                                end
+                            end
                         end
                     end
                 end
             end
+        end
+    end.
+
+%% Record arm of `xa-norm-type-validate-app`: parses the field grammar (keys, duplicates, `&open` placement),
+%% rejects `!record` below the top level and an undeclared row variable, and queues every field type as a type
+%% argument.
+xa_norm_type_validate_rec(Expr, Intarg, Rem, Stbl, Isstypes, Tpset, AllowAlltp, Partial, Pending) ->
+    Pr = xa_rec_parse(Expr),
+    Rv = xa_rec_p_row(Pr),
+    case ((not (Intarg =:= nil orelse Intarg =:= [])) andalso al_truthy(xa_rec_unique_p(Expr))) of
+        true -> error("Type error: uniqueness annotation ! is only allowed at top level");
+        false -> case ((not (Rv =:= nil orelse Rv =:= [])) andalso
+            (not (Stbl =:= nil orelse Stbl =:= [])) andalso
+            al_null(case (not (Tpset =:= nil orelse Tpset =:= [])) of
+                true ->
+                    xa_sb_has_p(Rv, Tpset);
+                false -> nil
+            end) andalso
+            al_null(case al_truthy(AllowAlltp) of true -> xa_all_tparams_has_p(Rv, Stbl, Isstypes); false -> nil end)) of
+            true -> error(("Type error: row variable " ++ (Rv ++ " is not declared in the header")));
+            false -> xa_norm_type_validate_core(
+                xa_push_targs_tag(lists:reverse(xa_rec_raw_field_types(Expr)), true, Rem),
+                Stbl,
+                Isstypes,
+                Tpset,
+                AllowAlltp,
+                Partial,
+                Pending
+            )
+        end
     end.
 
 %% Validates a surface type expression against declared types and normalizes it to internal gradual-type form.
@@ -3488,68 +3645,71 @@ xa_norm_type_in(Typ, Stbl, Isstypes, Tpset, AllowAlltp) ->
             false -> case (not al_null(xa_vecn_parse(Typ))) of
                 true -> Pr = xa_vecn_parse(Typ),
                 xa_vecn_desc(al_nth(0, Pr), xa_vecn_norm_len(Pr, Typ, Stbl, Isstypes, Tpset, AllowAlltp));
-                false -> case al_truthy(xa_type_is_unique_p(Typ)) of
-                    true -> xa_type_unique_base(Typ);
-                    false -> case is_list(Typ) of
-                        true -> case (Typ =:= "any") of
-                            true -> 0;
-                            false -> case ((Typ =:= "i64") orelse (Typ =:= "fixnum")) of
-                                true -> 1;
-                                false -> case (Typ =:= "int") of
-                                    true -> "int";
-                                    false -> case ((Typ =:= "num") orelse (Typ =:= "number")) of
-                                        true -> "num";
-                                        false -> Typ
+                false -> case al_truthy(xa_rec_type_p(Typ)) of
+                    true -> xa_rec_code(Typ, [Stbl, Isstypes, Tpset, AllowAlltp]);
+                    false -> case al_truthy(xa_type_is_unique_p(Typ)) of
+                        true -> xa_type_unique_base(Typ);
+                        false -> case is_list(Typ) of
+                            true -> case (Typ =:= "any") of
+                                true -> 0;
+                                false -> case ((Typ =:= "i64") orelse (Typ =:= "fixnum")) of
+                                    true -> 1;
+                                    false -> case (Typ =:= "int") of
+                                        true -> "int";
+                                        false -> case ((Typ =:= "num") orelse (Typ =:= "number")) of
+                                            true -> "num";
+                                            false -> Typ
+                                        end
                                     end
                                 end
-                            end
-                        end;
-                        false -> case is_atom(Typ) of
-                            true -> S = string:lowercase(al_str(Typ)),
-                            case (((not (Tpset =:= nil orelse Tpset =:= [])) andalso (not al_null(xa_sb_has_p(S, Tpset)))) orelse
-                                (al_truthy(AllowAlltp) andalso al_truthy(xa_all_tparams_has_p(S, Stbl, Isstypes)))) of
-                                true -> 0;
-                                false -> case (al_truthy(xa_num_prim_name_p(S)) andalso
-                                    ((not al_null(xa_lookup_tdecl_info(S, Stbl, Isstypes))) orelse
-                                        al_truthy(xa_tdecl_any_p(S, Stbl)))) of
-                                    true -> ("struct:" ++ S);
-                                    false -> xa_norm_sym_type(S)
-                                end
                             end;
-                            false -> case ((is_list(Typ) andalso Typ =/= []) andalso is_atom(al_car(Typ))) of
-                                true -> Hs = string:lowercase(al_str(al_car(Typ))),
-                                Td = xa_lookup_tdecl_info(Hs, Stbl, Isstypes),
-                                case al_truthy(xa_sym_type_quote_p(Typ)) of
-                                    true -> xa_sym_type_quote_norm(Typ);
-                                    false -> case ((not (Td =:= nil orelse Td =:= [])) andalso (al_nth(1, Td) > 0)) of
-                                        true -> ("struct:" ++ Hs);
-                                        false -> case (Hs =:= "vec") of
-                                            true -> "vec";
-                                            false -> case (Hs =:= "list") of
-                                                true -> "list";
-                                                false -> case (Hs =:= "pvec") of
-                                                    true -> "pvec";
-                                                    false -> case (Hs =:= "map") of
-                                                        true -> "map";
-                                                        false -> case (Hs =:= "pair") of
-                                                            true -> "pair";
-                                                            false -> case (Hs =:= "values") of
-                                                                true -> 0;
-                                                                false -> case (Hs =:= "fn") of
-                                                                    true -> "fn";
-                                                                    false -> case (Hs =:= "future") of
-                                                                        true -> "future";
-                                                                        false -> case (Hs =:= "pid") of
-                                                                            true -> "pid";
-                                                                            false -> case (Hs =:= "or") of
-                                                                                true -> xa_norm_or_type_in(al_cdr(Typ), Stbl, Isstypes, Tpset, AllowAlltp);
-                                                                                false -> case (Hs =:= "tuple") of
-                                                                                    true -> ("tup:" ++ al_str(xa_list_len(al_cdr(Typ))));
-                                                                                    false -> case (Hs =:= "?") of
-                                                                                        true -> xa_norm_opt_type_in(al_nth(1, Typ), Stbl, Isstypes, Tpset, AllowAlltp);
-                                                                                        false -> case ((Hs =:= "struct") andalso al_pairp(al_cdr(Typ)) andalso is_atom(al_nth(1, Typ))) of
-                                                                                            true -> ("struct:" ++ string:lowercase(al_str(al_nth(1, Typ))));
-                                                                                            false -> ("struct:" ++ Hs)
+                            false -> case is_atom(Typ) of
+                                true -> S = string:lowercase(al_str(Typ)),
+                                case (((not (Tpset =:= nil orelse Tpset =:= [])) andalso (not al_null(xa_sb_has_p(S, Tpset)))) orelse
+                                    (al_truthy(AllowAlltp) andalso al_truthy(xa_all_tparams_has_p(S, Stbl, Isstypes)))) of
+                                    true -> 0;
+                                    false -> case (al_truthy(xa_num_prim_name_p(S)) andalso
+                                        ((not al_null(xa_lookup_tdecl_info(S, Stbl, Isstypes))) orelse
+                                            al_truthy(xa_tdecl_any_p(S, Stbl)))) of
+                                        true -> ("struct:" ++ S);
+                                        false -> xa_norm_sym_type(S)
+                                    end
+                                end;
+                                false -> case ((is_list(Typ) andalso Typ =/= []) andalso is_atom(al_car(Typ))) of
+                                    true -> Hs = string:lowercase(al_str(al_car(Typ))),
+                                    Td = xa_lookup_tdecl_info(Hs, Stbl, Isstypes),
+                                    case al_truthy(xa_sym_type_quote_p(Typ)) of
+                                        true -> xa_sym_type_quote_norm(Typ);
+                                        false -> case ((not (Td =:= nil orelse Td =:= [])) andalso (al_nth(1, Td) > 0)) of
+                                            true -> ("struct:" ++ Hs);
+                                            false -> case (Hs =:= "vec") of
+                                                true -> "vec";
+                                                false -> case (Hs =:= "list") of
+                                                    true -> "list";
+                                                    false -> case (Hs =:= "pvec") of
+                                                        true -> "pvec";
+                                                        false -> case (Hs =:= "map") of
+                                                            true -> "map";
+                                                            false -> case (Hs =:= "pair") of
+                                                                true -> "pair";
+                                                                false -> case (Hs =:= "values") of
+                                                                    true -> 0;
+                                                                    false -> case (Hs =:= "fn") of
+                                                                        true -> "fn";
+                                                                        false -> case (Hs =:= "future") of
+                                                                            true -> "future";
+                                                                            false -> case (Hs =:= "pid") of
+                                                                                true -> "pid";
+                                                                                false -> case (Hs =:= "or") of
+                                                                                    true -> xa_norm_or_type_in(al_cdr(Typ), Stbl, Isstypes, Tpset, AllowAlltp);
+                                                                                    false -> case (Hs =:= "tuple") of
+                                                                                        true -> ("tup:" ++ al_str(xa_list_len(al_cdr(Typ))));
+                                                                                        false -> case (Hs =:= "?") of
+                                                                                            true -> xa_norm_opt_type_in(al_nth(1, Typ), Stbl, Isstypes, Tpset, AllowAlltp);
+                                                                                            false -> case ((Hs =:= "struct") andalso al_pairp(al_cdr(Typ)) andalso is_atom(al_nth(1, Typ))) of
+                                                                                                true -> ("struct:" ++ string:lowercase(al_str(al_nth(1, Typ))));
+                                                                                                false -> ("struct:" ++ Hs)
+                                                                                            end
                                                                                         end
                                                                                     end
                                                                                 end
@@ -3563,9 +3723,9 @@ xa_norm_type_in(Typ, Stbl, Isstypes, Tpset, AllowAlltp) ->
                                                 end
                                             end
                                         end
-                                    end
-                                end;
-                                false -> 0
+                                    end;
+                                    false -> 0
+                                end
                             end
                         end
                     end
@@ -3717,15 +3877,18 @@ xa_typ_compat_core_p(T1, T2) ->
                 true -> true;
                 false -> case al_truthy(xa_sym_widen_ok_p(T1, T2)) of
                     true -> true;
-                    false -> case (al_truthy(xa_typ_is_vecn_p(T1)) orelse al_truthy(xa_typ_is_vecn_p(T2))) of
-                        true -> xa_typ_vecn_compat_p(T1, T2);
-                        false -> case (al_truthy(xa_typ_is_struct_p(T1)) andalso (T2 =:= "vec")) of
-                            true -> true;
-                            false -> case (al_truthy(xa_typ_is_tup_p(T1)) andalso (T2 =:= "vec")) of
+                    false -> case (al_truthy(xa_typ_rec_code_p(T1)) orelse al_truthy(xa_typ_rec_code_p(T2))) of
+                        true -> case al_truthy(xa_typ_map_like_p(T1)) of true -> xa_typ_map_like_p(T2); false -> nil end;
+                        false -> case (al_truthy(xa_typ_is_vecn_p(T1)) orelse al_truthy(xa_typ_is_vecn_p(T2))) of
+                            true -> xa_typ_vecn_compat_p(T1, T2);
+                            false -> case (al_truthy(xa_typ_is_struct_p(T1)) andalso (T2 =:= "vec")) of
                                 true -> true;
-                                false -> case ((T1 =:= "vec") andalso al_truthy(xa_typ_is_tup_p(T2))) of
+                                false -> case (al_truthy(xa_typ_is_tup_p(T1)) andalso (T2 =:= "vec")) of
                                     true -> true;
-                                    false -> (((T1 =:= "list") andalso (T2 =:= "pair")) orelse ((T1 =:= "pair") andalso (T2 =:= "list")))
+                                    false -> case ((T1 =:= "vec") andalso al_truthy(xa_typ_is_tup_p(T2))) of
+                                        true -> true;
+                                        false -> (((T1 =:= "list") andalso (T2 =:= "pair")) orelse ((T1 =:= "pair") andalso (T2 =:= "list")))
+                                    end
                                 end
                             end
                         end

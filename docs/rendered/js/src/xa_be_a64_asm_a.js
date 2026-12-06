@@ -408,7 +408,7 @@ function xaBeA64PeepResolveJmp(lbl, jmpM, fuel) {
   if ((fuel <= 0n)) {
     return lbl;
   } else {
-    const nxt = jmpM.get(lbl);
+    const nxt = (jmpM.get(lbl) ?? null);
     if (((nxt === null) || al_equal(nxt, lbl))) {
       return lbl;
     } else {
@@ -423,7 +423,7 @@ function xaBeA64PeepThreadCondTgt(op, r, bit, l, jmpM, condM, fuel) {
   if (((fuel <= 0n) || (condM === null) || (!condM.has(l)))) {
     return l;
   } else {
-    const ci = condM.get(l);
+    const ci = (condM.get(l) ?? null);
     const cop = nth(0n, ci);
     const cr = nth(1n, ci);
     const cbit = nth(2n, ci);
@@ -905,7 +905,7 @@ function xaBeA64PeepRet1BodyP(xs, seenClr, fuel) {
 
 /** Increment a label reference count in `ref-m`, saturating at 2 since consumers only distinguish 0, 1, or >=2. */
 function xaBeA64PeepBumpRef(refM, l) {
-  const c = refM.get(l);
+  const c = (refM.get(l) ?? null);
   if ((c === null)) {
     return mapPut(refM, l, 1n);
   } else if ((c === 1n)) {
@@ -3526,7 +3526,7 @@ function xaBeA64PeepFpdAlu1P(ins, op, fpd, ssm) {
  * at non-entry non-local or address-taken labels, and call sources (catch-handler entries) at address-taken labels.
  */
 function xaBeA64PeepFpdLblIn(env, l) {
-  const in0 = (al_vec_ref(env, 0n)).get(l);
+  const in0 = ((al_vec_ref(env, 0n)).get(l) ?? null);
   const in_ = ((in0 === null) ? 0n : in0);
   const addrP = al_bool((al_vec_ref(env, 3n)).has(l));
   const in1 = (
@@ -4102,7 +4102,7 @@ function xaBeA64PeepFpdAddrLbls(xs, acc) {
 /** Joins `fpd` into the entry mask of label `l` in `r` = `(vec in-m gbr gcall changed)`, flagging growth. */
 function xaBeA64PeepFpdJoin(r, l, fpd) {
   const inM = al_vec_ref(r, 0n);
-  const old0 = inM.get(l);
+  const old0 = (inM.get(l) ?? null);
   const old = ((old0 === null) ? 0n : old0);
   const new_ = (old | fpd);
   if ((new_ === old)) {

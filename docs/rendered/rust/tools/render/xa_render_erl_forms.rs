@@ -53,7 +53,7 @@ pub fn xar_erl_render_defun(form: Val, is_local: Val, is_macro: Val, env0: Val, 
     let (tparams_all, evars) = xar_partition_tparams(tparams0);
     let lenvs = xar_t12_len_tparams(form, tparams_all);
     let tparams = xar_t12_strip_len_tps(tparams_all, lenvs, None);
-    let params = head(tail(tail(form)));
+    let params = xar_append_fast(xar_t15_erl_where_params(head(tail(form))), head(tail(tail(form))));
     let rest = tail(tail(tail(form)));
     let kw = xar_erl_env_kw(env0);
     let cm = xar_erl_env_curmod(env0);
@@ -102,14 +102,14 @@ pub fn xar_erl_render_defun(form: Val, is_local: Val, is_macro: Val, env0: Val, 
     };
     let bounds = xar_tparam_bounds(tparams, xar_hdr_constraints(head(tail(form))), None);
     let benv = vec![HashMap::new(), HashMap::new(), kw, cm, xar_erl_env_aliases(env0), xar_erl_env_unqual(env0)];
-    let req_cmt = if al_truthy(&(xar_any_bounds_p(bounds))) {
+    let req_cmt = concat(if al_truthy(&(xar_any_bounds_p(bounds))) {
         concat("% requires: ", xar_sanitize_comment(
             xar_bounds_note_in(xar_pascal_tparams(tparams, kw, None), bounds, benv, stbl, kw, "py", None),
             None
         ), "\n")
     } else {
         ""
-    };
+    }, xar_t15_erl_where_comment(head(tail(form)), env1, stbl_tp));
     let loc_cmt = (if al_truthy(&(is_macro)) { "% @macro\n" } else { (if al_truthy(&(is_local)) { "% local\n" } else { "" }) });
     let cap_s = (if al_truthy(&(has_cap)) { xar_fmt_cap_spec(cap_spec) } else { (if (!evars.is_none()) { string_join(evars, " ") } else { None }) });
     let cap_cmt = if cap_s.is_none() {
@@ -472,7 +472,9 @@ pub fn xar_erl_tvar_used_list_p(tp: Val, xs: Val) -> Val {
 
 /// Check whether a lowercased type parameter is actually emitted by `xar-erl-render-type` for `ty`, matching its exact arity rules so unused Erlang `-type` params get `_`-prefixed.
 pub fn xar_erl_tvar_used_p(tp: Val, ty: Val) -> Val {
-    if symbolp(ty) {
+    if al_truthy(&(xar_t15_record_p(ty))) {
+        xar_t15_erl_record_tvar_used_p(tp, ty)
+    } else if symbolp(ty) {
         let (_isb, nm) = xar_strip_bang(string_downcase(ty.to_string()));
         (nm == tp)
     } else if (pairp(ty) && symbolp(head(ty))) {
@@ -561,7 +563,11 @@ pub fn xar_erl_type_safe_list_p(xs: Val, env: Val, stbl: Val, tpset: Val, safe_s
 
 /// Check whether an Alien type expression references only built-in Erlang types, scoped type vars, and declared safe `-type` aliases.
 pub fn xar_erl_type_safe_p(ty: Val, env: Val, stbl: Val, tpset: Val, safe_set: Val) -> Val {
-    if symbolp(ty) {
+    if al_truthy(&(xar_t15_record_p(ty))) {
+        xar_t15_erl_record_safe_p(ty, env, stbl, tpset, safe_set)
+    } else if al_truthy(&(xar_t15_projection_trait(ty, stbl))) {
+        true
+    } else if symbolp(ty) {
         let (isb, nm) = xar_strip_bang(string_downcase(ty.to_string()));
         let raw_sym = if al_truthy(&(isb)) {
             (&ty.to_string()[1..ty.to_string().len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
@@ -1117,20 +1123,24 @@ pub fn xar_erl_trait_callbacks(ms: Val, env: Val, stbl: Val, kw: Val, tpset: Val
 /// Render a Wave-T9C trait in Erlang: a commented callback block with supertrait and default notes,
 /// since the dispatch itself is resolved before any Erlang code exists.
 pub fn xar_erl_render_trait(f: Val, env: Val, stbl: Val, doc: Val, annotate: Val) -> Val {
-    let (traw, tyvar) = xar_trait_hdr(f);
-    let kw = xar_erl_env_kw(env);
-    let cm = xar_erl_env_curmod(env);
-    let tkey = xar_resolve_trait_key_raw(traw, cm, xar_erl_env_aliases(env), xar_erl_env_unqual(env), stbl);
-    let tbase = al_map_get_or(stbl, concat("__trait_pascal_", tkey), xar_key_base(tkey));
-    let tname = if ((!cm.is_none()) && (!(al_truthy(&(xar_erl_is_single_mod_p(cm, stbl)))))) {
-        concat(xar_erl_mod_atom(cm, kw), "__", tbase)
+    if al_truthy(&(xar_t15_trait_p(f))) {
+        xar_t15_erl_render_trait(f, env, stbl, doc, annotate)
     } else {
-        tbase
-    };
-    let tpset = (if (tyvar == "") { None } else { xar_tparam_strs_to_set(vec![tyvar], HashMap::new()) });
-    let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
-    let ann = (if al_truthy(&(annotate)) { xar_erl_annotate_line(f) } else { "" });
-    concat(doc, ann, "% ", xar_sanitize_comment(xar_trait_note(tname), None), "\n", xar_erl_trait_supers_note(f, tname, stbl), xar_erl_trait_callbacks(xar_trait_methods(f), env, stbl_tp, kw, tpset, None), xar_erl_trait_defaults_note(f, kw, stbl), "\n")
+        let (traw, tyvar) = xar_trait_hdr(f);
+        let kw = xar_erl_env_kw(env);
+        let cm = xar_erl_env_curmod(env);
+        let tkey = xar_resolve_trait_key_raw(traw, cm, xar_erl_env_aliases(env), xar_erl_env_unqual(env), stbl);
+        let tbase = al_map_get_or(stbl, concat("__trait_pascal_", tkey), xar_key_base(tkey));
+        let tname = if ((!cm.is_none()) && (!(al_truthy(&(xar_erl_is_single_mod_p(cm, stbl)))))) {
+            concat(xar_erl_mod_atom(cm, kw), "__", tbase)
+        } else {
+            tbase
+        };
+        let tpset = (if (tyvar == "") { None } else { xar_tparam_strs_to_set(vec![tyvar], HashMap::new()) });
+        let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
+        let ann = (if al_truthy(&(annotate)) { xar_erl_annotate_line(f) } else { "" });
+        concat(doc, ann, "% ", xar_sanitize_comment(xar_trait_note(tname), None), "\n", xar_erl_trait_supers_note(f, tname, stbl), xar_erl_trait_callbacks(xar_trait_methods(f), env, stbl_tp, kw, tpset, None), xar_erl_trait_defaults_note(f, kw, stbl), "\n")
+    }
 }
 
 /// Comment recording a trait's supertraits: every impl of the trait also implements each of them.
@@ -1456,30 +1466,34 @@ pub fn xar_erl_stub_def_p(d: Val, stbl: Val) -> bool {
 /// Render a Wave-T9C impl in Erlang: the per-impl functions in their own module plus, at the trait's
 /// last impl, the monomorphic forwarders under the trait's declaring module.
 pub fn xar_erl_render_impl(f: Val, env: Val, stbl: Val, doc: Val, annotate: Val) -> Val {
-    let (traw, ty) = xar_impl_hdr(f);
-    let cm = xar_erl_env_curmod(env);
-    let kw = xar_erl_env_kw(env);
-    let tkey = xar_resolve_trait_key_raw(traw, cm, xar_erl_env_aliases(env), xar_erl_env_unqual(env), stbl);
-    let tmod = xar_key_mod(tkey);
-    let tbase = al_map_get_or(stbl, concat("__trait_pascal_", tkey), xar_key_base(tkey));
-    let tname = if ((!tmod.is_none()) && (!(al_truthy(&(xar_erl_is_single_mod_p(tmod, stbl)))))) {
-        concat(xar_erl_mod_atom(tmod, kw), "__", tbase)
+    if al_truthy(&(xar_t15_impl_p(f, env, stbl))) {
+        xar_t15_erl_render_impl(f, env, stbl, doc, annotate)
     } else {
-        tbase
-    };
-    let recs = xar_trait_impl_recs(tkey, stbl);
-    let impls = xar_trait_impls(tkey, stbl);
-    let is_last = xar_impl_is_last_rec_p(f, cm, recs);
-    let ann = (if al_truthy(&(annotate)) { xar_erl_annotate_line(f) } else { "" });
-    let mems = xar_impl_renamed_members_in(f, tkey, cm);
-    let fwds = (if al_truthy(&(is_last)) { xar_trait_forwarder_defs(tkey, stbl) } else { None });
-    let fwd_env = xar_erl_env_with_mod(env, tmod, xar_erl_env_aliases(env), xar_erl_env_unqual(env));
-    let disp = if al_truthy(&(is_last)) {
-        xar_erl_trait_dispatchers(xar_trait_method_lows(xar_trait_form_of(tkey, stbl), impls), tkey, recs, env, stbl, None)
-    } else {
-        ""
-    };
-    concat(doc, ann, "% ", xar_sanitize_comment(concat("Alien impl (", tname, " ", xar_ty_expr_label(ty), ")"), None), "\n", xar_erl_render_impl_defs(mems, env, stbl, annotate, None), xar_erl_render_impl_defs(fwds, fwd_env, stbl, annotate, None), disp)
+        let (traw, ty) = xar_impl_hdr(f);
+        let cm = xar_erl_env_curmod(env);
+        let kw = xar_erl_env_kw(env);
+        let tkey = xar_resolve_trait_key_raw(traw, cm, xar_erl_env_aliases(env), xar_erl_env_unqual(env), stbl);
+        let tmod = xar_key_mod(tkey);
+        let tbase = al_map_get_or(stbl, concat("__trait_pascal_", tkey), xar_key_base(tkey));
+        let tname = if ((!tmod.is_none()) && (!(al_truthy(&(xar_erl_is_single_mod_p(tmod, stbl)))))) {
+            concat(xar_erl_mod_atom(tmod, kw), "__", tbase)
+        } else {
+            tbase
+        };
+        let recs = xar_trait_impl_recs(tkey, stbl);
+        let impls = xar_trait_impls(tkey, stbl);
+        let is_last = xar_impl_is_last_rec_p(f, cm, recs);
+        let ann = (if al_truthy(&(annotate)) { xar_erl_annotate_line(f) } else { "" });
+        let mems = xar_impl_renamed_members_in(f, tkey, cm);
+        let fwds = (if al_truthy(&(is_last)) { xar_trait_forwarder_defs(tkey, stbl) } else { None });
+        let fwd_env = xar_erl_env_with_mod(env, tmod, xar_erl_env_aliases(env), xar_erl_env_unqual(env));
+        let disp = if al_truthy(&(is_last)) {
+            xar_erl_trait_dispatchers(xar_trait_method_lows(xar_trait_form_of(tkey, stbl), impls), tkey, recs, env, stbl, None)
+        } else {
+            ""
+        };
+        concat(doc, ann, "% ", xar_sanitize_comment(concat("Alien impl (", tname, " ", xar_ty_expr_label(ty), ")"), None), "\n", xar_erl_render_impl_defs(mems, env, stbl, annotate, None), xar_erl_render_impl_defs(fwds, fwd_env, stbl, annotate, None), disp)
+    }
 }
 
 /// Full Erlang rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling,

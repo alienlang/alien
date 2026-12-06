@@ -92,7 +92,7 @@ export function xatCheckP9TypeErrs(comp: unknown, td: unknown, cases: unknown): 
 /** @caps (!io !fs !net !exec !try) */
 export function xatRunPhase9(cfg: unknown, td: unknown): unknown {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
+  const comp = (cfg.get("compiler") ?? null);
   const lp = xatPutFile(td, "p9_types.aln", xatP9TypesSrc());
   const bp1 = xatPathJoin(td, "p9_o1_elf");
   const bp2 = xatPathJoin(td, "p9_o2_elf");
@@ -1220,8 +1220,8 @@ export function xatSecArity(dm: unknown, cfg: unknown, comp: unknown, td: unknow
       () => al_or(
         xatSecArSandbox(comp, td),
         () => al_or(
-          xatSecArXao(cfg.get("linker"), comp, td),
-          () => xatSecXaoAuth(cfg.get("linker"), comp, td)
+          xatSecArXao((cfg.get("linker") ?? null), comp, td),
+          () => xatSecXaoAuth((cfg.get("linker") ?? null), comp, td)
         )
       )
     )
@@ -2062,7 +2062,7 @@ export function xatRtfixRun(dm: unknown, comp: unknown, td: unknown): unknown {
 /** Master runner for Phase 9 security/correctness regressions (D1-D3, sink/trap/else parity, caps, arity, shadowing, rtfix). */
 /** @caps (!io !fs !net !exec !try) */
 export function xatSecTypesRun(cfg: unknown, td: unknown): unknown {
-  const comp = cfg.get("compiler");
+  const comp = (cfg.get("compiler") ?? null);
   const dm = xatDmStart(comp, td, "p9");
   const tr = xaTry(
     (() => {
@@ -2083,7 +2083,7 @@ export function xatSecTypesRun(cfg: unknown, td: unknown): unknown {
                     () => al_or(
                       xatSecD2Sandbox(comp, td),
                       () => al_or(
-                        xatSecD2Xao(cfg.get("linker"), comp, td),
+                        xatSecD2Xao((cfg.get("linker") ?? null), comp, td),
                         () => al_or(
                           xatSecD3(dm, comp, td),
                           () => al_or(
@@ -2091,7 +2091,7 @@ export function xatSecTypesRun(cfg: unknown, td: unknown): unknown {
                             () => al_or(
                               xatSecSliceUserFn(dm, comp, td),
                               () => al_or(
-                                xatSecCap(cfg.get("cli"), comp, td),
+                                xatSecCap((cfg.get("cli") ?? null), comp, td),
                                 () => al_or(
                                   xatSecArity(dm, cfg, comp, td),
                                   () => al_or(xatSecShadow(dm, comp, td), () => xatRtfixRun(dm, comp, td))
@@ -2832,8 +2832,8 @@ export function xatRunNativeRuntimeSafety(comp: unknown, td: unknown): unknown {
 /** @caps (!io !fs !exec) */
 export function xatRunPhase10(cfg: unknown, td: unknown): unknown {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
-  const cliBin = cfg.get("cli");
+  const comp = (cfg.get("compiler") ?? null);
+  const cliBin = (cfg.get("cli") ?? null);
   if ((al_equal(cliBin, "") || (xatStatExists(cliBin) === null))) {
     return ("Phase10 missing alien CLI binary: " + cliBin);
   } else {
@@ -3332,8 +3332,8 @@ export function xatRunP11e(cliBin: unknown, comp: unknown, td: unknown): unknown
 /** @caps (!io !fs !exec) */
 export function xatRunPhase11(cfg: unknown, td: unknown): unknown {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
-  const cliBin = cfg.get("cli");
+  const comp = (cfg.get("compiler") ?? null);
+  const cliBin = (cfg.get("cli") ?? null);
   if ((al_equal(cliBin, "") || (xatStatExists(cliBin) === null))) {
     return ("Phase11 missing alien CLI binary: " + cliBin);
   } else {
@@ -3581,8 +3581,8 @@ export function xatP12SbSrc(): unknown {
 /** @caps (!io !fs !exec) */
 export function xatRunPhase12(cfg: unknown, td: unknown): unknown {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
-  const cliBin = cfg.get("cli");
+  const comp = (cfg.get("compiler") ?? null);
+  const cliBin = (cfg.get("cli") ?? null);
   const lpRt = xatPutFile(td, "p12_rt.aln", xatP12RtSrc());
   const lpSb = xatPutFile(td, "p12_sb.aln", xatP12SbSrc());
   const bp1 = xatPathJoin(td, "p12_rt_o1");

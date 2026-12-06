@@ -1,5 +1,7 @@
 // [Alien pure view (rust) | 57 fns, 0 structs | 53 effectful]
 // effects: sys-exec=16, spawn=2
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3958,14 +3960,7 @@ pub fn xao_st_test_t9c(laws: Val, tmp_dir: Val) -> Val {
             vec![
                 sym("impl"),
                 vec![sym("ord"), sym("i64"), sym("extra")],
-                vec![
-                    sym("def"),
-                    sym("c3"),
-                    vec![vec![sym("x"), sym("i64")]],
-                    sym("->"),
-                    sym("i64"),
-                    vec![sym("fx+"), sym("x"), 0]
-                ]
+                vec![sym("def"), sym("c3"), vec![vec![sym("x"), sym("i64")]], sym("->"), sym("i64"), sym("x")]
             ],
             vec![
                 sym("impl"),
@@ -6349,6 +6344,7 @@ pub fn xao_run_self_test_in(tmp_dir: Val) -> Val {
             bad_ver.is_none()
         },
         xao_st_test_t12(laws, tmp_dir),
+        xao_st_test_t15(laws),
         xao_st_finish_lean_chain(chain, certs)
     );
     let ms = xao_format_ms((sys_time_ns() - t0));

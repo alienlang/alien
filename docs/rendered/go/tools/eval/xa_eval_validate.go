@@ -136,12 +136,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -151,7 +175,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alApply(fn any, args any) any { _ = args; return fn }
 func alCatchReturn(fn func() any) (res any) {
 	defer func() {
@@ -911,7 +935,7 @@ func xaePvTraitForm(hn any, args any) any {
 			),
 		)
 	} else {
-		return xaePvImplClauses(func() any { if pairp(args) { return alTail(args) }; return nil }())
+		return xaePvImplClauses(xaePvDefItems(func() any { if pairp(args) { return alTail(args) }; return nil }(), nil))
 	}
 }
 
@@ -1782,7 +1806,7 @@ func xaeMacChkOutLoop(stk []any, args any, mid any, am any, dids XaeStrList, gm 
 						return xaeMacChkOutLoop(rem, args, mid, am2, dids, gm, privmap, macOwn)
 					} else if (alTruthy(xaeMacDerivedP(s, am2, 7, alLen(s))) &&
 						alTruthy(func() any {
-							ow := alGet(gm, s)
+							ow := gm[s]
 							return ((ow == nil) || alEqual(ow, mid))
 						}())) {
 						return xaeMacChkOutLoop(rem, args, mid, am2, dids, alPut(gm, s, mid), privmap, macOwn)
@@ -2395,7 +2419,7 @@ func xaeMacApply(mrec any, args any, mid any, menv any, gm any) (any, any) {
 		}
 	}()
 	lenv := xaeMacBindArgs(fixed, restSym, args, lenv0, mname)
-	res, _ng := xaeEvalNt(body, lenv, menv)
+	res, _ := xaeEvalNt(body, lenv, menv)
 	gm2 := xaeMacChkOutLoop(
 		[]any{res},
 		args,
@@ -3108,7 +3132,7 @@ func xaeMacBlockedClosure(forms any, blocked any) any {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeMacTryEval(f any, menv any) any {
 	res := alCatchReturn(func() any {
-		_v, ng := xaeEval(f, menv)
+		_, ng := xaeEval(f, menv)
 		return alCons(xaeOkSentinel, ng)
 	})
 	if (pairp(res) && alEq(alHead(res), xaeOkSentinel)) {
@@ -3274,7 +3298,7 @@ func xaeMacRunWavesAcc(forms any, startId any, passNum any, seenMacs any, unqual
 		if (alLen(mmap) == 0) {
 			return xaeRaise("Macro dependency cycle: no defmacro can expand without another active defmacro")
 		} else {
-			nforms, nid, _tot := xaeMacExpTopLoop(
+			nforms, nid, _ := xaeMacExpTopLoop(
 	forms,
 	mmap,
 	startId,

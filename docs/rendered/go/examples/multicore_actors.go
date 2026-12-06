@@ -154,6 +154,26 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
+func alInt(x any) int64 {
+	switch v := x.(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	case string:
+		var n int64
+		neg := false
+		i := 0
+		if i < len(v) && v[i] == '-' { neg = true; i++ }
+		for ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }
+		if neg { return -n }
+		return n
+	default:
+		return 0
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -392,7 +412,7 @@ func demo() ActorDemoResult {
 	return []any{
 		alSym("actors-ok"),
 		[]any{4, total, grandTotal},
-		[]any{alAt(r1, 0), alEq(sb, b1), alEq(b1, b2), f64ToInt(alVecSum(fv1)), alVecSum(uv1)},
+		[]any{alAt(r1, 0), alEq(sb, b1), alEq(b1, b2), alInt(alVecSum(fv1)), alVecSum(uv1)},
 	}
 }
 

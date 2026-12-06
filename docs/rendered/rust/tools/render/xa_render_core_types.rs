@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 213 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -473,7 +475,7 @@ pub fn xar_num_impls_last(xs: Val, label_of: Val) -> Val {
 pub fn xar_t11_prepare(forms: Val, lang: String) -> Val {
     let norms = xar_user_norms(forms);
     let (ui, un) = xar_num_type_uses(forms);
-    let out = xar_t11_num_pass(xar_t11_desugar(forms, lang), lang);
+    let out = xar_t15_prepare(xar_t11_num_pass(xar_t11_desugar(forms, lang), lang), lang);
     (out, map_put(map_put(map_put(map_put(HashMap::new(), "norms", norms), "ui", ui), "un", un), "helpers", xar_t11_helper_uses(out, HashMap::new())))
 }
 
@@ -1191,7 +1193,9 @@ pub fn xar_is_type_expr_list_ctx_p(xs: Val, stbl: Val, tpset: Val, mod_ctx: Val)
 /// Validate whether an S-expression is a well-formed Alien type annotation (primitive, generic param,
 /// compound, or user type).
 pub fn xar_is_type_expr_ctx_p(ty: Val, stbl: Val, tpset: Val, mod_ctx: Val) -> Val {
-    if al_truthy(&(xar_t12_sym_lit_p(ty))) {
+    if (al_truthy(&(xar_t15_record_p(ty))) || al_truthy(&(xar_t15_projection_trait(ty, stbl)))) {
+        true
+    } else if al_truthy(&(xar_t12_sym_lit_p(ty))) {
         true
     } else if al_truthy(&(xar_t12_refine_p(ty, stbl, mod_ctx))) {
         true
@@ -1868,7 +1872,11 @@ fn xar_render_type_application(ty: Val, lang: String, kw: Val, env: Val, stbl: V
 /// Normalize Alien type syntax and select the shared target's atomic or applied type renderer.
 pub fn xar_render_type_in(ty0: Val, lang: Val, kw: Val, env: Val, stbl: Val) -> Val {
     let ty = xar_canon_or_nil_ty(ty0);
-    if al_truthy(&(xar_t12_sym_lit_p(ty))) {
+    if al_truthy(&(xar_t15_record_p(ty))) {
+        xar_t15_render_record(ty, lang, kw, env, stbl, None)
+    } else if al_truthy(&(xar_t15_projection_trait(ty, stbl))) {
+        xar_t15_render_projection(ty, lang, kw, env, stbl)
+    } else if al_truthy(&(xar_t12_sym_lit_p(ty))) {
         xar_t12_sym_union_str(vec![xar_t12_sym_lit_name(ty)], lang)
     } else if al_truthy(&(xar_t12_refine_p(ty, stbl, xar_env_to_mod_ctx(env)))) {
         xar_t12_refine_decorate(
@@ -3135,7 +3143,7 @@ pub fn xar_prescan_trait(f: Val, stbl: Val, cases: Val, mod_pfx: Val) -> Val {
     } else {
         map_put(s0, "__synth_defs", xar_rev_set_add(syn, al_map_get_or(s0, "__synth_defs", HashMap::new())))
     };
-    xar_prescan_trait_methods(tkey, mod_pfx, xar_trait_methods(f), s1, None)
+    xar_prescan_trait_methods(tkey, mod_pfx, xar_trait_methods(f), xar_t15_register_projections(f, tkey, s1), None)
 }
 
 /// Add every string of a list to a set map, the shape `__synth_defs` keeps its names in.
@@ -3632,7 +3640,7 @@ pub fn xar_prescan_top_loop_mod(forms: Val, df: Val, st: Val, ef: Val, sx: Val, 
                     let all_e = (if al_truthy(&(hrp)) { cons(rpred, e0) } else { e0 });
                     let is_eff = (if al_truthy(&(hc)) { (!al_truthy(&(xar_cap_spec_pure_p(cs)))) } else { None });
                     let (nsx, njt, nsp, npm, nio) = xar_prescan_expr_loop(all_e, sx, jt, sp, pm, io);
-                    xar_prescan_top_loop_mod(rem, al_wrap((df + 1)), st, (if al_truthy(&(is_eff)) { al_wrap((ef + 1)) } else { ef }), nsx, njt, nsp, npm, nio, stbl, cases, mod_ctx, mod_pfx)
+                    xar_prescan_top_loop_mod(rem, al_wrap((df + 1)), st, (if al_truthy(&(is_eff)) { al_wrap((ef + 1)) } else { ef }), nsx, njt, nsp, npm, nio, xar_t15_register_record_return(f, rty, stbl), cases, mod_ctx, mod_pfx)
                 } else if ((hn == "type") && pairp(tail(f)) && pairp(tail(tail(f)))) {
                     xar_prescan_top_loop_mod(rem, df, st, ef, sx, jt, sp, pm, io, stbl, cases, mod_ctx, mod_pfx)
                 } else if ((hn == "defstruct") || (hn == "struct") || (hn == "data")) {

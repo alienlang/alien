@@ -745,7 +745,7 @@ pub fn xae_pv_trait_form(hn: Val, args: Val) -> Val {
     if (hn == "trait") {
         xae_pv_impl_clauses(xae_pv_def_items(xae_trait_body_items((if pairp(args) { tail(args) } else { None })), None))
     } else {
-        xae_pv_impl_clauses((if pairp(args) { tail(args) } else { None }))
+        xae_pv_impl_clauses(xae_pv_def_items((if pairp(args) { tail(args) } else { None }), None))
     }
 }
 

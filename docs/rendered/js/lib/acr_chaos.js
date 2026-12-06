@@ -1198,7 +1198,7 @@ function acr_chaos__evictDeadKeys(ks, deadPid, nodes, dead) {
     return cons(nodes, dead);
   } else {
     const k = head(ks);
-    if (al_equal(nodes.get(k), deadPid)) {
+    if (al_equal((nodes.get(k) ?? null), deadPid)) {
       return acr_chaos__evictDeadKeys(tail(ks), deadPid, mapDel(nodes, k), mapPut(dead, k, true));
     } else {
       return acr_chaos__evictDeadKeys(tail(ks), deadPid, nodes, dead);
@@ -1256,7 +1256,7 @@ function acr_chaos__deliver(nodes, dead, parts, st, a, b, payload) {
   } else {
     const res = xaTry(
       (() => {
-        return send(nodes.get(b), acr_chaos__makeChaosenvelope(a, b, payload));
+        return send((nodes.get(b) ?? null), acr_chaos__makeChaosenvelope(a, b, payload));
       })
     );
     if (al_eq(al_at(res, 0n), sym("ok"))) {
@@ -1331,7 +1331,7 @@ function acr_chaos__proxyLoop(rng, cfg, nodes, dead, parts, q, seq, stats) {
       const target = __xar_m.target;
       const ref = __xar_m.ref;
       const reply = __xar_m.replyTo;
-      if ((liveNodes.has(name) && al_equal(liveNodes.get(name), target))) {
+      if ((liveNodes.has(name) && al_equal((liveNodes.get(name) ?? null), target))) {
         null;
       } else {
         monitor(target);

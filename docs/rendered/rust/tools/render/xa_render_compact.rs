@@ -459,6 +459,8 @@ pub fn xar_compact_top_form_ctx_b(f: Val, top_bound: Val, stbl: Val, mod_ctx: Va
             cons(nhd, cons(fname, cons(params2, rest2)))
         } else if al_truthy(&(xar_trait_form_p(f))) {
             f
+        } else if al_truthy(&(xar_t15_assoc_p(f))) {
+            f
         } else if (al_truthy(&(xar_impl_form_p(f))) && al_truthy(&(xar_impl_param_p(f)))) {
             cons(
                 head(f),
@@ -949,6 +951,10 @@ pub fn xar_fmt_compact_node(node: Val, col: Val) -> Val {
                 } else if (((hn == "trait") && al_truthy(&(xar_trait_form_p(node)))) ||
                     ((hn == "impl") && al_truthy(&(xar_impl_form_p(node))))) {
                     xar_fmt_compact_trait_impl(node, col)
+                } else if al_truthy(&(xar_t15_record_p(node))) {
+                    let bcol = al_wrap((col + 2));
+                    let sep = concat("\n", xar_spaces_loop(bcol, None));
+                    concat("(", hn, xar_t15_compact_record_items(tail(node), bcol, sep, None), ")")
                 } else if (al_truthy(&(xar_str_eq2(hn, "fn", "function"))) &&
                     (((len_2 == 3) && head(tail(node)).is_none()) ||
                         ((len_2 == 4) &&
@@ -1546,7 +1552,7 @@ pub fn xar_cs_handle_atom(src: Val, i: Val, end: Val, n: Val, topfns: Val, stk: 
             } else if (al_eq(fk, sym("expr")) && (fidx == 0)) {
                 let hn = xar_cs_decode_sym(src, i, end);
                 let is_bar = xar_cs_bar_tok_p(src, i, end);
-                if al_truthy(&(xar_pjtr_m_str_in(hn, "quote", "export", "import"))) {
+                if al_truthy(&(xar_pjtr_m_str_in(hn, "quote", "export", "import", ":type"))) {
                     (cons(vec![fk, 1, 1, fbound, fextra, None, 0], rem), span_start, out)
                 } else if (hn == "quasiquote") {
                     (cons(vec![sym("qq"), 1, 0, fbound, fextra, None, 1], rem), span_start, out)

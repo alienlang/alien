@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 135 fns, 0 structs | 52 effectful]
+# [Alien pure view (python) | 136 fns, 0 structs | 52 effectful]
 # effects: sys-exec=7, spawn=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2110,6 +2110,8 @@ def xal_tgen_tp_p(x) -> bool:
 def xal_tgen_tps_p(xs, seen: bool) -> bool:
     if (xs is None):
         return seen
+    elif (pairp(xs) and symbolp(head(xs)) and al_equal(string_downcase(str(head(xs))), ":where")):
+        return xal_t15_where_p(tail(xs))
     elif (pairp(xs) and al_truthy(xal_tgen_tp_p(head(xs)))):
         return xal_tgen_tps_p(tail(xs), (seen if al_truthy(seen) else pairp(head(xs))))
     else:
@@ -2551,6 +2553,16 @@ def xal_comdat_agree_p(sym_2: str, a: list[Any], b: list[Any]) -> bool:
         al_equal((xal_unpack_u64_map(al_at(a, 16))).get(fn), (xal_unpack_u64_map(al_at(b, 16))).get(fn))
     )
 
+# Wave-T15 (Section 3.6): two definers of one COMDAT symbol fold only when both record a generated-body identity
+# for it and the identities are equal; a missing or differing identity is a link error, never a fold. The compiler
+# records the identity as the `__xat_gid:<fn>` entry of the object's CAP_EXPORT table (`xa-trmp-fmt-gen-idents`),
+# a name no function can take, so every object format and cache path carries it unchanged.
+def xal_comdat_ident_p(sym_2: str, a: list[Any], b: list[Any]) -> bool:
+    k = ("__xat_gid:" + xal_dup_sym_fn(sym_2))
+    ia = (xal_unpack_u64_map(al_at(a, 18))).get(k)
+    ib = (xal_unpack_u64_map(al_at(b, 18))).get(k)
+    return (al_bool((not (ia is None))) and (al_bool((not (ib is None))) and al_equal(ia, ib)))
+
 # Checks one packed `[u32 off, u32 slen, sym]*` definition table of user object `idx` against the owners seen so far.
 def xal_dup_syms_bin(bin: str, pos: int, n: int, idx: int, obj: list[Any], owners: XalIntmap, objs: XalIdxvecmap) -> list[Any]:
     if (pos >= n):
@@ -2579,6 +2591,11 @@ def xal_dup_syms_bin(bin: str, pos: int, n: int, idx: int, obj: list[Any], owner
             return [
                 owners,
                 ("Link error: template instance " + sym_2 + " has different capability or uniqueness exports in units " + al_at(objs.get(prev), 0) + " and " + al_at(obj, 0))
+            ]
+        elif (not al_truthy(xal_comdat_ident_p(sym_2, objs.get(prev), obj))):
+            return [
+                owners,
+                ("Link error: generated symbol " + sym_2 + " differs between " + al_at(objs.get(prev), 0) + " and " + al_at(obj, 0))
             ]
         else:
             return xal_dup_syms_bin(bin, al_wrap((s0 + slen)), n, idx, obj, owners, objs)

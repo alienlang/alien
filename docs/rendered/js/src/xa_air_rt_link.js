@@ -3049,7 +3049,7 @@ function xaAirRtEmitRoutineGroups(order, byName, acc) {
     return acc;
   } else {
     const item = head(order);
-    const form = (stringp(item) ? byName.get(item) : tail(item));
+    const form = (stringp(item) ? (byName.get(item) ?? null) : tail(item));
     return xaAirRtEmitRoutineGroups(tail(order), byName, cons(form, acc));
   }
 }

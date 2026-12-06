@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 188 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 190 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -436,7 +436,7 @@ function xaoLsApply(op, vs) {
 function xaoLsEval(pat, env) {
   const tag = head(pat);
   if (al_eq(tag, sym("pvar"))) {
-    const v = env.get(tail(pat));
+    const v = (env.get(tail(pat)) ?? null);
     if ((v === null)) {
       return null;
     } else {
@@ -619,7 +619,10 @@ function xaoLawUncheckedNote(law) {
   }
 }
 
-/** Parse custom law forms, rejecting built-in name collisions and laws failing the differential sanity check. */
+/**
+ * Parse custom law forms, rejecting built-in name collisions, reserved space-led names (the Wave-T15 literal-get
+ * sentinel) and laws failing the differential sanity check.
+ */
 /** @param {readonly unknown[]} forms @param {XaoSymSet} bmap @param {readonly (readonly unknown[])[]} acc @returns {[boolean, unknown]} */
 function xaoParseLawFormsLoop(forms, bmap, acc) {
   if ((forms === null)) {
@@ -629,7 +632,9 @@ function xaoParseLawFormsLoop(forms, bmap, acc) {
       law(xaoParseLawForm(head(forms)))(),
       (() => {
         const lname = xaoLawName(law);
-        if ((al_eq(lname, sym("const-fold")) || bmap.has(lname))) {
+        if ((al_eq(lname, sym("const-fold")) ||
+          bmap.has(lname) ||
+          al_truthy(xaoT15SpaceNameP(al_str(lname))))) {
           return cons(null, ("custom law name collides with built-in law: " + al_str(lname)));
         } else {
           const bad = xaoLawSanity(law);
@@ -875,7 +880,7 @@ function xaoMatchSexp(pat, expr, env) {
   if (al_eq(tag, sym("pvar"))) {
     const v = tail(pat);
     if (env.has(v)) {
-      if (al_equal(env.get(v), expr)) {
+      if (al_equal((env.get(v) ?? null), expr)) {
         return cons(true, env);
       } else {
         return null;
@@ -918,7 +923,7 @@ function xaoSubstSexp(pat, env) {
   if (al_eq(tag, sym("pvar"))) {
     const v = tail(pat);
     if (env.has(v)) {
-      return cons(true, env.get(v));
+      return cons(true, (env.get(v) ?? null));
     } else {
       return cons(null, null);
     }
@@ -1518,7 +1523,7 @@ function xaoCheckEnvPureCtx(pvars, env, impureFns, shadow, tctx) {
     const v = head(pvars);
     if ((!env.has(v))) {
       return null;
-    } else if (al_truthy(xaoPureExprShCtxP(env.get(v), shadow, impureFns, tctx))) {
+    } else if (al_truthy(xaoPureExprShCtxP((env.get(v) ?? null), shadow, impureFns, tctx))) {
       return xaoCheckEnvPureCtx(tail(pvars), env, impureFns, shadow, tctx);
     } else {
       return null;
@@ -1541,7 +1546,7 @@ function xaoCheckEnvReqsCtx(reqs, env, shadow, intVars, tctx) {
     const kind = tail(rq);
     if ((!env.has(v))) {
       return null;
-    } else if (al_truthy(xaoExprSatisfiesReqCtxP(env.get(v), kind, shadow, intVars, tctx))) {
+    } else if (al_truthy(xaoExprSatisfiesReqCtxP((env.get(v) ?? null), kind, shadow, intVars, tctx))) {
       return xaoCheckEnvReqsCtx(tail(reqs), env, shadow, intVars, tctx);
     } else {
       return null;
@@ -1717,7 +1722,7 @@ function xaoRootNarrowOkP(rname, env, res, shadow, intVars, k) {
     (!(k === null))
       ? (
         al_eq(xaoBranchClass(res, shadow, intVars), k)
-          ? (al_eq(rname, sym("car-cons")) ? (env.has(sym("b")) ? xaoTrivialTermP(env.get(sym("b")), shadow, intVars) : null) : (al_eq(rname, sym("cdr-cons")) ? (env.has(sym("a")) ? xaoTrivialTermP(env.get(sym("a")), shadow, intVars) : null) : true))
+          ? (al_eq(rname, sym("car-cons")) ? (env.has(sym("b")) ? xaoTrivialTermP((env.get(sym("b")) ?? null), shadow, intVars) : null) : (al_eq(rname, sym("cdr-cons")) ? (env.has(sym("a")) ? xaoTrivialTermP((env.get(sym("a")) ?? null), shadow, intVars) : null) : true))
           : null
       )
       : null
@@ -1988,7 +1993,7 @@ function xaoSubstTyVars(ty, subst, depth) {
     if (al_truthy(xaoNonNilSymP(base))) {
       const s = stringDowncase(al_str(base));
       if (subst.has(s)) {
-        return subst.get(s);
+        return (subst.get(s) ?? null);
       } else {
         return base;
       }
@@ -2018,7 +2023,7 @@ function xaoResolveTypeHead(ty, al, visiting, depth) {
   } else if (al_truthy(xaoNonNilSymP(base))) {
     const s = stringDowncase(al_str(base));
     if (((!(al1 === null)) && (!visiting.has(s)) && al1.has(s))) {
-      const entry = al1.get(s);
+      const entry = (al1.get(s) ?? null);
       if ((vecp(entry) && al_eq(al_at(entry, 0n), sym("alias")) && (al_at(entry, 1n) === null))) {
         const eal = (((al_len(entry) > 3n) && (!(al_at(entry, 3n) === null))) ? al_at(entry, 3n) : al1);
         return xaoResolveTypeHead(al_at(entry, 2n), eal, mapPut(visiting, s, true), al_wrap((depth + 1n)));
@@ -2032,7 +2037,7 @@ function xaoResolveTypeHead(ty, al, visiting, depth) {
     const hs = stringDowncase(al_str(head(base)));
     const args = tail(base);
     if (((!(al1 === null)) && (!visiting.has(hs)) && al1.has(hs))) {
-      const entry = al1.get(hs);
+      const entry = (al1.get(hs) ?? null);
       if ((vecp(entry) &&
         al_eq(al_at(entry, 0n), sym("alias")) &&
         (!(al_at(entry, 1n) === null)) &&
@@ -2239,7 +2244,7 @@ function xaoTypeTaintKind(ty, al, visiting, depth) {
       if (visiting.has(s)) {
         return sym("num");
       } else {
-        const entry = al1.get(s);
+        const entry = (al1.get(s) ?? null);
         if ((vecp(entry) && al_eq(al_at(entry, 0n), sym("alias")) && (al_at(entry, 1n) === null))) {
           const eal = (((al_len(entry) > 3n) && (!(al_at(entry, 3n) === null))) ? al_at(entry, 3n) : al1);
           return xaoTypeTaintKind(al_at(entry, 2n), eal, mapPut(visiting, s, true), al_wrap((depth + 1n)));
@@ -2276,7 +2281,7 @@ function xaoTypeTaintKind(ty, al, visiting, depth) {
       if (visiting.has(hs)) {
         return sym("num");
       } else {
-        const entry = al1.get(hs);
+        const entry = (al1.get(hs) ?? null);
         if ((vecp(entry) &&
           al_eq(al_at(entry, 0n), sym("alias")) &&
           (!(al_at(entry, 1n) === null)) &&
@@ -2516,7 +2521,7 @@ function xaoPatWalk(pat, expTy, expAl, isTop, scrutK, ctors, aliases, acc) {
     } else if (((!(ctors === null)) &&
       ctors.has(low) &&
       al_truthy((() => {
-        const ci = ctors.get(low);
+        const ci = (ctors.get(low) ?? null);
         return (vecp(ci) && (al_bool((al_at(ci, 4n) === null)) && al_bool((al_at(ci, 2n) === null))));
       })()))) {
       return acc;
@@ -2554,7 +2559,7 @@ function xaoApplyPatEntries(ks, acc, iv) {
     return iv;
   } else {
     const v = head(ks);
-    const ent = acc.get(v);
+    const ent = (acc.get(v) ?? null);
     return xaoApplyPatEntries(tail(ks), acc, (al_eq(ent, sym("clear")) ? mapDel(iv, v) : mapPut(iv, v, ent)));
   }
 }
@@ -2820,7 +2825,7 @@ function xaoIntvarsBindPatVars(pvars, k, iv) {
 function xaoEnvHasNonfixTypedCtxP(ks, env, shadow, intVars, tctx) {
   if ((ks === null)) {
     return null;
-  } else if (al_truthy(xaoExprHasNonfixTypedCtxP(env.get(head(ks)), shadow, intVars, tctx))) {
+  } else if (al_truthy(xaoExprHasNonfixTypedCtxP((env.get(head(ks)) ?? null), shadow, intVars, tctx))) {
     return true;
   } else {
     return xaoEnvHasNonfixTypedCtxP(tail(ks), env, shadow, intVars, tctx);
@@ -2937,7 +2942,7 @@ function xaoBindMvValuesLoop(vars, vals, shadow, evalIv, targetIv, tctx) {
     if ((ps === null)) {
       return xaoBindMvValuesLoop(tail(vars), nvals, shadow, evalIv, targetIv, tctx);
     } else {
-      const iv1 = ((!(dk === null)) ? mapPut(targetIv, ps, dk) : ((!(tk === null)) ? mapPut(targetIv, ps, tk) : (al_truthy(xaoNonIntTypeP(pt)) ? mapPut(targetIv, ps, xaoMkNonIntIv(pt, al)) : ((!al_truthy(hasVal)) ? mapPut(targetIv, ps, sym("non-int")) : ((symbolp(head(vals)) && al_truthy(xaoIvkNonIntP(al_map_get_or(evalIv, head(vals), null)))) ? mapPut(targetIv, ps, evalIv.get(head(vals))) : (al_truthy(xaoExprMayBeNonIntCtxP(head(vals), shadow, evalIv, tctx)) ? mapPut(targetIv, ps, sym("non-int")) : mapDel(targetIv, ps)))))));
+      const iv1 = ((!(dk === null)) ? mapPut(targetIv, ps, dk) : ((!(tk === null)) ? mapPut(targetIv, ps, tk) : (al_truthy(xaoNonIntTypeP(pt)) ? mapPut(targetIv, ps, xaoMkNonIntIv(pt, al)) : ((!al_truthy(hasVal)) ? mapPut(targetIv, ps, sym("non-int")) : ((symbolp(head(vals)) && al_truthy(xaoIvkNonIntP(al_map_get_or(evalIv, head(vals), null)))) ? mapPut(targetIv, ps, (evalIv.get(head(vals)) ?? null)) : (al_truthy(xaoExprMayBeNonIntCtxP(head(vals), shadow, evalIv, tctx)) ? mapPut(targetIv, ps, sym("non-int")) : mapDel(targetIv, ps)))))));
       return xaoBindMvValuesLoop(tail(vars), nvals, shadow, evalIv, iv1, tctx);
     }
   }
@@ -3107,7 +3112,7 @@ function xaoExprMayBeNonIntP(e, shadow, intVars) {
 function xaoEnvHasNonIntCtxP(ks, env, shadow, intVars, tctx) {
   if ((ks === null)) {
     return null;
-  } else if (al_truthy(xaoExprMayBeNonIntCtxP(env.get(head(ks)), shadow, intVars, tctx))) {
+  } else if (al_truthy(xaoExprMayBeNonIntCtxP((env.get(head(ks)) ?? null), shadow, intVars, tctx))) {
     return true;
   } else {
     return xaoEnvHasNonIntCtxP(tail(ks), env, shadow, intVars, tctx);
@@ -3138,13 +3143,21 @@ function xaoLawTypeOkKCtxP(rname, env, res, shadow, intVars, k, tctx) {
   } else if (al_eq(rname, sym("if-true"))) {
     return (
       env.has(sym("a"))
-        ? (env.has(sym("b")) ? xaoIfDropOkP(env.get(sym("a")), env.get(sym("b")), shadow, intVars) : null)
+        ? (
+          env.has(sym("b"))
+            ? xaoIfDropOkP((env.get(sym("a")) ?? null), (env.get(sym("b")) ?? null), shadow, intVars)
+            : null
+        )
         : null
     );
   } else if (al_eq(rname, sym("if-false"))) {
     return (
       env.has(sym("a"))
-        ? (env.has(sym("b")) ? xaoIfDropOkP(env.get(sym("b")), env.get(sym("a")), shadow, intVars) : null)
+        ? (
+          env.has(sym("b"))
+            ? xaoIfDropOkP((env.get(sym("b")) ?? null), (env.get(sym("a")) ?? null), shadow, intVars)
+            : null
+        )
         : null
     );
   } else {
@@ -3184,7 +3197,7 @@ function xaoVerifyRootStepKCtx(subFrom, subTo, ruleName, dir, lawMap, impureFns,
   } else if ((!lawMap.has(ruleName))) {
     return null;
   } else {
-    const law = lawMap.get(ruleName);
+    const law = (lawMap.get(ruleName) ?? null);
     if ((al_truthy(xaoPatUsesShadowP(xaoLawLhs(law), shadow)) ||
       al_truthy(xaoPatUsesShadowP(xaoLawRhs(law), shadow)))) {
       return null;
@@ -3313,14 +3326,14 @@ function xaoBindUpdateIntvarsIntoCtx(b, shadow, evalIv, targetIv, tctx) {
       return mapPut(targetIv, vs, sym("int"));
     } else if ((al_truthy(hasRhs) && al_truthy(xaoListResultP(head(tail(b)), shadow, evalIv)))) {
       if ((symbolp(head(tail(b))) && al_truthy(xaoIvkListP(al_map_get_or(evalIv, head(tail(b)), null))))) {
-        return mapPut(targetIv, vs, evalIv.get(head(tail(b))));
+        return mapPut(targetIv, vs, (evalIv.get(head(tail(b))) ?? null));
       } else {
         return mapPut(targetIv, vs, sym("list"));
       }
     } else if ((al_truthy(hasRhs) &&
       symbolp(head(tail(b))) &&
       al_truthy(xaoIvkNonIntP(al_map_get_or(evalIv, head(tail(b)), null))))) {
-      return mapPut(targetIv, vs, evalIv.get(head(tail(b))));
+      return mapPut(targetIv, vs, (evalIv.get(head(tail(b))) ?? null));
     } else if ((al_truthy(hasRhs) && al_truthy(xaoExprMayBeNonIntCtxP(head(tail(b)), shadow, evalIv, tctx)))) {
       return mapPut(targetIv, vs, sym("non-int"));
     } else {
@@ -3964,5 +3977,59 @@ function xaoVerifyRewriteWith(origExpr, optExpr, proofSteps, laws, impureFns) {
 /** Independently verify an equational proof certificate under default empty environments. */
 function xaoVerifyRewrite(origExpr, optExpr, proofSteps, laws) {
   return xaoVerifyRewriteCtx(origExpr, optExpr, proofSteps, laws, null, new Map(), new Map());
+}
+
+/**
+ * Independently re-check a literal-get rewrite of one expression (`o` rewritten to `n`) by a parallel walk: equal
+ * subtrees pass, a node the law fires on must map to the rewrite of its selected value, opaque forms must be
+ * untouched, and every other node must keep its head and arity with each subform re-checked under the binders it
+ * sees. Any mismatch rejects the whole rewrite of the def.
+ */
+/** @returns {boolean} */
+function xaoLitgetVerify(o, n, shadow, intVars, impureFns) {
+  if (al_equal(o, n)) {
+    return true;
+  } else if ((!(pairp(o) && al_truthy(xaoProperListP(o))))) {
+    return null;
+  } else if (al_truthy(xaoT15LgOpaqueHeadP(head(o)))) {
+    return null;
+  } else {
+    const v = (symbolp(head(o)) ? xaoT15LitgetStep(o, shadow, intVars, impureFns) : sym("none"));
+    if ((!(al_eq(v, sym("none"))))) {
+      return xaoLitgetVerify(v, n, shadow, intVars, impureFns);
+    } else {
+      return (
+        pairp(n)
+          ? (
+            al_truthy(xaoProperListP(n))
+              ? (
+                al_equal(head(o), head(n))
+                  ? (
+                    (xaoProperListLen(o) === xaoProperListLen(n))
+                      ? xaoLitgetVerifyList(tail(o), tail(n), xaoT15FormShadow(o, shadow), xaoT15FormIv(o, intVars), impureFns)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+    }
+  }
+}
+
+/** Pairwise xao-litget-verify over two equal-length lists of forms. */
+/** @returns {boolean} */
+function xaoLitgetVerifyList(os, ns, shadow, intVars, impureFns) {
+  if (((os === null) && (ns === null))) {
+    return true;
+  } else if ((!(pairp(os) && pairp(ns)))) {
+    return null;
+  } else if (al_truthy(xaoLitgetVerify(head(os), head(ns), shadow, intVars, impureFns))) {
+    return xaoLitgetVerifyList(tail(os), tail(ns), shadow, intVars, impureFns);
+  } else {
+    return null;
+  }
 }
 

@@ -117,14 +117,38 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -144,16 +168,40 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 func alQuasiquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // module acr_observer
 
@@ -771,18 +819,18 @@ func parsePidParts(p ObsTargetPid) struct{ Head int64; Tail int64 } {
 	s := alStr(p)
 	n := alLen(s)
 	if ((n < 10) || (!(alEqual(alSub(s, 0, 6), "#<pid:"))) || (!(alAt(s, alWrap((n - 1))) == 62))) {
-		return alCons(-1, -1)
+		return struct{ Head int64; Tail int64 }{Head: -1, Tail: -1}
 	} else {
 		dot := stringFind(s, ".", 6)
 		if ((dot <= 6) || (dot >= alWrap((n - 1)))) {
-			return alCons(-1, -1)
+			return struct{ Head int64; Tail int64 }{Head: -1, Tail: -1}
 		} else {
 			nodeId := parseNonnegI64(alSub(s, 6, dot))
 			localId := parseNonnegI64(alSub(s, alWrap((dot + 1)), alWrap((n - 1))))
 			if ((nodeId < 0) || (localId < 0)) {
-				return alCons(-1, -1)
+				return struct{ Head int64; Tail int64 }{Head: -1, Tail: -1}
 			} else {
-				return alCons(nodeId, localId)
+				return struct{ Head int64; Tail int64 }{Head: nodeId, Tail: localId}
 			}
 		}
 	}
@@ -802,7 +850,7 @@ func ringPush(ring EventRing, tsMs int64, kind string, pidId int64, name string,
 	slot := alMod(alWrap((seq - 1)), cap_2)
 	ev := makeObsevent(seq, tsMs, kind, pidId, name, detail, latencyUs)
 	newSlots := alPut(eventringSlots(ring), slot, ev)
-	return alCons(makeEventring(cap_2, alWrap((seq + 1)), newSlots), ev)
+	return struct{ Head EventRing; Tail ObsEvent }{Head: makeEventring(cap_2, alWrap((seq + 1)), newSlots), Tail: ev}
 }
 
 // Collect retained ring events from seq cur up to end-seq in chronological order.
@@ -813,7 +861,7 @@ func ringCollectLoop(slots map[int64]ObsEvent, cap_2 int64, cur int64, endSeq in
 	} else {
 		slot := alMod(alWrap((cur - 1)), cap_2)
 		if alHas(slots, slot) {
-			return ringCollectLoop(slots, cap_2, alWrap((cur + 1)), endSeq, alCons(alGet(slots, slot), acc))
+			return ringCollectLoop(slots, cap_2, alWrap((cur + 1)), endSeq, alCons(slots[slot], acc))
 		} else {
 			return ringCollectLoop(slots, cap_2, alWrap((cur + 1)), endSeq, acc)
 		}
@@ -850,10 +898,10 @@ func ringCount(ring EventRing) int64 {
 // local
 func filterLiveDeadIds(procs map[int64]ObsProcess, xs []int64, acc []int64, cnt int64) struct{ Head []int64; Tail int64 } {
 	if (xs == nil) {
-		return alCons(reverse(acc), cnt)
+		return struct{ Head []int64; Tail int64 }{Head: reverse(acc), Tail: cnt}
 	} else {
 		id := alHead(xs)
-		if (alHas(procs, id) && (!(alEq(obsprocessStatus(alGet(procs, id)), alSym("alive"))))) {
+		if (alHas(procs, id) && (!(alEq(obsprocessStatus(procs[id]), alSym("alive"))))) {
 			return filterLiveDeadIds(procs, alTail(xs), alCons(id, acc), alWrap((cnt + 1)))
 		} else {
 			return filterLiveDeadIds(procs, alTail(xs), acc, cnt)
@@ -884,11 +932,11 @@ func evictDeadLoop(procs map[int64]ObsProcess, p2id map[ObsTargetPid]int64, head
 		id := alHead(head)
 		rest := alTail(head)
 		q1 := func() any { if (qLen > 0) { return alWrap((qLen - 1)) }; return 0 }()
-		if (alHas(procs, id) && (!(alEq(obsprocessStatus(alGet(procs, id)), alSym("alive"))))) {
-			p := alGet(procs, id)
+		if (alHas(procs, id) && (!(alEq(obsprocessStatus(procs[id]), alSym("alive"))))) {
+			p := procs[id]
 			pid := obsprocessPid(p)
 			procs1 := alDel(procs, id)
-			p2id1 := func() any { if (alHas(p2id, pid) && (alGet(p2id, pid) == id)) { return alDel(p2id, pid) }; return p2id }()
+			p2id1 := func() any { if (alHas(p2id, pid) && (p2id[pid] == id)) { return alDel(p2id, pid) }; return p2id }()
 			return evictDeadLoop(procs1, p2id1, rest, tail, alWrap((cnt - 1)), q1, maxDead)
 		} else {
 			return evictDeadLoop(procs, p2id, rest, tail, cnt, q1, maxDead)
@@ -904,10 +952,10 @@ func evictDeadLoop(procs map[int64]ObsProcess, p2id map[ObsTargetPid]int64, head
 // local
 func filterLiveDeadSupIds(sups map[int64]ObsSupNode, xs []int64, acc []int64, cnt int64) struct{ Head []int64; Tail int64 } {
 	if (xs == nil) {
-		return alCons(reverse(acc), cnt)
+		return struct{ Head []int64; Tail int64 }{Head: reverse(acc), Tail: cnt}
 	} else {
 		sid := alHead(xs)
-		if (alHas(sups, sid) && alEqual(obssupnodeHealth(alGet(sups, sid)), "dead")) {
+		if (alHas(sups, sid) && alEqual(obssupnodeHealth(sups[sid]), "dead")) {
 			return filterLiveDeadSupIds(sups, alTail(xs), alCons(sid, acc), alWrap((cnt + 1)))
 		} else {
 			return filterLiveDeadSupIds(sups, alTail(xs), acc, cnt)
@@ -938,11 +986,11 @@ func evictDeadSupsLoop(sups map[int64]ObsSupNode, sp2id map[ObsTargetPid]int64, 
 		sid := alHead(head)
 		rest := alTail(head)
 		q1 := func() any { if (qLen > 0) { return alWrap((qLen - 1)) }; return 0 }()
-		if (alHas(sups, sid) && alEqual(obssupnodeHealth(alGet(sups, sid)), "dead")) {
-			sn := alGet(sups, sid)
+		if (alHas(sups, sid) && alEqual(obssupnodeHealth(sups[sid]), "dead")) {
+			sn := sups[sid]
 			spid := obssupnodePid(sn)
 			sups1 := alDel(sups, sid)
-			sp2id1 := func() any { if (alHas(sp2id, spid) && (alGet(sp2id, spid) == sid)) { return alDel(sp2id, spid) }; return sp2id }()
+			sp2id1 := func() any { if (alHas(sp2id, spid) && (sp2id[spid] == sid)) { return alDel(sp2id, spid) }; return sp2id }()
 			return evictDeadSupsLoop(sups1, sp2id1, rest, tail, alWrap((cnt - 1)), q1, maxDead)
 		} else {
 			return evictDeadSupsLoop(sups, sp2id, rest, tail, cnt, q1, maxDead)
@@ -958,7 +1006,7 @@ func evictDeadSupsLoop(sups map[int64]ObsSupNode, sp2id map[ObsTargetPid]int64, 
 // local
 func splitI64List(xs []int64, a []int64, b []int64) struct{ Head []int64; Tail []int64 } {
 	if (xs == nil) {
-		return alCons(a, b)
+		return struct{ Head []int64; Tail []int64 }{Head: a, Tail: b}
 	} else {
 		return splitI64List(alTail(xs), b, alCons(alHead(xs), a))
 	}
@@ -995,7 +1043,7 @@ func collectProcsByIds(procs map[int64]ObsProcess, ids []int64, acc []ObsProcess
 	if (ids == nil) {
 		return reverse(acc)
 	} else if alHas(procs, alHead(ids)) {
-		return collectProcsByIds(procs, alTail(ids), alCons(alGet(procs, alHead(ids)), acc))
+		return collectProcsByIds(procs, alTail(ids), alCons(procs[alHead(ids)], acc))
 	} else {
 		return collectProcsByIds(procs, alTail(ids), acc)
 	}
@@ -1014,7 +1062,7 @@ func collectSupsByIds(sups map[int64]ObsSupNode, ids []int64, acc []ObsSupNode) 
 	if (ids == nil) {
 		return reverse(acc)
 	} else if alHas(sups, alHead(ids)) {
-		return collectSupsByIds(sups, alTail(ids), alCons(alGet(sups, alHead(ids)), acc))
+		return collectSupsByIds(sups, alTail(ids), alCons(sups[alHead(ids)], acc))
 	} else {
 		return collectSupsByIds(sups, alTail(ids), acc)
 	}
@@ -1031,7 +1079,7 @@ func stateSupervisors(st ObsState) []ObsSupNode {
 // local
 func countStatusLoop(ps []ObsProcess, live int64, dead int64) struct{ Head int64; Tail int64 } {
 	if (ps == nil) {
-		return alCons(live, dead)
+		return struct{ Head int64; Tail int64 }{Head: live, Tail: dead}
 	} else if alEq(obsprocessStatus(alHead(ps)), alSym("alive")) {
 		return countStatusLoop(alTail(ps), alWrap((live + 1)), dead)
 	} else {
@@ -1190,7 +1238,7 @@ func supChildProcsJson(childIds []int64, procs map[int64]ObsProcess, acc []strin
 		cid := alHead(childIds)
 		item := func() any {
 			if alHas(procs, cid) {
-				p := alGet(procs, cid)
+				p := procs[cid]
 				return bytesConcat(
 					[]any{
 						"{\"id\":",
@@ -1448,17 +1496,17 @@ func targetStillTrackedP(st ObsState, target ObsTargetPid) bool {
 // !caps: !actors
 func ensureMonitored(mon map[ObsTargetPid]int64, target ObsTargetPid, myNode int64) map[ObsTargetPid]int64 {
 	if alHas(mon, target) {
-		if (alGet(mon, target) < 0) {
-			return alPut(mon, target, 0)
+		if (mon[target] < 0) {
+			return alNarrow[map[ObsTargetPid]int64](alPut(mon, target, 0))
 		} else {
 			return mon
 		}
 	} else if alTruthy(isRemotePidP(target, myNode)) {
 		mref := monitor(target)
-		return alPut(mon, target, func() any { if numberp(mref) { return alWrap((mref + 0)) }; return 0 }())
+		return alNarrow[map[ObsTargetPid]int64](alPut(mon, target, func() any { if numberp(mref) { return alWrap((mref + 0)) }; return 0 }()))
 	} else {
 		monitor(target)
-		return alPut(mon, target, 0)
+		return alNarrow[map[ObsTargetPid]int64](alPut(mon, target, 0))
 	}
 }
 
@@ -1469,11 +1517,11 @@ func ensureMonitored(mon map[ObsTargetPid]int64, target ObsTargetPid, myNode int
 func unwatchTarget(mon map[ObsTargetPid]int64, target ObsTargetPid) map[ObsTargetPid]int64 {
 	if (!(alHas(mon, target))) {
 		return mon
-	} else if (alGet(mon, target) <= 0) {
-		return alPut(mon, target, -1)
+	} else if (mon[target] <= 0) {
+		return alNarrow[map[ObsTargetPid]int64](alPut(mon, target, -1))
 	} else {
-		__acr_rt_demonitor(alGet(mon, target))
-		return alDel(mon, target)
+		__acr_rt_demonitor(mon[target])
+		return alNarrow[map[ObsTargetPid]int64](alDel(mon, target))
 	}
 }
 
@@ -1484,8 +1532,8 @@ func unwatchAllLoop(ks []ObsTargetPid, mon map[ObsTargetPid]int64) bool {
 	if (ks == nil) {
 		return true
 	} else {
-		if (alHas(mon, alHead(ks)) && (alGet(mon, alHead(ks)) > 0)) {
-			__acr_rt_demonitor(alGet(mon, alHead(ks)))
+		if (alHas(mon, alHead(ks)) && (mon[alHead(ks)] > 0)) {
+			__acr_rt_demonitor(mon[alHead(ks)])
 		}
 		return unwatchAllLoop(alTail(ks), mon)
 	}
@@ -1500,7 +1548,7 @@ func activeWatchCount(ks []ObsTargetPid, mon map[ObsTargetPid]int64, acc int64) 
 		return activeWatchCount(
 			alTail(ks),
 			mon,
-			func() any { if (alGet(mon, alHead(ks)) >= 0) { return alWrap((acc + 1)) }; return acc }(),
+			func() any { if (mon[alHead(ks)] >= 0) { return alWrap((acc + 1)) }; return acc }(),
 		)
 	}
 }

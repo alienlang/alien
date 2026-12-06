@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 42 fns, 0 structs | 9 effectful]
+// [Alien pure view (js) | 40 fns, 0 structs | 9 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -62,6 +62,7 @@ function xaoPrintHelp() {
   print("  --iters <N>                     Max e-graph saturation iterations (default: 4)");
   print("  --node-cap <N>                  Max e-nodes per expression (default: 250)");
   print("  --stats                         Print OPT stats line");
+  print("  --equiv-orig                    Output will be checked by alien-verify --equiv-orig: defer laws it does not model (literal map get)");
   print("  --list-builtin-laws             List built-in rewrite law names (one per line)");
   print("  --list-builtin-law-definitions  List exact built-in law definitions");
   print("  --self-test                     Run built-in verification & parity test suite");
@@ -124,7 +125,7 @@ function xaoTakeLibDir(flag, rest, opts) {
   if ((rest === null)) {
     return cons(null, ("missing value for " + flag));
   } else {
-    const prev = opts.get("lib-dirs");
+    const prev = (opts.get("lib-dirs") ?? null);
     return xaoParseArgsLoop(tail(rest), mapPut(opts, "lib-dirs", cons(head(rest), prev)));
   }
 }
@@ -170,6 +171,8 @@ function xaoParseArgsLoop(args, opts) {
       return xaoTakeUint(a, rest, opts, "node-cap");
     } else if (al_equal(a, "--stats")) {
       return xaoParseArgsLoop(rest, mapPut(opts, "stats", true));
+    } else if (al_equal(a, "--equiv-orig")) {
+      return xaoParseArgsLoop(rest, mapPut(opts, "equiv-orig", true));
     } else if (al_equal(a, "--list-builtin-laws")) {
       return xaoParseArgsLoop(rest, mapPut(opts, "list-builtin-laws", true));
     } else if (al_equal(a, "--list-builtin-law-definitions")) {
@@ -493,62 +496,24 @@ function xaoOptModuleFormP(f) {
 }
 
 /**
- * Wave-T9C trait declaration shape `(trait (TraitName tyvar) member-spec ...)`: recognized only so the form is kept
- * verbatim and its method names shadow same-named builtins; anything else is an ordinary opaque top-level form.
+ * Trait declaration shape `(trait (TraitName tyvar ...) member-spec ...)` (Wave-T9C, and the Wave-T15 N-ary and
+ * associated-type forms): recognized only so the form is kept verbatim and its method names shadow same-named
+ * builtins. Any other `trait` form makes the guarded entry keep the whole program verbatim.
  */
 /** @returns {boolean} */
 function xaoOptTraitFormP(f) {
-  return (
-    pairp(f)
-      ? (
-        al_eq(head(f), sym("trait"))
-          ? (
-            (xaoProperListLen(f) >= 2n)
-              ? (
-                al_truthy(xaoListLenEq(head(tail(f)), 2n))
-                  ? (
-                    al_truthy(xaoTraitNameP(head(head(tail(f)))))
-                      ? xaoTraitNameP(head(tail(head(tail(f)))))
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
+  return xaoT15TraitFormP(f);
 }
 
 /**
- * Wave-T9C impl shape `(impl (TraitName Type) def ...)` the optimizer recurses into (shared by the optimizer,
- * defun counting, the protect pass and the restore pass); the implemented type may be any type name, builtins
- * included, or a container application such as `(list i64)`, which Wave-T11 alien-verify also accepts.
+ * Concrete impl shape `(impl (TraitName T1 ... Tn) member ...)` the optimizer recurses into (shared by the optimizer,
+ * defun counting, the protect pass and the restore pass); each implemented type may be any type name, builtins
+ * included, or a container application such as `(list i64)`. The Wave-T15 shared rule keeps it apart from the
+ * parameterized shape.
  */
 /** @returns {boolean} */
 function xaoOptImplFormP(f) {
-  return (
-    pairp(f)
-      ? (
-        al_eq(head(f), sym("impl"))
-          ? (
-            (xaoProperListLen(f) >= 2n)
-              ? (
-                al_truthy(xaoListLenEq(head(tail(f)), 2n))
-                  ? (
-                    al_truthy(xaoTraitNameP(head(head(tail(f)))))
-                      ? xaoImplTypeExprOkP(head(tail(head(tail(f)))))
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
+  return xaoT15CimplFormP(f);
 }
 
 /**
@@ -568,75 +533,13 @@ function xaoImplTypeExprOkP(ty) {
 }
 
 /**
- * Validate a Traits v2 parameterized impl constraint list: a non-empty proper list of `(tyvar Trait ...)` binders
- * with distinct tyvars, exactly the binder shape a constrained generic header accepts.
- */
-// local
-/** @param {XaoStrSet} seen @param {bigint} n @returns {boolean} */
-function xaoParamImplConstraintsLoop(cs, seen, n) {
-  if ((cs === null)) {
-    return al_bool((n > 0n));
-  } else if ((!pairp(cs))) {
-    return null;
-  } else if ((!al_truthy(xaoFnHdrConstraintP(head(cs))))) {
-    return null;
-  } else {
-    const low = stringDowncase(al_str(head(head(cs))));
-    if (seen.has(low)) {
-      return null;
-    } else {
-      return xaoParamImplConstraintsLoop(tail(cs), mapPut(seen, low, true), al_wrap((n + 1n)));
-    }
-  }
-}
-
-/**
- * Validate a parameterized impl head `(TraitName TypeExpr)`, where the implemented type may be a plain name or a
- * type application such as `(list a)` or `(pair a b)`.
- */
-// local
-/** @returns {boolean} */
-function xaoParamImplHeadOkP(h) {
-  return (
-    pairp(h)
-      ? (
-        al_truthy(xaoListLenEq(h, 2n))
-          ? (al_truthy(xaoTraitNameP(head(h))) ? xaoImplTypeExprOkP(head(tail(h))) : null)
-          : null
-      )
-      : null
-  );
-}
-
-/**
- * Traits v2 parameterized impl shape `(impl ((a Trait ...) ...) (TraitName TypeExpr) def ...)`: the constraint list
- * binds tyvars with trait bounds before the applied head type. Recognized so its members optimize like a plain
- * impl's while the constraint list and head type are reprinted verbatim; never overlaps the plain impl shape, whose
- * header is always a 2-element `(Trait Type)` list.
+ * Parameterized impl shape `(impl (a (b Trait ...) ...) (TraitName P1 ... Pn) member ...)`: the variable list (bare
+ * or trait-bounded) precedes the applied head. Recognized so its members optimize like a plain impl's while the
+ * variable list and head are reprinted verbatim; the Wave-T15 shared rule keeps it apart from the concrete shape.
  */
 /** @returns {boolean} */
 function xaoOptParamImplFormP(f) {
-  return (
-    pairp(f)
-      ? (
-        al_eq(head(f), sym("impl"))
-          ? (
-            (xaoProperListLen(f) >= 3n)
-              ? (
-                (!al_truthy(xaoOptImplFormP(f)))
-                  ? (
-                    al_truthy(xaoParamImplConstraintsLoop(head(tail(f)), new Map(), 0n))
-                      ? xaoParamImplHeadOkP(nth(2n, f))
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
+  return xaoT15PimplFormP(f);
 }
 
 /**
@@ -883,7 +786,7 @@ function xaoMgScanToplevel(forms, strict, m) {
       al_eq(head(f), sym("impl")) &&
       (!m.has(head(f))) &&
       al_truthy(xaoProperListP(f)))) {
-      const r = xaoMgScanToplevel(xaoImplMemberForms(f), strict, m);
+      const r = xaoMgScanToplevel(xaoT15DropAssocBindings(xaoImplMemberForms(f)), strict, m);
       return xaoMgScanToplevel(tail(forms), head(r), tail(r));
     } else if ((symbolp(head(f)) && al_truthy(xaoMgDeclHeadP(head(f))) && (!m.has(head(f))))) {
       return xaoMgScanToplevel(tail(forms), (

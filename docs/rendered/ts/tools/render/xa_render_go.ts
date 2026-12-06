@@ -1,6 +1,8 @@
 // [Alien pure view (ts) | 82 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -383,6 +385,8 @@ export function xarGoHelperNames(): XarStrlist {
     "alPut",
     "alHas",
     "alDel",
+    "alNarrow",
+    "alSliceHeadOpt",
     "alApply",
     "alAssert",
     "alBigInt",
@@ -604,12 +608,12 @@ xarCgeMTwin(def_2(
     al_equal(raw, "_")
       ? "_"
       : (() => {
-        const sc = kw.get(sym("scache"));
-        const hit = ((sc === null) ? null : sc.get(raw));
+        const sc = (kw.get(sym("scache")) ?? null);
+        const hit = ((sc === null) ? null : (sc.get(raw) ?? null));
         if ((!(hit === null))) {
           return hit;
         } else {
-          const mg = kw.get(("mg: " + raw));
+          const mg = (kw.get(("mg: " + raw)) ?? null);
           if ((!(mg === null))) {
             return mg;
           } else {
@@ -698,8 +702,11 @@ xarCgeMTwin(def_2(
       ? [taken, ov, scache]
       : (() => {
         const raw = head(names);
-        const b = bmap.get(raw);
-        const ownerOk = (al_equal(taken.get(b), sym("internal")) && al_bool((udefs.get(raw) === null)));
+        const b = (bmap.get(raw) ?? null);
+        const ownerOk = (
+          al_equal((taken.get(b) ?? null), sym("internal")) &&
+          al_bool(((udefs.get(raw) ?? null) === null))
+        );
         const cacheable = al_bool((bytesFindByte(raw, 0n, 47n) < 0n));
         if ((al_equal(raw, "_") || (!taken.has(b)) || al_truthy(ownerOk))) {
           return xarLMangleAssign2(
@@ -748,7 +755,7 @@ xarCgeMTwin(def_2(
   xarLStblKw,
   stbl(),
   (() => {
-    const k = ((stbl === null) ? null : stbl.get(xarLPick("__kw_go", "__kw_cpp")));
+    const k = ((stbl === null) ? null : (stbl.get(xarLPick("__kw_go", "__kw_cpp")) ?? null));
     if ((k === null)) {
       return xarLKwMap();
     } else {
@@ -824,7 +831,7 @@ export function xarGoPkgName(soleMod: unknown, kw: unknown): unknown {
 export function xarGoSoleModP(mlow: unknown, stbl: unknown): unknown {
   return (
     al_bool((!(mlow === null))) &&
-    (al_bool((!(stbl === null))) && al_equal(mlow, stbl.get("__go_sole_mod")))
+    (al_bool((!(stbl === null))) && al_equal(mlow, (stbl.get("__go_sole_mod") ?? null)))
   );
 }
 
@@ -893,7 +900,7 @@ export function xarGoLookupPascal(raw: unknown, env: unknown, stbl: unknown, kw:
   const [tmod, mem] = xarResolveModSym(raw, true, env, stbl);
   if ((!(tmod === null))) {
     const qlow = (tmod + "/" + stringDowncase(mem));
-    const hit = ((stbl === null) ? null : stbl.get(("__pascal_" + qlow)));
+    const hit = ((stbl === null) ? null : (stbl.get(("__pascal_" + qlow)) ?? null));
     const mbase = ((hit === null) ? xarPascalLoop(mem, 0n, al_len(mem), true, null) : hit);
     if (al_truthy(xarGoSoleModP(tmod, stbl))) {
       return xarGoFixHead(mbase, kw);
@@ -914,12 +921,12 @@ export function xarGoLookupPascal(raw: unknown, env: unknown, stbl: unknown, kw:
       const pfx = al_sub(raw, 0n, sl);
       const mem_2 = al_sub(raw, al_wrap((sl + 1n)), n);
       const low = stringDowncase(raw);
-      const hit = ((stbl === null) ? null : stbl.get(("__pascal_" + low)));
+      const hit = ((stbl === null) ? null : (stbl.get(("__pascal_" + low)) ?? null));
       const mbase = ((hit === null) ? xarPascalLoop(mem_2, 0n, al_len(mem_2), true, null) : hit);
       return (xarGoFmtModPath(pfx, kw) + "." + xarGoFixHead(mbase, kw));
     } else {
       const low = stringDowncase(raw);
-      const hit = ((stbl === null) ? null : stbl.get(("__pascal_" + low)));
+      const hit = ((stbl === null) ? null : (stbl.get(("__pascal_" + low)) ?? null));
       const base = ((hit === null) ? xarPascalLoop(raw, 0n, al_len(raw), true, null) : hit);
       return xarGoFixHead(base, kw);
     }
@@ -928,7 +935,7 @@ export function xarGoLookupPascal(raw: unknown, env: unknown, stbl: unknown, kw:
 
 /** Resolve a symbol reference in Go by checking local bindings, module-qualified targets, and injective mangling in order. */
 export function xarGoEnvLookup(raw: unknown, env: unknown, stbl: unknown): unknown {
-  const hit = xarEnvRmap(env).get(raw);
+  const hit = (xarEnvRmap(env).get(raw) ?? null);
   if (al_truthy(hit)) {
     return hit;
   } else {
@@ -975,12 +982,12 @@ xarCgeMTwin(def_2(
           }
         })();
         const uq1 = ((al_truthy(hasOn) && al_truthy(xarProperListP(onlys))) ? xarEnvAddOnly(uq0, tm, onlys) : (al_truthy(hasAl) ? uq0 : (() => {
-          const expAll = ((stbl === null) ? null : stbl.get(("__mod_exp_all_" + tm)));
-          const exps = ((stbl === null) ? null : stbl.get(("__mod_exps_" + tm)));
+          const expAll = ((stbl === null) ? null : (stbl.get(("__mod_exp_all_" + tm)) ?? null));
+          const exps = ((stbl === null) ? null : (stbl.get(("__mod_exps_" + tm)) ?? null));
           if (((!al_truthy(expAll)) && (!(exps === null)))) {
             return xarEnvAddKeys(uq0, tm, mapKeys(exps));
           } else {
-            const defs = ((stbl === null) ? null : stbl.get(("__mod_defs_" + tm)));
+            const defs = ((stbl === null) ? null : (stbl.get(("__mod_defs_" + tm)) ?? null));
             if ((defs === null)) {
               return uq0;
             } else {
@@ -1136,11 +1143,15 @@ export function xarGoRenderTypeTp(ty0: unknown, kw: unknown, env: unknown, stbl:
       xarT12RefineNote(ty),
       "go"
     );
+  } else if (al_truthy(xarT15RecordP(ty))) {
+    return xarT15RenderRecord(ty, "go", kw, env, stbl, effTp);
+  } else if (al_truthy(xarT15ProjectionTrait(ty, stbl))) {
+    return xarT15GoProjType(ty, kw, env, stbl, effTp);
   } else if (symbolp(ty)) {
     const [isb, nm] = xarStripBang(stringDowncase(al_str(ty)));
     const rawSym = (al_truthy(isb) ? al_sub(al_str(ty), 1n, al_len(al_str(ty))) : al_str(ty));
     if (((!(effTp === null)) && effTp.has(nm))) {
-      const hit = effTp.get(nm);
+      const hit = (effTp.get(nm) ?? null);
       if (stringp(hit)) {
         return hit;
       } else {
@@ -1519,7 +1530,7 @@ xarCgeMTwin(def_2(
 /** Render an expression in Go boolean context using native `!`/`&&`/`||` and wrapping non-booleans in `alTruthy(...)`. */
 export function xarGoRenderCond(expr: unknown, env: unknown, stbl: unknown): unknown {
   const hn = ((pairp(expr) && symbolp(head(expr))) ? al_str(head(expr)) : "");
-  const local = al_bool((!(xarEnvRmap(env).get(hn) === null)));
+  const local = al_bool((!((xarEnvRmap(env).get(hn) ?? null) === null)));
   const args = (pairp(expr) ? tail(expr) : null);
   const n = xarProperListLen(args);
   if (((!al_truthy(local)) && al_equal(hn, "not") && (n === 1n))) {
@@ -1720,7 +1731,7 @@ xarCgeMTwin(def_2(
     const [ak, _bk, _m, _tm] = xarResolveAdtVar(hn, env, stbl);
     const ren = (
       ((!(ak === null)) && (!(stbl === null)))
-        ? stbl.get((xarLPick("__go_vrename_", "__cpp_vrename_") + ak))
+        ? (stbl.get((xarLPick("__go_vrename_", "__cpp_vrename_") + ak)) ?? null)
         : null
     );
     if (stringp(ren)) {
@@ -1750,10 +1761,10 @@ export function xarGoRenderAdtLitTy(hn: unknown, args: unknown, env: unknown, st
   const [ak, bk, _m, _tm] = xarResolveAdtVar(hn, env, stbl);
   const kw = xarEnvKw(env);
   const vname0 = xarGoAdtVname(hn, env, stbl, kw);
-  const adtTname = (((!(ak === null)) && (!(stbl === null))) ? stbl.get(("__go_vgeneric_" + ak)) : null);
+  const adtTname = (((!(ak === null)) && (!(stbl === null))) ? (stbl.get(("__go_vgeneric_" + ak)) ?? null) : null);
   const targs = ((!(adtTname === null)) ? xarGoExtractTargs(expTy, adtTname) : xarGoExtractTargs(expTy, vname0));
   const vname = (vname0 + targs);
-  const fnames = ((bk === null) ? null : stbl.get(bk));
+  const fnames = ((bk === null) ? null : (stbl.get(bk) ?? null));
   const vals = xarGoRenderExprList(args, env, stbl, null);
   const vn = xarProperListLen(vals);
   const fn = xarProperListLen(fnames);
@@ -1784,7 +1795,7 @@ export function xarGoRenderCallArgs(xs: unknown, ptys: unknown, env: unknown, st
       symbolp(head(a)) &&
       al_truthy(xarAdtCtorHeadP(al_str(head(a)), env, stbl))) ? xarGoRenderAdtLitTy(al_str(head(a)), tail(a), env, stbl, xarGoRenderType(et, xarEnvKw(env), env, stbl)) : (((!(et === null)) &&
       symbolp(a) &&
-      (xarEnvRmap(env).get(al_str(a)) === null) &&
+      ((xarEnvRmap(env).get(al_str(a)) ?? null) === null) &&
       al_truthy(xarAdtZeroFieldInP(a, env, stbl))) ? xarGoRenderAdtLitTy(al_str(a), null, env, stbl, xarGoRenderType(et, xarEnvKw(env), env, stbl)) : xarGoRenderExpr(a, env, stbl)));
     return xarGoRenderCallArgs(tail(xs), remPt, env, stbl, cons(s, acc));
   } else {
@@ -1908,7 +1919,7 @@ export function xarGoRenderLambdaExpr(params: unknown, rest: unknown, env: unkno
  * `alAnd`/`alOr` thunks yield `any`, which Go will not return as a `bool`).
  */
 export function xarGoRenderRetExpr(expr: unknown, env: unknown, stbl: unknown): unknown {
-  const rty = ((stbl === null) ? null : stbl.get("__go_cur_ret_ty"));
+  const rty = ((stbl === null) ? null : (stbl.get("__go_cur_ret_ty") ?? null));
   if ((stringp(rty) &&
     (al_len(rty) > 0n) &&
     pairp(expr) &&
@@ -1918,18 +1929,25 @@ export function xarGoRenderRetExpr(expr: unknown, env: unknown, stbl: unknown): 
   } else if ((stringp(rty) &&
     (al_len(rty) > 0n) &&
     symbolp(expr) &&
-    (xarEnvRmap(env).get(al_str(expr)) === null) &&
+    ((xarEnvRmap(env).get(al_str(expr)) ?? null) === null) &&
     al_truthy(xarAdtZeroFieldInP(expr, env, stbl)))) {
     return xarGoRenderAdtLitTy(al_str(expr), null, env, stbl, rty);
   } else if ((al_equal(rty, "bool") &&
     pairp(expr) &&
     symbolp(head(expr)) &&
     al_truthy(xarStrEq2(al_str(head(expr)), "and", "or")) &&
-    (xarEnvRmap(env).get(al_str(head(expr))) === null) &&
+    ((xarEnvRmap(env).get(al_str(head(expr))) ?? null) === null) &&
     al_truthy(xarProperListP(tail(expr))) &&
     (xarProperListLen(tail(expr)) >= 2n) &&
     (!(al_truthy(xarAllStaticBoolP(tail(expr), env)))))) {
     return xarGoRenderCond(expr, env, stbl);
+  } else if ((stringp(rty) && (al_len(rty) > 0n))) {
+    const t15Hit = xarT15GoRenderRetHook(expr, rty, env, stbl);
+    if ((!(t15Hit === null))) {
+      return t15Hit;
+    } else {
+      return xarGoRenderExpr(expr, env, stbl);
+    }
   } else {
     return xarGoRenderExpr(expr, env, stbl);
   }
@@ -1947,11 +1965,11 @@ export function xarGoRenderUserCall(hn: unknown, args: unknown, env: unknown, st
     (stbl === null)
       ? null
       : (() => {
-        const h1 = ((cm === null) ? null : stbl.get(("__go_fn_ptys_" + cm + "/" + low)));
+        const h1 = ((cm === null) ? null : (stbl.get(("__go_fn_ptys_" + cm + "/" + low)) ?? null));
         if ((!(h1 === null))) {
           return h1;
         } else {
-          return stbl.get(("__go_fn_ptys_" + low));
+          return (stbl.get(("__go_fn_ptys_" + low)) ?? null);
         }
       })()
   );
@@ -1975,7 +1993,10 @@ export function xarGoRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unknow
   const args = tail(expr);
   const hn = al_str(hd);
   const n = xarProperListLen(args);
-  return xarCgeMCond(hn, n, xarGoMCall(args, env, stbl), (al_bool((!al_truthy(xarGoSpecialHeadP(hn)))) && al_bool((!(xarEnvRmap(env).get(hn) === null))))(xarGoRenderUserCall(hn, args, env, stbl)), (al_equal(hn, "quote"))((pairp(args) ? xarGoRenderQuote(head(args)) : "nil")), (al_equal(hn, "quasiquote"))((pairp(args) ? ("alQuasiquote(" + xarGoRenderQq(head(args), env, stbl, 1n) + ")") : "nil")), "alUnquote"(1n, "unquote"), "alUnquoteSplice"(1n, "unquote-splicing"), (al_equal(hn, "->>"))(xarGoRenderExpr(xarDesugarThread(args, env), env, stbl)), (al_equal(hn, "__xa_vec_lit"))(xarFmtDelim("[]any{", "}", xarGoRenderExprList(args, env, stbl, null), "\t", true, 96n)), (xarStrEq2(hn, "and", "or"))(xarGoRenderAndor(hn, args, env, stbl)), "alEq"(2n, "eq"), "alEqual"(2n, "equal"), (al_truthy(xarStrEq2(hn, "/", "fx/")) ? al_bool((n >= 2n)) : null)(
+  return xarCgeMCond(hn, n, xarGoMCall(args, env, stbl), (al_equal(hn, "__xar_t15_call"))(xarT15GoRenderCall(args, env, stbl)), (al_equal(hn, "__xar_t15_generic"))(xarT15GoRenderGeneric(args, env, stbl)), (
+    al_bool((!al_truthy(xarGoSpecialHeadP(hn)))) &&
+    al_bool((!((xarEnvRmap(env).get(hn) ?? null) === null)))
+  )(xarGoRenderUserCall(hn, args, env, stbl)), (al_equal(hn, "quote"))((pairp(args) ? xarGoRenderQuote(head(args)) : "nil")), (al_equal(hn, "quasiquote"))((pairp(args) ? ("alQuasiquote(" + xarGoRenderQq(head(args), env, stbl, 1n) + ")") : "nil")), "alUnquote"(1n, "unquote"), "alUnquoteSplice"(1n, "unquote-splicing"), (al_equal(hn, "->>"))(xarGoRenderExpr(xarDesugarThread(args, env), env, stbl)), (al_equal(hn, "__xa_vec_lit"))(xarFmtDelim("[]any{", "}", xarGoRenderExprList(args, env, stbl, null), "\t", true, 96n)), (xarStrEq2(hn, "and", "or"))(xarGoRenderAndor(hn, args, env, stbl)), "alEq"(2n, "eq"), "alEqual"(2n, "equal"), (al_truthy(xarStrEq2(hn, "/", "fx/")) ? al_bool((n >= 2n)) : null)(
     (() => {
       const vals = xarGoRenderExprList(args, env, stbl, null);
       const folded = xarRenderHelperFold("alDiv", tail(vals), head(vals));
@@ -2010,7 +2031,7 @@ export function xarGoRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unknow
     "f32-vec-from-list",
     "i32-vec-from-list",
     "u8-vec-from-list"
-  ), "alVecSum"(1n, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"), "alGet"(2n, "map-get", "get"), "alMapGetOr"(3n, "map-get-or", "get-or"), "alVecGetOr"(3n, "vec-get-or", "pvec-get-or"), "alListHeadOr"(2n, "list-head-or"), "alHas"(2n, "map-has", "has"), "alPut"(3n, "map-put", "put"), "alDel"(2n, "map-del", "del"), "alSub"(3n, "slice", "substring", "sub"), "alLen"(
+  ), "alVecSum"(1n, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"), (al_truthy(xarStrEq2(hn, "map-get", "get")) ? al_bool((n === 2n)) : null)(xarT15GoRenderMapRead(hn, args, env, stbl)), (al_truthy(xarStrEq2(hn, "map-get-or", "get-or")) ? al_bool((n === 3n)) : null)(xarT15GoRenderMapRead(hn, args, env, stbl)), "alVecGetOr"(3n, "vec-get-or", "pvec-get-or"), "alListHeadOr"(2n, "list-head-or"), "alHas"(2n, "map-has", "has"), "alPut"(3n, "map-put", "put"), "alDel"(2n, "map-del", "del"), "alSub"(3n, "slice", "substring", "sub"), "alLen"(
     1n,
     "string-length",
     "vec-len",
@@ -2034,7 +2055,25 @@ export function xarGoRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unknow
         return ("alCat(" + stringJoin(vals, ", ") + ")");
       }
     })()
-  ), "alStr"(1n, "str"), "alSym"(1n, "string-to-symbol", "sym"), "alInt"(1n, "int"), "alCons"(2n, "cons"), "alHead"(1n, "car"), "alTail"(1n, "cdr"), "alHead(alTail("("))")(1n, "cadr"), "alTail(alTail("("))")(1n, "cddr"), (al_equal(hn, "list") && al_bool((n === 0n)))("nil"), (xarStrEq2(hn, "list", "vec"))(xarFmtDelim("[]any{", "}", xarGoRenderExprList(args, env, stbl, null), "\t", true, 96n)), (al_equal(hn, "make-map") && al_bool((n === 0n)))("map[any]any{}"), (al_equal(hn, "map"))(xarGoRenderMapExpr(args, env, stbl)), (al_equal(hn, "funcall") && al_bool((n >= 1n)))(
+  ), "alStr"(1n, "str", "number-to-string", "symbol-to-string", "f64->str"), "alSym"(1n, "string-to-symbol", "sym"), "alInt"(1n, "int", "string-to-number", "f64->int"), "alCons"(2n, "cons"), (al_equal(hn, "car") && al_bool((n === 1n)))(
+    (() => {
+      const pacc = xarT15GoPairFieldAccess(hn, head(args), env, stbl);
+      if ((!(pacc === null))) {
+        return pacc;
+      } else {
+        return ("alHead(" + xarGoRenderExpr(head(args), env, stbl) + ")");
+      }
+    })()
+  ), (al_equal(hn, "cdr") && al_bool((n === 1n)))(
+    (() => {
+      const pacc = xarT15GoPairFieldAccess(hn, head(args), env, stbl);
+      if ((!(pacc === null))) {
+        return pacc;
+      } else {
+        return ("alTail(" + xarGoRenderExpr(head(args), env, stbl) + ")");
+      }
+    })()
+  ), "alHead(alTail("("))")(1n, "cadr"), "alTail(alTail("("))")(1n, "cddr"), (al_equal(hn, "list") && al_bool((n === 0n)))("nil"), (xarStrEq2(hn, "list", "vec"))(xarFmtDelim("[]any{", "}", xarGoRenderExprList(args, env, stbl, null), "\t", true, 96n)), (al_equal(hn, "make-map") && al_bool((n === 0n)))("map[any]any{}"), (al_equal(hn, "map"))(xarGoRenderMapExpr(args, env, stbl)), (al_equal(hn, "funcall") && al_bool((n >= 1n)))(
     (() => {
       const f = xarGoWrapRecv(xarGoRenderExpr(head(args), env, stbl));
       const restVals = xarGoRenderExprList(tail(args), env, stbl, null);
@@ -2109,7 +2148,7 @@ export function xarGoRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unknow
 export function xarGoRenderExpr(expr: unknown, env: unknown, stbl: unknown): unknown {
   if ((expr === null)) {
     return "nil";
-  } else if ((al_eq(expr, true) && (xarEnvRmap(env).get("t") === null))) {
+  } else if ((al_eq(expr, true) && ((xarEnvRmap(env).get("t") ?? null) === null))) {
     return "true";
   } else if (numberp(expr)) {
     return xarGoIntLit(expr);
@@ -2118,7 +2157,8 @@ export function xarGoRenderExpr(expr: unknown, env: unknown, stbl: unknown): unk
   } else if (stringp(expr)) {
     return xarGoEscapeStr(expr);
   } else if (symbolp(expr)) {
-    if (((xarEnvRmap(env).get(al_str(expr)) === null) && al_truthy(xarAdtZeroFieldInP(expr, env, stbl)))) {
+    if ((((xarEnvRmap(env).get(al_str(expr)) ?? null) === null) &&
+      al_truthy(xarAdtZeroFieldInP(expr, env, stbl)))) {
       return (xarGoAdtVname(al_str(expr), env, stbl, xarEnvKw(env)) + "{}");
     } else {
       return xarGoEnvLookup(al_str(expr), env, stbl);
@@ -2189,7 +2229,7 @@ xarCgeMTwin(def_2(
     (stbl === null)
       ? null
       : (() => {
-        const lt = stbl.get((xarLPick("__go_ltype_", "__cpp_ltype_") + scrut));
+        const lt = (stbl.get((xarLPick("__go_ltype_", "__cpp_ltype_") + scrut)) ?? null);
         return (
           stringp(lt)
             ? (
@@ -2239,10 +2279,10 @@ xarCgeMTwin(def_2(
     const [ak, _bk, _m, _tm] = xarResolveAdtVar(hn, env, stbl);
     const adtTname = (
       ((!(ak === null)) && (!(stbl === null)))
-        ? stbl.get((xarLPick("__go_vgeneric_", "__cpp_vgeneric_") + ak))
+        ? (stbl.get((xarLPick("__go_vgeneric_", "__cpp_vgeneric_") + ak)) ?? null)
         : null
     );
-    const lt = ((stbl === null) ? null : stbl.get((xarLPick("__go_ltype_", "__cpp_ltype_") + scrut)));
+    const lt = ((stbl === null) ? null : (stbl.get((xarLPick("__go_ltype_", "__cpp_ltype_") + scrut)) ?? null));
     const targs = (
       ((!(adtTname === null)) && stringp(lt))
         ? (xarLPick(xarLExtractTargs, xarLExtractTargsAny))(lt, adtTname)

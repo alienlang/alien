@@ -3487,7 +3487,7 @@ export function xavStPoolLoop(remJobs: unknown, pending: bigint, alive: bigint, 
     if ((pairp(msg) && al_eq(head(msg), sym("down")) && live.has(nth(1n, msg)))) {
       const wpid = nth(1n, msg);
       const reason = nth(2n, msg);
-      const job = active.get(wpid);
+      const job = (active.get(wpid) ?? null);
       const nlive = mapDel(live, wpid);
       const nalive = al_wrap((alive - 1n));
       if ((job === null)) {
@@ -3564,8 +3564,8 @@ export function xavCollectAirPos(targets: XaiStrPairList, rmap: unknown, totAf: 
     const ent = head(targets);
     const tag = head(ent);
     const path = tail(ent);
-    const r1 = rmap.get(("air:" + tag + ":air"));
-    const r2 = rmap.get(("air:" + tag + ":m4b"));
+    const r1 = (rmap.get(("air:" + tag + ":air")) ?? null);
+    const r2 = (rmap.get(("air:" + tag + ":m4b")) ?? null);
     if (((r1 === null) || (al_at(r1, 0n) === null))) {
       return [null, totAf, totMf, totMi, (path + " (AIR): " + ((r1 === null) ? "missing worker result" : al_at(r1, 1n)))];
     } else {
@@ -3614,7 +3614,7 @@ export function xavCollectAirO2Loop(targets: XaiStrPairList, rmap: unknown, totA
     return [true, totAf, totMf, totMi, null];
   } else {
     const ent = head(targets);
-    const r = rmap.get(("air:" + head(ent) + ":o2"));
+    const r = (rmap.get(("air:" + head(ent) + ":o2")) ?? null);
     if (((r === null) || (al_at(r, 0n) === null))) {
       return [null, totAf, totMf, totMi, (tail(ent) + " (AIR -O2): " + ((r === null) ? "missing worker result" : al_at(r, 1n)))];
     } else {
@@ -3659,9 +3659,9 @@ export function xavStGcdSummary(rg: unknown, rs: unknown, head_2: string, rest: 
  */
 /** @caps !io */
 export function xavCollectAirReg(rmap: unknown, tag: string, af: bigint, mf: bigint, mi: bigint, verbose: unknown): unknown {
-  const r1 = rmap.get(("air:" + tag + ":air"));
-  const r2 = rmap.get(("air:" + tag + ":m4b"));
-  const r3 = rmap.get(("air:" + tag + ":o2"));
+  const r1 = (rmap.get(("air:" + tag + ":air")) ?? null);
+  const r2 = (rmap.get(("air:" + tag + ":m4b")) ?? null);
+  const r3 = (rmap.get(("air:" + tag + ":o2")) ?? null);
   if (((r1 === null) || (al_at(r1, 0n) === null))) {
     return [null, af, mf, mi, (tag + " (AIR): " + ((r1 === null) ? "missing worker result" : al_at(r1, 1n)))];
   } else if (((r2 === null) || (al_at(r2, 0n) === null))) {
@@ -3681,8 +3681,8 @@ export function xavCollectAirReg(rmap: unknown, tag: string, af: bigint, mf: big
 /** Collect the reg_tailfall AIR / AIR-M4b results (conditional tail jcc to another function's entry) into the totals. */
 /** @caps !io */
 export function xavCollectAirRegTailfall(rmap: unknown, af: bigint, mf: bigint, mi: bigint, verbose: unknown): unknown {
-  const r1 = rmap.get("air:reg_tailfall:air");
-  const r2 = rmap.get("air:reg_tailfall:m4b");
+  const r1 = (rmap.get("air:reg_tailfall:air") ?? null);
+  const r2 = (rmap.get("air:reg_tailfall:m4b") ?? null);
   if (((r1 === null) || (al_at(r1, 0n) === null))) {
     return [null, af, mf, mi, ("reg_tailfall (AIR): " + ((r1 === null) ? "missing worker result" : al_at(r1, 1n)))];
   } else if (((r2 === null) || (al_at(r2, 0n) === null))) {
@@ -4225,7 +4225,7 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
     if ((okAp === null)) {
       return [null, ("AIR verification failed: " + errAp)];
     } else {
-      const rnAir = rmap.get("neg:air");
+      const rnAir = (rmap.get("neg:air") ?? null);
       if ((rnAir === null)) {
         return [null, "AIR verification failed: missing negative test worker result"];
       } else {
@@ -4235,7 +4235,7 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
         if ((al_at(rnAir, 0n) === null)) {
           return [null, ("AIR verification failed: " + al_str(al_at(rnAir, 4n)))];
         } else {
-          const renc = rmap.get("enc");
+          const renc = (rmap.get("enc") ?? null);
           if ((renc === null)) {
             return [null, "encoder cross-check failed: missing worker result"];
           } else {
@@ -4245,7 +4245,7 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
             if ((al_at(renc, 0n) === null)) {
               return [null, ("encoder cross-check failed: " + al_at(renc, 1n))];
             } else {
-              const ra64 = rmap.get("a64");
+              const ra64 = (rmap.get("a64") ?? null);
               if ((ra64 === null)) {
                 return [null, "AArch64 MIR verifier: missing worker result"];
               } else {
@@ -4255,7 +4255,7 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
                 if ((al_at(ra64, 0n) === null)) {
                   return [null, ("AArch64 MIR verification failed: " + al_str(al_at(ra64, 4n)))];
                 } else {
-                  return xavStGcdSummary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+6xO2 air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi) + " neg_rejected=" + al_str(al_at(rnAir, 1n)) + "/" + al_str(al_at(rnAir, 2n)) + " a64_neg=" + al_str(al_at(ra64, 1n)) + " " + al_str(al_at(ra64, 4n))), al_at(renc, 1n));
+                  return xavStGcdSummary((rmap.get("gcd") ?? null), (rmap.get("sh") ?? null), ("targets=5x2+6xO2 air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi) + " neg_rejected=" + al_str(al_at(rnAir, 1n)) + "/" + al_str(al_at(rnAir, 2n)) + " a64_neg=" + al_str(al_at(ra64, 1n)) + " " + al_str(al_at(ra64, 4n))), al_at(renc, 1n));
                 }
               }
             }

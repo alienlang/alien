@@ -210,7 +210,7 @@ export function xaeT12LenvarLoop(pts: unknown, vals: unknown, seen: unknown, cna
   } else {
     const var_ = xaeT12LenvarVar(head(pts));
     const l = xaeT12ValLen(head(vals));
-    const prev = seen.get(var_);
+    const prev = (seen.get(var_) ?? null);
     if ((l < 0n)) {
       return xaeT12LenvarLoop(tail(pts), tail(vals), seen, cname);
     } else if ((prev === null)) {
@@ -252,7 +252,13 @@ export function xaeT12RtLenvar(rt: unknown, pts: unknown, vals: unknown): unknow
 
 /** Heads that already spell a parameterized constructor or a quoted singleton, so they never base a refinement. */
 export function xaeT12RefineBadHeadP(s: string): boolean {
-  return al_or(xaeBuiltinTypeCtorP(s), () => al_or(xaeTypedVecHeadP(s), () => al_equal(s, "quote")));
+  return al_or(
+    xaeBuiltinTypeCtorP(s),
+    () => al_or(
+      xaeTypedVecHeadP(s),
+      () => (al_equal(s, "quote") || (al_equal(s, "record") || al_equal(s, "!record")))
+    )
+  );
 }
 
 /** True when every element of a proper list is a pair, the shape each refinement predicate must have. */
@@ -488,7 +494,7 @@ export function xaeT12PredsFor(texpr: unknown, smap: unknown, tpset: unknown, to
   } else {
     const r = xaeT12RefineOf(texpr, smap, tpset);
     if ((r === null)) {
-      return null;
+      return xaeT15RecRefinePreds(texpr, smap, tpset, to_2);
     } else {
       return xaeT12SubstPreds(tail(r), head(r), to_2, null);
     }
@@ -846,7 +852,7 @@ export function xaeT12ChkCaseArms(mems: unknown, cls: unknown, inf: boolean): un
 /** Looks up the audited static type a name carries in the current scope, or nil for anything untracked. */
 export function xaeT12EnvTy(x: unknown, env: unknown): unknown {
   if ((symbolp(x) && (!(x === null)))) {
-    return env.get(stringDowncase(al_str(x)));
+    return (env.get(stringDowncase(al_str(x))) ?? null);
   } else {
     return null;
   }
@@ -920,7 +926,7 @@ export function xaeT12NarrowSymTy(ty: unknown, nm: string, pol: boolean): unknow
 export function xaeT12NarrowEnv(condE: unknown, pol: boolean, env: unknown): unknown {
   if ((symbolp(condE) && (!(condE === null)))) {
     const k = stringDowncase(al_str(condE));
-    const ty = env.get(k);
+    const ty = (env.get(k) ?? null);
     if ((al_truthy(pol) && pairp(ty) && al_eq(head(ty), sym("opt")))) {
       return mapPut(env, k, tail(ty));
     } else {
@@ -945,7 +951,7 @@ export function xaeT12NarrowEnv(condE: unknown, pol: boolean, env: unknown): unk
       symbolp(head(args)) &&
       (!(head(args) === null)))) {
       const k = stringDowncase(al_str(head(args)));
-      const ty = env.get(k);
+      const ty = (env.get(k) ?? null);
       if (((!al_truthy(pol)) && pairp(ty) && al_eq(head(ty), sym("opt")))) {
         return mapPut(env, k, tail(ty));
       } else {
@@ -956,7 +962,7 @@ export function xaeT12NarrowEnv(condE: unknown, pol: boolean, env: unknown): unk
       if ((pr === null)) {
         return env;
       } else {
-        const ty = env.get(head(pr));
+        const ty = (env.get(head(pr)) ?? null);
         if ((ty === null)) {
           return env;
         } else {
@@ -997,7 +1003,7 @@ export function xaeT12FindTparamIdx(ptys: unknown, tp: string, idx: bigint): big
  */
 export function xaeT12ExprTy(e: unknown, env: unknown, fsigs: unknown, smap: unknown, noms: unknown): unknown {
   if ((symbolp(e) && (!(e === null)))) {
-    return env.get(stringDowncase(al_str(e)));
+    return (env.get(stringDowncase(al_str(e))) ?? null);
   } else if ((!(pairp(e) && symbolp(head(e)) && (!(head(e) === null))))) {
     return null;
   } else {
@@ -1036,7 +1042,7 @@ export function xaeT12ExprTy(e: unknown, env: unknown, fsigs: unknown, smap: unk
         return null;
       }
     } else if (fsigs.has(hn)) {
-      const sig = fsigs.get(hn);
+      const sig = (fsigs.get(hn) ?? null);
       const tpset = al_at(sig, 0n);
       const ptys = al_at(sig, 1n);
       const rty = al_at(sig, 2n);

@@ -1,6 +1,9 @@
 // [Alien pure view (ts) | 95 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
@@ -83,7 +86,7 @@ export function xaBeX64LvArityUseMask(k: unknown): unknown {
 
 /** Return the exact conservative GPR use mask read by a direct call to `tgt` (using `call-arity-m` and known RT ABIs). */
 export function xaBeX64LvCallUseMask(tgt: unknown, callArityM: unknown): unknown {
-  const arity = ((callArityM === null) ? null : callArityM.get(tgt));
+  const arity = ((callArityM === null) ? null : (callArityM.get(tgt) ?? null));
   if ((al_equal(tgt, "rt_tail_guard_chk") || al_equal(tgt, "rt_tail_guard"))) {
     return 65535n;
   } else if ((!(arity === null))) {
@@ -158,7 +161,7 @@ export function xaBeX64LvStep(ins: unknown, live: unknown, lblToBid: unknown, li
     case 6n:
     {
       const tgt = nth(2n, ins);
-      const tbid = lblToBid.get(tgt);
+      const tbid = (lblToBid.get(tgt) ?? null);
       const tRaw = ((tbid === null) ? null : xaBeX64LvGet(liveInM, tbid));
       const tIn = ((!(tbid === null)) ? ((tRaw === null) ? 0n : tRaw) : (al_equal(tgt, "rt_sb_stack_err") ? 13360n : 65535n));
       return (live | (65536n | tIn));
@@ -167,7 +170,7 @@ export function xaBeX64LvStep(ins: unknown, live: unknown, lblToBid: unknown, li
     case 8n:
     {
       const tgt = head(tail(ins));
-      const tbid = lblToBid.get(tgt);
+      const tbid = (lblToBid.get(tgt) ?? null);
       if ((!(tbid === null))) {
         const tr = xaBeX64LvGet(liveInM, tbid);
         if ((tr === null)) {
@@ -873,7 +876,7 @@ function xaBeX64LvJccSegments(revBody: unknown, lblToBid: unknown, callArityM: u
   } else {
     const rest = tail(uk);
     const tgt = nth(2n, head(rest));
-    const bid = lblToBid.get(tgt);
+    const bid = (lblToBid.get(tgt) ?? null);
     const edge = ((bid === null) ? (al_equal(tgt, "rt_sb_stack_err") ? -13361n : -65536n) : bid);
     return xaBeX64LvJccSegments(tail(rest), lblToBid, callArityM, cons(cons(head(uk), edge), acc));
   }
@@ -889,7 +892,7 @@ function xaBeX64LvPrepJcc(revInsts: unknown, lblToBid: unknown, callArityM: unkn
     case 8n:
     {
       const tgt = head(tail(ins));
-      const bid = lblToBid.get(tgt);
+      const bid = (lblToBid.get(tgt) ?? null);
       const segs = xaBeX64LvJccSegments(tail(revInsts), lblToBid, callArityM, null);
       if ((bid === null)) {
         return [head(segs), 3n, ((retMask & 49160n) | xaBeX64LvCallUseMask(tgt, callArityM)), tail(segs)];
@@ -941,7 +944,7 @@ export function xaBeX64LvPrepBlks(blksList: unknown, lblToBid: unknown, callArit
       const lop = ((lastIns === null) ? -1n : head(lastIns));
       if (((lop === 7n) || (lop === 8n))) {
         const tgt = nth(1n, lastIns);
-        const tbid = lblToBid.get(tgt);
+        const tbid = (lblToBid.get(tgt) ?? null);
         const uk = xaBeX64LvBodyUd(tail(revInsts), 0n, 0n, callArityM);
         if ((!(tbid === null))) {
           return xaBeX64LvPrepBlks(tail(blksList), lblToBid, callArityM, retMask, cons(
@@ -2089,7 +2092,7 @@ function xaBeX64LvFinishBlk(nzR: unknown, out: unknown, outLives: unknown): unkn
 /** Merge label `lbl`'s incoming non-zero register provenance (`r >= 0` or `-1` for mixed/poisoned) into `m`. */
 // local
 function xaBeX64LvNzLblMerge(m: unknown, lbl: unknown, r: unknown): unknown {
-  const cur = m.get(lbl);
+  const cur = (m.get(lbl) ?? null);
   if ((cur === null)) {
     return mapPut(m, lbl, r);
   } else if ((cur === r)) {
@@ -2434,7 +2437,7 @@ export function xaBeX64LvRwSetcc(ins: unknown, rem: unknown, o0: unknown, out: u
                     ? (
                       ((l2 & 65536n) === 0n)
                         ? (() => {
-                          const tbid = lblToBid.get(nth(2n, o2));
+                          const tbid = (lblToBid.get(nth(2n, o2)) ?? null);
                           return (
                             (!(tbid === null))
                               ? (() => {
@@ -2541,7 +2544,7 @@ export function xaBeX64LvRwMov(ins: unknown, rem: unknown, o0: unknown, o0Op: un
                                       ? (
                                         ((l2 & 65536n) === 0n)
                                           ? (() => {
-                                            const tbid = lblToBid.get(nth(2n, o2));
+                                            const tbid = (lblToBid.get(nth(2n, o2)) ?? null);
                                             return (
                                               (!(tbid === null))
                                                 ? (() => {
@@ -2785,7 +2788,7 @@ function xaBeX64LvEmitBlks(blks: unknown, i: unknown, nb: unknown, lblToBid: unk
         (tail(lbls) === null) &&
         al_truthy(xaBeX64PeepLocalLblP(nth(1n, head(lbls)))))
         ? (() => {
-          const v = nzM.get(nth(1n, head(lbls)));
+          const v = (nzM.get(nth(1n, head(lbls))) ?? null);
           if ((v === null)) {
             return -1n;
           } else {
@@ -2949,14 +2952,14 @@ export function xaBeX64StubScan(xs: unknown, prevTermP: unknown, refCnt: unknown
       case 6n:
       {
         const l = nth(2n, ins);
-        const c = refCnt.get(l);
+        const c = (refCnt.get(l) ?? null);
         return xaBeX64StubScan(r1, null, mapPut(refCnt, l, ((c === null) ? 1n : al_wrap((c + 1n)))), fallM, badM);
       }
       case 7n:
       case 8n:
       {
         const l = nth(1n, ins);
-        const c = refCnt.get(l);
+        const c = (refCnt.get(l) ?? null);
         return xaBeX64StubScan(r1, true, mapPut(refCnt, l, ((c === null) ? 1n : al_wrap((c + 1n)))), fallM, badM);
       }
       case 21n:
@@ -3070,10 +3073,10 @@ function xaBeX64StubCollect(cands: unknown, refCnt: unknown, fallM: unknown, bad
     const ls = head(entry);
     const sb = tail(entry);
     const lt = tail(sb);
-    const sc = refCnt.get(ls);
+    const sc = (refCnt.get(ls) ?? null);
     if (((!(sc === null)) &&
       (sc >= 1n) &&
-      al_equal(refCnt.get(lt), 1n) &&
+      al_equal((refCnt.get(lt) ?? null), 1n) &&
       (!fallM.has(ls)) &&
       (!badM.has(ls)) &&
       (!usedM.has(ls)) &&
@@ -3108,11 +3111,11 @@ export function xaBeX64StubRewrite(xs: unknown, dropM: unknown, redirM: unknown,
     if (((op === 0n) && dropM.has(nth(1n, ins)))) {
       return xaBeX64StubRewrite(xaBeX64StubSkip(tail(xs)), dropM, redirM, spliceM, acc);
     } else if (((op === 0n) && spliceM.has(nth(1n, ins)))) {
-      return xaBeX64StubRewrite(tail(xs), dropM, redirM, spliceM, xaRevPrepend(spliceM.get(nth(1n, ins)), cons(ins, acc)));
+      return xaBeX64StubRewrite(tail(xs), dropM, redirM, spliceM, xaRevPrepend((spliceM.get(nth(1n, ins)) ?? null), cons(ins, acc)));
     } else if ((((op === 5n) || (op === 6n)) && redirM.has(nth(2n, ins)))) {
-      return xaBeX64StubRewrite(tail(xs), dropM, redirM, spliceM, cons([op, nth(1n, ins), redirM.get(nth(2n, ins))], acc));
+      return xaBeX64StubRewrite(tail(xs), dropM, redirM, spliceM, cons([op, nth(1n, ins), (redirM.get(nth(2n, ins)) ?? null)], acc));
     } else if ((((op === 7n) || (op === 8n)) && redirM.has(nth(1n, ins)))) {
-      return xaBeX64StubRewrite(tail(xs), dropM, redirM, spliceM, cons([op, redirM.get(nth(1n, ins))], acc));
+      return xaBeX64StubRewrite(tail(xs), dropM, redirM, spliceM, cons([op, (redirM.get(nth(1n, ins)) ?? null)], acc));
     } else {
       return xaBeX64StubRewrite(tail(xs), dropM, redirM, spliceM, cons(ins, acc));
     }
@@ -3346,7 +3349,7 @@ export function xaBeX64DdbPushTgts(revIns: unknown, l2b: unknown, work: unknown,
     const ins = head(revIns);
     const op = head(ins);
     const tgt = (((op === 5n) || (op === 6n)) ? nth(2n, ins) : (((op === 7n) || (op === 8n)) ? nth(1n, ins) : null));
-    const tbid = ((tgt === null) ? null : l2b.get(tgt));
+    const tbid = ((tgt === null) ? null : (l2b.get(tgt) ?? null));
     if (((!(tbid === null)) && (!reach.has(tbid)))) {
       return xaBeX64DdbPushTgts(tail(revIns), l2b, cons(tbid, work), mapPut(reach, tbid, true));
     } else {
@@ -3415,7 +3418,7 @@ export function xaBeX64DdbResolve(lbl: unknown, trampM: unknown, fuel: unknown):
   if (((fuel <= 0n) || (!trampM.has(lbl)))) {
     return lbl;
   } else {
-    const nxt = trampM.get(lbl);
+    const nxt = (trampM.get(lbl) ?? null);
     if (al_equal(nxt, lbl)) {
       return lbl;
     } else {
@@ -4200,7 +4203,7 @@ export function xaBeX64DupBackEdges(xs: unknown, hdrs: unknown, seen: unknown, c
     } else if (((op === 0n) && hdrs.has(nth(1n, ins)))) {
       return xaBeX64DupBackEdges(tail(xs), hdrs, mapPut(seen, nth(1n, ins), true), coldFirst, cold1, cons(ins, acc), ref);
     } else if (((op === 7n) && (!al_truthy(cold1)) && seen.has(nth(1n, ins)))) {
-      const h = hdrs.get(nth(1n, ins));
+      const h = (hdrs.get(nth(1n, ins)) ?? null);
       const b1 = nth(3n, h);
       const acc1 = cons([7n, nth(2n, h)], cons([5n, xaBeX64InvertCc(nth(1n, h)), b1], xaAppendFast(nth(0n, h), acc)));
       return xaBeX64DupBackEdges(tail(xs), hdrs, seen, coldFirst, cold1, acc1, mapPut(ref, b1, true));
@@ -4262,7 +4265,7 @@ function xaBeX64RetsForTgts(ks: unknown, rets: unknown, jm: unknown, m: unknown)
     return m;
   } else {
     const k = head(ks);
-    return xaBeX64RetsForTgts(tail(ks), rets, jm, (jm.has(k) ? mapPut(m, k, rets.get(k)) : m));
+    return xaBeX64RetsForTgts(tail(ks), rets, jm, (jm.has(k) ? mapPut(m, k, (rets.get(k) ?? null)) : m));
   }
 }
 
@@ -4293,7 +4296,7 @@ export function xaBeX64DupRetJumps(xs: unknown, rets: unknown, coldFirst: unknow
     if (al_truthy(cold1)) {
       return xaRevPrepend(acc, xs);
     } else if (((head(ins) === 7n) && rets.has(nth(1n, ins)))) {
-      return xaBeX64DupRetJumps(tail(xs), rets, coldFirst, cold1, xaRevPrepend(rets.get(nth(1n, ins)), acc));
+      return xaBeX64DupRetJumps(tail(xs), rets, coldFirst, cold1, xaRevPrepend((rets.get(nth(1n, ins)) ?? null), acc));
     } else {
       return xaBeX64DupRetJumps(tail(xs), rets, coldFirst, cold1, cons(ins, acc));
     }
@@ -4348,7 +4351,7 @@ export function xaBeX64HdrExits(ks: unknown, hdrs: unknown, m: unknown): unknown
   if ((ks === null)) {
     return m;
   } else {
-    return xaBeX64HdrExits(tail(ks), hdrs, mapPut(m, nth(2n, hdrs.get(head(ks))), true));
+    return xaBeX64HdrExits(tail(ks), hdrs, mapPut(m, nth(2n, (hdrs.get(head(ks)) ?? null)), true));
   }
 }
 

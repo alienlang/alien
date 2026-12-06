@@ -115,7 +115,7 @@ export function xavUbndTighten(ubnds: XaiIntIntMap, um: bigint, r: bigint, u: bi
   } else {
     const bit = xavBitm(r);
     if ((!((um & bit) === 0n))) {
-      const old = ubnds.get(r);
+      const old = (ubnds.get(r) ?? null);
       if ((u < old)) {
         return [mapPut(ubnds, r, u), um];
       } else {
@@ -134,7 +134,7 @@ function xavUbndEqLoop(u1: XaiIntIntMap, u2: XaiIntIntMap, m: bigint, r: bigint)
     return true;
   } else if (((m & 1n) === 0n)) {
     return xavUbndEqLoop(u1, u2, (m >> 1n), al_wrap((r + 1n)));
-  } else if ((u1.get(r) === u2.get(r))) {
+  } else if (((u1.get(r) ?? null) === (u2.get(r) ?? null))) {
     return xavUbndEqLoop(u1, u2, (m >> 1n), al_wrap((r + 1n)));
   } else {
     return null;
@@ -160,8 +160,8 @@ function xavUbndMergeCommon(acc: XaiIntIntMap, u2: XaiIntIntMap, common: bigint,
   } else if (((common & 1n) === 0n)) {
     return xavUbndMergeCommon(acc, u2, (common >> 1n), al_wrap((r + 1n)));
   } else {
-    const va = acc.get(r);
-    const vb = u2.get(r);
+    const va = (acc.get(r) ?? null);
+    const vb = (u2.get(r) ?? null);
     return xavUbndMergeCommon(((vb > va) ? mapPut(acc, r, vb) : acc), u2, (common >> 1n), al_wrap((r + 1n)));
   }
 }
@@ -237,7 +237,7 @@ export function xavUbndStepInst(ins: readonly unknown[], ubnds: XaiIntIntMap, um
       const d = xavI1(ins);
       const s = xavI2(ins);
       if ((!((um & xavBitm(s)) === 0n))) {
-        return [mapPut(ubnds, d, ubnds.get(s)), (um | xavBitm(d))];
+        return [mapPut(ubnds, d, (ubnds.get(s) ?? null)), (um | xavBitm(d))];
       } else {
         return xavUbndDelReg(ubnds, um, d);
       }
@@ -313,7 +313,7 @@ export function xavUbndBranchEdge(imap: XaiInstVec, s: bigint, e: bigint, l2b: X
       const k = xavI2(ins1);
       const cc = xavI1(ins0);
       const tk = xavLblKey(xavI2(ins0));
-      const tblk = (l2b.has(tk) ? l2b.get(tk) : -1n);
+      const tblk = (l2b.has(tk) ? (l2b.get(tk) ?? null) : -1n);
       if (((tblk < 0n) || (tblk === fallBlk))) {
         return [-1n, -1n, 0n];
       } else if ((al_equal(cc, "ae") && (k >= 1n))) {
@@ -414,8 +414,8 @@ export function xavAmirJtblBoundsErr(ins: readonly unknown[], st: XaiAmirSt, tlb
     return (fnName + "@" + al_str(idx) + ": jump-table dispatch " + tlbl + " has non-positive span");
   } else if (((um & xavBitm(ireg)) === 0n)) {
     return (fnName + "@" + al_str(idx) + ": jump-table dispatch " + tlbl + " index " + xavRegName(ireg) + " not proven in [0, " + al_str(span) + ")");
-  } else if ((ubnds.get(ireg) > span)) {
-    return (fnName + "@" + al_str(idx) + ": jump-table dispatch " + tlbl + " index " + xavRegName(ireg) + " bound " + al_str(ubnds.get(ireg)) + " exceeds table span " + al_str(span));
+  } else if (((ubnds.get(ireg) ?? null) > span)) {
+    return (fnName + "@" + al_str(idx) + ": jump-table dispatch " + tlbl + " index " + xavRegName(ireg) + " bound " + al_str((ubnds.get(ireg) ?? null)) + " exceeds table span " + al_str(span));
   } else {
     return "";
   }
@@ -1201,7 +1201,7 @@ function xavAmirStagedWindowErr(st: XaiAmirSt, cntReg: bigint, baseReg: bigint, 
   if (((um & xavBitm(cntReg)) === 0n)) {
     return (fnName + "@" + al_str(idx) + ": staged-array count in " + xavRegName(cntReg) + " has no proven upper bound for " + tgt);
   } else {
-    const maxCnt = al_wrap((ubnds.get(cntReg) - 1n));
+    const maxCnt = al_wrap(((ubnds.get(cntReg) ?? null) - 1n));
     if ((maxCnt <= 0n)) {
       return "";
     } else if (((be === null) || (!al_truthy(framed)) || (!al_truthy(hasPushi)) || (!numberp(be)))) {
@@ -1864,7 +1864,10 @@ function xavAmirCheckIndTgt(treg: bigint, fpm: XaiFpMap, dm: bigint, fnName: str
  */
 // local
 function xavAmirStagedCntPosP(st: XaiAmirSt, r: bigint): boolean {
-  return (al_bool((!((al_at(st, 12n) & xavBitm(r)) === 0n))) && al_bool(((al_at(st, 11n)).get(r) > 1n)));
+  return (
+    al_bool((!((al_at(st, 12n) & xavBitm(r)) === 0n))) &&
+    al_bool((((al_at(st, 11n)).get(r) ?? null) > 1n))
+  );
 }
 
 /**
@@ -1876,7 +1879,7 @@ function xavAmirStagedCntPosP(st: XaiAmirSt, r: bigint): boolean {
 function xavAmirUserCalleeMask(tgt: unknown, rtTbls: readonly unknown[]): bigint {
   const amap = ((xavListLen(rtTbls) >= 8n) ? nth(7n, rtTbls) : null);
   if (((!(amap === null)) && amap.has(tgt))) {
-    return amap.get(tgt);
+    return (amap.get(tgt) ?? null);
   } else {
     return 53199n;
   }
@@ -2080,7 +2083,7 @@ function xavAmirMvPubWord(ins: readonly unknown[], mv0: bigint, c1: bigint, rsp:
     const r = xavI2(ins);
     const ub = (
       (al_truthy(fixnump(r)) && (r >= 0n) && (r < 16n) && (!((um & xavBitm(r)) === 0n)))
-        ? ubnds.get(r)
+        ? (ubnds.get(r) ?? null)
         : 0n
     );
     return (((ub <= 0n) ? 4n : ((al_wrap((ub - 1n)) > 4n) ? 4n : al_wrap((ub - 1n)))) | mv0bad);

@@ -4,6 +4,8 @@
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
 
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2087,7 +2089,7 @@ pub fn xae_mod_scan_body(field_types: Val, mod_exptyps: Val, body: Val, mname: V
             } else if (hn == "defvar") {
                 xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
             } else if (hn == "trait") {
-                xae_mod_scan_body(field_types, mod_exptyps, tail(body), mname, exps, xae_mod_add_trait_defs(cons(xae_mod_trait_decl_name(f, mname), xae_mod_trait_method_names(tail(tail(f)), mname, None)), defmap), typmap, adtset)
+                xae_mod_scan_body(field_types, mod_exptyps, tail(body), mname, exps, xae_mod_add_trait_defs(cons(xae_mod_trait_decl_name(f, mname), xae_mod_trait_method_names(tail(tail(f)), mname, None)), defmap), xae_t15_mod_add_trait_assocs(f, typmap), adtset)
             } else if (hn == "impl") {
                 xae_mod_scan_body(field_types, mod_exptyps, tail(body), mname, exps, defmap, typmap, adtset)
             } else if ((hn == "struct") || (hn == "defstruct")) {
@@ -2605,6 +2607,8 @@ pub fn xae_mod_rw_type(texpr: Val, tpset: Val, env: Val) -> Val {
         }
     } else if al_truthy(&(xae_t12_quote_type_p(texpr))) {
         texpr
+    } else if al_truthy(&(xae_t15_record_form_p(texpr))) {
+        xae_t15_mod_rw_record(texpr, tpset, env)
     } else if (al_truthy(&(xae_t12_refine_shape_p(texpr))) &&
         al_truthy(&(xae_t12_mod_refine_base_p(head(texpr), tpset, env)))) {
         cons(xae_mod_rw_type(head(texpr), tpset, env), tail(texpr))

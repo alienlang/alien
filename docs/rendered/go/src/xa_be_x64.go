@@ -118,12 +118,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -133,7 +157,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // List of x86-64 register names, labels, or symbol strings.
@@ -301,7 +325,7 @@ func xaBeX64NormQvalMapAlist[Tk any, Tv any](ks []Tk, m map[Tk]Tv, acc XaBeX64Al
 		return reverse(acc)
 	} else {
 		k := alHead(ks)
-		return xaBeX64NormQvalMapAlist(alTail(ks), m, alCons(alCons(k, alGet(m, k)), acc))
+		return xaBeX64NormQvalMapAlist(alTail(ks), m, alCons(alCons(k, m[k]), acc))
 	}
 }
 
@@ -1622,7 +1646,7 @@ func xaBeX64ScanRawSlots(vregs any, i any, n any, locMap any, locVec any, simdM 
 // Partition raw spill slot indices 0..max into 16-byte SIMD slots and 8-byte scalar slots.
 func xaBeX64SplitRawSlots(i int64, maxIdx int64, simdM any, s16Acc XaBeX64I64List, s8Acc XaBeX64I64List) struct{ Head XaBeX64I64List; Tail XaBeX64I64List } {
 	if (i > maxIdx) {
-		return alCons(reverse(s16Acc), reverse(s8Acc))
+		return struct{ Head XaBeX64I64List; Tail XaBeX64I64List }{Head: reverse(s16Acc), Tail: reverse(s8Acc)}
 	} else if alHas(simdM, i) {
 		return xaBeX64SplitRawSlots(alWrap((i + 1)), maxIdx, simdM, alCons(i, s16Acc), s8Acc)
 	} else {
@@ -2067,7 +2091,7 @@ func xaBeX64ScanBlkFrame(insts any, i any, n any, mx any, fl any) any {
 			if stringp(op0) {
 				return op0
 			} else if symbolp(op0) {
-				return symbolToString(op0)
+				return alStr(op0)
 			} else {
 				return alStr(op0)
 			}
@@ -2155,7 +2179,7 @@ func xaBeX64ScanFnFrame(blks any, i any, n any, mx any, fl any) any {
 				if stringp(tmOp0) {
 					return tmOp0
 				} else if symbolp(tmOp0) {
-					return symbolToString(tmOp0)
+					return alStr(tmOp0)
 				} else {
 					return alStr(tmOp0)
 				}
@@ -2962,7 +2986,7 @@ func xaBeX64LoadConstReg(op any, reg any, boxIntP any, dataMap any, st any) any 
 			if alTruthy(xaBeX64FixnumFits(a1)) {
 				return xaBeX64Emit([]any{4, reg, (a1 * 8)}, st)
 			} else {
-				pair := xaCmodInternBig(numberToString(a1), nth(2, st))
+				pair := xaCmodInternBig(alStr(a1), nth(2, st))
 				lbl := xaObjSym("xbig_", alHead(pair), alTail(pair))
 				st1 := []any{nth(0, st), nth(1, st), alTail(pair)}
 				return xaBeX64Emit([]any{16, reg, lbl}, st1)
@@ -3077,13 +3101,13 @@ func xaBeX64LoadConstReg(op any, reg any, boxIntP any, dataMap any, st any) any 
 			} else if alEqual(kind, "symbol") {
 				return xaBeX64LoadConstReg([]any{alSym("imm-sym"), alStr(payload)}, reg, boxIntP, dataMap, st)
 			} else if alEqual(kind, "bigint") {
-				dec := func() any { if stringp(payload) { return payload }; return numberToString(payload) }()
+				dec := func() any { if stringp(payload) { return payload }; return alStr(payload) }()
 				pair := xaCmodInternBig(dec, nth(2, st))
 				lbl := xaObjSym("xbig_", alHead(pair), alTail(pair))
 				st1 := []any{nth(0, st), nth(1, st), alTail(pair)}
 				return xaBeX64Emit([]any{16, reg, lbl}, st1)
 			} else if alEqual(kind, "f64") {
-				s := func() any { if f64p(payload) { return f64ToStr(payload) }; return alStr(payload) }()
+				s := func() any { if f64p(payload) { return alStr(payload) }; return alStr(payload) }()
 				return xaBeX64LoadConstReg([]any{alSym("imm-f"), s}, reg, boxIntP, dataMap, st)
 			} else if (alEqual(kind, "u8-vec") || alEqual(kind, "i32-vec") || alEqual(kind, "i64-vec")) {
 				lp := xaBeX64NewDataLbl("xbx_dtv_", st)

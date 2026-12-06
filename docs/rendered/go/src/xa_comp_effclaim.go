@@ -134,6 +134,8 @@ func xaGtypEffClaimNegP(t0 any, subst any) any {
 func xaGtypAnyClaimPush(a any, b any, rem any) any {
 	if ((pairp(a) == nil) || (pairp(b) == nil)) {
 		return rem
+	} else if (alTruthy(xaGtrecTermP(a)) && alTruthy(xaGtrecTermP(b))) {
+		return xaGtrecClaimPairs(a, b, rem)
 	} else if (alEqual(alHead(a), "fn") &&
 		alEqual(alHead(b), "fn") &&
 		alEqual(xaListLen(nth(1, a)), xaListLen(nth(1, b)))) {

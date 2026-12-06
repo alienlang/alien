@@ -86,7 +86,7 @@ xa_air_opt_loop_param_idx(Params, Vn, K) ->
 %% Fresh block name `base` + `sfx` + n not present in the block index or the `taken` map.
 % -spec xa_air_opt_loop_fresh_blk(any(), any(), integer(), any(), any()) -> any().
 xa_air_opt_loop_fresh_blk(Base, Sfx, N, Blkidx, Taken) ->
-    Cand = (Base ++ (Sfx ++ number_to_string(N))),
+    Cand = (Base ++ (Sfx ++ al_str(N))),
     case (maps:is_key(Cand, Blkidx) orelse maps:is_key(Cand, Taken)) of
         true -> xa_air_opt_loop_fresh_blk(Base, Sfx, al_wrap((N + 1)), Blkidx, Taken);
         false -> Cand
@@ -2392,12 +2392,12 @@ xa_air_opt_loop_st_chain(K, N, Acc) ->
         false ->
             Nxt = case (al_wrap((K + 1)) =:= N) of
                 true -> "fin";
-                false -> ("lc" ++ number_to_string(al_wrap((K + 1))))
+                false -> ("lc" ++ al_str(al_wrap((K + 1))))
             end,
             xa_air_opt_loop_st_chain(
                 al_wrap((K + 1)),
                 N,
-                (Acc ++ ("    (block lc" ++ (number_to_string(K) ++ (" ((x" ++ (number_to_string(K) ++ (" i64))\n      (jump (" ++ (Nxt ++ (" x" ++ (number_to_string(K) ++ ")))\n")))))))))
+                (Acc ++ ("    (block lc" ++ (al_str(K) ++ (" ((x" ++ (al_str(K) ++ (" i64))\n      (jump (" ++ (Nxt ++ (" x" ++ (al_str(K) ++ ")))\n")))))))))
             )
     end.
 

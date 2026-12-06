@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -22,7 +24,11 @@ pub fn xar_ty_is_unique_p(ty: Val) -> Val {
         ((s.len() > 1) && (al_at(s, 0) == 33))
     } else if (pairp(ty) && symbolp(head(ty))) {
         let (isb, hn) = xar_strip_bang(string_downcase(head(ty).to_string()));
-        (if al_truthy(&(isb)) { xar_str_eq2(hn, "vec", "map") } else { None })
+        if al_truthy(&(isb)) {
+            al_or(xar_str_eq2(hn, "vec", "map"), || (hn == "record"))
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -132,16 +138,7 @@ pub fn xar_fn_hdr_p(hdr: Val) -> Val {
             if al_truthy(&(xar_proper_list_p(hdr))) {
                 if symbolp(head(hdr)) {
                     if (!head(hdr).is_none()) {
-                        if (!(al_eq(head(hdr), true))) {
-                            xar_all_p(
-                                tail(hdr),
-                                (|x| {
-                                    (if symbolp(x) { true } else { xar_tparam_constrained_p(x) })
-                                })
-                            )
-                        } else {
-                            None
-                        }
+                        (if (!(al_eq(head(hdr), true))) { xar_t15_fn_hdr_tail_p(tail(hdr)) } else { None })
                     } else {
                         None
                     }
@@ -173,7 +170,7 @@ pub fn xar_hdr_constraints_loop(xs: Val, acc: Val) -> Val {
 /// Constraint map of a `def` header (empty when the declaration constrains nothing).
 pub fn xar_hdr_constraints(hdr: Val) -> Val {
     if (pairp(hdr) && symbolp(head(hdr))) {
-        xar_hdr_constraints_loop(tail(hdr), HashMap::new())
+        xar_hdr_constraints_loop(xar_t15_header_params(hdr), HashMap::new())
     } else {
         HashMap::new()
     }
@@ -203,7 +200,7 @@ pub fn xar_any_bounds_p(bounds: Val) -> bool {
 /// Split a function header (symbol or `(name tp1 ...)`) into `(values fn-sym raw-name tparams)`.
 pub fn xar_split_fn_hdr(hdr: Val) -> Val {
     if (pairp(hdr) && symbolp(head(hdr))) {
-        (head(hdr), head(hdr).to_string(), xar_tparam_strs(tail(hdr), None))
+        (head(hdr), head(hdr).to_string(), xar_tparam_strs(xar_t15_header_params(hdr), None))
     } else {
         (hdr, (if symbolp(hdr) { hdr.to_string() } else { "" }), None)
     }
@@ -406,7 +403,11 @@ pub fn xar_infer_arg_ty(arg: Val, stbl: Val) -> Val {
     } else if (pairp(arg) && symbolp(head(arg))) {
         let hn = string_downcase(head(arg).to_string());
         let args = tail(arg);
-        if (((hn == "at") ||
+        if (hn == "__xar_t15_call") {
+            nth(5, head(tail(arg)))
+        } else if ((hn == "cdr") && pairp(args)) {
+            xar_t15_pair_item_type(head(args), 1, stbl)
+        } else if (((hn == "at") ||
                 (hn == "vec-ref") ||
                 (hn == "pvec-ref") ||
                 (hn == "vec-get-or") ||
@@ -417,7 +418,7 @@ pub fn xar_infer_arg_ty(arg: Val, stbl: Val) -> Val {
             let cty = xar_infer_arg_ty(head(args), stbl);
             if (pairp(cty) && symbolp(head(cty)) && pairp(tail(cty))) {
                 let (_isb, chn) = xar_strip_bang(string_downcase(head(cty).to_string()));
-                if ((chn == "vec") || (chn == "pvec") || (chn == "list")) {
+                if (((hn == "car") && (chn == "pair")) || (chn == "vec") || (chn == "pvec") || (chn == "list")) {
                     head(tail(cty))
                 } else {
                     None
@@ -1132,7 +1133,7 @@ fn xar_trait_items_loop(xs: Val, acc: Val) -> Val {
         xar_trait_items_loop((if pairp(tail(xs)) { tail(tail(xs)) } else { None }), acc)
     } else if al_truthy(&(xar_trait_default_def_p(head(xs)))) {
         xar_trait_items_loop(tail(xs), cons(xar_default_as_decl(head(xs)), acc))
-    } else if al_truthy(&(xar_t11_marker_p(head(xs)))) {
+    } else if (al_truthy(&(xar_t11_marker_p(head(xs)))) || al_truthy(&(xar_t15_assoc_p(head(xs))))) {
         xar_trait_items_loop(tail(xs), acc)
     } else if al_truthy(&(xar_trait_bodyless_def_p(head(xs)))) {
         xar_trait_items_loop(tail(xs), cons(xar_default_as_decl(head(xs)), acc))
@@ -1282,26 +1283,10 @@ pub fn xar_impl_form_p(f: Val) -> bool {
                 if (xar_proper_list_len(f) >= 2) {
                     if pairp(head(tail(f))) {
                         if al_truthy(&(xar_proper_list_p(head(tail(f))))) {
-                            if symbolp(head(head(tail(f)))) {
-                                pairp(tail(head(tail(f))))
+                            if al_truthy(&(xar_t15_param_impl_p(f))) {
+                                (if al_truthy(&(xar_impl_cons_shape_p(head(tail(f))))) { pairp(tail(nth(2, f))) } else { None })
                             } else {
-                                if al_truthy(&(xar_impl_cons_shape_p(head(tail(f))))) {
-                                    if pairp(tail(tail(f))) {
-                                        if pairp(head(tail(tail(f)))) {
-                                            if al_truthy(&(xar_proper_list_p(head(tail(tail(f)))))) {
-                                                (symbolp(head(head(tail(tail(f))))) && pairp(tail(head(tail(tail(f))))))
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
+                                (symbolp(head(head(tail(f)))) && pairp(tail(head(tail(f)))))
                             }
                         } else {
                             None
@@ -1330,23 +1315,10 @@ pub fn xar_impl_cons_shape_p(x: Val) -> bool {
             xar_all_p(
                 x,
                 (|c| {
-                    if pairp(c) {
-                        if symbolp(head(c)) {
-                            if al_truthy(&(xar_proper_list_p(c))) {
-                                xar_all_p(
-                                    tail(c),
-                                    (|s| {
-                                        symbolp(s)
-                                    })
-                                )
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
+                    if (symbolp(c) && (!al_truthy(&(xar_t15_keyword_p(c))))) {
+                        true
                     } else {
-                        None
+                        (if pairp(c) { (if symbolp(head(c)) { xar_all_syms_p(tail(c)) } else { None }) } else { None })
                     }
                 })
             )
@@ -1360,7 +1332,7 @@ pub fn xar_impl_cons_shape_p(x: Val) -> bool {
 
 /// True for a parameterized impl `(impl ((a Ord)) (Ord (list a)) ...)`.
 pub fn xar_impl_param_p(f: Val) -> bool {
-    pairp(head(head(tail(f))))
+    xar_t15_param_impl_p(f)
 }
 
 /// Header `(Trait Type)` of an impl, skipping the constraint list of a parameterized impl.
@@ -1375,11 +1347,7 @@ fn xar_impl_hdr_form(f: Val) -> Val {
 
 /// Constraint list `((a Ord) ...)` of a parameterized impl, or `nil` for a concrete one.
 pub fn xar_impl_cons(f: Val) -> Val {
-    if al_truthy(&(xar_impl_param_p(f))) {
-        head(tail(f))
-    } else {
-        None
-    }
+    xar_t15_impl_params(f)
 }
 
 /// Split an impl header into `(values trait-raw type-expr)`.
@@ -1717,7 +1685,8 @@ pub fn xar_trait_dispatch_defs(tkey: String, stbl: Val) -> Val {
 pub fn xar_impl_expansion_parts_in(f: Val, tkey: String, impl_mod: Val, stbl: Val) -> Val {
     let mems = xar_impl_renamed_members_in(f, tkey, impl_mod);
     let recs = xar_trait_impl_recs(tkey, stbl);
-    let fwds = if al_truthy(&(xar_impl_is_last_rec_p(f, impl_mod, recs))) {
+    let fwds = if ((!(al_truthy(&(xar_t15_impl_p(f, None, stbl))))) &&
+            al_truthy(&(xar_impl_is_last_rec_p(f, impl_mod, recs)))) {
         xar_append_fast(xar_trait_forwarder_defs(tkey, stbl), xar_trait_dispatch_defs(tkey, stbl))
     } else {
         None
@@ -2352,7 +2321,9 @@ fn xar_t11_mark_traits(forms: Val, taken: Val, scope: String, homes: Val, tbl: V
         (reverse(acc), tbl, claims)
     } else {
         let f = head(forms);
-        if (al_truthy(&(xar_trait_form_p(f))) && (!xar_trait_defaults(f).is_none())) {
+        if (al_truthy(&(xar_trait_form_p(f))) &&
+            (!al_truthy(&(xar_t15_trait_p(f)))) &&
+            (!xar_trait_defaults(f).is_none())) {
             let (traw, _tv) = xar_trait_hdr(f);
             let tkey = xar_t11_decl_key(traw, scope);
             let (nf, claims2) = xar_t11_name_defaults(f, taken, claims, scope, tkey, homes);
@@ -2371,7 +2342,9 @@ fn xar_t11_mark_traits(forms: Val, taken: Val, scope: String, homes: Val, tbl: V
 fn xar_t11_dflt_keys(forms: Val, scope: String, acc: Val) -> Val {
     if (!pairp(forms)) {
         acc
-    } else if (al_truthy(&(xar_trait_form_p(head(forms)))) && (!xar_trait_defaults(head(forms)).is_none())) {
+    } else if (al_truthy(&(xar_trait_form_p(head(forms)))) &&
+        (!al_truthy(&(xar_t15_trait_p(head(forms))))) &&
+        (!xar_trait_defaults(head(forms)).is_none())) {
         xar_t11_dflt_keys(tail(forms), scope, {
             let (traw, _tv) = xar_trait_hdr(head(forms));
             map_put(acc, xar_t11_decl_key(traw, scope), true)

@@ -2943,8 +2943,8 @@ def xa_compile_air_m4b_cmod_elf_plan(cmod0, prof, chk):
     )
     par_fused_p = (al_bool((sb is None)) and (al_bool((verify_p is None)) and al_bool((n_f0 >= 64))))
     if al_truthy(par_fused_p):
-        fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
         sr = xa_air_l_scan_cmod(cmod0, top_fn, None)
+        fn_lbl_map0 = xa_air_add_scan_def_lbls(sr, xa_air_build_fn_lbl_map(cmod0, top_fn))
         if al_truthy(xa_air_err_p(sr)):
             raise RuntimeError(tail(sr))
         else:

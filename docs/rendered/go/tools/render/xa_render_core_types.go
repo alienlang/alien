@@ -136,12 +136,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -161,13 +185,37 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Walk every form for an `int`, `num` or `number` symbol outside call-head and quoted positions,
 // returning `(values uses-int uses-num)` straight from the AST (comments and strings never count).
@@ -431,7 +479,7 @@ func xarNpExpr(e any, env any, ftbl any, lang string) any {
 	} else if (!pairp(e)) {
 		return alValues(e, nil)
 	} else if (!symbolp(alHead(e))) {
-		es, _ks := xarNpList(e, env, ftbl, lang, nil, nil)
+		es, _ := xarNpList(e, env, ftbl, lang, nil, nil)
 		return alValues(es, nil)
 	} else {
 		hn := stringDowncase(alStr(alHead(e)))
@@ -507,7 +555,7 @@ func xarNpExpr(e any, env any, ftbl any, lang string) any {
 			body, ks := xarNpList(alTail(alTail(e)), env2, ftbl, lang, nil, nil)
 			return alValues(alCons(alHead(e), alCons(bs, body)), func() any { if (ks == nil) { return nil }; return xarListLast(ks) }())
 		} else if (alEqual(hn, "lambda") && pairp(alTail(e))) {
-			body, _ks := xarNpList(alTail(alTail(e)), xarNpBindParams(alHead(alTail(e)), env), ftbl, lang, nil, nil)
+			body, _ := xarNpList(alTail(alTail(e)), xarNpBindParams(alHead(alTail(e)), env), ftbl, lang, nil, nil)
 			return alValues(alCons(alHead(e), alCons(alHead(alTail(e)), body)), nil)
 		} else if alTruthy(xarNpDefP(e)) {
 			return alValues(xarNpDef(e, env, ftbl, lang), nil)
@@ -533,7 +581,7 @@ func xarNpExpr(e any, env any, ftbl any, lang string) any {
 			sig := alGet(ftbl, hn)
 			return alValues(alCons(alHead(e), xarNpCallArgs(es, ks, alAt(sig, 1), lang, nil)), alAt(sig, 0))
 		} else if alTruthy(xarProperListP(e)) {
-			es, _ks := xarNpList(alTail(e), env, ftbl, lang, nil, nil)
+			es, _ := xarNpList(alTail(e), env, ftbl, lang, nil, nil)
 			return alValues(alCons(alHead(e), es), nil)
 		} else {
 			return alValues(e, nil)
@@ -657,7 +705,7 @@ func xarNumImplsLast(xs any, labelOf any) any {
 func xarT11Prepare(forms any, lang string) (any, any) {
 	norms := xarUserNorms(forms)
 	ui, un := xarNumTypeUses(forms)
-	out := xarT11NumPass(xarT11Desugar(forms, lang), lang)
+	out := xarT15Prepare(xarT11NumPass(xarT11Desugar(forms, lang), lang), lang)
 	return out, alPut(alPut(alPut(alPut(map[any]any{}, "norms", norms), "ui", ui), "un", un), "helpers", xarT11HelperUses(out, map[any]any{}))
 }
 
@@ -707,12 +755,12 @@ func xarT11Fresh(base string, stbl any) string {
 
 // Rendered name of the exact-integer type alias in Rust, Go and C++20.
 func xarT11IntName(stbl any, lang string) string {
-	return alMapGetOr(func() any { if (stbl == nil) { return map[any]any{} }; return stbl }(), "__t11_int_name", func() any { if alEqual(lang, "rust") { return "AlienInt" }; return "AlInt" }())
+	return alNarrow[string](alMapGetOr(func() any { if (stbl == nil) { return map[any]any{} }; return stbl }(), "__t11_int_name", func() any { if alEqual(lang, "rust") { return "AlienInt" }; return "AlInt" }()))
 }
 
 // Rendered name of the Rust any-number type.
 func xarT11NumName(stbl any) string {
-	return alMapGetOr(func() any { if (stbl == nil) { return map[any]any{} }; return stbl }(), "__t11_num_name", "AlienNum")
+	return alNarrow[string](alMapGetOr(func() any { if (stbl == nil) { return map[any]any{} }; return stbl }(), "__t11_num_name", "AlienNum"))
 }
 
 // Exact-numeric preamble of one target: the `int`/`num` type aliases the program's types use and the
@@ -840,7 +888,7 @@ func xarT11ErlNumHelpers(info any) string {
 func xarDefSigParts(d any) (any, any, any) {
 	params := xarStripRestMarker(alHead(alTail(alTail(d))), nil)
 	rest := alTail(alTail(alTail(d)))
-	hasRet, rawRet, _hc, _cs, _rq, _en, _dc, _body := xarSplitDefunPartsEv(rest, nil)
+	hasRet, rawRet, _, _, _, _, _, _ := xarSplitDefunPartsEv(rest, nil)
 	return params, hasRet, rawRet
 }
 
@@ -1054,7 +1102,7 @@ func xarErlPrimVecElem(nm string) string {
 
 // Convert a declaration's generic type parameters (excluding `!`-prefixed effect variables) into collision-free target identifiers and a scoped lookup map.
 func xarDisambigTparams(tps any, kw any, isGo any) (any, any) {
-	vtps, _evs := xarPartitionTparams(tps)
+	vtps, _ := xarPartitionTparams(tps)
 	if (vtps == nil) {
 		return nil, nil
 	} else {
@@ -1065,7 +1113,7 @@ func xarDisambigTparams(tps any, kw any, isGo any) (any, any) {
 // Recognize Alien's built-in primitive and container type names (ignoring any leading `!` uniqueness
 // sigil).
 func xarKnownPrimTypeP(nm0 any) any {
-	_ub, nm := xarStripBang(nm0)
+	_, nm := xarStripBang(nm0)
 	return (alEqual(nm, "i64") ||
 		alEqual(nm, "int") ||
 		alEqual(nm, "fixnum") ||
@@ -1213,7 +1261,9 @@ func xarIsTypeExprListCtxP(xs any, stbl any, tpset any, modCtx any) any {
 // Validate whether an S-expression is a well-formed Alien type annotation (primitive, generic param,
 // compound, or user type).
 func xarIsTypeExprCtxP(ty any, stbl any, tpset any, modCtx any) any {
-	if alTruthy(xarT12SymLitP(ty)) {
+	if (alTruthy(xarT15RecordP(ty)) || alTruthy(xarT15ProjectionTrait(ty, stbl))) {
+		return true
+	} else if alTruthy(xarT12SymLitP(ty)) {
 		return true
 	} else if alTruthy(xarT12RefineP(ty, stbl, modCtx)) {
 		return true
@@ -1387,7 +1437,7 @@ func xarSplitTypedParam(item any) any {
 
 // Destructure a possibly typed field/parameter `(name Type)` into `(values sym has-ty ty)`.
 func xarSplitTypedItem(item any) (any, any, any) {
-	sym, hasTy, ty, _hp, _p := xarSplitTypedParam(item)
+	sym, hasTy, ty, _, _ := xarSplitTypedParam(item)
 	return sym, hasTy, ty
 }
 
@@ -1715,7 +1765,7 @@ func xarRenderTypeSymbol(ty any, lang string, kw any, env any, stbl any) string 
 // Render a normalized type application with effect arguments erased.
 // local
 func xarRenderTypeApplication(ty any, lang string, kw any, env any, stbl any) string {
-	_isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
+	_, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
 	args := xarStripEffTypeArgs(alTail(ty), hn, stbl, xarEnvToModCtx(env))
 	stblSub := xarStblRustDyn(stbl, lang)
 	if alEqual(hn, "?") {
@@ -1892,7 +1942,11 @@ func xarRenderTypeApplication(ty any, lang string, kw any, env any, stbl any) st
 // Normalize Alien type syntax and select the shared target's atomic or applied type renderer.
 func xarRenderTypeIn(ty0 any, lang any, kw any, env any, stbl any) any {
 	ty := xarCanonOrNilTy(ty0)
-	if alTruthy(xarT12SymLitP(ty)) {
+	if alTruthy(xarT15RecordP(ty)) {
+		return xarT15RenderRecord(ty, lang, kw, env, stbl, nil)
+	} else if alTruthy(xarT15ProjectionTrait(ty, stbl)) {
+		return xarT15RenderProjection(ty, lang, kw, env, stbl)
+	} else if alTruthy(xarT12SymLitP(ty)) {
 		return xarT12SymUnionStr([]any{xarT12SymLitName(ty)}, lang)
 	} else if alTruthy(xarT12RefineP(ty, stbl, xarEnvToModCtx(env))) {
 		return xarT12RefineDecorate(
@@ -2016,7 +2070,7 @@ func xarStructFieldsWith(form any, stbl any, tpset any) any {
 
 // Extract normalized struct field specs by deriving the type- and effect-parameter sets from the struct header.
 func xarStructFields(form any, stbl any) any {
-	_sym, _raw, tps := xarSplitTypeHdr(alHead(alTail(form)))
+	_, _, tps := xarSplitTypeHdr(alHead(alTail(form)))
 	tpset := xarTparamStrsToSet(xarValueTparams(tps), map[any]any{})
 	stblTp := xarStblWithHdrParams(stbl, tpset, tps)
 	return xarStructFieldsWith(form, stblTp, tpset)
@@ -2027,7 +2081,7 @@ func xarFieldNamesLoop(fields any, acc any) any {
 	if (fields == nil) {
 		return reverse(acc)
 	} else {
-		fnm, _has, _ty := xarSplitTypedItem(alHead(fields))
+		fnm, _, _ := xarSplitTypedItem(alHead(fields))
 		return xarFieldNamesLoop(alTail(fields), alCons(fnm, acc))
 	}
 }
@@ -2037,7 +2091,7 @@ func xarFieldTysLoop(fields any, tpset any, acc any) any {
 	if (fields == nil) {
 		return reverse(acc)
 	} else {
-		_fnm, hasTy, ty := xarSplitTypedItem(alHead(fields))
+		_, hasTy, ty := xarSplitTypedItem(alHead(fields))
 		keep := alAnd(
 			hasTy,
 			func() any {
@@ -2048,7 +2102,7 @@ func xarFieldTysLoop(fields any, tpset any, acc any) any {
 							(tpset == nil),
 							func() any {
 								return func() any {
-									_isb, nm := xarStripBang(stringDowncase(alStr(ty)))
+									_, nm := xarStripBang(stringDowncase(alStr(ty)))
 									return (!(alHas(tpset, nm)))
 								}()
 							},
@@ -2344,7 +2398,7 @@ func xarSplitDefunPartsEx(rest any) any {
 
 // Parse a function's return type, contracts, and body while ignoring its capability annotation.
 func xarSplitDefunParts(rest any) (any, any, any, any, any, any) {
-	hasRet, retTy, _hc, _cs, reqs, ens, decs, body := xarSplitDefunPartsEx(rest)
+	hasRet, retTy, _, _, reqs, ens, decs, body := xarSplitDefunPartsEx(rest)
 	return hasRet, retTy, reqs, ens, decs, body
 }
 
@@ -2422,7 +2476,7 @@ func xarDataFieldsHaveNameP(fields any, target any, kw any) any {
 	if (fields == nil) {
 		return nil
 	} else {
-		fsym, _has, _ty := xarSplitTypedItem(alHead(fields))
+		fsym, _, _ := xarSplitTypedItem(alHead(fields))
 		fnm := xarSanitizeIdent(alStr(fsym), "js", kw)
 		if alEqual(fnm, target) {
 			return true
@@ -2467,7 +2521,7 @@ func xarDataSelfFlags(fields any, tlow any, acc any) any {
 	if (fields == nil) {
 		return reverse(acc)
 	} else {
-		_fsym, hasTy, ty := xarSplitTypedItem(alHead(fields))
+		_, hasTy, ty := xarSplitTypedItem(alHead(fields))
 		isSelf := alAnd(
 			hasTy,
 			func() any {
@@ -2483,7 +2537,7 @@ func xarDataSelfFlags(fields any, tlow any, acc any) any {
 // local
 func xarDeclCasePut(src string, start int64, end int64, cases map[any]any) map[any]any {
 	tok := alSub(src, start, end)
-	return alPut(cases, stringDowncase(tok), tok)
+	return alNarrow[map[any]any](alPut(cases, stringDowncase(tok), tok))
 }
 
 // Single-pass raw-source scanner capturing original declaration casing of `data`, `struct`, and
@@ -3035,11 +3089,11 @@ func xarPascalBaseFor(raw any, cases any) any {
 
 // Record declared generic value type parameters (excluding `!e` effect vars) and their Python TypeVar names in the symbol table.
 func xarAddTparamsMap(tps any, stbl any) any {
-	vtps, _evs := xarPartitionTparams(tps)
+	vtps, _ := xarPartitionTparams(tps)
 	if (vtps == nil) {
 		return stbl
 	} else {
-		tvars, _tpm := xarDisambigTparams(vtps, xarKwPy(), nil)
+		tvars, _ := xarDisambigTparams(vtps, xarKwPy(), nil)
 		old := alGet(stbl, "__all_tparams")
 		m0 := func() any { if (old == nil) { return map[any]any{} }; return old }()
 		m1 := xarTparamStrsToSet(vtps, m0)
@@ -3381,13 +3435,19 @@ func xarPrescanTraitMethods(tkey string, modPfx any, ms any, stbl any, macc any)
 // Register a Wave-T9C `trait` declaration under its canonical key (`ord` or `m/ord`), its PascalCase
 // base, its method index, and its enclosing module's definition table.
 func xarPrescanTrait(f any, stbl any, cases any, modPfx any) any {
-	traw, _tv := xarTraitHdr(f)
+	traw, _ := xarTraitHdr(f)
 	tlow := stringDowncase(traw)
 	tkey := func() any { if (modPfx == nil) { return tlow }; return alCat(modPfx, "/", tlow) }()
 	s0 := alPut(alPut(alPut(alPut(xarModPutDef(stbl, modPfx, tlow), alCat("__trait_", tkey), f), alCat("__trait_pascal_", tkey), xarPascalBaseFor(traw, cases)), "__has_traits", true), "__has_trait_decl", true)
 	syn := xarTraitSynthNames(f)
 	s1 := func() any { if (syn == nil) { return s0 }; return alPut(s0, "__synth_defs", xarRevSetAdd(syn, alMapGetOr(s0, "__synth_defs", map[any]any{}))) }()
-	return xarPrescanTraitMethods(tkey, modPfx, xarTraitMethods(f), s1, nil)
+	return xarPrescanTraitMethods(
+		tkey,
+		modPfx,
+		xarTraitMethods(f),
+		xarT15RegisterProjections(f, tkey, s1),
+		nil,
+	)
 }
 
 // Add every string of a list to a set map, the shape `__synth_defs` keeps its names in.
@@ -3441,7 +3501,7 @@ func xarPrescanImplNames(ds any, stbl any, modPfx any) any {
 	if (ds == nil) {
 		return stbl
 	} else {
-		_fs, fraw, _tps := xarSplitFnHdr(alHead(alTail(alHead(ds))))
+		_, fraw, _ := xarSplitFnHdr(alHead(alTail(alHead(ds))))
 		return xarPrescanImplNames(alTail(ds), xarModPutDef(stbl, modPfx, stringDowncase(fraw)), modPfx)
 	}
 }
@@ -3639,7 +3699,7 @@ func xarPrescanTypeHdrsLoop(forms any, stbl any, cases any, modPfx any) any {
 					alEqual(hn, "def-")) &&
 				pairp(alTail(f)) &&
 				alTruthy(xarFnHdrP(alHead(alTail(f))))) {
-				_fsym, fraw, _tps := xarSplitFnHdr(alHead(alTail(f)))
+				_, fraw, _ := xarSplitFnHdr(alHead(alTail(f)))
 				low := stringDowncase(fraw)
 				dkey := func() any { if (modPfx == nil) { return low }; return alCat(modPfx, "/", low) }()
 				return xarPrescanTypeHdrsLoop(
@@ -3652,7 +3712,7 @@ func xarPrescanTypeHdrsLoop(forms any, stbl any, cases any, modPfx any) any {
 				pairp(alTail(f)) &&
 				pairp(alTail(alTail(f))) &&
 				alTruthy(xarCoreMTypeHdrP(alHead(alTail(f))))) {
-				_tsym, traw, tps := xarSplitTypeHdr(alHead(alTail(f)))
+				_, traw, tps := xarSplitTypeHdr(alHead(alTail(f)))
 				tlow := stringDowncase(traw)
 				tpbase := xarPascalBaseFor(traw, cases)
 				key := func() any { if (modPfx == nil) { return tlow }; return alCat(modPfx, "/", tlow) }()
@@ -3665,7 +3725,7 @@ func xarPrescanTypeHdrsLoop(forms any, stbl any, cases any, modPfx any) any {
 			} else if (alTruthy(xarStrEq2(hn, "defstruct", "struct")) &&
 				pairp(alTail(f)) &&
 				alTruthy(xarCoreMTypeHdrP(alHead(alTail(f))))) {
-				_ssym, sname, tps := xarSplitTypeHdr(alHead(alTail(f)))
+				_, sname, tps := xarSplitTypeHdr(alHead(alTail(f)))
 				slow := stringDowncase(sname)
 				pbase := xarPascalBaseFor(sname, cases)
 				key := func() any { if (modPfx == nil) { return slow }; return alCat(modPfx, "/", slow) }()
@@ -3679,7 +3739,7 @@ func xarPrescanTypeHdrsLoop(forms any, stbl any, cases any, modPfx any) any {
 				)
 				return xarPrescanTypeHdrsLoop(rem, st2, cases, modPfx)
 			} else if (alEqual(hn, "data") && pairp(alTail(f)) && alTruthy(xarCoreMTypeHdrP(alHead(alTail(f))))) {
-				_tsym, traw, tps := xarSplitTypeHdr(alHead(alTail(f)))
+				_, traw, tps := xarSplitTypeHdr(alHead(alTail(f)))
 				tlow := stringDowncase(traw)
 				tpbase := xarPascalBaseFor(traw, cases)
 				dtag := xarDataPickDtag(alTail(alTail(f)))
@@ -3797,7 +3857,7 @@ func xarPrescanTypeFieldsLoop(forms any, stbl any, modCtx any, modPfx any) any {
 			} else if (alTruthy(xarStrEq2(hn, "defstruct", "struct")) &&
 				pairp(alTail(f)) &&
 				alTruthy(xarCoreMTypeHdrP(alHead(alTail(f))))) {
-				_ssym, sname, tps := xarSplitTypeHdr(alHead(alTail(f)))
+				_, sname, tps := xarSplitTypeHdr(alHead(alTail(f)))
 				slow := stringDowncase(sname)
 				tpset := xarTparamStrsToSet(xarValueTparams(tps), map[any]any{})
 				stblTp := xarStblWithHdrParams(stbl, tpset, tps)
@@ -3827,7 +3887,7 @@ func xarPrescanParamPreds(ps any, acc any) any {
 	if (ps == nil) {
 		return reverse(acc)
 	} else if pairp(ps) {
-		_sym, _ht, _ty, hp, pred := xarSplitTypedParam(alHead(ps))
+		_, _, _, hp, pred := xarSplitTypedParam(alHead(ps))
 		return xarPrescanParamPreds(
 			alTail(ps),
 			func() any { if alTruthy(hp) { return alCons(pred, acc) }; return acc }(),
@@ -3893,7 +3953,7 @@ func xarPrescanTopLoopMod(forms any, df any, st any, ef any, sx any, jt any, sp 
 				} else if alTruthy(xarTraitFormP(f)) {
 					return xarPrescanTopLoopMod(rem, df, st, ef, sx, jt, sp, pm, io, stbl, cases, modCtx, modPfx)
 				} else if alTruthy(xarImplFormP(f)) {
-					traw, _ty := xarImplHdr(f)
+					traw, _ := xarImplHdr(f)
 					tkey := xarResolveTraitKeyCtx(traw, modCtx, stbl)
 					mres := xarPrescanTopLoopMod(
 						xarImplRenamedMembersIn(f, tkey, modPfx),
@@ -3917,7 +3977,7 @@ func xarPrescanTopLoopMod(forms any, df any, st any, ef any, sx any, jt any, sp 
 					alEqual(hn, "def-")) {
 					tps0 := func() any {
 						if (pairp(alTail(f)) && alTruthy(xarFnHdrP(alHead(alTail(f))))) {
-							_fs, _fr, ts := xarSplitFnHdr(alHead(alTail(f)))
+							_, _, ts := xarSplitFnHdr(alHead(alTail(f)))
 							return ts
 						} else {
 							return nil
@@ -3929,7 +3989,7 @@ func xarPrescanTopLoopMod(forms any, df any, st any, ef any, sx any, jt any, sp 
 					rest := func() any { if (pairp(alTail(f)) && pairp(alTail(alTail(f)))) { return alTail(alTail(alTail(f))) }; return nil }()
 					ppreds := func() any { if (pairp(alTail(f)) && pairp(alTail(alTail(f)))) { return xarPrescanParamPreds(alHead(alTail(alTail(f))), nil) }; return nil }()
 					hr, rty, hc, cs, reqs, ens, decs, body := xarSplitDefunPartsEv(rest, evset)
-					_rbase, hrp, rpred := func() any { if alTruthy(hr) { return xarSplitRetRefinementTp(rty, stbl, tpset, modCtx) }; return alValues(nil, nil, nil) }()
+					_, hrp, rpred := func() any { if alTruthy(hr) { return xarSplitRetRefinementTp(rty, stbl, tpset, modCtx) }; return alValues(nil, nil, nil) }()
 					e0 := xarPushListRev(
 						ppreds,
 						xarPushListRev(reqs, xarPushListRev(ens, xarPushListRev(decs, xarPushListRev(body, nil)))),
@@ -3947,7 +4007,7 @@ func xarPrescanTopLoopMod(forms any, df any, st any, ef any, sx any, jt any, sp 
 						nsp,
 						npm,
 						nio,
-						stbl,
+						xarT15RegisterRecordReturn(f, rty, stbl),
 						cases,
 						modCtx,
 						modPfx,
@@ -4030,7 +4090,7 @@ func xarPrescanVarfnsLoop(forms any, stbl any, modPfx any) any {
 					alEqual(hn, "def-") ||
 					alEqual(hn, "defun-local")) &&
 				alTruthy(xarFnHdrP(alHead(alTail(f))))) {
-				_fsym, fraw, _tps := xarSplitFnHdr(alHead(alTail(f)))
+				_, fraw, _ := xarSplitFnHdr(alHead(alTail(f)))
 				k := xarFnFixedArity(alHead(alTail(alTail(f))), nil, 0)
 				low := stringDowncase(fraw)
 				key := func() any { if (modPfx == nil) { return low }; return alCat(modPfx, "/", low) }()
@@ -4218,7 +4278,7 @@ func xarSizedVecChildTpset(f any, curTpset any) any {
 			alEqual(hn, "defun") ||
 			alEqual(hn, "defun-local")) {
 			if alTruthy(xarFnHdrP(alHead(alTail(f)))) {
-				_fs, _fr, tps := xarSplitFnHdr(alHead(alTail(f)))
+				_, _, tps := xarSplitFnHdr(alHead(alTail(f)))
 				vtps := xarValueTparams(tps)
 				if (vtps == nil) {
 					return curTpset
@@ -4236,7 +4296,7 @@ func xarSizedVecChildTpset(f any, curTpset any) any {
 			alEqual(hn, "data") ||
 			alEqual(hn, "type")) {
 			if pairp(alHead(alTail(f))) {
-				_ts, _tr, tps := xarSplitTypeHdr(alHead(alTail(f)))
+				_, _, tps := xarSplitTypeHdr(alHead(alTail(f)))
 				vtps := xarValueTparams(tps)
 				if (vtps == nil) {
 					return curTpset
@@ -4276,7 +4336,7 @@ func xarSizedVecFormP(f any, stbl any, tpset any) any {
 										xarProperListP(f),
 										func() any {
 											return func() any {
-												_isb, hn := xarStripBang(stringDowncase(alStr(alHead(f))))
+												_, hn := xarStripBang(stringDowncase(alStr(alHead(f))))
 												args := alTail(f)
 												if alTruthy(xarPrimVecHeadP(hn)) {
 													return ((xarPrimVecLen(args) >= 0) || (alLen(xarT12PrimVecLenSym(args, stbl, tpset)) > 0))

@@ -1003,33 +1003,36 @@ xa_uq_ro_2arg_p(Hn) ->
         "__xa_raw_i64_ref"
     ).
 
-%% Maps fresh-allocating container constructors (`vec`, `make-map`, `*-vec-make`/`from-list`/`add`/`scale`)
-%% to their `!T` base type.
+%% Maps fresh-allocating container constructors (`vec`, `make-map`, non-empty `map` literals,
+%% `*-vec-make`/`from-list`/`add`/`scale`) to their `!T` base type.
 xa_uq_fresh_prod_type(Hn, Argc) ->
     case ((Argc =:= 1) andalso (Hn =:= "strbuf-new")) of
         true -> "strbuf";
         false -> case al_truthy(xa_str_in(Hn, "vec", "__xa_par_vec")) of
             true -> "vec";
-            false -> case (al_truthy(xa_str_in(Hn, "make-map", "map")) andalso (Argc =:= 0)) of
+            false -> case ((Hn =:= "make-map") andalso (Argc =:= 0)) of
                 true -> "map";
-                false -> case (((Argc =:= 2) andalso al_truthy(xa_str_in(Hn, "i64-vec-make", "ffi-read-i64-vec"))) orelse
-                    ((Argc =:= 1) andalso (Hn =:= "i64-vec-from-list"))) of
-                    true -> "i64-vec";
-                    false -> case (((Argc =:= 1) andalso (Hn =:= "f64-vec-from-list")) orelse
-                        ((Argc =:= 2) andalso
-                            al_truthy(xa_str_in(Hn, "f64-vec-make", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "ffi-read-f64-vec")))) of
-                        true -> "f64-vec";
-                        false -> case (((Argc =:= 1) andalso (Hn =:= "f32-vec-from-list")) orelse
-                            ((Argc =:= 2) andalso al_truthy(xa_str_in(Hn, "f32-vec-make", "f32-vec-add", "f32-vec-scale")))) of
-                            true -> "f32-vec";
-                            false -> case (((Argc =:= 1) andalso (Hn =:= "i32-vec-from-list")) orelse
-                                ((Argc =:= 2) andalso al_truthy(xa_str_in(Hn, "i32-vec-make", "i32-vec-add")))) of
-                                true -> "i32-vec";
-                                false -> case (((Argc =:= 1) andalso (Hn =:= "u8-vec-from-list")) orelse
-                                    ((Argc =:= 2) andalso
-                                        al_truthy(xa_str_in(Hn, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes")))) of
-                                    true -> "u8-vec";
-                                    false -> nil
+                false -> case ((Hn =:= "map") andalso (al_mod(Argc, 2) =:= 0)) of
+                    true -> "map";
+                    false -> case (((Argc =:= 2) andalso al_truthy(xa_str_in(Hn, "i64-vec-make", "ffi-read-i64-vec"))) orelse
+                        ((Argc =:= 1) andalso (Hn =:= "i64-vec-from-list"))) of
+                        true -> "i64-vec";
+                        false -> case (((Argc =:= 1) andalso (Hn =:= "f64-vec-from-list")) orelse
+                            ((Argc =:= 2) andalso
+                                al_truthy(xa_str_in(Hn, "f64-vec-make", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "ffi-read-f64-vec")))) of
+                            true -> "f64-vec";
+                            false -> case (((Argc =:= 1) andalso (Hn =:= "f32-vec-from-list")) orelse
+                                ((Argc =:= 2) andalso al_truthy(xa_str_in(Hn, "f32-vec-make", "f32-vec-add", "f32-vec-scale")))) of
+                                true -> "f32-vec";
+                                false -> case (((Argc =:= 1) andalso (Hn =:= "i32-vec-from-list")) orelse
+                                    ((Argc =:= 2) andalso al_truthy(xa_str_in(Hn, "i32-vec-make", "i32-vec-add")))) of
+                                    true -> "i32-vec";
+                                    false -> case (((Argc =:= 1) andalso (Hn =:= "u8-vec-from-list")) orelse
+                                        ((Argc =:= 2) andalso
+                                            al_truthy(xa_str_in(Hn, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes")))) of
+                                        true -> "u8-vec";
+                                        false -> nil
+                                    end
                                 end
                             end
                         end

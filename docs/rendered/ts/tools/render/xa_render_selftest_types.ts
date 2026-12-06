@@ -2,6 +2,7 @@
 // effects: sys-exec=12, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -3347,7 +3348,7 @@ export function xarStPoolLoop(rem: unknown, pend: unknown, alive: unknown, rmap:
     const msg = recv();
     if ((pairp(msg) && al_eq(head(msg), sym("down")))) {
       const wpid = nth(1n, msg);
-      const cur = active.get(wpid);
+      const cur = (active.get(wpid) ?? null);
       const nalive = al_wrap((alive - 1n));
       if ((cur === null)) {
         return xarStPoolLoop(rem, pend, nalive, rmap, active);
@@ -3388,7 +3389,7 @@ export function xarStCollect(i: unknown, n: unknown, td: unknown, rmap: unknown,
   if ((i > n)) {
     return [allOk, nskip];
   } else {
-    const m = rmap.get(i);
+    const m = (rmap.get(i) ?? null);
     const subd = (td + "/c_" + al_str(i));
     const skp = xarSkipCount(subd);
     if ((m === null)) {

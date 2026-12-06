@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 170 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -761,7 +761,7 @@ export function xalInBindPatFields(pat: unknown, env: unknown, vmap: unknown): u
   if ((!(pairp(pat) && al_truthy(xalProperListP(pat))))) {
     return env;
   } else if ((symbolp(head(pat)) && (!(head(pat) === null)) && vmap.has(head(pat)))) {
-    return xalInBindPatArgs(tail(pat), al_at(vmap.get(head(pat)), 3n), env, vmap);
+    return xalInBindPatArgs(tail(pat), al_at((vmap.get(head(pat)) ?? null), 3n), env, vmap);
   } else {
     return xalInBindPatList(pat, env, vmap);
   }
@@ -909,7 +909,7 @@ export function xalInTyOf(e: unknown, env: unknown): unknown {
     } else if ((al_truthy(xalInElemReadP(hd)) && (n >= 1n))) {
       return xalInElemTy(xalInTyOf((al_eq(hd, sym("nth")) ? nth(2n, e) : head(args)), env));
     } else if ((al_at(env, 3n)).has(hd)) {
-      const rec = (al_at(env, 3n)).get(hd);
+      const rec = ((al_at(env, 3n)).get(hd) ?? null);
       if (al_eq(al_at(rec, 0n), sym("get"))) {
         return al_at(rec, 3n);
       } else if (al_eq(al_at(rec, 0n), sym("make"))) {
@@ -918,7 +918,7 @@ export function xalInTyOf(e: unknown, env: unknown): unknown {
         return null;
       }
     } else if ((al_at(env, 1n)).has(hd)) {
-      return (al_at(env, 1n)).get(hd);
+      return ((al_at(env, 1n)).get(hd) ?? null);
     } else {
       return null;
     }
@@ -1199,21 +1199,21 @@ export function xalInCheckExpr(e: unknown, env: unknown, where: unknown): unknow
           rc(
             (
               (al_at(env, 4n)).has(hd)
-                ? xalInCheckArgs(args, (al_at(env, 4n)).get(hd), env, where, al_str(hd))
+                ? xalInCheckArgs(args, ((al_at(env, 4n)).get(hd) ?? null), env, where, al_str(hd))
                 : cons(true, null)
             )
           ),
           rs(
             (
               (al_at(env, 3n)).has(hd)
-                ? xalInCheckSop((al_at(env, 3n)).get(hd), args, env, where, hd)
+                ? xalInCheckSop(((al_at(env, 3n)).get(hd) ?? null), args, env, where, hd)
                 : cons(true, null)
             )
           ),
           rv(
             (
               (al_at(env, 2n)).has(hd)
-                ? xalInCheckArgs(args, al_at((al_at(env, 2n)).get(hd), 3n), env, where, al_str(hd))
+                ? xalInCheckArgs(args, al_at(((al_at(env, 2n)).get(hd) ?? null), 3n), env, where, al_str(hd))
                 : cons(true, null)
             )
           )
@@ -1515,7 +1515,7 @@ export function xalModMergeMaps(dst: unknown, srcKeys: unknown, src: unknown): u
   if ((srcKeys === null)) {
     return dst;
   } else {
-    return xalModMergeMaps(mapPut(dst, head(srcKeys), src.get(head(srcKeys))), tail(srcKeys), src);
+    return xalModMergeMaps(mapPut(dst, head(srcKeys), (src.get(head(srcKeys)) ?? null)), tail(srcKeys), src);
   }
 }
 
@@ -1620,8 +1620,8 @@ export function xalModAddExportsLoop(syms: unknown, mname: unknown, exps: unknow
 }
 
 /**
- * Registers every trait method name of a module-scoped trait (bodyless specs and default `def` methods) in
- * the module defmap, so calls to them qualify to `m/cmp` and `(export cmp)` can name them.
+ * Registers every member name of a module-scoped trait (bodyless specs, default `def` methods and Wave-T15
+ * `(:type Elem)` associated types) in the module defmap, so they qualify to `m/cmp` / `m/elem` and can be exported.
  */
 export function xalModScanTraitMethods(xs: unknown, mname: unknown, defmap: unknown): unknown {
   if ((xs === null)) {
@@ -1640,7 +1640,7 @@ export function xalModScanTraitMethods(xs: unknown, mname: unknown, defmap: unkn
     const m = head(xs);
     const h = (symbolp(head(m)) ? stringDowncase(al_str(head(m))) : "");
     const isDef = (al_equal(h, "def") || al_equal(h, "defun"));
-    const nm = (al_truthy(isDef) ? head(tail(m)) : head(m));
+    const nm = ((al_truthy(isDef) || al_equal(h, ":type")) ? head(tail(m)) : head(m));
     return xalLetOk(
       (hr((al_truthy(isDef) ? xalParseDefunHeaderChecked(nm) : cons(true, [nm, null]))))(nr(xalModCheckNoSlashSym((al_truthy(isDef) ? al_at(hr, 0n) : nm), ("trait method in module " + mname)))),
       xalModScanTraitMethods(tail(xs), mname, mapPut(defmap, nr, true))
@@ -1684,7 +1684,7 @@ export function xalModScanBody(body: unknown, mname: unknown, bodyTmap: unknown,
         al_equal(hn, "defun-local"))) {
         if ((!(al_truthy(xalProperListP(f)) && (xalProperListLen(f) >= 2n)))) {
           return cons(null, ("Module error: malformed " + hn + " in module " + mname));
-        } else if (al_truthy(xalModConstrainedDefP(f))) {
+        } else if ((al_truthy(xalModWhereDefP(f)) || al_truthy(xalModConstrainedDefP(f)))) {
           return xalLetOk(
             (nr(xalModCheckNoSlashSym(head(head(tail(f))), (hn + " in module " + mname))))(),
             xalModScanBody(tail(body), mname, bodyTmap, exps, mapPut(defmap, nr, true), typmap, adtset, imps)
@@ -1731,7 +1731,7 @@ export function xalModScanBody(body: unknown, mname: unknown, bodyTmap: unknown,
         } else {
           return xalLetOk(
             (tn(xalModCheckNoSlashSym(head(head(tail(f))), ("trait in module " + mname))))(dr(xalModScanTraitMethods(tail(tail(f)), mname, mapPut(defmap, tn, true)))),
-            xalModScanBody(tail(body), mname, bodyTmap, exps, dr, typmap, adtset, imps)
+            xalModScanBody(tail(body), mname, bodyTmap, exps, dr, xalModAssocTypmap(tail(tail(f)), xalProperListLen(tail(head(tail(f)))), typmap), adtset, imps)
           );
         }
       } else if (al_equal(hn, "impl")) {
@@ -1816,7 +1816,10 @@ export function xalModTraitMethodsMap(body: unknown, acc: unknown): unknown {
   }
 }
 
-/** Method names declared by one trait body, bodyless specs and default `def` methods alike. */
+/**
+ * Member names declared by one trait body: bodyless specs, default `def` methods and, as in the compiler's
+ * module pass, associated types, so exporting a trait exports its `m/Elem` with it.
+ */
 export function xalModTraitMethodNames(xs: unknown, acc: unknown): unknown {
   if ((!pairp(xs))) {
     return reverse(acc);
@@ -1833,11 +1836,7 @@ export function xalModTraitMethodNames(xs: unknown, acc: unknown): unknown {
     (!(head(head(xs)) === null)))) {
     const m = head(xs);
     const h = stringDowncase(al_str(head(m)));
-    const nm = (
-      (al_equal(h, "def") || al_equal(h, "defun"))
-        ? (pairp(head(tail(m))) ? head(head(tail(m))) : head(tail(m)))
-        : head(m)
-    );
+    const nm = ((al_equal(h, "def") || al_equal(h, "defun")) ? (pairp(head(tail(m))) ? head(head(tail(m))) : head(tail(m))) : (al_equal(h, ":type") ? head(tail(m)) : head(m)));
     return xalModTraitMethodNames(tail(xs), ((symbolp(nm) && (!(nm === null))) ? cons(stringDowncase(al_str(nm)), acc) : acc));
   } else {
     return xalModTraitMethodNames(tail(xs), acc);
@@ -1849,7 +1848,7 @@ export function xalModAddTraitExports(keys: unknown, tmeths: unknown, exps: unkn
   if ((keys === null)) {
     return exps;
   } else {
-    return xalModAddTraitExports(tail(keys), tmeths, (tmeths.has(head(keys)) ? xalModStrListToMap(tmeths.get(head(keys)), exps) : exps));
+    return xalModAddTraitExports(tail(keys), tmeths, (tmeths.has(head(keys)) ? xalModStrListToMap((tmeths.get(head(keys)) ?? null), exps) : exps));
   }
 }
 
@@ -1918,7 +1917,7 @@ export function xalModCollectLoop(forms: unknown, topSymTmap: unknown, modmap: u
         al_equal(hn, "defun-local"))) {
         if ((!(al_truthy(xalProperListP(f)) && (xalProperListLen(f) >= 2n)))) {
           return xalModCollectLoop(tail(forms), topSymTmap, modmap, modOrder, topdefs, toptypes, topadt);
-        } else if (al_truthy(xalModConstrainedDefP(f))) {
+        } else if ((al_truthy(xalModWhereDefP(f)) || al_truthy(xalModConstrainedDefP(f)))) {
           return xalLetOk(
             (nr(xalModCheckNoSlashSym(head(head(tail(f))), hn)))(),
             xalModCollectLoop(tail(forms), topSymTmap, modmap, modOrder, mapPut(topdefs, nr, true), toptypes, topadt)
@@ -2031,7 +2030,7 @@ export function xalModCycleDfsLoop(stk: unknown, visiting: unknown, active: unkn
         ("Module error: circular import detected: " + xalModFmtCycleLoop(active, mname, [mname]))
       );
     } else {
-      const imps = al_at(modmap.get(mname), 4n);
+      const imps = al_at((modmap.get(mname) ?? null), 4n);
       const st1 = cons(cons(sym("finish"), mname), rem);
       const st2 = xalModPushCycleDeps(reverse(imps), modmap, st1);
       return xalModCycleDfsLoop(st2, mapPut(visiting, mname, true), cons(mname, active), visited, modmap);
@@ -2123,7 +2122,7 @@ export function xalModBindUnqualKeys(keys: unknown, tname: unknown, curmod: unkn
         ("Module error: ambiguous import of " + k + " conflicts with local definition in " + curmod)
       );
     } else {
-      const prev = unqual.get(k);
+      const prev = (unqual.get(k) ?? null);
       const nq = (tname + "/" + k);
       if (((!(prev === null)) && (!(al_equal(tail(prev), nq))))) {
         return cons(
@@ -2154,7 +2153,7 @@ export function xalModProcessImport(impform: unknown, curmod: unknown, localdefs
     } else if ((!modmap.has(tname))) {
       return cons(null, ("Module error: unknown module " + tname));
     } else {
-      const mrec = modmap.get(tname);
+      const mrec = (modmap.get(tname) ?? null);
       const expmap = al_at(mrec, 0n);
       return xalLetOk(
         (op(xalModParseImpOpts(tail(tail(impform)), tname, expmap, null, new Map(), null)))(),
@@ -2165,7 +2164,7 @@ export function xalModProcessImport(impform: unknown, curmod: unknown, localdefs
           const allowed = (al_truthy(hasonly) ? onlyset : expmap);
           const qallowed = ((alias === null) ? expmap : allowed);
           const apfx = ((alias === null) ? tname : alias);
-          const aprev = aliases.get(apfx);
+          const aprev = (aliases.get(apfx) ?? null);
           if (((!(aprev === null)) && (!(al_equal(al_at(aprev, 0n), tname))))) {
             return cons(null, ("Module error: duplicate import alias " + apfx));
           } else {
@@ -2193,11 +2192,11 @@ export function xalModTypeArityInMod(tmod: unknown, nm: unknown, modmap: unknown
   if ((!modmap.has(tmod))) {
     return null;
   } else {
-    const mrec = modmap.get(tmod);
+    const mrec = (modmap.get(tmod) ?? null);
     const expmap = al_at(mrec, 0n);
     const typmap = al_at(mrec, 2n);
     if ((expmap.has(nm) && typmap.has(nm))) {
-      return typmap.get(nm);
+      return (typmap.get(nm) ?? null);
     } else {
       return null;
     }
@@ -2213,7 +2212,7 @@ export function xalModIsExportedTypeP(tmod: unknown, nm: unknown, modmap: unknow
 export function xalModIsNullaryAdtP(nm: unknown, adtset: unknown): unknown {
   return (
     al_bool((!(adtset === null))) &&
-    (al_bool(adtset.has(nm)) && al_eq(adtset.get(nm), sym("nullary")))
+    (al_bool(adtset.has(nm)) && al_eq((adtset.get(nm) ?? null), sym("nullary")))
   );
 }
 
@@ -2227,11 +2226,11 @@ export function xalModIsAdtCtorP(nm: unknown, unqual: unknown, env: unknown): un
   } else if (((unqual === null) || (!unqual.has(nm)))) {
     return null;
   } else {
-    const tmod = head(unqual.get(nm));
+    const tmod = head((unqual.get(nm) ?? null));
     if ((!modmap.has(tmod))) {
       return null;
     } else {
-      const mrec = modmap.get(tmod);
+      const mrec = (modmap.get(tmod) ?? null);
       return ((al_at(mrec, 0n)).has(nm) ? xalModIsNullaryAdtP(nm, al_at(mrec, 3n)) : null);
     }
   }
@@ -2264,7 +2263,7 @@ export function xalModRwSym(s: unknown, lex: unknown, istype: unknown, env: unkn
           if ((!modmap.has(pfx))) {
             return cons(null, ("Module error: undefined alias " + pfx + " in " + nm));
           } else {
-            const expmap = al_at(modmap.get(pfx), 0n);
+            const expmap = al_at((modmap.get(pfx) ?? null), 0n);
             if ((!expmap.has(mem))) {
               return cons(null, ("Module error: symbol " + mem + " is not exported by module " + pfx));
             } else {
@@ -2272,7 +2271,7 @@ export function xalModRwSym(s: unknown, lex: unknown, istype: unknown, env: unkn
             }
           }
         } else {
-          const arec = aliases.get(pfx);
+          const arec = (aliases.get(pfx) ?? null);
           const tm = al_at(arec, 0n);
           const impAllowed = al_at(arec, 1n);
           const expAllowed = al_at(arec, 2n);
@@ -2288,7 +2287,7 @@ export function xalModRwSym(s: unknown, lex: unknown, istype: unknown, env: unkn
         if (((!(curmod === null)) && (!(typmap === null)) && typmap.has(nm))) {
           return cons(true, stringToSymbol((curmod + "/" + nm)));
         } else if (((!(unqual === null)) && unqual.has(nm))) {
-          const uhit = unqual.get(nm);
+          const uhit = (unqual.get(nm) ?? null);
           if (al_truthy(xalModIsExportedTypeP(head(uhit), nm, modmap))) {
             return cons(true, stringToSymbol(tail(uhit)));
           } else {
@@ -2300,7 +2299,7 @@ export function xalModRwSym(s: unknown, lex: unknown, istype: unknown, env: unkn
       } else if (((!(curmod === null)) && (!(defmap === null)) && defmap.has(nm))) {
         return cons(true, stringToSymbol((curmod + "/" + nm)));
       } else if (((!(unqual === null)) && unqual.has(nm))) {
-        return cons(true, stringToSymbol(tail(unqual.get(nm))));
+        return cons(true, stringToSymbol(tail((unqual.get(nm) ?? null))));
       } else {
         return cons(true, s);
       }
@@ -2314,7 +2313,7 @@ export function xalModCollectTypsUnqual(ks: unknown, unqual: unknown, modmap: un
     return acc;
   } else {
     const k = head(ks);
-    const tmod = head(unqual.get(k));
+    const tmod = head((unqual.get(k) ?? null));
     const ar = xalModTypeArityInMod(tmod, k, modmap);
     return xalModCollectTypsUnqual(tail(ks), unqual, modmap, ((ar === null) ? acc : mapPut(acc, k, ar)));
   }
@@ -2337,7 +2336,7 @@ export function xalModToSymTmap(keys: unknown, m: unknown, acc: unknown): unknow
     return acc;
   } else {
     const k = head(keys);
-    return xalModToSymTmap(tail(keys), m, mapPut(acc, stringToSymbol(k), m.get(k)));
+    return xalModToSymTmap(tail(keys), m, mapPut(acc, stringToSymbol(k), (m.get(k) ?? null)));
   }
 }
 
@@ -2354,7 +2353,7 @@ export function xalModTypeAritySym(t0: unknown, env: unknown): unknown {
       const mem = al_sub(nm, al_wrap((sl + 1n)), al_len(nm));
       const aliases = al_at(env, 5n);
       if (((al_len(pfx) > 0n) && (al_len(mem) > 0n) && (!(aliases === null)) && aliases.has(pfx))) {
-        const arec = aliases.get(pfx);
+        const arec = (aliases.get(pfx) ?? null);
         const tm = al_at(arec, 0n);
         if ((al_at(arec, 1n)).has(mem)) {
           return xalModTypeArityInMod(tm, mem, modmap);
@@ -2372,11 +2371,11 @@ export function xalModTypeAritySym(t0: unknown, env: unknown): unknown {
       if (((!(tpset === null)) && tpset.has(nm))) {
         return 0n;
       } else if (((!(typmap === null)) && typmap.has(nm))) {
-        return typmap.get(nm);
+        return (typmap.get(nm) ?? null);
       } else if (((!(unqual === null)) && unqual.has(nm))) {
-        return xalModTypeArityInMod(head(unqual.get(nm)), nm, modmap);
+        return xalModTypeArityInMod(head((unqual.get(nm) ?? null)), nm, modmap);
       } else if (((!(toptypes === null)) && toptypes.has(nm))) {
-        return toptypes.get(nm);
+        return (toptypes.get(nm) ?? null);
       } else {
         return null;
       }
@@ -3441,7 +3440,7 @@ export function xalModRwTraitSpec(m: unknown, curmod: unknown, env2: unknown): u
   }
 }
 
-/** Rewrites a trait body: `:super` options, bodyless method specs and full default-method `def` forms. */
+/** Rewrites a trait body: `:super` options, associated types, bodyless method specs and default-method `def` forms. */
 export function xalModRwTraitBody(xs: unknown, curmod: unknown, env2: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return cons(true, reverse(acc));
@@ -3456,6 +3455,11 @@ export function xalModRwTraitBody(xs: unknown, curmod: unknown, env2: unknown, a
         xalModRwTraitBody(tail(tail(xs)), curmod, env2, cons(sr, cons(head(xs), acc)))
       );
     }
+  } else if (al_truthy(xalModAssocEntryP(head(xs)))) {
+    return xalLetOk(
+      (ar(xalModRwAssocDecl(head(xs), curmod, env2)))(),
+      xalModRwTraitBody(tail(xs), curmod, env2, cons(ar, acc))
+    );
   } else if ((pairp(head(xs)) &&
     al_truthy(xalProperListP(head(xs))) &&
     symbolp(head(head(xs))) &&
@@ -3479,25 +3483,104 @@ export function xalModRwTraitBody(xs: unknown, curmod: unknown, env2: unknown, a
   }
 }
 
-/** Flattens one `(trait (Ord a) ...)` declaration, qualifying the trait and all of its method names. */
+/**
+ * True when every entry of a trait header's parameter list is a non-nil symbol; distinctness, keywords and
+ * reserved spellings are still checked by the trait passes after flattening, as for a top-level trait.
+ */
+export function xalModTyvarListP(xs: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else if ((!(pairp(xs) && symbolp(head(xs)) && (!(head(xs) === null)) && (!(al_eq(head(xs), true)))))) {
+    return null;
+  } else {
+    return xalModTyvarListP(tail(xs));
+  }
+}
+
+/** A Wave-T15 associated type entry `(:type Name ...)` of a trait or impl body. */
+export function xalModAssocEntryP(e: unknown): unknown {
+  return (
+    pairp(e) &&
+    (
+      symbolp(head(e)) &&
+      (al_bool((!(head(e) === null))) && al_equal(stringDowncase(al_str(head(e))), ":type"))
+    )
+  );
+}
+
+/**
+ * Records every associated type a module trait declares in the module typmap with the trait's arity, as the
+ * compiler's module scan does, so `Elem` and `(Elem c)` resolve to `m/elem` in the module's type scope.
+ */
+export function xalModAssocTypmap(xs: unknown, n: unknown, typmap: unknown): unknown {
+  if ((!pairp(xs))) {
+    return typmap;
+  } else if ((al_truthy(xalModAssocEntryP(head(xs))) &&
+    pairp(tail(head(xs))) &&
+    symbolp(head(tail(head(xs)))) &&
+    (!(head(tail(head(xs))) === null)))) {
+    return xalModAssocTypmap(tail(xs), n, mapPut(typmap, stringDowncase(al_str(head(tail(head(xs))))), n));
+  } else {
+    return xalModAssocTypmap(tail(xs), n, typmap);
+  }
+}
+
+/**
+ * Rewrites a trait's `(:type Name Bound ...)` declaration: the name becomes the member `m/name` (the spelling
+ * the module's type scope resolves it to) and each bound resolves as a trait name.
+ */
+export function xalModRwAssocDecl(e: unknown, curmod: unknown, env: unknown): unknown {
+  if ((!(al_truthy(xalProperListP(e)) && pairp(tail(e))))) {
+    return cons(null, "Trait error: malformed associated type declaration, expected (:type Name Bound ...)");
+  } else {
+    return xalLetOk(
+      (_n(xalModCheckNoSlashSym(head(tail(e)), "associated type")))(bs(xalModRwSuperMany(tail(tail(e)), env, null))),
+      cons(true, cons(head(e), cons(xalModQualName(head(tail(e)), curmod), bs)))
+    );
+  }
+}
+
+/**
+ * Rewrites an impl's `(:type Name T)` binding: the name resolves through the module's type scope and imports
+ * to the trait's `m/name` member (an unresolvable one stays bare and the trait pass refuses it), `T` as a type.
+ */
+export function xalModRwAssocBind(e: unknown, env: unknown, tpset: unknown): unknown {
+  if ((!(al_truthy(xalProperListP(e)) &&
+    (xalProperListLen(e) === 3n) &&
+    symbolp(head(tail(e))) &&
+    (!(head(tail(e)) === null))))) {
+    return cons(null, "Trait error: malformed associated type binding, expected (:type Name T)");
+  } else {
+    return xalLetOk(
+      (nr(xalModRwSym(head(tail(e)), null, true, env)))(tr(xalModRwType(nth(2n, e), tpset, env))),
+      cons(true, [head(e), nr, tr])
+    );
+  }
+}
+
+/**
+ * Flattens one `(trait (Ord a ...) ...)` declaration, qualifying the trait and all of its method and associated
+ * type names. A Wave-T15 trait may take several type parameters; all of them stay unqualified in its members.
+ */
 export function xalModRwTraitForm(f: unknown, env: unknown): unknown {
   const curmod = al_at(env, 0n);
   const hdr = ((al_truthy(xalProperListP(f)) && pairp(tail(f))) ? head(tail(f)) : null);
   if ((!(pairp(hdr) &&
     al_truthy(xalProperListP(hdr)) &&
-    (xalProperListLen(hdr) === 2n) &&
+    (xalProperListLen(hdr) >= 2n) &&
     symbolp(head(hdr)) &&
     (!(head(hdr) === null)) &&
-    (!(al_eq(head(hdr), true)))))) {
-    return cons(null, "Trait error: malformed trait header, expected (TraitName tyvar)");
+    (!(al_eq(head(hdr), true))) &&
+    al_truthy(xalModTyvarListP(tail(hdr)))))) {
+    return cons(null, "Trait error: malformed trait header, expected (TraitName tyvar ...)");
   } else {
     return xalLetOk(
       (_n(xalModCheckNoSlashSym(head(hdr), "trait name")))(ntn(xalModCheckTraitName(head(hdr), curmod, env, "trait"))),
       (() => {
-        const tv = head(tail(hdr));
-        const tpset = xalModStrListToMap([tv], new Map());
+        const tvs = tail(hdr);
+        const tpset = xalModStrListToMap(tvs, new Map());
         const env2 = xalModEnvWithTpset(env, tpset);
-        const nhdr = [ntn, tv];
+        const nhdr = cons(ntn, tvs);
         return xalLetOk(
           (mr(xalModRwTraitBody(tail(tail(f)), curmod, env2, null)))(),
           cons(true, cons(head(f), cons(nhdr, mr)))
@@ -3531,13 +3614,22 @@ export function xalModRwImplMember(f: unknown, env: unknown, tpfx: unknown): unk
   }
 }
 
-/** Rewrites every member of an impl block in source order under the trait's own module prefix. */
+/**
+ * Rewrites every member of an impl block in source order under the trait's own module prefix; an associated
+ * type binding resolves its name in the type scope instead.
+ */
 export function xalModRwImplMembers(ms: unknown, env: unknown, tpfx: unknown, acc: unknown): unknown {
   if ((ms === null)) {
     return cons(true, reverse(acc));
   } else {
     return xalLetOk(
-      (mr(xalModRwImplMember(head(ms), env, tpfx)))(),
+      (mr(
+        (
+          al_truthy(xalModAssocEntryP(head(ms)))
+            ? xalModRwAssocBind(head(ms), env, al_at(env, 7n))
+            : xalModRwImplMember(head(ms), env, tpfx)
+        )
+      ))(),
       xalModRwImplMembers(tail(ms), env, tpfx, cons(mr, acc))
     );
   }
@@ -3548,40 +3640,55 @@ export function xalModTraitPrefix(tr: unknown): unknown {
   return head(xalModSplitPrefix(tr));
 }
 
-/** Rewrites an `(Ord T)` impl head: the trait name through import visibility, the type as a type expression. */
+/**
+ * Rewrites an `(Ord T ...)` impl head: the trait name through import visibility, every type (one per
+ * Wave-T15 trait parameter) as a type expression.
+ */
 export function xalModRwImplHead(hdr: unknown, env: unknown, tpset: unknown): unknown {
   if ((!(pairp(hdr) &&
     al_truthy(xalProperListP(hdr)) &&
-    (xalProperListLen(hdr) === 2n) &&
+    (xalProperListLen(hdr) >= 2n) &&
     symbolp(head(hdr)) &&
     (!(head(hdr) === null)) &&
     (!(al_eq(head(hdr), true)))))) {
-    return cons(null, "Trait error: malformed impl header, expected (TraitName ConcreteType)");
+    return cons(null, "Trait error: malformed impl header, expected (TraitName ConcreteType ...)");
   } else {
     return xalLetOk(
-      (tr(xalModRwSym(head(hdr), null, null, env)))(ty(xalModRwType(head(tail(hdr)), tpset, env))),
-      cons(true, [tr, ty])
+      (tr(xalModRwSym(head(hdr), null, null, env)))(tys(xalModRwTypeAll(tail(hdr), tpset, env, null))),
+      cons(true, cons(tr, tys))
     );
   }
 }
 
-/** Collects the type variables of a parameterized impl's `((a Ord) (b Ord))` constraint list. */
+/** Rewrites every type of a list as a type expression. */
+export function xalModRwTypeAll(ts: unknown, tpset: unknown, env: unknown, acc: unknown): unknown {
+  if ((ts === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    return xalLetOk(
+      (r(xalModRwType(head(ts), tpset, env)))(),
+      xalModRwTypeAll(tail(ts), tpset, env, cons(r, acc))
+    );
+  }
+}
+
+/** Collects the type variables of a parameterized impl's `((a Ord) b)` parameter list, bare or constrained. */
 export function xalModImplCstrTvs(cs: unknown, acc: unknown): unknown {
   if ((!pairp(cs))) {
     return acc;
   } else {
-    return xalModImplCstrTvs(tail(cs), (
-      (pairp(head(cs)) && symbolp(head(head(cs))))
-        ? mapPut(acc, stringDowncase(al_str(head(head(cs)))), true)
-        : acc
-    ));
+    return xalModImplCstrTvs(tail(cs), ((pairp(head(cs)) && symbolp(head(head(cs)))) ? mapPut(acc, stringDowncase(al_str(head(head(cs)))), true) : ((symbolp(head(cs)) && (!(head(cs) === null))) ? mapPut(acc, stringDowncase(al_str(head(cs))), true) : acc)));
   }
 }
 
-/** Resolves the trait names inside a parameterized impl's constraint list `((a Ord) (b Ord))`. */
+/** Resolves the trait names inside a parameterized impl's parameter list `((a Ord) b)`; a bare `b` is kept. */
 export function xalModRwImplCstrs(cs: unknown, env: unknown, acc: unknown): unknown {
   if ((cs === null)) {
     return cons(true, reverse(acc));
+  } else if ((!pairp(cs))) {
+    return cons(null, "Trait error: malformed impl constraint list");
+  } else if ((symbolp(head(cs)) && (!(head(cs) === null)) && (!(al_eq(head(cs), true))))) {
+    return xalModRwImplCstrs(tail(cs), env, cons(head(cs), acc));
   } else if ((!(pairp(head(cs)) && al_truthy(xalProperListP(head(cs))) && (xalProperListLen(head(cs)) >= 2n)))) {
     return cons(null, "Trait error: malformed impl constraint, expected (tyvar Trait ...)");
   } else {
@@ -3592,13 +3699,13 @@ export function xalModRwImplCstrs(cs: unknown, env: unknown, acc: unknown): unkn
   }
 }
 
-/** Flattens one `(impl ...)` block, plain or parameterized, qualifying its trait, type and member names. */
+/** Flattens one `(impl ...)` block, plain or parameterized, qualifying its trait, types and member names. */
 export function xalModRwImplForm(f: unknown, env: unknown): unknown {
   if ((!(al_truthy(xalProperListP(f)) && (xalProperListLen(f) >= 2n)))) {
     return cons(null, "Trait error: malformed impl block");
   } else {
     const a1 = head(tail(f));
-    if ((pairp(a1) && pairp(head(a1)))) {
+    if (al_truthy(xalT15PimplP(f))) {
       if ((!(al_truthy(xalProperListP(f)) && (xalProperListLen(f) >= 3n)))) {
         return cons(null, "Trait error: a parameterized impl needs a trait head after its constraints");
       } else {
@@ -3625,16 +3732,24 @@ export function xalModRwImplForm(f: unknown, env: unknown): unknown {
 }
 
 /**
- * Rewrites one `(tyvar Trait ...)` constraint of a module-scoped constrained generic, resolving every trait
- * name through import visibility; `!e` effect binders are carried through unchanged.
+ * Rewrites the type-parameter list of a module-scoped constrained generic, resolving every trait name through
+ * import visibility; `!e` effect binders are carried through unchanged. In a Wave-T15 `:where` header (`wm`) a
+ * bare type variable is allowed before `:where` and the constraint tail is rewritten by `xal-mod-rw-where-cons`.
  */
-export function xalModRwGenHdr(xs: unknown, env: unknown, acc: unknown): unknown {
+export function xalModRwGenHdr(xs: unknown, env: unknown, wm: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return cons(true, reverse(acc));
   } else if ((!pairp(xs))) {
     return cons(null, "Trait error: malformed constrained generic header");
+  } else if ((al_truthy(wm) && al_eq(head(xs), sym(":where")))) {
+    return xalLetOk(
+      (wr(xalModRwWhereCons(tail(xs), env, null)))(),
+      cons(true, xalModRevOnto(acc, cons(head(xs), wr)))
+    );
   } else if (al_truthy(xalSymBangP(head(xs)))) {
-    return xalModRwGenHdr(tail(xs), env, cons(head(xs), acc));
+    return xalModRwGenHdr(tail(xs), env, wm, cons(head(xs), acc));
+  } else if ((al_truthy(wm) && symbolp(head(xs)) && (!(head(xs) === null)))) {
+    return xalModRwGenHdr(tail(xs), env, wm, cons(head(xs), acc));
   } else if ((!(pairp(head(xs)) &&
     al_truthy(xalProperListP(head(xs))) &&
     (xalProperListLen(head(xs)) >= 2n) &&
@@ -3646,56 +3761,129 @@ export function xalModRwGenHdr(xs: unknown, env: unknown, acc: unknown): unknown
   } else {
     return xalLetOk(
       (br(xalModRwSuperMany(tail(head(xs)), env, null)))(),
-      xalModRwGenHdr(tail(xs), env, cons(cons(head(head(xs)), br), acc))
+      xalModRwGenHdr(tail(xs), env, wm, cons(cons(head(head(xs)), br), acc))
     );
   }
 }
 
-/** Collects the type variables bound by a constrained generic header so its parameter types resolve locally. */
-export function xalModGenTvs(xs: unknown, acc: unknown): unknown {
-  if ((!pairp(xs))) {
-    return acc;
+/** Prepends the reverse of `acc` onto `tail`. */
+export function xalModRevOnto(acc: unknown, tail_2: unknown): unknown {
+  if ((acc === null)) {
+    return tail_2;
   } else {
-    return xalModGenTvs(tail(xs), (
-      (pairp(head(xs)) && symbolp(head(head(xs))))
-        ? mapPut(acc, stringDowncase(al_str(head(head(xs)))), true)
-        : acc
-    ));
+    return xalModRevOnto(tail(acc), cons(head(acc), tail_2));
   }
 }
 
 /**
- * Flattens a module-scoped constrained generic `(def (f (a Ord)) ...)`: the function name is qualified and
- * every trait bound is resolved, so the trait pass sees an ordinary top-level generic over `m/ord`.
+ * Rewrites the constraints of a Wave-T15 `:where` tail exactly as the compiler's module pass does: each trait
+ * name resolves through import visibility, and every type argument and both sides of an `(= (m/Elem c) T)`
+ * equality are rewritten as types with the header's type variables (in `env`'s type-parameter set) kept.
+ */
+export function xalModRwWhereCons(cs: unknown, env: unknown, acc: unknown): unknown {
+  if ((cs === null)) {
+    return cons(true, reverse(acc));
+  } else if ((!pairp(cs))) {
+    return cons(null, "Trait error: malformed :where constraint list");
+  } else {
+    const c = head(cs);
+    if ((pairp(c) && al_truthy(xalProperListP(c)) && al_eq(head(c), sym("=")))) {
+      return xalLetOk(
+        (r(xalModRwTypeAll(tail(c), al_at(env, 7n), env, null)))(),
+        xalModRwWhereCons(tail(cs), env, cons(cons(head(c), r), acc))
+      );
+    } else if ((pairp(c) &&
+      al_truthy(xalProperListP(c)) &&
+      symbolp(head(c)) &&
+      (!(head(c) === null)) &&
+      (!(al_eq(head(c), true))))) {
+      return xalLetOk(
+        (tn(xalModRwSym(head(c), null, null, env)))(r(xalModRwTypeAll(tail(c), al_at(env, 7n), env, null))),
+        xalModRwWhereCons(tail(cs), env, cons(cons(tn, r), acc))
+      );
+    } else {
+      return xalModRwWhereCons(tail(cs), env, cons(c, acc));
+    }
+  }
+}
+
+/**
+ * Collects the type variables bound by a constrained generic header (bare or `(tyvar Trait ...)`, up to a
+ * `:where` tail) so its parameter types and constraints resolve locally.
+ */
+export function xalModGenTvs(xs: unknown, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return acc;
+  } else if (al_eq(head(xs), sym(":where"))) {
+    return acc;
+  } else if ((pairp(head(xs)) && symbolp(head(head(xs))))) {
+    return xalModGenTvs(tail(xs), mapPut(acc, stringDowncase(al_str(head(head(xs)))), true));
+  } else if ((symbolp(head(xs)) && (!(head(xs) === null)) && (!al_truthy(xalSymBangP(head(xs)))))) {
+    return xalModGenTvs(tail(xs), mapPut(acc, stringDowncase(al_str(head(xs))), true));
+  } else {
+    return xalModGenTvs(tail(xs), acc);
+  }
+}
+
+/**
+ * Flattens a module-scoped constrained generic `(def (f (a Ord)) ...)` or Wave-T15 `(def (f a b :where ...) ...)`:
+ * the function name is qualified and every trait bound and constraint is resolved, so the trait passes see an
+ * ordinary top-level generic over `m/ord`.
  */
 export function xalModRwGenericDef(f: unknown, env: unknown): unknown {
   const curmod = al_at(env, 0n);
   const hdr = head(tail(f));
   const fnm = head(hdr);
+  const wm = xalModWhereDefP(f);
+  const env2 = xalModEnvWithTpset(env, xalModGenTvs(tail(hdr), new Map()));
   return xalLetOk(
     (_n(xalModCheckNoSlashSym(fnm, "constrained generic")))(
       nf(xalModCheckTraitName(fnm, curmod, env, "constrained generic")),
-      cr(xalModRwGenHdr(tail(hdr), env, null))
+      cr(xalModRwGenHdr(tail(hdr), env2, wm, null))
     ),
-    (() => {
-      const env2 = xalModEnvWithTpset(env, xalModGenTvs(tail(hdr), new Map()));
-      return xalLetOk(
-        (pr(xalModRwParams(nth(2n, f), null, env2)))(),
-        (() => {
-          const lex0 = tail(pr);
-          const sig = xalModSplitDefunSig(tail(tail(tail(f))));
-          const hasret = al_at(sig, 0n);
-          return xalLetOk(
-            (rr((al_truthy(hasret) ? xalModRwRetSig(al_at(sig, 1n), lex0, env2) : cons(true, null))))(br(xalModRwContractsBody(al_at(sig, 4n), lex0, env2, null))),
-            (() => {
-              const withcap = (al_truthy(al_at(sig, 2n)) ? cons(al_at(sig, 3n), br) : br);
-              const nrest = (al_truthy(hasret) ? cons(sym("->"), cons(rr, withcap)) : withcap);
-              return cons(true, cons(head(f), cons(cons(nf, cr), cons(head(pr), nrest))));
-            })()
-          );
-        })()
-      );
-    })()
+    xalLetOk(
+      (pr(xalModRwParams(nth(2n, f), null, env2)))(),
+      (() => {
+        const lex0 = tail(pr);
+        const sig = xalModSplitDefunSig(tail(tail(tail(f))));
+        const hasret = al_at(sig, 0n);
+        return xalLetOk(
+          (rr((al_truthy(hasret) ? xalModRwRetSig(al_at(sig, 1n), lex0, env2) : cons(true, null))))(br(xalModRwContractsBody(al_at(sig, 4n), lex0, env2, null))),
+          (() => {
+            const withcap = (al_truthy(al_at(sig, 2n)) ? cons(al_at(sig, 3n), br) : br);
+            const nrest = (al_truthy(hasret) ? cons(sym("->"), cons(rr, withcap)) : withcap);
+            return cons(true, cons(head(f), cons(cons(nf, cr), cons(head(pr), nrest))));
+          })()
+        );
+      })()
+    )
+  );
+}
+
+/** True for a `def` whose generic header carries a Wave-T15 `:where` constraint tail. */
+export function xalModWhereDefP(f: unknown): unknown {
+  return (
+    al_truthy(xalProperListP(f))
+      ? (
+        pairp(tail(f))
+          ? (
+            pairp(head(tail(f)))
+              ? (
+                al_truthy(xalProperListP(head(tail(f))))
+                  ? (
+                    symbolp(head(head(tail(f)))) &&
+                    (
+                      al_bool((!(head(head(tail(f))) === null))) &&
+                      al_bool((!(member(sym(":where"), tail(head(tail(f)))) === null)))
+                    )
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
   );
 }
 
@@ -3740,7 +3928,7 @@ export function xalModRwTopList(forms: unknown, env: unknown, stk: unknown, acc:
       const hn = stringDowncase(al_str(head(f)));
       if (al_equal(hn, "module")) {
         const mname = stringDowncase(al_str(head(tail(f))));
-        const mrec = (al_at(env, 6n)).get(mname);
+        const mrec = ((al_at(env, 6n)).get(mname) ?? null);
         const menv = [
           mname,
           al_at(mrec, 1n),
@@ -3797,7 +3985,7 @@ export function xalModRwTopList(forms: unknown, env: unknown, stk: unknown, acc:
         al_equal(hn, "def-") ||
         al_equal(hn, "defun") ||
         al_equal(hn, "defun-local"))) {
-        if (al_truthy(xalModConstrainedDefP(f))) {
+        if ((al_truthy(xalModWhereDefP(f)) || al_truthy(xalModConstrainedDefP(f)))) {
           return xalLetOk((gr(xalModRwGenericDef(f, env)))(), xalModRwTopList(tail(forms), env, stk, cons(gr, acc)));
         } else {
           return xalLetOk((dr(xalModRwDefForm(f, env)))(), xalModRwTopList(tail(forms), env, stk, cons(dr, acc)));

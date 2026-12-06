@@ -247,7 +247,7 @@ function xaBeA64PeepFoldSelectEx(br: unknown, r1: unknown, tgt: unknown, refM: u
       return cons([sel0], tail(r1));
     }
   } else if ((al_truthy(xaBeA64PeepLocalLblP(tgt)) &&
-    al_equal(refM.get(tgt), 1n) &&
+    al_equal((refM.get(tgt) ?? null), 1n) &&
     (!backM.has(tgt)) &&
     pairp(tail(r1)) &&
     al_eq(head(head(tail(r1))), sym("b")) &&
@@ -740,7 +740,7 @@ function xaBeA64PeepFoldRangeCm(r: unknown, lo: unknown, r1: unknown, refM: unkn
       al_eq(head(nth(1n, r1)), sym("b")) &&
       al_eq(head(nth(2n, r1)), sym("lbl")) &&
       al_equal(nth(1n, nth(2n, r1)), nth(2n, b1)) &&
-      al_equal(refM.get(nth(2n, b1)), 1n)) ? cons(nth(1n, nth(1n, r1)), tail(tail(tail(r1)))) : null));
+      al_equal((refM.get(nth(2n, b1)) ?? null), 1n)) ? cons(nth(1n, nth(1n, r1)), tail(tail(tail(r1)))) : null));
     if (((s1 === null) || (!(pairp(tail(s1)) && pairp(tail(tail(s1))))))) {
       return null;
     } else {
@@ -835,7 +835,7 @@ export function xaBeA64PeepRecordEdge(tgt: unknown, copyM: unknown, andM: unknow
     if ((!edgeM.has(tgt))) {
       return mapPut(edgeM, tgt, [cm0, am0, sm0, em0, kc0, kt0, cs0, mvclrP]);
     } else {
-      const prev = edgeM.get(tgt);
+      const prev = (edgeM.get(tgt) ?? null);
       return mapPut(edgeM, tgt, [
         xaBeA64PeepAlIsect(nth(0n, prev), cm0, null),
         xaBeA64PeepAlIsect(nth(1n, prev), am0, null),
@@ -953,7 +953,7 @@ export function xaBeA64PeepRunR6(xs: unknown, cfg: unknown, safeSlotMin: unknown
         if ((al_truthy(xaBeA64PeepLocalLblP(lbl)) && (!refM.has(lbl)))) {
           return xaBeA64PeepRunR6(r1, cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, qslotM, extM, kt, cmpSig, mvclrP, edgeM, acc1);
         } else if ((al_truthy(xaBeA64PeepLocalLblP(lbl)) && (!backM.has(lbl)) && edgeM.has(lbl))) {
-          const ec = edgeM.get(lbl);
+          const ec = (edgeM.get(lbl) ?? null);
           const cmIn = (al_truthy(fallP) ? xaBeA64PeepAlIsect(copyM, nth(0n, ec), null) : nth(0n, ec));
           const amIn = (al_truthy(fallP) ? xaBeA64PeepAlIsect(andM, nth(1n, ec), null) : nth(1n, ec));
           const smIn = (al_truthy(fallP) ? xaBeA64PeepAlIsect(slotM, nth(2n, ec), null) : nth(2n, ec));
@@ -2727,7 +2727,7 @@ export function xaBeA64PeepBlUse(lbl: unknown, blUse: unknown, trapLive: unknown
   if (al_truthy(xaBeA64PeepNoreturnTrapP(lbl))) {
     return trapLive;
   } else if (((!(callUseM === null)) && callUseM.has(lbl))) {
-    return ((blUse & 536346624n) | callUseM.get(lbl));
+    return ((blUse & 536346624n) | (callUseM.get(lbl) ?? null));
   } else if (al_equal(lbl, "rt_tail_guard_chk")) {
     return (trapLive | 2048n);
   } else {

@@ -1,6 +1,9 @@
 // [Alien pure view (ts) | 100 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -193,7 +196,7 @@ function xalT12ForwardPass(forms: unknown, acc: ReadonlyMap<unknown, unknown>): 
       (!(nth(2n, f) === null)) &&
       acc.has(nth(2n, f)) &&
       (!acc.has(head(tail(f)))))) {
-      return xalT12ForwardPass(tail(forms), mapPut(acc, head(tail(f)), acc.get(nth(2n, f))));
+      return xalT12ForwardPass(tail(forms), mapPut(acc, head(tail(f)), (acc.get(nth(2n, f)) ?? null)));
     } else {
       return xalT12ForwardPass(tail(forms), acc);
     }
@@ -210,14 +213,14 @@ function xalT12ValidateAliases(ks: unknown, amap: ReadonlyMap<unknown, unknown>,
     return null;
   } else {
     const k = head(ks);
-    const ent = amap.get(k);
+    const ent = (amap.get(k) ?? null);
     const r = (
       al_eq(head(ent), sym("refine"))
         ? xalT12ResolveRefine(tail(ent), amap, tmap, mapPut(new Map(), k, true), 32n)
         : cons(true, null)
     );
-    if ((head(r) === null)) {
-      return tail(r);
+    if ((r[0] === null)) {
+      return r[1];
     } else {
       return xalT12ValidateAliases(tail(ks), amap, tmap);
     }
@@ -240,14 +243,14 @@ function xalT12ResolveRefine(ty: unknown, amap: ReadonlyMap<unknown, unknown>, t
     const own = tail(tail(ty));
     if (active.has(base)) {
       return xalT12Err(("Type error: cyclic refinement type alias involving " + al_str(base)));
-    } else if ((amap.has(base) && al_eq(head(amap.get(base)), sym("refine")))) {
-      const inner = xalT12ResolveRefine(tail(amap.get(base)), amap, tmap, mapPut(active, base, true), al_wrap((depth - 1n)));
-      if ((head(inner) === null)) {
+    } else if ((amap.has(base) && al_eq(head((amap.get(base) ?? null)), sym("refine")))) {
+      const inner = xalT12ResolveRefine(tail((amap.get(base) ?? null)), amap, tmap, mapPut(active, base, true), al_wrap((depth - 1n)));
+      if ((inner[0] === null)) {
         return inner;
       } else {
-        const ib = head(tail(inner));
-        const ipreds = tail(tail(inner));
-        const ibinder = head(tail(tail(amap.get(base))));
+        const ib = head(inner[1]);
+        const ipreds = tail(inner[1]);
+        const ibinder = head(tail(tail((amap.get(base) ?? null))));
         const lifted = xalT12SubstList(ipreds, ibinder, binder, null);
         return cons(true, cons(ib, xalAppendFast(lifted, own)));
       }
@@ -266,7 +269,7 @@ function xalT12ResolveRefine(ty: unknown, amap: ReadonlyMap<unknown, unknown>, t
 // local
 function xalT12LookupAlias(ty: unknown, amap: ReadonlyMap<unknown, unknown>, tmap: unknown): [unknown, unknown] | null {
   if ((symbolp(ty) && (!(ty === null)) && amap.has(ty))) {
-    return amap.get(ty);
+    return (amap.get(ty) ?? null);
   } else {
     return null;
   }
@@ -306,13 +309,13 @@ function xalT12RwType(ty: unknown, subject: unknown, amap: ReadonlyMap<unknown, 
     return xalT12SymSubject(tail(al), subject);
   } else if ((!(al === null))) {
     const r = xalT12ResolveRefine(tail(al), amap, tmap, mapPut(new Map(), ty, true), 32n);
-    if ((head(r) === null)) {
-      return [null, tail(r)];
+    if ((r[0] === null)) {
+      return [null, r[1]];
     } else {
       return [
         sym("ok"),
-        head(tail(r)),
-        xalT12Conj(xalT12SubstList(tail(tail(r)), head(tail(tail(al))), subject, null))
+        head(r[1]),
+        xalT12Conj(xalT12SubstList(tail(r[1]), head(tail(tail(al))), subject, null))
       ];
     }
   } else if ((pairp(ty) &&
@@ -325,17 +328,17 @@ function xalT12RwType(ty: unknown, subject: unknown, amap: ReadonlyMap<unknown, 
     const inner = head(tail(ty));
     const ial = xalT12LookupAlias(inner, amap, tmap);
     const r = xalT12ResolveRefine(tail(ial), amap, tmap, mapPut(new Map(), inner, true), 32n);
-    if ((head(r) === null)) {
-      return [null, tail(r)];
+    if ((r[0] === null)) {
+      return [null, r[1]];
     } else {
       return [
         sym("ok"),
-        [sym("?"), head(tail(r))],
+        [sym("?"), head(r[1])],
         [
           sym("if"),
           [sym("null"), subject],
           true,
-          xalT12Conj(xalT12SubstList(tail(tail(r)), head(tail(tail(ial))), subject, null))
+          xalT12Conj(xalT12SubstList(tail(r[1]), head(tail(tail(ial))), subject, null))
         ]
       ];
     }
@@ -374,7 +377,7 @@ export function xalT12StructInvariant(ty: unknown, subject: unknown, srefs: Read
   if ((!(symbolp(ty) && (!(ty === null)) && srefs.has(ty)))) {
     return null;
   } else {
-    return xalT12Conj(xalT12FieldFacts(srefs.get(ty), subject, null));
+    return xalT12Conj(xalT12FieldFacts((srefs.get(ty) ?? null), subject, null));
   }
 }
 
@@ -421,10 +424,10 @@ function xalT12RwFieldType(ty: unknown, amap: ReadonlyMap<unknown, unknown>, tma
     ];
   } else if ((!(al === null))) {
     const r = xalT12ResolveRefine(tail(al), amap, tmap, mapPut(new Map(), ty, true), 32n);
-    if ((head(r) === null)) {
-      return [null, tail(r)];
+    if ((r[0] === null)) {
+      return [null, r[1]];
     } else {
-      return [sym("ok"), head(tail(r)), head(tail(tail(al))), tail(tail(r))];
+      return [sym("ok"), head(r[1]), head(tail(tail(al))), tail(r[1])];
     }
   } else if ((pairp(ty) &&
     al_truthy(xalProperListP(ty)) &&
@@ -436,14 +439,14 @@ function xalT12RwFieldType(ty: unknown, amap: ReadonlyMap<unknown, unknown>, tma
     const inner = head(tail(ty));
     const ial = xalT12LookupAlias(inner, amap, tmap);
     const r = xalT12ResolveRefine(tail(ial), amap, tmap, mapPut(new Map(), inner, true), 32n);
-    if ((head(r) === null)) {
-      return [null, tail(r)];
+    if ((r[0] === null)) {
+      return [null, r[1]];
     } else {
       return [
         sym("ok"),
-        [sym("?"), head(tail(r))],
+        [sym("?"), head(r[1])],
         head(tail(tail(ial))),
-        [[sym("if"), [sym("null"), head(tail(tail(ial)))], true, xalT12Conj(tail(tail(r)))]]
+        [[sym("if"), [sym("null"), head(tail(tail(ial)))], true, xalT12Conj(tail(r[1]))]]
       ];
     }
   } else if ((!(xalT12SymsetKind(ty) === null))) {
@@ -459,10 +462,10 @@ function xalT12RwFieldType(ty: unknown, amap: ReadonlyMap<unknown, unknown>, tma
     return [null, xalT12RefineOpenError(ty)];
   } else if (al_truthy(xalT12RefineFormP(ty, tmap))) {
     const r = xalT12ResolveRefine(ty, amap, tmap, new Map(), 32n);
-    if ((head(r) === null)) {
-      return [null, tail(r)];
+    if ((r[0] === null)) {
+      return [null, r[1]];
     } else {
-      return [sym("ok"), head(tail(r)), head(tail(ty)), tail(tail(r))];
+      return [sym("ok"), head(r[1]), head(tail(ty)), tail(r[1])];
     }
   } else if (al_truthy(xalT12RefineZeroPredP(ty, tmap))) {
     return [null, ("Type error: refined field declares a binder but no predicate: " + formatSexp(ty))];
@@ -519,10 +522,10 @@ function xalT12RwStruct(f: unknown, amap: ReadonlyMap<unknown, unknown>, tmap: u
     const r = xalT12RwFields(fields, 0n, ((fn) => {
       return xalStructOpSymGet(sn, fn);
     }), xalT12AmapMinusTparams(amap, al_at(hdr, 1n)), tmap, null, null, null, null);
-    if ((head(r) === null)) {
+    if ((r[0] === null)) {
       return r;
     } else {
-      const info = tail(r);
+      const info = r[1];
       const nfs = al_at(info, 0n);
       const ents = al_at(info, 1n);
       const cents = al_at(info, 2n);
@@ -589,10 +592,10 @@ function xalT12RwVariant(v: unknown, amap: ReadonlyMap<unknown, unknown>, tmap: 
     const r = xalT12RwFields(tail(v), 0n, ((fn) => {
       return xalSymPerm((al_str(vn) + "-" + al_str(fn)));
     }), amap, tmap, true, null, null, null);
-    if ((head(r) === null)) {
+    if ((r[0] === null)) {
       return r;
     } else {
-      const info = tail(r);
+      const info = r[1];
       const cents = al_at(info, 2n);
       const nv = ((cents === null) ? v : cons(vn, al_at(info, 0n)));
       return cons(true, cons(cons(nv, acc), ((cents === null) ? crefs : mapPut(crefs, vn, cents))));
@@ -607,10 +610,10 @@ function xalT12RwVariants(vs: unknown, amap: ReadonlyMap<unknown, unknown>, tmap
     return cons(true, cons(reverse(acc), crefs));
   } else {
     const r = xalT12RwVariant(head(vs), amap, tmap, crefs, acc);
-    if ((head(r) === null)) {
+    if ((r[0] === null)) {
       return r;
     } else {
-      return xalT12RwVariants(tail(vs), amap, tmap, tail(tail(r)), head(tail(r)));
+      return xalT12RwVariants(tail(vs), amap, tmap, tail(r[1]), head(r[1]));
     }
   }
 }
@@ -623,12 +626,12 @@ function xalT12RwVariants(vs: unknown, amap: ReadonlyMap<unknown, unknown>, tmap
 function xalT12RwData(f: unknown, amap: ReadonlyMap<unknown, unknown>, tmap: unknown, crefs: ReadonlyMap<unknown, unknown>): [boolean, unknown] {
   const hdr = (pairp(tail(f)) ? xalParseTypeHeader(head(tail(f))) : null);
   const r = xalT12RwVariants(tail(tail(f)), xalT12AmapMinusTparams(amap, ((hdr === null) ? null : al_at(hdr, 1n))), tmap, crefs, null);
-  if ((head(r) === null)) {
+  if ((r[0] === null)) {
     return r;
-  } else if (al_equal(tail(tail(r)), crefs)) {
+  } else if (al_equal(tail(r[1]), crefs)) {
     return cons(true, cons(f, crefs));
   } else {
-    return cons(true, cons(cons(head(f), cons(head(tail(f)), head(tail(r)))), tail(tail(r))));
+    return cons(true, cons(cons(head(f), cons(head(tail(f)), head(r[1]))), tail(r[1])));
   }
 }
 
@@ -1037,11 +1040,11 @@ function xalT12CollectCtorEns(nodes: readonly unknown[], crefs: ReadonlyMap<unkn
     if ((!(pairp(e) && al_truthy(xalProperListP(e)) && symbolp(head(e)) && crefs.has(head(e))))) {
       return xalT12CollectCtorEns(tail(nodes), crefs, pset, acc);
     } else {
-      const r = xalT12CtorObls(crefs.get(head(e)), tail(e), pset, al_str(head(e)), null);
-      if ((head(r) === null)) {
+      const r = xalT12CtorObls((crefs.get(head(e)) ?? null), tail(e), pset, al_str(head(e)), null);
+      if ((r[0] === null)) {
         return r;
       } else {
-        return xalT12CollectCtorEns(tail(nodes), crefs, pset, xalRevAppend(reverse(tail(r)), acc));
+        return xalT12CollectCtorEns(tail(nodes), crefs, pset, xalRevAppend(reverse(r[1]), acc));
       }
     }
   }
@@ -1067,10 +1070,10 @@ function xalT12CheckVecSet(nodes: readonly unknown[], tyof: ReadonlyMap<unknown,
         al_eq(head(e), sym("put"))) &&
       symbolp(head(tail(e))) &&
       tyof.has(head(tail(e))) &&
-      decls.has(tyof.get(head(tail(e))))))) {
+      decls.has((tyof.get(head(tail(e))) ?? null))))) {
       return xalT12CheckVecSet(tail(nodes), tyof, decls);
     } else {
-      return ("Lean verify error: " + al_str(head(e)) + " on a value of declared type " + al_str(tyof.get(head(tail(e)))) + " is rejected: a raw positional write could violate a field invariant");
+      return ("Lean verify error: " + al_str(head(e)) + " on a value of declared type " + al_str((tyof.get(head(tail(e))) ?? null)) + " is rejected: a raw positional write could violate a field invariant");
     }
   }
 }
@@ -1104,14 +1107,14 @@ function xalT12CaseKeys(ks: unknown, members: unknown, closed: boolean, seen: Re
     return cons(true, seen);
   } else {
     const r = xalT12CaseKey(head(ks), members, closed);
-    if ((head(r) === null)) {
+    if ((r[0] === null)) {
       return r;
-    } else if ((tail(r) === null)) {
+    } else if ((r[1] === null)) {
       return xalT12CaseKeys(tail(ks), members, closed, seen);
-    } else if (seen.has(tail(r))) {
-      return xalT12Err(("Lean verify error: duplicate case key " + tail(r) + " in a case over a symbol scrutinee"));
+    } else if (seen.has(r[1])) {
+      return xalT12Err(("Lean verify error: duplicate case key " + r[1] + " in a case over a symbol scrutinee"));
     } else {
-      return xalT12CaseKeys(tail(ks), members, closed, mapPut(seen, tail(r), true));
+      return xalT12CaseKeys(tail(ks), members, closed, mapPut(seen, r[1], true));
     }
   }
 }
@@ -1134,10 +1137,10 @@ function xalT12CaseArms(cls: unknown, members: unknown, closed: boolean, seen: R
         return xalT12CaseArms(tail(cls), members, closed, seen, true);
       } else {
         const r = xalT12CaseKeys(((pairp(keys) && al_truthy(xalProperListP(keys))) ? keys : [keys]), members, closed, seen);
-        if ((head(r) === null)) {
+        if ((r[0] === null)) {
           return r;
         } else {
-          return xalT12CaseArms(tail(cls), members, closed, tail(r), catchAll);
+          return xalT12CaseArms(tail(cls), members, closed, r[1], catchAll);
         }
       }
     }
@@ -1166,14 +1169,14 @@ function xalT12CheckOneCase(e: unknown, members: unknown, closed: boolean, inf: 
   const hasdef = xalT12CaseHasDefaultP(tail(tail(e)));
   const strictKeys = (al_truthy(closed) ? al_bool((!(al_truthy(hasdef) && al_truthy(inf)))) : null);
   const r = xalT12CaseArms(tail(tail(e)), members, strictKeys, new Map(), null);
-  if ((head(r) === null)) {
-    return tail(r);
-  } else if (al_truthy(tail(tail(r)))) {
+  if ((r[0] === null)) {
+    return r[1];
+  } else if (al_truthy(tail(r[1]))) {
     return null;
   } else if ((!al_truthy(closed))) {
     return ("Lean verify error: case on the plain sym scrutinee " + formatSexp(head(tail(e))) + " needs a t/else arm; a bare sym is not a closed union");
   } else {
-    const miss = xalT12FirstUncovered(members, head(tail(r)));
+    const miss = xalT12FirstUncovered(members, head(r[1]));
     if ((miss === null)) {
       return null;
     } else {
@@ -1219,7 +1222,7 @@ function xalT12NarrowSymof(condE: unknown, pol: boolean, symof: ReadonlyMap<unkn
       if (((v === null) || (nm === null) || (!symof.has(v)))) {
         return symof;
       } else {
-        const ent = symof.get(v);
+        const ent = (symof.get(v) ?? null);
         if ((al_at(ent, 0n) === null)) {
           if (al_truthy(pol)) {
             return mapPut(symof, v, [true, [nm], true]);
@@ -1383,7 +1386,7 @@ function xalT12CheckCasesExpr(e: unknown, symof: ReadonlyMap<unknown, unknown>):
         const m2 = (
           (symbolp(head(tail(e))) && symof.has(head(tail(e))))
             ? (() => {
-              const ent = symof.get(head(tail(e)));
+              const ent = (symof.get(head(tail(e))) ?? null);
               return xalT12CheckOneCase(e, al_at(ent, 1n), al_at(ent, 0n), al_at(ent, 2n));
             })()
             : null
@@ -1416,7 +1419,7 @@ function xalT12ArgLenDesc(a: unknown, tyof: ReadonlyMap<unknown, unknown>, tpara
   if ((!(symbolp(a) && tyof.has(a)))) {
     return null;
   } else {
-    const ty = tyof.get(a);
+    const ty = (tyof.get(a) ?? null);
     const parts = xalT12VecTypeParts(ty);
     if ((parts === null)) {
       return null;
@@ -1497,7 +1500,7 @@ function xalT12CheckCalls(nodes: readonly unknown[], lvsigs: ReadonlyMap<unknown
     if ((!(pairp(e) && al_truthy(xalProperListP(e)) && symbolp(head(e)) && lvsigs.has(head(e))))) {
       return xalT12CheckCalls(tail(nodes), lvsigs, tyof, tparams);
     } else {
-      const sig = lvsigs.get(head(e));
+      const sig = (lvsigs.get(head(e)) ?? null);
       const msg = xalT12CheckCallLvs(head(sig), tail(sig), tail(e), head(e), tyof, tparams);
       if ((msg === null)) {
         return xalT12CheckCalls(tail(nodes), lvsigs, tyof, tparams);
@@ -1640,16 +1643,16 @@ function xalT12RwDefunIn(f: unknown, hr: unknown, praw: unknown, tparams: unknow
   const lvr = xalT12LenvarLoop(tparams, names, types, (al_truthy(hasret) ? rawret : null), tparams, null, null);
   const pr = xalT12RwParams(praw, amap, tmap, srefs, null, null);
   const rr = xalT12RwRet((al_truthy(hasret) ? rawret : null), amap, tmap, srefs);
-  if ((head(lvr) === null)) {
+  if ((lvr[0] === null)) {
     return lvr;
-  } else if ((head(pr) === null)) {
+  } else if ((pr[0] === null)) {
     return pr;
   } else if ((al_at(rr, 0n) === null)) {
     return xalT12Err(al_at(rr, 1n));
   } else {
     const scope = xalT12ScopeInfo(bforms);
-    const counts = head(scope);
-    const als = tail(scope);
+    const counts = scope[0];
+    const als = scope[1];
     const pset = xalT12DropShadowed(mapKeys(counts), xalT12SymsLoop([names], new Map()), counts);
     const nodes = xalT12BodyNodes(bforms);
     const tyof = xalT12ScopeEnv(xalT12TypeEnv(names, types, new Map()), counts, als, 4n);
@@ -1659,14 +1662,14 @@ function xalT12RwDefunIn(f: unknown, hr: unknown, praw: unknown, tparams: unknow
     const ctor = ((audit === null) ? xalT12CollectCtorEns(nodes, crefs, pset, null) : cons(true, null));
     if ((!(audit === null))) {
       return xalT12Err(audit);
-    } else if ((head(ctor) === null)) {
+    } else if ((ctor[0] === null)) {
       return ctor;
     } else {
       const pureP = xalT12PureP(hascap, rawcap);
-      const reqs = (al_truthy(pureP) ? xalAppendFast(tail(tail(pr)), head(tail(lvr))) : null);
+      const reqs = (al_truthy(pureP) ? xalAppendFast(tail(pr[1]), head(lvr[1])) : null);
       const ens = xalAppendFast(
         ((al_at(rr, 2n) === null) ? null : [al_at(rr, 2n)]),
-        xalAppendFast(tail(tail(lvr)), tail(ctor))
+        xalAppendFast(tail(lvr[1]), ctor[1])
       );
       const cforms = xalAppendFast(
         xalT12ContractForms(sym("requires"), reqs, null),
@@ -1675,7 +1678,7 @@ function xalT12RwDefunIn(f: unknown, hr: unknown, praw: unknown, tparams: unknow
       const tail_2 = xalAppendFast(cforms, bforms);
       const withcap = (al_truthy(hascap) ? cons(rawcap, tail_2) : tail_2);
       const nrest = (al_truthy(hasret) ? cons(sym("->"), cons(al_at(rr, 1n), withcap)) : withcap);
-      return cons(true, cons(head(f), cons(head(tail(f)), cons(head(tail(pr)), nrest))));
+      return cons(true, cons(head(f), cons(head(tail(f)), cons(head(pr[1]), nrest))));
     }
   }
 }
@@ -1762,7 +1765,7 @@ function xalT12CollectLvsigs(forms: unknown, acc: ReadonlyMap<unknown, unknown>)
       } else {
         const hr = tail(hres);
         const sd = xalT12SigDescs(al_at(tail(pinfo), 1n), al_at(hr, 1n), null, null);
-        return xalT12CollectLvsigs(tail(forms), ((head(sd) === null) ? acc : mapPut(acc, al_at(hr, 0n), sd)));
+        return xalT12CollectLvsigs(tail(forms), ((sd[0] === null) ? acc : mapPut(acc, al_at(hr, 0n), sd)));
       }
     }
   }
@@ -1781,17 +1784,17 @@ function xalT12PassDecls(forms: unknown, amap: ReadonlyMap<unknown, unknown>, tm
     const hn = xalT12HeadName(f);
     if (((al_equal(hn, "struct") || al_equal(hn, "defstruct")) && (xalProperListLen(f) >= 2n))) {
       const r = xalT12RwStruct(f, amap, tmap, srefs, crefs);
-      if ((head(r) === null)) {
+      if ((r[0] === null)) {
         return r;
       } else {
-        return xalT12PassDecls(tail(forms), amap, tmap, cons(al_at(tail(r), 0n), acc), al_at(tail(r), 1n), al_at(tail(r), 2n));
+        return xalT12PassDecls(tail(forms), amap, tmap, cons(al_at(r[1], 0n), acc), al_at(r[1], 1n), al_at(r[1], 2n));
       }
     } else if ((al_equal(hn, "data") && (xalProperListLen(f) >= 2n))) {
       const r = xalT12RwData(f, amap, tmap, crefs);
-      if ((head(r) === null)) {
+      if ((r[0] === null)) {
         return r;
       } else {
-        return xalT12PassDecls(tail(forms), amap, tmap, cons(head(tail(r)), acc), srefs, tail(tail(r)));
+        return xalT12PassDecls(tail(forms), amap, tmap, cons(head(r[1]), acc), srefs, tail(r[1]));
       }
     } else {
       return xalT12PassDecls(tail(forms), amap, tmap, cons(f, acc), srefs, crefs);
@@ -1813,7 +1816,7 @@ function xalT12PassDefuns(forms: unknown, amap: ReadonlyMap<unknown, unknown>, t
       (xalProperListLen(f) === 3n) &&
       symbolp(head(tail(f))) &&
       amap.has(head(tail(f))) &&
-      al_eq(head(amap.get(head(tail(f)))), sym("refine")))) {
+      al_eq(head((amap.get(head(tail(f))) ?? null)), sym("refine")))) {
       const r = xalT12RwFieldType(head(tail(f)), amap, tmap);
       if ((al_at(r, 0n) === null)) {
         return xalT12Err(al_at(r, 1n));
@@ -1822,10 +1825,10 @@ function xalT12PassDefuns(forms: unknown, amap: ReadonlyMap<unknown, unknown>, t
       }
     } else if (al_truthy(xalT12DefunFormP(f))) {
       const r = xalT12RwDefun(f, amap, tmap, srefs, crefs, decls, lvsigs);
-      if ((head(r) === null)) {
+      if ((r[0] === null)) {
         return r;
       } else {
-        return xalT12PassDefuns(tail(forms), amap, tmap, srefs, crefs, decls, lvsigs, cons(tail(r), acc));
+        return xalT12PassDefuns(tail(forms), amap, tmap, srefs, crefs, decls, lvsigs, cons(r[1], acc));
       }
     } else {
       return xalT12PassDefuns(tail(forms), amap, tmap, srefs, crefs, decls, lvsigs, cons(f, acc));
@@ -1960,7 +1963,7 @@ function xalT12ScopeLoop(stk: readonly unknown[], counts: ReadonlyMap<unknown, b
       (al_eq(head(e), sym("let")) || al_eq(head(e), sym("let*")) || al_eq(head(e), sym("par-let"))) &&
       al_truthy(xalProperListP(head(tail(e)))))) {
       const r = xalT12LetBinders(head(tail(e)), counts, als);
-      return xalT12ScopeLoop(xalRevAppend(tail(e), rem), head(r), tail(r));
+      return xalT12ScopeLoop(xalRevAppend(tail(e), rem), r[0], r[1]);
     } else if ((symbolp(head(e)) &&
       (xalProperListLen(e) >= 2n) &&
       (al_eq(head(e), sym("bind")) || al_eq(head(e), sym("mv-let")) || al_eq(head(e), sym("lambda"))))) {
@@ -2013,8 +2016,12 @@ function xalT12AddAliases(ks: unknown, env: ReadonlyMap<unknown, unknown>, als: 
     return env;
   } else {
     const k = head(ks);
-    const src = als.get(k);
-    return xalT12AddAliases(tail(ks), (((al_map_get_or(counts, k, 0n) === 1n) && env.has(src)) ? mapPut(env, k, env.get(src)) : env), als, counts);
+    const src = (als.get(k) ?? null);
+    return xalT12AddAliases(tail(ks), (
+      ((al_map_get_or(counts, k, 0n) === 1n) && env.has(src))
+        ? mapPut(env, k, (env.get(src) ?? null))
+        : env
+    ), als, counts);
   }
 }
 
@@ -2148,14 +2155,14 @@ function xalT12CheckBinders(forms: unknown, tmap: unknown, blocked: ReadonlyMap<
 export function xalT12CtorRefNames(forms: unknown): ReadonlyMap<unknown, boolean> {
   const tmap = xalT12AddAliasNames(forms, xalCollectTypeNamesLoop(forms, new Map()));
   const ar = xalT12CollectAliases(forms, tmap, new Map());
-  if ((head(ar) === null)) {
+  if ((ar[0] === null)) {
     return new Map();
   } else {
-    const d1 = xalT12PassDecls(forms, xalT12ForwardAliases(forms, tail(ar), 8n), tmap, null, new Map(), new Map());
-    if ((head(d1) === null)) {
+    const d1 = xalT12PassDecls(forms, xalT12ForwardAliases(forms, ar[1], 8n), tmap, null, new Map(), new Map());
+    if ((d1[0] === null)) {
       return new Map();
     } else {
-      return xalT12KeysSet(mapKeys(al_at(tail(d1), 2n)), new Map());
+      return xalT12KeysSet(mapKeys(al_at(d1[1], 2n)), new Map());
     }
   }
 }

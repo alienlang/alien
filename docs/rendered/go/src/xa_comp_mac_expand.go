@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -112,7 +112,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -728,6 +752,21 @@ func xaMacTopCountNew(acc any, prev any, cnt any, lim any) any {
 	}
 }
 
+// Scopes `stbl` with `__fn_tparams` when a `__xa_mod_top` form wraps a generic `def`/`defun`, so `let` binder
+// validation inside module-scoped generics sees the function's type parameters.
+func xaMacModTopStbl(inner any, stbl any) any {
+	if (pairp(inner) &&
+		symbolp(alHead(inner)) &&
+		pairp(alTail(inner)) &&
+		pairp(nth(1, inner)) &&
+		alTruthy(xaStrIn(stringDowncase(alStr(alHead(inner))), "def", "def-", "defun", "defun-local"))) {
+		hi := xaParseFnHdr(nth(1, inner), "Function error")
+		return xaAvlPut("__fn_tparams", xaStrListToAvl(nth(2, hi), nil), stbl)
+	} else {
+		return stbl
+	}
+}
+
 // Check the size of newly emitted forms before expanding the next top-level form.
 func xaMacTopNext(forms any, stbl any, gid any, acc any, prev any, lim any, cnt any) any {
 	n := func() any { if (lim == nil) { return cnt }; return xaMacTopCountNew(acc, prev, cnt, lim) }()
@@ -760,7 +799,7 @@ func xaMacExpandTopCounted(forms any, stbl any, gid any, acc any, lim any, cnt a
 				if (xaMacHasMatchLoop([]any{inner}) == nil) {
 					return xaMacTopNext(rem, stbl, gid, alCons(f, acc), acc, lim, cnt)
 				} else {
-					rw := xaMacRwEval(inner, nil, stbl, gid)
+					rw := xaMacRwEval(inner, nil, xaMacModTopStbl(inner, stbl), gid)
 					return xaMacTopNext(
 						rem,
 						stbl,

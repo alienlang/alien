@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 43 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 46 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xar_t12_sym_lit_p/1, xar_t12_sym_lit_name/1, xar_t12_sym_union_names/1, xar_t12_sym_cmt/1, xar_t12_sym_union_str/2, xar_t12_sym_union_alsym/1, xar_t12_sym_union_erl/3, xar_t12_len_var_p/3, xar_t12_vec_tail_len_sym/3, xar_t12_prim_vec_len_sym/3, xar_t12_len_cmt_s/1, xar_t12_len_ident/2, xar_t12_sym_len_str/6, xar_t12_strip_len_tps/3, xar_t12_len_tparams/2, xar_t12_tpset_with_lens/2, xar_t12_atomic_base_p/1, xar_t12_refine_base_ok_p/3, xar_t12_refine_p/3, xar_t12_refine_base/1, xar_t12_sexp_str/1, xar_t12_sexp_items/2, xar_t12_refine_note/1, xar_t12_refine_decorate/3, xar_t12_or_str/5, xar_t12_case_fallback/1, xar_t12_ty_flags_list/5, xar_t12_item_tys/2, xar_t12_variant_tys/2, xar_t12_prescan_flags/2]).
+-export([xar_t12_sym_lit_p/1, xar_t12_sym_lit_name/1, xar_t12_sym_union_names/1, xar_t12_sym_cmt/1, xar_t12_sym_union_str/2, xar_t12_sym_union_alsym/1, xar_t12_sym_union_erl/3, xar_t12_len_var_p/3, xar_t12_vec_tail_len_sym/3, xar_t12_prim_vec_len_sym/3, xar_t12_len_cmt_s/1, xar_t12_len_ident/2, xar_t12_sym_len_str/6, xar_t12_strip_len_tps/3, xar_t12_len_tparams/2, xar_t12_tpset_with_lens/2, xar_t12_atomic_base_p/1, xar_t12_refine_base_ok_p/3, xar_t12_refine_p/3, xar_t12_refine_base/1, xar_t12_sexp_str/1, xar_t12_sexp_items/2, xar_t12_refine_note/1, xar_t12_refine_decorate/3, xar_t12_or_str/5, xar_t12_case_fallback/1, xar_t12_ty_flags_list/5, xar_t12_item_tys/2, xar_t12_variant_tys/2, xar_t12_prescan_flags/2, xar_t15_kstem_coll_p/4, xar_t15_match_pat_st/2]).
 
 %% Recognize a singleton symbol literal in type position (the reader delivers `'ok` as `(quote ok)`),
 %% the type whose only inhabitant is that symbol; `'nil` and `'t` stay literals, never types.
@@ -638,6 +638,78 @@ xar_t12_prescan_flags(Forms, Stbl) ->
         false -> S1
     end.
 
+%% True when any field in `fields` has a different lowercase key than `klow` that sanitizes to the same `kstem`.
+% -spec xar_t15_kstem_coll_p(any(), string(), string(), any()) -> boolean().
+xar_t15_kstem_coll_p(Fields, Klow, Kstem, Kw) ->
+    case (not (is_list(Fields) andalso Fields =/= [])) of
+        true -> nil;
+        false -> case al_truthy(begin
+            K2 = al_str(al_car(al_car(Fields))),
+            ((not (string:lowercase(K2) =:= Klow)) andalso
+                (xar_pascal_ident(al_sub(K2, 1, al_len(K2)), Kw) =:= Kstem))
+        end) of
+            true -> true;
+            false -> xar_t15_kstem_coll_p(al_cdr(Fields), Klow, Kstem, Kw)
+        end
+    end.
+
+%% Bind `match` pattern variables into `st`, using ADT variant field types when known and shadowing outer bindings.
+xar_t15_match_pat_st(Pat, St) ->
+    case (is_atom(Pat) andalso (not (Pat =:= nil orelse Pat =:= [])) andalso (not (Pat =:= true))) of
+        true -> Low = string:lowercase(al_str(Pat)),
+        case ((Low =:= "_") orelse (Low =:= "else")) of
+            true -> St;
+            false -> xar_t15_var(St, Pat, nil)
+        end;
+        false -> case ((is_list(Pat) andalso Pat =/= []) andalso
+            is_atom(al_car(Pat)) andalso
+            (not al_null(al_car(Pat)))) of
+            true -> Sig = xar_t15_find(
+                maps:get("registry", St, nil),
+                "sig/",
+                al_car(Pat),
+                maps:get("scope", St, nil),
+                maps:get("imports", St, nil)
+            ),
+            xar_t15_match_pat_fields(
+                al_cdr(Pat),
+                case al_truthy(Sig) of
+                    true -> al_car(al_cdr(Sig));
+                    false -> nil
+                end,
+                St
+            );
+            false -> St
+        end
+    end.
+
+%% Bind constructor pattern field variables to their variant field types (or nil when untyped/nested).
+% local
+xar_t15_match_pat_fields(Ps, Ftys, St) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> St;
+        false ->
+            P = al_car(Ps),
+            Ft = case (is_list(Ftys) andalso Ftys =/= []) of
+                true -> al_car(Ftys);
+                false -> nil
+            end,
+            xar_t15_match_pat_fields(
+                al_cdr(Ps),
+                case (is_list(Ftys) andalso Ftys =/= []) of
+                    true -> al_cdr(Ftys);
+                    false -> nil
+                end,
+                case (is_atom(P) andalso
+                    (not (P =:= nil orelse P =:= [])) andalso
+                    (not (P =:= true)) andalso
+                    (not (string:lowercase(al_str(P)) =:= "_"))) of
+                    true -> xar_t15_var(St, P, Ft);
+                    false -> xar_t15_match_pat_st(P, St)
+                end
+            )
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -656,6 +728,9 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].

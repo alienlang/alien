@@ -135,12 +135,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -160,7 +184,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alValues(xs ...any) []any { return xs }
 
 // Search byte strings with the native scanner rather than walking candidate offsets in Alien.
@@ -798,7 +822,7 @@ func xaoCertBcertsOkPCtx(bcerts any, vmap any, shadow any, evalIv any, seqP any,
 
 // Verify binding RHS proof certificates for a let or let* form before Lean 4 emission.
 func xaoCertBcertsOkP(bcerts any, vmap any, shadow any, seqP any, vmapOut any, shadowOut any, bmap any) (any, any, any) {
-	ok, vm2, sh2, _iv2 := xaoCertBcertsOkPCtx(bcerts, vmap, shadow, nil, seqP, vmapOut, shadowOut, nil, nil, bmap, nil)
+	ok, vm2, sh2, _ := xaoCertBcertsOkPCtx(bcerts, vmap, shadow, nil, seqP, vmapOut, shadowOut, nil, nil, bmap, nil)
 	return ok, vm2, sh2
 }
 
@@ -1834,9 +1858,9 @@ func xaoPickUniqueThmNameLoop(base string, idx int64, seen XaoStrSet) string {
 // local
 func xaoEmitDefunCertBodyCtx(tname string, bstr string, eOrig any, eOpt any, pc any, vmap XaoSymStrMap, pmap XaoSymAnyMap, psh XaoShadowSet, piv XaoSymAnyMap, lawMap XaoLawMap, tctx any) string {
 	// with-arena
-	sOrig, _c1 := xaoEmitCertExpr(eOrig, vmap, 0)
-	sOpt, _c2 := xaoEmitCertExpr(eOpt, vmap, 0)
-	sProof, _c3 := xaoEmitCertProofCtx(eOrig, eOpt, pc, vmap, pmap, psh, piv, lawMap, tctx, 0)
+	sOrig, _ := xaoEmitCertExpr(eOrig, vmap, 0)
+	sOpt, _ := xaoEmitCertExpr(eOpt, vmap, 0)
+	sProof, _ := xaoEmitCertProofCtx(eOrig, eOpt, pc, vmap, pmap, psh, piv, lawMap, tctx, 0)
 	return alCat("theorem ", tname, bstr, " :\n", "    ", sOrig, " =\n", "    ", sOpt, " := by\n", "  ", sProof, "\n", "#print axioms ", tname, "\n\n")
 }
 

@@ -645,7 +645,7 @@ xa_mod_trait_forms(Forms, Acc) ->
             Hn = xa_mpm_head(al_car(Forms)),
             xa_mod_trait_forms(
                 al_cdr(Forms),
-                case ((Hn =:= "trait") orelse (Hn =:= "__xa_trait_meta")) of
+                case al_truthy(xa_str_in(Hn, "trait", "__xa_trait_meta", "__xa_trait_meta2")) of
                     true -> al_cons(al_car(Forms), Acc);
                     false -> Acc
                 end
@@ -1470,8 +1470,8 @@ xa_esq_key(D) ->
     case al_truthy(xa_air_l_small_sexp_p(D, nil, 128)) of
         true -> ("C:" ++ xa_std_format_sexp(D));
         false -> case (is_tuple(D) andalso element(1, D) =:= al_vec) of
-            true -> ("V:" ++ number_to_string(al_len(D)));
-            false -> ("L:" ++ number_to_string(xa_esq_plen(D, 0)))
+            true -> ("V:" ++ al_str(al_len(D)));
+            false -> ("L:" ++ al_str(xa_esq_plen(D, 0)))
         end
     end.
 
@@ -1480,7 +1480,7 @@ xa_esq_vec_p(D) ->
     ((is_tuple(D) andalso element(1, D) =:= al_vec) orelse
         ((is_list(D) andalso D =/= []) andalso
             is_atom(al_car(D)) andalso
-            (symbol_to_string(al_car(D)) =:= "__xa_vec_lit"))).
+            (al_str(al_car(D)) =:= "__xa_vec_lit"))).
 
 %% Record vector datum `d` in `seen`, failing closed (nil) on a duplicate object or a >256-entry equal-content bucket.
 xa_esq_note(D, Seen) ->
@@ -1506,9 +1506,7 @@ xa_esq_loop(Stk, Seen) ->
                 end;
                 false -> case (not (is_list(X) andalso X =/= [])) of
                     true -> xa_esq_loop(Rest, Seen);
-                    false -> case (is_atom(al_car(X)) andalso
-                        (symbol_to_string(al_car(X)) =:= "quote") andalso
-                        al_pairp(al_cdr(X))) of
+                    false -> case (is_atom(al_car(X)) andalso (al_str(al_car(X)) =:= "quote") andalso al_pairp(al_cdr(X))) of
                         true -> D = al_car(al_cdr(X)),
                         case al_truthy(xa_esq_vec_p(D)) of
                             true ->

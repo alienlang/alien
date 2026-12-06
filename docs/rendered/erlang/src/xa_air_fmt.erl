@@ -5,7 +5,7 @@
 %% Parses an S-expression scalar or (v/vec elem lanes) vector type into canonical AIR representation.
 xa_air_parse_type(Form) ->
     case is_atom(Form) of
-        true -> S = symbol_to_string(Form),
+        true -> S = al_str(Form),
         case al_truthy(xa_air_type_valid_p(S)) of
             true -> xa_air_ok(S);
             false -> xa_air_err(("air-parse: invalid type " ++ S))
@@ -38,7 +38,7 @@ xa_air_parse_type(Form) ->
 %% Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, etc.) with domain validation.
 xa_air_parse_fact(Form) ->
     case is_atom(Form) of
-        true -> S = symbol_to_string(Form),
+        true -> S = al_str(Form),
         case al_truthy(xa_air_fact_valid_p(S)) of
             true -> xa_air_ok(S);
             false -> xa_air_err(("air-parse: invalid fact " ++ S))
@@ -273,7 +273,7 @@ xa_air_parse_operand_f(V) ->
         false -> case is_number(V) of
             true -> xa_air_ok(['imm-f', al_str(al_f64(V))]);
             false -> case is_atom(V) of
-                true -> S = symbol_to_string(V),
+                true -> S = al_str(V),
                 case al_truthy(xa_air_hex_imm_p(S)) of
                     true -> xa_air_ok(['imm-f', S]);
                     false ->
@@ -308,7 +308,7 @@ xa_air_parse_simple_operand(Form) ->
         false -> case (Form =:= true) of
             true -> xa_air_ok(['imm-t']);
             false -> case is_atom(Form) of
-                true -> S = symbol_to_string(Form),
+                true -> S = al_str(Form),
                 case (al_len(S) > 0) of
                     true -> xa_air_ok([var, S]);
                     false -> xa_air_err("air-parse: empty var name")
@@ -329,7 +329,7 @@ xa_air_parse_simple_operand(Form) ->
                                         false -> case ((Hd =:= "sym") andalso (N =:= 2)) of
                                             true -> V = al_nth(1, Form),
                                             case is_atom(V) of
-                                                true -> xa_air_ok(['imm-sym', symbol_to_string(V)]);
+                                                true -> xa_air_ok(['imm-sym', al_str(V)]);
                                                 false -> case is_list(V) of
                                                     true -> xa_air_ok(['imm-sym', string:lowercase(V)]);
                                                     false -> xa_air_err("air-parse: invalid (sym ...) operand")
@@ -664,7 +664,7 @@ xa_air_parse_type_arg0(A0) ->
 %% Parses a leading symbol argument, promoting bare symbols or strings to (imm-sym ...) immediates.
 xa_air_parse_sym_arg0(A0) ->
     case (is_atom(A0) andalso (not (A0 =:= true))) of
-        true -> S = symbol_to_string(A0),
+        true -> S = al_str(A0),
         case (al_len(S) > 0) of
             true -> xa_air_ok(['imm-sym', S]);
             false -> xa_air_err("air-parse: empty symbol arg")
@@ -727,7 +727,7 @@ xa_air_parse_sw_key(K) ->
     case is_number(K) of
         true -> xa_air_ok(K);
         false -> case is_atom(K) of
-            true -> S = symbol_to_string(K),
+            true -> S = al_str(K),
             case (al_len(S) > 0) of
                 true -> xa_air_ok(S);
                 false -> xa_air_err("air-parse: empty switch key")
@@ -1665,7 +1665,7 @@ xa_air_entry_aliases_ok_p(Xs) ->
         false ->
             A = al_car(Xs),
             case ((is_list(A) andalso (al_len(A) > 0)) orelse
-                (is_atom(A) andalso (not (A =:= true)) andalso (al_len(symbol_to_string(A)) > 0))) of
+                (is_atom(A) andalso (not (A =:= true)) andalso (al_len(al_str(A)) > 0))) of
                 true -> xa_air_entry_aliases_ok_p(al_cdr(Xs));
                 false -> nil
             end
@@ -1992,7 +1992,7 @@ xa_air_fmt_type(Ty) ->
     case is_list(Ty) of
         true -> xa_air_sym_repr(Ty);
         false -> case ((is_list(Ty) andalso Ty =/= []) andalso (al_car(Ty) =:= vec)) of
-            true -> xa_cat5("(v ", xa_air_sym_repr(al_nth(1, Ty)), " ", number_to_string(al_nth(2, Ty)), ")");
+            true -> xa_cat5("(v ", xa_air_sym_repr(al_nth(1, Ty)), " ", al_str(al_nth(2, Ty)), ")");
             false -> "val"
         end
     end.
@@ -2007,13 +2007,13 @@ xa_air_fmt_fact(F) ->
             case (Hd =:= "kind") of
                 true -> ("(kind " ++ (xa_air_sym_repr(al_nth(1, F)) ++ ")"));
                 false -> case (Hd =:= "tag") of
-                    true -> ("(tag " ++ (number_to_string(al_nth(1, F)) ++ ")"));
+                    true -> ("(tag " ++ (al_str(al_nth(1, F)) ++ ")"));
                     false -> case (Hd =:= "range") of
-                        true -> xa_cat5("(range ", number_to_string(al_nth(1, F)), " ", number_to_string(al_nth(2, F)), ")");
+                        true -> xa_cat5("(range ", al_str(al_nth(1, F)), " ", al_str(al_nth(2, F)), ")");
                         false -> case (Hd =:= "len-of") of
                             true -> ("(len-of " ++ (xa_air_sym_repr(al_nth(1, F)) ++ ")"));
                             false -> case (Hd =:= "len-is") of
-                                true -> ("(len-is " ++ (number_to_string(al_nth(1, F)) ++ ")"));
+                                true -> ("(len-is " ++ (al_str(al_nth(1, F)) ++ ")"));
                                 false -> case (Hd =:= "len-class") of
                                     true -> ("(len-class " ++ (xa_air_sym_repr(al_nth(1, F)) ++ ")"));
                                     false -> xa_std_format_sexp(F)
@@ -2077,7 +2077,7 @@ xa_air_fmt_simple_operand(Opnd) ->
             case (Tag =:= var) of
                 true -> xa_air_sym_repr(al_nth(1, Opnd));
                 false -> case (Tag =:= 'imm-i') of
-                    true -> xa_cat3("(i ", number_to_string(al_nth(1, Opnd)), ")");
+                    true -> xa_cat3("(i ", al_str(al_nth(1, Opnd)), ")");
                     false -> case (Tag =:= 'imm-f') of
                         true -> xa_air_fmt_imm_f(al_nth(1, Opnd));
                         false -> case (Tag =:= 'imm-nil') of
@@ -2142,7 +2142,7 @@ xa_air_fmt_blk_ref_br(Br1) ->
 % -spec xa_air_fmt_sw_key(any()) -> string().
 xa_air_fmt_sw_key(K) ->
     case is_number(K) of
-        true -> number_to_string(K);
+        true -> al_str(K);
         false -> xa_air_sym_repr(K)
     end.
 
@@ -2258,7 +2258,7 @@ xa_air_fmt_tail_clauses(Facts, Src, Attrs) ->
     end,
     C2 = case (Src =:= nil orelse Src =:= []) of
         true -> C1;
-        false -> xa_append_fast(C1, [xa_cat3("(src ", number_to_string(Src), ")")])
+        false -> xa_append_fast(C1, [xa_cat3("(src ", al_str(Src), ")")])
     end,
     C3 = case (Attrs =:= nil orelse Attrs =:= []) of
         true -> C2;

@@ -858,7 +858,21 @@ pub fn xa_gtyp_apply_call_val(hn: Val, args_orig: Val, arg_vals0: Val, env: Val,
             let st0 = state[3];
             let isinf = state[6];
             let ghit = xa_gtyp_raw_signature(hn, state);
-            if (al_truthy(&(xa_gtyp_std_poly_p(hn))) &&
+            if al_truthy(&(xa_gtrec_op_site_p(
+                hn,
+                argc,
+                args_orig,
+                arg_vals,
+                if al_truthy(&(xa_gtyp_std_poly_p(hn))) {
+                    ((!state[13].is_none()) && (!(xa_sb_get_val(concat(" ?user_std:", hn), st0)).is_none()))
+                } else {
+                    (if al_truthy(&(ghit)) { ghit } else { xa_sb_has_p(hn, funs) })
+                },
+                head(dyn_)
+            ))) {
+                let _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn_);
+                xa_gtrec_op(hn, args_orig, arg_vals, state, dyn_)
+            } else if (al_truthy(&(xa_gtyp_std_poly_p(hn))) &&
                 (state[13].is_none() || (xa_sb_get_val(concat(" ?user_std:", hn), st0)).is_none()) &&
                 al_truthy(&(xa_gtyp_rawsig_untyped_p(ghit)))) {
                 let _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn_);
@@ -1729,6 +1743,7 @@ pub fn xa_gtyp_eval_uniq(args: Val, env: Val, kstk: Val, state: Val, dyn_: Val) 
         } else if ((!declt.is_none()) &&
             pairp(rhs) &&
             symbolp(head(rhs)) &&
+            (xa_gtrec_top_rec_p(declt, head(dyn_))).is_none() &&
             (al_truthy(&(xa_str_in(head(rhs).to_string(), "if", "cond", "case", "progn", "let", "let*", "mv-let"))) ||
                 ((head(rhs).to_string() == "lambda") &&
                     al_truthy(&({

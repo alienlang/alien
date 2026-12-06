@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 120 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2599,6 +2601,7 @@ pub fn xa_gtyp_bind_mvlet_slots(vars: Val, ts: Val, env: Val, state: Val, dyn_: 
             if (declt.is_none() || (st == "__err__")) {
                 xa_gtyp_bind_mvlet_slots(tail(vars), rts, xa_gtyp_env_put(nm, declt, env), state, dyn_)
             } else {
+                let _bc = xa_gtrec_chk_binder_cast(st, declt, head(dyn_), "bind binder");
                 let ur = xa_gtyp_unify_one(st, declt, dyn_);
                 if al_truthy(&(head(ur))) {
                     let dyn1 = tail(ur);
@@ -2631,6 +2634,11 @@ pub fn xa_gtyp_bind_mvlet_any(vars: Val, prod: Val, env: Val, state: Val, dyn_: 
             let rawt = nth(1, v);
             let _v = xa_gtyp_validate_binder_type(rawt, state);
             let declt = xa_gtyp_raw_eval(rawt, state[7], st0, None);
+            let _rc = if (prod == "__err__") {
+                true
+            } else {
+                xa_gtrec_chk_binder_cast(None, declt, head(dyn_), "bind binder")
+            };
             let _c = if ((!(prod == "__err__")) && al_truthy(&(xa_gtyp_eff_cast_bad_p(declt, head(dyn_))))) {
                 panic!("{}", concat("Type error in ", concat(state[0], concat(": bind/mv-let binder ", concat(nm, concat(" expected ", concat(xa_gtyp_fmt_eval(declt, head(dyn_), None), ", got any")))))))
             } else {

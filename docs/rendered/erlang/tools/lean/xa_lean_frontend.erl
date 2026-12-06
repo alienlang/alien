@@ -470,7 +470,7 @@ xal_has_non_utf8_p(Stk) ->
                     false -> true
                 end;
                 false -> case is_atom(X) of
-                    true -> Nm = symbol_to_string(X),
+                    true -> Nm = al_str(X),
                     case al_truthy(xal_utf8_valid_p(Nm, 0, al_len(Nm))) of
                         true -> xal_has_non_utf8_p(Rest);
                         false -> true
@@ -1865,39 +1865,139 @@ xal_known_type_sym_p(Sym) ->
         true -> nil;
         false ->
             S = xal_unbang_type_str(Sym),
-            ((S =:= "i64") orelse
-                (S =:= "int") orelse
-                (S =:= "integer") orelse
-                (S =:= "fixnum") orelse
-                (S =:= "num") orelse
-                (S =:= "number") orelse
-                (S =:= "f64") orelse
-                (S =:= "float") orelse
-                (S =:= "bool") orelse
-                (S =:= "boolean") orelse
-                (S =:= "str") orelse
-                (S =:= "string") orelse
-                (S =:= "sym") orelse
-                (S =:= "symbol") orelse
-                (S =:= "slice") orelse
-                (S =:= "f64-vec") orelse
-                (S =:= "i64-vec") orelse
-                (S =:= "f32-vec") orelse
-                (S =:= "i32-vec") orelse
-                (S =:= "u8-vec") orelse
-                (S =:= "vec") orelse
-                (S =:= "vector") orelse
-                (S =:= "pvec") orelse
-                (S =:= "map") orelse
-                (S =:= "pid") orelse
-                (S =:= "any") orelse
-                (S =:= "val") orelse
-                (S =:= "strbuf") orelse
-                (S =:= "list") orelse
-                (S =:= "pair") orelse
-                (S =:= "fn") orelse
-                (S =:= "function") orelse
-                (S =:= "future"))
+            case (S =:= "i64") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (S =:= "int") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case (S =:= "integer") of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case (S =:= "fixnum") of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            case (S =:= "num") of
+                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                _ ->
+                                                    case (S =:= "number") of
+                                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                        _ ->
+                                                            case (S =:= "f64") of
+                                                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                                _ ->
+                                                                    case (S =:= "float") of
+                                                                        AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                        _ ->
+                                                                            case (S =:= "bool") of
+                                                                                AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                                                _ ->
+                                                                                    case (S =:= "boolean") of
+                                                                                        AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                                                        _ ->
+                                                                                            case (S =:= "str") of
+                                                                                                AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                                                                                                _ ->
+                                                                                                    case (S =:= "string") of
+                                                                                                        AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
+                                                                                                        _ ->
+                                                                                                            case (S =:= "sym") of
+                                                                                                                AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
+                                                                                                                _ ->
+                                                                                                                    case (S =:= "symbol") of
+                                                                                                                        AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
+                                                                                                                        _ ->
+                                                                                                                            case (S =:= "slice") of
+                                                                                                                                AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
+                                                                                                                                _ ->
+                                                                                                                                    case (S =:= "f64-vec") of
+                                                                                                                                        AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
+                                                                                                                                        _ ->
+                                                                                                                                            case (S =:= "i64-vec") of
+                                                                                                                                                AlOr_17 when AlOr_17 =/= nil, AlOr_17 =/= false -> AlOr_17;
+                                                                                                                                                _ ->
+                                                                                                                                                    case (S =:= "f32-vec") of
+                                                                                                                                                        AlOr_18 when AlOr_18 =/= nil, AlOr_18 =/= false -> AlOr_18;
+                                                                                                                                                        _ ->
+                                                                                                                                                            case (S =:= "i32-vec") of
+                                                                                                                                                                AlOr_19 when AlOr_19 =/= nil, AlOr_19 =/= false -> AlOr_19;
+                                                                                                                                                                _ ->
+                                                                                                                                                                    case (S =:= "u8-vec") of
+                                                                                                                                                                        AlOr_20 when AlOr_20 =/= nil, AlOr_20 =/= false -> AlOr_20;
+                                                                                                                                                                        _ ->
+                                                                                                                                                                            case (S =:= "vec") of
+                                                                                                                                                                                AlOr_21 when AlOr_21 =/= nil, AlOr_21 =/= false -> AlOr_21;
+                                                                                                                                                                                _ ->
+                                                                                                                                                                                    case (S =:= "vector") of
+                                                                                                                                                                                        AlOr_22 when AlOr_22 =/= nil, AlOr_22 =/= false -> AlOr_22;
+                                                                                                                                                                                        _ ->
+                                                                                                                                                                                            case (S =:= "pvec") of
+                                                                                                                                                                                                AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
+                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                    case (S =:= "map") of
+                                                                                                                                                                                                        AlOr_24 when AlOr_24 =/= nil, AlOr_24 =/= false -> AlOr_24;
+                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                            case (S =:= "pid") of
+                                                                                                                                                                                                                AlOr_25 when AlOr_25 =/= nil, AlOr_25 =/= false -> AlOr_25;
+                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                    case (S =:= "any") of
+                                                                                                                                                                                                                        AlOr_26 when AlOr_26 =/= nil, AlOr_26 =/= false -> AlOr_26;
+                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                            case (S =:= "val") of
+                                                                                                                                                                                                                                AlOr_27 when AlOr_27 =/= nil, AlOr_27 =/= false -> AlOr_27;
+                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                    case (S =:= "strbuf") of
+                                                                                                                                                                                                                                        AlOr_28 when AlOr_28 =/= nil, AlOr_28 =/= false -> AlOr_28;
+                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                            case (S =:= "list") of
+                                                                                                                                                                                                                                                AlOr_29 when AlOr_29 =/= nil, AlOr_29 =/= false -> AlOr_29;
+                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                    case (S =:= "pair") of
+                                                                                                                                                                                                                                                        AlOr_30 when AlOr_30 =/= nil, AlOr_30 =/= false -> AlOr_30;
+                                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                                            case (S =:= "fn") of
+                                                                                                                                                                                                                                                                AlOr_31 when AlOr_31 =/= nil, AlOr_31 =/= false -> AlOr_31;
+                                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                                    case (S =:= "function") of
+                                                                                                                                                                                                                                                                        AlOr_32 when AlOr_32 =/= nil, AlOr_32 =/= false -> AlOr_32;
+                                                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                                                            case (S =:= "future") of
+                                                                                                                                                                                                                                                                                AlOr_33 when AlOr_33 =/= nil, AlOr_33 =/= false -> AlOr_33;
+                                                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                                                    xal_t15_rec_sym_ok_p(S)
+                                                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                    end
+                                                                                                                                                                                                            end
+                                                                                                                                                                                                    end
+                                                                                                                                                                                            end
+                                                                                                                                                                                    end
+                                                                                                                                                                            end
+                                                                                                                                                                    end
+                                                                                                                                                            end
+                                                                                                                                                    end
+                                                                                                                                            end
+                                                                                                                                    end
+                                                                                                                            end
+                                                                                                                    end
+                                                                                                            end
+                                                                                                    end
+                                                                                            end
+                                                                                    end
+                                                                            end
+                                                                    end
+                                                            end
+                                                    end
+                                            end
+                                    end
+                            end
+                    end
+            end
     end.
 
 %% Typed runtime guards of the AVal model (see the SOUNDNESS POLICY): AOT enforces runtime parameter, return,

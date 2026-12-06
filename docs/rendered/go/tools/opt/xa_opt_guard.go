@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 42 fns, 0 structs | 9 effectful]
+// [Alien pure view (go) | 40 fns, 0 structs | 9 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -104,12 +104,36 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -129,7 +153,29 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Print CLI usage and option descriptions for alien-opt.
 // !caps: !io
@@ -145,6 +191,7 @@ func xaoPrintHelp() any {
 	print("  --iters <N>                     Max e-graph saturation iterations (default: 4)")
 	print("  --node-cap <N>                  Max e-nodes per expression (default: 250)")
 	print("  --stats                         Print OPT stats line")
+	print("  --equiv-orig                    Output will be checked by alien-verify --equiv-orig: defer laws it does not model (literal map get)")
 	print("  --list-builtin-laws             List built-in rewrite law names (one per line)")
 	print("  --list-builtin-law-definitions  List exact built-in law definitions")
 	print("  --self-test                     Run built-in verification & parity test suite")
@@ -187,13 +234,13 @@ func xaoListBuiltinLaws(definitions any) any {
 
 // Construct the default CLI options map (iters=4, node-cap=250, lib-dirs=nil).
 func xaoDefaultOpts() XaoOptsMap {
-	return alPut(alPut(alPut(map[any]any{}, "iters", 4), "node-cap", 250), "lib-dirs", nil)
+	return alNarrow[XaoOptsMap](alPut(alPut(alPut(map[any]any{}, "iters", 4), "node-cap", 250), "lib-dirs", nil))
 }
 
 // Consume a required string option value during CLI argument parsing.
 func xaoTakeStr(flag string, rest XaoStrList, opts XaoOptsMap, key string) struct{ Head bool; Tail any } {
 	if (rest == nil) {
-		return alCons(nil, alCat("missing value for ", flag))
+		return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("missing value for ", flag)}
 	} else {
 		return xaoParseArgsLoop(alTail(rest), alPut(opts, key, alHead(rest)))
 	}
@@ -202,7 +249,7 @@ func xaoTakeStr(flag string, rest XaoStrList, opts XaoOptsMap, key string) struc
 // Consume a repeatable --lib-dir option value, preserving CLI order after reversing on use.
 func xaoTakeLibDir(flag string, rest XaoStrList, opts XaoOptsMap) struct{ Head bool; Tail any } {
 	if (rest == nil) {
-		return alCons(nil, alCat("missing value for ", flag))
+		return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("missing value for ", flag)}
 	} else {
 		prev := alGet(opts, "lib-dirs")
 		return xaoParseArgsLoop(alTail(rest), alPut(opts, "lib-dirs", alCons(alHead(rest), prev)))
@@ -212,11 +259,11 @@ func xaoTakeLibDir(flag string, rest XaoStrList, opts XaoOptsMap) struct{ Head b
 // Consume, parse, and range-check a required non-negative integer option value (0..1000000) during CLI argument parsing.
 func xaoTakeUint(flag string, rest XaoStrList, opts XaoOptsMap, key string) struct{ Head bool; Tail any } {
 	if (rest == nil) {
-		return alCons(nil, alCat("missing integer value for ", flag))
+		return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("missing integer value for ", flag)}
 	} else {
 		val := xaoParseUint(alHead(rest))
 		if ((val == nil) || (val > 1000000)) {
-			return alCons(nil, alCat("invalid non-negative integer for ", flag, " (expected 0..1000000): ", alHead(rest)))
+			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("invalid non-negative integer for ", flag, " (expected 0..1000000): ", alHead(rest))}
 		} else {
 			return xaoParseArgsLoop(alTail(rest), alPut(opts, key, val))
 		}
@@ -226,7 +273,7 @@ func xaoTakeUint(flag string, rest XaoStrList, opts XaoOptsMap, key string) stru
 // Parse alien-opt CLI flags and option arguments into an options map.
 func xaoParseArgsLoop(args XaoStrList, opts XaoOptsMap) struct{ Head bool; Tail any } {
 	if (args == nil) {
-		return alCons(true, opts)
+		return struct{ Head bool; Tail any }{Head: true, Tail: opts}
 	} else {
 		a := alHead(args)
 		rest := alTail(args)
@@ -248,6 +295,8 @@ func xaoParseArgsLoop(args XaoStrList, opts XaoOptsMap) struct{ Head bool; Tail 
 			return xaoTakeUint(a, rest, opts, "node-cap")
 		} else if alEqual(a, "--stats") {
 			return xaoParseArgsLoop(rest, alPut(opts, "stats", true))
+		} else if alEqual(a, "--equiv-orig") {
+			return xaoParseArgsLoop(rest, alPut(opts, "equiv-orig", true))
 		} else if alEqual(a, "--list-builtin-laws") {
 			return xaoParseArgsLoop(rest, alPut(opts, "list-builtin-laws", true))
 		} else if alEqual(a, "--list-builtin-law-definitions") {
@@ -257,9 +306,9 @@ func xaoParseArgsLoop(args XaoStrList, opts XaoOptsMap) struct{ Head bool; Tail 
 		} else if alEqual(a, "--self-test") {
 			return xaoParseArgsLoop(rest, alPut(opts, "self-test", true))
 		} else if alEqual(a, "--") {
-			return alCons(true, opts)
+			return struct{ Head bool; Tail any }{Head: true, Tail: opts}
 		} else {
-			return alCons(nil, alCat("unknown argument: ", a))
+			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("unknown argument: ", a)}
 		}
 	}
 }
@@ -271,7 +320,7 @@ func xaoMgAddMacro(name AlSym, mname any, alias any, m XaoSymSet) XaoSymSet {
 	if (alias == nil) {
 		return m2
 	} else {
-		return alPut(m2, alSym(alCat(alias, "/", alStr(name))), true)
+		return alNarrow[XaoSymSet](alPut(m2, alSym(alCat(alias, "/", alStr(name))), true))
 	}
 }
 
@@ -603,7 +652,7 @@ func xaoMgImportLoopT(imps []any, forms []any, searchRoots XaoStrList, m XaoSymS
 // Resolve (import ...) declarations recursively across entry-dir and --lib-dir roots, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, and visited paths.
 // !caps: (!fs-ro !try)
 func xaoMgImportLoop(imps []any, forms []any, searchRoots XaoStrList, m XaoSymSet, unres bool, modExps XaoModExports, extTop XaoShadowSet, extStrict bool, visited XaoStrSet) (XaoSymSet, bool, XaoModExports, XaoShadowSet, bool, XaoStrSet) {
-	m1, u1, me1, et1, es1, vis1, _mt1, _pc1 := xaoMgImportLoopT(
+	m1, u1, me1, et1, es1, vis1, _, _ := xaoMgImportLoopT(
 	imps,
 	forms,
 	searchRoots,
@@ -653,27 +702,19 @@ func xaoOptModuleFormP(f any) bool {
 		symbolp(alHead(alTail(f))))
 }
 
-// Wave-T9C trait declaration shape `(trait (TraitName tyvar) member-spec ...)`: recognized only so the form is kept
-// verbatim and its method names shadow same-named builtins; anything else is an ordinary opaque top-level form.
+// Trait declaration shape `(trait (TraitName tyvar ...) member-spec ...)` (Wave-T9C, and the Wave-T15 N-ary and
+// associated-type forms): recognized only so the form is kept verbatim and its method names shadow same-named
+// builtins. Any other `trait` form makes the guarded entry keep the whole program verbatim.
 func xaoOptTraitFormP(f any) bool {
-	return (pairp(f) &&
-		alEq(alHead(f), alSym("trait")) &&
-		(xaoProperListLen(f) >= 2) &&
-		alTruthy(xaoListLenEq(alHead(alTail(f)), 2)) &&
-		alTruthy(xaoTraitNameP(alHead(alHead(alTail(f))))) &&
-		alTruthy(xaoTraitNameP(alHead(alTail(alHead(alTail(f)))))))
+	return xaoT15TraitFormP(f)
 }
 
-// Wave-T9C impl shape `(impl (TraitName Type) def ...)` the optimizer recurses into (shared by the optimizer,
-// defun counting, the protect pass and the restore pass); the implemented type may be any type name, builtins
-// included, or a container application such as `(list i64)`, which Wave-T11 alien-verify also accepts.
+// Concrete impl shape `(impl (TraitName T1 ... Tn) member ...)` the optimizer recurses into (shared by the optimizer,
+// defun counting, the protect pass and the restore pass); each implemented type may be any type name, builtins
+// included, or a container application such as `(list i64)`. The Wave-T15 shared rule keeps it apart from the
+// parameterized shape.
 func xaoOptImplFormP(f any) bool {
-	return (pairp(f) &&
-		alEq(alHead(f), alSym("impl")) &&
-		(xaoProperListLen(f) >= 2) &&
-		alTruthy(xaoListLenEq(alHead(alTail(f)), 2)) &&
-		alTruthy(xaoTraitNameP(alHead(alHead(alTail(f))))) &&
-		alTruthy(xaoImplTypeExprOkP(alHead(alTail(alHead(alTail(f)))))))
+	return xaoT15CimplFormP(f)
 }
 
 // Recognize an implemented type in an impl header: a plain type name or a container application such as
@@ -686,47 +727,11 @@ func xaoImplTypeExprOkP(ty any) bool {
 			alTruthy(xaoNonNilSymP(alHead(ty)))))
 }
 
-// Validate a Traits v2 parameterized impl constraint list: a non-empty proper list of `(tyvar Trait ...)` binders
-// with distinct tyvars, exactly the binder shape a constrained generic header accepts.
-// local
-func xaoParamImplConstraintsLoop(cs any, seen XaoStrSet, n int64) bool {
-	if (cs == nil) {
-		return (n > 0)
-	} else if (!pairp(cs)) {
-		return nil
-	} else if (!alTruthy(xaoFnHdrConstraintP(alHead(cs)))) {
-		return nil
-	} else {
-		low := stringDowncase(alStr(alHead(alHead(cs))))
-		if alHas(seen, low) {
-			return nil
-		} else {
-			return xaoParamImplConstraintsLoop(alTail(cs), alPut(seen, low, true), alWrap((n + 1)))
-		}
-	}
-}
-
-// Validate a parameterized impl head `(TraitName TypeExpr)`, where the implemented type may be a plain name or a
-// type application such as `(list a)` or `(pair a b)`.
-// local
-func xaoParamImplHeadOkP(h any) bool {
-	return (pairp(h) &&
-		alTruthy(xaoListLenEq(h, 2)) &&
-		alTruthy(xaoTraitNameP(alHead(h))) &&
-		alTruthy(xaoImplTypeExprOkP(alHead(alTail(h)))))
-}
-
-// Traits v2 parameterized impl shape `(impl ((a Trait ...) ...) (TraitName TypeExpr) def ...)`: the constraint list
-// binds tyvars with trait bounds before the applied head type. Recognized so its members optimize like a plain
-// impl's while the constraint list and head type are reprinted verbatim; never overlaps the plain impl shape, whose
-// header is always a 2-element `(Trait Type)` list.
+// Parameterized impl shape `(impl (a (b Trait ...) ...) (TraitName P1 ... Pn) member ...)`: the variable list (bare
+// or trait-bounded) precedes the applied head. Recognized so its members optimize like a plain impl's while the
+// variable list and head are reprinted verbatim; the Wave-T15 shared rule keeps it apart from the concrete shape.
 func xaoOptParamImplFormP(f any) bool {
-	return (pairp(f) &&
-		alEq(alHead(f), alSym("impl")) &&
-		(xaoProperListLen(f) >= 3) &&
-		(!alTruthy(xaoOptImplFormP(f))) &&
-		alTruthy(xaoParamImplConstraintsLoop(alHead(alTail(f)), map[any]any{}, 0)) &&
-		alTruthy(xaoParamImplHeadOkP(nth(2, f))))
+	return xaoT15PimplFormP(f)
 }
 
 // Member forms of a recognized impl block: a parameterized impl carries its constraint list and applied head type
@@ -807,12 +812,12 @@ func xaoMgProtectLoop(forms []any, macros any, acc []any, n int64) ([]any, int64
 func xaoMgRestoreLoop(forms []any, oforms []any, macros any, acc []any) struct{ Head bool; Tail any } {
 	if (forms == nil) {
 		if (oforms == nil) {
-			return alCons(true, reverse(acc))
+			return struct{ Head bool; Tail any }{Head: true, Tail: reverse(acc)}
 		} else {
-			return alCons(nil, nil)
+			return struct{ Head bool; Tail any }{Head: nil, Tail: nil}
 		}
 	} else if (!pairp(oforms)) {
-		return alCons(nil, nil)
+		return struct{ Head bool; Tail any }{Head: nil, Tail: nil}
 	} else {
 		f := alHead(forms)
 		of := alHead(oforms)
@@ -833,7 +838,7 @@ func xaoMgRestoreLoop(forms []any, oforms []any, macros any, acc []any) struct{ 
 					return sub
 				}
 			} else {
-				return alCons(nil, nil)
+				return struct{ Head bool; Tail any }{Head: nil, Tail: nil}
 			}
 		} else if alTruthy(xaoOptImplFormP(f)) {
 			if (pairp(of) &&
@@ -852,7 +857,7 @@ func xaoMgRestoreLoop(forms []any, oforms []any, macros any, acc []any) struct{ 
 					return sub
 				}
 			} else {
-				return alCons(nil, nil)
+				return struct{ Head bool; Tail any }{Head: nil, Tail: nil}
 			}
 		} else if alTruthy(xaoOptParamImplFormP(f)) {
 			if (pairp(of) &&
@@ -872,7 +877,7 @@ func xaoMgRestoreLoop(forms []any, oforms []any, macros any, acc []any) struct{ 
 					return sub
 				}
 			} else {
-				return alCons(nil, nil)
+				return struct{ Head bool; Tail any }{Head: nil, Tail: nil}
 			}
 		} else if alTruthy(xaoMgGuardedDefP(f, macros)) {
 			return xaoMgRestoreLoop(alTail(forms), alTail(oforms), macros, alCons(f, acc))
@@ -941,7 +946,7 @@ func xaoMgAddAtoms(stk []any, m XaoSymSet) XaoSymSet {
 // keyword the compiler does not reserve for macros (`type`), so it makes the file strict.
 func xaoMgScanToplevel(forms []any, strict bool, m XaoSymSet) struct{ Head bool; Tail XaoSymSet } {
 	if (forms == nil) {
-		return alCons(strict, m)
+		return struct{ Head bool; Tail XaoSymSet }{Head: strict, Tail: m}
 	} else {
 		f := alHead(forms)
 		if (!pairp(f)) {
@@ -953,7 +958,7 @@ func xaoMgScanToplevel(forms []any, strict bool, m XaoSymSet) struct{ Head bool;
 			alEq(alHead(f), alSym("impl")) &&
 			(!(alHas(m, alHead(f)))) &&
 			alTruthy(xaoProperListP(f))) {
-			r := xaoMgScanToplevel(xaoImplMemberForms(f), strict, m)
+			r := xaoMgScanToplevel(xaoT15DropAssocBindings(xaoImplMemberForms(f)), strict, m)
 			return xaoMgScanToplevel(alTail(forms), alHead(r), alTail(r))
 		} else if (symbolp(alHead(f)) && alTruthy(xaoMgDeclHeadP(alHead(f))) && (!(alHas(m, alHead(f))))) {
 			return xaoMgScanToplevel(
@@ -1007,7 +1012,7 @@ func xaoCountDefuns(forms []any, acc int64) int64 {
 func xaoMgResolve(forms []any, dir string, libDirs XaoStrList) []any {
 	m0 := xaoMgCollect(forms, nil, nil, map[any]any{})
 	me0 := xaoCollectModExportsWithImps(forms, xaoCollectModExports(forms, map[any]any{}))
-	m1, unres, modExps, extTop, extStrict, _vis, modTdecls, _pc := xaoMgImportLoopT(
+	m1, unres, modExps, extTop, extStrict, _, modTdecls, _ := xaoMgImportLoopT(
 	xaoMgImports(forms, nil),
 	forms,
 	alCons(dir, libDirs),

@@ -244,7 +244,7 @@ function xaoStKeptList(cases: readonly [string, unknown][], laws: readonly (read
   if ((cases === null)) {
     return true;
   } else {
-    const ok = xaoStCheckOpt(head(head(cases)), tail(head(cases)), tail(head(cases)), laws);
+    const ok = xaoStCheckOpt(head(cases)[0], head(cases)[1], head(cases)[1], laws);
     const rest = xaoStKeptList(tail(cases), laws);
     return (al_truthy(ok) ? rest : null);
   }
@@ -283,7 +283,7 @@ function xaoStKeptGuardedList(cases: readonly [string, string][], dir: string, l
   if ((cases === null)) {
     return true;
   } else {
-    const ok = xaoStKeptGuarded(head(head(cases)), tail(head(cases)), dir, laws);
+    const ok = xaoStKeptGuarded(head(cases)[0], head(cases)[1], dir, laws);
     const rest = xaoStKeptGuardedList(tail(cases), dir, laws);
     return (al_truthy(ok) ? rest : null);
   }
@@ -2866,7 +2866,7 @@ export function xaoStN07CliLibDir(laws: unknown, tmpDir: unknown, lib1: unknown,
   const cliOk = (
     al_truthy(head(cliRes))
       ? (
-        al_equal(reverse(tail(cliRes).get("lib-dirs")), [lib1, lib2]) &&
+        al_equal(reverse((tail(cliRes).get("lib-dirs") ?? null)), [lib1, lib2]) &&
         (
           al_bool((xaoValidateLibDirs([lib1, lib2]) === null)) &&
           (

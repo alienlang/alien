@@ -806,28 +806,33 @@ end}
                         true -> xae_raise(("Type error: trait method " ++ M ++ " expects " ++ al_str(Ar) ++ " arguments"));
                         false ->
                             Smap_1 = xae_genv_structs(Genv),
-                            Sv = al_nth(Self, ArgVals),
-                            Rty = xae_trait_disp_key(Tr, M, Self, ArgVals, Smap_1),
-                            Ty = case (Rty =:= nil orelse Rty =:= []) of
-                                true -> xae_trait_val_tyname(Sv, Smap_1);
-                                false -> Rty
-                            end,
-                            Impl = case (Rty =:= nil orelse Rty =:= []) of
-                                true -> nil;
-                                false -> xae_lookup_impl(Tr, Ty, Smap_1)
-                            end,
-                            case (Impl =:= nil orelse Impl =:= []) of
-                                true -> xae_raise(("Type error: type " ++ Ty ++ " does not implement trait " ++ Tr ++ " (calling trait method " ++ M ++ ")"));
+                            Trec = xae_lookup_trait(Tr, Smap_1),
+                            case ((not (Trec =:= nil orelse Trec =:= [])) andalso al_truthy(xae_t15_mp_trait_p(Trec))) of
+                                true -> xae_t15_disp_mp(Trec, Tr, M, ArgVals, Smap_1, Genv, D);
                                 false ->
-                                    Fn = case al_null(maps:get(al_sym(M), Impl, nil)) of
-                                        true -> nil;
-                                        false -> maps:get(xae_impl_fn_sym(Tr, Ty, M), xae_genv_bindings(Genv), nil)
+                                    Sv = al_nth(Self, ArgVals),
+                                    Rty = xae_trait_disp_key(Tr, M, Self, ArgVals, Smap_1),
+                                    Ty = case (Rty =:= nil orelse Rty =:= []) of
+                                        true -> xae_trait_val_tyname(Sv, Smap_1);
+                                        false -> Rty
                                     end,
-                                    case (not al_truthy(functionp(Fn))) of
-                                        true -> xae_raise(("Type error: impl of trait " ++ Tr ++ " for type " ++ Ty ++ " defines no method " ++ M));
+                                    Impl = case (Rty =:= nil orelse Rty =:= []) of
+                                        true -> nil;
+                                        false -> xae_lookup_impl(Tr, Ty, Smap_1)
+                                    end,
+                                    case (Impl =:= nil orelse Impl =:= []) of
+                                        true -> xae_raise(("Type error: type " ++ Ty ++ " does not implement trait " ++ Tr ++ " (calling trait method " ++ M ++ ")"));
                                         false ->
-                                            _At = xae_trait_chk_arg_tys(Tr, M, Ty, ArgVals, Smap_1),
-                                            xae_apply_tail_d(Fn, ArgVals, Genv, D)
+                                            Fn = case al_null(maps:get(al_sym(M), Impl, nil)) of
+                                                true -> nil;
+                                                false -> maps:get(xae_impl_fn_sym(Tr, Ty, M), xae_genv_bindings(Genv), nil)
+                                            end,
+                                            case (not al_truthy(functionp(Fn))) of
+                                                true -> xae_raise(("Type error: impl of trait " ++ Tr ++ " for type " ++ Ty ++ " defines no method " ++ M));
+                                                false ->
+                                                    _At = xae_trait_chk_arg_tys(Tr, M, Ty, ArgVals, Smap_1),
+                                                    xae_apply_tail_d(Fn, ArgVals, Genv, D)
+                                            end
                                     end
                             end
                     end;
@@ -1495,6 +1500,7 @@ xae_known_type_sym_p(Sym) ->
                 (S =:= "vector") orelse
                 (S =:= "pvec") orelse
                 (S =:= "map") orelse
+                (S =:= "record") orelse
                 (S =:= "pid") orelse
                 (S =:= "any") orelse
                 (S =:= "t") orelse
@@ -1576,6 +1582,7 @@ xae_user_type_name_clash_p(Sym) ->
 xae_type_fbip_base_p(S) ->
     ((S =:= "vec") orelse
         (S =:= "map") orelse
+        (S =:= "record") orelse
         (S =:= "strbuf") orelse
         (S =:= "i64-vec") orelse
         (S =:= "f64-vec") orelse
@@ -2162,29 +2169,32 @@ xae_parse_tparams_loop(Ps, Nstr, Seen, Acc) ->
                 false ->
                     Raw = al_str(P),
                     Low = string:lowercase(Raw),
-                    case ((al_len(Raw) =:= 0) orelse (string_find(Raw, "/", 0) >= 0)) of
-                        true -> xae_raise(("Type error: invalid type parameter " ++ Raw ++ " in " ++ Nstr));
-                        false -> case (al_at(Raw, 0) =:= 33) of
-                            true -> Base = case (al_len(Low) > 1) of
-                                true -> al_sub(Low, 1, al_len(Low));
-                                false -> ""
-                            end,
-                            case ((al_len(Base) =:= 0) orelse
-                                (Base =:= "pure") orelse
-                                (Base =:= "unique") orelse
-                                al_truthy(xae_cap_name_valid_p(Base)) orelse
-                                al_truthy(xae_type_fbip_base_p(Base))) of
-                                true -> xae_raise(("Type error: invalid effect parameter " ++ Raw ++ " in " ++ Nstr));
-                                false -> case maps:is_key(Low, Seen) of
-                                    true -> xae_raise(("Type error: duplicate effect parameter " ++ Low ++ " in " ++ Nstr));
-                                    false -> xae_parse_tparams_loop(al_cdr(Ps), Nstr, al_put(Seen, Low, true), al_cons(Low, Acc))
-                                end
-                            end;
-                            false -> case al_truthy(xae_known_type_sym_p(P)) of
-                                true -> xae_raise(("Type error: invalid type parameter " ++ Raw ++ " in " ++ Nstr));
-                                false -> case maps:is_key(Low, Seen) of
-                                    true -> xae_raise(("Type error: duplicate type parameter " ++ Low ++ " in " ++ Nstr));
-                                    false -> xae_parse_tparams_loop(al_cdr(Ps), Nstr, al_put(Seen, Low, true), al_cons(Low, Acc))
+                    case al_truthy(xae_t15_kw_sym_p(Low)) of
+                        true -> xae_raise(("Type error: keyword " ++ Low ++ " is not a type parameter"));
+                        false -> case ((al_len(Raw) =:= 0) orelse (string_find(Raw, "/", 0) >= 0)) of
+                            true -> xae_raise(("Type error: invalid type parameter " ++ Raw ++ " in " ++ Nstr));
+                            false -> case (al_at(Raw, 0) =:= 33) of
+                                true -> Base = case (al_len(Low) > 1) of
+                                    true -> al_sub(Low, 1, al_len(Low));
+                                    false -> ""
+                                end,
+                                case ((al_len(Base) =:= 0) orelse
+                                    (Base =:= "pure") orelse
+                                    (Base =:= "unique") orelse
+                                    al_truthy(xae_cap_name_valid_p(Base)) orelse
+                                    al_truthy(xae_type_fbip_base_p(Base))) of
+                                    true -> xae_raise(("Type error: invalid effect parameter " ++ Raw ++ " in " ++ Nstr));
+                                    false -> case maps:is_key(Low, Seen) of
+                                        true -> xae_raise(("Type error: duplicate effect parameter " ++ Low ++ " in " ++ Nstr));
+                                        false -> xae_parse_tparams_loop(al_cdr(Ps), Nstr, al_put(Seen, Low, true), al_cons(Low, Acc))
+                                    end
+                                end;
+                                false -> case al_truthy(xae_known_type_sym_p(P)) of
+                                    true -> xae_raise(("Type error: invalid type parameter " ++ Raw ++ " in " ++ Nstr));
+                                    false -> case maps:is_key(Low, Seen) of
+                                        true -> xae_raise(("Type error: duplicate type parameter " ++ Low ++ " in " ++ Nstr));
+                                        false -> xae_parse_tparams_loop(al_cdr(Ps), Nstr, al_put(Seen, Low, true), al_cons(Low, Acc))
+                                    end
                                 end
                             end
                         end
@@ -2235,11 +2245,11 @@ xae_parse_tcon_entry(P, Nstr, Seen) ->
             end
     end.
 
-%% Validates generic type parameters, `(a Trait ...)` trait constraints, and !-prefixed effect parameters in a
-%% def/defun header, returning (values tparams eparams constraints).
+%% Validates generic type parameters, `(a Trait ...)` trait constraints, `:where` constraints, and `!`-prefixed effect
+%% parameters in a def/defun header, returning (values tparams eparams constraints where-constraints).
 xae_parse_fn_tparams_loop(Ps, Nstr, Seen, Tpacc, Epacc, Cacc) ->
     case (Ps =:= nil orelse Ps =:= []) of
-        true -> {values, lists:reverse(Tpacc), lists:reverse(Epacc), lists:reverse(Cacc)};
+        true -> {values, lists:reverse(Tpacc), lists:reverse(Epacc), lists:reverse(Cacc), nil};
         false ->
             P = al_car(Ps),
             case (is_list(P) andalso P =/= []) of
@@ -2256,43 +2266,50 @@ xae_parse_fn_tparams_loop(Ps, Nstr, Seen, Tpacc, Epacc, Cacc) ->
                     true -> xae_raise(("Type error: invalid type parameter " ++ al_str(P) ++ " in " ++ Nstr));
                     false -> Raw = al_str(P),
                     Low = string:lowercase(Raw),
-                    case ((al_len(Raw) =:= 0) orelse (string_find(Raw, "/", 0) >= 0)) of
-                        true -> xae_raise(("Type error: invalid type parameter " ++ Raw ++ " in " ++ Nstr));
-                        false -> case (al_at(Raw, 0) =:= 33) of
-                            true -> Base = case (al_len(Low) > 1) of
-                                true -> al_sub(Low, 1, al_len(Low));
-                                false -> ""
-                            end,
-                            case ((al_len(Base) =:= 0) orelse
-                                (Base =:= "pure") orelse
-                                (Base =:= "unique") orelse
-                                al_truthy(xae_cap_name_valid_p(Base)) orelse
-                                al_truthy(xae_type_fbip_base_p(Base))) of
-                                true -> xae_raise(("Type error: invalid effect parameter " ++ Raw ++ " in " ++ Nstr));
-                                false -> case maps:is_key(Low, Seen) of
-                                    true -> xae_raise(("Type error: duplicate effect parameter " ++ Low ++ " in " ++ Nstr));
-                                    false -> xae_parse_fn_tparams_loop(
-                                        al_cdr(Ps),
-                                        Nstr,
-                                        al_put(Seen, Low, true),
-                                        Tpacc,
-                                        al_cons(Low, Epacc),
-                                        Cacc
-                                    )
-                                end
-                            end;
-                            false -> case al_truthy(xae_known_type_sym_p(P)) of
+                    case (Low =:= ":where") of
+                        true -> Wc = xae_t15_parse_where_tail(al_cdr(Ps), Nstr, Seen),
+                        {values, lists:reverse(Tpacc), lists:reverse(Epacc), lists:reverse(Cacc), Wc};
+                        false -> case al_truthy(xae_t15_kw_sym_p(Low)) of
+                            true -> xae_raise(("Type error: keyword " ++ Low ++ " is not a type parameter"));
+                            false -> case ((al_len(Raw) =:= 0) orelse (string_find(Raw, "/", 0) >= 0)) of
                                 true -> xae_raise(("Type error: invalid type parameter " ++ Raw ++ " in " ++ Nstr));
-                                false -> case maps:is_key(Low, Seen) of
-                                    true -> xae_raise(("Type error: duplicate type parameter " ++ Low ++ " in " ++ Nstr));
-                                    false -> xae_parse_fn_tparams_loop(
-                                        al_cdr(Ps),
-                                        Nstr,
-                                        al_put(Seen, Low, true),
-                                        al_cons(Low, Tpacc),
-                                        Epacc,
-                                        Cacc
-                                    )
+                                false -> case (al_at(Raw, 0) =:= 33) of
+                                    true -> Base = case (al_len(Low) > 1) of
+                                        true -> al_sub(Low, 1, al_len(Low));
+                                        false -> ""
+                                    end,
+                                    case ((al_len(Base) =:= 0) orelse
+                                        (Base =:= "pure") orelse
+                                        (Base =:= "unique") orelse
+                                        al_truthy(xae_cap_name_valid_p(Base)) orelse
+                                        al_truthy(xae_type_fbip_base_p(Base))) of
+                                        true -> xae_raise(("Type error: invalid effect parameter " ++ Raw ++ " in " ++ Nstr));
+                                        false -> case maps:is_key(Low, Seen) of
+                                            true -> xae_raise(("Type error: duplicate effect parameter " ++ Low ++ " in " ++ Nstr));
+                                            false -> xae_parse_fn_tparams_loop(
+                                                al_cdr(Ps),
+                                                Nstr,
+                                                al_put(Seen, Low, true),
+                                                Tpacc,
+                                                al_cons(Low, Epacc),
+                                                Cacc
+                                            )
+                                        end
+                                    end;
+                                    false -> case al_truthy(xae_known_type_sym_p(P)) of
+                                        true -> xae_raise(("Type error: invalid type parameter " ++ Raw ++ " in " ++ Nstr));
+                                        false -> case maps:is_key(Low, Seen) of
+                                            true -> xae_raise(("Type error: duplicate type parameter " ++ Low ++ " in " ++ Nstr));
+                                            false -> xae_parse_fn_tparams_loop(
+                                                al_cdr(Ps),
+                                                Nstr,
+                                                al_put(Seen, Low, true),
+                                                al_cons(Low, Tpacc),
+                                                Epacc,
+                                                Cacc
+                                            )
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -2304,12 +2321,16 @@ xae_parse_fn_tparams_loop(Ps, Nstr, Seen, Tpacc, Epacc, Cacc) ->
 %% Parses a struct or data type header (bare name or generic (Name T ...)) into #(name arity tparams).
 xae_parse_type_hdr(Hdr, Errpfx) ->
     case (is_atom(Hdr) andalso (not (Hdr =:= nil orelse Hdr =:= []))) of
-        true -> al_vec([string:lowercase(al_str(Hdr)), 0, nil]);
+        true -> Raw = al_str(Hdr),
+        _Chk = xae_t15_chk_decl_type_name(Raw, Errpfx),
+        al_vec([string:lowercase(Raw), 0, nil]);
         false -> case ((is_list(Hdr) andalso Hdr =/= []) andalso
             (xae_proper_list_len_loop(Hdr, 0) >= 0) andalso
             is_atom(al_car(Hdr)) andalso
             (not al_null(al_car(Hdr)))) of
-            true -> Nstr = string:lowercase(al_str(al_car(Hdr))),
+            true -> Raw_1 = al_str(al_car(Hdr)),
+            _Chk_1 = xae_t15_chk_decl_type_name(Raw_1, Errpfx),
+            Nstr = string:lowercase(Raw_1),
             case (not al_pairp(al_cdr(Hdr))) of
                 true -> xae_raise(("Type error: generic " ++ Nstr ++ " expects at least 1 type parameter"));
                 false ->
@@ -2332,11 +2353,11 @@ xae_def_hdr_name(Hdr) ->
         end
     end.
 
-%% Parses a def/def-/defun/defun-local header (name or (name tp1 (tp2 Trait ...) ... !e ...)) into
-%% #(name-sym tparams tpset eparams effset constraints).
+%% Parses a def/def-/defun/defun-local header (name or (name tp1 (tp2 Trait ...) ... !e ... [:where ...])) into
+%% #(name-sym tparams tpset eparams effset constraints where-constraints).
 xae_parse_fn_hdr(Hdr) ->
     case (is_atom(Hdr) andalso (not (Hdr =:= nil orelse Hdr =:= []))) of
-        true -> al_vec([Hdr, nil, #{}, nil, #{}, nil]);
+        true -> al_vec([Hdr, nil, #{}, nil, #{}, nil, nil]);
         false -> case (is_list(Hdr) andalso Hdr =/= []) of
             true -> case (xae_proper_list_len_loop(Hdr, 0) < 0) of
                 true -> xae_raise("Type error: malformed generic function header");
@@ -2345,8 +2366,10 @@ xae_parse_fn_hdr(Hdr) ->
                     false -> case (not al_pairp(al_cdr(Hdr))) of
                         true -> xae_raise(("Type error: generic " ++ string:lowercase(al_str(al_car(Hdr))) ++ " expects at least 1 type parameter"));
                         false -> Nstr = string:lowercase(al_str(al_car(Hdr))),
-                        {values, Tps, Eps, Cns} = xae_parse_fn_tparams_loop(al_cdr(Hdr), Nstr, #{}, nil, nil, nil),
-                        al_vec([al_car(Hdr), Tps, xae_tparam_set(Tps, #{}), Eps, xae_tparam_set(Eps, #{}), Cns])
+                        {values, Tps, Eps, Cns, Wcons} = xae_parse_fn_tparams_loop(al_cdr(Hdr), Nstr, #{}, nil, nil, nil),
+                        Tpset = xae_tparam_set(Tps, #{}),
+                        Cns2 = xae_t15_merge_unary_wcons(Wcons, Tpset, Cns),
+                        al_vec([al_car(Hdr), Tps, Tpset, Eps, xae_tparam_set(Eps, #{}), Cns2, Wcons])
                     end
                 end
             end;

@@ -692,7 +692,7 @@ export namespace acr_h2 {
 
   /** Build a typed HTTP/2 response map with :status, :headers, and :body. */
   export function acrH2Response(status: bigint, headers: ReadonlyMap<string, string>, body: string): H2RespMap {
-    const m0 = new Map([[sym(":status"), H2VInt(status)]]);
+    const m0 = new Map<any, any>([[sym(":status"), H2VInt(status)]]);
     const m1 = mapPut(m0, sym(":headers"), H2VHdrs(headers));
     const m2 = mapPut(m1, sym(":body"), H2VStr(body));
     return m2;
@@ -775,7 +775,7 @@ export namespace acr_h2 {
   /** Build an HTTP/2 request map from decoded pseudo-headers, regular headers, trailers, and body. */
   // local
   function makeReqMap(method: string, path: string, scheme: string, authority: string, headers: ReadonlyMap<string, string>, trailers: ReadonlyMap<string, string>, body: string): H2ReqMap {
-    const m0 = new Map([[sym(":method"), H2VStr(method)]]);
+    const m0 = new Map<any, any>([[sym(":method"), H2VStr(method)]]);
     const m1 = mapPut(m0, sym(":path"), H2VStr(path));
     const m2 = mapPut(m1, sym(":scheme"), H2VStr(scheme));
     const m3 = mapPut(m2, sym(":authority"), H2VStr(authority));
@@ -999,7 +999,7 @@ export namespace acr_h2 {
         const off = h2pendingdataOff(item);
         const es = h2pendingdataEndStream(item);
         const rem = al_wrap((al_len(data) - off));
-        const swin = swins.get(sid);
+        const swin = (swins.get(sid) ?? null);
         const cwin = h2wstateConnWin(ws);
         const avail = hp.fxMin(
           hp.fxMin(cwin, swin),
@@ -1054,9 +1054,9 @@ export namespace acr_h2 {
   function writerSendHeaders(ws: H2WState, sid: bigint, pseudo: readonly [string, string][], headers: ReadonlyMap<string, string>, body: string): H2WState {
     const reg = mapToHeaderPairs(headers, mapKeys(headers), null);
     const enc = acrH2HpackEncode(h2wstateHpack(ws), append(pseudo, reg), true);
-    const ws1 = h2wstateWithHpack(ws, tail(enc));
+    const ws1 = h2wstateWithHpack(ws, enc[1]);
     const noBody = al_bool((al_len(body) === 0n));
-    const ws2 = writeHeaderBlock(ws1, sid, head(enc), 0n, noBody, true);
+    const ws2 = writeHeaderBlock(ws1, sid, enc[0], 0n, noBody, true);
     if (al_truthy(h2wstateClosed(ws2))) {
       return ws2;
     } else if (al_truthy(noBody)) {
@@ -1089,7 +1089,7 @@ export namespace acr_h2 {
     } else if ((!swins.has(sid))) {
       return ws;
     } else {
-      const nw = al_wrap((swins.get(sid) + inc));
+      const nw = al_wrap(((swins.get(sid) ?? null) + inc));
       if ((nw > 2147483647n)) {
         return writerNotify(writerDropStream(writerWrite(ws, acrH2FrameRstStream(sid, 3n)), sid), sid, 1n);
       } else {
@@ -1448,7 +1448,7 @@ export namespace acr_h2 {
   // local
   /** @caps (!io !actors !e) */
   function srvOnTrailers(ss: H2srvstate, sid: bigint, pairs: readonly [string, string][], es: boolean, handler: ((a0: H2ReqMap) => H2RespMap)): H2srvstate {
-    const st = h2srvstateStreams(ss).get(sid);
+    const st = (h2srvstateStreams(ss).get(sid) ?? null);
     const ph = parseHeaderBlock(pairs, 2n);
     if (((!al_truthy(es)) || (!(al_equal(h2parsedheadersErr(ph), ""))))) {
       return srvResetStream(ss, sid, 1n);
@@ -1550,7 +1550,7 @@ export namespace acr_h2 {
       } else if ((!h2srvstateStreams(ss1).has(sid))) {
         return srvResetStream(ss1, sid, 5n);
       } else {
-        const st = h2srvstateStreams(ss1).get(sid);
+        const st = (h2srvstateStreams(ss1).get(sid) ?? null);
         const data = hp.stripDataPadding(flags, payload);
         const dlen = al_len(data);
         const nbytes = al_wrap((h2srvstreamRecvBytes(st) + dlen));
@@ -1913,7 +1913,7 @@ export namespace acr_h2 {
       return true;
     } else {
       const sid = head(ks);
-      const st = streams.get(sid);
+      const st = (streams.get(sid) ?? null);
       send(h2clistreamReplyTo(st), H2StreamDone(cself, sid, res));
       return failAllCliStreams(streams, tail(ks), cself, res);
     }
@@ -1939,7 +1939,7 @@ export namespace acr_h2 {
     if ((ks === null)) {
       return true;
     } else {
-      const w = waiters.get(head(ks));
+      const w = (waiters.get(head(ks)) ?? null);
       const rt = h2pingwaitReplyTo(w);
       if ((!(rt === null))) {
         send(rt, H2PingAns(cself, h2pingwaitToken(w), null));
@@ -2078,7 +2078,7 @@ export namespace acr_h2 {
   // local
   /** @caps !actors */
   function cliStreamDone(cs: H2CliState, sid: bigint, res: H2Result): H2CliState {
-    const st = h2clistateStreams(cs).get(sid);
+    const st = (h2clistateStreams(cs).get(sid) ?? null);
     send(h2clistateWriter(cs), h2wcancelstream(sid));
     send(h2clistreamReplyTo(st), H2StreamDone(self(), sid, res));
     return cliDispatch(h2clistateWithStreams(cs, mapDel(h2clistateStreams(cs), sid)));
@@ -2193,7 +2193,7 @@ export namespace acr_h2 {
       if ((!h2clistateStreams(cs1).has(sid))) {
         return cs1;
       } else {
-        const st = h2clistateStreams(cs1).get(sid);
+        const st = (h2clistateStreams(cs1).get(sid) ?? null);
         if (al_truthy(h2clistreamHeadersDone(st))) {
           return cliOnTrailers(cs1, sid, st, pairs, es);
         } else {
@@ -2261,7 +2261,7 @@ export namespace acr_h2 {
       } else if ((!h2clistateStreams(cs1).has(sid))) {
         return cs1;
       } else {
-        const st = h2clistateStreams(cs1).get(sid);
+        const st = (h2clistateStreams(cs1).get(sid) ?? null);
         const data = hp.stripDataPadding(flags, payload);
         const nbytes = al_wrap((h2clistreamRecvBytes(st) + al_len(data)));
         const es = al_bool((!((flags & 1n) === 0n)));
@@ -2361,7 +2361,7 @@ export namespace acr_h2 {
     } else {
       const sid = head(ks);
       if ((sid > lastSid)) {
-        const st = h2clistateStreams(cs).get(sid);
+        const st = (h2clistateStreams(cs).get(sid) ?? null);
         send(h2clistateWriter(cs), h2wcancelstream(sid));
         send(h2clistreamReplyTo(st), H2StreamDone(self(), sid, res));
         return failStreamsAfterGoaway(h2clistateWithStreams(cs, mapDel(h2clistateStreams(cs), sid)), tail(ks), lastSid, res);
@@ -2397,7 +2397,7 @@ export namespace acr_h2 {
     } else if ((!pings.has(payload))) {
       return cs;
     } else {
-      const w = pings.get(payload);
+      const w = (pings.get(payload) ?? null);
       const rt = h2pingwaitReplyTo(w);
       if ((!(rt === null))) {
         send(rt, H2PingAns(self(), h2pingwaitToken(w), payload));
@@ -2535,7 +2535,7 @@ export namespace acr_h2 {
       return bestK;
     } else {
       const k = head(ks);
-      const w = pings.get(k);
+      const w = (pings.get(k) ?? null);
       const tok = h2pingwaitToken(w);
       if (((h2pingwaitReplyTo(w) === null) && ((bestK === null) || (tok < bestTok)))) {
         return cliOldestStalePing(pings, tail(ks), k, tok);
@@ -2581,7 +2581,7 @@ export namespace acr_h2 {
     if ((ks === null)) {
       return pings;
     } else {
-      const w = pings.get(head(ks));
+      const w = (pings.get(head(ks)) ?? null);
       if ((h2pingwaitToken(w) === tok)) {
         return mapPut(pings, head(ks), makeH2pingwait(tok, null));
       } else {

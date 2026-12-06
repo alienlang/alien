@@ -841,7 +841,7 @@ function xalMergeOwnerKeys(ks, src, dst) {
   if ((ks === null)) {
     return dst;
   } else {
-    return xalMergeOwnerKeys(tail(ks), src, mapPut(dst, head(ks), src.get(head(ks))));
+    return xalMergeOwnerKeys(tail(ks), src, mapPut(dst, head(ks), (src.get(head(ks)) ?? null)));
   }
 }
 
