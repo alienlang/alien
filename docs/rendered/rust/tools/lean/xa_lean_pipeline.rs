@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 209 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 213 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -948,6 +948,74 @@ fn xal_check_law_req_calls(laws: Vec<Val>, reqs: HashMap<Symbol, bool>) -> (bool
     }
 }
 
+/// Returns the theorem name declared on the line starting at i (`theorem n` or `@[attr] theorem n`), or nil.
+// local
+fn xal_line_theorem_name(s: String, i: i64, eol: i64) -> Val {
+    let at_p = string_eq_at(s, i, "@[");
+    let k = (if al_truthy(&(string_eq_at(s, i, "theorem "))) { al_wrap((i + 8)) } else { (if al_truthy(&(at_p)) { {
+        let j = string_find(s, "] theorem ", i);
+        if ((j >= 0) && (j < eol)) {
+            al_wrap((j + 10))
+        } else {
+            -1
+        }
+    } } else { -1 }) });
+    if (k < 0) {
+        None
+    } else {
+        let e = string_find(s, " ", k);
+        if ((e < 0) || (e > eol) || (e == k)) {
+            None
+        } else {
+            (&s[k..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        }
+    }
+}
+
+/// Renders one `#print axioms` line per name, in reverse list order onto acc.
+// local
+fn xal_axiom_audit_lines(names: Vec<String>, acc: Vec<String>) -> Vec<String> {
+    if names.is_none() {
+        acc
+    } else {
+        xal_axiom_audit_lines(tail(names), cons(concat("#print axioms ", head(names), "\n"), acc))
+    }
+}
+
+/// Collects, in reverse order, the public theorem names declared at line starts of s from byte i on.
+// local
+fn xal_collect_theorem_names(s: String, i: i64, acc: Vec<String>) -> Vec<String> {
+    if (i >= s.len()) {
+        acc
+    } else {
+        let nl = bytes_find_byte(s, i, 10);
+        let eol = (if (nl < 0) { s.len() } else { nl });
+        let nm = xal_line_theorem_name(s, i, eol);
+        let acc2 = (if nm.is_none() { acc } else { cons(nm, acc) });
+        if (nl < 0) {
+            acc2
+        } else {
+            xal_collect_theorem_names(s, al_wrap((nl + 1)), acc2)
+        }
+    }
+}
+
+/// Renders a `#print axioms` line for each inlined prelude theorem when the body already audits its own theorems,
+/// so a file that carries any audit command audits every public theorem it declares (full-coverage proof gate).
+// local
+fn xal_prelude_axiom_audits(s_pre: String, body: String, use_pre: Val) -> String {
+    if (al_truthy(&(use_pre)) || (!(al_truthy(&(xal_str_contains_p(body, "\n#print axioms ")))))) {
+        ""
+    } else {
+        let rnames = xal_collect_theorem_names(s_pre, 0, None);
+        if rnames.is_none() {
+            ""
+        } else {
+            concat("-- Axiom audits of the inlined prelude theorems\n", string_join(xal_axiom_audit_lines(rnames, None), ""), "\n")
+        }
+    }
+}
+
 /// Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import.
 pub fn xal_translate_emit_opts(mod_name: Val, defuns: Val, tdecls_ord: Val, laws: Val, def_map: Val, tenv: Val, use_pre: Val) -> Val {
     let cg = xal_build_callgraph_loop(defuns, def_map, HashMap::new());
@@ -994,7 +1062,8 @@ pub fn xal_translate_emit_opts(mod_name: Val, defuns: Val, tdecls_ord: Val, laws
                 } else {
                     let s_rec_t = concat(al_at(mut_t_res, 1), al_at(wrap_t_res, 1));
                     let s_laws = xal_emit_laws_loop(laws, nf, def_map, cg, tenv, None);
-                    let out = bytes_concat(vec![s_pre, s_types, s_nonf, s_mut, s_wrap, s_rec_t, s_laws, "end ", mod_name, "\n"]);
+                    let body = bytes_concat(vec![s_types, s_nonf, s_mut, s_wrap, s_rec_t, s_laws]);
+                    let out = bytes_concat(vec![s_pre, body, xal_prelude_axiom_audits(s_pre, body, use_pre), "end ", mod_name, "\n"]);
                     let dcnt = xal_proper_list_len(defuns);
                     let lcnt = xal_count_lines(out);
                     vec![true, out, dcnt, lcnt]
