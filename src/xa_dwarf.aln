@@ -622,16 +622,17 @@
   (cond ((fx< a 0) b) ((fx< b 0) a) ((fx< a b) a) (t b)))
 
 ;; Record every runtime definition site of runtime source `s` from byte `i` as `(name . offset)` entries: Alien-S
-;; v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), trampoline labels
-;; (`(label "NAME"`), Typed Alien-S definitions (`(def rt_NAME`) and the embedded standard library functions
-;; (`(defun NAME` / `(defun-local NAME` in the src/xa_stdlib_embed.aln payload, compiled as user code).
+;; v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), trampoline/ASM labels
+;; (`(label "NAME"` on x86-64 and indented `(list 'lbl "NAME"` on AArch64), Typed Alien-S definitions (`(def rt_NAME`)
+;; and the embedded standard library functions (`(defun NAME` / `(defun-local NAME` in src/xa_stdlib_embed.aln).
 (def xa-dw-rt-entries (s i n acc)
   (let* ((r (string-find s "routine \"" i))
          (l (string-find s "(label \"" i))
+         (a (string-find s "\n    (list 'lbl \"" i))
          (d (string-find s "(def rt_" i))
          (u (string-find s "(defun " i))
          (k (string-find s "(defun-local " i))
-         (j (xa-dw-min-pos (xa-dw-min-pos (xa-dw-min-pos r l) d) (xa-dw-min-pos u k))))
+         (j (xa-dw-min-pos (xa-dw-min-pos (xa-dw-min-pos r l) (xa-dw-min-pos a d)) (xa-dw-min-pos u k))))
     (cond
       ((fx< j 0) (reverse acc))
       ((or (fx= j d) (fx= j u) (fx= j k))
@@ -641,10 +642,11 @@
            (if (or (fx>= b n) (xa-std-is-delim (char-code-at s b))) acc (cons (cons (substring s b e) j) acc)))))
       (t
        (let* ((q (fx+ (string-find s "\"" j) 1))
-              (e (string-find s "\"" q)))
+              (e (string-find s "\"" q))
+              (off (if (fx= j a) (fx+ j 1) j)))
          (if (fx< e 0)
            (reverse acc)
-           (xa-dw-rt-entries s (fx+ e 1) n (cons (cons (substring s q e) j) acc))))))))
+           (xa-dw-rt-entries s (fx+ e 1) n (cons (cons (substring s q e) off) acc))))))))
 
 ;; Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` (a later definition of a name
 ;; replaces an earlier one, as `xa-dw-lines-map` adds them).

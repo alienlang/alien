@@ -84,7 +84,7 @@
 (def- dbl-src () -> str
   "(def dbl ((parent pid)) !actors\n  (send parent (fx* 2 (recv))))\n\n")
 
-;; Caps fixture `name`: pure actors (exit code 42), or actors plus !io, !fs, !exec or !net.
+;; Caps fixture `name`: pure actors (exit code 42), or actors plus !io, !fs, !exec, !net or an ACR TCP hook (!io).
 (def- caps-src ((name str)) -> str
   (cond
     ((equal name "act")
@@ -98,9 +98,17 @@
     ((equal name "exec")
      (cat (dbl-src) "(def xa-cli-main () (!exec !actors)\n  (let ((w (spawn dbl (list (self)))))\n    (send w 21)\n"
           "    (sys-exec (list \"/bin/true\") \"\")\n    (recv)))\n"))
+    ((equal name "acr-net")
+     (cat "(def __acr_rt_tcp_listen (port) !io (error \"acr only\"))\n"
+          "(def __acr_rt_tcp_close (fd) !io (error \"acr only\"))\n"
+          (dbl-src)
+          "(def xa-cli-main () (!io !actors)\n  (let* ((w (spawn dbl (list (self))))\n"
+          "         (_ (send w 21))\n         (lp (__acr_rt_tcp_listen 0)))\n"
+          "    (if (pairp lp) (__acr_rt_tcp_close (car lp)) nil)\n"
+          "    (print (cat \"v=\" (str (recv))))\n    0))\n"))
     (t
      (cat (dbl-src) "(def xa-cli-main () (!net !actors)\n  (let ((w (spawn dbl (list (self)))))\n    (send w 21)\n"
-          "    (tcp-listen 0)\n    (recv)))\n"))))
+          "    (node-listen \"127.0.0.1\" 0)\n    (recv)))\n"))))
 
 ;; Contracts fixture: requires / ensures / inline refinement probes run inside green actors under xa-try, then an
 ;; uncaught requires violation in a monitored actor.
@@ -193,7 +201,8 @@
                     (or a64-p (all-in-p info (list "DW_TAG_formal_parameter" ": lo" ": hi" ": acc" ": parent" ": scale"))))
                (s/trunc info 300 "...")))
          (t2 (chk t1 (cat "-g .debug_line: program rows (statement lines on x86-64) [" tag "]")
-               (fx>= (count-in line (cat src " ") 0 0) (if a64-p 3 8))
+               (and (fx>= (count-in line (cat src " ") 0 0) (if a64-p 3 8))
+                    (s/contains line (if a64-p "xa_acr_a64_switch.aln" "xa_acr_x64_switch.aln")))
                (s/trunc line 300 "...")))
          (t3 (chk t2 (cat "-g .debug_frame: CIE + FDEs [" tag "]")
                (all-in-p frames (list "CIE" "FDE")) (s/trunc frames 200 "...")))
@@ -290,15 +299,17 @@
         (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "Capability error") (not (sh/exists-p bin)))
         (both r)))))
 
-;; The caps matrix of one tier: actors / none / actors,io against each fixture (reduced on AArch64).
+;; The caps matrix of one tier: actors / none / actors,io / actors,io,net against each fixture (reduced on AArch64).
 (def- caps-tier ((tly Tally) (ctx Ctx) (tag str)) -> Tally (!io !fs !exec)
   (let* ((cells (if (equal tag "a64")
                   (list (list "act" "actors" t) (list "act" "none" nil) (list "io" "actors" nil)
-                        (list "io" "actors,io" t) (list "fs" "actors,io" nil))
+                        (list "io" "actors,io" t) (list "fs" "actors,io" nil)
+                        (list "acr-net" "actors,io" nil) (list "acr-net" "actors,io,net" t))
                   (list (list "act" "actors" t) (list "io" "actors" nil) (list "fs" "actors" nil)
-                        (list "exec" "actors" nil) (list "net" "actors" nil)
+                        (list "exec" "actors" nil) (list "net" "actors" nil) (list "acr-net" "actors" nil)
                         (list "act" "none" nil) (list "io" "none" nil)
-                        (list "io" "actors,io" t) (list "fs" "actors,io" nil) (list "exec" "actors,io" nil)))))
+                        (list "io" "actors,io" t) (list "fs" "actors,io" nil) (list "exec" "actors,io" nil)
+                        (list "acr-net" "actors,io" nil) (list "acr-net" "actors,io,net" t)))))
     (caps-loop tly ctx tag cells)))
 
 ;; Run each `(name caps allow)` cell.
@@ -358,7 +369,7 @@
 (def- write-fixtures ((ctx Ctx)) !fs
   (write-file (wp ctx "act.aln") (act-src))
   (write-file (wp ctx "con.aln") (con-src))
-  (write-fixture-list ctx (list "act" "io" "fs" "exec" "net")))
+  (write-fixture-list ctx (list "act" "io" "fs" "exec" "net" "acr-net")))
 
 ;; Write the caps fixtures `caps_<name>.aln`.
 (def- write-fixture-list ((ctx Ctx) (names StrList)) !fs
