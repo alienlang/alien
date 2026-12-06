@@ -14,6 +14,7 @@
     flat-vec-new flat-vec-build flat-vec-insert flat-vec-search flat-vec-search-batch flat-vec-count
     HnswIndex make-hnswindex hnswindex-p
     hnsw-new hnsw-build-batch hnsw-insert hnsw-search hnsw-search-filtered hnsw-delete hnsw-count
+    hnsw-slot-count hnsw-deleted-count hnsw-deleted-p
     hnsw-search-batch hnsw-search-batch-dist hnsw-dim hnsw-flat hnsw-with-flat hnsw-graph hnsw-with-slabs
     IvfSq8Index make-ivfsq8index ivfsq8index-p
     ivfsq8-train ivfsq8-train-vec ivfsq8-add ivfsq8-build ivfsq8-search ivfsq8-search-batch ivfsq8-count
@@ -441,6 +442,21 @@
   ;; Return the number of non-deleted vectors.
   (def hnsw-count ((idx HnswIndex)) -> i64
     (fx- (hnswindex-n idx) (hnswindex-ndel idx)))
+
+  ;; Return the total number of inserted vector slots (live + deleted, excluding spare capacity).
+  (def hnsw-slot-count ((idx HnswIndex)) -> i64
+    (hnswindex-n idx))
+
+  ;; Return the number of tombstoned (deleted) vector slots.
+  (def hnsw-deleted-count ((idx HnswIndex)) -> i64
+    (hnswindex-ndel idx))
+
+  ;; True when slot nid is out of bounds [0, n) or has been tombstoned via hnsw-delete.
+  (def hnsw-deleted-p ((idx HnswIndex) (nid i64)) -> bool
+    (or (fx< nid 0)
+        (fx>= nid (hnswindex-n idx))
+        (and (fx> (hnswindex-ndel idx) 0)
+             (not (fx= (u8-vec-ref (hnswindex-deleted idx) nid) 0)))))
 
   ;; Geometric level draw (P(level >= l) = M^-l) from the LCG; returns (new-state . level).
   (def- hnsw-random-level ((state i64) (m-param i64)) -> (pair i64 i64)
