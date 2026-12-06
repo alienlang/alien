@@ -1,0 +1,279 @@
+;;; Tensor trains with (left bond, physical index, right bond) row-major cores.
+;;; Algebra contracts bond spaces only; tt-to-dense is the explicit expansion.
+(module exp.tensor_tt
+  (export TT tt-shape tt-ranks tt-cores tt-new tt-decompose tt-round
+          tt-eval tt-to-dense tt-dot tt-norm tt-add tt-scale)
+  (import result :as r)
+  (import macros :as m)
+  (import exp.tensor_core :as c)
+  (import exp.linalg_core :as l)
+  (import exp.linalg_decomp :as d)
+
+  ;; Retains the physical dimensions and both endpoint ranks alongside packed cores.
+  (struct TT (shape i64-vec) (ranks i64-vec) (cores (vec f64-vec)))
+
+  ;; Narrows an integer limit only after checking its representation.
+  (def- narrow ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
+
+  ;; Respects both the requested cap and the backend's dense panel cap.
+  (def- cap ((lim c/TensorLimits)) -> i64
+    (let ((n (narrow (c/tensorlimits-elements lim))))
+      (if (fx< n (l/mat-max-elems)) n (l/mat-max-elems))))
+
+  ;; Bounds both the per-core and total compressed storage without computing a dense volume.
+  (def- budget ((sh i64-vec) (rs i64-vec) (i i64) (left i64)) -> bool
+    (if (fx>= i (len sh)) t
+      (let ((a (at rs i)) (n (at sh i)) (b (at rs (fx+ i 1))))
+        (and (fixnump a) (fx> a 0) (fixnump n) (fx> n 0) (fixnump b) (fx> b 0)
+          (fx<= a (fx/ (fx/ left b) n))
+          (budget sh rs (fx+ i 1) (fx- left (fx* (fx* a n) b)))))))
+
+  ;; Confirms each compressed buffer matches its physical and bond dimensions.
+  (def- buffers? ((sh i64-vec) (rs i64-vec) (cs (vec f64-vec)) (i i64)) -> bool
+    (or (fx>= i (len sh))
+      (let ((data (at cs i)))
+        (and (fx= (len data) (fx* (fx* (at rs i) (at sh i)) (at rs (fx+ i 1))))
+          (l/f64-vec-all-finite-p data) (buffers? sh rs cs (fx+ i 1))))))
+
+  ;; Validates arbitrary compressed cores without requiring their dense expansion to fit.
+  (def tt-new ((sh i64-vec) (rs i64-vec) (cs (vec f64-vec)) (lim c/TensorLimits)) -> (r/Result TT str)
+    (let ((n (len sh)))
+      (if (and (c/tensor-limits? lim) (fx>= n 1) (fx<= n 8) (fx= (len rs) (fx+ n 1)) (fx= (len cs) n)
+            (equal (at rs 0) 1) (equal (at rs n) 1) (budget sh rs 0 (cap lim)) (buffers? sh rs cs 0))
+        (r/Ok (make-tt sh rs cs))
+        (r/Err "tt: invalid cores, shape, bonds or storage limit"))))
+
+  ;; Applies the construction contract to values received across a public boundary.
+  (def- checked ((x TT) (lim c/TensorLimits)) -> (r/Result TT str)
+    (tt-new (tt-shape x) (tt-ranks x) (tt-cores x) lim))
+
+  ;; Multiplies panels after bounding temporary storage and contraction work.
+  (def- gemm ((a l/Matrix) (b l/Matrix) (lim c/TensorLimits)) -> (r/Result l/Matrix str)
+    (let ((count (l/checked-mul-max (l/matrix-rows a) (l/matrix-cols b) (cap lim))))
+      (if (or (fx< count 0) (fx> count (fx/ (narrow (c/tensorlimits-work lim)) (l/matrix-cols a))))
+        (r/Err "tt: contraction limit exceeded")
+        (l/mat-mul a b))))
+
+  ;; Accumulates a tail norm relative to the largest singular value to avoid squaring a poor scale.
+  (def- keep-rank ((s f64-vec) (i i64) (used f64) (peak f64) (tol f64)) -> i64
+    (if (fx<= i 0) 1
+      (let* ((v (f64/ (at s i) peak)) (next (f64+ used (f64* v v))))
+        (if (f64> (f64sqrt next) tol) (fx+ i 1)
+          (keep-rank s (fx- i 1) next peak tol)))))
+
+  ;; Packs the first k columns of U, which form the next left-isometric core.
+  (def- pack-u ((src f64-vec) (out !f64-vec) (i i64) (rows i64) (stride i64) (k i64)) -> f64-vec
+    (if (fx>= i rows) out
+      (pack-u src (l/copy-f64-into src (fx* i stride) out (fx* i k) 0 k) (fx+ i 1) rows stride k)))
+
+  ;; Packs retained right singular vectors with their singular values absorbed into them.
+  (def- pack-svt ((vt f64-vec) (s f64-vec) (out !f64-vec) (i i64) (n i64) (width i64)) -> f64-vec
+    (if (fx>= i n) out
+      (pack-svt vt s (put out i (f64* (at vt i) (at s (fx/ i width)))) (fx+ i 1) n width)))
+
+  ;; Splits an unfolding with the smallest positive rank satisfying the local SVD tail budget.
+  (def- split ((a l/Matrix) (delta f64) (lim c/TensorLimits)) -> (r/Result (pair l/Matrix l/Matrix) str)
+    (m/let-result (r/Ok r/Err) ((sv (c/tensor-thin-svd a lim)))
+      (let* ((rows (l/matrix-rows a)) (cols (l/matrix-cols a)) (s (d/svdresult-s sv)) (peak (at s 0))
+             (k (if (f64= peak 0.0) 1 (keep-rank s (fx- (len s) 1) 0.0 peak (f64/ delta peak))))
+             (u (d/svdresult-u sv)) (vt (d/svdresult-vt sv))
+             (ud (if (fx= k (len s)) (l/matrix-data u)
+                   (pack-u (l/matrix-data u) (f64-vec-make (fx* rows k) 0.0) 0 rows (len s) k)))
+             (vd (pack-svt (l/matrix-data vt) s (f64-vec-make (fx* k cols) 0.0) 0 (fx* k cols) cols)))
+        (m/let-result (r/Ok r/Err) ((next (l/mat-new k cols vd)))
+          (r/Ok (cons (l/make-matrix rows k ud) next))))))
+
+  ;; Propagates each truncated unfolding into the next mode while charging retained cores to the cap.
+  (def- decompose-loop ((sh i64-vec) (rs i64-vec) (i i64) (data f64-vec) (delta f64)
+                         (acc (list f64-vec)) (left i64) (lim c/TensorLimits)) -> (r/Result TT str)
+    (if (fx= i (fx- (len sh) 1))
+      (tt-new sh rs (apply vec (reverse (cons data acc))) lim)
+      (let* ((rows (fx* (at rs i) (at sh i))) (cols (fx/ (len data) rows)))
+        (m/let-result (r/Ok r/Err) ((parts (split (l/make-matrix rows cols data) delta lim)))
+          (let* ((u (car parts)) (ud (l/matrix-data u)) (k (l/matrix-cols u)))
+            (if (fx>= (len ud) left) (r/Err "tt: total compressed storage limit exceeded")
+              (decompose-loop sh (put rs (fx+ i 1) k) (fx+ i 1) (l/matrix-data (cdr parts)) delta
+                (cons ud acc) (fx- left (len ud)) lim)))))))
+
+  ;; Accepts positive finite relative tolerances; tolerances over one need no extra truncation.
+  (def- positive-eps? ((eps f64)) -> bool (and (l/f64-finite-p eps) (f64> eps 0.0)))
+
+  ;; Divides the energy budget equally among orthogonal truncations, avoiding eps*norm overflow.
+  (def- local-budget ((norm f64) (eps f64) (cuts i64)) -> f64
+    (f64* norm (f64/ (if (f64> eps 1.0) 1.0 eps) (f64sqrt (f64 cuts)))))
+
+  ;; Computes Oseledets TT-SVD; the discarded Frobenius tails combine in quadrature.
+  (def tt-decompose ((x c/Tensor) (eps f64) (lim c/TensorLimits)) -> (r/Result TT str)
+    (if (not (and (c/tensor-limits? lim) (positive-eps? eps))) (r/Err "tt: invalid tolerance or limits")
+      (let* ((sh (c/tensor-shape x)) (data (c/tensor-data x)) (order (len sh)))
+        (m/let-result (r/Ok r/Err) ((n (c/tensor-size sh lim)))
+          (if (fx> n (cap lim)) (r/Err "tt: dense unfolding exceeds matrix cap")
+            (m/let-result (r/Ok r/Err) ((norm (c/tensor-norm x lim)))
+              (if (fx= order 1) (tt-new sh (i64-vec-make 2 1) (vec data) lim)
+                (decompose-loop sh (i64-vec-make (fx+ order 1) 1) 0 data
+                  (local-budget norm eps (fx- order 1)) nil (cap lim) lim))))))))
+
+  ;; Selects the physical submatrix for one coordinate, leaving both bond axes intact.
+  (def- select-slice ((a f64-vec) (dst !f64-vec) (i i64) (n i64) (j i64) (w i64) (b i64)) -> f64-vec
+    (if (fx>= i n) dst
+      (let ((off (fx* (fx+ (fx* i w) j) b)))
+        (select-slice a (l/copy-f64-into a off dst (fx* i b) 0 b) (fx+ i 1) n j w b))))
+
+  ;; Checks all coordinates before selecting any slices, including packed wide lanes.
+  (def- coordinate? ((ix i64-vec) (sh i64-vec) (i i64)) -> bool
+    (or (fx>= i (len sh))
+      (let ((k (at ix i)))
+        (and (fixnump k) (fx>= k 0) (fx< k (at sh i)) (coordinate? ix sh (fx+ i 1))))))
+
+  ;; Contracts one slice per mode from left to right to evaluate an individual entry.
+  (def- eval-loop ((x TT) (ix i64-vec) (i i64) (a l/Matrix) (lim c/TensorLimits)) -> (r/Result f64 str)
+    (if (fx>= i (len ix)) (r/Ok (at (l/matrix-data a) 0))
+      (let* ((rs (tt-ranks x)) (b (at rs (fx+ i 1))) (p (at rs i))
+             (data (select-slice (at (tt-cores x) i) (f64-vec-make (fx* p b) 0.0) 0 p (at ix i)
+                     (at (tt-shape x) i) b)))
+        (m/let-result (r/Ok r/Err) ((next (gemm a (l/make-matrix p b data) lim)))
+          (eval-loop x ix (fx+ i 1) next lim)))))
+
+  ;; Evaluates a single entry in compressed space, independent of the dense volume.
+  (def tt-eval ((x TT) (ix i64-vec) (lim c/TensorLimits)) -> (r/Result f64 str)
+    (m/let-result (r/Ok r/Err) ((_ (checked x lim)))
+      (let ((sh (tt-shape x)))
+        (if (not (and (fx= (len sh) (len ix)) (coordinate? ix sh 0))) (r/Err "tt: invalid coordinates")
+          (eval-loop x ix 0 (l/make-matrix 1 1 (f64-vec-make 1 1.0)) lim)))))
+
+  ;; Contracts complete prefix panels in place of recomputing each dense entry separately.
+  (def- dense-loop ((x TT) (i i64) (prefix i64) (data f64-vec) (lim c/TensorLimits)) -> (r/Result c/Tensor str)
+    (let ((sh (tt-shape x)))
+      (if (fx>= i (len sh)) (c/tensor-new sh data lim)
+        (let* ((rs (tt-ranks x)) (p (at rs i)) (w (at sh i)) (b (at rs (fx+ i 1))))
+          (m/let-result (r/Ok r/Err) ((a (gemm (l/make-matrix prefix p data)
+                                          (l/make-matrix p (fx* w b) (at (tt-cores x) i)) lim)))
+            (dense-loop x (fx+ i 1) (fx* prefix w) (l/matrix-data a) lim))))))
+
+  ;; Materializes an explicit dense tensor, rejecting an oversized expansion before contraction.
+  (def tt-to-dense ((x TT) (lim c/TensorLimits)) -> (r/Result c/Tensor str)
+    (m/let-result (r/Ok r/Err) ((_ (checked x lim)) (n (c/tensor-size (tt-shape x) lim)))
+      (if (fx> n (cap lim)) (r/Err "tt: dense expansion exceeds matrix cap")
+        (dense-loop x 1 (at (tt-shape x) 0) (at (tt-cores x) 0) lim))))
+
+  ;; Advances the two-train environment via two GEMMs, requiring O(n*r^3) arithmetic per mode.
+  (def- dot-loop ((x TT) (y TT) (i i64) (env l/Matrix) (lim c/TensorLimits)) -> (r/Result f64 str)
+    (let ((sh (tt-shape x)))
+      (if (fx>= i (len sh)) (r/Ok (at (l/matrix-data env) 0))
+        (let* ((n (at sh i)) (a (l/matrix-rows env)) (b (l/matrix-cols env))
+               (ar (at (tt-ranks x) (fx+ i 1))) (br (at (tt-ranks y) (fx+ i 1)))
+               (xa (l/make-matrix (fx* a n) ar (at (tt-cores x) i)))
+               (yb (l/make-matrix b (fx* n br) (at (tt-cores y) i))))
+          (m/let-result (r/Ok r/Err) ((b1 (gemm env yb lim)) (ax (l/mat-transpose xa))
+                                     (next (gemm ax (l/make-matrix (fx* a n) br (l/matrix-data b1)) lim)))
+            (dot-loop x y (fx+ i 1) next lim))))))
+
+  ;; Tests shape equality in packed form without materializing an index list.
+  (def- same-shape? ((a i64-vec) (b i64-vec) (i i64)) -> bool
+    (and (fx= (len a) (len b))
+      (or (fx>= i (len a)) (and (equal (at a i) (at b i)) (same-shape? a b (fx+ i 1))))))
+
+  ;; Computes a compressed Frobenius inner product between trains with independent bond ranks.
+  (def tt-dot ((x TT) (y TT) (lim c/TensorLimits)) -> (r/Result f64 str)
+    (m/let-result (r/Ok r/Err) ((_ (checked x lim)) (_ (checked y lim)))
+      (if (not (same-shape? (tt-shape x) (tt-shape y) 0)) (r/Err "tt: dot shape mismatch")
+        (dot-loop x y 0 (l/make-matrix 1 1 (f64-vec-make 1 1.0)) lim))))
+
+  ;; Combines interior ranks while keeping both endpoint ranks equal to one.
+  (def- sum-ranks ((a i64-vec) (b i64-vec) (out !i64-vec) (i i64)) -> i64-vec
+    (if (fx>= i (fx- (len a) 1)) out
+      (sum-ranks a b (put out i (fx+ (at a i) (at b i))) (fx+ i 1))))
+
+  ;; Holds the rank splits and flags for one direct-sum core.
+  (struct Join (w i64) (left i64) (right i64) (al i64) (ar i64) (bl i64) (br i64) (first? bool) (last? bool))
+
+  ;; Fills a direct-sum core: horizontal at the start, block diagonal inside, vertical at the end.
+  (def- join-fill ((aa f64-vec) (bb f64-vec) (out !f64-vec) (i i64) (end i64) (j Join)) -> f64-vec
+    (if (fx>= i end) out
+      (let* ((rr (join-right j)) (w (join-w j)) (al (join-al j)) (ar (join-ar j)) (br (join-br j))
+             (row (fx/ i (fx* w rr))) (k (fxmod (fx/ i rr) w)) (col (fxmod i rr))
+             (av (if (and (fx< row al) (fx< col ar)) (at aa (fx+ (fx* (fx+ (fx* row w) k) ar) col)) 0.0))
+             (bv (if (and (or (join-first? j) (fx>= row al)) (or (join-last? j) (fx>= col ar)))
+                   (let ((r2 (if (join-first? j) 0 (fx- row al))) (c2 (if (join-last? j) 0 (fx- col ar))))
+                     (at bb (fx+ (fx* (fx+ (fx* r2 w) k) br) c2))) 0.0)))
+        (join-fill aa bb (put out i (f64+ av bv)) (fx+ i 1) end j))))
+
+  ;; Constructs all direct-sum cores after the aggregate output budget has been checked.
+  (def- add-loop ((x TT) (y TT) (rs i64-vec) (i i64) (acc (list f64-vec)) (lim c/TensorLimits)) -> (r/Result TT str)
+    (let ((sh (tt-shape x)))
+      (if (fx>= i (len sh)) (tt-new sh rs (apply vec (reverse acc)) lim)
+        (let* ((a (tt-ranks x)) (b (tt-ranks y)) (w (at sh i)) (jl (at rs i)) (jr (at rs (fx+ i 1)))
+               (j (make-join w jl jr (at a i) (at a (fx+ i 1)) (at b i) (at b (fx+ i 1))
+                    (fx= i 0) (fx= (fx+ i 1) (len sh))))
+               (n (fx* (fx* jl w) jr))
+               (data (join-fill (at (tt-cores x) i) (at (tt-cores y) i) (f64-vec-make n 0.0) 0 n j)))
+          (add-loop x y rs (fx+ i 1) (cons data acc) lim)))))
+
+  ;; Tests exact numeric equality of two finite packed core buffers.
+  (def- same-core? ((a f64-vec) (b f64-vec) (i i64)) -> bool
+    (or (fx>= i (len a)) (and (f64= (at a i) (at b i)) (same-core? a b (fx+ i 1)))))
+
+  ;; Detects a common right environment so exact opposites can cancel before any rounding.
+  (def- common-tail? ((a (vec f64-vec)) (b (vec f64-vec)) (i i64)) -> bool
+    (or (fx>= i (len a))
+      (and (same-core? (at a i) (at b i) 0) (common-tail? a b (fx+ i 1)))))
+
+  ;; Adds trains by direct sum, or by combining first cores when they share the entire right environment.
+  (def tt-add ((x TT) (y TT) (lim c/TensorLimits)) -> (r/Result TT str)
+    (m/let-result (r/Ok r/Err) ((_ (checked x lim)) (_ (checked y lim)))
+      (let* ((sh (tt-shape x)) (xr (tt-ranks x)) (yr (tt-ranks y)) (a (tt-cores x)) (b (tt-cores y)))
+        (cond
+          ((not (same-shape? sh (tt-shape y) 0)) (r/Err "tt: add shape mismatch"))
+          ((and (same-shape? xr yr 0) (common-tail? a b 1))
+           (tt-new sh xr (put a 0 (f64-vec-add (at a 0) (at b 0))) lim))
+          (t (let ((rs (sum-ranks xr yr (i64-vec-make (len xr) 1) 1)))
+               (if (budget sh rs 0 (cap lim)) (add-loop x y rs 0 nil lim)
+                 (r/Err "tt: addition exceeds compressed storage limit"))))))))
+
+  ;; Scales just the leading core, retaining the compressed shape and bond ranks.
+  (def tt-scale ((x TT) (alpha f64) (lim c/TensorLimits)) -> (r/Result TT str)
+    (if (not (l/f64-finite-p alpha)) (r/Err "tt: non-finite scale")
+      (m/let-result (r/Ok r/Err) ((_ (checked x lim)))
+        (let ((cs (tt-cores x)))
+          (tt-new (tt-shape x) (tt-ranks x) (put cs 0 (f64-vec-scale (at cs 0) alpha)) lim)))))
+
+  ;; Orthogonalizes current core rows via Householder QR on its transpose, transferring R left.
+  (def- right-loop ((x TT) (i i64) (lim c/TensorLimits)) -> (r/Result TT str)
+    (if (fx<= i 0) (r/Ok x)
+      (let* ((sh (tt-shape x)) (rs (tt-ranks x)) (cs (tt-cores x)) (j (fx- i 1))
+             (a (at rs i)) (b (at rs (fx+ i 1))) (w (at sh i)) (p (fx* (at sh j) (at rs j))))
+        (m/let-result (r/Ok r/Err) ((tr (l/mat-transpose (l/make-matrix a (fx* w b) (at cs i))))
+                                   (qr (c/tensor-thin-qr tr lim))
+                                   (qt (l/mat-transpose (d/qrfactor-q qr)))
+                                   (rt (l/mat-transpose (d/qrfactor-r qr)))
+                                   (prev (gemm (l/make-matrix p a (at cs j)) rt lim)))
+          (right-loop (make-tt sh (put rs i (l/matrix-rows qt))
+                        (put (put cs i (l/matrix-data qt)) j (l/matrix-data prev))) j lim)))))
+
+  ;; Reads the norm of a right-canonical train from only its first core.
+  (def- canonical-norm ((x TT)) -> (r/Result f64 str)
+    (let ((a (at (tt-cores x) 0))) (l/mat-norm-fro (l/make-matrix 1 (len a) a))))
+
+  ;; Computes a scale-safe norm without subtracting large, cancelling Gram terms.
+  (def tt-norm ((x TT) (lim c/TensorLimits)) -> (r/Result f64 str)
+    (m/let-result (r/Ok r/Err) ((_ (checked x lim)) (q (right-loop x (fx- (len (tt-shape x)) 1) lim)))
+      (canonical-norm q)))
+
+  ;; Truncates each left unfolding and absorbs the remainder into the following core.
+  (def- left-loop ((x TT) (i i64) (delta f64) (lim c/TensorLimits)) -> (r/Result TT str)
+    (let* ((sh (tt-shape x)) (rs (tt-ranks x)) (cs (tt-cores x)) (j (fx+ i 1)))
+      (if (fx>= j (len sh)) (r/Ok x)
+        (let* ((a (at rs i)) (b (at rs j)) (w (at sh i)) (n (fx* (at sh j) (at rs (fx+ j 1)))))
+          (m/let-result (r/Ok r/Err) ((parts (split (l/make-matrix (fx* a w) b (at cs i)) delta lim))
+                                     (next (gemm (cdr parts) (l/make-matrix b n (at cs j)) lim)))
+            (left-loop (make-tt sh (put rs j (l/matrix-cols (car parts)))
+                         (put (put cs i (l/matrix-data (car parts))) j (l/matrix-data next))) j delta lim))))))
+
+  ;; Rounds in compressed space using right-to-left Householder QR and left-to-right local SVDs.
+  (def tt-round ((x TT) (eps f64) (lim c/TensorLimits)) -> (r/Result TT str)
+    (if (not (positive-eps? eps)) (r/Err "tt: invalid rounding tolerance")
+      (m/let-result (r/Ok r/Err) ((_ (checked x lim)))
+        (let ((cuts (fx- (len (tt-shape x)) 1)))
+          (if (fx= cuts 0) (r/Ok x)
+            (m/let-result (r/Ok r/Err) ((q (right-loop x cuts lim)) (norm (canonical-norm q)))
+              (left-loop q 0 (local-budget norm eps cuts) lim))))))))

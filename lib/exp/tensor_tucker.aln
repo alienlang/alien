@@ -1,0 +1,323 @@
+;;; Tucker and CP decompositions. All contractions use exp.tensor_core axis order.
+(module exp.tensor_tucker
+  (export Tucker tucker-factors tucker-core
+          CpResult cpresult-factors cpresult-errors
+          tensor-hosvd tensor-st-hosvd tensor-hooi tensor-tucker-reconstruct
+          tensor-cp-als tensor-cp-reconstruct)
+  (import result :as r)
+  (import macros :as m)
+  (import exp.tensor_core :as c)
+  (import exp.linalg_core :as l)
+  (import exp.linalg_decomp :as d)
+
+  ;; Holds the multilinear coordinates and the orthonormal factors in mode order.
+  (struct Tucker (core c/Tensor) (factors (vec l/Matrix)))
+
+  ;; Holds CP factors (weights absorbed into mode zero) and accepted relative residuals.
+  (struct CpResult (factors (vec l/Matrix)) (errors f64-vec))
+
+  ;; Narrows configuration integers after the public validation boundary.
+  (def- narrow ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
+
+  ;; Checks per-mode target ranks, including workspace for a basis wider than thin U.
+  (def- ranks? ((sh i64-vec) (ranks i64-vec) (i i64) (lim c/TensorLimits)) -> bool
+    (or (fx>= i (len sh))
+      (let ((n (at sh i)) (k (at ranks i)) (cap (narrow (c/tensorlimits-elements lim))))
+        (and (fixnump k) (fx> k 0) (fx<= k n) (fx<= k (fx/ cap n))
+          (fx<= k (fx/ (l/mat-max-elems) n)) (ranks? sh ranks (fx+ i 1) lim)))))
+
+  ;; Validates the input and every Tucker rank before doing any factorization.
+  (def- tucker-check ((x c/Tensor) (ranks i64-vec) (lim c/TensorLimits)) -> (r/Result i64 str)
+    (let ((sh (c/tensor-shape x)))
+      (m/let-result (r/Ok r/Err) ((n (c/tensor-size sh lim)))
+        (if (and (fx= (len sh) (len ranks)) (ranks? sh ranks 0 lim) (fx<= n (l/mat-max-elems))
+              (fx= n (len (c/tensor-data x))) (l/f64-vec-all-finite-p (c/tensor-data x)))
+          (r/Ok n) (r/Err "tucker: invalid ranks or input")))))
+
+  ;; Copies the left panel, extending it with zero columns if an orthogonal completion is needed.
+  (def- panel ((src f64-vec) (out !f64-vec) (rows i64) (cols i64) (want i64) (i i64)) -> f64-vec
+    (if (fx>= i rows) out
+      (panel src (l/copy-f64-into src (fx* i cols) out (fx* i want) 0 (if (fx< cols want) cols want))
+        rows cols want (fx+ i 1))))
+
+  ;; Selects leading left singular vectors and completes the ambient space for tall unfoldings.
+  (def- leading ((u l/Matrix) (want i64) (lim c/TensorLimits)) -> (r/Result l/Matrix str)
+    (let ((rows (l/matrix-rows u)) (cols (l/matrix-cols u)))
+      (if (fx= want cols) (r/Ok u)
+        (let ((count (fx* rows want)))
+          (if (and (fx> want cols) (fx> want (fx/ (narrow (c/tensorlimits-work lim)) count)))
+            (r/Err "tucker: basis completion work limit exceeded")
+            (let ((a (l/make-matrix rows want (panel (l/matrix-data u) (f64-vec-make count 0.0) rows cols want 0))))
+              (if (fx< want cols) (r/Ok a)
+                (m/let-result (r/Ok r/Err) ((qr (c/tensor-thin-qr a lim)))
+                  (r/Ok (d/qrfactor-q qr))))))))))
+
+  ;; Extracts a leading left subspace straight from a mode unfolding (no Gram condition squaring).
+  (def- basis ((x c/Tensor) (mode i64) (want i64) (lim c/TensorLimits)) -> (r/Result l/Matrix str)
+    (m/let-result (r/Ok r/Err) ((a (c/tensor-unfold x mode lim)) (sv (c/tensor-thin-svd a lim)))
+      (leading (d/svdresult-u sv) want lim)))
+
+  ;; Builds factors from independent unfoldings or successively projected ones.
+  (def- hosvd-loop ((x c/Tensor) (g c/Tensor) (ranks i64-vec) (i i64) (acc (list l/Matrix))
+                    (sequential? bool) (lim c/TensorLimits)) -> (r/Result Tucker str)
+    (if (fx>= i (len ranks)) (r/Ok (make-tucker g (apply vec (reverse acc))))
+      (m/let-result (r/Ok r/Err) ((u (basis (if sequential? g x) i (at ranks i) lim))
+                                 (ut (l/mat-transpose u))
+                                 (next (c/tensor-mode-prod g i ut lim)))
+        (hosvd-loop x next ranks (fx+ i 1) (cons u acc) sequential? lim))))
+
+  ;; Forms the HOSVD factors from the original tensor and projects its exact multilinear core.
+  (def tensor-hosvd ((x c/Tensor) (ranks i64-vec) (lim c/TensorLimits)) -> (r/Result Tucker str)
+    (m/let-result (r/Ok r/Err) ((_ (tucker-check x ranks lim)))
+      (hosvd-loop x x ranks 0 nil nil lim)))
+
+  ;; Forms the ST-HOSVD, reducing intermediate unfoldings by projecting in mode order.
+  (def tensor-st-hosvd ((x c/Tensor) (ranks i64-vec) (lim c/TensorLimits)) -> (r/Result Tucker str)
+    (m/let-result (r/Ok r/Err) ((_ (tucker-check x ranks lim)))
+      (hosvd-loop x x ranks 0 nil t lim)))
+
+  ;; Expands the core through its factors or projects the input, optionally omitting one mode.
+  (def- apply-factors ((x c/Tensor) (as (vec l/Matrix)) (i i64) (skip i64) (transpose? bool)
+                       (lim c/TensorLimits)) -> (r/Result c/Tensor str)
+    (cond
+      ((fx>= i (len as)) (r/Ok x))
+      ((fx= i skip) (apply-factors x as (fx+ i 1) skip transpose? lim))
+      (t (m/let-result (r/Ok r/Err) ((a (if transpose? (l/mat-transpose (at as i)) (r/Ok (at as i))))
+                                    (next (c/tensor-mode-prod x i a lim)))
+           (apply-factors next as (fx+ i 1) skip transpose? lim)))))
+
+  ;; Reconstructs the tensor without changing the factors or their core.
+  (def tensor-tucker-reconstruct ((tk Tucker) (lim c/TensorLimits)) -> (r/Result c/Tensor str)
+    (let* ((g (tucker-core tk)) (as (tucker-factors tk)) (sh (c/tensor-shape g)))
+      (if (not (fx= (len sh) (len as))) (r/Err "tucker: invalid factor count")
+        (m/let-result (r/Ok r/Err) ((_ (c/tensor-new sh (c/tensor-data g) lim)))
+          (apply-factors g as 0 -1 nil lim)))))
+
+  ;; Computes a norm of the explicit residual rather than subtracting nearly equal squared norms.
+  (def- residual ((x c/Tensor) (y c/Tensor) (lim c/TensorLimits)) -> (r/Result f64 str)
+    (let* ((a (c/tensor-data x)) (b (c/tensor-data y)) (n (len a)))
+      (m/let-result (r/Ok r/Err) ((err (l/mat-sub (l/make-matrix 1 n a) (l/make-matrix 1 n b)))
+                                 (z (c/tensor-new (c/tensor-shape x) (l/matrix-data err) lim)))
+        (c/tensor-norm z lim))))
+
+  ;; Updates one orthogonal factor against all other factors, using the newest available subspaces.
+  (def- hooi-sweep ((x c/Tensor) (ranks i64-vec) (as (vec l/Matrix)) (i i64) (lim c/TensorLimits)) -> (r/Result Tucker str)
+    (if (fx>= i (len as))
+      (m/let-result (r/Ok r/Err) ((g (apply-factors x as 0 -1 t lim))) (r/Ok (make-tucker g as)))
+      (m/let-result (r/Ok r/Err) ((p (apply-factors x as 0 i t lim))
+                                 (u (basis p i (at ranks i) lim)))
+        (hooi-sweep x ranks (put as i u) (fx+ i 1) lim))))
+
+  ;; Rejects a non-improving sweep so returned HOOI is never worse than its initializer.
+  (def- hooi-loop ((x c/Tensor) (ranks i64-vec) (tk Tucker) (err f64) (left i64) (tol f64)
+                   (lim c/TensorLimits)) -> (r/Result Tucker str)
+    (if (or (fx<= left 0) (f64= err 0.0)) (r/Ok tk)
+      (m/let-result (r/Ok r/Err) ((next (hooi-sweep x ranks (tucker-factors tk) 0 lim))
+                                 (a (tensor-tucker-reconstruct next lim)) (e (residual x a lim)))
+        (cond
+          ((f64> e err) (r/Ok tk))
+          ((not (f64> (f64- 1.0 (f64/ e err)) tol)) (r/Ok next))
+          (t (hooi-loop x ranks next e (fx- left 1) tol lim))))))
+
+  ;; Refines an ST-HOSVD with bounded alternating orthogonal projections and a relative stopping rule.
+  (def tensor-hooi ((x c/Tensor) (ranks i64-vec) (sweeps int) (tol f64) (lim c/TensorLimits)) -> (r/Result Tucker str)
+    (if (not (and (c/tensor-limits? lim) (fixnump sweeps) (fx>= sweeps 0)
+               (fx<= sweeps (narrow (c/tensorlimits-sweeps lim))) (l/f64-finite-p tol) (not (f64< tol 0.0))))
+      (r/Err "tucker: invalid HOOI controls")
+      (m/let-result (r/Ok r/Err) ((init (tensor-st-hosvd x ranks lim))
+                                 (a (tensor-tucker-reconstruct init lim)) (e (residual x a lim)))
+        (hooi-loop x ranks init e (narrow sweeps) tol lim))))
+
+  ;; Validates an entire CP model before assembling intermediates for its Khatri-Rao product.
+  (def- cp-shape ((as (vec l/Matrix)) (rank i64) (i i64) (sh !i64-vec) (lim c/TensorLimits)) -> (r/Result i64-vec str)
+    (if (fx>= i (len as)) (r/Ok sh)
+      (let ((a (at as i)))
+        (m/let-result (r/Ok r/Err) ((_ (c/tensor-matrix-check a lim)))
+          (if (not (fx= (l/matrix-cols a) rank)) (r/Err "cp: inconsistent factor rank")
+            (cp-shape as rank (fx+ i 1) (put sh i (l/matrix-rows a)) lim))))))
+
+  ;; Builds the ordered product of factor rows for all modes except zero.
+  (def- cp-kr ((as (vec l/Matrix)) (i i64) (a l/Matrix) (lim c/TensorLimits)) -> (r/Result l/Matrix str)
+    (if (fx>= i (len as)) (r/Ok a)
+      (m/let-result (r/Ok r/Err) ((p (c/tensor-khatri-rao a (at as i) lim)))
+        (cp-kr as (fx+ i 1) p lim))))
+
+  ;; Sums the outer products of corresponding factor columns in canonical axis order.
+  (def tensor-cp-reconstruct ((as (vec l/Matrix)) (lim c/TensorLimits)) -> (r/Result c/Tensor str)
+    (let ((order (len as)))
+      (if (not (and (c/tensor-limits? lim) (fx>= order 2) (fx<= order 8)))
+        (r/Err "cp: invalid limits or factor count")
+        (m/let-result (r/Ok r/Err) ((_ (c/tensor-matrix-check (at as 0) lim)))
+          (let ((rank (l/matrix-cols (at as 0))))
+            (m/let-result (r/Ok r/Err) ((sh (cp-shape as rank 0 (i64-vec-make order 0) lim))
+                                       (n (c/tensor-size sh lim)))
+              (if (or (fx> n (l/mat-max-elems)) (fx> rank (fx/ (narrow (c/tensorlimits-work lim)) n)))
+                (r/Err "cp: reconstruction limit exceeded")
+                (m/let-result (r/Ok r/Err) ((kr (cp-kr as 2 (at as 1) lim)) (kt (l/mat-transpose kr))
+                                           (a (l/mat-mul (at as 0) kt)))
+                  (c/tensor-new sh (l/matrix-data a) lim)))))))))
+
+  ;; Fills an initialization panel from a deterministic Park-Miller stream, independent of GC/target.
+  (def- seed-panel ((out !f64-vec) (n i64) (k i64) (state i64)) -> f64-vec
+    (if (fx>= k n) out
+      (let ((next (fxmod (fx* state 48271) 2147483647)))
+        (seed-panel (put out k (f64- (f64/ (f64 next) 1073741823.5) 1.0)) n (fx+ k 1) next))))
+
+  ;; Checks factor, Gram, Khatri-Rao and MTTKRP allocation/work before initializing ALS.
+  (def- cp-budget? ((sh i64-vec) (n i64) (rank i64) (i i64) (cap i64) (work i64)) -> bool
+    (or (fx>= i (len sh))
+      (let ((w (at sh i)))
+        (and (fx<= rank (fx/ cap w)) (fx<= rank (fx/ cap (fx/ n w)))
+          (fx<= rank (fx/ (fx/ work rank) w))
+          (cp-budget? sh n rank (fx+ i 1) cap work)))))
+
+  ;; Creates mode-specific nonsymmetric seeds so equal-size modes do not start in lockstep.
+  (def- seed-factors ((sh i64-vec) (rank i64) (i i64) (acc (list l/Matrix))) -> (vec l/Matrix)
+    (if (fx>= i (len sh)) (apply vec (reverse acc))
+      (let* ((w (at sh i)) (n (fx* w rank)) (data (seed-panel (f64-vec-make n 0.0) n 0 (fx+ 1987 (fx* 7919 i)))))
+        (seed-factors sh rank (fx+ i 1) (cons (l/make-matrix w rank data) acc)))))
+
+  ;; Computes the Hadamard product of the other normal matrices, not an explicit inverse.
+  (def- gram-products ((as (vec l/Matrix)) (j i64) (skip i64) (g f64-vec)) -> (r/Result f64-vec str)
+    (cond
+      ((fx>= j (len as)) (r/Ok g))
+      ((fx= j skip) (gram-products as (fx+ j 1) skip g))
+      (t (let ((a (at as j)))
+           (m/let-result (r/Ok r/Err) ((atp (l/mat-transpose a)) (gram (l/mat-mul atp a)))
+             (gram-products as (fx+ j 1) skip (f64-vec-mul g (l/matrix-data gram))))))))
+
+  ;; Regularizes the diagonal only, preserving the symmetry of the normal matrix.
+  (def- ridge-diag ((a !f64-vec) (stride i64) (n i64) (i i64) (ridge f64)) -> f64-vec
+    (if (fx>= i n) a
+      (let ((v (f64+ (at a i) ridge))) (ridge-diag (put a i v) stride n (fx+ i stride) ridge))))
+
+  ;; Applies the reciprocal of the resolved singular values, discarding null-space rows.
+  (def- inverse-sigma ((src f64-vec) (s f64-vec) (out !f64-vec) (width i64) (i i64) (cutoff f64)) -> f64-vec
+    (if (fx>= i (len src)) out
+      (let ((v (at s (fx/ i width))))
+        (inverse-sigma src s (put out i (if (f64> v cutoff) (f64/ (at src i) v) 0.0)) width (fx+ i 1) cutoff))))
+
+  ;; Computes the minimum-norm normal-system solution when an unregularized model is overranked.
+  (def- cp-gram-pseudoinverse ((g l/Matrix) (rhs l/Matrix) (lim c/TensorLimits)) -> (r/Result l/Matrix str)
+    (m/let-result (r/Ok r/Err) ((sv (c/tensor-thin-svd g lim)) (ut (l/mat-transpose (d/svdresult-u sv)))
+                               (y (l/mat-mul ut rhs)) (v (l/mat-transpose (d/svdresult-vt sv))))
+      (let* ((s (d/svdresult-s sv)) (width (l/matrix-cols y)) (yd (l/matrix-data y))
+             (tol (f64* (f64* (f64 (len s)) (l/mat-eps)) (at s 0)))
+             (z (inverse-sigma yd s (f64-vec-make (len yd) 0.0) width 0 tol)))
+        (l/mat-mul v (l/make-matrix (l/matrix-rows y) width z)))))
+
+  ;; Keeps the usual pivoted LU path, falling back only on a singular unregularized Gram matrix.
+  (def- cp-gram-solve ((g l/Matrix) (rhs l/Matrix) (ridge f64) (lim c/TensorLimits)) -> (r/Result l/Matrix str)
+    (match (d/lu-solve-mat g rhs)
+      ((r/Ok a) (r/Ok a))
+      ((r/Err msg)
+       (if (and (f64= ridge 0.0) (equal msg "linalg: singular matrix"))
+         (cp-gram-pseudoinverse g rhs lim)
+         (r/Err msg)))))
+
+  ;; Solves one matrix normal equation against all fibers of the selected mode.
+  (def- cp-update ((x c/Tensor) (as (vec l/Matrix)) (mode i64) (rank i64) (ridge f64)
+                   (lim c/TensorLimits)) -> (r/Result l/Matrix str)
+    (let ((n (fx* rank rank)))
+      (m/let-result (r/Ok r/Err) ((p (c/tensor-mttkrp x mode as lim)) (rhs (l/mat-transpose p))
+                                 (g (gram-products as 0 mode (f64-vec-make n 1.0)))
+                                 (gm (l/mat-new rank rank (ridge-diag (f64-vec-scale g 1.0) (fx+ rank 1) n 0 ridge)))
+                                 (a (cp-gram-solve gm rhs ridge lim)))
+        (l/mat-transpose a))))
+
+  ;; Measures a column with a scaled Frobenius norm to avoid squaring large factors.
+  (def- norms ((a (vec f64-vec)) (w !f64-vec) (i i64)) -> (r/Result f64-vec str)
+    (if (fx>= i (len a)) (r/Ok w)
+      (let ((v (at a i)))
+        (m/let-result (r/Ok r/Err) ((n (l/mat-norm-fro (l/make-matrix 1 (len v) v))))
+          (norms a (put w i (if (f64= n 0.0) 1.0 n)) (fx+ i 1))))))
+
+  ;; Divides the updated factor by its column norms or transfers those norms to mode zero.
+  (def- rescale ((src f64-vec) (out !f64-vec) (w f64-vec) (i i64) (divide? bool)) -> f64-vec
+    (if (fx>= i (len src)) out
+      (let ((v (at src i)) (s (at w (fxmod i (len w)))))
+        (if divide?
+          (rescale src (put out i (f64/ v s)) w (fx+ i 1) divide?)
+          (rescale src (put out i (f64* v s)) w (fx+ i 1) divide?)))))
+
+  ;; Renormalizes without changing the represented CP tensor, concentrating weights in mode zero.
+  (def- normalize-update ((as (vec l/Matrix)) (a l/Matrix) (i i64) (lim c/TensorLimits)) -> (r/Result (vec l/Matrix) str)
+    (if (fx= i 0) (r/Ok (put as i a))
+      (let* ((a0 (at as 0)) (ad (l/matrix-data a)) (a0d (l/matrix-data a0)) (rank (l/matrix-cols a)))
+        (m/let-result (r/Ok r/Err) ((w (norms (l/mat-to-cols a) (f64-vec-make rank 0.0) 0))
+                                   (au (l/mat-new (l/matrix-rows a) rank (rescale ad (f64-vec-make (len ad) 0.0) w 0 t)))
+                                   (a0u (l/mat-new (l/matrix-rows a0) rank (rescale a0d (f64-vec-make (len a0d) 0.0) w 0 nil))))
+          (r/Ok (put (put as 0 a0u) i au))))))
+
+  ;; Runs one Gauss-Seidel sweep, with later modes seeing all earlier updates.
+  (def- cp-sweep ((x c/Tensor) (as (vec l/Matrix)) (rnk i64) (i i64) (ridge f64)
+                  (lim c/TensorLimits)) -> (r/Result (vec l/Matrix) str)
+    (if (fx>= i (len as)) (r/Ok as)
+      (m/let-result (r/Ok r/Err) ((a (cp-update x as i rnk ridge lim))
+                                 (next (normalize-update as a i lim)))
+        (cp-sweep x next rnk (fx+ i 1) ridge lim))))
+
+  ;; Keeps only accepted sweeps; relative errors never increase even with a ridge term.
+  (def- cp-loop ((x c/Tensor) (as (vec l/Matrix)) (rnk i64) (left i64) (ridge f64) (tol f64)
+                 (norm f64) (last f64) (hist (list f64)) (lim c/TensorLimits)) -> (r/Result CpResult str)
+    (if (or (fx<= left 0) (f64= last 0.0))
+      (r/Ok (make-cpresult as (f64-vec-from-list (reverse hist))))
+      (m/let-result (r/Ok r/Err) ((next (cp-sweep x as rnk 0 ridge lim))
+                                 (approx (tensor-cp-reconstruct next lim)) (err (residual x approx lim)))
+        (let ((rel (f64/ err norm)))
+          (cond
+            ((not (l/f64-finite-p rel)) (r/Err "cp: relative residual overflow"))
+            ((f64> rel last) (r/Ok (make-cpresult as (f64-vec-from-list (reverse hist)))))
+            ((or (not (f64> rel tol)) (not (f64> (f64- last rel) (f64* tol last))))
+             (r/Ok (make-cpresult next (f64-vec-from-list (reverse (cons rel hist))))))
+            (t (cp-loop x next rnk (fx- left 1) ridge tol norm rel (cons rel hist) lim)))))))
+
+  ;; Checks a warm start against the input dimensions or picks the deterministic default seed.
+  (def- cp-initial ((init (vec l/Matrix)) (sh i64-vec) (rank i64) (lim c/TensorLimits)) -> (r/Result (vec l/Matrix) str)
+    (cond
+      ((fx= (len init) 0) (r/Ok (seed-factors sh rank 0 nil)))
+      ((not (fx= (len init) (len sh))) (r/Err "cp: wrong number of initial factors"))
+      (t (m/let-result (r/Ok r/Err) ((shape (cp-shape init rank 0 (i64-vec-make (len sh) 0) lim)))
+           (if (equal sh shape) (r/Ok init)
+             (r/Err "cp: initial factor dimensions do not match input"))))))
+
+  ;; Changes only mode zero, preserving the scale of every other CP factor.
+  (def- cp-scale-first ((as (vec l/Matrix)) (s1 f64) (s2 f64)) -> (r/Result (vec l/Matrix) str)
+    (if (and (f64= s1 1.0) (f64= s2 1.0)) (r/Ok as)
+      (let* ((a (at as 0)) (data (l/scale-f64-vec-2step (l/matrix-data a) s1 s2)))
+        (m/let-result (r/Ok r/Err) ((scaled (l/mat-new (l/matrix-rows a) (l/matrix-cols a) data)))
+          (r/Ok (put as 0 scaled))))))
+
+  ;; Runs ALS in unit scale and restores the original units without changing the relative fit history.
+  (def- cp-normalized ((x c/Tensor) (k i64) (init (vec l/Matrix)) (sweeps i64) (tol f64) (ridge f64)
+                       (lim c/TensorLimits)) -> (r/Result CpResult str)
+    (let* ((sh (c/tensor-shape x)) (data (c/tensor-data x)) (peak (l/vec-max-abs data 0 (len data) 0.0)))
+      (if (f64= peak 0.0) (r/Err "cp: cannot fit a zero input")
+        (let* ((sf (l/pow2-unit-factors peak))
+               (sd (l/scale-f64-vec-2step data (at sf 0) (at sf 1))))
+          (m/let-result (r/Ok r/Err) ((scaled (c/tensor-new sh sd lim))
+                                     (norm (c/tensor-norm scaled lim))
+                                     (seed (cp-initial init sh k lim))
+                                     (as (if (fx= (len init) 0) (r/Ok seed) (cp-scale-first seed (at sf 0) (at sf 1))))
+                                     (a (tensor-cp-reconstruct as lim)) (err (residual scaled a lim)))
+            (let ((rel (f64/ err norm)))
+              (if (not (l/f64-finite-p rel)) (r/Err "cp: initial relative residual overflow")
+                (m/let-result (r/Ok r/Err) ((fit (cp-loop scaled as k sweeps ridge tol norm rel (list rel) lim))
+                                           (out (cp-scale-first (cpresult-factors fit) (at sf 2) (at sf 3))))
+                  (r/Ok (make-cpresult out (cpresult-errors fit)))))))))))
+
+  ;; Fits in normalized units so a fixed diagonal ridge is meaningful at any input scale.
+  (def tensor-cp-als ((x c/Tensor) (rank int) (init (vec l/Matrix)) (sweeps int) (tol f64) (ridge f64)
+                      (lim c/TensorLimits)) -> (r/Result CpResult str)
+    (if (not (and (c/tensor-limits? lim) (fixnump rank) (fx> rank 0) (fixnump sweeps) (fx> sweeps 0)
+               (fx<= sweeps (narrow (c/tensorlimits-sweeps lim)))
+               (l/f64-finite-p tol) (not (f64< tol 0.0)) (l/f64-finite-p ridge) (not (f64< ridge 0.0))))
+      (r/Err "cp: invalid ALS controls")
+      (let* ((sh (c/tensor-shape x)) (k (narrow rank)) (work (narrow (c/tensorlimits-work lim)))
+             (cap (if (fx< (narrow (c/tensorlimits-elements lim)) (l/mat-max-elems)) (narrow (c/tensorlimits-elements lim)) (l/mat-max-elems))))
+        (m/let-result (r/Ok r/Err) ((n (c/tensor-size sh lim)))
+          (if (not (and (fx>= (len sh) 2) (fx<= n cap) (fx<= k (fx/ cap k))
+                     (fx<= k (fx/ work n)) (cp-budget? sh n k 0 cap work)))
+            (r/Err "cp: decomposition limit exceeded")
+            (m/let-result (r/Ok r/Err) ((valid (c/tensor-new sh (c/tensor-data x) lim)))
+              (cp-normalized valid k init (narrow sweeps) tol ridge lim))))))))
