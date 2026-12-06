@@ -2,7 +2,6 @@
   (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))
   (max-waivers 0)
   (files
-    ("lib/acr_http.aln" 2944)
     ("src/xa_acr_reactor.aln" 6764)
     ("src/xa_comp_mod.aln" 16116))
   (funcs
