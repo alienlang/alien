@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 115 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1897,6 +1897,12 @@ export function xaBeX64EmitStorex(args: unknown, valtbl: unknown, locMap: unknow
       const __th_2 = xaBeX64LoadOpGpr(opVal, 11n, locMap, vmap, fr, null, dataMap, __th_1);
       return xaBeX64Emit(((dispVal === 0n) ? [sibOp, bg, ig, 11n] : [sibOp, bg, ig, 11n, dispVal]), __th_2);
     }
+  } else if (((al_equal(mty, "f64") || al_equal(mty, "f32")) &&
+    al_truthy(vVarP) &&
+    (xaBeX64OpXmmId(vXloc) >= 0n))) {
+    const __th_1 = st;
+    const __th_2 = xaBeX64EmitIdxAddrClean(11n, opBase, opIdx, opSc, opDisp, locMap, vmap, fr, dataMap, __th_1);
+    return xaBeX64StoreToMem(mty, 11n, 0n, opVal, null, locMap, vmap, fr, dataMap, __th_2);
   } else {
     const areg = xaBeX64PickGprTemp(((vg >= 0n) ? [vg] : null));
     const tmp0 = xaBeX64FrTmp0(fr);
@@ -3043,13 +3049,48 @@ export function xaBeX64EmitCallClo(dsts: unknown, args: unknown, locMap: unknown
   }
 }
 
-/** Lower call.rt using either GC-staged (argc, argv) for variadic runtime entries or fixed SysV setup. */
+/**
+ * Lower call.rt using either GC-staged (argc, argv) for variadic runtime entries or fixed SysV setup.
+ * Inline x86-64 fast path for `call.rt rt_w1d_in_nursery(obj) -> i64`: tests
+ * `obj >=u gs:[16]` (nursery-start), `obj >=u gs:[65488]` (arena-base), and
+ * `obj <u r13` (pinned heap limit == nursery-end) using only clean TC slots
+ * (`xav-tc-clean-p`) and scratch regs r10/r11 (zero call, zero XMM/GPR spills).
+ */
+// local
+function xaBeX64EmitInNursery(d0: unknown, opObj: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
+  const dloc = xaBeX64VregLoc(xaAirVDstName(d0), locMap, vmap, fr);
+  const dg = xaBeX64OpGprId(dloc);
+  const rd = ((dg >= 0n) ? dg : 11n);
+  const lnoR = xaBeX64NewLbl(".Linn_", st);
+  const lno = head(lnoR);
+  const ldnR = xaBeX64NewLbl(".Lind_", tail(lnoR));
+  const ldn = head(ldnR);
+  const __th_1 = tail(ldnR);
+  const __th_2 = xaBeX64LoadOpGpr(opObj, 11n, locMap, vmap, fr, null, dataMap, __th_1);
+  const __th_3 = xaBeX64Emit([70n, 10n, 16n], __th_2);
+  const __th_4 = xaBeX64Emit([22n, 11n, 10n], __th_3);
+  const __th_5 = xaBeX64Emit([5n, "b", lno], __th_4);
+  const __th_6 = xaBeX64Emit([70n, 10n, 65488n], __th_5);
+  const __th_7 = xaBeX64Emit([22n, 11n, 10n], __th_6);
+  const __th_8 = xaBeX64Emit([5n, "b", lno], __th_7);
+  const __th_9 = xaBeX64Emit([22n, 11n, 13n], __th_8);
+  const __th_10 = xaBeX64Emit([5n, "ae", lno], __th_9);
+  const __th_11 = xaBeX64Emit([4n, rd, 1n], __th_10);
+  const __th_12 = xaBeX64Emit([7n, ldn], __th_11);
+  const __th_13 = xaBeX64Emit([0n, lno], __th_12);
+  const __th_14 = xaBeX64Emit([4n, rd, 0n], __th_13);
+  const __th_15 = xaBeX64Emit([0n, ldn], __th_14);
+  return xaBeX64StoreGpr(dloc, rd, __th_15);
+}
+
 export function xaBeX64EmitCallRt(dsts: unknown, args: unknown, locMap: unknown, vmap: unknown, fr: unknown, valtbl: unknown, dataMap: unknown, st: unknown): unknown {
   const rtName = xaAirVCalleeName(args);
   const cargs = tail(args);
   const varP = xaBeX64RtVariadicP(rtName);
   const st0 = ((xaListLen(dsts) > 1n) ? xaBeX64Emit([150n, 224n, 0n], st) : st);
-  if (al_truthy(varP)) {
+  if ((al_equal(rtName, "rt_w1d_in_nursery") && (xaListLen(cargs) === 1n) && (xaListLen(dsts) === 1n))) {
+    return xaBeX64EmitInNursery(head(dsts), head(cargs), locMap, vmap, fr, dataMap, st0);
+  } else if (al_truthy(varP)) {
     const argc = xaListLen(cargs);
     const st1 = xaBeX64StageArgvLoop(cargs, 0n, argc, fr, locMap, vmap, dataMap, st0);
     const __th_1 = (() => {

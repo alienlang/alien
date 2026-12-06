@@ -4,7 +4,7 @@
 
 - **Embedded workloads** (in-process Linux, macOS, iOS, and Android `--lib` C-ABI native libraries with zero libc/FFI overhead for Alien callers).
 - **Distributed backend workloads** (shared-nothing ACR green-actor shards, bounded CDC streams, 3-process loopback TCP Raft with Tier 2 `fdatasync` WAL, and LWW CRDT merges).
-- **Unified TAO social graph workloads** (Objects, time-ordered Associations, `O(1)` counts, bidirectional inverses, 2-hop traversals, and a built-in 2-tier ACR Leader/Follower read-through cache).
+- **Unified AlienGraph entity-link workloads** (typed Objects, time-ordered Edges, `O(1)` counts, bidirectional inverses, 2-hop traversals, and a built-in 2-tier ACR Leader/Follower read-through cache).
 - **SQL rendering, compatibility, and live PostgreSQL wire clients** (parameterized PostgreSQL/SQLite SQL rendering, fast `exp.sql` compatibility, and a loopback PostgreSQL v3.0 Simple + Extended Query TCP server with First-Committer-Wins Snapshot Isolation transactions).
 
 For full architectural rationale, binary format layouts, and formal proof tables, see the [AlienDB Design Specification](ALIEN-DB-DESIGN.md).
@@ -18,7 +18,7 @@ For full architectural rationale, binary format layouts, and formal proof tables
 3. [Schema & Query DSL (`exp.db.dsl`)](#3-schema--query-dsl-expdbdsl)
 4. [Authoritative MVCC Store, Indexes, SIMD Analytics & SI (`exp.db.store`)](#4-authoritative-mvcc-store-indexes-simd-analytics--si-expdbstore)
 5. [Durability Tiers, WAL, Checkpoints & Crash Recovery (`exp.db.storage`, `exp.db.wal`)](#5-durability-tiers-wal-checkpoints--crash-recovery-expdbstorage-expdbwal)
-6. [Unified TAO Social Graph & 2-Tier ACR Cache (`exp.db.tao`, `exp.db.tao_acr`)](#6-unified-tao-social-graph--2-tier-acr-cache-expdbtao-expdbtao_acr)
+6. [Unified AlienGraph & 2-Tier ACR Cache (`exp.db.graph`, `exp.db.graph_acr`)](#6-unified-aliengraph--2-tier-acr-cache-expdbgraph-expdbgraph_acr)
 7. [Distributed ACR Shards, CDC, 3-Process TCP Raft & CRDTs (`exp.db.acr_shard`, `exp.db.acr_raft_tcp`)](#7-distributed-acr-shards-cdc-3-process-tcp-raft--crdts-expdbacr_shard-expdbacr_raft_tcp)
 8. [SQL Rendering, SQL Compatibility & PostgreSQL v3.0 Wire Server](#8-sql-rendering-sql-compatibility--postgresql-v30-wire-server)
 9. [Embedded Mobile & C-ABI (`--lib` for iOS, macOS, Android, Linux)](#9-embedded-mobile--c-abi---lib-for-ios-macos-android-linux)
@@ -35,7 +35,7 @@ Run the full AlienDB verification, test, fuzzing, distributed Raft, and benchmar
 # 1. Core store, packed B+Tree, MVCC/SI, 100-seed ChaosDisk, SQL render/compat, Tier 1/2 fd-* storage
 build/alien -O2 --lib-dir lib --file tests/db/run_db_tests.aln --run main
 
-# 2. Deterministic 1,400-seed differential fuzz suite (B+Tree, WAL codecs, SI, SQL, TAO)
+# 2. Deterministic 1,400-seed differential fuzz suite (B+Tree, WAL codecs, SI, SQL, AlienGraph)
 build/alien -O2 --lib-dir lib --file tests/db/fuzz_db_test.aln --run main
 
 # 3. Distributed ACR cluster: 8-shard routing, CDC, dedup FSM, PG v3 Extended Query + SI txns, Raft
@@ -44,17 +44,17 @@ build/alien --acr -O2 --lib-dir lib --file tests/db/acr_db_test.aln --run main
 # 4. Real 3-process loopback TCP Raft cluster with SIGKILL leader failover & restart catch-up
 build/alien --acr -O2 --lib-dir lib --file tests/db/raft_tcp_test.aln --run main
 
-# 5. Unified TAO social graph + 2-tier ACR Leader/Follower cache with refill fencing & anti-entropy
-build/alien --acr -O2 --lib-dir lib --file tests/db/tao_test.aln --run main
+# 5. Unified AlienGraph + 2-tier ACR Leader/Follower cache with refill fencing & anti-entropy
+build/alien --acr -O2 --lib-dir lib --file tests/db/graph_test.aln --run main
 
 # 6. Formal verification: native verifier + Lean 4 extracted contracts + 38 Wave-56 safety theorems
 build/alien --strict-types --caps none --file tests/db/verify_txns.aln --verify-native --json
 build/alien --strict-types --caps none --file tests/db/verify_txns.aln --verify --json
 build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbSafety.lean
 
-# 7. Native -O2 relational, TAO social graph, and 8-shard ACR benchmarks
+# 7. Native -O2 relational, AlienGraph entity-link, and 8-shard ACR benchmarks
 build/alien -O2 --lib-dir lib --file bench/db/bench_aliendb.aln --out-elf /tmp/bench_alndb && /tmp/bench_alndb --call main
-build/alien -O2 --lib-dir lib --file bench/db/bench_tao_alndb.aln --out-elf /tmp/bench_tao && /tmp/bench_tao --call main
+build/alien -O2 --lib-dir lib --file bench/db/bench_graph_alndb.aln --out-elf /tmp/bench_graph && /tmp/bench_graph --call main
 build/alien --acr -O2 --lib-dir lib --file bench/db/bench_aliendb_acr.aln --out-elf /tmp/bench_acr && ALIEN_ACR_WORKERS=8 /tmp/bench_acr --call main
 ```
 
@@ -74,12 +74,12 @@ All AlienDB library code lives under `lib/exp/db/` as opt-in modules, split clea
 | `lib/exp/db/dsl.aln` | Pure (`--caps none`) | Hygienic compile-time schema & query macros: `deftable`, `deftxn`, `defquery-pk`, `defquery-sum-ge`. |
 | `lib/exp/db/sql_render.aln` | Pure (`--caps none`) | Relational query optimizer (`opt-query-plan`), SQLi-immune identifier quoting (`sql-quote-ident`), parameterized PostgreSQL (`$1`) and SQLite (`?1`) DDL/query/EXPLAIN renderers. |
 | `lib/exp/db/sql_compat.aln` | Pure (`--caps none`) | SQL compatibility layer (`db-sql-query`, `db-sql-exec`) combining a direct `DbSnap` fast path with full `exp.sql` fallback and diff-only WAL staging. |
-| `lib/exp/db/tao.aln` | Pure (`--caps none`) | Unified TAO social graph: `TaoObj`, `TaoAssoc`, dual `by-id2` HAMT + packed B+Tree `by-time` indexes, O(1) `assoc_count`, bidirectional inverses, versioned tombstones, refill-fence predicate, 2-hop FoF, and TAO SQL rendering. |
+| `lib/exp/db/graph.aln` | Pure (`--caps none`) | Unified AlienGraph entity-link store: `GraphObj`, `GraphEdge`, dual `by-id2` HAMT + packed B+Tree `by-time` indexes, O(1) `edge_count`, bidirectional inverses, versioned tombstones, refill-fence predicate, 2-hop neighbor traversal, and AlienGraph SQL rendering. |
 | `lib/exp/db/storage.aln` | `!fs !fs-ro !try` | Tier 0 (`DurableMemory`), Tier 1 (`DurableWalBuffered`, persistent open WAL fd), and Tier 2 (`DurableTier2Sync`, persistent `<dir>/LOCK` `flock`, `fdatasync`, `fd-fsync-dir`, `disk-db-exec-batch-checked` group commit, writer fencing via `DiskTxnOut`). |
 | `lib/exp/db/acr_shard.aln` | `!actors !fs !fs-ro !try` | Shared-nothing `DbShard` and N-shard `DbCluster`, bounded CDC with `DbChangeGap`, `DedupState` idempotency FSM, in-process 3-node `RaftDbShard`, and LWW CRDT merge helpers. |
 | `lib/exp/db/acr_raft_tcp.aln` | `!actors !net !fs !fs-ro !try` | Real multi-process loopback TCP Raft database cluster over `acr_net` + Tier 2 `DiskDb`, content-CRC32C snapshots, ReadIndex linearizable reads, and `raft-tcp-node-main` CLI runner. |
 | `lib/exp/db/acr_pg_srv.aln` | `!actors !net !fs !try` | Loopback (`127.0.0.1`) PostgreSQL v3.0 Simple + Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Flush`/`Sync`) TCP server with DML (`INSERT`/`UPDATE`/`DELETE`) and SI `BEGIN`/`COMMIT`/`ROLLBACK` (`40001` conflict detection). |
-| `lib/exp/db/tao_acr.aln` | `!actors` | Distributed 2-tier ACR `TaoLeader` / `TaoFollower` cluster with read-through caching, update-before-ack RYW, version-fenced refills, `TaoFFlushAll`, canonical cross-shard inverse routing, and anti-entropy repair. |
+| `lib/exp/db/graph_acr.aln` | `!actors` | Distributed 2-tier ACR `GraphLeader` / `GraphFollower` cluster with read-through caching, update-before-ack RYW, version-fenced refills, `GraphFFlushAll`, canonical cross-shard inverse routing, and anti-entropy repair. |
 | `lib/exp/db/embed_c.aln` | Pure (`--caps none`, `--lib`) | Stateless C-ABI `(export-c ...)` library surface cross-compilable to Linux x86-64, macOS/iOS/iOS-Sim arm64, and Android aarch64. |
 
 ---
@@ -213,40 +213,40 @@ Alien provides 22 portable storage I/O builtins shared across AlienDB and AlienD
 
 ---
 
-## 6. Unified TAO Social Graph & 2-Tier ACR Cache (`exp.db.tao`, `exp.db.tao_acr`)
+## 6. Unified AlienGraph & 2-Tier ACR Cache (`exp.db.graph`, `exp.db.graph_acr`)
 
-Instead of stitching together MySQL + Memcache + TAO + Wormhole, AlienDB implements the TAO Object/Association graph model natively over its packed cache-line B+Tree (`IntOrdTree`) and ACR green actors:
+Instead of stitching together separate relational, cache, graph, and invalidation stacks, AlienDB implements the AlienGraph Object/Edge model natively over its packed cache-line B+Tree (`IntOrdTree`) and ACR green actors:
 
 ```lisp
-(import exp.db.tao :as tao)
-(import exp.db.tao_acr :as taoa)
+(import exp.db.graph :as gr)
+(import exp.db.graph_acr :as gacr)
 
-;; 1. Pure embedded TAO graph
-(let* ((g0 (tao/tao-register-inverse (tao/tao-empty) 'friend 'friend))
-       (g1 (tao/tao-obj-add g0 1 'user "alice"))
-       (g2 (tao/tao-obj-add g1 2 'user "bob"))
+;; 1. Pure embedded AlienGraph
+(let* ((g0 (gr/graph-register-inverse (gr/graph-empty) 'peer 'peer))
+       (g1 (gr/graph-obj-add g0 1 'service "gateway"))
+       (g2 (gr/graph-obj-add g1 2 'service "router"))
        ;; Atomic same-shard bidirectional inverse maintenance + O(1) count + time-ordered B+Tree
-       (g3 (tao/tao-assoc-add g2 1 'friend 2 1700000001 "close"))
-       (cnt (tao/tao-assoc-count g3 1 'friend))                  ;; => 1 in O(1)
-       (top (tao/tao-assoc-range g3 1 'friend 0 10))             ;; => newest-first (time DESC, id2 DESC)
-       (fof (tao/tao-fof g3 1 'friend 5 5)))                     ;; => 2-hop friends-of-friends
+       (g3 (gr/graph-edge-add g2 1 'peer 2 1700000001 "primary"))
+       (cnt (gr/graph-edge-count g3 1 'peer))                    ;; => 1 in O(1)
+       (top (gr/graph-edge-range g3 1 'peer 0 10))               ;; => newest-first (time DESC, id2 DESC)
+       (hop2 (gr/graph-2hop-neighbors g3 1 'peer 5 5)))          ;; => 2-hop distinct neighbor count
   ...)
 
 ;; 2. Distributed 2-tier ACR cluster: 4 authoritative Leader shards + 2 read-through Follower caches
-(let* ((cl (taoa/tao-cluster-start 4 2 4096))
-       (_  (taoa/tao-cluster-register-inverse cl 'friend 'friend))
-       (_  (taoa/tao-cluster-obj-add cl 0 10 'user "alice" 2000))  ;; update-before-ack RYW on follower 0
-       (_  (taoa/tao-cluster-assoc-add cl 0 10 'friend 21 1700000005 "pal" 2000))
-       (o  (taoa/tao-cluster-obj-get cl 1 10 2000))                ;; read-through miss -> refill on follower 1
-       (_  (taoa/tao-cluster-anti-entropy-sync cl 2000))           ;; repairs any dropped async inverse edges
-       (_  (taoa/tao-cluster-stop cl)))
+(let* ((cl (gacr/graph-cluster-start 4 2 4096))
+       (_  (gacr/graph-cluster-register-inverse cl 'peer 'peer))
+       (_  (gacr/graph-cluster-obj-add cl 0 10 'service "gateway"))  ;; update-before-ack RYW on follower 0
+       (_  (gacr/graph-cluster-edge-add cl 0 10 'peer 21 1700000005 "link"))
+       (o  (gacr/graph-cluster-obj-get cl 1 10))                     ;; read-through miss -> refill on follower 1
+       (_  (gacr/graph-cluster-anti-entropy-sync cl))                ;; repairs any dropped async inverse edges
+       (_  (gacr/graph-cluster-stop cl)))
   ...)
 ```
 
 **Consistency guarantees**:
 - **Same-shard**: atomic forward + inverse updates (proved in Lean 4 for both distinct and self-inverse types).
-- **Cross-shard**: canonical write-owner routing (`shard(min(id1, id2))` for self-inverse types like `FRIEND`) assigns monotonic `(ver, tombstone)`, replicates idempotently, and converges under `tao-cluster-anti-entropy-sync`.
-- **Follower refill fencing**: followers maintain monotonic `inv-ver` maps preserved across `TaoFFlushAll`, rejecting any delayed in-flight refill with `ver < inv-ver` (proved in Lean 4: `tao_refill_fence_prevents_stale_cache`, `tao_post_flush_refill_fence_safe`).
+- **Cross-shard**: canonical write-owner routing (`shard(min(id1, id2))` for self-inverse types like `PEER`) assigns monotonic `(ver, tombstone)`, replicates idempotently, and converges under `graph-cluster-anti-entropy-sync`.
+- **Follower refill fencing**: followers maintain monotonic `inv-ver` maps preserved across `GraphFFlushAll`, rejecting any delayed in-flight refill with `ver < inv-ver` (proved in Lean 4).
 
 ---
 
@@ -329,17 +329,17 @@ From C / Swift / JNI, call `alien_lib_init()` once, invoke exported `alndb_*` fu
 
 | Verification Layer | Artifact | Scope & Guarantee |
 |---|---|---|
-| **Native Certifying Verifier** (`--verify-native`) | `tests/db/verify_txns.aln` | **10 contracts, 215 VCs, 150 kernel certs** (~35 ms, pure `--caps none`): 61-bit balance transfer conservation, FCW SI commit guard, WAL non-interleaved FSM, TAO refill-version fencing, O(1) `assoc_count` non-negativity, overflow-safe shard modulo. |
+| **Native Certifying Verifier** (`--verify-native`) | `tests/db/verify_txns.aln` | **10 contracts, 215 VCs, 150 kernel certs** (~35 ms, pure `--caps none`): 61-bit balance transfer conservation, FCW SI commit guard, WAL non-interleaved FSM, AlienGraph refill-version fencing, O(1) `edge_count` non-negativity, overflow-safe shard modulo. |
 | **Extracted Lean 4 Proofs** (`--verify`) | `tests/db/verify_txns.aln` | **10 mechanically extracted Lean 4 theorems (`0 sorry`)** compiled directly from the Alien AST. |
-| **Hand-Modeled Lean 4 Safety Proofs** (`--verify-acr-file`) | `bench/verify/db/AlienDbSafety.lean` | **38 public theorems (`0 sorry`, standard kernel axioms only)** covering secondary index coherence, multi-txn WAL crash-recovery atomicity + fail-closed FSM, MVCC immutability + FCW SI lease/schema guards, relational optimizer rewrites, TAO count exactness (`add`/`overwrite`/`del`), same-shard distinct & self-inverse symmetry, refill fencing, and post-`TaoFFlushAll` refill safety. |
+| **Hand-Modeled Lean 4 Safety Proofs** (`--verify-acr-file`) | `bench/verify/db/AlienDbSafety.lean` | **38 public theorems (`0 sorry`, standard kernel axioms only)** covering secondary index coherence, multi-txn WAL crash-recovery atomicity + fail-closed FSM, MVCC immutability + FCW SI lease/schema guards, relational optimizer rewrites, AlienGraph count exactness (`add`/`overwrite`/`del`), same-shard distinct & self-inverse symmetry, refill fencing, and post-`GraphFFlushAll` refill safety. |
 | **Deterministic Crash Simulation** | `tests/db/run_db_tests.aln` (`ChaosDisk`) | **100 deterministic crash seeds** injecting power loss, torn WAL tails at arbitrary byte offsets, mid-log bit flips, and EIO write fencing. |
-| **Differential Chaos Fuzzer** | `tests/db/fuzz_db_test.aln` | **1,400+ seeded fuzz cases** testing packed B+Tree vs sorted oracle, 500 corrupt mutations + every-offset truncation across Manifest/Ckpt/WAL codecs (`xa-try` asserts 0 uncaught traps), 200 concurrent SI schedules, 200 adversarial SQL queries, and 200 TAO graph/refill-fence permutations. |
+| **Differential Chaos Fuzzer** | `tests/db/fuzz_db_test.aln` | **1,400+ seeded fuzz cases** testing packed B+Tree vs sorted oracle, 500 corrupt mutations + every-offset truncation across Manifest/Ckpt/WAL codecs (`xa-try` asserts 0 uncaught traps), 200 concurrent SI schedules, 200 adversarial SQL queries, and 200 AlienGraph/refill-fence permutations. |
 
 ---
 
 ## 11. Head-to-Head Benchmarks (7 Databases + Mobile Hardware)
 
-All comparisons use identical datasets, schemas, and strictly asserted bit-exact checksums (`bench/db/bench_aliendb.aln`, `bench/db/bench_tao_alndb.aln`, `bench/db/bench_oss_dbs.cpp`, `bench/db/bench_embed_c.c`).
+All comparisons use identical datasets, schemas, and strictly asserted bit-exact checksums (`bench/db/bench_aliendb.aln`, `bench/db/bench_graph_alndb.aln`, `bench/db/bench_oss_dbs.cpp`, `bench/db/bench_embed_c.c`).
 
 ### Linux x86-64: AlienDB `-O2` vs 6 Popular Open-Source Databases (3-run median, ms)
 
@@ -354,16 +354,16 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 | **Valkey / Redis 8.0.1 (pipe)** | 283.45 | -- | -- | 38.78 | 1.60 (pipelined) / 43.77 (1-RTT) |
 | **DuckDB 1.1.3 (`:memory:`)** | 65,937.55 | 6,606.99 | 7.96 | 26.15 | 523.15 |
 
-### W7 TAO Social Graph (10k Users, 200k Edges; 3-run median, ms)
+### W7 AlienGraph Entity-Link Graph (10k Nodes, 200k Edges; 3-run median, ms)
 
-| Engine | T0: Load 200k | T1: `obj_get` 200k | T2: `assoc_range` 50k | T3: `assoc_count` 200k | T4: 2-Hop FoF 5k |
+| Engine | G0: Load 200k | G1: `obj_get` 200k | G2: `edge_range` 50k | G3: `edge_count` 200k | G4: 2-Hop 5k |
 |---|---:|---:|---:|---:|---:|
-| **AlienDB TAO `-O2`** | **24.38** | **3.28** | **6.88** | **4.97** | **2.44** |
-| **LMDB 0.9.33 TAO** | 56.69 | 44.22 | 28.49 | 42.19 | 13.91 |
-| **SQLite3 TAO (`:memory:`)** | 200.79 | 82.86 | 66.70 | 239.94 | 29.43 |
-| **RocksDB 9.7.3 TAO** | 105.42 | 103.03 | 73.97 | 104.34 | 34.59 |
-| **Valkey 8.0.1 TAO (pipe)** | 145.23 | 109.51 | 67.76 | 87.05 | 30.12 |
-| **DuckDB 1.1.3 TAO** | 48.84 | 26,361.56 | 21,762.17 | 59,557.48 | 13,138.50 |
+| **AlienDB AlienGraph `-O2`** | **24.38** | **3.28** | **6.88** | **4.97** | **2.44** |
+| **LMDB 0.9.33 Graph** | 56.69 | 44.22 | 28.49 | 42.19 | 13.91 |
+| **SQLite3 Graph (`:memory:`)** | 200.79 | 82.86 | 66.70 | 239.94 | 29.43 |
+| **RocksDB 9.7.3 Graph** | 105.42 | 103.03 | 73.97 | 104.34 | 34.59 |
+| **Valkey 8.0.1 Graph (pipe)** | 145.23 | 109.51 | 67.76 | 87.05 | 30.12 |
+| **DuckDB 1.1.3 Graph** | 48.84 | 26,361.56 | 21,762.17 | 59,557.48 | 13,138.50 |
 
 ### Distributed ACR & Real Mobile Hardware
 
@@ -372,6 +372,6 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
   - `W1` 500k PK (AlienDB includes table build): **13.01 ms** vs SQLite3 **158.26 ms** (**12.2x**).
   - `W2` 50k secondary index (AlienDB includes index build): **11.13 ms** vs SQLite3 **29.73 ms** (**2.7x**).
   - `W3` 20x columnar agg (1M row visits): **0.62 ms** vs SQLite3 **20.23 ms** (**32.6x**).
-  - `W7` TAO 200k edges (full load + T1 + T2 + T3): **16.95 ms**.
+  - `W7` AlienGraph 200k edges (full load + G1 + G2 + G3): **16.95 ms**.
 - **Android 15 AArch64 (`arm64-v8a`, static zero-libc ELF64 with AArch64 `fdatasync`)**:
-  - `W1` 500k PK **38.89 ms**, `W3` 1M SIMD col agg **0.98 ms**, `W4b` 2k WAL **5.54 ms** (Tier 2 `fdatasync` **6.01 ms**, group-commit **4.40 ms**), `W7` TAO load **22.94 ms**, `obj_get` **3.53 ms**, `assoc_range` **13.60 ms**, `assoc_count` **6.11 ms**, 2-hop FoF **3.79 ms**.
+  - `W1` 500k PK **38.89 ms**, `W3` 1M SIMD col agg **0.98 ms**, `W4b` 2k WAL **5.54 ms** (Tier 2 `fdatasync` **6.01 ms**, group-commit **4.40 ms**), `W7` AlienGraph load **22.94 ms**, `obj_get` **3.53 ms**, `edge_range` **13.60 ms**, `edge_count` **6.11 ms**, 2-hop **3.79 ms**.

@@ -76,7 +76,7 @@
                       "  for t in $tail; do mkdir -p \"${t%/*}\"; : > \"$t\"; done"
                       "done < tool_mods.list"
                       "test \"$tmods_found\" = 1"
-                      "xmods=$(sed -n 's/^XAO_LINKER_MODULES := //p' Makefile)"
+                      "xmods=$(sed -n 's|^[A-Z0-9_]*_MODULES := tools/|tools/|p' Makefile)"
                       "test -n \"$xmods\"; for m in $xmods; do mkdir -p \"${m%/*}\"; : > \"$m\"; done"
                       "env -u MAKEFLAGS -u MFLAGS make -n 'COMPILER=compiler path/compiler' build/alien-run > plan"
                       "grep -F '\"compiler path/compiler\" --call' plan"

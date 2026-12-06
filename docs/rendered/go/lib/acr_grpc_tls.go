@@ -1,4 +1,5 @@
-// [Alien pure view (go) | 19 fns, 2 structs | 11 effectful]
+// [Alien pure view (go) | 29 fns, 3 structs | 20 effectful]
+// effects: spawn=2
 package acr_grpc_tls
 
 // Alien semantics helpers used below
@@ -125,7 +126,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_grpc_tls
 
-// export: grpc-send, grpctlsdir, make-grpctlsdir, grpctlsdir-secret, grpctlsdir-key, grpctlsdir-iv, grpctlsdir-seq-hi, grpctlsdir-seq-lo, grpctlspost, make-grpctlspost, grpctlspost-parts, grpctlspost-have, grpctlspost-need, tls-until, tls-left, tls-dir-live, tls-dir-next, tls-dir-rotate, tls-record-write, tls-write-update, tls-record-read, tls-ticket-ok, tr-watch, tr-read, tr-write-all, tr-close
+// export: grpc-send, grpctlsdir, make-grpctlsdir, grpctlsdir-secret, grpctlsdir-key, grpctlsdir-iv, grpctlsdir-seq-hi, grpctlsdir-seq-lo, grpctlspost, make-grpctlspost, grpctlspost-parts, grpctlspost-have, grpctlspost-need, tls-until, tls-left, tls-dir-live, tls-dir-next, tls-dir-rotate, tls-record-write, tls-write-update, tls-record-read, tls-ticket-ok, tr-watch, tr-read, tr-write-all, tr-close, grpctlsctl, grpctlskeyupdate, grpctlspeerupdated, tls-split
 
 // import acr_net as net
 
@@ -260,20 +261,40 @@ func tlsWriteUpdate(fd int64, d GrpcTlsDir, request bool, until int64) *GrpcTlsD
 	}
 }
 
-// Read exact record bytes under one absolute deadline, even if bytes arrive a little at a time.
+// Read-ahead chunk: the largest read acr-tcp-read serves from its stack buffer (larger reads map and unmap a
+// temporary buffer every call).
+// local
+func tlsReadChunk() int64 {
+	return 4096
+}
+
+// Read chunks under one absolute deadline until have + the chunks (newest first) reach n bytes, then join them
+// once; nil on EOF, error or deadline.
 // local
 // !caps: !io
-func tlsReadExact(fd int64, n int64, until int64, acc []string) *string {
-	if (n == 0) {
+func tlsFillLoop(fd int64, have int64, n int64, until int64, acc []string) *string {
+	if (have >= n) {
 		return bytesConcat(reverse(acc))
 	} else {
 		left := tlsLeft(until)
-		c := func() any { if (left == 0) { return nil }; return net.acrTcpReadOpt(fd, n, left) }()
+		c := func() any { if (left == 0) { return nil }; return net.acrTcpReadOpt(fd, tlsReadChunk(), left) }()
 		if ((c == nil) || (alLen(c) == 0)) {
 			return nil
 		} else {
-			return tlsReadExact(fd, alWrap((n - alLen(c))), until, alCons(c, acc))
+			return tlsFillLoop(fd, alWrap((have + alLen(c))), n, until, alCons(c, acc))
 		}
+	}
+}
+
+// Buffered input raw extended to at least n bytes. Each socket read asks for a whole chunk, so a small record
+// (or several queued ones) costs one read instead of two.
+// local
+// !caps: !io
+func tlsFill(fd int64, raw string, n int64, until int64) *string {
+	if (alLen(raw) >= n) {
+		return raw
+	} else {
+		return tlsFillLoop(fd, alLen(raw), n, until, []any{raw})
 	}
 }
 
@@ -294,30 +315,30 @@ func tlsInner(s string, i int64) *struct{ Head int64; Tail string } {
 	}
 }
 
-// Authenticate exactly one encrypted application-epoch record, keeping its type visible.
+// Authenticate exactly one encrypted application-epoch record from buffered input raw (read ahead as
+// needed), returning its (type . content) and the unconsumed input, or nil.
 // !caps: !io
-func tlsRecordRead(fd int64, d GrpcTlsDir, until int64) *struct{ Head int64; Tail string } {
-	header := func() any { if alTruthy(tlsDirLive(d)) { return tlsReadExact(fd, 5, until, nil) }; return nil }()
-	if ((header == nil) || (!(alAt(header, 0) == 23)) || (!(gc.rdU16(header, 1) == 771))) {
+func tlsRecordRead(fd int64, d GrpcTlsDir, raw string, until int64) *struct{ Head struct{ Head int64; Tail string }; Tail string } {
+	buf := func() any { if alTruthy(tlsDirLive(d)) { return tlsFill(fd, raw, 5, until) }; return nil }()
+	if ((buf == nil) || (!(alAt(buf, 0) == 23)) || (!(gc.rdU16(buf, 1) == 771))) {
 		return nil
 	} else {
-		n := gc.rdU16(header, 3)
-		wire := func() any { if ((n >= 17) && (n <= 16640)) { return tlsReadExact(fd, n, until, nil) }; return nil }()
-		key := grpctlsdirKey(d)
-		nonce := tlsDirNonce(d)
-		inner := func() any {
-			if (wire == nil) {
-				return nil
-			} else if (alLen(key) == 16) {
-				return tls.aes128GcmDecrypt(key, nonce, header, wire)
-			} else {
-				return tls.aeadDecrypt(key, nonce, header, wire)
-			}
-		}()
-		if (inner == nil) {
+		n := gc.rdU16(buf, 3)
+		all := func() any { if ((n >= 17) && (n <= 16640)) { return tlsFill(fd, buf, alWrap((5 + n)), until) }; return nil }()
+		if (all == nil) {
 			return nil
 		} else {
-			return tlsInner(inner, alWrap((alLen(inner) - 1)))
+			header := alSub(all, 0, 5)
+			wire := alSub(all, 5, alWrap((5 + n)))
+			key := grpctlsdirKey(d)
+			nonce := tlsDirNonce(d)
+			inner := func() any { if (alLen(key) == 16) { return tls.aes128GcmDecrypt(key, nonce, header, wire) }; return tls.aeadDecrypt(key, nonce, header, wire) }()
+			rec := func() any { if (inner == nil) { return nil }; return tlsInner(inner, alWrap((alLen(inner) - 1))) }()
+			if (rec == nil) {
+				return nil
+			} else {
+				return alCons(rec, alSub(all, alWrap((5 + n)), alLen(all)))
+			}
 		}
 	}
 }
@@ -483,6 +504,277 @@ func trClose(tr h2.H2transport) bool {
 		)
 		grpcSend(reader, h2.h2trclose(me))
 		return ok
+	}
+	panic("non-exhaustive")
+}
+
+// Control messages accepted by a TLS transport writer actor besides the H2TransportCmd protocol: an explicit
+// KeyUpdate, or the reader's report that the peer requested one.
+type GrpcTlsCtl interface {
+	isGrpcTlsCtl()
+}
+
+type GrpcTlsKeyUpdate struct {
+	RequestPeer bool
+}
+
+func (GrpcTlsKeyUpdate) isGrpcTlsCtl() {}
+
+type GrpcTlsPeerUpdated struct{}
+
+func (GrpcTlsPeerUpdated) isGrpcTlsCtl() {}
+
+// Give each authenticated requested KeyUpdate priority over the next application record.
+// local
+// !caps: (!io !actors)
+func tlsWriteOwed(fd int64, d GrpcTlsDir, until int64) *GrpcTlsDir {
+	__xar_msg := alRecvTimeout(0) // recv-match
+	if __xar_msg == nil {
+		return d
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if _, ok := __xar_m.(GrpcTlsPeerUpdated); ok {
+			next := tlsWriteUpdate(fd, d, nil, until)
+			if (next == nil) {
+				return nil
+			} else {
+				return tlsWriteOwed(fd, next, until)
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Chunk a transport write into TLS records, sharing the same deadline throughout.
+// local
+// !caps: (!io !actors)
+func tlsWriteData(fd int64, d GrpcTlsDir, data string, off int64, until int64) *GrpcTlsDir {
+	if (off == alLen(data)) {
+		return d
+	} else {
+		end := gc.imin(alLen(data), alWrap((off + 16384)))
+		ready := tlsWriteOwed(fd, d, until)
+		if ((!(ready == nil)) && alTruthy(tlsRecordWrite(fd, ready, 23, alSub(data, off, end), until))) {
+			return tlsWriteData(fd, tlsDirNext(ready), data, end, until)
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Serialize all writes and close_notify. A failed or partial record write closes the socket
+// without attempting another encrypted record at that record number.
+// local
+// !caps: (!io !actors !try)
+func tlsWriterLoop(fd int64, d *GrpcTlsDir, closed bool) AlSym {
+	me := self()
+	__xar_msg := alRecv() // recv-match
+	if false {
+		next := func() any { if (d == nil) { return nil }; return tlsWriteData(fd, d, data, 0, tlsUntil(ms)) }()
+		done := func() any { if ((d == nil) || (!(next == nil))) { return closed }; return net.acrTcpClose(fd) }()
+		if alTruthy(grpcSend(
+			reply,
+			h2.h2trwriteres(me, func() any { if (next == nil) { return nil }; return alLen(data) }()),
+		)) {
+			return tlsWriterLoop(fd, next, done)
+		} else {
+			if (next == nil) {
+				_ = nil
+			} else {
+				net.acrTcpClose(fd)
+			}
+			return alSym("reply-failed")
+		}
+	}
+	if __xar_v, ok := __xar_msg.(GrpcTlsKeyUpdate); ok {
+		request := __xar_v.RequestPeer
+		_ = request
+		return tlsWriterUpdate(fd, d, closed, request)
+	}
+	if _, ok := __xar_msg.(GrpcTlsPeerUpdated); ok {
+		return tlsWriterUpdate(fd, d, closed, nil)
+	}
+	if false {
+		grpcSend(reply, h2.h2trreadres(me, nil))
+		return tlsWriterLoop(fd, d, closed)
+	}
+	if false {
+		done := func() any {
+			if (d == nil) {
+				return closed
+			} else {
+				tlsRecordWrite(fd, d, 21, gc.u16Be(256), tlsUntil(500))
+				return net.acrTcpClose(fd)
+			}
+		}()
+		grpcSend(reply, h2.h2trcloseres(me, done))
+		if alTruthy(done) {
+			return alSym("closed")
+		} else {
+			panic("TLS socket close unconfirmed")
+		}
+	}
+	return tlsWriterLoop(fd, d, closed)
+}
+
+// An explicit or peer-requested update follows the same failure-to-close rule as application writes.
+// local
+// !caps: (!io !actors !try)
+func tlsWriterUpdate(fd int64, d *GrpcTlsDir, closed bool, request bool) AlSym {
+	if (d == nil) {
+		return tlsWriterLoop(fd, nil, closed)
+	} else {
+		next := tlsWriteUpdate(fd, d, request, tlsUntil(1500))
+		return tlsWriterLoop(
+			fd,
+			next,
+			func() any { if (next == nil) { return net.acrTcpClose(fd) }; return nil }(),
+		)
+	}
+}
+
+// Consume post-handshake messages in order. KeyUpdate changes read epochs immediately and
+// queues exactly one write notification for each update_requested, never for an unrequested update.
+// local
+// !caps: (!actors !try)
+func tlsPostRead(d GrpcTlsDir, body string, off int64, p GrpcTlsPost, client bool, writer AlPid[GrpcTlsCtl]) *struct{ Head GrpcTlsDir; Tail GrpcTlsPost } {
+	if (off == alLen(body)) {
+		return alCons(d, p)
+	} else {
+		have := grpctlspostHave(p)
+		need := grpctlspostNeed(p)
+		n := gc.imin(alWrap((need - have)), alWrap((alLen(body) - off)))
+		end := alWrap((off + n))
+		parts := alCons(alSub(body, off, end), grpctlspostParts(p))
+		total := alWrap((have + n))
+		if (total < need) {
+			return alCons(d, makeGrpctlspost(parts, total, need))
+		} else if (need == 4) {
+			hdr := bytesConcat(reverse(parts))
+			typ := alAt(hdr, 0)
+			size := alWrap((4 + (gc.rdU32(hdr, 0) & 16777215)))
+			if ((alTruthy(client) && (typ == 4) && (size >= 17) && (size <= 131850)) ||
+				((typ == 24) && (size == 5))) {
+				return tlsPostRead(d, body, end, makeGrpctlspost([]any{hdr}, 4, size), client, writer)
+			} else {
+				panic("non-exhaustive")
+			}
+		} else {
+			msg := bytesConcat(reverse(parts))
+			empty := makeGrpctlspost(nil, 0, 4)
+			if (alAt(msg, 0) == 4) {
+				if alTruthy(tlsTicketOk(msg)) {
+					return tlsPostRead(d, body, end, empty, client, writer)
+				} else {
+					panic("non-exhaustive")
+				}
+			} else {
+				request := alAt(msg, 4)
+				if ((end == alLen(body)) &&
+					(request <= 1) &&
+					((request == 0) || alTruthy(grpcSend(writer, GrpcTlsPeerUpdated{})))) {
+					return alCons(tlsDirRotate(d), empty)
+				} else {
+					panic("non-exhaustive")
+				}
+			}
+		}
+	}
+}
+
+// Read through post-handshake records while reporting updates immediately, even without HTTP/2 data.
+// Returns the next read epoch, the application data and the input read ahead past it.
+// local
+// !caps: (!io !actors !try)
+func tlsReadData(fd int64, d GrpcTlsDir, raw string, client bool, writer AlPid[GrpcTlsCtl], until int64, p GrpcTlsPost, budget int64) *[]any {
+	rr := func() any { if (budget > 0) { return tlsRecordRead(fd, d, raw, until) }; return nil }()
+	if (rr == nil) {
+		return nil
+	} else {
+		next := tlsDirNext(d)
+		typ := alHead(alHead(rr))
+		body := alTail(alHead(rr))
+		rest := alTail(rr)
+		if (typ == 22) {
+			up := tlsPostRead(next, body, 0, p, client, writer)
+			if (up == nil) {
+				return nil
+			} else {
+				return tlsReadData(fd, alHead(up), rest, client, writer, until, alTail(up), alWrap((budget - 1)))
+			}
+		} else if (!(grpctlspostHave(p) == 0)) {
+			return nil
+		} else if ((typ == 23) && (alLen(body) > 0)) {
+			return []any{next, body, rest}
+		} else if (typ == 23) {
+			return tlsReadData(fd, next, rest, client, writer, until, p, alWrap((budget - 1)))
+		} else if alEqual(body, gc.u16Be(256)) {
+			return []any{next, "", rest}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Read for the H2 consumer; terminal reads end the actor, which the consumer can monitor. buf holds
+// decrypted bytes not yet delivered, raw the ciphertext read ahead.
+// local
+// !caps: (!io !actors !try)
+func tlsReaderLoop(fd int64, d GrpcTlsDir, buf string, raw string, client bool, writer AlPid[GrpcTlsCtl]) AlSym {
+	me := self()
+	__xar_msg := alRecv() // recv-match
+	if false {
+		r := func() any { if (alLen(buf) > 0) { return []any{d, buf, raw} }; return tlsReadData(fd, d, raw, client, writer, tlsUntil(ms), makeGrpctlspost(nil, 0, 4), 32) }()
+		if ((r == nil) || (alLen(alAt(r, 1)) == 0)) {
+			grpcSend(reply, h2.h2trreadres(me, func() any { if (r == nil) { return nil }; return "" }()))
+			return alSym("input-ended")
+		} else {
+			data := alAt(r, 1)
+			n := alLen(data)
+			take := func() any { if (maxBytes > 0) { return gc.imin(n, maxBytes) }; return n }()
+			if alTruthy(grpcSend(reply, h2.h2trreadres(me, alSub(data, 0, take)))) {
+				return tlsReaderLoop(fd, alAt(r, 0), alSub(data, take, n), alAt(r, 2), client, writer)
+			} else {
+				return alSym("reply-failed")
+			}
+		}
+	}
+	if false {
+		grpcSend(reply, h2.h2trcloseres(me, true))
+		return alSym("closed")
+	}
+	if false {
+		grpcSend(reply, h2.h2trwriteres(me, nil))
+		return tlsReaderLoop(fd, d, buf, raw, client, writer)
+	}
+	return tlsReaderLoop(fd, d, buf, raw, client, writer)
+}
+
+// Split a handshaken connection into disjoint read/write state. TLSConnection carries two Word64
+// structs with the high and low lanes at slots 1 and 2; preserve both if the caller has used TLS I/O.
+// !caps: (!io !actors !try)
+func tlsSplit(conn tls.Tlsconnection) struct{ Head h2.H2transport; Tail AlPid[GrpcTlsCtl] } {
+	_ = conn
+	if false {
+		c := makeGrpctlsdir(cs, ck, ci, alAt(cq, 1), alAt(cq, 2))
+		s := makeGrpctlsdir(ss, sk, si, alAt(sq, 1), alAt(sq, 2))
+		out := func() any { if alTruthy(client) { return c }; return s }()
+		in := func() any { if alTruthy(client) { return s }; return c }()
+		wp := spawn(
+			func() any {
+				return tlsWriterLoop(fd, out, nil)
+			},
+			nil,
+		)
+		var wCmd AlPid[h2.H2transportcmd] = wp
+		var wCtl AlPid[GrpcTlsCtl] = wp
+		var rCmd AlPid[h2.H2transportcmd] = spawn(
+			func() any {
+				return tlsReaderLoop(fd, in, "", "", client, wCtl)
+			},
+			nil,
+		)
+		return alCons(h2.h2actortransport(rCmd, wCmd), wCtl)
 	}
 	panic("non-exhaustive")
 }

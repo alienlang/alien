@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 79 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -495,37 +495,73 @@ export function xaMachoA64TermP(w: unknown): unknown {
   );
 }
 
-/** Apply ascending 4-byte instruction word patches (off . u32) to a flat .text payload. */
-// local
-function xaMachoPatchTextStr(s: unknown, pos: unknown, pats: unknown, acc: unknown): unknown {
-  if ((pats === null)) {
-    if ((acc === null)) {
-      return s;
+/** Binary search loop for exact integer x in strictly ascending i64-vec v over inclusive [lo, hi]. */
+export function xaMachoI64vHasLoop(v: unknown, x: unknown, lo: unknown, hi: unknown): unknown {
+  if ((lo > hi)) {
+    return null;
+  } else {
+    const mid = (al_wrap((lo + hi)) >> 1n);
+    const mv = al_vec_ref(v, mid);
+    if ((mv === x)) {
+      return true;
+    } else if ((mv < x)) {
+      return xaMachoI64vHasLoop(v, x, al_wrap((mid + 1n)), hi);
     } else {
-      return bytesConcat(reverse(cons(al_sub(s, pos, al_len(s)), acc)));
+      return xaMachoI64vHasLoop(v, x, lo, al_wrap((mid - 1n)));
     }
-  } else {
-    const p = head(pats);
-    const off = head(p);
-    return xaMachoPatchTextStr(s, al_wrap((off + 4n)), tail(pats), cons(bytesU32(tail(p)), cons(al_sub(s, pos, off), acc)));
   }
 }
 
-/** Build an off -> t lookup map for all explicit .text relocation offsets. */
-export function xaMachoTrelocPosSet(trelocs: unknown, m: unknown): unknown {
+/** Return true if strictly ascending i64-vec v contains integer x. */
+export function xaMachoI64vHasP(v: unknown, x: unknown): unknown {
+  const n = al_len(v);
+  if ((n <= 0n)) {
+    return null;
+  } else {
+    return xaMachoI64vHasLoop(v, x, 0n, al_wrap((n - 1n)));
+  }
+}
+
+/** Binary search loop for the largest element <= x in strictly ascending i64-vec v, or best if none. */
+export function xaMachoI64vFloorLoop(v: unknown, x: unknown, lo: unknown, hi: unknown, best: unknown): unknown {
+  if ((lo > hi)) {
+    return best;
+  } else {
+    const mid = (al_wrap((lo + hi)) >> 1n);
+    const mv = al_vec_ref(v, mid);
+    if ((mv <= x)) {
+      return xaMachoI64vFloorLoop(v, x, al_wrap((mid + 1n)), hi, mv);
+    } else {
+      return xaMachoI64vFloorLoop(v, x, lo, al_wrap((mid - 1n)), best);
+    }
+  }
+}
+
+/** Return the largest element <= x in strictly ascending i64-vec v, or -1 if v is empty or all elements > x. */
+export function xaMachoI64vFloor(v: unknown, x: unknown): unknown {
+  const n = al_len(v);
+  if ((n <= 0n)) {
+    return -1n;
+  } else {
+    return xaMachoI64vFloorLoop(v, x, 0n, al_wrap((n - 1n)), -1n);
+  }
+}
+
+/** Collect all explicit .text relocation byte offsets into a list. */
+export function xaMachoCollectTrelOffs(trelocs: unknown, acc: unknown): unknown {
   if ((trelocs === null)) {
-    return m;
+    return acc;
   } else {
-    return xaMachoTrelocPosSet(tail(trelocs), mapPut(m, xaObjTrOff(head(trelocs)), true));
+    return xaMachoCollectTrelOffs(tail(trelocs), cons(xaObjTrOff(head(trelocs)), acc));
   }
 }
 
-/** Build an x -> t membership map from a list of integers. */
-export function xaMachoMakeIntSet(xs: unknown, m: unknown): unknown {
-  if ((xs === null)) {
-    return m;
+/** Advance sorted ascending integer list xs past any elements strictly less than pos. */
+export function xaMachoAdvInts(xs: unknown, pos: unknown): unknown {
+  if ((pairp(xs) && (head(xs) < pos))) {
+    return xaMachoAdvInts(tail(xs), pos);
   } else {
-    return xaMachoMakeIntSet(tail(xs), mapPut(m, head(xs), true));
+    return xs;
   }
 }
 
@@ -550,39 +586,59 @@ export function xaMachoAddSpan(pos: unknown, tgt: unknown, curStart: unknown, cu
   const lo = ((pos < tgt) ? pos : tgt);
   const hi = ((pos > tgt) ? pos : tgt);
   if (((lo < hi) && ((lo < curStart) || (hi >= curNext)))) {
-    return cons(cons(lo, hi), spans);
+    if ((pairp(spans) && (head(head(spans)) <= lo) && (hi <= tail(head(spans))))) {
+      return spans;
+    } else {
+      return cons(cons(lo, hi), spans);
+    }
   } else {
     return spans;
   }
 }
 
-/** Decode an AArch64 PC-relative instruction at pos and classify it as B/BL (pair of tgt . is-bl) or non-B26 tgt. */
-export function xaMachoDecodePcrel(w: unknown, pos: unknown): unknown {
+/** Decode a non-relocated AArch64 instruction at pos without allocating and record any cross-candidate merge span. */
+export function xaMachoScanWordSpan(w: unknown, pos: unknown, end: unknown, curStart: unknown, curNext: unknown, candsVec: unknown, spans: unknown): unknown {
   const op6 = (w & 4227858432n);
   if (((op6 === 335544320n) || (op6 === 2483027968n))) {
     const tgt = al_wrap((pos + al_wrap((xaMachoSext((w & 67108863n), 33554432n, 67108864n) * 4n))));
-    return cons(sym("b26"), cons(tgt, al_bool((op6 === 2483027968n))));
+    if (((tgt >= 0n) && (tgt < end) && (!(al_truthy(xaMachoI64vHasP(candsVec, tgt)))))) {
+      return xaMachoAddSpan(pos, tgt, curStart, curNext, spans);
+    } else {
+      return spans;
+    }
   } else if ((((w & 4278190080n) === 1409286144n) ||
     ((w & 2113929216n) === 872415232n) ||
     ((w & 989855744n) === 402653184n))) {
-    return cons(
-      sym("fix"),
-      al_wrap((pos + al_wrap((xaMachoSext(((w >> 5n) & 524287n), 262144n, 524288n) * 4n))))
-    );
+    const tgt = al_wrap((pos + al_wrap((xaMachoSext(((w >> 5n) & 524287n), 262144n, 524288n) * 4n))));
+    if (((tgt >= 0n) && (tgt < end))) {
+      return xaMachoAddSpan(pos, tgt, curStart, curNext, spans);
+    } else {
+      return spans;
+    }
   } else if (((w & 2113929216n) === 905969664n)) {
-    return cons(sym("fix"), al_wrap((pos + al_wrap((xaMachoSext(((w >> 5n) & 16383n), 8192n, 16384n) * 4n)))));
+    const tgt = al_wrap((pos + al_wrap((xaMachoSext(((w >> 5n) & 16383n), 8192n, 16384n) * 4n))));
+    if (((tgt >= 0n) && (tgt < end))) {
+      return xaMachoAddSpan(pos, tgt, curStart, curNext, spans);
+    } else {
+      return spans;
+    }
   } else if (((w & 2667577344n) === 268435456n)) {
     const imm21 = (al_wrap((((w >> 5n) & 524287n) << 2n)) | ((w >> 29n) & 3n));
-    return cons(sym("fix"), al_wrap((pos + xaMachoSext(imm21, 1048576n, 2097152n))));
+    const tgt = al_wrap((pos + xaMachoSext(imm21, 1048576n, 2097152n)));
+    if (((tgt >= 0n) && (tgt < end))) {
+      return xaMachoAddSpan(pos, tgt, curStart, curNext, spans);
+    } else {
+      return spans;
+    }
   } else {
-    return null;
+    return spans;
   }
 }
 
-/** Scan __TEXT,__text once to collect fall-through/non-relocatable spans and B/BL candidates to known symbols. */
-export function xaMachoScanText(s: unknown, pos: unknown, end: unknown, remCands: unknown, curStart: unknown, curNext: unknown, trelSet: unknown, candSet: unknown, prevW: unknown, spans: unknown, b26s: unknown): unknown {
+/** Scan __TEXT,__text in Pass 1 to collect fall-through and cross-candidate non-relocatable merge spans. */
+export function xaMachoScanSpans(s: unknown, pos: unknown, end: unknown, remCands: unknown, curStart: unknown, curNext: unknown, remTrels: unknown, candsVec: unknown, prevW: unknown, spans: unknown): unknown {
   if ((al_wrap((pos + 4n)) > end)) {
-    return cons(spans, reverse(b26s));
+    return spans;
   } else {
     const hitCand = (pairp(remCands) && al_bool((pos === head(remCands))));
     const spans0 = (
@@ -593,33 +649,16 @@ export function xaMachoScanText(s: unknown, pos: unknown, end: unknown, remCands
     const curStart1 = (al_truthy(hitCand) ? head(remCands) : curStart);
     const rem1 = (al_truthy(hitCand) ? tail(remCands) : remCands);
     const curNext1 = (al_truthy(hitCand) ? (pairp(rem1) ? head(rem1) : end) : curNext);
+    const remTr1 = xaMachoAdvInts(remTrels, pos);
+    const hasTrel = (pairp(remTr1) && al_bool((head(remTr1) === pos)));
+    const remTr2 = (al_truthy(hasTrel) ? tail(remTr1) : remTr1);
     const w = xaMachoU32At(s, pos);
-    if (trelSet.has(pos)) {
-      return xaMachoScanText(s, al_wrap((pos + 4n)), end, rem1, curStart1, curNext1, trelSet, candSet, w, spans0, b26s);
-    } else {
-      const dec = xaMachoDecodePcrel(w, pos);
-      if ((dec === null)) {
-        return xaMachoScanText(s, al_wrap((pos + 4n)), end, rem1, curStart1, curNext1, trelSet, candSet, w, spans0, b26s);
-      } else if (al_eq(head(dec), sym("b26"))) {
-        const info = tail(dec);
-        const tgt = head(info);
-        const isBl = tail(info);
-        if (((tgt < 0n) || (tgt >= end))) {
-          return xaMachoScanText(s, al_wrap((pos + 4n)), end, rem1, curStart1, curNext1, trelSet, candSet, w, spans0, b26s);
-        } else if (candSet.has(tgt)) {
-          return xaMachoScanText(s, al_wrap((pos + 4n)), end, rem1, curStart1, curNext1, trelSet, candSet, w, spans0, cons([pos, tgt, isBl], b26s));
-        } else {
-          return xaMachoScanText(s, al_wrap((pos + 4n)), end, rem1, curStart1, curNext1, trelSet, candSet, w, xaMachoAddSpan(pos, tgt, curStart1, curNext1, spans0), b26s);
-        }
-      } else {
-        const tgt = tail(dec);
-        if (((tgt >= 0n) && (tgt < end))) {
-          return xaMachoScanText(s, al_wrap((pos + 4n)), end, rem1, curStart1, curNext1, trelSet, candSet, w, xaMachoAddSpan(pos, tgt, curStart1, curNext1, spans0), b26s);
-        } else {
-          return xaMachoScanText(s, al_wrap((pos + 4n)), end, rem1, curStart1, curNext1, trelSet, candSet, w, spans0, b26s);
-        }
-      }
-    }
+    const spans1 = (
+      al_truthy(hasTrel)
+        ? spans0
+        : xaMachoScanWordSpan(w, pos, end, curStart1, curNext1, candsVec, spans0)
+    );
+    return xaMachoScanSpans(s, al_wrap((pos + 4n)), end, rem1, curStart1, curNext1, remTr2, candsVec, w, spans1);
   }
 }
 
@@ -633,50 +672,112 @@ export function xaMachoAdvSpans(spans: unknown, c: unknown, maxHi: unknown): unk
   }
 }
 
-/** Sweep sorted candidate offsets against sorted merge spans to produce (roots root-set cand-to-root). */
-export function xaMachoSweepRoots(cands: unknown, spans: unknown, maxHi: unknown, curRoot: unknown, rootsAcc: unknown, rootSet: unknown, c2r: unknown): unknown {
+/** Sweep sorted candidate offsets against sorted merge spans to produce ascending atom root offsets. */
+export function xaMachoSweepRoots(cands: unknown, spans: unknown, maxHi: unknown, rootsAcc: unknown): unknown {
   if ((cands === null)) {
-    return [reverse(rootsAcc), rootSet, c2r];
+    return reverse(rootsAcc);
   } else {
     const c = head(cands);
     const adv = xaMachoAdvSpans(spans, c, maxHi);
     const sp1 = head(adv);
     const mh1 = tail(adv);
     if (((c === 0n) || (c > mh1))) {
-      return xaMachoSweepRoots(tail(cands), sp1, mh1, c, cons(c, rootsAcc), mapPut(rootSet, c, true), mapPut(c2r, c, c));
+      return xaMachoSweepRoots(tail(cands), sp1, mh1, cons(c, rootsAcc));
     } else {
-      return xaMachoSweepRoots(tail(cands), sp1, mh1, curRoot, rootsAcc, rootSet, mapPut(c2r, c, curRoot));
+      return xaMachoSweepRoots(tail(cands), sp1, mh1, rootsAcc);
     }
   }
 }
 
-/** Advance ascending atom roots so (car roots) is the owning root for pos. */
-export function xaMachoAdvRoots(roots: unknown, pos: unknown): unknown {
-  if ((pairp(roots) && pairp(tail(roots)) && (head(tail(roots)) <= pos))) {
-    return xaMachoAdvRoots(tail(roots), pos);
+/** Decrement root index idx in strictly ascending roots-vec so roots-vec[idx] is the owning root for pos. */
+export function xaMachoDecRootIdx(rootsVec: unknown, idx: unknown, pos: unknown): unknown {
+  if (((idx > 0n) && (al_vec_ref(rootsVec, idx) > pos))) {
+    return xaMachoDecRootIdx(rootsVec, al_wrap((idx - 1n)), pos);
   } else {
-    return roots;
+    return idx;
   }
 }
 
-/** Convert cross-atom B/BL candidates into (ascending-text-patches . extra-BRANCH26-relocs). */
-export function xaMachoResolveB26(b26s: unknown, roots: unknown, c2r: unknown, offSym: unknown, patchesAcc: unknown, relsAcc: unknown): unknown {
-  if ((b26s === null)) {
-    return cons(reverse(patchesAcc), reverse(relsAcc));
+/** Emit all descending relocations in rem-tr with r_address >= pos into bounded 512-entry string blocks. */
+export function xaMachoDrainTrelsGe(remTr: unknown, pos: unknown, hasEq: unknown, nTrel: unknown, rblk: unknown, rnblk: unknown, rdone: unknown): unknown {
+  if (((remTr === null) || (head(head(remTr)) < pos))) {
+    return [remTr, hasEq, nTrel, rblk, rnblk, rdone];
+  } else if ((rnblk >= 512n)) {
+    return xaMachoDrainTrelsGe(remTr, pos, hasEq, nTrel, null, 0n, xaMachoCloseBlk(rblk, rdone));
   } else {
-    const e = head(b26s);
-    const pos = nth(0n, e);
-    const tgt = nth(1n, e);
-    const isBl = nth(2n, e);
-    const r1 = xaMachoAdvRoots(roots, pos);
-    const srcRoot = head(r1);
-    const dstRoot = c2r.get(tgt);
-    if (((dstRoot === null) || (srcRoot === dstRoot))) {
-      return xaMachoResolveB26(tail(b26s), r1, c2r, offSym, patchesAcc, relsAcc);
+    const r = head(remTr);
+    const ra = head(r);
+    const rblk1 = cons(bytesU32((tail(r) & 4294967295n)), cons(bytesU32((ra & 4294967295n)), rblk));
+    return xaMachoDrainTrelsGe(tail(remTr), pos, (al_truthy(hasEq) ? hasEq : al_bool((ra === pos))), al_wrap((nTrel + 1n)), rblk1, al_wrap((rnblk + 1n)), rdone);
+  }
+}
+
+/** Flush an ascending-order text patch block onto the ascending-order done list when non-empty. */
+// local
+function xaMachoCloseTblk(tblk: unknown, tdone: unknown): unknown {
+  if ((tblk === null)) {
+    return tdone;
+  } else {
+    return cons(bytesConcat(tblk), tdone);
+  }
+}
+
+/**
+ * Stream __TEXT,__text backwards in Pass 2 (when >1 atom root), patching cross-atom B/BL words and merging
+ * BRANCH26 relocations directly with descending trel-base into flat string chunks (zero intermediate reloc/patch lists).
+ */
+export function xaMachoStreamB26Back(s: unknown, pos: unknown, end: unknown, remTr: unknown, rootsVec: unknown, ridx: unknown, candsVec: unknown, offSym: unknown, nextEnd: unknown, tblk: unknown, tnblk: unknown, tdone: unknown, nTrel: unknown, rblk: unknown, rnblk: unknown, rdone: unknown): unknown {
+  if ((pos < 0n)) {
+    const dr = xaMachoDrainTrelsGe(remTr, -1n, null, nTrel, rblk, rnblk, rdone);
+    const nt1 = nth(2n, dr);
+    const trelStr = xaMachoJoinDone(xaMachoCloseBlk(nth(3n, dr), nth(5n, dr)));
+    const textStr2 = (
+      (nextEnd === end)
+        ? s
+        : bytesConcat(xaMachoCloseTblk(cons(al_sub(s, 0n, nextEnd), tblk), tdone))
+    );
+    return [textStr2, nt1, trelStr];
+  } else {
+    const dr = xaMachoDrainTrelsGe(remTr, pos, null, nTrel, rblk, rnblk, rdone);
+    const remTr1 = nth(0n, dr);
+    const hasTrel = nth(1n, dr);
+    const nt1 = nth(2n, dr);
+    const rblk1 = nth(3n, dr);
+    const rnblk1 = nth(4n, dr);
+    const rdone1 = nth(5n, dr);
+    const ridx1 = xaMachoDecRootIdx(rootsVec, ridx, pos);
+    if (al_truthy(hasTrel)) {
+      return xaMachoStreamB26Back(s, al_wrap((pos - 4n)), end, remTr1, rootsVec, ridx1, candsVec, offSym, nextEnd, tblk, tnblk, tdone, nt1, rblk1, rnblk1, rdone1);
     } else {
-      const sidx = offSym.get(tgt);
-      const w0 = (al_truthy(isBl) ? 2483027968n : 335544320n);
-      return xaMachoResolveB26(tail(b26s), r1, c2r, offSym, cons(cons(pos, w0), patchesAcc), cons(cons(pos, xaMachoRelocWord1(sidx, 1n, 2n, 1n, 2n)), relsAcc));
+      const w = xaMachoU32At(s, pos);
+      const op6 = (w & 4227858432n);
+      if (((op6 === 335544320n) || (op6 === 2483027968n))) {
+        const tgt = al_wrap((pos + al_wrap((xaMachoSext((w & 67108863n), 33554432n, 67108864n) * 4n))));
+        if (((tgt >= 0n) && (tgt < end) && al_truthy(xaMachoI64vHasP(candsVec, tgt)))) {
+          const srcRoot = al_vec_ref(rootsVec, ridx1);
+          const dstRoot = xaMachoI64vFloor(rootsVec, tgt);
+          if (((dstRoot < 0n) || (srcRoot === dstRoot))) {
+            return xaMachoStreamB26Back(s, al_wrap((pos - 4n)), end, remTr1, rootsVec, ridx1, candsVec, offSym, nextEnd, tblk, tnblk, tdone, nt1, rblk1, rnblk1, rdone1);
+          } else {
+            const sidx = offSym.get(tgt);
+            const w0 = ((op6 === 2483027968n) ? 2483027968n : 335544320n);
+            const w1 = xaMachoRelocWord1(sidx, 1n, 2n, 1n, 2n);
+            const tdone1 = ((tnblk >= 1024n) ? xaMachoCloseTblk(tblk, tdone) : tdone);
+            const tblk0 = ((tnblk >= 1024n) ? null : tblk);
+            const tnblk0 = ((tnblk >= 1024n) ? 0n : tnblk);
+            const tblk1 = cons(bytesU32(w0), cons(al_sub(s, al_wrap((pos + 4n)), nextEnd), tblk0));
+            const rdone2 = ((rnblk1 >= 512n) ? xaMachoCloseBlk(rblk1, rdone1) : rdone1);
+            const rblk0 = ((rnblk1 >= 512n) ? null : rblk1);
+            const rnblk0 = ((rnblk1 >= 512n) ? 0n : rnblk1);
+            const rblk2 = cons(bytesU32((w1 & 4294967295n)), cons(bytesU32((pos & 4294967295n)), rblk0));
+            return xaMachoStreamB26Back(s, al_wrap((pos - 4n)), end, remTr1, rootsVec, ridx1, candsVec, offSym, pos, tblk1, al_wrap((tnblk0 + 1n)), tdone1, al_wrap((nt1 + 1n)), rblk2, al_wrap((rnblk0 + 1n)), rdone2);
+          }
+        } else {
+          return xaMachoStreamB26Back(s, al_wrap((pos - 4n)), end, remTr1, rootsVec, ridx1, candsVec, offSym, nextEnd, tblk, tnblk, tdone, nt1, rblk1, rnblk1, rdone1);
+        }
+      } else {
+        return xaMachoStreamB26Back(s, al_wrap((pos - 4n)), end, remTr1, rootsVec, ridx1, candsVec, offSym, nextEnd, tblk, tnblk, tdone, nt1, rblk1, rnblk1, rdone1);
+      }
     }
   }
 }
@@ -693,27 +794,26 @@ export function xaMachoHasUnalignedTextP(defs: unknown): unknown {
 }
 
 /**
- * Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots and cross-atom B/BL candidates.
+ * Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots as flat i64-vecs (zero HAMT churn).
  * Fails closed to root 0 only (with no BRANCH26 synthesis) if __text size or any text symbol is not 4-byte aligned.
  */
 export function xaMachoAnalyzeText(textStr: unknown, textSz: unknown, locals: unknown, globals: unknown, trelocs: unknown): unknown {
   if ((textSz <= 0n)) {
-    return [null, new Map(), new Map(), null];
+    return cons([...null], [...null]);
   } else if (((!((textSz & 3n) === 0n)) ||
     al_truthy(xaMachoHasUnalignedTextP(locals)) ||
     al_truthy(xaMachoHasUnalignedTextP(globals)))) {
-    return [[0n], mapPut(new Map(), 0n, true), new Map(), null];
+    return cons([...[0n]], [...null]);
   } else {
     const c0 = xaMachoCollectTextCands(locals, textSz, xaMachoCollectTextCands(globals, textSz, [0n]));
     const cands = xaMachoSortIntsAsc(c0);
-    const candSet = xaMachoMakeIntSet(cands, new Map());
-    const trelSet = xaMachoTrelocPosSet(trelocs, new Map());
+    const candsVec = [...cands];
+    const trelOffs = xaMachoSortIntsAsc(xaMachoCollectTrelOffs(trelocs, null));
     const cNext = (pairp(tail(cands)) ? head(tail(cands)) : textSz);
-    const scan = xaMachoScanText(textStr, 0n, textSz, tail(cands), 0n, cNext, trelSet, candSet, 0n, null, null);
-    const spans = xaMachoSortSpansAsc(head(scan));
-    const b26s = tail(scan);
-    const sw = xaMachoSweepRoots(cands, spans, -1n, 0n, null, new Map(), new Map());
-    return [nth(0n, sw), nth(1n, sw), nth(2n, sw), b26s];
+    const spans0 = xaMachoScanSpans(textStr, 0n, textSz, tail(cands), 0n, cNext, trelOffs, candsVec, 0n, null);
+    const spans = xaMachoSortSpansAsc(spans0);
+    const roots = xaMachoSweepRoots(cands, spans, -1n, null);
+    return cons([...roots], candsVec);
   }
 }
 
@@ -738,12 +838,12 @@ export function xaMachoScanSymDefs(defs: unknown, isGlob: unknown, gpos: unknown
 }
 
 /** Return true if (ord, off) is an independent atom start under MH_SUBSECTIONS_VIA_SYMBOLS. */
-export function xaMachoAtomRootP(ord: unknown, off: unknown, rootSet: unknown, textSz: unknown): unknown {
+export function xaMachoAtomRootP(ord: unknown, off: unknown, rootsVec: unknown, textSz: unknown): unknown {
   if ((ord === 1n)) {
     if ((textSz === 0n)) {
       return al_bool((off === 0n));
     } else {
-      return al_bool(rootSet.has(off));
+      return xaMachoI64vHasP(rootsVec, off);
     }
   } else {
     return al_bool((off === 0n));
@@ -751,7 +851,7 @@ export function xaMachoAtomRootP(ord: unknown, off: unknown, rootSet: unknown, t
 }
 
 /** Synthesize offset-0 local anchor symbols for non-empty sections that have symbols only at off > 0. */
-export function xaMachoAddAnchors(ord: unknown, idx: unknown, dataAddr: unknown, bssAddr: unknown, secSzs: unknown, hasSym: unknown, hasZero: unknown, primUsed: unknown, offSym: unknown, symsAcc: unknown): unknown {
+export function xaMachoAddAnchors(ord: unknown, idx: unknown, dataAddr: unknown, bssAddr: unknown, secSzs: unknown, hasSym: unknown, hasZero: unknown, needB26: unknown, primUsed: unknown, offSym: unknown, symsAcc: unknown): unknown {
   if ((ord > 3n)) {
     return [idx, primUsed, offSym, symsAcc];
   } else {
@@ -760,10 +860,10 @@ export function xaMachoAddAnchors(ord: unknown, idx: unknown, dataAddr: unknown,
       const val = xaMachoSecBase(ord, dataAddr, bssAddr);
       const mname = ("l_xa_" + al_str(idx));
       const pk = xaMachoPosKey(ord, 0n);
-      const os1 = ((ord === 1n) ? mapPut(offSym, 0n, idx) : offSym);
-      return xaMachoAddAnchors(al_wrap((ord + 1n)), al_wrap((idx + 1n)), dataAddr, bssAddr, secSzs, hasSym, hasZero, mapPut(primUsed, pk, true), os1, cons([mname, 14n, ord, 0n, val], symsAcc));
+      const os1 = ((al_truthy(needB26) && (ord === 1n)) ? mapPut(offSym, 0n, idx) : offSym);
+      return xaMachoAddAnchors(al_wrap((ord + 1n)), al_wrap((idx + 1n)), dataAddr, bssAddr, secSzs, hasSym, hasZero, needB26, mapPut(primUsed, pk, true), os1, cons([mname, 14n, ord, 0n, val], symsAcc));
     } else {
-      return xaMachoAddAnchors(al_wrap((ord + 1n)), idx, dataAddr, bssAddr, secSzs, hasSym, hasZero, primUsed, offSym, symsAcc);
+      return xaMachoAddAnchors(al_wrap((ord + 1n)), idx, dataAddr, bssAddr, secSzs, hasSym, hasZero, needB26, primUsed, offSym, symsAcc);
     }
   }
 }
@@ -783,7 +883,7 @@ export function xaMachoSecSize(ord: unknown, secSzs: unknown): unknown {
  * Build local N_SECT symbol entries, name -> (sym-idx sec-ord off) map, and text offset -> sym-idx map,
  * marking non-root or shadowed local symbols with N_ALT_ENTRY (0x0200) for MH_SUBSECTIONS_VIA_SYMBOLS safety.
  */
-export function xaMachoBuildLocals(locals: unknown, idx: unknown, dataAddr: unknown, bssAddr: unknown, secSzs: unknown, rootSet: unknown, gpos: unknown, primUsed: unknown, offSym: unknown, locMap: unknown, symsAcc: unknown): unknown {
+export function xaMachoBuildLocals(locals: unknown, idx: unknown, dataAddr: unknown, bssAddr: unknown, secSzs: unknown, rootsVec: unknown, needB26: unknown, gpos: unknown, primUsed: unknown, offSym: unknown, locMap: unknown, symsAcc: unknown): unknown {
   if ((locals === null)) {
     return [idx, locMap, primUsed, offSym, reverse(symsAcc)];
   } else {
@@ -797,19 +897,19 @@ export function xaMachoBuildLocals(locals: unknown, idx: unknown, dataAddr: unkn
     const mname = ("l_xa_" + al_str(idx));
     const pk = xaMachoPosKey(ord, off);
     const isPrim = (
-      al_truthy(xaMachoAtomRootP(ord, off, rootSet, nth(0n, secSzs)))
+      al_truthy(xaMachoAtomRootP(ord, off, rootsVec, nth(0n, secSzs)))
         ? (al_bool((!gpos.has(pk))) && al_bool((!primUsed.has(pk))))
         : null
     );
     const ndesc = (al_truthy(isPrim) ? 0n : 512n);
     const pu1 = (al_truthy(isPrim) ? mapPut(primUsed, pk, true) : primUsed);
-    const os1 = (((ord === 1n) && (!offSym.has(off))) ? mapPut(offSym, off, idx) : offSym);
+    const os1 = ((al_truthy(needB26) && (ord === 1n) && (!offSym.has(off))) ? mapPut(offSym, off, idx) : offSym);
     if (((off < 0n) || (off > secSz))) {
       throw new Error(("xa-obj-macho-emit: local symbol offset out of bounds: " + al_str(nm)));
     } else if (locMap.has(nm)) {
       throw new Error(("xa-obj-macho-emit: duplicate local symbol: " + al_str(nm)));
     } else {
-      return xaMachoBuildLocals(tail(locals), al_wrap((idx + 1n)), dataAddr, bssAddr, secSzs, rootSet, gpos, pu1, os1, mapPut(locMap, nm, [idx, ord, off]), cons([mname, 14n, ord, ndesc, val], symsAcc));
+      return xaMachoBuildLocals(tail(locals), al_wrap((idx + 1n)), dataAddr, bssAddr, secSzs, rootsVec, needB26, gpos, pu1, os1, mapPut(locMap, nm, [idx, ord, off]), cons([mname, 14n, ord, ndesc, val], symsAcc));
     }
   }
 }
@@ -818,7 +918,7 @@ export function xaMachoBuildLocals(locals: unknown, idx: unknown, dataAddr: unkn
  * Build external defined N_SECT|N_EXT symbol entries (with leading '_') and reject duplicate global symbols,
  * marking non-root or duplicate-offset global symbols with N_ALT_ENTRY (0x0200).
  */
-export function xaMachoBuildGlobals(globals: unknown, idx: unknown, dataAddr: unknown, bssAddr: unknown, secSzs: unknown, rootSet: unknown, primUsed: unknown, offSym: unknown, globSeen: unknown, symsAcc: unknown): unknown {
+export function xaMachoBuildGlobals(globals: unknown, idx: unknown, dataAddr: unknown, bssAddr: unknown, secSzs: unknown, rootsVec: unknown, needB26: unknown, primUsed: unknown, offSym: unknown, globSeen: unknown, symsAcc: unknown): unknown {
   if ((globals === null)) {
     return [idx, globSeen, offSym, reverse(symsAcc)];
   } else {
@@ -832,14 +932,14 @@ export function xaMachoBuildGlobals(globals: unknown, idx: unknown, dataAddr: un
     const mname = ("_" + nm);
     const pk = xaMachoPosKey(ord, off);
     const isPrim = (
-      al_truthy(xaMachoAtomRootP(ord, off, rootSet, nth(0n, secSzs)))
+      al_truthy(xaMachoAtomRootP(ord, off, rootsVec, nth(0n, secSzs)))
         ? al_bool((!primUsed.has(pk)))
         : null
     );
     const ndesc = (al_truthy(isPrim) ? 0n : 512n);
     const pu1 = (al_truthy(isPrim) ? mapPut(primUsed, pk, true) : primUsed);
     const os1 = (
-      ((ord === 1n) && (al_truthy(isPrim) || (!offSym.has(off))))
+      (al_truthy(needB26) && (ord === 1n) && (al_truthy(isPrim) || (!offSym.has(off))))
         ? mapPut(offSym, off, idx)
         : offSym
     );
@@ -848,7 +948,7 @@ export function xaMachoBuildGlobals(globals: unknown, idx: unknown, dataAddr: un
     } else if (globSeen.has(nm)) {
       throw new Error(("xa-obj-macho-emit: duplicate global symbol: " + al_str(nm)));
     } else {
-      return xaMachoBuildGlobals(tail(globals), al_wrap((idx + 1n)), dataAddr, bssAddr, secSzs, rootSet, pu1, os1, mapPut(globSeen, nm, idx), cons([mname, 15n, ord, ndesc, val], symsAcc));
+      return xaMachoBuildGlobals(tail(globals), al_wrap((idx + 1n)), dataAddr, bssAddr, secSzs, rootsVec, needB26, pu1, os1, mapPut(globSeen, nm, idx), cons([mname, 15n, ord, ndesc, val], symsAcc));
     }
   }
 }
@@ -1187,19 +1287,19 @@ export function xaObjMachoEmit(bundle: unknown): unknown {
   const trelocsIn = xaObjBTrelocs(bundle);
   const secSzs = [textSz, dataSz, bssSz];
   const tAna = xaMachoAnalyzeText(textStr, textSz, localsIn, globalsIn, trelocsIn);
-  const tRoots = nth(0n, tAna);
-  const rootSet = nth(1n, tAna);
-  const c2r = nth(2n, tAna);
-  const b26s = nth(3n, tAna);
+  const rootsVec = head(tAna);
+  const candsVec = tail(tAna);
+  const rlen = al_len(rootsVec);
+  const needB26 = al_bool((rlen > 1n));
   const si0 = xaMachoScanSymDefs(globalsIn, true, new Map(), new Map(), new Map());
   const si1 = xaMachoScanSymDefs(localsIn, null, nth(0n, si0), nth(1n, si0), nth(2n, si0));
   const gpos = nth(0n, si1);
-  const ancRes = xaMachoAddAnchors(1n, 0n, dataAddr, bssAddr, secSzs, nth(1n, si1), nth(2n, si1), new Map(), new Map(), null);
-  const locRes = xaMachoBuildLocals(localsIn, nth(0n, ancRes), dataAddr, bssAddr, secSzs, rootSet, gpos, nth(1n, ancRes), nth(2n, ancRes), new Map(), nth(3n, ancRes));
+  const ancRes = xaMachoAddAnchors(1n, 0n, dataAddr, bssAddr, secSzs, nth(1n, si1), nth(2n, si1), needB26, new Map(), new Map(), null);
+  const locRes = xaMachoBuildLocals(localsIn, nth(0n, ancRes), dataAddr, bssAddr, secSzs, rootsVec, needB26, gpos, nth(1n, ancRes), nth(2n, ancRes), new Map(), nth(3n, ancRes));
   const nLoc = nth(0n, locRes);
   const locMap = nth(1n, locRes);
   const locSyms = nth(4n, locRes);
-  const globRes = xaMachoBuildGlobals(globalsIn, nLoc, dataAddr, bssAddr, secSzs, rootSet, nth(2n, locRes), nth(3n, locRes), new Map(), null);
+  const globRes = xaMachoBuildGlobals(globalsIn, nLoc, dataAddr, bssAddr, secSzs, rootsVec, needB26, nth(2n, locRes), nth(3n, locRes), new Map(), null);
   const afterGlob = nth(0n, globRes);
   const globSeen = nth(1n, globRes);
   const offSym = nth(2n, globRes);
@@ -1212,18 +1312,18 @@ export function xaObjMachoEmit(bundle: unknown): unknown {
   const extSyms = nth(2n, extRes);
   const nUndef = al_wrap((nsyms - afterGlob));
   const allSyms = xaAppendFast(locSyms, xaAppendFast(globSyms, extSyms));
-  const b26Res = xaMachoResolveB26(b26s, tRoots, c2r, offSym, null, null);
-  const textStr2 = xaMachoPatchTextStr(textStr, 0n, head(b26Res), null);
   const trelBase = xaMachoEncodeTrelocs(trelocsIn, textSz, locMap, extMap, null);
-  const trelEnc = (
-    (tail(b26Res) === null)
-      ? trelBase
-      : xaMachoSortRelocsDesc(xaAppendFast(trelBase, tail(b26Res)))
+  const trelRes = (
+    al_truthy(needB26)
+      ? xaMachoStreamB26Back(textStr, al_wrap((textSz - 4n)), textSz, trelBase, rootsVec, al_wrap((rlen - 1n)), candsVec, offSym, textSz, null, 0n, null, 0n, null, 0n, null)
+      : [textStr, xaListLen(trelBase), xaMachoRelocsStrLoop(trelBase, null, 0n, null)]
   );
+  const textStr2 = nth(0n, trelRes);
+  const nTrel = nth(1n, trelRes);
+  const trelStr = nth(2n, trelRes);
   const drelRes = xaMachoEncodeDrelocs(xaObjBDrelocs(bundle), dataSz, locMap, extMap, null, null);
   const dataPats = head(drelRes);
   const drelEnc = tail(drelRes);
-  const nTrel = xaListLen(trelEnc);
   const nDrel = xaListLen(drelEnc);
   const afterData = al_wrap((dataOff + dataSz));
   const relBase = xaMachoAlignUp(afterData, 8n);
@@ -1245,7 +1345,7 @@ export function xaObjMachoEmit(bundle: unknown): unknown {
       xaMachoZerosStr(textPad),
       xaMachoPatchDataStr(dataStr, 0n, dataPats, null),
       xaMachoZerosStr(relPad),
-      xaMachoRelocsStrLoop(trelEnc, null, 0n, null),
+      trelStr,
       xaMachoRelocsStrLoop(drelEnc, null, 0n, null),
       xaMachoNlistsStrLoop(nlists, null, 0n, null),
       strBytes
