@@ -292,10 +292,11 @@
   (def sql-param-count ((src str)) -> (res/Result i64 str)
     (catch-return (res/Ok (param-max (lex/lex src) 0 0))))
 
-  ;; Ignore parameter lookalikes in comments, strings and quoted identifiers.
+  ;; Ignore parameter lookalikes in comments, strings, quoted identifiers, and non-parameter keyword/operator codes.
   (def- param-max ((ts (vec lex/Tok)) (i i64) (largest i64)) -> i64
     (if (fx>= i (len ts)) largest
-      (let ((n (lex/tok-num (at ts i))))
+      (let* ((tk (at ts i))
+             (n (if (fx= (lex/tok-kind tk) 7) (lex/tok-num tk) 0)))
         (param-max ts (fx+ i 1) (if (fx> n largest) n largest)))))
 
   ;; Normalize whitespace and case only for matching fixed, tokenized session/catalog queries.
