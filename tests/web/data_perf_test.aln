@@ -249,6 +249,57 @@
          (chk "helper-release-ok" rel-ok)
          (chk "helper-pins-zero" (fx= pins 0)))))
 
+;; Messages for the refresh-fallback regression owner actor.
+(data RefreshMsg
+  (RefreshPing (reply (pid i64)))
+  (RefreshStop (reply (pid bool))))
+
+;; Owner loop answering pings with its live lease id; stops by releasing that lease.
+(def- refresh-owner-loop ((la (pid wdata/LeaseCmd)) (cap wdata/DbReadCap)) -> bool (!io !actors)
+  (recv-match
+    ((RefreshPing reply)
+     (send reply (wdata/dbreadcap-lease-id cap))
+     (refresh-owner-loop la cap))
+    ((RefreshStop reply)
+     (wdata/lease-release la cap nil)
+     (send reply t)
+     t)))
+
+;; Test lease-refresh when the authority refuses the advance (a helper reader is registered): the stale
+;; lease is released before re-acquiring, so its TTL fence kills only the helper, never the owner, and
+;; exactly one pin (the fresh lease) survives. The W6 fallback once re-acquired without releasing.
+(def- test-refresh-fallback-releases () -> bool (!io !actors)
+  (let* ((la (wdata/lease-authority-start))
+         ((ready (pid i64)) (self))
+         ((h (pid sym)) (spawn (lambda () (recv-match ('never 0))) nil))
+         ((owner (pid RefreshMsg))
+          (spawn (lambda ()
+                   (let* ((cap0 (match (wdata/lease-acquire la "t1" "alice" 1 600) ((res/Ok c) c) (_ (error "rf-acq"))))
+                          (_add (wdata/lease-add-reader la cap0 h))
+                          (cap1 (match (wdata/lease-refresh la cap0 "t1" "alice" 2 60000)
+                                  ((res/Ok c) c)
+                                  (_ (error "rf-refresh")))))
+                     (send ready (wdata/dbreadcap-lease-id cap1))
+                     (refresh-owner-loop la cap1))) nil))
+         (new-lid (recv-match (n n) ((:after 3000) -1)))
+         (_sleep (recv-match ((:after 900) t)))
+         (_exp (wdata/lease-expire-ttl la))
+         (_drain (recv-match ((:after 60) t)))
+         ((rep (pid i64)) (self))
+         (_ping (send owner (RefreshPing rep)))
+         (alive (recv-match (n (fx= n new-lid)) ((:after 3000) nil)))
+         (pins-live (wdata/lease-pinned-count la))
+         ((stop-rep (pid bool)) (self))
+         (_stop-req (send owner (RefreshStop stop-rep)))
+         (stopped (recv-match (b b) ((:after 3000) nil)))
+         (pins-end (wdata/lease-pinned-count la))
+         (_stop (wdata/lease-stop la)))
+    (and (chk "refresh-new-lease" (fx> new-lid 1))
+         (chk "refresh-owner-survives-stale-ttl" alive)
+         (chk "refresh-one-pin-live" (fx= pins-live 1))
+         (chk "refresh-stopped" stopped)
+         (chk "refresh-pins-zero" (fx= pins-end 0)))))
+
 ;; Entrypoint running all LeaseAuthority performance and safety regression tests.
 (def main () -> i64 (!io !actors)
   (if (and (test-local-fence-bounds)
@@ -257,6 +308,7 @@
            (test-lease-advance-async)
            (test-fencing-and-ttl)
            (test-idle-lease-renewal)
-           (test-advance-blocked-by-helper))
+           (test-advance-blocked-by-helper)
+           (test-refresh-fallback-releases))
     (progn (print "ALL DATA PERF & LEASE SAFETY TESTS PASSED!") 42)
     1))
