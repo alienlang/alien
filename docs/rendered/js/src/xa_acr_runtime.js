@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 44 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 45 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -355,6 +355,12 @@ function xaAcrRtDataSharedIr(acc) {
     quadData(0n),
     label("acr_old_pool_misses"),
     quadData(0n),
+    label("acr_wake_stats"),
+    quadData(0n),
+    quadData(0n),
+    quadData(0n),
+    quadData(0n),
+    quadData(0n),
     label("acr_vdso_clock_fn"),
     quadData(0n),
     label("acr_vdso_clock_clo"),
@@ -487,6 +493,7 @@ function xaAcrRtDataLabels() {
     "acr_old_pool_bytes",
     "acr_old_pool_hits",
     "acr_old_pool_misses",
+    "acr_wake_stats",
     "acr_vdso_clock_fn",
     "acr_vdso_clock_clo",
     "acr_apply_list_clo",
@@ -687,6 +694,13 @@ function xaAcrRtDataForms() {
     [sym("data"), "acr_d_env_msg_pool_cap", "raw", "ALIEN_ACR_MSG_POOL_CAP="],
     [sym("data"), "acr_d_env_old_pool_cap", "raw", "ALIEN_ACR_OLD_POOL_CAP="],
     [sym("data"), "acr_d_env_no_vdso", "raw", "ALIEN_ACR_NO_VDSO="],
+    [sym("data"), "acr_d_env_wake_stats", "raw", "ALIEN_ACR_WAKE_STATS="],
+    [
+      sym("data"),
+      "acr_d_wake_stat_names",
+      "raw",
+      "ACR-WAKE-STAT direct_ok  \nACR-WAKE-STAT direct_pair\nACR-WAKE-STAT direct_root\nACR-WAKE-STAT fallback_gc\n"
+    ],
     [sym("data"), "acr_d_auxv_path", "raw", "/proc/self/auxv"],
     [sym("data"), "acr_d_vdso_sym_x64", "raw", "__vdso_clock_gettime"],
     [sym("data"), "acr_d_vdso_sym_a64", "raw", "__kernel_clock_gettime"],
@@ -4201,6 +4215,7 @@ function xaAcrRtExpectedSigsW9b() {
     ["rt_acr_copy_capture", ["val", "i64"], ["val", "i64", "i64", "i64"]],
     ["rt_acr_old_bucket", ["i64"], ["i64"]],
     ["rt_acr_old_pool_reserve", ["i64", "i64"], ["i64"]],
+    ["rt_acr_old_pool_cap", null, ["i64"]],
     ["rt_acr_old_alloc", ["i64"], ["i64"]],
     ["rt_acr_old_free", ["i64", "i64", "i64"], null],
     ["rt_acr_old_pool_trim_idle", ["i64", "i64", "i64", "i64"], null],
@@ -4216,11 +4231,26 @@ function xaAcrRtExpectedSigsW9b() {
   ];
 }
 
+/** Return signature allowlist entries for the zero-GC stack-detached wake restore and its ALIEN_ACR_WAKE_STATS counters. */
+// local
+function xaAcrRtExpectedSigsWake() {
+  return [
+    ["rt_acr_rebase_range", ["i64", "i64", "i64", "i64", "i64"], null],
+    ["rt_acr_count_range", ["i64", "i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_rebase_pairs", ["i64", "i64", "i64", "i64", "i64"], null],
+    ["rt_acr_park_heap_direct", ["i64", "i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_wake_stats_probe", null, ["i64"]],
+    ["rt_acr_wake_stat", ["i64"], null],
+    ["rt_acr_wake_stat_fb", null, null],
+    ["rt_acr_wake_stat_ok", ["i64", "i64", "i64", "i64", "i64"], null]
+  ];
+}
+
 /** Return the exact signature allowlist matching every (routine ...) in xa-acr-rt-forms. */
 function xaAcrRtExpectedSigs() {
   return xaAppendFast(
     xaAppendFast(
-      xaAcrRtExpectedSigsW9b(),
+      xaAppendFast(xaAcrRtExpectedSigsW9b(), xaAcrRtExpectedSigsWake()),
       [
         ["rt_acr_parse_env_u64", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
         ["rt_acr_parse_sim_seed", null, ["i64"]],

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 228 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 230 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -481,7 +481,7 @@ func xanT9cSopStruct(nm any, fs any, acc any) any {
 		nstr,
 		nm,
 		fs,
-		alPut(alPut(acc, alCat("make-", nstr), nm), alCat(nstr, "-p"), alSym("bool")),
+		xanT9cPutSymKeys(xanStructMakeSyms(nm), nm, alPut(acc, alCat(nstr, "-p"), alSym("bool"))),
 	)
 }
 
@@ -2793,6 +2793,19 @@ func xanT9cFtypeof(e any, env any, gt any) any {
 	}
 }
 
+// Homogeneous list literals supply the element type for a generic parameter `(list T)`.
+func xanT9cListElements(xs any, ty any, env any, gt any) any {
+	if (xs == nil) {
+		return []any{alSym("list"), ty}
+	} else if (!pairp(xs)) {
+		return nil
+	} else if (!(alEqual(ty, xanT9cFtypeof(alHead(xs), env, gt)))) {
+		return nil
+	} else {
+		return xanT9cListElements(alTail(xs), ty, env, gt)
+	}
+}
+
 // Return type of a call: trait methods and generics resolve through their records, known functions through their
 // declared return type or signature, container reads through their receiver, and total builtins through a table.
 func xanT9cFtypeofCall(e any, env any, gt any) any {
@@ -2830,6 +2843,13 @@ func xanT9cFtypeofCall(e any, env any, gt any) any {
 		return xanT9cSigRet(alGet(xanT9cGtSmap(gt), hlc), alTail(e), env, gt)
 	} else if alHas(xanT9cGtRmap(gt), hlc) {
 		return alGet(xanT9cGtRmap(gt), hlc)
+	} else if (alEq(hd, alSym("list")) && pairp(alTail(e))) {
+		ty := xanT9cFtypeof(alHead(alTail(e)), env, gt)
+		if alTruthy(ty) {
+			return xanT9cListElements(alTail(alTail(e)), ty, env, gt)
+		} else {
+			return nil
+		}
 	} else if alTruthy(xanT9cBoolOpP(hlc)) {
 		return alSym("bool")
 	} else if alTruthy(xanT9cIntOpP(hlc)) {
@@ -3056,6 +3076,26 @@ func xanT9cSolve(g any, args any, env any, gt any) any {
 	}
 }
 
+// A map's annotation can solve a type argument without making a map a supported trait receiver.
+func xanT9cParamEvidenceP(ty any, mts any) any {
+	return alOr(
+		xanT9cEnvTypeP(ty, mts),
+		func() any {
+			return alAnd(
+				alEqual(xanT9cTyHead(ty), "map"),
+				func() any {
+					return alAnd(
+						(xanProperListLen(ty) == 3),
+						func() any {
+							return alAnd(xanT9cEnvTypeP(nth(1, ty), mts), func() any { return xanT9cEnvTypeP(nth(2, ty), mts) })
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Type environment of a typed or refined parameter list, holding the modelled types and the containers of
 // modelled types resolution can read an element back out of.
 func xanT9cParamEnv(ps any, env any, mts any) any {
@@ -3067,7 +3107,7 @@ func xanT9cParamEnv(ps any, env any, mts any) any {
 		return xanT9cParamEnv(
 			alTail(ps),
 			func() any {
-				if ((!(pty == nil)) && alTruthy(xanT9cEnvTypeP(pty, mts))) {
+				if ((!(pty == nil)) && alTruthy(xanT9cParamEvidenceP(pty, mts))) {
 					return alPut(env, xanT9cLc(alHead(p)), pty)
 				} else if (pairp(p) && symbolp(alHead(p))) {
 					return alDel(env, xanT9cLc(alHead(p)))
@@ -3549,6 +3589,17 @@ func xanT9cTvsOf(e any, tvenv any, gt any) any {
 			} else {
 				return xanT9cTvsGenRet(alAt(sig, 1), alTail(e), rtvs, tvenv, gt, nil)
 			}
+		} else if ((!(alHas(tvenv, hlc))) &&
+			alHas(xanT9cGtRmap(gt), hlc) &&
+			alTruthy(func() any {
+				rty := alGet(xanT9cGtRmap(gt), hlc)
+				return ((!(rty == nil)) && (!alTruthy(xanT9cDynamicAnnP(rty))))
+			}())) {
+			return nil
+		} else if ((alEqual(hlc, "get") || alEqual(hlc, "map-get")) &&
+			(!(alHas(tvenv, hlc))) &&
+			(!(alHas(xanT9cGtRmap(gt), hlc)))) {
+			return nil
 		} else if (alTruthy(xanT9cPolyScalarBuiltinP(hlc)) &&
 			(!(alHas(tvenv, hlc))) &&
 			(!(alHas(xanT9cGtRmap(gt), hlc)))) {
@@ -3562,12 +3613,12 @@ func xanT9cTvsOf(e any, tvenv any, gt any) any {
 // Total builtins that accept a value of any type and return a fixed scalar type, so their result never carries a
 // caller type variable.
 func xanT9cPolyScalarBuiltinP(hlc any) any {
-	return (alEqual(hlc, "len") ||
-		alEqual(hlc, "null") ||
-		alEqual(hlc, "not") ||
-		alEqual(hlc, "equal") ||
-		alEqual(hlc, "eq") ||
-		alEqual(hlc, "str"))
+	return alOr(
+		xat9LengthP(hlc),
+		func() any {
+			return alOr(xat9PredicateP(hlc), func() any { return alEqual(hlc, "str") })
+		},
+	)
 }
 
 // True when every caller type variable in `tvs` declares trait `trlc` in `cmap`.
@@ -3603,8 +3654,8 @@ func xanT9cTvsBounds(ptvs any, gCmap any, acc any) any {
 }
 
 // Verify that every argument carrying a caller type variable satisfies all trait bounds of the callee generic,
-// at a bare type-variable parameter and at a container of them alike: passing `(list a)` where the callee
-// declares `(list b)` with a bound demands that bound of `a`, which is what the compiler's template copy checks.
+// at a bare type-variable parameter and at a container of them alike, and reject a caller type variable passed
+// at a concrete (non-`any`) parameter that mentions no callee type variable.
 func xanT9cCheckGenArgs(ps any, args any, g any, tvenv any, cmap any, gt any, ctx any) any {
 	if ((ps == nil) || (args == nil)) {
 		return alCons(true, nil)
@@ -3612,7 +3663,18 @@ func xanT9cCheckGenArgs(ps any, args any, g any, tvenv any, cmap any, gt any, ct
 		pty := xanT9cParamType(alHead(ps))
 		ptvs := xanT9cTyTvs(pty, alAt(g, 2), nil)
 		if (ptvs == nil) {
-			return xanT9cCheckGenArgs(alTail(ps), alTail(args), g, tvenv, cmap, gt, ctx)
+			epty := xat9ExpandAnn(pty, alAt(gt, 11), map[any]any{})
+			if ((!(pty == nil)) &&
+				(!alTruthy(xanT9cDynamicAnnP(epty))) &&
+				(!(xanT9cTvsOf(alHead(args), tvenv, gt) == nil)) &&
+				(!(alTruthy(xanT9cArgMixedOkP(epty, alHead(args), tvenv, gt))))) {
+				return xanErrCat(
+					"Unconstrained call to constrained generic ",
+					alCat(alStr(alAt(g, 1)), alCat(" (caller type variable at concrete parameter) in ", ctx)),
+				)
+			} else {
+				return xanT9cCheckGenArgs(alTail(ps), alTail(args), g, tvenv, cmap, gt, ctx)
+			}
 		} else {
 			argTvs := xanT9cTvsOf(alHead(args), tvenv, gt)
 			gCmap := xanT9cCmap(alAt(g, 2), alAt(g, 3), map[any]any{})
@@ -3876,12 +3938,34 @@ func xanT9cRwTraitCall(e any, env any, tvenv any, cmap any, gt any, ctx any) any
 
 // Every argument at a parameter the trait declares at its own type variable is a receiver: each must carry
 // the same modelled type and the same trait constraint, so one impl is selected for all of them exactly as
-// the compiler's own check copy demands.
+// the compiler's own check copy demands. Non-receiver parameters declaring a concrete (non-`any`) type reject
+// arguments carrying a caller type variable.
 func xanT9cCheckRecvArgs(ps any, args any, tvlc any, rty any, trlc any, env any, tvenv any, cmap any, gt any, what any) any {
 	if ((ps == nil) || (args == nil)) {
 		return alCons(true, nil)
 	} else if (!(symbolp(xanT9cParamType(alHead(ps))) && alEqual(xanT9cLc(xanT9cParamType(alHead(ps))), tvlc))) {
-		return xanT9cCheckRecvArgs(alTail(ps), alTail(args), tvlc, rty, trlc, env, tvenv, cmap, gt, what)
+		pty := xanT9cParamType(alHead(ps))
+		argTvs := xanT9cTvsOf(alHead(args), tvenv, gt)
+		if ((!(pty == nil)) && (!(xanT9cTyTvs(pty, []any{alSym(tvlc)}, nil) == nil))) {
+			if (!(alTruthy(xanT9cTvsHaveTraitP(argTvs, trlc, cmap)))) {
+				return xanErrCat("Unconstrained trait method call: ", what)
+			} else {
+				return xanT9cCheckRecvArgs(alTail(ps), alTail(args), tvlc, rty, trlc, env, tvenv, cmap, gt, what)
+			}
+		} else if ((!(pty == nil)) &&
+			alTruthy(func() any {
+				epty := xat9ExpandAnn(pty, alAt(gt, 11), map[any]any{})
+				return ((!alTruthy(xanT9cDynamicAnnP(epty))) &&
+					(!(argTvs == nil)) &&
+					(!(alTruthy(xanT9cArgMixedOkP(epty, alHead(args), tvenv, gt)))))
+			}())) {
+			return xanErrCat(
+				"Unconstrained trait method call (caller type variable at concrete parameter): ",
+				what,
+			)
+		} else {
+			return xanT9cCheckRecvArgs(alTail(ps), alTail(args), tvlc, rty, trlc, env, tvenv, cmap, gt, what)
+		}
 	} else if (!(alTruthy(xanT9cTvsHaveTraitP(xanT9cTvsOf(alHead(args), tvenv, gt), trlc, cmap)))) {
 		return xanErrCat("Unconstrained trait method call: ", what)
 	} else if (!(alTruthy(func() any {
@@ -4145,6 +4229,8 @@ func xanT9cMaskGt(gt any, hdr any) any {
 			alAt(gt, 7),
 			xanT9cMaskMts(alTail(hdr), xanT9cGtMts(gt)),
 			alAt(gt, 9),
+			alAt(gt, 10),
+			alAt(gt, 11),
 		}
 	}
 }
@@ -4174,7 +4260,7 @@ func xanT9cEmitLoop(forms any, gt any, acc any) any {
 			alTruthy(xanT9cConstrainedHdrP(alHead(alTail(f))))) {
 			g := alGet(xanT9cGtGmap(gt), xanT9cLc(xanT9cHdrName(alHead(alTail(f)))))
 			return xanLetOk(
-				(is(xanT9cEmitInsts(g, alGet(xanT9cGtImap(gt), xanT9cLc(alAt(g, 1))), gt, nil)))(),
+				(_raw(xanT9cCheckGenericRaw(g, gt)))(is(xanT9cEmitInsts(g, alGet(xanT9cGtImap(gt), xanT9cLc(alAt(g, 1))), gt, nil))),
 				xanT9cEmitLoop(alTail(forms), gt, xanRevAppend(is, acc)),
 			)
 		} else if (alTruthy(xanDefHeadP(alHead(f))) &&
@@ -4408,11 +4494,30 @@ func xanT9cDesugar(forms0 any) any {
 											),
 										),
 										func() any {
-											gt := []any{traits, mmap, implset, implmeth, impltypes, gmap, alTail(im), alHead(im), mts, smap}
-											return xanLetOk(
-												(main(xanT9cEmitLoop(forms, gt, nil)))(gen(xanT9cEmitGeninsts(geninsts, gt, nil))),
-												alCons(true, xanAppendFast(gen, main)),
-											)
+											tsigs := xat9Signatures(forms, map[any]any{})
+											aerr := xat9AliasError(tsigs)
+											if alTruthy(aerr) {
+												return alCons(nil, aerr)
+											} else {
+												gt := []any{
+													traits,
+													mmap,
+													implset,
+													implmeth,
+													impltypes,
+													gmap,
+													alTail(im),
+													alHead(im),
+													mts,
+													smap,
+													xanT9cPmap(forms, map[any]any{}),
+													tsigs,
+												}
+												return xanLetOk(
+													(main(xanT9cEmitLoop(forms, gt, nil)))(gen(xanT9cEmitGeninsts(geninsts, gt, nil))),
+													alCons(true, xanAppendFast(gen, main)),
+												)
+											}
 										}(),
 									)
 								}(),

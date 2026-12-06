@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 111 fns, 7 structs | 80 effectful]
-// effects: spawn=7
+// [Alien pure view (go) | 114 fns, 7 structs | 83 effectful]
+// effects: spawn=6
 package acr_http
 
 // Alien semantics helpers used below
@@ -2077,36 +2077,41 @@ func reaperDrain[M any, A any, H any](active map[AlPid[M]]int64, pending int64, 
 	}
 }
 
-// Connection spawner & crash-cleanup reaper: spawns unlinked connection actors, monitors them,
-// and immediately closes any client fd whose connection actor crashed before normal cleanup.
+// Waits for the acceptor drain only once per reaper.
+// local
+// !caps: (!io !actors)
+func reaperStartDrain(active map[AlPid[HttpConnMsg]]int64, n int64, drained bool) map[AlPid[HttpConnMsg]]int64 {
+	if alTruthy(drained) {
+		return active
+	} else {
+		return reaperDrain(active, n, nil, (sysTimeNs() + 3000000000), nil)
+	}
+}
+
+// Spawns connection actors and closes their sockets if they crash.
 // local
 // !caps: (!io !actors !e)
-func connReaperLoop[V any](handler func(HttpReq) map[AlSym]V, cfg Httpcfg, reaperSelf AlPid[HttpReaperMsg], active map[AlPid[HttpConnMsg]]int64) AlSym {
+func connReaperLoop[V any](handler func(HttpReq) map[AlSym]V, cfg Httpcfg, reaperSelf AlPid[HttpReaperMsg], active map[AlPid[HttpConnMsg]]int64, drained bool) AlSym {
 	msg := recv()
-	if (numberp(msg) && (!f64p(msg))) {
-		cfd := msg
-		cpid := spawn(
-			func() any {
-				return connActor(cfd, handler, cfg, reaperSelf)
-			},
-			nil,
-		)
-		monitor(cpid)
-		return connReaperLoop(handler, cfg, reaperSelf, alPut(active, cpid, cfd))
-	} else if (pairp(msg) && alEq(alHead(msg), alSym("accept"))) {
-		cfd := nth(1, msg)
-		cpid := spawn(
-			func() any {
-				return connActor(cfd, handler, cfg, reaperSelf)
-			},
-			nil,
-		)
-		monitor(cpid)
-		return connReaperLoop(handler, cfg, reaperSelf, alPut(active, cpid, cfd))
+	if ((numberp(msg) && (!f64p(msg))) || (pairp(msg) && alEq(alHead(msg), alSym("accept")))) {
+		cfd := func() any { if pairp(msg) { return nth(1, msg) }; return msg }()
+		if alTruthy(drained) {
+			net.acrTcpClose(cfd)
+			return connReaperLoop(handler, cfg, reaperSelf, active, true)
+		} else {
+			cpid := spawn(
+				func() any {
+					return connActor(cfd, handler, cfg, reaperSelf)
+				},
+				nil,
+			)
+			monitor(cpid)
+			return connReaperLoop(handler, cfg, reaperSelf, alPut(active, cpid, cfd), nil)
+		}
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("closed"))) {
 		cpid := nth(1, msg)
 		nextActive := func() any { if alHas(active, cpid) { return alDel(active, cpid) }; return active }()
-		return connReaperLoop(handler, cfg, reaperSelf, nextActive)
+		return connReaperLoop(handler, cfg, reaperSelf, nextActive, drained)
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("down"))) {
 		cpid := nth(1, msg)
 		reason := nth(2, msg)
@@ -2114,21 +2119,21 @@ func connReaperLoop[V any](handler func(HttpReq) map[AlSym]V, cfg Httpcfg, reape
 			if (!(alEq(reason, alSym("normal")))) {
 				net.acrTcpClose(active[cpid])
 			}
-			return connReaperLoop(handler, cfg, reaperSelf, alDel(active, cpid))
+			return connReaperLoop(handler, cfg, reaperSelf, alDel(active, cpid), drained)
 		} else {
-			return connReaperLoop(handler, cfg, reaperSelf, active)
+			return connReaperLoop(handler, cfg, reaperSelf, active, drained)
 		}
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("drain"))) {
-		nextActive := reaperDrain(active, nth(1, msg), nil, (sysTimeNs() + 3000000000), nil)
+		next := reaperStartDrain(active, nth(1, msg), drained)
 		send(nth(2, msg), []any{alSym("reaper-drained"), reaperSelf})
-		return connReaperLoop(handler, cfg, reaperSelf, nextActive)
+		return connReaperLoop(handler, cfg, reaperSelf, next, true)
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("stop"))) {
 		reaperKillAll(active, mapKeys(active))
 		reaperAwaitDowns(active, (sysTimeNs() + 2000000000))
 		send(nth(1, msg), []any{alSym("reaper-stopped"), reaperSelf})
 		return alSym("stopped")
 	} else {
-		return connReaperLoop(handler, cfg, reaperSelf, active)
+		return connReaperLoop(handler, cfg, reaperSelf, active, drained)
 	}
 }
 
@@ -2278,7 +2283,7 @@ func httpStartImpl[V any](port int64, handler func(HttpReq) map[AlSym]V, opts *H
 			pollMs := func() any { if (opts == nil) { return 200 }; return optI64(alGet(opts, alSym(":accept-poll-ms")), 200) }()
 			var reaper AlPid[HttpReaperMsg] = spawn(
 				func() any {
-					return connReaperLoop(handler, cfg, self(), map[any]any{})
+					return connReaperLoop(handler, cfg, self(), map[any]any{}, nil)
 				},
 				nil,
 			)
@@ -2356,10 +2361,52 @@ func acrHttpPort(handle *HttpServerHandle) int64 {
 	}
 }
 
-// Drains the acceptors, then requests supervisor/reaper shutdown, returning t after bounded acknowledgement waits.
-// Every accepted socket reaches the reaper (which closes the late ones) before any acceptor is killed: the reaper
-// learns how many 'drained reports to await before the listeners close, closing them wakes acceptors parked in
-// accept and makes each drain (accept-loop-actor), and the supervisor's kill follows the reaper's acknowledgement.
+// Consumes one queued (tag from) acknowledgement if present so stop leaves no stale replies in the caller mailbox.
+// local
+// !caps: !actors
+func stopDrainReply[P any](tag AlSym, from P) bool {
+	__xar_msg := alRecvTimeout(0) // recv-match
+	if __xar_msg == nil {
+		return nil
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if (alIsPair(__xar_m) && (alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) {
+			k := alHead(__xar_m)
+			_ = k
+			pid := alHead(alTail(__xar_m))
+			_ = pid
+			if (alEq(k, tag) && alEqual(pid, from)) {
+				return true
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Awaits the monitored child rather than its optional protocol acknowledgement.
+// local
+// !caps: !actors
+func stopAwaitDown[P any](child P) bool {
+	__xar_msg := alRecvTimeout(5000) // recv-match
+	if __xar_msg == nil {
+		return nil
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if (alIsPair(__xar_m) &&
+			(alHead(__xar_m) == alSym("down")) &&
+			(alIsPair(alTail(__xar_m)) &&
+				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+			pid := alHead(alTail(__xar_m))
+			_ = pid
+			if alEqual(pid, child) {
+				return true
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Drain accepts before shutdown, then monitor both children so concurrent or repeated stops do not wait on timeouts.
 // !caps: (!io !actors)
 func acrHttpStop(handle *HttpServerHandle) bool {
 	if (handle == nil) {
@@ -2369,6 +2416,7 @@ func acrHttpStop(handle *HttpServerHandle) bool {
 		lfd := alGet(handle, alSym(":lfd"))
 		reaper := alGet(handle, alSym(":reaper"))
 		var me AlPid[sup.Supnotice] = self()
+		monitor(reaper)
 		send(
 			reaper,
 			alCons(alSym("drain"), alCons(func() any { if alHas(handle, alSym(":acceptors")) { return alGet(handle, alSym(":acceptors")) }; return 1 }(), alCons(me, nil))),
@@ -2378,51 +2426,25 @@ func acrHttpStop(handle *HttpServerHandle) bool {
 		} else {
 			net.acrTcpClose(lfd)
 		}
-		{
-			__xar_msg := alRecvTimeout(5000) // recv-match
-			if __xar_msg == nil {
-				_ = nil
-			} else {
-				__xar_m := alAt(__xar_msg, 1)
-				if ((alIsPair(__xar_m) &&
-						(alHead(__xar_m) == alSym("reaper-drained")) &&
-						(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) &&
-					func() bool { p := alHead(alTail(__xar_m)); _ = p; return alEqual(p, reaper) }()) {
-					p := alHead(alTail(__xar_m))
-					_ = p
-					_ = true
-				}
-			}
-		}
-		send(supPid, alCons(alSym("stop"), alCons(me, nil)))
-		acceptorsStopped := func() any {
+		reaperDead := func() any {
 			__xar_msg := alRecvTimeout(5000) // recv-match
 			if __xar_msg == nil {
 				return nil
 			} else {
 				__xar_m := alAt(__xar_msg, 1)
 				if (alIsPair(__xar_m) &&
-					(alHead(__xar_m) == alSym("sup-stopped")) &&
+					(alHead(__xar_m) == alSym("reaper-drained")) &&
 					(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) {
 					p := alHead(alTail(__xar_m))
 					_ = p
-					if alEqual(p, supPid) {
-						return true
+					if alEqual(p, reaper) {
+						return nil
 					}
 				}
-				return nil
-			}
-		}()
-		send(reaper, alCons(alSym("stop"), alCons(me, nil)))
-		reaperStopped := func() any {
-			__xar_msg := alRecvTimeout(5000) // recv-match
-			if __xar_msg == nil {
-				return nil
-			} else {
-				__xar_m := alAt(__xar_msg, 1)
 				if (alIsPair(__xar_m) &&
-					(alHead(__xar_m) == alSym("reaper-stopped")) &&
-					(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) {
+					(alHead(__xar_m) == alSym("down")) &&
+					(alIsPair(alTail(__xar_m)) &&
+						(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
 					p := alHead(alTail(__xar_m))
 					_ = p
 					if alEqual(p, reaper) {
@@ -2432,6 +2454,18 @@ func acrHttpStop(handle *HttpServerHandle) bool {
 				return nil
 			}
 		}()
+		monitor(supPid)
+		send(supPid, alCons(alSym("stop"), alCons(me, nil)))
+		stopAwaitDown(supPid)
+		stopDrainReply(alSym("sup-stopped"), supPid)
+		if alTruthy(reaperDead) {
+			_ = nil
+		} else {
+			send(reaper, alCons(alSym("stop"), alCons(me, nil)))
+			stopAwaitDown(reaper)
+			stopDrainReply(alSym("reaper-stopped"), reaper)
+		}
+		stopDrainReply(alSym("reaper-drained"), reaper)
 		return true
 	}
 }
@@ -2600,22 +2634,27 @@ func httpsReaperAwaitDowns(active map[AlPid[HttpConnMsg]]int64, deadlineNs int64
 // so cleanup cannot reuse an AEAD nonce; each TLS gate monitors its connection actor and ends with it.
 // local
 // !caps: (!io !fs-ro !actors !e)
-func httpsReaperLoop[V any](tcfg *tls.Tlsservercfg, handler func(HttpReq) map[AlSym]V, cfg Httpcfg, hsTmo int64, reaperSelf AlPid[HttpsReaperMsg], active map[AlPid[HttpConnMsg]]int64) AlSym {
+func httpsReaperLoop[V any](tcfg *tls.Tlsservercfg, handler func(HttpReq) map[AlSym]V, cfg Httpcfg, hsTmo int64, reaperSelf AlPid[HttpsReaperMsg], active map[AlPid[HttpConnMsg]]int64, drained bool) AlSym {
 	msg := recv()
 	if (pairp(msg) && alEq(alHead(msg), alSym("accept-fd"))) {
 		cfd := nth(1, msg)
-		cpid := spawn(
-			func() any {
-				return httpsConnActor(cfd, tcfg, handler, cfg, hsTmo, reaperSelf)
-			},
-			nil,
-		)
-		monitor(cpid)
-		return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, alPut(active, cpid, cfd))
+		if alTruthy(drained) {
+			net.acrTcpClose(cfd)
+			return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, active, drained)
+		} else {
+			cpid := spawn(
+				func() any {
+					return httpsConnActor(cfd, tcfg, handler, cfg, hsTmo, reaperSelf)
+				},
+				nil,
+			)
+			monitor(cpid)
+			return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, alPut(active, cpid, cfd), drained)
+		}
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("closed"))) {
 		cpid := nth(1, msg)
 		nextActive := func() any { if alHas(active, cpid) { return alDel(active, cpid) }; return active }()
-		return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, nextActive)
+		return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, nextActive, drained)
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("down"))) {
 		cpid := nth(1, msg)
 		reason := nth(2, msg)
@@ -2623,21 +2662,21 @@ func httpsReaperLoop[V any](tcfg *tls.Tlsservercfg, handler func(HttpReq) map[Al
 			if (!(alEq(reason, alSym("normal")))) {
 				net.acrTcpClose(active[cpid])
 			}
-			return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, alDel(active, cpid))
+			return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, alDel(active, cpid), drained)
 		} else {
-			return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, active)
+			return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, active, drained)
 		}
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("drain"))) {
-		nextActive := reaperDrain(active, nth(1, msg), nil, (sysTimeNs() + 3000000000), nil)
+		next := reaperStartDrain(active, nth(1, msg), drained)
 		send(nth(2, msg), []any{alSym("reaper-drained"), reaperSelf})
-		return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, nextActive)
+		return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, next, true)
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("stop"))) {
 		reaperKillAll(active, mapKeys(active))
 		httpsReaperAwaitDowns(active, (sysTimeNs() + 2000000000))
 		send(nth(1, msg), []any{alSym("reaper-stopped"), reaperSelf})
 		return alSym("stopped")
 	} else {
-		return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, active)
+		return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, active, drained)
 	}
 }
 
@@ -2676,7 +2715,7 @@ func httpsStartImpl[V any](port int64, handler func(HttpReq) map[AlSym]V, certDe
 		tcfg := tls.acrTlsServerCfgOpts(certDer, privSeed, map[any]any{})
 		var reaper AlPid[HttpsReaperMsg] = spawn(
 			func() any {
-				return httpsReaperLoop(tcfg, handler, cfg, hsTmo, self(), map[any]any{})
+				return httpsReaperLoop(tcfg, handler, cfg, hsTmo, self(), map[any]any{}, nil)
 			},
 			nil,
 		)

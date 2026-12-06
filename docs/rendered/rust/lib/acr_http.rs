@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 111 fns, 7 structs | 80 effectful]
-// effects: spawn=7
+// [Alien pure view (rust) | 114 fns, 7 structs | 83 effectful]
+// effects: spawn=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1500,36 +1500,41 @@ pub mod acr_http {
         }
     }
 
-    /// Connection spawner & crash-cleanup reaper: spawns unlinked connection actors, monitors them,
-    /// and immediately closes any client fd whose connection actor crashed before normal cleanup.
+    /// Waits for the acceptor drain only once per reaper.
+    // local
+    // !caps: (!io !actors)
+    fn reaper_start_drain(active: HashMap<Pid<HttpConnMsg>, i64>, n: i64, drained: bool) -> HashMap<Pid<HttpConnMsg>, i64> {
+        if al_truthy(&(drained)) {
+            active
+        } else {
+            reaper_drain(active, n, None, (sys_time_ns() + 3000000000), None)
+        }
+    }
+
+    /// Spawns connection actors and closes their sockets if they crash.
     // local
     // !caps: (!io !actors !e)
-    fn conn_reaper_loop<V>(handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, reaper_self: Pid<HttpReaperMsg>, active: HashMap<Pid<HttpConnMsg>, i64>) -> Symbol {
+    fn conn_reaper_loop<V>(handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, reaper_self: Pid<HttpReaperMsg>, active: HashMap<Pid<HttpConnMsg>, i64>, drained: bool) -> Symbol {
         let msg = recv();
-        if (numberp(msg) && (!f64p(msg))) {
-            let cfd = msg;
-            let cpid = spawn(
-                (|| {
-                    conn_actor(cfd, handler, cfg, reaper_self)
-                }),
-                None
-            );
-            monitor(cpid);
-            conn_reaper_loop(handler, cfg, reaper_self, map_put(active, cpid, cfd))
-        } else if (pairp(msg) && al_eq(head(msg), sym("accept"))) {
-            let cfd = nth(1, msg);
-            let cpid = spawn(
-                (|| {
-                    conn_actor(cfd, handler, cfg, reaper_self)
-                }),
-                None
-            );
-            monitor(cpid);
-            conn_reaper_loop(handler, cfg, reaper_self, map_put(active, cpid, cfd))
+        if ((numberp(msg) && (!f64p(msg))) || (pairp(msg) && al_eq(head(msg), sym("accept")))) {
+            let cfd = (if pairp(msg) { nth(1, msg) } else { msg });
+            if al_truthy(&(drained)) {
+                net::acr_tcp_close(cfd);
+                conn_reaper_loop(handler, cfg, reaper_self, active, true)
+            } else {
+                let cpid = spawn(
+                    (|| {
+                        conn_actor(cfd, handler, cfg, reaper_self)
+                    }),
+                    None
+                );
+                monitor(cpid);
+                conn_reaper_loop(handler, cfg, reaper_self, map_put(active, cpid, cfd), None)
+            }
         } else if (pairp(msg) && al_eq(head(msg), sym("closed"))) {
             let cpid = nth(1, msg);
             let next_active = (if active.contains_key(cpid) { map_del(active, cpid) } else { active });
-            conn_reaper_loop(handler, cfg, reaper_self, next_active)
+            conn_reaper_loop(handler, cfg, reaper_self, next_active, drained)
         } else if (pairp(msg) && al_eq(head(msg), sym("down"))) {
             let cpid = nth(1, msg);
             let reason = nth(2, msg);
@@ -1537,21 +1542,21 @@ pub mod acr_http {
                 if (!(al_eq(reason, sym("normal")))) {
                     net::acr_tcp_close(active.get(cpid));
                 }
-                conn_reaper_loop(handler, cfg, reaper_self, map_del(active, cpid))
+                conn_reaper_loop(handler, cfg, reaper_self, map_del(active, cpid), drained)
             } else {
-                conn_reaper_loop(handler, cfg, reaper_self, active)
+                conn_reaper_loop(handler, cfg, reaper_self, active, drained)
             }
         } else if (pairp(msg) && al_eq(head(msg), sym("drain"))) {
-            let next_active = reaper_drain(active, nth(1, msg), None, (sys_time_ns() + 3000000000), None);
+            let next = reaper_start_drain(active, nth(1, msg), drained);
             send(nth(2, msg), vec![sym("reaper-drained"), reaper_self]);
-            conn_reaper_loop(handler, cfg, reaper_self, next_active)
+            conn_reaper_loop(handler, cfg, reaper_self, next, true)
         } else if (pairp(msg) && al_eq(head(msg), sym("stop"))) {
             reaper_kill_all(active, map_keys(active));
             reaper_await_downs(active, (sys_time_ns() + 2000000000));
             send(nth(1, msg), vec![sym("reaper-stopped"), reaper_self]);
             sym("stopped")
         } else {
-            conn_reaper_loop(handler, cfg, reaper_self, active)
+            conn_reaper_loop(handler, cfg, reaper_self, active, drained)
         }
     }
 
@@ -1700,7 +1705,7 @@ pub mod acr_http {
                 let poll_ms = (if opts.is_none() { 200 } else { opt_i64(opts.get(sym(":accept-poll-ms")), 200) });
                 let reaper: Pid<HttpReaperMsg> = spawn(
                     (|| {
-                        conn_reaper_loop(handler, cfg, self_(), HashMap::new())
+                        conn_reaper_loop(handler, cfg, self_(), HashMap::new(), None)
                     }),
                     None
                 );
@@ -1769,10 +1774,50 @@ pub mod acr_http {
         }
     }
 
-    /// Drains the acceptors, then requests supervisor/reaper shutdown, returning t after bounded acknowledgement waits.
-    /// Every accepted socket reaches the reaper (which closes the late ones) before any acceptor is killed: the reaper
-    /// learns how many 'drained reports to await before the listeners close, closing them wakes acceptors parked in
-    /// accept and makes each drain (accept-loop-actor), and the supervisor's kill follows the reaper's acknowledgement.
+    /// Consumes one queued (tag from) acknowledgement if present so stop leaves no stale replies in the caller mailbox.
+    // local
+    // !caps: !actors
+    fn stop_drain_reply<P>(tag: Symbol, from: P) -> bool {
+        let __xar_msg = recv_timeout(0); // recv-match
+        match __xar_msg {
+            None => {
+                None
+            }
+            Some(__xar_m) => {
+                if ((is_pair(__xar_m) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
+                    (|k, pid| (al_eq(k, tag) && (pid == from)))(head(__xar_m), head(tail(__xar_m)))) {
+                    let k = head(__xar_m);
+                    let pid = head(tail(__xar_m));
+                    true
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Awaits the monitored child rather than its optional protocol acknowledgement.
+    // local
+    // !caps: !actors
+    fn stop_await_down<P>(child: P) -> bool {
+        let __xar_msg = recv_timeout(5000); // recv-match
+        match __xar_msg {
+            None => {
+                None
+            }
+            Some(__xar_m) => {
+                if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                    (|pid| (pid == child))(head(tail(__xar_m)))) {
+                    let pid = head(tail(__xar_m));
+                    true
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Drain accepts before shutdown, then monitor both children so concurrent or repeated stops do not wait on timeouts.
     // !caps: (!io !actors)
     pub fn acr_http_stop(handle: Option<HttpServerHandle>) -> bool {
         if handle.is_none() {
@@ -1782,6 +1827,7 @@ pub mod acr_http {
             let lfd = handle.get(sym(":lfd"));
             let reaper = handle.get(sym(":reaper"));
             let me: Pid<sup::Supnotice> = self_();
+            monitor(reaper);
             send(
                 reaper,
                 cons(
@@ -1797,48 +1843,18 @@ pub mod acr_http {
             } else {
                 net::acr_tcp_close(lfd);
             }
-            {
+            let reaper_dead = {
                 let __xar_msg = recv_timeout(5000); // recv-match
                 match __xar_msg {
                     None => {
-                        None;
+                        None
                     }
                     Some(__xar_m) => {
                         if ((is_pair(__xar_m) && (head(__xar_m) == sym("reaper-drained")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
                             (|p| (p == reaper))(head(tail(__xar_m)))) {
                             let p = head(tail(__xar_m));
-                            true;
-                        }
-                    }
-                }
-            }
-            send(sup_pid, cons(sym("stop"), cons(me, None)));
-            let acceptors_stopped = {
-                let __xar_msg = recv_timeout(5000); // recv-match
-                match __xar_msg {
-                    None => {
-                        None
-                    }
-                    Some(__xar_m) => {
-                        if ((is_pair(__xar_m) && (head(__xar_m) == sym("sup-stopped")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
-                            (|p| (p == sup_pid))(head(tail(__xar_m)))) {
-                            let p = head(tail(__xar_m));
-                            true
-                        } else {
                             None
-                        }
-                    }
-                }
-            };
-            send(reaper, cons(sym("stop"), cons(me, None)));
-            let reaper_stopped = {
-                let __xar_msg = recv_timeout(5000); // recv-match
-                match __xar_msg {
-                    None => {
-                        None
-                    }
-                    Some(__xar_m) => {
-                        if ((is_pair(__xar_m) && (head(__xar_m) == sym("reaper-stopped")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
+                        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
                             (|p| (p == reaper))(head(tail(__xar_m)))) {
                             let p = head(tail(__xar_m));
                             true
@@ -1848,6 +1864,18 @@ pub mod acr_http {
                     }
                 }
             };
+            monitor(sup_pid);
+            send(sup_pid, cons(sym("stop"), cons(me, None)));
+            stop_await_down(sup_pid);
+            stop_drain_reply(sym("sup-stopped"), sup_pid);
+            if al_truthy(&(reaper_dead)) {
+                None;
+            } else {
+                send(reaper, cons(sym("stop"), cons(me, None)));
+                stop_await_down(reaper);
+                stop_drain_reply(sym("reaper-stopped"), reaper);
+            }
+            stop_drain_reply(sym("reaper-drained"), reaper);
             true
         }
     }
@@ -2005,22 +2033,27 @@ pub mod acr_http {
     /// so cleanup cannot reuse an AEAD nonce; each TLS gate monitors its connection actor and ends with it.
     // local
     // !caps: (!io !fs-ro !actors !e)
-    fn https_reaper_loop<V>(tcfg: Option<tls::Tlsservercfg>, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, hs_tmo: i64, reaper_self: Pid<HttpsReaperMsg>, active: HashMap<Pid<HttpConnMsg>, i64>) -> Symbol {
+    fn https_reaper_loop<V>(tcfg: Option<tls::Tlsservercfg>, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, hs_tmo: i64, reaper_self: Pid<HttpsReaperMsg>, active: HashMap<Pid<HttpConnMsg>, i64>, drained: bool) -> Symbol {
         let msg = recv();
         if (pairp(msg) && al_eq(head(msg), sym("accept-fd"))) {
             let cfd = nth(1, msg);
-            let cpid = spawn(
-                (|| {
-                    https_conn_actor(cfd, tcfg, handler, cfg, hs_tmo, reaper_self)
-                }),
-                None
-            );
-            monitor(cpid);
-            https_reaper_loop(tcfg, handler, cfg, hs_tmo, reaper_self, map_put(active, cpid, cfd))
+            if al_truthy(&(drained)) {
+                net::acr_tcp_close(cfd);
+                https_reaper_loop(tcfg, handler, cfg, hs_tmo, reaper_self, active, drained)
+            } else {
+                let cpid = spawn(
+                    (|| {
+                        https_conn_actor(cfd, tcfg, handler, cfg, hs_tmo, reaper_self)
+                    }),
+                    None
+                );
+                monitor(cpid);
+                https_reaper_loop(tcfg, handler, cfg, hs_tmo, reaper_self, map_put(active, cpid, cfd), drained)
+            }
         } else if (pairp(msg) && al_eq(head(msg), sym("closed"))) {
             let cpid = nth(1, msg);
             let next_active = (if active.contains_key(cpid) { map_del(active, cpid) } else { active });
-            https_reaper_loop(tcfg, handler, cfg, hs_tmo, reaper_self, next_active)
+            https_reaper_loop(tcfg, handler, cfg, hs_tmo, reaper_self, next_active, drained)
         } else if (pairp(msg) && al_eq(head(msg), sym("down"))) {
             let cpid = nth(1, msg);
             let reason = nth(2, msg);
@@ -2028,21 +2061,21 @@ pub mod acr_http {
                 if (!(al_eq(reason, sym("normal")))) {
                     net::acr_tcp_close(active.get(cpid));
                 }
-                https_reaper_loop(tcfg, handler, cfg, hs_tmo, reaper_self, map_del(active, cpid))
+                https_reaper_loop(tcfg, handler, cfg, hs_tmo, reaper_self, map_del(active, cpid), drained)
             } else {
-                https_reaper_loop(tcfg, handler, cfg, hs_tmo, reaper_self, active)
+                https_reaper_loop(tcfg, handler, cfg, hs_tmo, reaper_self, active, drained)
             }
         } else if (pairp(msg) && al_eq(head(msg), sym("drain"))) {
-            let next_active = reaper_drain(active, nth(1, msg), None, (sys_time_ns() + 3000000000), None);
+            let next = reaper_start_drain(active, nth(1, msg), drained);
             send(nth(2, msg), vec![sym("reaper-drained"), reaper_self]);
-            https_reaper_loop(tcfg, handler, cfg, hs_tmo, reaper_self, next_active)
+            https_reaper_loop(tcfg, handler, cfg, hs_tmo, reaper_self, next, true)
         } else if (pairp(msg) && al_eq(head(msg), sym("stop"))) {
             reaper_kill_all(active, map_keys(active));
             https_reaper_await_downs(active, (sys_time_ns() + 2000000000));
             send(nth(1, msg), vec![sym("reaper-stopped"), reaper_self]);
             sym("stopped")
         } else {
-            https_reaper_loop(tcfg, handler, cfg, hs_tmo, reaper_self, active)
+            https_reaper_loop(tcfg, handler, cfg, hs_tmo, reaper_self, active, drained)
         }
     }
 
@@ -2081,7 +2114,7 @@ pub mod acr_http {
             let tcfg = tls::acr_tls_server_cfg_opts(cert_der, priv_seed, HashMap::new());
             let reaper: Pid<HttpsReaperMsg> = spawn(
                 (|| {
-                    https_reaper_loop(tcfg, handler, cfg, hs_tmo, self_(), HashMap::new())
+                    https_reaper_loop(tcfg, handler, cfg, hs_tmo, self_(), HashMap::new(), None)
                 }),
                 None
             );

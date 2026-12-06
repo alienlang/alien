@@ -1734,9 +1734,9 @@ xal_st_t9c_kernel_negs() ->
 % local
 % !caps: !fs
 xal_st_prep_t9c_traits(LeanBin, TmpDir, UsePre) ->
-    Negs = xal_st_t9c_extract_negs(),
+    Negs = xal_append_fast(xal_st_t9c_extract_negs(), xal_st_t9c_r55_negs()),
     AllRej = xal_st_all_rejected_p(Negs),
-    AllExt = xal_st_all_extracted_p(xal_st_t9c_extract_poss()),
+    AllExt = xal_st_all_extracted_p(xal_append_fast(xal_st_t9c_extract_poss(), xal_st_t9c_r55_poss())),
     RejCnt = xal_proper_list_len(Negs),
     Pres = xal_parse_lisp(xal_st_t9c_pos_src()),
     case (AllRej =:= nil orelse AllRej =:= []) of

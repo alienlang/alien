@@ -690,9 +690,12 @@ def xan_st_t9c_traits_constrained_generics():
     sink = (ord_plain + sh_plain + " (def (fl (a Ord)) ((xs (list a)) (n a)) -> i64 (cmp n n))" + " (def (fv (a Ord)) ((xs (vec a)) (n a)) -> i64 (cmp n n))" + " (def (fp (a Ord)) ((xs (pvec a)) (n a)) -> i64 (cmp n n))")
     lst_top = " (def top ((w (list i64))) -> i64 (bad w))"
     ordb2 = (ord_plain + " (impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 (if x 1 0)))" + sh_plain)
-    launder_srcs = xan_st_t9c_traits_constrained_generics_launder_srcs(sink, lst_top)
+    launder_srcs = xan_append_fast(
+        xan_st_t9c_traits_constrained_generics_launder_srcs(sink, lst_top),
+        xan_st_t9c_r55_launder_srcs(sink)
+    )
     launder_r = xan_st_all_rejected_with(launder_srcs, "Unconstrained", 0)
-    launder_ok_r = xan_st_all_rejected_not(
+    launder_ok_srcs = xan_append_fast(
         [
             (sink + " (def (good (b Ord)) ((x b)) -> i64 (fl (list x) x)) (def top () -> i64 (good 5))"),
             (sink + " (def (good (b Ord Sh)) ((x b) (v (list b))) -> i64 (+ (fl (cons x v) x) (shw x)))" + " (def top ((w (list i64))) -> i64 (good 5 w))"),
@@ -701,12 +704,27 @@ def xan_st_t9c_traits_constrained_generics():
             (ordb2 + " (def (good (b Sh)) ((x b) (y b)) -> i64 (+ (cmp (equal x y) t) (cmp (eq x y) t)))" + " (def top () -> i64 (good 1 2))"),
             (ordb2 + " (def (good (b Sh)) ((xs (list b))) -> i64 (cmp (null xs) nil))" + " (def top ((w (list i64))) -> i64 (good w))")
         ],
-        0
+        xan_st_t9c_r55_ok_srcs(sink)
     )
+    launder_ok_r = xan_st_all_rejected_not(launder_ok_srcs, 0)
+    bomb_r = xan_st_all_rejected_with(xan_st_t9c_r63_bomb_srcs(sink), "size limit exceeded", 0)
+    cs_bomb_r = xan_st_all_rejected_with(xan_st_t9c_r65_callsub_bomb_srcs(sink), "type size budget", 0)
     ok = (
         (
             (
-                ((head(launder_ok_r) if al_truthy(head(launder_r)) else None) if (eq_fail is None) else None)
+                (
+                    (
+                        (
+                            (head(cs_bomb_r) if al_truthy(head(bomb_r)) else None)
+                            if al_truthy(head(launder_ok_r))
+                            else None
+                        )
+                        if al_truthy(head(launder_r))
+                        else None
+                    )
+                    if (eq_fail is None)
+                    else None
+                )
                 if al_truthy(head(bad_r))
                 else None
             )
@@ -719,7 +737,7 @@ def xan_st_t9c_traits_constrained_generics():
     return xan_st_report(
         "t9c-traits-constrained-generics",
         ok,
-        (("positive=ok defuns=" + str(al_at(tail(ok_r), 0)) + " kernel_certs=" + str(al_at(tail(ok_r), 4)) + " struct_adt_container_positive=ok defuns=" + str(al_at(tail(str_r), 0)) + " kernel_certs=" + str(al_at(tail(str_r), 4)) + " " + xan_st_rej_count(bad_r, bad_srcs) + xan_st_equiv_counts(eq_good, eq_bad) + " launder_rejected=" + str(tail(launder_r)) + "/" + str(xan_proper_list_len(launder_srcs)) + " launder_controls_ok=" + str(tail(launder_ok_r)) + "/6") if al_truthy(ok) else (("positive suite failed: " + str(tail(ok_r))) if (head(ok_r) is None) else (("struct/ADT/container suite failed: " + str(tail(str_r))) if (head(str_r) is None) else (tail(bad_r) if (head(bad_r) is None) else (tail(launder_r) if (head(launder_r) is None) else (tail(launder_ok_r) if (head(launder_ok_r) is None) else eq_fail))))))
+        (("positive=ok defuns=" + str(al_at(tail(ok_r), 0)) + " kernel_certs=" + str(al_at(tail(ok_r), 4)) + " struct_adt_container_positive=ok defuns=" + str(al_at(tail(str_r), 0)) + " kernel_certs=" + str(al_at(tail(str_r), 4)) + " " + xan_st_rej_count(bad_r, bad_srcs) + xan_st_equiv_counts(eq_good, eq_bad) + " launder_rejected=" + str(tail(launder_r)) + "/" + str(xan_proper_list_len(launder_srcs)) + " launder_controls_ok=" + str(tail(launder_ok_r)) + "/" + str(xan_proper_list_len(launder_ok_srcs))) if al_truthy(ok) else (("positive suite failed: " + str(tail(ok_r))) if (head(ok_r) is None) else (("struct/ADT/container suite failed: " + str(tail(str_r))) if (head(str_r) is None) else (tail(bad_r) if (head(bad_r) is None) else (tail(launder_r) if (head(launder_r) is None) else (tail(launder_ok_r) if (head(launder_ok_r) is None) else (tail(bomb_r) if (head(bomb_r) is None) else (tail(cs_bomb_r) if (head(cs_bomb_r) is None) else eq_fail))))))))
     )
 
 # Assert that every source is rejected by the verifier with an error message containing `token`, so a case refused
