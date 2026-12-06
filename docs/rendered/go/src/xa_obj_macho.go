@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 79 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -12,6 +12,7 @@ type AlPair struct {
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -86,6 +87,19 @@ func alAt(v any, i int64) any {
 	}
 }
 func alVecRef(v any, i int64) any { return alAt(v, i) }
+func alVecFromList(xs any) []any {
+	if s, ok := xs.([]any); ok {
+		out := make([]any, len(s))
+		copy(out, s)
+		return out
+	}
+	var out []any
+	for p, ok := xs.(AlPair); ok; p, ok = xs.(AlPair) {
+		out = append(out, p.Head)
+		xs = p.Tail
+	}
+	return out
+}
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -580,42 +594,73 @@ func xaMachoA64TermP(w any) any {
 		((w & 4292870175) == 3558866944))
 }
 
-// Apply ascending 4-byte instruction word patches (off . u32) to a flat .text payload.
-// local
-func xaMachoPatchTextStr(s any, pos any, pats any, acc any) any {
-	if (pats == nil) {
-		if (acc == nil) {
-			return s
+// Binary search loop for exact integer x in strictly ascending i64-vec v over inclusive [lo, hi].
+func xaMachoI64vHasLoop(v any, x any, lo any, hi any) any {
+	if (lo > hi) {
+		return nil
+	} else {
+		mid := alShr(alWrap((lo + hi)), 1)
+		mv := alVecRef(v, mid)
+		if (mv == x) {
+			return true
+		} else if (mv < x) {
+			return xaMachoI64vHasLoop(v, x, alWrap((mid + 1)), hi)
 		} else {
-			return bytesConcat(reverse(alCons(alSub(s, pos, alLen(s)), acc)))
+			return xaMachoI64vHasLoop(v, x, lo, alWrap((mid - 1)))
 		}
-	} else {
-		p := alHead(pats)
-		off := alHead(p)
-		return xaMachoPatchTextStr(
-			s,
-			alWrap((off + 4)),
-			alTail(pats),
-			alCons(bytesU32(alTail(p)), alCons(alSub(s, pos, off), acc)),
-		)
 	}
 }
 
-// Build an off -> t lookup map for all explicit .text relocation offsets.
-func xaMachoTrelocPosSet(trelocs any, m any) any {
+// Return true if strictly ascending i64-vec v contains integer x.
+func xaMachoI64vHasP(v any, x any) any {
+	n := alLen(v)
+	if (n <= 0) {
+		return nil
+	} else {
+		return xaMachoI64vHasLoop(v, x, 0, alWrap((n - 1)))
+	}
+}
+
+// Binary search loop for the largest element <= x in strictly ascending i64-vec v, or best if none.
+func xaMachoI64vFloorLoop(v any, x any, lo any, hi any, best any) any {
+	if (lo > hi) {
+		return best
+	} else {
+		mid := alShr(alWrap((lo + hi)), 1)
+		mv := alVecRef(v, mid)
+		if (mv <= x) {
+			return xaMachoI64vFloorLoop(v, x, alWrap((mid + 1)), hi, mv)
+		} else {
+			return xaMachoI64vFloorLoop(v, x, lo, alWrap((mid - 1)), best)
+		}
+	}
+}
+
+// Return the largest element <= x in strictly ascending i64-vec v, or -1 if v is empty or all elements > x.
+func xaMachoI64vFloor(v any, x any) any {
+	n := alLen(v)
+	if (n <= 0) {
+		return -1
+	} else {
+		return xaMachoI64vFloorLoop(v, x, 0, alWrap((n - 1)), -1)
+	}
+}
+
+// Collect all explicit .text relocation byte offsets into a list.
+func xaMachoCollectTrelOffs(trelocs any, acc any) any {
 	if (trelocs == nil) {
-		return m
+		return acc
 	} else {
-		return xaMachoTrelocPosSet(alTail(trelocs), alPut(m, xaObjTrOff(alHead(trelocs)), true))
+		return xaMachoCollectTrelOffs(alTail(trelocs), alCons(xaObjTrOff(alHead(trelocs)), acc))
 	}
 }
 
-// Build an x -> t membership map from a list of integers.
-func xaMachoMakeIntSet(xs any, m any) any {
-	if (xs == nil) {
-		return m
+// Advance sorted ascending integer list xs past any elements strictly less than pos.
+func xaMachoAdvInts(xs any, pos any) any {
+	if (pairp(xs) && (alHead(xs) < pos)) {
+		return xaMachoAdvInts(alTail(xs), pos)
 	} else {
-		return xaMachoMakeIntSet(alTail(xs), alPut(m, alHead(xs), true))
+		return xs
 	}
 }
 
@@ -640,153 +685,82 @@ func xaMachoAddSpan(pos any, tgt any, curStart any, curNext any, spans any) any 
 	lo := func() any { if (pos < tgt) { return pos }; return tgt }()
 	hi := func() any { if (pos > tgt) { return pos }; return tgt }()
 	if ((lo < hi) && ((lo < curStart) || (hi >= curNext))) {
-		return alCons(alCons(lo, hi), spans)
+		if (pairp(spans) && (alHead(alHead(spans)) <= lo) && (hi <= alTail(alHead(spans)))) {
+			return spans
+		} else {
+			return alCons(alCons(lo, hi), spans)
+		}
 	} else {
 		return spans
 	}
 }
 
-// Decode an AArch64 PC-relative instruction at pos and classify it as B/BL (pair of tgt . is-bl) or non-B26 tgt.
-func xaMachoDecodePcrel(w any, pos any) any {
+// Decode a non-relocated AArch64 instruction at pos without allocating and record any cross-candidate merge span.
+func xaMachoScanWordSpan(w any, pos any, end any, curStart any, curNext any, candsVec any, spans any) any {
 	op6 := (w & 4227858432)
 	if ((op6 == 335544320) || (op6 == 2483027968)) {
 		tgt := alWrap((pos + alWrap((xaMachoSext((w & 67108863), 33554432, 67108864) * 4))))
-		return alCons(alSym("b26"), alCons(tgt, (op6 == 2483027968)))
+		if ((tgt >= 0) && (tgt < end) && (!(alTruthy(xaMachoI64vHasP(candsVec, tgt))))) {
+			return xaMachoAddSpan(pos, tgt, curStart, curNext, spans)
+		} else {
+			return spans
+		}
 	} else if (((w & 4278190080) == 1409286144) ||
 		((w & 2113929216) == 872415232) ||
 		((w & 989855744) == 402653184)) {
-		return alCons(alSym("fix"), alWrap((pos + alWrap((xaMachoSext((alShr(w, 5) & 524287), 262144, 524288) * 4)))))
+		tgt := alWrap((pos + alWrap((xaMachoSext((alShr(w, 5) & 524287), 262144, 524288) * 4))))
+		if ((tgt >= 0) && (tgt < end)) {
+			return xaMachoAddSpan(pos, tgt, curStart, curNext, spans)
+		} else {
+			return spans
+		}
 	} else if ((w & 2113929216) == 905969664) {
-		return alCons(alSym("fix"), alWrap((pos + alWrap((xaMachoSext((alShr(w, 5) & 16383), 8192, 16384) * 4)))))
+		tgt := alWrap((pos + alWrap((xaMachoSext((alShr(w, 5) & 16383), 8192, 16384) * 4))))
+		if ((tgt >= 0) && (tgt < end)) {
+			return xaMachoAddSpan(pos, tgt, curStart, curNext, spans)
+		} else {
+			return spans
+		}
 	} else if ((w & 2667577344) == 268435456) {
 		imm21 := (alWrap(alShl((alShr(w, 5) & 524287), 2)) | (alShr(w, 29) & 3))
-		return alCons(alSym("fix"), alWrap((pos + xaMachoSext(imm21, 1048576, 2097152))))
+		tgt := alWrap((pos + xaMachoSext(imm21, 1048576, 2097152)))
+		if ((tgt >= 0) && (tgt < end)) {
+			return xaMachoAddSpan(pos, tgt, curStart, curNext, spans)
+		} else {
+			return spans
+		}
 	} else {
-		return nil
+		return spans
 	}
 }
 
-// Scan __TEXT,__text once to collect fall-through/non-relocatable spans and B/BL candidates to known symbols.
-func xaMachoScanText(s any, pos any, end any, remCands any, curStart any, curNext any, trelSet any, candSet any, prevW any, spans any, b26s any) any {
+// Scan __TEXT,__text in Pass 1 to collect fall-through and cross-candidate non-relocatable merge spans.
+func xaMachoScanSpans(s any, pos any, end any, remCands any, curStart any, curNext any, remTrels any, candsVec any, prevW any, spans any) any {
 	if (alWrap((pos + 4)) > end) {
-		return alCons(spans, reverse(b26s))
+		return spans
 	} else {
 		hitCand := (pairp(remCands) && (pos == alHead(remCands)))
 		spans0 := func() any { if (alTruthy(hitCand) && (pos > 0) && (!alTruthy(xaMachoA64TermP(prevW)))) { return alCons(alCons(alWrap((pos - 4)), pos), spans) }; return spans }()
 		curStart1 := func() any { if alTruthy(hitCand) { return alHead(remCands) }; return curStart }()
 		rem1 := func() any { if alTruthy(hitCand) { return alTail(remCands) }; return remCands }()
 		curNext1 := func() any { if alTruthy(hitCand) { return func() any { if pairp(rem1) { return alHead(rem1) }; return end }() }; return curNext }()
+		remTr1 := xaMachoAdvInts(remTrels, pos)
+		hasTrel := (pairp(remTr1) && (alHead(remTr1) == pos))
+		remTr2 := func() any { if alTruthy(hasTrel) { return alTail(remTr1) }; return remTr1 }()
 		w := xaMachoU32At(s, pos)
-		if alHas(trelSet, pos) {
-			return xaMachoScanText(
-				s,
-				alWrap((pos + 4)),
-				end,
-				rem1,
-				curStart1,
-				curNext1,
-				trelSet,
-				candSet,
-				w,
-				spans0,
-				b26s,
-			)
-		} else {
-			dec := xaMachoDecodePcrel(w, pos)
-			if (dec == nil) {
-				return xaMachoScanText(
-					s,
-					alWrap((pos + 4)),
-					end,
-					rem1,
-					curStart1,
-					curNext1,
-					trelSet,
-					candSet,
-					w,
-					spans0,
-					b26s,
-				)
-			} else if alEq(alHead(dec), alSym("b26")) {
-				info := alTail(dec)
-				tgt := alHead(info)
-				isBl := alTail(info)
-				if ((tgt < 0) || (tgt >= end)) {
-					return xaMachoScanText(
-						s,
-						alWrap((pos + 4)),
-						end,
-						rem1,
-						curStart1,
-						curNext1,
-						trelSet,
-						candSet,
-						w,
-						spans0,
-						b26s,
-					)
-				} else if alHas(candSet, tgt) {
-					return xaMachoScanText(
-						s,
-						alWrap((pos + 4)),
-						end,
-						rem1,
-						curStart1,
-						curNext1,
-						trelSet,
-						candSet,
-						w,
-						spans0,
-						alCons([]any{pos, tgt, isBl}, b26s),
-					)
-				} else {
-					return xaMachoScanText(
-						s,
-						alWrap((pos + 4)),
-						end,
-						rem1,
-						curStart1,
-						curNext1,
-						trelSet,
-						candSet,
-						w,
-						xaMachoAddSpan(pos, tgt, curStart1, curNext1, spans0),
-						b26s,
-					)
-				}
-			} else {
-				tgt := alTail(dec)
-				if ((tgt >= 0) && (tgt < end)) {
-					return xaMachoScanText(
-						s,
-						alWrap((pos + 4)),
-						end,
-						rem1,
-						curStart1,
-						curNext1,
-						trelSet,
-						candSet,
-						w,
-						xaMachoAddSpan(pos, tgt, curStart1, curNext1, spans0),
-						b26s,
-					)
-				} else {
-					return xaMachoScanText(
-						s,
-						alWrap((pos + 4)),
-						end,
-						rem1,
-						curStart1,
-						curNext1,
-						trelSet,
-						candSet,
-						w,
-						spans0,
-						b26s,
-					)
-				}
-			}
-		}
+		spans1 := func() any { if alTruthy(hasTrel) { return spans0 }; return xaMachoScanWordSpan(w, pos, end, curStart1, curNext1, candsVec, spans0) }()
+		return xaMachoScanSpans(
+			s,
+			alWrap((pos + 4)),
+			end,
+			rem1,
+			curStart1,
+			curNext1,
+			remTr2,
+			candsVec,
+			w,
+			spans1,
+		)
 	}
 }
 
@@ -800,65 +774,199 @@ func xaMachoAdvSpans(spans any, c any, maxHi any) any {
 	}
 }
 
-// Sweep sorted candidate offsets against sorted merge spans to produce (roots root-set cand-to-root).
-func xaMachoSweepRoots(cands any, spans any, maxHi any, curRoot any, rootsAcc any, rootSet any, c2r any) any {
+// Sweep sorted candidate offsets against sorted merge spans to produce ascending atom root offsets.
+func xaMachoSweepRoots(cands any, spans any, maxHi any, rootsAcc any) any {
 	if (cands == nil) {
-		return []any{reverse(rootsAcc), rootSet, c2r}
+		return reverse(rootsAcc)
 	} else {
 		c := alHead(cands)
 		adv := xaMachoAdvSpans(spans, c, maxHi)
 		sp1 := alHead(adv)
 		mh1 := alTail(adv)
 		if ((c == 0) || (c > mh1)) {
-			return xaMachoSweepRoots(
-				alTail(cands),
-				sp1,
-				mh1,
-				c,
-				alCons(c, rootsAcc),
-				alPut(rootSet, c, true),
-				alPut(c2r, c, c),
-			)
+			return xaMachoSweepRoots(alTail(cands), sp1, mh1, alCons(c, rootsAcc))
 		} else {
-			return xaMachoSweepRoots(alTail(cands), sp1, mh1, curRoot, rootsAcc, rootSet, alPut(c2r, c, curRoot))
+			return xaMachoSweepRoots(alTail(cands), sp1, mh1, rootsAcc)
 		}
 	}
 }
 
-// Advance ascending atom roots so (car roots) is the owning root for pos.
-func xaMachoAdvRoots(roots any, pos any) any {
-	if (pairp(roots) && pairp(alTail(roots)) && (alHead(alTail(roots)) <= pos)) {
-		return xaMachoAdvRoots(alTail(roots), pos)
+// Decrement root index idx in strictly ascending roots-vec so roots-vec[idx] is the owning root for pos.
+func xaMachoDecRootIdx(rootsVec any, idx any, pos any) any {
+	if ((idx > 0) && (alVecRef(rootsVec, idx) > pos)) {
+		return xaMachoDecRootIdx(rootsVec, alWrap((idx - 1)), pos)
 	} else {
-		return roots
+		return idx
 	}
 }
 
-// Convert cross-atom B/BL candidates into (ascending-text-patches . extra-BRANCH26-relocs).
-func xaMachoResolveB26(b26s any, roots any, c2r any, offSym any, patchesAcc any, relsAcc any) any {
-	if (b26s == nil) {
-		return alCons(reverse(patchesAcc), reverse(relsAcc))
+// Emit all descending relocations in rem-tr with r_address >= pos into bounded 512-entry string blocks.
+func xaMachoDrainTrelsGe(remTr any, pos any, hasEq any, nTrel any, rblk any, rnblk any, rdone any) any {
+	if ((remTr == nil) || (alHead(alHead(remTr)) < pos)) {
+		return []any{remTr, hasEq, nTrel, rblk, rnblk, rdone}
+	} else if (rnblk >= 512) {
+		return xaMachoDrainTrelsGe(remTr, pos, hasEq, nTrel, nil, 0, xaMachoCloseBlk(rblk, rdone))
 	} else {
-		e := alHead(b26s)
-		pos := nth(0, e)
-		tgt := nth(1, e)
-		isBl := nth(2, e)
-		r1 := xaMachoAdvRoots(roots, pos)
-		srcRoot := alHead(r1)
-		dstRoot := alGet(c2r, tgt)
-		if ((dstRoot == nil) || (srcRoot == dstRoot)) {
-			return xaMachoResolveB26(alTail(b26s), r1, c2r, offSym, patchesAcc, relsAcc)
-		} else {
-			sidx := alGet(offSym, tgt)
-			w0 := func() any { if alTruthy(isBl) { return 2483027968 }; return 335544320 }()
-			return xaMachoResolveB26(
-				alTail(b26s),
-				r1,
-				c2r,
+		r := alHead(remTr)
+		ra := alHead(r)
+		rblk1 := alCons(bytesU32((alTail(r) & 4294967295)), alCons(bytesU32((ra & 4294967295)), rblk))
+		return xaMachoDrainTrelsGe(
+			alTail(remTr),
+			pos,
+			alOr(hasEq, func() any { return (ra == pos) }),
+			alWrap((nTrel + 1)),
+			rblk1,
+			alWrap((rnblk + 1)),
+			rdone,
+		)
+	}
+}
+
+// Flush an ascending-order text patch block onto the ascending-order done list when non-empty.
+// local
+func xaMachoCloseTblk(tblk any, tdone any) any {
+	if (tblk == nil) {
+		return tdone
+	} else {
+		return alCons(bytesConcat(tblk), tdone)
+	}
+}
+
+// Stream __TEXT,__text backwards in Pass 2 (when >1 atom root), patching cross-atom B/BL words and merging
+// BRANCH26 relocations directly with descending trel-base into flat string chunks (zero intermediate reloc/patch lists).
+func xaMachoStreamB26Back(s any, pos any, end any, remTr any, rootsVec any, ridx any, candsVec any, offSym any, nextEnd any, tblk any, tnblk any, tdone any, nTrel any, rblk any, rnblk any, rdone any) any {
+	if (pos < 0) {
+		dr := xaMachoDrainTrelsGe(remTr, -1, nil, nTrel, rblk, rnblk, rdone)
+		nt1 := nth(2, dr)
+		trelStr := xaMachoJoinDone(xaMachoCloseBlk(nth(3, dr), nth(5, dr)))
+		textStr2 := func() any { if (nextEnd == end) { return s }; return bytesConcat(xaMachoCloseTblk(alCons(alSub(s, 0, nextEnd), tblk), tdone)) }()
+		return []any{textStr2, nt1, trelStr}
+	} else {
+		dr := xaMachoDrainTrelsGe(remTr, pos, nil, nTrel, rblk, rnblk, rdone)
+		remTr1 := nth(0, dr)
+		hasTrel := nth(1, dr)
+		nt1 := nth(2, dr)
+		rblk1 := nth(3, dr)
+		rnblk1 := nth(4, dr)
+		rdone1 := nth(5, dr)
+		ridx1 := xaMachoDecRootIdx(rootsVec, ridx, pos)
+		if alTruthy(hasTrel) {
+			return xaMachoStreamB26Back(
+				s,
+				alWrap((pos - 4)),
+				end,
+				remTr1,
+				rootsVec,
+				ridx1,
+				candsVec,
 				offSym,
-				alCons(alCons(pos, w0), patchesAcc),
-				alCons(alCons(pos, xaMachoRelocWord1(sidx, 1, 2, 1, 2)), relsAcc),
+				nextEnd,
+				tblk,
+				tnblk,
+				tdone,
+				nt1,
+				rblk1,
+				rnblk1,
+				rdone1,
 			)
+		} else {
+			w := xaMachoU32At(s, pos)
+			op6 := (w & 4227858432)
+			if ((op6 == 335544320) || (op6 == 2483027968)) {
+				tgt := alWrap((pos + alWrap((xaMachoSext((w & 67108863), 33554432, 67108864) * 4))))
+				if ((tgt >= 0) && (tgt < end) && alTruthy(xaMachoI64vHasP(candsVec, tgt))) {
+					srcRoot := alVecRef(rootsVec, ridx1)
+					dstRoot := xaMachoI64vFloor(rootsVec, tgt)
+					if ((dstRoot < 0) || (srcRoot == dstRoot)) {
+						return xaMachoStreamB26Back(
+							s,
+							alWrap((pos - 4)),
+							end,
+							remTr1,
+							rootsVec,
+							ridx1,
+							candsVec,
+							offSym,
+							nextEnd,
+							tblk,
+							tnblk,
+							tdone,
+							nt1,
+							rblk1,
+							rnblk1,
+							rdone1,
+						)
+					} else {
+						sidx := alGet(offSym, tgt)
+						w0 := func() any { if (op6 == 2483027968) { return 2483027968 }; return 335544320 }()
+						w1 := xaMachoRelocWord1(sidx, 1, 2, 1, 2)
+						tdone1 := func() any { if (tnblk >= 1024) { return xaMachoCloseTblk(tblk, tdone) }; return tdone }()
+						tblk0 := func() any { if (tnblk >= 1024) { return nil }; return tblk }()
+						tnblk0 := func() any { if (tnblk >= 1024) { return 0 }; return tnblk }()
+						tblk1 := alCons(bytesU32(w0), alCons(alSub(s, alWrap((pos + 4)), nextEnd), tblk0))
+						rdone2 := func() any { if (rnblk1 >= 512) { return xaMachoCloseBlk(rblk1, rdone1) }; return rdone1 }()
+						rblk0 := func() any { if (rnblk1 >= 512) { return nil }; return rblk1 }()
+						rnblk0 := func() any { if (rnblk1 >= 512) { return 0 }; return rnblk1 }()
+						rblk2 := alCons(bytesU32((w1 & 4294967295)), alCons(bytesU32((pos & 4294967295)), rblk0))
+						return xaMachoStreamB26Back(
+							s,
+							alWrap((pos - 4)),
+							end,
+							remTr1,
+							rootsVec,
+							ridx1,
+							candsVec,
+							offSym,
+							pos,
+							tblk1,
+							alWrap((tnblk0 + 1)),
+							tdone1,
+							alWrap((nt1 + 1)),
+							rblk2,
+							alWrap((rnblk0 + 1)),
+							rdone2,
+						)
+					}
+				} else {
+					return xaMachoStreamB26Back(
+						s,
+						alWrap((pos - 4)),
+						end,
+						remTr1,
+						rootsVec,
+						ridx1,
+						candsVec,
+						offSym,
+						nextEnd,
+						tblk,
+						tnblk,
+						tdone,
+						nt1,
+						rblk1,
+						rnblk1,
+						rdone1,
+					)
+				}
+			} else {
+				return xaMachoStreamB26Back(
+					s,
+					alWrap((pos - 4)),
+					end,
+					remTr1,
+					rootsVec,
+					ridx1,
+					candsVec,
+					offSym,
+					nextEnd,
+					tblk,
+					tnblk,
+					tdone,
+					nt1,
+					rblk1,
+					rnblk1,
+					rdone1,
+				)
+			}
 		}
 	}
 }
@@ -874,26 +982,25 @@ func xaMachoHasUnalignedTextP(defs any) any {
 	}
 }
 
-// Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots and cross-atom B/BL candidates.
+// Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots as flat i64-vecs (zero HAMT churn).
 // Fails closed to root 0 only (with no BRANCH26 synthesis) if __text size or any text symbol is not 4-byte aligned.
 func xaMachoAnalyzeText(textStr any, textSz any, locals any, globals any, trelocs any) any {
 	if (textSz <= 0) {
-		return []any{nil, map[any]any{}, map[any]any{}, nil}
+		return alCons(alVecFromList(nil), alVecFromList(nil))
 	} else if ((!((textSz & 3) == 0)) ||
 		alTruthy(xaMachoHasUnalignedTextP(locals)) ||
 		alTruthy(xaMachoHasUnalignedTextP(globals))) {
-		return []any{[]any{0}, alPut(map[any]any{}, 0, true), map[any]any{}, nil}
+		return alCons(alVecFromList([]any{0}), alVecFromList(nil))
 	} else {
 		c0 := xaMachoCollectTextCands(locals, textSz, xaMachoCollectTextCands(globals, textSz, []any{0}))
 		cands := xaMachoSortIntsAsc(c0)
-		candSet := xaMachoMakeIntSet(cands, map[any]any{})
-		trelSet := xaMachoTrelocPosSet(trelocs, map[any]any{})
+		candsVec := alVecFromList(cands)
+		trelOffs := xaMachoSortIntsAsc(xaMachoCollectTrelOffs(trelocs, nil))
 		cNext := func() any { if pairp(alTail(cands)) { return alHead(alTail(cands)) }; return textSz }()
-		scan := xaMachoScanText(textStr, 0, textSz, alTail(cands), 0, cNext, trelSet, candSet, 0, nil, nil)
-		spans := xaMachoSortSpansAsc(alHead(scan))
-		b26s := alTail(scan)
-		sw := xaMachoSweepRoots(cands, spans, -1, 0, nil, map[any]any{}, map[any]any{})
-		return []any{nth(0, sw), nth(1, sw), nth(2, sw), b26s}
+		spans0 := xaMachoScanSpans(textStr, 0, textSz, alTail(cands), 0, cNext, trelOffs, candsVec, 0, nil)
+		spans := xaMachoSortSpansAsc(spans0)
+		roots := xaMachoSweepRoots(cands, spans, -1, nil)
+		return alCons(alVecFromList(roots), candsVec)
 	}
 }
 
@@ -918,12 +1025,12 @@ func xaMachoScanSymDefs(defs any, isGlob any, gpos any, hasSym any, hasZero any)
 }
 
 // Return true if (ord, off) is an independent atom start under MH_SUBSECTIONS_VIA_SYMBOLS.
-func xaMachoAtomRootP(ord any, off any, rootSet any, textSz any) any {
+func xaMachoAtomRootP(ord any, off any, rootsVec any, textSz any) any {
 	if (ord == 1) {
 		if (textSz == 0) {
 			return (off == 0)
 		} else {
-			return alHas(rootSet, off)
+			return xaMachoI64vHasP(rootsVec, off)
 		}
 	} else {
 		return (off == 0)
@@ -931,7 +1038,7 @@ func xaMachoAtomRootP(ord any, off any, rootSet any, textSz any) any {
 }
 
 // Synthesize offset-0 local anchor symbols for non-empty sections that have symbols only at off > 0.
-func xaMachoAddAnchors(ord any, idx any, dataAddr any, bssAddr any, secSzs any, hasSym any, hasZero any, primUsed any, offSym any, symsAcc any) any {
+func xaMachoAddAnchors(ord any, idx any, dataAddr any, bssAddr any, secSzs any, hasSym any, hasZero any, needB26 any, primUsed any, offSym any, symsAcc any) any {
 	if (ord > 3) {
 		return []any{idx, primUsed, offSym, symsAcc}
 	} else {
@@ -940,7 +1047,7 @@ func xaMachoAddAnchors(ord any, idx any, dataAddr any, bssAddr any, secSzs any, 
 			val := xaMachoSecBase(ord, dataAddr, bssAddr)
 			mname := alCat("l_xa_", alStr(idx))
 			pk := xaMachoPosKey(ord, 0)
-			os1 := func() any { if (ord == 1) { return alPut(offSym, 0, idx) }; return offSym }()
+			os1 := func() any { if (alTruthy(needB26) && (ord == 1)) { return alPut(offSym, 0, idx) }; return offSym }()
 			return xaMachoAddAnchors(
 				alWrap((ord + 1)),
 				alWrap((idx + 1)),
@@ -949,6 +1056,7 @@ func xaMachoAddAnchors(ord any, idx any, dataAddr any, bssAddr any, secSzs any, 
 				secSzs,
 				hasSym,
 				hasZero,
+				needB26,
 				alPut(primUsed, pk, true),
 				os1,
 				alCons([]any{mname, 14, ord, 0, val}, symsAcc),
@@ -962,6 +1070,7 @@ func xaMachoAddAnchors(ord any, idx any, dataAddr any, bssAddr any, secSzs any, 
 				secSzs,
 				hasSym,
 				hasZero,
+				needB26,
 				primUsed,
 				offSym,
 				symsAcc,
@@ -983,7 +1092,7 @@ func xaMachoSecSize(ord any, secSzs any) any {
 
 // Build local N_SECT symbol entries, name -> (sym-idx sec-ord off) map, and text offset -> sym-idx map,
 // marking non-root or shadowed local symbols with N_ALT_ENTRY (0x0200) for MH_SUBSECTIONS_VIA_SYMBOLS safety.
-func xaMachoBuildLocals(locals any, idx any, dataAddr any, bssAddr any, secSzs any, rootSet any, gpos any, primUsed any, offSym any, locMap any, symsAcc any) any {
+func xaMachoBuildLocals(locals any, idx any, dataAddr any, bssAddr any, secSzs any, rootsVec any, needB26 any, gpos any, primUsed any, offSym any, locMap any, symsAcc any) any {
 	if (locals == nil) {
 		return []any{idx, locMap, primUsed, offSym, reverse(symsAcc)}
 	} else {
@@ -997,14 +1106,14 @@ func xaMachoBuildLocals(locals any, idx any, dataAddr any, bssAddr any, secSzs a
 		mname := alCat("l_xa_", alStr(idx))
 		pk := xaMachoPosKey(ord, off)
 		isPrim := alAnd(
-			xaMachoAtomRootP(ord, off, rootSet, nth(0, secSzs)),
+			xaMachoAtomRootP(ord, off, rootsVec, nth(0, secSzs)),
 			func() any {
 				return ((!(alHas(gpos, pk))) && (!(alHas(primUsed, pk))))
 			},
 		)
 		ndesc := func() any { if alTruthy(isPrim) { return 0 }; return 512 }()
 		pu1 := func() any { if alTruthy(isPrim) { return alPut(primUsed, pk, true) }; return primUsed }()
-		os1 := func() any { if ((ord == 1) && (!(alHas(offSym, off)))) { return alPut(offSym, off, idx) }; return offSym }()
+		os1 := func() any { if (alTruthy(needB26) && (ord == 1) && (!(alHas(offSym, off)))) { return alPut(offSym, off, idx) }; return offSym }()
 		if ((off < 0) || (off > secSz)) {
 			panic(alCat("xa-obj-macho-emit: local symbol offset out of bounds: ", alStr(nm)))
 		} else if alHas(locMap, nm) {
@@ -1016,7 +1125,8 @@ func xaMachoBuildLocals(locals any, idx any, dataAddr any, bssAddr any, secSzs a
 				dataAddr,
 				bssAddr,
 				secSzs,
-				rootSet,
+				rootsVec,
+				needB26,
 				gpos,
 				pu1,
 				os1,
@@ -1029,7 +1139,7 @@ func xaMachoBuildLocals(locals any, idx any, dataAddr any, bssAddr any, secSzs a
 
 // Build external defined N_SECT|N_EXT symbol entries (with leading '_') and reject duplicate global symbols,
 // marking non-root or duplicate-offset global symbols with N_ALT_ENTRY (0x0200).
-func xaMachoBuildGlobals(globals any, idx any, dataAddr any, bssAddr any, secSzs any, rootSet any, primUsed any, offSym any, globSeen any, symsAcc any) any {
+func xaMachoBuildGlobals(globals any, idx any, dataAddr any, bssAddr any, secSzs any, rootsVec any, needB26 any, primUsed any, offSym any, globSeen any, symsAcc any) any {
 	if (globals == nil) {
 		return []any{idx, globSeen, offSym, reverse(symsAcc)}
 	} else {
@@ -1043,14 +1153,14 @@ func xaMachoBuildGlobals(globals any, idx any, dataAddr any, bssAddr any, secSzs
 		mname := alCat("_", nm)
 		pk := xaMachoPosKey(ord, off)
 		isPrim := alAnd(
-			xaMachoAtomRootP(ord, off, rootSet, nth(0, secSzs)),
+			xaMachoAtomRootP(ord, off, rootsVec, nth(0, secSzs)),
 			func() any {
 				return (!(alHas(primUsed, pk)))
 			},
 		)
 		ndesc := func() any { if alTruthy(isPrim) { return 0 }; return 512 }()
 		pu1 := func() any { if alTruthy(isPrim) { return alPut(primUsed, pk, true) }; return primUsed }()
-		os1 := func() any { if ((ord == 1) && (alTruthy(isPrim) || (!(alHas(offSym, off))))) { return alPut(offSym, off, idx) }; return offSym }()
+		os1 := func() any { if (alTruthy(needB26) && (ord == 1) && (alTruthy(isPrim) || (!(alHas(offSym, off))))) { return alPut(offSym, off, idx) }; return offSym }()
 		if ((off < 0) || (off > secSz)) {
 			panic(alCat("xa-obj-macho-emit: global symbol offset out of bounds: ", alStr(nm)))
 		} else if alHas(globSeen, nm) {
@@ -1062,7 +1172,8 @@ func xaMachoBuildGlobals(globals any, idx any, dataAddr any, bssAddr any, secSzs
 				dataAddr,
 				bssAddr,
 				secSzs,
-				rootSet,
+				rootsVec,
+				needB26,
 				pu1,
 				os1,
 				alPut(globSeen, nm, idx),
@@ -1415,10 +1526,10 @@ func xaObjMachoEmit(bundle any) any {
 	trelocsIn := xaObjBTrelocs(bundle)
 	secSzs := []any{textSz, dataSz, bssSz}
 	tAna := xaMachoAnalyzeText(textStr, textSz, localsIn, globalsIn, trelocsIn)
-	tRoots := nth(0, tAna)
-	rootSet := nth(1, tAna)
-	c2r := nth(2, tAna)
-	b26s := nth(3, tAna)
+	rootsVec := alHead(tAna)
+	candsVec := alTail(tAna)
+	rlen := alLen(rootsVec)
+	needB26 := (rlen > 1)
 	si0 := xaMachoScanSymDefs(globalsIn, true, map[any]any{}, map[any]any{}, map[any]any{})
 	si1 := xaMachoScanSymDefs(localsIn, nil, nth(0, si0), nth(1, si0), nth(2, si0))
 	gpos := nth(0, si1)
@@ -1430,6 +1541,7 @@ func xaObjMachoEmit(bundle any) any {
 		secSzs,
 		nth(1, si1),
 		nth(2, si1),
+		needB26,
 		map[any]any{},
 		map[any]any{},
 		nil,
@@ -1440,7 +1552,8 @@ func xaObjMachoEmit(bundle any) any {
 		dataAddr,
 		bssAddr,
 		secSzs,
-		rootSet,
+		rootsVec,
+		needB26,
 		gpos,
 		nth(1, ancRes),
 		nth(2, ancRes),
@@ -1456,7 +1569,8 @@ func xaObjMachoEmit(bundle any) any {
 		dataAddr,
 		bssAddr,
 		secSzs,
-		rootSet,
+		rootsVec,
+		needB26,
 		nth(2, locRes),
 		nth(3, locRes),
 		map[any]any{},
@@ -1474,14 +1588,37 @@ func xaObjMachoEmit(bundle any) any {
 	extSyms := nth(2, extRes)
 	nUndef := alWrap((nsyms - afterGlob))
 	allSyms := xaAppendFast(locSyms, xaAppendFast(globSyms, extSyms))
-	b26Res := xaMachoResolveB26(b26s, tRoots, c2r, offSym, nil, nil)
-	textStr2 := xaMachoPatchTextStr(textStr, 0, alHead(b26Res), nil)
 	trelBase := xaMachoEncodeTrelocs(trelocsIn, textSz, locMap, extMap, nil)
-	trelEnc := func() any { if (alTail(b26Res) == nil) { return trelBase }; return xaMachoSortRelocsDesc(xaAppendFast(trelBase, alTail(b26Res))) }()
+	trelRes := func() any {
+		if alTruthy(needB26) {
+			return xaMachoStreamB26Back(
+				textStr,
+				alWrap((textSz - 4)),
+				textSz,
+				trelBase,
+				rootsVec,
+				alWrap((rlen - 1)),
+				candsVec,
+				offSym,
+				textSz,
+				nil,
+				0,
+				nil,
+				0,
+				nil,
+				0,
+				nil,
+			)
+		} else {
+			return []any{textStr, xaListLen(trelBase), xaMachoRelocsStrLoop(trelBase, nil, 0, nil)}
+		}
+	}()
+	textStr2 := nth(0, trelRes)
+	nTrel := nth(1, trelRes)
+	trelStr := nth(2, trelRes)
 	drelRes := xaMachoEncodeDrelocs(xaObjBDrelocs(bundle), dataSz, locMap, extMap, nil, nil)
 	dataPats := alHead(drelRes)
 	drelEnc := alTail(drelRes)
-	nTrel := xaListLen(trelEnc)
 	nDrel := xaListLen(drelEnc)
 	afterData := alWrap((dataOff + dataSz))
 	relBase := xaMachoAlignUp(afterData, 8)
@@ -1527,7 +1664,7 @@ func xaObjMachoEmit(bundle any) any {
 			xaMachoZerosStr(textPad),
 			xaMachoPatchDataStr(dataStr, 0, dataPats, nil),
 			xaMachoZerosStr(relPad),
-			xaMachoRelocsStrLoop(trelEnc, nil, 0, nil),
+			trelStr,
 			xaMachoRelocsStrLoop(drelEnc, nil, 0, nil),
 			xaMachoNlistsStrLoop(nlists, nil, 0, nil),
 			strBytes,
