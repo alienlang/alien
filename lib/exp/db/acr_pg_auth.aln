@@ -1,0 +1,487 @@
+;;; lib/exp/db/acr_pg_auth.aln -- PostgreSQL v3.0 TLS transport, RFC 5802 SCRAM-SHA-256, and binary wire codecs
+;;; Unifies plain TCP and pure-Alien TLS 1.3 (acr_tls) behind PgTransport, implements constant-time
+;;; SCRAM-SHA-256 authentication over exp.crypto, and provides binary parameter/result codecs.
+
+(module exp.db.acr_pg_auth
+  (export
+    PgTransport PgTcp PgTls
+    PgAuthConfig make-pgauthconfig pgauthconfig-auth-mode pgauthconfig-password
+    pgauthconfig-tls-cert-der pgauthconfig-tls-priv-seed pgauthconfig-require-tls
+    pg-auth-from-srv pg-auth-scram pg-auth-scram-tls pg-auth-self-signed-tls
+    pg-tr-is-tls-p pg-tr-read-at-least pg-tr-write-all pg-tr-close-notify
+    pg-try-tls-upgrade
+    scram-parse-client-first scram-server-first scram-parse-client-final scram-verify-and-sign
+    pg-auth-scram-handshake
+    pg-bin-decode-val pg-bin-encode-val pg-text-encode-val pg-val-type-oid)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_tls :as tls)
+  (import exp.crypto :as crypto)
+  (import exp.protobuf_num :as pnum)
+  (import exp.db.types :as dbt)
+
+  ;; Unified connection transport: plain loopback TCP or upgraded TLS 1.3 stream.
+  (data PgTransport
+    (PgTcp (fd i64))
+    (PgTls (conn tls/TLSConnection)))
+
+  ;; Authentication and TLS settings for the PostgreSQL v3.0 wire server.
+  (struct PgAuthConfig
+    (auth-mode sym)
+    (password str)
+    (tls-cert-der str)
+    (tls-priv-seed str)
+    (require-tls bool))
+
+  ;; Build legacy trust or cleartext auth config matching PgSrvConfig defaults.
+  (def pg-auth-from-srv ((trust bool) (pw str)) -> PgAuthConfig
+    (make-pgauthconfig (if trust 'trust 'cleartext) pw "" "" nil))
+
+  ;; Build a plaintext SCRAM-SHA-256 auth config.
+  (def pg-auth-scram ((pw str)) -> PgAuthConfig
+    (make-pgauthconfig 'scram-sha-256 pw "" "" nil))
+
+  ;; Build a SCRAM-SHA-256 auth config with explicit DER certificate and Ed25519 private seed.
+  (def pg-auth-scram-tls ((pw str) (cert-der str) (priv-seed str) (require-tls bool)) -> PgAuthConfig
+    (make-pgauthconfig 'scram-sha-256 pw cert-der priv-seed require-tls))
+
+  ;; Generate an ephemeral self-signed TLS 1.3 cert/key pair for the requested auth mode.
+  (def pg-auth-self-signed-tls ((auth-mode sym) (pw str) (require-tls bool)) -> PgAuthConfig !fs-ro
+    (let ((pair (tls/acr-tls-self-signed-cert)))
+      (make-pgauthconfig auth-mode pw (car pair) (cdr pair) require-tls)))
+
+  ;; True when transport has completed TLS 1.3 upgrade.
+  (def pg-tr-is-tls-p ((tr PgTransport)) -> bool
+    (match tr
+      ((PgTls _) t)
+      (_ nil)))
+
+  ;; Read an unsigned big-endian 32-bit integer at byte offset off.
+  (def- be-u32-at ((s str) (off i64)) -> i64
+    (if (or (fx< off 0) (fx> 4 (fx- (len s) off)))
+      0
+      (fxor (fxshl (at s off) 24)
+            (fxor (fxshl (at s (fx+ off 1)) 16)
+                  (fxor (fxshl (at s (fx+ off 2)) 8)
+                        (at s (fx+ off 3)))))))
+
+  ;; Encode an integer as four big-endian bytes.
+  (def- enc-u32-be ((v i64)) -> str
+    (bytes-concat (list (bytes-byte (fxand (fxshr v 24) 255))
+                        (bytes-byte (fxand (fxshr v 16) 255))
+                        (bytes-byte (fxand (fxshr v 8) 255))
+                        (bytes-byte (fxand v 255)))))
+
+  ;; Encode an integer as two big-endian bytes.
+  (def- enc-u16-be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Encode one PostgreSQL backend message with tag and 4-byte length prefix.
+  (def- backend-msg ((tag i64) (body str)) -> str
+    (cat (bytes-byte tag) (enc-u32-be (fx+ 4 (len body))) body))
+
+  ;; Accumulate TCP chunks against a monotonic deadline in O(N) time.
+  (def- tcp-read-chunks ((fd i64) (chunks (list str)) (have i64) (want i64) (dl-ns i64)) -> (? str) !io
+    (if (fx>= have want)
+      (bytes-concat (reverse chunks))
+      (let ((rem-ms (fx/ (fx- dl-ns (sys-time-ns)) 1000000)))
+        (if (fx<= rem-ms 0)
+          nil
+          (let ((chunk (net/acr-tcp-read-opt fd 65536 rem-ms)))
+            (if (or (null chunk) (fx= (len chunk) 0))
+              nil
+              (tcp-read-chunks fd (cons chunk chunks) (fx+ have (len chunk)) want dl-ns)))))))
+
+  ;; Accumulate TLS application records against a monotonic deadline, threading TLSConnection state.
+  (def- tls-read-chunks ((conn tls/TLSConnection) (chunks (list str)) (have i64) (want i64) (dl-ns i64))
+      -> (? (pair PgTransport str)) !io
+    (if (fx>= have want)
+      (cons (PgTls conn) (bytes-concat (reverse chunks)))
+      (let ((rem-ms (fx/ (fx- dl-ns (sys-time-ns)) 1000000)))
+        (if (fx<= rem-ms 0)
+          nil
+          (let ((r (tls/acr-tls-read conn rem-ms)))
+            (if (null r)
+              nil
+              (let ((c2 (car r)) (payload (cdr r)))
+                (if (or (not (stringp payload)) (fx= (len payload) 0))
+                  nil
+                  (tls-read-chunks c2 (cons payload chunks) (fx+ have (len payload)) want dl-ns)))))))))
+
+  ;; Read at least want bytes from tr within total timeout tmo ms, returning updated transport and buffer.
+  (def pg-tr-read-at-least ((tr PgTransport) (buf str) (want i64) (tmo i64))
+      -> (? (pair PgTransport str)) !io
+    (if (fx>= (len buf) want)
+      (cons tr buf)
+      (let ((dl-ns (fx+ (sys-time-ns) (fx* tmo 1000000)))
+            (init (if (fx= (len buf) 0) nil (list buf))))
+        (match tr
+          ((PgTcp fd)
+           (let ((res-s (tcp-read-chunks fd init (len buf) want dl-ns)))
+             (if (null res-s) nil (cons tr res-s))))
+          ((PgTls conn)
+           (tls-read-chunks conn init (len buf) want dl-ns))))))
+
+  ;; Write all bytes on plain TCP within one monotonic deadline.
+  (def- tcp-write-until ((fd i64) (s str) (dl-ns i64)) -> bool !io
+    (if (fx= (len s) 0)
+      t
+      (let ((ms (fx/ (fx- dl-ns (sys-time-ns)) 1000000)))
+        (if (fx<= ms 0)
+          nil
+          (let ((nw (net/acr-tcp-write-opt fd s ms)))
+            (cond
+              ((or (null nw) (fx<= nw 0)) nil)
+              ((fx>= nw (len s)) t)
+              (t (tcp-write-until fd (sub s nw (len s)) dl-ns))))))))
+
+  ;; Write complete payload s over tr, returning updated transport or nil on failure.
+  (def pg-tr-write-all ((tr PgTransport) (s str) (tmo i64)) -> (? PgTransport) !io
+    (if (fx= (len s) 0)
+      tr
+      (match tr
+        ((PgTcp fd)
+         (if (tcp-write-until fd s (fx+ (sys-time-ns) (fx* tmo 1000000))) tr nil))
+        ((PgTls conn)
+         (let ((c2 (tls/acr-tls-write conn s)))
+           (if (null c2) nil (PgTls c2)))))))
+
+  ;; Send TLS close_notify on clean session teardown without double-closing the owned TCP fd.
+  (def pg-tr-close-notify ((tr PgTransport)) -> bool !io
+    (match tr
+      ((PgTls conn) (tls/acr-tls-close-notify conn))
+      (_ t)))
+
+  ;; Handle PostgreSQL SSLRequest: reply 'S' and upgrade fd via TLS 1.3 when configured, else reply 'N'.
+  (def pg-try-tls-upgrade ((tr PgTransport) (acfg PgAuthConfig) (tmo i64)) -> (? PgTransport) (!io !fs-ro)
+    (let ((cert (pgauthconfig-tls-cert-der acfg))
+          (key (pgauthconfig-tls-priv-seed acfg)))
+      (match tr
+        ((PgTls _) nil)
+        ((PgTcp fd)
+         (if (or (fx= (len cert) 0) (fx= (len key) 0))
+           (pg-tr-write-all tr "N" tmo)
+           (let ((sent (pg-tr-write-all tr "S" tmo)))
+             (if (null sent)
+               nil
+               (let ((conn (tls/acr-tls-accept-fd fd cert key tmo)))
+                 (if (null conn) nil (PgTls conn))))))))))
+
+  ;; ============================================================================
+  ;; RFC 5802 SCRAM-SHA-256 Server State Machine
+  ;; ============================================================================
+
+  ;; XOR two equal-length 32-byte strings byte-by-byte.
+  (def- xor-bytes-loop ((a str) (b str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (xor-bytes-loop a b (fx+ i 1) n (cons (bytes-byte (fxxor (at a i) (at b i))) acc))))
+
+  ;; Generate 32 cryptographically strong random bytes from kernel UUID entropy via SHA-256.
+  (def- random-bytes-32 () -> str !fs-ro
+    (let ((u1 (read-file "/proc/sys/kernel/random/uuid"))
+          (u2 (read-file "/proc/sys/kernel/random/uuid")))
+      (crypto/sha256 (cat u1 u2))))
+
+  ;; Find byte offset of substring needle in s starting at pos, or -1 if absent.
+  (def- find-sub-at ((s str) (needle str) (pos i64)) -> i64
+    (let ((sl (len s)) (nl (len needle)))
+      (cond
+        ((fx> (fx+ pos nl) sl) -1)
+        ((string-eq-at s pos needle) pos)
+        (t (find-sub-at s needle (fx+ pos 1))))))
+
+  ;; Split a comma-separated SCRAM attribute list into tokens.
+  (def- split-commas ((s str) (i i64) (start i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i (len s)) (reverse (cons (sub s start (len s)) acc)))
+      ((fx= (at s i) 44)
+       (split-commas s (fx+ i 1) (fx+ i 1) (cons (sub s start i) acc)))
+      (t (split-commas s (fx+ i 1) start acc))))
+
+  ;; Look up a single-character SCRAM attribute (e.g. "r=") in a parsed attribute list.
+  (def- scram-attr ((attrs (list str)) (prefix str)) -> (? str)
+    (cond
+      ((null attrs) nil)
+      ((string-eq-at (car attrs) 0 prefix) (sub (car attrs) (len prefix) (len (car attrs))))
+      (t (scram-attr (cdr attrs) prefix))))
+
+  ;; Validate printable non-comma ASCII nonce characters per RFC 5802.
+  (def- valid-nonce-p ((s str) (i i64)) -> bool
+    (if (fx>= i (len s))
+      (fx> (len s) 0)
+      (let ((b (at s i)))
+        (if (or (fx< b 33) (fx> b 126) (fx= b 44))
+          nil
+          (valid-nonce-p s (fx+ i 1))))))
+
+  ;; Parse SCRAM client-first-message into #(gs2-header, client-first-bare, client-nonce).
+  (def scram-parse-client-first ((msg str)) -> (res/Result (vec str) str)
+    (let ((gs2 (cond
+                 ((string-eq-at msg 0 "n,,") "n,,")
+                 ((string-eq-at msg 0 "y,,") "y,,")
+                 (t ""))))
+      (if (fx= (len gs2) 0)
+        (res/Err "scram: unsupported or malformed GS2 header")
+        (let* ((bare (sub msg 3 (len msg)))
+               (attrs (split-commas bare 0 0 nil))
+               (nonce (scram-attr attrs "r="))
+               (user (scram-attr attrs "n=")))
+          (cond
+            ((or (null nonce) (null user)) (res/Err "scram: missing n= or r= in client-first-message"))
+            ((not (valid-nonce-p nonce 0)) (res/Err "scram: invalid client nonce"))
+            ((not (null (scram-attr attrs "m="))) (res/Err "scram: mandatory extension not supported"))
+            (t (res/Ok (vec gs2 bare nonce))))))))
+
+  ;; Format RFC 5802 server-first-message from client nonce, server nonce, raw salt, and iterations.
+  (def scram-server-first ((c-nonce str) (s-nonce str) (salt str) (iters i64)) -> str
+    (cat "r=" c-nonce s-nonce ",s=" (crypto/base64-encode salt) ",i=" (str iters)))
+
+  ;; Parse SCRAM client-final-message into #(client-final-without-proof, c-val, r-val, proof-b64).
+  (def scram-parse-client-final ((msg str)) -> (res/Result (vec str) str)
+    (let ((p-idx (find-sub-at msg ",p=" 0)))
+      (if (fx<= p-idx 0)
+        (res/Err "scram: missing proof in client-final-message")
+        (let* ((without-p (sub msg 0 p-idx))
+               (proof-b64 (sub msg (fx+ p-idx 3) (len msg)))
+               (attrs (split-commas without-p 0 0 nil))
+               (c-val (scram-attr attrs "c="))
+               (r-val (scram-attr attrs "r=")))
+          (if (or (null c-val) (null r-val) (fx= (len proof-b64) 0))
+            (res/Err "scram: missing c=, r=, or p= in client-final-message")
+            (res/Ok (vec without-p c-val r-val proof-b64)))))))
+
+  ;; Verify RFC 5802 SCRAM-SHA-256 ClientProof in constant time and compute server-final "v=..." message.
+  (def scram-verify-and-sign ((password str) (salt str) (iters i64) (auth-msg str) (proof-b64 str))
+      -> (res/Result str str)
+    (match (crypto/base64-decode proof-b64)
+      ((res/Err _) (res/Err "scram: invalid base64 ClientProof"))
+      ((res/Ok proof)
+       (if (not (fx= (len proof) 32))
+         (res/Err "scram: ClientProof must be 32 bytes")
+         (match (crypto/pbkdf2-hmac-sha256 password salt iters 32)
+           ((res/Err e) (res/Err e))
+           ((res/Ok salted)
+            (let* ((client-key (crypto/hmac-sha256 salted "Client Key"))
+                   (stored-key (crypto/sha256 client-key))
+                   (client-sig (crypto/hmac-sha256 stored-key auth-msg))
+                   (recovered-key (xor-bytes-loop proof client-sig 0 32 nil))
+                   (recovered-stored (crypto/sha256 recovered-key)))
+              (if (not (crypto/ct-eq recovered-stored stored-key))
+                (res/Err "scram: authentication failed")
+                (let* ((server-key (crypto/hmac-sha256 salted "Server Key"))
+                       (server-sig (crypto/hmac-sha256 server-key auth-msg)))
+                  (res/Ok (cat "v=" (crypto/base64-encode server-sig))))))))))))
+
+  ;; Read one bounded frontend SASL frame (tag 'p' = 112), returning (tr, body, rem-buf).
+  (def- read-sasl-frame ((tr PgTransport) (buf str) (tmo i64)) -> (? (tuple PgTransport str str)) !io
+    (let ((r1 (pg-tr-read-at-least tr buf 5 tmo)))
+      (if (null r1)
+        nil
+        (let* ((tr1 (car r1)) (head (cdr r1)) (n (be-u32-at head 1)) (end (fx+ n 1)))
+          (if (or (not (fx= (at head 0) 112)) (fx< n 4) (fx> end 4096))
+            nil
+            (let ((r2 (pg-tr-read-at-least tr1 head end tmo)))
+              (if (null r2)
+                nil
+                (let ((tr2 (car r2)) (full (cdr r2)))
+                  (vec tr2 (sub full 5 end) (sub full end (len full)))))))))))
+
+  ;; Parse SASLInitialResponse body: NUL-terminated mechanism + i32 len + client-first-message.
+  (def- parse-sasl-initial ((body str)) -> (? str)
+    (let ((z (bytes-find-byte body 0 0)))
+      (if (or (fx< z 0) (not (equal (sub body 0 z) "SCRAM-SHA-256")) (fx> (fx+ z 5) (len body)))
+        nil
+        (let* ((len-pos (fx+ z 1)) (data-pos (fx+ z 5)) (n (be-u32-at body len-pos)))
+          (if (or (fx<= n 0) (not (fx= (fx+ data-pos n) (len body))))
+            nil
+            (sub body data-pos (len body)))))))
+
+  ;; Complete the second round-trip of SCRAM-SHA-256: verify client-final and send AuthenticationSASLFinal.
+  (def- scram-finish-handshake ((tr PgTransport) (buf str) (password str) (gs2 str) (bare str)
+                                (s-first str) (full-nonce str) (salt str) (iters i64) (tmo i64))
+      -> (? (pair PgTransport str)) !io
+    (let ((f2 (read-sasl-frame tr buf tmo)))
+      (if (null f2)
+        nil
+        (let ((tr4 (at f2 0)) (cfinal-raw (at f2 1)) (rem2 (at f2 2)))
+          (match (scram-parse-client-final cfinal-raw)
+            ((res/Err _) nil)
+            ((res/Ok fin)
+             (let ((wo-p (at fin 0)) (c-val (at fin 1)) (r-val (at fin 2)) (p-b64 (at fin 3)))
+               (if (or (not (equal c-val (crypto/base64-encode gs2)))
+                       (not (equal r-val full-nonce)))
+                 nil
+                 (let ((auth-msg (cat bare "," s-first "," wo-p)))
+                   (match (scram-verify-and-sign password salt iters auth-msg p-b64)
+                     ((res/Err _) nil)
+                     ((res/Ok s-final)
+                      (let* ((fin-msg (backend-msg 82 (cat (enc-u32-be 12) s-final)))
+                             (tr5 (pg-tr-write-all tr4 fin-msg tmo)))
+                        (if (null tr5) nil (cons tr5 rem2))))))))))))))
+
+  ;; Run the complete PostgreSQL SCRAM-SHA-256 server handshake over PgTransport.
+  (def pg-auth-scram-handshake ((tr PgTransport) (buf str) (password str) (tmo i64))
+      -> (? (pair PgTransport str)) (!io !fs-ro)
+    (let* ((sasl-msg (backend-msg 82 (cat (enc-u32-be 10) "SCRAM-SHA-256" (bytes-byte 0) (bytes-byte 0))))
+           (tr1 (pg-tr-write-all tr sasl-msg tmo)))
+      (if (null tr1)
+        nil
+        (let ((f1 (read-sasl-frame tr1 buf tmo)))
+          (if (null f1)
+            nil
+            (let* ((tr2 (at f1 0)) (init-raw (parse-sasl-initial (at f1 1))) (rem1 (at f1 2)))
+              (if (null init-raw)
+                nil
+                (match (scram-parse-client-first init-raw)
+                  ((res/Err _) nil)
+                  ((res/Ok cf)
+                   (let* ((gs2 (at cf 0)) (bare (at cf 1)) (c-nonce (at cf 2))
+                          (rnd (random-bytes-32))
+                          (salt (sub rnd 0 16))
+                          (s-nonce (crypto/base64-encode (sub rnd 16 32)))
+                          (iters 4096)
+                          (s-first (scram-server-first c-nonce s-nonce salt iters))
+                          (full-nonce (cat c-nonce s-nonce))
+                          (cont-msg (backend-msg 82 (cat (enc-u32-be 11) s-first)))
+                          (tr3 (pg-tr-write-all tr2 cont-msg tmo)))
+                     (if (null tr3)
+                       nil
+                       (scram-finish-handshake tr3 rem1 password gs2 bare s-first full-nonce salt iters tmo))))))))))))
+
+  ;; ============================================================================
+  ;; PostgreSQL Binary & Text Wire Value Codecs (format=0 and format=1)
+  ;; ============================================================================
+
+  ;; Decode signed big-endian 16-bit integer from 2-byte string.
+  (def- decode-be-i16 ((s str)) -> i64
+    (let ((u (fxor (fxshl (at s 0) 8) (at s 1))))
+      (if (fx>= u 32768) (fx- u 65536) u)))
+
+  ;; Decode signed big-endian 32-bit integer from 4-byte string.
+  (def- decode-be-i32 ((s str)) -> i64
+    (let ((u (be-u32-at s 0)))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  ;; Decode signed big-endian 64-bit integer with strict signed 61-bit AlienDB range check.
+  (def- decode-be-i64-checked ((s str)) -> (res/Result i64 str)
+    (let* ((hi (be-u32-at s 0))
+           (lo (be-u32-at s 4))
+           (neg (fx>= hi 2147483648)))
+      (cond
+        (neg
+         (let ((hi-s (fx- hi 4294967296)))
+           (if (fx< hi-s -268435456)
+             (res/Err "range: binary int8 parameter outside signed 61-bit AlienDB domain")
+             (let ((v (fx+ (fxshl hi-s 32) lo)))
+               (if (dbt/db-i61-valid-p v) (res/Ok v)
+                 (res/Err "range: binary int8 parameter outside signed 61-bit AlienDB domain"))))))
+        ((fx>= hi 268435456)
+         (res/Err "range: binary int8 parameter outside signed 61-bit AlienDB domain"))
+        (t
+         (let ((v (fxor (fxshl hi 32) lo)))
+           (if (dbt/db-i61-valid-p v) (res/Ok v)
+             (res/Err "range: binary int8 parameter outside signed 61-bit AlienDB domain")))))))
+
+  ;; Decode IEEE-754 big-endian binary64 (8 bytes) into a finite Alien f64.
+  (def- decode-be-f64 ((s str)) -> (res/Result f64 str)
+    (let* ((hi (be-u32-at s 0)) (lo (be-u32-at s 4))
+           (sign (fx>= hi 2147483648))
+           (e (fxand (fxshr hi 20) 2047))
+           (m-hi (fxand hi 1048575))
+           (mant (fxor (fxshl m-hi 32) lo)))
+      (cond
+        ((fx= e 2047) (res/Err "range: binary float8 NaN or Infinity rejected"))
+        ((and (fx= e 0) (fx= mant 0)) (res/Ok (if sign -0.0 0.0)))
+        (t
+         (let* ((mag (if (fx= e 0)
+                       (pnum/scale-down (f64 mant) 1074)
+                       (let ((sig (f64 (fxor mant 4503599627370496)))
+                             (sh (fx- e 1075)))
+                         (if (fx>= sh 0) (pnum/scale-up sig sh) (pnum/scale-down sig (fx- 0 sh)))))))
+           (res/Ok (if sign (f64* mag -1.0) mag)))))))
+
+  ;; Encode signed 61-bit integer as 8 big-endian two's-complement bytes.
+  (def- encode-be-i64 ((n i64)) -> str
+    (let ((hi (fxand (fxshr n 32) 4294967295))
+          (lo (fxand n 4294967295)))
+      (cat (enc-u32-be hi) (enc-u32-be lo))))
+
+  ;; Encode finite f64 as 8 IEEE-754 big-endian bytes.
+  (def- encode-be-f64 ((x f64)) -> str
+    (cond
+      ((f64= x 0.0)
+       (let ((neg (string-eq-at (f64->str x) 0 "-")))
+         (cat (enc-u32-be (if neg 2147483648 0)) (enc-u32-be 0))))
+      (t
+       (let ((neg (f64< x 0.0)) (ax (if (f64< x 0.0) (f64* x -1.0) x)))
+         (bind ((e i64) (m i64)) (pnum/f64-decompose ax)
+           (let* ((sign-bit (if neg 2147483648 0))
+                  (hi (fxor sign-bit (fxor (fxshl e 20) (fxand (fxshr m 32) 1048575))))
+                  (lo (fxand m 4294967295)))
+             (cat (enc-u32-be hi) (enc-u32-be lo))))))))
+
+  ;; Decode one binary (format=1) PostgreSQL Bind parameter according to its OID.
+  (def pg-bin-decode-val ((raw str) (oid i64)) -> (res/Result dbt/DbVal str)
+    (cond
+      ((fx= oid 21)
+       (if (fx= (len raw) 2) (res/Ok (dbt/DbInt (decode-be-i16 raw)))
+         (res/Err "protocol: binary int2 parameter must be 2 bytes")))
+      ((fx= oid 23)
+       (if (fx= (len raw) 4) (res/Ok (dbt/DbInt (decode-be-i32 raw)))
+         (res/Err "protocol: binary int4 parameter must be 4 bytes")))
+      ((fx= oid 20)
+       (if (fx= (len raw) 8)
+         (match (decode-be-i64-checked raw)
+           ((res/Err e) (res/Err e))
+           ((res/Ok v) (res/Ok (dbt/DbInt v))))
+         (res/Err "protocol: binary int8 parameter must be 8 bytes")))
+      ((fx= oid 701)
+       (if (fx= (len raw) 8)
+         (match (decode-be-f64 raw)
+           ((res/Err e) (res/Err e))
+           ((res/Ok f) (res/Ok (dbt/DbReal f))))
+         (res/Err "protocol: binary float8 parameter must be 8 bytes")))
+      ((fx= oid 16)
+       (if (and (fx= (len raw) 1) (or (fx= (at raw 0) 0) (fx= (at raw 0) 1)))
+         (res/Ok (dbt/DbBool (fx= (at raw 0) 1)))
+         (res/Err "protocol: binary bool parameter must be 1 byte (0 or 1)")))
+      ((or (fx= oid 25) (fx= oid 1043) (fx= oid 0))
+       (res/Ok (dbt/DbText raw)))
+      (t (res/Err "unsupported: binary bind format for requested OID"))))
+
+  ;; Encode a DbVal in PostgreSQL text format (nil = SQL NULL).
+  (def pg-text-encode-val ((v dbt/DbVal)) -> (? str)
+    (match v
+      (dbt/DbNull nil)
+      ((dbt/DbInt n) (str n))
+      ((dbt/DbReal r) (f64->str r))
+      ((dbt/DbText s) s)
+      ((dbt/DbBool b) (if b "t" "f"))
+      ((dbt/DbBytes bs) bs)))
+
+  ;; Encode a DbVal in PostgreSQL binary format (format=1) matching its column OID.
+  (def pg-bin-encode-val ((v dbt/DbVal) (oid i64)) -> (? str)
+    (match v
+      (dbt/DbNull nil)
+      ((dbt/DbInt n)
+       (cond
+         ((fx= oid 16) (bytes-byte (if (fx= n 0) 0 1)))
+         ((fx= oid 21) (enc-u16-be n))
+         ((fx= oid 23) (enc-u32-be n))
+         (t (encode-be-i64 n))))
+      ((dbt/DbReal r) (encode-be-f64 r))
+      ((dbt/DbBool b) (bytes-byte (if b 1 0)))
+      ((dbt/DbText s) s)
+      ((dbt/DbBytes bs) bs)))
+
+  ;; Map one runtime DbVal to its PostgreSQL type OID (0 for NULL so caller can scan later rows).
+  (def pg-val-type-oid ((v dbt/DbVal)) -> i64
+    (match v
+      (dbt/DbNull 0)
+      ((dbt/DbInt _) 20)
+      ((dbt/DbReal _) 701)
+      ((dbt/DbBool _) 16)
+      ((dbt/DbBytes _) 17)
+      ((dbt/DbText _) 25))))
