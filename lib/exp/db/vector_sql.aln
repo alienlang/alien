@@ -149,8 +149,9 @@
          (let* ((d (f64- (f64+ (f32-vec-dot a a) (f32-vec-dot b b)) (f64* 2.0 ab))))
            (f64sqrt (if (f64< d 0.0) 0.0 d))))
         ((VecOpCosine)
-         (let* ((den (f64sqrt (f64* (f32-vec-dot a a) (f32-vec-dot b b)))))
-           (if (f64< den 1.0e-30) 1.0 (f64- 1.0 (f64/ ab den)))))
+         (let ((aa (f32-vec-dot a a)) (bb (f32-vec-dot b b)))
+           (if (and (f64> aa 0.0) (f64> bb 0.0))
+             (f64- 1.0 (f64/ (f64/ ab (f64sqrt aa)) (f64sqrt bb))) 1.0)))
         ((VecOpIP) (f64- 0.0 ab)))))
 
   ;; Packed little-endian f32 lanes of a byte string (a whole number of lanes, at least one, every lane finite: a NaN or

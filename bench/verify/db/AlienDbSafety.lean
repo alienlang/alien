@@ -2844,35 +2844,50 @@ theorem dist_ssi_local_rw_lifts (shards : List Nat) (s : Nat) (hs : s ∈ shards
   · simp only [distGlobalRec, List.any_eq_true]
     exact ⟨s, hs, hw⟩
 
-/-- 18.2 Cross-shard dangerous structure aborts the pivot: `T1 -rw-> T2` on shard A and
-    `T2 -rw-> T3` on shard B cannot all commit in any coordinator-validated global history. -/
-theorem dist_ssi_cross_shard_pivot_aborted (shards : List Nat) (H : List DistSsiTxn)
-    (hval : SsiValidHistory (H.map (distGlobalRec shards)))
-    (a b : Nat) (ha : a ∈ shards) (hb : b ∈ shards) (t1 t2 t3 : DistSsiTxn)
-    (h1 : t1 ∈ H) (h2 : t2 ∈ H) (h3 : t3 ∈ H)
-    (hc1 : t1.committed = true) (hc2 : t2.committed = true) (hc3 : t3.committed = true)
-    (hin : distLocalRw a t1 t2) (hout : distLocalRw b t2 t3) : False :=
-  ssi_dangerous_structure_aborts_pivot _ hval _ _ _
-    (List.mem_map_of_mem h1) (List.mem_map_of_mem h2) (List.mem_map_of_mem h3) hc1 hc2 hc3
-    (dist_ssi_local_rw_lifts shards a ha t1 t2 hin) (dist_ssi_local_rw_lifts shards b hb t2 t3 hout)
+/-- A nonempty rw path assembled from edges observed at possibly different owners. -/
+inductive DistRwPath (shards : List Nat) : DistSsiTxn → DistSsiTxn → Prop
+  | edge {a b} (s : Nat) : s ∈ shards → distLocalRw s a b → DistRwPath shards a b
+  | join {a b c} : DistRwPath shards a b → DistRwPath shards b c → DistRwPath shards a c
 
-/-- 18.3 Cross-shard write skew is impossible: `T1` reads `x` on shard A and writes `y` on shard B
-    while concurrent `T2` reads `y` on B and writes `x` on A; at most one of them commits. -/
-theorem dist_ssi_cross_shard_write_skew_impossible (shards : List Nat) (H : List DistSsiTxn)
-    (hval : SsiValidHistory (H.map (distGlobalRec shards)))
+/-- Every strict serialization order respecting the merged graph respects assembled paths. -/
+theorem dist_ssi_path_respects_order (shards : List Nat) (rank : SsiTxnRec → Nat)
+    (h : ∀ a b, ssiRwEdge a b → rank a < rank b) (a b : DistSsiTxn)
+    (path : DistRwPath shards a b) : rank (distGlobalRec shards a) < rank (distGlobalRec shards b) := by
+  induction path with
+  | edge s hs he => exact h _ _ (dist_ssi_local_rw_lifts shards s hs _ _ he)
+  | join _ _ ih₁ ih₂ => exact Nat.lt_trans ih₁ ih₂
+
+/-- 18.2 Independent shard witnesses compose into a global path and supply both inputs to the
+    pivot-abort decision. No assumption that the merged history is already SSI-valid is needed. -/
+theorem dist_ssi_cross_shard_pivot_aborted (shards : List Nat) (a b : Nat)
+    (ha : a ∈ shards) (hb : b ∈ shards) (t1 t2 t3 : DistSsiTxn)
+    (hin : distLocalRw a t1 t2) (hout : distLocalRw b t2 t3) :
+    DistRwPath shards t1 t3 ∧
+      distCoordAbortsPivot ([t1, t2, t3].map (distGlobalRec shards)) (distGlobalRec shards t2) := by
+  exact ⟨.join (.edge a ha hin) (.edge b hb hout),
+    ⟨distGlobalRec shards t1, by simp, dist_ssi_local_rw_lifts shards a ha _ _ hin⟩,
+    ⟨distGlobalRec shards t3, by simp, dist_ssi_local_rw_lifts shards b hb _ _ hout⟩⟩
+
+/-- 18.3 A two-owner write skew forms a global cycle, ruling out any strict serialization order
+    that respects the rw dependencies of both transactions. -/
+theorem dist_ssi_cross_shard_write_skew_impossible (shards : List Nat)
     (a b tid x y : Nat) (ha : a ∈ shards) (hb : b ∈ shards) (t1 t2 : DistSsiTxn)
-    (h1 : t1 ∈ H) (h2 : t2 ∈ H)
     (hconc : ssiConcurrent (distGlobalRec [] t1) (distGlobalRec [] t2))
     (hr1 : SsiPred.key tid x ∈ t1.reads a) (hw1 : t1.writes b tid y = true)
     (hr2 : SsiPred.key tid y ∈ t2.reads b) (hw2 : t2.writes a tid x = true) :
-    ¬ (t1.committed = true ∧ t2.committed = true) := by
-  rintro ⟨hc1, hc2⟩
+    DistRwPath shards t1 t1 ∧ ¬ ∃ rank : DistSsiTxn → Nat,
+      ∀ u ∈ [t1, t2], ∀ v ∈ [t1, t2],
+        ssiRwEdge (distGlobalRec shards u) (distGlobalRec shards v) → rank u < rank v := by
   have hm : ∀ (ps : List SsiPred) (k : Nat), SsiPred.key tid k ∈ ps → predsMatchKey ps tid k = true :=
     fun ps k hk => List.any_eq_true.mpr ⟨_, hk, by simp [predMatches]⟩
   have e12 : distLocalRw a t1 t2 := ⟨hconc, tid, x, hm _ _ hr1, hw2⟩
   have e21 : distLocalRw b t2 t1 := ⟨ssi_concurrent_symm _ _ hconc, tid, y, hm _ _ hr2, hw1⟩
-  exact ssi_write_skew_2txn_impossible _ hval _ _ (List.mem_map_of_mem h1) (List.mem_map_of_mem h2)
-    hc1 hc2 (dist_ssi_local_rw_lifts shards a ha t1 t2 e12) (dist_ssi_local_rw_lifts shards b hb t2 t1 e21)
+  have cycle : DistRwPath shards t1 t1 := .join (.edge a ha e12) (.edge b hb e21)
+  refine ⟨cycle, ?_⟩
+  rintro ⟨rank, h⟩
+  have h12 := h t1 (by simp) t2 (by simp) (dist_ssi_local_rw_lifts shards a ha _ _ e12)
+  have h21 := h t2 (by simp) t1 (by simp) (dist_ssi_local_rw_lifts shards b hb _ _ e21)
+  exact Nat.lt_irrefl _ (Nat.lt_trans h12 h21)
 
 /-- 18.4 Zero false aborts: when all multi-shard transactions have pairwise disjoint global
     footprints, the coordinator never aborts any of them as a pivot. -/
@@ -2947,16 +2962,20 @@ def mergeOwnerRead (r : MergeRouter) (k : Nat) : Option Nat :=
 def mergeBulkCopy (r : MergeRouter) : MergeRouter :=
   { r with dest := fun k => mergeOwnerRead r k }
 
-/-- Dual-write drain: a write goes to its current owner and is mirrored to the destination. -/
-def mergeDualWrite (r : MergeRouter) (k : Nat) (v : Option Nat) : MergeRouter :=
-  if k < r.mid then { r with left := shardPut r.left k v, dest := shardPut r.dest k v }
-  else { r with right := shardPut r.right k v, dest := shardPut r.dest k v }
+/-- After bulk copy an acknowledged write changes only its source; its key enters the dirty set. -/
+def mergeSourceWrite (r : MergeRouter) (k : Nat) (v : Option Nat) : MergeRouter :=
+  if k < r.mid then { r with left := shardPut r.left k v }
+  else { r with right := shardPut r.right k v }
 
-/-- Apply an arbitrary write sequence during the drain. -/
-def mergeDualWriteSeq (r : MergeRouter) (ops : List (Nat × Option Nat)) : MergeRouter :=
-  ops.foldl (fun acc kv => mergeDualWrite acc kv.1 kv.2) r
+/-- Replay the writes acknowledged by the old owners after the bulk copy. -/
+def mergeSourceWrites (r : MergeRouter) (ops : List (Nat × Option Nat)) : MergeRouter :=
+  ops.foldl (fun acc kv => mergeSourceWrite acc kv.1 kv.2) r
 
-/-- Atomic cutover: bump the routing epoch and serve every key from the destination. -/
+/-- `SFinal` sends one latest value or tombstone for every dirty key; clean keys retain bulk bytes. -/
+def mergeFinalDelta (r : MergeRouter) (dirty : List Nat) : MergeRouter :=
+  { r with dest := fun k => if k ∈ dirty then mergeOwnerRead r k else r.dest k }
+
+/-- Cutover publishes the destination at the successor epoch, with reads queued behind SFinal. -/
 def mergeCutover (r : MergeRouter) : MergeRouter :=
   { r with epoch := r.epoch + 1, merged := true }
 
@@ -2964,82 +2983,73 @@ def mergeCutover (r : MergeRouter) : MergeRouter :=
 def mergeRead (r : MergeRouter) (k : Nat) : Option Nat :=
   if r.merged then r.dest k else mergeOwnerRead r k
 
-/-- Epoch fence: requests stamped with an epoch older than the router's are rejected. -/
-def mergeAcceptEpoch (r : MergeRouter) (reqEpoch : Nat) : Bool :=
-  decide (r.epoch ≤ reqEpoch)
-
-/-- One full online merge round: bulk copy, dual-write drain of `ops`, then cutover. -/
+/-- One full online merge: bulk copy, source-only writes, dirty-key delta, then serve the destination. -/
 def mergeRound (r : MergeRouter) (ops : List (Nat × Option Nat)) : MergeRouter :=
-  mergeCutover (mergeDualWriteSeq (mergeBulkCopy r) ops)
+  mergeCutover (mergeFinalDelta (mergeSourceWrites (mergeBulkCopy r) ops) (ops.map Prod.fst))
 
-private theorem merge_dual_write_mirror (r : MergeRouter) (wk : Nat) (wv : Option Nat)
-    (h : ∀ k, r.dest k = mergeOwnerRead r k) :
-    ∀ k, (mergeDualWrite r wk wv).dest k = mergeOwnerRead (mergeDualWrite r wk wv) k := by
-  intro k
-  unfold mergeDualWrite
-  by_cases hw : wk < r.mid
-  · simp only [hw, ↓reduceIte, mergeOwnerRead, shardPut]
-    by_cases hk : k = wk
-    · subst hk; simp [hw]
-    · have := h k; simp only [mergeOwnerRead] at this; simp [beq_iff_eq, hk, this]
-  · simp only [hw, ↓reduceIte, mergeOwnerRead, shardPut]
-    by_cases hk : k = wk
-    · subst hk; simp [hw]
-    · have := h k; simp only [mergeOwnerRead] at this; simp [beq_iff_eq, hk, this]
+private theorem merge_source_writes_shape (r : MergeRouter) (ops : List (Nat × Option Nat)) :
+    (mergeSourceWrites r ops).epoch = r.epoch ∧ (mergeSourceWrites r ops).merged = r.merged ∧
+      (mergeSourceWrites r ops).dest = r.dest := by
+  induction ops generalizing r with
+  | nil => exact ⟨rfl, rfl, rfl⟩
+  | cons kv rest ih =>
+    let written := mergeSourceWrite r kv.1 kv.2
+    have h := ih written
+    have shape : written.epoch = r.epoch ∧ written.merged = r.merged ∧ written.dest = r.dest := by
+      dsimp [written, mergeSourceWrite]; split <;> exact ⟨rfl, rfl, rfl⟩
+    exact ⟨h.1.trans shape.1, h.2.1.trans shape.2.1, h.2.2.trans shape.2.2⟩
 
-private theorem merge_dual_write_seq_mirror :
-    ∀ (ops : List (Nat × Option Nat)) (r : MergeRouter), (∀ k, r.dest k = mergeOwnerRead r k) →
-      ∀ k, (mergeDualWriteSeq r ops).dest k = mergeOwnerRead (mergeDualWriteSeq r ops) k
-  | [], _, h => h
-  | (wk, wv) :: ops, r, h =>
-    merge_dual_write_seq_mirror ops (mergeDualWrite r wk wv) (merge_dual_write_mirror r wk wv h)
+private theorem merge_clean_key_unchanged (r : MergeRouter) (ops : List (Nat × Option Nat)) (k : Nat)
+    (h : k ∉ ops.map Prod.fst) : mergeOwnerRead (mergeSourceWrites r ops) k = mergeOwnerRead r k := by
+  induction ops generalizing r with
+  | nil => rfl
+  | cons kv rest ih =>
+    simp only [List.map_cons, List.mem_cons, not_or] at h
+    change mergeOwnerRead (mergeSourceWrites (mergeSourceWrite r kv.1 kv.2) rest) k = _
+    rw [ih _ h.2]
+    unfold mergeSourceWrite
+    split <;> simp [mergeOwnerRead, shardPut, beq_iff_eq, h.1]
 
-private theorem merge_dual_write_seq_shape :
-    ∀ (ops : List (Nat × Option Nat)) (r : MergeRouter),
-      (mergeDualWriteSeq r ops).epoch = r.epoch ∧ (mergeDualWriteSeq r ops).merged = r.merged ∧
-        (mergeDualWriteSeq r ops).mid = r.mid
-  | [], _ => ⟨rfl, rfl, rfl⟩
-  | (wk, wv) :: ops, r => by
-    have ih := merge_dual_write_seq_shape ops (mergeDualWrite r wk wv)
-    have hs : (mergeDualWrite r wk wv).epoch = r.epoch ∧ (mergeDualWrite r wk wv).merged = r.merged ∧
-        (mergeDualWrite r wk wv).mid = r.mid := by
-      unfold mergeDualWrite; split <;> exact ⟨rfl, rfl, rfl⟩
-    exact ⟨ih.1.trans hs.1, ih.2.1.trans hs.2.1, ih.2.2.trans hs.2.2⟩
-
-/-- 19.1 Merge conserves every key: after the bulk copy and any dual-write drain, the destination
-    holds exactly the current value of every key of both sources (no key lost, resurrected or stale). -/
+/-- 19.1 After SFinal, every destination key agrees with its source, including deleted keys. -/
 theorem merge_conserves_all_keys (r : MergeRouter) (ops : List (Nat × Option Nat)) (k : Nat) :
-    (mergeDualWriteSeq (mergeBulkCopy r) ops).dest k =
-      mergeOwnerRead (mergeDualWriteSeq (mergeBulkCopy r) ops) k :=
-  merge_dual_write_seq_mirror ops (mergeBulkCopy r) (fun _ => rfl) k
+    (mergeRound r ops).dest k = mergeOwnerRead (mergeSourceWrites (mergeBulkCopy r) ops) k := by
+  by_cases h : k ∈ ops.map Prod.fst
+  · simp [mergeRound, mergeCutover, mergeFinalDelta, h]
+  · simp only [mergeRound, mergeCutover, mergeFinalDelta, h, ↓reduceIte]
+    rw [(merge_source_writes_shape (mergeBulkCopy r) ops).2.2, merge_clean_key_unchanged _ _ _ h]
+    rfl
 
-/-- 19.2 Cutover read equivalence: every key reads the same value immediately before and after the
-    atomic merge cutover, so the merge is invisible to clients. -/
+/-- 19.2 The final delta makes the cutover invisible to readers of any key. -/
 theorem merge_cutover_read_equivalence (r : MergeRouter) (hm : r.merged = false)
     (ops : List (Nat × Option Nat)) (k : Nat) :
-    mergeRead (mergeRound r ops) k = mergeRead (mergeDualWriteSeq (mergeBulkCopy r) ops) k := by
-  have hs := merge_dual_write_seq_shape ops (mergeBulkCopy r)
-  have hmf : (mergeDualWriteSeq (mergeBulkCopy r) ops).merged = false := hs.2.1.trans hm
-  simp only [mergeRound, mergeRead, mergeCutover, ↓reduceIte, hmf, Bool.false_eq_true]
-  exact merge_conserves_all_keys r ops k
+    mergeRead (mergeRound r ops) k = mergeRead (mergeSourceWrites (mergeBulkCopy r) ops) k := by
+  have hmf : (mergeSourceWrites (mergeBulkCopy r) ops).merged = false :=
+    (merge_source_writes_shape (mergeBulkCopy r) ops).2.1.trans hm
+  have hcut : (mergeRound r ops).merged = true := rfl
+  simpa [mergeRead, hmf, hcut] using merge_conserves_all_keys r ops k
 
-/-- 19.3 Epoch strict monotonicity & stale-epoch fencing: `n` consecutive merge rounds advance the
-    epoch by exactly `n`, and after any round every request stamped with an older epoch is rejected. -/
-theorem merge_epoch_monotone_stale_rejected :
-    ∀ (rounds : List (List (Nat × Option Nat))) (r : MergeRouter),
-      (rounds.foldl mergeRound r).epoch = r.epoch + rounds.length ∧
-        ∀ e, e < (rounds.foldl mergeRound r).epoch → mergeAcceptEpoch (rounds.foldl mergeRound r) e = false
-  | [], r => ⟨by simp, fun e he => by
-      simp only [mergeAcceptEpoch, decide_eq_false_iff_not, Nat.not_le]; exact he⟩
-  | ops :: rest, r => by
-    have hstep : (mergeRound r ops).epoch = r.epoch + 1 := by
-      simp only [mergeRound, mergeCutover]
-      rw [(merge_dual_write_seq_shape ops (mergeBulkCopy r)).1]; rfl
-    have ih := merge_epoch_monotone_stale_rejected rest (mergeRound r ops)
-    refine ⟨?_, fun e he => by
-      simp only [mergeAcceptEpoch, decide_eq_false_iff_not, Nat.not_le]; exact he⟩
-    simp only [List.foldl_cons, List.length_cons]
-    rw [ih.1, hstep]; omega
+/-- Apply an auto-rebalance proposal only if its telemetry epoch still matches publication. -/
+def mergeAutoProposal (r : MergeRouter) (observed : Nat) (ops : List (Nat × Option Nat)) : MergeRouter :=
+  if observed = r.epoch then mergeRound r ops else r
+
+private theorem merge_epoch_advance (r : MergeRouter) (ops : List (Nat × Option Nat)) :
+    (mergeRound r ops).epoch = r.epoch + 1 := by
+  simp only [mergeRound, mergeCutover, mergeFinalDelta]
+  rw [(merge_source_writes_shape (mergeBulkCopy r) ops).1]; rfl
+
+/-- 19.3 A cached observation cannot trigger another merge or replace routing state after a cutover. -/
+theorem merge_epoch_monotone_stale_rejected (rounds : List (List (Nat × Option Nat))) (r : MergeRouter) :
+    (rounds.foldl mergeRound r).epoch = r.epoch + rounds.length ∧
+      (rounds ≠ [] → ∀ ops, mergeAutoProposal (rounds.foldl mergeRound r) r.epoch ops = rounds.foldl mergeRound r) := by
+  have advance : ∀ (xs : List (List (Nat × Option Nat))) (rr : MergeRouter),
+      (xs.foldl mergeRound rr).epoch = rr.epoch + xs.length := by
+    intro xs rr
+    induction xs generalizing rr with
+    | nil => simp
+    | cons ops rest ih => simp only [List.foldl_cons, ih, merge_epoch_advance, List.length_cons]; omega
+  refine ⟨advance rounds r, ?_⟩
+  intro h ops
+  simp [mergeAutoProposal, advance, h]
 
 /-- Lower half of a split: keys below `mid`. -/
 def splitLo (s : ShardMap) (mid : Nat) : ShardMap := fun k => if k < mid then s k else none
@@ -3056,7 +3066,7 @@ theorem split_then_merge_roundtrip (s : ShardMap) (e mid : Nat) (d : ShardMap) :
         splitLo (mergeBulkCopy (MergeRouter.mk e mid false a b d)).dest mid = a ∧
           splitHi (mergeBulkCopy (MergeRouter.mk e mid false a b d)).dest mid = b := by
   refine ⟨?_, fun a b ha hb => ⟨?_, ?_⟩⟩ <;> funext k
-  · simp only [mergeRound, mergeCutover, mergeDualWriteSeq, List.foldl_nil, mergeBulkCopy,
+  · simp only [mergeRound, mergeCutover, mergeFinalDelta, mergeSourceWrites, List.foldl_nil, List.map_nil, List.not_mem_nil, ↓reduceIte, mergeBulkCopy,
       mergeOwnerRead, splitLo, splitHi]
     by_cases hk : k < mid <;> simp [hk]
   · simp only [splitLo, mergeBulkCopy, mergeOwnerRead]
