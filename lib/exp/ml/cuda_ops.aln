@@ -38,6 +38,7 @@
           cuda-op-cast-kernel
           cuda-op-copy-strided-kernel
           cuda-op-reduce-axis-kernel
+          cuda-op-reduce-wide-sum-kernel
           cuda-op-reduce-warp-kernel
           cuda-op-reduce-block-kernel
           cuda-op-gather-kernel
@@ -779,25 +780,22 @@
     (if (not (cuda-op-reduce-axis-supported-p op dt))
       (error (cat "cuda-op-reduce-axis-kernel: unsupported op/dtype " (str op) "/" (str dt)))
       (let* ((z (zero-expr dt))
-             (axis-dt (if (eq dt 'i64) 'axis_len (list 'cast dt 'axis_len)))
+             ;; Match the pure f32 sum: round only when writing the result, not after each addition.
+             (acc-dt (if (eq dt 'f32) 'f64 dt))
+             (axis-dt (if (eq acc-dt 'i64) 'axis_len (list 'cast acc-dt 'axis_len)))
              (reduce-body
                (cond
                  ((or (eq op 'sum) (eq op 'mean))
-                  (let ((store-stmt
-                          (if (eq op 'sum)
-                            '(put! out idx acc)
-                            (list 'if '(> axis_len (cast i64 0))
-                                  (list 'put! 'out 'idx (list '/ 'acc axis-dt))
-                                  (list 'put! 'out 'idx z)))))
-                    (list 'let*
-                          (list (list 'acc dt z)
-                                '(pos i64 base)
-                                '(k i64 (cast i64 0)))
-                          '(while (< k axis_len)
-                             (set! acc (+ acc (at in pos)))
-                             (set! pos (+ pos inner))
-                             (set! k (+ k (cast i64 1))))
-                          store-stmt)))
+                  (let* ((val (if (eq op 'sum) 'acc (list '/ 'acc axis-dt)))
+                         (store `(put! out idx ,(if (eq dt acc-dt) val `(cast ,dt ,val)))))
+                    `(let* ((acc ,acc-dt ,(zero-expr acc-dt))
+                            (pos i64 base)
+                            (k i64 (cast i64 0)))
+                       (while (< k axis_len)
+                         (set! acc (+ acc ,(if (eq dt acc-dt) '(at in pos) `(cast ,acc-dt (at in pos)))))
+                         (set! pos (+ pos inner))
+                         (set! k (+ k (cast i64 1))))
+                       ,(if (eq op 'sum) store `(if (> axis_len (cast i64 0)) ,store (put! out idx ,z))))))
                  (t
                   (let ((comb (if (eq op 'max) 'max 'min)))
                     (list 'if '(> axis_len (cast i64 0))
@@ -847,8 +845,10 @@
             (make-warp-shfl-fold comb (cdr deltas)))))
 
   ;; Builds and verifies a parallel axis reduction kernel for nt threads (32 or 128).
-  (def- make-parallel-reduce-kernel ((op sym) (dt sym) (nt i64) (kprefix str) (hdr any) (finish-stmts (list any))) -> ir/GirKernel
-    (let ((comb (if (eq op 'sum) '+ 'max)))
+  (def- make-parallel-reduce-kernel ((op sym) (dt sym) (acc-dt sym) (nt i64) (kprefix str)
+                                     (hdr any) (finish-stmts (list any))) -> ir/GirKernel
+    (let ((comb (if (eq op 'sum) '+ 'max))
+          (value (if (eq dt acc-dt) '(at in pos) `(cast ,acc-dt (at in pos)))))
       (compile-and-verify
         (list 'def-kernel (ksym (list kprefix (str op) "_" (str dt)))
               (list (list 'in (list 'slice dt 'global))
@@ -870,11 +870,11 @@
                                             '(base i64 (+ (* o_inner axis_len) i))
                                             (list 'step 'i64 (list '* (list 'cast 'i64 nt) 'inner))
                                             '(pos i64 (+ base (* tid64 inner)))
-                                            (list 'acc dt '(at in pos))
+                                            (list 'acc acc-dt value)
                                             (list 'k 'i64 (list '+ 'tid64 (list 'cast 'i64 nt))))
                                       (cons (list 'while '(< k axis_len)
                                                   '(set! pos (+ pos step))
-                                                  (list 'set! 'acc (list comb 'acc '(at in pos)))
+                                                  (list 'set! 'acc (list comb 'acc value))
                                                   (list 'set! 'k (list '+ 'k (list 'cast 'i64 nt))))
                                             finish-stmts)))))))))
 
@@ -894,7 +894,7 @@
                  (append (list '(shared-put! sdata tid acc) '(sync-threads))
                          (append (make-smem-tree-fold comb 16)
                                  (list '(if (= tid 0) (put! out idx (shared-at sdata 0)))))))))
-        (make-parallel-reduce-kernel op dt 32 "cuda_op_reduce_warp_" hdr finish-stmts))))
+        (make-parallel-reduce-kernel op dt dt 32 "cuda_op_reduce_warp_" hdr finish-stmts))))
 
   ;; Builds and verifies a 4-warp (128-thread) block-parallel axis reduction kernel for f32/f64 (axis_len >= 128).
   (def cuda-op-reduce-block-kernel ((op sym) (dt sym)) -> ir/GirKernel
@@ -916,7 +916,15 @@
                  (append (list '(shared-put! sdata tid acc) '(sync-threads))
                          (append (make-smem-tree-fold comb 64)
                                  (list '(if (= tid 0) (put! out idx (shared-at sdata 0)))))))))
-        (make-parallel-reduce-kernel op dt 128 "cuda_op_reduce_blk_" hdr finish-stmts))))
+        (make-parallel-reduce-kernel op dt dt 128 "cuda_op_reduce_blk_" hdr finish-stmts))))
+
+  ;; Reduces a large contiguous f32 sum with a fixed f64 tree and a single final narrowing.
+  (def cuda-op-reduce-wide-sum-kernel () -> ir/GirKernel
+    (make-parallel-reduce-kernel 'sum 'f32 'f64 128 "cuda_op_reduce_wide_"
+      '(:block (128 1 1) :smem ((sdata f64 128)))
+      (append '((shared-put! sdata tid acc) (sync-threads))
+              (append (make-smem-tree-fold '+ 64)
+                      '((if (= tid 0) (put! out idx (cast f32 (+ 0.0 (shared-at sdata 0))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 9. Gather kernel
