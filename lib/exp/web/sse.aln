@@ -9,6 +9,7 @@
     sse-resp-headers sse-resp-head-bytes)
 
   (import result :as res)
+  (import exp.json_scan :as scan)
 
   ;; Scan s[i..n) and return nil if any CR (13), LF (10), or NUL (0) byte appears.
   (def- no-ctl-eol-loop ((s str) (i i64) (n i64)) -> bool
@@ -19,9 +20,9 @@
           nil
           (no-ctl-eol-loop s (fx+ i 1) n)))))
 
-  ;; True iff s contains zero CR, LF, or NUL bytes and is safe for single-line SSE fields.
+  ;; A single-line SSE field must be valid UTF-8 without CR, LF or NUL.
   (def sse-field-safe-p ((s str)) -> bool
-    (no-ctl-eol-loop s 0 (len s)))
+    (and (no-ctl-eol-loop s 0 (len s)) (scan/valid-utf8-p s)))
 
   ;; Find the next CR (13) or LF (10) byte in s starting at i, returning n if none.
   (def- find-eol-loop ((s str) (i i64) (n i64)) -> i64
@@ -48,8 +49,9 @@
   ;; Encode one SSE event with optional event/id fields and CRLF-safe multi-line data framing.
   (def sse-event-bytes ((event str) (data str) (id str)) -> (res/Result str str)
     (cond
-      ((not (sse-field-safe-p event)) (res/Err "sse: event field must not contain CR, LF, or NUL"))
-      ((not (sse-field-safe-p id)) (res/Err "sse: id field must not contain CR, LF, or NUL"))
+      ((not (sse-field-safe-p event)) (res/Err "sse: event must be UTF-8 without CR, LF or NUL"))
+      ((not (sse-field-safe-p id)) (res/Err "sse: id must be UTF-8 without CR, LF or NUL"))
+      ((not (scan/valid-utf8-p data)) (res/Err "sse: data must be UTF-8"))
       (t
        (let* (((sb0 !strbuf) (strbuf-new (fx+ (len data) (fx+ (len event) (fx+ (len id) 32)))))
               ((sb1 !strbuf) (if (fx> (len event) 0)
@@ -60,10 +62,10 @@
                                sb1)))
          (res/Ok (push-data-lines data 0 (len data) sb2))))))
 
-  ;; Encode an SSE heartbeat/comment frame, rejecting CR, LF, and NUL injection.
+  ;; Encode a UTF-8 heartbeat/comment frame without embedded CR, LF or NUL.
   (def sse-comment-bytes ((comment str)) -> (res/Result str str)
     (if (not (sse-field-safe-p comment))
-      (res/Err "sse: comment must not contain CR, LF, or NUL")
+      (res/Err "sse: comment must be UTF-8 without CR, LF or NUL")
       (res/Ok (cat ": " comment "\n\n"))))
 
   ;; Encode an SSE client reconnection interval directive (retry: <ms>).

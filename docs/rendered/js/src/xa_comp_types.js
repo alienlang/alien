@@ -1620,7 +1620,11 @@ function xaStrbufUpdateP(hn, argc) {
         ? xaStrIn(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!")
         : null
     ),
-    () => (al_equal(argc, 4n) && al_equal(hn, "strbuf-push-slice!"))
+    () => (
+      al_equal(argc, (al_equal(hn, "strbuf-push-backref!") ? 3n : 4n))
+        ? xaStrIn(hn, "strbuf-push-slice!", "strbuf-push-backref!")
+        : null
+    )
   );
 }
 

@@ -144,7 +144,8 @@
                                (f32-hex-wire lr) " " (f32-hex-wire eps))
                           "hybrid-tbe-bwd-adagrad!")))))
 
-  ;; Prefetches the rows referenced by ids into the HBM cache.
+  ;; Enqueues cache fills. Join other CUDA streams' ID producers onto the
+  ;; active stream first. Warm clean fills can overlap independent dense GEMMs.
   (def hybrid-tbe-prefetch! ((sess rt/RtSession) (table i64) (ids i64)) -> (pair sym any) (!io !net !try)
     (cond
       ((not (handle-ok-p table))
@@ -160,7 +161,8 @@
         c
         (rpc-ok-empty sess (cat "HYBRID_TBE_SYNC " (str table))))))
 
-  ;; Flushes dirty cache rows of a hybrid table back to its backing store.
+  ;; Flushes dirty rows to backing; on failure the dirty flags are retained
+  ;; for retry, but bytes already copied to backing are not rolled back.
   (def hybrid-tbe-flush! ((sess rt/RtSession) (table i64)) -> (pair sym any) (!io !net !try)
     (let ((c (check-table table "hybrid-tbe-flush!")))
       (if (eq (car c) 'err)
