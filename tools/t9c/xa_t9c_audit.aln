@@ -388,13 +388,41 @@
     (xat9-pattern-items (cdr ps) (if (pairp ts) (cdr ts) nil)
       (xat9-pattern-types (car ps) (if (pairp ts) (car ts) nil) env sigs) sigs)))
 
+;; Follows union-find forwarding pointers in `mref` to return the canonical root cell id for `id`.
+(def- xat9-cell-root ((id i64) (mref (map i64 any)) (lim i64)) -> i64
+  (if (fx<= lim 0)
+    id
+    (let ((v (get-or mref id nil)))
+      (if (fixnump v) (xat9-cell-root v mref (fx- lim 1)) id))))
+
+;; Reads the `(key . val)` slot pair stored at the canonical root of inferred-map cell `id`.
+(def- xat9-cell-get ((id i64) (mref (map i64 any))) -> (pair any any)
+  (let ((v (get-or mref (xat9-cell-root id mref 256) nil)))
+    (if (pairp v) v (cons nil nil))))
+
+;; True when canonical cell root `target` appears anywhere inside `ty` under `mref`, failing safe on budget overflow.
+(def- xat9-ref-occurs-b ((target i64) (ty any) (mref (map i64 any)) (bud i64)) -> (pair bool i64)
+  (cond
+    ((fx<= bud 0) (cons t -1))
+    ((not (pairp ty)) (cons nil bud))
+    ((xat9-form-p ty '__xat9_lit_map_ref)
+     (let ((r (xat9-cell-root (cadr ty) mref 256)))
+       (if (fx= r target)
+         (cons t (fx- bud 1))
+         (let* ((cell (xat9-cell-get r mref))
+                (kr (xat9-ref-occurs-b target (car cell) mref (fx- bud 1))))
+           (if (car kr) kr (xat9-ref-occurs-b target (cdr cell) mref (cdr kr)))))))
+    (t
+     (let ((lr (xat9-ref-occurs-b target (car ty) mref (fx- bud 1))))
+       (if (car lr) lr (xat9-ref-occurs-b target (cdr ty) mref (cdr lr)))))))
+
 ;; Dereferences live `(__xat9_lit_map_ref id)` cells in `ty` against `mref` under budget `bud`, returning `(ty . bud)`.
 (def- xat9-deref-b ((ty any) (mref (map i64 any)) (bud i64)) -> (pair any i64)
   (cond
     ((or (fx= (len mref) 0) (not (pairp ty))) (cons ty bud))
     ((fx<= bud 0) (cons '__xat9_type_budget_err -1))
     ((xat9-form-p ty '__xat9_lit_map_ref)
-     (let* ((cell (get-or mref (cadr ty) (cons nil nil)))
+     (let* ((cell (xat9-cell-get (cadr ty) mref))
             (kr (xat9-deref-b (car cell) mref (fx- bud 1))))
        (if (fx<= (cdr kr) 0)
          kr
@@ -427,46 +455,411 @@
 ;; returning a snapshot `(__xat9_lit_map nk nv)` if widening/heterogeneity diverges from the cell's unified slot types.
 (def- xat9-put-lit-map-ref ((id i64) (bk any) (bv any) (st (vec any))) -> (pair any (vec any))
   (let* ((mref (at st 0))
-         (cell (get-or mref id (cons nil nil)))
+         (rid (xat9-cell-root id mref 256))
+         (cell (xat9-cell-get rid mref))
          (ok (car cell))
          (ov (cdr cell))
+         (dok (xat9-deref ok mref))
+         (dov (xat9-deref ov mref))
          (dk (xat9-deref bk mref))
          (dv (xat9-deref bv mref))
-         (nk (xat9-lit-map-join ok dk nil))
-         (nv (xat9-lit-map-join ov dv nil)))
+         (nk (xat9-lit-map-join dok dk nil))
+         (nv (xat9-lit-map-join dov dv nil)))
     (cond
       ((xat9-budget-err-p nk) (cons nk st))
       ((xat9-budget-err-p nv) (cons nv st))
       (t
-       (let* ((rk (if (null ok) nk ok))
-              (rv (if (null ov) nv ov))
-              (nmref (if (and (equal rk ok) (equal rv ov)) mref (put mref id (cons rk rv))))
-              (nst (vec nmref (at st 1))))
-         (if (and (equal nk rk) (equal nv rv))
-           (cons (list '__xat9_lit_map_ref id) nst)
+       (let* ((rk (if (null ok)
+                    (if (and (not (null bk)) (not (car (xat9-ref-occurs-b rid bk mref 128)))) bk nk)
+                    ok))
+              (rv (if (null ov)
+                    (if (and (not (null bv)) (not (car (xat9-ref-occurs-b rid bv mref 128)))) bv nv)
+                    ov))
+              (nmref (if (and (equal rk ok) (equal rv ov)) mref (put mref rid (cons rk rv))))
+              (nst (vec nmref (at st 1)))
+              (drk (if (null ok) nk dok))
+              (drv (if (null ov) nv dov)))
+         (if (and (equal nk drk) (equal nv drv))
+           (cons (list '__xat9_lit_map_ref rid) nst)
            (cons (xat9-cap-ty (list '__xat9_lit_map nk nv)) nst)))))))
 
-;; Fills open (`nil`) slots of a live inferred-map cell when it flows into a declared `(map K V)` slot.
+;; Combines one key or value slot of two inferred-map cells when they can unify, returning `(ok . merged-slot)`.
+(def- xat9-merge-slot ((a any) (b any) (da any) (db any)) -> (pair bool any)
+  (cond
+    ((or (xat9-budget-err-p da) (xat9-budget-err-p db)) (cons nil '__xat9_type_budget_err))
+    ((null a) (cons t b))
+    ((null b) (cons t a))
+    ((equal da db) (cons t a))
+    ((eq da 'any) (cons t b))
+    ((eq db 'any) (cons t a))
+    ((xat9-compatible-p da db) (cons t a))
+    ((xat9-compatible-p db da) (cons t b))
+    (t (cons nil nil))))
+
+;; Merges two live inferred-map cells by union-find forwarding when their slots unify, else returns their snapshot join.
+(def- xat9-merge-cells ((id1 i64) (id2 i64) (st (vec any))) -> (pair any (vec any))
+  (let* ((mref (at st 0))
+         (r1 (xat9-cell-root id1 mref 256))
+         (r2 (xat9-cell-root id2 mref 256)))
+    (if (fx= r1 r2)
+      (cons (list '__xat9_lit_map_ref r1) st)
+      (let* ((c1 (xat9-cell-get r1 mref))
+             (c2 (xat9-cell-get r2 mref))
+             (dk1 (xat9-deref (car c1) mref))
+             (dv1 (xat9-deref (cdr c1) mref))
+             (dk2 (xat9-deref (car c2) mref))
+             (dv2 (xat9-deref (cdr c2) mref))
+             (mk (xat9-merge-slot (car c1) (car c2) dk1 dk2))
+             (mv (xat9-merge-slot (cdr c1) (cdr c2) dv1 dv2)))
+        (cond
+          ((or (xat9-budget-err-p (cdr mk)) (xat9-budget-err-p (cdr mv)))
+           (cons '__xat9_type_budget_err st))
+          ((and (car mk) (car mv))
+           (let* ((lo (if (fx< r1 r2) r1 r2))
+                  (hi (if (fx< r1 r2) r2 r1))
+                  (rk0 (cdr mk))
+                  (rv0 (cdr mv))
+                  (fk (if (or (car (xat9-ref-occurs-b lo rk0 mref 128))
+                              (car (xat9-ref-occurs-b hi rk0 mref 128)))
+                        (xat9-deref rk0 mref) rk0))
+                  (fv (if (or (car (xat9-ref-occurs-b lo rv0 mref 128))
+                              (car (xat9-ref-occurs-b hi rv0 mref 128)))
+                        (xat9-deref rv0 mref) rv0))
+                  (nmref (put (put mref lo (cons fk fv)) hi lo)))
+             (cons (list '__xat9_lit_map_ref lo) (vec nmref (at st 1)))))
+          (t
+           (cons (xat9-join-mode (list '__xat9_lit_map dk1 dv1) (list '__xat9_lit_map dk2 dv2) nil) st)))))))
+
+;; Fills open (`nil`) slots of one live inferred-map cell `id` from expected key/value types `ek`/`ev`, recursing on nested refs.
+(def- xat9-fill-map-cell ((id i64) (ek any) (ev any) (st (vec any)) (bud i64)) -> (vec any)
+  (let* ((mref (at st 0))
+         (rid (xat9-cell-root id mref 256))
+         (cell (xat9-cell-get rid mref))
+         (ok (car cell))
+         (ov (cdr cell))
+         (safe-ek (if (and (not (null ek)) (not (xat9-budget-err-p ek))
+                           (not (car (xat9-ref-occurs-b rid ek mref 128)))) ek nil))
+         (safe-ev (if (and (not (null ev)) (not (xat9-budget-err-p ev))
+                           (not (car (xat9-ref-occurs-b rid ev mref 128)))) ev nil))
+         (nk (if (and (null ok) safe-ek) safe-ek ok))
+         (nv (if (and (null ov) safe-ev) safe-ev ov))
+         (st1 (if (and (equal nk ok) (equal nv ov)) st (vec (put mref rid (cons nk nv)) (at st 1))))
+         (st2 (if (and ok ek) (xat9-refine-map-slot-b ok ek st1 (fx- bud 1)) st1)))
+    (if (and ov ev) (xat9-refine-map-slot-b ov ev st2 (fx- bud 1)) st2)))
+
+;; Refines parallel component lists pairwise under budget `bud` to link nested inferred-map cells.
+(def- xat9-refine-map-list-b ((as any) (bs any) (st (vec any)) (bud i64)) -> (vec any)
+  (if (or (fx<= bud 0) (not (and (pairp as) (pairp bs))))
+    st
+    (xat9-refine-map-list-b (cdr as) (cdr bs) (xat9-refine-map-slot-b (car as) (car bs) st (fx- bud 1)) (fx- bud 1))))
+
+;; Structurally refines or merges any live inferred-map cells inside `ty` and `exp` under budget `bud`.
+(def- xat9-refine-map-slot-b ((ty any) (exp any) (st (vec any)) (bud i64)) -> (vec any)
+  (if (or (fx<= bud 0) (fx= (len (at st 0)) 0) (null ty) (null exp) (eq ty 'any) (eq exp 'any))
+    st
+    (let ((uty (or (xat9-unwrap-nullable ty) ty))
+          (uexp (or (xat9-unwrap-nullable exp) exp)))
+      (cond
+        ((and (xat9-form-p uty '__xat9_lit_map_ref) (xat9-form-p uexp '__xat9_lit_map_ref))
+         (cdr (xat9-merge-cells (cadr uty) (cadr uexp) st)))
+        ((and (xat9-form-p uty '__xat9_lit_map_ref)
+              (or (xat9-form-p uexp 'map) (xat9-form-p uexp '__xat9_lit_map)))
+         (xat9-fill-map-cell (cadr uty) (xat9-map-elem uexp 1) (xat9-map-elem uexp 2) st bud))
+        ((and (xat9-form-p uexp '__xat9_lit_map_ref)
+              (or (xat9-form-p uty 'map) (xat9-form-p uty '__xat9_lit_map)))
+         (xat9-fill-map-cell (cadr uexp) (xat9-map-elem uty 1) (xat9-map-elem uty 2) st bud))
+        ((and (xat9-form-p uty '__xat9_het_vec) (xat9-form-p uexp 'tuple))
+         (xat9-refine-map-list-b (cdr uty) (cdr uexp) st (fx- bud 1)))
+        ((and (xat9-form-p uty 'pair) (xat9-form-p uexp 'list) (pairp (cdr uty)) (pairp (cdr uexp)))
+         (xat9-refine-map-slot-b (cadr uty) (cadr uexp) st (fx- bud 1)))
+        ((and (or (xat9-form-p uty 'fn) (xat9-form-p uty 'function))
+              (or (xat9-form-p uexp 'fn) (xat9-form-p uexp 'function))
+              (pairp (cdr uty)) (pairp (cddr uty)) (pairp (cdr uexp)) (pairp (cddr uexp)))
+         (let ((st1 (xat9-refine-map-list-b (cadr uty) (cadr uexp) st (fx- bud 1))))
+           (xat9-refine-map-slot-b (nth 2 uty) (nth 2 uexp) st1 (fx- bud 1))))
+        ((and (pairp uty) (pairp uexp) (equal (car uty) (car uexp)))
+         (xat9-refine-map-list-b (cdr uty) (cdr uexp) st (fx- bud 1)))
+        (t st)))))
+
+;; Fills open (`nil`) slots of any live inferred-map cells when `ty` flows into expected slot `exp`.
 (def- xat9-refine-map-slot ((ty any) (exp any) (st (vec any))) -> (vec any)
-  (let ((uexp (or (xat9-unwrap-nullable exp) exp)))
-    (if (not (and (xat9-form-p ty '__xat9_lit_map_ref) (xat9-form-p uexp 'map)))
-      st
-      (let* ((id (cadr ty))
-             (mref (at st 0))
-             (cell (get-or mref id (cons nil nil)))
-             (ok (car cell))
-             (ov (cdr cell))
-             (ek (xat9-element uexp 'map 1))
-             (ev (xat9-element uexp 'map 2))
-             (nk (if (and (null ok) (not (null ek)) (not (xat9-budget-err-p ek))) ek ok))
-             (nv (if (and (null ov) (not (null ev)) (not (xat9-budget-err-p ev))) ev ov)))
-        (if (and (equal nk ok) (equal nv ov)) st (vec (put mref id (cons nk nv)) (at st 1)))))))
+  (if (fx= (len (at st 0)) 0) st (xat9-refine-map-slot-b ty exp st 256)))
 
 ;; Refines any live inferred-map arguments against instantiated callee parameter slots `sps`.
 (def- xat9-refine-map-args ((ts any) (sps any) (st (vec any))) -> (vec any)
-  (if (not (and (pairp ts) (pairp sps)))
+  (if (or (fx= (len (at st 0)) 0) (not (and (pairp ts) (pairp sps))))
     st
     (xat9-refine-map-args (cdr ts) (cdr sps) (xat9-refine-map-slot (car ts) (car sps) st))))
+
+;; Refines live inferred-map components of a `bind`/`mv-let` producer against typed binder annotations.
+(def- xat9-refine-bind ((ps any) (ts any) (sigs (map sym any)) (vars (map sym bool))
+                        (st (vec any))) -> (vec any)
+  (if (or (fx= (len (at st 0)) 0) (not (and (pairp ps) (pairp ts))))
+    st
+    (let ((decl (xat9-expand (xat9-ann (car ps)) sigs vars)))
+      (xat9-refine-bind (cdr ps) (cdr ts) sigs vars
+        (if (and decl (not (eq decl 'any)) (not (xat9-budget-err-p decl)))
+          (xat9-refine-map-slot (car ts) decl st)
+          st)))))
+
+;; Joins two same-head compound argument lists pairwise while preserving live inferred-map cells.
+(def- xat9-join-st-list ((as any) (bs any) (st (vec any)) (bud i64) (acc (list any))) -> (pair any (vec any))
+  (cond
+    ((fx<= bud 0) (cons '__xat9_type_budget_err st))
+    ((not (and (pairp as) (pairp bs))) (cons (reverse acc) st))
+    (t
+     (let ((jr (xat9-join-st-b (car as) (car bs) nil st (fx- bud 1))))
+       (if (xat9-budget-err-p (car jr))
+         jr
+         (xat9-join-st-list (cdr as) (cdr bs) (cdr jr) (fx- bud 1) (cons (car jr) acc)))))))
+
+;; Stateful branch join preserving live inferred-map cells and merging/refining cells when branches unify.
+(def- xat9-join-st-b ((a any) (b any) (strict bool) (st (vec any)) (bud i64)) -> (pair any (vec any))
+  (cond
+    ((fx<= bud 0) (cons '__xat9_type_budget_err st))
+    ((xat9-budget-err-p a) (cons a st))
+    ((xat9-budget-err-p b) (cons b st))
+    ((eq a '__xat9_err) (cons b st))
+    ((eq b '__xat9_err) (cons a st))
+    ((equal a b) (cons a st))
+    ((fx= (len (at st 0)) 0) (cons (xat9-join-mode a b strict) st))
+    ((eq a '__xat9_nil) (cons (xat9-join-nil b strict) st))
+    ((eq b '__xat9_nil) (cons (xat9-join-nil a strict) st))
+    ((and (xat9-form-p a '?) (xat9-form-p b '?))
+     (let ((jr (xat9-join-st-b (xat9-unwrap-nullable a) (xat9-unwrap-nullable b) nil st (fx- bud 1))))
+       (cons (xat9-mk-opt (car jr)) (cdr jr))))
+    ((xat9-form-p a '?)
+     (let ((jr (xat9-join-st-b (xat9-unwrap-nullable a) b nil st (fx- bud 1))))
+       (cons (xat9-mk-opt (car jr)) (cdr jr))))
+    ((xat9-form-p b '?)
+     (let ((jr (xat9-join-st-b a (xat9-unwrap-nullable b) nil st (fx- bud 1))))
+       (cons (xat9-mk-opt (car jr)) (cdr jr))))
+    ((and (xat9-form-p a '__xat9_lit_map_ref) (xat9-form-p b '__xat9_lit_map_ref))
+     (xat9-merge-cells (cadr a) (cadr b) st))
+    ((and (xat9-form-p a '__xat9_lit_map_ref) (xat9-form-p b 'map))
+     (let ((mref (at st 0)))
+       (if (xat9-compatible-p (xat9-deref b mref) (xat9-deref a mref))
+         (cons b (xat9-refine-map-slot a b st))
+         (cons (xat9-join-mode (xat9-deref a mref) (xat9-deref b mref) strict) st))))
+    ((and (xat9-form-p b '__xat9_lit_map_ref) (xat9-form-p a 'map))
+     (let ((mref (at st 0)))
+       (if (xat9-compatible-p (xat9-deref a mref) (xat9-deref b mref))
+         (cons a (xat9-refine-map-slot b a st))
+         (cons (xat9-join-mode (xat9-deref a mref) (xat9-deref b mref) strict) st))))
+    ((and (pairp a) (pairp b) (member (car a) '(list vec pvec)) (eq (car a) (car b)))
+     (let ((jr (xat9-join-st-b (cadr a) (cadr b) nil st (fx- bud 1))))
+       (cons (if (xat9-budget-err-p (car jr)) (car jr) (xat9-cap-ty (list (car a) (car jr)))) (cdr jr))))
+    ((and (xat9-user-compound-p a) (xat9-user-compound-p b) (eq (car a) (car b))
+          (fx= (xat9-list-len (cdr a) 0) (xat9-list-len (cdr b) 0)))
+     (let* ((mref (at st 0))
+            (da (xat9-deref a mref))
+            (db (xat9-deref b mref)))
+       (if (or (xat9-compatible-p da db) (xat9-compatible-p db da))
+         (let ((jr (xat9-join-st-list (cdr a) (cdr b) st (fx- bud 1) nil)))
+           (cons (if (xat9-budget-err-p (car jr)) (car jr) (xat9-cap-ty (cons (car a) (car jr)))) (cdr jr)))
+         (cons (xat9-join-mode da db strict) st))))
+    (t
+     (let ((mref (at st 0)))
+       (cons (xat9-join-mode (xat9-deref a mref) (xat9-deref b mref) strict) st)))))
+
+;; Stateful branch join entry point bounded to 256 recursive steps.
+(def- xat9-join-st ((a any) (b any) (strict bool) (st (vec any))) -> (pair any (vec any))
+  (xat9-join-st-b a b strict st 256))
+
+;; Unifies callee parameters `p` against live actuals `a` using `mref`, keeping live map refs intact on type variables.
+(def- xat9-unify-m ((p any) (a any) (vs (map sym bool)) (sol (map sym any)) (mref (map i64 any))) -> (map sym any)
+  (cond
+    ((fx= (len mref) 0) (xat9-unify p a vs sol))
+    ((or (null a) (eq a '__xat9_err)) sol)
+    ((and p (symbolp p) (has vs p)) (if (has sol p) sol (put sol p a)))
+    ((and (xat9-form-p p '?) (not (xat9-form-p a '?)) (not (eq a '__xat9_nil)))
+     (xat9-unify-m (cadr p) a vs sol mref))
+    ((and (xat9-form-p p 'list) (xat9-form-p a 'pair) (pairp (cdr p)) (pairp (cdr a)))
+     (xat9-unify-m (cadr p) (cadr a) vs sol mref))
+    ((and (or (xat9-form-p p 'fn) (xat9-form-p p 'function))
+          (or (xat9-form-p a 'fn) (xat9-form-p a 'function))
+          (pairp (cdr p)) (pairp (cddr p)) (pairp (cdr a)) (pairp (cddr a)))
+     (xat9-unify-m (nth 2 p) (nth 2 a) vs (xat9-unify-list-m (cadr p) (cadr a) vs sol mref) mref))
+    ((and (xat9-form-p p 'map) (pairp (cdr p)) (pairp (cddr p)) (xat9-form-p a '__xat9_lit_map_ref))
+     (let* ((cell (xat9-cell-get (cadr a) mref))
+            (ck (if (xat9-form-p (car cell) '__xat9_het_val) 'any (car cell)))
+            (cv (if (xat9-form-p (cdr cell) '__xat9_het_val) 'any (cdr cell))))
+       (xat9-unify-m (nth 2 p) cv vs (xat9-unify-m (cadr p) ck vs sol mref) mref)))
+    ((and (xat9-form-p p 'map) (pairp (cdr p)) (pairp (cddr p)) (xat9-form-p a '__xat9_lit_map))
+     (xat9-unify-m (nth 2 p) (xat9-map-elem a 2) vs (xat9-unify-m (cadr p) (xat9-map-elem a 1) vs sol mref) mref))
+    ((and (pairp p) (pairp a) (equal (car p) (car a)))
+     (xat9-unify-list-m (cdr p) (cdr a) vs sol mref))
+    (t sol)))
+
+;; Walks callee parameters and live argument types in lockstep under `xat9-unify-m`.
+(def- xat9-unify-list-m ((ps any) (args any) (vs (map sym bool)) (sol (map sym any))
+                         (mref (map i64 any))) -> (map sym any)
+  (if (not (and (pairp ps) (pairp args)))
+    sol
+    (xat9-unify-list-m (cdr ps) (cdr args) vs (xat9-unify-m (car ps) (car args) vs sol mref) mref)))
+
+;; Stateful element join for literal containers, merging compatible live map cells and preserving live refs.
+(def- xat9-elem-join-st ((a any) (b any) (st (vec any))) -> (pair any (vec any))
+  (cond
+    ((equal a b) (cons a st))
+    ((eq a '__xat9_nil) (cons (xat9-mk-opt b) st))
+    ((eq b '__xat9_nil) (cons (xat9-mk-opt a) st))
+    ((and (xat9-form-p a '__xat9_lit_map_ref) (xat9-form-p b '__xat9_lit_map_ref))
+     (let ((mr (xat9-merge-cells (cadr a) (cadr b) st)))
+       (if (xat9-form-p (car mr) '__xat9_lit_map_ref) mr (cons '__xat9_het st))))
+    ((and (xat9-form-p a '__xat9_lit_map_ref) (xat9-form-p b 'map))
+     (let ((mref (at st 0)))
+       (if (xat9-compatible-p (xat9-deref b mref) (xat9-deref a mref))
+         (cons b (xat9-refine-map-slot a b st))
+         (cons '__xat9_het st))))
+    ((and (xat9-form-p b '__xat9_lit_map_ref) (xat9-form-p a 'map))
+     (let ((mref (at st 0)))
+       (if (xat9-compatible-p (xat9-deref a mref) (xat9-deref b mref))
+         (cons a (xat9-refine-map-slot b a st))
+         (cons '__xat9_het st))))
+    (t
+     (let ((mref (at st 0)))
+       (cons (xat9-elem-join (xat9-deref a mref) (xat9-deref b mref)) st)))))
+
+;; Builds a literal `vec`/`list`/`pvec` container type from live element types `ts` while merging compatible map cells.
+(def- xat9-literal-from-ts-st ((h sym) (ts any) (acc any) (has-any bool) (has-unk bool) (het bool)
+                               (rev-es (list any)) (vars (map sym bool)) (st (vec any))) -> (pair any (vec any))
+  (cond
+    ((not (pairp ts))
+     (let ((es (reverse rev-es)))
+       (cons
+         (if (null es)
+           (if (eq h 'list) '__xat9_nil (list h nil))
+           (xat9-cap-ty
+             (cond
+               ((and het (eq h 'list)) (cons '__xat9_het_list es))
+               ((and het (eq h 'vec)) (cons '__xat9_het_vec es))
+               (het (list h 'any))
+               (has-unk (if (xat9-has-var-p (xat9-deref-list es (at st 0) nil) vars) nil (list h nil)))
+               (has-any (list h 'any))
+               ((eq acc '__xat9_err) (list h nil))
+               (t (list h acc)))))
+         st)))
+    (t
+     (let ((et (car ts)))
+       (cond
+         ((xat9-budget-err-p et) (cons et st))
+         (het (xat9-literal-from-ts-st h (cdr ts) acc has-any has-unk t (cons et rev-es) vars st))
+         ((eq et '__xat9_err) (xat9-literal-from-ts-st h (cdr ts) acc has-any has-unk nil (cons et rev-es) vars st))
+         ((null et) (xat9-literal-from-ts-st h (cdr ts) acc has-any t nil (cons et rev-es) vars st))
+         ((eq et 'any) (xat9-literal-from-ts-st h (cdr ts) acc t has-unk nil (cons et rev-es) vars st))
+         ((eq acc '__xat9_err) (xat9-literal-from-ts-st h (cdr ts) et has-any has-unk nil (cons et rev-es) vars st))
+         (t
+          (let ((jr (xat9-elem-join-st acc et st)))
+            (cond
+              ((xat9-budget-err-p (car jr)) jr)
+              ((eq (car jr) '__xat9_het)
+               (xat9-literal-from-ts-st h (cdr ts) acc has-any has-unk t (cons et rev-es) vars (cdr jr)))
+              (t (xat9-literal-from-ts-st h (cdr ts) (car jr) has-any has-unk nil (cons et rev-es) vars (cdr jr)))))))))))
+
+;; Returns the single non-nil list element from an `append` argument list when all other operands are nil, else nil.
+(def- xat9-append-single-list ((ts any) (found any)) -> any
+  (cond
+    ((not (pairp ts)) found)
+    ((eq (car ts) '__xat9_nil) (xat9-append-single-list (cdr ts) found))
+    ((and (null found) (xat9-form-p (car ts) 'list)) (xat9-append-single-list (cdr ts) (car ts)))
+    (t nil)))
+
+;; Refines live inferred-map arguments for container mutators (`put`, `vec-set`, `pvec-set`, `pvec-push`) and synthesizes their live return type.
+(def- xat9-container-upd-st ((h sym) (args any) (ts any) (dts any) (st (vec any))) -> (pair any (vec any))
+  (let* ((a (if (pairp ts) (car ts) nil))
+         (b (if (and (pairp ts) (pairp (cdr ts))) (cadr ts) nil))
+         (c (if (and (pairp ts) (pairp (cdr ts)) (pairp (cddr ts))) (nth 2 ts) nil))
+         (idx (if (and (pairp args) (pairp (cdr args))) (cadr args) nil)))
+    (cond
+      ((and (or (eq h 'put) (eq h 'map-put)) (xat9-form-p a 'map))
+       (->> st
+         (xat9-refine-map-slot b (xat9-element a 'map 1))
+         (xat9-refine-map-slot c (xat9-element a 'map 2))
+         (cons a)))
+      ((and (or (eq h 'put) (eq h 'vec-set)) (xat9-form-p a 'vec))
+       (cons a (xat9-refine-map-slot c (xat9-element a 'vec 1) st)))
+      ((and (or (eq h 'put) (eq h 'vec-set)) (xat9-form-p a 'tuple))
+       (let* ((es (cdr a))
+              (n (xat9-list-len es 0))
+              (ridx (if (fixnump idx) (if (fx< idx 0) (fx+ n idx) idx) -1))
+              (st1 (if (and (fx>= ridx 0) (fx< ridx n)) (xat9-refine-map-slot c (nth ridx es) st) st)))
+         (cons (if (and (fixnump idx) (fx>= ridx 0) (fx< ridx n)) a (xat9-tuple-set-type (car dts) idx (nth 2 dts) nil)) st1)))
+      ((and (or (eq h 'pvec-set) (eq h 'pvec-push)) (xat9-form-p a 'pvec))
+       (let ((el (xat9-element a 'pvec 1))
+             (val (if (eq h 'pvec-push) b c)))
+         (if (null el)
+           (cons (xat9-cap-ty (list 'pvec val)) st)
+           (cons a (xat9-refine-map-slot val el st)))))
+      (t (cons (xat9-container-from-ts h args dts nil) st)))))
+
+;; Synthesizes a builtin's result type while preserving live inferred-map cells and merging/refining cells in `st`.
+(def- xat9-builtin-from-ts-st ((h sym) (args any) (ts any) (dts any) (vars (map sym bool))
+                               (st (vec any))) -> (pair any (vec any))
+  (if (fx= (len (at st 0)) 0)
+    (cons (xat9-builtin-from-ts h args dts vars nil) st)
+    (let ((fixed (xat9-fixed-builtin-type h (str h))))
+      (cond
+        (fixed (cons fixed st))
+        ((or (eq h 'list) (eq h 'vec) (eq h 'pvec))
+         (xat9-literal-from-ts-st h ts '__xat9_err nil nil nil nil vars st))
+        ((eq h 'pvec-empty) (cons '(pvec nil) st))
+        ((or (eq h 'map) (eq h 'make-map)) (xat9-alloc-lit-map st))
+        ((member h '(del map-del car cdr cadr cddr reverse at elt vec-ref pvec-ref force nth))
+         (cons (xat9-container-from-ts h args ts nil) st))
+        ((eq h 'map-keys)
+         (cons (xat9-builtin-from-ts h args (if (xat9-form-p (car ts) '__xat9_lit_map_ref) dts ts) vars nil) st))
+        ((eq h 'cons)
+         (let* ((a (if (pairp ts) (car ts) nil))
+                (b (if (and (pairp ts) (pairp (cdr ts))) (cadr ts) nil))
+                (mref (at st 0)))
+           (cond
+             ((eq b '__xat9_nil) (cons (xat9-cap-ty (list 'pair a '__xat9_nil)) st))
+             ((and (xat9-form-p b 'list) (xat9-compatible-p (xat9-deref (cadr b) mref) (xat9-deref a mref)))
+              (cons b (xat9-refine-map-slot a (cadr b) st)))
+             (t (cons (xat9-cap-ty (list 'pair a b)) st)))))
+        ((eq h 'map-merge)
+         (let ((a (if (pairp ts) (car ts) nil))
+               (b (if (and (pairp ts) (pairp (cdr ts))) (cadr ts) nil)))
+           (cond
+             ((and (xat9-form-p a '__xat9_lit_map_ref) (xat9-form-p b '__xat9_lit_map_ref))
+              (xat9-merge-cells (cadr a) (cadr b) st))
+             ((and (xat9-form-p a '__xat9_lit_map_ref) (xat9-form-p b 'map))
+              (cons b (xat9-refine-map-slot a b st)))
+             ((and (xat9-form-p b '__xat9_lit_map_ref) (xat9-form-p a 'map))
+              (cons a (xat9-refine-map-slot b a st)))
+             (t (cons (xat9-map-merge-type (car dts) (cadr dts) nil) st)))))
+        ((or (eq h 'vec-get-or) (eq h 'pvec-get-or) (eq h 'list-head-or))
+         (let* ((a (if (pairp ts) (car ts) nil))
+                (dty
+                  (cond
+                    ((eq h 'list-head-or) (if (pairp (cdr ts)) (cadr ts) nil))
+                    ((and (pairp (cdr ts)) (pairp (cddr ts))) (nth 2 ts))
+                    (t nil)))
+                (el (cond
+                      ((and (eq h 'vec-get-or) (xat9-form-p a 'tuple))
+                       (xat9-tuple-getor a (if (pairp (cdr args)) (cadr args) nil) dty nil))
+                      ((eq h 'list-head-or) (or (xat9-element a 'list 1) (xat9-element a 'pair 1)))
+                      (t (or (xat9-element a 'vec 1) (xat9-element a 'pvec 1)))))
+                (st1 (if (and el (not (eq el 'any)) (not (eq dty '__xat9_nil)))
+                       (xat9-refine-map-slot dty el st) st)))
+           (cons (if (and (eq h 'vec-get-or) (xat9-form-p a 'tuple)) el (xat9-getor-type el dty nil)) st1)))
+        ((or (eq h 'get-or) (eq h 'map-get-or))
+         (let* ((a (if (pairp ts) (car ts) nil))
+                (dty (if (and (pairp (cdr ts)) (pairp (cddr ts))) (nth 2 ts) nil))
+                (v (if (xat9-form-p a '__xat9_lit_map_ref)
+                     (let ((cv (cdr (xat9-cell-get (cadr a) (at st 0)))))
+                       (if (xat9-form-p cv '__xat9_het_val) 'any cv))
+                     (xat9-map-elem a 2)))
+                (st1 (if (and v (not (eq v 'any)) (not (eq dty '__xat9_nil)))
+                       (xat9-refine-map-slot dty v st) st)))
+           (cons (xat9-getor-type v dty nil) st1)))
+        ((or (eq h 'put) (eq h 'map-put) (eq h 'vec-set) (eq h 'pvec-set) (eq h 'pvec-push))
+         (xat9-container-upd-st h args ts dts st))
+        ((eq h 'append)
+         (let ((sl (xat9-append-single-list ts nil)))
+           (cons (if sl sl (xat9-builtin-from-ts h args dts vars nil)) st)))
+        (t (cons (xat9-builtin-from-ts h args dts vars nil) st))))))
 
 ;; Checks each bind annotation against the corresponding known producer component.
 (def- xat9-check-bind ((ps any) (ts any) (mref (map i64 any)) (ctx (vec any))) -> (? str)
@@ -810,15 +1203,14 @@
            (let ((r2 (xat9-check (nth 2 args) expected pos (xat9-narrow c nil env sigs) ctx (at r1 2) (at r1 3))))
              (if (at r2 0)
                r2
-               (let ((mref (at (at r2 2) 0)))
-                 (vec nil (xat9-join-mode (xat9-deref (at r1 1) mref) (xat9-deref (at r2 1) mref) nil)
-                   (at r2 2) (at r2 3))))))
+               (let ((jr (xat9-join-st (at r1 1) (at r2 1) nil (at r2 2))))
+                 (vec nil (car jr) (cdr jr) (at r2 3))))))
           (t
            (let ((merr (if expected (xat9-mismatch expected '__xat9_nil pos ctx) nil)))
              (if merr
                (vec merr nil (at r1 2) (at r1 3))
-               (vec nil (xat9-join-mode (xat9-deref (at r1 1) (at (at r1 2) 0)) '__xat9_nil t)
-                 (at r1 2) (at r1 3))))))))))
+               (let ((jr (xat9-join-st (at r1 1) '__xat9_nil t (at r1 2))))
+                 (vec nil (car jr) (cdr jr) (at r1 3)))))))))))
 
 ;; Single-pass checker for `cond` clauses, threading flow narrowing, joined type `acc`, `st`, and budget `bud`.
 (def- xat9-check-cond ((cls any) (expected any) (pos str) (exh bool) (acc any) (env (map sym any))
@@ -843,22 +1235,23 @@
                tr
                (let ((ar (if (pairp (cdr c))
                            (xat9-check-body (cdr c) expected pos tenv ctx (at tr 2) (at tr 3))
-                           (let* ((dt (xat9-deref (at tr 1) (at (at tr 2) 0)))
-                                  (vt (if isdef 'bool (or (xat9-unwrap-nullable dt) dt)))
-                                  (merr (if expected (xat9-mismatch expected vt pos ctx) nil)))
+                           (let* ((raw-t (at tr 1))
+                                  (vt (if isdef 'bool (or (xat9-unwrap-nullable raw-t) raw-t)))
+                                  (dvt (xat9-deref vt (at (at tr 2) 0)))
+                                  (merr (if expected (xat9-mismatch expected dvt pos ctx) nil)))
                              (cond
                                (merr (vec merr vt (at tr 2) (at tr 3)))
                                ((and expected (xat9-fn-type-p (or (xat9-unwrap-nullable expected) expected))
                                      (xat9-tail-lambda-p test))
                                 (xat9-check test (xat9-mk-opt expected) pos env ctx (at tr 2) (at tr 3)))
-                               (t (vec nil vt (at tr 2) (at tr 3))))))))
+                               (t (vec nil vt (if expected (xat9-refine-map-slot vt expected (at tr 2)) (at tr 2))
+                                    (at tr 3))))))))
                  (if (at ar 0)
                    ar
-                   (let* ((aty (xat9-deref (at ar 1) (at (at ar 2) 0)))
-                          (nacc (if (eq acc '__xat9_err) aty (xat9-join acc aty))))
+                   (let ((jr (xat9-join-st acc (at ar 1) nil (at ar 2))))
                      (if isdef
-                       (vec nil nacc (at ar 2) (at ar 3))
-                       (xat9-check-cond (cdr cls) expected pos nexh nacc eenv ctx (at ar 2) (at ar 3))))))))))))))
+                       (vec nil (car jr) (cdr jr) (at ar 3))
+                       (xat9-check-cond (cdr cls) expected pos nexh (car jr) eenv ctx (cdr jr) (at ar 3))))))))))))))
 
 ;; Single-pass checker for `case` arms, joining arm types and checking implicit nil fallthrough when non-exhaustive.
 (def- xat9-check-case ((cls any) (expected any) (pos str) (has-def bool) (acc any) (env (map sym any))
@@ -878,9 +1271,8 @@
                       (vec (if expected (xat9-mismatch expected '__xat9_nil pos ctx) nil) '__xat9_nil st bud))))
            (if (at cr 0)
              cr
-             (let* ((aty (xat9-deref (at cr 1) (at (at cr 2) 0)))
-                    (nacc (if (eq acc '__xat9_err) aty (xat9-join acc aty))))
-               (xat9-check-case (cdr cls) expected pos nd nacc env ctx (at cr 2) (at cr 3))))))))))
+             (let ((jr (xat9-join-st acc (at cr 1) nil (at cr 2))))
+               (xat9-check-case (cdr cls) expected pos nd (car jr) env ctx (cdr jr) (at cr 3))))))))))
 
 ;; Single-pass checker for `match` clauses with pattern typing and optional `:when` guards.
 (def- xat9-check-match ((cls any) (sty any) (expected any) (pos str) (acc any) (env (map sym any))
@@ -903,9 +1295,8 @@
                   (vec nil '__xat9_err st bud))))
        (if (at cr 0)
          cr
-         (let* ((aty (xat9-deref (at cr 1) (at (at cr 2) 0)))
-                (nacc (if (eq acc '__xat9_err) aty (xat9-join acc aty))))
-           (xat9-check-match (cdr cls) sty expected pos nacc env ctx (at cr 2) (at cr 3))))))))
+         (let ((jr (xat9-join-st acc (at cr 1) nil (at cr 2))))
+           (xat9-check-match (cdr cls) sty expected pos (car jr) env ctx (cdr jr) (at cr 3))))))))
 
 ;; Single-pass checker for `(and ...)` threading truthy flow narrowing and computing optional result types.
 (def- xat9-check-and ((args any) (expected any) (pos str) (multi bool) (env (map sym any))
@@ -919,7 +1310,7 @@
        (let ((r (xat9-check (car args) nil "and operand" env ctx st bud)))
          (if (at r 0)
            r
-           (let* ((tn (xat9-deref (at r 1) (at (at r 2) 0)))
+           (let* ((tn (at r 1))
                   (res (cond
                          ((or (eq tn 'bool) (eq tn '__xat9_nil)) 'bool)
                          ((and multi tn (not (eq tn 'any)) (not (eq tn '__xat9_err))) (xat9-mk-opt tn))
@@ -944,21 +1335,20 @@
        (let ((r (xat9-check (car args) nil "or operand" env ctx st bud)))
          (if (at r 0)
            r
-           (let* ((tn (xat9-deref (at r 1) (at (at r 2) 0)))
-                  (res (if (eq acc '__xat9_err) tn (xat9-join-mode acc tn t))))
-             (xat9-finish res expected pos ctx (at r 2) (at r 3)))))))
+           (let ((jr (xat9-join-st acc (at r 1) t (at r 2))))
+             (xat9-finish (car jr) expected pos ctx (cdr jr) (at r 3)))))))
     (t
      (let* ((e0 (car args))
             (eexp (if (and push-fn (not (null e0))) (xat9-mk-opt expected) nil))
             (r (xat9-check e0 eexp pos env ctx st bud)))
        (if (at r 0)
          r
-         (let* ((t0 (xat9-deref (at r 1) (at (at r 2) 0)))
-                (nacc (if (eq t0 '__xat9_nil) acc
-                        (let ((u (or (xat9-unwrap-nullable t0) t0)))
-                          (if (eq acc '__xat9_err) u (xat9-join acc u))))))
-           (xat9-check-or (cdr args) expected pos push-fn nacc (xat9-narrow e0 nil env (at ctx 0))
-             ctx (at r 2) (at r 3))))))))
+         (let* ((t0 (at r 1))
+                (jr (if (eq t0 '__xat9_nil)
+                      (cons acc (at r 2))
+                      (xat9-join-st acc (or (xat9-unwrap-nullable t0) t0) nil (at r 2)))))
+           (xat9-check-or (cdr args) expected pos push-fn (car jr) (xat9-narrow e0 nil env (at ctx 0))
+             ctx (cdr jr) (at r 3))))))))
 
 ;; Checks `(vec ...)` literal elements positionally against an expected `(tuple T0 ... Tn)` without re-walking elements.
 (def- xat9-check-tuple-lit ((args any) (ts any) (pos str) (env (map sym any)) (ctx (vec any))
@@ -987,6 +1377,19 @@
          (xat9-check-args-list (cdr args) (if (pairp pre-ps) (cdr pre-ps) nil) env ctx
            (at r 2) (at r 3) (cons (at r 1) acc)))))))
 
+;; Checks statement-position `vec`/`list`/`values` arguments right-to-left (matching `xa-gtyp-chk-push-any-list`),
+;; returning inferred argument types in original left-to-right order.
+(def- xat9-check-args-rev ((rargs any) (env (map sym any)) (ctx (vec any))
+                           (st (vec any)) (bud i64) (acc (list any))) -> (vec any)
+  (cond
+    ((fx<= bud 0) (vec "Type error: inferred type exceeds the type size budget" nil st -1))
+    ((not (pairp rargs)) (vec nil acc st bud))
+    (t
+     (let ((r (xat9-check (car rargs) nil "expression" env ctx st bud)))
+       (if (at r 0)
+         r
+         (xat9-check-args-rev (cdr rargs) env ctx (at r 2) (at r 3) (cons (at r 1) acc)))))))
+
 ;; True when a trait method call passes a caller type variable at a receiver slot (`xa-tr-stub-call` binds args in temps).
 (def- xat9-trait-tv-recv-p ((ps any) (ts any) (vs (map sym bool)) (vars (map sym bool))) -> bool
   (cond
@@ -1011,6 +1414,7 @@
       ((xat9-budget-err-msg dfty) (vec (xat9-budget-err-msg dfty) nil st -1))
       (t
        (let* ((ps (or (xat9-element dfty 'fn 1) (xat9-element dfty 'function 1)))
+              (lps (or (xat9-element fty 'fn 1) (xat9-element fty 'function 1)))
               (ar (xat9-check-args-list args ps env ctx st bud nil)))
          (if (at ar 0)
            ar
@@ -1021,8 +1425,8 @@
                   (cr (if ps (xat9-check-args ps args dts nil env ctx st1 b1) (vec nil nil st1 b1))))
              (if (at cr 0)
                cr
-               (xat9-finish (xat9-fn-ret dfty) expected pos ctx
-                 (if ps (xat9-refine-map-args ts ps (at cr 2)) (at cr 2)) (at cr 3))))))))))
+               (xat9-finish (xat9-fn-ret fty) expected pos ctx
+                 (if lps (xat9-refine-map-args ts lps (at cr 2)) (at cr 2)) (at cr 3))))))))))
 
 ;; Single-pass checker for a direct `((lambda ps [-> ret] body...) args...)` call, checking args and body once.
 (def- xat9-check-direct-lam ((h any) (args any) (expected any) (pos str) (env (map sym any))
@@ -1066,7 +1470,10 @@
            (raw (get-or sigs h nil))
            (sig (if (vecp raw) raw nil))
            (pre-ps (if (and sig (fx= (len (at sig 0)) 0) (fx< (len sig) 4)) (at sig 1) nil))
-           (ar (xat9-check-args-list args pre-ps env ctx st bud nil)))
+           (rev-ord (and (null sig) (null expected) (equal pos "expression") (or (eq h 'vec) (eq h 'list))))
+           (ar (if rev-ord
+                 (xat9-check-args-rev (reverse args) env ctx st bud nil)
+                 (xat9-check-args-list args pre-ps env ctx st bud nil))))
       (if (at ar 0)
         ar
         (let* ((ts (at ar 1))
@@ -1079,14 +1486,16 @@
             (sig
              (let* ((vs (at sig 0))
                     (sps0 (at sig 1))
-                    (sol0 (xat9-unify-list sps0 dts vs (map)))
+                    (sol0 (xat9-unify-list-m sps0 ts vs (map) (at st1 0)))
                     (sps (xat9-subst sps0 vs sol0))
+                    (dsps (xat9-deref-list sps (at st1 0) nil))
                     (sret (xat9-subst (at sig 2) vs (xat9-free-vs-to-any (map-keys vs) sps0 sol0)))
                     (need-push (and (null pre-ps) (not (and (fx>= (len sig) 4) (xat9-trait-tv-recv-p sps0 dts vs vars)))))
-                    (serr (or (xat9-budget-err-msg sps) (xat9-budget-err-msg sret))))
+                    (serr (or (xat9-budget-err-msg sps) (xat9-budget-err-msg sret)
+                              (xat9-budget-err-msg (xat9-budget-err-in dsps)))))
                (if serr
                  (vec serr nil st1 -1)
-                 (let ((cr (xat9-check-args sps args dts need-push env ctx st1 b1)))
+                 (let ((cr (xat9-check-args dsps args dts need-push env ctx st1 b1)))
                    (if (at cr 0)
                      cr
                      (let ((st2 (xat9-refine-map-args ts sps (at cr 2)))
@@ -1106,8 +1515,8 @@
                              (pr (xat9-put-lit-map-ref (cadr (car ts)) bk bv (at cr 2))))
                         (xat9-finish (car pr) expected pos ctx (cdr pr) (at cr 3))))
                      (t
-                      (xat9-finish (xat9-builtin-from-ts h args dts vars nil)
-                        expected pos ctx (at cr 2) (at cr 3))))))))))))))
+                      (let ((br (xat9-builtin-from-ts-st h args ts dts vars (at cr 2))))
+                        (xat9-finish (car br) expected pos ctx (cdr br) (at cr 3)))))))))))))))
 
 ;; Single-pass bidirectional checker and type synthesizer, returning `(vec err inferred-ty updated-st rem-bud)`.
 (def- xat9-check ((e any) (expected any) (pos str) (env (map sym any)) (ctx (vec any))
@@ -1141,9 +1550,9 @@
                           (xat9-narrow (car args) (eq h 'when) env sigs) ctx (at r0 2) (at r0 3))))
                 (if (at r1 0)
                   r1
-                  (let ((merr (if expected (xat9-mismatch expected '__xat9_nil pos ctx) nil)))
-                    (vec merr (xat9-join-mode (xat9-deref (at r1 1) (at (at r1 2) 0)) '__xat9_nil t)
-                      (at r1 2) (at r1 3))))))))
+                  (let ((merr (if expected (xat9-mismatch expected '__xat9_nil pos ctx) nil))
+                        (jr (xat9-join-st (at r1 1) '__xat9_nil t (at r1 2))))
+                    (vec merr (car jr) (cdr jr) (at r1 3))))))))
          ((or (eq h 'progn) (eq h 'with-arena)) (xat9-check-body args expected pos env ctx st b1))
          ((eq h 'and) (xat9-check-and args expected pos nil env ctx st b1))
          ((eq h 'or) (xat9-check-or args expected pos (and expected (xat9-fn-type-p expected)) '__xat9_err env ctx st b1))
@@ -1162,8 +1571,9 @@
                      (berr (xat9-check-bind (car args) ts (at st1 0) ctx)))
                 (if berr
                   (vec berr nil st1 (at pr 3))
-                  (xat9-check-body (cddr args) expected pos
-                    (xat9-bind-types (car args) ts env sigs vars) ctx st1 (at pr 3)))))))
+                  (let ((st2 (xat9-refine-bind (car args) ts sigs vars st1)))
+                    (xat9-check-body (cddr args) expected pos
+                      (xat9-bind-types (car args) ts env sigs vars) ctx st2 (at pr 3))))))))
          ((eq h 'cond) (xat9-check-cond args expected pos nil '__xat9_err env ctx st b1))
          ((and (eq h 'case) (pairp args))
           (let ((sr (xat9-check (car args) nil "case scrutinee" env ctx st b1)))
@@ -1175,10 +1585,12 @@
           (let ((sr (xat9-check (car args) nil "match scrutinee" env ctx st b1)))
             (if (at sr 0)
               sr
-              (xat9-check-match (cdr args) (xat9-deref (at sr 1) (at (at sr 2) 0)) expected pos
+              (xat9-check-match (cdr args) (at sr 1) expected pos
                 '__xat9_err env ctx (at sr 2) (at sr 3)))))
          ((eq h 'values)
-          (let ((ar (xat9-check-args-list args nil env ctx st b1 nil)))
+          (let ((ar (if (and (null expected) (equal pos "expression"))
+                      (xat9-check-args-rev (reverse args) env ctx st b1 nil)
+                      (xat9-check-args-list args nil env ctx st b1 nil))))
             (if (at ar 0)
               ar
               (xat9-finish (xat9-cap-ty (cons 'values (at ar 1))) expected pos ctx (at ar 2) (at ar 3)))))
