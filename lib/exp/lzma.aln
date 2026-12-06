@@ -19,15 +19,22 @@
   (defmacro previous (ring p d)
     `(at ,ring (fxmod (fx- ,p ,d) (len ,ring))))
 
-  ;; Mirrors overlapping history using two bounded circular cursors, not a division per byte.
-  (def- copy-match-at ((j i64) (from i64) (left i64) (size i64) (ring !u8-vec)) -> !u8-vec
-    (if (fx= left 0) ring
-      (let ((v (at ring from)) (q (fx+ j 1)) (r (fx+ from 1)))
-        (copy-match-at (if (fx= q size) 0 q) (if (fx= r size) 0 r) (fx- left 1) size (u8-vec-set ring j v)))))
+  ;; Copies four initialized bytes before advancing both cursors, or one byte at an overlap or wrap.
+  (def- copy-match-at ((j i64) (from i64) (left i64) (size i64) (wide bool) (ring !u8-vec)) -> !u8-vec
+    (cond ((fx= left 0) ring)
+          ((and wide (fx>= left 4) (fx<= (fx+ j 4) size) (fx<= (fx+ from 4) size))
+           (let* ((a (u8-vec-ref ring from)) (b (u8-vec-ref ring (fx+ from 1)))
+                  (c (u8-vec-ref ring (fx+ from 2))) (d (u8-vec-ref ring (fx+ from 3)))
+                  (q (fx+ j 4)) (r (fx+ from 4))
+                  ((ring !u8-vec) (u8-vec-set (u8-vec-set ring j a) (fx+ j 1) b))
+                  ((ring !u8-vec) (u8-vec-set (u8-vec-set ring (fx+ j 2) c) (fx+ j 3) d)))
+             (copy-match-at (if (fx= q size) 0 q) (if (fx= r size) 0 r) (fx- left 4) size wide ring)))
+          (t (let ((v (u8-vec-ref ring from)) (q (fx+ j 1)) (r (fx+ from 1)))
+               (copy-match-at (if (fx= q size) 0 q) (if (fx= r size) 0 r) (fx- left 1) size wide (u8-vec-set ring j v))))))
 
   ;; Both ends of a checked overlapping back-reference are inside the allocated ring.
   (def- copy-match ((p i64) (left i64) (d i64) (ring !u8-vec)) -> !u8-vec
-    (let ((size (len ring))) (copy-match-at (fxmod p size) (fxmod (fx- p d) size) left size ring)))
+    (let ((size (u8-vec-len ring))) (copy-match-at (fxmod p size) (fxmod (fx- p d) size) left size (fx>= d 4) ring)))
 
   ;; Mirrors a stored chunk using a wrapping write cursor.
   (def- copy-raw-at ((s str) (i i64) (end i64) (j i64) (size i64) (ring !u8-vec)) -> !u8-vec
