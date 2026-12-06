@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus R16 review HIGH-4 and MEDIUM-5: the scanner counts only calls of free names, so a module may name a
+;; parameterized type in a signature and its accessor, a `let*` binding, a `match` constructor, a `case` key or a quasiquoted datum
+;; after a top-level trait method without colliding; a step that really calls the method is rejected by the
+;; companion `scope_thread_rej` case.
+(trait (Shape a) (box ((v a)) -> i64))
+(impl (Shape bool) (def box ((v bool)) -> i64 (if v 1 0)))
+(module mc
+  (export f g h k q)
+  (struct (Box a) (w a))
+  (data Tag (Red) (Blue (n i64)))
+  (def f ((n i64)) -> i64 (box-w (make-box n)))
+  (def g () -> i64 (let* ((a 1) (box (+ a 1))) (+ box a)))
+  (def h () -> i64 (match (Blue 9) ((Blue box) box) (_ 5)))
+  (def k ((n i64)) -> i64 (case n (box 7) (t 8)))
+  (def q () -> i64 (len (str (quote box)))))
+(import mc :as c)
+(def main () -> (list i64) (list (c/f 3) (c/g) (c/h) (c/k 1) (c/q) (box t)))
