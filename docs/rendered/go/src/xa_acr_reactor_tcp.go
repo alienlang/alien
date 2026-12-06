@@ -191,6 +191,28 @@ func xaAcrReactorTcpReadRoutines() any {
 							},
 						},
 						[]any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("u"),
+									alSym("val"),
+									[]any{
+										alSym("call"),
+										"rt_acr_upb_read",
+										alSym("th"),
+										alSym("fd"),
+										alSym("max_b"),
+										alSym("tmo_ms"),
+									},
+								},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("!="), []any{alSym("val->i64"), alSym("u")}, 0},
+								[]any{alSym("ret"), alSym("u")},
+							},
+						},
+						[]any{
 							alSym("let*"),
 							[]any{
 								[]any{alSym("buf"), alSym("i64"), 0},

@@ -150,20 +150,27 @@
 
 ;; Append uring-only state after the existing runtime data to preserve hot epoll offsets.
 (def xa-acr-uring-data-ir ()
-  (reverse (xa-asm nil (label "acr_uring_eexist") (quad-data 0))))
+  (xa-acr-upb-uring-data-ir))
 
 ;; Declare the trailing uring-only data for manifest validation.
 (def xa-acr-uring-data-labels ()
-  (list "acr_uring_eexist"))
+  (list "acr_uring_eexist" "acr_uring_pbuf_on"))
+
+;; Drop the reversed tail rtail (instruction by instruction) from rev, or return nil on a mismatch.
+(def- xa-acr-uring-drop-tail (rev rtail)
+  (cond
+    ((null rtail) rev)
+    ((and (pairp rev) (equal (car rev) (car rtail))) (xa-acr-uring-drop-tail (cdr rev) (cdr rtail)))
+    (t nil)))
 
 ;; Split the uring-only suffix from the normalized manifest so emitters can place it
 ;; after user data without shifting any pre-existing .data symbol.
 (def xa-acr-uring-split-data (xs)
-  (let* ((rev (reverse xs)) (tail-ir (xa-norm-insts (xa-acr-uring-data-ir))))
-    (if (and (pairp rev) (pairp (cdr rev))
-             (equal (car rev) (cadr tail-ir)) (equal (cadr rev) (car tail-ir)))
-      (cons (reverse (cddr rev)) (cons (list (xa-op-id "align8")) tail-ir))
-      (error "acr-compile: missing uring data suffix"))))
+  (let* ((tail-ir (xa-norm-insts (xa-acr-uring-data-ir)))
+         (head (xa-acr-uring-drop-tail (reverse xs) (reverse tail-ir))))
+    (if (null head)
+      (error "acr-compile: missing uring data suffix")
+      (cons (reverse head) (cons (list (xa-op-id "align8")) tail-ir)))))
 
 ;; Return the exact quad-label relocation targets referenced by xa-acr-reactor-data-ir.
 (def xa-acr-reactor-reloc-targets ()
@@ -427,22 +434,10 @@
 ;; +192/+200/+208 ADD/MORE/forget counters, +216 retirement requested, +224 queue tail block,
 ;; +232 enabled, +240 setup flags, +248 foreign forgets, +256 undrained cancels, +264 live kernel polls,
 ;; +272 spin credit, +288/+296 cancel tickets taken/drained, +304 stalled-owner mark (drained ticket + 1),
-;; +312 close drain requested, +384 first queue block.
+;; +312 close drain requested, +320..+376 and +4064..+4088 completion I/O (src/xa_acr_uring_pbuf.aln),
+;; +384 first queue block (229 entries, ending at +4064).
 (def- xa-acr-reactor-uring-routines ()
   '(
-    ;; Release a complete or partially mapped ring. SINGLE_MMAP stores the same base twice.
-    (routine "rt_acr_uring_dispose" ((r i64)) -> ()
-      (attrs noguard)
-      (let ((sq i64 (load i64 (i64->ptr r) 8))
-            (cq i64 (load i64 (i64->ptr r) 16))
-            (es i64 (load i64 (i64->ptr r) 24)))
-        (if (!= es 0) (sys-void munmap es (load i64 (i64->ptr r) 48)))
-        (if (and (!= cq 0) (!= cq sq)) (sys-void munmap cq (load i64 (i64->ptr r) 40)))
-        (if (!= sq 0) (sys-void munmap sq (load i64 (i64->ptr r) 32)))
-        (sys-void close (load i64 (i64->ptr r) 0))
-        (call-void "rt_acr_uring_clear_queue" r)
-        (sys-void munmap r 4096)))
-
     ;; Map the kernel's actual ring layout. Require lossless completions and relative timed GETEVENTS.
     (routine "rt_acr_uring_open" ((multi i64) (mode i64)) -> (i64)
       (attrs noguard)
@@ -604,7 +599,7 @@
     (routine "rt_acr_uring_choose_mode" () -> (i64)
       (attrs noguard)
       (if (and (!= (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_uring_defer")) 25 1 0 1) 0)
-               (!= (call "rt_acr_uring_probe_mode" 12800) 0)) (ret 12801))
+               (!= (call "rt_acr_uring_probe_mode" 12800) 0)) (tailcall "rt_acr_upb_choose"))
       (if (!= (call "rt_acr_uring_probe_mode" 768) 0) (ret 769))
       (ret (call "rt_acr_uring_probe_mode" 0)))
 
@@ -641,11 +636,15 @@
 
     ;; Consume all staged SQEs while the shard lock pins the file numbers. No SQPOLL means
     ;; the kernel cannot consume any entry after this call returns and the owner unlocks.
+    ;; Plain submissions run no DEFER_TASKRUN task work under sb (the unlocked GETEVENTS wait does), but
+    ;; outstanding cancels (+256) take GETEVENTS so a cancelled poll drops its file reference before
+    ;; close returns; an EBUSY overflow backlog is likewise flushed with GETEVENTS.
     (routine "rt_acr_uring_flush_locked" ((r i64)) -> (i64)
       (attrs noguard)
       (let ((n i64 (call "rt_acr_uring_pending" r)))
         (while (!= n 0)
-          (let ((rc i64 (call "rt_acr_uring_enter" r n 0 1 0 0)))
+          (let ((rc i64 (call "rt_acr_uring_enter" r n 0 (if (> (load i64 (i64->ptr r) 256) 0) 1 0) 0 0)))
+            (if (== rc -16) (set! rc (call "rt_acr_uring_enter" r n 0 1 0 0)))
             (if (and (< rc 0) (!= rc -4))
               (progn (store-rel i64 (i64->ptr r) 216 1) (ret 0))))
           (set! n (call "rt_acr_uring_pending" r)))
@@ -669,7 +668,7 @@
       (attrs noguard)
       (if (!= (load-acq i64 (i64->ptr r) 216) 0) (ret 0))
       (let* ((b i64 (load i64 (i64->ptr r) 224)) (n i64 (load i64 (i64->ptr b) 8)))
-        (if (== n (if (== b (+ r 384)) 231 255))
+        (if (== n (if (== b (+ r 384)) 229 255))
           (let ((next i64 (sys mmap 0 4096 3 34 -1 0)))
             (if (<= next 0) (progn (store-rel i64 (i64->ptr r) 216 1) (ret 0)))
             (store i64 (i64->ptr b) 0 next)
@@ -697,13 +696,14 @@
               (let* ((entry ptr (i64->ptr (+ (+ b 16) (shl i 4)))) (id i64 (load i64 entry 0)))
                 (if (< id 0)
                   (if (== (call "rt_acr_uring_put_locked" r 14 -1 (xor id -1) id) 0) (ret 0))
+                  (if (!= (and id 4611686018427387904) 0) (if (== (call "rt_acr_upb_sqe_locked" r id (load i64 entry 8)) 0) (ret 0))
                   (let* ((fd i64 (- (and id 131071) 1)) (sp i64 (+ tbl (shl fd 6))))
                     (if (and (== (and (load-acq i64 (i64->ptr sp) 16) 255) owner)
                              (== (load i64 (i64->ptr sp) 24) id))
                       (let ((arg i64 (or (shl (or 8219 (load i64 entry 8)) 32) 1)))
                         (if (== (call "rt_acr_uring_put_locked" r 6 fd arg id) 0) (ret 0))
                         (store i64 (i64->ptr sp) 48 1)
-                        (store i64 (i64->ptr r) 264 (+ (load i64 (i64->ptr r) 264) 1))))))
+                        (store i64 (i64->ptr r) 264 (+ (load i64 (i64->ptr r) 264) 1)))))))
                 (set! i (+ i 1)))))
           (set! b (load i64 (i64->ptr b) 0)))
         (call-void "rt_acr_uring_clear_queue" r)
@@ -753,8 +753,14 @@
              (r i64 (if (== owner 0) 0 (load i64 (i64->ptr sb) 48)))
              (sp i64 (call "rt_acr_reactor_fdst_ptr" fd)))
         (if (or (== r 0) (== sp 0)) (ret 0))
-        (let ((id i64 (load i64 (i64->ptr sp) 24)) (armed i64 (load i64 (i64->ptr sp) 48)))
-          (if (== id 0) (ret (load-acq i64 (i64->ptr r) 216)))
+        (let ((id i64 (load i64 (i64->ptr sp) 24)) (armed i64 (load i64 (i64->ptr sp) 48))
+              (q i64 (call "rt_acr_upb_forget_locked" sb r fd)))
+          (if (== q 2) (ret 1))
+          ;; A RECV cancel queued on the owner is flushed now even when no readiness watch exists.
+          (if (== id 0)
+            (progn
+              (if (and (== q 1) (== (call "rt_acr_uring_submit_locked" sb r) 0)) (ret 1))
+              (ret (load-acq i64 (i64->ptr r) 216))))
           (call-void "rt_acr_uring_unwatch_locked" r sp)
           (store i64 (i64->ptr r) 208 (+ (load i64 (i64->ptr r) 208) 1))
           (if (!= armed 0)
@@ -765,6 +771,8 @@
                 (progn
                   (store i64 (i64->ptr r) 248 (+ (load i64 (i64->ptr r) 248) 1))
                   (call-void "rt_acr_uring_kick" sb)))))
+          ;; Its watch was never submitted, but the RECV cancel queued on the owner still precedes close.
+          (if (and (== q 1) (== armed 0) (== (call "rt_acr_uring_submit_locked" sb r) 0)) (ret 1))
           (ret (load-acq i64 (i64->ptr r) 216)))))
 
     ;; Arm or replace an edge-triggered watch, adding OUT only for a blocked writer. A new
@@ -779,7 +787,8 @@
                      (== (call "rt_acr_uring_cancel_token_locked" r old_id) 0)) (ret 0)))))
       (let* ((gen i64 (+ (load i64 (i64->ptr r) 128) 1))
              (id i64 (or (shl gen 17) (+ fd 1))))
-        (if (>= gen 70368744177664) (progn (store-rel i64 (i64->ptr r) 216 1) (ret 0)))
+        ;; Stay below 2^44 like rt_acr_upb_token_locked: bit 62 of a token marks a completion op.
+        (if (>= gen 17592186044416) (progn (store-rel i64 (i64->ptr r) 216 1) (ret 0)))
         (if (== (call "rt_acr_uring_enqueue_locked" r id out) 0) (ret 0))
         (let ((st i64 (zext i64 (load i32 (i64->ptr sp) 0))))
           (if (== (load i64 (i64->ptr sp) 24) 0)
@@ -841,6 +850,7 @@
           (store i64 (i64->ptr sp) 24 0)
           (store i32 (i64->ptr sp) 0 (trunc i32 (and (zext i64 (load i32 (i64->ptr sp) 0)) -224)))
           (set! sp (load i64 (i64->ptr sp) 40)))
+        (set! wake (call "rt_acr_upb_retire_locked" sb r wake))
         (call-void "rt_acr_uring_dispose" r)
         ;; Closers can observe this without the poll lock. Publish only after disposal.
         (store-rel i64 (i64->ptr sb) 48 0)
@@ -898,6 +908,8 @@
                   (call "rt_acr_uring_cancel_token_locked" r (xor id -1))
                   (if (and (< rev 0) (!= rev -2)) (store-rel i64 (i64->ptr r) 216 1)))
                 (continue)))
+            (if (!= (and id 4611686018427387904) 0)
+              (progn (set! wake (call "rt_acr_upb_cqe_locked" sb r id rev (zext i64 (load i32 p 12)) wake)) (continue)))
             (if (== more 0) (store i64 (i64->ptr r) 264 (- (load i64 (i64->ptr r) 264) 1)))
             (let* ((fd i64 (- (and id 131071) 1))
                    (sp i64 (if (u< fd 65536) (+ tbl (shl fd 6)) 0)))
@@ -1088,8 +1100,17 @@
               (if (== bridge 2) (set! may_wait 0))
               (if (!= bridge 1)
                 (set! wake (call "rt_acr_uring_bridge_locked" sb r wake)))
-              (if (or (!= queued 0) (!= bridge 1) (!= (load i64 (i64->ptr r) 312) 0))
-                (call "rt_acr_uring_submit_locked" sb r))))
+              ;; Inline completions of this submission (a SEND that fit the socket) are harvested now.
+              (if (and (or (!= queued 0) (!= bridge 1) (!= (load i64 (i64->ptr r) 312) 0))
+                       (!= (call "rt_acr_uring_submit_locked" sb r) 0)
+                       (!= (call "rt_acr_uring_cq_ready" r) 0))
+                (progn
+                  (set! wake (call "rt_acr_uring_harvest_locked" sb r wake))
+                  ;; A bridge nudge it consumed forbids sleeping; rearms it queued reach the kernel first,
+                  ;; and any a short flush left queued also forbid sleeping.
+                  (if (== (load i64 (i64->ptr r) 176) 2) (set! may_wait 0))
+                  (if (!= (load-acq i64 (i64->ptr r) 392) 0) (call "rt_acr_uring_submit_locked" sb r))
+                  (if (!= (load-acq i64 (i64->ptr r) 392) 0) (set! may_wait 0))))))
           (if (or (!= (load-acq i64 (i64->ptr r) 216) 0) (< (load i64 (i64->ptr r) 160) 0)
                   (!= (load-acq i32 (i64->ptr (load i64 (i64->ptr r) 136)) 0) (trunc i32 0)))
             (progn
@@ -1099,27 +1120,15 @@
           (if (and (== own 0) (== wake 0) (> (load i64 (i64->ptr sb) 32) 0))
             (set! wake (call "rt_acr_uring_peer_locked" sb r)))
           (call-void "rt_spin_unlock" sb)
-          (if (or (== own 0) (!= pass 0) (!= wake 0)) (ret wake))
+          ;; Deferred task work left by a submit-only flush runs in a GETEVENTS enter outside sb.
+          (if (or (== own 0) (!= pass 0) (and (!= wake 0) (== (call "rt_acr_uring_needs_enter" r) 0))) (ret wake))
+          (if (!= wake 0) (set! may_wait 0))
           (if (== (call "rt_acr_uring_cq_ready" r) 0)
             (if (or (!= may_wait 0) (!= (call "rt_acr_uring_needs_enter" r) 0))
               (call-void "rt_acr_uring_wait" r may_wait)
               (ret wake)))
           (set! pass 1))
         (ret wake)))
-
-    ;; Reserve a staged token until its ADD and any REMOVE have both completed. An unstaged ADD
-    ;; already has a FIFO node and needs neither a token reservation nor a kernel cancellation.
-    (routine "rt_acr_uring_cancel_locked" ((sb i64) (w i64) (res i64)) -> ()
-      (attrs noguard)
-      (let ((id i64 (load i64 (i64->ptr w) 104)))
-        (store i64 (i64->ptr w) 48 res)
-        (store i64 (i64->ptr w) 104 (xor id -1))
-        (if (> id 0)
-          (let ((r i64 (load i64 (i64->ptr sb) 40)))
-            (store i64 (i64->ptr w) 72 7)
-            (store i64 (i64->ptr w) 0 (load i64 (i64->ptr r) 144))
-            (store i64 (i64->ptr r) 144 w)
-            (call-void "rt_acr_uring_queue_locked" sb w)))))
 
     ;; Find the link that owns a cancelled token, or zero if no cancellation reserves it.
     (routine "rt_acr_uring_cancel_slot" ((r i64) (id i64)) -> (i64)
@@ -1214,7 +1223,7 @@
                 (continue)))
             (call-void "rt_acr_reactor_unlink_locked" whd w)
             (if (== (load i64 (i64->ptr w) 112) 2) (call-void "rt_acr_uring_writer_left_locked" sb w))
-            (if (== (load i64 (i64->ptr w) 112) 1)
+            (if (!= (and (load i64 (i64->ptr w) 112) 1) 0)
               (call-void "rt_acr_uring_cancel_locked" sb w 0)
               (let ((fd i64 (load i64 (i64->ptr w) 16)))
                 (if (and (== (load i64 (i64->ptr w) 112) 0) (== (call "rt_acr_reactor_fd_et_locked" fd) 0))
@@ -1532,10 +1541,11 @@
 ;; Return Alien-S v2 routines shared by the sharded reactor threads.
 (def- xa-acr-reactor-core-routines ()
   '(
-    ;; Expose CLOCK_MONOTONIC to ACR libraries for deadlines and idle expiry.
+    ;; Expose CLOCK_MONOTONIC to ACR libraries for deadlines and idle expiry, read through the Linux vDSO when
+    ;; available (rt_acr_now_ns falls back to the clock_gettime syscall).
     (routine "rt_acr_monotonic_ns" ((unused val)) -> (val)
       (call-void "rt_w1s_chk_cap" 1)
-      (let ((now i64 (call "rt_w1s_now_ns")))
+      (let ((now i64 (call "rt_acr_now_ns")))
         (if (and (>= now 0) (== (sar (shl now 3) 3) now))
           (ret (fix-word (shl now 3))))
         (ret (call-rt "rt_u64_to_val" (if (< now 0) 0 now)))))
@@ -1595,6 +1605,7 @@
         (if (or (== base 0) (> want (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0))) (ret 0))
         (if (and (== (load i64 (i64->ptr sp) 64) 0) (!= (load i64 (i64->ptr sp) 40) 0)) (ret 0))
         (if (!= (load i64 (i64->ptr (call "rt_acr_reactor_fdwt_ptr" fd)) 0) 0) (ret 0))
+        (if (!= (call "rt_acr_upb_pinned" sp fd) 0) (ret 0))
         (let* ((stp i64 (call "rt_acr_reactor_fdst_ptr" fd)) (wt i64 (load i64 (i64->ptr stp) 24))
                (st i64 (zext i64 (load i32 (i64->ptr stp) 0))) (r i64 (if (== (load i64 (i64->ptr sp) 64) 0) 0 (load i64 (i64->ptr sp) 48)))
                (nsb i64 (if (== want 0)
@@ -2135,7 +2146,7 @@
                   (if (== (load i64 (i64->ptr cur) 16) fd)
                     (progn
                       (call-void "rt_acr_reactor_unlink_locked" whd cur)
-                      (if (== (load i64 (i64->ptr cur) 112) 1)
+                      (if (!= (and (load i64 (i64->ptr cur) 112) 1) 0)
                         (call-void "rt_acr_uring_cancel_locked" sp cur -9)
                         (progn
                           (store i64 (i64->ptr cur) 48 -9)
@@ -2210,12 +2221,11 @@
                           (if (== (load i64 (i64->ptr cur) 112) 2)
                             (let* ((fd i64 (load i64 (i64->ptr cur) 16))
                                    (sp i64 (call "rt_acr_reactor_fdst_ptr" fd)))
-                              (if (and (== off 40) (== (load i64 (i64->ptr sp) 8) 0))
+                              (if (and (== off 40) (== (load i64 (i64->ptr sp) 8) 0) (== (call "rt_acr_upb_pinned" sh fd) 0))
                                 (set! retire (or retire (call "rt_acr_uring_forget_locked" sh fd)))
                                 (call-void "rt_acr_uring_writer_left_locked" sh cur))))
-                          (store i64 (i64->ptr cur) 48 res)
-                          (store i64 (i64->ptr cur) 0 wh2)
-                          (set! wh2 cur)))
+                          (if (== (load i64 (i64->ptr cur) 112) 3) (call-void "rt_acr_upb_cancel_locked" sh cur res)
+                            (progn (store i64 (i64->ptr cur) 48 res) (store i64 (i64->ptr cur) 0 wh2) (set! wh2 cur)))))
                       (set! cur nxt))))
                 (call-void "rt_spin_unlock" sh)
                 (if (!= retire 0) (call-void "rt_acr_uring_retire" sh))
@@ -2255,7 +2265,7 @@
                 (progn
                   (call-void "rt_acr_reactor_unlink_locked" whd cur)
                   (if (== (load i64 (i64->ptr cur) 112) 2) (call-void "rt_acr_uring_writer_left_locked" sp cur))
-                  (if (== (load i64 (i64->ptr cur) 112) 1)
+                  (if (!= (and (load i64 (i64->ptr cur) 112) 1) 0)
                     (call-void "rt_acr_uring_cancel_locked" sp cur -9)
                     (progn
                       (store i64 (i64->ptr cur) 48 -9)
@@ -3460,9 +3470,11 @@
                   (let ((gen i64 (and (+ (load i64 (i64->ptr ep) 0) 1) 281474976710655)))
                     (if (== gen 0) (set! gen 1))
                     (store i64 (i64->ptr ep) 0 gen)
-                    ;; +16: drain token of rt_acr_tcp_read (none for a fresh handle); +24: socket kind.
+                    ;; +16: drain token of rt_acr_tcp_read (none for a fresh handle); +24: socket kind; +32/+40:
+                    ;; retired-ring spill and SEND ops in flight (src/xa_acr_uring_pbuf.aln).
                     (store i64 (i64->ptr ep) 16 0)
                     (store i64 (i64->ptr ep) 24 kind)
+                    (call-void "rt_acr_upb_spill_drop" ep)
                     (store-rel i64 (i64->ptr ep) 8 (+ fd 1))
                     (set! h (or i (shl gen 12)))))
                 (call-void "rt_spin_unlock" lk))
@@ -3590,6 +3602,7 @@
                           (cas i64 (i64->ptr ep) 8 st2 0)
                           (if ok
                             (progn
+                              (call-void "rt_acr_upb_spill_drop" ep)
                               (set! cfd (- (and st2 131071) 1))
                               (set! done 1))))
                         (let-mv ((seen i64) (ok b1))
@@ -3886,6 +3899,7 @@
                (off i64 0)
                (ok i64 1))
           (if (< fd 0) (ret (nil)))
+          (let ((u val (call "rt_acr_upb_write" th fd data_str tmo_ms))) (if (!= (val->i64 u) -8) (ret u)))
           (while (< off slen)
             ;; MSG_NOSIGNAL(16384) | MSG_DONTWAIT(64) = 16448; recompute pointer from rooted data_str.
             (let* ((p i64 (+ (+ (- (val->i64 data_str) 2) 16) off))
@@ -3980,7 +3994,7 @@
             (if (== op 4)
               (ret (fix-word (shl (call "rt_acr_uring_shards") 3))))
             (if (== op 5)
-              (ret (fix-word (shl (call "rt_acr_uring_test_stat" a) 3))))
+              (ret (fix-word (shl (call "rt_acr_upb_test_stat" a) 3))))
             ;; op 6 half-closes owned handle th for writing (SHUT_WR) and keeps it readable.
             (if (== op 6)
               (let ((fd i64 (call "rt_acr_tcp_fd_get" th)))
@@ -4113,69 +4127,6 @@
         (if (and (!= ok 0) (== (call "rt_acr_xfer_live" act deadline) 0))
           (set! ok 0))
         (ret (if (!= ok 0) tot -1))))
-
-    ;; splice(2) relay for rt_acr_tcp_xfer op 2: moves up to cnt bytes (cnt < 0 = until EOF) from owned
-    ;; handle sh's socket sfd through a non-blocking pipe onto handle th's socket fd, never copying through
-    ;; user space. tmo_ms bounds the whole relay from entry (< 0 = none, 0 = never wait); a pending forced exit
-    ;; is checked every round and the deadline after each 1 MiB moved. Each wait is cancelled by closing
-    ;; either handle, so a relay never strands its borrows and pipe fds. Returns bytes delivered to fd (all
-    ;; spliced bytes, never a partial pipe residue) or -1.
-    (routine "rt_acr_tcp_splice_impl" ((th i64) (fd i64) (sh i64) (sfd i64) (cnt i64) (tmo_ms i64)) -> (i64)
-      (attrs noguard)
-      (let* ((pfds i64 (ptr->i64 (alloca 8)))
-             (deadline i64 (call "rt_acr_xfer_deadline" tmo_ms))
-             (act i64 (call "rt_acr_current_actor"))
-             (prc i64 (sys pipe2 pfds 526336)))
-        (if (< prc 0) (ret -1))
-        (let ((pr i64 (zext i64 (load i32 (i64->ptr pfds) 0)))
-              (pw i64 (zext i64 (load i32 (i64->ptr pfds) 4)))
-              (tot i64 0)
-              (since i64 0)
-              (inpipe i64 0)
-              (eof i64 0)
-              (ok i64 1))
-          (while (!= ok 0)
-            (if (== (call "rt_acr_xfer_live" act deadline) 0) (progn (set! ok 0) (break)))
-            (if (>= since 65536) (set! since 0))
-            (if (== inpipe 0)
-              (progn
-                (if (or (!= eof 0) (and (>= cnt 0) (>= tot cnt))) (break))
-                (let ((want i64 (if (or (< cnt 0) (> (- cnt tot) 65536)) 65536 (- cnt tot))))
-                  (let ((rc i64 (call "rt_acr_sys_splice" sfd 0 pw 0 want 3)))
-                    (if (== rc -4) (continue))
-                    (if (== rc -11)
-                      (progn
-                        (if (== tmo_ms 0) (progn (set! ok 0) (break)))
-                        (let-mv ((wr i64) (d2 i64))
-                          (call "rt_acr_reactor_wait_op" sfd 1 deadline tmo_ms (+ sh 1) (+ th 1))
-                          (set! deadline d2)
-                          (if (<= wr 0) (set! ok 0)))
-                        (continue)))
-                    ;; Local shutdown on either handle can look like peer EOF. Check CLOSING while both slots stay borrowed.
-                    (if (== rc 0)
-                      (if (or (== (call "rt_acr_tcp_fd_live_p" sh) 0)
-                              (== (call "rt_acr_tcp_fd_live_p" th) 0))
-                        (progn (set! ok 0) (break))
-                        (progn (set! eof 1) (continue))))
-                    (if (< rc 0) (progn (set! ok 0) (break)))
-                    (set! inpipe rc))))
-              (let ((rc i64 (call "rt_acr_sys_splice" pr 0 fd 0 inpipe 3)))
-                (if (== rc -4) (continue))
-                (if (== rc -11)
-                  (progn
-                    (if (== tmo_ms 0) (progn (set! ok 0) (break)))
-                    (let-mv ((wr i64) (d2 i64))
-                      (call "rt_acr_reactor_wait_op" fd 4 deadline tmo_ms (+ th 1) (+ sh 1))
-                      (set! deadline d2)
-                      (if (<= wr 0) (set! ok 0)))
-                    (continue)))
-                (if (<= rc 0) (progn (set! ok 0) (break)))
-                (set! inpipe (- inpipe rc))
-                (set! since (+ since rc))
-                (set! tot (+ tot rc)))))
-          (sys-void close pr)
-          (sys-void close pw)
-          (ret (if (!= ok 0) tot -1)))))
 
     ;; Probe native io_uring support with a throwaway 4-entry ring (io_uring_setup, then close). Returns 1
     ;; when the kernel grants a ring, else its negative errno (-ENOSYS, -EPERM under a sysctl or seccomp
@@ -6337,11 +6288,12 @@
       (xa-acr-reactor-tcp-read-routines)
       (xa-acr-reactor-v6-udp-routines)
       (xa-acr-reactor-node-data-forms)
-      (xa-acr-reactor-node-routines))))
+      (xa-acr-reactor-node-routines)
+      (xa-acr-upb-routines))))
 
 ;; Return the exact signature allowlist matching every (routine ...) in xa-acr-reactor-forms.
 (def xa-acr-reactor-expected-sigs ()
-  (list
+  (xa-append-fast (xa-acr-upb-expected-sigs) (list
     (list "rt_acr_uring_probe_multi" nil (list "i64"))
     (list "rt_acr_uring_choose_mode" nil (list "i64"))
     (list "rt_acr_uring_probe_mode" (list "i64") (list "i64"))
@@ -6376,7 +6328,6 @@
     (list "rt_acr_uring_peer_locked" (list "i64" "i64") (list "i64"))
     (list "rt_acr_uring_inline_poll" (list "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_reactor_cache_edge_locked" (list "i64" "i64" "i64") nil)
-    (list "rt_acr_uring_dispose" (list "i64") nil)
     (list "rt_acr_uring_open" (list "i64" "i64") (list "i64"))
     (list "rt_acr_uring_init_shards" (list "i64" "i64") nil)
     (list "rt_acr_uring_queue_locked" (list "i64" "i64") nil)
@@ -6479,7 +6430,6 @@
     (list "rt_acr_tcp_xfer" (list "val" "val" "val" "i64") (list "val"))
     (list "rt_acr_tcp_file_open" (list "i64" "i64" "i64") (list "i64" "i64"))
     (list "rt_acr_tcp_sendfile_impl" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
-    (list "rt_acr_tcp_splice_impl" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_uring_probe" nil (list "i64"))
     (list "rt_acr_tcp_close" (list "val") (list "val"))
     (list "rt_acr_parse_ipv6" (list "i64" "i64" "i64") (list "i64"))
@@ -6518,7 +6468,7 @@
     (list "rt_acr_node_conn_loop" (list "i64") nil)
     (list "rt_acr_node_accept_loop" (list "i64") nil)
     (list "rt_acr_node_listen" (list "val" "val") (list "val"))
-    (list "rt_acr_node_connect" (list "val" "val" "val") (list "val"))))
+    (list "rt_acr_node_connect" (list "val" "val" "val") (list "val")))))
 
 ;; Extend fn-lbl-map with first-class ACR non-blocking unix-*, and node-* builtin closure mappings.
 (def xa-acr-reactor-bclo-fn-lbls (fn-lbl-map)
@@ -6604,6 +6554,7 @@
     (xa-sb-put "rt_w2p_tcl_reserve" (list "i64"))
     (xa-sb-put "rt_w2p_cpend_claim" (list "i64"))
     (xa-sb-put "rt_acr_parse_env_u64" (list "i64"))
+    (xa-sb-put "rt_acr_now_ns" (list "i64"))
     (xa-sb-put "rt_acr_parse_sim_seed" (list "i64"))
     (xa-sb-put "rt_acr_claim_worker_wake_ex" (list "i64"))
     (xa-sb-put "rt_acr_signal_worker" nil)
