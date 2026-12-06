@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 215 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 241 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ra_parcopy_slot_p/1, xa_air_ra_parcopy_starts_with_p/2, xa_air_ra_parcopy_digit_p/1, xa_air_ra_parcopy_simd_loc_p/1, xa_air_ra_len_le_p/2, xa_air_ra_parcopy_validate_l/3, xa_air_ra_parcopy_validate/3, xa_air_ra_parcopy_filter_self/2, xa_air_ra_parcopy_fp_simd_p/1, xa_air_ra_parcopy_has_simd_p/1, xa_air_ra_parcopy_has_ymm_p/1, xa_air_ra_parcopy_seed/4, xa_air_ra_parcopy_expand/5, xa_air_ra_parcopy_partition/1, xa_air_ra_parcopy_src_counts/2, xa_air_ra_parcopy_find_ready/3, xa_air_ra_parcopy_read_p/2, xa_air_ra_parcopy_find_ready_l/3, xa_air_ra_parcopy_find_slot_pair/1, xa_air_ra_parcopy_rewrite_src/4, xa_air_ra_parcopy_emit_mov/4, xa_air_ra_parcopy_loop/7, xa_air_ra_parcopy_run_part/4, xa_air_ra_resolve_parcopy/2, xa_air_ra_res_mode/1, xa_air_ra_res_loc_map/1, xa_air_ra_res_loc_vec/1, xa_air_ra_res_counted_p/1, xa_air_ra_res_n_gc_slots/1, xa_air_ra_res_saved_roots/1, xa_air_ra_res_saved_rawsave/1, xa_air_ra_res_saved_fpsave/1, xa_air_ra_res_raw_bytes/1, xa_air_ra_res_total_frame_bytes/1, xa_air_ra_res_scrub_plan/1, xa_air_ra_res_parcopies/1, xa_air_ra_res_moves/1, xa_air_ra_res_order/1, xa_air_ra_res_ivinfo/1, xa_air_ra_res_save_plan/1, xa_air_ra_gc_slot_p/1, xa_air_ra_raw_slot_p/1, xa_air_ra_any_slot_p/1, xa_air_ra_in_flag_pre_p/2, xa_air_ra_in_flag_post_p/2, xa_air_ra_advance_fr/2, xa_air_ra_in_flag_pre_sorted_p/2, xa_air_ra_in_flag_post_sorted_p/2, xa_air_ra_clob_add_regs/3, xa_air_ra_clob_add_explicit/6, xa_air_ra_clob_filter_sps/3, xa_air_ra_strict_asc_loop/2, xa_air_ra_ensure_iset/1, xa_air_ra_clob_finalize_regs/3, xa_air_ra_build_clob_map/4, xa_air_ra_soft_group/2, xa_air_ra_clob_map_with_soft/2, xa_air_ra_reg_clobbered_p/4, xa_air_ra_reg_clobbered_at_loop/4, xa_air_ra_reg_clobbered_at_p/3, xa_air_ra_iv_clobbered_p/3, xa_air_ra_ranges_meet_p/2, xa_air_ra_ranges_meet1_p/3, xa_air_ra_lx_fits1_p/3, xa_air_ra_lx_fits_p/3, xa_air_ra_lx_fits_class_p/4, xa_air_ra_lx_copy_fits_p/4, xa_air_ra_occ_live/3, xa_air_ra_occ_drop/3, xa_air_ra_soft_hit_p/3, xa_air_ra_lx_free_pass/7, xa_air_ra_lx_pick_free/7, xa_air_ra_expire_slots/3, xa_air_ra_alloc_slot/5, xa_air_ra_ls_spill_iv/2, xa_air_ra_lx_evict_and_take/5, xa_air_ra_pack_spill_slots/10, xa_air_ra_lx_spill_homes/2, xa_air_ra_ord_pos_loop/3, xa_air_ra_be_succs_loop/5, xa_air_ra_collect_backedges/5, xa_air_ra_loop_depth/3, xa_air_ra_w_add/3, xa_air_ra_w_opnds/3, xa_air_ra_w_vids/3, xa_air_ra_w_ec_pairs/3, xa_air_ra_w_ecs/3, xa_air_ra_w_insts/5, xa_air_ra_w_blk_bw/3, xa_air_ra_w_blks/6, xa_air_ra_w_dense_len/4, xa_air_ra_compute_weights/3, xa_air_ra_iv_weight/2, xa_air_ra_iv_density/2, xa_air_ra_lx_assign/5, xa_air_ra_evict_one_w/4, xa_air_ra_lx_find_evict/11, xa_air_ra_lx_weights/1, xa_air_ra_lx_with_weights/2, xa_air_ra_vid_rep/2, xa_air_ra_param_prefs/6, xa_air_ra_add_prefs/4, xa_air_ra_prefer_entry_params/3, xa_air_ra_lx_partner/8, xa_air_ra_lx_partner_idxs/4, xa_air_ra_lx_count_eq/3, xa_air_ra_lx_partner_best/8, xa_air_ra_lx_context/5, xa_air_ra_lx_pos_masks/4, xa_air_ra_lx_pos_masks_v/4, xa_air_ra_lx_soft_vec/5, xa_air_ra_lx_clob_mask/2, xa_air_ra_lx_xp_mask/5, xa_air_ra_lx_span_mask/5, xa_air_ra_lx_cand_code/2, xa_air_ra_lx_cand_idx/3, xa_air_ra_lx_evict_or_spill/5, xa_air_ra_ls_step/3, xa_air_ra_lx_step_live/6, xa_air_ra_lx_step_hints/9, xa_air_ra_lx_step_rest/9, xa_air_ra_ls_loop/3, xa_air_ra_lx_init_st/2, xa_air_ra_lx_nils/2, xa_air_ra_collect_used_regs_map/5, xa_air_ra_filter_ordered_used/3, xa_air_ra_offset_gc_loc_map/7, xa_air_ra_lower_uses/5, xa_air_ra_lower_defs/7, xa_air_ra_lower_insts/7, xa_air_ra_lower_constraints_blks/6, xa_air_ra_raw_layout_stats/5, xa_air_ra_mk_saved_root_slots/3, xa_air_ra_live_across_ae_locs/4, xa_air_ra_scrub_locs_for_ae/8, xa_air_ra_build_scrub_plan/5, xa_air_ra_find_pos_blk_rest/3, xa_air_ra_ae_mark_uses/3, xa_air_ra_ae_kill_vids/2, xa_air_ra_ae_mscan/6, xa_air_ra_ae_mark_ec_pairs/3, xa_air_ra_ae_mark_ecs/3, xa_air_ra_ae_push_succs/3, xa_air_ra_ae_unseen/3, xa_air_ra_ae_seen_add/2, xa_air_ra_ae_pass_loop/7, xa_air_ra_ae_post_cstk_pre/5, xa_air_ra_ae_post_abn_suf/6, xa_air_ra_ae_post_succs/3, xa_air_ra_ae_add_live_vids/3, xa_air_ra_ae_add_ec_pairs/2, xa_air_ra_ae_add_ecs/3, xa_air_ra_ae_succs_live_out/5, xa_air_ra_ae_bwd_scan/4, xa_air_ra_ae_exact_live_locs/7, xa_air_ra_ae_any_abn_p/4, xa_air_ra_build_scrub_plan_abn/11, xa_air_ra_ae_live_pass/8, xa_air_ra_ae_span_cands/5, xa_air_ra_ae_live_locs/3, xa_air_ra_ae_count_insts/4, xa_air_ra_build_scrub_plan_fast_cs/11, xa_air_ra_build_scrub_plan_fast/10, xa_air_ra_parcopy_tag_loc/3, xa_air_ra_map_ec_pairs/4, xa_air_ra_resolve_blk_ecs/6, xa_air_ra_resolve_all_parcopies/6, xa_air_ra_offset_gc_loc_only/5, xa_air_ra_build_simd_vrep_map/4, xa_air_ra_has_any_ecs_p/2, xa_air_ra_build_vrep_map/4, xa_air_ra_span_csps_loop/4, xa_air_ra_span_csps/3, xa_air_ra_save_add/4, xa_air_ra_save_group/7, xa_air_ra_ranges_keep_across/3, xa_air_ra_save_assign/6, xa_air_ra_save_plan_loop/7, xa_air_ra_build_save_plan/6, xa_air_ra_filter_mask_used/4, xa_air_ra_finalize_frame_and_res_opts/12, xa_air_ra_finalize_frame_and_res_used/13, xa_air_ra_finalize_frame_and_res_live/14, xa_air_ra_scan_allocas_insts/5, xa_air_ra_scan_allocas_blks/5, xa_air_ra_scan_allocas/1, xa_air_ra_single_blk_p/1, xa_air_ra_uses_has_unfixed_p/1, xa_air_ra_insts_may_stage_p/3, xa_air_ra_blks_may_stage_p/3, xa_air_ra_mfn_may_stage_p/1, xa_air_ra_minsts_no_live_in_p/4, xa_air_ra_opnds_defined_p/2, xa_air_ra_opnds_add_defs/2, xa_air_ra_sinkable_exit_p/3, xa_air_ra_sink_exits_loop/5, xa_air_ra_lin_order/1, xa_air_ra_unique_preds_loop/5, xa_air_ra_unique_preds_succs/5, xa_air_ra_trap_cands/4, xa_air_ra_hoistable_trap_p/4, xa_air_ra_minsts_flag_p/4, xa_air_ra_trap_hoist_map/9, xa_air_ra_hoist_traps_loop/5, xa_air_ra_allocate_opts/3, xa_air_ra_allocate/2]).
+-export([xa_air_ra_parcopy_slot_p/1, xa_air_ra_parcopy_starts_with_p/2, xa_air_ra_parcopy_digit_p/1, xa_air_ra_parcopy_simd_loc_p/1, xa_air_ra_len_le_p/2, xa_air_ra_parcopy_validate_l/3, xa_air_ra_parcopy_validate/3, xa_air_ra_parcopy_filter_self/2, xa_air_ra_parcopy_fp_simd_p/1, xa_air_ra_parcopy_has_simd_p/1, xa_air_ra_parcopy_has_ymm_p/1, xa_air_ra_parcopy_seed/4, xa_air_ra_parcopy_expand/5, xa_air_ra_parcopy_partition/1, xa_air_ra_parcopy_src_counts/2, xa_air_ra_parcopy_find_ready/3, xa_air_ra_parcopy_read_p/2, xa_air_ra_parcopy_find_ready_l/3, xa_air_ra_parcopy_find_slot_pair/1, xa_air_ra_parcopy_rewrite_src/4, xa_air_ra_parcopy_emit_mov/4, xa_air_ra_parcopy_loop/7, xa_air_ra_parcopy_run_part/4, xa_air_ra_resolve_parcopy/2, xa_air_ra_res_mode/1, xa_air_ra_res_loc_map/1, xa_air_ra_res_loc_vec/1, xa_air_ra_res_counted_p/1, xa_air_ra_res_n_gc_slots/1, xa_air_ra_res_saved_roots/1, xa_air_ra_res_saved_rawsave/1, xa_air_ra_res_saved_fpsave/1, xa_air_ra_res_raw_bytes/1, xa_air_ra_res_total_frame_bytes/1, xa_air_ra_res_scrub_plan/1, xa_air_ra_res_parcopies/1, xa_air_ra_res_moves/1, xa_air_ra_res_order/1, xa_air_ra_res_ivinfo/1, xa_air_ra_res_save_plan/1, xa_air_ra_gc_slot_p/1, xa_air_ra_raw_slot_p/1, xa_air_ra_any_slot_p/1, xa_air_ra_in_flag_pre_p/2, xa_air_ra_in_flag_post_p/2, xa_air_ra_advance_fr/2, xa_air_ra_in_flag_pre_sorted_p/2, xa_air_ra_in_flag_post_sorted_p/2, xa_air_ra_clob_add_regs/3, xa_air_ra_clob_add_explicit/6, xa_air_ra_clob_filter_sps/3, xa_air_ra_strict_asc_loop/2, xa_air_ra_ensure_iset/1, xa_air_ra_clob_finalize_regs/3, xa_air_ra_build_clob_map/4, xa_air_ra_soft_group/2, xa_air_ra_clob_map_with_soft/2, xa_air_ra_reg_clobbered_p/4, xa_air_ra_reg_clobbered_at_loop/4, xa_air_ra_reg_clobbered_at_p/3, xa_air_ra_iv_clobbered_p/3, xa_air_ra_ranges_meet_p/2, xa_air_ra_ranges_meet1_p/3, xa_air_ra_lx_fits1_p/3, xa_air_ra_lx_fits_p/3, xa_air_ra_lx_fits_class_p/4, xa_air_ra_lx_copy_fits_p/4, xa_air_ra_occ_live/3, xa_air_ra_occ_drop/3, xa_air_ra_soft_hit_p/3, xa_air_ra_lx_free_pass/7, xa_air_ra_lx_pick_free/7, xa_air_ra_expire_slots/3, xa_air_ra_alloc_slot/5, xa_air_ra_ls_spill_iv/2, xa_air_ra_lx_evict_and_take/5, xa_air_ra_pack_spill_slots/10, xa_air_ra_lx_spill_homes/2, xa_air_ra_ord_pos_loop/3, xa_air_ra_be_succs_loop/5, xa_air_ra_collect_backedges/5, xa_air_ra_loop_depth/3, xa_air_ra_w_add/3, xa_air_ra_w_opnds/3, xa_air_ra_w_vids/3, xa_air_ra_w_ec_pairs/3, xa_air_ra_w_ecs/3, xa_air_ra_w_insts/5, xa_air_ra_w_blk_bw/3, xa_air_ra_w_blks/6, xa_air_ra_w_dense_len/4, xa_air_ra_compute_weights/3, xa_air_ra_iv_weight/2, xa_air_ra_iv_density/2, xa_air_ra_lx_assign/5, xa_air_ra_evict_one_w/4, xa_air_ra_lx_find_evict/11, xa_air_ra_lx_weights/1, xa_air_ra_lx_with_weights/2, xa_air_ra_vid_rep/2, xa_air_ra_param_prefs/6, xa_air_ra_add_prefs/4, xa_air_ra_prefer_entry_params/3, xa_air_ra_lx_partner/8, xa_air_ra_lx_partner_idxs/4, xa_air_ra_lx_count_eq/3, xa_air_ra_lx_partner_best/8, xa_air_ra_lx_context/5, xa_air_ra_lx_pos_masks/4, xa_air_ra_lx_pos_masks_v/4, xa_air_ra_lx_soft_vec/5, xa_air_ra_lx_clob_mask/2, xa_air_ra_lx_xp_mask/5, xa_air_ra_lx_span_mask/5, xa_air_ra_lx_cand_code/2, xa_air_ra_lx_cand_idx/3, xa_air_ra_lx_evict_or_spill/5, xa_air_ra_ls_step/3, xa_air_ra_lx_step_live/6, xa_air_ra_lx_step_hints/9, xa_air_ra_lx_step_rest/9, xa_air_ra_ls_loop/3, xa_air_ra_lx_init_st/2, xa_air_ra_lx_nils/2, xa_air_ra_collect_used_regs_map/5, xa_air_ra_filter_ordered_used/3, xa_air_ra_offset_gc_loc_map/7, xa_air_ra_lower_uses/5, xa_air_ra_lower_defs/7, xa_air_ra_lower_insts/7, xa_air_ra_lower_constraints_blks/6, xa_air_ra_raw_layout_stats/5, xa_air_ra_mk_saved_root_slots/3, xa_air_ra_live_across_ae_locs/4, xa_air_ra_scrub_locs_for_ae/8, xa_air_ra_build_scrub_plan/5, xa_air_ra_find_pos_blk_rest/3, xa_air_ra_ae_mark_uses/3, xa_air_ra_ae_kill_vids/2, xa_air_ra_ae_mscan/6, xa_air_ra_ae_mark_ec_pairs/3, xa_air_ra_ae_mark_ecs/3, xa_air_ra_ae_push_succs/3, xa_air_ra_ae_unseen/3, xa_air_ra_ae_seen_add/2, xa_air_ra_ae_pass_loop/7, xa_air_ra_ae_post_cstk_pre/5, xa_air_ra_ae_post_abn_suf/6, xa_air_ra_ae_post_succs/3, xa_air_ra_ae_add_live_vids/3, xa_air_ra_ae_add_ec_pairs/2, xa_air_ra_ae_add_ecs/3, xa_air_ra_ae_succs_live_out/5, xa_air_ra_ae_bwd_scan/4, xa_air_ra_ae_exact_live_locs/7, xa_air_ra_ae_any_abn_p/4, xa_air_ra_build_scrub_plan_abn/11, xa_air_ra_ae_live_pass/8, xa_air_ra_ae_span_cands/5, xa_air_ra_ae_live_locs/3, xa_air_ra_ae_count_insts/4, xa_air_ra_build_scrub_plan_fast_cs/11, xa_air_ra_build_scrub_plan_fast/10, xa_air_ra_parcopy_tag_loc/3, xa_air_ra_map_ec_pairs/4, xa_air_ra_resolve_blk_ecs/6, xa_air_ra_resolve_all_parcopies/6, xa_air_ra_offset_gc_loc_only/5, xa_air_ra_build_simd_vrep_map/4, xa_air_ra_has_any_ecs_p/2, xa_air_ra_build_vrep_map/4, xa_air_ra_span_csps_loop/4, xa_air_ra_span_csps/3, xa_air_ra_save_add/4, xa_air_ra_save_group/7, xa_air_ra_ranges_keep_across/3, xa_air_ra_save_assign/6, xa_air_ra_save_plan_loop/7, xa_air_ra_build_save_plan/6, xa_air_ra_filter_mask_used/4, xa_air_ra_finalize_frame_and_res_opts/12, xa_air_ra_finalize_frame_and_res_used/13, xa_air_ra_finalize_frame_and_res_live/14, xa_air_ra_scan_allocas_insts/5, xa_air_ra_scan_allocas_blks/5, xa_air_ra_scan_allocas/1, xa_air_ra_single_blk_p/1, xa_air_ra_uses_has_unfixed_p/1, xa_air_ra_insts_may_stage_p/3, xa_air_ra_blks_may_stage_p/3, xa_air_ra_mfn_may_stage_p/1, xa_air_ra_minsts_no_live_in_p/4, xa_air_ra_opnds_defined_p/2, xa_air_ra_opnds_add_defs/2, xa_air_ra_sinkable_exit_p/3, xa_air_ra_sink_exits_loop/5, xa_air_ra_lin_order/1, xa_air_ra_unique_preds_loop/5, xa_air_ra_unique_preds_succs/5, xa_air_ra_trap_cands/4, xa_air_ra_hoistable_trap_p/4, xa_air_ra_minsts_flag_p/4, xa_air_ra_trap_hoist_map/9, xa_air_ra_hoist_traps_loop/5, xa_air_ra_allocate_opts/3, xa_air_ra_allocate/2, xa_air_ra_remat_imm_p/2, xa_air_ra_remat_scan_insts/6, xa_air_ra_remat_fact_vars/2, xa_air_ra_remat_arg_vars/2, xa_air_ra_remat_mark_bad/3, xa_air_ra_remat_scan_blks/6, xa_air_ra_remat_spilled/7, xa_air_ra_remat_subst_vars/3, xa_air_ra_remat_subst_blkref/2, xa_air_ra_remat_subst_args/3, xa_air_ra_remat_clones/7, xa_air_ra_remat_fresh/4, xa_air_ra_remat_all_vars/2, xa_air_ra_remat_blk_insts/9, xa_air_ra_remat_blks/8, xa_air_ra_remat_fn/4, xa_air_ra_remat_vregs_per_slot/0, xa_air_ra_remat_any_val_slot_p/4, xa_air_ra_remat_better_p/2, xa_air_ra_remat_sp_op_p/1, xa_air_ra_remat_sp_defs/7, xa_air_ra_remat_sp_scan/6, xa_air_ra_remat_sp_uses/7, xa_air_ra_remat_sp_blk/10, xa_air_ra_remat_sp_split/7, xa_air_ra_remat_presplit/2]).
 
 %% Returns true when a parallel-copy location is a stack/memory slot (`gc-slot`, `raw-slot`, `simd-slot`, or `scratch-slot`).
 xa_air_ra_parcopy_slot_p(Loc) ->
@@ -3923,6 +3923,615 @@ xa_air_ra_allocate_opts(Mfn, Target, NeedMovesP) ->
 %% Full linear-scan register allocator entry point with move-list generation enabled.
 xa_air_ra_allocate(Mfn, Target) ->
     xa_air_ra_allocate_opts(Mfn, Target, true).
+
+%% True when an `h.const` operand is a non-pointer immediate one instruction materializes on `tname`: nil, or a
+%% fixnum whose tagged word fits a sign-extended imm32 (x86-64) or one movz/movn (AArch64).
+xa_air_ra_remat_imm_p(A, Tname) ->
+    case (not (is_list(A) andalso A =/= [])) of
+        true -> nil;
+        false -> case (al_car(A) =:= 'imm-nil') of
+            true -> true;
+            false -> case ((al_car(A) =:= 'imm-i') andalso al_pairp(al_cdr(A)) andalso is_number(al_nth(1, A))) of
+                true -> N = al_nth(1, A),
+                case (Tname =:= "x86-64") of
+                    true -> ((N >= -268435456) andalso (N < 268435456));
+                    false -> ((N >= -8192) andalso (N < 8192))
+                end;
+                false -> nil
+            end
+        end
+    end.
+
+%% Scans one block for rematerializable constant definitions (`name -> inst`) and for names that must stay
+%% unsplit (referenced by a fact or by the pinned `h.refine`, which must open its block, or defined more than once).
+% -spec xa_air_ra_remat_scan_insts(any(), integer(), integer(), any(), any(), any()) -> any().
+xa_air_ra_remat_scan_insts(Insts, I, N, Tname, Defs, Bad) ->
+    case (I >= N) of
+        true -> [Defs, Bad];
+        false ->
+            Ins = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Dsts = xa_air_inst_dsts(Ins),
+            Args = xa_air_inst_args(Ins),
+            Pinned = (Op =:= "h.refine"),
+            Bad1 = xa_air_ra_remat_mark_bad(
+                xa_air_ra_remat_fact_vars(xa_air_inst_facts(Ins), nil),
+                case al_truthy(Pinned) of
+                    true -> xa_air_ra_remat_arg_vars(Args, nil);
+                    false -> nil
+                end,
+                Bad
+            ),
+            Cand = case (Op =:= "h.const") of
+                true ->
+                    case (is_list(Dsts) andalso Dsts =/= []) of
+                        true ->
+                            case al_null(al_cdr(Dsts)) of
+                                true ->
+                                    case (al_str(al_nth(1, al_car(Dsts))) =:= "val") of
+                                        true ->
+                                            case (is_list(Args) andalso Args =/= []) of
+                                                true ->
+                                                    case al_null(al_cdr(Args)) of
+                                                        true ->
+                                                            xa_air_ra_remat_imm_p(al_car(Args), Tname);
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            Dn = case al_truthy(Cand) of
+                true -> al_nth(0, al_car(Dsts));
+                false -> nil
+            end,
+            xa_air_ra_remat_scan_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                Tname,
+                case (al_truthy(Cand) andalso (not maps:is_key(Dn, Defs))) of
+                    true -> al_put(Defs, Dn, Ins);
+                    false -> Defs
+                end,
+                case (al_truthy(Cand) andalso maps:is_key(Dn, Defs)) of
+                    true -> al_put(Bad1, Dn, true);
+                    false -> Bad1
+                end
+            )
+    end.
+
+%% Variable names mentioned by `len-of` facts.
+xa_air_ra_remat_fact_vars(Facts, Acc) ->
+    case (Facts =:= nil orelse Facts =:= []) of
+        true -> Acc;
+        false -> case (al_pairp(al_car(Facts)) andalso
+            al_pairp(al_cdr(al_car(Facts))) andalso
+            is_list(al_nth(1, al_car(Facts)))) of
+            true -> xa_air_ra_remat_fact_vars(al_cdr(Facts), al_cons(al_nth(1, al_car(Facts)), Acc));
+            false -> xa_air_ra_remat_fact_vars(al_cdr(Facts), Acc)
+        end
+    end.
+
+%% Variable names referenced directly by an operand list.
+xa_air_ra_remat_arg_vars(Args, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> Acc;
+        false -> case (al_pairp(al_car(Args)) andalso (al_car(al_car(Args)) =:= var)) of
+            true -> xa_air_ra_remat_arg_vars(al_cdr(Args), al_cons(al_nth(1, al_car(Args)), Acc));
+            false -> xa_air_ra_remat_arg_vars(al_cdr(Args), Acc)
+        end
+    end.
+
+%% Adds two name lists to the must-not-split set.
+xa_air_ra_remat_mark_bad(Xs, Ys, Bad) ->
+    case (not (Xs =:= nil orelse Xs =:= [])) of
+        true -> xa_air_ra_remat_mark_bad(al_cdr(Xs), Ys, al_put(Bad, al_car(Xs), true));
+        false -> case (not (Ys =:= nil orelse Ys =:= [])) of
+            true -> xa_air_ra_remat_mark_bad(nil, al_cdr(Ys), al_put(Bad, al_car(Ys), true));
+            false -> Bad
+        end
+    end.
+
+%% Scans every block, returning `(defs bad)` as in xa-air-ra-remat-scan-insts.
+% -spec xa_air_ra_remat_scan_blks(any(), integer(), integer(), any(), any(), any()) -> any().
+xa_air_ra_remat_scan_blks(Blocks, B, Nb, Tname, Defs, Bad) ->
+    case (B >= Nb) of
+        true -> [Defs, Bad];
+        false ->
+            Insts = xa_air_blk_insts(al_at(Blocks, B)),
+            R = xa_air_ra_remat_scan_insts(Insts, 0, al_len(Insts), Tname, Defs, Bad),
+            xa_air_ra_remat_scan_blks(Blocks, al_wrap((B + 1)), Nb, Tname, al_nth(0, R), al_nth(1, R))
+    end.
+
+%% Names of spilled vregs (stack-slot locations in `loc-map`) that are rematerializable constants.
+% -spec xa_air_ra_remat_spilled(any(), integer(), integer(), any(), any(), any(), any()) -> any().
+xa_air_ra_remat_spilled(Vregs, I, N, LocMap, Defs, Bad, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Vr = al_at(Vregs, I),
+            Nm = al_at(Vr, 1),
+            Loc = maps:get(al_at(Vr, 0), LocMap, nil),
+            xa_air_ra_remat_spilled(
+                Vregs,
+                al_wrap((I + 1)),
+                N,
+                LocMap,
+                Defs,
+                Bad,
+                case (al_truthy(xa_air_ra_any_slot_p(Loc)) andalso
+                    maps:is_key(Nm, Defs) andalso
+                    (not maps:is_key(Nm, Bad))) of
+                    true -> al_put(Acc, Nm, true);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Rewrites the variables of an edge-argument list through the clone map `cm` (name -> clone name).
+xa_air_ra_remat_subst_vars(Args, Cm, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            A = al_car(Args),
+            xa_air_ra_remat_subst_vars(
+                al_cdr(Args),
+                Cm,
+                al_cons(case ((is_list(A) andalso A =/= []) andalso
+                    (al_car(A) =:= var) andalso
+                    maps:is_key(al_nth(1, A), Cm)) of
+                    true -> [var, maps:get(al_nth(1, A), Cm, nil)];
+                    false -> A
+                end, Acc)
+            )
+    end.
+
+%% Rewrites a `blk-ref` operand's edge arguments through the clone map.
+xa_air_ra_remat_subst_blkref(R, Cm) ->
+    case ((is_list(R) andalso R =/= []) andalso (al_car(R) =:= 'blk-ref')) of
+        true -> ['blk-ref', al_nth(1, R), xa_air_ra_remat_subst_vars(al_nth(2, R), Cm, nil)];
+        false -> R
+    end.
+
+%% Rewrites one operand list, replacing references to split names by the clone names in `cm` (name -> clone).
+xa_air_ra_remat_subst_args(Args, Cm, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            A = al_car(Args),
+            Na = case (not (is_list(A) andalso A =/= [])) of
+                true -> A;
+                false -> case ((al_car(A) =:= var) andalso maps:is_key(al_nth(1, A), Cm)) of
+                    true -> [var, maps:get(al_nth(1, A), Cm, nil)];
+                    false -> case (al_car(A) =:= 'blk-ref') of
+                        true -> xa_air_ra_remat_subst_blkref(A, Cm);
+                        false -> case (al_car(A) =:= 'sw-arm') of
+                            true -> ['sw-arm', al_nth(1, A), xa_air_ra_remat_subst_blkref(al_nth(2, A), Cm)];
+                            false -> A
+                        end
+                    end
+                end
+            end,
+            xa_air_ra_remat_subst_args(al_cdr(Args), Cm, al_cons(Na, Acc))
+    end.
+
+%% For the split names referenced by `args`, emits one fresh clone of each constant onto `acc` (reversed instruction
+%% list) and returns `(acc clone-map taken)`.
+xa_air_ra_remat_clones(Vns, Split, Defs, Valtbl, Taken, Acc, Cm) ->
+    case (Vns =:= nil orelse Vns =:= []) of
+        true -> [Acc, Cm, Taken];
+        false -> case ((not maps:is_key(al_car(Vns), Split)) orelse maps:is_key(al_car(Vns), Cm)) of
+            true -> xa_air_ra_remat_clones(al_cdr(Vns), Split, Defs, Valtbl, Taken, Acc, Cm);
+            false -> Vn = al_car(Vns),
+            Ci = maps:get(Vn, Defs, nil),
+            Nn = xa_air_ra_remat_fresh(Vn, 0, Valtbl, Taken),
+            Clone = xa_air_mk_inst(
+                [[Nn, "val"]],
+                "h.const",
+                xa_air_inst_args(Ci),
+                xa_air_inst_facts(Ci),
+                xa_air_inst_src(Ci),
+                xa_air_inst_attrs(Ci)
+            ),
+            xa_air_ra_remat_clones(
+                al_cdr(Vns),
+                Split,
+                Defs,
+                Valtbl,
+                al_put(Taken, Nn, true),
+                al_cons(Clone, Acc),
+                al_put(Cm, Vn, Nn)
+            )
+        end
+    end.
+
+%% Fresh clone name `vn_rmK` absent from the value table and from names already taken.
+% -spec xa_air_ra_remat_fresh(any(), integer(), any(), any()) -> any().
+xa_air_ra_remat_fresh(Vn, K, Valtbl, Taken) ->
+    Cand = (Vn ++ ("_rm" ++ number_to_string(K))),
+    case (maps:is_key(Cand, Valtbl) orelse maps:is_key(Cand, Taken)) of
+        true -> xa_air_ra_remat_fresh(Vn, al_wrap((K + 1)), Valtbl, Taken);
+        false -> Cand
+    end.
+
+%% All variable names referenced by an operand list, including edge arguments and switch arms (worklist walk).
+xa_air_ra_remat_all_vars(Args, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> Acc;
+        false ->
+            A = al_car(Args),
+            case (not (is_list(A) andalso A =/= [])) of
+                true -> xa_air_ra_remat_all_vars(al_cdr(Args), Acc);
+                false -> case (al_car(A) =:= var) of
+                    true -> xa_air_ra_remat_all_vars(al_cdr(Args), al_cons(al_nth(1, A), Acc));
+                    false -> case (al_car(A) =:= 'blk-ref') of
+                        true -> xa_air_ra_remat_all_vars(xa_append_fast(al_nth(2, A), al_cdr(Args)), Acc);
+                        false -> case (al_car(A) =:= 'sw-arm') of
+                            true -> xa_air_ra_remat_all_vars(al_cons(al_nth(2, A), al_cdr(Args)), Acc);
+                            false -> xa_air_ra_remat_all_vars(al_cdr(Args), Acc)
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Splits one block: drops the split constants' original definitions and clones them before every use.
+%% Returns `(new-insts-vec new-term taken)`.
+% -spec xa_air_ra_remat_blk_insts(any(), integer(), integer(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_ra_remat_blk_insts(Insts, I, N, Term, Split, Defs, Valtbl, Taken, Acc) ->
+    case (I >= N) of
+        true ->
+            R = xa_air_ra_remat_clones(
+                xa_air_ra_remat_all_vars(xa_air_term_args(Term), nil),
+                Split,
+                Defs,
+                Valtbl,
+                Taken,
+                Acc,
+                #{}
+            ),
+            [
+                xa_air_list_to_vec(lists:reverse(al_nth(0, R))),
+                case (al_len(al_nth(1, R)) =:= 0) of
+                    true -> Term;
+                    false ->
+                        xa_air_mk_term(
+                            xa_air_term_op(Term),
+                            xa_air_ra_remat_subst_args(xa_air_term_args(Term), al_nth(1, R), nil),
+                            xa_air_term_src(Term),
+                            xa_air_term_attrs(Term)
+                        )
+                end,
+                al_nth(2, R)
+            ];
+        false ->
+            Ins = al_at(Insts, I),
+            Dsts = xa_air_inst_dsts(Ins),
+            Self = ((is_list(Dsts) andalso Dsts =/= []) andalso
+                al_null(al_cdr(Dsts)) andalso
+                maps:is_key(al_nth(0, al_car(Dsts)), Split)),
+            case al_truthy(Self) of
+                true -> xa_air_ra_remat_blk_insts(Insts, al_wrap((I + 1)), N, Term, Split, Defs, Valtbl, Taken, Acc);
+                false ->
+                    Args = xa_air_inst_args(Ins),
+                    R_1 = xa_air_ra_remat_clones(xa_air_ra_remat_all_vars(Args, nil), Split, Defs, Valtbl, Taken, Acc, #{}),
+                    Nins = case (al_len(al_nth(1, R_1)) =:= 0) of
+                        true -> Ins;
+                        false ->
+                            xa_air_mk_inst(
+                                Dsts,
+                                xa_air_inst_op(Ins),
+                                xa_air_ra_remat_subst_args(Args, al_nth(1, R_1), nil),
+                                xa_air_inst_facts(Ins),
+                                xa_air_inst_src(Ins),
+                                xa_air_inst_attrs(Ins)
+                            )
+                    end,
+                    xa_air_ra_remat_blk_insts(
+                        Insts,
+                        al_wrap((I + 1)),
+                        N,
+                        Term,
+                        Split,
+                        Defs,
+                        Valtbl,
+                        al_nth(2, R_1),
+                        al_cons(Nins, al_nth(0, R_1))
+                    )
+            end
+    end.
+
+%% Splits every block of a function.
+% -spec xa_air_ra_remat_blks(any(), integer(), integer(), any(), any(), any(), any(), any()) -> any().
+xa_air_ra_remat_blks(Blocks, B, Nb, Split, Defs, Valtbl, Taken, Acc) ->
+    case (B >= Nb) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            R = xa_air_ra_remat_blk_insts(
+                Insts,
+                0,
+                al_len(Insts),
+                xa_air_blk_term(Blk),
+                Split,
+                Defs,
+                Valtbl,
+                Taken,
+                nil
+            ),
+            xa_air_ra_remat_blks(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Split,
+                Defs,
+                Valtbl,
+                al_nth(2, R),
+                al_cons(xa_air_mk_blk(
+                    xa_air_blk_id(Blk),
+                    xa_air_blk_name(Blk),
+                    xa_air_blk_params(Blk),
+                    al_nth(0, R),
+                    al_nth(1, R),
+                    xa_air_blk_attrs(Blk)
+                ), Acc)
+            )
+    end.
+
+%% Rematerialization rewrite of AIR-L function `air-fn` after allocation `ra-res` of its MIR `mfn` on `target`:
+%% returns the split function when some spilled vreg is a rematerializable constant (within the retry cost bound
+%% xa-air-ra-remat-vregs-per-slot), else nil.
+xa_air_ra_remat_fn(AirFn, Mfn, RaRes, Target) ->
+    Vregs = al_at(Mfn, 2),
+    LocMap = xa_air_ra_res_loc_map(RaRes),
+    case (not al_truthy(xa_air_ra_remat_any_val_slot_p(Vregs, 0, al_len(Vregs), LocMap))) of
+        true -> nil;
+        false ->
+            Blocks = xa_air_fn_blocks(AirFn),
+            Nb = al_len(Blocks),
+            Sc = xa_air_ra_remat_scan_blks(Blocks, 0, Nb, xa_air_ra_tgt_name(Target), #{}, #{}),
+            Split = case (al_len(al_nth(0, Sc)) =:= 0) of
+                true -> #{};
+                false -> xa_air_ra_remat_spilled(Vregs, 0, al_len(Vregs), LocMap, al_nth(0, Sc), al_nth(1, Sc), #{})
+            end,
+            case ((al_len(Split) =:= 0) orelse
+                (al_len(Vregs) > al_wrap((xa_air_ra_remat_vregs_per_slot() * al_len(Split))))) of
+                true -> nil;
+                false ->
+                    xa_air_opt_rebuild_fn(
+                        AirFn,
+                        xa_air_ra_remat_blks(Blocks, 0, Nb, Split, al_nth(0, Sc), xa_air_fn_valtbl(AirFn), #{}, nil)
+                    )
+            end
+    end.
+
+%% Cost bound of the spill-driven retry, which re-runs MIR construction and allocation: it runs only while the
+%% function has at most this many vregs per rematerializable spilled constant (large functions with one stray
+%% constant spill keep their slot instead of doubling their allocation time).
+% -spec xa_air_ra_remat_vregs_per_slot() -> integer().
+xa_air_ra_remat_vregs_per_slot() ->
+    48.
+
+%% True when some `val` vreg was given a stack slot (the only kind a rematerializable constant can be).
+% -spec xa_air_ra_remat_any_val_slot_p(any(), integer(), integer(), any()) -> any().
+xa_air_ra_remat_any_val_slot_p(Vregs, I, N, LocMap) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case ((al_at(al_at(Vregs, I), 2) =:= "val") andalso
+            al_truthy(xa_air_ra_any_slot_p(maps:get(al_at(al_at(Vregs, I), 0), LocMap, nil)))) of
+            true -> true;
+            false -> xa_air_ra_remat_any_val_slot_p(Vregs, al_wrap((I + 1)), N, LocMap)
+        end
+    end.
+
+%% True when the rematerialized allocation `ra1` is no worse than `ra0`: a frame no larger (fewer slots).
+xa_air_ra_remat_better_p(Ra0, Ra1) ->
+    (xa_air_ra_res_total_frame_bytes(Ra1) =< xa_air_ra_res_total_frame_bytes(Ra0)).
+
+%% True for AIR-L calls and the region/safepoint ops that stay `h.*` after lowering, across which a live `val` needs a
+%% root register or a GC slot. A heuristic only: cloning a constant is correct wherever its uses are. The inline
+%% `l.alloc` fast path keeps registers (its slow path saves them through the RA save plan).
+xa_air_ra_remat_sp_op_p(Op) ->
+    case (al_len(Op) < 4) of
+        true -> nil;
+        false -> case (al_at(Op, 0) =:= 99) of
+            true -> ((al_at(Op, 1) =:= 97) andalso (al_at(Op, 2) =:= 108));
+            false -> case (al_at(Op, 0) =:= 104) of
+                true -> ((Op =:= "h.arena.exit") orelse (Op =:= "h.catch.exit") orelse (Op =:= "h.mv.call"));
+                false -> nil
+            end
+        end
+    end.
+
+%% Pass 1 over one block: records the running safepoint count at each candidate definition (`name -> (b k)`) and
+%% returns `(defpos total)`.
+% -spec xa_air_ra_remat_sp_defs(any(), integer(), integer(), integer(), integer(), any(), any()) -> any().
+xa_air_ra_remat_sp_defs(Insts, I, N, B, K, Defs, Defpos) ->
+    case (I >= N) of
+        true -> [Defpos, K];
+        false ->
+            Ins = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Dsts = xa_air_inst_dsts(Ins),
+            Dn = case ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts))) of
+                true -> al_nth(0, al_car(Dsts));
+                false -> nil
+            end,
+            Dp = case ((not (Dn =:= nil orelse Dn =:= [])) andalso maps:is_key(Dn, Defs)) of
+                true -> al_put(Defpos, Dn, [B, K]);
+                false -> Defpos
+            end,
+            xa_air_ra_remat_sp_defs(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                B,
+                case al_truthy(xa_air_ra_remat_sp_op_p(Op)) of
+                    true -> al_wrap((K + 1));
+                    false -> K
+                end,
+                Defs,
+                Dp
+            )
+    end.
+
+%% Pass 1 over all blocks: `(defpos totals)` with `totals` mapping block -> safepoint count.
+% -spec xa_air_ra_remat_sp_scan(any(), integer(), integer(), any(), any(), any()) -> any().
+xa_air_ra_remat_sp_scan(Blocks, B, Nb, Defs, Defpos, Totals) ->
+    case (B >= Nb) of
+        true -> [Defpos, Totals];
+        false ->
+            Insts = xa_air_blk_insts(al_at(Blocks, B)),
+            R = xa_air_ra_remat_sp_defs(Insts, 0, al_len(Insts), B, 0, Defs, Defpos),
+            xa_air_ra_remat_sp_scan(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Defs,
+                al_nth(0, R),
+                al_put(Totals, B, al_nth(1, R))
+            )
+    end.
+
+%% Adds to `split` the candidates among `vns` whose value is live across a safepoint at a use in block `b` after `k`
+%% safepoints: a later safepoint in the defining block, or any safepoint before the use (in either block).
+% -spec xa_air_ra_remat_sp_uses(any(), integer(), integer(), any(), any(), any(), any()) -> any().
+xa_air_ra_remat_sp_uses(Vns, B, K, Defpos, Totals, Bad, Split) ->
+    case (Vns =:= nil orelse Vns =:= []) of
+        true -> Split;
+        false ->
+            Vn = al_car(Vns),
+            Dp = maps:get(Vn, Defpos, nil),
+            Cross = case (not (Dp =:= nil orelse Dp =:= [])) of
+                true ->
+                    case (not maps:is_key(Vn, Bad)) of
+                        true ->
+                            case (al_nth(0, Dp) =:= B) of
+                                true -> (K > al_nth(1, Dp));
+                                false -> ((K > 0) orelse (maps:get(al_nth(0, Dp), Totals, nil) > al_nth(1, Dp)))
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            xa_air_ra_remat_sp_uses(
+                al_cdr(Vns),
+                B,
+                K,
+                Defpos,
+                Totals,
+                Bad,
+                case al_truthy(Cross) of
+                    true -> al_put(Split, Vn, true);
+                    false -> Split
+                end
+            )
+    end.
+
+%% Pass 2 over one block's instructions and terminator, collecting safepoint-crossing constants.
+% -spec xa_air_ra_remat_sp_blk(any(), integer(), integer(), any(), integer(), integer(), any(), any(), any(), any()) -> any().
+xa_air_ra_remat_sp_blk(Insts, I, N, Term, B, K, Defpos, Totals, Bad, Split) ->
+    case (I >= N) of
+        true ->
+            case (Term =:= nil orelse Term =:= []) of
+                true -> Split;
+                false ->
+                    xa_air_ra_remat_sp_uses(
+                        xa_air_ra_remat_all_vars(xa_air_term_args(Term), nil),
+                        B,
+                        K,
+                        Defpos,
+                        Totals,
+                        Bad,
+                        Split
+                    )
+            end;
+        false ->
+            Ins = al_at(Insts, I),
+            S1 = xa_air_ra_remat_sp_uses(
+                xa_air_ra_remat_all_vars(xa_air_inst_args(Ins), nil),
+                B,
+                K,
+                Defpos,
+                Totals,
+                Bad,
+                Split
+            ),
+            xa_air_ra_remat_sp_blk(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                Term,
+                B,
+                case al_truthy(xa_air_ra_remat_sp_op_p(al_str(xa_air_inst_op(Ins)))) of
+                    true -> al_wrap((K + 1));
+                    false -> K
+                end,
+                Defpos,
+                Totals,
+                Bad,
+                S1
+            )
+    end.
+
+%% Pass 2 over all blocks.
+% -spec xa_air_ra_remat_sp_split(any(), integer(), integer(), any(), any(), any(), any()) -> any().
+xa_air_ra_remat_sp_split(Blocks, B, Nb, Defpos, Totals, Bad, Split) ->
+    case (B >= Nb) of
+        true -> Split;
+        false ->
+            Blk = al_at(Blocks, B),
+            xa_air_ra_remat_sp_split(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Defpos,
+                Totals,
+                Bad,
+                xa_air_ra_remat_sp_blk(
+                    xa_air_blk_insts(Blk),
+                    0,
+                    al_len(xa_air_blk_insts(Blk)),
+                    xa_air_blk_term(Blk),
+                    B,
+                    0,
+                    Defpos,
+                    Totals,
+                    Bad,
+                    Split
+                )
+            )
+    end.
+
+%% Pre-allocation rematerialization: clones every cheap constant whose value is live across a call or safepoint at
+%% its uses (where it would otherwise occupy a root register or a GC slot), so the common case needs no second
+%% allocation. Returns the function unchanged when no constant crosses a safepoint.
+xa_air_ra_remat_presplit(AirFn, Target) ->
+    Blocks = xa_air_fn_blocks(AirFn),
+    Nb = al_len(Blocks),
+    Sc = xa_air_ra_remat_scan_blks(Blocks, 0, Nb, xa_air_ra_tgt_name(Target), #{}, #{}),
+    case (al_len(al_nth(0, Sc)) =:= 0) of
+        true -> AirFn;
+        false ->
+            P1 = xa_air_ra_remat_sp_scan(Blocks, 0, Nb, al_nth(0, Sc), #{}, #{}),
+            Split = xa_air_ra_remat_sp_split(Blocks, 0, Nb, al_nth(0, P1), al_nth(1, P1), al_nth(1, Sc), #{}),
+            case (al_len(Split) =:= 0) of
+                true -> AirFn;
+                false ->
+                    xa_air_opt_rebuild_fn(
+                        AirFn,
+                        xa_air_ra_remat_blks(Blocks, 0, Nb, Split, al_nth(0, Sc), xa_air_fn_valtbl(AirFn), #{}, nil)
+                    )
+            end
+    end.
 
 %% Alien semantics helpers
 
