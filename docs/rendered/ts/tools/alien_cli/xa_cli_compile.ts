@@ -337,17 +337,17 @@ export function xacDebugInfoModeErr(opts: XacOpts): unknown {
 }
 
 /**
- * `(old . new)` pairs of the `--debug-prefix-map OLD=NEW` values, in command-line order, a relative OLD made
- * absolute against the working directory `cwd` (the debug info only holds absolute paths; the compiler normalizes
- * `.` and `..` segments when it matches).
+ * `(old . new)` pairs of the `--debug-prefix-map OLD=NEW` values in command-line order, OLD kept as given: the
+ * compiler resolves it against the compilation directory, while an OLD made absolute here could gain an `=` from
+ * that directory and match nothing once the object path re-splits `--debug-map OLD=NEW` at its first `=`.
  */
-export function xacDebugMaps(cwd: string, rev: unknown, acc: unknown): unknown {
+export function xacDebugMaps(rev: unknown, acc: unknown): unknown {
   if ((rev === null)) {
     return acc;
   } else {
     const v = head(rev);
     const e = stringFind(v, "=", 0n);
-    return xacDebugMaps(cwd, tail(rev), cons(cons(xacCallerPath(cwd, al_sub(v, 0n, e)), al_sub(v, al_wrap((e + 1n)), al_len(v))), acc));
+    return xacDebugMaps(tail(rev), cons(cons(al_sub(v, 0n, e), al_sub(v, al_wrap((e + 1n)), al_len(v))), acc));
   }
 }
 
@@ -415,7 +415,8 @@ export function xacStrLtP(a: string, b: string, i: bigint): boolean {
 
 /**
  * Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
- * shards, plus `xa_comp_mod.aln` and its `xa_comp_mod_*.aln` shards (trampolines, init program, runtime data labels).
+ * shards, plus `xa_comp_mod.aln`, its `xa_comp_mod_*.aln` shards (trampolines, init program, runtime data labels),
+ * and `xa_stdlib_embed.aln` (the embedded standard library functions).
  */
 export function xacDebugRtNames(names: unknown, acc: XacStrlist): XacStrlist {
   if ((names === null)) {
@@ -427,6 +428,7 @@ export function xacDebugRtNames(names: unknown, acc: XacStrlist): XacStrlist {
         al_truthy(xacStrEndsWithP(n, ".aln")) &&
         (al_equal(n, "xa_comp_mod.aln") ||
           al_truthy(xacStartsWithP(n, "xa_comp_mod_")) ||
+          al_equal(n, "xa_stdlib_embed.aln") ||
           (al_truthy(xacStartsWithP(n, "xa_air_rt")) && (stringFind(n, "_tmpl", 0n) < 0n))))
         ? xacStrInsert(n, acc)
         : acc
@@ -479,7 +481,7 @@ export function xacDebugParts(opts: XacOpts, compiler: string): readonly unknown
       : cons(entry, xacDebugImportPaths(opts, cwd, entry))
   );
   const rt = xacDebugRtSources(cwd, compiler);
-  return [cwd, prog, tail(rt), xacDebugMaps(cwd, opts.get("debug-prefix-map-rev"), null), head(rt)];
+  return [cwd, prog, tail(rt), xacDebugMaps(opts.get("debug-prefix-map-rev"), null), head(rt)];
 }
 
 /** Alien list literal of `(old . new)` string pairs. */
