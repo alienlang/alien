@@ -139,22 +139,19 @@
            ((s i64-vec) (ntt-vec (cbd-vec (i64-vec-make n 0) 0 sigma 0 k eta) 0 k))
            ((e i64-vec) (ntt-vec (cbd-vec (i64-vec-make n 0) 0 sigma k k eta) 0 k))
            ((tv !i64-vec) (matvec (i64-vec-make n 0) a s k 0 nil))
-           ((tv !i64-vec) (ntt/freeze-at (ntt/add-at (ntt/tomont-at tv 0 n) 0 e 0 n) 0 n))
+           ((tv !i64-vec) (ntt/tomont-add-freeze-at tv 0 e 0 n))
            (ek (cat (ntt/byte-encode tv 0 n 12) rho)))
       (make-kemkeys ek (ntt/byte-encode s 0 n 12))))
 
-  ;; Finish one encrypted polynomial vector: inverse NTT, add the noise, canonicalize and Compress_d.
+  ;; Finish one encrypted polynomial vector: inverse NTT, then fused add + freeze + Compress_d.
   (def- finish-vec ((v !i64-vec) (count i64) (noise i64-vec) (d i64)) -> !i64-vec
-    (let* ((n (fx* count 256))
-           ((v !i64-vec) (ntt/add-at (invntt-vec v 0 count) 0 noise 0 n)))
-      (ntt/compress-at (ntt/freeze-at v 0 n) 0 n d)))
+    (ntt/add-freeze-compress-at (invntt-vec v 0 count) 0 noise 0 (fx* count 256) d))
 
-  ;; K-PKE.Encrypt(ek, m, r): c1 = ByteEncode_du(Compress_du(u)), c2 = ByteEncode_dv(Compress_dv(v)).
-  (def- pke-encrypt ((ek str) (m str) (r str) (p Params)) -> str
+  ;; K-PKE.Encrypt(ek, m, r) given the already-decoded t-hat vector tt.
+  (def- pke-encrypt-tt ((tt i64-vec) (rho str) (m str) (r str) (p Params)) -> str
     (let* ((k (params-k p))
            (n (fx* k 256))
-           ((tt i64-vec) (ntt/byte-decode ek 0 n 12 (i64-vec-make n 0) 0))
-           (a (gen-matrix (sub ek (fx* 384 k) (fx+ (fx* 384 k) 32)) k))
+           (a (gen-matrix rho k))
            ((rr i64-vec) (ntt-vec (cbd-vec (i64-vec-make n 0) 0 r 0 k (params-eta1 p)) 0 k))
            ((e1 i64-vec) (cbd-vec (i64-vec-make n 0) 0 r k k 2))
            ((mu !i64-vec) (ntt/byte-decode m 0 256 1 (i64-vec-make 256 0) 0))
@@ -164,6 +161,13 @@
            ((u !i64-vec) (finish-vec (matvec (i64-vec-make n 0) a rr k 0 t) k e1 (params-du p)))
            ((v !i64-vec) (finish-vec (ntt/basemul-acc-at (i64-vec-make 256 0) 0 tt 0 256 rr 0 k) 1 e2 (params-dv p))))
       (cat (ntt/byte-encode u 0 n (params-du p)) (ntt/byte-encode v 0 256 (params-dv p)))))
+
+  ;; K-PKE.Encrypt(ek, m, r): c1 = ByteEncode_du(Compress_du(u)), c2 = ByteEncode_dv(Compress_dv(v)).
+  (def- pke-encrypt ((ek str) (m str) (r str) (p Params)) -> str
+    (let* ((k (params-k p))
+           (n (fx* k 256))
+           ((tt i64-vec) (ntt/byte-decode ek 0 n 12 (i64-vec-make n 0) 0)))
+      (pke-encrypt-tt tt (sub ek (fx* 384 k) (fx+ (fx* 384 k) 32)) m r p)))
 
   ;; K-PKE.Decrypt(dk_pke, c): m = ByteEncode_1(Compress_1(v - NTT^-1(s-hat^T o NTT(u)))).
   (def- pke-decrypt ((dkp str) (ct str) (p Params)) -> str
@@ -177,8 +181,8 @@
            ((v !i64-vec) (ntt/decompress-at v 0 256 dv))
            ((s i64-vec) (ntt/byte-decode dkp 0 n 12 (i64-vec-make n 0) 0))
            ((mp i64-vec) (ntt/invntt-at (ntt/basemul-acc-at (i64-vec-make 256 0) 0 s 0 256 u 0 k) 0))
-           ((w !i64-vec) (ntt/freeze-at (ntt/sub-at v 0 mp 0 256) 0 256)))
-      (ntt/byte-encode (ntt/compress-at w 0 256 1) 0 256 1)))
+           ((w !i64-vec) (ntt/sub-freeze-compress-at v 0 mp 0 256 1)))
+      (ntt/byte-encode w 0 256 1)))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. ML-KEM internal algorithms (FIPS 203 Algorithms 16-18)
@@ -189,11 +193,6 @@
     (let* ((kp (pke-keygen d p))
            (ek (kemkeys-ek kp)))
       (make-kemkeys ek (cat (kemkeys-dk kp) ek (sha3/sha3-256 ek) z))))
-
-  ;; ML-KEM.Encaps_internal(ek, m): (K, r) = G(m || H(ek)), c = K-PKE.Encrypt(ek, m, r).
-  (def- kem-encaps ((ek str) (m str) (p Params)) -> KemEnc
-    (let ((kr (sha3/sha3-512 (cat m (sha3/sha3-256 ek)))))
-      (make-kemenc (pke-encrypt ek m (sub kr 32 64) p) (sub kr 0 32))))
 
   ;; ML-KEM.Decaps_internal(dk, c) with implicit rejection: re-encrypt m', compare c with c' in constant time and
   ;; select K' or K-bar = J(z || c) through a mask, never branching on the comparison.
@@ -228,12 +227,20 @@
       (res/Err "mlkem: seed must be 64 bytes (d || z)")))
 
   ;; Validated Encaps_internal: 32-byte m and a valid encapsulation key (fail closed otherwise).
+  ;; Decodes t-hat once for both the Section 7.2 modulus check and K-PKE.Encrypt.
   (def- encaps-checked ((ek str) (m str) (p Params)) -> (res/Result KemEnc str)
     (cond
       ((not (fx= (len m) 32)) (res/Err "mlkem: message m must be 32 bytes"))
       ((not (fx= (len ek) (ek-len p))) (res/Err "mlkem: encapsulation key has the wrong length"))
-      ((not (ek-valid ek p)) (res/Err "mlkem: encapsulation key coefficient >= q (modulus check failed)"))
-      (t (res/Ok (kem-encaps ek m p)))))
+      (t
+       (let* ((k (params-k p))
+              (n (fx* k 256))
+              ((tt i64-vec) (ntt/byte-decode ek 0 n 12 (i64-vec-make n 0) 0)))
+         (if (not (fx= (ntt/count-ge-q tt 0 n) 0))
+           (res/Err "mlkem: encapsulation key coefficient >= q (modulus check failed)")
+           (let ((kr (sha3/sha3-512 (cat m (sha3/sha3-256 ek)))))
+             (res/Ok (make-kemenc (pke-encrypt-tt tt (sub ek (fx* 384 k) (fx+ (fx* 384 k) 32)) m (sub kr 32 64) p)
+                                  (sub kr 0 32)))))))))
 
   ;; Validated Decaps: FIPS 203 Section 7.3 ciphertext and key length checks plus the H(ek) hash check.
   (def- decaps-checked ((dk str) (ct str) (p Params)) -> (res/Result str str)
