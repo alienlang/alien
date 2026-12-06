@@ -3,8 +3,9 @@
   (cond
     ((and (symbolp hdr) (not (null hdr)))
      (let* ((raw (str hdr))
+            (_sp (xae-t15-chk-no-lead-space raw))
             (low (string-downcase raw)))
-       (if (or (fx= (len raw) 0) (xae-sym-bang-p hdr) (xae-user-type-name-clash-p hdr))
+       (if (or (fx= (len raw) 0) (xae-sym-bang-p hdr) (xae-user-type-name-clash-p hdr) (xae-t15-kw-sym-p low))
          (xae-raise (cat "Type error: invalid type alias name " raw))
          (vec low 0 nil))))
     ((pairp hdr)
@@ -15,9 +16,10 @@
         (xae-raise "Type error: invalid type alias header"))
        (t
         (let* ((raw (str (car hdr)))
+               (_sp (xae-t15-chk-no-lead-space raw))
                (low (string-downcase raw)))
           (cond
-            ((or (fx= (len raw) 0) (xae-sym-bang-p (car hdr)) (xae-user-type-name-clash-p (car hdr)))
+            ((or (fx= (len raw) 0) (xae-sym-bang-p (car hdr)) (xae-user-type-name-clash-p (car hdr)) (xae-t15-kw-sym-p low))
              (xae-raise (cat "Type error: invalid type alias name " raw)))
             ((not (pairp (cdr hdr)))
              (xae-raise (cat "Type error: generic " low " expects at least 1 type parameter")))
@@ -71,6 +73,7 @@
            acc
            (cons s acc)))))
     ((xae-t12-quote-type-p texpr) acc)
+    ((xae-t15-record-form-p texpr) (xae-t15-alias-refs-record texpr tpset smap acc))
     ((xae-t12-refine-p texpr smap tpset) (xae-alias-refs-loop (car texpr) tpset smap acc))
     ((and (pairp texpr) (fx>= (xae-proper-list-len-loop texpr 0) 0) (symbolp (car texpr)) (not (null (car texpr))))
      (let* ((hd (car texpr))
@@ -173,9 +176,10 @@
      (let ((s (string-downcase (str texpr))))
        (cond
          ((xae-sym-bang-p texpr)
-          (if intarg
-            (xae-raise "Type error: uniqueness annotation ! is only allowed at top level")
-            (progn (xae-check-bang-type texpr) t)))
+          (cond
+            (intarg (xae-raise "Type error: uniqueness annotation ! is only allowed at top level"))
+            ((equal s "!record") (xae-raise "Type error: !record must be applied as (!record (:k T) ...)"))
+            (t (progn (xae-check-bang-type texpr) t))))
          ((xae-atomic-type-sym-p texpr)
           (if (and intarg (or (equal s "t") (equal s "nil") (equal s "_")))
             (xae-raise (cat "Type error: invalid type argument " s))
@@ -202,6 +206,7 @@
               (n (xae-proper-list-len-loop args 0)))
          (cond
            ((xae-t12-quote-type-p texpr) (progn (xae-t12-chk-singleton texpr) t))
+           ((xae-t15-record-head-p s) (xae-t15-validate-record texpr smap tpset effset intarg isb 0))
            ((xae-t12-refine-p texpr smap tpset) (xae-t12-validate-refine texpr smap tpset effset))
            ((and isb intarg)
             (xae-raise "Type error: uniqueness annotation ! is only allowed at top level"))
@@ -286,6 +291,7 @@
                                    (if (fx= ar 1) " type argument, got " " type arguments, got ") (str n)))
                    (xae-validate-targ-list-pos args (xae-lookup-tdecl-params s smap)
                      (not (null (xae-lookup-alias s smap))) s smap tpset effset)))
+                ((xae-t15-assoc-proj-valid-p s args smap tpset effset) t)
                 ((xae-known-type-sym-p hd)
                  (xae-raise (cat "Type error: type " s " expects 0 type arguments, got " (str n))))
                 (t
@@ -428,6 +434,7 @@
            (cond
                ((fx< (xae-proper-list-len-loop args 0) 0) (values texpr 1 b0))
              ((xae-t12-quote-type-p texpr) (values texpr 1 b0))
+             ((xae-t15-record-form-p texpr) (xae-t15-expand-record-in texpr smap tpset submap visiting b0))
              ((xae-t12-refine-p texpr smap tpset)
               (bind (eb bsz b1) (xae-expand-type-in (car texpr) smap tpset submap visiting b0)
                 (values (xae-t12-refine-merge eb (cadr texpr) (cddr texpr) smap tpset) (fx+ bsz 1) b1)))
@@ -740,6 +747,7 @@
             (n (xae-proper-list-len-loop args 0)))
        (cond
          ((xae-t12-quote-type-p expr) (not (null (xae-t12-singleton-name expr))))
+         ((xae-t15-record-head-p s) (xae-t15-record-type-expr-p expr smap tpset))
          ((xae-t12-refine-p expr smap tpset) (xae-type-expr-p (car expr) smap tpset))
          ((and is-bang (equal s "vec"))
           (and (or (fx= n 1) (and (fx= n 2) (xae-vec-len-ok-p (cadr args))))
@@ -774,8 +782,9 @@
                (xae-type-expr-p (cadr args) smap tpset)))
          (t
           (let ((ar (xae-lookup-tdecl-arity raw-s smap)))
-            (and (not (null ar)) (fx> ar 0) (fx= n ar)
-                 (xae-targ-list-p args smap tpset)))))))
+            (or (and (not (null ar)) (fx> ar 0) (fx= n ar)
+                     (xae-targ-list-p args smap tpset))
+                (xae-t15-assoc-proj-shape-p raw-s args smap tpset)))))))
     (t nil)))
 
 ;; Shape check for the arguments of a user-declared parameterized type, allowing effect arguments
@@ -1252,6 +1261,7 @@
        (let ((hs (xae-unbang-type-str (car typ))))
          (cond
            ((xae-t12-quote-type-p typ) (xae-t12-singleton-pt typ))
+           ((equal hs "record") (xae-t15-norm-record typ tpset smap))
            ((xae-t12-refine-p typ smap tpset) (xae-norm-type (car typ) tpset smap))
            ((equal hs "vec")
             (let ((as (cdr typ)))
@@ -1393,6 +1403,7 @@
     ((xae-str-pfx-p pt "opt:") (cat "(? " (xae-type-expected-name (xae-opt-inner-pt pt)) ")"))
     ((xae-str-pfx-p pt "tup:") (cat "(tuple " (sub pt 4 (len pt)) ")"))
     ((xae-str-pfx-p pt "sym:") (cat "'" (sub pt 4 (len pt))))
+    ((xae-str-pfx-p pt "rec:") (sub pt 4 (len pt)))
     ((xae-t12-lenvar-pt-p pt) (xae-t12-lenvar-name pt))
     ((stringp pt) pt)
     (t "any")))
@@ -1464,6 +1475,7 @@
      (let ((n (xae-parse-uint-loop pt 5 (len pt) 0)))
        (and (fx>= n 0) (u8-vecp v) (fx= (u8-vec-len v) n))))
     ((xae-str-pfx-p pt "sym:") (xae-t12-singleton-ok-p pt v))
+    ((xae-str-pfx-p pt "rec:") (xae-t15-rec-ok-p pt v smap))
     ((xae-t12-lenvar-pt-p pt) (xae-type-ok-p (xae-t12-lenvar-head pt) v smap))
     ((and (stringp pt) (fx> (len pt) 4) (equal (sub pt 0 4) "tup:"))
      (let ((tn (xae-parse-uint-loop pt 4 (len pt) 0)))
