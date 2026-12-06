@@ -5,6 +5,7 @@
 (import exp.ml.num :as num)
 (import exp.sjson :as json)
 (import exp.sh :as sh)
+(import exp.ml.runtime :as rt)
 (import exp.str :as sx)
 
 ;; Fails a test with a single useful assertion message.
@@ -590,24 +591,38 @@ with torch.inference_mode():
     (benchmark-only! bin dir)))
 
 ;; Generates the fixtures and builds the CLI once, then runs the assertions with cleanup on failure.
-(def- run-in-temp! ((py str) (runner str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+(def- run-in-temp! ((py str) (runner str) (daemon str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((gen (sys-exec (list py "-c" (fixture-python) dir) ""))
          (_ (check (cat "PyTorch fixtures: " (str (at gen 2))) (fx= (at gen 0) 0)))
          (build (sys-exec (list runner "--lib-dir" "lib" "--build-only" "tools/scripts/alien-recsys-import.aln") ""))
          (_ (check (cat "build CLI: " (str (at build 2))) (fx= (at build 0) 0)))
-         (bin (sx/trim (at build 1))))
-    (check "compiled CLI executable" (sh/exec-p bin))
-    (integration! bin dir)))
+         (bin (sx/trim (at build 1)))
+         (wrap (sh/path-join dir "cli-wrap.sh"))
+         (_ (check "compiled CLI executable" (sh/exec-p bin)))
+         (_ (write-file wrap (cat "#!/bin/sh\nexport ALIEN_ML_RT_BIN=\"" daemon "\"\nexec \"" bin "\" \"$@\"\n")))
+         (cm (sys-exec (list "chmod" "+x" wrap) ""))
+         (_ (check "chmod CLI wrapper" (fx= (at cm 0) 0))))
+    (integration! wrap dir)))
 
 ;; Preflights optional tools, keeps native parser tests unconditional, and prints explicit skips.
+(def- resolve-daemon! () -> (list str) (!io !fs !fs-ro !exec !try)
+  (let ((ov (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (fx> (len ov) 0)
+      (if (if (sx/starts-with ov "/") (sh/exec-p ov) (sh/which ov)) (list "ok" ov) (list "skip" "alien-ml-rt not found"))
+      (let ((rb (rt/rt-build-daemon "." nil)))
+        (if (eq (car rb) 'ok)
+          (let ((p (str (cdr rb))))
+            (list "ok" (if (sx/starts-with p "/") p (sh/path-join (sh/cwd) p))))
+          (list "skip" (cat "rt-build-daemon: " (str (cdr rb)))))))))
+
 (def- torch-tests! () -> bool (!io !fs !fs-ro !exec !try !dyn)
   (let* ((py (python-bin)) (root (sh/cwd)) (runner (sh/path-join root "build/alien-run"))
-         (daemon (sh/getenv-or "ALIEN_ML_RT_BIN" (sh/path-join root "build/alien-ml-rt"))))
+         (dres (resolve-daemon!)))
     (cond
       ((null py) (progn (print "[SKIP] PyTorch import parity: Python not found (set ALIEN_SERVE_BENCH_PYTHON)") t))
       ((not (sh/exec-p runner)) (progn (print "[SKIP] PyTorch import parity: build/alien-run not found") t))
-      ((not (if (sx/starts-with daemon "/") (sh/exec-p daemon) (sh/which daemon)))
-       (progn (print "[SKIP] PyTorch import parity: alien-ml-rt not found") t))
+      ((not (equal (at dres 0) "ok"))
+       (progn (print (cat "[SKIP] PyTorch import parity: " (at dres 1))) t))
       ((null (sh/sys-which "mktemp")) (progn (print "[SKIP] PyTorch import parity: mktemp not found") t))
       ((null (sh/sys-which "chmod")) (progn (print "[SKIP] PyTorch import parity: chmod not found") t))
       ((null (sh/sys-which "rm")) (progn (print "[SKIP] PyTorch import parity: rm not found") t))
@@ -615,7 +630,7 @@ with torch.inference_mode():
            (if (fx= (at probe 0) 4) (progn (print "[SKIP] PyTorch import parity: torch not found") t)
              (let* ((_ (check (cat "Python preflight failed: " (str (at probe 2))) (fx= (at probe 0) 0)))
                     (dir (sh/mktemp-dir "alien-pt-import"))
-                    (r (xa-try (lambda () (run-in-temp! py runner dir)))))
+                    (r (xa-try (lambda () (run-in-temp! py runner (at dres 1) dir)))))
                (check "remove PyTorch fixtures" (sh/rm-rf dir))
                (check (str (at r 1)) (eq (at r 0) 'ok)))))))))
 
