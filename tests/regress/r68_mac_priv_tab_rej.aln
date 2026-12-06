@@ -1,0 +1,32 @@
+;; regress: modes=o1,o2,gc64k
+;; A private name a packed lookup-table line cannot hold (a |...| name with a tab) is still found by the macro privacy
+;; check, through the exact fallback entries of the privacy map.
+
+(module r68tb
+  (export get)
+  (def- p0 () 0) (def- p1 () 1) (def- p2 () 2) (def- p3 () 3) (def- p4 () 4) (def- p5 () 5) (def- p6 () 6) (def- p7 () 7) (def- p8 () 8) (def- p9 () 9) (def- p10 () 10) (def- p11 () 11) (def- p12 () 12) (def- p13 () 13) (def- p14 () 14) (def- p15 () 15) (def- p16 () 16) (def- p17 () 17) (def- p18 () 18) (def- p19 () 19)
+  (def- p20 () 20) (def- p21 () 21) (def- p22 () 22) (def- p23 () 23) (def- p24 () 24) (def- p25 () 25) (def- p26 () 26) (def- p27 () 27) (def- p28 () 28) (def- p29 () 29) (def- p30 () 30) (def- p31 () 31) (def- p32 () 32) (def- p33 () 33) (def- p34 () 34) (def- p35 () 35) (def- p36 () 36) (def- p37 () 37) (def- p38 () 38) (def- p39 () 39)
+  (def- p40 () 40) (def- p41 () 41) (def- p42 () 42) (def- p43 () 43) (def- p44 () 44) (def- p45 () 45) (def- p46 () 46) (def- p47 () 47) (def- p48 () 48) (def- p49 () 49) (def- p50 () 50) (def- p51 () 51) (def- p52 () 52) (def- p53 () 53) (def- p54 () 54) (def- p55 () 55) (def- p56 () 56) (def- p57 () 57) (def- p58 () 58) (def- p59 () 59)
+  (def- p60 () 60) (def- p61 () 61) (def- p62 () 62) (def- p63 () 63) (def- p64 () 64) (def- p65 () 65) (def- p66 () 66) (def- p67 () 67) (def- p68 () 68) (def- p69 () 69) (def- p70 () 70) (def- p71 () 71) (def- p72 () 72) (def- p73 () 73) (def- p74 () 74) (def- p75 () 75) (def- p76 () 76) (def- p77 () 77) (def- p78 () 78) (def- p79 () 79)
+  (def- p80 () 80) (def- p81 () 81) (def- p82 () 82) (def- p83 () 83) (def- p84 () 84) (def- p85 () 85) (def- p86 () 86) (def- p87 () 87) (def- p88 () 88) (def- p89 () 89) (def- p90 () 90) (def- p91 () 91) (def- p92 () 92) (def- p93 () 93) (def- p94 () 94) (def- p95 () 95) (def- p96 () 96) (def- p97 () 97) (def- p98 () 98) (def- p99 () 99)
+  (def- p100 () 100) (def- p101 () 101) (def- p102 () 102) (def- p103 () 103) (def- p104 () 104) (def- p105 () 105) (def- p106 () 106) (def- p107 () 107) (def- p108 () 108) (def- p109 () 109) (def- p110 () 110) (def- p111 () 111) (def- p112 () 112) (def- p113 () 113) (def- p114 () 114) (def- p115 () 115) (def- p116 () 116) (def- p117 () 117) (def- p118 () 118) (def- p119 () 119)
+  (def- p120 () 120) (def- p121 () 121) (def- p122 () 122) (def- p123 () 123) (def- p124 () 124) (def- p125 () 125) (def- p126 () 126) (def- p127 () 127) (def- p128 () 128) (def- p129 () 129) (def- p130 () 130) (def- p131 () 131) (def- p132 () 132) (def- p133 () 133) (def- p134 () 134) (def- p135 () 135) (def- p136 () 136) (def- p137 () 137) (def- p138 () 138) (def- p139 () 139)
+  (def- p140 () 140) (def- p141 () 141) (def- p142 () 142) (def- p143 () 143) (def- p144 () 144) (def- p145 () 145) (def- p146 () 146) (def- p147 () 147) (def- p148 () 148) (def- p149 () 149) (def- p150 () 150) (def- p151 () 151) (def- p152 () 152) (def- p153 () 153) (def- p154 () 154) (def- p155 () 155) (def- p156 () 156) (def- p157 () 157) (def- p158 () 158) (def- p159 () 159)
+  (def- p160 () 160) (def- p161 () 161) (def- p162 () 162) (def- p163 () 163) (def- p164 () 164) (def- p165 () 165) (def- p166 () 166) (def- p167 () 167) (def- p168 () 168) (def- p169 () 169) (def- p170 () 170) (def- p171 () 171) (def- p172 () 172) (def- p173 () 173) (def- p174 () 174) (def- p175 () 175) (def- p176 () 176) (def- p177 () 177) (def- p178 () 178) (def- p179 () 179)
+  (def- p180 () 180) (def- p181 () 181) (def- p182 () 182) (def- p183 () 183) (def- p184 () 184) (def- p185 () 185) (def- p186 () 186) (def- p187 () 187) (def- p188 () 188) (def- p189 () 189) (def- p190 () 190) (def- p191 () 191) (def- p192 () 192) (def- p193 () 193) (def- p194 () 194) (def- p195 () 195) (def- p196 () 196) (def- p197 () 197) (def- p198 () 198) (def- p199 () 199)
+  (def- p200 () 200) (def- p201 () 201) (def- p202 () 202) (def- p203 () 203) (def- p204 () 204) (def- p205 () 205) (def- p206 () 206) (def- p207 () 207) (def- p208 () 208) (def- p209 () 209) (def- p210 () 210) (def- p211 () 211) (def- p212 () 212) (def- p213 () 213) (def- p214 () 214) (def- p215 () 215) (def- p216 () 216) (def- p217 () 217) (def- p218 () 218) (def- p219 () 219)
+  (def- p220 () 220) (def- p221 () 221) (def- p222 () 222) (def- p223 () 223) (def- p224 () 224) (def- p225 () 225) (def- p226 () 226) (def- p227 () 227) (def- p228 () 228) (def- p229 () 229) (def- p230 () 230) (def- p231 () 231) (def- p232 () 232) (def- p233 () 233) (def- p234 () 234) (def- p235 () 235) (def- p236 () 236) (def- p237 () 237) (def- p238 () 238) (def- p239 () 239)
+  (def- p240 () 240) (def- p241 () 241) (def- p242 () 242) (def- p243 () 243) (def- p244 () 244) (def- p245 () 245) (def- p246 () 246) (def- p247 () 247) (def- p248 () 248) (def- p249 () 249) (def- p250 () 250) (def- p251 () 251) (def- p252 () 252) (def- p253 () 253) (def- p254 () 254) (def- p255 () 255) (def- p256 () 256) (def- p257 () 257) (def- p258 () 258) (def- p259 () 259)
+  (def- p260 () 260) (def- p261 () 261) (def- p262 () 262) (def- p263 () 263) (def- p264 () 264) (def- p265 () 265) (def- p266 () 266) (def- p267 () 267) (def- p268 () 268) (def- p269 () 269) (def- p270 () 270) (def- p271 () 271) (def- p272 () 272) (def- p273 () 273) (def- p274 () 274) (def- p275 () 275) (def- p276 () 276) (def- p277 () 277) (def- p278 () 278) (def- p279 () 279)
+  (def- p280 () 280) (def- p281 () 281) (def- p282 () 282) (def- p283 () 283) (def- p284 () 284) (def- p285 () 285) (def- p286 () 286) (def- p287 () 287) (def- p288 () 288) (def- p289 () 289) (def- p290 () 290) (def- p291 () 291) (def- p292 () 292) (def- p293 () 293) (def- p294 () 294) (def- p295 () 295) (def- p296 () 296) (def- p297 () 297) (def- p298 () 298) (def- p299 () 299)
+  (def- |w	x| () 41)
+  (def get () (+ (|w	x|) (p1))))
+
+(module r68tl
+  (export leak)
+  ;; Emits a call of the tab-named private function of r68tb, computed at expansion time.
+  (defmacro leak () (list (sym (cat "r68tb/w" (cat (bytes-byte 9) "x"))))))
+
+(import r68tl :as tl)
+
+(def main () (tl/leak))
