@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 145 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 163 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_o2_has_raw_struct_defuns/2, xa_o2_mod_has_raw_struct_p/1, xa_o2_noalloc_builtin1_p/1, xa_o2_noalloc_builtin2_p/3, xa_o2_noalloc_builtin_p/3, xa_o2_noalloc_push_cond/3, xa_o2_noalloc_push_case/3, xa_o2_noalloc_letstar_step/4, xa_o2_noalloc_body_loop/4, xa_o2_noalloc_body_ok_p/5, xa_o2_mres_build/3, xa_o2_noalloc_seed_with/6, xa_o2_noalloc_fixpt_step/7, xa_o2_noalloc_fixpt/4, xa_o2_compute_noalloc_with/3, xa_o2_total_seed_cands_with/9, xa_o2_total_candset_loop/2, xa_o2_total_cand_ok_p/6, xa_o2_total_prefilter/7, xa_o2_total_round_step/9, xa_o2_total_rounds/7, xa_o2_compute_totaltbl_with/2, xa_o2_ptypes_guard_free_p/1, xa_o2_total_guard_free/4, xa_o2_bce_ctr_typ_p/1, xa_o2_bce_len_op_typ/1, xa_o2_bce_ge0_len_op_p/1, xa_o2_bce_unshad_bi_p/3, xa_o2_bce_avl_true/2, xa_o2_bce_del_key/2, xa_o2_bce_env_shad/1, xa_o2_bce_env_tenv/1, xa_o2_bce_env_ge0/1, xa_o2_bce_env_lelen/1, xa_o2_bce_env_ltbnd/1, xa_o2_bce_env_maxk/1, xa_o2_bce_env_mk/6, xa_o2_bce_pred_typ/1, xa_o2_bce_add_ltbnd/3, xa_o2_bce_add_lelen/3, xa_o2_bce_add_maxk/3, xa_o2_bce_cmp_op/2, xa_o2_bce_fx_cmp_op_p/1, xa_o2_bce_known_fix_p/2, xa_o2_bce_len_call_var/4, xa_o2_bce_narrow_cmp_lt/7, xa_o2_bce_narrow_cmp_eq/6, xa_o2_bce_narrow_push/3, xa_o2_bce_narrow_loop/4, xa_o2_bce_narrow/5, xa_o2_bce_var_bounded_p/2, xa_o2_bce_ltbnd_bounded_p/2, xa_o2_bce_expr_bounded_p/4, xa_o2_bce_add_ge0_pair_p/5, xa_o2_bce_arg_ge0_p/4, xa_o2_bce_expr_lelen_pairs/4, xa_o2_bce_wrap_any_vars/2, xa_o2_bce_lelen_match_vk_p/4, xa_o2_bce_names_to_set/2, xa_o2_bce_filter_lelen_vals/3, xa_o2_bce_filter_ltbnd_vals/3, xa_o2_bce_purge_keys/5, xa_o2_bce_purge_targets_benv/2, xa_o2_bce_clear_names_benv/2, xa_o2_bce_shadow_names_benv/3, xa_o2_bce_bind_one_fact/7, xa_o2_bce_add_lelen_list/3, xa_o2_bce_count_bnd/3, xa_o2_bce_bind_let_facts/7, xa_o2_bce_self_pair_ok_p/5, xa_o2_bce_self_filter_lelen/5, xa_o2_bce_filter_ext_lelen/7, xa_o2_bce_self_lelen_ub_p/5, xa_o2_bce_has_pj_in_pairs_p/3, xa_o2_bce_self_step_ge0_p/7, xa_o2_bce_merge_self_ge0/8, xa_o2_bce_merge_ext_ge0/6, xa_o2_bce_mark_esc/2, xa_o2_bce_flags_all_zero_p/1, xa_o2_bce_record_call/10, xa_o2_bce_push_list/4, xa_o2_bce_push_andor/7, xa_o2_bce_push_cond/7, xa_o2_bce_push_case/4, xa_o2_bce_push_letstar/8, xa_o2_bce_push_list_tbl/5, xa_o2_bce_scan_loop/9, xa_o2_bce_seed_lelen/8, xa_o2_bce_seed_lelen_k/7, xa_o2_bce_seed_ge0/5, xa_o2_bce_any_ge0_p/1, xa_o2_bce_init_cands_with/10, xa_o2_bce_seed_fn_lelen/3, xa_o2_bce_seed_fn_ge0/3, xa_o2_bce_fn_benv0/5, xa_o2_bce_scan_defuns_with/9, xa_o2_bce_run_pass_with/10, xa_o2_bce_changed_names/4, xa_o2_bce_fixpt_dirty_with/11, xa_o2_bce_fixpt_with/11, xa_o2_bce_collect_ge0/3, xa_o2_bce_collect_lelen/3, xa_o2_bce_finalize/4, xa_o2_compute_bcetbl_with/4, xa_o2_fbip_seed_all/13, xa_o2_fbip_union_cands/6, xa_o2_fbip_filter_callers/4, xa_o2_lintbl_fbip/8, xa_o2_lintbl_task/1, xa_o2_compute_lintbl_mres/7, xa_ast_depth_push_vec/4, xa_ast_depth_scan_list/4, xa_ast_depth_loop/2, xa_ast_exceeds_depth_p/2, xa_ast_equal_push_vec/4, xa_ast_equal_step/3, xa_ast_equal_p/2, xa_o2_rw_keep_frec_p/1, xa_o2_rw_build_stubs/3, xa_o2_precompute_noalloc_retcnts/5, xa_o2_rw_collect_items/5, xa_o2_rw_chunk_loop/13, xa_o2_rw_chunk_worker/1, xa_o2_split_names_loop/5, xa_o2_mk_rw_tasks_loop/13, xa_o2_apply_rw_updates_mres/5, xa_o2_merge_rw_vec_mres/7, xa_o2_rw_defuns_par_mres/14, xa_o2_transform_mod_mres_opts/3, xa_o2_str_in_list_p/2, xa_o2_param_mlin_p/3, xa_o2_param_rlin_p/3, xa_o2_pre_cap_guard/2, xa_o2_pre_call_cap_guard/3, xa_o2_pre_let_bnds_ok_p/1, xa_o2_pre_push_letstar/4, xa_o2_pre_push_cond/5, xa_o2_pre_push_case/3, xa_o2_pre_special_call_p/2, xa_o2_pre_check_call/9, xa_o2_pre_loop/5, xa_o2_pre_check_defuns_with/5, xa_o2_pre_seed_ffi_externs/2, xa_o2_precheck_mod_with/2, xa_o2_f64abi_count_f64/4]).
+-export([xa_o2_has_raw_struct_defuns/2, xa_o2_mod_has_raw_struct_p/1, xa_o2_noalloc_builtin1_p/1, xa_o2_noalloc_builtin2_p/3, xa_o2_noalloc_builtin_p/3, xa_o2_noalloc_push_cond/3, xa_o2_noalloc_push_case/3, xa_o2_noalloc_letstar_step/4, xa_o2_noalloc_body_loop/4, xa_o2_noalloc_body_ok_p/5, xa_o2_mres_build/3, xa_o2_noalloc_seed_with/6, xa_o2_noalloc_fixpt_step/7, xa_o2_noalloc_fixpt/4, xa_o2_compute_noalloc_with/3, xa_o2_total_seed_cands_with/9, xa_o2_total_candset_loop/2, xa_o2_total_cand_ok_p/6, xa_o2_total_prefilter/7, xa_o2_total_round_step/9, xa_o2_total_rounds/7, xa_o2_compute_totaltbl_with/2, xa_o2_ptypes_guard_free_p/1, xa_o2_total_guard_free/4, xa_o2_bce_ctr_typ_p/1, xa_o2_bce_len_op_typ/1, xa_o2_bce_ge0_len_op_p/1, xa_o2_bce_unshad_bi_p/3, xa_o2_bce_avl_true/2, xa_o2_bce_del_key/2, xa_o2_bce_env_shad/1, xa_o2_bce_env_tenv/1, xa_o2_bce_env_ge0/1, xa_o2_bce_env_lelen/1, xa_o2_bce_env_ltbnd/1, xa_o2_bce_env_maxk/1, xa_o2_bce_env_mk/6, xa_o2_bce_pred_typ/1, xa_o2_bce_add_ltbnd/3, xa_o2_bce_add_lelen/3, xa_o2_bce_add_maxk/3, xa_o2_bce_cmp_op/2, xa_o2_bce_fx_cmp_op_p/1, xa_o2_bce_known_fix_p/2, xa_o2_bce_len_call_var/4, xa_o2_bce_narrow_cmp_lt/7, xa_o2_bce_narrow_cmp_eq/6, xa_o2_bce_narrow_push/3, xa_o2_bce_narrow_loop/4, xa_o2_bce_narrow/5, xa_o2_bce_var_bounded_p/2, xa_o2_bce_ltbnd_bounded_p/2, xa_o2_bce_expr_bounded_p/4, xa_o2_bce_add_ge0_pair_p/5, xa_o2_bce_arg_ge0_p/4, xa_o2_bce_expr_lelen_pairs/4, xa_o2_bce_wrap_any_vars/2, xa_o2_bce_lelen_match_vk_p/4, xa_o2_bce_names_to_set/2, xa_o2_bce_filter_lelen_vals/3, xa_o2_bce_filter_ltbnd_vals/3, xa_o2_bce_purge_keys/5, xa_o2_bce_purge_targets_benv/2, xa_o2_bce_clear_names_benv/2, xa_o2_bce_shadow_names_benv/3, xa_o2_bce_bind_one_fact/7, xa_o2_bce_add_lelen_list/3, xa_o2_bce_count_bnd/3, xa_o2_bce_bind_let_facts/7, xa_o2_bce_self_pair_ok_p/5, xa_o2_bce_self_filter_lelen/5, xa_o2_bce_filter_ext_lelen/7, xa_o2_bce_self_lelen_ub_p/5, xa_o2_bce_has_pj_in_pairs_p/3, xa_o2_bce_self_step_ge0_p/7, xa_o2_bce_merge_self_ge0/9, xa_o2_bce_merge_ext_ge0/6, xa_o2_bce_mark_esc/2, xa_o2_bce_flags_all_zero_p/1, xa_o2_bce_record_call/11, xa_o2_bce_push_list/4, xa_o2_bce_push_andor/7, xa_o2_bce_push_cond/7, xa_o2_bce_push_case/4, xa_o2_bce_push_letstar/8, xa_o2_bce_push_list_tbl/5, xa_o2_bce_scan_loop/9, xa_o2_bce_seed_lelen/8, xa_o2_bce_seed_lelen_k/7, xa_o2_bce_seed_ge0/5, xa_o2_bce_any_ge0_p/1, xa_o2_bce_vec_typ_p/1, xa_o2_bce_seed_eql/3, xa_o2_bce_seed_eql_j/7, xa_o2_bce_seed_eql_k/7, xa_o2_bce_rel_param_ok_p/4, xa_o2_bce_name_count/3, xa_o2_bce_seed_lenk/6, xa_o2_bce_caller_info/3, xa_o2_bce_arg_ptype/4, xa_o2_bce_ptype_of/3, xa_o2_bce_same_var_p/3, xa_o2_bce_ext_eql_p/5, xa_o2_bce_self_pass_p/4, xa_o2_bce_eql_filter/8, xa_o2_bce_lenk_filter/8, xa_o2_bce_rel_merge/9, xa_o2_bce_collect_eql/3, xa_o2_bce_collect_lenk/3, xa_o2_bce_init_cands_with/10, xa_o2_bce_seed_fn_lelen/3, xa_o2_bce_seed_fn_ge0/3, xa_o2_bce_fn_benv0/5, xa_o2_bce_scan_defuns_with/9, xa_o2_bce_run_pass_with/10, xa_o2_bce_changed_names/4, xa_o2_bce_fixpt_dirty_with/11, xa_o2_bce_fixpt_with/11, xa_o2_bce_collect_ge0/3, xa_o2_bce_collect_lelen/3, xa_o2_bce_finalize/4, xa_o2_compute_bcetbl_with/4, xa_o2_fbip_seed_all/13, xa_o2_fbip_union_cands/6, xa_o2_fbip_filter_callers/4, xa_o2_lintbl_fbip/8, xa_o2_lintbl_task/1, xa_o2_compute_lintbl_mres/7, xa_ast_depth_push_vec/4, xa_ast_depth_scan_list/4, xa_ast_depth_loop/2, xa_ast_exceeds_depth_p/2, xa_ast_equal_push_vec/4, xa_ast_equal_step/3, xa_ast_equal_p/2, xa_o2_rw_keep_frec_p/1, xa_o2_rw_build_stubs/3, xa_o2_precompute_noalloc_retcnts/5, xa_o2_rw_collect_items/5, xa_o2_rw_chunk_loop/13, xa_o2_rw_chunk_worker/1, xa_o2_split_names_loop/5, xa_o2_mk_rw_tasks_loop/13, xa_o2_apply_rw_updates_mres/5, xa_o2_merge_rw_vec_mres/7, xa_o2_rw_defuns_par_mres/14, xa_o2_transform_mod_mres_opts/3, xa_o2_str_in_list_p/2, xa_o2_param_mlin_p/3, xa_o2_param_rlin_p/3, xa_o2_pre_cap_guard/2, xa_o2_pre_call_cap_guard/3, xa_o2_pre_let_bnds_ok_p/1, xa_o2_pre_push_letstar/4, xa_o2_pre_push_cond/5, xa_o2_pre_push_case/3, xa_o2_pre_special_call_p/2, xa_o2_pre_check_call/9, xa_o2_pre_loop/5, xa_o2_pre_check_defuns_with/5, xa_o2_pre_seed_ffi_externs/2, xa_o2_precheck_mod_with/2, xa_o2_f64abi_count_f64/4]).
 
 %% Scans all module functions to detect whether any raw unboxed struct is constructed.
 xa_o2_has_raw_struct_defuns(Names, Funs) ->
@@ -1679,7 +1679,7 @@ xa_o2_bce_has_pj_in_pairs_p(Pj, Pnames, Lepairs) ->
     end.
 
 %% Proves a self-recursive step `(fx+ i k)` (`1 <= k <= 1024`) stays `>= 0` without overflow because `i` is
-%% `ge0` and upper-bounded.
+%% `ge0` and upper-bounded (by a parameter's length, a bounded parameter, or a constant `maxk`).
 xa_o2_bce_self_step_ge0_p(Arg, Pn, Pshad, Benv, Lepairs, Funs, Pnames) ->
     case (al_null((is_list(Arg) andalso Arg =/= [])) orelse al_null(is_atom(al_car(Arg)))) of
         true -> nil;
@@ -1703,12 +1703,16 @@ xa_o2_bce_self_step_ge0_p(Arg, Pn, Pshad, Benv, Lepairs, Funs, Pnames) ->
                         true ->
                             Lhit = xa_avl_get(Pn, xa_o2_bce_env_ltbnd(Benv)),
                             Ge0 = xa_o2_bce_env_ge0(Benv),
-                            case (not (Lhit =:= nil orelse Lhit =:= [])) of
+                            case al_truthy(xa_o2_bce_avl_true(Pn, Ge0)) of
                                 true ->
-                                    case al_truthy(xa_o2_bce_avl_true(Pn, Ge0)) of
-                                        true ->
-                                            xa_o2_bce_self_lelen_ub_p(al_cdr(Lhit), Pshad, Ge0, Lepairs, Pnames);
-                                        false -> nil
+                                    case xa_o2_bce_avl_true(Pn, xa_o2_bce_env_maxk(Benv)) of
+                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                        _ ->
+                                            case (not (Lhit =:= nil orelse Lhit =:= [])) of
+                                                true ->
+                                                    xa_o2_bce_self_lelen_ub_p(al_cdr(Lhit), Pshad, Ge0, Lepairs, Pnames);
+                                                false -> nil
+                                            end
                                     end;
                                 false -> nil
                             end;
@@ -1720,8 +1724,9 @@ xa_o2_bce_self_step_ge0_p(Arg, Pn, Pshad, Benv, Lepairs, Funs, Pnames) ->
     end.
 
 %% Intersects `ge0` parameter flags on a self-recursive call, allowing unchanged pass-through, `>= 0` const,
-%% or guarded `i + k` steps.
-xa_o2_bce_merge_self_ge0(Flags, Args, Pnames, Pshad, Benv, Lepairs, Funs, Acc) ->
+%% or guarded `i + k` steps. `ps` walks the parameter names in step with `flags` and `args`; `pnames` stays the
+%% whole list, which the step bound check searches.
+xa_o2_bce_merge_self_ge0(Flags, Args, Ps, Pnames, Pshad, Benv, Lepairs, Funs, Acc) ->
     case (Flags =:= nil orelse Flags =:= []) of
         true -> lists:reverse(Acc);
         false ->
@@ -1731,6 +1736,7 @@ xa_o2_bce_merge_self_ge0(Flags, Args, Pnames, Pshad, Benv, Lepairs, Funs, Acc) -
                     xa_o2_bce_merge_self_ge0(
                         al_cdr(Flags),
                         al_cdr(Args),
+                        al_cdr(Ps),
                         Pnames,
                         Pshad,
                         Benv,
@@ -1740,7 +1746,7 @@ xa_o2_bce_merge_self_ge0(Flags, Args, Pnames, Pshad, Benv, Lepairs, Funs, Acc) -
                     );
                 false ->
                     A0 = al_car(Args),
-                    Pn = al_car(Pnames),
+                    Pn = al_car(Ps),
                     Ok = case (is_atom(A0) andalso (al_str(A0) =:= Pn) andalso al_null(xa_sb_has_p(Pn, Pshad))) of
                         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                         _ ->
@@ -1757,7 +1763,8 @@ xa_o2_bce_merge_self_ge0(Flags, Args, Pnames, Pshad, Benv, Lepairs, Funs, Acc) -
                     xa_o2_bce_merge_self_ge0(
                         al_cdr(Flags),
                         al_cdr(Args),
-                        al_cdr(Pnames),
+                        al_cdr(Ps),
+                        Pnames,
                         Pshad,
                         Benv,
                         Lepairs,
@@ -1802,7 +1809,7 @@ xa_o2_bce_mark_esc(Nm, Tbl) ->
         true -> Tbl;
         false -> case al_truthy(al_nth(0, Ent)) of
             true -> Tbl;
-            false -> xa_sb_put(Nm, [true, al_nth(1, Ent), nil, nil], Tbl)
+            false -> xa_sb_put(Nm, [true, al_nth(1, Ent), nil, nil, nil, nil], Tbl)
         end
     end.
 
@@ -1817,7 +1824,7 @@ xa_o2_bce_flags_all_zero_p(Fs) ->
     end.
 
 %% Records a direct call site against the BCE table in `lelen`, `ge0`, or `both` mode for fixpoint convergence.
-xa_o2_bce_record_call(Hn, Args, Curfn, Mode, Benv, Pshad, Mset, Funs, Finfo, Tbl) ->
+xa_o2_bce_record_call(Hn, Args, Curfn, Mode, Benv, Pshad, Mset, Funs, Finfo, Tstate, Tbl) ->
     Ent = xa_sb_get_val(Hn, Tbl),
     case (Ent =:= nil orelse Ent =:= []) of
         true -> Tbl;
@@ -1832,12 +1839,15 @@ xa_o2_bce_record_call(Hn, Args, Curfn, Mode, Benv, Pshad, Mset, Funs, Finfo, Tbl
                     Oseen = al_nth(1, Ent),
                     case (al_truthy(Oseen) andalso
                         (Olel =:= nil orelse Olel =:= []) andalso
-                        al_truthy(xa_o2_bce_flags_all_zero_p(Oge0))) of
+                        al_truthy(xa_o2_bce_flags_all_zero_p(Oge0)) andalso
+                        al_null(al_nth(4, Ent)) andalso
+                        al_null(al_nth(5, Ent))) of
                         true -> Tbl;
                         false ->
                             Fi = xa_sb_get_val(Hn, Finfo),
                             Pnames = al_nth(0, Fi),
                             Ptypes = al_nth(1, Fi),
+                            Rel = xa_o2_bce_rel_merge(Hn, Args, Curfn, Ent, Pshad, Mset, Funs, Finfo, Tstate),
                             case (Mode =:= both) of
                                 true -> Nlel = case (Olel =:= nil orelse Olel =:= []) of
                                     true -> nil;
@@ -1847,7 +1857,7 @@ xa_o2_bce_record_call(Hn, Args, Curfn, Mode, Benv, Pshad, Mset, Funs, Finfo, Tbl
                                     end
                                 end,
                                 Nge0 = case (Hn =:= Curfn) of
-                                    true -> xa_o2_bce_merge_self_ge0(Oge0, Args, Pnames, Pshad, Benv, Nlel, Funs, nil);
+                                    true -> xa_o2_bce_merge_self_ge0(Oge0, Args, Pnames, Pnames, Pshad, Benv, Nlel, Funs, nil);
                                     false -> xa_o2_bce_merge_ext_ge0(Oge0, Args, Benv, Funs, Mset, nil)
                                 end,
                                 Nseen = case Oseen of
@@ -1855,7 +1865,7 @@ xa_o2_bce_record_call(Hn, Args, Curfn, Mode, Benv, Pshad, Mset, Funs, Finfo, Tbl
                                     _ ->
                                         (not (Hn =:= Curfn))
                                 end,
-                                xa_sb_put(Hn, [nil, Nseen, Nlel, Nge0], Tbl);
+                                xa_sb_put(Hn, xa_append_fast([nil, Nseen, Nlel, Nge0], Rel), Tbl);
                                 false -> case (Mode =:= lelen) of
                                     true -> Nlel_1 = case (Olel =:= nil orelse Olel =:= []) of
                                         true -> nil;
@@ -1869,9 +1879,9 @@ xa_o2_bce_record_call(Hn, Args, Curfn, Mode, Benv, Pshad, Mset, Funs, Finfo, Tbl
                                         _ ->
                                             (not (Hn =:= Curfn))
                                     end,
-                                    xa_sb_put(Hn, [nil, Nseen_1, Nlel_1, Oge0], Tbl);
+                                    xa_sb_put(Hn, xa_append_fast([nil, Nseen_1, Nlel_1, Oge0], Rel), Tbl);
                                     false -> Nge0_1 = case (Hn =:= Curfn) of
-                                        true -> xa_o2_bce_merge_self_ge0(Oge0, Args, Pnames, Pshad, Benv, Olel, Funs, nil);
+                                        true -> xa_o2_bce_merge_self_ge0(Oge0, Args, Pnames, Pnames, Pshad, Benv, Olel, Funs, nil);
                                         false -> xa_o2_bce_merge_ext_ge0(Oge0, Args, Benv, Funs, Mset, nil)
                                     end,
                                     Nseen_2 = case Oseen of
@@ -1879,7 +1889,7 @@ xa_o2_bce_record_call(Hn, Args, Curfn, Mode, Benv, Pshad, Mset, Funs, Finfo, Tbl
                                         _ ->
                                             (not (Hn =:= Curfn))
                                     end,
-                                    xa_sb_put(Hn, [nil, Nseen_2, Olel, Nge0_1], Tbl)
+                                    xa_sb_put(Hn, xa_append_fast([nil, Nseen_2, Olel, Nge0_1], Rel), Tbl)
                                 end
                             end
                     end
@@ -2227,7 +2237,7 @@ xa_o2_bce_scan_loop(Stk, Curfn, Mode, Tstate, Funs, Globs, Mset, Finfo, Tbl) ->
                                                         Tbl
                                                     );
                                                     false -> Tbl2 = case (al_truthy(xa_sb_has_p(Hn, Tbl)) andalso al_null(xa_sb_has_p(Hn, Shad))) of
-                                                        true -> xa_o2_bce_record_call(Hn, Args, Curfn, Mode, Benv, Pshad, Mset, Funs, Finfo, Tbl);
+                                                        true -> xa_o2_bce_record_call(Hn, Args, Curfn, Mode, Benv, Pshad, Mset, Funs, Finfo, Tstate, Tbl);
                                                         false -> Tbl
                                                     end,
                                                     xa_o2_bce_scan_loop(
@@ -2246,7 +2256,7 @@ xa_o2_bce_scan_loop(Stk, Curfn, Mode, Tstate, Funs, Globs, Mset, Finfo, Tbl) ->
                                         end;
                                     false ->
                                         Tbl2_1 = case (al_truthy(xa_sb_has_p(Hn, Tbl)) andalso al_null(xa_sb_has_p(Hn, Shad))) of
-                                            true -> xa_o2_bce_record_call(Hn, Args, Curfn, Mode, Benv, Pshad, Mset, Funs, Finfo, Tbl);
+                                            true -> xa_o2_bce_record_call(Hn, Args, Curfn, Mode, Benv, Pshad, Mset, Funs, Finfo, Tstate, Tbl);
                                             false -> Tbl
                                         end,
                                         xa_o2_bce_scan_loop(
@@ -2393,6 +2403,366 @@ xa_o2_bce_any_ge0_p(Flags) ->
         end
     end.
 
+%% True for a parameter type that may hold a vector (untyped, an indexed container, or a length-indexed vector).
+xa_o2_bce_vec_typ_p(Pt) ->
+    case (Pt =:= 0) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xa_o2_bce_ctr_typ_p(Pt) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case is_list(Pt) of true -> xa_typ_is_vecn_p(Pt); false -> nil end
+            end
+    end.
+
+%% Candidate `eql` pairs over the unique, unmutated vector-typed parameters (none past 8 parameters).
+xa_o2_bce_seed_eql(Pnames, Ptypes, Mset) ->
+    case (xa_list_len(Pnames) > 8) of
+        true -> nil;
+        false -> xa_o2_bce_seed_eql_j(Pnames, Ptypes, 0, Pnames, Ptypes, Mset, nil)
+    end.
+
+%% Pairs parameter `j` (and each later one) with every later vector-typed parameter.
+xa_o2_bce_seed_eql_j(Ps, Pts, J, Allnames, Alltypes, Mset, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_o2_bce_seed_eql_j(
+                al_cdr(Ps),
+                case (is_list(Pts) andalso Pts =/= []) of
+                    true -> al_cdr(Pts);
+                    false -> nil
+                end,
+                al_wrap((J + 1)),
+                Allnames,
+                Alltypes,
+                Mset,
+                case al_truthy(xa_o2_bce_rel_param_ok_p(
+                    al_car(Ps),
+                    case (is_list(Pts) andalso Pts =/= []) of
+                        true -> al_car(Pts);
+                        false -> 0
+                    end,
+                    Allnames,
+                    Mset
+                )) of
+                    true ->
+                        xa_o2_bce_seed_eql_k(
+                            al_cdr(Ps),
+                            case (is_list(Pts) andalso Pts =/= []) of
+                                true -> al_cdr(Pts);
+                                false -> nil
+                            end,
+                            J,
+                            al_wrap((J + 1)),
+                            Allnames,
+                            Mset,
+                            Acc
+                        );
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Adds the pairs `(j . k)` for every eligible parameter `k` of `ps`.
+xa_o2_bce_seed_eql_k(Ps, Pts, J, K, Allnames, Mset, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Acc;
+        false ->
+            xa_o2_bce_seed_eql_k(
+                al_cdr(Ps),
+                case (is_list(Pts) andalso Pts =/= []) of
+                    true -> al_cdr(Pts);
+                    false -> nil
+                end,
+                J,
+                al_wrap((K + 1)),
+                Allnames,
+                Mset,
+                case al_truthy(xa_o2_bce_rel_param_ok_p(
+                    al_car(Ps),
+                    case (is_list(Pts) andalso Pts =/= []) of
+                        true -> al_car(Pts);
+                        false -> 0
+                    end,
+                    Allnames,
+                    Mset
+                )) of
+                    true -> al_cons(al_cons(J, K), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% A parameter may carry a length relation: a vector-typed name occurring once and never mutated.
+xa_o2_bce_rel_param_ok_p(Pn, Pt, Allnames, Mset) ->
+    case (not (Pn =:= "nil")) of
+        true ->
+            case (not (Pn =:= "t")) of
+                true ->
+                    case al_null(xa_sb_has_p(Pn, Mset)) of
+                        true ->
+                            case (xa_o2_bce_name_count(Pn, Allnames, 0) =:= 1) of
+                                true ->
+                                    xa_o2_bce_vec_typ_p(Pt);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Occurrences of name `nm` in a parameter name list.
+xa_o2_bce_name_count(Nm, Names, N) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> N;
+        false -> case (al_car(Names) =:= Nm) of
+            true -> xa_o2_bce_name_count(Nm, al_cdr(Names), al_wrap((N + 1)));
+            false -> xa_o2_bce_name_count(Nm, al_cdr(Names), N)
+        end
+    end.
+
+%% Candidate `lenk` entries `(j . nil)` over the eligible vector-typed parameters.
+xa_o2_bce_seed_lenk(Ps, Pts, J, Allnames, Mset, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_o2_bce_seed_lenk(
+                al_cdr(Ps),
+                case (is_list(Pts) andalso Pts =/= []) of
+                    true -> al_cdr(Pts);
+                    false -> nil
+                end,
+                al_wrap((J + 1)),
+                Allnames,
+                Mset,
+                case al_truthy(xa_o2_bce_rel_param_ok_p(
+                    al_car(Ps),
+                    case (is_list(Pts) andalso Pts =/= []) of
+                        true -> al_car(Pts);
+                        false -> 0
+                    end,
+                    Allnames,
+                    Mset
+                )) of
+                    true -> al_cons([J], Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% `(pnames . ptypes)` of the calling definition `curfn` (nil at top level or without a type table).
+xa_o2_bce_caller_info(Curfn, Tstate, Funs) ->
+    Frec = case (Curfn =:= "") of
+        true -> nil;
+        false -> xa_sb_get_val(Curfn, Funs)
+    end,
+    Fth = case (Frec =:= nil orelse Frec =:= []) of
+        true -> nil;
+        false -> xa_sb_get_val(Curfn, al_nth(1, Tstate))
+    end,
+    case ((Frec =:= nil orelse Frec =:= []) orelse (Fth =:= nil orelse Fth =:= [])) of
+        true -> nil;
+        false -> al_cons(xa_param_names_list(al_nth(2, Frec), nil), al_car(Fth))
+    end.
+
+%% Declared type of the caller parameter that argument `arg` names, when the name is a unique caller parameter that
+%% no inner binder (`pshad`) or assignment (`mset`) rebinds; else nil.
+xa_o2_bce_arg_ptype(Arg, Pshad, Mset, Cinfo) ->
+    case ((Cinfo =:= nil orelse Cinfo =:= []) orelse al_null(is_atom(Arg))) of
+        true -> nil;
+        false ->
+            Nm = al_str(Arg),
+            case (al_truthy(xa_sb_has_p(Nm, Pshad)) orelse
+                al_truthy(xa_sb_has_p(Nm, Mset)) orelse
+                (not (xa_o2_bce_name_count(Nm, al_car(Cinfo), 0) =:= 1))) of
+                true -> nil;
+                false -> xa_o2_bce_ptype_of(Nm, al_car(Cinfo), al_cdr(Cinfo))
+            end
+    end.
+
+%% Type paired with name `nm` in parallel name/type lists.
+xa_o2_bce_ptype_of(Nm, Pnames, Ptypes) ->
+    case ((Pnames =:= nil orelse Pnames =:= []) orelse (not (is_list(Ptypes) andalso Ptypes =/= []))) of
+        true -> nil;
+        false -> case (al_car(Pnames) =:= Nm) of
+            true -> al_car(Ptypes);
+            false -> xa_o2_bce_ptype_of(Nm, al_cdr(Pnames), al_cdr(Ptypes))
+        end
+    end.
+
+%% True when two call arguments are the same unmutated variable.
+xa_o2_bce_same_var_p(A1, A2, Mset) ->
+    (is_atom(A1) andalso
+        is_atom(A2) andalso
+        (al_str(A1) =:= al_str(A2)) andalso
+        (not (al_str(A1) =:= "nil")) andalso
+        (not (al_str(A1) =:= "t")) andalso
+        al_null(xa_sb_has_p(al_str(A1), Mset))).
+
+%% True when an outside call's arguments `a1`, `a2` are provably equally long (see the section comment).
+xa_o2_bce_ext_eql_p(A1, A2, Pshad, Mset, Cinfo) ->
+    case xa_o2_bce_same_var_p(A1, A2, Mset) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            begin
+                T1 = xa_o2_bce_arg_ptype(A1, Pshad, Mset, Cinfo),
+                T2 = xa_o2_bce_arg_ptype(A2, Pshad, Mset, Cinfo),
+                case is_list(T1) of
+                    true ->
+                        case is_list(T2) of
+                            true ->
+                                begin
+                                    S1 = xa_vecn_desc_sym_name(T1),
+                                    S2 = xa_vecn_desc_sym_name(T2),
+                                    L1 = xa_typ_vecn_len(T1),
+                                    L2 = xa_typ_vecn_len(T2),
+                                    ((is_list(S1) andalso (S1 =:= S2)) orelse
+                                        (is_number(L1) andalso is_number(L2) andalso (L1 =:= L2)))
+                                end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end
+            end
+    end.
+
+%% True when a self call passes parameter `j` through unchanged (its own unrebound name).
+xa_o2_bce_self_pass_p(Args, Pnames, J, Pshad) ->
+    A = al_nth(J, Args),
+    Pn = al_nth(J, Pnames),
+    (is_atom(A) andalso (al_str(A) =:= Pn) andalso al_null(xa_sb_has_p(Pn, Pshad))).
+
+%% `eql` pairs one call keeps.
+xa_o2_bce_eql_filter(Prs, Args, Pnames, Self, Pshad, Mset, Cinfo, Acc) ->
+    case (Prs =:= nil orelse Prs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            J = al_car(al_car(Prs)),
+            K = al_cdr(al_car(Prs)),
+            Ok = case al_truthy(Self) of
+                true ->
+                    case case al_truthy(xa_o2_bce_self_pass_p(Args, Pnames, J, Pshad)) of
+                        true ->
+                            xa_o2_bce_self_pass_p(Args, Pnames, K, Pshad);
+                        false -> nil
+                    end of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xa_o2_bce_same_var_p(al_nth(J, Args), al_nth(K, Args), Mset)
+                    end;
+                false -> xa_o2_bce_ext_eql_p(al_nth(J, Args), al_nth(K, Args), Pshad, Mset, Cinfo)
+            end,
+            xa_o2_bce_eql_filter(
+                al_cdr(Prs),
+                Args,
+                Pnames,
+                Self,
+                Pshad,
+                Mset,
+                Cinfo,
+                case al_truthy(Ok) of
+                    true -> al_cons(al_car(Prs), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% `lenk` entries one call keeps: a self call must pass the parameter through, and an outside call must pass a caller
+%% parameter of literal length `L`, which fixes an unset `K` and must equal a set one.
+xa_o2_bce_lenk_filter(Ens, Args, Pnames, Self, Pshad, Mset, Cinfo, Acc) ->
+    case (Ens =:= nil orelse Ens =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            J = al_car(al_car(Ens)),
+            K = al_cdr(al_car(Ens)),
+            L = case al_truthy(Self) of
+                true -> nil;
+                false ->
+                    Pt = xa_o2_bce_arg_ptype(al_nth(J, Args), Pshad, Mset, Cinfo),
+                    case is_list(Pt) of
+                        true -> xa_typ_vecn_len(Pt);
+                        false -> nil
+                    end
+            end,
+            Nk = case al_truthy(Self) of
+                true -> case al_truthy(xa_o2_bce_self_pass_p(Args, Pnames, J, Pshad)) of
+                    true -> al_cons(keep, K);
+                    false -> nil
+                end;
+                false -> case (not is_number(L)) of
+                    true -> nil;
+                    false -> case (K =:= nil orelse K =:= []) of
+                        true -> al_cons(keep, L);
+                        false -> case (K =:= L) of
+                            true -> al_cons(keep, K);
+                            false -> nil
+                        end
+                    end
+                end
+            end,
+            xa_o2_bce_lenk_filter(
+                al_cdr(Ens),
+                Args,
+                Pnames,
+                Self,
+                Pshad,
+                Mset,
+                Cinfo,
+                case (Nk =:= nil orelse Nk =:= []) of
+                    true -> Acc;
+                    false -> al_cons(al_cons(J, al_cdr(Nk)), Acc)
+                end
+            )
+    end.
+
+%% New `(eql lenk)` slots of callee entry `ent` after one direct call `(hn args...)` from `curfn`.
+xa_o2_bce_rel_merge(Hn, Args, Curfn, Ent, Pshad, Mset, Funs, Finfo, Tstate) ->
+    Oeq = al_nth(4, Ent),
+    Olk = al_nth(5, Ent),
+    case ((Oeq =:= nil orelse Oeq =:= []) andalso (Olk =:= nil orelse Olk =:= [])) of
+        true -> [nil, nil];
+        false ->
+            Pnames = al_nth(0, xa_sb_get_val(Hn, Finfo)),
+            Self = (Hn =:= Curfn),
+            Cinfo = case al_truthy(Self) of
+                true -> nil;
+                false -> xa_o2_bce_caller_info(Curfn, Tstate, Funs)
+            end,
+            [
+                xa_o2_bce_eql_filter(Oeq, Args, Pnames, Self, Pshad, Mset, Cinfo, nil),
+                xa_o2_bce_lenk_filter(Olk, Args, Pnames, Self, Pshad, Mset, Cinfo, nil)
+            ]
+    end.
+
+%% Maps finalized `eql` index pairs to parameter-name pairs.
+xa_o2_bce_collect_eql(Pnames, Prs, Acc) ->
+    case (Prs =:= nil orelse Prs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_o2_bce_collect_eql(
+                Pnames,
+                al_cdr(Prs),
+                al_cons(al_cons(al_nth(al_car(al_car(Prs)), Pnames), al_nth(al_cdr(al_car(Prs)), Pnames)), Acc)
+            )
+    end.
+
+%% Maps finalized `lenk` entries with a fixed length to `(param-name . K)`.
+xa_o2_bce_collect_lenk(Pnames, Ens, Acc) ->
+    case (Ens =:= nil orelse Ens =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case is_number(al_cdr(al_car(Ens))) of
+            true -> xa_o2_bce_collect_lenk(
+                Pnames,
+                al_cdr(Ens),
+                al_cons(al_cons(al_nth(al_car(al_car(Ens)), Pnames), al_cdr(al_car(Ens))), Acc)
+            );
+            false -> xa_o2_bce_collect_lenk(Pnames, al_cdr(Ens), Acc)
+        end
+    end.
+
 %% Seeds untraced, non-exported `defun-local` functions with initial `lelen` and `ge0` candidate invariants for BCE,
 %% skipping functions with no candidate facts and reusing precomputed `mres-tbl` entries when available.
 xa_o2_bce_init_cands_with(Names, Mod, Hasexps, Expset, Tfn, Funs, Ftypes, MresTbl, Finfo, Tbl) ->
@@ -2430,7 +2800,8 @@ xa_o2_bce_init_cands_with(Names, Mod, Hasexps, Expset, Tfn, Funs, Ftypes, MresTb
                         (Body =:= nil orelse Body =:= []) orelse
                         al_truthy(xa_trace_matches_p(Tfn, Fn)) orelse
                         (Fn =:= "xa-std-lparen") orelse
-                        (Fn =:= "xa-std-rparen")) of
+                        (Fn =:= "xa-std-rparen") orelse
+                        al_truthy(xa_air_l_cw_hook_name_p(Fn))) of
                         true ->
                             xa_o2_bce_init_cands_with(
                                 al_cdr(Names),
@@ -2459,7 +2830,12 @@ xa_o2_bce_init_cands_with(Names, Mod, Hasexps, Expset, Tfn, Funs, Ftypes, MresTb
                             end,
                             Le0 = xa_o2_bce_seed_lelen(Pnames, Ptypes, 0, Pnames, Ptypes, Mset, nil, nil),
                             Ge0 = xa_o2_bce_seed_ge0(Pnames, Ptypes, Mset, nil, nil),
-                            case ((Le0 =:= nil orelse Le0 =:= []) andalso al_null(xa_o2_bce_any_ge0_p(Ge0))) of
+                            Eq0 = xa_o2_bce_seed_eql(Pnames, Ptypes, Mset),
+                            Lk0 = xa_o2_bce_seed_lenk(Pnames, Ptypes, 0, Pnames, Mset, nil),
+                            case ((Le0 =:= nil orelse Le0 =:= []) andalso
+                                al_null(xa_o2_bce_any_ge0_p(Ge0)) andalso
+                                (Eq0 =:= nil orelse Eq0 =:= []) andalso
+                                (Lk0 =:= nil orelse Lk0 =:= [])) of
                                 true ->
                                     xa_o2_bce_init_cands_with(
                                         al_cdr(Names),
@@ -2477,7 +2853,7 @@ xa_o2_bce_init_cands_with(Names, Mod, Hasexps, Expset, Tfn, Funs, Ftypes, MresTb
                                     Shad0 = xa_sym_set_add_list(Params, nil),
                                     Tenv0 = xa_typ_env_bind_params(Params, Ptypes, nil),
                                     Nfinfo = xa_sb_put(Fn, [Pnames, Ptypes, Mset, Shad0, Tenv0], Finfo),
-                                    Ntbl = xa_sb_put(Fn, [nil, nil, Le0, Ge0], Tbl),
+                                    Ntbl = xa_sb_put(Fn, [nil, nil, Le0, Ge0, Eq0, Lk0], Tbl),
                                     xa_o2_bce_init_cands_with(
                                         al_cdr(Names),
                                         Mod,
@@ -2621,7 +2997,9 @@ xa_o2_bce_changed_names(Names, T1, T2, Acc) ->
                     (not (H2 =:= nil orelse H2 =:= [])) andalso
                     (al_nth(0, H1) =:= al_nth(0, H2)) andalso
                     (al_nth(2, H1) =:= al_nth(2, H2)) andalso
-                    (al_nth(3, H1) =:= al_nth(3, H2)))) of
+                    (al_nth(3, H1) =:= al_nth(3, H2)) andalso
+                    (al_nth(4, H1) =:= al_nth(4, H2)) andalso
+                    (al_nth(5, H1) =:= al_nth(5, H2)))) of
                 true -> xa_o2_bce_changed_names(al_cdr(Names), T1, T2, Acc);
                 false -> xa_o2_bce_changed_names(al_cdr(Names), T1, T2, al_cons(Fn, Acc))
             end
@@ -2707,7 +3085,7 @@ xa_o2_bce_collect_lelen(Pnames, Pairs, Acc) ->
             )
     end.
 
-%% Builds the final `bcetbl` mapping called, non-escaped local functions to `(ge0-params . lelen-pairs)`.
+%% Builds the final `bcetbl` mapping called, non-escaped local functions to `(ge0-params lelen-pairs eql-pairs lenk-pairs)`.
 xa_o2_bce_finalize(Names, Tbl, Finfo, Out) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Out;
@@ -2721,9 +3099,14 @@ xa_o2_bce_finalize(Names, Tbl, Finfo, Out) ->
                     false -> Pnames = al_nth(0, xa_sb_get_val(Fn, Finfo)),
                     Ge0s = xa_o2_bce_collect_ge0(Pnames, al_nth(3, Ent), nil),
                     Lelens = xa_o2_bce_collect_lelen(Pnames, al_nth(2, Ent), nil),
-                    case ((Ge0s =:= nil orelse Ge0s =:= []) andalso (Lelens =:= nil orelse Lelens =:= [])) of
+                    Eqls = xa_o2_bce_collect_eql(Pnames, al_nth(4, Ent), nil),
+                    Lenks = xa_o2_bce_collect_lenk(Pnames, al_nth(5, Ent), nil),
+                    case ((Ge0s =:= nil orelse Ge0s =:= []) andalso
+                        (Lelens =:= nil orelse Lelens =:= []) andalso
+                        (Eqls =:= nil orelse Eqls =:= []) andalso
+                        (Lenks =:= nil orelse Lenks =:= [])) of
                         true -> xa_o2_bce_finalize(al_cdr(Names), Tbl, Finfo, Out);
-                        false -> xa_o2_bce_finalize(al_cdr(Names), Tbl, Finfo, xa_sb_put(Fn, al_cons(Ge0s, Lelens), Out))
+                        false -> xa_o2_bce_finalize(al_cdr(Names), Tbl, Finfo, xa_sb_put(Fn, [Ge0s, Lelens, Eqls, Lenks], Out))
                     end
                 end
             end

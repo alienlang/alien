@@ -1415,7 +1415,8 @@
     (cons "multicore_actors" "examples/multicore_actors.aln")
     (cons "verif_targets" "bench/verify/verif_targets.aln")
     (cons "mini_alien" "bench/mini_alien.aln")
-    (cons "funcall_mv" (xav-air-funcall-mv-path))))
+    (cons "funcall_mv" (xav-air-funcall-mv-path))
+    (cons "vecn_bce" "tests/regress/t14_vecn_bce_dot_ok.aln")))
 
 ;; Collect the positive AIR, M4b and -O2 target results, totaling the verified AIR and MIR counts.
 (def xav-collect-air-o2 ((targets xai-str-pair-list) rmap (tot-af i64) (tot-mf i64) (tot-mi i64) verbose) !io
@@ -1715,6 +1716,7 @@
                      (vec 'air "air:funcall_mv:air" (xav-air-funcall-mv-path) "funcall_mv_air" nil)
                      (vec 'air "air:funcall_mv:m4b" (xav-air-funcall-mv-path) "funcall_mv_m4b" t)
                      (vec 'air-o2 "air:funcall_mv:o2" (xav-air-funcall-mv-path) "funcall_mv_air_o2")
+                     (vec 'air-o2 "air:vecn_bce:o2" "tests/regress/t14_vecn_bce_dot_ok.aln" "vecn_bce_air_o2")
                      (vec 'gcd "gcd")
                      (vec 'sh "sh")
                      (vec 'neg-air "neg:air")))
@@ -1740,7 +1742,7 @@
                           (if (null (at renc 0))
                             (values nil (cat "encoder cross-check failed: " (at renc 1)))
                             (xav-st-gcd-summary (get rmap "gcd") (get rmap "sh")
-                              (cat "targets=5x2+5xO2 air_fns=" (str af)
+                              (cat "targets=5x2+6xO2 air_fns=" (str af)
                                    " mir_fns=" (str mf)
                                    " mir_insts=" (str mi)
                                    " neg_rejected=" (str (at rn-air 1)) "/" (str (at rn-air 2)))

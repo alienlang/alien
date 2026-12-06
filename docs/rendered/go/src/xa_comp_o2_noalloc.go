@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 163 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1786,7 +1786,7 @@ func xaO2BceHasPjInPairsP(pj any, pnames any, lepairs any) any {
 }
 
 // Proves a self-recursive step `(fx+ i k)` (`1 <= k <= 1024`) stays `>= 0` without overflow because `i` is
-// `ge0` and upper-bounded.
+// `ge0` and upper-bounded (by a parameter's length, a bounded parameter, or a constant `maxk`).
 func xaO2BceSelfStepGe0P(arg any, pn any, pshad any, benv any, lepairs any, funs any, pnames any) any {
 	if ((pairp(arg) == nil) || (symbolp(alHead(arg)) == nil)) {
 		return nil
@@ -1811,12 +1811,17 @@ func xaO2BceSelfStepGe0P(arg any, pn any, pshad any, benv any, lepairs any, funs
 				lhit := xaAvlGet(pn, xaO2BceEnvLtbnd(benv))
 				ge0 := xaO2BceEnvGe0(benv)
 				return alAnd(
-					(!(lhit == nil)),
+					xaO2BceAvlTrue(pn, ge0),
 					func() any {
-						return alAnd(
-							xaO2BceAvlTrue(pn, ge0),
+						return alOr(
+							xaO2BceAvlTrue(pn, xaO2BceEnvMaxk(benv)),
 							func() any {
-								return xaO2BceSelfLelenUbP(alTail(lhit), pshad, ge0, lepairs, pnames)
+								return alAnd(
+									(!(lhit == nil)),
+									func() any {
+										return xaO2BceSelfLelenUbP(alTail(lhit), pshad, ge0, lepairs, pnames)
+									},
+								)
 							},
 						)
 					},
@@ -1831,8 +1836,9 @@ func xaO2BceSelfStepGe0P(arg any, pn any, pshad any, benv any, lepairs any, funs
 }
 
 // Intersects `ge0` parameter flags on a self-recursive call, allowing unchanged pass-through, `>= 0` const,
-// or guarded `i + k` steps.
-func xaO2BceMergeSelfGe0(flags any, args any, pnames any, pshad any, benv any, lepairs any, funs any, acc any) any {
+// or guarded `i + k` steps. `ps` walks the parameter names in step with `flags` and `args`; `pnames` stays the
+// whole list, which the step bound check searches.
+func xaO2BceMergeSelfGe0(flags any, args any, ps any, pnames any, pshad any, benv any, lepairs any, funs any, acc any) any {
 	if (flags == nil) {
 		return reverse(acc)
 	} else {
@@ -1841,6 +1847,7 @@ func xaO2BceMergeSelfGe0(flags any, args any, pnames any, pshad any, benv any, l
 			return xaO2BceMergeSelfGe0(
 				alTail(flags),
 				alTail(args),
+				alTail(ps),
 				pnames,
 				pshad,
 				benv,
@@ -1850,7 +1857,7 @@ func xaO2BceMergeSelfGe0(flags any, args any, pnames any, pshad any, benv any, l
 			)
 		} else {
 			a0 := alHead(args)
-			pn := alHead(pnames)
+			pn := alHead(ps)
 			ok := alOr(
 				(symbolp(a0) && alEqual(alStr(a0), pn) && (xaSbHasP(pn, pshad) == nil)),
 				func() any {
@@ -1870,7 +1877,8 @@ func xaO2BceMergeSelfGe0(flags any, args any, pnames any, pshad any, benv any, l
 			return xaO2BceMergeSelfGe0(
 				alTail(flags),
 				alTail(args),
-				alTail(pnames),
+				alTail(ps),
+				pnames,
 				pshad,
 				benv,
 				lepairs,
@@ -1912,7 +1920,7 @@ func xaO2BceMarkEsc(nm any, tbl any) any {
 	} else if alTruthy(nth(0, ent)) {
 		return tbl
 	} else {
-		return xaSbPut(nm, []any{true, nth(1, ent), nil, nil}, tbl)
+		return xaSbPut(nm, []any{true, nth(1, ent), nil, nil, nil, nil}, tbl)
 	}
 }
 
@@ -1928,7 +1936,7 @@ func xaO2BceFlagsAllZeroP(fs any) any {
 }
 
 // Records a direct call site against the BCE table in `lelen`, `ge0`, or `both` mode for fixpoint convergence.
-func xaO2BceRecordCall(hn any, args any, curfn any, mode any, benv any, pshad any, mset any, funs any, finfo any, tbl any) any {
+func xaO2BceRecordCall(hn any, args any, curfn any, mode any, benv any, pshad any, mset any, funs any, finfo any, tstate any, tbl any) any {
 	ent := xaSbGetVal(hn, tbl)
 	if (ent == nil) {
 		return tbl
@@ -1942,12 +1950,17 @@ func xaO2BceRecordCall(hn any, args any, curfn any, mode any, benv any, pshad an
 			olel := nth(2, ent)
 			oge0 := nth(3, ent)
 			oseen := nth(1, ent)
-			if (alTruthy(oseen) && (olel == nil) && alTruthy(xaO2BceFlagsAllZeroP(oge0))) {
+			if (alTruthy(oseen) &&
+				(olel == nil) &&
+				alTruthy(xaO2BceFlagsAllZeroP(oge0)) &&
+				(nth(4, ent) == nil) &&
+				(nth(5, ent) == nil)) {
 				return tbl
 			} else {
 				fi := xaSbGetVal(hn, finfo)
 				pnames := nth(0, fi)
 				ptypes := nth(1, fi)
+				rel := xaO2BceRelMerge(hn, args, curfn, ent, pshad, mset, funs, finfo, tstate)
 				if alEq(mode, alSym("both")) {
 					nlel := func() any {
 						if (olel == nil) {
@@ -1958,9 +1971,9 @@ func xaO2BceRecordCall(hn any, args any, curfn any, mode any, benv any, pshad an
 							return xaO2BceFilterExtLelen(olel, args, ptypes, benv, funs, mset, nil)
 						}
 					}()
-					nge0 := func() any { if alEqual(hn, curfn) { return xaO2BceMergeSelfGe0(oge0, args, pnames, pshad, benv, nlel, funs, nil) }; return xaO2BceMergeExtGe0(oge0, args, benv, funs, mset, nil) }()
+					nge0 := func() any { if alEqual(hn, curfn) { return xaO2BceMergeSelfGe0(oge0, args, pnames, pnames, pshad, benv, nlel, funs, nil) }; return xaO2BceMergeExtGe0(oge0, args, benv, funs, mset, nil) }()
 					nseen := alOr(oseen, func() any { return (!(alEqual(hn, curfn))) })
-					return xaSbPut(hn, []any{nil, nseen, nlel, nge0}, tbl)
+					return xaSbPut(hn, xaAppendFast([]any{nil, nseen, nlel, nge0}, rel), tbl)
 				} else if alEq(mode, alSym("lelen")) {
 					nlel := func() any {
 						if (olel == nil) {
@@ -1972,11 +1985,11 @@ func xaO2BceRecordCall(hn any, args any, curfn any, mode any, benv any, pshad an
 						}
 					}()
 					nseen := alOr(oseen, func() any { return (!(alEqual(hn, curfn))) })
-					return xaSbPut(hn, []any{nil, nseen, nlel, oge0}, tbl)
+					return xaSbPut(hn, xaAppendFast([]any{nil, nseen, nlel, oge0}, rel), tbl)
 				} else {
-					nge0 := func() any { if alEqual(hn, curfn) { return xaO2BceMergeSelfGe0(oge0, args, pnames, pshad, benv, olel, funs, nil) }; return xaO2BceMergeExtGe0(oge0, args, benv, funs, mset, nil) }()
+					nge0 := func() any { if alEqual(hn, curfn) { return xaO2BceMergeSelfGe0(oge0, args, pnames, pnames, pshad, benv, olel, funs, nil) }; return xaO2BceMergeExtGe0(oge0, args, benv, funs, mset, nil) }()
 					nseen := alOr(oseen, func() any { return (!(alEqual(hn, curfn))) })
-					return xaSbPut(hn, []any{nil, nseen, olel, nge0}, tbl)
+					return xaSbPut(hn, xaAppendFast([]any{nil, nseen, olel, nge0}, rel), tbl)
 				}
 			}
 		}
@@ -2318,7 +2331,7 @@ func xaO2BceScanLoop(stk any, curfn any, mode any, tstate any, funs any, globs a
 								tbl,
 							)
 						} else {
-							tbl2 := func() any { if (alTruthy(xaSbHasP(hn, tbl)) && (xaSbHasP(hn, shad) == nil)) { return xaO2BceRecordCall(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tbl) }; return tbl }()
+							tbl2 := func() any { if (alTruthy(xaSbHasP(hn, tbl)) && (xaSbHasP(hn, shad) == nil)) { return xaO2BceRecordCall(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tstate, tbl) }; return tbl }()
 							return xaO2BceScanLoop(
 								xaO2BcePushListTbl(args, benv, pshad, tbl2, rem),
 								curfn,
@@ -2332,7 +2345,7 @@ func xaO2BceScanLoop(stk any, curfn any, mode any, tstate any, funs any, globs a
 							)
 						}
 					} else {
-						tbl2 := func() any { if (alTruthy(xaSbHasP(hn, tbl)) && (xaSbHasP(hn, shad) == nil)) { return xaO2BceRecordCall(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tbl) }; return tbl }()
+						tbl2 := func() any { if (alTruthy(xaSbHasP(hn, tbl)) && (xaSbHasP(hn, shad) == nil)) { return xaO2BceRecordCall(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tstate, tbl) }; return tbl }()
 						return xaO2BceScanLoop(
 							xaO2BcePushListTbl(args, benv, pshad, tbl2, rem),
 							curfn,
@@ -2454,6 +2467,370 @@ func xaO2BceAnyGe0P(flags any) any {
 	}
 }
 
+// True for a parameter type that may hold a vector (untyped, an indexed container, or a length-indexed vector).
+func xaO2BceVecTypP(pt any) any {
+	return alOr(
+		alEqual(pt, 0),
+		func() any {
+			return alOr(
+				xaO2BceCtrTypP(pt),
+				func() any {
+					return alAnd(stringp(pt), func() any { return xaTypIsVecnP(pt) })
+				},
+			)
+		},
+	)
+}
+
+// Candidate `eql` pairs over the unique, unmutated vector-typed parameters (none past 8 parameters).
+func xaO2BceSeedEql(pnames any, ptypes any, mset any) any {
+	if (xaListLen(pnames) > 8) {
+		return nil
+	} else {
+		return xaO2BceSeedEqlJ(pnames, ptypes, 0, pnames, ptypes, mset, nil)
+	}
+}
+
+// Pairs parameter `j` (and each later one) with every later vector-typed parameter.
+func xaO2BceSeedEqlJ(ps any, pts any, j any, allnames any, alltypes any, mset any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		return xaO2BceSeedEqlJ(
+			alTail(ps),
+			func() any { if pairp(pts) { return alTail(pts) }; return nil }(),
+			alWrap((j + 1)),
+			allnames,
+			alltypes,
+			mset,
+			func() any {
+				if alTruthy(xaO2BceRelParamOkP(
+					alHead(ps),
+					func() any { if pairp(pts) { return alHead(pts) }; return 0 }(),
+					allnames,
+					mset,
+				)) {
+					return xaO2BceSeedEqlK(
+						alTail(ps),
+						func() any { if pairp(pts) { return alTail(pts) }; return nil }(),
+						j,
+						alWrap((j + 1)),
+						allnames,
+						mset,
+						acc,
+					)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Adds the pairs `(j . k)` for every eligible parameter `k` of `ps`.
+func xaO2BceSeedEqlK(ps any, pts any, j any, k any, allnames any, mset any, acc any) any {
+	if (ps == nil) {
+		return acc
+	} else {
+		return xaO2BceSeedEqlK(
+			alTail(ps),
+			func() any { if pairp(pts) { return alTail(pts) }; return nil }(),
+			j,
+			alWrap((k + 1)),
+			allnames,
+			mset,
+			func() any {
+				if alTruthy(xaO2BceRelParamOkP(
+					alHead(ps),
+					func() any { if pairp(pts) { return alHead(pts) }; return 0 }(),
+					allnames,
+					mset,
+				)) {
+					return alCons(alCons(j, k), acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// A parameter may carry a length relation: a vector-typed name occurring once and never mutated.
+func xaO2BceRelParamOkP(pn any, pt any, allnames any, mset any) any {
+	return alAnd(
+		(!(alEqual(pn, "nil"))),
+		func() any {
+			return alAnd(
+				(!(alEqual(pn, "t"))),
+				func() any {
+					return alAnd(
+						(xaSbHasP(pn, mset) == nil),
+						func() any {
+							return alAnd((xaO2BceNameCount(pn, allnames, 0) == 1), func() any { return xaO2BceVecTypP(pt) })
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Occurrences of name `nm` in a parameter name list.
+func xaO2BceNameCount(nm any, names any, n any) any {
+	if (names == nil) {
+		return n
+	} else if alEqual(alHead(names), nm) {
+		return xaO2BceNameCount(nm, alTail(names), alWrap((n + 1)))
+	} else {
+		return xaO2BceNameCount(nm, alTail(names), n)
+	}
+}
+
+// Candidate `lenk` entries `(j . nil)` over the eligible vector-typed parameters.
+func xaO2BceSeedLenk(ps any, pts any, j any, allnames any, mset any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		return xaO2BceSeedLenk(
+			alTail(ps),
+			func() any { if pairp(pts) { return alTail(pts) }; return nil }(),
+			alWrap((j + 1)),
+			allnames,
+			mset,
+			func() any {
+				if alTruthy(xaO2BceRelParamOkP(
+					alHead(ps),
+					func() any { if pairp(pts) { return alHead(pts) }; return 0 }(),
+					allnames,
+					mset,
+				)) {
+					return alCons(alCons(j, nil), acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// `(pnames . ptypes)` of the calling definition `curfn` (nil at top level or without a type table).
+func xaO2BceCallerInfo(curfn any, tstate any, funs any) any {
+	frec := func() any { if alEqual(curfn, "") { return nil }; return xaSbGetVal(curfn, funs) }()
+	fth := func() any { if (frec == nil) { return nil }; return xaSbGetVal(curfn, nth(1, tstate)) }()
+	if ((frec == nil) || (fth == nil)) {
+		return nil
+	} else {
+		return alCons(xaParamNamesList(nth(2, frec), nil), alHead(fth))
+	}
+}
+
+// Declared type of the caller parameter that argument `arg` names, when the name is a unique caller parameter that
+// no inner binder (`pshad`) or assignment (`mset`) rebinds; else nil.
+func xaO2BceArgPtype(arg any, pshad any, mset any, cinfo any) any {
+	if ((cinfo == nil) || (symbolp(arg) == nil)) {
+		return nil
+	} else {
+		nm := alStr(arg)
+		if (alTruthy(xaSbHasP(nm, pshad)) ||
+			alTruthy(xaSbHasP(nm, mset)) ||
+			(!(xaO2BceNameCount(nm, alHead(cinfo), 0) == 1))) {
+			return nil
+		} else {
+			return xaO2BcePtypeOf(nm, alHead(cinfo), alTail(cinfo))
+		}
+	}
+}
+
+// Type paired with name `nm` in parallel name/type lists.
+func xaO2BcePtypeOf(nm any, pnames any, ptypes any) any {
+	if ((pnames == nil) || (!pairp(ptypes))) {
+		return nil
+	} else if alEqual(alHead(pnames), nm) {
+		return alHead(ptypes)
+	} else {
+		return xaO2BcePtypeOf(nm, alTail(pnames), alTail(ptypes))
+	}
+}
+
+// True when two call arguments are the same unmutated variable.
+func xaO2BceSameVarP(a1 any, a2 any, mset any) any {
+	return (symbolp(a1) &&
+		symbolp(a2) &&
+		alEqual(alStr(a1), alStr(a2)) &&
+		(!(alEqual(alStr(a1), "nil"))) &&
+		(!(alEqual(alStr(a1), "t"))) &&
+		(xaSbHasP(alStr(a1), mset) == nil))
+}
+
+// True when an outside call's arguments `a1`, `a2` are provably equally long (see the section comment).
+func xaO2BceExtEqlP(a1 any, a2 any, pshad any, mset any, cinfo any) any {
+	return alOr(
+		xaO2BceSameVarP(a1, a2, mset),
+		func() any {
+			return func() any {
+				t1 := xaO2BceArgPtype(a1, pshad, mset, cinfo)
+				t2 := xaO2BceArgPtype(a2, pshad, mset, cinfo)
+				return alAnd(
+					stringp(t1),
+					func() any {
+						return alAnd(
+							stringp(t2),
+							func() any {
+								return func() any {
+									s1 := xaVecnDescSymName(t1)
+									s2 := xaVecnDescSymName(t2)
+									l1 := xaTypVecnLen(t1)
+									l2 := xaTypVecnLen(t2)
+									return ((stringp(s1) && alEqual(s1, s2)) || (numberp(l1) && numberp(l2) && (l1 == l2)))
+								}()
+							},
+						)
+					},
+				)
+			}()
+		},
+	)
+}
+
+// True when a self call passes parameter `j` through unchanged (its own unrebound name).
+func xaO2BceSelfPassP(args any, pnames any, j any, pshad any) any {
+	a := nth(j, args)
+	pn := nth(j, pnames)
+	return (symbolp(a) && alEqual(alStr(a), pn) && (xaSbHasP(pn, pshad) == nil))
+}
+
+// `eql` pairs one call keeps.
+func xaO2BceEqlFilter(prs any, args any, pnames any, self any, pshad any, mset any, cinfo any, acc any) any {
+	if (prs == nil) {
+		return reverse(acc)
+	} else {
+		j := alHead(alHead(prs))
+		k := alTail(alHead(prs))
+		ok := func() any {
+			if alTruthy(self) {
+				return alOr(
+					alAnd(
+						xaO2BceSelfPassP(args, pnames, j, pshad),
+						func() any {
+							return xaO2BceSelfPassP(args, pnames, k, pshad)
+						},
+					),
+					func() any {
+						return xaO2BceSameVarP(nth(j, args), nth(k, args), mset)
+					},
+				)
+			} else {
+				return xaO2BceExtEqlP(nth(j, args), nth(k, args), pshad, mset, cinfo)
+			}
+		}()
+		return xaO2BceEqlFilter(
+			alTail(prs),
+			args,
+			pnames,
+			self,
+			pshad,
+			mset,
+			cinfo,
+			func() any { if alTruthy(ok) { return alCons(alHead(prs), acc) }; return acc }(),
+		)
+	}
+}
+
+// `lenk` entries one call keeps: a self call must pass the parameter through, and an outside call must pass a caller
+// parameter of literal length `L`, which fixes an unset `K` and must equal a set one.
+func xaO2BceLenkFilter(ens any, args any, pnames any, self any, pshad any, mset any, cinfo any, acc any) any {
+	if (ens == nil) {
+		return reverse(acc)
+	} else {
+		j := alHead(alHead(ens))
+		k := alTail(alHead(ens))
+		l := func() any {
+			if alTruthy(self) {
+				return nil
+			} else {
+				pt := xaO2BceArgPtype(nth(j, args), pshad, mset, cinfo)
+				if stringp(pt) {
+					return xaTypVecnLen(pt)
+				} else {
+					return nil
+				}
+			}
+		}()
+		nk := func() any {
+			if alTruthy(self) {
+				if alTruthy(xaO2BceSelfPassP(args, pnames, j, pshad)) {
+					return alCons(alSym("keep"), k)
+				} else {
+					return nil
+				}
+			} else if (!numberp(l)) {
+				return nil
+			} else if (k == nil) {
+				return alCons(alSym("keep"), l)
+			} else if (k == l) {
+				return alCons(alSym("keep"), k)
+			} else {
+				return nil
+			}
+		}()
+		return xaO2BceLenkFilter(
+			alTail(ens),
+			args,
+			pnames,
+			self,
+			pshad,
+			mset,
+			cinfo,
+			func() any { if (nk == nil) { return acc }; return alCons(alCons(j, alTail(nk)), acc) }(),
+		)
+	}
+}
+
+// New `(eql lenk)` slots of callee entry `ent` after one direct call `(hn args...)` from `curfn`.
+func xaO2BceRelMerge(hn any, args any, curfn any, ent any, pshad any, mset any, funs any, finfo any, tstate any) any {
+	oeq := nth(4, ent)
+	olk := nth(5, ent)
+	if ((oeq == nil) && (olk == nil)) {
+		return []any{nil, nil}
+	} else {
+		pnames := nth(0, xaSbGetVal(hn, finfo))
+		self := alEqual(hn, curfn)
+		cinfo := func() any { if alTruthy(self) { return nil }; return xaO2BceCallerInfo(curfn, tstate, funs) }()
+		return []any{
+			xaO2BceEqlFilter(oeq, args, pnames, self, pshad, mset, cinfo, nil),
+			xaO2BceLenkFilter(olk, args, pnames, self, pshad, mset, cinfo, nil),
+		}
+	}
+}
+
+// Maps finalized `eql` index pairs to parameter-name pairs.
+func xaO2BceCollectEql(pnames any, prs any, acc any) any {
+	if (prs == nil) {
+		return reverse(acc)
+	} else {
+		return xaO2BceCollectEql(
+			pnames,
+			alTail(prs),
+			alCons(alCons(nth(alHead(alHead(prs)), pnames), nth(alTail(alHead(prs)), pnames)), acc),
+		)
+	}
+}
+
+// Maps finalized `lenk` entries with a fixed length to `(param-name . K)`.
+func xaO2BceCollectLenk(pnames any, ens any, acc any) any {
+	if (ens == nil) {
+		return reverse(acc)
+	} else if numberp(alTail(alHead(ens))) {
+		return xaO2BceCollectLenk(
+			pnames,
+			alTail(ens),
+			alCons(alCons(nth(alHead(alHead(ens)), pnames), alTail(alHead(ens))), acc),
+		)
+	} else {
+		return xaO2BceCollectLenk(pnames, alTail(ens), acc)
+	}
+}
+
 // Seeds untraced, non-exported `defun-local` functions with initial `lelen` and `ge0` candidate invariants for BCE,
 // skipping functions with no candidate facts and reusing precomputed `mres-tbl` entries when available.
 func xaO2BceInitCandsWith(names any, mod any, hasexps any, expset any, tfn any, funs any, ftypes any, mresTbl any, finfo any, tbl any) any {
@@ -2490,7 +2867,8 @@ func xaO2BceInitCandsWith(names any, mod any, hasexps any, expset any, tfn any, 
 				(body == nil) ||
 				alTruthy(xaTraceMatchesP(tfn, fn)) ||
 				alEqual(fn, "xa-std-lparen") ||
-				alEqual(fn, "xa-std-rparen")) {
+				alEqual(fn, "xa-std-rparen") ||
+				alTruthy(xaAirLCwHookNameP(fn))) {
 				return xaO2BceInitCandsWith(
 					alTail(names),
 					mod,
@@ -2512,7 +2890,9 @@ func xaO2BceInitCandsWith(names any, mod any, hasexps any, expset any, tfn any, 
 				ptypes := func() any { if (fthit == nil) { return nil }; return alHead(fthit) }()
 				le0 := xaO2BceSeedLelen(pnames, ptypes, 0, pnames, ptypes, mset, nil, nil)
 				ge0 := xaO2BceSeedGe0(pnames, ptypes, mset, nil, nil)
-				if ((le0 == nil) && (xaO2BceAnyGe0P(ge0) == nil)) {
+				eq0 := xaO2BceSeedEql(pnames, ptypes, mset)
+				lk0 := xaO2BceSeedLenk(pnames, ptypes, 0, pnames, mset, nil)
+				if ((le0 == nil) && (xaO2BceAnyGe0P(ge0) == nil) && (eq0 == nil) && (lk0 == nil)) {
 					return xaO2BceInitCandsWith(
 						alTail(names),
 						mod,
@@ -2529,7 +2909,7 @@ func xaO2BceInitCandsWith(names any, mod any, hasexps any, expset any, tfn any, 
 					shad0 := xaSymSetAddList(params, nil)
 					tenv0 := xaTypEnvBindParams(params, ptypes, nil)
 					nfinfo := xaSbPut(fn, []any{pnames, ptypes, mset, shad0, tenv0}, finfo)
-					ntbl := xaSbPut(fn, []any{nil, nil, le0, ge0}, tbl)
+					ntbl := xaSbPut(fn, []any{nil, nil, le0, ge0, eq0, lk0}, tbl)
 					return xaO2BceInitCandsWith(
 						alTail(names),
 						mod,
@@ -2677,7 +3057,9 @@ func xaO2BceChangedNames(names any, t1 any, t2 any, acc any) any {
 				(!(h2 == nil)) &&
 				alEqual(nth(0, h1), nth(0, h2)) &&
 				alEqual(nth(2, h1), nth(2, h2)) &&
-				alEqual(nth(3, h1), nth(3, h2)))) {
+				alEqual(nth(3, h1), nth(3, h2)) &&
+				alEqual(nth(4, h1), nth(4, h2)) &&
+				alEqual(nth(5, h1), nth(5, h2)))) {
 			return xaO2BceChangedNames(alTail(names), t1, t2, acc)
 		} else {
 			return xaO2BceChangedNames(alTail(names), t1, t2, alCons(fn, acc))
@@ -2766,7 +3148,7 @@ func xaO2BceCollectLelen(pnames any, pairs any, acc any) any {
 	}
 }
 
-// Builds the final `bcetbl` mapping called, non-escaped local functions to `(ge0-params . lelen-pairs)`.
+// Builds the final `bcetbl` mapping called, non-escaped local functions to `(ge0-params lelen-pairs eql-pairs lenk-pairs)`.
 func xaO2BceFinalize(names any, tbl any, finfo any, out any) any {
 	if (names == nil) {
 		return out
@@ -2781,10 +3163,12 @@ func xaO2BceFinalize(names any, tbl any, finfo any, out any) any {
 			pnames := nth(0, xaSbGetVal(fn, finfo))
 			ge0s := xaO2BceCollectGe0(pnames, nth(3, ent), nil)
 			lelens := xaO2BceCollectLelen(pnames, nth(2, ent), nil)
-			if ((ge0s == nil) && (lelens == nil)) {
+			eqls := xaO2BceCollectEql(pnames, nth(4, ent), nil)
+			lenks := xaO2BceCollectLenk(pnames, nth(5, ent), nil)
+			if ((ge0s == nil) && (lelens == nil) && (eqls == nil) && (lenks == nil)) {
 				return xaO2BceFinalize(alTail(names), tbl, finfo, out)
 			} else {
-				return xaO2BceFinalize(alTail(names), tbl, finfo, xaSbPut(fn, alCons(ge0s, lelens), out))
+				return xaO2BceFinalize(alTail(names), tbl, finfo, xaSbPut(fn, []any{ge0s, lelens, eqls, lenks}, out))
 			}
 		}
 	}

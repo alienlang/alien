@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 136 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 174 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -217,7 +217,9 @@ def xa_air_h2l_scan_inst_meta(insts, i, n, subst, valtbl, blocks, irefs, region,
                 )
             )
         )
-        next_cls = (sym("none") if (al_truthy(next_region) or (not (next_refs is None))) else (cls if al_eq(cls, sym("fbip")) else (sym("fbip") if al_truthy(xa_air_h2l_vs_fbip_p(op, args)) else (sym("ok") if (al_eq(cls, sym("none")) and (not (xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks) is None))) else cls))))
+        next_cls = (sym("none") if (al_truthy(next_region) or (not (next_refs is None))) else (cls if al_eq(cls, sym("fbip")) else (sym("fbip") if al_truthy(xa_air_h2l_vs_fbip_p(op, args)) else (sym("ok") if (al_eq(cls, sym("none")) and
+            ((not (xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks) is None)) or
+                (not (xa_air_h2l_bce_var_read(op, ins, subst, valtbl, blocks) is None)))) else cls))))
         return xa_air_h2l_scan_inst_meta(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, next_refs, next_region, next_cls)
 
 # Compute ((terminator edges . instruction edges) region? vector-class) for one AIR-H function.
@@ -1594,8 +1596,9 @@ def xa_air_h2l_vs_cond_fact(c_op, truth, valtbl, blocks, lenof, ml):
             else:
                 return ml1
 
-# Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator.
-def xa_air_h2l_vs_edge_fact(p, b, blocks, valtbl, lenof, ml):
+# Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator: the constant length bounds of
+# `xa-air-h2l-vs-cond-fact`, then the relational facts of `xa-air-h2l-bce-cond-fact`.
+def xa_air_h2l_vs_edge_fact(p, b, blocks, subst, valtbl, lenof, ml):
     term = xa_air_blk_term(al_vec_ref(blocks, p))
     targs = (None if (term is None) else xa_air_term_args(term))
     if ((term is None) or
@@ -1608,12 +1611,12 @@ def xa_air_h2l_vs_edge_fact(p, b, blocks, valtbl, lenof, ml):
         bname = xa_air_blk_name(al_vec_ref(blocks, b))
         tn = nth(1, nth(1, targs))
         fname = nth(1, nth(2, targs))
-        if (al_equal(tn, bname) and (not al_equal(fname, bname))):
-            return xa_air_h2l_vs_cond_fact(nth(0, targs), True, valtbl, blocks, lenof, ml)
-        elif (al_equal(fname, bname) and (not al_equal(tn, bname))):
-            return xa_air_h2l_vs_cond_fact(nth(0, targs), None, valtbl, blocks, lenof, ml)
-        else:
+        truth = (True if (al_equal(tn, bname) and (not al_equal(fname, bname))) else (sym("f") if (al_equal(fname, bname) and (not al_equal(tn, bname))) else None))
+        if (truth is None):
             return ml
+        else:
+            tv = al_eq(truth, True)
+            return xa_air_h2l_bce_cond_fact(nth(0, targs), tv, subst, valtbl, blocks, lenof, xa_air_h2l_vs_cond_fact(nth(0, targs), tv, valtbl, blocks, lenof, ml))
 
 # Truth of comparison `ins` (a length read against a fixnum constant, either operand order) implied by the proven
 # minimum lengths `ml` (lengths are never negative): 't, 'f, or nil when undecided. Only plain `ml` keys count: the
@@ -1922,7 +1925,8 @@ def xa_air_h2l_vs_insts(insts, i, n, subst, valtbl, blocks, data_map, cse_ok, av
                         acc[6]
                     ]
                 )
-                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, nplain, nvne, nacc)
+                bi = xa_air_h2l_bce_inst(op, ins, subst, valtbl, blocks, ml, nacc)
+                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, head(bi), nplain, nvne, tail(bi))
         else:
             tag = nth(0, d)
             root = nth(1, d)
@@ -1960,14 +1964,11 @@ def xa_air_h2l_vs_insts(insts, i, n, subst, valtbl, blocks, data_map, cse_ok, av
                     1,
                     xa_air_h2l_vs_set_exact(root, "vec", k, xa_air_h2l_vs_raise(root, k, ml))
                 ), xa_sb_put(root, True, plain), nvne, acc)
-            elif (not (prev is None)):
+            elif ((not (prev is None)) and
+                ((kt is None) or (xa_air_h2l_bce_len_exact(kt, root, ins, valtbl, blocks, ml) is None))):
                 return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, [xa_sb_put(dst, prev, acc[0]), acc[1], lenof, acc[3], pi, acc[5], acc[6]])
             elif (not (kt is None)):
-                ex = (
-                    xa_air_h2l_vs_exact_any_kind(root, ml)
-                    if al_equal(kt, "gen")
-                    else xa_air_h2l_vs_exact_get(root, kt, ml)
-                )
+                ex = xa_air_h2l_bce_len_exact(kt, root, ins, valtbl, blocks, ml)
                 lenk = (acc[5] if (ex is None) else xa_sb_put(dst, ex, acc[5]))
                 return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, (xa_sb_put(key, dst, avail) if al_truthy(cse_ok) else avail), ml, plain, vne, [acc[0], acc[1], lenof, acc[3], pi, lenk, acc[6]])
             elif al_equal(tag, "G"):
@@ -1979,7 +1980,7 @@ def xa_air_h2l_vs_insts(insts, i, n, subst, valtbl, blocks, data_map, cse_ok, av
                 return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, [acc[0], inb, lenof, acc[3], pi, acc[5], negk])
             else:
                 akey = ("A|" + root)
-                h0 = xa_sb_get_val(root, ml)
+                h0 = xa_air_h2l_bce_minlen(root, ml)
                 h1 = xa_sb_get_val(akey, ml)
                 have = (h0 if (h1 is None) else (h1 if (h0 is None) else (h1 if (h1 > h0) else h0)))
                 inb = (xa_sb_put(dst, True, acc[1]) if ((not (have is None)) and (have > k)) else acc[1])
@@ -1989,11 +1990,530 @@ def xa_air_h2l_vs_insts(insts, i, n, subst, valtbl, blocks, data_map, cse_ok, av
                     else avail
                 ), xa_air_h2l_vs_raise((akey if al_equal(tag, "A") else root), al_wrap((k + 1)), ml), plain, vne, [acc[0], inb, lenof, acc[3], pi, acc[5], acc[6]])
 
-# Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
-# plus its single-predecessor edge facts (the entry block starts empty). Returns `acc`.
-def xa_air_h2l_vs_walk(rpo, blocks, idom, preds_m, subst, valtbl, data_map, cse_ok, ends, acc):
-    if (rpo is None):
+# Member test on a list of SSA name strings.
+def xa_air_h2l_bce_mem_p(s, xs):
+    if (xs is None):
+        return None
+    elif al_equal(head(xs), s):
+        return True
+    else:
+        return xa_air_h2l_bce_mem_p(s, tail(xs))
+
+# True when some name of `xs` is a member of `ys`.
+def xa_air_h2l_bce_any_mem_p(xs, ys):
+    if (xs is None):
+        return None
+    elif al_truthy(xa_air_h2l_bce_mem_p(head(xs), ys)):
+        return True
+    else:
+        return xa_air_h2l_bce_any_mem_p(tail(xs), ys)
+
+# Union of two name lists: `xs` plus every name of `ys` it lacks.
+def xa_air_h2l_bce_union(xs, ys):
+    if (ys is None):
+        return xs
+    elif al_truthy(xa_air_h2l_bce_mem_p(head(ys), xs)):
+        return xa_air_h2l_bce_union(xs, tail(ys))
+    else:
+        return xa_air_h2l_bce_union(cons(head(ys), xs), tail(ys))
+
+# Equal-length class of `r`, which always contains `r` itself.
+def xa_air_h2l_bce_class(r, ml):
+    q = xa_sb_get_val(("Q|" + r), ml)
+    if (q is None):
+        return [r]
+    else:
+        return q
+
+# Publish class `cls` under the `Q|` key of every member in `ms`, so the relation stays symmetric.
+def xa_air_h2l_bce_put_class(ms, cls, ml):
+    if (ms is None):
+        return ml
+    else:
+        return xa_air_h2l_bce_put_class(tail(ms), cls, xa_sb_put(("Q|" + head(ms)), cls, ml))
+
+# Record `len ra == len rb` by merging both classes; a class past 16 members is not grown (the fact is dropped).
+def xa_air_h2l_bce_eqlen(ra, rb, ml):
+    if ((ra is None) or (rb is None) or al_equal(ra, rb)):
+        return ml
+    else:
+        cls = xa_air_h2l_bce_union(xa_air_h2l_bce_class(ra, ml), xa_air_h2l_bce_class(rb, ml))
+        if (xa_list_len(cls) > 16):
+            return ml
+        else:
+            return xa_air_h2l_bce_put_class(cls, cls, ml)
+
+# Largest positive minimum length `ml` proves for a member of `ms`, else `best`.
+def xa_air_h2l_bce_minlen_loop(ms, ml, best):
+    if (ms is None):
+        return best
+    else:
+        v = xa_sb_get_val(head(ms), ml)
+        return xa_air_h2l_bce_minlen_loop(tail(ms), ml, (v if (numberp(v) and (v > best)) else best))
+
+# Proven minimum length of `r` through its equal-length class, or nil when none is positive.
+def xa_air_h2l_bce_minlen(r, ml):
+    m = xa_air_h2l_bce_minlen_loop(xa_air_h2l_bce_class(r, ml), ml, 0)
+    if (m > 0):
+        return m
+    else:
+        return None
+
+# Record `i < len r`.
+def xa_air_h2l_bce_add_ub(i, r, ml):
+    cur = xa_sb_get_val(("B|" + i), ml)
+    if al_truthy(xa_air_h2l_bce_mem_p(r, cur)):
+        return ml
+    else:
+        return xa_sb_put(("B|" + i), cons(r, cur), ml)
+
+# Record `i < k`, keeping the tightest bound; bounds outside `1 .. 2^28` are not recorded.
+def xa_air_h2l_bce_add_kb(i, k, ml):
+    cur = xa_sb_get_val(("K|" + i), ml)
+    if ((k < 1) or (k > 268435454) or (numberp(cur) and (cur <= k))):
+        return ml
+    else:
+        return xa_sb_put(("K|" + i), k, ml)
+
+# Record `i >= 0`.
+def xa_air_h2l_bce_add_ge0(i, ml):
+    if (i is None):
+        return ml
+    else:
+        return xa_sb_put(("Z|" + i), True, ml)
+
+# Fixnum value of an operand defined by a fixnum `h.const`, else nil (AIR-H comparisons take `val` operands only).
+def xa_air_h2l_bce_const(op, valtbl, blocks):
+    c = xa_air_h2l_const_fixnum(op, valtbl, blocks)
+    if pairp(c):
+        return tail(c)
+    else:
+        return None
+
+# True when operand `op` is proven non-negative: a non-negative fixnum constant, or a value with a `Z|` fact.
+def xa_air_h2l_bce_ge0_p(op, subst, valtbl, blocks, ml):
+    k = xa_air_h2l_bce_const(op, valtbl, blocks)
+    if (not (k is None)):
+        return al_bool((k >= 0))
+    else:
+        r = xa_air_h2l_vs_root(op, subst)
+        return (al_bool((not (r is None))) and al_bool((not (xa_sb_get_val(("Z|" + r), ml) is None))))
+
+# True when value `r` is bounded above by a length or a constant.
+def xa_air_h2l_bce_bounded_p(r, ml):
+    return (
+        al_bool((not (xa_sb_get_val(("B|" + r), ml) is None))) or
+        al_bool((not (xa_sb_get_val(("K|" + r), ml) is None)))
+    )
+
+# Interval `(lo . hi)` (inclusive lower and exclusive upper bound, nil when open) that `i REL k` having value
+# `truth` implies for `i`, or nil.
+def xa_air_h2l_bce_cint(rel, truth, k):
+    if (al_truthy(truth) and al_eq(rel, sym("lt"))):
+        return cons(None, k)
+    elif (al_truthy(truth) and al_eq(rel, sym("le"))):
+        return cons(None, al_wrap((k + 1)))
+    elif (al_truthy(truth) and al_eq(rel, sym("gt"))):
+        return cons(al_wrap((k + 1)), None)
+    elif (al_truthy(truth) and al_eq(rel, sym("ge"))):
+        return cons(k, None)
+    elif (al_truthy(truth) and al_eq(rel, sym("eq"))):
+        return cons(k, al_wrap((k + 1)))
+    elif al_truthy(truth):
+        return None
+    elif al_eq(rel, sym("lt")):
+        return cons(k, None)
+    elif al_eq(rel, sym("le")):
+        return cons(al_wrap((k + 1)), None)
+    elif al_eq(rel, sym("gt")):
+        return cons(None, al_wrap((k + 1)))
+    elif al_eq(rel, sym("ge")):
+        return cons(None, k)
+    else:
+        return None
+
+# Facts of `i REL k` for index root `i` and fixnum constant `k`: a lower bound of at least 0 gives `Z|i`, an upper
+# bound gives `K|i`.
+def xa_air_h2l_bce_idx_const(i, rel, truth, k, ml):
+    iv = xa_air_h2l_bce_cint(rel, truth, k)
+    if ((i is None) or (iv is None)):
+        return ml
+    else:
+        ml1 = (xa_air_h2l_bce_add_ge0(i, ml) if ((not (head(iv) is None)) and (head(iv) >= 0)) else ml)
+        if (tail(iv) is None):
+            return ml1
+        else:
+            return xa_air_h2l_bce_add_kb(i, tail(iv), ml1)
+
+# Facts of `i REL len r`: only `i < len r` (a true `<` or a false `>=`) bounds an index.
+def xa_air_h2l_bce_idx_len(i, rel, truth, r, ml):
+    if ((not (i is None)) and
+        (not (r is None)) and
+        ((al_truthy(truth) and al_eq(rel, sym("lt"))) or
+            ((not al_truthy(truth)) and al_eq(rel, sym("ge"))))):
+        return xa_air_h2l_bce_add_ub(i, r, ml)
+    else:
+        return ml
+
+# Relational facts of branch condition `c-op` taking value `truth`: an equality of two length reads merges their
+# classes, a length read against an index bounds the index, and a constant against an index bounds it from either side.
+# `lenof` maps each length-read result to `(root . kind)`.
+def xa_air_h2l_bce_cond_fact(c_op, truth, subst, valtbl, blocks, lenof, ml):
+    ins = (
+        xa_air_h2l_vs_def_inst(xa_air_v_op_arg1(c_op), valtbl, blocks)
+        if al_eq(xa_air_v_op_tag(c_op), sym("var"))
+        else None
+    )
+    if (ins is None):
+        return ml
+    else:
+        rel = xa_air_h2l_vs_rel(str(xa_air_inst_op(ins)))
+        args = xa_air_inst_args(ins)
+        if ((rel is None) or (not al_num_eq(xa_list_len(args), 2))):
+            return ml
+        else:
+            return xa_air_h2l_bce_cmp_fact(rel, truth, nth(0, args), nth(1, args), subst, valtbl, blocks, lenof, ml)
+
+# Dispatch of `xa-air-h2l-bce-cond-fact` on the shapes of the two comparison operands `a REL b`.
+def xa_air_h2l_bce_cmp_fact(rel, truth, a, b, subst, valtbl, blocks, lenof, ml):
+    la = (xa_sb_get_val(xa_air_v_op_arg1(a), lenof) if al_eq(xa_air_v_op_tag(a), sym("var")) else None)
+    lb = (xa_sb_get_val(xa_air_v_op_arg1(b), lenof) if al_eq(xa_air_v_op_tag(b), sym("var")) else None)
+    ka = (xa_air_h2l_bce_const(a, valtbl, blocks) if (la is None) else None)
+    kb = (xa_air_h2l_bce_const(b, valtbl, blocks) if (lb is None) else None)
+    if ((not (la is None)) and (not (lb is None))):
+        if (al_truthy(truth) and al_eq(rel, sym("eq"))):
+            return xa_air_h2l_bce_eqlen(head(la), head(lb), ml)
+        else:
+            return ml
+    elif (not (la is None)):
+        if (kb is None):
+            return xa_air_h2l_bce_idx_len(xa_air_h2l_vs_root(b, subst), xa_air_h2l_vs_flip(rel), truth, head(la), ml)
+        else:
+            return ml
+    elif (not (lb is None)):
+        if (ka is None):
+            return xa_air_h2l_bce_idx_len(xa_air_h2l_vs_root(a, subst), rel, truth, head(lb), ml)
+        else:
+            return ml
+    elif ((ka is None) and (not (kb is None))):
+        return xa_air_h2l_bce_idx_const(xa_air_h2l_vs_root(a, subst), rel, truth, kb, ml)
+    elif ((kb is None) and (not (ka is None))):
+        return xa_air_h2l_bce_idx_const(xa_air_h2l_vs_root(b, subst), xa_air_h2l_vs_flip(rel), truth, ka, ml)
+    else:
+        return ml
+
+# `Z|` fact for the result of `x + c` (`0 <= c <= 1024`, either operand order) when `x` is non-negative and bounded
+# above by a length or a constant, so the fixnum sum can neither wrap nor go negative.
+def xa_air_h2l_bce_add_fact(op, ins, subst, valtbl, blocks, ml):
+    args = xa_air_inst_args(ins)
+    dsts = xa_air_inst_dsts(ins)
+    if (not ((al_equal(op, "h.fx.add") or al_equal(op, "h.add")) and
+        al_num_eq(xa_list_len(args), 2) and
+        pairp(dsts) and
+        (tail(dsts) is None))):
+        return ml
+    else:
+        kb = xa_air_h2l_bce_const(nth(1, args), valtbl, blocks)
+        k = (xa_air_h2l_bce_const(nth(0, args), valtbl, blocks) if (kb is None) else kb)
+        x = (nth(1, args) if (kb is None) else nth(0, args))
+        xr = xa_air_h2l_vs_root(x, subst)
+        if ((not (k is None)) and
+            (k >= 0) and
+            (k <= 1024) and
+            (not (xr is None)) and
+            al_truthy(xa_air_h2l_bce_ge0_p(x, subst, valtbl, blocks, ml)) and
+            al_truthy(xa_air_h2l_bce_bounded_p(xr, ml))):
+            return xa_air_h2l_bce_add_ge0(head(head(dsts)), ml)
+        else:
+            return ml
+
+# `(root . index-root)` of an element read with a variable `val` index: `h.vec.ref` or a typed `rt_b_*_vec_ref`
+# reader. Constant indices take the `R`/`T` descriptor path instead, so they yield nil here.
+def xa_air_h2l_bce_var_read(op, ins, subst, valtbl, blocks):
+    args = xa_air_inst_args(ins)
+    dsts = xa_air_inst_dsts(ins)
+    if (not (pairp(dsts) and (tail(dsts) is None))):
+        return None
+    elif (al_equal(op, "h.vec.ref") and al_num_eq(xa_list_len(args), 2)):
+        return xa_air_h2l_bce_var_read_ops(nth(0, args), nth(1, args), subst, valtbl, blocks)
+    elif (al_equal(op, "call.rt") and
+        al_num_eq(xa_list_len(args), 3) and
+        al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) and
+        al_truthy(xa_air_h2l_vs_tref_rt_p(str(xa_air_v_op_arg1(head(args)))))):
+        return xa_air_h2l_bce_var_read_ops(nth(1, args), nth(2, args), subst, valtbl, blocks)
+    else:
+        return None
+
+# Roots of a read's vector and `val` index operands, nil for an immediate or constant index.
+def xa_air_h2l_bce_var_read_ops(v_op, i_op, subst, valtbl, blocks):
+    r = xa_air_h2l_vs_root(v_op, subst)
+    ir = xa_air_h2l_vs_root(i_op, subst)
+    if ((r is None) or
+        (ir is None) or
+        (not al_equal(xa_air_v_op_type(i_op, valtbl), "val")) or
+        (not (xa_air_h2l_bce_const(i_op, valtbl, blocks) is None))):
+        return None
+    else:
+        return cons(r, ir)
+
+# True when index root `i` is proven within `[0, len r)`: non-negative, and below the length of a member of `r`'s
+# class or below a constant that the class's proven minimum length reaches.
+def xa_air_h2l_bce_inb_p(r, i, ml):
+    return (
+        al_or(
+            xa_air_h2l_bce_any_mem_p(xa_sb_get_val(("B|" + i), ml), xa_air_h2l_bce_class(r, ml)),
+            lambda: (
+                lambda k, m:
+                    (numberp(k) and (numberp(m) and al_bool((k <= m))))
+            )(xa_sb_get_val(("K|" + i), ml), xa_air_h2l_bce_minlen(r, ml))
+        )
+        if (not (xa_sb_get_val(("Z|" + i), ml) is None))
+        else None
+    )
+
+# Relational step of one non-descriptor instruction: record a non-negative sum and mark a variable-index read proven
+# in bounds in the `inb` slot of `acc`. Returns `(ml . acc)`.
+def xa_air_h2l_bce_inst(op, ins, subst, valtbl, blocks, ml, acc):
+    ml1 = xa_air_h2l_bce_add_fact(op, ins, subst, valtbl, blocks, ml)
+    vr = xa_air_h2l_bce_var_read(op, ins, subst, valtbl, blocks)
+    if ((not (vr is None)) and al_truthy(xa_air_h2l_bce_inb_p(head(vr), tail(vr), ml1))):
+        return cons(ml1, vec_set(acc, 1, xa_sb_put(head(head(xa_air_inst_dsts(ins))), True, acc[1])))
+    else:
+        return cons(ml1, acc)
+
+# Loop-header induction for block `b`: a `val` parameter is non-negative when every incoming argument is. An argument
+# on an edge from an already walked predecessor must be proven by that block's end facts; one on a back edge (from a
+# block not walked yet) is assumed when it is the parameter itself, a non-negative constant or a sum, and becomes an
+# obligation `(pred param arg)` that `xa-air-h2l-bce-obl-fail` checks against the finished walk. `deny` lists
+# parameters whose obligations failed in an earlier round (`t` denies all). Returns `(ml . obl)`.
+def xa_air_h2l_bce_induct(b, blocks, preds_m, subst, valtbl, ends, deny, ml, obl):
+    blk = al_vec_ref(blocks, b)
+    ps = xa_air_blk_params(blk)
+    preds = xa_sb_get_val(b, preds_m)
+    if ((ps is None) or (preds is None) or al_eq(deny, True)):
+        return cons(ml, obl)
+    else:
+        return xa_air_h2l_bce_induct_params(ps, 0, xa_air_blk_name(blk), preds, blocks, subst, valtbl, ends, deny, ml, obl)
+
+# Induction over block parameters `ps` (parameter index `j` onward) of the block named `bname`.
+def xa_air_h2l_bce_induct_params(ps, j, bname, preds, blocks, subst, valtbl, ends, deny, ml, obl):
+    if (ps is None):
+        return cons(ml, obl)
+    else:
+        p = head(ps)
+        pn = xa_air_v_param_name(p)
+        r = (
+            cons(None, None)
+            if ((pn is None) or
+                (not al_equal(str(xa_air_v_param_type(p)), "val")) or
+                al_truthy(xa_sb_has_p(pn, deny)))
+            else xa_air_h2l_bce_induct_edges(preds, j, pn, bname, blocks, subst, valtbl, ends, None)
+        )
+        return xa_air_h2l_bce_induct_params(tail(ps), al_wrap((j + 1)), bname, preds, blocks, subst, valtbl, ends, deny, (xa_air_h2l_bce_add_ge0(pn, ml) if al_truthy(head(r)) else ml), (xa_append_fast(tail(r), obl) if al_truthy(head(r)) else obl))
+
+# Check parameter `j` (`pn`) on every edge into `bname` from the blocks `preds`: `(ok . obligations)`.
+def xa_air_h2l_bce_induct_edges(preds, j, pn, bname, blocks, subst, valtbl, ends, acc):
+    if (preds is None):
+        return cons(True, acc)
+    else:
+        pd = head(preds)
+        term = xa_air_blk_term(al_vec_ref(blocks, pd))
+        eds = (
+            None
+            if (term is None)
+            else xa_sb_get_val(bname, xa_air_h2l_rec_edge_args(xa_air_term_args(term), pd, {}))
+        )
+        r = (
+            cons(None, None)
+            if (eds is None)
+            else xa_air_h2l_bce_induct_args(eds, j, pn, xa_sb_get_val(pd, ends), subst, valtbl, blocks, acc)
+        )
+        if al_truthy(head(r)):
+            return xa_air_h2l_bce_induct_edges(tail(preds), j, pn, bname, blocks, subst, valtbl, ends, tail(r))
+        else:
+            return cons(None, None)
+
+# Check argument `j` on each edge `(pred . args)` of `eds` from one predecessor whose end facts are `pend` (nil when
+# that block is not walked yet): `(ok . obligations)`.
+def xa_air_h2l_bce_induct_args(eds, j, pn, pend, subst, valtbl, blocks, acc):
+    if (eds is None):
+        return cons(True, acc)
+    else:
+        ed = head(eds)
+        args = tail(ed)
+        a = (nth(j, args) if (j < xa_list_len(args)) else None)
+        if (a is None):
+            return cons(None, None)
+        elif (not (pend is None)):
+            if al_truthy(xa_air_h2l_bce_ge0_p(a, subst, valtbl, blocks, nth(1, pend))):
+                return xa_air_h2l_bce_induct_args(tail(eds), j, pn, pend, subst, valtbl, blocks, acc)
+            else:
+                return cons(None, None)
+        elif al_truthy(xa_air_h2l_bce_back_arg_p(a, pn, subst, valtbl, blocks)):
+            return xa_air_h2l_bce_induct_args(tail(eds), j, pn, pend, subst, valtbl, blocks, cons([head(ed), pn, a], acc))
+        else:
+            return cons(None, None)
+
+# Back-edge argument shape worth assuming for parameter `pn`: the parameter itself, a non-negative constant, or a
+# value an `h.fx.add`/`h.add` defines (the obligation check still proves it).
+def xa_air_h2l_bce_back_arg_p(a, pn, subst, valtbl, blocks):
+    k = xa_air_h2l_bce_const(a, valtbl, blocks)
+    r = xa_air_h2l_vs_root(a, subst)
+    if (not (k is None)):
+        return al_bool((k >= 0))
+    elif (r is None):
+        return None
+    elif al_equal(r, pn):
+        return True
+    else:
+        ins = xa_air_h2l_vs_def_inst(r, valtbl, blocks)
+        return (
+            (lambda op: (al_equal(op, "h.fx.add") or al_equal(op, "h.add")))(str(xa_air_inst_op(ins)))
+            if (not (ins is None))
+            else None
+        )
+
+# Parameters (as a name set extending `acc`) whose back-edge obligations the finished walk does not discharge: the
+# argument must be proven non-negative by the end facts of its predecessor block.
+def xa_air_h2l_bce_obl_fail(obl, subst, valtbl, blocks, ends, acc):
+    if (obl is None):
         return acc
+    else:
+        o = head(obl)
+        pend = xa_sb_get_val(nth(0, o), ends)
+        ok = (
+            xa_air_h2l_bce_ge0_p(nth(2, o), subst, valtbl, blocks, nth(1, pend))
+            if (not (pend is None))
+            else None
+        )
+        return xa_air_h2l_bce_obl_fail(tail(obl), subst, valtbl, blocks, ends, (acc if al_truthy(ok) else xa_sb_put(nth(1, o), True, acc)))
+
+# Seed the relational facts that block parameters `ps` import from the `-O2` inter-procedural analysis
+# (`xa-o2-bce-*`, attached by `xa-air-l-bce-apply`): `(range LO HI)` with `LO >= 0` gives `Z|p`, `(len-is K)` the exact
+# length `K` (any kind, as a polymorphic `len` would return it), and parameters sharing one `(len-class ID)` merge into
+# one equal-length class. `cls` accumulates `(ID . first-param)`.
+def xa_air_h2l_bce_param_facts(ps, cls, ml):
+    if (ps is None):
+        return ml
+    else:
+        p = head(ps)
+        pn = xa_air_v_param_name(p)
+        r = (
+            xa_air_h2l_bce_param_fact_list(xa_air_v_param_facts(p), pn, cls, ml)
+            if stringp(pn)
+            else cons(cls, ml)
+        )
+        return xa_air_h2l_bce_param_facts(tail(ps), head(r), tail(r))
+
+# Facts of one parameter `pn` (see `xa-air-h2l-bce-param-facts`). Returns `(cls . ml)`.
+def xa_air_h2l_bce_param_fact_list(fs, pn, cls, ml):
+    if (fs is None):
+        return cons(cls, ml)
+    else:
+        f = head(fs)
+        hd = (str(head(f)) if pairp(f) else "")
+        n = (xa_list_len(f) if pairp(f) else 0)
+        if (al_equal(hd, "range") and al_num_eq(n, 3) and numberp(nth(1, f)) and (nth(1, f) >= 0)):
+            return xa_air_h2l_bce_param_fact_list(tail(fs), pn, cls, xa_air_h2l_bce_add_ge0(pn, ml))
+        elif (al_equal(hd, "len-is") and al_num_eq(n, 2) and numberp(nth(1, f)) and (nth(1, f) >= 0)):
+            return xa_air_h2l_bce_param_fact_list(tail(fs), pn, cls, xa_air_h2l_vs_set_exact(pn, "gen", nth(1, f), xa_air_h2l_vs_raise(pn, nth(1, f), ml)))
+        elif (al_equal(hd, "len-class") and al_num_eq(n, 2)):
+            id = str(nth(1, f))
+            hit = xa_sb_get_val(id, cls)
+            if (hit is None):
+                return xa_air_h2l_bce_param_fact_list(tail(fs), pn, xa_sb_put(id, pn, cls), ml)
+            else:
+                return xa_air_h2l_bce_param_fact_list(tail(fs), pn, cls, xa_air_h2l_bce_eqlen(hit, pn, ml))
+        else:
+            return xa_air_h2l_bce_param_fact_list(tail(fs), pn, cls, ml)
+
+# Exact length a length read verifying kind tag `kt` of `root` may fold to: any family's exact fact for a polymorphic
+# `len`; for a typed family, a fact under that family, or any family's fact when the read's operand is already proven
+# to be of that family (by an `h.refine` kind fact or a parameter kind fact), so folding drops no check that could
+# fail. Nil when nothing applies.
+def xa_air_h2l_bce_len_exact(kt, root, ins, valtbl, blocks, ml):
+    if al_equal(kt, "gen"):
+        return xa_air_h2l_vs_exact_any_kind(root, ml)
+    elif (not (xa_air_h2l_vs_exact_get(root, kt, ml) is None)):
+        return xa_air_h2l_vs_exact_get(root, kt, ml)
+    elif al_truthy(xa_air_h2l_bce_kind_proven_p(xa_air_h2l_bce_kt_kind(kt), ins, valtbl, blocks)):
+        return xa_air_h2l_vs_exact_any_kind(root, ml)
+    else:
+        return None
+
+# Packed vector kind a typed length tag verifies, else nil (the plain-vector tag spans several subtags).
+def xa_air_h2l_bce_kt_kind(kt):
+    if al_equal(kt, "f64v"):
+        return "f64-vec"
+    elif al_equal(kt, "i64v"):
+        return "i64-vec"
+    elif al_equal(kt, "f32v"):
+        return "f32-vec"
+    elif al_equal(kt, "i32v"):
+        return "i32-vec"
+    elif al_equal(kt, "u8v"):
+        return "u8-vec"
+    else:
+        return None
+
+# True when the operand of length routine call `ins` carries kind `k`: a parameter or value fact, or an `h.refine` of
+# that kind defining it.
+def xa_air_h2l_bce_kind_proven_p(k, ins, valtbl, blocks):
+    args = xa_air_inst_args(ins)
+    op = (nth(1, args) if (stringp(k) and al_num_eq(xa_list_len(args), 2)) else None)
+    vn = (
+        xa_air_v_op_arg1(op)
+        if ((not (op is None)) and al_eq(xa_air_v_op_tag(op), sym("var")))
+        else None
+    )
+    kf = ["kind", k]
+    if (vn is None):
+        return None
+    elif al_truthy(xa_air_h2l_bce_mem_fact_p(kf, xa_air_v_val_facts(vn, valtbl))):
+        return True
+    else:
+        d = xa_air_h2l_vs_def_inst(vn, valtbl, blocks)
+        return (
+            (
+                (
+                    lambda ra:
+                        (
+                            al_bool(al_num_eq(xa_list_len(ra), 2)) and
+                            (
+                                al_eq(xa_air_v_op_tag(nth(1, ra)), sym("imm-fact")) and
+                                al_equal(xa_air_v_op_arg1(nth(1, ra)), kf)
+                            )
+                        )
+                )(xa_air_inst_args(d))
+                if al_equal(str(xa_air_inst_op(d)), "h.refine")
+                else None
+            )
+            if (not (d is None))
+            else None
+        )
+
+# Member test of a fact in a fact list (`equal`).
+def xa_air_h2l_bce_mem_fact_p(f, fs):
+    if (fs is None):
+        return None
+    elif al_equal(head(fs), f):
+        return True
+    else:
+        return xa_air_h2l_bce_mem_fact_p(f, tail(fs))
+
+# Add every key of `bad` to the name set `deny`.
+def xa_air_h2l_bce_deny_add(ks, deny):
+    if (ks is None):
+        return deny
+    else:
+        return xa_air_h2l_bce_deny_add(tail(ks), xa_sb_put(head(ks), True, deny))
+
+# Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
+# plus its single-predecessor edge facts and its loop-header induction facts (the entry block starts empty). Returns
+# `(acc obligations ends)`.
+def xa_air_h2l_vs_walk(rpo, blocks, idom, preds_m, subst, valtbl, data_map, cse_ok, ends, acc, deny, obl):
+    if (rpo is None):
+        return [acc, obl, ends]
     else:
         b = head(rpo)
         d = (None if al_num_eq(b, 0) else xa_sb_get_val(b, idom))
@@ -2003,15 +2523,41 @@ def xa_air_h2l_vs_walk(rpo, blocks, idom, preds_m, subst, valtbl, data_map, cse_
         plain0 = ({} if (base is None) else nth(2, base))
         ps = (None if (base is None) else xa_sb_get_val(b, preds_m))
         single_p = (pairp(ps) and (al_bool((tail(ps) is None)) and al_bool(al_num_eq(head(ps), d))))
-        ml1 = (xa_air_h2l_vs_edge_fact(d, b, blocks, valtbl, acc[2], ml0) if al_truthy(single_p) else ml0)
+        ml1 = (
+            xa_air_h2l_vs_edge_fact(d, b, blocks, subst, valtbl, acc[2], ml0)
+            if al_truthy(single_p)
+            else ml0
+        )
+        mlp = xa_air_h2l_bce_param_facts(xa_air_blk_params(al_vec_ref(blocks, b)), None, ml1)
+        ir = (
+            cons(mlp, obl)
+            if al_num_eq(b, 0)
+            else xa_air_h2l_bce_induct(b, blocks, preds_m, subst, valtbl, ends, deny, mlp, obl)
+        )
         plain1 = (
             xa_air_h2l_vs_edge_plain(d, b, blocks, subst, valtbl, plain0)
             if al_truthy(single_p)
             else plain0
         )
         insts = xa_air_blk_insts(al_vec_ref(blocks, b))
-        r = xa_air_h2l_vs_insts(insts, 0, al_len(insts), subst, valtbl, blocks, data_map, cse_ok, avail0, ml1, plain1, {}, acc)
-        return xa_air_h2l_vs_walk(tail(rpo), blocks, idom, preds_m, subst, valtbl, data_map, cse_ok, xa_sb_put(b, head(r), ends), tail(r))
+        r = xa_air_h2l_vs_insts(insts, 0, al_len(insts), subst, valtbl, blocks, data_map, cse_ok, avail0, head(ir), plain1, {}, acc)
+        return xa_air_h2l_vs_walk(tail(rpo), blocks, idom, preds_m, subst, valtbl, data_map, cse_ok, xa_sb_put(b, head(r), ends), tail(r), deny, tail(ir))
+
+# Walk until every loop-header induction assumption is discharged: a round whose obligations fail reruns with the
+# failing parameters denied, and after 8 rounds induction is switched off altogether. Returns the walk's `acc`.
+def xa_air_h2l_vs_fix_walk(rpo, blocks, idom, preds_m, subst, valtbl, data_map, cse_ok, deny, round):
+    w = xa_air_h2l_vs_walk(rpo, blocks, idom, preds_m, subst, valtbl, data_map, cse_ok, {}, [{}, {}, {}, {}, {}, {}, {}], deny, None)
+    bad = (
+        {}
+        if (nth(1, w) is None)
+        else xa_air_h2l_bce_obl_fail(nth(1, w), subst, valtbl, blocks, nth(2, w), {})
+    )
+    if al_num_eq(al_len(bad), 0):
+        return head(w)
+    elif (round >= 8):
+        return xa_air_h2l_vs_fix_walk(rpo, blocks, idom, preds_m, subst, valtbl, data_map, cse_ok, True, round)
+    else:
+        return xa_air_h2l_vs_fix_walk(rpo, blocks, idom, preds_m, subst, valtbl, data_map, cse_ok, xa_air_h2l_bce_deny_add(map_keys(bad), deny), al_wrap((round + 1)))
 
 # Vector shape facts of a region-free AIR-H function: `(cse . vs)` where `cse` maps each skipped read's result to the
 # reused one (merged into the substitution map) and `vs` is the 9-slot H->L state vector
@@ -2024,7 +2570,7 @@ def xa_air_h2l_vs_analyze(fn, subst, valtbl, data_map, cls):
         cr = xa_air_opt_blks_pri(blocks, xa_air_fn_blkidx(fn))
         preds_m = nth(0, cr)
         idom = nth(2, cr)
-        acc = xa_air_h2l_vs_walk(nth(1, cr), blocks, idom, preds_m, subst, valtbl, data_map, al_eq(cls, sym("ok")), {}, [{}, {}, {}, {}, {}, {}, {}])
+        acc = xa_air_h2l_vs_fix_walk(nth(1, cr), blocks, idom, preds_m, subst, valtbl, data_map, al_eq(cls, sym("ok")), {}, 0)
         cse = acc[0]
         return cons(cse, [cse, acc[1], {}, {}, idom, acc[3], {}, {}, acc[4], acc[5], acc[6]])
 
