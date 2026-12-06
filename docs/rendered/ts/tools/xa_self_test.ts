@@ -1080,6 +1080,7 @@ export function xatCompilerModules(): unknown {
     "xa_air_rt_w1_sys",
     "xa_air_rt_w1_fd",
     "xa_air_rt_w2_sb",
+    "xa_air_rt_w2_sb_iso",
     "xa_air_rt_w2_par",
     "xa_air_rt_w2_par_lock",
     "xa_air_rt_w2_par_pool",
