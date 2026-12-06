@@ -709,7 +709,7 @@ def xa_air_rt_pal_lib_thread_contexts():
                 ],
                 [
                     sym("let"),
-                    [[sym("tab"), sym("i64"), [sym("call"), "rt_pal_mmap_anon_raw", 131072]]],
+                    [[sym("tab"), sym("i64"), [sym("call"), "rt_pal_mmap_anon_raw", 135168]]],
                     [
                         sym("if"),
                         [sym("or"), [sym("<="), sym("tab"), 0], [sym("u>"), sym("tab"), -4096]],
@@ -767,7 +767,7 @@ def xa_air_rt_pal_lib_init_and_rollback():
             ],
             [
                 sym("let"),
-                [[sym("tab"), sym("i64"), [sym("call"), "rt_pal_mmap_anon_raw", 131072]]],
+                [[sym("tab"), sym("i64"), [sym("call"), "rt_pal_mmap_anon_raw", 135168]]],
                 [
                     sym("if"),
                     [sym("or"), [sym("<="), sym("tab"), 0], [sym("u>"), sym("tab"), -4096]],
@@ -828,7 +828,7 @@ def xa_air_rt_pal_lib_init_and_rollback():
                             [
                                 sym("progn"),
                                 [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0, 0],
-                                [sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 131072]
+                                [sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 135168]
                             ]
                         ]
                     ],

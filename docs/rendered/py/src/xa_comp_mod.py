@@ -15169,8 +15169,8 @@ def xa_qs_src_items(lbls, acc):
     else:
         return xa_qs_src_items(tail(lbls), cons([47, head(lbls)], acc))
 
-# User-data records of the static images, appended after the ordinary user data: images, descriptors and the
-# source table, bracketed by the `xa_qs_lo` / `xa_qs_hi` range that the startup pre-COW helper write-faults.
+# User-data records of the static images (images, descriptors, source table) inside the `xa_qs_lo` / `xa_qs_hi`
+# range the pre-COW helper write-faults, then the helper's state word `xa_qs_pf` (0 off, 1 armed, 2 started).
 def xa_qs_data(imgs, srcs, mod):
     return reverse(
         (
@@ -15183,7 +15183,16 @@ def xa_qs_data(imgs, srcs, mod):
                                     lambda __th_4:
                                         (
                                             lambda __th_5:
-                                                (lambda __th_6: cons([0, "xa_qs_hi"], __th_6))(xa_qs_src_items(srcs, __th_5))
+                                                (
+                                                    lambda __th_6:
+                                                        (
+                                                            lambda __th_7:
+                                                                (
+                                                                    lambda __th_8:
+                                                                        (lambda __th_9: cons([46, 0], __th_9))(cons([0, "xa_qs_pf"], __th_8))
+                                                                )(cons([50], __th_7))
+                                                        )(cons([0, "xa_qs_hi"], __th_6))
+                                                )(xa_qs_src_items(srcs, __th_5))
                                         )(cons([0, "xa_qs_src"], __th_4))
                                 )(xa_qs_desc_items(imgs, mod, __th_3))
                         )(cons([50], __th_2))
@@ -15227,8 +15236,10 @@ def xa_qs_fix_field_ir(off, sfx, acc):
 
 # Raw `xa_qs_chk` / `xa_qs_fix` routines (forward IR). `xa_qs_chk` (rdi = descriptor) returns at once when the
 # descriptor flag is set; otherwise it takes the descriptor's spin lock, runs `xa_qs_fix` unless another thread
-# already did, publishes the flag and unlocks, saving the flags and every register it touches. `xa_qs_fix` fixes
-# every car and cdr of the image, then stores the tagged root (image + 1) into the quote slot.
+# already did, publishes the flag and unlocks, saving the flags and every register it touches; a slow path that finds
+# the image pre-COW helper armed (`xa_qs_pf` 1) calls rt_w2s_qs_pf_kick, which starts it once (1 -> 2), keeping the
+# thread's multiple-value marker (TC+224) the runtime call resets. `xa_qs_fix` fixes every car and cdr of the image,
+# then stores the tagged root (image + 1) into the quote slot.
 def xa_qs_routines_ir():
     pushfq = bytes_byte(156)
     popfq = bytes_byte(157)
@@ -15251,6 +15262,19 @@ def xa_qs_routines_ir():
         push(9),
         push(10),
         push(11),
+        mov_rrip(0, "xa_qs_pf"),
+        cmp_ri(0, 1),
+        jcc("ne", ".Lxa_qs_retry"),
+        push(7),
+        mov_rgs(0, 224),
+        push(0),
+        lea_rip(7, "xa_qs_pf"),
+        lea_rip(6, "xa_qs_lo"),
+        lea_rip(2, "xa_qs_hi"),
+        call("rt_w2s_qs_pf_kick"),
+        pop(0),
+        mov_gsr(224, 0),
+        pop(7),
         label(".Lxa_qs_retry"),
         mov_rm(0, 7, 0),
         test_rr(0, 0),
@@ -15307,55 +15331,18 @@ def xa_qs_routines_ir():
         )
     )
 
-# Startup IR run first in `xa_init_program` when static images exist (skipped for sandbox workers and under
-# ALIEN_NO_PREFAULT=1): a kind-1 runtime helper write-faults the image range `[xa_qs_lo, xa_qs_hi)` with
-# value-preserving CAS, and, because the small init program no longer trips the runtime's own init-time prefault
-# (`rt_w1s_init_code_span` is 0), a second helper prefaults the fresh nursery the compile allocates into
-# (`rt_nur_rsv_base` + 512 KiB up to nursery size + 1 MiB, capped at the reservation end and 64 MiB).
-def xa_qs_prefault_ir(envlbl):
+# Startup IR run first in `xa_init_program` when static images total 64Ki+ cells (`xa-qs-prefault-p`): it calls
+# rt_w2s_qs_prefault, which prefaults the nursery the small init program first allocates into and arms the image
+# pre-COW helper (`xa_qs_pf`, started at once for a compile run) for the first `xa_qs_chk` slow path, neither for
+# sandbox workers nor under ALIEN_NO_PREFAULT=1.
+def xa_qs_prefault_ir():
     return reverse(
         xa_asm(
             None,
-            mov_rrip(0, "rt_opt_sbworker"),
-            cmp_ri(0, 0),
-            jcc("ne", ".Lxa_qs_pf_done"),
-            lea_rip(7, envlbl),
-            add_ri(7, 2),
-            mov_ri(6, 18),
-            call("rt_w1s_env_flag1"),
-            cmp_ri(0, 0),
-            jcc("ne", ".Lxa_qs_pf_done"),
-            call("rt_w1s_init_code_span"),
-            cmp_ri(0, 0),
-            jcc("ne", ".Lxa_qs_pf_img"),
-            mov_rrip(6, "rt_nur_rsv_base"),
-            cmp_ri(6, 0),
-            jcc("e", ".Lxa_qs_pf_img"),
-            mov_rgs(2, 32),
-            add_rr(2, 6),
-            add_ri(2, 1048576),
-            add_ri(6, 524288),
-            mov_rrip(0, "rt_nur_rsv_end"),
-            cmp_rr(2, 0),
-            jcc("be", ".Lxa_qs_pf_e1"),
-            mov_rr(2, 0),
-            label(".Lxa_qs_pf_e1"),
-            mov_rr(0, 6),
-            add_ri(0, 67108864),
-            cmp_rr(2, 0),
-            jcc("be", ".Lxa_qs_pf_e2"),
-            mov_rr(2, 0),
-            label(".Lxa_qs_pf_e2"),
-            cmp_rr(6, 2),
-            jcc("ae", ".Lxa_qs_pf_img"),
-            mov_ri(7, 1),
-            call("rt_w1s_helper_spawn"),
-            label(".Lxa_qs_pf_img"),
-            mov_ri(7, 1),
+            lea_rip(7, "xa_qs_pf"),
             lea_rip(6, "xa_qs_lo"),
             lea_rip(2, "xa_qs_hi"),
-            call("rt_w1s_helper_spawn"),
-            label(".Lxa_qs_pf_done")
+            call("rt_w2s_qs_prefault")
         )
     )
 
@@ -15373,13 +15360,8 @@ def xa_air_m4b_compile_init_program_qs(cmod, top_fn, sst):
         st0 = [qmod0, {}, None, 0, bytes_u64(6152)]
         ir = xa_qs_images_loop(sq, None, st0)
         st1 = al_at(ir, 1)
-        epr = xa_cmod_intern_str("ALIEN_NO_PREFAULT=", al_at(st1, 0))
-        qmod1 = tail(epr)
-        pre_ir = (
-            xa_qs_prefault_ir(xa_obj_sym("xstr_", head(epr), qmod1))
-            if al_truthy(xa_qs_prefault_p(al_at(ir, 0), 0))
-            else None
-        )
+        qmod1 = al_at(st1, 0)
+        pre_ir = (xa_qs_prefault_ir() if al_truthy(xa_qs_prefault_p(al_at(ir, 0), 0)) else None)
         eager = xa_qs_eager_quos(reverse(xa_cmod_xcmquos(qmod1)), sq, None)
         ipr = xa_air_m4b_init_program_core(qmod1, eager, top_fn, sst, pre_ir)
         sst2 = xa_stream_add_ir(xa_qs_routines_ir(), 4194304, tail(ipr))
@@ -16461,7 +16443,13 @@ def xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_qu
         link_mode = (sym("compact") if al_truthy(compact_p) else True)
         er0 = xa_air_m4b_extra_roots_opts(cmod0b, bclo_refs0, bclo_tbl, None)
         extra_roots = (
-            cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er0))))
+            cons(
+                "rt_w2s_qs_prefault",
+                cons(
+                    "rt_w2s_qs_pf_kick",
+                    cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er0))))
+                )
+            )
             if al_truthy(has_quos_p)
             else er0
         )

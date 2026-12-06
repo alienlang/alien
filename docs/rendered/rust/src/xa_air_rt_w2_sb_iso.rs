@@ -1360,8 +1360,12 @@ fn xa_air_rt_w2s_guard_part_05() -> Val {
                                 vec![
                                     sym("if"),
                                     vec![
-                                        sym("not"),
-                                        vec![sym("and"), vec![sym("u>="), sym("n1"), sym("c1")], vec![sym("u<="), sym("n1"), sym("l1")]]
+                                        sym("and"),
+                                        vec![
+                                            sym("not"),
+                                            vec![sym("and"), vec![sym("u>="), sym("n1"), sym("c1")], vec![sym("u<="), sym("n1"), sym("l1")]]
+                                        ],
+                                        vec![sym("=="), vec![sym("call"), "rt_w1s_nursery_lift", sym("n1")], 0]
                                     ],
                                     vec![
                                         sym("progn"),
@@ -5547,7 +5551,7 @@ fn xa_air_rt_w2s_sb_part_04() -> Val {
                                     sym("let"),
                                     vec![
                                         vec![sym("cur_hp"), sym("i64"), vec![sym("hp-get")]],
-                                        vec![sym("cur_hl"), sym("i64"), vec![sym("hl-get")]]
+                                        vec![sym("cur_hl"), sym("i64"), vec![sym("call"), "rt_w1s_nursery_unsoft"]]
                                     ],
                                     vec![
                                         sym("store"),
