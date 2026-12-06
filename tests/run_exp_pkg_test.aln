@@ -331,8 +331,10 @@
 ;;;         0 raises, 0 sanitizer non-fixpoints, bounded time and RSS), the adversarial-review regressions
 ;;;         (tests/exp_html5_regress_test.aln, H1-H4 and M1-M4, all modes and AArch64), the round-72 regressions
 ;;;         (tests/exp_html5_r72_regress_test.aln: Noah's Ark attribute bomb under a time bound, column group whitespace,
-;;;         CDATA U+0000, frameset-ok after head, template-contents forms; all modes and AArch64), and the bench/html5 C
-;;;         baseline under ASan/LSan/UBSan ([SKIP] when no compiler links a sanitizer build).
+;;;         CDATA U+0000, frameset-ok after head, template-contents forms, and the round-74 checks against same-size twins:
+;;;         Noah's Ark hash collisions and long single attributes, a failed view allocation, CDATA and column-group loops
+;;;         after an error, NUL runs without new strings, linear NUL-heavy text runs; all modes and AArch64), and the
+;;;         bench/html5 C baseline under ASan/LSan/UBSan ([SKIP] when no compiler links a sanitizer build).
 
 ;;;   jsonschema exp.jsonschema (Draft 2020-12 / Draft-07 validator), exp.jsonpatch (RFC 6901 / 6902 / 7396) and
 ;;;         exp.jmespath: zero-caps strict compile checks of their seven modules, the compliance and property suite
@@ -4252,7 +4254,7 @@
       (run-modes repo-dir alien "exp_html5_regress adversarial-review findings H1-H4 M1-M4 --strict-types --caps try"
         "tests/exp_html5_regress_test.aln" (list "--strict-types" "--caps" "try") "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED" (all-modes))
       (run-caps-a64 repo-dir alien tmp-dir "exp_html5_regress" "tests/exp_html5_regress_test.aln" "try")
-      (run-modes repo-dir alien "exp_html5_r72_regress Noah's Ark, column group, CDATA NUL, frameset-ok, template forms --strict-types --caps io,try"
+      (run-modes repo-dir alien "exp_html5_r72_regress Noah's Ark, column group, CDATA NUL, frameset-ok, template forms, R74 digest and post-error stops --strict-types --caps io,try"
         "tests/exp_html5_r72_regress_test.aln" (list "--strict-types" "--caps" "io,try") "REGRESS_R72_OK ALL_TESTS_PASSED" (all-modes))
       (run-caps-a64 repo-dir alien tmp-dir "exp_html5_r72_regress" "tests/exp_html5_r72_regress_test.aln" "io,try")
       (run-html5-fuzz60k repo-dir alien 'o2)
