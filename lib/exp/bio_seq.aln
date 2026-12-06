@@ -62,23 +62,36 @@
     (and (bio-valid-limits? l) (fx<= (len s) (budget-lane (biolimits-max-bytes l))) (fx>= i 0) (fx<= i (len s))
          (or (fx= i 0) (fx= i (len s)) (fx= (byte s (fx- i 1)) 10))))
 
-  ;; Definition lines and BED text cannot contain control bytes or non-ASCII bytes.
+  ;; Definition lines and BED text cannot contain control bytes or non-ASCII bytes (4-byte unrolled).
   (def- printable? ((s str) (i i64) (end i64) (min-byte i64)) -> bool
-    (or (fx= i end)
-        (let ((c (byte s i)))
-          (and (fx>= c min-byte) (fx<= c 126) (printable? s (fx+ i 1) end min-byte)))))
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let ((c0 (byte s i)) (c1 (byte s (fx+ i 1))) (c2 (byte s (fx+ i 2))) (c3 (byte s (fx+ i 3))))
+         (and (fx>= c0 min-byte) (fx<= c0 126) (fx>= c1 min-byte) (fx<= c1 126)
+              (fx>= c2 min-byte) (fx<= c2 126) (fx>= c3 min-byte) (fx<= c3 126)
+              (printable? s (fx+ i 4) end min-byte))))
+      ((fx= i end) t)
+      (t (let ((c (byte s i)))
+           (and (fx>= c min-byte) (fx<= c 126) (printable? s (fx+ i 1) end min-byte))))))
 
   ;; Require a nonempty identifier before any optional description.
   (def- header? ((s str) (start i64) (end i64)) -> bool
     (and (fx< start end) (fx> (byte s start) 32) (printable? s start end 32)))
 
-  ;; Sequence records admit nucleotide and protein letters plus common gap/stop symbols.
+  ;; Body-only inline residue byte validator for FASTA/FASTQ scans.
+  (defmacro residue-byte? (c)
+    `(let* ((rb-c ,c) (rb-u (fxand rb-c 223)))
+       (or (and (fx>= rb-u 65) (fx<= rb-u 90)) (fx= rb-c 42) (fx= rb-c 45) (fx= rb-c 46))))
+
+  ;; Sequence records admit nucleotide and protein letters plus common gap/stop symbols (4-byte unrolled).
   (def- residues? ((s str) (i i64) (end i64)) -> bool
-    (or (fx= i end)
-        (let* ((c (byte s i)) (upper (fxand c 223)))
-          (and (or (and (fx>= upper 65) (fx<= upper 90))
-                   (fx= c 42) (fx= c 45) (fx= c 46))
-               (residues? s (fx+ i 1) end)))))
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (and (residue-byte? (byte s i)) (residue-byte? (byte s (fx+ i 1)))
+            (residue-byte? (byte s (fx+ i 2))) (residue-byte? (byte s (fx+ i 3)))
+            (residues? s (fx+ i 4) end)))
+      ((fx= i end) t)
+      (t (and (residue-byte? (byte s i)) (residues? s (fx+ i 1) end)))))
 
   ;; Scan forward once, appending only validated FASTA payload lines.
   (def- fasta-body ((s str) (i i64) (out !strbuf)) -> (r/Result (pair str i64) str)
@@ -117,20 +130,62 @@
             (if (fx= size remaining) (r/Ok (cons (strbuf-to-str next) (line-next ln)))
               (fastq-phred s (line-next ln) (fx- remaining size) next)))))))
 
+  ;; Strips one trailing CR before an LF line break without allocating a Line struct.
+  (def- line-end-at ((s str) (i i64) (lf i64)) -> i64
+    (cond
+      ((fx< lf 0) (len s))
+      ((and (fx> lf i) (fx= (byte s (fx- lf 1)) 13)) (fx- lf 1))
+      (t lf)))
+
+  ;; Multi-line fallback when a FASTQ sequence or quality spans multiple wrapped lines.
+  (def- fastq-wrapped ((s str) (id str) (seq-start i64)) -> (r/Result (r/Option FastqCursor) str)
+    (match (fastq-body s seq-start id (strbuf-new 32) nil)
+      ((r/Err e) (r/Err e))
+      ((r/Ok body)
+       (match (fastq-phred s (cdr body) (len (car body)) (strbuf-new 32))
+         ((r/Err e) (r/Err e))
+         ((r/Ok q) (r/Ok (r/Some (make-fastqcursor (make-fastq id (car body) (car q)) (cdr q)))))))))
+
+  ;; Zero-strbuf fast path for standard unwrapped four-line FASTQ records, with wrapped fallback.
+  (def- fastq-next-i ((s str) (i i64) (l BioLimits)) -> (r/Result (r/Option FastqCursor) str)
+    (let ((slen (len s)))
+      (cond
+        ((not (cursor-ok? s i l)) (r/Err "invalid FASTQ input or cursor"))
+        ((fx= i slen) (r/Ok (r/None)))
+        (t (let* ((lf1 (bytes-find-byte s i 10)) (h-end (line-end-at s i lf1))
+                  (h-start (fx+ i 1)) (seq-start (if (fx< lf1 0) slen (fx+ lf1 1))))
+             (if (not (and (fx= (byte s i) 64) (header? s h-start h-end))) (r/Err "invalid FASTQ header")
+               (let ((id (sub s h-start h-end)))
+                 (if (or (fx= seq-start slen) (fx= (byte s seq-start) 43))
+                   (fastq-wrapped s id seq-start)
+                   (let* ((lf2 (bytes-find-byte s seq-start 10)) (seq-end (line-end-at s seq-start lf2))
+                          (sep-start (if (fx< lf2 0) slen (fx+ lf2 1))))
+                     (cond
+                       ((not (residues? s seq-start seq-end)) (r/Err "invalid FASTQ sequence byte"))
+                       ((fx= sep-start slen) (r/Err "truncated FASTQ sequence"))
+                       ((not (fx= (byte s sep-start) 43)) (fastq-wrapped s id seq-start))
+                       (t (let* ((lf3 (bytes-find-byte s sep-start 10)) (sep-end (line-end-at s sep-start lf3))
+                                 (q-start (if (fx< lf3 0) slen (fx+ lf3 1))))
+                            (cond
+                              ((not (or (fx= sep-end (fx+ sep-start 1)) (equal (sub s (fx+ sep-start 1) sep-end) id)))
+                               (r/Err "invalid FASTQ separator"))
+                              ((fx= q-start slen) (r/Err "truncated FASTQ quality"))
+                              (t (let* ((lf4 (bytes-find-byte s q-start 10)) (q-end (line-end-at s q-start lf4))
+                                        (q-next (if (fx< lf4 0) slen (fx+ lf4 1)))
+                                        (seq-len (fx- seq-end seq-start)) (q-len (fx- q-end q-start)))
+                                   (cond
+                                     ((fx> q-len seq-len) (r/Err "invalid FASTQ quality"))
+                                     ((not (printable? s q-start q-end 33)) (r/Err "invalid FASTQ quality"))
+                                     ((fx= q-len seq-len)
+                                      (r/Ok (r/Some (make-fastqcursor (make-fastq id (sub s seq-start seq-end) (sub s q-start q-end)) q-next))))
+                                     (t (match (fastq-phred s q-next (fx- seq-len q-len)
+                                                 (strbuf-push-str! (strbuf-new seq-len) (sub s q-start q-end)))
+                                          ((r/Err e) (r/Err e))
+                                          ((r/Ok q) (r/Ok (r/Some (make-fastqcursor (make-fastq id (sub s seq-start seq-end) (car q)) (cdr q)))))))))))))))))))))))
+
   ;; Decode one wrapped or unwrapped record, validating the sequence/quality length invariant.
   (def fastq-next ((s str) (offset int) (l BioLimits)) -> (r/Result (r/Option FastqCursor) str)
-    (let ((i (if (fixnump offset) offset -1)))
-      (cond ((not (cursor-ok? s i l)) (r/Err "invalid FASTQ input or cursor"))
-          ((fx= i (len s)) (r/Ok (r/None)))
-          (t (let* ((head (line s i)) (start (fx+ i 1)) (end (line-end head)))
-               (if (not (and (fx= (byte s i) 64) (header? s start end))) (r/Err "invalid FASTQ header")
-                 (let ((id (sub s start end)))
-                   (match (fastq-body s (line-next head) id (strbuf-new 32) nil)
-                     ((r/Err e) (r/Err e))
-                     ((r/Ok body)
-                      (match (fastq-phred s (cdr body) (len (car body)) (strbuf-new 32))
-                        ((r/Err e) (r/Err e))
-                        ((r/Ok q) (r/Ok (r/Some (make-fastqcursor (make-fastq id (car body) (car q)) (cdr q)))))))))))))))
+    (fastq-next-i s (if (fixnump offset) offset -1) l))
 
   ;; Aggregate the cursor API with a record bound, preserving input order.
   (def- fasta-all ((s str) (i i64) (remaining i64) (l BioLimits) (out (list Fasta))) -> (r/Result (list Fasta) str)

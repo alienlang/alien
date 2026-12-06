@@ -51,11 +51,38 @@
     (if (fx= i k) out
       (linear! v k peak (fx+ i 1) (f64-vec-set out i (m/exp (f64- (f64-vec-ref v i) peak))))))
 
-  ;; Computes a strided transition dot product in the fast scaled domain.
+  ;; Contiguous 8-way tree-reduced dot product (6 params -> unboxed sum in XMM register,
+  ;; breaks serial addsd latency chain while preserving exact x86-64/AArch64 non-FMA parity).
+  (def- dot-row ((x f64-vec) (a f64-vec) (idx i64) (i i64) (k i64) (sum f64)) -> f64
+    (cond
+      ((fx<= (fx+ i 8) k)
+       (let* ((t0 (f64* (f64-vec-ref x i) (f64-vec-ref a idx)))
+              (t1 (f64* (f64-vec-ref x (fx+ i 1)) (f64-vec-ref a (fx+ idx 1))))
+              (t2 (f64* (f64-vec-ref x (fx+ i 2)) (f64-vec-ref a (fx+ idx 2))))
+              (t3 (f64* (f64-vec-ref x (fx+ i 3)) (f64-vec-ref a (fx+ idx 3))))
+              (t4 (f64* (f64-vec-ref x (fx+ i 4)) (f64-vec-ref a (fx+ idx 4))))
+              (t5 (f64* (f64-vec-ref x (fx+ i 5)) (f64-vec-ref a (fx+ idx 5))))
+              (t6 (f64* (f64-vec-ref x (fx+ i 6)) (f64-vec-ref a (fx+ idx 6))))
+              (t7 (f64* (f64-vec-ref x (fx+ i 7)) (f64-vec-ref a (fx+ idx 7))))
+              (blk (f64+ (f64+ (f64+ t0 t1) (f64+ t2 t3)) (f64+ (f64+ t4 t5) (f64+ t6 t7)))))
+         (dot-row x a (fx+ idx 8) (fx+ i 8) k (f64+ sum blk))))
+      ((fx<= (fx+ i 4) k)
+       (let* ((t0 (f64* (f64-vec-ref x i) (f64-vec-ref a idx)))
+              (t1 (f64* (f64-vec-ref x (fx+ i 1)) (f64-vec-ref a (fx+ idx 1))))
+              (t2 (f64* (f64-vec-ref x (fx+ i 2)) (f64-vec-ref a (fx+ idx 2))))
+              (t3 (f64* (f64-vec-ref x (fx+ i 3)) (f64-vec-ref a (fx+ idx 3)))))
+         (dot-row x a (fx+ idx 4) (fx+ i 4) k (f64+ sum (f64+ (f64+ t0 t1) (f64+ t2 t3))))))
+      ((fx= i k) sum)
+      (t (dot-row x a (fx+ idx 1) (fx+ i 1) k (f64+ sum (f64* (f64-vec-ref x i) (f64-vec-ref a idx)))))))
+
+  ;; Computes a strided transition dot product in the fast scaled domain (stride-1 uses dot-row).
   (def- contract ((x f64-vec) (a f64-vec) (idx i64) (stride i64) (i i64) (k i64) (sum f64)) -> f64
-    (if (fx= i k) sum
-      (contract x a (fx+ idx stride) stride (fx+ i 1) k
-        (f64+ sum (f64* (f64-vec-ref x i) (f64-vec-ref a idx))))))
+    (cond
+      ((fx= stride 1) (dot-row x a idx i k sum))
+      ((fx= i k) sum)
+      (t
+       (contract x a (fx+ idx stride) stride (fx+ i 1) k
+         (f64+ sum (f64* (f64-vec-ref x i) (f64-vec-ref a idx)))))))
 
   ;; Finds the exact log-domain origin when the fast path underflowed or is close to it.
   (def- contract-max ((x f64-vec) (a f64-vec) (idx i64) (stride i64) (i i64) (k i64) (best f64)) -> f64
@@ -178,50 +205,60 @@
   (def- dense? ((xs f64-vec) (i i64) (n i64)) -> bool
     (or (fx= i n) (and (f64> (f64-vec-ref xs i) 1e-40) (dense? xs (fx+ i 1) n))))
 
-  ;; Transposes transition columns for contiguous forward dot products.
+  ;; Transposes a k*k matrix for contiguous forward dot products or Viterbi rows.
   (def- transpose! ((a f64-vec) (i i64) (end i64) (k i64) (out !f64-vec)) -> f64-vec
     (if (fx= i end) out
       (let ((j (fx+ (fx* (fxmod i k) k) (fx/ i k))))
         (transpose! a (fx+ i 1) end k (f64-vec-set out i (f64-vec-ref a j))))))
 
-  ;; Divides a row by its scaling constant, retaining separate division rounding.
-  (def- divide! ((row f64-vec) (z f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i n) out
-      (divide! row z (fx+ i 1) n (f64-vec-set out i (f64/ (f64-vec-ref row i) z)))))
+  ;; Multiplies row by observation emissions in place into dst (reusing buffer across frames).
+  (def- weigh-in! ((src f64-vec) (em f64-vec) (sym i64) (d i64) (i i64) (k i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx= i k) dst
+      (let ((x (f64* (f64-vec-ref src i) (f64-vec-ref em (fx+ (fx* d i) sym)))))
+        (weigh-in! src em sym d (fx+ i 1) k (f64-vec-set dst i x)))))
 
-  ;; Sums a positive scaled row with no risk of cancellation.
+  ;; Sums a positive scaled row.
   (def- total ((row f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx= i n) acc (total row (fx+ i 1) n (f64+ acc (f64-vec-ref row i)))))
 
-  ;; Multiplies one scaled row by its observation emission probabilities.
-  (def- weigh! ((row f64-vec) (em f64-vec) (sym i64) (d i64) (i i64) (k i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i k) out
-      (let ((x (f64* (f64-vec-ref row i) (f64-vec-ref em (fx+ (fx* d i) sym)))))
-        (weigh! row em sym d (fx+ i 1) k (f64-vec-set out i x)))))
+  ;; Divides buf by z in place (reusing buffer across frames).
+  (def- divide-in! ((z f64) (i i64) (k i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx= i k) buf
+      (divide-in! z (fx+ i 1) k (f64-vec-set buf i (f64/ (f64-vec-ref buf i) z)))))
 
-  ;; Convolves one direction of the scaled transition using contiguous matrix rows.
-  (def- multiply! ((row f64-vec) (a f64-vec) (k i64) (i i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i k) out
-      (multiply! row a k (fx+ i 1) (f64-vec-set out i (contract row a (fx* i k) 1 0 k 0.0)))))
+  ;; Copies initial vector into a reusable mutable buffer.
+  (def- copy-vec! ((src f64-vec) (i i64) (k i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx= i k) dst (copy-vec! src (fx+ i 1) k (f64-vec-set dst i (f64-vec-ref src i)))))
 
   ;; Holds categorical inputs with an all-positive lower bound, in both transition orientations.
   (struct DenseHmm (symbols i64) (observed i32-vec) (emission f64-vec) (from f64-vec) (to f64-vec) (states i64))
 
-  ;; Reweights a prediction by its known categorical observation.
-  (def- observed-row ((g DenseHmm) (row f64-vec) (i i64)) -> f64-vec
-    (let ((k (densehmm-states g)))
-      (weigh! row (densehmm-emission g) (i32-vec-ref (densehmm-observed g) i) (densehmm-symbols g) 0 k
-        (f64-vec-make k 0.0))))
+  ;; Normalizes raw in place while mirroring into lattice out, then propagates pred via dot-row.
+  (def- alpha-norm! ((g DenseHmm) (i i64) (n i64) (ll f64) (err f64) (z f64) (off i64)
+                     (j i64) (k i64) (raw !f64-vec) (out !f64-vec)) -> (pair f64 f64-vec)
+    (cond
+      ((fx< j k)
+       (let ((v (f64/ (f64-vec-ref raw j) z)))
+         (alpha-norm! g i n ll err z off (fx+ j 1) k (f64-vec-set raw j v) (f64-vec-set out (fx+ off j) v))))
+      ((fx= (fx+ i 1) n) (cons ll out))
+      (t (alpha-prop! g (fx+ i 1) n ll err 0 k raw (f64-vec-make k 0.0) out))))
 
-  ;; Computes forward messages and scales without taking a separate logarithm per state.
-  (def- scaled-alpha! ((g DenseHmm) (pred f64-vec) (i i64) (n i64) (ll f64) (err f64)
-                       (out !f64-vec)) -> (pair f64 f64-vec)
-    (let* ((k (densehmm-states g)) (raw (observed-row g pred i)) (z (total raw 0 k 0.0))
-           (row (divide! raw z 0 k (f64-vec-make k 0.0))) (y (f64- (m/log z) err)) (next (f64+ ll y))
-           ((a !f64-vec) (store! row (fx* i k) 0 k out)))
-      (if (fx= (fx+ i 1) n) (cons next a)
-        (scaled-alpha! g (multiply! row (densehmm-to g) k 0 (f64-vec-make k 0.0)) (fx+ i 1) n next
-          (f64- (f64- next ll) y) a))))
+  ;; Convolves transition matrix row-by-row using 6-param unboxed dot-row into pred buffer.
+  (def- alpha-prop! ((g DenseHmm) (i i64) (n i64) (ll f64) (err f64) (j i64) (k i64)
+                     (row f64-vec) (pred !f64-vec) (out !f64-vec)) -> (pair f64 f64-vec)
+    (if (fx= j k)
+      (alpha-weigh! g i n ll err (i32-vec-ref (densehmm-observed g) i) 0 k 0.0 pred out)
+      (let ((v (dot-row row (densehmm-to g) (fx* j k) 0 k 0.0)))
+        (alpha-prop! g i n ll err (fx+ j 1) k row (f64-vec-set pred j v) out))))
+
+  ;; Fuses observation emission weighting and sum accumulation in place into pred (single pass).
+  (def- alpha-weigh! ((g DenseHmm) (i i64) (n i64) (ll f64) (err f64) (sym i64) (j i64) (k i64)
+                      (z f64) (pred !f64-vec) (out !f64-vec)) -> (pair f64 f64-vec)
+    (if (fx< j k)
+      (let ((x (f64* (f64-vec-ref pred j) (f64-vec-ref (densehmm-emission g) (fx+ (fx* (densehmm-symbols g) j) sym)))))
+        (alpha-weigh! g i n ll err sym (fx+ j 1) k (f64+ z x) (f64-vec-set pred j x) out))
+      (let* ((y (f64- (m/log z) err)) (next (f64+ ll y)))
+        (alpha-norm! g i n next (f64- (f64- next ll) y) z (fx* i k) 0 k pred out))))
 
   ;; Writes gamma for a frame from bounded linear alpha and beta messages.
   (def- scaled-gamma! ((a f64-vec) (b f64-vec) (off i64) (k i64) (i i64) (z f64) (out !f64-vec)) -> !f64-vec
@@ -229,14 +266,22 @@
       (let* ((q (fx+ off i)) (v (f64/ (f64* (f64-vec-ref a q) (f64-vec-ref b i)) z)))
         (scaled-gamma! a b off k (fx+ i 1) z (f64-vec-set out q v)))))
 
-  ;; Streams beta in reverse order; no full backward lattice is needed for gamma-only inference.
-  (def- scaled-beta! ((g DenseHmm) (a f64-vec) (b f64-vec) (i i64) (out !f64-vec)) -> f64-vec
-    (let* ((k (densehmm-states g)) (off (fx* i k)) (z (contract b a off 1 0 k 0.0))
+  ;; Convolves backward transitions row-by-row using unboxed dot-row, summing bz, then normalizes in place.
+  (def- beta-prop! ((g DenseHmm) (a f64-vec) (i i64) (j i64) (k i64) (bz f64)
+                    (weighted f64-vec) (dst !f64-vec) (out !f64-vec)) -> f64-vec
+    (if (fx< j k)
+      (let ((v (dot-row weighted (densehmm-from g) (fx* j k) 0 k 0.0)))
+        (beta-prop! g a i (fx+ j 1) k (f64+ bz v) weighted (f64-vec-set dst j v) out))
+      (scaled-beta-loop! g a (fx- i 1) (divide-in! bz 0 k dst) out)))
+
+  ;; Streams beta in reverse order reusing dst in place for division (1 alloc/frame instead of 3).
+  (def- scaled-beta-loop! ((g DenseHmm) (a f64-vec) (i i64) (b f64-vec) (out !f64-vec)) -> f64-vec
+    (let* ((k (densehmm-states g)) (off (fx* i k)) (z (dot-row b a off 0 k 0.0))
            ((v !f64-vec) (scaled-gamma! a b off k 0 z out)))
       (if (fx= i 0) v
-        (let* ((weighted (observed-row g b i)) (raw (multiply! weighted (densehmm-from g) k 0 (f64-vec-make k 0.0)))
-               (next (divide! raw (total raw 0 k 0.0) 0 k (f64-vec-make k 0.0))))
-          (scaled-beta! g a next (fx- i 1) v)))))
+        (let* ((sym (i32-vec-ref (densehmm-observed g) i))
+               (weighted (weigh-in! b (densehmm-emission g) sym (densehmm-symbols g) 0 k (f64-vec-make k 0.0))))
+          (beta-prop! g a i 0 k 0.0 weighted (f64-vec-make k 0.0) v)))))
 
   ;; Uses an ordinary scaled lattice only when its probability lower bound proves no underflow.
   (def state-posterior ((in h/HmmInput) (model h/Hmm) (obs h/HmmObservations)
@@ -249,20 +294,35 @@
                  (pi (h/hmm-initial model)) (kk (fx* k k)) (nk (fx* n k)))
             (if (and (dense? pi 0 k) (dense? a 0 kk) (dense? em 0 (f64-vec-len em)))
               (let* ((g (make-DenseHmm d ids em a (transpose! a 0 kk k (f64-vec-make kk 0.0)) k))
-                     (fa (scaled-alpha! g pi 0 n 0.0 0.0 (f64-vec-make nk 0.0)))
-                     (gamma (scaled-beta! g (cdr fa) (f64-vec-make k 1.0) (fx- n 1) (f64-vec-make nk 0.0))))
+                     ((p0 !f64-vec) (copy-vec! pi 0 k (f64-vec-make k 0.0)))
+                     (fa (alpha-weigh! g 0 n 0.0 0.0 (i32-vec-ref ids 0) 0 k 0.0 p0 (f64-vec-make nk 0.0)))
+                     (gamma (scaled-beta-loop! g (cdr fa) (fx- n 1) (f64-vec-make k 1.0) (f64-vec-make nk 0.0))))
                 (r/Ok (make-HmmPosterior (car fa) gamma (f64-vec-make 0 0.0))))
               (posterior in l nil))))
          (_ (posterior in l nil))))
       (_ (posterior in l nil))))
 
-  ;; Breaks equal scores in favor of the lower predecessor index.
-  (def- argmax ((a f64-vec) (v f64-vec) (idx i64) (k i64)
-                 (i i64) (best i64) (score f64)) -> (pair i64 f64)
-    (if (fx= i k) (cons best score)
-      (let ((x (f64+ (f64-vec-ref v i) (f64-vec-ref a idx))))
-        (if (f64> x score) (argmax a v (fx+ idx k) k (fx+ i 1) i x)
-          (argmax a v (fx+ idx k) k (fx+ i 1) best score)))))
+  ;; Contiguous 4-way unrolled argmax returning only the winning i64 index (6 params -> unboxed
+  ;; score in XMM register, zero values/f64 boxing, exact lowest-index tie-breaking).
+  (def- argmax-idx ((at f64-vec) (v f64-vec) (off i64) (i i64) (best i64) (score f64)) -> i64
+    (let ((k (f64-vec-len v)))
+      (cond
+        ((fx<= (fx+ i 4) k)
+         (let* ((a0 (fx+ off i))
+                (x0 (f64+ (f64-vec-ref v i) (f64-vec-ref at a0)))
+                (x1 (f64+ (f64-vec-ref v (fx+ i 1)) (f64-vec-ref at (fx+ a0 1))))
+                (x2 (f64+ (f64-vec-ref v (fx+ i 2)) (f64-vec-ref at (fx+ a0 2))))
+                (x3 (f64+ (f64-vec-ref v (fx+ i 3)) (f64-vec-ref at (fx+ a0 3))))
+                (g1 (f64> x1 x0)) (s01 (if g1 x1 x0)) (b01 (if g1 (fx+ i 1) i))
+                (g3 (f64> x3 x2)) (s23 (if g3 x3 x2)) (b23 (if g3 (fx+ i 3) (fx+ i 2)))
+                (g2 (f64> s23 s01)) (s03 (if g2 s23 s01)) (b03 (if g2 b23 b01)))
+           (if (f64> s03 score)
+             (argmax-idx at v off (fx+ i 4) b03 s03)
+             (argmax-idx at v off (fx+ i 4) best score))))
+        ((fx= i k) best)
+        (t (let ((x (f64+ (f64-vec-ref v i) (f64-vec-ref at (fx+ off i)))))
+             (if (f64> x score) (argmax-idx at v off (fx+ i 1) i x)
+               (argmax-idx at v off (fx+ i 1) best score)))))))
 
   ;; Selects the lowest ending state among equal maximum log-scores.
   (def- terminal ((v f64-vec) (off i64) (i i64) (k i64) (best i64) (score f64)) -> (pair i64 f64)
@@ -276,29 +336,34 @@
     (if (fx< i 0) out
       (trace! w k (fx- i 1) (i32-vec-ref w (fx+ (fx* i k) j)) (i32-vec-set out i j))))
 
-  ;; Builds a new rolling score row and its local predecessor indices.
-  (def- vit-row! ((in h/HmmInput) (k i64) (off i64) (j i64) (v f64-vec)
-                  (next !f64-vec) (w !i32-vec)) -> (pair f64-vec i32-vec)
-    (if (fx= j k) (cons next w)
-      (let* ((i (fx+ off j)) (best (argmax (h/hmminput-log-transition in) v j k 0 0 (p/log-zero)))
-             (x (f64+ (cdr best) (f64-vec-ref (h/hmminput-emissions in) i))))
-        (vit-row! in k off (fx+ j 1) v (f64-vec-set next j x) (i32-vec-set w j (car best))))))
+  ;; Viterbi frame update writing directly into global witness w and fresh rolling score row.
+  (def- vit-row! ((at f64-vec) (em f64-vec) (k i64) (off i64) (end i64) (j i64)
+                  (neg-inf f64) (v f64-vec) (dst !f64-vec) (w !i32-vec)) -> (r/Result HmmPath str)
+    (if (fx= j k)
+      (let ((next-off (fx+ off k)))
+        (if (fx= next-off end)
+          (let* ((best (terminal dst 0 0 k 0 neg-inf)) (n (fx/ end k)))
+            (if (p/finite? (cdr best))
+              (r/Ok (make-HmmPath (cdr best) (trace! w k (fx- n 1) (car best) (i32-vec-make n 0))))
+              (r/Err "hmm: impossible observation sequence or nonfinite Viterbi score")))
+          (vit-row! at em k next-off end 0 neg-inf dst (f64-vec-make k 0.0) w)))
+      (let* ((aoff (fx* j k)) (best (argmax-idx at v aoff 0 0 neg-inf))
+             (sc (f64+ (f64-vec-ref v best) (f64-vec-ref at (fx+ aoff best))))
+             (idx (fx+ off j)))
+        (vit-row! at em k off end (fx+ j 1) neg-inf v
+          (f64-vec-set dst j (f64+ sc (f64-vec-ref em idx)))
+          (i32-vec-set w idx best)))))
 
-  ;; Stores the local witnesses in the flattened backtracking table.
-  (def- vit-store! ((w i32-vec) (off i64) (j i64) (k i64) (out !i32-vec)) -> !i32-vec
-    (if (fx= j k) out
-      (vit-store! w off (fx+ j 1) k (i32-vec-set out (fx+ off j) (i32-vec-ref w j)))))
-
-  ;; Streams the scores while preserving every predecessor for path recovery.
-  (def- vit! ((in h/HmmInput) (k i64) (i i64) (end i64) (v f64-vec) (w !i32-vec)) -> (r/Result HmmPath str)
-    (if (fx= i end)
-      (let* ((best (terminal v 0 0 k 0 (p/log-zero))) (n (h/hmminput-frames in)))
-        (if (p/finite? (cdr best)) (r/Ok (make-HmmPath (cdr best) (trace! w k (fx- n 1) (car best) (i32-vec-make n 0))))
-          (r/Err "hmm: impossible observation sequence or nonfinite Viterbi score")))
-      (let ((row (vit-row! in k i 0 v (f64-vec-make k 0.0) (i32-vec-make k 0))))
-        (vit! in k (fx+ i k) end (car row) (vit-store! (cdr row) i 0 k w)))))
-
-  ;; Computes exact max-product dynamic programming in log space.
+  ;; Computes exact max-product dynamic programming in log space with transposed transitions
+  ;; and zero per-cell boxing.
   (def viterbi ((in h/HmmInput)) -> (r/Result HmmPath str)
-    (let* ((k (h/hmminput-states in)) (n (fx* k (h/hmminput-frames in))))
-      (vit! in k k n (alpha-start! in 0 (f64-vec-make k 0.0)) (i32-vec-make n 0)))))
+    (let* ((k (h/hmminput-states in)) (n (fx* k (h/hmminput-frames in))) (kk (fx* k k))
+           (neg-inf (p/log-zero))
+           ((v0 !f64-vec) (alpha-start! in 0 (f64-vec-make k 0.0))))
+      (if (fx= k n)
+        (let ((best (terminal v0 0 0 k 0 neg-inf)))
+          (if (p/finite? (cdr best))
+            (r/Ok (make-HmmPath (cdr best) (i32-vec-make 1 (car best))))
+            (r/Err "hmm: impossible observation sequence or nonfinite Viterbi score")))
+        (let ((at (transpose! (h/hmminput-log-transition in) 0 kk k (f64-vec-make kk 0.0))))
+          (vit-row! at (h/hmminput-emissions in) k k n 0 neg-inf v0 (f64-vec-make k 0.0) (i32-vec-make n 0)))))))

@@ -25,6 +25,10 @@
   (type Target (fn (f64-vec) (pair f64 f64-vec)))
   (type Density (fn (f64-vec) f64))
 
+  ;; Body-only inline finiteness check avoiding cross-module call overhead.
+  (defmacro fin-p (x)
+    `(f64= (f64- ,x ,x) 0.0))
+
   ;; Bounds the total steps and output, across the whole batch, before allocating any draws.
   (def- bounds? ((dim i64) (chains i64) (warm i64) (draws i64) (steps i64) (l p/ProbLimits)) -> bool
     (let ((cap (p/problimits-max-cells l)) (work (p/problimits-max-work l)))
@@ -34,20 +38,24 @@
            (p/fits? (fx* (fx* chains dim) (fx+ draws warm)) steps work))))
 
   ;; Rejects NaN, infinity and nonpositive proposal steps before starting work.
-  (def- step? ((eps f64)) -> bool (and (p/finite? eps) (f64> eps 0.0)))
+  (def- step? ((eps f64)) -> bool (and (fin-p eps) (f64> eps 0.0)))
 
   ;; Reflects the half-open SplitMix uniform into (0,1], safe for logarithms.
   (def- unit ((seed rng/PropRng)) -> f64
     (f64- 1.0 (rng/rng-unit-f64 seed)))
 
-  ;; Fills independent normal coordinates with Box-Muller and returns the next RNG state.
-  (def- normals! ((seed rng/PropRng) (i i64) (n i64) (out !f64-vec)) -> (pair f64-vec rng/PropRng)
+  ;; Immutable normals! wrapper returning a pair for random-walk MH.
+  (def- normals-pair ((seed rng/PropRng) (n i64)) -> (pair f64-vec rng/PropRng)
+    (normals-pair-loop seed 0 n (f64-vec-make n 0.0)))
+
+  ;; Builds immutable normal draw vector for MH proposals without extra allocations.
+  (def- normals-pair-loop ((seed rng/PropRng) (i i64) (n i64) (out !f64-vec)) -> (pair f64-vec rng/PropRng)
     (if (fx= i n) (cons out seed)
       (let* ((s (rng/rng-next seed)) (radius (f64sqrt (f64* -2.0 (m/log (unit seed)))))
              (angle (f64* 6.283185307179586 (unit s))) (z (f64* radius (m/cos angle))))
-        (normals! (rng/rng-next s) (fx+ i 1) n (f64-vec-set out i z)))))
+        (normals-pair-loop (rng/rng-next s) (fx+ i 1) n (f64-vec-set out i z)))))
 
-  ;; Uses separate multiply and add roundings on both architectures.
+  ;; Computes x + eps*d into fresh vector out (6 params -> unboxed eps).
   (def- step-vector! ((x f64-vec) (d f64-vec) (eps f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
     (if (fx= i n) out
       (let ((v (f64+ (f64-vec-ref x i) (f64* eps (f64-vec-ref d i)))))
@@ -57,57 +65,100 @@
   (def- step-vector ((x f64-vec) (d f64-vec) (eps f64) (n i64)) -> f64-vec
     (step-vector! x d eps 0 n (f64-vec-make n 0.0)))
 
-  ;; Sums kinetic energy with the same operation order on all targets.
+  ;; Checks finiteness of an f64-vec with zero cross-module overhead.
+  (def- all-finite? ((v f64-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (fin-p (f64-vec-ref v i)) (all-finite? v (fx+ i 1) n))))
+
+  ;; Sums kinetic energy with the same left-to-right operation order on all targets (4-way unrolled).
   (def- kinetic ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
-    (if (fx= i n) acc
-      (let ((x (f64-vec-ref v i)))
-        (kinetic v (fx+ i 1) n (f64+ acc (f64* (f64* 0.5 x) x))))))
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((x0 (f64-vec-ref v i)) (x1 (f64-vec-ref v (fx+ i 1)))
+              (x2 (f64-vec-ref v (fx+ i 2))) (x3 (f64-vec-ref v (fx+ i 3)))
+              (a0 (f64+ acc (f64* (f64* 0.5 x0) x0)))
+              (a1 (f64+ a0 (f64* (f64* 0.5 x1) x1)))
+              (a2 (f64+ a1 (f64* (f64* 0.5 x2) x2)))
+              (a3 (f64+ a2 (f64* (f64* 0.5 x3) x3))))
+         (kinetic v (fx+ i 4) n a3)))
+      ((fx= i n) acc)
+      (t (let ((x (f64-vec-ref v i)))
+           (kinetic v (fx+ i 1) n (f64+ acc (f64* (f64* 0.5 x) x)))))))
 
   ;; Validates user callbacks before using their output as a momentum increment.
   (def- evaluate ((target Target) (q f64-vec) (n i64)) -> (r/Option Point)
-    (if (not (p/finite-vector? q)) (r/None)
+    (if (not (all-finite? q 0 n)) (r/None)
       (let ((v (funcall target q)))
-        (if (and (p/finite? (car v)) (fx= n (f64-vec-len (cdr v))) (p/finite-vector? (cdr v)))
+        (if (and (fin-p (car v)) (fx= n (f64-vec-len (cdr v))) (all-finite? (cdr v) 0 n))
           (r/Some (make-Point q (car v) (cdr v))) (r/None)))))
-
-  ;; One full position drift followed by either a full or a final half momentum kick.
-  (def- leapfrog ((target Target) (x Point) (v f64-vec) (eps f64) (n i64) (left i64)) -> (r/Option (pair Point f64-vec))
-    (let ((q (step-vector (point-q x) v eps n)))
-      (match (evaluate target q n)
-        ((r/None) (r/None))
-        ((r/Some next)
-          (let ((u (step-vector v (point-grad next) (if (fx= left 1) (f64* 0.5 eps) eps) n)))
-            (cond
-              ((not (p/finite-vector? u)) (r/None))
-              ((fx= left 1) (r/Some (cons next u)))
-              (t (leapfrog target next u eps n (fx- left 1)))))))))
 
   ;; Makes the Metropolis decision in log space and returns alpha for adaptation.
   (def- accept ((cur Point) (next Point) (ratio f64) (seed rng/PropRng)) -> Move
-    (if (not (p/finite? ratio)) (make-Move cur (p/log-zero) nil t)
+    (if (not (fin-p ratio)) (make-Move cur (p/log-zero) nil t)
       (let* ((good (not (f64< ratio 0.0))) (yes (or good (f64< (m/log (unit seed)) ratio))))
         (make-Move (if yes next cur) (if good 0.0 ratio) yes nil))))
 
-  ;; Refreshes momentum, integrates, and applies a Hamiltonian Metropolis correction.
+  ;; In-place momentum leapfrog integrator: fuses kick + finiteness check and reuses momentum v.
+  (def- leapfrog-kick! ((target Target) (cur Point) (next Point) (g f64-vec) (keps f64) (eps f64)
+                        (ke0 f64) (i i64) (n i64) (left i64) (rnd rng/PropRng) (v !f64-vec)) -> Move
+    (cond
+      ((fx< i n)
+       (let ((nv (f64+ (f64-vec-ref v i) (f64* keps (f64-vec-ref g i)))))
+         (if (fin-p nv)
+           (leapfrog-kick! target cur next g keps eps ke0 (fx+ i 1) n left rnd (f64-vec-set v i nv))
+           (make-Move cur (p/log-zero) nil t))))
+      ((fx= left 1)
+       (let ((lp (f64- (point-logp next) (point-logp cur)))
+             (ke (f64- ke0 (kinetic v 0 n 0.0))))
+         (accept cur next (f64+ lp ke) rnd)))
+      (t
+       (leapfrog-drift! target cur next (point-q next) eps ke0 0 n (fx- left 1) rnd v (f64-vec-make n 0.0)))))
+
+  ;; Evaluates target at immutable drifted position q while preserving unique momentum buffer v.
+  (def- leapfrog-eval! ((target Target) (cur Point) (eps f64) (ke0 f64) (n i64) (left i64)
+                        (rnd rng/PropRng) (v !f64-vec) (q f64-vec)) -> Move
+    (let ((ev (funcall target q)))
+      (if (and (fin-p (car ev)) (fx= n (f64-vec-len (cdr ev))) (all-finite? (cdr ev) 0 n))
+        (let* ((next (make-Point q (car ev) (cdr ev)))
+               (keps (if (fx= left 1) (f64* 0.5 eps) eps)))
+          (leapfrog-kick! target cur next (cdr ev) keps eps ke0 0 n left rnd v))
+        (make-Move cur (p/log-zero) nil t))))
+
+  ;; Drifts position q = x + eps*v while keeping momentum buffer v unique across all leapfrog steps.
+  (def- leapfrog-drift! ((target Target) (cur Point) (x Point) (xq f64-vec) (eps f64) (ke0 f64)
+                         (i i64) (n i64) (left i64) (rnd rng/PropRng) (v !f64-vec) (q !f64-vec)) -> Move
+    (if (fx< i n)
+      (let ((nq (f64+ (f64-vec-ref xq i) (f64* eps (f64-vec-ref v i)))))
+        (if (fin-p nq)
+          (leapfrog-drift! target cur x xq eps ke0 (fx+ i 1) n left rnd v (f64-vec-set q i nq))
+          (make-Move cur (p/log-zero) nil t)))
+      (leapfrog-eval! target cur eps ke0 n left rnd v q)))
+
+  ;; Fills momentum v0 in place, accumulates initial kinetic energy ke0, applies initial half-kick,
+  ;; and preserves exact 2*n+1 RNG consumption even when a half-kick coordinate diverges.
+  (def- hmc-draw! ((target Target) (cur Point) (grad f64-vec) (eps f64) (heps f64) (n i64) (leaps i64)
+                   (seed rng/PropRng) (i i64) (ke0 f64) (ok bool) (v !f64-vec)) -> (pair Move rng/PropRng)
+    (if (fx< i n)
+      (let* ((s (rng/rng-next seed)) (radius (f64sqrt (f64* -2.0 (m/log (unit seed)))))
+             (angle (f64* 6.283185307179586 (unit s))) (z (f64* radius (m/cos angle)))
+             (nke (f64+ ke0 (f64* (f64* 0.5 z) z)))
+             (vh (f64+ z (f64* heps (f64-vec-ref grad i)))))
+        (hmc-draw! target cur grad eps heps n leaps (rng/rng-next s) (fx+ i 1) nke (and ok (fin-p vh))
+          (f64-vec-set v i vh)))
+      (cons (if ok (leapfrog-drift! target cur cur (point-q cur) eps ke0 0 n leaps seed v (f64-vec-make n 0.0))
+              (make-Move cur (p/log-zero) nil t))
+        (rng/rng-next seed))))
+
+  ;; Refreshes momentum, integrates in place, and applies a Hamiltonian Metropolis correction.
   (def- hmc-move ((target Target) (cur Point) (eps f64) (n i64) (leaps i64) (seed rng/PropRng)) -> (pair Move rng/PropRng)
-    (let* ((z (normals! seed 0 n (f64-vec-make n 0.0))) (rnd (cdr z)) (v (car z))
-           (half (step-vector v (point-grad cur) (f64* 0.5 eps) n))
-           (next (if (p/finite-vector? half) (leapfrog target cur half eps n leaps) (r/None))))
-      (cons (match next
-              ((r/None) (make-Move cur (p/log-zero) nil t))
-              ((r/Some q)
-               (let* ((a (car q)) (lp (f64- (point-logp a) (point-logp cur)))
-                      (ke (f64- (kinetic v 0 n 0.0) (kinetic (cdr q) 0 n 0.0))))
-                 (accept cur a (f64+ lp ke) rnd))))
-        (rng/rng-next rnd))))
+    (hmc-draw! target cur (point-grad cur) eps (f64* 0.5 eps) n leaps seed 0 0.0 t (f64-vec-make n 0.0)))
 
   ;; Proposes a symmetric Gaussian random walk without requiring any gradient.
   (def- mh-move ((density Density) (cur Point) (eps f64) (n i64) (seed rng/PropRng)) -> (pair Move rng/PropRng)
-    (let* ((z (normals! seed 0 n (f64-vec-make n 0.0))) (rnd (cdr z))
+    (let* ((z (normals-pair seed n)) (rnd (cdr z))
            (q (step-vector (point-q cur) (car z) eps n))
-           (v (if (p/finite-vector? q) (funcall density q) (p/log-zero)))
+           (v (if (all-finite? q 0 n) (funcall density q) (p/log-zero)))
            (next (make-Point q v (point-grad cur))))
-      (cons (if (p/finite? v) (accept cur next (f64- v (point-logp cur)) rnd) (make-Move cur (p/log-zero) nil t))
+      (cons (if (fin-p v) (accept cur next (f64- v (point-logp cur)) rnd) (make-Move cur (p/log-zero) nil t))
         (rng/rng-next rnd))))
 
   ;; Protects dual averaging from an overflowing step while it sees repeated rejections.
@@ -200,10 +251,10 @@
   ;; Runs random-walk Metropolis-Hastings with finite initial log density.
   (def mh ((density Density) (x f64-vec) (o MhOptions) (seed i64) (l p/ProbLimits)) -> (r/Result McmcChain str)
     (let* ((n (f64-vec-len x)) (eps (mhoptions-scale o)) (warm (mhoptions-warmup o)) (draws (mhoptions-draws o)))
-      (if (or (not (step? eps)) (not (bounds? n 1 warm draws 1 l)) (not (p/finite-vector? x)))
+      (if (or (not (step? eps)) (not (bounds? n 1 warm draws 1 l)) (not (all-finite? x 0 n)))
         (r/Err "mcmc: invalid MH coordinates, options, or work limit exceeded")
         (let ((v (funcall density x)))
-          (if (not (p/finite? v)) (r/Err "mcmc: nonfinite initial log density")
+          (if (not (fin-p v)) (r/Err "mcmc: nonfinite initial log density")
             (let* ((cur (make-Point x v (f64-vec-make 0 0.0)))
                    (advance (lambda ((q Point) (e f64) (s rng/PropRng)) -> (pair Move rng/PropRng) (mh-move density q e n s))))
               (r/Ok (chain! advance cur (rng/rng-fold (rng/rng-from-seed seed) 0) n 0 warm (fx+ draws warm)
