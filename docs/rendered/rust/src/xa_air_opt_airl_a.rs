@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 127 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3171,6 +3171,31 @@ pub fn xa_air_opt_l_sbpos_gt0_var(op: Val, args: Val) -> Val {
     }
 }
 
+/// Extracts an SSA var name from `(nth k args)` when the operand is `'var`, else nil. Used to record proven
+/// non-null pointer slots on return from verified FFI runtime calls.
+pub fn xa_air_opt_l_sbpos_nth_var_name(args: Val, k: Val) -> Val {
+    let n = xa_list_len(args);
+    if (k < n) {
+        let a = nth(k, args);
+        if ((!a.is_none()) && al_eq(xa_air_v_op_tag(a), sym("var"))) {
+            xa_air_v_op_arg1(a)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Puts `v` into `m` when `v` is non-nil; returns `m` unchanged otherwise.
+pub fn xa_air_opt_l_sbpos_maybe_put(m: Val, v: Val) -> Val {
+    if v.is_none() {
+        m
+    } else {
+        map_put(m, v, true)
+    }
+}
+
 /// Records proven (val.bits p) > 0 on canonical user-space platforms (< 2^63); never populate with weaker !=0 facts pointer arguments guaranteed on normal return from verified FFI runtime calls.
 pub fn xa_air_opt_l_sbpos_rt_nz_args(rtn: Val, args: Val, zero_m: Val, nz_m: Val) -> Val {
     let a1 = (if pairp(tail(args)) { nth(1, args) } else { None });
@@ -3202,6 +3227,11 @@ pub fn xa_air_opt_l_sbpos_rt_nz_args(rtn: Val, args: Val, zero_m: Val, nz_m: Val
         } else {
             m1
         }
+    } else if ((rtn == "rt_ffi_scan_copy_json_str") ||
+        (rtn == "rt_ffi_parse_i64_to") ||
+        (rtn == "rt_ffi_parse_f64_to")) {
+        let m1 = map_put(nz_m, p1, true);
+        xa_air_opt_l_sbpos_maybe_put(m1, xa_air_opt_l_sbpos_nth_var_name(args, 4))
     } else if ((rtn == "rt_ffi_read_u8") ||
         (rtn == "rt_ffi_write_u8") ||
         (rtn == "rt_ffi_read_i64") ||
@@ -3218,6 +3248,28 @@ pub fn xa_air_opt_l_sbpos_rt_nz_args(rtn: Val, args: Val, zero_m: Val, nz_m: Val
         }
     } else {
         nz_m
+    }
+}
+
+/// True for instruction forms that introduce a fresh provably-fix-tagged value: `l.fix.word` and any
+/// instruction whose refinement facts already carry the "fix" bit (e.g. `call.rt` with a proven fix return
+/// or a prior `h.check fix` forwarded from AIR-H).
+pub fn xa_air_opt_l_sbpos_def_adds_fix_p(op: Val, ins: Val) -> Val {
+    (if (op == "l.fix.word") { true } else { xa_air_v_has_fact_p(xa_air_inst_facts(ins), "fix") })
+}
+
+/// Seeds the entry fix-v set from function parameters (block 0's params) that carry the "fix" refinement fact,
+/// so closed-world guard-elided `i64`/fixnum params participate in the `(l.gt (l.val.bits p) 0)` fold.
+pub fn xa_air_opt_l_sbpos_init_fix_v_params(params: Val, acc: Val) -> Val {
+    if params.is_none() {
+        acc
+    } else {
+        let p = head(params);
+        xa_air_opt_l_sbpos_init_fix_v_params(tail(params), if al_truthy(&(xa_air_v_has_fact_p(xa_air_v_param_facts(p), "fix"))) {
+            map_put(acc, xa_air_v_param_name(p), true)
+        } else {
+            acc
+        })
     }
 }
 
@@ -3389,6 +3441,11 @@ pub fn xa_air_opt_l_sbpos_xfer_insts(insts: Val, i: Val, n: Val, sb: Val, pos_m:
         let d0 = (if (pairp(dsts) && tail(dsts).is_none()) { xa_air_v_dst_name(head(dsts)) } else { None });
         let args = xa_air_inst_args(ins);
         let attrs = xa_air_inst_attrs(ins);
+        let fix_v_2 = if ((!d0.is_none()) && al_truthy(&(xa_air_opt_l_sbpos_def_adds_fix_p(op, ins)))) {
+            map_put(fix_v, d0, true)
+        } else {
+            fix_v
+        };
         if ((!d0.is_none()) &&
             (op == "call.rt") &&
             pairp(args) &&
@@ -3396,14 +3453,14 @@ pub fn xa_air_opt_l_sbpos_xfer_insts(insts: Val, i: Val, n: Val, sb: Val, pos_m:
             let rtn = xa_air_v_op_arg1(head(args)).to_string();
             let nz1 = xa_air_opt_l_sbpos_rt_nz_args(rtn, args, zero_m, nz_v);
             if al_truthy(&(xa_air_opt_l_sbpos_rt_gated_p(rtn))) {
-                xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, true, pos_m, pos_v, nz1, fix_v, sb_loads, sb_eq2s, zero_m)
+                xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, true, pos_m, pos_v, nz1, fix_v_2, sb_loads, sb_eq2s, zero_m)
             } else if al_truthy(&(xa_air_opt_l_sbpos_rt_pure_p(rtn))) {
-                xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz1, fix_v, sb_loads, sb_eq2s, zero_m)
+                xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz1, fix_v_2, sb_loads, sb_eq2s, zero_m)
             } else {
-                xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, None, pos_m, pos_v, nz1, fix_v, HashMap::new(), HashMap::new(), zero_m)
+                xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, None, pos_m, pos_v, nz1, fix_v_2, HashMap::new(), HashMap::new(), zero_m)
             }
         } else if ((!d0.is_none()) && al_truthy(&(xa_air_opt_l_sbpos_tc_sb_p(op, args, attrs)))) {
-            xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v, map_put(sb_loads, d0, true), sb_eq2s, zero_m)
+            xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v_2, map_put(sb_loads, d0, true), sb_eq2s, zero_m)
         } else if ((!d0.is_none()) && (op == "l.eq")) {
             let sbm = xa_air_opt_l_sbpos_var_imm(args, 2);
             let eq1 = if ((!sbm.is_none()) && sb_loads.contains_key(sbm)) {
@@ -3411,11 +3468,11 @@ pub fn xa_air_opt_l_sbpos_xfer_insts(insts: Val, i: Val, n: Val, sb: Val, pos_m:
             } else {
                 sb_eq2s
             };
-            xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v, sb_loads, eq1, zero_m)
+            xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v_2, sb_loads, eq1, zero_m)
         } else if al_truthy(&(xa_air_opt_l_sbpos_safe_op_p(op))) {
-            xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v, sb_loads, sb_eq2s, zero_m)
+            xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v_2, sb_loads, sb_eq2s, zero_m)
         } else {
-            xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, None, pos_m, pos_v, nz_v, fix_v, HashMap::new(), HashMap::new(), zero_m)
+            xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, None, pos_m, pos_v, nz_v, fix_v_2, HashMap::new(), HashMap::new(), zero_m)
         }
     }
 }
@@ -3495,17 +3552,23 @@ pub fn xa_air_opt_l_sbpos_meet_preds(ps: Val, dst_b: Val, blocks: Val, out_m: Va
     }
 }
 
+/// Entry/handler/unreachable fallback: carries the per-fn `init-fix-v` seeded from (facts fix) params so
+/// immutable parameter facts hold on every reachable block including handlers.
+pub fn xa_air_opt_l_sbpos_bot_init(init_fix_v: Val) -> Val {
+    vec![None, HashMap::new(), HashMap::new(), HashMap::new(), init_fix_v]
+}
+
 /// Runs one RPO fixpoint sweep, updating `in-m` and `out-m` and tracking whether any block's entry state changed.
-pub fn xa_air_opt_l_sbpos_solve_rpo(rpo: Val, blocks: Val, preds: Val, blkidx: Val, info: Val, in_m: Val, out_m: Val, chg: Val) -> Val {
+pub fn xa_air_opt_l_sbpos_solve_rpo(rpo: Val, blocks: Val, preds: Val, blkidx: Val, info: Val, init_bot: Val, in_m: Val, out_m: Val, chg: Val) -> Val {
     if rpo.is_none() {
         vec![in_m, out_m, chg]
     } else {
         let b = head(rpo);
         let ps = preds.get(b);
-        let st_in = (if ((b == 0) || al_eq(ps, sym("handler")) || ps.is_none()) { xa_air_opt_l_sbpos_bot() } else { {
+        let st_in = (if ((b == 0) || al_eq(ps, sym("handler")) || ps.is_none()) { init_bot } else { {
             let m = xa_air_opt_l_sbpos_meet_preds(ps, b, blocks, out_m, blkidx, info, sym("top"));
             if al_eq(m, sym("top")) {
-                xa_air_opt_l_sbpos_bot()
+                init_bot
             } else {
                 m
             }
@@ -3518,20 +3581,20 @@ pub fn xa_air_opt_l_sbpos_solve_rpo(rpo: Val, blocks: Val, preds: Val, blkidx: V
         } else {
             out_m.get(b)
         };
-        xa_air_opt_l_sbpos_solve_rpo(tail(rpo), blocks, preds, blkidx, info, (if al_truthy(&(bchg)) { map_put(in_m, b, st_in) } else { in_m }), (if al_truthy(&(bchg)) { map_put(out_m, b, out_pair) } else { out_m }), (if al_truthy(&(chg)) { chg } else { bchg }))
+        xa_air_opt_l_sbpos_solve_rpo(tail(rpo), blocks, preds, blkidx, info, init_bot, (if al_truthy(&(bchg)) { map_put(in_m, b, st_in) } else { in_m }), (if al_truthy(&(bchg)) { map_put(out_m, b, out_pair) } else { out_m }), (if al_truthy(&(chg)) { chg } else { bchg }))
     }
 }
 
 /// Bounded optimistic fixpoint solver (up to 8 RPO sweeps); returns converged `in-m` or nil if non-convergent.
-pub fn xa_air_opt_l_sbpos_fixpoint(iter: Val, max_iter: Val, rpo: Val, blocks: Val, preds: Val, blkidx: Val, info: Val, in_m: Val, out_m: Val) -> Val {
+pub fn xa_air_opt_l_sbpos_fixpoint(iter: Val, max_iter: Val, rpo: Val, blocks: Val, preds: Val, blkidx: Val, info: Val, init_bot: Val, in_m: Val, out_m: Val) -> Val {
     if (iter >= max_iter) {
         None
     } else {
-        let r = xa_air_opt_l_sbpos_solve_rpo(rpo, blocks, preds, blkidx, info, in_m, out_m, None);
+        let r = xa_air_opt_l_sbpos_solve_rpo(rpo, blocks, preds, blkidx, info, init_bot, in_m, out_m, None);
         if (!(al_truthy(&(nth(2, r))))) {
             nth(0, r)
         } else {
-            xa_air_opt_l_sbpos_fixpoint(al_wrap((iter + 1)), max_iter, rpo, blocks, preds, blkidx, info, nth(0, r), nth(1, r))
+            xa_air_opt_l_sbpos_fixpoint(al_wrap((iter + 1)), max_iter, rpo, blocks, preds, blkidx, info, init_bot, nth(0, r), nth(1, r))
         }
     }
 }
@@ -3564,6 +3627,11 @@ pub fn xa_air_opt_l_sbpos_rw_insts(insts: Val, i: Val, n: Val, sb: Val, pos_m: V
         let attrs = xa_air_inst_attrs(ins);
         let zero_m = nth(1, info);
         let vb_m = nth(2, info);
+        let fix_v_2 = if ((!d0.is_none()) && al_truthy(&(xa_air_opt_l_sbpos_def_adds_fix_p(op, ins)))) {
+            map_put(fix_v, d0, true)
+        } else {
+            fix_v
+        };
         if ((!d0.is_none()) &&
             al_truthy(&(sb)) &&
             (op == "l.eq") &&
@@ -3573,19 +3641,19 @@ pub fn xa_air_opt_l_sbpos_rw_insts(insts: Val, i: Val, n: Val, sb: Val, pos_m: V
             }))) {
             let acc0 = (if al_truthy(&(chg)) { acc } else { xa_air_opt_gvn_prefix(insts, 0, i, None) });
             let nins = xa_air_opt_l_b1_fold_inst(dsts, xa_air_inst_src(ins), attrs, None);
-            xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v, sb_loads, info, map_put(folded_b1, d0, sym("false")), cons(nins, acc0), true)
+            xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v_2, sb_loads, info, map_put(folded_b1, d0, sym("false")), cons(nins, acc0), true)
         } else if ((!d0.is_none()) &&
             al_truthy(&({
                 let gv = xa_air_opt_l_sbpos_gt0_var(op, args);
                 if (!gv.is_none()) {
-                    xa_air_opt_l_sbpos_pos_proven_p(gv, pos_m, pos_v, nz_v, fix_v, vb_m)
+                    xa_air_opt_l_sbpos_pos_proven_p(gv, pos_m, pos_v, nz_v, fix_v_2, vb_m)
                 } else {
                     None
                 }
             }))) {
             let acc0 = (if al_truthy(&(chg)) { acc } else { xa_air_opt_gvn_prefix(insts, 0, i, None) });
             let nins = xa_air_opt_l_b1_fold_inst(dsts, xa_air_inst_src(ins), attrs, true);
-            xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v, sb_loads, info, map_put(folded_b1, d0, sym("true")), cons(nins, acc0), true)
+            xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v_2, sb_loads, info, map_put(folded_b1, d0, sym("true")), cons(nins, acc0), true)
         } else if ((!d0.is_none()) &&
             (op == "call.rt") &&
             pairp(args) &&
@@ -3594,13 +3662,13 @@ pub fn xa_air_opt_l_sbpos_rw_insts(insts: Val, i: Val, n: Val, sb: Val, pos_m: V
             let nz1 = xa_air_opt_l_sbpos_rt_nz_args(rtn, args, zero_m, nz_v);
             let sb1 = (if al_truthy(&(xa_air_opt_l_sbpos_rt_gated_p(rtn))) { true } else { (if al_truthy(&(xa_air_opt_l_sbpos_rt_pure_p(rtn))) { sb } else { None }) });
             let sl1 = (if al_truthy(&(xa_air_opt_l_sbpos_rt_pure_p(rtn))) { sb_loads } else { HashMap::new() });
-            xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, sb1, pos_m, pos_v, nz1, fix_v, sl1, info, folded_b1, (if al_truthy(&(chg)) { cons(ins, acc) } else { acc }), chg)
+            xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, sb1, pos_m, pos_v, nz1, fix_v_2, sl1, info, folded_b1, (if al_truthy(&(chg)) { cons(ins, acc) } else { acc }), chg)
         } else if ((!d0.is_none()) && al_truthy(&(xa_air_opt_l_sbpos_tc_sb_p(op, args, attrs)))) {
-            xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v, map_put(sb_loads, d0, true), info, folded_b1, (if al_truthy(&(chg)) { cons(ins, acc) } else { acc }), chg)
+            xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v_2, map_put(sb_loads, d0, true), info, folded_b1, (if al_truthy(&(chg)) { cons(ins, acc) } else { acc }), chg)
         } else if al_truthy(&(xa_air_opt_l_sbpos_safe_op_p(op))) {
-            xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v, sb_loads, info, folded_b1, (if al_truthy(&(chg)) { cons(ins, acc) } else { acc }), chg)
+            xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v_2, sb_loads, info, folded_b1, (if al_truthy(&(chg)) { cons(ins, acc) } else { acc }), chg)
         } else {
-            xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, None, pos_m, pos_v, nz_v, fix_v, HashMap::new(), info, folded_b1, (if al_truthy(&(chg)) { cons(ins, acc) } else { acc }), chg)
+            xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, None, pos_m, pos_v, nz_v, fix_v_2, HashMap::new(), info, folded_b1, (if al_truthy(&(chg)) { cons(ins, acc) } else { acc }), chg)
         }
     }
 }
@@ -3653,7 +3721,9 @@ pub fn xa_air_opt_l_sb_pos_core(blocks: Val, blkidx: Val, rr_opt: Val, has_hnd: 
             if preds.is_none() {
                 cons(blocks, None)
             } else {
-                let in_m = xa_air_opt_l_sbpos_fixpoint(0, 8, rpo, blocks, preds, blkidx, info, HashMap::new(), HashMap::new());
+                let init_fix_v = xa_air_opt_l_sbpos_init_fix_v_params(xa_air_blk_params(blocks[0]), HashMap::new());
+                let init_bot = xa_air_opt_l_sbpos_bot_init(init_fix_v);
+                let in_m = xa_air_opt_l_sbpos_fixpoint(0, 8, rpo, blocks, preds, blkidx, info, init_bot, HashMap::new(), HashMap::new());
                 if in_m.is_none() {
                     cons(blocks, None)
                 } else {

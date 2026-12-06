@@ -1362,9 +1362,9 @@ xa_air_rt_pal_data_label_set(Ds, M) ->
         false -> xa_air_rt_pal_data_label_set(al_cdr(Ds), xa_sb_put(al_nth(1, al_car(Ds)), true, M))
     end.
 
-%% Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) needed by zero-libc raw-buffer builtins.
+%% Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) or FFI table (`rt_d_pow10_16`).
 xa_air_rt_pal_ffi_str_p(Nm) ->
-    ((al_len(Nm) >= 9) andalso (al_sub(Nm, 0, 9) =:= "rt_d_ffi_")).
+    (((al_len(Nm) >= 9) andalso (al_sub(Nm, 0, 9) =:= "rt_d_ffi_")) orelse (Nm =:= "rt_d_pow10_16")).
 
 %% Maps PAL data labels that static x86-64 ELFs drop unconditionally (excluding `rt_d_ffi_*`, gated by `rt_ffi_trap_msg`).
 xa_air_rt_pal_nonffi_label_set(Ds, M) ->

@@ -2676,7 +2676,7 @@ pub fn xa_be_x64_jit_need_lbls(insts: Val, local_lbls: Val, need: Val) -> Val {
                 7 | 8 | 9 | 17 | 47 => {
                     nth(1, ins)
                 }
-                5 | 6 | 15 | 16 => {
+                5 | 6 | 15 | 16 | 180 => {
                     nth(2, ins)
                 }
                 _ => {
@@ -2848,6 +2848,19 @@ pub fn xa_be_x64_jit_rw_ins(ins: Val, jc: Val, next_id: Val, ven_map: Val, ven_r
                 vec![cons(vec![3, 11, 0, reg], cons(vec![4, 11, addr], acc)), next_id, ven_map, ven_rev]
             }
         }
+    } else if (op == 180) {
+        let ext = xa_be_x64_jit_ext_target(nth(2, ins), local_lbls);
+        if ext.is_none() {
+            vec![cons(ins, acc), next_id, ven_map, ven_rev]
+        } else {
+            let addr = xa_be_x64_jit_lookup_ext(ext, ext_tbl);
+            let reg = nth(1, ins);
+            if al_truthy(&(xa_be_x64_jit_rel32_safe_p(addr, jitvbase))) {
+                vec![cons(ins, acc), next_id, ven_map, ven_rev]
+            } else {
+                vec![cons(vec![81, reg, 11, 0], cons(vec![4, 11, addr], acc)), next_id, ven_map, ven_rev]
+            }
+        }
     } else if (op == 47) {
         let ext = xa_be_x64_jit_ext_target(nth(1, ins), local_lbls);
         if ext.is_none() {
@@ -2867,7 +2880,7 @@ pub fn xa_be_x64_jit_rw_loop(insts: Val, jc: Val, next_id: Val, ven_map: Val, ve
     } else {
         let ins = head(insts);
         match head(ins) {
-            5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 47 => {
+            5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 47 | 180 => {
                 let r = xa_be_x64_jit_rw_ins(ins, jc, next_id, ven_map, ven_rev, acc);
                 xa_be_x64_jit_rw_loop(tail(insts), jc, nth(1, r), nth(2, r), nth(3, r), nth(0, r))
             }

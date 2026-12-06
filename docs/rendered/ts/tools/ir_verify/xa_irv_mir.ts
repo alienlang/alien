@@ -773,8 +773,8 @@ export function xavAmirCheckInstBounds(ins: unknown, fnName: string, idx: bigint
   } else {
     const op = head(ins);
     const alen = xavListLen(ins);
-    if (((!numberp(op)) || (op < 0n) || (op > 179n) || (op === 146n) || (op === 147n) || (op === 149n))) {
-      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..179: " + al_str(op));
+    if (((!numberp(op)) || (op < 0n) || (op > 181n) || (op === 146n) || (op === 147n) || (op === 149n))) {
+      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..181: " + al_str(op));
     } else if (((op === 177n) || (op === 178n))) {
       if ((!((alen === 2n) && al_truthy(xavRegOkP(nth(1n, ins)))))) {
         return (fnName + "@" + al_str(idx) + ": invalid FSGSBASE reg operand in op " + al_str(op));
@@ -917,7 +917,8 @@ export function xavAmirCheckInstBounds(ins: unknown, fnName: string, idx: bigint
       (op === 158n) ||
       (op === 159n) ||
       (op === 160n) ||
-      (op === 179n))) {
+      (op === 179n) ||
+      (op === 181n))) {
       if (((alen === 3n) && al_truthy(xavRegOkP(nth(1n, ins))) && al_truthy(xavRegOkP(nth(2n, ins))))) {
         return null;
       } else {
@@ -984,6 +985,16 @@ function xavAmirCheckInstLabels(ins: readonly unknown[], fnName: string, idx: bi
       return (fnName + "@" + al_str(idx) + ": rip-relative reference to another function's internal code label: " + al_str(nth(2n, ins)));
     } else if ((!(al_truthy(xavAmirLripLblOkP(nth(2n, ins), localLbls, fnEntries, codeLbls))))) {
       return (fnName + "@" + al_str(idx) + ": forbidden lea-rip of a label outside the user code and static data namespaces: " + al_str(nth(2n, ins)));
+    } else {
+      return null;
+    }
+  } else if ((op === 180n)) {
+    if ((!((alen === 3n) &&
+      al_truthy(xavRegOkP(nth(1n, ins))) &&
+      al_truthy(xavLblOperandOkP(nth(2n, ins)))))) {
+      return (fnName + "@" + al_str(idx) + ": invalid movdqu-xrip operand in op 180");
+    } else if ((!(al_truthy(xavAmirStaticObjLblP(nth(2n, ins), codeLbls))))) {
+      return (fnName + "@" + al_str(idx) + ": forbidden movdqu-xrip of a non-static-data label: " + al_str(nth(2n, ins)));
     } else {
       return null;
     }
