@@ -36,7 +36,7 @@ For updates follow [@yarivs](http://x.com/yarivs).
 - **Human Code Review Views (7 Languages, Zero Dual-Source Drift)**: Keep the repo 100% pure S-expressions for agents while rendering readable **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, **Erlang**, or **C++20** (plus `compact` Alien) on demand, in `git diff`, or under [`docs/rendered/`](docs/rendered/), with zero duplicate source files to maintain.
 - **Hardened Sandboxing (2 Isolation Tiers, Bounded Fuel & Memory)**: Run untrusted or agent-generated code with zero ambient authority via [Tier-1 in-process W^X, fuel, and memory limits](docs/verification-and-security.md#tier-1-hardened-in-process-sandbox-xa-jit-sandbox--xa-jit-sandbox-stats----sandbox) (`--sandbox`) or [Tier-2 OS-isolated `seccomp-bpf` subprocesses](docs/verification-and-security.md#tier-2-os-isolated-subprocess-sandbox-xa-jit-sandbox-isolated----safe-jit) (`--safe-jit`).
 - **Self-Hosted, Zero-Dependency & Deterministic (`0 libc`, 14 Native Tools)**: The entire 101-module compiler (`87` core + `14` opt-in ACR), all 14 native tools, and Alien-native dev tooling (LSP, flamegraph profiler, shrinking property tester, fuzzer, formatter, warm daemon) run with zero external runtime dependencies, and every build certifies a **Stage-2 == Stage-3 fixed point**: the compiler compiles itself twice and both outputs are byte-identical ([what this means](#quickstart)).
-- **Opt-In Full-Stack ML (`exp.ml`, `0` Core Bytes Added)**: Unifies pure model authoring, higher-order autodiff, certifying Triton-like `deftile` PTX 7.x GPU kernels, distributed training, and quantized LLM inference while adding zero bytes to core Alien ([Alien-ML Guide](docs/ML-GUIDE.md), [ML benchmarks](#alien-ml-vs-pytorch--quantized-inference)).
+- **Opt-In Full-Stack ML (`exp.ml`, `0` Core Bytes Added)**: Unifies pure model authoring, higher-order autodiff, certifying Triton-like `deftile` PTX 7.x GPU kernels, distributed training, and quantized LLM inference while adding zero bytes to core Alien ([Alien-ML Guide](docs/ML-GUIDE.md), [ML benchmarks](#alien-ml-vs-pytorch)).
 
 ---
 
@@ -581,7 +581,7 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
 **Alien-ML (`exp.ml`)** is an opt-in, experimental ML stack ([`lib/exp/ml/`](lib/exp/ml/), [`ext/ml/`](ext/ml/)) that covers models, autodiff, GPU kernels, distributed training, and quantized inference in one pure S-expression language, adding zero bytes to core Alien ([Alien-ML User Guide](docs/ML-GUIDE.md)).
 
 <!-- BENCH:ML_HEADLINE:START -->
-**vs PyTorch 2.5.1 (CPU):** 1.36x faster single GEMM, 1.17x faster batch-8 GEMM, 2.67x faster eager RMSNorm+GELU block, 3.50x faster fused block, 1.50x faster GPT-2 KV decode, 1.80x faster MiniGPT train step, 708x faster cold graph-plan compile ([details](#alien-ml-vs-pytorch--quantized-inference)).
+**vs PyTorch 2.5.1 (CPU):** 1.36x faster single GEMM, 1.17x faster batch-8 GEMM, 2.67x faster eager RMSNorm+GELU block, 3.50x faster fused block, 1.50x faster GPT-2 KV decode, 1.80x faster MiniGPT train step, 708x faster cold graph-plan compile ([details](#alien-ml-vs-pytorch)).
 <!-- BENCH:ML_HEADLINE:END -->
 
 - **One pure AST, models to PTX:** `nn`, higher-order `autograd`, GPT-2/Llama-3/Qwen, LoRA, and direct PTX 7.x kernels with no LLVM or compile-time CUDA SDK ([PyTorch track](docs/ML-GUIDE.md#track-1-for-pytorch-developers), [GPU kernels](docs/ML-GUIDE.md#track-2-for-gpu-kernel-hackers)).
@@ -642,7 +642,7 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
 ./build/alien-render --lang cpp --file examples/ml/guide/guide_03_custom_kernel.aln
 ```
 
-**Start here:** **[Alien-ML User Guide](docs/ML-GUIDE.md)** ([60-Second Quickstart](docs/ML-GUIDE.md#60-second-quickstart) · [PyTorch Developers](docs/ML-GUIDE.md#track-1-for-pytorch-developers) · [GPU Kernel Hackers](docs/ML-GUIDE.md#track-2-for-gpu-kernel-hackers) · [Distributed Systems](docs/ML-GUIDE.md#track-3-for-distributed-systems-engineers) · [158 Lean 4 Theorems](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates) · [Alien-ML Benchmarks](#alien-ml-vs-pytorch--quantized-inference) · [Live `sm_80+` GPU Runbook](docs/ML-GUIDE.md#turnkey-nvidia-gpu-runbook-sm_80)), **[EXP-ML Architecture Spec](docs/EXP-ML.md)**, and **[M9 Inference & RLVR Spec](docs/EXP-ML-INFER.md)**.
+**Start here:** **[Alien-ML User Guide](docs/ML-GUIDE.md)** ([60-Second Quickstart](docs/ML-GUIDE.md#60-second-quickstart) · [PyTorch Developers](docs/ML-GUIDE.md#track-1-for-pytorch-developers) · [GPU Kernel Hackers](docs/ML-GUIDE.md#track-2-for-gpu-kernel-hackers) · [Distributed Systems](docs/ML-GUIDE.md#track-3-for-distributed-systems-engineers) · [158 Lean 4 Theorems](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates) · [Alien-ML Benchmarks](#alien-ml-vs-pytorch) · [Live `sm_80+` GPU Runbook](docs/ML-GUIDE.md#turnkey-nvidia-gpu-runbook-sm_80)), **[EXP-ML Architecture Spec](docs/EXP-ML.md)**, and **[M9 Inference & RLVR Spec](docs/EXP-ML-INFER.md)**.
 
 ---
 
@@ -762,14 +762,14 @@ Head-to-head across **6 languages** comparing Alien's opt-in [`--acr`](docs/ACR.
 On `W=4` workers (median of 5 runs, zero external packages, verified identical checksums), Alien ACR (`--acr -O2`) leads `pingpong` at **71.0 ns/hop** (**2.28x** faster than Go, **1.98x** faster than Node.js, **5.24x** faster than Erlang, **92x** faster than C pthreads, and **99x** faster than Rust `std`, at `1.54 MB` VmHWM), delivers **633.0k req/s** on HTTP/1.1 keep-alive (**4.90x** Node.js, **3.06x** Go `net/http`, and **2.69x** Erlang with full actor-per-connection isolation), beats Erlang on both `ring` (`121.7` vs `536.0 ns/hop`, **2.16x** faster than Node.js, **1.52x** faster than Go) and `churn` (`0.46` vs `3.37 us/actor`, **43.5x–45.1x** faster than C/Rust), and scales to `50,000` simultaneously live actors on 4 workers (where C/Rust hit OS-thread limits at `1,000`, while Go, Node.js, and Erlang use `2.74`, `3.61`, and `4.03 KB/actor` vs Alien's `1.54 KB/actor` guarded stacks).
 <!-- BENCH:CONCURRENCY_SUMMARY:END -->
 
-### Alien-ML vs. PyTorch & Quantized Inference
+### Alien-ML vs. PyTorch
 
-Head-to-head CPU training and quantized LLM decode benchmarks comparing Alien-ML against PyTorch MKL and across `FP32`/`Q8_0`/`Q8_VNNI`/`Q4_G32` inference modes; note that Alien-ML `peak_bytes` measures the daemon tensor-pool peak while PyTorch reports full-process RSS ([raw data](bench/ml/results.json), [runner](bench/ml/run_bench.aln), [Alien-ML User Guide](docs/ML-GUIDE.md)):
+Head-to-head CPU op, fusion, graph-compile, and training benchmarks comparing Alien-ML against PyTorch MKL; note that Alien-ML `peak_bytes` measures the daemon tensor-pool peak while PyTorch reports full-process RSS ([raw data](bench/ml/results.json), [runner](bench/ml/run_bench.aln), [Alien-ML User Guide](docs/ML-GUIDE.md#measured-cpu-benchmarks-amd-epyc-genoa-avx-512f) for quantized inference charts and tables):
 
-![Alien-ML Benchmarks: vs. PyTorch & Quantized Inference](docs/assets/bench-ml.svg)
+![Alien-ML vs. PyTorch (CPU)](docs/assets/bench-ml.svg)
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
-On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked handles), Alien-ML compiles graph plans **708x–42,900x faster** than PyTorch `2.5.1+cpu` (`0.044`–`0.124 ms` vs `80.3`–`5,329 ms`) and runs unfused eager RMSNorm+GELU **2.67x faster** (`0.093` vs `0.248 ms`) and runs `256x256` single GEMM **1.36x faster** (`488` vs `358 GF/s`); in quantized inference, it shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **14x** with radix prefix caching (`0.12` vs `1.59 ms`), and speeds up CoW fork rollouts by **1.53x** (`2.34` vs `3.59 ms`).
+On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked handles), Alien-ML compiles graph plans **708x–42,900x faster** than PyTorch `2.5.1+cpu` (`0.044`–`0.124 ms` vs `80.3`–`5,329 ms`) and runs unfused eager RMSNorm+GELU **2.67x faster** (`0.093` vs `0.248 ms`) and runs `256x256` single GEMM **1.36x faster** (`488` vs `358 GF/s`).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
 ### Verifiability & Token Efficiency
