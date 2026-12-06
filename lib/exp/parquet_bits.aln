@@ -67,7 +67,7 @@
             (t (let ((z (fxshr (fx+ wd 7) 3)) (take (if (fx> k left) left k)))
                  (if (fx> z (fx- end q)) (fail out first)
                    (let ((v (little-n s q z)))
-                     (if (fx> v mx) (fail out first)
+                     (if (or (fx> v mask) (fx> v mx)) (fail out first)
                        (runs s (fx+ q z) end wd mask mx (fill out i (fx+ i take) v) (fx+ i take) stop first)))))))))))
 
   ;; Decodes count hybrid values of bit width wd (0..32), each at most mx, into out[o, o + count). The caller
