@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 159 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1239,6 +1239,35 @@ func xaTypEvalLet(isstar any, args any, env any, kstk any, state any) any {
 	}
 }
 
+// Legacy-pass view of an ADT `match` field-read marker (see `xa-gtyp-mfld-spec`): the accessor call `(acc v)`
+// whose type the binder takes when `v` is statically the variant's monomorphic ADT and `acc` is unshadowed, else nil.
+func xaTypMfldCall(args any, env any) any {
+	spec := xaGtypMfldSpec(args)
+	rhs := func() any { if (spec == nil) { return nil }; return nth(1, args) }()
+	vs := func() any { if (pairp(rhs) && pairp(alTail(rhs)) && symbolp(nth(1, rhs)) && (!(nth(1, rhs) == nil))) { return nth(1, rhs) }; return nil }()
+	vh := func() any { if (vs == nil) { return nil }; return xaAvlGet(alStr(vs), env) }()
+	if ((!(vh == nil)) &&
+		alEqual(alTail(vh), alCat("struct:", nth(1, spec))) &&
+		(xaAvlGet(alStr(alHead(spec)), env) == nil)) {
+		return []any{alHead(spec), vs}
+	} else {
+		return nil
+	}
+}
+
+// Legacy type of a generic ADT `match` field binder from the marker's instantiated raw-type hint (see
+// `xa-mac-mfld-hint`), when the matched value is statically that ADT and the accessor is unshadowed; else nil.
+func xaTypMfldHint(args any, env any, state any) any {
+	spec := xaGtypMfldSpec(args)
+	call := func() any { if (pairp(spec) && pairp(alTail(alTail(spec)))) { return xaTypMfldCall(args, env) }; return nil }()
+	ty := func() any { if (call == nil) { return 0 }; return xaNormTypeIn(nth(2, spec), nth(2, state), true, nil, true) }()
+	if alEqual(ty, 0) {
+		return nil
+	} else {
+		return ty
+	}
+}
+
 // Core explicit-stack gradual type inferencer computing the static type of an expression under `env` and `state`.
 func xaTypEval(expr any, env any, kstk any, state any) any {
 	if (expr == nil) {
@@ -1283,7 +1312,11 @@ func xaTypEval(expr any, env any, kstk any, state any) any {
 					return xaTypEval(xaTypLastExpr(args), env, kstk, state)
 				}
 			} else if alEqual(hn, "__xa_uniq") {
-				if (pairp(alTail(args)) && pairp(alTail(alTail(args))) && alTruthy(xaCcCopyTagP(nth(2, args)))) {
+				if alTruthy(xaTypMfldHint(args, env, state)) {
+					return xaTypCont(xaTypMfldHint(args, env, state), kstk, state)
+				} else if alTruthy(xaTypMfldCall(args, env)) {
+					return xaTypEval(xaTypMfldCall(args, env), env, kstk, state)
+				} else if (pairp(alTail(args)) && pairp(alTail(alTail(args))) && alTruthy(xaCcCopyTagP(nth(2, args)))) {
 					return xaTypEval(nth(1, nth(2, args)), env, kstk, state)
 				} else if pairp(alTail(args)) {
 					d := func() any { if pairp(alTail(alTail(args))) { return xaTypAnnNumName(nth(2, args), state) }; return nil }()
@@ -2592,7 +2625,13 @@ func xaTypChkLoop(stk any, state any) any {
 						} else if alEqual(hn, "__xa_contract_fail") {
 							return xaTypChkLoop(xaTypChkPushAll0(args, env, rem), state)
 						} else if alEqual(hn, "__xa_uniq") {
-							if (pairp(alTail(args)) && pairp(alTail(alTail(args))) && alTruthy(xaCcCopyTagP(nth(2, args)))) {
+							if (!(xaGtypMfldSpec(args) == nil)) {
+								if alTruthy(xaTypChkRet(expr, env, exp, state)) {
+									return xaTypChkLoop(rem, state)
+								} else {
+									return nil
+								}
+							} else if (pairp(alTail(args)) && pairp(alTail(alTail(args))) && alTruthy(xaCcCopyTagP(nth(2, args)))) {
 								return xaTypChkLoop(alCons([]any{nth(1, nth(2, args)), env, exp}, rem), state)
 							} else if pairp(alTail(args)) {
 								return xaTypChkLoop(alCons([]any{nth(1, args), env, exp}, rem), state)

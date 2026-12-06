@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 202 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 203 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1093,6 +1093,8 @@ func xanUnifyOne(fty0 any, ak0 any, tpSet any, bind any) any {
 			prev := alGet(bind, fty)
 			if alTruthy(xanKindCompatP(ak, prev)) {
 				return alCons(true, bind)
+			} else if (alTruthy(xanT12RefKP(prev)) && alTruthy(xanKindCompatP(ak, xanT12RefKBase(prev)))) {
+				return alCons(true, bind)
 			} else if (alEq(prev, alSym("empty-list")) && alTruthy(xanListKindP(ak))) {
 				return alCons(true, alPut(bind, fty, ak))
 			} else if (alEq(prev, alSym("null")) &&
@@ -2032,7 +2034,9 @@ func xanVcCondEqBrs(brs any, tacc any, facc any) any {
 			)
 		} else if (((alEq(ka, alSym("bool")) || alEq(ka, alSym("null"))) &&
 				(alEq(kb, alSym("bool")) || alEq(kb, alSym("null")))) ||
-			(alEq(xanT12SymView(ka), alSym("sym")) && alEq(xanT12SymView(kb), alSym("sym")))) {
+			(alEq(xanT12SymView(ka), alSym("sym")) && alEq(xanT12SymView(kb), alSym("sym"))) ||
+			(alEq(xanT12SymView(xanStripUtd(ka)), alSym("sym")) && alEq(xanT12SymView(kb), alSym("sym"))) ||
+			(alEq(xanT12SymView(ka), alSym("sym")) && alEq(xanT12SymView(xanStripUtd(kb)), alSym("sym")))) {
 			return xanVcCondEqBrs(
 				alTail(brs),
 				alCons(xanStAddTeq(st0, a, v2), tacc),
@@ -3797,7 +3801,8 @@ func xanPatsAnyWildLikeP(ps any, vmap any) any {
 
 // Match an arm against scrutinee (sv, sk0) -> (cons t (vec matched-env-sts fallthrough-sts)) | (cons nil err); a utd
 // scrutinee matches on its stripped kind, binders stay utd, and catch-all or t/nil arms on it fail closed.
-func xanVcMatchPat(pat any, sv any, sk0 any, env any, st any, genv any, fromOr any, isTop any) any {
+// `trust-inv` tracks whether the scrutinee comes from a validated ADT value so variant field invariants may be assumed.
+func xanVcMatchPat(pat any, sv any, sk0 any, env any, st any, genv any, fromOr any, isTop any, trustInv any) any {
 	u := xanUtdP(sk0)
 	sk := xanStripUtd(sk0)
 	if (alTruthy(u) &&
@@ -3897,51 +3902,64 @@ func xanVcMatchPat(pat any, sv any, sk0 any, env any, st any, genv any, fromOr a
 	} else if (pairp(pat) && alTruthy(xanProperListP(pat)) && symbolp(alHead(pat))) {
 		hd := alHead(pat)
 		if alEq(hd, alSym("or")) {
-			return xanVcMatchOrAlts(alTail(pat), sv, sk0, env, []any{st}, genv, nil)
+			return xanVcMatchOrAlts(alTail(pat), sv, sk0, env, []any{st}, genv, trustInv, nil)
 		} else if alHas(xanGeVmap(genv), hd) {
-			vrec := alGet(xanGeVmap(genv), hd)
-			dname := alAt(vrec, 0)
-			fspecs := alAt(vrec, 2)
-			if (!(pairp(sk) && alEq(alHead(sk), alSym("data")) && alEq(alHead(alTail(sk)), dname))) {
-				return alCons(nil, alCat("ADT pattern '", alStr(hd), "' does not match scrutinee type ", alStr(sk)))
-			} else {
-				drec := alGet(xanGeDmap(genv), dname)
-				tpBind := xanBindTparams(alAt(drec, 0), alTail(alTail(sk)), map[any]any{})
-				fksR := xanVcFieldKinds(fspecs, xanGeSmap(genv), xanGeDmap(genv), tpBind, nil)
-				if (alHead(fksR) == nil) {
-					return xanErrCat("Could not resolve ADT field types for ", alStr(hd))
-				} else {
-					fks := alTail(fksR)
-					bc := xanVcFindBoundCtor(sv, st)
-					if (!(bc == nil)) {
-						if alEq(alHead(bc), hd) {
-							return xanVcMatchSubpats(alTail(pat), alTail(bc), fks, []any{alCons(env, st)}, nil, genv)
-						} else {
-							return alCons(true, []any{nil, []any{st}})
-						}
-					} else {
-						ar := xanVcAllocAdtFields(alTail(pat), fks, st, nil)
-						fids := alHead(ar)
-						s1 := alTail(ar)
-						cr := xanStApp(s1, alCat("ctor:", alStr(hd)), alCons(alSym("ctor"), hd), fids, sk)
-						cid := alHead(cr)
-						s2 := alTail(cr)
-						srSv := xanStSizeof(s2, sv)
-						s3 := xanVcAddAdtSizeofEq(alHead(srSv), fids, fks, alTail(srSv))
-						mSt := xanStAddTeq(s3, sv, cid)
-						fSt := xanStAddTne(s2, sv, cid)
-						return xanLetOk(
-							(mp(xanVcPruneStates([]any{mSt}, nil)))(fp(xanVcPruneStates([]any{fSt}, nil))),
-							xanVcMatchSubpats(alTail(pat), fids, fks, xanVcTagEnv(env, mp, nil), fp, genv),
-						)
-					}
-				}
-			}
+			return xanVcMatchAdtCtor(hd, alTail(pat), sv, sk, env, st, genv, trustInv)
 		} else {
 			return xanErrCat("Unsupported match pattern: ", alStr(hd))
 		}
 	} else {
 		return alCons(nil, "Unsupported match pattern")
+	}
+}
+
+// Match an ADT constructor pattern `(hd pats...)` against scrutinee `(sv, sk)`, assuming declared and instantiated
+// field invariants on non-wildcard binders whenever `trust-inv` holds and `sv` was not passed unvalidated.
+func xanVcMatchAdtCtor(hd any, pats any, sv any, sk any, env any, st any, genv any, trustInv any) any {
+	vrec := alGet(xanGeVmap(genv), hd)
+	dname := alAt(vrec, 0)
+	fspecs := alAt(vrec, 2)
+	if (!(pairp(sk) && alEq(alHead(sk), alSym("data")) && alEq(alHead(alTail(sk)), dname))) {
+		return alCons(nil, alCat("ADT pattern '", alStr(hd), "' does not match scrutinee type ", alStr(sk)))
+	} else {
+		drec := alGet(xanGeDmap(genv), dname)
+		tpBind := xanBindTparams(alAt(drec, 0), alTail(alTail(sk)), map[any]any{})
+		fksR := xanVcFieldKinds(fspecs, xanGeSmap(genv), xanGeDmap(genv), tpBind, nil)
+		if (alHead(fksR) == nil) {
+			return xanErrCat("Could not resolve ADT field types for ", alStr(hd))
+		} else {
+			fks := alTail(fksR)
+			bc := xanVcFindBoundCtor(sv, st)
+			effTrust := alAnd(trustInv, func() any { return (!(alTruthy(xanT12EvUtdArgP(sv, st)))) })
+			if (!(bc == nil)) {
+				if alEq(alHead(bc), hd) {
+					return xanLetOk(
+						(msts(func() any { if alTruthy(effTrust) { return xanT12MatchFieldInvs(pats, fspecs, tpBind, alTail(bc), fks, []any{st}, genv) }; return alCons(true, []any{st}) }()))(),
+						xanVcMatchSubpats(pats, alTail(bc), fks, xanVcTagEnv(env, msts, nil), nil, genv, effTrust),
+					)
+				} else {
+					return alCons(true, []any{nil, []any{st}})
+				}
+			} else {
+				ar := xanVcAllocAdtFields(pats, fks, st, nil)
+				fids := alHead(ar)
+				s1 := alTail(ar)
+				cr := xanStApp(s1, alCat("ctor:", alStr(hd)), alCons(alSym("ctor"), hd), fids, sk)
+				cid := alHead(cr)
+				s2 := alTail(cr)
+				srSv := xanStSizeof(s2, sv)
+				s3 := xanVcAddAdtSizeofEq(alHead(srSv), fids, fks, alTail(srSv))
+				mSt := xanStAddTeq(s3, sv, cid)
+				fSt := xanStAddTne(s2, sv, cid)
+				return xanLetOk(
+					(mp(xanVcPruneStates([]any{mSt}, nil)))(
+						fp(xanVcPruneStates([]any{fSt}, nil)),
+						msts(func() any { if alTruthy(effTrust) { return xanT12MatchFieldInvs(pats, fspecs, tpBind, fids, fks, mp, genv) }; return alCons(true, mp) }()),
+					),
+					xanVcMatchSubpats(pats, fids, fks, xanVcTagEnv(env, msts, nil), fp, genv, effTrust),
+				)
+			}
+		}
 	}
 }
 
@@ -4007,37 +4025,48 @@ func xanVcSumAdtSizes(fids any, fks any, st any, linAcc any) any {
 }
 
 // Match constructor sub-patterns left-to-right against unpacked field IDs, collecting matched and fallthrough states.
-func xanVcMatchSubpats(pats any, fids any, fks any, ests any, fsts any, genv any) any {
+func xanVcMatchSubpats(pats any, fids any, fks any, ests any, fsts any, genv any, trustInv any) any {
 	if ((pats == nil) || (ests == nil)) {
 		return alCons(true, []any{ests, fsts})
 	} else {
 		return xanLetOk(
-			(r(xanVcMatchSubpatOne(alHead(pats), alHead(fids), alHead(fks), ests, genv, nil, fsts)))(),
-			xanVcMatchSubpats(alTail(pats), alTail(fids), alTail(fks), alAt(r, 0), alAt(r, 1), genv),
+			(r(xanVcMatchSubpatOne(alHead(pats), alHead(fids), alHead(fks), ests, genv, trustInv, nil, fsts)))(),
+			xanVcMatchSubpats(
+				alTail(pats),
+				alTail(fids),
+				alTail(fks),
+				alAt(r, 0),
+				alAt(r, 1),
+				genv,
+				trustInv,
+			),
 		)
 	}
 }
 
 // Match one constructor field pattern, expanding nested ADT fields into disjoint variants when refutable.
 // The field value is bound as unvalidated (utd): `match` never checks payload types.
-func xanVcMatchSubpatOne(pat any, fid any, fk any, ests any, genv any, macc any, facc any) any {
+func xanVcMatchSubpatOne(pat any, fid any, fk any, ests any, genv any, trustInv any, macc any, facc any) any {
 	if (ests == nil) {
 		return alCons(true, []any{reverse(macc), facc})
 	} else {
 		es := alHead(ests)
 		env1 := alHead(es)
 		st1 := alTail(es)
+		childTrust := alAnd(trustInv, func() any { return (!(alTruthy(xanT12EvUtdArgP(fid, st1)))) })
+		st1_2 := func() any { if alTruthy(childTrust) { return xanStAddEvFact(st1, alSym("inv-ok"), []any{fid}) }; return st1 }()
 		needExp := (pairp(fk) &&
 			alEq(alHead(fk), alSym("data")) &&
 			(!(alTruthy(xanPatIrrefutableP(pat, xanGeVmap(genv))))))
 		return xanLetOk(
-			(er(func() any { if alTruthy(needExp) { return xanVcExpandAdtSts(fid, fk, []any{st1}, genv, nil) }; return alCons(true, []any{st1}) }()))(sr(xanVcMatchArmSts(pat, fid, xanUtdKind(fk), env1, er, genv, nil, nil, nil))),
+			(er(func() any { if alTruthy(needExp) { return xanVcExpandAdtSts(fid, fk, []any{st1_2}, genv, nil) }; return alCons(true, []any{st1_2}) }()))(sr(xanVcMatchArmSts(pat, fid, xanUtdKind(fk), env1, er, genv, nil, childTrust, nil, nil))),
 			xanVcMatchSubpatOne(
 				pat,
 				fid,
 				fk,
 				alTail(ests),
 				genv,
+				trustInv,
 				xanRevAppend(alAt(sr, 0), macc),
 				xanRevAppend(alAt(sr, 1), facc),
 			),
@@ -4046,24 +4075,33 @@ func xanVcMatchSubpatOne(pat any, fid any, fk any, ests any, genv any, macc any,
 }
 
 // Evaluate (or ...) pattern alternatives sequentially, threading unmatched states to subsequent alternatives.
-func xanVcMatchOrAlts(alts any, sv any, sk any, env any, remSts any, genv any, macc any) any {
+func xanVcMatchOrAlts(alts any, sv any, sk any, env any, remSts any, genv any, trustInv any, macc any) any {
 	if ((alts == nil) || (remSts == nil)) {
 		return alCons(true, []any{reverse(macc), remSts})
 	} else {
 		return xanLetOk(
-			(r(xanVcMatchOrStep(alHead(alts), sv, sk, env, remSts, genv, nil, nil)))(),
-			xanVcMatchOrAlts(alTail(alts), sv, sk, env, alAt(r, 1), genv, xanRevAppend(alAt(r, 0), macc)),
+			(r(xanVcMatchOrStep(alHead(alts), sv, sk, env, remSts, genv, trustInv, nil, nil)))(),
+			xanVcMatchOrAlts(
+				alTail(alts),
+				sv,
+				sk,
+				env,
+				alAt(r, 1),
+				genv,
+				trustInv,
+				xanRevAppend(alAt(r, 0), macc),
+			),
 		)
 	}
 }
 
 // Match one (or ...) alternative pattern across all remaining unmatched states.
-func xanVcMatchOrStep(pat any, sv any, sk any, env any, sts any, genv any, macc any, facc any) any {
+func xanVcMatchOrStep(pat any, sv any, sk any, env any, sts any, genv any, trustInv any, macc any, facc any) any {
 	if (sts == nil) {
 		return alCons(true, []any{reverse(macc), reverse(facc)})
 	} else {
 		return xanLetOk(
-			(r(xanVcMatchPat(pat, sv, sk, env, alHead(sts), genv, true, nil)))(),
+			(r(xanVcMatchPat(pat, sv, sk, env, alHead(sts), genv, true, nil, trustInv)))(),
 			xanVcMatchOrStep(
 				pat,
 				sv,
@@ -4071,6 +4109,7 @@ func xanVcMatchOrStep(pat any, sv any, sk any, env any, sts any, genv any, macc 
 				env,
 				alTail(sts),
 				genv,
+				trustInv,
 				xanRevAppend(alAt(r, 0), macc),
 				xanRevAppend(alAt(r, 1), facc),
 			),
@@ -4409,7 +4448,10 @@ func xanVcRetypeCtorBrs(brs any, expK any, genv any, acc any) any {
 						tpE := xanBindTparams(alAt(drec, 0), alTail(alTail(ek)), map[any]any{})
 						fkb := xanVcFieldKinds(fspecs, xanGeSmap(genv), xanGeDmap(genv), tpB, nil)
 						fke := xanVcFieldKinds(fspecs, xanGeSmap(genv), xanGeDmap(genv), tpE, nil)
-						if (alTruthy(alHead(fkb)) && alTruthy(alHead(fke)) && alEqual(alTail(fkb), alTail(fke))) {
+						if (alTruthy(alHead(fkb)) &&
+							alTruthy(alHead(fke)) &&
+							alEqual(alTail(fkb), alTail(fke)) &&
+							alEqual(xanT12FieldRefs(fspecs, tpB, nil), xanT12FieldRefs(fspecs, tpE, nil))) {
 							return []any{rid, func() any { if alTruthy(xanUtdP(rk)) { return xanUtdKind(ek) }; return ek }(), st}
 						} else {
 							return b
@@ -4440,7 +4482,7 @@ func xanVcEvalMatchClausesLoop(cls any, sv any, sk any, env any, sts any, covAdt
 			guard := alAt(sr, 3)
 			body := alAt(sr, 4)
 			return xanLetOk(
-				(mr(xanVcMatchArmSts(pat, sv, sk, env, sts, genv, true, nil, nil)))(),
+				(mr(xanVcMatchArmSts(pat, sv, sk, env, sts, genv, true, (!alTruthy(xanUtdP(sk))), nil, nil)))(),
 				func() any {
 					mEsts := alAt(mr, 0)
 					fSts := alAt(mr, 1)
@@ -4478,12 +4520,12 @@ func xanVcEvalMatchClausesLoop(cls any, sv any, sk any, env any, sts any, covAdt
 }
 
 // Match a single clause's top-level pattern against every currently surviving fallthrough state.
-func xanVcMatchArmSts(pat any, sv any, sk any, env any, sts any, genv any, isTop any, macc any, facc any) any {
+func xanVcMatchArmSts(pat any, sv any, sk any, env any, sts any, genv any, isTop any, trustInv any, macc any, facc any) any {
 	if (sts == nil) {
 		return alCons(true, []any{reverse(macc), reverse(facc)})
 	} else {
 		return xanLetOk(
-			(r(xanVcMatchPat(pat, sv, sk, env, alHead(sts), genv, nil, isTop)))(),
+			(r(xanVcMatchPat(pat, sv, sk, env, alHead(sts), genv, nil, isTop, trustInv)))(),
 			xanVcMatchArmSts(
 				pat,
 				sv,
@@ -4492,6 +4534,7 @@ func xanVcMatchArmSts(pat any, sv any, sk any, env any, sts any, genv any, isTop
 				alTail(sts),
 				genv,
 				isTop,
+				trustInv,
 				xanRevAppend(alAt(r, 0), macc),
 				xanRevAppend(alAt(r, 1), facc),
 			),

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 159 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -928,6 +928,35 @@ def xa_typ_eval_let(isstar, args, env, kstk, state):
             fr = ([2, v0, tail(bnds), lastb, env] if al_truthy(isstar) else [1, v0, tail(bnds), lastb, env, env])
             return xa_typ_eval(nth(1, b0), env, cons(fr, kstk), state)
 
+# Legacy-pass view of an ADT `match` field-read marker (see `xa-gtyp-mfld-spec`): the accessor call `(acc v)`
+# whose type the binder takes when `v` is statically the variant's monomorphic ADT and `acc` is unshadowed, else nil.
+def xa_typ_mfld_call(args, env):
+    spec = xa_gtyp_mfld_spec(args)
+    rhs = (None if (spec is None) else nth(1, args))
+    vs = (
+        nth(1, rhs)
+        if (pairp(rhs) and pairp(tail(rhs)) and symbolp(nth(1, rhs)) and (not (nth(1, rhs) is None)))
+        else None
+    )
+    vh = (None if (vs is None) else xa_avl_get(str(vs), env))
+    if ((not (vh is None)) and
+        al_equal(tail(vh), ("struct:" + nth(1, spec))) and
+        (xa_avl_get(str(head(spec)), env) is None)):
+        return [head(spec), vs]
+    else:
+        return None
+
+# Legacy type of a generic ADT `match` field binder from the marker's instantiated raw-type hint (see
+# `xa-mac-mfld-hint`), when the matched value is statically that ADT and the accessor is unshadowed; else nil.
+def xa_typ_mfld_hint(args, env, state):
+    spec = xa_gtyp_mfld_spec(args)
+    call = (xa_typ_mfld_call(args, env) if (pairp(spec) and pairp(tail(tail(spec)))) else None)
+    ty = (0 if (call is None) else xa_norm_type_in(nth(2, spec), nth(2, state), True, None, True))
+    if al_equal(ty, 0):
+        return None
+    else:
+        return ty
+
 # Core explicit-stack gradual type inferencer computing the static type of an expression under `env` and `state`.
 def xa_typ_eval(expr, env, kstk, state):
     if (expr is None):
@@ -966,7 +995,11 @@ def xa_typ_eval(expr, env, kstk, state):
                 else:
                     return xa_typ_eval(xa_typ_last_expr(args), env, kstk, state)
             elif al_equal(hn, "__xa_uniq"):
-                if (pairp(tail(args)) and pairp(tail(tail(args))) and al_truthy(xa_cc_copy_tag_p(nth(2, args)))):
+                if al_truthy(xa_typ_mfld_hint(args, env, state)):
+                    return xa_typ_cont(xa_typ_mfld_hint(args, env, state), kstk, state)
+                elif al_truthy(xa_typ_mfld_call(args, env)):
+                    return xa_typ_eval(xa_typ_mfld_call(args, env), env, kstk, state)
+                elif (pairp(tail(args)) and pairp(tail(tail(args))) and al_truthy(xa_cc_copy_tag_p(nth(2, args)))):
                     return xa_typ_eval(nth(1, nth(2, args)), env, kstk, state)
                 elif pairp(tail(args)):
                     d = (xa_typ_ann_num_name(nth(2, args), state) if pairp(tail(tail(args))) else None)
@@ -2013,7 +2046,12 @@ def xa_typ_chk_loop(stk, state):
                         elif al_equal(hn, "__xa_contract_fail"):
                             return xa_typ_chk_loop(xa_typ_chk_push_all0(args, env, rem), state)
                         elif al_equal(hn, "__xa_uniq"):
-                            if (pairp(tail(args)) and pairp(tail(tail(args))) and al_truthy(xa_cc_copy_tag_p(nth(2, args)))):
+                            if (not (xa_gtyp_mfld_spec(args) is None)):
+                                if al_truthy(xa_typ_chk_ret(expr, env, exp, state)):
+                                    return xa_typ_chk_loop(rem, state)
+                                else:
+                                    return None
+                            elif (pairp(tail(args)) and pairp(tail(tail(args))) and al_truthy(xa_cc_copy_tag_p(nth(2, args)))):
                                 return xa_typ_chk_loop(cons([nth(1, nth(2, args)), env, exp], rem), state)
                             elif pairp(tail(args)):
                                 return xa_typ_chk_loop(cons([nth(1, args), env, exp], rem), state)
