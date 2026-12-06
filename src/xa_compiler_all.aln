@@ -224139,8 +224139,8 @@ zE U2 ^ !zE0 #AA
 (def xa-uq-env-ldepth (env) (nth 1 env))
 ;; Extracts the enclosing `with-arena` nesting depth from slot 2 of a uniqueness environment.
 (def xa-uq-env-adepth (env) (nth 2 env))
-;; Extracts the closure-entry `uid` floor from slot 3 of a uniqueness environment to reject capturing outer
-;; `!T` variables.
+;; Extracts the closure-entry `uid` floor from slot 3 of a uniqueness environment: the first uid the innermost closure
+;; binds, so only an outer `!T` variable (uid below it) counts as captured.
 (def xa-uq-env-lamfloor (env) (nth 3 env))
 
 ;; Replaces slot 0 (`vars`) in a uniqueness environment while preserving loop/arena/lambda depths.
@@ -224353,7 +224353,9 @@ zE U2 ^ !zE0 #AA
                              "Uniqueness error: use after consume of "
                              "Uniqueness error: aliased/double use of unique variable ")
                            nm)))
-              ((<= vuid (xa-uq-env-lamfloor env))
+              ;; Only a uid below the floor was bound outside the closure: the floor is the first uid the closure binds
+              ;; (its first parameter, or with none the first unique binding of its body).
+              ((< vuid (xa-uq-env-lamfloor env))
                (error (cat "Uniqueness error: cannot capture unique variable in closure: " nm)))
               (borrow-p 'shared)
               (t (list 'uvar ubase vuid nm vbld vbad)))))))))
