@@ -12,6 +12,7 @@
   (import exp.crypto_sha3 :as sha3)
   (export mlkem-q montgomery-reduce barrett-reduce fqmul zeta compress-d decompress-d
           ntt-at invntt-at basemul-acc-at tomont-at reduce-at freeze-at add-at sub-at
+          tomont-add-freeze-at add-freeze-compress-at sub-freeze-compress-at
           compress-at decompress-at byte-encode byte-decode count-ge-q byte-decode-12-checked
           sample-ntt-at sample-cbd-at
           poly-zero poly-ntt poly-invntt poly-basemul poly-add poly-sub poly-tomont poly-reduce poly-freeze
@@ -86,51 +87,246 @@
   ;; 2. Number-theoretic transform (FIPS 203 Algorithms 9-12)
   ;; ---------------------------------------------------------------------------
 
-  ;; Cooley-Tukey butterflies (a, b) -> (a + z b, a - z b) for absolute indices j..end with partner j + len.
-  (def- ntt-bf ((v !i64-vec) (j i64) (end i64) (len i64) (z i64)) -> !i64-vec
+  ;; Fused forward pass 1 (layers 128 + 64, literal zetas -758, -359, -1517): 3 register args.
+  (def- ntt-pass1 ((v !i64-vec) (j i64) (end i64)) -> !i64-vec
     (if (fx>= j end)
       v
-      (let* ((a (i64-vec-ref v j))
-             (tt (mont-red (fx* z (i64-vec-ref v (fx+ j len)))))
-             ((v !i64-vec) (put v (fx+ j len) (fx- a tt)))
-             ((v !i64-vec) (put v j (fx+ a tt))))
-        (ntt-bf v (fx+ j 1) end len z))))
+      (let* ((j1 (fx+ j 64))
+             (j2 (fx+ j 128))
+             (j3 (fx+ j 192))
+             (a0 (i64-vec-ref v j))
+             (a1 (i64-vec-ref v j1))
+             (a2 (i64-vec-ref v j2))
+             (a3 (i64-vec-ref v j3))
+             (t0 (mont-red (fx* -758 a2)))
+             (t1 (mont-red (fx* -758 a3)))
+             (u0 (fx+ a0 t0))
+             (u2 (fx- a0 t0))
+             (u1 (fx+ a1 t1))
+             (u3 (fx- a1 t1))
+             (t2 (mont-red (fx* -359 u1)))
+             (t3 (mont-red (fx* -1517 u3)))
+             ((v !i64-vec) (put v j (fx+ u0 t2)))
+             ((v !i64-vec) (put v j1 (fx- u0 t2)))
+             ((v !i64-vec) (put v j2 (fx+ u2 t3)))
+             ((v !i64-vec) (put v j3 (fx- u2 t3))))
+        (ntt-pass1 v (fx+ j 1) end))))
 
-  ;; Run every butterfly block of one forward layer (block size 2 len) starting at zeta index k.
-  (def- ntt-blocks ((v !i64-vec) (o i64) (start i64) (len i64) (k i64)) -> !i64-vec
-    (if (fx>= start 256)
-      v
-      (ntt-blocks (ntt-bf v (fx+ o start) (fx+ o (fx+ start len)) len (zeta k)) o (fx+ start (fxshl len 1)) len
-                  (fx+ k 1))))
-
-  ;; Forward layers len = 128, 64, ..., 2; layer len uses zetas 128 / len .. 256 / len - 1.
-  (def- ntt-layers ((v !i64-vec) (o i64) (len i64)) -> !i64-vec
-    (if (fx< len 2)
-      v
-      (ntt-layers (ntt-blocks v o 0 len (fx/ 128 len)) o (fxshr len 1))))
-
-  ;; Gentleman-Sande butterflies (a, b) -> (a + b, z (b - a)) for absolute indices j..end.
-  (def- invntt-bf ((v !i64-vec) (j i64) (end i64) (len i64) (z i64)) -> !i64-vec
+  ;; Fused radix-4 Cooley-Tukey butterfly over stride 16 (layers 32 + 16): 6 register args, zero TLS spills.
+  (def- ntt-r4-16 ((v !i64-vec) (j i64) (end i64) (z1 i64) (z2 i64) (z3 i64)) -> !i64-vec
     (if (fx>= j end)
       v
-      (let* ((a (i64-vec-ref v j))
-             (b (i64-vec-ref v (fx+ j len)))
-             ((v !i64-vec) (put v j (barrett-red (fx+ a b))))
-             ((v !i64-vec) (put v (fx+ j len) (mont-red (fx* z (fx- b a))))))
-        (invntt-bf v (fx+ j 1) end len z))))
+      (let* ((j1 (fx+ j 16))
+             (j2 (fx+ j 32))
+             (j3 (fx+ j 48))
+             (a0 (i64-vec-ref v j))
+             (a1 (i64-vec-ref v j1))
+             (a2 (i64-vec-ref v j2))
+             (a3 (i64-vec-ref v j3))
+             (t0 (mont-red (fx* z1 a2)))
+             (t1 (mont-red (fx* z1 a3)))
+             (u0 (fx+ a0 t0))
+             (u2 (fx- a0 t0))
+             (u1 (fx+ a1 t1))
+             (u3 (fx- a1 t1))
+             (t2 (mont-red (fx* z2 u1)))
+             (t3 (mont-red (fx* z3 u3)))
+             ((v !i64-vec) (put v j (fx+ u0 t2)))
+             ((v !i64-vec) (put v j1 (fx- u0 t2)))
+             ((v !i64-vec) (put v j2 (fx+ u2 t3)))
+             ((v !i64-vec) (put v j3 (fx- u2 t3))))
+        (ntt-r4-16 v (fx+ j 1) end z1 z2 z3))))
 
-  ;; Run every block of one inverse layer, consuming zetas downward from k.
-  (def- invntt-blocks ((v !i64-vec) (o i64) (start i64) (len i64) (k i64)) -> !i64-vec
-    (if (fx>= start 256)
+  ;; Run the 4 radix-4 blocks of forward layers 32 + 16.
+  (def- ntt-pass2 ((v !i64-vec) (o i64) (b i64)) -> !i64-vec
+    (if (fx>= b 4)
       v
-      (invntt-blocks (invntt-bf v (fx+ o start) (fx+ o (fx+ start len)) len (zeta k)) o (fx+ start (fxshl len 1))
-                     len (fx- k 1))))
+      (let* ((s (fx+ o (fxshl b 6)))
+             (z1 (zeta (fx+ 4 b)))
+             (z2 (zeta (fx+ 8 (fxshl b 1))))
+             (z3 (zeta (fx+ 9 (fxshl b 1)))))
+        (ntt-pass2 (ntt-r4-16 v s (fx+ s 16) z1 z2 z3) o (fx+ b 1)))))
 
-  ;; Inverse layers len = 2, 4, ..., 128; layer len starts at zeta index 256 / len - 1.
-  (def- invntt-layers ((v !i64-vec) (o i64) (len i64)) -> !i64-vec
-    (if (fx> len 128)
+  ;; Inline radix-8 forward butterfly (layers 8, 4, 2 + Barrett reduction) at lane offset j with twiddles z1..z3d.
+  (defmacro ntt-r8-body (v j z1 z2a z2b z3a z3b z3c z3d)
+    `(let* ((jj# ,j)
+            (a0# (i64-vec-ref ,v jj#))
+            (a1# (i64-vec-ref ,v (fx+ jj# 2)))
+            (a2# (i64-vec-ref ,v (fx+ jj# 4)))
+            (a3# (i64-vec-ref ,v (fx+ jj# 6)))
+            (a4# (i64-vec-ref ,v (fx+ jj# 8)))
+            (a5# (i64-vec-ref ,v (fx+ jj# 10)))
+            (a6# (i64-vec-ref ,v (fx+ jj# 12)))
+            (a7# (i64-vec-ref ,v (fx+ jj# 14)))
+            (t0# (mont-red (fx* ,z1 a4#)))
+            (t1# (mont-red (fx* ,z1 a5#)))
+            (t2# (mont-red (fx* ,z1 a6#)))
+            (t3# (mont-red (fx* ,z1 a7#)))
+            (u0# (fx+ a0# t0#))
+            (u4# (fx- a0# t0#))
+            (u1# (fx+ a1# t1#))
+            (u5# (fx- a1# t1#))
+            (u2# (fx+ a2# t2#))
+            (u6# (fx- a2# t2#))
+            (u3# (fx+ a3# t3#))
+            (u7# (fx- a3# t3#))
+            (s0# (mont-red (fx* ,z2a u2#)))
+            (s1# (mont-red (fx* ,z2a u3#)))
+            (s2# (mont-red (fx* ,z2b u6#)))
+            (s3# (mont-red (fx* ,z2b u7#)))
+            (w0# (fx+ u0# s0#))
+            (w2# (fx- u0# s0#))
+            (w1# (fx+ u1# s1#))
+            (w3# (fx- u1# s1#))
+            (w4# (fx+ u4# s2#))
+            (w6# (fx- u4# s2#))
+            (w5# (fx+ u5# s3#))
+            (w7# (fx- u5# s3#))
+            (r0# (mont-red (fx* ,z3a w1#)))
+            (r1# (mont-red (fx* ,z3b w3#)))
+            (r2# (mont-red (fx* ,z3c w5#)))
+            (r3# (mont-red (fx* ,z3d w7#)))
+            ((,v !i64-vec) (put ,v jj# (barrett-red (fx+ w0# r0#))))
+            ((,v !i64-vec) (put ,v (fx+ jj# 2) (barrett-red (fx- w0# r0#))))
+            ((,v !i64-vec) (put ,v (fx+ jj# 4) (barrett-red (fx+ w2# r1#))))
+            ((,v !i64-vec) (put ,v (fx+ jj# 6) (barrett-red (fx- w2# r1#))))
+            ((,v !i64-vec) (put ,v (fx+ jj# 8) (barrett-red (fx+ w4# r2#))))
+            ((,v !i64-vec) (put ,v (fx+ jj# 10) (barrett-red (fx- w4# r2#))))
+            ((,v !i64-vec) (put ,v (fx+ jj# 12) (barrett-red (fx+ w6# r3#))))
+            ((,v !i64-vec) (put ,v (fx+ jj# 14) (barrett-red (fx- w6# r3#)))))
+       ,v))
+
+  ;; Run the 16 radix-8 blocks of forward layers 8 + 4 + 2 + Barrett reduction (3 register args, zero TLS spills).
+  (def- ntt-pass3 ((v !i64-vec) (o i64) (b i64)) -> !i64-vec
+    (if (fx>= b 16)
       v
-      (invntt-layers (invntt-blocks v o 0 len (fx- (fx/ 256 len) 1)) o (fxshl len 1))))
+      (let* ((s (fx+ o (fxshl b 4)))
+             (z1 (zeta (fx+ 16 b)))
+             (b2 (fxshl b 1))
+             (z2a (zeta (fx+ 32 b2)))
+             (z2b (zeta (fx+ 33 b2)))
+             (b4 (fxshl b 2))
+             (z3a (zeta (fx+ 64 b4)))
+             (z3b (zeta (fx+ 65 b4)))
+             (z3c (zeta (fx+ 66 b4)))
+             (z3d (zeta (fx+ 67 b4)))
+             ((v !i64-vec) (ntt-r8-body v s z1 z2a z2b z3a z3b z3c z3d))
+             ((v !i64-vec) (ntt-r8-body v (fx+ s 1) z1 z2a z2b z3a z3b z3c z3d)))
+        (ntt-pass3 v o (fx+ b 1)))))
+
+  ;; Forward NTT of the polynomial at v[o..o+256) in place, Barrett-reduced (coefficients in (-q, q)).
+  ;; 3 fused passes (128+64, 32+16, 8+4+2+reduce) instead of 8 separate passes.
+  (def ntt-at ((v !i64-vec) (o i64)) -> !i64-vec
+    (let* (((v !i64-vec) (ntt-pass1 v o (fx+ o 64)))
+           ((v !i64-vec) (ntt-pass2 v o 0)))
+      (ntt-pass3 v o 0)))
+
+  ;; Inline radix-8 Gentleman-Sande butterfly (layers 2, 4, 8) at lane offset j with twiddles z1..z3d.
+  (defmacro invntt-r8-body (v j z1 z2a z2b z3a z3b z3c z3d)
+    `(let* ((jj# ,j)
+            (a0# (i64-vec-ref ,v jj#))
+            (a1# (i64-vec-ref ,v (fx+ jj# 2)))
+            (a2# (i64-vec-ref ,v (fx+ jj# 4)))
+            (a3# (i64-vec-ref ,v (fx+ jj# 6)))
+            (a4# (i64-vec-ref ,v (fx+ jj# 8)))
+            (a5# (i64-vec-ref ,v (fx+ jj# 10)))
+            (a6# (i64-vec-ref ,v (fx+ jj# 12)))
+            (a7# (i64-vec-ref ,v (fx+ jj# 14)))
+            (u0# (fx+ a0# a1#))
+            (u1# (mont-red (fx* ,z3a (fx- a1# a0#))))
+            (u2# (fx+ a2# a3#))
+            (u3# (mont-red (fx* ,z3b (fx- a3# a2#))))
+            (u4# (fx+ a4# a5#))
+            (u5# (mont-red (fx* ,z3c (fx- a5# a4#))))
+            (u6# (fx+ a6# a7#))
+            (u7# (mont-red (fx* ,z3d (fx- a7# a6#))))
+            (w0# (fx+ u0# u2#))
+            (w2# (mont-red (fx* ,z2a (fx- u2# u0#))))
+            (w1# (fx+ u1# u3#))
+            (w3# (mont-red (fx* ,z2a (fx- u3# u1#))))
+            (w4# (fx+ u4# u6#))
+            (w6# (mont-red (fx* ,z2b (fx- u6# u4#))))
+            (w5# (fx+ u5# u7#))
+            (w7# (mont-red (fx* ,z2b (fx- u7# u5#))))
+            ((,v !i64-vec) (put ,v jj# (barrett-red (fx+ w0# w4#))))
+            ((,v !i64-vec) (put ,v (fx+ jj# 2) (barrett-red (fx+ w1# w5#))))
+            ((,v !i64-vec) (put ,v (fx+ jj# 4) (barrett-red (fx+ w2# w6#))))
+            ((,v !i64-vec) (put ,v (fx+ jj# 6) (barrett-red (fx+ w3# w7#))))
+            ((,v !i64-vec) (put ,v (fx+ jj# 8) (mont-red (fx* ,z1 (fx- w4# w0#)))))
+            ((,v !i64-vec) (put ,v (fx+ jj# 10) (mont-red (fx* ,z1 (fx- w5# w1#)))))
+            ((,v !i64-vec) (put ,v (fx+ jj# 12) (mont-red (fx* ,z1 (fx- w6# w2#)))))
+            ((,v !i64-vec) (put ,v (fx+ jj# 14) (mont-red (fx* ,z1 (fx- w7# w3#))))))
+       ,v))
+
+  ;; Run the 16 radix-8 blocks of inverse layers 2 + 4 + 8 (3 register args, zero TLS spills).
+  (def- invntt-pass1 ((v !i64-vec) (o i64) (b i64)) -> !i64-vec
+    (if (fx>= b 16)
+      v
+      (let* ((s (fx+ o (fxshl b 4)))
+             (z1 (zeta (fx- 31 b)))
+             (b2 (fxshl b 1))
+             (z2a (zeta (fx- 63 b2)))
+             (z2b (zeta (fx- 62 b2)))
+             (b4 (fxshl b 2))
+             (z3a (zeta (fx- 127 b4)))
+             (z3b (zeta (fx- 126 b4)))
+             (z3c (zeta (fx- 125 b4)))
+             (z3d (zeta (fx- 124 b4)))
+             ((v !i64-vec) (invntt-r8-body v s z1 z2a z2b z3a z3b z3c z3d))
+             ((v !i64-vec) (invntt-r8-body v (fx+ s 1) z1 z2a z2b z3a z3b z3c z3d)))
+        (invntt-pass1 v o (fx+ b 1)))))
+
+  ;; Fused radix-4 Gentleman-Sande butterfly (layers 16 + 32) over stride 16.
+  (def- invntt-r4 ((v !i64-vec) (j i64) (end i64) (z1 i64) (z2a i64) (z2b i64)) -> !i64-vec
+    (if (fx>= j end)
+      v
+      (let* ((j1 (fx+ j 16))
+             (j2 (fx+ j 32))
+             (j3 (fx+ j 48))
+             (a0 (i64-vec-ref v j))
+             (a1 (i64-vec-ref v j1))
+             (a2 (i64-vec-ref v j2))
+             (a3 (i64-vec-ref v j3))
+             (u0 (fx+ a0 a1))
+             (u1 (mont-red (fx* z2a (fx- a1 a0))))
+             (u2 (fx+ a2 a3))
+             (u3 (mont-red (fx* z2b (fx- a3 a2))))
+             ((v !i64-vec) (put v j (barrett-red (fx+ u0 u2))))
+             ((v !i64-vec) (put v j1 (barrett-red (fx+ u1 u3))))
+             ((v !i64-vec) (put v j2 (mont-red (fx* z1 (fx- u2 u0)))))
+             ((v !i64-vec) (put v j3 (mont-red (fx* z1 (fx- u3 u1))))))
+        (invntt-r4 v (fx+ j 1) end z1 z2a z2b))))
+
+  ;; Run the 4 radix-4 blocks of inverse layers 16 + 32.
+  (def- invntt-pass2 ((v !i64-vec) (o i64) (b i64)) -> !i64-vec
+    (if (fx>= b 4)
+      v
+      (let* ((s (fx+ o (fxshl b 6)))
+             (z1 (zeta (fx- 7 b)))
+             (z2a (zeta (fx- 15 (fxshl b 1))))
+             (z2b (zeta (fx- 14 (fxshl b 1)))))
+        (invntt-pass2 (invntt-r4 v s (fx+ s 16) z1 z2a z2b) o (fx+ b 1)))))
+
+  ;; Fused inverse layers 64 + 128 + Montgomery scale f = 1441 (1397 = mont-red(1441 * -758)).
+  (def- invntt-pass3 ((v !i64-vec) (j i64) (end i64)) -> !i64-vec
+    (if (fx>= j end)
+      v
+      (let* ((j1 (fx+ j 64))
+             (j2 (fx+ j 128))
+             (j3 (fx+ j 192))
+             (a0 (i64-vec-ref v j))
+             (a1 (i64-vec-ref v j1))
+             (a2 (i64-vec-ref v j2))
+             (a3 (i64-vec-ref v j3))
+             (u0 (fx+ a0 a1))
+             (u1 (mont-red (fx* -1517 (fx- a1 a0))))
+             (u2 (fx+ a2 a3))
+             (u3 (mont-red (fx* -359 (fx- a3 a2))))
+             ((v !i64-vec) (put v j (mont-red (fx* 1441 (fx+ u0 u2)))))
+             ((v !i64-vec) (put v j1 (mont-red (fx* 1441 (fx+ u1 u3)))))
+             ((v !i64-vec) (put v j2 (mont-red (fx* 1397 (fx- u2 u0)))))
+             ((v !i64-vec) (put v j3 (mont-red (fx* 1397 (fx- u3 u1))))))
+        (invntt-pass3 v (fx+ j 1) end))))
 
   ;; Multiply coefficients v[i..end) by the Montgomery constant c (each becomes c * x * 2^-16 mod q).
   (def- scale-mont ((v !i64-vec) (i i64) (end i64) (c i64)) -> !i64-vec
@@ -138,55 +334,194 @@
       v
       (scale-mont (put v i (mont-red (fx* c (i64-vec-ref v i)))) (fx+ i 1) end c)))
 
-  ;; Forward NTT of the polynomial at v[o..o+256) in place, Barrett-reduced (coefficients in (-q, q)).
-  (def ntt-at ((v !i64-vec) (o i64)) -> !i64-vec
-    (reduce-at (ntt-layers v o 128) o 256))
-
   ;; Inverse NTT of v[o..o+256) in place, including the 2^16 / 128 Montgomery factor f = 1441 that also cancels
-  ;; the 2^-16 left by basemul-acc-at (output in (-q, q)).
+  ;; the 2^-16 left by basemul-acc-at (output in (-q, q)). 3 fused passes instead of 8.
   (def invntt-at ((v !i64-vec) (o i64)) -> !i64-vec
-    (scale-mont (invntt-layers v o 2) o (fx+ o 256) 1441))
+    (let* (((v !i64-vec) (invntt-pass1 v o 0))
+           ((v !i64-vec) (invntt-pass2 v o 0)))
+      (invntt-pass3 v o (fx+ o 64))))
 
-  ;; Sum over j < k of the BaseCaseMultiply even coefficient a0 b0 + a1 b1 z, in Montgomery form.
-  (def- bm-even ((a i64-vec) (ai i64) (as i64) (b i64-vec) (bi i64) (j i64) (k i64) (z i64) (acc i64)) -> i64
-    (if (fx>= j k)
-      acc
-      (let* ((a0 (i64-vec-ref a ai))
-             (a1 (i64-vec-ref a (fx+ ai 1)))
-             (b0 (i64-vec-ref b bi))
-             (b1 (i64-vec-ref b (fx+ bi 1)))
-             (t1 (mont-red (fx* (mont-red (fx* a1 b1)) z))))
-        (bm-even a (fx+ ai as) as b (fx+ bi 256) (fx+ j 1) k z (fx+ acc (fx+ t1 (mont-red (fx* a0 b0))))))))
+  ;; Inline one k = 3 BaseCaseMultiply coefficient pair at offset i with stride as and twiddle z.
+  (defmacro bm-k3-one (dst o a ao as b i z)
+    `(let* ((ii# ,i)
+            (ia0# (fx+ ,ao ii#))
+            (ia1# (fx+ ia0# ,as))
+            (ia2# (fx+ ia1# ,as))
+            (a00# (i64-vec-ref ,a ia0#))
+            (a01# (i64-vec-ref ,a (fx+ ia0# 1)))
+            (b00# (i64-vec-ref ,b ii#))
+            (b01# (i64-vec-ref ,b (fx+ ii# 1)))
+            (a10# (i64-vec-ref ,a ia1#))
+            (a11# (i64-vec-ref ,a (fx+ ia1# 1)))
+            (b10# (i64-vec-ref ,b (fx+ ii# 256)))
+            (b11# (i64-vec-ref ,b (fx+ ii# 257)))
+            (a20# (i64-vec-ref ,a ia2#))
+            (a21# (i64-vec-ref ,a (fx+ ia2# 1)))
+            (b20# (i64-vec-ref ,b (fx+ ii# 512)))
+            (b21# (i64-vec-ref ,b (fx+ ii# 513)))
+            (s00# (fx+ (fx* a00# b00#) (fx+ (fx* a10# b10#) (fx* a20# b20#))))
+            (s11# (fx+ (fx* a01# b01#) (fx+ (fx* a11# b11#) (fx* a21# b21#))))
+            (s01# (fx+ (fx+ (fx* a00# b01#) (fx* a01# b00#))
+                       (fx+ (fx+ (fx* a10# b11#) (fx* a11# b10#)) (fx+ (fx* a20# b21#) (fx* a21# b20#)))))
+            (r0# (mont-red (fx+ s00# (fx* (mont-red s11#) ,z))))
+            (r1# (mont-red s01#))
+            ((,dst !i64-vec) (put ,dst (fx+ ,o ii#) r0#))
+            ((,dst !i64-vec) (put ,dst (fx+ (fx+ ,o ii#) 1) r1#)))
+       ,dst))
 
-  ;; Sum over j < k of the BaseCaseMultiply odd coefficient a0 b1 + a1 b0, in Montgomery form.
-  (def- bm-odd ((a i64-vec) (ai i64) (as i64) (b i64-vec) (bi i64) (j i64) (k i64) (acc i64)) -> i64
-    (if (fx>= j k)
-      acc
-      (let* ((a0 (i64-vec-ref a ai))
-             (a1 (i64-vec-ref a (fx+ ai 1)))
-             (b0 (i64-vec-ref b bi))
-             (b1 (i64-vec-ref b (fx+ bi 1))))
-        (bm-odd a (fx+ ai as) as b (fx+ bi 256) (fx+ j 1) k
-                (fx+ acc (fx+ (mont-red (fx* a0 b1)) (mont-red (fx* a1 b0))))))))
+  ;; Fast k = 3 BaseCaseMultiply for row walk (as = 256, bo = 0): 6 register args, 2 pairs per iter (64 iters).
+  (def- bm-k3-row ((dst !i64-vec) (o i64) (a i64-vec) (ao i64) (b i64-vec) (g i64)) -> !i64-vec
+    (if (fx>= g 64)
+      dst
+      (let* ((z (zeta (fx+ 64 g)))
+             (i (fxshl g 2))
+             ((dst !i64-vec) (bm-k3-one dst o a ao 256 b i z))
+             ((dst !i64-vec) (bm-k3-one dst o a ao 256 b (fx+ i 2) (fx- 0 z))))
+        (bm-k3-row dst o a ao b (fx+ g 1)))))
 
-  ;; Write coefficient pairs p..127 of the NTT-domain inner product sum_j a_j * b_j into dst[o..o+256).
-  (def- bm-pairs ((dst !i64-vec) (o i64) (a i64-vec) (ao i64) (as i64) (b i64-vec) (bo i64) (k i64) (p i64))
-                 -> !i64-vec
+  ;; Fast k = 3 BaseCaseMultiply for column walk (as = 768, bo = 0): 6 register args, 2 pairs per iter (64 iters).
+  (def- bm-k3-col ((dst !i64-vec) (o i64) (a i64-vec) (ao i64) (b i64-vec) (g i64)) -> !i64-vec
+    (if (fx>= g 64)
+      dst
+      (let* ((z (zeta (fx+ 64 g)))
+             (i (fxshl g 2))
+             ((dst !i64-vec) (bm-k3-one dst o a ao 768 b i z))
+             ((dst !i64-vec) (bm-k3-one dst o a ao 768 b (fx+ i 2) (fx- 0 z))))
+        (bm-k3-col dst o a ao b (fx+ g 1)))))
+
+  ;; General k = 3 BaseCaseMultiply fallback for non-standard stride or bo != 0.
+  (def- bm-pairs-k3 ((dst !i64-vec) (o i64) (a i64-vec) (ao i64) (as i64) (b i64-vec) (bo i64) (p i64))
+                    -> !i64-vec
     (if (fx>= p 128)
       dst
       (let* ((z0 (zeta (fx+ 64 (fxshr p 1))))
              (z (if (fx= (fxand p 1) 0) z0 (fx- 0 z0)))
              (i (fxshl p 1))
-             (r0 (bm-even a (fx+ ao i) as b (fx+ bo i) 0 k z 0))
-             (r1 (bm-odd a (fx+ ao i) as b (fx+ bo i) 0 k 0))
-             ((dst !i64-vec) (put dst (fx+ o i) (barrett-red r0)))
-             ((dst !i64-vec) (put dst (fx+ (fx+ o i) 1) (barrett-red r1))))
-        (bm-pairs dst o a ao as b bo k (fx+ p 1)))))
+             (ia0 (fx+ ao i))
+             (ia1 (fx+ ia0 as))
+             (ia2 (fx+ ia1 as))
+             (ib0 (fx+ bo i))
+             (ib1 (fx+ ib0 256))
+             (ib2 (fx+ ib0 512))
+             (a00 (i64-vec-ref a ia0))
+             (a01 (i64-vec-ref a (fx+ ia0 1)))
+             (b00 (i64-vec-ref b ib0))
+             (b01 (i64-vec-ref b (fx+ ib0 1)))
+             (a10 (i64-vec-ref a ia1))
+             (a11 (i64-vec-ref a (fx+ ia1 1)))
+             (b10 (i64-vec-ref b ib1))
+             (b11 (i64-vec-ref b (fx+ ib1 1)))
+             (a20 (i64-vec-ref a ia2))
+             (a21 (i64-vec-ref a (fx+ ia2 1)))
+             (b20 (i64-vec-ref b ib2))
+             (b21 (i64-vec-ref b (fx+ ib2 1)))
+             (s00 (fx+ (fx* a00 b00) (fx+ (fx* a10 b10) (fx* a20 b20))))
+             (s11 (fx+ (fx* a01 b01) (fx+ (fx* a11 b11) (fx* a21 b21))))
+             (s01 (fx+ (fx+ (fx* a00 b01) (fx* a01 b00))
+                       (fx+ (fx+ (fx* a10 b11) (fx* a11 b10)) (fx+ (fx* a20 b21) (fx* a21 b20)))))
+             (r0 (mont-red (fx+ s00 (fx* (mont-red s11) z))))
+             (r1 (mont-red s01))
+             ((dst !i64-vec) (put dst (fx+ o i) r0))
+             ((dst !i64-vec) (put dst (fx+ (fx+ o i) 1) r1)))
+        (bm-pairs-k3 dst o a ao as b bo (fx+ p 1)))))
+
+  ;; Specialized BaseCaseMultiply inner product for k = 4 (ML-KEM-1024): single load + deferred mont-red.
+  (def- bm-pairs-k4 ((dst !i64-vec) (o i64) (a i64-vec) (ao i64) (as i64) (b i64-vec) (bo i64) (p i64))
+                    -> !i64-vec
+    (if (fx>= p 128)
+      dst
+      (let* ((z0 (zeta (fx+ 64 (fxshr p 1))))
+             (z (if (fx= (fxand p 1) 0) z0 (fx- 0 z0)))
+             (i (fxshl p 1))
+             (ia0 (fx+ ao i))
+             (ia1 (fx+ ia0 as))
+             (ia2 (fx+ ia1 as))
+             (ia3 (fx+ ia2 as))
+             (ib0 (fx+ bo i))
+             (ib1 (fx+ ib0 256))
+             (ib2 (fx+ ib0 512))
+             (ib3 (fx+ ib0 768))
+             (a00 (i64-vec-ref a ia0))
+             (a01 (i64-vec-ref a (fx+ ia0 1)))
+             (b00 (i64-vec-ref b ib0))
+             (b01 (i64-vec-ref b (fx+ ib0 1)))
+             (a10 (i64-vec-ref a ia1))
+             (a11 (i64-vec-ref a (fx+ ia1 1)))
+             (b10 (i64-vec-ref b ib1))
+             (b11 (i64-vec-ref b (fx+ ib1 1)))
+             (a20 (i64-vec-ref a ia2))
+             (a21 (i64-vec-ref a (fx+ ia2 1)))
+             (b20 (i64-vec-ref b ib2))
+             (b21 (i64-vec-ref b (fx+ ib2 1)))
+             (a30 (i64-vec-ref a ia3))
+             (a31 (i64-vec-ref a (fx+ ia3 1)))
+             (b30 (i64-vec-ref b ib3))
+             (b31 (i64-vec-ref b (fx+ ib3 1)))
+             (s00 (fx+ (fx+ (fx* a00 b00) (fx* a10 b10)) (fx+ (fx* a20 b20) (fx* a30 b30))))
+             (s11 (fx+ (fx+ (fx* a01 b01) (fx* a11 b11)) (fx+ (fx* a21 b21) (fx* a31 b31))))
+             (s01 (fx+ (fx+ (fx+ (fx* a00 b01) (fx* a01 b00)) (fx+ (fx* a10 b11) (fx* a11 b10)))
+                       (fx+ (fx+ (fx* a20 b21) (fx* a21 b20)) (fx+ (fx* a30 b31) (fx* a31 b30)))))
+             (r0 (mont-red (fx+ s00 (fx* (mont-red s11) z))))
+             (r1 (mont-red s01))
+             ((dst !i64-vec) (put dst (fx+ o i) r0))
+             ((dst !i64-vec) (put dst (fx+ (fx+ o i) 1) r1)))
+        (bm-pairs-k4 dst o a ao as b bo (fx+ p 1)))))
+
+  ;; Specialized BaseCaseMultiply for k = 1 (poly-basemul): single load + deferred mont-red.
+  (def- bm-pairs-k1 ((dst !i64-vec) (o i64) (a i64-vec) (ao i64) (b i64-vec) (bo i64) (p i64)) -> !i64-vec
+    (if (fx>= p 128)
+      dst
+      (let* ((z0 (zeta (fx+ 64 (fxshr p 1))))
+             (z (if (fx= (fxand p 1) 0) z0 (fx- 0 z0)))
+             (i (fxshl p 1))
+             (a0 (i64-vec-ref a (fx+ ao i)))
+             (a1 (i64-vec-ref a (fx+ (fx+ ao i) 1)))
+             (b0 (i64-vec-ref b (fx+ bo i)))
+             (b1 (i64-vec-ref b (fx+ (fx+ bo i) 1)))
+             (r0 (mont-red (fx+ (fx* a0 b0) (fx* (mont-red (fx* a1 b1)) z))))
+             (r1 (mont-red (fx+ (fx* a0 b1) (fx* a1 b0))))
+             ((dst !i64-vec) (put dst (fx+ o i) r0))
+             ((dst !i64-vec) (put dst (fx+ (fx+ o i) 1) r1)))
+        (bm-pairs-k1 dst o a ao b bo (fx+ p 1)))))
+
+  ;; General fallback for k not in {1, 3, 4}: accumulate k terms into dst[o..o+256).
+  (def- bm-acc-term ((dst !i64-vec) (o i64) (a i64-vec) (ao i64) (b i64-vec) (bo i64) (p i64) (first bool))
+                    -> !i64-vec
+    (if (fx>= p 128)
+      dst
+      (let* ((z0 (zeta (fx+ 64 (fxshr p 1))))
+             (z (if (fx= (fxand p 1) 0) z0 (fx- 0 z0)))
+             (i (fxshl p 1))
+             (a0 (i64-vec-ref a (fx+ ao i)))
+             (a1 (i64-vec-ref a (fx+ (fx+ ao i) 1)))
+             (b0 (i64-vec-ref b (fx+ bo i)))
+             (b1 (i64-vec-ref b (fx+ (fx+ bo i) 1)))
+             (r0 (mont-red (fx+ (fx* a0 b0) (fx* (mont-red (fx* a1 b1)) z))))
+             (r1 (mont-red (fx+ (fx* a0 b1) (fx* a1 b0))))
+             (v0 (if first r0 (barrett-red (fx+ (i64-vec-ref dst (fx+ o i)) r0))))
+             (v1 (if first r1 (barrett-red (fx+ (i64-vec-ref dst (fx+ (fx+ o i) 1)) r1))))
+             ((dst !i64-vec) (put dst (fx+ o i) v0))
+             ((dst !i64-vec) (put dst (fx+ (fx+ o i) 1) v1)))
+        (bm-acc-term dst o a ao b bo (fx+ p 1) first))))
+
+  ;; General k loop for basemul-acc-at.
+  (def- bm-gen-loop ((dst !i64-vec) (o i64) (a i64-vec) (ao i64) (as i64) (b i64-vec) (bo i64) (j i64) (k i64))
+                    -> !i64-vec
+    (if (fx>= j k)
+      dst
+      (bm-gen-loop (bm-acc-term dst o a (fx+ ao (fx* j as)) b (fx+ bo (fx* j 256)) 0 (fx= j 0))
+                   o a ao as b bo (fx+ j 1) k)))
 
   ;; dst[o..o+256) = sum_{j<k} a[ao + j*as ..] o b[bo + 256j ..] (NTT-domain BaseCaseMultiply, times 2^-16).
   ;; A stride as = 256 walks a matrix row, as = 256k walks a column (the transpose used by encryption).
   (def basemul-acc-at ((dst !i64-vec) (o i64) (a i64-vec) (ao i64) (as i64) (b i64-vec) (bo i64) (k i64)) -> !i64-vec
-    (bm-pairs dst o a ao as b bo k 0))
+    (cond
+      ((and (fx= k 3) (fx= bo 0) (fx= as 256)) (bm-k3-row dst o a ao b 0))
+      ((and (fx= k 3) (fx= bo 0) (fx= as 768)) (bm-k3-col dst o a ao b 0))
+      ((fx= k 3) (bm-pairs-k3 dst o a ao as b bo 0))
+      ((fx= k 4) (bm-pairs-k4 dst o a ao as b bo 0))
+      ((fx= k 1) (bm-pairs-k1 dst o a ao b bo 0))
+      (t (bm-gen-loop dst o a ao as b bo 0 k))))
 
   ;; Convert v[o..o+n) to Montgomery form (multiply by 2^16 via fqmul with 2^32 mod q = 1353).
   (def tomont-at ((v !i64-vec) (o i64) (n i64)) -> !i64-vec
@@ -224,21 +559,110 @@
       dst
       (sub-at (put dst o (fx- (i64-vec-ref dst o) (i64-vec-ref src so))) (fx+ o 1) src (fx+ so 1) (fx- n 1))))
 
+  ;; Fused tomont + add + freeze in one pass over dst[o..o+n) (used by K-PKE.KeyGen).
+  (def tomont-add-freeze-at ((dst !i64-vec) (o i64) (src i64-vec) (so i64) (n i64)) -> !i64-vec
+    (if (fx<= n 0)
+      dst
+      (let ((x (fx+ (mont-red (fx* 1353 (i64-vec-ref dst o))) (i64-vec-ref src so))))
+        (tomont-add-freeze-at (put dst o (cadd-q (barrett-red x))) (fx+ o 1) src (fx+ so 1) (fx- n 1)))))
+
+  ;; Inner loop of add-freeze-compress-at with precomputed mask = (1 << d) - 1 (6 register args).
+  (def- afc-loop ((dst !i64-vec) (o i64) (end i64) (src i64-vec) (so i64) (d i64) (mask i64)) -> !i64-vec
+    (if (fx>= o end)
+      dst
+      (let* ((x (cadd-q (barrett-red (fx+ (i64-vec-ref dst o) (i64-vec-ref src so)))))
+             (c (fxand (fxshr (fx* (fx+ (fxshl x d) 1664) 330282857) 40) mask)))
+        (afc-loop (put dst o c) (fx+ o 1) end src (fx+ so 1) d mask))))
+
+  ;; Fused add + freeze + compress_d in one pass over dst[o..o+n) (used by K-PKE.Encrypt).
+  (def add-freeze-compress-at ((dst !i64-vec) (o i64) (src i64-vec) (so i64) (n i64) (d i64)) -> !i64-vec
+    (afc-loop dst o (fx+ o n) src so d (fx- (fxshl 1 d) 1)))
+
+  ;; Fused sub + freeze + compress_1 in one pass over dst[o..o+n) (used by K-PKE.Decrypt).
+  (def sub-freeze-compress-at ((dst !i64-vec) (o i64) (src i64-vec) (so i64) (n i64) (d i64)) -> !i64-vec
+    (let ((mask (fx- (fxshl 1 d) 1)))
+      (if (fx<= n 0)
+        dst
+        (let* ((x (cadd-q (barrett-red (fx- (i64-vec-ref dst o) (i64-vec-ref src so)))))
+               (c (fxand (fxshr (fx* (fx+ (fxshl x d) 1664) 330282857) 40) mask)))
+          (sub-freeze-compress-at (put dst o c) (fx+ o 1) src (fx+ so 1) (fx- n 1) d)))))
+
+  ;; Inner loop of compress-at with precomputed mask = (1 << d) - 1 (5 register args).
+  (def- compress-loop ((v !i64-vec) (o i64) (end i64) (d i64) (mask i64)) -> !i64-vec
+    (if (fx>= o end)
+      v
+      (let ((c (fxand (fxshr (fx* (fx+ (fxshl (i64-vec-ref v o) d) 1664) 330282857) 40) mask)))
+        (compress-loop (put v o c) (fx+ o 1) end d mask))))
+
   ;; Compress_d every canonical coefficient of v[o..o+n) in place.
   (def compress-at ((v !i64-vec) (o i64) (n i64) (d i64)) -> !i64-vec
-    (if (fx<= n 0)
+    (compress-loop v o (fx+ o n) d (fx- (fxshl 1 d) 1)))
+
+  ;; Inner loop of decompress-at with precomputed half = 1 << (d - 1) (5 register args).
+  (def- decompress-loop ((v !i64-vec) (o i64) (end i64) (d i64) (half i64)) -> !i64-vec
+    (if (fx>= o end)
       v
-      (compress-at (put v o (compress-d (i64-vec-ref v o) d)) (fx+ o 1) (fx- n 1) d)))
+      (decompress-loop (put v o (fxshr (fx+ (fx* (i64-vec-ref v o) 3329) half) d)) (fx+ o 1) end d half)))
 
   ;; Decompress_d every coefficient of v[o..o+n) in place.
   (def decompress-at ((v !i64-vec) (o i64) (n i64) (d i64)) -> !i64-vec
-    (if (fx<= n 0)
-      v
-      (decompress-at (put v o (decompress-d (i64-vec-ref v o) d)) (fx+ o 1) (fx- n 1) d)))
+    (decompress-loop v o (fx+ o n) d (fxshl 1 (fx- d 1))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. ByteEncode_d / ByteDecode_d (FIPS 203 Algorithms 5 and 6)
   ;; ---------------------------------------------------------------------------
+
+  ;; Fast ByteEncode_12: pack 4 coefficients per iteration into 6 bytes (u32 + u16).
+  (def- enc-d12 ((v i64-vec) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end)
+      sb
+      (let* ((c0 (fxand (cadd-q (i64-vec-ref v i)) 4095))
+             (c1 (fxand (cadd-q (i64-vec-ref v (fx+ i 1))) 4095))
+             (c2 (fxand (cadd-q (i64-vec-ref v (fx+ i 2))) 4095))
+             (c3 (fxand (cadd-q (i64-vec-ref v (fx+ i 3))) 4095))
+             (w0 (fxor c0 (fxor (fxshl c1 12) (fxshl (fxand c2 255) 24))))
+             (w1 (fxor (fxshr c2 8) (fxshl c3 4)))
+             ((sb !strbuf) (strbuf-push-u32! sb w0))
+             ((sb !strbuf) (strbuf-push-u16! sb w1)))
+        (enc-d12 v (fx+ i 4) end sb))))
+
+  ;; Fast ByteEncode_10: pack 4 coefficients per iteration into 5 bytes (u32 + byte).
+  (def- enc-d10 ((v i64-vec) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end)
+      sb
+      (let* ((c0 (fxand (cadd-q (i64-vec-ref v i)) 1023))
+             (c1 (fxand (cadd-q (i64-vec-ref v (fx+ i 1))) 1023))
+             (c2 (fxand (cadd-q (i64-vec-ref v (fx+ i 2))) 1023))
+             (c3 (fxand (cadd-q (i64-vec-ref v (fx+ i 3))) 1023))
+             (w0 (fxor c0 (fxor (fxshl c1 10) (fxor (fxshl c2 20) (fxshl (fxand c3 3) 30)))))
+             ((sb !strbuf) (strbuf-push-u32! sb w0))
+             ((sb !strbuf) (strbuf-push-byte! sb (fxshr c3 2))))
+        (enc-d10 v (fx+ i 4) end sb))))
+
+  ;; Fast ByteEncode_4: pack 8 coefficients per iteration into 4 bytes (u32).
+  (def- enc-d4 ((v i64-vec) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end)
+      sb
+      (let* ((b0 (fxor (fxand (cadd-q (i64-vec-ref v i)) 15) (fxshl (fxand (cadd-q (i64-vec-ref v (fx+ i 1))) 15) 4)))
+             (b1 (fxor (fxand (cadd-q (i64-vec-ref v (fx+ i 2))) 15) (fxshl (fxand (cadd-q (i64-vec-ref v (fx+ i 3))) 15) 4)))
+             (b2 (fxor (fxand (cadd-q (i64-vec-ref v (fx+ i 4))) 15) (fxshl (fxand (cadd-q (i64-vec-ref v (fx+ i 5))) 15) 4)))
+             (b3 (fxor (fxand (cadd-q (i64-vec-ref v (fx+ i 6))) 15) (fxshl (fxand (cadd-q (i64-vec-ref v (fx+ i 7))) 15) 4)))
+             (w (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
+        (enc-d4 v (fx+ i 8) end (strbuf-push-u32! sb w)))))
+
+  ;; Fast ByteEncode_1: pack 8 1-bit coefficients per iteration into 1 byte.
+  (def- enc-d1 ((v i64-vec) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end)
+      sb
+      (let ((b (fxor (fxand (i64-vec-ref v i) 1)
+                     (fxor (fxshl (fxand (i64-vec-ref v (fx+ i 1)) 1) 1)
+                           (fxor (fxshl (fxand (i64-vec-ref v (fx+ i 2)) 1) 2)
+                                 (fxor (fxshl (fxand (i64-vec-ref v (fx+ i 3)) 1) 3)
+                                       (fxor (fxshl (fxand (i64-vec-ref v (fx+ i 4)) 1) 4)
+                                             (fxor (fxshl (fxand (i64-vec-ref v (fx+ i 5)) 1) 5)
+                                                   (fxor (fxshl (fxand (i64-vec-ref v (fx+ i 6)) 1) 6)
+                                                         (fxshl (fxand (i64-vec-ref v (fx+ i 7)) 1) 7))))))))))
+        (enc-d1 v (fx+ i 8) end (strbuf-push-byte! sb b)))))
 
   ;; Pack coefficients v[i..end) (d bits each, little-endian bit order) through the bit accumulator (acc, nb).
   (def- enc-loop ((v i64-vec) (i i64) (end i64) (d i64) (mask i64) (acc i64) (nb i64) (sb !strbuf)) -> !strbuf
@@ -249,7 +673,68 @@
 
   ;; ByteEncode_d of the n coefficients v[o..o+n) (n a multiple of 8): 32 d bytes per polynomial.
   (def byte-encode ((v i64-vec) (o i64) (n i64) (d i64)) -> str
-    (strbuf-to-str (enc-loop v o (fx+ o n) d (fx- (fxshl 1 d) 1) 0 0 (strbuf-new (fxshr (fx* n d) 3)))))
+    (let (((sb !strbuf) (strbuf-new (fxshr (fx* n d) 3)))
+          (end (fx+ o n)))
+      (strbuf-to-str (cond
+                       ((fx= d 12) (enc-d12 v o end sb))
+                       ((fx= d 10) (enc-d10 v o end sb))
+                       ((fx= d 4) (enc-d4 v o end sb))
+                       ((fx= d 1) (enc-d1 v o end sb))
+                       (t (enc-loop v o end d (fx- (fxshl 1 d) 1) 0 0 sb))))))
+
+  ;; Fast ByteDecode_12: unpack 4 coefficients per 6 bytes (u32 + u16).
+  (def- dec-d12 ((s str) (pos i64) (dst !i64-vec) (o i64) (end i64)) -> !i64-vec
+    (if (fx>= o end)
+      dst
+      (let* ((w0 (bytes-u32-at s pos))
+             (w1 (bytes-u16-at s (fx+ pos 4)))
+             ((dst !i64-vec) (put dst o (fxand w0 4095)))
+             ((dst !i64-vec) (put dst (fx+ o 1) (fxand (fxshr w0 12) 4095)))
+             ((dst !i64-vec) (put dst (fx+ o 2) (fxor (fxshr w0 24) (fxshl (fxand w1 15) 8))))
+             ((dst !i64-vec) (put dst (fx+ o 3) (fxshr w1 4))))
+        (dec-d12 s (fx+ pos 6) dst (fx+ o 4) end))))
+
+  ;; Fast ByteDecode_10: unpack 4 coefficients per 5 bytes (u32 + byte).
+  (def- dec-d10 ((s str) (pos i64) (dst !i64-vec) (o i64) (end i64)) -> !i64-vec
+    (if (fx>= o end)
+      dst
+      (let* ((w0 (bytes-u32-at s pos))
+             (b4 (byte s (fx+ pos 4)))
+             ((dst !i64-vec) (put dst o (fxand w0 1023)))
+             ((dst !i64-vec) (put dst (fx+ o 1) (fxand (fxshr w0 10) 1023)))
+             ((dst !i64-vec) (put dst (fx+ o 2) (fxand (fxshr w0 20) 1023)))
+             ((dst !i64-vec) (put dst (fx+ o 3) (fxor (fxshr w0 30) (fxshl b4 2)))))
+        (dec-d10 s (fx+ pos 5) dst (fx+ o 4) end))))
+
+  ;; Fast ByteDecode_4: unpack 8 coefficients per 4 bytes (u32).
+  (def- dec-d4 ((s str) (pos i64) (dst !i64-vec) (o i64) (end i64)) -> !i64-vec
+    (if (fx>= o end)
+      dst
+      (let* ((w (bytes-u32-at s pos))
+             ((dst !i64-vec) (put dst o (fxand w 15)))
+             ((dst !i64-vec) (put dst (fx+ o 1) (fxand (fxshr w 4) 15)))
+             ((dst !i64-vec) (put dst (fx+ o 2) (fxand (fxshr w 8) 15)))
+             ((dst !i64-vec) (put dst (fx+ o 3) (fxand (fxshr w 12) 15)))
+             ((dst !i64-vec) (put dst (fx+ o 4) (fxand (fxshr w 16) 15)))
+             ((dst !i64-vec) (put dst (fx+ o 5) (fxand (fxshr w 20) 15)))
+             ((dst !i64-vec) (put dst (fx+ o 6) (fxand (fxshr w 24) 15)))
+             ((dst !i64-vec) (put dst (fx+ o 7) (fxshr w 28))))
+        (dec-d4 s (fx+ pos 4) dst (fx+ o 8) end))))
+
+  ;; Fast ByteDecode_1: unpack 8 1-bit coefficients per byte.
+  (def- dec-d1 ((s str) (pos i64) (dst !i64-vec) (o i64) (end i64)) -> !i64-vec
+    (if (fx>= o end)
+      dst
+      (let* ((b (byte s pos))
+             ((dst !i64-vec) (put dst o (fxand b 1)))
+             ((dst !i64-vec) (put dst (fx+ o 1) (fxand (fxshr b 1) 1)))
+             ((dst !i64-vec) (put dst (fx+ o 2) (fxand (fxshr b 2) 1)))
+             ((dst !i64-vec) (put dst (fx+ o 3) (fxand (fxshr b 3) 1)))
+             ((dst !i64-vec) (put dst (fx+ o 4) (fxand (fxshr b 4) 1)))
+             ((dst !i64-vec) (put dst (fx+ o 5) (fxand (fxshr b 5) 1)))
+             ((dst !i64-vec) (put dst (fx+ o 6) (fxand (fxshr b 6) 1)))
+             ((dst !i64-vec) (put dst (fx+ o 7) (fxshr b 7))))
+        (dec-d1 s (fx+ pos 1) dst (fx+ o 8) end))))
 
   ;; Unpack n d-bit coefficients from s at byte position pos into dst[o..), refilling the accumulator bytewise.
   (def- dec-loop ((s str) (pos i64) (dst !i64-vec) (o i64) (n i64) (d i64) (mask i64) (acc i64) (nb i64))
@@ -262,7 +747,13 @@
   ;; ByteDecode_d of n coefficients from s[off..) into dst[o..o+n); for d = 12 the raw 12-bit values are kept,
   ;; which every later operation treats modulo q exactly as FIPS 203 does (callers check ek with count-ge-q).
   (def byte-decode ((s str) (off i64) (n i64) (d i64) (dst !i64-vec) (o i64)) -> !i64-vec
-    (dec-loop s off dst o n d (fx- (fxshl 1 d) 1) 0 0))
+    (let ((end (fx+ o n)))
+      (cond
+        ((fx= d 12) (dec-d12 s off dst o end))
+        ((fx= d 10) (dec-d10 s off dst o end))
+        ((fx= d 4) (dec-d4 s off dst o end))
+        ((fx= d 1) (dec-d1 s off dst o end))
+        (t (dec-loop s off dst o n d (fx- (fxshl 1 d) 1) 0 0)))))
 
   ;; Count coefficients of v[i..end) that are >= q without a data-dependent branch (sign bit of q - 1 - x).
   (def- ge-q-loop ((v i64-vec) (i i64) (end i64) (acc i64)) -> i64
@@ -287,55 +778,81 @@
   ;; 4. Sampling (FIPS 203 Algorithms 7 and 8)
   ;; ---------------------------------------------------------------------------
 
-  ;; Rejection-sample 12-bit candidates from buf[pos..) into dst[o + cnt ..), squeezing one more SHAKE128 block
-  ;; whenever the buffer runs out. The stream depends only on the public seed, so branching here is safe.
-  (def- sample-loop ((dst !i64-vec) (o i64) (x sha3/Xof) (buf str) (pos i64) (cnt i64)) -> !i64-vec
-    (cond
-      ((fx>= cnt 256) dst)
-      ((fx> (fx+ pos 3) (len buf))
-       (let ((x2 (sha3/shake128-squeeze-blocks x 1)))
-         (sample-loop dst o x2 (sha3/xof-out x2) 0 cnt)))
-      (t
-       (let* ((b0 (byte buf pos))
-              (b1 (byte buf (fx+ pos 1)))
-              (b2 (byte buf (fx+ pos 2)))
-              (d1 (fxor b0 (fxshl (fxand b1 15) 8)))
-              (d2 (fxor (fxshr b1 4) (fxshl b2 4)))
-              ((dst !i64-vec) (if (fx< d1 3329) (put dst (fx+ o cnt) d1) dst))
-              (c1 (if (fx< d1 3329) (fx+ cnt 1) cnt))
-              ((dst !i64-vec) (if (and (fx< d2 3329) (fx< c1 256)) (put dst (fx+ o c1) d2) dst))
-              (c2 (if (and (fx< d2 3329) (fx< c1 256)) (fx+ c1 1) c1)))
-         (sample-loop dst o x buf (fx+ pos 3) c2)))))
+  ;; Rejection-sample 12-bit candidates from buf[pos..) into dst[idx..end) with 6 register args (zero TLS spills).
+  ;; Fast path reads 6 bytes (4 candidates) at once and stores branch-free (unconditional put + sign-bit advance)
+  ;; whenever >= 4 output slots remain, eliminating ~530 branch mispredictions per ML-KEM-768 matrix.
+  (def- sample-loop ((dst !i64-vec) (idx i64) (end i64) (x sha3/Xof) (buf str) (pos i64)) -> !i64-vec
+    (let ((blen (len buf)))
+      (cond
+        ((fx>= idx end) dst)
+        ((and (fx<= (fx+ pos 6) blen) (fx<= (fx+ idx 4) end))
+         (let* ((w0 (bytes-u32-at buf pos))
+                (w1 (bytes-u16-at buf (fx+ pos 4)))
+                (d0 (fxand w0 4095))
+                (d1 (fxand (fxshr w0 12) 4095))
+                (d2 (fxor (fxshr w0 24) (fxshl (fxand w1 15) 8)))
+                (d3 (fxshr w1 4))
+                ((dst !i64-vec) (put dst idx d0))
+                (i1 (fx+ idx (fxand (fxshr (fx- d0 3329) 60) 1)))
+                ((dst !i64-vec) (put dst i1 d1))
+                (i2 (fx+ i1 (fxand (fxshr (fx- d1 3329) 60) 1)))
+                ((dst !i64-vec) (put dst i2 d2))
+                (i3 (fx+ i2 (fxand (fxshr (fx- d2 3329) 60) 1)))
+                ((dst !i64-vec) (put dst i3 d3))
+                (i4 (fx+ i3 (fxand (fxshr (fx- d3 3329) 60) 1))))
+           (sample-loop dst i4 end x buf (fx+ pos 6))))
+        ((fx> (fx+ pos 3) blen)
+         (let ((x2 (sha3/shake128-squeeze-blocks x 1)))
+           (sample-loop dst idx end x2 (sha3/xof-out x2) 0)))
+        (t
+         (let* ((w (fxor (bytes-u16-at buf pos) (fxshl (byte buf (fx+ pos 2)) 16)))
+                (d1 (fxand w 4095))
+                (d2 (fxshr w 12))
+                ((dst !i64-vec) (if (fx< d1 3329) (put dst idx d1) dst))
+                (i1 (if (fx< d1 3329) (fx+ idx 1) idx))
+                ((dst !i64-vec) (if (and (fx< d2 3329) (fx< i1 end)) (put dst i1 d2) dst))
+                (i2 (if (and (fx< d2 3329) (fx< i1 end)) (fx+ i1 1) i1)))
+           (sample-loop dst i2 end x buf (fx+ pos 3)))))))
 
   ;; SampleNTT: fill dst[o..o+256) with uniform NTT-domain coefficients from SHAKE128(seed), seed = rho || j || i.
   (def sample-ntt-at ((dst !i64-vec) (o i64) (seed str)) -> !i64-vec
-    (let ((x (sha3/shake128-squeeze-blocks (sha3/shake128-absorb seed) 3)))
-      (sample-loop dst o x (sha3/xof-out x) 0 0)))
+    (let ((x (sha3/shake128-absorb-squeeze seed 3)))
+      (sample-loop dst o (fx+ o 256) x (sha3/xof-out x) 0)))
 
-  ;; Centered binomial coefficient i (eta = 2): two 2-bit popcounts from the 4-bit group at bit 4i of buf.
-  (def- cbd2-coeff ((buf str) (i i64)) -> i64
-    (let* ((w (bytes-u32-at buf (fxshl (fxshr i 3) 2)))
-           (d (fx+ (fxand w 1431655765) (fxand (fxshr w 1) 1431655765)))
-           (s (fxshl (fxand i 7) 2)))
-      (fx- (fxand (fxshr d s) 3) (fxand (fxshr d (fx+ s 2)) 3))))
-
-  ;; Centered binomial coefficient i (eta = 3): two 3-bit popcounts from the 6-bit group at bit 6i of buf.
-  (def- cbd3-coeff ((buf str) (i i64)) -> i64
-    (let* ((p (fx* (fxshr i 2) 3))
-           (w (fxor (bytes-u16-at buf p) (fxshl (byte buf (fx+ p 2)) 16)))
-           (d (fx+ (fxand w 2396745) (fx+ (fxand (fxshr w 1) 2396745) (fxand (fxshr w 2) 2396745))))
-           (s (fx* (fxand i 3) 6)))
-      (fx- (fxand (fxshr d s) 7) (fxand (fxshr d (fx+ s 3)) 7))))
-
-  ;; Write CBD coefficients i..255 into dst[o..).
-  (def- cbd-loop ((dst !i64-vec) (o i64) (buf str) (eta i64) (i i64)) -> !i64-vec
-    (if (fx>= i 256)
+  ;; SamplePolyCBD_2: decode 8 coefficients per 32-bit word (32 iterations instead of 256).
+  (def- cbd2-loop ((dst !i64-vec) (o i64) (buf str) (w-idx i64)) -> !i64-vec
+    (if (fx>= w-idx 32)
       dst
-      (cbd-loop (put dst (fx+ o i) (if (fx= eta 2) (cbd2-coeff buf i) (cbd3-coeff buf i))) o buf eta (fx+ i 1))))
+      (let* ((w (bytes-u32-at buf (fxshl w-idx 2)))
+             (d (fx+ (fxand w 1431655765) (fxand (fxshr w 1) 1431655765)))
+             (p (fx+ o (fxshl w-idx 3)))
+             ((dst !i64-vec) (put dst p (fx- (fxand d 3) (fxand (fxshr d 2) 3))))
+             ((dst !i64-vec) (put dst (fx+ p 1) (fx- (fxand (fxshr d 4) 3) (fxand (fxshr d 6) 3))))
+             ((dst !i64-vec) (put dst (fx+ p 2) (fx- (fxand (fxshr d 8) 3) (fxand (fxshr d 10) 3))))
+             ((dst !i64-vec) (put dst (fx+ p 3) (fx- (fxand (fxshr d 12) 3) (fxand (fxshr d 14) 3))))
+             ((dst !i64-vec) (put dst (fx+ p 4) (fx- (fxand (fxshr d 16) 3) (fxand (fxshr d 18) 3))))
+             ((dst !i64-vec) (put dst (fx+ p 5) (fx- (fxand (fxshr d 20) 3) (fxand (fxshr d 22) 3))))
+             ((dst !i64-vec) (put dst (fx+ p 6) (fx- (fxand (fxshr d 24) 3) (fxand (fxshr d 26) 3))))
+             ((dst !i64-vec) (put dst (fx+ p 7) (fx- (fxand (fxshr d 28) 3) (fxand (fxshr d 30) 3)))))
+        (cbd2-loop dst o buf (fx+ w-idx 1)))))
+
+  ;; SamplePolyCBD_3: decode 4 coefficients per 3-byte chunk (64 iterations instead of 256).
+  (def- cbd3-loop ((dst !i64-vec) (o i64) (buf str) (g i64)) -> !i64-vec
+    (if (fx>= g 64)
+      dst
+      (let* ((bp (fx* g 3))
+             (w (fxor (bytes-u16-at buf bp) (fxshl (byte buf (fx+ bp 2)) 16)))
+             (d (fx+ (fxand w 2396745) (fx+ (fxand (fxshr w 1) 2396745) (fxand (fxshr w 2) 2396745))))
+             (p (fx+ o (fxshl g 2)))
+             ((dst !i64-vec) (put dst p (fx- (fxand d 7) (fxand (fxshr d 3) 7))))
+             ((dst !i64-vec) (put dst (fx+ p 1) (fx- (fxand (fxshr d 6) 7) (fxand (fxshr d 9) 7))))
+             ((dst !i64-vec) (put dst (fx+ p 2) (fx- (fxand (fxshr d 12) 7) (fxand (fxshr d 15) 7))))
+             ((dst !i64-vec) (put dst (fx+ p 3) (fx- (fxand (fxshr d 18) 7) (fxand (fxshr d 21) 7)))))
+        (cbd3-loop dst o buf (fx+ g 1)))))
 
   ;; SamplePolyCBD_eta: 64 eta bytes of PRF output to coefficients in [-eta, eta] at dst[o..o+256) (eta = 2 or 3).
   (def sample-cbd-at ((dst !i64-vec) (o i64) (buf str) (eta i64)) -> !i64-vec
-    (cbd-loop dst o buf eta 0))
+    (if (fx= eta 2) (cbd2-loop dst o buf 0) (cbd3-loop dst o buf 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Single-polynomial wrappers over packed i64-vec
