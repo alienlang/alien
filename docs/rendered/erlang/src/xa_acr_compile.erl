@@ -1346,6 +1346,7 @@ xa_acr_lib_gate_routines() ->
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_msg_cap"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_idle_sleepers"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_idle_nappers"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_idle_spinner"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cap_free"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cap_cnt"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_lib_stopping"]], 0, 0],

@@ -308,6 +308,8 @@ fn xa_acr_rt_data_shared_ir(acc: Val) -> Val {
         quad_data(0),
         label("acr_idle_nappers"),
         quad_data(0),
+        label("acr_idle_spinner"),
+        quad_data(0),
         label("acr_lib_stopping"),
         quad_data(0),
         quad_data(0),
@@ -421,6 +423,7 @@ pub fn xa_acr_rt_data_labels() -> Val {
         "acr_sim_tc_oom",
         "acr_idle_sleepers",
         "acr_idle_nappers",
+        "acr_idle_spinner",
         "acr_rmon_lock",
         "acr_rmon_head",
         "acr_rmon_next_ref",
@@ -1893,6 +1896,7 @@ fn xa_acr_rt_abi_mailbox_empty() -> Val {
                                     vec![sym("<"), sym("sp"), 4096],
                                     vec![sym("=="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 168], 0]
                                 ],
+                                vec![sym("spin-hint")],
                                 vec![sym("set!"), sym("sp"), vec![sym("+"), sym("sp"), 1]]
                             ],
                             vec![
