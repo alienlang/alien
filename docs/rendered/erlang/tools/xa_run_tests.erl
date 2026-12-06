@@ -3633,6 +3633,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             EnvS,
             Wd,
             nil
+        ),
+        xrt_cmd_job(
+            "exp-automata-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["automata"]),
+            EnvS,
+            Wd,
+            nil
         )
     ].
 
