@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|gif] ...
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none), the round-16 JSON writer size
 ;;;         limit, shape-hint budget and bounded parse-range regressions (tests/exp_json_r16_test.aln, --caps io,try),
@@ -120,6 +120,11 @@
 ;;;   png      exp.png zero-caps strict compile, pure PNG decoder/encoder suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
 ;;;   jpeg     exp.jpeg zero-caps strict compile, pure JPEG baseline/progressive suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
 ;;;   image    exp.image zero-caps strict compile, pure Image/resize/normalize/PNM suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
+;;;   gif      exp.gif, exp.webp_lossless, exp.bmp and exp.image_pnm (P1-P6): zero-caps strict compiles of all 13 codec modules,
+;;;            pure conformance suite (tests/exp_gif_webp_test.aln: GIF87a/89a interlaced/4-disposal/delta/quantizer, VP8L all 4 transforms +
+;;;            14 predictors + color cache, BMP 1/4/8/16/24/32/RLE4/RLE8/bitfields, Netpbm P1-P6) and hostile+60,000-mutant suite
+;;;            (tests/exp_gif_webp_hostile_test.aln, zero raises) across -O1/-O2/GC64K and AArch64 -O2 under qemu-aarch64, plus the live
+;;;            bidirectional Go image/gif differential oracle (tests/exp_gif_oracle_test.aln, [SKIP] without go).
 ;;;   sqlite   exp.sqlite pure SQLite 3 database and WAL reader: zero-caps strict compile, the fixture suite
 ;;;            (tests/exp_sqlite_test.aln, fixtures from tests/data/sqlite via --file-arg) in every mode and AArch64 -O2
 ;;;            under qemu-aarch64, the bit-exact C SQLite oracle (tests/exp_sqlite_oracle_test.aln: a Python sqlite3
@@ -2640,6 +2645,68 @@
     (run-raster-fuzz50k repo-dir alien 'o2)
     (run-raster-fuzz50k repo-dir alien 'o2gc)))
 
+;; Runs tests/exp_gif_oracle_test.aln in one mode, passing [SKIP] through uncounted when go is absent.
+(def- run-gif-oracle-mode ((repo-dir str) (alien str) (mode sym) (entry str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((argv (append (cons alien (mode-flags mode))
+                 (list "--lib-dir" "lib" "--file" "tests/exp_gif_oracle_test.aln" "--run" entry)))
+         (res (sh/exec-in-dir repo-dir nil argv ""))
+         (out (cat (at res 1) (at res 2))))
+    (if (and (fx= (at res 0) 0) (s/contains out "GIF_ORACLE_SKIP"))
+      (progn (print-skips (skip-lines out)) tally)
+      (run-marker-check repo-dir (cat "exp_gif_oracle live Go image/gif (" entry ") " (mode-label mode))
+        argv nil "GIF_ORACLE_OK" tally))))
+
+;; Runs tests/exp_gif_oracle_test.aln (main-fast) on AArch64 -O2 under qemu-aarch64, skipping cleanly without qemu or go.
+(def- run-gif-oracle-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn (print "[SKIP] exp_gif_oracle aarch64 -O2: qemu-aarch64 not found") tally)
+      (let* ((bin (sh/path-join tmp-dir "exp_gif_oracle_a64"))
+             (t1 (run-marker-check repo-dir "exp_gif_oracle build aarch64 -O2"
+                   (list alien "-O2" "--target" "aarch64-linux" "--lib-dir" "lib" "--file"
+                         "tests/exp_gif_oracle_test.aln" "--bin" bin)
+                   nil nil tally)))
+        (if (not (sh/file-p bin)) t1
+          (let* ((res (sh/exec-in-dir repo-dir nil (list qemu bin "--call" "main-fast") ""))
+                 (out (cat (at res 1) (at res 2))))
+            (if (and (fx= (at res 0) 0) (s/contains out "GIF_ORACLE_SKIP"))
+              (progn (print-skips (skip-lines out)) t1)
+              (run-marker-check repo-dir "exp_gif_oracle aarch64 -O2 (qemu-aarch64)"
+                (list qemu bin "--call" "main-fast") nil "GIF_ORACLE_OK" t1))))))))
+
+;; Section gif: zero-caps strict compiles of all 13 GIF/VP8L/BMP/PNM modules, pure conformance suite,
+;; crafted hostile bombs + 60,000-mutant fuzzer across all modes and AArch64, and live Go image/gif oracle.
+(def run-gif ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-pdf-compiles repo-dir alien tmp-dir
+      (list "image_codec" "image_pnm" "bmp_rle" "bmp" "gif_lzw" "gif_quant" "gif_encode" "gif"
+            "webp_huffman" "webp_pixels" "webp_transform" "webp_encode" "webp_lossless"))
+    (run-modes repo-dir alien "exp_gif_webp --strict-types --caps none" "tests/exp_gif_webp_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_gif_webp" "tests/exp_gif_webp_test.aln")
+    (run-modes repo-dir alien "exp_gif_webp_hostile crafted bombs + 60,000 mutants --strict-types --caps none"
+      "tests/exp_gif_webp_hostile_test.aln" (list "--strict-types" "--caps" "none") "IMAGE_FUZZ_OK" (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_gif_webp_hostile" "tests/exp_gif_webp_hostile_test.aln" "IMAGE_FUZZ_OK")
+    (run-gif-oracle-mode repo-dir alien 'o2 "main")
+    (run-gif-oracle-mode repo-dir alien 'o1 "main-fast")
+    (run-gif-oracle-mode repo-dir alien 'o2gc "main-fast")
+    (run-gif-oracle-a64 repo-dir alien tmp-dir)))
+
+;; Builds and runs one pure --strict-types --caps none test file on aarch64-linux -O2 with a custom pass marker.
+(def- run-pure-a64-marker ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (marker str)
+                           (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found")) tally)
+      (let* ((bin (sh/path-join tmp-dir (cat name "_a64")))
+             (t1 (run-marker-check repo-dir (cat name " build aarch64 -O2")
+                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none"
+                         "--lib-dir" "lib" "--file" file "--bin" bin)
+                   nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir (cat name " aarch64 -O2 (qemu-aarch64)") (list qemu bin "--call" "main") nil marker t1)
+          t1)))))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -2710,8 +2777,9 @@
          (t64 (if (or all-p (equal section "search")) (run-search repo-dir alien tmp-dir t63) t63))
          (t65 (if (or all-p (equal section "geo")) (run-geo repo-dir alien tmp-dir t64) t64))
          (t66 (if (or all-p (equal section "xlsx")) (run-xlsx repo-dir alien tmp-dir t65) t65))
-         (t67 (if (or all-p (equal section "raster")) (run-raster repo-dir alien tmp-dir t66) t66)))
-    (if (or all-p (equal section "x509")) (run-x509 repo-dir alien tmp-dir t67) t67)))
+         (t67 (if (or all-p (equal section "raster")) (run-raster repo-dir alien tmp-dir t66) t66))
+         (t68 (if (or all-p (equal section "x509")) (run-x509 repo-dir alien tmp-dir t67) t67)))
+    (if (or all-p (equal section "gif")) (run-gif repo-dir alien tmp-dir t68) t68)))
 
 ;; Runs tests/exp_x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -2914,7 +2982,7 @@
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
-        "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509"))
+        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -2986,7 +3054,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
