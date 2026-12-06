@@ -27,7 +27,7 @@ Alien gives you four concurrency tiers over one immutable language. Pick the sim
 | **Sequential pure** | Plain `def`, `with-arena`, `!T` FBIP, AVX2/NEON SIMD | *(none)* | Single OS thread (+ auto 4-chunk SIMD for `>= 128 KB` vectors) | 1 thread, 32 MiB nursery | CLI tools, compilers, parsers, numeric kernels, formally verified pure code (`--verify`) |
 | **Pure fork-join** | `par-let`, `pmap-vec`, `pfold`, `par-run`, `future`/`force`, borrowed `pmap` | *(none)* (`pmap`: `!actors`) | Stock OS worker pool or ACR green actors | Stock `pmap` borrows read-only inputs; `<= 126` items without `mmap` | Deterministic CPU-bound batch parallelism, divide-and-conquer, map-reduce |
 | **Stock OS-thread actors** | `spawn`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, `node-listen`/`node-connect` | `!actors` (plus `!net` for remote nodes) | 1 Linux `clone` OS thread per actor (default `build/alien`) | `256 KB` nursery + `2 MiB` guarded stack per actor; tens to hundreds of actors | Small actor scripts (`<= 16` actors), actor programs that need `xa-jit-*` or `mmap-file` |
-| **ACR M:N green actors** | Core actor ops + `node-listen`/`node-connect` + Wave-T7 `lib/acr_supervisor.aln` & `lib/acr_net.aln` + `lib/acr_http.aln` + pure-Alien TLS 1.3 `lib/acr_tls.aln` + non-blocking sockets, files and subprocess I/O | `!actors` (plus `!io`/`!net`/`!fs` as needed) | M:N preemptive green actors (`build/alien --acr`, x86-64 & AArch64) | `64 KB` initial nursery + `256 KB` guarded stack (~31.4 KiB resident/actor at 100k live on 5 OS threads) | Hundreds to 100k+ concurrent actors, high-fanout HTTP/HTTPS/TCP/UDP/Unix servers, distributed nodes, fault-tolerant supervision trees, preemptive fairness, rapid actor churn |
+| **ACR M:N green actors** | Core actor ops + `node-listen`/`node-connect` + Wave-T7 `lib/acr_supervisor.aln` & `lib/acr_net.aln` + `lib/acr_http.aln` + pure-Alien TLS 1.3 `lib/acr_tls.aln` + non-blocking sockets, files and subprocess I/O | `!actors` (plus `!io`/`!net`/`!fs` as needed) | M:N preemptive green actors (`build/alien --acr`, x86-64 & AArch64) | `16 KiB` initial nursery + `256 KiB` guarded stack (~1.54 KB/actor VmHWM at 50k live in slab mode) | Hundreds to 100k+ concurrent actors, high-fanout HTTP/HTTPS/TCP/UDP/Unix servers, distributed nodes, fault-tolerant supervision trees, preemptive fairness, rapid actor churn |
 
 Default stock builds (`build/alien` without `--acr`) never invoke ACR codegen or runtime code and pay **zero runtime overhead**.
 
@@ -39,7 +39,7 @@ Alien actors communicate by sending immutable values instead of sharing writable
 
 ### Isolated Per-Actor Heaps & Guarded Stacks
 
-- **Zero global stop-the-world GC pauses**: Every actor owns a private Thread Context (TC) and private nursery (`64 KB` initial nursery under ACR, `256 KB` under stock OS-thread actors), so one actor's GC never pauses another actor.
+- **Zero global stop-the-world GC pauses**: Every actor owns a private Thread Context (TC) and private nursery (`16 KiB` initial nursery via `ALIEN_ACR_NURSERY_KB` under ACR, `256 KB` under stock OS-thread actors), so one actor's GC never pauses another actor.
 - **Stack overflow safety**: Each ACR green actor receives a demand-paged guarded stack (default `256 KB` via `ALIEN_ACR_STACK_KB`, vs `2 MiB` for stock OS threads) with a `PROT_NONE` red-zone guard page and a soft stack-overflow trap that unwinds cleanly instead of crashing the process with `SIGSEGV`.
 
 ### Share-Nothing Messaging & Zero-Copy Large Binaries
@@ -70,7 +70,7 @@ ACR keeps scheduler workers responsive under blocking I/O through two dedicated 
 
 - **`ST_WAITING_IO` (state 5)**: Parks an actor specifically on an in-flight I/O completion rather than a mailbox receive, preventing incoming messages or exit signals from prematurely waking an actor while a kernel or dirty-worker operation owns its request.
 - **Bounded dirty I/O thread pool (`ALIEN_ACR_DIRTY_WORKERS`, default `2`, range `1..16`)**: Runs filesystem and metadata operations, `read-line`, `sys-exec`, and `proc-*` off the scheduler. Arguments cross the I/O boundary off-heap; the parked actor builds the result on its own heap when it wakes.
-- **Single dedicated Linux `epoll` + `eventfd2` reactor OS thread**: Handles TCP/UDP over IPv4 and IPv6 as well as the eight `unix-*` builtins on x86-64 and AArch64. Close retires a socket handle before canceling pending operations and making the slot reusable. Socket I/O does not occupy the dirty pool.
+- **Per-worker Linux `epoll` shards (and opt-in `io_uring`)**: Worker-local `epoll` shards (with dedicated fallback reactors, opt-in Linux `io_uring` via `ALIEN_ACR_IO_URING=1`, and Darwin `kqueue` on Apple targets) multiplex TCP/UDP over IPv4 and IPv6 as well as the eight `unix-*` builtins on x86-64 and AArch64. Close retires a socket handle before canceling pending operations and making the slot reusable. Socket I/O does not occupy the dirty pool.
 
 ---
 
@@ -99,11 +99,11 @@ Use pure fork-join constructs for CPU-bound work with deterministic results and,
       (list f35 f36 sum-sq mapped (force fut)))))
 ```
 
-Save as `pure_par.aln`. The stock command uses `--caps none` to check the pure example. The ACR command runs the same program on the green-actor scheduler and omits `--caps none`, which [ACR does not accept](ACR.md#4-cli-flags-and-runtime-configuration-knobs).
+Save as `pure_par.aln`. Both stock and Linux `--acr` ELF builds accept `--caps none` to enforce static capability isolation on the pure example (see [ACR CLI flags](ACR.md#4-cli-flags-and-runtime-configuration-knobs)):
 
 ```bash
 build/alien --file pure_par.aln --caps none --run main
-build/alien --acr -O2 --acr-workers 4 --no-actor-fastpath --file pure_par.aln --run main
+build/alien --acr -O2 --caps none --acr-workers 4 --no-actor-fastpath --file pure_par.aln --run main
 # => (9227465 14930352 204 #(11 12 13 14) 832040)
 ```
 
@@ -578,6 +578,7 @@ See the [subprocess and stdin fixture](../tests/acr/t18_acr_proc_readline.aln) f
 | `--acr` *(or `--runtime=acr`)* | Compile and link with the opt-in ACR M:N green-actor runtime (default is `--runtime=stock`). |
 | `--acr-workers <N>` | Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..64`); not embedded in the output binary. |
 | `--acr-coop` | Disable preemptive reduction polls (for fairness ablations). Requires `--acr` and cannot be combined with `-O2`. |
+| `--acr-rt-qos` | Opt-in soft-real-time QoS build: stamps `lib/acr_qos.aln` enabled (requires `--acr`; runtime alternative is `ALIEN_ACR_RT_QOS=1`). |
 | `--no-actor-fastpath` | Disable the [stock fast path](ACR.md#1-zero-stock-cost--repository-layout) for eligible actor-free x86-64 files. |
 | `--target <x86-64-linux\|aarch64-linux>` | Target architecture (`x86-64-linux` default; full AArch64 E2E supported under `--acr`). |
 | `--lib-dir lib` | Search root for `acr_supervisor`, `acr_net`, `acr_http`, `acr_tls`, `acr_ws`, and `acr_cluster` imports. |
@@ -605,19 +606,22 @@ make bench-acr     # head-to-head ACR vs stock benchmark suite
 
 ### Runtime Environment Variables (`ALIEN_ACR_*`)
 
-Compiled ACR binaries read these settings when the relevant subsystem starts:
+Compiled ACR binaries read these core settings when the relevant subsystem starts (see [ACR Reference: `ALIEN_ACR_*` runtime environment variables](ACR.md#alien_acr_-runtime-environment-variables) for all 29 documented knobs, including slab/TC-cache tuning, `io_uring` provided buffers/multishot accept/batching, deterministic simulation seeds, and soft-real-time QoS):
 
 | Environment Variable | Range | Default | Purpose |
 |---|---|---|---|
 | `ALIEN_ACR_WORKERS` | `1..64` | `max(1, min(online CPUs, 4))` | Number of OS scheduler worker threads |
 | `ALIEN_ACR_BUDGET` | `1..100000000` | `2000` | Reductions per preemptive time slice before yielding |
+| `ALIEN_ACR_NURSERY_KB` | `16..256` | `16` | Initial per-actor nursery size in KiB |
 | `ALIEN_ACR_STACK_KB` | `64..2048` | `256` | Demand-paged guarded stack size (KiB) per green actor |
 | `ALIEN_ACR_MAX_LIVE` | `1..1000000` | `100000` | Maximum simultaneous live green actors |
 | `ALIEN_ACR_MAX_MBOX` | `1..100000000` | `1000000` | Maximum queued messages per actor mailbox (back-pressure cap) |
 | `ALIEN_ACR_FSGSBASE` | `0..1` | `1` (auto) | Use x86-64 `wrgsbase` when kernel `HWCAP2_FSGSBASE` is present (`0` forces `arch_prctl`) |
-| `ALIEN_ACR_POOL_CAP` | `0..256` | `256` | Per-worker recycled `(stack, TC, nursery, remset)` freelist capacity (`0` disables pooling) |
+| `ALIEN_ACR_SLAB` | `0..1` | `1` | Enable 256-slot slab actor regions and per-worker magazines (`0` selects per-actor mappings) |
 | `ALIEN_ACR_WORK_STEAL` | `0..1` | `1` | Enable non-blocking `cmpxchg` work-stealing with Dekker idle-worker wakeup |
-| `ALIEN_ACR_DIRTY_WORKERS` | `1..16` | `2` | Bounded dirty I/O OS thread pool size for blocking filesystem builtins |
+| `ALIEN_ACR_DIRTY_WORKERS` | `1..16` | `2` | Bounded dirty I/O OS thread pool size for blocking filesystem/subprocess builtins |
+| `ALIEN_ACR_IO_URING` | `0..1` | `0` | Opt in to the native Linux `io_uring` readiness/completion reactor (`0` uses `epoll` shards) |
+| `ALIEN_ACR_RT_QOS` | `0..1` | `0` | Opt-in runtime enable for soft-real-time QoS (`lib/acr_qos.aln`, alternative to `--acr-rt-qos`) |
 
 ---
 
@@ -641,16 +645,9 @@ These measurements were recorded on Linux x86-64 (`-O2`); the auto-generated 6-l
 Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `2c26103e`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
 <!-- BENCH:CONCURRENCY_TABLE:END -->
 
-### Core Microbenchmarks & Scale (ACR vs. Stock OS Threads, `-O2`)
+### ACR vs. Stock OS Threads & Scale
 
-| Workload | Stock OS Threads | ACR Green Actors (`--acr`) | Speedup / Takeaway |
-|---|---:|---:|---|
-| `pingpong 50000` (hop latency) | `4,200 ns/hop` (`420 ms`) | **`129 ns/hop` (`W=4`) / `150 ns/hop` (`W=1`)** (`wrgsbase` + direct recv handoff) | **32.6x faster** overall |
-| `churn 5000` (spawn + exit, `batch=8`) | `273.79 us/actor` (`1,368 ms`) | **`1.36 us/actor`** (`6 ms` `W=1`) / **`5.79 us/actor`** (`28 ms` `W=4`, coalesced mapping + selective TC clear + pooled freelist) | **201x faster** (`W=1`) |
-| [`acr_http_bench`](../bench/acr/acr_http_bench.aln) (`64` clients, `W=4`) | Not measured | **`109,875 req/sec`** keep-alive (`p50 = 398 us`) / **`11,164 req/sec`** fresh-conn | Supervised green-actor HTTP/1.1 + SSE |
-| `fanout 1000` (live actors) | `298 ms` (`1,001` OS threads) | **`87 ms`** (`5` OS threads) | **3.4x faster**, 200x fewer OS threads |
-| `fanout 10000` (`t07` scale gate) | Not benchmarked at this scale | **`825 ms`** (`4` workers / `5` OS threads, `VmHWM = 284 MB`) | 10,000 simultaneously live actors |
-| `hog 200` (CPU hog fairness, `W=1`) | OS preemption | **`p50 = 6 us`, `p99 = 145 us`, `max = 275 us`** (vs `--acr-coop` starving `4,533 ms`) | Preemptive reduction scheduling beats cooperative starvation |
+See the auto-updated 6-language benchmark table directly above for the latest cross-language `pingpong`, `ring`, `fanout`, `churn`, and `http_ka` measurements, and see [ACR Reference: Verification Results and Head-to-Head Benchmarks](ACR.md#5-verification-results-and-head-to-head-benchmarks) for the complete `make bench-acr` (ACR vs. stock OS threads, including `fanout 100000` and `hog 200` preemption latency) and Linux `io_uring` bakeoff tables.
 
 ### Multicore Work-Stealing, `epoll` Reactor & Cross-Arch Gates
 

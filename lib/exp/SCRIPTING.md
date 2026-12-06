@@ -1,8 +1,8 @@
-# Alien Experimental Scripting Extensions & `alien-run`
+# Alien Scripting Extensions & `alien-run`
 
-[Repository README](../../README.md) · [CLI & Tooling](../../docs/cli-and-tooling.md) · [API Reference](../../docs/api-reference.md) · [Standard Macros](../macros.aln)
+[Repository README](../../README.md) · [CLI & Tooling](../../docs/cli-and-tooling.md) · [API Reference](../../docs/api-reference.md) · [Opt-In Package Catalog](README.md) · [Standard Macros](../macros.aln)
 
-Alien compiles standalone, zero-libc native ELF64 binaries fast enough to use directly for day-to-day scripts, test harnesses, and CLI tooling. The experimental `lib/exp/` scripting modules and the native `build/alien-run` script runner make that workflow ergonomic without growing the core compiler or runtime.
+Alien compiles standalone, zero-libc native ELF64 binaries fast enough to use directly for day-to-day scripts, test harnesses, and CLI tooling. The opt-in `lib/exp/` scripting modules and the native `build/alien-run` script runner make that workflow ergonomic without growing the core compiler or runtime.
 
 ---
 
@@ -11,7 +11,7 @@ Alien compiles standalone, zero-libc native ELF64 binaries fast enough to use di
 - **Opt-in library modules**: Everything under `lib/exp/` is pure Alien source code resolved via `(import exp.<name>)` and `--lib-dir lib` (auto-detected by `build/alien-run` whenever `<repo>/lib` exists). Nothing in `lib/exp/` is embedded in `src/xa_stdlib.aln` or the runtime binary.
 - **Zero external dependencies**: Both `build/alien-run` (`tools/xa_run.aln`) and the compiled scripts it runs are standalone zero-libc ELF64 binaries requiring only the Linux kernel (plus standard POSIX utilities when invoking shell/cache helpers).
 - **Capability-enforced isolation**: Pure helper modules compile under `--caps none` and are safe in `par-let`/`pmap-vec` (for `--sandbox`/`--safe-jit`, amalgamate the module source into the program: those modes cannot resolve `lib/` imports); OS-facing scripting modules explicitly declare only the capabilities each function uses (`!io`, `!fs-ro`, `!fs`, `!exec`, `!actors`, `!try`, with zero `!dyn` thanks to effect-polymorphic `sh/with-temp-dir`). Importing an OS module into a build restricted with `--caps` requires every capability the module declares, even if you only call its pure helpers.
-- **Transitive SHA-256 caching**: `build/alien-run` parses `(import ...)` forms recursively via builtin `parse-lisp`, hashes the script, every transitively imported module, compile flags (`-O2`, `--caps`, `--check-contracts`, `--shake`, `--fast`, `--no-typecheck`, `--strict-types`), and compiler/CLI fingerprints with builtin `sha256`, and caches compiled ELF64 binaries atomically in a mode-`0700` user-owned directory. A warm hit skips compilation and launches the cached binary with the canonical `ALIEN_SCRIPT_PATH` environment variable.
+- **Transitive SHA-256 caching with private source snapshots**: `build/alien-run` parses `(import ...)` forms recursively via builtin `parse-lisp`, hashes the script, every transitively imported `lib/` module, compile flags (`-O2`, `--caps`, `--check-contracts`, `--shake`, `--fast`, `--no-typecheck`, `--strict-types`), and compiler/CLI fingerprints with builtin `sha256`, and caches compiled ELF64 binaries atomically in a mode-`0700` user-owned directory. On a cold build, the compiler reads a private snapshot of the exact hashed script and transitively imported `lib/` module bytes staged inside the cache directory so concurrent edits, retargeted symlinks, or newly created shadowing files never poison a cache key. A warm hit skips compilation and launches the cached binary with the canonical `ALIEN_SCRIPT_PATH` environment variable.
 
 ---
 
@@ -118,7 +118,7 @@ Options:
 **Key guarantees & runtime notes**:
 
 - **Entrypoint check**: A compiled script runs only an exported `(def xa-cli-main () ...)`; without one the binary would run its top-level code and exit `0`. Before compiling, `alien-run` therefore exits `1` with a diagnostic when the script defines `main` instead, defines `xa-cli-main` with `def-`/`defun-local` or only inside a `(module ...)`, leaves it out of a top-level `(export ...)`/`(export-c ...)` list, or defines no entrypoint and no top-level expressions. Scripts whose top-level expressions or macro calls do the work still run.
-- **Warm cache hit**: A hit verifies the SHA-256 sidecar and reuses the cached ELF64 binary without invoking the compiler. Compiler flags (`-O2`, `--caps`, `--check-contracts`, `--shake`, `--fast`, `--no-typecheck`, `--strict-types`) maintain separate cache entries. After compiling, the script and its imported modules are re-hashed: if one was edited while it compiled, the binary is discarded instead of being cached under the old sources' key, and the run starts over (at most 3 attempts).
+- **Warm cache hit & private snapshot compilation**: A hit verifies the SHA-256 sidecar and reuses the cached ELF64 binary without invoking the compiler. Compiler flags (`-O2`, `--caps`, `--check-contracts`, `--shake`, `--fast`, `--no-typecheck`, `--strict-types`) maintain separate cache entries. During a cold compile, `alien-run` compiles a private staged snapshot of the exact hashed script and transitively imported `lib/` module bytes, and re-hashes the live sources after compiling: if any file changed mid-compile, the binary is discarded rather than cached under a stale key, and the run retries (at most 3 attempts).
 - **`ALIEN_SCRIPT_PATH` injection**: Sets the canonical absolute script path in the environment of the executed script. The launcher still runs the binary as a subprocess; a warm lookup may also run helper commands.
 - **Option-parsing stop rule**: `alien-run` stops parsing its own flags at the first non-option `<script.aln>` (or after `--`). Any subsequent tokens (including `-h`, `--help`, `-j`, `--check`, or `--`) are forwarded verbatim to the compiled script. *(Runtime note: Alien's ELF `_start` stub still pre-scans `argv[1..]` before `--` for `--gc-size`/`--gc-thresh` and intercepts a leading `argv[1] == "--sandbox-worker"`; pass `--` before user arguments if those flags may appear.)*
 - **Exit code & I/O propagation**: Captures child stdout/stderr via `sys-exec`, emits zero bytes for empty streams, preserves newline-terminated output without extra blank lines, and normalizes signal deaths to POSIX `128 + sig`. *(Runtime note: `print`/`print-err` append a trailing `\n` to non-empty output lacking one, and `sys-exec` supplies empty stdin `""`; for raw binary stdout/stderr or piped `stdin` streaming, run the compiled binary path printed by `--build-only` directly.)*
@@ -127,9 +127,9 @@ Options:
 
 ---
 
-## Experimental Scripting Modules (`lib/exp/`)
+## Opt-In Scripting Modules (`lib/exp/`)
 
-Import any module via `(import exp.<name>)` (unqualified) or `(import exp.<name> :as <alias>)` (qualified) with `--lib-dir lib` (or automatically via `build/alien-run`):
+These 8 scripting-focused modules are part of the broader **388-module** opt-in `lib/exp/` package tier (see [`lib/exp/README.md`](README.md) for the complete package catalog). Import any module via `(import exp.<name>)` (unqualified) or `(import exp.<name> :as <alias>)` (qualified) with `--lib-dir lib` (or automatically via `build/alien-run`):
 
 | Module | File | Capabilities (max across exports) | Actual Exports & Role |
 |---|---|---|---|
