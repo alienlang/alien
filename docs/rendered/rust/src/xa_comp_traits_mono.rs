@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 217 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2826,7 +2826,11 @@ pub fn xa_prep_rename_sub_loop(txt: Val, pat: Val, rep: Val, pos: Val, acc: Val)
 
 /// Returns parsed embedded-stdlib forms, reparsing with `__xa_b_` aliases only when user code shadows a builtin.
 pub fn xa_prep_std_forms(expanded: Val) -> Val {
-    let names = xa_prep_shadow_names(expanded, None);
+    xa_prep_std_forms_sn(xa_prep_shadow_names(expanded, None))
+}
+
+/// Embedded-stdlib forms (xa-prep-std-forms) for the builtin names `names` user code shadows (xa-prep-shadow-names).
+pub fn xa_prep_std_forms_sn(names: Val) -> Val {
     let std0 = if names.is_none() {
         xa_std_embedded_forms()
     } else {
