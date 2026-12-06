@@ -756,7 +756,6 @@
                (bport i64 (or (shl hi 8) lo))
                (pub val (call "rt_acr_tcp_fd_publish" lfd)))
           (if (== (val->i64 pub) 7) (ret (nil)))
-          (call-void "rt_acr_upb_accept_register" (sar (val->i64 pub) 3) lfd)
           (tailcall "rt_b_cons" pub (fix-word (shl bport 3))))))
 
     ;; Listen on IPv4 TCP: binds 127.0.0.1:port (or 0.0.0.0:abs(port) if port < 0) with
@@ -868,19 +867,26 @@
           (progn (call-void "rt_err_not_num") (ret (nil))))
         (let* ((lh i64 (sar lw 3))
                (lfd i64 (call "rt_acr_tcp_fd_get" lh))
-               (tmo_ms i64 (sar tw 3)))
+               (tmo_ms i64 (sar tw 3))
+               (dp i64 (ptr->i64 (alloca 8))))
           (if (< lfd 0) (ret (nil)))
-          (let ((cfd i64 (call "rt_acr_upb_accept" lh lfd tmo_ms)))
-            (if (== cfd -1000) (set! cfd (call "rt_acr_tcp_accept_poll" lh lfd tmo_ms)))
+          (store i64 (i64->ptr dp) 0 -1)
+          (let ((cfd i64 (call "rt_acr_upb_accept" lh lfd tmo_ms dp)))
+            (if (== cfd -1000) (set! cfd (call "rt_acr_tcp_accept_poll" lh lfd tmo_ms (load i64 (i64->ptr dp) 0))))
             (call-void "rt_acr_tcp_fd_put" lh)
             (if (< cfd 0) (ret (nil)))
             (tailcall "rt_acr_tcp_accept_publish" cfd)))))
 
-    ;; Preserve accept4 and readiness waits when completion accept is unavailable.
-    (routine "rt_acr_tcp_accept_poll" ((lh i64) (lfd i64) (tmo_ms i64)) -> (i64)
+    ;; Preserve accept4 and readiness waits, draining any retired FIFO first and
+    ;; retaining the original deadline when a parked completion accept retries.
+    (routine "rt_acr_tcp_accept_poll" ((lh i64) (lfd i64) (tmo_ms i64) (dl i64)) -> (i64)
       (attrs noguard)
-      (let ((deadline i64 -1))
+      (let ((deadline i64 dl) (act i64 (load i64 (i64->ptr (+ (tc-load base) 122888)) 0)))
         (while (== 1 1)
+          (if (and (!= act 0) (== (load-acq i64 (i64->ptr act) 192) 2)) (ret -4))
+          (if (== (call "rt_acr_tcp_fd_live_p" lh) 0) (ret -9))
+          (let ((saved i64 (call "rt_acr_upb_accept_saved" lh -1)))
+            (if (>= saved 0) (tailcall "rt_acr_upb_accept_result" act lh lfd (+ saved 1))))
           (let ((rc i64 (sys accept4 lfd 0 0 526336)))
             (if (== rc -4) (continue))
             (if (or (!= rc -11) (== tmo_ms 0)) (ret rc)))
