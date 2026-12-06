@@ -427,7 +427,7 @@ function xacStrLtP(a, b, i) {
 
 /**
  * Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
- * shards, plus `xa_comp_mod.aln` (trampolines).
+ * shards, plus `xa_comp_mod.aln` and its `xa_comp_mod_*.aln` shards (trampolines, init program, runtime data labels).
  */
 /** @param {unknown} names @param {XacStrlist} acc @returns {XacStrlist} */
 function xacDebugRtNames(names, acc) {
@@ -439,6 +439,7 @@ function xacDebugRtNames(names, acc) {
       (stringp(n) &&
         al_truthy(xacStrEndsWithP(n, ".aln")) &&
         (al_equal(n, "xa_comp_mod.aln") ||
+          al_truthy(xacStartsWithP(n, "xa_comp_mod_")) ||
           (al_truthy(xacStartsWithP(n, "xa_air_rt")) && (stringFind(n, "_tmpl", 0n) < 0n))))
         ? xacStrInsert(n, acc)
         : acc

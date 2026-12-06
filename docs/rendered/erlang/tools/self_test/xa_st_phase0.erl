@@ -2082,7 +2082,7 @@ xat_phase0_init_prefix(Comp) ->
             case ((not (al_car(Res) =:= 0)) orelse (Ab < 0)) of
                 true -> ("probe `" ++ Comp ++ " --gc-stats --call xa-qs-min-cells` failed (rc " ++ al_str(al_car(Res)) ++ "): " ++ xat_trunc(xat_trim(al_nth(2, Res)), 200));
                 false -> case (Ab > xat_phase0_init_prefix_budget()) of
-                    true -> ("compiler init prefix " ++ al_str(Ab) ++ " B exceeds the " ++ al_str(xat_phase0_init_prefix_budget()) ++ " B budget; quoted data or symbols built at startup grew (see xa-qs-min-cells in src/xa_comp_mod.aln)");
+                    true -> ("compiler init prefix " ++ al_str(Ab) ++ " B exceeds the " ++ al_str(xat_phase0_init_prefix_budget()) ++ " B budget; quoted data or symbols built at startup grew (see xa-qs-min-cells in src/xa_comp_mod_m4b.aln)");
                     false -> Ab
                 end
             end

@@ -637,7 +637,7 @@ function xavAmirStrInP(s, xs) {
 /**
  * The runtime .data/.bss words outside the data families of xav-amir-rt-data-lbl-p: the globals the JIT symbol table
  * exports (xa-air-rt-jit-syms-from in src/xa_air_rt.aln), the other `'data` words of src/xa_air_rt_pal.aln and the
- * data quads of src/xa_comp_mod.aln.
+ * data quads of src/xa_comp_mod*.aln.
  */
 // local
 /** @returns {readonly unknown[]} */
@@ -737,7 +737,7 @@ function xavAmirRtDataGlobals() {
  * closures `rt_clo_*` (but the code routines rt_clo_name and rt_clo_name_in_table) and `rt_acr_clo_*`, the value
  * slots rt_val_t and rt_val_empty_str, and the globals of xav-amir-rt-data-globals (`rt_lib_*` data is internal
  * already, xav-amir-internal-unwind-p). Audited by name against src/xa_air_rt*.aln, src/xa_acr_runtime.aln and
- * src/xa_comp_mod.aln.
+ * src/xa_comp_mod*.aln.
  */
 // local
 /** @returns {boolean} */
