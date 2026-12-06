@@ -200852,38 +200852,44 @@ BF U2 ^ !BF0 xA8w
 (def xa-tr-rev-onto (acc tail)
   (if (null acc) tail (xa-tr-rev-onto (cdr acc) (cons (car acc) tail))))
 
-;; Rejects an impl method parameter named like a function the trait's carried `requires` / `ensures` clauses call. The
-;; clauses run inside the impl method, where that parameter shadows the function: a trait method refined with `Even`,
-;; or written `(requires (even-p y))`, called an impl parameter `even-p` instead, waiving the contract or trapping
-;; "Not callable" on valid data. A trait parameter's name is exempt, since the carried clause rebinds it to the impl
-;; argument in its slot (`xa-tr-ctr-binds`).
+;; Rejects an impl method parameter named like a function the trait's carried `requires` / `ensures` clauses call, or
+;; like any other free name they read. The clauses run inside the impl method, where that parameter shadows the name: a
+;; trait method refined with `Even`, or written `(requires (even-p y))` or `(requires (funcall even-p y))`, reached an
+;; impl parameter `even-p` instead, waiving the contract or trapping "Not callable" on valid data. A trait parameter's
+;; name is exempt, since the carried clause rebinds it to the impl argument in its slot (`xa-tr-ctr-binds`).
 (def xa-tr-chk-ctr-capture (cs tps ips mdisp tdisp tydisp)
-  (let ((hit (xa-tr-ctr-capture-hit cs (xa-tr-pname-set tps nil) (xa-ref-fv-add-names ips nil))))
-    (if (null hit)
+  (let* ((tset (xa-tr-pname-set tps nil))
+         (iset (xa-ref-fv-add-names ips nil))
+         (hit (xa-tr-ctr-capture-hit cs tset iset nil))
+         (vhit (if (null hit) (xa-tr-ctr-capture-hit cs tset iset t) nil)))
+    (if (and (null hit) (null vhit))
       t
       (error (cat "Impl error: a contract of method " (cat mdisp (cat " of trait " (cat tdisp (cat " carried onto its impl for "
-        (cat tydisp (cat " calls " (cat hit ", which an impl parameter of the same name shadows there; rename that parameter"))))))))))))
+        (cat tydisp (cat (if (null hit) " references " " calls ") (cat (if (null hit) vhit hit)
+          ", which an impl parameter of the same name shadows there; rename that parameter"))))))))))))
 
 ;; Lowercase names of a trait method's parsed `(name . type)` parameters as a lookup set.
 (def xa-tr-pname-set (tps acc)
   (if (null (pairp tps)) acc (xa-tr-pname-set (cdr tps) (xa-avl-put (car (car tps)) t acc))))
 
-;; First function name a `requires` / `ensures` clause of `cs` calls that an impl parameter of `iset` binds and no trait
-;; parameter of `tset` does, or nil.
-(def xa-tr-ctr-capture-hit (cs tset iset)
+;; First function name a `requires` / `ensures` clause of `cs` calls (or, with `refs`, first free name it calls or reads)
+;; that an impl parameter of `iset` binds and no trait parameter of `tset` does, or nil.
+(def xa-tr-ctr-capture-hit (cs tset iset refs)
   (cond
     ((null (pairp cs)) nil)
     ((and (pairp (car cs)) (symbolp (car (car cs))) (xa-str-in (string-downcase (str (car (car cs)))) "requires" "ensures"))
-     (let ((hit (xa-tr-capture-preds (cdr (car cs)) tset iset)))
-       (if (null hit) (xa-tr-ctr-capture-hit (cdr cs) tset iset) hit)))
-    (t (xa-tr-ctr-capture-hit (cdr cs) tset iset))))
+     (let ((hit (xa-tr-capture-preds (cdr (car cs)) tset iset refs)))
+       (if (null hit) (xa-tr-ctr-capture-hit (cdr cs) tset iset refs) hit)))
+    (t (xa-tr-ctr-capture-hit (cdr cs) tset iset refs))))
 
-;; `xa-tr-ctr-capture-hit` over the predicates of one clause, each read for its free call heads (`xa-ref-hy-heads`).
-(def xa-tr-capture-preds (ps tset iset)
+;; `xa-tr-ctr-capture-hit` over the predicates of one clause, each read for its free call heads (`xa-ref-hy-heads`) or,
+;; with `refs`, for every free name, a function passed by value included (`xa-ref-free-refs`).
+(def xa-tr-capture-preds (ps tset iset refs)
   (if (null (pairp ps))
     nil
-    (let ((hit (xa-tr-capture-key (xa-avl-keys-stk (list (xa-ref-hy-heads (car ps) nil)) nil) tset iset)))
-      (if (null hit) (xa-tr-capture-preds (cdr ps) tset iset) hit))))
+    (let* ((ns (if refs (xa-ref-free-refs (car ps) nil) (xa-ref-hy-heads (car ps) nil)))
+           (hit (xa-tr-capture-key (xa-avl-keys-stk (list ns) nil) tset iset)))
+      (if (null hit) (xa-tr-capture-preds (cdr ps) tset iset refs) hit))))
 
 ;; First key of `ks` that `iset` binds and `tset` does not, or nil.
 (def xa-tr-capture-key (ks tset iset)
@@ -236356,8 +236362,9 @@ BF U2 ^ !BF0 xA8w
 ;; inside the predicate and a call head (a function name) may appear. A refined alias is expanded at every
 ;; use site, so a free name would silently capture whatever the use site happens to bind under that name
 ;; (`(type EqY (i64 p (= p y)))` used on `(def f ((x EqY) (y i64)) ...)` would read the caller's `y`). Returns
-;; the set `hs` extended with every free call head; a nil `ctx` only collects heads and rejects nothing. `tn` is
-;; the unit's declared type names plus its ADT variants under `__data_var:`.
+;; the set `hs` extended with every free call head; a nil `ctx` only collects heads and rejects nothing, and a `t`
+;; `ctx` collects every free value name too (`xa-ref-free-refs`). `tn` is the unit's declared type names plus its
+;; ADT variants under `__data_var:`.
 (def xa-ref-fv-scan (stk bsym ctx hs tn n)
   (cond
     ((null stk) hs)
@@ -236369,14 +236376,15 @@ BF U2 ^ !BF0 xA8w
             (rem (cdr stk)))
        (cond
          ((xa-ref-fv-literal-sym-p e) (xa-ref-fv-scan rem bsym ctx hs tn (+ n 1)))
+         ((and (symbolp e) (or (null ctx) (equal (xa-ref-low e) (xa-ref-low bsym))
+                             (not (null (xa-sb-has-p (xa-ref-low e) sc)))))
+          (xa-ref-fv-scan rem bsym ctx hs tn (+ n 1)))
+         ((and (symbolp e) (eq ctx t)) (xa-ref-fv-scan rem bsym ctx (xa-avl-put (xa-ref-low e) t hs) tn (+ n 1)))
          ((symbolp e)
-          (if (or (null ctx) (equal (xa-ref-low e) (xa-ref-low bsym))
-                (not (null (xa-sb-has-p (xa-ref-low e) sc))))
-            (xa-ref-fv-scan rem bsym ctx hs tn (+ n 1))
-            (error
-              (cat "Type error: refinement predicate in "
-                (cat ctx (cat " references free variable " (cat (str e)
-                  (cat "; only the binder " (cat (str bsym) " and function names may appear")))))))))
+          (error
+            (cat "Type error: refinement predicate in "
+              (cat ctx (cat " references free variable " (cat (str e)
+                (cat "; only the binder " (cat (str bsym) " and function names may appear"))))))))
          ((null (pairp e)) (xa-ref-fv-scan rem bsym ctx hs tn (+ n 1)))
          ((null (xa-proper-list-p e)) (xa-ref-fv-scan rem bsym ctx hs tn (+ n 1)))
          ((null (symbolp (car e))) (xa-ref-fv-scan (xa-ref-fv-push-body e sc rem) bsym ctx hs tn (+ n 1)))
@@ -236615,19 +236623,27 @@ BF U2 ^ !BF0 xA8w
 (def xa-ref-hy-heads (pred tn)
   (xa-ref-fv-scan (list (cons pred nil)) nil nil nil tn 0))
 
+;; Free names of an expression: every function it calls and every value name it reads without binding it itself, a
+;; function passed by value (`(funcall even-p y)`, `(apply1 even-p y)`) included. A binding at the site the expression
+;; runs in captures any of them, not only a call head.
+(def xa-ref-free-refs (e tn)
+  (xa-ref-fv-scan (list (cons e nil)) nil t nil tn 0))
+
 ;; Alias-contributed predicate of a binder or return type over `to`: exactly the part `xa-ref-type-pred`,
 ;; `xa-ref-rw-ret` and `xa-ref-lam-ret-pred` expand from a refined alias declared elsewhere, namely a refined alias
-;; name, the refined alias base of an inline spec, or (`ret`) the alias heading a two-element `(Alias pred)` return.
-;; A type parameter of `tpset` and any other compound type expand nothing; an inline predicate is written at its own
-;; use site and may mean that site's locals on purpose.
+;; name, the refined alias base of an inline spec, the inner type of a nullable `(? T)`, or (`ret`) the type heading a
+;; two-element `(T pred)` return. A type parameter of `tpset` and any other compound type expand nothing; an inline
+;; predicate is written at its own use site and may mean that site's locals on purpose.
 (def xa-ref-alias-part (rawt to rtab tn tpset ret)
-  (cond
-    ((and (symbolp rawt) (not (null rawt))) (xa-ref-alias-pred-tp (xa-ref-low rawt) to rtab tpset))
-    ((null (and (pairp rawt) (symbolp (car rawt)) (not (null (car rawt))))) nil)
-    ((or (equal (xa-ref-spec-kind rawt tn tpset) 2)
-       (and ret (xa-proper-list-p rawt) (equal (xa-list-len rawt) 2)))
-     (xa-ref-alias-pred-tp (xa-ref-low (car rawt)) to rtab tpset))
-    (t nil)))
+  (let ((uw (xa-ref-unwrap-opt rawt 0)))
+    (cond
+      ((> (cdr uw) 0) (xa-ref-alias-part (car uw) to rtab tn tpset nil))
+      ((and (symbolp rawt) (not (null rawt))) (xa-ref-alias-pred-tp (xa-ref-low rawt) to rtab tpset))
+      ((null (pairp rawt)) nil)
+      ((and (symbolp (car rawt)) (not (null (car rawt))) (equal (xa-ref-spec-kind rawt tn tpset) 2))
+       (xa-ref-alias-pred-tp (xa-ref-low (car rawt)) to rtab tpset))
+      ((and ret (xa-proper-list-p rawt) (equal (xa-list-len rawt) 2)) (xa-ref-alias-part (car rawt) to rtab tn tpset nil))
+      (t nil))))
 
 ;; First name of `ks` that the local set binds, or nil.
 (def xa-ref-hy-first-hit (ks locals)
@@ -236664,8 +236680,21 @@ BF U2 ^ !BF0 xA8w
 (def xa-ref-hy-chk-def (ps sig rtab tn tpset ctx)
   (let ((locals (xa-ref-fv-add-names ps nil)))
     (and (xa-ref-hy-chk-binders ps locals rtab tn tpset ctx)
-      (or (null (nth 0 sig))
-        (xa-ref-hy-chk (xa-ref-alias-part (nth 1 sig) 'result rtab tn tpset t) (xa-avl-put "result" t locals) ctx tn)))))
+      (or (null (nth 0 sig)) (xa-ref-hy-chk-ret (nth 1 sig) (xa-avl-put "result" t locals) rtab tn tpset ctx)))))
+
+;; Hygiene of a `->` return refinement under `locals`, the names its `ensures` sees: one return type, or every slot of a
+;; multi-value `(values T0 T1 ...)` return (`xa-ref-rw-values-slots` checks slot `k` over `result` / `__xa_cr<k>`).
+(def xa-ref-hy-chk-ret (rawret locals rtab tn tpset ctx)
+  (if (xa-ref-values-ret-p rawret)
+    (xa-ref-hy-chk-binders (xa-ref-slot-specs (cdr rawret) 0 nil) locals rtab tn tpset ctx)
+    (xa-ref-hy-chk (xa-ref-alias-part rawret 'result rtab tn tpset t) locals ctx tn)))
+
+;; The slots of a `(values T0 T1 ...)` return as `(name T)` specs over the names their `ensures` binds.
+(def xa-ref-slot-specs (slots idx acc)
+  (if (null (pairp slots))
+    (reverse acc)
+    (xa-ref-slot-specs (cdr slots) (+ idx 1)
+      (cons (list (if (equal idx 0) 'result (sym (cat "__xa_cr" (str idx)))) (car slots)) acc))))
 
 ;; Hygiene of a `struct` or ADT variant's refined-alias fields: the generated constructor's `requires` sees every
 ;; field name, and the generated accessor's `ensures` binds `result`.
@@ -236695,10 +236724,61 @@ BF U2 ^ !BF0 xA8w
          ((xa-str-in hs "quote" "__xa_vec_lit") (xa-ref-hy-walk (cdr stk) rtab tn))
          ((equal hs "quasiquote") (xa-ref-hy-walk (xa-ref-hy-push-list (xa-ref-qq-code x) env (cdr stk)) rtab tn))
          (t
-          (let ((_l (if (and (equal hs "lambda") (xa-ref-lam-form-p x))
-                      (xa-ref-hy-chk-lam x (xa-ref-fv-add-names (xa-nth-safe 1 x) (car env)) rtab tn (cdr env))
-                      t)))
+          (let ((_l (xa-ref-hy-chk-node x hs env rtab tn)))
             (xa-ref-hy-walk (xa-ref-hy-push x hs env tn (cdr stk)) rtab tn))))))))
+
+;; The hygiene checks one walked node owes under its scope `env`: a refined `lambda`'s guards under its binders, and the
+;; contract assertion of each refined typed `let` / `let*` / `par-let` / `bind` / `mv-let` binder under the binders in
+;; scope where `xa-ref-lam-fix` places it. A function parameter named `even-p` was called by an `Even` binder's check.
+(def xa-ref-hy-chk-node (x hs env rtab tn)
+  (cond
+    ((and (equal hs "lambda") (xa-ref-lam-form-p x))
+     (xa-ref-hy-chk-lam x (xa-ref-fv-add-names (xa-nth-safe 1 x) (car env)) rtab tn (cdr env)))
+    ((xa-str-in hs "let" "par-let") (xa-ref-hy-chk-let-bnds (xa-nth-safe 1 x) hs (car env) rtab tn (cdr env)))
+    ((equal hs "let*") (xa-ref-hy-chk-seq-bnds (xa-nth-safe 1 x) (car env) rtab tn (cdr env)))
+    ((xa-str-in hs "bind" "mv-let")
+     (xa-ref-hy-chk-vars (xa-nth-safe 1 x) hs (xa-ref-fv-add-names (xa-nth-safe 1 x) (car env)) rtab tn (cdr env)))
+    (t t)))
+
+;; True for a typed binding `((name T) init)`, the shape whose refinement `xa-ref-rw-let-bnds` checks.
+(def xa-ref-typed-bnd-p (b)
+  (and (pairp b) (xa-proper-list-p b) (equal (xa-list-len b) 2) (xa-ref-typed-var-p (car b))))
+
+;; True for a typed binder `(name T)` of a `let` binding or a `bind` / `mv-let` variable list.
+(def xa-ref-typed-var-p (v)
+  (and (pairp v) (xa-proper-list-p v) (equal (xa-list-len v) 2) (symbolp (car v)) (not (null (car v)))))
+
+;; Hygiene of one typed binder `(name T)` of form `hs`: its alias-contributed predicate against `locals`.
+(def xa-ref-hy-chk-bnd (v hs locals rtab tn tps)
+  (xa-ref-hy-chk (xa-ref-alias-part (nth 1 v) (car v) rtab tn tps nil) locals (cat hs (cat " binder " (str (car v)))) tn))
+
+;; Hygiene of a parallel `let` / `par-let`: each refined binding is checked inside its own initializer
+;; (`xa-ref-rw-let-bnds`), where the outer scope `locals` and the binder itself are bound and no sibling is.
+(def xa-ref-hy-chk-let-bnds (bs hs locals rtab tn tps)
+  (cond
+    ((null (pairp bs)) t)
+    ((xa-ref-typed-bnd-p (car bs))
+     (and (xa-ref-hy-chk-bnd (car (car bs)) hs (xa-avl-put (xa-ref-low (car (car (car bs)))) t locals) rtab tn tps)
+       (xa-ref-hy-chk-let-bnds (cdr bs) hs locals rtab tn tps)))
+    (t (xa-ref-hy-chk-let-bnds (cdr bs) hs locals rtab tn tps))))
+
+;; Hygiene of a `let*`: each refined binding is checked right after it binds (`xa-ref-fold-letstar`), under the outer
+;; scope, every earlier binder and itself.
+(def xa-ref-hy-chk-seq-bnds (bs locals rtab tn tps)
+  (if (null (pairp bs))
+    t
+    (let ((nl (xa-ref-fv-add-names (list (car bs)) locals)))
+      (and (or (null (xa-ref-typed-bnd-p (car bs))) (xa-ref-hy-chk-bnd (car (car bs)) "let*" nl rtab tn tps))
+        (xa-ref-hy-chk-seq-bnds (cdr bs) nl rtab tn tps)))))
+
+;; Hygiene of a `bind` / `mv-let` variable list: every refined variable is checked at the head of the body
+;; (`xa-ref-rw-bind-vars`), where all of the variables are bound.
+(def xa-ref-hy-chk-vars (vs hs locals rtab tn tps)
+  (cond
+    ((null (pairp vs)) t)
+    ((xa-ref-typed-var-p (car vs))
+     (and (xa-ref-hy-chk-bnd (car vs) hs locals rtab tn tps) (xa-ref-hy-chk-vars (cdr vs) hs locals rtab tn tps)))
+    (t (xa-ref-hy-chk-vars (cdr vs) hs locals rtab tn tps))))
 
 ;; Checks one `lambda`'s refined-alias parameters and return against the binder set its guards run under.
 (def xa-ref-hy-chk-lam (x locs rtab tn tps)
@@ -237293,23 +237373,24 @@ BF U2 ^ !BF0 xA8w
          (t node))))
     (t node)))
 
-;; Explicit-stack post-order walk rewriting every `lambda` and refined `let`/`bind` reachable in an expression tree.
-;; Quoted data and vector
-;; literals are skipped, and a `quasiquote` form is rebuilt by `xa-ref-qq-eval`, which reaches code only through its
-;; holes: walking a template as code grafted the always-on guard onto a constant `` `(lambda ((s Str)) -> i64 7) `` or
-;; `#((lambda ...))` and rejected a data literal shaped like a malformed spec. An element node (`elem`, never a list
-;; tail) that is a generic definition, `trait`, parameterized `impl` or generic `struct` / `data` opens its type
-;; parameters for everything inside (`xa-ref-scope-tps`), so `(lambda ((y E)) ...)` in `(def (id E) ...)` reads `E` as
-;; the parameter: reading it as a refined alias `E` guarded a type variable with `even-p` in every build.
+;; Explicit-stack post-order walk rewriting every `lambda` and refined `let` / `bind` reachable in an expression tree.
+;; Quoted data and vector literals are skipped, and a `quasiquote` form is rebuilt by `xa-ref-qq-eval`, which reaches
+;; code only through its holes: walking a template as code grafted the always-on guard onto a constant
+;; `` `(lambda ((s Str)) -> i64 7) `` or `#((lambda ...))` and rejected a data literal shaped like a malformed spec. Only
+;; an element node (`elem`) is ever read as a form, never a list tail: `(f lambda ((x Port)) x)` with a local `lambda`
+;; had its tail rewritten as a lambda. An element that is a generic definition, `trait`, parameterized `impl` or generic
+;; `struct` / `data` opens its type parameters for everything inside (`xa-ref-scope-tps`), so `(lambda ((y E)) ...)` in
+;; `(def (id E) ...)` reads `E` as the parameter: reading it as a refined alias `E` guarded a type variable with
+;; `even-p` in every build.
 (def xa-ref-lam-eval (x rtab tnames tps elem kstk)
   (cond
     ((null (pairp x)) (xa-ref-lam-cont x rtab tnames kstk))
-    ((and (symbolp (car x)) (equal (xa-ref-low (car x)) "quote")) (xa-ref-lam-cont x rtab tnames kstk))
+    ((and elem (equal (xa-ref-low2 (car x)) "quote")) (xa-ref-lam-cont x rtab tnames kstk))
     ((and elem (equal (xa-ref-low2 (car x)) "__xa_vec_lit")) (xa-ref-lam-cont x rtab tnames kstk))
     ((and elem (xa-ref-qq-form-p x)) (xa-ref-qq-eval (nth 1 x) 0 nil rtab tnames tps (cons (list 4 (car x)) kstk)))
     (t
      (let ((ntps (if elem (xa-ref-scope-tps x tps) tps)))
-       (xa-ref-lam-eval (car x) rtab tnames ntps t (cons (list 0 (cdr x) ntps) kstk))))))
+       (xa-ref-lam-eval (car x) rtab tnames ntps t (cons (list 0 (cdr x) ntps elem) kstk))))))
 
 ;; Template half of `xa-ref-lam-eval`: rebuilds a quasiquote template at nesting depth `qd` (0 directly under the
 ;; outermost backquote) with every `lambda` it holds as data left exactly as written, re-entering code only at a depth-0
@@ -237330,9 +237411,9 @@ BF U2 ^ !BF0 xA8w
     (t (xa-ref-qq-eval (car x) qd nil rtab tnames tps (cons (list 2 (cdr x) qd vl tps) kstk)))))
 
 ;; Continuation machine of `xa-ref-lam-eval` and `xa-ref-qq-eval` rebuilding each visited cons cell: frame 0 walks a code
-;; cell's tail and frame 1 joins it and rewrites a completed lambda, each carrying the type parameters in scope at its
-;; cell; frame 2 walks a template cell's tail and frame 3 joins a template cell untouched; frame 4 rewraps a hole or a
-;; nested backquote around its rebuilt operand.
+;; cell's tail and frame 1 joins it and, for an element cell, rewrites a completed lambda or typed `let` / `bind`, each
+;; carrying the type parameters in scope at its cell and whether it is an element; frame 2 walks a template cell's tail
+;; and frame 3 joins a template cell untouched; frame 4 rewraps a hole or a nested backquote around its rebuilt operand.
 (def xa-ref-lam-cont (val rtab tnames kstk)
   (if (null kstk)
     val
@@ -237340,8 +237421,10 @@ BF U2 ^ !BF0 xA8w
            (rem (cdr kstk))
            (k (car fr)))
       (cond
-        ((equal k 0) (xa-ref-lam-eval (nth 1 fr) rtab tnames (nth 2 fr) nil (cons (list 1 val (nth 2 fr)) rem)))
-        ((equal k 1) (xa-ref-lam-cont (xa-ref-lam-fix (cons (nth 1 fr) val) rtab tnames (nth 2 fr)) rtab tnames rem))
+        ((equal k 0) (xa-ref-lam-eval (nth 1 fr) rtab tnames (nth 2 fr) nil (cons (list 1 val (nth 2 fr) (nth 3 fr)) rem)))
+        ((equal k 1)
+         (xa-ref-lam-cont (if (nth 3 fr) (xa-ref-lam-fix (cons (nth 1 fr) val) rtab tnames (nth 2 fr)) (cons (nth 1 fr) val))
+           rtab tnames rem))
         ((equal k 2) (xa-ref-qq-eval (nth 1 fr) (nth 2 fr) (nth 3 fr) rtab tnames (nth 4 fr) (cons (list 3 val) rem)))
         ((equal k 3) (xa-ref-lam-cont (cons (nth 1 fr) val) rtab tnames rem))
         (t (xa-ref-lam-cont (list (nth 1 fr) val) rtab tnames rem))))))
@@ -237366,10 +237449,27 @@ BF U2 ^ !BF0 xA8w
 (def xa-ref-binders-refined-p (ps)
   (cond
     ((null (pairp ps)) nil)
-    ((and (pairp (car ps)) (pairp (cdr (car ps))) (pairp (nth 1 (car ps)))
-       (xa-proper-list-p (nth 1 (car ps))) (>= (xa-list-len (nth 1 (car ps))) 3))
-     t)
+    ((and (pairp (car ps)) (pairp (cdr (car ps))) (xa-ref-texpr-refined-p (nth 1 (car ps)))) t)
     (t (xa-ref-binders-refined-p (cdr ps)))))
+
+;; True when a type annotation may spell an inline refinement spec the desugaring reads: a list of three or more
+;; elements (a parameterized type such as `(map k (vec k))` only makes the pass run), the inner type of a nullable
+;; `(? T)`, the type heading a two-element `(T pred)` return, or a slot of a multi-value `(values T0 ...)` return.
+(def xa-ref-texpr-refined-p (texpr)
+  (let ((u (car (xa-ref-unwrap-opt texpr 0))))
+    (cond
+      ((null (and (pairp u) (xa-proper-list-p u))) nil)
+      ((>= (xa-list-len u) 3) t)
+      ((xa-ref-values-ret-p u) (xa-ref-some-texpr-refined-p (cdr u)))
+      ((pairp (car u)) (xa-ref-some-texpr-refined-p (list (car u))))
+      (t nil))))
+
+;; True when any type of `ts` passes `xa-ref-texpr-refined-p`.
+(def xa-ref-some-texpr-refined-p (ts)
+  (cond
+    ((null (pairp ts)) nil)
+    ((xa-ref-texpr-refined-p (car ts)) t)
+    (t (xa-ref-some-texpr-refined-p (cdr ts)))))
 
 ;; True when any variant of a `data` form nests an inline refined field spec.
 (def xa-ref-vars-refined-p (vs)
@@ -237381,7 +237481,7 @@ BF U2 ^ !BF0 xA8w
 ;; True when a definition's `->` return annotation nests an inline refinement spec.
 (def xa-ref-ret-refined-p (rest)
   (let ((sig (xa-split-defun-sig rest)))
-    (and (nth 0 sig) (pairp (nth 1 sig)) (xa-proper-list-p (nth 1 sig)) (>= (xa-list-len (nth 1 sig)) 3))))
+    (and (nth 0 sig) (xa-ref-texpr-refined-p (nth 1 sig)))))
 
 ;; Shallow scan of the unit's top-level declarations for refinement syntax: a refined alias, struct, ADT, or
 ;; a refined parameter or return on a definition.
@@ -237421,16 +237521,16 @@ BF U2 ^ !BF0 xA8w
        (xa-ref-def-refined-p (car ms)))
      t)
     ((and (xa-ref-req-method-p (car ms))
-       (or (xa-ref-binders-refined-p (nth 1 (car ms)))
-         (let ((r (nth 3 (car ms)))) (and (pairp r) (xa-proper-list-p r) (>= (xa-list-len r) 3)))))
+       (or (xa-ref-binders-refined-p (nth 1 (car ms))) (xa-ref-texpr-refined-p (nth 3 (car ms)))))
      t)
     (t (xa-ref-members-refined-p (cdr ms)))))
 
-;; True when some `lambda` ANYWHERE in the unit carries an inline refinement, on a parameter or on its `->`
-;; return. A unit whose top level declares no refined alias, struct, ADT or definition can still write one
-;; inside a `lambda`, and only this deeper worklist scan sees it; without it the lambda pass never ran and
-;; the refinement was silently dropped. Quoted data and vector literals are skipped and a `quasiquote` contributes only
-;; its holes' code (`xa-ref-qq-code`): none of the rest is code.
+;; True when some `lambda` or typed `let` / `bind` binder ANYWHERE in the unit carries an inline refinement
+;; (`xa-ref-node-refined-p`). A unit whose top level declares no refined alias, struct, ADT or definition can still write
+;; one there, and only this deeper worklist scan sees it; without it the pass never ran and the refinement was silently
+;; dropped, or rejected as a malformed type. The worklist holds element forms only: every element of a node is pushed
+;; on its own, never a list tail, which `(list quasiquote (lambda ...))` made read as a quasiquote. Quoted data and
+;; vector literals are skipped and a `quasiquote` contributes only its holes' code (`xa-ref-qq-code`).
 (def xa-ref-lam-refined-p (stk)
   (cond
     ((null stk) nil)
@@ -237442,11 +237542,26 @@ BF U2 ^ !BF0 xA8w
        (cond
          ((xa-str-in hs "quote" "__xa_vec_lit") (xa-ref-lam-refined-p rem))
          ((equal hs "quasiquote") (xa-ref-lam-refined-p (xa-append-fast (xa-ref-qq-code x) rem)))
-         ((and (equal hs "lambda") (pairp (cdr x))
-            (or (xa-ref-binders-refined-p (nth 1 x))
-                (and (pairp (cdr (cdr x))) (xa-ref-ret-refined-p (cdr (cdr x))))))
-          t)
-         (t (xa-ref-lam-refined-p (cons (car x) (cons (cdr x) rem)))))))))
+         ((xa-ref-node-refined-p x hs) t)
+         (t (xa-ref-lam-refined-p (xa-ref-push-elems x rem))))))))
+
+;; True when one code node carries an inline refinement the desugaring reads: a `lambda` parameter or `->` return, or
+;; a typed binder of a `let` / `let*` / `par-let` binding list or of a `bind` / `mv-let` variable list.
+(def xa-ref-node-refined-p (x hs)
+  (cond
+    ((null (pairp (cdr x))) nil)
+    ((equal hs "lambda")
+     (or (xa-ref-binders-refined-p (nth 1 x)) (and (pairp (cdr (cdr x))) (xa-ref-ret-refined-p (cdr (cdr x))))))
+    ((xa-str-in hs "let" "let*" "par-let") (xa-ref-bnds-refined-p (nth 1 x)))
+    ((xa-str-in hs "bind" "mv-let") (xa-ref-binders-refined-p (nth 1 x)))
+    (t nil)))
+
+;; True when a `let` binding list holds a typed binding `((name T) init)` whose `T` may spell a refinement.
+(def xa-ref-bnds-refined-p (bs)
+  (cond
+    ((null (pairp bs)) nil)
+    ((and (xa-ref-typed-bnd-p (car bs)) (xa-ref-texpr-refined-p (nth 1 (car (car bs))))) t)
+    (t (xa-ref-bnds-refined-p (cdr bs)))))
 
 ;; Decides whether a unit uses any refinement syntax at all, so an ordinary program pays one top-level pass
 ;; and, only when that finds nothing, one read-only tree scan for inline `lambda` refinements.
@@ -237477,9 +237592,10 @@ BF U2 ^ !BF0 xA8w
              (xa-ref-rw-top (cdr forms) rtab tnames (cons (xa-ref-rw-trait f rtab tnames (xa-ref-scope-tps f nil)) acc)))
             (t (xa-ref-rw-top (cdr forms) rtab tnames (cons f acc)))))))))
 
-;; Scans a worklist for a symbol naming a refined alias, skipping quoted data, vector literals, the template part of a
-;; `quasiquote` (only its holes are code, `xa-ref-qq-code`) and the level's own binder, whose name may legitimately
-;; coincide with a declared alias (`(type P (i64 p (>= p 1)))` folds both to `p`).
+;; Scans a worklist of element forms for a symbol naming a refined alias, skipping quoted data, vector literals, the
+;; template part of a `quasiquote` (only its holes are code, `xa-ref-qq-code`) and the level's own binder, whose name may
+;; legitimately coincide with a declared alias (`(type P (i64 p (>= p 1)))` folds both to `p`). Each element of a node
+;; is pushed on its own and a list tail never is, so `(list quasiquote (lambda ((z Even)) z))` cannot pass for a template.
 (def xa-ref-names-alias-loop (stk rtab skip)
   (cond
     ((null stk) nil)
@@ -237489,7 +237605,7 @@ BF U2 ^ !BF0 xA8w
        (cond
          ((xa-str-in hs "quote" "__xa_vec_lit") (xa-ref-names-alias-loop (cdr stk) rtab skip))
          ((equal hs "quasiquote") (xa-ref-names-alias-loop (xa-append-fast (xa-ref-qq-code x) (cdr stk)) rtab skip))
-         (t (xa-ref-names-alias-loop (cons (car x) (cons (cdr x) (cdr stk))) rtab skip)))))
+         (t (xa-ref-names-alias-loop (xa-ref-push-elems x (cdr stk)) rtab skip)))))
     ((and (symbolp (car stk)) (not (null (car stk)))
        (null (equal (xa-ref-low (car stk)) skip))
        (not (null (xa-sb-has-p (xa-ref-low (car stk)) rtab))))
@@ -237596,7 +237712,7 @@ BF U2 ^ !BF0 xA8w
          (_hy (xa-ref-hy-chk-def (nth 2 f) sig rtab tnames tpset ctx))
          (pr (xa-ref-trait-params (nth 2 f) rtab tnames tpset ctx nil nil))
          (rr (if (nth 0 sig) (xa-ref-trait-ret (nth 1 sig) rtab tnames tpset ctx) nil))
-         (body (xa-append-fast (cdr pr) (xa-append-fast (xa-ref-trait-ens rr) (nth 4 sig))))
+         (body (xa-append-fast (cdr pr) (xa-append-fast (cdr rr) (nth 4 sig))))
          (withcap (if (nth 2 sig) (cons (nth 3 sig) body) body))
          (nrest (if (nth 0 sig) (cons '-> (cons (if (null rr) (nth 1 sig) (car rr)) withcap)) withcap)))
     (cons (car f) (cons hdr (cons (car pr) nrest)))))
@@ -237610,7 +237726,7 @@ BF U2 ^ !BF0 xA8w
          (_hy (xa-ref-hy-chk-def (nth 1 m) (list t (nth 0 sp)) rtab tnames ctps ctx))
          (pr (xa-ref-trait-params (nth 1 m) rtab tnames ctps ctx nil nil))
          (rr (xa-ref-trait-ret (nth 0 sp) rtab tnames ctps ctx))
-         (ctrs (xa-append-fast (cdr pr) (xa-append-fast (xa-ref-trait-ens rr) (nth 3 sp))))
+         (ctrs (xa-append-fast (cdr pr) (xa-append-fast (cdr rr) (nth 3 sp))))
          (tail (if (nth 1 sp) (cons (nth 2 sp) ctrs) ctrs)))
     (cons (car m) (cons (car pr) (cons (nth 2 m) (cons (if (null rr) (nth 0 sp) (car rr)) tail))))))
 
@@ -237629,18 +237745,18 @@ BF U2 ^ !BF0 xA8w
         (xa-ref-trait-params (cdr ps) rtab tnames tpset ctx (cons (list (car p) (car r)) pacc)
           (cons (list 'requires (cdr r)) racc))))))
 
-;; Base type and `result` predicate of a refined trait method return, exactly as `xa-ref-rw-ret` rewrites it (a refined
-;; alias, an inline spec, or a two-element `(Alias pred)` over a refined alias), or nil when it carries none: a plain
-;; two-element `(T pred)` return stays in the signature, where the trait lowering compares it as written.
+;; Base type and `(ensures pred)` clauses of a refined trait method return, exactly as `xa-ref-rw-ret` rewrites it (a
+;; refined alias, an inline spec, a nullable `(? T)`, or a two-element `(Alias pred)` over a refined alias) and as
+;; `xa-ref-rw-values-slots` rewrites each slot of a multi-value `(values T0 T1 ...)` return, or nil when it carries none:
+;; a plain two-element `(T pred)` return stays in the signature, where the trait lowering compares it as written.
 (def xa-ref-trait-ret (rawret rtab tnames tpset ctx)
-  (let ((nr (xa-ref-rw-ret rawret rtab tnames tpset ctx)))
-    (if (and (null (equal nr rawret)) (pairp nr) (xa-proper-list-p nr) (equal (xa-list-len nr) 2))
-      (cons (car nr) (nth 1 nr))
-      nil)))
-
-;; The `(ensures pred)` clause of a refined return split by `xa-ref-trait-ret`, as a list of zero or one clause.
-(def xa-ref-trait-ens (rr)
-  (if (null rr) nil (list (list 'ensures (cdr rr)))))
+  (if (xa-ref-values-ret-p rawret)
+    (let ((vr (xa-ref-rw-values-slots (cdr rawret) 0 rtab tnames tpset ctx nil nil)))
+      (if (null (cdr vr)) nil vr))
+    (let ((nr (xa-ref-rw-ret rawret rtab tnames tpset ctx)))
+      (if (and (null (equal nr rawret)) (pairp nr) (xa-proper-list-p nr) (equal (xa-list-len nr) 2))
+        (cons (car nr) (list (list 'ensures (nth 1 nr))))
+        nil))))
 
 ;; Lowercased names of the unit's own REFINED `(type Name (Base b pred ...))` aliases, read from the RAW
 ;; forms. The desugaring rewrites each into a plain `(type Name Base)`, so the interface writer has no other
@@ -237866,7 +237982,9 @@ BF U2 ^ !BF0 xA8w
         r
         (error "Type error: a type alias effect parameter needs an effect argument")))))
 
-;; Fast pre-scan checking whether an expression tree contains any `__xa_contract_assert` marker.
+;; Fast pre-scan checking whether an expression tree contains any `__xa_contract_assert` marker. The worklist holds
+;; element forms only, so a list tail such as the `(quasiquote ...)` of `(list quasiquote (let ...))` is never read as a
+;; form and skipped with the marker inside it.
 (def xa-ref-has-assert-p (stk)
   (cond
     ((null stk) nil)
@@ -237877,27 +237995,28 @@ BF U2 ^ !BF0 xA8w
        (cond
          ((and (symbolp (car x)) (xa-str-in (xa-ref-low (car x)) "quote" "quasiquote")) (xa-ref-has-assert-p rem))
          ((and (symbolp (car x)) (equal (str (car x)) "__xa_contract_assert")) t)
-         (t (xa-ref-has-assert-p (cons (car x) (cons (cdr x) rem)))))))))
+         (t (xa-ref-has-assert-p (xa-ref-push-elems x rem))))))))
 
 ;; Explicit-stack post-order walk lowering every `(__xa_contract_assert pred msg)` marker to an active
-;; `(if pred nil (__xa_contract_fail msg))` check when `check-p` is non-nil, or erasing it to `nil` otherwise.
-(def xa-ref-lower-assert-ev (x check-p kstk)
+;; `(if pred nil (__xa_contract_fail msg))` check when `check-p` is non-nil, or erasing it to `nil` otherwise. `elem`
+;; marks an element form: only one is a quoted datum or a marker, never a list tail.
+(def xa-ref-lower-assert-ev (x check-p elem kstk)
   (cond
     ((null (pairp x)) (xa-ref-lower-assert-cont x check-p kstk))
-    ((and (symbolp (car x)) (xa-str-in (xa-ref-low (car x)) "quote" "quasiquote"))
+    ((and elem (symbolp (car x)) (xa-str-in (xa-ref-low (car x)) "quote" "quasiquote"))
      (xa-ref-lower-assert-cont x check-p kstk))
-    (t (xa-ref-lower-assert-ev (car x) check-p (cons (list 0 (cdr x)) kstk)))))
+    (t (xa-ref-lower-assert-ev (car x) check-p t (cons (list 0 (cdr x) elem) kstk)))))
 
-;; Continuation machine of `xa-ref-lower-assert-ev`, rewriting completed `__xa_contract_assert` nodes.
+;; Continuation machine of `xa-ref-lower-assert-ev`, rewriting completed `__xa_contract_assert` element nodes.
 (def xa-ref-lower-assert-cont (val check-p kstk)
   (if (null kstk)
     val
     (let* ((fr (car kstk))
            (rem (cdr kstk)))
       (if (equal (car fr) 0)
-        (xa-ref-lower-assert-ev (nth 1 fr) check-p (cons (list 1 val) rem))
+        (xa-ref-lower-assert-ev (nth 1 fr) check-p nil (cons (list 1 val (nth 2 fr)) rem))
         (let* ((node (cons (nth 1 fr) val))
-               (out (if (and (symbolp (car node)) (equal (str (car node)) "__xa_contract_assert")
+               (out (if (and (nth 2 fr) (symbolp (car node)) (equal (str (car node)) "__xa_contract_assert")
                              (pairp (cdr node)) (pairp (cdr (cdr node))))
                       (if check-p
                         (list 'if (nth 1 node) nil (list '__xa_contract_fail (nth 2 node)))
@@ -237908,7 +238027,7 @@ BF U2 ^ !BF0 xA8w
 ;; Entry point lowering `__xa_contract_assert` markers inside `x` only when the fast pre-scan finds one.
 (def xa-ref-lower-asserts (x check-p)
   (if (xa-ref-has-assert-p (list x))
-    (xa-ref-lower-assert-ev x check-p nil)
+    (xa-ref-lower-assert-ev x check-p t nil)
     x))
 
 ;; Parses a decimal non-negative integer string `s` starting at `idx`, returning the integer value.

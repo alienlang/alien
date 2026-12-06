@@ -486,10 +486,10 @@
     et))
 
 ;; Validates a surface type expression, expands all type aliases, and re-validates the expanded target type with `allow-val`.
-;; The written annotation alone is also checked for a refinement binder naming a type parameter (`xae-t12-chk-binder-tp`).
+;; The written annotation alone is also checked for a refinement binder naming a type parameter (`xae-t12-chk-binder-tp-own`).
 (def xae-validate-and-expand-type-opts (texpr smap tpset effset allow-val)
   (progn
-    (xae-t12-chk-binder-tp texpr smap tpset)
+    (xae-t12-chk-binder-tp-own texpr smap tpset)
     (xae-validate-type-expr texpr smap tpset effset nil allow-val)
     (let ((et (xae-expand-type texpr smap tpset (map) (map))))
       (xae-validate-type-expr et smap tpset effset nil allow-val)
