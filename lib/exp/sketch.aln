@@ -14,10 +14,10 @@
   ;; Returned candidates preserve strings and fixnums; wider signed keys use two's-complement limbs.
   (type SketchKey (or str i64 Word64))
 
-  ;; Checked conversion from arbitrary exact integers to the small safe arithmetic domain.
+  ;; Checked conversion from arbitrary input; every permitted result is a fixnum.
   (def- (bounded a) ((x a) (lo i64) (hi i64)) -> i64
-    (if (numberp x)
-      (let ((n (int x))) (if (and (>= n lo) (<= n hi)) n (fx- lo 1)))
+    (if (fixnump x)
+      (let ((n (int x))) (if (and (fx>= n lo) (fx<= n hi)) n (fx- lo 1)))
       (fx- lo 1)))
 
   ;; Coerce numeric input without invoking conversion on a nonnumeric value.
@@ -34,22 +34,27 @@
 
   ;; Decode bounded signed or unsigned 64-bit integers; a negative low limb signals failure.
   (def- (word a) ((x a) (signed-p bool)) -> (values i64 i64)
-    (if (numberp x)
-      (let ((n (int x)))
-        (cond
-          ((and (>= n -1152921504606846976) (< n 1152921504606846976) (or signed-p (>= n 0)))
-           (values (u32 n) (u32 (fxshr n 32))))
-          ((and (>= n (if signed-p -9223372036854775808 0))
-                (<= n (if signed-p 9223372036854775807 18446744073709551615)))
-           (let ((s (bytes-u64 n))) (values (bytes-u32-at s 0) (bytes-u32-at s 4))))
-          (t (values -1 0))))
-      (values -1 0)))
+    (cond
+      ((fixnump x)
+       (let ((n (int x)))
+         (if (or signed-p (fx>= n 0)) (values (u32 n) (u32 (fxshr n 32))) (values -1 0))))
+      ((numberp x)
+       (let ((n (int x)))
+         (if (and (>= n (if signed-p -9223372036854775808 0)) (<= n (if signed-p 9223372036854775807 18446744073709551615)))
+           (let ((s (bytes-u64 n))) (values (bytes-u32-at s 0) (bytes-u32-at s 4)))
+           (values -1 0))))
+      (t (values -1 0))))
+
+  ;; Low half of MurmurHash64A's wrapping 64-bit product.
+  (def- murmur-lo ((lo i64)) -> i64 (u32 (fx* lo 1540483477)))
+
+  ;; Scaling the unsigned low limb by 2^28 lets fxmulhi recover its carry at bit 32.
+  (defmacro murmur-hi (lo hi)
+    `(fxand (fx+ (fxmulhi (fxshl ,lo 28) 1540483477) (fx+ (fx* ,lo 3332679571) (fx* ,hi 1540483477))) 4294967295))
 
   ;; Multiply by MurmurHash64A's 0xc6a4a7935bd1e995 modulo 2^64.
-  ;; Scaling the unsigned low limb by 2^28 makes fxmulhi recover its carry at bit 32.
   (def- murmur-mul ((lo i64) (hi i64)) -> (values i64 i64)
-    (values (u32 (fx* lo 1540483477))
-      (u32 (fx+ (fxmulhi (fxshl lo 28) 1540483477) (fx+ (fx* lo 3332679571) (fx* hi 1540483477))))))
+    (values (murmur-lo lo) (murmur-hi lo hi)))
 
   ;; Mix one full little-endian word into MurmurHash64A's running state.
   (def- murmur-block ((lo i64) (hi i64) (klo i64) (khi i64)) -> (values i64 i64)
@@ -62,10 +67,14 @@
     (bind ((a i64) (b i64)) (murmur-mul (fxxor lo (fxshr hi 15)) hi)
       (values (fxxor a (fxshr b 15)) b)))
 
-  ;; Avoid allocating an eight-byte encoding for fixnum keys on the common integer path.
+  ;; Fuse the block mix and avalanche for integer keys without multivalue transfers.
   (def- murmur-int ((lo i64) (hi i64) (sl i64) (sh i64)) -> (values i64 i64)
-    (bind ((a i64) (b i64)) (murmur-block (fxxor sl 3733933224) (fxxor sh 891632794) lo hi)
-      (murmur-finish a b)))
+    (let* ((a (murmur-lo lo)) (b (murmur-hi lo hi)) (c (fxxor a (fxshr b 15)))
+           (d (fxxor (fxxor sl 3733933224) (murmur-lo c)))
+           (e (fxxor (fxxor sh 891632794) (murmur-hi c b)))
+           (f (murmur-lo d)) (g (murmur-hi d e)) (h (fxxor f (fxshr g 15)))
+           (high (murmur-hi h g)))
+      (values (fxxor (murmur-lo h) (fxshr high 15)) high)))
 
   ;; Consume a trailing span of at most seven bytes without allocating a slice.
   (def- murmur-tail ((s str) (i i64) (n i64) (shift i64) (lo i64) (hi i64)) -> (values i64 i64)
@@ -83,6 +92,11 @@
          (murmur-bytes s (fx+ i 8) n a b)))
       ((fx= i n) (murmur-finish lo hi))
       (t (bind ((a i64) (b i64)) (murmur-tail s i n 0 lo hi) (murmur-finish a b)))))
+
+  ;; Skip redundant conversion of packed integer keys in the common fixnum case.
+  (def- hash-int-lane ((key int) (sl i64) (sh i64)) -> (values i64 i64)
+    (if (fixnump key) (murmur-int (u32 key) (u32 (fxshr key 32)) sl sh)
+      (hash-key key sl sh)))
 
   ;; Hash raw bytes or an eight-byte signed integer encoding; reject all other keys.
   (def- (hash-key a) ((key a) (sl i64) (sh i64)) -> (values i64 i64)
@@ -127,11 +141,15 @@
            ((v !i64-vec) (put v 3 sl)))
       (put v 4 sh)))
 
+  ;; Packed integer lanes are already exact integers, even when forged outside the fixnum range.
+  (defmacro bounded-lane (v i lo hi)
+    `(let ((lane (i64-vec-ref ,v ,i)))
+       (if (and (fixnump lane) (fx>= lane ,lo) (fx<= lane ,hi)) lane (fx- ,lo 1))))
+
   ;; Defend against forged packed states without applying fixnum operations to unchecked lanes.
   (def- state-header? ((v i64-vec) (tag i64)) -> bool
-    (and (fx>= (len v) (header-size)) (= (at v 0) tag)
-         (>= (at v 3) 0) (<= (at v 3) 4294967295)
-         (>= (at v 4) 0) (<= (at v 4) 4294967295)))
+    (and (fx>= (i64-vec-len v) (header-size)) (fx= (bounded-lane v 0 tag tag) tag)
+         (fx>= (bounded-lane v 3 0 4294967295) 0) (fx>= (bounded-lane v 4 0 4294967295) 0)))
 
   ;; Check identity of the hash family selected by the two seed limbs.
   (def- same-seed? ((a i64-vec) (b i64-vec)) -> bool
@@ -161,7 +179,7 @@
   ;; Validate precision, table capacity and representation before any unchecked arithmetic.
   (def- hll-header? ((v i64-vec)) -> bool
     (and (state-header? v (hll-tag))
-         (let ((p (bounded (at v 1) 4 18)) (n (bounded (at v 2) -1 131072))
+         (let ((p (bounded-lane v 1 4 18)) (n (bounded-lane v 2 -1 131072))
                (slots (fx- (len v) (header-size))))
            (and (fx>= p 4) (fx>= n -1)
                 (let ((m (fxshl 1 p)))
@@ -209,7 +227,7 @@
   ;; Probe a capped power-of-two table. A forged full table cannot loop forever.
   (def- sparse-probe ((v i64-vec) (prefix i64) (slot i64) (mask i64) (step i64) (left i64)) -> i64
     (if (fx= left 0) -1
-      (let* ((i (fx+ slot (header-size))) (entry (bounded (at v i) 0 2147483711)))
+      (let* ((i (fx+ slot (header-size))) (entry (bounded-lane v i 0 2147483711)))
         (cond
           ((fx< entry 0) -1)
           ((or (fx= entry 0) (fx= (sparse-prefix entry) prefix)) i)
@@ -255,7 +273,7 @@
   ;; Count and validate all occupied sparse slots before making a new state from a borrowed table.
   (def- sparse-valid? ((v i64-vec) (p i64) (i i64) (left i64)) -> bool
     (if (fx= i (len v)) (fx= left 0)
-      (let ((entry (bounded (at v i) 0 2147483711)))
+      (let ((entry (bounded-lane v i 0 2147483711)))
         (cond
           ((fx= entry 0) (sparse-valid? v p (fx+ i 1) left))
           ((and (fx> left 0) (fx> entry 0) (sparse-entry? entry p)
@@ -266,7 +284,7 @@
   ;; Check every packed cell against the algorithm's local upper bound before publishing updates.
   (def- bounded-cells? ((v i64-vec) (i i64) (max-cell i64)) -> bool
     (or (fx= i (len v))
-        (and (fx>= (bounded (at v i) 0 max-cell) 0) (bounded-cells? v (fx+ i 1) max-cell))))
+        (and (fx>= (bounded-lane v i 0 max-cell) 0) (bounded-cells? v (fx+ i 1) max-cell))))
 
   ;; Check rank or sparse-table invariants, not just the shape of the packed header.
   (def- hll-valid? ((v i64-vec)) -> bool
@@ -290,7 +308,7 @@
   ;; Probe and update a private sparse table with a finite work budget even on forged input.
   (def- sparse-put-probe ((v !i64-vec) (entry i64) (p i64) (n i64) (slot i64) (mask i64) (step i64) (left i64)) -> !i64-vec
     (if (fx= left 0) (bad-state)
-      (let* ((i (fx+ (header-size) slot)) (old (bounded (at v i) 0 2147483711)))
+      (let* ((i (fx+ (header-size) slot)) (old (bounded-lane v i 0 2147483711)))
         (cond
           ((fx< old 0) (bad-state))
           ((fx= old 0)
@@ -305,13 +323,10 @@
     (let* ((slots (fx- (len v) (header-size))) (mask (fx- slots 1)) (prefix (sparse-prefix entry)))
       (sparse-put-probe v entry p n (sparse-start prefix mask) mask (sparse-stride prefix mask) (sparse-budget slots))))
 
-  ;; Apply a hash to the owned sketch; an empty private vector marks corrupt touched storage.
-  (def- hll-put ((v !i64-vec) (lo i64) (hi i64) (p i64)) -> !i64-vec
-    (let ((n (at v 2)) (index (fxshr hi (fx- 32 p))) (rank (hll-rank lo hi p)))
-      (if (fx= n -1)
-        (if (fx< (bounded (at v (fx+ (header-size) index)) 0 (fx- 65 p)) 0) (bad-state)
-          (dense-put v index rank))
-        (sparse-put v (fx+ (fxshl (fx+ (fxshr hi 7) 1) 6) rank) p n))))
+  ;; Apply a hash to an owned sparse sketch; an empty vector marks an invalid update.
+  (def- hll-put-sparse ((v !i64-vec) (lo i64) (hi i64) (p i64)) -> !i64-vec
+    (let ((n (at v 2)) (rank (hll-rank lo hi p)))
+      (sparse-put v (fx+ (fxshl (fx+ (fxshr hi 7) 1) 6) rank) p n)))
 
   ;; Add one byte string or signed 64-bit key, leaving the borrowed input unchanged.
   (def (hll-add a b) ((raw a) (key b)) -> (res/Result i64-vec str)
@@ -319,8 +334,12 @@
       (if (and (not (null v)) (hll-valid? v))
         (bind ((lo i64) (hi i64)) (hash-key key (at v 3) (at v 4))
           (if (fx< lo 0) (res/Err "hll: invalid key")
-            (let* (((out !i64-vec) (packed-copy v)) (next (hll-put out lo hi (at v 1))))
-              (if (fx= (len next) 0) (res/Err "hll: invalid register or sparse table") (res/Ok next)))))
+            (let ((p (at v 1)))
+              (if (fx= (at v 2) -1)
+                (let ((j (fxshr hi (fx- 32 p))) (rank (hll-rank lo hi p)))
+                  (res/Ok (if (fx>= (at v (fx+ (header-size) j)) rank) v (dense-put (packed-copy v) j rank))))
+                (let ((next (hll-put-sparse (packed-copy v) lo hi p)))
+                  (if (fx= (len next) 0) (res/Err "hll: invalid register or sparse table") (res/Ok next)))))))
         (res/Err "hll: invalid state"))))
 
   ;; Update a validated dense register. For common ranks, compare the suffix with
@@ -345,7 +364,7 @@
       ((fx= i end) v)
       ((fx= (at v 2) -1) (hll-dense-range v i end p sl sh))
       (t (bind ((lo i64) (hi i64)) (murmur-int (u32 i) (u32 (fxshr i 32)) sl sh)
-           (let (((v !i64-vec) (hll-put v lo hi p)))
+           (let (((v !i64-vec) (hll-put-sparse v lo hi p)))
              (if (fx= (len v) 0) v (hll-range v (fx+ i 1) end p sl sh)))))))
 
   ;; Batch-add a half-open range of fixnum keys, retaining one owned vector across the hot loop.
@@ -362,13 +381,28 @@
     (if (and (or (i64-vecp raw) (vecp raw)) (fx<= (len raw) 16777216))
       (vec-ref (vec raw 0) 0) nil))
 
+  ;; Borrow a packed integer key directly; a heterogeneous batch keeps full key validation.
+  (def- (hash-batch-lane a) ((keys (or (vec a) i64-vec)) (i i64) (sl i64) (sh i64)) -> (values i64 i64)
+    (if (i64-vecp keys) (hash-int-lane (i64-vec-ref keys i) sl sh)
+      (hash-key (at keys i) sl sh)))
+
+  ;; A validated dense table stays dense and every updated register stays valid.
+  (def- (hll-dense-keys a) ((keys (or (vec a) i64-vec)) (v !i64-vec) (i i64) (n i64) (p i64)
+                           (sl i64) (sh i64)) -> !i64-vec
+    (if (fx= i n) v
+      (bind ((lo i64) (hi i64)) (hash-batch-lane keys i sl sh)
+        (if (fx< lo 0) (bad-state)
+          (hll-dense-keys keys (dense-hash-put v lo hi p) (fx+ i 1) n p sl sh)))))
+
   ;; Consume a slice of validated batch storage, rejecting an invalid item without publishing partial work.
   (def- (hll-keys a) ((keys (or (vec a) i64-vec)) (v !i64-vec) (i i64) (n i64) (p i64) (sl i64) (sh i64)) -> !i64-vec
-    (if (fx= i n) v
-      (bind ((lo i64) (hi i64)) (hash-key (at keys i) sl sh)
-        (if (fx< lo 0) (bad-state)
-          (let (((out !i64-vec) (hll-put v lo hi p)))
-            (if (fx= (len out) 0) out (hll-keys keys out (fx+ i 1) n p sl sh)))))))
+    (cond
+      ((fx= i n) v)
+      ((fx= (at v 2) -1) (hll-dense-keys keys v i n p sl sh))
+      (t (bind ((lo i64) (hi i64)) (hash-batch-lane keys i sl sh)
+           (if (fx< lo 0) (bad-state)
+             (let (((out !i64-vec) (hll-put-sparse v lo hi p)))
+               (if (fx= (len out) 0) out (hll-keys keys out (fx+ i 1) n p sl sh))))))))
 
   ;; Add a flat vector of keys with one copy of the borrowed input state, then affine updates.
   (def (hll-add-batch a b) ((raw a) (raw-keys b)) -> (res/Result i64-vec str)
@@ -477,13 +511,16 @@
   ;; Compare checked sparse entries in unsigned wire order.
   (def- entry-less? ((a i64) (b i64)) -> bool (fx< a b))
 
-  ;; Encode sorted 32-bit entries; the output tail is accumulated in reverse order.
-  (def- sparse-bytes ((xs (list i64)) (acc (list str))) -> (list str)
-    (if (null xs) (reverse acc) (sparse-bytes (cdr xs) (cons (bytes-u32 (car xs)) acc))))
+  ;; Stream sorted sparse entries directly into the wire buffer.
+  (def- sparse-wire ((xs (list i64)) (out !strbuf)) -> str
+    (if (null xs) (strbuf-to-str out) (sparse-wire (cdr xs) (strbuf-push-u32! out (car xs)))))
 
-  ;; Append dense ranks in index order before the final one-pass binary join.
-  (def- dense-bytes ((v i64-vec) (i i64) (acc (list str))) -> (list str)
-    (if (fx< i (header-size)) acc (dense-bytes v (fx- i 1) (cons (bytes-byte (at v i)) acc))))
+  ;; Pack four validated ranks per append; no list or per-register string is needed.
+  (def- dense-wire ((v i64-vec) (i i64) (out !strbuf)) -> str
+    (if (fx= i (i64-vec-len v)) (strbuf-to-str out)
+      (let ((word (fxor (i64-vec-ref v i) (fxor (fxshl (i64-vec-ref v (fx+ i 1)) 8)
+                     (fxor (fxshl (i64-vec-ref v (fx+ i 2)) 16) (fxshl (i64-vec-ref v (fx+ i 3)) 24))))))
+        (dense-wire v (fx+ i 4) (strbuf-push-u32! out word)))))
 
   ;; Serialize the versioned HLL1 header and canonical sparse or dense payload.
   (def (hll-serialize a) ((raw a)) -> (res/Result str str)
@@ -492,9 +529,11 @@
         (let* ((n (at v 2)) (dense-p (fx= n -1))
                (hdr (cat "HLL1" (bytes-byte (at v 1)) (bytes-byte (if dense-p 1 0))
                       (bytes-u32 (at v 3)) (bytes-u32 (at v 4))
-                      (bytes-u32 (if dense-p (fx- (len v) (header-size)) n)))))
-          (res/Ok (bytes-concat (cons hdr (if dense-p (dense-bytes v (fx- (len v) 1) nil)
-                                          (sparse-bytes (list-sort (sparse-entries v (header-size) nil) n entry-less?) nil))))))
+                      (bytes-u32 (if dense-p (fx- (len v) (header-size)) n))))
+               (size (if dense-p (fx- (len v) (header-size)) (fxshl n 2)))
+               ((out !strbuf) (strbuf-push-str! (strbuf-new (fx+ 18 size)) hdr)))
+          (res/Ok (if dense-p (dense-wire v (header-size) out)
+                    (sparse-wire (list-sort (sparse-entries v (header-size) nil) n entry-less?) out))))
         (res/Err "hll: invalid state"))))
 
   ;; Choose the smallest legal power-of-two sparse table for a checked wire count.
@@ -545,9 +584,9 @@
   ;; Verify the dimensions and total before any row or cell access.
   (def- cms-header? ((v i64-vec)) -> bool
     (and (state-header? v (cms-tag))
-         (let ((w (bounded (at v 1) 3 131072)) (d (bounded (at v 2) 1 32)))
+         (let ((w (bounded-lane v 1 3 131072)) (d (bounded-lane v 2 1 32)))
            (and (fx>= w 3) (fx>= d 1) (fx<= (fx* w d) 1048576)
-                (fx= (len v) (fx+ 6 (fx* w d))) (fx>= (bounded (at v 5) 0 (count-limit)) 0)))))
+                (fx= (len v) (fx+ 6 (fx* w d))) (fx>= (bounded-lane v 5 0 (count-limit)) 0)))))
 
   ;; Construct an insertion-only Count-Min table with ceil(e/epsilon) columns and ceil(ln(1/delta)) rows.
   (def (cms-new a b c) ((epsilon a) (delta b) (seed c)) -> (res/Result i64-vec str)
@@ -568,46 +607,48 @@
            (y (u32 (fx* (fxxor x (fxshr x 13)) 3266489909))))
       (fxshr (fx* w (fxxor y (fxshr y 16))) 32)))
 
-  ;; Increment each row in an owned table. A negative or impossible touched lane is rejected.
-  (def- cms-bump ((v !i64-vec) (row i64) (end i64) (w i64) (h i64) (step i64) (amount i64) (max-old i64)) -> !i64-vec
+  ;; The entire table was validated and copied before these in-place increments.
+  (def- cms-bump ((v !i64-vec) (row i64) (end i64) (w i64) (h i64) (step i64) (amount i64)) -> !i64-vec
     (if (fx= row end) v
-      (let* ((cell (fx+ row (cms-column h w)))
-             (old (if (fx< max-old 0) (at v cell) (bounded (at v cell) 0 max-old))))
-        (if (fx< old 0) (bad-state)
-          (cms-bump (put v cell (fx+ old amount)) (fx+ row w) end w (u32 (fx+ h step)) step amount max-old)))))
+      (let* ((cell (fx+ row (cms-column h w))) (old (at v cell)))
+        (cms-bump (put v cell (fx+ old amount)) (fx+ row w) end w (u32 (fx+ h step)) step amount))))
 
   ;; Read a row minimum or return -1 on an invalid touched counter.
   (def- cms-minimum ((v i64-vec) (row i64) (end i64) (w i64) (h i64) (step i64) (best i64) (total i64)) -> i64
     (if (fx= row end) best
-      (let ((c (bounded (at v (fx+ row (cms-column h w))) 0 total)))
+      (let ((c (bounded-lane v (fx+ row (cms-column h w)) 0 total)))
         (if (fx< c 0) -1
           (cms-minimum v (fx+ row w) end w (u32 (fx+ h step)) step (if (fx< c best) c best) total)))))
 
-  ;; Verify the whole bounded table at merge and bulk-update boundaries.
-  (def- cms-valid-cells? ((v i64-vec) (i i64) (acc i64) (w i64) (total i64)) -> bool
-    (if (fx= i (len v)) (fx= acc 0)
-      (let ((cell (bounded (at v i) 0 total)))
-        (and (fx>= cell 0) (fx<= (fx+ acc cell) total)
-             (if (fx= (fxmod (fx- i 5) w) 0)
-               (and (fx= (fx+ acc cell) total) (cms-valid-cells? v (fx+ i 1) 0 w total))
-               (cms-valid-cells? v (fx+ i 1) (fx+ acc cell) w total))))))
+  ;; Each row must sum to the header's total; carry its end to avoid division per cell.
+  (def- cms-valid-cells? ((v i64-vec) (i i64) (acc i64) (w i64) (total i64) (end i64) (row-end i64)) -> bool
+    (if (fx= i end) (fx= acc 0)
+      (let* ((cell (bounded-lane v i 0 total)) (next (fx+ i 1)) (sum (fx+ acc cell)))
+        (and (fx>= cell 0) (fx<= sum total)
+             (if (fx= next row-end)
+               (and (fx= sum total) (cms-valid-cells? v next 0 w total end (fx+ row-end w)))
+               (cms-valid-cells? v next sum w total end row-end))))))
+
+  ;; The caller's checked dimensions guarantee one or more complete rows.
+  (def- cms-valid-table? ((v i64-vec)) -> bool
+    (let ((w (i64-vec-ref v 1))) (cms-valid-cells? v 6 0 w (i64-vec-ref v 5) (i64-vec-len v) (fx+ 6 w))))
 
   ;; Add a positive integer weight, rejecting overflow rather than saturating or undercounting.
   (def (cms-add a b c) ((raw a) (key b) (weight c)) -> (res/Result i64-vec str)
     (let ((v (checked-packed raw)) (n (bounded weight 1 (count-limit))))
       (if (and (not (null v)) (cms-header? v) (fx> n 0) (fx<= (fx+ n (at v 5)) (count-limit))
-               (cms-valid-cells? v 6 0 (at v 1) (at v 5)))
+               (cms-valid-table? v))
         (bind ((lo i64) (hi i64)) (hash-key key (at v 3) (at v 4))
           (if (fx< lo 0) (res/Err "cms: invalid key")
-            (let* ((total (at v 5)) ((out !i64-vec) (cms-bump (packed-copy v) 6 (len v) (at v 1) lo (fxor hi 1) n total)))
-              (if (fx= (len out) 0) (res/Err "cms: invalid counters") (res/Ok (put out 5 (fx+ total n)))))))
+            (let* ((total (at v 5)) ((out !i64-vec) (cms-bump (packed-copy v) 6 (len v) (at v 1) lo (fxor hi 1) n)))
+              (res/Ok (put out 5 (fx+ total n))))))
         (res/Err "cms: invalid state, weight or total overflow"))))
 
   ;; Tight loop over a validated owned table, accounting for the total only once at the boundary.
   (def- cms-range ((v !i64-vec) (i i64) (end i64) (cells i64) (w i64) (sl i64) (sh i64)) -> !i64-vec
     (if (fx= i end) v
       (bind ((lo i64) (hi i64)) (murmur-int (u32 i) (u32 (fxshr i 32)) sl sh)
-        (let (((v !i64-vec) (cms-bump v 6 cells w lo (fxor hi 1) 1 -1)))
+        (let (((v !i64-vec) (cms-bump v 6 cells w lo (fxor hi 1) 1)))
           (cms-range v (fx+ i 1) end cells w sl sh)))))
 
   ;; Batch-add a half-open range of fixnum keys without allocating a counter table per key.
@@ -615,7 +656,7 @@
     (let ((v (checked-packed raw)) (i (bounded start -1125899906842624 1125899906842624))
           (n (bounded count 0 16777216)))
       (if (and (not (null v)) (fx>= i -1125899906842624) (fx>= n 0) (cms-header? v)
-               (fx<= (fx+ (at v 5) n) (count-limit)) (cms-valid-cells? v 6 0 (at v 1) (at v 5)))
+               (fx<= (fx+ (at v 5) n) (count-limit)) (cms-valid-table? v))
         (let (((out !i64-vec) (cms-range (packed-copy v) i (fx+ i n) (len v) (at v 1) (at v 3) (at v 4))))
           (res/Ok (put out 5 (fx+ (at v 5) n))))
         (res/Err "cms: invalid state, range or total overflow"))))
@@ -624,15 +665,15 @@
   (def- (cms-keys a) ((keys (or (vec a) i64-vec)) (v !i64-vec) (i i64) (n i64) (cells i64) (w i64)
                      (sl i64) (sh i64)) -> !i64-vec
     (if (fx= i n) v
-      (bind ((lo i64) (hi i64)) (hash-key (at keys i) sl sh)
+      (bind ((lo i64) (hi i64)) (hash-batch-lane keys i sl sh)
         (if (fx< lo 0) (bad-state)
-          (cms-keys keys (cms-bump v 6 cells w lo (fxor hi 1) 1 -1) (fx+ i 1) n cells w sl sh)))))
+          (cms-keys keys (cms-bump v 6 cells w lo (fxor hi 1) 1) (fx+ i 1) n cells w sl sh)))))
 
   ;; Add unit counts for a vector of keys; a bad key does not modify the borrowed input state.
   (def (cms-add-batch a b) ((raw a) (raw-keys b)) -> (res/Result i64-vec str)
     (let ((v (checked-packed raw)) (keys (key-batch raw-keys)))
       (if (and (not (null v)) (not (null keys)) (cms-header? v)
-               (fx<= (fx+ (len keys) (at v 5)) (count-limit)) (cms-valid-cells? v 6 0 (at v 1) (at v 5)))
+               (fx<= (fx+ (len keys) (at v 5)) (count-limit)) (cms-valid-table? v))
         (let (((out !i64-vec) (cms-keys keys (packed-copy v) 0 (len keys) (len v) (at v 1) (at v 3) (at v 4))))
           (if (fx= (len out) 0) (res/Err "cms: invalid batch key") (res/Ok (put out 5 (fx+ (at v 5) (len keys))))))
         (res/Err "cms: invalid state or key vector, or total overflow"))))
@@ -661,7 +702,7 @@
       (if (and (not (null x)) (not (null y)) (cms-header? x) (cms-header? y) (same-seed? x y)
                (fx= (at x 1) (at y 1)) (fx= (at x 2) (at y 2))
                (fx<= (fx+ (at x 5) (at y 5)) (count-limit))
-               (cms-valid-cells? x 6 0 (at x 1) (at x 5)) (cms-valid-cells? y 6 0 (at y 1) (at y 5)))
+               (cms-valid-table? x) (cms-valid-table? y))
         (res/Ok (cms-sum x y (make-state (cms-tag) (at x 1) (at x 2) (at x 3) (at x 4) (fx- (len x) 5)) 5))
         (res/Err "cms: incompatible or invalid states, or total overflow"))))
 
@@ -696,7 +737,7 @@
   ;; Validate number of words, number of probes, seed and exact state length.
   (def- bloom-header? ((v i64-vec)) -> bool
     (and (state-header? v (bloom-tag))
-         (let ((w (bounded (at v 1) 1 524288)) (k (bounded (at v 2) 1 32)))
+         (let ((w (bounded-lane v 1 1 524288)) (k (bounded-lane v 2 1 32)))
            (and (fx> w 0) (fx> k 0) (fx= (len v) (fx+ 5 w))))))
 
   ;; Round m to words for storage but derive k from the ideal bit count, before padding.
@@ -712,9 +753,9 @@
               (t (let ((words (ceil-positive (f64* bits 0.03125))))
                    (res/Ok (make-state (bloom-tag) words (if (fx< k 1) 1 k) sl sh words))))))))))
 
-  ;; Advance double hashing modulo the bit count without general division in the probe loop.
+  ;; Advance double hashing without a branch on each pseudorandom wrap.
   (def- bloom-next ((i i64) (step i64) (m i64)) -> i64
-    (let ((n (fx+ i step))) (if (fx>= n m) (fx- n m) n)))
+    (let ((n (fx- (fx+ i step) m))) (fx+ n (fxand m (fxshr n 60)))))
 
   ;; Set probes in an owned filter whose words were already validated at entry.
   (def- bloom-set ((v !i64-vec) (i i64) (step i64) (m i64) (k i64)) -> !i64-vec
@@ -726,7 +767,7 @@
   ;; Probe strictly bounded locations and separate corrupt words from membership misses.
   (def- bloom-probe ((v i64-vec) (i i64) (step i64) (m i64) (k i64)) -> i64
     (if (fx= k 0) 1
-      (let ((old (bounded (at v (fx+ 5 (fxshr i 5))) 0 4294967295)))
+      (let ((old (bounded-lane v (fx+ 5 (fxshr i 5)) 0 4294967295)))
         (cond
           ((fx< old 0) -1)
           ((fx= (fxand old (fxshl 1 (fxand i 31))) 0) 0)
@@ -742,25 +783,25 @@
       (if (and (not (null v)) (bloom-valid? v))
         (bind ((lo i64) (hi i64)) (hash-key key (at v 3) (at v 4))
           (if (fx< lo 0) (res/Err "bloom: invalid key")
-            (let* ((m (fx* (at v 1) 32))
-                   (out (bloom-set (packed-copy v) (fxmod lo m) (fxmod (fxor hi 1) m) m (at v 2))))
-              (if (fx= (len out) 0) (res/Err "bloom: invalid word") (res/Ok out)))))
+            (let* ((m (fx* (at v 1) 32)) (i (fxmod lo m)) (step (fxmod (fxor hi 1) m)) (k (at v 2)))
+              (res/Ok (if (fx= (bloom-probe v i step m k) 1) v (bloom-set (packed-copy v) i step m k))))))
         (res/Err "bloom: invalid state"))))
 
-  ;; Set several keys on the same affine bit vector without per-item copying.
+  ;; Set several keys on one affine bit vector without per-item copying.
   (def- (bloom-keys a) ((keys (or (vec a) i64-vec)) (v !i64-vec) (i i64) (n i64) (m i64) (k i64)
                        (sl i64) (sh i64)) -> !i64-vec
     (if (fx= i n) v
-      (bind ((lo i64) (hi i64)) (hash-key (at keys i) sl sh)
+      (bind ((lo i64) (hi i64)) (hash-batch-lane keys i sl sh)
         (if (fx< lo 0) (bad-state)
-          (let (((out !i64-vec) (bloom-set v (fxmod lo m) (fxmod (fxor hi 1) m) m k)))
-            (if (fx= (len out) 0) out (bloom-keys keys out (fx+ i 1) n m k sl sh)))))))
+          (bloom-keys keys (bloom-set v (fxmod lo m) (fxmod (fxor hi 1) m) m k)
+            (fx+ i 1) n m k sl sh)))))
 
   ;; Add all keys in a bounded flat vector, discarding partial work on a malformed key or word.
   (def (bloom-add-batch a b) ((raw a) (raw-keys b)) -> (res/Result i64-vec str)
     (let ((v (checked-packed raw)) (keys (key-batch raw-keys)))
       (if (and (not (null v)) (not (null keys)) (bloom-valid? v))
-        (let ((out (bloom-keys keys (packed-copy v) 0 (len keys) (fx* (at v 1) 32) (at v 2) (at v 3) (at v 4))))
+        (let* ((m (fx* (at v 1) 32))
+               (out (bloom-keys keys (packed-copy v) 0 (len keys) m (at v 2) (at v 3) (at v 4))))
           (if (fx= (len out) 0) (res/Err "bloom: invalid key or word") (res/Ok out)))
         (res/Err "bloom: invalid state or key vector"))))
 
@@ -777,7 +818,7 @@
   ;; Union corresponding valid words into freshly owned storage.
   (def- bloom-union ((left i64-vec) (right i64-vec) (out !i64-vec) (i i64)) -> !i64-vec
     (if (fx= i (len right)) out
-      (let ((a (bounded (at left i) 0 4294967295)) (b (bounded (at right i) 0 4294967295)))
+      (let ((a (bounded-lane left i 0 4294967295)) (b (bounded-lane right i 0 4294967295)))
         (if (or (fx< a 0) (fx< b 0)) (bad-state)
           (bloom-union left right (put out i (fxor a b)) (fx+ i 1))))))
 
@@ -793,7 +834,7 @@
   ;; Append checked words directly to the wire builder without one allocation per word.
   (def- bloom-bytes ((v i64-vec) (i i64) (n i64) (out !strbuf)) -> !strbuf
     (if (fx= i n) out
-      (let ((cell (bounded (at v i) 0 4294967295)))
+      (let ((cell (bounded-lane v i 0 4294967295)))
         (if (fx< cell 0) (strbuf-new 0)
           (bloom-bytes v (fx+ i 1) n (strbuf-push-u32! out cell))))))
 
@@ -1142,8 +1183,8 @@
       (let* (((v (vec a)) (vec-ref (vec input 0) 0)) (h (checked-packed (at v 0)))
              (weight (at v 1)) (x (at v 2)))
         (if (and (not (null h)) (fx= (len h) 6) (state-header? h 5396017) (f64p weight) (pvecp x))
-          (let* ((k (bounded (at h 1) 1 4096)) (n (bounded (at h 2) 0 (count-limit)))
-                 (skip (bounded (at h 5) 0 (count-limit))) (w (f64 weight))
+          (let* ((k (bounded-lane h 1 1 4096)) (n (bounded-lane h 2 0 (count-limit)))
+                 (skip (bounded-lane h 5 0 (count-limit))) (w (f64 weight))
                  ((samples (pvec Sample)) (vec-ref (vec x 0) 0)))
             (if (and (fx> k 0) (fx>= n 0) (fx>= skip 0) (or (fx> (at h 3) 0) (fx> (at h 4) 0))
                      (or (probability? w) (and (f64= w 0.0) (fx= skip 0)))
