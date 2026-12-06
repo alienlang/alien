@@ -987,10 +987,11 @@
     (xae-type-unstruct-list (cdr xs) (cons (xae-type-unstruct (car xs)) acc))
     (xae-rev-onto acc xs)))
 
-;; Alias-expanded, struct-unwrapped form of one side of an impl signature check, the type the compiler's
-;; xa-tr-exp-ty gives it. A malformed annotation comes back unexpanded (the expander leaves it to validation).
+;; Alias-expanded, struct-unwrapped and refinement-stripped form of one side of an impl signature check, the type the
+;; compiler's xa-tr-exp-ty gives it after desugaring refinements into contracts. A malformed annotation comes back
+;; unexpanded (the expander leaves it to validation).
 (def xae-impl-sig-type (texpr smap)
-  (xae-type-unstruct (xae-expand-type texpr smap (map) (map) (map))))
+  (xae-t12-unrefine (xae-type-unstruct (xae-expand-type texpr smap (map) (map) (map))) smap))
 
 ;; Rejects an impl parameter or return type that is not the trait signature type with the type parameter bound
 ;; to the impl's concrete type. Both sides are compared as the compiler's xa-tr-ty-key compares them, by the

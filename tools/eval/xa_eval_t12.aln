@@ -248,13 +248,29 @@
     (reverse acc)
     (xae-t12-subst-preds (cdr ps) from to (cons (xae-t12-rebind-pred (car ps) from to) acc))))
 
-;; Merges an expanded base into one refinement: a refined base contributes its own predicates first, renamed to
-;; this binder, so a chained alias reads as the conjunction of the whole chain with the outermost clause last.
+;; Head of a chain level kept inside an expanded refinement: `(__xa_t12_lvl b p ...)` holds an inner alias's
+;; predicates under that alias's OWN binder `b`, as the compiler's per-level `(binder . predicates)` lists do.
+(def xae-t12-lvl-p (e) -> bool
+  (and (pairp e) (symbolp (car e)) (not (null (car e))) (equal (string-downcase (str (car e))) "__xa_t12_lvl")
+       (pairp (cdr e)) (symbolp (cadr e)) (not (null (cadr e)))))
+
+;; Merges an expanded base into one refinement: a refined base contributes its chain levels first, each under its own
+;; binder, so a chained alias reads as the conjunction of the whole chain with the outermost clause last. Renaming a
+;; base's predicates onto this binder put them in its scope: `(type StartsA (NonEmpty len ...))` made `NonEmpty`'s
+;; `(len s)` call the checked string, trapping "Not callable" on valid data and hiding the call from the R2 check.
 (def xae-t12-refine-merge (eb b preds smap tpset)
   (if (xae-t12-refine-p eb smap tpset)
-    (cons (car eb)
-          (cons b (append (xae-t12-subst-preds (cddr eb) (string-downcase (str (cadr eb))) b nil) preds)))
+    (cons (car eb) (cons b (append (xae-t12-base-lvls (cddr eb) (cadr eb) nil nil) preds)))
     (cons eb (cons b preds))))
+
+;; Chain levels of an expanded refined base: its own levels as they are, then its outermost predicates gathered into
+;; one level under its binder `bb`.
+(def xae-t12-base-lvls (ps bb lacc pacc)
+  (cond
+    ((not (pairp ps))
+     (reverse (if (null pacc) lacc (cons (cons '__xa_t12_lvl (cons bb (reverse pacc))) lacc))))
+    ((xae-t12-lvl-p (car ps)) (xae-t12-base-lvls (cdr ps) bb (cons (car ps) lacc) pacc))
+    (t (xae-t12-base-lvls (cdr ps) bb lacc (cons (car ps) pacc)))))
 
 ;; Validates a refinement in a type position: its base must be a legal non-parameterized type, and at least one
 ;; predicate must be present (the shape test already requires each to be a pair).
@@ -305,7 +321,27 @@
 ;; Refinement predicates of a type annotation rewritten onto a concrete name: a parameter, a field, or `result`.
 (def xae-t12-preds-for (texpr smap tpset to)
   (let ((r (xae-t12-refine-of texpr smap tpset)))
-    (if (null r) nil (xae-t12-subst-preds (cdr r) (car r) to nil))))
+    (if (null r) nil (xae-t12-lvl-preds (cdr r) (car r) to nil))))
+
+;; Rewrites a refinement's predicates onto `to`: a chain level's from that level's own binder, the outermost ones
+;; from `b`, so no level is ever rebound under another level's binder.
+(def xae-t12-lvl-preds (ps (b str) to acc)
+  (cond
+    ((not (pairp ps)) (reverse acc))
+    ((xae-t12-lvl-p (car ps))
+     (xae-t12-lvl-preds (cdr ps) b to
+       (xae-rev-append (xae-t12-subst-preds (cddr (car ps)) (string-downcase (str (cadr (car ps)))) to nil) acc)))
+    (t (xae-t12-lvl-preds (cdr ps) b to (cons (xae-t12-rebind-pred (car ps) b to) acc)))))
+
+;; One `(let ((b to)) p ...)` form per chain level of a refinement's predicate list, the outermost level last: the
+;; capture-free shape the use-site hygiene scan reads, each level under its own binder exactly as the compiler's.
+(def xae-t12-lvl-lets (ps (b str) to acc outer)
+  (cond
+    ((not (pairp ps))
+     (reverse (if (null outer) acc (cons (cons 'let (cons (list (list (string-to-symbol b) to)) (reverse outer))) acc))))
+    ((xae-t12-lvl-p (car ps))
+     (xae-t12-lvl-lets (cdr ps) b to (cons (cons 'let (cons (list (list (cadr (car ps)) to)) (cddr (car ps)))) acc) outer))
+    (t (xae-t12-lvl-lets (cdr ps) b to acc (cons (car ps) outer)))))
 
 ;; Conjoins a refinement's predicates into one expression (implicit conjunction), or nil when there are none.
 (def xae-t12-conj (ps)
@@ -321,6 +357,34 @@
     (if (null ps)
       nil
       (cons (if (xae-t12-refine-p rawret smap tpset) (car rawret) rawret) (xae-t12-conj ps)))))
+
+;; Conjoins the predicates of a refined alias heading a two-element `-> (Alias pred)` return ahead of its inline
+;; predicate, given the `(base . pred)` split of that return: `-> (Port (< result 100))` checks `Port` as well, as the
+;; compiler's `xa-ref-rw-ret` does, where only the inline bound was checked and `(f 0)` passed `--check-contracts`.
+(def xae-t12-ret-alias2 (rp smap tpset)
+  (if (or (null (cdr rp)) (not (symbolp (car rp))) (null (car rp)))
+    rp
+    (let ((ps (xae-t12-preds-for (car rp) smap tpset 'result)))
+      (if (null ps) rp (cons (car rp) (xae-t12-conj (append ps (list (cdr rp)))))))))
+
+;; A type expression with every refinement replaced by its base type, at any depth: the type a trait or impl
+;; signature check compares, since the compiler desugars `(x Port)` and `(x (i64 r (> r 0)))` to an `i64` parameter
+;; plus a contract before it compares an impl against its trait. A `fn` parameter list is a list of types, never
+;; itself a refinement (`(i64 str (list i64))` only looks like one).
+(def xae-t12-unrefine (ty smap)
+  (cond
+    ((not (pairp ty)) ty)
+    ((xae-t12-refine-p ty smap (map)) (xae-t12-unrefine (car ty) smap))
+    ((and (symbolp (car ty)) (not (null (car ty))) (pairp (cdr ty)) (pairp (cadr ty))
+          (let ((h (string-downcase (str (car ty))))) (or (equal h "fn") (equal h "function"))))
+     (cons (car ty) (cons (xae-t12-unrefine-list (cadr ty) smap nil) (xae-t12-unrefine-list (cddr ty) smap nil))))
+    (t (xae-t12-unrefine-list ty smap nil))))
+
+;; Spine walk of `xae-t12-unrefine` over the elements of one type expression (a dotted tail is kept as it is).
+(def xae-t12-unrefine-list (xs smap acc)
+  (if (pairp xs)
+    (xae-t12-unrefine-list (cdr xs) smap (cons (xae-t12-unrefine (car xs) smap) acc))
+    (xae-rev-onto acc xs)))
 
 ;; Constructor `requires` clauses for a declaration's fields: each refined field's predicates rewritten onto that
 ;; field's own constructor parameter, in field order.
@@ -994,14 +1058,19 @@
     hs
     (xae-t12-hy-heads (cdr ps) smap (xae-t12-fv-scan (list (cons (car ps) (map))) nil nil hs smap 0))))
 
-;; Alias-contributed predicates of a binder annotation rewritten onto `to`: those of a refined alias name, or of the
-;; refined alias head of a compound annotation. Only they are written elsewhere and expanded here; an inline
-;; predicate belongs to its own use site and may mean that site's locals on purpose. Mirrors `xa-ref-alias-part`.
-(def xae-t12-alias-part (rawt smap to)
-  (cond
-    ((and (symbolp rawt) (not (null rawt))) (xae-t12-preds-for rawt smap (map) to))
-    ((and (pairp rawt) (symbolp (car rawt)) (not (null (car rawt)))) (xae-t12-preds-for (car rawt) smap (map) to))
-    (t nil)))
+;; Alias-contributed predicates of a binder or return annotation over `to`, one `(let ((b to)) p ...)` per chain level
+;; (`xae-t12-lvl-lets`): those of a refined alias name, of the refined alias base of an inline spec, or (`ret`) of the
+;; alias heading a two-element `(Alias pred)` return. A type parameter of `tpset` and any other annotation contribute
+;; nothing, and an inline predicate belongs to its own use site. Scanning each level under its own binder, never the
+;; renamed predicates, keeps `(p 1)` from reading as a call of `to`. Mirrors `xa-ref-alias-part`.
+(def xae-t12-alias-part (rawt smap tpset to (ret bool))
+  (let ((r (cond
+             ((and (symbolp rawt) (not (null rawt))) (xae-t12-refine-of rawt smap tpset))
+             ((not (and (pairp rawt) (symbolp (car rawt)) (not (null (car rawt))))) nil)
+             ((or (xae-t12-refine-p rawt smap tpset) (and ret (fx= (xae-proper-list-len-loop rawt 0) 2)))
+              (xae-t12-refine-of (car rawt) smap tpset))
+             (t nil))))
+    (if (null r) nil (xae-t12-lvl-lets (cdr r) (car r) to nil nil))))
 
 ;; First key of `ks` that the local set binds, or nil.
 (def xae-t12-hy-first-hit (ks locals)
@@ -1022,57 +1091,88 @@
                         ", which a local binding of the same name shadows there; rename that local"))))))
 
 ;; Hygiene of every refined-alias binder of a parameter or field list against the local set.
-(def xae-t12-hy-chk-binders (ps locals smap (ctx str))
+(def xae-t12-hy-chk-binders (ps locals smap tpset (ctx str))
   (cond
     ((not (pairp ps)) t)
     ((and (pairp (car ps)) (pairp (cdr (car ps))) (symbolp (car (car ps))) (not (null (car (car ps)))))
      (progn
-       (xae-t12-hy-chk (xae-t12-alias-part (cadr (car ps)) smap (car (car ps))) locals smap ctx)
-       (xae-t12-hy-chk-binders (cdr ps) locals smap ctx)))
-    (t (xae-t12-hy-chk-binders (cdr ps) locals smap ctx))))
+       (xae-t12-hy-chk (xae-t12-alias-part (cadr (car ps)) smap tpset (car (car ps)) nil) locals smap ctx)
+       (xae-t12-hy-chk-binders (cdr ps) locals smap tpset ctx)))
+    (t (xae-t12-hy-chk-binders (cdr ps) locals smap tpset ctx))))
 
 ;; Hygiene of one `def` / `defun` / `impl` or trait method: parameter predicates against the parameter names its
 ;; `requires` sees, the return predicate against those plus `result`. `(def f ((x Even) (even-p (fn (i64) bool))) ...)`
-;; accepted an odd `Even` through the caller's `even-p` under `--check-contracts`.
-(def xae-t12-hy-chk-def (f smap)
+;; accepted an odd `Even` through the caller's `even-p` under `--check-contracts`. Its generic type parameters, and
+;; `ctps` of an enclosing trait or parameterized impl, name no alias (`(def (id E) ((x E) (even-p i64)) ...)`).
+(def xae-t12-hy-chk-def (f smap ctps)
   (if (not (and (pairp (cdr f)) (pairp (cddr f))))
     t
     (let* ((ps (nth 2 f))
            (hdr (cadr f))
+           (tpset (if (pairp hdr) (map-merge ctps (xae-t12-hdr-tps (cdr hdr) (map))) ctps))
            (locals (xae-t12-fv-add-names ps (map)))
            (ctx (cat (string-downcase (str (car f))) " " (str (if (pairp hdr) (car hdr) hdr))))
            (after (cdr (cddr f))))
       (progn
-        (xae-t12-hy-chk-binders ps locals smap ctx)
+        (xae-t12-hy-chk-binders ps locals smap tpset ctx)
         (if (and (pairp after) (symbolp (car after)) (not (null (car after)))
                  (equal (string-downcase (str (car after))) "->") (pairp (cdr after)))
-          (xae-t12-hy-chk (xae-t12-alias-part (cadr after) smap 'result) (put locals "result" t) smap ctx)
+          (xae-t12-hy-chk (xae-t12-alias-part (cadr after) smap tpset 'result t) (put locals "result" t) smap ctx)
           t)))))
+
+;; Adds the lowercase name of each bare `a` or constrained `(a Ord ...)` entry of a header parameter list to `tps`,
+;; without raising on a malformed entry (declaration validation reports those). Mirrors `xa-ref-tp-names`.
+(def xae-t12-hdr-tps (ps tps)
+  (cond
+    ((not (pairp ps)) tps)
+    ((and (symbolp (car ps)) (not (null (car ps)))) (xae-t12-hdr-tps (cdr ps) (put tps (string-downcase (str (car ps))) t)))
+    ((and (pairp (car ps)) (symbolp (car (car ps))) (not (null (car (car ps)))))
+     (xae-t12-hdr-tps (cdr ps) (put tps (string-downcase (str (car (car ps)))) t)))
+    (t (xae-t12-hdr-tps (cdr ps) tps))))
+
+;; Type parameters a `trait` or parameterized `impl` form gives its members: `(trait (C a) ...)` and `(impl ((a Ord))
+;; (Ord (list a)) ...)` bind `a` in every method signature and body. Mirrors the compiler's `xa-ref-scope-tps`.
+(def xae-t12-ctr-tps (f (hn str))
+  (cond
+    ((and (equal hn "trait") (pairp (cdr f)) (pairp (cadr f))) (xae-t12-hdr-tps (cdr (cadr f)) (map)))
+    ((and (equal hn "impl") (pairp (cdr f)) (pairp (cddr f)) (pairp (cadr f)) (pairp (nth 2 f))
+          (symbolp (car (nth 2 f))) (not (null (car (nth 2 f))))
+          (not (let ((h (string-downcase (str (car (nth 2 f)))))) (or (equal h "def") (equal h "defun")))))
+     (xae-t12-hdr-tps (cadr f) (map)))
+    (t (map))))
 
 ;; Hygiene of a `struct` or ADT variant's refined-alias fields: the generated constructor's `requires` sees every field
 ;; name, and the compiler's generated accessor `ensures` binds `result`.
-(def xae-t12-hy-chk-fields (fs smap (ctx str))
-  (xae-t12-hy-chk-binders fs (put (xae-t12-fv-add-names fs (map)) "result" t) smap ctx))
+(def xae-t12-hy-chk-fields (fs smap tpset (ctx str))
+  (xae-t12-hy-chk-binders fs (put (xae-t12-fv-add-names fs (map)) "result" t) smap tpset ctx))
 
-;; Hygiene of one `struct` / `defstruct`, its grouped field-list syntax unwrapped exactly as the evaluator does.
+;; Hygiene of one `struct` / `defstruct`, its grouped field-list syntax unwrapped exactly as the evaluator does; its own
+;; type parameters name no alias.
 (def xae-t12-hy-chk-struct (f smap)
   (if (not (pairp (cdr f)))
     t
     (let* ((hinfo (xae-parse-type-hdr (cadr f) "Struct error"))
            (tpset (xae-tparam-set (at hinfo 2) (map))))
-      (xae-t12-hy-chk-fields (xae-defstruct-raw-fields (cddr f) tpset smap) smap
+      (xae-t12-hy-chk-fields (xae-defstruct-raw-fields (cddr f) tpset smap) smap tpset
         (cat "struct " (string-downcase (at hinfo 0)))))))
 
-;; Hygiene of every variant of one `data` declaration.
-(def xae-t12-hy-chk-vars (vs smap (ctx str))
+;; Hygiene of every variant of one `data` declaration under its type parameters `tpset`.
+(def xae-t12-hy-chk-vars (vs smap tpset (ctx str))
   (cond
     ((not (pairp vs)) t)
-    ((pairp (car vs)) (progn (xae-t12-hy-chk-fields (cdr (car vs)) smap ctx) (xae-t12-hy-chk-vars (cdr vs) smap ctx)))
-    (t (xae-t12-hy-chk-vars (cdr vs) smap ctx))))
+    ((pairp (car vs))
+     (progn (xae-t12-hy-chk-fields (cdr (car vs)) smap tpset ctx) (xae-t12-hy-chk-vars (cdr vs) smap tpset ctx)))
+    (t (xae-t12-hy-chk-vars (cdr vs) smap tpset ctx))))
+
+;; Hygiene of one `data` declaration.
+(def xae-t12-hy-chk-data (f smap)
+  (let ((hinfo (xae-parse-type-hdr (cadr f) "Data error")))
+    (xae-t12-hy-chk-vars (cddr f) smap (xae-tparam-set (at hinfo 2) (map)) (cat "data " (string-downcase (at hinfo 0))))))
 
 ;; Applies the contract hygiene checks to every definition, `impl` / trait method, `struct` and `data` declaration
-;; of an expanded program, inside `progn` and `__xa_mod_top` wrappers alike.
-(def xae-t12-hy-program (forms smap)
+;; of an expanded program, inside `progn` and `__xa_mod_top` wrappers alike; `ctps` are the type parameters of an
+;; enclosing trait or parameterized impl.
+(def xae-t12-hy-program (forms smap ctps)
   (if (not (pairp forms))
     t
     (let ((f (car forms)))
@@ -1080,19 +1180,18 @@
         (if (and (pairp f) (symbolp (car f)) (not (null (car f))) (xae-proper-list-p f))
           (let ((hn (string-downcase (str (car f)))))
             (cond
-              ((or (equal hn "progn") (equal hn "module") (equal hn "impl") (equal hn "trait"))
-               (xae-t12-hy-program (cdr f) smap))
+              ((or (equal hn "progn") (equal hn "module")) (xae-t12-hy-program (cdr f) smap ctps))
+              ((or (equal hn "impl") (equal hn "trait"))
+               (xae-t12-hy-program (cdr f) smap (map-merge ctps (xae-t12-ctr-tps f hn))))
               ((and (equal hn "__xa_mod_top") (fx>= (xae-proper-list-len-loop f 0) 3))
-               (xae-t12-hy-program (list (nth 2 f)) smap))
+               (xae-t12-hy-program (list (nth 2 f)) smap ctps))
               ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
-               (xae-t12-hy-chk-def f smap))
+               (xae-t12-hy-chk-def f smap ctps))
               ((or (equal hn "struct") (equal hn "defstruct")) (xae-t12-hy-chk-struct f smap))
-              ((and (equal hn "data") (pairp (cdr f)))
-               (xae-t12-hy-chk-vars (cddr f) smap
-                 (cat "data " (string-downcase (at (xae-parse-type-hdr (cadr f) "Data error") 0)))))
+              ((and (equal hn "data") (pairp (cdr f))) (xae-t12-hy-chk-data f smap))
               (t t)))
           t)
-        (xae-t12-hy-program (cdr forms) smap)))))
+        (xae-t12-hy-program (cdr forms) smap ctps)))))
 
 ;;; ---- exported refined aliases (mirrors the compiler's `xa-ref-chk-exported`) ----
 
@@ -1172,5 +1271,5 @@
     (progn
       (xae-t12-chk-aliases forms vmap (xae-t12-collect-ref-aliases forms smap (map)))
       (if (fx= (len privmap) 0) t (xae-t12-chk-exported forms smap privmap))
-      (xae-t12-hy-program forms vmap)
+      (xae-t12-hy-program forms vmap (map))
       (xae-t12-walk-list forms (map) (xae-t12-collect-noms forms (map) smap) smap))))
