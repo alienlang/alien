@@ -18,6 +18,7 @@
     ((equal nm "t9c") (xae-test-t9c))
     ((equal nm "t11") (xae-test-t11))
     ((equal nm "t12") (xae-test-t12))
+    ((equal nm "t15") (xae-test-t15))
     ((equal nm "parity") (xae-test-parity))
     (t nil)))
 
@@ -547,7 +548,7 @@
        (type (Pair2 a) (pair a a))
        (type Quad (Pair2 (Pair2 Score)))
        (type (Multi a b) (values a b))
-       (struct Record (hi Score) (env Env))
+       (struct RecordT (hi Score) (env Env))
        (data Entry (EScore (s Score)) (EEmpty))
        (def add-score ((a Score) (b Score)) -> Score (+ a b))
        (def (tbl-get v) ((t (Table v)) (k str)) -> v (map-get t k))
@@ -555,14 +556,14 @@
        (def (dup2 a) ((x a)) -> (Multi a a) (values x x))
        (let* (((e Env) (map \"x\" 10))
               ((q Quad) (cons (cons 1 2) (cons 3 4)))
-              (r (make-record 99 e))
+              (r (make-recordt 99 e))
               (en (EScore 7)))
          (bind (u v) (dup2 5)
            (list (add-score 3 4)
                  (tbl-get e \"x\")
                  (mk-pair2 8)
                  (car (car q))
-                 (record-hi r)
+                 (recordt-hi r)
                  (escore-s en)
                  (+ u v))))"
       (list 7 10 (cons 8 8) 1 99 7 10))
@@ -2021,9 +2022,9 @@
         (xae-run-all-suites (cdr suites) (cons nm passed) failed)
         (xae-run-all-suites (cdr suites) passed (cons nm failed))))))
 
-;; Runs all 18 built-in reference-evaluator verification suites for CLI --self-test (parity last).
+;; Runs all 19 built-in reference-evaluator verification suites for CLI --self-test (parity last).
 (def xae-run-self-test () -> i64 (!io !fs !net !exec !actors !jit !try)
   (xae-run-all-suites
     (list "vec" "mv" "fx" "case" "pmap" "bytes" "str" "vis" "jit" "actor" "dist" "sys" "v2" "sprint234" "t9c" "t11"
-          "t12" "parity")
+          "t12" "t15" "parity")
     nil nil))

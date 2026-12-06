@@ -148,7 +148,8 @@
 
 ;; Heads that already spell a parameterized constructor or a quoted singleton, so they never base a refinement.
 (def xae-t12-refine-bad-head-p ((s str)) -> bool
-  (or (xae-builtin-type-ctor-p s) (xae-typed-vec-head-p s) (equal s "quote")))
+  (or (xae-builtin-type-ctor-p s) (xae-typed-vec-head-p s) (equal s "quote")
+      (equal s "record") (equal s "!record")))
 
 ;; True when every element of a proper list is a pair, the shape each refinement predicate must have.
 (def xae-t12-all-pairs-p (xs) -> bool
@@ -266,7 +267,9 @@
     (let ((inner (xae-t12-preds-for (cadr texpr) smap tpset to)))
       (if (null inner) nil (list (list 'if (list 'null to) t (xae-t12-conj inner)))))
     (let ((r (xae-t12-refine-of texpr smap tpset)))
-      (if (null r) nil (xae-t12-subst-preds (cdr r) (car r) to nil)))))
+      (if (null r)
+        (xae-t15-rec-refine-preds texpr smap tpset to)
+        (xae-t12-subst-preds (cdr r) (car r) to nil)))))
 
 ;; Conjoins a refinement's predicates into one expression (implicit conjunction), or nil when there are none.
 (def xae-t12-conj (ps)
