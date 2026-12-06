@@ -1076,6 +1076,10 @@ function xavInstRwMasks(ins) {
     {
       return [xavBit(nth(2n, ins)), 0n, 0n, xavBit(nth(1n, ins))];
     }
+    case 180n:
+    {
+      return [0n, 0n, 0n, xavBit(nth(1n, ins))];
+    }
     case 82n:
     case 83n:
     case 85n:
@@ -1096,6 +1100,7 @@ function xavInstRwMasks(ins) {
     case 159n:
     case 160n:
     case 179n:
+    case 181n:
     {
       const d = nth(1n, ins);
       const s = nth(2n, ins);
@@ -2257,6 +2262,8 @@ function xavGprWriteSuperset(ins) {
     case 176n:
     case 178n:
     case 179n:
+    case 180n:
+    case 181n:
     {
       return 0n;
     }

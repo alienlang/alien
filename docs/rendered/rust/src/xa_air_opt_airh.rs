@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 181 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3312,19 +3312,187 @@ pub fn xa_air_opt_h_inline_clone_blks_rpo_tc(crpo: Val, cblocks: Val, bname_map:
     }
 }
 
-/// Makes one continuation parameter per call result; instruction-wide facts are only carried for scalar calls.
-pub fn xa_air_opt_h_inline_post_params(dsts: Val, facts: Val, acc: Val) -> Val {
+/// Operand is provably "fix"-tagged: fixnum-fitting `imm-i`, or SSA `var` whose valtbl facts carry "fix".
+pub fn xa_air_opt_h_op_proven_fix_p(opnd: Val, valtbl: Val) -> Val {
+    let tag = xa_air_v_op_tag(opnd);
+    if al_eq(tag, sym("imm-i")) {
+        let v = xa_air_v_op_arg1(opnd);
+        (if numberp(v) { (if (!f64p(v)) { xa_air_l_fixnum_fits(v) } else { None }) } else { None })
+    } else if al_eq(tag, sym("var")) {
+        xa_air_v_has_fact_p(xa_air_v_val_facts(xa_air_v_op_arg1(opnd), valtbl), "fix")
+    } else {
+        None
+    }
+}
+
+/// Builds a list of n booleans, all `v` (v=t seeds GFP all-true, v=nil marks unprovable exits).
+pub fn xa_air_opt_h_mkbs(n: Val, v: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else {
+        xa_air_opt_h_mkbs(al_wrap((n - 1)), v, cons(v, acc))
+    }
+}
+
+/// Pairwise-AND of two equal-length boolean lists.
+pub fn xa_air_opt_h_and_bools(xs: Val, ys: Val, acc: Val) -> Val {
+    if (xs.is_none() || ys.is_none()) {
+        reverse(acc)
+    } else {
+        xa_air_opt_h_and_bools(tail(xs), tail(ys), cons((if al_truthy(&(head(xs))) { head(ys) } else { None }), acc))
+    }
+}
+
+/// Per-slot fix booleans for a `ret` operand list; args shorter than nrets fill with nil.
+pub fn xa_air_opt_h_ret_args_fix(args: Val, valtbl: Val, i: Val, nrets: Val, acc: Val) -> Val {
+    if (i >= nrets) {
+        reverse(acc)
+    } else {
+        let a = (if (i < xa_list_len(args)) { nth(i, args) } else { None });
+        xa_air_opt_h_ret_args_fix(args, valtbl, al_wrap((i + 1)), nrets, cons((if (!a.is_none()) { xa_air_opt_h_op_proven_fix_p(a, valtbl) } else { None }), acc))
+    }
+}
+
+/// Per-slot fix booleans for one exit (`ret` or direct `tailcall`/`tailcall.u`); nil if target unprovable.
+pub fn xa_air_opt_h_ret_slot_fix(term: Val, valtbl: Val, fn_fix_map: Val, nrets: Val) -> Val {
+    let op = xa_air_term_op(term).to_string();
+    let args = xa_air_term_args(term);
+    if (op == "ret") {
+        xa_air_opt_h_ret_args_fix(args, valtbl, 0, nrets, None)
+    } else if ((op == "tailcall") || (op == "tailcall.u")) {
+        let cn = if (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
+            xa_air_v_op_arg1(head(args)).to_string()
+        } else {
+            None
+        };
+        let entry = (if cn.is_none() { None } else { fn_fix_map.get(cn) });
+        if ((!entry.is_none()) && (xa_list_len(entry) == nrets)) {
+            entry
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Visits every block of one function AND-ing per-slot fix contributions across all exits. Internal
+/// terminators (jump/br/switch/null) contribute nothing; unknown exits (tailcall.clo etc.) force all-false.
+pub fn xa_air_opt_h_fn_slot_fix_visit_blks(blocks: Val, b: Val, nb: Val, valtbl: Val, fn_fix_map: Val, nrets: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        if acc.is_none() {
+            xa_air_opt_h_mkbs(nrets, None, None)
+        } else {
+            acc
+        }
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let term = xa_air_blk_term(blk);
+        let op = (if term.is_none() { None } else { xa_air_term_op(term).to_string() });
+        if (op.is_none() || (op == "jump") || (op == "br") || (op == "switch")) {
+            xa_air_opt_h_fn_slot_fix_visit_blks(blocks, al_wrap((b + 1)), nb, valtbl, fn_fix_map, nrets, acc)
+        } else if ((op == "ret") || (op == "tailcall") || (op == "tailcall.u")) {
+            let this = xa_air_opt_h_ret_slot_fix(term, valtbl, fn_fix_map, nrets);
+            let this2 = (if this.is_none() { xa_air_opt_h_mkbs(nrets, None, None) } else { this });
+            let nacc = (if acc.is_none() { this2 } else { xa_air_opt_h_and_bools(acc, this2, None) });
+            xa_air_opt_h_fn_slot_fix_visit_blks(blocks, al_wrap((b + 1)), nb, valtbl, fn_fix_map, nrets, nacc)
+        } else {
+            xa_air_opt_h_mkbs(nrets, None, None)
+        }
+    }
+}
+
+/// Seeds GFP with all-true booleans for every local fn with at least one return.
+pub fn xa_air_opt_h_fn_slot_fix_init(funcs: Val, acc: Val) -> Val {
+    if funcs.is_none() {
+        acc
+    } else {
+        let fn_ = head(funcs);
+        let nrets = xa_list_len(xa_air_fn_rets(fn_));
+        xa_air_opt_h_fn_slot_fix_init(tail(funcs), if (nrets <= 0) {
+            acc
+        } else {
+            map_put(acc, xa_air_fn_name(fn_), xa_air_opt_h_mkbs(nrets, true, None))
+        })
+    }
+}
+
+/// One GFP sweep: recomputes every fn's per-slot fix bool list using `prev-map` for tailcall lookups.
+pub fn xa_air_opt_h_fn_slot_fix_iter(funcs: Val, acc: Val, chg: Val, prev_map: Val) -> Val {
+    if funcs.is_none() {
+        cons(acc, chg)
+    } else {
+        let fn_ = head(funcs);
+        let nrets = xa_list_len(xa_air_fn_rets(fn_));
+        if (nrets <= 0) {
+            xa_air_opt_h_fn_slot_fix_iter(tail(funcs), acc, chg, prev_map)
+        } else {
+            let bs = xa_air_opt_h_fn_slot_fix_visit_blks(xa_air_fn_blocks(fn_), 0, xa_air_fn_blocks(fn_).len(), xa_air_fn_valtbl(fn_), prev_map, nrets, None);
+            let name = xa_air_fn_name(fn_);
+            let diff = (!(prev_map.get(name) == bs));
+            xa_air_opt_h_fn_slot_fix_iter(tail(funcs), map_put(acc, name, bs), (if al_truthy(&(chg)) { chg } else { diff }), prev_map)
+        }
+    }
+}
+
+/// Bounded (<=8 sweeps) GFP of `fn-name -> (list bool_0 ...)`; AND across every returning exit so a slot's
+/// bool goes from t to nil as soon as any ret returns a non-proven-fix value or any tailcall targets a
+/// function whose matching slot is not proven fix.
+pub fn xa_air_opt_h_fn_slot_fix_fp(funcs: Val, prev: Val, iter: Val, maxi: Val) -> Val {
+    if (iter >= maxi) {
+        HashMap::new()
+    } else {
+        let r = xa_air_opt_h_fn_slot_fix_iter(funcs, HashMap::new(), None, prev);
+        if (!al_truthy(&(tail(r)))) {
+            head(r)
+        } else {
+            xa_air_opt_h_fn_slot_fix_fp(funcs, head(r), al_wrap((iter + 1)), maxi)
+        }
+    }
+}
+
+/// Public builder: returns the converged fn-slot-fix-map keyed by local fn name.
+pub fn xa_air_opt_h_fn_slot_fix_build(funcs: Val) -> Val {
+    xa_air_opt_h_fn_slot_fix_fp(funcs, xa_air_opt_h_fn_slot_fix_init(funcs, HashMap::new()), 0, 8)
+}
+
+/// Translates per-slot fix booleans into a list of facts lists; each slot is `("fix")` when proven, else nil.
+pub fn xa_air_opt_h_inline_mv_slot_facts(fix_bs: Val, dsts: Val, acc: Val) -> Val {
+    if dsts.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_opt_h_inline_mv_slot_facts((if pairp(fix_bs) { tail(fix_bs) } else { None }), tail(dsts), cons((if (pairp(fix_bs) && al_truthy(&(head(fix_bs)))) { vec!["fix"] } else { None }), acc))
+    }
+}
+
+/// Per-slot facts list for continuation params: scalar calls keep instr facts on the single dst;
+/// multi-value calls consult `fn-fix-m` so proven-fix return slots retain their refinement across inlining.
+pub fn xa_air_opt_h_inline_post_slot_facts(dsts: Val, callee_name: Val, fn_fix_m: Val, scalar_facts: Val) -> Val {
+    if dsts.is_none() {
+        None
+    } else if tail(dsts).is_none() {
+        vec![scalar_facts]
+    } else {
+        xa_air_opt_h_inline_mv_slot_facts(fn_fix_m.get(callee_name), dsts, None)
+    }
+}
+
+/// Makes one continuation parameter per call result; `per-slot-facts` lists the facts attached to each dst in
+/// order. Scalar calls use the instruction's full fact list; multi-value calls use per-slot fix bits from
+/// `fn-fix-m` so proven-fix return slots retain their refinement across the inlined boundary.
+pub fn xa_air_opt_h_inline_post_params(dsts: Val, per_slot_facts: Val, acc: Val) -> Val {
     if dsts.is_none() {
         reverse(acc)
     } else {
         let d0 = head(dsts);
-        xa_air_opt_h_inline_post_params(tail(dsts), None, cons(vec![xa_air_v_dst_name(d0), xa_air_v_dst_type(d0), facts], acc))
+        let sf = (if pairp(per_slot_facts) { head(per_slot_facts) } else { None });
+        xa_air_opt_h_inline_post_params(tail(dsts), (if pairp(per_slot_facts) { tail(per_slot_facts) } else { None }), cons(vec![xa_air_v_dst_name(d0), xa_air_v_dst_type(d0), sf], acc))
     }
 }
 
 /// Splices eligible direct calls or splits the caller block around a cloned DAG, enforcing call guards,
 /// types and a caller growth budget of 360 for pure callees or 200 for impure ones.
-pub fn xa_air_opt_h_inline_insts(insts: Val, i: Val, n: Val, caller_name: Val, caller_caps: Val, cand_map: Val, cur_bid: Val, cur_bname: Val, cur_bparams: Val, cur_battrs: Val, orig_nb: Val, used_names: Val, cur_vt: Val, cnt: Val, used_bnames: Val, b_cnt: Val, next_bid: Val, ret_subst: Val, added: Val, blks_m: Val, extra_blks_m: Val, acc: Val, chg: Val) -> Val {
+pub fn xa_air_opt_h_inline_insts(insts: Val, i: Val, n: Val, caller_name: Val, caller_caps: Val, cand_map: Val, fn_fix_m: Val, cur_bid: Val, cur_bname: Val, cur_bparams: Val, cur_battrs: Val, orig_nb: Val, used_names: Val, cur_vt: Val, cnt: Val, used_bnames: Val, b_cnt: Val, next_bid: Val, ret_subst: Val, added: Val, blks_m: Val, extra_blks_m: Val, acc: Val, chg: Val) -> Val {
     if (i >= n) {
         vec![
             xa_air_list_to_vec(reverse(acc)),
@@ -3374,7 +3542,7 @@ pub fn xa_air_opt_h_inline_insts(insts: Val, i: Val, n: Val, caller_name: Val, c
             None
         };
         if callee.is_none() {
-            xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, cur_bid, cur_bname, cur_bparams, cur_battrs, orig_nb, used_names, cur_vt, cnt, used_bnames, b_cnt, next_bid, ret_subst, added, blks_m, extra_blks_m, cons(ins, acc), (if al_truthy(&(chg)) { chg } else { sub_chg }))
+            xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, fn_fix_m, cur_bid, cur_bname, cur_bparams, cur_battrs, orig_nb, used_names, cur_vt, cnt, used_bnames, b_cnt, next_bid, ret_subst, added, blks_m, extra_blks_m, cons(ins, acc), (if al_truthy(&(chg)) { chg } else { sub_chg }))
         } else {
             let callee_caps = {
                 let c = xa_air_fn_caps(callee);
@@ -3414,7 +3582,7 @@ pub fn xa_air_opt_h_inline_insts(insts: Val, i: Val, n: Val, caller_name: Val, c
                 None
             };
             if can_inline.is_none() {
-                xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, cur_bid, cur_bname, cur_bparams, cur_battrs, orig_nb, used_names, cur_vt, cnt, used_bnames, b_cnt, next_bid, ret_subst, added, blks_m, extra_blks_m, cons(ins, acc), (if al_truthy(&(chg)) { chg } else { sub_chg }))
+                xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, fn_fix_m, cur_bid, cur_bname, cur_bparams, cur_battrs, orig_nb, used_names, cur_vt, cnt, used_bnames, b_cnt, next_bid, ret_subst, added, blks_m, extra_blks_m, cons(ins, acc), (if al_truthy(&(chg)) { chg } else { sub_chg }))
             } else if (cnb == 1) {
                 let cinsts = xa_air_blk_insts(cblk0);
                 let cni = cinsts.len();
@@ -3425,7 +3593,7 @@ pub fn xa_air_opt_h_inline_insts(insts: Val, i: Val, n: Val, caller_name: Val, c
                 let srets = xa_air_opt_h_inline_subst_ops(ret_args, nth(3, cl), None);
                 let br = xa_air_opt_h_inline_bind_rets(dsts, srets, csrc, ret_subst, nth(4, cl), 0);
                 let net_added = al_wrap((al_wrap((cni + al_wrap((nth(5, bp) + nth(2, br))))) - 1));
-                xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, cur_bid, cur_bname, cur_bparams, cur_battrs, orig_nb, nth(0, cl), nth(1, cl), nth(2, cl), used_bnames, b_cnt, next_bid, nth(0, br), al_wrap((added + net_added)), blks_m, extra_blks_m, nth(1, br), true)
+                xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, fn_fix_m, cur_bid, cur_bname, cur_bparams, cur_battrs, orig_nb, nth(0, cl), nth(1, cl), nth(2, cl), used_bnames, b_cnt, next_bid, nth(0, br), al_wrap((added + net_added)), blks_m, extra_blks_m, nth(1, br), true)
             } else {
                 let csrc = xa_air_inst_src(ins);
                 let bp = xa_air_opt_h_inline_bind_params(cparams, cargs, csrc, used_names, cur_vt, cnt, HashMap::new(), acc, 0);
@@ -3464,23 +3632,23 @@ pub fn xa_air_opt_h_inline_insts(insts: Val, i: Val, n: Val, caller_name: Val, c
                 let ex2 = nth(5, clb);
                 let post_bid = next_bid1;
                 let next_bid2 = al_wrap((post_bid + 1));
-                let post_params = xa_air_opt_h_inline_post_params(dsts, (if tail(dsts).is_none() { xa_air_inst_facts(ins) } else { None }), None);
+                let post_params = xa_air_opt_h_inline_post_params(dsts, xa_air_opt_h_inline_post_slot_facts(dsts, xa_air_fn_name(callee), fn_fix_m, xa_air_inst_facts(ins)), None);
                 let net_added = al_wrap((tot_cni + al_wrap((bp_emit + cnb))));
-                xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, post_bid, post_bn, post_params, None, orig_nb, u2, vt2, cnt2, ub2, bc2, next_bid2, ret_subst, al_wrap((added + net_added)), blks_m1, ex2, None, true)
+                xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, fn_fix_m, post_bid, post_bn, post_params, None, orig_nb, u2, vt2, cnt2, ub2, bc2, next_bid2, ret_subst, al_wrap((added + net_added)), blks_m1, ex2, None, true)
             }
         }
     }
 }
 
 /// Walks caller blocks in RPO order to inline calls, rewrite terminators with ret-subst, and collect split blocks.
-pub fn xa_air_opt_h_inline_rpo_loop(rpo: Val, blocks: Val, orig_nb: Val, caller_name: Val, caller_caps: Val, cand_map: Val, used_names: Val, cur_vt: Val, cnt: Val, used_bnames: Val, b_cnt: Val, next_bid: Val, ret_subst: Val, added: Val, blks_m: Val, extra_blks_m: Val) -> Val {
+pub fn xa_air_opt_h_inline_rpo_loop(rpo: Val, blocks: Val, orig_nb: Val, caller_name: Val, caller_caps: Val, cand_map: Val, fn_fix_m: Val, used_names: Val, cur_vt: Val, cnt: Val, used_bnames: Val, b_cnt: Val, next_bid: Val, ret_subst: Val, added: Val, blks_m: Val, extra_blks_m: Val) -> Val {
     if rpo.is_none() {
         vec![ret_subst, blks_m, extra_blks_m, next_bid]
     } else {
         let b = head(rpo);
         let blk = al_vec_ref(blocks, b);
         let insts = xa_air_blk_insts(blk);
-        let ir = xa_air_opt_h_inline_insts(insts, 0, insts.len(), caller_name, caller_caps, cand_map, b, xa_air_blk_name(blk), xa_air_blk_params(blk), xa_air_blk_attrs(blk), orig_nb, used_names, cur_vt, cnt, used_bnames, b_cnt, next_bid, ret_subst, added, blks_m, extra_blks_m, None, None);
+        let ir = xa_air_opt_h_inline_insts(insts, 0, insts.len(), caller_name, caller_caps, cand_map, fn_fix_m, b, xa_air_blk_name(blk), xa_air_blk_params(blk), xa_air_blk_attrs(blk), orig_nb, used_names, cur_vt, cnt, used_bnames, b_cnt, next_bid, ret_subst, added, blks_m, extra_blks_m, None, None);
         let ninsts = nth(0, ir);
         let fin_bid = nth(1, ir);
         let fin_bn = nth(2, ir);
@@ -3511,7 +3679,7 @@ pub fn xa_air_opt_h_inline_rpo_loop(rpo: Val, blocks: Val, orig_nb: Val, caller_
             blks_m1
         };
         let nex = (if (fin_bid >= orig_nb) { map_put(ex1, fin_bid, fin_blk) } else { ex1 });
-        xa_air_opt_h_inline_rpo_loop(tail(rpo), blocks, orig_nb, caller_name, caller_caps, cand_map, u1, vt1, cnt1, ub1, bc1, nbid1, rsub1, add1, nblks_m, nex)
+        xa_air_opt_h_inline_rpo_loop(tail(rpo), blocks, orig_nb, caller_name, caller_caps, cand_map, fn_fix_m, u1, vt1, cnt1, ub1, bc1, nbid1, rsub1, add1, nblks_m, nex)
     }
 }
 
@@ -3534,7 +3702,7 @@ pub fn xa_air_opt_h_inline_append_extra(b: Val, end_b: Val, extra_blks_m: Val, a
 }
 
 /// Runs bounded leaf and small-DAG AIR-H inlining on one caller function and rebuilds metadata if modified.
-pub fn xa_air_opt_h_inline_fn(fn_: Val, cand_map: Val) -> Val {
+pub fn xa_air_opt_h_inline_fn(fn_: Val, cand_map: Val, fn_fix_m: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
     if (nb <= 0) {
@@ -3559,7 +3727,7 @@ pub fn xa_air_opt_h_inline_fn(fn_: Val, cand_map: Val) -> Val {
             }
         };
         let rpo = (if (nb == 1) { vec![0] } else { head(xa_air_opt_blks_rpo(blocks, xa_air_fn_blkidx(fn_))) });
-        let rr = xa_air_opt_h_inline_rpo_loop(rpo, blocks, nb, xa_air_fn_name(fn_), caller_caps, cand_map, used_names, valtbl, 0, used_bnames, 0, nb, HashMap::new(), 0, HashMap::new(), HashMap::new());
+        let rr = xa_air_opt_h_inline_rpo_loop(rpo, blocks, nb, xa_air_fn_name(fn_), caller_caps, cand_map, fn_fix_m, used_names, valtbl, 0, used_bnames, 0, nb, HashMap::new(), 0, HashMap::new(), HashMap::new());
         let ret_subst = nth(0, rr);
         let blks_m = nth(1, rr);
         let extra_blks_m = nth(2, rr);
@@ -3588,7 +3756,7 @@ pub fn xa_air_opt_h_inline_fn(fn_: Val, cand_map: Val) -> Val {
 }
 
 /// Applies AIR-H inlining to every function in a module's function list, preserving list identity when unchanged.
-pub fn xa_air_opt_h_inline_fns_loop(fns: Val, orig: Val, cand_map: Val, acc: Val, chg: Val) -> Val {
+pub fn xa_air_opt_h_inline_fns_loop(fns: Val, orig: Val, cand_map: Val, fn_fix_m: Val, acc: Val, chg: Val) -> Val {
     if fns.is_none() {
         if al_truthy(&(chg)) {
             reverse(acc)
@@ -3597,8 +3765,8 @@ pub fn xa_air_opt_h_inline_fns_loop(fns: Val, orig: Val, cand_map: Val, acc: Val
         }
     } else {
         let fn_ = head(fns);
-        let nfn = xa_air_opt_h_inline_fn(fn_, cand_map);
-        xa_air_opt_h_inline_fns_loop(tail(fns), orig, cand_map, cons(nfn, acc), (if al_truthy(&(chg)) { chg } else { (!(al_eq(nfn, fn_))) }))
+        let nfn = xa_air_opt_h_inline_fn(fn_, cand_map, fn_fix_m);
+        xa_air_opt_h_inline_fns_loop(tail(fns), orig, cand_map, fn_fix_m, cons(nfn, acc), (if al_truthy(&(chg)) { chg } else { (!(al_eq(nfn, fn_))) }))
     }
 }
 
@@ -3799,7 +3967,8 @@ pub fn xa_air_opt_h_inline_local_fns(funcs: Val, data_kinds: Val) -> Val {
         } else {
             xa_air_opt_h_inline_build_cands(devirt_fns, data_kinds, HashMap::new())
         };
-        let pass1 = xa_air_opt_h_inline_fns_loop(devirt_fns, devirt_fns, cand_map2, None, None);
+        let fix_m1 = xa_air_opt_h_fn_slot_fix_build(devirt_fns);
+        let pass1 = xa_air_opt_h_inline_fns_loop(devirt_fns, devirt_fns, cand_map2, fix_m1, None, None);
         if al_eq(pass1, devirt_fns) {
             pass1
         } else {
@@ -3814,10 +3983,11 @@ pub fn xa_air_opt_h_inline_local_fns(funcs: Val, data_kinds: Val) -> Val {
             } else {
                 xa_air_opt_h_inline_build_cands(devirt2, data_kinds, HashMap::new())
             };
+            let fix_m2 = xa_air_opt_h_fn_slot_fix_build(devirt2);
             if (cand_map3.len() == 0) {
                 devirt2
             } else {
-                xa_air_opt_h_inline_fns_loop(devirt2, devirt2, cand_map3, None, None)
+                xa_air_opt_h_inline_fns_loop(devirt2, devirt2, cand_map3, fix_m2, None, None)
             }
         }
     }
