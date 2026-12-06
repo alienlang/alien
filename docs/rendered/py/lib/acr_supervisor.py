@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 37 fns, 1 structs | 25 effectful]
+# [Alien pure view (python) | 37 fns, 1 structs | 24 effectful]
 # effects: spawn=2
 from __future__ import annotations
 from dataclasses import dataclass
@@ -168,7 +168,6 @@ def acr_supervisor__sup_id_mem_p[A](cid: A, seen: list[A]) -> bool:
 # Validate every legacy child spec synchronously before spawning: proper spec list, exact
 # (list id fn args) shape, callable fn, proper args list, and unique child ids across the supervisor.
 # local
-# !caps: !dyn
 def acr_supervisor__sup_validate_specs[E](specs: list[E], seen: list[E]) -> bool:
     if (specs is None):
         return True

@@ -1,0 +1,378 @@
+;;; lib/exp/web/data.aln -- Hardened MVCC LeaseAuthority (caller-verified reads, safe force-kill, inline TTL sweep)
+;;; Compile with: build/alien --acr --strict-types --lib-dir lib ...
+;;; Hardening guarantees:
+;;;   - Raw LeaseCmd, LeaseReply, and make-dbreadcap/make-dbwritecap are UNEXPORTED; typed reply variants
+;;;     prevent cross-message mix-ups in caller mailboxes.
+;;;   - lease-release(cap, force-kill=t) removes caller from readers FIRST so owner NEVER self-kills!
+;;;   - lease-check-read verifies caller is a REGISTERED reader on the lease (authority can fence it!).
+;;;   - Monotonic next-sweep-ms runs TTL expiry INLINE on every message even under continuous mailbox load
+;;;     (not just on idle :after timeouts).
+;;;   - LeaseStop kills all remaining readers and loops re-killing/waiting until EVERY reader emits DOWN
+;;;     before exiting (zero un-fenced pin abandonment even if a reader is temporarily in dirty I/O).
+
+(module exp.web.data
+  (export
+    DbReadCap dbreadcap-lease-id dbreadcap-tenant dbreadcap-principal dbreadcap-snap-tx dbreadcap-deadline-ms
+    DbWriteCap dbwritecap-tenant dbwritecap-principal dbwritecap-table
+    LeaseCmd
+    lease-authority-start lease-acquire lease-add-reader lease-done-reader lease-check-read
+    lease-release lease-expire-ttl lease-pinned-count lease-stop
+    MvccStore mvcc-new mvcc-put mvcc-get-at mvcc-current-tx)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_supervisor :as sup)
+
+  ;; Minted tenant-scoped read handle carrying unforgeable 60-bit authority tag (make-dbreadcap unexported).
+  (struct DbReadCap
+    (lease-id i64)
+    (tenant str)
+    (principal str)
+    (snap-tx i64)
+    (deadline-ms i64)
+    (auth-tag i64))
+
+  ;; Minted tenant-scoped write handle (make-dbwritecap unexported).
+  (struct DbWriteCap
+    (tenant str)
+    (principal str)
+    (table str)
+    (auth-tag i64))
+
+  ;; Internal per-lease MVCC state tracking owner PID, auth tag, and all registered reader PIDs.
+  (struct LeaseEntry
+    (id i64)
+    (owner (pid sym))
+    (tag i64)
+    (snap-tx i64)
+    (deadline-ms i64)
+    (revoked bool)
+    (readers (list (pid sym)))
+    (pinned bool))
+
+  ;; Tagged reply ADT carrying unique request ID ref so a late timed-out reply can NEVER satisfy a later call!
+  (data LeaseReply
+    (LRepCap (ref i64) (v (res/Result DbReadCap str)))
+    (LRepRes (ref i64) (v (res/Result bool str)))
+    (LRepBool (ref i64) (v bool))
+    (LRepInt (ref i64) (v i64)))
+
+  ;; Opaque command ADT for LeaseAuthority (constructors intentionally unexported, request-ID correlated replies).
+  (data LeaseCmd
+    (LeaseAcquire (ref i64) (tenant str) (principal str) (snap-tx i64) (ttl-ms i64) (owner (pid sym)) (reply (pid LeaseReply)))
+    (LeaseAddReader (ref i64) (cap DbReadCap) (caller (pid sym)) (rpid (pid sym)) (reply (pid LeaseReply)))
+    (LeaseDoneReader (lid i64) (rpid (pid sym)))
+    (LeaseCheckRead (ref i64) (cap DbReadCap) (caller (pid sym)) (reply (pid LeaseReply)))
+    (LeaseRelease (ref i64) (cap DbReadCap) (caller (pid sym)) (force-kill bool) (reply (pid LeaseReply)))
+    (LeaseExpireTtl (ref i64) (reply (pid LeaseReply)))
+    (LeasePinned (ref i64) (reply (pid LeaseReply)))
+    (LeaseStop))
+
+  ;; Remove all occurrences of p from list ps.
+  (def- pid-remove ((ps (list (pid sym))) (p (pid sym)) (acc (list (pid sym)))) -> (list (pid sym))
+    (cond
+      ((null ps) (reverse acc))
+      ((equal (car ps) p) (pid-remove (cdr ps) p acc))
+      (t (pid-remove (cdr ps) p (cons (car ps) acc)))))
+
+  ;; True iff p is in ps.
+  (def- pid-member ((ps (list (pid sym))) (p (pid sym))) -> bool
+    (cond
+      ((null ps) nil)
+      ((equal (car ps) p) t)
+      (t (pid-member (cdr ps) p))))
+
+  ;; Send untrappable exit-actor 'kill to every active reader PID in ps.
+  (def- kill-readers ((ps (list (pid sym)))) -> bool !actors
+    (if (null ps)
+      t
+      (progn
+        (sup/exit-actor (car ps) 'kill)
+        (kill-readers (cdr ps)))))
+
+  ;; Delete lease id if revoked and all readers exited; otherwise keep pinned.
+  (def- maybe-release-pin ((leases (map i64 LeaseEntry)) (e LeaseEntry)) -> (map i64 LeaseEntry)
+    (if (and (leaseentry-revoked e) (null (leaseentry-readers e)))
+      (del leases (leaseentry-id e))
+      (put leases (leaseentry-id e) e)))
+
+  ;; Handle DOWN of any monitored owner or reader PID across all active leases.
+  (def- on-pid-down-loop ((ks (list i64)) (down-pid (pid sym)) (leases (map i64 LeaseEntry)))
+    -> (map i64 LeaseEntry) !actors
+    (if (null ks)
+      leases
+      (let* ((k (car ks))
+             (e (get leases k)))
+        (if (null e)
+          (on-pid-down-loop (cdr ks) down-pid leases)
+          (let* ((rs1 (pid-remove (leaseentry-readers e) down-pid nil))
+                 (owner-died (equal (leaseentry-owner e) down-pid))
+                 (rev1 (or (leaseentry-revoked e) owner-died)))
+            (if owner-died (kill-readers rs1) nil)
+            (let* ((e1 (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
+                         (leaseentry-snap-tx e) (leaseentry-deadline-ms e) rev1 rs1 t))
+                   (leases1 (maybe-release-pin leases e1)))
+              (on-pid-down-loop (cdr ks) down-pid leases1)))))))
+
+  ;; Sweep all leases whose deadline < now-ms, revoking and fencing every active reader.
+  (def- expire-ttl-loop ((ks (list i64)) (now-ms i64) (leases (map i64 LeaseEntry)))
+    -> (map i64 LeaseEntry) !actors
+    (if (null ks)
+      leases
+      (let* ((k (car ks))
+             (e (get leases k)))
+        (if (or (null e) (fx<= now-ms (leaseentry-deadline-ms e)))
+          (expire-ttl-loop (cdr ks) now-ms leases)
+          (let ((rs (leaseentry-readers e)))
+            (kill-readers rs)
+            (let* ((e1 (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
+                         (leaseentry-snap-tx e) (leaseentry-deadline-ms e) t rs t))
+                   (leases1 (maybe-release-pin leases e1)))
+              (expire-ttl-loop (cdr ks) now-ms leases1)))))))
+
+  ;; Inline schedule check: run expire-ttl-loop whenever monotonic now-ms >= next-sweep-ms (even under heavy traffic!).
+  (def- maybe-inline-sweep ((leases (map i64 LeaseEntry)) (next-sweep-ms i64))
+    -> (pair (map i64 LeaseEntry) i64) (!io !actors)
+    (let ((now-ms (fx/ (net/acr-monotonic-ns) 1000000)))
+      (if (fx>= now-ms next-sweep-ms)
+        (cons (expire-ttl-loop (map-keys leases) now-ms leases) (fx+ now-ms 50))
+        (cons leases next-sweep-ms))))
+
+  ;; Revoke all leases and send kill to every active reader across all leases.
+  (def- kill-all-leases-readers ((ks (list i64)) (leases (map i64 LeaseEntry)) (leases-out (map i64 LeaseEntry)))
+    -> (map i64 LeaseEntry) !actors
+    (if (null ks)
+      leases-out
+      (let ((e (get leases (car ks))))
+        (if (null e)
+          (kill-all-leases-readers (cdr ks) leases leases-out)
+          (let ((rs (leaseentry-readers e)))
+            (kill-readers rs)
+            (let ((e1 (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
+                        (leaseentry-snap-tx e) (leaseentry-deadline-ms e) t rs t)))
+              (kill-all-leases-readers (cdr ks) leases (maybe-release-pin leases-out e1))))))))
+
+  ;; Wait until EVERY killed reader emits DOWN (re-sending kill every 100ms in case a reader was in dirty I/O!).
+  ;; Never discards pins while any reader remains live.
+  (def- drain-stop-downs ((leases (map i64 LeaseEntry))) -> bool !actors
+    (if (fx= (len (map-keys leases)) 0)
+      t
+      (recv-match
+        ((list 'down from _)
+         (drain-stop-downs (on-pid-down-loop (map-keys leases) from leases)))
+        ((:after 100)
+         (drain-stop-downs (kill-all-leases-readers (map-keys leases) leases (map)))))))
+
+  ;; Verify cap matches authority-minted entry and 60-bit auth tag.
+  (def- cap-valid-p ((e (? LeaseEntry)) (cap DbReadCap)) -> bool
+    (and (not (null e))
+         (fx= (leaseentry-tag e) (dbreadcap-auth-tag cap))
+         (fx= (leaseentry-snap-tx e) (dbreadcap-snap-tx cap))))
+
+  ;; Advance 60-bit-safe deterministic tag seed (zero overflow beyond 61-bit signed fixnums).
+  (def- next-tag-seed ((s i64)) -> i64
+    (let* ((lo (fxand s 1073741823))
+           (hi (fxand (fxshr s 30) 1073741823))
+           (m1 (fxand (fx+ (fx* lo 1103515245) 12345) 1073741823))
+           (m2 (fxand (fx+ (fx* hi 16777619) (fxxor m1 2147483647)) 1073741823)))
+      (fxor (fxshl m2 30) m1)))
+
+  ;; Main LeaseAuthority event loop with inline monotonic TTL sweep under load and complete shutdown fencing.
+  (def- lease-authority-loop ((leases0 (map i64 LeaseEntry)) (next-id i64) (tag-seed i64) (next-sweep-ms i64))
+    -> bool (!io !actors)
+    (let* ((sw (maybe-inline-sweep leases0 next-sweep-ms))
+           (leases (car sw))
+           (nsw (cdr sw)))
+      (recv-match
+        ((LeaseAcquire ref tenant princ snap-tx ttl-ms owner reply)
+         (if (or (fx<= ttl-ms 0) (fx> ttl-ms 86400000))
+           (progn
+             (send reply (LRepCap ref (res/Err "lease: invalid ttl-ms (must be 1..86400000)")))
+             (lease-authority-loop leases next-id tag-seed nsw))
+           (let* ((now-ms (fx/ (net/acr-monotonic-ns) 1000000))
+                  (dl-ms (fx+ now-ms ttl-ms))
+                  (tag (next-tag-seed (fxxor tag-seed (fx+ next-id now-ms))))
+                  (e (make-leaseentry next-id owner tag snap-tx dl-ms nil (list owner) t))
+                  (cap (make-dbreadcap next-id tenant princ snap-tx dl-ms tag)))
+             (monitor owner)
+             (send reply (LRepCap ref (res/Ok cap)))
+             (lease-authority-loop (put leases next-id e) (fx+ next-id 1) tag nsw))))
+        ((LeaseAddReader ref cap caller rpid reply)
+         (let ((e (get leases (dbreadcap-lease-id cap)))
+               (now-ms (fx/ (net/acr-monotonic-ns) 1000000)))
+           (cond
+             ((not (cap-valid-p e cap))
+              (send reply (LRepRes ref (res/Err "lease: invalid or forged capability")))
+              (lease-authority-loop leases next-id tag-seed nsw))
+             ((not (equal (leaseentry-owner e) caller))
+              (send reply (LRepRes ref (res/Err "lease: only lease owner may register readers")))
+              (lease-authority-loop leases next-id tag-seed nsw))
+             ((or (leaseentry-revoked e) (fx> now-ms (leaseentry-deadline-ms e)))
+              (send reply (LRepRes ref (res/Err "lease: revoked or expired")))
+              (lease-authority-loop leases next-id tag-seed nsw))
+             (t
+              (let* ((rs (leaseentry-readers e))
+                     (rs1 (if (pid-member rs rpid) rs (progn (monitor rpid) (cons rpid rs))))
+                     (e1 (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
+                           (leaseentry-snap-tx e) (leaseentry-deadline-ms e) nil rs1 t)))
+                (send reply (LRepRes ref (res/Ok t)))
+                (lease-authority-loop (put leases (leaseentry-id e) e1) next-id tag-seed nsw))))))
+        ((LeaseDoneReader lid rpid)
+         (let ((e (get leases lid)))
+           (if (null e)
+             (lease-authority-loop leases next-id tag-seed nsw)
+             (let* ((rs1 (pid-remove (leaseentry-readers e) rpid nil))
+                    (e1 (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
+                          (leaseentry-snap-tx e) (leaseentry-deadline-ms e) (leaseentry-revoked e) rs1 t)))
+               (lease-authority-loop (maybe-release-pin leases e1) next-id tag-seed nsw)))))
+        ((LeaseCheckRead ref cap caller reply)
+         ;; Only a REGISTERED reader on this valid, unrevoked, unexpired lease may read (authority can fence caller!).
+         (let* ((e (get leases (dbreadcap-lease-id cap)))
+                (now-ms (fx/ (net/acr-monotonic-ns) 1000000))
+                (ok (and (cap-valid-p e cap)
+                         (not (leaseentry-revoked e))
+                         (fx<= now-ms (leaseentry-deadline-ms e))
+                         (pid-member (leaseentry-readers e) caller))))
+           (send reply (LRepBool ref ok))
+           (lease-authority-loop leases next-id tag-seed nsw)))
+        ((LeaseRelease ref cap caller force-kill reply)
+         (let ((e (get leases (dbreadcap-lease-id cap))))
+           (if (or (not (cap-valid-p e cap)) (not (equal (leaseentry-owner e) caller)))
+             (progn
+               (send reply (LRepRes ref (res/Err "lease: unauthorized release")))
+               (lease-authority-loop leases next-id tag-seed nsw))
+             ;; Remove caller (owner) from reader list FIRST so force-kill=t kills ONLY remaining helper readers!
+             (let ((others (pid-remove (leaseentry-readers e) caller nil)))
+               (if force-kill (kill-readers others) nil)
+               (let* ((e1 (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
+                            (leaseentry-snap-tx e) (leaseentry-deadline-ms e) t others t))
+                      (leases1 (maybe-release-pin leases e1)))
+                 (send reply (LRepRes ref (res/Ok t)))
+                 (lease-authority-loop leases1 next-id tag-seed nsw))))))
+        ((LeaseExpireTtl ref reply)
+         (let* ((now-ms (fx/ (net/acr-monotonic-ns) 1000000))
+                (leases1 (expire-ttl-loop (map-keys leases) now-ms leases)))
+           (send reply (LRepBool ref t))
+           (lease-authority-loop leases1 next-id tag-seed (fx+ now-ms 50))))
+        ((LeasePinned ref reply)
+         (send reply (LRepInt ref (len (map-keys leases))))
+         (lease-authority-loop leases next-id tag-seed nsw))
+        ((list 'down from _)
+         (lease-authority-loop (on-pid-down-loop (map-keys leases) from leases) next-id tag-seed nsw))
+        ((LeaseStop)
+         (let ((rem (kill-all-leases-readers (map-keys leases) leases (map))))
+           (drain-stop-downs rem)))
+        ((:after 50)
+         (lease-authority-loop leases next-id tag-seed nsw)))))
+
+  ;; Start the LeaseAuthority actor with monotonic-seeded tag generator and inline 50 ms TTL sweeping.
+  (def lease-authority-start () -> (pid LeaseCmd) (!io !actors)
+    (let* ((ns (net/acr-monotonic-ns))
+           (seed (fxand (fxxor ns 305419896) 1152921504606846975))
+           (next-sw (fx+ (fx/ ns 1000000) 50)))
+      (spawn (lambda () (lease-authority-loop (map) 1 seed next-sw)) nil)))
+
+  ;; Acquire a tenant-scoped DbReadCap with authority-derived monotonic deadline (request-ID correlated reply).
+  (def lease-acquire ((auth (pid LeaseCmd)) (tenant str) (principal str) (snap-tx i64) (ttl-ms i64))
+    -> (res/Result DbReadCap str) (!io !actors)
+    (let ((ref (net/acr-monotonic-ns))
+          ((me (pid sym)) (self))
+          ((rep (pid LeaseReply)) (self)))
+      (send auth (LeaseAcquire ref tenant principal snap-tx ttl-ms me rep))
+      (recv-match
+        ((LRepCap r v) :when (fx= r ref) v)
+        ((:after 5000) (res/Err "lease: authority timeout")))))
+
+  ;; Register an additional helper reader PID (authorized: only lease owner holding valid cap may call).
+  (def lease-add-reader ((auth (pid LeaseCmd)) (cap DbReadCap) (rpid (pid sym))) -> (res/Result bool str) (!io !actors)
+    (let ((ref (net/acr-monotonic-ns))
+          ((me (pid sym)) (self))
+          ((rep (pid LeaseReply)) (self)))
+      (send auth (LeaseAddReader ref cap me rpid rep))
+      (recv-match
+        ((LRepRes r v) :when (fx= r ref) v)
+        ((:after 5000) (res/Err "lease: authority timeout")))))
+
+  ;; Mark the calling reader actor (self) finished with lid (allows pin release once revoked and all readers done).
+  (def lease-done-reader ((auth (pid LeaseCmd)) (lid i64)) -> bool !actors
+    (let (((me (pid sym)) (self)))
+      (send auth (LeaseDoneReader lid me))
+      t))
+
+  ;; Check whether calling actor (self) is a registered reader on a valid, unrevoked, unexpired lease (req-ID matched!).
+  (def lease-check-read ((auth (pid LeaseCmd)) (cap DbReadCap)) -> bool (!io !actors)
+    (let ((ref (net/acr-monotonic-ns))
+          ((me (pid sym)) (self))
+          ((rep (pid LeaseReply)) (self)))
+      (send auth (LeaseCheckRead ref cap me rep))
+      (recv-match
+        ((LRepBool r v) :when (fx= r ref) v)
+        ((:after 5000) nil))))
+
+  ;; Revoke a lease (authorized: owner + valid cap); removes caller first, force-kill=t kills remaining helper readers.
+  (def lease-release ((auth (pid LeaseCmd)) (cap DbReadCap) (force-kill bool)) -> (res/Result bool str) (!io !actors)
+    (let ((ref (net/acr-monotonic-ns))
+          ((me (pid sym)) (self))
+          ((rep (pid LeaseReply)) (self)))
+      (send auth (LeaseRelease ref cap me force-kill rep))
+      (recv-match
+        ((LRepRes r v) :when (fx= r ref) v)
+        ((:after 5000) (res/Err "lease: authority timeout")))))
+
+  ;; Trigger an immediate TTL expiry sweep using the authority's own monotonic clock.
+  (def lease-expire-ttl ((auth (pid LeaseCmd))) -> bool (!io !actors)
+    (let ((ref (net/acr-monotonic-ns))
+          ((rep (pid LeaseReply)) (self)))
+      (send auth (LeaseExpireTtl ref rep))
+      (recv-match
+        ((LRepBool r v) :when (fx= r ref) v)
+        ((:after 5000) nil))))
+
+  ;; Query number of MVCC snapshots currently pinned by active/fencing leases.
+  (def lease-pinned-count ((auth (pid LeaseCmd))) -> i64 (!io !actors)
+    (let ((ref (net/acr-monotonic-ns))
+          ((rep (pid LeaseReply)) (self)))
+      (send auth (LeasePinned ref rep))
+      (recv-match
+        ((LRepInt r v) :when (fx= r ref) v)
+        ((:after 5000) -1))))
+
+  ;; Stop the LeaseAuthority cleanly, killing and waiting for ALL active readers before exiting.
+  (def lease-stop ((auth (pid LeaseCmd))) -> bool !actors
+    (send auth (LeaseStop))
+    t)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Pure In-Process Multi-Version Snapshot KV Store (for DST & W8a)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Immutable multi-version key-value store tracking monotonic commit tx IDs.
+  (struct MvccStore
+    (tx i64)
+    (versions (map str (list (pair i64 str)))))
+
+  ;; Construct an empty MvccStore at tx 0.
+  (def mvcc-new () -> MvccStore
+    (make-mvccstore 0 (map)))
+
+  ;; Return the latest committed tx ID.
+  (def mvcc-current-tx ((st MvccStore)) -> i64
+    (mvccstore-tx st))
+
+  ;; Commit a new key->value version at tx+1, returning (new-tx . updated-store).
+  (def mvcc-put ((st MvccStore) (key str) (val str)) -> (pair i64 MvccStore)
+    (let* ((ntx (fx+ (mvccstore-tx st) 1))
+           (vm (mvccstore-versions st))
+           (hist (get-or vm key nil)))
+      (cons ntx (make-mvccstore ntx (put vm key (cons (cons ntx val) hist))))))
+
+  ;; Find the newest version of key committed at or before snap-tx.
+  (def- find-ver-at ((hist (list (pair i64 str))) (snap-tx i64)) -> (? str)
+    (cond
+      ((null hist) nil)
+      ((fx<= (car (car hist)) snap-tx) (cdr (car hist)))
+      (t (find-ver-at (cdr hist) snap-tx))))
+
+  ;; Read key at immutable MVCC snapshot snap-tx.
+  (def mvcc-get-at ((st MvccStore) (key str) (snap-tx i64)) -> (? str)
+    (find-ver-at (get-or (mvccstore-versions st) key nil) snap-tx)))
