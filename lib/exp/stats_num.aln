@@ -17,9 +17,13 @@
     (or (fx>= i n)
       (and (finite? (f64-vec-ref v i)) (scan-finite v (fx+ i 1) n))))
 
-  ;; Checks all vector lanes; shape and emptiness are properties of the caller.
+  ;; Checks all vector lanes using an AVX2 sum certificate for >= 16 lanes, falling back on overflow or non-finite.
   (def finite-vector? ((v f64-vec)) -> bool
-    (scan-finite v 0 (f64-vec-len v)))
+    (let ((n0 (f64-vec-len v)))
+      (if (fx>= n0 16)
+        (let ((s (f64-vec-sum v)))
+          (if (f64= (f64- s s) 0.0) t (scan-finite v 0 n0)))
+        (scan-finite v 0 n0))))
 
   ;; Turns a floating-point overflow or failed numerical iteration into a recoverable error.
   (def finite-result ((x f64)) -> (res/Result f64 str)
@@ -46,10 +50,20 @@
     (let ((n (f64-vec-len v)))
       (and (fx> rows 0) (fx> cols 0) (fx= (fxmod n cols) 0) (fx= (fx/ n cols) rows))))
 
-  ;; Finds the largest lane magnitude (NaN lanes are skipped; callers validate finiteness separately).
+  ;; Updates running max magnitude with one lane inline.
+  (defmacro max-abs-lane (v i best)
+    `(let* ((_x (f64-vec-ref ,v ,i)) (_a (if (f64< _x 0.0) (f64- 0.0 _x) _x)))
+       (if (f64> _a ,best) _a ,best)))
+
+  ;; Finds the largest lane magnitude 4-wide (NaN lanes are skipped; callers validate finiteness separately).
   (def- max-abs-loop ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
-    (if (fx>= i n) best
-      (let ((a (abs (f64-vec-ref v i)))) (max-abs-loop v (fx+ i 1) n (if (f64> a best) a best)))))
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((b0 (max-abs-lane v i best)) (b1 (max-abs-lane v (fx+ i 1) b0))
+              (b2 (max-abs-lane v (fx+ i 2) b1)) (b3 (max-abs-lane v (fx+ i 3) b2)))
+         (max-abs-loop v (fx+ i 4) n b3)))
+      ((fx>= i n) best)
+      (t (max-abs-loop v (fx+ i 1) n (max-abs-lane v i best)))))
 
   ;; Returns the largest absolute lane of v (0.0 for an empty vector).
   (def max-abs ((v f64-vec)) -> f64
