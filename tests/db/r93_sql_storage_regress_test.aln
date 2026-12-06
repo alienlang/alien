@@ -247,7 +247,8 @@
          (_cl (stor/disk-db-close (car p5)))
          (rows (match (stor/disk-db-open-mode dir 0 0 mode)
                  ((res/Ok r) (let ((n (st/db-snap-count (stor/diskdb-snap r) 1))) (stor/disk-db-close r) n))
-                 ((res/Err e) (progn (print (cat "reopen: " (dbt/db-err-msg e))) -1)))))
+                 ((res/Err e) (progn (print (cat "reopen: " (dbt/db-err-msg e))) -1))))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
     (all-ok
       (list (chk (cat label ": checkpoint switches the handle to epoch 2") (fx= (stor/diskdb-epoch d3) 2))
             (chk (cat label ": writer fenced=" (str want-fenced) " after the failed dir fsync")
