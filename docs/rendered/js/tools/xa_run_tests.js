@@ -2716,7 +2716,9 @@ function xrtFmtCheckFiles(repoRoot) {
     "bench/raster/scene.aln",
     "bench/raster/run.aln",
     "bench/gif_webp/run.aln",
-    "bench/gif_webp/alien_arm.aln"
+    "bench/gif_webp/alien_arm.aln",
+    "bench/raft/run.aln",
+    "bench/raft/driver.aln"
   ];
   const scriptFs = xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", null);
   const testFs = [
@@ -2888,7 +2890,9 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_x509_regress_test.aln",
     "tests/exp_gif_webp_test.aln",
     "tests/exp_gif_webp_hostile_test.aln",
-    "tests/exp_gif_oracle_test.aln"
+    "tests/exp_gif_oracle_test.aln",
+    "tests/exp_raft_test.aln",
+    "tests/exp_raft_hostile_test.aln"
   ];
   return append(
     srcFs,
@@ -3023,7 +3027,8 @@ function xrtWave1ExpJobs(repo, envS, wd) {
     xrtCmdJob("exp-raster-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["raster"]), envS, wd, null),
     xrtCmdJob("exp-x509-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["x509"]), envS, wd, null),
     xrtCmdJob("exp-gif-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["gif"]), envS, wd, null),
-    xrtCmdJob("exp-automata-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["automata"]), envS, wd, null)
+    xrtCmdJob("exp-automata-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["automata"]), envS, wd, null),
+    xrtCmdJob("exp-raft-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["raft"]), envS, wd, null)
   ];
 }
 

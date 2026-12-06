@@ -2744,7 +2744,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/raster/scene.aln",
         "bench/raster/run.aln",
         "bench/gif_webp/run.aln",
-        "bench/gif_webp/alien_arm.aln"
+        "bench/gif_webp/alien_arm.aln",
+        "bench/raft/run.aln",
+        "bench/raft/driver.aln"
     ],
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = [
@@ -2916,7 +2918,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_x509_regress_test.aln",
         "tests/exp_gif_webp_test.aln",
         "tests/exp_gif_webp_hostile_test.aln",
-        "tests/exp_gif_oracle_test.aln"
+        "tests/exp_gif_oracle_test.aln",
+        "tests/exp_raft_test.aln",
+        "tests/exp_raft_hostile_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3638,6 +3642,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-automata-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["automata"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-raft-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["raft"]),
             EnvS,
             Wd,
             nil

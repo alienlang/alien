@@ -2327,7 +2327,9 @@ def xrt_fmt_check_files(repo_root):
         "bench/raster/scene.aln",
         "bench/raster/run.aln",
         "bench/gif_webp/run.aln",
-        "bench/gif_webp/alien_arm.aln"
+        "bench/gif_webp/alien_arm.aln",
+        "bench/raft/run.aln",
+        "bench/raft/driver.aln"
     ]
     script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None)
     test_fs = [
@@ -2499,7 +2501,9 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_x509_regress_test.aln",
         "tests/exp_gif_webp_test.aln",
         "tests/exp_gif_webp_hostile_test.aln",
-        "tests/exp_gif_oracle_test.aln"
+        "tests/exp_gif_oracle_test.aln",
+        "tests/exp_raft_test.aln",
+        "tests/exp_raft_hostile_test.aln"
     ]
     return append(
         src_fs,
@@ -2640,7 +2644,8 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-raster-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["raster"]), env_s, wd, None),
         xrt_cmd_job("exp-x509-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["x509"]), env_s, wd, None),
         xrt_cmd_job("exp-gif-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["gif"]), env_s, wd, None),
-        xrt_cmd_job("exp-automata-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["automata"]), env_s, wd, None)
+        xrt_cmd_job("exp-automata-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["automata"]), env_s, wd, None),
+        xrt_cmd_job("exp-raft-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["raft"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
