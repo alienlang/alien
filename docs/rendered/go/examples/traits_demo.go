@@ -1,12 +1,15 @@
-// [Alien pure view (go) | 26 fns, 1 structs | 2 effectful]
+// [Alien pure view (go) | 35 fns, 1 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
+type AlSym string
+
 type AlPair struct {
 	Head any
 	Tail any
 }
 
+func alSym(s string) AlSym { return AlSym(s) }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -126,7 +129,54 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
 func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
+func alSliceHeadOpt[T any](xs []T) *T {
+	if len(xs) == 0 { return nil }
+	v := xs[0]
+	return &v
+}
 
 // Named record ordered by points first and tag second, showing traits over a user struct type.
 type Score struct {
@@ -453,12 +503,111 @@ func roster() []Score {
 	return []any{makeScore("mu", 30), makeScore("alpha", 12), makeScore("zeta", 30), makeScore("beta", 7)}
 }
 
-// One generic sort, one generic clamp, and one effect-polymorphic map, run at i64, str and Score.
+// Structural record with an optional :note key, checked statically on map literals and updates.
+type ScoreRec = map[any]any /* record {:note?: string; :pts int64; :tag string} */
+
+// Multi-parameter conversion trait resolved at compile time from argument and expected types.
+// Alien trait Convert[A, B]
+type Convert[A any, B any] interface {
+	Convert(x A) B
+}
+
+// Alien impl (Convert i64 str)
+type convertI64Str struct{}
+
+func (convertI64Str) Convert(x int64) string {
+	return alStr(x)
+}
+
+var _ Convert[int64, string] = convertI64Str{}
+
+// Alien impl (Convert score str)
+type convertScoreStr struct{}
+
+func (convertScoreStr) Convert(x Score) string {
+	return alCat(scoreTag(x), "=", alStr(scorePts(x)))
+}
+
+var _ Convert[Score, string] = convertScoreStr{}
+
+// Renders a ScoreRec structural record, including its optional :note when present.
+// local
+func formatRec(x ScoreRec) string {
+	note := alNarrow[string](alMapGetOr(x, alSym(":note"), ""))
+	if alEqual(note, "") {
+		return alCat(alNarrow[string](alGet(x, alSym(":tag"))), ":", alStr(alNarrow[int64](alGet(x, alSym(":pts")))))
+	} else {
+		return alCat(alNarrow[string](alGet(x, alSym(":tag"))), ":", alStr(alNarrow[int64](alGet(x, alSym(":pts")))), "[", note, "]")
+	}
+}
+
+// Sequence trait with an associated element type Elem, avoiding extra type parameters on callers.
+// Alien trait Seq[C, Elem]
+type Seq[C any, Elem any] interface {
+	SeqHead(xs C) *Elem
+	SeqLen(xs C) int64
+}
+
+// Alien impl (Seq list-a)
+// type Elem = A
+type seqList[A any] struct{}
+
+func (seqList[A]) SeqHead(xs []A) *A {
+	if (xs == nil) {
+		return nil
+	} else {
+		return alSliceHeadOpt(xs)
+	}
+}
+
+func (seqList[A]) SeqLen(xs []A) int64 {
+	return alLen(xs)
+}
+
+// Alien impl (Seq str)
+// type Elem = int64
+type seqStr struct{}
+
+func (seqStr) SeqHead(xs string) *int64 {
+	if (alLen(xs) == 0) {
+		return nil
+	} else {
+		return alNarrow[*int64](alAt(xs, 0))
+	}
+}
+
+func (seqStr) SeqLen(xs string) int64 {
+	return alLen(xs)
+}
+
+var _ Seq[string, int64] = seqStr{}
+
+// Returns the leading element of any Seq container, falling back to default d when empty.
+func firstOr[C any, ElemC any](__xar_w0 Seq[C, ElemC], xs C, d ElemC) ElemC {
+	h := __xar_w0.SeqHead(xs)
+	if (h == nil) {
+		return d
+	} else {
+		return *h
+	}
+}
+
+// Row-polymorphic updater that replaces :tag while preserving every other key of the caller's record.
+func withTag(rec map[any]any /* record {:tag string} open */, tag string) map[any]any /* record {:tag string} open */ {
+	return alNarrow[map[any]any](alPut(rec, alSym(":tag"), tag))
+}
+
+// One generic sort, one generic clamp, an effect-polymorphic map, and the Wave-T15 demos.
 func main() []string {
 	var clampedI64 []int64 = []any{clamp(42, 0, 10), clamp(-7, 0, 10), clamp(5, 0, 10)}
 	var clampedStr []string = []any{clamp("pear", "fig", "kiwi"), clamp("ant", "fig", "kiwi")}
 	var clampedScore []Score = []any{clamp(makeScore("mu", 30), makeScore("beta", 7), makeScore("alpha", 12))}
-	var step func(Score) Score = doublePts
+	var rec0 ScoreRec = map[any]any{alSym(":tag"): "omega", alSym(":pts"): 42}
+	var rec1 ScoreRec = withTag(alPut(rec0, alSym(":note"), "top"), "prime")
+	var convN string = convertI64Str{}.Convert(42)
+	var convS string = convertScoreStr{}.Convert(makeScore("omega", 42))
+	var lead Score = firstOr(Seq[[]Score, Score](seqList[Score]{}), mergeSort(roster()), makeScore("none", 0))
+	leadByte := firstOr(Seq[string, int64](seqStr{}), "Alien", 0)
 	return []any{
 		render(mergeSort(nums())),
 		render(mergeSort(fruits())),
@@ -466,7 +615,11 @@ func main() []string {
 		render(clampedI64),
 		render(clampedStr),
 		render(clampedScore),
-		render(mapSorted(step, roster())),
+		render(mapSorted(doublePts, roster())),
+		alCat(convN, "/", convS),
+		formatRec(rec1),
+		alCat(show(lead), "/", alStr(seqList[Score]{}.SeqLen(roster()))),
+		alCat("b0=", alStr(leadByte), "/len=", alStr(seqStr{}.SeqLen("Alien"))),
 	}
 }
 

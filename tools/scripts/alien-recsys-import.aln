@@ -72,14 +72,10 @@
                (if (eq (car ls) 'err) ls
                  (cons 'ok (list request (pt/pttensor-shape tensor) (cdr ls) baseline))))))))))
 
-;; Generates a schema-valid synthetic row for --bench without a reference.
-(def- repeated ((value any) (n i64) (acc (list any))) -> (list any)
-  (if (fx<= n 0) acc (repeated value (fx- n 1) (cons value acc))))
-
 ;; Uses one valid ID per bag and one item per request for the synthetic latency sample.
 (def- synthetic ((schema rs/ServeSchema)) -> str
-  (let* ((dense (apply vec (repeated 0.0 (rs/serveschema-num-dense schema) nil)))
-         (sparse (apply vec (repeated (vec 0) (len (rs/serveschema-table-names schema)) nil)))
+  (let* ((dense (vec-make (rs/serveschema-num-dense schema) 0.0))
+         (sparse (vec-make (len (rs/serveschema-table-names schema)) (vec 0)))
          (item (put (put (map) "dense" dense) "sparse" sparse)))
     (json/encode (put (map) "items" (vec item)))))
 
