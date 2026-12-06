@@ -1885,8 +1885,11 @@
 
 ;; Returns parsed embedded-stdlib forms, reparsing with `__xa_b_` aliases only when user code shadows a builtin.
 (def xa-prep-std-forms (expanded)
-  (let* ((names (xa-prep-shadow-names expanded nil))
-         (std0
+  (xa-prep-std-forms-sn (xa-prep-shadow-names expanded nil)))
+
+;; Embedded-stdlib forms (xa-prep-std-forms) for the builtin names `names` user code shadows (xa-prep-shadow-names).
+(def xa-prep-std-forms-sn (names)
+  (let* ((std0
            (if (null names)
              (xa-std-embedded-forms)
              (let* ((txt0 (xa-std-embedded-text))

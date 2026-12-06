@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A foreign macro emitting a private function whose |...| name holds a newline is rejected, naming the owning module.
+(module r68nlp
+  (export run)
+  (def- |a
+b| (x) (+ x 1))
+  (def run () 0))
+
+(module r68nlx
+  (export leak)
+  (defmacro leak () (list (sym (cat "r68nlp/a" (cat (bytes-byte 10) "b"))) 1)))
+
+(import r68nlp)
+(import r68nlx)
+(def main () (r68nlx/leak))
