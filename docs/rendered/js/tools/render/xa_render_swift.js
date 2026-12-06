@@ -1536,6 +1536,13 @@ function xarSwRenderStdBuiltin(hn, args, n, env, stbl) {
     return (xarSwWrapRecv(xarSwRenderExpr(head(args), env, stbl)) + ".merging([" + xarSwRenderExpr(head(tail(args)), env, stbl) + ": " + v + "]) { _, new in new }");
   } else if ((al_truthy(xarStrEq2(hn, "del", "map-del")) && (n === 2n))) {
     return (xarSwWrapRecv(xarSwRenderExpr(head(args), env, stbl)) + ".filter { $0.key != " + xarSwRenderExpr(head(tail(args)), env, stbl) + " }");
+  } else if ((al_equal(hn, "map-fold") && (n === 3n))) {
+    const [fnNm, e1] = xarSwEnvAlloc(sym("mf_fn"), env);
+    const [initNm, e2] = xarSwEnvAlloc(sym("mf_init"), e1);
+    const [mapNm, e3] = xarSwEnvAlloc(sym("mf_map"), e2);
+    const [accNm, e4] = xarSwEnvAlloc(sym("mf_acc"), e3);
+    const [kvNm, _e5] = xarSwEnvAlloc(sym("mf_kv"), e4);
+    return ("({ let " + fnNm + " = " + xarSwRenderExpr(head(args), env, stbl) + "; let " + initNm + " = " + xarSwRenderExpr(head(tail(args)), env, stbl) + "; let " + mapNm + " = " + xarSwRenderExpr(head(tail(tail(args))), env, stbl) + "; return " + mapNm + ".reduce(" + initNm + ") { " + accNm + ", " + kvNm + " in " + fnNm + "(" + accNm + ", " + kvNm + ".key, " + kvNm + ".value) } }())");
   } else if (((al_equal(hn, "string-length") ||
       al_equal(hn, "vec-len") ||
       al_equal(hn, "map-len") ||

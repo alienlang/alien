@@ -1910,6 +1910,37 @@
       (xae-map-merge-entries (xae-nan-map-entries b) acc1 plain)
       acc1)))
 
+;; Folds host-map entries `(fn acc k v)` over keys ks, threading updated global env.
+(def- xae-map-fold-keys (fn m ks acc genv) (!io !fs !net !exec !actors !jit !try)
+  (if (null ks)
+    (values acc genv)
+    (let ((k (car ks)))
+      (bind (nacc ng) (xae-apply-nt fn (list acc k (get m k)) genv)
+        (xae-map-fold-keys fn m (cdr ks) (xae-single nacc) ng)))))
+
+;; Folds a list of NaN-key `(k . v)` entries `(fn acc k v)`, threading updated global env.
+(def- xae-map-fold-entries (fn entries acc genv) (!io !fs !net !exec !actors !jit !try)
+  (if (null entries)
+    (values acc genv)
+    (let ((e (car entries)))
+      (bind (nacc ng) (xae-apply-nt fn (list acc (car e) (cdr e)) genv)
+        (xae-map-fold-entries fn (cdr entries) (xae-single nacc) ng)))))
+
+;; Builtin handler for unordered `(map-fold fn init m)` validating callable fn and map m, including NaN-key entries.
+(def xae-b-map-fold (args genv) (!io !fs !net !exec !actors !jit !try)
+  (xae-arity3 args "map-fold")
+  (let ((fn (car args))
+        (init (cadr args))
+        (m (nth 2 args)))
+    (if (or (not (functionp fn)) (xae-futurep fn))
+      (xae-raise "Not callable")
+      (let* ((mv (xae-expect-map m "map-fold"))
+             (mbase (if (xae-nan-map-p mv) (xae-nan-map-base mv) mv)))
+        (bind (acc1 g1) (xae-map-fold-keys fn mbase (map-keys mbase) init genv)
+          (if (xae-nan-map-p mv)
+            (xae-map-fold-entries fn (xae-nan-map-entries mv) acc1 g1)
+            (values acc1 g1)))))))
+
 ;; Validates a proper list of f64 or integer values for f64-vec-from-list.
 (def xae-check-f64num-list (xs who)
   (cond

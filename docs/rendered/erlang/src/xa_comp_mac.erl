@@ -1427,11 +1427,14 @@ xa_builtin_info_m(Name) ->
                                                         true -> [1, "rt_b_map_from_pairs", "rt_clo_map_from_pairs"];
                                                         false -> case (Name =:= "map-merge") of
                                                             true -> [2, "rt_b_map_merge", "rt_clo_map_merge"];
-                                                            false -> case (Name =:= "monitor") of
-                                                                true -> [1, "rt_b_monitor", "rt_clo_monitor"];
-                                                                false -> case (Name =:= "mmap-file") of
-                                                                    true -> [1, "rt_b_mmap_file", "rt_clo_mmap_file"];
-                                                                    false -> nil
+                                                            false -> case (Name =:= "map-fold") of
+                                                                true -> [3, "rt_b_map_fold", "rt_clo_map_fold"];
+                                                                false -> case (Name =:= "monitor") of
+                                                                    true -> [1, "rt_b_monitor", "rt_clo_monitor"];
+                                                                    false -> case (Name =:= "mmap-file") of
+                                                                        true -> [1, "rt_b_mmap_file", "rt_clo_mmap_file"];
+                                                                        false -> nil
+                                                                    end
                                                                 end
                                                             end
                                                         end

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 22 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 23 fns, 0 structs | 0 effectful]
 
 /// Part 17 of the Group B HAMT map routine bundle assembled by xa-air-rt-w1d-map-routines:
 /// `rt_w1d_map_put_root_split` .. `rt_w1d_map_put_root_ins` (2 routines), verbatim in template order.
@@ -9477,6 +9477,137 @@ fn xa_air_rt_w1d_hamt_part_35() -> Val {
     ]
 }
 
+/// Part 36 of the Group B HAMT map routine bundle assembled by xa-air-rt-w1d-map-routines:
+/// `rt_w1d_hnode_fold` and `rt_b_map_fold` (unordered zero-allocation HAMT traversal).
+// local
+fn xa_air_rt_w1d_hamt_part_36() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_w1d_hnode_fold",
+            vec![vec![sym("hn"), sym("val")], vec![sym("fn"), sym("val")], vec![sym("acc"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![
+                        sym("ns"),
+                        sym("i64"),
+                        vec![
+                            sym("shr"),
+                            vec![
+                                sym("-"),
+                                vec![
+                                    sym("shr"),
+                                    vec![
+                                        sym("load"),
+                                        sym("i64"),
+                                        vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("hn")], 5]],
+                                        0
+                                    ],
+                                    8
+                                ],
+                                16
+                            ],
+                            3
+                        ]
+                    ],
+                    vec![sym("cur"), sym("val"), sym("acc")],
+                    vec![sym("i"), sym("i64"), 0]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                    vec![sym("call-void"), "rt_w1d_sb_charge", vec![sym("+"), sym("ns"), 1]]
+                ],
+                vec![
+                    sym("while"),
+                    vec![sym("<"), sym("i"), sym("ns")],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![
+                                sym("el"),
+                                sym("val"),
+                                vec![
+                                    sym("loadx"),
+                                    sym("val"),
+                                    vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("hn")], 5]],
+                                    sym("i"),
+                                    8,
+                                    16
+                                ]
+                            ],
+                            vec![sym("ew"), sym("i64"), vec![sym("val->i64"), sym("el")]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), vec![sym("and"), sym("ew"), 7], 1],
+                            vec![
+                                sym("let*"),
+                                vec![
+                                    vec![sym("pp"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("-"), sym("ew"), 1]]],
+                                    vec![sym("k"), sym("val"), vec![sym("load"), sym("val"), sym("pp"), 8]],
+                                    vec![sym("v"), sym("val"), vec![sym("load"), sym("val"), sym("pp"), 16]]
+                                ],
+                                vec![sym("set!"), sym("cur"), vec![sym("call-clo"), sym("fn"), sym("cur"), sym("k"), sym("v")]]
+                            ],
+                            vec![
+                                sym("set!"),
+                                sym("cur"),
+                                vec![sym("call"), "rt_w1d_hnode_fold", sym("el"), sym("fn"), sym("cur")]
+                            ]
+                        ]
+                    ],
+                    vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                ],
+                vec![sym("ret"), sym("cur")]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_b_map_fold",
+            vec![vec![sym("fn"), sym("val")], vec![sym("init"), sym("val")], vec![sym("m"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("fn")], 7], 4],
+                vec![sym("progn"), vec![sym("call-void"), "rt_err_notfn"], vec![sym("ret"), vec![None]]]
+            ],
+            vec![
+                sym("let"),
+                vec![vec![sym("wm"), sym("i64"), vec![sym("val->i64"), sym("m")]]],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), vec![sym("and"), sym("wm"), 7], 5],
+                    vec![sym("progn"), vec![sym("call-void"), "rt_err_not_map"], vec![sym("ret"), vec![None]]]
+                ],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("mp"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("-"), sym("wm"), 5]]]],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), vec![sym("and"), vec![sym("load"), sym("i64"), sym("mp"), 0], 248], 168],
+                        vec![sym("progn"), vec![sym("call-void"), "rt_err_not_map"], vec![sym("ret"), vec![None]]]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("root"), sym("val"), vec![sym("load"), sym("val"), sym("mp"), 16]]],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), vec![sym("val->i64"), sym("root")], 7],
+                            vec![sym("ret"), sym("init")]
+                        ],
+                        vec![sym("tailcall"), "rt_w1d_hnode_fold", sym("root"), sym("fn"), sym("init")]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
 /// Returns Wave 1 Data persistent 32-way HAMT map routines, structural hashing,
 /// FBIP in-place map updates, and total-order key sorting/range-lookup primitives.
 pub fn xa_air_rt_w1d_map_routines() -> Val {
@@ -9503,7 +9634,8 @@ pub fn xa_air_rt_w1d_map_routines() -> Val {
             xa_air_rt_w1d_hamt_part_32(),
             xa_air_rt_w1d_hamt_part_33(),
             xa_air_rt_w1d_hamt_part_34(),
-            xa_air_rt_w1d_hamt_part_35()
+            xa_air_rt_w1d_hamt_part_35(),
+            xa_air_rt_w1d_hamt_part_36()
         ]
     )
 }

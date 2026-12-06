@@ -665,7 +665,7 @@ export function xaBeA64RtFixedArity1(rtName: unknown): unknown {
           al_equal(rtName, "rt_b_sys_exec") ||
           al_equal(rtName, "rt_equal_bool"))) {
           return 2n;
-        } else if (al_equal(rtName, "rt_ryu_format")) {
+        } else if ((al_equal(rtName, "rt_b_map_fold") || al_equal(rtName, "rt_ryu_format"))) {
           return 3n;
         } else {
           return -1n;

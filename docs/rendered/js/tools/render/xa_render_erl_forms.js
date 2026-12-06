@@ -50,6 +50,13 @@ function al_map_get_or(m, k, d) { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
 }
+function al_map_fold(fn, init, m) { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
+}
 function al_vec_get_or(v, i, d) { // negative i counts from the end; out of range returns default
   if (!Array.isArray(v)) throw new TypeError("vec-get-or: expected vec");
   const idx = al_idx(i);
@@ -1009,6 +1016,11 @@ function xarErlRenderHelpers(body) {
         "        error -> D\n",
         "    end;\n",
         "al_map_get_or(_, _, _) -> erlang:error(badarg).\n\n"
+      ),
+      "al_map_fold"(
+        "al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->\n",
+        "    maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);\n",
+        "al_map_fold(_, _, _) -> erlang:error(badarg).\n\n"
       ),
       "al_vec_get_or"(
         "al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->\n",

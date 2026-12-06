@@ -3609,6 +3609,8 @@ func xaAirLRtBuiltinMid(hn any) any {
 		return []any{1, 1, "rt_b_map_from_pairs", nil}
 	} else if alEqual(hn, "map-merge") {
 		return []any{2, 2, "rt_b_map_merge", nil}
+	} else if alEqual(hn, "map-fold") {
+		return []any{3, 3, "rt_b_map_fold", nil}
 	} else if alEqual(hn, "number-to-string") {
 		return []any{1, 1, "rt_b_number_to_string", nil}
 	} else if alEqual(hn, "numberp") {
